@@ -32,7 +32,7 @@ func TestLiveDeletePreservesCachedBody(t *testing.T) {
 			require.Equal(t, []uint64{100, 100, 100}, timestamps)
 			return nil
 		}).Build()
-		err := r.applyLiveDeleteMessage(t.Context(), msg)
+		err := r.applyLiveMutationMessage(t.Context(), msg)
 		calls := patch.Times()
 		patch.UnPatch()
 		r.Close()
@@ -76,7 +76,7 @@ func TestLiveUpsertDeleteEffects(t *testing.T) {
 				return nil
 			}).Build()
 			defer patch.UnPatch()
-			require.NoError(t, r.applyLiveDeleteMessage(t.Context(), msg))
+			require.NoError(t, r.applyLiveMutationMessage(t.Context(), msg))
 			if transactional {
 				require.Equal(t, int64(1), visited[0])
 				visited = visited[1:]
@@ -107,7 +107,7 @@ func TestLiveDeleteFailureBoundaries(t *testing.T) {
 			require.True(t, r.addSegment(newGrowingSegment(nil, 1, 10)))
 			patch := mockey.Mock((*growingSegment).applyDelete).Return(tc.applyError).Build()
 			defer patch.UnPatch()
-			err := r.applyLiveDeleteMessage(t.Context(), tc.msg)
+			err := r.applyLiveMutationMessage(t.Context(), tc.msg)
 			if tc.applyError == nil {
 				require.ErrorContains(t, err, "Upsert delete row count differs")
 			} else {
@@ -134,7 +134,7 @@ func BenchmarkLiveDeleteInt64(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		if err := r.applyLiveDeleteMessage(ctx, msg); err != nil {
+		if err := r.applyLiveMutationMessage(ctx, msg); err != nil {
 			b.Fatal(err)
 		}
 	}

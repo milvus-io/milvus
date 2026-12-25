@@ -129,14 +129,14 @@ func (r *Runtime) dispatchMessage(ctx context.Context, msg message.ImmutableMess
 			}
 		}
 		if applyTransform {
-			return r.applyLiveDeleteMessage(ctx, msg)
+			return r.applyLiveMutationMessage(ctx, msg)
 		}
 		return nil
-	case message.MessageTypeDelete:
+	case message.MessageTypeDelete, message.MessageTypeUpdate:
 		if !applyTransform {
 			return nil
 		}
-		return r.applyLiveDeleteMessage(ctx, msg)
+		return r.applyLiveMutationMessage(ctx, msg)
 	case message.MessageTypeFlush:
 		if !applyGrowing {
 			return nil
@@ -185,24 +185,33 @@ func (r *Runtime) applyInsertMessage(ctx context.Context, raw message.ImmutableM
 	})
 }
 
-func (r *Runtime) applyLiveDeleteMessage(ctx context.Context, msg message.ImmutableMessage) error {
+func (r *Runtime) applyLiveMutationMessage(ctx context.Context, msg message.ImmutableMessage) error {
 	apply := func(inner message.ImmutableMessage) error {
-		type deleteEffect struct {
+		type mutationEffect struct {
 			partitionID int64
-			keys        *schemapb.IDs
+			deleteKeys  *schemapb.IDs
+			update      *messagespb.UpdateMessageBody
 		}
-		var effects []deleteEffect
-		// Validation can fail after visiting effects. Borrow their keys, but
+		var effects []mutationEffect
+		// Validation can fail after visiting effects. Borrow the payloads, but
 		// apply nothing from this body until all its effects are validated.
-		err := messageutil.RangeDeleteEffects(ctx, inner, func(partitionID int64, keys *schemapb.IDs) {
-			effects = append(effects, deleteEffect{partitionID: partitionID, keys: keys})
+		err := messageutil.RangeMutationEffects(ctx, inner, func(partitionID int64, keys *schemapb.IDs) {
+			effects = append(effects, mutationEffect{partitionID: partitionID, deleteKeys: keys})
+		}, func(header *messagespb.UpdateMessageHeader, body *messagespb.UpdateMessageBody) {
+			effects = append(effects, mutationEffect{partitionID: header.GetPartitionId(), update: body})
 		})
 		if err != nil {
 			return err
 		}
+		// Transaction bodies share the outer Commit visibility timestamp.
 		for _, effect := range effects {
-			keys := storage.ParseIDs2PrimaryKeysBatch(effect.keys)
-			// Transaction bodies share the outer Commit visibility timestamp.
+			if effect.update != nil {
+				if err := r.updateSegments(ctx, effect.partitionID, msg.TimeTick(), effect.update); err != nil {
+					return err
+				}
+				continue
+			}
+			keys := storage.ParseIDs2PrimaryKeysBatch(effect.deleteKeys)
 			timestamps := repeatedTimeTicks(msg.TimeTick(), keys.Len())
 			if err := r.deleteFromSegments(ctx, effect.partitionID, keys, timestamps); err != nil {
 				return err
@@ -221,26 +230,44 @@ func (r *Runtime) applyLiveDeleteMessage(ctx context.Context, msg message.Immuta
 }
 
 func (r *Runtime) applyTransformLogEntry(ctx context.Context, entry *streamingpb.TransformLogEntry) error {
-	if entry == nil || entry.GetDelete() == nil {
-		return nil
-	}
 	for _, block := range entry.GetDelete().GetBlocks() {
 		if err := r.deleteFromSegments(ctx, block.GetPartitionId(), storage.ParseIDs2PrimaryKeysBatch(block.GetPrimaryKeys()), deleteTimestampsFromTransformLogBlock(entry.GetTimeTick(), block)); err != nil {
+			return err
+		}
+	}
+	for _, block := range entry.GetUpdate().GetBlocks() {
+		body := &messagespb.UpdateMessageBody{PrimaryKeys: block.GetPrimaryKeys(), Assignments: block.GetAssignments()}
+		if err := r.updateSegments(ctx, block.GetPartitionId(), entry.GetTimeTick(), body); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
+func (r *Runtime) updateSegments(ctx context.Context, partitionID int64, ts uint64, body *messagespb.UpdateMessageBody) error {
+	if messageutil.PrimaryKeyCount(body.GetPrimaryKeys()) == 0 || len(body.GetAssignments()) == 0 {
+		return merr.WrapErrDataIntegrityMsg("growing update at TimeTick %d requires primary keys and assignments", ts)
+	}
+	return r.forEachSegmentInPartition(partitionID, func(segment *growingSegment) error {
+		return segment.applyUpdate(ctx, ts, body)
+	})
+}
+
 func (r *Runtime) deleteFromSegments(ctx context.Context, partitionID int64, primaryKeys storage.PrimaryKeys, timestamps []typeutil.Timestamp) error {
 	if primaryKeys.Len() == 0 {
 		return nil
 	}
+	return r.forEachSegmentInPartition(partitionID, func(segment *growingSegment) error {
+		return segment.applyDelete(ctx, primaryKeys, timestamps)
+	})
+}
+
+func (r *Runtime) forEachSegmentInPartition(partitionID int64, apply func(*growingSegment) error) error {
 	for _, segment := range r.segmentsSnapshot() {
 		if partitionID != common.AllPartitionsID && segment.partitionID != partitionID {
 			continue
 		}
-		if err := segment.applyDelete(ctx, primaryKeys, timestamps); err != nil {
+		if err := apply(segment); err != nil {
 			return err
 		}
 	}
