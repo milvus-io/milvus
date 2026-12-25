@@ -82,6 +82,12 @@ class TestColumnAccessor final : public api::ColumnAccessor {
                folly::CancellationToken) const override {
         ++takes;
         taken = std::move(offsets);
+        if (cancel_future) {
+            return folly::makeSemiFuture().deferValue(
+                [](folly::Unit) -> arrow::Result<api::TakeBatch> {
+                    throw folly::FutureCancellation();
+                });
+        }
         if (!status.ok()) {
             return folly::makeSemiFuture(arrow::Result<api::TakeBatch>(status));
         }
@@ -100,6 +106,7 @@ class TestColumnAccessor final : public api::ColumnAccessor {
     mutable int takes = 0;
     mutable std::vector<int64_t> taken;
     arrow::Status status;
+    bool cancel_future = false;
 };
 
 TEST(StorageColumnTest, CursorOwnsOnlyItsReadAndPreservesSliceOffsets) {
@@ -402,6 +409,15 @@ TEST(StorageColumnTest, PropagatesStorageStatusAndCancellation) {
     }
     EXPECT_EQ(values.size, 0);
     accessor->status = arrow::Status::OK();
+    accessor->cancel_future = true;
+    try {
+        lazy->NextBatch(&values);
+        FAIL() << "Expected a canceled take future";
+    } catch (const SegcoreError& error) {
+        EXPECT_EQ(error.get_error_code(), ErrorCode::FollyCancel);
+    }
+    EXPECT_EQ(values.size, 0);
+    accessor->cancel_future = false;
     ASSERT_TRUE(lazy->NextBatch(&values));
     EXPECT_EQ(accessor->taken, (std::vector<int64_t>{2, 3}));
     ASSERT_EQ(values.size, 2);

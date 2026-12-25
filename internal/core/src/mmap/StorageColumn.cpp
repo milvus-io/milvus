@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <exception>
 #include <numeric>
 #include <optional>
 #include <unordered_map>
@@ -39,18 +40,23 @@ Token(const OpContext* ctx) {
 
 // The synchronous column API drives deferred continuations on its caller.
 // No conversion or wait runs on the storage I/O callback thread.
-template <typename T>
-static T
-Read(folly::SemiFuture<arrow::Result<T>> future) {
-    auto result = cachinglayer::SemiInlineGet(std::move(future));
-    if (!result.ok()) {
-        const auto& status = result.status();
-        if (status.IsCancelled()) {
-            ThrowInfo(ErrorCode::FollyCancel, "{}", status.ToString());
+template <typename StartRead>
+static auto
+Read(StartRead&& start) {
+    try {
+        auto result = cachinglayer::SemiInlineGet(start());
+        if (!result.ok()) {
+            throw milvus_storage::ToSegcoreError(result.status());
         }
-        throw milvus_storage::ToSegcoreError(status);
+        return std::move(result).ValueOrDie();
+    } catch (const SegcoreError&) {
+        throw;
+    } catch (...) {
+        // Accessor setup and exceptional futures use the same mapping as
+        // errors returned through Arrow.
+        throw milvus_storage::ToSegcoreError(
+            milvus_storage::StatusFromException(std::current_exception()));
     }
-    return std::move(result).ValueOrDie();
 }
 
 static std::shared_ptr<arrow::Array>
@@ -82,8 +88,9 @@ ReadChunk(const milvus_storage::api::LoadedColumn& column,
     AssertInfo(id >= 0 && static_cast<size_t>(id) < bounds.size() - 1,
                "Column chunk {} out of range",
                id);
-    auto result =
-        Read(column.accessor->scan_async(id, std::string{}, Token(ctx)));
+    auto result = Read([&] {
+        return column.accessor->scan_async(id, std::string{}, Token(ctx));
+    });
     auto array = ColumnArray(result.batch, field, column.column_name);
     if (result.row_offset != bounds[id] ||
         result.next_row_offset != bounds[id + 1] ||
@@ -340,7 +347,9 @@ StorageColumn::GetChunkRowRange(OpContext* ctx, int64_t row) const {
 const std::vector<int64_t>&
 StorageColumn::Boundaries(OpContext* ctx) const {
     std::call_once(metadata_once_, [this, ctx] {
-        auto infos = Read(loaded_.accessor->get_chunk_infos_async(Token(ctx)));
+        auto infos = Read([&] {
+            return loaded_.accessor->get_chunk_infos_async(Token(ctx));
+        });
         std::vector<int64_t> bounds;
         bounds.reserve(infos->size() + 1);
         bounds.push_back(0);
@@ -598,7 +607,8 @@ StorageTakeRequest::Gather(std::optional<size_t> group,
             continue;
         }
         const auto selected_count = selected.size();
-        auto data = Read(accessor->take_async(std::move(selected), token));
+        auto data = Read(
+            [&] { return accessor->take_async(std::move(selected), token); });
         if (data.rows.size() != selected_count) {
             ThrowInfo(ErrorCode::DataFormatBroken,
                       "Incomplete storage take for field {}",
