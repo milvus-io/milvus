@@ -1008,7 +1008,7 @@ func TestSnapshotRecoveredAnchorSurvivesFirstGC(t *testing.T) {
 	unpatchGet := sync.OnceFunc(func() { get.UnPatch() })
 	defer unpatchGet()
 	control := msg.SplitIntoMutableMessage()[slices.Index(msg.BroadcastHeader().VChannels, "x_vcchan")]
-	require.NoError(t, bc.Ack(ctx, control.WithTimeTick(101).WithLastConfirmed(id).IntoImmutableMessage(id)))
+	require.NoError(t, bc.Ack(ctx, control.WithTimeTick(101).WithLastConfirmed(id).IntoImmutableMessage(id), nil))
 	select {
 	case <-saving:
 	case <-time.After(5 * time.Second):

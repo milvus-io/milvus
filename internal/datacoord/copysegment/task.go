@@ -477,7 +477,7 @@ func (t *Task) CreateTaskOnWorker(nodeID int64, cluster session.Cluster, resourc
 	req, err := AssembleCopySegmentRequest(t, job)
 	if err != nil {
 		permanent := IsPermanentSnapshotError(err)
-		if job != nil && job.GetExternal() {
+		if job.GetExternal() {
 			err = snapshotstorage.RedactExternalError(err, job.GetExternalSpec())
 		}
 		mlog.Warn(ctx, "failed to assemble copy segment request",

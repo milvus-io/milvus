@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 	"strconv"
 	"time"
@@ -432,7 +433,41 @@ func (s *Server) GetCollectionStatistics(ctx context.Context, req *datapb.GetCol
 					consistentCount++
 				}
 			}
-			mlog.Info(context.TODO(), "calculated schema version consistency",
+			// Backfilled compaction outputs stay behind their retired parents in
+			// DataView until required indexes finish building and the new view is
+			// published. Keep the gate below total while DataView still serves any
+			// pre-backfill segment so loaders and snapshots observe the new schema.
+			if consistentCount == len(segments) && s.meta.DataViewManager != nil {
+				ref, dvErr := s.meta.DataViewManager.Latest(ctx, req.CollectionID)
+				if dvErr != nil {
+					consistentCount = 0
+				} else if ref != nil {
+					outdated := 0
+					seen := make(map[int64]struct{})
+					for _, shard := range ref.DataView().GetShards() {
+						for _, part := range shard.GetPartitions() {
+							if slices.Contains(collection.DroppingPartitions, part.GetPartitionId()) {
+								continue
+							}
+							for _, segID := range part.GetSegmentIds() {
+								if _, ok := seen[segID]; ok {
+									continue
+								}
+								seen[segID] = struct{}{}
+								if seg := s.meta.GetSegment(ctx, segID); seg != nil && seg.GetSchemaVersion() != collectionSchemaVersion {
+									outdated++
+								}
+							}
+						}
+					}
+					ref.Deref()
+					if outdated > 0 {
+						consistentCount = max(0, consistentCount-outdated)
+						s.meta.RecomputeDataView(ctx, req.CollectionID)
+					}
+				}
+			}
+			mlog.Info(ctx, "calculated schema version consistency",
 				mlog.Int32("collectionSchemaVersion", collectionSchemaVersion),
 				mlog.Int("totalSegments", len(segments)),
 				mlog.Int("consistentSegments", consistentCount))
