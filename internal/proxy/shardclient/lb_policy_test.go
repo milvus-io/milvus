@@ -705,6 +705,128 @@ func (s *LBPolicySuite) TestExecuteWithRetryNonRetriableErrorReturnsLastError() 
 
 // TestExecuteWithRetryInputErrorNotRetried verifies that an input error
 // (the request's own fault) is not retried across replicas.
+// A caller that cancels while the RPC to the delegator is in flight gets the
+// cancellation back as a gRPC status. ExecuteWithRetry must return it as the
+// caller's own context error, so that merr.Code and the request metrics see a
+// cancellation and not an unexpected error.
+func (s *LBPolicySuite) TestExecuteWithRetryCallerCanceledInFlight() {
+	channel := s.channels[0]
+	nodes := []NodeInfo{{NodeID: 1, Address: "localhost:9000", Serviceable: true}}
+	s.lbPolicy.retryOnReplica = 3
+
+	s.mgr.ExpectedCalls = nil
+	s.lbBalancer.ExpectedCalls = nil
+	s.mgr.EXPECT().GetShard(mock.Anything, true, s.dbName, s.collectionName, s.collectionID, channel).Return(nodes, nil)
+	s.mgr.EXPECT().GetShard(mock.Anything, false, s.dbName, s.collectionName, s.collectionID, channel).Return(nodes, nil).Maybe()
+	s.mgr.EXPECT().GetClient(mock.Anything, mock.Anything).Return(s.qn, nil)
+	s.lbBalancer.EXPECT().RegisterNodeInfo(mock.Anything)
+	s.lbBalancer.EXPECT().SelectNode(mock.Anything, mock.Anything, mock.Anything).Return(int64(1), nil)
+	s.lbBalancer.EXPECT().CancelWorkload(mock.Anything, mock.Anything)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	rpcErr := status.Error(codes.Canceled, "context canceled")
+	// precondition: merr alone does not recognize a gRPC cancel status
+	s.EqualValues(65535, merr.Code(rpcErr))
+
+	execCount := 0
+	err := s.lbPolicy.ExecuteWithRetry(ctx, ChannelWorkload{
+		Db:             s.dbName,
+		CollectionName: s.collectionName,
+		CollectionID:   s.collectionID,
+		Channel:        channel,
+		Nq:             1,
+		Exec: func(ctx context.Context, nodeID UniqueID, qn types.QueryNodeClient, channel string) error {
+			execCount++
+			cancel()
+			return rpcErr
+		},
+	})
+
+	s.ErrorIs(err, context.Canceled)
+	s.Equal(merr.CanceledCode, merr.Code(err))
+	s.Equal(merr.CanceledCode, merr.Status(err).GetCode())
+	s.ErrorIs(err, rpcErr)
+	s.Equal(1, execCount)
+}
+
+// A gRPC cancel status while the caller is still waiting did not come from the
+// caller: it stays what it is and the next replica is tried.
+func (s *LBPolicySuite) TestExecuteWithRetryRemoteCanceledIsNotCallerCancel() {
+	ctx := context.Background()
+	channel := s.channels[0]
+	nodes := []NodeInfo{{NodeID: 1, Address: "localhost:9000", Serviceable: true}}
+	s.lbPolicy.retryOnReplica = 2
+
+	s.mgr.ExpectedCalls = nil
+	s.lbBalancer.ExpectedCalls = nil
+	s.mgr.EXPECT().GetShard(mock.Anything, mock.Anything, s.dbName, s.collectionName, s.collectionID, channel).Return(nodes, nil)
+	s.mgr.EXPECT().GetClient(mock.Anything, mock.Anything).Return(s.qn, nil)
+	s.lbBalancer.EXPECT().RegisterNodeInfo(mock.Anything)
+	s.lbBalancer.EXPECT().SelectNode(mock.Anything, mock.Anything, mock.Anything).Return(int64(1), nil)
+	s.lbBalancer.EXPECT().CancelWorkload(mock.Anything, mock.Anything)
+
+	execCount := 0
+	err := s.lbPolicy.ExecuteWithRetry(ctx, ChannelWorkload{
+		Db:             s.dbName,
+		CollectionName: s.collectionName,
+		CollectionID:   s.collectionID,
+		Channel:        channel,
+		Nq:             1,
+		Exec: func(ctx context.Context, nodeID UniqueID, qn types.QueryNodeClient, channel string) error {
+			execCount++
+			return status.Error(codes.Canceled, "context canceled")
+		},
+	})
+
+	s.Error(err)
+	s.NotErrorIs(err, context.Canceled)
+	s.NotEqual(merr.CanceledCode, merr.Code(err))
+	s.Greater(execCount, 1)
+}
+
+// A Proxy that still has the shard leaders of a released collection cached
+// fails on the old delegator first, and then asks the coordinator, which
+// answers that the collection is not loaded and marks it as an input error. The
+// request must end with that answer, as on a Proxy without the stale cache, and
+// not with the delegator's unmarked error after the remaining retries.
+func (s *LBPolicySuite) TestExecuteWithRetryStaleLeadersThenReleased() {
+	channel := s.channels[0]
+	nodes := []NodeInfo{{NodeID: 1, Address: "localhost:9000", Serviceable: true}}
+	s.lbPolicy.retryOnReplica = 3
+	released := merr.WrapErrAsInputError(merr.WrapErrCollectionNotLoaded(s.collectionID))
+
+	s.mgr.ExpectedCalls = nil
+	s.lbBalancer.ExpectedCalls = nil
+	// the entry call and the first attempt read the stale cache
+	s.mgr.EXPECT().GetShard(mock.Anything, true, s.dbName, s.collectionName, s.collectionID, channel).Return(nodes, nil).Twice()
+	// the failed attempt invalidated the cache: both lookups of the second
+	// attempt reach the coordinator
+	s.mgr.EXPECT().GetShard(mock.Anything, mock.Anything, s.dbName, s.collectionName, s.collectionID, channel).Return(nil, released)
+	s.mgr.EXPECT().GetClient(mock.Anything, mock.Anything).Return(s.qn, nil)
+	s.lbBalancer.EXPECT().RegisterNodeInfo(mock.Anything)
+	s.lbBalancer.EXPECT().SelectNode(mock.Anything, mock.Anything, mock.Anything).Return(int64(1), nil)
+	s.lbBalancer.EXPECT().CancelWorkload(mock.Anything, mock.Anything)
+
+	execCount := 0
+	err := s.lbPolicy.ExecuteWithRetry(context.Background(), ChannelWorkload{
+		Db:             s.dbName,
+		CollectionName: s.collectionName,
+		CollectionID:   s.collectionID,
+		Channel:        channel,
+		Nq:             1,
+		Exec: func(ctx context.Context, nodeID UniqueID, qn types.QueryNodeClient, channel string) error {
+			execCount++
+			return merr.WrapErrCollectionNotLoaded(s.collectionID)
+		},
+	})
+
+	s.ErrorIs(err, merr.ErrCollectionNotLoaded)
+	s.Equal(merr.InputError, merr.GetErrorType(err))
+	s.Equal("true", merr.Status(err).GetExtraInfo()[merr.InputErrorFlagKey])
+	s.Equal(1, execCount)
+}
+
 func (s *LBPolicySuite) TestExecuteWithRetryInputErrorNotRetried() {
 	ctx := context.Background()
 	channel := s.channels[0]

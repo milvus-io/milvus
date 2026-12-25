@@ -63,6 +63,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v2/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v2/util/rbacutil"
 	"github.com/milvus-io/milvus/pkg/v2/util/requestutil"
+	"github.com/milvus-io/milvus/pkg/v2/util/retry"
 	"github.com/milvus-io/milvus/pkg/v2/util/timestamptz"
 	"github.com/milvus-io/milvus/pkg/v2/util/tsoutil"
 	"github.com/milvus-io/milvus/pkg/v2/util/typeutil"
@@ -1840,6 +1841,37 @@ func isCollectionLoaded(ctx context.Context, mc types.MixCoordClient, collID int
 		}
 	}
 	return false, nil
+}
+
+// markPartitionNotLoaded decides who owns a "partition not loaded" (201) that
+// a delegator returned for a search, query or delete.
+//
+// The delegator answers from the partition set of its current query view. It
+// returns the same 201 for a partition that nobody loaded and for a partition
+// whose load is still in progress, and only the first one is a mistake in the
+// request. QueryCoord can tell them apart: it reports 201 as an input error
+// only when the partition has no load meta and no load failure is recorded.
+// On that answer the error is marked as an input error, which also stops the
+// replica retries (shardclient.LBPolicy does not retry an input error). On
+// any other answer the error is returned as it came, and the retries go on.
+//
+// The extra RPC is made on the failure path only.
+func markPartitionNotLoaded(ctx context.Context, mc types.MixCoordClient, collectionID int64, partitionIDs []int64, err error) error {
+	if mc == nil || len(partitionIDs) == 0 || !errors.Is(err, merr.ErrPartitionNotLoaded) || merr.GetErrorType(err) == merr.InputError {
+		return err
+	}
+	// One attempt: the request has already failed, and the answer only decides
+	// who is blamed. The coordinator client would otherwise retry an unavailable
+	// coordinator for tens of seconds before the request returns.
+	resp, rpcErr := mc.ShowLoadPartitions(retry.WithMaxAttemptsContext(ctx, 1), &querypb.ShowPartitionsRequest{
+		CollectionID: collectionID,
+		PartitionIDs: partitionIDs,
+	})
+	coordErr := merr.CheckRPCCall(resp, rpcErr)
+	if errors.Is(coordErr, merr.ErrPartitionNotLoaded) && merr.GetErrorType(coordErr) == merr.InputError {
+		return merr.WrapErrAsInputError(err)
+	}
+	return err
 }
 
 func isPartitionLoaded(ctx context.Context, mc types.MixCoordClient, collID int64, partID int64) (bool, error) {

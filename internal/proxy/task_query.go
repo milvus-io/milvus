@@ -776,6 +776,7 @@ func (t *queryTask) queryShard(ctx context.Context, nodeID int64, qn types.Query
 		if errors.Is(statusErr, merr.ErrCollectionNotLoaded) {
 			t.shardclientMgr.InvalidateShardLeaderCache([]int64{t.GetCollectionID()})
 		}
+		statusErr = markPartitionNotLoaded(ctx, t.mixCoord, t.GetCollectionID(), t.GetPartitionIDs(), statusErr)
 		return errors.Wrapf(statusErr, "fail to Query on QueryNode %d", nodeID)
 	}
 

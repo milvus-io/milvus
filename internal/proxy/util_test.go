@@ -39,7 +39,9 @@ import (
 	"github.com/milvus-io/milvus/internal/json"
 	"github.com/milvus-io/milvus/internal/mocks"
 	"github.com/milvus-io/milvus/internal/proxy/privilege"
+	"github.com/milvus-io/milvus/internal/types"
 	"github.com/milvus-io/milvus/internal/util/function/embedding"
+	"github.com/milvus-io/milvus/internal/util/streamrpc"
 	"github.com/milvus-io/milvus/pkg/v2/common"
 	"github.com/milvus-io/milvus/pkg/v2/log"
 	"github.com/milvus-io/milvus/pkg/v2/metrics"
@@ -51,6 +53,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v2/util/crypto"
 	"github.com/milvus-io/milvus/pkg/v2/util/merr"
 	"github.com/milvus-io/milvus/pkg/v2/util/paramtable"
+	"github.com/milvus-io/milvus/pkg/v2/util/retry"
 	"github.com/milvus-io/milvus/pkg/v2/util/tsoutil"
 	"github.com/milvus-io/milvus/pkg/v2/util/typeutil"
 )
@@ -1060,6 +1063,146 @@ func BenchmarkPasswordVerifyCacheHit(b *testing.B) {
 		if !passwordVerify(ctx, username, password, privilegeCache) {
 			b.Fatal("cached password verification failed")
 		}
+	}
+}
+
+func Test_markPartitionNotLoaded(t *testing.T) {
+	ctx := context.Background()
+	const collID, partID = int64(1), int64(10)
+	delegatorErr := errors.Wrap(merr.WrapErrPartitionNotLoaded(partID), "fail to Query on QueryNode 2")
+
+	coordWith := func(status *commonpb.Status, err error) *mocks.MockMixCoordClient {
+		mixc := mocks.NewMockMixCoordClient(t)
+		mixc.EXPECT().ShowLoadPartitions(mock.Anything, mock.MatchedBy(func(req *querypb.ShowPartitionsRequest) bool {
+			return req.GetCollectionID() == collID && len(req.GetPartitionIDs()) == 1 && req.GetPartitionIDs()[0] == partID
+		})).Return(&querypb.ShowPartitionsResponse{Status: status}, err).Once()
+		return mixc
+	}
+
+	t.Run("coord says the partition was never loaded", func(t *testing.T) {
+		mixc := coordWith(merr.Status(merr.WrapErrAsInputError(merr.WrapErrPartitionNotLoaded(partID))), nil)
+		err := markPartitionNotLoaded(ctx, mixc, collID, []int64{partID}, delegatorErr)
+		assert.ErrorIs(t, err, merr.ErrPartitionNotLoaded)
+		assert.Equal(t, merr.Code(merr.ErrPartitionNotLoaded), merr.Code(err))
+		assert.Equal(t, merr.InputError, merr.GetErrorType(err))
+		// the mark survives the status round trip to the client
+		assert.Equal(t, "true", merr.Status(err).GetExtraInfo()[merr.InputErrorFlagKey])
+		assert.Contains(t, err.Error(), "fail to Query on QueryNode 2")
+	})
+
+	t.Run("coord says the load failed", func(t *testing.T) {
+		mixc := coordWith(merr.Status(merr.WrapErrPartitionNotLoaded(partID, "memory limit exceeded")), nil)
+		err := markPartitionNotLoaded(ctx, mixc, collID, []int64{partID}, delegatorErr)
+		assert.Equal(t, delegatorErr, err)
+		assert.Equal(t, merr.SystemError, merr.GetErrorType(err))
+	})
+
+	t.Run("coord says the partition is loading or loaded", func(t *testing.T) {
+		mixc := coordWith(merr.Success(), nil)
+		err := markPartitionNotLoaded(ctx, mixc, collID, []int64{partID}, delegatorErr)
+		assert.Equal(t, delegatorErr, err)
+		assert.Equal(t, merr.SystemError, merr.GetErrorType(err))
+	})
+
+	t.Run("coord is unreachable or not ready", func(t *testing.T) {
+		mixc := coordWith(nil, errors.New("rpc down"))
+		assert.Equal(t, delegatorErr, markPartitionNotLoaded(ctx, mixc, collID, []int64{partID}, delegatorErr))
+
+		mixc = coordWith(merr.Status(merr.ErrServiceNotReady), nil)
+		assert.Equal(t, delegatorErr, markPartitionNotLoaded(ctx, mixc, collID, []int64{partID}, delegatorErr))
+	})
+
+	t.Run("coord is asked once", func(t *testing.T) {
+		// the coordinator client reads the attempt limit from the context
+		mixc := mocks.NewMockMixCoordClient(t)
+		mixc.EXPECT().ShowLoadPartitions(mock.MatchedBy(func(ctx context.Context) bool {
+			attempts, ok := retry.MaxAttemptsFromContext(ctx)
+			return ok && attempts == 1
+		}), mock.Anything).Return(&querypb.ShowPartitionsResponse{Status: merr.Status(merr.ErrServiceNotReady)}, nil).Once()
+		assert.Equal(t, delegatorErr, markPartitionNotLoaded(ctx, mixc, collID, []int64{partID}, delegatorErr))
+	})
+
+	t.Run("coord returns another input error", func(t *testing.T) {
+		mixc := coordWith(merr.Status(merr.WrapErrAsInputError(merr.WrapErrCollectionNotFound(collID))), nil)
+		err := markPartitionNotLoaded(ctx, mixc, collID, []int64{partID}, delegatorErr)
+		assert.Equal(t, merr.SystemError, merr.GetErrorType(err))
+	})
+
+	t.Run("no coord call when there is nothing to decide", func(t *testing.T) {
+		// NewMockMixCoordClient fails the test on any unexpected call
+		mixc := mocks.NewMockMixCoordClient(t)
+
+		other := merr.WrapErrCollectionNotLoaded(collID)
+		assert.Equal(t, other, markPartitionNotLoaded(ctx, mixc, collID, []int64{partID}, other))
+		assert.NoError(t, markPartitionNotLoaded(ctx, mixc, collID, []int64{partID}, nil))
+		// a request that names no partition cannot have asked for an unloaded one
+		assert.Equal(t, delegatorErr, markPartitionNotLoaded(ctx, mixc, collID, nil, delegatorErr))
+		marked := merr.WrapErrAsInputError(delegatorErr)
+		assert.Equal(t, marked, markPartitionNotLoaded(ctx, mixc, collID, []int64{partID}, marked))
+		assert.Equal(t, delegatorErr, markPartitionNotLoaded(ctx, nil, collID, []int64{partID}, delegatorErr))
+	})
+}
+
+// The three request paths that receive a delegator's 201 all confirm it with
+// QueryCoord before they return it to the load balancing policy.
+func TestPartitionNotLoadedConfirmedOnEveryPath(t *testing.T) {
+	paramtable.Init()
+	ctx := context.Background()
+	const (
+		collID, partID = int64(1), int64(10)
+		nodeID         = int64(2)
+		channel        = "ch-0"
+	)
+	delegatorStatus := merr.Status(merr.WrapErrPartitionNotLoaded(partID))
+
+	paths := map[string]func(mixc types.MixCoordClient) error{
+		"query": func(mixc types.MixCoordClient) error {
+			qn := mocks.NewMockQueryNodeClient(t)
+			qn.EXPECT().Query(mock.Anything, mock.Anything).Return(&internalpb.RetrieveResults{Status: delegatorStatus}, nil)
+			task := &queryTask{
+				RetrieveRequest: &internalpb.RetrieveRequest{CollectionID: collID, PartitionIDs: []int64{partID}},
+				mixCoord:        mixc,
+			}
+			return task.queryShard(ctx, nodeID, qn, channel)
+		},
+		"search": func(mixc types.MixCoordClient) error {
+			qn := mocks.NewMockQueryNodeClient(t)
+			qn.EXPECT().Search(mock.Anything, mock.Anything).Return(&internalpb.SearchResults{Status: delegatorStatus}, nil)
+			task := &searchTask{
+				SearchRequest: &internalpb.SearchRequest{CollectionID: collID, PartitionIDs: []int64{partID}},
+				mixCoord:      mixc,
+			}
+			return task.searchShard(ctx, nodeID, qn, channel)
+		},
+		"delete": func(mixc types.MixCoordClient) error {
+			stream := streamrpc.NewInMemoryStreamer[*internalpb.RetrieveResults](ctx, 1)
+			require.NoError(t, stream.Send(&internalpb.RetrieveResults{Status: delegatorStatus}))
+			dr := &deleteRunner{collectionID: collID, partitionIDs: []int64{partID}, mixCoord: mixc}
+			return dr.receiveQueryResult(ctx, stream, make(chan *deleteTask, 1))
+		},
+	}
+
+	for name, call := range paths {
+		t.Run(name+"/never loaded", func(t *testing.T) {
+			mixc := mocks.NewMockMixCoordClient(t)
+			mixc.EXPECT().ShowLoadPartitions(mock.Anything, mock.Anything).Return(&querypb.ShowPartitionsResponse{
+				Status: merr.Status(merr.WrapErrAsInputError(merr.WrapErrPartitionNotLoaded(partID))),
+			}, nil).Once()
+			err := call(mixc)
+			assert.ErrorIs(t, err, merr.ErrPartitionNotLoaded)
+			assert.Equal(t, merr.InputError, merr.GetErrorType(err))
+		})
+		t.Run(name+"/loading", func(t *testing.T) {
+			mixc := mocks.NewMockMixCoordClient(t)
+			mixc.EXPECT().ShowLoadPartitions(mock.Anything, mock.Anything).Return(&querypb.ShowPartitionsResponse{
+				Status:              merr.Success(),
+				PartitionIDs:        []int64{partID},
+				InMemoryPercentages: []int64{30},
+			}, nil).Once()
+			err := call(mixc)
+			assert.ErrorIs(t, err, merr.ErrPartitionNotLoaded)
+			assert.Equal(t, merr.SystemError, merr.GetErrorType(err))
+		})
 	}
 }
 

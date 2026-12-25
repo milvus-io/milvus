@@ -385,6 +385,65 @@ func (suite *ServiceSuite) TestShowCollections() {
 	suite.Equal(resp.GetStatus().GetCode(), merr.Code(merr.ErrServiceNotReady))
 }
 
+// A caller that asks about a collection or partition without load meta gets
+// 101/201 in every case. The error is an input error only if no load failure
+// is recorded: with a recorded failure QueryCoord dropped the load itself.
+func (suite *ServiceSuite) TestNotLoadedErrorType() {
+	suite.loadAll()
+	ctx := context.Background()
+	server := suite.server
+
+	check := func(status *commonpb.Status, sentinel error, expected merr.ErrorType) {
+		err := merr.Error(status)
+		suite.ErrorIs(err, sentinel)
+		suite.Equal(merr.Code(sentinel), status.GetCode())
+		suite.Equal(expected, merr.GetErrorType(err))
+	}
+
+	for _, collection := range suite.collections {
+		partition := suite.partitions[collection][0]
+		showCollections := func() *commonpb.Status {
+			resp, err := server.ShowLoadCollections(ctx, &querypb.ShowCollectionsRequest{CollectionIDs: []int64{collection}})
+			suite.NoError(err)
+			return resp.GetStatus()
+		}
+		showPartitions := func() *commonpb.Status {
+			resp, err := server.ShowLoadPartitions(ctx, &querypb.ShowPartitionsRequest{CollectionID: collection, PartitionIDs: []int64{partition}})
+			suite.NoError(err)
+			return resp.GetStatus()
+		}
+		shardLeaders := func() *commonpb.Status {
+			resp, err := server.GetShardLeaders(ctx, &querypb.GetShardLeadersRequest{CollectionID: collection})
+			suite.NoError(err)
+			return resp.GetStatus()
+		}
+
+		// a partition whose load is in progress is not "not loaded"
+		suite.updateCollectionStatus(ctx, collection, querypb.LoadStatus_Loading)
+		suite.True(merr.Ok(showPartitions()))
+
+		suite.NoError(suite.meta.CollectionManager.RemoveCollection(ctx, collection))
+
+		check(showCollections(), merr.ErrCollectionNotLoaded, merr.InputError)
+		check(showPartitions(), merr.ErrPartitionNotLoaded, merr.InputError)
+		check(shardLeaders(), merr.ErrCollectionNotLoaded, merr.InputError)
+
+		meta.GlobalFailedLoadCache.Put(collection, merr.WrapErrServiceMemoryLimitExceeded(100, 10))
+		for _, status := range []*commonpb.Status{showCollections(), shardLeaders()} {
+			check(status, merr.ErrCollectionNotLoaded, merr.SystemError)
+			suite.Contains(status.GetReason(), merr.ErrServiceMemoryLimitExceeded.Error())
+		}
+		check(showPartitions(), merr.ErrPartitionNotLoaded, merr.SystemError)
+		meta.GlobalFailedLoadCache.Remove(collection)
+	}
+
+	// not ready: the state is unknown, so nothing is blamed on the request
+	server.UpdateStateCode(commonpb.StateCode_Initializing)
+	resp, err := server.GetShardLeaders(ctx, &querypb.GetShardLeadersRequest{CollectionID: suite.collections[0]})
+	suite.NoError(err)
+	check(resp.GetStatus(), merr.ErrServiceNotReady, merr.SystemError)
+}
+
 func (suite *ServiceSuite) TestShowPartitions() {
 	suite.loadAll()
 	ctx := context.Background()
@@ -1157,14 +1216,21 @@ func (suite *ServiceSuite) TestReleaseCollection() {
 		suite.assertReleased(ctx, collection)
 	}
 
-	// Test release again
+	// Test release again. QueryCoord may have dropped the load meta itself and
+	// recorded why, for example on a load timeout: the user's release of the
+	// collection that is no longer loaded removes that record, after which the
+	// collection is not loaded because the user said so.
 	for _, collection := range suite.collections {
+		meta.GlobalFailedLoadCache.RecordRelease(collection, "load collection timeout")
+		suite.Equal(merr.SystemError, merr.GetErrorType(collectionNotLoadedError(collection)))
 		req := &querypb.ReleaseCollectionRequest{
 			CollectionID: collection,
 		}
 		resp, err := server.ReleaseCollection(ctx, req)
 		suite.NoError(err)
 		suite.Equal(commonpb.ErrorCode_Success, resp.ErrorCode)
+		suite.NoError(meta.GlobalFailedLoadCache.Get(collection))
+		suite.Equal(merr.InputError, merr.GetErrorType(collectionNotLoadedError(collection)))
 	}
 
 	// Test when server is not healthy

@@ -294,6 +294,10 @@ func (s *Server) initQueryCoord() error {
 	// Init metrics cache manager
 	s.metricsCacheManager = metricsinfo.NewMetricsCacheManager()
 
+	// Init load status cache, before the meta: the recovery records the
+	// collections that it releases
+	meta.GlobalFailedLoadCache = meta.NewFailedLoadCache()
+
 	// Init meta
 	s.nodeMgr = session.NewNodeManager()
 	s.nodeMgr.Start(s.ctx)
@@ -362,9 +366,6 @@ func (s *Server) initQueryCoord() error {
 		s.leaderCacheObserver.RegisterEvent,
 		func(collectionID int64) { s.targetObserver.TriggerUpdateCurrentTarget(collectionID) },
 	)
-
-	// Init load status cache
-	meta.GlobalFailedLoadCache = meta.NewFailedLoadCache()
 
 	RegisterDDLCallbacks(s)
 	log.Info("init querycoord done", zap.Int64("nodeID", paramtable.GetNodeID()), zap.String("Address", s.address))
