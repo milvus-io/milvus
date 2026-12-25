@@ -347,6 +347,24 @@ TEST_F(FileWriterTest, HighPriorityBufferedOverrideStillSyncs) {
     FileWriter::SetMode(FileWriter::WriteMode::BUFFERED);
 }
 
+TEST_F(FileWriterTest, FinishUsesCurrentWriterPool) {
+    FileWriter::SetMode(FileWriter::WriteMode::BUFFERED);
+    FileWriteWorkerPool::Configure(0);
+    auto reset = folly::makeGuard([] { FileWriteWorkerPool::Configure(0); });
+    for (bool enable : {true, false}) {
+        FileWriter writer((test_dir_ / "pool_refresh").string());
+        writer.SetFdatasyncOnFinish();
+        writer.Write("x", 1);
+        std::thread::id sync_thread;
+        FileWriterTestAccessor::SetSyncFileDataHook(
+            writer, [&] { sync_thread = std::this_thread::get_id(); });
+        FileWriteWorkerPool::Configure(enable ? 1 : 0);
+        EXPECT_EQ(writer.Finish(), 1);
+        EXPECT_NE(sync_thread, std::thread::id{});
+        EXPECT_EQ(sync_thread != std::this_thread::get_id(), enable);
+    }
+}
+
 TEST_F(FileWriterTest, FinishKeepsFdatasyncInWriterPool) {
     FileWriter::SetMode(FileWriter::WriteMode::BUFFERED);
     FileWriteWorkerPool::GetInstance().Configure(1);

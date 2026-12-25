@@ -70,11 +70,40 @@ SetThreadPoolMaxThreadsSize(const int size) {
     LOG_INFO("set thread pool max threads size: {}", size);
 }
 
+#ifdef __linux__
+std::shared_ptr<ThreadPool>
+ThreadPool::WorkerCreator() {
+    // A single unprioritized worker inherits the process startup nice.
+    // It only launches threads, never runs storage operations.
+    static auto creator = std::make_shared<ThreadPool>(0.0f, "SEGC_SPAWN");
+    return creator;
+}
+#endif
+
+void
+ThreadPool::SpawnWorker() {
+    // The caller holds mutex_ until the new thread is registered. Waiting
+    // on the future also propagates thread creation errors to Submit/Init.
+    auto spawn = [this] { threads_.emplace_back(&ThreadPool::Worker, this); };
+#ifdef __linux__
+    if (worker_creator_) {
+        worker_creator_->Submit(spawn).get();
+        return;
+    }
+#endif
+    spawn();
+}
+
 void
 ThreadPool::Init() {
+#ifdef __linux__
+    if (nice_value_ >= 0) {
+        worker_creator_ = WorkerCreator();
+    }
+#endif
     std::lock_guard<std::mutex> lock(mutex_);
     for (int i = 0; i < min_threads_size_; i++) {
-        threads_.emplace_back(&ThreadPool::Worker, this);
+        SpawnWorker();
         current_threads_size_++;
     }
 }

@@ -286,8 +286,6 @@ class FileWriter {
     std::string filename_{""};
     size_t file_size_{0};
 
-    bool use_writer_pool_{false};
-
     // for direct io
     bool use_direct_io_{false};
     void* aligned_buf_{nullptr};
