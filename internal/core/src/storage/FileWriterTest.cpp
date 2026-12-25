@@ -194,7 +194,8 @@ TEST_F(FileWriterTest, FinishReportsCloseFailure) {
     } catch (const SegcoreError& error) {
         EXPECT_EQ(error.get_error_code(), ErrorCode::FileWriteFailed);
     }
-    EXPECT_NO_THROW(writer->Finish());
+    // An already consumed descriptor cannot be closed again or report success.
+    EXPECT_THROW(writer->Finish(), SegcoreError);
 }
 
 TEST_F(FileWriterTest, FinishRetriesOnlyInterruptedSyncs) {
