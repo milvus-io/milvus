@@ -739,6 +739,9 @@ message Binlog {
   // valid element counts of the ArrayOfVector (VectorArray) fields in this
   // column group (zero included); see Statistics.valid_element_counts.
   map<int64, int64> field_valid_element_counts = 9;
+  // Optional breakdown of memory_size for a shared V3 column group.
+  // Each field contributes its own uncompressed Arrow slice bytes.
+  map<int64, int64> field_memory_sizes = 10;
 }
 
 message GetRecoveryInfoResponse {
@@ -2530,6 +2533,9 @@ message ColumnGroupStatistics {
   int64 group_id = 1;
   repeated int64 field_ids = 2;
   int64 memory_size = 3;
+  // Complete per-field contributions to memory_size across all writes.
+  // Absent for single-field groups and when any contribution is unknown.
+  map<int64, int64> field_memory_sizes = 4;
 }
 
 message LoadResourceStatistics {

@@ -365,6 +365,7 @@ func TestComputeManifestSegmentStats_TextLOB(t *testing.T) {
 	require.Len(t, groups, 2)
 	assert.Equal(t, []int64{common.RowIDField, common.TimeStampField, pk}, groups[0].GetFieldIds())
 	assert.Equal(t, int64(3*3*8), groups[0].GetMemorySize())
+	assert.Equal(t, map[int64]int64{common.RowIDField: 24, common.TimeStampField: 24, pk: 24}, groups[0].FieldMemorySizes)
 	assert.Equal(t, []int64{text}, groups[1].GetFieldIds())
 	assert.Equal(t, textBytes, groups[1].GetMemorySize())
 	assert.Equal(t, textBytes+3*3*8, stats.GetInsertBinlogSize())

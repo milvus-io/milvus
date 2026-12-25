@@ -218,6 +218,8 @@ func (s *PackWriterV3Suite) TestTextFieldLogicalSizesAcrossSegmentSplits() {
 		_, _, _, _, committed, _, stats, err := w.Write(s.ctx, pack)
 		s.Require().NoError(err)
 		s.Require().NotEqual(manifest, committed)
+		group := stats.GetLoadResource().GetColumnGroups()[0]
+		s.Require().True(storagecommon.FieldMemorySizesComplete(group.FieldIds, group.MemorySize, group.FieldMemorySizes))
 		sizes := stats.GetFieldLogicalSizes()
 		s.Require().True(storage.FieldLogicalSizesCover(sizes, int64(end-start)))
 		return sizes

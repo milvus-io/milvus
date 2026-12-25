@@ -18,6 +18,7 @@ package storagecommon
 
 import (
 	"cmp"
+	"maps"
 	"math"
 	"slices"
 	"strconv"
@@ -141,6 +142,7 @@ func indexColumnGroupStatistics(logicalGroups []*datapb.ColumnGroupStatistics) (
 			if merged.GetMemorySize() > math.MaxInt64-group.GetMemorySize() {
 				return nil, merr.WrapErrDataIntegrityMsg("column-group memory size overflows for fields %v", group.GetFieldIds())
 			}
+			AccumulateFieldMemorySizes(merged, group.MemorySize, group.FieldMemorySizes, false)
 			merged.MemorySize += group.GetMemorySize()
 			merged.GroupId = min(merged.GetGroupId(), id)
 		} else {
@@ -166,4 +168,40 @@ func columnGroupFieldKey(fields []int64) (string, error) {
 		parts[i] = strconv.FormatInt(field, 10)
 	}
 	return strings.Join(parts, ","), nil
+}
+
+// FieldMemorySizesComplete checks the breakdown against the group's own
+// accounting. Subtracting from the total also avoids overflowing a sum.
+func FieldMemorySizesComplete(fields []int64, total int64, sizes map[int64]int64) bool {
+	if len(fields) == 0 || len(sizes) != len(fields) {
+		return false
+	}
+	for _, id := range fields {
+		n, ok := sizes[id]
+		if !ok || n < 0 || n > total {
+			return false
+		}
+		total -= n
+	}
+	return total == 0
+}
+
+// AccumulateFieldMemorySizes runs before adding the contribution to MemorySize.
+// A missing historical breakdown stays unknown, even for a zero-byte prefix.
+func AccumulateFieldMemorySizes(group *datapb.ColumnGroupStatistics, total int64, sizes map[int64]int64, first bool) {
+	if len(group.FieldIds) < 2 || !FieldMemorySizesComplete(group.FieldIds, total, sizes) {
+		group.FieldMemorySizes = nil
+		return
+	}
+	if first {
+		group.FieldMemorySizes = maps.Clone(sizes)
+		return
+	}
+	if group.MemorySize > math.MaxInt64-total || !FieldMemorySizesComplete(group.FieldIds, group.MemorySize, group.FieldMemorySizes) {
+		group.FieldMemorySizes = nil
+		return
+	}
+	for id, size := range sizes {
+		group.FieldMemorySizes[id] += size
+	}
 }

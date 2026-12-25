@@ -93,12 +93,13 @@ func TestBuildCompactionOutputStats_NullCounts(t *testing.T) {
 	t.Run("packed writer shape", func(t *testing.T) {
 		insertLogs := []*datapb.FieldBinlog{
 			{FieldID: 0, ChildFields: []int64{100, 101}, Binlogs: []*datapb.Binlog{
-				{EntriesNum: 10, MemorySize: 64, FieldNullCounts: map[int64]int64{100: 3, 101: 0}},
-				{EntriesNum: 10, MemorySize: 64, FieldNullCounts: map[int64]int64{100: 1, 101: 0}},
+				{EntriesNum: 10, MemorySize: 64, FieldMemorySizes: map[int64]int64{100: 24, 101: 40}, FieldNullCounts: map[int64]int64{100: 3, 101: 0}},
+				{EntriesNum: 10, MemorySize: 64, FieldMemorySizes: map[int64]int64{100: 30, 101: 34}, FieldNullCounts: map[int64]int64{100: 1, 101: 0}},
 			}},
 		}
 		s := buildCompactionOutputStats(insertLogs, nil, nil, 0)
 		assert.Equal(t, map[int64]int64{100: 4, 101: 0}, s.GetNullCounts())
+		assert.Equal(t, map[int64]int64{100: 54, 101: 74}, s.LoadResource.ColumnGroups[0].FieldMemorySizes)
 	})
 	t.Run("l0 delta-only output has no entries", func(t *testing.T) {
 		deltalogs := []*datapb.FieldBinlog{

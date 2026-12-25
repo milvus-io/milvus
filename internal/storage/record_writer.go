@@ -259,6 +259,7 @@ type v3BatchStats struct {
 	rowNum                  int64
 	writtenUncompressed     uint64
 	columnGroupUncompressed map[typeutil.UniqueID]uint64
+	fieldUncompressed       []uint64 // indexed like logicalLayout.columns
 	logicalLayout           *logicalSizeLayout
 	fieldLogicalSizes       *datapb.FieldLogicalSizes
 }
@@ -272,18 +273,13 @@ func (s *v3BatchStats) writeBatch(rec arrow.Record, schema *schemapb.CollectionS
 		s.logicalLayout = newLogicalSizeLayout(schema, schema, nil)
 	}
 	batch := s.logicalLayout.newBatch(rows)
-	groupBytes := make([]uint64, len(groups))
+	fieldBytes := make([]uint64, rec.NumCols())
 	var batchBytes uint64
 	for i, a := range rec.Columns() {
 		s.logicalLayout.columns[i].measure(batch, a)
 		n := calculateActualDataSize(a)
+		fieldBytes[i] = n
 		batchBytes += n
-		for j, group := range groups {
-			if lo.Contains(group.Columns, i) {
-				groupBytes[j] += n
-				break
-			}
-		}
 	}
 	if err := write(batchBytes); err != nil {
 		return err
@@ -291,8 +287,16 @@ func (s *v3BatchStats) writeBatch(rec arrow.Record, schema *schemapb.CollectionS
 	s.fieldLogicalSizes = AppendFieldLogicalSizes(s.fieldLogicalSizes, s.rowNum, batch, rows)
 	s.rowNum += rows
 	s.writtenUncompressed += batchBytes
-	for j, group := range groups {
-		s.columnGroupUncompressed[group.GroupID] += groupBytes[j]
+	if s.fieldUncompressed == nil {
+		s.fieldUncompressed = make([]uint64, len(fieldBytes))
+	}
+	for _, group := range groups {
+		var groupBytes uint64
+		for _, col := range group.Columns {
+			groupBytes += fieldBytes[col]
+			s.fieldUncompressed[col] += fieldBytes[col]
+		}
+		s.columnGroupUncompressed[group.GroupID] += groupBytes
 	}
 	return nil
 }
@@ -307,6 +311,19 @@ func (s *v3BatchStats) GetWrittenUncompressed() uint64 { return s.writtenUncompr
 
 func (s *v3BatchStats) GetColumnGroupWrittenUncompressed(columnGroup typeutil.UniqueID) uint64 {
 	return s.columnGroupUncompressed[columnGroup]
+}
+
+// GetFieldMemorySizes reports the same slice bytes used for the group total.
+// Single-column groups already store their only field's size in MemorySize.
+func (s *v3BatchStats) GetFieldMemorySizes(group storagecommon.ColumnGroup) map[int64]int64 {
+	if len(group.Fields) < 2 || len(s.fieldUncompressed) == 0 {
+		return nil
+	}
+	sizes := make(map[int64]int64, len(group.Fields))
+	for _, i := range group.Columns {
+		sizes[s.logicalLayout.columns[i].id] = int64(s.fieldUncompressed[i])
+	}
+	return sizes
 }
 
 type packedRecordBatchWriter struct {

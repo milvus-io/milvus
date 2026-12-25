@@ -890,3 +890,52 @@ func TestPackedWritersRecordValidElementCounts(t *testing.T) {
 		})
 	}
 }
+
+func TestStatisticsCollectorSharedFieldMemorySizes(t *testing.T) {
+	log := func(sizes map[int64]int64) *datapb.FieldBinlog {
+		return &datapb.FieldBinlog{FieldID: 7, ChildFields: []int64{101, 102}, Binlogs: []*datapb.Binlog{{
+			MemorySize: 50, EntriesNum: 10, FieldMemorySizes: sizes,
+		}}}
+	}
+	digest := func(c *StatisticsCollector, fb *datapb.FieldBinlog) {
+		c.Digest(map[int64]*datapb.FieldBinlog{7: fb}, nil, 0, 10, 1, 2)
+	}
+	first := log(map[int64]int64{101: 50, 102: 0})
+	second := log(map[int64]int64{101: 30, 102: 20})
+	c := NewStatisticsCollector()
+	digest(c, first)
+	before := c.Publish()
+	raw, err := proto.Marshal(before)
+	require.NoError(t, err)
+	persisted := &datapb.Statistics{}
+	require.NoError(t, proto.Unmarshal(raw, persisted))
+	restored := NewStatisticsCollectorFromStats(persisted, 10)
+	cloned := restored.Clone()
+	digest(cloned, second)
+	want := map[int64]int64{101: 80, 102: 20}
+	got := cloned.Publish().LoadResource.ColumnGroups[0]
+	require.Equal(t, want, got.FieldMemorySizes)
+	require.EqualValues(t, 100, got.MemorySize)
+	require.True(t, proto.Equal(before, restored.Publish()))
+	require.True(t, proto.Equal(before, persisted))
+	require.Equal(t, want, BuildStatsFromFieldBinlogs([]*datapb.FieldBinlog{first, second}, nil, nil, nil).LoadResource.ColumnGroups[0].FieldMemorySizes)
+	require.EqualValues(t, 50, first.Binlogs[0].FieldMemorySizes[101])
+
+	for _, seed := range []*datapb.Statistics{nil, {InsertBinlogSize: 50}} {
+		recovered := NewStatisticsCollectorFromStats(seed, 10)
+		digest(recovered, second)
+		require.Empty(t, recovered.Publish().LoadResource.ColumnGroups[0].FieldMemorySizes)
+	}
+	for _, missing := range []*datapb.FieldBinlog{log(nil), log(map[int64]int64{101: 50}), log(map[int64]int64{101: 50, 102: 1})} {
+		for _, sequence := range [][]*datapb.FieldBinlog{{missing, second}, {first, missing, second}} {
+			c := NewStatisticsCollector()
+			for i, fb := range sequence {
+				digest(c, fb)
+				c = NewStatisticsCollectorFromStats(c.Publish(), int64(i+1)*10)
+			}
+			group := c.Publish().LoadResource.ColumnGroups[0]
+			require.Empty(t, group.FieldMemorySizes)
+			require.EqualValues(t, 50*len(sequence), group.MemorySize)
+		}
+	}
+}
