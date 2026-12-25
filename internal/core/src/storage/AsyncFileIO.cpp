@@ -177,17 +177,17 @@ AsyncFileIO::Write(int fd,
         "Async write length or offset exceeds kernel result/range limits");
     token = folly::cancellation_token_merge(
         token, co_await folly::coro::co_current_cancellation_token);
-    const auto load_priority = priority == io::Priority::HIGH
-                                   ? proto::common::HIGH
-                                   : proto::common::LOW;
+    if (!order) {
+        const auto load_priority = priority == io::Priority::HIGH
+                                       ? proto::common::HIGH
+                                       : proto::common::LOW;
+        order = GetLoadOrder(
+            co_await folly::coro::co_current_executor, nullptr, load_priority);
+    }
 #ifdef __linux__
     if (ring_) {
         io_uring_sqe sqe{};
         io_uring_prep_write(&sqe, fd, data, bytes, offset);
-        if (!order)
-            order = GetLoadOrder(co_await folly::coro::co_current_executor,
-                                 nullptr,
-                                 load_priority);
         if (priority == io::Priority::LOW &&
             order->priority == LoadSchedulingPriority::Low &&
             low_priority_idle.load(std::memory_order_relaxed)) {
@@ -201,17 +201,16 @@ AsyncFileIO::Write(int fd,
                   "Async file write cancelled before submission");
     }
     int result = 0;
-    co_await RunLocalFileIOAsync(
-        [&] {
-            if (token.isCancellationRequested()) {
-                result = -ECANCELED;
-                return;
-            }
-            const auto written =
-                pwrite(fd, data, bytes, static_cast<off_t>(offset));
-            result = written < 0 ? -errno : static_cast<int>(written);
-        },
-        load_priority);
+    auto write = [&]() -> folly::coro::Task<void> {
+        if (token.isCancellationRequested()) {
+            result = -ECANCELED;
+            co_return;
+        }
+        const auto written =
+            pwrite(fd, data, bytes, static_cast<off_t>(offset));
+        result = written < 0 ? -errno : static_cast<int>(written);
+    };
+    co_await RunLocalFileIOAsync(write(), *order);
     co_return result;
 }
 
