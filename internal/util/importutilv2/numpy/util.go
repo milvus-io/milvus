@@ -62,6 +62,7 @@ func CreateReaders(ctx context.Context, cm storage.ChunkManager, schema *schemap
 	// this loop is for "how many fields are provided?"
 	readFields := make(map[string]int64)
 	readers := make(map[int64]storage.FileReader)
+	allowInsertAutoID, _ := pkgcommon.IsAllowInsertAutoID(schema.GetProperties()...)
 	for name, path := range nameToPath {
 		field, ok := nameToField[name]
 		if !ok {
@@ -69,8 +70,8 @@ func CreateReaders(ctx context.Context, cm storage.ChunkManager, schema *schemap
 			continue
 		}
 
-		// auto-id field must not provided
-		if typeutil.IsAutoPKField(field) {
+		// auto-id field must not be provided unless allow_insert_auto_id is enabled
+		if typeutil.IsAutoPKField(field) && !allowInsertAutoID {
 			return nil, merr.WrapErrImportFailed(
 				fmt.Sprintf("the primary key '%s' is auto-generated, no need to provide", field.GetName()))
 		}
