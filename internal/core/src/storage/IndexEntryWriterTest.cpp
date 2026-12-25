@@ -18,6 +18,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -30,6 +31,7 @@
 #include <folly/executors/InlineExecutor.h>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <system_error>
@@ -44,6 +46,7 @@
 #include "common/Common.h"
 #include "common/EasyAssert.h"
 #include "common/Utils.h"
+#include "common/ValidityView.h"
 #include "filemanager/InputStream.h"
 #include "test_utils/Constants.h"
 #include "milvus-storage/filesystem/fs.h"
@@ -55,6 +58,7 @@
 #include "storage/RemoteInputStream.h"
 #include "storage/RemoteOutputStream.h"
 #include "storage/ThreadPools.h"
+#include "storage/VoeStream.h"
 
 using namespace milvus::storage;
 using milvus::LoadSchedulingPriority;
@@ -360,6 +364,7 @@ class RecordingInputStream : public milvus::InputStream {
         : base_(std::move(base)) {
     }
 
+    // Inspect only after the reader has drained its parallel slices.
     const std::vector<ReadRange>&
     ReadRanges() const {
         return read_ranges_;
@@ -392,7 +397,10 @@ class RecordingInputStream : public milvus::InputStream {
 
     size_t
     ReadAt(void* ptr, size_t offset, size_t size) override {
-        read_ranges_.push_back({offset, size});
+        {
+            std::lock_guard lock(mutex_);
+            read_ranges_.push_back({offset, size});
+        }
         return base_->ReadAt(ptr, offset, size);
     }
 
@@ -403,6 +411,7 @@ class RecordingInputStream : public milvus::InputStream {
 
  private:
     std::shared_ptr<milvus::InputStream> base_;
+    std::mutex mutex_;
     std::vector<ReadRange> read_ranges_;
 };
 
@@ -588,6 +597,223 @@ TEST_F(IndexEntryWriterV3Test, SmallMemoryEntryRoundtrip) {
 
     auto entry = reader->ReadEntry("small_entry");
     VerifyPattern(entry.data, entry_size);
+}
+
+TEST_F(IndexEntryWriterV3Test, VoeReadsOnlyCellsCoveringLogicalRange) {
+    constexpr int64_t full_bytes = 1 << 20;
+    const std::string first_path = kV3FilePath + "_voe_first";
+    const std::string last_path = kV3FilePath + "_voe_last";
+    int64_t boundary;
+    int64_t next_offset;
+    {
+        std::vector<uint8_t> bits(full_bytes, 0);
+        bits.back() = 0x80;
+        const uint8_t offsets[] = {0, 2, 2};
+        IndexEntryDirectStreamWriter packed(CreateOutputStream(first_path));
+        VoeFileWriter writer(packed);
+        boundary = writer.WriteCell("A", "part", 0, full_bytes * 8, bits);
+        next_offset = writer.WriteCell("B", "off", 0, 3, offsets);
+        writer.WriteCell("empty_array_offsets", "anchor", 0, 1, {offsets, 1});
+        writer.Finish();
+    }
+    {
+        const uint8_t offsets[] = {2, 3};
+        const uint8_t bits = 0x06;
+        IndexEntryDirectStreamWriter packed(CreateOutputStream(last_path));
+        VoeFileWriter writer(packed);
+        writer.WriteCell("B", "off", next_offset, 2, offsets);
+        writer.WriteCell("A", "part", boundary, 3, {&bits, 1});
+        writer.Finish();
+    }
+
+    auto first =
+        std::make_shared<RecordingInputStream>(CreateInputStream(first_path));
+    auto last =
+        std::make_shared<RecordingInputStream>(CreateInputStream(last_path));
+    // The manifest file order need not match the stream order.
+    VoeDirectory files;
+    std::shared_ptr<IndexEntryReader> reader =
+        IndexEntryReader::Open(last, GetFileSize(last_path));
+    ASSERT_TRUE(reader->IndexMeta().contains("voe"));
+    files.AddFile(reader);
+    EXPECT_TRUE(reader->IndexMeta().is_null());
+    const auto bytes = files.MemoryUsage();
+    EXPECT_GT(bytes, 0);
+    EXPECT_THROW(VoeStream::Open(files, "A", boundary + 3),
+                 milvus::SegcoreError);
+    files.AddFile(IndexEntryReader::Open(first, GetFileSize(first_path)));
+    EXPECT_GT(files.MemoryUsage(), bytes);
+    const size_t first_metadata = first->ReadRanges().size();
+    const size_t last_metadata = last->ReadRanges().size();
+    auto validity = VoeStream::Open(files, "A", boundary + 3);
+    auto offsets = VoeStream::Open(files, "B", 5);
+    ASSERT_TRUE(validity);
+    ASSERT_TRUE(offsets);
+    EXPECT_FALSE(VoeStream::Open(files, "absent", 1));
+    EXPECT_NO_THROW(validity->ReadCells(boundary + 3, boundary + 3, {}));
+    EXPECT_THROW(validity->ReadCells(-1, 1, {}), milvus::SegcoreError);
+    EXPECT_THROW(validity->ReadCells(0, 1, {}), milvus::SegcoreError);
+    EXPECT_THROW(offsets->ReadOffsets(1, 0, {}), milvus::SegcoreError);
+    EXPECT_THROW(
+        offsets->ReadOffsets(0, std::numeric_limits<int64_t>::max(), {}),
+        milvus::SegcoreError);
+    EXPECT_EQ(first->ReadRanges().size(), first_metadata);
+    EXPECT_EQ(last->ReadRanges().size(), last_metadata);
+
+    // Packed bits are a test payload. The stream directory only uses positions.
+    std::vector<bool> result;
+    validity->ReadCells(
+        boundary - 1,
+        boundary + 2,
+        [&](std::span<const uint8_t> data, int64_t begin, int64_t end) {
+            ASSERT_GE(begin, 0);
+            ASSERT_LE(end, static_cast<int64_t>(data.size()) * 8);
+            const auto bits = milvus::ValidityView::FromPacked(data.data());
+            for (auto i = begin; i < end; ++i) {
+                result.push_back(bits[i]);
+            }
+        });
+    EXPECT_EQ(result, (std::vector<bool>{true, false, true}));
+    size_t head_bytes = 0;
+    for (size_t i = first_metadata; i < first->ReadRanges().size(); ++i) {
+        const auto range = first->ReadRanges()[i];
+        EXPECT_GE(range.offset, MILVUS_V3_MAGIC_SIZE);
+        EXPECT_LE(range.offset + range.size, MILVUS_V3_MAGIC_SIZE + full_bytes);
+        head_bytes += range.size;
+    }
+    EXPECT_EQ(head_bytes, full_bytes);
+    ASSERT_EQ(last->ReadRanges().size(), last_metadata + 1);
+    EXPECT_EQ(last->ReadRanges().back().offset, MILVUS_V3_MAGIC_SIZE + 2);
+    EXPECT_EQ(last->ReadRanges().back().size, 1);
+
+    std::vector<uint8_t> bounds;
+    const auto collect = [&](std::span<const uint8_t> data,
+                             int64_t begin,
+                             int64_t end) {
+        ASSERT_GE(begin, 0);
+        ASSERT_LE(end, static_cast<int64_t>(data.size()));
+        bounds.insert(bounds.end(), data.begin() + begin, data.begin() + end);
+    };
+    offsets->ReadOffsets(
+        2, 3, collect);  // offsets[2] and offsets[3] live in different files.
+    EXPECT_EQ(bounds, (std::vector<uint8_t>{2, 2}));
+    const auto first_reads = first->ReadRanges().size();
+    bounds.clear();
+    offsets->ReadOffsets(3, 4, collect);
+    EXPECT_EQ(bounds, (std::vector<uint8_t>{2, 3}));
+    EXPECT_EQ(first->ReadRanges().size(), first_reads);
+
+    bounds.clear();
+    auto empty_offsets = VoeStream::Open(files, "empty_array_offsets", 1);
+    ASSERT_TRUE(empty_offsets);
+    empty_offsets->ReadOffsets(0, 0, collect);
+    EXPECT_EQ(bounds, (std::vector<uint8_t>{0}));
+}
+
+TEST_F(IndexEntryWriterV3Test, VoeRejectsInvalidRangeDirectoriesBeforeDataIO) {
+    const std::string path = kV3FilePath + "_voe_directory";
+    nlohmann::json streams = {
+        {"missing_head", {{"x", {1, 3}}}},
+        {"missing_tail", {{"x", {0, 2}}}},
+        {"gap", {{"x", {0, 1}}, {"y", {2, 3}}}},
+        {"overlap", {{"x", {0, 2}}, {"y", {1, 3}}}},
+        {"empty_cell", {{"x", {0, 0}}}},
+        {"reserved", {{"__meta__", {0, 3}}}},
+        {"missing_entry", {{"z", {0, 3}}}},
+        {"fraction", {{"x", {0, 3.0}}}},
+        {"overflow", {{"x", {0, std::numeric_limits<uint64_t>::max()}}}},
+        {"wrong_shape", {{"x", {0}}}}};
+    {
+        IndexEntryDirectStreamWriter writer(CreateOutputStream(path));
+        const uint8_t data = 0;
+        writer.WriteEntry("x", &data, 1);
+        writer.WriteEntry("y", &data, 1);
+        auto mixed = streams;
+        mixed["valid"] = {{"x", {0, 3}}};
+        writer.PutMeta("voe", mixed);
+        writer.Finish();
+    }
+    auto input =
+        std::make_shared<RecordingInputStream>(CreateInputStream(path));
+    VoeDirectory files;
+    files.AddFile(IndexEntryReader::Open(input, GetFileSize(path)));
+    const auto metadata_reads = input->ReadRanges().size();
+    ASSERT_TRUE(VoeStream::Open(files, "valid", 3));
+    for (const auto& [name, ranges] : streams.items()) {
+        SCOPED_TRACE(name);
+        try {
+            (void)VoeStream::Open(files, name, 3);
+            FAIL() << "Invalid Cell directory accepted";
+        } catch (const milvus::SegcoreError& error) {
+            EXPECT_EQ(error.get_error_code(),
+                      milvus::ErrorCode::DataFormatBroken);
+        }
+    }
+    EXPECT_EQ(input->ReadRanges().size(), metadata_reads);
+}
+
+TEST_F(IndexEntryWriterV3Test, VoePropagatesEntryFailuresBeforeDelivery) {
+    const std::string path = kV3FilePath + "_voe_failure";
+    const uint8_t value = 0;
+    {
+        IndexEntryDirectStreamWriter packed(CreateOutputStream(path));
+        VoeFileWriter writer(packed);
+        writer.WriteCell("A", "a", 0, 1, {&value, 1});
+        writer.WriteCell("A", "b", 1, 1, {&value, 1});
+        writer.Finish();
+    }
+    {
+        std::fstream file(GetRootPath() + "/" + path,
+                          std::ios::in | std::ios::out | std::ios::binary);
+        file.seekp(MILVUS_V3_MAGIC_SIZE + 1);
+        file.put(1);
+        ASSERT_TRUE(file.good());
+    }
+    const auto verify = [&](std::shared_ptr<milvus::InputStream> input,
+                            milvus::ErrorCode expected) {
+        VoeDirectory files;
+        files.AddFile(IndexEntryReader::Open(input, GetFileSize(path)));
+        auto stream = VoeStream::Open(files, "A", 2);
+        ASSERT_TRUE(stream);
+        int delivered = 0;
+        try {
+            stream->ReadCells(0, 2, [&](auto, auto, auto) { ++delivered; });
+            FAIL() << "Expected the second Cell to fail";
+        } catch (const milvus::SegcoreError& error) {
+            EXPECT_EQ(error.get_error_code(), expected);
+        }
+        EXPECT_EQ(delivered, 1);
+    };
+    verify(CreateInputStream(path), milvus::ErrorCode::DataFormatBroken);
+    auto short_read = std::make_shared<DelayedFailingInputStream>(
+        CreateInputStream(path),
+        std::vector<DelayedFailingInputStream::Rule>{
+            {MILVUS_V3_MAGIC_SIZE + 1, std::chrono::milliseconds(0), true}});
+    verify(short_read, milvus::ErrorCode::FileReadFailed);
+}
+
+TEST_F(IndexEntryWriterV3Test, VoeFailedFileCannotFinish) {
+    const std::string path = kV3FilePath + "_voe_write_failure";
+    const uint8_t data = 0;
+    IndexEntryDirectStreamWriter packed(CreateOutputStream(path));
+    VoeFileWriter writer(packed);
+    EXPECT_EQ(writer.WriteCell("A", "x", 0, 1, {&data, 1}), 1);
+    EXPECT_THROW(writer.WriteCell("B", "x", 0, 1, {&data, 1}),
+                 milvus::SegcoreError);
+    EXPECT_THROW(writer.Finish(), milvus::SegcoreError);
+    EXPECT_THROW(writer.WriteCell("A", "y", 1, 1, {&data, 1}),
+                 milvus::SegcoreError);
+
+    for (const auto [begin, count] : {std::pair<int64_t, int64_t>{0, 0},
+                                      {std::numeric_limits<int64_t>::max(), 1},
+                                      {-1, 1}}) {
+        IndexEntryDirectStreamWriter invalid(
+            CreateOutputStream(path + "_range"));
+        VoeFileWriter file(invalid);
+        EXPECT_THROW(file.WriteCell("A", "part", begin, count, {&data, 1}),
+                     milvus::SegcoreError);
+        EXPECT_THROW(file.Finish(), milvus::SegcoreError);
+    }
 }
 
 TEST_F(IndexEntryWriterV3Test, LargeMemoryEntryRoundtrip) {
@@ -1204,6 +1430,30 @@ class IndexEntryEncryptedV3Test : public IndexEntryWriterV3Test {
 
     std::shared_ptr<MockCipherPlugin> mock_cipher_;
 };
+
+TEST_F(IndexEntryEncryptedV3Test, VoeUsesRegisteredAndTaskKeys) {
+    auto context = PluginLoader::GetInstance().registerCipherPluginContext(
+        1, 100, "test-key");
+    ASSERT_EQ(context->key, nullptr);
+    const uint8_t bits = 0x05;
+    const VoeFileWriter::Input stream{"validity/101", 3, &bits, nullptr};
+    const auto write = [&](const std::string& path) {
+        VoeFileWriter::Write(fs_, path, context.get(), {&stream, 1});
+        auto reader = IndexEntryReader::Open(
+            CreateInputStream(path), GetFileSize(path), 100);
+        ASSERT_TRUE(std::holds_alternative<EncryptedEntrySource>(
+            reader->Directory().At("p0").source));
+        const auto entry = reader->ReadEntry("p0");
+        ASSERT_EQ(entry.data.size(), 1);
+        EXPECT_EQ(entry.data[0], bits);
+    };
+    write("voe/registered");
+    char key[] = "test-key";
+    context->key = key;
+    write("voe/task");
+    key[0] = '\0';
+    EXPECT_THROW(write("voe/empty"), milvus::SegcoreError);
+}
 
 TEST_F(IndexEntryEncryptedV3Test, EncryptedSmallEntryRoundtrip) {
     const std::string file_path = kV3FilePath + "_enc_small";

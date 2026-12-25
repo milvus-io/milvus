@@ -447,7 +447,7 @@ void
 IndexEntryReader::ValidateMagic() {
     CheckCancelled("IndexEntryReader::ValidateMagic");
     char magic_buf[MILVUS_V3_MAGIC_SIZE];
-    size_t bytes_read = input_->ReadAt(magic_buf, 0, MILVUS_V3_MAGIC_SIZE);
+    size_t bytes_read = Input()->ReadAt(magic_buf, 0, MILVUS_V3_MAGIC_SIZE);
     CheckCancelled("IndexEntryReader::ValidateMagic");
     if (!(bytes_read == MILVUS_V3_MAGIC_SIZE)) {
         ThrowInfo(ErrorCode::FileReadFailed, "Failed to read V3 magic number");
@@ -460,7 +460,7 @@ IndexEntryReader::ValidateMagic() {
 void
 IndexEntryReader::ReadFooterAndDirectory() {
     std::tie(directory_, encryption_) =
-        ReadIndexEntryDirectory(input_, file_size_, cancellation_token_);
+        ReadIndexEntryDirectory(Input(), file_size_, cancellation_token_);
 }
 
 void
@@ -542,7 +542,7 @@ IndexEntryReader::ReadPlainEntry(const EntryMeta& meta) {
     if (meta.plaintext_size <= kEntryDownloadRangeSize) {
         auto read =
             folly::via(&ThreadPools::GetExecutor(priority_), [&] {
-                return input_->ReadAt(
+                return Input()->ReadAt(
                     result.data.data(), pm.remote_offset, meta.plaintext_size);
             }).semi();
         const auto n = co_await folly::coro::co_withCancellation(
@@ -578,9 +578,9 @@ IndexEntryReader::ReadPlainEntry(const EntryMeta& meta) {
                         ThrowIfCancelled(cancellation_token,
                                          "IndexEntryReader::ReadPlainEntry");
                         size_t n =
-                            input_->ReadAt(dest + this_offset,
-                                           pm.remote_offset + this_offset,
-                                           len);
+                            Input()->ReadAt(dest + this_offset,
+                                            pm.remote_offset + this_offset,
+                                            len);
                         ThrowIfCancelled(cancellation_token,
                                          "IndexEntryReader::ReadPlainEntry");
                         if (!(n == len)) {
@@ -642,9 +642,9 @@ IndexEntryReader::ReadEncryptedEntry(const EntryMeta& meta) {
                             cancellation_token,
                             "IndexEntryReader::ReadEncryptedEntry");
                         std::vector<uint8_t> cipher(slice.remote_bytes);
-                        size_t n = input_->ReadAt(cipher.data(),
-                                                  slice.remote_offset,
-                                                  slice.remote_bytes);
+                        size_t n = Input()->ReadAt(cipher.data(),
+                                                   slice.remote_offset,
+                                                   slice.remote_bytes);
                         ThrowIfCancelled(
                             cancellation_token,
                             "IndexEntryReader::ReadEncryptedEntry");
@@ -762,9 +762,9 @@ IndexEntryReader::SubmitEntryDownloadTasks(
                             cancellation_token,
                             "IndexEntryReader::ReadEntriesToFiles");
                         std::vector<uint8_t> cipher(slice.remote_bytes);
-                        size_t n = input_->ReadAt(cipher.data(),
-                                                  slice.remote_offset,
-                                                  slice.remote_bytes);
+                        size_t n = Input()->ReadAt(cipher.data(),
+                                                   slice.remote_offset,
+                                                   slice.remote_bytes);
                         ThrowIfCancelled(
                             cancellation_token,
                             "IndexEntryReader::ReadEntriesToFiles");
@@ -830,7 +830,7 @@ IndexEntryReader::SubmitEntryDownloadTasks(
                                    cancellation_token,
                                    "IndexEntryReader::ReadEntriesToFiles");
                                std::vector<uint8_t> buf(len);
-                               size_t n = input_->ReadAt(
+                               size_t n = Input()->ReadAt(
                                    buf.data(), this_src_offset, len);
                                ThrowIfCancelled(
                                    cancellation_token,
@@ -956,7 +956,7 @@ IndexEntryReader::SubmitEntryStreamDownloadTasks(
     std::vector<folly::SemiFuture<folly::Unit>>& futures,
     EntryStreamFailure& failure) {
     auto& pool = ThreadPools::GetExecutor(priority_);
-    auto input = input_;
+    auto input = Input();
     const auto caller_token =
         co_await folly::coro::co_current_cancellation_token;
     const auto cancellation_token = folly::cancellation_token_merge(
@@ -1365,7 +1365,7 @@ IndexEntryReader::ReadPlainEntryStream(
                                    size_t seq) {
         return PlainStreamSliceBytes(entry_size, slice_size, num_slices, seq);
     };
-    auto input = input_;
+    auto input = Input();
     auto cancellation_token = cancellation_token_;
     auto load_slice = [input,
                        pm,
@@ -1414,7 +1414,7 @@ IndexEntryReader::ReadEncryptedEntryStream(
                    "Encrypted stream budget size overflow");
         return cipher_len + 2 * plain_len;
     };
-    auto input = input_;
+    auto input = Input();
     auto cipher_plugin = cipher_plugin_;
     int64_t ez_id = encryption_->ez_id;
     int64_t collection_id = collection_id_;

@@ -96,6 +96,16 @@ class IndexEntryReader {
     void
     SetLoadContext(const OpContext* context, folly::CancellationToken token);
 
+    // Before sharing the reader, release its metadata handle and reopen the
+    // same immutable file on demand. A stream download shares one handle.
+    void
+    SetInputFactory(
+        std::function<std::shared_ptr<milvus::InputStream>()> open) {
+        AssertInfo(open, "Missing index entry input factory");
+        open_input_ = std::move(open);
+        input_.reset();
+    }
+
     Entry
     ReadEntry(const std::string& name);
 
@@ -158,6 +168,13 @@ class IndexEntryReader {
     const nlohmann::json&
     IndexMeta() const noexcept {
         return metadata_;
+    }
+
+    // Before sharing a reader whose consumer owns its decoded metadata.
+    nlohmann::json
+    TakeIndexMeta() {
+        small_entry_cache_.erase(MILVUS_V3_META_ENTRY_NAME);
+        return std::move(metadata_);
     }
 
     IndexEntryReader(const IndexEntryReader&) = delete;
@@ -277,7 +294,13 @@ class IndexEntryReader {
     void
     FinalizeEntryStreamDownload(EntryStreamDownloadState& state);
 
+    std::shared_ptr<milvus::InputStream>
+    Input() const {
+        return input_ ? input_ : open_input_();
+    }
+
     std::shared_ptr<milvus::InputStream> input_;
+    std::function<std::shared_ptr<milvus::InputStream>()> open_input_;
     int64_t file_size_ = 0;
     int64_t collection_id_ = 0;
     ThreadPoolPriority priority_ = ThreadPoolPriority::HIGH;
