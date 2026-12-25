@@ -28,13 +28,22 @@ import requests
 import urllib3
 from base.client_v2_base import TestMilvusClientV2Base
 from common import common_func as cf
+from common.compaction_utils import (
+    expected_pk_policy,
+    is_milvus_30,
+    management_get,
+    strict_pk_snapshot,
+    writes_segment_indexes_to_manifest,
+)
 from common.external_table_common import build_external_spec, get_minio_config, new_minio_client
+from common.pk_lookup_oracle import assert_index_coverage
 from fastavro import reader, schemaless_reader
 from minio.commonconfig import CopySource
 from minio.credentials import StaticProvider
 from minio.error import MinioAdminException, S3Error
 from minio.minioadmin import MinioAdmin
-from pymilvus import DataType, Function, FunctionType
+from pymilvus import DataType, Function, FunctionType, SegmentState
+from pymilvus.grpc_gen import common_pb2
 from shapely import wkt
 from utils.util_log import test_log as log
 
@@ -262,20 +271,72 @@ def read_snapshot_objects(store, bucket, metadata_uri, layout="referenced", *, a
     layouts = {"referenced": ("SnapshotLayoutReferenced", 1), "self_contained": ("SnapshotLayoutSelfContained", 2)}
     assert metadata.get("layout") in layouts[layout], metadata.get("layout")
     paths = metadata.get("manifest_list", [])
-    assert (paths or allow_empty) and len(paths) == len(set(paths)), "Snapshot must contain unique segment descriptors"
+    has_inline = layout == "referenced" and any(
+        item.get("segment_meta") is not None for item in metadata.get("storagev2_manifest_list", [])
+    )
+    assert paths or has_inline or allow_empty, "Snapshot must contain segment descriptors"
+    assert len(paths) == len(set(paths)), "Snapshot must contain unique segment descriptors"
     for path in paths:
         path = _snapshot_read_path(path, metadata, key, bucket, layout)
         objects[path] = _read_object(store, bucket, path)
     return objects
 
 
-def read_referenced_snapshot(store, bucket, metadata_uri):
-    """Return metadata, decoded segment headers and original object bytes."""
-    objects = read_snapshot_objects(store, bucket, metadata_uri)
+def _read_snapshot_segments(store, bucket, metadata_uri, layout, *, allow_empty=False, include_logs=True):
+    """Combine Avro headers with inline V3 metadata for referenced snapshots."""
+    objects = read_snapshot_objects(store, bucket, metadata_uri, layout, allow_empty=allow_empty)
     _, metadata_key = unquote(urlsplit(metadata_uri).path.lstrip("/")).split("/", 1)
     metadata = json.loads(objects[metadata_key])
-    segments = [_segment_header(objects[path], int(metadata["format_version"])) for path in metadata["manifest_list"]]
-    assert {s["segment_id"] for s in segments} == {int(i) for i in metadata["segment_ids"]}
+    version = int(metadata.get("format_version", 0))
+    assert version >= 0, f"Invalid snapshot format: {version}"
+    segments = [
+        _segment_header(
+            objects[_snapshot_read_path(path, metadata, metadata_key, bucket, layout)],
+            version,
+            include_logs=include_logs,
+        )
+        for path in metadata.get("manifest_list", [])
+    ]
+    if layout == "referenced":
+        channels = metadata.get("collection", {}).get("virtual_channel_names", [])
+        for item in metadata.get("storagev2_manifest_list", []):
+            meta = item.get("segment_meta")
+            if meta is None:
+                continue
+            channel = meta.get("channel_name", "")
+            if "channel_index" in meta:
+                index = int(meta["channel_index"])
+                assert 0 <= index < len(channels), "Invalid inline channel index"
+                channel = channels[index]
+            level = meta.get("segment_level", 0)
+            if isinstance(level, str):
+                level = {"Legacy": 0, "L0": 1, "L1": 2, "L2": 3}[level]
+            assert level != 1, "L0 segments require Avro descriptors"
+            segments.append(
+                {
+                    **meta,
+                    "segment_id": int(item["segment_id"]),
+                    "partition_id": int(meta.get("partition_id", 0)),
+                    "segment_level": level,
+                    # Inline protojson omits the default false value.
+                    "is_sorted": meta.get("is_sorted", False),
+                    "manifest_has_index": meta.get("manifest_has_index", False),
+                    "channel_name": channel,
+                    "num_of_rows": int(meta.get("num_of_rows", 0)),
+                    "commit_timestamp": int(meta.get("commit_timestamp", 0)),
+                    "storage_version": 3,
+                }
+            )
+    assert len({s["segment_id"] for s in segments}) == len(segments)
+    assert {s["segment_id"] for s in segments} == {int(i) for i in metadata.get("segment_ids", [])}
+    return metadata, segments, objects, metadata_key
+
+
+def read_referenced_snapshot(store, bucket, metadata_uri):
+    """Return metadata, decoded segment headers and original object bytes."""
+    metadata, segments, objects, _ = _read_snapshot_segments(
+        store, bucket, metadata_uri, "referenced", include_logs=False
+    )
     manifests = {int(m["segment_id"]): m["manifest"] for m in metadata.get("storagev2_manifest_list", [])}
     for segment in segments:
         if segment["num_of_rows"] > 0:
@@ -294,21 +355,9 @@ def read_snapshot_inventory(
     Returned object bytes include metadata, descriptors and inspected delete files.
     With allow_empty, a valid snapshot without data can be inspected as an incomplete fixture.
     """
-    objects = read_snapshot_objects(store, bucket, metadata_uri, layout, allow_empty=allow_empty)
-    _, metadata_key = unquote(urlsplit(metadata_uri).path.lstrip("/")).split("/", 1)
-    metadata = json.loads(objects[metadata_key])
-    version = int(metadata.get("format_version", 0))
-    assert version >= 0, f"Invalid snapshot format: {version}"
-    segments = [
-        _segment_header(
-            objects[_snapshot_read_path(path, metadata, metadata_key, bucket, layout)],
-            version,
-            include_logs=True,
-        )
-        for path in metadata.get("manifest_list", [])
-    ]
-    assert len({s["segment_id"] for s in segments}) == len(segments)
-    assert {s["segment_id"] for s in segments} == {int(i) for i in metadata.get("segment_ids", [])}
+    metadata, segments, objects, metadata_key = _read_snapshot_segments(
+        store, bucket, metadata_uri, layout, allow_empty=allow_empty
+    )
     data_segments = [s for s in segments if s["segment_level"] != 1 and s["num_of_rows"] > 0]
     assert data_segments or allow_empty, "Fixture requires at least one data segment"
     assert all(s["storage_version"] == 3 for s in data_segments)
@@ -345,21 +394,9 @@ def read_snapshot_partition_inventory(
     store, bucket, metadata_uri, layout="referenced", case_id="SI-FN-05", *, allow_empty=False
 ):
     """Keep each captured legacy L0's source scope; optionally inspect an empty capture."""
-    objects = read_snapshot_objects(store, bucket, metadata_uri, layout, allow_empty=allow_empty)
-    _, metadata_key = unquote(urlsplit(metadata_uri).path.lstrip("/")).split("/", 1)
-    metadata = json.loads(objects[metadata_key])
-    version = int(metadata.get("format_version", 0))
-    assert version >= 0, f"Invalid snapshot format: {version}"
-    segments = [
-        _segment_header(
-            objects[_snapshot_read_path(path, metadata, metadata_key, bucket, layout)],
-            version,
-            include_logs=True,
-        )
-        for path in metadata.get("manifest_list", [])
-    ]
-    assert len({s["segment_id"] for s in segments}) == len(segments)
-    assert {s["segment_id"] for s in segments} == {int(i) for i in metadata.get("segment_ids", [])}
+    metadata, segments, objects, metadata_key = _read_snapshot_segments(
+        store, bucket, metadata_uri, layout, allow_empty=allow_empty
+    )
     data = [s for s in segments if s["segment_level"] != 1 and s["num_of_rows"] > 0]
     assert data or allow_empty, "Fixture requires at least one data segment"
     assert all(s["storage_version"] == 3 and s["channel_name"] for s in data)
@@ -1658,17 +1695,9 @@ class IndexEvidencePending(Exception):
 
 
 def ownership_runtime_config():
-    """Read only three exported settings; never print or persist the full config response."""
-    endpoint = os.environ.get("MILVUS_MANAGEMENT_URI")
-    if not endpoint:
-        uri = cf.param_info.param_uri or f"http://{cf.param_info.param_host}:{cf.param_info.param_port}"
-        host = urlsplit(uri).hostname
-        assert host, "FN-17 requires a valid Proxy URI or MILVUS_MANAGEMENT_URI override"
-        host = f"[{host}]" if ":" in host else host
-        endpoint = f"http://{host}:9091"
-    response = requests.get(endpoint.rstrip("/") + "/api/v1/_cluster/configs", timeout=30)
-    response.raise_for_status()
-    config = response.json()
+    """Read the required exported settings; never print or persist the full config response."""
+    strict = expected_pk_policy() == "pk_indexed"
+    config = management_get("/api/v1/_cluster/configs", {}, timeout=30)
 
     def value(key):
         """Look up a config key in canonical or lowercased form and return its value as text."""
@@ -1681,6 +1710,7 @@ def ownership_runtime_config():
     minimum = int(value("indexCoord.segment.minSegmentNumRowsToEnableIndex"))
     assert threshold > 0 and 0 <= minimum <= 4096, "FN-17 4096-row fixture cannot prove real indexing at this threshold"
     result = {"text_inline_threshold": threshold, "index_min_segment_rows": minimum, "target_storage_version": 3}
+    result["require_pk_manifest"] = strict and writes_segment_indexes_to_manifest(10)
     log.info(f"SI-FN-17 runtime settings={result}")
     return result
 
@@ -1774,6 +1804,9 @@ def _index_objects(base, entry, segment, index_root, collection_id, direct_paths
     assert build > 0 and version >= 0
     path_version = int(entry["index_store_path_version"])
     if path_version == 2:
+        if direct_paths is None:
+            # Segment-rooted paths are literal object keys. Do not clean aliases.
+            assert entry["path"] == f"{build}/{version}", entry
         expected = posixpath.join(base, "_index", str(build), str(version))
     elif path_version == 1:
         suffix = f"index_v1/{collection_id}/{segment['partition_id']}/{segment['segment_id']}/{build}/{version}"
@@ -1788,6 +1821,52 @@ def _index_objects(base, entry, segment, index_root, collection_id, direct_paths
     return files
 
 
+def _owned_pk_files(store, bucket, base, manifest, segment, pk, index_root, collection_id, required):
+    """Only a packed manifest entry can prove publication of a system build."""
+    # FN-17 creates only a user vector index. A positive ID on the PK
+    # field is unexpected even when system publication is optional.
+    entries = [item for item in manifest.get("indexes", []) if int(item["index_id"]) < 0 or int(item["field_id"]) == pk]
+    if not entries:
+        if required and segment["num_of_rows"] > 0:
+            raise IndexEvidencePending(f"FN-17 missing system PK index for segment {segment['segment_id']}")
+        return []
+    assert len(entries) == 1, "duplicate system PK index"
+    entry = entries[0]
+    assert (int(entry["index_id"]), int(entry["field_id"]), entry["index_type"]) == (-pk, pk, "STL_SORT"), entry
+    assert int(entry["num_rows"]) == segment["num_of_rows"]
+    assert entry.get("index_name") == "__milvus_pk_lookup" and entry.get("mem_size", -1) >= 0, entry
+    if required or "manifest_has_index" in segment:
+        assert segment.get("manifest_has_index") is True, (
+            f"FN-17 missing manifest_has_index for {segment['segment_id']}"
+        )
+    if required:
+        # Only fresh V3 targets captured with manifest publication enabled require this layout.
+        assert int(entry["index_version"]) > 0, f"FN-17 invalid system PK dispatch version: {entry}"
+        assert int(entry["index_store_path_version"]) == 2, f"expected segment-rooted PK index: {entry}"
+    keys = _index_objects(base, entry, segment, index_root, collection_id)
+    sizes = [store.stat_object(bucket, key).size for key in keys]
+    assert all(size > 0 for size in sizes) and sum(sizes) == int(entry["serialized_size"]), entry
+    return keys
+
+
+def _snapshot_vector_definition(metadata, segments, vector_field_id, index_name):
+    # FN-17 creates exactly one public vector index. System PK artifacts
+    # belong in the packed manifest, never in restore DDL or explicit files.
+    definitions = metadata.get("indexes", [])
+    assert len(definitions) == 1, f"FN-17 unexpected snapshot index definitions: {definitions}"
+    definition = definitions[0]
+    index_id = int(definition["indexID"])
+    assert index_id > 0 and definition["index_name"] == index_name and int(definition["fieldID"]) == vector_field_id, (
+        f"FN-17 unexpected snapshot index definition: {definition}"
+    )
+    for segment in segments:
+        for item in segment.get("index_files", []):
+            assert (int(item["field_id"]), int(item["index_id"])) == (vector_field_id, index_id), (
+                f"FN-17 unexpected snapshot index file on segment {segment['segment_id']}: {item['index_id']}"
+            )
+    return definition
+
+
 def inspect_snapshot_ownership(
     store,
     bucket,
@@ -1800,17 +1879,15 @@ def inspect_snapshot_ownership(
     *,
     minimum_rows,
     layout="referenced",
+    pk_field_id=None,
+    require_pk_manifest=False,
 ):
     """Check V3 data/LOB ownership and nonempty index files for every eligible segment."""
     metadata, segments, deletes, captured = read_snapshot_partition_inventory(
         store, bucket, uri, layout=layout, case_id="SI-FN-17"
     )
     assert not deletes and sum(segment["num_of_rows"] for segment in segments) == 4096
-    definitions = [entry for entry in metadata.get("indexes", []) if entry.get("index_name") == index_name]
-    assert len(definitions) == 1 and int(definitions[0]["fieldID"]) == vector_field_id, (
-        "Snapshot lost the index definition"
-    )
-    definition = definitions[0]
+    definition = _snapshot_vector_definition(metadata, segments, vector_field_id, index_name)
     params = {item["key"]: item["value"] for item in definition["index_params"]}
     assert params["index_type"].upper() == index_type and params["metric_type"].upper() == "L2"
     assert {key: int(params[key]) for key in index_params} == index_params
@@ -1824,10 +1901,23 @@ def inspect_snapshot_ownership(
     found = {
         "index_id": int(definition["indexID"]),
         "segment_ids": [],
+        "segment_rows": {s["segment_id"]: s["num_of_rows"] for s in segments if s["num_of_rows"] > 0},
+        "segment_layout": {
+            s["segment_id"]: (
+                s["partition_id"],
+                s["storage_version"],
+                s["is_sorted"],
+                common_pb2.SegmentLevel.Name(s["segment_level"]),
+            )
+            for s in segments
+            if s["num_of_rows"] > 0
+        },
         "metadata_files": set(captured),
         "data_files": set(),
         "lob_files": set(),
         "index_files": set(),
+        "pk_index_files": set(),
+        "pk_builds": {},
     }
     eligible_segments = {segment["segment_id"] for segment in segments if segment["num_of_rows"] >= minimum_rows}
     segments_with_index = set()
@@ -1862,6 +1952,20 @@ def inspect_snapshot_ownership(
             path = path if path.startswith(lob_root) else lob_root + path
             assert path.startswith(lob_root), path
             found["lob_files"].add(path)
+        if pk_field_id is not None or require_pk_manifest:
+            assert pk_field_id is not None
+            files = _owned_pk_files(
+                store, bucket, base, manifest, segment, pk_field_id, index_root, collection_id, require_pk_manifest
+            )
+            assert found["pk_index_files"].isdisjoint(files)
+            found["pk_index_files"].update(files)
+            if files:
+                entry = next(item for item in manifest["indexes"] if int(item["index_id"]) < 0)
+                found["pk_builds"][segment["segment_id"]] = (
+                    int(entry["build_id"]),
+                    int(entry["index_version"]),
+                    tuple(sorted(files)),
+                )
         # 9e0485da stores completed index files in the captured OCF segment record.
         # Newer runtimes can additionally publish them in the packed manifest.
         entries = [(entry, None) for entry in manifest.get("indexes", [])]
@@ -1898,9 +2002,121 @@ def inspect_snapshot_ownership(
         for key in found[kind]:
             assert store.stat_object(bucket, key).size > 0, key
         found[kind] = sorted(found[kind])
+    assert found["pk_index_files"].isdisjoint(found["index_files"])
+    found["pk_index_files"] = sorted(found["pk_index_files"])
     found["eligible_segments"] = sorted(eligible_segments)
     log.info(f"SI-FN-17 {layout} storage evidence={found}")
     return found
+
+
+def assert_owned_reload(previous, current):
+    """An optional PK build may finish during reload. Already observed builds must survive."""
+    for key in ("segment_rows", "segment_layout", "index_id", "index_files"):
+        assert current[key] == previous[key], (key, current[key], previous[key])
+    for sid, build in previous["pk_builds"].items():
+        assert current["pk_builds"].get(sid) == build, (sid, current["pk_builds"].get(sid), build)
+
+
+def _snapshot_segment_rows(segments, expected, layout, view, *, legacy_queryview=False):
+    """A nonempty sealed segment has immutable physical rows across handoff."""
+    rows = {}
+    for segment in segments:
+        sid = segment.segment_id
+        if sid not in expected and segment.num_rows == 0:
+            continue
+        assert sid not in rows, f"FN-17 duplicate {view} segment {sid}"
+        if sid in expected:
+            assert segment.num_rows == expected[sid], (
+                f"FN-17 {view} row mismatch for segment {sid}: snapshot={expected[sid]}, observed={segment.num_rows}"
+            )
+            version = segment.storage_version
+            if view == "QueryView" and legacy_queryview and version == 0:
+                version = layout[sid][1]
+            observed = (segment.partition_id, version, segment.is_sorted, segment.level_name)
+            assert observed == layout[sid], f"FN-17 {view} layout mismatch for {sid}: {observed} != {layout[sid]}"
+            if view == "QueryView":
+                assert segment.state_name == "Sealed" and segment.node_ids, f"FN-17 unplaced or unsealed: {segment}"
+            else:
+                assert segment.state_name == "Flushed", segment
+        rows[sid] = segment.num_rows
+    return rows
+
+
+def wait_for_owned_indexes(client, name, evidence, index_name, index_type, num_rows, *, reloaded=False):
+    """Correlate a captured target manifest with the serving segments."""
+    assert evidence["index_id"] > 0
+    eligible = set(evidence["eligible_segments"])
+    expected = evidence["segment_rows"]
+    layout = evidence["segment_layout"]
+    assert layout.keys() == expected.keys() and all(version == 3 for _, version, _, _ in layout.values()), layout
+    assert eligible and eligible <= expected.keys()
+    assert sum(expected.values()) == num_rows, expected
+    # Import can finish with a sorted L1 before its system index is scheduled.
+    # Strict mode allows one DataCoord reconciliation (10 x 60s by default).
+    policy = expected_pk_policy()
+    strict = policy == "pk_indexed"
+    unsorted = {sid for sid, (_, _, ordered, _) in layout.items() if not ordered}
+    started = time.monotonic()
+    deadline = started + (660 if strict and not reloaded else 90)
+    legacy_queryview = None
+    if unsorted and policy == "either":
+        legacy_queryview = is_milvus_30(
+            client._get_connection(), deadline=deadline, context=client._generate_call_context()
+        )
+    if policy == "sorted" or legacy_queryview:
+        assert not unsorted, f"FN-17 unsorted snapshot segments: {sorted(unsorted)}"
+    required = set(expected) if strict else unsorted
+    if policy == "none":
+        required = set()
+    if required:
+        collection_id = client.describe_collection(name)["collection_id"]
+    persisted, serving, readiness = {}, {}, {}
+    while (remaining := deadline - time.monotonic()) > 0:
+        segments = client.list_segments(name, states=[SegmentState.Flushed], timeout=min(30, remaining))
+        persisted = _snapshot_segment_rows(segments, expected, layout, "DataCoord")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            continue
+        observed = client.list_loaded_segments(name, timeout=min(30, remaining))
+        # A later healthy handoff must not hide a leaked system index.
+        for segment in observed:
+            assert segment.index_id >= 0, f"FN-17 exposed internal index: {segment}"
+            if segment.segment_id in expected and segment.index_id:
+                assert segment.index_id == evidence["index_id"], segment
+                assert segment.index_name in (index_name, index_type), segment
+        if legacy_queryview is None and any(s.segment_id in expected and s.storage_version == 0 for s in observed):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                continue
+            legacy_queryview = is_milvus_30(
+                client._get_connection(), deadline=deadline, context=client._generate_call_context()
+            )
+        serving = _snapshot_segment_rows(observed, expected, layout, "QueryView", legacy_queryview=legacy_queryview)
+        if required:
+            readiness = strict_pk_snapshot(collection_id, required, deadline, expected_policy=policy)
+            if reloaded:
+                # QueryView may still be converging. The already published DC
+                # index must remain ready throughout that handoff.
+                assert all(readiness.get(sid) is True for sid in required), (
+                    f"FN-17 system PK index lost on reload: required={required}, observed={readiness}"
+                )
+        if time.monotonic() >= deadline:
+            continue
+        if persisted == serving == expected and all(readiness.get(sid) is True for sid in required):
+            log.info(f"FN-17 {name} serving {expected} after {time.monotonic() - started:.1f}s")
+            break
+        time.sleep(min(2, max(0, deadline - time.monotonic())))
+    else:
+        raise AssertionError(
+            f"FN-17 expected {expected} in {name}, DataCoord={persisted}, QueryView={serving}, pk_ready={readiness}"
+        )
+    # GetQuerySegmentInfo exposes only public indexes (#57284). Check the
+    # system lookup independently via the DC gate and captured manifest.
+    for segment in observed:
+        if segment.segment_id in eligible:
+            assert segment.index_id == evidence["index_id"], segment
+    vector = client.describe_index(name, index_name)
+    assert_index_coverage(vector, "vec", index_type, num_rows)
 
 
 def assert_owned_index_search(results, queries, rows, required_hits):

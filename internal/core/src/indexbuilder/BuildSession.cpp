@@ -559,6 +559,9 @@ MaterializeVectorScalarInfo(const VectorSideInputPlan& plan,
             ThrowInfo(UnexpectedError,
                       "always-continue optional scalar visitor stopped early");
     }
+    ThrowInfo(UnexpectedError,
+              "unexpected visit outcome: {}",
+              static_cast<int>(outcome));
 }
 
 }  // namespace

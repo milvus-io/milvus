@@ -4,12 +4,15 @@ import (
 	"context"
 	"io"
 	"testing"
+	"time"
 
+	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/walimplstest"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
 func TestPinnedRecoveryAndQueryCapture(t *testing.T) {
@@ -21,12 +24,12 @@ func TestPinnedRecoveryAndQueryCapture(t *testing.T) {
 	require.NoError(t, err)
 	b.Observe(observed(11, 12, 13), 13)
 	b.Truncate(20)
-	batch, err := query.Window(12)
+	batch, err := query.Window(t.Context(), 12, "")
 	require.NoError(t, err)
 	require.Len(t, batch, 2)
-	_, err = query.Window(14)
+	_, err = query.Window(t.Context(), 14, "")
 	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
-	peek, err := writer.TakeAvailable()
+	peek, err := writer.TakeAvailable(t.Context())
 	require.NoError(t, err)
 	require.EqualValues(t, 13, writer.through)
 	require.Len(t, peek, 3)
@@ -59,7 +62,7 @@ func TestPinnedRecoveryAndQueryCapture(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []message.ImmutableMessage{barrier}, batch)
 	b.Close()
-	_, err = writer.TakeAvailable()
+	_, err = writer.TakeAvailable(t.Context())
 	require.ErrorIs(t, err, io.EOF)
 	_, err = writer.Next(t.Context())
 	require.ErrorIs(t, err, io.EOF)
@@ -78,34 +81,34 @@ func TestRecoveryCursorWindowAfter(t *testing.T) {
 	b.Observe(batch, 17)
 	b.Truncate(17)
 
-	delta, err := c.WindowAfter(12, 15)
+	delta, err := c.WindowAfter(t.Context(), 12, 15, "")
 	require.NoError(t, err)
 	require.Equal(t, batch[3:6], delta)
 	// Mutating the result must not change the pinned window or advance it.
 	delta[0] = nil
-	full, err := c.Window(17)
+	full, err := c.Window(t.Context(), 17, "")
 	require.NoError(t, err)
 	require.Equal(t, batch, full)
-	all, err := c.WindowAfter(floor, 17)
+	all, err := c.WindowAfter(t.Context(), floor, 17, "")
 	require.NoError(t, err)
 	require.Equal(t, full, all)
 
 	for _, bounds := range [][2]uint64{{12, 12}, {12, 13}, {17, 17}} {
-		empty, err := c.WindowAfter(bounds[0], bounds[1])
+		empty, err := c.WindowAfter(t.Context(), bounds[0], bounds[1], "")
 		require.NoError(t, err)
 		require.Empty(t, empty)
 	}
 	for _, bounds := range [][2]uint64{{9, 17}, {15, 14}, {12, 18}} {
-		_, err := c.WindowAfter(bounds[0], bounds[1])
+		_, err := c.WindowAfter(t.Context(), bounds[0], bounds[1], "")
 		require.ErrorIs(t, err, io.ErrUnexpectedEOF)
 	}
 
-	_, err = c.TakeAvailable()
+	_, err = c.TakeAvailable(t.Context())
 	require.NoError(t, err)
-	_, err = c.WindowAfter(16, 17)
+	_, err = c.WindowAfter(t.Context(), 16, 17, "")
 	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
 	c.Close()
-	_, err = c.WindowAfter(17, 17)
+	_, err = c.WindowAfter(t.Context(), 17, 17, "")
 	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
 }
 
@@ -134,4 +137,137 @@ func TestWriterProbeRequiresCurrentLink(t *testing.T) {
 	b.Close()
 	_, _, err = c.WaitWriterBarrier(t.Context(), 10, probe)
 	require.ErrorIs(t, err, io.EOF)
+}
+
+func TestRecoveryCursorWindowRange(t *testing.T) {
+	b := NewBuffer(10)
+	defer b.Close()
+	b.Observe(observed(11, 12, 13, 14, 15), 15)
+	c, floor, err := b.Pin(false)
+	require.NoError(t, err)
+	defer c.Close()
+	require.EqualValues(t, 10, floor)
+
+	sub, err := c.WindowAfter(t.Context(), 12, 14, "")
+	require.NoError(t, err)
+	require.Len(t, sub, 2)
+	require.EqualValues(t, 13, sub[0].TimeTick())
+	require.EqualValues(t, 14, sub[1].TimeTick())
+	// Floor protection remains anchored at c.through (10).
+	full, err := c.Window(t.Context(), 15, "")
+	require.NoError(t, err)
+	require.Len(t, full, 5)
+
+	_, err = c.WindowAfter(t.Context(), 9, 14, "")
+	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+	_, err = c.WindowAfter(t.Context(), 14, 13, "")
+	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+	_, err = c.WindowAfter(t.Context(), 12, 16, "")
+	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+
+	// TryWindowRangeL1 serves ranges entirely in L1 without cold I/O.
+	l1, ok, err := c.TryWindowRangeL1(12, 14, "")
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Len(t, l1, 2)
+	l1Filtered, ok, err := c.TryWindowRangeL1(12, 14, "v1")
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Len(t, l1Filtered, 2)
+	_, _, err = c.TryWindowRangeL1(9, 14, "")
+	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+
+	// Once spilled past l1From, TryWindowRangeL1 reports a cold miss (ok=false).
+	bSpill := NewBuffer(10, WithL1MaxBytes(0))
+	defer bSpill.Close()
+	bSpill.Observe(observed(11, 12), 12)
+	cSpill, _, err := bSpill.Pin(false)
+	require.NoError(t, err)
+	defer cSpill.Close()
+	_, ok, err = cSpill.TryWindowRangeL1(10, 12, "")
+	require.NoError(t, err)
+	require.False(t, ok)
+}
+
+func TestRecoveryCursorAdvanceToCheckpoint(t *testing.T) {
+	// Stale checkpoint=10 with evicted (10, 30]; reader rejects any replay before ID=20.
+	m20, m30 := spillMessage(20), spillMessage(30)
+	cp1 := walimplstest.NewTestMessageID(10)
+	cp2 := walimplstest.NewTestMessageID(20)
+	reader := replayLog{m20, m30}
+	patch := mockey.Mock(replayLog.ReadRange).To(func(l replayLog, ctx context.Context, start message.MessageID, after, through uint64, vc string) ([]message.ImmutableMessage, error) {
+		if start.LT(cp2) {
+			return nil, merr.WrapErrServiceUnavailable("replica replay start position was truncated")
+		}
+		var out []message.ImmutableMessage
+		for _, m := range l {
+			if m.TimeTick() > after && m.TimeTick() <= through {
+				out = append(out, m)
+			}
+		}
+		return out, nil
+	}).Build()
+	defer patch.UnPatch()
+
+	b := NewBuffer(10, WithCheckpointID(cp1), WithRangeReader(reader), WithL1MaxBytes(0))
+	defer b.Close()
+	b.Observe([]message.ImmutableMessage{m20, m30}, 30)
+	c, _, err := b.Pin(true)
+	require.NoError(t, err)
+	defer c.Close()
+
+	// Without advancing to catalog checkpoint=20, replay uses stale cp1 and fails.
+	_, err = c.TakeAvailable(t.Context())
+	require.ErrorIs(t, err, merr.ErrServiceUnavailable)
+
+	// Advancing aligns both buffer checkpoint and cursor, so TakeAvailable succeeds.
+	c.AdvanceToCheckpoint(20, cp2)
+	got, err := c.TakeAvailable(t.Context())
+	require.NoError(t, err)
+	require.Len(t, got, 1)
+	require.EqualValues(t, 30, got[0].TimeTick())
+
+	// Lagging scanner case: b.through(15) < catalog checkpoint(20).
+	// TakeAvailable must return empty without moving c.through backwards, and Next
+	// must wait until Observe advances b.through past 20.
+	bLag := NewBuffer(10, WithCheckpointID(cp1), WithRangeReader(reader), WithL1MaxBytes(0))
+	defer bLag.Close()
+	bLag.Observe([]message.ImmutableMessage{spillMessage(15)}, 15)
+	cLag, _, err := bLag.Pin(true)
+	require.NoError(t, err)
+	defer cLag.Close()
+	cLag.AdvanceToCheckpoint(20, cp2)
+	empty, err := cLag.TakeAvailable(t.Context())
+	require.NoError(t, err)
+	require.Empty(t, empty)
+	require.EqualValues(t, 20, cLag.through)
+
+	nextCh := make(chan []message.ImmutableMessage, 1)
+	errCh := make(chan error, 1)
+	go func() {
+		msgs, nextErr := cLag.Next(t.Context())
+		if nextErr != nil {
+			errCh <- nextErr
+			return
+		}
+		nextCh <- msgs
+	}()
+	bLag.Observe([]message.ImmutableMessage{m20}, 20)
+	select {
+	case <-nextCh:
+		t.Fatal("Next returned before b.through exceeded checkpoint")
+	case err := <-errCh:
+		t.Fatalf("unexpected Next error: %v", err)
+	case <-time.After(30 * time.Millisecond):
+	}
+	bLag.Observe([]message.ImmutableMessage{m30}, 30)
+	select {
+	case msgs := <-nextCh:
+		require.Len(t, msgs, 1)
+		require.EqualValues(t, 30, msgs[0].TimeTick())
+	case err := <-errCh:
+		t.Fatalf("unexpected Next error: %v", err)
+	case <-time.After(time.Second):
+		t.Fatal("Next did not return after b.through advanced past checkpoint")
+	}
 }

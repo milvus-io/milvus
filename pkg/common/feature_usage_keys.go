@@ -30,7 +30,7 @@ var officialFeatureKeys = func() map[string]struct{} {
 		// search / index parameter keys
 		TopKKey, SearchParamKey, SegmentNumKey, WithFilterKey, DataTypeKey, ChannelNumKey,
 		WithOptimizeKey, CollectionKey, RecallEvalKey,
-		ParamsKey, IndexTypeKey, MetricTypeKey, DimKey, MaxLengthKey, MaxCapacityKey,
+		ParamsKey, IndexTypeKey, IndexUniqueKey, MetricTypeKey, DimKey, MaxLengthKey, MaxCapacityKey,
 		DropRatioBuildKey, IsSparseKey, BitmapCardinalityLimitKey,
 		HybridLowCardinalityIndexTypeKey, HybridHighCardinalityIndexTypeKey,
 		IgnoreGrowing, ConsistencyLevel, HintsKey,
@@ -58,7 +58,7 @@ var officialFeatureKeys = func() map[string]struct{} {
 		DatabaseForceDenyFlushDDLKey, DatabaseForceDenyCompactionDDLKey,
 
 		// field properties
-		FieldDescriptionKey,
+		FieldDescriptionKey, EnableMatchKey, MultiAnalyzerParamKey,
 
 		// common properties
 		MmapEnabledKey, LocalFormatKey, LoadPriorityKey, PartitionKeyIsolationKey,
@@ -71,7 +71,7 @@ var officialFeatureKeys = func() map[string]struct{} {
 		WarmupVectorFieldKey, WarmupVectorIndexKey,
 
 		// field type params without a constant in this package
-		"enable_match", "multi_analyzer_params", "element_type",
+		"element_type",
 
 		// Knowhere index parameters (no constants in this package)
 		"M", "efConstruction", "ef", "nlist", "nprobe", "nbits", "m",

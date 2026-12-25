@@ -81,6 +81,7 @@ func (r *reshardPlanExecutor) logSummary() {
 		mlog.Int64("memoryBudget", r.memoryBudget),
 		mlog.Int64("readBasisBytes", r.basis),
 		mlog.Int64("writeBufferBytes", r.write.writers.Share),
+		mlog.Int64("fragmentMaxRows", r.plan.GetFragmentMaxRows()),
 		mlog.Int("buckets", len(r.writer.buckets)),
 		mlog.Int("sources", len(r.plan.GetFiles())),
 		mlog.Int("fragments", r.counters.fragments),

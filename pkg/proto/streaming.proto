@@ -103,6 +103,7 @@ message BroadcastTask {
     BroadcastTaskState state = 2;    // state of the task.
     bytes acked_vchannel_bitmap = 3 [deprecated = true]; // deprecated, use acked_checkpoints instead.
     repeated AckedCheckpoint acked_checkpoints = 4; // given vchannels that have been acked, the size of bitmap is same with message.BroadcastHeader().VChannels.
+    repeated AckedCheckpoint observed_checkpoints = 5; // VChannels present in WAL before ForcePromote, awaiting consuming ACK.
 }
 
 // AckedResult is the result of the ack.
@@ -117,6 +118,7 @@ message AckedCheckpoint {
     common.MessageID message_id = 1;  // the message id that has been acked.
     common.MessageID last_confirmed_message_id = 2; // the last confirmed message id that has been acked.
     uint64 time_tick = 3; // the time tick of the message that has been acked.
+    google.protobuf.Any extra = 4; // the result that the consumer attached to the ack, unset if none.
     view.DataVersion ack_data_version = 5; // Local pinned version, committed with the ACK.
 }
 
@@ -141,6 +143,9 @@ service StreamingCoordBroadcastService {
 
     // Ack acknowledge broadcast message is consumed.
     rpc Ack(BroadcastAckRequest) returns (BroadcastAckResponse) {}
+
+    // Observe records replicated WAL copies before ForcePromote without acknowledging consumption.
+    rpc Observe(BroadcastObserveRequest) returns (BroadcastObserveResponse) {}
 }
 
 // BroadcastRequest is the request of the Broadcast RPC.
@@ -158,9 +163,17 @@ message BroadcastAckRequest {
     uint64 broadcast_id = 1 [deprecated = true]; // broadcast id.
     string vchannel = 2 [deprecated = true];     // the vchannel that acked the message.
     common.ImmutableMessage message = 3;       // the message that to be acked.
+    google.protobuf.Any extra = 4;             // the result that the consumer attached to the ack, unset if none.
 }
 
 message BroadcastAckResponse {
+}
+
+message BroadcastObserveRequest {
+    repeated common.ImmutableMessage messages = 1;
+}
+
+message BroadcastObserveResponse {
 }
 
 //
@@ -347,6 +360,8 @@ enum StreamingCode {
     STREAMING_CODE_PARTIAL_UPDATE_RETRYABLE = 17; // Proxy must re-query, merge, and retry.
     STREAMING_CODE_TRANSACTION_NOT_FOUND = 18; // Transaction history is unavailable; does not authorize replay.
     STREAMING_CODE_HANDOFF_FORCED = 19; // Phase completed after cancelling outstanding writer operations.
+    STREAMING_CODE_ROUTING_STALE = 20; // Rebuild write batches from refreshed routing.
+    STREAMING_CODE_SHARD_FENCED = 21; // Await published targets and replan at the proxy.
     STREAMING_CODE_UNKNOWN                   = 999;  // unknown error
 }
 
@@ -871,6 +886,33 @@ message VChannelMeta {
     uint64 create_collection_time_tick = 7;
     // Recovery format of this VChannel and its schema history. Absent on legacy records.
     int64 recovery_version = 8;
+    VChannelSplitState split = 9;
+}
+
+// Local WAL split metadata paired with VChannelMeta.state.
+// switch_time_tick strictly records the source shard's Stage 1 cutover
+// TimeTick (T_switch), written on the source in Stage 1 and propagated to
+// targets in Stage 2.
+message VChannelSplitState {
+    int64 split_task_id = 1;
+    string source_vchannel = 2;
+    repeated string target_vchannels = 3; // Local names in ordinal order.
+    uint64 switch_time_tick = 4; // Source cutover TimeTick (T_switch) only.
+}
+
+// VChannelWriteHistory tells whether rows were ever written to a vchannel
+// since its collection was created or last truncated.
+enum VChannelWriteHistory {
+    VCHANNEL_WRITE_HISTORY_UNKNOWN = 0; // vchannel created before this field existed; treated as written.
+    VCHANNEL_WRITE_HISTORY_NEVER = 1;
+    VCHANNEL_WRITE_HISTORY_WRITTEN = 2; // stays WRITTEN even if all rows are deleted later.
+}
+
+// PKIndexOfVChannel is the primary key index that is enabled on a vchannel.
+message PKIndexOfVChannel {
+    int64 index_id = 1;
+    int64 field_id = 2;
+    uint64 checkpoint_time_tick = 3; // The timetick of the CreateIndex that enabled the index. The replay does not apply the messages at or before it to the index.
 }
 
 // CollectionInfoOfVChannel is the collection info in vchannel.
@@ -878,6 +920,8 @@ message CollectionInfoOfVChannel {
     int64 collection_id = 1; // collection id.
     repeated PartitionInfoOfVChannel partitions  = 2; // partitions.
     repeated CollectionSchemaOfVChannel schemas = 3; // The schemas of the vchannel.
+    VChannelWriteHistory ever_written = 4; // whether rows were ever written since the collection was created or last truncated.
+    PKIndexOfVChannel pk_index = 5; // the enabled primary key index, unset means not enabled.
 }
 
 // CollectionSchemaOfVChannel is the collection schema in vchannel.
@@ -900,7 +944,10 @@ enum VChannelState {
     VCHANNEL_STATE_NORMAL  = 1;  // vchannel is normal.
     VCHANNEL_STATE_DROPPED = 2;  // vchannel is dropped.
     VCHANNEL_STATE_TOMBSTONED = 3; // vchannel data has caught up and this retained meta is a replay filter.
-    // VCHANNEL_STATE_SPLITTED = 4; // TODO: vchannel is splitted to other vchannels, used to support shard-splitting.
+    VCHANNEL_STATE_SPLITTED = 4; // vchannel is a retired split source; retained as a compact replay/admission fence.
+    VCHANNEL_STATE_SPLIT_SOURCE_PREPARING = 5; // split source routing DML to targets via WAL _st header.
+    VCHANNEL_STATE_SPLIT_TARGET_PREPARING = 6; // standby split target created by PrepareShardSplit; rejects direct DML until SwitchShardSplit.
+    VCHANNEL_STATE_SPLIT_FENCED = 7; // split source fenced by Stage 1 SwitchShardSplit; rejects new DML while draining residual tail.
 }
 
 // PartitionState is the state of partition
@@ -940,6 +987,7 @@ message SegmentAssignmentMeta {
     int32 schema_version = 11; // The schema version the segment was created with, propagated to AllocSegment.
     // Recovery format of this assignment and its durable data prefix. Absent on legacy records.
     int64 recovery_version = 12;
+    string split_target_vchannel = 13; // Rebuild the local per-target segment allocator after restart.
 }
 
 message L1SegmentPersistedStorage {

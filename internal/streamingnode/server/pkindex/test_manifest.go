@@ -98,7 +98,11 @@ func FakeFlush(cur *FakeManifest, assigned int64, args FlushArgs, basePath strin
 	next.View.Version++
 	next.LastFlushTerm = args.PChannelTerm
 	next.View.CheckpointTimeTick = args.CheckpointTimeTick
-	next.View.SSTs = append(append([]sst.Info(nil), args.AddSSTs...), cur.View.SSTs...)
+	if args.ResetTimeTick > 0 {
+		next.View.SSTs = append([]sst.Info(nil), args.AddSSTs...)
+	} else {
+		next.View.SSTs = append(append([]sst.Info(nil), args.AddSSTs...), cur.View.SSTs...)
+	}
 	return next, true, nil
 }
 

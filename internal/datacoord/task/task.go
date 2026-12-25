@@ -46,6 +46,14 @@ type Task interface {
 	DropTaskOnWorker(cluster session.Cluster)
 }
 
+// PublishingTask splits worker polling from terminal result publication.
+// A nil callback means the poll handled the state transition synchronously.
+// Otherwise the scheduler runs the callback once before inspecting task state.
+// The worker retains its result until successful publication and cleanup.
+type PublishingTask interface {
+	QueryTaskForPublication(cluster session.Cluster) func()
+}
+
 // CoordinatorResult determines how the scheduler handles a local completion attempt.
 type CoordinatorResult int
 

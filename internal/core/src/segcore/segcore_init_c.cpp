@@ -311,7 +311,10 @@ SegcoreSetKnowhereFetchThreadPoolNum(const uint32_t num_threads) {
 
 extern "C" void
 SegcoreSetPrefetchThreadPoolNum(const uint32_t num_threads) {
-    milvus::SetPrefetchThreadPoolSize(num_threads);
+    try {
+        milvus::SetPrefetchThreadPoolSize(num_threads);
+    }
+    CGO_CATCH_AND_LOG("SegcoreSetPrefetchThreadPoolNum")
 }
 
 extern "C" void

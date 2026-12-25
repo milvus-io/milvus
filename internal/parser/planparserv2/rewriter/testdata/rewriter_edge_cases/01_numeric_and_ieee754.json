@@ -1,0 +1,1180 @@
+{
+  "metadata": {
+    "group": "numeric_and_ieee754",
+    "expected_case_count": 84,
+    "description": "Scalar/array float32 narrowing, IEEE-754 NaN/Inf handling, and integer range adjacency/overflow cases (C02, C03, C08, C14)."
+  },
+  "cases": [
+    {
+      "id": "C02-01",
+      "category": "scalar_float32_narrowing_collisions",
+      "expr": "Float32Field >= 16777217.0 && Float32Field > 16777216.0",
+      "negated_probe": true,
+      "template_values": null,
+      "schema_notes": "Float32Field: Float non-null",
+      "critical_data_rows": [
+        "16777216.0f",
+        "16777218.0f"
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "Issue #2: 16777216.0f -> FALSE after float32 narrowing."
+    },
+    {
+      "id": "C02-02",
+      "category": "scalar_float32_narrowing_collisions",
+      "expr": "Float32Field > 16777216.0 || Float32Field >= 16777217.0",
+      "negated_probe": true,
+      "template_values": null,
+      "schema_notes": "Float32Field: Float non-null",
+      "critical_data_rows": [
+        "16777216.0f",
+        "16777218.0f"
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "16777216.0f -> TRUE; old float64 comparison picked > 16777216.0 and dropped 16777216.0f."
+    },
+    {
+      "id": "C02-03",
+      "category": "scalar_float32_narrowing_collisions",
+      "expr": "Float32Field >= 16777217.0 && Float32Field <= 16777216.0",
+      "negated_probe": true,
+      "template_values": null,
+      "schema_notes": "Float32Field: Float non-null",
+      "critical_data_rows": [
+        "16777216.0f"
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "16777216.0f -> TRUE (non-empty point interval [16777216f, 16777216f], must not fold to AlwaysFalse)."
+    },
+    {
+      "id": "C02-04",
+      "category": "scalar_float32_narrowing_collisions",
+      "expr": "(Float32Field > 1.0 && Float32Field < 16777217.0) || (Float32Field > 16777216.0 && Float32Field < 20000000.0)",
+      "negated_probe": true,
+      "template_values": null,
+      "schema_notes": "Float32Field: Float non-null",
+      "critical_data_rows": [
+        "16777216.0f",
+        "100.0f"
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "Disconnected at 16777216.0f after narrowing; must not merge into (1, 20000000)."
+    },
+    {
+      "id": "C02-05",
+      "category": "scalar_float32_narrowing_collisions",
+      "expr": "Float32Field > 1.0 && Float32Field < 1.00000001",
+      "negated_probe": true,
+      "template_values": null,
+      "schema_notes": "Float32Field: Float non-null",
+      "critical_data_rows": [
+        "1.0f",
+        "1.0000001f"
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "Float32 narrowing turns (1.0, 1.00000001) into empty interval -> AlwaysFalse."
+    },
+    {
+      "id": "C02-06",
+      "category": "scalar_float32_narrowing_collisions",
+      "expr": "DoubleField > 1.0 && DoubleField < 1.00000001",
+      "negated_probe": true,
+      "template_values": null,
+      "schema_notes": "DoubleField: Double non-null",
+      "critical_data_rows": [
+        "1.000000005",
+        "1.0"
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "Double control: must remain non-empty open interval."
+    },
+    {
+      "id": "C02-07",
+      "category": "scalar_float32_narrowing_collisions",
+      "expr": "Float32Field >= 1.0 && Float32Field <= 1.00000001",
+      "negated_probe": true,
+      "template_values": null,
+      "schema_notes": "Float32Field: Float non-null",
+      "critical_data_rows": [
+        "1.0f",
+        "1.0000001f"
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "Narrows to single-point closed interval [1.0f, 1.0f]."
+    },
+    {
+      "id": "C02-08",
+      "category": "scalar_float32_narrowing_collisions",
+      "expr": "Float32Field in [16777216, 100] && Float32Field == 16777217",
+      "negated_probe": true,
+      "template_values": null,
+      "schema_notes": "Float32Field: Float non-null",
+      "critical_data_rows": [
+        "16777216.0f",
+        "100.0f"
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "16777216.0f -> TRUE; must not fold to AlwaysFalse."
+    },
+    {
+      "id": "C02-09",
+      "category": "scalar_float32_narrowing_collisions",
+      "expr": "Float32Field in [1.0, 2.0] && Float32Field == 1.00000001",
+      "negated_probe": true,
+      "template_values": null,
+      "schema_notes": "Float32Field: Float non-null",
+      "critical_data_rows": [
+        "1.0f",
+        "2.0f"
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "1.0f -> TRUE."
+    },
+    {
+      "id": "C02-10",
+      "category": "scalar_float32_narrowing_collisions",
+      "expr": "Float32Field in [16777216, 100] && Float32Field != 16777217",
+      "negated_probe": true,
+      "template_values": null,
+      "schema_notes": "Float32Field: Float non-null",
+      "critical_data_rows": [
+        "16777216.0f",
+        "100.0f"
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "16777216.0f -> FALSE, 100.0f -> TRUE."
+    },
+    {
+      "id": "C02-11",
+      "category": "scalar_float32_narrowing_collisions",
+      "expr": "Float32Field in [1.0, 1.00000001] && Float32Field != 1.0",
+      "negated_probe": true,
+      "template_values": null,
+      "schema_notes": "Float32Field: Float non-null",
+      "critical_data_rows": [
+        "1.0f"
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "Both elements narrow to 1.0f; must not leave 1.00000001 behind."
+    },
+    {
+      "id": "C02-12",
+      "category": "scalar_float32_narrowing_collisions",
+      "expr": "Float32Field in [16777216, 100] || Float32Field != 16777217",
+      "negated_probe": true,
+      "template_values": null,
+      "schema_notes": "Float32Field: Float non-null",
+      "critical_data_rows": [
+        "16777216.0f",
+        "100.0f",
+        "5.0f"
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "16777216.0f -> TRUE; must not drop IN and leave only != 16777217."
+    },
+    {
+      "id": "C02-13",
+      "category": "scalar_float32_narrowing_collisions",
+      "expr": "Float32Field in [1.00000001, 2.00000001] || Float32Field != 1.0",
+      "negated_probe": true,
+      "template_values": null,
+      "schema_notes": "Float32Field: Float non-null",
+      "critical_data_rows": [
+        "1.0f",
+        "2.0f"
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "1.0f -> TRUE."
+    },
+    {
+      "id": "C02-14",
+      "category": "scalar_float32_narrowing_collisions",
+      "expr": "Float32Field in [16777216, 100] && Float32Field in [16777217, 200]",
+      "negated_probe": true,
+      "template_values": null,
+      "schema_notes": "Float32Field: Float non-null",
+      "critical_data_rows": [
+        "16777216.0f",
+        "100.0f",
+        "200.0f"
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "Intersection contains 16777216.0f (non-empty)."
+    },
+    {
+      "id": "C02-15",
+      "category": "scalar_float32_narrowing_collisions",
+      "expr": "Float32Field in [1.0, 2.0] && Float32Field in [1.00000001, 3.0]",
+      "negated_probe": true,
+      "template_values": null,
+      "schema_notes": "Float32Field: Float non-null",
+      "critical_data_rows": [
+        "1.0f",
+        "2.0f",
+        "3.0f"
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "Intersection contains 1.0f."
+    },
+    {
+      "id": "C02-16",
+      "category": "scalar_float32_narrowing_collisions",
+      "expr": "Float32Field in [1.0, 2.0] && Float32Field > 1.00000001",
+      "negated_probe": true,
+      "template_values": null,
+      "schema_notes": "Float32Field: Float non-null",
+      "critical_data_rows": [
+        "1.0f",
+        "2.0f"
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "1.0f > 1.0f is false; only 2.0 survives."
+    },
+    {
+      "id": "C02-17",
+      "category": "scalar_float32_narrowing_collisions",
+      "expr": "Float32Field == 1.0 || Float32Field == 1.00000001",
+      "negated_probe": true,
+      "template_values": null,
+      "schema_notes": "Float32Field: Float non-null",
+      "critical_data_rows": [
+        "1.0f"
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "Merge dedup boundary under float32 narrowing."
+    },
+    {
+      "id": "C03-01",
+      "category": "array_float32_and_struct_float_precision",
+      "expr": "ArrayFloat32[0] == 0.1 || ArrayFloat32[0] == 0.2",
+      "negated_probe": true,
+      "template_values": null,
+      "schema_notes": "ArrayFloat32: Array<Float>",
+      "critical_data_rows": [
+        "[0.1f]",
+        "[0.2f]",
+        "[0.3f]"
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "Issue #3: OR -> TermExpr must match [0.1f] via float32 comparison."
+    },
+    {
+      "id": "C03-02",
+      "category": "array_float32_and_struct_float_precision",
+      "expr": "ArrayFloat32[0] in [0.1]",
+      "negated_probe": true,
+      "template_values": null,
+      "schema_notes": "ArrayFloat32: Array<Float>",
+      "critical_data_rows": [
+        "[0.1f]"
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "Single-value IN -> == equivalence on ARRAY<FLOAT>."
+    },
+    {
+      "id": "C03-03",
+      "category": "array_float32_and_struct_float_precision",
+      "expr": "ArrayFloat32[0] in [0.1, 0.2]",
+      "negated_probe": true,
+      "template_values": null,
+      "schema_notes": "ArrayFloat32: Array<Float>",
+      "critical_data_rows": [
+        "[0.1f]",
+        "[0.2f]"
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "TermExpr float32 dispatch on ARRAY<FLOAT>."
+    },
+    {
+      "id": "C03-04",
+      "category": "array_float32_and_struct_float_precision",
+      "expr": "ArrayFloat32[0] >= 0.1 && ArrayFloat32[0] <= 0.1",
+      "negated_probe": true,
+      "template_values": null,
+      "schema_notes": "ArrayFloat32: Array<Float>",
+      "critical_data_rows": [
+        "[0.1f]"
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "Merged BinaryRangeExpr must match [0.1f]."
+    },
+    {
+      "id": "C03-05",
+      "category": "array_float32_and_struct_float_precision",
+      "expr": "ArrayFloat32[0] > 0.1 && ArrayFloat32[0] < 0.2",
+      "negated_probe": true,
+      "template_values": null,
+      "schema_notes": "ArrayFloat32: Array<Float>",
+      "critical_data_rows": [
+        "[0.1f]",
+        "[0.15f]",
+        "[0.2f]"
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "[0.1f] must be FALSE (not promoted to double 0.10000000149 > 0.1)."
+    },
+    {
+      "id": "C03-06",
+      "category": "array_float32_and_struct_float_precision",
+      "expr": "ArrayFloat32[0] + 0.0 == 0.1",
+      "negated_probe": true,
+      "template_values": null,
+      "schema_notes": "ArrayFloat32: Array<Float>",
+      "critical_data_rows": [
+        "[0.1f]"
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "BinaryArithOpEvalRangeExpr must dispatch as float and agree with ArrayFloat32[0] == 0.1."
+    },
+    {
+      "id": "C03-07",
+      "category": "array_float32_and_struct_float_precision",
+      "expr": "ArrayFloat32[0] + 0.1 == 0.2",
+      "negated_probe": true,
+      "template_values": null,
+      "schema_notes": "ArrayFloat32: Array<Float>",
+      "critical_data_rows": [
+        "[0.1f]"
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "BinaryArithOpEvalRangeExpr float32 arithmetic consistency."
+    },
+    {
+      "id": "C03-08",
+      "category": "array_float32_and_struct_float_precision",
+      "expr": "ArrayFloat32[0] in [1.0, 1.00000001] && ArrayFloat32[0] != 1.0",
+      "negated_probe": true,
+      "template_values": null,
+      "schema_notes": "ArrayFloat32: Array<Float>",
+      "critical_data_rows": [
+        "[1.0f]",
+        "[]"
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "M2: ElementType=Float narrowing dedup + out-of-bounds UNKNOWN."
+    },
+    {
+      "id": "C03-09",
+      "category": "array_float32_and_struct_float_precision",
+      "expr": "ArrayFloat32[0] in [1.5, 2.5] || ArrayFloat32[0] == 3.5",
+      "negated_probe": true,
+      "template_values": null,
+      "schema_notes": "ArrayFloat32: Array<Float>",
+      "critical_data_rows": [
+        "[1.5f]",
+        "[3.5f]",
+        "[]"
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "Exact binary floating-point control case."
+    },
+    {
+      "id": "C03-10",
+      "category": "array_float32_and_struct_float_precision",
+      "expr": "not (ArrayFloat32[5] in [0.1, 0.2])",
+      "negated_probe": false,
+      "template_values": null,
+      "schema_notes": "ArrayFloat32: Array<Float>",
+      "critical_data_rows": [
+        "[0.1f]"
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "Out-of-bounds index 5 yields UNKNOWN -> NOT(UNKNOWN) = FALSE."
+    },
+    {
+      "id": "C03-11",
+      "category": "array_float32_and_struct_float_precision",
+      "expr": "not (ArrayFloat32[5] >= 0.1 && ArrayFloat32[5] <= 0.2)",
+      "negated_probe": false,
+      "template_values": null,
+      "schema_notes": "ArrayFloat32: Array<Float>",
+      "critical_data_rows": [
+        "[0.1f]"
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "Out-of-bounds BinaryRange under NOT yields FALSE."
+    },
+    {
+      "id": "C03-12",
+      "category": "array_float32_and_struct_float_precision",
+      "expr": "not (ArrayFloat32[5] + 0.0 == 0.1)",
+      "negated_probe": false,
+      "template_values": null,
+      "schema_notes": "ArrayFloat32: Array<Float>",
+      "critical_data_rows": [
+        "[0.1f]"
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "Out-of-bounds BinaryArithOpEvalRange under NOT yields FALSE."
+    },
+    {
+      "id": "C03-13",
+      "category": "array_float32_and_struct_float_precision",
+      "expr": "ArrayFloat32 in [[0.1], [0.2]]",
+      "negated_probe": true,
+      "template_values": null,
+      "schema_notes": "ArrayFloat32: Array<Float>",
+      "critical_data_rows": [
+        "[0.1f]",
+        "[0.2f]"
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "Whole-array IN expansion + is_same_array float32 comparison."
+    },
+    {
+      "id": "C03-14",
+      "category": "array_float32_and_struct_float_precision",
+      "expr": "ArrayFloat32 == [0.1]",
+      "negated_probe": true,
+      "template_values": null,
+      "schema_notes": "ArrayFloat32: Array<Float>",
+      "critical_data_rows": [
+        "[0.1f]"
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "Whole-array equality matches ArrayFloat32 in [[0.1]]."
+    },
+    {
+      "id": "C03-15",
+      "category": "array_float32_and_struct_float_precision",
+      "expr": "MATCH_ANY(struct_arr, $[sub_float] == 0.1 || $[sub_float] == 0.2)",
+      "negated_probe": true,
+      "template_values": null,
+      "schema_notes": "struct_arr: Array<Struct{sub_float: Float}>",
+      "critical_data_rows": [
+        "[{sub_float: 0.1f}]"
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "Struct float subfield OR -> TermExpr narrowing consistency."
+    },
+    {
+      "id": "C03-16",
+      "category": "array_float32_and_struct_float_precision",
+      "expr": "element_filter(struct_arr, $[sub_float] > 0.1 && $[sub_float] < 0.2)",
+      "negated_probe": false,
+      "template_values": null,
+      "schema_notes": "struct_arr: Array<Struct{sub_float: Float}>",
+      "critical_data_rows": [
+        "[{sub_float: 0.1f}, {sub_float: 0.15f}]"
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "Struct float subfield BinaryRange narrowing (0.1f must not match)."
+    },
+    {
+      "id": "C08-01",
+      "category": "ieee754_nan_and_inf",
+      "expr": "DoubleField == 1e308 * 10 - 1e308 * 10",
+      "negated_probe": false,
+      "template_values": null,
+      "schema_notes": "DoubleField: Double",
+      "critical_data_rows": [],
+      "expected_kind": "parse_error",
+      "notes": "Issue #8: (+Inf) - (+Inf) = NaN must be rejected."
+    },
+    {
+      "id": "C08-02",
+      "category": "ieee754_nan_and_inf",
+      "expr": "DoubleField == (1e308 * 10) + (-1e308 * 10)",
+      "negated_probe": false,
+      "template_values": null,
+      "schema_notes": "DoubleField: Double",
+      "critical_data_rows": [],
+      "expected_kind": "parse_error",
+      "notes": "(+Inf) + (-Inf) = NaN must be rejected."
+    },
+    {
+      "id": "C08-03",
+      "category": "ieee754_nan_and_inf",
+      "expr": "DoubleField < 0 * (1e308 * 10)",
+      "negated_probe": false,
+      "template_values": null,
+      "schema_notes": "DoubleField: Double",
+      "critical_data_rows": [],
+      "expected_kind": "parse_error",
+      "notes": "0 * (+Inf) = NaN must be rejected."
+    },
+    {
+      "id": "C08-04",
+      "category": "ieee754_nan_and_inf",
+      "expr": "DoubleField == (1e308 * 10) / (1e308 * 10)",
+      "negated_probe": false,
+      "template_values": null,
+      "schema_notes": "DoubleField: Double",
+      "critical_data_rows": [],
+      "expected_kind": "parse_error",
+      "notes": "(+Inf) / (+Inf) = NaN must be rejected."
+    },
+    {
+      "id": "C08-05",
+      "category": "ieee754_nan_and_inf",
+      "expr": "DoubleField in [1.0, 1e308 * 10 - 1e308 * 10]",
+      "negated_probe": false,
+      "template_values": null,
+      "schema_notes": "DoubleField: Double",
+      "critical_data_rows": [],
+      "expected_kind": "parse_error",
+      "notes": "Constant-folded NaN inside IN list must be rejected."
+    },
+    {
+      "id": "C08-06",
+      "category": "ieee754_nan_and_inf",
+      "expr": "JSONField[\"n\"] == 1e308 * 10 - 1e308 * 10",
+      "negated_probe": false,
+      "template_values": null,
+      "schema_notes": "JSONField: JSON",
+      "critical_data_rows": [],
+      "expected_kind": "parse_error",
+      "notes": "Constant-folded NaN on JSON path must be rejected."
+    },
+    {
+      "id": "C08-07",
+      "category": "ieee754_nan_and_inf",
+      "expr": "DoubleField == (-1.0) ** 0.5",
+      "negated_probe": false,
+      "template_values": null,
+      "schema_notes": "DoubleField: Double",
+      "critical_data_rows": [],
+      "expected_kind": "parse_error",
+      "notes": "Power yielding NaN must be rejected."
+    },
+    {
+      "id": "C08-08",
+      "category": "ieee754_nan_and_inf",
+      "expr": "(-1.0) ** 0.5 != 1.0",
+      "negated_probe": false,
+      "template_values": null,
+      "schema_notes": "any schema",
+      "critical_data_rows": [],
+      "expected_kind": "parse_error",
+      "notes": "Pure constant comparison with NaN must be rejected before folding to true."
+    },
+    {
+      "id": "C08-09",
+      "category": "ieee754_nan_and_inf",
+      "expr": "false && (DoubleField == 1e308 * 10 - 1e308 * 10)",
+      "negated_probe": false,
+      "template_values": null,
+      "schema_notes": "DoubleField: Double",
+      "critical_data_rows": [],
+      "expected_kind": "parse_error",
+      "notes": "Short-circuit dead branch must not hide NaN."
+    },
+    {
+      "id": "C08-10",
+      "category": "ieee754_nan_and_inf",
+      "expr": "random_sample((-1.0) ** 0.5)",
+      "negated_probe": false,
+      "template_values": null,
+      "schema_notes": "any schema",
+      "critical_data_rows": [],
+      "expected_kind": "parse_error",
+      "notes": "Non-GenericValue float field SampleFactor with NaN must be rejected."
+    },
+    {
+      "id": "C08-11",
+      "category": "ieee754_nan_and_inf",
+      "expr": "st_dwithin(GeometryField, \"POINT(0 0)\", (-1.0) ** 0.5)",
+      "negated_probe": false,
+      "template_values": null,
+      "schema_notes": "GeometryField: Geometry",
+      "critical_data_rows": [],
+      "expected_kind": "parse_error",
+      "notes": "Non-GenericValue float field Distance with NaN must be rejected."
+    },
+    {
+      "id": "C08-12",
+      "category": "ieee754_nan_and_inf",
+      "expr": "Float32Field == {nan}",
+      "negated_probe": false,
+      "template_values": {
+        "nan": "NaN"
+      },
+      "schema_notes": "Float32Field: Float; template value is IEEE-754 NaN float",
+      "critical_data_rows": [],
+      "expected_kind": "parse_error",
+      "notes": "Template scalar NaN must be rejected."
+    },
+    {
+      "id": "C08-13",
+      "category": "ieee754_nan_and_inf",
+      "expr": "DoubleField in {list_with_nan}",
+      "negated_probe": false,
+      "template_values": {
+        "list_with_nan": [
+          1.0,
+          "NaN"
+        ]
+      },
+      "schema_notes": "DoubleField: Double; template array contains float NaN",
+      "critical_data_rows": [],
+      "expected_kind": "parse_error",
+      "notes": "Template mixed NaN list must be rejected."
+    },
+    {
+      "id": "C08-14",
+      "category": "ieee754_nan_and_inf",
+      "expr": "DoubleField in {all_nan}",
+      "negated_probe": false,
+      "template_values": {
+        "all_nan": [
+          "NaN",
+          "NaN"
+        ]
+      },
+      "schema_notes": "DoubleField: Double; template array contains float NaNs",
+      "critical_data_rows": [],
+      "expected_kind": "parse_error",
+      "notes": "Template all-NaN list must be rejected."
+    },
+    {
+      "id": "C08-15",
+      "category": "ieee754_nan_and_inf",
+      "expr": "JSONField[\"a\"] == {nested_list_with_nan}",
+      "negated_probe": false,
+      "template_values": {
+        "nested_list_with_nan": [
+          [
+            1.0,
+            "NaN"
+          ]
+        ]
+      },
+      "schema_notes": "JSONField: JSON; nested TemplateArrayValueArray contains float NaN",
+      "critical_data_rows": [],
+      "expected_kind": "parse_error",
+      "notes": "Nested template array containing NaN must be rejected recursively."
+    },
+    {
+      "id": "C08-16",
+      "category": "ieee754_nan_and_inf",
+      "expr": "false && DoubleField == {nan}",
+      "negated_probe": false,
+      "template_values": {
+        "nan": "NaN"
+      },
+      "schema_notes": "DoubleField: Double; template value is float NaN",
+      "critical_data_rows": [],
+      "expected_kind": "parse_error",
+      "notes": "Short-circuit false && must not skip NaN template rejection."
+    },
+    {
+      "id": "C08-17",
+      "category": "ieee754_nan_and_inf",
+      "expr": "true || DoubleField == {nan}",
+      "negated_probe": false,
+      "template_values": {
+        "nan": "NaN"
+      },
+      "schema_notes": "DoubleField: Double; template value is float NaN",
+      "critical_data_rows": [],
+      "expected_kind": "parse_error",
+      "notes": "Short-circuit true || must not skip NaN template rejection."
+    },
+    {
+      "id": "C08-18",
+      "category": "ieee754_nan_and_inf",
+      "expr": "{nan} < DoubleField < 5.0",
+      "negated_probe": false,
+      "template_values": {
+        "nan": "NaN"
+      },
+      "schema_notes": "DoubleField: Double; template value is float NaN",
+      "critical_data_rows": [],
+      "expected_kind": "parse_error",
+      "notes": "Chained range bound with template NaN must be rejected."
+    },
+    {
+      "id": "C08-19",
+      "category": "ieee754_nan_and_inf",
+      "expr": "DoubleField < 1e308 * 10 && DoubleField > -1e308 * 10",
+      "negated_probe": true,
+      "template_values": null,
+      "schema_notes": "DoubleField: Double",
+      "critical_data_rows": [
+        "0.0",
+        "1e300",
+        "+Inf",
+        "-Inf"
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "+/-Inf must remain allowed."
+    },
+    {
+      "id": "C08-20",
+      "category": "ieee754_nan_and_inf",
+      "expr": "st_dwithin(GeometryField, \"POINT(0 0)\", 1e308 * 10)",
+      "negated_probe": true,
+      "template_values": null,
+      "schema_notes": "GeometryField: Geometry",
+      "critical_data_rows": [
+        "POINT(1 1)"
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "+Inf distance in st_dwithin must remain allowed."
+    },
+    {
+      "id": "C08-21",
+      "category": "ieee754_nan_and_inf",
+      "expr": "JSONField[\"n\"] == \"NaN\"",
+      "negated_probe": true,
+      "template_values": null,
+      "schema_notes": "JSONField: JSON",
+      "critical_data_rows": [
+        "{\"n\": \"NaN\"}",
+        "{\"n\": 1.0}"
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "String literal \"NaN\" is not float NaN and must be allowed."
+    },
+    {
+      "id": "C08-22",
+      "category": "ieee754_nan_and_inf",
+      "expr": "Float32Field < 0.0 || Float32Field == 0.0 || Float32Field > 0.0",
+      "negated_probe": true,
+      "template_values": null,
+      "schema_notes": "Float32Field: Float non-null (with legacy stored NaN row)",
+      "critical_data_rows": [
+        "-1.0f",
+        "0.0f",
+        "1.0f",
+        "NaN"
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "M1: Full (-inf, +inf) float OR coverage must NOT fold to AlwaysTrue because NaN evaluates FALSE on all 3 branches."
+    },
+    {
+      "id": "C08-23",
+      "category": "ieee754_nan_and_inf",
+      "expr": "DoubleField <= 10.0 || DoubleField > 5.0 || DoubleField == 0.0",
+      "negated_probe": true,
+      "template_values": null,
+      "schema_notes": "DoubleField: Double non-null (with legacy stored NaN row)",
+      "critical_data_rows": [
+        "0.0",
+        "7.0",
+        "NaN"
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "Overlapping double intervals covering R must NOT fold to AlwaysTrue (not(...) on NaN -> TRUE)."
+    },
+    {
+      "id": "C08-24",
+      "category": "ieee754_nan_and_inf",
+      "expr": "MATCH_ANY(struct_arr, $[sub_float] < 0.0 || $[sub_float] == 0.0 || $[sub_float] > 0.0)",
+      "negated_probe": true,
+      "template_values": null,
+      "schema_notes": "struct_arr: Array<Struct{sub_float: Float non-null}>",
+      "critical_data_rows": [
+        "[{sub_float: NaN}]",
+        "[{sub_float: 0.0f}]"
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "Non-nullable struct float subfield must also not fold to AlwaysTrue."
+    },
+    {
+      "id": "C08-25",
+      "category": "ieee754_nan_and_inf",
+      "expr": "Int64Field < 0 || Int64Field == 0 || Int64Field > 0",
+      "negated_probe": true,
+      "template_values": null,
+      "schema_notes": "Int64Field: Int64 non-null",
+      "critical_data_rows": [
+        "-1",
+        "0",
+        "1"
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "Integer control: non-null integer has no NaN, so AlwaysTrue folding is valid."
+    },
+    {
+      "id": "C08-26",
+      "category": "ieee754_nan_and_inf",
+      "expr": "Int64Field < 0 || Int64Field >= 0",
+      "negated_probe": true,
+      "template_values": null,
+      "schema_notes": "Int64Field: Int64 non-null",
+      "critical_data_rows": [
+        "-1",
+        "0",
+        "1"
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "Integer control without explicit == point branch."
+    },
+    {
+      "id": "C08-27",
+      "category": "ieee754_nan_and_inf",
+      "expr": "Float32Field != 1.0 && Float32Field != 2.0",
+      "negated_probe": true,
+      "template_values": null,
+      "schema_notes": "Float32Field: Float non-null (with BitmapIndex / SortedIndex and stored NaN)",
+      "critical_data_rows": [
+        "1.0f",
+        "3.0f",
+        "NaN"
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "Rewritten to NOT (IN [1.0, 2.0]); stored NaN must still return TRUE."
+    },
+    {
+      "id": "C08-28",
+      "category": "ieee754_nan_and_inf",
+      "expr": "[AST] Float32Field == 1.0 || Float32Field == NaN",
+      "negated_probe": true,
+      "template_values": null,
+      "schema_notes": "AST-level direct input with NaN",
+      "critical_data_rows": [
+        "1.0f",
+        "NaN"
+      ],
+      "expected_kind": "ast_invariant",
+      "notes": "Defensive AST check: NaN branch must not merge/match."
+    },
+    {
+      "id": "C08-29",
+      "category": "ieee754_nan_and_inf",
+      "expr": "[AST] Float32Field == 1.0 || Float32Field == 2.0 || Float32Field == NaN",
+      "negated_probe": true,
+      "template_values": null,
+      "schema_notes": "AST-level direct input with NaN",
+      "critical_data_rows": [
+        "1.0f",
+        "2.0f",
+        "NaN"
+      ],
+      "expected_kind": "ast_invariant",
+      "notes": "Defensive AST check: multi-eq with NaN."
+    },
+    {
+      "id": "C08-30",
+      "category": "ieee754_nan_and_inf",
+      "expr": "[AST] Float32Field != 1.0 && Float32Field != NaN",
+      "negated_probe": true,
+      "template_values": null,
+      "schema_notes": "AST-level direct input with NaN",
+      "critical_data_rows": [
+        "1.0f",
+        "3.0f",
+        "NaN"
+      ],
+      "expected_kind": "ast_invariant",
+      "notes": "Defensive AST check: 3.0f and NaN both -> TRUE."
+    },
+    {
+      "id": "C08-31",
+      "category": "ieee754_nan_and_inf",
+      "expr": "[AST] Float32Field in [1.0, NaN]",
+      "negated_probe": true,
+      "template_values": null,
+      "schema_notes": "AST-level direct TermExpr input",
+      "critical_data_rows": [
+        "1.0f",
+        "NaN"
+      ],
+      "expected_kind": "ast_invariant",
+      "notes": "1.0f -> TRUE, NaN -> FALSE (multi-value so it does not rewrite to ==)."
+    },
+    {
+      "id": "C08-32",
+      "category": "ieee754_nan_and_inf",
+      "expr": "[AST] Float32Field in [NaN, NaN]",
+      "negated_probe": true,
+      "template_values": null,
+      "schema_notes": "AST-level direct TermExpr input",
+      "critical_data_rows": [
+        "1.0f",
+        "NaN"
+      ],
+      "expected_kind": "ast_invariant",
+      "notes": "All-NaN TermExpr: all rows FALSE."
+    },
+    {
+      "id": "C08-33",
+      "category": "ieee754_nan_and_inf",
+      "expr": "[AST] not (Float32Field in [NaN, NaN])",
+      "negated_probe": false,
+      "template_values": null,
+      "schema_notes": "AST-level direct TermExpr input",
+      "critical_data_rows": [
+        "1.0f",
+        "NaN"
+      ],
+      "expected_kind": "ast_invariant",
+      "notes": "Non-null column: all rows (including stored NaN) -> TRUE."
+    },
+    {
+      "id": "C14-01",
+      "category": "integer_range_adjacency_and_overflow",
+      "expr": "(1 <= Int64Field <= 2) || (3 <= Int64Field <= 4)",
+      "negated_probe": true,
+      "template_values": null,
+      "schema_notes": "Int64Field: Int64 non-null",
+      "critical_data_rows": [
+        "0",
+        "1",
+        "2",
+        "3",
+        "4",
+        "5"
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "Integer adjacency merges to 1 <= Int64Field <= 4."
+    },
+    {
+      "id": "C14-02",
+      "category": "integer_range_adjacency_and_overflow",
+      "expr": "(0 < Int64Field <= 4) || (5 <= Int64Field < 8)",
+      "negated_probe": true,
+      "template_values": null,
+      "schema_notes": "Int64Field: Int64 non-null",
+      "critical_data_rows": [
+        "0",
+        "1",
+        "4",
+        "5",
+        "7",
+        "8"
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "Merges to 0 < Int64Field < 8 preserving strict outer endpoints."
+    },
+    {
+      "id": "C14-03",
+      "category": "integer_range_adjacency_and_overflow",
+      "expr": "(0 <= Int64Field < 5) || (5 < Int64Field <= 8)",
+      "negated_probe": true,
+      "template_values": null,
+      "schema_notes": "Int64Field: Int64 non-null",
+      "critical_data_rows": [
+        "4",
+        "5",
+        "6"
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "Hole at 5 must NOT be merged; 5 -> FALSE."
+    },
+    {
+      "id": "C14-04",
+      "category": "integer_range_adjacency_and_overflow",
+      "expr": "(10 < Int64Field < 20) || (10 <= Int64Field <= 10)",
+      "negated_probe": true,
+      "template_values": null,
+      "schema_notes": "Int64Field: Int64 non-null",
+      "critical_data_rows": [
+        "9",
+        "10",
+        "11",
+        "20"
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "Single point 10 closes lower bound -> 10 <= Int64Field < 20."
+    },
+    {
+      "id": "C14-05",
+      "category": "integer_range_adjacency_and_overflow",
+      "expr": "(9223372036854775805 <= Int64Field <= 9223372036854775806) || (Int64Field == 9223372036854775807)",
+      "negated_probe": true,
+      "template_values": null,
+      "schema_notes": "Int64Field: Int64 non-null",
+      "critical_data_rows": [
+        "9223372036854775805",
+        "9223372036854775806",
+        "9223372036854775807",
+        "-9223372036854775808"
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "Guards against MaxInt64 + 1 signed overflow wrapping to MinInt64."
+    },
+    {
+      "id": "C14-06",
+      "category": "integer_range_adjacency_and_overflow",
+      "expr": "Int64Field <= 9223372036854775807",
+      "negated_probe": true,
+      "template_values": null,
+      "schema_notes": "Int64Field: Int64 non-null",
+      "critical_data_rows": [
+        "-9223372036854775808",
+        "0",
+        "9223372036854775807"
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "Upper bound at MaxInt64 overflow guard."
+    },
+    {
+      "id": "C14-07",
+      "category": "integer_range_adjacency_and_overflow",
+      "expr": "(Int64Field == -9223372036854775808) || (-9223372036854775807 <= Int64Field <= -9223372036854775806)",
+      "negated_probe": true,
+      "template_values": null,
+      "schema_notes": "Int64Field: Int64 non-null",
+      "critical_data_rows": [
+        "-9223372036854775808",
+        "-9223372036854775807",
+        "9223372036854775807"
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "Lower bound at MinInt64 overflow guard."
+    },
+    {
+      "id": "C14-08",
+      "category": "integer_range_adjacency_and_overflow",
+      "expr": "(-128 <= Int8Field <= -1) || (0 <= Int8Field <= 126) || (Int8Field == 127)",
+      "negated_probe": true,
+      "template_values": null,
+      "schema_notes": "Int8Field: Int8 non-null",
+      "critical_data_rows": [
+        "-128",
+        "-1",
+        "0",
+        "126",
+        "127"
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "Full Int8 domain 3-way adjacency merge."
+    },
+    {
+      "id": "C14-09",
+      "category": "integer_range_adjacency_and_overflow",
+      "expr": "Int8Field > 200",
+      "negated_probe": true,
+      "template_values": null,
+      "schema_notes": "Int8Field: Int8 non-null",
+      "critical_data_rows": [
+        "-128",
+        "0",
+        "127"
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "Narrow integer out-of-range literal aligned with PreCheckOverflow (always false)."
+    },
+    {
+      "id": "C14-10",
+      "category": "integer_range_adjacency_and_overflow",
+      "expr": "Int8Field < 200",
+      "negated_probe": true,
+      "template_values": null,
+      "schema_notes": "Int8Field: Int8 non-null",
+      "critical_data_rows": [
+        "-128",
+        "0",
+        "127"
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "Narrow integer out-of-range literal (always true for non-null)."
+    },
+    {
+      "id": "C14-11",
+      "category": "integer_range_adjacency_and_overflow",
+      "expr": "100 <= Int8Field <= 300",
+      "negated_probe": true,
+      "template_values": null,
+      "schema_notes": "Int8Field: Int8 non-null",
+      "critical_data_rows": [
+        "99",
+        "100",
+        "127"
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "Upper bound exceeds 127: matches 100..127."
+    },
+    {
+      "id": "C14-12",
+      "category": "integer_range_adjacency_and_overflow",
+      "expr": "200 <= Int8Field <= 300",
+      "negated_probe": true,
+      "template_values": null,
+      "schema_notes": "Int8Field: Int8 non-null",
+      "critical_data_rows": [
+        "127"
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "Entire range outside Int8 domain (always false)."
+    },
+    {
+      "id": "C14-13",
+      "category": "integer_range_adjacency_and_overflow",
+      "expr": "NullableInt8Field > 200",
+      "negated_probe": true,
+      "template_values": null,
+      "schema_notes": "NullableInt8Field: Int8 nullable",
+      "critical_data_rows": [
+        "127",
+        "NULL"
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "NULL must evaluate UNKNOWN, not FALSE."
+    },
+    {
+      "id": "C14-14",
+      "category": "integer_range_adjacency_and_overflow",
+      "expr": "not (NullableInt8Field > 200)",
+      "negated_probe": false,
+      "template_values": null,
+      "schema_notes": "NullableInt8Field: Int8 nullable",
+      "critical_data_rows": [
+        "127",
+        "NULL"
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "127 -> TRUE, NULL -> UNKNOWN -> FALSE."
+    },
+    {
+      "id": "C14-15",
+      "category": "integer_range_adjacency_and_overflow",
+      "expr": "NullableInt8Field < 200",
+      "negated_probe": true,
+      "template_values": null,
+      "schema_notes": "NullableInt8Field: Int8 nullable",
+      "critical_data_rows": [
+        "127",
+        "NULL"
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "127 -> TRUE, NULL -> UNKNOWN -> FALSE (must not fold to AlwaysTrue)."
+    },
+    {
+      "id": "C14-16",
+      "category": "integer_range_adjacency_and_overflow",
+      "expr": "not (200 <= NullableInt8Field <= 300)",
+      "negated_probe": false,
+      "template_values": null,
+      "schema_notes": "NullableInt8Field: Int8 nullable",
+      "critical_data_rows": [
+        "127",
+        "NULL"
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "127 -> TRUE, NULL -> UNKNOWN -> FALSE."
+    },
+    {
+      "id": "C14-17",
+      "category": "integer_range_adjacency_and_overflow",
+      "expr": "(1 <= DoubleField <= 1) || (2 <= DoubleField <= 2)",
+      "negated_probe": true,
+      "template_values": null,
+      "schema_notes": "DoubleField: Double non-null",
+      "critical_data_rows": [
+        "1.0",
+        "1.5",
+        "2.0"
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "Negative control: non-integer Double must NOT merge [1,1]||[2,2] into [1,2]; 1.5 -> FALSE."
+    },
+    {
+      "id": "C14-18",
+      "category": "integer_range_adjacency_and_overflow",
+      "expr": "(1 <= JSONField[\"v\"] <= 1) || (2 <= JSONField[\"v\"] <= 2)",
+      "negated_probe": true,
+      "template_values": null,
+      "schema_notes": "JSONField: JSON",
+      "critical_data_rows": [
+        "{\"v\": 1}",
+        "{\"v\": 1.5}",
+        "{\"v\": 2}"
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "Negative control: JSON may hold 1.5; must NOT merge by integer adjacency."
+    }
+  ]
+}

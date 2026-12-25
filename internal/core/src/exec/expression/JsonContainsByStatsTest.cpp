@@ -858,13 +858,13 @@ class GatedPrefetchColumn : public TestMetricsColumn {
           release_(std::move(release)) {
     }
 
-    void
-    PrefetchFrom(OpContext* ctx,
-                 int64_t start,
-                 const milvus::detail::ColumnFilterPtr& filter) const override {
-        started.set_value();
-        release_.wait();
-        TestMetricsColumn::PrefetchFrom(ctx, start, filter);
+    ScanResult
+    Scan(OpContext* ctx, const ScanOptions& options) const override {
+        if (options.prefetch) {
+            started.set_value();
+            release_.wait();
+        }
+        return TestMetricsColumn::Scan(ctx, options);
     }
 
     mutable std::promise<void> started;
@@ -3181,6 +3181,26 @@ class JsonStatsReadSnapshot : public segcore::SegmentReadSnapshot {
           field_(field),
           column_(std::move(column)) {
     }
+    bool
+    HasPkIndex() const override {
+        return source_->HasPkIndex();
+    }
+
+    bool
+    IsPrimaryField(FieldId field_id) const override {
+        return source_->IsPrimaryField(field_id);
+    }
+
+    bool
+    HasIndex(FieldId field_id) const override {
+        return source_->HasIndex(field_id);
+    }
+
+    std::vector<segcore::IndexRegistration>
+    IndexRegistrations(FieldId field_id) const override {
+        return source_->IndexRegistrations(field_id);
+    }
+
     const FieldMeta&
     GetFieldMeta(FieldId field_id) const override {
         return source_->GetFieldMeta(field_id);
