@@ -59,6 +59,10 @@ MmapChunkTarget::MmapChunkTarget(std::string file_path,
                                  MmapChunkWritebackMode writeback_mode,
                                  const ChunkWriteContext& context)
     : MmapChunkTarget(std::move(file_path), populate, cap, context.token) {
+    if (token_.isCancellationRequested()) {
+        ThrowInfo(
+            ErrorCode::FollyCancel, "Chunk open cancelled: {}", file_path_);
+    }
     file_writer_ = storage::PositionedFileWriter::Open(
         file_path_, cap_, ChunkFileOptions(io_prio, writeback_mode, context));
 }
