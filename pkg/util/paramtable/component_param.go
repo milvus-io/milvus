@@ -2159,6 +2159,8 @@ type AccessLogConfig struct {
 }
 
 type proxyConfig struct {
+	DefaultLoadPriority ParamItem `refreshable:"true"`
+
 	// Alias  string
 	SoPath ParamItem `refreshable:"false"`
 
@@ -2240,6 +2242,26 @@ func positiveProxyLimitFormatter(defaultValue string) func(string) string {
 }
 
 func (p *proxyConfig) init(base *BaseTable) {
+	p.DefaultLoadPriority = ParamItem{
+		Key:          "proxy.defaultLoadPriority",
+		Version:      "2.6.29",
+		DefaultValue: "HIGH",
+		Doc:          "Default priority for LoadCollection and LoadPartitions when priority is omitted or blank. Set HIGH (default) or LOW on all proxies. Changes apply to subsequent requests.",
+		Formatter: func(v string) string {
+			switch strings.ToUpper(strings.TrimSpace(v)) {
+			case "LOW":
+				return "LOW"
+			case "HIGH":
+				return "HIGH"
+			default:
+				log.RatedWarn(1, "Invalid proxy.defaultLoadPriority, expected HIGH or LOW, using HIGH")
+				return p.DefaultLoadPriority.DefaultValue
+			}
+		},
+		Export: true,
+	}
+	p.DefaultLoadPriority.Init(base.mgr)
+
 	p.ExprParseCacheEnabled = ParamItem{
 		Key:          "proxy.exprParseCache.enabled",
 		Version:      "2.6.27",
@@ -2911,7 +2933,6 @@ type queryCoordConfig struct {
 	IndexCheckInterval         ParamItem `refreshable:"true"`
 	ChannelTaskTimeout         ParamItem `refreshable:"true"`
 	ChannelTaskRetryTimeout    ParamItem `refreshable:"true"`
-	DefaultLoadPriority        ParamItem `refreshable:"true"`
 	SegmentTaskTimeout         ParamItem `refreshable:"true"`
 	SegmentTaskRetryTimeout    ParamItem `refreshable:"true"`
 	DistPullInterval           ParamItem `refreshable:"false"`
@@ -3297,15 +3318,6 @@ Load, ensure queryCoord.loadTimeoutSeconds covers base + retry if needed.`,
 		Export: true,
 	}
 	p.ChannelTaskRetryTimeout.Init(base.mgr)
-
-	p.DefaultLoadPriority = ParamItem{
-		Key:          "queryCoord.defaultLoadPriority",
-		Version:      "2.6.29",
-		DefaultValue: "HIGH",
-		Doc:          "Default priority for LoadCollection requests that omit priority. Options are HIGH (default) and LOW.",
-		Export:       true,
-	}
-	p.DefaultLoadPriority.Init(base.mgr)
 
 	p.SegmentTaskTimeout = ParamItem{
 		Key:          "queryCoord.segmentTaskTimeout",
