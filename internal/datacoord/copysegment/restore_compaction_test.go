@@ -583,7 +583,7 @@ func TestRestoredV3SegmentsCompactionPlanningMatchesSource(t *testing.T) {
 			ImportedRows: segRows,
 			ManifestPath: packed.MarshalManifestPath(fmt.Sprintf("files/insert_log/200/20/%d", targetID), 1),
 		}
-		require.NoError(t, installCopySegmentResult(ctx, result, task, copyMeta, mt, im, nil, false))
+		require.NoError(t, installCopySegmentResult(ctx, result, task, copyMeta, mt, im, nil))
 		installed := mt.GetSegment(ctx, targetID)
 		require.NotNil(t, installed)
 		assert.Equal(t, srcInfo.GetSegmentSize(), installed.GetSegmentSize())
@@ -700,7 +700,7 @@ func TestLegacyReferencedV3NullableVectorRestoreIndexEligibility(t *testing.T) {
 			NullCounts:        map[int64]int64{100: 0, 101: 10},
 		},
 	}
-	require.NoError(t, installCopySegmentResult(ctx, result, task, copyMeta, mt, im, nil, false))
+	require.NoError(t, installCopySegmentResult(ctx, result, task, copyMeta, mt, im, nil))
 
 	installed := mt.GetSegment(ctx, 6001)
 	require.NotNil(t, installed)
@@ -818,7 +818,7 @@ func TestReferencedV3SnapshotPreservesNullCountsAcrossAvroAndInstall(t *testing.
 		Binlogs:      decoded.GetBinlogs(),
 		ManifestPath: packed.MarshalManifestPath("files/insert_log/200/20/6101", 2),
 	}
-	require.NoError(t, installCopySegmentResult(ctx, result, task, copyMeta, mt, im, nil, false))
+	require.NoError(t, installCopySegmentResult(ctx, result, task, copyMeta, mt, im, nil))
 
 	installed := mt.GetSegment(ctx, 6101)
 	require.NotNil(t, installed)
@@ -909,7 +909,7 @@ func TestReloadedV3DeleteOnlyStatsSnapshotRestoreRoundTrip(t *testing.T) {
 		ImportedRows: 2000,
 		ManifestPath: packed.MarshalManifestPath("files/insert_log/200/20/8001", 3),
 	}
-	require.NoError(t, installCopySegmentResult(ctx, result, task, copyMeta, mt, im, nil, false))
+	require.NoError(t, installCopySegmentResult(ctx, result, task, copyMeta, mt, im, nil))
 
 	installed := mt.GetSegment(ctx, 8001)
 	require.NotNil(t, installed)

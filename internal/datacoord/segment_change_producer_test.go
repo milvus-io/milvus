@@ -18,6 +18,7 @@ package datacoord
 
 import (
 	"context"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -26,6 +27,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
+	"github.com/milvus-io/milvus/internal/datacoord/allocator"
 	"github.com/milvus-io/milvus/internal/datacoord/bulkimport"
 	"github.com/milvus-io/milvus/internal/datacoord/compaction"
 	ctask "github.com/milvus-io/milvus/internal/datacoord/compaction/task"
@@ -405,6 +407,15 @@ func TestSegmentChangeSortRegistrationRecovery(t *testing.T) {
 	require.Equal(t, commonpb.SegmentState_Flushed, recovered.GetSegment(t.Context(), 2001).GetState())
 }
 
+type stubSegmentChangeAllocator struct {
+	allocator.Allocator
+	ts atomic.Uint64
+}
+
+func (a *stubSegmentChangeAllocator) AllocTimestamp(context.Context) (uint64, error) {
+	return a.ts.Add(1), nil
+}
+
 func TestSegmentChangeCopyPublication(t *testing.T) {
 	setSegmentChangeTestParam(t, &Params.DataCoordCfg.SegmentChangeEnabled, "true")
 	m, _, result := seedMixProducer(t)
@@ -417,18 +428,32 @@ func TestSegmentChangeCopyPublication(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, copyMeta.AddTask(t.Context(), task))
 	resp := &datapb.QueryCopySegmentResponse{State: datapb.CopySegmentTaskState_CopySegmentTaskCompleted, SegmentResults: []*datapb.CopySegmentResult{{SegmentId: 1001, ImportedRows: 84, Binlogs: result.Segments[0].InsertLogs}}}
-	require.NoError(t, copysegment.SyncCopySegmentTask(context.TODO(), task, resp, copyMeta, m, nil))
+
+	// Missing or legacy parent jobs must not stage new copy SegmentChangeGroups.
+	require.ErrorContains(t, copysegment.SyncCopySegmentTask(context.TODO(), task, resp, copyMeta, m, nil), "not found")
+	require.Nil(t, m.ProducerChangeGroup(model.SegmentChangeSourceCopySegment, task.GetTaskId(), ""))
+
+	// Pre-existing persisted SegmentChangeSourceCopySegment groups still recover
+	// cleanly and committed groups survive late failed-task cleanup.
+	require.NoError(t, m.UpdateSegmentsInfo(t.Context(),
+		meta.UpdateBinlogsOperator(1001, result.Segments[0].InsertLogs, nil, nil, nil),
+		meta.UpdateStatusOperator(1001, commonpb.SegmentState_Flushed),
+	))
+	_, staged, err := m.StageAdmittedChange(t.Context(), &model.SegmentChangeGroup{
+		GroupID: task.GetTaskId(), SourceJobID: task.GetTaskId(),
+		Source: model.SegmentChangeSourceCopySegment, CollectionID: 10, NewSegmentIDs: []int64{1001}, PreserveMemberTimestamps: true,
+	}, true)
+	require.NoError(t, err)
+	require.True(t, staged)
 	g := m.ProducerChangeGroup(model.SegmentChangeSourceCopySegment, task.GetTaskId(), "")
 	require.NotNil(t, g)
-	require.True(t, g.PreserveMemberTimestamps)
 	require.True(t, m.GetSegment(t.Context(), 1001).GetIsInvisible())
-	require.Equal(t, datapb.CopySegmentTaskState_CopySegmentTaskCompleted, copyMeta.GetTask(t.Context(), task.GetTaskId()).GetState())
 	require.NoError(t, copyMeta.UpdateTask(t.Context(), task.GetTaskId(), copysegment.UpdateCopyTaskState(datapb.CopySegmentTaskState_CopySegmentTaskInProgress), copysegment.UpdateCopyTaskCleanup(true)))
 	ct := task.(*copysegment.Task)
-	ct.CreateTaskOnWorker(1, session.NewMockCluster(t), taskcommon.Resource{CPU: 1, Memory: 64 << 20})
-	ct.QueryTaskOnWorker(session.NewMockCluster(t))
+	ct.CreateTaskOnWorker(1, nil, taskcommon.Resource{CPU: 1, Memory: 64 << 20})
+	ct.QueryTaskOnWorker(nil)
 	require.Equal(t, datapb.CopySegmentTaskState_CopySegmentTaskCompleted, ct.GetState(), "accepted files must not be copied again after worker/task-state loss")
-	inspector := newSegmentChangeInspector(t.Context(), m, meta.NewMockAllocator(t))
+	inspector := newSegmentChangeInspector(t.Context(), m, &stubSegmentChangeAllocator{})
 	inspector.checkAllGroups(t.Context())
 	inspector.checkAllGroups(t.Context())
 	require.Equal(t, model.SegmentChangeStateCommitted, m.GetSegmentChangeGroup(t.Context(), 10, g.GroupID).State)

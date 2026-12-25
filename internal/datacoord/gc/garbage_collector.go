@@ -2292,8 +2292,9 @@ func (gc *GarbageCollector) excludeV0CopyOwners(ctx context.Context, rootPrefix 
 		state := task.GetState()
 		inProgress := state == datapb.CopySegmentTaskState_CopySegmentTaskInProgress
 		cleanupRequired := task.GetCleanupRequired()
+		failedAssigned := state == datapb.CopySegmentTaskState_CopySegmentTaskFailed && task.GetNodeId() != meta.NullNodeID
 		if prefixes := task.GetCleanupPrefixes(); len(prefixes) > 0 {
-			if state == datapb.CopySegmentTaskState_CopySegmentTaskPending || inProgress || cleanupRequired {
+			if state == datapb.CopySegmentTaskState_CopySegmentTaskPending || inProgress || cleanupRequired || failedAssigned {
 				for _, ownedPrefix := range prefixes {
 					relative, underRoot := strings.CutPrefix(ownedPrefix, rootPrefix)
 					if build, _, hasSlash := strings.Cut(relative, "/"); underRoot && hasSlash {
@@ -2303,7 +2304,7 @@ func (gc *GarbageCollector) excludeV0CopyOwners(ctx context.Context, rootPrefix 
 			}
 			return false
 		}
-		if !inProgress && !cleanupRequired {
+		if !inProgress && !cleanupRequired && !failedAssigned {
 			return false
 		}
 		mappings := task.GetIdMappings()
@@ -2315,7 +2316,14 @@ func (gc *GarbageCollector) excludeV0CopyOwners(ctx context.Context, rootPrefix 
 			legacyTargets = make(map[v0CopyTarget]struct{})
 		}
 		for _, mapping := range mappings {
-			if mapping.GetPartitionId() <= 0 || mapping.GetTargetSegmentId() <= 0 {
+			if mapping.GetTargetSegmentId() <= 0 {
+				known = false
+				break
+			}
+			if mapping.GetPartitionId() == common.AllPartitionsID {
+				continue
+			}
+			if mapping.GetPartitionId() <= 0 {
 				known = false
 				break
 			}

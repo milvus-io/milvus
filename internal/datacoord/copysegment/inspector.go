@@ -24,6 +24,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
+	"github.com/milvus-io/milvus/internal/datacoord/session"
 	"github.com/milvus-io/milvus/internal/datacoord/task"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -76,6 +77,7 @@ type Inspector struct {
 	Meta      *meta.Meta           // Segment metadata (for dropping failed target segments)
 	CopyMeta  CopySegmentMeta      // Copy job and task metadata
 	Scheduler task.GlobalScheduler // Task scheduler for dispatching to DataNodes
+	Cluster   session.Cluster      // Optional cluster client for retrying terminal worker drops
 
 	closeOnce sync.Once     // Ensures Close is idempotent
 	closeChan chan struct{} // Channel to signal inspector shutdown
@@ -101,12 +103,14 @@ func NewCopySegmentInspector(
 	mt *meta.Meta,
 	copyMeta CopySegmentMeta,
 	scheduler task.GlobalScheduler,
+	cluster session.Cluster,
 ) CopySegmentInspector {
 	return &Inspector{
 		Ctx:       ctx,
 		Meta:      mt,
 		CopyMeta:  copyMeta,
 		Scheduler: scheduler,
+		Cluster:   cluster,
 		closeChan: make(chan struct{}),
 	}
 }
@@ -237,13 +241,20 @@ func (s *Inspector) inspect() {
 	})
 
 	for _, job := range jobs {
+		isLegacy := isLegacyUpgradeCopyJob(job)
 		tasks := s.CopyMeta.GetTasksByJobID(s.Ctx, job.GetJobId())
 		for _, task := range tasks {
 			switch task.GetState() {
 			case datapb.CopySegmentTaskState_CopySegmentTaskPending:
-				s.processPending(task)
+				if !isLegacy {
+					s.processPending(task)
+				}
 			case datapb.CopySegmentTaskState_CopySegmentTaskFailed:
 				s.ProcessFailed(task)
+			case datapb.CopySegmentTaskState_CopySegmentTaskCompleted:
+				if isLegacy && job.GetState() == datapb.CopySegmentJobState_CopySegmentJobFailed {
+					s.ProcessFailed(task)
+				}
 			}
 		}
 	}
@@ -303,12 +314,13 @@ func (s *Inspector) ProcessFailed(task CopySegmentTask) {
 	for _, mapping := range task.GetIdMappings() {
 		targetSegID := mapping.GetTargetSegmentId()
 		segment := s.Meta.GetSegment(s.Ctx, targetSegID)
-		if segment == nil || segment.GetState() == commonpb.SegmentState_Dropped {
+		if segment == nil || (segment.GetState() == commonpb.SegmentState_Dropped && !segment.GetIsImporting()) {
 			continue
 		}
 
-		op := meta.UpdateStatusOperator(targetSegID, commonpb.SegmentState_Dropped)
-		err := s.Meta.UpdateSegmentsInfo(s.Ctx, op)
+		err := s.Meta.UpdateSegmentsInfo(s.Ctx,
+			meta.UpdateStatusOperator(targetSegID, commonpb.SegmentState_Dropped),
+			meta.UpdateIsImporting(targetSegID, false))
 		if err != nil {
 			mlog.Warn(s.Ctx, "failed to drop target segment after copy task failed",
 				WrapCopySegmentTaskLog(task, mlog.Int64("segmentID", targetSegID), mlog.Err(err))...)
@@ -319,6 +331,20 @@ func (s *Inspector) ProcessFailed(task CopySegmentTask) {
 	}
 }
 
+func (s *Inspector) releaseTerminalWorker(task CopySegmentTask) {
+	if s.Cluster == nil || task.GetNodeId() == meta.NullNodeID {
+		return
+	}
+	state := task.GetTaskState()
+	if state != taskcommon.Failed && state != taskcommon.Finished {
+		return
+	}
+	if s.Scheduler != nil {
+		s.Scheduler.AbortAndRemoveTask(task.GetTaskId())
+	}
+	task.DropTaskOnWorker(s.Cluster)
+}
+
 func (s *Inspector) runCleanup(ctx context.Context, interval time.Duration) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
@@ -327,16 +353,41 @@ func (s *Inspector) runCleanup(ctx context.Context, interval time.Duration) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			for _, copyTask := range s.CopyMeta.GetTaskBy(ctx, func(t CopySegmentTask) bool {
-				return t.GetState() == datapb.CopySegmentTaskState_CopySegmentTaskFailed && t.GetCleanupRequired()
-			}) {
-				if ctx.Err() != nil {
-					return
-				}
-				if err := CleanupRejectedCopy(ctx, copyTask, s.Meta, s.CopyMeta); err != nil {
-					mlog.Warn(ctx, "retry rejected copy cleanup", mlog.FieldTaskID(copyTask.GetTaskId()), mlog.Err(err))
+			s.runCleanupOnce(ctx)
+		}
+	}
+}
+
+func (s *Inspector) runCleanupOnce(ctx context.Context) {
+	for _, copyTask := range s.CopyMeta.GetTaskBy(ctx, func(t CopySegmentTask) bool {
+		return t.GetState() == datapb.CopySegmentTaskState_CopySegmentTaskFailed && t.GetCleanupRequired()
+	}) {
+		if ctx.Err() != nil {
+			return
+		}
+		if err := CleanupRejectedCopy(ctx, copyTask, s.Meta, s.CopyMeta); err != nil {
+			mlog.Warn(ctx, "retry rejected copy cleanup", mlog.FieldTaskID(copyTask.GetTaskId()), mlog.Err(err))
+		}
+	}
+	if s.Cluster == nil {
+		return
+	}
+	for _, job := range s.CopyMeta.GetJobBy(ctx) {
+		if ctx.Err() != nil {
+			return
+		}
+		isLegacy := isLegacyUpgradeCopyJob(job)
+		for _, copyTask := range s.CopyMeta.GetTasksByJobID(ctx, job.GetJobId()) {
+			if ctx.Err() != nil {
+				return
+			}
+			if !isLegacy {
+				concrete, ok := copyTask.(*Task)
+				if !ok || !concrete.dropRetryPending.Load() {
+					continue
 				}
 			}
+			s.releaseTerminalWorker(copyTask)
 		}
 	}
 }
