@@ -10,6 +10,7 @@ import (
 
 	"github.com/bytedance/mockey"
 	"github.com/cockroachdb/errors"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -24,6 +25,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/pkg/v3/common"
+	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexcgopb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
@@ -516,17 +518,19 @@ func TestQueryViewCollectionRuntimeConcurrentMiss(t *testing.T) {
 
 	// Neither cleanup overlaps another manager operation in this interleaving.
 	var released []*segcore.CCollection
-	var drop func(*segments.Collection, uint32) uint32
-	defer mockey.Mock((*segments.Collection).Unref).Origin(&drop).To(func(c *segments.Collection, count uint32) uint32 {
+	var deleteCollection func(*segments.Collection)
+	defer mockey.Mock(segments.DeleteCollection).Origin(&deleteCollection).To(func(c *segments.Collection) {
 		if m.mu.TryLock() {
 			m.mu.Unlock()
 		} else {
-			t.Error("Unref called with runtime manager locked")
+			t.Error("DeleteCollection called with runtime manager locked")
 		}
 		released = append(released, c.GetCCollection())
-		assert.EqualValues(t, 1, count)
-		return drop(c, count)
+		deleteCollection(c)
 	}).Build().UnPatch()
+
+	cleanupMetrics := mockey.Mock(metrics.CleanupQueryNodeCollectionMetrics).Return().Build()
+	defer cleanupMetrics.UnPatch()
 
 	var workers sync.WaitGroup
 	defer workers.Wait()
@@ -543,13 +547,18 @@ func TestQueryViewCollectionRuntimeConcurrentMiss(t *testing.T) {
 	require.Len(t, released, 1)
 	require.Same(t, duplicate, released[0])
 	require.Equal(t, 3, register.Times(), "both creations and a refresh of the winner")
+	require.Zero(t, cleanupMetrics.Times(), "discarding an unpublished candidate must not clear active collection metrics")
+	require.EqualValues(t, 1, testutil.ToFloat64(metrics.QueryNodeNumCollections.WithLabelValues(paramtable.GetStringNodeID())),
+		"discarding an unpublished candidate must not reset QueryNodeNumCollections")
 	winner.Release()
 	require.Len(t, released, 1)
 	require.Zero(t, unref.Times())
+	require.Zero(t, cleanupMetrics.Times())
 	second.Release()
 	require.Len(t, released, 2)
 	require.Same(t, winner.CCollection(), released[1])
 	require.Equal(t, 1, unref.Times())
+	require.Eventually(t, func() bool { return cleanupMetrics.Times() == 1 }, 5*time.Second, 10*time.Millisecond)
 	require.Empty(t, m.collections)
 }
 

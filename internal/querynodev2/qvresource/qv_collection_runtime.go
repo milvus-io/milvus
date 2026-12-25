@@ -106,7 +106,11 @@ func (m *queryViewCollectionRuntimeManager) Acquire(ctx context.Context, view *q
 	}
 	if entry != candidate {
 		if candidate != nil {
-			candidate.collections.Unref(key.collectionID, 1)
+			// Discard the unpublished candidate directly so we do not trigger
+			// collectionManager.Unref's node-wide metric cleanup for the active winner.
+			if duplicate := candidate.collections.Get(key.collectionID); duplicate != nil {
+				segments.DeleteCollection(duplicate)
+			}
 		}
 		// Ref(0) refreshes the keyset without taking another collection reference.
 		entry.collections.Ref(key.collectionID, 0)
