@@ -5263,10 +5263,10 @@ func testRestoreSnapshotCMEKAdmission(t *testing.T, local bool) {
 			broadcastRestore := mockey.Mock((*Manager).broadcastRestoreCollection).Return(int64(77), nil).Build()
 			defer broadcastRestore.UnPatch()
 			closed := 0
-			phase0 := &mockBroadcastAPI{
-				closeFn:     func() { closed++ },
-				broadcastFn: func() { t.Fatal("unexpected broadcast") },
-			}
+			phase0 := &meta.CaptureBroadcastAPI{}
+			defer mockey.Mock((*meta.CaptureBroadcastAPI).Close).To(func(*meta.CaptureBroadcastAPI) {
+				closed++
+			}).Build().UnPatch()
 			ctx := context.Background()
 			var jobID int64
 			var err error
