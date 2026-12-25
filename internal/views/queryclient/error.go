@@ -35,6 +35,18 @@ func (r *QueryRetryContext) publicError(err error) error {
 	return ToMilvusError(err)
 }
 
+// publicStreamError records worker attribution across concurrent sub-streams
+// without letting sibling cancellation clear an earlier worker failure.
+func (r *QueryRetryContext) publicStreamError(err error) error {
+	var worker *workNodeFailure
+	if errors.As(err, &worker) && classifyQueryError(err) != queryCanceled {
+		r.mu.Lock()
+		r.workerAttributedFailure = true
+		r.mu.Unlock()
+	}
+	return ToMilvusError(err)
+}
+
 // ToMilvusError converts terminal errors after retry decisions, including stream
 // receive errors that arrive after the client returns. Restore structured business
 // errors before protocol codes; an UNKNOWN ViewError can carry a precise code.

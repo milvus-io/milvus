@@ -183,6 +183,45 @@ func TestHybridSetupRetriesTogetherAndRecvReturnsPublicError(t *testing.T) {
 	require.Equal(t, 2, r.ShardAttempts(request.CollectionID, "p_1v0"))
 }
 
+func TestHybridPublicStreamSiblingCancelPreservesWorkerAttribution(t *testing.T) {
+	r := NewQueryRetryContext()
+	ctx := WithQueryRetryContext(t.Context(), r)
+	request := hybridStreamRequest()
+	source := &legacyPlanClient{getQueryPlan: func(_ context.Context, vc string, _ *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
+		resp := retrySearchPlan(vc, 1, 11, true)
+		resp.Primary.Plan.Request = &viewpb.QueryPlan_LegacySearchRequest{LegacySearchRequest: request}
+		return resp, nil
+	}}
+	subIdx := 0
+	service := &legacyServiceClient{searchOnViewStream: func(_ context.Context, _ qviews.WorkNode, _ *viewpb.SearchOnViewRequest) (searchreducestream.ReduceStream, error) {
+		subIdx++
+		if subIdx == 1 {
+			return &fakeSearchStream{recv: []fakeSearchStreamRecv{{err: status.Error(codes.Unavailable, "connection reset by peer")}}}, nil
+		}
+		return &fakeSearchStream{recv: []fakeSearchStreamRecv{{err: status.Error(codes.Canceled, "sibling canceled")}}}, nil
+	}}
+	client := newLegacyClient(ViewQueryClientConfig{}, source, service, &legacyResolver{vchannels: []string{"p_1v0"}})
+	defer client.shardClient.Close()
+
+	result, err := client.Search(ctx, &LegacySearchRequest{Req: request, AllowStreaming: true, ReduceStreamChunkBytes: 128})
+	require.NoError(t, err)
+	require.Len(t, result.SubStreams, 2)
+	require.False(t, r.WorkerAttributedFailure())
+
+	// SubStream 0 observes a worker disconnect first, then sibling SubStream 1 observes Canceled.
+	_, err0 := result.SubStreams[0].Recv()
+	require.ErrorIs(t, err0, merr.ErrServiceUnavailable)
+	require.True(t, r.WorkerAttributedFailure())
+
+	_, err1 := result.SubStreams[1].Recv()
+	require.Error(t, err1)
+	require.True(t, r.WorkerAttributedFailure(), "sibling cancellation must not clobber earlier worker failure attribution")
+
+	for _, stream := range result.SubStreams {
+		require.NoError(t, stream.Close())
+	}
+}
+
 func TestFailedStreamChunkRetainsWorkerIdentity(t *testing.T) {
 	client := newShardViewQueryClient(2, nil, nil)
 	defer client.Close()

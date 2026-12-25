@@ -330,5 +330,5 @@ func (s *publicStream[T]) Recv() (T, error) {
 	if err == nil || errors.IsAny(err, io.EOF, io.ErrClosedPipe) {
 		return chunk, err
 	}
-	return chunk, s.retry.publicError(err)
+	return chunk, s.retry.publicStreamError(err)
 }
