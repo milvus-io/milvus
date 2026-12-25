@@ -26,6 +26,7 @@ import (
 	"github.com/bytedance/mockey"
 	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 
 	commonpb "github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
@@ -998,6 +999,80 @@ func TestSplitSearchResultSmallBlobFastPath(t *testing.T) {
 		require.Nil(t, chunks[0].SlicedBlob)
 		require.NotNil(t, chunks[0].ResultData)
 		require.Empty(t, chunks[0].ResultData.Scores)
+	})
+
+	t.Run("empty_result_data_normalizes_omitted_topks", func(t *testing.T) {
+		result := &internalpb.SearchResults{
+			Status:     merr.Success(),
+			MetricType: "IP",
+			NumQueries: 2,
+			TopK:       3,
+			ResultData: &schemapb.SearchResultData{
+				NumQueries: 2,
+				TopK:       3,
+			},
+		}
+		var chunks []*internalpb.SearchResults
+		err := SplitSearchResult(result, 256*1024, func(chunk *internalpb.SearchResults) error {
+			chunks = append(chunks, chunk)
+			return nil
+		})
+		require.NoError(t, err)
+		require.Len(t, chunks, 1)
+		require.NotSame(t, result, chunks[0])
+		require.Equal(t, []int64{0, 0}, chunks[0].GetResultData().GetTopks())
+		require.Empty(t, result.GetResultData().GetTopks(), "must not mutate caller result")
+	})
+
+	t.Run("differential_parity_across_small_blob_boundary", func(t *testing.T) {
+		// Malformed packed scores (len=5, not a multiple of 4).
+		var badPackedScores []byte
+		badPackedScores = protowire.AppendTag(badPackedScores, 1, protowire.VarintType)
+		badPackedScores = protowire.AppendVarint(badPackedScores, 1)
+		badPackedScores = protowire.AppendTag(badPackedScores, 2, protowire.VarintType)
+		badPackedScores = protowire.AppendVarint(badPackedScores, 2)
+		badPackedScores = protowire.AppendTag(badPackedScores, 4, protowire.BytesType)
+		badPackedScores = protowire.AppendBytes(badPackedScores, []byte{1, 2, 3, 4, 5})
+
+		// Empty Topks with non-empty hits.
+		missingTopks := newSearchChunk(1, 2, []testHit{{1, .9}})
+		missingTopks.ResultData.Topks = nil
+		missingTopksBlob, err := proto.Marshal(missingTopks.ResultData)
+		require.NoError(t, err)
+
+		// len(Scores) != hitCount (2 scores, 1 ID).
+		mismatchedScores := newSearchChunk(1, 2, []testHit{{1, .9}})
+		mismatchedScores.ResultData.Scores = []float32{0.9, 0.8}
+		mismatchedScoresBlob, err := proto.Marshal(mismatchedScores.ResultData)
+		require.NoError(t, err)
+
+		for _, tc := range []struct {
+			name string
+			blob []byte
+		}{
+			{name: "malformed_packed_scores", blob: badPackedScores},
+			{name: "missing_topks", blob: missingTopksBlob},
+			{name: "score_id_count_mismatch", blob: mismatchedScoresBlob},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				below := len(tc.blob)*8 - 1 // forces full decode (len(blob) > chunkBytes/8)
+				above := len(tc.blob) * 8   // hits small-blob check (len(blob) <= chunkBytes/8)
+				for _, chunkBytes := range []int{below, above} {
+					res := &internalpb.SearchResults{
+						Status:     merr.Success(),
+						MetricType: "IP",
+						NumQueries: 1,
+						TopK:       2,
+						SlicedBlob: tc.blob,
+					}
+					err := SplitSearchResult(res, chunkBytes, func(*internalpb.SearchResults) error {
+						t.Fatalf("chunkBytes=%d must not emit invalid blob", chunkBytes)
+						return nil
+					})
+					require.ErrorIs(t, err, merr.ErrServiceInternal, "chunkBytes=%d", chunkBytes)
+				}
+			})
+		}
 	})
 }
 

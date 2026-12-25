@@ -19,6 +19,7 @@ package reducestream
 import (
 	"context"
 	"io"
+	"math"
 	"sync"
 
 	"google.golang.org/protobuf/encoding/protowire"
@@ -200,37 +201,116 @@ func decodeChunk(chunk *internalpb.SearchResults, nq, topK int64) (*schemapb.Sea
 	return reduce.NormalizeSearchResultTopks(data, nq)
 }
 
-// canForwardSmallSearchBlob checks top-level protobuf framing and dimensions of
-// a small SlicedBlob without unmarshaling it. Every reducible field expands by
-// at most 8x from its wire encoding (packed int64 varint 0 = 1 byte -> 8 bytes),
-// so a blob with len(blob) <= chunkBytes/8 is guaranteed to fit in one Chunk.
-func canForwardSmallSearchBlob(blob []byte, nq, topK int64) (bool, error) {
+// countIDsWire counts entries in a serialized schemapb.IDs message without
+// allocating. Returns (_, false) on malformed or non-trivial wire layouts so
+// callers fall back to full decoding.
+func countIDsWire(b []byte) (int64, bool) {
+	var hitCount int64
+	var oneofNum protowire.Number
+	for len(b) > 0 {
+		num, typ, n := protowire.ConsumeTag(b)
+		if n < 0 {
+			return 0, false
+		}
+		b = b[n:]
+		if typ != protowire.BytesType {
+			return 0, false
+		}
+		v, m := protowire.ConsumeBytes(b)
+		if m < 0 {
+			return 0, false
+		}
+		b = b[m:]
+		if (num != 1 && num != 2) || oneofNum != 0 {
+			return 0, false
+		}
+		oneofNum = num
+		var count int64
+		for len(v) > 0 {
+			fnum, ftyp, fn := protowire.ConsumeTag(v)
+			if fn < 0 || fnum != 1 {
+				return 0, false
+			}
+			v = v[fn:]
+			switch num {
+			case 1: // LongArray.data
+				switch ftyp {
+				case protowire.VarintType:
+					_, vm := protowire.ConsumeVarint(v)
+					if vm < 0 {
+						return 0, false
+					}
+					v = v[vm:]
+					count++
+				case protowire.BytesType:
+					packed, pm := protowire.ConsumeBytes(v)
+					if pm < 0 {
+						return 0, false
+					}
+					v = v[pm:]
+					for len(packed) > 0 {
+						_, vm := protowire.ConsumeVarint(packed)
+						if vm < 0 {
+							return 0, false
+						}
+						packed = packed[vm:]
+						count++
+					}
+				default:
+					return 0, false
+				}
+			case 2: // StringArray.data
+				if ftyp != protowire.BytesType {
+					return 0, false
+				}
+				_, sm := protowire.ConsumeBytes(v)
+				if sm < 0 {
+					return 0, false
+				}
+				v = v[sm:]
+				count++
+			}
+		}
+		hitCount = count
+	}
+	return hitCount, oneofNum != 0
+}
+
+// canForwardSmallSearchBlob checks top-level protobuf framing, dimensions,
+// score/ID counts, and Topks consistency of a small SlicedBlob without
+// unmarshaling it. Every reducible field expands by at most 8x from its wire
+// encoding (packed int64 varint 0 = 1 byte -> 8 bytes), so a blob with
+// len(blob) <= chunkBytes/8 is guaranteed to fit in one Chunk. Any mismatch or
+// malformed encoding returns false so SplitSearchResult falls back to
+// buffer.accept for authoritative validation and error reporting.
+func canForwardSmallSearchBlob(blob []byte, nq, topK int64) bool {
 	var blobNQ, blobTopK int64
-	var hasScores bool
+	var scoreCount, hitCount, topkLen, topkSum int64
+	var idsSeen bool
 	for b := blob; len(b) > 0; {
 		num, typ, n := protowire.ConsumeTag(b)
 		if n < 0 {
-			return false, merr.WrapErrServiceInternalErr(protowire.ParseError(n), "decode Search Chunk")
+			return false
 		}
 		b = b[n:]
 		switch num {
 		case 1: // SearchResultData.num_queries
 			if typ != protowire.VarintType {
-				return false, nil
+				return false
 			}
 			v, m := protowire.ConsumeVarint(b)
 			if m < 0 {
-				return false, merr.WrapErrServiceInternalErr(protowire.ParseError(m), "decode Search Chunk")
+				return false
 			}
 			blobNQ = int64(v)
 			b = b[m:]
 		case 2: // SearchResultData.top_k
 			if typ != protowire.VarintType {
-				return false, nil
+				return false
 			}
 			v, m := protowire.ConsumeVarint(b)
 			if m < 0 {
-				return false, merr.WrapErrServiceInternalErr(protowire.ParseError(m), "decode Search Chunk")
+				return false
 			}
 			blobTopK = int64(v)
 			b = b[m:]
@@ -238,38 +318,78 @@ func canForwardSmallSearchBlob(blob []byte, nq, topK int64) (bool, error) {
 			switch typ {
 			case protowire.BytesType:
 				v, m := protowire.ConsumeBytes(b)
-				if m < 0 {
-					return false, merr.WrapErrServiceInternalErr(protowire.ParseError(m), "decode Search Chunk")
+				if m < 0 || len(v)%4 != 0 {
+					return false
 				}
-				if len(v) > 0 {
-					hasScores = true
-				}
+				scoreCount += int64(len(v) / 4)
 				b = b[m:]
 			case protowire.Fixed32Type:
 				_, m := protowire.ConsumeFixed32(b)
 				if m < 0 {
-					return false, merr.WrapErrServiceInternalErr(protowire.ParseError(m), "decode Search Chunk")
+					return false
 				}
-				hasScores = true
+				scoreCount++
 				b = b[m:]
 			default:
-				return false, nil
+				return false
 			}
+		case 5: // SearchResultData.ids
+			if idsSeen || typ != protowire.BytesType {
+				return false
+			}
+			v, m := protowire.ConsumeBytes(b)
+			if m < 0 {
+				return false
+			}
+			c, ok := countIDsWire(v)
+			if !ok {
+				return false
+			}
+			hitCount = c
+			idsSeen = true
+			b = b[m:]
+		case 6: // SearchResultData.topks
+			switch typ {
+			case protowire.BytesType:
+				packed, m := protowire.ConsumeBytes(b)
+				if m < 0 {
+					return false
+				}
+				b = b[m:]
+				for len(packed) > 0 {
+					v, vm := protowire.ConsumeVarint(packed)
+					if vm < 0 || int64(v) < 0 || int64(v) > math.MaxInt64-topkSum {
+						return false
+					}
+					packed = packed[vm:]
+					topkLen++
+					topkSum += int64(v)
+				}
+			case protowire.VarintType:
+				v, m := protowire.ConsumeVarint(b)
+				if m < 0 || int64(v) < 0 || int64(v) > math.MaxInt64-topkSum {
+					return false
+				}
+				b = b[m:]
+				topkLen++
+				topkSum += int64(v)
+			default:
+				return false
+			}
+		case 15: // SearchResultData.element_indices
+			// Fall back so buffer.accept / reducibleByteSize validates element index count.
+			return false
 		default:
 			m := protowire.ConsumeFieldValue(num, typ, b)
 			if m < 0 {
-				return false, merr.WrapErrServiceInternalErr(protowire.ParseError(m), "decode Search Chunk")
+				return false
 			}
 			b = b[m:]
 		}
 	}
-	if blobNQ != nq {
-		return false, merr.WrapErrServiceInternalMsg("Search Chunk data nq %d does not match request nq %d", blobNQ, nq)
-	}
-	if blobTopK != topK {
-		return false, merr.WrapErrServiceInternalMsg("Search Chunk data topK %d does not match request topK %d", blobTopK, topK)
-	}
-	return hasScores, nil
+	return blobNQ == nq && blobTopK == topK &&
+		scoreCount > 0 && idsSeen && hitCount == scoreCount &&
+		topkLen == nq && topkSum == scoreCount
 }
 
 // SplitSearchResult emits one complete Search result as query-major Chunks.
@@ -295,11 +415,7 @@ func SplitSearchResult(result *internalpb.SearchResults, chunkBytes int, send fu
 	}
 
 	if blob := result.GetSlicedBlob(); result.GetResultData() == nil && result.GetHitLocations() == nil && len(blob) > 0 && len(blob) <= chunkBytes/8 {
-		forward, err := canForwardSmallSearchBlob(blob, result.GetNumQueries(), result.GetTopK())
-		if err != nil {
-			return err
-		}
-		if forward {
+		if canForwardSmallSearchBlob(blob, result.GetNumQueries(), result.GetTopK()) {
 			return send(result)
 		}
 	}
@@ -310,7 +426,7 @@ func SplitSearchResult(result *internalpb.SearchResults, chunkBytes int, send fu
 		return err
 	}
 	if !buffer.hasUnit() {
-		if len(result.GetSlicedBlob()) == 0 && result.GetResultData() != nil {
+		if len(result.GetSlicedBlob()) == 0 && data == result.GetResultData() {
 			return send(result)
 		}
 		chunk := proto.Clone(result).(*internalpb.SearchResults)
