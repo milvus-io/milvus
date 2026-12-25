@@ -58,12 +58,12 @@ class AsyncFileWriterTestAccessor {
  public:
     static AsyncFileIO::Backend
     Backend(const FileWriter& writer) {
-        return writer.async_backend_;
+        return writer.file_.async_backend_;
     }
 
     static int&
     Descriptor(FileWriter& writer) {
-        return writer.fd_;
+        return writer.file_.fd_;
     }
 
     static void
@@ -72,16 +72,16 @@ class AsyncFileWriterTestAccessor {
               io::WriteRateLimiter::WaitState& waits) {
         if (AsyncFileIO::GetInstance(Backend(writer)).UsingIoUring()) {
             folly::coro::blockingWait(
-                writer.WriteAllAsync(offset, "x", 1, {}, waits));
+                writer.file_.WriteAllAsync(offset, "x", 1, {}, waits));
         } else {
-            writer.WriteInline(offset, "x", 1, {}, waits);
+            writer.file_.WriteInline(offset, "x", 1, {}, waits);
         }
     }
 
     static void
     SetWriteHook(FileWriter& writer,
-                 decltype(FileWriter::write_hook_for_test_) hook) {
-        writer.write_hook_for_test_ = std::move(hook);
+                 decltype(detail::FileHandle::write_hook_for_test_) hook) {
+        writer.file_.write_hook_for_test_ = std::move(hook);
     }
 };
 

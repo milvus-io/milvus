@@ -34,7 +34,7 @@ class ChunkWritePlanTestAccessor {
  public:
     static storage::AsyncFileIO::Backend
     Backend(const MmapChunkTarget& target) {
-        return target.file_writer_->async_backend_;
+        return target.file_writer_->file_.async_backend_;
     }
 };
 

@@ -52,7 +52,7 @@ class FileWriterTestAccessor {
  public:
     static void
     SetSyncResultHook(FileWriter& writer, std::function<int()> hook) {
-        writer.sync_file_data_hook_for_test_ = std::move(hook);
+        writer.file_.sync_file_data_hook_for_test_ = std::move(hook);
     }
 
     static size_t
@@ -62,8 +62,8 @@ class FileWriterTestAccessor {
 
     static void
     InvalidateFd(FileWriter& writer, int invalid_fd = -1) {
-        close(writer.fd_);
-        writer.fd_ = invalid_fd;
+        close(writer.file_.fd_);
+        writer.file_.fd_ = invalid_fd;
     }
 };
 
