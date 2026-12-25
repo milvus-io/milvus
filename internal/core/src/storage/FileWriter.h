@@ -41,6 +41,7 @@
 
 namespace milvus {
 class ChunkWritePlan;
+class MmapChunkTarget;
 class ChunkWritePlanTestAccessor;
 }  // namespace milvus
 
@@ -430,10 +431,6 @@ class PositionedFileWriter {
                  size_t size,
                  folly::CancellationToken token = {});
 
-    // Borrows the complete plan until all writes drain, including on failure.
-    [[nodiscard]] folly::coro::Task<void>
-    WriteChunkAsync(const ChunkWritePlan& plan);
-
     void
     Finish();
 
@@ -447,14 +444,19 @@ class PositionedFileWriter {
     FinishAsync(proto::common::LoadPriority priority,
                 folly::CancellationToken token);
 
+ private:
+    friend class AsyncFileWriterTestAccessor;
+    friend class milvus::ChunkWritePlanTestAccessor;
+    friend class milvus::MmapChunkTarget;
+
+    // Borrows the complete plan until all writes drain, including on failure.
+    [[nodiscard]] folly::coro::Task<void>
+    WriteChunkAsync(const ChunkWritePlan& plan);
+
     // Only for a complete chunk plan that wrote every byte through file_size.
     // Returns a read-only shared mapping owned by the caller.
     folly::coro::Task<char*>
     FinishAndMapAsync(bool populate);
-
- private:
-    friend class AsyncFileWriterTestAccessor;
-    friend class milvus::ChunkWritePlanTestAccessor;
 
     PositionedFileWriter(std::string filename,
                          size_t file_size,

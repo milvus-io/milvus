@@ -832,6 +832,21 @@ PositionedFileWriter::FinishAsync(proto::common::LoadPriority priority,
 folly::coro::Task<char*>
 PositionedFileWriter::FinishAndMapAsync(bool populate) {
     co_await file_.BeginFinish(file_size_, true);
+    // mmap can succeed beyond EOF and fault later when a missing page is read.
+    struct stat info {};
+    if (fstat(file_.fd_, &info) != 0) {
+        ThrowInfo(ErrorCode::MmapError,
+                  "Failed to stat chunk '{}': {}",
+                  file_.filename_,
+                  strerror(errno));
+    }
+    if (info.st_size != static_cast<off_t>(file_size_)) {
+        ThrowInfo(ErrorCode::MmapError,
+                  "Chunk '{}' has {} bytes, expected {}",
+                  file_.filename_,
+                  info.st_size,
+                  file_size_);
+    }
     int flags = MAP_SHARED;
 #ifdef MAP_POPULATE
     if (populate)
