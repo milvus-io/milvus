@@ -646,7 +646,7 @@ FileWriter::WriteChunkAsync(const ChunkWritePlan& plan) {
     const bool uring =
         AsyncFileIO::GetInstance(file_.async_backend_).UsingIoUring();
     const auto capacity =
-        RoundUpToAlignment(std::min(kChunkBlockBytes, file_size_));
+        RoundUpToAlignment(std::min(ChunkWritePlan::kBlockBytes, file_size_));
     auto prepare_block = [&](size_t offset,
                              size_t bytes,
                              AlignedBuffer& scratch) {
@@ -659,14 +659,15 @@ FileWriter::WriteChunkAsync(const ChunkWritePlan& plan) {
         }
         return PrepareWrite(offset, data, bytes);
     };
-    if (!uring || file_size_ <= kChunkBlockBytes) {
+    if (!uring || file_size_ <= ChunkWritePlan::kBlockBytes) {
         AlignedBuffer scratch(nullptr, std::free);
         io::WriteRateLimiter::WaitState waits;
         for (size_t offset = 0; offset < file_size_;) {
             if (token.isCancellationRequested()) {
                 ThrowInfo(ErrorCode::FollyCancel, "Chunk plan write cancelled");
             }
-            const auto bytes = std::min(kChunkBlockBytes, file_size_ - offset);
+            const auto bytes =
+                std::min(ChunkWritePlan::kBlockBytes, file_size_ - offset);
             const auto write = prepare_block(offset, bytes, scratch);
             if (uring) {
                 co_await file_.WriteAllAsync(
@@ -690,12 +691,12 @@ FileWriter::WriteChunkAsync(const ChunkWritePlan& plan) {
             try {
                 while (!write_token.isCancellationRequested()) {
                     const auto offset = next.fetch_add(
-                        kChunkBlockBytes, std::memory_order_relaxed);
+                        ChunkWritePlan::kBlockBytes, std::memory_order_relaxed);
                     if (offset >= file_size_) {
                         co_return;
                     }
-                    const auto bytes =
-                        std::min(kChunkBlockBytes, file_size_ - offset);
+                    const auto bytes = std::min(ChunkWritePlan::kBlockBytes,
+                                                file_size_ - offset);
                     const auto write = prepare_block(offset, bytes, scratch);
                     co_await file_.WriteAllAsync(
                         offset, write.data, write.size, write_token, waits);

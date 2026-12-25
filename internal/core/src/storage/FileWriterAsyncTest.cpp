@@ -430,7 +430,7 @@ TEST_F(FileWriterAsyncTest, ChunkPlanBorrowsEligibleBlocks) {
              .UsingIoUring()) {
         GTEST_SKIP() << "io_uring unavailable";
     }
-    constexpr size_t block = FileWriter::kChunkBlockBytes;
+    constexpr size_t block = ChunkWritePlan::kBlockBytes;
     std::unique_ptr<char, decltype(&std::free)> source(
         static_cast<char*>(
             std::aligned_alloc(FileWriterConfig::ALIGNMENT_BYTES, 3 * block)),
@@ -484,7 +484,7 @@ TEST_F(FileWriterAsyncTest, ChunkPlanRefillsOnlyTheCompletedBuffer) {
              .UsingIoUring()) {
         GTEST_SKIP() << "io_uring unavailable";
     }
-    constexpr size_t block = FileWriter::kChunkBlockBytes;
+    constexpr size_t block = ChunkWritePlan::kBlockBytes;
     ChunkWritePlan plan;
     plan.AppendZeros(2 * block);
     plan.AppendView("x", 1);
@@ -542,7 +542,7 @@ TEST_F(FileWriterAsyncTest, ChunkPlanDrainsBothRequestsOnFailure) {
     }
     LocalFileIOPool::GetInstance().Configure(0);
     milvus::ChunkWritePlan plan;
-    const std::string bytes(3 * FileWriter::kChunkBlockBytes, 'p');
+    const std::string bytes(3 * ChunkWritePlan::kBlockBytes, 'p');
     plan.AppendView(bytes.data(), bytes.size());
     FileWriter writer(Path(), bytes.size(), io::Priority::LOW, Mode::BUFFERED);
     folly::coro::Baton fail;
@@ -554,7 +554,7 @@ TEST_F(FileWriterAsyncTest, ChunkPlanDrainsBothRequestsOnFailure) {
         [&](int, const void* data, size_t size, size_t offset)
             -> folly::coro::Task<int> {
             ++calls;
-            EXPECT_EQ(size, FileWriter::kChunkBlockBytes);
+            EXPECT_EQ(size, ChunkWritePlan::kBlockBytes);
             if (offset == 0) {
                 co_await fail;
                 co_return -EIO;
@@ -593,7 +593,7 @@ TEST_F(FileWriterAsyncTest,
     LocalFileIOPool::GetInstance().Configure(0);
     for (const bool cancel : {false, true}) {
         milvus::ChunkWritePlan plan;
-        plan.AppendZeros(3 * FileWriter::kChunkBlockBytes);
+        plan.AppendZeros(3 * ChunkWritePlan::kBlockBytes);
         FileWriter writer(
             Path(), plan.Size(), io::Priority::LOW, Mode::BUFFERED);
         folly::coro::Baton release;
@@ -648,7 +648,7 @@ TEST_F(FileWriterAsyncTest, ChunkPlanIoErrorWinsCancellationInOtherBlock) {
     }
     LocalFileIOPool::GetInstance().Configure(0);
     milvus::ChunkWritePlan plan;
-    plan.AppendZeros(2 * FileWriter::kChunkBlockBytes);
+    plan.AppendZeros(2 * ChunkWritePlan::kBlockBytes);
     FileWriter writer(Path(), plan.Size(), io::Priority::LOW, Mode::BUFFERED);
     folly::coro::Baton release;
     int submitted = 0;

@@ -407,9 +407,6 @@ class SequentialFileWriter {
 
 class FileWriter {
  public:
-    static constexpr size_t kChunkBlockBytes = 1024 * 1024;
-    static constexpr size_t kMaxChunkBufferBytes = 2 * kChunkBlockBytes;
-
     explicit FileWriter(std::string filename,
                         size_t file_size,
                         io::Priority priority = io::Priority::MIDDLE,

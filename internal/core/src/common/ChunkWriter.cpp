@@ -10,6 +10,7 @@
 // or implied. See the License for the specific language governing permissions and limitations under the License
 
 #include "common/ChunkWriter.h"
+#include "common/ChunkWritePlan.h"
 #include "folly/coro/BlockingWait.h"
 
 #include <algorithm>
@@ -641,7 +642,7 @@ SparseFloatVectorChunkWriter::WriteToTarget(
 
 int64_t
 ChunkWriteMemoryEstimate::MmapBufferBytes(size_t cell_count) noexcept {
-    return cell_count == 0 ? 0 : storage::FileWriter::kMaxChunkBufferBytes;
+    return cell_count == 0 ? 0 : ChunkWritePlan::kMaxBufferBytes;
 }
 
 ChunkWriteMemoryEstimate::ChunkWriteMemoryEstimate(

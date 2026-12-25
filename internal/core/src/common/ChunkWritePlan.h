@@ -27,6 +27,10 @@ class MmapChunkTarget;
 // Describes the serialized chunk. Retain borrowed sources until all reads finish.
 class ChunkWritePlan {
  public:
+    static constexpr size_t kBlockBytes = 1024 * 1024;
+    // Budget one scratch block for each of the two concurrent write loops.
+    static constexpr size_t kMaxBufferBytes = 2 * kBlockBytes;
+
     void
     AppendView(const void* data, size_t size);
     void
