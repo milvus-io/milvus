@@ -53,6 +53,7 @@ type flushPick struct {
 type flushCandidate struct {
 	idx              *Index
 	runnable         bool      // not running, not stopped, and Ready()
+	refreshing       bool      // running periodic manifest refresh, not stopped, and Ready()
 	retryAt          time.Time // zero when not in backoff
 	dirty            bool
 	hasPending       bool
@@ -154,4 +155,28 @@ func shouldFlushForWALTail(tail WALTailSnapshot, params Params) bool {
 // back for at least StallTimeout in observed time (trigger 4).
 func shouldFlushForStall(stalledFor time.Duration, params Params) bool {
 	return params.StallTimeout > 0 && stalledFor >= params.StallTimeout
+}
+
+// pickPreemptedRefreshes returns indexes currently running a periodic manifest
+// refresh that block an urgent handover (explicit flush, or WAL-bound tail /
+// stall trigger on the oldest dirty index) and are not in retry backoff.
+func pickPreemptedRefreshes(state flushPolicyState, params Params, now time.Time) []*Index {
+	var out []*Index
+	var oldest *flushCandidate
+	for i := range state.candidates {
+		c := &state.candidates[i]
+		if c.dirty && (oldest == nil || c.lastCommitted < oldest.lastCommitted) {
+			oldest = c
+		}
+		if c.refreshing && !now.Before(c.retryAt) && shouldFlushExplicit(*c, state.lastObserved) {
+			out = append(out, c.idx)
+		}
+	}
+	if oldest != nil && oldest.refreshing && !now.Before(oldest.retryAt) &&
+		state.holdsCheckpointBack &&
+		(shouldFlushForWALTail(state.tail, params) || shouldFlushForStall(state.stalledFor, params)) &&
+		!slices.Contains(out, oldest.idx) {
+		out = append(out, oldest.idx)
+	}
+	return out
 }

@@ -24,6 +24,7 @@ import (
 	"strconv"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/cockroachdb/errors"
 
@@ -156,6 +157,7 @@ type installGuard struct {
 	epoch                uint64
 	resetTT              *atomic.Uint64
 	keepDownloadsOnError bool
+	downloadTimeout      time.Duration
 }
 
 // installIfNewer installs the tables of m into eng when m is newer than the
@@ -192,8 +194,20 @@ func (s *sstStore) installIfNewer(ctx context.Context, eng *engine.Engine, m Man
 	tables := make([]engine.CommittedTable, 0, len(m.SSTs))
 	var downloaded map[sst.ID]string
 	for _, ref := range m.SSTs {
-		path, didDownload, err := s.resolveLocal(ctx, m.SSTBasePath, ref, local, known)
+		dlCtx := ctx
+		var dlCancel context.CancelFunc
+		if guard.downloadTimeout > 0 {
+			dlCtx, dlCancel = context.WithTimeout(ctx, guard.downloadTimeout)
+		}
+		path, didDownload, err := s.resolveLocal(dlCtx, m.SSTBasePath, ref, local, known)
+		dlTimedOut := dlCancel != nil && ctx.Err() == nil && errors.Is(dlCtx.Err(), context.DeadlineExceeded)
+		if dlCancel != nil {
+			dlCancel()
+		}
 		if err != nil {
+			if dlTimedOut && !errors.Is(err, context.DeadlineExceeded) {
+				err = errors.Wrap(context.DeadlineExceeded, err.Error())
+			}
 			s.mu.Lock()
 			orphans := s.settleInstallErrorLocked(m, downloaded, guard, err)
 			s.mu.Unlock()

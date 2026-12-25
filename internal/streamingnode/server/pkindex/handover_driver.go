@@ -130,7 +130,13 @@ func (c *PChannelIndexManager) step(now time.Time) time.Time {
 	}
 	defer c.lifetime.Done()
 	c.steps.Add(1)
-	picks, next := c.pickHandovers(now)
+	for _, idx := range c.dirtyIndexes() {
+		c.reapHandover(&idx.schedule)
+	}
+	picks, preempt, next := c.evaluate(now)
+	for _, idx := range preempt {
+		idx.cancelRefresh()
+	}
 	c.submitHandoverPicks(picks)
 	refreshNext := c.maybeScheduleRefresh(now)
 	return earliestTime(next, refreshNext)
@@ -139,8 +145,14 @@ func (c *PChannelIndexManager) step(now time.Time) time.Time {
 func (c *PChannelIndexManager) submitHandoverPicks(picks []flushPick) {
 	stalled := false
 	for _, p := range picks {
-		if c.submitHandover(p) && p.trigger == flushTriggerStall {
-			stalled = true
+		if c.submitHandover(p) {
+			if p.trigger == flushTriggerStall {
+				stalled = true
+			}
+		} else if p.trigger != flushTriggerSize {
+			// An urgent handover lost the CAS to a concurrent periodic refresh;
+			// cancel the refresh so it yields and wakes the driver promptly.
+			p.idx.cancelRefresh()
 		}
 	}
 	if stalled {
@@ -158,7 +170,8 @@ func (c *PChannelIndexManager) pickHandovers(now time.Time) ([]flushPick, time.T
 	for _, idx := range c.dirtyIndexes() {
 		c.reapHandover(&idx.schedule)
 	}
-	return c.evaluate(now)
+	picks, _, next := c.evaluate(now)
+	return picks, next
 }
 
 // stalledFor returns how long, by observed time, the index has held the
@@ -180,8 +193,8 @@ func (c *PChannelIndexManager) stalledFor() time.Duration {
 // driver, so an Index in backoff does not wake the driver: the backoff timer
 // of the driver does. It only reads.
 func (c *PChannelIndexManager) wantsHandover() bool {
-	picks, _ := c.evaluate(time.Now())
-	return len(picks) > 0
+	picks, preempt, _ := c.evaluate(time.Now())
+	return len(picks) > 0 || len(preempt) > 0
 }
 
 // submitHandover submits one handover of p.idx to the node scheduler. Only the
@@ -303,12 +316,16 @@ func (c *PChannelIndexManager) runHandover(ctx context.Context, idx *Index, trig
 //
 // The observe calls it from its goroutine and the driver step from its own,
 // so it only reads: the dirty set, the stats of the engines, and atomics.
-func (c *PChannelIndexManager) evaluate(now time.Time) ([]flushPick, time.Time) {
+func (c *PChannelIndexManager) evaluate(now time.Time) ([]flushPick, []*Index, time.Time) {
 	dirty := c.dirtyIndexes()
 	if len(dirty) == 0 {
-		return nil, time.Time{}
+		return nil, nil, time.Time{}
 	}
-	return pickFlushes(c.snapshotFlushState(dirty), c.m.cfg.Params(), now)
+	state := c.snapshotFlushState(dirty)
+	params := c.m.cfg.Params()
+	picks, next := pickFlushes(state, params, now)
+	preempt := pickPreemptedRefreshes(state, params, now)
+	return picks, preempt, next
 }
 
 // snapshotFlushState collects the read-only state evaluated by pickFlushes.
@@ -317,9 +334,12 @@ func (c *PChannelIndexManager) snapshotFlushState(dirty []*Index) flushPolicySta
 	candidates := make([]flushCandidate, len(dirty))
 	for i, idx := range dirty {
 		s := &idx.schedule
+		running := s.running.Load()
+		ready := !s.stopped.Load() && idx.Ready()
 		candidates[i] = flushCandidate{
 			idx:              idx,
-			runnable:         !s.isRunning() && !s.stopped.Load() && idx.Ready(),
+			runnable:         running == scheduleIdle && ready,
+			refreshing:       running == scheduleRefresh && ready,
 			retryAt:          s.nextAttempt(),
 			dirty:            idx.dirty(),
 			hasPending:       idx.hasPending(),

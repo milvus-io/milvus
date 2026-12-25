@@ -47,6 +47,12 @@ const (
 // cutting off large multi-SST downloads. Var so tests can override it.
 var manifestRefreshTimeout = 30 * time.Second
 
+// manifestRefreshDownloadTimeout bounds each individual SST download during a
+// periodic manifest refresh pass so a stalled object-store body read cannot
+// hold refreshRunning or a shared nodescheduler worker indefinitely even on a
+// quiet vchannel with no waiting handover. Var so tests can override it.
+var manifestRefreshDownloadTimeout = 5 * time.Minute
+
 // jitterRefreshInterval spreads periodic manifest refresh timers across
 // pchannels in [0.75 * interval, 1.25 * interval] to avoid thundering herds.
 func jitterRefreshInterval(interval time.Duration) time.Duration {
@@ -252,10 +258,14 @@ func (c *PChannelIndexManager) refreshIndex(parentCtx context.Context, idx *Inde
 		return false
 	}
 	defer func() {
+		idx.sstStore.mu.Lock()
+		idx.refreshCancel = nil
+		idx.refreshCanceled = false
 		idx.schedule.running.Store(scheduleIdle)
-		// If writes arrived while the refresh was installing, wake the driver
-		// immediately so handover does not wait for the next TimeTick.
-		if idx.dirty() {
+		idx.sstStore.mu.Unlock()
+		// If writes or an urgent handover arrived while the refresh was running,
+		// wake the driver immediately so handover does not wait for the next TimeTick.
+		if idx.ctx.Err() == nil && idx.dirty() {
 			c.signal()
 		}
 	}()
@@ -274,17 +284,14 @@ func (c *PChannelIndexManager) refreshIndex(parentCtx context.Context, idx *Inde
 	}
 	idx.sstStore.mu.Lock()
 	epoch := idx.sstStore.resetEpoch
-	if idx.resetTT.Load() > idx.LastCommittedTimeTick() {
+	canceled := idx.refreshCanceled
+	idx.refreshCanceled = false
+	if canceled || idx.resetTT.Load() > idx.LastCommittedTimeTick() {
 		idx.sstStore.mu.Unlock()
 		return false
 	}
 	idx.refreshCancel = cancel
 	idx.sstStore.mu.Unlock()
-	defer func() {
-		idx.sstStore.mu.Lock()
-		idx.refreshCancel = nil
-		idx.sstStore.mu.Unlock()
-	}()
 	before := idx.sstStore.version()
 	if ans.Version <= before {
 		metrics.StreamingNodePKIndexManifestRefreshTotal.WithLabelValues(nodeID, refreshResultNoop).Inc()
@@ -326,9 +333,10 @@ func (c *PChannelIndexManager) refreshIndex(parentCtx context.Context, idx *Inde
 	}
 
 	if err := idx.sstStore.installIfNewer(idxCtx, idx.eng, m, nil, installGuard{
-		checkEpoch: true,
-		epoch:      epoch,
-		resetTT:    &idx.resetTT,
+		checkEpoch:      true,
+		epoch:           epoch,
+		resetTT:         &idx.resetTT,
+		downloadTimeout: manifestRefreshDownloadTimeout,
 	}); err != nil {
 		if idxCtx.Err() != nil || errors.Is(err, errResetDuringCommit) {
 			return false
@@ -336,7 +344,7 @@ func (c *PChannelIndexManager) refreshIndex(parentCtx context.Context, idx *Inde
 		metrics.StreamingNodePKIndexManifestRefreshTotal.WithLabelValues(nodeID, refreshResultError).Inc()
 		idx.logger.Warn(parentCtx, "periodic primary key index manifest install failed, will retry next interval",
 			mlog.Int64("targetVersion", m.Version), mlog.Err(err))
-		return false
+		return errors.Is(err, context.DeadlineExceeded)
 	}
 
 	if idx.sstStore.version() > before {

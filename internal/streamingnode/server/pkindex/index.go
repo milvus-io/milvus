@@ -85,8 +85,11 @@ type Index struct {
 	recovered   *ManifestView
 
 	// refreshCancel cancels an in-flight periodic manifest refresh when Reset
-	// invalidates the index. Guarded by sstStore.mu.
-	refreshCancel context.CancelFunc
+	// or an urgent handover preempts it. refreshCanceled catches a preemption
+	// that arrives after scheduleRefresh is claimed and before refreshCancel is
+	// registered. Both are guarded by sstStore.mu.
+	refreshCancel   context.CancelFunc
+	refreshCanceled bool
 
 	// failWrites, when set, makes every engine write of Apply fail with it.
 	// Only the tests set it.

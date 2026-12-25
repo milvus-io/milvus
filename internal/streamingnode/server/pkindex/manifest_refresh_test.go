@@ -1353,6 +1353,206 @@ func TestManifestRefreshStopsPassOnReadManifestTimeout(t *testing.T) {
 	assert.EqualValues(t, 1, idx1.sstStore.version())
 }
 
+func TestManifestRefreshPreemptedByUrgentHandover(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		trigger func(t *testing.T, ch *PChannelIndexManager, env *testEnv)
+	}{
+		{
+			name: "explicit flush preempts blocked refresh download",
+			trigger: func(t *testing.T, ch *PChannelIndexManager, env *testEnv) {
+				ch.RequestFlush("v0", 5)
+				ch.ObserveTimeTick(5, WALTailSnapshot{})
+			},
+		},
+		{
+			name: "WAL tail pressure preempts blocked refresh download on oldest dirty index",
+			trigger: func(t *testing.T, ch *PChannelIndexManager, env *testEnv) {
+				env.setParams(func(p *Params) {
+					p.ActiveBytes = 1 << 30
+					p.TailBytes = 100
+				})
+				ch.ObserveTimeTick(5, WALTailSnapshot{Bytes: 200, CompletedTimeTick: 100})
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			env := newTestEnv(t, syncScheduler{})
+			ch := env.channel(0)
+			idx := env.add(ch, "v0")
+			basePath := idx.sstStore.sstBasePath
+
+			// Handover 1 (v1).
+			require.NoError(t, ch.Apply(ctx, "v0", Write{Puts: puts(10, 1), TimeTick: 1}))
+			ch.ObserveTimeTick(1, WALTailSnapshot{})
+			ch.step(farFuture)
+			require.EqualValues(t, 1, idx.sstStore.version())
+			v1Files := listSSTFiles(t, idx.sstStore.dir)
+
+			// Compaction publishes v2 with two SSTs; block on the second SST until ctx is canceled.
+			sst1 := buildAndUploadCompactedSST(t, env.store, basePath, 990, []struct {
+				pk  int64
+				seg int64
+			}{{1, 10}})
+			sst2 := buildAndUploadCompactedSST(t, env.store, basePath, 991, []struct {
+				pk  int64
+				seg int64
+			}{{2, 20}})
+			env.client.SetManifest("v0", &FakeManifest{
+				View: ManifestView{
+					Version:            2,
+					SSTBasePath:        basePath,
+					CheckpointTimeTick: 1,
+					SSTs:               []sst.Info{sst1, sst2},
+				},
+				LastFlushTerm: ch.info.Term,
+			})
+
+			downloadStarted := make(chan struct{})
+			var blockSecond atomic.Bool
+			blockSecond.Store(true)
+			idx.sstStore.remote = &hookDownloadStore{
+				Store: env.store,
+				onDownloadCtx: func(dlCtx context.Context, key string) error {
+					if key == pkroot.SSTKey(basePath, 991) && blockSecond.Load() {
+						close(downloadStarted)
+						<-dlCtx.Done()
+						return dlCtx.Err()
+					}
+					return nil
+				},
+			}
+
+			refreshDone := make(chan struct{})
+			go func() {
+				defer close(refreshDone)
+				ch.refreshManifests(ctx)
+			}()
+
+			select {
+			case <-downloadStarted:
+			case <-time.After(5 * time.Second):
+				t.Fatal("timed out waiting for refresh download to start")
+			}
+
+			// New write arrives and an urgent handover trigger fires while refresh is blocked.
+			require.NoError(t, ch.Apply(ctx, "v0", Write{Puts: puts(20, 2), TimeTick: 5}))
+			tc.trigger(t, ch, env)
+			assert.True(t, ch.wantsHandover(), "urgent handover blocked by refresh must wake driver")
+
+			// Driver step preempts the refresh without releasing the blocked download hook.
+			ch.step(farFuture)
+			select {
+			case <-refreshDone:
+			case <-time.After(5 * time.Second):
+				t.Fatal("urgent handover did not preempt blocked refresh")
+			}
+
+			// Partial download 990.sst from the canceled refresh must be cleaned up.
+			assert.Equal(t, v1Files, listSSTFiles(t, idx.sstStore.dir))
+
+			// Unblock future downloads (so handover commit can install v2's SSTs) and step handover.
+			blockSecond.Store(false)
+			ch.step(farFuture)
+			assert.EqualValues(t, 5, idx.LastCommittedTimeTick(), "urgent handover must commit and advance checkpoint")
+		})
+	}
+}
+
+func TestManifestRefreshDownloadTimeoutAbortsPass(t *testing.T) {
+	orig := manifestRefreshDownloadTimeout
+	manifestRefreshDownloadTimeout = 30 * time.Millisecond
+	t.Cleanup(func() { manifestRefreshDownloadTimeout = orig })
+
+	ctx := context.Background()
+	env := newTestEnv(t, syncScheduler{})
+	ch := env.channel(0)
+	idx0 := env.add(ch, "v0")
+	idx1 := env.add(ch, "v1")
+
+	require.NoError(t, ch.Apply(ctx, "v0", Write{Puts: puts(10, 1), TimeTick: 1}))
+	require.NoError(t, ch.Apply(ctx, "v1", Write{Puts: puts(20, 1), TimeTick: 1}))
+	ch.ObserveTimeTick(1, WALTailSnapshot{})
+	ch.step(farFuture)
+	require.EqualValues(t, 1, idx0.sstStore.version())
+	require.EqualValues(t, 1, idx1.sstStore.version())
+	v0Original := listSSTFiles(t, idx0.sstStore.dir)
+	v1Original := listSSTFiles(t, idx1.sstStore.dir)
+
+	// Publish compacted v2 with two SSTs for both quiet vchannels so regardless
+	// of map iteration order, the first vchannel downloads one SST and stalls on
+	// the second, then aborts before the other vchannel starts.
+	sst0a := buildAndUploadCompactedSST(t, env.store, idx0.sstStore.sstBasePath, 992, []struct {
+		pk  int64
+		seg int64
+	}{{1, 10}})
+	sst0b := buildAndUploadCompactedSST(t, env.store, idx0.sstStore.sstBasePath, 993, []struct {
+		pk  int64
+		seg int64
+	}{{2, 20}})
+	sst1a := buildAndUploadCompactedSST(t, env.store, idx1.sstStore.sstBasePath, 994, []struct {
+		pk  int64
+		seg int64
+	}{{3, 30}})
+	sst1b := buildAndUploadCompactedSST(t, env.store, idx1.sstStore.sstBasePath, 995, []struct {
+		pk  int64
+		seg int64
+	}{{4, 40}})
+	env.client.SetManifest("v0", &FakeManifest{
+		View: ManifestView{
+			Version:            2,
+			SSTBasePath:        idx0.sstStore.sstBasePath,
+			CheckpointTimeTick: 1,
+			SSTs:               []sst.Info{sst0a, sst0b},
+		},
+		LastFlushTerm: ch.info.Term,
+	})
+	env.client.SetManifest("v1", &FakeManifest{
+		View: ManifestView{
+			Version:            2,
+			SSTBasePath:        idx1.sstStore.sstBasePath,
+			CheckpointTimeTick: 1,
+			SSTs:               []sst.Info{sst1a, sst1b},
+		},
+		LastFlushTerm: ch.info.Term,
+	})
+
+	// Stall on each vchannel's second SST until per-SST downloadTimeout fires.
+	var stalledCalls atomic.Int32
+	idx0.sstStore.remote = &hookDownloadStore{
+		Store: env.store,
+		onDownloadCtx: func(dlCtx context.Context, key string) error {
+			if key == pkroot.SSTKey(idx0.sstStore.sstBasePath, 993) {
+				stalledCalls.Add(1)
+				<-dlCtx.Done()
+				return dlCtx.Err()
+			}
+			return nil
+		},
+	}
+	idx1.sstStore.remote = &hookDownloadStore{
+		Store: env.store,
+		onDownloadCtx: func(dlCtx context.Context, key string) error {
+			if key == pkroot.SSTKey(idx1.sstStore.sstBasePath, 995) {
+				stalledCalls.Add(1)
+				<-dlCtx.Done()
+				return dlCtx.Err()
+			}
+			return nil
+		},
+	}
+
+	ch.refreshManifests(ctx)
+
+	assert.EqualValues(t, 1, stalledCalls.Load(), "per-SST download timeout must abort the rest of the refresh pass")
+	assert.Equal(t, v0Original, listSSTFiles(t, idx0.sstStore.dir), "partial download must be cleaned up on timeout")
+	assert.Equal(t, v1Original, listSSTFiles(t, idx1.sstStore.dir), "partial download must be cleaned up on timeout")
+	assert.EqualValues(t, 1, idx0.sstStore.version())
+	assert.EqualValues(t, 1, idx1.sstStore.version())
+	assert.False(t, ch.refreshRunning.Load(), "refreshRunning must be released after timeout")
+}
+
 func TestStepDoesNotClearStallSinceWhenSubmitHandoverLosesCAS(t *testing.T) {
 	ctx := context.Background()
 	env := newTestEnv(t, syncScheduler{})

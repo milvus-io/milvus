@@ -63,6 +63,9 @@ func (idx *Index) Reset(ctx context.Context, tt uint64) (dirtied bool, err error
 	idx.sstStore.retainedDownloads = nil
 	refreshCancel := idx.refreshCancel
 	idx.refreshCancel = nil
+	if refreshCancel == nil && idx.schedule.running.Load() == scheduleRefresh {
+		idx.refreshCanceled = true
+	}
 	idx.recoveredMu.Lock()
 	idx.recovered = nil
 	idx.recoveredMu.Unlock()
@@ -94,4 +97,20 @@ func (idx *Index) resetSince(epoch uint64) bool {
 	idx.sstStore.mu.Lock()
 	defer idx.sstStore.mu.Unlock()
 	return idx.sstStore.resetEpoch != epoch
+}
+
+// cancelRefresh cancels any in-flight periodic manifest refresh on idx so an
+// urgent handover (explicit flush, tail, or stall) is not blocked behind a
+// background download.
+func (idx *Index) cancelRefresh() {
+	idx.sstStore.mu.Lock()
+	cancel := idx.refreshCancel
+	idx.refreshCancel = nil
+	if cancel == nil && idx.schedule.running.Load() == scheduleRefresh {
+		idx.refreshCanceled = true
+	}
+	idx.sstStore.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
 }
