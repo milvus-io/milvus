@@ -132,9 +132,12 @@ def test_pyudf_timeout_completes_without_replay(owned_probe, request, record_pro
     endpoint = request.config.getoption("--pyudf-management-endpoint")
     assert endpoint, "Requires one standalone Pod and management endpoint"
     assert owned_probe.client.get_server_version(detail=True)["deploy_mode"] == "STANDALONE"
+    token = request.config.getoption("--token")
     response = requests.get(
         endpoint.rstrip("/") + "/management/config/get",
         params={"keys": "function.pyUDF.server.workerCount"},
+        headers={"X-Milvus-Admin-Request": "true"},
+        auth=tuple(token.split(":", 1)) if token and ":" in token else None,
         timeout=10,
     )
     response.raise_for_status()
