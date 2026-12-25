@@ -975,7 +975,7 @@ func validateMultiAnalyzerAdmission(collSchema *schemapb.CollectionSchema, field
 	if field.GetDataType() != schemapb.DataType_VarChar && field.GetDataType() != schemapb.DataType_Text {
 		return merr.WrapErrParameterInvalidMsg("%s is only supported on VARCHAR/TEXT fields, got %s", common.MultiAnalyzerParamKey, field.GetName())
 	}
-	// Segcore accepts mixed-case values such as "TrUe". Do not treat a parse error as disabled.
+	// Reject ambiguous flags because older Segcore versions treat "TrUe" as enabled.
 	if raw, ok := common.KeyValuePairs(field.GetTypeParams()).ToMap()[common.EnableMatchKey]; ok {
 		match, err := strconv.ParseBool(raw)
 		if err != nil {
