@@ -570,6 +570,10 @@ func (c *ClientBase[T]) checkGrpcErr(ctx context.Context, err error) (needRetry,
 	case IsCrossClusterRoutingErr(err):
 		return true, true, true, err
 	case funcutil.IsGrpcErr(err, codes.Unavailable):
+		if c.GetRole() == typeutil.MixCoordRole && isMixCoordRecovering(err) {
+			// Keep the connection and let the normal retry path verify the active session.
+			return true, false, false, err
+		}
 		// for unavailable error in coord, force to reset coord connection
 		return true, true, !c.isNode, err
 	default:

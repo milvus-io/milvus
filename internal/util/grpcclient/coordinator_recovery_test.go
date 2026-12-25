@@ -25,12 +25,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus/internal/util/componentutil"
+	"github.com/milvus-io/milvus/internal/util/sessionutil"
 	"github.com/milvus-io/milvus/pkg/v3/proto/rootcoordpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/interceptor"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -81,6 +83,33 @@ func coordinatorHealth(ctx context.Context, base *ClientBase[rootcoordpb.RootCoo
 	return base.Call(ctx, func(client rootcoordpb.RootCoordClient) (any, error) {
 		return client.GetComponentStates(ctx, &milvuspb.GetComponentStatesRequest{})
 	})
+}
+
+func TestCoordinatorRecoverySessionChangedDuringRecovery(t *testing.T) {
+	service, addr := newRecoveringCoordinator(t)
+	base := newRecoveringClient(t, addr, service.serverID.Load)
+	base.InitialBackoff = 0.01
+	sess := sessionutil.NewMockSession(t)
+	sess.EXPECT().GetSessions(mock.Anything, typeutil.MixCoordRole).Return(map[string]*sessionutil.Session{
+		typeutil.MixCoordRole: {SessionRaw: sessionutil.SessionRaw{ServerID: 97}},
+	}, 0, nil).Once()
+	base.sess = sess
+
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	attempts := 0
+	result, err := base.Call(ctx, func(client rootcoordpb.RootCoordClient) (any, error) {
+		attempts++
+		if attempts == 1 {
+			// The recovering peer is reachable, but the active session has changed.
+			service.serverID.Store(97)
+			return nil, ErrMixCoordRecovering
+		}
+		return client.GetComponentStates(ctx, &milvuspb.GetComponentStatesRequest{})
+	})
+	require.NoError(t, err)
+	require.Equal(t, 2, attempts)
+	require.EqualValues(t, 97, result.(*milvuspb.ComponentStates).GetState().GetNodeID())
 }
 
 func TestCoordinatorRecoveryNewIdentity(t *testing.T) {

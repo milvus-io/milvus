@@ -93,20 +93,12 @@ func newTestServer(t *testing.T, coord *mockMix) *Server {
 		mixCoordClient: mocks.NewMockMixCoordClient(t),
 		grpcErrChan:    make(chan error),
 		grpcServing:    make(chan struct{}),
-		// Recovery never finishes here, so the server never tries to serve on
-		// a listener a test has not bound; serveNow is what says it answers.
-		recoveryWaiter: recoveryWaiterFunc(func(ctx context.Context) error {
-			<-ctx.Done()
-			return ctx.Err()
-		}),
 	}
 }
 
-// startedOn registers the seam on svr and returns the coordinator that fires
-// activation, with the server already answering gRPC unless the caller says
-// otherwise.
+// serveNow signals that ordinary RPCs can run without binding a listener.
 func serveNow(svr *Server) {
-	svr.markGrpcServing()
+	close(svr.grpcServing)
 }
 
 // fatalRecorder stands in for the process exit the server does on a failed
@@ -324,7 +316,7 @@ func TestEngineStartWaitsForActivation(t *testing.T) {
 }
 
 // The activation callbacks run to completion before the coordinator's recovery
-// barrier opens, and gRPC Serve waits on that barrier. An engine started on
+// barrier opens, and ordinary RPCs wait on that barrier. An engine started on
 // that chain would block the service its own first call needs, so the seam
 // must return from the callback and wait for serving on a goroutine of its
 // own.
@@ -356,8 +348,7 @@ func TestActivationDoesNotWaitForTheEngine(t *testing.T) {
 }
 
 // The engine's first act is usually to call the coordinator back, so it must
-// not be started before the coordinator answers gRPC - which happens after the
-// recovery barrier, later than activation.
+// not be started until ordinary RPCs are admitted after the recovery barrier.
 func TestTheEngineWaitsUntilTheCoordinatorAnswers(t *testing.T) {
 	engine := &recordingEngine{}
 	installEngine(t, engine)
