@@ -323,7 +323,13 @@ func TestRESTCompressionExecuteDQL(t *testing.T) {
 
 	engine := gin.New()
 	engine.Use(IdempotencyKeyHandlerFunc, genAuthMiddleWare(false))
-	proxy := &executeDQLAdmissionProxy{results: []*milvuspb.DQLResult{{Status: merr.Success()}}}
+	search := &milvuspb.SearchResults{Status: merr.Success(), Results: &schemapb.SearchResultData{
+		TopK: 1, NumQueries: 1, Topks: []int64{1},
+		Ids: generateIDs(schemapb.DataType_VarChar, 1), Scores: []float32{0.5},
+	}}
+	proxy := &executeDQLAdmissionProxy{results: []*milvuspb.DQLResult{{
+		Status: merr.Success(), Result: &milvuspb.DQLResult_Search{Search: search},
+	}}}
 	NewHandlersV2(proxy).RegisterRoutesToV2(engine.Group("/v2/vectordb"), httpcompress.RequestBodyMiddleware(AbortHTTPResponse))
 	server := httptest.NewServer(httpcompress.Handler(DQLStreamingHTTPHandler(engine)))
 	t.Cleanup(server.Close)
@@ -339,6 +345,11 @@ func TestRESTCompressionExecuteDQL(t *testing.T) {
 	require.Equal(t, "zstd", result.contentEncoding)
 	require.EqualValues(t, 0, result.body[HTTPReturnCode], result.body[HTTPReturnMessage])
 	require.Len(t, result.body[HTTPReturnData], 1)
+	item := result.body[HTTPReturnData].([]any)[0].(map[string]any)
+	require.EqualValues(t, 0, item[HTTPReturnCode], item[HTTPReturnMessage])
+	hits := item["search"].(map[string]any)
+	require.EqualValues(t, 0, hits[HTTPReturnCode])
+	require.Equal(t, []any{map[string]any{"id": "1", "distance": 0.5}}, hits[HTTPReturnData])
 }
 
 func TestRESTCompressionDQLAdmissionBeforeBodyRead(t *testing.T) {

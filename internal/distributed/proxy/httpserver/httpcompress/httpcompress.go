@@ -143,6 +143,7 @@ func Handler(next http.Handler) http.Handler {
 		encoding := negotiateResponseEncoding(r.Header.Values(headerAcceptEncoding))
 		if encoding.coding == "" || !cfg.CompressionEnabled.GetAsBool() {
 			if !encoding.identityAllowed {
+				closeOnEarlyRejection(w, r)
 				w.WriteHeader(http.StatusNotAcceptable)
 				return
 			}
@@ -154,6 +155,7 @@ func Handler(next http.Handler) http.Handler {
 			// Reserve before dispatch: a failed negotiation must never hide an
 			// insert or another operation the handler has already performed.
 			if !cw.acquireSlot() {
+				closeOnEarlyRejection(w, r)
 				w.WriteHeader(http.StatusServiceUnavailable)
 				return
 			}
@@ -169,6 +171,14 @@ func Handler(next http.Handler) http.Handler {
 				mlog.String("encoding", encoding.coding), mlog.Err(err))
 		}
 	})
+}
+
+// On HTTP/1, net/http may wait for the rest of a stalled upload before
+// sending the rejection if it intends to reuse the connection.
+func closeOnEarlyRejection(w http.ResponseWriter, r *http.Request) {
+	if r.ProtoMajor == 1 && r.ContentLength != 0 {
+		w.Header().Set("Connection", "close")
+	}
 }
 
 // RequestBodyMiddleware decodes a request body sent with Content-Encoding
@@ -204,10 +214,7 @@ func RequestBodyMiddleware(abortResponse gin.HandlerFunc) gin.HandlerFunc {
 				abortResponse(c)
 				return
 			}
-			if rejected.status == http.StatusRequestTimeout && c.Request.ProtoMajor == 1 {
-				// Stop net/http from draining the unread part of a stalled upload.
-				c.Header("Connection", "close")
-			}
+			closeOnEarlyRejection(c.Writer, c.Request)
 			c.AbortWithStatusJSON(rejected.status, gin.H{
 				returnCode:    merr.Code(rejected.err),
 				returnMessage: rejected.err.Error(),

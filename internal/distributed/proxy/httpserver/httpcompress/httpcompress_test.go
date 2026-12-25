@@ -17,6 +17,7 @@
 package httpcompress
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -325,9 +326,49 @@ func TestUnacceptableResponseCoding(t *testing.T) {
 				t.Fatal("handler ran without an acceptable response coding")
 			})), req)
 			assert.Equal(t, http.StatusNotAcceptable, rec.Code)
+			assert.Empty(t, rec.Header().Get("Connection"), "no upload to drain")
 			assert.Equal(t, "Accept-Encoding", rec.Header().Get("Vary"))
 			assert.Empty(t, rec.Header().Get("Content-Encoding"))
 			assert.Zero(t, rec.Body.Len())
+		})
+	}
+}
+
+func TestEarlyRejectionDoesNotWaitForUpload(t *testing.T) {
+	setCompression(t, true, 1024, 64)
+	server := httptest.NewServer(stack(http.NotFoundHandler()))
+	defer server.Close()
+
+	for _, tc := range []struct {
+		name   string
+		header string
+		body   []byte
+		status int
+	}{
+		{"unsupported", "Content-Encoding: br", []byte("abc"), http.StatusUnsupportedMediaType},
+		{"corrupt", "Content-Encoding: gzip", []byte("not a gzip stream"), http.StatusBadRequest},
+		{"oversized", "Content-Encoding: zstd", zstdBytes(t, jsonPayload(256)), http.StatusRequestEntityTooLarge},
+		{"unacceptable", "Accept-Encoding: *;q=0", []byte("{"), http.StatusNotAcceptable},
+		{"busy", "Accept-Encoding: gzip, identity;q=0", []byte("{"), http.StatusServiceUnavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.status == http.StatusServiceUnavailable {
+				occupyEncoderSlots(t)
+			}
+			conn, err := net.DialTimeout("tcp", server.Listener.Addr().String(), 3*time.Second)
+			require.NoError(t, err)
+			defer conn.Close()
+			require.NoError(t, conn.SetDeadline(time.Now().Add(3*time.Second)))
+
+			// Leave a small tail unread so net/http would drain it before sending the response.
+			_, err = fmt.Fprintf(conn, "POST / HTTP/1.1\r\nHost: localhost\r\n%s\r\nContent-Length: %d\r\n\r\n%s",
+				tc.header, len(tc.body)+1024, tc.body)
+			require.NoError(t, err)
+			resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+			require.NoError(t, err)
+			defer resp.Body.Close()
+			require.Equal(t, tc.status, resp.StatusCode)
+			require.True(t, resp.Close)
 		})
 	}
 }
@@ -438,6 +479,13 @@ func TestRequestRejections(t *testing.T) {
 	t.Run("unsupported", func(t *testing.T) {
 		rec := serve(h, newReq("br", []byte("x")))
 		assertRejected(t, rec, http.StatusUnsupportedMediaType, invalid, `"br"`)
+	})
+	t.Run("HTTP/2 keeps the connection", func(t *testing.T) {
+		req := newReq("br", []byte("x"))
+		req.ProtoMajor = 2
+		rec := serve(h, req)
+		require.Equal(t, http.StatusUnsupportedMediaType, rec.Code)
+		assert.Empty(t, rec.Header().Get("Connection"))
 	})
 	t.Run("deflate", func(t *testing.T) {
 		rec := serve(h, newReq("deflate", []byte("x")))
@@ -928,6 +976,19 @@ func TestRequestEdgeCases(t *testing.T) {
 	})
 }
 
+func occupyEncoderSlots(t *testing.T) {
+	t.Helper()
+	require.Zero(t, len(compressSlots))
+	for len(compressSlots) < cap(compressSlots) {
+		compressSlots <- struct{}{}
+	}
+	t.Cleanup(func() {
+		for len(compressSlots) > 0 {
+			<-compressSlots
+		}
+	})
+}
+
 func TestResponseWriterDetails(t *testing.T) {
 	setCompression(t, true, 64, 1<<20)
 	payload := jsonPayload(4096)
@@ -972,15 +1033,7 @@ func TestResponseWriterDetails(t *testing.T) {
 		assert.Equal(t, payload, decodeBody(t, ContentEncodingZstd, conn.body.Bytes()))
 	})
 	t.Run("no free encoder slot", func(t *testing.T) {
-		require.Zero(t, len(compressSlots))
-		for len(compressSlots) < cap(compressSlots) {
-			compressSlots <- struct{}{}
-		}
-		defer func() {
-			for len(compressSlots) > 0 {
-				<-compressSlots
-			}
-		}()
+		occupyEncoderSlots(t)
 		rec := run(func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write(payload) })
 		assert.Empty(t, rec.Header().Get("Content-Encoding"))
 		assert.Equal(t, payload, rec.Body.Bytes())
