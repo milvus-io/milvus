@@ -386,7 +386,8 @@ class SequentialFileWriter {
     [[nodiscard]] folly::coro::Task<void>
     WriteAsync(const void* data, size_t size);
 
-    // Flush the tail and return the logical byte count without alignment padding.
+    // Return the logical byte count without padding. Only a successful
+    // finish can be repeated to retrieve the same count.
     size_t
     Finish(const folly::CancellationToken& token = {});
     [[nodiscard]] folly::coro::Task<size_t>
