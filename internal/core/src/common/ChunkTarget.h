@@ -133,6 +133,11 @@ class MmapChunkTarget : public ChunkTarget {
           file_path_(std::move(file_path)),
           cap_(cap),
           populate_(populate) {
+        if (cap_ == 0) {
+            ThrowInfo(ErrorCode::MmapError,
+                      "Cannot map an empty chunk: {}",
+                      file_path_);
+        }
     }
 
     // Borrows the prepared ARRAY writer, retained by KeepAlive().

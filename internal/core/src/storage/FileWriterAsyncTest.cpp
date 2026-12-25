@@ -66,6 +66,16 @@ class AsyncFileWriterTestAccessor {
         return writer.file_.fd_;
     }
 
+    static auto
+    WriteChunk(PositionedFileWriter& writer, const ChunkWritePlan& plan) {
+        return writer.WriteChunkAsync(plan);
+    }
+
+    static auto
+    Map(PositionedFileWriter& writer) {
+        return writer.FinishAndMapAsync(false);
+    }
+
     static void
     WriteByte(PositionedFileWriter& writer,
               size_t offset,
@@ -178,8 +188,14 @@ concept CanWriteAt = requires(T& writer) {
     writer.WriteAtAsync(0, "x", 1);
 };
 
+template <typename T>
+concept CanMap = requires(T& writer) {
+    writer.FinishAndMapAsync(false);
+};
+
 static_assert(CanAppend<SequentialFileWriter> &&
               !CanWriteAt<SequentialFileWriter>);
+static_assert(!CanMap<PositionedFileWriter> && !CanMap<SequentialFileWriter>);
 static_assert(CanWriteAt<PositionedFileWriter> &&
               !CanAppend<PositionedFileWriter>);
 
@@ -302,6 +318,26 @@ TEST_F(FileWriterAsyncTest, CancelledOpenPreservesExistingFile) {
     }
 }
 
+TEST_F(FileWriterAsyncTest, RejectsEmptyOrShortChunkBeforeMapping) {
+    std::ofstream(Path()) << "original";
+    ExpectCode(
+        [&] { MmapChunkTarget target(Path(), false, 0, io::Priority::HIGH); },
+        ErrorCode::MmapError);
+    EXPECT_EQ(Read(), "original");
+
+    auto writer = PositionedFileWriter::Open(
+        Path(), 8192, {io::Priority::HIGH, AsyncFileIO::Backend::Pool});
+    blockingWait(writer->WriteAtAsync(0, "x", 1));
+    ExpectCode(
+        [&] {
+            auto* mapped =
+                blockingWait(AsyncFileWriterTestAccessor::Map(*writer));
+            munmap(mapped, 8192);
+        },
+        ErrorCode::MmapError);
+    EXPECT_EQ(Read(), "x");
+}
+
 TEST_F(FileWriterAsyncTest, DirectChunkStripsAlignedPadding) {
     for (auto backend :
          {AsyncFileIO::Backend::Pool, AsyncFileIO::Backend::IoUring}) {
@@ -310,7 +346,7 @@ TEST_F(FileWriterAsyncTest, DirectChunkStripsAlignedPadding) {
         auto writer = blockingWait(PositionedFileWriter::OpenAsync(
             Path(), data.size(), {io::Priority::LOW, backend, Mode::DIRECT}));
         blockingWait(writer->WriteAtAsync(0, data.data(), data.size()));
-        auto* mapped = blockingWait(writer->FinishAndMapAsync(false));
+        auto* mapped = blockingWait(AsyncFileWriterTestAccessor::Map(*writer));
         EXPECT_EQ(Read(), data);
         EXPECT_EQ(mapped[4096], 'z');
         EXPECT_EQ(munmap(mapped, data.size()), 0);
@@ -429,7 +465,8 @@ TEST_F(FileWriterAsyncTest, RejectsIncompleteChunkBeforeWriting) {
         Path(),
         4096,
         {io::Priority::LOW, AsyncFileIO::GetBackend(), Mode::BUFFERED});
-    EXPECT_ANY_THROW(blockingWait(writer->WriteChunkAsync(plan)));
+    EXPECT_ANY_THROW(
+        blockingWait(AsyncFileWriterTestAccessor::WriteChunk(*writer, plan)));
     EXPECT_EQ(std::filesystem::file_size(Path()), 0);
 }
 
@@ -485,7 +522,7 @@ TEST_F(FileWriterAsyncTest, ChunkPlanBorrowsEligibleBlocks) {
                 }
                 co_return size;
             });
-        blockingWait(writer->WriteChunkAsync(plan));
+        blockingWait(AsyncFileWriterTestAccessor::WriteChunk(*writer, plan));
         EXPECT_EQ(calls, 5);
     }
 }
@@ -531,8 +568,9 @@ TEST_F(FileWriterAsyncTest, ChunkPlanRefillsOnlyTheCompletedBuffer) {
                 co_return size;
             });
         folly::ManualExecutor executor;
-        auto task = folly::coro::co_withExecutor(&executor,
-                                                 writer->WriteChunkAsync(plan))
+        auto task = folly::coro::co_withExecutor(
+                        &executor,
+                        AsyncFileWriterTestAccessor::WriteChunk(*writer, plan))
                         .start();
         executor.drain();
         EXPECT_EQ(calls, 2);
@@ -584,7 +622,8 @@ TEST_F(FileWriterAsyncTest, ChunkPlanDrainsBothRequestsOnFailure) {
         });
     folly::ManualExecutor executor;
     auto task =
-        folly::coro::co_withExecutor(&executor, writer->WriteChunkAsync(plan))
+        folly::coro::co_withExecutor(
+            &executor, AsyncFileWriterTestAccessor::WriteChunk(*writer, plan))
             .start();
     executor.drain();
     EXPECT_EQ(calls, 2);
@@ -632,8 +671,9 @@ TEST_F(FileWriterAsyncTest,
         auto task =
             folly::coro::co_withExecutor(
                 &executor,
-                folly::coro::co_withCancellation(cancellation.getToken(),
-                                                 writer->WriteChunkAsync(plan)))
+                folly::coro::co_withCancellation(
+                    cancellation.getToken(),
+                    AsyncFileWriterTestAccessor::WriteChunk(*writer, plan)))
                 .start();
         executor.drain();
         EXPECT_EQ(calls, 2);
@@ -686,7 +726,8 @@ TEST_F(FileWriterAsyncTest, ChunkPlanIoErrorWinsCancellationInOtherBlock) {
     auto task = folly::coro::co_withExecutor(
                     &executor,
                     folly::coro::co_withCancellation(
-                        cancellation.getToken(), writer->WriteChunkAsync(plan)))
+                        cancellation.getToken(),
+                        AsyncFileWriterTestAccessor::WriteChunk(*writer, plan)))
                     .start();
     executor.drain();
     ASSERT_EQ(submitted, 2);
@@ -831,9 +872,12 @@ TEST_F(FileWriterAsyncTest, OnlyBufferedWritesSyncBeforeMapping) {
             ASSERT_EQ(close(fd), 0);
             fd = eventfd(0, EFD_CLOEXEC);
             ASSERT_GE(fd, 0);
-            ExpectCode([&] { blockingWait(writer->FinishAndMapAsync(false)); },
-                       mode == Mode::BUFFERED ? ErrorCode::FileWriteFailed
-                                              : ErrorCode::MmapError);
+            ExpectCode(
+                [&] {
+                    blockingWait(AsyncFileWriterTestAccessor::Map(*writer));
+                },
+                mode == Mode::BUFFERED ? ErrorCode::FileWriteFailed
+                                       : ErrorCode::MmapError);
             if (mode == Mode::BUFFERED)
                 EXPECT_EQ(fd, -1);
             EXPECT_EQ(syscall(SYS_ioprio_get, IOPRIO_WHO_PROCESS, 0), previous);
