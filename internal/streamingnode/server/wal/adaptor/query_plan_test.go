@@ -38,6 +38,44 @@ func TestQueryMVCCShutdownPreservesViewError(t *testing.T) {
 	require.True(t, viewerror.AsViewError(viewerror.ConvertViewError("GetMVCCTimestamp", wire)).IsRetryable())
 }
 
+func TestQueryPlanIteratorViewAcknowledgement(t *testing.T) {
+	patchQueryReadRuntime(t)
+	view := &viewpb.QueryViewOfShard{Meta: &viewpb.QueryViewMeta{
+		CollectionId: 1, Vchannel: "p_1v0", ReplicaId: 3,
+		Version: &viewpb.QueryViewVersion{DataVersion: &viewpb.DataVersion{StreamingVersion: 1}, QueryVersion: 7},
+	}}
+	pin := &viewpb.SearchIteratorView{ReplicaId: 3, Version: view.Meta.Version, LeaseId: "confirmed"}
+	defer mockey.Mock((*snview.SNQueryViewHandler).AcquireUpViewForPlanning).To(func(_ *snview.SNQueryViewHandler, _ context.Context, _ qviews.ShardID, _ *int32, opts snview.PlanningOptions) (*snview.QueryViewLease, error) {
+		require.True(t, opts.PrimaryOnly)
+		require.EqualValues(t, 42, opts.IteratorBarrier)
+		require.True(t, proto.Equal(pin, opts.IteratorView))
+		return &snview.QueryViewLease{
+			View: view, Meta: view.Meta, Version: qviews.FromProtoQueryViewVersion(view.Meta.Version),
+			IteratorLeaseID: pin.LeaseId, Release: func() {}, Renew: func() {},
+		}, nil
+	}).Build().UnPatch()
+	defer mockey.Mock((*walAdaptorImpl).resolveBarrierMVCC).Return(&viewpb.QueryPlanMVCC{GrowingTimetick: 42}, nil).Build().UnPatch()
+	defer mockey.Mock((*queryresource.QueryRuntime).ResolvePartitions).Return([]int64{10}, nil).Build().UnPatch()
+	w := &walAdaptorImpl{
+		roWALAdaptorImpl:    &roWALAdaptorImpl{availableCtx: context.Background(), lifetime: typeutil.NewLifetime()},
+		queryViewHandler:    &snview.SNQueryViewHandler{},
+		viewResourceManager: &vchannel.PChannelRecoveryManager{},
+	}
+	req := &viewpb.GetQueryPlanRequest{
+		ShardId: qviews.NewShardIDFromQVMeta(view.Meta).IntoProto(), IteratorView: pin,
+		Mvcc:    &viewpb.GetQueryPlanRequest_BarrierMvcc{BarrierMvcc: 42},
+		Request: &viewpb.GetQueryPlanRequest_LegacySearchRequest{LegacySearchRequest: &internalpb.SearchRequest{IsIterator: true, FieldId: 101}},
+	}
+	response, err := w.GetQueryPlan(t.Context(), req)
+	require.NoError(t, err)
+	require.Equal(t, pin.LeaseId, response.GetPrimary().GetIteratorLeaseId())
+	require.True(t, proto.Equal(pin.Version, response.GetPrimary().GetPlan().GetVersion()))
+	require.Nil(t, response.Mirror)
+	req.Mvcc = nil
+	_, err = w.GetQueryPlan(t.Context(), req)
+	require.Error(t, err)
+}
+
 func TestQueryPlanForwardsHandoffRetryAndExactSchema(t *testing.T) {
 	for _, req := range []*viewpb.GetQueryPlanRequest{
 		{Request: &viewpb.GetQueryPlanRequest_LegacySearchRequest{LegacySearchRequest: &internalpb.SearchRequest{SchemaVersion: 7}}},

@@ -43,7 +43,9 @@ type LegacyClient interface {
 }
 
 type LegacySearchRequest struct {
-	Req *internalpb.SearchRequest
+	// IteratorSnapshot is empty on V2 open, populated on resume, nil for legacy callers.
+	IteratorSnapshot *viewpb.SearchIteratorSnapshot
+	Req              *internalpb.SearchRequest
 	// MVCC, when supplied, overrides consistency-level sampling across retries.
 	MVCC *viewpb.QueryPlanMVCC
 	// BarrierMVCC fixes a scalar snapshot and actively establishes WAL coverage.
@@ -183,6 +185,31 @@ func (c *legacyClient) MaxRetries() int {
 	return c.shardClient.maxRetries
 }
 
+// Validate the complete channel set before any goroutine can open a new view.
+func (req *LegacySearchRequest) iteratorViews(channels []string) (map[string]*viewpb.SearchIteratorView, error) {
+	snapshot := req.IteratorSnapshot
+	if snapshot == nil {
+		return nil, nil
+	}
+	if snapshot.Position == "" {
+		views := make(map[string]*viewpb.SearchIteratorView, len(channels))
+		for _, channel := range channels {
+			views[channel] = &viewpb.SearchIteratorView{}
+		}
+		return views, nil
+	}
+	if len(snapshot.Views) != len(channels) {
+		return nil, merr.Wrap(merr.ErrSnapshotNotFound, "search iterator channels changed")
+	}
+	for _, channel := range channels {
+		pin := snapshot.Views[channel]
+		if pin.GetReplicaId() == qviews.UnknownReplicaID || pin.GetVersion() == nil || pin.GetLeaseId() == "" {
+			return nil, merr.Wrap(merr.ErrSnapshotNotFound, "missing search iterator view")
+		}
+	}
+	return snapshot.Views, nil
+}
+
 func (c *legacyClient) Search(ctx context.Context, req *LegacySearchRequest) (result *LegacySearchResult, err error) {
 	defer func() { err = ToMilvusError(err) }()
 	if req.AllowStreaming {
@@ -195,6 +222,10 @@ func (c *legacyClient) Search(ctx context.Context, req *LegacySearchRequest) (re
 		return nil, err
 	}
 
+	views, err := req.iteratorViews(vchannels)
+	if err != nil {
+		return nil, err
+	}
 	collector := newLegacySearchCollector()
 	shardPlans := make([]ShardPlan, len(vchannels))
 	g, gCtx := errgroup.WithContext(ctx)
@@ -207,6 +238,7 @@ func (c *legacyClient) Search(ctx context.Context, req *LegacySearchRequest) (re
 				Req:             req.Req,
 				MVCC:            req.MVCC,
 				BarrierMVCC:     req.BarrierMVCC,
+				iteratorView:    views[vchannels[i]],
 				Reducer:         collector,
 			})
 			if err != nil {
@@ -284,6 +316,10 @@ func (c *legacyClient) searchStream(ctx context.Context, req *LegacySearchReques
 		return nil, err
 	}
 
+	views, err := req.iteratorViews(vchannels)
+	if err != nil {
+		return nil, err
+	}
 	requests := []*internalpb.SearchRequest{req.Req}
 	if req.Req.GetIsAdvanced() {
 		requests, err = viewquery.BuildSubSearchRequests(req.Req)
@@ -299,6 +335,7 @@ func (c *legacyClient) searchStream(ctx context.Context, req *LegacySearchReques
 				Req:             req.Req,
 				MVCC:            req.MVCC,
 				BarrierMVCC:     req.BarrierMVCC,
+				iteratorView:    views[vchannels[i]],
 				retryErrors:     req.RetryErrors,
 				setupCtx:        setupCtx,
 				registerCancel:  register,

@@ -29,8 +29,11 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/views/queryclient"
+	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
@@ -496,6 +499,58 @@ func TestRankParamsGetSubSearchGroupSize(t *testing.T) {
 		paramtable.Get().Save(key, factor)
 		assert.Equal(t, int64(3), params.GetSubSearchGroupSize(), "factor %s", factor)
 	}
+}
+
+func TestSearchIteratorV2SnapshotCursor(t *testing.T) {
+	task := &SearchTask{
+		SearchRequest:    &internalpb.SearchRequest{CollectionID: 100, MvccTimestamp: 42},
+		iteratorSnapshot: &viewpb.SearchIteratorSnapshot{},
+		queryViewPlans: []queryclient.ShardPlan{
+			{ShardID: qviews.ShardID{ReplicaID: 1, VChannel: "a"}, Version: &viewpb.QueryViewVersion{QueryVersion: 3}, IteratorLeaseID: "first"},
+			{ShardID: qviews.ShardID{ReplicaID: 2, VChannel: "b"}, Version: &viewpb.QueryViewVersion{QueryVersion: 7}, IteratorLeaseID: "second"},
+		},
+	}
+	elem := int32(5)
+	position := encodeSearchIterCursor(1.25, schemapb.DataType_Int64, true, int64ToBigEndianBytes(42), &elem)
+	cursor, err := task.iteratorPageCursor(position)
+	require.NoError(t, err)
+	params := []*commonpb.KeyValuePair{
+		{Key: SearchIterV2Key, Value: "true"},
+		{Key: SearchIterCursorKey, Value: cursor},
+		{Key: SearchIterBatchSizeKey, Value: "4"},
+	}
+	worker, snapshot, err := iteratorPageParams(params, 100, 42)
+	require.NoError(t, err)
+	require.Equal(t, cursor, params[1].Value)
+	require.Equal(t, position, worker[1].Value)
+	require.Len(t, snapshot.Views, 2)
+	require.Equal(t, "first", snapshot.Views["a"].LeaseId)
+	require.EqualValues(t, 2, snapshot.Views["b"].ReplicaId)
+	require.EqualValues(t, 7, snapshot.Views["b"].Version.QueryVersion)
+	task.iteratorSnapshot = snapshot
+	task.queryViewPlans = task.queryViewPlans[:1]
+	_, err = task.iteratorPageCursor(position)
+	require.ErrorIs(t, err, merr.ErrSnapshotNotFound)
+	task.queryViewPlans = nil
+	_, err = task.iteratorPageCursor(position)
+	require.ErrorIs(t, err, merr.ErrSnapshotNotFound)
+	var topK int64
+	info, err := parseSearchIteratorV2Info(worker, 0, true, 0, &topK, false)
+	require.NoError(t, err)
+	require.Equal(t, float32(1.25), info.GetLastBound())
+	require.Equal(t, int64ToBigEndianBytes(42), info.GetLastPrimaryKey())
+	require.Equal(t, elem, info.GetLastElementIndex())
+	_, _, err = iteratorPageParams(params, 101, 42)
+	require.Error(t, err)
+	_, _, err = iteratorPageParams(params, 100, 43)
+	require.Error(t, err)
+	params[1].Value = "c2:!"
+	_, _, err = iteratorPageParams(params, 100, 42)
+	require.Error(t, err)
+	params[1].Value = position
+	_, legacy, err := iteratorPageParams(params, 100, 42)
+	require.NoError(t, err)
+	require.Nil(t, legacy)
 }
 
 func TestSearchIteratorV2CursorRoundTrip(t *testing.T) {

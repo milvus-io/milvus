@@ -12,6 +12,7 @@ import (
 	"github.com/milvus-io/milvus/internal/views/viewquery"
 	"github.com/milvus-io/milvus/internal/views/worknode/handler"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
@@ -40,6 +41,75 @@ func leasedUpView(t *testing.T, duration time.Duration) (*SNQueryViewHandler, *s
 
 func pushLeaseDown(h *SNQueryViewHandler, reports *reportCollector) {
 	h.ApplyViews([]handler.ApplyView{{View: newSNViewWithState(1, viewpb.QueryViewState_QueryViewStateDown), OnReport: reports.onReport}})
+}
+
+func TestIteratorViewRetainsExactVersionUntilExpiry(t *testing.T) {
+	useImmediateHandoff(t)
+	h, shard, entry, _, reports := leasedUpView(t, 0)
+	opts := PlanningOptions{IteratorView: &viewpb.SearchIteratorView{}, IteratorBarrier: 42, PrimaryOnly: true}
+	original, err := h.AcquireUpViewForPlanning(t.Context(), shard.shardID, nil, opts)
+	require.NoError(t, err)
+	require.NotEmpty(t, original.IteratorLeaseID)
+	original.Release()
+	pushLeaseDown(h, reports)
+	require.True(t, entry.pendingDown)
+
+	view := newPreparingSNView(2)
+	h.ApplyViews([]handler.ApplyView{{View: view}})
+	resource, _ := h.resMgr.(*mockResourceManager).getAcquired(view.QueryViewKey())
+	resource.OnReady()
+	h.ApplyViews([]handler.ApplyView{{View: newSNViewWithState(2, viewpb.QueryViewState_QueryViewStateUp)}})
+	latest, err := h.AcquireLatestUpView(t.Context(), shard.shardID)
+	require.NoError(t, err)
+	latest.Release()
+	require.NotEqual(t, original.Version, latest.Version)
+
+	opts.IteratorView = &viewpb.SearchIteratorView{ReplicaId: shard.shardID.ReplicaID, Version: original.Version.IntoProto(), LeaseId: original.IteratorLeaseID}
+	bad := opts
+	bad.IteratorBarrier++
+	_, err = h.AcquireUpViewForPlanning(t.Context(), shard.shardID, nil, bad)
+	require.ErrorIs(t, err, merr.ErrSnapshotNotFound)
+	shard.mu.Lock()
+	pin := entry.iteratorLeases[original.IteratorLeaseID]
+	pin.hardStop = time.Now().Add(iteratorIdle / 2)
+	shard.mu.Unlock()
+	resumed, err := h.AcquireUpViewForPlanning(t.Context(), shard.shardID, nil, opts)
+	require.NoError(t, err)
+	require.Equal(t, original.Version, resumed.Version)
+	require.Equal(t, original.IteratorLeaseID, resumed.IteratorLeaseID)
+	require.Equal(t, pin.hardStop, pin.deadline)
+	resumed.Release()
+
+	// Expire before the timer fires: neither a delayed callback nor a newer
+	// eligible view may let a continuation silently reopen the iterator.
+	shard.mu.Lock()
+	pin.deadline = time.Now()
+	shard.mu.Unlock()
+	_, err = h.AcquireUpViewForPlanning(t.Context(), shard.shardID, nil, opts)
+	require.ErrorIs(t, err, merr.ErrSnapshotNotFound)
+	pin.timer.Reset(0)
+	require.Eventually(t, func() bool {
+		shard.mu.Lock()
+		defer shard.mu.Unlock()
+		return len(entry.iteratorLeases) == 0 && entry.sm.State() == qviews.QueryViewStateDown
+	}, time.Second, time.Millisecond)
+}
+
+func TestIteratorViewPreemptedByControlledDown(t *testing.T) {
+	h, shard, entry, _, reports := leasedUpView(t, time.Hour)
+	opts := PlanningOptions{IteratorView: &viewpb.SearchIteratorView{}, IteratorBarrier: 42, PrimaryOnly: true}
+	lease, err := h.AcquireUpViewForPlanning(t.Context(), shard.shardID, nil, opts)
+	require.NoError(t, err)
+	view := newSNViewWithState(1, viewpb.QueryViewState_QueryViewStateDown).IntoProto()
+	view.Meta.Control = &viewpb.QueryViewControl{PreemptServingLease: true}
+	h.ApplyViews([]handler.ApplyView{{View: qviews.NewQueryViewAtWorkNodeFromProto(view), OnReport: reports.onReport}})
+	require.Empty(t, entry.iteratorLeases)
+	require.Equal(t, qviews.QueryViewStateUp, entry.sm.State())
+	lease.Release()
+	require.Equal(t, qviews.QueryViewStateDown, entry.sm.State())
+	opts.IteratorView = &viewpb.SearchIteratorView{ReplicaId: shard.shardID.ReplicaID, Version: lease.Version.IntoProto(), LeaseId: lease.IteratorLeaseID}
+	_, err = h.AcquireUpViewForPlanning(t.Context(), shard.shardID, nil, opts)
+	require.ErrorIs(t, err, merr.ErrSnapshotNotFound)
 }
 
 func TestExecutionLeaseDoesNotSnapshotTopology(t *testing.T) {

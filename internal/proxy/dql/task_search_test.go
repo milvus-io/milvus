@@ -50,10 +50,12 @@ import (
 	searchreducestream "github.com/milvus-io/milvus/internal/util/searchutil/reduce_stream"
 	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/internal/views/queryclient"
+	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/viewquery"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metric"
@@ -522,6 +524,38 @@ func TestSearchTask_PostExecute(t *testing.T) {
 			})
 			return qt
 		}
+
+		t.Run("new Proxy task resumes the view and position from the previous page", func(t *testing.T) {
+			page := func() *SearchTask {
+				task := getSearchTask(t, collName)
+				task.request.SearchParams = append(task.request.SearchParams,
+					&commonpb.KeyValuePair{Key: IteratorField, Value: "true"},
+					&commonpb.KeyValuePair{Key: SearchIterV2Key, Value: "true"},
+					&commonpb.KeyValuePair{Key: SearchIterBatchSizeKey, Value: "10"})
+				return task
+			}
+			first := page()
+			require.NoError(t, first.PreExecute(ctx))
+			require.NotNil(t, first.iteratorSnapshot)
+			first.queryViewPlans = []queryclient.ShardPlan{{
+				ShardID: qviews.ShardID{ReplicaID: 3, VChannel: "p_1000v0"},
+				Version: &viewpb.QueryViewVersion{QueryVersion: 7}, IteratorLeaseID: "lease",
+			}}
+			data := genSearchResultData(1, kRows, []int64{kRows - 1}, []float32{-1})
+			data.Topks[0] = 1
+			blob, err := proto.Marshal(data)
+			require.NoError(t, err)
+			first.resultBuf.Insert(&internalpb.SearchResults{MetricType: metric.L2, SlicedBlob: blob})
+			require.NoError(t, first.PostExecute(ctx))
+			next := page()
+			next.request.GuaranteeTimestamp = first.result.GetSessionTs()
+			cursor := first.result.GetResults().GetSearchIteratorV2Results().GetCursor()
+			next.request.SearchParams = append(next.request.SearchParams, &commonpb.KeyValuePair{Key: SearchIterCursorKey, Value: cursor})
+			require.NoError(t, next.PreExecute(ctx))
+			require.Equal(t, first.MvccTimestamp, next.MvccTimestamp)
+			require.Equal(t, "lease", next.iteratorSnapshot.GetViews()["p_1000v0"].GetLeaseId())
+			require.Equal(t, int64ToBigEndianBytes(kRows-1), next.queryInfos[0].GetSearchIteratorV2Info().GetLastPrimaryKey())
+		})
 
 		t.Run("test search iterator v2", func(t *testing.T) {
 			metrics := []string{metric.L2, metric.IP, metric.COSINE, metric.BM25}

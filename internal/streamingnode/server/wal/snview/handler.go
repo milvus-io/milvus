@@ -249,10 +249,11 @@ func (h *SNQueryViewHandler) makeOnEmpty(shardID qviews.ShardID) func(*snShardVi
 }
 
 type QueryViewLease struct {
-	Mirror  *QueryViewLease
-	Version qviews.QueryViewVersion
-	Meta    *viewpb.QueryViewMeta
-	View    *viewpb.QueryViewOfShard
+	IteratorLeaseID string // Survives Release of this planning call, until expiry or preemption.
+	Mirror          *QueryViewLease
+	Version         qviews.QueryViewVersion
+	Meta            *viewpb.QueryViewMeta
+	View            *viewpb.QueryViewOfShard
 	// Renew extends timed Up retention while this call still owns its reference.
 	Renew   func()
 	Release func()
@@ -270,8 +271,10 @@ func (h *SNQueryViewHandler) AcquireUpViewAtSchema(ctx context.Context, shardID 
 
 // PlanningOptions controls one plan without changing the shard's handoff window.
 type PlanningOptions struct {
-	BypassHandoff bool // Use the newest eligible View.
-	PrimaryOnly   bool // Keep the selected primary without advancing the mirror rotation.
+	IteratorView    *viewpb.SearchIteratorView // nil for ordinary plans, empty on the first V2 page.
+	IteratorBarrier uint64
+	BypassHandoff   bool // Use the newest eligible View.
+	PrimaryOnly     bool // Keep the selected primary without advancing the mirror rotation.
 }
 
 // AcquireUpViewForPlanning applies handoff routing within the eligible schema and load generation.
@@ -311,6 +314,9 @@ func (h *SNQueryViewHandler) AcquireUpViewForPlanning(ctx context.Context, shard
 			}
 		}
 		if len(waits) == 1 {
+			if opts.IteratorView.GetVersion() != nil {
+				return nil, iteratorViewUnavailable()
+			}
 			return nil, viewerror.NewViewNotFound("latest up query view %s is not found", shardID.String())
 		}
 		// Wake on any replica's progress, without polling or waiter goroutines.

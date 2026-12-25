@@ -57,6 +57,7 @@ type snViewEntry struct {
 	handler.ApplyView
 	sm             *snQueryViewStateMachine
 	queryRefs      int
+	iteratorLeases map[string]*iteratorLease // Between pages, not active query references.
 	leaseExpireAt  time.Time
 	pendingDown    bool
 	downTimer      *time.Timer
@@ -510,6 +511,11 @@ func (s *snShardView) tryAcquireUpViewForSchema(ctx context.Context, schema *int
 		return nil, nil, viewerror.NewOnShutdownError("query view %s is shutting down", s.shardID.String())
 	}
 
+	// Continuations must not follow the latest generation or handoff rotation.
+	if opts.IteratorView.GetVersion() != nil {
+		lease, err := s.resumeIteratorLocked(schema, opts)
+		return lease, nil, err
+	}
 	var generation *snViewEntry
 	for version, entry := range s.views {
 		s.advancePendingDownLocked(version, entry)
@@ -555,6 +561,10 @@ func (s *snShardView) tryAcquireUpViewForSchema(ctx context.Context, schema *int
 	}
 	if selected != nil {
 		primaryVersion, primary, mirrorVersion, mirror := s.selectHandoffLocked(selectedVersion, selected, opts)
+		if opts.IteratorView != nil {
+			lease, err := s.openIteratorLocked(primaryVersion, primary, opts.IteratorBarrier)
+			return lease, nil, err
+		}
 		lease := s.newQueryViewLeaseLocked(primaryVersion, primary, true)
 		if mirror != nil {
 			shadow := s.newQueryViewLeaseLocked(mirrorVersion, mirror, true)

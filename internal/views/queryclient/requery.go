@@ -12,6 +12,7 @@ import (
 // ShardPlan holds the Phase 1 result for a shard, retained for use
 // in Requery stages that dispatch QueryOnView using the same view version and MVCC.
 type ShardPlan struct {
+	IteratorLeaseID  string // Confirmed by the SN that planned this page.
 	walReplica       *types.PChannelInfoAssigned
 	plannedRetrieve  *internalpb.RetrieveRequest // effective first-pass request for percentile
 	Selections       []*viewpb.QueryPlanWorkNode
