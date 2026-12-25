@@ -214,8 +214,10 @@ TEST_F(FileWriterTest, FinishRetriesOnlyInterruptedSyncs) {
         });
         if (final_error == 0) {
             EXPECT_EQ(writer->Finish(), 1);
+            EXPECT_EQ(writer->Finish(), 1);
         } else {
-            EXPECT_THROW(writer->Finish(), std::exception);
+            EXPECT_THROW(writer->Finish(), SegcoreError);
+            EXPECT_THROW(writer->Finish(), SegcoreError);
         }
         EXPECT_EQ(attempts, 3);
     }

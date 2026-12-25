@@ -787,15 +787,19 @@ SequentialFileWriter::FinishAsync() {
 
 folly::coro::Task<void>
 SequentialFileWriter::FinishInlineAsync() {
+    if (file_.finished_)
+        co_return;
     file_.CheckCancelled(co_await folly::coro::co_current_cancellation_token);
-    AssertInfo(file_.fd_ != -1 && !file_.finished_,
-               "Cannot finish a closed or failed file: {}",
-               file_.filename_);
+    AssertInfo(
+        file_.fd_ != -1, "Cannot finish a failed write: {}", file_.filename_);
     if (buffered_)
         co_await AppendBlockAsync(buffer_.get(), buffered_);
+    // Even allocating a finish coroutine can fail after the buffer is gone.
+    auto close_on_error = folly::makeGuard([&] { file_.Cleanup(); });
     buffer_.reset();
     co_await file_.BeginFinish(file_size_, true);
     co_await file_.CloseAsync();
+    close_on_error.dismiss();
 }
 
 folly::coro::Task<void>
@@ -814,10 +818,9 @@ detail::FileHandle::BeginFinish(size_t file_size, bool fully_written) {
                   filename_,
                   strerror(error));
     }
-    if (!fdatasync_on_finish_ || use_direct_io_) {
-        finished_ = true;
+    if (!fdatasync_on_finish_ || use_direct_io_)
         co_return;
-    }
+    auto close_on_error = folly::makeGuard([&] { Cleanup(); });
     auto& io = AsyncFileIO::GetInstance(async_backend_);
     int error = 0;
     if (io.UsingIoUring()) {
@@ -836,13 +839,12 @@ detail::FileHandle::BeginFinish(size_t file_size, bool fully_written) {
             error = errno;
     }
     if (error != 0) {
-        Cleanup();
         ThrowInfo(ErrorCode::FileWriteFailed,
                   "Failed to sync file data: {}, error: {}",
                   filename_,
                   strerror(error));
     }
-    finished_ = true;
+    close_on_error.dismiss();
 }
 
 void
@@ -852,6 +854,8 @@ PositionedFileWriter::Finish() {
 
 folly::coro::Task<void>
 detail::FileHandle::CloseAsync() {
+    // Rejected submissions leave the descriptor open. A completed close consumes it.
+    auto close_on_error = folly::makeGuard([&] { Cleanup(); });
     const int result =
         co_await AsyncFileIO::GetInstance(async_backend_).Close(fd_, order_);
     if (result < 0) {
@@ -860,6 +864,8 @@ detail::FileHandle::CloseAsync() {
                   filename_,
                   strerror(-result));
     }
+    close_on_error.dismiss();
+    finished_ = true;
 }
 
 folly::coro::Task<void>
