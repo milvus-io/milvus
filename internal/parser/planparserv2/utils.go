@@ -1011,7 +1011,9 @@ func convertHanToASCII(s string) string {
 			continue
 		}
 
-		if unicode.Is(unicode.Han, r) {
+		// \uXXXX holds four hex digits. Characters above that, such as 𠮷 (U+20BB7),
+		// are valid in a string as they are.
+		if unicode.Is(unicode.Han, r) && r <= 0xFFFF {
 			builder.WriteString(formatUnicode(uint32(r)))
 		} else {
 			builder.WriteRune(r)
