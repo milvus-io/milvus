@@ -153,6 +153,19 @@ class FileWriterAsyncTest : public testing::Test {
             EXPECT_EQ(error.get_error_code(), code);
         }
     }
+    static std::promise<void>
+    BlockFileWorker() {
+        auto& pool = LocalFileIOPool::GetInstance();
+        pool.Configure(1);
+        std::promise<void> started, release;
+        pool.GetExecutor()->add([&started, wait = release.get_future()] {
+            started.set_value();
+            wait.wait();
+        });
+        started.get_future().wait();
+        return release;
+    }
+
     std::filesystem::path dir_;
 };
 
@@ -215,14 +228,7 @@ TEST_F(FileWriterAsyncTest, EmptyPositionedFileIsNotSequential) {
 TEST_F(FileWriterAsyncTest, NativeAppendBypassesBusyLocalWorker) {
     if (!AsyncFileIO::GetInstance(AsyncFileIO::Backend::IoUring).UsingIoUring())
         GTEST_SKIP() << "io_uring unavailable";
-    auto& pool = LocalFileIOPool::GetInstance();
-    pool.Configure(1);
-    std::promise<void> started, release;
-    pool.GetExecutor()->add([&started, wait = release.get_future()] {
-        started.set_value();
-        wait.wait();
-    });
-    started.get_future().wait();
+    auto release = BlockFileWorker();
     auto done = std::async(std::launch::async, [&] {
         auto writer = blockingWait(SequentialFileWriter::OpenAsync(
             Path(),
@@ -360,30 +366,23 @@ TEST_F(FileWriterAsyncTest, AsyncIndexPreservesUnwrittenTail) {
         IndexFileTarget target(Path(), 4097, false, Mode::BUFFERED);
         blockingWait(target.PrepareAsync(proto::common::HIGH, backend, {}));
         blockingWait(target.WriteAtAsync(0, "a", 1));
-        blockingWait(target.FinishAsync(proto::common::HIGH, {}));
+        blockingWait(target.FinishAsync({}));
         EXPECT_EQ(Read(), "a" + std::string(4096, '\0'));
     }
 }
 
 TEST_F(FileWriterAsyncTest,
        QueuedIndexFinishUsesPinnedPoolAndChecksCancellation) {
-    auto& pool = LocalFileIOPool::GetInstance();
-    pool.Configure(1);
+    LocalFileIOPool::GetInstance().Configure(1);
     IndexFileTarget target(Path(), 4096, false, Mode::BUFFERED);
     blockingWait(target.PrepareAsync(
         proto::common::HIGH, AsyncFileIO::Backend::Pool, {}));
 
-    std::promise<void> started, release;
-    pool.GetExecutor()->add([&started, wait = release.get_future()] {
-        started.set_value();
-        wait.wait();
-    });
-    started.get_future().wait();
+    auto release = BlockFileWorker();
     folly::CancellationSource cancel;
     folly::ManualExecutor executor;
     auto task = folly::coro::co_withExecutor(
-                    &executor,
-                    target.FinishAsync(proto::common::HIGH, cancel.getToken()))
+                    &executor, target.FinishAsync(cancel.getToken()))
                     .start();
     executor.drain();
     EXPECT_FALSE(task.isReady());
@@ -1497,6 +1496,43 @@ TEST_F(FileWriterAsyncTest, ErrorsAndZeroWritesPreserveFileWriteCode) {
     }
 }
 
+TEST_F(FileWriterAsyncTest, QueueCancellationPreservesExistingFile) {
+    std::ofstream(Path()) << "preserve";
+    auto release = BlockFileWorker();
+    folly::CancellationSource cancel;
+    folly::ManualExecutor executor;
+    auto task = folly::coro::co_withExecutor(
+                    &executor,
+                    folly::coro::co_withCancellation(
+                        cancel.getToken(),
+                        PositionedFileWriter::OpenAsync(
+                            Path(),
+                            8,
+                            {io::Priority::HIGH, AsyncFileIO::Backend::Pool})))
+                    .start();
+    executor.drain();
+    EXPECT_FALSE(task.isReady());
+    cancel.requestCancellation();
+    release.set_value();
+    executor.waitFor(task);
+    ExpectCode([&] { (void)std::move(task).get(); }, ErrorCode::FollyCancel);
+    EXPECT_EQ(Read(), "preserve");
+}
+
+TEST_F(FileWriterAsyncTest, SyncCallsCanUseOnlyFileWorker) {
+    LocalFileIOPool::GetInstance().Configure(1);
+    const std::string bytes(FileWriterConfig::Get().buffer_size + 7, 'x');
+    blockingWait(RunLocalFileIOAsync(
+        [&] {
+            auto writer = SequentialFileWriter::Open(
+                Path(), {io::Priority::HIGH, AsyncFileIO::Backend::Pool});
+            writer->Write(bytes.data(), bytes.size());
+            EXPECT_EQ(writer->Finish(), bytes.size());
+        },
+        proto::common::HIGH));
+    EXPECT_EQ(Read(), bytes);
+}
+
 TEST_F(FileWriterAsyncTest, NestedWriteBatchStaysOnItsFileWorker) {
     LocalFileIOPool::GetInstance().Configure(1);
     const LoadOrder order{LoadSchedulingPriority::High, 41};
@@ -1526,13 +1562,7 @@ TEST_F(FileWriterAsyncTest, PoolWritesHonorExplicitLoadOrder) {
     ASSERT_GE(fd, 0);
     auto close_file = folly::makeGuard([&] { close(fd); });
     auto& pool = LocalFileIOPool::GetInstance();
-    pool.Configure(1);
-    std::promise<void> started, release;
-    pool.GetExecutor()->add([&started, wait = release.get_future()] {
-        started.set_value();
-        wait.wait();
-    });
-    started.get_future().wait();
+    auto release = BlockFileWorker();
 
     auto& backend = AsyncFileIO::GetInstance(AsyncFileIO::Backend::Pool);
     folly::ManualExecutor executor;
@@ -1782,8 +1812,7 @@ TEST_F(FileWriterAsyncTest, SharedIndexTargetFinishesAfterAsyncWrites) {
     target.Prepare(io::Priority::LOW);
     blockingWait(target.WriteAtAsync(4096, data.data() + 4096, 4096));
     blockingWait(target.WriteAtAsync(0, data.data(), 4096));
-    folly::coro::blockingWait(
-        target.FinishAsync(milvus::proto::common::LOW, {}));
+    folly::coro::blockingWait(target.FinishAsync({}));
     target.Commit();
     EXPECT_EQ(Read(), data);
     EXPECT_THROW(blockingWait(target.WriteAtAsync(0, data.data(), 1)),

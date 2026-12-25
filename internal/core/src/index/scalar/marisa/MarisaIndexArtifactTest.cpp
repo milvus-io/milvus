@@ -810,8 +810,7 @@ ExpectUnvisitedMarisaMappings() {
             file.offset, bytes.data(), bytes.size()));
     }
     for (const auto& file : files) {
-        folly::coro::blockingWait(
-            file->FinishAsync(milvus::proto::common::HIGH, {}));
+        folly::coro::blockingWait(file->FinishAsync({}));
     }
     const auto& ids =
         std::get<storage::FileEntryTarget>(plan.At(MARISA_STR_IDS).target);

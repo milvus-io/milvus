@@ -82,8 +82,7 @@ struct IndexFileTarget {
                  folly::CancellationToken token = {});
     // Closes the writer, retaining ownership for failure cleanup.
     folly::coro::Task<void>
-    FinishAsync(proto::common::LoadPriority priority,
-                folly::CancellationToken token);
+    FinishAsync(folly::CancellationToken token);
     // Called after index finalization; preserves only retained targets.
     void
     Commit();

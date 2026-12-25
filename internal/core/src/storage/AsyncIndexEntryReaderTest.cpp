@@ -435,8 +435,7 @@ TEST_F(AsyncIndexEntryReaderTest, FileTargetCleanupPreservesOwnership) {
         for (bool commit : {false, true}) {
             auto target = std::make_shared<IndexFileTarget>(path, 0, retain);
             target->Prepare(io::Priority::MIDDLE);
-            folly::coro::blockingWait(
-                target->FinishAsync(milvus::proto::common::LOW, {}));
+            folly::coro::blockingWait(target->FinishAsync({}));
             if (commit) {
                 target->Commit();
             }

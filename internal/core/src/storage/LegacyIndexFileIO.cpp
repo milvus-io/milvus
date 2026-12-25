@@ -823,7 +823,7 @@ ReadLegacyIndexFilesAsync(std::span<const LegacyIndexFile> files,
             files, chunk_manager, fs, target, priority, token);
         if (disk) {
             const auto start = std::chrono::steady_clock::now();
-            co_await disk->staging->FinishAsync(priority, token);
+            co_await disk->staging->FinishAsync(token);
             monitor::internal_storage_write_disk_duration.Observe(
                 std::chrono::duration_cast<std::chrono::milliseconds>(
                     std::chrono::steady_clock::now() - start)

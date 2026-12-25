@@ -1572,8 +1572,7 @@ ExpectUntouchedMmapFiles(const char* backend_name) {
         }
     }
     for (const auto& file : files) {
-        folly::coro::blockingWait(
-            file->FinishAsync(milvus::proto::common::HIGH, {}));
+        folly::coro::blockingWait(file->FinishAsync({}));
     }
     const auto& offsets = std::get<storage::FileEntryTarget>(
         plan.At(sort_format::kIdxToOffsets).target);

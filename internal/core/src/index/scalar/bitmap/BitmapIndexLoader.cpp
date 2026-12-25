@@ -607,14 +607,23 @@ DecodeFrozenPostings(const uint8_t* data,
     std::exception_ptr failure;
     try {
         auto open_file = [&]() -> folly::coro::Task<void> {
+            storage::ThrowIfCancelled(token, "Bitmap::OpenFrozen");
             file.emplace(
                 CreateTemporaryFile(opts.mmap_dir_path, "bitmap_frozen"));
             file->Close();
-            writer = co_await storage::SequentialFileWriter::OpenAsync(
-                file->Path(),
-                {.priority = storage::io::GetPriorityFromLoadPriority(priority),
-                 .backend = backend,
-                 .order = order});
+            const storage::FileWriterOptions options{
+                .priority = storage::io::GetPriorityFromLoadPriority(priority),
+                .backend = backend,
+                .order = order};
+            if (use_async) {
+                writer = co_await folly::coro::co_withCancellation(
+                    token,
+                    storage::SequentialFileWriter::OpenAsync(file->Path(),
+                                                             options));
+            } else {
+                writer =
+                    storage::SequentialFileWriter::Open(file->Path(), options);
+            }
         };
         co_await run_write(open_file());
         std::map<T, std::pair<size_t, size_t>> locations;

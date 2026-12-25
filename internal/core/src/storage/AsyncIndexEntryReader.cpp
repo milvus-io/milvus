@@ -510,9 +510,6 @@ TryReadContiguous(InputStream& input,
         }
     }
     if (largest_file) {
-        const auto priority = order.priority == LoadSchedulingPriority::Low
-                                  ? proto::common::LoadPriority::LOW
-                                  : proto::common::LoadPriority::HIGH;
         for (const auto& piece : pieces) {
             if (const auto* file =
                     std::get_if<FileEntryTarget>(&piece.plan->target)) {
@@ -522,7 +519,7 @@ TryReadContiguous(InputStream& input,
                     buffer.data() + piece.destination,
                     piece.source->plaintext_size,
                     token);
-                co_await file->staging->FinishAsync(priority, token);
+                co_await file->staging->FinishAsync(token);
             }
         }
     }
@@ -735,7 +732,7 @@ AsyncIndexEntryReader::ReadEntriesAsyncImpl(
         std::rethrow_exception(error);
     }
     for (const auto& target : cleanup_targets) {
-        co_await target->FinishAsync(priority, operation_cancellation_token);
+        co_await target->FinishAsync(operation_cancellation_token);
     }
     co_return;
 }
