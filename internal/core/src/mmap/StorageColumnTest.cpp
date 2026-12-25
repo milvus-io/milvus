@@ -79,7 +79,9 @@ class TestColumnAccessor final : public api::ColumnAccessor {
 
     folly::SemiFuture<arrow::Result<api::TakeBatch>>
     take_async(std::vector<int64_t> offsets,
+               size_t parallelism_hint,
                folly::CancellationToken) const override {
+        EXPECT_EQ(parallelism_hint, 1);
         ++takes;
         taken = std::move(offsets);
         if (cancel_future) {

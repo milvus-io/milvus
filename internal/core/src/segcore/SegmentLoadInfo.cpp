@@ -822,8 +822,7 @@ SegmentLoadInfo::ComputeColumnLoaderDiff(
             }
             const bool restore_raw = !prefer_field_data && !skip_raw &&
                                      IndexSkipsRawFieldData(id, old_fields);
-            const bool replace = had_resident_column ||
-                                 restore_raw ||
+            const bool replace = had_resident_column || restore_raw ||
                                  (retained && replaced.contains(name));
             const bool policy_changed =
                 retained && old_fields != fields &&
