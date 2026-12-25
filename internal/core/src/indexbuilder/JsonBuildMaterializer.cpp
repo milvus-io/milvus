@@ -51,12 +51,17 @@ namespace {
 
 constexpr size_t kChunkRows = 64 * 1024;
 
+using ProjectionValidityVersion =
+    index::JsonProjectedIndexArtifact::ValidityVersion;
+
 struct ProjectionParams {
     std::string json_path;
     std::vector<std::string> path_tokens;
     JsonCastType cast_type;
     JsonCastFunction cast_function;
     bool emit_legacy_non_exist_sidecar{true};
+    ProjectionValidityVersion validity_version{
+        ProjectionValidityVersion::Unverified};
 };
 
 enum class RowPresence {
@@ -334,7 +339,8 @@ class ProjectedBase : public BuildInputMaterializer {
                 params_.cast_type,
                 row_count_,
                 std::move(non_exist_offsets_),
-                params_.emit_legacy_non_exist_sidecar);
+                params_.emit_legacy_non_exist_sidecar,
+                params_.validity_version);
         } catch (...) {
             builder.reset();
             throw;
@@ -766,6 +772,9 @@ MakeJsonBuildMaterializer(DataType value_type,
     auto inner_params =
         MakeInnerParams(family, projection.cast_type, value_type, params);
     if (projection.cast_type.data_type() == JsonCastType::DataType::ARRAY) {
+        if (family == index::families::kInverted) {
+            projection.validity_version = ProjectionValidityVersion::V1;
+        }
         return std::make_unique<ArrayProjectedMaterializer>(
             CreateBuilder<ArrayView>(family, inner_params, value_type),
             std::move(projection),
@@ -776,6 +785,7 @@ MakeJsonBuildMaterializer(DataType value_type,
                 family == index::families::kSort);
     }
     if (family == index::families::kNgram) {
+        projection.validity_version = ProjectionValidityVersion::V1;
         return std::make_unique<NgramProjectedMaterializer>(
             CreateBuilder<index::JsonProjectedString>(
                 family, inner_params, value_type),

@@ -46,11 +46,13 @@ JsonProjectedIndexArtifact::JsonProjectedIndexArtifact(
     JsonCastType cast_type,
     int64_t row_count,
     std::vector<size_t> non_exist_offsets,
-    bool emit_legacy_non_exist_sidecar)
+    bool emit_legacy_non_exist_sidecar,
+    ValidityVersion validity_version)
     : inner_(std::move(inner)),
       spec_(std::move(json_path), cast_type, row_count),
       non_exist_offsets_(std::move(non_exist_offsets)),
-      emit_legacy_non_exist_sidecar_(emit_legacy_non_exist_sidecar) {
+      emit_legacy_non_exist_sidecar_(emit_legacy_non_exist_sidecar),
+      validity_version_(validity_version) {
     AssertInfo(inner_ != nullptr,
                "typed JSON projection artifact requires an inner artifact");
     spec_.ValidateNonExistOffsets(non_exist_offsets_);
@@ -77,6 +79,10 @@ JsonProjectedIndexArtifact::SerializeImpl(Output& sink) const {
     inner_->Serialize(sink);
 
     if constexpr (std::is_same_v<Output, storage::IndexEntryWriter>) {
+        // Certify the null-offset semantics even when no rows were invalid.
+        if (validity_version_ == ValidityVersion::V1) {
+            sink.PutMeta("json_projection_validity_version", nlohmann::json(1));
+        }
         const auto has_non_exist = !non_exist_offsets_.empty();
         sink.PutMeta(std::string(kHasNonExistMeta),
                      nlohmann::json(has_non_exist));

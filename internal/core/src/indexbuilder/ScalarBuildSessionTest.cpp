@@ -680,8 +680,10 @@ TEST_F(ScalarBuildSessionTest, TypedJsonIndexOnFieldRoot) {
         data->add_json_data(documents);
         info.add_insert_files(WriteBinlog(prepared.file_manager_context, data));
         prepared = AdaptBuildIndexInfo(info, BuildPurpose::ScalarIndex);
-        auto reader = BuildAndLoad(std::move(prepared));
+        nlohmann::json metadata;
+        auto reader = BuildAndLoad(std::move(prepared), &metadata);
         ASSERT_NE(reader, nullptr);
+        EXPECT_FALSE(metadata.contains("json_projection_validity_version"));
         EXPECT_EQ(reader->Count(), rows);
         const auto* json =
             dynamic_cast<const index::IJsonIndexReader*>(reader.get());
@@ -716,6 +718,36 @@ TEST_F(ScalarBuildSessionTest, TypedJsonIndexOnFieldRoot) {
     }
 }
 
+// An all-array segment must identify the writer even without null offsets.
+TEST_F(ScalarBuildSessionTest, JsonInvertedArrayValidityVersion) {
+    std::vector<Json> documents;
+    for (const std::string raw : {R"({"a":[true,2,"x"]})", R"({"a":[]})"}) {
+        documents.emplace_back(simdjson::padded_string(raw));
+    }
+    for (const auto* cast : {"ARRAY_BOOL", "ARRAY_DOUBLE", "ARRAY_VARCHAR"}) {
+        SCOPED_TRACE(cast);
+        auto info = Info(DataType::JSON, index::INVERTED_INDEX_TYPE);
+        info.set_num_rows(documents.size());
+        auto* param = info.add_index_params();
+        param->set_key(JSON_CAST_TYPE);
+        param->set_value(cast);
+        param = info.add_index_params();
+        param->set_key(JSON_PATH);
+        param->set_value("/a");
+        auto prepared = AdaptBuildIndexInfo(info, BuildPurpose::ScalarIndex);
+        auto data = std::make_shared<FieldData<Json>>(DataType::JSON, false);
+        data->add_json_data(documents);
+        info.add_insert_files(WriteBinlog(prepared.file_manager_context, data));
+        nlohmann::json metadata;
+        auto reader = BuildAndLoad(
+            AdaptBuildIndexInfo(info, BuildPurpose::ScalarIndex), &metadata);
+        ASSERT_NE(reader, nullptr);
+        const auto& version = metadata.at("json_projection_validity_version");
+        EXPECT_TRUE(version.is_number_integer());
+        EXPECT_EQ(version, 1);
+    }
+}
+
 // Non-nullable JSON still needs row validity when HYBRID selects BITMAP.
 TEST_F(ScalarBuildSessionTest, JsonArrayBitmapPreservesProjectionValidity) {
     std::vector<Json> documents;
@@ -745,6 +777,7 @@ TEST_F(ScalarBuildSessionTest, JsonArrayBitmapPreservesProjectionValidity) {
     auto reader = BuildAndLoad(
         AdaptBuildIndexInfo(info, BuildPurpose::ScalarIndex), &metadata);
     ASSERT_NE(reader, nullptr);
+    EXPECT_FALSE(metadata.contains("json_projection_validity_version"));
     ASSERT_EQ(metadata.at(index::INDEX_TYPE).get<uint8_t>(),
               static_cast<uint8_t>(index::ScalarIndexType::BITMAP));
     const auto* json =
@@ -799,8 +832,12 @@ TEST_F(ScalarBuildSessionTest, NgramJsonIndexOnFieldRoot) {
     data->add_json_data(documents);
     info.add_insert_files(WriteBinlog(prepared.file_manager_context, data));
     prepared = AdaptBuildIndexInfo(info, BuildPurpose::ScalarIndex);
-    auto reader = BuildAndLoad(std::move(prepared));
+    nlohmann::json metadata;
+    auto reader = BuildAndLoad(std::move(prepared), &metadata);
     ASSERT_NE(reader, nullptr);
+    const auto& version = metadata.at("json_projection_validity_version");
+    EXPECT_TRUE(version.is_number_integer());
+    EXPECT_EQ(version, 1);
     EXPECT_EQ(reader->Count(), rows);
     const auto* json =
         dynamic_cast<const index::IJsonIndexReader*>(reader.get());
