@@ -135,7 +135,7 @@ struct GeneratedData {
                 auto src_data =
                     target_field_data.vectors().vector_array().data();
                 std::copy(src_data.begin(), src_data.end(), ret_data);
-                return std::move(ret);
+                return ret;
             } else {
                 if (field_meta.is_vector() &&
                     field_meta.get_data_type() !=
@@ -204,7 +204,7 @@ struct GeneratedData {
                         ThrowInfo(Unsupported, "unsupported");
                     }
 
-                    return std::move(ret);
+                    return ret;
                 }
                 if constexpr (std::is_same_v<T,
                                              knowhere::sparse::SparseRow<
@@ -315,7 +315,7 @@ struct GeneratedData {
                 }
             }
         }
-        return std::move(ret);
+        return ret;
     }
 
     FixedVector<bool>

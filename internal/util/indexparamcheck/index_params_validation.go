@@ -68,6 +68,23 @@ func ValidateIndexParams(index *model.Index, isVectorField bool) error {
 	if err := ValidateVisibleIndexParams(isVectorField, userIndexParams); err != nil {
 		return err
 	}
+	if err := ValidateUniqueIndexParams(indexType, indexParams); err != nil {
+		return err
+	}
+	if _, ok := userIndexParams[common.IndexUniqueKey]; ok {
+		if err := ValidateUniqueIndexParams(indexType, userIndexParams); err != nil {
+			return err
+		}
+	}
+	if rawParams, ok := userIndexParams[common.ParamsKey]; ok {
+		if expanded, err := funcutil.JSONToMap(rawParams); err == nil {
+			if _, hasUnique := expanded[common.IndexUniqueKey]; hasUnique {
+				if err := ValidateUniqueIndexParams(indexType, expanded); err != nil {
+					return err
+				}
+			}
+		}
+	}
 	return nil
 }
 
@@ -450,6 +467,9 @@ func ValidateFieldIndexParams(field *schemapb.FieldSchema, indexParamsMap map[st
 		return err
 	}
 	indexType := indexParamsMap[common.IndexTypeKey]
+	if err := ValidateUniqueIndexParams(indexType, indexParamsMap); err != nil {
+		return err
+	}
 	checker, err := GetIndexCheckerMgrInstance().GetChecker(indexType)
 	if err != nil {
 		return merr.WrapErrParameterInvalidMsg("invalid index type: %s", indexType)

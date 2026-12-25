@@ -151,6 +151,19 @@ func (s *Store) DownloadFile(ctx context.Context, key, path string) error {
 	return syncDir(dir)
 }
 
+// ReadObject returns the bytes of the object at key. A missing object
+// returns an error marked pkindex.ErrCorrupted; any other failure of the chunk
+// manager or the object storage returns one marked pkindex.ErrUnavailable.
+// It is for small objects such as a manifest body; use DownloadFile for a
+// table.
+func (s *Store) ReadObject(ctx context.Context, key string) ([]byte, error) {
+	data, err := s.cm.Read(ctx, key)
+	if err != nil {
+		return nil, markRead(err, "read object %s", key)
+	}
+	return data, nil
+}
+
 // contextReader checks between reads even when the underlying reader ignores
 // ctx (notably local files). It exposes only Read, so io.Copy cannot bypass the
 // check through an underlying WriterTo. A file-system call already in progress

@@ -753,6 +753,10 @@ class TestMilvusClientDropFieldFeature(TestMilvusClientV2Base):
         for hit in search_res[0]:
             assert hit["entity"].get("extra") != "old_value"
 
+        changed = {"id": 2, "vec": [2.0, 7.0, 0.0, 0.0], "age": 42, "extra": 42}
+        client.upsert(collection_name, [changed])
+        client.flush(collection_name)
+
         # Step 7: Reload and repeat the key old/new row checks.
         client.release_collection(collection_name)
         client.load_collection(collection_name)
@@ -773,6 +777,15 @@ class TestMilvusClientDropFieldFeature(TestMilvusClientV2Base):
         )
         assert len(new_extra_after_reload) == 5
         assert {row["id"] for row in new_extra_after_reload} == {100, 101, 102, 103, 104}
+        expected = {r["id"]: dict(r, extra=None) for r in old_rows}
+        expected.update({r["id"]: r for r in new_rows + [changed]})
+        actual = client.get(collection_name, ids=list(expected), output_fields=["id", "vec", "age", "extra"])
+        assert len(actual) == len(expected)
+        assert {row["id"] for row in actual} == expected.keys()
+        for row in actual:
+            truth = expected[row["id"]]
+            assert list(row["vec"]) == truth["vec"]
+            assert (row["age"], row["extra"]) == (truth["age"], truth["extra"])
         self.drop_collection(client, collection_name)
 
     @pytest.mark.tags(CaseLabel.L1)

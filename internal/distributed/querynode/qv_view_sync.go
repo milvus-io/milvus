@@ -22,9 +22,9 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/syncutil"
 )
 
-func registerQueryViewSyncHandler(grpcServer *grpc.Server, queryViewHandler *qnview.QNQueryViewHandler) {
+func registerQueryViewSyncHandler(grpcServer *grpc.Server, queryViewHandler *qnview.QNQueryViewHandler, options ...handler.SyncServerOption) {
 	viewpb.RegisterViewSyncServiceServer(grpcServer, &queryNodeViewSyncServer{
-		ViewSyncServer: handler.NewViewSyncServer(queryViewHandler),
+		ViewSyncServer: handler.NewViewSyncServer(queryViewHandler, options...),
 		closing:        queryViewHandler.Closing(),
 	})
 }
@@ -52,7 +52,9 @@ type lazyQNSegmentManager struct {
 func (m *lazyQNSegmentManager) Acquire(req qnview.AcquireSegments) {
 	manager := m.get()
 	if manager == nil {
-		m.submitCallback(req.OnUnrecoverable)
+		if req.OnUnrecoverable != nil {
+			m.submitCallback(func() { req.OnUnrecoverable() })
+		}
 		return
 	}
 	manager.Acquire(req)

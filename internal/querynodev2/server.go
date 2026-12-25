@@ -71,6 +71,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/config"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
+	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/util/hardware"
 	"github.com/milvus-io/milvus/pkg/v3/util/lifetime"
@@ -173,6 +174,16 @@ func (node *QueryNode) NewQueryViewSegmentManager(ctx context.Context, meta qnvi
 // SetQueryViewServices binds the RPC handler and its scheduler to the same shutdown lifecycle.
 func (node *QueryNode) SetQueryViewServices(handler *qnview.QNQueryViewHandler, scheduler *sqscheduler.SQScheduler) {
 	node.queryViewServices.Store(&queryViewServices{handler: handler, scheduler: scheduler})
+}
+
+// QueryViewResourceWatermarks only reads an initialized loader and participates
+// in the node lifetime so shutdown cannot destroy it while sampling.
+func (node *QueryNode) QueryViewResourceWatermarks() *viewpb.NodeResourceWatermarks {
+	if err := node.lifetime.Add(merr.IsHealthy); err != nil {
+		return nil
+	}
+	defer node.lifetime.Done()
+	return node.loader.GetResourceWatermarks()
 }
 
 func (node *QueryNode) initSession() error {

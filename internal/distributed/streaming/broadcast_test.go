@@ -23,6 +23,7 @@ import (
 
 	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/types/known/anypb"
 
 	"github.com/milvus-io/milvus/internal/streamingcoord/client"
 	clientbroadcast "github.com/milvus-io/milvus/internal/streamingcoord/client/broadcast"
@@ -59,7 +60,7 @@ func TestBroadcastAckSingleAttemptUsesCallerContext(t *testing.T) {
 				b.lifetime.SetState(typeutil.LifetimeStateStopped)
 			}
 			patch := mockey.Mock((*clientbroadcast.GRPCBroadcastServiceImpl).Ack).To(
-				func(_ *clientbroadcast.GRPCBroadcastServiceImpl, callCtx context.Context, _ message.ImmutableMessage) error {
+				func(_ *clientbroadcast.GRPCBroadcastServiceImpl, callCtx context.Context, _ message.ImmutableMessage, _ *anypb.Any) error {
 					require.Same(t, ctx, callCtx, "client must not add or shorten the caller's deadline")
 					switch mode {
 					case "success", "caller-deadline":
@@ -72,7 +73,7 @@ func TestBroadcastAckSingleAttemptUsesCallerContext(t *testing.T) {
 					}
 				}).Build()
 			defer patch.UnPatch()
-			err := b.Ack(ctx, nil)
+			err := b.Ack(ctx, nil, nil)
 			switch mode {
 			case "success", "caller-deadline":
 				require.NoError(t, err)
@@ -110,6 +111,6 @@ func TestBroadcastObserveLifetime(t *testing.T) {
 	b.lifetime.Wait()
 	require.ErrorIs(t, b.Observe(t.Context(), nil), ErrWALAccesserClosed)
 	require.Equal(t, 1, observe.Times())
-	require.NoError(t, (&noopBroadcast{}).Ack(t.Context(), nil))
+	require.NoError(t, (&noopBroadcast{}).Ack(t.Context(), nil, nil))
 	require.NoError(t, (&noopBroadcast{}).Observe(t.Context(), nil))
 }
