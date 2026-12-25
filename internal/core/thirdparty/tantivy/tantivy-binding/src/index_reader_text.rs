@@ -309,13 +309,17 @@ mod tests {
     // the word and each part: 上海市 has "shang" twice at one position. A
     // decompounder does the same to a word that repeats a part.
     #[test]
-    fn test_phrase_match_with_a_token_twice_at_one_position() {
+    fn test_phrase_match_with_overlapping_tokens() {
         let pinyin = r#"{"tokenizer": "jieba", "filter": ["pinyin"]}"#;
         let decompounder = r#"{"tokenizer": "standard",
             "filter": [{"type": "decompounder", "word_list": ["bank"]}]}"#;
         for (params, texts, phrase, expected) in [
             (pinyin, ["我在上海市工作", "伤害是"], "上海市", vec![0]),
             (pinyin, ["向量数据库", "数据"], "数据库", vec![0]),
+            // jieba emits 自弃 before 自暴自弃, so "zi" is at the positions 2, 0, 2.
+            (pinyin, ["自暴自弃", "自弃"], "自暴自弃", vec![0]),
+            // The phrase needs "san" at three positions, 三十三万 has only two.
+            (pinyin, ["三十三三万", "三十三万"], "三十三三万", vec![0]),
             (
                 decompounder,
                 ["a bankbank", "bankbank a"],
