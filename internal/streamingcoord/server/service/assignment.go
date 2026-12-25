@@ -78,7 +78,7 @@ func (s *assignmentServiceImpl) UpdateReplicateConfiguration(ctx context.Context
 	)
 
 	// Force promote path - promotes secondary cluster to standalone primary
-	// Check this BEFORE normal validation since force promote requires empty config
+	// Force promotion validates the caller-supplied configuration separately.
 	if req.GetForcePromote() {
 		return s.handleForcePromote(ctx, config)
 	}
@@ -215,6 +215,10 @@ func (s *assignmentServiceImpl) validateReplicateConfiguration(ctx context.Conte
 // 1. Must contain ONLY the current cluster
 // 2. Must have NO topology (no replication relationships)
 func validateForcePromoteConfiguration(config *commonpb.ReplicateConfiguration, currentClusterID string) error {
+	if config == nil {
+		return status.NewInvalidArgument("force promote requires a replicate configuration")
+	}
+
 	// Use config helper to validate the configuration structure
 	helper, err := replicateutil.NewConfigHelper(currentClusterID, config)
 	if err != nil {
