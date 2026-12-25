@@ -2558,11 +2558,6 @@ func (node *Proxy) Upsert(ctx context.Context, request *milvuspb.UpsertRequest) 
 	if err := it.WaitToFinish(); err != nil {
 		mlog.Warn(context.TODO(), "Failed to execute insert task in task scheduler",
 			mlog.Err(err))
-		// Not every error case changes the status internally
-		// change status there to handle it
-		if it.Result().GetStatus().GetErrorCode() == commonpb.ErrorCode_Success {
-			it.Result().Status = merr.Status(err)
-		}
 
 		numRows := request.NumRows
 		errIndex := make([]uint32, numRows)
