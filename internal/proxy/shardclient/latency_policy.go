@@ -380,6 +380,11 @@ func (lb *LBPolicyImpl) executeWeightedWithRetry(ctx context.Context, workload C
 			}
 		}
 		if err != nil {
+			// An input error from the coordinator is final, see the same
+			// check in ExecuteWithRetry.
+			if merr.GetErrorType(err) == merr.InputError {
+				return false, err
+			}
 			// Preserve the existing scoped retry contract when a group's last
 			// leader disappears after an execution error.
 			scopedFreshRefusal := workload.ResourceGroup != "" && errors.Is(err, merr.ErrCollectionNotFullyLoaded) && !merr.IsRetryableErr(lastErr)

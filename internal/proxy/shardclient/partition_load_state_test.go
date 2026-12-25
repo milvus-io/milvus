@@ -28,6 +28,7 @@ import (
 	"github.com/milvus-io/milvus/internal/mocks"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/retry"
 )
 
 func TestMarkPartitionNotLoaded(t *testing.T) {
@@ -42,6 +43,16 @@ func TestMarkPartitionNotLoaded(t *testing.T) {
 		})).Return(&querypb.ShowPartitionsResponse{Status: status}, err).Once()
 		return mixc
 	}
+
+	t.Run("coord is asked once", func(t *testing.T) {
+		// the coordinator client reads the attempt limit from the context
+		mixc := mocks.NewMockMixCoordClient(t)
+		mixc.EXPECT().ShowLoadPartitions(mock.MatchedBy(func(ctx context.Context) bool {
+			attempts, ok := retry.MaxAttemptsFromContext(ctx)
+			return ok && attempts == 1
+		}), mock.Anything).Return(&querypb.ShowPartitionsResponse{Status: merr.Status(merr.ErrServiceNotReady)}, nil).Once()
+		assert.Equal(t, delegatorErr, MarkPartitionNotLoaded(ctx, mixc, collID, []int64{partID}, delegatorErr))
+	})
 
 	t.Run("coord says the partition was never loaded", func(t *testing.T) {
 		mixc := coordWith(merr.Status(merr.WrapErrAsInputError(merr.WrapErrPartitionNotLoaded(partID))), nil)
