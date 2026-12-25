@@ -63,13 +63,31 @@ func TestCancelRequestsNotFound(t *testing.T) {
 	requireCompleteRunningRequestNodes(t, list.NodeResults)
 }
 
-func runningCollectionCreateRejected(err error) bool {
+func runningCollectionCreateRejected(app *base.MilvusClient, name string, err error) bool {
 	if err == nil {
 		return false
 	}
 	var coded interface{ Code() int32 }
-	return status.Code(err) == codes.PermissionDenied ||
-		(errors.As(err, &coded) && (coded.Code() == 102 || coded.Code() == 1401))
+	if status.Code(err) == codes.PermissionDenied {
+		return true
+	}
+	if !errors.As(err, &coded) {
+		return false
+	}
+	if coded.Code() == 102 {
+		// A coordinator retry can hit the quota before checking the original name.
+		check, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		exists, lookupErr := app.HasCollection(check, client.NewHasCollectionOption(name), client.WithRetryDisabled())
+		return lookupErr == nil && !exists
+	}
+	return coded.Code() == 1401 || runningLimiterRejection(err)
+}
+
+func runningLimiterRejection(err error) bool {
+	var rpc *client.RPCError
+	return errors.As(err, &rpc) && rpc.Code() == 8 && rpc.LegacyCode() == commonpb.ErrorCode_RateLimit &&
+		rpc.Retriable() && !rpc.IsInputError()
 }
 
 // Use the shared schema generators without registering the helper's unconditional Drop.
@@ -97,7 +115,7 @@ func createRunningRequestCollection(t *testing.T, ctx context.Context, mc *base.
 		dropRunningRequestCollection(t, cleanup, mc, schema.CollectionName, marker, created)
 	})
 	err := mc.CreateCollection(ctx, client.NewCreateCollectionOption(schema.CollectionName, schema), client.WithRetryDisabled())
-	rejected = runningCollectionCreateRejected(err)
+	rejected = runningCollectionCreateRejected(mc, schema.CollectionName, err)
 	require.NoError(t, err)
 	created = true
 	return &hp.CollPrepare, schema
@@ -106,13 +124,13 @@ func createRunningRequestCollection(t *testing.T, ctx context.Context, mc *base.
 func transientRunningCleanup(err error) bool {
 	var coded interface{ Code() int32 }
 	if errors.As(err, &coded) {
-		if coded.Code() == client.ErrServiceNotReady.Code() || coded.Code() == 8 {
+		if coded.Code() == 8 {
+			return runningLimiterRejection(err)
+		}
+		if coded.Code() == client.ErrServiceNotReady.Code() {
 			rpc, ok := coded.(*client.RPCError)
 			if !ok || !rpc.Retriable() || rpc.IsInputError() {
 				return false
-			}
-			if rpc.Code() == 8 {
-				return rpc.LegacyCode() == commonpb.ErrorCode_RateLimit
 			}
 			return rpc.LegacyCode() == commonpb.ErrorCode_NotReadyServe
 		}
@@ -229,9 +247,28 @@ func runningRequestSquaredL2(probe, stored entity.FloatVector) float64 {
 	return distance
 }
 
+// Allow near ties across float32 accumulation orders independently of wire score tolerance.
+func runningL2RankSlack(cutoff float64) float64 {
+	value := float32(cutoff)
+	return 64 * float64(math.Nextafter32(value, float32(math.Inf(1)))-value)
+}
+
+// Check rank using reconstructed distances even when two responses repeat the same ID swap.
+func checkRunningL2Rank(t *testing.T, largest, current float64) float64 {
+	t.Helper()
+	if largest > current+runningL2RankSlack(current) {
+		t.Fatalf("L2 rank inversion: %g before %g", largest, current)
+	}
+	return math.Max(largest, current)
+}
+
 // A correct distance for each returned ID does not rule out a missing nearer row.
-func checkRunningFlatCoverage(probe entity.FloatVector, inserted []entity.FloatVector, seen map[int64]bool, cutoff float64, oddOnly bool) error {
-	threshold := cutoff - 1e-5*math.Max(1, cutoff)
+func checkRunningFlatCoverage(probe entity.FloatVector, inserted []entity.FloatVector, seen map[int64]bool, oddOnly bool) error {
+	var cutoff float64
+	for id := range seen {
+		cutoff = math.Max(cutoff, runningRequestSquaredL2(probe, inserted[id]))
+	}
+	threshold := cutoff - runningL2RankSlack(cutoff)
 	first, step := 0, 1
 	if oddOnly {
 		first, step = 1, 2
@@ -252,6 +289,56 @@ func checkRunningFlatCoverage(probe entity.FloatVector, inserted []entity.FloatV
 		}
 	}
 	return nil
+}
+
+func requireRunningFlatCoverage(t *testing.T, vectors []entity.Vector, inserted []entity.FloatVector, returned []map[int64]bool, oddOnly bool) {
+	t.Helper()
+	// Bound CPU use and report failures on the test goroutine.
+	const workers = 4
+	var wg sync.WaitGroup
+	var failures [workers]error
+	for worker := range workers {
+		wg.Go(func() {
+			for query := worker; query < len(returned); query += workers {
+				probe := vectors[query].(entity.FloatVector)
+				if err := checkRunningFlatCoverage(probe, inserted, returned[query], oddOnly); err != nil {
+					failures[worker] = fmt.Errorf("FLAT query %d: %w", query, err)
+					return
+				}
+			}
+		})
+	}
+	wg.Wait()
+	for _, err := range failures {
+		require.NoError(t, err)
+	}
+}
+
+func requireRunningL2Page(t *testing.T, hits client.ResultSet, limit int, probe entity.FloatVector, inserted []entity.FloatVector) map[int64]bool {
+	t.Helper()
+	require.NoError(t, hits.Err)
+	require.Equal(t, limit, hits.ResultCount)
+	require.NotNil(t, hits.IDs)
+	require.Equal(t, limit, hits.IDs.Len())
+	require.Len(t, hits.Scores, limit)
+	seen := make(map[int64]bool, limit)
+	var largest float64
+	for rank, score := range hits.Scores {
+		id, err := hits.IDs.GetAsInt64(rank)
+		require.NoError(t, err)
+		require.GreaterOrEqual(t, id, int64(0))
+		require.Less(t, id, int64(len(inserted)))
+		require.NotContains(t, seen, id, "duplicate Search primary key at rank %d", rank)
+		seen[id] = true
+		require.True(t, score >= 0 && !math.IsInf(float64(score), 0), "invalid L2 score at rank %d: %v", rank, score)
+		want := runningRequestSquaredL2(probe, inserted[id])
+		largest = checkRunningL2Rank(t, largest, want)
+		require.InDelta(t, want, score, 1e-5*math.Max(1, want), "Search ID %d", id)
+		if rank > 0 {
+			require.GreaterOrEqual(t, score, hits.Scores[rank-1], "L2 scores out of order at rank %d", rank)
+		}
+	}
+	return seen
 }
 
 // TestListAndCancelRunningSearch runs a wide search in the background, finds
@@ -289,27 +376,8 @@ func TestListAndCancelRunningSearch(t *testing.T) {
 		t.Helper()
 		require.Len(t, results, 1)
 		hits := results[0]
-		require.NoError(t, hits.Err)
-		require.Equal(t, limit, hits.ResultCount)
-		require.NotNil(t, hits.IDs)
-		require.Equal(t, limit, hits.IDs.Len())
-		require.Len(t, hits.Scores, limit)
-		seen := make(map[int64]bool, limit)
-		for rank, score := range hits.Scores {
-			id, err := hits.IDs.GetAsInt64(rank)
-			require.NoError(t, err)
-			require.GreaterOrEqual(t, id, int64(0))
-			require.Less(t, id, int64(rowCount))
-			require.NotContains(t, seen, id, "duplicate Search primary key at rank %d", rank)
-			seen[id] = true
-			require.True(t, score >= 0 && !math.IsInf(float64(score), 0), "invalid L2 score at rank %d: %v", rank, score)
-			want := runningRequestSquaredL2(vectors[0].(entity.FloatVector), inserted[id])
-			require.InDelta(t, want, score, 1e-5*math.Max(1, want), "control Search ID %d", id)
-			if rank > 0 {
-				require.GreaterOrEqual(t, score, hits.Scores[rank-1], "L2 scores out of order at rank %d", rank)
-			}
-		}
-		require.NoError(t, checkRunningFlatCoverage(vectors[0].(entity.FloatVector), inserted, seen, float64(hits.Scores[limit-1]), false))
+		seen := requireRunningL2Page(t, hits, limit, vectors[0].(entity.FloatVector), inserted)
+		require.NoError(t, checkRunningFlatCoverage(vectors[0].(entity.FloatVector), inserted, seen, false))
 	}
 	baseline, err := controlSearch()
 	require.NoError(t, err)
@@ -323,7 +391,7 @@ func TestListAndCancelRunningSearch(t *testing.T) {
 				t.Log("Search completed normally before cancellation; doubling NQ once")
 				batch = append(slices.Clone(vectors), vectors...)
 			}
-			snapshot := cancelRunningSearch(t, ctx, mc.Client, counter, schema.CollectionName, expr, reason, batch, filters)
+			snapshot := cancelRunningSearch(t, ctx, mc.Client, counter, schema.CollectionName, expr, reason, batch, inserted, filters)
 			if snapshot != nil {
 				return snapshot
 			}
@@ -362,7 +430,7 @@ func TestListAndCancelRunningSearch(t *testing.T) {
 }
 
 // A nil snapshot signals a missed window, never an accepted cancellation.
-func cancelRunningSearch(t *testing.T, ctx context.Context, mc *client.Client, counter *runningRequestSearchWireCounter, collection, expr, reason string, vectors []entity.Vector, filters bool) *entity.RunningRequest {
+func cancelRunningSearch(t *testing.T, ctx context.Context, mc *client.Client, counter *runningRequestSearchWireCounter, collection, expr, reason string, vectors []entity.Vector, inserted []entity.FloatVector, filters bool) *entity.RunningRequest {
 	t.Helper()
 	const limit = 10
 	before := counter.sent.Load()
@@ -418,10 +486,11 @@ func cancelRunningSearch(t *testing.T, ctx context.Context, mc *client.Client, c
 		}
 		require.EqualValues(t, 1, counter.sent.Load()-before)
 		require.Len(t, results, len(vectors))
-		for _, page := range results {
-			require.NoError(t, page.Err)
-			require.Equal(t, limit, page.ResultCount)
+		returned := make([]map[int64]bool, len(results))
+		for i, page := range results {
+			returned[i] = requireRunningL2Page(t, page, limit, vectors[i].(entity.FloatVector), inserted)
 		}
+		requireRunningFlatCoverage(t, vectors, inserted, returned, false)
 		return true
 	}
 	var running *entity.RunningRequest
@@ -748,6 +817,7 @@ func assertRunningSearchCancelIsolation(t *testing.T, ctx context.Context, mc *c
 		require.Equal(t, topK, hits.IDs.Len())
 		require.Len(t, hits.Scores, topK)
 		seen := make(map[int64]bool, topK)
+		var largest float64
 		for rank, score := range hits.Scores {
 			id, err := hits.IDs.GetAsInt64(rank)
 			require.NoError(t, err)
@@ -761,33 +831,14 @@ func assertRunningSearchCancelIsolation(t *testing.T, ctx context.Context, mc *c
 			}
 			// Both multi-query responses could repeat the same slot.
 			want := runningRequestSquaredL2(probe, inserted[id])
+			largest = checkRunningL2Rank(t, largest, want)
 			if math.Abs(float64(score)-want) > 1e-5*math.Max(1, want) {
 				t.Fatalf("control Search query %d ID %d: got L2 %g, want %g", query, id, score, want)
 			}
 		}
 		returned[query] = seen
 	}
-	// Check all 4096 probes locally before issuing either concurrent Search.
-	// Bound CPU use and report failures on the test goroutine.
-	const workers = 4
-	var wg sync.WaitGroup
-	var failures [workers]error
-	for worker := range workers {
-		wg.Go(func() {
-			for query := worker; query < len(baseline); query += workers {
-				probe := vectors[query].(entity.FloatVector)
-				cutoff := float64(baseline[query].Scores[topK-1])
-				if err := checkRunningFlatCoverage(probe, inserted, returned[query], cutoff, true); err != nil {
-					failures[worker] = fmt.Errorf("control query %d: %w", query, err)
-					return
-				}
-			}
-		})
-	}
-	wg.Wait()
-	for _, err := range failures {
-		require.NoError(t, err)
-	}
+	requireRunningFlatCoverage(t, vectors, inserted, returned, true)
 	before := counter.sent.Load()
 	traces := map[string]string{
 		targetExpr:  client.NewClientRequestID(),
@@ -1022,6 +1073,7 @@ func TestCancelGoQueryAndHybridSearch(t *testing.T) {
 			require.Len(t, branch.Scores, topK)
 			seen := make(map[int64]bool, topK)
 			input := vectors[probe].(entity.FloatVector)
+			var largest float64
 			for rank := 0; rank < topK; rank++ {
 				id, err := branch.IDs.GetAsInt64(rank)
 				require.NoError(t, err)
@@ -1033,13 +1085,14 @@ func TestCancelGoQueryAndHybridSearch(t *testing.T) {
 				require.NotContains(t, seen, id)
 				seen[id] = true
 				want := runningRequestSquaredL2(input, expectedVectors[id])
+				largest = checkRunningL2Rank(t, largest, want)
 				require.InDelta(t, want, branch.Scores[rank], 1e-5*math.Max(1, want))
 				if rank > 0 {
 					require.LessOrEqual(t, branch.Scores[rank-1], branch.Scores[rank])
 				}
 				fused[id] += 1.0 / float32(rrfK+rank+1)
 			}
-			require.NoError(t, checkRunningFlatCoverage(input, expectedVectors, seen, float64(branch.Scores[topK-1]), false))
+			require.NoError(t, checkRunningFlatCoverage(input, expectedVectors, seen, false))
 		}
 		// Milvus breaks equal RRF scores by ascending primary key.
 		ranked := slices.SortedFunc(maps.Keys(fused), func(a, b int64) int {
@@ -1314,6 +1367,7 @@ func TestCancelGoExternalSearchAndQuery(t *testing.T) {
 	marker := common.GenRandomString("running_requests", 24)
 	prefix := "external-e2e-test/" + marker
 	objects := make([]string, 0, files)
+	versions := make(map[string]string, files)
 	uploadPending := false
 	collectionAttempted := false
 	collectionCreated := false
@@ -1348,6 +1402,7 @@ func TestCancelGoExternalSearchAndQuery(t *testing.T) {
 		var deletes sync.WaitGroup
 		for _, key := range objects {
 			deletes.Go(func() {
+				version := versions[key]
 				// Only the last PUT can be unacknowledged. Do not delay the other deletes.
 				if uploadPending && key == objects[len(objects)-1] {
 					check, stop := context.WithTimeout(cleanup, 25*time.Second)
@@ -1376,13 +1431,14 @@ func TestCancelGoExternalSearchAndQuery(t *testing.T) {
 								t.Errorf("refusing to delete unowned Parquet object %q", key)
 								return
 							}
+							version = info.VersionID
 							break
 						}
 						t.Errorf("verify pending Parquet upload %q: %v", key, err)
 						return
 					}
 				}
-				err := store.RemoveObject(cleanup, storeConfig.bucket, key, miniogo.RemoveObjectOptions{})
+				err := store.RemoveObject(cleanup, storeConfig.bucket, key, miniogo.RemoveObjectOptions{VersionID: version})
 				if err == nil {
 					return
 				}
@@ -1393,14 +1449,14 @@ func TestCancelGoExternalSearchAndQuery(t *testing.T) {
 				// A timed-out DELETE can already have committed. Only retry this run's object.
 				check, stop := context.WithTimeout(context.Background(), 5*time.Second)
 				defer stop()
-				info, err := store.StatObject(check, storeConfig.bucket, key, miniogo.StatObjectOptions{})
+				info, err := store.StatObject(check, storeConfig.bucket, key, miniogo.StatObjectOptions{VersionID: version})
 				if err != nil {
-					if miniogo.ToErrorResponse(err).Code != "NoSuchKey" {
+					if code := miniogo.ToErrorResponse(err).Code; code != "NoSuchKey" && code != "NoSuchVersion" {
 						t.Errorf("verify timed-out deletion of %q: %v", key, err)
 					}
 					return
 				}
-				if info.UserMetadata["Test-Owner"] != marker {
+				if info.UserMetadata["Test-Owner"] != marker || (version != "" && info.VersionID != version) {
 					t.Errorf("refusing to delete a replacement object %q", key)
 					return
 				}
@@ -1418,7 +1474,7 @@ func TestCancelGoExternalSearchAndQuery(t *testing.T) {
 		objects = append(objects, key)
 		uploadPending = true
 		upload := &runningParquetUpload{Reader: bytes.NewReader(data)}
-		_, err = store.PutObject(ctx, storeConfig.bucket, key, upload, int64(len(data)),
+		info, err := store.PutObject(ctx, storeConfig.bucket, key, upload, int64(len(data)),
 			miniogo.PutObjectOptions{
 				ContentType:      "application/octet-stream",
 				DisableMultipart: true,
@@ -1429,6 +1485,7 @@ func TestCancelGoExternalSearchAndQuery(t *testing.T) {
 			uploadPending = false
 		}
 		require.NoError(t, err, "upload Parquet file to MinIO: %s", key)
+		versions[key] = info.VersionID
 		uploadPending = false
 	}
 	source := extTestURI(storeConfig, prefix)
@@ -1440,8 +1497,7 @@ func TestCancelGoExternalSearchAndQuery(t *testing.T) {
 	collectionAttempted = true
 	err = app.CreateCollection(ctx, client.NewCreateCollectionOption(name, schema), client.WithRetryDisabled())
 	if err != nil {
-		// Pre-send failures, quota, and permission checks reject the request before creation.
-		createRejected = creates.sent.Load() == 0 || (creates.sent.Load() == 1 && runningCollectionCreateRejected(err))
+		createRejected = creates.sent.Load() == 0 || (creates.sent.Load() == 1 && runningCollectionCreateRejected(app, name, err))
 	}
 	require.NoError(t, err)
 	collectionCreated = true
@@ -1734,6 +1790,7 @@ func TestCancelGoSearchOnSpecializedIndexes(t *testing.T) {
 				require.Len(t, hits.Scores, topK)
 				byID := make(map[any]float32, topK)
 				seen := make(map[int]bool, topK)
+				var largest float64
 				for rank, score := range hits.Scores {
 					id, err := hits.IDs.Get(rank)
 					require.NoError(t, err)
@@ -1754,6 +1811,9 @@ func TestCancelGoSearchOnSpecializedIndexes(t *testing.T) {
 					}
 					require.True(t, row >= 0 && row < rows, "unexpected %s hit %v", test.name, id)
 					seen[row] = true
+					if test.name == "ivf-flat" {
+						largest = checkRunningL2Rank(t, largest, expected[row])
+					}
 					if test.name == "bm25" {
 						require.Zero(t, row%2)
 						require.InDelta(t, bm25Score, score, 1e-5*bm25Score, "BM25 score for ID %v", id)
@@ -1772,6 +1832,10 @@ func TestCancelGoSearchOnSpecializedIndexes(t *testing.T) {
 				// must include all strictly better scores. Cutoff ties can vary.
 				cutoff := float64(hits.Scores[topK-1])
 				tolerance := 1e-5 * math.Max(1, cutoff)
+				if test.name == "ivf-flat" {
+					cutoff = largest
+					tolerance = runningL2RankSlack(cutoff)
+				}
 				for row, want := range expected {
 					better := want < cutoff-tolerance
 					if test.name == "sparse" {
@@ -2010,6 +2074,7 @@ func TestCancelGoIteratorBatch(t *testing.T) {
 			require.InDeltaSlice(t, expected.Scores, actual.Scores, 1e-5)
 			require.GreaterOrEqual(t, actual.Scores[0], float32(0), "negative L2 distance")
 			seen := make([]bool, rowCount)
+			var largest float64
 			for i := 0; i < actual.ResultCount; i++ {
 				id, err := ids.GetAsInt64(i)
 				require.NoError(t, err)
@@ -2019,6 +2084,7 @@ func TestCancelGoIteratorBatch(t *testing.T) {
 				require.False(t, math.IsNaN(score) || math.IsInf(score, 0), "invalid L2 score at %d", i)
 				seen[id] = true
 				squaredL2 := distances[id]
+				largest = checkRunningL2Rank(t, largest, squaredL2)
 				if math.Abs(score-squaredL2) > 1e-5*math.Max(1, squaredL2) {
 					t.Fatalf("SearchIterator ID %d: got L2 %g, want %g", id, score, squaredL2)
 				}
@@ -2028,11 +2094,10 @@ func TestCancelGoIteratorBatch(t *testing.T) {
 			}
 			// Check the entire prefix. A tie at the first cutoff can spill into
 			// page two, but cannot disappear strictly before the second cutoff.
-			cutoff := float64(actual.Scores[pageSize-1])
+			threshold := largest - runningL2RankSlack(largest)
 			for id, d := range distances {
-				epsilon := 1e-5 * math.Max(1, d)
-				if !seen[id] && (previous == nil || !previous[id]) && d < cutoff-epsilon {
-					t.Fatalf("SearchIterator skipped ID %d with L2 %g below cutoff %g", id, d, cutoff)
+				if !seen[id] && (previous == nil || !previous[id]) && d < threshold {
+					t.Fatalf("SearchIterator skipped ID %d with L2 %g below cutoff %g", id, d, largest)
 				}
 			}
 			return seen
@@ -2201,7 +2266,7 @@ func TestCancelGoSearchOnSchemaVariants(t *testing.T) {
 			})
 			err := app.CreateCollection(ctx, client.NewCreateCollectionOption(name, schema).
 				WithConsistencyLevel(entity.ClStrong), client.WithRetryDisabled())
-			rejected = runningCollectionCreateRejected(err)
+			rejected = runningCollectionCreateRejected(app, name, err)
 			require.NoError(t, err)
 			created = true
 
@@ -2428,7 +2493,7 @@ func TestCancelGoStructArraySearchAndQuery(t *testing.T) {
 	})
 	err := app.CreateCollection(ctx, client.NewCreateCollectionOption(name, schema).
 		WithConsistencyLevel(entity.ClStrong), client.WithRetryDisabled())
-	rejected = runningCollectionCreateRejected(err)
+	rejected = runningCollectionCreateRejected(app, name, err)
 	require.NoError(t, err)
 	created = true
 

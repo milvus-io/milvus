@@ -2,6 +2,44 @@ import pytest
 import yaml
 
 
+def pytest_sessionfinish(session):
+    # Run after xdist shuts down workers but before pytest removes the
+    # controller's basetemp under tmp_path_retention_policy=failed.
+    config = session.config
+    if not config.pluginmanager.hasplugin("dsession"):
+        return
+    try:
+        directory = config._tmp_path_factory._basetemp
+        if directory is None or not any(
+            (directory / name).exists() for name in ("running-requests.json", "running-requests.failed")
+        ):
+            return
+        from testcases.test_running_requests import reconcile_rest_workload
+
+        failures = reconcile_rest_workload(directory, config)
+    except Exception as error:
+        failures = [type(error).__name__]
+    if not failures:
+        return
+    if session.exitstatus == pytest.ExitCode.OK:
+        session.exitstatus = pytest.ExitCode.TESTS_FAILED
+    config.hook.pytest_collectreport(
+        report=pytest.CollectReport(
+            nodeid="REST running-request controller cleanup",
+            outcome="failed",
+            result=None,
+            longrepr="\n".join(failures),
+        )
+    )
+    # xdist teardown can finish after pytest has already serialized JUnit.
+    if config.getoption("xmlpath", default=None):
+        from _pytest.junitxml import xml_key
+
+        xml = config.stash.get(xml_key, None)
+        if xml is not None:
+            xml.pytest_sessionfinish()
+
+
 def pytest_addoption(parser):
     parser.addoption("--endpoint", action="store", default="http://127.0.0.1:19530", help="endpoint")
     parser.addoption("--token", action="store", default="root:Milvus", help="token")

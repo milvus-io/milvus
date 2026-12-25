@@ -43,6 +43,7 @@ from common.running_requests import (
     checked_live_requests,
     cleanup_on_exit,
     close_client_on_exit,
+    connection_arguments,
     ddl_once,
     dql_rpc_attempts,
     drop_owned_resource,
@@ -54,7 +55,7 @@ from common.running_requests import (
     prepare_running_request_schema_collection,
     prepare_running_request_struct_collection,
     require_in_flight,
-    resolve_endpoint,
+    rest_auth_headers,
     rest_int64,
     restore_dataset_finalizers,
     sdk_int64,
@@ -84,6 +85,12 @@ from pymilvus import AnnSearchRequest, AsyncMilvusClient, DataType, MilvusClient
 from pymilvus.client.embedding_list import EmbeddingList
 from pymilvus.client.utils import check_status
 from pymilvus.exceptions import ParamError
+
+
+@pytest.fixture(name="token")
+def running_requests_token(request):
+    return connection_arguments(request.config)[1]
+
 
 LIFECYCLE_ROWS = 30_000
 CANCEL_SEARCH_NQ = 4096
@@ -186,9 +193,7 @@ def single_proxy_client(management_clients):
 @pytest.fixture(scope="class")
 def expression_collection(request):
     track_dataset_fixture(request)
-    option = request.config.getoption
-    uri = resolve_endpoint(option("--host"), option("--port"), option("--uri"))
-    token = option("--token")
+    uri, token = connection_arguments(request.config)
     collection = f"running_requests_expression_{uuid4().hex}"
     with ExitStack() as resources:
         app = MilvusClient(uri=uri, token=token, dedicated=True)
@@ -222,14 +227,17 @@ def rest_requires_auth(endpoint):
     return False
 
 
+def _rest_origin(uri):
+    endpoint = urlsplit(uri)
+    return endpoint._replace(netloc=endpoint.netloc.rsplit("@", 1)[-1], path="", query="", fragment="").geturl()
+
+
 def request_user(uri, token, *, rest=False):
     """Identify the DQL caller independently of the transport used to List or Cancel."""
+    # Without HTTP authentication the Proxy registers an empty user even for a Bearer token.
+    if rest and not rest_requires_auth(_rest_origin(uri)):
+        return ""
     endpoint = urlsplit(uri)
-    if rest:
-        # Without HTTP authentication the Proxy registers an empty user even for a Bearer token.
-        address = endpoint._replace(netloc=endpoint.netloc.rsplit("@", 1)[-1], path="", query="", fragment="")
-        if not rest_requires_auth(address.geturl()):
-            return ""
     if token:
         username, separator, _ = token.partition(":")
         if separator and username:
@@ -251,9 +259,7 @@ def running_requests_database(uri):
 def shared_flat_dataset(request):
     """Lifecycle, database scope and FLAT DQL cases share one read-only source collection."""
     track_dataset_fixture(request)
-    option = request.config.getoption
-    endpoint = resolve_endpoint(option("--host"), option("--port"), option("--uri"))
-    token = option("--token")
+    endpoint, token = connection_arguments(request.config)
     collection = f"running_requests_lifecycle_{uuid4().hex}"
     with ExitStack() as resources:
         owner = MilvusClient(uri=endpoint, token=token, dedicated=True)
@@ -295,12 +301,71 @@ def assert_sdk_error(error, code, reason=None):
 
 def assert_l2_baseline(result, row_count):
     (hits,) = result
-    ids = [hit["id"] for hit in hits]
-    assert len(ids) == len(set(ids)) == TOPK, ids
-    assert all(isinstance(pk, (int, np.integer)) and not isinstance(pk, bool) for pk in ids), ids
-    assert all(0 <= pk < row_count for pk in ids), ids
-    distances = [search_distance(hit) for hit in hits]
-    assert 0 <= distances[0] and distances == sorted(distances), distances
+    assert_search_group(hits, row_count)
+
+
+def assert_search_group(hits, row_count, *, decode_id=sdk_int64, descending=False):
+    assert len(hits) == TOPK
+    assert all(isinstance(hit, dict) for hit in hits), "Malformed Search hit"
+    ids = [decode_id(hit["id"]) for hit in hits]
+    assert len(set(ids)) == TOPK and all(0 <= pk < row_count for pk in ids), ids
+    scores = [search_distance(hit) for hit in hits]
+    assert min(scores) >= 0 and scores == sorted(scores, reverse=descending), scores
+    return ids, scores
+
+
+def l2_rank_slack(cutoff):
+    # Allow near ties across float32 accumulation orders, independently of wire score tolerance.
+    return 64 * np.spacing(np.float32(cutoff))
+
+
+def l2_ranks_ordered(distances):
+    # Adjacent near ties can still hide a larger inversion across a block of IDs.
+    return np.all(np.maximum.accumulate(distances, axis=-1) <= distances + l2_rank_slack(distances))
+
+
+def assert_completed_search(vectors, groups, *, path, row_count, decode_id=sdk_int64):
+    assert path in ("flat", "ivf")
+    try:
+        ids = np.empty((len(vectors), TOPK), dtype=np.int64)
+        scores = np.empty_like(ids, dtype=np.float64)
+        for slot, (_, hits) in enumerate(zip(vectors, groups, strict=True)):
+            ids[slot], scores[slot] = assert_search_group(hits, row_count, decode_id=decode_id)
+
+        # FLAT and IVF_FLAT with nprobe == nlist both cover every row. Center the
+        # vectors before expanding squared L2 to reduce float32 cancellation.
+        rng = np.random.default_rng(13 if path == "ivf" else 1113)
+        probes = np.asarray(vectors, dtype=np.float32) - 0.5
+        norms = np.einsum("ij,ij->i", probes, probes)
+        expected = np.empty_like(scores)
+        nearest_unseen = np.full(len(probes), np.inf)
+        for start in range(0, row_count, 5000):
+            stored = rng.random((min(5000, row_count - start), DIM), dtype=np.float32)
+            if path == "ivf":
+                stored = stored.astype(np.float64).round(6).astype(np.float32)
+            stored -= 0.5
+            stored_norms = np.einsum("ij,ij->i", stored, stored)
+            for first in range(0, len(probes), 256):
+                batch = slice(first, first + 256)
+                distances = np.dot(probes[batch], stored.T)
+                distances *= -2
+                distances += norms[batch, None]
+                distances += stored_norms
+                local = ids[batch] - start
+                slot, rank = np.nonzero((local >= 0) & (local < len(stored)))
+                selected = slot, local[slot, rank]
+                expected[first + slot, rank] = distances[selected]
+                distances[selected] = np.inf
+                nearest_unseen[batch] = np.minimum(nearest_unseen[batch], distances.min(axis=1))
+                del distances  # Release this matrix before allocating the next block.
+        np.testing.assert_allclose(scores, expected, rtol=1e-5, atol=1e-5)
+        assert l2_ranks_ordered(expected), "L2 rank inversion"
+        cutoff = expected.max(axis=1)
+        missing = np.flatnonzero(nearest_unseen < cutoff - l2_rank_slack(cutoff))
+        assert not missing.size, f"Search omitted a closer row for probes {missing[:10]}"
+    finally:
+        # A retained pytest traceback must not pin the distance buffers, including views.
+        ids = scores = probes = norms = expected = nearest_unseen = stored = distances = None
 
 
 def assert_exact_topk(hits, distances, *, odd_ids=False, descending=False):
@@ -317,6 +382,10 @@ def assert_exact_topk(hits, distances, *, odd_ids=False, descending=False):
     rtol, atol = (1e-6, 0) if descending else (1e-5, 1e-5)
     np.testing.assert_allclose(scores, distances[ids], rtol=rtol, atol=atol)
     np.testing.assert_allclose(scores, expected, rtol=rtol, atol=atol)
+    if not descending:
+        assert np.all(np.abs(distances[ids] - expected) <= l2_rank_slack(expected)), ids
+        if np.issubdtype(distances.dtype, np.floating):
+            assert l2_ranks_ordered(distances[ids]), ids
 
 
 def management_snapshot(row):
@@ -531,7 +600,7 @@ class TestRunningRequestsLifecycle:
                 )
                 assert not rows, ("Search still registered", rows)
                 hits = call.result(timeout=2)
-                assert len(hits) == len(vectors) and all(len(page) == TOPK for page in hits)
+                assert_completed_search(vectors, hits, path="flat", row_count=LIFECYCLE_ROWS)
                 assert attempts == {expr: 1}, attempts
 
             deadline = monotonic() + 30
@@ -966,7 +1035,7 @@ class TestRunningRequestsLifecycle:
                     error = search.exception(timeout=95)
                     if error is None:
                         hits = search.result()
-                        assert len(hits) == len(vectors) and all(len(page) == TOPK for page in hits)
+                        assert_completed_search(vectors, hits, path="flat", row_count=150_000)
                         (wire_call,) = calls
                         check_status(wire_call.result().status)
                         ((rpc_timeout, elapsed),) = rpc_timings
@@ -1196,9 +1265,7 @@ def checked_rest_management_data(body, action, started, *, expected_user, expect
 
 
 def rest_management_call(uri, token, action, *, expected_user, collection="", ids=(), reason="", db=""):
-    headers = {"Accept-Type-Allow-Int64": "true"}
-    if token:
-        headers["Authorization"] = f"Bearer {token}"
+    headers = {"Accept-Type-Allow-Int64": "true", **rest_auth_headers(token)}
     payload = {"collectionName": collection} if action == "list" else {"requestIds": list(ids), "reason": reason}
     if action == "list" and db:
         payload["dbName"] = db
@@ -1286,7 +1353,7 @@ class TestRunningRequestsDatabaseScope:
         source_db = running_requests_database(uri)
         traces = {name: uuid4().hex for name in (source_db, db)}
         reasons = {name: f"db-scope-{trace}" for name, trace in traces.items()}
-        headers = {"Authorization": f"Bearer {token}"} if token else {}
+        headers = rest_auth_headers(token)
 
         task_owners = {}
 
@@ -1708,9 +1775,8 @@ class TestRunningRequestsDQL:
 @pytest.fixture(scope="class")
 def dataset_owner(request):
     track_dataset_fixture(request)
-    option = request.config.getoption
-    endpoint = resolve_endpoint(option("--host"), option("--port"), option("--uri"))
-    owner = MilvusClient(uri=endpoint, token=option("--token"), dedicated=True)
+    endpoint, token = connection_arguments(request.config)
+    owner = MilvusClient(uri=endpoint, token=token, dedicated=True)
     request.addfinalizer(owner.close)
     return owner
 
@@ -1768,7 +1834,7 @@ class TestRunningRequestsExternalCollection:
         assert not management_records(operator, collection_name=collection)
         expr = "id >= 0"
         reason = f"external-cancel-{uuid4().hex}"
-        headers = {"Authorization": f"Bearer {token}"} if token else {}
+        headers = rest_auth_headers(token)
 
         def post(action, payload):
             started = monotonic()
@@ -1945,7 +2011,7 @@ class TestRunningRequestsExternalCollection:
             assert sum(control_attempts.values()) == 1, f"Control external {kind} must use one RPC: {control_attempts}"
 
 
-def assert_bm25_matches(probes, baseline, control, *, partitioned):
+def assert_bm25_matches(probes, *results, partitioned, decode_id=sdk_int64):
     # IDF and average length use the entire collection, before the ID filter.
     # Both common terms occur once in every row. Only even IDs contain "search".
     rows = INDEXED_BM25_ROWS
@@ -1962,36 +2028,52 @@ def assert_bm25_matches(probes, baseline, control, *, partitioned):
     }
     # The winning documents are tied. Check each result independently, allowing
     # any distinct eligible IDs and float32 rounding even for tiny common-term scores.
-    assert len(baseline) == len(control) == len(probes)
-    for slot, (text, before, after) in enumerate(zip(probes, baseline, control)):
-        parity, want = expected[text]
-        for hits in (before, after):
+    for groups in results:
+        for slot, (text, hits) in enumerate(zip(probes, groups, strict=True)):
+            parity, want = expected[text]
             assert len(hits) == TOPK, slot
             seen = set()
             for hit in hits:
-                pk = sdk_int64(hit["id"])
+                assert isinstance(hit, dict), (slot, hit)
+                pk = decode_id(hit["id"])
                 assert 0 <= pk < rows and pk % 2 == parity and pk not in seen, (slot, text, pk)
                 assert not partitioned or pk % 4 >= 2, (slot, text, pk)
                 seen.add(pk)
                 assert isclose(search_distance(hit), want, rel_tol=1e-6), (slot, text, hit, want)
 
 
-def assert_binary_topk(probes, baseline, control):
+def assert_completed_indexed_search(path, vectors, outcome, transport):
+    if transport == "rest":
+        data = outcome["data"]
+        groups = (data[start : start + TOPK] for start in range(0, len(data), TOPK))
+        decode_id = rest_int64
+    else:
+        groups = outcome
+        decode_id = sdk_int64
+    if path == "bm25":
+        assert_bm25_matches(vectors, groups, partitioned=False, decode_id=decode_id)
+    elif path == "binary":
+        assert_binary_topk(vectors, groups, partitioned=False, decode_id=decode_id)
+    elif path == "sparse":
+        assert_sparse_topk(vectors, list(groups), partitioned=False, decode_id=decode_id)
+    else:
+        assert path == "ivf"
+        assert_completed_search(vectors, groups, path=path, row_count=INDEXED_ROWS, decode_id=decode_id)
+
+
+def assert_binary_topk(probes, *results, partitioned, decode_id=sdk_int64):
     # The 128-bit vectors fit in two words. Score one probe at a time to bound memory.
     stored = np.random.default_rng(13).integers(0, 256, (INDEXED_ROWS, 16), dtype=np.uint8).view(np.uint64)
-    eligible = stored[np.arange(INDEXED_ROWS) % 4 >= 2]
-    assert len(baseline) == len(control) == len(probes)
-    for slot, (probe, before, after) in enumerate(zip(probes, baseline, control)):
+    eligible = stored[np.arange(INDEXED_ROWS) % 4 >= 2] if partitioned else stored
+    for slot, (probe, *pages) in enumerate(zip(probes, *results, strict=True)):
         words = np.frombuffer(probe, dtype=np.uint64)
         distances = np.bitwise_count(eligible[:, 0] ^ words[0]) + np.bitwise_count(eligible[:, 1] ^ words[1])
         distances.partition(TOPK - 1)
         expected = np.sort(distances[:TOPK])
-        for hits in (before, after):
-            ids = [sdk_int64(hit["id"]) for hit in hits]
-            assert len(set(ids)) == len(ids) == TOPK, (slot, ids)
-            assert all(0 <= pk < INDEXED_ROWS and pk % 4 >= 2 for pk in ids), (slot, ids)
+        for hits in pages:
+            ids, scores = assert_search_group(hits, INDEXED_ROWS, decode_id=decode_id)
+            assert not partitioned or all(pk % 4 >= 2 for pk in ids), (slot, ids)
             # Different IDs are valid at a tied cutoff. Check both the ID/score pairs and the full TopK.
-            scores = [search_distance(hit) for hit in hits]
             actual = np.bitwise_count(stored[ids] ^ words).sum(axis=1)
             np.testing.assert_array_equal(actual, expected, err_msg=f"binary slot {slot}")
             np.testing.assert_array_equal(scores, expected, err_msg=f"binary slot {slot}")
@@ -2010,9 +2092,11 @@ def sparse_index_data():
     return dims, weights.astype(np.float16).astype(np.float32)
 
 
-def assert_sparse_topk(probes, baseline, control):
+def assert_sparse_topk(probes, *results, partitioned, decode_id=sdk_int64):
     dims, weights = sparse_index_data()
-    eligible = np.flatnonzero(np.arange(INDEXED_ROWS) % 4 >= 2)
+    eligible = np.arange(INDEXED_ROWS)
+    if partitioned:
+        eligible = eligible[eligible % 4 >= 2]
     # Each row has the same dimension-0 contribution and one other nonnegative term.
     # Within each dimension only the TOPK largest weights can affect the global TopK scores.
     candidates = []
@@ -2020,7 +2104,7 @@ def assert_sparse_topk(probes, baseline, control):
         group = weights[eligible[dims[eligible] == dim]]
         candidates.append(np.partition(group, -TOPK)[-TOPK:])
     candidates = np.asarray(candidates)
-    assert len(baseline) == len(control) == len(probes)
+    assert all(len(result) == len(probes) for result in results)
     for start in range(0, len(probes), 256):
         batch = slice(start, start + 256)
         values = np.asarray([[probe[i] for i in range(64)] for probe in probes[batch]], dtype=np.float32)
@@ -2029,16 +2113,17 @@ def assert_sparse_topk(probes, baseline, control):
         scores += values[:, :1]
         scores.partition(-TOPK, axis=1)
         expected = np.sort(scores[:, -TOPK:])[:, ::-1]
-        for results in (baseline, control):
-            groups = results[batch]
-            ids = np.asarray([[sdk_int64(hit["id"]) for hit in hits] for hits in groups])
-            assert ids.shape == (len(groups), TOPK), start
-            assert np.all((0 <= ids) & (ids < INDEXED_ROWS) & (ids % 4 >= 2)), start
+        for result in results:
+            pairs = [
+                assert_search_group(hits, INDEXED_ROWS, decode_id=decode_id, descending=True) for hits in result[batch]
+            ]
+            keys, actual = zip(*pairs)
+            ids = np.asarray(keys)
+            assert not partitioned or np.all(ids % 4 >= 2), start
             by_id = values[:, :1] + weights[ids] * np.take_along_axis(values, dims[ids], axis=1)
             # A near tie can hide swapped IDs in both responses even when reported scores are sorted.
             # Each score is 1 + one product in [0, 1]. Allow one FP32 ULP per hit for fused multiply-add.
             assert np.all(np.diff(by_id, axis=1) <= 2 * np.finfo(np.float32).eps), start
-            actual = [[search_distance(hit) for hit in hits] for hits in groups]
             np.testing.assert_allclose(actual, by_id, rtol=1e-6, err_msg=f"sparse IDs starting at {start}")
             np.testing.assert_allclose(actual, expected, rtol=1e-6, err_msg=f"sparse TopK starting at {start}")
 
@@ -2103,12 +2188,12 @@ class TestRunningRequestsIndexes:
             assert attempts == dict.fromkeys(calls, 1), attempts
             # Compute the independent expectations once, outside the cancellation window.
             if path == "binary":
-                assert_binary_topk(probes, baseline, control_hits)
+                assert_binary_topk(probes, baseline, control_hits, partitioned=True)
             elif path == "bm25":
                 assert_bm25_matches(probes, baseline, control_hits, partitioned=True)
             else:
                 assert path == "sparse"
-                assert_sparse_topk(probes, baseline, control_hits)
+                assert_sparse_topk(probes, baseline, control_hits, partitioned=True)
                 assert_ranked_control(
                     control_hits,
                     baseline,
@@ -2147,7 +2232,7 @@ class TestRunningRequestsIndexes:
                 uri,
                 "entities/search",
                 trace_id=trace_id,
-                headers={"Authorization": f"Bearer {token}"} if token else {},
+                headers=rest_auth_headers(token),
                 json={
                     "collectionName": collection,
                     "annsField": "vector",
@@ -2190,7 +2275,7 @@ class TestRunningRequestsIndexes:
                 else:
                     assert attempts == {expr: 1}, attempts
                     assert len(outcome) == len(vectors)
-                    assert all(len(hits) == TOPK for hits in outcome)
+                assert_completed_indexed_search(path, vectors, outcome, query_transport)
 
             rows = []
             deadline = monotonic() + 30
@@ -2198,6 +2283,7 @@ class TestRunningRequestsIndexes:
                 rows = rest_management_records(uri, token, collection, database, expected_user=expected_user)
                 if rows:
                     assert len(rows) == 1, rows
+                    assert rows[0]["state"] in ("Queued", "Running"), rows
                     assert (rows[0]["expr"], rows[0]["kind"]) == (expr, "Search"), rows
                     assert rows[0]["trace"] == trace_id, rows
                     assert (rows[0]["nq"], rows[0]["topk"]) == (len(vectors), TOPK), rows
@@ -2327,10 +2413,11 @@ def assert_search_iterator_page(actual, actual_ids, expected, batch_size, oracle
     unseen[list(previous_ids)] = False
     unseen[actual_ids] = False
     nearest_unseen = by_id[unseen].min(initial=np.inf)
-    assert nearest_unseen >= distances[-1] or np.isclose(nearest_unseen, distances[-1], rtol=1e-5, atol=1e-5), (
-        nearest_unseen,
-        distances[-1],
-    )
+    page_ranks = ranked[offset : offset + batch_size]
+    assert l2_ranks_ordered(by_id[actual_ids]), "Iterator L2 rank inversion"
+    assert np.all(np.abs(by_id[actual_ids] - page_ranks) <= l2_rank_slack(page_ranks)), "Iterator L2 rank mismatch"
+    cutoff = by_id[actual_ids].max()
+    assert nearest_unseen >= cutoff - l2_rank_slack(cutoff), (nearest_unseen, cutoff)
     assert dict(zip(actual_ids, distances)) == pytest.approx(dict(zip(expected_ids, expected_distances)))
     return distances[-1]
 
@@ -2343,9 +2430,7 @@ def assert_query_iterator_page(page, ids, start, batch_size, inserted_vectors):
 @pytest.fixture(scope="class")
 def iterator_dataset(request):
     track_dataset_fixture(request)
-    option = request.config.getoption
-    endpoint = resolve_endpoint(option("--host"), option("--port"), option("--uri"))
-    token = option("--token")
+    endpoint, token = connection_arguments(request.config)
     collection = f"running_requests_iterator_{uuid4().hex}"
     row_count = 40_000
     inserted_vectors = np.empty((row_count, DIM), dtype=np.float32)
@@ -2523,6 +2608,7 @@ class TestRunningRequestsIterators:
             else:
                 first_page["last_id"] = first_ids[-1]
                 assert_query_iterator_page(first, first_ids, 0, batch_size, inserted_vectors)
+            del first  # Only IDs and the independent search baseline are needed below.
 
             def cancel_page(target, trace_id, target_page, attempts, pool):
                 def records(owners=()):
@@ -2547,6 +2633,7 @@ class TestRunningRequestsIterators:
                     if rows:
                         (row,) = rows
                         if transport == "rest":
+                            assert row["state"] in {"Queued", "Running"}, row
                             assert (row["expr"], row["kind"], row["trace"]) == (expr, kind, trace_id), row
                             assert (row["nq"], row["topk"]) == expected_metadata, row
                             owner, request_id = row["proxy"], row["id"]
@@ -2720,7 +2807,7 @@ class TestRunningRequestsSchema:
         database = running_requests_database(running_requests_endpoint)
         fields = ["extra"] if variant != "mmap" else []
         reason = f"schema-cancel-{uuid4().hex}"
-        headers = {"Authorization": f"Bearer {token}"} if token else {}
+        headers = rest_auth_headers(token)
 
         def post(path, payload, timeout=10, *, trace_id=None):
             response = post_running_requests_rest(
@@ -3222,7 +3309,7 @@ class TestRunningRequestsStructArray:
                 if control:
                     # Keep an ineligible row in the candidate set to exercise MATCH_ANY.
                     payload["filter"] = f"id in [0, 1, 2] and {expr}"
-            headers = {"Authorization": f"Bearer {token}"} if token else {}
+            headers = rest_auth_headers(token)
             response = post_running_requests_rest(
                 uri,
                 f"entities/{kind.lower()}",

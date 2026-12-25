@@ -17,7 +17,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 import requests
-from common.external_table_common import build_external_source, build_external_spec, upload_parquet
+from common.external_table_common import build_external_source, build_external_spec
 from common.external_table_fixtures import minio_env as minio_env
 from minio.error import S3Error
 from pymilvus import DataType, Function, FunctionType, MilvusClient, MilvusException
@@ -231,7 +231,7 @@ def _transient_cleanup_error(error, *, lookup=False):
         if error.code == 1:
             return error.compatible_code == common_pb2.NotReadyServe and error.retriable
         if error.code == 8:
-            return error.compatible_code == common_pb2.RateLimit and error.retriable
+            return _limiter_rejection(error)
         # Other retryable statuses apply only to the read-only visibility check.
         if lookup and error.retriable:
             return True
@@ -246,15 +246,31 @@ def _transient_cleanup_error(error, *, lookup=False):
     )
 
 
-def _create_rejected(method, error):
-    """Return True only when a single-RPC Create was definitively rejected before creation."""
+def _limiter_rejection(error):
+    return (
+        error.code == 8
+        and error.compatible_code == common_pb2.RateLimit
+        and error.retriable
+        and not error.is_input_error
+    )
+
+
+def _create_rejected(app, method, name, error):
+    """Only disarm cleanup when the failed Create left no resource to reconcile."""
     if isinstance(error, grpc.RpcError):
         return error.code() == grpc.StatusCode.PERMISSION_DENIED
     if isinstance(error, MilvusException):
         if method == "create_collection":
-            return error.code in (102, 1401)
+            if error.code == 102:
+                # A coordinator retry can hit the quota before checking the original name.
+                try:
+                    return app.has_collection(name, timeout=10) is False
+                except Exception:
+                    # Preserve the Create error and leave ownership-checked cleanup armed.
+                    return False
+            return error.code == 1401 or _limiter_rejection(error)
         if method == "create_database":
-            return error.code in (801, 1401)
+            return error.code in (801, 1401) or _limiter_rejection(error)
     return False
 
 
@@ -273,7 +289,7 @@ def ddl_once(app, method, name, timeout, *, on_send=None, on_reject=None, **opti
     try:
         return send(handler, name, timeout=timeout, context=context, **options)
     except (MilvusException, grpc.RpcError) as error:
-        if on_reject is not None and _create_rejected(method, error):
+        if on_reject is not None and _create_rejected(app, method, name, error):
             on_reject()
         raise
 
@@ -411,6 +427,7 @@ def search_collection(
             insert_checked_batch(app, collection, batch)
             if on_insert is not None:
                 on_insert(batch)
+            del batch, columns
         app.flush(collection, timeout=120)
         indexes = app.prepare_index_params()
         index_params = {"nlist": 128} if index_type == "IVF_FLAT" else {}
@@ -431,24 +448,67 @@ def search_collection(
         yield generator.random((NQ, DIM), dtype=np.float32)
 
 
-def resolve_endpoint(host, port, uri):
-    """Honor the same --uri precedence as the standard client framework."""
-    return (uri or f"http://{host}:{port}").rstrip("/")
+class _PrivateArgument(str):
+    """Keep connection credentials out of pytest argument displays and JUnit."""
+
+    def __repr__(self):
+        return "<redacted>"
+
+
+def _uri_token(parsed):
+    if not parsed.username:
+        return None
+    return f"{parsed.username}:{parsed.password}" if parsed.password else parsed.username
+
+
+def _connection_uri_token(uri):
+    # PyMilvus interprets any .db suffix as a local file and reports its parent on failure.
+    if uri.endswith(".db"):
+        parsed = urlsplit(uri)
+        if parsed.scheme or parsed.netloc:
+            raise ValueError
+        return None
+    if uri.startswith("unix:"):
+        return None
+    parsed = urlsplit(uri)
+    if parsed.scheme not in ("http", "https", "tcp") or not parsed.hostname or parsed.port == 0:
+        raise ValueError
+    if re.search(r"\s", parsed.hostname) or re.search(r"[\x00-\x1f\x7f]", uri):
+        raise ValueError
+    # A split token can look like a bare host. Allow proxy segments like /@team,
+    # but reject embedded userinfo and /@host:port before connecting.
+    if "@" in parsed.query or "@" in parsed.fragment or re.search(r"(?<!/)@|@[^/]*:", parsed.path):
+        raise ValueError
+    return _uri_token(parsed)
+
+
+def connection_arguments(config):
+    option = config.getoption
+    uri = _PrivateArgument((option("--uri") or f"http://{option('--host')}:{option('--port')}").rstrip("/"))
+    try:
+        uri_token = _connection_uri_token(uri)
+    except ValueError:
+        # Keep parser messages and local variables out of pytest --full-trace.
+        raise ValueError("Invalid Milvus URI, scheme or port. Pass credentials separately with --token.") from None
+    token = option("--token")
+    if not token and uri_token:
+        token = uri_token
+    return uri, _PrivateArgument(token) if token else token
 
 
 @pytest.fixture
-def running_requests_endpoint(host, port, uri):
-    return resolve_endpoint(host, port, uri)
+def running_requests_endpoint(pytestconfig):
+    return connection_arguments(pytestconfig)[0]
 
 
 @pytest.fixture
-def management_clients(host, port, uri, token):
+def management_clients(running_requests_endpoint, token):
     """Use the configured endpoint for both clients, including on Standalone."""
     with ExitStack() as resources:
         clients = []
         for _ in range(2):
             client = MilvusClient(
-                uri=resolve_endpoint(host, port, uri),
+                uri=running_requests_endpoint,
                 token=token,
                 dedicated=True,
                 grpc_options={"grpc.use_local_subchannel_pool": 1},
@@ -646,7 +706,19 @@ def wait_for_requests(operator, collection, calls, request_type="Search", *, exp
     pytest.fail("List did not capture all expected requests within 30 seconds")
 
 
-def post_running_requests_rest(uri, path, *, json, trace_id=None, **options):
+class _Authorization(bytes):
+    """Send the same UTF-8 bytes as PyMilvus without exposing them in pytest."""
+
+    def __repr__(self):
+        return "<redacted>"
+
+
+def rest_auth_headers(token):
+    return {"Authorization": _PrivateArgument(f"Bearer {token}")} if token else {}
+
+
+def post_running_requests_rest(uri, path, *, json, timeout, headers=None, trace_id=None):
+    uri = _PrivateArgument(uri)
     endpoint = urlsplit(uri)
     database = endpoint.path.strip("/").split("/", 1)[0]
     if database and not path.startswith("requests/running/") and "dbName" not in json:
@@ -656,21 +728,29 @@ def post_running_requests_rest(uri, path, *, json, trace_id=None, **options):
         host = f"[{host}]"
     scheme = "https" if endpoint.scheme == "https" else "http"
     port = endpoint.port or (443 if scheme == "https" else 19530)
-    headers = requests.structures.CaseInsensitiveDict(options.pop("headers", None))
+    headers = requests.structures.CaseInsensitiveDict(headers)
     if trace_id:
         headers["traceparent"] = f"00-{trace_id}-{uuid4().hex[:16]}-00"
     if endpoint.username and "Authorization" not in headers:
-        token = f"{endpoint.username}:{endpoint.password}" if endpoint.password else endpoint.username
-        headers["Authorization"] = f"Bearer {token}"
-    # An explicit auth hook prevents Requests from replacing the SDK identity via netrc.
-    options.setdefault("auth", lambda request: request)
-    response = requests.post(
-        f"{scheme}://{host}:{port}/v2/vectordb/{path}",
-        json=json,
-        headers=headers,
-        allow_redirects=False,
-        **options,
-    )
+        headers.update(rest_auth_headers(_uri_token(endpoint)))
+    # SplitResult includes the raw userinfo in pytest --showlocals.
+    del endpoint
+    if "Authorization" in headers:
+        # http.client encodes text headers as Latin-1.
+        headers["Authorization"] = _Authorization(headers["Authorization"], "utf-8")
+    try:
+        response = requests.post(
+            f"{scheme}://{host}:{port}/v2/vectordb/{path}",
+            json=json,
+            headers=headers,
+            allow_redirects=False,
+            timeout=timeout,
+            # Prevent Requests from replacing the SDK identity via netrc.
+            auth=lambda request: request,
+        )
+    except requests.RequestException as error:
+        # HTTP frames can expose raw Authorization bytes in pytest and JUnit.
+        raise error.with_traceback(None) from None
     assert not 300 <= response.status_code < 400, (path, response.status_code)
     return response
 
@@ -744,19 +824,23 @@ def prepare_running_request_external_collection(setup, app, minio_env, kind):
     prefix = f"external-e2e-core/{collection}"
     object_key = f"{prefix}/data.parquet"
     owner = uuid4().hex
+    version_id = None
     uploaded = False
     collection_attempted = False
     create_rejected = False
 
     def cleanup_external():
-        nonlocal uploaded
+        nonlocal uploaded, version_id
         CleanupFailures.pending.add(object_key)
         if not uploaded:
             # DELETE also succeeds for a missing key. First reconcile the unacknowledged PUT.
             deadline = monotonic() + 30
             while True:
                 try:
-                    minio.stat_object(config["bucket"], object_key)
+                    info = minio.stat_object(config["bucket"], object_key)
+                    if info.metadata.get("x-amz-meta-test-owner") != owner:
+                        raise RuntimeError(f"Refusing to remove unowned Parquet object {object_key}")
+                    version_id = info.version_id
                     uploaded = True
                     break
                 except S3Error as error:
@@ -767,7 +851,7 @@ def prepare_running_request_external_collection(setup, app, minio_env, kind):
                         raise RuntimeError(f"Unresolved Parquet upload: {object_key}") from error
                     sleep(min(0.5, remaining))
         if not collection_attempted:
-            minio.remove_object(config["bucket"], object_key)
+            minio.remove_object(config["bucket"], object_key, version_id=version_id)
             CleanupFailures.pending.discard(object_key)
             return
 
@@ -782,7 +866,7 @@ def prepare_running_request_external_collection(setup, app, minio_env, kind):
                 raise RuntimeError(
                     f"External collection {collection} still exists; retained Parquet object {object_key}"
                 )
-            minio.remove_object(config["bucket"], object_key)
+            minio.remove_object(config["bucket"], object_key, version_id=version_id)
             CleanupFailures.pending.discard(object_key)
             setup.cleanup = None
 
@@ -800,63 +884,78 @@ def prepare_running_request_external_collection(setup, app, minio_env, kind):
             object_key=object_key,
         )
 
-    with BytesIO() as data:
-        pq.write_table(table, data)
-        setup.cleanup = cleanup_external
-        upload_parquet(minio, config["bucket"], object_key, data.getvalue())
-        uploaded = True
+    try:
+        with BytesIO() as data:
+            pq.write_table(table, data)
+            table = None  # Drop the Arrow view before upload and subsequent DDL.
+            setup.cleanup = cleanup_external
+            size = data.tell()
+            data.seek(0)
+            upload = minio.put_object(
+                config["bucket"],
+                object_key,
+                data,
+                length=size,
+                content_type="application/octet-stream",
+                metadata={"Test-Owner": owner},
+            )
+            version_id = upload.version_id
+            uploaded = True
 
-    source = build_external_source(config, prefix)
-    schema = app.create_schema(
-        description=owner,
-        external_source=source,
-        external_spec=build_external_spec(config),
-    )
-    schema.add_field("id", DataType.INT64, external_field="id")
-    schema.add_field("embedding", DataType.FLOAT_VECTOR, dim=dim, external_field="embedding")
-
-    def mark_collection_attempted():
-        nonlocal collection_attempted
-        collection_attempted = True
-
-    def mark_create_rejected():
-        nonlocal create_rejected
-        create_rejected = True
-
-    ddl_once(
-        app,
-        "create_collection",
-        collection,
-        schema=schema,
-        timeout=90,
-        on_send=mark_collection_attempted,
-        on_reject=mark_create_rejected,
-    )
-    setup.created = True
-    job = ddl_once(app, "refresh_external_collection", collection, timeout=30)
-    assert sdk_int64(job) > 0, job
-    deadline = monotonic() + 180
-    while monotonic() < deadline:
-        progress = app.get_refresh_external_collection_progress(job, timeout=10)
-        assert (sdk_int64(progress.job_id), progress.collection_name) == (job, collection), (
-            progress.job_id,
-            progress.collection_name,
+        source = build_external_source(config, prefix)
+        schema = app.create_schema(
+            description=owner,
+            external_source=source,
+            external_spec=build_external_spec(config),
         )
-        assert progress.state != "RefreshFailed", "External Parquet refresh failed"
-        if progress.state == "RefreshCompleted":
-            assert progress.external_source == source, "Refresh used an unexpected external source"
-            break
-        sleep(1)
-    else:
-        pytest.fail("External Parquet refresh did not finish within 180 seconds")
+        schema.add_field("id", DataType.INT64, external_field="id")
+        schema.add_field("embedding", DataType.FLOAT_VECTOR, dim=dim, external_field="embedding")
 
-    indexes = app.prepare_index_params()
-    indexes.add_index("embedding", index_type="FLAT", metric_type="L2")
-    app.create_index(collection, indexes, timeout=120)
-    app.load_collection(collection, timeout=120)
-    (count,) = app.query(collection, filter="", output_fields=["count(*)"], consistency_level="Strong", timeout=30)
-    assert sdk_int64(count["count(*)"]) == len(vectors), count
-    return collection, vectors
+        def mark_collection_attempted():
+            nonlocal collection_attempted
+            collection_attempted = True
+
+        def mark_create_rejected():
+            nonlocal create_rejected
+            create_rejected = True
+
+        ddl_once(
+            app,
+            "create_collection",
+            collection,
+            schema=schema,
+            timeout=90,
+            on_send=mark_collection_attempted,
+            on_reject=mark_create_rejected,
+        )
+        setup.created = True
+        job = ddl_once(app, "refresh_external_collection", collection, timeout=30)
+        assert sdk_int64(job) > 0, job
+        deadline = monotonic() + 180
+        while monotonic() < deadline:
+            progress = app.get_refresh_external_collection_progress(job, timeout=10)
+            assert (sdk_int64(progress.job_id), progress.collection_name) == (job, collection), (
+                progress.job_id,
+                progress.collection_name,
+            )
+            assert progress.state != "RefreshFailed", "External Parquet refresh failed"
+            if progress.state == "RefreshCompleted":
+                assert progress.external_source == source, "Refresh used an unexpected external source"
+                break
+            sleep(1)
+        else:
+            pytest.fail("External Parquet refresh did not finish within 180 seconds")
+
+        indexes = app.prepare_index_params()
+        indexes.add_index("embedding", index_type="FLAT", metric_type="L2")
+        app.create_index(collection, indexes, timeout=120)
+        app.load_collection(collection, timeout=120)
+        (count,) = app.query(collection, filter="", output_fields=["count(*)"], consistency_level="Strong", timeout=30)
+        assert sdk_int64(count["count(*)"]) == len(vectors), count
+        return collection, vectors
+    finally:
+        # A retained setup traceback must not pin the source vectors.
+        del table, vectors
 
 
 # Specialized schemas, StructArray fields, and indexes
@@ -903,6 +1002,7 @@ def prepare_running_request_schema_collection(setup, app, variant):
             for row in rows:
                 row["extra"] = None if row["id"] % 2 == 0 else row["id"]
         insert_checked_batch(app, collection, rows)
+        del rows
     app.flush(collection, timeout=120)
     return collection, vectors
 
@@ -961,6 +1061,7 @@ def prepare_running_request_struct_collection(request, app):
             rows[0]["chunks"][1]["value"] = 1
             rows[2]["chunks"][0]["value"] = 1
         insert_checked_batch(app, collection, rows)
+        del rows
     app.flush(collection, timeout=120)
     indexes = app.prepare_index_params()
     indexes.add_index(
@@ -1010,13 +1111,12 @@ def assert_struct_query_rows(rows, expected_ids, embeddings, *, decode_int64=sdk
 @pytest.fixture(scope="class")
 def indexed_searches(request):
     track_dataset_fixture(request)
-    option = request.config.getoption
-    uri = resolve_endpoint(option("--host"), option("--port"), option("--uri"))
+    uri, token = connection_arguments(request.config)
     with ExitStack() as resources:
         clients = []
         for _ in range(2):
             client = MilvusClient(
-                uri=uri, token=option("--token"), dedicated=True, grpc_options={"grpc.use_local_subchannel_pool": 1}
+                uri=uri, token=token, dedicated=True, grpc_options={"grpc.use_local_subchannel_pool": 1}
             )
             resources.enter_context(cleanup_on_exit(client.close))
             clients.append(client)
@@ -1115,6 +1215,7 @@ def prepare_indexed_search(path, setup, target, operator):
         data = samples(min(5000, row_count - first))
         rows = [{"id": first + i, input_field: value} for i, value in enumerate(data)]
         insert_checked_batch(target, collection, rows)
+        del rows, data
     target.flush(collection, timeout=120)
     indexes = target.prepare_index_params()
     indexes.add_index("vector", index_type=index, metric_type=metric, params={"nlist": 64} if path == "ivf" else {})

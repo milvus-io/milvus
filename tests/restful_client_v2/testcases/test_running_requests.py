@@ -8,6 +8,7 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 from fcntl import LOCK_EX, LOCK_NB, LOCK_SH, LOCK_UN, flock
+from math import isfinite
 from pathlib import Path
 from time import monotonic, sleep, time
 from urllib.parse import urlsplit
@@ -19,18 +20,39 @@ import requests
 from pymilvus import MilvusClient, MilvusException
 from utils.constant import CaseLabel
 
+WORKLOAD_ROWS = 30_000
 NQ = 16_384
 TOPK = 10
 
 
-@pytest.fixture(scope="module")
-def running_requests_connection(request):
-    return request.config.getoption("--endpoint"), request.config.getoption("--token")
+class _PrivateArgument(str):
+    def __repr__(self):
+        return "<redacted>"
+
+
+def rest_endpoint(endpoint):
+    endpoint = _PrivateArgument(endpoint)
+    try:
+        parsed = urlsplit(endpoint)
+        # A split token can look like a bare host. Allow proxy segments like /@team,
+        # but reject embedded userinfo and /@host:port before sending the token.
+        if "@" in parsed.query or "@" in parsed.fragment or re.search(r"(?<!/)@|@[^/]*:", parsed.path):
+            raise ValueError
+        parsed = parsed._replace(netloc=parsed.netloc.rsplit("@", 1)[-1], query="", fragment="")
+        if parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.port == 0:
+            raise ValueError
+        if re.search(r"\s", parsed.hostname) or re.search(r"[\x00-\x1f\x7f]", endpoint):
+            raise ValueError
+    except ValueError:
+        # A malformed address can put credentials in the path shown by --showlocals.
+        parsed = None
+        raise ValueError("Invalid REST endpoint, scheme or port. Escape reserved characters or use --token.") from None
+    return parsed.geturl()
 
 
 @pytest.fixture(scope="module")
-def rest(running_requests_connection):
-    return running_requests_rest_client(*running_requests_connection)
+def rest(pytestconfig):
+    return running_requests_rest_client(pytestconfig.getoption("--endpoint"), pytestconfig.getoption("--token"))
 
 
 def check_request_id(request_id, proxy_id):
@@ -55,28 +77,42 @@ def encode_payload(payload):
     return json.dumps(payload, ensure_ascii=True, separators=(",", ":"))
 
 
+class _Authorization(bytes):
+    """Send the same UTF-8 bytes as PyMilvus without exposing them in pytest."""
+
+    def __repr__(self):
+        return "<redacted>"
+
+
 def running_requests_rest_client(endpoint, token):
     # Keep ownership across List and Cancel responses for this client's private workload.
+    endpoint = _PrivateArgument(endpoint)
+    token = _PrivateArgument(token or "")
+    endpoint = rest_endpoint(endpoint)
     task_owners = {}
-    headers = {"Authorization": f"Bearer {token}"} if token else {}
+    headers = {"Authorization": _Authorization(f"Bearer {token}", "utf-8")} if token else {}
 
     def post(path, payload, timeout=10, *, allow_int64=False, trace_id=None):
         trace_headers = {"traceparent": f"00-{trace_id}-{uuid4().hex[:16]}-00"} if trace_id else {}
         started = monotonic()
-        response = requests.post(
-            f"{endpoint.rstrip('/')}/v2/vectordb/{path}",
-            data=encode_payload(payload),
-            headers={
-                "Content-Type": "application/json",
-                **headers,
-                **trace_headers,
-                "Accept-Type-Allow-Int64": str(allow_int64).lower(),
-            },
-            timeout=timeout,
-            # Preserve the configured identity even when Requests finds netrc credentials.
-            auth=lambda request: request,
-            allow_redirects=False,
-        )
+        try:
+            response = requests.post(
+                f"{endpoint.rstrip('/')}/v2/vectordb/{path}",
+                data=encode_payload(payload),
+                headers={
+                    "Content-Type": "application/json",
+                    **headers,
+                    **trace_headers,
+                    "Accept-Type-Allow-Int64": str(allow_int64).lower(),
+                },
+                timeout=timeout,
+                # Preserve the configured identity even when Requests finds netrc credentials.
+                auth=lambda request: request,
+                allow_redirects=False,
+            )
+        except requests.RequestException as error:
+            # HTTP frames can expose raw Authorization bytes in pytest and JUnit.
+            raise error.with_traceback(None) from None
         # Let cleanup recheck ownership before retrying a potentially committed Drop.
         if path in ("collections/describe", "collections/drop"):
             if response.status_code == 408:
@@ -252,9 +288,9 @@ def probe_succeeded(response):
 
 
 @pytest.fixture(scope="module")
-def expected_request_user(running_requests_connection):
+def expected_request_user(pytestconfig):
     # The REST server ignores even explicit credentials when authorization is disabled.
-    endpoint, token = running_requests_connection
+    endpoint = rest_endpoint(pytestconfig.getoption("--endpoint"))
     probe = requests.post(
         f"{endpoint.rstrip('/')}/v2/vectordb/requests/running/list",
         json={"collectionName": f"missing_{uuid4().hex}"},
@@ -265,7 +301,7 @@ def expected_request_user(running_requests_connection):
     if probe_succeeded(probe):
         return ""
     assert probe.status_code == 401, f"Unexpected unauthenticated running/list response: {probe.status_code}"
-    return explicit_user(token)
+    return explicit_user(pytestconfig.getoption("--token"))
 
 
 def live_search_row(rows, call=None):
@@ -341,8 +377,76 @@ def rest_workload_slot(directory):
         pytest.fail("Timed out waiting for the REST running-request workload slot")
 
 
-class CollectionLimitExceeded(AssertionError):
-    """The server rejected this collection before creating it."""
+class CollectionCreateRejected(AssertionError):
+    """The server rejected this request before creating a collection."""
+
+    def __init__(self, reply):
+        super().__init__(reply)
+        self.phase = "quota_exceeded" if reply["code"] == 102 else "limiter_rejected"
+
+
+def create_outcome_uncertain(state):
+    return not state["ready"] and state.get("recovery") not in (
+        "dropping",
+        "dropped",
+        "quota_exceeded",
+        "limiter_rejected",
+    )
+
+
+class CleanupStopped(RuntimeError):
+    """A final ownership or visibility decision that must not be retried."""
+
+
+def cleanup_error_summary(error):
+    # HTTP exceptions can include URLs, headers and server-controlled response text.
+    if isinstance(error, CleanupStopped):
+        return str(error)
+    if isinstance(error, requests.HTTPError) and error.response is not None:
+        return f"HTTP {error.response.status_code}"
+    if isinstance(error, MilvusException) and type(error.code) is int:
+        return f"Milvus code {error.code}"
+    return type(error).__name__
+
+
+def save_workload_state(record, state):
+    pending = record.with_suffix(".tmp")
+    pending.write_text(json.dumps(state))
+    pending.replace(record)
+
+
+def reconcile_rest_workload(directory, config):
+    """Recover only this run's abandoned collection after xdist teardown."""
+    with (directory / "running-requests.users").open("a") as lease:
+        # A terminated worker can still hold the lease briefly after xdist returns.
+        release_deadline = monotonic() + 3
+        while True:
+            try:
+                flock(lease, LOCK_EX | LOCK_NB)
+                break
+            except BlockingIOError:
+                if monotonic() >= release_deadline:
+                    raise RuntimeError("Refusing cleanup while a REST worker still holds the lease") from None
+                sleep(0.05)
+        client = running_requests_rest_client(config.getoption("--endpoint"), config.getoption("--token"))
+        deadline = monotonic() + 95
+
+        def bounded_call(path, payload, timeout):
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                raise RuntimeError("REST controller cleanup budget exhausted")
+            return client(path, payload, timeout=min(timeout, remaining))
+
+        failures = []
+        for name in ("running-requests.json", "running-requests.failed"):
+            record = directory / name
+            if not record.exists():
+                continue
+            try:
+                RestWorkload.cleanup_state(record, bounded_call)
+            except Exception as error:
+                failures.append(f"{name}: {cleanup_error_summary(error)}")
+        return failures
 
 
 class RestWorkload:
@@ -355,33 +459,53 @@ class RestWorkload:
         self.stopping = directory / "running-requests.stopping"
         self.directory = directory
         self.state = directory / "running-requests.json"
-        self.data = None
         # All workers collect before scheduling. Even a late user needs a lease.
         self.lease = (directory / "running-requests.users").open("a")
         flock(self.lease, LOCK_SH)
 
     def save(self, state):
-        pending = self.state.with_suffix(".tmp")
-        pending.write_text(json.dumps(state))
-        pending.replace(self.state)
+        save_workload_state(self.state, state)
 
     def cleanup(self, rest):
-        if not self.state.exists():
-            return
-        state = json.loads(self.state.read_text())
         try:
-            drop_rest_collection(
-                rest,
-                state["collection"],
-                state["owner"],
-                uncertain=not (state["ready"] or state.get("recovery") in ("dropping", "dropped", "quota_exceeded")),
-                phase=state.get("recovery"),
-                create_deadline=state.get("check_until"),
-            )
-        except Exception:
-            self.state.replace(self.state.with_suffix(".failed"))
+            self.cleanup_state(self.state, rest)
+        except Exception as error:
+            if isinstance(error, CleanupStopped) or isinstance(error.__cause__, CleanupStopped):
+                # Hand off the verdict, not another round of lookups, to xdist.
+                state = json.loads(self.state.read_text())
+                state["cleanup_stopped"] = True
+                save_workload_state(self.state, state)
+            failed = self.state.with_suffix(".failed")
+            if self.state.exists() and not failed.exists():
+                self.state.replace(failed)
             raise
-        self.state.unlink()
+
+    @staticmethod
+    def cleanup_state(record, rest):
+        if not record.exists():
+            return
+        state = json.loads(record.read_text())
+        if not re.fullmatch(r"running_requests_[0-9a-f]{32}", state["collection"]) or not re.fullmatch(
+            r"[0-9a-f]{32}", state["owner"]
+        ):
+            raise ValueError("Invalid REST running-request ownership record")
+        phase = state.get("recovery")
+        uncertain = create_outcome_uncertain(state)
+        if state.get("cleanup_stopped"):
+            raise CleanupStopped(f"Worker could not verify creation or ownership of {state['collection']}")
+        if uncertain and state.get("check_until") is None:
+            # A killed worker and its controller share one visibility window.
+            state["check_until"] = monotonic() + 60
+            save_workload_state(record, state)
+        drop_rest_collection(
+            rest,
+            state["collection"],
+            state["owner"],
+            uncertain=uncertain,
+            phase=phase,
+            create_deadline=state.get("check_until"),
+            on_cleaned=record.unlink,
+        )
 
     @pytest.hookimpl(tryfirst=True)
     def pytest_runtest_logreport(self, report):
@@ -396,10 +520,8 @@ class RestWorkload:
                 if self.state.exists():
                     option = self.config.getoption
                     self.cleanup(running_requests_rest_client(option("--endpoint"), option("--token")))
-        except (Exception, pytest.fail.Exception):
-            report.sections.append(
-                ("REST running-request cleanup", str(pytest.ExceptionInfo.from_current().getrepr(style="short")))
-            )
+        except (Exception, pytest.fail.Exception) as error:
+            report.sections.append(("REST running-request cleanup", cleanup_error_summary(error)))
 
     def pytest_sessionfinish(self, session):
         # An item's teardown can precede its retry. Only the last session
@@ -414,7 +536,12 @@ class RestWorkload:
                 option = session.config.getoption
                 try:
                     self.cleanup(running_requests_rest_client(option("--endpoint"), option("--token")))
-                except Exception:
+                except Exception as error:
+                    if hasattr(session.config, "workerinput") and (
+                        isinstance(error, CleanupStopped) or isinstance(error.__cause__, CleanupStopped)
+                    ):
+                        # The controller reports this persisted failure once, including in JUnit.
+                        return
                     if session.exitstatus == pytest.ExitCode.OK:
                         session.exitstatus = pytest.ExitCode.TESTS_FAILED
                     # xdist can discard sessionfinish exceptions. This worker may have no
@@ -424,7 +551,7 @@ class RestWorkload:
                             nodeid="REST running-request cleanup",
                             outcome="failed",
                             result=None,
-                            longrepr=str(pytest.ExceptionInfo.from_current().getrepr(style="short")),
+                            longrepr=cleanup_error_summary(error),
                         )
                     )
 
@@ -447,8 +574,7 @@ def rest_workload(request, tmp_path_factory):
     if shared is None:
         shared = RestWorkload(tmp_path_factory.mktemp("running-requests"))
         plugins.register(shared, "running-requests-workload")
-    yield shared
-    shared.data = None
+    return shared
 
 
 @pytest.fixture
@@ -472,7 +598,7 @@ def rest_search_workload(rest, single_proxy_id, rest_workload):
             phase = state.get("recovery")
             if phase is None:
                 state["recovery"] = "checking"
-                state["check_until"] = monotonic() + 60
+                state.setdefault("check_until", monotonic() + 60)
             shared.save(state)
 
             def mark_recovery_drop(status):
@@ -483,7 +609,7 @@ def rest_search_workload(rest, single_proxy_id, rest_workload):
                 rest,
                 state["collection"],
                 state["owner"],
-                uncertain=phase not in ("dropping", "dropped"),
+                uncertain=create_outcome_uncertain(state),
                 phase=phase,
                 create_deadline=state.get("check_until"),
                 mark_recovery_drop=mark_recovery_drop,
@@ -501,19 +627,18 @@ def rest_search_workload(rest, single_proxy_id, rest_workload):
             # The previous worker died while holding the slot. Its Search may still be live.
             listed = successful(rest, "requests/running/list", {"collectionName": state["collection"]})
             assert single_node_id(listed) == single_proxy_id and not listed["requests"], listed
-        if shared.data is None or shared.data[0]["collectionName"] != state["collection"]:
-            shared.data = None
-            try:
-                shared.data = prepare_rest_search_workload(rest, single_proxy_id, state)
-            except CollectionLimitExceeded:
-                state["recovery"] = "quota_exceeded"
-                shared.save(state)
-                raise
+        # Share the collection, but keep the large query payload local to this item.
+        try:
+            workload = prepare_rest_search_workload(rest, single_proxy_id, state)
+        except CollectionCreateRejected as error:
+            state["recovery"] = error.phase
+            shared.save(state)
+            raise
         state.update(ready=True, active=True)
         shared.save(state)
         shared.in_use = True
         try:
-            yield shared.data
+            yield workload
         finally:
             shared.in_use = False
             if shared.state.exists():
@@ -522,7 +647,16 @@ def rest_search_workload(rest, single_proxy_id, rest_workload):
 
 
 def drop_owned_resource(
-    lookup, drop, *, resource, uncertain, drop_timeout, mark_recovery_drop=None, phase=None, create_deadline=None
+    lookup,
+    drop,
+    *,
+    resource,
+    uncertain,
+    drop_timeout,
+    mark_recovery_drop=None,
+    phase=None,
+    create_deadline=None,
+    on_cleaned=None,
 ):
     """Recheck ownership before each Drop, including after a lost response."""
     if uncertain and create_deadline is None:
@@ -545,7 +679,7 @@ def drop_owned_resource(
             if not uncertain:
                 return
             if remaining <= 0:
-                raise RuntimeError(f"Create outcome unresolved for collection {resource}")
+                raise CleanupStopped(f"Create outcome unresolved for collection {resource}")
             sleep(min(0.5, max(0, deadline - monotonic())))
         uncertain = False
         if phase == "confirm":
@@ -614,12 +748,15 @@ def drop_owned_resource(
             retried[phase] += 1
             logging.warning("Rechecking REST cleanup after transient %s failure for %s", phase, resource)
             sleep(0.1 * retried[phase])
+    if on_cleaned is not None:
+        # A recovered RPC error still fails the test, but no Drop remains pending.
+        on_cleaned()
     if first_error is not None and mark_recovery_drop is None:
         raise first_error
 
 
 def drop_rest_collection(
-    rest, collection, owner, *, uncertain, mark_recovery_drop=None, phase=None, create_deadline=None
+    rest, collection, owner, *, uncertain, mark_recovery_drop=None, phase=None, create_deadline=None, on_cleaned=None
 ):
     filters = {"collectionName": collection}
 
@@ -634,7 +771,7 @@ def drop_rest_collection(
         if info["code"] == 100:
             return False
         if info["data"].get("description") != owner:
-            raise RuntimeError(f"Refusing to drop collection {collection} without its test owner marker")
+            raise CleanupStopped(f"Refusing to drop collection {collection} without its test owner marker")
         return True
 
     drop_owned_resource(
@@ -646,6 +783,7 @@ def drop_rest_collection(
         mark_recovery_drop=mark_recovery_drop,
         phase=phase,
         create_deadline=create_deadline,
+        on_cleaned=on_cleaned,
     )
 
 
@@ -653,62 +791,73 @@ def prepare_rest_search_workload(rest, node_id, state):
     collection = state["collection"]
     filters = {"collectionName": collection}
     generator = np.random.default_rng(1113)
-    inserted_vectors = generator.random((30_000, 128), dtype=np.float32)
+    inserted_vectors = generator.random((WORKLOAD_ROWS, 128), dtype=np.float32)
     batch_size = 5000
-    if not state["ready"]:
-        load_rest_collection(rest, filters, state["owner"], inserted_vectors, batch_size)
+    try:
+        if not state["ready"]:
+            load_rest_collection(rest, filters, state["owner"], inserted_vectors, batch_size)
 
-    vectors = generator.random((NQ, 128), dtype=np.float32).astype("float64").round(6).tolist()
-    probe = np.asarray(vectors[0], dtype=np.float32).astype(np.float64)
-    distances = np.empty(len(inserted_vectors), dtype=np.float64)
-    for start in range(0, len(inserted_vectors), batch_size):
-        batch = slice(start, start + batch_size)
-        differences = inserted_vectors[batch] - probe
-        distances[batch] = np.einsum("ij,ij->i", differences, differences)
-    top_ids = np.argsort(distances)[:TOPK]
-    expected = ([str(pk) for pk in top_ids], distances[top_ids])
+        vectors = generator.random((NQ, 128), dtype=np.float32).astype("float64").round(6).tolist()
+        probe = np.asarray(vectors[0], dtype=np.float32).astype(np.float64)
+        distances = np.empty(len(inserted_vectors), dtype=np.float64)
+        for start in range(0, len(inserted_vectors), batch_size):
+            batch = slice(start, start + batch_size)
+            differences = inserted_vectors[batch] - probe
+            distances[batch] = np.einsum("ij,ij->i", differences, differences)
+        top_ids = np.argsort(distances)[:TOPK]
+        expected = ([str(pk) for pk in top_ids], distances[top_ids])
+    finally:
+        del inserted_vectors
     return filters, node_id, vectors, expected
 
 
 def load_rest_collection(rest, filters, owner, inserted_vectors, batch_size):
     collection = filters["collectionName"]
-    reply = rest(
-        "collections/create",
-        {
-            "collectionName": collection,
-            "description": owner,
-            "consistencyLevel": "Strong",
-            "schema": {
-                "autoId": False,
-                "enableDynamicField": False,
-                "fields": [
-                    {"fieldName": "id", "dataType": "Int64", "isPrimary": True},
-                    {"fieldName": "vector", "dataType": "FloatVector", "elementTypeParams": {"dim": "128"}},
+    try:
+        reply = rest(
+            "collections/create",
+            {
+                "collectionName": collection,
+                "description": owner,
+                "consistencyLevel": "Strong",
+                "schema": {
+                    "autoId": False,
+                    "enableDynamicField": False,
+                    "fields": [
+                        {"fieldName": "id", "dataType": "Int64", "isPrimary": True},
+                        {"fieldName": "vector", "dataType": "FloatVector", "elementTypeParams": {"dim": "128"}},
+                    ],
+                },
+                "indexParams": [
+                    {"fieldName": "vector", "indexName": "vector_index", "indexType": "FLAT", "metricType": "L2"},
                 ],
             },
-            "indexParams": [
-                {"fieldName": "vector", "indexName": "vector_index", "indexType": "FLAT", "metricType": "L2"},
-            ],
-        },
-        timeout=120,
-    )
-    if reply["code"] == 102:
-        raise CollectionLimitExceeded(reply)
-    assert reply["code"] == 0, reply
-    for start in range(0, len(inserted_vectors), batch_size):
-        batch = inserted_vectors[start : start + batch_size]
-        vectors = batch.tolist()
-        inserted = successful(
-            rest,
-            "entities/insert",
-            {**filters, "data": [{"id": start + i, "vector": v} for i, v in enumerate(vectors)]},
-            timeout=60,
+            timeout=120,
         )
-        assert type(inserted["insertCount"]) is int and inserted["insertCount"] == len(batch), start
-        # The fixture sends Accept-Type-Allow-Int64=false. Do not require insertion order.
-        ids = inserted["insertIds"]
-        assert isinstance(ids, list) and len(ids) == len(batch), start
-        assert set(ids) == {str(pk) for pk in range(start, start + len(batch))}, start
+        # Only the Create HTTP limiter runs before dispatch. Later writes can fail after creation.
+        if reply["code"] == 102 or (
+            reply["code"] == 1807 and reply["message"].startswith("request is rejected by limiter, error: ")
+        ):
+            raise CollectionCreateRejected(reply)
+        assert reply["code"] == 0, reply
+        for start in range(0, len(inserted_vectors), batch_size):
+            stop = min(start + batch_size, len(inserted_vectors))
+            payload = {
+                **filters,
+                "data": [{"id": start + i, "vector": v} for i, v in enumerate(inserted_vectors[start:stop].tolist())],
+            }
+            try:
+                inserted = successful(rest, "entities/insert", payload, timeout=60)
+            finally:
+                # This private, synchronous request can also be held by HTTP traceback frames.
+                payload.pop("data", None)
+            assert type(inserted["insertCount"]) is int and inserted["insertCount"] == stop - start, start
+            # The fixture sends Accept-Type-Allow-Int64=false. Do not require insertion order.
+            ids = inserted["insertIds"]
+            assert isinstance(ids, list) and len(ids) == stop - start, start
+            assert set(ids) == {str(pk) for pk in range(start, stop)}, start
+    finally:
+        del inserted_vectors
     successful(rest, "collections/flush", filters, timeout=120)
     successful(rest, "collections/load", filters, timeout=120)
     deadline = monotonic() + 120
@@ -915,6 +1064,66 @@ def test_rest_list_live_request_snapshot_and_elapsed_filter(rest, rest_search_wo
     pytest.fail("Search completed normally before the snapshot checks finished on both attempts")
 
 
+def check_completed_search(outcome, vectors):
+    nq = len(vectors)
+    assert type(outcome["code"]) is int and outcome["code"] == 0, search_summary(outcome)
+    topks = outcome["topks"]
+    assert isinstance(topks, list) and len(topks) == nq, search_summary(outcome)
+    assert all(type(k) is int and k == TOPK for k in topks), search_summary(outcome)
+    data = outcome["data"]
+    assert isinstance(data, list) and len(data) == TOPK * nq, search_summary(outcome)
+    try:
+        ids = np.empty((nq, TOPK), dtype=np.int64)
+        scores = np.empty((nq, TOPK), dtype=np.float64)
+        for start in range(0, len(data), TOPK):
+            seen = set()
+            previous = 0
+            for rank, hit in enumerate(data[start : start + TOPK]):
+                assert isinstance(hit, dict), (start, hit)
+                pk = hit["id"]
+                assert isinstance(pk, str) and pk.isascii() and pk.isdecimal(), hit
+                pk = int(pk)
+                assert pk < WORKLOAD_ROWS and pk not in seen, hit
+                seen.add(pk)
+                score = hit["distance"]
+                assert type(score) in (int, float) and isfinite(score) and score >= previous, hit
+                previous = score
+                ids[start // TOPK, rank] = pk
+                scores[start // TOPK, rank] = score
+
+        # Bound the distance matrix to one batch. Mask returned IDs so a tied
+        # cutoff is legal but a missing nearer neighbor cannot authorize a retry.
+        stored = np.random.default_rng(1113).random((WORKLOAD_ROWS, 128), dtype=np.float32)
+        stored -= 0.5
+        norms = np.einsum("ij,ij->i", stored, stored)
+        block = np.empty((64, WORKLOAD_ROWS), dtype=np.float32)
+        for start in range(0, nq, len(block)):
+            batch = slice(start, start + len(block))
+            probes = np.asarray(vectors[batch], dtype=np.float32) - 0.5
+            distances = block[: len(probes)]
+            np.dot(probes, stored.T, out=distances)
+            distances *= -2
+            distances += norms
+            distances += np.einsum("ij,ij->i", probes, probes)[:, None]
+            expected = np.take_along_axis(distances, ids[batch], axis=1)
+            # A failed comparison can retain its inputs in NumPy's traceback.
+            np.testing.assert_allclose(
+                scores[batch].copy(), expected, rtol=1e-5, atol=1e-5, err_msg=f"probe batch {start}"
+            )
+            np.put_along_axis(distances, ids[batch], np.inf, axis=1)
+            cutoff = expected.max(axis=1)
+            # Compare reconstructed ranks with float32 rounding slack, not wire score tolerance.
+            assert np.all(np.maximum.accumulate(expected, axis=1) <= expected + 64 * np.spacing(expected)), (
+                f"L2 rank inversion in batch {start}"
+            )
+            slack = 64 * np.spacing(cutoff)
+            missing = np.flatnonzero(distances.min(axis=1) < cutoff - slack)
+            assert not missing.size, f"Search omitted a closer row for probes {start + missing[:10]}"
+    finally:
+        # A retained pytest traceback must not pin the distance buffers, including views.
+        ids = scores = stored = norms = block = distances = probes = expected = None
+
+
 def cancel_after_filter_checks(rest, rest_search_workload, expected_request_user, interval):
     filters, node_id, vectors, _ = rest_search_workload
     trace_id = uuid4().hex
@@ -942,14 +1151,7 @@ def cancel_after_filter_checks(rest, rest_search_workload, expected_request_user
             # Recheck the private collection without the filters under test first.
             remaining = records()
             assert not remaining, ("Search still registered", remaining)
-            outcome = call.result(timeout=2)
-            assert outcome["code"] == 0, search_summary(outcome)
-            topks = outcome["topks"]
-            assert isinstance(topks, list) and len(topks) == len(vectors), search_summary(outcome)
-            assert all(type(k) is int and k == TOPK for k in topks), search_summary(outcome)
-            assert isinstance(outcome["data"], list) and len(outcome["data"]) == TOPK * len(vectors), search_summary(
-                outcome
-            )
+            check_completed_search(call.result(timeout=2), vectors)
 
         deadline = monotonic() + 30
         first = None
@@ -1126,9 +1328,7 @@ def test_rest_cancel_unknown_id_boundaries(rest, single_proxy_id):
 
 @pytest.mark.tags(CaseLabel.L1)
 @pytest.mark.xdist_group("test_running_requests_workload")
-def test_rest_exact_running_id_and_task_id_wire_types(
-    rest, rest_search_workload, running_requests_connection, expected_request_user
-):
+def test_rest_exact_running_id_and_task_id_wire_types(rest, rest_search_workload, pytestconfig, expected_request_user):
     filters, node_id, vectors, _ = rest_search_workload
     trace_id = uuid4().hex
     expr = "id >= 0"
@@ -1141,7 +1341,8 @@ def test_rest_exact_running_id_and_task_id_wire_types(
         assert single_node_id(data) == node_id
         return data["requests"]
 
-    endpoint, token = running_requests_connection
+    endpoint = rest_endpoint(pytestconfig.getoption("--endpoint"))
+    token = _PrivateArgument(pytestconfig.getoption("--token") or "")
     sdk = MilvusClient(uri=sdk_endpoint_for_rest(endpoint), token=token, dedicated=True)
     try:
         with running_search(
