@@ -1778,8 +1778,7 @@ def create_udf(context):
                 assert error.code == 1100, error
             self._assert_pyudf_recovery(client, name, resource)
 
-    @pytest.mark.xdist_group(name="rbac_serial")
-    @pytest.mark.tags(CaseLabel.L3, "pyudf")
+    @pytest.mark.tags(CaseLabel.L1, CaseLabel.RBAC, "pyudf")
     def test_pyudf_search_privileges_follow_grant_and_revoke(self, tmp_path, minio_host, minio_bucket):
         """target: Search and resource privileges; method: grant/revoke on same user; expected: isolation and recovery."""
         # Preconditions: function.pyUDF.enabled=true, common.fileResource.mode.proxy=sync,
@@ -1981,8 +1980,7 @@ def create_udf(context):
         assert [h["distance"] for h in hits] == pytest.approx([60 * scale, 40 * scale, 20 * scale])
         assert [TestMilvusClientPyUDF._hit_field(h, "ts") for h in hits] == [30 * scale, 20 * scale, 10 * scale]
 
-    @pytest.mark.xdist_group(name="rbac_serial")
-    @pytest.mark.tags(CaseLabel.L3, "pyudf")
+    @pytest.mark.tags(CaseLabel.L1, CaseLabel.RBAC, "pyudf")
     @pytest.mark.parametrize("credential", ["missing", "malformed", "wrong_password"])
     def test_pyudf_security_rpc_authentication(self, tmp_path, minio_host, minio_bucket, credential):
         """target: four public RPC auth gates; method: raw requests; expected: denial and intact assets."""
@@ -2040,8 +2038,7 @@ def create_udf(context):
                     assert resources[resource] == path and candidate not in resources
                     self._assert_pyudf_recovery(root, name, resource)
 
-    @pytest.mark.xdist_group(name="rbac_serial")
-    @pytest.mark.tags(CaseLabel.L3, "pyudf")
+    @pytest.mark.tags(CaseLabel.L1, CaseLabel.RBAC, "pyudf")
     @pytest.mark.parametrize("surface", ["sdk", "rest"])
     def test_pyudf_security_collection_scope_and_revocation(self, tmp_path, minio_host, minio_bucket, surface):
         """target: collection-scoped Search; method: A/B and revoke; expected: exact A, denied B, intact peer."""
@@ -2158,8 +2155,7 @@ def create_udf(context):
                         self._search_with_synced_resource(owner, b, self._pyudf_chain(resource_b))[0], scale=10
                     )
 
-    @pytest.mark.xdist_group(name="rbac_serial")
-    @pytest.mark.tags(CaseLabel.L3, "pyudf")
+    @pytest.mark.tags(CaseLabel.L1, CaseLabel.RBAC, "pyudf")
     def test_pyudf_security_resource_manager_has_no_search_privilege(self, tmp_path, minio_host, minio_bucket):
         """target: management/execution separation; method: grant only resources; expected: Search denied."""
         # Preconditions: function.pyUDF.enabled=true, common.fileResource.mode.proxy=sync,
@@ -2338,8 +2334,7 @@ def create_udf(context):
         record_property("worker_tcp_code", observed["worker_rpc"])
         record_property("scope", "supplied endpoint; bind it to a recorded Pod IP to certify the Pod boundary")
 
-    @pytest.mark.xdist_group(name="rbac_serial")
-    @pytest.mark.tags(CaseLabel.L3, "pyudf")
+    @pytest.mark.tags(CaseLabel.L1, CaseLabel.RBAC, "pyudf")
     def test_pyudf_security_database_scope_with_colliding_names(self, tmp_path, minio_host, minio_bucket):
         """target: database-scoped Search; method: identical names and separate grants; expected: exact scoped data."""
         # Preconditions: function.pyUDF.enabled=true, common.fileResource.mode.proxy=sync,

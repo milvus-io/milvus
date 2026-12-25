@@ -8,6 +8,8 @@ extraConfigFiles:
       fileResource:
         mode:
           proxy: sync
+      security:
+        authorizationEnabled: true
 
 metrics:
   serviceMonitor:

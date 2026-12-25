@@ -1477,7 +1477,7 @@ class TestRenameCollection(TestBase):
         assert name not in all_collections
 
 
-@pytest.mark.tags(CaseLabel.RBAC)
+@pytest.mark.tags(CaseLabel.L1, CaseLabel.RBAC)
 class TestCollectionWithAuth(TestBase):
     def test_drop_collections_with_invalid_api_key(self):
         """
@@ -1551,9 +1551,8 @@ class TestCollectionWithAuth(TestBase):
             rsp = client.collection_create(payload)
             assert rsp["code"] == 0
             name_list.append(name)
-        client = self.collection_client
-        client.api_key = "illegal_api_key"
-        rsp = client.collection_list()
+        illegal_client = CollectionClient(self.endpoint, "illegal_api_key")
+        rsp = illegal_client.collection_list()
         assert rsp["code"] == 1800
 
     def test_create_collections_with_invalid_api_key(self):
@@ -1564,13 +1563,12 @@ class TestCollectionWithAuth(TestBase):
         """
         name = gen_collection_name()
         dim = 128
-        client = self.collection_client
-        client.api_key = "illegal_api_key"
+        illegal_client = CollectionClient(self.endpoint, "illegal_api_key")
         payload = {
             "collectionName": name,
             "dimension": dim,
         }
-        rsp = client.collection_create(payload)
+        rsp = illegal_client.collection_create(payload)
         assert rsp["code"] == 1800
 
 

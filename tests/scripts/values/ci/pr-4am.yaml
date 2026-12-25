@@ -14,6 +14,8 @@ extraConfigFiles:
       fileResource:
         mode:
           proxy: sync
+      security:
+        authorizationEnabled: true
     indexCoord:
       scheduler:
         interval: 100

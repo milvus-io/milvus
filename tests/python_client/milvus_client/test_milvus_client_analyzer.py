@@ -478,8 +478,10 @@ class TestMilvusClientAnalyzer(TestMilvusClientV2Base):
                 tokens = result.tokens
             else:
                 endpoint = cf.param_info.param_uri or f"http://{cf.param_info.param_host}:{cf.param_info.param_port}"
+                headers = {"Authorization": f"Bearer {cf.param_info.param_token}"} if cf.param_info.param_token else {}
                 response = requests.post(
                     endpoint + "/v2/vectordb/common/run_analyzer",
+                    headers=headers,
                     json={
                         "text": ["Hello world"],
                         "collectionName": name,

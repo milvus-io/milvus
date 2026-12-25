@@ -2299,7 +2299,7 @@ class TestMilvusClientFileResourceRBAC(FileResourceTestBase):
             except Exception:
                 pass
 
-    @pytest.mark.tags(CaseLabel.RBAC)
+    @pytest.mark.tags(CaseLabel.L1, CaseLabel.RBAC)
     def test_rbac_unprivileged_user_cannot_add(self, rbac_actors, file_resource_env):
         """
         target: without PrivilegeAddFileResource, add_file_resource is denied
@@ -2314,7 +2314,7 @@ class TestMilvusClientFileResourceRBAC(FileResourceTestBase):
             check_task=CheckTasks.check_permission_deny,
         )
 
-    @pytest.mark.tags(CaseLabel.RBAC)
+    @pytest.mark.tags(CaseLabel.L1, CaseLabel.RBAC)
     def test_rbac_unprivileged_user_cannot_remove(self, rbac_actors, file_resource_env):
         """
         target: without PrivilegeRemoveFileResource, remove is denied even for an
@@ -2327,7 +2327,7 @@ class TestMilvusClientFileResourceRBAC(FileResourceTestBase):
         self.add_file_resource(root_client, res_name, JIEBA_DICT_PATH)
         self.remove_file_resource(user_client, res_name, check_task=CheckTasks.check_permission_deny)
 
-    @pytest.mark.tags(CaseLabel.RBAC)
+    @pytest.mark.tags(CaseLabel.L1, CaseLabel.RBAC)
     def test_rbac_granted_add_privilege_succeeds(self, rbac_actors, file_resource_env):
         """
         target: after granting PrivilegeAddFileResource, add succeeds
@@ -2343,7 +2343,7 @@ class TestMilvusClientFileResourceRBAC(FileResourceTestBase):
         listed = {r.name for r in self.list_file_resources(root_client)[0]}
         assert res_name in listed
 
-    @pytest.mark.tags(CaseLabel.RBAC)
+    @pytest.mark.tags(CaseLabel.L1, CaseLabel.RBAC)
     def test_rbac_add_granted_but_remove_not(self, rbac_actors, file_resource_env):
         """
         target: AddFileResource and RemoveFileResource are separate privileges
@@ -2358,7 +2358,7 @@ class TestMilvusClientFileResourceRBAC(FileResourceTestBase):
         self.add_file_resource(user_client, res_name, JIEBA_DICT_PATH)
         self.remove_file_resource(user_client, res_name, check_task=CheckTasks.check_permission_deny)
 
-    @pytest.mark.tags(CaseLabel.RBAC)
+    @pytest.mark.tags(CaseLabel.L1, CaseLabel.RBAC)
     def test_rbac_list_requires_list_privilege(self, rbac_actors, file_resource_env):
         """
         target: list_file_resources is gated by PrivilegeListFileResources

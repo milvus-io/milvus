@@ -5517,7 +5517,7 @@ class TestDeleteVectorNegative(TestBase):
         assert "can't find collection" in rsp["message"]
 
 
-@pytest.mark.tags(CaseLabel.RBAC)
+@pytest.mark.tags(CaseLabel.L1, CaseLabel.RBAC)
 class TestVectorWithAuth(TestBase):
     def test_upsert_vector_with_invalid_api_key(self):
         """
@@ -5548,9 +5548,8 @@ class TestVectorWithAuth(TestBase):
         }
         body_size = sys.getsizeof(json.dumps(payload))
         logger.info(f"body size: {body_size / 1024 / 1024} MB")
-        client = self.vector_client
-        client.api_key = "invalid_api_key"
-        rsp = client.vector_insert(payload)
+        illegal_client = self.vector_client.__class__(self.endpoint, "invalid_api_key")
+        rsp = illegal_client.vector_insert(payload)
         assert rsp["code"] == 1800
 
     def test_insert_vector_with_invalid_api_key(self):
@@ -5582,9 +5581,8 @@ class TestVectorWithAuth(TestBase):
         }
         body_size = sys.getsizeof(json.dumps(payload))
         logger.info(f"body size: {body_size / 1024 / 1024} MB")
-        client = self.vector_client
-        client.api_key = "invalid_api_key"
-        rsp = client.vector_insert(payload)
+        illegal_client = self.vector_client.__class__(self.endpoint, "invalid_api_key")
+        rsp = illegal_client.vector_insert(payload)
         assert rsp["code"] == 1800
 
     def test_delete_vector_with_invalid_api_key(self):
@@ -5615,9 +5613,8 @@ class TestVectorWithAuth(TestBase):
         logger.info(f"ids: {len(ids)}")
         # delete by id list
         payload = {"collectionName": name, "filter": f"uid in {uids}"}
-        client = self.vector_client
-        client.api_key = "invalid_api_key"
-        rsp = client.vector_delete(payload)
+        illegal_client = self.vector_client.__class__(self.endpoint, "invalid_api_key")
+        rsp = illegal_client.vector_delete(payload)
         assert rsp["code"] == 1800
 
 
