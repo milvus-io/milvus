@@ -9,6 +9,8 @@
 # is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express
 # or implied. See the License for the specific language governing permissions and limitations under the License.
 
+FROM ghcr.io/astral-sh/uv:0.11.23 AS uv
+
 FROM nvidia/cuda:11.8.0-devel-ubuntu20.04
 
 ARG TARGETARCH
@@ -25,7 +27,22 @@ RUN apt-get update && apt-get install -y --no-install-recommends wget curl ca-ce
     apt-get remove --purge -y && \
     rm -rf /var/lib/apt/lists/*
 
-RUN pip3 install conan==2.25.1
+COPY --from=uv /uv /usr/local/bin/uv
+ENV UV_PYTHON_INSTALL_DIR=/opt/uv/python
+ENV UV_PYTHON_BIN_DIR=/usr/local/bin
+ENV UV_TOOL_DIR=/opt/uv/tools
+ENV UV_TOOL_BIN_DIR=/usr/local/bin
+ENV PYTHON=python3.12
+# cuda-tile is the cuTile kernel generator that the cuVS GPU backend (the
+# default knowhere index engine with WITH_GPU=ON) requires at configure time.
+# cuda-tile 1.9.0 requires Python >=3.11, but the base image's pip3 is
+# Python 3.8, so install it into a standalone Python 3.12 provided by uv.
+RUN uv python install 3.12.13 && \
+    ln -s /usr/local/bin/python3.12 /usr/local/bin/python3 && \
+    uv pip install --python python3.12 --system --break-system-packages \
+        setuptools==80.9.0 wheel==0.45.1 \
+        'cuda-tile[tileiras]==1.9.0' && \
+    pip3 install conan==2.33.0
 
 # Install openblas
 # RUN wget https://github.com/xianyi/OpenBLAS/archive/v0.3.21.tar.gz && \
