@@ -811,7 +811,8 @@ func (s *Scheduler) retryAdmissionLocked(t *task, err error) {
 		if t.retry.oversizedRefusals >= 2 {
 			s.exclusive, s.draining = t, oversized
 			t.retry.at = time.Now().Add(time.Second)
-			// A resize can race with Admit before this drain becomes visible.
+			// A limit hint can arrive during Admit, before the drain is visible.
+			// Releases also carry the current limit, so recheck even if it did not grow.
 			if s.unclaimed.LimitBytes != 0 || s.claimedBytes.LimitBytes != 0 {
 				t.retry.at = time.Now()
 			}

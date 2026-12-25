@@ -15,7 +15,7 @@ owns each reservation independently of the native plan lifetime.
 | --- | --- |
 | `queryNode.load.scheduler.maxPendingPlans` | Plans being prepared or waiting to start execution. Unlimited by default. |
 | `queryNode.load.poolSizeFactor` | Concurrent admissions and executions sharing Go LoadPool slots. It also sizes the C++ LoadCPUExecutor. |
-| `queryNode.load.pacer.maxInflightRatio` | Static ceiling for estimated added bytes of provisional and admitted loads. Defaults to `0.6` (60% of QueryNode memory). Set to `0` to disable byte limiting. |
+| `queryNode.load.pacer.maxInflightRatio` | Static ceiling for estimated added bytes of provisional and admitted loads. Defaults to `0` (no byte limit). |
 | `queryNode.load.pacer.initialInflightRatio` | Starting target for dynamic control as a fraction of QueryNode memory. Defaults to `0.4` (40%). |
 | `queryNode.load.pacer.dynamicInflightMode` | [Dynamic inflight limit](#dynamic-inflight-limit) under sustained native queue pressure. Defaults to `disabled`. |
 | Pacer's `reserved` | Memory and disk demand of admitted loads, including capped shared overhead. The pacer combines this with measured usage for resource checks. |
@@ -326,10 +326,14 @@ events per QueryNode, labeled by `node_id`.
 
 ## Shared added-byte admission
 
-`queryNode.load.pacer.maxInflightRatio` defaults to `0.6`. The static limit
-applies even when dynamic control is disabled. Set it to `0` to disable
-byte limiting and dynamic control. The shared pacer still tracks added
-bytes and checks memory, disk, cache and GPU capacity.
+`queryNode.load.pacer.maxInflightRatio` defaults to `0`, which disables
+byte limiting and dynamic adjustment. The shared pacer still tracks added
+bytes and checks memory, disk, cache and GPU capacity. A positive ratio
+enables a static limit even when dynamic control is disabled.
+
+Size the limit with mmap files in mind. For example, on a 16 GiB node
+a ratio of `0.6` allows 9.6 GiB in flight. A load with 10 GiB of added mmap
+data must run alone, so several such loads run sequentially.
 
 Deployments using the earlier development build must move
 `queryNode.load.scheduler.maxInflightRatio` to `queryNode.load.pacer.maxInflightRatio`.
@@ -338,7 +342,7 @@ The old key is ignored. The pending plan limit stays under `scheduler`.
 The static ceiling is the ratio times the smaller of host memory and the container
 memory limit. On a 40 GiB node, `0.2` allows 8 GiB of added loading volume
 and `2.0` allows 80 GiB. Negative, non-finite or invalid values fall back
-to `0.6`. Changing the ratio does not cancel already admitted work.
+to `0`. Changing the ratio does not cancel already admitted work.
 
 Each immutable admission record holds its added-byte estimate separately from
 its resource peak. Added bytes include native memory and mmap disk volume,
@@ -372,7 +376,7 @@ positive `maxInflightRatio`.
 | `dynamicInflightMode` | `disabled` | Selects how the target affects admission. |
 | `minInflightRatio` | `0` | Minimum fraction of QueryNode memory. The floor is at least 32 MiB, capped at M. Raising it applies on the next valid sample. |
 | `initialInflightRatio` | `0.4` | Positive starting fraction of QueryNode memory. |
-| `maxInflightRatio` | `0.6` | Static ceiling M as a fraction of QueryNode memory. |
+| `maxInflightRatio` | `0` | Static ceiling M as a fraction of QueryNode memory. Zero disables byte limiting. |
 | `decreaseRatio` | `0.25` | Fraction removed from the smaller of the target and the recent peak. |
 | `increaseRatio` | `0.02` | Fraction of M added per recovery step, with a 16 MiB minimum step. |
 | `pressureWaitMs` | `150` | Minimum age of the oldest pending native request in whole milliseconds. Must be positive. |
@@ -444,17 +448,20 @@ M but exceeds W. This check does not increment the refusal counter.
 A failed snapshot, unavailable capacity or sample taking over 250 ms resets
 the consecutive sample counts. A gap over 375 ms also discards the interval.
 The first admission uses the static capacity estimate. If a later container
-lookup fails, the controller keeps the previous capacity and M across switches
-between `observe` and `enforce`. While loads are in flight, more than two
-seconds without a valid sample restores M at the next limit check, even if
-the first sample never arrived. Confirming a larger M also resets W to M.
+lookup fails, a larger host-memory fallback cannot raise M. The controller
+keeps the previous capacity and M across switches between `observe` and
+`enforce` without retrying the failed lookup under the pacer lock. While
+loads are in flight, more than two seconds without a valid sample restores
+M at the next limit check, even if the first sample never arrived.
+Confirming a larger M also resets W to M.
 Lowering M clamps W. Static admission in `observe` and `disabled` retains
 the existing host-memory fallback.
 
-Start with `observe` and compare the [in-flight metrics](#in-flight-bytes)
-with queue wait, load duration and search latency at a fixed request rate.
-Only `enforce` changes which loads run together, so repeat the workload in
-that mode to measure the effect on throughput and latency.
+First measure the effect of the chosen static ceiling with dynamic control
+disabled. Keep that ceiling and the request rate fixed when switching to
+`observe`. Compare the [in-flight metrics](#in-flight-bytes) with queue wait,
+load duration and search latency. Repeat in `enforce` to measure the
+additional effect of dynamic adjustment.
 
 ### Resource checks
 

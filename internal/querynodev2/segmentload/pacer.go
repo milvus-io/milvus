@@ -172,8 +172,8 @@ func (e *oversizedLoadError) StillOversized() bool {
 	if ratio == 0 {
 		return false
 	}
-	capacity := hardware.GetMemoryCount()
-	if capacity == 0 {
+	capacity := sampleCapacity()
+	if capacity.bytes == 0 {
 		return true
 	}
 	e.pacer.mu.Lock()
@@ -231,8 +231,8 @@ func (p *segmentLoadPacer) canReuseGPUWait(wait *inflightLoadError) bool {
 
 // checkInflight runs under the pacer mutex. The candidate includes the new request,
 // but the notification belongs to the live counter, even on rollback.
-func (p *segmentLoadPacer) checkInflight(candidate inflightLoads, weight, totalMemory uint64, ratio float64, shadowRefused *bool) error {
-	limit := p.currentLimit(totalMemory, ratio)
+func (p *segmentLoadPacer) checkInflight(candidate inflightLoads, weight uint64, capacity capacitySample, ratio float64, shadowRefused *bool) error {
+	limit := p.currentLimit(capacity, ratio)
 	if candidate.count <= 1 {
 		return nil
 	}
@@ -443,14 +443,14 @@ func (p *segmentLoadPacer) reserve(ctx context.Context, duf *diskUsageFetcher, s
 	if tieredEvictionEnabled {
 		// Only the cache request needs a provisional charge. Non-tiered loads
 		// sample capacity and commit both counters in one critical section.
-		var capacity uint64
+		var capacity capacitySample
 		ratio := inflightRatio()
 		if ratio != 0 {
-			capacity = hardware.GetMemoryCount()
-			if capacity == 0 {
+			capacity = sampleCapacity()
+			if capacity.bytes == 0 {
 				return nil, false, merr.WrapErrServiceInternalMsg("invalid node memory capacity")
 			}
-			if err := checkTieredPeak(resource, capacity, paramtable.Get().QueryNodeCfg.DiskCapacityLimit.GetAsUint64()); err != nil {
+			if err := checkTieredPeak(resource, capacity.bytes, paramtable.Get().QueryNodeCfg.DiskCapacityLimit.GetAsUint64()); err != nil {
 				return nil, false, err
 			}
 		}
@@ -499,7 +499,8 @@ func (p *segmentLoadPacer) reserve(ctx context.Context, duf *diskUsageFetcher, s
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
-	totalMemory := hardware.GetMemoryCount()
+	capacity := sampleCapacity()
+	totalMemory := capacity.bytes
 	if totalMemory == 0 {
 		return nil, false, merr.WrapErrServiceInternalMsg("invalid node memory capacity")
 	}
@@ -535,7 +536,7 @@ func (p *segmentLoadPacer) reserve(ctx context.Context, duf *diskUsageFetcher, s
 	if !tieredEvictionEnabled {
 		pending.add(&record)
 	}
-	if err := p.checkInflight(pending, record.weight, totalMemory, inflightRatio(), &shadowRefused); err != nil {
+	if err := p.checkInflight(pending, record.weight, capacity, inflightRatio(), &shadowRefused); err != nil {
 		return nil, true, err
 	}
 

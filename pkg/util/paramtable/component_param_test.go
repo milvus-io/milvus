@@ -1095,17 +1095,17 @@ func TestQueryNodeLoadMaxInflightRatio(t *testing.T) {
 	params.Init(base)
 	item := &params.QueryNodeCfg.LoadMaxInflightRatio
 	require.Equal(t, "queryNode.load.pacer.maxInflightRatio", item.Key)
-	require.Equal(t, 0.6, item.GetAsFloat())
+	require.Zero(t, item.GetAsFloat())
 	for _, value := range []string{"-0.1", "bad", "NaN", "+Inf", "-Inf", "1e309", ""} {
 		require.NoError(t, params.Save(item.Key, value))
-		require.Equal(t, 0.6, item.GetAsFloat(), value)
+		require.Zero(t, item.GetAsFloat(), value)
 	}
 	for _, value := range []string{"0", "0.25", "1", "2.0"} {
 		require.NoError(t, params.Save(item.Key, value))
 		require.Equal(t, value, item.GetValue())
 	}
 	require.NoError(t, params.Reset(item.Key))
-	require.Equal(t, 0.6, item.GetAsFloat())
+	require.Zero(t, item.GetAsFloat())
 	field, ok := reflect.TypeOf(&params.QueryNodeCfg).Elem().FieldByName("LoadMaxInflightRatio")
 	require.True(t, ok)
 	require.Equal(t, "true", field.Tag.Get("refreshable"))

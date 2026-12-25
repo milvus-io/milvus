@@ -5151,8 +5151,8 @@ func (p *queryNodeConfig) initLoadPacerParams(base *BaseTable) {
 	initRatio(&p.LoadInitialInflightRatio, "initialInflightRatio", "0.4",
 		"Starting fraction of QueryNode memory in observe and enforce modes, clamped to the floor and ceiling. Applies on mode entry or restart after idle.",
 		func(r float64) bool { return r > 0 })
-	initRatio(&p.LoadMaxInflightRatio, "maxInflightRatio", "0.6",
-		"Maximum estimated added bytes across pending cache reservations and executing loads as a fraction of QueryNode memory. Includes mmap disk volume and excludes temporary overhead. Values above 1 are allowed. Set to 0 to disable byte limiting while keeping resource checks. Oversized loads can run alone.", capacityRatio)
+	initRatio(&p.LoadMaxInflightRatio, "maxInflightRatio", "0",
+		"Maximum estimated added bytes across pending cache reservations and executing loads as a fraction of QueryNode memory. Includes mmap disk volume and excludes temporary overhead. Values above 1 are allowed. The default of 0 disables byte limiting and dynamic adjustment while keeping resource checks. Oversized loads can run alone.", capacityRatio)
 	initRatio(&p.LoadDecreaseRatio, "decreaseRatio", "0.25",
 		"Fraction removed from the smaller of the current target and recent peak usage under sustained pressure. Valid range (0, 1].", stepRatio)
 	initRatio(&p.LoadIncreaseRatio, "increaseRatio", "0.02",

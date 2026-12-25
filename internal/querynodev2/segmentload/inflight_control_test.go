@@ -37,8 +37,6 @@ import (
 func newControlledLoader(t *testing.T, tiered bool, mode string) *Loader {
 	t.Helper()
 	l := newResourceTestLoader(t, tiered)
-	capacity := mockey.Mock(hardware.GetMemoryCountWithStatus).Return(uint64(1000), true).Build()
-	t.Cleanup(func() { capacity.UnPatch() })
 	setInflightRatio(t, "131072") // The test loader reports 1,000 bytes of physical memory, giving a 125 MiB ceiling.
 	cfg := paramtable.Get()
 	initial := cfg.QueryNodeCfg.LoadInitialInflightRatio.Key
@@ -59,7 +57,7 @@ func TestInitialInflightLimit(t *testing.T) {
 		require.NoError(t, cfg.Reset(mode))
 		require.NoError(t, cfg.Reset(initial))
 	})
-	const capacity = 40 << 30
+	capacity := capacitySample{bytes: 40 << 30, confirmed: true}
 	var p segmentLoadPacer
 	require.NoError(t, cfg.Save(mode, "observe"))
 	require.EqualValues(t, 200<<30, p.currentLimit(capacity, 5))
@@ -140,7 +138,7 @@ func TestDynamicInflightAdmission(t *testing.T) {
 					next.admission.Release()
 					// A mode change before the next sample must not lose this attempt.
 					require.NoError(t, paramtable.Get().Save(paramtable.Get().QueryNodeCfg.LoadDynamicInflightMode.Key, "disabled"))
-					p.currentLimit(1000, inflightRatio())
+					p.currentLimit(capacitySample{bytes: 1000, confirmed: true}, inflightRatio())
 					require.Equal(t, before+1, testutil.ToFloat64(counter))
 					require.Zero(t, hint.LimitBytes)
 				} else {
@@ -374,19 +372,19 @@ func TestInflightSampleRejectsOldAndMissingCapacity(t *testing.T) {
 	require.NoError(t, cfg.Save(key, "enforce"))
 	t.Cleanup(func() { require.NoError(t, cfg.Reset(key)) })
 	var p segmentLoadPacer
-	p.currentLimit(100, 1)
+	p.currentLimit(capacitySample{bytes: 100, confirmed: true}, 1)
 	p.window.target = 20
 	defer mockey.Mock(loadresource.LoadAdmissionPressure).Return(1.0, time.Second, true).Build().UnPatch()
 	capacity := uint64(100)
 	defer mockey.Mock(hardware.GetMemoryCountWithStatus).To(func() (uint64, bool) { return capacity, capacity != 0 }).Build().UnPatch()
-	require.EqualValues(t, 20, p.currentLimit(80, 1))
+	require.EqualValues(t, 20, p.currentLimit(capacitySample{bytes: 80, confirmed: true}, 1))
 	require.Zero(t, p.sampleInflight("enforce", 1, 100))
 	require.EqualValues(t, 20, p.window.target)
 	capacity = 80
-	require.EqualValues(t, 20, p.currentLimit(100, 1), "precheck read the old capacity before the shrink")
+	require.EqualValues(t, 20, p.currentLimit(capacitySample{bytes: 100, confirmed: true}, 1), "precheck read the old capacity before the shrink")
 	capacity = 100
-	require.EqualValues(t, 100, p.currentLimit(100, 1), "a confirmed increase resets the target")
-	p.currentLimit(80, 1)
+	require.EqualValues(t, 100, p.currentLimit(capacitySample{bytes: 100, confirmed: true}, 1), "a confirmed increase resets the target")
+	p.currentLimit(capacitySample{bytes: 80, confirmed: true}, 1)
 	p.window.target = 20
 	capacity = 0
 	missed := metrics.QueryNodeLoadInflightEvents.WithLabelValues(paramtable.GetStringNodeID(), "missed")
@@ -395,9 +393,9 @@ func TestInflightSampleRejectsOldAndMissingCapacity(t *testing.T) {
 	require.Equal(t, before+1, testutil.ToFloat64(missed))
 	require.EqualValues(t, 20, p.window.target)
 	require.NoError(t, cfg.Save(key, "observe"))
-	p.currentLimit(80, 1)
+	p.currentLimit(capacitySample{bytes: 80, confirmed: true}, 1)
 	p.window.target = 20
-	require.EqualValues(t, 100, p.currentLimit(100, 1), "a failed resample cannot alter static admission")
+	require.EqualValues(t, 100, p.currentLimit(capacitySample{bytes: 100, confirmed: true}, 1), "a failed resample cannot alter static admission")
 }
 
 func TestInflightFallbackMemoryCannotConfirmGrowth(t *testing.T) {
@@ -414,12 +412,13 @@ func TestInflightFallbackMemoryCannotConfirmGrowth(t *testing.T) {
 
 	t.Setenv("MEM_LIMIT", "128Mi")
 	var p segmentLoadPacer
-	p.currentLimit(hardware.GetMemoryCount(), 1)
+	p.currentLimit(sampleCapacity(), 1)
 	p.window.target = 48 << 20
 	p.window.sampledAt = time.Now()
 	t.Setenv("MEM_LIMIT", "invalid")
-	host := hardware.GetMemoryCount()
-	require.Greater(t, host, p.window.ceiling)
+	host := sampleCapacity()
+	require.False(t, host.confirmed)
+	require.Greater(t, host.bytes, p.window.ceiling)
 	require.Zero(t, p.sampleInflight("enforce", 1, p.window.ceiling))
 	require.EqualValues(t, 48<<20, p.currentLimit(host, 1))
 	p.window.sampledAt = time.Now().Add(-inflightStaleAfter - time.Second)
@@ -428,15 +427,15 @@ func TestInflightFallbackMemoryCannotConfirmGrowth(t *testing.T) {
 	require.EqualValues(t, initial, p.currentLimit(host, 1), "a second failed lookup still cannot raise the target")
 
 	require.NoError(t, cfg.Save(key, "observe"))
-	require.Equal(t, host, p.currentLimit(host, 1), "observation preserves static admission")
+	require.Equal(t, host.bytes, p.currentLimit(host, 1), "observation preserves static admission")
 	p.sampleInflight("observe", 1, p.window.ceiling)
 	gauge := metrics.QueryNodeLoadInflightBytes.WithLabelValues(paramtable.GetStringNodeID(), "limit")
-	require.Equal(t, float64(host), testutil.ToFloat64(gauge))
+	require.Equal(t, float64(host.bytes), testutil.ToFloat64(gauge))
 	require.EqualValues(t, 128<<20, p.window.ceiling)
 	require.NoError(t, cfg.Save(key, "enforce"))
 	require.EqualValues(t, initial, p.currentLimit(host, 1), "switching modes cannot confirm an expansion")
 	t.Setenv("MEM_LIMIT", "256Mi")
-	require.EqualValues(t, 256<<20, p.currentLimit(hardware.GetMemoryCount(), 1))
+	require.EqualValues(t, 256<<20, p.currentLimit(sampleCapacity(), 1))
 }
 
 func TestInflightWindowIgnoresZeroWeightAndMissedSamples(t *testing.T) {

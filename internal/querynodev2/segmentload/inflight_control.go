@@ -40,26 +40,40 @@ func loadInflightPolicy() inflightPolicy {
 	}
 }
 
+// A failed container lookup can return host memory. Keep the status with
+// the value so a fallback cannot trigger a second lookup under the pacer lock.
+type capacitySample struct {
+	bytes     uint64
+	confirmed bool
+}
+
+func sampleCapacity() capacitySample {
+	n, ok := hardware.GetMemoryCountWithStatus()
+	return capacitySample{bytes: n, confirmed: ok}
+}
+
 // currentLimit runs under the pacer lock for provisional, final and drain checks.
-func (p *segmentLoadPacer) currentLimit(totalMemory uint64, ratio float64) uint64 {
+func (p *segmentLoadPacer) currentLimit(capacity capacitySample, ratio float64) uint64 {
 	if ratio == 0 && p.window.mode == "" {
 		return 0
 	}
 	w := &p.window
 	mode := dynamicInflightMode()
-	static := inflightLimit(totalMemory, ratio)
+	static := inflightLimit(capacity.bytes, ratio)
 	ceiling := static
 	// Prechecks and drains read capacity before locking. Confirm an expansion
 	// before letting an older reading erase a more recent reduction.
 	if mode != "disabled" && w.ceiling != 0 && ceiling > w.ceiling {
-		if current, ok := hardware.GetMemoryCountWithStatus(); ok && ratio == inflightRatio() {
-			totalMemory = current
-			ceiling = inflightLimit(current, ratio)
+		if capacity.confirmed {
+			capacity = sampleCapacity()
+		}
+		if capacity.confirmed && ratio == inflightRatio() {
+			ceiling = inflightLimit(capacity.bytes, ratio)
 		} else {
-			totalMemory, ceiling = w.capacity, w.ceiling
+			capacity.bytes, ceiling = w.capacity, w.ceiling
 		}
 	}
-	limit := p.refreshWindow(time.Now(), mode, totalMemory, ceiling)
+	limit := p.refreshWindow(time.Now(), mode, capacity.bytes, ceiling)
 	if mode == "observe" {
 		return static
 	}
