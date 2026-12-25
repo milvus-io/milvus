@@ -2889,6 +2889,32 @@ func TestHandleIfSearchByPK_RejectsVectorlessCollection(t *testing.T) {
 	}
 }
 
+func TestHandleIfSearchByPK_InvalidIDLookupCounts(t *testing.T) {
+	metacache.MockWriteSchemaForTest(t)
+	mockey.PatchConvey("PK preflight versus lookup", t, func() {
+		paramtable.Init()
+		cache := NewMockCache(t)
+		cache.EXPECT().GetCollectionInfo(mock.Anything, "default", "test_collection", int64(0)).
+			Return(&collectionInfo{Schema: mustNewSchemaInfo(searchByPKTestSchema(false))}, nil)
+		node := &Proxy{metaCache: cache}
+		reads := 0
+		mockey.Mock((*Proxy).query).To(func(_ *Proxy, _ context.Context, _ *queryTask, _ trace.Span) (*milvuspb.QueryResults, segcore.StorageCost, error) {
+			reads++
+			return searchByPKQueryResult([]int64{1}, []float32{1, 1}, nil), segcore.StorageCost{}, nil
+		}).Build()
+		// Duplicate IDs can be rejected before reading the vector column.
+		_, _, err := handleIfSearchByPKForTest(t.Context(), node, searchByPKRequest([]int64{1, 1}))
+		require.ErrorIs(t, err, merr.ErrParameterInvalid)
+		require.ErrorContains(t, err, "duplicate IDs")
+		require.Zero(t, reads)
+
+		_, _, err = handleIfSearchByPKForTest(t.Context(), node, searchByPKRequest([]int64{1, 999999}))
+		require.ErrorIs(t, err, merr.ErrParameterInvalid)
+		require.ErrorContains(t, err, "missing IDs = [999999]")
+		require.Equal(t, 1, reads)
+	})
+}
+
 // The query pipeline returns rows sorted by primary key ascending, but search
 // treats the Nq dimension positionally: result block N belongs to ids[N]. The
 // rewritten placeholder group must therefore follow the request's ID order.

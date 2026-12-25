@@ -1007,6 +1007,57 @@ func (l *executeDQLQuotaLimiter) snapshot() []executeDQLQuotaCall {
 	return append([]executeDQLQuotaCall(nil), l.calls...)
 }
 
+func TestExecuteDQLRESTRetryStopsOnPermissionDenial(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		hookutil.InitOnceHook()
+		t.Cleanup(func() { hookutil.SetTestHook(hookutil.DefaultHook{}) })
+		var attempts, searched []string
+		// Simulate a permission change between the quota rejection and retry.
+		// Mock returns the native Search status, just as a classified refusal does.
+		hookutil.SetTestHook(executeDQLMetricsHook{
+			mock: func(_ context.Context, req any) (bool, any, error) {
+				search, ok := req.(*milvuspb.SearchRequest)
+				if !ok {
+					return false, nil, nil
+				}
+				db := search.GetDbName()
+				attempts = append(attempts, db)
+				if db == "catalog_a" && len(attempts) > 1 {
+					return true, &milvuspb.SearchResults{Status: merr.Status(merr.ErrPrivilegeNotPermitted)}, nil
+				}
+				return false, nil, nil
+			},
+		})
+		p := newExecuteDQLHTTPProxy(t, nil, func(_ context.Context, req *milvuspb.SearchRequest) (*milvuspb.SearchResults, error) {
+			searched = append(searched, req.GetDbName())
+			return successfulSearchResult(), nil
+		})
+		params := paramtable.Get()
+		require.NoError(t, params.Save(params.QuotaConfig.QuotaAndLimitsEnabled.Key, "true"))
+		p.cache = executeDQLQuotaCache{p.cache}
+		limiter := &executeDQLQuotaLimiter{denyFirst: true}
+		handler := newExecuteDQLRESTHandler(&executeDQLQuotaProxy{Proxy: p.Proxy, cache: p.cache, search: p.Search, limiter: limiter})
+		payload := `{"maxConcurrency":1,"requests":[
+            {"search":{"dbName":"catalog_a","collectionName":"ready","partitionNames":["east"],"data":[[1,0]]}},
+            {"search":{"dbName":"catalog_b","collectionName":"ready","partitionNames":["west"],"data":[[0,1]]}}]}`
+		status, body := recordExecuteDQL(t, handler, strings.NewReader(payload), "")
+		require.Equal(t, http.StatusOK, status)
+		require.Zero(t, body.Code)
+		require.Len(t, body.Data, 2)
+		require.Equal(t, merr.Code(merr.ErrPrivilegeNotPermitted), body.Data[0].Code)
+		require.Nil(t, body.Data[0].Search)
+		require.Zero(t, body.Data[1].Code)
+		require.NotNil(t, body.Data[1].Search)
+		require.Zero(t, body.Data[1].Search.Code)
+		require.Equal(t, []string{"catalog_a", "catalog_a", "catalog_b"}, attempts)
+		require.Equal(t, []executeDQLQuotaCall{
+			{10, map[int64][]int64{11: {12}}, internalpb.RateType_DQLSearch, 1},
+			{20, map[int64][]int64{21: {22}}, internalpb.RateType_DQLSearch, 1},
+		}, limiter.snapshot())
+		require.Equal(t, []string{"catalog_b"}, searched)
+	})
+}
+
 func TestExecuteDQLRESTRetryChargesEachAttemptToItsTarget(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		metrics.ProxyFunctionCall.Reset()
