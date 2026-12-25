@@ -3441,8 +3441,14 @@ SegmentGrowingImpl::bulk_subscript_text_impl(FieldId field_id,
             resolved.Add();
         }
         auto& cache = GetGlobalTextColumnCache();
+        auto schema = get_schema_snapshot();
         cache.ReadBatchInto(
-            lob_base_path, fs, properties, encoded_refs, &resolved);
+            lob_base_path,
+            fs,
+            properties,
+            encoded_refs,
+            &resolved,
+            storage::MakeManifestKeyRetriever(schema->has_encryption_zone()));
         for (size_t j = 0; j < loaded_indices.size(); ++j) {
             set_output(loaded_indices[j], std::move(*resolved.Mutable(j)));
         }

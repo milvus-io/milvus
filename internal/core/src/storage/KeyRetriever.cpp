@@ -31,13 +31,21 @@ parquet::ArrowReaderProperties arrow_reader_properties =
 
 }  // namespace
 
+std::function<std::string(const std::string&)>
+MakeManifestKeyRetriever(bool needed) {
+    if (needed && PluginLoader::GetInstance().getCipherPlugin()) {
+        return [](const std::string& key_metadata) {
+            return KeyRetriever().GetKey(key_metadata);
+        };
+    }
+    return nullptr;
+}
+
 void
 SetManifestKeyRetriever(milvus_storage::api::Reader& reader, bool needed) {
     // A non-empty callback disables Parquet footer reuse even for plain files.
-    if (needed && PluginLoader::GetInstance().getCipherPlugin()) {
-        reader.set_keyretriever([](const std::string& key_metadata) {
-            return KeyRetriever().GetKey(key_metadata);
-        });
+    if (auto retriever = MakeManifestKeyRetriever(needed)) {
+        reader.set_keyretriever(std::move(retriever));
     }
 }
 

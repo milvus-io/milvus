@@ -35,6 +35,8 @@
 #include "arrow/api.h"
 #include "arrow/array/concatenate.h"
 #include "arrow/filesystem/localfs.h"
+#include "arrow/util/base64.h"
+#include "folly/ScopeGuard.h"
 #include "common/ChunkWriter.h"
 #include "common/Common.h"
 #include "common/FieldMeta.h"
@@ -4619,6 +4621,236 @@ TEST(VortexColumnTest, NullableAllScalarTypesScanCorrectness) {
     }
 
     std::filesystem::remove_all(dir);
+}
+
+TEST(VortexColumnTest, EncryptedReadWithKeyRetriever) {
+    const auto dir =
+        std::filesystem::temp_directory_path() /
+        ("milvus_vortex_cmek_column_" + std::to_string(::getpid()));
+    std::filesystem::create_directories(dir);
+    auto cleanup = folly::makeGuard([&] { std::filesystem::remove_all(dir); });
+
+    const std::string key_16 = "0123456789abcdef";
+    const std::string key_32 = "0123456789abcdef0123456789abcdef";
+    const std::string meta_gcm = "ez1_col1_gcm";
+    const std::string meta_ctr = "ez1_col1_ctr";
+
+    auto make_enc_props = [&](const std::string& key,
+                              const std::string& meta,
+                              const std::string& algorithm) {
+        auto props = MakeProperties();
+        props[PROPERTY_WRITER_ENC_ENABLE] = true;
+        props[PROPERTY_WRITER_ENC_KEY] = arrow::util::base64_encode(key);
+        props[PROPERTY_WRITER_ENC_META] = meta;
+        props[PROPERTY_WRITER_ENC_ALGORITHM] = algorithm;
+        return props;
+    };
+
+    const auto read_props =
+        std::make_shared<milvus_storage::api::Properties>(MakeProperties());
+    const auto gcm_file =
+        WriteVortexFile((dir / "gcm.vx").string(),
+                        MakeSchema(),
+                        make_enc_props(key_16, meta_gcm, "AES_GCM_V1"),
+                        0);
+    const auto ctr_file =
+        WriteVortexFile((dir / "ctr.vx").string(),
+                        MakeSchema(),
+                        make_enc_props(key_32, meta_ctr, "AES_GCM_CTR_V1"),
+                        16);
+    const auto plain_file = WriteVortexFile(
+        (dir / "plain.vx").string(), MakeSchema(), *read_props, 32);
+
+    auto retriever = [&](const std::string& meta) -> std::string {
+        if (meta == meta_gcm) {
+            return key_16;
+        }
+        if (meta == meta_ctr) {
+            return key_32;
+        }
+        ThrowInfo(ErrorCode::DataFormatBroken, "unexpected key meta {}", meta);
+    };
+
+    const FieldMeta int_meta(FieldName("int_field"),
+                             FieldId(kIntFieldId),
+                             DataType::INT32,
+                             false,
+                             std::nullopt);
+    const FieldMeta str_meta(FieldName("str_field"),
+                             FieldId(kStringFieldId),
+                             DataType::VARCHAR,
+                             false,
+                             std::nullopt);
+    const std::vector<std::string> field_names = {
+        std::to_string(kIntFieldId), std::to_string(kStringFieldId)};
+
+    // Exercise both Memory (AES_GCM_V1 + plaintext mix) and Mmap (AES_GCM_CTR_V1).
+    for (bool use_mmap : {false, true}) {
+        VortexColumnGroup::Options options;
+        options.segment_id = use_mmap ? 202 : 201;
+        options.key_retriever = retriever;
+        if (use_mmap) {
+            options.sparse_file_backing = SparseVortexFileBacking::Mmap;
+            options.mmap_dir_path = (dir / "mmap_cache").string();
+        }
+        const std::vector<VortexColumn::FileInfo> files =
+            use_mmap
+                ? std::vector<VortexColumn::FileInfo>{ctr_file}
+                : std::vector<VortexColumn::FileInfo>{gcm_file, plain_file};
+        auto group = std::make_shared<VortexColumnGroup>(
+            files,
+            read_props,
+            field_names,
+            field_names.size(),
+            CacheWarmupPolicy::CacheWarmupPolicy_Disable,
+            nullptr,
+            options);
+
+        // CanReproject must reject mismatched key_retriever presence.
+        EXPECT_TRUE(group->CanReproject(
+            CacheWarmupPolicy::CacheWarmupPolicy_Disable, options));
+        auto no_key_options = options;
+        no_key_options.key_retriever = nullptr;
+        EXPECT_FALSE(group->CanReproject(
+            CacheWarmupPolicy::CacheWarmupPolicy_Disable, no_key_options));
+
+        VortexColumn int_col(
+            FieldId(kIntFieldId), int_meta, std::to_string(kIntFieldId), group);
+        VortexColumn str_col(FieldId(kStringFieldId),
+                             str_meta,
+                             std::to_string(kStringFieldId),
+                             group);
+
+        if (use_mmap) {
+            EXPECT_EQ(CollectIntScanValues(int_col, 0, 4),
+                      (std::vector<int32_t>{160, 170, 180, 190}));
+            EXPECT_EQ(CollectStringScanValues(str_col, 12, 4),
+                      (std::vector<std::string>{"v28", "v29", "v30", "v31"}));
+            auto filter = ColumnInterface::ScanOptions::ForUnary(
+                0, proto::plan::OpType::Equal, StringValue("v25"));
+            EXPECT_EQ(CollectFilteredRowIdPayload(str_col, filter, 16),
+                      (std::vector<int64_t>{9}));
+            const uint32_t offsets[] = {15, 0, 5};
+            auto taken =
+                str_col.Take(nullptr,
+                             ColumnInterface::TakeOptions{
+                                 OffsetView::From(offsets, 3),
+                                 ColumnInterface::TargetType::StringView});
+            ASSERT_NE(taken, nullptr);
+            const auto views = taken->Access<std::string_view>();
+            EXPECT_EQ(*views[0].value, "v31");
+            EXPECT_EQ(*views[1].value, "v16");
+            EXPECT_EQ(*views[2].value, "v21");
+        } else {
+            // Encrypted file [0..16) followed by plaintext file [32..48).
+            EXPECT_EQ(CollectIntScanValues(int_col, 14, 4),
+                      (std::vector<int32_t>{140, 150, 320, 330}));
+            EXPECT_EQ(CollectStringScanValues(str_col, 15, 3),
+                      (std::vector<std::string>{"v15", "v32", "v33"}));
+            auto pinned = str_col.StringViews(nullptr, 0);
+            ASSERT_EQ(pinned.get().first.size(), 16u);
+            EXPECT_EQ(pinned.get().first[3], "v3");
+        }
+    }
+}
+
+TEST(VortexColumnTest, EncryptedReadErrorsAndTransientPropagation) {
+    const auto dir = std::filesystem::temp_directory_path() /
+                     ("milvus_vortex_cmek_err_" + std::to_string(::getpid()));
+    std::filesystem::create_directories(dir);
+    auto cleanup = folly::makeGuard([&] { std::filesystem::remove_all(dir); });
+
+    const std::string key_16 = "fedcba9876543210";
+    const std::string wrong_key = "0000000000000000";
+    auto enc_props = MakeProperties();
+    enc_props[PROPERTY_WRITER_ENC_ENABLE] = true;
+    enc_props[PROPERTY_WRITER_ENC_KEY] = arrow::util::base64_encode(key_16);
+    enc_props[PROPERTY_WRITER_ENC_META] = std::string("ez2_col2_edek");
+    enc_props[PROPERTY_WRITER_ENC_ALGORITHM] = std::string("AES_GCM_V1");
+
+    const auto read_props =
+        std::make_shared<milvus_storage::api::Properties>(MakeProperties());
+    const auto enc_file =
+        WriteVortexFile((dir / "enc.vx").string(), MakeSchema(), enc_props, 0);
+    const std::vector<std::string> field_names = {std::to_string(kIntFieldId)};
+
+    // Missing key_retriever must fail.
+    EXPECT_THROW(VortexColumnGroup({enc_file},
+                                   read_props,
+                                   field_names,
+                                   1,
+                                   CacheWarmupPolicy::CacheWarmupPolicy_Disable,
+                                   nullptr),
+                 SegcoreError);
+
+    // Wrong key must fail.
+    {
+        VortexColumnGroup::Options options;
+        options.key_retriever = [&](const std::string&) { return wrong_key; };
+        EXPECT_THROW(
+            VortexColumnGroup({enc_file},
+                              read_props,
+                              field_names,
+                              1,
+                              CacheWarmupPolicy::CacheWarmupPolicy_Disable,
+                              nullptr,
+                              options),
+            SegcoreError);
+    }
+
+    // Transient KMS failure on footer open must preserve StorageTransientError.
+    {
+        VortexColumnGroup::Options options;
+        options.key_retriever = [](const std::string&) -> std::string {
+            ThrowInfo(ErrorCode::StorageTransientError, "kms temporarily busy");
+        };
+        try {
+            VortexColumnGroup({enc_file},
+                              read_props,
+                              field_names,
+                              1,
+                              CacheWarmupPolicy::CacheWarmupPolicy_Disable,
+                              nullptr,
+                              options);
+            FAIL() << "expected StorageTransientError";
+        } catch (const SegcoreError& err) {
+            EXPECT_EQ(err.get_error_code(), ErrorCode::StorageTransientError);
+        }
+    }
+
+    // Transient KMS failure on data reader open must preserve
+    // StorageTransientError.
+    {
+        int calls = 0;
+        VortexColumnGroup::Options options;
+        options.key_retriever = [&](const std::string&) -> std::string {
+            if (++calls == 1) {
+                return key_16;
+            }
+            ThrowInfo(ErrorCode::StorageTransientError, "kms read timeout");
+        };
+        auto group = std::make_shared<VortexColumnGroup>(
+            std::vector<VortexColumn::FileInfo>{enc_file},
+            read_props,
+            field_names,
+            1,
+            CacheWarmupPolicy::CacheWarmupPolicy_Disable,
+            nullptr,
+            options);
+        const FieldMeta int_meta(FieldName("int_field"),
+                                 FieldId(kIntFieldId),
+                                 DataType::INT32,
+                                 false,
+                                 std::nullopt);
+        VortexColumn int_col(
+            FieldId(kIntFieldId), int_meta, std::to_string(kIntFieldId), group);
+        try {
+            (void)CollectIntScanValues(int_col, 0, 4);
+            FAIL() << "expected StorageTransientError";
+        } catch (const SegcoreError& err) {
+            EXPECT_EQ(err.get_error_code(), ErrorCode::StorageTransientError);
+        }
+    }
 }
 
 }  // namespace milvus

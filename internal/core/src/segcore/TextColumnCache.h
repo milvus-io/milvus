@@ -103,8 +103,8 @@ class TextColumnCache {
     GetOrCreateReader(
         const std::string& lob_base_path,
         std::shared_ptr<arrow::fs::FileSystem> fs,
-        const std::shared_ptr<const milvus_storage::api::Properties>&
-            properties);
+        const std::shared_ptr<const milvus_storage::api::Properties>& properties,
+        milvus_storage::KeyRetriever key_retriever = nullptr);
 
     // Consumes/copies encoded references before returning. The future retains
     // its reader and output, not this cache or caller buffers; returned LOB
@@ -115,18 +115,17 @@ class TextColumnCache {
     ReadBatchViewsAsync(
         const std::string& lob_base_path,
         std::shared_ptr<arrow::fs::FileSystem> fs,
-        const std::shared_ptr<const milvus_storage::api::Properties>&
-            properties,
-        const std::vector<milvus_storage::lob_column::EncodedRef>&
-            encoded_refs);
+        const std::shared_ptr<const milvus_storage::api::Properties>& properties,
+        const std::vector<milvus_storage::lob_column::EncodedRef>& encoded_refs,
+        milvus_storage::KeyRetriever key_retriever = nullptr);
 
     std::vector<std::string>
-    ReadBatch(const std::string& lob_base_path,
-              std::shared_ptr<arrow::fs::FileSystem> fs,
-              const std::shared_ptr<const milvus_storage::api::Properties>&
-                  properties,
-              const std::vector<milvus_storage::lob_column::EncodedRef>&
-                  encoded_refs);
+    ReadBatch(
+        const std::string& lob_base_path,
+        std::shared_ptr<arrow::fs::FileSystem> fs,
+        const std::shared_ptr<const milvus_storage::api::Properties>& properties,
+        const std::vector<milvus_storage::lob_column::EncodedRef>& encoded_refs,
+        milvus_storage::KeyRetriever key_retriever = nullptr);
 
     // Read multiple texts directly into destination (zero-copy optimization)
     // Parameters:
@@ -139,10 +138,10 @@ class TextColumnCache {
     ReadBatchInto(
         const std::string& lob_base_path,
         std::shared_ptr<arrow::fs::FileSystem> fs,
-        const std::shared_ptr<const milvus_storage::api::Properties>&
-            properties,
+        const std::shared_ptr<const milvus_storage::api::Properties>& properties,
         const std::vector<milvus_storage::lob_column::EncodedRef>& encoded_refs,
-        google::protobuf::RepeatedPtrField<std::string>* dst);
+        google::protobuf::RepeatedPtrField<std::string>* dst,
+        milvus_storage::KeyRetriever key_retriever = nullptr);
 
     void
     Clear();
