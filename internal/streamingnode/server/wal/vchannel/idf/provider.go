@@ -11,51 +11,21 @@ import (
 	"github.com/milvus-io/milvus/internal/types"
 	"github.com/milvus-io/milvus/internal/util/function"
 	"github.com/milvus-io/milvus/internal/views/qviews"
-	"github.com/milvus-io/milvus/pkg/v3/config"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
-	"github.com/milvus-io/milvus/pkg/v3/util/hardware"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
-	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/syncutil"
 )
 
 var (
 	_ queryresource.QueryRuntimeModuleBuilder = (*Provider)(nil)
 	_ queryresource.QueryRuntimeModuleBuilder = (*FutureProvider)(nil)
-
-	getGlobalSealedStatsLoadLimiter = sync.OnceValue(func() *syncutil.Semaphore {
-		params := paramtable.Get()
-		limiter := syncutil.NewSemaphore(1)
-		var resizeMu sync.Mutex
-		resize := func(_ *config.Event) {
-			resizeMu.Lock()
-			defer resizeMu.Unlock()
-			limiter.SetCapacity(sealedStatsLoadConcurrency(
-				hardware.GetCPUNum(),
-				params.QueryViewCfg.IDFSealedStatsLoadConcurrencyRatio.GetAsFloat(),
-			))
-		}
-		params.Watch(params.QueryViewCfg.IDFSealedStatsLoadConcurrencyRatio.Key,
-			config.NewHandler("sn.bm25.sealed-stats-load", resize))
-		resize(nil)
-		return limiter
-	})
 )
 
-func sealedStatsLoadConcurrency(cpu int, ratio float64) int {
-	if cpu <= 0 || ratio <= 0 {
-		return 1
-	}
-	return max(1, int(float64(cpu)*ratio))
-}
-
-// Provider loads sealed BM25 resources for a DataVersion and aggregates the
-// WALView growing BM25 stats into a runtime oracle.
+// Provider resolves growing fragments and sealed statistics for an exact DataView.
 type Provider struct {
-	client                 datapb.DataCoordClient
-	chunkManager           storage.ChunkManager
-	sealedStatsLoadLimiter *syncutil.Semaphore
+	client       datapb.DataCoordClient
+	chunkManager storage.ChunkManager
 }
 
 type ProviderOption func(*Provider)
@@ -67,10 +37,7 @@ func WithChunkManager(chunkManager storage.ChunkManager) ProviderOption {
 }
 
 func NewProvider(client datapb.DataCoordClient, opts ...ProviderOption) *Provider {
-	provider := &Provider{
-		client:                 client,
-		sealedStatsLoadLimiter: getGlobalSealedStatsLoadLimiter(),
-	}
+	provider := &Provider{client: client}
 	for _, opt := range opts {
 		opt(provider)
 	}
@@ -78,9 +45,8 @@ func NewProvider(client datapb.DataCoordClient, opts ...ProviderOption) *Provide
 }
 
 type FutureProvider struct {
-	client                 *syncutil.Future[types.MixCoordClient]
-	chunkManager           storage.ChunkManager
-	sealedStatsLoadLimiter *syncutil.Semaphore
+	client       *syncutil.Future[types.MixCoordClient]
+	chunkManager storage.ChunkManager
 }
 
 func NewFutureProvider(client *syncutil.Future[types.MixCoordClient], opts ...ProviderOption) *FutureProvider {
@@ -89,21 +55,23 @@ func NewFutureProvider(client *syncutil.Future[types.MixCoordClient], opts ...Pr
 		opt(provider)
 	}
 	return &FutureProvider{
-		client:                 client,
-		chunkManager:           provider.chunkManager,
-		sealedStatsLoadLimiter: getGlobalSealedStatsLoadLimiter(),
+		client:       client,
+		chunkManager: provider.chunkManager,
 	}
 }
 
 func (p *FutureProvider) NewRuntime() (queryresource.QueryRuntimeModule, error) {
-	return &Runtime{future: p}, nil
+	return &StatsManager{future: p}, nil
 }
 
 func (p *Provider) NewRuntime() (queryresource.QueryRuntimeModule, error) {
-	return &Runtime{provider: p}, nil
+	return &StatsManager{provider: p}, nil
 }
 
-type Runtime struct {
+// StatsManager owns the BM25 fields shared by the QueryViews of one vchannel.
+// Each View binds its own replica's Global manager separately.
+type StatsManager struct {
+	shards         map[int64]*shardStats // replica ID within this vchannel
 	mu             sync.RWMutex
 	provider       *Provider
 	future         *FutureProvider
@@ -118,7 +86,7 @@ type Runtime struct {
 
 // Bootstrap only installs the WAL capture/ordering context. All schema-dependent
 // statistics belong to explicit View bindings, including the initial View.
-func (r *Runtime) Prepare(ctx context.Context, view walview.VChannelWALView) error {
+func (r *StatsManager) Prepare(ctx context.Context, view walview.VChannelWALView) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -142,12 +110,12 @@ func (r *Runtime) Prepare(ctx context.Context, view walview.VChannelWALView) err
 	return nil
 }
 
-func (r *Runtime) resolveProvider(ctx context.Context) (*Provider, error) {
+func (r *StatsManager) resolveProvider(ctx context.Context) (*Provider, error) {
 	if r.provider != nil {
 		return r.provider, nil
 	}
 	if r.future == nil {
-		return nil, merr.WrapErrServiceInternalMsg("IDF oracle provider is nil")
+		return nil, merr.WrapErrServiceInternalMsg("BM25 stats provider is nil")
 	}
 	if r.future.client == nil {
 		return nil, merr.WrapErrServiceInternalMsg("mixcoord client future is nil")
@@ -157,29 +125,9 @@ func (r *Runtime) resolveProvider(ctx context.Context) (*Provider, error) {
 		return nil, err
 	}
 	return &Provider{
-		client:                 client,
-		chunkManager:           r.future.chunkManager,
-		sealedStatsLoadLimiter: r.future.sealedStatsLoadLimiter,
+		client:       client,
+		chunkManager: r.future.chunkManager,
 	}, nil
-}
-
-func (p *Provider) buildOracle(
-	ctx context.Context,
-	walView walview.VChannelWALView,
-	lazyLoadSealedStats bool,
-) (*oracleRuntime, error) {
-	if p.client == nil {
-		return nil, merr.WrapErrServiceInternalMsg("querycoord client is nil")
-	}
-
-	if lazyLoadSealedStats {
-		return newOracleRuntime(ctx, p, walView, nil, true)
-	}
-	resources, err := p.getSealedBM25Resources(ctx, walView.CollectionID, walView.VChannel, walView.SegmentSnapshot.DataVersion, walView.PartitionIDs, walView.LoadInfoVersion)
-	if err != nil {
-		return nil, err
-	}
-	return newOracleRuntime(ctx, p, walView, resources, false)
 }
 
 func loadFieldIDs(fields []*viewpb.LoadFieldConfig) []int64 {
@@ -190,9 +138,8 @@ func loadFieldIDs(fields []*viewpb.LoadFieldConfig) []int64 {
 	return ids
 }
 
-// BeforeRelease advances every still-owned field before old DataView files can
-// be collected. Unowned fields have already canceled/drained in binding.Release.
-func (r *Runtime) BeforeRelease(ctx context.Context, target qviews.DataVersion) error {
+// BeforeRelease advances the retention floor shared by all growing fields.
+func (r *StatsManager) BeforeRelease(ctx context.Context, target qviews.DataVersion) error {
 	if !r.prepareMu.TryLock() {
 		return merr.WrapErrServiceNotReadyMsg("BM25 field preparation is in progress")
 	}
@@ -206,34 +153,18 @@ func (r *Runtime) BeforeRelease(ctx context.Context, target qviews.DataVersion) 
 		r.minDataVersion = target
 	}
 	target = r.minDataVersion
-	fields := make([]*fieldResource, 0, len(r.fields))
-	for _, field := range r.fields {
-		fields = append(fields, field)
-	}
+	fields := r.fields
 	r.mu.Unlock()
+	// prepareMu stabilizes field ownership while live WAL events continue.
 	for _, field := range fields {
-		if field.oracle != nil {
-			if err := field.oracle.PrepareDataVersion(ctx, target); err != nil {
-				return err
-			}
-			// Advancing a lazy target cancels its old materialization, but the
-			// reader can still be unwinding. Its files remain pinned until it exits.
-			field.oracle.mu.RLock()
-			call := field.oracle.materialization
-			field.oracle.mu.RUnlock()
-			if call != nil && target.GT(call.target) {
-				select {
-				case <-call.done:
-				case <-ctx.Done():
-					return ctx.Err()
-				}
-			}
+		if field.growing != nil {
+			field.growing.advanceFloor(target)
 		}
 	}
 	return nil
 }
 
-func (r *Runtime) ApplyLiveEvent(ctx context.Context, event walview.VChannelResourceEvent) error {
+func (r *StatsManager) ApplyLiveEvent(ctx context.Context, event walview.VChannelResourceEvent) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	for r.refresh != nil && r.refresh.err == nil && len(r.refresh.pending) >= 1024 && !r.closed {
@@ -246,16 +177,16 @@ func (r *Runtime) ApplyLiveEvent(ctx context.Context, event walview.VChannelReso
 		stage.pending = append(stage.pending, event)
 	}
 	for _, field := range r.fields {
-		if field.oracle != nil && field.coverage.includes(event) {
-			if err := field.oracle.ApplyLiveEvent(ctx, event); err != nil {
+		if field.growing != nil && field.coverage.includes(event) {
+			if err := field.growing.ApplyLiveEvent(ctx, event); err != nil {
 				return err
 			}
 		}
 	}
 	return nil
 }
-func (*Runtime) Advance(qviews.DataVersion) {}
-func (r *Runtime) Close() {
+func (*StatsManager) Advance(qviews.DataVersion) {}
+func (r *StatsManager) Close() {
 	r.mu.Lock()
 	if r.closed {
 		r.mu.Unlock()
@@ -265,17 +196,20 @@ func (r *Runtime) Close() {
 	if r.cond != nil {
 		r.cond.Broadcast()
 	}
-	fields := r.fields
-	r.fields = nil
+	fields, shards := r.fields, r.shards
+	r.fields, r.shards = nil, nil
 	r.mu.Unlock()
+	for _, shard := range shards {
+		shard.DiscardLegacyFiles()
+	}
 	for _, field := range fields {
-		if field.oracle != nil {
-			field.oracle.Close()
+		if field.growing != nil {
+			field.growing.Close()
 		}
 	}
 }
 
-func (r *oracleRuntime) collectGrowingInsertStats(ctx context.Context, stats bm25Stats, insert walview.SegmentInsertMessage) error {
+func (r *growingRuntime) collectGrowingInsertStats(ctx context.Context, stats bm25Stats, insert walview.SegmentInsertMessage) error {
 	if len(stats) == 0 {
 		return nil
 	}
@@ -292,7 +226,7 @@ func (r *oracleRuntime) collectGrowingInsertStats(ctx context.Context, stats bm2
 	}
 	if missing {
 		request = storage.CopyInsertRequestMetadata(request)
-		// Only fill outputs required by this oracle. Retained read schemas can
+		// Only fill outputs required by this field. Retained read schemas can
 		// contain removed or unrelated functions whose inputs are no longer written.
 		for fieldID := range stats {
 			if function.HasFieldData(request.GetFieldsData(), fieldID) {
@@ -349,27 +283,4 @@ func validateResourceResponseFor(collectionID int64, vchannel string, dataVersio
 		)
 	}
 	return nil
-}
-
-func hasLoadedBM25Function(schema *schemapb.CollectionSchema, loadedFields []int64) bool {
-	if schema == nil {
-		return false
-	}
-	loadsAllFields := len(loadedFields) == 0
-	loaded := make(map[int64]struct{}, len(loadedFields))
-	for _, fieldID := range loadedFields {
-		loaded[fieldID] = struct{}{}
-	}
-	for _, function := range schema.GetFunctions() {
-		if function.GetType() != schemapb.FunctionType_BM25 || len(function.GetOutputFieldIds()) == 0 {
-			continue
-		}
-		if loadsAllFields {
-			return true
-		}
-		if _, ok := loaded[function.GetOutputFieldIds()[0]]; ok {
-			return true
-		}
-	}
-	return false
 }

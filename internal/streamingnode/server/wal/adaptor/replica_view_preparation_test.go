@@ -90,7 +90,11 @@ func TestWriterViewReplicaPreparation(t *testing.T) {
 		}
 		lease, err := reader.handler.AcquireUpView(f.ctx, f.key.ShardID, f.key.QueryViewVersion)
 		require.NoError(t, err)
-		lease.Release()
+		defer lease.Release()
+		require.Len(t, f.local.Meta.GlobalStats, 1)
+		require.Len(t, lease.Meta.GlobalStats, 1)
+		require.True(t, proto.Equal(f.template.Meta.GlobalStats[0], f.local.Meta.GlobalStats[0]))
+		require.True(t, proto.Equal(f.template.Meta.GlobalStats[0], lease.Meta.GlobalStats[0]))
 		require.EqualValues(t, 2, attempts.Load(), "Up must reuse the successful Ready preparation")
 	})
 
@@ -206,6 +210,7 @@ func newReplicaPreparationTest(t *testing.T) *replicaPreparationTest {
 	}))
 	view := newQueryShutdownTestView("p_1v0", 10, viewpb.QueryViewState_QueryViewStatePreparing)
 	view.Meta.Version.QueryVersion++
+	view.Meta.GlobalStats = []*viewpb.FieldGlobalStatsRef{{FieldId: 102, GlobalId: 1, Version: 7}}
 	publisher := replica.NewPublisher(nil)
 	t.Cleanup(publisher.Close)
 	publisher.SetMembers(topology, true)
@@ -314,6 +319,10 @@ func (f *replicaPreparationTest) checkDurableViews(expected ...qviews.QueryViewK
 	var actual []qviews.QueryViewKey
 	for _, v := range views {
 		require.Equal(f.t, viewpb.QueryViewState_QueryViewStateUp, v.GetMeta().GetState())
+		if viewKey(v) == f.key {
+			require.Len(f.t, v.Meta.GlobalStats, 1)
+			require.True(f.t, proto.Equal(f.template.Meta.GlobalStats[0], v.Meta.GlobalStats[0]))
+		}
 		actual = append(actual, viewKey(v))
 	}
 	require.ElementsMatch(f.t, expected, actual)

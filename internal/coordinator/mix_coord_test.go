@@ -346,6 +346,18 @@ func TestMixCoordInitializesBeforeStartingDataAndQueryCoord(t *testing.T) {
 }
 
 func TestMixCoord_checkExpiredPOSIXDIR(t *testing.T) {
+	var lookupErr error
+	sessions := mockey.Mock((*sessionutil.Session).GetSessions).To(func(_ *sessionutil.Session, _ context.Context, role string) (map[string]*sessionutil.Session, int64, error) {
+		assert.Equal(t, typeutil.StreamingNodeRole, role)
+		if lookupErr != nil {
+			return nil, 0, lookupErr
+		}
+		return map[string]*sessionutil.Session{
+			"streamingnode-4001": {SessionRaw: sessionutil.SessionRaw{ServerID: 4001}},
+		}, 0, nil
+	}).Build()
+	defer sessions.UnPatch()
+
 	t.Run("POSIX mode disabled", func(t *testing.T) {
 		paramtable.Init()
 		paramtable.Get().Save(Params.CommonCfg.EnablePosixMode.Key, "false")
@@ -370,6 +382,7 @@ func TestMixCoord_checkExpiredPOSIXDIR(t *testing.T) {
 
 		// Should not remove any directories when POSIX mode is disabled
 		coord.checkExpiredPOSIXDIR()
+		assert.Zero(t, sessions.Times())
 
 		// Verify all directories still exist
 		for _, nodeID := range nodeIDs {
@@ -434,12 +447,11 @@ func TestMixCoord_checkExpiredPOSIXDIR(t *testing.T) {
 		err := os.MkdirAll(rootCachePath, 0o755)
 		assert.NoError(t, err)
 
-		// Create node directories (some active, some expired)
-		activeNodeIDs := []int64{1001, 1002}
-		expiredNodeIDs := []int64{1003, 2002}
-		allNodeIDs := append(activeNodeIDs, expiredNodeIDs...)
+		snCache := filepath.Join(rootCachePath, "4001", "bm25", "queryview")
+		require.NoError(t, os.MkdirAll(snCache, 0o750))
+		expiredNodeIDs := []int64{1001, 1002, 1003, 2002}
 
-		for _, nodeID := range allNodeIDs {
+		for _, nodeID := range expiredNodeIDs {
 			nodeDir := filepath.Join(rootCachePath, fmt.Sprintf("%d", nodeID))
 			err := os.MkdirAll(nodeDir, 0o755)
 			assert.NoError(t, err)
@@ -457,18 +469,27 @@ func TestMixCoord_checkExpiredPOSIXDIR(t *testing.T) {
 			rootcoordServer:  mockRootCoord,
 		}
 
-		// Mock ServerExist methods - return false for all nodes (simulating expired state)
+		// Standalone SN 4001 has no DN, QN or Proxy session.
 		mockey.PatchConvey("test POSIX cleanup with expired dirs", t, func() {
 			mockey.Mock((*querycoordv2.Server).ServerExist).Return(false).Build()
 			mockey.Mock((*datacoord.Server).ServerExist).Return(false).Build()
 			mockey.Mock((*rootcoord.Core).ServerExist).Return(false).Build()
 			mockey.Mock(pathutil.GetPath).Return(rootCachePath).Build()
 
-			// Should remove all directories since all nodes are expired
+			lookupErr = merr.ErrServiceUnavailable
 			coord.checkExpiredPOSIXDIR()
+			assert.DirExists(t, snCache)
+			for _, nodeID := range expiredNodeIDs {
+				assert.DirExists(t, filepath.Join(rootCachePath, fmt.Sprint(nodeID)))
+			}
 
-			// Verify all directories are removed
-			for _, nodeID := range allNodeIDs {
+			lookupErr = nil
+			before := sessions.Times()
+			coord.checkExpiredPOSIXDIR()
+			assert.Equal(t, before+1, sessions.Times())
+			assert.DirExists(t, snCache)
+
+			for _, nodeID := range expiredNodeIDs {
 				nodeDir := filepath.Join(rootCachePath, fmt.Sprintf("%d", nodeID))
 				assert.NoDirExists(t, nodeDir)
 			}

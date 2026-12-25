@@ -7,6 +7,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
 // NewQueryViewAtCoordBuilderFromView owns a placement copy while preserving the
@@ -24,6 +25,7 @@ func NewQueryViewAtCoordBuilderFromView(view *viewpb.QueryViewOfShard) *QueryVie
 		assignments: make(map[int64]map[int64][]int64), segmentManifestVersions: make(map[int64]int64),
 		segmentRowCounts: make(map[int64]int64),
 		streamingNode:    proto.Clone(view.GetStreamingNode()).(*viewpb.QueryViewOfStreamingNode),
+		globalStats:      cloneGlobalStatsRefs(m.GetGlobalStats()),
 	}
 	if m.Control != nil {
 		b.control = proto.Clone(m.Control).(*viewpb.QueryViewControl)
@@ -71,6 +73,7 @@ type QueryViewAtCoordBuilder struct {
 	segmentManifestVersions     map[int64]int64
 	streamingNode               *viewpb.QueryViewOfStreamingNode
 	partitionStatsVersions      map[int64]int64
+	globalStats                 []*viewpb.FieldGlobalStatsRef
 }
 
 func NewQueryViewAtCoordBuilder(replicaID int64, dataView *viewpb.DataViewOfCollection, vchannel string) *QueryViewAtCoordBuilder {
@@ -94,6 +97,7 @@ func NewQueryViewAtCoordBuilder(replicaID int64, dataView *viewpb.DataViewOfColl
 			}
 		}
 	}
+	globals := cloneGlobalStatsRefs(shardView.GetGlobalStats())
 	return &QueryViewAtCoordBuilder{
 		collectionID:                dataView.CollectionId,
 		schemaVersion:               dataView.GetSchemaVersion(),
@@ -108,6 +112,7 @@ func NewQueryViewAtCoordBuilder(replicaID int64, dataView *viewpb.DataViewOfColl
 		assignments:                 make(map[int64]map[int64][]int64),
 		segmentManifestVersions:     manifests,
 		partitionStatsVersions:      stats,
+		globalStats:                 globals,
 	}
 }
 
@@ -179,6 +184,37 @@ func (b *QueryViewAtCoordBuilder) SetPreparationPriority(priority int32) *QueryV
 	return b
 }
 
+func cloneGlobalStatsRefs(refs []*viewpb.FieldGlobalStatsRef) []*viewpb.FieldGlobalStatsRef {
+	result := make([]*viewpb.FieldGlobalStatsRef, 0, len(refs))
+	for _, ref := range refs {
+		result = append(result, proto.Clone(ref).(*viewpb.FieldGlobalStatsRef))
+	}
+	return result
+}
+
+func (b *QueryViewAtCoordBuilder) SetGlobalStats(refs []*viewpb.FieldGlobalStatsRef) *QueryViewAtCoordBuilder {
+	b.globalStats = cloneGlobalStatsRefs(refs)
+	return b
+}
+
+// SelectGlobalStats checks only initialized fields in the load scope.
+// Fields without an instance in this DataVersion use segment-level statistics.
+func (b *QueryViewAtCoordBuilder) SelectGlobalStats(fields []*viewpb.LoadFieldConfig, initializedFields []int64) error {
+	var selected []*viewpb.FieldGlobalStatsRef
+	for _, id := range initializedFields {
+		if !slices.ContainsFunc(fields, func(f *viewpb.LoadFieldConfig) bool { return f.GetFieldId() == id }) {
+			continue
+		}
+		i := slices.IndexFunc(b.globalStats, func(ref *viewpb.FieldGlobalStatsRef) bool { return ref.GetFieldId() == id })
+		if i < 0 {
+			return merr.WrapErrServiceNotReadyMsg("no serviceable Global stats for collection %d vchannel %s field %d", b.collectionID, b.vchannel, id)
+		}
+		selected = append(selected, b.globalStats[i])
+	}
+	b.globalStats = selected
+	return nil
+}
+
 func (b *QueryViewAtCoordBuilder) SetSegmentRowCounts(rows map[int64]int64) *QueryViewAtCoordBuilder {
 	b.segmentRowCounts = rows
 	return b
@@ -204,6 +240,7 @@ func (b *QueryViewAtCoordBuilder) Build() *viewpb.QueryViewOfShard {
 		TransformStartAfterTimetick: b.transformStartAfterTimetick,
 		LoadInfoVersion:             b.loadInfoVersion,
 		SchemaVersion:               b.schemaVersion,
+		GlobalStats:                 cloneGlobalStatsRefs(b.globalStats),
 	}
 	if b.minimumHandoffDataVersion != (DataVersion{}) {
 		meta.MinimumHandoffDataVersion = b.minimumHandoffDataVersion.IntoProto()

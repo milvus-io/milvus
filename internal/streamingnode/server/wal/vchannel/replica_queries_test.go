@@ -53,6 +53,7 @@ func TestReplicaViewFirstSealedVersion(t *testing.T) {
 		if ver < 2 {
 			require.Len(t, s.SegmentSnapshot.Segments, 1)
 			require.EqualValues(t, 101, s.SegmentSnapshot.Segments[0].SegmentID)
+			require.Equal(t, &qviews.DataVersion{StreamingVersion: 2}, s.SegmentSnapshot.Segments[0].SealedAtDataVersion)
 			require.Empty(t, s.SegmentSnapshot.FlushedSegments)
 		} else {
 			require.Empty(t, s.SegmentSnapshot.Segments)

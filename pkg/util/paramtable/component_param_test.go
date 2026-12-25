@@ -1179,30 +1179,13 @@ func TestComponentParam_MaterializeEnabled(t *testing.T) {
 	assert.True(t, item.GetAsBool())
 }
 
-func TestComponentParam_IDFLazyLoadSealedStats(t *testing.T) {
+func TestComponentParam_GlobalStatsLoadConcurrencyRatio(t *testing.T) {
 	Init()
 	params := Get()
-	item := &params.QueryViewCfg.IDFLazyLoadSealedStats
+	item := &params.QueryViewCfg.GlobalStatsLoadConcurrencyRatio
 	t.Cleanup(func() { params.Reset(item.Key) })
 
-	assert.Equal(t, "queryView.idfOracle.lazyLoadSealedStats", item.Key)
-	assert.Equal(t, "false", item.DefaultValue)
-	assert.True(t, item.Export)
-	assert.False(t, item.GetAsBool())
-
-	assert.NoError(t, params.Save(item.Key, "true"))
-	assert.True(t, item.GetAsBool())
-	assert.NoError(t, params.Save(item.Key, "false"))
-	assert.False(t, item.GetAsBool())
-}
-
-func TestComponentParam_IDFSealedStatsLoadConcurrencyRatio(t *testing.T) {
-	Init()
-	params := Get()
-	item := &params.QueryViewCfg.IDFSealedStatsLoadConcurrencyRatio
-	t.Cleanup(func() { params.Reset(item.Key) })
-
-	assert.Equal(t, "queryView.idfOracle.sealedStatsLoadConcurrencyRatio", item.Key)
+	assert.Equal(t, "queryView.globalStats.loadConcurrencyRatio", item.Key)
 	assert.Equal(t, "4", item.DefaultValue)
 	assert.True(t, item.Export)
 	assert.Equal(t, 4.0, item.GetAsFloat())

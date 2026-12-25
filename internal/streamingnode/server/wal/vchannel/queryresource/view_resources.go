@@ -103,7 +103,13 @@ func (v *viewResources) release() error {
 	defer v.releaseMu.Unlock()
 	for len(v.modules) > 0 {
 		last := len(v.modules) - 1
-		v.modules[last].Release()
+		if resource, ok := v.modules[last].(interface{ ReleaseResources() error }); ok {
+			if err := resource.ReleaseResources(); err != nil {
+				return err
+			}
+		} else {
+			v.modules[last].Release()
+		}
 		v.modules = v.modules[:last]
 	}
 	v.runtime.mu.Lock()

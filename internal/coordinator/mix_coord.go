@@ -400,6 +400,16 @@ func (s *mixCoordImpl) checkExpiredPOSIXDIR() {
 		mlog.Warn(s.ctx, "failed to read root cache directory", mlog.String("path", rootCachePath), mlog.String("error", err.Error()))
 		return
 	}
+	// QueryView can serve from a standalone SN without a QueryNode session.
+	sessions, _, err := s.session.GetSessions(s.ctx, typeutil.StreamingNodeRole)
+	if err != nil {
+		mlog.Warn(s.ctx, "skipping POSIX cache cleanup after streaming node session lookup failed", mlog.Err(err))
+		return
+	}
+	streamingNodes := typeutil.NewUniqueSet()
+	for _, node := range sessions {
+		streamingNodes.Insert(node.ServerID)
+	}
 	var subdirs []string
 	var removedDirs []string
 
@@ -409,7 +419,7 @@ func (s *mixCoordImpl) checkExpiredPOSIXDIR() {
 			if nodeID, err := strconv.ParseInt(entry.Name(), 10, 64); err != nil {
 				mlog.Warn(s.ctx, "invalid node directory name", mlog.String("dirName", entry.Name()), mlog.String("error", err.Error()))
 			} else {
-				if !s.IsServerActive(nodeID) {
+				if !streamingNodes.Contain(nodeID) && !s.IsServerActive(nodeID) {
 					expiredDirPath := filepath.Join(rootCachePath, entry.Name())
 					if err := os.RemoveAll(expiredDirPath); err != nil {
 						mlog.Error(s.ctx, "failed to remove expired node directory",

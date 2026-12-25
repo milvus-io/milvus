@@ -6,6 +6,7 @@ import (
 
 	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus/internal/dataview"
 	etcdkv "github.com/milvus-io/milvus/internal/kv/etcd"
@@ -13,6 +14,7 @@ import (
 	kvfactory "github.com/milvus-io/milvus/internal/util/dependency/kv"
 	"github.com/milvus-io/milvus/internal/views/coord/coordview"
 	"github.com/milvus-io/milvus/internal/views/qviews"
+	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
@@ -215,4 +217,68 @@ func TestSchemaPreparationFollowsMaterializedDataView(t *testing.T) {
 	stats.PreparingSchemaVersion = 1
 	c.PublishShard(id, stats)
 	require.Equal(t, actionNone, classifyShard(newPlanningContext(c), id), "do not repeatedly supersede the same physical base")
+}
+
+func TestQueryViewRequiresOnlyInitializedGlobalsInScope(t *testing.T) {
+	id := cacheShard(1, 10)
+	head := func(field, version int64, pending bool) *viewpb.GlobalStatsInfo {
+		return &viewpb.GlobalStatsInfo{
+			Ref: &viewpb.GlobalStatsRef{
+				CollectionId: 1, Vchannel: id.VChannel,
+				Field: &viewpb.FieldGlobalStatsRef{FieldId: field, GlobalId: 1, Version: version},
+			},
+			Format: "map", HasUnresolvedSegments: pending,
+		}
+	}
+	empty, ready := head(101, 0, false), head(102, 5, false)
+	pending, unloaded := head(102, 4, true), head(103, 3, true)
+	for _, tc := range []struct {
+		name    string
+		heads   []*viewpb.GlobalStatsInfo
+		want    []*viewpb.FieldGlobalStatsRef
+		blocked bool
+	}{
+		{"uninitialized", nil, nil, false},
+		{"registered empty map and legacy", []*viewpb.GlobalStatsInfo{empty, unloaded}, []*viewpb.FieldGlobalStatsRef{empty.Ref.Field}, false},
+		{"only pending", []*viewpb.GlobalStatsInfo{pending}, nil, true},
+		{"one pending field", []*viewpb.GlobalStatsInfo{empty, pending}, nil, true},
+		{"both ready", []*viewpb.GlobalStatsInfo{ready, empty}, []*viewpb.FieldGlobalStatsRef{empty.Ref.Field, ready.Ref.Field}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := cfgFor(1, 10, []int64{1}, []int64{100})
+			cfg.RequiredFields = []*viewpb.LoadFieldConfig{{FieldId: 100}, {FieldId: 101}, {FieldId: 102}}
+			c := newTestCache(cfg)
+			data := &viewpb.DataViewOfCollection{
+				CollectionId: 1, DataVersion: &viewpb.DataVersion{StreamingVersion: 1},
+				Shards: []*viewpb.DataViewOfShard{{Vchannel: id.VChannel}},
+			}
+			dataview.BindGlobalStats(data, tc.heads)
+			encoded, err := proto.Marshal(data)
+			require.NoError(t, err)
+			data = &viewpb.DataViewOfCollection{}
+			require.NoError(t, proto.Unmarshal(encoded, data))
+			manager, err := dataview.RecoverManager(t.Context(), &datacoordkv.Catalog{},
+				func(context.Context, int64) (bool, error) { return true, nil }, nil, nil, nil,
+				dataview.WithListedDataViews([]*viewpb.DataViewOfCollection{data}))
+			require.NoError(t, err)
+			t.Cleanup(manager.RegisterDataViewListener(c.PublishDataView))
+			c.PublishNode(1, &NodeInfo{NodeID: 1, Alive: true, ResourceGroup: "rg1"})
+			c.MarkReady()
+			reg := emptyRegistry(t)
+			b := NewDefaultBalancer(c, reg, nil, nil)
+			if tc.blocked {
+				b.Trigger(TriggerScope{DirtyShards: []qviews.ShardID{id}})
+				require.ErrorIs(t, b.Reconcile(t.Context()), merr.ErrServiceUnavailable)
+				require.Nil(t, reg.Get(id), "an incomplete target must not enter Preparing")
+				return
+			}
+			plan := b.policy.Plan(newPlanningContext(c), []qviews.ShardID{id})
+			require.Contains(t, plan.Prepares, id)
+			refs := plan.Prepares[id].Build().Meta.GlobalStats
+			require.Len(t, refs, len(tc.want))
+			for i, ref := range refs {
+				require.True(t, proto.Equal(tc.want[i], ref))
+			}
+		})
+	}
 }

@@ -3,6 +3,7 @@ package datacoord
 import (
 	"cmp"
 	"context"
+	"maps"
 	"slices"
 
 	"github.com/samber/lo"
@@ -38,41 +39,59 @@ func (s *Server) GetStreamingNodeQueryViewResources(ctx context.Context, req *da
 		resp.Status = merr.Status(merr.WrapErrParameterInvalidMsg("vchannel is empty"))
 		return resp, nil
 	}
-	if req.GetDataVersion() == nil {
-		resp.Status = merr.Status(merr.WrapErrParameterInvalidMsg("data version is nil"))
-		return resp, nil
-	}
-	if s.dataViewManager == nil {
-		resp.Status = merr.Status(merr.WrapErrServiceInternalMsg("data view manager is nil"))
-		return resp, nil
-	}
-	ref, err := s.dataViewManager.Get(ctx, req.GetCollectionId(), req.GetDataVersion())
-	if err != nil {
-		resp.Status = merr.Status(err)
-		return resp, nil
-	}
-	if ref == nil {
-		resp.Status = merr.Status(merr.WrapErrServiceNotReadyMsg("requested data view is unavailable"))
-		return resp, nil
-	}
-	defer ref.Deref()
-	shard := dataViewShard(ref.DataView(), req.GetVchannel())
-	if shard == nil {
-		resp.Status = merr.Status(merr.WrapErrServiceInternalMsg(
-			"data view shard not found, collectionID=%d, vchannel=%s, dataVersion=(%d,%d)",
-			req.GetCollectionId(),
-			req.GetVchannel(),
-			req.GetDataVersion().GetStreamingVersion(),
-			req.GetDataVersion().GetCompactVersion(),
-		))
-		return resp, nil
-	}
+	var segmentIDs []int64
+	manifestVersions := req.GetLegacySegmentVersions()
+	if len(manifestVersions) > 0 {
+		// Retained DataViews protect the legacy segment IDs requested by their Views.
+		segmentIDs = slices.Sorted(maps.Keys(manifestVersions))
+	} else {
+		if req.GetDataVersion() == nil {
+			resp.Status = merr.Status(merr.WrapErrParameterInvalidMsg("data version is nil"))
+			return resp, nil
+		}
+		if s.dataViewManager == nil {
+			resp.Status = merr.Status(merr.WrapErrServiceInternalMsg("data view manager is nil"))
+			return resp, nil
+		}
+		ref, err := s.dataViewManager.Get(ctx, req.GetCollectionId(), req.GetDataVersion())
+		if err != nil {
+			resp.Status = merr.Status(err)
+			return resp, nil
+		}
+		if ref == nil {
+			resp.Status = merr.Status(merr.WrapErrServiceNotReadyMsg("requested data view is unavailable"))
+			return resp, nil
+		}
+		defer ref.Deref()
+		data := ref.DataView()
+		shard := dataViewShard(data, req.GetVchannel())
+		if shard == nil {
+			resp.Status = merr.Status(merr.WrapErrServiceInternalMsg(
+				"data view shard not found, collectionID=%d, vchannel=%s, dataVersion=(%d,%d)",
+				req.GetCollectionId(),
+				req.GetVchannel(),
+				req.GetDataVersion().GetStreamingVersion(),
+				req.GetDataVersion().GetCompactVersion(),
+			))
+			return resp, nil
+		}
 
-	segmentIDs := dataViewShardSegmentIDs(shard, req.GetPartitionIds())
-	manifestVersions := make(map[int64]int64)
-	for _, partition := range shard.GetPartitions() {
-		for i, version := range partition.GetSegmentManifestVersions() {
-			manifestVersions[partition.GetSegmentIds()[i]] = version
+		if len(req.GetGlobalStats()) > 0 {
+			// A Global lookup needs only the retained DataView, even for an empty shard.
+			infos, revisions, err := dataViewGlobalStats(data, shard, req.GetGlobalStats())
+			if err != nil {
+				resp.Status = merr.Status(err)
+				return resp, nil
+			}
+			resp.GlobalStats, resp.LegacyManifestVersions = infos, revisions
+			return resp, nil
+		}
+		segmentIDs = dataViewShardSegmentIDs(shard, req.GetPartitionIds())
+		manifestVersions = make(map[int64]int64)
+		for _, partition := range shard.GetPartitions() {
+			for i, version := range partition.GetSegmentManifestVersions() {
+				manifestVersions[partition.GetSegmentIds()[i]] = version
+			}
 		}
 	}
 	if len(segmentIDs) == 0 {
@@ -83,6 +102,10 @@ func (s *Server) GetStreamingNodeQueryViewResources(ctx context.Context, req *da
 		segment := s.meta.GetSegment(ctx, segmentID)
 		if segment == nil {
 			resp.Status = merr.Status(merr.WrapErrSegmentNotFound(segmentID, "missing segment info for data view"))
+			return resp, nil
+		}
+		if len(req.GetLegacySegmentVersions()) > 0 && segment.GetCollectionID() != req.GetCollectionId() {
+			resp.Status = merr.Status(merr.WrapErrSegmentNotFound(segmentID, "segment does not belong to requested collection"))
 			return resp, nil
 		}
 		if segment.GetInsertChannel() != "" && segment.GetInsertChannel() != req.GetVchannel() {
@@ -134,6 +157,43 @@ func (s *Server) GetStreamingNodeQueryViewResources(ctx context.Context, req *da
 		resp.Bm25Resources = append(resp.Bm25Resources, resource)
 	}
 	return resp, nil
+}
+
+func dataViewGlobalStats(data *viewpb.DataViewOfCollection, shard *viewpb.DataViewOfShard, fields []*viewpb.FieldGlobalStatsRef) ([]*viewpb.GlobalStatsInfo, map[int64]int64, error) {
+	byField := make(map[int64]*viewpb.GlobalStatsInfo, len(fields))
+	for _, info := range data.GetGlobalStatsLoadInfo() {
+		if info.GetRef().GetVchannel() == shard.GetVchannel() && model.GlobalStatsCanServe(info) {
+			byField[info.GetRef().GetField().GetFieldId()] = info
+		}
+	}
+	infos := make([]*viewpb.GlobalStatsInfo, 0, len(fields))
+	var revisions map[int64]int64
+	for _, field := range fields {
+		info := byField[field.GetFieldId()]
+		if info == nil || !proto.Equal(info.GetRef().GetField(), field) {
+			return nil, nil, merr.WrapErrServiceNotReadyMsg("DataView has no matching Global stats for channel %s field %d version %d", shard.GetVchannel(), field.GetFieldId(), field.GetVersion())
+		}
+		infos = append(infos, info)
+		for _, legacy := range info.GetLegacyPartitions() {
+			if revisions == nil {
+				revisions = make(map[int64]int64)
+			}
+			for _, id := range legacy.GetSegmentIds() {
+				revisions[id] = 0
+			}
+		}
+	}
+	if len(revisions) > 0 {
+		for _, p := range shard.GetPartitions() {
+			for i, version := range p.GetSegmentManifestVersions() {
+				id := p.GetSegmentIds()[i]
+				if _, needed := revisions[id]; needed {
+					revisions[id] = version
+				}
+			}
+		}
+	}
+	return infos, revisions, nil
 }
 
 func dataViewShard(dataView *viewpb.DataViewOfCollection, vchannel string) *viewpb.DataViewOfShard {

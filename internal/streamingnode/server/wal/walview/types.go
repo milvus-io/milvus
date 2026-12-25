@@ -85,9 +85,14 @@ type VisibleSegment struct {
 	Schema *schemapb.CollectionSchema
 
 	Assignment          *streamingpb.SegmentAssignmentMeta
-	SealedAtDataVersion *viewpb.DataVersion
+	SealedAtDataVersion *qviews.DataVersion
 
 	Data SegmentSnapshotData
+}
+
+// IsGrowingAt reports whether a segment still belongs to the growing side of this View.
+func IsGrowingAt(sealedAt *qviews.DataVersion, view qviews.DataVersion) bool {
+	return sealedAt == nil || sealedAt.GT(view)
 }
 
 // SegmentSnapshotData contains persisted and in-memory insert data for a visible segment.

@@ -19,7 +19,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
-func TestRetainedOracleIgnoresDroppedFunctionInLiveWrites(t *testing.T) {
+func TestRetainedGrowingFieldIgnoresDroppedFunctionInLiveWrites(t *testing.T) {
 	schema := &schemapb.CollectionSchema{Version: 1, Fields: []*schemapb.FieldSchema{
 		{FieldID: 101, Name: "text", DataType: schemapb.DataType_VarChar},
 		{FieldID: 102, Name: "sparse", DataType: schemapb.DataType_SparseFloatVector},
@@ -30,10 +30,10 @@ func TestRetainedOracleIgnoresDroppedFunctionInLiveWrites(t *testing.T) {
 		{Type: schemapb.FunctionType_BM25, InputFieldIds: []int64{101}, OutputFieldIds: []int64{102}},
 		{Type: schemapb.FunctionType_BM25, InputFieldIds: []int64{103}, OutputFieldIds: []int64{104}},
 	}}
-	r, err := newOracleRuntime(t.Context(), nil, walview.VChannelWALView{
+	r, err := newGrowingRuntime(t.Context(), nil, walview.VChannelWALView{
 		Schema: schema, RequiredFields: testRequiredFields(schema), WriteSchema: schema,
 		SegmentSnapshot: walview.VisibleSegmentSnapshot{DataVersion: qviews.DataVersion{StreamingVersion: 1}},
-	}, nil, true)
+	})
 	require.NoError(t, err)
 	defer r.Close()
 	insert := func(segmentID int64, tick uint64, both bool) message.ImmutableMessage {
@@ -69,13 +69,13 @@ func TestRetainedOracleIgnoresDroppedFunctionInLiveWrites(t *testing.T) {
 	require.Zero(t, r.growingStore.segments[21].stats[102].NumRow(), "removed function cannot consume new writes")
 	require.EqualValues(t, 1, r.growingStore.segments[21].stats[104].NumRow(), "unchanged function continues consuming")
 	require.True(t, proto.Equal(before, message.MustAsImmutableInsertMessageV1(raw).MustBody()))
-	recovered, err := newOracleRuntime(t.Context(), &Provider{}, walview.VChannelWALView{
+	recovered, err := newGrowingRuntime(t.Context(), &Provider{}, walview.VChannelWALView{
 		Schema: schema, RequiredFields: testRequiredFields(schema), WriteSchema: next,
 		SegmentSnapshot: walview.VisibleSegmentSnapshot{Segments: []walview.VisibleSegment{
 			{SegmentID: 20, PartitionID: 10, Schema: schema, Data: walview.SegmentSnapshotData{InsertMessages: []message.ImmutableMessage{insert(20, 10, true)}}},
 			{SegmentID: 21, PartitionID: 10, Schema: next, Data: walview.SegmentSnapshotData{InsertMessages: []message.ImmutableMessage{raw}}},
 		}},
-	}, nil, true)
+	})
 	require.NoError(t, err)
 	defer recovered.Close()
 	require.EqualValues(t, 1, recovered.growingStore.segments[20].stats[102].NumRow())
@@ -92,7 +92,7 @@ func TestGrowingBM25StatsRejectIncompleteOutput(t *testing.T) {
 	insert := walview.SegmentInsertMessage{RowsReader: func() messageutil.InsertRowsReader { rows, _, _ := messageutil.AsInsertRowsReader(raw); return rows }(), Assignment: original.Header().GetPartitions()[0]}
 	stats := bm25Stats{}
 	stats.getOrCreate(102)
-	require.ErrorIs(t, (&oracleRuntime{}).collectGrowingInsertStats(t.Context(), stats, insert), merr.ErrDataIntegrity)
+	require.ErrorIs(t, (&growingRuntime{}).collectGrowingInsertStats(t.Context(), stats, insert), merr.ErrDataIntegrity)
 	require.Zero(t, stats[102].NumRow())
 }
 
@@ -114,10 +114,10 @@ func TestGrowingStatsMaterializesOnlyRequiredBM25(t *testing.T) {
 	}}
 	stats := bm25Stats{}
 	stats.getOrCreate(102)
-	r, err := newOracleRuntime(t.Context(), nil, walview.VChannelWALView{Schema: schema, RequiredFields: testRequiredFields(schema)}, nil, true)
+	r, err := newGrowingRuntime(t.Context(), nil, walview.VChannelWALView{Schema: schema, RequiredFields: testRequiredFields(schema)})
 	require.NoError(t, err)
 	defer r.Close()
-	require.Same(t, schema, r.schema, "oracle borrows the immutable schema")
+	require.Same(t, schema, r.schema, "growing field borrows the immutable schema")
 	require.NoError(t, r.collectGrowingInsertStats(t.Context(), stats, insert))
 	require.EqualValues(t, 1, stats[102].NumRow())
 	require.Positive(t, stats[102].GetAvgdl())

@@ -3,8 +3,6 @@ package idf
 import (
 	"context"
 	"os"
-	"strconv"
-	"sync/atomic"
 	"testing"
 
 	"github.com/bytedance/mockey"
@@ -14,13 +12,11 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/mocks"
-	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/vchannel/queryresource"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/walview"
 	"github.com/milvus-io/milvus/internal/types"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
-	"github.com/milvus-io/milvus/pkg/v3/util/hardware"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/syncutil"
@@ -31,11 +27,11 @@ func TestRuntimeInitializationFailures(t *testing.T) {
 	view := walview.VChannelWALView{Schema: schema}
 	for _, tc := range []struct {
 		name    string
-		runtime *Runtime
+		runtime *StatsManager
 	}{
-		{"missing provider", &Runtime{}},
-		{"missing future", &Runtime{future: NewFutureProvider(nil)}},
-		{"missing client", &Runtime{provider: NewProvider(nil)}},
+		{"missing provider", &StatsManager{}},
+		{"missing future", &StatsManager{future: NewFutureProvider(nil)}},
+		{"missing client", &StatsManager{provider: NewProvider(nil)}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			binding, err := prepareTestView(t, tc.runtime, view)
@@ -52,9 +48,6 @@ func TestRuntimeInitializationFailures(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	require.ErrorIs(t, module.Prepare(ctx, view), context.Canceled)
-	require.False(t, hasLoadedBM25Function(schema, []int64{101}))
-	schema.Functions = append([]*schemapb.FunctionSchema{{Type: schemapb.FunctionType_Unknown}}, schema.Functions...)
-	require.True(t, hasLoadedBM25Function(schema, nil))
 }
 
 func TestResourceResponseMustMatchRequestedView(t *testing.T) {
@@ -78,16 +71,14 @@ func TestResourceResponseMustMatchRequestedView(t *testing.T) {
 	}
 }
 
-func TestRuntimeCloseDuringResourceFetch(t *testing.T) {
-	client := &mocks.MockMixCoordClient{}
-	schema := fieldTestSchema(1, 102)
-	view := walview.VChannelWALView{CollectionID: 1, VChannel: "v1", Schema: schema}
-	runtime := &Runtime{provider: NewProvider(client)}
-	patch := mockey.Mock((*mocks.MockMixCoordClient).GetStreamingNodeQueryViewResources).To(func(_ *mocks.MockMixCoordClient, _ context.Context, req *datapb.GetStreamingNodeQueryViewResourcesRequest, _ ...grpc.CallOption) (*datapb.GetStreamingNodeQueryViewResourcesResponse, error) {
+func TestRuntimeCloseDuringGrowingPreparation(t *testing.T) {
+	runtime := &StatsManager{provider: NewProvider(&mocks.MockMixCoordClient{})}
+	view := walview.VChannelWALView{CollectionID: 1, VChannel: "v1", Schema: fieldTestSchema(1, 102)}
+	view.CaptureQueryView = func(_ *viewpb.QueryViewMeta, capture func(walview.VChannelWALView)) bool {
+		capture(view)
 		runtime.Close()
-		return &datapb.GetStreamingNodeQueryViewResourcesResponse{Status: merr.Success(), CollectionId: req.CollectionId, Vchannel: req.Vchannel, DataVersion: req.DataVersion}, nil
-	}).Build()
-	defer patch.UnPatch()
+		return true
+	}
 	binding, err := prepareTestView(t, runtime, view)
 	require.ErrorIs(t, err, context.Canceled)
 	binding.Release()
@@ -109,7 +100,7 @@ func TestRuntimeResourceFetchFailureIsNotReady(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			patch := mockey.Mock((*mocks.MockMixCoordClient).GetStreamingNodeQueryViewResources).Return(tc.response, tc.err).Build()
 			defer patch.UnPatch()
-			runtime := &Runtime{provider: NewProvider(client)}
+			runtime := &StatsManager{provider: NewProvider(client)}
 			binding, err := prepareTestView(t, runtime, view)
 			require.Error(t, err)
 			binding.Release()
@@ -119,10 +110,8 @@ func TestRuntimeResourceFetchFailureIsNotReady(t *testing.T) {
 	}
 }
 
-// Refresh uses the QueryView's exact version even if Coord has newer data.
-func TestOracleRefreshRejectsUnrequestedCoordinatorVersion(t *testing.T) {
-	r, _ := newTestOracle(t)
-	r.provider.client = &mocks.MockMixCoordClient{}
+// A recovered pre-Global View must use its exact DataVersion, even with a newer response.
+func TestLegacyViewRejectsUnrequestedCoordinatorVersion(t *testing.T) {
 	target := qviews.DataVersion{StreamingVersion: 11}
 	responseVersion := qviews.DataVersion{StreamingVersion: 12}
 	patch := mockey.Mock((*mocks.MockMixCoordClient).GetStreamingNodeQueryViewResources).To(func(_ *mocks.MockMixCoordClient, _ context.Context, req *datapb.GetStreamingNodeQueryViewResourcesRequest, _ ...grpc.CallOption) (*datapb.GetStreamingNodeQueryViewResourcesResponse, error) {
@@ -132,103 +121,28 @@ func TestOracleRefreshRejectsUnrequestedCoordinatorVersion(t *testing.T) {
 		}, nil
 	}).Build()
 	defer patch.UnPatch()
-	require.Error(t, r.PrepareDataVersion(context.Background(), target))
-	require.Equal(t, qviews.DataVersion{StreamingVersion: 10}, r.currentVersion)
+	r := &StatsManager{provider: NewProvider(&mocks.MockMixCoordClient{})}
+	defer r.Close()
+	binding, err := prepareTestView(t, r, walview.VChannelWALView{
+		CollectionID: 1, VChannel: "v1", Schema: fieldTestSchema(1, 102),
+		SegmentSnapshot: walview.VisibleSegmentSnapshot{DataVersion: target},
+	})
+	defer binding.Release()
+	require.Error(t, err)
+	require.False(t, binding.resolved)
 	responseVersion = target
-	require.NoError(t, r.PrepareDataVersion(context.Background(), target))
-	require.Equal(t, target, r.currentVersion)
+	require.NoError(t, binding.Prepare(t.Context(), nil))
 }
 
 func TestProviderCreatesNoopRuntimeWhenBM25IsNotLoaded(t *testing.T) {
 	runtime, err := NewProvider(nil).NewRuntime()
 	require.NoError(t, err)
-	binding, err := prepareTestView(t, runtime.(*Runtime), walview.VChannelWALView{CollectionID: 1, VChannel: "ch", Schema: &schemapb.CollectionSchema{}, SegmentSnapshot: walview.VisibleSegmentSnapshot{DataVersion: qviews.DataVersion{StreamingVersion: 10}}})
+	binding, err := prepareTestView(t, runtime.(*StatsManager), walview.VChannelWALView{CollectionID: 1, VChannel: "ch", Schema: &schemapb.CollectionSchema{}, SegmentSnapshot: walview.VisibleSegmentSnapshot{DataVersion: qviews.DataVersion{StreamingVersion: 10}}})
 	require.NoError(t, err)
 	require.Empty(t, binding.fields)
-	require.NoError(t, binding.advance(t.Context(), qviews.DataVersion{StreamingVersion: 11}))
+	require.NoError(t, runtime.(*StatsManager).BeforeRelease(t.Context(), qviews.DataVersion{StreamingVersion: 11}))
 	binding.Release()
 	runtime.Close()
 }
 
-func TestSealedStatsLoadConcurrency(t *testing.T) {
-	paramtable.Init()
-	require.Equal(t, 64, sealedStatsLoadConcurrency(16, 4))
-	require.Equal(t, 8, sealedStatsLoadConcurrency(16, 0.5))
-	require.Equal(t, 1, sealedStatsLoadConcurrency(1, 0.5))
-	require.Equal(t, 1, sealedStatsLoadConcurrency(0, 4))
-	require.Equal(t, 1, sealedStatsLoadConcurrency(16, 0))
-}
-
-func TestProvidersShareSealedStatsLoadLimiter(t *testing.T) {
-	paramtable.Init()
-	provider := NewProvider(nil)
-	futureProvider := NewFutureProvider(nil)
-	require.Same(t, provider.sealedStatsLoadLimiter, futureProvider.sealedStatsLoadLimiter)
-}
-
-func TestSealedStatsLoadLimiterHotReload(t *testing.T) {
-	paramtable.Init()
-	params := paramtable.Get()
-	key := params.QueryViewCfg.IDFSealedStatsLoadConcurrencyRatio.Key
-	limiter := NewProvider(nil).sealedStatsLoadLimiter
-	t.Cleanup(func() {
-		for limiter.Current() > 0 {
-			limiter.Release()
-		}
-		require.NoError(t, params.Reset(key))
-	})
-
-	cpu := hardware.GetCPUNum()
-	require.NoError(t, params.Save(key, "1"))
-	require.Equal(t, cpu, limiter.Cap())
-	for range cpu {
-		require.NoError(t, limiter.Acquire(context.Background()))
-	}
-	require.False(t, limiter.TryAcquire())
-
-	require.NoError(t, params.Save(key, "2"))
-	require.Equal(t, cpu*2, limiter.Cap())
-	require.True(t, limiter.TryAcquire())
-
-	require.NoError(t, params.Save(key, "1"))
-	require.Equal(t, cpu, limiter.Cap())
-	require.Equal(t, cpu+1, limiter.Current())
-	require.False(t, limiter.TryAcquire())
-	limiter.Release()
-	require.False(t, limiter.TryAcquire())
-	limiter.Release()
-	require.True(t, limiter.TryAcquire())
-	require.Same(t, limiter, NewFutureProvider(nil).sealedStatsLoadLimiter)
-}
-
 func TestMain(m *testing.M) { paramtable.Init(); os.Exit(m.Run()) }
-
-func TestRuntimePrepareHonorsLazyConfiguration(t *testing.T) {
-	for _, lazy := range []bool{false, true} {
-		t.Run(strconv.FormatBool(lazy), func(t *testing.T) {
-			params := paramtable.Get()
-			key := params.QueryViewCfg.IDFLazyLoadSealedStats.Key
-			require.NoError(t, params.Save(key, strconv.FormatBool(lazy)))
-			defer params.Reset(key)
-			var calls atomic.Int32
-			patch := mockey.Mock((*mocks.MockMixCoordClient).GetStreamingNodeQueryViewResources).To(func(_ *mocks.MockMixCoordClient, _ context.Context, req *datapb.GetStreamingNodeQueryViewResourcesRequest, _ ...grpc.CallOption) (*datapb.GetStreamingNodeQueryViewResourcesResponse, error) {
-				calls.Add(1)
-				return &datapb.GetStreamingNodeQueryViewResourcesResponse{Status: merr.Success(), CollectionId: req.CollectionId, Vchannel: req.Vchannel, DataVersion: proto.Clone(req.DataVersion).(*viewpb.DataVersion)}, nil
-			}).Build()
-			defer patch.UnPatch()
-			runtime := &Runtime{provider: NewProvider(&mocks.MockMixCoordClient{})}
-			defer runtime.Close()
-			binding, err := prepareTestView(t, runtime, walview.VChannelWALView{CollectionID: 1, VChannel: "v1", Schema: fieldTestSchema(1, 102)})
-			require.NoError(t, err)
-			defer binding.Release()
-			if lazy {
-				require.Zero(t, calls.Load())
-			} else {
-				require.Equal(t, int32(1), calls.Load())
-			}
-			_, err = binding.BuildIDFBatch(t.Context(), []queryresource.IDFRequest{{FieldID: 102}})
-			require.NoError(t, err)
-			require.Equal(t, int32(1), calls.Load())
-		})
-	}
-}

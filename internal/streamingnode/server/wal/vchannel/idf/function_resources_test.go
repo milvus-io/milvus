@@ -25,7 +25,7 @@ import (
 
 // A text-only WAL insert must use the same resource-backed runner both in live
 // consumption and recovery. No legacy global file inventory is installed here.
-func TestOracleOwnsRemoteSynonymResources(t *testing.T) {
+func TestGrowingOwnsRemoteSynonymResources(t *testing.T) {
 	root := t.TempDir()
 	paramtable.Init()
 	previousRoot := paramtable.Get().CommonCfg.FileResourceAllowedPath.SwapTempValue(root)
@@ -50,24 +50,26 @@ func TestOracleOwnsRemoteSynonymResources(t *testing.T) {
 	view := walview.VChannelWALView{CollectionID: 88001, Schema: schema, RequiredFields: testRequiredFields(schema)}
 	canceled, cancel := context.WithCancel(t.Context())
 	cancel()
-	_, err := newOracleRuntime(canceled, nil, view, nil, true)
+	_, err := newGrowingRuntime(canceled, nil, view)
 	require.ErrorIs(t, err, context.Canceled)
 	_, registered, err := function.GetManager().TryMaterialize(t.Context(), view.CollectionID, schema.GetVersion(), &msgpb.InsertRequest{})
 	require.NoError(t, err)
 	require.False(t, registered, "failed preparation must release its schema registration")
 	require.Zero(t, fetches.Load())
 
-	first, err := newOracleRuntime(t.Context(), nil, view, nil, true)
+	first, err := newGrowingRuntime(t.Context(), nil, view)
 	require.NoError(t, err)
 	defer first.Close()
 	require.Same(t, schema, first.schema)
 	require.Positive(t, fetches.Load(), "prepare resources even before the first insert")
-	second, err := newOracleRuntime(t.Context(), nil, view, nil, true)
+	second, err := newGrowingRuntime(t.Context(), nil, view)
 	require.NoError(t, err)
 	defer second.Close()
 	first.Close()
+	require.ErrorIs(t, first.ctx.Err(), context.Canceled)
+	require.NoError(t, second.ctx.Err())
 	available, err := function.GetManager().RunWithRunner(t.Context(), view.CollectionID, first.functionKey, 102, func(function.FunctionRunner) error {
-		t.Error("closed oracle must release its runner registration")
+		t.Error("closed growing field must release its runner registration")
 		return nil
 	})
 	require.Error(t, err)
@@ -87,7 +89,7 @@ func TestOracleOwnsRemoteSynonymResources(t *testing.T) {
 	second.Close()
 
 	view.SegmentSnapshot.Segments = []walview.VisibleSegment{{SegmentID: 20, PartitionID: 10, Schema: schema, Data: walview.SegmentSnapshotData{InsertMessages: []message.ImmutableMessage{raw}}}}
-	recovered, err := newOracleRuntime(t.Context(), &Provider{}, view, nil, true)
+	recovered, err := newGrowingRuntime(t.Context(), &Provider{}, view)
 	require.NoError(t, err)
 	defer recovered.Close()
 	require.EqualValues(t, 1, recovered.growingStore.segments[20].stats[102].NumRow())
