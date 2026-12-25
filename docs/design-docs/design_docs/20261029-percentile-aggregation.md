@@ -18,7 +18,7 @@ Proxy obtains a QueryView plan for each shard. In the first scan, each
 segment sorts its matching values and builds an equal-depth summary.
 Proxy can return an approximate observed value from those summaries. When
 an exact result needs more values, Proxy reuses the same shard plans for a
-second scan and reconstructs the required ranks from candidates and counts.
+candidate scan and reconstructs the required ranks from candidates and counts.
 
 This reduces the values collected by upstream reducers without retaining
 complete sample arrays between RPCs. It does not eliminate the first round's
@@ -114,16 +114,23 @@ The result rules are:
    later instant. Timestamp results use the query's time zone formatting.
 5. Preserve Milvus's finite-number constraint: NaN and positive or negative
    infinity cause an error, rather than being silently skipped.
-6. ORDER BY in an aggregate query can reference grouping columns, not
-   percentile or other aggregate expressions. Required contributions to a
-   returned group must be merged before producing its percentile.
+6. A grouped query can order by grouping columns or finalized aggregate
+   expressions, including percentiles. For a percentile sort key, merge
+   each group's contributions and determine its sort value before ranking.
+   Defer other percentiles until the page is known. See
+   [grouped ordering](20261208-grouped-query-order-by-count.md#percentile-ordering).
 7. Invalid fields, types, or percentiles return an explicit error. A failed
    request returns neither partial answers nor a fabricated zero, and exact
    requests never fall back automatically to approximate results.
 
-## Two-round algorithm
+## Summary and candidate scans
 
-Planning precedes both scans. For each shard, Proxy calls `GetQueryPlan` on the
+A query normally uses one summary round and up to one candidate round.
+A grouped query with different exact sort and output percentiles can use
+two candidate rounds, one for ranking and one for the selected page.
+The diagram shows one candidate round. Both reuse the same original plans.
+
+Planning precedes all scans. For each shard, Proxy calls `GetQueryPlan` on the
 StreamingNode (SN) that owns its primary WAL. It uses the plan to dispatch
 `QueryOnView` directly to the SN query executor for growing segments and to
 the assigned Worker QueryNodes (QNs) for sealed segments. Each executor
@@ -184,7 +191,8 @@ identity and bucket order. Proxy attaches a percentile merge rule to each shared
 rescan aggregate using the positions of that scan. The percentile operator
 reads borrowed ARRAY cells and owns summary
 encoding and candidate-record packing. Proxy retains opaque batch states
-while selecting output groups, then invokes the percentile batch finalizer.
+until it knows which groups need each percentile, then invokes the percentile
+batch finalizer.
 Proxy associates each reply with its shard plan.
 The bounds use the original segment summaries without recompression.
 All requested percentiles of the same input field share a summary. Other
@@ -344,7 +352,7 @@ selections. Alongside the plans, it keeps the read schema, resolved partitions,
 filter, grouping and input fields, and the collection and entity TTL cutoffs
 used for the first scan. Recomputing a cutoff could expire a row between scans.
 
-**Rescan on the retained plans.** Round 2 follows the same dispatch pattern
+**Rescan on the retained plans.** Each candidate round follows the same dispatch pattern
 as QueryView requery. Proxy calls `QueryOnView` for the original work nodes with
 the same view version, MVCC and selection. The request adds the candidate
 intervals for each group. Worker QNs apply the original selection within the
@@ -356,9 +364,9 @@ can be released as soon as the first-round summaries are built.
 **Retry at the scope of the result already computed.** Before Proxy has
 computed global bounds, the query client can discard a failed shard's partial
 results and replan that shard on a retryable error. Once the bounds exist,
-publishing a newer view does not interrupt round 2 while the original version
+publishing a newer view does not interrupt a rescan while the original version
 remains servable. If any shard's retained view is missing or invalidated
-during round 2, Proxy cancels the attempt and discards every shard's summaries,
+during either rescan, Proxy cancels the attempt and discards every shard's summaries,
 the global bounds, and any candidates already received. It replans all shards
 and restarts round 1 within the original deadline and retry budget. Replanning
 just the failed shard could combine values from a new population with old bounds.
@@ -370,6 +378,10 @@ query error policy. Non-retryable failures, cancellation, timeout, exhausted
 retries and output overflow return an error to the caller.
 
 ## Resource boundaries
+
+Proxy checks [the percentile calculation limit](20261208-grouped-query-order-by-count.md#percentile-calculation-limit)
+before finalizing the query. `common.percentile.maxCells` defaults to 1,000,000
+values across sort keys and the result page combined.
 
 For one group and one 8-byte numeric field, a summary pair contains an
 8-byte boundary and an 8-byte count. With at most `B` pairs per source:

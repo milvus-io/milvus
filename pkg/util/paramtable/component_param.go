@@ -525,8 +525,9 @@ type commonConfig struct {
 	FileResourceCacheTTL        ParamItem `refreshable:"false"`
 
 	// group by
-	PercentileBuckets ParamItem `refreshable:"true"`
-	GroupByMaxGroups  ParamItem `refreshable:"false"`
+	PercentileBuckets  ParamItem `refreshable:"true"`
+	PercentileMaxCells ParamItem `refreshable:"true"`
+	GroupByMaxGroups   ParamItem `refreshable:"false"`
 }
 
 // TalonNamespace returns the cloud namespace shared by Talon reads and prewarming.
@@ -2114,6 +2115,20 @@ If enabled, IPv6 ULA/global addresses will be prioritized ahead of IPv4.`,
 	p.GroupByMaxGroups.Init(base.mgr)
 	p.PercentileBuckets = ParamItem{Key: "common.percentile.defaultBuckets", Version: "3.1.0", DefaultValue: "1024", Doc: "Equal-depth summary buckets per segment, group and input field.", Export: true}
 	p.PercentileBuckets.Init(base.mgr)
+	p.PercentileMaxCells = ParamItem{
+		Key:          "common.percentile.maxCells",
+		Version:      "3.1.0",
+		DefaultValue: "1000000",
+		Doc:          "Maximum percentile values finalized per query. Each distinct percentile used for sorting counts once per group. Other distinct percentiles count once per returned row. Invalid or non-positive values use the default.",
+		Export:       true,
+		Formatter: func(v string) string {
+			if getAsInt64(v) <= 0 {
+				return p.PercentileMaxCells.DefaultValue
+			}
+			return v
+		},
+	}
+	p.PercentileMaxCells.Init(base.mgr)
 }
 
 type gpuConfig struct {
