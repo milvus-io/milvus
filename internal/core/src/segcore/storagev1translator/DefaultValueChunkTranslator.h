@@ -87,18 +87,16 @@ class DefaultValueChunkTranslator
     static constexpr int64_t kTargetCellBytes = 64 * 1024;  // 64KB
 
  private:
-    // Build a ChunkBuffer for the given number of rows
     // Parent struct row validity of a backfilled struct sub-field row.
     bool
     StructRowIsValid(int64_t row) const;
 
     milvus::ChunkBuffer
-    BuildBufferForRows(
-        int64_t row_begin,
-        int64_t num_rows,
-        const std::string& suffix,
-        proto::common::LoadPriority priority = proto::common::HIGH,
-        const ChunkWriteContext& context = {}) const;
+    BuildBufferForRows(int64_t row_begin,
+                       int64_t num_rows,
+                       const std::string& suffix,
+                       proto::common::LoadPriority priority,
+                       const ChunkWriteContext& context) const;
 
     // total rows of this field in the segment
     int64_t total_rows_{0};
