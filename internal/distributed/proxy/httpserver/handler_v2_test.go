@@ -1629,6 +1629,7 @@ func TestLoadCollectionPriority(t *testing.T) {
 		{"default", `{"dbName":"db","collectionName":"items"}`, nil},
 		{"low", `{"dbName":"db","collectionName":"items","priority":"low"}`, map[string]string{common.LoadPriorityKey: "low"}},
 		{"high", `{"dbName":"db","collectionName":"items","priority":"high"}`, map[string]string{common.LoadPriorityKey: "high"}},
+		{"legacy fallback", `{"dbName":"db","collectionName":"items","priority":"loow"}`, map[string]string{common.LoadPriorityKey: "loow"}},
 	} {
 		mp.EXPECT().LoadCollection(mock.Anything, mock.MatchedBy(func(req *milvuspb.LoadCollectionRequest) bool {
 			return req.GetDbName() == "db" && req.GetCollectionName() == "items" && maps.Equal(req.GetLoadParams(), tc.params)
