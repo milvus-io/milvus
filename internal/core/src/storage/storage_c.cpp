@@ -160,9 +160,9 @@ CStatus
 InitDiskFileWriterConfig(CDiskWriteConfig c_disk_write_config) {
     try {
         const std::string mode_str(c_disk_write_config.mode);
-        auto mode = milvus::storage::FileWriter::WriteMode::BUFFERED;
+        auto mode = milvus::storage::WriteMode::BUFFERED;
         if (mode_str == "direct") {
-            mode = milvus::storage::FileWriter::WriteMode::DIRECT;
+            mode = milvus::storage::WriteMode::DIRECT;
         } else if (mode_str != "buffered") {
             return milvus::FailureCStatus(milvus::ConfigInvalid,
                                           "Invalid mode");

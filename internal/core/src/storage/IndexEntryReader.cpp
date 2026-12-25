@@ -1122,8 +1122,7 @@ IndexEntryReader::ReadEntriesStreamToFilesAsync(
     ThrowIfCancelled(token, "IndexEntryReader::ReadEntriesStreamToFiles");
     std::vector<EntryStreamDownloadState> states;
     states.reserve(name_path_pairs.size());
-    const FileWriter::OpenOptions options{write_priority,
-                                          AsyncFileIO::GetBackend()};
+    const FileWriterOptions options{write_priority, AsyncFileIO::GetBackend()};
     for (const auto& [name, path] : name_path_pairs) {
         const auto& meta = directory_.At(name);
         auto writer = co_await folly::coro::co_withCancellation(

@@ -124,7 +124,7 @@ RunPackedIndexLoad(PackedIndexSource& source,
                     if (plan.worker_writes && padding != 0 &&
                         absolute + size != file.staging->file_size &&
                         file.staging->write_mode !=
-                            storage::FileWriter::WriteMode::BUFFERED) {
+                            storage::WriteMode::BUFFERED) {
                         // Match the async plan's per-entry alignment region.
                         // Aligned scratch avoids another bounce buffer in WriteAtAsync.
                         AssertInfo(offset <= file.bytes &&

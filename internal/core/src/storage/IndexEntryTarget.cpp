@@ -24,11 +24,10 @@
 
 namespace milvus::storage {
 
-IndexFileTarget::IndexFileTarget(
-    std::string path,
-    size_t file_size,
-    bool retain_on_success,
-    std::optional<FileWriter::WriteMode> write_mode)
+IndexFileTarget::IndexFileTarget(std::string path,
+                                 size_t file_size,
+                                 bool retain_on_success,
+                                 std::optional<WriteMode> write_mode)
     : path(std::move(path)),
       file_size(file_size),
       retain_on_success(retain_on_success),

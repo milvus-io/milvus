@@ -227,7 +227,7 @@ TEST(ScalarIndexV3AsyncTest, HeapAndMmapPreserveValuesAndNulls) {
         storage::FileWriter::Configure(previous_mode,
                                        storage::FileWriter::GetBufferSize());
     });
-    storage::FileWriter::Configure(storage::FileWriter::WriteMode::DIRECT,
+    storage::FileWriter::Configure(storage::WriteMode::DIRECT,
                                    storage::FileWriter::GetBufferSize());
     milvus::OpContext context;
     context.runtime_load_priority = LoadSchedulingPriority::Low;
@@ -861,7 +861,7 @@ TEST(ScalarIndexV3LoadTest,
         storage::FileWriter::Configure(old_mode,
                                        storage::FileWriter::GetBufferSize());
     });
-    storage::FileWriter::Configure(storage::FileWriter::WriteMode::DIRECT,
+    storage::FileWriter::Configure(storage::WriteMode::DIRECT,
                                    storage::FileWriter::GetBufferSize());
     const auto& backend =
         ScalarReaderBackends().Get<std::string_view>("BitmapVarchar");

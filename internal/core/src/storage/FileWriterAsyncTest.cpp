@@ -102,7 +102,7 @@ class AsyncFileIOTestAccessor {
 
 namespace {
 using folly::coro::blockingWait;
-using Mode = FileWriter::WriteMode;
+using Mode = WriteMode;
 
 class FileWriterAsyncTest : public testing::Test {
  protected:
