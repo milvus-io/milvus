@@ -400,7 +400,7 @@ class FileWriteWorkerPool {
             if (executor_->numThreads() == threads) {
                 return;
             }
-            executor_->setNumThreads(threads);
+            ResizeFixedLoadExecutor(*executor_, threads);
         }
         LOG_INFO("Set the number of write worker to {}", nr_worker);
     }
