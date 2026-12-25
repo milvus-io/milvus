@@ -61,7 +61,10 @@ check whether to add, update or remove an entry in [configs/_test.yaml](configs/
 Consider an override once a future default is ready for broad regression testing.
 It can stay across multiple releases. Remove it in the same PR that makes it
 the default on this branch, or when the feature is dropped or will stay opt-in.
-Keep workload tuning, fault injection and test acceleration in individual jobs.
+Use the comment template in `configs/_test.yaml` as a guide. When adding or
+reviewing an override, check that its purpose and removal condition are clear.
+Link a tracking issue if available. Keep workload tuning, fault injection and
+test acceleration in individual jobs.
 See [the contributor guide](DEVELOPMENT.md#run-with-shared-test-configuration)
 for the validation command and review guidance.
 

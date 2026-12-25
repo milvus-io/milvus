@@ -552,8 +552,8 @@ several releases before it becomes the default. Keep workload-specific tuning,
 fault injection, test acceleration and forced index downgrades in the jobs that
 need them.
 
-- **Adding an override.** Explain its purpose in a short comment and link the
-  tracking issue if available. Include a test that exercises the behavior.
+- **Adding an override.** Describe the behavior to test and when to remove the
+  override. Link the tracking issue if available. Include a behavior test.
   For a new setting, extend [`matchesReleaseDefault`](pkg/util/paramtable/test_config_test.go)
   to validate its value and compare it with the release default.
 - **Reviewing a change.** Check both startup modes and consider whether a renamed
@@ -562,6 +562,22 @@ need them.
   default on this branch. Also remove it if the feature is dropped, will remain
   opt-in or is no longer suitable for broad testing. Leave only comments when
   there are no overrides.
+
+Place the comment directly above the setting it describes. For example, a job
+using the shared profile could exercise Vortex before it becomes the default.
+
+```yaml
+dataNode:
+  storage:
+    # Purpose: Exercise Vortex for new writes in regression tests.
+    # Remove when: Vortex becomes the default storage format on this branch.
+    # Tracking issue: #<number>
+    format: vortex
+```
+
+Replace `#<number>` with the issue reference or omit that line. A single comment
+is fine when the purpose and removal condition are clear. CI does not enforce
+the comment format.
 
 Run this check from the repository root.
 
