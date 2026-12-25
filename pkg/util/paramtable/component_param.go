@@ -239,7 +239,6 @@ func (p *ComponentParam) versionGateItems() []*ParamItem {
 		&p.DataCoordCfg.EnableImportV3,
 		&p.DataCoordCfg.ImportEnableIDRangeMsg,
 		&p.DataCoordCfg.EnableArraySortIndex,
-		&p.DataCoordCfg.MultiScalarIndexEnable,
 	}
 }
 
@@ -7966,20 +7965,10 @@ Migrated indexes remain readable when backfill is disabled. Historical local art
 	p.MultiScalarIndexEnable = ParamItem{
 		Key:          "dataCoord.index.multiScalarIndex.enable",
 		Version:      "3.1.0",
-		DefaultValue: "auto",
+		DefaultValue: "false",
 		Export:       true,
 		PanicIfEmpty: false,
-		Doc: "Whether one scalar field may carry several indexes. " +
-			"auto: enable once all registered online components reach 3.1.0 and the stability window elapses; " +
-			"false: disable outright; " +
-			"true: force enable and bypass the software-version gate (a QueryNode without multi-scalar load support asserts while loading a segment whose load config carries two indexes on one field).",
-		VersionGateSwitcher: &VersionGateSwitcher{
-			EnableAutoSwitchValue: "auto",
-			PreSwitchValue:        "false",
-			GateVersion:           "3.1.0",
-			TargetValue:           "true",
-			SwitchDelay:           time.Minute,
-		},
+		Doc:          "Whether one scalar field may carry several indexes.",
 	}
 	p.MultiScalarIndexEnable.Init(base.mgr)
 

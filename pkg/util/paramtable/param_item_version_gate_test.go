@@ -202,10 +202,20 @@ func TestImportV3VersionGate(t *testing.T) {
 	assertBoolVersionGate(t, params, &params.DataCoordCfg.EnableImportV3, "3.0.7", time.Minute)
 }
 
-func TestMultiScalarIndexEnableVersionGate(t *testing.T) {
+func TestMultiScalarIndexEnable(t *testing.T) {
 	params := &ComponentParam{}
 	params.Init(NewBaseTable(SkipRemote(true)))
-	assertBoolVersionGate(t, params, &params.DataCoordCfg.MultiScalarIndexEnable, "3.1.0", time.Minute)
+	item := &params.DataCoordCfg.MultiScalarIndexEnable
+	assert.NotContains(t, params.versionGateItems(), item)
+	assert.Nil(t, item.VersionGateSwitcher)
+	assert.Equal(t, "false", item.DefaultValue)
+	assert.False(t, item.GetAsBool())
+	assert.NoError(t, params.Save(item.Key, "true"))
+	assert.True(t, item.GetAsBool())
+	assert.NoError(t, params.Save(item.Key, "auto"))
+	assert.False(t, item.GetAsBool())
+	assert.NoError(t, params.Reset(item.Key))
+	assert.False(t, item.GetAsBool())
 }
 
 func TestMultiScalarIndexMaxNumPerField(t *testing.T) {
