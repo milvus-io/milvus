@@ -1418,6 +1418,10 @@ func TestQuotaCenterAggregatesCollectionEntityMetrics(t *testing.T) {
 	assert.Equal(t, float64(240), testutil.ToFloat64(
 		metrics.RootCoordIndexedNumEntities.WithLabelValues(
 			databaseName, metrics.AllLabel, "vector-index", "true")))
+	// Aggregate mode exports no per-collection series, so it must not hold memory
+	// for each collection to track them.
+	assert.Nil(t, quotaCenter.publishedTotals)
+	assert.Nil(t, quotaCenter.publishedIndexes)
 }
 
 func TestQuotaCenterReportsTotalEntityMetricsWithoutDataNodes(t *testing.T) {

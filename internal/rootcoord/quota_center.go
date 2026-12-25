@@ -170,7 +170,8 @@ type QuotaCenter struct {
 
 	collectionProps map[int64]map[string]string // collection id -> collection properties
 
-	// Entity series exported in the last round, used to remove stale ones.
+	// Entity series exported in the last round, used to remove stale ones. Nil in
+	// aggregate mode, which exports no per-collection series.
 	publishedTotals  map[collectionMetricLabels]struct{}
 	publishedIndexes map[indexedEntitiesKey]struct{}
 
@@ -458,8 +459,12 @@ type collectionMetricLabels struct {
 func (q *QuotaCenter) publishEntities(ctx context.Context, rows map[int64]int64, indexInfo map[int64][]*metricsinfo.DataCoordIndexInfo,
 	aggregate bool, totalByDB map[string]int64, indexedByKey map[indexedEntitiesKey]int64,
 ) {
-	totals := make(map[collectionMetricLabels]struct{}, len(rows))
-	indexes := make(map[indexedEntitiesKey]struct{}, len(indexInfo))
+	var totals map[collectionMetricLabels]struct{}
+	var indexes map[indexedEntitiesKey]struct{}
+	if !aggregate {
+		totals = make(map[collectionMetricLabels]struct{}, len(rows))
+		indexes = make(map[indexedEntitiesKey]struct{}, len(indexInfo))
+	}
 	for collectionID, numEntities := range rows {
 		coll, err := q.quotaCollection(ctx, collectionID)
 		if err != nil {
