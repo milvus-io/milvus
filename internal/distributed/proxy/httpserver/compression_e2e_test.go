@@ -322,6 +322,7 @@ func TestRESTCompressionExecuteDQL(t *testing.T) {
 	t.Cleanup(func() { require.NoError(t, params.Reset(key)) })
 
 	engine := gin.New()
+	engine.Use(IdempotencyKeyHandlerFunc, genAuthMiddleWare(false))
 	proxy := &executeDQLAdmissionProxy{results: []*milvuspb.DQLResult{{Status: merr.Success()}}}
 	NewHandlersV2(proxy).RegisterRoutesToV2(engine.Group("/v2/vectordb"), httpcompress.RequestBodyMiddleware(AbortHTTPResponse))
 	server := httptest.NewServer(httpcompress.Handler(DQLStreamingHTTPHandler(engine)))

@@ -46,6 +46,9 @@ func TestMain(m *testing.M) {
 	if etcdkv.HasServer() {
 		etcdkv.StopEtcdServer()
 	}
+	if embedEtcdTempDir != "" {
+		os.RemoveAll(embedEtcdTempDir)
+	}
 	os.Exit(code)
 }
 
