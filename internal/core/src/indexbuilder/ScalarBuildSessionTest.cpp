@@ -716,6 +716,52 @@ TEST_F(ScalarBuildSessionTest, TypedJsonIndexOnFieldRoot) {
     }
 }
 
+// Non-nullable JSON still needs row validity when HYBRID selects BITMAP.
+TEST_F(ScalarBuildSessionTest, JsonArrayBitmapPreservesProjectionValidity) {
+    std::vector<Json> documents;
+    for (const std::string raw : {R"({"a":[2]})",
+                                  R"({"a":[]})",
+                                  R"({"a":["x"]})",
+                                  R"({})",
+                                  R"({"a":null})",
+                                  R"({"a":2})",
+                                  R"({"a":{"b":2}})"}) {
+        documents.emplace_back(simdjson::padded_string(raw));
+    }
+    auto info = Info(DataType::JSON, index::HYBRID_INDEX_TYPE);
+    info.set_num_rows(documents.size());
+    ASSERT_FALSE(info.field_schema().nullable());
+    auto* param = info.add_index_params();
+    param->set_key(JSON_CAST_TYPE);
+    param->set_value("ARRAY_DOUBLE");
+    param = info.add_index_params();
+    param->set_key(JSON_PATH);
+    param->set_value("/a");
+    auto prepared = AdaptBuildIndexInfo(info, BuildPurpose::ScalarIndex);
+    auto data = std::make_shared<FieldData<Json>>(DataType::JSON, false);
+    data->add_json_data(documents);
+    info.add_insert_files(WriteBinlog(prepared.file_manager_context, data));
+    nlohmann::json metadata;
+    auto reader = BuildAndLoad(
+        AdaptBuildIndexInfo(info, BuildPurpose::ScalarIndex), &metadata);
+    ASSERT_NE(reader, nullptr);
+    ASSERT_EQ(metadata.at(index::INDEX_TYPE).get<uint8_t>(),
+              static_cast<uint8_t>(index::ScalarIndexType::BITMAP));
+    const auto* json =
+        dynamic_cast<const index::IJsonIndexReader*>(reader.get());
+    ASSERT_NE(json, nullptr);
+    const auto resolved =
+        json->Resolve("/a", JsonCastType::FromString("ARRAY_DOUBLE"));
+    ASSERT_TRUE(static_cast<bool>(resolved));
+    const auto* nulls = dynamic_cast<const index::INullReader*>(resolved.get());
+    ASSERT_NE(nulls, nullptr);
+    const auto valid = nulls->IsNotNull();
+    ASSERT_EQ(valid.size(), documents.size());
+    for (size_t i = 0; i < documents.size(); ++i) {
+        EXPECT_EQ(valid[i], i < 3) << i;
+    }
+}
+
 // The Go side encodes an NGRAM on the whole JSON field (json_path naming the
 // field itself, or omitted) as the empty pointer. Root strings are indexed;
 // other roots exist but carry no value.

@@ -1551,20 +1551,10 @@ AdaptScalarIndexParams(const LoadIndexInfo& info,
         .is_nested = nested,
         .is_text_match = false,
     });
-    // Persisted index_params never carry nullability, and an artifact without a
-    // validity sidecar rebuilds validity from its postings only when the field
-    // is nullable. Typed JSON projections are nullable unless cast to ARRAY_*.
-    bool nullable = info.schema.nullable();
-    if (info.field_type == DataType::JSON) {
-        if (const auto it = adapted.params.find(JSON_CAST_TYPE);
-            it != adapted.params.end() && it->is_string()) {
-            const auto cast = JsonCastType::FromString(it->get<std::string>());
-            if (cast.data_type() != JsonCastType::DataType::ARRAY) {
-                nullable = true;
-            }
-        }
-    }
-    adapted.params["nullable"] = nullable;
+    // Match BuildSession: typed JSON projections can be invalid even on a
+    // non-nullable field. Persisted index parameters omit nullability.
+    adapted.params["nullable"] =
+        info.field_type == DataType::JSON || info.schema.nullable();
     return AdaptedScalarParams{std::move(adapted), nested};
 }
 
