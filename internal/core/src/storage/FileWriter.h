@@ -295,12 +295,14 @@ struct FileWriterConfig {
 };
 
 class FileWriter;
+class SequentialFileWriter;
 class AsyncFileWriterTestAccessor;
 
 namespace detail {
 
 class FileHandle {
     friend class storage::FileWriter;
+    friend class storage::SequentialFileWriter;
     friend class storage::FileWriterTestAccessor;
     friend class storage::AsyncFileWriterTestAccessor;
     friend class milvus::ChunkWritePlanTestAccessor;
@@ -358,24 +360,60 @@ class FileHandle {
 
 }  // namespace detail
 
-// Omit the size for sequential writes, or declare a size (including zero)
-// for concurrent writes to disjoint ranges. Drain all writes before finishing.
+// The caller serializes appends and keeps each input alive until it completes.
+class SequentialFileWriter {
+ public:
+    [[nodiscard]] static std::unique_ptr<SequentialFileWriter>
+    Open(std::string filename, FileWriterOptions options);
+
+    [[nodiscard]] static folly::coro::Task<
+        std::unique_ptr<SequentialFileWriter>>
+    OpenAsync(std::string filename, FileWriterOptions options);
+
+    SequentialFileWriter(const SequentialFileWriter&) = delete;
+    SequentialFileWriter&
+    operator=(const SequentialFileWriter&) = delete;
+
+    void
+    Write(const void* data, size_t size);
+
+    [[nodiscard]] folly::coro::Task<void>
+    WriteAsync(const void* data, size_t size);
+
+    // Flush the tail and return the logical byte count without alignment padding.
+    size_t
+    Finish();
+    [[nodiscard]] folly::coro::Task<size_t>
+    FinishAsync();
+
+ private:
+    friend class FileWriterTestAccessor;
+    friend class AsyncFileWriterTestAccessor;
+
+    SequentialFileWriter(std::string filename,
+                         const FileWriterOptions& options,
+                         const FileWriterConfig& config);
+    bool
+    TryBuffer(const void* data, size_t size);
+    folly::coro::Task<void>
+    AppendBlockAsync(const void* data, size_t size);
+
+    detail::FileHandle file_;
+    size_t file_size_{0};
+    const size_t capacity_;
+    size_t buffered_{0};
+    std::unique_ptr<void, decltype(&std::free)> buffer_;
+};
+
 class FileWriter {
  public:
     static constexpr size_t kChunkBlockBytes = 1024 * 1024;
     static constexpr size_t kMaxChunkBufferBytes = 2 * kChunkBlockBytes;
 
     explicit FileWriter(std::string filename,
-                        io::Priority priority = io::Priority::MIDDLE);
-
-    explicit FileWriter(std::string filename,
                         size_t file_size,
                         io::Priority priority = io::Priority::MIDDLE,
                         std::optional<WriteMode> mode = std::nullopt);
-
-    // Appends advance the file offset only after each block completes.
-    static folly::coro::Task<std::unique_ptr<FileWriter>>
-    OpenSequentialAsync(std::string filename, FileWriterOptions options);
 
     // The declared size bounds every positioned write, including for empty files.
     static folly::coro::Task<std::unique_ptr<FileWriter>>
@@ -386,13 +424,6 @@ class FileWriter {
     FileWriter(const FileWriter&) = delete;
     FileWriter&
     operator=(const FileWriter&) = delete;
-
-    // Serialize appends on each file. The caller owns data until completion.
-    void
-    Write(const void* data, size_t size);
-
-    [[nodiscard]] folly::coro::Task<void>
-    WriteAsync(const void* data, size_t size);
 
     // Borrows this writer and data until completion, including cancellation
     // drain. Concurrent non-overlapping writes are allowed; Finish/destruction
@@ -426,27 +457,12 @@ class FileWriter {
     FinishAndMapAsync(bool populate);
 
  private:
-    friend class FileWriterTestAccessor;
     friend class AsyncFileWriterTestAccessor;
     friend class milvus::ChunkWritePlanTestAccessor;
 
-    bool
-    TryBuffer(const void* data, size_t size);
-
-    folly::coro::Task<void>
-    AppendBlockAsync(const void* data, size_t size);
-
     FileWriter(std::string filename,
-               std::optional<size_t> file_size,
-               FileWriterOptions options,
-               const FileWriterConfig& config);
-    static folly::coro::Task<std::unique_ptr<FileWriter>>
-    OpenAsync(std::string filename,
-              std::optional<size_t> file_size,
-              FileWriterOptions options);
-
-    folly::coro::Task<void>
-    BeginFinish(bool fully_written);
+               size_t file_size,
+               const FileWriterOptions& options);
 
     bool
     CanWriteWithoutCopy(size_t offset,
@@ -463,12 +479,7 @@ class FileWriter {
     PrepareWrite(size_t file_offset, const void* data, size_t size) const;
 
     detail::FileHandle file_;
-    // Declared length for positioned writes, committed bytes for appends.
-    size_t file_size_;
-    // Only sequential writers have a nonzero capacity.
-    size_t capacity_{0};
-    size_t buffered_{0};
-    std::unique_ptr<void, decltype(&std::free)> buffer_{nullptr, std::free};
+    const size_t file_size_;
 };
 
 }  // namespace milvus::storage

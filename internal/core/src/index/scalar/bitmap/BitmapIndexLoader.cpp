@@ -602,7 +602,7 @@ DecodeFrozenPostings(const uint8_t* data,
         return work;
     };
     std::optional<TemporaryFileGuard> file;
-    std::unique_ptr<storage::FileWriter> writer;
+    std::unique_ptr<storage::SequentialFileWriter> writer;
     FrozenPostings<T> result;
     std::exception_ptr failure;
     try {
@@ -610,7 +610,7 @@ DecodeFrozenPostings(const uint8_t* data,
             file.emplace(
                 CreateTemporaryFile(opts.mmap_dir_path, "bitmap_frozen"));
             file->Close();
-            writer = co_await storage::FileWriter::OpenSequentialAsync(
+            writer = co_await storage::SequentialFileWriter::OpenAsync(
                 file->Path(),
                 {.priority = storage::io::GetPriorityFromLoadPriority(priority),
                  .backend = backend,

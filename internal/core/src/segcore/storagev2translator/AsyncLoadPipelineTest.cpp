@@ -3257,10 +3257,13 @@ TEST_F(AsyncLoadPipelineTest, PreservesFileWriteErrorAcrossLocalFileIOPool) {
             reader,
             [](const auto&, int64_t, const folly::CancellationToken&)
                 -> folly::coro::Task<std::unique_ptr<GroupChunk>> {
-                storage::FileWriter writer("/dev/full");
+                auto writer = storage::SequentialFileWriter::Open(
+                    "/dev/full",
+                    {storage::io::Priority::MIDDLE,
+                     storage::AsyncFileIO::GetBackend()});
                 const char data = 'x';
-                writer.Write(&data, sizeof(data));
-                writer.Finish();
+                writer->Write(&data, sizeof(data));
+                writer->Finish();
                 return EmptyGroupChunk();
             },
             std::move(options)));

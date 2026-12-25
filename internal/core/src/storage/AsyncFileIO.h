@@ -42,7 +42,7 @@ class AsyncFileIO {
  public:
     enum class Backend { Pool, IoUring };
 
-    // Configuration affects new writers; existing writers retain their backend.
+    // A load snapshots the backend once for all files, including failure cleanup.
     static void
     SetBackend(Backend backend) noexcept;
     static Backend

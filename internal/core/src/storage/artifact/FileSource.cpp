@@ -334,7 +334,7 @@ CommitAll(std::vector<StagedLocalFile>& files) {
 void
 AppendMemory(const uint8_t* data,
              size_t size,
-             FileWriter& output,
+             SequentialFileWriter& output,
              const folly::CancellationToken& cancellation_token) {
     constexpr size_t kCopyBufferSize = 1024 * 1024;
     AssertInfo(size == 0 || data != nullptr,
@@ -959,9 +959,15 @@ class V1RemoteSource::Impl {
         co_return result;
     }
 
+    FileWriterOptions
+    WriteOptions() const {
+        return {io::GetPriorityFromLoadPriority(load_priority),
+                AsyncFileIO::GetBackend()};
+    }
+
     // Stream decoded physical slices into an already-open staged output.
     folly::coro::Task<void>
-    Append(std::string_view name, FileWriter& output) {
+    Append(std::string_view name, SequentialFileWriter& output) {
         co_await ReadPayload(
             name, [&](const uint8_t* data, size_t bytes, size_t) {
                 AppendMemory(data, bytes, output, cancellation_token);
@@ -1090,11 +1096,10 @@ V1RemoteSource::ReadEntryToLocalFileAsync(std::string_view name,
     ThrowIfCancelled(token, "V1/V2 artifact load");
     if (!use_async) {
         StagedLocalFile staged(path);
-        FileWriter output(
-            staged.Staging(),
-            io::GetPriorityFromLoadPriority(impl_->load_priority));
-        co_await impl_->Append(name, output);
-        output.Finish();
+        auto output =
+            SequentialFileWriter::Open(staged.Staging(), impl_->WriteOptions());
+        co_await impl_->Append(name, *output);
+        output->Finish();
         ThrowIfCancelled(token, "V1/V2 artifact file publication");
         staged.Commit();
 
@@ -1116,13 +1121,12 @@ V1RemoteSource::ReadEntriesToLocalFileAsync(
     ThrowIfCancelled(token, "V1/V2 artifact load");
     if (!use_async) {
         StagedLocalFile staged(path);
-        FileWriter output(
-            staged.Staging(),
-            io::GetPriorityFromLoadPriority(impl_->load_priority));
+        auto output =
+            SequentialFileWriter::Open(staged.Staging(), impl_->WriteOptions());
         for (const auto& name : names) {
-            co_await impl_->Append(name, output);
+            co_await impl_->Append(name, *output);
         }
-        output.Finish();
+        output->Finish();
         ThrowIfCancelled(token, "V1/V2 artifact file publication");
         staged.Commit();
 
@@ -1151,6 +1155,7 @@ V1RemoteSource::ReadEntriesToLocalDirAsync(
         std::set<std::string> targets;
         paths.reserve(names.size());
         staged.reserve(names.size());
+        const auto options = impl_->WriteOptions();
         for (const auto& name : names) {
             auto path =
                 (std::filesystem::path(directory) / SourceBaseName(name))
@@ -1160,11 +1165,10 @@ V1RemoteSource::ReadEntriesToLocalDirAsync(
                        path);
             paths.push_back(path);
             staged.emplace_back(path);
-            FileWriter output(
-                staged.back().Staging(),
-                io::GetPriorityFromLoadPriority(impl_->load_priority));
-            co_await impl_->Append(name, output);
-            output.Finish();
+            auto output =
+                SequentialFileWriter::Open(staged.back().Staging(), options);
+            co_await impl_->Append(name, *output);
+            output->Finish();
         }
         ThrowIfCancelled(token, "V1/V2 artifact directory publication");
         CommitAll(staged);
