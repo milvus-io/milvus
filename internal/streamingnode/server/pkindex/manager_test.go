@@ -32,9 +32,10 @@ func TestParamsFromConfig(t *testing.T) {
 	assert.Equal(t, time.Second, p.BackoffBase)
 	assert.Equal(t, 60*time.Second, p.MaxBackoff)
 	assert.EqualValues(t, 64<<20, p.ActiveBytes)
+	assert.Equal(t, 12, p.MaxActiveL0Files)
 	assert.EqualValues(t, 2<<30, p.TailBytes)
 	assert.EqualValues(t, 8<<30, p.SoftWatermark)
-	assert.EqualValues(t, 16<<20, p.MemTableSize)
+	assert.EqualValues(t, 32<<20, p.MemTableSize)
 }
 
 // TestNewManagerWithoutACommitterPanics checks that a Manager needs a
@@ -47,10 +48,17 @@ func TestParamsFromConfigClampsNegativeSizes(t *testing.T) {
 	assert.Zero(t, nonNegativeUint64(-1))
 	assert.Zero(t, nonNegativeUint64(0))
 	assert.Equal(t, uint64(42), nonNegativeUint64(42))
+	assert.Zero(t, nonNegativeInt(-1))
+	assert.Zero(t, nonNegativeInt(0))
+	assert.Equal(t, 12, nonNegativeInt(12))
 
 	paramtable.Init()
 	params := paramtable.Get()
 	params.Save(params.StreamingCfg.PKIndexHandoverActiveBytes.Key, "-1")
 	defer params.Reset(params.StreamingCfg.PKIndexHandoverActiveBytes.Key)
 	assert.Zero(t, ParamsFromConfig().ActiveBytes)
+
+	params.Save(params.StreamingCfg.PKIndexHandoverMaxActiveL0Files.Key, "-5")
+	defer params.Reset(params.StreamingCfg.PKIndexHandoverMaxActiveL0Files.Key)
+	assert.Zero(t, ParamsFromConfig().MaxActiveL0Files)
 }

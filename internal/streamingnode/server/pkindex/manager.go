@@ -51,6 +51,9 @@ type Params struct {
 	ReuploadAfter time.Duration
 	// ActiveBytes starts a handover when the active generation holds this many bytes.
 	ActiveBytes uint64
+	// MaxActiveL0Files starts a handover when the active generation accumulates
+	// this many L0 SST files. Zero or negative disables the trigger.
+	MaxActiveL0Files int
 	// TailBytes starts a handover when the WAL recovery tail reaches this size.
 	TailBytes uint64
 	// SoftWatermark is the WAL recovery tail size at which the WAL slows appends.
@@ -78,6 +81,7 @@ func ParamsFromConfig() Params {
 		MemTableSize:            nonNegativeUint64(cfg.PKIndexMemTableSize.GetAsSize()),
 		ReuploadAfter:           grace / 2,
 		ActiveBytes:             nonNegativeUint64(cfg.PKIndexHandoverActiveBytes.GetAsSize()),
+		MaxActiveL0Files:        nonNegativeInt(cfg.PKIndexHandoverMaxActiveL0Files.GetAsInt()),
 		TailBytes:               nonNegativeUint64(cfg.PKIndexHandoverTailBytes.GetAsSize()),
 		SoftWatermark:           nonNegativeUint64(cfg.WALRecoveryTailSoftWatermark.GetAsSize()),
 		BackoffBase:             defaultBackoffBase,
@@ -92,6 +96,13 @@ func nonNegativeUint64(v int64) uint64 {
 		return 0
 	}
 	return uint64(v)
+}
+
+func nonNegativeInt(v int) int {
+	if v < 0 {
+		return 0
+	}
+	return v
 }
 
 // WALTailSnapshot is what the WAL recovery storage knows about its tail when

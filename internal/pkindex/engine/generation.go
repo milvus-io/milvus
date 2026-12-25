@@ -40,6 +40,10 @@ type generation struct {
 	// writtenBytes counts the logical bytes write applied to this generation;
 	// only write adds to it. See Stats.ActiveBytes.
 	writtenBytes atomic.Uint64
+	// l0Files counts the L0 SST files flushed in this generation's Pebble DB.
+	// Maintained via Pebble's FlushEnd event listener (automatic compactions
+	// are disabled) and seeded on Open, so Stats() never calls db.Metrics().
+	l0Files atomic.Int64
 }
 
 // retire closes the generation and deletes both its own directory and the
@@ -94,6 +98,12 @@ func stagedDir(dir string, gen Generation) string {
 // openGeneration opens, or creates, the pebble DB that backs generation gen.
 func openGeneration(cfg Config, gen Generation) (*generation, error) {
 	dir := generationDir(cfg.Dir, gen)
+	g := &generation{
+		gen:        gen,
+		dir:        dir,
+		stagedDir:  stagedDir(cfg.Dir, gen),
+		retiredDir: retiredDir(cfg.Dir, gen),
+	}
 	// the shared template pins the format major version, the comparer and the
 	// bloom filter, so a flush output is byte-compatible with a Writer output
 	opts := sst.PebbleOptions()
@@ -107,17 +117,28 @@ func openGeneration(cfg Config, gen Generation) (*generation, error) {
 	if cfg.MemTableSize > 0 {
 		opts.MemTableSize = cfg.MemTableSize
 	}
+	listener := pebble.EventListener{
+		FlushEnd: func(info pebble.FlushInfo) {
+			if info.Err != nil {
+				return
+			}
+			g.l0Files.Add(int64(len(info.Output)))
+		},
+	}
+	if opts.EventListener != nil {
+		combined := pebble.TeeEventListener(*opts.EventListener, listener)
+		opts.EventListener = &combined
+	} else {
+		opts.EventListener = &listener
+	}
 	db, err := pebble.Open(dir, opts)
 	if err != nil {
 		return nil, sst.MarkPebbleErr(errors.Wrapf(err, "open generation %s", dir))
 	}
-	return &generation{
-		gen:        gen,
-		dir:        dir,
-		stagedDir:  stagedDir(cfg.Dir, gen),
-		retiredDir: retiredDir(cfg.Dir, gen),
-		db:         db,
-	}, nil
+	g.db = db
+	// Seed pre-existing L0 SST count on warm restart (0 for a fresh generation).
+	g.l0Files.Store(db.Metrics().Levels[0].NumFiles)
+	return g, nil
 }
 
 // write applies muts to this generation as one batch and, once the batch is
@@ -146,6 +167,9 @@ func (g *generation) write(muts []Mutation) error {
 
 // written is the logical bytes write applied to this generation.
 func (g *generation) written() uint64 { return g.writtenBytes.Load() }
+
+// l0FileCount returns the number of L0 SST files flushed in this generation.
+func (g *generation) l0FileCount() int { return int(g.l0Files.Load()) }
 
 // get reads key from this generation. found is true once the generation
 // holds the key, as a value or as a tombstone; a tombstone resolves to a nil

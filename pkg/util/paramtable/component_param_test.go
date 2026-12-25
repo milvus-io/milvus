@@ -2670,8 +2670,9 @@ func TestPKIndexEnabledConfig(t *testing.T) {
 	// 8% of 32 GiB cgroup memory = 2748779069 bytes (~2.56 GiB).
 	assert.Equal(t, int64(2748779069), params.StreamingCfg.PKIndexBlockCacheSize.GetAsSize())
 	assert.Equal(t, 4096, params.StreamingCfg.PKIndexMaxOpenFiles.GetAsInt())
-	assert.Equal(t, int64(16*1024*1024), params.StreamingCfg.PKIndexMemTableSize.GetAsSize())
+	assert.Equal(t, int64(32*1024*1024), params.StreamingCfg.PKIndexMemTableSize.GetAsSize())
 	assert.Equal(t, int64(64*1024*1024), params.StreamingCfg.PKIndexHandoverActiveBytes.GetAsSize())
+	assert.Equal(t, 12, params.StreamingCfg.PKIndexHandoverMaxActiveL0Files.GetAsInt())
 	assert.Equal(t, int64(2*1024*1024*1024), params.StreamingCfg.PKIndexHandoverTailBytes.GetAsSize())
 	assert.Equal(t, 60*time.Second, params.StreamingCfg.PKIndexHandoverMaxBackoff.GetAsDurationByParse())
 	assert.Equal(t, 60*time.Second, params.StreamingCfg.PKIndexManifestRefreshInterval.GetAsDurationByParse())

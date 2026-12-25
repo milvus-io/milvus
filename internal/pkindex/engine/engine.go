@@ -334,6 +334,7 @@ func (e *Engine) Stats() Stats {
 	s := Stats{}
 	if !e.closed {
 		s.ActiveBytes = e.active.written()
+		s.ActiveL0Files = e.active.l0FileCount()
 		s.FrozenGenerations = len(e.frozen)
 	}
 	e.commitMu.RLock()

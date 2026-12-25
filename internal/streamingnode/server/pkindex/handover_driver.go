@@ -312,6 +312,7 @@ func (c *PChannelIndexManager) snapshotFlushState(dirty []*Index) flushPolicySta
 	candidates := make([]flushCandidate, len(dirty))
 	for i, idx := range dirty {
 		s := &idx.schedule
+		stats := idx.eng.Stats()
 		candidates[i] = flushCandidate{
 			idx:              idx,
 			runnable:         !s.isRunning() && !s.stopped.Load() && idx.Ready(),
@@ -320,7 +321,8 @@ func (c *PChannelIndexManager) snapshotFlushState(dirty []*Index) flushPolicySta
 			hasPending:       idx.hasPending(),
 			lastCommitted:    idx.LastCommittedTimeTick(),
 			requestedFlushTT: s.requestedFlushTT.Load(),
-			activeBytes:      idx.activeBytes(),
+			activeBytes:      stats.ActiveBytes,
+			activeL0Files:    stats.ActiveL0Files,
 		}
 	}
 	return flushPolicyState{

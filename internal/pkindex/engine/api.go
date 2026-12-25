@@ -238,6 +238,9 @@ type Stats struct {
 	// size. After Open the reopened active generation starts again at 0,
 	// although it may already hold data from before the restart.
 	ActiveBytes uint64
+	// ActiveL0Files is the number of L0 SST files flushed in the active
+	// generation's Pebble DB.
+	ActiveL0Files int
 	// FrozenGenerations is the number of frozen generations.
 	FrozenGenerations int
 	// CommittedTables is the number of installed committed SSTs.
