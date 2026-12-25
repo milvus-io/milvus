@@ -74,7 +74,7 @@ func (q *ViewQuery) Finish(ctx context.Context) (*internalpb.RetrieveResults, er
 		if err != nil {
 			return nil, err
 		}
-		if err := q.query.finishRetrieve(res, nil, q.selected, q.plan, q.query.tr); err != nil {
+		if err := q.query.finishRetrieve(res, nil, q.results, q.selected, q.plan, q.query.tr); err != nil {
 			return nil, err
 		}
 	}

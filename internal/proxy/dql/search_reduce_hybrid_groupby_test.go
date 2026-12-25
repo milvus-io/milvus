@@ -260,7 +260,7 @@ func TestHybridGroupByWithoutRequeryAcrossShards(t *testing.T) {
 				streams[reqIdx], err = searchreducestream.NewHybridGroupReduceStream(request, children, 1)
 				require.NoError(t, err)
 			}
-			streamed, scoreInfos, err := task.consumeHybridResultStreams(streams, func(*internalpb.SearchResults) {})
+			streamed, scoreInfos, _, err := task.consumeHybridResultStreams(streams, func(*internalpb.SearchResults) {})
 			require.NoError(t, err)
 			for i := range results {
 				fillFieldNames(task.schema.CollectionSchema, streamed[i].GetResults())

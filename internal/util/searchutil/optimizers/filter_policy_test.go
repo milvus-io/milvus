@@ -269,4 +269,55 @@ func TestResolveSearchFilterStrategyAndTwoStageInteraction(t *testing.T) {
 		require.Error(t, InitQueryHook(unconfiguredHook))
 		assert.Nil(t, ActiveInFilterHook())
 	})
+
+	t.Run("plan with index_hints bypasses auto in_filter and preserves two-stage search", func(t *testing.T) {
+		require.NoError(t, pt.Save(pt.AutoIndexConfig.Enable.Key, "true"))
+		require.NoError(t, pt.Save(pt.AutoIndexConfig.AutoFilterStrategyEnable.Key, "true"))
+
+		hook := &fakePolicyQueryHook{allowAutoInFilter: true}
+		planNode := &planpb.PlanNode{
+			Node: &planpb.PlanNode_VectorAnns{
+				VectorAnns: &planpb.VectorANNS{
+					VectorType: planpb.VectorType_FloatVector,
+					FieldId:    101,
+					Predicates: pred,
+					QueryInfo: &planpb.QueryInfo{
+						Topk:           100,
+						GroupByFieldId: -1,
+						SearchParams:   `{"level":1,"__auto_in_filter":true,"__auto_in_filter_sample_rows":64}`,
+					},
+				},
+			},
+			PlanOptions: &planpb.PlanOption{
+				IndexHints: []*planpb.IndexHint{
+					{FieldId: 102, IndexId: 9001, IndexName: "idx_title_ngram"},
+				},
+				IndexHintStrict: true,
+			},
+		}
+		raw, err := proto.Marshal(planNode)
+		require.NoError(t, err)
+		req := &querypb.SearchRequest{
+			Req: &internalpb.SearchRequest{
+				CollectionID:       1001,
+				Topk:               100,
+				SearchType:         internalpb.SearchType_PURE_ANN_SEARCH_WITH_FILTER,
+				SerializedExprPlan: raw,
+			},
+			TotalChannelNum: 1,
+		}
+
+		skipTwoStage, err := ResolveSearchFilterStrategy(context.Background(), req, hook, "HNSW", nil)
+		require.NoError(t, err)
+		assert.False(t, skipTwoStage)
+		assert.Nil(t, hook.observedInput)
+		assert.True(t, ShouldUseTwoStageSearch(req, 8))
+
+		var outPlan planpb.PlanNode
+		require.NoError(t, proto.Unmarshal(req.GetReq().GetSerializedExprPlan(), &outPlan))
+		assert.NotContains(t, outPlan.GetVectorAnns().GetQueryInfo().GetSearchParams(), common.AutoInFilterKey)
+		assert.NotContains(t, outPlan.GetVectorAnns().GetQueryInfo().GetSearchParams(), common.AutoInFilterSampleRowsKey)
+		require.Len(t, outPlan.GetPlanOptions().GetIndexHints(), 1)
+		assert.True(t, outPlan.GetPlanOptions().GetIndexHintStrict())
+	})
 }

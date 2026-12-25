@@ -61,6 +61,10 @@ const (
 	GroupByFieldsKey       = "group_by_fields"
 	OrderByFieldsKey       = "order_by_fields"
 	PipelineTraceKey       = "pipeline_trace"
+	IndexHintsKey          = "index_hints"
+	IndexHintStrictKey     = "index_hint_strict"
+	ExplainKey             = "explain"
+	ExplainFormatKey       = "explain_format"
 
 	// minFloat32 minimum float.
 	minFloat32 = -1 * float32(math.MaxFloat32)

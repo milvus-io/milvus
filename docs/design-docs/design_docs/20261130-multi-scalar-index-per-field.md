@@ -221,7 +221,7 @@ Requests without `index_hints` incur zero index metadata lookup. When hints are 
 
 | Condition | Best-Effort (`index_hint_strict=false`) | Strict (`index_hint_strict=true`) |
 | --- | --- | --- |
-| Unknown name, vector index, `visible=false`, or logical flat-JSON index | Logs warning and skips the hint | Fails at Proxy with `ErrParameterInvalid` |
+| Unknown name, vector index, or `visible=false` | Logs warning and skips the hint | Fails at Proxy with `ErrParameterInvalid` |
 | Hinted `(field_id, json_path)` target absent from compiled filter AST | Ignored; normal execution proceeds | Fails at Proxy before shard dispatch |
 | Target touched only by `TextMatch` or row-scan `ValueLookup` | Normal operator execution | Fails on sealed segments carrying the hinted index |
 | Hinted index loaded on sealed segment but declined by gates or runtime guard | Falls back to normal ranking and sibling indexes | Fails on that segment with the most specific decline reason |
@@ -248,7 +248,9 @@ System-injected predicates (Entity TTL, `$namespace_id`) and rescore boost filte
 
 ### Upgrade, Snapshot Restore, and Replication
 
-Multi-scalar creation and snapshot restore use the `VersionGate` `"auto"` configuration mode and activate at `3.1.0`, avoiding multi-scalar load plans on older QueryNodes during rolling upgrades. All new protobuf fields (`PlanOption` hint fields) are optional and safely ignored by older nodes, and existing single-index workflows keep their prior behavior with zero added read-path overhead.
+Multi-scalar creation and snapshot restore use the `VersionGate` `"auto"` configuration mode and activate at `3.1.0`, avoiding multi-scalar load plans on older QueryNodes during rolling upgrades. All new protobuf fields (`PlanOption` hint fields) are optional and safely ignored by older nodes. Existing single-index workflows keep their query results unchanged, with two intentional read-path differences on single-index fields:
+- Value lookup requires `cheap_value_lookup`, so on a non-`ARRAY` scalar field whose only index is a `BITMAP` without an offset cache, `PhyColumnExpr`, `PhyCompareFilterExpr`, arithmetic range, and `TIMESTAMPTZ` arithmetic compare read the raw column instead of the index.
+- Conjunct reordering calls `CanPromoteToIndexedExpr`, which performs one `PeekIndexCapabilities` lookup per conjunct child per segment and copies the field's index capability entries.
 
 Snapshot restore validates restored indexes with the same creation rules and version gate locally (unreplicable). Under CDC replication, `CreateIndex`, `AlterIndex`, and `DropIndex` validate on the primary before WAL broadcast, and secondary clusters replay the WAL messages to build and load physical indexes locally so `visible` transitions apply consistently across clusters.
 

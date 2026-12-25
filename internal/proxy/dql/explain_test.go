@@ -273,6 +273,20 @@ func TestExplainSearch(t *testing.T) {
 		assert.Error(t, task.PreExecute(ctx))
 		assert.Equal(t, int32(1), calls.Load())
 	})
+
+	t.Run("execution explain parameters are rejected", func(t *testing.T) {
+		for _, kv := range []*commonpb.KeyValuePair{
+			{Key: ExplainKey, Value: "summary"},
+			{Key: ExplainFormatKey, Value: "json"},
+		} {
+			req := &milvuspb.SearchRequest{
+				CollectionName: collName,
+				SearchParams:   []*commonpb.KeyValuePair{kv},
+			}
+			_, err := ExplainSearch(ctx, node, req)
+			require.ErrorIs(t, err, merr.ErrParameterInvalid)
+		}
+	})
 }
 
 func TestExplainPreparedPlanFieldOrder(t *testing.T) {
