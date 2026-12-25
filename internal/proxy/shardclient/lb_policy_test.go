@@ -785,6 +785,48 @@ func (s *LBPolicySuite) TestExecuteWithRetryRemoteCanceledIsNotCallerCancel() {
 	s.Greater(execCount, 1)
 }
 
+// A Proxy that still has the shard leaders of a released collection cached
+// fails on the old delegator first, and then asks the coordinator, which
+// answers that the collection is not loaded and marks it as an input error. The
+// request must end with that answer, as on a Proxy without the stale cache, and
+// not with the delegator's unmarked error after the remaining retries.
+func (s *LBPolicySuite) TestExecuteWithRetryStaleLeadersThenReleased() {
+	channel := s.channels[0]
+	nodes := []NodeInfo{{NodeID: 1, Address: "localhost:9000", Serviceable: true}}
+	s.lbPolicy.retryOnReplica = 3
+	released := merr.WrapErrAsInputError(merr.WrapErrCollectionNotLoaded(s.collectionID))
+
+	s.mgr.ExpectedCalls = nil
+	s.lbBalancer.ExpectedCalls = nil
+	// the entry call and the first attempt read the stale cache
+	s.mgr.EXPECT().GetShard(mock.Anything, true, s.dbName, s.collectionName, s.collectionID, channel).Return(nodes, nil).Twice()
+	// the failed attempt invalidated the cache: both lookups of the second
+	// attempt reach the coordinator
+	s.mgr.EXPECT().GetShard(mock.Anything, mock.Anything, s.dbName, s.collectionName, s.collectionID, channel).Return(nil, released)
+	s.mgr.EXPECT().GetClient(mock.Anything, mock.Anything).Return(s.qn, nil)
+	s.lbBalancer.EXPECT().RegisterNodeInfo(mock.Anything)
+	s.lbBalancer.EXPECT().SelectNode(mock.Anything, mock.Anything, mock.Anything).Return(int64(1), nil)
+	s.lbBalancer.EXPECT().CancelWorkload(mock.Anything, mock.Anything)
+
+	execCount := 0
+	err := s.lbPolicy.ExecuteWithRetry(context.Background(), ChannelWorkload{
+		Db:             s.dbName,
+		CollectionName: s.collectionName,
+		CollectionID:   s.collectionID,
+		Channel:        channel,
+		Nq:             1,
+		Exec: func(ctx context.Context, nodeID UniqueID, qn types.QueryNodeClient, channel string) error {
+			execCount++
+			return merr.WrapErrCollectionNotLoaded(s.collectionID)
+		},
+	})
+
+	s.ErrorIs(err, merr.ErrCollectionNotLoaded)
+	s.Equal(merr.InputError, merr.GetErrorType(err))
+	s.Equal("true", merr.Status(err).GetExtraInfo()[merr.InputErrorFlagKey])
+	s.Equal(1, execCount)
+}
+
 func (s *LBPolicySuite) TestExecuteWithRetryInputErrorNotRetried() {
 	ctx := context.Background()
 	channel := s.channels[0]

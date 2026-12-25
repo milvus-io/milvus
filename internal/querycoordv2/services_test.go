@@ -1216,14 +1216,21 @@ func (suite *ServiceSuite) TestReleaseCollection() {
 		suite.assertReleased(ctx, collection)
 	}
 
-	// Test release again
+	// Test release again. QueryCoord may have dropped the load meta itself and
+	// recorded why, for example on a load timeout: the user's release of the
+	// collection that is no longer loaded removes that record, after which the
+	// collection is not loaded because the user said so.
 	for _, collection := range suite.collections {
+		meta.GlobalFailedLoadCache.RecordRelease(collection, "load collection timeout")
+		suite.Equal(merr.SystemError, merr.GetErrorType(collectionNotLoadedError(collection)))
 		req := &querypb.ReleaseCollectionRequest{
 			CollectionID: collection,
 		}
 		resp, err := server.ReleaseCollection(ctx, req)
 		suite.NoError(err)
 		suite.Equal(commonpb.ErrorCode_Success, resp.ErrorCode)
+		suite.NoError(meta.GlobalFailedLoadCache.Get(collection))
+		suite.Equal(merr.InputError, merr.GetErrorType(collectionNotLoadedError(collection)))
 	}
 
 	// Test when server is not healthy

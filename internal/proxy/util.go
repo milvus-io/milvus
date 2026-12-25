@@ -63,6 +63,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v2/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v2/util/rbacutil"
 	"github.com/milvus-io/milvus/pkg/v2/util/requestutil"
+	"github.com/milvus-io/milvus/pkg/v2/util/retry"
 	"github.com/milvus-io/milvus/pkg/v2/util/timestamptz"
 	"github.com/milvus-io/milvus/pkg/v2/util/tsoutil"
 	"github.com/milvus-io/milvus/pkg/v2/util/typeutil"
@@ -1859,7 +1860,10 @@ func markPartitionNotLoaded(ctx context.Context, mc types.MixCoordClient, collec
 	if mc == nil || len(partitionIDs) == 0 || !errors.Is(err, merr.ErrPartitionNotLoaded) || merr.GetErrorType(err) == merr.InputError {
 		return err
 	}
-	resp, rpcErr := mc.ShowLoadPartitions(ctx, &querypb.ShowPartitionsRequest{
+	// One attempt: the request has already failed, and the answer only decides
+	// who is blamed. The coordinator client would otherwise retry an unavailable
+	// coordinator for tens of seconds before the request returns.
+	resp, rpcErr := mc.ShowLoadPartitions(retry.WithMaxAttemptsContext(ctx, 1), &querypb.ShowPartitionsRequest{
 		CollectionID: collectionID,
 		PartitionIDs: partitionIDs,
 	})

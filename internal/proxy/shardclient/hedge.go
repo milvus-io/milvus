@@ -282,7 +282,8 @@ func (lb *LBPolicyImpl) executeHedged(ctx context.Context, workload ChannelWorkl
 			} else {
 				excludeNodes.Insert(r.node)
 				if lastErr == nil || (!merr.IsCanceledOrTimeout(r.err) && status.Code(r.err) != codes.Canceled && status.Code(r.err) != codes.DeadlineExceeded) {
-					lastErr = merr.Wrapf(r.err, "failed to search/query delegator %d for channel %s", r.node, workload.Channel)
+					// A caller that canceled may be seen here before ctx.Done() is.
+					lastErr = merr.Wrapf(callerCanceledError(ctx, r.err), "failed to search/query delegator %d for channel %s", r.node, workload.Channel)
 				}
 				if isOverloadErr(r.err) {
 					overloadErr = lastErr

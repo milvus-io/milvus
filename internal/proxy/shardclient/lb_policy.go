@@ -486,6 +486,13 @@ func (lb *LBPolicyImpl) ExecuteWithRetry(ctx context.Context, workload ChannelWo
 				zap.Int64s("excluded", excludeNodes.Collect()),
 				zap.Error(err),
 			)
+			// An input error from the coordinator is final, for example a
+			// collection that the user released: a Proxy that still had the old
+			// shard leaders cached failed on them first, and must end with the
+			// same error as a Proxy that asked the coordinator at once.
+			if merr.GetErrorType(err) == merr.InputError {
+				return false, err
+			}
 			if lastErr != nil {
 				return true, lastErr
 			}
@@ -551,16 +558,7 @@ func (lb *LBPolicyImpl) ExecuteWithRetry(ctx context.Context, workload ChannelWo
 			// Stop retrying on caller cancellation, undispatched local errors, or
 			// input errors without excluding the replica.
 			if errors.Is(ctx.Err(), context.Canceled) {
-				// The caller gave up. An RPC that was in flight reports that as
-				// a gRPC status (codes.Canceled), which is not context.Canceled:
-				// merr.Code would map it to the unexpected-error code and the
-				// request would count as a system failure. Combine it with the
-				// caller's own context error: the last error is the cause, which
-				// decides the code, and the RPC error stays in the chain.
-				if !errors.Is(err, context.Canceled) {
-					err = merr.Combine(err, ctx.Err())
-				}
-				return false, err
+				return false, callerCanceledError(ctx, err)
 			}
 			if grpcclient.IsRequestNotDispatched(err) || merr.GetErrorType(err) == merr.InputError {
 				return false, err

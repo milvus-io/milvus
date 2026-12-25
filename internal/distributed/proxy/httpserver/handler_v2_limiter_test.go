@@ -102,7 +102,7 @@ func TestRestV2LimiterRejectionMetricLabel(t *testing.T) {
 	path := versionalV2(DataBaseCategory, CreateAction)
 	require.Equal(t, method, routeToMethod[path])
 
-	post := func(pxy types.ProxyComponent) (*ReturnErrMsg, map[string]float64) {
+	post := func(t *testing.T, pxy types.ProxyComponent) (*ReturnErrMsg, map[string]float64) {
 		before := requestCount(t, method)
 		w := postJSONBody(initHTTPServerV2(pxy, false), path, `{"dbName": "limited"}`)
 		require.Equal(t, http.StatusOK, w.Code)
@@ -112,7 +112,7 @@ func TestRestV2LimiterRejectionMetricLabel(t *testing.T) {
 	}
 
 	t.Run("rate limit counts as retry", func(t *testing.T) {
-		body, delta := post(&limitedProxy{limiter: &fixedLimiter{err: merr.WrapErrServiceRateLimit(10.5)}})
+		body, delta := post(t, &limitedProxy{limiter: &fixedLimiter{err: merr.WrapErrServiceRateLimit(10.5)}})
 		// the HTTP response is unchanged: one body, the REST rate limit code
 		assert.Equal(t, merr.Code(merr.ErrHTTPRateLimit), body.Code)
 		assert.Contains(t, body.Message, "rate limit exceeded")
@@ -123,16 +123,16 @@ func TestRestV2LimiterRejectionMetricLabel(t *testing.T) {
 	})
 
 	t.Run("quota exceeded counts as a failure, not a retry", func(t *testing.T) {
-		body, delta := post(&limitedProxy{limiter: &fixedLimiter{err: merr.WrapErrServiceQuotaExceeded("disk quota exceeded")}})
+		body, delta := post(t, &limitedProxy{limiter: &fixedLimiter{err: merr.WrapErrServiceQuotaExceeded("disk quota exceeded")}})
 		assert.Equal(t, merr.Code(merr.ErrHTTPRateLimit), body.Code)
-		assert.Equal(t, float64(1), delta[metrics.TotalLabel+"/"+metrics.CauseNA])
-		assert.Zero(t, delta[metrics.RetryLabel+"/"+metrics.CauseNA])
-		assert.Zero(t, delta[metrics.RejectedLabel+"/"+metrics.CauseSystem])
-		assert.Len(t, delta, 2)
+		assert.Equal(t, map[string]float64{
+			metrics.TotalLabel + "/" + metrics.CauseNA:    1,
+			metrics.FailLabel + "/" + metrics.CauseSystem: 1,
+		}, delta)
 	})
 
 	t.Run("limiter unavailable stays a system rejection", func(t *testing.T) {
-		body, delta := post(&limitedProxy{limiterErr: merr.WrapErrServiceInternal("no limiter")})
+		body, delta := post(t, &limitedProxy{limiterErr: merr.WrapErrServiceInternal("no limiter")})
 		assert.Equal(t, merr.Code(merr.ErrHTTPRateLimit), body.Code)
 		assert.Equal(t, map[string]float64{
 			metrics.TotalLabel + "/" + metrics.CauseNA:        1,

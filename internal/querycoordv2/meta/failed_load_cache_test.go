@@ -73,3 +73,57 @@ func TestFailedLoadCacheRecordRelease(t *testing.T) {
 	var none *FailedLoadCache
 	assert.NotPanics(t, func() { none.RecordRelease(colID, "ignored") })
 }
+
+// GetShardLeaders reads the cache for every search and query and never calls
+// TryExpire, so the 24 hours must hold on the read itself.
+func TestFailedLoadCacheExpiresOnRead(t *testing.T) {
+	const colID = int64(2)
+	cache := NewFailedLoadCache()
+	oom := merr.WrapErrServiceMemoryLimitExceeded(0, 0)
+	age := func(err error, d time.Duration) {
+		cache.mu.Lock()
+		defer cache.mu.Unlock()
+		cache.records[colID][merr.Code(err)].lastTime = time.Now().Add(-d)
+	}
+
+	cache.Put(colID, oom)
+	age(oom, expireTime*2)
+	assert.NoError(t, cache.Get(colID), "an expired record is not returned before TryExpire runs")
+
+	// an expired record does not hide a fresh one with a lower count
+	cache.Put(colID, oom) // count 2, renewed
+	age(oom, expireTime*2)
+	cache.Put(colID, merr.WrapErrServiceInternal("fresh"))
+	assert.ErrorIs(t, cache.Get(colID), merr.ErrServiceInternal)
+}
+
+// A record close to its expiry must not make RecordRelease a no-op: the load
+// meta is dropped now, and a TryExpire shortly after would leave nothing behind.
+func TestFailedLoadCacheRecordReleaseRenews(t *testing.T) {
+	const colID = int64(3)
+	cache := NewFailedLoadCache()
+	oom := merr.WrapErrServiceMemoryLimitExceeded(0, 0)
+	setAge := func(d time.Duration) {
+		cache.mu.Lock()
+		defer cache.mu.Unlock()
+		cache.records[colID][merr.Code(oom)].lastTime = time.Now().Add(-d)
+	}
+
+	// nearly expired: kept, and renewed
+	cache.Put(colID, oom)
+	setAge(expireTime - time.Second)
+	cache.RecordRelease(colID, "load collection timeout")
+	setAgeDone := cache.records[colID][merr.Code(oom)].lastTime
+	assert.WithinDuration(t, time.Now(), setAgeDone, time.Minute)
+	assert.Equal(t, 1, cache.records[colID][merr.Code(oom)].count, "renewing is not another failure")
+	cache.TryExpire()
+	assert.ErrorIs(t, cache.Get(colID), merr.ErrServiceMemoryLimitExceeded)
+
+	// already expired: the release is recorded
+	setAge(expireTime * 2)
+	cache.RecordRelease(colID, "load collection timeout")
+	cache.TryExpire()
+	err := cache.Get(colID)
+	assert.ErrorIs(t, err, merr.ErrServiceInternal)
+	assert.ErrorContains(t, err, "load collection timeout")
+}
