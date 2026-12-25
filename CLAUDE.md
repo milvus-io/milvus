@@ -65,8 +65,16 @@ Use the comment template in `configs/_test.yaml` as a guide. When adding or
 reviewing an override, check that its purpose and removal condition are clear.
 Link a tracking issue if available. Keep workload tuning, fault injection and
 test acceleration in individual jobs.
+
+- **Development.** Include a behavior test in the same PR as the override.
+  For each new setting, extend [`matchesReleaseDefault`](pkg/util/paramtable/test_config_test.go)
+  in that PR to validate the value and compare it with the release default.
+- **Review.** Verify both startup modes with the same image. With
+  `MILVUS_ENABLE_TEST_CONFIG=true`, confirm the override takes effect. With the
+  variable unset, confirm the release default still applies.
+
 See [the contributor guide](DEVELOPMENT.md#run-with-shared-test-configuration)
-for the validation command and review guidance.
+for validation commands and review guidance.
 
 ## Verification gate (MANDATORY before claiming "done" or pushing for review)
 
