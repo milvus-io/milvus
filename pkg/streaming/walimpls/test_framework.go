@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"golang.org/x/sync/errgroup"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
@@ -55,8 +56,8 @@ func NewWALImplsTestFramework(t *testing.T, messageCount int, b OpenerBuilderImp
 func (f walImplsTestFramework) Run() {
 	// create opener.
 	o, err := f.b.Build()
-	assert.NoError(f.t, err)
-	assert.NotNil(f.t, o)
+	require.NoError(f.t, err)
+	require.NotNil(f.t, o)
 	defer o.Close()
 
 	// Test on multi pchannels
@@ -109,8 +110,9 @@ func (f *testOneWALImplsFramework) Run() {
 		w, err := f.opener.Open(ctx, &OpenOption{
 			Channel: pChannel,
 		})
-		assert.NoError(f.t, err)
-		assert.NotNil(f.t, w)
+		if !assert.NoError(f.t, err) || !assert.NotNil(f.t, w) {
+			return
+		}
 		assert.Equal(f.t, pChannel.Name, w.Channel().Name)
 		assert.Equal(f.t, pChannel.Term, w.Channel().Term)
 
@@ -126,8 +128,9 @@ func (f *testOneWALImplsFramework) Run() {
 		w, err = f.opener.Open(ctx, &OpenOption{
 			Channel: pChannel,
 		})
-		assert.NoError(f.t, err)
-		assert.NotNil(f.t, w)
+		if !assert.NoError(f.t, err) || !assert.NotNil(f.t, w) {
+			return
+		}
 		assert.Panics(f.t, func() {
 			w.Append(ctx, nil)
 		})
@@ -147,13 +150,17 @@ func (f *testOneWALImplsFramework) Run() {
 	w, err := f.opener.Open(ctx, &OpenOption{
 		Channel: pChannel,
 	})
-	assert.NoError(f.t, err)
+	if !assert.NoError(f.t, err) || !assert.NotNil(f.t, w) {
+		return
+	}
 	f.testTruncate(ctx, w)
 	w.Close()
 	w, err = f.opener.Open(ctx, &OpenOption{
 		Channel: pChannel,
 	})
-	assert.NoError(f.t, err)
+	if !assert.NoError(f.t, err) || !assert.NotNil(f.t, w) {
+		return
+	}
 	w.Close()
 }
 
