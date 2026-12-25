@@ -36,6 +36,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/metastore"
 	kv_datacoord "github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
 	snapshotstorage "github.com/milvus-io/milvus/internal/snapshotio/storage"
@@ -5138,4 +5139,214 @@ func equalSnapshotExportJobViews(a, b *snapshotExportJobView) bool {
 		}
 	}
 	return true
+}
+
+func TestSnapshotMeta_CleanupPendingSnapshot(t *testing.T) {
+	ctx := t.Context()
+	candidate := &datapb.SnapshotInfo{Id: 5000, CollectionId: 100, State: datapb.SnapshotState_SnapshotStatePending, PendingStartTime: 10}
+	newEnv := func(t *testing.T) (*SnapshotMeta, *kv_datacoord.Catalog, *storage.LocalChunkManager, string) {
+		cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+		cat := kv_datacoord.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+		_, metaPath := snapshotstorage.GetSnapshotPaths(cm.RootPath(), 100, 5000)
+		return &SnapshotMeta{catalog: cat, chunkManager: cm}, cat, cm, metaPath
+	}
+
+	t.Run("skip_and_guard_paths", func(t *testing.T) {
+		// Busy lock skipped immediately without touching catalog.
+		sm, _, _, _ := newEnv(t)
+		lock := sm.getPinLock(5000)
+		lock.Lock()
+		cleaned, err := sm.CleanupPendingSnapshot(ctx, candidate)
+		lock.Unlock()
+		require.NoError(t, err)
+		require.False(t, cleaned)
+
+		// Missing candidate removes lock entry and preserves another snapshot.
+		sm, cat, cm, _ := newEnv(t)
+		other := &datapb.SnapshotInfo{Id: 5001, CollectionId: 100, State: datapb.SnapshotState_SnapshotStatePending}
+		require.NoError(t, cat.SaveSnapshot(ctx, other))
+		_, otherMeta := snapshotstorage.GetSnapshotPaths(cm.RootPath(), 100, 5001)
+		require.NoError(t, cm.Write(ctx, otherMeta, []byte("other")))
+		cleaned, err = sm.CleanupPendingSnapshot(ctx, candidate)
+		require.NoError(t, err)
+		require.False(t, cleaned)
+		_, retained := sm.pinLocks.Get(5000)
+		require.False(t, retained)
+		require.FileExists(t, otherMeta)
+
+		// Replaced PendingStartTime keeps files and reclaims unpublished temp lock.
+		sm, cat, cm, metaPath := newEnv(t)
+		refreshed := proto.Clone(candidate).(*datapb.SnapshotInfo)
+		refreshed.PendingStartTime = 20
+		require.NoError(t, cat.SaveSnapshot(ctx, refreshed))
+		require.NoError(t, cm.Write(ctx, metaPath, []byte("new")))
+		cleaned, err = sm.CleanupPendingSnapshot(ctx, candidate)
+		require.NoError(t, err)
+		require.False(t, cleaned)
+		require.FileExists(t, metaPath)
+		_, retained = sm.pinLocks.Get(5000)
+		require.False(t, retained)
+
+		// Live COMMITTED snapshot published in memory skips cleanup and preserves its pin lock.
+		smLive, catLive, cmLive, metaPathLive := newEnv(t)
+		smLive.SnapshotID2Info = typeutil.NewConcurrentMap[UniqueID, *datapb.SnapshotInfo]()
+		committed := proto.Clone(candidate).(*datapb.SnapshotInfo)
+		committed.State = datapb.SnapshotState_SnapshotStateCommitted
+		require.NoError(t, catLive.SaveSnapshot(ctx, committed))
+		smLive.SnapshotID2Info.Insert(5000, committed)
+		require.NoError(t, cmLive.Write(ctx, metaPathLive, []byte("live")))
+		cleaned, err = smLive.CleanupPendingSnapshot(ctx, candidate)
+		require.NoError(t, err)
+		require.False(t, cleaned)
+		require.FileExists(t, metaPathLive)
+		_, retained = smLive.pinLocks.Get(5000)
+		require.True(t, retained)
+
+		// Detached lock entry removed before ownership check skips before touching catalog or files.
+		smDetached, catDetached, cmDetached, metaPathDetached := newEnv(t)
+		require.NoError(t, catDetached.SaveSnapshot(ctx, candidate))
+		require.NoError(t, cmDetached.Write(ctx, metaPathDetached, []byte("keep")))
+		getCalled := false
+		var origGet func(*kv_datacoord.Catalog, context.Context, int64, int64) (*datapb.SnapshotInfo, bool, error)
+		pGet := mockey.Mock((*kv_datacoord.Catalog).GetSnapshot).Origin(&origGet).To(
+			func(c *kv_datacoord.Catalog, callCtx context.Context, collID, snapID int64) (*datapb.SnapshotInfo, bool, error) {
+				getCalled = true
+				return origGet(c, callCtx, collID, snapID)
+			}).Build()
+		defer pGet.UnPatch()
+		var origGetPinLock func(*SnapshotMeta, UniqueID) *sync.Mutex
+		pDetached := mockey.Mock((*SnapshotMeta).getPinLock).Origin(&origGetPinLock).To(func(s *SnapshotMeta, id UniqueID) *sync.Mutex {
+			l := origGetPinLock(s, id)
+			s.pinLocks.Remove(id)
+			return l
+		}).Build()
+		defer pDetached.UnPatch()
+		cleaned, err = smDetached.CleanupPendingSnapshot(ctx, candidate)
+		require.NoError(t, err)
+		require.False(t, cleaned)
+		require.False(t, getCalled)
+		require.FileExists(t, metaPathDetached)
+	})
+
+	t.Run("metadata_not_found_cleans_and_prefix_not_found_retains_pending", func(t *testing.T) {
+		// Missing manifestDir (empty prefix) + single metadata NotFound cleans in one pass.
+		sm, cat, _, metaPath := newEnv(t)
+		require.NoError(t, cat.SaveSnapshot(ctx, candidate))
+		pMeta := mockey.Mock((*storage.LocalChunkManager).Remove).Return(merr.WrapErrIoKeyNotFound(metaPath)).Build()
+		cleaned, err := sm.CleanupPendingSnapshot(ctx, candidate)
+		pMeta.UnPatch()
+		require.NoError(t, err)
+		require.True(t, cleaned)
+		_, exists, err := cat.GetSnapshot(ctx, 100, 5000)
+		require.NoError(t, err)
+		require.False(t, exists)
+
+		// RemoveWithPrefix returning ErrIoKeyNotFound (first worker error) must retain PENDING for retry.
+		sm, cat, cm, _ := newEnv(t)
+		require.NoError(t, cat.SaveSnapshot(ctx, candidate))
+		manifestDir, _ := snapshotstorage.GetSnapshotPaths(cm.RootPath(), 100, 5000)
+		manifestB := snapshotstorage.GetSegmentManifestPath(manifestDir, 1001)
+		require.NoError(t, cm.Write(ctx, manifestB, []byte("remaining")))
+		pPrefix := mockey.Mock((*storage.LocalChunkManager).RemoveWithPrefix).Return(merr.WrapErrIoKeyNotFound(manifestDir)).Build()
+		cleaned, err = sm.CleanupPendingSnapshot(ctx, candidate)
+		pPrefix.UnPatch()
+		require.Error(t, err)
+		require.False(t, cleaned)
+		stored, exists, err := cat.GetSnapshot(ctx, 100, 5000)
+		require.NoError(t, err)
+		require.True(t, exists && stored.GetState() == datapb.SnapshotState_SnapshotStatePending)
+		require.FileExists(t, manifestB)
+	})
+
+	t.Run("io_and_catalog_errors_retain_pending_and_reclaim_lock", func(t *testing.T) {
+		for _, tc := range []struct {
+			name  string
+			patch func() *mockey.Mocker
+		}{
+			{"get_err", func() *mockey.Mocker {
+				return mockey.Mock((*kv_datacoord.Catalog).GetSnapshot).Return(nil, false, errors.New("read")).Build()
+			}},
+			{"prefix_err", func() *mockey.Mocker {
+				return mockey.Mock((*storage.LocalChunkManager).RemoveWithPrefix).Return(errors.New("prefix")).Build()
+			}},
+			{"meta_err", func() *mockey.Mocker {
+				return mockey.Mock((*storage.LocalChunkManager).Remove).Return(errors.New("meta")).Build()
+			}},
+			{"drop_err", func() *mockey.Mocker {
+				return mockey.Mock((*kv_datacoord.Catalog).DropSnapshot).Return(errors.New("drop")).Build()
+			}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				sm, cat, _, _ := newEnv(t)
+				require.NoError(t, cat.SaveSnapshot(ctx, candidate))
+				p := tc.patch()
+				cleaned, err := sm.CleanupPendingSnapshot(ctx, candidate)
+				p.UnPatch()
+				require.Error(t, err)
+				require.False(t, cleaned)
+				stored, exists, loadErr := cat.GetSnapshot(ctx, 100, 5000)
+				require.NoError(t, loadErr)
+				require.True(t, exists && stored.GetState() == datapb.SnapshotState_SnapshotStatePending)
+				_, retained := sm.pinLocks.Get(5000)
+				require.False(t, retained)
+			})
+		}
+	})
+}
+
+func TestSnapshotMeta_SaveSnapshotRetriesDetachedLock(t *testing.T) {
+	ctx := t.Context()
+	cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+	cat := kv_datacoord.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+	sm, err := NewSnapshotMeta(ctx, cat, cm)
+	require.NoError(t, err)
+	defer sm.Close()
+
+	var calls atomic.Int32
+	var origGetPinLock func(*SnapshotMeta, UniqueID) *sync.Mutex
+	pLock := mockey.Mock((*SnapshotMeta).getPinLock).Origin(&origGetPinLock).To(func(s *SnapshotMeta, id UniqueID) *sync.Mutex {
+		l := origGetPinLock(s, id)
+		if calls.Add(1) == 1 {
+			// Simulate concurrent removal before lock.Lock() completes.
+			s.pinLocks.Remove(id)
+		}
+		return l
+	}).Build()
+	defer pLock.UnPatch()
+
+	inWrite, releaseWrite := make(chan struct{}), make(chan struct{})
+	var origSave func(*snapshotstorage.SnapshotWriter, context.Context, *snapshotstorage.SnapshotData) (string, error)
+	pWrite := mockey.Mock((*snapshotstorage.SnapshotWriter).Save).Origin(&origSave).To(
+		func(w *snapshotstorage.SnapshotWriter, callCtx context.Context, data *snapshotstorage.SnapshotData) (string, error) {
+			close(inWrite)
+			<-releaseWrite
+			return origSave(w, callCtx, data)
+		}).Build()
+	defer pWrite.UnPatch()
+
+	data := &snapshotstorage.SnapshotData{
+		SnapshotInfo: &datapb.SnapshotInfo{Id: 5002, CollectionId: 100, Name: "detached_retry"},
+		Collection:   &datapb.CollectionDescription{Schema: &schemapb.CollectionSchema{Name: "c100"}},
+		Segments:     []*datapb.SegmentDescription{{SegmentId: 1000}},
+	}
+	saveDone := make(chan error, 1)
+	go func() { saveDone <- sm.SaveSnapshot(ctx, data) }()
+	<-inWrite
+
+	require.Equal(t, int32(2), calls.Load())
+	// While SaveSnapshot is writing, the re-acquired registered lock must fence GC.
+	cleaned, cleanupErr := sm.CleanupPendingSnapshot(ctx, &datapb.SnapshotInfo{
+		Id:               5002,
+		CollectionId:     100,
+		State:            datapb.SnapshotState_SnapshotStatePending,
+		PendingStartTime: data.SnapshotInfo.GetPendingStartTime(),
+	})
+	require.NoError(t, cleanupErr)
+	require.False(t, cleaned)
+
+	close(releaseWrite)
+	require.NoError(t, <-saveDone)
+	stored, exists, err := cat.GetSnapshot(ctx, 100, 5002)
+	require.NoError(t, err)
+	require.True(t, exists && stored.GetState() == datapb.SnapshotState_SnapshotStateCommitted)
 }
