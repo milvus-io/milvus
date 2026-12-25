@@ -45,6 +45,11 @@ namespace milvus::storage {
 class FileWriterTestAccessor {
  public:
     static void
+    SetSyncFileDataHook(MmapChunkTarget& target, std::function<void()> hook) {
+        SetSyncFileDataHook(*target.file_writer_, std::move(hook));
+    }
+
+    static void
     SetSyncFileDataHook(FileWriter& writer, std::function<void()> hook) {
         writer.sync_file_data_hook_for_test_ = [hook = std::move(hook)] {
             hook();
@@ -459,11 +464,12 @@ TEST_F(FileWriterTest, WritePropagatesPooledFailure) {
 
 TEST_F(FileWriterTest, MmapChunkTargetWithWriteback) {
     FileWriter::SetMode(FileWriter::WriteMode::BUFFERED);
-
-    auto& config = MmapManager::GetInstance().GetMmapConfig();
-    const bool previous = config.mmap_writeback;
-    auto restore = folly::makeGuard([&] { config.mmap_writeback = previous; });
-    config.mmap_writeback = true;
+    auto& manager = MmapManager::GetInstance();
+    const bool previous = manager.IsWritebackEnabled();
+    auto restore =
+        folly::makeGuard([&] { manager.SetWritebackEnabled(previous); });
+    manager.SetWritebackEnabled(true);
+    int syncs = 0;
 
     std::string filename = (test_dir_ / "mmap_chunk_target").string();
     MmapChunkTarget target(filename,
@@ -471,9 +477,22 @@ TEST_F(FileWriterTest, MmapChunkTargetWithWriteback) {
                            kBufferSize,
                            io::Priority::LOW);
 
+    FileWriterTestAccessor::SetSyncFileDataHook(target, [&] { ++syncs; });
+    manager.SetWritebackEnabled(false);
+    MmapChunkTarget second((test_dir_ / "writeback_off").string(),
+                           false,
+                           kBufferSize,
+                           io::Priority::LOW);
+    FileWriterTestAccessor::SetSyncFileDataHook(second, [&] { ++syncs; });
+
     std::string test_data = "mmap writeback";
     target.write(test_data.data(), test_data.size());
     auto* data = target.release();
+    EXPECT_EQ(syncs, 1);
+    manager.SetWritebackEnabled(true);
+    second.write(test_data.data(), test_data.size());
+    ASSERT_NE(second.release(), nullptr);
+    EXPECT_EQ(syncs, 1);
     ASSERT_NE(data, nullptr);
     EXPECT_EQ(std::string(data, test_data.size()), test_data);
     target.TransferOwnership();

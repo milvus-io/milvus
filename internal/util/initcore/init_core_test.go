@@ -223,3 +223,21 @@ func TestInitStorageV2FileSystem(t *testing.T) {
 	err = InitStorageV2FileSystem(paramtable.Get())
 	assert.NoError(t, err)
 }
+
+func TestWatchMmapWriteback(t *testing.T) {
+	pt := &paramtable.ComponentParam{}
+	base := paramtable.NewBaseTable(paramtable.SkipRemote(true), paramtable.SkipEnv(true), paramtable.Files(nil))
+	require.NoError(t, base.Save("localStorage.path", t.TempDir()))
+	pt.Init(base)
+	key := pt.QueryNodeCfg.MmapWriteback.Key
+	require.NoError(t, pt.Save(key, "true"))
+	var enabled bool
+	watchMmapWriteback(pt, func(v bool) { enabled = v })
+	require.True(t, enabled)
+	require.NoError(t, pt.Save(key, "false"))
+	require.False(t, enabled)
+	require.NoError(t, pt.Save(key, "true"))
+	require.True(t, enabled)
+	require.NoError(t, pt.Reset(key))
+	require.False(t, enabled)
+}

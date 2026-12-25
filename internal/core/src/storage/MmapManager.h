@@ -60,6 +60,7 @@ class MmapManager {
             }
             LOG_INFO("Init MmapConfig with MmapConfig: {}",
                      mmap_config_.ToString());
+            SetWritebackEnabled(config.mmap_writeback);
             init_flag_ = true;
         } else {
             LOG_WARN("mmap manager has been inited.");
@@ -72,10 +73,15 @@ class MmapManager {
         return mcm_;
     }
 
-    // Standalone chunk writers can run before the manager is initialized.
+    // Each mmap writer snapshots this flag once when it opens its file.
+    void
+    SetWritebackEnabled(bool enabled) {
+        writeback_enabled_.store(enabled, std::memory_order_relaxed);
+    }
+
     bool
     IsWritebackEnabled() const {
-        return init_flag_.load() && mmap_config_.mmap_writeback;
+        return writeback_enabled_.load(std::memory_order_relaxed);
     }
 
     MmapConfig&
@@ -107,6 +113,7 @@ class MmapManager {
     MmapConfig mmap_config_;
     MmapChunkManagerPtr mcm_ = nullptr;
     std::atomic<bool> init_flag_ = false;
+    std::atomic<bool> writeback_enabled_{false};
 };
 
 }  // namespace milvus::storage
