@@ -1,0 +1,87 @@
+// Licensed to the LF AI & Data foundation under one
+// or more contributor license agreements. See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership. The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License. You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package streaming
+
+import (
+	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/replicateutil"
+)
+
+type splitChannelMapper func(string) (string, error)
+
+func (m splitChannelMapper) channels(names []string) error {
+	for i, name := range names {
+		mapped, err := m(name)
+		if err != nil {
+			return err
+		}
+		names[i] = mapped
+	}
+	return nil
+}
+
+func (m splitChannelMapper) header(source *string, targets []string) error {
+	if *source == "" || len(targets) != 2 {
+		return merr.WrapErrDataIntegrityMsg("invalid replicated split channels")
+	}
+	mapped, err := m(*source)
+	if err != nil {
+		return err
+	}
+	*source = mapped
+	return m.channels(targets)
+}
+
+func (s replicateService) overwriteSplitMessage(source *replicateutil.MilvusCluster, msg message.ReplicateMutableMessage) error {
+	m := splitChannelMapper(func(name string) (string, error) { return s.getTargetVChannel(source, name) })
+	switch msg.MessageType() {
+	case message.MessageTypeImport:
+		imp := message.MustAsMutableImportMessageV1(msg)
+		h := imp.Header()
+		if routing := h.GetShardRouting(); routing != nil {
+			if err := m.channels(routing.LogicalVchannels); err != nil {
+				return err
+			}
+			if err := m.channels(routing.PhysicalVchannels); err != nil {
+				return err
+			}
+			imp.OverwriteHeader(h)
+		}
+	case message.MessageTypePrepareShardSplit:
+		split := message.MustAsMutablePrepareShardSplitMessageV2(msg)
+		h := split.Header()
+		if err := m.header(&h.SourceVchannel, h.TargetVchannels); err != nil {
+			return err
+		}
+		h.SealedSegmentIds = nil
+		split.OverwriteHeader(h)
+	case message.MessageTypeSwitchShardSplit:
+		split := message.MustAsMutableSwitchShardSplitMessageV2(msg)
+		h := split.Header()
+		if err := m.header(&h.SourceVchannel, h.TargetVchannels); err != nil {
+			return err
+		}
+		// The receiving WAL produces its own local switch timestamp on source S
+		// and allocates target genesis ticks after it. A primary timestamp cannot
+		// certify local history.
+		h.SwitchTimeTick = 0
+		h.SealedSegmentIds = nil
+		split.OverwriteHeader(h)
+	}
+	return nil
+}

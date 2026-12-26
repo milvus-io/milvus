@@ -18,6 +18,7 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -277,4 +278,77 @@ func TestGetFlushStateZeroTimestamp(t *testing.T) {
 			require.Equal(t, tc.flushed, resp.GetFlushed())
 		})
 	}
+}
+
+func TestManualFlushIncludesFencedSourceAndSkipsRetiredAndPreparingTargets(t *testing.T) {
+	ctx := t.Context()
+	coll := &meta.CollectionInfo{
+		ID:            101,
+		DatabaseName:  "db",
+		Schema:        &schemapb.CollectionSchema{Name: "split_coll"},
+		VChannelNames: []string{"s_fenced", "s_retired", "t_preparing", "s_prep_src", "u_normal"},
+		ShardInfos: []*etcdpb.CollectionShardInfo{
+			{State: etcdpb.ShardState_ShardFenced},
+			{State: etcdpb.ShardState_ShardRetired},
+			{State: etcdpb.ShardState_ShardSplitTargetPreparing},
+			{State: etcdpb.ShardState_ShardSplitSourcePreparing},
+			{State: etcdpb.ShardState_ShardNormal},
+		},
+	}
+	m := meta.NewEmptyTestMeta()
+	m.Ctx = ctx
+	m.MetaStore.PutCollection(coll)
+	m.MetaStore.LoadChannelCheckpoints(map[string]*msgpb.MsgPosition{
+		"s_fenced":   {MsgID: []byte{3}, Timestamp: 10},
+		"s_prep_src": {MsgID: []byte{1}, Timestamp: 50},
+		"u_normal":   {MsgID: []byte{2}, Timestamp: 60},
+	})
+
+	bc := &embeddedBroadcastAPI{}
+	server := &Server{handler: &embeddedHandler{}, meta: m}
+	server.stateCode.Store(commonpb.StateCode_Healthy)
+	patchColl := mockey.Mock((*embeddedHandler).GetCollection).Return(coll, nil).Build()
+	defer patchColl.UnPatch()
+
+	var broadcasted []string
+	patchBroadcast := mockey.Mock((*embeddedBroadcastAPI).Broadcast).To(func(_ *embeddedBroadcastAPI, _ context.Context, msg message.BroadcastMutableMessage) (*types.BroadcastAppendResult, error) {
+		broadcasted = append([]string(nil), msg.BroadcastHeader().VChannels...)
+		return &types.BroadcastAppendResult{}, nil
+	}).Build()
+	defer patchBroadcast.UnPatch()
+
+	res, err := server.flushCollection(ctx, &datapb.FlushRequest{CollectionID: coll.ID}, bc)
+	require.NoError(t, err)
+	require.ElementsMatch(t, []string{"s_fenced", "s_prep_src", "u_normal"}, broadcasted)
+	require.Len(t, res.GetChannelCps(), 3)
+	require.EqualValues(t, 10, res.GetChannelCps()["s_fenced"].GetTimestamp())
+	require.EqualValues(t, 50, res.GetChannelCps()["s_prep_src"].GetTimestamp())
+	require.EqualValues(t, 60, res.GetChannelCps()["u_normal"].GetTimestamp())
+
+	// Streaming Flush returns FlushTs == 0 once AckSyncUp completes on all active/draining channels.
+	stateResp, err := server.GetFlushState(ctx, &datapb.GetFlushStateRequest{CollectionID: coll.ID, FlushTs: res.GetFlushTs()})
+	require.NoError(t, merr.Error(stateResp.GetStatus()))
+	require.NoError(t, err)
+	require.True(t, stateResp.GetFlushed())
+
+	// Legacy non-zero FlushTs waits for s_fenced as well while it is still ShardFenced.
+	stateResp, err = server.GetFlushState(ctx, &datapb.GetFlushStateRequest{CollectionID: coll.ID, FlushTs: 50})
+	require.NoError(t, err)
+	require.NoError(t, merr.Error(stateResp.GetStatus()))
+	require.False(t, stateResp.GetFlushed())
+
+	m.MetaStore.LoadChannelCheckpoints(map[string]*msgpb.MsgPosition{
+		"s_fenced":   {MsgID: []byte{4}, Timestamp: 50},
+		"s_prep_src": {MsgID: []byte{1}, Timestamp: 50},
+		"u_normal":   {MsgID: []byte{2}, Timestamp: 60},
+	})
+	stateResp, err = server.GetFlushState(ctx, &datapb.GetFlushStateRequest{CollectionID: coll.ID, FlushTs: 50})
+	require.NoError(t, err)
+	require.NoError(t, merr.Error(stateResp.GetStatus()))
+	require.True(t, stateResp.GetFlushed())
+
+	stateResp, err = server.GetFlushState(ctx, &datapb.GetFlushStateRequest{CollectionID: coll.ID, FlushTs: 55})
+	require.NoError(t, err)
+	require.NoError(t, merr.Error(stateResp.GetStatus()))
+	require.False(t, stateResp.GetFlushed())
 }

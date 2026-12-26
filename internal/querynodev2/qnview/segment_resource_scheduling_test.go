@@ -88,7 +88,7 @@ func setupResourceSchedulingTest(t *testing.T) *resourceSchedulingFixture {
 			err = f.onPrepare(a.binding)
 		}
 		if err == nil {
-			a.target.base = &segmentBase{segment: &fakeTransformSegment{id: a.resource.id}, operationRefs: 1, caughtUp: f.caughtUp, registration: instantTransformRegistration{}}
+			a.target.base = &segmentBase{segment: &fakeTransformSegment{id: a.resource.id}, vchannel: a.target.vchannel, operationRefs: 1, caughtUp: f.caughtUp, registration: instantTransformRegistration{}}
 			a.result.Read = &resourceTestRead{}
 		}
 		a.complete(err)
@@ -227,7 +227,7 @@ func TestSegmentResourceCatchupWaitsForEachBaseFailureCallback(t *testing.T) {
 			<-installed
 			callback(merr.ErrServiceInternal)
 		}).Build()
-		mockey.Mock((*fakeTransformLogBuffer).RegisterSegment).To(func(_ *fakeTransformLogBuffer, _ context.Context, segment TransformSegment) (TransformRegistration, error) {
+		mockey.Mock((*fakeTransformLogBuffer).RegisterSegment).To(func(_ *fakeTransformLogBuffer, _ context.Context, _ string, segment TransformSegment) (TransformRegistration, error) {
 			if segment == firstBase.segment {
 				return firstRegistration, nil
 			}
@@ -417,7 +417,7 @@ func TestSegmentResourceReleaseDuringPreparation(t *testing.T) {
 
 func TestSegmentResourceGetDoesNotLoseRetiredReads(t *testing.T) {
 	runResourceSchedulingTest(t, "metadata acquisition cannot discard deferred read releases", func(t *testing.T, f *resourceSchedulingFixture) {
-		base := &segmentBase{segment: &fakeTransformSegment{id: f.r.id}, caughtUp: true}
+		base := &segmentBase{segment: &fakeTransformSegment{id: f.r.id}, vchannel: testVChannel, caughtUp: true}
 		// Two old scopes share a base. The latest can anchor pending work, but the
 		// older read must be released even when this pass first needs a metadata Get.
 		f.r.reads = []*preparedSegmentRead{

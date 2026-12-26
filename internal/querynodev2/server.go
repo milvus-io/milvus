@@ -194,7 +194,8 @@ func (node *QueryNode) initSession() error {
 			common.MinimalScalarIndexEngineVersion,
 			common.CurrentScalarIndexEngineVersion,
 			common.MaximumScalarIndexEngineVersion),
-		sessionutil.WithIndexNonEncoding())
+		sessionutil.WithIndexNonEncoding(),
+		sessionutil.WithShardSplitCapable())
 	if node.session == nil {
 		return merr.WrapErrServiceNotReadyMsg("session is nil, the etcd client connection may have failed")
 	}

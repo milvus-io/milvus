@@ -350,6 +350,25 @@ func (m *Manager) ObserveEvent(ctx context.Context, event walview.VChannelResour
 	}
 }
 
+// CurrentObserver returns an event callback bound to the currently installed
+// QueryRuntime, or (nil, false) if no runtime is installed. Binding directly to
+// the runtime instance prevents events from a stale follower on a failed build
+// attempt from leaking into a replacement runtime on retry.
+func (m *Manager) CurrentObserver() (func(context.Context, walview.VChannelResourceEvent), bool) {
+	if m == nil {
+		return nil, false
+	}
+	m.mu.Lock()
+	runtime := m.runtime
+	m.mu.Unlock()
+	if runtime == nil {
+		return nil, false
+	}
+	return func(ctx context.Context, event walview.VChannelResourceEvent) {
+		runtime.ObserveEvent(ctx, event)
+	}, true
+}
+
 func (m *Manager) startBuildLocked(meta *viewpb.QueryViewMeta, build ViewBuilder) bool {
 	var view walview.VChannelWALView
 	var runtime *QueryRuntime
@@ -593,7 +612,9 @@ func (m *Manager) prepareViewRef(ctx context.Context, key qviews.QueryViewKey, r
 			}
 		}
 		var prepareErr error
-		if ref.meta.RequiredStreamingVersion > 0 {
+		if runtime.HasSplitSource() {
+			prepareErr = runtime.PrepareSplitQueryView(ctx, qviews.FromProtoDataVersion(ref.meta.GetVersion().GetDataVersion()), ref.meta.RequiredStreamingVersion)
+		} else if ref.meta.RequiredStreamingVersion > 0 {
 			prepareErr = runtime.PrepareQueryViewForVersion(ctx, ref.meta.RequiredStreamingVersion)
 		} else {
 			prepareErr = runtime.PrepareQueryView(ctx)

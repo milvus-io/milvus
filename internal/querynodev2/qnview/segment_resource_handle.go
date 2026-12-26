@@ -69,13 +69,13 @@ func (m *SegmentResourceManager) AcquireSealedSegmentHandles(ctx context.Context
 		m.mu.Unlock()
 		return nil, viewerror.NewViewNotFound("query view %s is not found", key.String())
 	}
-	if v.failed {
+	if v.failed || qviews.IsStandbySplitViewMeta(v.req.Meta) {
 		m.mu.Unlock()
-		return nil, viewerror.NewViewInvalidated("query view %s resource preparation failed", key.String())
+		return nil, viewerror.NewViewInvalidated("query view %s is unavailable for queries", key.String())
 	}
 	ids := segmentPartitionMap(view)
 	for id := range ids {
-		if b := v.bindings[id]; b == nil || b.prepared == nil {
+		if b := v.bindings[id]; b == nil || !b.reported {
 			m.mu.Unlock()
 			return nil, viewerror.NewViewInvalidated("query view %s segment %d is not ready", key.String(), id)
 		}
@@ -88,7 +88,7 @@ func (m *SegmentResourceManager) AcquireSealedSegmentHandles(ctx context.Context
 		r.operations.Add(1)
 		read.base.operationRefs++
 		v.operationRefs++
-		segment := &viewSchemaSegment{TransformSegment: read.base.segment, collection: v.collection.Collection(), read: read.read}
+		segment := &viewSchemaSegment{TransformSegment: read.base.segment, vchannel: v.req.Meta.GetVchannel(), collection: v.collection.Collection(), read: read.read}
 		handle := &resourceSegmentHandle{
 			readID:       SegmentReadIdentity{read: read, Collection: segment.collection},
 			segment:      segment,

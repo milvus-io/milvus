@@ -35,8 +35,10 @@ type QueryRuntime struct {
 	latestAdvance qviews.DataVersion
 	hasAdvance    bool
 
-	prepareView func(context.Context, int64) error
-	closed      chan struct{}
+	hasSplitSource   bool
+	prepareView      func(context.Context, int64) error
+	prepareSplitView func(context.Context, qviews.DataVersion, int64) error
+	closed           chan struct{}
 	ctx         context.Context
 	cancel      context.CancelFunc
 }
@@ -92,14 +94,29 @@ func (r *QueryRuntime) Initialize(ctx context.Context, view walview.VChannelWALV
 	r.partitionScopes = map[uint64][]int64{view.LoadInfoVersion: append([]int64{}, view.PartitionIDs...)}
 	// These callbacks survive bootstrap. Capturing view here would keep the
 	// segment snapshot, WAL tail and Summary reader for the runtime's lifetime.
-	withLock, prepare, syncAssignments := view.WithResourceEventLock, view.PrepareQueryView, view.SyncShardAssignments
+	withLock, prepare, syncAssignments, syncSplitSource := view.WithResourceEventLock, view.PrepareQueryView, view.SyncShardAssignments, view.SyncSplitSource
 	view.ResourceEventBarrier = func(ctx context.Context) error {
 		return r.resourceEventBarrier(ctx, withLock, nil)
 	}
 	r.mu.Lock()
+	r.hasSplitSource = syncSplitSource != nil
 	r.prepareView = func(ctx context.Context, required int64) error {
 		if syncAssignments != nil {
 			if err := syncAssignments(ctx, required, func(e walview.VChannelResourceEvent) bool { return r.ObserveEvent(ctx, e) }); err != nil {
+				return err
+			}
+		}
+		return r.resourceEventBarrier(ctx, withLock, prepare)
+	}
+	r.prepareSplitView = func(ctx context.Context, target qviews.DataVersion, required int64) error {
+		observe := func(e walview.VChannelResourceEvent) bool { return r.ObserveEvent(ctx, e) }
+		if syncSplitSource != nil {
+			if err := syncSplitSource(ctx, target, observe); err != nil {
+				return err
+			}
+		}
+		if syncAssignments != nil {
+			if err := syncAssignments(ctx, required, observe); err != nil {
 				return err
 			}
 		}
@@ -207,6 +224,34 @@ func (r *QueryRuntime) Advance(oldestDataVersion qviews.DataVersion) {
 	if ready {
 		r.advanceModules(oldestDataVersion)
 	}
+}
+
+// HasSplitSource reports whether this runtime was initialized with a split-source parent.
+func (r *QueryRuntime) HasSplitSource() bool {
+	if r == nil {
+		return false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.hasSplitSource
+}
+
+// PrepareSplitQueryView synchronizes split-source cutover and first seals through
+// target DataVersion alongside local required streaming version before readiness.
+func (r *QueryRuntime) PrepareSplitQueryView(ctx context.Context, target qviews.DataVersion, required int64) (retErr error) {
+	timer := runtimePrepareVersion.Begin()
+	defer timer.EndError(&retErr)
+	if r == nil {
+		return nil
+	}
+	r.mu.Lock()
+	if r.state != queryRuntimeReady {
+		r.mu.Unlock()
+		return context.Canceled
+	}
+	prepare := r.prepareSplitView
+	r.mu.Unlock()
+	return prepare(ctx, target, required)
 }
 
 // PrepareQueryView fences sealed handoffs before View resources are prepared.

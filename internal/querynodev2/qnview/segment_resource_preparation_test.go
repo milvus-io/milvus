@@ -196,7 +196,7 @@ func TestAsyncResourceCompatibleBindingSurvivesOriginalRelease(t *testing.T) {
 		}
 		registered := make(chan bool, 1)
 		f.registerMock.UnPatch()
-		mockey.Mock((*fakeTransformLogBuffer).RegisterSegment).To(func(_ *fakeTransformLogBuffer, _ context.Context, segment TransformSegment) (TransformRegistration, error) {
+		mockey.Mock((*fakeTransformLogBuffer).RegisterSegment).To(func(_ *fakeTransformLogBuffer, _ context.Context, _ string, segment TransformSegment) (TransformRegistration, error) {
 			registered <- !rangeReleased() && segment.TransformStartAfterTimeTick() == 50
 			return instantTransformRegistration{}, nil
 		}).Build()
@@ -367,7 +367,7 @@ func TestReplacementDuringDependencyPreparation(t *testing.T) {
 
 func TestPendingReplacementRetainsReadOnBoundBase(t *testing.T) {
 	runResourceSchedulingTest(t, "two versions can use different reads on one base", func(t *testing.T, f *resourceSchedulingFixture) {
-		base := &segmentBase{caughtUp: true}
+		base := &segmentBase{vchannel: testVChannel, caughtUp: true}
 		old := &preparedSegmentRead{base: base, schema: 1, load: 1, manifest: 1}
 		next := &preparedSegmentRead{base: base, schema: 1, load: 1, manifest: 2}
 		f.r.reads = []*preparedSegmentRead{old, next}
@@ -949,7 +949,7 @@ func TestQueuedLoadRequiresViewDeleteCoverage(t *testing.T) {
 	req := (&resourceTestFixture{}).request(2, 1, 1)
 	b := &segmentBinding{manifest: 1, view: &viewResources{req: req, collection: &fakeCollectionRuntimeGuard{}}}
 	snapshot := resourceSnapshot(1, 1000, 1)
-	a := &segmentPreparation{resource: &segmentResource{}, target: preparedSegmentRead{schema: 1, load: 1, manifest: 1, snapshot: &snapshot}}
+	a := &segmentPreparation{resource: &segmentResource{}, target: preparedSegmentRead{vchannel: testVChannel, schema: 1, load: 1, manifest: 1, snapshot: &snapshot}}
 
 	req.Meta.TransformStartAfterTimetick = 200
 	require.False(t, a.needsAttemptLocked(b), "a new base only certifies deletes through 50")
@@ -959,7 +959,7 @@ func TestQueuedLoadRequiresViewDeleteCoverage(t *testing.T) {
 	// An incremental plan shares the selected base's deletes, even if
 	// the manifest used to prepare the plan certifies a later cursor.
 	reg := newFakeTransformRegistration()
-	a.target.base = &segmentBase{segment: &fakeTransformSegment{startAfter: 10}, caughtUp: true, registration: reg}
+	a.target.base = &segmentBase{segment: &fakeTransformSegment{startAfter: 10}, vchannel: testVChannel, caughtUp: true, registration: reg}
 	reg.appliedTimeTick.Store(49)
 	require.False(t, a.needsAttemptLocked(b))
 	reg.appliedTimeTick.Store(50)
@@ -976,9 +976,9 @@ func TestNewerAttemptExcludesViewWaitingForCatchup(t *testing.T) {
 	}
 	older, newer := binding(1), binding(2)
 	r := &segmentResource{bindings: []*segmentBinding{older, newer}}
-	a := &segmentPreparation{resource: r, target: preparedSegmentRead{schema: 1, load: 1, manifest: 2}}
+	a := &segmentPreparation{resource: r, target: preparedSegmentRead{vchannel: testVChannel, schema: 1, load: 1, manifest: 2}}
 	require.Len(t, a.consumersLocked(), 2)
-	r.reads = []*preparedSegmentRead{{schema: 1, load: 1, manifest: 1, base: &segmentBase{catchupRunning: true}}}
+	r.reads = []*preparedSegmentRead{{schema: 1, load: 1, manifest: 1, base: &segmentBase{vchannel: testVChannel, catchupRunning: true}}}
 	consumers := a.consumersLocked()
 	require.Len(t, consumers, 1)
 	require.Same(t, newer, consumers[0])
@@ -1007,8 +1007,8 @@ func TestPublishDuringPreparationPrefersReadyReadOverFailedCatchup(t *testing.T)
 	v.req.OnUnrecoverable = func(...*viewpb.SegmentPerparingFailure) { close(failed) }
 	v.req.OnReady = nil
 	b := &segmentBinding{manifest: 1, view: v}
-	bad := &preparedSegmentRead{schema: 1, load: 1, manifest: 1, base: &segmentBase{catchupErr: context.Canceled}}
-	ready := &preparedSegmentRead{schema: 1, load: 1, manifest: 2, base: &segmentBase{caughtUp: true}}
+	bad := &preparedSegmentRead{schema: 1, load: 1, manifest: 1, base: &segmentBase{vchannel: testVChannel, catchupErr: context.Canceled}}
+	ready := &preparedSegmentRead{schema: 1, load: 1, manifest: 2, base: &segmentBase{vchannel: testVChannel, caughtUp: true}}
 	r := &segmentResource{manager: &SegmentResourceManager{}, bindings: []*segmentBinding{b}, reads: []*preparedSegmentRead{bad, ready}}
 	r.publishReadyLocked()
 	require.Same(t, ready, b.prepared)

@@ -36,6 +36,12 @@ func (info *VChannelView) IsClosing() bool {
 	return info.closingLocked(0)
 }
 
+// stableMetaLocked returns the snapshot safe to publish to etcd. While any
+// drop is pending, publication stays pinned to pendingDrops[0].before so later
+// metadata transitions (including split observations) wait for CompleteDrop,
+// and SetTransformMaterializedTimeTick caps drop.before strictly below
+// drop.timeTick so observers never see a post-drop materialization watermark
+// paired with pre-drop metadata.
 func (info *VChannelView) stableMetaLocked() *streamingpb.VChannelMeta {
 	if len(info.pendingDrops) > 0 {
 		return info.pendingDrops[0].before
@@ -56,7 +62,9 @@ func (info *VChannelView) CompleteDrop(timeTick uint64) {
 	info.pendingDrops = info.pendingDrops[1:]
 	install := func(meta *streamingpb.VChannelMeta) {
 		if drop.partitionID == 0 {
-			meta.State = streamingpb.VChannelState_VCHANNEL_STATE_TOMBSTONED
+			if meta.State != streamingpb.VChannelState_VCHANNEL_STATE_SPLITTED {
+				meta.State = streamingpb.VChannelState_VCHANNEL_STATE_TOMBSTONED
+			}
 		} else {
 			for _, partition := range meta.GetCollectionInfo().GetPartitions() {
 				if partition.GetPartitionId() == drop.partitionID {

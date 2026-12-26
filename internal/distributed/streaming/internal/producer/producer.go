@@ -136,6 +136,11 @@ func (p *ResumableProducer) produceInternal(ctx context.Context, msg message.Mut
 	// autocommit CAS has no transaction identity to recover its outcome: a
 	// resend could conflict with its own successful first append.
 	localCAS := isLocalCASAutocommit(msg)
+	commitsOnAppend := (msg.TxnContext() == nil &&
+		msg.MessageType() != message.MessageTypeBeginTxn &&
+		msg.MessageType() != message.MessageTypeRollbackTxn) ||
+		msg.MessageType() == message.MessageTypeCommitTxn
+	hadUncertainAttempt := false
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil, errors.Mark(err, errs.ErrCanceledOrDeadlineExceed)
@@ -160,7 +165,8 @@ func (p *ResumableProducer) produceInternal(ctx context.Context, msg message.Mut
 		if err == nil {
 			return produceResult, nil
 		}
-		if localCAS && !status.IsAppendNotSubmitted(err) && !isDefiniteCASAppendRejection(err) {
+		uncertainAttempt := !status.IsAppendNotSubmitted(err) && !isDefiniteCASAppendRejection(err)
+		if localCAS && uncertainAttempt {
 			return nil, errors.Mark(status.MarkAppendOutcomeUnknown(err), errs.ErrUnrecoverable)
 		}
 		// It's ok to stop retry if the error is canceled or deadline exceed.
@@ -177,6 +183,12 @@ func (p *ResumableProducer) produceInternal(ctx context.Context, msg message.Mut
 			// it cannot be retried forever.
 			// we should mark it and return.
 			if sErr.IsUnrecoverable() {
+				// If an earlier attempt may have persisted before its ack was lost and
+				// SwitchShardSplit fenced the shard before this retry arrived, SHARD_FENCED
+				// or ROUTING_STALE no longer proves the earlier attempt aborted.
+				if commitsOnAppend && hadUncertainAttempt && (sErr.IsShardFenced() || sErr.IsRoutingStale()) {
+					err = status.MarkAppendOutcomeUnknown(err)
+				}
 				return nil, errors.Mark(err, errs.ErrUnrecoverable)
 			}
 			if sErr.IsIgnoredOperation() {
@@ -199,6 +211,9 @@ func (p *ResumableProducer) produceInternal(ctx context.Context, msg message.Mut
 				case <-producerHandler.Available():
 				}
 			}
+		}
+		if commitsOnAppend && uncertainAttempt {
+			hadUncertainAttempt = true
 		}
 	}
 }

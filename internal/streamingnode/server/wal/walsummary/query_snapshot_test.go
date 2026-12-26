@@ -68,7 +68,10 @@ func TestQuerySnapshotReplaysOnlyTargetDeletes(t *testing.T) {
 	flushTransform(t, manager, "v2", 30, &released)
 	snapshot, err := ReadSnapshot(ctx, store, store.Term())
 	require.NoError(t, err)
+	var nilView *QuerySnapshot
+	require.Zero(t, nilView.EndTimeTick())
 	views := snapshot.QuerySnapshots(store, []string{"v1", "v2", "v1"})
+	require.EqualValues(t, 30, views["v1"].EndTimeTick())
 	require.Len(t, views["v1"].chunks, 1)
 	require.Len(t, views["v2"].chunks, 2)
 

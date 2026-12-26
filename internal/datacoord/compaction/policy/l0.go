@@ -13,6 +13,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
@@ -142,9 +143,32 @@ func (policy *L0CompactionPolicy) TriggerOneCollection(ctx context.Context, coll
 	return views, newTriggerID, nil
 }
 
+func (policy *L0CompactionPolicy) isFencedOrRetiredSplitSource(collectionID UniqueID, channel string) bool {
+	if active, err := policy.Meta.ActiveShardSplit(context.Background(), collectionID); err == nil && active != nil &&
+		active.GetSourceVchannel() == channel && active.GetState() >= datapb.ShardSplitTaskState_ShardSplitSwitching {
+		return true
+	}
+	coll := policy.Meta.GetCollection(collectionID)
+	if coll == nil || len(coll.ShardInfos) == 0 {
+		return false
+	}
+	for i, ch := range coll.VChannelNames {
+		if ch == channel && i < len(coll.ShardInfos) {
+			state := coll.ShardInfos[i].GetState()
+			if state == etcdpb.ShardState_ShardFenced || state == etcdpb.ShardState_ShardRetired {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (policy *L0CompactionPolicy) GroupL0ViewsByPartChan(collectionID UniqueID, levelZeroSegments []*view.SegmentView, triggerID UniqueID) []view.CompactionView {
 	partChanView := make(map[string]*view.LevelZeroCompactionView) // "part-chan" as key
 	for _, segView := range levelZeroSegments {
+		if policy.isFencedOrRetiredSplitSource(collectionID, segView.Label.Channel) {
+			continue
+		}
 		key := segView.Label.Key()
 		if _, ok := partChanView[key]; !ok {
 			earliestGrowingStartPos := policy.Meta.GetEarliestStartPositionOfGrowingSegments(segView.Label.CollectionID, segView.Label.PartitionID, segView.Label.Channel)
