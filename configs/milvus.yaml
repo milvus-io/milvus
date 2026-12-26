@@ -1127,6 +1127,7 @@ dataCoord:
     exportJobTimeout: 43200 # Maximum lifetime in seconds for an accepted snapshot export job, including queue wait time. Default 12 hours.
     exportJobRetention: 10800 # Retention in seconds for completed or failed snapshot export jobs after pin cleanup. Default 3 hours.
     exportMaxConcurrentJobs: 1 # Maximum number of snapshot export jobs executed concurrently by DataCoord.
+    restoreBrokerTimeout: 60000 # Timeout in milliseconds for the RootCoord CreateCollection/CreatePartition/DropCollection RPCs issued by snapshot restore (DropCollection is the restore rollback). Kept separate from queryCoord.brokerTimeout because these DDLs go through the WAL and can legitimately take longer than a metadata RPC.
   enableActiveStandby: false
   scheduler:
     maxInProgressIndexTasks: 0 # Maximum number of InProgress index builds and in-flight dispatch reservations tracked by MixCoord. Non-positive values disable the limit. Lowering it does not cancel running builds.
