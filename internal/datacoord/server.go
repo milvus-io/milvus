@@ -25,6 +25,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/cockroachdb/errors"
 	"github.com/samber/lo"
 	"github.com/tidwall/gjson"
 	"github.com/tikv/client-go/v2/txnkv"
@@ -405,13 +406,15 @@ func (s *Server) initDataCoord() (initErr error) {
 	s.globalScheduler = task.NewGlobalTaskScheduler(s.ctx, s.cluster2)
 
 	// Load durable copy jobs before compaction recovery derives restore targets.
-	var snapshotSource copysegment.SnapshotSource
-	if s.snapshotMeta != nil {
-		snapshotSource = s.snapshotMeta
-	}
-	s.copySegmentMeta, err = copysegment.NewCopySegmentMeta(s.ctx, s.meta.Catalog, s.meta, s.indexMeta, snapshotSource, s.allocator)
-	if err != nil {
-		return err
+	if s.copySegmentMeta == nil {
+		var snapshotSource copysegment.SnapshotSource
+		if s.snapshotMeta != nil {
+			snapshotSource = s.snapshotMeta
+		}
+		s.copySegmentMeta, err = copysegment.NewCopySegmentMeta(s.ctx, s.meta.Catalog, s.meta, s.indexMeta, snapshotSource, s.allocator)
+		if err != nil {
+			return err
+		}
 	}
 	if err = s.initCompaction(); err != nil {
 		return err
@@ -471,6 +474,7 @@ func (s *Server) initDataCoord() (initErr error) {
 		s.meta,
 		s.copySegmentMeta,
 		s.globalScheduler,
+		s.cluster2,
 	)
 
 	s.copySegmentChecker = copysegment.NewCopySegmentChecker(
@@ -966,6 +970,62 @@ func (s *Server) initMeta(chunkManager storage.ChunkManager) error {
 		return err
 	}
 
+	// Load durable copy jobs and fence uncommitted pre-master upgrade targets
+	// (non-L0 before L0) before DataView recovery so partial 3.0.8 restores are
+	// never admitted into DataView or query recovery.
+	recoveredCopyMeta, manager, err := s.recoverCopyMetaAndDataViews(
+		recoveredMeta,
+		recoveredDomainMetas,
+		recoveredImports,
+		func() ([]*viewpb.DataViewOfCollection, error) {
+			<-listed
+			return listedViews, listedErr
+		},
+	)
+	if err != nil {
+		return err
+	}
+	// Publish only fully recovered metadata. A failed later phase must not
+	// make a subsequent initMeta call return early with partial state.
+	recoveredMeta.DataViewManager = manager
+	recoveredDomainMetas.snapshotMeta.SetManifestIndexReader(recoveredMeta.ReadManifestIndexesWithIO)
+	recoveredDomainMetas.snapshotMeta.SetManifestSnapshotMetaReader(recoveredMeta.ReadManifestSnapshotMetaWithIO)
+	s.meta = recoveredMeta
+	s.domainMetas = recoveredDomainMetas
+	s.importMeta = recoveredImports
+	s.copySegmentMeta = recoveredCopyMeta
+	s.dataViewManager = manager
+	s.watchCollectionMetrics()
+	s.watchCollectionAlters()
+	return nil
+}
+
+// recoverCopyMetaAndDataViews loads persisted copy jobs, fences uncommitted
+// pre-master targets, recovers DataViews, and confirms that every live
+// collection touched by a persisted non-Completed legacy copy job has an
+// initialized and synchronously rebuilt DataView before serving requests.
+func (s *Server) recoverCopyMetaAndDataViews(
+	recoveredMeta *meta.Meta,
+	recoveredDomainMetas domainMetas,
+	recoveredImports bulkimport.ImportMeta,
+	takeListedViews func() ([]*viewpb.DataViewOfCollection, error),
+) (copysegment.CopySegmentMeta, dataview.Manager, error) {
+	var recoveredCopyMeta copysegment.CopySegmentMeta
+	if err := retry.Do(s.ctx, func() error {
+		var snapshotSource copysegment.SnapshotSource
+		if recoveredDomainMetas.snapshotMeta != nil {
+			snapshotSource = recoveredDomainMetas.snapshotMeta
+		}
+		var err error
+		recoveredCopyMeta, err = copysegment.NewCopySegmentMeta(s.ctx, recoveredMeta.Catalog, recoveredMeta, recoveredDomainMetas.indexMeta, snapshotSource, s.allocator)
+		if err != nil {
+			return err
+		}
+		return copysegment.FenceLegacyUpgradeTargets(s.ctx, recoveredMeta, recoveredCopyMeta)
+	}, retry.Attempts(connMetaMaxRetryTime)); err != nil {
+		return nil, nil, err
+	}
+
 	collections := recoveredMeta.GetCollections()
 	collectionIDs := lo.Map(collections, func(c *meta.CollectionInfo, _ int) int64 { return c.ID })
 	collectionVChannels := lo.SliceToMap(collections, func(c *meta.CollectionInfo) (int64, []string) {
@@ -983,14 +1043,13 @@ func (s *Server) initMeta(chunkManager storage.ChunkManager) error {
 				return pendingTransformBounds(ctx, recoveredMeta, recoveredImports, view)
 			}),
 		}
-		if firstAttempt {
+		if firstAttempt && takeListedViews != nil {
 			firstAttempt = false
-			<-listed
+			listedViews, listedErr := takeListedViews()
 			if listedErr != nil {
 				return listedErr
 			}
 			options = append(options, dataview.WithListedDataViews(listedViews))
-			listedViews = nil
 		}
 		var err error
 		recoveryCtx, cancel := context.WithCancel(s.ctx)
@@ -1002,7 +1061,7 @@ func (s *Server) initMeta(chunkManager storage.ChunkManager) error {
 		}()
 		manager, err = dataview.RecoverManager(
 			recoveryCtx,
-			s.catalog,
+			recoveredMeta.Catalog,
 			s.dataViewCollectionRecoveryValidator,
 			recoveredMeta.LoadableProjection,
 			collectionIDs,
@@ -1012,28 +1071,68 @@ func (s *Server) initMeta(chunkManager storage.ChunkManager) error {
 		if err != nil {
 			return err
 		}
-		// RecoverManager's general rebuild is best-effort. Group recovery
-		// requires a confirmed snapshot before exposing the recovered meta.
+		// RecoverManager's general rebuild is best-effort. Group recovery and
+		// legacy copy fencing require confirmed snapshots before exposing meta.
 		if err := recoveredMeta.ReconcileSegmentChangeDataViews(s.ctx, manager); err != nil {
+			return err
+		}
+		if err := reconcileLegacyCopyDataViews(s.ctx, recoveredMeta, recoveredImports, recoveredCopyMeta, manager); err != nil {
 			return err
 		}
 		// The successfully recovered manager lives until s.ctx is canceled.
 		recovered = true
 		return nil
 	}, retry.Attempts(connMetaMaxRetryTime)); err != nil {
-		return err
+		return nil, nil, err
 	}
-	// Publish only fully recovered metadata. A failed later phase must not
-	// make a subsequent initMeta call return early with partial state.
-	recoveredMeta.DataViewManager = manager
-	recoveredDomainMetas.snapshotMeta.SetManifestIndexReader(recoveredMeta.ReadManifestIndexesWithIO)
-	recoveredDomainMetas.snapshotMeta.SetManifestSnapshotMetaReader(recoveredMeta.ReadManifestSnapshotMetaWithIO)
-	s.meta = recoveredMeta
-	s.domainMetas = recoveredDomainMetas
-	s.importMeta = recoveredImports
-	s.dataViewManager = manager
-	s.watchCollectionMetrics()
-	s.watchCollectionAlters()
+	return recoveredCopyMeta, manager, nil
+}
+
+// reconcileLegacyCopyDataViews confirms that every live collection owning a
+// persisted non-Completed legacy CopySegmentJob has an initialized DataView and
+// synchronously rebuilds it against the fenced SegmentMeta. Rebuilding the list
+// from persisted copyMeta (rather than per-attempt diff state) ensures retries
+// and restarts never skip confirmation after partial failures. Collections
+// whose Transform frontiers are genuinely not ready (ErrServiceNotReady) are
+// skipped rather than blocking DataCoord startup, since DataView refuses to
+// serve non-ready snapshots anyway.
+func reconcileLegacyCopyDataViews(
+	ctx context.Context,
+	mt *meta.Meta,
+	imports bulkimport.ImportMeta,
+	copyMeta copysegment.CopySegmentMeta,
+	manager dataview.Manager,
+) error {
+	for _, collID := range copysegment.LegacyUpgradeCopyCollectionIDs(ctx, copyMeta) {
+		if mt.GetCollection(collID) == nil {
+			continue
+		}
+		ref, err := manager.Latest(ctx, collID)
+		if err != nil {
+			if errors.Is(err, merr.ErrServiceNotReady) {
+				mlog.Warn(ctx, "skipping DataView confirmation for legacy copy collection until Transform frontiers are ready",
+					mlog.FieldCollectionID(collID), mlog.Err(err))
+				continue
+			}
+			return err
+		}
+		if ref == nil {
+			if _, frontierErr := transformFrontierBounds(ctx, mt, imports, collID); errors.Is(frontierErr, merr.ErrServiceNotReady) {
+				mlog.Warn(ctx, "skipping DataView bootstrap confirmation for legacy copy collection until Transform frontiers are ready",
+					mlog.FieldCollectionID(collID), mlog.Err(frontierErr))
+				continue
+			}
+			return merr.WrapErrServiceUnavailableMsg("legacy copy recovery requires an initialized DataView for collection %d", collID)
+		}
+		ref.Deref()
+		version, err := manager.RecomputeNow(ctx, collID, mt.LoadableProjection)
+		if err != nil {
+			return merr.Wrap(err, "rebuild DataView after legacy copy fencing")
+		}
+		if version == nil {
+			return merr.WrapErrServiceUnavailableMsg("DataView disappeared during legacy copy recovery for collection %d", collID)
+		}
+	}
 	return nil
 }
 
@@ -1511,6 +1610,12 @@ func (s *Server) initMixCoord() error {
 //
 //	stop message stream client and stop server loops
 func (s *Server) Stop() error {
+	// Cancel the segment-change publisher/reclaimer loop before joining GC or
+	// GlobalScheduler so an in-flight publish/reclaim retry loop releases
+	// Meta.groupMu instead of deadlocking shutdown.
+	if s.segmentChangeInspector != nil {
+		s.segmentChangeInspector.Cancel()
+	}
 	// Init can create the client without reaching Start. Release it even when
 	// the state guard below skips the rest of component shutdown.
 	if s.talonPrewarmInspector != nil {
@@ -1526,8 +1631,10 @@ func (s *Server) Stop() error {
 		return nil
 	}
 	mlog.Info(s.ctx, "datacoord server shutdown")
-	s.garbageCollector.Close()
-	mlog.Info(s.ctx, "datacoord garbage collector stopped")
+	if s.garbageCollector != nil {
+		s.garbageCollector.Close()
+		mlog.Info(s.ctx, "datacoord garbage collector stopped")
+	}
 	if s.pkindexGC != nil {
 		s.pkindexGC.Close()
 		mlog.Info(s.ctx, "datacoord primary key index gc stopped")
@@ -1549,35 +1656,55 @@ func (s *Server) Stop() error {
 	s.stopServerLoop()
 	mlog.Info(s.ctx, "datacoord stopServerLoop stopped")
 
-	s.globalScheduler.Stop()
-	s.importInspector.Close()
-	s.importChecker.Close()
-	s.importCheckerV3.Close()
+	if s.globalScheduler != nil {
+		s.globalScheduler.Stop()
+	}
+	if s.importInspector != nil {
+		s.importInspector.Close()
+	}
+	if s.importChecker != nil {
+		s.importChecker.Close()
+	}
+	if s.importCheckerV3 != nil {
+		s.importCheckerV3.Close()
+	}
 
 	// Stop copy segment components
-	s.copySegmentInspector.Close()
-	s.copySegmentChecker.Close()
+	if s.copySegmentInspector != nil {
+		s.copySegmentInspector.Close()
+	}
+	if s.copySegmentChecker != nil {
+		s.copySegmentChecker.Close()
+	}
 	mlog.Info(s.ctx, "datacoord copy segment inspector and checker stopped")
 
 	s.stopCompaction()
 	mlog.Info(s.ctx, "datacoord compaction stopped")
 
-	s.statsInspector.Stop()
-	mlog.Info(s.ctx, "datacoord stats inspector stopped")
+	if s.statsInspector != nil {
+		s.statsInspector.Stop()
+		mlog.Info(s.ctx, "datacoord stats inspector stopped")
+	}
 
-	s.segmentChangeInspector.Stop()
-	mlog.Info(s.ctx, "datacoord segment change inspector stopped")
+	if s.segmentChangeInspector != nil {
+		s.segmentChangeInspector.Stop()
+		mlog.Info(s.ctx, "datacoord segment change inspector stopped")
+	}
 
-	s.indexInspector.Stop()
-	mlog.Info(s.ctx, "datacoord index inspector stopped")
+	if s.indexInspector != nil {
+		s.indexInspector.Stop()
+		mlog.Info(s.ctx, "datacoord index inspector stopped")
+	}
 
 	if s.manifestIndexBackfillInspector != nil {
 		s.manifestIndexBackfillInspector.Stop()
 	}
 	mlog.Info(s.ctx, "datacoord manifest index backfill inspector stopped")
 
-	s.analyzeInspector.Stop()
-	mlog.Info(s.ctx, "datacoord analyze inspector stopped")
+	if s.analyzeInspector != nil {
+		s.analyzeInspector.Stop()
+		mlog.Info(s.ctx, "datacoord analyze inspector stopped")
+	}
 
 	if s.dnSessionWatcher != nil {
 		s.dnSessionWatcher.Stop()
@@ -1586,8 +1713,10 @@ func (s *Server) Stop() error {
 	if s.qnSessionWatcher != nil {
 		s.qnSessionWatcher.Stop()
 	}
-	s.externalCollectionRefreshManager.Stop()
-	mlog.Info(s.ctx, "datacoord external collection refresh manager stopped")
+	if s.externalCollectionRefreshManager != nil {
+		s.externalCollectionRefreshManager.Stop()
+		mlog.Info(s.ctx, "datacoord external collection refresh manager stopped")
+	}
 
 	if s.session != nil {
 		s.session.Stop()
@@ -1622,7 +1751,9 @@ func (s *Server) CleanMeta() error {
 }
 
 func (s *Server) stopServerLoop() {
-	s.serverLoopCancel()
+	if s.serverLoopCancel != nil {
+		s.serverLoopCancel()
+	}
 	s.serverLoopWg.Wait()
 }
 

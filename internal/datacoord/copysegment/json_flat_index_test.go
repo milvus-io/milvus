@@ -106,7 +106,7 @@ func (s *CopySegmentTaskSuite) TestCopyManifestRetainsHistoricalJSONFlatOwnershi
 			if scenario.admitted {
 				// Simulate a restart after durable target installation and before task completion.
 				s.Require().NoError(copies.UpdateTask(ctx, task.GetTaskId(), UpdateCopyTaskCleanup(true)))
-				s.Require().NoError(installCopySegmentResult(ctx, result, task, copies, m, im, map[int64]int64{9001: 300, 9002: 301}, false))
+				s.Require().NoError(installCopySegmentResult(ctx, result, task, copies, m, im, map[int64]int64{9001: 300, 9002: 301}))
 				var err error
 				copies, err = NewCopySegmentMeta(ctx, m.Catalog, m, im, nil, nil)
 				s.Require().NoError(err)

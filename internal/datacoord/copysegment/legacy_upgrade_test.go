@@ -1,0 +1,982 @@
+// Licensed to the LF AI & Data foundation under one
+// or more contributor license agreements. See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership. The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License. You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package copysegment
+
+import (
+	"context"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/bytedance/mockey"
+	"github.com/stretchr/testify/require"
+
+	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
+	"github.com/milvus-io/milvus/internal/datacoord/index"
+	"github.com/milvus-io/milvus/internal/datacoord/meta"
+	"github.com/milvus-io/milvus/internal/datacoord/session"
+	task2 "github.com/milvus-io/milvus/internal/datacoord/task"
+	"github.com/milvus-io/milvus/internal/metacache"
+	"github.com/milvus-io/milvus/internal/metastore"
+	kvdatacoord "github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
+	"github.com/milvus-io/milvus/internal/metastore/model"
+	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/timerecord"
+	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
+)
+
+type stubCopyCluster struct {
+	session.Cluster
+	createCalls int
+	queryFn     func(nodeID int64, in *datapb.QueryCopySegmentRequest) (*datapb.QueryCopySegmentResponse, error)
+	dropFn      func(nodeID int64, taskID int64) error
+	dropCalls   atomic.Int32
+}
+
+func (s *stubCopyCluster) CreateCopySegment(_ int64, _ *datapb.CopySegmentRequest, _ int64, _ bool, _ taskcommon.Resource) error {
+	s.createCalls++
+	return nil
+}
+
+func (s *stubCopyCluster) QueryCopySegment(nodeID int64, in *datapb.QueryCopySegmentRequest) (*datapb.QueryCopySegmentResponse, error) {
+	if s.queryFn != nil {
+		return s.queryFn(nodeID, in)
+	}
+	return nil, merr.WrapErrNodeNotFound(nodeID)
+}
+
+func (s *stubCopyCluster) DropCopySegment(nodeID int64, taskID int64) error {
+	s.dropCalls.Add(1)
+	if s.dropFn != nil {
+		return s.dropFn(nodeID, taskID)
+	}
+	return nil
+}
+
+type stubSnapshotUnpinner struct {
+	SnapshotSource
+	unpinned []int64
+}
+
+func (u *stubSnapshotUnpinner) UnpinSnapshot(_ context.Context, pinID int64) (int64, string, int, error) {
+	u.unpinned = append(u.unpinned, pinID)
+	return 0, "", 0, nil
+}
+
+func (u *stubSnapshotUnpinner) IsPinActive(int64) bool { return false }
+
+func newLegacyUpgradeTestEnv(t *testing.T) (context.Context, *meta.Meta, CopySegmentMeta, *stubSnapshotUnpinner) {
+	t.Helper()
+	ctx := t.Context()
+	catalog := kvdatacoord.NewCatalog(meta.NewMetaMemoryKV(), "")
+	dm := &index.IndexTestMetas{}
+	m, err := meta.NewMeta(ctx, catalog, nil, metacache.NewMetaStore(catalog), nil, index.LoadIndexTestMetas(catalog, dm))
+	require.NoError(t, err)
+	t.Cleanup(m.CloseManifestCommitExecutor)
+	unpinner := &stubSnapshotUnpinner{}
+	copyMeta, err := NewCopySegmentMeta(ctx, catalog, m, dm.IndexMeta, unpinner, nil)
+	require.NoError(t, err)
+	return ctx, m, copyMeta, unpinner
+}
+
+func TestLegacyUpgradeCheckerFailsPendingExecutingTimeoutAndFinish(t *testing.T) {
+	ctx, m, copyMeta, unpinner := newLegacyUpgradeTestEnv(t)
+	checker := NewCopySegmentChecker(ctx, m, nil, nil, copyMeta).(*Checker)
+
+	for _, tc := range []struct {
+		name  string
+		jobID int64
+		pinID int64
+		state datapb.CopySegmentJobState
+		run   func(CopySegmentJob)
+	}{
+		{
+			name:  "pending",
+			jobID: 101,
+			pinID: 11,
+			state: datapb.CopySegmentJobState_CopySegmentJobPending,
+			run:   checker.checkPendingJob,
+		},
+		{
+			name:  "executing",
+			jobID: 102,
+			pinID: 12,
+			state: datapb.CopySegmentJobState_CopySegmentJobExecuting,
+			run:   checker.checkCopyingJob,
+		},
+		{
+			name:  "finish_direct",
+			jobID: 104,
+			pinID: 14,
+			state: datapb.CopySegmentJobState_CopySegmentJobExecuting,
+			run:   func(j CopySegmentJob) { checker.finishJob(j, 100) },
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			job := &Job{
+				CopySegmentJob: &datapb.CopySegmentJob{
+					JobId:             tc.jobID,
+					CollectionId:      200,
+					PinId:             tc.pinID,
+					State:             tc.state,
+					CreatesCollection: false,
+					TimeoutTs:         tsoutil.ComposeTSByTime(time.Now().Add(-time.Minute)),
+				},
+				Tr: timerecord.NewTimeRecorder(tc.name),
+			}
+			require.NoError(t, copyMeta.AddJob(ctx, job))
+			tc.run(job)
+			got := copyMeta.GetJob(ctx, tc.jobID)
+			require.Equal(t, datapb.CopySegmentJobState_CopySegmentJobFailed, got.GetState())
+			require.Equal(t, legacyUpgradeCopyJobFailReason, got.GetReason())
+		})
+	}
+	require.Equal(t, []int64{11, 12, 14}, unpinner.unpinned)
+
+	// Catalog write failure in failLegacyUpgradeJob logs rated warn and leaves job retryable.
+	retryJob := &Job{
+		CopySegmentJob: &datapb.CopySegmentJob{
+			JobId:             105,
+			CollectionId:      200,
+			State:             datapb.CopySegmentJobState_CopySegmentJobPending,
+			CreatesCollection: false,
+		},
+		Tr: timerecord.NewTimeRecorder("retry"),
+	}
+	require.NoError(t, copyMeta.AddJob(ctx, retryJob))
+	var origUpdate func(*kvdatacoord.Catalog, context.Context, ...metastore.UpdateAction) error
+	catFail := mockey.Mock((*kvdatacoord.Catalog).Update).Origin(&origUpdate).To(
+		func(*kvdatacoord.Catalog, context.Context, ...metastore.UpdateAction) error {
+			return merr.ErrServiceUnavailable
+		},
+	).Build()
+	checker.checkPendingJob(retryJob)
+	catFail.UnPatch()
+	require.Equal(t, datapb.CopySegmentJobState_CopySegmentJobPending, copyMeta.GetJob(ctx, 105).GetState())
+	checker.checkPendingJob(retryJob)
+	require.Equal(t, datapb.CopySegmentJobState_CopySegmentJobFailed, copyMeta.GetJob(ctx, 105).GetState())
+}
+
+func TestLegacyUpgradeTaskRejectsDispatchLateSyncAndWorkerLoss(t *testing.T) {
+	ctx, m, copyMeta, _ := newLegacyUpgradeTestEnv(t)
+	require.NoError(t, m.AddSegment(ctx, meta.NewSegmentInfo(&datapb.SegmentInfo{
+		ID: 201, CollectionID: 200, PartitionID: 10, InsertChannel: "ch-1",
+		State: commonpb.SegmentState_Importing, IsImporting: true,
+	})))
+
+	legacyJob := &Job{
+		CopySegmentJob: &datapb.CopySegmentJob{
+			JobId:             200,
+			CollectionId:      200,
+			State:             datapb.CopySegmentJobState_CopySegmentJobExecuting,
+			CreatesCollection: false,
+			IdMappings:        []*datapb.CopySegmentIDMapping{{SourceSegmentId: 1, TargetSegmentId: 201, PartitionId: 10}},
+		},
+		Tr: timerecord.NewTimeRecorder("legacy"),
+	}
+	require.NoError(t, copyMeta.AddJob(ctx, legacyJob))
+
+	// 1. CreateTaskOnWorker refuses to dispatch legacy tasks.
+	pendingTask := &Task{Ctx: ctx, CopyMeta: copyMeta, Meta: m, Tr: timerecord.NewTimeRecorder("p"), Times: taskcommon.NewTimes()}
+	pendingTask.Task.Store(&datapb.CopySegmentTask{
+		TaskId:       2001,
+		JobId:        200,
+		CollectionId: 200,
+		State:        datapb.CopySegmentTaskState_CopySegmentTaskPending,
+		IdMappings:   legacyJob.GetIdMappings(),
+	})
+	require.NoError(t, copyMeta.AddTask(ctx, pendingTask))
+	cluster := &stubCopyCluster{}
+	pendingTask.CreateTaskOnWorker(1, cluster, taskcommon.Resource{})
+	require.Zero(t, cluster.createCalls)
+	require.Equal(t, datapb.CopySegmentTaskState_CopySegmentTaskFailed, copyMeta.GetTask(ctx, 2001).GetState())
+	require.Equal(t, legacyUpgradeCopyJobFailReason, copyMeta.GetTask(ctx, 2001).GetReason())
+
+	// 2. SyncCopySegmentTask rejects late Completed results on legacy jobs.
+	inProgress := &Task{Ctx: ctx, CopyMeta: copyMeta, Meta: m, Tr: timerecord.NewTimeRecorder("ip"), Times: taskcommon.NewTimes()}
+	inProgress.Task.Store(&datapb.CopySegmentTask{
+		TaskId:       2002,
+		JobId:        200,
+		CollectionId: 200,
+		NodeId:       7,
+		State:        datapb.CopySegmentTaskState_CopySegmentTaskInProgress,
+		IdMappings:   legacyJob.GetIdMappings(),
+	})
+	require.NoError(t, copyMeta.AddTask(ctx, inProgress))
+	err := SyncCopySegmentTask(ctx, inProgress, &datapb.QueryCopySegmentResponse{
+		State:          datapb.CopySegmentTaskState_CopySegmentTaskCompleted,
+		SegmentResults: []*datapb.CopySegmentResult{{SegmentId: 201, ImportedRows: 10}},
+	}, copyMeta, m, nil)
+	require.ErrorIs(t, err, merr.ErrServiceInternal)
+	require.ErrorContains(t, err, legacyUpgradeCopyJobFailReason)
+	require.Equal(t, datapb.CopySegmentTaskState_CopySegmentTaskFailed, copyMeta.GetTask(ctx, 2002).GetState())
+	require.Equal(t, commonpb.SegmentState_Importing, m.GetSegment(ctx, 201).GetState())
+
+	// 3. Confirmed worker loss on a legacy InProgress task fails without resurrecting to Pending,
+	//    and leaves CleanupRequired=false when the 3.0.8 task has no CleanupPrefixes.
+	lostTask := &Task{Ctx: ctx, CopyMeta: copyMeta, Meta: m, Tr: timerecord.NewTimeRecorder("lost"), Times: taskcommon.NewTimes()}
+	lostTask.Task.Store(&datapb.CopySegmentTask{
+		TaskId:       2003,
+		JobId:        200,
+		CollectionId: 200,
+		NodeId:       9,
+		State:        datapb.CopySegmentTaskState_CopySegmentTaskInProgress,
+		IdMappings:   legacyJob.GetIdMappings(),
+	})
+	require.NoError(t, copyMeta.AddTask(ctx, lostTask))
+	lostTask.QueryTaskOnWorker(&stubCopyCluster{})
+	gotLost := copyMeta.GetTask(ctx, 2003)
+	require.Equal(t, datapb.CopySegmentTaskState_CopySegmentTaskFailed, gotLost.GetState())
+	require.Equal(t, legacyUpgradeCopyJobFailReason, gotLost.GetReason())
+	require.Equal(t, int64(meta.NullNodeID), gotLost.GetNodeId())
+	require.False(t, gotLost.GetCleanupRequired())
+}
+
+func TestLegacyUpgradeInspectorDropsSegmentsReleasesWorkersAndUnblocksGC(t *testing.T) {
+	ctx, m, copyMeta, _ := newLegacyUpgradeTestEnv(t)
+	require.NoError(t, m.AddSegment(ctx, meta.NewSegmentInfo(&datapb.SegmentInfo{
+		ID: 301, CollectionID: 200, PartitionID: 10, InsertChannel: "ch-1",
+		State: commonpb.SegmentState_Flushed, IsImporting: true,
+	})))
+	require.NoError(t, m.AddSegment(ctx, meta.NewSegmentInfo(&datapb.SegmentInfo{
+		ID: 302, CollectionID: 200, PartitionID: 10, InsertChannel: "ch-1",
+		State: commonpb.SegmentState_Importing, IsImporting: true,
+	})))
+
+	legacyJob := &Job{
+		CopySegmentJob: &datapb.CopySegmentJob{
+			JobId:             300,
+			CollectionId:      200,
+			State:             datapb.CopySegmentJobState_CopySegmentJobFailed,
+			CreatesCollection: false,
+			CleanupTs:         tsoutil.ComposeTSByTime(time.Now().Add(-time.Hour)),
+		},
+		Tr: timerecord.NewTimeRecorder("legacy-gc"),
+	}
+	require.NoError(t, copyMeta.AddJob(ctx, legacyJob))
+
+	completedTask := &Task{Ctx: ctx, CopyMeta: copyMeta, Meta: m, Tr: timerecord.NewTimeRecorder("c"), Times: taskcommon.NewTimes()}
+	completedTask.Task.Store(&datapb.CopySegmentTask{
+		TaskId:       3001,
+		JobId:        300,
+		CollectionId: 200,
+		NodeId:       10,
+		State:        datapb.CopySegmentTaskState_CopySegmentTaskCompleted,
+		IdMappings:   []*datapb.CopySegmentIDMapping{{SourceSegmentId: 1, TargetSegmentId: 301, PartitionId: 10}},
+	})
+	failedTask := &Task{Ctx: ctx, CopyMeta: copyMeta, Meta: m, Tr: timerecord.NewTimeRecorder("f"), Times: taskcommon.NewTimes()}
+	failedTask.Task.Store(&datapb.CopySegmentTask{
+		TaskId:       3002,
+		JobId:        300,
+		CollectionId: 200,
+		NodeId:       11,
+		State:        datapb.CopySegmentTaskState_CopySegmentTaskFailed,
+		IdMappings:   []*datapb.CopySegmentIDMapping{{SourceSegmentId: 2, TargetSegmentId: 302, PartitionId: 10}},
+	})
+	pendingTask := &Task{Ctx: ctx, CopyMeta: copyMeta, Meta: m, Tr: timerecord.NewTimeRecorder("p"), Times: taskcommon.NewTimes()}
+	pendingTask.Task.Store(&datapb.CopySegmentTask{
+		TaskId:       3003,
+		JobId:        300,
+		CollectionId: 200,
+		NodeId:       meta.NullNodeID,
+		State:        datapb.CopySegmentTaskState_CopySegmentTaskPending,
+	})
+	require.NoError(t, copyMeta.AddTask(ctx, completedTask))
+	require.NoError(t, copyMeta.AddTask(ctx, failedTask))
+	require.NoError(t, copyMeta.AddTask(ctx, pendingTask))
+
+	sched := &recordingCopyScheduler{}
+	deadCluster := &stubCopyCluster{
+		dropFn: func(nodeID, _ int64) error { return merr.WrapErrNodeNotFound(nodeID) },
+	}
+	inspector := NewCopySegmentInspector(ctx, m, copyMeta, sched, deadCluster).(*Inspector)
+	inspector.inspect()
+	require.Empty(t, sched.enqueuedTaskIDs, "Inspector must not enqueue legacy Pending tasks")
+	require.Equal(t, commonpb.SegmentState_Dropped, m.GetSegment(ctx, 301).GetState())
+	require.False(t, m.GetSegment(ctx, 301).GetIsImporting())
+	require.Equal(t, commonpb.SegmentState_Dropped, m.GetSegment(ctx, 302).GetState())
+	require.False(t, m.GetSegment(ctx, 302).GetIsImporting())
+
+	inspector.runCleanupOnce(ctx)
+	require.ElementsMatch(t, []int64{3001, 3002}, sched.removedTaskIDs, "releaseTerminalWorker must use RemoveTask")
+	require.Empty(t, sched.abortedTaskIDs, "releaseTerminalWorker must not call AbortAndRemoveTask")
+	require.Equal(t, int32(2), deadCluster.dropCalls.Load(), "each assigned task must issue exactly one Drop RPC per round")
+	require.Equal(t, int64(meta.NullNodeID), copyMeta.GetTask(ctx, 3001).GetNodeId())
+	require.Equal(t, int64(meta.NullNodeID), copyMeta.GetTask(ctx, 3002).GetNodeId())
+
+	// After ordinary GC removes dropped segments, Checker.checkGC removes tasks and job.
+	require.NoError(t, m.DropSegment(ctx, 301))
+	require.NoError(t, m.DropSegment(ctx, 302))
+	checker := NewCopySegmentChecker(ctx, m, nil, nil, copyMeta).(*Checker)
+	checker.checkGC(copyMeta.GetJob(ctx, 300))
+	require.Nil(t, copyMeta.GetJob(ctx, 300))
+}
+
+func TestInspectorMasterTaskDropRetryAndNonPreemption(t *testing.T) {
+	ctx, m, copyMeta, _ := newLegacyUpgradeTestEnv(t)
+	job := &Job{
+		CopySegmentJob: &datapb.CopySegmentJob{
+			JobId:             400,
+			CollectionId:      200,
+			State:             datapb.CopySegmentJobState_CopySegmentJobFailed,
+			CreatesCollection: true,
+		},
+		Tr: timerecord.NewTimeRecorder("master-retry"),
+	}
+	require.NoError(t, copyMeta.AddJob(ctx, job))
+
+	failedTask := &Task{Ctx: ctx, CopyMeta: copyMeta, Meta: m, Tr: timerecord.NewTimeRecorder("m"), Times: taskcommon.NewTimes()}
+	failedTask.Task.Store(&datapb.CopySegmentTask{
+		TaskId:       4001,
+		JobId:        400,
+		CollectionId: 200,
+		State:        datapb.CopySegmentTaskState_CopySegmentTaskFailed,
+		NodeId:       10,
+	})
+	require.NoError(t, copyMeta.AddTask(ctx, failedTask))
+
+	var dropErr error = merr.ErrServiceUnavailable
+	cluster := &stubCopyCluster{dropFn: func(int64, int64) error { return dropErr }}
+	inspector := NewCopySegmentInspector(ctx, m, copyMeta, nil, cluster).(*Inspector)
+
+	// Before any scheduler DropTaskOnWorker attempt fails, Inspector leaves ordinary tasks alone.
+	inspector.runCleanupOnce(ctx)
+	require.Equal(t, int32(0), cluster.dropCalls.Load())
+	require.Equal(t, int64(10), copyMeta.GetTask(ctx, 4001).GetNodeId())
+
+	// Failed scheduler drop arms dropRetryPending.
+	failedTask.DropTaskOnWorker(cluster)
+	require.Equal(t, int32(1), cluster.dropCalls.Load())
+	require.True(t, failedTask.dropRetryPending.Load())
+
+	// Retry hits catalog clear-NodeID failure; dropRetryPending stays armed.
+	dropErr = nil
+	var origUpdate func(*kvdatacoord.Catalog, context.Context, ...metastore.UpdateAction) error
+	catFail := mockey.Mock((*kvdatacoord.Catalog).Update).Origin(&origUpdate).To(
+		func(*kvdatacoord.Catalog, context.Context, ...metastore.UpdateAction) error {
+			return merr.ErrServiceUnavailable
+		},
+	).Build()
+	inspector.runCleanupOnce(ctx)
+	catFail.UnPatch()
+	require.Equal(t, int32(2), cluster.dropCalls.Load())
+	require.Equal(t, int64(10), copyMeta.GetTask(ctx, 4001).GetNodeId())
+	require.True(t, failedTask.dropRetryPending.Load())
+
+	// Next Inspector pass clears NodeId and disarms dropRetryPending.
+	inspector.runCleanupOnce(ctx)
+	require.Equal(t, int32(3), cluster.dropCalls.Load())
+	require.Equal(t, int64(meta.NullNodeID), copyMeta.GetTask(ctx, 4001).GetNodeId())
+	require.False(t, failedTask.dropRetryPending.Load())
+}
+
+func TestLegacyUpgradeUncoveredJobMappingsRetireAndBlockGC(t *testing.T) {
+	for _, partial := range []bool{false, true} {
+		name := "zero_tasks"
+		if partial {
+			name = "partial_tasks"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx, m, copyMeta, _ := newLegacyUpgradeTestEnv(t)
+			for _, segID := range []int64{501, 502} {
+				require.NoError(t, m.AddSegment(ctx, meta.NewSegmentInfo(&datapb.SegmentInfo{
+					ID: segID, CollectionID: 200, PartitionID: 10, InsertChannel: "ch-1",
+					State: commonpb.SegmentState_Importing, IsImporting: true,
+				})))
+			}
+			mappings := []*datapb.CopySegmentIDMapping{
+				{SourceSegmentId: 1, TargetSegmentId: 501, PartitionId: 10},
+				{SourceSegmentId: 2, TargetSegmentId: 502, PartitionId: 10},
+			}
+			job := &Job{
+				CopySegmentJob: &datapb.CopySegmentJob{
+					JobId:             500,
+					CollectionId:      200,
+					State:             datapb.CopySegmentJobState_CopySegmentJobPending,
+					CreatesCollection: false,
+					IdMappings:        mappings,
+					TotalSegments:     2,
+				},
+				Tr: timerecord.NewTimeRecorder(name),
+			}
+			require.NoError(t, copyMeta.AddJob(ctx, job))
+			if partial {
+				taskA := &Task{Ctx: ctx, CopyMeta: copyMeta, Meta: m, Tr: timerecord.NewTimeRecorder("a"), Times: taskcommon.NewTimes()}
+				taskA.Task.Store(&datapb.CopySegmentTask{
+					TaskId:       5001,
+					JobId:        500,
+					CollectionId: 200,
+					NodeId:       meta.NullNodeID,
+					State:        datapb.CopySegmentTaskState_CopySegmentTaskPending,
+					IdMappings:   mappings[:1],
+				})
+				require.NoError(t, copyMeta.AddTask(ctx, taskA))
+			}
+
+			checker := NewCopySegmentChecker(ctx, m, nil, nil, copyMeta).(*Checker)
+			checker.checkPendingJob(job)
+			checker.CheckFailedJob(copyMeta.GetJob(ctx, 500))
+			require.Equal(t, datapb.CopySegmentJobState_CopySegmentJobFailed, copyMeta.GetJob(ctx, 500).GetState())
+
+			// Expire CleanupTs: GC must keep the failed legacy job while uncovered target 502 remains in meta.
+			require.NoError(t, copyMeta.UpdateJob(ctx, 500, func(j CopySegmentJob) {
+				j.(*Job).CleanupTs = tsoutil.ComposeTSByTime(time.Now().Add(-time.Hour))
+			}))
+			checker.checkGC(copyMeta.GetJob(ctx, 500))
+			require.NotNil(t, copyMeta.GetJob(ctx, 500), "checkGC must retain failed legacy job while uncovered targets remain")
+
+			// First Inspector pass hits a transient segment-drop write error; targets stay Importing for retry.
+			inspector := NewCopySegmentInspector(ctx, m, copyMeta, &recordingCopyScheduler{}, nil).(*Inspector)
+			var origUpdate func(*kvdatacoord.Catalog, context.Context, ...metastore.UpdateAction) error
+			catFail := mockey.Mock((*kvdatacoord.Catalog).Update).Origin(&origUpdate).To(
+				func(*kvdatacoord.Catalog, context.Context, ...metastore.UpdateAction) error {
+					return merr.ErrServiceUnavailable
+				},
+			).Build()
+			inspector.inspect()
+			catFail.UnPatch()
+			require.Equal(t, commonpb.SegmentState_Importing, m.GetSegment(ctx, 502).GetState())
+			require.True(t, m.GetSegment(ctx, 502).GetIsImporting())
+
+			// Retry drops both covered and uncovered targets and clears IsImporting.
+			inspector.inspect()
+			for _, segID := range []int64{501, 502} {
+				seg := m.GetSegment(ctx, segID)
+				require.Equal(t, commonpb.SegmentState_Dropped, seg.GetState())
+				require.False(t, seg.GetIsImporting())
+			}
+
+			// Still blocked until ordinary GC removes 502, then checkGC removes the job.
+			require.NoError(t, m.DropSegment(ctx, 501))
+			checker.checkGC(copyMeta.GetJob(ctx, 500))
+			require.NotNil(t, copyMeta.GetJob(ctx, 500))
+
+			require.NoError(t, m.DropSegment(ctx, 502))
+			checker.checkGC(copyMeta.GetJob(ctx, 500))
+			require.Nil(t, copyMeta.GetJob(ctx, 500))
+		})
+	}
+}
+
+func TestLegacyUpgradeFailAbortsUncommittedGroupBeforeExposingFailed(t *testing.T) {
+	ctx, m, copyMeta, _ := newLegacyUpgradeTestEnv(t)
+	require.NoError(t, m.AddSegment(ctx, meta.NewSegmentInfo(&datapb.SegmentInfo{
+		ID: 601, CollectionID: 200, PartitionID: 10, InsertChannel: "ch-1",
+		State: commonpb.SegmentState_Flushed, IsImporting: true, NumOfRows: 10,
+	})))
+	_, staged, err := m.StageAdmittedChange(ctx, &model.SegmentChangeGroup{
+		GroupID: 6001, SourceJobID: 6001,
+		Source: model.SegmentChangeSourceCopySegment, CollectionID: 200, NewSegmentIDs: []int64{601},
+	}, true)
+	require.NoError(t, err)
+	require.True(t, staged)
+
+	mappings := []*datapb.CopySegmentIDMapping{{SourceSegmentId: 1, TargetSegmentId: 601, PartitionId: 10}}
+	job := &Job{
+		CopySegmentJob: &datapb.CopySegmentJob{
+			JobId:             600,
+			CollectionId:      200,
+			State:             datapb.CopySegmentJobState_CopySegmentJobExecuting,
+			CreatesCollection: false,
+			IdMappings:        mappings,
+		},
+		Tr: timerecord.NewTimeRecorder("legacy-group"),
+	}
+	require.NoError(t, copyMeta.AddJob(ctx, job))
+	task := &Task{Ctx: ctx, CopyMeta: copyMeta, Meta: m, Tr: timerecord.NewTimeRecorder("t"), Times: taskcommon.NewTimes()}
+	task.Task.Store(&datapb.CopySegmentTask{
+		TaskId:       6001,
+		JobId:        600,
+		CollectionId: 200,
+		NodeId:       meta.NullNodeID,
+		State:        datapb.CopySegmentTaskState_CopySegmentTaskInProgress,
+		IdMappings:   mappings,
+	})
+	require.NoError(t, copyMeta.AddTask(ctx, task))
+
+	checker := NewCopySegmentChecker(ctx, m, nil, nil, copyMeta).(*Checker)
+
+	// Transient abort failure keeps job Executing instead of exposing Failed prematurely.
+	var origAbort func(*meta.Meta, context.Context, *model.SegmentChangeGroup, string) error
+	abortFail := mockey.Mock((*meta.Meta).AbortProducerChange).Origin(&origAbort).To(
+		func(*meta.Meta, context.Context, *model.SegmentChangeGroup, string) error {
+			return merr.ErrServiceUnavailable
+		},
+	).Build()
+	checker.checkCopyingJob(job)
+	abortFail.UnPatch()
+	require.Equal(t, datapb.CopySegmentJobState_CopySegmentJobExecuting, copyMeta.GetJob(ctx, 600).GetState())
+
+	// Once abort succeeds, the group is Aborted BEFORE job 600 transitions to Failed.
+	checker.checkCopyingJob(job)
+	require.Equal(t, datapb.CopySegmentJobState_CopySegmentJobFailed, copyMeta.GetJob(ctx, 600).GetState())
+	g := m.ProducerChangeGroup(model.SegmentChangeSourceCopySegment, 6001, "")
+	require.True(t, g == nil || g.State == model.SegmentChangeStateAborted)
+	seg := m.GetSegment(ctx, 601)
+	require.True(t, seg == nil || seg.GetState() == commonpb.SegmentState_Dropped)
+
+	// Concurrent Commit racing with AbortProducerChange must not block job failure.
+	require.NoError(t, m.AddSegment(ctx, meta.NewSegmentInfo(&datapb.SegmentInfo{
+		ID: 602, CollectionID: 200, PartitionID: 10, InsertChannel: "ch-1",
+		State: commonpb.SegmentState_Flushed, IsImporting: true, NumOfRows: 10,
+	})))
+	_, staged2, err := m.StageAdmittedChange(ctx, &model.SegmentChangeGroup{
+		GroupID: 6002, SourceJobID: 6002,
+		Source: model.SegmentChangeSourceCopySegment, CollectionID: 200, NewSegmentIDs: []int64{602},
+	}, true)
+	require.NoError(t, err)
+	require.True(t, staged2)
+	mappings2 := []*datapb.CopySegmentIDMapping{{SourceSegmentId: 2, TargetSegmentId: 602, PartitionId: 10}}
+	job2 := &Job{
+		CopySegmentJob: &datapb.CopySegmentJob{
+			JobId:             601,
+			CollectionId:      200,
+			State:             datapb.CopySegmentJobState_CopySegmentJobExecuting,
+			CreatesCollection: false,
+			IdMappings:        mappings2,
+		},
+		Tr: timerecord.NewTimeRecorder("legacy-group-race"),
+	}
+	require.NoError(t, copyMeta.AddJob(ctx, job2))
+	task2 := &Task{Ctx: ctx, CopyMeta: copyMeta, Meta: m, Tr: timerecord.NewTimeRecorder("t2"), Times: taskcommon.NewTimes()}
+	task2.Task.Store(&datapb.CopySegmentTask{
+		TaskId:       6002,
+		JobId:        601,
+		CollectionId: 200,
+		NodeId:       meta.NullNodeID,
+		State:        datapb.CopySegmentTaskState_CopySegmentTaskInProgress,
+		IdMappings:   mappings2,
+	})
+	require.NoError(t, copyMeta.AddTask(ctx, task2))
+
+	abortRace := mockey.Mock((*meta.Meta).AbortProducerChange).Origin(&origAbort).To(
+		func(mt *meta.Meta, c context.Context, group *model.SegmentChangeGroup, reason string) error {
+			ready := group.Clone()
+			ready.State = model.SegmentChangeStateReady
+			require.NoError(t, mt.UpdateSegmentChangeGroup(c, ready))
+			committed := ready.Clone()
+			committed.State = model.SegmentChangeStateCommitted
+			committed.CommitTS = 500
+			require.NoError(t, mt.UpdateSegmentsInfoAndChangeGroups(c,
+				[]metastore.UpdateAction{metastore.SaveSegmentChangeGroup(committed)},
+				meta.SetSegmentIsInvisible(602, false),
+				meta.UpdateCommitTimestamp(602, 500),
+			))
+			return origAbort(mt, c, group, reason)
+		},
+	).Build()
+	checker.checkCopyingJob(job2)
+	abortRace.UnPatch()
+	require.Equal(t, datapb.CopySegmentJobState_CopySegmentJobFailed, copyMeta.GetJob(ctx, 601).GetState())
+
+	// Nil Meta guard in abortLegacyCopyGroups returns cleanly.
+	require.NoError(t, abortLegacyCopyGroups(ctx, nil, copyMeta, job2.GetJobId()))
+}
+
+func TestLegacyUpgradeAbortBoundsReclaimFailureAndReleasesLock(t *testing.T) {
+	t.Run("reclaim_timeout_releases_group_lock", func(t *testing.T) {
+		oldTimeout := legacyAbortGroupTimeout
+		legacyAbortGroupTimeout = 80 * time.Millisecond
+		t.Cleanup(func() { legacyAbortGroupTimeout = oldTimeout })
+
+		ctx, m, copyMeta, _ := newLegacyUpgradeTestEnv(t)
+		require.NoError(t, m.AddSegment(ctx, meta.NewSegmentInfo(&datapb.SegmentInfo{
+			ID: 701, CollectionID: 200, PartitionID: 10, InsertChannel: "ch-1",
+			State: commonpb.SegmentState_Flushed, IsImporting: true, NumOfRows: 10,
+		})))
+		_, staged, err := m.StageAdmittedChange(ctx, &model.SegmentChangeGroup{
+			GroupID: 7001, SourceJobID: 7001,
+			Source: model.SegmentChangeSourceCopySegment, CollectionID: 200, NewSegmentIDs: []int64{701},
+		}, true)
+		require.NoError(t, err)
+		require.True(t, staged)
+
+		mappings := []*datapb.CopySegmentIDMapping{{SourceSegmentId: 1, TargetSegmentId: 701, PartitionId: 10}}
+		job := &Job{
+			CopySegmentJob: &datapb.CopySegmentJob{
+				JobId: 700, CollectionId: 200,
+				State:             datapb.CopySegmentJobState_CopySegmentJobExecuting,
+				CreatesCollection: false,
+				IdMappings:        mappings,
+			},
+			Tr: timerecord.NewTimeRecorder("reclaim-timeout"),
+		}
+		require.NoError(t, copyMeta.AddJob(ctx, job))
+		task := &Task{Ctx: ctx, CopyMeta: copyMeta, Meta: m, Tr: timerecord.NewTimeRecorder("t7001"), Times: taskcommon.NewTimes()}
+		task.Task.Store(&datapb.CopySegmentTask{
+			TaskId: 7001, JobId: 700, CollectionId: 200, NodeId: meta.NullNodeID,
+			State: datapb.CopySegmentTaskState_CopySegmentTaskInProgress, IdMappings: mappings,
+		})
+		require.NoError(t, copyMeta.AddTask(ctx, task))
+
+		checker := NewCopySegmentChecker(ctx, m, nil, nil, copyMeta).(*Checker)
+		defer checker.Close()
+
+		// Allow the first catalog update (UpdateSegmentChangeGroup -> ABORTED),
+		// then fail all subsequent updates (ReclaimSegmentChangeGroup writeUntilDone).
+		var calls atomic.Int32
+		var origUpdate func(*kvdatacoord.Catalog, context.Context, ...metastore.UpdateAction) error
+		catPatch := mockey.Mock((*kvdatacoord.Catalog).Update).Origin(&origUpdate).To(
+			func(c *kvdatacoord.Catalog, callCtx context.Context, actions ...metastore.UpdateAction) error {
+				if calls.Add(1) == 1 {
+					return origUpdate(c, callCtx, actions...)
+				}
+				return merr.ErrServiceUnavailable
+			},
+		).Build()
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			checker.checkCopyingJob(job)
+		}()
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			catPatch.UnPatch()
+			t.Fatal("checkCopyingJob did not exit within bounded reclaim timeout")
+		}
+		catPatch.UnPatch()
+
+		// Verify groupMu was released and group is durably ABORTED.
+		g := m.ProducerChangeGroup(model.SegmentChangeSourceCopySegment, 7001, "")
+		require.NotNil(t, g)
+		require.Equal(t, model.SegmentChangeStateAborted, g.State)
+		require.Equal(t, datapb.CopySegmentJobState_CopySegmentJobExecuting, copyMeta.GetJob(ctx, 700).GetState())
+
+		// Next tick after catalog recovers finishes reclaim and marks job Failed.
+		checker.checkCopyingJob(job)
+		require.Equal(t, datapb.CopySegmentJobState_CopySegmentJobFailed, copyMeta.GetJob(ctx, 700).GetState())
+		seg := m.GetSegment(ctx, 701)
+		require.True(t, seg == nil || seg.GetState() == commonpb.SegmentState_Dropped)
+	})
+
+	t.Run("checker_close_cancels_in_flight_reclaim", func(t *testing.T) {
+		oldTimeout := legacyAbortGroupTimeout
+		legacyAbortGroupTimeout = 30 * time.Second
+		t.Cleanup(func() { legacyAbortGroupTimeout = oldTimeout })
+
+		ctx, m, copyMeta, _ := newLegacyUpgradeTestEnv(t)
+		require.NoError(t, m.AddSegment(ctx, meta.NewSegmentInfo(&datapb.SegmentInfo{
+			ID: 702, CollectionID: 200, PartitionID: 10, InsertChannel: "ch-1",
+			State: commonpb.SegmentState_Flushed, IsImporting: true, NumOfRows: 10,
+		})))
+		_, staged, err := m.StageAdmittedChange(ctx, &model.SegmentChangeGroup{
+			GroupID: 7002, SourceJobID: 7002,
+			Source: model.SegmentChangeSourceCopySegment, CollectionID: 200, NewSegmentIDs: []int64{702},
+		}, true)
+		require.NoError(t, err)
+		require.True(t, staged)
+
+		mappings := []*datapb.CopySegmentIDMapping{{SourceSegmentId: 2, TargetSegmentId: 702, PartitionId: 10}}
+		job := &Job{
+			CopySegmentJob: &datapb.CopySegmentJob{
+				JobId: 701, CollectionId: 200,
+				State:             datapb.CopySegmentJobState_CopySegmentJobExecuting,
+				CreatesCollection: false,
+				IdMappings:        mappings,
+			},
+			Tr: timerecord.NewTimeRecorder("close-reclaim"),
+		}
+		require.NoError(t, copyMeta.AddJob(ctx, job))
+		task := &Task{Ctx: ctx, CopyMeta: copyMeta, Meta: m, Tr: timerecord.NewTimeRecorder("t7002"), Times: taskcommon.NewTimes()}
+		task.Task.Store(&datapb.CopySegmentTask{
+			TaskId: 7002, JobId: 701, CollectionId: 200, NodeId: meta.NullNodeID,
+			State: datapb.CopySegmentTaskState_CopySegmentTaskInProgress, IdMappings: mappings,
+		})
+		require.NoError(t, copyMeta.AddTask(ctx, task))
+
+		checker := NewCopySegmentChecker(ctx, m, nil, nil, copyMeta).(*Checker)
+		reclaimEntered := make(chan struct{})
+		var calls atomic.Int32
+		var origUpdate func(*kvdatacoord.Catalog, context.Context, ...metastore.UpdateAction) error
+		catPatch := mockey.Mock((*kvdatacoord.Catalog).Update).Origin(&origUpdate).To(
+			func(c *kvdatacoord.Catalog, callCtx context.Context, actions ...metastore.UpdateAction) error {
+				n := calls.Add(1)
+				if n == 1 {
+					return origUpdate(c, callCtx, actions...)
+				}
+				if n == 2 {
+					close(reclaimEntered)
+				}
+				return merr.ErrServiceUnavailable
+			},
+		).Build()
+		defer catPatch.UnPatch()
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			checker.checkCopyingJob(job)
+		}()
+		select {
+		case <-reclaimEntered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("reclaim write was not entered")
+		}
+		checker.Close()
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("Checker.Close did not unblock in-flight reclaim")
+		}
+		// groupMu must be unlocked immediately after Close unblocks reclaim.
+		g := m.ProducerChangeGroup(model.SegmentChangeSourceCopySegment, 7002, "")
+		require.NotNil(t, g)
+		require.Equal(t, model.SegmentChangeStateAborted, g.State)
+	})
+
+	t.Run("check_failed_job_and_cleanup_rejected_copy_bound_reclaim", func(t *testing.T) {
+		oldTimeout := legacyAbortGroupTimeout
+		legacyAbortGroupTimeout = 80 * time.Millisecond
+		t.Cleanup(func() { legacyAbortGroupTimeout = oldTimeout })
+
+		ctx, m, copyMeta, _ := newLegacyUpgradeTestEnv(t)
+		require.NoError(t, m.AddSegment(ctx, meta.NewSegmentInfo(&datapb.SegmentInfo{
+			ID: 703, CollectionID: 200, PartitionID: 10, InsertChannel: "ch-1",
+			State: commonpb.SegmentState_Flushed, IsImporting: true, NumOfRows: 10,
+		})))
+		_, staged, err := m.StageAdmittedChange(ctx, &model.SegmentChangeGroup{
+			GroupID: 7003, SourceJobID: 7003,
+			Source: model.SegmentChangeSourceCopySegment, CollectionID: 200, NewSegmentIDs: []int64{703},
+		}, true)
+		require.NoError(t, err)
+		require.True(t, staged)
+
+		mappings := []*datapb.CopySegmentIDMapping{{SourceSegmentId: 3, TargetSegmentId: 703, PartitionId: 10}}
+		job := &Job{
+			CopySegmentJob: &datapb.CopySegmentJob{
+				JobId: 702, CollectionId: 200,
+				State:             datapb.CopySegmentJobState_CopySegmentJobFailed,
+				CreatesCollection: false,
+				IdMappings:        mappings,
+			},
+			Tr: timerecord.NewTimeRecorder("bounded-check-failed"),
+		}
+		require.NoError(t, copyMeta.AddJob(ctx, job))
+		task := &Task{Ctx: ctx, CopyMeta: copyMeta, Meta: m, Tr: timerecord.NewTimeRecorder("t7003"), Times: taskcommon.NewTimes()}
+		task.Task.Store(&datapb.CopySegmentTask{
+			TaskId: 7003, JobId: 702, CollectionId: 200, NodeId: meta.NullNodeID,
+			State: datapb.CopySegmentTaskState_CopySegmentTaskFailed, CleanupRequired: true, IdMappings: mappings,
+		})
+		require.NoError(t, copyMeta.AddTask(ctx, task))
+
+		checker := NewCopySegmentChecker(ctx, m, nil, nil, copyMeta).(*Checker)
+		defer checker.Close()
+
+		var calls atomic.Int32
+		var origUpdate func(*kvdatacoord.Catalog, context.Context, ...metastore.UpdateAction) error
+		catPatch := mockey.Mock((*kvdatacoord.Catalog).Update).Origin(&origUpdate).To(
+			func(c *kvdatacoord.Catalog, callCtx context.Context, actions ...metastore.UpdateAction) error {
+				if calls.Add(1) == 1 {
+					return origUpdate(c, callCtx, actions...)
+				}
+				return merr.ErrServiceUnavailable
+			},
+		).Build()
+		defer catPatch.UnPatch()
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			checker.CheckFailedJob(job)
+		}()
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("CheckFailedJob did not exit within bounded reclaim timeout")
+		}
+		g := m.ProducerChangeGroup(model.SegmentChangeSourceCopySegment, 7003, "")
+		require.NotNil(t, g)
+		require.Equal(t, model.SegmentChangeStateAborted, g.State)
+
+		cleanupDone := make(chan error, 1)
+		go func() {
+			cleanupDone <- CleanupRejectedCopy(ctx, task, m, copyMeta)
+		}()
+		select {
+		case cleanupErr := <-cleanupDone:
+			require.Error(t, cleanupErr)
+		case <-time.After(2 * time.Second):
+			t.Fatal("CleanupRejectedCopy did not exit within bounded reclaim timeout")
+		}
+		// groupMu must be unlocked after both bounded retries return.
+		require.NotNil(t, m.ProducerChangeGroup(model.SegmentChangeSourceCopySegment, 7003, ""))
+	})
+}
+
+type hookedCopyScheduler struct {
+	task2.GlobalScheduler
+	onRemove     func(taskID int64)
+	enqueueCalls atomic.Int32
+}
+
+func (h *hookedCopyScheduler) RemoveTask(taskID int64) {
+	if h.onRemove != nil {
+		h.onRemove(taskID)
+	}
+	h.GlobalScheduler.RemoveTask(taskID)
+}
+
+func (h *hookedCopyScheduler) Enqueue(t task2.Task) {
+	h.enqueueCalls.Add(1)
+	h.GlobalScheduler.Enqueue(t)
+}
+
+func TestInspectorReleaseTerminalWorkerPreservesInFlightCleanupRetry(t *testing.T) {
+	oldScheduleInterval := Params.DataCoordCfg.TaskScheduleInterval.SwapTempValue("20")
+	defer Params.DataCoordCfg.TaskScheduleInterval.SwapTempValue(oldScheduleInterval)
+
+	ctx, m, copyMeta, _ := newLegacyUpgradeTestEnv(t)
+	require.NoError(t, m.AddSegment(ctx, meta.NewSegmentInfo(&datapb.SegmentInfo{
+		ID: 801, CollectionID: 200, PartitionID: 10, InsertChannel: "ch-1",
+		State: commonpb.SegmentState_Importing, IsImporting: true,
+	})))
+	mappings := []*datapb.CopySegmentIDMapping{{SourceSegmentId: 1, TargetSegmentId: 801, PartitionId: 10}}
+	job := &Job{
+		CopySegmentJob: &datapb.CopySegmentJob{
+			JobId: 800, CollectionId: 200,
+			State:             datapb.CopySegmentJobState_CopySegmentJobFailed,
+			CreatesCollection: false,
+			IdMappings:        mappings,
+		},
+		Tr: timerecord.NewTimeRecorder("inflight-cleanup-retry"),
+	}
+	require.NoError(t, copyMeta.AddJob(ctx, job))
+
+	task := &Task{Ctx: ctx, CopyMeta: copyMeta, Meta: m, Tr: timerecord.NewTimeRecorder("t8001"), Times: taskcommon.NewTimes()}
+	task.Task.Store(&datapb.CopySegmentTask{
+		TaskId:          8001,
+		JobId:           800,
+		CollectionId:    200,
+		NodeId:          10,
+		State:           datapb.CopySegmentTaskState_CopySegmentTaskInProgress,
+		CleanupPrefixes: []string{"files/insert_log/200/10/801/"},
+		IdMappings:      mappings,
+	})
+	require.NoError(t, copyMeta.AddTask(ctx, task))
+
+	queryEntered := make(chan struct{})
+	releaseQuery := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() {
+		releaseOnce.Do(func() { close(releaseQuery) })
+	}
+	var queryCalls atomic.Int32
+	cluster := &stubCopyCluster{
+		queryFn: func(_ int64, in *datapb.QueryCopySegmentRequest) (*datapb.QueryCopySegmentResponse, error) {
+			if queryCalls.Add(1) == 1 {
+				close(queryEntered)
+				<-releaseQuery
+			}
+			return &datapb.QueryCopySegmentResponse{
+				TaskID: in.GetTaskID(),
+				State:  datapb.CopySegmentTaskState_CopySegmentTaskCompleted,
+			}, nil
+		},
+	}
+
+	removeEntered := make(chan struct{})
+	var removeEnteredOnce sync.Once
+	sched := &hookedCopyScheduler{
+		GlobalScheduler: task2.NewGlobalTaskScheduler(ctx, cluster),
+		onRemove: func(int64) {
+			removeEnteredOnce.Do(func() { close(removeEntered) })
+		},
+	}
+	sched.Enqueue(task)
+	sched.Start()
+	var stopOnce sync.Once
+	stopSched := func() {
+		// Always unblock any paused QueryCopySegment before joining Stop.
+		release()
+		stopOnce.Do(func() { sched.Stop() })
+	}
+	defer stopSched()
+
+	select {
+	case <-queryEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("scheduler did not start in-flight QueryTaskOnWorker")
+	}
+
+	// While QueryTaskOnWorker holds the scheduler read lock, Checker marks the task Failed.
+	checker := NewCopySegmentChecker(ctx, m, nil, nil, copyMeta).(*Checker)
+	defer checker.Close()
+	checker.CheckFailedJob(job)
+	require.Equal(t, datapb.CopySegmentTaskState_CopySegmentTaskFailed, copyMeta.GetTask(ctx, 8001).GetState())
+
+	// Inspector enters releaseTerminalWorker, observes Failed, and enters sched.RemoveTask
+	// where it blocks waiting for the in-flight QueryTaskOnWorker read lock.
+	inspector := NewCopySegmentInspector(ctx, m, copyMeta, sched, cluster).(*Inspector)
+	defer inspector.Close()
+	releaseDone := make(chan struct{})
+	go func() {
+		defer close(releaseDone)
+		inspector.releaseTerminalWorker(task)
+	}()
+	select {
+	case <-removeEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("releaseTerminalWorker did not enter RemoveTask")
+	}
+
+	// Fail the first CleanupRequired persistence so QueryTaskOnWorker leaves
+	// cleanupAdmissionPending=true (GetTaskState()==InProgress) for retry.
+	var failUpdate atomic.Bool
+	failUpdate.Store(true)
+	var origUpdate func(*kvdatacoord.Catalog, context.Context, ...metastore.UpdateAction) error
+	catPatch := mockey.Mock((*kvdatacoord.Catalog).Update).Origin(&origUpdate).To(
+		func(c *kvdatacoord.Catalog, callCtx context.Context, actions ...metastore.UpdateAction) error {
+			if failUpdate.Load() {
+				return merr.ErrServiceUnavailable
+			}
+			return origUpdate(c, callCtx, actions...)
+		},
+	).Build()
+	defer func() {
+		stopSched()
+		catPatch.UnPatch()
+	}()
+
+	enqueuesBefore := sched.enqueueCalls.Load()
+	release()
+	select {
+	case <-releaseDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("releaseTerminalWorker did not return after QueryTaskOnWorker finished")
+	}
+
+	// releaseTerminalWorker must have observed InProgress after RemoveTask,
+	// explicitly re-enqueued the task, and skipped DropTaskOnWorker.
+	require.Equal(t, enqueuesBefore+1, sched.enqueueCalls.Load(), "releaseTerminalWorker must re-enqueue the task after RemoveTask")
+	require.Equal(t, int32(0), cluster.dropCalls.Load(), "must not drop worker while CleanupRequired retry is pending")
+	require.Equal(t, int64(10), copyMeta.GetTask(ctx, 8001).GetNodeId())
+	require.Equal(t, taskcommon.InProgress, task.GetTaskState())
+
+	// Allow CleanupRequired persistence to succeed; the re-enqueued poll must persist
+	// CleanupRequired=true and then release the worker cleanly.
+	failUpdate.Store(false)
+	require.Eventually(t, func() bool {
+		cur := copyMeta.GetTask(ctx, 8001)
+		return cur != nil && cur.GetCleanupRequired() && cur.GetNodeId() == meta.NullNodeID && cluster.dropCalls.Load() >= 1
+	}, 3*time.Second, 20*time.Millisecond)
+	stopSched()
+}

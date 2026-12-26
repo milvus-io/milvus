@@ -22,7 +22,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 
@@ -34,6 +33,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/session"
 	"github.com/milvus-io/milvus/internal/datanode/importv2"
 	"github.com/milvus-io/milvus/internal/metastore"
+	kvdatacoord "github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	snapshotstorage "github.com/milvus-io/milvus/internal/snapshotio/storage"
 	"github.com/milvus-io/milvus/internal/storage"
@@ -126,6 +126,7 @@ func TestV0CopyRejectsStaleWorkerResultAfterPendingRecovery(t *testing.T) {
 	collector.RecycleUnusedIndexFilesV0(f.ctx)
 	f.assertPublished(fresh, 55, false)
 	checker := copysegment.NewCopySegmentChecker(f.ctx, f.mt, nil, f.alloc, f.copies)
+	checker.(*copysegment.Checker).CollectionRestorer = noopV0CollectionRestorer{}
 	checkerDone := make(chan struct{})
 	go func() {
 		defer close(checkerDone)
@@ -139,6 +140,38 @@ func TestV0CopyRejectsStaleWorkerResultAfterPendingRecovery(t *testing.T) {
 		return f.copies.GetJob(f.ctx, fresh.GetJobId()).GetState() == datapb.CopySegmentJobState_CopySegmentJobCompleted
 	}, 5*time.Second, 10*time.Millisecond)
 	require.Equal(t, datapb.CopySegmentJobState_CopySegmentJobCompleted, f.recover().GetJob(f.ctx, fresh.GetJobId()).GetState())
+}
+
+type noopV0CollectionRestorer struct{}
+
+func (noopV0CollectionRestorer) CompleteRestoreCollection(context.Context, int64) error { return nil }
+func (noopV0CollectionRestorer) IsCollectionDropped(context.Context, int64) (bool, error) {
+	return false, nil
+}
+
+type v0TestAllocator struct {
+	allocator.Allocator
+	next int64
+}
+
+func (a *v0TestAllocator) AllocID(context.Context) (int64, error) {
+	id := a.next
+	a.next++
+	return id, nil
+}
+
+type v0TestCluster struct {
+	session.Cluster
+	createFn func(nodeID int64, req *datapb.CopySegmentRequest, slot int64, retryable bool, resource taskcommon.Resource) error
+	queryFn  func(nodeID int64, req *datapb.QueryCopySegmentRequest) (*datapb.QueryCopySegmentResponse, error)
+}
+
+func (c *v0TestCluster) CreateCopySegment(nodeID int64, req *datapb.CopySegmentRequest, slot int64, retryable bool, resource taskcommon.Resource) error {
+	return c.createFn(nodeID, req, slot, retryable, resource)
+}
+
+func (c *v0TestCluster) QueryCopySegment(nodeID int64, req *datapb.QueryCopySegmentRequest) (*datapb.QueryCopySegmentResponse, error) {
+	return c.queryFn(nodeID, req)
 }
 
 type v0CopyPlanFixture struct {
@@ -167,11 +200,13 @@ func newV0CopyPlanFixture(t *testing.T, emptyLast bool) *v0CopyPlanFixture {
 		require.NoError(t, Params.Save(item.Key, value))
 		t.Cleanup(func() { require.NoError(t, Params.Save(item.Key, previous)) })
 	}
-	mt, dm, err := index.NewMemoryMetaWithIndex(t)
-	require.NoError(t, err)
-	cm := storage.NewLocalChunkManager(objectstorage.RootPath(root))
-	mt.ChunkManager = cm
 	ctx := t.Context()
+	catalog := kvdatacoord.NewCatalog(meta.NewMetaMemoryKV(), "")
+	cm := storage.NewLocalChunkManager(objectstorage.RootPath(root))
+	dm := &index.IndexTestMetas{}
+	mt, err := meta.NewMeta(ctx, catalog, cm, meta.NewMetaStoreWithCollections(catalog, 100), nil, index.LoadIndexTestMetas(catalog, dm))
+	require.NoError(t, err)
+	t.Cleanup(mt.CloseManifestCommitExecutor)
 	require.NoError(t, dm.IndexMeta.CreateIndex(ctx, &model.Index{CollectionID: 100, IndexID: 4, FieldID: 100, IndexName: "scalar"}))
 	data := &snapshotstorage.SnapshotData{SnapshotInfo: &datapb.SnapshotInfo{CollectionId: 2}}
 	for i := int64(0); i < 2; i++ {
@@ -193,13 +228,7 @@ func newV0CopyPlanFixture(t *testing.T, emptyLast bool) *v0CopyPlanFixture {
 			Binlogs:    []*datapb.FieldBinlog{{FieldID: 100, Binlogs: []*datapb.Binlog{{LogPath: insert, EntriesNum: 1}}}},
 		})
 	}
-	alloc := allocator.NewMockAllocator(t)
-	next := int64(51)
-	alloc.EXPECT().AllocID(mock.Anything).RunAndReturn(func(context.Context) (int64, error) {
-		id := next
-		next++
-		return id, nil
-	})
+	alloc := &v0TestAllocator{next: 51}
 	f := &v0CopyPlanFixture{
 		t: t, ctx: ctx, root: root, cm: cm, mt: mt, indexMeta: dm.IndexMeta,
 		source: v0CopySnapshotSource{data: data}, alloc: alloc, worker: importv2.NewTaskManager(),
@@ -228,7 +257,8 @@ func (f *v0CopyPlanFixture) createPending(jobID, taskID, firstSegment int64) *co
 	}
 	require.NoError(f.t, f.mt.Catalog.Update(f.ctx, metastore.SaveCopySegmentJob(&datapb.CopySegmentJob{
 		JobId: jobID, CollectionId: 100, SourceCollectionId: 2, TotalSegments: 2, IdMappings: mappings,
-		State: datapb.CopySegmentJobState_CopySegmentJobExecuting, StartTs: uint64(time.Now().UnixNano()),
+		CreatesCollection: true,
+		State:             datapb.CopySegmentJobState_CopySegmentJobExecuting, StartTs: uint64(time.Now().UnixNano()),
 	})))
 	require.NoError(f.t, f.mt.Catalog.Update(f.ctx, metastore.SaveCopySegmentTask(&datapb.CopySegmentTask{
 		TaskId: taskID, JobId: jobID, CollectionId: 100, NodeId: meta.NullNodeID, IdMappings: mappings,
@@ -254,13 +284,20 @@ func (f *v0CopyPlanFixture) acceptOnWorker(req *datapb.CopySegmentRequest) {
 
 func (f *v0CopyPlanFixture) dispatch(task *copysegment.Task) {
 	f.t.Helper()
-	cluster := session.NewMockCluster(f.t)
-	cluster.EXPECT().CreateCopySegment(int64(7), mock.Anything, int64(100), false, taskcommon.Resource{}).
-		RunAndReturn(func(_ int64, req *datapb.CopySegmentRequest, _ int64, _ bool, _ taskcommon.Resource) error {
+	called := 0
+	cluster := &v0TestCluster{
+		createFn: func(nodeID int64, req *datapb.CopySegmentRequest, slot int64, retryable bool, resource taskcommon.Resource) error {
+			called++
+			require.Equal(f.t, int64(7), nodeID)
+			require.Equal(f.t, int64(100), slot)
+			require.False(f.t, retryable)
+			require.Equal(f.t, taskcommon.Resource{}, resource)
 			f.acceptOnWorker(req)
 			return nil
-		}).Once()
+		},
+	}
 	task.CreateTaskOnWorker(7, cluster, taskcommon.Resource{})
+	require.Equal(f.t, 1, called)
 	require.Equal(f.t, datapb.CopySegmentTaskState_CopySegmentTaskInProgress, task.GetState())
 }
 
@@ -278,12 +315,19 @@ func (f *v0CopyPlanFixture) query(task *copysegment.Task, alter func([]*datapb.C
 	if alter != nil {
 		alter(results)
 	}
-	cluster := session.NewMockCluster(f.t)
-	cluster.EXPECT().QueryCopySegment(int64(7), &datapb.QueryCopySegmentRequest{TaskID: task.GetTaskId()}).
-		Return(&datapb.QueryCopySegmentResponse{
-			TaskID: task.GetTaskId(), State: datapb.CopySegmentTaskState_CopySegmentTaskCompleted, SegmentResults: results,
-		}, nil).Once()
+	called := 0
+	cluster := &v0TestCluster{
+		queryFn: func(nodeID int64, req *datapb.QueryCopySegmentRequest) (*datapb.QueryCopySegmentResponse, error) {
+			called++
+			require.Equal(f.t, int64(7), nodeID)
+			require.Equal(f.t, task.GetTaskId(), req.GetTaskID())
+			return &datapb.QueryCopySegmentResponse{
+				TaskID: task.GetTaskId(), State: datapb.CopySegmentTaskState_CopySegmentTaskCompleted, SegmentResults: results,
+			}, nil
+		},
+	}
 	task.QueryTaskOnWorker(cluster)
+	require.Equal(f.t, 1, called)
 }
 
 func (f *v0CopyPlanFixture) assertRejected(task *copysegment.Task, reason string) {
