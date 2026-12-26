@@ -5,7 +5,7 @@ use crate::error::{Result, TantivyBindingError};
 use serde_json as json;
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 pub struct ResourceInfo {
     storage_name: Option<String>,
@@ -202,6 +202,8 @@ pub struct FileResourcePathHelper {
     resources: Arc<ResourceInfo>,
     ids: HashSet<i64>,
     pub(crate) enforce_file_access: bool,
+    // All language branches of an index field share one failure record.
+    pub(crate) analysis_errors: OnceLock<crate::analyzer::AnalysisErrors>,
     #[cfg(test)]
     pub test_root: Option<PathBuf>,
 }
@@ -212,6 +214,7 @@ impl FileResourcePathHelper {
             resources,
             ids: HashSet::new(),
             enforce_file_access: true,
+            analysis_errors: OnceLock::new(),
             #[cfg(test)]
             test_root: None,
         }
@@ -236,6 +239,10 @@ impl FileResourcePathHelper {
         let mut helper = Self::new(resources);
         helper.enforce_file_access = check_file_access;
         Ok(helper)
+    }
+
+    pub(crate) fn analysis_errors(&self) -> crate::analyzer::AnalysisErrors {
+        self.analysis_errors.get_or_init(Default::default).clone()
     }
 
     pub fn get_resource_file_path(

@@ -40,6 +40,12 @@ tantivy-5 = { package = "tantivy", git = "https://github.com/zilliztech/tantivy"
 # Preserve persisted analyzer output independently of Tantivy upgrades.
 rust-stemmers = { git = "https://github.com/milvus-io/rust-stemmers.git", rev = "3b2545218f76e797baecbf91fa1cbd2c0db60726" }
 lindera = "0.42.4"
+# Pin tokenizer semantics for persisted indexes. Dictionaries and the Kiwi
+# runtime are installed by operators, never fetched when opening an analyzer.
+sudachi = { git = "https://github.com/WorksApplications/sudachi.rs.git", rev = "5de0410b6edfd428fc510cc9763440772e9619d5" } # v0.7.0
+unicode-normalization = "0.1"
+libloading = "0.8"
+sha2 = "0.10"
 fs2 = "0.4"
 # lindera-dictionary's default build_rs feature pulls in reqwest/rustls; it is
 # re-enabled through analyzer-remote-tls so FIPS builds can leave it out.

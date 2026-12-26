@@ -1,0 +1,530 @@
+//! In-process Kiwi 0.26.0. Only the operator chooses the library and model.
+//! The C interface is pinned to bab2min/Kiwi v0.26.0, include/kiwi/capi.h.
+use std::ffi::{c_char, c_int, c_void, CStr, CString};
+use std::fs::OpenOptions;
+use std::path::{Path, PathBuf};
+use std::ptr::{self, NonNull};
+use std::sync::{Arc, Mutex};
+
+use libloading::Library;
+use serde_json::{Map, Value};
+use sha2::{Digest, Sha256};
+use tantivy::tokenizer::Token;
+
+use super::morphology::{resource_dir, Morphology};
+use crate::error::{
+    Result,
+    TantivyBindingError::{InternalError, InvalidArgument},
+};
+
+const VERSION: &str = "0.26.0";
+const LIB_ENV: &str = "MILVUS_KIWI_LIBRARY";
+
+// Pinned contents of the v0.26.0 CoNGram base model. Validate before calling
+// the native model reader, which expects trusted, complete binary files.
+const MODEL_FILES: &[(&str, u64, &str)] = &[
+    (
+        "combiningRule.txt",
+        3732,
+        "1112352ac78802681e28b5598ad632ee499ea699f6b054132133b716bf029040",
+    ),
+    (
+        "cong.mdl",
+        92814558,
+        "0e70b8a3b89d57a4322d5242b474010ec6e5885f0e4358d3a4dfa94f90c68da2",
+    ),
+    (
+        "contraction.dict",
+        521,
+        "12e0e65c682d78e3aeb319b2fa1984a4c4ae9c0b2dadfd427a247ba6f2c99d14",
+    ),
+    (
+        "default.dict",
+        3090551,
+        "a9dddf06a6e45cdea7b76839ca3d7ecfe25682da6240bd17e586cc3cc85129b6",
+    ),
+    (
+        "dialect.dict",
+        644,
+        "bb6f0ab37dbfcc0fd33dc679121218d24725ae438f31bb362f9b24703e93cda2",
+    ),
+    (
+        "extract.mdl",
+        17370,
+        "a0c92ffc051e43ae497845cdb8d4c8b9e2f359893cb55c67279c76d1d531ee17",
+    ),
+    (
+        "multi.dict",
+        12064440,
+        "e9eff7712d163b214c750333a5d388ab77b50ec386ae55b360babcd24c0c3195",
+    ),
+    (
+        "nounchr.mdl",
+        9734234,
+        "4b687e36836dd60dcb7addcfcf369ac082b339bab76549574ac1ce2b7ccd6836",
+    ),
+    (
+        "sj.morph",
+        8682238,
+        "88c52a41fccdd2a14734f4d24cada7eea9ca9e2b940acfc37a28635c67bf7ae6",
+    ),
+    (
+        "typo.dict",
+        395,
+        "aa15e48fcd32886441fc1ff9719a3109d3192e91d4b67efbd64260610d68322d",
+    ),
+];
+
+fn verify_model(dir: &Path) -> Result<()> {
+    for &(name, size, expected) in MODEL_FILES {
+        let mut options = OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        let unavailable =
+            |_| InternalError(format!("cannot read Kiwi {VERSION} model file {name}"));
+        let mut file = options.open(dir.join(name)).map_err(unavailable)?;
+        let metadata = file.metadata().map_err(unavailable)?;
+        if !metadata.is_file() || metadata.len() != size {
+            return Err(InternalError(format!(
+                "invalid Kiwi {VERSION} model file {name}"
+            )));
+        }
+        let mut digest = Sha256::new();
+        std::io::copy(&mut file, &mut digest).map_err(unavailable)?;
+        if format!("{:x}", digest.finalize()) != expected {
+            return Err(InternalError(format!(
+                "Kiwi {VERSION} model checksum mismatch for {name}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+// kiwi_analyze_option_t is passed by value. Never invoke it until the
+// loaded library has reported the expected version.
+#[repr(C)]
+struct AnalyzeOptions {
+    match_options: c_int,
+    blocklist: *mut c_void,
+    open_ending: c_int,
+    allowed_dialects: c_int,
+    dialect_cost: f32,
+    typo_transformer: *mut c_void,
+    typo_threshold: f32,
+}
+
+impl Default for AnalyzeOptions {
+    fn default() -> Self {
+        // KIWI_MATCH_ALL includes the six web/emoji flags and Z_CODA.
+        const MATCH_ALL: c_int = 0x3f | (1 << 23);
+        const OOV_CHR_MODEL: c_int = 1 << 8;
+        Self {
+            match_options: MATCH_ALL | OOV_CHR_MODEL,
+            blocklist: ptr::null_mut(),
+            open_ending: 0,
+            allowed_dialects: 0,
+            dialect_cost: 3.0,
+            typo_transformer: ptr::null_mut(),
+            typo_threshold: 2.5,
+        }
+    }
+}
+
+type Handle = *mut c_void;
+type TextFn = unsafe extern "C" fn(Handle, c_int, c_int) -> *const c_char;
+type OffsetFn = unsafe extern "C" fn(Handle, c_int, c_int) -> c_int;
+
+struct Api {
+    init: unsafe extern "C" fn(*const c_char, c_int, c_int, c_int) -> Handle,
+    close: unsafe extern "C" fn(Handle) -> c_int,
+    analyze: unsafe extern "C" fn(Handle, *const u16, c_int, AnalyzeOptions, Handle) -> Handle,
+    count: unsafe extern "C" fn(Handle, c_int) -> c_int,
+    form: TextFn,
+    tag: TextFn,
+    position: OffsetFn,
+    length: OffsetFn,
+    free: unsafe extern "C" fn(Handle) -> c_int,
+    clear_error: unsafe extern "C" fn(),
+    _library: Library,
+}
+
+impl Api {
+    fn load(path: &Path) -> Result<Self> {
+        if !path.is_absolute() {
+            return Err(InternalError(format!("{LIB_ENV} must be an absolute path")));
+        }
+        // SAFETY: trusted local installation, independent of schema input.
+        // The exact C signatures above correspond to capi.h at VERSION.
+        // Copied function pointers cannot outlive _library.
+        unsafe {
+            let lib = Library::new(path).map_err(|_| {
+                InternalError(format!("cannot load Kiwi {VERSION} library from {LIB_ENV}"))
+            })?;
+            macro_rules! symbol {
+                ($name:literal) => {
+                    *lib.get(concat!($name, "\0").as_bytes())
+                        .map_err(|_| InternalError(concat!("missing Kiwi symbol ", $name).into()))?
+                };
+            }
+            let version: unsafe extern "C" fn() -> *const c_char = symbol!("kiwi_version");
+            let reported = version();
+            if reported.is_null() || CStr::from_ptr(reported).to_bytes() != VERSION.as_bytes() {
+                return Err(InternalError(format!(
+                    "Kiwi library version must be {VERSION}"
+                )));
+            }
+            Ok(Self {
+                init: symbol!("kiwi_init"),
+                close: symbol!("kiwi_close"),
+                analyze: symbol!("kiwi_analyze_w"),
+                count: symbol!("kiwi_res_word_num"),
+                form: symbol!("kiwi_res_form"),
+                tag: symbol!("kiwi_res_tag"),
+                position: symbol!("kiwi_res_position"),
+                length: symbol!("kiwi_res_length"),
+                free: symbol!("kiwi_res_close"),
+                clear_error: symbol!("kiwi_clear_error"),
+                _library: lib,
+            })
+        }
+    }
+
+    fn failure(&self, op: &str) -> crate::error::TantivyBindingError {
+        // Discard the native thread-local exception, which may contain input text.
+        unsafe { (self.clear_error)() };
+        InternalError(format!("Kiwi {op} failed"))
+    }
+}
+
+struct Model {
+    api: Api,
+    handle: NonNull<c_void>,
+}
+
+// SAFETY: only immutable, synchronous Kiwi::analyze is exposed. Kiwi 0.26.0
+// uses this same const method concurrently in Kiwi::_asyncAnalyze; scratch
+// buffers and errors are thread-local. Each call owns its own kiwi_res_h.
+// The handle is never reconfigured and is closed only after the last Arc.
+unsafe impl Send for Model {}
+unsafe impl Sync for Model {}
+
+impl Drop for Model {
+    fn drop(&mut self) {
+        // SAFETY: this is the unique owner and the library is still loaded.
+        unsafe { (self.api.close)(self.handle.as_ptr()) };
+    }
+}
+
+struct Analysis<'a> {
+    model: &'a Model,
+    handle: NonNull<c_void>,
+}
+
+impl Drop for Analysis<'_> {
+    fn drop(&mut self) {
+        // SAFETY: every successful analyze_w returns a unique owned result.
+        unsafe { (self.model.api.free)(self.handle.as_ptr()) };
+    }
+}
+
+impl Analysis<'_> {
+    // Borrow mutably so a subsequent call cannot invalidate this C string
+    // (kiwi_res_form grows a vector of strings owned by the result).
+    fn string(&mut self, get: TextFn, index: c_int) -> Result<&str> {
+        // SAFETY: the handle is live, get is a result accessor from the same
+        // library, and only the best analysis (index 0) is requested.
+        let value = unsafe { get(self.handle.as_ptr(), 0, index) };
+        if value.is_null() {
+            return Err(self.model.api.failure("token access"));
+        }
+        // SAFETY: Kiwi returns a NUL-terminated UTF-8 string owned by this result.
+        unsafe { CStr::from_ptr(value) }
+            .to_str()
+            .map_err(|_| InternalError("Kiwi returned invalid UTF-8".into()))
+    }
+}
+
+impl Model {
+    fn open(library: &Path, model: &Path) -> Result<Self> {
+        let api = Api::load(library)?;
+        verify_model(model)?;
+        let dir = CString::new(model.as_os_str().as_encoded_bytes())
+            .map_err(|_| InternalError("Kiwi model path contains NUL".into()))?;
+        const BUILD_DEFAULT: c_int = 15;
+        // SAFETY: dir is live through init. No async workers or dialects.
+        let raw = unsafe { (api.init)(dir.as_ptr(), 0, BUILD_DEFAULT, 0) };
+        let handle = NonNull::new(raw).ok_or_else(|| api.failure("model initialization"))?;
+        Ok(Self { api, handle })
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct KiwiTokenizer {
+    model: Arc<Model>,
+    filter_pos: bool,
+}
+
+impl KiwiTokenizer {
+    pub(crate) fn from_json(params: Option<&Map<String, Value>>) -> Result<Self> {
+        let filter_pos = parse_filter(params)?;
+        let library = std::env::var_os(LIB_ENV)
+            .map(PathBuf::from)
+            .ok_or_else(|| {
+                InternalError(format!(
+                    "{LIB_ENV} must point to the Kiwi {VERSION} library"
+                ))
+            })?;
+        let dir = resource_dir("kiwi", VERSION)?;
+        Self::new(&library, &dir, filter_pos)
+    }
+
+    fn new(library: &Path, dir: &Path, filter_pos: bool) -> Result<Self> {
+        // One operator-selected installation per process. Serialize cold
+        // initialization only; retries remain possible after a load failure.
+        static CACHE: Mutex<Option<(PathBuf, PathBuf, Arc<Model>)>> = Mutex::new(None);
+        let mut cache = CACHE
+            .lock()
+            .map_err(|_| InternalError("Kiwi cache unavailable".into()))?;
+        if let Some((lib, root, model)) = cache.as_ref() {
+            if lib == library && root == dir {
+                return Ok(Self {
+                    model: Arc::clone(model),
+                    filter_pos,
+                });
+            }
+        }
+        let model = Arc::new(Model::open(library, dir)?);
+        *cache = Some((library.to_owned(), dir.to_owned(), Arc::clone(&model)));
+        Ok(Self { model, filter_pos })
+    }
+
+    fn chunk(&self, text: &str, base: usize, pos: &mut usize, out: &mut Vec<Token>) -> Result<()> {
+        // UTF-16 offsets are relative to the input, not to the emitted forms.
+        // Contracted morphemes may overlap, and elided copulas can be zero-width.
+        let mut units = Vec::with_capacity(text.len() + 1);
+        let mut offsets = Vec::with_capacity(text.len() + 1);
+        for (byte, ch) in text.char_indices() {
+            offsets.push(base + byte);
+            if ch.len_utf16() == 2 {
+                offsets.push(usize::MAX); // no UTF-8 boundary inside a surrogate pair
+            }
+            // Kiwi's wide C API terminates at NUL. Preserve the suffix and
+            // the coordinate system by replacing it with one separator unit.
+            let ch = if ch == '\0' { ' ' } else { ch };
+            units.extend_from_slice(ch.encode_utf16(&mut [0; 2]));
+        }
+        offsets.push(base + text.len());
+        units.push(0);
+        let api = &self.model.api;
+        // SAFETY: units is NUL-terminated and lives through synchronous analysis.
+        let raw = unsafe {
+            (api.analyze)(
+                self.model.handle.as_ptr(),
+                units.as_ptr(),
+                1,
+                AnalyzeOptions::default(),
+                ptr::null_mut(),
+            )
+        };
+        let mut result = Analysis {
+            model: &self.model,
+            handle: NonNull::new(raw).ok_or_else(|| api.failure("analysis"))?,
+        };
+        // SAFETY: result owns raw and remains alive through the loop.
+        let count = unsafe { (api.count)(raw, 0) };
+        if count < 0 {
+            return Err(api.failure("token count"));
+        }
+        for i in 0..count {
+            if self.filter_pos {
+                let tag = result.string(api.tag, i)?;
+                match tag.as_bytes().first() {
+                    Some(b'S') if !matches!(tag, "SL" | "SH" | "SN") => continue,
+                    Some(b'J' | b'E') => {
+                        *pos += 1;
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+            let form = result.string(api.form, i)?;
+            if form.trim().is_empty() {
+                continue;
+            }
+            // SAFETY: both accessors read offsets only, without mutating form.
+            let (start, length) = unsafe { ((api.position)(raw, 0, i), (api.length)(raw, 0, i)) };
+            let Some(end) = start.checked_add(length) else {
+                return Err(api.failure("token offset"));
+            };
+            let byte = |p: c_int| {
+                offsets
+                    .get(p as usize)
+                    .copied()
+                    .filter(|b| *b != usize::MAX)
+                    .ok_or_else(|| api.failure("token offset"))
+            };
+            if length < 0 {
+                return Err(api.failure("token length"));
+            }
+            out.push(Token {
+                offset_from: byte(start)?,
+                offset_to: byte(end)?,
+                position: *pos,
+                position_length: 1,
+                text: form.to_owned(),
+            });
+            *pos += 1;
+        }
+        Ok(())
+    }
+}
+
+fn parse_filter(params: Option<&Map<String, Value>>) -> Result<bool> {
+    let Some(params) = params else {
+        return Ok(true);
+    };
+    if params
+        .keys()
+        .any(|k| !matches!(k.as_str(), "type" | "filter_pos"))
+    {
+        return Err(InvalidArgument(
+            "Kiwi accepts only type and filter_pos".into(),
+        ));
+    }
+    params.get("filter_pos").map_or(Ok(true), |v| {
+        v.as_bool()
+            .ok_or_else(|| InvalidArgument("Kiwi filter_pos must be a boolean".into()))
+    })
+}
+
+impl Morphology for KiwiTokenizer {
+    fn analyze(&self, text: &str) -> Result<Vec<Token>> {
+        let mut out = Vec::new();
+        let mut position = 0;
+        let mut base = 0;
+        while base < text.len() {
+            let rest = &text[base..];
+            // A single numeric term may span the whole chunk. Bound both
+            // Kiwi's u16 length and the (slightly smaller) postings limit.
+            let mut end = rest.len().min(tantivy::tokenizer::MAX_TOKEN_LEN);
+            while !rest.is_char_boundary(end) {
+                end -= 1;
+            }
+            if end < rest.len() {
+                if let Some(split) = rest[..end].rfind(char::is_whitespace) {
+                    if split >= end / 2 {
+                        end = split;
+                    }
+                }
+            }
+            self.chunk(&rest[..end], base, &mut position, &mut out)?;
+            base += end;
+        }
+        Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn kiwi_parameters_are_closed() {
+        assert!(parse_filter(None).unwrap());
+        assert!(parse_filter(json!({"type":"kiwi"}).as_object()).unwrap());
+        assert!(!parse_filter(json!({"filter_pos": false}).as_object()).unwrap());
+        for parameters in [
+            json!({"type":"kiwi","filter_pos":"true"}),
+            json!({"type":"kiwi","model_path":"forbidden"}),
+            json!({"type":"kiwi","library":"forbidden"}),
+            json!({"type":"kiwi","filter_pos":null}),
+        ] {
+            assert!(matches!(
+                KiwiTokenizer::from_json(parameters.as_object()),
+                Err(InvalidArgument(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn kiwi_deployment_errors_are_internal() {
+        for path in ["relative", "/missing-kiwi-installation-test/kiwi.so"] {
+            assert!(
+                matches!(Api::load(Path::new(path)), Err(InternalError(ref msg)) if !msg.contains(path))
+            );
+        }
+        assert!(
+            matches!(verify_model(Path::new("/missing-kiwi-installation-test")), Err(InternalError(ref msg)) if !msg.contains("/missing-kiwi-installation-test"))
+        );
+    }
+
+    #[test]
+    #[ignore = "requires MILVUS_KIWI_LIBRARY and MILVUS_KIWI_TEST_MODEL at version 0.26.0"]
+    fn kiwi_native() {
+        let lib = PathBuf::from(std::env::var_os(LIB_ENV).unwrap());
+        let dir = PathBuf::from(std::env::var_os("MILVUS_KIWI_TEST_MODEL").unwrap());
+        let filtered = KiwiTokenizer::new(&lib, &dir, true).unwrap();
+        let all = KiwiTokenizer::new(&lib, &dir, false).unwrap();
+        assert!(Arc::ptr_eq(&filtered.model, &all.model));
+        assert!(all.analyze("").unwrap().is_empty());
+        assert!(all.analyze(" \n\t").unwrap().is_empty());
+        let text = "😀 서울에서, 사과를 먹었다.";
+        let tokens = filtered.analyze(text).unwrap();
+        let actual = tokens
+            .iter()
+            .map(|t| {
+                assert_eq!(t.position_length, 1);
+                assert_eq!(t.text, &text[t.offset_from..t.offset_to]);
+                (t.text.as_str(), t.position)
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(actual, [("😀", 0), ("서울", 1), ("사과", 3), ("먹", 5)]);
+        let tokens = all.analyze(text).unwrap();
+        assert_eq!(tokens[3].text, ",");
+        assert_eq!(tokens[4].position, 4);
+        assert_eq!(tokens.last().unwrap().offset_to, text.len());
+        assert_eq!(tokens.last().unwrap().text, ".");
+        let elided = filtered.analyze("가수다").unwrap();
+        assert_eq!(elided[1].text, "이");
+        assert_eq!((elided[1].offset_from, elided[1].offset_to), (6, 6));
+        let long = format!("{}😀서울\0부산", "x".repeat(65534));
+        let tokens = filtered.analyze(&long).unwrap();
+        assert!(tokens
+            .iter()
+            .all(|t| long.get(t.offset_from..t.offset_to).is_some()));
+        let last = tokens.last().unwrap();
+        assert_eq!(last.text, "부산");
+        assert_eq!(last.offset_to, long.len());
+        let digits = "7".repeat(u16::MAX as usize);
+        let tokens = filtered.analyze(&digits).unwrap();
+        assert!(tokens
+            .iter()
+            .all(|t| t.text.len() <= tantivy::tokenizer::MAX_TOKEN_LEN));
+        assert_eq!(
+            tokens.iter().map(|t| t.text.as_str()).collect::<String>(),
+            digits
+        );
+        let threads = (0..4)
+            .map(|_| {
+                let clone = filtered.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..32 {
+                        let toks = clone.analyze("비급여 123 ABC").unwrap();
+                        assert_eq!(
+                            toks.iter().map(|t| t.text.as_str()).collect::<Vec<_>>(),
+                            ["비", "급여", "123", "ABC"]
+                        );
+                    }
+                })
+            })
+            .collect::<Vec<_>>();
+        for worker in threads {
+            worker.join().unwrap();
+        }
+    }
+}

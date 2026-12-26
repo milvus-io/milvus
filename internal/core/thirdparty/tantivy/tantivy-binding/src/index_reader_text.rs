@@ -17,12 +17,12 @@ impl IndexReaderWrapper {
     // Tokenize `q` with the field's analyzer (falling back to the standard one)
     // and return each token's position and term. A cloned tokenizer keeps the
     // text-match queries thread-safe; this is the one place that tokenizes.
-    fn tokenize_terms(&self, q: &str) -> Vec<(usize, Term)> {
+    fn tokenize_terms(&self, q: &str) -> Result<Vec<(usize, Term)>> {
         let mut tokenizer = self
             .index
             .tokenizer_for_field(self.field)
             .unwrap_or_else(|_| standard_analyzer(vec![]));
-        let mut token_stream = tokenizer.token_stream(q);
+        let mut token_stream = crate::analyzer::try_token_stream(&mut tokenizer, q)?;
         let mut terms = Vec::new();
         while token_stream.advance() {
             let token = token_stream.token();
@@ -31,13 +31,17 @@ impl IndexReaderWrapper {
                 Term::from_field_text(self.field, &token.text),
             ));
         }
-        terms
+        Ok(terms)
     }
 
     // split the query string into multiple tokens using index's default tokenizer,
     // and then execute the disconjunction of term query.
     pub(crate) fn match_query(&self, q: &str, bitset: *mut c_void) -> Result<()> {
-        let terms: Vec<Term> = self.tokenize_terms(q).into_iter().map(|(_, t)| t).collect();
+        let terms: Vec<Term> = self
+            .tokenize_terms(q)?
+            .into_iter()
+            .map(|(_, t)| t)
+            .collect();
         let collector = DirectBitsetCollector {
             bitset_wrapper: BitsetWrapper::new(bitset, self.set_bitset),
             terms: terms.clone(),
@@ -58,7 +62,7 @@ impl IndexReaderWrapper {
         use tantivy::query::{Occur, TermQuery};
         use tantivy::schema::IndexRecordOption;
         let mut subqueries: Vec<(Occur, Box<dyn tantivy::query::Query>)> = Vec::new();
-        for (_, term) in self.tokenize_terms(q) {
+        for (_, term) in self.tokenize_terms(q)? {
             subqueries.push((
                 Occur::Should,
                 Box::new(TermQuery::new(term, IndexRecordOption::Basic)),
@@ -93,7 +97,7 @@ impl IndexReaderWrapper {
         use tantivy::query::FuzzyTermQuery;
         let distance = max_edit_distance as u8;
         let queries: Vec<Box<dyn tantivy::query::Query>> = self
-            .tokenize_terms(q)
+            .tokenize_terms(q)?
             .into_iter()
             .map(|(_, term)| {
                 Box::new(FuzzyTermQuery::new(term, distance, true))
@@ -108,7 +112,7 @@ impl IndexReaderWrapper {
     // split the query string into multiple tokens using index's default tokenizer,
     // and then execute the disconjunction of term query.
     pub(crate) fn phrase_match_query(&self, q: &str, slop: u32, bitset: *mut c_void) -> Result<()> {
-        let terms_with_offset = self.tokenize_terms(q);
+        let terms_with_offset = self.tokenize_terms(q)?;
         if terms_with_offset.len() <= 1 {
             // tantivy will panic when terms.len() <= 1, so we forward to text match instead.
             let terms: Vec<Term> = terms_with_offset.into_iter().map(|(_, t)| t).collect();
