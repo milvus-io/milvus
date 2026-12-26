@@ -317,6 +317,7 @@ struct OpenedDiskIndex {
 };
 
 struct DiskBuildCase {
+    std::string index_type = knowhere::IndexEnum::INDEX_DISKANN;
     std::string metric = "L2";
     int64_t dim = kDim;
     int64_t logical_rows = kRows;
@@ -351,18 +352,23 @@ BuildDisk(const std::string& raw_path,
     const bool vector_array = build.vector_array || !build.offsets_path.empty();
     const bool nullable =
         !build.validity_path.empty() || !build.legacy_validity.empty();
+    Config build_params{{METRIC_TYPE, build.metric}, {DIM_KEY, build.dim}};
+    if (build.index_type == knowhere::IndexEnum::INDEX_DISKANN) {
+        build_params[DISK_ANN_MAX_DEGREE] = "24";
+        build_params[DISK_ANN_SEARCH_LIST_SIZE] = "56";
+        build_params[DISK_ANN_PQ_CODE_BUDGET] = "0.001";
+        build_params[DISK_ANN_BUILD_DRAM_BUDGET] = "2";
+        build_params[DISK_ANN_BUILD_THREAD_NUM] = "2";
+    } else if (build.index_type == knowhere::IndexEnum::INDEX_HNSW) {
+        build_params[knowhere::indexparam::M] = 16;
+        build_params[knowhere::indexparam::EFCONSTRUCTION] = 64;
+    }
     auto adapted = AdaptIndexType({
-        .index_type = knowhere::IndexEnum::INDEX_DISKANN,
+        .index_type = build.index_type,
         .field_type = vector_array ? DataType::VECTOR_ARRAY : PhysicalType<T>(),
         .element_type = vector_array ? PhysicalType<T>() : DataType::NONE,
         .index_engine_version = build.version,
-        .params = {{METRIC_TYPE, build.metric},
-                   {DIM_KEY, build.dim},
-                   {DISK_ANN_MAX_DEGREE, "24"},
-                   {DISK_ANN_SEARCH_LIST_SIZE, "56"},
-                   {DISK_ANN_PQ_CODE_BUDGET, "0.001"},
-                   {DISK_ANN_BUILD_DRAM_BUDGET, "2"},
-                   {DISK_ANN_BUILD_THREAD_NUM, "2"}},
+        .params = std::move(build_params),
     });
     adapted.params["local_dir"] = staging_dir;
     auto builder =
@@ -1677,6 +1683,54 @@ RunElementNullableDiskSearch(bool mmap_id_map) {
 TEST(VectorDiskFamilyTest, ElementNullableElementLevelKeepsElementValidity) {
     RunElementNullableDiskSearch(false);
     RunElementNullableDiskSearch(true);
+}
+
+TEST(VectorDiskFamilyTest,
+     IsDiskIndexDistinguishesDiskAnnFromDiskLoadedMemoryIndex) {
+    auto diskann_files = storage::LocalDirectory::CreateOwned(
+        "/tmp", "vector_disk_is_disk_XXXXXX", "vector disk is_disk test");
+    const auto values = MakeRows<float>();
+    const auto diskann_raw = diskann_files->Path() + "/raw";
+    WriteRaw(diskann_raw, values, kRows, kDim);
+    OpenedDiskIndex<float> opened_diskann;
+    BuildDisk(diskann_raw, diskann_files->Path(), opened_diskann);
+    ASSERT_NE(opened_diskann.base, nullptr);
+    const auto* diskann_reader =
+        dynamic_cast<const IVectorReader*>(opened_diskann.base.get());
+    ASSERT_NE(diskann_reader, nullptr);
+    EXPECT_EQ(diskann_reader->KnowhereIndexType(),
+              knowhere::IndexEnum::INDEX_DISKANN);
+    EXPECT_TRUE(diskann_reader->IsDiskIndex());
+
+    const auto version = knowhere::Version::GetCurrentVersion().VersionNumber();
+    if (knowhere::UseDiskLoad(knowhere::IndexEnum::INDEX_HNSW, version)) {
+        auto hnsw_files = storage::LocalDirectory::CreateOwned(
+            "/tmp", "vector_hnsw_is_disk_XXXXXX", "vector hnsw is_disk test");
+        const auto hnsw_raw = hnsw_files->Path() + "/raw";
+        WriteRaw(hnsw_raw, values, kRows, kDim);
+        OpenedDiskIndex<float> opened_hnsw;
+        BuildDisk(hnsw_raw,
+                  hnsw_files->Path(),
+                  opened_hnsw,
+                  {.index_type = knowhere::IndexEnum::INDEX_HNSW});
+        ASSERT_NE(opened_hnsw.base, nullptr);
+        const auto* hnsw_reader =
+            dynamic_cast<const IVectorReader*>(opened_hnsw.base.get());
+        ASSERT_NE(hnsw_reader, nullptr);
+        EXPECT_EQ(hnsw_reader->KnowhereIndexType(),
+                  knowhere::IndexEnum::INDEX_HNSW);
+        EXPECT_FALSE(hnsw_reader->IsDiskIndex());
+
+        SearchResult result;
+        hnsw_reader->Search(GenDataset(1, kDim, values.data() + 42 * kDim),
+                            {.search_params_ = {{knowhere::indexparam::EF, 64}},
+                             .metric_type_ = "L2",
+                             .topk_ = 1},
+                            BitsetView{},
+                            result);
+        ASSERT_EQ(result.seg_offsets_.size(), 1);
+        EXPECT_EQ(result.seg_offsets_[0], 42);
+    }
 }
 
 }  // namespace
