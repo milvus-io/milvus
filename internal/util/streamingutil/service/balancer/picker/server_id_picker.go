@@ -80,7 +80,7 @@ func (p *serverIDPicker) Pick(pickInfo balancer.PickInfo) (balancer.PickResult, 
 	contextutil.SetPickedServerID(pickInfo.Ctx, conn.serverID)
 	md := metadata.Pairs(interceptor.ServerIDKey, strconv.FormatInt(conn.serverID, 10))
 	switch pickInfo.FullMethodName {
-	case viewpb.ViewQueryService_SearchOnView_FullMethodName, viewpb.ViewQueryService_QueryOnView_FullMethodName:
+	case viewpb.ViewQueryService_SearchOnView_FullMethodName, viewpb.ViewQueryService_ContextTopKOnView_FullMethodName, viewpb.ViewQueryService_QueryOnView_FullMethodName:
 		contextutil.SetQueryQueueTimeout(pickInfo.Ctx, md)
 	}
 	return balancer.PickResult{SubConn: conn.subConn, Metadata: md}, nil

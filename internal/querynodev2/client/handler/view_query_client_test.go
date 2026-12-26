@@ -11,10 +11,13 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus/internal/util/streamingutil/service/balancer/picker"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/service/contextutil"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
+	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -345,4 +348,35 @@ func (*fakeQueryOnViewClientStream) SendMsg(interface{}) error {
 
 func (*fakeQueryOnViewClientStream) RecvMsg(interface{}) error {
 	return io.EOF
+}
+
+type contextWorker struct {
+	viewpb.ViewQueryServiceClient
+	calls int
+}
+
+func (w *contextWorker) ContextTopKOnView(ctx context.Context, req *viewpb.QueryOnViewRequest, opts ...grpc.CallOption) (*viewpb.QueryOnViewResponse, error) {
+	w.calls++
+	if w.calls == 2 {
+		return nil, status.Error(codes.Unimplemented, "old worker")
+	}
+	return &viewpb.QueryOnViewResponse{}, nil
+}
+
+func TestContextTopKRechecksWorker(t *testing.T) {
+	service := &contextWorker{}
+	client := &clientImpl{lifetime: typeutil.NewLifetime()}
+	client.queryViewClient = &queryViewClient{owner: client, service: fakeLazyService[viewpb.ViewQueryServiceClient]{service: service}}
+
+	data, err := proto.Marshal(&planpb.PlanNode{Node: &planpb.PlanNode_ContextTopk{ContextTopk: &planpb.ContextTopK{}}})
+	require.NoError(t, err)
+	req := &viewpb.QueryOnViewRequest{LegacyReq: &internalpb.RetrieveRequest{SerializedExprPlan: data}}
+	for _, want := range []codes.Code{codes.OK, codes.Unimplemented, codes.OK} {
+		_, err = client.QueryViewClient().QueryOnView(t.Context(), int64(11), req)
+		require.Equal(t, want, status.Code(err))
+	}
+	req.LegacyReq.SerializedExprPlan = []byte{0x80}
+	_, err = client.QueryViewClient().QueryOnView(t.Context(), int64(11), req)
+	require.Error(t, err)
+	require.Equal(t, 3, service.calls)
 }

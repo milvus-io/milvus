@@ -22,6 +22,7 @@
 #include "common/Utils.h"
 #include "common/protobuf_utils.h"
 #include "exec/Task.h"
+#include "exec/ContextTopK.h"
 #include "fmt/core.h"
 #include "glog/logging.h"
 #include "google/protobuf/message.h"
@@ -320,6 +321,62 @@ ExecPlanNodeVisitor::visit(RetrievePlanNode& node) {
         result, op_context, node, retrieve_result, segment, query_context);
 }
 
+// Consume the visibility bitmap while this segment is pinned. Only the
+// current block and the retained window union need key columns.
+static std::vector<int64_t>
+SelectContextOffsets(const proto::plan::ContextTopK& spec,
+                     const BitsetTypeView& view,
+                     const segcore::SegmentInternalInterface* segment,
+                     OpContext* ctx) {
+    constexpr auto block_size = exec::ContextTopK::kBlockSize;
+    std::vector<exec::ContextTopK::Row> anchors;
+    for (const auto& a : spec.anchors()) {
+        exec::ContextTopK::Group group{};
+        std::copy(a.group().begin(), a.group().end(), group.begin());
+        anchors.push_back({group, a.sequence(), a.pk(), -1});
+    }
+    exec::ContextTopK selector(std::move(anchors), spec.before(), spec.after());
+
+    std::vector<int64_t> offsets;
+    offsets.reserve(block_size);
+    for (size_t base = 0; base < view.size(); base += block_size) {
+        AssertInfo(!ctx->cancellation_token.isCancellationRequested(),
+                   "Context selection cancelled");
+        offsets.clear();
+        for (size_t i = base;
+             i < std::min<size_t>(view.size(), base + block_size);
+             ++i) {
+            if (!view[i])
+                offsets.push_back(i);
+        }
+        if (offsets.empty())
+            continue;
+        auto read = [&](int64_t field) {
+            auto col = segment->bulk_subscript(
+                ctx, FieldId(field), offsets.data(), offsets.size());
+            AssertInfo(
+                col && col->scalars().long_data().data_size() == offsets.size(),
+                "Incomplete context key column");
+            return col;
+        };
+        std::vector<std::unique_ptr<DataArray>> groups;
+        for (auto id : spec.group_field_ids()) groups.push_back(read(id));
+        auto sequence = read(spec.sequence_field_id());
+        auto keys = read(spec.pk_field_id());
+        for (size_t i = 0; i < offsets.size(); ++i) {
+            exec::ContextTopK::Group group{};
+            for (size_t j = 0; j < groups.size(); ++j)
+                group[j] = groups[j]->scalars().long_data().data(i);
+            selector.Add(group,
+                         sequence->scalars().long_data().data(i),
+                         keys->scalars().long_data().data(i),
+                         offsets[i]);
+        }
+        selector.FinishBlock();
+    }
+    return selector.Offsets();
+}
+
 void
 ExecPlanNodeVisitor::setupRetrieveResult(
     const milvus::RowVectorPtr& result,
@@ -364,7 +421,17 @@ ExecPlanNodeVisitor::setupRetrieveResult(
     tmp_retrieve_result.total_data_cnt_ = first_column->size();
     if (first_column->IsBitmap()) {
         BitsetTypeView view(first_column->GetRawData(), first_column->size());
-        if (query_context->bitset_is_element_level()) {
+        if (node.context_topk_) {
+            AssertInfo(!query_context->bitset_is_element_level() &&
+                           !retrieve_candidate_budget_,
+                       "Context selection requires row-level visibility");
+            tmp_retrieve_result.result_offsets_ =
+                SelectContextOffsets(*node.context_topk_,
+                                     view,
+                                     segment,
+                                     query_context->get_op_context());
+            tmp_retrieve_result.has_more_result = false;
+        } else if (query_context->bitset_is_element_level()) {
             // Element-level query: bitset is element-level, need to convert to (doc_id, element_index)
             tmp_retrieve_result.element_level_ = true;
             tracer::AutoSpan _(

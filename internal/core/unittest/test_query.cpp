@@ -37,7 +37,10 @@
 #include "gtest/gtest.h"
 #include "knowhere/comp/index_param.h"
 #include "pb/common.pb.h"
+#include "pb/plan.pb.h"
 #include "pb/schema.pb.h"
+#include "pb/segcore.pb.h"
+#include "query/PlanProto.h"
 #include "query/Plan.h"
 #include "query/PlanImpl.h"
 #include "segcore/Collection.h"
@@ -928,4 +931,74 @@ TEST(Query, VectorArrayElementLevelInference) {
             EXPECT_EQ(e.get_error_code(), ErrorCode::DimNotMatch);
         }
     }
+}
+
+TEST(Query, ExecContextTopKOnSegment) {
+    auto schema = std::make_shared<Schema>();
+    auto g1_fid = schema->AddDebugField("tenant", DataType::INT64);
+    auto seq_fid = schema->AddDebugField("seq", DataType::INT64);
+    auto pk_fid = schema->AddDebugField("pk", DataType::INT64);
+    schema->set_primary_field_id(pk_fid);
+
+    auto segment = CreateGrowingSegment(schema, empty_index_meta);
+    constexpr int64_t N = 4200;
+    std::vector<int64_t> row_ids(N);
+    std::vector<Timestamp> timestamps(N);
+
+    auto insert_record = std::make_shared<proto::segcore::InsertRecord>();
+    insert_record->set_num_rows(N);
+    auto add_int64_col = [&](FieldId fid, auto gen) {
+        auto* f = insert_record->add_fields_data();
+        f->set_field_id(fid.get());
+        f->set_type(proto::schema::DataType::Int64);
+        auto* data = f->mutable_scalars()->mutable_long_data();
+        for (int64_t i = 0; i < N; ++i) {
+            data->add_data(gen(i));
+        }
+    };
+    // Put the first 4096 rows in tenant=2 so filtering tenant==1 exercises
+    // both an empty 4096-row block and a populated second block.
+    add_int64_col(g1_fid, [](int64_t i) { return i < 4096 ? 2 : 1; });
+    add_int64_col(seq_fid, [](int64_t i) { return i * 10; });
+    add_int64_col(pk_fid, [](int64_t i) { return i; });
+    for (int64_t i = 0; i < N; ++i) {
+        row_ids[i] = i;
+        timestamps[i] = i + 1;
+    }
+
+    auto offset = segment->PreInsert(N);
+    segment->Insert(
+        offset, N, row_ids.data(), timestamps.data(), insert_record);
+
+    proto::plan::PlanNode node;
+    auto* spec = node.mutable_context_topk();
+    spec->add_group_field_ids(g1_fid.get());
+    spec->set_sequence_field_id(seq_fid.get());
+    spec->set_pk_field_id(pk_fid.get());
+    spec->set_before(2);
+    spec->set_after(2);
+
+    auto* anchor = spec->add_anchors();
+    anchor->add_group(1);
+    anchor->set_sequence(4100 * 10);
+    anchor->set_pk(4100);
+
+    auto* pred = spec->mutable_predicates()->mutable_unary_range_expr();
+    pred->mutable_column_info()->set_field_id(g1_fid.get());
+    pred->mutable_column_info()->set_data_type(proto::schema::Int64);
+    pred->set_op(proto::plan::Equal);
+    pred->mutable_value()->set_int64_val(1);
+
+    node.add_output_field_ids(g1_fid.get());
+    node.add_output_field_ids(seq_fid.get());
+    node.add_output_field_ids(pk_fid.get());
+
+    auto plan = query::ProtoParser(schema).CreateRetrievePlan(node);
+    auto res = segment->Retrieve(
+        nullptr, plan.get(), MAX_TIMESTAMP, DEFAULT_MAX_OUTPUT_SIZE, false);
+    ASSERT_NE(res, nullptr);
+    EXPECT_FALSE(res->has_more_result());
+    std::vector<int64_t> got(res->offset().begin(), res->offset().end());
+    std::vector<int64_t> expected = {4098, 4099, 4101, 4102};
+    EXPECT_EQ(got, expected);
 }

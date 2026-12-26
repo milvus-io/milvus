@@ -16,6 +16,7 @@ import (
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 	worknodehandler "github.com/milvus-io/milvus/internal/views/worknode/handler"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
+	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
@@ -100,7 +101,19 @@ func (qvc *queryViewClient) SearchOnViewStream(ctx context.Context, pchannel typ
 }
 
 func (qvc *queryViewClient) QueryOnView(ctx context.Context, pchannel types.PChannelInfo, req *viewpb.QueryOnViewRequest) (*viewpb.QueryOnViewResponse, error) {
-	result, err := executeViewQueryRPC(ctx, qvc, pchannel, viewpb.ViewQueryService_QueryOnView_FullMethodName, func(ctx context.Context, client viewpb.ViewQueryServiceClient) (*viewpb.QueryOnViewResponse, error) {
+	native, err := planpb.HasContextTopK(req.GetLegacyReq().GetSerializedExprPlan())
+	if err != nil {
+		return nil, err
+	}
+	method := viewpb.ViewQueryService_QueryOnView_FullMethodName
+	if native {
+		method = viewpb.ViewQueryService_ContextTopKOnView_FullMethodName
+	}
+
+	result, err := executeViewQueryRPC(ctx, qvc, pchannel, method, func(ctx context.Context, client viewpb.ViewQueryServiceClient) (*viewpb.QueryOnViewResponse, error) {
+		if native {
+			return client.ContextTopKOnView(ctx, req)
+		}
 		return client.QueryOnView(ctx, req)
 	})
 	return result, err

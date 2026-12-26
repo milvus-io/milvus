@@ -30,6 +30,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/function/chain"
 	"github.com/milvus-io/milvus/internal/util/querymeter"
 	"github.com/milvus-io/milvus/internal/util/queryutil"
+	"github.com/milvus-io/milvus/internal/util/queryutil/neighbors"
 	queryreducestream "github.com/milvus-io/milvus/internal/util/queryutil/reduce_stream"
 	"github.com/milvus-io/milvus/internal/util/reduce"
 	"github.com/milvus-io/milvus/internal/util/reduce/orderby"
@@ -991,11 +992,16 @@ func (t *QueryTask) PreExecute(ctx context.Context) error {
 		return merr.WrapErrParameterInvalidMsg("count entities with pagination is not allowed")
 	}
 
+	t.PkFilter = checkSegmentFilter(t.plan)
+	if spec, ok := t.TraceCtx().Value(contextTopKKey{}).(*planpb.ContextTopK); ok {
+		if err := t.bindContextTopK(spec); err != nil {
+			return err
+		}
+	}
 	t.SerializedExprPlan, _, err = MarshalPlanWithMembershipFilterSizeLimit(t.plan, 0)
 	if err != nil {
 		return err
 	}
-	t.PkFilter = checkSegmentFilter(t.plan)
 	// Set username for this query request,
 	if username, _ := GetCurUserFromContext(ctx); username != "" {
 		t.Username = username
@@ -1043,6 +1049,16 @@ func (t *QueryTask) PreExecute(ctx context.Context) error {
 	// Extract physical time for entity-level TTL (issue #47413)
 	physicalTimeMs, _ := tsoutil.ParseHybridTs(guaranteeTs)
 	t.EntityTtlPhysicalTime = uint64(physicalTimeMs * 1000)
+	snapshot, pinned := t.TraceCtx().Value(querySnapshotKey{}).(uint64)
+	if pinned {
+		// Guarantee already includes the collection's schema fence. Never
+		// silently advance a read past the snapshot used for the anchors.
+		if snapshot == 0 || snapshot != guaranteeTs || snapshot != t.request.GetGuaranteeTimestamp() ||
+			queryParams.isIterator || consistencyLevel != commonpb.ConsistencyLevel_Strong {
+			return merr.WrapErrParameterInvalidMsg("invalid internal query snapshot")
+		}
+		t.MvccTimestamp = snapshot
+	}
 	// need modify mvccTs and guaranteeTs for iterator specially
 	if t.queryParams.isIterator {
 		if t.request.GetGuaranteeTimestamp() > 0 {
@@ -1063,7 +1079,7 @@ func (t *QueryTask) PreExecute(ctx context.Context) error {
 	collectionTTL := metacache.GetCollectionTTL(t.schema.GetProperties())
 	if collectionTTL != 0 {
 		ttlTimestamp := t.GetBase().GetTimestamp()
-		if t.queryParams.isIterator && t.MvccTimestamp != 0 {
+		if (t.queryParams.isIterator || pinned) && t.MvccTimestamp != 0 {
 			ttlTimestamp = t.MvccTimestamp
 		}
 		physicalTime := tsoutil.PhysicalTime(ttlTimestamp)
@@ -1108,7 +1124,7 @@ func (t *QueryTask) executeByQueryView(ctx context.Context) error {
 	legacy := t.viewQueryClient.Legacy()
 	// Refresh applies to new requests, not retries. Retained-plan requery stays on Batch.
 	// Percentile also needs Batch in the first round to retain its per-shard summaries and plans.
-	enableReduceStream := !t.GetCollectQueryReadUsage() && t.queryViewPlans == nil && !agg.RequiresSelection(t.Aggregates) &&
+	enableReduceStream := t.plan.GetContextTopk() == nil && !t.GetCollectQueryReadUsage() && t.queryViewPlans == nil && !agg.RequiresSelection(t.Aggregates) &&
 		paramtable.Get().ProxyCfg.EnableReduceStream.GetAsBool()
 	reduceStreamChunkBytes := paramtable.Get().ProxyCfg.ReduceStreamChunkBytes.GetAsInt()
 	request := &queryclient.LegacyQueryRequest{
@@ -1214,6 +1230,32 @@ func (t *QueryTask) readPercentileCandidates(ctx context.Context, scans []*planp
 	return reducer.ReduceForFinal(ctx, parts)
 }
 
+type querySnapshotKey struct{}
+
+// WithQuerySnapshot pins internal Strong reads to one request timestamp.
+// An ordinary Query guarantee is only a lower bound and cannot do this.
+func WithQuerySnapshot(ctx context.Context, ts uint64) context.Context {
+	return context.WithValue(ctx, querySnapshotKey{}, ts)
+}
+
+type completeShardReadKey struct{}
+
+// WithCompleteShardRead prevents an internal consumer from accepting a truncated shard prefix.
+func WithCompleteShardRead(ctx context.Context) context.Context {
+	return context.WithValue(ctx, completeShardReadKey{}, true)
+}
+
+func checkShardCoverage(ctx context.Context, results []*internalpb.RetrieveResults) error {
+	if mode := ctx.Value(completeShardReadKey{}); mode != nil {
+		for _, r := range results {
+			if r.GetHasMoreResult() {
+				return merr.WrapErrParameterInvalidMsg("incomplete shard result for bounded query")
+			}
+		}
+	}
+	return nil
+}
+
 func (t *QueryTask) PostExecute(ctx context.Context) error {
 	tr := timerecord.NewTimeRecorder("queryTask PostExecute")
 	defer func() {
@@ -1251,6 +1293,9 @@ func (t *QueryTask) PostExecute(ctx context.Context) error {
 			return true
 		})
 	}
+	if err := checkShardCoverage(t.TraceCtx(), toReduceResults); err != nil {
+		return err
+	}
 	var readUsage *internalpb.QueryReadUsage
 	if t.GetCollectQueryReadUsage() {
 		readUsage = &internalpb.QueryReadUsage{}
@@ -1265,6 +1310,13 @@ func (t *QueryTask) PostExecute(ctx context.Context) error {
 	metrics.ProxyDecodeResultLatency.WithLabelValues(strconv.FormatInt(paramtable.GetNodeID(), 10), t.getQueryLabel()).Observe(0.0)
 	tr.CtxRecord(ctx, "reduceResultStart")
 
+	if spec := t.plan.GetContextTopk(); spec != nil {
+		ids, fields, count, err := neighbors.ReduceContextRuns(ctx, spec, toReduceResults, paramtable.Get().QuotaConfig.MaxOutputSize.GetAsInt64())
+		if err != nil {
+			return err
+		}
+		toReduceResults = []*internalpb.RetrieveResults{{Ids: ids, FieldsData: fields, AllRetrieveCount: count}}
+	}
 	// Use the same complete group ordering as segcore, QN, and Delegator.
 	var orderByFields []*orderby.OrderByField
 	if len(t.OrderByFields) > 0 {

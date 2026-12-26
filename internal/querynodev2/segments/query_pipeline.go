@@ -25,6 +25,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/agg"
 	"github.com/milvus-io/milvus/internal/util/queryutil"
+	"github.com/milvus-io/milvus/internal/util/queryutil/neighbors"
 	"github.com/milvus-io/milvus/internal/util/reduce"
 	"github.com/milvus-io/milvus/internal/util/reduce/orderby"
 	"github.com/milvus-io/milvus/internal/util/segcore"
@@ -62,6 +63,21 @@ func RunQNQueryPipeline(
 	manager *Manager,
 	retrievePlan *segcore.RetrievePlan,
 ) (*segcorepb.RetrieveResults, *queryutil.ArrowSelection, error) {
+	if p := plan.GetContextTopk(); p != nil {
+		if len(arrowRecords) > 0 {
+			return nil, nil, merr.WrapErrParameterInvalidMsg("context candidates require field data")
+		}
+		ids, fields, count, err := neighbors.ReduceContextRuns(ctx, p, segcoreResults, paramtable.Get().QuotaConfig.MaxOutputSize.GetAsInt64())
+		if err != nil {
+			return nil, nil, err
+		}
+		out := &segcorepb.RetrieveResults{
+			Ids: ids, FieldsData: fields, AllRetrieveCount: count,
+			ScannedRemoteBytes: sumInt64Field(segcoreResults, (*segcorepb.RetrieveResults).GetScannedRemoteBytes),
+			ScannedTotalBytes:  sumInt64Field(segcoreResults, (*segcorepb.RetrieveResults).GetScannedTotalBytes),
+		}
+		return out, nil, nil
+	}
 	// Early empty check before any pipeline construction
 	if allSegcoreResultsEmpty(segcoreResults) {
 		res, err := emptySegcoreResult(req, schema)
@@ -311,6 +327,19 @@ func RunDelegatorQueryPipeline(
 	schema *schemapb.CollectionSchema,
 	results []*internalpb.RetrieveResults,
 ) (*internalpb.RetrieveResults, error) {
+	p, err := contextTopKPlan(req.GetReq().GetSerializedExprPlan())
+	if err != nil {
+		return nil, err
+	}
+	if p != nil {
+		ids, fields, count, err := neighbors.ReduceContextRuns(ctx, p, results, paramtable.Get().QuotaConfig.MaxOutputSize.GetAsInt64())
+		if err != nil {
+			return nil, err
+		}
+		output := &internalpb.RetrieveResults{Ids: ids, FieldsData: fields, AllRetrieveCount: count}
+		mergeScanStats(output, results)
+		return output, nil
+	}
 	topK := req.GetReq().GetLimit()
 
 	// Read ORDER BY fields directly from RetrieveRequest (populated by proxy),
@@ -350,9 +379,7 @@ func RunDelegatorQueryPipeline(
 	// Preserve aggregated stats from inputs
 	output.AllRetrieveCount = sumInt64FieldInternal(results, func(r *internalpb.RetrieveResults) int64 { return r.GetAllRetrieveCount() })
 	output.HasMoreResult = anyFieldTrueInternal(results, func(r *internalpb.RetrieveResults) bool { return r.GetHasMoreResult() })
-	output.ScannedRemoteBytes = sumInt64FieldInternal(results, func(r *internalpb.RetrieveResults) int64 { return r.GetScannedRemoteBytes() })
-	output.ScannedTotalBytes = sumInt64FieldInternal(results, func(r *internalpb.RetrieveResults) int64 { return r.GetScannedTotalBytes() })
-	output.FeatureBits = orFeatureBits(results)
+	mergeScanStats(output, results)
 
 	// Only fill empty fields when result has no data at all (same guard as QN level).
 	if len(output.GetFieldsData()) == 0 {
@@ -362,6 +389,12 @@ func RunDelegatorQueryPipeline(
 	}
 
 	return output, nil
+}
+
+func mergeScanStats(output *internalpb.RetrieveResults, results []*internalpb.RetrieveResults) {
+	output.ScannedRemoteBytes = sumInt64FieldInternal(results, func(r *internalpb.RetrieveResults) int64 { return r.GetScannedRemoteBytes() })
+	output.ScannedTotalBytes = sumInt64FieldInternal(results, func(r *internalpb.RetrieveResults) int64 { return r.GetScannedTotalBytes() })
+	output.FeatureBits = orFeatureBits(results)
 }
 
 // CheckAggregationOutputSize runs on the aggregation pipeline output, after
