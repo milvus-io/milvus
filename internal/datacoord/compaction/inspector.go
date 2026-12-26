@@ -702,10 +702,18 @@ func checkSplitCompactionAdmission(m *meta.Meta, active *datapb.ShardSplitTaskIn
 	}
 	// Across the entire split lifecycle (Preparing..RetiringSource), disable
 	// automatic ordinary compaction on source S except initial SortCompaction
-	// required for a committed SegmentChangeGroup.
+	// required for a SegmentChangeGroup or pre-switch ImportV2 sorting.
 	if active.GetState() >= datapb.ShardSplitTaskState_ShardSplitPreparing && active.GetState() <= datapb.ShardSplitTaskState_ShardSplitRetiringSource {
-		if t.GetType() == datapb.CompactionType_SortCompaction && len(t.GetInputSegments()) == 1 && m.GetSegmentChangeGroupBySegmentID(m.Ctx, t.GetInputSegments()[0]) != nil {
-			return nil
+		if t.GetType() == datapb.CompactionType_SortCompaction && len(t.GetInputSegments()) == 1 {
+			id := t.GetInputSegments()[0]
+			if m.GetSegmentChangeGroupBySegmentID(m.Ctx, id) != nil {
+				return nil
+			}
+			if active.GetState() < datapb.ShardSplitTaskState_ShardSplitSwitching {
+				if seg := m.GetHealthySegment(m.Ctx, id); seg != nil && seg.GetIsImporting() {
+					return nil
+				}
+			}
 		}
 		return merr.WrapErrCompactionPlanConflict("ordinary compaction is disabled on splitting source shard")
 	}
