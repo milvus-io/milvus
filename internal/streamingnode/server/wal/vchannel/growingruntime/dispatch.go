@@ -282,7 +282,11 @@ func (r *Runtime) markSegmentSealed(segmentID int64, sealedAt qviews.DataVersion
 		// Register interest before sampling the watermark, as in Truncate.
 		wasPending := r.hasPendingRelease.Swap(true)
 		var pending bool
-		ready, pending = segment.releaseAt(r.truncateDataVersion, r.growingWatermark.Current())
+		frontier := r.growingWatermark.Current()
+		if segment.isFromSplitSource() {
+			frontier = r.splitSourceGrowingTimeTick.Load()
+		}
+		ready, pending = segment.releaseAt(r.truncateDataVersion, frontier)
 		r.hasPendingRelease.Store(wasPending || pending)
 		if ready {
 			r.removeSegmentMetadataLocked(segmentID)

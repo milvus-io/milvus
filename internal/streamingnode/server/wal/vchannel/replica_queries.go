@@ -62,6 +62,7 @@ type queryChannel struct {
 	// leaf lock never held across follower Close() or manager locks).
 	splitMu           sync.Mutex
 	splitSource       *viewpb.SplitSource
+	lastParentVC      string
 	latestSwitchTick  uint64
 	splitFollower     *splitSourceFollower
 	sealedBySplitView map[int64]qviews.DataVersion
@@ -453,8 +454,45 @@ func (q *ReplicaQueries) installReplicaViewLocked(ctx context.Context, meta *vie
 	vchannel := meta.Vchannel
 	var covered atomic.Int64
 	covered.Store(meta.RequiredStreamingVersion)
+	var localSyncMu sync.Mutex
+	localSeals := make(map[int64]struct{}, len(view.SegmentSnapshot.Segments)+len(view.SegmentSnapshot.FlushedSegments))
+	for _, seg := range view.SegmentSnapshot.Segments {
+		if !seg.FromSplitSource {
+			localSeals[seg.SegmentID] = struct{}{}
+		}
+	}
+	for _, seg := range view.SegmentSnapshot.FlushedSegments {
+		if !seg.FromSplitSource {
+			localSeals[seg.SegmentID] = struct{}{}
+		}
+	}
 	view.SyncShardAssignments = func(ctx context.Context, required int64, enqueue func(walview.VChannelResourceEvent) bool) error {
-		return q.syncAssignments(ctx, vchannel, &covered, required, enqueue)
+		return q.syncAssignments(ctx, vchannel, &covered, required, func(ev walview.VChannelResourceEvent) bool {
+			if ev.SegmentSealed != nil {
+				localSyncMu.Lock()
+				localSeals[ev.SegmentSealed.SegmentID] = struct{}{}
+				localSyncMu.Unlock()
+			}
+			return enqueue(ev)
+		})
+	}
+	if parentVC := meta.GetSplitSource().GetParentVchannel(); parentVC != "" {
+		var splitSyncMu sync.Mutex
+		emitted := make(map[int64]qviews.DataVersion)
+		for _, seg := range view.SegmentSnapshot.FlushedSegments {
+			if seg.FromSplitSource {
+				emitted[seg.SegmentID] = seg.SealedAtDataVersion
+			}
+		}
+		var drainCompleted bool
+		view.SyncSplitSource = func(ctx context.Context, target qviews.DataVersion, enqueue func(walview.VChannelResourceEvent) bool) error {
+			return q.syncSplitSource(ctx, vchannel, parentVC, target, &splitSyncMu, emitted, &drainCompleted, func(segID int64) bool {
+				localSyncMu.Lock()
+				_, ok := localSeals[segID]
+				localSyncMu.Unlock()
+				return ok
+			}, enqueue)
+		}
 	}
 	view.WithResourceEventLock = func(work func()) { q.events.Lock(); defer q.events.Unlock(); work() }
 	view.CaptureQueryViewWithContext = func(ctx context.Context, m *viewpb.QueryViewMeta, cb func(walview.VChannelWALView)) bool {
@@ -476,12 +514,6 @@ func (q *ReplicaQueries) installReplicaViewLocked(ctx context.Context, meta *vie
 // The cursor belongs to this runtime. Under events, WAL delivery precedes
 // seal events and the Ready barrier follows the entire batch.
 func (q *ReplicaQueries) syncAssignments(ctx context.Context, vc string, covered *atomic.Int64, required int64, enqueue func(walview.VChannelResourceEvent) bool) error {
-	if err := q.waitSplitSourceSwitch(ctx, vc); err != nil {
-		return err
-	}
-	if err := q.syncSplitSourceSeals(ctx, vc, covered.Load(), required, enqueue); err != nil {
-		return err
-	}
 	if required <= covered.Load() {
 		return nil
 	}

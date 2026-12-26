@@ -612,7 +612,9 @@ func (m *Manager) prepareViewRef(ctx context.Context, key qviews.QueryViewKey, r
 			}
 		}
 		var prepareErr error
-		if ref.meta.RequiredStreamingVersion > 0 {
+		if runtime.HasSplitSource() {
+			prepareErr = runtime.PrepareSplitQueryView(ctx, qviews.FromProtoDataVersion(ref.meta.GetVersion().GetDataVersion()), ref.meta.RequiredStreamingVersion)
+		} else if ref.meta.RequiredStreamingVersion > 0 {
 			prepareErr = runtime.PrepareQueryViewForVersion(ctx, ref.meta.RequiredStreamingVersion)
 		} else {
 			prepareErr = runtime.PrepareQueryView(ctx)

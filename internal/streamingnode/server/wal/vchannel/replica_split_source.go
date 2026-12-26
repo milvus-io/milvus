@@ -372,7 +372,9 @@ func (q *ReplicaQueries) updateSplitSource(ch *queryChannel, req *snview.Acquire
 
 	ch.splitMu.Lock()
 	dv := req.Key.QueryViewVersion.DataVersion
-	if len(req.SealedSegmentIDs) > 0 {
+	ss := req.Meta.GetSplitSource()
+	hasSplitHistory := (ss != nil && ss.GetParentVchannel() != "") || ch.lastParentVC != ""
+	if hasSplitHistory && len(req.SealedSegmentIDs) > 0 {
 		if ch.sealedBySplitView == nil {
 			ch.sealedBySplitView = make(map[int64]qviews.DataVersion, len(req.SealedSegmentIDs))
 		}
@@ -382,17 +384,18 @@ func (q *ReplicaQueries) updateSplitSource(ch *queryChannel, req *snview.Acquire
 			}
 		}
 	}
-	ss := req.Meta.GetSplitSource()
 	if ss == nil || ss.GetParentVchannel() == "" {
 		ch.splitSource = nil
-		if ch.splitFollower != nil && ch.latestSwitchTick == 0 {
+		if ch.splitFollower != nil {
 			toClose = ch.splitFollower
 			ch.splitFollower = nil
 		}
 	} else {
-		if ch.splitSource != nil && ch.splitSource.GetParentVchannel() != ss.GetParentVchannel() {
+		if ch.lastParentVC != "" && ch.lastParentVC != ss.GetParentVchannel() {
 			ch.latestSwitchTick = 0
+			ch.sealedBySplitView = nil
 		}
+		ch.lastParentVC = ss.GetParentVchannel()
 		ch.splitSource = proto.CloneOf(ss)
 		if ss.GetSwitchTimetick() > ch.latestSwitchTick {
 			ch.latestSwitchTick = ss.GetSwitchTimetick()
@@ -462,15 +465,70 @@ func (q *ReplicaQueries) startSplitSourceFollower(meta *viewpb.QueryViewMeta) {
 func (q *ReplicaQueries) waitSplitSourceSwitch(ctx context.Context, vc string) error {
 	ch, _ := q.active.Get(vc)
 	var follower *splitSourceFollower
-	var switchTick uint64
+	var shouldWait bool
 	if ch != nil {
 		ch.splitMu.Lock()
 		follower = ch.splitFollower
-		switchTick = max(ch.splitSource.GetSwitchTimetick(), ch.latestSwitchTick)
+		switchTick := max(ch.splitSource.GetSwitchTimetick(), ch.latestSwitchTick)
+		shouldWait = follower != nil && (switchTick > 0 || ch.splitSource == nil)
 		ch.splitMu.Unlock()
 	}
-	if follower != nil && switchTick > 0 {
+	if shouldWait {
 		return follower.WaitSwitch(ctx)
+	}
+	return nil
+}
+
+func (q *ReplicaQueries) syncSplitSource(
+	ctx context.Context,
+	vc, parentVC string,
+	target qviews.DataVersion,
+	mu *sync.Mutex,
+	emitted map[int64]qviews.DataVersion,
+	drainCompleted *bool,
+	knownLocal func(int64) bool,
+	enqueue func(walview.VChannelResourceEvent) bool,
+) error {
+	mu.Lock()
+	done := *drainCompleted
+	mu.Unlock()
+	if done {
+		return nil
+	}
+	if err := q.waitSplitSourceSwitch(ctx, vc); err != nil {
+		return err
+	}
+	ch, _ := q.active.Get(vc)
+	postDrain := false
+	if ch != nil {
+		ch.splitMu.Lock()
+		postDrain = ch.splitSource == nil
+		ch.splitMu.Unlock()
+	}
+	if err := q.syncSplitSourceSealsForTarget(ctx, vc, parentVC, target, mu, emitted, knownLocal, enqueue); err != nil {
+		return err
+	}
+	if postDrain {
+		mu.Lock()
+		already := *drainCompleted
+		if !already {
+			if !enqueue(walview.VChannelResourceEvent{
+				QueryBarrier:    &walview.QueryBarrierEvent{TimeTick: math.MaxUint64 - 1},
+				FromSplitSource: true,
+			}) {
+				mu.Unlock()
+				return context.Canceled
+			}
+			*drainCompleted = true
+		}
+		mu.Unlock()
+		if ch != nil {
+			ch.splitMu.Lock()
+			if ch.splitSource == nil {
+				ch.sealedBySplitView = nil
+			}
+			ch.splitMu.Unlock()
+		}
 	}
 	return nil
 }
@@ -478,24 +536,62 @@ func (q *ReplicaQueries) waitSplitSourceSwitch(ctx context.Context, vc string) e
 func (q *ReplicaQueries) syncSplitSourceSeals(
 	ctx context.Context,
 	vc string,
-	after, required int64,
+	target qviews.DataVersion,
+	enqueue func(walview.VChannelResourceEvent) bool,
+) error {
+	var mu sync.Mutex
+	emitted := make(map[int64]qviews.DataVersion)
+	return q.syncSplitSourceSealsForTarget(ctx, vc, "", target, &mu, emitted, nil, enqueue)
+}
+
+func (q *ReplicaQueries) syncSplitSourceSealsForTarget(
+	ctx context.Context,
+	vc, fallbackParentVC string,
+	target qviews.DataVersion,
+	mu *sync.Mutex,
+	emitted map[int64]qviews.DataVersion,
+	knownLocal func(int64) bool,
 	enqueue func(walview.VChannelResourceEvent) bool,
 ) error {
 	ch, _ := q.active.Get(vc)
-	var parentVC string
+	parentVC := fallbackParentVC
 	var sealedByView map[int64]qviews.DataVersion
 	if ch != nil {
 		ch.splitMu.Lock()
-		parentVC = ch.splitSource.GetParentVchannel()
+		if p := ch.splitSource.GetParentVchannel(); p != "" {
+			parentVC = p
+		} else if parentVC == "" {
+			parentVC = ch.lastParentVC
+		}
 		if len(ch.sealedBySplitView) > 0 {
 			sealedByView = maps.Clone(ch.sealedBySplitView)
 		}
 		ch.splitMu.Unlock()
 	}
 
-	if required <= after || (parentVC == "" && len(sealedByView) == 0) {
+	if (target == qviews.DataVersion{}) || (parentVC == "" && len(sealedByView) == 0) {
 		return nil
 	}
+	emitOnce := func(segID int64, sealedDV qviews.DataVersion) bool {
+		mu.Lock()
+		_, already := emitted[segID]
+		if !already {
+			if !enqueue(walview.VChannelResourceEvent{
+				SegmentSealed: &walview.SegmentSealedEvent{
+					SegmentID:           segID,
+					VChannel:            vc,
+					SealedAtDataVersion: sealedDV,
+				},
+			}) {
+				mu.Unlock()
+				return false
+			}
+			emitted[segID] = sealedDV
+		}
+		mu.Unlock()
+		return true
+	}
+
 	inParentCatalog := make(map[int64]struct{})
 	if parentVC != "" {
 		parentPC := funcutil.ToPhysicalChannel(parentVC)
@@ -509,7 +605,7 @@ func (q *ReplicaQueries) syncSplitSourceSeals(
 			}
 			inParentCatalog[s.SegmentId] = struct{}{}
 			if s.SealedAtDataVersion == nil {
-				if _, listed := sealedByView[s.SegmentId]; listed {
+				if viewDV, listed := sealedByView[s.SegmentId]; listed && !viewDV.GT(target) {
 					return merr.WrapErrServiceNotReadyMsg("split source segment %d sealed version is not yet persisted", s.SegmentId)
 				}
 				continue
@@ -522,31 +618,66 @@ func (q *ReplicaQueries) syncSplitSourceSeals(
 				}
 				ch.splitMu.Unlock()
 			}
-			if actualDV.StreamingVersion > after && actualDV.StreamingVersion <= required {
-				if !enqueue(walview.VChannelResourceEvent{
-					SegmentSealed: &walview.SegmentSealedEvent{
-						SegmentID:           s.SegmentId,
-						VChannel:            vc,
-						SealedAtDataVersion: actualDV,
-					},
-				}) {
+			if !actualDV.GT(target) {
+				if !emitOnce(s.SegmentId, actualDV) {
 					return context.Canceled
 				}
 			}
 		}
 	}
+
+	var localCatalog map[int64]struct{}
+	isLocal := func(segID int64) (bool, error) {
+		if knownLocal != nil && knownLocal(segID) {
+			return true, nil
+		}
+		if recovery := q.writerRecovery(); recovery != nil {
+			if mod := recovery.Module(vc); mod != nil {
+				mod.mu.Lock()
+				_, exists := mod.segments[segID]
+				mod.mu.Unlock()
+				if exists {
+					return true, nil
+				}
+			}
+		}
+		if localCatalog == nil {
+			localCatalog = make(map[int64]struct{})
+			if q.channel != "" {
+				localAssignments, err := resource.Resource().StreamingNodeCatalog().ListSegmentAssignment(ctx, q.channel)
+				if err != nil {
+					return false, err
+				}
+				for _, s := range localAssignments {
+					if s.Vchannel == vc {
+						localCatalog[s.SegmentId] = struct{}{}
+					}
+				}
+			}
+		}
+		_, exists := localCatalog[segID]
+		return exists, nil
+	}
+
 	for segID, dv := range sealedByView {
 		if _, ok := inParentCatalog[segID]; ok {
 			continue
 		}
-		if dv.StreamingVersion > after && dv.StreamingVersion <= required {
-			if !enqueue(walview.VChannelResourceEvent{
-				SegmentSealed: &walview.SegmentSealedEvent{
-					SegmentID:           segID,
-					VChannel:            vc,
-					SealedAtDataVersion: dv,
-				},
-			}) {
+		if !dv.GT(target) {
+			mu.Lock()
+			_, already := emitted[segID]
+			mu.Unlock()
+			if already {
+				continue
+			}
+			local, err := isLocal(segID)
+			if err != nil {
+				return err
+			}
+			if local {
+				continue
+			}
+			if !emitOnce(segID, dv) {
 				return context.Canceled
 			}
 		}

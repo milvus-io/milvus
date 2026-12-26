@@ -40,6 +40,7 @@ type snShardView struct {
 	shardID         qviews.ShardID
 	collectionID    int64
 	hasCollectionID bool
+	hadSplitSource  bool
 	views           map[qviews.QueryViewVersion]*snViewEntry
 	catalog         metastore.StreamingNodeCataLog
 	resMgr          StreamingNodeResourceManager
@@ -100,7 +101,9 @@ func recoverSnShardView(
 	}
 	for _, sm := range views {
 		s.setCollectionIDLocked(sm.Meta().GetCollectionId())
-		break
+		if sm.Meta().GetSplitSource() != nil {
+			s.hadSplitSource = true
+		}
 	}
 
 	return s
@@ -118,7 +121,7 @@ func (s *snShardView) startRecoveryVersions(versions []qviews.QueryViewVersion) 
 			Key:              key,
 			Meta:             entry.sm.Meta(),
 			PartitionStats:   entry.sm.SNView().GetPartitionStats(),
-			SealedSegmentIDs: splitSealedSegmentIDs(entry.sm.Meta(), entry.sm.QueryNodes()),
+			SealedSegmentIDs: splitSealedSegmentIDs(entry.sm.Meta(), entry.sm.QueryNodes(), s.hadSplitSource),
 			OnReady: func() {
 				s.notifyRecoveringDone(version, entry)
 			},
@@ -273,12 +276,15 @@ func (s *snShardView) startPreparingLocked(av *handler.ApplyView, failed *snView
 	s.publishReplicaLocked(entry)
 	qvobserve.Observe(s.ctx, qvobserve.StreamingNodeAcquireResourceEvent{View: key})
 	s.consumeReport(entry)
+	if sm.Meta().GetSplitSource() != nil {
+		s.hadSplitSource = true
+	}
 	s.resMgr.Acquire(AcquireResource{
 		Retry:            failed != nil,
 		Key:              key,
 		Meta:             sm.Meta(),
 		PartitionStats:   sm.SNView().GetPartitionStats(),
-		SealedSegmentIDs: splitSealedSegmentIDs(sm.Meta(), pb.QueryNode),
+		SealedSegmentIDs: splitSealedSegmentIDs(sm.Meta(), pb.QueryNode, s.hadSplitSource),
 		OnReady:          func() { s.notifyReady(key.QueryViewVersion, entry) },
 		OnUnrecoverable:  func() { s.notifyUnrecoverable(key.QueryViewVersion, entry) },
 	})
@@ -677,8 +683,8 @@ func collectionIDForEntry(entry *snViewEntry) int64 {
 	return entry.sm.Meta().GetCollectionId()
 }
 
-func splitSealedSegmentIDs(meta *viewpb.QueryViewMeta, qns []*viewpb.QueryViewOfQueryNode) []int64 {
-	if meta.GetSplitSource() == nil {
+func splitSealedSegmentIDs(meta *viewpb.QueryViewMeta, qns []*viewpb.QueryViewOfQueryNode, hadSplitSource bool) []int64 {
+	if meta.GetSplitSource() == nil && !hadSplitSource {
 		return nil
 	}
 	var ids []int64
