@@ -25,10 +25,10 @@ import (
 
 	"google.golang.org/protobuf/proto"
 
-	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/coordinator/snmanager"
 	"github.com/milvus-io/milvus/internal/datacoord/allocator"
 	"github.com/milvus-io/milvus/internal/datacoord/ddl"
+	"github.com/milvus-io/milvus/internal/datacoord/index"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	pkindexmanifest "github.com/milvus-io/milvus/internal/datacoord/pkindex/manifest"
 	"github.com/milvus-io/milvus/internal/metacache"
@@ -127,8 +127,8 @@ func (s *Server) startShardSplitLoop(ctx context.Context) {
 				if !splitCollectionEligible(c) {
 					continue
 				}
-				hasPKManifest, err := s.collectionHasPKIndexManifest(ctx, c.ID)
-				if err != nil || hasPKManifest {
+				hasPKIndex, err := s.collectionHasPKIndex(ctx, c.ID)
+				if err != nil || hasPKIndex {
 					continue
 				}
 				task, err := s.meta.ActiveShardSplit(ctx, c.ID)
@@ -171,16 +171,11 @@ func (s *Server) checkSplitClusterCapabilities(ctx context.Context) error {
 	return nil
 }
 
-func collectionUsesPKIndex(c *metacache.CollectionInfo) bool {
-	if !Params.StreamingCfg.PKIndexEnabled.GetAsBool() || c == nil || c.Schema == nil {
-		return false
+func (s *Server) collectionHasPKIndex(ctx context.Context, collectionID int64) (bool, error) {
+	if index.HasLivePKIndex(s.indexMeta, collectionID) {
+		return true, nil
 	}
-	pkField, err := typeutil.GetPrimaryFieldSchema(c.Schema)
-	if err != nil || pkField.GetAutoID() {
-		return false
-	}
-	dt := pkField.GetDataType()
-	return dt == schemapb.DataType_Int64 || dt == schemapb.DataType_VarChar
+	return s.collectionHasPKIndexManifest(ctx, collectionID)
 }
 
 func (s *Server) collectionHasPKIndexManifest(ctx context.Context, collectionID int64) (bool, error) {
@@ -197,11 +192,11 @@ func (s *Server) collectionHasPKIndexManifest(ctx context.Context, collectionID 
 }
 
 func splitCollectionEligible(c *metacache.CollectionInfo) bool {
-	return c.State == etcdpb.CollectionState_CollectionCreated &&
+	return c != nil &&
+		c.State == etcdpb.CollectionState_CollectionCreated &&
 		len(c.Partitions) <= Params.DataCoordCfg.ShardSplitMaxPartitions.GetAsInt() &&
 		len(c.DroppingPartitions) == 0 &&
-		!typeutil.IsExternalCollection(c.Schema) &&
-		!collectionUsesPKIndex(c)
+		!typeutil.IsExternalCollection(c.Schema)
 }
 
 func (s *Server) hotShard(ctx context.Context, c *metacache.CollectionInfo) string {
@@ -260,12 +255,12 @@ func (s *Server) SplitShard(ctx context.Context, collection int64, source string
 	if !splitCollectionEligible(c) || !Params.DataCoordCfg.EnableCompaction.GetAsBool() {
 		return nil, merr.WrapErrParameterInvalidMsg("collection %d is ineligible for online shard split", collection)
 	}
-	hasPKManifest, err := s.collectionHasPKIndexManifest(ctx, collection)
+	hasPKIndex, err := s.collectionHasPKIndex(ctx, collection)
 	if err != nil {
 		return nil, err
 	}
-	if hasPKManifest {
-		return nil, merr.WrapErrParameterInvalidMsg("collection %d has PKIndex manifests and is ineligible for online shard split", collection)
+	if hasPKIndex {
+		return nil, merr.WrapErrParameterInvalidMsg("collection %d has a primary key index and is ineligible for online shard split", collection)
 	}
 	// A compacted legacy base with no replay cursor cannot certify its
 	// transform prefix at cutover. Wait for normal repair.
