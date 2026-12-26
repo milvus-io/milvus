@@ -270,3 +270,229 @@ func TestResolveSearchFilterStrategyAndTwoStageInteraction(t *testing.T) {
 		assert.Nil(t, ActiveInFilterHook())
 	})
 }
+
+func TestBuiltinOssUnindexedStringInFilterPolicy(t *testing.T) {
+	paramtable.Init()
+	pt := paramtable.Get()
+	SetActiveInFilterHookForTest(nil)
+	t.Cleanup(func() { SetActiveInFilterHookForTest(nil) })
+
+	oldAutoIndex := pt.AutoIndexConfig.Enable.GetValue()
+	oldAutoFilter := pt.AutoIndexConfig.AutoFilterStrategyEnable.GetValue()
+	oldBuiltinEnable := pt.QueryNodeCfg.BuiltinInFilterEnable.GetValue()
+	oldBuiltinMaxRatio := pt.QueryNodeCfg.BuiltinInFilterMaxRatio.GetValue()
+	t.Cleanup(func() {
+		_ = pt.Save(pt.AutoIndexConfig.Enable.Key, oldAutoIndex)
+		_ = pt.Save(pt.AutoIndexConfig.AutoFilterStrategyEnable.Key, oldAutoFilter)
+		_ = pt.Save(pt.QueryNodeCfg.BuiltinInFilterEnable.Key, oldBuiltinEnable)
+		_ = pt.Save(pt.QueryNodeCfg.BuiltinInFilterMaxRatio.Key, oldBuiltinMaxRatio)
+	})
+	require.NoError(t, pt.Save(pt.AutoIndexConfig.Enable.Key, "false"))
+	require.NoError(t, pt.Save(pt.AutoIndexConfig.AutoFilterStrategyEnable.Key, "false"))
+	require.NoError(t, pt.Save(pt.QueryNodeCfg.BuiltinInFilterEnable.Key, "true"))
+	require.NoError(t, pt.Save(pt.QueryNodeCfg.BuiltinInFilterMaxRatio.Key, "0.70"))
+
+	strUnary := func(fid int64, dt schemapb.DataType, op planpb.OpType, val string, isPK bool) *planpb.Expr {
+		return &planpb.Expr{
+			Expr: &planpb.Expr_UnaryRangeExpr{
+				UnaryRangeExpr: &planpb.UnaryRangeExpr{
+					ColumnInfo: &planpb.ColumnInfo{FieldId: fid, DataType: dt, IsPrimaryKey: isPK},
+					Op:         op,
+					Value:      &planpb.GenericValue{Val: &planpb.GenericValue_StringVal{StringVal: val}},
+				},
+			},
+		}
+	}
+	strBetween := &planpb.Expr{
+		Expr: &planpb.Expr_BinaryRangeExpr{
+			BinaryRangeExpr: &planpb.BinaryRangeExpr{
+				ColumnInfo:     &planpb.ColumnInfo{FieldId: 102, DataType: schemapb.DataType_VarChar},
+				LowerInclusive: true,
+				UpperInclusive: false,
+				LowerValue:     &planpb.GenericValue{Val: &planpb.GenericValue_StringVal{StringVal: "cat_a"}},
+				UpperValue:     &planpb.GenericValue{Val: &planpb.GenericValue_StringVal{StringVal: "cat_m"}},
+			},
+		},
+	}
+	strTerm := &planpb.Expr{
+		Expr: &planpb.Expr_TermExpr{
+			TermExpr: &planpb.TermExpr{
+				ColumnInfo: &planpb.ColumnInfo{FieldId: 102, DataType: schemapb.DataType_String},
+				Values: []*planpb.GenericValue{
+					{Val: &planpb.GenericValue_StringVal{StringVal: "a"}},
+					{Val: &planpb.GenericValue_StringVal{StringVal: "b"}},
+				},
+			},
+		},
+	}
+	strNull := &planpb.Expr{
+		Expr: &planpb.Expr_NullExpr{
+			NullExpr: &planpb.NullExpr{
+				ColumnInfo: &planpb.ColumnInfo{FieldId: 102, DataType: schemapb.DataType_VarChar},
+				Op:         planpb.NullExpr_IsNotNull,
+			},
+		},
+	}
+	intLeaf := &planpb.Expr{
+		Expr: &planpb.Expr_UnaryRangeExpr{
+			UnaryRangeExpr: &planpb.UnaryRangeExpr{
+				ColumnInfo: &planpb.ColumnInfo{FieldId: 105, DataType: schemapb.DataType_Int64},
+				Op:         planpb.OpType_GreaterThan,
+			},
+		},
+	}
+	textMatchLeaf := strUnary(106, schemapb.DataType_VarChar, planpb.OpType_TextMatch, "foo", false)
+	compareColsLeaf := &planpb.Expr{
+		Expr: &planpb.Expr_CompareExpr{
+			CompareExpr: &planpb.CompareExpr{
+				LeftColumnInfo:  &planpb.ColumnInfo{FieldId: 105, DataType: schemapb.DataType_Int64},
+				RightColumnInfo: &planpb.ColumnInfo{FieldId: 107, DataType: schemapb.DataType_Int64},
+				Op:              planpb.OpType_LessThan,
+			},
+		},
+	}
+
+	validCompound := &planpb.Expr{
+		Expr: &planpb.Expr_BinaryExpr{
+			BinaryExpr: &planpb.BinaryExpr{
+				Op:   planpb.BinaryExpr_LogicalAnd,
+				Left: strUnary(102, schemapb.DataType_VarChar, planpb.OpType_GreaterThan, "m", false),
+				Right: &planpb.Expr{
+					Expr: &planpb.Expr_BinaryExpr{
+						BinaryExpr: &planpb.BinaryExpr{
+							Op:    planpb.BinaryExpr_LogicalAnd,
+							Left:  intLeaf,
+							Right: strNull,
+						},
+					},
+				},
+			},
+		},
+	}
+	invalidCompoundWithTextMatch := &planpb.Expr{
+		Expr: &planpb.Expr_BinaryExpr{
+			BinaryExpr: &planpb.BinaryExpr{
+				Op:    planpb.BinaryExpr_LogicalAnd,
+				Left:  strUnary(102, schemapb.DataType_VarChar, planpb.OpType_Equal, "foo", false),
+				Right: textMatchLeaf,
+			},
+		},
+	}
+	invalidCompoundWithCompareCols := &planpb.Expr{
+		Expr: &planpb.Expr_BinaryExpr{
+			BinaryExpr: &planpb.BinaryExpr{
+				Op:    planpb.BinaryExpr_LogicalAnd,
+				Left:  strUnary(102, schemapb.DataType_VarChar, planpb.OpType_InnerMatch, "%abc%", false),
+				Right: compareColsLeaf,
+			},
+		},
+	}
+
+	for _, tc := range []struct {
+		name      string
+		indexType string
+		expr      *planpb.Expr
+		scalarIdx map[int64][]string
+		want      bool
+	}{
+		{"varchar_equal", "HNSW", strUnary(102, schemapb.DataType_VarChar, planpb.OpType_Equal, "cat", false), nil, true},
+		{"varchar_not_equal", "HNSW_SQ", strUnary(102, schemapb.DataType_VarChar, planpb.OpType_NotEqual, "cat", false), nil, true},
+		{"varchar_gt", "HNSW_PQ", strUnary(102, schemapb.DataType_VarChar, planpb.OpType_GreaterThan, "m", false), nil, true},
+		{"varchar_ge", "HNSW_PRQ", strUnary(102, schemapb.DataType_VarChar, planpb.OpType_GreaterEqual, "m", false), nil, true},
+		{"varchar_lt", "HNSW_RABITQ", strUnary(102, schemapb.DataType_VarChar, planpb.OpType_LessThan, "m", false), nil, true},
+		{"varchar_le", "AUTOINDEX", strUnary(102, schemapb.DataType_VarChar, planpb.OpType_LessEqual, "m", false), nil, true},
+		{"varchar_prefix_like", "HNSW", strUnary(102, schemapb.DataType_VarChar, planpb.OpType_PrefixMatch, "abc%", false), nil, true},
+		{"varchar_postfix_like", "HNSW", strUnary(102, schemapb.DataType_VarChar, planpb.OpType_PostfixMatch, "%abc", false), nil, true},
+		{"varchar_inner_like", "HNSW", strUnary(102, schemapb.DataType_VarChar, planpb.OpType_InnerMatch, "%abc%", false), nil, true},
+		{"varchar_multi_like", "HNSW", strUnary(102, schemapb.DataType_VarChar, planpb.OpType_Match, "a%b%c", false), nil, true},
+		{"varchar_regex", "HNSW", strUnary(102, schemapb.DataType_VarChar, planpb.OpType_RegexMatch, "^ab.*z$", false), nil, true},
+		{"varchar_binary_range", "HNSW", strBetween, nil, true},
+		{"string_term_in", "HNSW", strTerm, nil, true},
+		{"negated_string_in", "HNSW", &planpb.Expr{Expr: &planpb.Expr_UnaryExpr{UnaryExpr: &planpb.UnaryExpr{Op: planpb.UnaryExpr_Not, Child: strTerm}}}, nil, true},
+		{"compound_str_gt_and_indexed_int_and_null", "HNSW", validCompound, map[int64][]string{105: {"STL_SORT"}}, true},
+		{"indexed_stlsort_excluded", "HNSW", strUnary(102, schemapb.DataType_VarChar, planpb.OpType_Equal, "cat", false), map[int64][]string{102: {"STL_SORT"}}, false},
+		{"indexed_inverted_like_excluded", "HNSW", strUnary(102, schemapb.DataType_VarChar, planpb.OpType_InnerMatch, "%abc%", false), map[int64][]string{102: {"INVERTED"}}, false},
+		{"indexed_ngram_excluded", "HNSW", strUnary(102, schemapb.DataType_VarChar, planpb.OpType_InnerMatch, "%abc%", false), map[int64][]string{102: {"NGRAM"}}, false},
+		{"pk_varchar_excluded", "HNSW", strUnary(100, schemapb.DataType_VarChar, planpb.OpType_Equal, "pk_1", true), nil, false},
+		{"standalone_null_excluded", "HNSW", strNull, nil, false},
+		{"pure_numeric_excluded", "HNSW", intLeaf, nil, false},
+		{"compound_with_text_match_excluded", "HNSW", invalidCompoundWithTextMatch, nil, false},
+		{"compound_with_col_compare_excluded", "HNSW", invalidCompoundWithCompareCols, nil, false},
+		{"ivf_flat_excluded", "IVF_FLAT", strUnary(102, schemapb.DataType_VarChar, planpb.OpType_Equal, "cat", false), nil, false},
+		{"diskann_excluded", "DISKANN", strUnary(102, schemapb.DataType_VarChar, planpb.OpType_InnerMatch, "%abc%", false), nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := makeSearchReqWithPlan(t, &planpb.VectorANNS{
+				VectorType: planpb.VectorType_FloatVector,
+				FieldId:    101,
+				Predicates: tc.expr,
+				QueryInfo:  &planpb.QueryInfo{Topk: 20, GroupByFieldId: -1, SearchParams: `{"ef":64}`},
+			})
+			var scalarFn func(int64) []string
+			if tc.scalarIdx != nil {
+				scalarFn = func(fid int64) []string { return tc.scalarIdx[fid] }
+			}
+			got, err := ResolveSearchFilterStrategy(context.Background(), req, nil, tc.indexType, scalarFn)
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, got)
+
+			var outPlan planpb.PlanNode
+			require.NoError(t, proto.Unmarshal(req.GetReq().GetSerializedExprPlan(), &outPlan))
+			sp := outPlan.GetVectorAnns().GetQueryInfo().GetSearchParams()
+			if tc.want {
+				assert.Contains(t, sp, `"__auto_in_filter":true`)
+				// Sample row count is delegated to C++ OffsetPredicate::SampleFilterRatio default.
+				assert.NotContains(t, sp, common.AutoInFilterSampleRowsKey)
+			} else {
+				assert.NotContains(t, sp, common.AutoInFilterKey)
+			}
+		})
+	}
+
+	// 2. Explicit hints ("disable", "iterative_filter", "in_filter") take precedence over built-in default
+	for _, tc := range []struct {
+		hint     string
+		wantSkip bool
+	}{
+		{"disable", false},
+		{"iterative_filter", false},
+		{"in_filter", true},
+	} {
+		req := makeSearchReqWithPlan(t, &planpb.VectorANNS{
+			VectorType: planpb.VectorType_FloatVector,
+			FieldId:    101,
+			Predicates: validCompound,
+			QueryInfo:  &planpb.QueryInfo{Topk: 20, GroupByFieldId: -1, Hints: tc.hint, SearchParams: `{"ef":64}`},
+		})
+		got, err := ResolveSearchFilterStrategy(context.Background(), req, nil, "HNSW", nil)
+		require.NoError(t, err)
+		assert.Equal(t, tc.wantSkip, got, "hint=%s", tc.hint)
+	}
+
+	// 3. When an external InFilterQueryHook is registered (closed-source plugin) with autoFilterStrategy.enable=false,
+	//    empty hint stays strictly on Pre-Filter even for unindexed VarChar predicates.
+	externalHook := &fakePolicyQueryHook{allowAutoInFilter: true}
+	closedReq := makeSearchReqWithPlan(t, &planpb.VectorANNS{
+		VectorType: planpb.VectorType_FloatVector,
+		FieldId:    101,
+		Predicates: strUnary(102, schemapb.DataType_VarChar, planpb.OpType_Equal, "cat", false),
+		QueryInfo:  &planpb.QueryInfo{Topk: 20, GroupByFieldId: -1, SearchParams: `{"ef":64}`},
+	})
+	skipClosed, err := ResolveSearchFilterStrategy(context.Background(), closedReq, externalHook, "HNSW", nil)
+	require.NoError(t, err)
+	assert.False(t, skipClosed)
+
+	// 4. Built-in segment guardrails: 0.70 threshold, >= 20000 segment rows, >= 20*topK expected matches, and hot reload
+	assert.True(t, EvaluateBuiltinSegmentInFilter(extension.SegmentInFilterInput{SampledFilterRatio: 0.0, SegmentRows: 500000, TopK: 100}))
+	assert.True(t, EvaluateBuiltinSegmentInFilter(extension.SegmentInFilterInput{SampledFilterRatio: 0.70, SegmentRows: 500000, TopK: 100}))
+	assert.False(t, EvaluateBuiltinSegmentInFilter(extension.SegmentInFilterInput{SampledFilterRatio: 0.71, SegmentRows: 500000, TopK: 100}))
+	assert.False(t, EvaluateBuiltinSegmentInFilter(extension.SegmentInFilterInput{SampledFilterRatio: 0.20, SegmentRows: 19999, TopK: 10}))
+	assert.False(t, EvaluateBuiltinSegmentInFilter(extension.SegmentInFilterInput{SampledFilterRatio: 0.65, SegmentRows: 50000, TopK: 1000}))
+
+	require.NoError(t, pt.Save(pt.QueryNodeCfg.BuiltinInFilterMaxRatio.Key, "0.80"))
+	assert.True(t, EvaluateBuiltinSegmentInFilter(extension.SegmentInFilterInput{SampledFilterRatio: 0.78, SegmentRows: 500000, TopK: 100}))
+	assert.False(t, EvaluateBuiltinSegmentInFilter(extension.SegmentInFilterInput{SampledFilterRatio: 0.82, SegmentRows: 500000, TopK: 100}))
+
+	require.NoError(t, pt.Save(pt.QueryNodeCfg.BuiltinInFilterEnable.Key, "false"))
+	assert.False(t, EvaluateBuiltinSegmentInFilter(extension.SegmentInFilterInput{SampledFilterRatio: 0.20, SegmentRows: 500000, TopK: 100}))
+}

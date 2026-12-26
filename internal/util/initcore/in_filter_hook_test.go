@@ -67,4 +67,22 @@ func TestMilvusDecideSegmentInFilterSafety(t *testing.T) {
 		fn: func(extension.SegmentInFilterInput) bool { panic("boom") },
 	})
 	assert.False(t, bool(milvusDecideSegmentInFilter(0.5, 2000000, 100, false)))
+
+	// When no external hook is registered (open-source default), built-in segment guardrails apply.
+	oldBuiltin := pt.QueryNodeCfg.BuiltinInFilterEnable.GetValue()
+	oldRatio := pt.QueryNodeCfg.BuiltinInFilterMaxRatio.GetValue()
+	t.Cleanup(func() {
+		_ = pt.Save(pt.QueryNodeCfg.BuiltinInFilterEnable.Key, oldBuiltin)
+		_ = pt.Save(pt.QueryNodeCfg.BuiltinInFilterMaxRatio.Key, oldRatio)
+	})
+	require.NoError(t, pt.Save(pt.QueryNodeCfg.BuiltinInFilterEnable.Key, "true"))
+	require.NoError(t, pt.Save(pt.QueryNodeCfg.BuiltinInFilterMaxRatio.Key, "0.70"))
+	optimizers.SetActiveInFilterHookForTest(nil)
+
+	assert.True(t, bool(milvusDecideSegmentInFilter(0.65, 1000000, 10, false)))
+	assert.False(t, bool(milvusDecideSegmentInFilter(0.75, 1000000, 10, false)))
+	// Small segment (< 20,000 rows) falls back to pre-filter
+	assert.False(t, bool(milvusDecideSegmentInFilter(0.20, 10000, 10, false)))
+	// Very large topK relative to eligible rows falls back to pre-filter / BF
+	assert.False(t, bool(milvusDecideSegmentInFilter(0.65, 50000, 1000, false)))
 }
