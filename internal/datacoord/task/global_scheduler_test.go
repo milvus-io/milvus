@@ -93,6 +93,42 @@ func TestGlobalScheduler_GetPendingTaskCountIsScopedByTaskType(t *testing.T) {
 	assert.Equal(t, 1, scheduler.GetPendingTaskCount(taskcommon.Index))
 }
 
+func TestGlobalScheduler_PendingIndexLifecycle(t *testing.T) {
+	cluster := session.NewMockCluster(t)
+	cluster.EXPECT().QuerySlot().Return(map[int64]*session.WorkerSlots{1: {AvailableSlots: 1}}).Once()
+	s := NewGlobalTaskScheduler(context.Background(), cluster).(*globalTaskScheduler)
+	defer s.Stop()
+	task := NewMockTask(t)
+	state := taskcommon.Init
+	task.EXPECT().GetTaskID().Return(1)
+	task.EXPECT().GetTaskType().Return(taskcommon.Index)
+	task.EXPECT().GetTaskState().RunAndReturn(func() taskcommon.State { return state })
+	task.EXPECT().SetTaskTime(mock.Anything, mock.Anything).Return()
+	task.EXPECT().GetTaskSlot().Return(1)
+	task.EXPECT().GetTaskResource().Return(taskcommon.Resource{CPU: 1, Memory: 1})
+	task.EXPECT().CreateTaskOnWorker(mock.Anything, mock.Anything, mock.Anything).Run(func(int64, session.Cluster, taskcommon.Resource) {
+		assert.Equal(t, 1, s.GetPendingTaskCount(taskcommon.Index), "Pop must not release capacity")
+		state = taskcommon.InProgress
+	}).Once()
+	task.EXPECT().QueryTaskOnWorker(cluster).Run(func(session.Cluster) {
+		state = taskcommon.Init
+	}).Once()
+	s.Enqueue(task)
+	s.Enqueue(task)
+	require.Equal(t, 1, s.GetPendingTaskCount(taskcommon.Index))
+	s.schedule()
+	require.Zero(t, s.GetPendingTaskCount(taskcommon.Index))
+	s.check()
+	require.Equal(t, 1, s.GetPendingTaskCount(taskcommon.Index))
+	s.RemoveTask(1)
+	s.RemoveTask(1)
+	require.Zero(t, s.GetPendingTaskCount(taskcommon.Index))
+	state = taskcommon.InProgress
+	s.Enqueue(task)
+	s.RemoveTask(1)
+	require.Zero(t, s.GetPendingTaskCount(taskcommon.Index))
+}
+
 func TestGlobalScheduler_GetPendingTaskCountIncludesBackoff(t *testing.T) {
 	pt := paramtable.Get()
 	pt.Save(pt.DataCoordCfg.TaskRetryBackoffInterval.Key, "60")
@@ -1366,6 +1402,7 @@ func TestGlobalScheduler_CoordinatorCompletionWithoutWorkers(t *testing.T) {
 	scheduler.localWG.Wait()
 	assert.Equal(t, []int64{1}, scheduler.pendingTasks.TaskIDs(), "metadata failure keeps the task pending")
 	assert.Equal(t, 1, attempts, "no retry loop within a round")
+	assert.Equal(t, 1, scheduler.GetPendingTaskCount(taskcommon.Index))
 	scheduler.backoffs.Remove(1)
 	scheduler.schedule()
 	scheduler.localWG.Wait()
@@ -1373,6 +1410,7 @@ func TestGlobalScheduler_CoordinatorCompletionWithoutWorkers(t *testing.T) {
 	assert.False(t, scheduler.runningTasks.Contain(1))
 	assert.False(t, scheduler.localTasks.Contain(1))
 	assert.Equal(t, 2, attempts)
+	assert.Zero(t, scheduler.GetPendingTaskCount(taskcommon.Index))
 	local.AssertNotCalled(t, "GetTaskResource")
 	local.AssertNotCalled(t, "CreateTaskOnWorker", mock.Anything, mock.Anything, mock.Anything)
 }

@@ -443,6 +443,29 @@ func TestComponentParam_DataCoordBumpSchemaVersionCompactionParams(t *testing.T)
 	assert.EqualValues(t, 1, params.DataCoordCfg.BumpSchemaVersionCompactionSlotUsage.GetAsInt64())
 }
 
+func TestComponentParam_IndexTaskPendingLimit(t *testing.T) {
+	Init()
+	params := Get()
+	limit := &params.DataCoordCfg.IndexTaskPendingLimit
+	t.Cleanup(func() { params.Reset(limit.Key) })
+
+	for _, tc := range []struct {
+		raw  string
+		want int
+	}{
+		{"17", 17},
+		{"4096x", 4096},
+		{"0", 0},
+		{"", 4096},
+		{"-1", -1},
+		{"9223372036854775808", 4096},
+		{"-42", -42},
+	} {
+		require.NoError(t, params.Save(limit.Key, tc.raw))
+		require.Equal(t, tc.want, limit.GetAsInt(), "raw=%q", tc.raw)
+	}
+}
+
 func TestComponentParam_MaxInProgressIndexTasks(t *testing.T) {
 	Init()
 	params := Get()
@@ -2140,6 +2163,12 @@ func TestComponentParam(t *testing.T) {
 		assert.Equal(t, 500*time.Second, Params.TaskCheckInterval.GetAsDuration(time.Second))
 		params.Save("datacoord.statsTaskTriggerCount", "3")
 		assert.Equal(t, 3, Params.SortCompactionTriggerCount.GetAsInt())
+		assert.Equal(t, "dataCoord.indexTaskPendingLimit", Params.IndexTaskPendingLimit.Key)
+		assert.Equal(t, 4096, Params.IndexTaskPendingLimit.GetAsInt())
+		for _, value := range []int{5, 1, 0, -1, 10} {
+			params.Save(Params.IndexTaskPendingLimit.Key, strconv.Itoa(value))
+			assert.Equal(t, value, Params.IndexTaskPendingLimit.GetAsInt())
+		}
 		// The stats admission limit is independent from the sort compaction trigger count.
 		assert.Equal(t, 100, Params.StatsTaskPendingLimit.GetAsInt())
 		params.Save("datacoord.statsTaskPendingLimit", "7")

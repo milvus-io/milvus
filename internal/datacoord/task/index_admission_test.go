@@ -301,10 +301,14 @@ func TestIndexAdmissionConcurrentReservations(t *testing.T) {
 	// All three RPCs are in flight. A second round must not spend their slots.
 	s.schedule()
 	assert.Zero(t, s.runningTasks.Len())
+	// Reservations leave the heap but stay pending until worker acceptance.
+	assert.Equal(t, 20-capacity, s.pendingTasks.TaskCountByType(taskcommon.Index))
+	assert.Equal(t, 20, s.GetPendingTaskCount(taskcommon.Index))
 	unblock()
 	<-done
 	require.EqualValues(t, capacity, started.Load())
 	require.Equal(t, 20-capacity, s.pendingTasks.TaskCount())
+	require.Equal(t, 20-capacity, s.GetPendingTaskCount(taskcommon.Index))
 }
 
 func TestIndexAdmissionStaleCallback(t *testing.T) {

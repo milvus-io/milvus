@@ -1222,6 +1222,7 @@ dataCoord:
   # sorted requires physical ordering and uses the existing sort scheduler.
   # none disables the PK readiness gate and keeps existing sort scheduling.
   segmentPKReadyPolicy: auto
+  indexTaskPendingLimit: 4096 # Pause new index builds at this many pending index tasks. Non-positive values disable the limit. Recovery and retries are never capped. Lowering the limit does not cancel existing tasks.
   jsonShreddingMaxColumns: 1024 # the max number of columns to shred
   jsonShreddingRatioThreshold: 0.3 # the ratio threshold to shred
   jsonShreddingWriteBatchSize: 81920 # the batch size to write; values must be positive, otherwise the default is used
