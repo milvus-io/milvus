@@ -1000,6 +1000,73 @@ TEST_P(QueryAggTest, PercentilePlanMarksPayloadQuotaScope) {
     EXPECT_FALSE(sum_plan->plan_node_->has_percentile_);
 }
 
+// Partial groups are not the query result. The output limit applies to the page
+// that the Proxy returns, so it must not reject them in either segment type.
+TEST(QueryAggOutputLimit, PartialGroupsAreNotChargedInAnySegmentType) {
+    constexpr int64_t num_rows = 50;
+    constexpr int64_t output_limit = 65536;
+    auto schema = std::make_shared<Schema>();
+    schema->AddDebugField(
+        "vec", DataType::VECTOR_FLOAT, 4, knowhere::metric::L2);
+    auto pk_id = schema->AddDebugField("id", DataType::INT64);
+    auto service_id = schema->AddDebugField("service", DataType::VARCHAR);
+    schema->set_primary_field_id(pk_id);
+
+    std::set<std::string> services;
+    auto raw_data = DataGen(schema, num_rows);
+    for (auto& field : *raw_data.raw_->mutable_fields_data()) {
+        if (field.field_id() != service_id.get()) {
+            continue;
+        }
+        auto* data =
+            field.mutable_scalars()->mutable_string_data()->mutable_data();
+        data->Clear();
+        for (int64_t row = 0; row < num_rows; ++row) {
+            auto service = std::to_string(row) + std::string(2048, 'x');
+            data->Add(std::string(service));
+            services.insert(std::move(service));
+        }
+    }
+    ASSERT_EQ(static_cast<int64_t>(services.size()), num_rows);
+
+    auto sealed = CreateSealedWithFieldDataLoaded(schema, raw_data);
+    auto growing = CreateGrowingSegment(schema, empty_index_meta);
+    growing->Insert(growing->PreInsert(num_rows),
+                    num_rows,
+                    raw_data.row_ids_.data(),
+                    raw_data.timestamps_.data(),
+                    raw_data.SharedRaw());
+
+    proto::plan::PlanNode plan_node;
+    auto* query = plan_node.mutable_query();
+    query->set_limit(num_rows);
+    query->add_group_by_field_ids(service_id.get());
+    query->add_aggregates()->set_op(proto::plan::count);
+    auto plan =
+        milvus::query::ProtoParser(schema).CreateRetrievePlan(plan_node);
+
+    for (const SegmentInterface* segment :
+         {static_cast<const SegmentInterface*>(growing.get()),
+          static_cast<const SegmentInterface*>(sealed.get())}) {
+        SCOPED_TRACE(segment->type() == SegmentType::Growing ? "growing"
+                                                             : "sealed");
+        std::unique_ptr<proto::segcore::RetrieveResults> result;
+        ASSERT_NO_THROW(
+            result = segment->Retrieve(
+                nullptr, plan.get(), MAX_TIMESTAMP, output_limit, false));
+        EXPECT_GT(static_cast<int64_t>(result->ByteSizeLong()), output_limit);
+        ASSERT_EQ(result->fields_data_size(), 2);
+        const auto& keys = result->fields_data(0).scalars().string_data();
+        const auto& counts = result->fields_data(1).scalars().long_data();
+        EXPECT_EQ(std::set<std::string>(keys.data().begin(), keys.data().end()),
+                  services);
+        ASSERT_EQ(counts.data_size(), num_rows);
+        for (auto count : counts.data()) {
+            EXPECT_EQ(count, 1);
+        }
+    }
+}
+
 TEST_P(QueryAggTest, PercentileCandidateScanDropsEmptyGroups) {
     const bool nullable = GetParam();
     auto group_id = field_map_[int64_field];
