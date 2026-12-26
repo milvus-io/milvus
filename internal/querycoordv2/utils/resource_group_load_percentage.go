@@ -305,9 +305,8 @@ func ReplicaLoadPercentagesByResourceGroup(
 	// used.
 	if m.CalculateLoadPercentage(ctx, collectionID) < 0 {
 		// Defense in depth, not a tolerance this function can promise:
-		// GlobalFailedLoadCache is the LAST piece initQueryCoord wires and
 		// Get dereferences a nil receiver, so a caller reaching a Server
-		// mid-Init would panic here. Server's own entry point gates on
+		// before initQueryCoord creates GlobalFailedLoadCache would panic here. Server's own entry point gates on
 		// CheckHealthy, which is what actually orders this against Init; the
 		// check below only keeps a direct utils-level caller (the observers,
 		// and the tests) from panicking. In that window the collection reads
