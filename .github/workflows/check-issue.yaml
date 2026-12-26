@@ -15,8 +15,6 @@ jobs:
       issues: write
     timeout-minutes: 20
     steps:
-      - name: Checkout
-        uses: actions/checkout@v2
       - name: Check Issue
         shell: bash
         run: |
