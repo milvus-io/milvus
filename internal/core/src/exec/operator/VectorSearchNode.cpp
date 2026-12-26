@@ -36,6 +36,7 @@
 #include "exec/expression/Utils.h"
 #include "exec/operator/Utils.h"
 #include "index/contracts/query/IVectorReader.h"
+#include "log/Log.h"
 #include "monitor/Monitor.h"
 #include "query/Utils.h"
 #include "opentelemetry/trace/span.h"
@@ -79,7 +80,7 @@ PhyVectorSearchNode::PhyVectorSearchNode(
     // concurrent insert can publish rows between this point and the kernel's
     // read, and those rows are neither acknowledged nor visible to this query.
     // Sealed indexes are immutable and keep their empty-bitset fast path.
-    if (segment_->type() == SegmentType::Growing) {
+    if (segment_ != nullptr && segment_->type() == SegmentType::Growing) {
         search_info_.active_count_ = active_count_;
     }
 }
@@ -108,6 +109,38 @@ PhyVectorSearchNode::GetOutput() {
     WaitPrefetch();
     span.SetAttribute("search_type", search_info_.metric_type_);
     span.SetAttribute("topk", search_info_.topk_);
+    if (segment_ != nullptr) {
+        span.SetAttribute("segment_id", segment_->get_segment_id());
+    }
+    const auto& predicate = query_context_->offset_predicate;
+    const bool is_iterative_filter =
+        search_info_.iterative_filter_execution && !search_info_.has_group_by();
+    const char* filter_strategy_label = "none";
+    if (predicate != nullptr) {
+        filter_strategy_label = "in_filter";
+        milvus::monitor::internal_core_search_filter_strategy_in_filter_total
+            .Increment();
+    } else if (is_iterative_filter) {
+        filter_strategy_label = "iterative_filter";
+        milvus::monitor::
+            internal_core_search_filter_strategy_iterative_filter_total
+                .Increment();
+        LOG_DEBUG(
+            "[in_filter] segment={} mode=explicit decision=iterative_filter "
+            "rows={} topk={}",
+            segment_ != nullptr ? segment_->get_segment_id() : -1,
+            active_count_,
+            search_info_.topk_);
+    } else if (query_context_->in_filter_fallback) {
+        filter_strategy_label = "pre_fallback";
+        milvus::monitor::internal_core_search_filter_strategy_pre_fallback_total
+            .Increment();
+    } else if (query_context_->has_scalar_filter) {
+        filter_strategy_label = "pre_filter";
+        milvus::monitor::internal_core_search_filter_strategy_pre_filter_total
+            .Increment();
+    }
+    span.SetAttribute("filter_strategy", filter_strategy_label);
 
     std::chrono::high_resolution_clock::time_point vector_start =
         std::chrono::high_resolution_clock::now();
@@ -164,6 +197,7 @@ PhyVectorSearchNode::GetOutput() {
 
             query_context_->set_active_element_count(element_bitset.size());
             if (element_bitset.empty()) {
+                span.SetAttribute("result_count", 0);
                 query_context_->set_search_result(
                     empty_search_result(num_queries, ph.element_level_));
                 return input_;
@@ -180,6 +214,7 @@ PhyVectorSearchNode::GetOutput() {
         TargetBitmapView view(col_input->GetRawData(), col_input->size());
 
         if (view.all()) {
+            span.SetAttribute("result_count", 0);
             auto search_result = empty_search_result(num_queries);
             search_result.total_data_cnt_ = data_cnt;
             search_result.element_level_ = ph.element_level_;
@@ -199,7 +234,6 @@ PhyVectorSearchNode::GetOutput() {
         !search_view.empty()) {
         search_result.vector_search_filter_owner_ = GetColumnVector(input_);
     }
-    const auto& predicate = query_context_->offset_predicate;
     auto op_context = query_context_->get_op_context();
     if (predicate != nullptr) {
         search_view.attach_in_filter(&predicate->view());
