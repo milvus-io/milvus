@@ -298,24 +298,44 @@ func (it *indexBuildTask) createBuilder(ctx context.Context) error {
 
 	indexType := it.newIndexParams[common.IndexTypeKey]
 	var fieldDataSize uint64
+	var indexFieldDataSize uint64
 
-	// Dense vector sizes also determine the index read budget.
-	dim := uint64(it.req.GetDim())
+	// Dense vector sizes also determine the index read budget. When MRL is
+	// active, keep source_dim for reading raw rows while deriving DiskANN and
+	// Knowhere index budgets from mrl_dim.
+	sourceDim := it.req.GetDim()
+	effectiveDim := sourceDim
+	switch it.req.GetField().GetDataType() {
+	case schemapb.DataType_FloatVector, schemapb.DataType_Float16Vector, schemapb.DataType_BFloat16Vector:
+		var err error
+		effectiveDim, err = indexparams.ResolveEffectiveMRLDim(it.newIndexParams, sourceDim)
+		if err != nil {
+			log.Warn(ctx, "failed to resolve MRL dim for build budget", mlog.Err(err))
+			return err
+		}
+	}
+	dim := uint64(sourceDim)
+	effDim := uint64(effectiveDim)
 	numRows := uint64(it.req.GetNumRows())
 	switch it.req.GetField().GetDataType() {
 	case schemapb.DataType_BinaryVector:
 		fieldDataSize = dim / 8 * numRows
+		indexFieldDataSize = fieldDataSize
 	case schemapb.DataType_Int8Vector:
 		fieldDataSize = dim * numRows
+		indexFieldDataSize = fieldDataSize
 	case schemapb.DataType_FloatVector:
 		fieldDataSize = dim * numRows * 4
+		indexFieldDataSize = effDim * numRows * 4
 	case schemapb.DataType_Float16Vector, schemapb.DataType_BFloat16Vector:
 		fieldDataSize = dim * numRows * 2
+		indexFieldDataSize = effDim * numRows * 2
 	case schemapb.DataType_ArrayOfVector:
 		fieldDataSize = getFieldDataSizeFromBinlogs(it.req.GetInsertLogs(), it.req.GetField().GetFieldID())
+		indexFieldDataSize = fieldDataSize
 	}
 	if vecindexmgr.GetVecIndexMgrInstance().IsDiskANN(indexType) {
-		if err := indexparams.SetDiskIndexBuildParams(it.newIndexParams, int64(fieldDataSize)); err != nil {
+		if err := indexparams.SetDiskIndexBuildParams(it.newIndexParams, int64(indexFieldDataSize)); err != nil {
 			log.Warn(ctx, "failed to fill disk index params", mlog.Err(err))
 			return err
 		}
@@ -323,7 +343,7 @@ func (it *indexBuildTask) createBuilder(ctx context.Context) error {
 
 	// system resource-related parameters, such as memory limits, CPU limits, and disk limits, are appended here to the parameter list
 	if vecindexmgr.GetVecIndexMgrInstance().IsVecIndex(indexType) && paramtable.Get().KnowhereConfig.Enable.GetAsBool() {
-		it.newIndexParams, _ = paramtable.Get().KnowhereConfig.MergeResourceParams(fieldDataSize, paramtable.BuildStage, it.newIndexParams)
+		it.newIndexParams, _ = paramtable.Get().KnowhereConfig.MergeResourceParams(indexFieldDataSize, paramtable.BuildStage, it.newIndexParams)
 	}
 
 	storageConfig := &indexcgopb.StorageConfig{

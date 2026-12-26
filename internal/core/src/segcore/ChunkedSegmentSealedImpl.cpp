@@ -52,6 +52,7 @@
 #include "NamedType/named_type_impl.hpp"
 #include "Types.h"
 #include "Utils.h"
+#include "segcore/indexing/ChunkedColumnDataView.h"
 #include "arrow/array.h"
 #include "arrow/result.h"
 #include "arrow/table.h"
@@ -106,6 +107,7 @@
 #include "index/scalar/text/TextIndexReader.h"
 #include "index/Utils.h"
 #include "index/contracts/query/IVectorReader.h"
+#include "index/vector/KnowhereEngine.h"
 #include "index/vector/VectorLoadResource.h"
 #include "knowhere/comp/index_param.h"
 #include "knowhere/dataset.h"
@@ -4623,15 +4625,23 @@ ChunkedSegmentSealedImpl::vector_search(SearchInfo& search_info,
         milvus::tracer::AddEvent(
             "finish_searching_vector_temperate_binlog_index");
     } else if (get_bit(snapshot->index_ready_bitset, field_id)) {
-        if (search_info.global_refine_enable_ &&
-            IsIndexRefineEnabledLocked(op_context, field_id, runtime)) {
-            search_info.topk_ =
-                bitset.is_bitmap()
-                    ? GetEffectiveSearchTopk(search_info)
-                    : std::max<int64_t>(search_info.topk_,
-                                        static_cast<int64_t>(std::ceil(
-                                            search_info.search_topk_ratio_ *
-                                            search_info.topk_)));
+        if (search_info.global_refine_enable_) {
+            if (IsIndexRefineEnabledLocked(op_context, field_id, runtime)) {
+                search_info.topk_ =
+                    bitset.is_bitmap()
+                        ? GetEffectiveSearchTopk(search_info)
+                        : std::max<int64_t>(search_info.topk_,
+                                            static_cast<int64_t>(std::ceil(
+                                                search_info.search_topk_ratio_ *
+                                                search_info.topk_)));
+            } else if (search_info.search_params_.contains("skip_refine") &&
+                       search_info.search_params_["skip_refine"].is_boolean() &&
+                       search_info.search_params_["skip_refine"].get<bool>()) {
+                // Deferred global refinement will not re-score this segment
+                // (for example, MRL wrapping a refine-capable base index), so
+                // keep the base index's local refinement enabled.
+                search_info.search_params_["skip_refine"] = false;
+            }
         }
         auto index_reader = CreateIndexReader(op_context, runtime, field_id);
         AssertInfo(index_reader,
@@ -4642,6 +4652,8 @@ ChunkedSegmentSealedImpl::vector_search(SearchInfo& search_info,
         AssertInfo(reader != nullptr,
                    "vector reader capabilities are incomplete for field {}",
                    field_id.get());
+        ScopedChunkedColumnBinding column_binding(
+            field_id, get_chunk_column(runtime, field_id));
         query::SearchOnSealedIndex(field_meta,
                                    *reader,
                                    search_info,
@@ -8962,16 +8974,22 @@ ChunkedSegmentSealedImpl::generate_interim_index(
                                                  value_type,
                                                  interim_index_type,
                                                  index_metric);
+        const auto mrl = is_sparse ? index::MRLConfig{}
+                                   : index::ResolveMRLConfig(build_config, dim);
         bool has_raw_data = false;
-        if (is_sparse || field_meta.get_data_type() == DataType::VECTOR_FLOAT) {
-            has_raw_data = knowhere::IndexStaticFaced<float>::HasRawData(
-                interim_index_type, index_version, build_config);
-        } else if (field_meta.get_data_type() == DataType::VECTOR_FLOAT16) {
-            has_raw_data = knowhere::IndexStaticFaced<float16>::HasRawData(
-                interim_index_type, index_version, build_config);
-        } else if (field_meta.get_data_type() == DataType::VECTOR_BFLOAT16) {
-            has_raw_data = knowhere::IndexStaticFaced<bfloat16>::HasRawData(
-                interim_index_type, index_version, build_config);
+        if (!mrl.enabled) {
+            if (is_sparse ||
+                field_meta.get_data_type() == DataType::VECTOR_FLOAT) {
+                has_raw_data = knowhere::IndexStaticFaced<float>::HasRawData(
+                    interim_index_type, index_version, build_config);
+            } else if (field_meta.get_data_type() == DataType::VECTOR_FLOAT16) {
+                has_raw_data = knowhere::IndexStaticFaced<float16>::HasRawData(
+                    interim_index_type, index_version, build_config);
+            } else if (field_meta.get_data_type() ==
+                       DataType::VECTOR_BFLOAT16) {
+                has_raw_data = knowhere::IndexStaticFaced<bfloat16>::HasRawData(
+                    interim_index_type, index_version, build_config);
+            }
         }
 
         if (committer != nullptr) {
@@ -12131,11 +12149,22 @@ ChunkedSegmentSealedImpl::LoadBatchIndexes(
                             field_id.get(),
                             load_index_info_ptr->index_files.size());
 
+                        storage::VectorDataViewScope vector_data_view_scope;
+                        if (IsVectorDataType(load_index_info_ptr->field_type)) {
+                            vector_data_view_scope =
+                                CreateScopedChunkedColumnDataViewScope(
+                                    field_id);
+                        }
+
                         if (load_index_info_ptr->use_lazy_slot) {
-                            PrepareLazySealedIndexSlot(*load_index_info_ptr);
+                            PrepareLazySealedIndexSlot(
+                                *load_index_info_ptr,
+                                std::move(vector_data_view_scope));
                         } else {
-                            LoadIndexData(
-                                trace_ctx, load_index_info_ptr, op_ctx);
+                            LoadIndexData(trace_ctx,
+                                          load_index_info_ptr,
+                                          op_ctx,
+                                          std::move(vector_data_view_scope));
                         }
 
                         // RuntimeResourceState and staged PublishedSegmentState are

@@ -18,6 +18,7 @@ package index
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -45,6 +46,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/workerpb"
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
+	"github.com/milvus-io/milvus/pkg/v3/util/indexparams"
 	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 	"github.com/milvus-io/milvus/pkg/v3/util/metric"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -453,6 +455,62 @@ func (suite *IndexBuildTaskSuite) TestFieldSizeReachesCreateIndex() {
 		suite.Equal(req.GetReadBasisBytes()/params.CommonCfg.ReadBatchCount.GetAsInt64(), captured.GetReadBatchBytes())
 		suite.Equal(req.GetNumRows(), captured.GetNumRows())
 	}
+}
+
+func (suite *IndexBuildTaskSuite) TestDiskANNMRLBuildBudgetsUseMRLDim() {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	params := suite.newIndexBuildParams()
+	params.Save(params.KnowhereConfig.Enable.Key, "true")
+	defer mockey.Mock(paramtable.Get).Return(params).Build().UnPatch()
+
+	var captured *indexcgopb.BuildIndexInfo
+	patch := mockey.Mock(indexcgowrapper.CreateIndexBuilder).To(
+		func(_ context.Context, info *indexcgopb.BuildIndexInfo) (indexcgowrapper.PreparedIndex, error) {
+			captured = info
+			return &emptyIndex{}, nil
+		}).Build()
+	defer patch.UnPatch()
+
+	const (
+		numRows   = int64(1 << 16)
+		sourceDim = int64(2048)
+		mrlDim    = int64(64)
+	)
+	req := &workerpb.CreateJobRequest{
+		BuildID:       1,
+		NumRows:       numRows,
+		Dim:           sourceDim,
+		Field:         &schemapb.FieldSchema{FieldID: 102, Name: "vec", DataType: schemapb.DataType_FloatVector},
+		StorageConfig: &indexpb.StorageConfig{StorageType: "minio"},
+	}
+	task := NewIndexBuildTask(ctx, cancel, req, nil, NewTaskManager(ctx), nil, nil, taskcommon.Resource{})
+	task.newIndexParams = map[string]string{
+		common.IndexTypeKey:                   "DISKANN",
+		common.MRLDimKey:                      "64",
+		indexparams.NumBuildThreadRatioKey:    "1.0",
+		indexparams.PQCodeBudgetRatioKey:      "0.125",
+		indexparams.SearchCacheBudgetRatioKey: "0.1",
+	}
+	task.newTypeParams = map[string]string{common.DimKey: "2048"}
+	task.tr = timerecord.NewTimeRecorder("test-diskann-mrl-budgets")
+	suite.Require().NoError(task.createBuilder(ctx))
+	suite.Require().NotNil(captured)
+
+	// Raw reading and C++ build metadata stay on source_dim.
+	sourceFieldSize := sourceDim * numRows * 4
+	suite.Equal(sourceDim, captured.GetDim())
+	suite.Equal(sourceFieldSize/params.CommonCfg.ReadBatchCount.GetAsInt64(), captured.GetReadBatchBytes())
+
+	// DiskANN PQ/cache budgets and vec_field_size_gb derive from mrl_dim.
+	mrlFieldSize := mrlDim * numRows * 4
+	gotParams := make(map[string]string, len(captured.GetIndexParams()))
+	for _, kv := range captured.GetIndexParams() {
+		gotParams[kv.GetKey()] = kv.GetValue()
+	}
+	suite.Equal(fmt.Sprintf("%f", float32(mrlFieldSize)*float32(0.125)/(1<<30)), gotParams[indexparams.PQCodeBudgetKey])
+	suite.Equal(fmt.Sprintf("%f", float32(mrlFieldSize)*float32(0.1)/(1<<30)), gotParams[indexparams.SearchCacheBudgetKey])
+	suite.Equal(fmt.Sprintf("%f", float32(mrlFieldSize)/(1<<30)), gotParams[paramtable.VecFieldSizeKey])
 }
 
 func (suite *IndexBuildTaskSuite) TestMaxConnectionsReachesCreateIndex() {

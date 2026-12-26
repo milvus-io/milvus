@@ -19,6 +19,7 @@
 #include <filesystem>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -29,6 +30,20 @@
 #include "knowhere/binaryset.h"
 
 namespace milvus::index {
+namespace {
+
+constexpr std::string_view kMRLMeta = "MRL_META";
+constexpr std::string_view kMRLBasePrefix = "MRL_BASE__";
+constexpr std::string_view kMRLRefinePrefix = "MRL_REFINE__";
+
+bool
+IsSupportedDiskSidecar(std::string_view name) {
+    return name == kMRLMeta || name.starts_with(kMRLBasePrefix) ||
+           name.starts_with(kMRLRefinePrefix);
+}
+
+}  // namespace
+
 VectorDiskArtifact::VectorDiskArtifact(
     std::unique_ptr<KnowhereEngine> engine,
     std::shared_ptr<VectorDiskBuildFileManager> file_manager)
@@ -59,15 +74,25 @@ VectorDiskArtifact::Serialize(storage::FileSink& sink) const {
                       "failed to serialize disk vector index: {}",
                       knowhere::Status2String(status));
         }
-        AssertInfo(entries.binary_map_.empty(),
-                   "disk vector index unexpectedly returned in-memory "
-                   "serialized entries");
+        for (const auto& [name, entry] : entries.binary_map_) {
+            AssertInfo(IsSupportedDiskSidecar(name),
+                       "disk vector index returned unsupported sidecar {}",
+                       name);
+            AssertInfo(entry != nullptr && entry->size >= 0 &&
+                           (entry->size == 0 || entry->data != nullptr),
+                       "disk vector index returned invalid sidecar {}",
+                       name);
+        }
         auto output = file_manager_->TakeOutput();
         files = file_manager_->LocalFiles();
         AssertInfo(!output.empty() || !files.empty(),
                    "vector disk artifact has no completed output");
         // Transfer complete buffers to the sink. A failed attempt discards its
         // output; the retained engine can serialize again into a fresh sink.
+        for (const auto& [name, entry] : entries.binary_map_) {
+            sink.WriteEntry(
+                name, entry->data.get(), static_cast<size_t>(entry->size));
+        }
         for (auto& [path, buffer] : output) {
             sink.WriteRawEntry(std::filesystem::path(path).filename().string(),
                                std::move(buffer));

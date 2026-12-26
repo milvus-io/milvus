@@ -28,6 +28,7 @@
 #include "index/Utils.h"
 #include "index/contracts/Registry.h"
 #include "index/scalar/json/JsonProjectedIndexLoad.h"
+#include "index/vector/KnowhereEngine.h"
 #include "log/Log.h"
 #include "nlohmann/json.hpp"
 #include "segcore/CacheMetricAttribution.h"
@@ -97,11 +98,13 @@ SealedIndexLoader::SealedIndexLoader(
     milvus::tracer::TraceContext ctx,
     milvus::storage::FileManagerContext file_manager_context,
     Config config,
-    milvus::OpContext* op_ctx)
+    milvus::OpContext* op_ctx,
+    storage::VectorDataViewScope vector_data_view_scope)
     : index_type_(ReadIndexType(config)),
       ctx_(ctx),
       file_manager_context_(std::move(file_manager_context)),
       config_(std::move(config)),
+      vector_data_view_scope_(std::move(vector_data_view_scope)),
       index_key_(fmt::format("seg_{}_si_{}_{}",
                              load_index_info->segment_id,
                              load_index_info->field_id,
@@ -343,8 +346,12 @@ SealedIndexLoader::SealedIndexLoader(
     }
     if (!packed_v3 && IsVectorDataType(index_load_info_.field_type) &&
         *file_manager_context_.use_async_load) {
+        const bool disk_family = Family() == index::families::kVectorDisk;
+        const bool mrl_enabled =
+            index::ResolveMRLConfig(config_, index_load_info_.dim).enabled;
         metadata_options.params = config_;
-        metadata_options.enable_mmap = index_load_info_.enable_mmap;
+        metadata_options.enable_mmap =
+            index_load_info_.enable_mmap && !mrl_enabled;
         load_resource_request_ =
             folly::coro::blockingWait(folly::coro::co_withExecutor(
                 storage::ResolveLoadExecutor(
@@ -352,7 +359,7 @@ SealedIndexLoader::SealedIndexLoader(
                     &metadata_ctx.ctx),
                 index::LegacyVectorFileLoadResourceAsync(
                     load_resource_request_,
-                    Family() == index::families::kVectorDisk,
+                    disk_family,
                     metadata_options,
                     *prepared_legacy_source_)));
     }
@@ -400,6 +407,7 @@ SealedIndexLoader::CreateIndex(milvus::OpContext* ctx) {
     storage::LoadOptions options;
     options.enable_mmap = index_load_info_.enable_mmap;
     options.estimated_bytes = index_load_info_.index_size;
+    options.vector_data_view_scope = vector_data_view_scope_;
     index::IndexLoadContext load_ctx(
         ctx,
         index::GetValueFromConfig<int32_t>(config_, "load_priority")

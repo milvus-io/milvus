@@ -29,6 +29,7 @@
 #include "index/IndexTypeAdapter.h"
 #include "index/Utils.h"
 #include "index/contracts/build/IArtifactBuilder.h"
+#include "index/vector/KnowhereEngine.h"
 #include "knowhere/index/index.h"
 
 namespace milvus::index::vector_builder {
@@ -50,6 +51,9 @@ TryReserveBuild(knowhere::Index<knowhere::IndexNode>& native_index,
                 const BuildInputShape& shape) {
     auto config = build_params;
     EraseNormalizedBuildContract(config);
+    if (const auto mrl = ResolveMRLConfig(config, shape.dim); mrl.enabled) {
+        config[DIM_KEY] = mrl.mrl_dim;
+    }
     auto dataset = knowhere::GenDataSet(shape.rows, shape.dim, nullptr);
     if (shape.embedding_list_count > 0) {
         dataset->Set(knowhere::meta::EMB_LIST_COUNT,

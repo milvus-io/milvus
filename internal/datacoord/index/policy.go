@@ -18,6 +18,7 @@ package index
 
 import (
 	"context"
+	stdjson "encoding/json"
 	"fmt"
 	"slices"
 	"sort"
@@ -240,6 +241,66 @@ func findScalarAutoIndexDrift(candidates []*model.Index, req *indexpb.CreateInde
 	return nil
 }
 
+func canonicalizeMRLParam(k string, v any) (any, bool) {
+	switch k {
+	case common.MRLDimKey:
+		switch val := v.(type) {
+		case string:
+			if dim, err := strconv.ParseInt(val, 10, 64); err == nil {
+				if dim == -1 {
+					return nil, true
+				}
+				return strconv.FormatInt(dim, 10), false
+			}
+		case stdjson.Number:
+			if dim, err := val.Int64(); err == nil {
+				if dim == -1 {
+					return nil, true
+				}
+				return strconv.FormatInt(dim, 10), false
+			}
+		}
+	case common.WithMRLRefineKey:
+		switch val := v.(type) {
+		case bool:
+			if !val {
+				return nil, true
+			}
+			return "true", false
+		case string:
+			if b, err := strconv.ParseBool(val); err == nil {
+				if !b {
+					return nil, true
+				}
+				return "true", false
+			}
+		}
+	}
+	return v, false
+}
+
+func effectiveMRLParams(params []*commonpb.KeyValuePair) (dim int64, withRefine bool, hasAny bool) {
+	dim = -1
+	for _, p := range params {
+		switch p.GetKey() {
+		case common.MRLDimKey:
+			if parsed, err := strconv.ParseInt(p.GetValue(), 10, 64); err == nil && parsed > 0 {
+				dim = parsed
+				hasAny = true
+			}
+		case common.WithMRLRefineKey:
+			if parsed, err := strconv.ParseBool(p.GetValue()); err == nil && parsed {
+				withRefine = true
+				hasAny = true
+			}
+		}
+	}
+	if dim <= 0 {
+		withRefine = false
+	}
+	return dim, withRefine, hasAny
+}
+
 func checkParams(ctx context.Context, fieldIndex *model.Index, req *indexpb.CreateIndexRequest) bool {
 	metaTypeParams := DeleteParams(fieldIndex.TypeParams, []string{common.MmapEnabledKey, common.WarmupKey})
 	reqTypeParams := DeleteParams(req.GetTypeParams(), []string{common.MmapEnabledKey, common.WarmupKey})
@@ -249,11 +310,21 @@ func checkParams(ctx context.Context, fieldIndex *model.Index, req *indexpb.Crea
 
 	idxType, _ := GetIndexParam(fieldIndex.UserIndexParams, common.IndexTypeKey)
 	useAutoIndex := fieldIndex.IsAutoIndex || idxType == common.AutoIndexName
-	ignoreConfigurable := func(k string, _ any) bool {
-		return indexparams.IsConfigableIndexParam(k)
+	if useAutoIndex {
+		metaDim, metaRefine, metaHas := effectiveMRLParams(fieldIndex.IndexParams)
+		reqDim, reqRefine, reqHas := effectiveMRLParams(req.GetIndexParams())
+		if (metaHas || reqHas) && (metaDim != reqDim || metaRefine != reqRefine) {
+			return false
+		}
 	}
-	metaUserParams := filterIndexParams(fieldIndex.UserIndexParams, ignoreConfigurable)
-	reqUserParams := filterIndexParams(req.GetUserIndexParams(), ignoreConfigurable)
+	normalizeForCompare := func(k string, v any) (any, bool) {
+		if indexparams.IsConfigableIndexParam(k) {
+			return nil, true
+		}
+		return canonicalizeMRLParam(k, v)
+	}
+	metaUserParams := transformIndexParams(fieldIndex.UserIndexParams, normalizeForCompare)
+	reqUserParams := transformIndexParams(req.GetUserIndexParams(), normalizeForCompare)
 	if len(metaUserParams) != len(reqUserParams) {
 		return false
 	}

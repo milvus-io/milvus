@@ -95,9 +95,9 @@ class VectorMemBuilder final : public IArtifactBuilder<VectorBuildInput<T>> {
                      knowhere::Json build_params,
                      bool use_knowhere_build_pool = true);
 
-    // Interim DataView indexes retain this callback through the knowhere
-    // engine. The callback must own every object needed to keep its returned
-    // row pointers valid for the reader lifetime.
+    // Interim DataView indexes retain `view_data` (compact offsets) through
+    // the base knowhere engine, while MRL refinement separately uses
+    // `mrl_view_data_scope` (logical offsets, search-scoped pins).
     VectorMemBuilder(DataType elem_type,
                      IndexType index_type,
                      MetricType metric_type,
@@ -105,6 +105,16 @@ class VectorMemBuilder final : public IArtifactBuilder<VectorBuildInput<T>> {
                      int64_t dim,
                      knowhere::Json build_params,
                      knowhere::ViewDataOp view_data,
+                     bool use_knowhere_build_pool = true);
+
+    VectorMemBuilder(DataType elem_type,
+                     IndexType index_type,
+                     MetricType metric_type,
+                     IndexVersion version,
+                     int64_t dim,
+                     knowhere::Json build_params,
+                     std::optional<knowhere::ViewDataOp> view_data,
+                     knowhere::ViewDataScopeOp mrl_view_data_scope,
                      bool use_knowhere_build_pool = true);
 
     ~VectorMemBuilder() override = default;
@@ -123,15 +133,6 @@ class VectorMemBuilder final : public IArtifactBuilder<VectorBuildInput<T>> {
     Build(const InterimVectorBuildInput<T>& input) &&;
 
  private:
-    VectorMemBuilder(DataType elem_type,
-                     IndexType index_type,
-                     MetricType metric_type,
-                     IndexVersion version,
-                     int64_t dim,
-                     knowhere::Json build_params,
-                     std::optional<knowhere::ViewDataOp> view_data,
-                     bool use_knowhere_build_pool);
-
     void
     EnsureOpen(const char* operation) const;
 

@@ -25,6 +25,8 @@
 #include "index/LoadResource.h"
 #include "index/Families.h"
 #include "index/Meta.h"
+#include "index/vector/KnowhereEngine.h"
+#include "knowhere/version.h"
 #include "index/scalar/bitmap/BitmapIndexArtifact.h"
 #include "index/scalar/bsi/BitSlicedIndexArtifact.h"
 #include "monitor/Monitor.h"
@@ -517,6 +519,109 @@ TEST(LegacyLoadResourceTest, SegmentMetadataPreservesFileAwareEstimates) {
                     2 * expected.max_disk_cost - expected.final_disk_cost)));
         }
     }
+}
+
+TEST(LegacyLoadResourceTest, MRLAsyncVectorEstimateIgnoresRequestedMmap) {
+    ASSERT_TRUE(KnowhereMmapSupported(knowhere::IndexEnum::INDEX_HNSW));
+    ResourceFixture fixture;
+    fixture.context.use_async_load = true;
+    storage::MemFileManagerImpl manager(fixture.context);
+    constexpr uint64_t kPayloadBytes = 65536;
+    BinarySet payload;
+    payload.Append("index_data",
+                   std::shared_ptr<uint8_t[]>(new uint8_t[kPayloadBytes]()),
+                   kPayloadBytes);
+    ASSERT_TRUE(manager.AddFile(payload));
+
+    auto estimate_loader = [&](bool mrl_enabled, bool mmap_enabled) {
+        auto schema = std::make_shared<Schema>();
+        const auto field = schema->AddDebugField(
+            "vec", DataType::VECTOR_FLOAT, int64_t{8}, "L2");
+        proto::segcore::SegmentLoadInfo metadata;
+        metadata.set_collectionid(1);
+        metadata.set_partitionid(2);
+        metadata.set_segmentid(3);
+        auto* index = metadata.add_index_infos();
+        index->set_fieldid(field.get());
+        index->set_indexid(1001);
+        index->set_buildid(1001);
+        index->set_index_version(
+            knowhere::Version::GetCurrentVersion().VersionNumber());
+        index->set_index_size(kPayloadBytes);
+        index->set_num_rows(256);
+        for (const auto& [path, size] : manager.GetRemotePathsToFileSize()) {
+            index->add_index_file_paths(path);
+        }
+        std::map<std::string, std::string> params{
+            {INDEX_TYPE, knowhere::IndexEnum::INDEX_HNSW},
+            {METRIC_TYPE, "L2"},
+            {"mmap.enabled", mmap_enabled ? "true" : "false"},
+        };
+        if (mrl_enabled) {
+            params[MRL_DIM_KEY] = "4";
+        }
+        for (const auto& [key, value] : params) {
+            auto* param = index->add_index_params();
+            param->set_key(key);
+            param->set_value(value);
+        }
+        segcore::SegmentLoadInfo segment(metadata, schema);
+        const auto infos = segment.GetFieldIndexInfos(field);
+        EXPECT_EQ(infos.size(), 1);
+        segcore::SealedIndexLoader loader(&infos.front(),
+                                          tracer::TraceContext{},
+                                          fixture.context,
+                                          Config(infos.front().index_params));
+        return loader.EstimatedResources();
+    };
+
+    const auto mrl_no_mmap = estimate_loader(true, false);
+    const auto mrl_mmap = estimate_loader(true, true);
+    EXPECT_EQ(mrl_mmap.resident, mrl_no_mmap.resident);
+    EXPECT_EQ(mrl_mmap.private_overhead, mrl_no_mmap.private_overhead);
+    EXPECT_EQ(mrl_mmap.shared_overhead, mrl_no_mmap.shared_overhead);
+
+    // Direct LegacyVectorFileLoadResourceAsync call with requested mmap=true
+    // also retains the serialized payload when MRL is active, while non-MRL
+    // HNSW omits the payload under mmap=true.
+    auto direct_async = [&](bool mrl_enabled, bool mmap_enabled) {
+        storage::LoadOptions options;
+        options.enable_mmap = mmap_enabled;
+        options.params = Config{
+            {INDEX_TYPE, knowhere::IndexEnum::INDEX_HNSW},
+            {METRIC_TYPE, "L2"},
+        };
+        if (mrl_enabled) {
+            options.params[MRL_DIM_KEY] = 4;
+        }
+        std::vector<std::string> files;
+        for (const auto& [path, size] : manager.GetRemotePathsToFileSize()) {
+            files.push_back(path);
+        }
+        LoadResourceRequest base{};
+        base.final_memory_cost = 128;
+        base.max_memory_cost = 128;
+        auto task = [&]() -> folly::coro::Task<LoadResourceRequest> {
+            auto source = co_await storage::V1RemoteSource::OpenAsync(
+                fixture.context, files, options);
+            co_return co_await LegacyVectorFileLoadResourceAsync(
+                base, false, options, *source);
+        };
+        return folly::coro::blockingWait(folly::coro::co_withExecutor(
+            storage::ResolveLoadExecutor({}, proto::common::LoadPriority::HIGH),
+            task()));
+    };
+
+    const auto direct_mrl_no_mmap = direct_async(true, false);
+    const auto direct_mrl_mmap = direct_async(true, true);
+    EXPECT_EQ(direct_mrl_mmap.max_memory_cost,
+              direct_mrl_no_mmap.max_memory_cost);
+    EXPECT_GE(direct_mrl_mmap.max_memory_cost, 128 + kPayloadBytes);
+
+    const auto direct_plain_no_mmap = direct_async(false, false);
+    const auto direct_plain_mmap = direct_async(false, true);
+    EXPECT_GT(direct_plain_no_mmap.max_memory_cost,
+              direct_plain_mmap.max_memory_cost);
 }
 
 TEST(LegacyHybridResourceEstimate, ResolvesPersistedChildType) {

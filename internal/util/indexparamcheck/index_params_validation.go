@@ -19,6 +19,7 @@ package indexparamcheck
 import (
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"strings"
 
 	"google.golang.org/protobuf/proto"
@@ -157,6 +158,85 @@ func WrapUserIndexParams(metricType string) []*commonpb.KeyValuePair {
 			Value: metricType,
 		},
 	}
+}
+
+// ResolveAutoIndexParams validates an AutoIndex request, overlays its supported
+// user parameters on the selected physical configuration, and returns the
+// normalized user-facing parameters persisted with the index.
+func ResolveAutoIndexParams(userParams, autoIndexConfig map[string]string) (map[string]string, []*commonpb.KeyValuePair, bool, error) {
+	allowedKeys := map[string]struct{}{
+		common.IndexTypeKey:     {},
+		common.MetricTypeKey:    {},
+		common.MRLDimKey:        {},
+		common.WithMRLRefineKey: {},
+	}
+	for key := range userParams {
+		if _, ok := allowedKeys[key]; !ok {
+			return nil, nil, false, merr.WrapErrParameterInvalidMsg("only metric type can be passed when use AutoIndex")
+		}
+	}
+	if indexType, ok := userParams[common.IndexTypeKey]; ok && indexType != common.AutoIndexName {
+		return nil, nil, false, merr.WrapErrParameterInvalidMsg("only metric type can be passed when use AutoIndex")
+	}
+
+	resolvedAutoIndexParams := make(map[string]string, len(autoIndexConfig)+2)
+	for key, value := range autoIndexConfig {
+		resolvedAutoIndexParams[key] = value
+	}
+
+	metricType := autoIndexConfig[common.MetricTypeKey]
+	userMetricType, userMetricTypeSpecified := userParams[common.MetricTypeKey]
+	if userMetricTypeSpecified {
+		metricType = userMetricType
+		resolvedAutoIndexParams[common.MetricTypeKey] = userMetricType
+	}
+
+	resolvedUserParams := WrapUserIndexParams(metricType)
+	_, hasMRLDim := userParams[common.MRLDimKey]
+	_, hasWithRefine := userParams[common.WithMRLRefineKey]
+	if hasMRLDim || hasWithRefine {
+		mrlDim, withRefine, enabled, err := parseMRLParams(userParams)
+		if err != nil {
+			return nil, nil, false, err
+		}
+		if !enabled {
+			delete(resolvedAutoIndexParams, common.MRLDimKey)
+			delete(resolvedAutoIndexParams, common.WithMRLRefineKey)
+		} else {
+			dimStr := strconv.FormatInt(mrlDim, 10)
+			resolvedAutoIndexParams[common.MRLDimKey] = dimStr
+			if withRefine {
+				resolvedAutoIndexParams[common.WithMRLRefineKey] = "true"
+			} else if hasWithRefine {
+				delete(resolvedAutoIndexParams, common.WithMRLRefineKey)
+			}
+		}
+	}
+	if _, hasResolvedMRL := resolvedAutoIndexParams[common.MRLDimKey]; hasResolvedMRL {
+		mrlDim, withRefine, enabled, err := parseMRLParams(resolvedAutoIndexParams)
+		if err != nil {
+			return nil, nil, false, err
+		}
+		if !enabled {
+			delete(resolvedAutoIndexParams, common.MRLDimKey)
+			delete(resolvedAutoIndexParams, common.WithMRLRefineKey)
+		} else {
+			dimStr := strconv.FormatInt(mrlDim, 10)
+			resolvedAutoIndexParams[common.MRLDimKey] = dimStr
+			resolvedUserParams = append(resolvedUserParams, &commonpb.KeyValuePair{Key: common.MRLDimKey, Value: dimStr})
+			if withRefine {
+				resolvedAutoIndexParams[common.WithMRLRefineKey] = "true"
+				resolvedUserParams = append(resolvedUserParams, &commonpb.KeyValuePair{Key: common.WithMRLRefineKey, Value: "true"})
+			} else {
+				delete(resolvedAutoIndexParams, common.WithMRLRefineKey)
+			}
+		}
+	} else {
+		// Do not leak a config-only default with_mrl_refine onto non-MRL requests.
+		delete(resolvedAutoIndexParams, common.WithMRLRefineKey)
+	}
+
+	return resolvedAutoIndexParams, resolvedUserParams, userMetricTypeSpecified, nil
 }
 
 // AdjustAutoIndexParamsByDataType adjusts autoindex params based on vector data type.
@@ -502,7 +582,91 @@ func ValidateFieldIndexParams(field *schemapb.FieldSchema, indexParamsMap map[st
 	if err := checker.CheckValidDataType(indexType, effectiveField); err != nil {
 		return err
 	}
-	return checker.CheckTrain(effectiveDataType, effectiveElementType, indexParamsMap)
+	trainParams, err := prepareMRLTrainParams(field, indexParamsMap)
+	if err != nil {
+		return err
+	}
+	return checker.CheckTrain(effectiveDataType, effectiveElementType, trainParams)
+}
+
+func parseMRLParams(params map[string]string) (int64, bool, bool, error) {
+	withRefine := false
+	if value, ok := params[common.WithMRLRefineKey]; ok {
+		parsed, err := strconv.ParseBool(value)
+		if err != nil {
+			return -1, false, false, merr.WrapErrParameterInvalidMsg("%s must be a boolean", common.WithMRLRefineKey)
+		}
+		withRefine = parsed
+	}
+
+	mrlValue, exists := params[common.MRLDimKey]
+	if !exists {
+		if withRefine {
+			return -1, false, false, merr.WrapErrParameterInvalidMsg("%s requires a valid %s", common.WithMRLRefineKey, common.MRLDimKey)
+		}
+		return -1, false, false, nil
+	}
+	mrlDim, err := strconv.ParseInt(mrlValue, 10, 64)
+	if err != nil {
+		return -1, false, false, merr.WrapErrParameterInvalidMsg("%s must be an integer", common.MRLDimKey)
+	}
+	if mrlDim == -1 {
+		if withRefine {
+			return -1, false, false, merr.WrapErrParameterInvalidMsg("%s requires a valid %s", common.WithMRLRefineKey, common.MRLDimKey)
+		}
+		return -1, false, false, nil
+	}
+	return mrlDim, withRefine, true, nil
+}
+
+func prepareMRLTrainParams(field *schemapb.FieldSchema, indexParams map[string]string) (map[string]string, error) {
+	_, hasMRLDim := indexParams[common.MRLDimKey]
+	_, hasWithRefine := indexParams[common.WithMRLRefineKey]
+	if !hasMRLDim && !hasWithRefine {
+		return indexParams, nil
+	}
+
+	mrlDim, withRefine, enabled, err := parseMRLParams(indexParams)
+	if err != nil {
+		return nil, err
+	}
+	if !enabled {
+		delete(indexParams, common.MRLDimKey)
+		delete(indexParams, common.WithMRLRefineKey)
+		return indexParams, nil
+	}
+
+	if !typeutil.IsDenseFloatVectorType(field.GetDataType()) || typeutil.IsArrayOfVectorType(field.GetDataType()) {
+		return nil, merr.WrapErrParameterInvalidMsg("MRL supports only dense FLOAT_VECTOR, FLOAT16_VECTOR, and BFLOAT16_VECTOR fields")
+	}
+	metricType := indexParams[common.MetricTypeKey]
+	if metricType != metric.L2 && metricType != metric.IP && metricType != metric.COSINE {
+		return nil, merr.WrapErrParameterInvalidMsg("MRL supports only L2, IP, and COSINE metrics")
+	}
+	sourceDim, err := strconv.ParseInt(indexParams[common.DimKey], 10, 64)
+	if err != nil {
+		return nil, merr.WrapErrParameterInvalidMsg("invalid source dimension for MRL")
+	}
+	if mrlDim <= 0 || mrlDim >= sourceDim {
+		return nil, merr.WrapErrParameterInvalidMsg("%s must satisfy 0 < %s < dim", common.MRLDimKey, common.MRLDimKey)
+	}
+
+	dimStr := strconv.FormatInt(mrlDim, 10)
+	indexParams[common.MRLDimKey] = dimStr
+	if withRefine {
+		indexParams[common.WithMRLRefineKey] = "true"
+	} else {
+		delete(indexParams, common.WithMRLRefineKey)
+	}
+
+	trainParams := make(map[string]string, len(indexParams))
+	for key, value := range indexParams {
+		trainParams[key] = value
+	}
+	delete(trainParams, common.MRLDimKey)
+	delete(trainParams, common.WithMRLRefineKey)
+	trainParams[common.DimKey] = dimStr
+	return trainParams, nil
 }
 
 // ValidateIndexName enforces the index-name format rules. Moved from proxy so

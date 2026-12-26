@@ -106,6 +106,7 @@
 #include "segcore/Types.h"
 #include "segcore/Utils.h"
 #include "segcore/default_fs.h"
+#include "segcore/reduce/Reduce.h"
 #include "segcore/storagev1translator/ChunkTranslator.h"
 #include "segcore/storagev1translator/DefaultValueChunkTranslator.h"
 #include "segcore/storagev2translator/GroupChunkTranslator.h"
@@ -1571,6 +1572,396 @@ TEST(SealedLazyIndexSlot, HnswArtifactStaysColdUntilPin) {
     ASSERT_EQ(result.distances_.size(), 1);
     EXPECT_FLOAT_EQ(result.distances_.front(), 0.0F);
     ASSERT_EQ(ResolvedIndexes(snapshot->runtime->indexes).size(), 1);
+}
+
+TEST(SealedLazyIndexSlot, MRLRefinementRetainsViewAcrossDeferredLoading) {
+    constexpr int64_t dim = 4;
+    constexpr int64_t rows = 3;
+    auto [schema, vector] = MakeLazyVectorSchema(dim);
+    LazyIndexSourceFixture fixture;
+    fixture.Initialize();
+    const std::vector<float> values{0.0F,
+                                    0.0F,
+                                    10.0F,
+                                    0.0F,
+                                    0.1F,
+                                    0.0F,
+                                    0.0F,
+                                    0.0F,
+                                    2.0F,
+                                    0.0F,
+                                    0.0F,
+                                    0.0F};
+    auto prepared =
+        fixture.Prepare(7022,
+                        DataType::VECTOR_FLOAT,
+                        DataType::NONE,
+                        false,
+                        knowhere::IndexEnum::INDEX_FAISS_IDMAP,
+                        rows,
+                        dim,
+                        {{knowhere::meta::METRIC_TYPE, knowhere::metric::L2},
+                         {MRL_DIM_KEY, 2},
+                         {WITH_MRL_REFINE_KEY, true}});
+    auto data = storage::CreateFieldData(
+        DataType::VECTOR_FLOAT, DataType::NONE, false, dim, rows);
+    data->FillFieldData(values.data(), rows);
+    fixture.WriteInsert(prepared, data);
+    const auto artifact =
+        MakeLazyLoadInfo(schema,
+                         vector,
+                         7022,
+                         knowhere::IndexEnum::INDEX_FAISS_IDMAP,
+                         fixture.Publish(prepared),
+                         rows,
+                         dim);
+    for (const bool lazy : {false, true}) {
+        SCOPED_TRACE(lazy);
+        auto info = artifact;
+        info.index_params[MRL_DIM_KEY] = "2";
+        info.index_params[WITH_MRL_REFINE_KEY] = "true";
+        int searches = 0;
+        storage::VectorDataViewScope view = [&values, &searches](OpContext*) {
+            ++searches;
+            return [&values](size_t id) {
+                return static_cast<const void*>(values.data() + id * dim);
+            };
+        };
+        IndexInventory inventory;
+        const auto registration =
+            MakeSealedIndexRegistration(info).registration;
+        if (lazy) {
+            PrepareLazySealedIndexSlot(info, view);
+            inventory.Register(std::make_shared<IndexInventory::Entry>(
+                registration, std::move(info.lazy_index_factory)));
+            folly::CancellationSource cancelled;
+            cancelled.requestCancellation();
+            OpContext ctx(cancelled.getToken());
+            EXPECT_THROW(inventory.CreateIndexReader(&ctx, registration.key),
+                         std::exception);
+            EXPECT_TRUE(ResolvedIndexes(inventory).empty());
+        } else {
+            milvus::tracer::TraceContext trace{};
+            LoadIndexData(trace, &info, nullptr, view);
+            inventory.Register(std::make_shared<IndexInventory::Entry>(
+                MakeSealedIndexCapability(info), std::move(info.index)));
+        }
+        view = {};
+        auto pin = inventory.CreateIndexReader(nullptr, registration.key);
+        ASSERT_TRUE(pin);
+        EXPECT_EQ(searches, 0);
+        const auto* reader =
+            dynamic_cast<const index::IVectorReader*>(pin.get());
+        ASSERT_NE(reader, nullptr);
+        const std::array<float, dim> query{};
+        index::VectorSearchParams params{{}, knowhere::metric::L2, 2, {}};
+        for (int attempt = 1; attempt <= 2; ++attempt) {
+            SearchResult result;
+            reader->Search(knowhere::GenDataSet(1, dim, query.data()),
+                           params,
+                           nullptr,
+                           result);
+            ASSERT_EQ(result.seg_offsets_.size(), 2);
+            EXPECT_EQ(result.seg_offsets_.front(), 1);
+            EXPECT_EQ(searches, attempt);
+        }
+    }
+}
+
+TEST(SealedLazyIndexSlot, MRLRefinementSurvivesLoaderForkRelease) {
+    constexpr int64_t rows = 3;
+    constexpr int64_t dim = 4;
+    auto [schema, vector] = MakeLazyVectorSchema(dim);
+    LazyIndexSourceFixture fixture;
+    fixture.Initialize();
+
+    // Row 0 has exact prefix match [0, 0] but huge tail [10, 0] (L2^2 = 100).
+    // Row 1 has prefix [0.1, 0] and zero tail (L2^2 = 0.01).
+    // Row 2 has prefix [2, 0] and zero tail (L2^2 = 4.0).
+    const std::vector<float> values{0.0F,
+                                    0.0F,
+                                    10.0F,
+                                    0.0F,
+                                    0.1F,
+                                    0.0F,
+                                    0.0F,
+                                    0.0F,
+                                    2.0F,
+                                    0.0F,
+                                    0.0F,
+                                    0.0F};
+    auto prepared =
+        fixture.Prepare(7023,
+                        DataType::VECTOR_FLOAT,
+                        DataType::NONE,
+                        false,
+                        knowhere::IndexEnum::INDEX_FAISS_IDMAP,
+                        rows,
+                        dim,
+                        {{knowhere::meta::METRIC_TYPE, knowhere::metric::L2},
+                         {MRL_DIM_KEY, 2},
+                         {WITH_MRL_REFINE_KEY, true}});
+    auto data = storage::CreateFieldData(
+        DataType::VECTOR_FLOAT, DataType::NONE, false, dim, rows);
+    data->FillFieldData(values.data(), rows);
+    fixture.WriteInsert(prepared, data);
+    const auto artifact =
+        MakeLazyLoadInfo(schema,
+                         vector,
+                         7023,
+                         knowhere::IndexEnum::INDEX_FAISS_IDMAP,
+                         fixture.Publish(prepared),
+                         rows,
+                         dim);
+
+    auto cm = milvus::storage::RemoteChunkManagerSingleton::GetInstance()
+                  .GetRemoteChunkManager();
+    auto dataset = DataGen(schema, rows);
+
+    for (const bool lazy : {false, true}) {
+        SCOPED_TRACE(lazy ? "lazy" : "eager");
+        LazyIndexSlotConfigGuard guard(lazy);
+
+        auto segment_a = CreateSealedSegment(schema, empty_index_meta);
+        auto* sealed_a =
+            dynamic_cast<ChunkedSegmentSealedImpl*>(segment_a.get());
+        ASSERT_NE(sealed_a, nullptr);
+
+        auto other_info = PrepareInsertBinlog(kCollectionID,
+                                              kPartitionID,
+                                              kSegmentID,
+                                              dataset,
+                                              cm,
+                                              "",
+                                              {vector.get()});
+        ASSERT_NO_THROW(segment_a->LoadFieldData(other_info));
+        auto vec_info = PrepareSingleFieldInsertBinlog(
+            kCollectionID, kPartitionID, kSegmentID, vector.get(), {data}, cm);
+        ASSERT_NO_THROW(segment_a->LoadFieldData(vec_info));
+
+        auto info = artifact;
+        info.index_params[MRL_DIM_KEY] = "2";
+        info.index_params[WITH_MRL_REFINE_KEY] = "true";
+        info.index_params["warmup"] = lazy ? "disable" : "sync";
+        info.warmup_policy = lazy ? "disable" : "sync";
+        info.use_lazy_slot = lazy;
+
+        std::unordered_map<FieldId, std::vector<LoadIndexInfo>> indexes;
+        indexes[vector].push_back(std::move(info));
+        sealed_a->TestLoadBatchIndexes(indexes);
+
+        // Pin fork B sharing the loaded index handle, then destroy loader A
+        // before searching B.
+        auto fork_b = sealed_a->PinReadState();
+        segment_a.reset();
+
+        proto::plan::PlanNode node;
+        auto* anns = node.mutable_vector_anns();
+        anns->set_vector_type(proto::plan::VectorType::FloatVector);
+        anns->set_placeholder_tag("$0");
+        anns->set_field_id(vector.get());
+        auto* qinfo = anns->mutable_query_info();
+        qinfo->set_topk(2);
+        qinfo->set_metric_type(knowhere::metric::L2);
+        qinfo->set_round_decimal(-1);
+        qinfo->set_search_params("{}");
+        auto plan_str = node.SerializeAsString();
+        auto plan = query::CreateSearchPlanByExpr(
+            schema, plan_str.data(), plan_str.size());
+
+        proto::common::PlaceholderGroup raw_group;
+        auto* ph = raw_group.add_placeholders();
+        ph->set_tag("$0");
+        ph->set_type(proto::common::PlaceholderType::FloatVector);
+        const std::array<float, dim> origin{};
+        ph->add_values(origin.data(), origin.size() * sizeof(float));
+        auto parsed =
+            ParsePlaceholderGroup(plan.get(), raw_group.SerializeAsString());
+
+        auto sr = fork_b->Search(plan.get(), parsed.get(), MAX_TIMESTAMP);
+        ASSERT_EQ(sr->seg_offsets_.size(), 2u);
+        ASSERT_EQ(sr->distances_.size(), 2u);
+        EXPECT_EQ(sr->seg_offsets_[0], 1);
+        EXPECT_NEAR(sr->distances_[0], 0.01F, 1e-4F);
+        EXPECT_EQ(sr->seg_offsets_[1], 0);
+        EXPECT_NEAR(sr->distances_[1], 100.0F, 1e-4F);
+    }
+}
+
+TEST(SealedLazyIndexSlot, MRLStaysOutOfDeferredGlobalRefine) {
+    constexpr int64_t rows = 64;
+    constexpr int64_t dim = 32;
+    constexpr int64_t mrl_dim = 16;
+    constexpr int64_t topk = 4;
+    auto [schema, vector] = MakeLazyVectorSchema(dim);
+    LazyIndexSourceFixture fixture;
+    fixture.Initialize();
+
+    std::vector<float> values(rows * dim);
+    for (int64_t r = 0; r < rows; ++r) {
+        for (int64_t d = 0; d < dim; ++d) {
+            values[r * dim + d] =
+                static_cast<float>(r + 1) + static_cast<float>(d) * 0.05F;
+        }
+    }
+    auto data = storage::CreateFieldData(
+        DataType::VECTOR_FLOAT, DataType::NONE, false, dim, rows);
+    data->FillFieldData(values.data(), rows);
+
+    auto cm = milvus::storage::RemoteChunkManagerSingleton::GetInstance()
+                  .GetRemoteChunkManager();
+    auto dataset = DataGen(schema, rows);
+
+    // Sanity check: the unwrapped base index reports IsIndexRefineEnabled=true.
+    {
+        auto prepared = fixture.Prepare(
+            7023,
+            DataType::VECTOR_FLOAT,
+            DataType::NONE,
+            false,
+            knowhere::IndexEnum::INDEX_HNSW_RABITQ,
+            rows,
+            dim,
+            {{knowhere::meta::METRIC_TYPE, knowhere::metric::L2},
+             {knowhere::indexparam::M, 16},
+             {knowhere::indexparam::EFCONSTRUCTION, 64},
+             {knowhere::indexparam::REFINE, true},
+             {knowhere::indexparam::REFINE_TYPE, "FP32"}});
+        fixture.WriteInsert(prepared, data);
+        auto info = MakeLazyLoadInfo(schema,
+                                     vector,
+                                     7023,
+                                     knowhere::IndexEnum::INDEX_HNSW_RABITQ,
+                                     fixture.Publish(prepared),
+                                     rows,
+                                     dim);
+        info.index_params[knowhere::indexparam::M] = "16";
+        info.index_params[knowhere::indexparam::EFCONSTRUCTION] = "64";
+        info.index_params[knowhere::indexparam::REFINE] = "true";
+        info.index_params[knowhere::indexparam::REFINE_TYPE] = "FP32";
+        info.use_lazy_slot = false;
+        auto base_seg = CreateSealedSegment(schema, empty_index_meta);
+        auto* base_sealed =
+            dynamic_cast<ChunkedSegmentSealedImpl*>(base_seg.get());
+        ASSERT_NE(base_sealed, nullptr);
+        std::unordered_map<FieldId, std::vector<LoadIndexInfo>> indexes;
+        indexes[vector].push_back(std::move(info));
+        base_sealed->TestLoadBatchIndexes(indexes);
+        ASSERT_TRUE(base_sealed->IsIndexRefineEnabled(nullptr, vector));
+    }
+
+    for (const bool with_refine : {false, true}) {
+        SCOPED_TRACE(with_refine ? "with_mrl_refine=true"
+                                 : "with_mrl_refine=false");
+        const int64_t index_id = with_refine ? 7025 : 7024;
+        auto prepared = fixture.Prepare(
+            index_id,
+            DataType::VECTOR_FLOAT,
+            DataType::NONE,
+            false,
+            knowhere::IndexEnum::INDEX_HNSW_RABITQ,
+            rows,
+            dim,
+            {{knowhere::meta::METRIC_TYPE, knowhere::metric::L2},
+             {knowhere::indexparam::M, 16},
+             {knowhere::indexparam::EFCONSTRUCTION, 64},
+             {knowhere::indexparam::REFINE, true},
+             {knowhere::indexparam::REFINE_TYPE, "FP32"},
+             {MRL_DIM_KEY, mrl_dim},
+             {WITH_MRL_REFINE_KEY, with_refine}});
+        fixture.WriteInsert(prepared, data);
+        auto info = MakeLazyLoadInfo(schema,
+                                     vector,
+                                     index_id,
+                                     knowhere::IndexEnum::INDEX_HNSW_RABITQ,
+                                     fixture.Publish(prepared),
+                                     rows,
+                                     dim);
+        info.index_params[knowhere::indexparam::M] = "16";
+        info.index_params[knowhere::indexparam::EFCONSTRUCTION] = "64";
+        info.index_params[knowhere::indexparam::REFINE] = "true";
+        info.index_params[knowhere::indexparam::REFINE_TYPE] = "FP32";
+        info.index_params[MRL_DIM_KEY] = std::to_string(mrl_dim);
+        info.index_params[WITH_MRL_REFINE_KEY] = with_refine ? "true" : "false";
+        info.use_lazy_slot = false;
+
+        auto segment = CreateSealedSegment(schema, empty_index_meta);
+        auto* sealed = dynamic_cast<ChunkedSegmentSealedImpl*>(segment.get());
+        ASSERT_NE(sealed, nullptr);
+
+        auto other_info = PrepareInsertBinlog(kCollectionID,
+                                              kPartitionID,
+                                              kSegmentID,
+                                              dataset,
+                                              cm,
+                                              "",
+                                              {vector.get()});
+        ASSERT_NO_THROW(segment->LoadFieldData(other_info));
+        auto vec_info = PrepareSingleFieldInsertBinlog(
+            kCollectionID, kPartitionID, kSegmentID, vector.get(), {data}, cm);
+        ASSERT_NO_THROW(segment->LoadFieldData(vec_info));
+
+        std::unordered_map<FieldId, std::vector<LoadIndexInfo>> indexes;
+        indexes[vector].push_back(std::move(info));
+        sealed->TestLoadBatchIndexes(indexes);
+
+        EXPECT_FALSE(sealed->IsIndexRefineEnabled(nullptr, vector));
+
+        // Simulate global-refine query hook output: ratios > 1 and
+        // skip_refine=true.
+        proto::plan::PlanNode node;
+        auto* anns = node.mutable_vector_anns();
+        anns->set_vector_type(proto::plan::VectorType::FloatVector);
+        anns->set_placeholder_tag("$0");
+        anns->set_field_id(vector.get());
+        auto* qinfo = anns->mutable_query_info();
+        qinfo->set_topk(topk);
+        qinfo->set_metric_type(knowhere::metric::L2);
+        qinfo->set_round_decimal(-1);
+        qinfo->set_search_params(R"({"ef": 32, "skip_refine": true})");
+        qinfo->set_search_topk_ratio(2.0F);
+        qinfo->set_refine_topk_ratio(1.5F);
+        auto plan_str = node.SerializeAsString();
+        auto plan = query::CreateSearchPlanByExpr(
+            schema, plan_str.data(), plan_str.size());
+        ASSERT_TRUE(plan->plan_node_->search_info_.global_refine_enable_);
+
+        proto::common::PlaceholderGroup raw_group;
+        auto* ph = raw_group.add_placeholders();
+        ph->set_tag("$0");
+        ph->set_type(proto::common::PlaceholderType::FloatVector);
+        ph->add_values(values.data(), dim * sizeof(float));
+        auto parsed =
+            ParsePlaceholderGroup(plan.get(), raw_group.SerializeAsString());
+
+        auto sr = segment->Search(plan.get(), parsed.get(), MAX_TIMESTAMP);
+        ASSERT_NE(sr, nullptr);
+        // Top-k must NOT be inflated by search_topk_ratio when MRL opts out
+        // of deferred global refinement.
+        ASSERT_EQ(sr->seg_offsets_.size(), static_cast<size_t>(topk));
+        EXPECT_EQ(sr->seg_offsets_[0], 0);
+
+        // ReduceHelper must not attempt deferred global refinement on MRL.
+        struct ProbeReduceHelper : ReduceHelper {
+            using ReduceHelper::CanUseGlobalRefine;
+            using ReduceHelper::ReduceHelper;
+        };
+        std::vector<SearchResult*> results{sr.get()};
+        int64_t slice_nqs[] = {1};
+        int64_t slice_topks[] = {topk};
+        ProbeReduceHelper helper(results,
+                                 plan.get(),
+                                 parsed.get(),
+                                 slice_nqs,
+                                 slice_topks,
+                                 1,
+                                 nullptr);
+        EXPECT_FALSE(helper.CanUseGlobalRefine());
+        ASSERT_NO_THROW(helper.PreReduce());
+        ASSERT_EQ(sr->seg_offsets_.size(), static_cast<size_t>(topk));
+        EXPECT_EQ(sr->seg_offsets_[0], 0);
+        EXPECT_NEAR(sr->distances_[0], 0.0F, 1e-4F);
+    }
 }
 
 class SealedCardinalWarmupTest

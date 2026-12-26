@@ -16,6 +16,7 @@
 
 #include <gtest/gtest.h>
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <memory>
 #include <numeric>
@@ -23,9 +24,12 @@
 #include <string>
 #include <vector>
 
+#include "common/Consts.h"
 #include "common/Utils.h"
 #include "index/contracts/query/IVectorReader.h"
 #include "knowhere/dataset.h"
+#include "pb/plan.pb.h"
+#include "query/Plan.h"
 #include "segcore/SegmentGrowingImpl.h"
 #include "test_utils/DataGen.h"
 #include "test_utils/SegcoreConfigUtils.h"
@@ -369,6 +373,169 @@ TEST_F(GrowingNullableVectorTest, IndexTakesOverBetweenFilteringAndFetch) {
             EXPECT_EQ(rows[i], expected_[expected_offsets[i]].value());
         }
         Check(offsets);
+    }
+}
+
+TEST_F(GrowingNullableVectorTest, NullableMRLRefinementUsesLogicalRowMapping) {
+    constexpr int64_t kMrlDim = 4;
+    for (const std::string interim : {"IVF_FLAT_CC", "SCANN_DVR"}) {
+        SCOPED_TRACE(interim);
+        auto& config = SegcoreConfig::default_config();
+        config.set_enable_interim_segment_index(true);
+        config.set_dense_vector_intermin_index_type(interim);
+
+        auto schema = std::make_shared<Schema>();
+        auto vec_fid = schema->AddDebugField(
+            "vec", DataType::VECTOR_FLOAT, kDim, knowhere::metric::L2, true);
+        auto pk_fid = schema->AddDebugField("pk", DataType::INT64);
+        schema->set_primary_field_id(pk_fid);
+
+        std::map<std::string, std::string> index_params = {
+            {knowhere::meta::INDEX_TYPE, knowhere::IndexEnum::INDEX_HNSW},
+            {knowhere::meta::METRIC_TYPE, knowhere::metric::L2},
+            {MRL_DIM_KEY, std::to_string(kMrlDim)},
+            {WITH_MRL_REFINE_KEY, "true"},
+        };
+        std::map<FieldId, FieldIndexMeta> fields;
+        fields.emplace(vec_fid,
+                       FieldIndexMeta(vec_fid,
+                                      std::move(index_params),
+                                      {{"dim", std::to_string(kDim)}}));
+        auto meta =
+            std::make_shared<CollectionIndexMeta>(20000, std::move(fields));
+        auto segment = CreateGrowingSegment(schema, meta);
+        auto* impl = dynamic_cast<SegmentGrowingImpl*>(segment.get());
+        ASSERT_NE(impl, nullptr);
+
+        auto insert_batch =
+            [&](int64_t start_row,
+                const std::vector<std::optional<std::array<float, kDim>>>&
+                    rows) {
+                const auto count = static_cast<int64_t>(rows.size());
+                auto raw = std::make_shared<InsertRecordProto>();
+                raw->set_num_rows(count);
+
+                auto* pk_field = raw->add_fields_data();
+                pk_field->set_type(proto::schema::Int64);
+                pk_field->set_field_name("pk");
+                pk_field->set_field_id(pk_fid.get());
+                auto* pk_data =
+                    pk_field->mutable_scalars()->mutable_long_data();
+
+                auto* vec_field = raw->add_fields_data();
+                vec_field->set_type(proto::schema::FloatVector);
+                vec_field->set_field_name("vec");
+                vec_field->set_field_id(vec_fid.get());
+                auto* float_vec = vec_field->mutable_vectors();
+                float_vec->set_dim(kDim);
+                auto* vec_data =
+                    float_vec->mutable_float_vector()->mutable_data();
+
+                std::vector<int64_t> row_ids(count);
+                std::vector<Timestamp> timestamps(count, 1);
+                for (int64_t i = 0; i < count; ++i) {
+                    row_ids[i] = start_row + i;
+                    pk_data->add_data(start_row + i);
+                    if (rows[i].has_value()) {
+                        vec_field->add_valid_data(true);
+                        for (int64_t d = 0; d < kDim; ++d) {
+                            vec_data->Add((*rows[i])[d]);
+                        }
+                    } else {
+                        vec_field->add_valid_data(false);
+                    }
+                }
+
+                const auto offset = segment->PreInsert(count);
+                ASSERT_EQ(offset, start_row);
+                segment->Insert(
+                    offset, count, row_ids.data(), timestamps.data(), raw);
+            };
+
+        // Batch 1: 10 leading nulls, interleaved nulls every 3rd row, plus
+        // three prefix-identical target rows whose full-dim L2 distances are
+        // 100.0 (logical 10, compact 0), 1.0 (logical 12, compact 1), and
+        // 4.0 (last logical row, well past valid_count).
+        constexpr int64_t kBatch1Rows = 1050;
+        std::vector<std::optional<std::array<float, kDim>>> batch1(kBatch1Rows);
+        int64_t valid_count = 0;
+        int64_t last_valid_logical = -1;
+        for (int64_t i = 10; i < kBatch1Rows; ++i) {
+            if (i == 11 || (i > 12 && i < kBatch1Rows - 1 && (i % 3 == 0))) {
+                continue;  // interleaved nulls
+            }
+            std::array<float, kDim> v{};
+            v.fill(100.0F);
+            batch1[i] = v;
+            ++valid_count;
+            last_valid_logical = i;
+        }
+        ASSERT_GT(valid_count, 624);
+        ASSERT_GT(last_valid_logical, valid_count);
+
+        batch1[10] = std::array<float, kDim>{0, 0, 0, 0, 10, 0, 0, 0};
+        batch1[12] = std::array<float, kDim>{0, 0, 0, 0, 1, 0, 0, 0};
+        batch1[last_valid_logical] =
+            std::array<float, kDim>{0, 0, 0, 0, 2, 0, 0, 0};
+
+        insert_batch(0, batch1);
+        const auto index_pin = impl->PinGrowingIndex(nullptr, vec_fid);
+        ASSERT_TRUE(index_pin);
+        EXPECT_EQ(index_pin.CoveredRowEnd(), kBatch1Rows);
+
+        auto search_origin = [&](int64_t topk) {
+            proto::plan::PlanNode node;
+            auto* anns = node.mutable_vector_anns();
+            anns->set_vector_type(proto::plan::VectorType::FloatVector);
+            anns->set_placeholder_tag("$0");
+            anns->set_field_id(vec_fid.get());
+            auto* info = anns->mutable_query_info();
+            info->set_topk(topk);
+            info->set_metric_type(knowhere::metric::L2);
+            info->set_round_decimal(-1);
+            info->set_search_params(R"({"nprobe": 16})");
+            auto plan_str = node.SerializeAsString();
+            auto plan = query::CreateSearchPlanByExpr(
+                schema, plan_str.data(), plan_str.size());
+
+            proto::common::PlaceholderGroup raw_group;
+            auto* ph = raw_group.add_placeholders();
+            ph->set_tag("$0");
+            ph->set_type(proto::common::PlaceholderType::FloatVector);
+            std::array<float, kDim> origin{};
+            ph->add_values(origin.data(), origin.size() * sizeof(float));
+            auto parsed = ParsePlaceholderGroup(plan.get(),
+                                                raw_group.SerializeAsString());
+            return segment->Search(plan.get(), parsed.get(), MAX_TIMESTAMP);
+        };
+
+        auto sr = search_origin(3);
+        ASSERT_EQ(sr->seg_offsets_.size(), 3);
+        ASSERT_EQ(sr->distances_.size(), 3);
+        EXPECT_EQ(sr->seg_offsets_[0], 12);
+        EXPECT_NEAR(sr->distances_[0], 1.0F, 1e-4F);
+        EXPECT_EQ(sr->seg_offsets_[1], last_valid_logical);
+        EXPECT_NEAR(sr->distances_[1], 4.0F, 1e-4F);
+        EXPECT_EQ(sr->seg_offsets_[2], 10);
+        EXPECT_NEAR(sr->distances_[2], 100.0F, 1e-4F);
+
+        // Batch 2 (post-build incremental append with leading nulls + new best
+        // vector at logical offset kBatch1Rows + 3).
+        std::vector<std::optional<std::array<float, kDim>>> batch2(5);
+        batch2[3] = std::array<float, kDim>{0, 0, 0, 0, 0.5F, 0, 0, 0};
+        insert_batch(kBatch1Rows, batch2);
+
+        auto sr2 = search_origin(4);
+        ASSERT_EQ(sr2->seg_offsets_.size(), 4);
+        ASSERT_EQ(sr2->distances_.size(), 4);
+        EXPECT_EQ(sr2->seg_offsets_[0], kBatch1Rows + 3);
+        EXPECT_NEAR(sr2->distances_[0], 0.25F, 1e-4F);
+        EXPECT_EQ(sr2->seg_offsets_[1], 12);
+        EXPECT_NEAR(sr2->distances_[1], 1.0F, 1e-4F);
+        EXPECT_EQ(sr2->seg_offsets_[2], last_valid_logical);
+        EXPECT_NEAR(sr2->distances_[2], 4.0F, 1e-4F);
+        EXPECT_EQ(sr2->seg_offsets_[3], 10);
+        EXPECT_NEAR(sr2->distances_[3], 100.0F, 1e-4F);
     }
 }
 

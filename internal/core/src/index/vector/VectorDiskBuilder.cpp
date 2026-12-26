@@ -309,6 +309,7 @@ VectorDiskBuilder<T>::VectorDiskBuilder(DataType elem_type,
                   PhysicalVectorDataType<T>());
     }
     engine_->SetDim(dim);
+    ConfigureMRL(*engine_, dim, build_params_);
 }
 
 template <typename T>
@@ -324,8 +325,15 @@ VectorDiskBuilder<T>::EnsureOpen(const char* operation) const {
 template <typename T>
 BuilderInputSpec
 VectorDiskBuilder<T>::InputSpec() const {
-    return vector_builder::DeriveInputSpec(build_params_,
-                                           engine_->native_index);
+    auto spec =
+        vector_builder::DeriveInputSpec(build_params_, engine_->native_index);
+    if (engine_->IsMRLEnabled()) {
+        // MRL disk builds read raw_path directly via BuildFromFile without
+        // invoking FileManager::LoadFile, and resident-tensor backends must
+        // not bypass the projected prefix file.
+        spec.use_memory = false;
+    }
+    return spec;
 }
 
 template <typename T>
@@ -441,6 +449,10 @@ VectorDiskBuilder<T>::Build(const PreparedVectorBuildFiles<T>& input) && {
                        "delivery");
             auto config = build_params_;
             EraseNormalizedBuildContract(config);
+            if (engine_->IsMRLEnabled()) {
+                config[DIM_KEY] =
+                    ResolveMRLConfig(config, engine_->Dim()).mrl_dim;
+            }
             config[EMB_LIST] = embedding_list;
             config[DISK_ANN_RAW_DATA_PATH] = input.raw_path;
             config[DISK_ANN_PREFIX_PATH] = file_manager_->IndexPrefix();
