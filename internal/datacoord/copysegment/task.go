@@ -522,12 +522,11 @@ func (t *Task) markTaskAndJobFailed(reason string) {
 		return
 	}
 
-	// Sync job state immediately (fail-fast). Legacy upgrade jobs must abort
-	// any uncommitted sibling publication groups before exposing Failed.
-	if job != nil && job.GetState() != datapb.CopySegmentJobState_CopySegmentJobFailed {
-		if isLegacy {
-			_ = failLegacyCopyJob(ctx, t.Meta, t.CopyMeta, t.GetJobId())
-		} else if updateErr = t.CopyMeta.UpdateJobStateAndReleaseRef(ctx, t.GetJobId(),
+	// Sync job state immediately (fail-fast) for regular jobs. Legacy upgrade
+	// jobs defer sibling group abort, job failure, and pin release to Checker
+	// so GlobalScheduler callbacks never block on Meta.groupMu.
+	if !isLegacy && job != nil && job.GetState() != datapb.CopySegmentJobState_CopySegmentJobFailed {
+		if updateErr = t.CopyMeta.UpdateJobStateAndReleaseRef(ctx, t.GetJobId(),
 			UpdateCopyJobState(datapb.CopySegmentJobState_CopySegmentJobFailed),
 			UpdateCopyJobReason(reason)); updateErr != nil {
 			mlog.Warn(ctx, "failed to update job state to Failed",
@@ -2024,9 +2023,7 @@ func failCopySegmentSync(ctx context.Context, task CopySegmentTask, copyMeta Cop
 			mlog.FieldTaskID(task.GetTaskId()), mlog.Err(updateErr))
 	}
 
-	if isLegacy {
-		_ = failLegacyCopyJob(ctx, mt, copyMeta, task.GetJobId())
-	} else {
+	if !isLegacy {
 		updateErr = copyMeta.UpdateJobStateAndReleaseRef(ctx, task.GetJobId(),
 			UpdateCopyJobState(datapb.CopySegmentJobState_CopySegmentJobFailed),
 			UpdateCopyJobReason(reason))

@@ -1036,6 +1036,98 @@ func TestSegmentChangeLegacyPartialRestoreFailedJobDropsL1BeforeQueryRecovery(t 
 			"query recovery must retain L0 deletes alongside live compaction descendant C")
 	})
 
+	t.Run("two_hop_compaction_with_gcd_intermediate_preserves_l0_on_sweep_and_restart", func(t *testing.T) {
+		// Models A (1034), B (1035) -> C (1036) -> D (1037) with independent Flushed
+		// L0 (1038), followed by GC removing intermediate C (1036) so GetCompactionTo
+		// from A/B no longer reaches D. Both repeated Inspector/fencing sweeps and
+		// restart must retain L0 (1038) alongside D (1037) in query recovery.
+		m, insertLogs := newLegacyCopySegmentChangeMeta(t)
+		for _, id := range []int64{1034, 1035} {
+			require.NoError(t, m.AddSegment(t.Context(), meta.NewSegmentInfo(&datapb.SegmentInfo{
+				ID: id, CollectionID: 10, PartitionID: 100, InsertChannel: "ch-1",
+				State: commonpb.SegmentState_Dropped, Level: datapb.SegmentLevel_L1,
+				IsImporting: false, IsInvisible: false, IsSorted: true, NumOfRows: 42,
+			})))
+		}
+		require.NoError(t, m.AddSegment(t.Context(), meta.NewSegmentInfo(&datapb.SegmentInfo{
+			ID: 1036, CollectionID: 10, PartitionID: 100, InsertChannel: "ch-1",
+			State: commonpb.SegmentState_Dropped, Level: datapb.SegmentLevel_L1,
+			CompactionFrom: []int64{1034, 1035},
+			IsImporting:    false, IsInvisible: false, IsSorted: true, NumOfRows: 84,
+		})))
+		require.NoError(t, m.AddSegment(t.Context(), meta.NewSegmentInfo(&datapb.SegmentInfo{
+			ID: 1037, CollectionID: 10, PartitionID: 100, InsertChannel: "ch-1",
+			State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L1,
+			CompactionFrom: []int64{1036},
+			IsImporting:    false, IsInvisible: false, IsSorted: true, NumOfRows: 84, CommitTimestamp: 7037,
+		})))
+		require.NoError(t, m.UpdateSegmentsInfo(t.Context(),
+			meta.UpdateBinlogsOperator(1037, insertLogs, nil, nil, nil),
+		))
+		require.NoError(t, m.AddSegment(t.Context(), meta.NewSegmentInfo(&datapb.SegmentInfo{
+			ID: 1038, CollectionID: 10, PartitionID: 100, InsertChannel: "ch-1",
+			State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L0,
+			IsImporting: false, IsInvisible: false, NumOfRows: 10, Binlogs: insertLogs,
+		})))
+
+		copyMeta, err := copysegment.NewCopySegmentMeta(t.Context(), m.Catalog, m, nil, nil, nil)
+		require.NoError(t, err)
+		l1Task := copysegment.CreateTestCopyTask(10, 1034).(*copysegment.Task)
+		l1Task.Task.Load().TaskId = 3014
+		l1Task.Task.Load().JobId = 316
+		l1Task.Task.Load().State = datapb.CopySegmentTaskState_CopySegmentTaskCompleted
+		l1Task.Task.Load().IdMappings = []*datapb.CopySegmentIDMapping{
+			{SourceSegmentId: 1, TargetSegmentId: 1034, PartitionId: 100},
+			{SourceSegmentId: 2, TargetSegmentId: 1035, PartitionId: 100},
+		}
+		l0Task := copysegment.CreateTestCopyTask(10, 1038).(*copysegment.Task)
+		l0Task.Task.Load().TaskId = 3015
+		l0Task.Task.Load().JobId = 316
+		l0Task.Task.Load().State = datapb.CopySegmentTaskState_CopySegmentTaskCompleted
+		job := &copysegment.Job{
+			CopySegmentJob: &datapb.CopySegmentJob{
+				JobId: 316, CollectionId: 10,
+				State:             datapb.CopySegmentJobState_CopySegmentJobFailed,
+				CreatesCollection: false,
+				IdMappings:        append(l1Task.GetIdMappings(), l0Task.GetIdMappings()...),
+			},
+		}
+		require.NoError(t, copyMeta.AddTask(t.Context(), l1Task))
+		require.NoError(t, copyMeta.AddTask(t.Context(), l0Task))
+		require.NoError(t, copyMeta.AddJob(t.Context(), job))
+
+		// Simulate GC removing intermediate C (1036), breaking A/B -> C compactionTo links.
+		require.NoError(t, m.DropSegment(t.Context(), 1036))
+		require.Nil(t, m.GetSegment(t.Context(), 1036))
+		childrenA, _ := m.GetCompactionTo(1034)
+		require.Empty(t, childrenA)
+
+		// Subsequent Inspector/fencing sweep must still preserve L0 (1038) alongside D (1037).
+		require.NoError(t, copysegment.FenceLegacyUpgradeTargets(t.Context(), m, copyMeta))
+		require.Equal(t, commonpb.SegmentState_Flushed, m.GetSegment(t.Context(), 1037).GetState())
+		require.Equal(t, commonpb.SegmentState_Flushed, m.GetSegment(t.Context(), 1038).GetState())
+
+		// Restart and run real startup recovery; both D and L0 must remain query-recoverable.
+		reloadedMeta := reloadLegacyCopySegmentChangeMeta(t, m)
+		_, _ = runStartupLegacyCopyRecovery(t, reloadedMeta)
+		assertRecoveredDataViewHasChannelAndSegments(t, reloadedMeta.Catalog, 10, "ch-1", []int64{1037})
+
+		unindexedPatch := mockey.Mock((*index.IndexMeta).GetUnindexedSegments).Return([]int64{}).Build()
+		defer unindexedPatch.UnPatch()
+		handler := &ServerHandler{s: &Server{
+			ctx:  t.Context(),
+			meta: reloadedMeta,
+			domainMetas: domainMetas{
+				indexMeta:          &index.IndexMeta{},
+				partitionStatsMeta: &partitionstats.PartitionStatsMeta{PartitionStatsInfos: map[string]map[int64]*partitionstats.PartitionStatsInfo{}},
+			},
+		}}
+		vchan := handler.GetQueryVChanPositions(&meta.ChannelMeta{Name: "ch-1", CollectionID: 10})
+		require.Equal(t, []int64{1037}, vchan.GetFlushedSegmentIds())
+		require.Equal(t, []int64{1038}, vchan.GetLevelZeroSegmentIds(),
+			"query recovery must retain L0 deletes alongside D even after intermediate C was GC'd")
+	})
+
 	t.Run("committed_l1_preserves_sibling_l0_only_task_and_all_partitions_l0", func(t *testing.T) {
 		setSegmentChangeTestParam(t, &Params.DataCoordCfg.SegmentChangeEnabled, "true")
 		m, insertLogs := newLegacyCopySegmentChangeMeta(t)
@@ -1300,18 +1392,33 @@ func TestSegmentChangeLegacyCopyWorkerLossAndLateSyncAbortSiblingGroup(t *testin
 		readyA.State = model.SegmentChangeStateReady
 		require.NoError(t, m.UpdateSegmentChangeGroup(t.Context(), readyA))
 
-		// Task B reports lost worker BEFORE any Checker tick runs.
+		// Task B reports lost worker BEFORE any Checker tick runs: task fails
+		// without blocking on Meta.groupMu or prematurely exposing Failed job.
 		taskB.QueryTaskOnWorker(&stubLostCopyCluster{})
 		require.Equal(t, datapb.CopySegmentTaskState_CopySegmentTaskFailed, copyMeta.GetTask(t.Context(), 4002).GetState())
-		require.Equal(t, datapb.CopySegmentJobState_CopySegmentJobFailed, copyMeta.GetJob(t.Context(), 400).GetState())
+		require.Equal(t, datapb.CopySegmentJobState_CopySegmentJobExecuting, copyMeta.GetJob(t.Context(), 400).GetState())
 
-		// Even if segmentChangeInspector runs immediately before Checker ticks,
-		// sibling group 4001 was already aborted so 1004 must never become visible.
+		// Checker aborts sibling group 4001 before transitioning job 400 to Failed.
+		oldInterval := Params.DataCoordCfg.CopySegmentCheckInterval.SwapTempValue("0.01")
+		defer Params.DataCoordCfg.CopySegmentCheckInterval.SwapTempValue(oldInterval)
+		checker := copysegment.NewCopySegmentChecker(t.Context(), m, nil, nil, copyMeta)
+		checkerDone := make(chan struct{})
+		go func() {
+			defer close(checkerDone)
+			checker.Start()
+		}()
+		require.Eventually(t, func() bool {
+			return copyMeta.GetJob(t.Context(), 400).GetState() == datapb.CopySegmentJobState_CopySegmentJobFailed
+		}, 2*time.Second, 10*time.Millisecond)
+		checker.Close()
+		<-checkerDone
+
+		// Sibling group 4001 was already aborted so segmentChangeInspector cannot publish 1004.
 		scInspector := newSegmentChangeInspector(t.Context(), m, &stubSegmentChangeAllocator{})
 		scInspector.checkAllGroups(t.Context())
 		if seg := m.GetSegment(t.Context(), 1004); seg != nil {
 			require.True(t, seg.GetIsInvisible() || seg.GetState() == commonpb.SegmentState_Dropped,
-				"sibling READY group must be aborted before worker loss exposes Failed job")
+				"sibling READY group must be aborted before Checker exposes Failed job")
 		}
 	})
 
@@ -1366,7 +1473,8 @@ func TestSegmentChangeLegacyCopyWorkerLossAndLateSyncAbortSiblingGroup(t *testin
 		readyA.State = model.SegmentChangeStateReady
 		require.NoError(t, m.UpdateSegmentChangeGroup(t.Context(), readyA))
 
-		// Late completion sync on task B rejects legacy job BEFORE any Checker tick runs.
+		// Late completion sync on task B rejects legacy job BEFORE any Checker tick runs:
+		// task fails without blocking on Meta.groupMu or prematurely exposing Failed job.
 		syncErr := copysegment.SyncCopySegmentTask(t.Context(), taskB, &datapb.QueryCopySegmentResponse{
 			TaskID: 4004,
 			State:  datapb.CopySegmentTaskState_CopySegmentTaskCompleted,
@@ -1376,14 +1484,29 @@ func TestSegmentChangeLegacyCopyWorkerLossAndLateSyncAbortSiblingGroup(t *testin
 		}, copyMeta, m, nil)
 		require.ErrorIs(t, syncErr, merr.ErrServiceInternal)
 		require.Equal(t, datapb.CopySegmentTaskState_CopySegmentTaskFailed, copyMeta.GetTask(t.Context(), 4004).GetState())
-		require.Equal(t, datapb.CopySegmentJobState_CopySegmentJobFailed, copyMeta.GetJob(t.Context(), 401).GetState())
+		require.Equal(t, datapb.CopySegmentJobState_CopySegmentJobExecuting, copyMeta.GetJob(t.Context(), 401).GetState())
 
-		// Sibling group 4003 must already be aborted so segmentChangeInspector cannot publish 1006.
+		// Checker aborts sibling group 4003 before transitioning job 401 to Failed.
+		oldInterval := Params.DataCoordCfg.CopySegmentCheckInterval.SwapTempValue("0.01")
+		defer Params.DataCoordCfg.CopySegmentCheckInterval.SwapTempValue(oldInterval)
+		checker := copysegment.NewCopySegmentChecker(t.Context(), m, nil, nil, copyMeta)
+		checkerDone := make(chan struct{})
+		go func() {
+			defer close(checkerDone)
+			checker.Start()
+		}()
+		require.Eventually(t, func() bool {
+			return copyMeta.GetJob(t.Context(), 401).GetState() == datapb.CopySegmentJobState_CopySegmentJobFailed
+		}, 2*time.Second, 10*time.Millisecond)
+		checker.Close()
+		<-checkerDone
+
+		// Sibling group 4003 was already aborted so segmentChangeInspector cannot publish 1006.
 		scInspector := newSegmentChangeInspector(t.Context(), m, &stubSegmentChangeAllocator{})
 		scInspector.checkAllGroups(t.Context())
 		if seg := m.GetSegment(t.Context(), 1006); seg != nil {
 			require.True(t, seg.GetIsInvisible() || seg.GetState() == commonpb.SegmentState_Dropped,
-				"sibling READY group must be aborted before late sync exposes Failed job")
+				"sibling READY group must be aborted before Checker exposes Failed job")
 		}
 	})
 }
@@ -1532,6 +1655,34 @@ func (s *stubPausedFailCopyCluster) DropCopySegment(int64, int64) error {
 	return nil
 }
 
+type stubProbeSchedulerTask struct {
+	id    int64
+	polls atomic.Int32
+	times *taskcommon.Times
+}
+
+func (s *stubProbeSchedulerTask) GetTaskID() int64               { return s.id }
+func (s *stubProbeSchedulerTask) GetTaskType() taskcommon.Type   { return taskcommon.CopySegment }
+func (s *stubProbeSchedulerTask) GetTaskState() taskcommon.State { return taskcommon.InProgress }
+func (s *stubProbeSchedulerTask) GetTaskSlot() int64             { return 1 }
+
+func (s *stubProbeSchedulerTask) GetTaskResource() taskcommon.Resource {
+	return taskcommon.Resource{CPU: 1}
+}
+
+func (s *stubProbeSchedulerTask) SetTaskTime(t taskcommon.TimeType, tm time.Time) {
+	s.times.SetTaskTime(t, tm)
+}
+
+func (s *stubProbeSchedulerTask) GetTaskTime(t taskcommon.TimeType) time.Time {
+	return t.GetTaskTime(s.times)
+}
+
+func (s *stubProbeSchedulerTask) GetTaskVersion() int64                                          { return 0 }
+func (s *stubProbeSchedulerTask) CreateTaskOnWorker(int64, session.Cluster, taskcommon.Resource) {}
+func (s *stubProbeSchedulerTask) QueryTaskOnWorker(session.Cluster)                              { s.polls.Add(1) }
+func (s *stubProbeSchedulerTask) DropTaskOnWorker(session.Cluster)                               {}
+
 func TestSegmentChangeShutdownCancelsReadyPublisherBeforeJoiningScheduler(t *testing.T) {
 	setSegmentChangeTestParam(t, &Params.DataCoordCfg.SegmentChangeEnabled, "true")
 	oldScheduleInterval := Params.DataCoordCfg.TaskScheduleInterval.SwapTempValue("10")
@@ -1566,8 +1717,9 @@ func TestSegmentChangeShutdownCancelsReadyPublisherBeforeJoiningScheduler(t *tes
 	require.NoError(t, m.UpdateSegmentChangeGroup(t.Context(), ready))
 
 	// A legacy copy task has an in-flight QueryCopySegment RPC that will return
-	// Failed and synchronously enter failLegacyCopyJob -> ProducerChangeGroup
-	// (blocking on Meta.groupMu.RLock before any abort timeout is created).
+	// Failed while PublishSegmentChangeGroup holds Meta.groupMu. Because legacy
+	// task failure defers group abort to Checker, GlobalScheduler must not stall
+	// unrelated tasks even without calling Server.Stop().
 	legacyTask := copysegment.CreateTestCopyTask(10, 1013).(*copysegment.Task)
 	legacyTask.Ctx = t.Context()
 	legacyTask.Meta = m
@@ -1606,8 +1758,10 @@ func TestSegmentChangeShutdownCancelsReadyPublisherBeforeJoiningScheduler(t *tes
 		},
 	}
 
+	probeTask := &stubProbeSchedulerTask{id: 5012, times: taskcommon.NewTimes()}
 	sched := task.NewGlobalTaskScheduler(t.Context(), cluster)
 	sched.Enqueue(legacyTask)
+	sched.Enqueue(probeTask)
 	sched.Start()
 
 	// Start a real GarbageCollector whose meta worker contends on the locks held
@@ -1676,19 +1830,28 @@ func TestSegmentChangeShutdownCancelsReadyPublisherBeforeJoiningScheduler(t *tes
 		t.Fatal("segmentChangeInspector did not enter UpdateAtomic retry loop")
 	}
 
-	// Start GC and wait until its meta worker enters its sweep (immediately
-	// blocking behind PublishGroup's locks), while releasing the in-flight
-	// worker RPC so GlobalScheduler's failure callback also blocks on Meta.groupMu.RLock.
-	gcInst.Start()
+	// Release the in-flight worker failure RPC while PublishSegmentChangeGroup
+	// still holds Meta.groupMu, WITHOUT calling Server.Stop().
+	pollsBefore := probeTask.polls.Load()
 	release()
+	require.Eventually(t, func() bool {
+		return copyMeta.GetTask(t.Context(), 5011).GetState() == datapb.CopySegmentTaskState_CopySegmentTaskFailed
+	}, 2*time.Second, 10*time.Millisecond, "legacy task failure callback must complete without waiting on Meta.groupMu")
+	require.Equal(t, datapb.CopySegmentJobState_CopySegmentJobExecuting, copyMeta.GetJob(t.Context(), 510).GetState(),
+		"legacy job failure and group abort must be deferred to Checker")
+	require.Eventually(t, func() bool {
+		return probeTask.polls.Load() >= pollsBefore+2
+	}, 5*time.Second, 10*time.Millisecond, "unrelated GlobalScheduler tasks must keep polling while Meta.groupMu is held")
+
+	// Start GC and wait until its meta worker enters its sweep (contending on
+	// PublishGroup's locks), then invoke the REAL production Server.Stop() entry point.
+	gcInst.Start()
 	select {
 	case <-gcEnteredSweep:
 	case <-time.After(2 * time.Second):
 		t.Fatal("GarbageCollector did not enter meta sweep")
 	}
-	time.Sleep(25 * time.Millisecond)
 
-	// Invoke the REAL production Server.Stop() entry point directly.
 	shutdownDone := make(chan error, 1)
 	go func() {
 		shutdownDone <- svr.Stop()
