@@ -50,7 +50,6 @@ class GroupChunkTranslator
         int64_t num_fields,
         milvus::proto::common::LoadPriority load_priority,
         const std::string& warmup_policy,
-        MmapChunkWritebackMode writeback_mode,
         // When set, force exactly one parquet row group per cache cell so the
         // per-row-group footer statistics that back the stats skip index line
         // up 1:1 with cells (see the .cpp for why). On by default, even when
@@ -135,7 +134,6 @@ class GroupChunkTranslator
     bool use_mmap_;
     bool mmap_populate_;
     bool has_array_field_{false};
-    MmapChunkWritebackMode writeback_mode_;
     milvus::proto::common::LoadPriority load_priority_{
         milvus::proto::common::LoadPriority::HIGH};
 };

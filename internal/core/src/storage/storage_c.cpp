@@ -111,6 +111,11 @@ InitAzureForceFlatNamespace(bool enabled) {
     CGO_CATCH_AND_RETURN_CSTATUS
 }
 
+void
+SetMmapWriteback(bool enabled) {
+    milvus::storage::MmapManager::GetInstance().SetWritebackEnabled(enabled);
+}
+
 CStatus
 InitMmapManager(CMmapConfig c_mmap_config) {
     try {
