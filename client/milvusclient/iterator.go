@@ -58,7 +58,7 @@ type SearchIterator interface {
 
 type searchIteratorV2 struct {
 	client *Client
-	option SearchIteratorOption
+	option *searchOption
 	schema *entity.Schema
 	limit  int64
 	db     string
@@ -92,7 +92,7 @@ func (it *searchIteratorV2) Next(ctx context.Context) (ResultSet, error) {
 }
 
 func (it *searchIteratorV2) next(ctx context.Context) (ResultSet, error) {
-	opt := it.option.SearchOption()
+	opt := it.option
 	req, err := opt.Request()
 	if err != nil {
 		return ResultSet{}, err
@@ -152,7 +152,7 @@ func (it *searchIteratorV2) next(ctx context.Context) (ResultSet, error) {
 }
 
 func (it *searchIteratorV2) setupCollectionID(ctx context.Context) error {
-	opt := it.option.SearchOption()
+	opt := it.option
 
 	return it.client.callService(func(milvusService milvuspb.MilvusServiceClient) error {
 		resp, err := milvusService.DescribeCollection(ctx, &milvuspb.DescribeCollectionRequest{
@@ -173,9 +173,7 @@ func (it *searchIteratorV2) setupCollectionID(ctx context.Context) error {
 // probeCompatiblity checks if the server support SearchIteratorV2.
 // It checks if the search result contains search iterator v2 results info and token.
 func (it *searchIteratorV2) probeCompatiblity(ctx context.Context) error {
-	opt := it.option.SearchOption()
-	opt.annRequest.topK = 1 // ok to leave it here, will be overwritten in next iteration
-	opt.annRequest.WithSearchParam(IteratorSearchBatchSizeKey, "1")
+	opt := it.option.cloneForIterator(1)
 	req, err := opt.Request()
 	if err != nil {
 		return err
@@ -206,9 +204,10 @@ func (it *searchIteratorV2) probeCompatiblity(ctx context.Context) error {
 // It sets up the collection ID and checks if the server supports search iterator V2.
 // If the server does not support search iterator V2, it returns an error.
 func newSearchIteratorV2(ctx context.Context, client *Client, option SearchIteratorOption) (*searchIteratorV2, error) {
+	search := option.SearchOption()
 	iter := &searchIteratorV2{
 		client: client,
-		option: option,
+		option: search.cloneForIterator(search.annRequest.topK),
 		limit:  option.Limit(),
 		db:     client.getCurrentDB(),
 	}
