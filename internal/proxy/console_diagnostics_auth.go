@@ -32,10 +32,12 @@ import (
 // which this package cannot import).
 const consoleUsernameKey = "username"
 
-// ConsoleDiagnosticsAuthMiddleware guards the web console routes that read
-// coordinator metrics. They report the same cluster-wide data as GetMetrics
-// with system_info, and their query parameters can select other metrics
-// actions, so they need the grant authorizeClusterDiagnostics requires.
+// ConsoleDiagnosticsAuthMiddleware guards the web console routes that report
+// cluster-wide data: the routes that read coordinator metrics, which report the
+// same data as GetMetrics (all but /_cluster/info forward their query
+// parameters, which can select other metrics actions), and the connected
+// clients and slow query routes, which report the entries of every user. All
+// of them need the grant authorizeClusterDiagnostics requires.
 //
 // The management gate (common.security.adminAuthEnabled) admits root only,
 // and such requests pass. Without it, the console admits any authenticated
