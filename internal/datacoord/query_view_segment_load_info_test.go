@@ -424,6 +424,7 @@ func TestQueryViewNegotiatesLocalManifestIndexesWithoutCoordinatorRead(t *testin
 	require.Equal(t, taskFiles[33], files[33])
 
 	collection.Schema = &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{{ExternalField: "source_column"}}}
+	collection.CacheSchemaFlags()
 	external, _, err := s.GetQueryViewSegmentLoadInfos(t.Context(), 1, []int64{segmentID}, types.QueryViewIndexResolveLocally)
 	require.NoError(t, err)
 	require.NoError(t, merr.Error(external[0].GetStatus()))

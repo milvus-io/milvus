@@ -282,8 +282,10 @@ func TestSegmentChangeMixProducerFailureAndReadiness(t *testing.T) {
 		require.Equal(t, commonpb.SegmentState_Flushed, m.Segments.GetSegment(2001).GetState())
 	}}
 	m.Catalog = catalog
-	m.GetCollection(10).Schema = readinessStatsSchema()
-	task.Schema = m.GetCollection(10).Schema
+	updated := *m.GetCollection(10)
+	updated.Schema = readinessStatsSchema()
+	m.AddCollection(&updated)
+	task.Schema = updated.Schema
 	mt := ctask.NewMixCompactionTask(task, meta.NewMockAllocator(t), m, newSegmentChangeTaskMeta(t, m), index.NewTestVersionManager())
 	require.NoError(t, mt.SaveSegmentMeta(result))
 	require.Equal(t, 2, catalog.writes)

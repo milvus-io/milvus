@@ -1301,8 +1301,9 @@ func TestBroadcastAlteredCollection(t *testing.T) {
 	// refresh and must not write the collection it names.
 	t.Run("does not touch collections", func(t *testing.T) {
 		ms := metacache.NewMetaStore(nil)
-		existing := &meta.CollectionInfo{ID: 1, Partitions: []int64{10}}
-		ms.PutCollection(existing)
+		ms.PutCollection(&meta.CollectionInfo{ID: 1, Partitions: []int64{10}})
+		existing, ok := ms.GetCollection(1)
+		require.True(t, ok)
 		s := &Server{meta: &meta.Meta{MetaStore: ms}}
 		s.stateCode.Store(commonpb.StateCode_Healthy)
 

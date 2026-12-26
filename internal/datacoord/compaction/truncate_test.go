@@ -6,8 +6,10 @@ import (
 
 	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/datacoord/compaction/policy"
 	"github.com/milvus-io/milvus/internal/datacoord/index"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
@@ -32,9 +34,10 @@ func TestPendingTruncateBlocksCompaction(t *testing.T) {
 		return active && collectionID == id
 	}).Build().UnPatch()
 
-	coll := collections[id]
+	coll := *collections[id]
 	coll.Properties = []*commonpb.KeyValuePair{{Key: common.CollectionAutoCompactionKey, Value: "true"}}
-	require.False(t, policy.IsCollectionAutoCompactionEnabled(coll))
+	m.MetaStore.PutCollection(&coll)
+	require.False(t, policy.IsCollectionAutoCompactionEnabled(&coll))
 	for _, force := range []bool{false, true} {
 		require.NoError(t, tr.handleSignal(NewCompactionSignal().WithCollectionID(id).WithIsForce(force)))
 	}
@@ -49,12 +52,12 @@ func TestPendingTruncateBlocksCompaction(t *testing.T) {
 	}
 	require.Len(t, inspector.snapshot(), 1)
 	active = false
-	require.True(t, policy.IsCollectionAutoCompactionEnabled(coll))
+	require.True(t, policy.IsCollectionAutoCompactionEnabled(&coll))
 	require.NoError(t, tr.handleSignal(NewCompactionSignal().WithCollectionID(id).WithIsForce(true)))
 	require.Len(t, inspector.snapshot(), 2)
 	require.EqualValues(t, id, inspector.snapshot()[1].CollectionID)
 	coll.Properties = append(coll.Properties, &commonpb.KeyValuePair{Key: common.CollectionOnTruncatingKey, Value: "1"})
-	require.False(t, policy.IsCollectionAutoCompactionEnabled(coll))
+	require.False(t, policy.IsCollectionAutoCompactionEnabled(&coll))
 	require.False(t, policy.IsCollectionAutoCompactionEnabled(nil))
 }
 
@@ -116,14 +119,18 @@ func TestCompactionRechecksCollectionAfterTruncate(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, views)
 
-	coll := collections[id]
-	m.MetaStore.PutCollection(coll)
-	coll.Schema.Fields[0].ExternalField = "external"
+	extColl := *collections[id]
+	extSchema := proto.Clone(extColl.Schema).(*schemapb.CollectionSchema)
+	extSchema.Fields[0].ExternalField = "external"
+	extColl.Schema = extSchema
+	m.MetaStore.PutCollection(&extColl)
 	views, _, err = l0.TriggerOneCollection(ctx, id)
 	require.NoError(t, err)
 	require.Empty(t, views)
-	coll.Schema.Fields[0].ExternalField = ""
-	coll.Properties = []*commonpb.KeyValuePair{{Key: common.CollectionAutoCompactionKey, Value: "false"}}
+
+	disabledColl := *collections[id]
+	disabledColl.Properties = []*commonpb.KeyValuePair{{Key: common.CollectionAutoCompactionKey, Value: "false"}}
+	m.MetaStore.PutCollection(&disabledColl)
 	views, _, _, _, err = single.TriggerOneCollection(ctx, id, false)
 	require.NoError(t, err)
 	require.Empty(t, views)

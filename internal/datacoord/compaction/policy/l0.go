@@ -56,21 +56,42 @@ func (policy *L0CompactionPolicy) Trigger(ctx context.Context) (events map[Compa
 	}
 	latestCollSegs := policy.Meta.GetCompactableSegmentGroupByCollection()
 
-	// 1. Get active collections
+	// 1. Get active collections (only collections with recent L0 updates).
 	activeColls := policy.ActiveCollections.GetActiveCollections()
-
-	// 2. Idle collections  = all collections - active collections
-	missCached, idleColls := lo.Difference(activeColls, lo.Keys(latestCollSegs))
-	policy.ActiveCollections.ClearMissCached(missCached...)
-
-	idleCollsSet := typeutil.NewUniqueSet(idleColls...)
-	activeL0Views, idleL0Views := []view.CompactionView{}, []view.CompactionView{}
-	newTriggerID, err := policy.allocator.AllocID(ctx)
-	if err != nil {
-		mlog.Warn(ctx, "fail to allocate triggerID to trigger l0 compaction", mlog.Err(err))
-		return nil, err
-	}
 	events = make(map[CompactionTriggerType][]view.CompactionView)
+	if len(latestCollSegs) == 0 && len(activeColls) == 0 {
+		return events, nil
+	}
+
+	// 2. Age or evict active collections that currently have no eligible L0 segments.
+	activeSet := typeutil.NewUniqueSet(activeColls...)
+	var missCached []int64
+	for _, collID := range activeColls {
+		if _, hasL0 := latestCollSegs[collID]; hasL0 {
+			continue
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if !policy.Meta.HasCompactableSegment(collID) {
+			missCached = append(missCached, collID)
+			continue
+		}
+		collection := policy.Meta.GetCollection(collID)
+		if collection == nil || collection.IsExternal() {
+			continue
+		}
+		policy.ActiveCollections.Read(collID)
+	}
+	if len(missCached) > 0 {
+		policy.ActiveCollections.ClearMissCached(missCached...)
+	}
+	if len(latestCollSegs) == 0 {
+		return events, nil
+	}
+
+	activeL0Views, idleL0Views := []view.CompactionView{}, []view.CompactionView{}
+	var newTriggerID int64
 	for collID, segments := range latestCollSegs {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -88,11 +109,18 @@ func (policy *L0CompactionPolicy) Trigger(ctx context.Context) (events map[Compa
 		if len(segments) == 0 {
 			continue
 		}
+		if newTriggerID == 0 {
+			newTriggerID, err = policy.allocator.AllocID(ctx)
+			if err != nil {
+				mlog.Warn(ctx, "fail to allocate triggerID to trigger l0 compaction", mlog.Err(err))
+				return nil, err
+			}
+		}
 		labelViews := policy.GroupL0ViewsByPartChan(collID, view.GetViewsByInfo(segments...), newTriggerID)
-		if idleCollsSet.Contain(collID) {
-			idleL0Views = append(idleL0Views, labelViews...)
-		} else {
+		if activeSet.Contain(collID) {
 			activeL0Views = append(activeL0Views, labelViews...)
+		} else {
+			idleL0Views = append(idleL0Views, labelViews...)
 		}
 	}
 
@@ -103,10 +131,13 @@ func (policy *L0CompactionPolicy) Trigger(ctx context.Context) (events map[Compa
 	if len(idleL0Views) > 0 {
 		events[TriggerTypeLevelZeroViewIDLE] = idleL0Views
 	}
-	return events, err
+	return events, nil
 }
 
 func (policy *L0CompactionPolicy) TriggerOneCollection(ctx context.Context, collectionID int64) ([]view.CompactionView, int64, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, 0, err
+	}
 	log := mlog.With(mlog.FieldCollectionID(collectionID))
 	log.Info(ctx, "start trigger collection l0 compaction")
 	if HasPendingTruncate(collectionID) {

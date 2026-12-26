@@ -6973,6 +6973,8 @@ type dataCoordConfig struct {
 	CompactionCheckIntervalInSeconds           ParamItem `refreshable:"false"` // deprecated
 	CompactionScheduleInterval                 ParamItem `refreshable:"false"`
 	MixCompactionTriggerInterval               ParamItem `refreshable:"false"`
+	CompactionFullFallbackEnabled              ParamItem `refreshable:"true"`
+	CompactionFullFallbackInterval             ParamItem `refreshable:"true"`
 	L0CompactionTriggerInterval                ParamItem `refreshable:"false"`
 	GlobalCompactionInterval                   ParamItem `refreshable:"false"`
 	CompactionExpiryTolerance                  ParamItem `refreshable:"true"`
@@ -7193,6 +7195,8 @@ type dataCoordConfig struct {
 	EnableSortCompaction       ParamItem `refreshable:"true"` // deprecated: PK-lookup readiness is governed by SegmentPKReadyPolicy
 	SegmentPKReadyPolicy       ParamItem `refreshable:"true"`
 	TaskCheckInterval          ParamItem `refreshable:"true"`
+	IndexReconcileInterval     ParamItem `refreshable:"true"`
+	StatsReconcileInterval     ParamItem `refreshable:"true"`
 	SortCompactionTriggerCount ParamItem `refreshable:"true"`
 	StatsTaskPendingLimit      ParamItem `refreshable:"true"`
 	// Deprecated: JSON stats tasks are throttled by StatsTaskPendingLimit.
@@ -7794,6 +7798,24 @@ segments while automatic compaction is disabled. 0 or a negative value means unl
 		Export:       true,
 	}
 	p.MixCompactionTriggerInterval.Init(base.mgr)
+
+	p.CompactionFullFallbackEnabled = ParamItem{
+		Key:          "dataCoord.compaction.fullFallback.enabled",
+		Version:      "3.0.6",
+		Doc:          "Whether the global compaction trigger performs batched full fallback scans over quiescent collections in addition to dirty and TTL collections.",
+		DefaultValue: "true",
+		Export:       true,
+	}
+	p.CompactionFullFallbackEnabled.Init(base.mgr)
+
+	p.CompactionFullFallbackInterval = ParamItem{
+		Key:          "dataCoord.compaction.fullFallback.interval",
+		Version:      "3.0.6",
+		Doc:          "Target full fallback sweep cycle in seconds for quiescent collections when dataCoord.compaction.fullFallback.enabled is true.",
+		DefaultValue: "1800",
+		Export:       true,
+	}
+	p.CompactionFullFallbackInterval.Init(base.mgr)
 
 	p.L0CompactionTriggerInterval = ParamItem{
 		Key:          "dataCoord.compaction.levelzero.triggerInterval",
@@ -9444,6 +9466,26 @@ none disables the PK readiness gate and keeps existing sort scheduling.`,
 		Export:       false,
 	}
 	p.TaskCheckInterval.Init(base.mgr)
+
+	p.IndexReconcileInterval = ParamItem{
+		Key:          "dataCoord.index.reconcileInterval",
+		Version:      "3.0.6",
+		Doc:          "Periodic full reconcile interval in seconds for IndexInspector. Set <= 0 to fall back to dataCoord.taskCheckInterval * 10.",
+		DefaultValue: "1800",
+		PanicIfEmpty: false,
+		Export:       true,
+	}
+	p.IndexReconcileInterval.Init(base.mgr)
+
+	p.StatsReconcileInterval = ParamItem{
+		Key:          "dataCoord.stats.reconcileInterval",
+		Version:      "3.0.6",
+		Doc:          "Periodic full reconcile interval in seconds for StatsInspector. Set <= 0 to fall back to dataCoord.taskCheckInterval * 10.",
+		DefaultValue: "1800",
+		PanicIfEmpty: false,
+		Export:       true,
+	}
+	p.StatsReconcileInterval.Init(base.mgr)
 
 	p.SortCompactionTriggerCount = ParamItem{
 		Key:          "dataCoord.sortCompactionTriggerCount",

@@ -18,6 +18,7 @@ package index
 
 import (
 	"context"
+	"runtime"
 	"sync"
 	"time"
 
@@ -218,8 +219,10 @@ func (i *IndexInspector) createIndexForSegmentLoop(ctx context.Context) {
 
 	ticker := time.NewTicker(Params.DataCoordCfg.TaskCheckInterval.GetAsDuration(time.Second))
 	defer ticker.Stop()
-	reconcileTicker := time.NewTicker(getIndexReconcileInterval())
+	reconcileInterval := getIndexReconcileInterval()
+	reconcileTicker := time.NewTicker(reconcileInterval)
 	defer reconcileTicker.Stop()
+	lastReconcileAt := time.Now()
 	for {
 		select {
 		case <-ctx.Done():
@@ -227,10 +230,23 @@ func (i *IndexInspector) createIndexForSegmentLoop(ctx context.Context) {
 			return
 		case <-ticker.C:
 			i.processIndexSegments(ctx, true)
+			if nextInterval := getIndexReconcileInterval(); nextInterval != reconcileInterval {
+				reconcileInterval = nextInterval
+				resetTicker(reconcileTicker, reconcileInterval)
+				if time.Since(lastReconcileAt) >= reconcileInterval {
+					i.notifyIndexSegments(i.getUnIndexTaskSegments(ctx)...)
+					lastReconcileAt = time.Now()
+				}
+			}
 		case <-i.notifiedIndexSegsCh:
 			i.processIndexSegments(ctx, false)
 		case <-reconcileTicker.C:
 			i.notifyIndexSegments(i.getUnIndexTaskSegments(ctx)...)
+			lastReconcileAt = time.Now()
+			if nextInterval := getIndexReconcileInterval(); nextInterval != reconcileInterval {
+				reconcileInterval = nextInterval
+				resetTicker(reconcileTicker, reconcileInterval)
+			}
 		case collectionID := <-i.notifyIndexChan:
 			mlog.Info(ctx, "receive create index notify", mlog.FieldCollectionID(collectionID))
 			i.notifyIndexSegments(i.getUnIndexTaskSegments(ctx, meta.WithCollection(collectionID))...)
@@ -267,23 +283,92 @@ func (i *IndexInspector) forwardBuildIndexCh(ctx context.Context) {
 	}
 }
 
+const (
+	indexReconcileSegmentYieldBatch       = 4096
+	indexReconcileCollectionYieldBatch    = 1024
+	defaultIndexReconcileFallbackInterval = 100 * time.Second
+)
+
 func getIndexReconcileInterval() time.Duration {
-	checkInterval := Params.DataCoordCfg.TaskCheckInterval.GetAsDuration(time.Second)
-	return checkInterval * 10
+	if interval := Params.DataCoordCfg.IndexReconcileInterval.GetAsDuration(time.Second); interval > 0 {
+		return interval
+	}
+	if checkInterval := Params.DataCoordCfg.TaskCheckInterval.GetAsDuration(time.Second); checkInterval > 0 {
+		return checkInterval * 10
+	}
+	return defaultIndexReconcileFallbackInterval
+}
+
+func resetTicker(t *time.Ticker, d time.Duration) {
+	t.Stop()
+	select {
+	case <-t.C:
+	default:
+	}
+	t.Reset(d)
 }
 
 // getUnIndexTaskSegments returns the IDs of the segments that can build index
 // now but still miss an index task.
 func (i *IndexInspector) getUnIndexTaskSegments(ctx context.Context, filters ...meta.SegmentFilter) []UniqueID {
-	segmentsByCollection := make(map[UniqueID][]*meta.SegmentInfo)
-	for _, segment := range i.meta.SelectSegments(ctx, filters...) {
-		if meta.IsFlush(segment) && segment.GetLevel() != datapb.SegmentLevel_L0 {
-			segmentsByCollection[segment.CollectionID] = append(segmentsByCollection[segment.CollectionID], segment)
-		}
+	if i.meta == nil || i.meta.Segments == nil {
+		return nil
 	}
+	type collIndexPolicy struct {
+		pk          meta.PKLookupPolicy
+		requireSort bool
+	}
+	policyByCollection := make(map[UniqueID]collIndexPolicy)
+	segmentFilters := append([]meta.SegmentFilter{}, filters...)
+	segmentFilters = append(segmentFilters, meta.SegmentFilterFunc(func(segment *meta.SegmentInfo) bool {
+		return meta.IsFlush(segment) && segment.GetLevel() != datapb.SegmentLevel_L0
+	}))
+
+	segmentIDsByCollection := make(map[UniqueID][]UniqueID)
+	var pkCandidatesByCollection map[UniqueID][]UniqueID
+	scanned := 0
+	i.meta.Segments.RangeReused(func(segment *meta.SegmentInfo) bool {
+		scanned++
+		if scanned%indexReconcileSegmentYieldBatch == 0 {
+			if ctx.Err() != nil {
+				return false
+			}
+			runtime.Gosched()
+		}
+		collID := segment.CollectionID
+		pol, ok := policyByCollection[collID]
+		if !ok {
+			pk, requireSort := i.segmentIndexPolicy(collID)
+			pol = collIndexPolicy{pk: pk, requireSort: requireSort}
+			policyByCollection[collID] = pol
+		}
+		if pol.pk.Builds(segment) {
+			if pkCandidatesByCollection == nil {
+				pkCandidatesByCollection = make(map[UniqueID][]UniqueID)
+			}
+			pkCandidatesByCollection[collID] = append(pkCandidatesByCollection[collID], segment.GetID())
+		} else if pol.requireSort && !segment.GetIsSorted() {
+			return true
+		}
+		segmentIDsByCollection[collID] = append(segmentIDsByCollection[collID], segment.GetID())
+		return true
+	}, segmentFilters...)
+	if ctx.Err() != nil {
+		return nil
+	}
+
 	var unindexedIDs []UniqueID
-	for collectionID, segments := range segmentsByCollection {
-		unindexedIDs = append(unindexedIDs, i.missingIndexTasks(collectionID, segments).Collect()...)
+	collCount := 0
+	for collectionID, segIDs := range segmentIDsByCollection {
+		collCount++
+		if collCount%indexReconcileCollectionYieldBatch == 0 {
+			if ctx.Err() != nil {
+				return unindexedIDs
+			}
+			runtime.Gosched()
+		}
+		missing := i.missingIndexTaskIDs(collectionID, policyByCollection[collectionID].pk, pkCandidatesByCollection[collectionID], segIDs)
+		unindexedIDs = append(unindexedIDs, missing.Collect()...)
 	}
 	return unindexedIDs
 }
@@ -303,22 +388,36 @@ func (i *IndexInspector) segmentIndexPolicy(collectionID int64) (meta.PKLookupPo
 func (i *IndexInspector) missingIndexTasks(collectionID UniqueID, segments []*meta.SegmentInfo) typeutil.UniqueSet {
 	pk, requireSort := i.segmentIndexPolicy(collectionID)
 	ids := make([]UniqueID, 0, len(segments))
-	missing := typeutil.NewUniqueSet()
+	var pkCandidates []UniqueID
 	for _, segment := range segments {
 		if pk.Builds(segment) {
-			i.indexMeta.readSegmentIndexRecords(segment.GetID(), func(records segmentIndexRecords) {
-				task, summary := records.lookup(-pk.FieldID)
-				if (task == nil || task.IsDeleted) && summary == nil {
-					missing.Insert(segment.GetID())
-				}
-			})
+			pkCandidates = append(pkCandidates, segment.GetID())
 		} else if requireSort && !segment.GetIsSorted() {
 			continue
 		}
 		ids = append(ids, segment.GetID())
 	}
-	for id := range i.indexMeta.GetUnIndexedSegmentIDsForIndexTask(collectionID, ids) {
-		missing.Insert(id)
+	return i.missingIndexTaskIDs(collectionID, pk, pkCandidates, ids)
+}
+
+func (i *IndexInspector) missingIndexTaskIDs(collectionID UniqueID, pk meta.PKLookupPolicy, pkCandidates, userCandidates []UniqueID) typeutil.UniqueSet {
+	missing := i.indexMeta.GetUnIndexedSegmentIDsForIndexTask(collectionID, userCandidates)
+	if len(pkCandidates) == 0 {
+		return missing
+	}
+	if missing == nil {
+		missing = typeutil.NewUniqueSet()
+	}
+	for _, segID := range pkCandidates {
+		if missing.Contain(segID) {
+			continue
+		}
+		i.indexMeta.readSegmentIndexRecords(segID, func(records segmentIndexRecords) {
+			task, summary := records.lookup(-pk.FieldID)
+			if (task == nil || task.IsDeleted) && summary == nil {
+				missing.Insert(segID)
+			}
+		})
 	}
 	return missing
 }

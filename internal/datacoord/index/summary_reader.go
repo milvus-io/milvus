@@ -17,6 +17,7 @@
 package index
 
 import (
+	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
@@ -25,6 +26,21 @@ import (
 type segmentIndexRecords struct {
 	tasks   *typeutil.ConcurrentMap[int64, *model.SegmentIndex]
 	segment *datapb.SegmentInfo
+}
+
+func (r segmentIndexRecords) hasAnyRecord() bool {
+	if len(r.segment.GetIndexSummaries()) > 0 {
+		return true
+	}
+	return r.tasks != nil && r.tasks.Len() > 0
+}
+
+func (r segmentIndexRecords) isIndexFinished(indexID int64) bool {
+	task, completed := r.lookup(indexID)
+	if completed != nil {
+		return true
+	}
+	return task != nil && !task.IsDeleted && task.IndexState == commonpb.IndexState_Finished
 }
 
 func (r segmentIndexRecords) lookup(indexID int64) (*model.SegmentIndex, *datapb.SegmentIndexSummary) {
@@ -86,6 +102,96 @@ func (m *IndexMeta) readSegmentIndexRecords(segmentID int64, read func(segmentIn
 		records.segment, _ = m.summarySource.GetSegment(segmentID)
 	}
 	read(records)
+}
+
+// summaryLinearScanThreshold is the maximum number of target or summary entries
+// checked via zero-allocation linear scans before switching to a reusable
+// IndexID -> summary map in isSegmentIndexed.
+const summaryLinearScanThreshold = 16
+
+type segmentSummaryScratch struct {
+	byIndexID map[int64]*datapb.SegmentIndexSummary
+}
+
+func (s *segmentSummaryScratch) reset(completed []*datapb.SegmentIndexSummary) map[int64]*datapb.SegmentIndexSummary {
+	var m map[int64]*datapb.SegmentIndexSummary
+	if s != nil && s.byIndexID != nil {
+		m = s.byIndexID
+		clear(m)
+	} else {
+		m = make(map[int64]*datapb.SegmentIndexSummary, len(completed))
+		if s != nil {
+			s.byIndexID = m
+		}
+	}
+	// Populate in reverse so the first occurrence of an IndexId wins with a single
+	// map write per entry, preserving exact segmentIndexRecords.lookup semantics.
+	for i := len(completed) - 1; i >= 0; i-- {
+		if summary := completed[i]; summary != nil {
+			m[summary.GetIndexId()] = summary
+		}
+	}
+	return m
+}
+
+// isSegmentIndexed reports whether all distinct targetIndexIDs are finished on
+// segmentID. A retained task takes precedence over a summary with the same or
+// lower BuildID.
+func (m *IndexMeta) isSegmentIndexed(segmentID int64, targetIndexIDs []UniqueID, scratch *segmentSummaryScratch) bool {
+	usesSummaries := m.UsesSegmentSummaries()
+	var records segmentIndexRecords
+	if m.SegmentIndexes != nil {
+		records.tasks, _ = m.SegmentIndexes.Get(segmentID)
+	}
+	if usesSummaries {
+		if records.tasks == nil {
+			// Completion publishes the summary to summarySource BEFORE retiring the
+			// task from SegmentIndexes. Observing tasks == nil before reading
+			// summarySource therefore guarantees any retired build is already visible
+			// in summarySource, avoiding per-segment KeyLock heap allocations on the
+			// steady-state path.
+			records.segment, _ = m.summarySource.GetSegment(segmentID)
+		} else {
+			locks := m.getSegmentIndexMapLocks()
+			locks.RLock(segmentID)
+			defer locks.RUnlock(segmentID)
+			records.tasks, _ = m.SegmentIndexes.Get(segmentID)
+			records.segment, _ = m.summarySource.GetSegment(segmentID)
+		}
+	}
+	if !records.hasAnyRecord() {
+		return false
+	}
+	completed := records.segment.GetIndexSummaries()
+	// Fast O(1) reject when no tasks exist and fewer summaries exist than distinct targets.
+	if records.tasks == nil && len(completed) < len(targetIndexIDs) {
+		return false
+	}
+	if len(targetIndexIDs) <= summaryLinearScanThreshold || len(completed) <= summaryLinearScanThreshold {
+		for _, indexID := range targetIndexIDs {
+			if !records.isIndexFinished(indexID) {
+				return false
+			}
+		}
+		return true
+	}
+
+	summaryMap := scratch.reset(completed)
+	for _, indexID := range targetIndexIDs {
+		var task *model.SegmentIndex
+		if records.tasks != nil {
+			task, _ = records.tasks.Get(indexID)
+		}
+		summary := summaryMap[indexID]
+		// Strictly newer summary wins; for same or newer BuildID, task takes precedence.
+		if summary != nil && (task == nil || summary.GetBuildId() > task.BuildID) {
+			continue
+		}
+		if task == nil || task.IsDeleted || task.IndexState != commonpb.IndexState_Finished {
+			return false
+		}
+	}
+	return true
 }
 
 // segmentIndexSummaries returns the newest build per index ID. A retained task

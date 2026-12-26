@@ -32,6 +32,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 // singleCompactionPolicy is to compact one segment with too many delta logs
@@ -60,18 +61,37 @@ func (policy *SingleCompactionPolicy) Name() string {
 }
 
 func (policy *SingleCompactionPolicy) Trigger(ctx context.Context) (map[CompactionTriggerType][]view.CompactionView, error) {
-	collections := policy.Meta.CollectionsForPreparation(ctx)
-
-	events := make(map[CompactionTriggerType][]view.CompactionView, 0)
+	events := make(map[CompactionTriggerType][]view.CompactionView)
 	views := make([]view.CompactionView, 0)
 	// Invisible segments, which a flush or a clustering compaction just wrote,
 	// wait for their sort to become visible, so their sorts go first: under
 	// dataCoord.compaction.maxTaskNum only the first sorts may be submitted.
 	invisibleSortViews := make([]view.CompactionView, 0)
 	visibleSortViews := make([]view.CompactionView, 0)
-	for _, collection := range collections {
+
+	candidateCollIDs := typeutil.NewUniqueSet()
+	if Params.DataCoordCfg.EnableSortCompaction.GetAsBool() {
+		candidateCollIDs.Insert(policy.Meta.Segments.GetUnsortedFlushedCollectionIDs()...)
+	}
+	candidateCollIDs.Insert(policy.Meta.Segments.GetL2SegmentCollectionIDs()...)
+	if candidateCollIDs.Len() == 0 {
+		events[TriggerTypeSingle] = views
+		events[TriggerTypeSort] = visibleSortViews
+		return events, nil
+	}
+
+	for collID := range candidateCollIDs {
 		if err := ctx.Err(); err != nil {
 			return nil, err
+		}
+		rawColl := policy.Meta.GetCollection(collID)
+		if rawColl == nil || !rawColl.IsCreated() {
+			continue
+		}
+		collection, err := policy.Meta.CollectionForPreparation(ctx, rawColl)
+		if err != nil {
+			mlog.Debug(ctx, "collection schema target is not ready for compaction planning", mlog.FieldCollectionID(collID), mlog.Err(err))
+			continue
 		}
 		if collection == nil {
 			continue
@@ -186,12 +206,26 @@ func (policy *SingleCompactionPolicy) triggerSortCompaction(
 	collectionID int64,
 	collectionTTL time.Duration,
 ) ([]view.CompactionView, []view.CompactionView, error) {
+	return policy.triggerSortCompactionLazy(ctx, func() (int64, error) {
+		return triggerID, nil
+	}, collectionID, collectionTTL)
+}
+
+func (policy *SingleCompactionPolicy) triggerSortCompactionLazy(
+	ctx context.Context,
+	ensureTriggerID func() (int64, error),
+	collectionID int64,
+	collectionTTL time.Duration,
+) ([]view.CompactionView, []view.CompactionView, error) {
 	if !Params.DataCoordCfg.EnableSortCompaction.GetAsBool() {
 		mlog.RatedInfo(ctx, rate.Limit(20), "stats task disabled, skip sort compaction", mlog.FieldCollectionID(collectionID))
 		return nil, nil, nil
 	}
 	invisibleViews := make([]view.CompactionView, 0)
 	visibleViews := make([]view.CompactionView, 0)
+	if !policy.Meta.Segments.HasUnsortedFlushedSegment(collectionID) {
+		return invisibleViews, visibleViews, nil
+	}
 
 	collection, err := policy.handler.GetCollection(ctx, collectionID)
 	if err != nil {
@@ -217,6 +251,11 @@ func (policy *SingleCompactionPolicy) triggerSortCompaction(
 		}))
 	if len(triggerableSegments) == 0 {
 		return invisibleViews, visibleViews, nil
+	}
+
+	triggerID, err := ensureTriggerID()
+	if err != nil {
+		return nil, nil, err
 	}
 
 	gbSegments := lo.GroupBy(triggerableSegments, func(seg *meta.SegmentInfo) bool {
@@ -262,6 +301,9 @@ func (policy *SingleCompactionPolicy) triggerSortCompaction(
 // triggerOneCollection returns the collection's single compaction views, the
 // sort views of its invisible and of its visible segments, and the trigger ID.
 func (policy *SingleCompactionPolicy) TriggerOneCollection(ctx context.Context, collectionID int64, manual bool) ([]view.CompactionView, []view.CompactionView, []view.CompactionView, int64, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, nil, nil, 0, err
+	}
 	if HasPendingTruncate(collectionID) {
 		return nil, nil, nil, 0, nil
 	}
@@ -286,13 +328,21 @@ func (policy *SingleCompactionPolicy) TriggerOneCollection(ctx context.Context, 
 		return nil, nil, nil, 0, err
 	}
 
-	newTriggerID, err := policy.allocator.AllocID(ctx)
-	if err != nil {
-		mlog.Warn(ctx, "fail to apply singleCompactionPolicy, unable to allocate triggerID", mlog.FieldCollectionID(collectionID), mlog.Err(err))
-		return nil, nil, nil, 0, err
+	var newTriggerID int64
+	ensureTriggerID := func() (int64, error) {
+		if newTriggerID != 0 {
+			return newTriggerID, nil
+		}
+		id, err := policy.allocator.AllocID(ctx)
+		if err != nil {
+			mlog.Warn(ctx, "fail to apply singleCompactionPolicy, unable to allocate triggerID", mlog.FieldCollectionID(collectionID), mlog.Err(err))
+			return 0, err
+		}
+		newTriggerID = id
+		return newTriggerID, nil
 	}
 
-	invisibleSortViews, visibleSortViews, err := policy.triggerSortCompaction(ctx, newTriggerID, collectionID, collectionTTL)
+	invisibleSortViews, visibleSortViews, err := policy.triggerSortCompactionLazy(ctx, ensureTriggerID, collectionID, collectionTTL)
 	if err != nil {
 		mlog.Warn(ctx, "failed to apply singleCompactionPolicy, trigger sort compaction failed", mlog.FieldCollectionID(collectionID), mlog.Err(err))
 		return nil, nil, nil, 0, err
@@ -303,6 +353,9 @@ func (policy *SingleCompactionPolicy) TriggerOneCollection(ctx context.Context, 
 	}
 
 	views := make([]view.CompactionView, 0)
+	if !policy.Meta.Segments.HasL2Segment(collectionID) {
+		return views, invisibleSortViews, visibleSortViews, newTriggerID, nil
+	}
 	partSegments := meta.GetSegmentsChanPart(policy.Meta, collectionID, meta.SegmentFilterFunc(func(segment *meta.SegmentInfo) bool {
 		return meta.IsSegmentHealthy(segment) &&
 			meta.IsFlushed(segment) &&
@@ -326,12 +379,16 @@ func (policy *SingleCompactionPolicy) TriggerOneCollection(ctx context.Context, 
 
 		for _, segment := range group.Segments {
 			if HasTooManyDeletions(segment) {
+				triggerID, err := ensureTriggerID()
+				if err != nil {
+					return nil, nil, nil, 0, err
+				}
 				segmentViews := view.GetViewsByInfo(segment)
 				cv := &MixSegmentView{
 					Label:         segmentViews[0].Label,
 					Segments:      segmentViews,
 					CollectionTTL: collectionTTL,
-					TriggerID:     newTriggerID,
+					TriggerID:     triggerID,
 				}
 				views = append(views, cv)
 			}

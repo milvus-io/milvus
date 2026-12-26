@@ -20,6 +20,7 @@ package index
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strconv"
 	"sync"
 	"time"
@@ -120,6 +121,10 @@ type IndexMeta struct {
 	// Coalesced placement notifications after records are installed in memory.
 	// They carry no backlog state; recovery and scans derive that from records.
 	manifestIndexBackfillNotify chan struct{}
+
+	indexFinishMu        sync.RWMutex
+	indexFinishCallbacks []func(collectionID UniqueID)
+	indexDropCallbacks   []func(collectionID UniqueID)
 }
 
 func newIndexTaskStats(s *model.SegmentIndex) *metricsinfo.IndexTaskStats {
@@ -686,65 +691,201 @@ func (m *IndexMeta) GetSegmentIndexState(collID, segmentID UniqueID, indexID Uni
 	return state
 }
 
-func (m *IndexMeta) GetIndexedSegments(collectionID int64, segmentIDs, fieldIDs []UniqueID) []int64 {
+// RegisterIndexFinishCallback registers fn to be invoked with a collectionID
+// whenever an index task finishes on a segment of that collection.
+func (m *IndexMeta) RegisterIndexFinishCallback(fn func(collectionID UniqueID)) {
+	if m == nil || fn == nil {
+		return
+	}
+	m.indexFinishMu.Lock()
+	m.indexFinishCallbacks = append(m.indexFinishCallbacks, fn)
+	m.indexFinishMu.Unlock()
+}
+
+func (m *IndexMeta) notifyIndexFinished(collectionID UniqueID) {
+	if m == nil || collectionID <= 0 {
+		return
+	}
+	m.indexFinishMu.RLock()
+	cbs := m.indexFinishCallbacks
+	m.indexFinishMu.RUnlock()
+	for _, fn := range cbs {
+		fn(collectionID)
+	}
+}
+
+// RegisterIndexDropCallback registers fn to be invoked with a collectionID
+// outside IndexMeta locks after live index definitions are marked deleted.
+func (m *IndexMeta) RegisterIndexDropCallback(fn func(collectionID UniqueID)) {
+	if m == nil || fn == nil {
+		return
+	}
+	m.indexFinishMu.Lock()
+	m.indexDropCallbacks = append(m.indexDropCallbacks, fn)
+	m.indexFinishMu.Unlock()
+}
+
+func (m *IndexMeta) notifyIndexDropped(collectionID UniqueID) {
+	if m == nil || collectionID <= 0 {
+		return
+	}
+	m.indexFinishMu.RLock()
+	cbs := m.indexDropCallbacks
+	m.indexFinishMu.RUnlock()
+	for _, fn := range cbs {
+		fn(collectionID)
+	}
+}
+
+// HasLegacyRowDomainScalarIndex checks in-place without cloning whether the
+// segment has a live finished physical segment index with LegacyRowDomain set.
+func (m *IndexMeta) HasLegacyRowDomainScalarIndex(collectionID, segmentID UniqueID) (bool, UniqueID, []string) {
+	if m == nil || m.SegmentIndexes == nil {
+		return false, 0, nil
+	}
+	tasks, ok := m.SegmentIndexes.Get(segmentID)
+	if !ok || tasks == nil || tasks.Len() == 0 {
+		return false, 0, nil
+	}
+
+	// Fast read-only pre-check without taking fieldIndexLock or building a classifier.
+	// Resident SegmentIndex entries are immutable (replaced on write).
+	hasCandidate := false
+	tasks.Range(func(_ UniqueID, segIdx *model.SegmentIndex) bool {
+		if segIdx.LegacyRowDomain && !segIdx.IsDeleted && segIdx.IndexState == commonpb.IndexState_Finished && segIdx.HasArtifact() {
+			hasCandidate = true
+			return false
+		}
+		return true
+	})
+	if !hasCandidate {
+		return false, 0, nil
+	}
+
 	classify := m.indexClassifier(collectionID)
 	m.fieldIndexLock.RLock()
-	indexes, exists := m.Indexes[collectionID]
-	fieldIndexes := make([]*model.Index, 0, len(indexes))
-	for _, index := range indexes {
-		if !index.IsDeleted {
-			fieldIndexes = append(fieldIndexes, index)
-		}
+	defer m.fieldIndexLock.RUnlock()
+	fieldIndexes, ok := m.Indexes[collectionID]
+	if !ok {
+		return false, 0, nil
 	}
-	m.fieldIndexLock.RUnlock()
+
+	var matchedIndexID UniqueID
+	var matchedFileKeys []string
+	tasks.Range(func(_ UniqueID, segIdx *model.SegmentIndex) bool {
+		if !segIdx.LegacyRowDomain || segIdx.IsDeleted || segIdx.IndexState != commonpb.IndexState_Finished || !segIdx.HasArtifact() {
+			return true
+		}
+		if idx, exists := fieldIndexes[segIdx.IndexID]; exists && !idx.IsDeleted && classify(idx) == indexPhysical {
+			matchedIndexID = segIdx.IndexID
+			matchedFileKeys = slices.Clone(segIdx.IndexFileKeys)
+			return false
+		}
+		return true
+	})
+	return matchedIndexID != 0, matchedIndexID, matchedFileKeys
+}
+
+func (m *IndexMeta) GetIndexedSegments(collectionID int64, segmentIDs, fieldIDs []UniqueID) []int64 {
+	var schema *schemapb.CollectionSchema
+	if m.getCollectionSchema != nil {
+		schema = m.getCollectionSchema(collectionID)
+	}
+
+	// Deduplicate fieldIDs on the stack for the common small-count case.
+	var uniqueFieldBuf [8]UniqueID
+	var uniqueFields []UniqueID
+	var fieldIDSet typeutil.UniqueSet
+	if len(fieldIDs) <= len(uniqueFieldBuf) {
+		uniqueFields = uniqueFieldBuf[:0]
+		for _, fid := range fieldIDs {
+			if !slices.Contains(uniqueFields, fid) {
+				uniqueFields = append(uniqueFields, fid)
+			}
+		}
+	} else {
+		fieldIDSet = typeutil.NewUniqueSet(fieldIDs...)
+	}
+
+	var targetIDBuf [8]UniqueID
+	targetIndexIDs := targetIDBuf[:0]
+	var matchedMask uint16
+	var matchedFields typeutil.UniqueSet
+	if fieldIDSet != nil {
+		matchedFields = make(typeutil.UniqueSet, len(fieldIDSet))
+	}
+
+	m.fieldIndexLock.RLock()
+	indexes, exists := m.Indexes[collectionID]
 	if !exists {
+		m.fieldIndexLock.RUnlock()
 		return nil
 	}
-	fieldIDSet := typeutil.NewUniqueSet(fieldIDs...)
-	matchedFields := typeutil.NewUniqueSet()
-	var targetIndices []*model.Index
-	logicalOnly := len(fieldIndexes) > 0
-	for _, index := range fieldIndexes {
-		kind := classify(index)
+
+	liveCount := 0
+	logicalOnly := true
+	unknownFound := false
+	for _, index := range indexes {
+		if index.IsDeleted {
+			continue
+		}
+		liveCount++
+		kind := classifyIndex(schema, index)
 		logicalOnly = logicalOnly && (kind == indexLogicalOnlyJSONFlat || kind == indexChannelLevel)
 		// The caller may have derived its targets from the physical view, which
 		// deliberately omits unknowns. Do not infer readiness from that omission.
 		if kind == indexUnknown {
-			return nil
+			unknownFound = true
+			break
 		}
-		if !fieldIDSet.Contain(index.FieldID) {
-			continue
+		if fieldIDSet != nil {
+			if !fieldIDSet.Contain(index.FieldID) {
+				continue
+			}
+			matchedFields.Insert(index.FieldID)
+		} else {
+			pos := slices.Index(uniqueFields, index.FieldID)
+			if pos < 0 {
+				continue
+			}
+			matchedMask |= 1 << uint(pos)
 		}
-		matchedFields.Insert(index.FieldID)
 		if kind == indexPhysical {
-			targetIndices = append(targetIndices, index)
+			targetIndexIDs = append(targetIndexIDs, index.IndexID)
 		}
 	}
-	// A required field without any live definition is still missing an index.
-	if len(matchedFields) != len(fieldIDSet) {
+	m.fieldIndexLock.RUnlock()
+
+	if unknownFound {
 		return nil
 	}
-	// Explicit logical-only targets require no segment records. For an empty
-	// target list, bypass the legacy map gate only for a confirmed flat-only
-	// collection; ordinary scalar collections retain their previous semantics.
-	if len(targetIndices) == 0 && (len(fieldIDSet) > 0 || logicalOnly) {
+	logicalOnly = liveCount > 0 && logicalOnly
+
+	// A required field without any live definition is still missing an index.
+	var targetFieldCount int
+	if fieldIDSet != nil {
+		targetFieldCount = len(fieldIDSet)
+		if len(matchedFields) != targetFieldCount {
+			return nil
+		}
+	} else {
+		targetFieldCount = len(uniqueFields)
+		if targetFieldCount > 0 && matchedMask != (uint16(1)<<uint(targetFieldCount))-1 {
+			return nil
+		}
+	}
+
+	// Explicit non-physical targets require no segment records. For an empty
+	// target list, bypass the legacy map gate only when every live definition
+	// is a logical JSON index or a channel-level index.
+	if len(targetIndexIDs) == 0 && (targetFieldCount > 0 || logicalOnly) {
 		return append([]int64(nil), segmentIDs...)
 	}
-	ret := make([]int64, 0)
+
+	var summaryScratch segmentSummaryScratch
+	ret := make([]int64, 0, len(segmentIDs))
 	for _, sid := range segmentIDs {
-		summaries := m.segmentIndexSummaries(sid)
-		if len(summaries) == 0 {
-			continue
-		}
-		ready := true
-		for _, index := range targetIndices {
-			summary := summaries[index.IndexID]
-			if summary == nil || summary.IsDeleted || summary.IndexState != commonpb.IndexState_Finished {
-				ready = false
-				break
-			}
-		}
-		if ready {
+		if m.isSegmentIndexed(sid, targetIndexIDs, &summaryScratch) {
 			ret = append(ret, sid)
 		}
 	}
@@ -1064,6 +1205,9 @@ func (m *IndexMeta) MarkIndexAsDeleted(ctx context.Context, collID UniqueID, ind
 	}
 	m.fieldIndexLock.Unlock()
 	m.taskCounts.publishStoredSizes()
+	// Notify outside all IndexMeta locks after deleted definitions are published
+	// so listeners (e.g. compaction trigger) re-evaluate readiness immediately.
+	m.notifyIndexDropped(collID)
 
 	mlog.Info(ctx, "IndexCoord metaTable MarkIndexAsDeleted success", mlog.Int64("collectionID", collID), mlog.Int64s("indexIDs", indexIDs))
 	return nil
@@ -1428,6 +1572,9 @@ func (m *IndexMeta) FinishTask(taskInfo *workerpb.IndexTaskInfo) error {
 		return err
 	}
 	m.recordFinishedTask(taskInfo)
+	if updated.IndexState == commonpb.IndexState_Finished {
+		m.notifyIndexFinished(updated.CollectionID)
+	}
 	return nil
 }
 
@@ -1713,6 +1860,9 @@ func (m *IndexMeta) stageSegmentIndexMutation(mut meta.SegmentIndexMutation) (*m
 		// of the segment writer lock.
 		return func() {
 			m.recordFinishedTask(mut.FinishedTask)
+			if finished.IndexState == commonpb.IndexState_Finished {
+				m.notifyIndexFinished(finished.CollectionID)
+			}
 			m.taskCounts.publishStoredSizes()
 		}
 	}

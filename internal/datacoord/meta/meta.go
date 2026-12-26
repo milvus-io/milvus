@@ -3266,32 +3266,51 @@ func (m *Meta) IsCollectionCompactionBlocked(collectionID int64) bool {
 	return m.CompactionProtection.IsCollectionCompactionBlocked(collectionID)
 }
 
-// GetCompactableSegmentGroupByCollection returns eligible L0 segments grouped by collection.
-// Collections with eligible L1/L2 segments retain an empty entry for the L0
-// policy's active/idle bookkeeping, without allocating wrappers for those segments.
+// GetCompactableSegmentGroupByCollection returns eligible L0 segments grouped by collection
+// in O(|L0|) time using the SegmentsInfo L0 secondary index.
 // Snapshot protection applies to referenced L1/L2 segments and must not block
 // L0 delete-log compaction, which would cause delta log accumulation and write stalls.
 func (m *Meta) GetCompactableSegmentGroupByCollection() map[int64][]*SegmentInfo {
+	l0IDs := m.Segments.GetL0SegmentIDs()
+	if len(l0IDs) == 0 {
+		return nil
+	}
 	ret := make(map[int64][]*SegmentInfo)
 	segment := &SegmentInfo{}
-	for id, segProto := range m.Segments.store.GetAllSegments() {
+	for _, id := range l0IDs {
+		segProto, ok := m.Segments.store.GetSegment(id)
+		if !ok {
+			continue
+		}
 		dc := m.Segments.dcStateOf(id)
 		segment.SegmentInfo = segProto
 		segment.IsCompacting = dc != nil && dc.isCompacting
 		if !IsSegmentHealthy(segment) || !IsFlushed(segment) ||
-			segment.IsCompacting || segment.GetIsImporting() {
+			segment.IsCompacting || segment.GetIsImporting() ||
+			segment.GetLevel() != datapb.SegmentLevel_L0 {
 			continue
 		}
-
 		collectionID := segment.GetCollectionID()
-		if _, ok := ret[collectionID]; !ok {
-			ret[collectionID] = nil
-		}
-		if segment.GetLevel() == datapb.SegmentLevel_L0 {
-			ret[collectionID] = append(ret[collectionID], m.Segments.assemble(segProto, dc))
-		}
+		ret[collectionID] = append(ret[collectionID], m.Segments.assemble(segProto, dc))
 	}
 	return ret
+}
+
+// HasCompactableSegment reports whether collectionID has at least one healthy,
+// flushed, non-compacting, non-importing segment (any level). Used by L0 policy
+// to age active collections without scanning all collections globally.
+func (m *Meta) HasCompactableSegment(collectionID int64) bool {
+	segment := &SegmentInfo{}
+	for id, segProto := range m.Segments.store.GetSegments(collectionID) {
+		dc := m.Segments.dcStateOf(id)
+		segment.SegmentInfo = segProto
+		segment.IsCompacting = dc != nil && dc.isCompacting
+		if IsSegmentHealthy(segment) && IsFlushed(segment) &&
+			!segment.IsCompacting && !segment.GetIsImporting() {
+			return true
+		}
+	}
+	return false
 }
 
 func (m *Meta) GetEarliestStartPositionOfGrowingSegments(collectionID, partitionID int64, channel string) *msgpb.MsgPosition {
