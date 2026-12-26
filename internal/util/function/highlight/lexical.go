@@ -176,6 +176,10 @@ func fetchFragmentsFromOffsets(text string, spans SpanList, fragmentOffset int64
 	}
 
 	for i, span := range spans {
+		// An analyzer expansion can match a term with no source text to highlight.
+		if span[0] == span[1] {
+			continue
+		}
 		if frag == nil || span[0] > frag.EndOffset {
 			if !next(&span) {
 				break
