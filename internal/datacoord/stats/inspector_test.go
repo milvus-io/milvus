@@ -1136,6 +1136,30 @@ func (s *statsInspectorSuite) TestEstimateStatsTaskSize() {
 		s.Equal(wholeRowSize*2, s.inspector.estimateStatsTaskSize(
 			s.mt.GetCollection(segment.GetCollectionID()), segment, indexpb.StatsSubJob_JsonKeyIndexJob))
 	})
+
+	s.Run("V3 segment with cleared Binlogs falls back to Stats.LoadResource.ColumnGroups", func() {
+		segment := &meta.SegmentInfo{
+			SegmentInfo: &datapb.SegmentInfo{
+				ID:             1200,
+				CollectionID:   collectionID,
+				NumOfRows:      numRows,
+				StorageVersion: storage.StorageV3,
+				ManifestPath:   "manifest.json",
+				Stats: &datapb.Statistics{
+					InsertBinlogSize: wholeRowSize,
+					LoadResource: &datapb.LoadResourceStatistics{
+						ColumnGroups: []*datapb.ColumnGroupStatistics{
+							{GroupId: 0, FieldIds: []int64{pkFieldID, textFieldID, jsonFieldID}, MemorySize: wholeRowSize},
+						},
+					},
+				},
+			},
+		}
+		s.Equal(residualBytes*2, s.inspector.estimateStatsTaskSize(
+			s.mt.GetCollection(collectionID), segment, indexpb.StatsSubJob_JsonKeyIndexJob))
+		s.Equal(residualBytes, s.inspector.estimateStatsTaskSize(
+			s.mt.GetCollection(collectionID), segment, indexpb.StatsSubJob_TextIndexJob))
+	})
 }
 
 func (s *statsInspectorSuite) TestUnsortedStatsConvergeWhenSortingDisabled() {

@@ -18,6 +18,7 @@ package elementnullable
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
@@ -26,6 +27,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -266,8 +268,19 @@ func (s *ElementNullableSuite) TestArrayTextMatchLifecycle() {
 			}
 			indexed := typeutil.NewSet[int64]()
 			for _, seg := range segments {
-				stats := seg.GetTextStatsLogs()
-				if len(stats[bodySchema.GetFieldID()].GetFiles()) > 0 {
+				stats := seg.GetTextStatsLogs()[bodySchema.GetFieldID()]
+				if stats == nil {
+					continue
+				}
+				files := stats.GetFiles()
+				if seg.GetManifestPath() != "" {
+					manifestStats, err := packed.GetManifestStats(seg.GetManifestPath(), packed.CreateStorageConfig())
+					if err != nil {
+						continue
+					}
+					files = manifestStats[fmt.Sprintf("text_index.%d", bodySchema.GetFieldID())].Paths
+				}
+				if len(files) > 0 {
 					indexed.Insert(seg.GetID())
 				}
 			}

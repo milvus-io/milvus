@@ -1590,6 +1590,35 @@ func UpdateSegmentColumnGroupsOperator(segmentID int64, groups map[int64]*datapb
 // (commitBumpV3Materialization short-circuits once the persisted schema version
 // has reached the target), and the column-group merge is itself idempotent by
 // FieldID, so this operator is a straight apply.
+// synthesizeColumnGroupBinlogs reconstructs pathless column-group descriptors
+// from Stats.LoadResource.ColumnGroups when V3 runtime Binlogs have been
+// cleared, preserving column-group conflict checks without mutating the cached
+// SegmentInfo.
+func synthesizeColumnGroupBinlogs(segment *datapb.SegmentInfo) []*datapb.FieldBinlog {
+	if segment == nil || segment.GetStorageVersion() != storage.StorageV3 || segment.GetManifestPath() == "" {
+		return nil
+	}
+	groups := segment.GetStats().GetLoadResource().GetColumnGroups()
+	if len(groups) == 0 {
+		return nil
+	}
+	numRows := segment.GetNumOfRows()
+	out := make([]*datapb.FieldBinlog, 0, len(groups))
+	for _, group := range groups {
+		memSize := group.GetMemorySize()
+		out = append(out, &datapb.FieldBinlog{
+			FieldID:     group.GetGroupId(),
+			ChildFields: slices.Clone(group.GetFieldIds()),
+			Binlogs: []*datapb.Binlog{{
+				EntriesNum: numRows,
+				MemorySize: memSize,
+				LogSize:    memSize,
+			}},
+		})
+	}
+	return out
+}
+
 func UpdateBumpSchemaVersionMaterializationOperator(segmentID int64, schema *schemapb.CollectionSchema, result *datapb.CompactionSegment) UpdateOperator {
 	newSchemaVersion := schema.GetVersion()
 	return func(modPack *UpdateSegmentPack) bool {
@@ -1601,7 +1630,11 @@ func UpdateBumpSchemaVersionMaterializationOperator(segmentID int64, schema *sch
 		before := proto.Clone(segment.SegmentInfo).(*datapb.SegmentInfo)
 
 		if newGroups := result.GetInsertLogs(); len(newGroups) > 0 {
-			merged, droppedFieldIDs := mergeSegmentColumnGroups(segment.Binlogs,
+			existingGroups := segment.Binlogs
+			if len(existingGroups) == 0 {
+				existingGroups = synthesizeColumnGroupBinlogs(segment.SegmentInfo)
+			}
+			merged, droppedFieldIDs := mergeSegmentColumnGroups(existingGroups,
 				lo.KeyBy(newGroups, func(fb *datapb.FieldBinlog) int64 { return fb.GetFieldID() }))
 			segment.Binlogs = merged
 			if len(droppedFieldIDs) > 0 {
@@ -3575,10 +3608,19 @@ func (m *Meta) CompleteBumpSchemaVersionCompactionMutation(
 	// replayed result cannot double-count. Index eligibility is gated by the
 	// schema-version update below, while Binlogs retains the materialized column
 	// group metadata on the live SegmentInfo.
+	// On a same-manifest replay, cached V3 Binlogs may already have been cleared
+	// by normalization after the initial commit; skip re-merging InsertLogs so
+	// replay stays idempotent and does not bump DataVersion repeatedly.
 	var droppedBinlogFieldIDs []int64
-	if newGroups := resultSegment.GetInsertLogs(); len(newGroups) > 0 {
-		cloned.Binlogs, droppedBinlogFieldIDs = mergeSegmentColumnGroups(cloned.GetBinlogs(),
-			lo.KeyBy(newGroups, func(fb *datapb.FieldBinlog) int64 { return fb.GetFieldID() }))
+	if !replay {
+		if newGroups := resultSegment.GetInsertLogs(); len(newGroups) > 0 {
+			existingGroups := cloned.GetBinlogs()
+			if len(existingGroups) == 0 {
+				existingGroups = synthesizeColumnGroupBinlogs(cloned.SegmentInfo)
+			}
+			cloned.Binlogs, droppedBinlogFieldIDs = mergeSegmentColumnGroups(existingGroups,
+				lo.KeyBy(newGroups, func(fb *datapb.FieldBinlog) int64 { return fb.GetFieldID() }))
+		}
 	}
 
 	if newSchemaVersion > cloned.GetSchemaVersion() {
@@ -3617,6 +3659,9 @@ func (m *Meta) CompleteBumpSchemaVersionCompactionMutation(
 				mlog.Int64("insertBinlogCount", cloned.GetStats().GetInsertBinlogCount()),
 				mlog.Int64("statsBinlogSize", cloned.GetStats().GetStatsBinlogSize()))
 		}
+	}
+	if replay && proto.Equal(oldSegment.SegmentInfo, cloned.SegmentInfo) {
+		return []*SegmentInfo{cloned}, nil
 	}
 	if !proto.Equal(oldSegment.SegmentInfo, cloned.SegmentInfo) {
 		cloned.DataVersion = oldSegment.GetDataVersion() + 1

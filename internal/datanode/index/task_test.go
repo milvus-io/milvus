@@ -40,11 +40,13 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/cgopb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/clusteringpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexcgopb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/workerpb"
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
+	"github.com/milvus-io/milvus/pkg/v3/util/indexparams"
 	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 	"github.com/milvus-io/milvus/pkg/v3/util/metric"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -452,6 +454,93 @@ func (suite *IndexBuildTaskSuite) TestFieldSizeReachesCreateIndex() {
 		suite.Equal(size, captured.GetFieldSize())
 		suite.Equal(req.GetReadBasisBytes()/params.CommonCfg.ReadBatchCount.GetAsInt64(), captured.GetReadBatchBytes())
 		suite.Equal(req.GetNumRows(), captured.GetNumRows())
+	}
+}
+
+func (suite *IndexBuildTaskSuite) TestArrayOfVectorDiskANNUsesFieldSizeWhenInsertLogsEmpty() {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	params := suite.newIndexBuildParams()
+	defer mockey.Mock(paramtable.Get).Return(params).Build().UnPatch()
+
+	var captured *indexcgopb.BuildIndexInfo
+	patch := mockey.Mock(indexcgowrapper.CreateIndexBuilder).To(
+		func(_ context.Context, info *indexcgopb.BuildIndexInfo) (indexcgowrapper.PreparedIndex, error) {
+			captured = info
+			return &emptyIndex{}, nil
+		}).Build()
+	defer patch.UnPatch()
+
+	const expectedBytes = int64(64 << 20) // 64 MiB -> pq_code_budget_gb = 0.007812
+	tests := []struct {
+		name           string
+		insertLogs     []*datapb.FieldBinlog
+		fieldSize      int64
+		readBasisBytes int64
+	}{
+		{
+			name:           "empty InsertLogs falls back to FieldSize",
+			insertLogs:     nil,
+			fieldSize:      expectedBytes,
+			readBasisBytes: 1 << 20,
+		},
+		{
+			name:           "empty InsertLogs and zero FieldSize falls back to ReadBasisBytes",
+			insertLogs:     nil,
+			fieldSize:      0,
+			readBasisBytes: expectedBytes,
+		},
+		{
+			name: "non-empty InsertLogs takes precedence",
+			insertLogs: []*datapb.FieldBinlog{{
+				FieldID: 103,
+				Binlogs: []*datapb.Binlog{{MemorySize: expectedBytes}},
+			}},
+			fieldSize:      1 << 20,
+			readBasisBytes: 1 << 20,
+		},
+	}
+
+	for _, tc := range tests {
+		suite.Run(tc.name, func() {
+			captured = nil
+			req := &workerpb.CreateJobRequest{
+				BuildID:        1,
+				NumRows:        3000,
+				FieldSize:      tc.fieldSize,
+				ReadBasisBytes: tc.readBasisBytes,
+				Dim:            128,
+				StorageVersion: storage.StorageV3,
+				Manifest:       `{"ver":1,"base_path":"files/insert_log/1/2/3"}`,
+				InsertLogs:     tc.insertLogs,
+				Field: &schemapb.FieldSchema{
+					FieldID:     103,
+					Name:        "clips[clip_embedding1]",
+					DataType:    schemapb.DataType_ArrayOfVector,
+					ElementType: schemapb.DataType_FloatVector,
+				},
+				StorageConfig: &indexpb.StorageConfig{StorageType: "minio"},
+			}
+			task := NewIndexBuildTask(ctx, cancel, req, nil, NewTaskManager(ctx), nil, nil, taskcommon.Resource{})
+			task.newIndexParams = map[string]string{
+				common.IndexTypeKey:                   "DISKANN",
+				common.MetricTypeKey:                  "MAX_SIM_COSINE",
+				indexparams.PQCodeBudgetRatioKey:      "0.125",
+				indexparams.NumBuildThreadRatioKey:    "1.0",
+				indexparams.SearchCacheBudgetRatioKey: "0.10",
+			}
+			task.newTypeParams = map[string]string{"dim": "128"}
+			task.tr = timerecord.NewTimeRecorder("test-array-of-vector-diskann")
+
+			suite.Require().NoError(task.createBuilder(ctx))
+			suite.Require().NotNil(captured)
+			gotParams := make(map[string]string, len(captured.GetIndexParams()))
+			for _, kv := range captured.GetIndexParams() {
+				gotParams[kv.GetKey()] = kv.GetValue()
+			}
+			suite.Equal("0.007812", gotParams[indexparams.PQCodeBudgetKey], "DISKANN pq_code_budget_gb must be non-zero")
+			suite.Equal("0.006250", gotParams[indexparams.SearchCacheBudgetKey], "DISKANN search_cache_budget_gb must be non-zero")
+		})
 	}
 }
 

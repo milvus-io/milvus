@@ -906,7 +906,7 @@ func (s *metaStore) normalizeCollectionSegments(ctx context.Context, collectionI
 		if !prunableLoaded && len(segment.GetStats().GetNullCounts()) > 0 {
 			prunable, prunableLoaded = s.prunableFieldsOf(collectionID, coll), true
 		}
-		normalizeWith(segment, vchannels, prunable, false)
+		normalizeWith(segment, vchannels, prunable, preserveV3Binlogs(segment, coll), false)
 	}
 	return segments, nil
 }

@@ -2876,6 +2876,14 @@ func (gc *GarbageCollector) RecycleUnusedAnalyzeFiles(ctx context.Context, signa
 	}
 }
 
+func isV3ManifestSegment(info *meta.SegmentInfo) bool {
+	if info.GetStorageVersion() != storage.StorageV3 || info.GetManifestPath() == "" {
+		return false
+	}
+	base, version, err := packed.UnmarshalManifestPath(info.GetManifestPath())
+	return err == nil && strings.TrimSpace(base) != "" && version > packed.ManifestEarliest
+}
+
 // recycleUnusedTextIndexFiles load meta file info and compares OSS keys
 // if missing found, performs gc cleanup
 func (gc *GarbageCollector) RecycleUnusedTextIndexFiles(ctx context.Context, signal <-chan gcCmd) {
@@ -2887,7 +2895,7 @@ func (gc *GarbageCollector) RecycleUnusedTextIndexFiles(ctx context.Context, sig
 	}()
 
 	hasTextIndexSegments := gc.Meta.SelectSegments(ctx, meta.SegmentFilterFunc(func(info *meta.SegmentInfo) bool {
-		return len(info.GetTextStatsLogs()) != 0
+		return len(info.GetTextStatsLogs()) != 0 && !isV3ManifestSegment(info)
 	}))
 	fileNum := 0
 	deletedFilesNum := atomic.NewInt32(0)
@@ -2999,9 +3007,17 @@ func (gc *GarbageCollector) RecycleUnusedJSONStatsFiles(ctx context.Context, sig
 		}
 
 		gc.ackSignal(signal)
+		v3Manifest := isV3ManifestSegment(seg)
 		for _, fieldStats := range seg.GetJsonKeyStats() {
 			if fieldStats.GetJsonKeyStatsDataFormat() > maxJSONStatsDataFormat {
 				maxJSONStatsDataFormat = fieldStats.GetJsonKeyStatsDataFormat()
+			}
+			// V3 JSON stats live under basePath/_stats and are cleaned by V3
+			// prefix GC; only update maxJSONStatsDataFormat above so historical
+			// V2 lower-format prefixes keep being swept even when only V3
+			// segments remain in meta.
+			if v3Manifest {
+				continue
 			}
 			// clear low version task
 			for i := int64(1); i < fieldStats.GetVersion(); i++ {
@@ -3106,7 +3122,7 @@ func (gc *GarbageCollector) RecycleUnusedJSONIndexFiles(ctx context.Context, sig
 	}()
 
 	hasJSONIndexSegments := gc.Meta.SelectSegments(ctx, meta.SegmentFilterFunc(func(info *meta.SegmentInfo) bool {
-		return len(info.GetJsonKeyStats()) != 0
+		return len(info.GetJsonKeyStats()) != 0 && !isV3ManifestSegment(info)
 	}))
 	fileNum := 0
 	deletedFilesNum := atomic.NewInt32(0)

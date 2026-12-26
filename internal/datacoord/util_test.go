@@ -491,6 +491,52 @@ func (suite *UtilSuite) TestEstimateFieldsReadSize() {
 		suite.Error(err)
 	})
 
+	suite.Run("falls back to Stats.LoadResource.ColumnGroups when Binlogs are empty", func() {
+		measuredJSONSize := jsonSize * 10
+		sharedGroupSize := (pkSize + vecSize + measuredJSONSize) * numRows
+		segment := &meta.SegmentInfo{
+			SegmentInfo: &datapb.SegmentInfo{
+				ID:             10,
+				NumOfRows:      numRows,
+				StorageVersion: storage.StorageV3,
+				ManifestPath:   "manifest.json",
+				Stats: &datapb.Statistics{
+					LoadResource: &datapb.LoadResourceStatistics{
+						ColumnGroups: []*datapb.ColumnGroupStatistics{
+							{GroupId: 0, FieldIds: []int64{pkField, vecField, jsonField}, MemorySize: sharedGroupSize},
+							{GroupId: varcharField, MemorySize: varcharSize * numRows}, // empty FieldIds falls back to GroupId
+						},
+					},
+				},
+			},
+		}
+		suite.True(meta.HasColumnGroups(segment))
+
+		size, err := meta.EstimateFieldsReadSize(schema, segment, []int64{vecField})
+		suite.NoError(err)
+		suite.Equal(vecSize*numRows, size)
+
+		size, err = meta.EstimateFieldsReadSize(schema, segment, []int64{jsonField})
+		suite.NoError(err)
+		suite.Equal(measuredJSONSize*numRows, size)
+
+		size, err = meta.EstimateFieldsReadSize(schema, segment, []int64{varcharField})
+		suite.NoError(err)
+		suite.Equal(varcharSize*numRows, size)
+
+		emptySeg := &meta.SegmentInfo{
+			SegmentInfo: &datapb.SegmentInfo{
+				ID:             11,
+				NumOfRows:      numRows,
+				StorageVersion: storage.StorageV3,
+				ManifestPath:   "manifest.json",
+			},
+		}
+		suite.False(meta.HasColumnGroups(emptySeg))
+		_, err = meta.EstimateFieldsReadSize(schema, emptySeg, []int64{vecField})
+		suite.Error(err)
+	})
+
 	suite.Run("requested field missing from schema", func() {
 		segment := newSegment(group(vecSize*numRows, vecField, 999))
 		_, err := meta.EstimateFieldsReadSize(schema, segment, []int64{999})

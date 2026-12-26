@@ -1174,6 +1174,7 @@ func validateExpectedManifestUsage(commit SegmentManifestCommit) error {
 // onto a segment clone. It is shared by the single-segment applySegmentCatalogMutation
 // and the batch publish operator so both make the exact same field-level changes.
 func applySegmentCatalogTypedFields(segment *SegmentInfo, mutation SegmentCatalogMutation) {
+	isV3 := segment.GetStorageVersion() == storage.StorageV3 && committedFieldSizeManifest(segment.GetManifestPath())
 	// A nil entry value retires the field's stats instead of installing one,
 	// so a commit that drops a column can invalidate its text/json-key stats
 	// atomically with the manifest pointer (see CommitSegmentManifest).
@@ -1186,7 +1187,11 @@ func applySegmentCatalogTypedFields(segment *SegmentInfo, mutation SegmentCatalo
 			if segment.TextStatsLogs == nil {
 				segment.TextStatsLogs = make(map[int64]*datapb.TextIndexStats)
 			}
-			segment.TextStatsLogs[fieldID] = proto.Clone(stats).(*datapb.TextIndexStats)
+			cloned := proto.Clone(stats).(*datapb.TextIndexStats)
+			if isV3 {
+				cloned.Files = nil
+			}
+			segment.TextStatsLogs[fieldID] = cloned
 		}
 	}
 	if mutation.JSONKeyStats != nil {
@@ -1198,7 +1203,11 @@ func applySegmentCatalogTypedFields(segment *SegmentInfo, mutation SegmentCatalo
 			if segment.JsonKeyStats == nil {
 				segment.JsonKeyStats = make(map[int64]*datapb.JsonKeyStats)
 			}
-			segment.JsonKeyStats[fieldID] = proto.Clone(stats).(*datapb.JsonKeyStats)
+			cloned := proto.Clone(stats).(*datapb.JsonKeyStats)
+			if isV3 {
+				cloned.Files = nil
+			}
+			segment.JsonKeyStats[fieldID] = cloned
 		}
 	}
 	if mutation.State != nil {

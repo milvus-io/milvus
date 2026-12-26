@@ -19,6 +19,7 @@ package policy
 import (
 	"context"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -565,6 +566,138 @@ func (s *StorageVersionUpgradePolicySuite) TestSegmentColumnGroupFormatsAllEqual
 		},
 		"vortex",
 	))
+
+	// V3 segment with cleared Binlogs reads Stats.Formats (prevents StorageFormatCompaction infinite loop).
+	s.True(segmentColumnGroupFormatsAllEqual(
+		&meta.SegmentInfo{
+			SegmentInfo: &datapb.SegmentInfo{
+				ID:             108,
+				CollectionID:   collID,
+				StorageVersion: storage.StorageV3,
+				ManifestPath:   "manifest",
+				Stats:          &datapb.Statistics{Formats: []string{"vortex"}},
+			},
+		},
+		"vortex",
+	))
+	s.False(segmentColumnGroupFormatsAllEqual(
+		&meta.SegmentInfo{
+			SegmentInfo: &datapb.SegmentInfo{
+				ID:             109,
+				CollectionID:   collID,
+				StorageVersion: storage.StorageV3,
+				ManifestPath:   "manifest",
+				Stats:          &datapb.Statistics{Formats: []string{"parquet"}},
+			},
+		},
+		"vortex",
+	))
+	s.False(segmentColumnGroupFormatsAllEqual(
+		&meta.SegmentInfo{
+			SegmentInfo: &datapb.SegmentInfo{
+				ID:             110,
+				CollectionID:   collID,
+				StorageVersion: storage.StorageV3,
+				ManifestPath:   "manifest",
+				Stats:          &datapb.Statistics{Formats: []string{"vortex", "parquet"}},
+			},
+		},
+		"vortex",
+	))
+	// Empty Stats.Formats falls back to Binlogs.
+	s.True(segmentColumnGroupFormatsAllEqual(
+		&meta.SegmentInfo{
+			SegmentInfo: &datapb.SegmentInfo{
+				ID:             111,
+				CollectionID:   collID,
+				StorageVersion: storage.StorageV3,
+				Stats:          &datapb.Statistics{},
+				Binlogs:        []*datapb.FieldBinlog{{Format: "vortex"}},
+			},
+		},
+		"vortex",
+	))
+
+	// Concurrent reads must not mutate input SegmentInfo under -race.
+	shared := &meta.SegmentInfo{
+		SegmentInfo: &datapb.SegmentInfo{
+			ID:             112,
+			CollectionID:   collID,
+			StorageVersion: storage.StorageV3,
+			Binlogs:        []*datapb.FieldBinlog{{Format: "vortex"}},
+		},
+	}
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 100 {
+				s.True(segmentColumnGroupFormatsAllEqual(shared, "vortex"))
+			}
+		}()
+	}
+	wg.Wait()
+	s.Nil(shared.GetStats(), "segmentColumnGroupFormatsAllEqual must not mutate SegmentInfo.Stats")
+}
+
+func (s *StorageVersionUpgradePolicySuite) TestTriggerFormatRefreshNoInfiniteLoopWhenV3BinlogsCleared() {
+	ctx := context.Background()
+	collID := int64(100)
+
+	paramtable.Get().Save(paramtable.Get().DataCoordCfg.StorageVersionCompactionEnabled.Key, "false")
+	paramtable.Get().Save(paramtable.Get().DataCoordCfg.StorageFormatCompactionEnabled.Key, "true")
+	paramtable.Get().Save(paramtable.Get().CommonCfg.UseLoonFFI.Key, "true")
+	paramtable.Get().Save(paramtable.Get().DataNodeCfg.StorageFormat.Key, "vortex")
+	defer func() {
+		paramtable.Get().Reset(paramtable.Get().DataCoordCfg.StorageVersionCompactionEnabled.Key)
+		paramtable.Get().Reset(paramtable.Get().DataCoordCfg.StorageFormatCompactionEnabled.Key)
+		paramtable.Get().Reset(paramtable.Get().CommonCfg.UseLoonFFI.Key)
+		paramtable.Get().Reset(paramtable.Get().DataNodeCfg.StorageFormat.Key)
+	}()
+
+	coll := &meta.CollectionInfo{ID: collID, Schema: meta.NewTestSchema()}
+	s.handler.EXPECT().GetCollection(mock.Anything, collID).Return(coll, nil)
+	s.mockAlloc.EXPECT().AllocID(mock.Anything).Return(int64(1000), nil).Once()
+
+	segMatching := meta.NewSegmentInfo(&datapb.SegmentInfo{
+		ID:             201,
+		CollectionID:   collID,
+		PartitionID:    10,
+		InsertChannel:  "ch-1",
+		Level:          datapb.SegmentLevel_L1,
+		State:          commonpb.SegmentState_Flushed,
+		NumOfRows:      1000,
+		StorageVersion: storage.StorageV3,
+		ManifestPath:   `{"ver":1,"base_path":"files/insert_log/100/10/201"}`,
+		Binlogs:        []*datapb.FieldBinlog{{FieldID: 0, ChildFields: []int64{100}, Format: "vortex"}},
+	})
+	segMismatched := meta.NewSegmentInfo(&datapb.SegmentInfo{
+		ID:             202,
+		CollectionID:   collID,
+		PartitionID:    10,
+		InsertChannel:  "ch-1",
+		Level:          datapb.SegmentLevel_L1,
+		State:          commonpb.SegmentState_Flushed,
+		NumOfRows:      1000,
+		StorageVersion: storage.StorageV3,
+		ManifestPath:   `{"ver":1,"base_path":"files/insert_log/100/10/202"}`,
+		Binlogs:        []*datapb.FieldBinlog{{FieldID: 0, ChildFields: []int64{100}, Format: "parquet"}},
+	})
+	s.setPolicyMeta(collID, coll, map[UniqueID]*meta.SegmentInfo{
+		201: segMatching,
+		202: segMismatched,
+	})
+	// Confirm metacache normalization actually cleared Binlogs on both V3 segments.
+	s.Empty(s.policy.meta.GetSegment(ctx, 201).GetBinlogs())
+	s.Empty(s.policy.meta.GetSegment(ctx, 202).GetBinlogs())
+
+	views, err := s.policy.TriggerOneCollection(ctx, collID, 10)
+	s.NoError(err)
+	s.Require().Len(views, 1)
+	mixView, ok := views[0].(*MixSegmentView)
+	s.Require().True(ok)
+	s.Equal(int64(202), mixView.GetSegmentsView()[0].ID)
 }
 
 func (s *StorageVersionUpgradePolicySuite) TestTriggerWithCompactingSegment() {

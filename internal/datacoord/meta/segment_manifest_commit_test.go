@@ -781,3 +781,67 @@ func TestBackfillBatchRejectsMixedOrUnmatchedMutations(t *testing.T) {
 		})
 	}
 }
+
+func TestApplySegmentCatalogTypedFields_V3ClearsFilesWithoutMutatingInput(t *testing.T) {
+	inText := &datapb.TextIndexStats{
+		FieldID: 100, Version: 2, BuildID: 10, LogSize: 123, MemorySize: 456, CurrentScalarIndexVersion: 5,
+		Files: []string{"files/insert_log/1/2/3/_stats/text_index.100/index.bin"},
+	}
+	inJSON := &datapb.JsonKeyStats{
+		FieldID: 101, Version: 3, BuildID: 20, LogSize: 789, MemorySize: 1011, JsonKeyStatsDataFormat: 3,
+		Files: []string{"shared_key_index/.managed.json_0"},
+	}
+	mutation := SegmentCatalogMutation{
+		TextStats:    map[int64]*datapb.TextIndexStats{100: inText},
+		JSONKeyStats: map[int64]*datapb.JsonKeyStats{101: inJSON},
+	}
+
+	t.Run("V3 clears Files and preserves scalars", func(t *testing.T) {
+		seg := &SegmentInfo{
+			SegmentInfo: &datapb.SegmentInfo{
+				ID: 1, StorageVersion: storage.StorageV3, ManifestPath: packed.MarshalManifestPath("files/insert_log/1/2/3", 1),
+			},
+		}
+		applySegmentCatalogTypedFields(seg, mutation)
+
+		require.Contains(t, seg.TextStatsLogs, int64(100))
+		assert.Nil(t, seg.TextStatsLogs[100].Files)
+		assert.EqualValues(t, 10, seg.TextStatsLogs[100].GetBuildID())
+		assert.EqualValues(t, 2, seg.TextStatsLogs[100].GetVersion())
+		assert.EqualValues(t, 123, seg.TextStatsLogs[100].GetLogSize())
+		assert.EqualValues(t, 456, seg.TextStatsLogs[100].GetMemorySize())
+		assert.EqualValues(t, 5, seg.TextStatsLogs[100].GetCurrentScalarIndexVersion())
+
+		require.Contains(t, seg.JsonKeyStats, int64(101))
+		assert.Nil(t, seg.JsonKeyStats[101].Files)
+		assert.EqualValues(t, 20, seg.JsonKeyStats[101].GetBuildID())
+		assert.EqualValues(t, 3, seg.JsonKeyStats[101].GetVersion())
+		assert.EqualValues(t, 789, seg.JsonKeyStats[101].GetLogSize())
+		assert.EqualValues(t, 1011, seg.JsonKeyStats[101].GetMemorySize())
+		assert.EqualValues(t, 3, seg.JsonKeyStats[101].GetJsonKeyStatsDataFormat())
+
+		// Caller's shared mutation structs must remain untouched.
+		assert.Equal(t, []string{"files/insert_log/1/2/3/_stats/text_index.100/index.bin"}, inText.Files)
+		assert.Equal(t, []string{"shared_key_index/.managed.json_0"}, inJSON.Files)
+	})
+
+	t.Run("V3 ManifestEarliest preserves Files", func(t *testing.T) {
+		seg := &SegmentInfo{
+			SegmentInfo: &datapb.SegmentInfo{
+				ID: 3, StorageVersion: storage.StorageV3, ManifestPath: packed.MarshalManifestPath("files/insert_log/1/2/3", packed.ManifestEarliest),
+			},
+		}
+		applySegmentCatalogTypedFields(seg, mutation)
+		assert.Equal(t, inText.Files, seg.TextStatsLogs[100].GetFiles())
+		assert.Equal(t, inJSON.Files, seg.JsonKeyStats[101].GetFiles())
+	})
+
+	t.Run("V2 preserves Files", func(t *testing.T) {
+		seg := &SegmentInfo{
+			SegmentInfo: &datapb.SegmentInfo{ID: 2, StorageVersion: storage.StorageV2},
+		}
+		applySegmentCatalogTypedFields(seg, mutation)
+		assert.Equal(t, inText.Files, seg.TextStatsLogs[100].GetFiles())
+		assert.Equal(t, inJSON.Files, seg.JsonKeyStats[101].GetFiles())
+	})
+}

@@ -19,7 +19,11 @@ package metautil
 import (
 	"path"
 	"reflect"
+	"runtime"
+	"strings"
 	"testing"
+	"unique"
+	"unsafe"
 
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
@@ -301,6 +305,95 @@ func TestExtractJSONKeyStatsRelativePaths(t *testing.T) {
 	}
 	if !reflect.DeepEqual(stats[100].Files, wantFiles) {
 		t.Errorf("ExtractJSONKeyStatsRelativePaths() Files = %v, want %v", stats[100].Files, wantFiles)
+	}
+}
+
+func TestExtractJSONKeyStatsRelativePath_EdgeCasesAndInterning(t *testing.T) {
+	refExtract := func(file string) string {
+		parts := strings.Split(file, pathSep)
+		for i, part := range parts {
+			if part == common.JSONStatsPath && i+8 < len(parts) {
+				return path.Join(parts[i+8:]...)
+			}
+			if part == "_stats" && i+2 < len(parts) && strings.HasPrefix(parts[i+1], "json_stats.") {
+				return path.Join(parts[i+2:]...)
+			}
+		}
+		return file
+	}
+
+	cases := []string{
+		"",
+		"meta.json",
+		"shared_key_index/.managed.json_0",
+		"files/json_stats/3/10/2/1/2/3/100/meta.json",
+		"files/json_stats/3/10/2/1/2/3/100/shared_key_index/.managed.json_0",
+		"files/json_stats/3/10/2/1/2/3/100/",
+		"files/json_stats/3/10/2/1/2/3/100//a/b",
+		"files/json_stats/3/10/2/1/2/3/100",
+		"files/insert_log/1/2/3/_stats/json_stats.100/shredding_data/data.parquet",
+		"files/insert_log/1/2/3/_stats/json_stats.100/",
+		"files/insert_log/1/2/3/_stats/json_stats.100",
+		"files/insert_log/1/2/3/_stats/text_index.100/file.bin",
+		"a/json_stats_other/3/10/2/1/2/3/100/meta.json",
+		"files/json_stats/3/10/2/1/2/3/100/sub/../meta.json",
+	}
+	for _, tc := range cases {
+		if got, want := ExtractJSONKeyStatsRelativePath(tc), refExtract(tc); got != want {
+			t.Errorf("ExtractJSONKeyStatsRelativePath(%q) = %q, want %q", tc, got, want)
+		}
+	}
+
+	// Verify in-place mutation, nil/empty slice shape preservation, mixed-version
+	// paths, and unique.Make string interning (holding a unique.Handle prevents GC
+	// reclamation between lookups).
+	pinnedMeta := unique.Make("meta.json")
+	defer runtime.KeepAlive(pinnedMeta)
+	s1 := &datapb.JsonKeyStats{FieldID: 100, Files: []string{
+		strings.Clone("files/json_stats/3/10/2/1/2/3/100/meta.json"),
+		strings.Clone("files/insert_log/1/2/3/_stats/json_stats.100/shredding_data/data.parquet"),
+		strings.Clone("already_relative.bin"),
+	}}
+	s2 := &datapb.JsonKeyStats{FieldID: 101, Files: []string{strings.Clone("files/json_stats/3/99/1/4/5/6/101/meta.json")}}
+	sNil := &datapb.JsonKeyStats{FieldID: 102, Files: nil}
+	sEmpty := &datapb.JsonKeyStats{FieldID: 103, Files: []string{}}
+	origSliceData := unsafe.SliceData(s1.Files)
+	ExtractJSONKeyStatsRelativePaths(map[int64]*datapb.JsonKeyStats{
+		100: s1,
+		101: s2,
+		102: sNil,
+		103: sEmpty,
+		104: nil,
+	})
+	if unsafe.SliceData(s1.Files) != origSliceData {
+		t.Errorf("ExtractJSONKeyStatsRelativePaths should modify Files slice in place")
+	}
+	if got := s1.Files; len(got) != 3 || got[0] != "meta.json" || got[1] != "shredding_data/data.parquet" || got[2] != "already_relative.bin" {
+		t.Errorf("unexpected mixed-version relative paths: %v", got)
+	}
+	if sNil.Files != nil {
+		t.Errorf("nil Files slice should remain nil, got %#v", sNil.Files)
+	}
+	if sEmpty.Files == nil || len(sEmpty.Files) != 0 {
+		t.Errorf("empty non-nil Files slice should remain empty non-nil, got %#v", sEmpty.Files)
+	}
+	if unsafe.StringData(s1.Files[0]) != unsafe.StringData(pinnedMeta.Value()) ||
+		unsafe.StringData(s2.Files[0]) != unsafe.StringData(pinnedMeta.Value()) {
+		t.Errorf("ExtractJSONKeyStatsRelativePaths should intern equal relative paths via unique.Make")
+	}
+
+	// Verify zero heap allocations on clean paths (without -race instrumentation overhead).
+	for _, p := range []string{
+		"shared_key_index/.managed.json_0",
+		"files/json_stats/3/10/2/1/2/3/100/shared_key_index/.managed.json_0",
+		"files/insert_log/1/2/3/_stats/json_stats.100/shredding_data/data.parquet",
+	} {
+		allocs := testing.AllocsPerRun(50, func() {
+			_ = ExtractJSONKeyStatsRelativePath(p)
+		})
+		if allocs != 0 {
+			t.Errorf("ExtractJSONKeyStatsRelativePath(%q) allocated %.1f times, want 0", p, allocs)
+		}
 	}
 }
 
