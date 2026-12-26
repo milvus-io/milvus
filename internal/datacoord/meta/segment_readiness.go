@@ -83,6 +83,11 @@ type segmentReadiness struct {
 	// Shared source of truth for the index term.
 	indexMeta            SegmentIndexCatalog
 	minRowsToEnableIndex int64
+	// Optional pre-captured set of index-ready segment IDs so callers holding
+	// lower-tier locks (segment writer locks / groupMu) never re-enter
+	// indexMeta.RWMutex and invert lock order against
+	// segment manifest locks -> IndexMeta.RWMutex -> segment writer locks -> groupMu.
+	indexedSegments typeutil.UniqueSet
 }
 
 // prepareReadiness builds the per-collection readiness predicate. It returns
@@ -175,6 +180,19 @@ func (r *segmentReadiness) DataReady(segment *SegmentInfo) bool {
 	return len(segment.GetBinlogs()) > 0 || segment.GetManifestPath() != ""
 }
 
+// SnapshotIndexedSegments pre-captures the index-ready subset of segmentIDs
+// from indexMeta before the caller acquires lower-tier locks (such as segment
+// writer locks or groupMu). Subsequent IndexReady / Ready calls check this
+// snapshot without acquiring IndexMeta.RWMutex.
+func (r *segmentReadiness) SnapshotIndexedSegments(segmentIDs []UniqueID) {
+	if r == nil || !r.HasIndex || r.indexMeta == nil {
+		return
+	}
+	r.indexedSegments = typeutil.NewUniqueSet(
+		r.indexMeta.GetIndexedSegments(r.collectionID, segmentIDs, r.TargetFieldIDs)...,
+	)
+}
+
 // indexReady requires every target index Finished unless the collection has no
 // index requirement or the small sorted leaf is exempt. The no-index exemption
 // uses the "skipNoIndexCollection=true" semantics (on a no-index collection a
@@ -184,15 +202,18 @@ func (r *segmentReadiness) IndexReady(segment *SegmentInfo) bool {
 	if !r.HasIndex {
 		return true
 	}
-	if r.segmentIndexed(segment) {
+	if r.smallExempt(segment) {
 		return true
 	}
-	return r.smallExempt(segment)
+	return r.segmentIndexed(segment)
 }
 
 // segmentIndexed reports whether every target index on the collection is in
 // Finished state for this segment.
 func (r *segmentReadiness) segmentIndexed(segment *SegmentInfo) bool {
+	if r.indexedSegments != nil {
+		return r.indexedSegments.Contain(segment.GetID())
+	}
 	indexed := r.indexMeta.GetIndexedSegments(r.collectionID, []UniqueID{segment.GetID()}, r.TargetFieldIDs)
 	return len(indexed) > 0
 }
