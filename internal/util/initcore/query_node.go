@@ -34,6 +34,7 @@ import "C"
 import (
 	"context"
 	"path"
+	"strconv"
 	"sync"
 	"unsafe"
 
@@ -239,6 +240,9 @@ func doInitQueryNodeOnce(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	watchMmapWriteback(paramtable.Get(), func(enabled bool) {
+		C.SetMmapWriteback(C.bool(enabled))
+	})
 
 	err = InitTieredStorage(paramtable.Get())
 	if err != nil {
@@ -329,4 +333,21 @@ func SyncAsyncGrowingIndexBuild(ctx context.Context, params *paramtable.Componen
 				mlog.Int64("value", params.QueryNodeCfg.InterimIndexAsyncCatchupDeadlineMs.GetAsInt64()))
 		}))
 	syncConfig()
+}
+
+// Watch before re-reading the setting so updates during initialization are not lost.
+func watchMmapWriteback(pt *paramtable.ComponentParam, apply func(bool)) {
+	item := &pt.QueryNodeCfg.MmapWriteback
+	var mu sync.Mutex
+	refresh := func() {
+		mu.Lock()
+		defer mu.Unlock()
+		// Exact-key watchers can run before the typed config cache is invalidated.
+		enabled, _ := strconv.ParseBool(item.GetValue())
+		apply(enabled)
+	}
+	pt.Watch(item.Key, config.NewHandler("querynode.mmap.writeback", func(*config.Event) {
+		refresh()
+	}))
+	refresh()
 }

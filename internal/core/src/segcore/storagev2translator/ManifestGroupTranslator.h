@@ -104,8 +104,6 @@ class ManifestGroupTranslator
         std::string shard = "",
         std::optional<ColumnSizeEstimateResult> column_size_estimate =
             std::nullopt,
-        MmapChunkWritebackMode writeback_mode =
-            MmapChunkWritebackMode::Disabled,
         std::unordered_map<std::string, FieldId> physical_column_to_field_id =
             {},
         OrdinaryStructProjections struct_projections = {});
@@ -232,7 +230,6 @@ class ManifestGroupTranslator
     bool mmap_populate_;
     bool has_array_field_{false};
     std::string mmap_dir_path_;
-    MmapChunkWritebackMode writeback_mode_;
     milvus::proto::common::LoadPriority load_priority_{
         milvus::proto::common::LoadPriority::HIGH};
 };

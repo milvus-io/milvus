@@ -644,3 +644,21 @@ func TestSyncAsyncGrowingIndexBuild(t *testing.T) {
 	assert.NoError(t, pt.Save(pt.QueryNodeCfg.InterimIndexAsyncCatchupDeadlineMs.Key, "45000"))
 	assert.EqualValues(t, 45000, pt.QueryNodeCfg.InterimIndexAsyncCatchupDeadlineMs.GetAsInt64())
 }
+
+func TestWatchMmapWriteback(t *testing.T) {
+	pt := &paramtable.ComponentParam{}
+	base := paramtable.NewBaseTable(paramtable.SkipRemote(true), paramtable.SkipEnv(true), paramtable.Files(nil))
+	require.NoError(t, base.Save("localStorage.path", t.TempDir()))
+	pt.Init(base)
+	key := pt.QueryNodeCfg.MmapWriteback.Key
+	require.NoError(t, pt.Save(key, "true"))
+	var enabled bool
+	watchMmapWriteback(pt, func(v bool) { enabled = v })
+	require.True(t, enabled)
+	require.NoError(t, pt.Save(key, "false"))
+	require.False(t, enabled)
+	require.NoError(t, pt.Save(key, "true"))
+	require.True(t, enabled)
+	require.NoError(t, pt.Reset(key))
+	require.False(t, enabled)
+}

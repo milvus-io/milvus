@@ -138,8 +138,7 @@ TEST_P(GroupChunkTranslatorTest, TestWithMmap) {
         true,
         schema_->get_field_ids().size(),
         milvus::proto::common::LoadPriority::LOW,
-        /* warmup_policy */ "",
-        MmapChunkWritebackMode::Disabled);
+        /* warmup_policy */ "");
 
     auto executor_workers = milvus::ThreadPools::GetLoadExecutorWorkers();
     auto memory_group =
