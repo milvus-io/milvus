@@ -1,11 +1,15 @@
+import os
+import re
 import threading
 import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from inspect import unwrap
+from urllib.parse import urlsplit
 
 import grpc
+import requests
 from pymilvus.client.call_context import _api_level_md
 from pymilvus.client.grpc_handler import GrpcHandler
 from pymilvus.client.prepare import Prepare
@@ -375,6 +379,89 @@ def _index_coverage(descriptions, names, required_rows, collection_name):
     return ready and progress.keys() == names, progress
 
 
+def management_get(path, params, timeout, endpoint=None):
+    from common.common_func import param_info
+
+    endpoint = endpoint or os.environ.get("MILVUS_MANAGEMENT_URI")
+    if not endpoint:
+        uri = param_info.param_uri or f"http://{param_info.param_host}:{param_info.param_port}"
+        address = urlsplit(uri if "://" in uri else f"//{uri}")
+        host = address.hostname
+        assert host, "Set MILVUS_MANAGEMENT_URI to the Proxy management endpoint"
+        host = f"[{host}]" if ":" in host else host
+        scheme = "https" if address.scheme == "https" or param_info.param_secure else "http"
+        endpoint = f"{scheme}://{host}:9091"
+    token = param_info.param_token
+    response = requests.get(
+        endpoint.rstrip("/") + path,
+        params=params,
+        headers={"X-Milvus-Admin-Request": "true"},
+        auth=tuple(token.split(":", 1)) if token and ":" in token else None,
+        allow_redirects=False,
+        timeout=timeout,
+    )
+    response.raise_for_status()
+    return response.json()
+
+
+def _mixcoord_settings(keys, timeout):
+    """Read requested configuration keys from the coordinator, including absent defaults."""
+    endpoint = os.environ.get("MILVUS_MIXCOORD_MANAGEMENT_URI")
+    if not endpoint and os.getenv("MILVUS_CLUSTER_ENABLED") == "true":
+        raise AssertionError(
+            "BLOCKED set MILVUS_MIXCOORD_MANAGEMENT_URI to the MixCoord management endpoint "
+            "(port 9091) reachable from the test runner"
+        )
+    path = "/management/config/get"
+    params = {"keys": ",".join(keys)}
+    deadline = time.monotonic() + timeout
+    try:
+        payload = management_get(path, params, timeout, endpoint)
+    except requests.HTTPError as exc:
+        # Some Helm runners invoke pytest directly with only the service FQDN.
+        # Standalone serves this route itself. A distributed Proxy returns 404.
+        if endpoint or os.getenv("MILVUS_MANAGEMENT_URI") or exc.response is None or exc.response.status_code != 404:
+            raise
+        address = urlsplit(exc.response.url)
+        host = address.hostname or ""
+        remaining = deadline - time.monotonic()
+        if not re.fullmatch(r"[a-z0-9-]+-milvus\.[a-z0-9-]+\.svc\.cluster\.local", host) or remaining <= 0:
+            raise
+        service, namespace = host.split(".", 1)
+        endpoint = f"{address.scheme}://{service}-mixcoord.{namespace}:9091"
+        payload = management_get(path, params, remaining, endpoint)
+    return payload["configs"]
+
+
+def _setting(configs, key, default=None):
+    items = [item for item in configs if item["key"] == key]
+    if len(items) != 1:
+        raise ValueError(f"cannot verify {key}")
+    item = items[0]
+    # Only an explicitly absent setting permits the ParamItem default.
+    if item.get("error", "").endswith("key not found"):
+        return default
+    if item.get("error") or not item.get("value"):
+        raise ValueError(f"cannot verify {key}")
+    return item["value"]
+
+
+def _go_bool(key, value):
+    # strconv.ParseBool accepts only these exact spellings. Fail closed
+    # instead of mistaking a malformed switch for a positive PK signal.
+    if value in {"1", "t", "T", "true", "True", "TRUE"}:
+        return True
+    if value in {"0", "f", "F", "false", "False", "FALSE"}:
+        return False
+    raise ValueError(f"invalid setting for {key}: {value!r}")
+
+
+def is_schema_bump_enabled():
+    key = "dataCoord.compaction.bumpSchemaVersion.enabled"
+    configs = _mixcoord_settings([key], timeout=10)
+    return _go_bool(key, _setting(configs, key))
+
+
 def wait_for_compaction_eligible_segments(
     handler,
     collection_name,
@@ -386,8 +473,12 @@ def wait_for_compaction_eligible_segments(
     *,
     index_names=(),
     expected_rows=None,
+    require_sorted=True,
 ):
-    """Wait for stable sorted sources, optionally including their index readiness.
+    """Wait for stable sources, optionally including their index readiness.
+
+    Backup import needs flushed L1 files even when sorting is still pending.
+    Compaction callers keep requiring sorted sources by default.
 
     A manual compaction may skip sorted sources while their vector index is still
     building. The opt-in index check shares this waiter's deadline and requires
@@ -416,7 +507,10 @@ def wait_for_compaction_eligible_segments(
             all_segments_eligible = (
                 len(snapshot) >= minimum_segment_count
                 and (expected_rows is None or required_rows == expected_rows)
-                and all(s.state_name == "Flushed" and s.level_name == "L1" and s.is_sorted for s in latest_segments)
+                and all(
+                    s.state_name == "Flushed" and s.level_name == "L1" and (not require_sorted or s.is_sorted)
+                    for s in latest_segments
+                )
             )
             if all_segments_eligible and required_indexes:
                 remaining = deadline - time.monotonic()
@@ -496,9 +590,10 @@ def wait_for_compaction_eligible_segments(
         if remaining > 0:
             time.sleep(min(poll_interval, remaining))
 
+    requirements = "Flushed, L1, sorted" if require_sorted else "Flushed, L1"
     raise AssertionError(
         f"Segments for {collection_name} did not become stable compaction candidates "
-        f"(Flushed, L1, sorted) within {timeout} seconds; "
+        f"({requirements}) within {timeout} seconds; "
         f"last snapshot: {previous_snapshot}"
         + (f"; expected rows: {expected_rows}" if expected_rows is not None else "")
         + (f"; index {request_name or sorted(required_indexes)}: {latest_index}" if required_indexes else "")
