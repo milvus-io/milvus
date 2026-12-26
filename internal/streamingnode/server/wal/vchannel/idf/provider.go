@@ -133,6 +133,7 @@ func (r *Runtime) Prepare(ctx context.Context, view walview.VChannelWALView) err
 		CaptureQueryViewWithContext: view.CaptureQueryViewWithContext,
 		RuntimeContext:              view.RuntimeContext,
 		ResourceEventBarrier:        view.ResourceEventBarrier,
+		SyncSegmentSeals:            view.SyncSegmentSeals,
 	}
 	if view.CaptureQueryMetadata != nil {
 		r.view.CaptureQueryViewWithContext = view.CaptureQueryMetadata

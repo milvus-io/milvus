@@ -2,6 +2,7 @@ package vchannel
 
 import (
 	"context"
+	"math"
 	"sync/atomic"
 
 	"google.golang.org/protobuf/proto"
@@ -173,4 +174,56 @@ func (q *ReplicaQueries) trySyncAssignmentsFromWriter(ctx context.Context, vc st
 	}
 	covered.Store(required)
 	return true, nil
+}
+
+// trySyncSegmentSealsFromWriter copies individual first seals from the bound
+// writer. Publication of these seals does not extend assignment coverage.
+func (q *ReplicaQueries) trySyncSegmentSealsFromWriter(ctx context.Context, vc string, ids []int64, enqueue func(walview.VChannelResourceEvent) bool) (bool, error) {
+	q.mu.Lock()
+	recovery, owner := q.recovery, q.writerContext
+	q.mu.Unlock()
+	if recovery == nil {
+		return false, nil
+	}
+	module := recovery.Module(vc)
+	if module == nil {
+		return false, nil
+	}
+
+	module.mu.Lock()
+	if module.removed {
+		module.mu.Unlock()
+		return false, nil
+	}
+	var seals []walview.FlushedSegment
+	for _, id := range ids {
+		seg := module.segments[id]
+		if seg == nil {
+			module.mu.Unlock()
+			return false, nil // The catalog may still have the assignment.
+		}
+		if seal, ok := seg.ReplicaSeal(math.MaxInt64); ok {
+			seals = append(seals, seal)
+		}
+	}
+	module.mu.Unlock()
+
+	q.events.Lock()
+	defer q.events.Unlock()
+	if err := ctx.Err(); err != nil {
+		return true, err
+	}
+	if owner.Err() != nil {
+		return false, nil // Demoted while sampling the writer.
+	}
+	for _, seal := range seals {
+		// As with the catalog path, retry the handoff after WAL catches up.
+		if seal.FlushTimeTick > q.through {
+			continue
+		}
+		if err := enqueueSegmentSeal(ctx, vc, seal.SegmentID, seal.SealedAtDataVersion, enqueue); err != nil {
+			return true, err
+		}
+	}
+	return true, ctx.Err()
 }

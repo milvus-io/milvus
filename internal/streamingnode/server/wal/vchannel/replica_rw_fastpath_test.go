@@ -406,6 +406,57 @@ func TestReplicaWriterWaitAndAssignmentOrdering(t *testing.T) {
 	require.EqualValues(t, 90, view.BaseGrowingTimeTick)
 }
 
+func TestReplicaWriterSyncsMissingSealFromMemory(t *testing.T) {
+	ctx := t.Context()
+	channel := restoreSchemaTestMeta()
+	catalog := &replicaSealTestCatalog{channel: channel}
+	catalog.assignments.Store([]*streamingpb.SegmentAssignmentMeta(nil))
+	resource.InitForTest(t, resource.OptStreamingNodeCatalog(catalog))
+	q := NewReplicaQueries(ctx, "p", replica.NewBuffer(30), 30)
+	defer q.Close()
+	writer := newReplicaWriter(t, q, channel, 30, nil)
+	detach := q.BindWriter(writer)
+	q.SetWriter(true)
+
+	var view walview.VChannelWALView
+	require.NoError(t, q.captureView(ctx, replicaTestMeta(1), captureMetadata, func(v walview.VChannelWALView) { view = v }))
+	require.NotNil(t, view.EnqueueSegmentSeals)
+	future := replicaTestSegment(100, 10, 3)
+	future.CheckpointTimeTick = 40
+	lower := replicaTestSegment(101, 10, 2)
+	module := writer.Module("v1")
+	module.mu.Lock()
+	for _, assignment := range []*streamingpb.SegmentAssignmentMeta{future, lower} {
+		module.segments[assignment.SegmentId] = segment.NewSegmentViewFromMetaWithConfig(assignment, nil, module.segmentViewConfig())
+	}
+	module.mu.Unlock()
+
+	var sealed []walview.SegmentSealedEvent
+	enqueue := func(e walview.VChannelResourceEvent) bool {
+		sealed = append(sealed, *e.SegmentSealed)
+		return true
+	}
+	require.NoError(t, view.EnqueueSegmentSeals(ctx, []int64{100}, enqueue))
+	require.Empty(t, sealed, "writer seal cannot overtake the local WAL")
+	q.Observe(nil, 40)
+	require.NoError(t, view.EnqueueSegmentSeals(ctx, []int64{100}, enqueue))
+	require.Equal(t, []walview.SegmentSealedEvent{
+		{SegmentID: 100, VChannel: "v1", SealedAtDataVersion: qviews.DataVersion{StreamingVersion: 3}},
+	}, sealed)
+	require.NoError(t, view.SyncShardAssignments(ctx, 2, enqueue))
+	require.Len(t, sealed, 2)
+	require.EqualValues(t, 101, sealed[1].SegmentID, "an individual future seal does not advance coverage")
+	require.Zero(t, catalog.reads.Load())
+
+	detach()
+	q.SetWriter(false)
+	catalog.assignments.Store([]*streamingpb.SegmentAssignmentMeta{future})
+	require.NoError(t, view.EnqueueSegmentSeals(ctx, []int64{100}, enqueue))
+	require.EqualValues(t, 1, catalog.reads.Load())
+	require.Len(t, sealed, 3)
+	require.Equal(t, sealed[0], sealed[2])
+}
+
 func TestReplicaWriterFallback(t *testing.T) {
 	checkReads := mockReplicaCatalog(t, restoreSchemaTestMeta())
 	for i, name := range []string{"unbound", "missing module", "removed", "no summary", "truncated", "missing view"} {

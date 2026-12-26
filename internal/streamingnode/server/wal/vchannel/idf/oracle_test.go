@@ -2,11 +2,14 @@ package idf
 
 import (
 	"context"
+	"fmt"
+	"io"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/bytedance/mockey"
+	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 
@@ -20,6 +23,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/rmq"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/nodescheduler"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
@@ -323,6 +327,71 @@ func TestLazyOracleWaitsForCompactedGrowingFinalCommit(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, float64(2), avg)
 	require.Equal(t, int64(1), r.currentStats[102].NumRow())
+}
+
+func TestLazyOracleSyncsMissingSealOnDemand(t *testing.T) {
+	base, resource := newTestOracle(t)
+	ctx := t.Context()
+	version := qviews.DataVersion{StreamingVersion: 2}
+	sealedAt := qviews.DataVersion{StreamingVersion: 3}
+	resources := []*datapb.StreamingNodeBM25Resource(nil)
+	mockViewResources(t, base, &version, &resources)
+
+	var r *oracleRuntime
+	var calls int
+	var available bool
+	var syncErr error
+	syncSeals := func(ctx context.Context, ids []int64) error {
+		calls++
+		if len(ids) != 1 || ids[0] != 20 {
+			return fmt.Errorf("unexpected seal requests: %v", ids)
+		}
+		if syncErr != nil || !available {
+			return syncErr
+		}
+		return r.ApplyLiveEvent(ctx, walview.VChannelResourceEvent{SegmentSealed: &walview.SegmentSealedEvent{
+			SegmentID: 20, SealedAtDataVersion: sealedAt,
+		}})
+	}
+	var err error
+	r, err = newOracleRuntime(ctx, base.provider, walview.VChannelWALView{
+		Schema: base.schema, RequiredFields: testRequiredFields(base.schema), CollectionID: 1, VChannel: "v1",
+		SegmentSnapshot:  walview.VisibleSegmentSnapshot{DataVersion: version},
+		SyncSegmentSeals: syncSeals,
+	}, nil, true)
+	require.NoError(t, err)
+	defer r.Close()
+	require.NoError(t, r.ApplyLiveEvent(ctx, walview.VChannelResourceEvent{Message: bm25Insert(t, 20, 2)}))
+	r.growingStore.markFlushed(20)
+
+	_, _, err = r.BuildIDF(ctx, version, 102, nil)
+	require.True(t, errors.Is(err, nodescheduler.ErrDelay), "%v", err)
+	require.ErrorIs(t, err, merr.ErrServiceNotReady)
+	require.Equal(t, 1, calls)
+	require.Nil(t, r.currentStats)
+
+	syncErr = io.ErrUnexpectedEOF
+	_, _, err = r.BuildIDF(ctx, version, 102, nil)
+	require.ErrorIs(t, err, syncErr)
+	require.Nil(t, r.currentStats)
+
+	syncErr, available = nil, true
+	_, avg, err := r.BuildIDF(ctx, version, 102, nil)
+	require.NoError(t, err)
+	require.EqualValues(t, 2, avg)
+	require.EqualValues(t, 1, r.currentStats[102].NumRow())
+	require.Contains(t, r.currentGrowing, int64(20))
+	require.Empty(t, r.currentSealed)
+	require.Equal(t, 3, calls)
+
+	version = sealedAt
+	resources = []*datapb.StreamingNodeBM25Resource{resource(20, 6)}
+	require.NoError(t, r.PrepareDataVersion(ctx, version))
+	require.EqualValues(t, 1, r.currentStats[102].NumRow())
+	require.EqualValues(t, 6, r.currentStats[102].GetAvgdl())
+	require.Empty(t, r.currentGrowing)
+	require.Contains(t, r.currentSealed, int64(20))
+	require.Equal(t, 3, calls, "known seals should not trigger another lookup")
 }
 
 // One manifest revision is the same sealed resource whether or not its path
