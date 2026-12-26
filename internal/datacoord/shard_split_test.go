@@ -42,11 +42,14 @@ import (
 	"github.com/milvus-io/milvus/internal/metacache"
 	"github.com/milvus-io/milvus/internal/metastore"
 	dckv "github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
+	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/internal/util/routing"
 	"github.com/milvus-io/milvus/internal/util/sessionutil"
 	"github.com/milvus-io/milvus/internal/views/qviews"
+	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
@@ -509,23 +512,56 @@ func TestShardSplitGatesHooksSessionsPKIndexAndDrainingFlush(t *testing.T) {
 
 	sess.EXPECT().GetSessions(mock.Anything, typeutil.QueryNodeRole).Return(capableMap, int64(1), nil)
 
-	// 4. PKIndex gate rejects collections when PKIndexEnabled is true on non-AutoID Int64/VarChar PK,
-	// or when pkindex-meta/manifest/<collID>/ keys exist in MetaKv.
+	// 4. Per-collection PKIndex bidirectional mutual exclusion:
+	// (a) Enabling streaming.pkindex.enabled alone does NOT exclude collections without a KV primary key index.
 	splitConfig(t, &Params.StreamingCfg.PKIndexEnabled, "true")
-	require.False(t, splitCollectionEligible(c))
-	_, err = s.SplitShard(ctx, c.ID, task.SourceVchannel)
-	require.ErrorContains(t, err, "ineligible")
-	splitConfig(t, &Params.StreamingCfg.PKIndexEnabled, "false")
+	require.True(t, splitCollectionEligible(c))
+	hasPK, err := s.collectionHasPKIndex(ctx, c.ID)
+	require.NoError(t, err)
+	require.False(t, hasPK)
 
+	// (b) A live KV primary key index in indexMeta blocks SplitShard until dropped.
+	pkIdx := &model.Index{
+		CollectionID: c.ID,
+		FieldID:      c.Schema.Fields[0].FieldID,
+		IndexID:      801,
+		IndexName:    "pk_kv",
+		IndexParams: []*commonpb.KeyValuePair{
+			{Key: common.IndexTypeKey, Value: common.KVIndexType},
+			{Key: common.IndexUniqueKey, Value: "true"},
+		},
+	}
+	require.NoError(t, s.indexMeta.CreateIndex(ctx, pkIdx))
+	_, err = s.SplitShard(ctx, c.ID, task.SourceVchannel)
+	require.ErrorContains(t, err, "primary key index")
+	require.NoError(t, s.indexMeta.MarkIndexAsDeleted(ctx, c.ID, []int64{pkIdx.IndexID}))
+
+	// (c) Residual pkindex-meta/manifest/<collID>/ keys in MetaKv also block SplitShard.
 	cat := s.meta.Catalog.(*dckv.Catalog)
-	manifestKey := pkindexmanifest.PointerKey(c.ID, task.SourceVchannel)
+	manifestKey := pkindexmanifest.PointerKey(c.ID, pkIdx.IndexID, task.SourceVchannel)
 	require.NoError(t, cat.MetaKv.Save(ctx, manifestKey, "ptr"))
 	_, err = s.SplitShard(ctx, c.ID, task.SourceVchannel)
-	require.ErrorContains(t, err, "PKIndex manifests")
+	require.ErrorContains(t, err, "primary key index")
 	require.NoError(t, cat.MetaKv.Remove(ctx, manifestKey))
+
+	// (d) Reverse direction: CreateIndex(KV) rejects collections that have split (ShardModulus > 0)
+	// or currently have an active shard split task.
+	splitColl := *c
+	splitColl.ShardModulus = 2
+	pkCreateReq := &indexpb.CreateIndexRequest{
+		CollectionID: c.ID,
+		FieldID:      c.Schema.Fields[0].FieldID,
+		IndexName:    "pk_kv_after_split",
+		IndexParams: []*commonpb.KeyValuePair{
+			{Key: common.IndexTypeKey, Value: common.KVIndexType},
+			{Key: common.IndexUniqueKey, Value: "true"},
+		},
+	}
+	require.ErrorContains(t, s.checkPKIndexCreateRequest(&splitColl, pkCreateReq), "after shard split")
 
 	s.allocator.(*allocator.MockAllocator).EXPECT().AllocN(int64(1)).Return(task.TaskId, task.TaskId+1, nil).Once()
 	admitted, err := s.SplitShard(ctx, c.ID, task.SourceVchannel)
 	require.NoError(t, err)
 	require.Equal(t, task.TaskId, admitted.GetTaskId())
+	require.ErrorContains(t, s.checkPKIndexCreatePreconditions(ctx, pkCreateReq), "while shard split is active")
 }
