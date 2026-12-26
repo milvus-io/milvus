@@ -159,6 +159,18 @@ func (c *Client) handleSearchResult(schema *entity.Schema, outputFields []string
 			if rc == 0 && isAggregationResult {
 				return
 			}
+			if rc < 0 {
+				entry.Err = errors.Newf("topk %d for nq %d is negative", rc, i)
+				return
+			}
+			if offset+rc > len(results.GetScores()) {
+				entry.Err = errors.Newf("search result has %d scores for %d hits", len(results.GetScores()), offset+rc)
+				return
+			}
+			if n, ok := idDataLen(results.GetIds()); ok && offset+rc > n {
+				entry.Err = errors.Newf("search result has %d ids for %d hits", n, offset+rc)
+				return
+			}
 			if rc > 0 {
 				entry.HighlightResults = make([]*entity.HighlightResult, 0, len(parsedHighlights))
 				for _, hl := range parsedHighlights {
@@ -220,6 +232,22 @@ func (c *Client) handleSearchResult(schema *entity.Schema, outputFields []string
 		}()
 	}
 	return sr, nil
+}
+
+// idDataLen reports the payload length of the id array when it carries actual
+// data. A missing (nil) payload is reported as absent, so callers can keep the
+// existing lenient behavior for responses without ids.
+func idDataLen(ids *schemapb.IDs) (int, bool) {
+	if ids == nil {
+		return 0, false
+	}
+	if intIDs := ids.GetIntId(); intIDs != nil && intIDs.GetData() != nil {
+		return len(intIDs.GetData()), true
+	}
+	if strIDs := ids.GetStrId(); strIDs != nil && strIDs.GetData() != nil {
+		return len(strIDs.GetData()), true
+	}
+	return 0, false
 }
 
 func (c *Client) parseSearchResult(sch *entity.Schema, outputFields []string, fieldDataList []*schemapb.FieldData, _, from, to int) ([]column.Column, error) {
