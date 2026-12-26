@@ -64,6 +64,42 @@ elseif (${CMAKE_SYSTEM_PROCESSOR} MATCHES "arm*")
 
         set_source_files_properties(detail/platform/arm/sve-inst.cpp PROPERTIES COMPILE_FLAGS "-march=armv8-a+sve")
     endif()
+elseif (${CMAKE_SYSTEM_PROCESSOR} MATCHES "riscv*")
+    include(CheckCXXCompilerFlag)
+    include(CheckIncludeFileCXX)
+
+    # Perform a test for the RISC-V V (vector) command set.
+    check_cxx_compiler_flag("-march=rv64gcv" COMPILER_SUPPORTS_RVV)
+    check_include_file_cxx("riscv_vector.h" COMPILER_HAS_RISCV_VECTOR_HEADER)
+
+    if(COMPILER_SUPPORTS_RVV)
+        message(STATUS "Compiler supports RVV")
+    else()
+        message(STATUS "Compiler does NOT support RVV")
+    endif()
+
+    if(COMPILER_HAS_RISCV_VECTOR_HEADER)
+        message(STATUS "Compiler has riscv_vector.h")
+    else()
+        message(STATUS "Compiler has no riscv_vector.h")
+    endif()
+
+    if (COMPILER_SUPPORTS_RVV AND COMPILER_HAS_RISCV_VECTOR_HEADER)
+        message(STATUS "RVV support for the bitset library is enabled")
+        list(APPEND BITSET_SRCS
+            detail/platform/riscv/rvv-inst.cpp
+            detail/platform/riscv/instruction_set.cpp
+        )
+        target_compile_definitions(milvus_bitset PRIVATE BITSET_ENABLE_RVV_SUPPORT=1)
+
+        set_source_files_properties(detail/platform/riscv/rvv-inst.cpp PROPERTIES COMPILE_FLAGS "-march=rv64gcv -mabi=lp64d")
+
+        # dynamic.cpp hosts the runtime dispatch hook that installs the RVV
+        # implementations; it needs the vector target seen by the preprocessor
+        # (otherwise __riscv_vector stays undefined there and every query
+        # would silently fall back to the scalar path).
+        set_source_files_properties(detail/platform/dynamic.cpp PROPERTIES COMPILE_FLAGS "-march=rv64gcv -mabi=lp64d")
+    endif()
 endif()
 
 target_sources(milvus_bitset PRIVATE ${BITSET_SRCS})
