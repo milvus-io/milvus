@@ -29,6 +29,7 @@ import (
 // CreatePartition is the API for creating a partition for a collection.
 func (c *Client) CreatePartition(ctx context.Context, opt CreatePartitionOption, callOptions ...grpc.CallOption) error {
 	req := opt.Request()
+	req.DbName = c.getCurrentDB()
 
 	err := c.callService(func(milvusService milvuspb.MilvusServiceClient) error {
 		resp, err := milvusService.CreatePartition(ctx, req, callOptions...)
@@ -40,6 +41,7 @@ func (c *Client) CreatePartition(ctx context.Context, opt CreatePartitionOption,
 
 func (c *Client) DropPartition(ctx context.Context, opt DropPartitionOption, callOptions ...grpc.CallOption) error {
 	req := opt.Request()
+	req.DbName = c.getCurrentDB()
 
 	err := c.callService(func(milvusService milvuspb.MilvusServiceClient) error {
 		resp, err := milvusService.DropPartition(ctx, req, callOptions...)
@@ -50,6 +52,7 @@ func (c *Client) DropPartition(ctx context.Context, opt DropPartitionOption, cal
 
 func (c *Client) HasPartition(ctx context.Context, opt HasPartitionOption, callOptions ...grpc.CallOption) (has bool, err error) {
 	req := opt.Request()
+	req.DbName = c.getCurrentDB()
 
 	err = c.callService(func(milvusService milvuspb.MilvusServiceClient) error {
 		resp, err := milvusService.HasPartition(ctx, req, callOptions...)
@@ -65,6 +68,7 @@ func (c *Client) HasPartition(ctx context.Context, opt HasPartitionOption, callO
 
 func (c *Client) ListPartitions(ctx context.Context, opt ListPartitionsOption, callOptions ...grpc.CallOption) (partitionNames []string, err error) {
 	req := opt.Request()
+	req.DbName = c.getCurrentDB()
 
 	err = c.callService(func(milvusService milvuspb.MilvusServiceClient) error {
 		resp, err := milvusService.ShowPartitions(ctx, req, callOptions...)
@@ -80,6 +84,7 @@ func (c *Client) ListPartitions(ctx context.Context, opt ListPartitionsOption, c
 
 func (c *Client) GetPartitionStats(ctx context.Context, opt GetPartitionStatsOption, callOptions ...grpc.CallOption) (map[string]string, error) {
 	req := opt.Request()
+	req.DbName = c.getCurrentDB()
 
 	var result map[string]string
 
