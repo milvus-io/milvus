@@ -49,6 +49,17 @@ func BytesToFloat32(bytes []byte) float32 {
 	return math.Float32frombits(bits)
 }
 
+// BytesToFloat32Vector decodes a little-endian float32 byte slice into a
+// []float32 vector.
+func BytesToFloat32Vector(b []byte) []float32 {
+	dim := len(b) / 4
+	vec := make([]float32, dim)
+	for i := 0; i < dim; i++ {
+		vec[i] = math.Float32frombits(binary.LittleEndian.Uint32(b[i*4:]))
+	}
+	return vec
+}
+
 // BytesToInt64 converts a byte slice to uint64.
 func BytesToInt64(b []byte) (int64, error) {
 	if len(b) != 8 {
