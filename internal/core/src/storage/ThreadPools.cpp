@@ -14,6 +14,8 @@
 //
 
 #include "ThreadPools.h"
+#include "StorageThreadFactory.h"
+#include <array>
 
 #include <math.h>
 #include <atomic>
@@ -29,6 +31,9 @@
 namespace milvus {
 
 namespace {
+
+// Protected by ThreadPools::mutex_. Each pool snapshots its value at creation.
+std::array<int, 3> worker_nice{10, 10, 19};
 
 bool
 UpdateLoadOverheadControllers(int64_t executor_workers) {
@@ -61,6 +66,22 @@ std::mutex ThreadPools::resize_mutex_;
 std::atomic<int64_t> ThreadPools::load_executor_workers_{-1};
 
 void
+ThreadPools::SetWorkerNice(int high, int middle, int low) {
+    std::unique_lock<std::shared_mutex> lock(mutex_);
+    worker_nice = {high, middle, low};
+#ifdef __linux__
+    // Initialize on the startup thread before a low-priority caller can
+    // trigger lazy pool creation. Never throw through the C entry point.
+    try {
+        storage::StorageWorkerCreator();
+    } catch (const std::exception& e) {
+        LOG_WARN("Storage worker creator will retry on first use: {}",
+                 e.what());
+    }
+#endif
+}
+
+void
 ThreadPools::ShutDown() {
     for (auto& itr : thread_pool_map) {
         LOG_INFO("Start shutting down threadPool with priority:", itr.first);
@@ -91,8 +112,11 @@ ThreadPools::GetThreadPool(milvus::ThreadPoolPriority priority) {
         std::string name = name_map()[priority];
         auto result = thread_pool_map.emplace(
             priority,
-            std::make_unique<ThreadPool>(
-                coefficient, name, /*order_loads_by_sequence=*/true));
+            std::make_unique<ThreadPool>(coefficient,
+                                         name,
+                                         /*order_loads_by_sequence=*/true,
+                                         storage::MakeStorageThreadFactory(
+                                             name, worker_nice.at(priority))));
         auto& pool = *(result.first->second);
         switch (priority) {
             case HIGH:

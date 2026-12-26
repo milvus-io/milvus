@@ -1829,10 +1829,39 @@ func TestManifestFFIConcurrency(t *testing.T) {
 	assert.Equal(t, 2048, params.CommonCfg.ManifestFFIConcurrency.GetAsInt())
 }
 
+func TestStoragePoolNice(t *testing.T) {
+	params := &ComponentParam{}
+	base := NewBaseTable(SkipRemote(true))
+	t.Cleanup(base.mgr.Close)
+	params.Init(base)
+	cfg := &params.CommonCfg
+	for _, tc := range []struct {
+		key         string
+		item        *ParamItem
+		defaultNice int
+	}{
+		{"highPriorityNice", &cfg.HighPriorityNice, 10},
+		{"middlePriorityNice", &cfg.MiddlePriorityNice, 10},
+		{"lowPriorityNice", &cfg.LowPriorityNice, 19},
+	} {
+		key, item := tc.key, tc.item
+		require.Equal(t, "common.threadCoreCoefficient."+key, item.Key)
+		require.False(t, item.Export)
+		require.Equal(t, tc.defaultNice, item.GetAsInt(), key)
+		for value, want := range map[string]int{"0": 0, "19": 19, "7": 7, "10": 10, "-1": tc.defaultNice, "20": tc.defaultNice, "bad": tc.defaultNice} {
+			require.NoError(t, params.Save(item.Key, value))
+			require.Equal(t, want, item.GetAsInt(), "%s=%s", key, value)
+		}
+	}
+}
+
 func TestStorageRuntimeThreadPoolsRequireRestart(t *testing.T) {
 	params := &ComponentParam{}
 	params.Init(NewBaseTable(SkipRemote(true)))
 	for _, item := range []*ParamItem{
+		&params.CommonCfg.HighPriorityNice,
+		&params.CommonCfg.MiddlePriorityNice,
+		&params.CommonCfg.LowPriorityNice,
 		&params.CommonCfg.ArrowCPUThreadPoolCoefficient,
 		&params.CommonCfg.ArrowCPUThreadPoolMaxCapacity,
 		&params.CommonCfg.ArrowIOThreadPoolCoefficient,
