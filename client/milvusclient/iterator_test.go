@@ -1173,6 +1173,92 @@ func (s *QueryIteratorSuite) TestQueryIteratorWithFilter() {
 	s.ErrorIs(err, io.EOF)
 }
 
+func (s *QueryIteratorSuite) TestQueryIteratorMalformedPKColumnOverGRPC() {
+	ctx := context.Background()
+	cases := []struct {
+		name      string
+		batchSize int
+		fields    []*schemapb.FieldData
+		wantErr   string
+	}{
+		{
+			name:      "missing pk column",
+			batchSize: 2,
+			fields: []*schemapb.FieldData{
+				s.getVarcharFieldData("Name", []string{"a", "b"}),
+			},
+			wantErr: `primary key column "ID" missing or empty`,
+		},
+		{
+			name:      "empty pk column",
+			batchSize: 2,
+			fields: []*schemapb.FieldData{
+				s.getVarcharFieldData("Name", []string{"a", "b"}),
+				s.getInt64FieldData("ID", []int64{}),
+			},
+			wantErr: `primary key column "ID" missing or empty`,
+		},
+		{
+			name:      "shorter pk column",
+			batchSize: 2,
+			fields: []*schemapb.FieldData{
+				s.getVarcharFieldData("Name", []string{"a", "b"}),
+				s.getInt64FieldData("ID", []int64{33}),
+			},
+			wantErr: `primary key column "ID" length 1 does not match query result count 2`,
+		},
+		{
+			name:      "longer pk column (unsplit)",
+			batchSize: 2,
+			fields: []*schemapb.FieldData{
+				s.getVarcharFieldData("Name", []string{"a", "b"}),
+				s.getInt64FieldData("ID", []int64{33, 44, 55}),
+			},
+			wantErr: `primary key column "ID" length 3 does not match query result count 2`,
+		},
+		{
+			name:      "longer pk column (split)",
+			batchSize: 1,
+			fields: []*schemapb.FieldData{
+				s.getVarcharFieldData("Name", []string{"a", "b"}),
+				s.getInt64FieldData("ID", []int64{33, 44, 55}),
+			},
+			wantErr: `primary key column "ID" length 3 does not match query result count 2`,
+		},
+	}
+
+	for _, tc := range cases {
+		s.Run(tc.name, func() {
+			collectionName := fmt.Sprintf("coll_%s", s.randString(6))
+
+			s.mock.EXPECT().DescribeCollection(mock.Anything, mock.Anything).Return(&milvuspb.DescribeCollectionResponse{
+				CollectionID: 1,
+				Schema:       s.schema.ProtoMessage(),
+			}, nil).Once()
+
+			s.mock.EXPECT().Query(mock.Anything, mock.Anything).Return(&milvuspb.QueryResults{
+				Status:     merr.Success(),
+				FieldsData: tc.fields,
+			}, nil).Once()
+
+			iter, err := s.client.QueryIterator(ctx, NewQueryIteratorOption(collectionName).
+				WithOutputFields("Name", "ID").
+				WithBatchSize(tc.batchSize).
+				WithIteratorLimit(2))
+			s.Require().NoError(err)
+
+			_, err = iter.Next(ctx)
+			s.Require().Error(err)
+			s.ErrorContains(err, tc.wantErr)
+
+			qi := iter.(*queryIterator)
+			s.Equal(2, qi.cached.ResultCount)
+			s.Nil(qi.lastPK)
+			s.Equal(int64(2), qi.limit)
+		})
+	}
+}
+
 func TestQueryIterator(t *testing.T) {
 	suite.Run(t, new(QueryIteratorSuite))
 }
@@ -1299,6 +1385,15 @@ func TestQueryIteratorCacheNextBatchPreservesCacheOnPKError(t *testing.T) {
 		assert.Equal(t, 0, it.cached.ResultCount)
 	})
 
+	t.Run("empty result set clears cache and returns EOF", func(t *testing.T) {
+		it := newIter(2, column.NewColumnInt64("ID", []int64{1, 2}), 2)
+
+		_, err := it.cacheNextBatch(ResultSet{})
+		require.ErrorIs(t, err, io.EOF)
+		assert.Equal(t, 0, it.cached.ResultCount)
+		assert.Equal(t, int64(0), it.lastPK)
+	})
+
 	t.Run("nonempty page missing pk column errors without advancing cache or cursor", func(t *testing.T) {
 		nameCol := column.NewColumnVarChar("Name", []string{"a", "b"})
 		it := newIter(2, nameCol, 2)
@@ -1308,5 +1403,64 @@ func TestQueryIteratorCacheNextBatchPreservesCacheOnPKError(t *testing.T) {
 		assert.ErrorContains(t, err, `primary key column "ID" missing or empty`)
 		assert.Equal(t, 2, it.cached.ResultCount)
 		assert.Equal(t, int64(0), it.lastPK)
+	})
+
+	t.Run("pk column shorter or longer than result count errors without advancing cursor or limit", func(t *testing.T) {
+		cases := []struct {
+			name      string
+			batchSize int
+			pks       []int64
+			wantErr   string
+		}{
+			{
+				name:      "empty pk column",
+				batchSize: 2,
+				pks:       []int64{},
+				wantErr:   `primary key column "ID" missing or empty`,
+			},
+			{
+				name:      "shorter pk column than result count",
+				batchSize: 2,
+				pks:       []int64{33},
+				wantErr:   `primary key column "ID" length 1 does not match query result count 2`,
+			},
+			{
+				name:      "longer pk column than result count (unsplit)",
+				batchSize: 2,
+				pks:       []int64{33, 44, 55},
+				wantErr:   `primary key column "ID" length 3 does not match query result count 2`,
+			},
+			{
+				name:      "longer pk column than result count (split)",
+				batchSize: 1,
+				pks:       []int64{33, 44, 55},
+				wantErr:   `primary key column "ID" length 3 does not match query result count 2`,
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				it := &queryIterator{
+					pkField:   entity.NewField().WithName("ID").WithDataType(entity.FieldTypeInt64).WithIsPrimaryKey(true),
+					batchSize: tc.batchSize,
+					limit:     2,
+					lastPK:    int64(0),
+					cached: ResultSet{
+						ResultCount: 2,
+						Fields: []column.Column{
+							column.NewColumnVarChar("Name", []string{"a", "b"}),
+							column.NewColumnInt64("ID", tc.pks),
+						},
+					},
+				}
+
+				_, err := it.Next(context.Background())
+				require.Error(t, err)
+				assert.ErrorContains(t, err, tc.wantErr)
+				assert.Equal(t, 2, it.cached.ResultCount)
+				assert.Equal(t, int64(0), it.lastPK)
+				assert.Equal(t, int64(2), it.limit)
+			})
+		}
 	})
 }
