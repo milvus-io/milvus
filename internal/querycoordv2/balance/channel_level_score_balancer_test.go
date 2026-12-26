@@ -423,7 +423,7 @@ func (suite *ChannelLevelScoreBalancerTestSuite) TestBalanceOneRound() {
 				nodeInfo.UpdateStats(session.WithChannelCnt(len(c.distributionChannels[c.nodes[i]])))
 				nodeInfo.SetState(c.states[i])
 				suite.balancer.nodeManager.Add(nodeInfo)
-				suite.meta.HandleNodeUp(ctx, c.nodes[i])
+				suite.Require().NoError(suite.meta.ReconcileNodes(ctx))
 			}
 
 			// 4. balance and verify result
@@ -541,7 +541,7 @@ func (suite *ChannelLevelScoreBalancerTestSuite) TestBalanceMultiRound() {
 		})
 		nodeInfo.SetState(balanceCase.states[i])
 		suite.balancer.nodeManager.Add(nodeInfo)
-		suite.meta.HandleNodeUp(ctx, balanceCase.nodes[i])
+		suite.Require().NoError(suite.meta.ReconcileNodes(ctx))
 	}
 
 	// 4. first round balance
@@ -663,7 +663,7 @@ func (suite *ChannelLevelScoreBalancerTestSuite) TestMultiReplicaBalance() {
 					nodeInfo.UpdateStats(session.WithChannelCnt(len(c.channelDist[nodes[i]])))
 					nodeInfo.SetState(c.states[i])
 					suite.balancer.nodeManager.Add(nodeInfo)
-					suite.meta.HandleNodeUp(ctx, nodes[i])
+					suite.Require().NoError(suite.meta.ReconcileNodes(ctx))
 				}
 			}
 
@@ -751,7 +751,7 @@ func (suite *ChannelLevelScoreBalancerTestSuite) TestExclusiveChannelBalance_Cha
 		// nodeInfo.UpdateStats(session.WithChannelCnt(len(c.distributionChannels[c.nodes[i]])))
 		nodeInfo.SetState(session.NodeStateNormal)
 		suite.balancer.nodeManager.Add(nodeInfo)
-		suite.meta.HandleNodeUp(ctx, nodeInfo.ID())
+		suite.Require().NoError(suite.meta.ReconcileNodes(ctx))
 	}
 	utils.RecoverAllCollection(suite.meta)
 
@@ -827,7 +827,7 @@ func (suite *ChannelLevelScoreBalancerTestSuite) TestExclusiveChannelBalance_Seg
 		// nodeInfo.UpdateStats(session.WithChannelCnt(len(c.distributionChannels[c.nodes[i]])))
 		nodeInfo.SetState(session.NodeStateNormal)
 		suite.balancer.nodeManager.Add(nodeInfo)
-		suite.meta.HandleNodeUp(ctx, nodeInfo.ID())
+		suite.Require().NoError(suite.meta.ReconcileNodes(ctx))
 	}
 	utils.RecoverAllCollection(suite.meta)
 
@@ -927,7 +927,7 @@ func (suite *ChannelLevelScoreBalancerTestSuite) TestExclusiveChannelBalance_Seg
 		// nodeInfo.UpdateStats(session.WithChannelCnt(len(c.distributionChannels[c.nodes[i]])))
 		nodeInfo.SetState(session.NodeStateNormal)
 		suite.balancer.nodeManager.Add(nodeInfo)
-		suite.meta.HandleNodeUp(ctx, nodeInfo.ID())
+		suite.Require().NoError(suite.meta.ReconcileNodes(ctx))
 	}
 	utils.RecoverAllCollection(suite.meta)
 

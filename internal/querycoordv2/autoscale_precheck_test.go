@@ -593,7 +593,7 @@ func newAutoscalePrecheckTestServer(t *testing.T, cluster session.Cluster) *Serv
 		Return(nil).
 		Once()
 	metaManager := meta.NewMeta(nil, catalog, nodeManager)
-	metaManager.HandleNodeUp(context.Background(), 1)
+	require.NoError(t, metaManager.ReconcileNodes(context.Background()))
 	return &Server{
 		meta:    metaManager,
 		nodeMgr: nodeManager,
@@ -830,10 +830,10 @@ func TestCurrentQueryNodeResourceStatusByRGUsesActiveResourceGroupNodes(t *testi
 	catalog.EXPECT().
 		SaveResourceGroup(mock.Anything, mock.Anything).
 		Return(nil).
-		Twice()
+		Once()
 	metaManager := meta.NewMeta(nil, catalog, nodeManager)
-	metaManager.HandleNodeUp(context.Background(), 1)
-	metaManager.HandleNodeUp(context.Background(), 2)
+	require.NoError(t, metaManager.SetNodeSuspended(t.Context(), 3, true))
+	require.NoError(t, metaManager.ReconcileNodes(t.Context()))
 	nodeManager.Stopping(2)
 
 	metricsPayload := newAutoscalePrecheckMetrics(t, 1024, 512, 1)
