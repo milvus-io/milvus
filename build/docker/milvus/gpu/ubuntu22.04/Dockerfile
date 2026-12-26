@@ -1,22 +1,22 @@
-FROM ghcr.io/astral-sh/uv:0.12.24 AS uv
+FROM ghcr.io/astral-sh/uv:0.13.17 AS uv
 
 FROM nvidia/cuda:13.2.0-runtime-ubuntu22.04
 
 ARG TARGETARCH
 ARG MILVUS_RUNTIME_USER=milvus:milvus
 
-COPY --from=uv /uv /usr/local/bin/uv
 ENV UV_PYTHON_INSTALL_DIR=/opt/uv/python
 ENV UV_PYTHON_BIN_DIR=/usr/local/bin
 ENV PYTHON=python3.12
 
 # Install ca-certificates first, then switch to HTTPS and install other packages
-# Limit OS updates to the named packages; a full upgrade also replaces CUDA libraries.
+# Include installed packages with Ubuntu security updates. A full upgrade also replaces CUDA libraries.
 RUN apt-get update && \
     apt-get install -y --no-install-recommends ca-certificates && \
     sed -i 's/http:/https:/g' /etc/apt/sources.list && \
     apt-get update && \
     apt-get install -y --no-install-recommends --only-upgrade \
+        '?and(?upgradable,?archive(^jammy-security$))' \
         apt openssl libssl3 curl libcurl4 tar zlib1g libc6 libc-bin && \
     apt-get install -y --no-install-recommends curl libaio-dev libgomp1 && \
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends tzdata && \
@@ -25,7 +25,8 @@ RUN apt-get update && \
     apt-get remove --purge -y && \
     rm -rf /var/lib/apt/lists/*
 
-RUN uv --no-cache python install 3.12.13 && \
+RUN --mount=from=uv,source=/uv,target=/usr/local/bin/uv \
+    uv --no-cache python install 3.12.13 && \
     ln -s /usr/local/bin/python3.12 /usr/local/bin/python3 && \
     rm -rf /opt/uv/python/*/lib/python3.12/site-packages/pip* && \
     uv --no-cache pip install --python python3.12 --system --break-system-packages \
@@ -41,7 +42,8 @@ COPY --chown=milvus:milvus --chmod=774 ./bin/milvus /milvus/bin/milvus
 COPY --chown=milvus:milvus --chmod=774 ./configs/ /milvus/configs/
 COPY --chown=milvus:milvus --chmod=774 ./lib/ /milvus/lib/
 
-RUN uv --no-cache pip install --python python3.12 --system --break-system-packages \
+RUN --mount=from=uv,source=/uv,target=/usr/local/bin/uv \
+    uv --no-cache pip install --python python3.12 --system --break-system-packages \
         /milvus/lib/pyudf/milvus_pyudf_runtime-*.whl && \
     rm -rf /milvus/lib/pyudf
 
