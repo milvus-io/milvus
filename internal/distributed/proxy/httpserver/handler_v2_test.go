@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -2631,6 +2632,68 @@ func TestDescribeIndexWithWarmup(t *testing.T) {
 	assert.Equal(t, 1, len(data))
 	indexInfo := data[0].(map[string]any)
 	assert.Equal(t, "sync", indexInfo["warmup"])
+}
+
+func TestLoadCollectionPriority(t *testing.T) {
+	paramtable.Init()
+	key := paramtable.Get().QuotaConfig.QuotaAndLimitsEnabled.Key
+	require.NoError(t, paramtable.Get().Save(key, "false"))
+	t.Cleanup(func() { require.NoError(t, paramtable.Get().Reset(key)) })
+
+	mp := mocks.NewMockProxy(t)
+	server := initHTTPServerV2(mp, false)
+	path := versionalV2(CollectionCategory, LoadAction)
+	for _, tc := range []struct {
+		name   string
+		body   string
+		params map[string]string
+	}{
+		{"default", `{"dbName":"db","collectionName":"items"}`, nil},
+		{"low", `{"dbName":"db","collectionName":"items","priority":"low"}`, map[string]string{common.LoadPriorityKey: "low"}},
+		{"high", `{"dbName":"db","collectionName":"items","priority":"high"}`, map[string]string{common.LoadPriorityKey: "high"}},
+	} {
+		mp.EXPECT().LoadCollection(mock.Anything, mock.MatchedBy(func(req *milvuspb.LoadCollectionRequest) bool {
+			return req.GetDbName() == "db" && req.GetCollectionName() == "items" && maps.Equal(req.GetLoadParams(), tc.params)
+		})).Return(commonSuccessStatus, nil).Once()
+		sendReqAndVerify(t, server, tc.name, http.MethodPost, requestBodyTestCase{
+			path: path, requestBody: []byte(tc.body),
+		})
+	}
+	sendReqAndVerify(t, server, "invalid type", http.MethodPost, requestBodyTestCase{
+		path: path, requestBody: []byte(`{"collectionName":"items","priority":1}`),
+		errCode: merr.Code(merr.ErrIncorrectParameterFormat),
+	})
+}
+
+func TestLoadPartitionsPriority(t *testing.T) {
+	paramtable.Init()
+	key := paramtable.Get().QuotaConfig.QuotaAndLimitsEnabled.Key
+	require.NoError(t, paramtable.Get().Save(key, "false"))
+	t.Cleanup(func() { require.NoError(t, paramtable.Get().Reset(key)) })
+
+	mp := mocks.NewMockProxy(t)
+	server := initHTTPServerV2(mp, false)
+	path := versionalV2(PartitionCategory, LoadAction)
+	for _, tc := range []struct {
+		name   string
+		body   string
+		params map[string]string
+	}{
+		{"default", `{"dbName":"db","collectionName":"items","partitionNames":["p"]}`, nil},
+		{"low", `{"dbName":"db","collectionName":"items","partitionNames":["p"],"priority":"low"}`, map[string]string{common.LoadPriorityKey: "low"}},
+		{"high", `{"dbName":"db","collectionName":"items","partitionNames":["p"],"priority":"high"}`, map[string]string{common.LoadPriorityKey: "high"}},
+	} {
+		mp.EXPECT().LoadPartitions(mock.Anything, mock.MatchedBy(func(req *milvuspb.LoadPartitionsRequest) bool {
+			return req.GetDbName() == "db" && req.GetCollectionName() == "items" && maps.Equal(req.GetLoadParams(), tc.params)
+		})).Return(commonSuccessStatus, nil).Once()
+		sendReqAndVerify(t, server, tc.name, http.MethodPost, requestBodyTestCase{
+			path: path, requestBody: []byte(tc.body),
+		})
+	}
+	sendReqAndVerify(t, server, "invalid type", http.MethodPost, requestBodyTestCase{
+		path: path, requestBody: []byte(`{"collectionName":"items","partitionNames":["p"],"priority":1}`),
+		errCode: merr.Code(merr.ErrIncorrectParameterFormat),
+	})
 }
 
 func TestCollectionFieldProperties(t *testing.T) {

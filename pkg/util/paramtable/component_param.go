@@ -2713,6 +2713,8 @@ type AccessLogConfig struct {
 }
 
 type proxyConfig struct {
+	DefaultLoadPriority ParamItem `refreshable:"true"`
+
 	EnableReduceStream     ParamItem `refreshable:"true"`
 	ReduceStreamChunkBytes ParamItem `refreshable:"true"`
 
@@ -2813,6 +2815,26 @@ func positiveProxyLimitFormatter(defaultValue string) func(string) string {
 }
 
 func (p *proxyConfig) init(base *BaseTable) {
+	p.DefaultLoadPriority = ParamItem{
+		Key:          "proxy.defaultLoadPriority",
+		Version:      "3.0.9",
+		DefaultValue: "HIGH",
+		Doc:          "Default priority for LoadCollection and LoadPartitions when priority is omitted or blank. Set HIGH (default) or LOW on all proxies. Changes apply to subsequent requests.",
+		Formatter: func(v string) string {
+			switch strings.ToUpper(strings.TrimSpace(v)) {
+			case "LOW":
+				return "LOW"
+			case "HIGH":
+				return "HIGH"
+			default:
+				mlog.RatedWarn(context.TODO(), 1, "Invalid proxy.defaultLoadPriority, expected HIGH or LOW, using HIGH")
+				return p.DefaultLoadPriority.DefaultValue
+			}
+		},
+		Export: false,
+	}
+	p.DefaultLoadPriority.Init(base.mgr)
+
 	p.EnableReduceStream = ParamItem{
 		Key:          "proxy.reduceStream.enabled",
 		Version:      "3.0.8",
