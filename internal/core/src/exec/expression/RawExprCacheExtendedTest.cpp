@@ -40,6 +40,7 @@
 #include "exec/expression/JsonContainsExpr.h"
 #include "exec/expression/RawExprCacheAdapter.h"
 #include "exec/expression/TimestamptzArithCompareExpr.h"
+#include "query/ExecPlanNodeVisitor.h"
 #include "segcore/SegmentGrowing.h"
 #include "test_utils/DataGen.h"
 #include "test_utils/storage_test_utils.h"
@@ -288,9 +289,8 @@ class RawExprCacheExtendedTest : public ::testing::TestWithParam<Backend> {
                  0x7f);
         contains(
             "array_all", array, Op::ContainsAll, true, {one, two}, 0x41, 0x7f);
-        // Json::exist treats null and recursively empty containers as absent.
         cases.push_back(
-            {"exists", std::make_shared<expr::ExistsExpr>(json), 0x63, 0xff});
+            {"exists", std::make_shared<expr::ExistsExpr>(json), 0x6f, 0xff});
         cases.push_back({"exists_element",
                          std::make_shared<expr::ExistsExpr>(expr::ColumnInfo(
                              json_, DataType::JSON, {"items", "0"}, true)),
@@ -427,7 +427,7 @@ class RawExprCacheExtendedTest : public ::testing::TestWithParam<Backend> {
         while (data.size() < rows) {
             VectorPtr result;
             input->Eval(context, result);
-            auto column = std::dynamic_pointer_cast<ColumnVector>(result);
+            auto column = query::GetColumnVectorForTest(result);
             EXPECT_NE(column, nullptr);
             if (!column || column->size() == 0) {
                 break;
@@ -531,7 +531,7 @@ TEST_P(RawExprCacheExtendedTest, MissHitAndOffsetsPreserveRawResults) {
         context.set_offset_input(&offsets);
         VectorPtr result;
         gathered->Eval(context, result);
-        auto column = std::dynamic_pointer_cast<ColumnVector>(result);
+        auto column = query::GetColumnVectorForTest(result);
         ASSERT_NE(column, nullptr);
         ASSERT_EQ(column->size(), offsets.size());
         TargetBitmapView data(column->GetRawData(), column->size());

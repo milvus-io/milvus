@@ -854,8 +854,10 @@ MarisaIndexLoader::FinishPackedStorage(IndexLoadPlan& plan,
         AddObservedBytes(result->file_backed_bytes, csr_bytes);
     }
     result->Validate();
-    result->json_exists = FinishPackedJsonExists(std::move(state->projection),
-                                                 result->str_ids_size);
+    auto json = FinishPackedJsonPathPredicates(std::move(state->projection),
+                                               result->str_ids_size);
+    result->json_exists = std::move(json.exists);
+    result->json_null_values = std::move(json.json_null);
     co_return result;
 }
 

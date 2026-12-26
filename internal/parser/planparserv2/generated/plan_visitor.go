@@ -70,6 +70,9 @@ type PlanVisitor interface {
 	// Visit a parse tree produced by PlanParser#BitXor.
 	VisitBitXor(ctx *BitXorContext) interface{}
 
+	// Visit a parse tree produced by PlanParser#IsJsonNull.
+	VisitIsJsonNull(ctx *IsJsonNullContext) interface{}
+
 	// Visit a parse tree produced by PlanParser#ElementFilter.
 	VisitElementFilter(ctx *ElementFilterContext) interface{}
 

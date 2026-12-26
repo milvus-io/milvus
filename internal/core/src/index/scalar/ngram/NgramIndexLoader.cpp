@@ -645,8 +645,10 @@ NgramIndexLoader::FinishPackedStorage(IndexLoadPlan& plan,
     loaded.engine_bytes = materialized_bytes;
     loaded.avg_row_size = *state->avg_row_size;
     auto storage = MakeStorage(loaded, opts);
-    storage->json_exists =
-        FinishPackedJsonExists(std::move(state->projection), storage->count_);
+    auto json = FinishPackedJsonPathPredicates(std::move(state->projection),
+                                               storage->count_);
+    storage->json_exists = std::move(json.exists);
+    storage->json_null_values = std::move(json.json_null);
     co_return storage;
 }
 

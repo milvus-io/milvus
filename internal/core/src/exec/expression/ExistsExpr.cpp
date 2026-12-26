@@ -16,7 +16,7 @@
 
 #include "ExistsExpr.h"
 
-#include <set>
+#include <algorithm>
 
 #include "bitset/bitset.h"
 #include "common/Consts.h"
@@ -24,7 +24,6 @@
 #include "exec/expression/ExprCacheHelper.h"
 #include "common/EasyAssert.h"
 #include "common/Json.h"
-#include "common/JsonCastType.h"
 #include "common/Tracer.h"
 #include "common/ScopedTimer.h"
 #include "common/Types.h"
@@ -32,13 +31,12 @@
 #include "common/bson_view.h"
 #include "common/type_c.h"
 #include "exec/expression/EvalCtx.h"
-#include "folly/FBVector.h"
 #include "monitor/Monitor.h"
-#include "segcore/json_stats/JsonKeyStats.h"
-#include "segcore/json_stats/utils.h"
 #include "opentelemetry/trace/span.h"
 #include "segcore/SegmentInterface.h"
 #include "segcore/SegmentSealed.h"
+#include "segcore/json_stats/JsonKeyStats.h"
+#include "segcore/json_stats/utils.h"
 
 namespace milvus {
 namespace exec {
@@ -62,8 +60,8 @@ EvaluateShreddedArrayExists(const std::string_view* values,
             result[i] = false;
             continue;
         }
-        // A valid BSON array can still be recursively empty ([], [null],
-        // [[]], ...). Match Json::exist and the shared BSON evaluator.
+        // A nonempty BSON array establishes presence. The raw check resolves
+        // arrays the legacy evaluator considers empty.
         BsonView bson(reinterpret_cast<const uint8_t*>(values[i].data()),
                       values[i].size());
         auto array = bson.ParseAsArrayAtOffset(0);
@@ -96,8 +94,9 @@ PhyExistsFilterExpr::DetermineExecPath() {
     auto req = GetIndexRequirement();
     const auto pointer = milvus::Json::pointer(expr_->column_.nested_path_);
     SelectAndCreateIndexReader(*req, [&]() {
+        // A legacy projection bitmap excludes JSON null and empty containers.
         return json_reader_ != nullptr &&
-               !json_reader_->CastTypesOf(pointer).empty();
+               json_reader_->SupportsPathPredicates(pointer);
     });
 }
 
@@ -116,9 +115,19 @@ PhyExistsFilterExpr::Eval(EvalCtx& context, VectorPtr& result) {
     }
     switch (data_type) {
         case DataType::JSON: {
-            span.SetAttribute("json_filter_expr_type", "exists");
-            if (exec_path_ == ExprExecPath::ScalarIndex && !has_offset_input_) {
-                result = EvalJsonExistsForIndex();
+            span.SetAttribute("json_filter_expr_type",
+                              is_json_null_ ? "is_json_null" : "exists");
+            // Prefer a sparse Take when the original column is available.
+            // A path index cannot reverse-lookup an entire JSON document.
+            if (exec_path_ == ExprExecPath::ScalarIndex &&
+                (!input || !has_data_rows_at_init_)) {
+                result = EvalJsonExistsForIndex(input);
+            } else if (exec_path_ == ExprExecPath::JsonStats &&
+                       !has_offset_input_) {
+                milvus::ScopedTimer timer(
+                    "exists_json_by_stats",
+                    [this](double us) { json_filter_stats_latency_us_ += us; });
+                result = EvalJsonExistsForDataSegmentByStats();
             } else {
                 result = EvalJsonExistsForDataSegment(context);
             }
@@ -130,15 +139,13 @@ PhyExistsFilterExpr::Eval(EvalCtx& context, VectorPtr& result) {
 }
 
 VectorPtr
-PhyExistsFilterExpr::EvalJsonExistsForIndex() {
-    auto real_batch_size = GetNextBatchSize();
-    if (real_batch_size == 0) {
+PhyExistsFilterExpr::EvalJsonExistsForIndex(const OffsetVector* offsets) {
+    const auto batch_size = GetNextRealBatchSize(offsets, false);
+    if (!batch_size) {
         return nullptr;
     }
 
     if (cached_index_chunk_id_ != 0) {
-        cached_index_chunk_id_ = 0;
-
         // Use ExprResCache for the full-segment bitset.
         const ExprCacheFlightOptions flight_options{
             op_ctx_ ? &op_ctx_->cancellation_token : nullptr};
@@ -152,7 +159,9 @@ PhyExistsFilterExpr::EvalJsonExistsForIndex() {
                     milvus::Json::pointer(expr_->column_.nested_path_);
                 AssertInfo(json_reader_ != nullptr,
                            "Cannot find json index with path: " + pointer);
-                TargetBitmap res = json_reader_->Exists(pointer);
+                TargetBitmap res = is_json_null_
+                                       ? json_reader_->IsJsonNull(pointer)
+                                       : json_reader_->Exists(pointer);
                 TargetBitmap valid(res.size(), true);
                 return {std::move(res), std::move(valid)};
             },
@@ -161,11 +170,19 @@ PhyExistsFilterExpr::EvalJsonExistsForIndex() {
             !expr_->column_.element_level_ && !selected_element_level_result_
                 ? &flight_options
                 : nullptr);
-        cached_index_chunk_res_ = cached.result;
+        cached_index_chunk_res_ = std::move(cached.result);
+        cached_index_chunk_valid_res_ = std::move(cached.valid);
+        cached_index_chunk_id_ = 0;
     }
-    auto res = MoveOrSliceBitmap(
-        *cached_index_chunk_res_, current_index_chunk_pos_, real_batch_size);
-    current_index_chunk_pos_ += real_batch_size;
+    if (offsets) {
+        return GatherCachedResultByOffsets(
+            *cached_index_chunk_res_, *cached_index_chunk_valid_res_, *offsets);
+    }
+    auto res = MoveOrSliceBitmap(*cached_index_chunk_res_,
+                                 *cached_index_chunk_valid_res_,
+                                 current_index_chunk_pos_,
+                                 *batch_size);
+    current_index_chunk_pos_ += *batch_size;
     return res;
 }
 
@@ -173,14 +190,6 @@ VectorPtr
 PhyExistsFilterExpr::EvalJsonExistsForDataSegment(EvalCtx& context) {
     auto* input = context.get_offset_input();
     const auto& bitmap_input = context.get_bitmap_input();
-    FieldId field_id = expr_->column_.field_id_;
-    if (exec_path_ == ExprExecPath::JsonStats && !has_offset_input_) {
-        milvus::ScopedTimer timer("exists_json_by_stats", [this](double us) {
-            json_filter_stats_latency_us_ += us;
-        });
-        return EvalJsonExistsForDataSegmentByStats();
-    }
-
     milvus::ScopedTimer timer("exists_json_bruteforce", [this](double us) {
         json_filter_bruteforce_latency_us_ += us;
     });
@@ -199,8 +208,8 @@ PhyExistsFilterExpr::EvalJsonExistsForDataSegment(EvalCtx& context) {
     auto pointer = milvus::Json::pointer(expr_->column_.nested_path_);
     int processed_cursor = 0;
     auto execute_sub_batch =
-        [&bitmap_input, &
-         processed_cursor ]<FilterType filter_type = FilterType::sequential>(
+        [ this, &bitmap_input, &
+          processed_cursor ]<FilterType filter_type = FilterType::sequential>(
             const milvus::Json* data,
             ValidityView valid_data,
             const int32_t* offsets,
@@ -223,7 +232,8 @@ PhyExistsFilterExpr::EvalJsonExistsForDataSegment(EvalCtx& context) {
                 res[i] = false;
                 return;
             }
-            res[i] = data[offset].exist(pointer);
+            res[i] = is_json_null_ ? data[offset].is_null(pointer)
+                                   : data[offset].exist(pointer);
         });
         processed_cursor += size;
     };
@@ -246,62 +256,6 @@ PhyExistsFilterExpr::EvalJsonExistsForDataSegment(EvalCtx& context) {
                processed_size,
                real_batch_size);
     return res_vec;
-}
-
-// Legacy string NULLs may hide empty strings. Stats hits remain conclusive,
-// including hits from other descendants and shared BSON. Only unresolved rows
-// need raw JSON, and EXISTS stays two-valued even for a null JSON field.
-void
-PhyExistsFilterExpr::RecheckLegacyJsonStatsExists(TargetBitmapView result) {
-    if (result.all()) {
-        return;
-    }
-    // Keep a bounded default batch even when batch_size_ is the full segment.
-    constexpr size_t kRecheckBatchSize = DEFAULT_EXEC_EVAL_EXPR_BATCH_SIZE;
-    OffsetVector offsets;
-    offsets.reserve(kRecheckBatchSize);
-    const auto pointer = milvus::Json::pointer(nested_path_);
-    auto evaluate = [&]<FilterType filter_type = FilterType::sequential>(
-        const milvus::Json* data,
-        ValidityView valid,
-        const int32_t* local_offsets,
-        int size,
-        TargetBitmapView res,
-        TargetBitmapView /*valid_res*/) {
-        for (int i = 0; i < size; ++i) {
-            const auto offset = local_offsets ? local_offsets[i] : i;
-            res[i] = data != nullptr && (!valid || valid[offset]) &&
-                     data[offset].exist(pointer);
-        }
-    };
-    auto recheck = [&] {
-        if (op_ctx_ != nullptr &&
-            op_ctx_->cancellation_token.isCancellationRequested()) {
-            throw folly::FutureCancellation();
-        }
-        TargetBitmap res(offsets.size(), false);
-        TargetBitmap valid(offsets.size(), true);
-        ProcessDataByOffsets<milvus::Json>(evaluate,
-                                           nullptr,
-                                           &offsets,
-                                           TargetBitmapView(res),
-                                           TargetBitmapView(valid));
-        for (size_t i = 0; i < offsets.size(); ++i) {
-            result[offsets[i]] = res[i];
-        }
-        offsets.clear();
-    };
-    for (int64_t row = 0; row < active_count_; ++row) {
-        if (!result[row]) {
-            offsets.push_back(static_cast<int32_t>(row));
-            if (offsets.size() == kRecheckBatchSize) {
-                recheck();
-            }
-        }
-    }
-    if (!offsets.empty()) {
-        recheck();
-    }
 }
 
 VectorPtr
@@ -402,10 +356,8 @@ PhyExistsFilterExpr::EvalJsonExistsForDataSegmentByStats() {
                         });
                 }
 
-                if (filter_negated_ &&
-                    !index->CanUseForPath(pointer,
-                                          /*include_descendants=*/true)) {
-                    RecheckLegacyJsonStatsExists(res_view);
+                if (!res_view.all()) {
+                    CompleteJsonStatsExistence(pointer, res);
                 }
                 TargetBitmap valid(active_count_, true);
                 return {std::move(res), std::move(valid)};
@@ -420,6 +372,45 @@ PhyExistsFilterExpr::EvalJsonExistsForDataSegmentByStats() {
         *cached_index_chunk_res_, current_data_global_pos_, real_batch_size);
     MoveCursor();
     return res;
+}
+
+void
+PhyExistsFilterExpr::CompleteJsonStatsExistence(const std::string& pointer,
+                                                TargetBitmap& exists) {
+    // Shared BSON postings skip explicit nulls and legacy shredded string
+    // columns drop empty strings. Resolve remaining rows against the source
+    // column before caching the full result.
+    auto column = CaptureDataScanResources().first;
+    AssertInfo(column != nullptr,
+               "JSON path existence requires the data column");
+    std::vector<int64_t> offsets;
+    const auto limit =
+        std::min(static_cast<size_t>(raw_batch_size_), exists.size());
+    offsets.reserve(limit);
+    for (auto row = exists.find_first(false); row.has_value();) {
+        if (op_ctx_ != nullptr &&
+            op_ctx_->cancellation_token.isCancellationRequested()) {
+            throw folly::FutureCancellation();
+        }
+        offsets.clear();
+        while (row && offsets.size() < limit) {
+            offsets.push_back(*row);
+            row = exists.find_next(*row, false);
+        }
+        auto take = column->Take(
+            op_ctx_,
+            ColumnInterface::TakeOptions{ColumnInterface::OffsetView::From(
+                                             offsets.data(), offsets.size()),
+                                         DataTargetType<Json>(),
+                                         nullptr});
+        AssertInfo(take && take->Size() == offsets.size(),
+                   "JSON existence requires one value per unresolved row");
+        const auto values = take->Access<Json>();
+        for (size_t i = 0; i < offsets.size(); ++i) {
+            const auto value = values[i];
+            exists[offsets[i]] = value.is_valid && value.value->exist(pointer);
+        }
+    }
 }
 
 }  //namespace exec

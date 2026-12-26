@@ -980,9 +980,26 @@ PackedScalarIndexLoadResource(
             directory.HasEntry(INDEX_NON_EXIST_OFFSET_FILE_NAME)
                 ? directory.At(INDEX_NON_EXIST_OFFSET_FILE_NAME).plaintext_size
                 : uint64_t{0};
-        request.final_memory_cost = SaturatingAdd(
-            request.final_memory_cost,
-            SaturatingAdd(non_exist_bytes, ValidityBitmapBytes(num_rows)));
+        auto path_bytes = ValidityBitmapBytes(num_rows);
+        // Even a false flag creates an all-zero explicit-null bitmap.
+        if (metadata.contains(JSON_INDEX_HAS_NULL_VALUES)) {
+            path_bytes = SaturatingMultiply(path_bytes, uint64_t{2});
+            // Sort, bitmap and Marisa know the row count up front and hold
+            // all offset vectors together. Tantivy stages them one at a time.
+            if (!file_stream) {
+                for (const auto* name :
+                     {INDEX_JSON_NULL_VALUE_OFFSET_FILE_NAME,
+                      INDEX_JSON_EMPTY_CONTAINER_OFFSET_FILE_NAME}) {
+                    if (directory.HasEntry(name)) {
+                        staging_bytes = SaturatingAdd(
+                            staging_bytes, directory.At(name).plaintext_size);
+                    }
+                }
+            }
+        }
+        request.final_memory_cost =
+            SaturatingAdd(request.final_memory_cost,
+                          SaturatingAdd(non_exist_bytes, path_bytes));
     }
     request.max_memory_cost = std::max(
         request.max_memory_cost,

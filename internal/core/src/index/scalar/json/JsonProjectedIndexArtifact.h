@@ -19,6 +19,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -27,6 +28,12 @@
 #include "storage/artifact/Artifact.h"
 
 namespace milvus::index {
+
+// These paths exist even though legacy indexes report them as absent.
+struct JsonPresentEmptyOffsets {
+    std::vector<size_t> null_values;
+    std::vector<size_t> empty_containers;
+};
 
 // Immutable envelope around an ordinary scalar artifact built from one JSON
 // path. For ARRAY casts `inner` must have been produced by the ArrayView builder
@@ -38,7 +45,9 @@ class JsonProjectedIndexArtifact final : public storage::Artifact {
                                JsonCastType cast_type,
                                int64_t row_count,
                                std::vector<size_t> non_exist_offsets,
-                               bool emit_legacy_non_exist_sidecar);
+                               bool emit_legacy_non_exist_sidecar,
+                               std::optional<JsonPresentEmptyOffsets>
+                                   present_empty_offsets = std::nullopt);
 
     ~JsonProjectedIndexArtifact() override;
 
@@ -57,6 +66,7 @@ class JsonProjectedIndexArtifact final : public storage::Artifact {
     JsonProjectedIndexSpec spec_;
     std::vector<size_t> non_exist_offsets_;
     bool emit_legacy_non_exist_sidecar_{true};
+    std::optional<JsonPresentEmptyOffsets> present_empty_offsets_;
 };
 
 }  // namespace milvus::index

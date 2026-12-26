@@ -286,8 +286,11 @@ NgramIndexStorage::MemoryUsage() const {
         ThrowInfo(DataFormatBroken, "NGRAM reader memory size overflows");
     }
     auto total = kKnownMetadataBytes + validity_bytes;
-    if (json_exists) {
-        const auto bytes = sizeof(TargetBitmap) + json_exists->size_in_bytes();
+    for (const auto* bitmap : {json_exists.get(), json_null_values.get()}) {
+        if (!bitmap) {
+            continue;
+        }
+        const auto bytes = sizeof(TargetBitmap) + bitmap->size_in_bytes();
         if (bytes > std::numeric_limits<size_t>::max() - total) {
             ThrowInfo(DataFormatBroken, "NGRAM reader memory size overflows");
         }

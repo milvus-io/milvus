@@ -510,6 +510,7 @@ func (s *Suite) TestExpressionCounters() {
 		{"comparison_operators=relational", fmt.Sprintf(`%s < 100`, pkField), map[string]int64{"comparison_operators=relational": 1}},
 		{"in_operator", fmt.Sprintf(`%s in [1, 2, 3]`, pkField), map[string]int64{"in_operator": 1}},
 		{"is_not_null", fmt.Sprintf(`%s is not null`, textField), map[string]int64{"is_not_null": 1}},
+		{"is_json_null", fmt.Sprintf(`%s["k"] IS JSON_NULL`, jsonField), map[string]int64{"is_json_null": 1, "json_path": 1}},
 		// A LIKE pattern with a wildcard in the middle is still like, not
 		// regex_match; the regex operator is driven in TestMoreSearchCounters.
 		{"an infix like is not regex_match", fmt.Sprintf(`%s like "mil%%us%%"`, textField), map[string]int64{"like": 1}},

@@ -1349,8 +1349,10 @@ BitmapIndexLoader::FinishPackedStorage(IndexLoadPlan& plan,
                                                  std::move(*state->validity),
                                                  state->rebuild_validity);
     }
-    storage->json_exists = FinishPackedJsonExists(
-        std::move(state->projection), storage->options.total_num_rows);
+    auto json = FinishPackedJsonPathPredicates(std::move(state->projection),
+                                               storage->options.total_num_rows);
+    storage->json_exists = std::move(json.exists);
+    storage->json_null_values = std::move(json.json_null);
     co_return storage;
 }
 

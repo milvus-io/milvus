@@ -433,9 +433,9 @@ class JsonKeyStats {
 
  public:
     // Legacy typed string columns cannot distinguish empty strings from null.
-    // This reports whether a path is lossless. Filters accept legacy false
-    // negatives, but EXISTS beneath an odd number of NOTs must recheck raw
-    // JSON to avoid false positives. Shared BSON strings are lossless.
+    // This reports whether a path is lossless. Scalar filters accept legacy
+    // false negatives, while EXISTS resolves remaining rows against raw JSON in
+    // either polarity. Shared BSON strings are lossless.
     bool
     CanUseForPath(const std::string& pointer, bool include_descendants) const {
         if (preserves_empty_strings_) {

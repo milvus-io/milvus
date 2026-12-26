@@ -45,9 +45,13 @@ struct SortedBlockStorage {
     }
     cachinglayer::ResourceUsage
     CellByteSize() const {
-        const int64_t sidecar =
-            json_exists ? sizeof(TargetBitmap) + json_exists->size_in_bytes()
-                        : 0;
+        int64_t sidecar = 0;
+        for (const auto* bitmap : {json_exists.get(), json_null_values.get()}) {
+            if (bitmap) {
+                sidecar += static_cast<int64_t>(sizeof(TargetBitmap) +
+                                                bitmap->size_in_bytes());
+            }
+        }
         if (values) {
             return {values->MemoryUsage() + sidecar, values->FileUsage()};
         }
@@ -59,6 +63,7 @@ struct SortedBlockStorage {
     sorted_reader_detail::SortedReaderState state;
     std::optional<sorted_reader_detail::SortedStorageView<T>> values;
     std::shared_ptr<const TargetBitmap> json_exists;
+    std::shared_ptr<const TargetBitmap> json_null_values;
 };
 
 // Keep a cache cell per block. Read bounded runs of adjacent misses through

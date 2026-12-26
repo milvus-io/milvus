@@ -1474,17 +1474,24 @@ SortedIndexLoader::LoadBlocks(OpContext* context,
                 : cachinglayer::ResourceUsage{
                       static_cast<int64_t>(bitmap_bytes) + payload, 0};
         if (id == 0 && projection) {
-            size.resident.memory_bytes +=
+            const int64_t json_bitmap_bytes =
                 sizeof(TargetBitmap) +
                 ((state_->meta.count + 63) / 64) * sizeof(uint64_t);
-            if (directory.HasEntry(INDEX_NON_EXIST_OFFSET_FILE_NAME)) {
-                const auto& entry =
-                    directory.At(INDEX_NON_EXIST_OFFSET_FILE_NAME);
-                size.staging = entry.plaintext_size;
-                size.encrypted |=
-                    std::holds_alternative<storage::EncryptedEntrySource>(
-                        entry.source);
-                reads.AddEntry(entry, use_async, !use_async);
+            size.resident.memory_bytes +=
+                json_bitmap_bytes *
+                (projection->HasExactPathPredicates() ? 2 : 1);
+            for (const auto* name :
+                 {INDEX_NON_EXIST_OFFSET_FILE_NAME,
+                  INDEX_JSON_NULL_VALUE_OFFSET_FILE_NAME,
+                  INDEX_JSON_EMPTY_CONTAINER_OFFSET_FILE_NAME}) {
+                if (directory.HasEntry(name)) {
+                    const auto& entry = directory.At(name);
+                    size.staging += entry.plaintext_size;
+                    size.encrypted |=
+                        std::holds_alternative<storage::EncryptedEntrySource>(
+                            entry.source);
+                    reads.AddEntry(entry, use_async, !use_async);
+                }
             }
         }
         size.bytes = std::min<uint64_t>(reads.storage_bytes, INT64_MAX);
@@ -1561,12 +1568,21 @@ SortedIndexLoader::LoadBlocks(OpContext* context,
     auto index = std::make_shared<BlockedSortedIndex<T>>(blocks, metadata);
     if (projection) {
         return std::make_shared<JsonPathIndex>(
-            std::move(index), *projection, [blocks](OpContext* ctx) {
+            std::move(index),
+            *projection,
+            [blocks](OpContext* ctx) {
                 auto storage = blocks->Pin(0, ctx);
                 AssertInfo(storage->json_exists,
                            "sorted JSON block lacks existence bitmap");
                 return std::shared_ptr<const TargetBitmap>(
                     storage, storage->json_exists.get());
+            },
+            [blocks](OpContext* ctx) {
+                auto storage = blocks->Pin(0, ctx);
+                AssertInfo(storage->json_null_values,
+                           "sorted JSON block lacks the JSON null bitmap");
+                return std::shared_ptr<const TargetBitmap>(
+                    storage, storage->json_null_values.get());
             });
     }
     return index;
@@ -1836,8 +1852,10 @@ SortedIndexLoader::FinishPackedStorage(IndexLoadPlan& plan,
                                                     std::move(offsets_mapping),
                                                     nulls_hold_positions,
                                                     token);
-    storage->json_exists = FinishPackedJsonExists(std::move(state->projection),
-                                                  state->projection_rows);
+    auto json = FinishPackedJsonPathPredicates(std::move(state->projection),
+                                               state->projection_rows);
+    storage->json_exists = std::move(json.exists);
+    storage->json_null_values = std::move(json.json_null);
     co_return storage;
 }
 

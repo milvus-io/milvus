@@ -282,6 +282,7 @@ const (
 	// FeatureCalcDistance: a Query carrying the calc_distance query param,
 	// which adds a per-row distance/similarity output column.
 	FeatureCalcDistance
+	FeatureIsJSONNull
 	numFeatures // must be last
 )
 
@@ -356,6 +357,7 @@ var featureNames = [numFeatures]string{
 	FeatureExists:             "exists",
 	FeatureIsNull:             "is_null",
 	FeatureIsNotNull:          "is_not_null",
+	FeatureIsJSONNull:         "is_json_null",
 	FeatureJSONContains:       "json_contains",
 	FeatureJSONIdentifier:     "json_path",
 	FeatureArrayContains:      "array_contains",

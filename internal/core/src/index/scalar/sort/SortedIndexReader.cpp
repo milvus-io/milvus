@@ -1346,9 +1346,12 @@ SortedIndexStorage<T>::CellByteSize() const {
     auto memory = ToInt64(state.valid_bitset->size_in_bytes() +
                           state.idx_to_offsets_heap_bytes) +
                   values.MemoryUsage();
-    if (json_exists) {
+    for (const auto* bitmap : {json_exists.get(), json_null_values.get()}) {
+        if (!bitmap) {
+            continue;
+        }
         const auto bytes =
-            ToInt64(sizeof(TargetBitmap) + json_exists->size_in_bytes());
+            ToInt64(sizeof(TargetBitmap) + bitmap->size_in_bytes());
         AssertInfo(memory <= std::numeric_limits<int64_t>::max() - bytes,
                    "sorted reader resource size exceeds int64 capacity");
         memory += bytes;

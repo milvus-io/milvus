@@ -209,6 +209,8 @@ func TestExpr_NullLiteral(t *testing.T) {
 		// `is null` / `is not null` with NULL as the target (nonsensical)
 		`NULL is null`,
 		`NULL is not null`,
+		`NULL IS JSON_NULL`,
+		`NULL["x"] IS JSON_NULL`,
 		// NULL as a JSON / array subscript base — a separate lookup path
 		// (getColumnInfoFromJSONIdentifier) that bypasses translateIdentifier
 		`NULL["x"] == 1`,
@@ -302,6 +304,8 @@ func TestExpr_NullLiteral_LegacyNullField(t *testing.T) {
 		// getColumnInfoFromJSONIdentifier.
 		assertValidExpr(t, helper, `null["x"] == 1`)
 		assertValidExpr(t, helper, `null["x"] is null`)
+		assertValidExpr(t, helper, `null IS JSON_NULL`)
+		assertValidExpr(t, helper, `null["x"] IS JSON_NULL`)
 		assertNullLiteralRejected(t, helper, `NULL["x"] == 1`)
 	})
 }
@@ -1410,6 +1414,8 @@ func TestExpr_IsNull(t *testing.T) {
 		`VarCharField IS NULL`,
 		`ArrayField is null`,
 		`StringArrayField IS NULL`,
+		`ArrayField[0] is null`,
+		`StringArrayField[1] IS NULL`,
 		`FloatVectorField is null`,
 		`BinaryVectorField is null`,
 		`Float16VectorField is null`,
@@ -1423,12 +1429,8 @@ func TestExpr_IsNull(t *testing.T) {
 
 	unsupported := []string{
 		`not_exist is null`,
-		// issue #48904: array element access with IS NULL should be
-		// rejected at parse time rather than raising an internal error
-		// at execution time.
-		`ArrayField[0] is null`,
-		`ArrayField[1] IS NULL`,
-		`StringArrayField[0] is null`,
+		`ArrayField[0][1] IS NULL`,
+		`StringArrayField["0"] is null`,
 	}
 	for _, exprStr := range unsupported {
 		assertInvalidExpr(t, helper, exprStr)
@@ -1512,6 +1514,8 @@ func TestExpr_IsNotNull(t *testing.T) {
 		`VarCharField IS NOT NULL`,
 		`ArrayField is not null`,
 		`StringArrayField IS NOT NULL`,
+		`ArrayField[0] is not null`,
+		`StringArrayField[1] IS NOT NULL`,
 		`FloatVectorField is not null`,
 		`BinaryVectorField is not null`,
 		`Float16VectorField is not null`,
@@ -1525,12 +1529,8 @@ func TestExpr_IsNotNull(t *testing.T) {
 
 	unsupported := []string{
 		`not_exist is not null`,
-		// issue #48904: array element access with IS NOT NULL should be
-		// rejected at parse time rather than raising an internal error
-		// at execution time.
-		`ArrayField[0] is not null`,
-		`ArrayField[1] IS NOT NULL`,
-		`StringArrayField[0] is not null`,
+		`ArrayField[0][1] IS NOT NULL`,
+		`StringArrayField["0"] is not null`,
 	}
 	for _, exprStr := range unsupported {
 		assertInvalidExpr(t, helper, exprStr)
@@ -3624,6 +3624,111 @@ func Test_JSONPathNullExpr(t *testing.T) {
 		plan2Str, err := proto.Marshal(plan2)
 		assert.NoError(t, err)
 		assert.Equal(t, planStr, plan2Str)
+	}
+}
+
+func TestNullPredicatePlan(t *testing.T) {
+	schema := newTestSchemaHelper(t)
+	for _, tc := range []struct {
+		expr  string
+		field string
+		op    planpb.NullExpr_NullOp
+		path  []string
+	}{
+		{`Int64Field IS NULL`, "Int64Field", planpb.NullExpr_IsNull, nil},
+		{`JSONField IS NOT NULL`, "JSONField", planpb.NullExpr_IsNotNull, nil},
+		{`JSONField IS JSON_NULL`, "JSONField", planpb.NullExpr_IsJsonNull, nil},
+		{`JSONField["a"][0] is JSON_null`, "JSONField", planpb.NullExpr_IsJsonNull, []string{"a", "0"}},
+		{`JSONField["a"]["0"] IS JSON_NULL`, "JSONField", planpb.NullExpr_IsJsonNull, []string{"a", "0"}},
+		{`dynamic_key IS JSON_NULL`, common.MetaFieldName, planpb.NullExpr_IsJsonNull, []string{"dynamic_key"}},
+		{`dynamic_key["a"] IS JSON_NULL`, common.MetaFieldName, planpb.NullExpr_IsJsonNull, []string{"dynamic_key", "a"}},
+		{`$meta["struct_array"][0] IS JSON_NULL`, common.MetaFieldName, planpb.NullExpr_IsJsonNull, []string{"struct_array", "0"}},
+		{`ArrayField IS NULL`, "ArrayField", planpb.NullExpr_IsNull, nil},
+		{`ArrayField[0] IS NULL`, "ArrayField", planpb.NullExpr_SubscriptIsNull, []string{"0"}},
+		{`ArrayField[7] IS NOT NULL`, "ArrayField", planpb.NullExpr_SubscriptIsNotNull, []string{"7"}},
+		{`StringArrayField[2147483648] IS NULL`, "StringArrayField", planpb.NullExpr_SubscriptIsNull, []string{"2147483648"}},
+	} {
+		t.Run(tc.expr, func(t *testing.T) {
+			field, err := schema.GetFieldFromName(tc.field)
+			require.NoError(t, err)
+			plan, err := ParseExpr(schema, tc.expr, nil)
+			require.NoError(t, err)
+			nullExpr := plan.GetNullExpr()
+			require.NotNil(t, nullExpr)
+			assert.Equal(t, tc.op, nullExpr.GetOp())
+			col := nullExpr.GetColumnInfo()
+			assert.Equal(t, field.GetFieldID(), col.GetFieldId())
+			assert.Equal(t, field.GetDataType(), col.GetDataType())
+			assert.Equal(t, field.GetElementType(), col.GetElementType())
+			assert.False(t, col.GetIsElementLevel())
+			assert.Equal(t, tc.path, col.GetNestedPath())
+		})
+	}
+}
+
+func TestIsJsonNullFieldResolution(t *testing.T) {
+	// JSON_NULL stays an identifier outside the compound predicate. Resolve
+	// the same cached syntax tree against each schema, including dynamic keys.
+	for _, name := range []string{"json_null", "JSON_NULL", "match_any"} {
+		filter := name + " iS\tJsOn_NuLl"
+		helper := contextualKeywordSchema(t, name, schemapb.DataType_JSON, true)
+		expr, err := ParseExpr(helper, filter, nil)
+		require.NoError(t, err)
+		require.Equal(t, planpb.NullExpr_IsJsonNull, expr.GetNullExpr().GetOp())
+		requireContextualKeywordColumn(t, expr.GetNullExpr().GetColumnInfo(), name)
+
+		helper = contextualKeywordSchema(t, name, schemapb.DataType_Int64, true)
+		expr, err = ParseExpr(helper, name+" == 42", nil)
+		require.NoError(t, err)
+		requireContextualKeywordColumn(t, expr.GetUnaryRangeExpr().GetColumnInfo(), name)
+		assertInvalidExpr(t, helper, filter)
+
+		expr, err = ParseExpr(newTestSchemaHelper(t), filter, nil)
+		require.NoError(t, err)
+		require.Equal(t, int64(dynamicFieldID), expr.GetNullExpr().GetColumnInfo().GetFieldId())
+		require.Equal(t, []string{name}, expr.GetNullExpr().GetColumnInfo().GetNestedPath())
+	}
+}
+
+func TestNullPredicateInvalidOperands(t *testing.T) {
+	schema := newTestSchemaHelper(t)
+	for _, filter := range []string{
+		`Int64Field IS JSON_NULL`, `ArrayField IS JSON_NULL`, `ArrayField[0] IS JSON_NULL`,
+		`struct_array IS JSON_NULL`, `struct_array[0] IS JSON_NULL`, `struct_array["x"] IS JSON_NULL`,
+		`struct_array[0][sub_str] IS JSON_NULL`, `ArrayField[-1] IS NULL`,
+		`JSONField IS NOT JSON_NULL`, `JSONField IS JSON_NULLx`, `EXISTS JSONField`,
+	} {
+		_, err := ParseExpr(schema, filter, nil)
+		require.ErrorIs(t, err, merr.ErrQueryPlan, filter)
+	}
+}
+
+func TestNegatedNullPredicatePlan(t *testing.T) {
+	schema := newTestSchemaHelper(t)
+	for _, tc := range []struct{ filter, optimized string }{
+		{`not (ArrayField[7] IS NULL)`, `ArrayField[7] IS NOT NULL`},
+		{`not (ArrayField[7] IS NOT NULL)`, `ArrayField[7] IS NULL`},
+		{`not (JSONField IS NULL)`, `JSONField IS NOT NULL`},
+		{`not (Int64Field IS NOT NULL)`, `Int64Field IS NULL`},
+		{`not (JSONField["a"] IS NOT NULL)`, `not exists JSONField["a"]`},
+		// Missing paths and SQL NULL both satisfy NOT (x IS JSON_NULL).
+		// Neither satisfies x IS NOT NULL.
+		{`not (JSONField IS JSON_NULL)`, `not (JSONField IS JSON_NULL)`},
+		{`not (JSONField["a"] IS JSON_NULL)`, `not (JSONField["a"] IS JSON_NULL)`},
+		{`not (dynamic_key IS JSON_NULL)`, `not ($meta["dynamic_key"] IS JSON_NULL)`},
+	} {
+		t.Run(tc.filter, func(t *testing.T) {
+			input, err := ParseExprTemplate(schema, tc.filter, nil)
+			require.NoError(t, err)
+			require.Equal(t, planpb.UnaryExpr_Not, input.GetUnaryExpr().GetOp())
+			original := proto.Clone(input)
+			require.True(t, proto.Equal(original, rewriter.RewriteExprWithConfig(input, false)))
+
+			expected, err := ParseExprTemplate(schema, tc.optimized, nil)
+			require.NoError(t, err)
+			got := rewriter.RewriteExprWithConfig(input, true)
+			require.True(t, proto.Equal(expected, got), "want %v, got %v", expected, got)
+		})
 	}
 }
 

@@ -130,10 +130,12 @@ IsJsonSortCast(JsonCastType cast_type) {
 
 JsonProjectedIndexSpec::JsonProjectedIndexSpec(std::string json_path,
                                                JsonCastType cast_type,
-                                               std::optional<int64_t> row_count)
+                                               std::optional<int64_t> row_count,
+                                               bool exact_path_predicates)
     : json_path_(std::move(json_path)),
       cast_type_(cast_type),
-      row_count_(row_count) {
+      row_count_(row_count),
+      exact_path_predicates_(exact_path_predicates) {
     ValidateJsonPointer(json_path_);
     ValidateCastType(cast_type_);
     AssertInfo(!row_count_ || *row_count_ >= 0,
@@ -216,21 +218,30 @@ JsonPathIndex::JsonPathIndex(IndexPtr inner,
           std::move(inner), spec, spec.MakeExists(non_exist_offsets)) {
 }
 
-JsonPathIndex::JsonPathIndex(IndexPtr inner,
-                             JsonProjectedIndexSpec spec,
-                             std::shared_ptr<const TargetBitmap> exists)
+JsonPathIndex::JsonPathIndex(
+    IndexPtr inner,
+    JsonProjectedIndexSpec spec,
+    std::shared_ptr<const TargetBitmap> exists,
+    std::shared_ptr<const TargetBitmap> json_null_values)
     : inner_(std::move(inner)),
       spec_(std::move(spec)),
-      exists_(std::move(exists)) {
+      exists_(std::move(exists)),
+      json_null_values_(std::move(json_null_values)) {
     AssertInfo(inner_ != nullptr,
                "typed JSON projection requires an inner index");
     spec_.ValidateInner(inner_->Metadata());
     const auto& bitmap = std::get<std::shared_ptr<const TargetBitmap>>(exists_);
     AssertInfo(bitmap && bitmap->size() == spec_.RowCount(),
                "typed JSON existence bitmap count mismatch");
+    const auto& null_bitmap =
+        std::get<std::shared_ptr<const TargetBitmap>>(json_null_values_);
+    AssertInfo(
+        spec_.HasExactPathPredicates() == static_cast<bool>(null_bitmap) &&
+            (!null_bitmap || null_bitmap->size() == spec_.RowCount()),
+        "typed JSON null bitmap disagrees with projection metadata");
 }
 
-std::shared_ptr<const TargetBitmap>
+std::shared_ptr<TargetBitmap>
 JsonProjectedIndexSpec::MakeExists(const std::vector<size_t>& offsets) const {
     ValidateNonExistOffsets(offsets);
     auto exists =
@@ -243,14 +254,18 @@ JsonProjectedIndexSpec::MakeExists(const std::vector<size_t>& offsets) const {
 
 JsonPathIndex::JsonPathIndex(IndexPtr inner,
                              JsonProjectedIndexSpec spec,
-                             PinExists pin_exists)
+                             PinBitmapFunc pin_exists,
+                             PinBitmapFunc pin_json_null_value)
     : inner_(std::move(inner)),
       spec_(std::move(spec)),
-      exists_(std::move(pin_exists)) {
+      exists_(std::move(pin_exists)),
+      json_null_values_(std::move(pin_json_null_value)) {
     AssertInfo(inner_ != nullptr,
                "typed JSON projection requires an inner index");
-    AssertInfo(static_cast<bool>(std::get<PinExists>(exists_)),
+    AssertInfo(static_cast<bool>(std::get<PinBitmapFunc>(exists_)),
                "typed JSON projection requires an existence accessor");
+    AssertInfo(static_cast<bool>(std::get<PinBitmapFunc>(json_null_values_)),
+               "typed JSON projection requires a JSON null bitmap accessor");
     spec_.ValidateInner(inner_->Metadata());
 }
 
@@ -316,12 +331,30 @@ JsonPathIndexReader::Exists(std::string_view path) const {
     std::call_once(exists_once_, [this] {
         const auto* resident =
             std::get_if<std::shared_ptr<const TargetBitmap>>(&index_->exists_);
-        exists_ =
-            resident
-                ? *resident
-                : std::get<JsonPathIndex::PinExists>(index_->exists_)(op_ctx_);
+        exists_ = resident ? *resident
+                           : std::get<JsonPathIndex::PinBitmapFunc>(
+                                 index_->exists_)(op_ctx_);
     });
     return exists_->clone();
+}
+
+bool
+JsonPathIndexReader::SupportsPathPredicates(std::string_view path) const {
+    return index_->spec_.HasExactPathPredicates() &&
+           path == index_->spec_.JsonPath();
+}
+
+TargetBitmap
+JsonPathIndexReader::IsJsonNull(std::string_view path) const {
+    AssertInfo(SupportsPathPredicates(path),
+               "JSON null bitmap unavailable for path {}",
+               path);
+    const auto& bitmaps = index_->json_null_values_;
+    if (const auto* resident =
+            std::get_if<std::shared_ptr<const TargetBitmap>>(&bitmaps)) {
+        return (*resident)->clone();
+    }
+    return std::get<JsonPathIndex::PinBitmapFunc>(bitmaps)(op_ctx_)->clone();
 }
 
 std::vector<JsonCastType>

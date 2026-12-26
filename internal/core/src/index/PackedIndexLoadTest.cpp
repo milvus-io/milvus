@@ -66,7 +66,7 @@ ScalarOptions(DataType type) {
     return opts;
 }
 
-void
+JsonProjectedOpenPlan
 PlanProjection(IndexLoadPlan& plan,
                const storage::IndexEntryDirectory& directory,
                const nlohmann::json& metadata) {
@@ -77,8 +77,8 @@ PlanProjection(IndexLoadPlan& plan,
             .LoadParams({}),
         directory,
         metadata);
-    static_cast<void>(PreparePackedJsonProjectedOpen(
-        families::kSort, directory, metadata, opts, plan));
+    return PreparePackedJsonProjectedOpen(
+        families::kSort, directory, metadata, opts, plan);
 }
 
 milvus::storage::IndexEntryDirectory
@@ -1293,6 +1293,74 @@ TEST(ScalarIndexV3ErrorCodeTest, OptionalMetadataValidatesPresentTypes) {
     ExpectPackedLoadError(DataFormatBroken, [&] {
         PlanProjection(plan, directory, {{"has_non_exist", true}});
     });
+}
+
+TEST(ScalarIndexV3LoadTest, JsonPathPredicateMetadataDistinguishesEmptySets) {
+    const auto directory = ErrorTestDirectory({{BITMAP_INDEX_DATA, 0}});
+    IndexLoadPlan targets;
+    nlohmann::json metadata{{"has_non_exist", false}};
+    const auto legacy = FinishPackedJsonPathPredicates(
+        PlanProjection(targets, directory, metadata), 3);
+    ASSERT_NE(legacy.exists, nullptr);
+    EXPECT_EQ(legacy.json_null, nullptr);
+
+    metadata[JSON_INDEX_HAS_NULL_VALUES] = false;
+    metadata[JSON_INDEX_HAS_EMPTY_CONTAINERS] = false;
+    const auto exact = FinishPackedJsonPathPredicates(
+        PlanProjection(targets, directory, metadata), 3);
+    ASSERT_NE(exact.exists, nullptr);
+    ASSERT_NE(exact.json_null, nullptr);
+    EXPECT_EQ(exact.exists->size(), 3);
+    EXPECT_TRUE(exact.exists->all());
+    EXPECT_EQ(exact.json_null->size(), 3);
+    EXPECT_TRUE(exact.json_null->none());
+    EXPECT_TRUE(targets.entries.empty());
+}
+
+TEST(ScalarIndexV3ErrorCodeTest, JsonPathPredicateSidecarsValidateMetadata) {
+    const auto directory = ErrorTestDirectory({{BITMAP_INDEX_DATA, 0}});
+    IndexLoadPlan targets;
+    nlohmann::json metadata{{"has_non_exist", false},
+                            {JSON_INDEX_HAS_NULL_VALUES, false}};
+    ExpectPackedLoadError(DataFormatBroken, [&] {
+        PlanProjection(targets, directory, metadata);
+    });
+    metadata[JSON_INDEX_HAS_EMPTY_CONTAINERS] = true;
+    ExpectPackedLoadError(DataFormatBroken, [&] {
+        PlanProjection(targets, directory, metadata);
+    });
+    metadata[JSON_INDEX_HAS_EMPTY_CONTAINERS] = false;
+    metadata[JSON_INDEX_HAS_NULL_VALUES] = true;
+    ExpectPackedLoadError(DataFormatBroken, [&] {
+        PlanProjection(
+            targets,
+            ErrorTestDirectory({{INDEX_JSON_NULL_VALUE_OFFSET_FILE_NAME, 1}}),
+            metadata);
+    });
+    EXPECT_TRUE(targets.entries.empty());
+}
+
+TEST(ScalarIndexV3ErrorCodeTest,
+     JsonPathPredicateSidecarsRejectInvalidOffsets) {
+    for (const auto offset : {size_t{0}, size_t{2}, size_t{3}}) {
+        SCOPED_TRACE(offset);
+        JsonProjectedOpenPlan projection;
+        projection.completeness =
+            JsonProjectionCompleteness::ExactPathPredicates;
+        projection.json_path = "/a";
+        projection.cast_type = JsonCastType::FromString("DOUBLE");
+        projection.packed_non_exist.memory =
+            std::make_shared<std::vector<size_t>>(1, 0);
+        projection.packed_json_null.memory =
+            std::make_shared<std::vector<size_t>>(1, 0);
+        projection.packed_empty_containers.memory =
+            std::make_shared<std::vector<size_t>>(1, offset);
+        // Row 0 overlaps the explicit null, row 2 is already present, and row
+        // 3 is outside the row domain.
+        ExpectPackedLoadError(DataFormatBroken, [&] {
+            FinishPackedJsonPathPredicates(std::move(projection), 3);
+        });
+    }
 }
 
 TEST(ScalarIndexV3ErrorCodeTest, UnsupportedFormatVersionKeepsItsCode) {

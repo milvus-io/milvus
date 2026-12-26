@@ -1583,6 +1583,49 @@ TEST(Expr, TestArrayNullExprWithBitmapIndex) {
     }
 }
 
+TEST(Expr, ArraySubscriptNullPredicates) {
+    auto schema = std::make_shared<Schema>();
+    const auto id = schema->AddDebugField("id", DataType::INT64);
+    const auto array =
+        schema->AddDebugField("values", DataType::ARRAY, DataType::INT64, true);
+    schema->set_primary_field_id(id);
+    constexpr int rows = 16;
+    auto raw = DataGen(schema, rows, 44, 0, 1, 3);
+    const auto valid_rows = raw.get_col_valid(array);
+    const auto arrays = raw.get_col<ScalarFieldProto>(array);
+    auto segment = CreateSealedWithFieldDataLoaded(schema, raw);
+
+    for (const auto subscript : {0, 100}) {
+        for (const auto op :
+             {proto::plan::NullExpr_NullOp_SubscriptIsNull,
+              proto::plan::NullExpr_NullOp_SubscriptIsNotNull}) {
+            auto expr = std::make_shared<expr::NullExpr>(
+                expr::ColumnInfo(array,
+                                 DataType::ARRAY,
+                                 DataType::INT64,
+                                 {std::to_string(subscript)},
+                                 true),
+                op);
+            auto plan = std::make_shared<plan::FilterBitsNode>(
+                DEFAULT_PLANNODE_ID, expr);
+            auto result = milvus::test::gen_filter_res(
+                plan.get(), segment.get(), rows, MAX_TIMESTAMP);
+            const TargetBitmapView hits(result->GetRawData(), rows);
+            const TargetBitmapView valid(result->GetValidRawData(), rows);
+            for (int i = 0; i < rows; ++i) {
+                const bool has_value =
+                    valid_rows[i] &&
+                    subscript < arrays[i].long_data().data_size();
+                EXPECT_TRUE(valid[i]);
+                EXPECT_EQ(hits[i],
+                          op == proto::plan::NullExpr_NullOp_SubscriptIsNull
+                              ? !has_value
+                              : has_value);
+            }
+        }
+    }
+}
+
 TEST(Expr, TestStructArrayParentNullExprUsesRepresentativeSubField) {
     auto schema = std::make_shared<Schema>();
     auto fakevec_fid = schema->AddDebugField(
@@ -5262,6 +5305,12 @@ RunElementNullableRowFilters(SegmentInternalInterface* segment,
             ElementNullInt(len),
             ElementNullInt(0));
     };
+    auto subscript_null = [](const expr::ColumnInfo& col, bool is_null) {
+        return std::make_shared<expr::NullExpr>(
+            col,
+            is_null ? proto::plan::NullExpr_NullOp_SubscriptIsNull
+                    : proto::plan::NullExpr_NullOp_SubscriptIsNotNull);
+    };
     using proto::plan::OpType;
     constexpr auto kContains = proto::plan::JSONContainsExpr_JSONOp_Contains;
     constexpr auto kAny = proto::plan::JSONContainsExpr_JSONOp_ContainsAny;
@@ -5430,6 +5479,8 @@ RunElementNullableRowFilters(SegmentInternalInterface* segment,
         {"arr[1] in []", term(arr1, {}), all_false},
         {"arr[2147483648] in []", term(arr_huge, {}), all_false},
         {"arr[0] in [3]", term(arr0, {ElementNullInt(3)}), {0, -1, 1, -1, 0}},
+        {"b[1] IS NULL", subscript_null(b1, true), {1, 1, 1, 1, 0}},
+        {"b[0] IS NOT NULL", subscript_null(b0, false), {1, 0, 0, 0, 1}},
         {"arr[1] in [2, 6]",
          term(arr1, {ElementNullInt(2), ElementNullInt(6)}),
          {1, -1, -1, -1, 1}},
@@ -5569,6 +5620,8 @@ RunElementNullableParsedRowFilters(SegmentInternalInterface* segment,
     };
 
     const std::vector<std::pair<std::string, ElementNullExpected>> cases = {
+        {"arr[0] IS NULL", {0, 1, 0, 1, 0}},
+        {"arr[1] IS NOT NULL", {1, 0, 0, 0, 1}},
         // C3
         {"s[0][b] > 0", {1, -1, -1, -1, 1}},
         {"s[1][b] == 0", {-1, -1, -1, -1, 0}},
