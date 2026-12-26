@@ -372,7 +372,7 @@ func (c *Checker) checkPendingJob(job CopySegmentJob) {
 		return
 	}
 
-	if job.(*Job).GetCreatesCollection() && len(job.GetIdMappings()) > 0 {
+	if len(job.GetIdMappings()) > 0 {
 		if err := c.registerRestoreSegments(job); err != nil {
 			log.Warn(c.Ctx, "retrying restored segment registration", mlog.Err(err))
 			return
@@ -744,14 +744,12 @@ func (c *Checker) publishRestoredCollection(job CopySegmentJob, totalRows int64)
 			return
 		}
 	}
-	if job.(*Job).GetCreatesCollection() {
-		if err := c.CollectionRestorer.CompleteRestoreCollection(c.Ctx, job.GetCollectionId()); err != nil {
-			if !c.checkRestoreTarget(job) {
-				return
-			}
-			log.Warn(c.Ctx, "waiting to publish restored collection", mlog.Err(err))
+	if err := c.CollectionRestorer.CompleteRestoreCollection(c.Ctx, job.GetCollectionId()); err != nil {
+		if !c.checkRestoreTarget(job) {
 			return
 		}
+		log.Warn(c.Ctx, "waiting to publish restored collection", mlog.Err(err))
+		return
 	}
 
 	// Step 4: Update job state to Completed

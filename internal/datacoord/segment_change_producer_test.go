@@ -34,6 +34,7 @@ import (
 	ctask "github.com/milvus-io/milvus/internal/datacoord/compaction/task"
 	"github.com/milvus-io/milvus/internal/datacoord/copysegment"
 	"github.com/milvus-io/milvus/internal/datacoord/externalrefresh"
+	"github.com/milvus-io/milvus/internal/datacoord/gc"
 	"github.com/milvus-io/milvus/internal/datacoord/index"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/datacoord/partitionstats"
@@ -43,8 +44,10 @@ import (
 	"github.com/milvus-io/milvus/internal/metastore"
 	kvcatalog "github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
 	"github.com/milvus-io/milvus/internal/metastore/model"
+	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/pkg/v3/common"
+	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
@@ -694,85 +697,239 @@ func TestSegmentChangeLegacyCopyCommittedSurvivesCleanerAndRestart(t *testing.T)
 }
 
 func TestSegmentChangeLegacyPartialRestoreFailedJobDropsL1BeforeQueryRecovery(t *testing.T) {
-	// Models a 3.0.8 partial restore failure: finishJob already cleared IsImporting
-	// on L1 (making it Flushed & visible without a SegmentChangeGroup), then L0
-	// delete publication failed and the timed-out job marked the task Failed before
-	// upgrade. On master, restart + Inspector must drop BOTH L1 and L0 so query
-	// recovery never loads L1 without its L0 deletes.
-	m, insertLogs := newLegacyCopySegmentChangeMeta(t)
-	require.NoError(t, m.AddSegment(t.Context(), meta.NewSegmentInfo(&datapb.SegmentInfo{
-		ID: 1010, CollectionID: 10, PartitionID: 100, InsertChannel: "ch-1",
-		State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L1,
-		IsImporting: false, IsInvisible: false, IsSorted: true, NumOfRows: 84, CommitTimestamp: 7010,
-	})))
-	require.NoError(t, m.UpdateSegmentsInfo(t.Context(),
-		meta.UpdateBinlogsOperator(1010, insertLogs, nil, nil, nil),
-	))
-	require.NoError(t, m.AddSegment(t.Context(), meta.NewSegmentInfo(&datapb.SegmentInfo{
-		ID: 1011, CollectionID: 10, PartitionID: 100, InsertChannel: "ch-1",
-		State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L0,
-		IsImporting: true, IsInvisible: false, NumOfRows: 10,
-	})))
+	t.Run("partial_308_l1_visible_l0_importing_fenced_before_first_recovery", func(t *testing.T) {
+		// Models a 3.0.8 partial restore failure: finishJob already cleared IsImporting
+		// on L1 (making it Flushed & visible without a SegmentChangeGroup), then L0
+		// delete publication failed and the timed-out job marked the task Failed before
+		// upgrade. On master startup, FenceLegacyUpgradeTargets runs before DataView
+		// recovery so the very first recovery view excludes both L1 and L0.
+		m, insertLogs := newLegacyCopySegmentChangeMeta(t)
+		require.NoError(t, m.AddSegment(t.Context(), meta.NewSegmentInfo(&datapb.SegmentInfo{
+			ID: 1010, CollectionID: 10, PartitionID: 100, InsertChannel: "ch-1",
+			State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L1,
+			IsImporting: false, IsInvisible: false, IsSorted: true, NumOfRows: 84, CommitTimestamp: 7010,
+		})))
+		require.NoError(t, m.UpdateSegmentsInfo(t.Context(),
+			meta.UpdateBinlogsOperator(1010, insertLogs, nil, nil, nil),
+		))
+		require.NoError(t, m.AddSegment(t.Context(), meta.NewSegmentInfo(&datapb.SegmentInfo{
+			ID: 1011, CollectionID: 10, PartitionID: 100, InsertChannel: "ch-1",
+			State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L0,
+			IsImporting: true, IsInvisible: false, NumOfRows: 10,
+		})))
 
-	copyMeta, err := copysegment.NewCopySegmentMeta(t.Context(), m.Catalog, m, nil, nil, nil)
-	require.NoError(t, err)
+		copyMeta, err := copysegment.NewCopySegmentMeta(t.Context(), m.Catalog, m, nil, nil, nil)
+		require.NoError(t, err)
 
-	mappings := []*datapb.CopySegmentIDMapping{
-		{SourceSegmentId: 1, TargetSegmentId: 1010, PartitionId: 100},
-		{SourceSegmentId: 2, TargetSegmentId: 1011, PartitionId: 100},
-	}
-	failedTask := copysegment.CreateTestCopyTask(10, 1010).(*copysegment.Task)
-	failedTask.Task.Load().TaskId = 3010
-	failedTask.Task.Load().JobId = 310
-	failedTask.Task.Load().State = datapb.CopySegmentTaskState_CopySegmentTaskFailed
-	failedTask.Task.Load().IdMappings = mappings
-	failedJob := &copysegment.Job{
-		CopySegmentJob: &datapb.CopySegmentJob{
-			JobId: 310, CollectionId: 10,
-			State:             datapb.CopySegmentJobState_CopySegmentJobFailed,
-			CreatesCollection: false,
-			IdMappings:        mappings,
-		},
-	}
-	require.NoError(t, copyMeta.AddTask(t.Context(), failedTask))
-	require.NoError(t, copyMeta.AddJob(t.Context(), failedJob))
+		mappings := []*datapb.CopySegmentIDMapping{
+			{SourceSegmentId: 1, TargetSegmentId: 1010, PartitionId: 100},
+			{SourceSegmentId: 2, TargetSegmentId: 1011, PartitionId: 100},
+		}
+		failedTask := copysegment.CreateTestCopyTask(10, 1010).(*copysegment.Task)
+		failedTask.Task.Load().TaskId = 3010
+		failedTask.Task.Load().JobId = 310
+		failedTask.Task.Load().State = datapb.CopySegmentTaskState_CopySegmentTaskFailed
+		failedTask.Task.Load().IdMappings = mappings
+		failedJob := &copysegment.Job{
+			CopySegmentJob: &datapb.CopySegmentJob{
+				JobId: 310, CollectionId: 10,
+				State:             datapb.CopySegmentJobState_CopySegmentJobFailed,
+				CreatesCollection: false,
+				IdMappings:        mappings,
+			},
+		}
+		require.NoError(t, copyMeta.AddTask(t.Context(), failedTask))
+		require.NoError(t, copyMeta.AddJob(t.Context(), failedJob))
 
-	// Simulate upgrade/restart from persisted catalog.
-	reloadedMeta := reloadLegacyCopySegmentChangeMeta(t, m)
-	reloadedCopyMeta, err := copysegment.NewCopySegmentMeta(t.Context(), reloadedMeta.Catalog, reloadedMeta, nil, nil, nil)
-	require.NoError(t, err)
+		// Simulate upgrade/restart matching Server.initMeta() ordering:
+		// NewCopySegmentMeta -> FenceLegacyUpgradeTargets -> dataview.RecoverManager.
+		reloadedMeta := reloadLegacyCopySegmentChangeMeta(t, m)
+		reloadedCopyMeta, err := copysegment.NewCopySegmentMeta(t.Context(), reloadedMeta.Catalog, reloadedMeta, nil, nil, nil)
+		require.NoError(t, err)
+		fencedColls, err := copysegment.FenceLegacyUpgradeTargets(t.Context(), reloadedMeta, reloadedCopyMeta)
+		require.NoError(t, err)
+		require.Equal(t, []int64{10}, fencedColls)
 
-	unindexedPatch := mockey.Mock((*index.IndexMeta).GetUnindexedSegments).Return([]int64{}).Build()
-	defer unindexedPatch.UnPatch()
+		manager, err := dataview.RecoverManager(
+			t.Context(),
+			reloadedMeta.Catalog,
+			func(context.Context, int64) (bool, error) { return true, nil },
+			reloadedMeta.LoadableProjection,
+			[]int64{10},
+			map[int64][]string{10: {"ch-1"}},
+		)
+		require.NoError(t, err)
+		for _, collID := range fencedColls {
+			_, err := manager.RecomputeNow(t.Context(), collID, reloadedMeta.LoadableProjection)
+			require.NoError(t, err)
+		}
+		views, err := metastore.ListDataViews(t.Context(), reloadedMeta.Catalog)
+		require.NoError(t, err)
+		for _, view := range views {
+			if view.GetCollectionId() != 10 {
+				continue
+			}
+			for _, shard := range view.GetShards() {
+				for _, part := range shard.GetPartitions() {
+					require.Empty(t, part.GetSegmentIds(), "recovered DataView must never admit fenced 3.0.8 L1")
+				}
+			}
+		}
 
-	handler := &ServerHandler{s: &Server{
-		ctx:  t.Context(),
-		meta: reloadedMeta,
-		domainMetas: domainMetas{
-			indexMeta:          &index.IndexMeta{},
-			partitionStatsMeta: &partitionstats.PartitionStatsMeta{PartitionStatsInfos: map[string]map[int64]*partitionstats.PartitionStatsInfo{}},
-		},
-	}}
+		unindexedPatch := mockey.Mock((*index.IndexMeta).GetUnindexedSegments).Return([]int64{}).Build()
+		defer unindexedPatch.UnPatch()
 
-	// Before Inspector cleanup, L1 alone would be returned by query recovery without L0.
-	before := handler.GetQueryVChanPositions(&meta.ChannelMeta{Name: "ch-1", CollectionID: 10})
-	require.Equal(t, []int64{1010}, before.GetFlushedSegmentIds())
-	require.Empty(t, before.GetLevelZeroSegmentIds())
+		handler := &ServerHandler{s: &Server{
+			ctx:  t.Context(),
+			meta: reloadedMeta,
+			domainMetas: domainMetas{
+				indexMeta:          &index.IndexMeta{},
+				partitionStatsMeta: &partitionstats.PartitionStatsMeta{PartitionStatsInfos: map[string]map[int64]*partitionstats.PartitionStatsInfo{}},
+			},
+		}}
 
-	// Inspector cleans up the failed 3.0.8 task (no COMMITTED group credential):
-	// both L1 and L0 must be Dropped and excluded from query recovery.
-	reloadedTask := reloadedCopyMeta.GetTask(t.Context(), 3010)
-	require.NotNil(t, reloadedTask)
-	(&copysegment.Inspector{Ctx: t.Context(), Meta: reloadedMeta, CopyMeta: reloadedCopyMeta}).ProcessFailed(reloadedTask)
+		require.Equal(t, commonpb.SegmentState_Dropped, reloadedMeta.GetSegment(t.Context(), 1010).GetState())
+		require.False(t, reloadedMeta.GetSegment(t.Context(), 1010).GetIsImporting())
+		require.Equal(t, commonpb.SegmentState_Dropped, reloadedMeta.GetSegment(t.Context(), 1011).GetState())
+		require.False(t, reloadedMeta.GetSegment(t.Context(), 1011).GetIsImporting())
 
-	require.Equal(t, commonpb.SegmentState_Dropped, reloadedMeta.GetSegment(t.Context(), 1010).GetState())
-	require.False(t, reloadedMeta.GetSegment(t.Context(), 1010).GetIsImporting())
-	require.Equal(t, commonpb.SegmentState_Dropped, reloadedMeta.GetSegment(t.Context(), 1011).GetState())
-	require.False(t, reloadedMeta.GetSegment(t.Context(), 1011).GetIsImporting())
+		// The very first query recovery view (before Inspector timer ever fires) must be empty.
+		first := handler.GetQueryVChanPositions(&meta.ChannelMeta{Name: "ch-1", CollectionID: 10})
+		require.Empty(t, first.GetFlushedSegmentIds(), "partial 3.0.8 L1 must not be exposed to first query recovery")
+		require.Empty(t, first.GetLevelZeroSegmentIds())
+	})
 
-	after := handler.GetQueryVChanPositions(&meta.ChannelMeta{Name: "ch-1", CollectionID: 10})
-	require.Empty(t, after.GetFlushedSegmentIds(), "partial 3.0.8 L1 must not be exposed to query recovery after failed restore")
-	require.Empty(t, after.GetLevelZeroSegmentIds())
+	t.Run("two_tasks_reverse_order_l1_write_failure_preserves_l0_then_restart_fences_both", func(t *testing.T) {
+		// Models a 3.0.8 job still Executing after both L1 and L0 were made visible
+		// (tasks Completed, no SegmentChangeGroup), where the L0 task has a lower ID
+		// than the L1 task. Failing ONLY the L1 drop write must NOT drop L0 first,
+		// and restarting between the two writes must fence both before first recovery.
+		m, insertLogs := newLegacyCopySegmentChangeMeta(t)
+		require.NoError(t, m.AddSegment(t.Context(), meta.NewSegmentInfo(&datapb.SegmentInfo{
+			ID: 1020, CollectionID: 10, PartitionID: 100, InsertChannel: "ch-1",
+			State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L1,
+			IsImporting: false, IsInvisible: false, IsSorted: true, NumOfRows: 84, CommitTimestamp: 7020,
+		})))
+		require.NoError(t, m.UpdateSegmentsInfo(t.Context(),
+			meta.UpdateBinlogsOperator(1020, insertLogs, nil, nil, nil),
+		))
+		require.NoError(t, m.AddSegment(t.Context(), meta.NewSegmentInfo(&datapb.SegmentInfo{
+			ID: 1021, CollectionID: 10, PartitionID: 100, InsertChannel: "ch-1",
+			State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L0,
+			IsImporting: false, IsInvisible: false, NumOfRows: 10,
+		})))
+
+		copyMeta, err := copysegment.NewCopySegmentMeta(t.Context(), m.Catalog, m, nil, nil, nil)
+		require.NoError(t, err)
+
+		// L0 task has lower ID (3009) than L1 task (3010) to exercise reverse task order.
+		l0Task := copysegment.CreateTestCopyTask(10, 1021).(*copysegment.Task)
+		l0Task.Task.Load().TaskId = 3009
+		l0Task.Task.Load().JobId = 311
+		l0Task.Task.Load().State = datapb.CopySegmentTaskState_CopySegmentTaskCompleted
+		l1Task := copysegment.CreateTestCopyTask(10, 1020).(*copysegment.Task)
+		l1Task.Task.Load().TaskId = 3010
+		l1Task.Task.Load().JobId = 311
+		l1Task.Task.Load().State = datapb.CopySegmentTaskState_CopySegmentTaskCompleted
+
+		job := &copysegment.Job{
+			CopySegmentJob: &datapb.CopySegmentJob{
+				JobId: 311, CollectionId: 10,
+				State:             datapb.CopySegmentJobState_CopySegmentJobFailed,
+				CreatesCollection: false,
+				IdMappings:        append(l0Task.GetIdMappings(), l1Task.GetIdMappings()...),
+			},
+		}
+		require.NoError(t, copyMeta.AddTask(t.Context(), l0Task))
+		require.NoError(t, copyMeta.AddTask(t.Context(), l1Task))
+		require.NoError(t, copyMeta.AddJob(t.Context(), job))
+
+		// Fail ONLY the L1 (1020) segment drop write during Inspector cleanup;
+		// L0 (1021) writes are allowed to pass through to prove L0 is never attempted.
+		var l1FailAttempts atomic.Int32
+		var origUpdate func(*kvcatalog.Catalog, context.Context, ...metastore.UpdateAction) error
+		l1FailPatch := mockey.Mock((*kvcatalog.Catalog).Update).Origin(&origUpdate).To(
+			func(c *kvcatalog.Catalog, callCtx context.Context, actions ...metastore.UpdateAction) error {
+				for _, action := range actions {
+					if seg, ok := action.Entry.(*datapb.SegmentInfo); ok && seg.GetID() == 1020 {
+						l1FailAttempts.Add(1)
+						return merr.ErrServiceUnavailable
+					}
+				}
+				return origUpdate(c, callCtx, actions...)
+			},
+		).Build()
+
+		oldInterval := Params.DataCoordCfg.CopySegmentCheckInterval.SwapTempValue("0.01")
+		defer Params.DataCoordCfg.CopySegmentCheckInterval.SwapTempValue(oldInterval)
+		csInspector := copysegment.NewCopySegmentInspector(t.Context(), m, copyMeta, nil, nil)
+		inspDone := make(chan struct{})
+		go func() {
+			defer close(inspDone)
+			csInspector.Start()
+		}()
+		require.Eventually(t, func() bool { return l1FailAttempts.Load() > 0 }, 2*time.Second, 10*time.Millisecond)
+		csInspector.Close()
+		<-inspDone
+		l1FailPatch.UnPatch()
+
+		// Because L1 drop failed, L0 MUST NOT have been dropped ahead of L1.
+		require.Equal(t, commonpb.SegmentState_Flushed, m.GetSegment(t.Context(), 1020).GetState())
+		require.Equal(t, commonpb.SegmentState_Flushed, m.GetSegment(t.Context(), 1021).GetState(),
+			"L0 must remain intact whenever any non-L0 target of the legacy job fails to drop")
+
+		// Simulate restart after interrupted cleanup: FenceLegacyUpgradeTargets runs
+		// before DataView recovery and drops non-L0 (1020) then L0 (1021).
+		reloadedMeta := reloadLegacyCopySegmentChangeMeta(t, m)
+		reloadedCopyMeta, err := copysegment.NewCopySegmentMeta(t.Context(), reloadedMeta.Catalog, reloadedMeta, nil, nil, nil)
+		require.NoError(t, err)
+		fencedColls, err := copysegment.FenceLegacyUpgradeTargets(t.Context(), reloadedMeta, reloadedCopyMeta)
+		require.NoError(t, err)
+		require.Equal(t, []int64{10}, fencedColls)
+
+		manager, err := dataview.RecoverManager(
+			t.Context(),
+			reloadedMeta.Catalog,
+			func(context.Context, int64) (bool, error) { return true, nil },
+			reloadedMeta.LoadableProjection,
+			[]int64{10},
+			map[int64][]string{10: {"ch-1"}},
+		)
+		require.NoError(t, err)
+		for _, collID := range fencedColls {
+			_, err := manager.RecomputeNow(t.Context(), collID, reloadedMeta.LoadableProjection)
+			require.NoError(t, err)
+		}
+		views, err := metastore.ListDataViews(t.Context(), reloadedMeta.Catalog)
+		require.NoError(t, err)
+		for _, view := range views {
+			if view.GetCollectionId() != 10 {
+				continue
+			}
+			for _, shard := range view.GetShards() {
+				for _, part := range shard.GetPartitions() {
+					require.Empty(t, part.GetSegmentIds(), "first recovered DataView must exclude fenced L1")
+				}
+			}
+		}
+
+		unindexedPatch := mockey.Mock((*index.IndexMeta).GetUnindexedSegments).Return([]int64{}).Build()
+		defer unindexedPatch.UnPatch()
+
+		handler := &ServerHandler{s: &Server{
+			ctx:  t.Context(),
+			meta: reloadedMeta,
+			domainMetas: domainMetas{
+				indexMeta:          &index.IndexMeta{},
+				partitionStatsMeta: &partitionstats.PartitionStatsMeta{PartitionStatsInfos: map[string]map[int64]*partitionstats.PartitionStatsInfo{}},
+			},
+		}}
+		first := handler.GetQueryVChanPositions(&meta.ChannelMeta{Name: "ch-1", CollectionID: 10})
+		require.Empty(t, first.GetFlushedSegmentIds(), "first query recovery after restart must not expose L1")
+		require.Empty(t, first.GetLevelZeroSegmentIds())
+		require.Equal(t, commonpb.SegmentState_Dropped, reloadedMeta.GetSegment(t.Context(), 1020).GetState())
+		require.Equal(t, commonpb.SegmentState_Dropped, reloadedMeta.GetSegment(t.Context(), 1021).GetState())
+	})
 }
 
 func TestSegmentChangeLegacyCopyWorkerLossAndLateSyncAbortSiblingGroup(t *testing.T) {
@@ -1032,6 +1189,24 @@ func TestSegmentChangeLegacyCopyReclaimTimeoutAllowsShutdownWithInFlightQuery(t 
 	}
 }
 
+type stubGCHandler struct {
+	meta.Handler
+}
+
+func (s *stubGCHandler) ListLoadedSegments(context.Context) ([]int64, error) {
+	return nil, nil
+}
+
+type stubSignalDataViewGC struct {
+	entered chan struct{}
+	once    sync.Once
+}
+
+func (s *stubSignalDataViewGC) GarbageCollect(context.Context, int64, int) error {
+	s.once.Do(func() { close(s.entered) })
+	return nil
+}
+
 type stubPausedFailCopyCluster struct {
 	session.Cluster
 	onQuery func(nodeID int64, in *datapb.QueryCopySegmentRequest) (*datapb.QueryCopySegmentResponse, error)
@@ -1123,12 +1298,37 @@ func TestSegmentChangeShutdownCancelsReadyPublisherBeforeJoiningScheduler(t *tes
 	sched.Enqueue(legacyTask)
 	sched.Start()
 
+	// Start a real GarbageCollector whose meta worker contends on the locks held
+	// by PublishSegmentChangeGroup ahead of GlobalScheduler.Stop() inside real Server.Stop().
+	idxMeta, err := index.NewIndexMeta(t.Context(), m.Catalog, nil)
+	require.NoError(t, err)
+	gcEnteredSweep := make(chan struct{})
+	gcInst := gc.NewGarbageCollector(m, &stubGCHandler{}, gc.GcOption{
+		Enabled:       true,
+		CheckInterval: 10 * time.Millisecond,
+		ScanInterval:  time.Hour,
+		Cli:           storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir())),
+		IndexMeta:     idxMeta,
+		DataViewGC:    &stubSignalDataViewGC{entered: gcEnteredSweep},
+	})
+
 	scInspector := newSegmentChangeInspector(t.Context(), m, &stubSegmentChangeAllocator{})
-	var stopOnce sync.Once
-	cleanupAll := func() {
+	svr := &Server{
+		ctx:                    t.Context(),
+		meta:                   m,
+		garbageCollector:       gcInst,
+		globalScheduler:        sched,
+		segmentChangeInspector: scInspector,
+		serverLoopCancel:       func() {},
+	}
+	svr.stateCode.Store(commonpb.StateCode_Healthy)
+
+	var fallbackStopOnce sync.Once
+	fallbackCleanup := func() {
 		release()
-		stopOnce.Do(func() {
+		fallbackStopOnce.Do(func() {
 			scInspector.Cancel()
+			gcInst.Close()
 			sched.Stop()
 			scInspector.Stop()
 		})
@@ -1138,7 +1338,7 @@ func TestSegmentChangeShutdownCancelsReadyPublisherBeforeJoiningScheduler(t *tes
 	select {
 	case <-queryEntered:
 	case <-time.After(2 * time.Second):
-		cleanupAll()
+		fallbackCleanup()
 		t.Fatal("scheduler did not enter in-flight QueryCopySegment RPC")
 	}
 
@@ -1153,7 +1353,7 @@ func TestSegmentChangeShutdownCancelsReadyPublisherBeforeJoiningScheduler(t *tes
 		},
 	).Build()
 	defer func() {
-		cleanupAll()
+		fallbackCleanup()
 		atomicPatch.UnPatch()
 	}()
 
@@ -1164,22 +1364,28 @@ func TestSegmentChangeShutdownCancelsReadyPublisherBeforeJoiningScheduler(t *tes
 		t.Fatal("segmentChangeInspector did not enter UpdateAtomic retry loop")
 	}
 
-	// Now let the in-flight worker RPC return Failed so the scheduler callback
-	// blocks on Meta.groupMu.RLock inside failLegacyCopyJob.
+	// Start GC and wait until its meta worker enters its sweep (immediately
+	// blocking behind PublishGroup's locks), while releasing the in-flight
+	// worker RPC so GlobalScheduler's failure callback also blocks on Meta.groupMu.RLock.
+	gcInst.Start()
 	release()
+	select {
+	case <-gcEnteredSweep:
+	case <-time.After(2 * time.Second):
+		t.Fatal("GarbageCollector did not enter meta sweep")
+	}
 	time.Sleep(25 * time.Millisecond)
 
-	// Execute DataCoord Server.Stop() ordering: Cancel publisher first, then
-	// join GlobalScheduler.Stop(), then join segmentChangeInspector.Stop().
-	shutdownDone := make(chan struct{})
+	// Invoke the REAL production Server.Stop() entry point directly.
+	shutdownDone := make(chan error, 1)
 	go func() {
-		defer close(shutdownDone)
-		cleanupAll()
+		shutdownDone <- svr.Stop()
 	}()
 	select {
-	case <-shutdownDone:
+	case err := <-shutdownDone:
+		require.NoError(t, err)
 	case <-time.After(2 * time.Second):
-		t.Fatal("Server.Stop ordering deadlocked joining scheduler with in-flight worker failure and READY publisher")
+		t.Fatal("Server.Stop deadlocked joining GC/scheduler with in-flight worker failure and READY publisher")
 	}
 }
 

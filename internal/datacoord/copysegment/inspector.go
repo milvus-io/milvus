@@ -254,39 +254,178 @@ func (s *Inspector) inspect() {
 	for _, job := range jobs {
 		isLegacy := isLegacyUpgradeCopyJob(job)
 		tasks := s.CopyMeta.GetTasksByJobID(s.Ctx, job.GetJobId())
-		var coveredTargets map[int64]struct{}
-		if isLegacy && job.GetState() == datapb.CopySegmentJobState_CopySegmentJobFailed && len(job.GetIdMappings()) > 0 {
-			coveredTargets = make(map[int64]struct{}, len(job.GetIdMappings()))
+		if isLegacy {
+			hasFailedTask := false
+			for _, task := range tasks {
+				if task.GetState() == datapb.CopySegmentTaskState_CopySegmentTaskFailed {
+					hasFailedTask = true
+					break
+				}
+			}
+			if job.GetState() == datapb.CopySegmentJobState_CopySegmentJobFailed || hasFailedTask {
+				_, _ = dropLegacyJobTargets(s.Ctx, s.Meta, s.CopyMeta, job)
+			}
+			continue
 		}
 		for _, task := range tasks {
-			if coveredTargets != nil {
-				for _, mapping := range task.GetIdMappings() {
-					coveredTargets[mapping.GetTargetSegmentId()] = struct{}{}
-				}
-			}
 			switch task.GetState() {
 			case datapb.CopySegmentTaskState_CopySegmentTaskPending:
-				if !isLegacy {
-					s.processPending(task)
-				}
+				s.processPending(task)
 			case datapb.CopySegmentTaskState_CopySegmentTaskFailed:
 				s.ProcessFailed(task)
-			case datapb.CopySegmentTaskState_CopySegmentTaskCompleted:
-				if isLegacy && job.GetState() == datapb.CopySegmentJobState_CopySegmentJobFailed {
-					s.ProcessFailed(task)
-				}
-			}
-		}
-		if coveredTargets != nil {
-			for _, mapping := range job.GetIdMappings() {
-				targetSegID := mapping.GetTargetSegmentId()
-				if _, ok := coveredTargets[targetSegID]; ok {
-					continue
-				}
-				s.dropTargetSegment(job.GetJobId(), targetSegID)
 			}
 		}
 	}
+}
+
+// FenceLegacyUpgradeTargets drops uncommitted target segments of non-Completed
+// pre-master CopySegmentJobs before DataView recovery and query serving.
+// Non-L0 targets are always dropped before L0 targets so a mid-cleanup failure
+// or restart can never leave an L1 segment recoverable without its L0 deletes.
+// Returns the unique collection IDs whose segments were modified.
+func FenceLegacyUpgradeTargets(ctx context.Context, mt *meta.Meta, copyMeta CopySegmentMeta) ([]int64, error) {
+	if mt == nil || copyMeta == nil {
+		return nil, nil
+	}
+	if ctx == nil {
+		ctx = context.TODO()
+	}
+	jobs := copyMeta.GetJobBy(ctx)
+	sort.Slice(jobs, func(i, j int) bool {
+		return jobs[i].GetJobId() < jobs[j].GetJobId()
+	})
+	var fenced []int64
+	seen := make(map[int64]struct{})
+	for _, job := range jobs {
+		if !isLegacyUpgradeCopyJob(job) || job.GetState() == datapb.CopySegmentJobState_CopySegmentJobCompleted {
+			continue
+		}
+		changed, err := dropLegacyJobTargets(ctx, mt, copyMeta, job)
+		if err != nil {
+			return nil, err
+		}
+		if changed {
+			if _, ok := seen[job.GetCollectionId()]; !ok {
+				seen[job.GetCollectionId()] = struct{}{}
+				fenced = append(fenced, job.GetCollectionId())
+			}
+		}
+	}
+	return fenced, nil
+}
+
+// dropLegacyJobTargets retires all uncommitted target segments of a legacy copy
+// job in two strict phases: every non-L0 target across all non-committed tasks
+// and uncovered job mappings must be Dropped before any L0 target is dropped.
+func dropLegacyJobTargets(ctx context.Context, mt *meta.Meta, copyMeta CopySegmentMeta, job CopySegmentJob) (bool, error) {
+	if mt == nil || copyMeta == nil || job == nil {
+		return false, nil
+	}
+	if ctx == nil {
+		ctx = context.TODO()
+	}
+	tasks := copyMeta.GetTasksByJobID(ctx, job.GetJobId())
+	sort.Slice(tasks, func(i, j int) bool {
+		return tasks[i].GetTaskId() < tasks[j].GetTaskId()
+	})
+
+	coveredTargets := make(map[int64]struct{}, len(job.GetIdMappings()))
+	candidateSeen := make(map[int64]struct{}, len(job.GetIdMappings()))
+	var candidateIDs []int64
+	addCandidate := func(segID int64) {
+		if _, ok := candidateSeen[segID]; ok {
+			return
+		}
+		candidateSeen[segID] = struct{}{}
+		candidateIDs = append(candidateIDs, segID)
+	}
+
+	for _, task := range tasks {
+		for _, mapping := range task.GetIdMappings() {
+			coveredTargets[mapping.GetTargetSegmentId()] = struct{}{}
+		}
+		if group := mt.ProducerChangeGroup(model.SegmentChangeSourceCopySegment, task.GetTaskId(), ""); group != nil {
+			if group.State == model.SegmentChangeStateCommitted {
+				continue
+			}
+			if err := abortCopyProducerChange(ctx, mt, task.GetTaskId(), "copy task failed"); err != nil {
+				mlog.RatedWarn(ctx, rate.Every(10*time.Second), "cannot reclaim failed copy publication",
+					mlog.FieldJobID(job.GetJobId()), mlog.FieldTaskID(task.GetTaskId()), mlog.Err(err))
+				return false, err
+			}
+			if fresh := mt.ProducerChangeGroup(model.SegmentChangeSourceCopySegment, task.GetTaskId(), ""); fresh != nil && fresh.State == model.SegmentChangeStateCommitted {
+				continue
+			}
+		}
+		for _, mapping := range task.GetIdMappings() {
+			addCandidate(mapping.GetTargetSegmentId())
+		}
+	}
+	for _, mapping := range job.GetIdMappings() {
+		targetSegID := mapping.GetTargetSegmentId()
+		if _, ok := coveredTargets[targetSegID]; ok {
+			continue
+		}
+		addCandidate(targetSegID)
+	}
+	return dropTargetSegmentsNonL0First(ctx, mt, job.GetJobId(), candidateIDs)
+}
+
+func dropTargetSegmentsNonL0First(ctx context.Context, mt *meta.Meta, jobID int64, targetSegIDs []int64) (bool, error) {
+	var (
+		changed  bool
+		firstErr error
+		l0IDs    []int64
+	)
+	for _, segID := range targetSegIDs {
+		segment := mt.GetSegment(ctx, segID)
+		if segment == nil {
+			continue
+		}
+		if segment.GetLevel() == datapb.SegmentLevel_L0 {
+			l0IDs = append(l0IDs, segID)
+			continue
+		}
+		dropped, err := dropSingleTargetSegment(ctx, mt, jobID, segID)
+		if dropped {
+			changed = true
+		}
+		if err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	if firstErr != nil {
+		return changed, firstErr
+	}
+	// Only drop L0 segments after every non-L0 target is confirmed Dropped/absent.
+	for _, segID := range l0IDs {
+		dropped, err := dropSingleTargetSegment(ctx, mt, jobID, segID)
+		if dropped {
+			changed = true
+		}
+		if err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return changed, firstErr
+}
+
+func dropSingleTargetSegment(ctx context.Context, mt *meta.Meta, jobID, targetSegID int64) (bool, error) {
+	segment := mt.GetSegment(ctx, targetSegID)
+	if segment == nil || (segment.GetState() == commonpb.SegmentState_Dropped && !segment.GetIsImporting()) {
+		return false, nil
+	}
+	err := mt.UpdateSegmentsInfo(ctx,
+		meta.UpdateStatusOperator(targetSegID, commonpb.SegmentState_Dropped),
+		meta.UpdateIsImporting(targetSegID, false))
+	if err != nil {
+		mlog.RatedWarn(ctx, rate.Every(10*time.Second), "failed to drop target segment after copy task failed",
+			mlog.FieldJobID(jobID), mlog.FieldSegmentID(targetSegID), mlog.Err(err))
+		return false, err
+	}
+	mlog.Info(ctx, "dropped target segment after copy task failed",
+		mlog.FieldJobID(jobID), mlog.FieldSegmentID(targetSegID))
+	return true, nil
 }
 
 // ===========================================================================================
@@ -346,10 +485,13 @@ func (s *Inspector) ProcessFailed(task CopySegmentTask) {
 			return
 		}
 	}
-	// Drop target segments if copy failed
+	// Drop non-L0 targets before L0 targets so partial write failures never leave
+	// L1 segments without their L0 deletes.
+	targetIDs := make([]int64, 0, len(task.GetIdMappings()))
 	for _, mapping := range task.GetIdMappings() {
-		s.dropTargetSegment(task.GetJobId(), mapping.GetTargetSegmentId())
+		targetIDs = append(targetIDs, mapping.GetTargetSegmentId())
 	}
+	_, _ = dropTargetSegmentsNonL0First(ctx, s.Meta, task.GetJobId(), targetIDs)
 }
 
 func (s *Inspector) dropTargetSegment(jobID, targetSegID int64) {
@@ -357,20 +499,7 @@ func (s *Inspector) dropTargetSegment(jobID, targetSegID int64) {
 	if ctx == nil {
 		ctx = context.TODO()
 	}
-	segment := s.Meta.GetSegment(ctx, targetSegID)
-	if segment == nil || (segment.GetState() == commonpb.SegmentState_Dropped && !segment.GetIsImporting()) {
-		return
-	}
-	err := s.Meta.UpdateSegmentsInfo(ctx,
-		meta.UpdateStatusOperator(targetSegID, commonpb.SegmentState_Dropped),
-		meta.UpdateIsImporting(targetSegID, false))
-	if err != nil {
-		mlog.RatedWarn(ctx, rate.Every(10*time.Second), "failed to drop target segment after copy task failed",
-			mlog.FieldJobID(jobID), mlog.FieldSegmentID(targetSegID), mlog.Err(err))
-		return
-	}
-	mlog.Info(ctx, "dropped target segment after copy task failed",
-		mlog.FieldJobID(jobID), mlog.FieldSegmentID(targetSegID))
+	_, _ = dropSingleTargetSegment(ctx, s.Meta, jobID, targetSegID)
 }
 
 func (s *Inspector) releaseTerminalWorker(task CopySegmentTask) {

@@ -403,13 +403,15 @@ func (s *Server) initDataCoord() (initErr error) {
 	s.globalScheduler = task.NewGlobalTaskScheduler(s.ctx, s.cluster2)
 
 	// Load durable copy jobs before compaction recovery derives restore targets.
-	var snapshotSource copysegment.SnapshotSource
-	if s.snapshotMeta != nil {
-		snapshotSource = s.snapshotMeta
-	}
-	s.copySegmentMeta, err = copysegment.NewCopySegmentMeta(s.ctx, s.meta.Catalog, s.meta, s.indexMeta, snapshotSource, s.allocator)
-	if err != nil {
-		return err
+	if s.copySegmentMeta == nil {
+		var snapshotSource copysegment.SnapshotSource
+		if s.snapshotMeta != nil {
+			snapshotSource = s.snapshotMeta
+		}
+		s.copySegmentMeta, err = copysegment.NewCopySegmentMeta(s.ctx, s.meta.Catalog, s.meta, s.indexMeta, snapshotSource, s.allocator)
+		if err != nil {
+			return err
+		}
 	}
 	if err = s.initCompaction(); err != nil {
 		return err
@@ -965,6 +967,29 @@ func (s *Server) initMeta(chunkManager storage.ChunkManager) error {
 		return err
 	}
 
+	// Load durable copy jobs and fence uncommitted pre-master upgrade targets
+	// (non-L0 before L0) before DataView recovery so partial 3.0.8 restores are
+	// never admitted into DataView or query recovery.
+	var (
+		recoveredCopyMeta copysegment.CopySegmentMeta
+		fencedCopyColls   []int64
+	)
+	if err := retry.Do(s.ctx, func() error {
+		var snapshotSource copysegment.SnapshotSource
+		if recoveredDomainMetas.snapshotMeta != nil {
+			snapshotSource = recoveredDomainMetas.snapshotMeta
+		}
+		var err error
+		recoveredCopyMeta, err = copysegment.NewCopySegmentMeta(s.ctx, recoveredMeta.Catalog, recoveredMeta, recoveredDomainMetas.indexMeta, snapshotSource, s.allocator)
+		if err != nil {
+			return err
+		}
+		fencedCopyColls, err = copysegment.FenceLegacyUpgradeTargets(s.ctx, recoveredMeta, recoveredCopyMeta)
+		return err
+	}, retry.Attempts(connMetaMaxRetryTime)); err != nil {
+		return err
+	}
+
 	collections := recoveredMeta.GetCollections()
 	collectionIDs := lo.Map(collections, func(c *meta.CollectionInfo, _ int) int64 { return c.ID })
 	collectionVChannels := lo.SliceToMap(collections, func(c *meta.CollectionInfo) (int64, []string) {
@@ -1016,6 +1041,11 @@ func (s *Server) initMeta(chunkManager storage.ChunkManager) error {
 		if err := recoveredMeta.ReconcileSegmentChangeDataViews(s.ctx, manager); err != nil {
 			return err
 		}
+		for _, collID := range fencedCopyColls {
+			if _, err := manager.RecomputeNow(s.ctx, collID, recoveredMeta.LoadableProjection); err != nil {
+				return err
+			}
+		}
 		// The successfully recovered manager lives until s.ctx is canceled.
 		recovered = true
 		return nil
@@ -1030,6 +1060,7 @@ func (s *Server) initMeta(chunkManager storage.ChunkManager) error {
 	s.meta = recoveredMeta
 	s.domainMetas = recoveredDomainMetas
 	s.importMeta = recoveredImports
+	s.copySegmentMeta = recoveredCopyMeta
 	s.dataViewManager = manager
 	s.watchCollectionMetrics()
 	s.watchCollectionAlters()
@@ -1510,6 +1541,12 @@ func (s *Server) initMixCoord() error {
 //
 //	stop message stream client and stop server loops
 func (s *Server) Stop() error {
+	// Cancel the segment-change publisher/reclaimer loop before joining GC or
+	// GlobalScheduler so an in-flight publish/reclaim retry loop releases
+	// Meta.groupMu instead of deadlocking shutdown.
+	if s.segmentChangeInspector != nil {
+		s.segmentChangeInspector.Cancel()
+	}
 	// Init can create the client without reaching Start. Release it even when
 	// the state guard below skips the rest of component shutdown.
 	if s.talonPrewarmInspector != nil {
@@ -1525,8 +1562,10 @@ func (s *Server) Stop() error {
 		return nil
 	}
 	mlog.Info(s.ctx, "datacoord server shutdown")
-	s.garbageCollector.Close()
-	mlog.Info(s.ctx, "datacoord garbage collector stopped")
+	if s.garbageCollector != nil {
+		s.garbageCollector.Close()
+		mlog.Info(s.ctx, "datacoord garbage collector stopped")
+	}
 	if s.pkindexGC != nil {
 		s.pkindexGC.Close()
 		mlog.Info(s.ctx, "datacoord primary key index gc stopped")
@@ -1548,41 +1587,55 @@ func (s *Server) Stop() error {
 	s.stopServerLoop()
 	mlog.Info(s.ctx, "datacoord stopServerLoop stopped")
 
-	// Cancel the segment-change publisher/reclaimer loop before joining
-	// GlobalScheduler callbacks so an in-flight publish/reclaim retry loop
-	// releases Meta.groupMu instead of deadlocking scheduler shutdown.
-	if s.segmentChangeInspector != nil {
-		s.segmentChangeInspector.Cancel()
+	if s.globalScheduler != nil {
+		s.globalScheduler.Stop()
 	}
-	s.globalScheduler.Stop()
-	s.importInspector.Close()
-	s.importChecker.Close()
-	s.importCheckerV3.Close()
+	if s.importInspector != nil {
+		s.importInspector.Close()
+	}
+	if s.importChecker != nil {
+		s.importChecker.Close()
+	}
+	if s.importCheckerV3 != nil {
+		s.importCheckerV3.Close()
+	}
 
 	// Stop copy segment components
-	s.copySegmentInspector.Close()
-	s.copySegmentChecker.Close()
+	if s.copySegmentInspector != nil {
+		s.copySegmentInspector.Close()
+	}
+	if s.copySegmentChecker != nil {
+		s.copySegmentChecker.Close()
+	}
 	mlog.Info(s.ctx, "datacoord copy segment inspector and checker stopped")
 
 	s.stopCompaction()
 	mlog.Info(s.ctx, "datacoord compaction stopped")
 
-	s.statsInspector.Stop()
-	mlog.Info(s.ctx, "datacoord stats inspector stopped")
+	if s.statsInspector != nil {
+		s.statsInspector.Stop()
+		mlog.Info(s.ctx, "datacoord stats inspector stopped")
+	}
 
-	s.segmentChangeInspector.Stop()
-	mlog.Info(s.ctx, "datacoord segment change inspector stopped")
+	if s.segmentChangeInspector != nil {
+		s.segmentChangeInspector.Stop()
+		mlog.Info(s.ctx, "datacoord segment change inspector stopped")
+	}
 
-	s.indexInspector.Stop()
-	mlog.Info(s.ctx, "datacoord index inspector stopped")
+	if s.indexInspector != nil {
+		s.indexInspector.Stop()
+		mlog.Info(s.ctx, "datacoord index inspector stopped")
+	}
 
 	if s.manifestIndexBackfillInspector != nil {
 		s.manifestIndexBackfillInspector.Stop()
 	}
 	mlog.Info(s.ctx, "datacoord manifest index backfill inspector stopped")
 
-	s.analyzeInspector.Stop()
-	mlog.Info(s.ctx, "datacoord analyze inspector stopped")
+	if s.analyzeInspector != nil {
+		s.analyzeInspector.Stop()
+		mlog.Info(s.ctx, "datacoord analyze inspector stopped")
+	}
 
 	if s.dnSessionWatcher != nil {
 		s.dnSessionWatcher.Stop()
@@ -1591,8 +1644,10 @@ func (s *Server) Stop() error {
 	if s.qnSessionWatcher != nil {
 		s.qnSessionWatcher.Stop()
 	}
-	s.externalCollectionRefreshManager.Stop()
-	mlog.Info(s.ctx, "datacoord external collection refresh manager stopped")
+	if s.externalCollectionRefreshManager != nil {
+		s.externalCollectionRefreshManager.Stop()
+		mlog.Info(s.ctx, "datacoord external collection refresh manager stopped")
+	}
 
 	if s.session != nil {
 		s.session.Stop()
@@ -1627,7 +1682,9 @@ func (s *Server) CleanMeta() error {
 }
 
 func (s *Server) stopServerLoop() {
-	s.serverLoopCancel()
+	if s.serverLoopCancel != nil {
+		s.serverLoopCancel()
+	}
 	s.serverLoopWg.Wait()
 }
 
