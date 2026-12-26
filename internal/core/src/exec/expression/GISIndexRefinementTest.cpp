@@ -69,8 +69,8 @@ class InterceptedSpatialCandidates final : public index::IIndexReaderBase,
     }
 
     void
-    Prefetch() const override {
-        reader_->Prefetch();
+    Prefetch(milvus::OpContext* ctx = nullptr) const override {
+        reader_->Prefetch(ctx);
     }
 
     index::ReaderCaps

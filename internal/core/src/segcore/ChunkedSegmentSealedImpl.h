@@ -883,8 +883,10 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
     void
     PrefetchTimestamps(milvus::OpContext* op_ctx) const override;
 
-    void
-    prefetch_vector(milvus::OpContext* op_ctx, FieldId field_id) const override;
+    std::function<void(OpContext*)>
+    MakeVectorPrefetch(FieldId field_id,
+                       const std::shared_ptr<const SegmentReadSnapshot>&
+                           snapshot) const override;
 
     std::shared_ptr<milvus::exec::SimpleGeometryCache>
     GetGeometryCache(FieldId field_id) const override;
@@ -1771,8 +1773,9 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
         FieldId field_id,
         const std::shared_ptr<const RuntimeResourceState>& runtime) const;
 
-    void
-    prefetch_chunks_locked(milvus::OpContext* op_ctx, FieldId field_id) const;
+    static void
+    PrefetchColumn(milvus::OpContext* op_ctx,
+                   const std::shared_ptr<ColumnInterface>& field);
 
     void
     fill_empty_field(const FieldMeta& field_meta,

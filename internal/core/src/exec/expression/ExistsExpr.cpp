@@ -74,9 +74,10 @@ EvaluateShreddedArrayExists(const std::string_view* values,
 }  // namespace
 
 void
-PhyExistsFilterExpr::PrefetchJsonStatsPath(index::JsonKeyStats& stats,
+PhyExistsFilterExpr::PrefetchJsonStatsPath(OpContext* ctx,
+                                           index::JsonKeyStats& stats,
                                            const std::string& pointer) const {
-    stats.PrefetchExistsColumns(op_ctx_, pointer);
+    stats.PrefetchExistsColumns(ctx, pointer, PrefetchGroup().has_value());
 }
 
 std::optional<ExprIndexRequirement>
@@ -355,7 +356,7 @@ PhyExistsFilterExpr::EvalJsonExistsForDataSegmentByStats() {
                         TargetBitmap temp_valid(active_count_, true);
                         TargetBitmapView temp_valid_view(temp_valid);
                         index->ExecutorForGettingValid(
-                            op_ctx_, field, temp_valid_view);
+                            op_ctx_, field, temp_valid_view, PrefetchGroup());
                         res_view |= temp_valid_view;
                     }
 

@@ -26,6 +26,7 @@
 #include <vector>
 
 #include "arrow/api.h"
+#include "cachinglayer/StreamingTranslator.h"
 #include "common/Channel.h"
 #include "common/Common.h"
 #include "common/EasyAssert.h"
@@ -62,6 +63,52 @@ int64_t
 PositiveBytes(int64_t bytes, int64_t fallback) {
     return bytes > 0 ? bytes : fallback;
 }
+
+class ScopedLoadAdmission {
+ public:
+    ScopedLoadAdmission() = default;
+    explicit ScopedLoadAdmission(cachinglayer::LoadAdmissionLease lease)
+        : lease_(std::move(lease)) {
+    }
+    ScopedLoadAdmission(cachinglayer::LoadAdmissionController* controller,
+                        cachinglayer::LoadAdmissionRequest request)
+        : controller_(controller), request_(request) {
+    }
+    ScopedLoadAdmission(const ScopedLoadAdmission&) = delete;
+    ScopedLoadAdmission&
+    operator=(const ScopedLoadAdmission&) = delete;
+    ScopedLoadAdmission(ScopedLoadAdmission&& other) noexcept
+        : lease_(std::move(other.lease_)),
+          controller_(std::exchange(other.controller_, nullptr)),
+          request_(other.request_) {
+    }
+    ScopedLoadAdmission&
+    operator=(ScopedLoadAdmission&& other) noexcept {
+        if (this != &other) {
+            Release();
+            lease_ = std::move(other.lease_);
+            controller_ = std::exchange(other.controller_, nullptr);
+            request_ = other.request_;
+        }
+        return *this;
+    }
+    ~ScopedLoadAdmission() {
+        Release();
+    }
+
+    void
+    Release() {
+        lease_.Release();
+        if (auto* controller = std::exchange(controller_, nullptr)) {
+            controller->Release(request_);
+        }
+    }
+
+ private:
+    cachinglayer::LoadAdmissionLease lease_;
+    cachinglayer::LoadAdmissionController* controller_{nullptr};
+    cachinglayer::LoadAdmissionRequest request_{};
+};
 
 }  // namespace
 
@@ -427,12 +474,18 @@ ReadCellBatch(OpContext* op_ctx,
               const CellLoadBatch& batch,
               const BatchReaderFactory& reader_factory,
               int64_t reader_memory_limit,
-              const CellFinalizeFunc& finalize_cell) {
+              const CellFinalizeFunc& finalize_cell,
+              const CellPublishFunc& publish) {
     CheckCancellation(op_ctx, -1, "LoadCellBatchesAsync");
 
     auto tables_result = reader_factory(
         batch.file_idx, batch.rg_offset, batch.rg_count, reader_memory_limit);
     if (!tables_result.ok()) {
+        if (tables_result.status().IsCancelled()) {
+            ThrowInfo(ErrorCode::FollyCancel,
+                      "[StorageV2] Batch read cancelled: {}",
+                      tables_result.status().ToString());
+        }
         auto error = milvus_storage::ToSegcoreError(tables_result.status());
         ThrowInfo(error.get_error_code(),
                   "[StorageV2] Failed to read batch: {}",
@@ -449,7 +502,9 @@ ReadCellBatch(OpContext* op_ctx,
 
     int64_t table_offset = 0;
     LoadedCellBatch loaded_cells;
-    loaded_cells.reserve(batch.cells.size());
+    if (!publish) {
+        loaded_cells.reserve(batch.cells.size());
+    }
     for (const auto& cell : batch.cells) {
         CheckCancellation(op_ctx, -1, "LoadCellBatchesAsync");
         std::vector<std::shared_ptr<arrow::Table>> cell_tables;
@@ -461,7 +516,11 @@ ReadCellBatch(OpContext* op_ctx,
         auto chunk = finalize_cell(cell_tables, cell.cid);
         cell_tables.clear();
         CheckCancellation(op_ctx, -1, "LoadCellBatchesAsync");
-        loaded_cells.push_back({cell.cid, std::move(chunk)});
+        if (publish) {
+            publish(cell.cid, std::move(chunk));
+        } else {
+            loaded_cells.push_back({cell.cid, std::move(chunk)});
+        }
     }
     return loaded_cells;
 }
@@ -474,7 +533,10 @@ LoadCellBatchesAsync(OpContext* op_ctx,
                      BatchReaderFactory reader_factory,
                      int64_t memory_limit,
                      proto::common::LoadPriority priority,
-                     CellFinalizeFunc finalize_cell) {
+                     CellFinalizeFunc finalize_cell,
+                     CellPublishFunc publish,
+                     bool speculative,
+                     FilePrepareFunc prepare_file) {
     const auto cell_count = cell_specs.size();
     auto batches = PlanCellLoadBatches(std::move(cell_specs), memory_limit);
     if (batches.empty()) {
@@ -497,6 +559,8 @@ LoadCellBatchesAsync(OpContext* op_ctx,
     const auto token = folly::cancellation_token_merge(
         op_ctx ? op_ctx->cancellation_token : folly::CancellationToken{},
         caller_token);
+    const auto stop_token =
+        op_ctx ? op_ctx->prefetch_stop_token : folly::CancellationToken{};
     auto& budget = cachinglayer::LoadAdmissionController::GetInstance();
     const auto budget_priority =
         cachinglayer::LoadAdmissionController::ResolvePriority(
@@ -507,19 +571,82 @@ LoadCellBatchesAsync(OpContext* op_ctx,
         ThreadPools::GetExecutor(milvus::PriorityForLoad(budget_priority));
     std::vector<folly::SemiFuture<LoadedCellBatch>> futures;
     std::vector<LoadedCellBatch> results;
+    std::vector<bool> prepared_keys;
     futures.reserve(batches.size());
     results.reserve(batches.size());
     std::exception_ptr submission_error;
     try {
         for (auto& batch : batches) {
+            if (speculative && stop_token.isCancellationRequested()) {
+                throw cachinglayer::PrefetchDeferred{};
+            }
             milvus::monitor::QueryStageTimer budget_timer(
                 milvus::monitor::QueryStage::LoadBatchBudgetWait);
-            auto lease = co_await budget.AcquireAsync(
-                {batch.batch_loading_overhead_bytes, 1},
-                budget_priority,
-                token,
-                sequence_id);
-            budget_timer.End();
+            const cachinglayer::LoadAdmissionRequest request{
+                batch.batch_loading_overhead_bytes, 1};
+            ScopedLoadAdmission lease;
+            if (speculative) {
+                const bool admitted =
+                    budget.TryAcquire(request, budget_priority);
+                if (admitted) {
+                    lease = ScopedLoadAdmission(&budget, request);
+                }
+                budget_timer.End(!admitted);
+                if (!admitted) {
+                    throw cachinglayer::PrefetchDeferred{};
+                }
+            } else {
+                lease = ScopedLoadAdmission(co_await budget.AcquireAsync(
+                    request, budget_priority, token, sequence_id));
+                budget_timer.End();
+            }
+            if (prepare_file) {
+                if (batch.file_idx >= prepared_keys.size()) {
+                    prepared_keys.resize(batch.file_idx + 1, false);
+                }
+                if (!prepared_keys[batch.file_idx]) {
+                    if (speculative && stop_token.isCancellationRequested()) {
+                        throw cachinglayer::PrefetchDeferred{};
+                    }
+                    OpContext prepare_ctx(token);
+                    CheckCancellation(
+                        &prepare_ctx, -1, "LoadCellBatchesAsync::prepare");
+                    // Hoist the lambda out of the co_await full-expression:
+                    // GCC 12.3 coroutine lowering (PR101367) double-destroys
+                    // non-trivial by-value captures of temporary lambdas
+                    // constructed inside a co_await operand, corrupting
+                    // CancellationToken refcounts.
+                    auto prepare_future =
+                        folly::via(
+                            &pool,
+                            [&prepare_file,
+                             key = batch.file_idx,
+                             speculative,
+                             stop_token,
+                             token] {
+                                if (speculative &&
+                                    stop_token.isCancellationRequested()) {
+                                    throw cachinglayer::PrefetchDeferred{};
+                                }
+                                if (token.isCancellationRequested()) {
+                                    ThrowInfo(ErrorCode::FollyCancel,
+                                              "LoadCellBatchesAsync::prepare "
+                                              "cancelled");
+                                }
+                                prepare_file(key);
+                            })
+                            .semi();
+                    // Issued blocking Open must finish before borrowed state unwinds.
+                    co_await folly::coro::co_withCancellation(
+                        folly::CancellationToken{}, std::move(prepare_future));
+                    prepared_keys[batch.file_idx] = true;
+                    CheckCancellation(
+                        &prepare_ctx, -1, "LoadCellBatchesAsync::prepare");
+                }
+            }
+            if (speculative && stop_token.isCancellationRequested()) {
+                throw cachinglayer::PrefetchDeferred{};
+            }
             const auto reader_memory_limit = BatchReaderMemoryLimit(
                 batch.batch_loaded_memory_bytes, memory_limit);
             const auto submitted = milvus::monitor::QueryStageClock::now();
@@ -530,6 +657,7 @@ LoadCellBatchesAsync(OpContext* op_ctx,
                      submitted,
                      &reader_factory,
                      &finalize_cell,
+                     &publish,
                      reader_memory_limit,
                      token,
                      lease = std::move(lease)]() mutable {
@@ -546,35 +674,73 @@ LoadCellBatchesAsync(OpContext* op_ctx,
                                              batch,
                                              reader_factory,
                                              reader_memory_limit,
-                                             finalize_cell);
+                                             finalize_cell,
+                                             publish);
                     })
                     .semi());
         }
     } catch (...) {
         submission_error = std::current_exception();
     }
-    std::exception_ptr error;
+    std::exception_ptr real_error;
+    std::exception_ptr cancel_error;
+    std::exception_ptr deferred_error;
+    auto record_error = [&](std::exception_ptr ep) {
+        if (!ep) {
+            return;
+        }
+        try {
+            std::rethrow_exception(ep);
+        } catch (const cachinglayer::PrefetchDeferred&) {
+            if (!deferred_error) {
+                deferred_error = std::move(ep);
+            }
+        } catch (const SegcoreError& e) {
+            if (e.get_error_code() == ErrorCode::FollyCancel) {
+                if (!cancel_error) {
+                    cancel_error = std::move(ep);
+                }
+            } else if (!real_error) {
+                real_error = std::move(ep);
+            }
+        } catch (const folly::OperationCancelled&) {
+            if (!cancel_error) {
+                cancel_error = std::move(ep);
+            }
+        } catch (const folly::FutureCancellation&) {
+            if (!cancel_error) {
+                cancel_error = std::move(ep);
+            }
+        } catch (...) {
+            if (!real_error) {
+                real_error = std::move(ep);
+            }
+        }
+    };
     // Cancellation cannot abandon workers that still borrow the caller's finalizer.
     for (auto& future : futures) {
         auto result =
             co_await folly::coro::co_awaitTry(folly::coro::co_withCancellation(
                 folly::CancellationToken{}, std::move(future)));
         if (result.hasException()) {
-            if (!error) {
-                error = result.exception().to_exception_ptr();
-            }
+            record_error(result.exception().to_exception_ptr());
         } else {
             results.push_back(std::move(result).value());
         }
     }
-    // Earlier batch failures precede later submission/admission failures.
-    if (!error) {
-        error = std::move(submission_error);
-    }
+    // Earlier batch failures precede later submission/admission failures,
+    // and any real error precedes cancellation or deferral.
+    record_error(std::move(submission_error));
+    std::exception_ptr error = real_error
+                                   ? std::move(real_error)
+                                   : (cancel_error ? std::move(cancel_error)
+                                                   : std::move(deferred_error));
     if (error) {
         try {
             std::rethrow_exception(error);
         } catch (const folly::OperationCancelled&) {
+            ThrowInfo(ErrorCode::FollyCancel, "LoadCellBatchesAsync cancelled");
+        } catch (const folly::FutureCancellation&) {
             ThrowInfo(ErrorCode::FollyCancel, "LoadCellBatchesAsync cancelled");
         }
     }
@@ -585,15 +751,22 @@ LoadCellBatchesAsync(OpContext* op_ctx,
 
 BatchReaderFactory
 MakeFileReaderFactory(PreparedParquetFiles prepared_files) {
+    return MakeFileReaderFactory(
+        std::make_shared<PreparedParquetFiles>(std::move(prepared_files)));
+}
+
+BatchReaderFactory
+MakeFileReaderFactory(std::shared_ptr<PreparedParquetFiles> prepared_files) {
     return [files = std::move(prepared_files)](size_t batch_key,
                                                int64_t rg_offset,
                                                int64_t total_rg_count,
                                                int64_t reader_memory_limit)
                -> arrow::Result<std::vector<std::shared_ptr<arrow::Table>>> {
-        AssertInfo(batch_key < files.size() && files[batch_key] != nullptr,
+        AssertInfo(files != nullptr && batch_key < files->size() &&
+                       (*files)[batch_key] != nullptr,
                    "[StorageV2] Missing prepared file for batch {}",
                    batch_key);
-        const auto& file = files[batch_key];
+        const auto& file = (*files)[batch_key];
         return ReadFileRowGroupBlock(
             file, rg_offset, total_rg_count, reader_memory_limit);
     };

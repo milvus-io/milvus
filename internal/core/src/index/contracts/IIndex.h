@@ -64,6 +64,15 @@ class IIndex {
      */
     virtual void
     CancelWarmup() const = 0;
+
+    /**
+     * @return True when query storage is already resident in memory or loaded
+     * in local cache without needing I/O. Conservative default returns false.
+     */
+    virtual bool
+    IsCached() const {
+        return false;
+    }
 };
 
 using IndexPtr = std::shared_ptr<IIndex>;

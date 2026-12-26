@@ -46,6 +46,7 @@
 #include "common/EasyAssert.h"
 #include "common/OpContext.h"
 #include "common/Schema.h"
+#include "mmap/ChunkPrefetch.h"
 #include "mmap/ChunkedColumnFilter.h"
 #include "milvus-storage/filesystem/fs.h"
 #include "milvus-storage/format/vortex/vortex_footer_reader.h"
@@ -2075,13 +2076,55 @@ VortexColumn::BulkIsValid(milvus::OpContext* op_ctx,
 void
 VortexColumn::PrefetchChunks(milvus::OpContext* op_ctx,
                              const std::vector<int64_t>& chunk_ids) const {
+    if (chunk_ids.empty()) {
+        return;
+    }
+    ScopedPrefetchOpContext prefetch_ctx(op_ctx);
     for (auto chunk_id : chunk_ids) {
+        if (op_ctx && (op_ctx->cancellation_token.isCancellationRequested() ||
+                       op_ctx->prefetch_stop_token.isCancellationRequested())) {
+            return;
+        }
         CheckChunkId(chunk_id);
         const auto start = Planner().PhysicalRow(chunk_id, 0);
         const auto plan = Planner().PlanRowRange(
             chunk_id, start, start + Planner().SliceRows(chunk_id));
-        column_group_->FileForSlice(chunk_id).PinCells(op_ctx, plan.cell_ids);
+        const auto& file = column_group_->FileForSlice(chunk_id);
+        std::vector<uint64_t> cell_ids;
+        cell_ids.reserve(plan.cell_ids.size());
+        for (auto cell_id : plan.cell_ids) {
+            if (!file.slot->IsCached(
+                    static_cast<cachinglayer::cid_t>(cell_id))) {
+                cell_ids.emplace_back(cell_id);
+            }
+        }
+        if (cell_ids.empty()) {
+            continue;
+        }
+        file.PinCells(prefetch_ctx.get(), cell_ids);
     }
+}
+
+bool
+VortexColumn::AllCellsCached() const {
+    for (const auto& file : column_group_->files()) {
+        if (!file.slot) {
+            return false;
+        }
+        if (!file.rows_per_cell.empty()) {
+            for (auto cell_id : file.selected_cells) {
+                if (!file.slot->IsCached(
+                        static_cast<cachinglayer::cid_t>(cell_id))) {
+                    return false;
+                }
+            }
+            continue;
+        }
+        if (!AllCacheCellsResident(*file.slot)) {
+            return false;
+        }
+    }
+    return true;
 }
 
 bool

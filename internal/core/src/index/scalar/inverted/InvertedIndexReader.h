@@ -138,6 +138,8 @@ class InvertedIndex final
     CreateReader(milvus::OpContext* op_ctx) const override;
     void
     CancelWarmup() const override;
+    bool
+    IsCached() const override;
 
  private:
     friend class InvertedIndexReader<T>;
@@ -172,8 +174,8 @@ class InvertedIndexReader final
     ~InvertedIndexReader() override;
 
     void
-    Prefetch() const override {
-        (void)GetStorage();
+    Prefetch(milvus::OpContext* ctx = nullptr) const override {
+        (void)GetStorage(ctx);
     }
 
     ReaderCaps
@@ -247,7 +249,7 @@ class InvertedIndexReader final
     mutable std::shared_ptr<const InvertedIndexStorage<T>> storage_;
 
     const std::shared_ptr<const InvertedIndexStorage<T>>&
-    GetStorage() const;
+    GetStorage(milvus::OpContext* ctx = nullptr) const;
 };
 
 }  // namespace milvus::index

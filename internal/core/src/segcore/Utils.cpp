@@ -292,8 +292,19 @@ LookupSegmentPk(const SegmentInternalInterface& segment,
                       segment.get_segment_id(),
                       pk_field_id.get(),
                       "SearchIteratorV2TiePk");
-    storage::LoadContext read(op_context);
-    auto& local_ctx = read.ctx;
+    const auto sequence_id =
+        search_result.op_sequence_id_ != 0
+            ? std::make_optional(search_result.op_sequence_id_)
+            : (op_context != nullptr && op_context->sequence_id != 0
+                   ? std::make_optional(op_context->sequence_id)
+                   : std::nullopt);
+    milvus::OpContext local_ctx(op_context != nullptr
+                                    ? op_context->cancellation_token
+                                    : folly::CancellationToken{},
+                                sequence_id);
+    local_ctx.runtime_load_priority =
+        cachinglayer::LoadAdmissionController::ResolvePriority(
+            op_context, milvus::LoadSchedulingPriority::High);
     auto field_data =
         segment.bulk_subscript(&local_ctx, pk_field_id, &offset, 1);
     const auto cold_bytes = local_ctx.storage_usage.scanned_cold_bytes.load();

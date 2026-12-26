@@ -186,12 +186,21 @@ PrefetchCanceled(OpContext* ctx) {
 
 void
 PrefetchStatsColumn(OpContext* ctx,
-                    const std::shared_ptr<ColumnInterface>& column) {
-    if (!PrefetchCanceled(ctx) && column->NumRows() != 0) {
-        auto options = ScanOptions::ForData(0, TargetType::None);
-        options.prefetch = true;
-        column->Scan(ctx, options);
+                    const std::shared_ptr<ColumnInterface>& column,
+                    bool rolling) {
+    if (PrefetchCanceled(ctx) || column->NumRows() == 0) {
+        return;
     }
+    if (const auto* chunks = dynamic_cast<const ChunkStorage*>(column.get());
+        rolling && chunks) {
+        chunks->Prepare(ctx);
+        if (chunks->num_chunks() > 1) {
+            return;
+        }
+    }
+    auto options = ScanOptions::ForData(0, TargetType::None);
+    options.prefetch = true;
+    column->Scan(ctx, options);
 }
 
 }  // namespace
@@ -205,17 +214,17 @@ JsonKeyStats::PrefetchBsonIndex(OpContext* ctx) const {
 }
 
 void
-JsonKeyStats::PrefetchTypedColumns(
-    OpContext* ctx,
-    const std::string& pointer,
-    std::initializer_list<JSONType> types) const {
+JsonKeyStats::PrefetchTypedColumns(OpContext* ctx,
+                                   const std::string& pointer,
+                                   std::initializer_list<JSONType> types,
+                                   bool rolling) const {
     bool uses_shared = false;
     for (const auto type : types) {
         const auto field = GetShreddingField(pointer, type);
         if (field.empty()) {
             uses_shared = true;
         } else {
-            PrefetchStatsColumn(ctx, shredding_columns_.at(field));
+            PrefetchStatsColumn(ctx, shredding_columns_.at(field), rolling);
         }
     }
     if (uses_shared) {
@@ -225,9 +234,10 @@ JsonKeyStats::PrefetchTypedColumns(
 
 void
 JsonKeyStats::PrefetchExistsColumns(OpContext* ctx,
-                                    const std::string& pointer) const {
+                                    const std::string& pointer,
+                                    bool rolling) const {
     for (const auto& field : GetShreddingFieldsWithPrefix(pointer)) {
-        PrefetchStatsColumn(ctx, shredding_columns_.at(field));
+        PrefetchStatsColumn(ctx, shredding_columns_.at(field), rolling);
     }
     PrefetchBsonIndex(ctx);
 }

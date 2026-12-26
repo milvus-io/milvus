@@ -346,6 +346,14 @@ FmIndex::CancelWarmup() const {
     }
 }
 
+bool
+FmIndex::IsCached() const {
+    if (const auto* cached = std::get_if<CachedStorage>(&storage_)) {
+        return cached->slot->IsCached(0);
+    }
+    return true;
+}
+
 IIndexReaderBasePtr
 FmIndex::CreateReader(milvus::OpContext* op_ctx) const {
     return IIndexReaderBasePtr(new FmIndexReader(shared_from_this(), op_ctx));
@@ -363,9 +371,10 @@ FmIndexReader::FmIndexReader(std::shared_ptr<const FmIndex> index,
 }
 
 const std::shared_ptr<const FmIndexStorage>&
-FmIndexReader::GetStorage() const {
-    std::call_once(storage_once_,
-                   [this] { storage_ = index_->PinStorage(op_ctx_); });
+FmIndexReader::GetStorage(milvus::OpContext* ctx) const {
+    std::call_once(storage_once_, [this, ctx] {
+        storage_ = index_->PinStorage(ctx ? ctx : op_ctx_);
+    });
     return storage_;
 }
 

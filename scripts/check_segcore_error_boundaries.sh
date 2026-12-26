@@ -66,6 +66,8 @@ fail=0
 #                                         across milvus's own C-ABI export tail
 #   ExecOperatorException / ExecDriverException
 #                                         typed, derive from SegcoreError
+#   cachinglayer::PrefetchDeferred        derives from SegcoreError and tells
+#                                         a demand pin to retry admission
 #   folly::Future*                        folly's own control-flow signals,
 #                                         consumed by the futures layer and
 #                                         never projected to a CStatus
@@ -97,6 +99,7 @@ fail=0
 #                                         by the CAUGHT type, slicing a derived
 #                                         SegcoreError back to its base
 ALLOWED_THROW='^(milvus::)?(SegcoreError|ExecOperatorException|ExecDriverException|LoonFFIError)\(|^(milvus::grep::)?GrepError\(|^milvus_storage::ToSegcoreError\(|^folly::Future[A-Za-z]*\(|^std::bad_alloc\(|^;'
+ALLOWED_THROW+='|^(milvus::)?cachinglayer::PrefetchDeferred[({]'
 
 # `throw` is matched anywhere on the line, not just at its start: `if (bad)
 # throw ...;` and `} else throw ...;` are throws too. Line comments are stripped

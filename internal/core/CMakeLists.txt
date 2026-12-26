@@ -421,11 +421,32 @@ ADD_DEFINITIONS(-DBOOST_GEOMETRY_INDEX_DETAIL_EXPERIMENTAL)
 # otherwise cpp code coverage tool will miss src folder
 using_ccache_if_defined(MILVUS_USE_CCACHE)
 add_subdirectory( thirdparty )
-# Fail at configure time rather than silently no-op'ing if the source-built
-# milvus-common include dir was not set (it is defined by the FetchContent
-# wrapper in thirdparty/milvus-common).
-if(NOT MILVUS_COMMON_INCLUDE_DIR)
-    message(FATAL_ERROR "MILVUS_COMMON_INCLUDE_DIR is unset; thirdparty/milvus-common did not configure")
+# A vendored consumer can reset the cached include path or package config
+# during configuration. Tests, vendored consumers, and installed headers must
+# all use the same patched ABI as the source-built milvus-common library.
+get_target_property(common_source_dir milvus-common SOURCE_DIR)
+if(NOT MILVUS_COMMON_INCLUDE_DIR STREQUAL "${common_source_dir}/include")
+    message(FATAL_ERROR "milvus-common header mismatch: ${MILVUS_COMMON_INCLUDE_DIR} "
+                        "does not match the library built from ${common_source_dir}")
+endif()
+get_filename_component(common_dir_real "${milvus-common_DIR}" REALPATH)
+get_filename_component(common_compat_real "${MILVUS_COMMON_COMPAT_DIR}" REALPATH)
+if(NOT milvus-common_DIR OR NOT common_dir_real STREQUAL "${common_compat_real}")
+    message(FATAL_ERROR "milvus-common package mismatch: milvus-common_DIR (${milvus-common_DIR}) "
+                        "does not match the patched compat config ${MILVUS_COMMON_COMPAT_DIR}")
+endif()
+if(TARGET milvus-common::milvus-common)
+    get_target_property(common_ns_link_libs milvus-common::milvus-common INTERFACE_LINK_LIBRARIES)
+    get_target_property(common_ns_include_dirs milvus-common::milvus-common INTERFACE_INCLUDE_DIRECTORIES)
+    if(NOT common_ns_link_libs OR NOT "milvus-common" IN_LIST common_ns_link_libs)
+        message(FATAL_ERROR "milvus-common::milvus-common target mismatch: "
+                            "INTERFACE_LINK_LIBRARIES (${common_ns_link_libs}) does not link "
+                            "the patched source-built milvus-common target")
+    endif()
+    if(NOT common_ns_include_dirs STREQUAL "${MILVUS_COMMON_INCLUDE_DIR}")
+        message(FATAL_ERROR "milvus-common::milvus-common header mismatch: "
+                            "${common_ns_include_dirs} does not match ${MILVUS_COMMON_INCLUDE_DIR}")
+    endif()
 endif()
 include_directories(SYSTEM ${MILVUS_COMMON_INCLUDE_DIR})
 # Vendored projects may set global launch rules while they configure. Their

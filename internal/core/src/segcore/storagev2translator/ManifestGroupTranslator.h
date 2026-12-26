@@ -29,6 +29,7 @@
 #include "NamedType/underlying_functionalities.hpp"
 #include "arrow/record_batch.h"
 #include "arrow/table.h"
+#include "cachinglayer/StreamingTranslator.h"
 #include "cachinglayer/Translator.h"
 #include "cachinglayer/Utils.h"
 #include "common/ChunkTarget.h"
@@ -66,7 +67,8 @@ FetchColumnSizeEstimates(milvus_storage::api::ChunkReader& chunk_reader);
  * translates them into GroupChunk objects for caching.
  */
 class ManifestGroupTranslator
-    : public milvus::cachinglayer::Translator<milvus::GroupChunk> {
+    : public milvus::cachinglayer::Translator<milvus::GroupChunk>,
+      public milvus::cachinglayer::StreamingTranslator<milvus::GroupChunk> {
     using CellResults = std::vector<
         std::pair<cachinglayer::cid_t, std::unique_ptr<value_type>>>;
 
@@ -179,6 +181,12 @@ class ManifestGroupTranslator
     get_cells(milvus::OpContext* ctx,
               const std::vector<milvus::cachinglayer::cid_t>& cids) override;
 
+    folly::coro::Task<void>
+    load_cells(OpContext* ctx,
+               const std::vector<cachinglayer::cid_t>& cids,
+               Publish publish,
+               bool speculative) override;
+
     // Borrows ctx/cids and this translator until all issued loading work drains.
     // Synchronous transport may still block; async transport suspends on I/O.
     folly::coro::Task<CellResults>
@@ -222,17 +230,27 @@ class ManifestGroupTranslator
     using CellResult = std::pair<milvus::cachinglayer::cid_t,
                                  std::unique_ptr<milvus::GroupChunk>>;
 
+    folly::coro::Task<CellResults>
+    load_impl(OpContext* ctx,
+              const std::vector<cachinglayer::cid_t>& cids,
+              Publish publish,
+              bool speculative);
+
     // Awaits admission and HIGH/LOW tasks while retaining synchronous reads.
     folly::coro::Task<CellResults>
     get_cells_legacy(milvus::OpContext* ctx,
                      const std::vector<milvus::cachinglayer::cid_t>& cids,
-                     std::vector<milvus::segcore::CellSpec> cell_specs) const;
+                     std::vector<milvus::segcore::CellSpec> cell_specs,
+                     const Publish& publish,
+                     bool speculative) const;
 
     // Loads cells through the Storage V3 coroutine pipeline.
     folly::coro::Task<CellResults>
     get_cells_via_async_pipeline(
         milvus::OpContext* ctx,
-        std::vector<milvus::segcore::CellSpec> cell_specs) const;
+        std::vector<milvus::segcore::CellSpec> cell_specs,
+        Publish publish,
+        bool speculative) const;
 
     /**
      * @brief Load a cell from multiple Arrow Tables

@@ -160,6 +160,12 @@ using BatchReaderFactory =
 using CellFinalizeFunc = std::function<std::unique_ptr<milvus::GroupChunk>(
     const std::vector<std::shared_ptr<arrow::Table>>& tables, int64_t cid)>;
 
+using CellPublishFunc =
+    std::function<void(int64_t, std::unique_ptr<milvus::GroupChunk>)>;
+
+// Prepares a file_idx lazily on the load pool after batch admission.
+using FilePrepareFunc = std::function<void(size_t file_idx)>;
+
 /**
  * Sort cells by (file_idx, local_rg_offset) and group contiguous cells into
  * batches using memory_limit as the loading-overhead split target. Await
@@ -170,6 +176,8 @@ using CellFinalizeFunc = std::function<std::unique_ptr<milvus::GroupChunk>(
  * Owns specs and callbacks; op_ctx and references captured by callbacks remain
  * borrowed until completion. On failure or cancellation, drains all issued work
  * before propagating the error. Results preserve planned batch order.
+ * A publish callback receives each finalized cell from its worker. Speculative
+ * batches stop submitting when admission is unavailable.
  */
 folly::coro::Task<std::vector<LoadedCellBatch>>
 LoadCellBatchesAsync(milvus::OpContext* op_ctx,
@@ -177,7 +185,10 @@ LoadCellBatchesAsync(milvus::OpContext* op_ctx,
                      BatchReaderFactory reader_factory,
                      int64_t memory_limit,
                      milvus::proto::common::LoadPriority priority,
-                     CellFinalizeFunc finalize_cell);
+                     CellFinalizeFunc finalize_cell,
+                     CellPublishFunc publish = {},
+                     bool speculative = false,
+                     FilePrepareFunc prepare_file = {});
 
 /**
  * Creates a BatchReaderFactory that reads from Parquet files via
@@ -186,6 +197,9 @@ LoadCellBatchesAsync(milvus::OpContext* op_ctx,
  */
 BatchReaderFactory
 MakeFileReaderFactory(PreparedParquetFiles prepared_files);
+
+BatchReaderFactory
+MakeFileReaderFactory(std::shared_ptr<PreparedParquetFiles> prepared_files);
 
 /**
  * Creates a BatchReaderFactory that reads from a ChunkReader via batch

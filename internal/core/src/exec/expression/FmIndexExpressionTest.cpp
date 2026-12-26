@@ -21,8 +21,10 @@
 #include <vector>
 
 #include "common/RegexQuery.h"
+#include "common/PrefetchContext.h"
 #include "common/Schema.h"
 #include "common/Volnitsky.h"
+#include "index/SingleCellIndexStorageTranslator.h"
 #include "index/scalar/fmindex/FmIndexReader.h"
 #include "index/fmindex/FMIndex.h"
 #include "exec/QueryContext.h"
@@ -166,6 +168,102 @@ BuildFmPatternReader(const std::vector<std::string>& rows) {
 }
 
 }  // namespace
+
+TEST(FmIndexExpressionTest, ColdCostProbeUsesHintAndRetriesWithDemand) {
+    using namespace std::chrono_literals;
+    using Storage = index::FmIndexStorage;
+    for (bool fail_probe : {false, true}) {
+        SCOPED_TRACE(fail_probe);
+        const cachinglayer::ResourceUsage limit{16 * 1024 * 1024, 0};
+        cachinglayer::internal::DList list(
+            false, limit, limit, limit, cachinglayer::EvictionConfig{});
+        OpContext demand;
+        folly::CancellationSource stop;
+        int loads = 0;
+        auto load =
+            [&](OpContext* ctx) -> folly::coro::Task<std::unique_ptr<Storage>> {
+            ++loads;
+            EXPECT_EQ(ctx->sequence_id, demand.sequence_id);
+            EXPECT_EQ(ctx->speculative, loads == 1);
+            if (fail_probe && loads == 1) {
+                throw SegcoreError(ErrorCode::FileReadFailed, "cold FM probe");
+            }
+            auto engine = std::make_shared<index::fmindex::FMIndex>();
+            const std::vector<std::string_view> docs{"apple", "banana"};
+            engine->Build(docs, 32);
+            co_return Storage::Create(nullptr,
+                                      std::move(engine),
+                                      TargetBitmap(2, false),
+                                      2,
+                                      DataType::VARCHAR,
+                                      false,
+                                      index::FmIndexStateOrigin::Builder);
+        };
+        auto config = index::test::TestIndexCacheConfig();
+        config.meta.cache_warmup_policy = CacheWarmupPolicy_Disable;
+        config.loaded_usage = {1024 * 1024, 0};
+        auto slot = std::make_shared<cachinglayer::CacheSlot<Storage>>(
+            std::make_unique<index::SingleCellIndexStorageTranslator<Storage>>(
+                config, false, load),
+            &list,
+            true,
+            true,
+            true,
+            5s,
+            5s);
+        auto owner =
+            std::make_shared<index::FmIndex>(slot, DataType::VARCHAR, 2, 1.0);
+        auto loaded = LoadSealedFMMatch(
+            {"apple", "banana"}, {}, false, nullptr, nullptr, false);
+        test::expr_index::InstallIndex(*loaded.segment,
+                                       loaded.varchar_id,
+                                       DataType::VARCHAR,
+                                       {owner,
+                                        owner->CreateReader(nullptr),
+                                        index::families::kFmIndex,
+                                        Config::object(),
+                                        owner->Metadata().caps});
+        auto filter = MakeMatchTypedExpr(loaded.schema,
+                                         loaded.varchar_id,
+                                         "absent",
+                                         false,
+                                         proto::plan::OpType::PrefixMatch);
+        exec::QueryContext query(
+            "fm-prefetch", loaded.segment.get(), 2, MAX_TIMESTAMP);
+        query.set_op_context(&demand);
+        exec::ExecContext exec_ctx(&query);
+        auto compiled =
+            exec::CompileExpressions({filter}, &exec_ctx, {}, false);
+        auto* expr = dynamic_cast<exec::SegmentExpr*>(compiled.at(0).get());
+        ASSERT_NE(expr, nullptr);
+        ASSERT_EQ(loads, 0);
+        {
+            ScopedPrefetchOpContext prefetch(&demand, stop.getToken());
+            EXPECT_EQ(
+                TryPrefetch([&] { expr->PrefetchOnCurrentThread(prefetch); }),
+                !fail_probe);
+        }
+        stop.requestCancellation();
+        ASSERT_EQ(loads, 1);
+        EXPECT_EQ(demand.storage_usage.scanned_total_bytes.load(),
+                  fail_probe ? 0 : config.storage_bytes);
+        // The guard either retained a usable reader or left path selection
+        // retryable. No operation can borrow the now-destroyed hint.
+        exec::EvalCtx eval(&exec_ctx);
+        VectorPtr result;
+        expr->Eval(eval, result);
+        ASSERT_EQ(expr->GetExecPath(), exec::ExprExecPath::ScalarIndex);
+        auto column = std::dynamic_pointer_cast<ColumnVector>(result);
+        ASSERT_NE(column, nullptr);
+        EXPECT_EQ(
+            TargetBitmapView(column->GetRawData(), column->size()).count(), 0);
+        EXPECT_EQ(loads, fail_probe ? 2 : 1);
+        EXPECT_EQ(demand.storage_usage.scanned_cold_bytes.load(),
+                  config.storage_bytes);
+        EXPECT_EQ(demand.storage_usage.scanned_total_bytes.load(),
+                  config.storage_bytes);
+    }
+}
 
 TEST(FmIndexExpressionTest, DeclinedOperationsFallBackToRawScan) {
     const std::vector<std::string> data{

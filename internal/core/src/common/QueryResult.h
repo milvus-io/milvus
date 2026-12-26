@@ -416,6 +416,9 @@ struct SearchResult {
         vector_iterators_;
     // record the storage usage in search
     StorageCost search_storage_cost_;
+    // Originating request sequence_id so later stages (e.g. FillPrimaryKeys,
+    // FillTargetEntry) can claim cold misses prefetched in the filter stage.
+    uint64_t op_sequence_id_{0};
 
     bool element_level_{false};
     // Execution features seen while producing this result, moved into the
@@ -452,6 +455,10 @@ struct RetrieveResult {
     bool has_more_result = true;
     // record the storage usage in retrieve
     StorageCost retrieve_storage_cost_;
+    // Originating filter-stage sequence_id so FillTargetEntry / FillOrderByResult
+    // can claim cold misses prefetched during filtering while keeping stage
+    // counters independent.
+    uint64_t op_sequence_id_{0};
 
     // Element-level query support
     // When element_level_ is true:

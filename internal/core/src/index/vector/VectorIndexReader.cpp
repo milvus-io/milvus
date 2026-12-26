@@ -260,6 +260,14 @@ VectorIndex::CancelWarmup() const {
         cached->slot->CancelWarmup();
 }
 
+bool
+VectorIndex::IsCached() const {
+    if (const auto* cached = std::get_if<CachedEngine>(&engine_)) {
+        return cached->slot->IsCached(0);
+    }
+    return true;
+}
+
 IIndexReaderBasePtr
 VectorIndex::CreateReader(milvus::OpContext* op_ctx) const {
     return IIndexReaderBasePtr(
@@ -267,8 +275,18 @@ VectorIndex::CreateReader(milvus::OpContext* op_ctx) const {
 }
 
 void
-VectorIndexReader::Prefetch() const {
-    (void)GetEngine();
+VectorIndexReader::Prefetch(milvus::OpContext* ctx) const {
+    auto* context = ctx ? ctx : op_ctx_;
+    if (context && context->speculative && !context->retain_prefetch_pin) {
+        // The vector warmer uses a temporary reader. The search acquires
+        // its own pin and may need to retry a deferred load.
+        if (const auto* cached =
+                std::get_if<VectorIndex::CachedEngine>(&index_->engine_)) {
+            cached->slot->PrefetchCells(context, {0});
+        }
+        return;
+    }
+    (void)GetEngine(ctx);
 }
 
 VectorIndexReader::VectorIndexReader(KnowhereEngine engine)

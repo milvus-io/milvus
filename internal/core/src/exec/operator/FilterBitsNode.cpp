@@ -243,22 +243,6 @@ PhyFilterBitsNode::EnsureDeferredFilterAdmitted() {
 }
 
 void
-PhyFilterBitsNode::PrefetchAsync(
-    const std::shared_ptr<folly::CPUThreadPoolExecutor> prefetch_pool) {
-    if (query_context_->get_search_info().in_filter_execution) {
-        try {
-            EnsureDeferredFilterAdmitted();
-        } catch (...) {
-            deferred_admission_checked_ = false;
-            return;
-        }
-    }
-    if (query_context_->offset_predicate == nullptr && exprs_ != nullptr) {
-        exprs_->PrefetchAsync(prefetch_pool);
-    }
-}
-
-void
 PhyFilterBitsNode::AddInput(RowVectorPtr& input) {
     input_ = std::move(input);
 }
@@ -275,6 +259,42 @@ PhyFilterBitsNode::AllInputProcessed() {
 bool
 PhyFilterBitsNode::IsFinished() {
     return AllInputProcessed();
+}
+
+void
+PhyFilterBitsNode::PrefetchAsync(const PrefetchExecutor& pool,
+                                 const folly::CancellationToken& token) {
+    auto* segment = query_context_->get_segment();
+    if (need_process_rows_ == 0 || segment->type() == SegmentType::Growing) {
+        return;
+    }
+    if (query_context_->get_search_info().in_filter_execution) {
+        try {
+            EnsureDeferredFilterAdmitted();
+        } catch (...) {
+            deferred_admission_checked_ = false;
+            return;
+        }
+    }
+    if (query_context_->offset_predicate != nullptr || exprs_ == nullptr) {
+        return;
+    }
+    bool cached = false;
+    if (enable_expr_cache_ && expr_cache_key_.has_value() &&
+        ExprResCacheManager::IsEnabled()) {
+        RunExprCacheBestEffort([&] {
+            auto* snapshot = query_context_->get_read_snapshot().get();
+            if (ExprCacheHelper::HasCacheIdentity(segment, snapshot)) {
+                cached = ExprResCacheManager::Instance().HasCachedResult(
+                    ExprCacheHelper::MakeKey(
+                        segment, snapshot, *expr_cache_key_),
+                    need_process_rows_);
+            }
+        });
+    }
+    if (!cached) {
+        exprs_->PrefetchAsync(pool, token);
+    }
 }
 
 RowVectorPtr
@@ -359,6 +379,9 @@ PhyFilterBitsNode::GetOutput() {
             MarkFeature(
                 query_context_->get_plan_options().feature_recorder.get(),
                 FeatureBit::ExprCacheHit);
+            if (exprs_ != nullptr) {
+                exprs_->CancelPrefetch();
+            }
             if (recording) {
                 span.SetAttribute("cache_hit", true);
                 const auto cached = std::static_pointer_cast<ColumnVector>(

@@ -37,6 +37,14 @@
 
 namespace milvus::query {
 
+static StorageCost
+logical_storage_cost(const OpContext& ctx) {
+    StorageCost cost;
+    cost.scanned_remote_bytes = ctx.storage_usage.scanned_cold_bytes.load();
+    cost.scanned_total_bytes = ctx.storage_usage.scanned_total_bytes.load();
+    return cost;
+}
+
 static SearchResult
 empty_search_result(int64_t num_queries, bool element_level = false) {
     SearchResult final_result;
@@ -332,6 +340,9 @@ ExecPlanNodeVisitor::setupRetrieveResult(
     tmp_retrieve_result.element_level_ =
         dynamic_cast<const plan::ElementFilterBitsNode*>(
             node.plannodes_.get()) != nullptr;
+    tmp_retrieve_result.retrieve_storage_cost_ =
+        logical_storage_cost(op_context);
+    tmp_retrieve_result.op_sequence_id_ = op_context.sequence_id;
     if (result == nullptr) {
         // Return empty field_data arrays with correct schema (0 rows, N columns)
         // to ensure result structure matches the expected output type.
@@ -430,10 +441,6 @@ ExecPlanNodeVisitor::setupRetrieveResult(
         }
         retrieve_result_opt_ = std::move(tmp_retrieve_result);
     }
-    retrieve_result_opt_->retrieve_storage_cost_.scanned_remote_bytes =
-        op_context.storage_usage.scanned_cold_bytes.load();
-    retrieve_result_opt_->retrieve_storage_cost_.scanned_total_bytes =
-        op_context.storage_usage.scanned_total_bytes.load();
 }
 
 void
@@ -513,6 +520,9 @@ ExecPlanNodeVisitor::visit(VectorPlanNode& node) {
             query_context->set_op_context(&op_context);
 
             auto result = ExecuteTask(plan_fragment, query_context);
+            filter_only_result.search_storage_cost_ =
+                logical_storage_cost(op_context);
+            filter_only_result.op_sequence_id_ = op_context.sequence_id;
 
             if (result != nullptr && !result->childrens().empty()) {
                 auto col_vec = std::dynamic_pointer_cast<ColumnVector>(
@@ -594,10 +604,11 @@ ExecPlanNodeVisitor::visit(VectorPlanNode& node) {
             search_result_opt_->scan_feature_bits_);
     }
     search_result_opt_->read_snapshot_ = query_context->get_read_snapshot();
-    search_result_opt_->search_storage_cost_.scanned_remote_bytes =
-        op_context.storage_usage.scanned_cold_bytes.load();
-    search_result_opt_->search_storage_cost_.scanned_total_bytes =
-        op_context.storage_usage.scanned_total_bytes.load();
+    // A detached warmer can still finish after an empty result. Its physical
+    // bytes are reported independently and never mutate the response.
+    query_context->MarkSearchResultSampled();
+    search_result_opt_->search_storage_cost_ = logical_storage_cost(op_context);
+    search_result_opt_->op_sequence_id_ = op_context.sequence_id;
 }
 
 }  // namespace milvus::query

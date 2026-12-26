@@ -15,6 +15,7 @@
 // limitations under the License.
 
 #include "segcore/storagev2translator/AsyncLoadPipeline.h"
+#include "cachinglayer/StreamingTranslator.h"
 
 #include <algorithm>
 #include <chrono>
@@ -53,11 +54,75 @@ struct AsyncReadWindow {
     size_t budget_bytes{0};
 };
 
+class ScopedLoadAdmission {
+ public:
+    ScopedLoadAdmission() = default;
+    explicit ScopedLoadAdmission(cachinglayer::LoadAdmissionLease lease)
+        : lease_(std::move(lease)) {
+    }
+    ScopedLoadAdmission(cachinglayer::LoadAdmissionController* controller,
+                        cachinglayer::LoadAdmissionRequest request)
+        : controller_(controller), request_(request) {
+    }
+    ScopedLoadAdmission(const ScopedLoadAdmission&) = delete;
+    ScopedLoadAdmission&
+    operator=(const ScopedLoadAdmission&) = delete;
+    ScopedLoadAdmission(ScopedLoadAdmission&& other) noexcept
+        : lease_(std::move(other.lease_)),
+          controller_(std::exchange(other.controller_, nullptr)),
+          request_(other.request_) {
+    }
+    ScopedLoadAdmission&
+    operator=(ScopedLoadAdmission&& other) noexcept {
+        if (this != &other) {
+            Release();
+            lease_ = std::move(other.lease_);
+            controller_ = std::exchange(other.controller_, nullptr);
+            request_ = other.request_;
+        }
+        return *this;
+    }
+    ~ScopedLoadAdmission() {
+        Release();
+    }
+
+    void
+    Release() {
+        lease_.Release();
+        if (auto* controller = std::exchange(controller_, nullptr)) {
+            controller->Release(request_);
+        }
+    }
+
+ private:
+    cachinglayer::LoadAdmissionLease lease_;
+    cachinglayer::LoadAdmissionController* controller_{nullptr};
+    cachinglayer::LoadAdmissionRequest request_{};
+};
+
 std::vector<AsyncReadWindow>
 BuildAsyncReadWindows(const std::vector<CellSpec>& cells,
                       size_t read_window_bytes);
 
 using RecordBatches = std::vector<std::shared_ptr<arrow::RecordBatch>>;
+
+bool
+IsCancellationException(const std::exception_ptr& failure) {
+    if (!failure) {
+        return false;
+    }
+    try {
+        std::rethrow_exception(failure);
+    } catch (const SegcoreError& error) {
+        return error.get_error_code() == ErrorCode::FollyCancel;
+    } catch (const folly::OperationCancelled&) {
+        return true;
+    } catch (const folly::FutureCancellation&) {
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
 
 // Stores the first window failure and propagates cancellation to peer windows.
 class WindowFailureState {
@@ -67,28 +132,35 @@ class WindowFailureState {
         return cancellation_source_.getToken();
     }
 
-    // Publishes the first exception before cancelling outstanding work.
+    // Publishes the first non-cancellation exception (falling back to the
+    // first cancellation exception) before cancelling outstanding work.
     void
     RecordAndCancel(std::exception_ptr failure) {
-        {
+        if (failure) {
+            const bool is_cancel = IsCancellationException(failure);
             std::lock_guard lock(mutex_);
-            if (!first_failure_) {
+            if (is_cancel) {
+                if (!first_cancel_failure_) {
+                    first_cancel_failure_ = std::move(failure);
+                }
+            } else if (!first_failure_) {
                 first_failure_ = std::move(failure);
             }
         }
         cancellation_source_.requestCancellation();
     }
 
-    // Returns the first recorded exception, if any.
+    // Returns the first real failure if any, else the first cancellation.
     [[nodiscard]] std::exception_ptr
     FirstFailure() const {
         std::lock_guard lock(mutex_);
-        return first_failure_;
+        return first_failure_ ? first_failure_ : first_cancel_failure_;
     }
 
  private:
     mutable std::mutex mutex_;
     std::exception_ptr first_failure_;
+    std::exception_ptr first_cancel_failure_;
     folly::CancellationSource cancellation_source_;
 };
 
@@ -141,7 +213,7 @@ folly::coro::Task<void>
 FinalizeWindowAsync(const int64_t segment_id,
                     AsyncReadWindow window,
                     std::shared_ptr<const CellReadCallback> consume_cell,
-                    cachinglayer::LoadAdmissionLease lease,
+                    ScopedLoadAdmission lease,
                     RecordBatches batches,
                     std::shared_ptr<WindowFailureState> failure_state) {
     try {
@@ -168,7 +240,7 @@ LoadWindowAsync(const int64_t segment_id,
                 std::shared_ptr<milvus_storage::api::ChunkReader> chunk_reader,
                 AsyncReadWindow window,
                 std::shared_ptr<const CellReadCallback> consume_cell,
-                cachinglayer::LoadAdmissionLease lease,
+                ScopedLoadAdmission lease,
                 std::function<folly::Executor::KeepAlive<>()>
                     finalization_executor_provider,
                 const LoadSchedulingPriority load_priority,
@@ -181,11 +253,18 @@ LoadWindowAsync(const int64_t segment_id,
 
         auto batches_result = co_await chunk_reader->get_chunks_async(
             window.chunk_indices, /*parallelism=*/1);
-        CheckCancellationToken(
-            cancellation_token, segment_id, "AsyncLoadPipeline::read");
         if (!batches_result.ok()) {
+            if (batches_result.status().IsCancelled()) {
+                ThrowInfo(
+                    ErrorCode::FollyCancel,
+                    "AsyncLoadPipeline::read cancelled for segment {}: {}",
+                    segment_id,
+                    batches_result.status().ToString());
+            }
             throw milvus_storage::ToSegcoreError(batches_result.status());
         }
+        CheckCancellationToken(
+            cancellation_token, segment_id, "AsyncLoadPipeline::read");
         auto batches = std::move(batches_result).ValueOrDie();
         if (batches.size() != window.chunk_indices.size()) {
             ThrowInfo(ErrorCode::DataFormatBroken,
@@ -238,7 +317,9 @@ ReadCellsAsyncImpl(
     std::function<folly::Executor::KeepAlive<>()>
         finalization_executor_provider,
     const LoadSchedulingPriority load_priority,
-    folly::CancellationToken context_cancellation_token) {
+    folly::CancellationToken context_cancellation_token,
+    folly::CancellationToken prefetch_stop_token,
+    bool speculative) {
     const auto caller_cancellation_token =
         co_await folly::coro::co_current_cancellation_token;
     const auto cancellation_token = folly::cancellation_token_merge(
@@ -288,10 +369,15 @@ ReadCellsAsyncImpl(
     const auto window_failure_state = std::make_shared<WindowFailureState>();
     const auto window_cancellation_token = folly::cancellation_token_merge(
         cancellation_token, window_failure_state->GetCancellationToken());
+    bool deferred = false;
     folly::coro::AsyncScope scope;
     const bool debug_logging_enabled = VLOG_IS_ON(GLOG_DEBUG);
     try {
         for (size_t i = 0; i < windows.size(); ++i) {
+            if (speculative && prefetch_stop_token.isCancellationRequested()) {
+                deferred = true;
+                break;
+            }
             std::chrono::steady_clock::time_point admission_start;
             if (debug_logging_enabled) {
                 admission_start = std::chrono::steady_clock::now();
@@ -303,11 +389,22 @@ ReadCellsAsyncImpl(
                     windows[i].budget_bytes,
                     priority_name);
             }
-            auto lease = co_await admission.AcquireAsync(
-                {windows[i].budget_bytes, 1},
-                load_priority,
-                window_cancellation_token,
-                storage::GetLoadSequence(work_executor.get()));
+            const cachinglayer::LoadAdmissionRequest request{
+                windows[i].budget_bytes, 1};
+            ScopedLoadAdmission lease;
+            if (speculative) {
+                if (!admission.TryAcquire(request, load_priority)) {
+                    deferred = true;
+                    break;
+                }
+                lease = ScopedLoadAdmission(&admission, request);
+            } else {
+                lease = ScopedLoadAdmission(co_await admission.AcquireAsync(
+                    request,
+                    load_priority,
+                    window_cancellation_token,
+                    storage::GetLoadSequence(work_executor.get())));
+            }
             if (debug_logging_enabled) {
                 const auto admission_wait_us =
                     std::chrono::duration_cast<std::chrono::microseconds>(
@@ -342,10 +439,13 @@ ReadCellsAsyncImpl(
     }
 
     co_await scope.joinAsync();
-    CheckCancellationToken(
-        cancellation_token, segment_id, "AsyncLoadPipeline::complete");
     if (const auto failure = window_failure_state->FirstFailure()) {
         std::rethrow_exception(failure);
+    }
+    CheckCancellationToken(
+        cancellation_token, segment_id, "AsyncLoadPipeline::complete");
+    if (deferred) {
+        throw cachinglayer::PrefetchDeferred();
     }
     co_return;
 }
@@ -452,6 +552,8 @@ ReadCellsAsync(const milvus::OpContext* ctx,
             std::move(options.finalization_executor_provider);
         const auto context_cancellation_token =
             ctx ? ctx->cancellation_token : folly::CancellationToken{};
+        const auto prefetch_stop_token =
+            ctx ? ctx->prefetch_stop_token : folly::CancellationToken{};
 
         return detail::ClassifyAsyncLoadExceptions(
             ReadCellsAsyncImpl(std::move(cells),
@@ -462,7 +564,9 @@ ReadCellsAsync(const milvus::OpContext* ctx,
                                std::move(executor_keep_alive),
                                std::move(finalization_executor_provider),
                                priority,
-                               context_cancellation_token));
+                               context_cancellation_token,
+                               prefetch_stop_token,
+                               options.speculative));
     } catch (...) {
         detail::RethrowAsyncLoadException();
     }
@@ -483,14 +587,17 @@ LoadCellsAsync(const milvus::OpContext* ctx,
                std::vector<CellSpec> cells,
                std::shared_ptr<milvus_storage::api::ChunkReader> chunk_reader,
                CellFinalizeFunc finalize_cell,
-               AsyncLoadPipelineOptions options) {
+               AsyncLoadPipelineOptions options,
+               CellPublishFunc publish) {
     try {
         AssertInfo(static_cast<bool>(finalize_cell),
                    "[StorageV3] async load requires a cell finalizer");
-        auto results =
-            std::make_shared<std::vector<AsyncCellResult>>(cells.size());
+        auto results = std::make_shared<std::vector<AsyncCellResult>>(
+            publish ? 0 : cells.size());
         auto consume =
-            [results, finalize_cell = std::move(finalize_cell)](
+            [results,
+             finalize_cell = std::move(finalize_cell),
+             publish = std::move(publish)](
                 std::span<std::shared_ptr<arrow::RecordBatch>> batches,
                 const CellSpec& cell,
                 size_t request_index) {
@@ -509,6 +616,10 @@ LoadCellsAsync(const milvus::OpContext* ctx,
                     chunk != nullptr,
                     "[StorageV3] async finalizer returned null for cell {}",
                     cell.cid);
+                if (publish) {
+                    publish(cell.cid, std::move(chunk));
+                    return;
+                }
                 (*results)[request_index] = {
                     static_cast<milvus::cachinglayer::cid_t>(cell.cid),
                     std::move(chunk)};
