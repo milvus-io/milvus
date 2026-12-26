@@ -22,8 +22,12 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/bytedance/mockey"
+	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/hook"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
@@ -66,6 +70,29 @@ func TestHookInitLogError(t *testing.T) {
 		initOnce = sync.Once{}
 		InitOnceHook()
 	})
+}
+
+func TestInitHookKeepsDefaultsOnExtensionLoadFailure(t *testing.T) {
+	paramtable.Init()
+	installHook(t, nil)
+	p := paramtable.Get()
+	require.NoError(t, p.Save(p.ProxyCfg.SoPath.Key, "hook.so"))
+	t.Cleanup(func() { p.Reset(p.ProxyCfg.SoPath.Key) })
+
+	h := &initRecordingHook{}
+	loadErr := errors.New("missing MilvusExtension")
+	hookPatch := mockey.MockGeneric(LoadPlugin[hook.Hook]).Return(h, nil).Build()
+	defer hookPatch.UnPatch()
+	extPatch := mockey.MockGeneric(LoadPlugin[hook.Extension]).Return(nil, loadErr).Build()
+	defer extPatch.UnPatch()
+	watch := mockey.Mock(watchHookConfigReload).Return().Build()
+	defer watch.UnPatch()
+
+	require.ErrorIs(t, initHook(), loadErr)
+	assert.Zero(t, h.initCount())
+	assert.Zero(t, watch.Times())
+	assert.IsType(t, DefaultHook{}, hoo.Load().(hookContainer).hook)
+	assert.IsType(t, DefaultExtension{}, extension.Load().(extensionContainer).extension)
 }
 
 func TestDefaultHook(t *testing.T) {

@@ -171,14 +171,19 @@ func TestHookStartupFailureLogsProtectConfig(t *testing.T) {
 	t.Cleanup(func() { paramtable.GetHookParams().Save(key, "") })
 	require.NoError(t, params.Save(params.ProxyCfg.SoPath.Key, "hook.so"))
 	t.Cleanup(func() { params.Reset(params.ProxyCfg.SoPath.Key) })
+	var initCalled bool
 	h := configErrorHook{init: func(values map[string]string) error {
+		initCalled = true
 		require.Equal(t, canary, values["opaquesetting"])
 		return merr.WrapErrServiceUnavailableMsg("cannot load %s", values["opaquesetting"])
 	}}
 	patch := mockey.MockGeneric(LoadPlugin[hook.Hook]).Return(h, nil).Build()
 	defer patch.UnPatch()
+	extPatch := mockey.MockGeneric(LoadPlugin[hook.Extension]).Return(DefaultExtension{}, nil).Build()
+	defer extPatch.UnPatch()
 	for _, panicOnError := range []string{"true", "false"} {
 		t.Run(panicOnError, func(t *testing.T) {
+			initCalled = false
 			require.NoError(t, params.Save(params.CommonCfg.PanicWhenPluginFail.Key, panicOnError))
 			t.Cleanup(func() { params.Reset(params.CommonCfg.PanicWhenPluginFail.Key) })
 			sink := mlog.CaptureGlobalLogs(t, &mlog.Config{Level: "debug"})
@@ -189,6 +194,7 @@ func TestHookStartupFailureLogsProtectConfig(t *testing.T) {
 				assert.NotPanics(t, InitOnceHook)
 				assert.IsType(t, DefaultHook{}, GetHook(), "disabled failure panic retains the default hook")
 			}
+			assert.True(t, initCalled, "the failure must come from hook.Init")
 			assert.Contains(t, sink.String(), "fail to init hook")
 			assert.NotContains(t, sink.String(), canary)
 		})

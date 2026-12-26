@@ -131,17 +131,18 @@ func initHook() error {
 		return err
 	}
 
-	if err = hookVal.Init(paramtable.GetHookParams().SoConfig.GetValue()); err != nil {
-		return merr.Wrap(err, "fail to init configs for the hook")
-	}
-	storeHook((hookVal))
-	watchHookConfigReload()
-
+	// Resolve both symbols before Init so an incomplete plugin leaves the defaults in place.
 	extVal, err := LoadPlugin[hook.Extension](path, "MilvusExtension")
 	if err != nil {
 		return err
 	}
+
+	if err = hookVal.Init(paramtable.GetHookParams().SoConfig.GetValue()); err != nil {
+		return merr.Wrap(err, "fail to init configs for the hook")
+	}
+	storeHook(hookVal)
 	storeExtension(extVal)
+	watchHookConfigReload()
 
 	return nil
 }
