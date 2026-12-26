@@ -421,7 +421,6 @@ rootCoord:
 
 # Related configuration of proxy, used to validate client requests and reduce the returned results.
 proxy:
-  defaultLoadPriority: HIGH # Default priority for LoadCollection and LoadPartitions when priority is omitted or blank. Set HIGH (default) or LOW on all proxies. Changes apply to subsequent requests.
   reduceStream:
     enabled: false # Enable streaming reduction for eligible Query, Search, and Hybrid Search requests.
     chunkBytes: 262144 # Target reducible-payload bytes per Chunk for streaming reduction.
