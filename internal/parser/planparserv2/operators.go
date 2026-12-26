@@ -79,20 +79,16 @@ func newNonNaNFloat(v float64) (*planpb.GenericValue, error) {
 }
 
 func Add(a, b *planpb.GenericValue) (*ExprWithType, error) {
+	if err := validateNumericOperands("add", a, b); err != nil {
+		return nil, err
+	}
+
 	ret := &ExprWithType{
 		expr: &planpb.Expr{
 			Expr: &planpb.Expr_ValueExpr{
 				ValueExpr: &planpb.ValueExpr{},
 			},
 		},
-	}
-
-	if IsBool(a) || IsBool(b) {
-		return nil, merr.WrapErrQueryPlanMsg("add cannot apply on bool field")
-	}
-
-	if IsString(a) || IsString(b) {
-		return nil, merr.WrapErrQueryPlanMsg("add cannot apply on string field")
 	}
 
 	aFloat, bFloat, aInt, bInt := IsFloating(a), IsFloating(b), IsInteger(a), IsInteger(b)
@@ -128,20 +124,16 @@ func Add(a, b *planpb.GenericValue) (*ExprWithType, error) {
 }
 
 func Subtract(a, b *planpb.GenericValue) (*ExprWithType, error) {
+	if err := validateNumericOperands("subtract", a, b); err != nil {
+		return nil, err
+	}
+
 	ret := &ExprWithType{
 		expr: &planpb.Expr{
 			Expr: &planpb.Expr_ValueExpr{
 				ValueExpr: &planpb.ValueExpr{},
 			},
 		},
-	}
-
-	if IsBool(a) || IsBool(b) {
-		return nil, merr.WrapErrQueryPlanMsg("subtract cannot apply on bool field")
-	}
-
-	if IsString(a) || IsString(b) {
-		return nil, merr.WrapErrQueryPlanMsg("subtract cannot apply on string field")
 	}
 
 	aFloat, bFloat, aInt, bInt := IsFloating(a), IsFloating(b), IsInteger(a), IsInteger(b)
@@ -177,20 +169,16 @@ func Subtract(a, b *planpb.GenericValue) (*ExprWithType, error) {
 }
 
 func Multiply(a, b *planpb.GenericValue) (*ExprWithType, error) {
+	if err := validateNumericOperands("multiply", a, b); err != nil {
+		return nil, err
+	}
+
 	ret := &ExprWithType{
 		expr: &planpb.Expr{
 			Expr: &planpb.Expr_ValueExpr{
 				ValueExpr: &planpb.ValueExpr{},
 			},
 		},
-	}
-
-	if IsBool(a) || IsBool(b) {
-		return nil, merr.WrapErrQueryPlanMsg("multiply cannot apply on bool field")
-	}
-
-	if IsString(a) || IsString(b) {
-		return nil, merr.WrapErrQueryPlanMsg("multiply cannot apply on string field")
 	}
 
 	aFloat, bFloat, aInt, bInt := IsFloating(a), IsFloating(b), IsInteger(a), IsInteger(b)
@@ -225,21 +213,25 @@ func Multiply(a, b *planpb.GenericValue) (*ExprWithType, error) {
 	return ret, nil
 }
 
+// Reject nonnumeric constants before protobuf getters can turn them into zeros.
+func validateNumericOperands(op string, a, b *planpb.GenericValue) error {
+	if !IsNumber(a) || !IsNumber(b) {
+		return merr.WrapErrQueryPlanMsg("%s requires numeric operands", op)
+	}
+	return nil
+}
+
 func Divide(a, b *planpb.GenericValue) (*ExprWithType, error) {
+	if err := validateNumericOperands("divide", a, b); err != nil {
+		return nil, err
+	}
+
 	ret := &ExprWithType{
 		expr: &planpb.Expr{
 			Expr: &planpb.Expr_ValueExpr{
 				ValueExpr: &planpb.ValueExpr{},
 			},
 		},
-	}
-
-	if IsBool(a) || IsBool(b) {
-		return nil, merr.WrapErrQueryPlanMsg("divide cannot apply on bool field")
-	}
-
-	if IsString(a) || IsString(b) {
-		return nil, merr.WrapErrQueryPlanMsg("divide cannot apply on string field")
 	}
 
 	aFloat, bFloat, aInt, bInt := IsFloating(a), IsFloating(b), IsInteger(a), IsInteger(b)
@@ -313,20 +305,16 @@ func Modulo(a, b *planpb.GenericValue) (*ExprWithType, error) {
 }
 
 func Power(a, b *planpb.GenericValue) (*ExprWithType, error) {
+	if err := validateNumericOperands("power", a, b); err != nil {
+		return nil, err
+	}
+
 	ret := &ExprWithType{
 		expr: &planpb.Expr{
 			Expr: &planpb.Expr_ValueExpr{
 				ValueExpr: &planpb.ValueExpr{},
 			},
 		},
-	}
-
-	if IsBool(a) || IsBool(b) {
-		return nil, merr.WrapErrQueryPlanMsg("power cannot apply on bool field")
-	}
-
-	if IsString(a) || IsString(b) {
-		return nil, merr.WrapErrQueryPlanMsg("power cannot apply on string field")
 	}
 
 	aFloat, bFloat, aInt, bInt := IsFloating(a), IsFloating(b), IsInteger(a), IsInteger(b)
