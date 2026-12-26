@@ -141,6 +141,7 @@ struct MmapConfig {
     bool vector_index_enable_mmap;
     bool vector_field_enable_mmap;
     bool mmap_populate;
+    bool mmap_writeback{false};
     bool
     GetEnableGrowingMmap() const {
         return growing_enable_mmap;
@@ -205,7 +206,8 @@ struct MmapConfig {
            << ", vector_index_enable_mmap=" << std::boolalpha
            << vector_index_enable_mmap
            << ", vector_field_enable_mmap=" << std::boolalpha
-           << vector_field_enable_mmap << "]";
+           << vector_field_enable_mmap << ", mmap_populate=" << mmap_populate
+           << ", mmap_writeback=" << mmap_writeback << "]";
         return ss.str();
     }
 };

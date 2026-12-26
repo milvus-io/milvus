@@ -30,6 +30,9 @@ InitLocalChunkManagerSingleton(const char* path);
 CStatus
 InitRemoteChunkManagerSingleton(CStorageConfig c_storage_config);
 
+void
+SetMmapWriteback(bool enabled);
+
 CStatus
 InitMmapManager(CMmapConfig c_mmap_config);
 

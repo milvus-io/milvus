@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"math"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/cockroachdb/errors"
@@ -2354,13 +2355,21 @@ func (t *loadCollectionTask) PreExecute(ctx context.Context) error {
 	return nil
 }
 
-func (t *loadCollectionTask) GetLoadPriority() commonpb.LoadPriority {
-	loadPriority := commonpb.LoadPriority_HIGH
-	loadPriorityStr, ok := t.LoadParams[LoadPriorityName]
-	if ok && loadPriorityStr == "low" {
-		loadPriority = commonpb.LoadPriority_LOW
+func resolveLoadPriority(ctx context.Context, raw string) commonpb.LoadPriority {
+	priority := strings.TrimSpace(raw)
+	if priority == "" {
+		priority = paramtable.Get().ProxyCfg.DefaultLoadPriority.GetValue()
 	}
-	return loadPriority
+	switch {
+	case strings.EqualFold(priority, "low"):
+		return commonpb.LoadPriority_LOW
+	case strings.EqualFold(priority, "high"):
+		return commonpb.LoadPriority_HIGH
+	default:
+		// Preserve the 2.6 fallback for older clients even when the default is LOW.
+		log.Ctx(ctx).RatedWarn(10, "Unsupported load priority, falling back to HIGH")
+		return commonpb.LoadPriority_HIGH
+	}
 }
 
 func (t *loadCollectionTask) Execute(ctx context.Context) (err error) {
@@ -2436,7 +2445,7 @@ func (t *loadCollectionTask) Execute(ctx context.Context) (err error) {
 		Refresh:        t.Refresh,
 		ResourceGroups: t.ResourceGroups,
 		LoadFields:     loadFields,
-		Priority:       t.GetLoadPriority(),
+		Priority:       resolveLoadPriority(ctx, t.LoadParams[LoadPriorityName]),
 	}
 	log.Info("send LoadCollectionRequest to query coordinator",
 		zap.Any("schema", request.Schema),
@@ -2625,15 +2634,6 @@ func (t *loadPartitionsTask) PreExecute(ctx context.Context) error {
 	return nil
 }
 
-func (t *loadPartitionsTask) GetLoadPriority() commonpb.LoadPriority {
-	loadPriority := commonpb.LoadPriority_HIGH
-	loadPriorityStr, ok := t.LoadParams[LoadPriorityName]
-	if ok && loadPriorityStr == "low" {
-		loadPriority = commonpb.LoadPriority_LOW
-	}
-	return loadPriority
-}
-
 func (t *loadPartitionsTask) Execute(ctx context.Context) error {
 	var partitionIDs []int64
 	collID, err := globalMetaCache.GetCollectionID(ctx, t.GetDbName(), t.CollectionName)
@@ -2712,7 +2712,7 @@ func (t *loadPartitionsTask) Execute(ctx context.Context) error {
 		Refresh:        t.Refresh,
 		ResourceGroups: t.ResourceGroups,
 		LoadFields:     loadFields,
-		Priority:       t.GetLoadPriority(),
+		Priority:       resolveLoadPriority(ctx, t.LoadParams[LoadPriorityName]),
 	}
 	log.Info("send LoadPartitionRequest to query coordinator",
 		zap.Any("schema", request.Schema),
