@@ -21,6 +21,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
@@ -302,4 +303,34 @@ func TestFillMetricsWithNodes_StreamingNodeRelabel(t *testing.T) {
 		assert.Len(t, topo.ConnectedNodes, 1)
 		assert.Equal(t, typeutil.QueryNodeRole, topo.ConnectedNodes[0].Type)
 	})
+}
+
+func TestQueryNodeMetricsRetainFailedNodeIDs(t *testing.T) {
+	cluster := session.NewMockCluster(t)
+	nodes := session.NewNodeManager()
+	server := &Server{cluster: cluster, nodeMgr: nodes}
+	req := &milvuspb.GetMetricsRequest{}
+	for id := int64(10); id < 14; id++ {
+		nodes.Add(session.NewNodeInfo(session.ImmutableNodeInfo{NodeID: id}))
+	}
+	cluster.EXPECT().GetMetrics(mock.Anything, int64(10), req).Return(nil, context.DeadlineExceeded)
+	cluster.EXPECT().GetMetrics(mock.Anything, int64(11), req).Return(&milvuspb.GetMetricsResponse{
+		Status: &commonpb.Status{ErrorCode: commonpb.ErrorCode_UnexpectedError, Reason: "unavailable"},
+	}, nil)
+	cluster.EXPECT().GetMetrics(mock.Anything, int64(12), req).Return(&milvuspb.GetMetricsResponse{Response: "invalid JSON"}, nil)
+	healthy := metricsinfo.QueryNodeInfos{BaseComponentInfos: metricsinfo.BaseComponentInfos{ID: 13}}
+	payload, err := json.Marshal(healthy)
+	require.NoError(t, err)
+	cluster.EXPECT().GetMetrics(mock.Anything, int64(13), req).Return(&milvuspb.GetMetricsResponse{Response: string(payload)}, nil)
+
+	topo := &metricsinfo.QueryClusterTopology{}
+	server.fillMetricsWithNodes(topo, server.tryGetNodesMetrics(context.Background(), req, nodes.GetAll()...))
+	failed := make(map[int64]bool)
+	for _, node := range topo.ConnectedNodes {
+		failed[node.ID] = node.HasError
+		if node.HasError {
+			require.NotEmpty(t, node.ErrorReason)
+		}
+	}
+	require.Equal(t, map[int64]bool{10: true, 11: true, 12: true, 13: false}, failed)
 }
