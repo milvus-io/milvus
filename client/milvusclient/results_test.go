@@ -248,6 +248,34 @@ func (s *ResultSetSuite) TestResultsetUnmarshalNullablePointer() {
 	s.Nil(receiver[2].Age)
 }
 
+func (s *ResultSetSuite) TestSearchResultUnmarshalAppend() {
+	type record struct {
+		ID   int64  `milvus:"name:id"`
+		Name string `milvus:"name:name"`
+	}
+
+	schema := entity.NewSchema().
+		WithField(entity.NewField().WithName("id").WithIsPrimaryKey(true).WithDataType(entity.FieldTypeInt64)).
+		WithField(entity.NewField().WithName("name").WithDataType(entity.FieldTypeVarChar))
+	var rows []*record
+	for _, batch := range []struct {
+		ids   []int64
+		names []string
+	}{
+		{[]int64{11}, []string{"first"}},
+		{[]int64{22, 33}, []string{"second", "third"}},
+	} {
+		result := ResultSet{
+			sch:    schema,
+			IDs:    column.NewColumnInt64("id", batch.ids),
+			Fields: DataSet{column.NewColumnVarChar("name", batch.names)},
+		}
+		s.Require().NoError(result.Unmarshal(&rows))
+	}
+
+	s.Equal([]*record{{11, "first"}, {22, "second"}, {33, "third"}}, rows)
+}
+
 func (s *ResultSetSuite) TestSearchResultUnmarshalPointerPK() {
 	type PtrPKData struct {
 		A *int64    `milvus:"name:id"`
@@ -271,12 +299,15 @@ func (s *ResultSetSuite) TestSearchResultUnmarshalPointerPK() {
 		}),
 	}
 
-	var receiver []*PtrPKData
+	existingID := int64(99)
+	receiver := []*PtrPKData{{A: &existingID}}
 	err := sr.Unmarshal(&receiver)
 	s.NoError(err)
-	s.Require().Len(receiver, 3)
+	s.Require().Len(receiver, 4)
+	s.Same(&existingID, receiver[0].A)
+	s.Equal(int64(99), existingID)
 
-	for idx, row := range receiver {
+	for idx, row := range receiver[1:] {
 		s.Require().NotNil(row.A)
 		s.Equal(idData[idx], *row.A)
 		s.Equal(vectorData[idx], row.V)

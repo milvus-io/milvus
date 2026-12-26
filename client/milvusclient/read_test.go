@@ -442,6 +442,44 @@ func (s *ReadSuite) TestSearch_TextMatch() {
 	})
 }
 
+func (s *ReadSuite) TestUnmarshalSearchIDsWithoutOutputFields() {
+	type record struct {
+		ID int64 `milvus:"name:ID"`
+	}
+	ctx := context.Background()
+	name := "coll_" + s.randString(6)
+	s.setupCache(name, s.schema)
+	vector := entity.FloatVector(make([]float32, 128))
+	response := &milvuspb.SearchResults{
+		Status: merr.Success(),
+		Results: &schemapb.SearchResultData{
+			NumQueries: 1,
+			TopK:       2,
+			Topks:      []int64{2},
+			Scores:     []float32{1, 0.8},
+			Ids: &schemapb.IDs{IdField: &schemapb.IDs_IntId{
+				IntId: &schemapb.LongArray{Data: []int64{22, 33}},
+			}},
+		},
+	}
+	check := func(results []ResultSet, err error) {
+		s.Require().NoError(err)
+		s.Require().Len(results, 1)
+		s.Require().NoError(results[0].Err)
+		s.Require().Empty(results[0].Fields)
+		rows := []*record{{10}, {11}}
+		s.Require().NoError(results[0].Unmarshal(&rows))
+		s.Equal([]*record{{10}, {11}, {22}, {33}}, rows)
+	}
+
+	s.mock.EXPECT().Search(mock.Anything, mock.Anything).Return(response, nil).Once()
+	check(s.client.Search(ctx, NewSearchOption(name, 2, []entity.Vector{vector})))
+
+	s.mock.EXPECT().HybridSearch(mock.Anything, mock.Anything).Return(response, nil).Once()
+	check(s.client.HybridSearch(ctx, NewHybridSearchOption(name, 2,
+		NewAnnRequest("Vector", 2, vector)).WithReranker(NewRRFReranker())))
+}
+
 func (s *ReadSuite) TestHybridSearch() {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

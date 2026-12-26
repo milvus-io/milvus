@@ -148,6 +148,10 @@ func sliceResultRows[T any](rows []T, start, end int) []T {
 // eg, []*Records, in which type `Record` defines the row data.
 // note that distance/score is not unmarshaled here.
 func (sr *ResultSet) Unmarshal(receiver any) (err error) {
+	// Without output fields the ID column alone determines the rows to append.
+	if len(sr.Fields) == 0 && sr.IDs != nil {
+		return DataSet{sr.IDs}.Unmarshal(receiver)
+	}
 	err = sr.Fields.Unmarshal(receiver)
 	if err != nil {
 		return err
@@ -191,8 +195,10 @@ func (sr *ResultSet) fillPKEntry(receiver any) (err error) {
 			// pk field not found in struct, skip
 			return nil
 		}
+		// Only fill the rows just appended by DataSet.Unmarshal.
+		offset := rv.Len() - sr.Fields.Len()
 		for i := 0; i < sr.IDs.Len(); i++ {
-			row := rv.Index(i)
+			row := rv.Index(offset + i)
 			for row.Kind() == reflect.Ptr {
 				row = row.Elem()
 			}
