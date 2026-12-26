@@ -77,6 +77,15 @@ func (l *AccessLogger) Init(params *paramtable.ComponentParam) error {
 }
 
 func (l *AccessLogger) Update(enable bool) error {
+	// The old writer may still have files to upload. Deferred before the unlock,
+	// so it runs after it and Write is not blocked by the uploads.
+	var old *RotateWriter
+	defer func() {
+		if old != nil {
+			old.closeHandler()
+		}
+	}()
+
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
@@ -85,7 +94,8 @@ func (l *AccessLogger) Update(enable bool) error {
 		if l.enable.Load() != enable {
 			mlog.Info(context.TODO(), "start close access log")
 			if write, ok := l.writer.(*RotateWriter); ok {
-				write.Close()
+				write.stop()
+				old = write
 				l.writer = nil
 			}
 			l.enable.Store(enable)
@@ -96,7 +106,8 @@ func (l *AccessLogger) Update(enable bool) error {
 	// close old writer before re-init
 	if l.writer != nil {
 		if rw, ok := l.writer.(*RotateWriter); ok {
-			rw.Close()
+			rw.stop()
+			old = rw
 		}
 	}
 

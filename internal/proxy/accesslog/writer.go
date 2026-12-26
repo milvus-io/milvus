@@ -223,6 +223,13 @@ func (l *RotateWriter) Write(p []byte) (n int, err error) {
 }
 
 func (l *RotateWriter) Close() error {
+	err := l.stop()
+	l.closeHandler()
+	return err
+}
+
+// stop ends rotation and closes the local file without waiting for uploads.
+func (l *RotateWriter) stop() error {
 	l.closeOnce.Do(func() {
 		// Time rotation takes l.mu, so wait for it without holding the lock.
 		close(l.closeCh)
@@ -231,16 +238,19 @@ func (l *RotateWriter) Close() error {
 		l.mu.Lock()
 		l.closed = true
 		l.mu.Unlock()
-
-		// Rotation hands files to the handler, so stop the handler last.
-		if l.handler != nil {
-			l.handler.Close()
-		}
 	})
 
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return l.closeFile()
+}
+
+// closeHandler uploads the queued files, which can take a while. Call it after
+// stop, because rotation hands files to the handler.
+func (l *RotateWriter) closeHandler() {
+	if l.handler != nil {
+		l.handler.Close()
+	}
 }
 
 func (l *RotateWriter) Rotate() error {
