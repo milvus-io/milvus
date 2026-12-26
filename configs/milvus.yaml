@@ -2171,6 +2171,10 @@ function:
           credential:  # The name in the crendential configuration item
           enable: true # Whether to enable siliconflow model service
           url:  # Your siliconflow rerank url, Default is the official rerank url
+        sglang:
+          credential:  # The name in the credential configuration item
+          enable: true # Whether to enable SGLang rerank service
+          url:  # Your SGLang rerank service URL
         tei:
           credential:  # The name in the crendential configuration item
           credential_endpoints:  # Endpoints (scheme://host[:port] with an ASCII host, path ignored; a YAML list or a comma-separated string) that a function may use with a credential configured on the server, whether named by this provider's credential item or by the credential param of a function. A function that uses such a credential with any other endpoint is rejected. Only the endpoint the function calls is checked: redirects returned by a listed endpoint are still followed, and the Authorization header is kept on a redirect to the same host on another port or scheme, or to a subdomain of it.
