@@ -97,7 +97,7 @@ func TestLoadCallbacksRecordDemandAfterBroadcast(t *testing.T) {
 				mockey.Mock((*Server).generateAlterLoadConfigMessageForLoadCollection).Return(msg, nil).Build()
 				bapi := mock_broadcaster.NewMockBroadcastAPI(t)
 				bapi.EXPECT().Close().Return().Once()
-				mockey.Mock((*Server).startBroadcastWithCollectionIDLock).Return(bapi, nil).Build()
+				mockStartBroadcastWithCollectionIDLock(bapi)
 
 				memoryCounter := metrics.QueryCoordLoadDemandMemoryBytes.WithLabelValues(meta.DefaultResourceGroupName, metrics.LoadDemandSourceLoad)
 				diskCounter := metrics.QueryCoordLoadDemandDiskBytes.WithLabelValues(meta.DefaultResourceGroupName, metrics.LoadDemandSourceLoad)

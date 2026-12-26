@@ -18,6 +18,7 @@ package querycoordv2
 
 import (
 	"context"
+	"slices"
 
 	"github.com/milvus-io/milvus/internal/querycoordv2/job"
 	"github.com/milvus-io/milvus/internal/querycoordv2/utils"
@@ -26,20 +27,43 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 func (s *Server) broadcastAlterLoadConfigCollectionV2ForLoadPartitions(ctx context.Context, req *querypb.LoadPartitionsRequest) error {
-	broadcaster, err := s.startBroadcastWithCollectionIDLock(ctx, req.GetCollectionID())
+	broadcaster, coll, err := s.startBroadcastWithCollectionIDLock(ctx, req.GetCollectionID())
 	if err != nil {
 		return err
 	}
 	defer broadcaster.Close()
 
-	// double check if the collection is already dropped
-	coll, err := s.meta.GetCollectionInfo(req.GetCollectionID())
-	if err != nil {
-		return err
+	// Verify all requested partitions still exist under the collection broadcast lock.
+	// Size lookup state to the request (not the collection) so single/small partition
+	// loads avoid building a collection-sized hash table.
+	reqPartitionIDs := req.GetPartitionIDs()
+	if len(reqPartitionIDs) == 1 {
+		if !slices.Contains(coll.Partitions, reqPartitionIDs[0]) {
+			return merr.WrapErrPartitionNotFound(reqPartitionIDs[0])
+		}
+	} else if len(reqPartitionIDs) > 1 {
+		missing := make(map[int64]struct{}, len(reqPartitionIDs))
+		for _, partitionID := range reqPartitionIDs {
+			missing[partitionID] = struct{}{}
+		}
+		for _, partitionID := range coll.Partitions {
+			delete(missing, partitionID)
+			if len(missing) == 0 {
+				break
+			}
+		}
+		if len(missing) > 0 {
+			for _, partitionID := range reqPartitionIDs {
+				if _, ok := missing[partitionID]; ok {
+					return merr.WrapErrPartitionNotFound(partitionID)
+				}
+			}
+		}
 	}
 
 	replicaNumber, resourceGroups, scopedResourceGroups, userSpecifiedReplicaMode, err := s.getLoadReplicaConfigForRequest(

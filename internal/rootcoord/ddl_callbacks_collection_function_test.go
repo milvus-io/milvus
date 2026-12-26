@@ -366,6 +366,7 @@ func (suite *DDLCallbacksCollectionFunctionTestSuite) TestBroadcastAlterCollecti
 
 		mockMeta := mockrootcoord.NewIMetaTable(suite.T())
 		mockMeta.EXPECT().GetCollectionByName(mock.Anything, "test_db", "test_collection", typeutil.MaxTimestamp, mock.Anything).Return(coll, nil)
+		mockMeta.EXPECT().GetDatabaseByID(mock.Anything, coll.DBID, uint64(0)).Return(&model.Database{ID: coll.DBID, Name: "test_db"}, nil).Maybe()
 		suite.core.meta = mockMeta
 
 		req := &milvuspb.AlterCollectionFunctionRequest{
@@ -395,6 +396,7 @@ func (suite *DDLCallbacksCollectionFunctionTestSuite) TestBroadcastAlterCollecti
 
 		mockMeta := mockrootcoord.NewIMetaTable(suite.T())
 		mockMeta.EXPECT().GetCollectionByName(mock.Anything, "test_db", "test_collection", typeutil.MaxTimestamp, mock.Anything).Return(coll, nil)
+		mockMeta.EXPECT().GetDatabaseByID(mock.Anything, coll.DBID, uint64(0)).Return(&model.Database{ID: coll.DBID, Name: "test_db"}, nil).Maybe()
 		suite.core.meta = mockMeta
 
 		req := &milvuspb.AlterCollectionFunctionRequest{
@@ -420,6 +422,7 @@ func (suite *DDLCallbacksCollectionFunctionTestSuite) TestBroadcastAlterCollecti
 
 		mockMeta := mockrootcoord.NewIMetaTable(suite.T())
 		mockMeta.EXPECT().GetCollectionByName(mock.Anything, "test_db", "test_collection", typeutil.MaxTimestamp, mock.Anything).Return(coll, nil)
+		mockMeta.EXPECT().GetDatabaseByID(mock.Anything, coll.DBID, uint64(0)).Return(&model.Database{ID: coll.DBID, Name: "test_db"}, nil).Maybe()
 		suite.core.meta = mockMeta
 
 		req := &milvuspb.AlterCollectionFunctionRequest{

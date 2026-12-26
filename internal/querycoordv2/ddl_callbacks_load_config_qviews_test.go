@@ -245,6 +245,7 @@ func testDescribeCollection(collectionID int64, vchannels []string) *milvuspb.De
 		CollectionName:      "test_collection",
 		VirtualChannelNames: append([]string{}, vchannels...),
 		Schema: &schemapb.CollectionSchema{
+			Name: "test_collection",
 			Fields: []*schemapb.FieldSchema{
 				{FieldID: 100},
 			},
