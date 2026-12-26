@@ -99,6 +99,7 @@ func DeserializeSliceSparseEmbedding(bs []byte) (sliceSparseEmbedding, error) {
 
 	for i := 0; i < length; i++ {
 		result.positions[i] = binary.LittleEndian.Uint32(bs[i*8 : i*8+4])
+		result.dim = max(result.dim, int(result.positions[i])+1)
 		result.values[i] = math.Float32frombits(binary.LittleEndian.Uint32(bs[i*8+4 : i*8+8]))
 	}
 	return result, nil
