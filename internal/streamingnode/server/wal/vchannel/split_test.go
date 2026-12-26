@@ -1,6 +1,7 @@
 package vchannel
 
 import (
+	"context"
 	"testing"
 	"time"
 
@@ -9,6 +10,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/messageack"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/moduleapi"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/splitstate"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/walsummary"
@@ -310,4 +312,63 @@ func TestPendingDropFreezesTransformMaterializedTimeTickUntilComplete(t *testing
 	require.NotNil(t, snap)
 	require.EqualValues(t, 30, snap.GetSplit().GetSwitchTimeTick())
 	require.EqualValues(t, 40, snap.GetTransformMaterializedTimeTick())
+}
+
+func TestRetireSplitSourceCompletesDropAndPublishesSplittedState(t *testing.T) {
+	const src = "p1_1v0"
+	scheduler := &recordingVChannelScheduler{}
+	module, err := NewModule(ModuleConfig{
+		PChannel: "p1",
+		VChannel: src,
+		Runtime:  moduleapi.Runtime{Scheduler: scheduler},
+		VChannelMeta: &streamingpb.VChannelMeta{
+			Vchannel:                      src,
+			State:                         streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_FENCED,
+			CheckpointTimeTick:            30,
+			TransformMaterializedTimeTick: 30,
+			CollectionInfo:                &streamingpb.CollectionInfoOfVChannel{CollectionId: 1},
+			Split: &streamingpb.VChannelSplitState{
+				SplitTaskId:     7,
+				SourceVchannel:  src,
+				TargetVchannels: []string{"p2_1v1", "p3_1v2"},
+				SwitchTimeTick:  30,
+			},
+		},
+	})
+	require.NoError(t, err)
+
+	raw := message.NewRetireSplitSourceMessageBuilderV2().WithVChannel(src).
+		WithHeader(&message.RetireSplitSourceMessageHeader{CollectionId: 1, SplitTaskId: 7, SourceVchannel: src}).
+		WithBody(&message.RetireSplitSourceMessageBody{}).
+		MustBuildMutable().WithTimeTick(45).WithLastConfirmed(walimplstest.NewTestMessageID(44)).IntoImmutableMessage(walimplstest.NewTestMessageID(45))
+	tracker := messageack.NewTracker(utility.WALCheckpoint{}, nil, nil)
+	owner := tracker.Track(raw)
+	dispatch := owner.Clone()
+	observed, observeErr := module.ObserveMessage(context.Background(), dispatch)
+	require.NoError(t, observeErr)
+	require.True(t, observed)
+	dispatch.Release()
+	owner.Release()
+
+	// While L0 materialization through 45 is pending, IsClosing() is true,
+	// IsTombstoned() is false, and stable metadata stays fenced without releasing the WAL handle.
+	require.True(t, module.vchannelView.IsClosing())
+	require.False(t, module.vchannelView.IsTombstoned())
+	require.Empty(t, module.ConsumeDirtySnapshots())
+	require.Zero(t, tracker.CompletedPoint().TimeTick)
+	require.Len(t, scheduler.tasks, 1)
+
+	// Executing L0 materialization advances TransformMaterializedTimeTick,
+	// completes the pending drop, releases the WAL handle, and publishes VCHANNEL_STATE_SPLITTED.
+	require.NoError(t, scheduler.tasks[0].Execute(context.Background()))
+	require.False(t, module.vchannelView.IsClosing())
+	require.True(t, module.vchannelView.IsTombstoned())
+	snapshots := module.ConsumeDirtySnapshots()
+	require.Len(t, snapshots, 1)
+	meta := snapshots[0].Payload().(*streamingpb.VChannelMeta)
+	require.Equal(t, streamingpb.VChannelState_VCHANNEL_STATE_SPLITTED, meta.GetState())
+	require.EqualValues(t, 7, meta.GetSplit().GetSplitTaskId())
+	require.EqualValues(t, 45, meta.GetCheckpointTimeTick())
+	require.EqualValues(t, 45, meta.GetTransformMaterializedTimeTick())
+	require.EqualValues(t, 45, tracker.CompletedPoint().TimeTick)
 }
