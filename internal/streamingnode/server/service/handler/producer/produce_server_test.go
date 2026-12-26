@@ -21,6 +21,7 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/walmanager"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/service/contextutil"
+	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/mocks/proto/mock_streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
@@ -35,6 +36,28 @@ import (
 func TestMain(m *testing.M) {
 	paramtable.Init()
 	m.Run()
+}
+
+func TestValidateProduceFrame(t *testing.T) {
+	server := &ProduceServer{}
+	wire := message.NewDeleteMessageBuilderV1().WithVChannel("v1").
+		WithHeader(&message.DeleteMessageHeader{}).WithBody(&message.DeleteRequest{}).MustBuildMutable().IntoMessageProto()
+	validate := func() error {
+		return server.validateMessage(message.NewMutableMessageBeforeAppend(wire.Payload, wire.Properties))
+	}
+	assert.NoError(t, validate())
+	wire.Properties["_bf"] = "1"
+	wire.Payload = make([]byte, 4)
+	assert.True(t, status.AsStreamingError(validate()).IsInvalidArgument()) // also has _h
+	delete(wire.Properties, "_h")
+	assert.NoError(t, validate())
+	for _, key := range []string{"_ci", "_ct"} {
+		wire.Properties[key] = "0"
+		assert.True(t, status.AsStreamingError(validate()).IsInvalidArgument())
+		delete(wire.Properties, key)
+	}
+	wire.Payload = wire.Payload[:3]
+	assert.True(t, status.AsStreamingError(validate()).IsInvalidArgument())
 }
 
 func TestCreateProduceServer(t *testing.T) {

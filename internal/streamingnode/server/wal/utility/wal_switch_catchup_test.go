@@ -2,6 +2,10 @@ package utility
 
 import (
 	"context"
+	"encoding/base64"
+	"encoding/binary"
+	"maps"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -487,4 +491,167 @@ func TestWALSwitchCatchUpOrdersConcurrentRocksMQWritesThroughAlterWAL(t *testing
 	require.Equal(t, 64, counts[message.MessageTypeInsert])
 	require.Equal(t, 32, counts[message.MessageTypeDelete])
 	require.False(t, h.closed)
+}
+
+// Split through the trailer so that even the first AlterWAL fragment has an
+// incomplete length. Both fragments carry the stop marker's message type.
+func catchUpFramedChunks(t *testing.T, msg message.ImmutableMessage) []message.ImmutableMessage {
+	t.Helper()
+	wire := msg.IntoImmutableMessageProto()
+	header, err := base64.StdEncoding.DecodeString(wire.Properties["_h"])
+	require.NoError(t, err)
+	raw := binary.BigEndian.AppendUint32(append(wire.Payload, header...), uint32(len(header)))
+	var out []message.ImmutableMessage
+	for i, part := range [][]byte{raw[:len(raw)-2], raw[len(raw)-2:]} {
+		props := maps.Clone(wire.Properties)
+		delete(props, "_h")
+		props["_bf"], props["_ci"], props["_ct"] = "1", strconv.Itoa(i), "2"
+		id := walimplstest.NewTestMessageID(int64(msg.TimeTick()) + int64(i))
+		out = append(out, message.NewImmutableMesasge(id, part, props))
+	}
+	return out
+}
+
+func TestWALSwitchCatchUpFramedHistory(t *testing.T) {
+	reader := newCatchUpTestReader(t)
+	handler := &catchUpTestHandler{}
+	row := catchUpFramedChunks(t, catchUpMessage(message.NewInsertMessageBuilderV1().WithVChannel("v1").
+		WithHeader(&message.InsertMessageHeader{CollectionId: 42}).
+		WithBody(&msgpb.InsertRequest{CollectionName: "orders"}).MustBuildMutable(), 10))
+	barrier := catchUpFramedChunks(t, catchUpMessage(message.NewMVCCBarrierMessageBuilderV2().WithAllVChannel().
+		WithHeader(&message.MVCCBarrierMessageHeader{Vchannels: []string{"v1"}}).
+		WithBody(&message.MVCCBarrierMessageBody{}).MustBuildMutable(), 20))
+	stop := catchUpFramedChunks(t, catchUpAlterWAL(30))
+	input := newCatchUpTestInput(row[0], row[1], barrier[0], barrier[1], stop[0], stop[1], catchUpInsert(40, "v1", nil))
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	tt, err := reader.Read(ctx, input, handler)
+	require.NoError(t, err)
+	require.EqualValues(t, 30, tt)
+	require.Len(t, handler.messages, 2)
+	insert := message.MustAsImmutableInsertMessageV1(handler.messages[0])
+	require.EqualValues(t, 42, insert.Header().GetCollectionId())
+	require.Equal(t, "orders", insert.MustBody().GetCollectionName())
+	require.Equal(t, row[0].MessageID(), insert.MessageID())
+	require.False(t, message.IsChunkedPayload(insert))
+	require.Equal(t, []string{"v1"}, message.MustAsImmutableMVCCBarrierMessageV2(handler.messages[1]).Header().GetVchannels())
+	require.Equal(t, stop[0].MessageID(), reader.stats.endMessageID)
+	require.EqualValues(t, 6, reader.stats.readMessages)
+	require.Len(t, input.ch, 1)
+}
+
+func TestWALSwitchCatchUpStopsOnCorruptionAfterProgress(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		want error
+	}{
+		{"chunk", message.ErrCorruptedChunk},
+		{"frame", message.ErrCorruptedFrame},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tick := catchUpMessage(message.NewTimeTickMessageBuilderV1().WithAllVChannel().
+				WithHeader(&message.TimeTickMessageHeader{}).WithBody(&msgpb.TimeTickMsg{}).MustBuildMutable(), 10)
+			stop := catchUpFramedChunks(t, catchUpAlterWAL(20))
+			last := stop[1].IntoImmutableMessageProto()
+			if tc.want == message.ErrCorruptedChunk {
+				delete(last.Properties, "_ct")
+			} else {
+				last.Payload[0] = 0xff
+			}
+			input := newCatchUpTestInput(tick, stop[0], stop[1], catchUpAlterWAL(30))
+			opener := catchUpTestOpener{open: func(*walimpls.OpenOption) (walimpls.WALImpls, error) {
+				return catchUpTestWAL{close: func() {}, read: func(walimpls.ReadOption) (walimpls.ScannerImpls, error) {
+					return input, nil
+				}}, nil
+			}}
+			stats := &walSwitchCatchUpStats{}
+			h := &catchUpTestHandler{}
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			end, err := catchUpWALWithRetry(ctx, WALSwitchCatchUpOptions{
+				PChannel: "p", MessageHandler: h, DeliverPolicy: options.DeliverPolicyAll(),
+			}, nil, opener, stats)
+			require.ErrorIs(t, err, tc.want)
+			require.Zero(t, end)
+			require.Equal(t, 1, stats.attempts)
+			require.Equal(t, []message.ImmutableMessage{tick}, h.messages)
+			require.Nil(t, stats.endMessageID)
+			require.Len(t, input.ch, 1)
+		})
+	}
+}
+
+func TestWALSwitchCatchUpLegacyTickDiscardsPartialFrame(t *testing.T) {
+	reader := newCatchUpTestReader(t)
+	parts := catchUpFramedChunks(t, catchUpInsert(10, "v1", nil))
+	raw, err := proto.Marshal(&msgpb.TimeTickMsg{Base: &commonpb.MsgBase{
+		MsgType: commonpb.MsgType_TimeTick, Timestamp: 20,
+	}})
+	require.NoError(t, err)
+	tick := message.NewImmutableMesasge(walimplstest.NewTestMessageID(20), raw, nil)
+	// The trailing fragment of a confirmed incomplete run cannot resurrect it.
+	input := newCatchUpTestInput(parts[0], tick, parts[1], catchUpAlterWAL(30))
+	handler := &catchUpTestHandler{}
+	end, err := reader.Read(t.Context(), input, handler)
+	require.NoError(t, err)
+	require.EqualValues(t, 30, end)
+	require.Len(t, handler.messages, 1)
+	require.Equal(t, message.MessageTypeTimeTick, handler.messages[0].MessageType())
+}
+
+func TestWALSwitchCatchUpFramedBoundaries(t *testing.T) {
+	t.Run("canceled before reading", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		opener := catchUpTestOpener{open: func(*walimpls.OpenOption) (walimpls.WALImpls, error) {
+			return nil, ctx.Err()
+		}}
+		_, err := catchUpWALWithRetry(ctx, WALSwitchCatchUpOptions{PChannel: "p"}, nil, opener, &walSwitchCatchUpStats{})
+		require.ErrorIs(t, err, context.Canceled)
+	})
+	t.Run("canceled with a reassembled record pending", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		reader := newCatchUpTestReader(t)
+		parts := catchUpFramedChunks(t, catchUpInsert(10, "v1", nil))
+		input := newCatchUpTestInput(parts[0], parts[1], catchUpAlterWAL(20))
+		h := &catchUpTestHandler{handle: func(p message.HandleParam) message.HandleResult {
+			require.Equal(t, message.MessageTypeInsert, p.Message.MessageType())
+			cancel()
+			return message.HandleResult{MessageHandled: false}
+		}}
+		end, err := reader.Read(ctx, input, h)
+		require.ErrorIs(t, err, context.Canceled)
+		require.Zero(t, end)
+		require.Equal(t, 2, reader.PendingQueue.Len())
+		require.Nil(t, reader.stats.endMessageID)
+	})
+	t.Run("cancel between fragments", func(t *testing.T) {
+		reader := newCatchUpTestReader(t)
+		parts := catchUpFramedChunks(t, catchUpAlterWAL(20))
+		reader.WaitForReadBudget = func(context.Context, int) error {
+			if reader.stats.readMessages == 2 {
+				return context.Canceled
+			}
+			return nil
+		}
+		end, err := reader.Read(t.Context(), newCatchUpTestInput(parts...), &catchUpTestHandler{})
+		require.ErrorIs(t, err, context.Canceled)
+		require.Zero(t, end)
+		require.Nil(t, reader.stats.endMessageID)
+	})
+	t.Run("out of order after recovery barrier", func(t *testing.T) {
+		reader := newCatchUpTestReader(t)
+		barrier := catchUpMessage(message.NewRecoveryBarrierMessageBuilderV2().WithAllVChannel().
+			WithHeader(&message.RecoveryBarrierMessageHeader{}).WithBody(&message.RecoveryBarrierMessageBody{}).
+			MustBuildMutable(), 20)
+		parts := catchUpFramedChunks(t, catchUpInsert(10, "v1", nil))
+		input := newCatchUpTestInput(barrier, parts[0], parts[1], catchUpAlterWAL(30))
+		h := &catchUpTestHandler{}
+		end, err := reader.Read(t.Context(), input, h)
+		require.Error(t, err)
+		require.True(t, status.AsStreamingError(err).IsUnrecoverable())
+		require.Zero(t, end)
+		require.Equal(t, []message.ImmutableMessage{barrier}, h.messages)
+	})
 }

@@ -1,6 +1,8 @@
 package message
 
 const (
+	messageChunkIndex = "_ci" // physical payload chunk index (zero-based).
+	messageChunkTotal = "_ct" // number of physical payload chunks.
 	// preserved properties
 	messageVersion                          = "_v"   // message version for compatibility, see `Version` for more information.
 	messageWALTerm                          = "_wt"  // wal term of a message, always increase by MessageID order, should never rollback.
@@ -11,6 +13,7 @@ const (
 	messageLastConfirmedIDSameWithMessageID = "_lcs" // message last confirmed message id is the same with message id.
 	messageVChannel                         = "_vc"  // message virtual channel.
 	messageBroadcastHeader                  = "_bh"  // message broadcast header.
+	messageBodyFormat                       = "_bf"  // wire payload layout, independent of the message version.
 	messageHeader                           = "_h"   // specialized message header.
 	messageTxnContext                       = "_tx"  // transaction context.
 	messageCipherHeader                     = "_ch"  // message cipher header.

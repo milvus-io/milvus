@@ -20,24 +20,20 @@ import (
 // NewMutableMessageBeforeAppend creates a new mutable message.
 // !!! Only used at server side for streamingnode internal service, don't use it at client side.
 func NewMutableMessageBeforeAppend(payload []byte, properties map[string]string) MutableMessage {
-	m := &messageImpl{
-		payload:    payload,
-		properties: properties,
-	}
-	return m
+	m := newMessageImpl(payload, properties)
+	return &m
 }
 
 // NewBroadcastMutableMessageBeforeAppend creates a new broadcast mutable message.
 // !!! Only used at server side for streamingcoord internal service, don't use it at client side.
 func NewBroadcastMutableMessageBeforeAppend(payload []byte, properties map[string]string) BroadcastMutableMessage {
-	m := &messageImpl{
-		payload:    payload,
-		properties: properties,
-	}
+	m := newMessageImpl(payload, properties)
+	// Broadcast tasks may retain a previous snapshot of this payload.
+	m.sharedWire = true
 	if !m.properties.Exist(messageBroadcastHeader) {
 		panic("current message is not a broadcast message")
 	}
-	return m
+	return &m
 }
 
 // NewImmutableMessage creates a new immutable message.
@@ -48,11 +44,8 @@ func NewImmutableMesasge(
 	properties map[string]string,
 ) ImmutableMessage {
 	return &immutableMessageImpl{
-		id: id,
-		messageImpl: messageImpl{
-			payload:    payload,
-			properties: properties,
-		},
+		id:          id,
+		messageImpl: newMessageImpl(payload, properties),
 	}
 }
 
@@ -73,10 +66,7 @@ func NewReplicateMessage(clustrID string, im *commonpb.ImmutableMessage) (Replic
 		return nil, merr.WrapErrParameterInvalidMsg("message is already a replicate message")
 	}
 
-	m := &messageImpl{
-		payload:    msg.payload,
-		properties: msg.properties.Clone(),
-	}
+	m := msg.cloneParts()
 	m.properties.Delete(messageLastConfirmedIDSameWithMessageID)
 	m.properties.Delete(messageTimeTick)
 	m.properties.Delete(messageLastConfirmed)
@@ -88,7 +78,7 @@ func NewReplicateMessage(clustrID string, im *commonpb.ImmutableMessage) (Replic
 		TimeTick:               msg.TimeTick(),
 		VChannel:               msg.VChannel(),
 	})
-	return m, nil
+	return &m, nil
 }
 
 func MilvusMessageToImmutableMessage(im *commonpb.ImmutableMessage) ImmutableMessage {
@@ -417,8 +407,9 @@ func (b *mutableMesasgeBuilder[H, B]) build() (*messageImpl, error) {
 		b.properties.Set(messageCipherHeader, ch)
 	}
 	return &messageImpl{
-		payload:    payload,
-		properties: b.properties,
+		wirePayload: payload,
+		bodyBytes:   payload,
+		properties:  b.properties,
 	}, nil
 }
 
