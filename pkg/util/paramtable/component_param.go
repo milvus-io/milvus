@@ -2776,6 +2776,8 @@ type AccessLogConfig struct {
 }
 
 type proxyConfig struct {
+	DefaultLoadPriority ParamItem `refreshable:"true"`
+
 	// Alias  string
 	SoPath ParamItem `refreshable:"false"`
 
@@ -2894,6 +2896,26 @@ func nonNegativeProxyLimitFormatter(defaultValue string) func(string) string {
 }
 
 func (p *proxyConfig) init(base *BaseTable) {
+	p.DefaultLoadPriority = ParamItem{
+		Key:          "proxy.defaultLoadPriority",
+		Version:      "3.1.0",
+		DefaultValue: "HIGH",
+		Doc:          "Default priority for LoadCollection and LoadPartitions when priority is omitted or blank. Set HIGH (default) or LOW on all proxies. Changes apply to subsequent requests. This affects preparation order. Segment and index loads still use HIGH.",
+		Formatter: func(v string) string {
+			switch strings.ToUpper(strings.TrimSpace(v)) {
+			case "LOW":
+				return "LOW"
+			case "HIGH":
+				return "HIGH"
+			default:
+				mlog.RatedWarn(context.TODO(), 1, "Invalid proxy.defaultLoadPriority, expected HIGH or LOW, using HIGH")
+				return p.DefaultLoadPriority.DefaultValue
+			}
+		},
+		Export: false,
+	}
+	p.DefaultLoadPriority.Init(base.mgr)
+
 	p.ExprParseCacheEnabled = ParamItem{
 		Key:          "proxy.exprParseCache.enabled",
 		Version:      "3.0.6",
