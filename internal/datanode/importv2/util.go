@@ -25,6 +25,7 @@ import (
 
 	"github.com/cockroachdb/errors"
 	"github.com/samber/lo"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
@@ -123,7 +124,7 @@ func NewImportSegmentInfo(syncTask syncmgr.Task, metaCaches map[string]metacache
 	if len(deltaLog.GetBinlogs()) > 0 {
 		deltaLogs = []*datapb.FieldBinlog{deltaLog}
 	}
-	return &datapb.ImportSegmentInfo{
+	info := &datapb.ImportSegmentInfo{
 		SegmentID:    segmentID,
 		ImportedRows: segment.FlushedRows(),
 		Binlogs:      lo.Values(insertBinlogs),
@@ -134,7 +135,13 @@ func NewImportSegmentInfo(syncTask syncmgr.Task, metaCaches map[string]metacache
 		// Report the writer-built cumulative Statistics so DataCoord persists
 		// it directly.
 		Stats: segment.Statistics().Publish(),
-	}, nil
+	}
+	if segment.ManifestPath() != "" {
+		if bytes, ok := segment.Statistics().LogicalWriteBytes(); ok {
+			info.LogicalWriteBytes = proto.Int64(bytes)
+		}
+	}
+	return info, nil
 }
 
 // SegmentPicker chooses the target segment for every piece of data an import

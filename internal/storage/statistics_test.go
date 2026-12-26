@@ -38,46 +38,75 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
-func TestStatisticsCollector_FieldSizesAcrossCheckpoints(t *testing.T) {
-	batch := &datapb.FieldLogicalSizes{Version: 1, RowCount: 2, Fields: map[int64]*datapb.FieldLogicalSize{
-		100: {PayloadBytes: 16}, 101: {ValidityBits: 2}, 102: {},
-	}}
+func TestStatisticsCollector_LogicalWriteBytesAcrossSyncs(t *testing.T) {
 	base := NewStatisticsCollector()
-	base.DigestWithFieldSizes(nil, nil, 0, 2, 1, 2, batch)
-	first := base.Publish()
-	require.True(t, proto.Equal(batch, first.GetFieldLogicalSizes()))
-	restored := NewStatisticsCollectorFromStats(first, 2)
-	prepared := restored.Clone()
-	prepared.DigestWithFieldSizes(nil, nil, 0, 2, 3, 4, batch)
-	second := prepared.Publish()
-	require.Equal(t, int64(4), second.GetFieldLogicalSizes().GetRowCount())
-	require.Equal(t, uint64(4), second.FieldLogicalSizes.Fields[101].ValidityBits)
-	require.NotNil(t, second.FieldLogicalSizes.Fields[102])
-	first.FieldLogicalSizes.Fields[100].PayloadBytes = 0
-	second.FieldLogicalSizes.Fields[100].PayloadBytes = 0
-	require.Equal(t, uint64(16), base.Publish().FieldLogicalSizes.Fields[100].PayloadBytes)
-	require.Equal(t, uint64(16), restored.Publish().FieldLogicalSizes.Fields[100].PayloadBytes)
-	require.Equal(t, uint64(32), prepared.Publish().FieldLogicalSizes.Fields[100].PayloadBytes)
-	prepared.Digest(nil, nil, 8, 0, 0, 0)
-	require.Equal(t, int64(4), prepared.Publish().FieldLogicalSizes.RowCount)
-	prepared.Digest(nil, nil, 0, 1, 5, 5)
-	require.Nil(t, prepared.Publish().FieldLogicalSizes)
-	prepared.DigestWithFieldSizes(nil, nil, 0, 2, 6, 7, batch)
-	require.Nil(t, prepared.Publish().FieldLogicalSizes)
+	_, ok := base.LogicalWriteBytes()
+	require.False(t, ok)
 
-	for _, old := range []*datapb.Statistics{nil, {}, {FieldLogicalSizes: batch}} {
+	base.DigestWithLogicalWriteBytes(nil, nil, 0, 2, 1, 2, proto.Int64(16))
+	first := base.Publish()
+	require.Nil(t, first.GetFieldLogicalSizes()) //nolint:staticcheck
+	bytes, ok := base.LogicalWriteBytes()
+	require.True(t, ok)
+	require.Equal(t, int64(16), bytes)
+
+	// Cloning preserves the scalar accumulator independently.
+	prepared := base.Clone()
+	prepared.DigestWithLogicalWriteBytes(nil, nil, 0, 2, 3, 4, proto.Int64(0))
+	bytes, ok = prepared.LogicalWriteBytes()
+	require.True(t, ok)
+	require.Equal(t, int64(16), bytes)
+	prepared.DigestWithLogicalWriteBytes(nil, nil, 0, 2, 5, 6, proto.Int64(24))
+	bytes, ok = prepared.LogicalWriteBytes()
+	require.True(t, ok)
+	require.Equal(t, int64(40), bytes)
+	bytes, ok = base.LogicalWriteBytes()
+	require.True(t, ok)
+	require.Equal(t, int64(16), bytes)
+
+	// Zero-row non-insert sync keeps the measured total.
+	prepared.Digest(nil, nil, 8, 0, 0, 0)
+	bytes, ok = prepared.LogicalWriteBytes()
+	require.True(t, ok)
+	require.Equal(t, int64(40), bytes)
+
+	// An unmeasured non-empty batch invalidates logical write bytes permanently.
+	prepared.DigestWithLogicalWriteBytes(nil, nil, 0, 1, 7, 7, nil)
+	_, ok = prepared.LogicalWriteBytes()
+	require.False(t, ok)
+	prepared.DigestWithLogicalWriteBytes(nil, nil, 0, 2, 8, 9, proto.Int64(10))
+	_, ok = prepared.LogicalWriteBytes()
+	require.False(t, ok)
+
+	// Zero-byte non-empty batch is explicitly measured as 0 (distinguished from unset).
+	zeroOnly := NewStatisticsCollector()
+	zeroOnly.DigestWithLogicalWriteBytes(nil, nil, 0, 3, 1, 2, proto.Int64(0))
+	bytes, ok = zeroOnly.LogicalWriteBytes()
+	require.True(t, ok)
+	require.Equal(t, int64(0), bytes)
+	require.Nil(t, zeroOnly.Publish().GetFieldLogicalSizes()) //nolint:staticcheck
+
+	// Reseeded collectors never carry FieldLogicalSizes or import logical bytes.
+	legacyStats := &datapb.Statistics{
+		FieldLogicalSizes: &datapb.FieldLogicalSizes{ //nolint:staticcheck // test legacy stats input
+			Version:  1,
+			RowCount: 2,
+			Fields:   map[int64]*datapb.FieldLogicalSize{100: {PayloadBytes: 16}},
+		},
+	}
+	for _, old := range []*datapb.Statistics{nil, {}, legacyStats} {
 		legacy := NewStatisticsCollectorFromStats(old, 100)
-		legacy.DigestWithFieldSizes(nil, nil, 0, 2, 3, 4, batch)
-		require.Nil(t, legacy.Publish().FieldLogicalSizes)
+		legacy.DigestWithLogicalWriteBytes(nil, nil, 0, 2, 3, 4, proto.Int64(16))
+		require.Nil(t, legacy.Publish().GetFieldLogicalSizes()) //nolint:staticcheck
+		_, ok = legacy.LogicalWriteBytes()
+		require.False(t, ok)
 	}
 	historical := NewStatisticsCollectorFromStats(nil, 100)
 	require.Nil(t, historical.Publish())
-	historical.DigestWithFieldSizes(nil, nil, 0, 2, 3, 4, batch)
-	historical.DigestWithFieldSizes(nil, nil, 0, 2, 5, 6, batch)
+	historical.Digest(nil, nil, 0, 2, 3, 4)
+	historical.Digest(nil, nil, 0, 2, 5, 6)
 	require.Equal(t, []int64{4, 4, 4, 6, 6}, historical.Publish().GetTimestampQuantiles())
-	require.Nil(t, historical.Publish().GetFieldLogicalSizes())
-	zero := &datapb.Statistics{FieldLogicalSizes: &datapb.FieldLogicalSizes{Version: 1, Fields: map[int64]*datapb.FieldLogicalSize{102: {}}}}
-	require.True(t, proto.Equal(zero, NewStatisticsCollectorFromStats(zero, 0).Publish()))
+	require.Nil(t, historical.Publish().GetFieldLogicalSizes()) //nolint:staticcheck
 }
 
 func TestBuildStatsFromFieldBinlogs_Empty(t *testing.T) {

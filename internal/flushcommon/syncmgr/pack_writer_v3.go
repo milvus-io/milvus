@@ -23,6 +23,7 @@ import (
 	"strconv"
 
 	"github.com/cockroachdb/errors"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/allocator"
@@ -54,13 +55,15 @@ type packedBatchWriter interface {
 	GetColumnGroupWrittenUncompressed(columnGroup typeutil.UniqueID) uint64
 	GetWrittenPaths(columnGroup typeutil.UniqueID) string
 	GetWrittenRowNum() int64
+	EnableFieldLogicalSizes() error
 	GetFieldLogicalSizes() *datapb.FieldLogicalSizes
 }
 
 type BulkPackWriterV3 struct {
 	*BulkPackWriterV2
 
-	manifestPath string
+	manifestPath             string
+	collectLogicalWriteBytes bool
 
 	// initialManifestPath captures the manifest path observed when Write is
 	// invoked. Read-based merges (existing bloom filter / BM25 file lists)
@@ -87,6 +90,14 @@ func NewBulkPackWriterV3(metaCache metacache.MetaCache, schema *schemapb.Collect
 		BulkPackWriterV2: bwV2,
 		manifestPath:     curManifestPath,
 	}
+}
+
+// WithCollectLogicalWriteBytes opts this V3 writer into measuring scalar
+// logical write bytes for bulk import. Non-import writers leave it disabled to
+// avoid per-batch logical size overhead.
+func (bw *BulkPackWriterV3) WithCollectLogicalWriteBytes(enable bool) *BulkPackWriterV3 {
+	bw.collectLogicalWriteBytes = enable
+	return bw
 }
 
 // perBatchStatPaths drops the compound (merged) stat blob from a manifest stat
@@ -189,11 +200,11 @@ func (bw *BulkPackWriterV3) Write(ctx context.Context, pack *SyncPack) (
 	// Phase 1: write files. Each helper returns its contribution to the
 	// final ManifestUpdates instead of mutating shared state.
 	var (
-		insertFiles  packed.WriterOutput
-		fieldSizes   *datapb.FieldLogicalSizes
-		statEntries  []packed.StatEntry
-		deltaEntries []packed.DeltaLogEntry
-		bm25Entries  []packed.StatEntry
+		insertFiles       packed.WriterOutput
+		logicalWriteBytes *int64
+		statEntries       []packed.StatEntry
+		deltaEntries      []packed.DeltaLogEntry
+		bm25Entries       []packed.StatEntry
 	)
 	defer func() {
 		if insertFiles != nil {
@@ -201,7 +212,7 @@ func (bw *BulkPackWriterV3) Write(ctx context.Context, pack *SyncPack) (
 		}
 	}()
 
-	if inserts, insertFiles, fieldSizes, err = bw.writeInserts(ctx, pack, basePath); err != nil {
+	if inserts, insertFiles, logicalWriteBytes, err = bw.writeInserts(ctx, pack, basePath); err != nil {
 		mlog.Warn(ctx, "failed to write insert data", mlog.Err(err))
 		return
 	}
@@ -247,7 +258,7 @@ func (bw *BulkPackWriterV3) Write(ctx context.Context, pack *SyncPack) (
 
 	// V3 feeds the tracked statsBlobSize instead of summing a stats array (it
 	// returns no stats array); finalizeStats produces the cumulative Statistics.
-	segmentStats, err = bw.finalizeStats(pack, digested, inserts, deltas, bw.statsBlobSize, fieldSizes)
+	segmentStats, err = bw.finalizeStats(pack, digested, inserts, deltas, bw.statsBlobSize, logicalWriteBytes)
 	if err != nil {
 		// The manifest is already committed. A bookkeeping failure must not
 		// restart phase 1 and publish the same batch a second time.
@@ -272,7 +283,7 @@ func classifyStorageV3Err(err error) error {
 // the produced WriterOutput plus the per-column-group binlog metadata.
 // The returned WriterOutput is owned by the caller and must be Destroy'd
 // after the surrounding commit (success or failure).
-func (bw *BulkPackWriterV3) writeInserts(ctx context.Context, pack *SyncPack, basePath string) (logs map[int64]*datapb.FieldBinlog, files packed.WriterOutput, fieldSizes *datapb.FieldLogicalSizes, err error) {
+func (bw *BulkPackWriterV3) writeInserts(ctx context.Context, pack *SyncPack, basePath string) (logs map[int64]*datapb.FieldBinlog, files packed.WriterOutput, logicalWriteBytes *int64, err error) {
 	if !pack.hasInserts() {
 		return make(map[int64]*datapb.FieldBinlog), nil, nil, nil
 	}
@@ -329,6 +340,14 @@ func (bw *BulkPackWriterV3) writeInserts(ctx context.Context, pack *SyncPack, ba
 	if err != nil {
 		return nil, nil, nil, err
 	}
+	if bw.collectLogicalWriteBytes {
+		if err = w.EnableFieldLogicalSizes(); err != nil {
+			if out, closeErr := w.Close(); closeErr == nil && out != nil {
+				out.Destroy()
+			}
+			return nil, nil, nil, err
+		}
+	}
 
 	// Ensure the FFI writer's C resources are reclaimed even if Write fails
 	// before we reach the explicit Close below. Once Close has been called
@@ -370,7 +389,15 @@ func (bw *BulkPackWriterV3) writeInserts(ctx context.Context, pack *SyncPack, ba
 		records.nullCounts,
 	)
 	setFieldValidElementCounts(logs, bw.columnGroups, records.validElements(bw.schema))
-	return logs, files, w.GetFieldLogicalSizes(), nil
+	if bw.collectLogicalWriteBytes {
+		rows := w.GetWrittenRowNum()
+		if rows == 0 {
+			logicalWriteBytes = proto.Int64(0)
+		} else if total, ok := storage.SumLogicalWriteBytes(bw.schema, w.GetFieldLogicalSizes(), rows); ok {
+			logicalWriteBytes = proto.Int64(total)
+		}
+	}
+	return logs, files, logicalWriteBytes, nil
 }
 
 // setFieldValidElementCounts records the valid element counts of the

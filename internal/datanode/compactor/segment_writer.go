@@ -210,7 +210,7 @@ func finalizeCompactionWriter(
 		// does not recompute. statsBlobSize is sourced from the
 		// writer's tracked counter (works for V2 array-emitting
 		// writers and V3 manifest-embedded-stats writers alike).
-		Stats: buildCompactionOutputStats(sortedInsertLogs, nil, writer.BinlogRecordWriter, rowNum),
+		Stats: buildCompactionOutputStats(sortedInsertLogs, nil, writer.BinlogRecordWriter),
 	}
 
 	mlog.Info(ctx, "created new segment",

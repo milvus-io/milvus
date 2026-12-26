@@ -130,6 +130,7 @@ func TestPackedTextBatchWriterFlushesUnflushedInput(t *testing.T) {
 
 func TestPackedTextBatchWriterEmptyBatchFieldLogicalSizes(t *testing.T) {
 	w, schema, _, _ := newTextFlushTestWriter(t, 0)
+	w.EnableFieldLogicalSizes()
 	require.Nil(t, w.GetFieldLogicalSizes())
 	record := newTextFlushTestRecord(t, schema, nil, nil)
 	defer record.Release()
@@ -147,6 +148,7 @@ func TestPackedTextBatchWriterEmptyBatchFieldLogicalSizes(t *testing.T) {
 
 func TestPackedTextBatchWriterPropagatesFlushError(t *testing.T) {
 	w, schema, _, _ := newTextFlushTestWriter(t, 1)
+	w.EnableFieldLogicalSizes()
 
 	flushErr := errors.New("flush failed")
 	patch := mockey.Mock((*packed.FFISegmentWriter).SyncBuffered).Return(flushErr).Build()
@@ -168,6 +170,7 @@ func TestPackedTextBatchWriterPropagatesFlushError(t *testing.T) {
 // the flushed column groups and LOB files still form one complete segment.
 func TestPackedTextBatchWriterKeepsOutputAcrossMidStreamFlushes(t *testing.T) {
 	w, schema, segmentPath, config := newTextFlushTestWriter(t, 1)
+	w.EnableFieldLogicalSizes()
 
 	wantTexts := []string{"first text", "second text", "third text", "fourth text"}
 	for _, batch := range []struct {

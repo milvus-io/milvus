@@ -127,8 +127,8 @@ func TestCommitSegmentManifestPublishesOnlyAfterCatalogSuccess(t *testing.T) {
 
 	updated := meta.GetSegment(context.Background(), 200)
 	require.Equal(t, newManifest, updated.GetManifestPath())
-	require.Equal(t, newManifest, updated.GetFieldLogicalSizesManifest())
-	require.NotNil(t, SegmentFieldLogicalSizes(updated.SegmentInfo).GetFields()[101])
+	require.Empty(t, updated.GetFieldLogicalSizesManifest()) //nolint:staticcheck
+	require.Nil(t, SegmentFieldLogicalSizes(updated.SegmentInfo))
 	require.EqualValues(t, 3, updated.GetStats().GetDeleteNumRows())
 	require.Empty(t, updated.GetDeltalogs()[0].GetBinlogs()[0].GetLogPath())
 	manifest9 := packed.MarshalManifestPath(basePath, 9)

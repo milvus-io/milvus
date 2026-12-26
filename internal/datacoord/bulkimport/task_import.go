@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"go.uber.org/atomic"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/datacoord/allocator"
@@ -156,6 +157,23 @@ func (t *Task) setStatsSegmentIDs(segmentIDs []UniqueID) {
 	t.Task.Load().SortedSegmentIDs = segmentIDs
 }
 
+func (t *Task) setLogicalWriteBytes(bytes *int64) {
+	p := t.Task.Load()
+	if bytes == nil {
+		p.LogicalWriteBytes = nil
+	} else {
+		p.LogicalWriteBytes = proto.Int64(*bytes)
+	}
+}
+
+func (t *Task) getLogicalWriteBytes() (int64, bool) {
+	p := t.Task.Load()
+	if p == nil || p.LogicalWriteBytes == nil {
+		return 0, false
+	}
+	return p.GetLogicalWriteBytes(), true
+}
+
 // All V2 inputs share the V3 basis. Snapshot deletes remain resident
 // independently of the rows read or written.
 func (t *Task) GetTaskResource() taskcommon.Resource {
@@ -253,7 +271,7 @@ func (t *Task) QueryTaskOnWorker(cluster session.Cluster) {
 				return
 			}
 		}
-		updateErr := t.ImportMeta.UpdateTask(context.TODO(), t.GetTaskID(), UpdateState(datapb.ImportTaskStateV2_Pending))
+		updateErr := t.ImportMeta.UpdateTask(context.TODO(), t.GetTaskID(), UpdateState(datapb.ImportTaskStateV2_Pending), UpdateLogicalWriteBytes(nil))
 		if updateErr != nil {
 			mlog.Warn(context.TODO(), "failed to update import task state to pending", WrapTaskLog(t, mlog.Err(updateErr))...)
 		}
@@ -299,6 +317,7 @@ func (t *Task) QueryTaskOnWorker(cluster session.Cluster) {
 	if resp.GetState() == datapb.ImportTaskStateV2_Completed {
 		totalRows := int64(0)
 		job := t.ImportMeta.GetJob(context.TODO(), t.GetJobID())
+		persistedLogicalBytes := extractImportV2TaskLogicalWriteBytes(job, resp.GetImportSegmentsInfo())
 		for _, info := range resp.GetImportSegmentsInfo() {
 			// try to parse path and fill logID
 			err = binlog.CompressBinLogs(info.GetBinlogs(), info.GetDeltalogs(), info.GetStatslogs(), info.GetBm25Logs())
@@ -353,7 +372,10 @@ func (t *Task) QueryTaskOnWorker(cluster session.Cluster) {
 			totalRows += info.GetImportedRows()
 		}
 		completeTime := time.Now().Format(time.RFC3339)
-		err = t.ImportMeta.UpdateTask(context.TODO(), t.GetTaskID(), UpdateState(datapb.ImportTaskStateV2_Completed), UpdateCompleteTime(completeTime))
+		err = t.ImportMeta.UpdateTask(context.TODO(), t.GetTaskID(),
+			UpdateState(datapb.ImportTaskStateV2_Completed),
+			UpdateCompleteTime(completeTime),
+			UpdateLogicalWriteBytes(persistedLogicalBytes))
 		if err != nil {
 			mlog.Warn(context.TODO(), "update import task failed", WrapTaskLog(t, mlog.Err(err))...)
 			return

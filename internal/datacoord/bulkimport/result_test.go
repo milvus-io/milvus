@@ -21,6 +21,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
@@ -192,34 +193,42 @@ func TestApplyImportResultsRejectsReplayConflict(t *testing.T) {
 	require.Equal(t, int64(10), mt.GetSegment(ctx, 100).GetNumOfRows())
 }
 
-func TestImportV3FieldLogicalSizes(t *testing.T) {
+func TestImportV3FieldLogicalSizesAndScalar(t *testing.T) {
 	ctx := context.Background()
 	mt, err := meta.NewMemoryMeta(t)
 	require.NoError(t, err)
 	_, err = addImportSegment(ctx, mt, 100, 1, 10, 2, 3, "v0", datapb.SegmentLevel_L1, storage.StorageV3, 4)
 	require.NoError(t, err)
+
+	// Negative LogicalWriteBytes and non-zero LogicalWriteBytes on zero-row segment are rejected.
+	require.ErrorContains(t, validateImportResults([]*datapb.ImportTaskV3Result{{
+		Rows:              10,
+		Statistics:        &datapb.Statistics{TimestampFrom: 1, TimestampTo: 2},
+		LogicalWriteBytes: proto.Int64(-1),
+	}}, 1), "negative logical write bytes")
+	require.ErrorContains(t, validateImportResults([]*datapb.ImportTaskV3Result{{Rows: 0, LogicalWriteBytes: proto.Int64(1)}}, 1), "has output")
+	require.NoError(t, validateImportResults([]*datapb.ImportTaskV3Result{{Rows: 0, LogicalWriteBytes: proto.Int64(0)}}, 1))
+
+	// Legacy worker sending Statistics.FieldLogicalSizes is accepted smoothly,
+	// FieldLogicalSizes is stripped from SegmentInfo, and replay still matches cleanly.
 	sizes := &datapb.FieldLogicalSizes{Version: 1, RowCount: 10, Fields: map[int64]*datapb.FieldLogicalSize{101: {}, 102: {PayloadBytes: 40, ValidityBits: 10}}}
-	results := []*datapb.ImportTaskV3Result{{Rows: 10, Statistics: &datapb.Statistics{FieldLogicalSizes: sizes}}}
-	require.Error(t, validateImportResults(results, 1)) // no V3 manifest
-	results[0].ManifestPath = "manifest"
-	require.Error(t, validateImportResults(results, 1)) // opaque legacy pointer
-	results[0].ManifestPath = `{"base_path":"files/insert_log/2/3/100","ver":1}`
-	sizes.RowCount = 9
-	require.Error(t, validateImportResults(results, 1))
-	apply := func() error { return applyImportResults(ctx, mt, 2, 4, []int64{100}, true, results) }
-	require.Error(t, apply())
-	require.Equal(t, int64(0), mt.GetSegment(ctx, 100).GetNumOfRows())
-	sizes.RowCount = 10
+	results := []*datapb.ImportTaskV3Result{{
+		Rows:         10,
+		ManifestPath: `{"base_path":"files/insert_log/2/3/100","ver":1}`,
+		Statistics:   &datapb.Statistics{InsertBinlogSize: 64, FieldLogicalSizes: sizes}, //nolint:staticcheck
+	}}
 	require.NoError(t, validateImportResults(results, 1))
+	apply := func() error { return applyImportResults(ctx, mt, 2, 4, []int64{100}, true, results) }
 	require.NoError(t, apply())
-	sizes.Fields = map[int64]*datapb.FieldLogicalSize{102: {PayloadBytes: 40, ValidityBits: 10}, 101: {}}
+	// Replaying the legacy result matches the accepted segment even after FieldLogicalSizes was stripped.
 	require.NoError(t, apply())
-	delete(sizes.Fields, 101)
-	require.ErrorContains(t, apply(), "conflicts with segment")
+
 	stored := mt.GetSegment(ctx, 100)
 	require.Empty(t, stored.GetBinlogs())
-	require.Contains(t, stored.GetStats().GetFieldLogicalSizes().GetFields(), int64(101))
-	require.True(t, importV3SegmentStatsNonZero(&datapb.Statistics{FieldLogicalSizes: &datapb.FieldLogicalSizes{}}))
+	require.EqualValues(t, 64, stored.GetStats().GetInsertBinlogSize())
+	require.Nil(t, stored.GetStats().GetFieldLogicalSizes())                                                          //nolint:staticcheck
+	require.Empty(t, stored.GetFieldLogicalSizesManifest())                                                           //nolint:staticcheck
+	require.False(t, importV3SegmentStatsNonZero(&datapb.Statistics{FieldLogicalSizes: &datapb.FieldLogicalSizes{}})) //nolint:staticcheck
 }
 
 // TestApplyImportResultsReplayKeepsNullCounts pins that the coord keeps the

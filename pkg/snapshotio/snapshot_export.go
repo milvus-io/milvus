@@ -388,7 +388,7 @@ func snapshotExportSourceRoot(snapshot *snapshotData, sourceRoot string) (string
 func marshalSnapshotExportManifest(source *datapb.SegmentDescription, sourceRoot, targetRoot string) ([]byte, error) {
 	segment := proto.Clone(source).(*datapb.SegmentDescription)
 	if segment.Stats != nil {
-		segment.Stats.FieldLogicalSizes = nil
+		segment.Stats.FieldLogicalSizes = nil //nolint:staticcheck // omit deprecated field on export
 		if !format.HasNonEmptySegmentStats(segment.Stats) {
 			segment.Stats = nil
 		}

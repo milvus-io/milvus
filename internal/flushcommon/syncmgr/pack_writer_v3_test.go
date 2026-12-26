@@ -198,7 +198,7 @@ func (s *PackWriterV3Suite) TestTextFieldLogicalSizesAcrossSegmentSplits() {
 	names := []any{"猫", "", nil, "ab"}
 	bodies := []string{"x", strings.Repeat("y", 65536), strings.Repeat("z", 90000), "expired"}
 	groups := []storagecommon.ColumnGroup{{GroupID: 0, Columns: []int{0, 1, 2, 3, 4}, Fields: []int64{common.RowIDField, common.TimeStampField, pk, name, body}, Format: "parquet"}}
-	flush := func(segmentID int64, start, end int) *datapb.FieldLogicalSizes {
+	flush := func(segmentID int64, start, end int, collectLogicalBytes bool) (int64, bool) {
 		data, err := storage.NewInsertData(schema)
 		s.Require().NoError(err)
 		for i := start; i < end; i++ {
@@ -215,25 +215,31 @@ func (s *PackWriterV3Suite) TestTextFieldLogicalSizesAcrossSegmentSplits() {
 			WithChannelName("v1").WithInsertData([]*storage.InsertData{data}).WithBatchRows(int64(end-start)).
 			WithTimeRange(uint64(start+1), uint64(end)).WithLevel(datapb.SegmentLevel_L1)
 		w := NewBulkPackWriterV3(cache, schema, s.cm, s.logIDAlloc, packed.DefaultWriteBufferSize, 0, s.storageConfig, groups, manifest)
+		if collectLogicalBytes {
+			w.WithCollectLogicalWriteBytes(true)
+		}
 		_, _, _, _, committed, _, stats, err := w.Write(s.ctx, pack)
 		s.Require().NoError(err)
 		s.Require().NotEqual(manifest, committed)
-		sizes := stats.GetFieldLogicalSizes()
-		s.Require().True(storage.FieldLogicalSizesCover(sizes, int64(end-start)))
-		return sizes
+		// Per-field FieldLogicalSizes is never populated on Statistics.
+		s.Nil(stats.GetFieldLogicalSizes()) //nolint:staticcheck
+		return w.PreparedStats().LogicalWriteBytes()
 	}
 
-	whole := flush(1000, 0, 4)
-	s.Require().Equal(&datapb.FieldLogicalSize{PayloadBytes: 5, ValidityBits: 4}, whole.Fields[name])
-	s.Require().Equal(&datapb.FieldLogicalSize{PayloadBytes: 155544}, whole.Fields[body])
-	first, second := flush(2000, 0, 1), flush(2001, 1, 4)
-	for _, field := range schema.GetFields() {
-		id := field.GetFieldID()
-		s.Require().NotNil(first.Fields[id])
-		s.Require().NotNil(second.Fields[id])
-		s.Equal(whole.Fields[id].PayloadBytes, first.Fields[id].PayloadBytes+second.Fields[id].PayloadBytes)
-		s.Equal(whole.Fields[id].ValidityBits, first.Fields[id].ValidityBits+second.Fields[id].ValidityBits)
-	}
+	// Non-import flush skips logical write byte computation by default.
+	_, ok := flush(999, 0, 4, false)
+	s.False(ok)
+
+	// Opt-in BulkImport path computes exact scalar logical write bytes across splits:
+	// 4 PKs (32) + names ("猫"+"ab" = 5) + bodies (1+65536+90000+7 = 155544) = 155581.
+	whole, ok := flush(1000, 0, 4, true)
+	s.Require().True(ok)
+	s.EqualValues(32+5+155544, whole)
+	first, ok := flush(2000, 0, 1, true)
+	s.Require().True(ok)
+	second, ok := flush(2001, 1, 4, true)
+	s.Require().True(ok)
+	s.Equal(whole, first+second)
 }
 
 func (s *PackWriterV3Suite) TestPackWriterV3_UsesManifestFormatAfterConfigSwitch() {
@@ -1100,9 +1106,5 @@ func (s *PackWriterV3Suite) TestWriteRecordsElementNullableValidElementCountsAcr
 	s.Equal(int64(9), wantValidElements)
 	s.Equal(wantNulls, published.GetNullCounts()[fieldID])
 	s.Equal(map[int64]int64{fieldID: wantValidElements}, published.GetValidElementCounts())
-	sizes := published.GetFieldLogicalSizes()
-	s.EqualValues(10, sizes.GetRowCount())
-	s.EqualValues(72, sizes.GetFields()[fieldID].GetPayloadBytes()) // nine 2D float vectors
-	s.EqualValues(17, sizes.GetFields()[fieldID].GetValidityBits()) // seven then ten element positions
-	s.EqualValues(10, sizes.GetFields()[202].GetValidityBits())     // one shared parent bit per row
+	s.Nil(published.GetFieldLogicalSizes()) //nolint:staticcheck
 }

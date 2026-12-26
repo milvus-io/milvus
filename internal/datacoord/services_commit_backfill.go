@@ -655,9 +655,6 @@ func (s *Server) classifyOneBackfillSegment(ctx context.Context, bucket string, 
 					Type:    meta.ManifestMutationCommitUpdates,
 					Updates: updates,
 				},
-				CatalogMutation: meta.SegmentCatalogMutation{Operators: []meta.UpdateOperator{
-					meta.InvalidateExternalFieldSizes(segID, updates.ColumnGroups),
-				}},
 			},
 		}
 		if projection != nil {
@@ -755,9 +752,6 @@ func (s *Server) classifyOneBackfillSegment(ctx context.Context, bucket string, 
 				Type:         meta.ManifestMutationNoop,
 				ManifestPath: manifest,
 			},
-			CatalogMutation: meta.SegmentCatalogMutation{Operators: []meta.UpdateOperator{
-				meta.InvalidateReplacedManifestFieldSizes(segID, manifest),
-			}},
 		},
 	}}
 }

@@ -19,7 +19,10 @@ package storage
 import (
 	"math"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 const FieldLogicalSizeVersion = 1
@@ -80,4 +83,58 @@ func AppendFieldLogicalSizes(previous *datapb.FieldLogicalSizes, previousRows in
 		}
 	}
 	return out
+}
+
+// LogicalWriteAllowedFieldIDs returns the user-input field IDs counted by
+// bulk-import logical write metering (#56992). System fields, generated AutoID
+// primary keys (unless allow_insert_auto_id=true), and function outputs (unless
+// allowInsertNonBM25FunctionOutputs=true for non-BM25/non-MinHash functions)
+// are excluded.
+func LogicalWriteAllowedFieldIDs(schema *schemapb.CollectionSchema) []int64 {
+	allowInsertAutoID, _ := common.IsAllowInsertAutoID(schema.GetProperties()...)
+	precomputed := typeutil.NewUniqueSet()
+	if common.GetCollectionAllowInsertNonBM25FunctionOutputs(schema.GetProperties()) {
+		for _, fn := range schema.GetFunctions() {
+			// Both import pipelines always recompute BM25 and MinHash.
+			if fn.GetType() == schemapb.FunctionType_BM25 || fn.GetType() == schemapb.FunctionType_MinHash {
+				continue
+			}
+			precomputed.Insert(fn.GetOutputFieldIds()...)
+		}
+	}
+	var ids []int64
+	for _, field := range typeutil.GetAllFieldSchemas(schema) {
+		id := field.GetFieldID()
+		if id < common.StartOfUserFieldID || (field.GetIsFunctionOutput() && !precomputed.Contain(id)) {
+			continue
+		}
+		if typeutil.IsAutoPKField(field) && !allowInsertAutoID {
+			continue
+		}
+		ids = append(ids, id)
+	}
+	return ids
+}
+
+// SumLogicalWriteBytes sums PayloadBytes for the user-input fields counted by
+// bulk-import logical write metering (#56992). Returns (0, false) if sizes do
+// not cover rows or any required field is missing. Saturates at math.MaxInt64
+// on overflow.
+func SumLogicalWriteBytes(schema *schemapb.CollectionSchema, sizes *datapb.FieldLogicalSizes, rows int64) (int64, bool) {
+	if !FieldLogicalSizesCover(sizes, rows) {
+		return 0, false
+	}
+	var total uint64
+	for _, id := range LogicalWriteAllowedFieldIDs(schema) {
+		size := sizes.GetFields()[id]
+		if size == nil {
+			return 0, false
+		}
+		if size.GetPayloadBytes() > math.MaxInt64-total {
+			total = math.MaxInt64
+		} else {
+			total += size.GetPayloadBytes()
+		}
+	}
+	return int64(total), true
 }

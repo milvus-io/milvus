@@ -256,11 +256,24 @@ func newPackedRecordWriter(
 // groups and native flushes. A failed Write (including its buffered flush) must
 // not advance either the row prefix or its logical-size snapshot.
 type v3BatchStats struct {
-	rowNum                  int64
-	writtenUncompressed     uint64
-	columnGroupUncompressed map[typeutil.UniqueID]uint64
-	logicalLayout           *logicalSizeLayout
-	fieldLogicalSizes       *datapb.FieldLogicalSizes
+	rowNum                   int64
+	writtenUncompressed      uint64
+	columnGroupUncompressed  map[typeutil.UniqueID]uint64
+	collectFieldLogicalSizes bool
+	nativeText               typeutil.UniqueSet
+	logicalLayout            *logicalSizeLayout
+	fieldLogicalSizes        *datapb.FieldLogicalSizes
+}
+
+// EnableFieldLogicalSizes opts this writer into per-field logical size
+// accounting (used only by bulk-import writers for scalar logical_write_bytes
+// metering). Non-import writers leave it disabled to avoid per-batch overhead.
+func (s *v3BatchStats) EnableFieldLogicalSizes() error {
+	if s.rowNum != 0 {
+		return merr.WrapErrServiceInternalMsg("cannot enable V3 logical-size accounting after writing rows")
+	}
+	s.collectFieldLogicalSizes = true
+	return nil
 }
 
 func (s *v3BatchStats) writeBatch(rec arrow.Record, schema *schemapb.CollectionSchema, groups []storagecommon.ColumnGroup, write func(uint64) error) error {
@@ -268,14 +281,19 @@ func (s *v3BatchStats) writeBatch(rec arrow.Record, schema *schemapb.CollectionS
 	if rows < 0 || rows > math.MaxInt64-s.rowNum {
 		return merr.WrapErrServiceInternalMsg("V3 writer row count overflows int64")
 	}
-	if s.logicalLayout == nil {
-		s.logicalLayout = newLogicalSizeLayout(schema, schema, nil)
+	var batch *datapb.FieldLogicalSizes
+	if s.collectFieldLogicalSizes {
+		if s.logicalLayout == nil {
+			s.logicalLayout = newLogicalSizeLayout(schema, schema, s.nativeText)
+		}
+		batch = s.logicalLayout.newBatch(rows)
 	}
-	batch := s.logicalLayout.newBatch(rows)
 	groupBytes := make([]uint64, len(groups))
 	var batchBytes uint64
 	for i, a := range rec.Columns() {
-		s.logicalLayout.columns[i].measure(batch, a)
+		if batch != nil {
+			s.logicalLayout.columns[i].measure(batch, a)
+		}
 		n := calculateActualDataSize(a)
 		batchBytes += n
 		for j, group := range groups {
@@ -288,7 +306,9 @@ func (s *v3BatchStats) writeBatch(rec arrow.Record, schema *schemapb.CollectionS
 	if err := write(batchBytes); err != nil {
 		return err
 	}
-	s.fieldLogicalSizes = AppendFieldLogicalSizes(s.fieldLogicalSizes, s.rowNum, batch, rows)
+	if batch != nil {
+		s.fieldLogicalSizes = AppendFieldLogicalSizes(s.fieldLogicalSizes, s.rowNum, batch, rows)
+	}
 	s.rowNum += rows
 	s.writtenUncompressed += batchBytes
 	for j, group := range groups {
@@ -320,17 +340,6 @@ type packedRecordBatchWriter struct {
 	arrowSchema           *arrow.Schema
 	columnGroupCompressed map[typeutil.UniqueID]uint64
 	storageConfig         *indexpb.StorageConfig
-}
-
-// SetFieldLogicalSizeSchema supplies parent struct identities for a partial
-// materialization whose writer schema contains only flattened leaf fields.
-// It never changes the physical projection or the native writer schema.
-func (pw *packedRecordBatchWriter) SetFieldLogicalSizeSchema(target *schemapb.CollectionSchema) error {
-	if pw.rowNum != 0 {
-		return merr.WrapErrServiceInternalMsg("cannot change V3 logical-size schema after writing rows")
-	}
-	pw.logicalLayout = newLogicalSizeLayout(pw.schema, target, nil)
-	return nil
 }
 
 func (pw *packedRecordBatchWriter) Write(r Record) error {
@@ -622,7 +631,7 @@ func (pw *packedTextBatchWriter) finishTextSizes(rowsWritten int64, totals map[i
 		pw.rowNum = rowsWritten
 		return
 	}
-	if len(totals) == 0 || !FieldLogicalSizesCover(pw.fieldLogicalSizes, rowsWritten) {
+	if !pw.collectFieldLogicalSizes || len(totals) == 0 || !FieldLogicalSizesCover(pw.fieldLogicalSizes, rowsWritten) {
 		return
 	}
 	for _, col := range pw.logicalLayout.columns {
@@ -759,7 +768,7 @@ func NewPackedTextBatchWriter(
 	return &packedTextBatchWriter{
 		v3BatchStats: v3BatchStats{
 			columnGroupUncompressed: columnGroupUncompressed,
-			logicalLayout:           newLogicalSizeLayout(schema, schema, nativeText),
+			nativeText:              nativeText,
 		},
 		writer:                writer,
 		schema:                schema,

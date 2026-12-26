@@ -408,12 +408,13 @@ func (s *ServerSuite) TestSaveBinlogPathRetriesDataViewPublication() {
 	require.NotNil(s.T(), ref)
 	partition = ref.DataView().GetShards()[0].GetPartitions()[0]
 	require.Equal(s.T(), []int64{10}, partition.GetSegmentIds())
-	require.NotNil(s.T(), meta.SegmentFieldLogicalSizes(flushed.SegmentInfo).GetFields()[101])
-	req.Stats.FieldLogicalSizes.Fields[101].PayloadBytes = 1
+	require.Nil(s.T(), meta.SegmentFieldLogicalSizes(flushed.SegmentInfo))
+	require.Nil(s.T(), flushed.GetStats().GetFieldLogicalSizes()) //nolint:staticcheck
+	req.Stats.FieldLogicalSizes.Fields[101].PayloadBytes = 1      //nolint:staticcheck
 	resp, err = s.testServer.SaveBinlogPaths(ctx, req)
 	require.NoError(s.T(), err)
-	require.ErrorIs(s.T(), merr.Error(resp), merr.ErrDataIntegrity)
-	require.Zero(s.T(), s.testServer.meta.GetSegment(ctx, 10).GetStats().GetFieldLogicalSizes().GetFields()[101].GetPayloadBytes())
+	require.True(s.T(), merr.Ok(resp))
+	require.Nil(s.T(), s.testServer.meta.GetSegment(ctx, 10).GetStats().GetFieldLogicalSizes()) //nolint:staticcheck
 }
 
 func (s *ServerSuite) TestSaveBinlogPath_StorageVersionImmutable() {
@@ -5787,9 +5788,8 @@ func TestServer_CommitBackfillResult(t *testing.T) {
 		// The manifest dropped the column's index entries and re-registered
 		// the field with the new files.
 		updated := m.GetSegment(ctx, 810)
-		fields := meta.SegmentFieldLogicalSizes(updated.SegmentInfo).GetFields()
-		require.NotContains(t, fields, int64(100))
-		require.NotNil(t, fields[101])
+		require.Nil(t, meta.SegmentFieldLogicalSizes(updated.SegmentInfo))
+		require.Nil(t, updated.GetStats().GetFieldLogicalSizes()) //nolint:staticcheck
 		manifestPath := updated.GetManifestPath()
 		indexes, err := packed.GetManifestIndexInfos(manifestPath, cfg)
 		require.NoError(t, err)

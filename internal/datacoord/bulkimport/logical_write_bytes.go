@@ -18,15 +18,17 @@ package bulkimport
 
 import (
 	"context"
+	"math"
+	"sort"
 
-	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"google.golang.org/protobuf/proto"
+
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/util/importutilv2"
-	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
+	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
-	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 // Both checkers have already waited for all import tasks to complete.
@@ -45,49 +47,123 @@ func completedImportSegments(mt *meta.Meta, tasks []ImportTask) []*meta.SegmentI
 	return segments
 }
 
-const (
-	missingStats = "missing_stats"
-	missingField = "missing_field"
-)
+const missingStats = "missing_stats"
 
 // LogicalWriteSnapshot holds one import job's payload or its first unavailable size.
 type LogicalWriteSnapshot struct {
 	Bytes  int64
 	Reason string
 
-	segmentID      int64
-	storageVersion int64
-	fieldID        int64
-	applied        bool
+	taskID    int64
+	segmentID int64
+	applied   bool
 }
 
-// ComputeLogicalWriteBytes measures materialized StorageV3 payloads. The frozen
-// schema cannot tell which columns a file supplied. With allow_insert_auto_id
-// or allowInsertNonBM25FunctionOutputs enabled, even omitted PKs or embedding
-// outputs count once generated, like filled defaults and empty $meta ("{}", 2 B/row).
+func saturatingAddInt64(a, b int64) int64 {
+	if b > 0 && a > math.MaxInt64-b {
+		return math.MaxInt64
+	}
+	return a + b
+}
+
+// extractSegmentLogicalWriteBytes validates the scalar logical write bytes
+// reported for one completed import segment result. Zero-row segments and
+// exempt jobs contribute a measured 0; non-V3 writes or missing/negative
+// measurements return nil (fail-open).
+func extractSegmentLogicalWriteBytes(
+	job ImportJob,
+	rows int64,
+	manifestPath string,
+	reportedBytes *int64,
+) *int64 {
+	if rows <= 0 {
+		return proto.Int64(0)
+	}
+	if job == nil || job.GetSchema() == nil || importutilv2.IsBackup(job.GetOptions()) || importutilv2.IsL0Import(job.GetOptions()) {
+		return proto.Int64(0)
+	}
+	if manifestPath == "" || reportedBytes == nil || *reportedBytes < 0 {
+		return nil
+	}
+	return proto.Int64(*reportedBytes)
+}
+
+func extractImportV2TaskLogicalWriteBytes(job ImportJob, segments []*datapb.ImportSegmentInfo) *int64 {
+	var total int64
+	for _, info := range segments {
+		segBytes := extractSegmentLogicalWriteBytes(
+			job,
+			info.GetImportedRows(),
+			info.GetManifestPath(),
+			info.LogicalWriteBytes,
+		)
+		if segBytes == nil {
+			return nil
+		}
+		total = saturatingAddInt64(total, *segBytes)
+	}
+	return proto.Int64(total)
+}
+
+func extractImportV3TaskLogicalWriteBytes(job ImportJob, results []*datapb.ImportTaskV3Result) *int64 {
+	var total int64
+	for _, result := range results {
+		segBytes := extractSegmentLogicalWriteBytes(
+			job,
+			result.GetRows(),
+			result.GetManifestPath(),
+			result.LogicalWriteBytes,
+		)
+		if segBytes == nil {
+			return nil
+		}
+		total = saturatingAddInt64(total, *segBytes)
+	}
+	return proto.Int64(total)
+}
+
+func taskLogicalWriteBytes(task ImportTask) (int64, bool) {
+	if provider, ok := task.(interface {
+		getLogicalWriteBytes() (int64, bool)
+	}); ok {
+		return provider.getLogicalWriteBytes()
+	}
+	return 0, false
+}
+
+func firstTaskSegmentID(task ImportTask) int64 {
+	if ids := ImportTaskSegmentIDs(task); len(ids) > 0 {
+		return ids[0]
+	}
+	return 0
+}
+
+// ComputeLogicalWriteBytes aggregates scalar logical write bytes recorded on
+// the job's completed import tasks. Each task persists its scalar total on
+// completion so the measurement survives DataCoord restarts and is
+// garbage-collected with the import job without ever residing in SegmentInfo.
 //
-// Snapshot before V2 sort can apply TTL or lose TEXT sizes and before publication
-// allows compaction. Jobs already past Importing at upgrade may report zero.
-// Commit never backfills from published segments.
-func ComputeLogicalWriteBytes(job ImportJob, segments []*meta.SegmentInfo) LogicalWriteSnapshot {
+// Snapshot before V2 sort can apply TTL and before publication allows
+// compaction. Commit never backfills from published segments.
+func ComputeLogicalWriteBytes(job ImportJob, tasks []ImportTask) LogicalWriteSnapshot {
 	if job.GetSchema() == nil || importutilv2.IsBackup(job.GetOptions()) || importutilv2.IsL0Import(job.GetOptions()) {
 		return LogicalWriteSnapshot{}
 	}
-	fieldIDs := logicalWriteAllowedFieldIDs(job.GetSchema())
+	ordered := append([]ImportTask(nil), tasks...)
+	sort.Slice(ordered, func(i, j int) bool {
+		return ordered[i].GetTaskID() < ordered[j].GetTaskID()
+	})
 	var total int64
-	for _, segment := range segments {
-		// SegmentFieldLogicalSizes also rejects non-V3 and stale manifests.
-		sizes := meta.SegmentFieldLogicalSizes(segment.SegmentInfo)
-		if sizes == nil {
-			return LogicalWriteSnapshot{Reason: missingStats, segmentID: segment.GetID(), storageVersion: segment.GetStorageVersion()}
-		}
-		for _, id := range fieldIDs {
-			size := sizes.GetFields()[id]
-			if size == nil {
-				return LogicalWriteSnapshot{Reason: missingField, segmentID: segment.GetID(), storageVersion: segment.GetStorageVersion(), fieldID: id}
+	for _, task := range ordered {
+		bytes, ok := taskLogicalWriteBytes(task)
+		if !ok {
+			return LogicalWriteSnapshot{
+				Reason:    missingStats,
+				taskID:    task.GetTaskID(),
+				segmentID: firstTaskSegmentID(task),
 			}
-			total += int64(size.GetPayloadBytes())
 		}
+		total = saturatingAddInt64(total, bytes)
 	}
 	return LogicalWriteSnapshot{Bytes: total}
 }
@@ -108,39 +184,8 @@ func (s LogicalWriteSnapshot) observe(ctx context.Context, job ImportJob) {
 	}
 	version := job.GetVersion().String()
 	metrics.ImportLogicalWriteBytesFallbacks.WithLabelValues(s.Reason, version).Inc()
-	fields := []mlog.Field{
+	mlog.Warn(ctx, "import logical size unavailable, reporting zero for job",
 		mlog.FieldJobID(job.GetJobID()), mlog.String("jobVersion", version),
-		mlog.String("reason", s.Reason), mlog.FieldSegmentID(s.segmentID),
-		mlog.Int64("storageVersion", s.storageVersion),
-	}
-	if s.Reason == missingField {
-		fields = append(fields, mlog.FieldFieldID(s.fieldID))
-	}
-	mlog.Warn(ctx, "import logical size unavailable, reporting zero for job", fields...)
-}
-
-func logicalWriteAllowedFieldIDs(schema *schemapb.CollectionSchema) []int64 {
-	allowInsertAutoID, _ := common.IsAllowInsertAutoID(schema.GetProperties()...)
-	precomputed := typeutil.NewUniqueSet()
-	if common.GetCollectionAllowInsertNonBM25FunctionOutputs(schema.GetProperties()) {
-		for _, fn := range schema.GetFunctions() {
-			// Both import pipelines always recompute BM25 and MinHash.
-			if fn.GetType() == schemapb.FunctionType_BM25 || fn.GetType() == schemapb.FunctionType_MinHash {
-				continue
-			}
-			precomputed.Insert(fn.GetOutputFieldIds()...)
-		}
-	}
-	var ids []int64
-	for _, field := range typeutil.GetAllFieldSchemas(schema) {
-		id := field.GetFieldID()
-		if id < common.StartOfUserFieldID || (field.GetIsFunctionOutput() && !precomputed.Contain(id)) {
-			continue
-		}
-		if typeutil.IsAutoPKField(field) && !allowInsertAutoID {
-			continue
-		}
-		ids = append(ids, id)
-	}
-	return ids
+		mlog.String("reason", s.Reason), mlog.FieldTaskID(s.taskID),
+		mlog.FieldSegmentID(s.segmentID))
 }

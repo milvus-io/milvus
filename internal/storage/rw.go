@@ -73,15 +73,16 @@ type rwOptions struct {
 	pluginContext        *indexcgopb.StoragePluginContext
 	// pluginContextSet distinguishes an explicit plaintext source from
 	// destination-schema fallback.
-	pluginContextSet  bool
-	textColumnConfigs []packed.TextColumnConfig // TEXT column configurations for REWRITE_ALL mode
-	textRefsAsBinary  bool                      // TEXT columns already contain encoded LOB refs and should be copied as-is
-	resolveTextLob    bool                      // decode manifest TEXT LOB refs into ordinary UTF8 values
-	externalReader    packed.ExternalReaderContext
-	writerFormat      string
-	presentFields     map[FieldID]struct{} // reader: caller-known physically-present field IDs, skips a manifest re-read
-	uniformFields     map[FieldID]struct{} // reader: extra field IDs that must appear at the same column position in every file of their column group
-	pkStatsConfig     *PkStatsConfig
+	pluginContextSet         bool
+	textColumnConfigs        []packed.TextColumnConfig // TEXT column configurations for REWRITE_ALL mode
+	textRefsAsBinary         bool                      // TEXT columns already contain encoded LOB refs and should be copied as-is
+	resolveTextLob           bool                      // decode manifest TEXT LOB refs into ordinary UTF8 values
+	externalReader           packed.ExternalReaderContext
+	writerFormat             string
+	presentFields            map[FieldID]struct{} // reader: caller-known physically-present field IDs, skips a manifest re-read
+	uniformFields            map[FieldID]struct{} // reader: extra field IDs that must appear at the same column position in every file of their column group
+	pkStatsConfig            *PkStatsConfig
+	collectFieldLogicalSizes bool
 }
 
 func (o *rwOptions) validate() error {
@@ -130,6 +131,16 @@ func WithCollectionID(collID int64) RwOption {
 func WithVersion(version int64) RwOption {
 	return func(options *rwOptions) {
 		options.version = version
+	}
+}
+
+// WithCollectFieldLogicalSizes opts a StorageV3 BinlogRecordWriter into
+// per-field logical size calculation. Only bulk-import writers enable this
+// so they can compute scalar logical_write_bytes without charging other write
+// paths.
+func WithCollectFieldLogicalSizes(enable bool) RwOption {
+	return func(options *rwOptions) {
+		options.collectFieldLogicalSizes = enable
 	}
 }
 
@@ -784,7 +795,7 @@ func NewBinlogRecordWriter(ctx context.Context, collectionID, partitionID, segme
 	case StorageV3:
 		// if TEXT column configs are provided, use the text writer with TEXT column support
 		if len(rwOptions.textColumnConfigs) > 0 {
-			return NewPackedTextManifestRecordWriter(collectionID, partitionID, segmentID, schema,
+			w, err := NewPackedTextManifestRecordWriter(collectionID, partitionID, segmentID, schema,
 				blobsWriter, allocator, maxRowNum,
 				rwOptions.bufferSize, rwOptions.multiPartUploadSize, rwOptions.columnGroups,
 				rwOptions.storageConfig,
@@ -793,8 +804,13 @@ func NewBinlogRecordWriter(ctx context.Context, collectionID, partitionID, segme
 				rwOptions.writerFormat,
 				rwOptions.pkStatsConfig,
 			)
+			if err != nil {
+				return nil, err
+			}
+			w.collectFieldLogicalSizes = rwOptions.collectFieldLogicalSizes
+			return w, nil
 		}
-		return newPackedManifestRecordWriter(collectionID, partitionID, segmentID, schema,
+		w, err := newPackedManifestRecordWriter(collectionID, partitionID, segmentID, schema,
 			blobsWriter, allocator, maxRowNum,
 			rwOptions.bufferSize, rwOptions.multiPartUploadSize, rwOptions.columnGroups,
 			rwOptions.storageConfig,
@@ -803,6 +819,11 @@ func NewBinlogRecordWriter(ctx context.Context, collectionID, partitionID, segme
 			rwOptions.writerFormat,
 			rwOptions.pkStatsConfig,
 		)
+		if err != nil {
+			return nil, err
+		}
+		w.collectFieldLogicalSizes = rwOptions.collectFieldLogicalSizes
+		return w, nil
 	}
 	return nil, merr.WrapErrServiceInternalMsg("unsupported storage version %d", rwOptions.version)
 }

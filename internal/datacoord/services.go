@@ -660,9 +660,6 @@ func (s *Server) SaveBinlogPaths(ctx context.Context, req *datapb.SaveBinlogPath
 		}
 
 		if req.GetFlushed() && seg.GetSealedAtDataVersion() != nil {
-			if err := meta.CheckSealedFieldSizeReplay(seg.SegmentInfo, req); err != nil {
-				return merr.Status(err), nil
-			}
 			return dataview.FlushResultStatus(seg.GetSealedAtDataVersion()), nil
 		}
 		if seg.State == commonpb.SegmentState_Dropped {
@@ -825,11 +822,6 @@ func (s *Server) SaveBinlogPaths(ctx context.Context, req *datapb.SaveBinlogPath
 			}
 			if current.GetState() == commonpb.SegmentState_Dropped || current.GetSealedAtDataVersion() != nil {
 				abortView()
-				if current.GetState() != commonpb.SegmentState_Dropped {
-					if err := meta.CheckSealedFieldSizeReplay(current.SegmentInfo, req); err != nil {
-						return merr.Status(err), nil
-					}
-				}
 				return dataview.FlushResultStatus(current.GetSealedAtDataVersion()), nil
 			}
 			flushedVersion = flushView.GetDataVersion()

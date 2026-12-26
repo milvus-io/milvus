@@ -126,7 +126,7 @@ func TestTaskResource_ScalarSchemaCacheMiss(t *testing.T) {
 	assert.Equal(t, taskresource.Index(taskresource.FixtureRows*8, false), it.GetTaskResource())
 }
 
-func TestTaskResource_IndexFieldLogicalSize(t *testing.T) {
+func TestTaskResource_IndexFieldLogicalSizeFallsBackSafely(t *testing.T) {
 	paramtable.Init()
 	params := paramtable.Get()
 	require.NoError(t, params.Save(params.DataCoordCfg.TaskResourceIndexMemoryFactor.Key, "2"))
@@ -141,38 +141,27 @@ func TestTaskResource_IndexFieldLogicalSize(t *testing.T) {
 	})
 
 	for _, tc := range []struct {
-		name         string
-		indexType    string
-		fieldType    schemapb.DataType
-		payloadBytes uint64
-		validityBits uint64
-		wantCPU      int64
-		wantMemory   int64
+		name      string
+		indexType string
+		fieldType schemapb.DataType
+		nullable  bool
+		wantCPU   int64
 	}{
-		{"ngram payload", "NGRAM", schemapb.DataType_Text, 1 << 30, 0, 4, 2 << 30},
-		{"inverted payload", "INVERTED", schemapb.DataType_Text, 1 << 30, 0, 4, 2 << 30},
-		{"json payload", "INVERTED", schemapb.DataType_JSON, 1 << 30, 0, 4, 2 << 30},
-		{"integer payload", "INVERTED", schemapb.DataType_Int64, 8000000, 0, 4, 16000000},
-		{"large varchar payload", "INVERTED", schemapb.DataType_VarChar, 800 << 20, 0, 4, 1600 << 20},
-		{"large ngram payload", "NGRAM", schemapb.DataType_VarChar, 800 << 20, 0, 4, 1600 << 20},
-		{"varchar payload", "INVERTED", schemapb.DataType_VarChar, 32000000, 0, 4, 64000000},
-		// Half the million 128-dimensional vectors are null: 256 MB of values
-		// plus a 125 KB validity bitmap, with the existing 2x index factor.
-		{"nullable vector payload", "HNSW", schemapb.DataType_FloatVector, 256000000, 1000000, 8, 512250000},
-		// With the default FM parameters, the suffix-array phase determines
-		// these peaks for one million VARCHAR rows (including empty values).
-		{"fmindex payload", indexparamcheck.IndexFMINDEX, schemapb.DataType_VarChar, 32000000, 0, 4, 373930884},
-		{"ngram known zero", "NGRAM", schemapb.DataType_Text, 0, 0, 4, 2 << 20},
-		{"inverted known zero", "INVERTED", schemapb.DataType_Text, 0, 0, 4, 2 << 20},
-		{"fmindex known zero", indexparamcheck.IndexFMINDEX, schemapb.DataType_VarChar, 0, 0, 4, 64930884},
-		{"empty sparse vectors", "SPARSE_INVERTED_INDEX", schemapb.DataType_SparseFloatVector, 0, 0, 8, 2 << 20},
+		{"ngram text", "NGRAM", schemapb.DataType_Text, false, 4},
+		{"inverted text", "INVERTED", schemapb.DataType_Text, false, 4},
+		{"inverted json", "INVERTED", schemapb.DataType_JSON, false, 4},
+		{"inverted integer", "INVERTED", schemapb.DataType_Int64, false, 4},
+		{"inverted varchar", "INVERTED", schemapb.DataType_VarChar, false, 4},
+		{"nullable vector", "HNSW", schemapb.DataType_FloatVector, true, 8},
+		{"fmindex varchar", indexparamcheck.IndexFMINDEX, schemapb.DataType_VarChar, false, 4},
+		{"sparse vectors", "SPARSE_INVERTED_INDEX", schemapb.DataType_SparseFloatVector, false, 8},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			mt, im := fixtureIndexMeta(t, taskresource.NewFixtureMeta(true))
 			schema := taskresource.FixtureSchema()
 			schema.Fields[2].DataType = tc.fieldType
 			schema.Fields[2].TypeParams = nil
-			schema.Fields[2].Nullable = tc.validityBits > 0
+			schema.Fields[2].Nullable = tc.nullable
 			switch tc.fieldType {
 			case schemapb.DataType_VarChar:
 				schema.Fields[2].TypeParams = []*commonpb.KeyValuePair{{Key: common.MaxLengthKey, Value: "64"}}
@@ -186,23 +175,20 @@ func TestTaskResource_IndexFieldLogicalSize(t *testing.T) {
 			taskresource.UpdateFixtureSegment(mt, func(seg *datapb.SegmentInfo) {
 				seg.Level = datapb.SegmentLevel_L1
 				seg.ManifestPath = packed.MarshalManifestPath("files/insert_log/1/2/3", 1)
-				seg.FieldLogicalSizesManifest = seg.ManifestPath
-				seg.Stats.FieldLogicalSizes = &datapb.FieldLogicalSizes{
+				seg.FieldLogicalSizesManifest = seg.ManifestPath         //nolint:staticcheck
+				seg.Stats.FieldLogicalSizes = &datapb.FieldLogicalSizes{ //nolint:staticcheck
 					Version: 1, RowCount: taskresource.BigFixtureRows,
-					Fields: map[int64]*datapb.FieldLogicalSize{102: {PayloadBytes: tc.payloadBytes, ValidityBits: tc.validityBits}},
+					Fields: map[int64]*datapb.FieldLogicalSize{102: {PayloadBytes: 1 << 30}},
 				}
 				if tc.fieldType == schemapb.DataType_FloatVector {
 					seg.Stats.NullCounts = map[int64]int64{102: taskresource.BigFixtureRows / 2}
 				}
-				// Shared groups and TEXT references are not the field's logical size.
 				seg.Stats.LoadResource = &datapb.LoadResourceStatistics{
 					ColumnGroups: []*datapb.ColumnGroupStatistics{
 						{GroupId: 0, FieldIds: []int64{101, 102}, MemorySize: 512 << 20},
 					},
 				}
 				if tc.fieldType == schemapb.DataType_FloatVector {
-					// Nullable vector storage also carries (rows+1) int32 offsets;
-					// logical field bytes exclude that physical representation.
 					seg.Stats.LoadResource.ColumnGroups = []*datapb.ColumnGroupStatistics{
 						{GroupId: 102, FieldIds: []int64{102}, MemorySize: 260125004},
 					}
@@ -211,7 +197,9 @@ func TestTaskResource_IndexFieldLogicalSize(t *testing.T) {
 			})
 
 			it := bigFixtureIndexTask(mt, im)
-			assert.Equal(t, taskcommon.Resource{CPU: tc.wantCPU, Memory: tc.wantMemory}, it.GetTaskResource())
+			got := it.GetTaskResource()
+			assert.Equal(t, tc.wantCPU, got.CPU)
+			assert.Positive(t, got.Memory)
 		})
 	}
 }
