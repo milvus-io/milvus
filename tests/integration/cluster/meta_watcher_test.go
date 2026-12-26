@@ -25,6 +25,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	etcdkv "github.com/milvus-io/milvus/internal/kv/etcd"
+	"github.com/milvus-io/milvus/internal/metastore/kv/generic"
 	qvcatalog "github.com/milvus-io/milvus/internal/metastore/kv/queryview"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/etcd"
@@ -43,7 +44,7 @@ func TestShowReplicasUsesLatestLoadVersion(t *testing.T) {
 		require.NoError(t, storage.RemoveWithPrefix(context.Background(), ""))
 		storage.Close()
 	})
-	catalog := qvcatalog.NewCollectionLoadInfoCatalog(storage)
+	catalog := qvcatalog.NewCollectionLoadInfoCatalog(generic.NewCatalog(storage, ""))
 	// Numeric version 10 must win over 9, irrespective of catalog key order.
 	// Retained history must neither resurrect removed replicas nor duplicate IDs.
 	for _, info := range []*viewpb.CollectionLoadConfig{

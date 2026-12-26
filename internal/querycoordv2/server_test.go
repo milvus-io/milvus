@@ -41,6 +41,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/metacache"
 	"github.com/milvus-io/milvus/internal/metacache/metacachetest"
+	"github.com/milvus-io/milvus/internal/metastore"
 	metastoreMocks "github.com/milvus-io/milvus/internal/metastore/mocks"
 	coordMocks "github.com/milvus-io/milvus/internal/mocks"
 	"github.com/milvus-io/milvus/internal/querycoordv2/meta"
@@ -1176,9 +1177,9 @@ func TestRewatchNodesDedupSameAddress(t *testing.T) {
 
 func TestSessionAddEventReplacesNodeInResourceGroup(t *testing.T) {
 	ctx := context.Background()
-	catalog := metastoreMocks.NewQueryCoordCatalog(t)
-	catalog.EXPECT().SaveResourceGroup(mock.Anything, mock.Anything).Return(nil).Maybe()
-	catalog.EXPECT().SaveResourceGroup(mock.Anything, mock.Anything, mock.Anything).Return(nil).Maybe()
+	catalog := metastoreMocks.NewGenericCatalog(t)
+	catalog.EXPECT().Update(mock.Anything, mock.Anything).Return(nil).Maybe()
+	catalog.EXPECT().Update(mock.Anything, mock.Anything, mock.Anything).Return(nil).Maybe()
 
 	nodeMgr := session.NewNodeManager()
 	rm := meta.NewResourceManager(catalog, nodeMgr)
@@ -1278,18 +1279,19 @@ func TestQueryViewPublishesWorkerDownBeforeResourceGroupRemoval(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
-			catalog := metastoreMocks.NewQueryCoordCatalog(t)
-			catalog.EXPECT().SaveResourceGroup(mock.Anything, mock.Anything).Return(nil).Maybe()
+			catalog := metastoreMocks.NewGenericCatalog(t)
+			catalog.EXPECT().Update(mock.Anything, mock.Anything).Return(nil).Maybe()
 			server := createSimpleTestServer()
 			server.metricsCacheManager = metricsinfo.NewMetricsCacheManager()
 			rm := meta.NewResourceManager(catalog, server.nodeMgr)
 			server.meta = &meta.Meta{ResourceManager: rm}
 			if tc.coldStart {
-				catalog.EXPECT().GetResourceGroups(mock.Anything).Return([]*querypb.ResourceGroup{{
-					Name:   meta.DefaultResourceGroupName,
-					Nodes:  []int64{10},
-					Config: rm.GetResourceGroup(ctx, meta.DefaultResourceGroupName).GetConfig(),
-				}}, nil)
+				catalog.EXPECT().List(mock.Anything, metastore.ResourceGroupType, mock.Anything, mock.Anything).
+					Return(metastoreMocks.ListResultOf([]*querypb.ResourceGroup{{
+						Name:   meta.DefaultResourceGroupName,
+						Nodes:  []int64{10},
+						Config: rm.GetResourceGroup(ctx, meta.DefaultResourceGroupName).GetConfig(),
+					}}), nil)
 				require.NoError(t, rm.Recover(ctx))
 			}
 			var onNode func(int64, *qnmanager.NodeInfo)
@@ -1341,8 +1343,8 @@ func TestQueryViewPublishesWorkerDownBeforeResourceGroupRemoval(t *testing.T) {
 
 func TestRewatchNodesColdStartWithNodeFilter(t *testing.T) {
 	ctx := context.Background()
-	catalog := metastoreMocks.NewQueryCoordCatalog(t)
-	catalog.EXPECT().GetResourceGroups(mock.Anything).Return([]*querypb.ResourceGroup{
+	catalog := metastoreMocks.NewGenericCatalog(t)
+	catalog.EXPECT().List(mock.Anything, metastore.ResourceGroupType, mock.Anything, mock.Anything).Return(metastoreMocks.ListResultOf([]*querypb.ResourceGroup{
 		{
 			Name: meta.DefaultResourceGroupName,
 			Config: &rgpb.ResourceGroupConfig{
@@ -1363,9 +1365,9 @@ func TestRewatchNodesColdStartWithNodeFilter(t *testing.T) {
 				},
 			},
 		},
-	}, nil)
-	catalog.EXPECT().SaveResourceGroup(mock.Anything, mock.Anything).Return(nil).Maybe()
-	catalog.EXPECT().SaveResourceGroup(mock.Anything, mock.Anything, mock.Anything).Return(nil).Maybe()
+	}), nil)
+	catalog.EXPECT().Update(mock.Anything, mock.Anything).Return(nil).Maybe()
+	catalog.EXPECT().Update(mock.Anything, mock.Anything, mock.Anything).Return(nil).Maybe()
 
 	// Simulate QueryCoord cold start: nodeMgr is initially empty while rg_filtered still has node 10 persisted.
 	nodeMgr := session.NewNodeManager()

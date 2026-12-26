@@ -58,7 +58,7 @@ type ResourceManager struct {
 	groups    map[string]*ResourceGroup // primary index from resource group name to resource group
 	nodeIDMap map[int64]string          // secondary index from node id to resource group
 
-	catalog metastore.QueryCoordCatalog
+	catalog metastore.GenericCatalog
 	nodeMgr *session.NodeManager // TODO: ResourceManager is watch node status with service discovery, so it can handle node up and down as fast as possible.
 	// All function can get latest online node without checking with node manager.
 	// so node manager is a redundant type here.
@@ -69,7 +69,7 @@ type ResourceManager struct {
 }
 
 // NewResourceManager is used to create a ResourceManager instance.
-func NewResourceManager(catalog metastore.QueryCoordCatalog, nodeMgr *session.NodeManager) *ResourceManager {
+func NewResourceManager(catalog metastore.GenericCatalog, nodeMgr *session.NodeManager) *ResourceManager {
 	groups := make(map[string]*ResourceGroup)
 	// Always create a default resource group to keep compatibility.
 	groups[DefaultResourceGroupName] = NewResourceGroup(DefaultResourceGroupName, newResourceGroupConfig(0, defaultResourceGroupCapacity), nodeMgr)
@@ -85,12 +85,23 @@ func NewResourceManager(catalog metastore.QueryCoordCatalog, nodeMgr *session.No
 	}
 }
 
+// saveResourceGroups returns the actions that save rgs. Update commits them
+// in one txn when they fit the txn limit, else in chunks in the order given,
+// so a write that moves nodes lists the groups that receive them last: a
+// node moved between groups must never be stored in both, which Recover
+// rejects.
+func saveResourceGroups(rgs []*querypb.ResourceGroup) []metastore.UpdateAction {
+	return lo.Map(rgs, func(rg *querypb.ResourceGroup, _ int) metastore.UpdateAction {
+		return metastore.SaveResourceGroup(rg)
+	})
+}
+
 // Recover recover resource group from meta, other interface of ResourceManager can be only called after recover is done.
 func (rm *ResourceManager) Recover(ctx context.Context) error {
 	rm.rwmutex.Lock()
 	defer rm.rwmutex.Unlock()
 
-	rgs, err := rm.catalog.GetResourceGroups(ctx)
+	rgs, err := metastore.ListResourceGroups(ctx, rm.catalog)
 	if err != nil {
 		return merr.Wrap(err, "failed to recover resource group from store")
 	}
@@ -122,7 +133,9 @@ func (rm *ResourceManager) Recover(ctx context.Context) error {
 	}
 	if len(upgrades) > 0 {
 		mlog.Info(context.TODO(), "upgrade resource group meta into latest", mlog.Int("num", len(upgrades)))
-		return rm.catalog.SaveResourceGroup(ctx, upgrades...)
+		// the upgrade only fills default configs and moves no node, so it
+		// may take the chunked fallback over the txn limit
+		return rm.catalog.Update(ctx, saveResourceGroups(upgrades)...)
 	}
 	return nil
 }
@@ -228,13 +241,19 @@ func (rm *ResourceManager) updateResourceGroups(ctx context.Context, rgs map[str
 	// nodes to rgB. This preserves node assignment stability during RG transitions.
 	rm.transferNodesOnRGSwap(modifiedRG)
 
-	// Rebuild updates slice since node lists may have changed.
+	// Rebuild updates slice since node lists may have changed. A batch over
+	// the txn limit is saved in ordered chunks, so the groups that receive
+	// nodes go last: a crash mid-write leaves a moved node in no group,
+	// which HandleNodeUp reassigns, never in two, which Recover rejects.
+	sort.SliceStable(modifiedRG, func(i, j int) bool {
+		return !rm.gainsNodes(modifiedRG[i]) && rm.gainsNodes(modifiedRG[j])
+	})
 	updates = updates[:0]
 	for _, rg := range modifiedRG {
 		updates = append(updates, rg.GetMeta())
 	}
 
-	if err := rm.catalog.SaveResourceGroup(ctx, updates...); err != nil {
+	if err := rm.catalog.Update(ctx, saveResourceGroups(updates)...); err != nil {
 		for rgName, cfg := range rgs {
 			mlog.Warn(context.TODO(), "failed to update resource group",
 				mlog.String("rgName", rgName),
@@ -257,6 +276,20 @@ func (rm *ResourceManager) updateResourceGroups(ctx context.Context, rgs map[str
 	// notify that resource group config has been changed.
 	rm.rgChangedNotifier.NotifyAll()
 	return nil
+}
+
+// gainsNodes reports whether rg holds a node its stored version does not.
+func (rm *ResourceManager) gainsNodes(rg *ResourceGroup) bool {
+	old, ok := rm.groups[rg.GetName()]
+	if !ok {
+		return rg.NodeNum() > 0
+	}
+	for _, node := range rg.GetNodes() {
+		if !old.ContainNode(node) {
+			return true
+		}
+	}
+	return false
 }
 
 // transferNodesOnRGSwap detects "RG rename" intent in a batch config update and
@@ -437,7 +470,7 @@ func (rm *ResourceManager) DropResourceGroup(ctx context.Context, rgName string)
 	}
 
 	// Remove it from meta storage.
-	if err := rm.catalog.RemoveResourceGroup(ctx, rgName); err != nil {
+	if err := rm.catalog.Update(ctx, metastore.DropResourceGroup(rgName)); err != nil {
 		mlog.Info(context.TODO(), "failed to remove resource group",
 			mlog.String("rgName", rgName),
 			mlog.Err(err),
@@ -996,7 +1029,7 @@ func (rm *ResourceManager) transferNode(ctx context.Context, rgName string, node
 	modifiedRG = append(modifiedRG, rg)
 
 	// Commit updates to meta storage.
-	if err := rm.catalog.SaveResourceGroup(ctx, updates...); err != nil {
+	if err := rm.catalog.Update(ctx, saveResourceGroups(updates)...); err != nil {
 		mlog.Warn(context.TODO(), "failed to transfer node to resource group",
 			mlog.String("rgName", rgName),
 			mlog.String("originalRG", originalRG),
@@ -1037,7 +1070,7 @@ func (rm *ResourceManager) unassignNode(ctx context.Context, node int64) (string
 		// keeps the metastore's own request timeout, which still aborts.
 		saveCtx := context.WithoutCancel(ctx)
 		err := retry.Do(saveCtx, func() error {
-			return rm.catalog.SaveResourceGroup(saveCtx, rg.GetMeta())
+			return rm.catalog.Update(saveCtx, metastore.SaveResourceGroup(rg.GetMeta()))
 		}, retry.RetryErr(etcd.IsRetriableEtcdErr))
 		if err != nil {
 			mlog.Fatal(context.TODO(), "unassign node from resource group",

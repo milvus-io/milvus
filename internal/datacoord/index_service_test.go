@@ -44,6 +44,7 @@ import (
 	"github.com/milvus-io/milvus/internal/metacache"
 	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
+	"github.com/milvus-io/milvus/internal/metastore/kv/generic"
 	catalogkv "github.com/milvus-io/milvus/internal/metastore/kv/queryview"
 	catalogmocks "github.com/milvus-io/milvus/internal/metastore/mocks"
 	"github.com/milvus-io/milvus/internal/metastore/model"
@@ -86,7 +87,7 @@ func initStreamingSystem(t *testing.T) {
 	mockMetaKv.EXPECT().WalkWithPrefix(mock.Anything, "coord/load_info/", mock.Anything, mock.Anything).
 		Return(nil).Maybe()
 	configs, err := loadmgr.RecoverLoadConfigStore(t.Context(), loadmgr.LoadConfigStoreDependencies{
-		Catalog: catalogkv.NewCollectionLoadInfoCatalog(mockMetaKv),
+		Catalog: catalogkv.NewCollectionLoadInfoCatalog(generic.NewCatalog(mockMetaKv, "")),
 		AllocateVersion: func(context.Context) (uint64, error) {
 			return 1, nil
 		},

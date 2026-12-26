@@ -9,9 +9,12 @@ import (
 	"github.com/samber/lo"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/suite"
+	"google.golang.org/protobuf/proto"
 
 	etcdkv "github.com/milvus-io/milvus/internal/kv/etcd"
 	"github.com/milvus-io/milvus/internal/kv/mocks"
+	"github.com/milvus-io/milvus/internal/metastore"
+	"github.com/milvus-io/milvus/internal/metastore/kv/generic"
 	. "github.com/milvus-io/milvus/internal/querycoordv2/params"
 	"github.com/milvus-io/milvus/pkg/v3/kv"
 	"github.com/milvus-io/milvus/pkg/v3/kv/predicates"
@@ -279,26 +282,34 @@ func (suite *CatalogTestSuite) TestReplica() {
 
 func (suite *CatalogTestSuite) TestResourceGroup() {
 	ctx := context.Background()
-	suite.catalog.SaveResourceGroup(ctx, &querypb.ResourceGroup{
+	rgCatalog := generic.NewCatalog(suite.kv, "")
+	suite.NoError(rgCatalog.Update(ctx, metastore.SaveResourceGroup(&querypb.ResourceGroup{
 		Name:     "rg1",
 		Capacity: 3,
 		Nodes:    []int64{1, 2, 3},
-	})
-	suite.catalog.SaveResourceGroup(ctx, &querypb.ResourceGroup{
+	})))
+	suite.NoError(rgCatalog.Update(ctx, metastore.SaveResourceGroup(&querypb.ResourceGroup{
 		Name:     "rg2",
 		Capacity: 3,
 		Nodes:    []int64{4, 5},
-	})
+	})))
 
-	suite.catalog.SaveResourceGroup(ctx, &querypb.ResourceGroup{
+	suite.NoError(rgCatalog.Update(ctx, metastore.SaveResourceGroup(&querypb.ResourceGroup{
 		Name:     "rg3",
 		Capacity: 0,
 		Nodes:    []int64{},
-	})
+	})))
 
-	suite.catalog.RemoveResourceGroup(ctx, "rg3")
+	suite.NoError(rgCatalog.Update(ctx, metastore.DropResourceGroup("rg3")))
 
-	groups, err := suite.catalog.GetResourceGroups(ctx)
+	// the key and bytes of the typed SaveResourceGroup
+	value, err := suite.kv.Load(ctx, "queryCoord-ResourceGroup/rg1")
+	suite.NoError(err)
+	want, err := proto.Marshal(&querypb.ResourceGroup{Name: "rg1", Capacity: 3, Nodes: []int64{1, 2, 3}})
+	suite.NoError(err)
+	suite.Equal(string(want), value)
+
+	groups, err := metastore.ListResourceGroups(ctx, rgCatalog)
 	suite.NoError(err)
 	suite.Len(groups, 2)
 

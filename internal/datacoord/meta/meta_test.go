@@ -509,10 +509,10 @@ func TestAlterSegmentsWithRecovery(t *testing.T) {
 	require.NoError(t, err)
 
 	segmentPath := fmt.Sprintf("%s/%s/%d/%d/%d", rootPath, datacoord.SegmentPrefix, collectionID, partitionID, segmentID)
-	binlogsPath := fmt.Sprintf("%s/%s/%d/%d/%d/%d", rootPath, metastore.InsertBinlogType.Root, collectionID, partitionID, segmentID, fieldID)
-	statslogsPath := fmt.Sprintf("%s/%s/%d/%d/%d/%d", rootPath, metastore.StatsBinlogType.Root, collectionID, partitionID, segmentID, fieldID)
-	deltalogsPath := fmt.Sprintf("%s/%s/%d/%d/%d/%d", rootPath, metastore.DeltaBinlogType.Root, collectionID, partitionID, segmentID, fieldID)
-	bm25StatslogsPath := fmt.Sprintf("%s/%s/%d/%d/%d/%d", rootPath, metastore.BM25BinlogType.Root, collectionID, partitionID, segmentID, fieldID)
+	binlogsPath := fmt.Sprintf("%s/%s/%d/%d/%d/%d", rootPath, metastore.InsertBinlogType.Root(), collectionID, partitionID, segmentID, fieldID)
+	statslogsPath := fmt.Sprintf("%s/%s/%d/%d/%d/%d", rootPath, metastore.StatsBinlogType.Root(), collectionID, partitionID, segmentID, fieldID)
+	deltalogsPath := fmt.Sprintf("%s/%s/%d/%d/%d/%d", rootPath, metastore.DeltaBinlogType.Root(), collectionID, partitionID, segmentID, fieldID)
+	bm25StatslogsPath := fmt.Sprintf("%s/%s/%d/%d/%d/%d", rootPath, metastore.BM25BinlogType.Root(), collectionID, partitionID, segmentID, fieldID)
 
 	checkVersion := func(sVersion int64, bVersion int64, stVersion int64, dVersion int64, bm25Version int64) {
 		kv, err := etcdCli.Get(context.TODO(), segmentPath)

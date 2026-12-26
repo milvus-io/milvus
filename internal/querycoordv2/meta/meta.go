@@ -28,7 +28,7 @@ type Meta struct {
 }
 
 func NewMeta(
-	catalog metastore.QueryCoordCatalog,
+	catalog metastore.GenericCatalog,
 	nodeMgr *session.NodeManager,
 	metaView metacache.MetaView,
 ) *Meta {

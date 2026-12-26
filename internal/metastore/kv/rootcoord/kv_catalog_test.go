@@ -112,7 +112,7 @@ func TestCatalog_ListCollections(t *testing.T) {
 	targetErr := errors.New("fail")
 
 	t.Run("load collection with prefix fail", func(t *testing.T) {
-		kv := mocks.NewTxnKV(t)
+		kv := newMockMetaKv(t)
 		ts := uint64(1)
 		kv.On("LoadWithPrefix", mock.Anything, getDatabasePrefix(util.NonDBID)).
 			Return(nil, nil, targetErr)
@@ -124,7 +124,7 @@ func TestCatalog_ListCollections(t *testing.T) {
 	})
 
 	t.Run("list partition fail", func(t *testing.T) {
-		kv := mocks.NewTxnKV(t)
+		kv := newMockMetaKv(t)
 		ts := uint64(1)
 
 		bColl, err := proto.Marshal(coll2)
@@ -140,7 +140,7 @@ func TestCatalog_ListCollections(t *testing.T) {
 	})
 
 	t.Run("list fields fail", func(t *testing.T) {
-		kv := mocks.NewTxnKV(t)
+		kv := newMockMetaKv(t)
 		ts := uint64(1)
 
 		bColl, err := proto.Marshal(coll2)
@@ -186,7 +186,7 @@ func TestCatalog_ListCollections(t *testing.T) {
 	})
 
 	t.Run("list collection ok for 210 version", func(t *testing.T) {
-		kv := mocks.NewTxnKV(t)
+		kv := newMockMetaKv(t)
 		ts := uint64(1)
 
 		bColl, err := proto.Marshal(coll1)
@@ -204,7 +204,7 @@ func TestCatalog_ListCollections(t *testing.T) {
 	})
 
 	t.Run("list collection with db", func(t *testing.T) {
-		kv := mocks.NewTxnKV(t)
+		kv := newMockMetaKv(t)
 		ts := uint64(1)
 
 		bColl, err := proto.Marshal(coll2)
@@ -256,7 +256,7 @@ func TestCatalog_ListCollections(t *testing.T) {
 	})
 
 	t.Run("list collection ok for the newest version", func(t *testing.T) {
-		kv := mocks.NewTxnKV(t)
+		kv := newMockMetaKv(t)
 		ts := uint64(1)
 
 		bColl, err := proto.Marshal(coll2)
@@ -318,7 +318,7 @@ func TestCatalog_ListCollections(t *testing.T) {
 func TestCatalog_loadCollection(t *testing.T) {
 	t.Run("load failed", func(t *testing.T) {
 		ctx := context.Background()
-		kv := mocks.NewTxnKV(t)
+		kv := newMockMetaKv(t)
 		kv.EXPECT().Load(mock.Anything, mock.Anything).Return("", errors.New("mock"))
 		kc := NewCatalog(kv).(*Catalog)
 		_, err := kc.loadCollection(ctx, testDb, 1, 0)
@@ -327,7 +327,7 @@ func TestCatalog_loadCollection(t *testing.T) {
 
 	t.Run("load, not collection info", func(t *testing.T) {
 		ctx := context.Background()
-		kv := mocks.NewTxnKV(t)
+		kv := newMockMetaKv(t)
 		kv.EXPECT().Load(mock.Anything, mock.Anything).Return("not in pb format", nil)
 		kc := NewCatalog(kv).(*Catalog)
 		_, err := kc.loadCollection(ctx, testDb, 1, 0)
@@ -339,7 +339,7 @@ func TestCatalog_loadCollection(t *testing.T) {
 		coll := &pb.CollectionInfo{ID: 1, DbId: util.DefaultDBID}
 		value, err := proto.Marshal(coll)
 		assert.NoError(t, err)
-		kv := mocks.NewTxnKV(t)
+		kv := newMockMetaKv(t)
 		kv.EXPECT().Load(mock.Anything, mock.Anything).Return(string(value), nil)
 		kc := NewCatalog(kv).(*Catalog)
 		got, err := kc.loadCollection(ctx, util.DefaultDBID, 1, 0)
@@ -356,7 +356,7 @@ func TestCatalog_loadCollection(t *testing.T) {
 		}
 		value, err := proto.Marshal(coll)
 		assert.NoError(t, err)
-		kv := mocks.NewTxnKV(t)
+		kv := newMockMetaKv(t)
 		kv.EXPECT().Load(mock.Anything, mock.Anything).Return(string(value), nil)
 		kv.EXPECT().MultiSaveAndRemove(mock.Anything, mock.Anything, mock.Anything).Return(nil)
 		kc := NewCatalog(kv).(*Catalog)
@@ -412,7 +412,7 @@ func Test_partitionExistByName(t *testing.T) {
 
 func TestCatalog_GetCollectionByID(t *testing.T) {
 	ctx := context.TODO()
-	ss := mocks.NewTxnKV(t)
+	ss := newMockMetaKv(t)
 	c := NewCatalog(ss)
 
 	ss.EXPECT().Load(mock.Anything, mock.Anything).Return("", errors.New("load error")).Once()
@@ -447,7 +447,7 @@ func TestCatalog_GetCollectionByID(t *testing.T) {
 func TestCatalog_CreatePartitionV2(t *testing.T) {
 	t.Run("collection not exist", func(t *testing.T) {
 		ctx := context.Background()
-		snapshot := mocks.NewTxnKV(t)
+		snapshot := newMockMetaKv(t)
 		snapshot.EXPECT().Load(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, key string) (string, error) {
 			return "", errors.New("mock")
 		})
@@ -465,7 +465,7 @@ func TestCatalog_CreatePartitionV2(t *testing.T) {
 		value, err := proto.Marshal(coll)
 		assert.NoError(t, err)
 
-		snapshot := mocks.NewTxnKV(t)
+		snapshot := newMockMetaKv(t)
 		snapshot.EXPECT().Load(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, key string) (string, error) {
 			return string(value), nil
 		})
@@ -493,7 +493,7 @@ func TestCatalog_CreatePartitionV2(t *testing.T) {
 		value, err := proto.Marshal(coll)
 		assert.NoError(t, err)
 
-		snapshot := mocks.NewTxnKV(t)
+		snapshot := newMockMetaKv(t)
 		snapshot.EXPECT().Load(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, key string) (string, error) {
 			return string(value), nil
 		})
@@ -512,7 +512,7 @@ func TestCatalog_CreatePartitionV2(t *testing.T) {
 		value, err := proto.Marshal(coll)
 		assert.NoError(t, err)
 
-		snapshot := mocks.NewTxnKV(t)
+		snapshot := newMockMetaKv(t)
 		snapshot.EXPECT().Load(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, key string) (string, error) {
 			return string(value), nil
 		})
@@ -535,7 +535,7 @@ func TestCatalog_CreatePartitionV2(t *testing.T) {
 		value, err := proto.Marshal(coll)
 		assert.NoError(t, err)
 
-		snapshot := mocks.NewTxnKV(t)
+		snapshot := newMockMetaKv(t)
 		snapshot.EXPECT().Load(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, key string) (string, error) {
 			return string(value), nil
 		})
@@ -559,16 +559,17 @@ func TestCatalog_CreatePartitionV2(t *testing.T) {
 func TestCatalog_CreateAliasV2(t *testing.T) {
 	ctx := context.Background()
 
-	snapshot := mocks.NewTxnKV(t)
+	snapshot := newMockMetaKv(t)
+	snapshot.EXPECT().MaxTxnOps().Return(128).Maybe()
 	snapshot.EXPECT().MultiSaveAndRemove(mock.Anything, mock.Anything, mock.Anything).Return(errors.New("mock")).Once()
 
 	kc := NewCatalog(snapshot).(*Catalog)
 
-	err := kc.CreateAlias(ctx, &model.Alias{}, 0)
+	err := kc.CreateAlias(ctx, &model.Alias{Name: "alias", DbID: testDb}, 0)
 	assert.Error(t, err)
 
 	snapshot.EXPECT().MultiSaveAndRemove(mock.Anything, mock.Anything, mock.Anything).Return(nil)
-	err = kc.CreateAlias(ctx, &model.Alias{}, 0)
+	err = kc.CreateAlias(ctx, &model.Alias{Name: "alias", DbID: testDb}, 0)
 	assert.NoError(t, err)
 }
 
@@ -576,7 +577,7 @@ func TestCatalog_listPartitionsAfter210(t *testing.T) {
 	t.Run("load failed", func(t *testing.T) {
 		ctx := context.Background()
 
-		snapshot := mocks.NewTxnKV(t)
+		snapshot := newMockMetaKv(t)
 		snapshot.EXPECT().LoadWithPrefix(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, key string) ([]string, []string, error) {
 			return nil, nil, errors.New("mock")
 		})
@@ -590,7 +591,7 @@ func TestCatalog_listPartitionsAfter210(t *testing.T) {
 	t.Run("not in pb format", func(t *testing.T) {
 		ctx := context.Background()
 
-		snapshot := mocks.NewTxnKV(t)
+		snapshot := newMockMetaKv(t)
 		snapshot.EXPECT().LoadWithPrefix(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, key string) ([]string, []string, error) {
 			return []string{"key"}, []string{"not in pb format"}, nil
 		})
@@ -608,7 +609,7 @@ func TestCatalog_listPartitionsAfter210(t *testing.T) {
 		value, err := proto.Marshal(partition)
 		assert.NoError(t, err)
 
-		snapshot := mocks.NewTxnKV(t)
+		snapshot := newMockMetaKv(t)
 		snapshot.EXPECT().LoadWithPrefix(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, key string) ([]string, []string, error) {
 			return []string{"key"}, []string{string(value)}, nil
 		})
@@ -634,7 +635,7 @@ func TestCatalog_listFieldsAfter210(t *testing.T) {
 	t.Run("load failed", func(t *testing.T) {
 		ctx := context.Background()
 
-		snapshot := mocks.NewTxnKV(t)
+		snapshot := newMockMetaKv(t)
 		snapshot.EXPECT().LoadWithPrefix(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, key string) ([]string, []string, error) {
 			return nil, nil, errors.New("mock")
 		})
@@ -648,7 +649,7 @@ func TestCatalog_listFieldsAfter210(t *testing.T) {
 	t.Run("not in pb format", func(t *testing.T) {
 		ctx := context.Background()
 
-		snapshot := mocks.NewTxnKV(t)
+		snapshot := newMockMetaKv(t)
 		snapshot.EXPECT().LoadWithPrefix(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, key string) ([]string, []string, error) {
 			return []string{"key"}, []string{"not in pb format"}, nil
 		})
@@ -666,7 +667,7 @@ func TestCatalog_listFieldsAfter210(t *testing.T) {
 		value, err := proto.Marshal(field)
 		assert.NoError(t, err)
 
-		snapshot := mocks.NewTxnKV(t)
+		snapshot := newMockMetaKv(t)
 		snapshot.EXPECT().LoadWithPrefix(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, key string) ([]string, []string, error) {
 			return []string{"key"}, []string{string(value)}, nil
 		})
@@ -683,16 +684,17 @@ func TestCatalog_listFieldsAfter210(t *testing.T) {
 func TestCatalog_AlterAliasV2(t *testing.T) {
 	ctx := context.Background()
 
-	snapshot := mocks.NewTxnKV(t)
+	snapshot := newMockMetaKv(t)
+	snapshot.EXPECT().MaxTxnOps().Return(128).Maybe()
 	snapshot.EXPECT().MultiSaveAndRemove(mock.Anything, mock.Anything, mock.Anything).Return(errors.New("mock")).Once()
 
 	kc := NewCatalog(snapshot).(*Catalog)
 
-	err := kc.AlterAlias(ctx, &model.Alias{}, 0)
+	err := kc.AlterAlias(ctx, &model.Alias{Name: "alias", DbID: testDb}, 0)
 	assert.Error(t, err)
 
 	snapshot.EXPECT().MultiSaveAndRemove(mock.Anything, mock.Anything, mock.Anything).Return(nil)
-	err = kc.AlterAlias(ctx, &model.Alias{}, 0)
+	err = kc.AlterAlias(ctx, &model.Alias{Name: "alias", DbID: testDb}, 0)
 	assert.NoError(t, err)
 }
 
@@ -729,7 +731,7 @@ func TestCatalog_DropPartitionV2(t *testing.T) {
 	t.Run("failed to load collection", func(t *testing.T) {
 		ctx := context.Background()
 
-		snapshot := mocks.NewTxnKV(t)
+		snapshot := newMockMetaKv(t)
 		snapshot.On("Load",
 			mock.Anything, mock.Anything).Return("not in codec format", nil)
 
@@ -742,7 +744,7 @@ func TestCatalog_DropPartitionV2(t *testing.T) {
 	t.Run("failed to load collection, no key found", func(t *testing.T) {
 		ctx := context.Background()
 
-		snapshot := mocks.NewTxnKV(t)
+		snapshot := newMockMetaKv(t)
 		snapshot.On("Load",
 			mock.Anything, mock.Anything).Return("", merr.WrapErrIoKeyNotFound("partition"))
 
@@ -759,7 +761,7 @@ func TestCatalog_DropPartitionV2(t *testing.T) {
 		value, err := proto.Marshal(coll)
 		assert.NoError(t, err)
 
-		snapshot := mocks.NewTxnKV(t)
+		snapshot := newMockMetaKv(t)
 		snapshot.EXPECT().Load(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, key string) (string, error) {
 			return string(value), nil
 		})
@@ -787,7 +789,7 @@ func TestCatalog_DropPartitionV2(t *testing.T) {
 		value, err := proto.Marshal(coll)
 		assert.NoError(t, err)
 
-		snapshot := mocks.NewTxnKV(t)
+		snapshot := newMockMetaKv(t)
 		snapshot.EXPECT().Load(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, key string) (string, error) {
 			return string(value), nil
 		})
@@ -811,7 +813,8 @@ func TestCatalog_DropPartitionV2(t *testing.T) {
 func TestCatalog_DropAliasV2(t *testing.T) {
 	ctx := context.Background()
 
-	snapshot := mocks.NewTxnKV(t)
+	snapshot := newMockMetaKv(t)
+	snapshot.EXPECT().MaxTxnOps().Return(128).Maybe()
 	snapshot.EXPECT().MultiSaveAndRemove(mock.Anything, mock.Anything, mock.Anything).Return(errors.New("mock")).Once()
 
 	kc := NewCatalog(snapshot).(*Catalog)
@@ -828,7 +831,7 @@ func TestCatalog_listAliasesBefore210(t *testing.T) {
 	t.Run("load failed", func(t *testing.T) {
 		ctx := context.Background()
 
-		snapshot := mocks.NewTxnKV(t)
+		snapshot := newMockMetaKv(t)
 		snapshot.EXPECT().LoadWithPrefix(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, key string) ([]string, []string, error) {
 			return nil, nil, errors.New("mock")
 		})
@@ -842,9 +845,9 @@ func TestCatalog_listAliasesBefore210(t *testing.T) {
 	t.Run("not in pb format", func(t *testing.T) {
 		ctx := context.Background()
 
-		snapshot := mocks.NewTxnKV(t)
+		snapshot := newMockMetaKv(t)
 		snapshot.EXPECT().LoadWithPrefix(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, key string) ([]string, []string, error) {
-			return []string{"key"}, []string{"not in pb format"}, nil
+			return []string{key + "alias"}, []string{"not in pb format"}, nil
 		})
 
 		kc := NewCatalog(snapshot).(*Catalog)
@@ -860,9 +863,9 @@ func TestCatalog_listAliasesBefore210(t *testing.T) {
 		value, err := proto.Marshal(coll)
 		assert.NoError(t, err)
 
-		snapshot := mocks.NewTxnKV(t)
+		snapshot := newMockMetaKv(t)
 		snapshot.EXPECT().LoadWithPrefix(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, key string) ([]string, []string, error) {
-			return []string{"key"}, []string{string(value)}, nil
+			return []string{key + "alias"}, []string{string(value)}, nil
 		})
 
 		kc := NewCatalog(snapshot).(*Catalog)
@@ -878,7 +881,7 @@ func TestCatalog_listAliasesAfter210(t *testing.T) {
 	t.Run("load failed", func(t *testing.T) {
 		ctx := context.Background()
 
-		snapshot := mocks.NewTxnKV(t)
+		snapshot := newMockMetaKv(t)
 		snapshot.EXPECT().LoadWithPrefix(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, key string) ([]string, []string, error) {
 			return nil, nil, errors.New("mock")
 		})
@@ -892,9 +895,9 @@ func TestCatalog_listAliasesAfter210(t *testing.T) {
 	t.Run("not in pb format", func(t *testing.T) {
 		ctx := context.Background()
 
-		snapshot := mocks.NewTxnKV(t)
+		snapshot := newMockMetaKv(t)
 		snapshot.EXPECT().LoadWithPrefix(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, key string) ([]string, []string, error) {
-			return []string{"key"}, []string{"not in pb format"}, nil
+			return []string{key + "alias"}, []string{"not in pb format"}, nil
 		})
 
 		kc := NewCatalog(snapshot).(*Catalog)
@@ -910,9 +913,9 @@ func TestCatalog_listAliasesAfter210(t *testing.T) {
 		value, err := proto.Marshal(coll)
 		assert.NoError(t, err)
 
-		snapshot := mocks.NewTxnKV(t)
+		snapshot := newMockMetaKv(t)
 		snapshot.EXPECT().LoadWithPrefix(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, key string) ([]string, []string, error) {
-			return []string{"key"}, []string{string(value)}, nil
+			return []string{key + "alias"}, []string{string(value)}, nil
 		})
 
 		kc := NewCatalog(snapshot).(*Catalog)
@@ -928,9 +931,9 @@ func TestCatalog_ListAliasesV2(t *testing.T) {
 	t.Run("failed to list aliases before 210", func(t *testing.T) {
 		ctx := context.Background()
 
-		snapshot := mocks.NewTxnKV(t)
+		snapshot := newMockMetaKv(t)
 		snapshot.EXPECT().LoadWithPrefix(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, key string) ([]string, []string, error) {
-			return []string{"key"}, []string{"not in pb format"}, nil
+			return []string{key + "alias"}, []string{"not in pb format"}, nil
 		})
 
 		kc := NewCatalog(snapshot).(*Catalog)
@@ -946,7 +949,7 @@ func TestCatalog_ListAliasesV2(t *testing.T) {
 		value, err := proto.Marshal(coll)
 		assert.NoError(t, err)
 
-		snapshot := mocks.NewTxnKV(t)
+		snapshot := newMockMetaKv(t)
 		snapshot.EXPECT().LoadWithPrefix(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, key string) ([]string, []string, error) {
 			if key == AliasMetaPrefix {
 				return nil, nil, errors.New("mock")
@@ -955,7 +958,7 @@ func TestCatalog_ListAliasesV2(t *testing.T) {
 			if strings.Contains(key, DatabaseMetaPrefix) {
 				return nil, nil, errors.New("mock")
 			}
-			return []string{"key"}, []string{string(value)}, nil
+			return []string{key + "alias"}, []string{string(value)}, nil
 		})
 
 		kc := NewCatalog(snapshot).(*Catalog)
@@ -974,11 +977,11 @@ func TestCatalog_ListAliasesV2(t *testing.T) {
 		value2, err := proto.Marshal(alias)
 		assert.NoError(t, err)
 
-		snapshot := mocks.NewTxnKV(t)
+		snapshot := newMockMetaKv(t)
 		snapshot.EXPECT().LoadWithPrefix(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, key string) ([]string, []string, error) {
 			dbStr := fmt.Sprintf("%d", testDb)
 			if strings.Contains(key, dbStr) && strings.Contains(key, Aliases) {
-				return []string{"key1"}, []string{string(value2)}, nil
+				return []string{key + "alias2"}, []string{string(value2)}, nil
 			}
 			return []string{}, []string{}, nil
 		})
@@ -994,7 +997,7 @@ func TestCatalog_ListAliasesV2(t *testing.T) {
 
 func Test_batchMultiSaveAndRemove(t *testing.T) {
 	t.Run("failed to save", func(t *testing.T) {
-		snapshot := mocks.NewTxnKV(t)
+		snapshot := newMockMetaKv(t)
 		snapshot.EXPECT().MultiSave(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, kvs map[string]string) error {
 			return errors.New("error mock MultiSave")
 		})
@@ -1003,7 +1006,7 @@ func Test_batchMultiSaveAndRemove(t *testing.T) {
 		assert.Error(t, err)
 	})
 	t.Run("failed to remove", func(t *testing.T) {
-		snapshot := mocks.NewTxnKV(t)
+		snapshot := newMockMetaKv(t)
 		snapshot.EXPECT().MultiSave(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, kvs map[string]string) error {
 			return nil
 		})
@@ -1014,7 +1017,7 @@ func Test_batchMultiSaveAndRemove(t *testing.T) {
 		assert.Error(t, err)
 	})
 	t.Run("normal case", func(t *testing.T) {
-		snapshot := mocks.NewTxnKV(t)
+		snapshot := newMockMetaKv(t)
 		snapshot.EXPECT().MultiSave(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, kvs map[string]string) error {
 			mlog.Info(context.TODO(), "multi save", mlog.Any("len", len(kvs)), mlog.Any("saves", kvs))
 			return nil
@@ -1034,21 +1037,21 @@ func Test_batchMultiSaveAndRemove(t *testing.T) {
 
 func TestCatalog_AlterCollection(t *testing.T) {
 	t.Run("add", func(t *testing.T) {
-		kc := NewCatalog(nil)
+		kc := NewCatalog(newMockMetaKv(t))
 		ctx := context.Background()
 		err := kc.AlterCollection(ctx, nil, nil, metastore.ADD, 0, false)
 		assert.Error(t, err)
 	})
 
 	t.Run("delete", func(t *testing.T) {
-		kc := NewCatalog(nil)
+		kc := NewCatalog(newMockMetaKv(t))
 		ctx := context.Background()
 		err := kc.AlterCollection(ctx, nil, nil, metastore.DELETE, 0, false)
 		assert.Error(t, err)
 	})
 
 	t.Run("modify", func(t *testing.T) {
-		snapshot := mocks.NewTxnKV(t)
+		snapshot := newMockMetaKv(t)
 		kvs := map[string]string{}
 		snapshot.EXPECT().MultiSave(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, saveKvs map[string]string) error {
 			for k, v := range saveKvs {
@@ -1089,7 +1092,7 @@ func TestCatalog_AlterCollection(t *testing.T) {
 	})
 
 	t.Run("modify EnableDynamicField and SchemaVersion", func(t *testing.T) {
-		snapshot := mocks.NewTxnKV(t)
+		snapshot := newMockMetaKv(t)
 		kvs := map[string]string{}
 		snapshot.EXPECT().MultiSave(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, saveKvs map[string]string) error {
 			for k, v := range saveKvs {
@@ -1129,7 +1132,7 @@ func TestCatalog_AlterCollection(t *testing.T) {
 	})
 
 	t.Run("modify, tenant id changed", func(t *testing.T) {
-		kc := NewCatalog(nil)
+		kc := NewCatalog(newMockMetaKv(t))
 		ctx := context.Background()
 		var collectionID int64 = 1
 		oldC := &model.Collection{TenantID: "1", CollectionID: collectionID, State: pb.CollectionState_CollectionCreated}
@@ -1140,7 +1143,7 @@ func TestCatalog_AlterCollection(t *testing.T) {
 
 	t.Run("modify db name", func(t *testing.T) {
 		var collectionID int64 = 1
-		snapshot := mocks.NewTxnKV(t)
+		snapshot := newMockMetaKv(t)
 
 		kc := NewCatalog(snapshot).(*Catalog)
 		ctx := context.Background()
@@ -1152,7 +1155,7 @@ func TestCatalog_AlterCollection(t *testing.T) {
 
 	t.Run("modify 64 fields", func(t *testing.T) {
 		var collectionID int64 = 1
-		snapshot := mocks.NewTxnKV(t)
+		snapshot := newMockMetaKv(t)
 		snapshot.EXPECT().MultiSave(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, saves map[string]string) error {
 			assert.LessOrEqual(t, len(saves), 64)
 			return nil
@@ -1175,7 +1178,7 @@ func TestCatalog_AlterCollection(t *testing.T) {
 
 	t.Run("modify function", func(t *testing.T) {
 		var collectionID int64 = 1
-		snapshot := mocks.NewTxnKV(t)
+		snapshot := newMockMetaKv(t)
 		snapshot.EXPECT().MultiSave(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, saves map[string]string) error {
 			assert.LessOrEqual(t, len(saves), 64)
 			return nil
@@ -1198,7 +1201,7 @@ func TestCatalog_AlterCollection(t *testing.T) {
 
 	t.Run("modify removes stale schema keys", func(t *testing.T) {
 		var collectionID int64 = 1
-		snapshot := mocks.NewTxnKV(t)
+		snapshot := newMockMetaKv(t)
 		snapshot.EXPECT().MultiSaveAndRemove(mock.Anything, mock.Anything, mock.Anything).RunAndReturn(
 			func(ctx context.Context, saves map[string]string, removals []string, preds ...predicates.Predicate) error {
 				assert.Contains(t, saves, BuildCollectionKey(0, collectionID))
@@ -1255,7 +1258,7 @@ func TestCatalog_AlterCollection(t *testing.T) {
 }
 
 func TestCatalog_AlterCollectionDB(t *testing.T) {
-	snapshot := mocks.NewTxnKV(t)
+	snapshot := newMockMetaKv(t)
 	kvs := map[string]string{}
 	snapshot.EXPECT().MultiSaveAndRemove(mock.Anything, mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, saves map[string]string, removals []string, preds ...predicates.Predicate) error {
 		for k, v := range saves {
@@ -1283,21 +1286,21 @@ func TestCatalog_AlterCollectionDB(t *testing.T) {
 
 func TestCatalog_AlterPartition(t *testing.T) {
 	t.Run("add", func(t *testing.T) {
-		kc := NewCatalog(nil)
+		kc := NewCatalog(newMockMetaKv(t))
 		ctx := context.Background()
 		err := kc.AlterPartition(ctx, testDb, nil, nil, metastore.ADD, 0)
 		assert.Error(t, err)
 	})
 
 	t.Run("delete", func(t *testing.T) {
-		kc := NewCatalog(nil)
+		kc := NewCatalog(newMockMetaKv(t))
 		ctx := context.Background()
 		err := kc.AlterPartition(ctx, testDb, nil, nil, metastore.DELETE, 0)
 		assert.Error(t, err)
 	})
 
 	t.Run("modify", func(t *testing.T) {
-		snapshot := mocks.NewTxnKV(t)
+		snapshot := newMockMetaKv(t)
 		kvs := map[string]string{}
 		snapshot.EXPECT().Save(mock.Anything, mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, key string, value string) error {
 			kvs[key] = value
@@ -1322,7 +1325,7 @@ func TestCatalog_AlterPartition(t *testing.T) {
 	})
 
 	t.Run("modify, tenant id changed", func(t *testing.T) {
-		kc := NewCatalog(nil)
+		kc := NewCatalog(newMockMetaKv(t))
 		ctx := context.Background()
 		var collectionID int64 = 1
 		oldP := &model.Partition{PartitionID: 1, CollectionID: collectionID, State: pb.PartitionState_PartitionCreating}
@@ -1332,10 +1335,10 @@ func TestCatalog_AlterPartition(t *testing.T) {
 	})
 }
 
-type mockSnapshotOpt func(ss *mocks.TxnKV)
+type mockSnapshotOpt func(ss *mocks.MetaKv)
 
-func newMockSnapshot(t *testing.T, opts ...mockSnapshotOpt) *mocks.TxnKV {
-	ss := mocks.NewTxnKV(t)
+func newMockSnapshot(t *testing.T, opts ...mockSnapshotOpt) *mocks.MetaKv {
+	ss := newMockMetaKv(t)
 	// CreateCollection/DropCollection delegate to the composite Update, whose
 	// txn.Commit reads the store's txn op limit. Stub it so the mock does not
 	// panic; a large value keeps the write on the atomic path.
@@ -1347,20 +1350,20 @@ func newMockSnapshot(t *testing.T, opts ...mockSnapshotOpt) *mocks.TxnKV {
 }
 
 func withMockMultiSaveAndRemoveWithPrefix(err error) mockSnapshotOpt {
-	return func(ss *mocks.TxnKV) {
+	return func(ss *mocks.MetaKv) {
 		ss.EXPECT().MultiSaveAndRemoveWithPrefix(mock.Anything, mock.Anything, mock.Anything).Return(err)
 	}
 }
 
 func withMockMultiSaveAndRemove(err error) mockSnapshotOpt {
-	return func(ss *mocks.TxnKV) {
+	return func(ss *mocks.MetaKv) {
 		ss.EXPECT().MultiSaveAndRemove(mock.Anything, mock.Anything, mock.Anything).Return(err)
 	}
 }
 
 func TestCatalog_CreateCollection(t *testing.T) {
 	t.Run("collection not creating", func(t *testing.T) {
-		kc := NewCatalog(nil)
+		kc := NewCatalog(newMockMetaKv(t))
 		ctx := context.Background()
 		coll := &model.Collection{State: pb.CollectionState_CollectionDropping}
 		err := kc.CreateCollection(ctx, coll, 100)
@@ -1588,7 +1591,7 @@ func TestGetUserResultIncludesDescriptionWithoutRoleInfo(t *testing.T) {
 	username := "user-with-description"
 	description := "stored description"
 
-	kvmock := mocks.NewTxnKV(t)
+	kvmock := newMockMetaKv(t)
 	c := NewCatalog(kvmock).(*Catalog)
 	credential := &model.Credential{
 		Username:    username,
@@ -1610,7 +1613,7 @@ func TestListUserReturnsCredentialLoadError(t *testing.T) {
 	credentialKey := fmt.Sprintf("%s/%s", CredentialPrefix, username)
 	expectedErr := errors.New("credential load failed")
 
-	kvmock := mocks.NewTxnKV(t)
+	kvmock := newMockMetaKv(t)
 	c := NewCatalog(kvmock).(*Catalog)
 	kvmock.EXPECT().Load(mock.Anything, credentialKey).Return("", expectedErr)
 
@@ -1629,7 +1632,7 @@ func TestListUserSingleUserReusesLoadedCredentialDescription(t *testing.T) {
 	credentialValue, err := json.Marshal(&internalpb.CredentialInfo{Description: &description})
 	require.NoError(t, err)
 
-	kvmock := mocks.NewTxnKV(t)
+	kvmock := newMockMetaKv(t)
 	c := NewCatalog(kvmock).(*Catalog)
 	kvmock.EXPECT().Load(mock.Anything, credentialKey).Return(string(credentialValue), nil).Once()
 
@@ -1655,7 +1658,7 @@ func TestListUserAllUsersReusesLoadedCredentialDescriptions(t *testing.T) {
 	ghostCredential, err := json.Marshal(&internalpb.CredentialInfo{Description: &ghostDescription})
 	require.NoError(t, err)
 
-	kvmock := mocks.NewTxnKV(t)
+	kvmock := newMockMetaKv(t)
 	c := NewCatalog(kvmock).(*Catalog)
 	kvmock.EXPECT().LoadWithPrefix(mock.Anything, CredentialPrefix+"/").Return(
 		[]string{
@@ -1688,7 +1691,7 @@ func TestBackupRBACReusesLoadedCredentials(t *testing.T) {
 	require.NoError(t, err)
 
 	var credentialPrefixLoads int
-	kvmock := mocks.NewTxnKV(t)
+	kvmock := newMockMetaKv(t)
 	c := NewCatalog(kvmock).(*Catalog)
 	kvmock.EXPECT().LoadWithPrefix(mock.Anything, mock.Anything).RunAndReturn(
 		func(ctx context.Context, key string) ([]string, []string, error) {
@@ -1714,7 +1717,7 @@ func TestRBAC_Credential(t *testing.T) {
 
 	t.Run("test GetCredential", func(t *testing.T) {
 		var (
-			kvmock = mocks.NewTxnKV(t)
+			kvmock = newMockMetaKv(t)
 			c      = NewCatalog(kvmock)
 
 			loadFailName    = "invalid"
@@ -1765,14 +1768,14 @@ func TestRBAC_Credential(t *testing.T) {
 
 	t.Run("test CreateCredential", func(t *testing.T) {
 		var (
-			kvmock      = mocks.NewTxnKV(t)
+			kvmock      = newMockMetaKv(t)
 			c           = NewCatalog(kvmock)
 			invalidName = "invalid"
 		)
 
 		mockFailPath := fmt.Sprintf("%s/%s", CredentialPrefix, invalidName)
-		kvmock.EXPECT().Save(mock.Anything, mockFailPath, mock.Anything).Return(errors.New("Mock invalid save"))
-		kvmock.EXPECT().Save(mock.Anything, mock.Anything, mock.Anything).Return(nil)
+		expectSaveOf(kvmock, mockFailPath, nil, errors.New("Mock invalid save"))
+		expectWrites(kvmock, nil)
 
 		tests := []struct {
 			description string
@@ -1815,19 +1818,17 @@ func TestRBAC_Credential(t *testing.T) {
 
 	t.Run("test AlterCredential does not persist sha256 password", func(t *testing.T) {
 		var (
-			kvmock = mocks.NewTxnKV(t)
+			kvmock = newMockMetaKv(t)
 			c      = NewCatalog(kvmock)
 		)
 
-		kvmock.EXPECT().
-			Save(mock.Anything, fmt.Sprintf("%s/%s", CredentialPrefix, "user1"), mock.MatchedBy(func(value string) bool {
-				credential := &internalpb.CredentialInfo{}
-				require.NoError(t, json.Unmarshal([]byte(value), credential))
-				return credential.GetEncryptedPassword() == "password" &&
-					credential.GetSha256Password() == "" &&
-					credential.GetDescription() == "description"
-			})).
-			Return(nil)
+		expectSaveOf(kvmock, fmt.Sprintf("%s/%s", CredentialPrefix, "user1"), func(value string) bool {
+			credential := &internalpb.CredentialInfo{}
+			require.NoError(t, json.Unmarshal([]byte(value), credential))
+			return credential.GetEncryptedPassword() == "password" &&
+				credential.GetSha256Password() == "" &&
+				credential.GetDescription() == "description"
+		}, nil)
 
 		description := "description"
 		err := c.AlterCredential(ctx, &model.Credential{
@@ -1841,7 +1842,7 @@ func TestRBAC_Credential(t *testing.T) {
 
 	t.Run("test DropCredential", func(t *testing.T) {
 		var (
-			kvmock = mocks.NewTxnKV(t)
+			kvmock = newMockMetaKv(t)
 			c      = NewCatalog(kvmock)
 
 			validName              = "user1"
@@ -1899,7 +1900,7 @@ func TestRBAC_Credential(t *testing.T) {
 
 	t.Run("test ListCredentials", func(t *testing.T) {
 		var (
-			kvmock = mocks.NewTxnKV(t)
+			kvmock = newMockMetaKv(t)
 			c      = NewCatalog(kvmock)
 
 			cmu   sync.RWMutex
@@ -1920,7 +1921,7 @@ func TestRBAC_Credential(t *testing.T) {
 						fmt.Sprintf("%s/%s", CredentialPrefix, "user2"),
 						fmt.Sprintf("%s/%s", CredentialPrefix, "user3"),
 						fmt.Sprintf("%s/%s/%s", CredentialPrefix, UserSubPrefix, "ghost"),
-						"random",
+						fmt.Sprintf("%s/%s", CredentialPrefix, "user4/extra"),
 					}
 				}
 				return nil
@@ -1984,7 +1985,7 @@ func TestRBAC_Role(t *testing.T) {
 
 	t.Run("test remove", func(t *testing.T) {
 		var (
-			kvmock = mocks.NewTxnKV(t)
+			kvmock = newMockMetaKv(t)
 			c      = NewCatalog(kvmock).(*Catalog)
 
 			notExistKey = "not-exist"
@@ -2027,7 +2028,7 @@ func TestRBAC_Role(t *testing.T) {
 	})
 	t.Run("test CreateRole", func(t *testing.T) {
 		var (
-			kvmock = mocks.NewTxnKV(t)
+			kvmock = newMockMetaKv(t)
 			c      = NewCatalog(kvmock)
 		)
 
@@ -2039,7 +2040,7 @@ func TestRBAC_Role(t *testing.T) {
 	})
 	t.Run("test AlterRole load error", func(t *testing.T) {
 		var (
-			kvmock   = mocks.NewTxnKV(t)
+			kvmock   = newMockMetaKv(t)
 			c        = NewCatalog(kvmock)
 			roleName = "role_load_error"
 			loadErr  = errors.New("mock load role error")
@@ -2056,7 +2057,7 @@ func TestRBAC_Role(t *testing.T) {
 	})
 	t.Run("test AlterRole malformed stored role value", func(t *testing.T) {
 		var (
-			kvmock     = mocks.NewTxnKV(t)
+			kvmock     = newMockMetaKv(t)
 			c          = NewCatalog(kvmock)
 			roleName   = "role_malformed_alter"
 			newDesc    = "new description"
@@ -2080,7 +2081,7 @@ func TestRBAC_Role(t *testing.T) {
 	})
 	t.Run("test ListRole malformed exact role value", func(t *testing.T) {
 		var (
-			kvmock   = mocks.NewTxnKV(t)
+			kvmock   = newMockMetaKv(t)
 			c        = NewCatalog(kvmock)
 			roleName = "role_malformed_exact"
 		)
@@ -2095,7 +2096,7 @@ func TestRBAC_Role(t *testing.T) {
 	})
 	t.Run("test ListRole empty exact role name", func(t *testing.T) {
 		var (
-			kvmock = mocks.NewTxnKV(t)
+			kvmock = newMockMetaKv(t)
 			c      = NewCatalog(kvmock)
 		)
 
@@ -2173,7 +2174,7 @@ func TestRBAC_Role(t *testing.T) {
 	})
 	t.Run("test DropRole", func(t *testing.T) {
 		var (
-			kvmock = mocks.NewTxnKV(t)
+			kvmock = newMockMetaKv(t)
 			c      = NewCatalog(kvmock)
 
 			validName   = "role1"
@@ -2226,7 +2227,7 @@ func TestRBAC_Role(t *testing.T) {
 	})
 	t.Run("test AlterUserRole", func(t *testing.T) {
 		var (
-			kvmock = mocks.NewTxnKV(t)
+			kvmock = newMockMetaKv(t)
 			c      = NewCatalog(kvmock)
 
 			user = "default-user"
@@ -2248,7 +2249,7 @@ func TestRBAC_Role(t *testing.T) {
 
 		t.Run("test entity!=nil", func(t *testing.T) {
 			var (
-				kvmock = mocks.NewTxnKV(t)
+				kvmock = newMockMetaKv(t)
 				c      = NewCatalog(kvmock)
 
 				errorLoad     = "error"
@@ -2267,7 +2268,7 @@ func TestRBAC_Role(t *testing.T) {
 							fmt.Sprintf("%s/%s/%s", RoleMappingPrefix, "user1", "role1"),
 							fmt.Sprintf("%s/%s/%s", RoleMappingPrefix, "user2", "role2"),
 							fmt.Sprintf("%s/%s/%s", RoleMappingPrefix, "user3", "role3"),
-							"random",
+							fmt.Sprintf("%s/%s", CredentialPrefix, "user4/extra"),
 						}
 					}
 					return nil
@@ -2324,7 +2325,7 @@ func TestRBAC_Role(t *testing.T) {
 
 		t.Run("test entity is nil", func(t *testing.T) {
 			var (
-				kvmock = mocks.NewTxnKV(t)
+				kvmock = newMockMetaKv(t)
 				c      = NewCatalog(kvmock)
 			)
 
@@ -2338,7 +2339,7 @@ func TestRBAC_Role(t *testing.T) {
 							RolePrefix + "/role1",
 							RolePrefix + "/role2",
 							RolePrefix + "/role3",
-							"random",
+							fmt.Sprintf("%s/%s", CredentialPrefix, "user4/extra"),
 						}
 					}
 					return nil
@@ -2381,7 +2382,7 @@ func TestRBAC_Role(t *testing.T) {
 	})
 	t.Run("test ListUser", func(t *testing.T) {
 		var (
-			kvmock = mocks.NewTxnKV(t)
+			kvmock = newMockMetaKv(t)
 			c      = NewCatalog(kvmock).(*Catalog)
 
 			invalidUser        = "invalid-user"
@@ -2527,7 +2528,7 @@ func TestRBAC_Role(t *testing.T) {
 	t.Run("test ListUserRole", func(t *testing.T) {
 		var (
 			loadWithPrefixReturn atomic.Bool
-			kvmock               = mocks.NewTxnKV(t)
+			kvmock               = newMockMetaKv(t)
 			c                    = NewCatalog(kvmock)
 		)
 
@@ -2541,7 +2542,7 @@ func TestRBAC_Role(t *testing.T) {
 						fmt.Sprintf("%s/%s/%s", RoleMappingPrefix, "user1", "role1"),
 						fmt.Sprintf("%s/%s/%s", RoleMappingPrefix, "user1", "role2"),
 						fmt.Sprintf("%s/%s/%s", RoleMappingPrefix, "user3", "role3"),
-						"random",
+						fmt.Sprintf("%s/%s", CredentialPrefix, "user4/extra"),
 					}
 				}
 				return nil
@@ -2603,7 +2604,7 @@ func TestRBAC_Grant(t *testing.T) {
 	)
 	t.Run("test AlterGrant", func(t *testing.T) {
 		var (
-			kvmock = mocks.NewTxnKV(t)
+			kvmock = newMockMetaKv(t)
 			c      = NewCatalog(kvmock)
 		)
 
@@ -2789,7 +2790,7 @@ func TestRBAC_Grant(t *testing.T) {
 	})
 	t.Run("test DeleteGrant", func(t *testing.T) {
 		var (
-			kvmock = mocks.NewTxnKV(t)
+			kvmock = newMockMetaKv(t)
 			c      = NewCatalog(kvmock)
 
 			errorRole           = "error-role"
@@ -2829,7 +2830,7 @@ func TestRBAC_Grant(t *testing.T) {
 	})
 	t.Run("test ListGrant", func(t *testing.T) {
 		var (
-			kvmock = mocks.NewTxnKV(t)
+			kvmock = newMockMetaKv(t)
 			c      = NewCatalog(kvmock)
 		)
 
@@ -2946,7 +2947,7 @@ func TestRBAC_Grant(t *testing.T) {
 	})
 	t.Run("test ListPolicy", func(t *testing.T) {
 		var (
-			kvmock = mocks.NewTxnKV(t)
+			kvmock = newMockMetaKv(t)
 			c      = NewCatalog(kvmock)
 
 			firstLoadWithPrefixReturn  atomic.Bool
@@ -2994,7 +2995,7 @@ func TestRBAC_Grant(t *testing.T) {
 					return []string{
 						key + "role1/obj1/obj_name1",
 						key + "role2/obj2/obj_name2",
-						"random",
+						fmt.Sprintf("%s/%s", CredentialPrefix, "user4/extra"),
 					}
 				}
 				return nil
@@ -3240,7 +3241,7 @@ func TestRBACGrantSharedLegacyGranteeIDMigrationFailsClosed(t *testing.T) {
 func TestBackupRBACLegacyGranteeIDReusesLoadedGrantKeys(t *testing.T) {
 	ctx := context.Background()
 	tenant := util.DefaultTenant
-	kvmock := mocks.NewTxnKV(t)
+	kvmock := newMockMetaKv(t)
 	c := NewCatalog(kvmock)
 
 	rolePrefix := funcutil.HandleTenantForEtcdPrefix(RolePrefix, tenant)
@@ -3295,7 +3296,7 @@ func TestBackupRBACLegacyGranteeIDReusesLoadedGrantKeys(t *testing.T) {
 func TestBackupRBACCustomRolesWithoutLegacyIDsDoesNotPreloadAllGrantees(t *testing.T) {
 	ctx := context.Background()
 	tenant := util.DefaultTenant
-	kvmock := mocks.NewTxnKV(t)
+	kvmock := newMockMetaKv(t)
 	c := NewCatalog(kvmock)
 
 	rolePrefix := funcutil.HandleTenantForEtcdPrefix(RolePrefix, tenant)
@@ -3340,7 +3341,7 @@ func TestBackupRBACCustomRolesWithoutLegacyIDsDoesNotPreloadAllGrantees(t *testi
 func TestBackupRBACLegacyGranteeIDLoadsTenantSnapshotAfterRoleRead(t *testing.T) {
 	ctx := context.Background()
 	tenant := util.DefaultTenant
-	kvmock := mocks.NewTxnKV(t)
+	kvmock := newMockMetaKv(t)
 	c := NewCatalog(kvmock)
 
 	rolePrefix := funcutil.HandleTenantForEtcdPrefix(RolePrefix, tenant)
@@ -3396,7 +3397,7 @@ func TestBackupRBACLegacyGranteeIDLoadsTenantSnapshotAfterRoleRead(t *testing.T)
 func TestBackupRBACLegacyGranteeIDReuseStillFailsClosedOnSharedID(t *testing.T) {
 	ctx := context.Background()
 	tenant := util.DefaultTenant
-	kvmock := mocks.NewTxnKV(t)
+	kvmock := newMockMetaKv(t)
 	c := NewCatalog(kvmock)
 
 	rolePrefix := funcutil.HandleTenantForEtcdPrefix(RolePrefix, tenant)
@@ -3443,7 +3444,7 @@ func TestBackupRBACLegacyGranteeIDReuseStillFailsClosedOnSharedID(t *testing.T) 
 func TestBackupRBACLegacyGranteeIDFailsClosedOnInvalidLoadedTenantKey(t *testing.T) {
 	ctx := context.Background()
 	tenant := util.DefaultTenant
-	kvmock := mocks.NewTxnKV(t)
+	kvmock := newMockMetaKv(t)
 	c := NewCatalog(kvmock)
 
 	rolePrefix := funcutil.HandleTenantForEtcdPrefix(RolePrefix, tenant)
@@ -3485,7 +3486,7 @@ func TestBackupRBACLegacyGranteeIDFailsClosedOnInvalidLoadedTenantKey(t *testing
 func TestBackupRBACNoCustomRolesSkipsGranteePreload(t *testing.T) {
 	ctx := context.Background()
 	tenant := util.DefaultTenant
-	kvmock := mocks.NewTxnKV(t)
+	kvmock := newMockMetaKv(t)
 	c := NewCatalog(kvmock)
 
 	rolePrefix := funcutil.HandleTenantForEtcdPrefix(RolePrefix, tenant)
@@ -3522,7 +3523,7 @@ func TestBackupRBACNoCustomRolesSkipsGranteePreload(t *testing.T) {
 func TestBackupRBACRejectsMismatchedLoadedGranteePreload(t *testing.T) {
 	ctx := context.Background()
 	tenant := util.DefaultTenant
-	kvmock := mocks.NewTxnKV(t)
+	kvmock := newMockMetaKv(t)
 	c := NewCatalog(kvmock)
 
 	rolePrefix := funcutil.HandleTenantForEtcdPrefix(RolePrefix, tenant)
@@ -3587,7 +3588,7 @@ func TestLoadGranteeIDPrefixWithLoadedGranteesRejectsMismatchedLoadedGrantees(t 
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			kvmock := mocks.NewTxnKV(t)
+			kvmock := newMockMetaKv(t)
 			c := NewCatalog(kvmock).(*Catalog)
 			kvmock.EXPECT().LoadWithPrefix(mock.Anything, mock.Anything).Return(nil, nil, nil).Maybe()
 
@@ -4204,7 +4205,7 @@ func TestRBAC_PrivilegeGroup(t *testing.T) {
 
 	t.Run("test GetPrivilegeGroup", func(t *testing.T) {
 		var (
-			kvmock = mocks.NewTxnKV(t)
+			kvmock = newMockMetaKv(t)
 			c      = NewCatalog(kvmock)
 		)
 		kvmock.EXPECT().Load(mock.Anything, key1).Return(string(v1), nil)
@@ -4234,12 +4235,12 @@ func TestRBAC_PrivilegeGroup(t *testing.T) {
 
 	t.Run("test DropPrivilegeGroup", func(t *testing.T) {
 		var (
-			kvmock = mocks.NewTxnKV(t)
+			kvmock = newMockMetaKv(t)
 			c      = NewCatalog(kvmock)
 		)
 
-		kvmock.EXPECT().Remove(mock.Anything, key1).Return(nil)
-		kvmock.EXPECT().Remove(mock.Anything, key2).Return(errors.New("Mock remove failure"))
+		expectRemoveOf(kvmock, key1, nil)
+		expectRemoveOf(kvmock, key2, errors.New("Mock remove failure"))
 
 		tests := []struct {
 			description string
@@ -4264,12 +4265,12 @@ func TestRBAC_PrivilegeGroup(t *testing.T) {
 
 	t.Run("test SavePrivilegeGroup", func(t *testing.T) {
 		var (
-			kvmock = mocks.NewTxnKV(t)
+			kvmock = newMockMetaKv(t)
 			c      = NewCatalog(kvmock)
 		)
 
-		kvmock.EXPECT().Save(mock.Anything, key1, mock.Anything).Return(nil)
-		kvmock.EXPECT().Save(mock.Anything, key2, mock.Anything).Return(nil)
+		expectSaveOf(kvmock, key1, nil, nil)
+		expectSaveOf(kvmock, key2, nil, nil)
 
 		tests := []struct {
 			description string
@@ -4294,7 +4295,7 @@ func TestRBAC_PrivilegeGroup(t *testing.T) {
 
 	t.Run("test ListPrivilegeGroups", func(t *testing.T) {
 		var (
-			kvmock = mocks.NewTxnKV(t)
+			kvmock = newMockMetaKv(t)
 			c      = NewCatalog(kvmock)
 		)
 
@@ -4324,7 +4325,7 @@ func getPrivilegeNames(privileges []*milvuspb.PrivilegeEntity) []string {
 }
 
 func TestCatalog_ListDatabases_SkipsTombstone(t *testing.T) {
-	kvmock := mocks.NewTxnKV(t)
+	kvmock := newMockMetaKv(t)
 	c := NewCatalog(kvmock)
 
 	normalDB := &pb.DatabaseInfo{
@@ -4348,11 +4349,11 @@ func TestCatalog_ListDatabases_SkipsTombstone(t *testing.T) {
 }
 
 func TestCatalog_AlterDatabase(t *testing.T) {
-	kvmock := mocks.NewTxnKV(t)
+	kvmock := newMockMetaKv(t)
 	c := NewCatalog(kvmock)
 	db := model.NewDatabase(1, "db", pb.DatabaseState_DatabaseCreated, nil)
 
-	kvmock.EXPECT().Save(mock.Anything, mock.Anything, mock.Anything).Return(nil)
+	expectWrites(kvmock, nil)
 	ctx := context.Background()
 
 	// test alter database success
@@ -4369,7 +4370,7 @@ func TestCatalog_AlterDatabase(t *testing.T) {
 	// test alter database fail
 	mockErr := errors.New("access kv store error")
 	kvmock.ExpectedCalls = nil
-	kvmock.EXPECT().Save(mock.Anything, mock.Anything, mock.Anything).Return(mockErr)
+	expectWrites(kvmock, mockErr)
 	err = c.AlterDatabase(ctx, newDB, typeutil.ZeroTimestamp)
 	assert.ErrorIs(t, err, mockErr)
 }
@@ -4395,7 +4396,7 @@ func TestRBACPrefixMatch(t *testing.T) {
 
 	t.Run("getRolesByUsername should not match similar prefix usernames", func(t *testing.T) {
 		// Scenario: user1 and user10 exist, querying user1 should not return user10's roles
-		kvmock := mocks.NewTxnKV(t)
+		kvmock := newMockMetaKv(t)
 		c := NewCatalog(kvmock).(*Catalog)
 
 		// The fix adds "/" to the prefix, so query for "user1" uses prefix "RoleMappingPrefix/tenant/user1/"
@@ -4422,7 +4423,7 @@ func TestRBACPrefixMatch(t *testing.T) {
 
 	t.Run("ListGrant should not match similar prefix role names", func(t *testing.T) {
 		// Scenario: role1 and role10 exist, querying role1 should not return role10's grants
-		kvmock := mocks.NewTxnKV(t)
+		kvmock := newMockMetaKv(t)
 		c := NewCatalog(kvmock).(*Catalog)
 
 		// The fix adds "/" to the prefix for role query
@@ -4471,7 +4472,7 @@ func TestRBACPrefixMatch(t *testing.T) {
 
 	t.Run("ListGrant granteeID prefix should not match similar prefixes", func(t *testing.T) {
 		// Scenario: granteeID "abc" and "abc123" exist, querying abc should not return abc123's privileges
-		kvmock := mocks.NewTxnKV(t)
+		kvmock := newMockMetaKv(t)
 		c := NewCatalog(kvmock).(*Catalog)
 
 		// Setup for a specific object query that triggers appendGrantEntity
@@ -4519,7 +4520,7 @@ func TestRBACReadSkipsEmptyKeySegments(t *testing.T) {
 	t.Run("getRolesByUsername", func(t *testing.T) {
 		username := "ai_voice"
 		prefix := funcutil.HandleTenantForEtcdPrefix(RoleMappingPrefix, tenant, username)
-		kvmock := mocks.NewTxnKV(t)
+		kvmock := newMockMetaKv(t)
 		c := NewCatalog(kvmock).(*Catalog)
 
 		kvmock.EXPECT().LoadWithPrefix(mock.Anything, prefix).Return(
@@ -4540,7 +4541,7 @@ func TestRBACReadSkipsEmptyKeySegments(t *testing.T) {
 
 	t.Run("ListUserRole", func(t *testing.T) {
 		prefix := funcutil.HandleTenantForEtcdPrefix(RoleMappingPrefix, tenant)
-		kvmock := mocks.NewTxnKV(t)
+		kvmock := newMockMetaKv(t)
 		c := NewCatalog(kvmock)
 
 		kvmock.EXPECT().LoadWithPrefix(mock.Anything, prefix).Return(
@@ -4561,7 +4562,7 @@ func TestRBACReadSkipsEmptyKeySegments(t *testing.T) {
 	t.Run("ListRole", func(t *testing.T) {
 		roleName := "role1"
 		prefix := funcutil.HandleTenantForEtcdPrefix(RoleMappingPrefix, tenant)
-		kvmock := mocks.NewTxnKV(t)
+		kvmock := newMockMetaKv(t)
 		c := NewCatalog(kvmock)
 
 		kvmock.EXPECT().LoadWithPrefix(mock.Anything, prefix).Return(
@@ -4585,7 +4586,7 @@ func TestRBACReadSkipsEmptyKeySegments(t *testing.T) {
 
 	t.Run("ListRoleAllRoles", func(t *testing.T) {
 		prefix := funcutil.HandleTenantForEtcdPrefix(RolePrefix, tenant)
-		kvmock := mocks.NewTxnKV(t)
+		kvmock := newMockMetaKv(t)
 		c := NewCatalog(kvmock)
 
 		kvmock.EXPECT().LoadWithPrefix(mock.Anything, prefix).Return(
@@ -4607,7 +4608,7 @@ func TestRBACReadSkipsEmptyKeySegments(t *testing.T) {
 		roleName := "role1"
 		granteePrefix := funcutil.HandleTenantForEtcdPrefix(GranteePrefix, tenant, roleName)
 		validIDPrefix := funcutil.HandleTenantForEtcdPrefix(GranteeIDPrefix, tenant, "grant-id")
-		kvmock := mocks.NewTxnKV(t)
+		kvmock := newMockMetaKv(t)
 		c := NewCatalog(kvmock)
 
 		kvmock.EXPECT().LoadWithPrefix(mock.Anything, granteePrefix).Return(
@@ -4640,7 +4641,7 @@ func TestRBACReadSkipsEmptyKeySegments(t *testing.T) {
 	t.Run("ListPolicy", func(t *testing.T) {
 		granteePrefix := funcutil.HandleTenantForEtcdPrefix(GranteePrefix, tenant)
 		granteeIDPrefix := funcutil.HandleTenantForEtcdPrefix(GranteeIDPrefix, tenant)
-		kvmock := mocks.NewTxnKV(t)
+		kvmock := newMockMetaKv(t)
 		c := NewCatalog(kvmock)
 
 		kvmock.EXPECT().LoadWithPrefix(mock.Anything, granteePrefix).Return(
@@ -4678,7 +4679,7 @@ func TestCatalog_FileResource(t *testing.T) {
 	})
 
 	t.Run("SaveFileResource success", func(t *testing.T) {
-		kvmock := mocks.NewTxnKV(t)
+		kvmock := newMockMetaKv(t)
 		c := NewCatalog(kvmock)
 
 		resource := &internalpb.FileResourceInfo{
@@ -4687,14 +4688,14 @@ func TestCatalog_FileResource(t *testing.T) {
 			Path: "/path/to/resource",
 		}
 
-		kvmock.EXPECT().MultiSave(mock.Anything, mock.Anything).Return(nil)
+		expectWrites(kvmock, nil)
 
 		err := c.SaveFileResource(ctx, resource, 1)
 		assert.NoError(t, err)
 	})
 
 	t.Run("SaveFileResource write error", func(t *testing.T) {
-		kvmock := mocks.NewTxnKV(t)
+		kvmock := newMockMetaKv(t)
 		c := NewCatalog(kvmock)
 
 		// nil resource will cause proto marshal to handle gracefully, test MultiSave error instead
@@ -4704,34 +4705,34 @@ func TestCatalog_FileResource(t *testing.T) {
 			Path: "/path/to/resource",
 		}
 
-		kvmock.EXPECT().MultiSave(mock.Anything, mock.Anything).Return(mockErr)
+		expectWrites(kvmock, mockErr)
 
 		err := c.SaveFileResource(ctx, resource, 1)
 		assert.Error(t, err)
 	})
 
 	t.Run("RemoveFileResource success", func(t *testing.T) {
-		kvmock := mocks.NewTxnKV(t)
+		kvmock := newMockMetaKv(t)
 		c := NewCatalog(kvmock)
 
-		kvmock.EXPECT().MultiSaveAndRemove(mock.Anything, mock.Anything, mock.Anything).Return(nil)
+		expectWrites(kvmock, nil)
 
 		err := c.RemoveFileResource(ctx, 1, 1)
 		assert.NoError(t, err)
 	})
 
 	t.Run("RemoveFileResource error", func(t *testing.T) {
-		kvmock := mocks.NewTxnKV(t)
+		kvmock := newMockMetaKv(t)
 		c := NewCatalog(kvmock)
 
-		kvmock.EXPECT().MultiSaveAndRemove(mock.Anything, mock.Anything, mock.Anything).Return(mockErr)
+		expectWrites(kvmock, mockErr)
 
 		err := c.RemoveFileResource(ctx, 1, 1)
 		assert.Error(t, err)
 	})
 
 	t.Run("ListFileResource success with version", func(t *testing.T) {
-		kvmock := mocks.NewTxnKV(t)
+		kvmock := newMockMetaKv(t)
 		c := NewCatalog(kvmock)
 
 		resource := &internalpb.FileResourceInfo{
@@ -4747,7 +4748,6 @@ func TestCatalog_FileResource(t *testing.T) {
 			[]string{string(value)},
 			nil,
 		)
-		kvmock.EXPECT().Has(mock.Anything, FileResourceVersionKey).Return(true, nil)
 		kvmock.EXPECT().Load(mock.Anything, FileResourceVersionKey).Return("123", nil)
 
 		resources, version, err := c.ListFileResource(ctx)
@@ -4760,7 +4760,7 @@ func TestCatalog_FileResource(t *testing.T) {
 	})
 
 	t.Run("ListFileResource success without version", func(t *testing.T) {
-		kvmock := mocks.NewTxnKV(t)
+		kvmock := newMockMetaKv(t)
 		c := NewCatalog(kvmock)
 
 		resource := &internalpb.FileResourceInfo{
@@ -4776,7 +4776,7 @@ func TestCatalog_FileResource(t *testing.T) {
 			[]string{string(value)},
 			nil,
 		)
-		kvmock.EXPECT().Has(mock.Anything, FileResourceVersionKey).Return(false, nil)
+		kvmock.EXPECT().Load(mock.Anything, FileResourceVersionKey).Return("", merr.WrapErrIoKeyNotFound(FileResourceVersionKey))
 
 		resources, version, err := c.ListFileResource(ctx)
 		assert.NoError(t, err)
@@ -4785,7 +4785,7 @@ func TestCatalog_FileResource(t *testing.T) {
 	})
 
 	t.Run("ListFileResource LoadWithPrefix error", func(t *testing.T) {
-		kvmock := mocks.NewTxnKV(t)
+		kvmock := newMockMetaKv(t)
 		c := NewCatalog(kvmock)
 
 		kvmock.EXPECT().LoadWithPrefix(mock.Anything, FileResourceMetaPrefix+"/").Return(nil, nil, mockErr)
@@ -4797,11 +4797,11 @@ func TestCatalog_FileResource(t *testing.T) {
 	})
 
 	t.Run("ListFileResource Has error", func(t *testing.T) {
-		kvmock := mocks.NewTxnKV(t)
+		kvmock := newMockMetaKv(t)
 		c := NewCatalog(kvmock)
 
 		kvmock.EXPECT().LoadWithPrefix(mock.Anything, FileResourceMetaPrefix+"/").Return([]string{}, []string{}, nil)
-		kvmock.EXPECT().Has(mock.Anything, FileResourceVersionKey).Return(false, mockErr)
+		kvmock.EXPECT().Load(mock.Anything, FileResourceVersionKey).Return("", mockErr)
 
 		resources, version, err := c.ListFileResource(ctx)
 		assert.Error(t, err)
@@ -4810,11 +4810,10 @@ func TestCatalog_FileResource(t *testing.T) {
 	})
 
 	t.Run("ListFileResource Load version error", func(t *testing.T) {
-		kvmock := mocks.NewTxnKV(t)
+		kvmock := newMockMetaKv(t)
 		c := NewCatalog(kvmock)
 
 		kvmock.EXPECT().LoadWithPrefix(mock.Anything, FileResourceMetaPrefix+"/").Return([]string{}, []string{}, nil)
-		kvmock.EXPECT().Has(mock.Anything, FileResourceVersionKey).Return(true, nil)
 		kvmock.EXPECT().Load(mock.Anything, FileResourceVersionKey).Return("", mockErr)
 
 		resources, version, err := c.ListFileResource(ctx)
@@ -4824,11 +4823,10 @@ func TestCatalog_FileResource(t *testing.T) {
 	})
 
 	t.Run("ListFileResource parse version error", func(t *testing.T) {
-		kvmock := mocks.NewTxnKV(t)
+		kvmock := newMockMetaKv(t)
 		c := NewCatalog(kvmock)
 
 		kvmock.EXPECT().LoadWithPrefix(mock.Anything, FileResourceMetaPrefix+"/").Return([]string{}, []string{}, nil)
-		kvmock.EXPECT().Has(mock.Anything, FileResourceVersionKey).Return(true, nil)
 		kvmock.EXPECT().Load(mock.Anything, FileResourceVersionKey).Return("invalid_version", nil)
 
 		resources, version, err := c.ListFileResource(ctx)
@@ -4838,7 +4836,7 @@ func TestCatalog_FileResource(t *testing.T) {
 	})
 
 	t.Run("ListFileResource unmarshal error", func(t *testing.T) {
-		kvmock := mocks.NewTxnKV(t)
+		kvmock := newMockMetaKv(t)
 		c := NewCatalog(kvmock)
 
 		kvmock.EXPECT().LoadWithPrefix(mock.Anything, FileResourceMetaPrefix+"/").Return(
@@ -4846,7 +4844,6 @@ func TestCatalog_FileResource(t *testing.T) {
 			[]string{"invalid_proto_data"},
 			nil,
 		)
-		kvmock.EXPECT().Has(mock.Anything, FileResourceVersionKey).Return(false, nil)
 
 		resources, version, err := c.ListFileResource(ctx)
 		assert.Error(t, err)
@@ -4855,11 +4852,11 @@ func TestCatalog_FileResource(t *testing.T) {
 	})
 
 	t.Run("ListFileResource empty", func(t *testing.T) {
-		kvmock := mocks.NewTxnKV(t)
+		kvmock := newMockMetaKv(t)
 		c := NewCatalog(kvmock)
 
 		kvmock.EXPECT().LoadWithPrefix(mock.Anything, FileResourceMetaPrefix+"/").Return([]string{}, []string{}, nil)
-		kvmock.EXPECT().Has(mock.Anything, FileResourceVersionKey).Return(false, nil)
+		kvmock.EXPECT().Load(mock.Anything, FileResourceVersionKey).Return("", merr.WrapErrIoKeyNotFound(FileResourceVersionKey))
 
 		resources, version, err := c.ListFileResource(ctx)
 		assert.NoError(t, err)
@@ -4868,7 +4865,7 @@ func TestCatalog_FileResource(t *testing.T) {
 	})
 
 	t.Run("ListFileResource multiple resources", func(t *testing.T) {
-		kvmock := mocks.NewTxnKV(t)
+		kvmock := newMockMetaKv(t)
 		c := NewCatalog(kvmock)
 
 		resource1 := &internalpb.FileResourceInfo{
@@ -4889,7 +4886,6 @@ func TestCatalog_FileResource(t *testing.T) {
 			[]string{string(value1), string(value2)},
 			nil,
 		)
-		kvmock.EXPECT().Has(mock.Anything, FileResourceVersionKey).Return(true, nil)
 		kvmock.EXPECT().Load(mock.Anything, FileResourceVersionKey).Return("456", nil)
 
 		resources, version, err := c.ListFileResource(ctx)
@@ -4904,7 +4900,7 @@ func TestDeleteGrantByCollectionName(t *testing.T) {
 	tenant := util.DefaultTenant
 
 	t.Run("load error", func(t *testing.T) {
-		kvmock := mocks.NewTxnKV(t)
+		kvmock := newMockMetaKv(t)
 		c := NewCatalog(kvmock)
 		granteeKey := funcutil.HandleTenantForEtcdPrefix(GranteePrefix, tenant)
 		kvmock.EXPECT().LoadWithPrefix(mock.Anything, granteeKey).Return(nil, nil, errors.New("load error"))
@@ -4914,7 +4910,7 @@ func TestDeleteGrantByCollectionName(t *testing.T) {
 	})
 
 	t.Run("no matching grants", func(t *testing.T) {
-		kvmock := mocks.NewTxnKV(t)
+		kvmock := newMockMetaKv(t)
 		c := NewCatalog(kvmock)
 		granteeKey := funcutil.HandleTenantForEtcdPrefix(GranteePrefix, tenant)
 
@@ -4928,7 +4924,7 @@ func TestDeleteGrantByCollectionName(t *testing.T) {
 	})
 
 	t.Run("deletes matching grants only", func(t *testing.T) {
-		kvmock := mocks.NewTxnKV(t)
+		kvmock := newMockMetaKv(t)
 		c := NewCatalog(kvmock)
 		granteeKey := funcutil.HandleTenantForEtcdPrefix(GranteePrefix, tenant)
 
@@ -4956,7 +4952,7 @@ func TestDeleteGrantByCollectionName(t *testing.T) {
 	})
 
 	t.Run("handles old format without db prefix", func(t *testing.T) {
-		kvmock := mocks.NewTxnKV(t)
+		kvmock := newMockMetaKv(t)
 		c := NewCatalog(kvmock)
 		granteeKey := funcutil.HandleTenantForEtcdPrefix(GranteePrefix, tenant)
 
@@ -4977,7 +4973,7 @@ func TestDeleteGrantByCollectionName(t *testing.T) {
 	})
 
 	t.Run("skips wildcard dbName grants on drop", func(t *testing.T) {
-		kvmock := mocks.NewTxnKV(t)
+		kvmock := newMockMetaKv(t)
 		c := NewCatalog(kvmock)
 		granteeKey := funcutil.HandleTenantForEtcdPrefix(GranteePrefix, tenant)
 
@@ -5001,7 +4997,7 @@ func TestDeleteGrantByCollectionName(t *testing.T) {
 	})
 
 	t.Run("handles rootPath prefix in etcd keys", func(t *testing.T) {
-		kvmock := mocks.NewTxnKV(t)
+		kvmock := newMockMetaKv(t)
 		c := NewCatalog(kvmock)
 		granteeKey := funcutil.HandleTenantForEtcdPrefix(GranteePrefix, tenant)
 
@@ -5025,7 +5021,7 @@ func TestDeleteGrantByCollectionName(t *testing.T) {
 	})
 
 	t.Run("MultiSaveAndRemoveWithPrefix error", func(t *testing.T) {
-		kvmock := mocks.NewTxnKV(t)
+		kvmock := newMockMetaKv(t)
 		c := NewCatalog(kvmock)
 		granteeKey := funcutil.HandleTenantForEtcdPrefix(GranteePrefix, tenant)
 
@@ -5042,7 +5038,7 @@ func TestDeleteGrantByCollectionName(t *testing.T) {
 	})
 
 	t.Run("MultiSaveAndRemove error", func(t *testing.T) {
-		kvmock := mocks.NewTxnKV(t)
+		kvmock := newMockMetaKv(t)
 		c := NewCatalog(kvmock)
 		granteeKey := funcutil.HandleTenantForEtcdPrefix(GranteePrefix, tenant)
 
@@ -5066,7 +5062,7 @@ func TestMigrateGrantCollectionName(t *testing.T) {
 	tenant := util.DefaultTenant
 
 	t.Run("load error", func(t *testing.T) {
-		kvmock := mocks.NewTxnKV(t)
+		kvmock := newMockMetaKv(t)
 		c := NewCatalog(kvmock)
 		granteeKey := funcutil.HandleTenantForEtcdPrefix(GranteePrefix, tenant)
 		kvmock.EXPECT().LoadWithPrefix(mock.Anything, granteeKey).Return(nil, nil, errors.New("load error"))
@@ -5076,7 +5072,7 @@ func TestMigrateGrantCollectionName(t *testing.T) {
 	})
 
 	t.Run("no matching grants", func(t *testing.T) {
-		kvmock := mocks.NewTxnKV(t)
+		kvmock := newMockMetaKv(t)
 		c := NewCatalog(kvmock)
 		granteeKey := funcutil.HandleTenantForEtcdPrefix(GranteePrefix, tenant)
 
@@ -5089,7 +5085,7 @@ func TestMigrateGrantCollectionName(t *testing.T) {
 	})
 
 	t.Run("migrates matching grants with grantee id recomputation", func(t *testing.T) {
-		kvmock := mocks.NewTxnKV(t)
+		kvmock := newMockMetaKv(t)
 		c := NewCatalog(kvmock)
 		granteeKey := funcutil.HandleTenantForEtcdPrefix(GranteePrefix, tenant)
 
@@ -5138,7 +5134,7 @@ func TestMigrateGrantCollectionName(t *testing.T) {
 	})
 
 	t.Run("cross-db rename", func(t *testing.T) {
-		kvmock := mocks.NewTxnKV(t)
+		kvmock := newMockMetaKv(t)
 		c := NewCatalog(kvmock)
 		granteeKey := funcutil.HandleTenantForEtcdPrefix(GranteePrefix, tenant)
 
@@ -5164,7 +5160,7 @@ func TestMigrateGrantCollectionName(t *testing.T) {
 	})
 
 	t.Run("skips wildcard dbName grants on rename", func(t *testing.T) {
-		kvmock := mocks.NewTxnKV(t)
+		kvmock := newMockMetaKv(t)
 		c := NewCatalog(kvmock)
 		granteeKey := funcutil.HandleTenantForEtcdPrefix(GranteePrefix, tenant)
 
@@ -5240,7 +5236,7 @@ func TestMigrateGrantCollectionName(t *testing.T) {
 	})
 
 	t.Run("save error", func(t *testing.T) {
-		kvmock := mocks.NewTxnKV(t)
+		kvmock := newMockMetaKv(t)
 		c := NewCatalog(kvmock)
 		granteeKey := funcutil.HandleTenantForEtcdPrefix(GranteePrefix, tenant)
 

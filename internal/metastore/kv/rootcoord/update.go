@@ -33,8 +33,7 @@ import (
 // the store's txn op limit, else via the caller-ordered chunked fallback.
 //
 // ts is unused: it is kept for interface parity with the legacy
-// CreateCollection/DropCollection methods, which also ignore ts since
-// kc.Txn is a plain TxnKV.
+// CreateCollection/DropCollection methods, which also ignore it.
 func (kc *Catalog) Update(ctx context.Context, ts typeutil.Timestamp, actions ...metastore.UpdateAction) error {
 	b := txn.New()
 	for _, action := range actions {
