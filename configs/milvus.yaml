@@ -900,6 +900,9 @@ queryNode:
     disk:
       maxBytes: 10737418240 # max total disk usage for expression cache in disk mode (default 10GB)
       maxFileSizeBytes: 268435456 # max file size per sealed segment in disk mode (default 256MB)
+    wholeFilter:
+      enabled: false # Cache complete sealed predicates for ordinary search and query requests. Requires exprCache.enabled. Two-stage search keeps its own policy.
+      admissionThreshold: 5 # Approximate misses per predicate snapshot before admission, independent of leaf latency and frequency. Values outside 1-255 disable ordinary whole-filter caching.
     singleFlight:
       enabled: false # Coalesce concurrent sealed full-row expression cache misses; requires exprCache.enabled
       maxWaitMs: 1000 # Maximum synchronous single-flight wait in milliseconds (1-60000); timeout falls back to computation

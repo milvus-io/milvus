@@ -143,6 +143,16 @@ SetExprResCacheEnable(bool val) {
     milvus::exec::ExprResCacheManager::SetEnabled(val);
 }
 
+void
+SetExprResCacheWholeFilterConfig(bool enabled, int64_t threshold) {
+    milvus::exec::RunExprCacheBestEffort([&] {
+        milvus::exec::ExprResCacheManager::ConfigureWholeFilter(
+            enabled && threshold >= 1 && threshold <= 255
+                ? static_cast<uint8_t>(threshold)
+                : 0);
+    });
+}
+
 bool
 SetExprResCacheSingleFlightConfig(bool enabled,
                                   int64_t max_wait_ms,

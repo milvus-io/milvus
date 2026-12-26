@@ -236,6 +236,7 @@ ExprResCacheManager::RetireGeneration(
 }
 
 std::atomic<bool> ExprResCacheManager::enabled_{false};
+std::atomic<uint64_t> ExprResCacheManager::whole_filter_epoch_{0};
 
 ExprResCacheManager::MaterializationLease::MaterializationLease(
     std::shared_ptr<ExprCacheMaterializationBudgetState> budget, size_t bytes)
@@ -314,6 +315,25 @@ ExprResCacheManager::IsEnabled() noexcept {
     return enabled_.load();
 }
 
+void
+ExprResCacheManager::ConfigureWholeFilter(uint8_t threshold) {
+    if (threshold == 0 && WholeFilterEpoch() == 0) {
+        return;
+    }
+    auto& manager = Instance();
+    std::unique_lock lock(manager.state_mutex_);
+    if (manager.whole_filter_threshold_ == threshold) {
+        return;
+    }
+    // Allocate the independent counter array only while enabled.
+    manager.whole_filter_tracker_ =
+        threshold ? std::make_unique<FrequencyTracker>() : nullptr;
+    manager.whole_filter_threshold_ = threshold;
+    whole_filter_epoch_.store(
+        threshold ? manager.next_whole_filter_epoch_++ : 0,
+        std::memory_order_release);
+}
+
 bool
 ExprResCacheManager::SetConfig(const CacheConfig& config) {
     // Filesystem work happens before publication and never holds state_mutex_.
@@ -347,6 +367,9 @@ ExprResCacheManager::SetConfig(const CacheConfig& config) {
     disk_budget_->SetCapacity(config_.disk_max_bytes);
     materialization_budget_->SetCapacity(config_.materialization_max_bytes);
     frequency_tracker_.Reset();
+    if (whole_filter_tracker_) {
+        whole_filter_tracker_->Reset();
+    }
     if (config_.mode == CacheMode::Memory) {
         entry_pool_ =
             std::make_unique<EntryPool>(config_.mem_max_bytes, memory_budget_);
@@ -593,14 +616,17 @@ ExprResCacheManager::AdmissionTicket
 ExprResCacheManager::ObserveMiss(const Key& key,
                                  int64_t active_count,
                                  SegmentType segment_type,
-                                 std::optional<int64_t> eval_duration_us) {
+                                 std::optional<int64_t> eval_duration_us,
+                                 uint64_t whole_filter_epoch) {
     AdmissionTicket ticket;
     if (!IsEnabled() || active_count < 0 || !CanCacheSegment(segment_type)) {
         return ticket;
     }
 
     std::shared_lock state_lock(state_mutex_);
-    if (!IsEnabled() || (!key.generation || key.generation->IsRetired())) {
+    if (!IsEnabled() ||
+        (whole_filter_epoch != 0 && whole_filter_epoch != WholeFilterEpoch()) ||
+        !key.generation || key.generation->IsRetired()) {
         return ticket;
     }
 
@@ -628,8 +654,14 @@ ExprResCacheManager::ObserveMiss(const Key& key,
         }
     }
 
-    ticket.admitted = frequency_tracker_.RecordAndCheck(
-        ticket.key_hash, config_.admission_threshold);
+    if (whole_filter_epoch != 0) {
+        ticket.whole_filter_epoch = whole_filter_epoch;
+        ticket.admitted = whole_filter_tracker_->RecordAndCheck(
+            ticket.key_hash, whole_filter_threshold_);
+    } else {
+        ticket.admitted = frequency_tracker_.RecordAndCheck(
+            ticket.key_hash, config_.admission_threshold);
+    }
     return ticket;
 }
 
@@ -676,9 +708,13 @@ ExprResCacheManager::PutInternal(const Key& key,
     if (!config_.PassesLatencyGate(value.eval_duration_us)) {
         return;
     }
+    const auto policy_changed = [&] {
+        return ticket && ticket->whole_filter_epoch != 0 &&
+               ticket->whole_filter_epoch != WholeFilterEpoch();
+    };
     if (ticket != nullptr) {
         const auto key_hash = AdmissionKeyHash(key, value.active_count);
-        if (!ticket->admitted ||
+        if (!ticket->admitted || policy_changed() ||
             ticket->config_epoch !=
                 config_epoch_.load(std::memory_order_relaxed) ||
             ticket->key_hash != key_hash) {
@@ -783,7 +819,7 @@ ExprResCacheManager::PutInternal(const Key& key,
         }
         bool registered = false;
         state_lock.lock();
-        if (!IsEnabled() ||
+        if (!IsEnabled() || policy_changed() ||
             epoch != config_epoch_.load(std::memory_order_relaxed) ||
             (!key.generation || key.generation->IsRetired())) {
             return;
@@ -864,6 +900,9 @@ ExprResCacheManager::Clear() {
         entry_pool_->Clear();
     }
     frequency_tracker_.Reset();
+    if (whole_filter_tracker_) {
+        whole_filter_tracker_->Reset();
+    }
     {
         std::unique_lock lock(disk_files_mutex_);
         disk_files_.swap(detached);

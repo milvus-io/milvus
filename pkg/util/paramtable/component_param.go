@@ -5000,20 +5000,22 @@ type queryNodeConfig struct {
 	EnableLatestDeleteSnapshotOptimization ParamItem `refreshable:"true"`
 
 	// expr cache
-	ExprResCacheEnabled                      ParamItem `refreshable:"true"`
-	ExprResCacheMode                         ParamItem `refreshable:"true"`
-	ExprResCacheMinEvalDurationUs            ParamItem `refreshable:"true"`
-	ExprResCacheAdmissionThreshold           ParamItem `refreshable:"true"`
-	ExprResCacheMaterializationMaxBytes      ParamItem `refreshable:"true"`
-	ExprResCacheMemMaxBytes                  ParamItem `refreshable:"true"`
-	ExprResCacheMemCompressionEnabled        ParamItem `refreshable:"true"`
-	ExprResCacheDiskMaxBytes                 ParamItem `refreshable:"true"`
-	ExprResCacheDiskMaxFileSizeBytes         ParamItem `refreshable:"true"`
-	ExprResCacheSingleFlightEnabled          ParamItem `refreshable:"true"`
-	ExprResCacheSingleFlightMaxWaitMs        ParamItem `refreshable:"true"`
-	ExprResCacheSingleFlightMaxFlights       ParamItem `refreshable:"true"`
-	ExprResCacheSingleFlightMaxWaiters       ParamItem `refreshable:"true"`
-	ExprResCacheSingleFlightMaxWaitersPerKey ParamItem `refreshable:"true"`
+	ExprResCacheEnabled                       ParamItem `refreshable:"true"`
+	ExprResCacheMode                          ParamItem `refreshable:"true"`
+	ExprResCacheMinEvalDurationUs             ParamItem `refreshable:"true"`
+	ExprResCacheAdmissionThreshold            ParamItem `refreshable:"true"`
+	ExprResCacheMaterializationMaxBytes       ParamItem `refreshable:"true"`
+	ExprResCacheMemMaxBytes                   ParamItem `refreshable:"true"`
+	ExprResCacheMemCompressionEnabled         ParamItem `refreshable:"true"`
+	ExprResCacheDiskMaxBytes                  ParamItem `refreshable:"true"`
+	ExprResCacheDiskMaxFileSizeBytes          ParamItem `refreshable:"true"`
+	ExprResCacheWholeFilterEnabled            ParamItem `refreshable:"true"`
+	ExprResCacheWholeFilterAdmissionThreshold ParamItem `refreshable:"true"`
+	ExprResCacheSingleFlightEnabled           ParamItem `refreshable:"true"`
+	ExprResCacheSingleFlightMaxWaitMs         ParamItem `refreshable:"true"`
+	ExprResCacheSingleFlightMaxFlights        ParamItem `refreshable:"true"`
+	ExprResCacheSingleFlightMaxWaiters        ParamItem `refreshable:"true"`
+	ExprResCacheSingleFlightMaxWaitersPerKey  ParamItem `refreshable:"true"`
 
 	// pipeline
 	CleanExcludeSegInterval ParamItem `refreshable:"false"`
@@ -6632,6 +6634,23 @@ user-task-polling:
 		Doc:          "enable expression result cache",
 	}
 	p.ExprResCacheEnabled.Init(base.mgr)
+
+	p.ExprResCacheWholeFilterEnabled = ParamItem{
+		Key:          "queryNode.exprCache.wholeFilter.enabled",
+		Version:      "3.0.0",
+		DefaultValue: "false",
+		Doc:          "Cache complete sealed predicates for ordinary search and query requests. Requires exprCache.enabled. Two-stage search keeps its own policy.",
+		Export:       true,
+	}
+	p.ExprResCacheWholeFilterEnabled.Init(base.mgr)
+	p.ExprResCacheWholeFilterAdmissionThreshold = ParamItem{
+		Key:          "queryNode.exprCache.wholeFilter.admissionThreshold",
+		Version:      "3.0.0",
+		DefaultValue: "5",
+		Doc:          "Approximate misses per predicate snapshot before admission, independent of leaf latency and frequency. Values outside 1-255 disable ordinary whole-filter caching.",
+		Export:       true,
+	}
+	p.ExprResCacheWholeFilterAdmissionThreshold.Init(base.mgr)
 
 	for _, item := range []struct {
 		param *ParamItem

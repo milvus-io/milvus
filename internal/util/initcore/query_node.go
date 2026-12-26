@@ -48,6 +48,29 @@ import (
 
 var initQueryNodeOnce sync.Once
 
+// Keep the whole-filter policy independent from backend rebuilds. Watch
+// normalized keys, including creation and removal of runtime overrides.
+func registerExprCacheWholeFilterConfig(pt *paramtable.ComponentParam, apply func(bool, int64)) {
+	p := &pt.QueryNodeCfg
+	var mu sync.Mutex
+	refresh := func() {
+		mu.Lock()
+		defer mu.Unlock()
+		enabled := p.ExprResCacheEnabled.GetAsBool() && p.ExprResCacheWholeFilterEnabled.GetAsBool()
+		apply(enabled, p.ExprResCacheWholeFilterAdmissionThreshold.GetAsInt64())
+	}
+	for _, item := range []*paramtable.ParamItem{
+		&p.ExprResCacheEnabled, &p.ExprResCacheWholeFilterEnabled, &p.ExprResCacheWholeFilterAdmissionThreshold,
+	} {
+		pt.Watch(item.Key, config.NewHandler(item.Key+".wholeFilter", func(event *config.Event) {
+			if event.HasUpdated {
+				refresh()
+			}
+		}))
+	}
+	refresh()
+}
+
 // InitQueryNode initializes query node once.
 func InitQueryNode(ctx context.Context) error {
 	var err error
@@ -188,6 +211,9 @@ func doInitQueryNodeOnce(ctx context.Context) error {
 	} else {
 		UpdateExprResCacheEnable(false)
 	}
+	registerExprCacheWholeFilterConfig(paramtable.Get(), func(enabled bool, threshold int64) {
+		C.SetExprResCacheWholeFilterConfig(C.bool(enabled), C.int64_t(threshold))
+	})
 	if err := registerExprCacheFlightConfig(ctx, paramtable.Get(), applyExprCacheFlightConfig); err != nil {
 		return err
 	}
