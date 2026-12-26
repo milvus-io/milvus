@@ -2186,7 +2186,8 @@ function:
   analyzer:
     local_resource_path:  # Admission directory for new or changed analyzer dictionaries. Empty uses localStorage.path/analyzer. Existing schemas retain their paths; new reads reject symbolic links. Restart required.
     max_dict_size: 67108864 # Maximum dictionary bytes for new or changed analyzers and inline requests. Existing schemas are not rechecked. Must be positive; restart required.
-    concurrency_per_cpu_core: 8 # The concurrency per cpu core for analyzer, pipeline not included
+    concurrency_per_cpu_core: 8 # Concurrent tasks per CPU core shared by BM25 searches and field analyzer requests.
+    write_concurrency_per_cpu_core: 8 # Concurrent tasks per CPU core for BM25 write-side tokenization, independent of searches.
     runner_concurrency: 8 # The concurrency for each function runner to tokenize text
   pyUDF:
     enabled: false # Whether to enable PyUDF in processes that use it. Enabling it on Proxy also requires common.fileResource.mode.proxy: sync. Restart is required after changing this value.

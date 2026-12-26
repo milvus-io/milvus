@@ -31,21 +31,22 @@ import (
 const credentialEndpointsDoc = "Endpoints (scheme://host[:port] with an ASCII host, path ignored; a YAML list or a comma-separated string) that a function may use with a credential configured on the server, whether named by this provider's credential item or by the credential param of a function. A function that uses such a credential with any other endpoint is rejected. Only the endpoint the function calls is checked: redirects returned by a listed endpoint are still followed, and the Authorization header is kept on a redirect to the same host on another port or scheme, or to a subdomain of it."
 
 type functionConfig struct {
-	GrepMaxArgumentBytes          ParamItem  `refreshable:"true"`
-	GrepMaxRegexBytes             ParamItem  `refreshable:"true"`
-	GrepMaxDFACacheBytes          ParamItem  `refreshable:"true"`
-	GrepBatchSize                 ParamItem  `refreshable:"true"`
-	GrepMaxScanRows               ParamItem  `refreshable:"true"`
-	BatchFactor                   ParamItem  `refreshable:"true"`
-	ModelRequestTimeout           ParamItem  `refreshable:"true"`
-	TextEmbeddingProviders        ParamGroup `refreshable:"true"`
-	RerankModelProviders          ParamGroup `refreshable:"true"`
-	LocalResourcePath             ParamItem  `refreshable:"false"`
-	AnalyzerMaxDictSize           ParamItem  `refreshable:"false"`
-	LinderaDownloadUrls           ParamGroup `refreshable:"true"`
-	ZillizProviders               ParamGroup `refreshable:"true"`
-	AnalyzerConcurrencyPerCPUCore ParamItem  `refreshable:"true"`
-	AnalyzerRunnerConcurrency     ParamItem  `refreshable:"true"`
+	GrepMaxArgumentBytes               ParamItem  `refreshable:"true"`
+	GrepMaxRegexBytes                  ParamItem  `refreshable:"true"`
+	GrepMaxDFACacheBytes               ParamItem  `refreshable:"true"`
+	GrepBatchSize                      ParamItem  `refreshable:"true"`
+	GrepMaxScanRows                    ParamItem  `refreshable:"true"`
+	BatchFactor                        ParamItem  `refreshable:"true"`
+	ModelRequestTimeout                ParamItem  `refreshable:"true"`
+	TextEmbeddingProviders             ParamGroup `refreshable:"true"`
+	RerankModelProviders               ParamGroup `refreshable:"true"`
+	LocalResourcePath                  ParamItem  `refreshable:"false"`
+	AnalyzerMaxDictSize                ParamItem  `refreshable:"false"`
+	LinderaDownloadUrls                ParamGroup `refreshable:"true"`
+	ZillizProviders                    ParamGroup `refreshable:"true"`
+	AnalyzerConcurrencyPerCPUCore      ParamItem  `refreshable:"true"`
+	AnalyzerWriteConcurrencyPerCPUCore ParamItem  `refreshable:"true"`
+	AnalyzerRunnerConcurrency          ParamItem  `refreshable:"true"`
 	// EnableWriteBeforeMaterialization gates the write-before function
 	// materialization (streamingnode materializes BM25/embedding function
 	// output fields before WAL append). Default "auto": it is switched on
@@ -378,10 +379,19 @@ func (p *functionConfig) init(base *BaseTable, localStoragePath string) {
 		Key:          "function.analyzer.concurrency_per_cpu_core",
 		Version:      "2.6.8",
 		Export:       true,
-		Doc:          "The concurrency per cpu core for analyzer, pipeline not included",
+		Doc:          "Concurrent tasks per CPU core shared by BM25 searches and field analyzer requests.",
 		DefaultValue: "8",
 	}
 	p.AnalyzerConcurrencyPerCPUCore.Init(base.mgr)
+
+	p.AnalyzerWriteConcurrencyPerCPUCore = ParamItem{
+		Key:          "function.analyzer.write_concurrency_per_cpu_core",
+		Version:      "3.1.0",
+		Export:       true,
+		Doc:          "Concurrent tasks per CPU core for BM25 write-side tokenization, independent of searches.",
+		DefaultValue: "8",
+	}
+	p.AnalyzerWriteConcurrencyPerCPUCore.Init(base.mgr)
 
 	p.AnalyzerRunnerConcurrency = ParamItem{
 		Key:          "function.analyzer.runner_concurrency",
