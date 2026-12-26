@@ -612,8 +612,18 @@ proxy:
     # the queue when the request is enqueued.
     dqlAdmissionEnabled: true
     readHeaderTimeout: 5s # HTTP server timeout for reading request headers
-    readTimeout: 0s # HTTP server timeout for reading the entire request, including the body. 0 disables this timeout
-    writeTimeout: 0s # HTTP server timeout for handling requests and writing responses. 0 disables this timeout
+    # RESTful (HTTP/1.x) budget for reading one request's body, counted from when the handler starts. 0 disables it.
+    # Applied per request through http.ResponseController in httpserver.WrapWithBodyDeadline, not through
+    # http.Server.ReadTimeout, because the shared-port http.Server also carries external gRPC and Server.ReadTimeout would
+    # cut long-running gRPC RPCs. Already-negotiated HTTP/2 (gRPC) is never affected. The Request-Timeout header does not
+    # raise this budget. It only bounds reading the body; it does not cancel a request whose body was fully read.
+    readTimeout: 30s
+    # RESTful (HTTP/1.x) deadline for finishing the response, counted from when the handler starts, so it also
+    # covers handler processing time. 0 disables it. Applied per request through http.ResponseController in
+    # httpserver.WrapWithBodyDeadline, not through http.Server.WriteTimeout, for the same gRPC reason as readTimeout.
+    # If set, it must be larger than the longest Request-Timeout header any client sends (and than
+    # proxy.http.requestTimeoutMs): a request still running at this deadline has its connection dropped with no response.
+    writeTimeout: 0s
     idleTimeout: 300s # HTTP server keep-alive idle timeout
     maxHeaderBytes: 16777216 # Maximum number of bytes the HTTP server reads from request headers. Defaults to 16MiB to match grpc-go's max header list size, since in shared-port mode this server also serves external gRPC over HTTP/2
     hstsMaxAge: 31536000 # Strict-Transport-Security max-age in seconds
