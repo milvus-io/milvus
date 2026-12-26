@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -466,8 +467,8 @@ func newQueryIterator(ctx context.Context, client *Client, option QueryIteratorO
 		}
 	}
 	if !hasPK && len(outputFields) > 0 {
-		// modify the underlying option to include PK field
-		outputFields = append(outputFields, pkField.Name)
+		// Clip caps the slice at its length so append cannot overwrite the caller's next field.
+		outputFields = append(slices.Clip(outputFields), pkField.Name)
 	}
 
 	iter := &queryIterator{
