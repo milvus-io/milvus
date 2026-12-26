@@ -20,8 +20,8 @@ package planparserv2
 // surface name shares one visitor skeleton and one deferred-call fill path,
 // and one set of tree walkers; everything that genuinely differs between them
 // — envelope validation, field-type domains, delete safety — lives in the
-// per-kind validators (bloom_match.go / roaring_match.go) and is selected
-// through membershipKind by sniffing the blob's magic header. See
+// per-kind validators (bloom_match.go / roaring_match.go / value_set.go) and is
+// selected through membershipKind by sniffing the blob's magic header. See
 // docs/design-docs/design_docs/20260822-membership-match-expression.md.
 
 import (
@@ -32,11 +32,12 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/roaringfilter"
+	"github.com/milvus-io/milvus/pkg/v3/util/valueset"
 )
 
 // MembershipMatchFunctionName is the unified membership-filter surface syntax,
-// membership_match(field, {blob}, type=bloom|roaring). The type is optional;
-// when omitted the filter kind is derived from the blob's magic header.
+// membership_match(field, {blob}, type=bloom|roaring|value_set). The type is
+// optional; when omitted the filter kind is derived from the blob's magic header.
 const MembershipMatchFunctionName = "membership_match"
 
 // membershipKind identifies which concrete membership structure a blob (and
@@ -47,7 +48,18 @@ const (
 	membershipUnknown membershipKind = iota
 	membershipBloom
 	membershipRoaring
+	membershipValueSet
 )
+
+// membershipTypes maps the values of the type option to the filter kinds.
+var membershipTypes = map[string]membershipKind{
+	"bloom":     membershipBloom,
+	"roaring":   membershipRoaring,
+	"value_set": membershipValueSet,
+}
+
+// membershipTypeNames lists the keys of membershipTypes for error messages.
+const membershipTypeNames = "bloom|roaring|value_set"
 
 // isMembershipFunctionName reports whether name is the membership-filter
 // surface function handled by the unified skeleton.
@@ -55,7 +67,7 @@ func isMembershipFunctionName(name string) bool {
 	return name == MembershipMatchFunctionName
 }
 
-// sniffMembershipKind identifies the blob format from its magic header. Both
+// sniffMembershipKind identifies the blob format from its magic header. All
 // envelopes are self-describing (4-byte magic at offset 0), so the optional
 // type argument is only a consistency pin; an unrecognized header is a request
 // error, never a guess.
@@ -69,12 +81,14 @@ func sniffMembershipKind(blob []byte) (membershipKind, error) {
 		return membershipBloom, nil
 	case roaringfilter.Magic:
 		return membershipRoaring, nil
+	case valueset.Magic:
+		return membershipValueSet, nil
 	default:
 		// The blob is supplied out of band and this error is logged by Proxy.
 		// Report the protocol expectation without echoing caller-controlled bytes.
 		return membershipUnknown, merr.WrapErrParameterInvalidMsg(
-			"membership filter blob has unknown format magic; supported formats are %q (bloom) and %q (roaring)",
-			mbf1Magic, roaringfilter.Magic)
+			"membership filter blob has unknown format magic; supported formats are %q (bloom), %q (roaring) and %q (value_set)",
+			mbf1Magic, roaringfilter.Magic, valueset.Magic)
 	}
 }
 
@@ -85,6 +99,9 @@ func checkMembershipField(kind membershipKind, columnInfo *planpb.ColumnInfo, ar
 		return checkBloomMatchField(columnInfo, argText, functionName)
 	case membershipRoaring:
 		return checkRoaringMatchField(columnInfo, argText, functionName)
+	case membershipValueSet:
+		// Which fields fit depends on the values, so fillValueSet checks both.
+		return nil
 	default:
 		return merr.WrapErrParameterInvalidMsg("unknown membership filter kind: %d", kind)
 	}
@@ -100,7 +117,7 @@ func (v *ParserVisitor) visitMembershipCall(ctx *parser.CallContext, functionNam
 func (v *ParserVisitor) visitMembershipArgs(allArgs []parser.IExprContext, functionName string) interface{} {
 	if len(allArgs) != 2 {
 		return merr.WrapErrParameterInvalidMsg(
-			"%s requires exactly 2 positional arguments; use type=bloom|roaring for the optional kind", functionName)
+			"%s requires exactly 2 positional arguments; use type=%s for the optional kind", functionName, membershipTypeNames)
 	}
 
 	field := allArgs[0].Accept(v)
@@ -204,17 +221,12 @@ func fillMembershipMatchExpressionValue(
 	if len(params) == 3 {
 		option, ok := params[2].GetExpr().(*planpb.Expr_ValueExpr)
 		if !ok || option.ValueExpr == nil || option.ValueExpr.GetValue() == nil {
-			return merr.WrapErrQueryPlanMsg("malformed %s call: type must be bloom or roaring", functionName)
+			return merr.WrapErrQueryPlanMsg("malformed %s call: type must be one of %s", functionName, membershipTypeNames)
 		}
 		typeName := strings.ToLower(option.ValueExpr.GetValue().GetStringVal())
-		var requested membershipKind
-		switch typeName {
-		case "bloom":
-			requested = membershipBloom
-		case "roaring":
-			requested = membershipRoaring
-		default:
-			return merr.WrapErrQueryPlanMsg("malformed %s call: type must be bloom or roaring", functionName)
+		requested, ok := membershipTypes[typeName]
+		if !ok {
+			return merr.WrapErrQueryPlanMsg("malformed %s call: type must be one of %s", functionName, membershipTypeNames)
 		}
 		if requested != kind {
 			return merr.WrapErrQueryPlanMsg("%s type %q does not match filter blob format", functionName, typeName)
@@ -238,10 +250,10 @@ func fillMembershipMatchExpressionValue(
 	return nil
 }
 
-// isDeleteUnsafeMembershipKind fails closed: only exact MRB1 roaring membership
-// filters may drive deletes; any approximate or unrecognized kind is rejected.
+// isDeleteUnsafeMembershipKind fails closed: only the exact kinds, roaring and
+// value set, may drive deletes; any approximate or unrecognized kind is rejected.
 func isDeleteUnsafeMembershipKind(kind membershipKind) bool {
-	return kind != membershipRoaring
+	return kind != membershipRoaring && kind != membershipValueSet
 }
 
 // ErrApproximateMembershipUnsafeForDelete returns the canonical input error
@@ -287,8 +299,8 @@ func walkExpr(expr *planpb.Expr, visit func(*planpb.Expr) bool) bool {
 }
 
 // materializeMembershipBlob runs the per-kind admission gate and writes the
-// matching materialized plan node into expr. The roaring path reuses a
-// request-cached structural validation when the same bytes were already
+// matching materialized plan node into expr. The roaring and value set paths
+// reuse a request-cached structural validation when the same bytes were already
 // validated for another occurrence of the same template name.
 func materializeMembershipBlob(
 	expr *planpb.Expr,
@@ -327,6 +339,12 @@ func materializeMembershipBlob(
 			},
 		}
 		return nil
+	case membershipValueSet:
+		set, err := ctx.budget.validatedValueSet(templateName, blob)
+		if err != nil {
+			return err
+		}
+		return fillValueSet(expr, columnInfo, set, ctx)
 	default:
 		return merr.WrapErrQueryPlanMsg("unknown membership filter kind: %d", kind)
 	}
@@ -339,12 +357,12 @@ func materializeMembershipBlob(
 // nodes are added.
 
 // hasMembershipFilterExpr reports whether the expression tree contains any
-// membership-filter node — a materialized Bloom/RoaringFilterExpr or a
+// membership-filter node — a materialized Bloom/Roaring/ValueSetExpr or a
 // still-deferred call of any surface name.
 func hasMembershipFilterExpr(expr *planpb.Expr) bool {
 	return walkExpr(expr, func(node *planpb.Expr) bool {
 		switch e := node.GetExpr().(type) {
-		case *planpb.Expr_BloomFilterExpr, *planpb.Expr_RoaringFilterExpr:
+		case *planpb.Expr_BloomFilterExpr, *planpb.Expr_RoaringFilterExpr, *planpb.Expr_ValueSetExpr:
 			return true
 		case *planpb.Expr_CallExpr:
 			return isMembershipFunctionName(e.CallExpr.GetFunctionName())
@@ -365,7 +383,7 @@ func hasDeleteUnsafeMembershipFilterExpr(expr *planpb.Expr) bool {
 		switch e := node.GetExpr().(type) {
 		case *planpb.Expr_BloomFilterExpr:
 			return true
-		case *planpb.Expr_RoaringFilterExpr:
+		case *planpb.Expr_RoaringFilterExpr, *planpb.Expr_ValueSetExpr:
 			return false
 		case *planpb.Expr_CallExpr:
 			// Deferred unified call: kind unknown here, fail closed.
@@ -397,6 +415,12 @@ func collectMembershipFilterExprs(expr *planpb.Expr, out *[]membershipBlobSlot) 
 			*out = append(*out, membershipBlobSlot{
 				get: func() []byte { return rf.BitmapBlob },
 				set: func(b []byte) { rf.BitmapBlob = b },
+			})
+		case *planpb.Expr_ValueSetExpr:
+			vs := e.ValueSetExpr
+			*out = append(*out, membershipBlobSlot{
+				get: func() []byte { return vs.ValueBlob },
+				set: func(b []byte) { vs.ValueBlob = b },
 			})
 		}
 		return false

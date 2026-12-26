@@ -612,6 +612,19 @@ CompileExpression(const expr::TypedExprPtr& expr,
             context->query_config()->get_expr_batch_size(),
             context->get_consistency_level(),
             context->get_read_snapshot().get());
+    } else if (auto value_set_expr =
+                   std::dynamic_pointer_cast<const milvus::expr::ValueSetExpr>(
+                       expr)) {
+        result = std::make_shared<PhyValueSetExpr>(
+            std::move(compiled_inputs),
+            value_set_expr,
+            "PhyValueSetExpr",
+            op_ctx,
+            context->get_segment(),
+            context->get_active_count(),
+            context->query_config()->get_expr_batch_size(),
+            context->get_consistency_level(),
+            context->get_read_snapshot().get());
     } else {
         ThrowInfo(UnexpectedError, "unsupport expr: {}", expr->ToString());
     }
@@ -992,7 +1005,7 @@ ReorderConjunctExpr(std::shared_ptr<milvus::exec::PhyConjunctFilterExpr>& expr,
     std::vector<size_t> array_like_expr;
     std::vector<size_t> compare_expr;
     std::vector<size_t> other_expr;
-    // Index-less membership probes (bloom_match, roaring_match).
+    // Membership probes (bloom_match, roaring_match, value sets).
     std::vector<size_t> membership_expr;
     std::vector<size_t> heavy_conjunct_expr;
     std::vector<size_t> light_conjunct_expr;
@@ -1030,8 +1043,13 @@ ReorderConjunctExpr(std::shared_ptr<milvus::exec::PhyConjunctFilterExpr>& expr,
         // hash, but it is likewise index-less (its index-only fallback also
         // reverse-looks-up per row), so it must run after the numeric and
         // indexed predicates that can prune what it has to probe.
+        //
+        // A value set probes rows too unless it finds an index to look its
+        // values up in. Which one it does is not known here: choosing the path
+        // can open a cold index, and that belongs to prefetch.
         if (input->name() == "PhyBloomFilterExpr" ||
-            input->name() == "PhyRoaringFilterExpr") {
+            input->name() == "PhyRoaringFilterExpr" ||
+            input->name() == "PhyValueSetExpr") {
             // A JSON-path membership probe parses JSON and resolves a pointer
             // per evaluated row, which is a heavy operation; bucket it with
             // the other JSON predicates instead of the string-compare tier so
@@ -1134,9 +1152,9 @@ ReorderConjunctExpr(std::shared_ptr<milvus::exec::PhyConjunctFilterExpr>& expr,
     // 1. Numeric column expressions (fastest to evaluate)
     // 2. Indexed column expressions (can use index for efficient filtering)
     // 3. String column expressions
-    // 4. Membership probe expressions, bloom_match and roaring_match
-    //    (index-less; ~string-compare cost, run after numeric + indexed so
-    //    their result already prunes the probe)
+    // 4. Membership probe expressions: bloom_match, roaring_match and value
+    //    sets (~string-compare cost, run after numeric + indexed so their
+    //    result already prunes the probe)
     // 5. Light conjunct expressions (conjunctions without heavy operations)
     // 6. Other expressions
     // 7. Array column expression

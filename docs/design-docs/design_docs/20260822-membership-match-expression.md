@@ -6,6 +6,9 @@
 - **Previous design docs**:
   - [20260707-bloom-filter-expression.md](./20260707-bloom-filter-expression.md) — `bloom_match` (approximate)
   - [20260714-roaring-exact-membership-expression.md](./20260714-roaring-exact-membership-expression.md) — `roaring_match` (exact)
+- **Later addition**: [20261222-membership-value-set.md](./20261222-membership-value-set.md) adds
+  `type=value_set` (blob magic `MVS1`), an exact kind for integers and strings.
+  This document describes the two kinds that existed before.
 
 ## TL;DR
 

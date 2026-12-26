@@ -20,13 +20,46 @@
 #include <array>
 #include <cmath>
 #include <cstddef>
-#include <string>
+#include <memory>
+#include <span>
 #include <string_view>
 #include <type_traits>
 #include <utility>
 #include <vector>
 
 namespace milvus::index::detail {
+
+template <typename Value>
+bool
+IsNaN(const Value& value) {
+    if constexpr (std::is_floating_point_v<Value>) {
+        return std::isnan(value);
+    }
+    return false;
+}
+
+// Returns the n > 0 values sorted, distinct and without NaN, which equals
+// nothing. IN lists usually arrive like that and are returned in place. Checking
+// takes one pass, while libstdc++'s std::sort needs n log n comparisons even for
+// sorted values. Any other list is sorted in `copy`.
+template <typename Value>
+std::span<const Value>
+OrderedQueries(size_t n, const Value* values, std::unique_ptr<Value[]>& copy) {
+    const auto* end = values + n;
+    const auto* out_of_order = std::adjacent_find(
+        values, end, [](const Value& left, const Value& right) {
+            return !(left < right);
+        });
+    // NaN is out of order next to any value, but a single one has no neighbor.
+    if (out_of_order == end && !IsNaN(values[0])) {
+        return {values, n};
+    }
+    // No std::vector, because one of bool is not contiguous.
+    copy = std::make_unique<Value[]>(n);
+    auto* copy_end = std::remove_copy_if(values, end, copy.get(), IsNaN<Value>);
+    std::sort(copy.get(), copy_end);
+    return {copy.get(), std::unique(copy.get(), copy_end)};
+}
 
 // Queries must be sorted and distinct, and indexed values must be ordered by
 // the same comparison. Accessors let numeric entries and string dictionaries
@@ -133,22 +166,8 @@ VisitSortedMatches(Iterator first,
                                 upper_bound_match);
         }
     } else {
-        std::vector<Value> queries;
-        queries.reserve(n);
-        for (size_t i = 0; i < n; ++i) {
-            if constexpr (std::is_floating_point_v<Value>) {
-                if (std::isnan(values[i])) {
-                    continue;
-                }
-            }
-            queries.push_back(values[i]);
-        }
-        if (queries.empty()) {
-            return;
-        }
-        std::sort(queries.begin(), queries.end());
-        queries.erase(std::unique(queries.begin(), queries.end()),
-                      queries.end());
+        std::unique_ptr<Value[]> copy;
+        const auto queries = OrderedQueries(n, values, copy);
         // Use upper-bound semantics so malformed ranges still reach validate.
         VisitOrderedMatches(size, queries, value_at, match, upper_bound_match);
     }
@@ -221,28 +240,8 @@ VisitSortedMatchRanges(Iterator first,
     }
 }
 
-template <typename Value>
-std::vector<Value>
-SortedQueryKeys(size_t n, const Value* values) {
-    std::vector<Value> queries;
-    queries.reserve(n);
-    for (size_t i = 0; i < n; ++i) {
-        if constexpr (std::is_floating_point_v<Value>) {
-            if (std::isnan(values[i])) {
-                continue;
-            }
-        }
-        queries.push_back(values[i]);
-    }
-    std::sort(queries.begin(), queries.end());
-    queries.erase(std::unique(queries.begin(), queries.end()), queries.end());
-    return queries;
-}
-
 // Ranges of entries in [first, last) equal to any of `values`, found with two
 // searches per distinct query instead of a visit per matched entry.
-// Floating-point NaN query elements never match any indexed value under
-// IEEE-754 and are skipped before sorting and deduplicating finite queries.
 template <typename Iterator, typename Value>
 bool
 CollectSortedMatchRanges(Iterator first,
@@ -254,34 +253,29 @@ CollectSortedMatchRanges(Iterator first,
     if (n == 0 || first == last) {
         return true;
     }
-    const auto queries = SortedQueryKeys(n, values);
+    std::unique_ptr<Value[]> copy;
+    const auto queries = OrderedQueries(n, values, copy);
     VisitSortedMatchRanges(first, last, queries, [&](size_t lo, size_t hi) {
         AppendSortedRange(ranges, lo, hi);
     });
     return true;
 }
 
-// Borrow only string views for the duration of the synchronous query. Sorting
-// and deduplication copy O(N) views, not the variable-length character buffers.
-template <typename String, typename ValueAt, typename Match>
+template <typename ValueAt, typename Match>
 void
 VisitSortedStringMatches(size_t size,
                          size_t n,
-                         const String* values,
+                         const std::string_view* values,
                          ValueAt value_at,
                          Match match) {
     if (n == 0 || size == 0) {
         return;
     }
-    std::vector<std::string_view> queries;
-    queries.reserve(n);
-    for (size_t i = 0; i < n; ++i) {
-        queries.emplace_back(values[i]);
-    }
-    std::sort(queries.begin(), queries.end());
-    queries.erase(std::unique(queries.begin(), queries.end()), queries.end());
+    std::unique_ptr<std::string_view[]> copy;
     VisitOrderedMatches(
-        size, queries, value_at, [&](size_t i, auto) { match(i); });
+        size, OrderedQueries(n, values, copy), value_at, [&](size_t i, auto) {
+            match(i);
+        });
 }
 
 }  // namespace milvus::index::detail

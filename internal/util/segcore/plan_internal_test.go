@@ -8,6 +8,7 @@ import (
 
 	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sync/errgroup"
 	"google.golang.org/protobuf/encoding/prototext"
 	"google.golang.org/protobuf/proto"
 
@@ -18,6 +19,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/segcorepb"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/testutils"
 )
@@ -141,4 +143,64 @@ func TestNewSearchRequestPlaceholderOwnership(t *testing.T) {
 		require.Equal(t, original, req.PlaceholderGroup())
 		require.EqualValues(t, 1, req.GetNumOfQuery())
 	})
+	t.Run("the scans of a search share each parsed score function", func(t *testing.T) {
+		req, err := NewSearchRequest(collection, &querypb.SearchRequest{Req: &internalpb.SearchRequest{SerializedExprPlan: serializedPlan, MetricType: "L2"}}, placeholderGroupBytes)
+		require.NoError(t, err)
+		first, second := &planpb.ScoreFunction{Weight: 2}, &planpb.ScoreFunction{Weight: 2}
+		scorers := make([]unsafe.Pointer, 32)
+		var group errgroup.Group
+		for i := range scorers {
+			group.Go(func() error {
+				function := first
+				if i%2 == 1 {
+					function = second
+				}
+				scorer, err := req.scorers.get(req.plan, function)
+				scorers[i] = unsafe.Pointer(scorer)
+				return err
+			})
+		}
+		require.NoError(t, group.Wait())
+		require.Len(t, req.scorers.scorers, 2)
+		require.NotEqual(t, scorers[0], scorers[1])
+		for i, scorer := range scorers {
+			require.Equal(t, scorers[i%2], scorer)
+		}
+		require.NoError(t, req.WithPlaceholderGroup(placeholderGroupBytes, func(scan *SearchRequest) error {
+			require.Same(t, req.scorers, scan.scorers)
+			return nil
+		}))
+
+		// A score function that cannot be parsed fails every segment alike, and as
+		// a mistake in the request. It is not parsed again, which would succeed here.
+		invalid := &planpb.ScoreFunction{
+			Type:   planpb.FunctionType_FunctionTypeRandom,
+			Params: []*commonpb.KeyValuePair{{Key: "seed", Value: "not a number"}},
+		}
+		_, err = req.scorers.get(req.plan, invalid)
+		require.ErrorContains(t, err, "parse boost random seed params failed")
+		require.Equal(t, merr.InputError, merr.GetErrorType(err))
+		invalid.Params[0].Value = "1"
+		_, again := req.scorers.get(req.plan, invalid)
+		require.Equal(t, err, again)
+		_, err = req.scorers.get(req.plan, &planpb.ScoreFunction{})
+		require.ErrorContains(t, err, "empty score function")
+
+		var deleted []unsafe.Pointer
+		var origin func(unsafe.Pointer)
+		patch := mockey.Mock(deleteScorer).Origin(&origin).To(func(scorer unsafe.Pointer) {
+			deleted = append(deleted, scorer)
+			origin(scorer)
+		}).Build()
+		defer patch.UnPatch()
+		req.Delete()
+		require.ElementsMatch(t, scorers[:2], deleted)
+		require.Empty(t, req.scorers.scorers)
+	})
+}
+
+// ParsedScorers returns how many score functions req has parsed, for the tests
+// outside the package.
+func (req *SearchRequest) ParsedScorers() int {
+	return len(req.scorers.scorers)
 }

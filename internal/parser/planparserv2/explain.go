@@ -75,6 +75,7 @@ const (
 	NodeMatch                   = "match"
 	NodeBloomFilter             = "bloom_filter"
 	NodeRoaringFilter           = "roaring_filter"
+	NodeValueSet                = "value_set"
 	NodeUnknown                 = "unknown"
 )
 
@@ -935,6 +936,12 @@ func (e *explainer) expr(expr *planpb.Expr) *PredicateNode {
 			Node:  NodeRoaringFilter,
 			Field: e.column(node.RoaringFilterExpr.GetColumnInfo()),
 			Blob:  &BlobSummary{Bytes: len(node.RoaringFilterExpr.GetBitmapBlob())},
+		}
+	case *planpb.Expr_ValueSetExpr:
+		return &PredicateNode{
+			Node:  NodeValueSet,
+			Field: e.column(node.ValueSetExpr.GetColumnInfo()),
+			Blob:  &BlobSummary{Bytes: len(node.ValueSetExpr.GetValueBlob())},
 		}
 	default:
 		e.unknown++

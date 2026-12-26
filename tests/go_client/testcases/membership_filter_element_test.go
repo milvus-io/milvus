@@ -85,6 +85,7 @@ func TestMembershipFilterRejectedInElementPredicates(t *testing.T) {
 	require.NoError(t, err)
 	roaringBlob, err := client.NewRoaringBitmapBlob([]int64{0, 1, 2})
 	require.NoError(t, err)
+	valueSet := valueSetBlob(t, []int64{0, 1, 2})
 
 	query := func(expr string, tmplKey string, tmplVal any) error {
 		opt := client.NewQueryOption(collName).
@@ -105,6 +106,15 @@ func TestMembershipFilterRejectedInElementPredicates(t *testing.T) {
 	t.Run("roaring membership inside element_filter rejected", func(t *testing.T) {
 		err := query(`element_filter(structA, membership_match(doc_int, {rb}, type=roaring) && $[int_val] > 0)`, "rb", roaringBlob)
 		common.CheckErr(t, err, false, "membership_match filters are not supported inside element_filter")
+	})
+
+	t.Run("value set inside element predicates rejected", func(t *testing.T) {
+		err := query(`element_filter(structA, membership_match(doc_int, {ids}, type=value_set) && $[int_val] > 0)`, "ids", valueSet)
+		common.CheckErr(t, err, false, "membership_match filters are not supported inside element_filter")
+		err = query(`MATCH_ANY(structA, membership_match(doc_int, {ids}, type=value_set) && $[int_val] > 0)`, "ids", valueSet)
+		common.CheckErr(t, err, false, "function calls are not supported inside MATCH predicate")
+		err = query(`membership_match(structA[int_val], {ids}, type=value_set)`, "ids", valueSet)
+		common.CheckErr(t, err, false, "cannot be matched against a set of int64 values")
 	})
 
 	t.Run("bloom_match inside MATCH_ANY rejected", func(t *testing.T) {

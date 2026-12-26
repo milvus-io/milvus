@@ -226,7 +226,11 @@ class TestFMIndexAndMembershipFilters(TestBase):
     @pytest.mark.tags(CaseLabel.L1)
     @pytest.mark.parametrize(
         "expression",
-        ["membership_match(creator_id, {bf}, type=bloom)", "membership_match(creator_id, {rb}, type=roaring)"],
+        [
+            "membership_match(creator_id, {bf}, type=bloom)",
+            "membership_match(creator_id, {rb}, type=roaring)",
+            "membership_match(creator_id, {ids}, type=value_set)",
+        ],
     )
     def test_restful_membership_blob_parameter_rejected(self, expression):
         """
@@ -235,7 +239,7 @@ class TestFMIndexAndMembershipFilters(TestBase):
         expected: the first fails with a bytes type error and the second names the missing placeholder
         """
         name = self._create_collection("membership_param", include_content=False)
-        param_key = "bf" if "bloom" in expression else "rb"
+        param_key = expression[expression.index("{") + 1 : expression.index("}")]
         rsp = self.vector_client.vector_query(
             {
                 "collectionName": name,

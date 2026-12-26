@@ -942,7 +942,8 @@ class BlockedSortedReader final
             }
             return SelectInterval(included);
         } else {
-            return MatchKeys(detail::SortedQueryKeys(n, keys), match);
+            std::unique_ptr<T[]> copy;
+            return MatchKeys(detail::OrderedQueries(n, keys, copy), match);
         }
     }
 
@@ -987,7 +988,7 @@ class BlockedSortedReader final
     }
 
     TargetBitmap
-    MatchKeys(const std::vector<T>& queries, bool match) const {
+    MatchKeys(std::span<const T> queries, bool match) const {
         if (queries.empty()) {
             return match ? TargetBitmap(Count(), false) : IsNotNull();
         }

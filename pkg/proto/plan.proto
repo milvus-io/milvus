@@ -332,6 +332,13 @@ message RoaringFilterExpr {
   bytes bitmap_blob = 2;
 }
 
+message ValueSetExpr {
+  ColumnInfo column_info = 1;
+  // MVS1-enveloped sorted set of int64 or string values (see design doc
+  // 20261222). Selects the same rows as a TermExpr with these values.
+  bytes value_blob = 2;
+}
+
 message Expr {
   oneof expr {
     TermExpr term_expr = 1;
@@ -356,6 +363,7 @@ message Expr {
     MatchExpr match_expr = 21;
     BloomFilterExpr bloom_filter_expr = 22;
     RoaringFilterExpr roaring_filter_expr = 23;
+    ValueSetExpr value_set_expr = 25;
   };
   bool is_template = 20;
 }

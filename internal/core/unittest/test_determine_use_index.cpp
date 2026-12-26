@@ -71,6 +71,38 @@ TEST(IndexPathSelectionTest, RequireNestedRejectsRowDomainIndex) {
                 nested_entry.key.identity);
 }
 
+TEST(IndexPathSelectionTest, FamilyRestrictsTheChoice) {
+    const FieldId field_id(101);
+    segcore::IndexCapabilityEntry inverted{
+        .key = {field_id, segcore::IndexIdentity::PreBuiltIndex(1)},
+        .family = milvus::index::families::kInverted,
+        .value_type = DataType::VARCHAR,
+        .caps = {.predicate = true},
+    };
+    auto sorted = inverted;
+    sorted.key.identity = segcore::IndexIdentity::PreBuiltIndex(2);
+    sorted.family = milvus::index::families::kSort;
+    const segcore::FieldIndexCapability both(field_id, {inverted, sorted});
+
+    exec::ExprIndexRequirement requirement{
+        .field_id = field_id,
+        .reader = exec::RequiredReader::Predicate,
+        .value_type = DataType::VARCHAR,
+    };
+    const auto any = exec::DetermineExecPath(requirement, both);
+    ASSERT_EQ(any.candidates.size(), 2);
+    EXPECT_TRUE(any.candidates.front().identity == inverted.key.identity);
+
+    requirement.family = milvus::index::families::kSort;
+    const auto restricted = exec::DetermineExecPath(requirement, both);
+    ASSERT_EQ(restricted.candidates.size(), 1);
+    EXPECT_TRUE(restricted.candidates.front().identity == sorted.key.identity);
+
+    const auto absent = exec::DetermineExecPath(
+        requirement, segcore::FieldIndexCapability(field_id, {inverted}));
+    EXPECT_EQ(absent.path, exec::ExprExecPath::RawData);
+}
+
 class DetermineExecPathTest : public ::testing::Test {
  protected:
     void

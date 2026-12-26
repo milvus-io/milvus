@@ -26,6 +26,7 @@ import (
 	"github.com/apache/arrow/go/v17/arrow/array"
 	"github.com/apache/arrow/go/v17/arrow/memory"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sync/errgroup"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
@@ -150,6 +151,37 @@ func TestAsyncComputeScorerScoresOnChunkedOffsets(t *testing.T) {
 	)
 	require.NoError(t, err)
 	requireBoostScores(t, scores, [][]float32{{3.5, 3.5, 3.5}})
+}
+
+// The segments of a search are scored at the same time, with the same request and
+// score function.
+func TestConcurrentComputeScorerScores(t *testing.T) {
+	collection, segment, searchReq := newBoostScoreTestContext(t)
+	defer collection.Release()
+	defer segment.Release()
+	defer searchReq.Delete()
+
+	scoreFunction := &planpb.ScoreFunction{Weight: 2.5, Type: planpb.FunctionType_FunctionTypeWeight}
+	results := make([]*arrow.Chunked, 32)
+	var group errgroup.Group
+	for i := range results {
+		group.Go(func() error {
+			offsets := newInt64Chunked(t, []int64{int64(i % 10)})
+			defer offsets.Release()
+			var err error
+			if i%2 == 0 {
+				results[i], err = segcore.AsyncComputeScorerScoresOnChunkedOffsets(context.Background(), segment, searchReq, scoreFunction, offsets)
+			} else {
+				results[i], err = segcore.ComputeScorerScoresOnChunkedOffsets(segment, searchReq, scoreFunction, offsets)
+			}
+			return err
+		})
+	}
+	require.NoError(t, group.Wait())
+	require.Equal(t, 1, searchReq.ParsedScorers())
+	for _, scores := range results {
+		requireBoostScores(t, scores, [][]float32{{2.5}})
+	}
 }
 
 func newBoostScoreTestContext(t *testing.T) (*segcore.CCollection, segcore.CSegment, *segcore.SearchRequest) {
@@ -312,8 +344,8 @@ func TestComputeScorerDefaultRandomSeed(t *testing.T) {
 			require.NoError(t, err)
 			defer explicit.Release()
 			for seed := int64(1); seed <= 3; seed++ {
-				// Exercise allocation reuse after a different explicit seed, so
-				// an omitted seed cannot accidentally inherit a previous scorer.
+				// An omitted seed does not depend on what the search has scored
+				// with before.
 				dirty, err := segcore.ComputeScorerScoresOnChunkedOffsets(segment, searchReq,
 					&planpb.ScoreFunction{
 						Weight: 2, Type: planpb.FunctionType_FunctionTypeRandom,

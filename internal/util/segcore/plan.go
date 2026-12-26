@@ -111,6 +111,8 @@ type SearchRequest struct {
 	entityTTLPhysicalTime typeutil.Timestamp
 	filterOnly            bool // If true, only execute filter and return valid count (for two-stage search Stage 1)
 	enableExprCache       bool // If true, enable expression filter cache for two-stage search
+	// Shared with the copies that WithPlaceholderGroup makes.
+	scorers *parsedScorers
 }
 
 func NewSearchRequest(collection *CCollection, req *querypb.SearchRequest, placeholderGrp []byte) (*SearchRequest, error) {
@@ -158,6 +160,7 @@ func NewSearchRequest(collection *CCollection, req *querypb.SearchRequest, place
 		entityTTLPhysicalTime: req.GetReq().GetEntityTtlPhysicalTime(),
 		filterOnly:            req.GetFilterOnly(),
 		enableExprCache:       req.GetEnableExprCache(),
+		scorers:               &parsedScorers{},
 	}, nil
 }
 
@@ -224,6 +227,9 @@ func (req *SearchRequest) FeatureBits() uint64 {
 }
 
 func (req *SearchRequest) Delete() {
+	if req.scorers != nil {
+		req.scorers.release()
+	}
 	if req.plan != nil {
 		req.plan.delete()
 	}

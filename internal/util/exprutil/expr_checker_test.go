@@ -8,6 +8,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/client/v3/membership/valueset"
 	"github.com/milvus-io/milvus/internal/parser/planparserv2"
 	"github.com/milvus-io/milvus/internal/util/testutil"
 	"github.com/milvus-io/milvus/pkg/v3/common"
@@ -457,6 +458,22 @@ func TestValidatePartitionKeyIsolation(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("membership_match does not count as the partition key filter", func(t *testing.T) {
+		set, err := valueset.BuildSigned([]int64{10})
+		require.NoError(t, err)
+		validate := func(expr string) error {
+			queryPlan, err := planparserv2.CreateRetrievePlan(schemaHelper, expr, map[string]*schemapb.TemplateValue{
+				"keys": {Val: &schemapb.TemplateValue_BytesVal{BytesVal: set}},
+			})
+			require.NoError(t, err)
+			planExpr, err := ParseExprFromPlan(queryPlan)
+			require.NoError(t, err)
+			return ValidatePartitionKeyIsolation(planExpr)
+		}
+		require.ErrorContains(t, validate("membership_match(key_field, {keys})"), "membership_match does not count")
+		require.NoError(t, validate("key_field == 10 && membership_match(key_field, {keys})"))
+	})
 
 	t.Run("root AlwaysFalse accepted and constant folding preserved", func(t *testing.T) {
 		for _, exprStr := range []string{

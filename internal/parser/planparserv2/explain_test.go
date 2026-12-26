@@ -891,27 +891,34 @@ func TestExplainPlan_OptionalChildren(t *testing.T) {
 	})
 }
 
-func TestExplainPlan_SummarizesRoaringBlob(t *testing.T) {
+func TestExplainPlan_SummarizesExactMembershipBlobs(t *testing.T) {
 	helper := newTestSchemaHelper(t)
-	tv, _ := roaringBytesTemplate(t, 1, 2, 3)
-	plan, err := CreateRetrievePlan(helper, "membership_match(Int64Field, {ids}, type=roaring)",
-		map[string]*schemapb.TemplateValue{"ids": tv})
-	require.NoError(t, err)
-	blob := plan.GetQuery().GetPredicates().GetRoaringFilterExpr().GetBitmapBlob()
-	require.NotEmpty(t, blob)
+	_, roaring := roaringBytesTemplate(t, 1, 2, 3)
+	for typeName, tc := range map[string]struct {
+		blob []byte
+		node string
+	}{
+		"roaring":   {roaring, "roaring_filter"},
+		"value_set": {int64Set(t, 1, 2, 3).Blob(), "value_set"},
+	} {
+		t.Run(typeName, func(t *testing.T) {
+			plan, err := CreateRetrievePlan(helper, "membership_match(Int64Field, {ids}, type="+typeName+")", idsTemplate(tc.blob))
+			require.NoError(t, err)
 
-	got, err := ExplainPlan(plan, helper, nil)
-	require.NoError(t, err)
-	require.NotNil(t, got.Predicates)
-	assert.Equal(t, NodeRoaringFilter, got.Predicates.Node)
-	assert.Equal(t, "Int64Field", got.Predicates.Field.Name)
-	require.NotNil(t, got.Predicates.Blob)
-	assert.Equal(t, len(blob), got.Predicates.Blob.Bytes)
-	assert.Equal(t, 0, got.UnknownNodeCount)
+			got, err := ExplainPlan(plan, helper, nil)
+			require.NoError(t, err)
+			require.NotNil(t, got.Predicates)
+			assert.Equal(t, tc.node, got.Predicates.Node)
+			assert.Equal(t, "Int64Field", got.Predicates.Field.Name)
+			require.NotNil(t, got.Predicates.Blob)
+			assert.Equal(t, len(tc.blob), got.Predicates.Blob.Bytes)
+			assert.Equal(t, 0, got.UnknownNodeCount)
 
-	js, err := got.JSON()
-	require.NoError(t, err)
-	assert.NotContains(t, string(js), base64.StdEncoding.EncodeToString(blob))
+			js, err := got.JSON()
+			require.NoError(t, err)
+			assert.NotContains(t, string(js), base64.StdEncoding.EncodeToString(tc.blob))
+		})
+	}
 }
 
 // ValueExpr and ColumnExpr occur only as children (for example the parameters

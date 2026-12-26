@@ -22,8 +22,9 @@
 // exec-path selection, batching, the raw-data and index-fallback skeletons,
 // cacheability — while each kind's data plane ("approximate vs exact") stays in
 // its probe policy: SplitBlockBloomFilterView for MBF1 blobs,
-// RoaringMembership for MRB1 bitmaps. The two aliases below keep the historical
-// class names, so the factory and logs are unchanged.
+// RoaringMembership for MRB1 bitmaps, ValueSet for MVS1 sets. The bloom and
+// roaring aliases below keep the historical class names, so the factory and
+// logs are unchanged.
 //
 // Semantics pinned here (do not fork per kind without a design-doc reason):
 //   * Upstream-excluded candidates (bitmap_input) are checked FIRST on the
@@ -34,6 +35,8 @@
 //     BitmapInputPrunesByCandidatePosition,
 //     ScalarBitmapInputLeavesExcludedNullCandidatesUntouched). A probed
 //     NULL row never matches, under either polarity: res = valid = false.
+//     The exception is a value set that looks its values up in an index: like
+//     a TermExpr it returns the result for every row, excluded or not.
 //   * The index-only fallback routes through the WithMask reverse-lookup
 //     helpers; an empty mask degenerates to the unmasked behavior, so one
 //     code path serves both.
@@ -46,23 +49,29 @@
 // "a BITMAP index without its offset cache is O(cardinality) per row"
 // exclusion now lives.
 
+#include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 #include "common/EasyAssert.h"
 #include "common/RoaringMembership.h"
 #include "common/Types.h"
+#include "common/ValueSet.h"
 #include "common/Vector.h"
 #include "exec/expression/BloomFilterExpr.h"
 #include "exec/expression/EvalCtx.h"
 #include "exec/expression/Expr.h"
 #include "expr/ITypeExpr.h"
+#include "index/Families.h"
 #include "segcore/SegmentInterface.h"
 
 namespace milvus {
@@ -132,8 +141,82 @@ struct RoaringMembershipProbe {
     }
 };
 
+// Probe policy for an exact set that still holds its values. Unlike the two
+// filters above it can hand them to a scalar index, so it is not limited to
+// probing row by row.
+struct ValueSetProbe {
+    static constexpr const char* kKindName = "value set";
+    static constexpr bool kSupportsVarChar = true;
+    static constexpr bool kSupportsJson = false;
+
+    const ValueSet* set;
+    // Without a hash table rows are looked up in the sorted values.
+    const ValueSet::Int64Table* ints{nullptr};
+    const ValueSet::StringTable* strings{nullptr};
+
+    explicit ValueSetProbe(const milvus::expr::ValueSetExpr& expr)
+        : set(expr.values_.get()) {
+        AssertInfo(set != nullptr, "value set expression requires values");
+    }
+
+    // Must run before each batch of row probes, with the number of rows to test in it
+    // and an estimate for the batches after it.
+    void
+    PrepareRowProbe(size_t rows, size_t later) {
+        if (ints != nullptr || strings != nullptr) {
+            return;
+        }
+        if (set->type() == ValueSet::Type::Int64) {
+            ints = set->Int64Hash(rows, later);
+        } else {
+            strings = set->StringHash(rows, later);
+        }
+    }
+
+    template <typename T>
+    bool
+    operator()(const T& v) const {
+        if constexpr (std::is_integral_v<T>) {
+            return Contains(ints, set->ints(), static_cast<int64_t>(v));
+        } else {
+            return Contains(strings, set->strings(), std::string_view(v));
+        }
+    }
+
+    template <typename Table, typename Value>
+    static bool
+    Contains(const Table* table,
+             const std::vector<Value>& values,
+             const Value& value) {
+        return table != nullptr
+                   ? table->contains(value)
+                   : std::binary_search(values.begin(), values.end(), value);
+    }
+
+    // The values representable in the column type T, ascending.
+    template <typename T>
+    decltype(auto)
+    Values() const {
+        if constexpr (std::is_same_v<T, std::string_view>) {
+            return (set->strings());
+        } else if constexpr (std::is_same_v<T, int64_t>) {
+            return (set->ints());
+        } else {
+            const auto& all = set->ints();
+            const auto first = std::lower_bound(
+                all.begin(), all.end(), int64_t{std::numeric_limits<T>::min()});
+            const auto last = std::upper_bound(
+                first, all.end(), int64_t{std::numeric_limits<T>::max()});
+            return std::vector<T>(first, last);
+        }
+    }
+};
+
 template <typename LogicalExpr, typename ProbePolicy>
 class PhyMembershipFilterExpr : public SegmentExpr {
+    static constexpr bool kHoldsValues =
+        std::is_same_v<ProbePolicy, ValueSetProbe>;
+
  public:
     PhyMembershipFilterExpr(
         std::vector<std::shared_ptr<Expr>> input,
@@ -194,21 +277,49 @@ class PhyMembershipFilterExpr : public SegmentExpr {
     void
     Eval(EvalCtx& context, VectorPtr& result) override;
 
-    // Prefer the raw-data probe. Only when raw field data is absent (a sealed
-    // index-only field) fall back to the scalar index's reverse-lookup so the
-    // probe still runs; otherwise a forced RawData scan over zero chunks would
-    // assert. No membership kind can push its structure into a scalar index,
-    // so the index is never used to accelerate the scan — only to recover
-    // values on the index-only fallback.
-    // Raw data is the designed path whenever it exists; an index on the field
-    // is not declined.
+    // Raw data is a designed path even if the field has an index, so passing an
+    // index over is not reported as declining it.
     bool
     ReportsIndexDecline() const override {
         return false;
     }
 
+    // Prefer the raw-data probe. Only when raw field data is absent (a sealed
+    // index-only field) fall back to the scalar index's reverse-lookup so the
+    // probe still runs; otherwise a forced RawData scan over zero chunks would
+    // assert. Bloom and roaring filters cannot be pushed into a scalar index,
+    // so for them the index only recovers values on the index-only fallback. A
+    // value set can be, and has its own rule.
     void
     DetermineExecPath() override {
+        if constexpr (kHoldsValues) {
+            const auto values = static_cast<int64_t>(probe_.set->size());
+            const bool in_memory = RawColumnInMemory();
+            // A sorted index is walked in step with the sorted values. That
+            // beats a scan until there are about a quarter as many values as
+            // rows (measured in design doc 20261222).
+            if ((values <= active_count_ / 4 || !in_memory) &&
+                SelectPredicateIndex(index::families::kSort)) {
+                return;
+            }
+            // The other indexes look values up one at a time and lose to a scan
+            // far earlier. So a column in memory is scanned.
+            if (in_memory) {
+                return;
+            }
+            // Like the sorted index, MARISA holds the values of the column, so
+            // the loader may have left the column out of memory. Do not read it
+            // in, however many values there are.
+            if (SelectPredicateIndex(index::families::kMarisa)) {
+                return;
+            }
+            // With any other index all but a small set takes longer to look up
+            // than the column to read in and scan.
+            if (values <= active_count_ / 32 || !has_data_rows_at_init_) {
+                SelectPredicateIndex({});
+            }
+            return;
+        }
         if (has_field_data_at_init_) {
             exec_path_ = ExprExecPath::RawData;
             return;
@@ -237,15 +348,18 @@ class PhyMembershipFilterExpr : public SegmentExpr {
         return true;
     }
 
-    // Membership filters are never index-native: on the index-only fallback
-    // they probe per row through the value-lookup reader. The base class
-    // treats any non-RawData path as "execute all at once", which would size
-    // the batch to the whole segment and materialize an active_count-wide
-    // OffsetVector (~400MiB for 100M rows) in a single pass. Force batched
-    // execution so the reverse-lookup path stays bounded to batch_size, like
-    // MatchExpr.
+    // On the index-only fallback the probe runs per row through the
+    // value-lookup reader. The base class treats any non-RawData path as
+    // "execute all at once", which would size the batch to the whole segment
+    // and materialize an active_count-wide OffsetVector (~400MiB for 100M rows)
+    // in a single pass. Force batched execution so the reverse-lookup path
+    // stays bounded to batch_size, like MatchExpr. A value set's index path is
+    // no reverse-lookup and yields the whole segment's result anyway.
     bool
     CanExecuteAllAtOnce() const override {
+        if constexpr (kHoldsValues) {
+            return UseIndexCursor();
+        }
         return false;
     }
 
@@ -276,12 +390,50 @@ class PhyMembershipFilterExpr : public SegmentExpr {
     VectorPtr
     ExecVisitorImpl(EvalCtx& context);
 
-    // Index-only path: recover each value from the selected index's typed
+    // Index path: recover each value from the selected index's typed
     // value-lookup reader and probe it exactly as the raw-data path would,
     // reusing the framework's mask-aware reverse-lookup helper.
     template <typename T>
     VectorPtr
     ExecVisitorImplForIndex(EvalCtx& context);
+
+    // Whether a scan can run without reading the raw column in. Other queries
+    // may have read parts of it, so ask about rows from all over the segment.
+    bool
+    RawColumnInMemory() const {
+        if (!has_data_rows_at_init_) {
+            return false;
+        }
+        const auto column = CaptureDataScanResources().first;
+        std::array<int64_t, 64> rows;
+        for (size_t i = 0; i < rows.size(); ++i) {
+            rows[i] = (active_count_ - 1) * i / (rows.size() - 1);
+        }
+        return column != nullptr &&
+               column->CellsLoaded(rows.data(), rows.size());
+    }
+
+    // Select an index of the given family, or of any if empty, to look the
+    // values up in.
+    bool
+    SelectPredicateIndex(std::string_view family) {
+        const auto type = expr_->column_.data_type_;
+        if (segment_->PreferRawColumnForValueLookup(
+                field_id_, type, snapshot_)) {
+            return false;
+        }
+        auto req = MakeIndexRequirement(RequiredReader::Predicate);
+        req.value_type = type;
+        req.accepts_candidates = false;
+        req.family = family;
+        return SelectAndCreateIndexReader(req);
+    }
+
+    // Look the values up in the selected index and return this batch of the
+    // segment-wide result.
+    template <typename T>
+    VectorPtr
+    ExecPredicateIndex(EvalCtx& context);
 
     // Probe a JSON field at the column's nested path, hashing each value by
     // its runtime type. Data-path only: no scalar index offers a per-row
@@ -299,14 +451,16 @@ class PhyMembershipFilterExpr : public SegmentExpr {
     ProbePolicy probe_;
 };
 
-// The two kinds of the membership family, under their historical class names:
-// the factory (Expr.cpp) and every log line keep working unchanged.
+// The bloom and roaring kinds keep their historical class names: the factory
+// (Expr.cpp) and every log line keep working unchanged.
 using PhyBloomFilterExpr =
     PhyMembershipFilterExpr<milvus::expr::BloomFilterExpr,
                             BloomMembershipProbe>;
 using PhyRoaringFilterExpr =
     PhyMembershipFilterExpr<milvus::expr::RoaringFilterExpr,
                             RoaringMembershipProbe>;
+using PhyValueSetExpr =
+    PhyMembershipFilterExpr<milvus::expr::ValueSetExpr, ValueSetProbe>;
 
 }  // namespace exec
 }  // namespace milvus
