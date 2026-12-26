@@ -11251,7 +11251,7 @@ so we set 1 second here as a threshold.`,
 	p.WALRateLimitAppendRateEnabled = ParamItem{
 		Key:          "streaming.walRateLimit.appendRate.enabled",
 		Version:      "2.6.10",
-		Doc:          "Whether to enable the append rate limiter, true by default. When enabled, the rate limiter will throttle writes based on append rate thresholds.",
+		Doc:          "Whether to enable the append rate limiter, false by default. When enabled, the rate limiter will throttle writes based on append rate thresholds.",
 		DefaultValue: "false",
 		Export:       false,
 	}
