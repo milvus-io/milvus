@@ -10,11 +10,12 @@ func emptySearchResults(req *internalpb.SearchRequest) *internalpb.SearchResults
 	nq := req.GetNq()
 	topK := req.GetTopk()
 	result := &internalpb.SearchResults{
-		Status:             merr.Success(),
-		MetricType:         req.GetMetricType(),
-		NumQueries:         nq,
-		TopK:               topK,
-		IsTopkReduce:       req.GetIsTopkReduce(),
+		Status:     merr.Success(),
+		MetricType: req.GetMetricType(),
+		NumQueries: nq,
+		TopK:       topK,
+		// Zero-segment / zero-worker plans never executed top-k reduction.
+		IsTopkReduce:       false,
 		IsRecallEvaluation: req.GetIsRecallEvaluation(),
 		ResultData: &schemapb.SearchResultData{
 			NumQueries: nq,

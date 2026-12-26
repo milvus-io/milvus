@@ -28,6 +28,7 @@ import (
 	commonpb "github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/agg"
+	"github.com/milvus-io/milvus/internal/util/querymeter"
 	"github.com/milvus-io/milvus/internal/util/queryutil"
 	"github.com/milvus-io/milvus/internal/util/reduce"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -191,11 +192,15 @@ type OrderedReduceStream struct {
 	computedFields    []*schemapb.FieldData // QueryScan: empty computed-column templates, without input rows.
 	computedKnown     bool                  // Whether input established the QueryScan computed-column layout.
 
-	metadata        *internalpb.RetrieveResults // Metadata accumulated from child Chunks.
-	metadataEmitted bool                        // Whether metadata has been attached to an output Chunk.
-	closed          bool                        // Whether child streams and retained buffers were released.
-	finished        bool                        // Whether subsequent Recv calls return EOF.
-	closeErr        error                       // Result of closing child streams.
+	collectReadUsage  bool                        // Whether each child's first Chunk must report QueryReadUsage.
+	childMetadataSeen []bool                      // Tracks first-Chunk metadata ingestion per child stream.
+	unseenChildren    int                         // Number of child streams that have not yet delivered Chunk 0.
+	readUsage         *internalpb.QueryReadUsage  // Summed QueryReadUsage across child first Chunks.
+	metadata          *internalpb.RetrieveResults // Metadata accumulated from child Chunks.
+	metadataEmitted   bool                        // Whether metadata has been attached to an output Chunk.
+	closed            bool                        // Whether child streams and retained buffers were released.
+	finished          bool                        // Whether subsequent Recv calls return EOF.
+	closeErr          error                       // Result of closing child streams.
 }
 
 // NewReduceStream creates the Query ReduceStream selected by request semantics.
@@ -232,11 +237,17 @@ func NewReduceStream(
 	}
 
 	stream := &OrderedReduceStream{
-		childStreams:  reduce.NewChildStreams[*internalpb.RetrieveResults](childStreams),
-		childBuffers:  make([]orderedChildBuffer, len(childStreams)),
-		chunkBytes:    chunkBytes,
-		reduceType:    reduce.ToReduceType(request.GetReduceType()),
-		orderByFields: request.GetOrderByFields(),
+		childStreams:      reduce.NewChildStreams[*internalpb.RetrieveResults](childStreams),
+		childBuffers:      make([]orderedChildBuffer, len(childStreams)),
+		chunkBytes:        chunkBytes,
+		reduceType:        reduce.ToReduceType(request.GetReduceType()),
+		orderByFields:     request.GetOrderByFields(),
+		collectReadUsage:  request.GetCollectQueryReadUsage(),
+		childMetadataSeen: make([]bool, len(childStreams)),
+		unseenChildren:    len(childStreams),
+	}
+	if stream.collectReadUsage {
+		stream.readUsage = &internalpb.QueryReadUsage{}
 	}
 	if len(stream.orderByFields) > 0 {
 		stream.seenPKs = make(map[any]struct{})
@@ -303,7 +314,7 @@ func (s *OrderedReduceStream) Recv() (*internalpb.RetrieveResults, error) {
 
 	if len(outputBuffer) == 0 {
 		s.finished = true
-		if s.metadata != nil && !s.metadataEmitted {
+		if (s.metadata != nil || s.collectReadUsage) && !s.metadataEmitted {
 			chunk := &internalpb.RetrieveResults{Status: merr.Success(), ComputedResults: s.computedFields}
 			s.attachMetadata(chunk)
 			if err := s.closeChildren(); err != nil {
@@ -411,6 +422,9 @@ func (s *OrderedReduceStream) getReadyBuffers() ([]*orderedChildBuffer, error) {
 			if !merr.Ok(chunk.GetStatus()) {
 				return merr.Wrapf(merr.Error(chunk.GetStatus()), "Query child stream %d returned a failed Chunk", childIndex)
 			}
+			if err := s.acceptReadUsage(childIndex, chunk.GetCostAggregation().GetQueryReadUsage()); err != nil {
+				return err
+			}
 			s.acceptMetadata(chunk)
 			if err := s.childBuffers[childIndex].accept(chunk); err != nil {
 				return merr.Wrapf(err, "Query child stream %d returned an invalid Chunk", childIndex)
@@ -443,6 +457,14 @@ func (s *OrderedReduceStream) getReadyBuffers() ([]*orderedChildBuffer, error) {
 		return nil, err
 	}
 
+	if s.collectReadUsage && s.unseenChildren > 0 {
+		for i := range s.childMetadataSeen {
+			if s.childStreams.IsDrained(i) && !s.childMetadataSeen[i] {
+				return nil, querymeter.WrapErrMissingReadUsage()
+			}
+		}
+	}
+
 	ready := make([]*orderedChildBuffer, 0, len(s.childBuffers))
 	for i := range s.childBuffers {
 		// EOF ends only this child's current result. Iterator reduction must
@@ -456,6 +478,18 @@ func (s *OrderedReduceStream) getReadyBuffers() ([]*orderedChildBuffer, error) {
 		}
 	}
 	return ready, nil
+}
+
+func (s *OrderedReduceStream) acceptReadUsage(childIndex int, usage *internalpb.QueryReadUsage) error {
+	if s.childMetadataSeen[childIndex] {
+		return nil
+	}
+	s.childMetadataSeen[childIndex] = true
+	s.unseenChildren--
+	if !s.collectReadUsage {
+		return nil
+	}
+	return querymeter.AddReadUsage(s.readUsage, usage)
 }
 
 func (s *OrderedReduceStream) acceptMetadata(chunk *internalpb.RetrieveResults) {
@@ -482,24 +516,33 @@ func (s *OrderedReduceStream) acceptMetadata(chunk *internalpb.RetrieveResults) 
 
 func (s *OrderedReduceStream) attachMetadata(chunk *internalpb.RetrieveResults) {
 	chunk.ElementLevel = s.elementLevel
-	if s.metadata == nil || s.metadataEmitted {
+	if s.metadataEmitted || (s.metadata == nil && !s.collectReadUsage) {
 		return
 	}
-	metadata := s.metadata
-	chunk.Base = metadata.GetBase()
-	chunk.ReqID = metadata.GetReqID()
-	chunk.SealedSegmentIDsRetrieved = append([]int64(nil), metadata.GetSealedSegmentIDsRetrieved()...)
-	chunk.ChannelIDsRetrieved = append([]string(nil), metadata.GetChannelIDsRetrieved()...)
-	chunk.GlobalSealedSegmentIDs = append([]int64(nil), metadata.GetGlobalSealedSegmentIDs()...)
-	chunk.CostAggregation = metadata.GetCostAggregation()
-	chunk.AllRetrieveCount = metadata.GetAllRetrieveCount()
-	chunk.HasMoreResult = metadata.GetHasMoreResult()
-	chunk.ScannedRemoteBytes = metadata.GetScannedRemoteBytes()
-	chunk.ScannedTotalBytes = metadata.GetScannedTotalBytes()
-	chunk.FeatureBits = metadata.GetFeatureBits()
-	chunk.MvccTimestamp = metadata.GetMvccTimestamp()
+	if s.metadata != nil {
+		metadata := s.metadata
+		chunk.Base = metadata.GetBase()
+		chunk.ReqID = metadata.GetReqID()
+		chunk.SealedSegmentIDsRetrieved = append([]int64(nil), metadata.GetSealedSegmentIDsRetrieved()...)
+		chunk.ChannelIDsRetrieved = append([]string(nil), metadata.GetChannelIDsRetrieved()...)
+		chunk.GlobalSealedSegmentIDs = append([]int64(nil), metadata.GetGlobalSealedSegmentIDs()...)
+		chunk.CostAggregation = metadata.GetCostAggregation()
+		chunk.AllRetrieveCount = metadata.GetAllRetrieveCount()
+		chunk.HasMoreResult = metadata.GetHasMoreResult()
+		chunk.ScannedRemoteBytes = metadata.GetScannedRemoteBytes()
+		chunk.ScannedTotalBytes = metadata.GetScannedTotalBytes()
+		chunk.FeatureBits = metadata.GetFeatureBits()
+		chunk.MvccTimestamp = metadata.GetMvccTimestamp()
+	}
+	if s.collectReadUsage {
+		if chunk.CostAggregation == nil {
+			chunk.CostAggregation = &internalpb.CostAggregation{}
+		}
+		chunk.CostAggregation.QueryReadUsage = s.readUsage
+	}
 	s.metadataEmitted = true
 	s.metadata = nil
+	s.readUsage = nil
 }
 
 func buildRetrieveChunk(units []queryReduceUnit) (*internalpb.RetrieveResults, error) {
@@ -534,12 +577,16 @@ type UnOrderedReduceStream struct {
 	outputBuffer *agg.GroupAggBuffer                               // Query Group By: accumulates partials by group; nil for global aggregation.
 	chunkBytes   int                                               // Reducible-payload byte threshold for output Chunks.
 
-	outputChunks []*internalpb.RetrieveResults // Partial aggregate Chunks prepared after all children drain.
-	outputIndex  int                           // Index of the next prepared Chunk.
-	metadata     *internalpb.RetrieveResults   // Metadata accumulated from child Chunks.
-	closed       bool                          // Whether child streams and retained buffers were released.
-	finished     bool                          // Whether subsequent Recv calls return EOF.
-	closeErr     error                         // Result of closing child streams.
+	outputChunks      []*internalpb.RetrieveResults // Partial aggregate Chunks prepared after all children drain.
+	outputIndex       int                           // Index of the next prepared Chunk.
+	collectReadUsage  bool                          // Whether each child's first Chunk must report QueryReadUsage.
+	childMetadataSeen []bool                        // Tracks first-Chunk metadata ingestion per child stream.
+	unseenChildren    int                           // Number of child streams that have not yet delivered Chunk 0.
+	readUsage         *internalpb.QueryReadUsage    // Summed QueryReadUsage across child first Chunks.
+	metadata          *internalpb.RetrieveResults   // Metadata accumulated from child Chunks.
+	closed            bool                          // Whether child streams and retained buffers were released.
+	finished          bool                          // Whether subsequent Recv calls return EOF.
+	closeErr          error                         // Result of closing child streams.
 }
 
 func newUnOrderedReduceStream(
@@ -563,14 +610,21 @@ func newUnOrderedReduceStream(
 		outputBuffer = reducer.NewBuffer()
 	}
 	ctx, cancel := context.WithCancel(ctx)
-	return &UnOrderedReduceStream{
+	stream := &UnOrderedReduceStream{
 		ctx: ctx, cancel: cancel,
-		childStreams: reduce.NewChildStreams[*internalpb.RetrieveResults](childStreams),
-		childBuffers: make([]*internalpb.RetrieveResults, len(childStreams)),
-		reducer:      reducer,
-		outputBuffer: outputBuffer,
-		chunkBytes:   chunkBytes,
-	}, nil
+		childStreams:      reduce.NewChildStreams[*internalpb.RetrieveResults](childStreams),
+		childBuffers:      make([]*internalpb.RetrieveResults, len(childStreams)),
+		reducer:           reducer,
+		outputBuffer:      outputBuffer,
+		chunkBytes:        chunkBytes,
+		collectReadUsage:  request.GetCollectQueryReadUsage(),
+		childMetadataSeen: make([]bool, len(childStreams)),
+		unseenChildren:    len(childStreams),
+	}
+	if stream.collectReadUsage {
+		stream.readUsage = &internalpb.QueryReadUsage{}
+	}
+	return stream, nil
 }
 
 func (s *UnOrderedReduceStream) Recv() (*internalpb.RetrieveResults, error) {
@@ -668,6 +722,9 @@ func (s *UnOrderedReduceStream) getReadyBuffers() ([]*internalpb.RetrieveResults
 			if !merr.Ok(chunk.GetStatus()) {
 				return merr.Wrapf(merr.Error(chunk.GetStatus()), "Query child stream %d returned a failed Chunk", childIndex)
 			}
+			if err := s.acceptReadUsage(childIndex, chunk.GetCostAggregation().GetQueryReadUsage()); err != nil {
+				return err
+			}
 			s.acceptMetadata(chunk)
 			s.childBuffers[childIndex] = chunk
 			return nil
@@ -677,6 +734,14 @@ func (s *UnOrderedReduceStream) getReadyBuffers() ([]*internalpb.RetrieveResults
 		return nil, err
 	}
 
+	if s.collectReadUsage && s.unseenChildren > 0 {
+		for i := range s.childMetadataSeen {
+			if s.childStreams.IsDrained(i) && !s.childMetadataSeen[i] {
+				return nil, querymeter.WrapErrMissingReadUsage()
+			}
+		}
+	}
+
 	ready := make([]*internalpb.RetrieveResults, 0, len(s.childBuffers))
 	for _, childBuffer := range s.childBuffers {
 		if childBuffer != nil {
@@ -684,6 +749,18 @@ func (s *UnOrderedReduceStream) getReadyBuffers() ([]*internalpb.RetrieveResults
 		}
 	}
 	return ready, nil
+}
+
+func (s *UnOrderedReduceStream) acceptReadUsage(childIndex int, usage *internalpb.QueryReadUsage) error {
+	if s.childMetadataSeen[childIndex] {
+		return nil
+	}
+	s.childMetadataSeen[childIndex] = true
+	s.unseenChildren--
+	if !s.collectReadUsage {
+		return nil
+	}
+	return querymeter.AddReadUsage(s.readUsage, usage)
 }
 
 func (s *UnOrderedReduceStream) acceptMetadata(chunk *internalpb.RetrieveResults) {
@@ -706,23 +783,29 @@ func (s *UnOrderedReduceStream) acceptMetadata(chunk *internalpb.RetrieveResults
 }
 
 func (s *UnOrderedReduceStream) attachMetadata(chunk *internalpb.RetrieveResults) {
-	if s.metadata == nil {
-		return
+	if s.metadata != nil {
+		metadata := s.metadata
+		chunk.Base = metadata.GetBase()
+		chunk.ReqID = metadata.GetReqID()
+		chunk.SealedSegmentIDsRetrieved = append([]int64(nil), metadata.GetSealedSegmentIDsRetrieved()...)
+		chunk.ChannelIDsRetrieved = append([]string(nil), metadata.GetChannelIDsRetrieved()...)
+		chunk.GlobalSealedSegmentIDs = append([]int64(nil), metadata.GetGlobalSealedSegmentIDs()...)
+		chunk.CostAggregation = metadata.GetCostAggregation()
+		chunk.AllRetrieveCount = metadata.GetAllRetrieveCount()
+		chunk.HasMoreResult = metadata.GetHasMoreResult()
+		chunk.ScannedRemoteBytes = metadata.GetScannedRemoteBytes()
+		chunk.ScannedTotalBytes = metadata.GetScannedTotalBytes()
+		chunk.FeatureBits = metadata.GetFeatureBits()
+		chunk.MvccTimestamp = metadata.GetMvccTimestamp()
+		s.metadata = nil
 	}
-	metadata := s.metadata
-	chunk.Base = metadata.GetBase()
-	chunk.ReqID = metadata.GetReqID()
-	chunk.SealedSegmentIDsRetrieved = append([]int64(nil), metadata.GetSealedSegmentIDsRetrieved()...)
-	chunk.ChannelIDsRetrieved = append([]string(nil), metadata.GetChannelIDsRetrieved()...)
-	chunk.GlobalSealedSegmentIDs = append([]int64(nil), metadata.GetGlobalSealedSegmentIDs()...)
-	chunk.CostAggregation = metadata.GetCostAggregation()
-	chunk.AllRetrieveCount = metadata.GetAllRetrieveCount()
-	chunk.HasMoreResult = metadata.GetHasMoreResult()
-	chunk.ScannedRemoteBytes = metadata.GetScannedRemoteBytes()
-	chunk.ScannedTotalBytes = metadata.GetScannedTotalBytes()
-	chunk.FeatureBits = metadata.GetFeatureBits()
-	chunk.MvccTimestamp = metadata.GetMvccTimestamp()
-	s.metadata = nil
+	if s.collectReadUsage {
+		if chunk.CostAggregation == nil {
+			chunk.CostAggregation = &internalpb.CostAggregation{}
+		}
+		chunk.CostAggregation.QueryReadUsage = s.readUsage
+		s.readUsage = nil
+	}
 }
 
 func (s *UnOrderedReduceStream) fail(err error) error {
@@ -757,6 +840,7 @@ func (s *UnOrderedReduceStream) closeChildren() error {
 	s.reducer = nil
 	s.outputBuffer = nil
 	s.metadata = nil
+	s.readUsage = nil
 	return s.closeErr
 }
 
@@ -828,7 +912,9 @@ func SplitRetrieveResult(result *internalpb.RetrieveResults, chunkBytes int) ([]
 	first.SealedSegmentIDsRetrieved = append([]int64(nil), result.GetSealedSegmentIDsRetrieved()...)
 	first.ChannelIDsRetrieved = append([]string(nil), result.GetChannelIDsRetrieved()...)
 	first.GlobalSealedSegmentIDs = append([]int64(nil), result.GetGlobalSealedSegmentIDs()...)
-	first.CostAggregation = result.GetCostAggregation()
+	if result.GetCostAggregation() != nil {
+		first.CostAggregation = proto.Clone(result.GetCostAggregation()).(*internalpb.CostAggregation)
+	}
 	first.AllRetrieveCount = result.GetAllRetrieveCount()
 	first.HasMoreResult = result.GetHasMoreResult()
 	first.ScannedRemoteBytes = result.GetScannedRemoteBytes()
@@ -843,11 +929,20 @@ func mergeQueryCost(current, incoming *internalpb.CostAggregation) *internalpb.C
 		return current
 	}
 	if current == nil {
-		return proto.Clone(incoming).(*internalpb.CostAggregation)
+		return &internalpb.CostAggregation{
+			ResponseTime:         incoming.GetResponseTime(),
+			ServiceTime:          incoming.GetServiceTime(),
+			TotalNQ:              incoming.GetTotalNQ(),
+			TotalRelatedDataSize: incoming.GetTotalRelatedDataSize(),
+		}
 	}
 	totalRelatedDataSize := current.GetTotalRelatedDataSize() + incoming.GetTotalRelatedDataSize()
 	if current.GetResponseTime() < incoming.GetResponseTime() {
-		current = proto.Clone(incoming).(*internalpb.CostAggregation)
+		current = &internalpb.CostAggregation{
+			ResponseTime: incoming.GetResponseTime(),
+			ServiceTime:  incoming.GetServiceTime(),
+			TotalNQ:      incoming.GetTotalNQ(),
+		}
 	}
 	current.TotalRelatedDataSize = totalRelatedDataSize
 	return current
@@ -882,6 +977,7 @@ func (s *OrderedReduceStream) closeChildren() error {
 	s.outputChunks = nil
 	s.seenPKs = nil
 	s.metadata = nil
+	s.readUsage = nil
 	return s.closeErr
 }
 

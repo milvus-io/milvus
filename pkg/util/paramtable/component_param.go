@@ -3159,7 +3159,7 @@ func (p *proxyConfig) init(base *BaseTable) {
 		Key:          "proxy.enableByteUsageMetrics",
 		Version:      "3.1.0",
 		DefaultValue: "false",
-		Doc:          "Publish logical read and write byte counters without a request usage reporter. Metered reads use batch reduction and require column size statistics.",
+		Doc:          "Publish logical read and write byte counters without a request usage reporter. Metered reads require column size statistics.",
 		Export:       true,
 	}
 	p.EnableByteUsageMetrics.Init(base.mgr)

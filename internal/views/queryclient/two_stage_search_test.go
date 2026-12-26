@@ -942,7 +942,7 @@ func TestHybridSearchTuningAcrossDispatchPaths(t *testing.T) {
 			plan.WorkNodes[0].SubSelections = []*viewpb.SegmentSelection{{}, selected}
 			req := hybridStreamRequest()
 			req.IsTopkReduce = true
-			req.CollectSearchReadUsage = path != "streams"
+			req.CollectSearchReadUsage = true
 			for _, sub := range req.SubReqs {
 				sub.MetricType = "IP"
 				sub.Offset = 0
@@ -1003,7 +1003,13 @@ func TestHybridSearchTuningAcrossDispatchPaths(t *testing.T) {
 					require.Equal(t, field == 102, r.GetExecutionOptions().GetEnableExprCache())
 					require.Equal(t, field == 101, r.LegacyReq.IsRecallEvaluation)
 					require.False(t, r.LegacyReq.IsTopkReduce)
-					return &fakeSearchStream{recv: []fakeSearchStreamRecv{{chunk: ranked(field, r.LegacyReq.Topk)}}}, nil
+					chunk := ranked(field, r.LegacyReq.Topk)
+					if field == 101 {
+						chunk.SearchReadUsage = &internalpb.QueryReadUsage{DataBytes: 4}
+					} else {
+						chunk.SearchReadUsage = &internalpb.QueryReadUsage{DataBytes: 5}
+					}
+					return &fakeSearchStream{recv: []fakeSearchStreamRecv{{chunk: chunk}}}, nil
 				},
 			}
 			client := newShardViewQueryClient(1, &fakeQueryPlanClient{plan: plan, clientOptimizeInfo: response.Primary.ClientOptimizeInfo}, service)
@@ -1015,6 +1021,7 @@ func TestHybridSearchTuningAcrossDispatchPaths(t *testing.T) {
 				require.NoError(t, err)
 				require.Len(t, streams, 2)
 				require.True(t, proto.Equal(req, plan.GetLegacySearchRequest()), "stream preparation must not rewrite the shared parent")
+				var streamUsageBytes uint64
 				for i, stream := range streams {
 					defer stream.Close()
 					chunk, err := stream.Recv()
@@ -1024,8 +1031,11 @@ func TestHybridSearchTuningAcrossDispatchPaths(t *testing.T) {
 					require.False(t, chunk.GetIsTopkReduce())
 					require.Equal(t, i == 1, chunk.FeatureBits&1 != 0)
 					require.EqualValues(t, 3+7*i, chunk.ScannedRemoteBytes)
+					require.NotNil(t, chunk.GetSearchReadUsage())
+					streamUsageBytes += chunk.GetSearchReadUsage().GetDataBytes()
 					require.Equal(t, []int64{101 + int64(i), 111 + int64(i)}, chunk.ResultData.Ids.GetIntId().Data)
 				}
+				require.EqualValues(t, 14, streamUsageBytes)
 			} else {
 				if path == "adaptive" {
 					client.selectionConfig = adaptiveTestConfig

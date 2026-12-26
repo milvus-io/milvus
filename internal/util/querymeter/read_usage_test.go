@@ -20,9 +20,11 @@ import (
 	"math"
 	"testing"
 
+	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
 func TestBillableBytes(t *testing.T) {
@@ -55,4 +57,28 @@ func TestReadUsageAccumulatorRejectsIncompleteContribution(t *testing.T) {
 	size, present := usage.Bytes()
 	require.True(t, present)
 	require.EqualValues(t, 14, size)
+}
+
+func TestErrMissingReadUsageSentinel(t *testing.T) {
+	missingErr := WrapErrMissingReadUsage()
+	require.True(t, merr.IsMilvusError(missingErr))
+	require.Equal(t, merr.Code(merr.ErrServiceInternal), merr.Code(missingErr))
+	require.True(t, errors.Is(missingErr, merr.ErrServiceInternal))
+	require.True(t, errors.Is(missingErr, ErrMissingReadUsage))
+	require.True(t, IsMissingReadUsage(missingErr))
+	require.Contains(t, missingErr.Error(), "query execution did not report read usage")
+	wrapped := merr.Wrapf(missingErr, "child stream 0 Recv failed")
+	require.True(t, IsMissingReadUsage(wrapped))
+	require.True(t, errors.Is(wrapped, merr.ErrServiceInternal))
+	require.False(t, IsMissingReadUsage(merr.ErrServiceInternal))
+	require.False(t, IsMissingReadUsage(merr.WrapErrServiceInternalMsg("unrelated internal failure")))
+	require.False(t, errors.Is(merr.ErrServiceInternal, ErrMissingReadUsage))
+	require.False(t, IsMissingReadUsage(nil))
+
+	err := AddReadUsage(&internalpb.QueryReadUsage{}, nil)
+	require.True(t, IsMissingReadUsage(err))
+	require.True(t, errors.Is(err, merr.ErrServiceInternal))
+	_, err = BillableBytes(nil, 0)
+	require.True(t, IsMissingReadUsage(err))
+	require.True(t, errors.Is(err, merr.ErrServiceInternal))
 }
