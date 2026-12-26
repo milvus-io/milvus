@@ -102,6 +102,11 @@ InitRemoteChunkManagerSingleton(CStorageConfig c_storage_config) {
     }
 }
 
+void
+SetMmapWriteback(bool enabled) {
+    milvus::storage::MmapManager::GetInstance().SetWritebackEnabled(enabled);
+}
+
 CStatus
 InitMmapManager(CMmapConfig c_mmap_config) {
     try {
@@ -121,6 +126,7 @@ InitMmapManager(CMmapConfig c_mmap_config) {
         mmap_config.vector_field_enable_mmap =
             c_mmap_config.vector_field_enable_mmap;
         mmap_config.mmap_populate = c_mmap_config.mmap_populate;
+        mmap_config.mmap_writeback = c_mmap_config.mmap_writeback;
         milvus::storage::MmapManager::GetInstance().Init(mmap_config);
         return milvus::SuccessCStatus();
     } catch (std::exception& e) {

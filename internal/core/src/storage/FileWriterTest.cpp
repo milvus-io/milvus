@@ -9,20 +9,67 @@
 // is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express
 // or implied. See the License for the specific language governing permissions and limitations under the License
 
+#ifdef __linux__
+#include <sys/resource.h>
+#endif
 #include <gtest/gtest.h>
 #include <gmock/gmock.h>
 #include <filesystem>
 #include <fstream>
+#include <cerrno>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <future>
+#include <iterator>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <sys/mman.h>
 #include <thread>
+#include <unistd.h>
+#include <vector>
 
+#include "common/ChunkTarget.h"
+#include "common/EasyAssert.h"
 #include "storage/FileWriter.h"
+#include "storage/MmapManager.h"
+#include "folly/ScopeGuard.h"
 #include "test_utils/Constants.h"
 
 using namespace milvus;
 using namespace milvus::storage;
+
+namespace milvus::storage {
+
+class FileWriterTestAccessor {
+ public:
+    static void
+    SetSyncFileDataHook(MmapChunkTarget& target, std::function<void()> hook) {
+        SetSyncFileDataHook(*target.file_writer_, std::move(hook));
+    }
+
+    static void
+    SetSyncFileDataHook(FileWriter& writer, std::function<void()> hook) {
+        writer.sync_file_data_hook_for_test_ = [hook = std::move(hook)] {
+            hook();
+            return 0;
+        };
+    }
+
+    static void
+    SetSyncResultHook(FileWriter& writer, std::function<int()> hook) {
+        writer.sync_file_data_hook_for_test_ = std::move(hook);
+    }
+
+    static void
+    InvalidateFd(FileWriter& writer) {
+        close(writer.fd_);
+        writer.fd_ = -1;
+    }
+};
+
+}  // namespace milvus::storage
 
 class FileWriterTest : public testing::Test {
  protected:
@@ -49,7 +96,59 @@ class FileWriterTest : public testing::Test {
     const size_t kBufferSize = 4096;  // 4KB buffer size
 };
 
+namespace {
+
+std::string
+ReadFile(const std::string& filename) {
+    std::ifstream file(filename, std::ios::binary);
+    return {std::istreambuf_iterator<char>(file),
+            std::istreambuf_iterator<char>()};
+}
+
+}  // namespace
+
 // Test basic file writing functionality with buffered IO
+#ifdef __linux__
+TEST_F(FileWriterTest, SharedWorkersDoNotInheritSubmitterNice) {
+    using namespace std::chrono_literals;
+    const int expected = getpriority(PRIO_PROCESS, 0);
+    if (expected >= 19 || std::thread::hardware_concurrency() < 2) {
+        GTEST_SKIP();
+    }
+    FileWriteWorkerPool pool;
+    pool.SetWorker(1);
+    auto submit_low = [&] {
+        auto result = std::make_shared<std::promise<int>>();
+        auto future = result->get_future();
+        std::thread submitter([&] {
+            ASSERT_EQ(setpriority(PRIO_PROCESS, 0, 19), 0);
+            ASSERT_TRUE(pool.AddTask(
+                [result] { result->set_value(getpriority(PRIO_PROCESS, 0)); }));
+        });
+        submitter.join();
+        ASSERT_EQ(future.wait_for(5s), std::future_status::ready);
+        EXPECT_EQ(future.get(), expected);
+    };
+    submit_low();
+
+    // Grow while idle, then occupy one worker so the next submission
+    // must run on the other one.
+    pool.SetWorker(2);
+    auto started = std::make_shared<std::promise<void>>();
+    std::promise<void> release;
+    auto gate = release.get_future().share();
+    ASSERT_TRUE(pool.AddTask([started, gate] {
+        started->set_value();
+        gate.wait();
+    }));
+    EXPECT_EQ(started->get_future().wait_for(5s), std::future_status::ready);
+    submit_low();
+    release.set_value();
+    pool.SetWorker(1);
+    pool.SetWorker(0);
+}
+#endif
+
 TEST_F(FileWriterTest, BasicWriteWithBufferedIO) {
     FileWriter::SetMode(FileWriter::WriteMode::BUFFERED);
 
@@ -140,6 +239,282 @@ TEST_F(FileWriterTest, WriteAfterFailedPooledWriteIsRejected) {
     }
 
     FileWriteWorkerPool::GetInstance().Configure(0);
+}
+
+TEST_F(FileWriterTest, WritebackSkipsEmptyAndAlreadyFinishedFiles) {
+    FileWriter::SetMode(FileWriter::WriteMode::BUFFERED);
+    for (bool enabled : {false, true}) {
+        for (bool empty : {false, true}) {
+            FileWriter writer((test_dir_ / "finish_twice").string());
+            int sync_count = 0;
+            FileWriterTestAccessor::SetSyncFileDataHook(writer,
+                                                        [&] { ++sync_count; });
+            if (enabled) {
+                writer.SetFdatasyncOnFinish();
+            }
+            if (!empty) {
+                writer.Write("a", 1);
+            }
+            EXPECT_EQ(writer.Finish(), empty ? 0 : 1);
+            EXPECT_EQ(writer.Finish(), empty ? 0 : 1);
+            EXPECT_EQ(sync_count, enabled && !empty ? 1 : 0);
+        }
+    }
+}
+
+TEST_F(FileWriterTest, FinishRetriesOnlyInterruptedSyncs) {
+    FileWriter::SetMode(FileWriter::WriteMode::BUFFERED);
+    for (int final_error : {0, EIO}) {
+        FileWriter writer((test_dir_ / "sync_retry").string());
+        writer.SetFdatasyncOnFinish();
+        writer.Write("x", 1);
+        int attempts = 0;
+        FileWriterTestAccessor::SetSyncResultHook(writer, [&] {
+            errno = ++attempts <= 2 ? EINTR : final_error;
+            return errno == 0 ? 0 : -1;
+        });
+        if (final_error == 0) {
+            EXPECT_EQ(writer.Finish(), 1);
+        } else {
+            EXPECT_THROW(writer.Finish(), std::exception);
+        }
+        EXPECT_EQ(attempts, 3);
+    }
+}
+
+TEST_F(FileWriterTest, DisablingPoolDrainsQueuedWrites) {
+    FileWriteWorkerPool pool;
+    pool.SetWorker(1);
+    std::promise<void> started;
+    std::promise<void> release;
+    auto gate = release.get_future().share();
+    std::atomic<bool> completed{false};
+    ASSERT_TRUE(pool.AddTask([&] {
+        started.set_value();
+        gate.wait();
+    }));
+    started.get_future().wait();
+    EXPECT_TRUE(pool.AddTask([&] { completed = true; }));
+    auto disable = std::async(std::launch::async, [&] { pool.SetWorker(0); });
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (pool.HasPool() && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::yield();
+    }
+    EXPECT_FALSE(pool.HasPool());
+    release.set_value();
+    disable.get();
+    EXPECT_TRUE(completed.load());
+}
+
+TEST_F(FileWriterTest, FinishWithFdatasyncWriteback) {
+    FileWriter::SetMode(FileWriter::WriteMode::BUFFERED);
+
+    std::string filename = (test_dir_ / "fdatasync_writeback.txt").string();
+    FileWriter writer(filename);
+    writer.SetFdatasyncOnFinish();
+
+    std::string test_data(kBufferSize + 17, 'x');
+    writer.Write(test_data.data(), test_data.size());
+    writer.Finish();
+
+    EXPECT_EQ(ReadFile(filename), test_data);
+}
+
+TEST_F(FileWriterTest, FinishSkipsFdatasyncWritebackWithDirectIO) {
+    FileWriter::SetMode(FileWriter::WriteMode::DIRECT);
+    FileWriter::SetBufferSize(kBufferSize);
+
+    std::string filename =
+        (test_dir_ / "direct_io_skips_fdatasync.txt").string();
+    FileWriter writer(filename);
+    writer.SetFdatasyncOnFinish();
+    FileWriterTestAccessor::SetSyncFileDataHook(
+        writer, [] { ADD_FAILURE() << "direct I/O should not sync"; });
+
+    std::string test_data(kBufferSize + 17, 'x');
+    writer.Write(test_data.data(), test_data.size());
+    writer.Finish();
+
+    EXPECT_EQ(ReadFile(filename), test_data);
+}
+
+TEST_F(FileWriterTest, HighPriorityBufferedOverrideStillSyncs) {
+    FileWriter::SetMode(FileWriter::WriteMode::DIRECT);
+    FileWriter writer((test_dir_ / "high_priority").string(),
+                      io::Priority::HIGH);
+    int sync_count = 0;
+    FileWriterTestAccessor::SetSyncFileDataHook(writer, [&] { ++sync_count; });
+    writer.SetFdatasyncOnFinish();
+    writer.Write("a", 1);
+    EXPECT_EQ(writer.Finish(), 1);
+    EXPECT_EQ(sync_count, 1);
+    FileWriter::SetMode(FileWriter::WriteMode::BUFFERED);
+}
+
+TEST_F(FileWriterTest, FinishUsesCurrentWriterPool) {
+    FileWriter::SetMode(FileWriter::WriteMode::BUFFERED);
+    FileWriteWorkerPool::Configure(0);
+    auto reset = folly::makeGuard([] { FileWriteWorkerPool::Configure(0); });
+    for (bool enable : {true, false}) {
+        FileWriter writer((test_dir_ / "pool_refresh").string());
+        writer.SetFdatasyncOnFinish();
+        writer.Write("x", 1);
+        std::thread::id sync_thread;
+        FileWriterTestAccessor::SetSyncFileDataHook(
+            writer, [&] { sync_thread = std::this_thread::get_id(); });
+        FileWriteWorkerPool::Configure(enable ? 1 : 0);
+        EXPECT_EQ(writer.Finish(), 1);
+        EXPECT_NE(sync_thread, std::thread::id{});
+        EXPECT_EQ(sync_thread != std::this_thread::get_id(), enable);
+    }
+}
+
+TEST_F(FileWriterTest, FinishKeepsFdatasyncInWriterPool) {
+    FileWriter::SetMode(FileWriter::WriteMode::BUFFERED);
+    FileWriteWorkerPool::GetInstance().Configure(1);
+
+    for (bool has_tail_flush : {false, true}) {
+        SCOPED_TRACE(has_tail_flush ? "with tail flush" : "without tail flush");
+
+        auto first_filename =
+            (test_dir_ /
+             (has_tail_flush ? "sync_with_tail" : "sync_without_tail"))
+                .string();
+        FileWriter first_writer(first_filename);
+        first_writer.SetFdatasyncOnFinish();
+        std::string first_data(
+            has_tail_flush ? kBufferSize + 1 : kBufferSize * 2, 'x');
+        first_writer.Write(first_data.data(), first_data.size());
+
+        std::promise<void> sync_started;
+        auto sync_started_future = sync_started.get_future();
+        std::promise<void> release_sync;
+        auto release_sync_future = release_sync.get_future().share();
+        FileWriterTestAccessor::SetSyncFileDataHook(
+            first_writer, [&sync_started, release_sync_future]() {
+                sync_started.set_value();
+                release_sync_future.wait();
+            });
+
+        auto first_finish = std::async(std::launch::async, [&first_writer]() {
+            return first_writer.Finish();
+        });
+        if (sync_started_future.wait_for(std::chrono::seconds(10)) !=
+            std::future_status::ready) {
+            release_sync.set_value();
+            FAIL() << "sync task did not start";
+        }
+
+        auto second_filename =
+            (test_dir_ /
+             (has_tail_flush ? "second_with_tail" : "second_without_tail"))
+                .string();
+        FileWriter second_writer(second_filename);
+        std::string second_data(kBufferSize, 'y');
+        second_writer.Write(second_data.data(), second_data.size());
+        auto second_finish = std::async(std::launch::async, [&second_writer]() {
+            return second_writer.Finish();
+        });
+
+        EXPECT_EQ(second_finish.wait_for(std::chrono::seconds(1)),
+                  std::future_status::timeout);
+
+        release_sync.set_value();
+        EXPECT_EQ(first_finish.get(), first_data.size());
+        EXPECT_EQ(second_finish.get(), second_data.size());
+    }
+
+    FileWriteWorkerPool::GetInstance().Configure(0);
+}
+
+TEST_F(FileWriterTest, FinishPropagatesPooledSyncFailure) {
+    FileWriter::SetMode(FileWriter::WriteMode::BUFFERED);
+    FileWriteWorkerPool::GetInstance().Configure(1);
+
+    std::string filename = (test_dir_ / "pooled_sync_failure.txt").string();
+    FileWriter writer(filename);
+    writer.SetFdatasyncOnFinish();
+    std::string test_data(kBufferSize * 2, 'x');
+    writer.Write(test_data.data(), test_data.size());
+    FileWriterTestAccessor::SetSyncFileDataHook(
+        writer, []() { throw std::runtime_error("injected sync failure"); });
+
+    EXPECT_THROW(writer.Finish(), std::runtime_error);
+    EXPECT_THROW(writer.Finish(), std::runtime_error);
+
+    FileWriteWorkerPool::GetInstance().Configure(0);
+}
+
+TEST_F(FileWriterTest, WritePropagatesPooledFailure) {
+    FileWriter::SetMode(FileWriter::WriteMode::BUFFERED);
+    FileWriter::SetBufferSize(kBufferSize);
+    FileWriteWorkerPool::GetInstance().Configure(1);
+
+    std::string filename = (test_dir_ / "pooled_write_failure.txt").string();
+    FileWriter writer(filename);
+    FileWriterTestAccessor::InvalidateFd(writer);
+    std::string test_data(kBufferSize * 2, 'x');
+
+    EXPECT_THROW(writer.Write(test_data.data(), test_data.size()),
+                 std::runtime_error);
+
+    FileWriteWorkerPool::GetInstance().Configure(0);
+}
+
+TEST_F(FileWriterTest, MmapChunkTargetWithWriteback) {
+    FileWriter::SetMode(FileWriter::WriteMode::BUFFERED);
+    auto& manager = MmapManager::GetInstance();
+    const bool previous = manager.IsWritebackEnabled();
+    auto restore =
+        folly::makeGuard([&] { manager.SetWritebackEnabled(previous); });
+    manager.SetWritebackEnabled(true);
+    int syncs = 0;
+
+    std::string filename = (test_dir_ / "mmap_chunk_target").string();
+    MmapChunkTarget target(filename,
+                           /*populate=*/false,
+                           kBufferSize,
+                           io::Priority::LOW);
+
+    FileWriterTestAccessor::SetSyncFileDataHook(target, [&] { ++syncs; });
+    manager.SetWritebackEnabled(false);
+    MmapChunkTarget second((test_dir_ / "writeback_off").string(),
+                           false,
+                           kBufferSize,
+                           io::Priority::LOW);
+    FileWriterTestAccessor::SetSyncFileDataHook(second, [&] { ++syncs; });
+
+    std::string test_data = "mmap writeback";
+    target.write(test_data.data(), test_data.size());
+    auto* data = target.release();
+    EXPECT_EQ(syncs, 1);
+    manager.SetWritebackEnabled(true);
+    second.write(test_data.data(), test_data.size());
+    ASSERT_NE(second.release(), nullptr);
+    EXPECT_EQ(syncs, 1);
+    ASSERT_NE(data, nullptr);
+    EXPECT_EQ(std::string(data, test_data.size()), test_data);
+    target.TransferOwnership();
+
+    EXPECT_EQ(munmap(data, kBufferSize), 0);
+    EXPECT_EQ(unlink(filename.c_str()), 0);
+}
+
+TEST_F(FileWriterTest, MmapChunkTargetCleansUpFileWhenReleaseFails) {
+    FileWriter::SetMode(FileWriter::WriteMode::BUFFERED);
+
+    std::string filename = (test_dir_ / "mmap_release_failure").string();
+    {
+        MmapChunkTarget target(filename,
+                               /*populate=*/false,
+                               /*cap=*/0,
+                               io::Priority::LOW);
+        ASSERT_TRUE(std::filesystem::exists(filename));
+        EXPECT_ANY_THROW(target.release());
+    }
+
+    EXPECT_FALSE(std::filesystem::exists(filename));
 }
 
 // Test basic file writing functionality with direct IO

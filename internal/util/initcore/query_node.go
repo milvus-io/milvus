@@ -34,12 +34,14 @@ import "C"
 import (
 	"context"
 	"path"
+	"strconv"
 	"sync"
 	"unsafe"
 
 	"go.uber.org/zap"
 
 	"github.com/milvus-io/milvus/internal/util/pathutil"
+	"github.com/milvus-io/milvus/pkg/v2/config"
 	"github.com/milvus-io/milvus/pkg/v2/log"
 	"github.com/milvus-io/milvus/pkg/v2/util/hardware"
 	"github.com/milvus-io/milvus/pkg/v2/util/paramtable"
@@ -97,6 +99,7 @@ func doInitQueryNodeOnce(ctx context.Context) error {
 	C.SetStreamBudgetRatio(cStreamBudgetRatio)
 
 	// set up thread pool for different priorities
+	InitStoragePoolNice()
 	cHighPriorityThreadCoreCoefficient := C.float(paramtable.Get().CommonCfg.HighPriorityThreadCoreCoefficient.GetAsFloat())
 	C.SetHighPriorityThreadCoreCoefficient(cHighPriorityThreadCoreCoefficient)
 	cMiddlePriorityThreadCoreCoefficient := C.float(paramtable.Get().CommonCfg.MiddlePriorityThreadCoreCoefficient.GetAsFloat())
@@ -177,6 +180,9 @@ func doInitQueryNodeOnce(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	watchMmapWriteback(paramtable.Get(), func(enabled bool) {
+		C.SetMmapWriteback(C.bool(enabled))
+	})
 
 	err = InitTieredStorage(paramtable.Get())
 	if err != nil {
@@ -204,4 +210,21 @@ func doInitQueryNodeOnce(ctx context.Context) error {
 	// init paramtable change callback for core related config
 	SetupCoreConfigChangelCallback()
 	return InitPluginLoader()
+}
+
+// Watch before re-reading the setting so updates during initialization are not lost.
+func watchMmapWriteback(pt *paramtable.ComponentParam, apply func(bool)) {
+	item := &pt.QueryNodeCfg.MmapWriteback
+	var mu sync.Mutex
+	refresh := func() {
+		mu.Lock()
+		defer mu.Unlock()
+		// Exact-key watchers can run before the typed config cache is invalidated.
+		enabled, _ := strconv.ParseBool(item.GetValue())
+		apply(enabled)
+	}
+	pt.Watch(item.Key, config.NewHandler("querynode.mmap.writeback", func(*config.Event) {
+		refresh()
+	}))
+	refresh()
 }

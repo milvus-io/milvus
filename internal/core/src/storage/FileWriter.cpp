@@ -108,7 +108,6 @@ FileWriter::FileWriter(std::string filename, io::Priority priority)
         priority_ == io::Priority::HIGH ? WriteMode::BUFFERED : GetMode();
 
     use_direct_io_ = mode == WriteMode::DIRECT;
-    use_writer_pool_ = FileWriteWorkerPool::GetInstance().HasPool();
 
     // allocate an internal aligned buffer for both modes to batch writes
     size_t buf_size = GetBufferSize();
@@ -161,6 +160,11 @@ FileWriter::~FileWriter() {
 }
 
 void
+FileWriter::SetFdatasyncOnFinish() {
+    fdatasync_on_finish_ = true;
+}
+
+void
 FileWriter::Cleanup() noexcept {
     if (fd_ != -1) {
         close(fd_);
@@ -197,6 +201,31 @@ FileWriter::PositionedWriteWithCheck(const void* data,
         write_failed_ = true;
         Cleanup();
         throw;
+    }
+}
+
+void
+FileWriter::SyncFileData() {
+    int ret;
+    do {
+        if (sync_file_data_hook_for_test_) {
+            ret = sync_file_data_hook_for_test_();
+        } else {
+#ifdef __APPLE__
+            ret = fsync(fd_);
+#else
+            ret = fdatasync(fd_);
+#endif
+        }
+    } while (ret == -1 && errno == EINTR);
+    if (ret != 0) {
+        auto saved_errno = errno;
+        write_failed_ = true;
+        Cleanup();
+        ThrowInfo(ErrorCode::FileWriteFailed,
+                  "Failed to sync file data: {}, error: {}",
+                  filename_,
+                  strerror(saved_errno));
     }
 }
 
@@ -266,7 +295,7 @@ FileWriter::Write(const void* data, size_t nbyte) {
         return;
     }
 
-    if (!use_writer_pool_) {
+    if (!FileWriteWorkerPool::GetInstance().HasPool()) {
         WriteInternal(data, nbyte);
         return;
     }
@@ -274,20 +303,14 @@ FileWriter::Write(const void* data, size_t nbyte) {
     auto promise = std::make_shared<folly::Promise<folly::Unit>>();
     auto future = promise->getFuture();
     auto task = [this, data, nbyte, promise]() {
-        try {
-            WriteInternal(data, nbyte);
-            promise->setValue(folly::Unit{});
-        } catch (...) {
-            promise->setException(
-                folly::exception_wrapper(std::current_exception()));
-        }
+        promise->setWith([&] { WriteInternal(data, nbyte); });
     };
 
     // try to add the task to the writer pool
     // fallback to write the data directly if the task cannot be added to the pool
     if (FileWriteWorkerPool::GetInstance().AddTask(task)) {
         try {
-            future.wait();
+            std::move(future).get();
         } catch (const std::exception& e) {
             Cleanup();
             ThrowInfo(ErrorCode::FileWriteFailed,
@@ -341,39 +364,49 @@ FileWriter::Finish() {
                "Cannot finish file {}: an earlier write to it failed",
                filename_);
 
-    // if the aligned buffer is not empty, we should flush it to the file
-    if (offset_ != 0) {
-        auto promise = std::make_shared<folly::Promise<folly::Unit>>();
-        auto future = promise->getFuture();
-        auto task = [this, promise]() {
-            try {
+    if (fd_ == -1) {
+        return file_size_;
+    }
+    const bool needs_finish_task =
+        offset_ != 0 ||
+        (fdatasync_on_finish_ && !use_direct_io_ && file_size_ != 0);
+    if (needs_finish_task) {
+        const auto finish_file = [this]() {
+            // Keep the final flush and sync in the same worker-pool task so
+            // diskWriteNumThreads limits both operations.
+            if (offset_ != 0) {
                 if (use_direct_io_) {
                     FlushWithDirectIO();
                 } else {
                     FlushWithBufferedIO();
                 }
-                promise->setValue(folly::Unit{});
-            } catch (...) {
-                promise->setException(
-                    folly::exception_wrapper(std::current_exception()));
+            }
+            if (fdatasync_on_finish_ && !use_direct_io_) {
+                SyncFileData();
             }
         };
-
-        if (FileWriteWorkerPool::GetInstance().AddTask(task)) {
-            try {
-                future.wait();
-            } catch (const std::exception& e) {
-                Cleanup();
-                ThrowInfo(ErrorCode::FileWriteFailed,
-                          "Failed to flush file: {}, error: {}",
-                          filename_,
-                          e.what());
-            }
+        if (!FileWriteWorkerPool::GetInstance().HasPool()) {
+            finish_file();
         } else {
-            if (use_direct_io_) {
-                FlushWithDirectIO();
+            auto promise = std::make_shared<folly::Promise<folly::Unit>>();
+            auto future = promise->getFuture();
+            auto task = [finish_file, promise]() {
+                promise->setWith(finish_file);
+            };
+
+            if (FileWriteWorkerPool::GetInstance().AddTask(task)) {
+                try {
+                    std::move(future).get();
+                } catch (const std::exception& e) {
+                    write_failed_ = true;
+                    Cleanup();
+                    ThrowInfo(ErrorCode::FileWriteFailed,
+                              "Failed to finish file: {}, error: {}",
+                              filename_,
+                              e.what());
+                }
             } else {
-                FlushWithBufferedIO();
+                finish_file();
             }
         }
     }
