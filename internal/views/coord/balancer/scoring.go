@@ -65,6 +65,7 @@ func preferredFanout(previous, nodes, segments int, rows int64, cfg *BalanceConf
 }
 
 type allocationContext struct {
+	offset                                       map[int64]float64
 	capacity                                     *capacityPlacement
 	opened                                       int
 	config                                       *BalanceConfig
@@ -148,7 +149,7 @@ func newAllocationContext(p *planningContext, id qviews.ShardID, base map[int64]
 func (ctx *allocationContext) nodeScore(node int64, rows int64) placementScore {
 	r := float64(rows)
 	return placementScore{
-		global: bandPenalty(float64(ctx.base[node])+r, ctx.mean, ctx.tolerance),
+		global: bandPenalty(float64(ctx.base[node])+r+ctx.offset[node], ctx.mean, ctx.tolerance),
 		local: ctx.config.ShardConcentrationWeight*concentrationPenalty(r, ctx.shardLimit) +
 			ctx.config.CollectionConcentrationWeight*concentrationPenalty(float64(ctx.collectionBase[node])+r, ctx.collectionLimit),
 	}
@@ -279,7 +280,8 @@ func (ctx *allocationContext) singleMoveGainBound(size int64) float64 {
 		load := ctx.base[node] + rows
 		// Saturate the hypothetical increase for destinations already full.
 		high := load + min(size, math.MaxInt64-max(int64(0), load))
-		nearest := min(max(ctx.mean, float64(ctx.base[node]+low)), float64(high))
+		offset := ctx.offset[node]
+		nearest := min(max(ctx.mean, float64(ctx.base[node]+low)+offset), float64(high)+offset)
 		global = max(global, before.global-bandPenalty(nearest, ctx.mean, ctx.tolerance))
 		local = max(local, before.local-ctx.nodeScore(node, low).local)
 	}

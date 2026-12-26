@@ -39,6 +39,7 @@ type planningContext struct {
 	feedback            ViewFeedbackReader
 	preparationFeedback *viewfeedback.PlanningSnapshot
 	priorityNow         time.Time
+	virtual             virtualLoads
 	recovery            *publishedRecoveryBase
 	balancercache.Reader
 	schemaVersions map[int64]int32

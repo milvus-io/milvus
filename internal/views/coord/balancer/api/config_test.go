@@ -10,6 +10,7 @@ import (
 func TestIncrementalProfileValidation(t *testing.T) {
 	require.True(t, DefaultBalanceConfig().Valid())
 	for _, change := range []func(*BalanceConfig){
+		func(c *BalanceConfig) { c.SlowStartWindow = -1 },
 		func(c *BalanceConfig) { c.MoveCostPerUnit = -1 },
 		func(c *BalanceConfig) { c.LoadCostPerUnit = math.NaN() },
 		func(c *BalanceConfig) { c.ShardConcentrationWeight = math.Inf(1) },
