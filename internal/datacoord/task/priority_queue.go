@@ -52,13 +52,25 @@ type priorityQueuePolicy struct {
 
 type pendingTask struct {
 	Task
-	pos int
+	cachedID int64
+	pos      int
+}
+
+type cachedTaskID interface {
+	cachedID() int64
+}
+
+func heapTaskID(t Task) int64 {
+	if c, ok := t.(cachedTaskID); ok {
+		return c.cachedID()
+	}
+	return t.GetTaskID()
 }
 
 type taskHeap []*pendingTask
 
 func (h taskHeap) Len() int           { return len(h) }
-func (h taskHeap) Less(i, j int) bool { return h[i].GetTaskID() < h[j].GetTaskID() }
+func (h taskHeap) Less(i, j int) bool { return h[i].cachedID < h[j].cachedID }
 func (h taskHeap) Swap(i, j int) {
 	h[i], h[j] = h[j], h[i]
 	h[i].pos, h[j].pos = i, j
@@ -74,7 +86,8 @@ func (h *taskHeap) Pop() any {
 	old := *h
 	n := len(old) - 1
 	item := old[n]
-	old[n] = nil
+	old[n] = nil  // avoid retaining reference in backing array
+	item.pos = -1 // mark removed
 	*h = old[:n]
 	return item
 }
@@ -91,11 +104,11 @@ func (q *priorityQueuePolicy) queueFor(task Task) *taskHeap {
 }
 
 func (q *priorityQueuePolicy) Push(task Task) {
+	id := heapTaskID(task)
 	q.lock.Lock()
 	defer q.lock.Unlock()
-	id := task.GetTaskID()
 	if _, exists := q.tasks[id]; !exists {
-		item := &pendingTask{Task: task}
+		item := &pendingTask{Task: task, cachedID: id}
 		q.tasks[id] = item
 		heap.Push(q.queueFor(task), item)
 	}
@@ -104,7 +117,7 @@ func (q *priorityQueuePolicy) Push(task Task) {
 func (q *priorityQueuePolicy) Pop() Task {
 	q.lock.Lock()
 	defer q.lock.Unlock()
-	if len(q.indexes) > 0 && (len(q.other) == 0 || q.indexes[0].GetTaskID() < q.other[0].GetTaskID()) {
+	if len(q.indexes) > 0 && (len(q.other) == 0 || q.indexes[0].cachedID < q.other[0].cachedID) {
 		return q.pop(&q.indexes)
 	}
 	return q.pop(&q.other)
@@ -120,9 +133,9 @@ func (q *priorityQueuePolicy) pop(h *taskHeap) Task {
 	if h.Len() == 0 {
 		return nil
 	}
-	task := heap.Pop(h).(*pendingTask).Task
-	delete(q.tasks, task.GetTaskID())
-	return task
+	item := heap.Pop(h).(*pendingTask)
+	delete(q.tasks, item.cachedID)
+	return item.Task
 }
 
 func (q *priorityQueuePolicy) Get(id int64) Task {
@@ -188,7 +201,7 @@ func taskIDs(heaps ...taskHeap) []int64 {
 	ids := make([]int64, 0, size)
 	for _, h := range heaps {
 		for _, item := range h {
-			ids = append(ids, item.GetTaskID())
+			ids = append(ids, item.cachedID)
 		}
 	}
 	return ids

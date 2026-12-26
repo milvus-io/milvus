@@ -472,13 +472,12 @@ func (s *analyzeTaskSuite) TestCreateTaskOnWorker_ManifestPropagated() {
 }
 
 func (s *analyzeTaskSuite) TestQueryTaskOnWorker() {
-	at := NewAnalyzeTask(&indexpb.AnalyzeTask{
-		TaskID: s.taskID,
-		NodeID: 1,
-		State:  indexpb.JobState_JobStateInProgress,
-	}, s.mt, s.am)
-
 	s.Run("query failed", func() {
+		at := NewAnalyzeTask(&indexpb.AnalyzeTask{
+			TaskID: s.taskID,
+			NodeID: 1,
+			State:  indexpb.JobState_JobStateInProgress,
+		}, s.mt, s.am)
 		cluster := session.NewMockCluster(s.T())
 		cluster.EXPECT().QueryAnalyze(mock.Anything, mock.Anything).Return(nil, fmt.Errorf("mock error"))
 		cluster.EXPECT().DropAnalyze(mock.Anything, mock.Anything).Return(nil)
@@ -488,6 +487,11 @@ func (s *analyzeTaskSuite) TestQueryTaskOnWorker() {
 	})
 
 	s.Run("node not found", func() {
+		at := NewAnalyzeTask(&indexpb.AnalyzeTask{
+			TaskID: s.taskID,
+			NodeID: 1,
+			State:  indexpb.JobState_JobStateInProgress,
+		}, s.mt, s.am)
 		cluster := session.NewMockCluster(s.T())
 		cluster.EXPECT().QueryAnalyze(mock.Anything, mock.Anything).Return(nil, merr.ErrNodeNotFound)
 		cluster.EXPECT().DropAnalyze(mock.Anything, mock.Anything).Return(nil)
@@ -497,6 +501,11 @@ func (s *analyzeTaskSuite) TestQueryTaskOnWorker() {
 	})
 
 	s.Run("task finished", func() {
+		at := NewAnalyzeTask(&indexpb.AnalyzeTask{
+			TaskID: s.taskID,
+			NodeID: 1,
+			State:  indexpb.JobState_JobStateInProgress,
+		}, s.mt, s.am)
 		cluster := session.NewMockCluster(s.T())
 		cluster.EXPECT().QueryAnalyze(mock.Anything, mock.Anything).Return(&workerpb.AnalyzeResults{
 			Results: []*workerpb.AnalyzeResult{{

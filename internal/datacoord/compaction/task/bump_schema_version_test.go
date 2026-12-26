@@ -295,6 +295,7 @@ func (s *BumpSchemaVersionCompactionTaskSuite) TestBuildCompactionRequestSegment
 func (s *BumpSchemaVersionCompactionTaskSuite) TestCreateTaskOnWorker() {
 	s.Run("CreateTaskOnWorker fail, segment not found", func() {
 		task := s.generateBasicTask()
+		task.UpdateAndSaveTaskMeta(SetNodeID(meta.NullNodeID))
 		cluster := session.NewMockCluster(s.T())
 		task.CreateTaskOnWorker(1, cluster, task.GetTaskResource())
 		s.Equal(datapb.CompactionTaskState_failed, task.GetTaskProto().GetState())
@@ -325,6 +326,7 @@ func (s *BumpSchemaVersionCompactionTaskSuite) TestCreateTaskOnWorker() {
 		s.NoError(err)
 
 		task := s.generateBasicTask()
+		task.UpdateAndSaveTaskMeta(SetNodeID(meta.NullNodeID))
 		cluster := session.NewMockCluster(s.T())
 		cluster.EXPECT().CreateCompaction(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(merr.WrapErrNodeNotFound(1))
 		task.CreateTaskOnWorker(1, cluster, task.GetTaskResource())
@@ -359,6 +361,7 @@ func (s *BumpSchemaVersionCompactionTaskSuite) TestCreateTaskOnWorker() {
 		s.NoError(err)
 
 		task := s.generateBasicTask()
+		task.UpdateAndSaveTaskMeta(SetNodeID(meta.NullNodeID))
 		cluster := session.NewMockCluster(s.T())
 		cluster.EXPECT().CreateCompaction(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil)
 		task.CreateTaskOnWorker(1, cluster, task.GetTaskResource())

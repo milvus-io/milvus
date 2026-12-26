@@ -19,7 +19,6 @@ import (
 	"github.com/milvus-io/milvus/internal/metastore/kv/binlog"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/internal/util/fileresource"
-	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
@@ -43,6 +42,7 @@ type MixCompactionTask struct {
 
 	slotUsage atomic.Int64
 	resource  taskresource.Cache
+	cancelFlag
 
 	// Resource admission is cached. Pin the merge settings for dispatch
 	// even if the PK policy or reader limit changes while queued.
@@ -59,7 +59,22 @@ func (t *MixCompactionTask) GetTaskType() taskcommon.Type {
 }
 
 func (t *MixCompactionTask) GetTaskState() taskcommon.State {
+	if t.IsRestartVerifyDrop() {
+		return taskcommon.InProgress
+	}
 	return taskcommon.FromCompactionState(t.GetTaskProto().GetState())
+}
+
+func (t *MixCompactionTask) HasPrevWorkerToVerify() bool {
+	if t.IsCanceled() {
+		return false
+	}
+	p := t.GetTaskProto()
+	return p.GetState() == datapb.CompactionTaskState_pipelining && p.GetNodeID() > 0
+}
+
+func (t *MixCompactionTask) VerifyPrevWorker(cluster session.Cluster) bool {
+	return verifyPrevWorkerTask(t.GetTaskProto, cluster, &t.cancelFlag, t.updateAndSaveTaskMetaIf, t.setTaskInMemoryLocked)
 }
 
 // Sort retains a full segment. Merge streams its inputs.
@@ -116,6 +131,36 @@ func (t *MixCompactionTask) GetTaskVersion() int64 {
 }
 
 func (t *MixCompactionTask) CreateTaskOnWorker(nodeID int64, cluster session.Cluster, resource taskcommon.Resource) {
+	if t.IsCanceled() {
+		trackedNode := t.GetTaskProto().GetNodeID()
+		if trackedNode <= 0 {
+			trackedNode = t.LastDispatchedNodeID()
+		}
+		if trackedNode > 0 {
+			if saveErr := t.UpdateAndSaveTaskMeta(
+				SetState(datapb.CompactionTaskState_executing),
+				SetNodeID(trackedNode),
+			); saveErr != nil {
+				mlog.Warn(context.TODO(), "mixCompactionTask failed to restore executing state for canceled tracked node; retaining in memory",
+					mlog.Int64("planID", t.GetTaskProto().GetPlanID()), mlog.FieldNodeID(trackedNode), mlog.Err(saveErr))
+				t.setTaskInMemoryLocked(SetState(datapb.CompactionTaskState_executing), SetNodeID(trackedNode))
+			}
+			return
+		}
+		if err := t.UpdateAndSaveTaskMeta(
+			SetState(datapb.CompactionTaskState_failed),
+			setFailReason(CanceledChannelDropReason),
+			setEndTime(time.Now().Unix()),
+		); err != nil {
+			mlog.Warn(context.TODO(), "mixCompactionTask failed to persist canceled state",
+				mlog.Int64("planID", t.GetTaskProto().GetPlanID()), mlog.Err(err))
+		}
+		return
+	}
+	if t.VerifyPrevWorker(cluster) {
+		return
+	}
+
 	plan, err := t.BuildCompactionRequest()
 	if err != nil {
 		mlog.Warn(context.TODO(), "mixCompactionTask failed to build compaction request", mlog.Err(err))
@@ -125,31 +170,102 @@ func (t *MixCompactionTask) CreateTaskOnWorker(nodeID int64, cluster session.Clu
 		}
 		return
 	}
+	if t.IsCanceled() {
+		if saveErr := t.UpdateAndSaveTaskMeta(
+			SetState(datapb.CompactionTaskState_failed),
+			setFailReason(CanceledChannelDropReason),
+			setEndTime(time.Now().Unix()),
+		); saveErr != nil {
+			mlog.Warn(context.TODO(), "mixCompactionTask failed to persist canceled state before dispatch",
+				mlog.Int64("planID", t.GetTaskProto().GetPlanID()), mlog.Err(saveErr))
+		}
+		return
+	}
+
+	// Two-phase dispatch:
+	// Phase 1: Persist dispatch intent (pipelining, nodeID) BEFORE calling
+	// CreateCompaction so a crash or ambiguous timeout never loses nodeID AND
+	// never permanently fails a healthy undelivered plan on restart.
+	t.RecordDispatchedNode(nodeID)
+	updated, err := t.updateAndSaveTaskMetaIf(func(cur *datapb.CompactionTask) bool {
+		return !t.IsCanceled() && (cur.GetState() == datapb.CompactionTaskState_pipelining || cur.GetState() == datapb.CompactionTaskState_unknown)
+	}, SetState(datapb.CompactionTaskState_pipelining), SetNodeID(nodeID))
+	if err != nil {
+		t.ClearDispatchedNode()
+		mlog.Warn(context.TODO(), "mixCompactionTask failed to persist dispatch intent before CreateCompaction",
+			mlog.Int64("planID", t.GetTaskProto().GetPlanID()), mlog.FieldNodeID(nodeID), mlog.Err(err))
+		return
+	}
+	if !updated {
+		t.ClearDispatchedNode()
+		if t.IsCanceled() {
+			if _, saveErr := t.updateAndSaveTaskMetaIf(func(cur *datapb.CompactionTask) bool {
+				return cur.GetState() == datapb.CompactionTaskState_pipelining
+			}, PromoteCanceledFailed(CanceledChannelDropReason), SetNodeID(meta.NullNodeID), setEndTime(time.Now().Unix())); saveErr != nil {
+				mlog.Warn(context.TODO(), "mixCompactionTask failed to persist canceled state before dispatch",
+					mlog.Int64("planID", t.GetTaskProto().GetPlanID()), mlog.Err(saveErr))
+			}
+		}
+		return
+	}
+	if t.IsCanceled() {
+		if _, revertErr := t.updateAndSaveTaskMetaIf(func(cur *datapb.CompactionTask) bool {
+			return cur.GetState() == datapb.CompactionTaskState_pipelining && cur.GetNodeID() == nodeID
+		}, PromoteCanceledFailed(CanceledChannelDropReason), SetNodeID(meta.NullNodeID), setEndTime(time.Now().Unix())); revertErr != nil {
+			mlog.Warn(context.TODO(), "mixCompactionTask failed to revert canceled pre-dispatch state; keeping tracked for Query+Drop",
+				mlog.Int64("planID", t.GetTaskProto().GetPlanID()), mlog.FieldNodeID(nodeID), mlog.Err(revertErr))
+			t.setTaskInMemoryLocked(SetState(datapb.CompactionTaskState_executing), SetNodeID(nodeID))
+			return
+		}
+		t.ClearDispatchedNode()
+		return
+	}
 
 	err = cluster.CreateCompaction(nodeID, plan, t.GetTaskProto().GetCollectionID(), resource)
 	if err != nil {
-		// Compaction tasks may be refused by DataNode because of slot limit. In this case, the node id is reset
-		//  to enable a retry in compaction.checkCompaction().
-		// This is tricky, we should remove the reassignment here.
-		originNodeID := t.GetTaskProto().GetNodeID()
 		mlog.Warn(context.TODO(), "mixCompactionTask failed to notify compaction tasks to DataNode",
 			mlog.Int64("planID", t.GetTaskProto().GetPlanID()),
-			mlog.Int64("nodeID", originNodeID),
+			mlog.FieldNodeID(nodeID),
 			mlog.Err(err))
-		err = t.UpdateAndSaveTaskMeta(SetState(datapb.CompactionTaskState_pipelining), SetNodeID(meta.NullNodeID))
-		if err != nil {
-			mlog.Warn(context.TODO(), "mixCompactionTask failed to updateAndSaveTaskMeta", mlog.Err(err))
+		if isDefiniteCreateReject(err) {
+			t.ClearDispatchedNode()
+			if t.IsCanceled() {
+				if saveErr := t.UpdateAndSaveTaskMeta(
+					PromoteCanceledFailed(CanceledChannelDropReason),
+					SetNodeID(meta.NullNodeID),
+					setEndTime(time.Now().Unix()),
+				); saveErr != nil {
+					mlog.Warn(context.TODO(), "mixCompactionTask failed to persist canceled state after reject", mlog.Err(saveErr))
+				}
+				return
+			}
+			if saveErr := t.UpdateAndSaveTaskMeta(SetState(datapb.CompactionTaskState_pipelining), SetNodeID(meta.NullNodeID)); saveErr != nil {
+				mlog.Warn(context.TODO(), "mixCompactionTask failed to revert state after definite create reject", mlog.Err(saveErr))
+			}
+			return
 		}
-		metrics.DataCoordCompactionTaskNum.WithLabelValues(fmt.Sprintf("%d", originNodeID), t.GetTaskProto().GetType().String(), metrics.Executing).Dec()
-		metrics.DataCoordCompactionTaskNum.WithLabelValues(fmt.Sprintf("%d", meta.NullNodeID), t.GetTaskProto().GetType().String(), metrics.Pending).Inc()
+		// Ambiguous create failure (timeout/Unavailable/duplicated):
+		// - If canceled: transition to (executing, nodeID) so Query + Drop cleans worker.
+		// - If NOT canceled: keep persisted (pipelining, nodeID) so the next tick
+		//   verifies prevNodeID via QueryCompaction and either adopts or retries.
+		if t.IsCanceled() {
+			if _, saveErr := t.updateAndSaveTaskMetaIf(func(cur *datapb.CompactionTask) bool {
+				return cur.GetState() == datapb.CompactionTaskState_pipelining && cur.GetNodeID() == nodeID
+			}, SetState(datapb.CompactionTaskState_executing), SetNodeID(nodeID)); saveErr != nil {
+				t.setTaskInMemoryLocked(SetState(datapb.CompactionTaskState_executing), SetNodeID(nodeID))
+			}
+		}
 		return
 	}
-	mlog.Info(context.TODO(), "mixCompactionTask notify compaction tasks to DataNode")
-
-	err = t.UpdateAndSaveTaskMeta(SetState(datapb.CompactionTaskState_executing), SetNodeID(nodeID))
-	if err != nil {
-		mlog.Warn(context.TODO(), "mixCompactionTask failed to updateAndSaveTaskMeta", mlog.Err(err))
+	// Phase 2: Worker accepted the plan -> promote to (executing, nodeID).
+	if _, saveErr := t.updateAndSaveTaskMetaIf(func(cur *datapb.CompactionTask) bool {
+		return cur.GetState() == datapb.CompactionTaskState_pipelining && cur.GetNodeID() == nodeID
+	}, SetState(datapb.CompactionTaskState_executing), SetNodeID(nodeID)); saveErr != nil {
+		mlog.Warn(context.TODO(), "mixCompactionTask failed to persist executing state after CreateCompaction; retaining in memory",
+			mlog.Int64("planID", t.GetTaskProto().GetPlanID()), mlog.FieldNodeID(nodeID), mlog.Err(saveErr))
+		t.setTaskInMemoryLocked(SetState(datapb.CompactionTaskState_executing), SetNodeID(nodeID))
 	}
+	mlog.Info(context.TODO(), "mixCompactionTask notify compaction tasks to DataNode")
 }
 
 func (t *MixCompactionTask) QueryTaskOnWorker(cluster session.Cluster) {
@@ -165,31 +281,154 @@ func (t *MixCompactionTask) QueryTaskOnWorker(cluster session.Cluster) {
 			return
 		}
 		if group != nil {
+			if t.IsCanceled() {
+				published := group.State == model.SegmentChangeStateCommitted
+				if !published &&
+					group.State != model.SegmentChangeStateFailed &&
+					group.State != model.SegmentChangeStateAborted {
+					_, published = group.SortJobs[task.GetPlanID()]
+				}
+				opts := []compactionTaskOpt{
+					setResultSegments(meta.CompactionGroupResultIDs(group, task)),
+					setEndTime(time.Now().Unix()),
+				}
+				if published {
+					opts = append(opts, PromotePublishedCompleted())
+				} else {
+					opts = append(opts, PromoteCanceledFailed(CanceledChannelDropReason))
+				}
+				if saveErr := t.UpdateAndSaveTaskMeta(opts...); saveErr != nil {
+					mlog.Warn(m.CompactionContext(), "mixCompactionTask failed to persist canceled group state",
+						mlog.Int64("planID", task.GetPlanID()), mlog.Err(saveErr))
+					return
+				}
+				t.ClearRestartVerifyDrop()
+				return
+			}
 			if err := t.UpdateAndSaveTaskMeta(SetState(datapb.CompactionTaskState_meta_saved), setResultSegments(meta.CompactionGroupResultIDs(group, task))); err == nil {
 				t.processMetaSaved()
 			}
 			return
 		}
 	}
-	result, err := cluster.QueryCompaction(task.GetNodeID(), &datapb.CompactionStateRequest{
+	nodeID := task.GetNodeID()
+	if nodeID <= 0 {
+		nodeID = t.LastDispatchedNodeID()
+	}
+	if nodeID <= 0 && t.IsCanceled() {
+		if task.GetState() == datapb.CompactionTaskState_completed || task.GetState() == datapb.CompactionTaskState_meta_saved {
+			if task.GetState() != datapb.CompactionTaskState_completed ||
+				task.GetTerminalState() != datapb.CompactionTaskState_completed ||
+				task.GetFailReason() != "" {
+				if saveErr := t.UpdateAndSaveTaskMeta(PromotePublishedCompleted(), setEndTime(time.Now().Unix())); saveErr != nil {
+					mlog.Warn(context.TODO(), "mixCompactionTask failed to promote meta_saved state without worker node", mlog.Err(saveErr))
+					return
+				}
+			}
+			t.ClearRestartVerifyDrop()
+			return
+		}
+		if saveErr := t.UpdateAndSaveTaskMeta(
+			PromoteCanceledFailed(CanceledChannelDropReason),
+			setEndTime(time.Now().Unix()),
+		); saveErr != nil {
+			mlog.Warn(context.TODO(), "mixCompactionTask failed to persist canceled state without worker node", mlog.Err(saveErr))
+			return
+		}
+		t.ClearRestartVerifyDrop()
+		return
+	}
+	result, err := cluster.QueryCompaction(nodeID, &datapb.CompactionStateRequest{
 		PlanID: task.GetPlanID(),
 	})
 	if err != nil || result == nil {
-		if errors.Is(err, merr.ErrCompactionResultNotFound) {
-			if dropErr := cluster.DropCompaction(task.GetNodeID(), task.GetPlanID()); dropErr != nil {
+		if errors.Is(err, merr.ErrCompactionResultNotFound) && !t.IsWorkerDropConfirmed() {
+			if dropErr := cluster.DropCompaction(nodeID, task.GetPlanID()); dropErr != nil && !errors.Is(dropErr, merr.ErrNodeNotFound) {
 				mlog.Warn(context.TODO(), "mixCompactionTask failed to drop task with unavailable result",
 					mlog.Int64("planID", task.GetPlanID()),
-					mlog.Int64("nodeID", task.GetNodeID()),
+					mlog.Int64("nodeID", nodeID),
 					mlog.Err(dropErr))
 				return
 			}
+			t.MarkWorkerDropConfirmed()
 		}
 
 		mlog.Warn(context.TODO(), "mixCompactionTask failed to get compaction result", mlog.Err(err))
-		if err := t.UpdateAndSaveTaskMeta(SetState(datapb.CompactionTaskState_pipelining), SetNodeID(meta.NullNodeID)); err != nil {
-			mlog.Warn(context.TODO(), "mixCompactionTask failed to updateAndSaveTaskMeta", mlog.Err(err))
+		// IsWorkerDropConfirmed() is true only when a previous tick already
+		// confirmed DropCompaction after ErrCompactionResultNotFound and only
+		// the etcd meta save failed transiently; subsequent worker errors
+		// (e.g. "deleted") can safely finish the reset without leaking the worker.
+		if errors.Is(err, merr.ErrNodeNotFound) || errors.Is(err, merr.ErrCompactionResultNotFound) || t.IsWorkerDropConfirmed() {
+			if t.IsCanceled() {
+				if errors.Is(err, merr.ErrNodeNotFound) {
+					t.MarkWorkerDropConfirmed()
+				}
+				if task.GetState() == datapb.CompactionTaskState_completed || task.GetState() == datapb.CompactionTaskState_meta_saved {
+					if task.GetState() != datapb.CompactionTaskState_completed ||
+						task.GetTerminalState() != datapb.CompactionTaskState_completed ||
+						task.GetFailReason() != "" {
+						if saveErr := t.UpdateAndSaveTaskMeta(PromotePublishedCompleted(), setEndTime(time.Now().Unix())); saveErr != nil {
+							mlog.Warn(context.TODO(), "mixCompactionTask failed to promote meta_saved state on query error", mlog.Err(saveErr))
+							return
+						}
+					}
+					t.ClearRestartVerifyDrop()
+					return
+				}
+				// Preserve workerDropConfirmed=true so DropTaskOnWorkerWithError
+				// skips a duplicate DropCompaction RPC and only clears NodeID.
+				if saveErr := t.UpdateAndSaveTaskMeta(
+					PromoteCanceledFailed(CanceledChannelDropReason),
+					setEndTime(time.Now().Unix()),
+				); saveErr != nil {
+					mlog.Warn(context.TODO(), "mixCompactionTask failed to persist canceled state on query error", mlog.Err(saveErr))
+					return
+				}
+				t.ClearRestartVerifyDrop()
+				return
+			}
+			t.ClearDispatchedNode()
+			if err := t.UpdateAndSaveTaskMeta(SetState(datapb.CompactionTaskState_pipelining), SetNodeID(meta.NullNodeID)); err != nil {
+				mlog.Warn(context.TODO(), "mixCompactionTask failed to updateAndSaveTaskMeta", mlog.Err(err))
+				return
+			}
+			t.ClearWorkerDropConfirmed()
 		}
+		// Transient query error (regardless of cancellation): keep State=executing
+		// and original NodeID so globalTaskScheduler continues polling this worker
+		// without leaking it or resetting NodeID to NullNodeID.
 		return
+	}
+	switch result.GetState() {
+	case datapb.CompactionTaskState_pipelining, datapb.CompactionTaskState_executing:
+		return
+	default:
+		if t.IsCanceled() {
+			if task.GetState() == datapb.CompactionTaskState_completed || task.GetState() == datapb.CompactionTaskState_meta_saved {
+				if task.GetState() != datapb.CompactionTaskState_completed ||
+					task.GetTerminalState() != datapb.CompactionTaskState_completed ||
+					task.GetFailReason() != "" {
+					if saveErr := t.UpdateAndSaveTaskMeta(PromotePublishedCompleted(), setEndTime(time.Now().Unix())); saveErr != nil {
+						mlog.Warn(context.TODO(), "mixCompactionTask failed to promote meta_saved state on terminal result", mlog.Err(saveErr))
+						return
+					}
+				}
+				t.ClearRestartVerifyDrop()
+				return
+			}
+			// Skip all business result commits and persist Failed (never Timeout,
+			// which maps to taskcommon.Retry and skips DropTaskOnWorker) so
+			// globalTaskScheduler.check() immediately calls DropTaskOnWorkerWithError.
+			if saveErr := t.UpdateAndSaveTaskMeta(
+				PromoteCanceledFailed(CanceledChannelDropReason),
+				setEndTime(time.Now().Unix()),
+			); saveErr != nil {
+				mlog.Warn(context.TODO(), "mixCompactionTask failed to persist canceled terminal state", mlog.Err(saveErr))
+				return
+			}
+			t.ClearRestartVerifyDrop()
+			return
+		}
 	}
 	switch result.GetState() {
 	case datapb.CompactionTaskState_completed:
@@ -213,13 +452,19 @@ func (t *MixCompactionTask) QueryTaskOnWorker(cluster session.Cluster) {
 		}
 		UpdateCompactionSegmentSizeMetrics(result.GetSegments())
 		t.processMetaSaved()
-	case datapb.CompactionTaskState_pipelining, datapb.CompactionTaskState_executing:
-		return
 	case datapb.CompactionTaskState_timeout:
 		err = t.UpdateAndSaveTaskMeta(SetState(datapb.CompactionTaskState_timeout), setFailReason("DataNode reported compaction timeout"))
 		if err != nil {
 			mlog.Warn(context.TODO(), "update clustering compaction task meta failed", mlog.Err(err))
 			return
+		}
+		if t.IsCanceled() {
+			if saveErr := t.UpdateAndSaveTaskMeta(
+				PromoteCanceledFailed(CanceledChannelDropReason),
+				setEndTime(time.Now().Unix()),
+			); saveErr != nil {
+				mlog.Warn(context.TODO(), "mixCompactionTask failed to promote canceled timeout to failed", mlog.Err(saveErr))
+			}
 		}
 	case datapb.CompactionTaskState_failed:
 		mlog.Info(context.TODO(), "mixCompactionTask fail in datanode",
@@ -240,10 +485,55 @@ func (t *MixCompactionTask) QueryTaskOnWorker(cluster session.Cluster) {
 	}
 }
 
-func (t *MixCompactionTask) DropTaskOnWorker(cluster session.Cluster) {
-	if err := cluster.DropCompaction(t.GetTaskProto().GetNodeID(), t.GetTaskProto().GetPlanID()); err != nil {
-		mlog.Warn(context.TODO(), "mixCompactionTask processCompleted unable to drop compaction plan")
+func (t *MixCompactionTask) HasPendingWorkerDrop() bool {
+	return t.GetTaskProto().GetNodeID() > 0 || t.LastDispatchedNodeID() > 0
+}
+
+func (t *MixCompactionTask) DropTaskOnWorkerWithError(cluster session.Cluster) error {
+	nodeID := t.GetTaskProto().GetNodeID()
+	if nodeID <= 0 {
+		nodeID = t.LastDispatchedNodeID()
 	}
+	if nodeID <= 0 {
+		return nil
+	}
+	if !t.IsWorkerDropConfirmed() {
+		if err := cluster.DropCompaction(nodeID, t.GetTaskProto().GetPlanID()); err != nil && !errors.Is(err, merr.ErrNodeNotFound) {
+			mlog.Warn(context.TODO(), "mixCompactionTask processCompleted unable to drop compaction plan",
+				mlog.Int64("planID", t.GetTaskProto().GetPlanID()),
+				mlog.FieldNodeID(nodeID),
+				mlog.Err(err))
+			return err
+		}
+		t.MarkWorkerDropConfirmed()
+	}
+	if t.compactionTaskMeta != nil {
+		_, saveErr := t.updateAndSaveTaskMetaIf(func(cur *datapb.CompactionTask) bool {
+			if cur.GetNodeID() <= 0 {
+				return false
+			}
+			switch cur.GetState() {
+			case datapb.CompactionTaskState_failed,
+				datapb.CompactionTaskState_completed,
+				datapb.CompactionTaskState_meta_saved:
+				return true
+			default:
+				return false
+			}
+		}, SetNodeID(meta.NullNodeID))
+		if saveErr != nil {
+			mlog.Warn(context.TODO(), "mixCompactionTask failed to clear NodeID after DropCompaction, will retry",
+				mlog.Int64("planID", t.GetTaskProto().GetPlanID()), mlog.Err(saveErr))
+			return saveErr
+		}
+	}
+	t.ClearDispatchedNode()
+	t.ClearWorkerDropConfirmed()
+	return nil
+}
+
+func (t *MixCompactionTask) DropTaskOnWorker(cluster session.Cluster) {
+	_ = t.DropTaskOnWorkerWithError(cluster)
 }
 
 func (t *MixCompactionTask) GetTaskProto() *datapb.CompactionTask {
@@ -277,6 +567,7 @@ func NewMixCompactionTask(t *datapb.CompactionTask,
 		times:               taskcommon.NewTimes(),
 	}
 	task.taskProto.Store(t)
+	task.RecordDispatchedNode(t.GetNodeID())
 	return task
 }
 
@@ -308,7 +599,7 @@ func (t *MixCompactionTask) processMetaSaved() bool {
 			resultOpts = append(resultOpts, setResultSegments(meta.CompactionGroupResultIDs(group, t.GetTaskProto())))
 		}
 	}
-	if err := t.UpdateAndSaveTaskMeta(append(resultOpts, SetState(datapb.CompactionTaskState_completed))...); err != nil {
+	if err := t.UpdateAndSaveTaskMeta(append(resultOpts, PromotePublishedCompleted())...); err != nil {
 		mlog.Warn(context.TODO(), "mixCompactionTask failed to proccessMetaSaved", mlog.Err(err))
 		return false
 	}
@@ -392,9 +683,17 @@ func (t *MixCompactionTask) NeedReAssignNodeID() bool {
 }
 
 func (t *MixCompactionTask) processCompleted() bool {
-	t.resetSegmentCompacting()
+	// Segment compacting locks are released strictly once as the final step of
+	// Clean() after worker Drop is confirmed and State=cleaned is persisted.
 	mlog.Info(context.TODO(), "mixCompactionTask processCompleted done")
 	return true
+}
+
+func (t *MixCompactionTask) setTaskInMemoryLocked(opts ...compactionTaskOpt) {
+	t.stateMu.Lock()
+	defer t.stateMu.Unlock()
+	t.SetTask(t.ShadowClone(opts...))
+	t.stateGen.Add(1)
 }
 
 func (t *MixCompactionTask) resetSegmentCompacting() {
@@ -446,12 +745,19 @@ func (t *MixCompactionTask) doClean() error {
 	return nil
 }
 
-func (t *MixCompactionTask) UpdateAndSaveTaskMeta(opts ...compactionTaskOpt) error {
+func (t *MixCompactionTask) updateAndSaveTaskMetaIf(predicate func(*datapb.CompactionTask) bool, opts ...compactionTaskOpt) (bool, error) {
+	t.stateMu.Lock()
+	defer t.stateMu.Unlock()
+
+	cur := t.GetTaskProto()
+	if predicate != nil && !predicate(cur) {
+		return false, nil
+	}
 	// if task state is completed, cleaned, failed, timeout, then do append end time and save
-	if t.GetTaskProto().State == datapb.CompactionTaskState_completed ||
-		t.GetTaskProto().State == datapb.CompactionTaskState_cleaned ||
-		t.GetTaskProto().State == datapb.CompactionTaskState_failed ||
-		t.GetTaskProto().State == datapb.CompactionTaskState_timeout {
+	if cur.State == datapb.CompactionTaskState_completed ||
+		cur.State == datapb.CompactionTaskState_cleaned ||
+		cur.State == datapb.CompactionTaskState_failed ||
+		cur.State == datapb.CompactionTaskState_timeout {
 		ts := time.Now().Unix()
 		opts = append(opts, setEndTime(ts))
 	}
@@ -459,10 +765,18 @@ func (t *MixCompactionTask) UpdateAndSaveTaskMeta(opts ...compactionTaskOpt) err
 	task := t.ShadowClone(opts...)
 	err := t.saveTaskMeta(task)
 	if err != nil {
-		return err
+		return false, err
+	}
+	if task.GetState() != cur.GetState() {
+		t.stateGen.Add(1)
 	}
 	t.SetTask(task)
-	return nil
+	return true, nil
+}
+
+func (t *MixCompactionTask) UpdateAndSaveTaskMeta(opts ...compactionTaskOpt) error {
+	_, err := t.updateAndSaveTaskMetaIf(nil, opts...)
+	return err
 }
 
 func (t *MixCompactionTask) SetNodeID(id UniqueID) error {

@@ -379,7 +379,6 @@ func (s *L0CompactionTaskSuite) TestPorcessStateTrans() {
 		s.mockCatalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CompactionTaskType)).Return(nil)
 		s.mockAlloc.EXPECT().AllocN(mock.Anything).Return(100, 200, nil)
 		t := s.generateTestL0Task(datapb.CompactionTaskState_pipelining)
-		t.UpdateAndSaveTaskMeta(ctask.SetNodeID(100))
 		channel := "ch-1"
 		deltaLogs := []*datapb.FieldBinlog{meta.GetFieldBinlogIDs(101, 3)}
 
@@ -402,25 +401,25 @@ func (s *L0CompactionTaskSuite) TestPorcessStateTrans() {
 				Deltalogs:     deltaLogs,
 			}}
 		}).Times(4)
-		s.mockCatalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CompactionTaskType)).Return(nil)
 
 		cluster := session.NewMockCluster(s.T())
 		cluster.EXPECT().CreateCompaction(mock.Anything, mock.Anything, mock.Anything, mock.Anything).RunAndReturn(func(nodeID int64, plan *datapb.CompactionPlan, collectionID int64, _ taskcommon.Resource) error {
 			s.Require().EqualValues(t.GetTaskProto().NodeID, nodeID)
 			s.Require().EqualValues(t.GetTaskProto().GetCollectionID(), collectionID)
 			return errors.New("mock error")
-		})
+		}).Once()
 
 		t.CreateTaskOnWorker(100, cluster, t.GetTaskResource())
+		// Ambiguous create failure preserves (pipelining, 100) so the next tick
+		// verifies node 100 before any redispatch.
 		s.Equal(datapb.CompactionTaskState_pipelining, t.GetTaskProto().State)
-		s.EqualValues(meta.NullNodeID, t.GetTaskProto().NodeID)
+		s.EqualValues(100, t.GetTaskProto().NodeID)
 	})
 
 	s.Run("test pipelining success", func() {
 		s.mockCatalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CompactionTaskType)).Return(nil)
 		s.mockAlloc.EXPECT().AllocN(mock.Anything).Return(100, 200, nil)
 		t := s.generateTestL0Task(datapb.CompactionTaskState_pipelining)
-		t.UpdateAndSaveTaskMeta(ctask.SetNodeID(100))
 		channel := "ch-1"
 		deltaLogs := []*datapb.FieldBinlog{meta.GetFieldBinlogIDs(101, 3)}
 
@@ -449,10 +448,11 @@ func (s *L0CompactionTaskSuite) TestPorcessStateTrans() {
 			s.Require().EqualValues(t.GetTaskProto().NodeID, nodeID)
 			s.Require().EqualValues(t.GetTaskProto().GetCollectionID(), collectionID)
 			return nil
-		})
+		}).Once()
 
 		t.CreateTaskOnWorker(100, cluster, t.GetTaskResource())
 		s.Equal(datapb.CompactionTaskState_executing, t.GetTaskProto().GetState())
+		s.EqualValues(100, t.GetTaskProto().GetNodeID())
 	})
 
 	// stay in executing state when GetCompactionPlanResults error except ErrNodeNotFound
@@ -480,8 +480,8 @@ func (s *L0CompactionTaskSuite) TestPorcessStateTrans() {
 		cluster := session.NewMockCluster(s.T())
 		cluster.EXPECT().QueryCompaction(t.GetTaskProto().NodeID, mock.Anything).Return(nil, errors.New("mock error"))
 		t.QueryTaskOnWorker(cluster)
-		s.Equal(datapb.CompactionTaskState_pipelining, t.GetTaskProto().GetState())
-		s.EqualValues(-1, t.GetTaskProto().GetNodeID())
+		s.Equal(datapb.CompactionTaskState_executing, t.GetTaskProto().GetState())
+		s.EqualValues(100, t.GetTaskProto().GetNodeID())
 	})
 
 	s.Run("test executing with result executing", func() {
@@ -515,10 +515,18 @@ func (s *L0CompactionTaskSuite) TestPorcessStateTrans() {
 		s.mockMeta.EXPECT().ValidateSegmentStateBeforeCompleteCompactionMutation(mock.Anything).Return(nil).Once()
 		s.mockMeta.EXPECT().UpdateSegmentsInfo(mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil).Once()
 		s.mockCatalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CompactionTaskType)).Return(nil).Times(2)
-		s.mockMeta.EXPECT().SetSegmentsCompacting(mock.Anything, mock.Anything, false).Return().Once()
 
 		t.QueryTaskOnWorker(cluster)
 		s.Equal(datapb.CompactionTaskState_completed, t.GetTaskProto().GetState())
+		s.mockMeta.AssertNotCalled(s.T(), "SetSegmentsCompacting", mock.Anything, mock.Anything, false)
+
+		// Segment compacting locks are released strictly once inside Clean().
+		s.mockCatalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CompactionTaskType)).Return(nil).Once()
+		s.mockMeta.EXPECT().SetSegmentsCompacting(mock.Anything, mock.Anything, false).RunAndReturn(func(ctx context.Context, segIDs []int64, isCompacting bool) {
+			s.ElementsMatch(segIDs, t.GetTaskProto().GetInputSegments())
+		}).Once()
+		s.True(t.Clean())
+		s.Equal(datapb.CompactionTaskState_cleaned, t.GetTaskProto().GetState())
 	})
 	s.Run("test executing with result completed save segment meta failed", func() {
 		s.mockCatalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CompactionTaskType)).Return(nil)
@@ -602,13 +610,16 @@ func (s *L0CompactionTaskSuite) TestPorcessStateTrans() {
 		t.UpdateAndSaveTaskMeta(ctask.SetNodeID(100))
 		s.Require().True(t.GetTaskProto().GetNodeID() > 0)
 
-		s.mockMeta.EXPECT().SetSegmentsCompacting(mock.Anything, mock.Anything, false).RunAndReturn(func(ctx context.Context, segIDs []int64, isCompacting bool) {
-			s.ElementsMatch(segIDs, t.GetTaskProto().GetInputSegments())
-		}).Once()
-
 		got := t.Process()
 		s.True(got)
 		s.Equal(datapb.CompactionTaskState_completed, t.GetTaskProto().GetState())
+		s.mockMeta.AssertNotCalled(s.T(), "SetSegmentsCompacting", mock.Anything, mock.Anything, false)
+
+		s.mockMeta.EXPECT().SetSegmentsCompacting(mock.Anything, mock.Anything, false).RunAndReturn(func(ctx context.Context, segIDs []int64, isCompacting bool) {
+			s.ElementsMatch(segIDs, t.GetTaskProto().GetInputSegments())
+		}).Once()
+		s.True(t.Clean())
+		s.Equal(datapb.CompactionTaskState_cleaned, t.GetTaskProto().GetState())
 	})
 
 	s.Run("test metaSaved failed", func() {
@@ -629,13 +640,17 @@ func (s *L0CompactionTaskSuite) TestPorcessStateTrans() {
 		t := s.generateTestL0Task(datapb.CompactionTaskState_completed)
 		t.UpdateAndSaveTaskMeta(ctask.SetNodeID(100))
 		s.Require().True(t.GetTaskProto().GetNodeID() > 0)
-		s.mockMeta.EXPECT().SetSegmentsCompacting(mock.Anything, mock.Anything, false).RunAndReturn(func(ctx context.Context, segIDs []int64, isCompacting bool) {
-			s.ElementsMatch(segIDs, t.GetTaskProto().GetInputSegments())
-		}).Once()
 
 		got := t.Process()
 		s.True(got)
 		s.Equal(datapb.CompactionTaskState_completed, t.GetTaskProto().GetState())
+		s.mockMeta.AssertNotCalled(s.T(), "SetSegmentsCompacting", mock.Anything, mock.Anything, false)
+
+		s.mockMeta.EXPECT().SetSegmentsCompacting(mock.Anything, mock.Anything, false).RunAndReturn(func(ctx context.Context, segIDs []int64, isCompacting bool) {
+			s.ElementsMatch(segIDs, t.GetTaskProto().GetInputSegments())
+		}).Once()
+		s.True(t.Clean())
+		s.Equal(datapb.CompactionTaskState_cleaned, t.GetTaskProto().GetState())
 	})
 
 	s.Run("test complete success", func() {
@@ -643,13 +658,17 @@ func (s *L0CompactionTaskSuite) TestPorcessStateTrans() {
 		t := s.generateTestL0Task(datapb.CompactionTaskState_completed)
 		t.UpdateAndSaveTaskMeta(ctask.SetNodeID(100))
 		s.Require().True(t.GetTaskProto().GetNodeID() > 0)
-		s.mockMeta.EXPECT().SetSegmentsCompacting(mock.Anything, mock.Anything, false).RunAndReturn(func(ctx context.Context, segIDs []int64, isCompacting bool) {
-			s.ElementsMatch(segIDs, t.GetTaskProto().GetInputSegments())
-		}).Once()
 
 		got := t.Process()
 		s.True(got)
 		s.Equal(datapb.CompactionTaskState_completed, t.GetTaskProto().GetState())
+		s.mockMeta.AssertNotCalled(s.T(), "SetSegmentsCompacting", mock.Anything, mock.Anything, false)
+
+		s.mockMeta.EXPECT().SetSegmentsCompacting(mock.Anything, mock.Anything, false).RunAndReturn(func(ctx context.Context, segIDs []int64, isCompacting bool) {
+			s.ElementsMatch(segIDs, t.GetTaskProto().GetInputSegments())
+		}).Once()
+		s.True(t.Clean())
+		s.Equal(datapb.CompactionTaskState_cleaned, t.GetTaskProto().GetState())
 	})
 
 	s.Run("test process failed success", func() {

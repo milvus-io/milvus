@@ -42,7 +42,7 @@ func newCompactionTaskStats(task *datapb.CompactionTask) *metricsinfo.Compaction
 		CollectionID: task.CollectionID,
 		Type:         task.Type.String(),
 		State:        task.State.String(),
-		FailReason:   task.FailReason,
+		FailReason:   SanitizeFailReason(task.FailReason),
 		StartTime:    typeutil.TimestampToString(uint64(task.StartTime) * 1000),
 		EndTime:      typeutil.TimestampToString(uint64(task.EndTime) * 1000),
 		TotalRows:    task.TotalRows,

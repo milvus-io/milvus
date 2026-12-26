@@ -18,6 +18,9 @@ package compaction
 
 import (
 	"context"
+	"fmt"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -25,6 +28,7 @@ import (
 	"github.com/magiconair/properties/assert"
 	"github.com/samber/lo"
 	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
@@ -43,6 +47,7 @@ import (
 	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
 	"github.com/milvus-io/milvus/internal/metastore/mocks"
+	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	taskcommon "github.com/milvus-io/milvus/pkg/v3/taskcommon"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -727,27 +732,67 @@ func (s *CompactionPlanHandlerSuite) TestSchedule_BumpSchemaVersionBlocksCluster
 
 func (s *CompactionPlanHandlerSuite) TestRemoveTasksByChannel() {
 	s.SetupTest()
-	ch := "ch1"
+	ch1 := "ch1"
+	ch2 := "ch2"
 
-	s.handler.scheduler.(*task.MockGlobalScheduler).EXPECT().Enqueue(mock.Anything).Return()
+	mockSched := s.handler.scheduler.(*task.MockGlobalScheduler)
+	mockSched.EXPECT().Enqueue(mock.Anything).Return().Times(2)
+	// Dispatched executing tasks (NodeID > 0) stay tracked in globalTaskScheduler
+	// until the worker finishes and DropTaskOnWorker cleans up the worker entry.
 
-	t1 := ctask.NewMixCompactionTask(&datapb.CompactionTask{
+	t1Queued := ctask.NewMixCompactionTask(&datapb.CompactionTask{
 		PlanID:  19530,
 		Type:    datapb.CompactionType_MixCompaction,
-		Channel: ch,
-		NodeID:  1,
+		Channel: ch1,
+		NodeID:  meta.NullNodeID,
 	}, nil, s.mockMeta, s.compactionTaskMeta, index.NewTestVersionManager())
 
-	t2 := ctask.NewMixCompactionTask(&datapb.CompactionTask{
+	t2Exec := ctask.NewMixCompactionTask(&datapb.CompactionTask{
 		PlanID:  19531,
 		Type:    datapb.CompactionType_MixCompaction,
-		Channel: ch,
+		Channel: ch1,
+		State:   datapb.CompactionTaskState_executing,
 		NodeID:  1,
 	}, nil, s.mockMeta, s.compactionTaskMeta, index.NewTestVersionManager())
 
-	s.handler.submitTask(t1)
-	s.handler.restoreTask(t2)
-	s.handler.RemoveTasksByChannel(ch)
+	t3OtherQueued := ctask.NewMixCompactionTask(&datapb.CompactionTask{
+		PlanID:  19532,
+		Type:    datapb.CompactionType_MixCompaction,
+		Channel: ch2,
+		NodeID:  1,
+	}, nil, s.mockMeta, s.compactionTaskMeta, index.NewTestVersionManager())
+
+	t4OtherExec := ctask.NewMixCompactionTask(&datapb.CompactionTask{
+		PlanID:  19533,
+		Type:    datapb.CompactionType_MixCompaction,
+		Channel: ch2,
+		NodeID:  1,
+	}, nil, s.mockMeta, s.compactionTaskMeta, index.NewTestVersionManager())
+
+	s.Require().NoError(s.handler.submitTask(t1Queued))
+	s.Require().NoError(s.handler.submitTask(t3OtherQueued))
+	s.handler.restoreTask(t2Exec)
+	s.handler.restoreTask(t4OtherExec)
+
+	// Removing a non-existent channel is a no-op and does not touch scheduler or existing tasks.
+	s.handler.RemoveTasksByChannel("ch-missing")
+	s.Equal(2, s.handler.queueTasks.Len())
+	s.Len(s.handler.executingTasks, 2)
+
+	// Removing ch1 deletes only ch1's queued and executing tasks and cleans its index key.
+	s.handler.RemoveTasksByChannel(ch1)
+	s.Equal(1, s.handler.queueTasks.Len())
+	s.Nil(s.handler.getCompactionTask(19530))
+	s.Nil(s.handler.getCompactionTask(19531))
+	s.NotNil(s.handler.getCompactionTask(19532))
+	s.NotNil(s.handler.getCompactionTask(19533))
+
+	s.handler.executingGuard.RLock()
+	_, hasCh1 := s.handler.executingTasksByChannel[ch1]
+	_, hasCh2 := s.handler.executingTasksByChannel[ch2]
+	s.handler.executingGuard.RUnlock()
+	s.False(hasCh1, "removed channel key must be deleted from executingTasksByChannel")
+	s.True(hasCh2)
 }
 
 func (s *CompactionPlanHandlerSuite) TestGetCompactionTask() {
@@ -1001,6 +1046,7 @@ func (s *CompactionPlanHandlerSuite) TestCheckCompaction() {
 	s.handler.schedule()
 	// time.Sleep(2 * time.Second)
 	s.handler.checkCompaction()
+	s.handler.cleanFailedTasks()
 
 	t := s.handler.getCompactionTask(1)
 	s.NotNil(t)
@@ -1090,8 +1136,8 @@ func (s *CompactionPlanHandlerSuite) TestProcessCompleteCompaction() {
 		}
 	})
 
-	// s.mockSessMgr.EXPECT().SyncSegments(mock.Anything, mock.Anything).Return(nil).Once()
-	s.mockMeta.EXPECT().SetSegmentsCompacting(mock.Anything, mock.Anything, mock.Anything).Return().Twice()
+	// Segment locks are released strictly once during Clean() after Drop confirms.
+	s.mockMeta.EXPECT().SetSegmentsCompacting(mock.Anything, mock.Anything, mock.Anything).Return().Once()
 	segment := meta.NewSegmentInfo(&datapb.SegmentInfo{ID: 100})
 	s.mockMeta.EXPECT().ValidateSegmentStateBeforeCompleteCompactionMutation(mock.Anything).Return(nil)
 	s.mockMeta.EXPECT().CompleteCompactionMutation(mock.Anything, mock.Anything, mock.Anything).Return(
@@ -1163,6 +1209,7 @@ func (s *CompactionPlanHandlerSuite) TestProcessCompleteCompaction() {
 	s.handler.schedule()
 	err := s.handler.checkCompaction()
 	s.NoError(err)
+	s.handler.cleanFailedTasks()
 }
 
 func (s *CompactionPlanHandlerSuite) TestCleanCompaction() {
@@ -1526,4 +1573,380 @@ func (s *CompactionPlanHandlerSuite) TestAdmitCompactionTask_UnknownType() {
 	s.Nil(compactTask)
 	s.Error(err)
 	s.True(errors.Is(err, merr.ErrIllegalCompactionPlan))
+}
+
+func assertExecutingIndexConsistent(t *testing.T, inspector *Inspector) {
+	t.Helper()
+	inspector.executingGuard.RLock()
+	defer inspector.executingGuard.RUnlock()
+
+	indexedTotal := 0
+	for ch, ids := range inspector.executingTasksByChannel {
+		require.NotEmpty(t, ids, "empty channel map leaked in executingTasksByChannel for %q", ch)
+		for planID := range ids {
+			tk, exists := inspector.executingTasks[planID]
+			require.True(t, exists, "planID %d in executingTasksByChannel[%q] missing from executingTasks", planID, ch)
+			require.Equal(t, ch, tk.GetTaskProto().GetChannel(), "channel mismatch for planID %d", planID)
+			indexedTotal++
+		}
+	}
+	require.Equal(t, len(inspector.executingTasks), indexedTotal, "executingTasksByChannel count must match executingTasks")
+}
+
+func TestExecutingTasksSecondaryIndexLifecycle(t *testing.T) {
+	paramtable.Init()
+
+	t.Run("schedule restore checkCompaction overwrite and empty channel", func(t *testing.T) {
+		mockMeta := ctask.NewMockCompactionMeta(t)
+		mockMeta.EXPECT().SegmentChangeL0Channels(mock.Anything).Return(typeutil.NewSet[string]()).Maybe()
+		mockMeta.EXPECT().SetSegmentsCompacting(mock.Anything, mock.Anything, mock.Anything).Return().Maybe()
+		mockCatalog := mocks.NewGenericCatalog(t)
+		mockCatalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CompactionTaskType)).Return(nil).Maybe()
+		taskMeta := ctask.NewCompactionTaskMetaOverCatalog(mockCatalog)
+		mockSched := task.NewMockGlobalScheduler(t)
+		mockSched.EXPECT().Enqueue(mock.Anything).Return().Maybe()
+		mockSched.EXPECT().RemoveTask(mock.Anything).Return().Maybe()
+
+		inspector := NewCompactionInspector(mockMeta, taskMeta, nil, nil, nil, nil, nil, nil, nil, mockSched, mockSched, index.NewTestVersionManager())
+
+		// 1. schedule() inserts into executingTasks and executingTasksByChannel
+		t1 := ctask.NewMixCompactionTask(&datapb.CompactionTask{
+			PlanID:  101,
+			Type:    datapb.CompactionType_MixCompaction,
+			Channel: "ch-a",
+			State:   datapb.CompactionTaskState_failed,
+			NodeID:  1,
+		}, nil, mockMeta, taskMeta, index.NewTestVersionManager())
+		require.NoError(t, inspector.submitTask(t1))
+		scheduled := inspector.schedule()
+		require.Len(t, scheduled, 1)
+		assertExecutingIndexConsistent(t, inspector)
+
+		// 2. restoreTask() inserts another task including empty channel ""
+		tEmpty := ctask.NewMixCompactionTask(&datapb.CompactionTask{
+			PlanID:  102,
+			Type:    datapb.CompactionType_MixCompaction,
+			Channel: "",
+			State:   datapb.CompactionTaskState_executing,
+			NodeID:  1,
+		}, nil, mockMeta, taskMeta, index.NewTestVersionManager())
+		inspector.restoreTask(tEmpty)
+		assertExecutingIndexConsistent(t, inspector)
+
+		// 3. Overwriting an existing planID with a different channel removes the old channel key
+		tOverwrite := ctask.NewMixCompactionTask(&datapb.CompactionTask{
+			PlanID:  102,
+			Type:    datapb.CompactionType_MixCompaction,
+			Channel: "ch-moved",
+			State:   datapb.CompactionTaskState_executing,
+			NodeID:  1,
+		}, nil, mockMeta, taskMeta, index.NewTestVersionManager())
+		inspector.restoreTask(tOverwrite)
+		assertExecutingIndexConsistent(t, inspector)
+		inspector.executingGuard.RLock()
+		_, hasEmpty := inspector.executingTasksByChannel[""]
+		inspector.executingGuard.RUnlock()
+		require.False(t, hasEmpty, "old empty channel key must be removed on planID channel overwrite")
+
+		// 4. checkCompaction() finishes t1 and removes ch-a cleanly
+		require.NoError(t, inspector.checkCompaction())
+		assertExecutingIndexConsistent(t, inspector)
+		inspector.executingGuard.RLock()
+		_, hasChA := inspector.executingTasksByChannel["ch-a"]
+		inspector.executingGuard.RUnlock()
+		require.False(t, hasChA, "finished channel key must be deleted from executingTasksByChannel")
+
+		// 5. Removing an already-absent planID returns false safely
+		inspector.executingGuard.Lock()
+		_, ok := inspector.removeExecutingTaskLocked(101)
+		inspector.executingGuard.Unlock()
+		require.False(t, ok)
+
+		// 6. RemoveTasksByChannel removes remaining ch-moved task
+		inspector.RemoveTasksByChannel("ch-moved")
+		assertExecutingIndexConsistent(t, inspector)
+		require.Empty(t, inspector.executingTasks)
+		require.Empty(t, inspector.executingTasksByChannel)
+	})
+}
+
+func TestRemoveTasksByChannel_RealGlobalScheduler(t *testing.T) {
+	paramtable.Init()
+
+	t.Run("removes pending task from real globalTaskScheduler without worker RPC", func(t *testing.T) {
+		mockCluster := session.NewMockCluster(t)
+		sched := task.NewGlobalTaskScheduler(context.Background(), mockCluster)
+		inspector := NewCompactionInspector(nil, nil, nil, nil, nil, nil, nil, nil, nil, sched, sched, index.NewTestVersionManager())
+
+		t1 := ctask.NewMixCompactionTask(&datapb.CompactionTask{
+			PlanID:  301,
+			Type:    datapb.CompactionType_MixCompaction,
+			Channel: "ch-drop",
+			State:   datapb.CompactionTaskState_pipelining,
+			NodeID:  meta.NullNodeID,
+		}, nil, nil, nil, index.NewTestVersionManager())
+		t2 := ctask.NewMixCompactionTask(&datapb.CompactionTask{
+			PlanID:  302,
+			Type:    datapb.CompactionType_MixCompaction,
+			Channel: "ch-keep",
+			State:   datapb.CompactionTaskState_pipelining,
+			NodeID:  meta.NullNodeID,
+		}, nil, nil, nil, index.NewTestVersionManager())
+
+		inspector.restoreTask(t1)
+		inspector.restoreTask(t2)
+		require.Equal(t, 2, sched.GetPendingTaskCount(taskcommon.Compaction))
+
+		inspector.RemoveTasksByChannel("ch-drop")
+		require.Equal(t, 1, sched.GetPendingTaskCount(taskcommon.Compaction))
+		require.False(t, inspector.HasCompactionTask(301))
+		require.True(t, inspector.HasCompactionTask(302))
+		assertExecutingIndexConsistent(t, inspector)
+
+		// Repeated call is idempotent.
+		inspector.RemoveTasksByChannel("ch-drop")
+		require.Equal(t, 1, sched.GetPendingTaskCount(taskcommon.Compaction))
+	})
+
+	t.Run("returns immediately without blocking on in-flight scheduler callback and keeps dispatched task tracked until DropCompaction", func(t *testing.T) {
+		paramtable.Get().Save(Params.DataCoordCfg.TaskScheduleInterval.Key, "10")
+		defer paramtable.Get().Reset(Params.DataCoordCfg.TaskScheduleInterval.Key)
+
+		mockCluster := session.NewMockCluster(t)
+		mockCluster.EXPECT().QuerySlot().Return(map[int64]*session.WorkerSlots{}).Maybe()
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		dropped := make(chan struct{})
+		mockCluster.EXPECT().QueryCompaction(int64(1), &datapb.CompactionStateRequest{PlanID: 401}).
+			RunAndReturn(func(int64, *datapb.CompactionStateRequest) (*datapb.CompactionPlanResult, error) {
+				close(entered)
+				<-release
+				return &datapb.CompactionPlanResult{
+					PlanID: 401,
+					State:  datapb.CompactionTaskState_executing,
+				}, nil
+			}).Once()
+		mockCluster.EXPECT().QueryCompaction(int64(1), &datapb.CompactionStateRequest{PlanID: 401}).
+			Return(&datapb.CompactionPlanResult{
+				PlanID: 401,
+				State:  datapb.CompactionTaskState_completed,
+			}, nil).Once()
+		mockCluster.EXPECT().DropCompaction(int64(1), int64(401)).
+			RunAndReturn(func(int64, int64) error {
+				close(dropped)
+				return nil
+			}).Once()
+
+		mockMeta := ctask.NewMockCompactionMeta(t)
+		mockMeta.EXPECT().GetCompactionChangeGroup(mock.Anything).Return(nil, nil).Maybe()
+		mockMeta.EXPECT().SetSegmentsCompacting(mock.Anything, mock.Anything, false).Return().Maybe()
+		mockCatalog := mocks.NewGenericCatalog(t)
+		mockCatalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CompactionTaskType)).Return(nil).Maybe()
+		taskMeta := ctask.NewCompactionTaskMetaOverCatalog(mockCatalog)
+
+		sched := task.NewGlobalTaskScheduler(context.Background(), mockCluster)
+		inspector := NewCompactionInspector(mockMeta, taskMeta, nil, nil, nil, nil, nil, nil, nil, sched, sched, index.NewTestVersionManager())
+
+		tRunning := ctask.NewMixCompactionTask(&datapb.CompactionTask{
+			PlanID:        401,
+			Type:          datapb.CompactionType_MixCompaction,
+			Channel:       "ch-running",
+			State:         datapb.CompactionTaskState_executing,
+			NodeID:        1,
+			InputSegments: []int64{10},
+		}, nil, mockMeta, taskMeta, index.NewTestVersionManager())
+		tOther := ctask.NewMixCompactionTask(&datapb.CompactionTask{
+			PlanID:  402,
+			Type:    datapb.CompactionType_MixCompaction,
+			Channel: "ch-other",
+			State:   datapb.CompactionTaskState_pipelining,
+			NodeID:  meta.NullNodeID,
+		}, nil, mockMeta, taskMeta, index.NewTestVersionManager())
+
+		inspector.restoreTask(tRunning)
+		inspector.restoreTask(tOther)
+
+		sched.Start()
+		defer sched.Stop()
+
+		select {
+		case <-entered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for globalTaskScheduler to invoke QueryCompaction")
+		}
+
+		// RemoveTasksByChannel must return immediately even while QueryCompaction is in flight.
+		removeDone := make(chan struct{})
+		go func() {
+			defer close(removeDone)
+			inspector.RemoveTasksByChannel("ch-running")
+		}()
+
+		select {
+		case <-removeDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("RemoveTasksByChannel blocked on in-flight scheduler callback")
+		}
+
+		require.False(t, inspector.HasCompactionTask(401))
+		require.True(t, tRunning.IsCanceled())
+		remover, ok := sched.(task.PendingTaskRemover)
+		require.True(t, ok)
+		require.True(t, remover.HasTask(401), "dispatched task must remain tracked in scheduler until DropCompaction")
+		require.True(t, inspector.HasCompactionTask(402))
+		assertExecutingIndexConsistent(t, inspector)
+
+		// Unblock in-flight poll -> second poll sees completed -> skips commit -> marks failed -> DropCompaction.
+		close(release)
+		select {
+		case <-dropped:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for scheduler to call DropCompaction on canceled running task")
+		}
+
+		require.Eventually(t, func() bool {
+			return !remover.HasTask(401)
+		}, 5*time.Second, 5*time.Millisecond)
+		require.Equal(t, datapb.CompactionTaskState_failed, tRunning.GetTaskProto().GetState())
+
+		inspector.checkCanceledTasks()
+		inspector.cleanFailedTasks()
+		require.Equal(t, datapb.CompactionTaskState_cleaned, tRunning.GetTaskProto().GetState())
+	})
+}
+
+func TestRemoveTasksByChannel_LoggingBehavior(t *testing.T) {
+	paramtable.Init()
+	sink := mlog.CaptureGlobalLogs(t, &mlog.Config{Level: "info"})
+
+	mockSched := task.NewMockGlobalScheduler(t)
+	mockSched.EXPECT().Enqueue(mock.Anything).Return().Maybe()
+	mockSched.EXPECT().RemoveTask(mock.Anything).Return().Maybe()
+
+	inspector := NewCompactionInspector(nil, nil, nil, nil, nil, nil, nil, nil, nil, mockSched, mockSched, index.NewTestVersionManager())
+
+	for i := int64(1); i <= 5; i++ {
+		inspector.restoreTask(ctask.NewMixCompactionTask(&datapb.CompactionTask{
+			PlanID:  i,
+			Type:    datapb.CompactionType_MixCompaction,
+			Channel: "ch-other",
+			NodeID:  1,
+		}, nil, nil, nil, index.NewTestVersionManager()))
+	}
+	for i := int64(6); i <= 8; i++ {
+		require.NoError(t, inspector.submitTask(ctask.NewMixCompactionTask(&datapb.CompactionTask{
+			PlanID:  i,
+			Type:    datapb.CompactionType_MixCompaction,
+			Channel: "ch-other",
+			NodeID:  meta.NullNodeID,
+		}, nil, nil, nil, index.NewTestVersionManager())))
+	}
+
+	// Zero-match call must emit no INFO logs at all.
+	before := len(sink.String())
+	inspector.RemoveTasksByChannel("ch-nonexistent")
+	require.Empty(t, strings.TrimSpace(sink.String()[before:]), "zero-match RemoveTasksByChannel must not emit INFO logs")
+
+	// Matching call with 2 queued + 3 executing tasks must emit exactly one summary INFO log.
+	for i := int64(101); i <= 102; i++ {
+		require.NoError(t, inspector.submitTask(ctask.NewMixCompactionTask(&datapb.CompactionTask{
+			PlanID:  i,
+			Type:    datapb.CompactionType_MixCompaction,
+			Channel: "ch-drop",
+			NodeID:  meta.NullNodeID,
+		}, nil, nil, nil, index.NewTestVersionManager())))
+	}
+	for i := int64(201); i <= 203; i++ {
+		inspector.restoreTask(ctask.NewMixCompactionTask(&datapb.CompactionTask{
+			PlanID:  i,
+			Type:    datapb.CompactionType_MixCompaction,
+			Channel: "ch-drop",
+			NodeID:  1,
+		}, nil, nil, nil, index.NewTestVersionManager()))
+	}
+
+	before = len(sink.String())
+	inspector.RemoveTasksByChannel("ch-drop")
+	delta := strings.TrimSpace(sink.String()[before:])
+	lines := strings.Split(delta, "\n")
+	require.Len(t, lines, 1, "expected a single summary INFO log, got: %s", delta)
+	require.Contains(t, lines[0], "compaction inspector removed tasks by channel")
+	require.Contains(t, lines[0], "vchannel=ch-drop")
+	require.Contains(t, lines[0], "queuedRemoved=2")
+	require.Contains(t, lines[0], "executingRemoved=3")
+}
+
+func TestRemoveTasksByChannel_ConcurrentRace(t *testing.T) {
+	paramtable.Init()
+	mockMeta := ctask.NewMockCompactionMeta(t)
+	mockMeta.EXPECT().SegmentChangeL0Channels(mock.Anything).Return(typeutil.NewSet[string]()).Maybe()
+	mockMeta.EXPECT().SetSegmentsCompacting(mock.Anything, mock.Anything, mock.Anything).Return().Maybe()
+	mockMeta.EXPECT().GetCompactionChangeGroup(mock.Anything).Return(nil, nil).Maybe()
+	mockCatalog := mocks.NewGenericCatalog(t)
+	mockCatalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.CompactionTaskType)).Return(nil).Maybe()
+	taskMeta := ctask.NewCompactionTaskMetaOverCatalog(mockCatalog)
+
+	sched := task.NewGlobalTaskScheduler(context.Background(), session.NewMockCluster(t))
+	inspector := NewCompactionInspector(mockMeta, taskMeta, nil, nil, nil, nil, nil, nil, nil, sched, sched, index.NewTestVersionManager())
+
+	var wg sync.WaitGroup
+	wg.Add(4)
+
+	go func() {
+		defer wg.Done()
+		for i := int64(1); i <= 300; i++ {
+			state := datapb.CompactionTaskState_pipelining
+			if i%5 == 0 {
+				state = datapb.CompactionTaskState_failed
+			}
+			tk := ctask.NewMixCompactionTask(&datapb.CompactionTask{
+				PlanID:    i,
+				TriggerID: i % 10,
+				Type:      datapb.CompactionType_MixCompaction,
+				Channel:   fmt.Sprintf("ch-%d", i%8),
+				State:     state,
+				NodeID:    meta.NullNodeID,
+			}, nil, mockMeta, taskMeta, index.NewTestVersionManager())
+			_ = inspector.submitTask(tk)
+		}
+	}()
+
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 150; i++ {
+			inspector.schedule()
+			_ = inspector.checkCompaction()
+		}
+	}()
+
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 200; i++ {
+			inspector.RemoveTasksByChannel(fmt.Sprintf("ch-%d", i%8))
+		}
+	}()
+
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 200; i++ {
+			_ = inspector.isFull()
+			_ = inspector.GetCompactionTasksNumBySignalID(int64(i % 10))
+			_ = inspector.HasCompactionTask(int64(i + 1))
+		}
+	}()
+
+	wg.Wait()
+	assertExecutingIndexConsistent(t, inspector)
+	assertQueueInvariants(t, inspector.queueTasks)
+
+	// Drain all remaining channels and verify scheduler pending tasks are fully cleared.
+	for i := 0; i < 8; i++ {
+		inspector.RemoveTasksByChannel(fmt.Sprintf("ch-%d", i))
+	}
+	assertExecutingIndexConsistent(t, inspector)
+	assertQueueInvariants(t, inspector.queueTasks)
+	require.Empty(t, inspector.executingTasks)
+	require.Empty(t, inspector.executingTasksByChannel)
+	require.Equal(t, 0, inspector.queueTasks.Len())
+	require.Equal(t, 0, sched.GetPendingTaskCount(taskcommon.Compaction))
 }
