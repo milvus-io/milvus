@@ -35,6 +35,7 @@
 #include "segcore/Utils.h"
 #include "segcore/memory_planner.h"
 #include "storage/EntryStreamUtils.h"
+#include "storage/FileWriter.h"
 #include "storage/LocalFileIOPool.h"
 #include "storage/ThreadPools.h"
 #include "storage/artifact/FileSource.h"
@@ -101,16 +102,16 @@ SealedIndexLoader::SealedIndexLoader(
     : index_type_(ReadIndexType(config)),
       ctx_(ctx),
       file_manager_context_(std::move(file_manager_context)),
-      config_(std::move(config)),
+      load_options_{.enable_mmap = load_index_info->enable_mmap,
+                    .estimated_bytes = load_index_info->index_size,
+                    .params = std::move(config)},
       index_key_(fmt::format("seg_{}_si_{}_{}",
                              load_index_info->segment_id,
                              load_index_info->field_id,
                              load_index_info->index_id)),
-      index_load_info_({load_index_info->enable_mmap,
-                        load_index_info->mmap_dir_path,
+      index_load_info_({load_index_info->mmap_dir_path,
                         load_index_info->field_type,
                         load_index_info->element_type,
-                        load_index_info->index_size,
                         load_index_info->index_engine_version,
                         std::to_string(load_index_info->index_id),
                         std::to_string(load_index_info->segment_id),
@@ -141,27 +142,26 @@ SealedIndexLoader::SealedIndexLoader(
           !lazy_load_,
           std::nullopt,
           milvus::segcore::MetricAttributionFromShard(load_index_info->shard)) {
-    // Resource estimation borrows these parameters only during construction.
-    // Index creation and later reads use the normalized config_.
+    auto& params = load_options_.params;
     const auto& index_params = load_index_info->index_params;
     index::IndexLoadContext metadata_ctx(
         op_ctx,
-        index::GetValueFromConfig<int32_t>(config_, "load_priority")
+        index::GetValueFromConfig<int32_t>(params, "load_priority")
             .value_or(0));
     const auto& token = metadata_ctx.ctx.cancellation_token;
     storage::ThrowIfCancelled(token, "inspect sealed index metadata");
     file_manager_context_.use_async_load =
         file_manager_context_.use_async_load.value_or(
             milvus::storage::LoadAsyncReadEnabled());
-    config_[milvus::index::INDEX_FILES] = index_load_info_.index_files;
-    config_[DIM_KEY] = index_load_info_.dim;
-    config_[INDEX_NUM_ROWS_KEY] = index_load_info_.num_rows;
+    params[milvus::index::INDEX_FILES] = index_load_info_.index_files;
+    params[DIM_KEY] = index_load_info_.dim;
+    params[INDEX_NUM_ROWS_KEY] = index_load_info_.num_rows;
     const auto nested =
-        milvus::index::ReadNestedConfigParam(config_, "sealed index translator")
+        milvus::index::ReadNestedConfigParam(params, "sealed index translator")
             .value_or(false);
     const bool legacy_row_domain =
         milvus::index::GetValueFromConfig<bool>(
-            config_, milvus::index::LEGACY_ROW_DOMAIN_KEY)
+            params, milvus::index::LEGACY_ROW_DOMAIN_KEY)
             .value_or(false);
     auto adapted = milvus::index::AdaptIndexType({
         .index_type = index_type_,
@@ -169,13 +169,13 @@ SealedIndexLoader::SealedIndexLoader(
         .element_type = index_load_info_.element_type,
         .index_engine_version =
             static_cast<IndexVersion>(index_load_info_.index_engine_version),
-        .params = std::move(config_),
+        .params = std::move(params),
         .is_nested = nested,
         .is_text_match = false,
     });
     const auto value_type = adapted.value_type;
     source_family_ = adapted.family;
-    config_ = std::move(adapted.params);
+    params = std::move(adapted.params);
 
     if (nested && !IsVectorDataType(index_load_info_.field_type) &&
         legacy_row_domain) {
@@ -195,16 +195,12 @@ SealedIndexLoader::SealedIndexLoader(
 
     const auto scalar_version =
         milvus::index::GetValueFromConfig<int32_t>(
-            config_, milvus::index::SCALAR_INDEX_ENGINE_VERSION)
+            params, milvus::index::SCALAR_INDEX_ENGINE_VERSION)
             .value_or(1);
     const bool packed_v3 =
         (scalar_version >= 3 || index_type_ == index::FMINDEX_INDEX_TYPE ||
          index_type_ == index::BSI_INDEX_TYPE) &&
         !IsVectorDataType(index_load_info_.field_type);
-    storage::LoadOptions metadata_options;
-    metadata_options.op_ctx = &metadata_ctx.ctx;
-    metadata_options.params = config_;
-    metadata_options.estimated_bytes = index_load_info_.index_size;
     auto resolved_family = adapted.family;
     std::optional<index::PackedIndexSource> packed_source;
     auto detach = folly::makeGuard([&] {
@@ -220,12 +216,14 @@ SealedIndexLoader::SealedIndexLoader(
             storage::ArtifactStorageNamespace::Index,
             &metadata_ctx.ctx);
         resolved_family = index::ResolvePackedLoadFamily(
-            adapted.family, packed_source->Metadata(), config_);
-        config_ = index::AnnotateJsonProjectionCompleteness(
-            std::move(config_),
+            adapted.family, packed_source->Metadata(), params);
+        params = index::AnnotateJsonProjectionCompleteness(
+            std::move(params),
             packed_source->Directory(),
             packed_source->Metadata());
     } else {
+        auto metadata_options = load_options_;
+        metadata_options.op_ctx = &metadata_ctx.ctx;
         prepared_legacy_source_ = MakeRemoteSource(adapted.family,
                                                    file_manager_context_,
                                                    index_load_info_.index_files,
@@ -236,13 +234,13 @@ SealedIndexLoader::SealedIndexLoader(
                 folly::coro::blockingWait(folly::coro::co_withExecutor(
                     storage::ResolveLoadExecutor({}, &metadata_ctx.ctx),
                     index::ResolveLoadFamilyAsync(
-                        adapted.family, *source, config_)));
+                        adapted.family, *source, params)));
         } else {
             resolved_family =
-                index::ResolveLoadFamily(adapted.family, *source, config_);
+                index::ResolveLoadFamily(adapted.family, *source, params);
         }
-        config_ = index::AnnotateJsonProjectionCompleteness(std::move(config_),
-                                                            *source);
+        params = index::AnnotateJsonProjectionCompleteness(std::move(params),
+                                                           *source);
     }
     const auto loader_entry =
         index::LoaderRegistry::Instance().Lookup(resolved_family);
@@ -257,7 +255,7 @@ SealedIndexLoader::SealedIndexLoader(
                                 prepared_legacy_source_,
                                 *file_manager_context_.use_async_load}};
         auto check =
-            loader_entry.check_nested_compatible(opened_source, config_);
+            loader_entry.check_nested_compatible(opened_source, params);
         const bool is_compatible_nested =
             *file_manager_context_.use_async_load
                 ? folly::coro::blockingWait(folly::coro::co_withExecutor(
@@ -285,20 +283,22 @@ SealedIndexLoader::SealedIndexLoader(
 
     family_ = std::move(resolved_family);
     value_type_ = value_type;
-    caps_ = loader_entry.derive_caps(config_);
+    caps_ = loader_entry.derive_caps(params);
 
     if (!IsVectorDataType(index_load_info_.field_type)) {
         // Family selection and resource accounting share the same inspection.
+        if (Family() == index::families::kBitmap && load_options_.enable_mmap &&
+            (packed_v3 || *file_manager_context_.use_async_load)) {
+            load_options_.bitmap_writer_buffer_size =
+                storage::FileWriter::GetBufferSize();
+        }
         index::ScalarIndexLoadResources resources;
         if (packed_source) {
             resources = index::PackedScalarIndexLoadResource(
                 index_load_info_.field_type,
-                index_load_info_.index_size,
-                index_params,
-                index_load_info_.enable_mmap,
                 index_load_info_.num_rows,
-                index_load_info_.index_files,
                 *packed_source,
+                load_options_,
                 *file_manager_context_.use_async_load);
         } else if (*file_manager_context_.use_async_load &&
                    file_manager_context_.Valid() &&
@@ -310,17 +310,15 @@ SealedIndexLoader::SealedIndexLoader(
                         &metadata_ctx.ctx),
                     index::LegacyScalarIndexLoadResourceAsync(
                         index_load_info_.field_type,
-                        index_load_info_.index_size,
-                        index_params,
-                        index_load_info_.enable_mmap,
                         index_load_info_.num_rows,
-                        *prepared_legacy_source_)));
+                        *prepared_legacy_source_,
+                        load_options_)));
         } else {
             resources = index::ScalarIndexFileLoadResource(
                 index_load_info_.field_type,
-                index_load_info_.index_size,
+                load_options_.estimated_bytes,
                 index_params,
-                index_load_info_.enable_mmap,
+                load_options_.enable_mmap,
                 index_load_info_.num_rows,
                 index_load_info_.index_files,
                 file_manager_context_,
@@ -335,16 +333,14 @@ SealedIndexLoader::SealedIndexLoader(
             index::IndexLoadResource(index_load_info_.field_type,
                                      index_load_info_.element_type,
                                      index_load_info_.index_engine_version,
-                                     index_load_info_.index_size,
+                                     load_options_.estimated_bytes,
                                      index_params,
-                                     index_load_info_.enable_mmap,
+                                     load_options_.enable_mmap,
                                      index_load_info_.num_rows,
                                      index_load_info_.dim);
     }
     if (!packed_v3 && IsVectorDataType(index_load_info_.field_type) &&
         *file_manager_context_.use_async_load) {
-        metadata_options.params = config_;
-        metadata_options.enable_mmap = index_load_info_.enable_mmap;
         load_resource_request_ =
             folly::coro::blockingWait(folly::coro::co_withExecutor(
                 storage::ResolveLoadExecutor(
@@ -353,7 +349,7 @@ SealedIndexLoader::SealedIndexLoader(
                 index::LegacyVectorFileLoadResourceAsync(
                     load_resource_request_,
                     Family() == index::families::kVectorDisk,
-                    metadata_options,
+                    load_options_,
                     *prepared_legacy_source_)));
     }
     if (index_load_info_.load_resource_request.has_value()) {
@@ -397,12 +393,11 @@ SealedIndexLoader::CreateIndex(milvus::OpContext* ctx) {
     auto prepared_source = std::move(prepared_legacy_source_);
     int64_t segment_id = std::stoll(index_load_info_.segment_id);
 
-    storage::LoadOptions options;
-    options.enable_mmap = index_load_info_.enable_mmap;
-    options.estimated_bytes = index_load_info_.index_size;
+    auto options = load_options_;
+    auto& params = options.params;
     index::IndexLoadContext load_ctx(
         ctx,
-        index::GetValueFromConfig<int32_t>(config_, "load_priority")
+        index::GetValueFromConfig<int32_t>(params, "load_priority")
             .value_or(0));
     options.op_ctx = &load_ctx.ctx;
     // Loaders stage local files under localStorage even without mmap.
@@ -412,24 +407,23 @@ SealedIndexLoader::CreateIndex(milvus::OpContext* ctx) {
         "index_files" / index_load_info_.index_id /
         index_load_info_.segment_id / index_load_info_.field_id;
     options.mmap_dir_path = (base_path / "index").string();
-    if (index_load_info_.enable_mmap) {
-        config_[milvus::index::ENABLE_MMAP] = true;
-        config_[milvus::index::MMAP_FILE_PATH] = options.mmap_dir_path;
-        config_[milvus::index::EMB_LIST_META_PATH] =
+    if (options.enable_mmap) {
+        params[milvus::index::ENABLE_MMAP] = true;
+        params[milvus::index::MMAP_FILE_PATH] = options.mmap_dir_path;
+        params[milvus::index::EMB_LIST_META_PATH] =
             (base_path / index::EMB_LIST_META_FILE_NAME).string();
-        config_[milvus::index::EMB_LIST_RAW_INDEX_PATH] =
+        params[milvus::index::EMB_LIST_RAW_INDEX_PATH] =
             (base_path / index::EMB_LIST_RAW_INDEX_FILE_NAME).string();
     } else {
-        config_[milvus::index::ENABLE_MMAP] = false;
+        params[milvus::index::ENABLE_MMAP] = false;
     }
-    options.params = config_;
 
     // Check for cancellation before loading index data
     CheckCancellation(ctx, segment_id, "LoadIndex");
 
     const auto scalar_version =
         milvus::index::GetValueFromConfig<int32_t>(
-            config_, milvus::index::SCALAR_INDEX_ENGINE_VERSION)
+            params, milvus::index::SCALAR_INDEX_ENGINE_VERSION)
             .value_or(1);
     const bool packed_v3 =
         (scalar_version >= 3 || index_type_ == index::FMINDEX_INDEX_TYPE ||
@@ -440,8 +434,7 @@ SealedIndexLoader::CreateIndex(milvus::OpContext* ctx) {
     AssertInfo(static_cast<bool>(loader_entry),
                "no index loader is registered for family {}",
                Family());
-    LOG_DEBUG(
-        "load index family {} with configs: {}", Family(), config_.dump());
+    LOG_DEBUG("load index family {} with configs: {}", Family(), params.dump());
     const auto [loaded, overhead, shared_overhead] = EstimatedResources();
     const index::IndexCacheConfig cache{
         index_key_,
@@ -449,8 +442,7 @@ SealedIndexLoader::CreateIndex(milvus::OpContext* ctx) {
         loaded,
         overhead,
         StorageBytes(),
-        index::GetValueFromConfig<int32_t>(config_, "load_priority")
-            .value_or(0),
+        index::GetValueFromConfig<int32_t>(params, "load_priority").value_or(0),
         shared_overhead};
     index::IndexPtr index;
     if (packed_v3) {

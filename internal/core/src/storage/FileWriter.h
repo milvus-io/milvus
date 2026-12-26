@@ -244,8 +244,11 @@ class FileWriter {
     static constexpr int MAX_EMPTY_LOOPS = 20;
     static constexpr int64_t MAX_WAIT_US = 5000000;  // 5s
 
-    explicit FileWriter(std::string filename,
-                        io::Priority priority = io::Priority::MIDDLE);
+    // Deferred loads can reserve a capacity before the global defaults change.
+    explicit FileWriter(
+        std::string filename,
+        io::Priority priority = io::Priority::MIDDLE,
+        std::optional<size_t> reserved_buffer_size = std::nullopt);
 
     ~FileWriter();
 

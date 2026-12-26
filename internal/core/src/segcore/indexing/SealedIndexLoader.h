@@ -26,6 +26,7 @@
 #include "index/IndexCacheConfig.h"
 #include "storage/FileManager.h"
 #include "storage/IndexEntryReader.h"
+#include "storage/artifact/LoadOptions.h"
 
 namespace milvus::segcore {
 struct LoadIndexInfo;
@@ -79,7 +80,7 @@ class SealedIndexLoader {
             return 0;
         }
         constexpr int64_t MIN_STORAGE_BYTES = 1 * 1024 * 1024;
-        return std::max(index_load_info_.index_size, MIN_STORAGE_BYTES);
+        return std::max(load_options_.estimated_bytes, MIN_STORAGE_BYTES);
     }
 
     index::IndexFamily family_;
@@ -87,11 +88,9 @@ class SealedIndexLoader {
     index::ReaderCaps caps_;
 
     struct IndexLoadInfo {
-        bool enable_mmap;
         std::string mmap_dir_path;
         DataType field_type;
         DataType element_type;
-        int64_t index_size;
         int64_t index_engine_version;
         std::string index_id;
         std::string segment_id;
@@ -107,7 +106,8 @@ class SealedIndexLoader {
     IndexType index_type_;
     milvus::tracer::TraceContext ctx_;
     milvus::storage::FileManagerContext file_manager_context_;
-    Config config_;
+    // Estimation and cache loads share these settings, never an operation context.
+    storage::LoadOptions load_options_;
     milvus::index::IndexFamily source_family_;
     std::string index_key_;
     IndexLoadInfo index_load_info_;
