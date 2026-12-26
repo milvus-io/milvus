@@ -29,11 +29,13 @@
 #include "common/EasyAssert.h"
 #include "common/Json.h"
 #include "common/Tracer.h"
+#include "common/Utils.h"
 #include "common/VectorArray.h"
 #include "exec/expression/Expr.h"
 #include "exec/expression/JsonNumberComparison.h"
 #include "exec/expression/Utils.h"
 #include "fmt/core.h"
+#include "index/contracts/query/IVectorReader.h"
 
 #include "opentelemetry/trace/span.h"
 
@@ -1509,6 +1511,150 @@ PhyBinaryArithOpEvalRangeExpr::ExecArrayLength(OffsetVector* input) {
                        "incomplete ARRAY length result");
             if (!has_offset_input_)
                 MoveCursorForData();
+            return res_vec;
+        }
+    }
+
+    if constexpr (!ElementLevel && std::is_same_v<ArrayType, VectorArrayView>) {
+        if (CaptureDataScanResources().first == nullptr) {
+            if (auto struct_offsets = GetStructElementOffsets(field_id_)) {
+                if (is_nullable_) {
+                    if (struct_offsets->HasRowValidity()) {
+                        for (int64_t i = 0; i < real_batch_size; ++i) {
+                            const int64_t row_id =
+                                has_offset_input_
+                                    ? (*input)[i]
+                                    : (current_data_global_pos_ + i);
+                            if (!struct_offsets->IsRowValid(row_id)) {
+                                valid_res[i] = false;
+                            }
+                        }
+                    } else if (has_offset_input_) {
+                        std::vector<int64_t> row_ids(input->begin(),
+                                                     input->end());
+                        segment_->ApplyFieldValidDataByOffsets(op_ctx_,
+                                                               field_id_,
+                                                               row_ids.data(),
+                                                               real_batch_size,
+                                                               valid_res);
+                    } else {
+                        segment_->ApplyFieldValidDataByRange(
+                            op_ctx_,
+                            field_id_,
+                            current_data_global_pos_,
+                            real_batch_size,
+                            valid_res);
+                    }
+                }
+                if (has_offset_input_) {
+                    std::vector<std::pair<int32_t, int32_t>> ranges(
+                        real_batch_size);
+                    struct_offsets->CopyRowElementRanges(
+                        input->data(), real_batch_size, ranges.data());
+                    for (int64_t i = 0; i < real_batch_size; ++i) {
+                        if (!valid_res[i]) {
+                            continue;
+                        }
+                        res[i] = compare_length(
+                            static_cast<int64_t>(ranges[i].second) -
+                            static_cast<int64_t>(ranges[i].first));
+                    }
+                } else {
+                    std::vector<int32_t> starts(real_batch_size + 1);
+                    struct_offsets->CopyRowElementStarts(
+                        current_data_global_pos_,
+                        real_batch_size,
+                        starts.data());
+                    for (int64_t i = 0; i < real_batch_size; ++i) {
+                        if (!valid_res[i]) {
+                            continue;
+                        }
+                        res[i] =
+                            compare_length(static_cast<int64_t>(starts[i + 1]) -
+                                           static_cast<int64_t>(starts[i]));
+                    }
+                    MoveCursorForData();
+                }
+                return res_vec;
+            }
+
+            // Standalone VECTOR_ARRAY whose raw column was skipped because the
+            // vector index holds raw data: query embedding-list offsets from
+            // the vector reader.
+            std::vector<int64_t> row_ids(real_batch_size);
+            if (has_offset_input_) {
+                for (int64_t i = 0; i < real_batch_size; ++i) {
+                    row_ids[i] = (*input)[i];
+                }
+            } else {
+                for (int64_t i = 0; i < real_batch_size; ++i) {
+                    row_ids[i] = current_data_global_pos_ + i;
+                }
+            }
+            if (is_nullable_) {
+                if (has_offset_input_) {
+                    segment_->ApplyFieldValidDataByOffsets(op_ctx_,
+                                                           field_id_,
+                                                           row_ids.data(),
+                                                           real_batch_size,
+                                                           valid_res);
+                } else {
+                    segment_->ApplyFieldValidDataByRange(
+                        op_ctx_,
+                        field_id_,
+                        current_data_global_pos_,
+                        real_batch_size,
+                        valid_res);
+                }
+            }
+            std::vector<int64_t> valid_ids;
+            std::vector<int64_t> valid_positions;
+            valid_ids.reserve(real_batch_size);
+            valid_positions.reserve(real_batch_size);
+            for (int64_t i = 0; i < real_batch_size; ++i) {
+                if (valid_res[i]) {
+                    valid_ids.push_back(row_ids[i]);
+                    valid_positions.push_back(i);
+                }
+            }
+            if (!valid_ids.empty()) {
+                std::optional<segcore::IndexKey> vec_key;
+                for (const auto& reg :
+                     segment_->IndexRegistrations(field_id_)) {
+                    if (reg.kind == segcore::IndexKind::Vector) {
+                        vec_key = reg.key;
+                        break;
+                    }
+                }
+                AssertInfo(vec_key.has_value(),
+                           "VECTOR_ARRAY field {} has neither raw column nor "
+                           "vector index",
+                           field_id_.get());
+                auto reader_base =
+                    segment_->CreateIndexReader(op_ctx_, *vec_key);
+                auto* vec_reader = dynamic_cast<const index::IVectorReader*>(
+                    reader_base.get());
+                AssertInfo(vec_reader != nullptr && vec_reader->HasRawData(),
+                           "VECTOR_ARRAY index reader for field {} does not "
+                           "provide raw data",
+                           field_id_.get());
+                auto ids_ds = GenIdsDataset(
+                    static_cast<int64_t>(valid_ids.size()), valid_ids.data());
+                auto [_, offsets] =
+                    vec_reader->GetEmbListByIds(ids_ds, vec_reader->Metric());
+                AssertInfo(offsets.size() == valid_ids.size() + 1,
+                           "GetEmbListByIds returned invalid offsets size {}, "
+                           "expected {}",
+                           offsets.size(),
+                           valid_ids.size() + 1);
+                for (size_t j = 0; j < valid_ids.size(); ++j) {
+                    res[valid_positions[j]] = compare_length(
+                        static_cast<int64_t>(offsets[j + 1] - offsets[j]));
+                }
+            }
+            if (!has_offset_input_) {
+                MoveCursorForData();
+            }
             return res_vec;
         }
     }

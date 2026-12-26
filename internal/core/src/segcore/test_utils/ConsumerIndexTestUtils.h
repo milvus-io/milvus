@@ -177,6 +177,95 @@ BuildVectorReader(DataType field_type,
             caps};
 }
 
+template <typename T>
+inline OpenedIndex
+BuildVectorArrayReader(
+    DataType element_type,
+    const std::string& index_type,
+    const std::string& metric,
+    int64_t dim,
+    int64_t logical_rows,
+    int64_t physical_rows,
+    const typename index::VectorBuildInput<T>::value_type* values,
+    std::span<const size_t> embedding_offsets,
+    Config params = Config::object(),
+    ValidityView parent_validity = {}) {
+    params[index::METRIC_TYPE] = metric;
+    params[DIM_KEY] = dim;
+    params[INDEX_NUM_ROWS_KEY] = logical_rows;
+    params[NUM_ROWS_KEY] = logical_rows;
+    params["nullable"] = static_cast<bool>(parent_validity);
+    if (!params.contains(knowhere::indexparam::NLIST)) {
+        params[knowhere::indexparam::NLIST] = 16;
+    }
+    const auto version = knowhere::Version::GetCurrentVersion().VersionNumber();
+    auto adapted = index::AdaptIndexType({.index_type = index_type,
+                                          .field_type = DataType::VECTOR_ARRAY,
+                                          .element_type = element_type,
+                                          .index_engine_version = version,
+                                          .params = std::move(params)});
+    auto builder =
+        index::BuilderRegistry<index::VectorBuildInput<T>>::Instance().Create(
+            adapted.family, adapted.params);
+    AssertInfo(builder != nullptr,
+               "consumer vector-array fixture has no resident-input builder");
+    const size_t count =
+        static_cast<size_t>(physical_rows) *
+        (element_type == DataType::VECTOR_BINARY ? dim / 8 : dim);
+    index::VectorBuildInput<T> input{
+        .physical_values = {values, count},
+        .logical_rows = logical_rows,
+        .physical_rows = physical_rows,
+        .dim = dim,
+        .parent_validity = parent_validity,
+        .embedding_offsets = embedding_offsets,
+    };
+    auto artifact = std::move(*builder).Build(std::move(input));
+
+    auto directory =
+        storage::LocalDirectory::CreateOwned(TestRemotePath,
+                                             "src-consumer-vector-array-XXXXXX",
+                                             "consumer vector array files");
+    auto config = std::make_shared<milvus_storage::api::Properties>();
+    (*config)[PROPERTY_FS_STORAGE_TYPE] = std::string("local");
+    (*config)[PROPERTY_FS_ROOT_PATH] = std::string(directory->Path());
+    const auto id = static_cast<int64_t>(expr_index::NextFixtureId()) + 100000;
+    storage::FileManagerContext context(storage::FieldDataMeta{1, 2, id, 100},
+                                        storage::IndexMeta{id, 100, id, 1},
+                                        storage::CreateChunkManager(config),
+                                        storage::InitArrowFileSystem(config));
+    storage::V1DiskSink sink(context);
+    artifact->Serialize(sink);
+    const auto stats = sink.Finish();
+    std::vector<std::string> files;
+    files.reserve(stats.Files().size());
+    for (const auto& file : stats.Files()) {
+        files.push_back(file.file_name);
+    }
+    storage::LoadOptions options;
+    options.params = adapted.params;
+    options.estimated_bytes = stats.MemSize();
+    context.set_for_loading_index(true);
+    const auto loader =
+        index::LoaderRegistry::Instance().Lookup(adapted.family);
+    AssertInfo(static_cast<bool>(loader),
+               "consumer vector-array fixture has no loader");
+    const auto caps = loader.derive_caps(adapted.params);
+    auto owner =
+        loader.Load({index::IndexFiles{std::move(context),
+                                       std::move(files),
+                                       index::LegacyIndexStorageConfig{}},
+                     std::move(options),
+                     milvus::index::test::TestIndexCacheConfig()});
+    auto reader = owner->CreateReader(nullptr);
+    sink.ReleaseLocalStaging();
+    return {std::move(owner),
+            std::move(reader),
+            adapted.family,
+            std::move(adapted.params),
+            caps};
+}
+
 inline segcore::LoadIndexInfo
 MakeLoadIndexInfo(OpenedIndex opened,
                   DataType field_type,

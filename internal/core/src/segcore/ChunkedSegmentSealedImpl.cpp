@@ -1517,11 +1517,25 @@ ChunkedSegmentSealedImpl::LoadVecIndex(
                                                 info.num_rows,
                                                 info.dim);
     }
-    request.has_raw_data = milvus::index::CanUseIndexRawDataForField(
-        field_meta.get_data_type(), request.has_raw_data);
+    request.has_raw_data =
+        milvus::index::CanUseIndexRawDataForField(field_meta.get_data_type(),
+                                                  request.has_raw_data) &&
+        !field_meta.is_element_nullable();
 
     // Note: raw data lifecycle (eviction/drop) is handled by LoadDiff + ApplyLoadDiff,
     // not here. This avoids unsafe ManualEvictCache on column groups.
+
+    auto bind_struct_offsets = [&](RuntimeResourceState& target_runtime) {
+        if (const auto struct_name = GetStructNameForArrayField(field_meta)) {
+            const auto it =
+                target_runtime.struct_to_element_offsets.find(*struct_name);
+            if (it != target_runtime.struct_to_element_offsets.end() &&
+                it->second != nullptr) {
+                target_runtime.struct_element_offsets_map[field_id] =
+                    it->second;
+            }
+        }
+    };
 
     bool drop_existing = (is_replace && has_index) || has_binlog_index;
     auto entry = make_persisted_index_entry(info);
@@ -1530,6 +1544,9 @@ ChunkedSegmentSealedImpl::LoadVecIndex(
                    "staged vector index load requires committer");
         committer->StageVectorIndexMutationLocked(std::move(entry),
                                                   drop_existing);
+        if (committer->runtime() != nullptr) {
+            bind_struct_offsets(*committer->runtime());
+        }
         LOG_INFO("Has staged vec index load, fieldID:{}. segmentID:{}, ",
                  info.field_id,
                  id_);
@@ -1552,6 +1569,7 @@ ChunkedSegmentSealedImpl::LoadVecIndex(
             replaced != nullptr) {
             retired_indexings.push_back(std::move(replaced));
         }
+        bind_struct_offsets(*next_runtime);
         LOG_INFO("Has load vec index done, fieldID:{}. segmentID:{}, ",
                  info.field_id,
                  id_);
@@ -1891,6 +1909,13 @@ ChunkedSegmentSealedImpl::PrepareStructElementOffsets(
                     GetStructNameForArrayField(schema[field_id]) ==
                         struct_name) {
                     alias = offsets;
+                }
+            }
+            for (const auto field_id : schema.get_field_ids()) {
+                if (GetStructNameForArrayField(schema[field_id]) ==
+                        struct_name &&
+                    !runtime.indexes.Entries(field_id).empty()) {
+                    runtime.struct_element_offsets_map[field_id] = offsets;
                 }
             }
         }
@@ -4203,7 +4228,7 @@ ChunkedSegmentSealedImpl::ApplyFieldValidDataByRange(
         return;
     }
 
-    if (IsOrdinaryVectorDataType(field_meta.get_data_type())) {
+    if (IsVectorDataType(field_meta.get_data_type())) {
         auto index_reader =
             CreateIndexReader(op_ctx, snapshot->runtime, field_id);
         if (index_reader) {
@@ -4264,7 +4289,7 @@ ChunkedSegmentSealedImpl::ApplyFieldValidDataByOffsets(
         return;
     }
 
-    if (IsOrdinaryVectorDataType(field_meta.get_data_type())) {
+    if (IsVectorDataType(field_meta.get_data_type())) {
         auto index_reader =
             CreateIndexReader(op_ctx, snapshot->runtime, field_id);
         if (index_reader) {
@@ -5048,7 +5073,12 @@ ChunkedSegmentSealedImpl::DropFieldData(
         target.fields.erase(it);
     }
     target.geometry_caches.erase(field_id);
-    target.struct_element_offsets_map.erase(field_id);
+    // Keep struct element offsets bound when the field remains active via an
+    // index (e.g. a VECTOR_ARRAY whose raw column was dropped once indexed).
+    if (!schema_has_field || !schema_snapshot->IsFieldInLoadScope(field_id) ||
+        target.indexes.Entries(field_id).empty()) {
+        target.struct_element_offsets_map.erase(field_id);
+    }
     std::unordered_set<std::string> active_structs;
     for (auto id : schema_snapshot->get_field_ids()) {
         if (auto name = GetStructNameForArrayField((*schema_snapshot)[id])) {
@@ -9456,7 +9486,8 @@ ChunkedSegmentSealedImpl::BuildStructElementOffsets(
             }
             runtime.struct_to_element_offsets[name] = offsets;
             for (auto field_id : field_ids) {
-                if (runtime.fields.count(field_id) > 0) {
+                if (runtime.fields.count(field_id) > 0 ||
+                    !runtime.indexes.Entries(field_id).empty()) {
                     runtime.struct_element_offsets_map[field_id] = offsets;
                 }
             }
@@ -9813,8 +9844,12 @@ ChunkedSegmentSealedImpl::PrepareLoadActions(
                 // An interim index cannot supply a replacement for its own column.
                 const auto index = target_index(field);
                 if (index.ready) {
-                    return index.has_raw ||
-                           schema_snapshot->IsBM25FunctionOutput(field);
+                    if (schema_snapshot->IsBM25FunctionOutput(field)) {
+                        return true;
+                    }
+                    return index.has_raw &&
+                           segment_load_info.CanIndexSkipRawFieldData(
+                               field, schema_snapshot);
                 }
                 return !replace && existing.interim_raw_fields.contains(field);
             };
@@ -9939,6 +9974,7 @@ ChunkedSegmentSealedImpl::PrepareLoadActions(
                 build.children,
                 [&](FieldId id) {
                     return !defaults.contains(id) &&
+                           !diff.field_data_to_drop.contains(id) &&
                            (projected.contains(id) ||
                             existing.stored_fields.contains(id));
                 });
