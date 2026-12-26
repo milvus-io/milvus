@@ -38,6 +38,7 @@
 #include "segcore/load_index_c.h"
 #include "DataGen.h"
 #include "PbHelper.h"
+#include "index_test_utils.h"
 #include "indexbuilder_test_utils.h"
 #include "cachinglayer_test_utils.h"
 

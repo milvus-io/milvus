@@ -22,6 +22,7 @@
 #include "common/EasyAssert.h"
 #include "pb/plan.pb.h"
 #include "query/Plan.h"
+#include "segcore/ChunkedSegmentSealedImpl.h"
 #include "segcore/plan_c.h"
 #include "segcore/segment_c.h"
 #include "test_utils/DataGen.h"

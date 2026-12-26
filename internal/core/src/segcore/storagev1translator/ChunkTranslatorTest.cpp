@@ -21,6 +21,7 @@
 #include "segcore/storagev1translator/ChunkTranslator.h"
 #include "storage/RemoteChunkManagerSingleton.h"
 #include "storage/ThreadPools.h"
+#include "test_utils/DataGen.h"
 #include "test_utils/storage_test_utils.h"
 
 using namespace milvus;

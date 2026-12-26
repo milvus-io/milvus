@@ -21,6 +21,7 @@
 #include "common/IndexMeta.h"
 #include "common/Schema.h"
 #include "common/Utils.h"
+#include "expr/ITypeExpr.h"
 #include "index/Meta.h"
 #include "index/contracts/query/INullReader.h"
 #include "index/contracts/query/ISpatialReader.h"
