@@ -271,7 +271,7 @@ func (info *VChannelView) IsActive() bool {
 func (info *VChannelView) IsTombstoned() bool {
 	info.mu.Lock()
 	defer info.mu.Unlock()
-	return isVChannelTombstoned(info.meta.GetState())
+	return !info.closingLocked(0) && isVChannelTombstoned(info.meta.GetState())
 }
 
 type existingCreateCollectionDecision int
@@ -852,7 +852,9 @@ func (info *VChannelView) observeSplit(msg message.ImmutableMessage, control spl
 	info.meta.State = next.VChannelState
 	info.meta.Split = next.Split
 	info.meta.CheckpointTimeTick = msg.TimeTick()
-	info.dirty = true
+	if !closing {
+		info.dirty = true
+	}
 	return closing
 }
 
