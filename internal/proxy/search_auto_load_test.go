@@ -833,7 +833,7 @@ func TestDQLAutoLoadEnsuresAtStartOfRetry(t *testing.T) {
 		ctx := context.WithValue(t.Context(), accesslog.AccessKey{}, accessInfo)
 		started := time.Now()
 		calls := 0
-		err := node.retryDQL(ctx, "", "collection_alias", nil, func(context.Context) (bool, error) {
+		err := node.retryDQL(ctx, "", "collection_alias", false, func(context.Context) (bool, error) {
 			calls++
 			if calls == 1 {
 				require.Equal(t, "false", accessInfo.IsColdSearch())
@@ -857,9 +857,8 @@ func TestDQLAutoLoadRetriesIteratorAfterRepeatedRelease(t *testing.T) {
 	node := &Proxy{metaCache: mockSearchCollectionMeta(t, 100, []string{"v0"}), mixCoord: coord}
 	node.UpdateStateCode(commonpb.StateCode_Healthy)
 
-	params := []*commonpb.KeyValuePair{{Key: IteratorField, Value: "true"}}
 	attempts := 0
-	err := node.retryDQL(t.Context(), "db", "collection", params, func(context.Context) (bool, error) {
+	err := node.retryDQL(t.Context(), "db", "collection", true, func(context.Context) (bool, error) {
 		attempts++
 		if attempts <= 3 {
 			return false, merr.WrapErrCollectionNotLoaded(100)
@@ -881,7 +880,7 @@ func TestDQLAutoLoadRetryStopsOnPermanentErrorsAndCancellation(t *testing.T) {
 		merr.WrapErrServiceUnavailableMsg("shutdown"),
 	} {
 		calls := 0
-		err := node.retryDQL(context.Background(), "db", "collection", nil, func(context.Context) (bool, error) {
+		err := node.retryDQL(context.Background(), "db", "collection", false, func(context.Context) (bool, error) {
 			calls++
 			return false, want
 		})
@@ -890,7 +889,7 @@ func TestDQLAutoLoadRetryStopsOnPermanentErrorsAndCancellation(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	calls := 0
-	err := node.retryDQL(ctx, "db", "collection", nil, func(context.Context) (bool, error) {
+	err := node.retryDQL(ctx, "db", "collection", false, func(context.Context) (bool, error) {
 		calls++
 		cancel()
 		return false, merr.Wrap(merr.ErrQueryViewNotReady, "released")
@@ -919,11 +918,11 @@ func TestDQLAutoLoadUsesConfigAtRequestStart(t *testing.T) {
 		}
 		return false, nil
 	}
-	require.NoError(t, node.retryDQL(t.Context(), "db", "collection", nil, execute))
+	require.NoError(t, node.retryDQL(t.Context(), "db", "collection", false, execute))
 	require.Equal(t, 4, attempts)
 
 	attempts = 0
-	require.ErrorIs(t, node.retryDQL(t.Context(), "db", "collection", nil, execute), merr.ErrCollectionNotLoaded)
+	require.ErrorIs(t, node.retryDQL(t.Context(), "db", "collection", false, execute), merr.ErrCollectionNotLoaded)
 	require.Equal(t, 1, attempts)
 }
 
@@ -972,7 +971,7 @@ func TestDQLAutoLoadRetryHonorsDeadline(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
 	calls := 0
-	err := node.retryDQL(ctx, "db", "collection", nil, func(ctx context.Context) (bool, error) {
+	err := node.retryDQL(ctx, "db", "collection", false, func(ctx context.Context) (bool, error) {
 		calls++
 		<-ctx.Done()
 		return false, merr.Wrap(merr.ErrQueryViewNotReady, "released while request timed out")
@@ -1000,7 +999,7 @@ func TestDQLAutoLoadRetryPreservesLatestReadinessTimeout(t *testing.T) {
 
 	parentCtx := context.Background()
 	executeCalls := 0
-	err := node.retryDQL(parentCtx, "db", "collection", nil, func(context.Context) (bool, error) {
+	err := node.retryDQL(parentCtx, "db", "collection", false, func(context.Context) (bool, error) {
 		executeCalls++
 		return false, merr.WrapErrCollectionNotLoaded(100)
 	})

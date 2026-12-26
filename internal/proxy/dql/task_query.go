@@ -775,7 +775,7 @@ func (t *QueryTask) CanSkipAllocTimestamp() bool {
 		return true
 	}
 	guarantee := t.request.GetGuaranteeTimestamp()
-	if isQueryIteratorRequest(t.request) {
+	if IsQueryIteratorRequest(t.request) {
 		// Only the first iterator page uses BeginTs as its fixed BarrierMVCC.
 		return guarantee != 0
 	}
@@ -785,7 +785,8 @@ func (t *QueryTask) CanSkipAllocTimestamp() bool {
 	return canSkipTimestampForTTL(t.ctx, t.GetMetaCache(), t.request)
 }
 
-func isQueryIteratorRequest(req *milvuspb.QueryRequest) bool {
+// IsQueryIteratorRequest identifies queries that need a fixed iterator snapshot.
+func IsQueryIteratorRequest(req *milvuspb.QueryRequest) bool {
 	value, ok := funcutil.TryGetAttrByKeyFromRepeatedKV(IteratorField, req.GetQueryParams())
 	if !ok {
 		return false
