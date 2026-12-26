@@ -2258,7 +2258,7 @@ func (p *proxyConfig) init(base *BaseTable) {
 				return p.DefaultLoadPriority.DefaultValue
 			}
 		},
-		Export: true,
+		Export: false,
 	}
 	p.DefaultLoadPriority.Init(base.mgr)
 
