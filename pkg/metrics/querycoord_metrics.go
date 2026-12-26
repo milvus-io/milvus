@@ -218,6 +218,7 @@ func DeleteQueryCoordLoadDemand(rgName string) {
 func RegisterQueryCoord(registry *prometheus.Registry) {
 	InitQueryCoordLoadDemand(common.DefaultResourceGroupName)
 
+	registry.MustRegister(queryCoordCompliance)
 	registry.MustRegister(QueryCoordNumCollections)
 	registry.MustRegister(QueryCoordNumPartitions)
 	registry.MustRegister(QueryCoordLoadCount)
