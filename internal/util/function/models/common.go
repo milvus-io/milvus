@@ -116,6 +116,11 @@ const (
 	VoyageAIAKEnvStr   string = "MILVUS_VOYAGEAI_API_KEY"
 )
 
+// assetfeed
+const (
+	AssetFeedAKEnvStr string = "MILVUS_ASSETFEED_API_KEY"
+)
+
 // cohere
 
 const (
