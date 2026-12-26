@@ -1012,6 +1012,35 @@ struct TantivyIndexWrapper {
     }
 
     void
+    boolean_match_query(std::string_view query,
+                        double sparse_ratio,
+                        bool reuse_terms,
+                        uint64_t* words,
+                        uintptr_t num_bits) {
+        auto array = tantivy_boolean_match_query(reader_,
+                                                 query.data(),
+                                                 query.size(),
+                                                 sparse_ratio,
+                                                 reuse_terms,
+                                                 words,
+                                                 num_bits);
+        auto res = RustResultWrapper(array);
+        AssertTantivyOk(res,
+                        "TantivyIndexWrapper.boolean_match_query: {}",
+                        res.result_->error);
+    }
+
+    void
+    boolean_match_query_naive(std::string_view query, void* bitset) {
+        auto array = tantivy_boolean_match_query_naive(
+            reader_, query.data(), query.size(), bitset);
+        auto res = RustResultWrapper(array);
+        AssertTantivyOk(res,
+                        "TantivyIndexWrapper.boolean_match_query_naive: {}",
+                        res.result_->error);
+    }
+
+    void
     phrase_match_query(std::string_view query, uint32_t slop, void* bitset) {
         auto array = tantivy_phrase_match_query(
             reader_, query.data(), query.size(), slop, bitset);

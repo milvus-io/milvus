@@ -17,7 +17,7 @@ impl IndexReaderWrapper {
     // Tokenize `q` with the field's analyzer (falling back to the standard one)
     // and return each token's position and term. A cloned tokenizer keeps the
     // text-match queries thread-safe; this is the one place that tokenizes.
-    fn tokenize_terms(&self, q: &str) -> Vec<(usize, Term)> {
+    pub(crate) fn tokenize_terms(&self, q: &str) -> Vec<(usize, Term)> {
         let mut tokenizer = self
             .index
             .tokenizer_for_field(self.field)
