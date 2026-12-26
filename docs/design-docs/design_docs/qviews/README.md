@@ -225,6 +225,11 @@ Key observations:
   Checkpoint reports cannot generate DataViews. See
   [Transform Start-After TimeTick](transform_start_after_timetick.md) for the
   materialization prerequisite, Import fences, and recovery contract.
+- [Non-exclusive L0 and Mix compaction](../20261223-nonexclusive-compaction.md) proposes
+  extending the baseline with a per-version reservation bound R. It protects
+  future Mix compaction outputs from dispatch through publication. QueryView and Summary
+  retention use the protected replay start. The separate Delta watermark
+  controls ordinary L0 retirement.
 
 ### 5.4 Constraints
 

@@ -148,6 +148,12 @@ retains the whole View's range, not merely its locally assigned Segments. See
 [Transform Start-After TimeTick](transform_start_after_timetick.md) for generation,
 materialization prerequisites, asynchronous publication fences, and recovery.
 
+Under [proposed non-exclusive compaction](../20261223-nonexclusive-compaction.md#coverage-and-watermarks),
+the producer also includes that version's reserved rewrite bound R in F.
+The consumer still receives a single exclusive start and applies transforms
+after each loaded base's own cursor. Neither a live job lookup nor an L0
+read is part of subscription recovery.
+
 Storage GC must protect the suffix required by the latest reloadable View and
 all still-protected older Views, together with SN local recovery requirements.
 L0 materialization alone cannot release this history. RecoveryStorage restores

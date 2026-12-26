@@ -763,6 +763,13 @@ index on StreamingNode during Flush is follow-up work (see #56369).
 
 ### 6.2 L0 — never staged
 
+The channel exclusion below and race R6 describe the baseline. The proposed
+[non-exclusive compaction protocol](20261223-nonexclusive-compaction.md#change-group-lifecycle)
+relaxes them only for ordinary L0 compaction and protected Mix compaction.
+L0 compaction may push to visible parents until publication. Private group members stay excluded. L0 files
+remain shared read inputs until the Delta watermark and reader checks permit
+retirement. No L0 task creates a change group.
+
 L0 is a delta segment with no sort/index; L0 compaction only advances target
 segments' manifest versions without changing membership. Keep the #52537
 behavior: `recomputeDataView` (content change → `compact_version` +1).
@@ -783,6 +790,14 @@ drains existing groups, and then runs queued L0 and clustering work. This
 remains an open admission/scheduling requirement.
 
 ### 6.3 Mix / Sort compaction — deferred superseded retirement
+
+For [protected Mix compaction](20261223-nonexclusive-compaction.md#change-group-lifecycle),
+reserve the minimum frozen input cursor before dispatch under the future
+group ID. The reservation survives worker execution, STAGED, private Sort
+and READY retries. Publish the final members with their proven cursors and
+release protection only as their coverage takes over. Serialize this switch
+with L0 compaction commits on the parents as well as on new members. Recovery must
+also find reservations whose workers have yet to produce a group.
 
 Today: `completeMixCompactionMutation` / `completeSortCompactionMutation` drop
 the inputs in the **same txn that creates the outputs**. After staging:

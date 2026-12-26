@@ -101,6 +101,22 @@ L1 created before T. Pending imports and other asynchronous publications retain
 their own fences. See [Transform Start-After TimeTick](transform_start_after_timetick.md)
 for the proof, atomic publication requirements, and retention obligations.
 
+### Proposed coverage for concurrent rewrites
+
+[Non-exclusive compaction](../20261223-nonexclusive-compaction.md#coverage-and-watermarks)
+extends the W/A baseline for protected channels. Freeze R, the minimum
+reserved input cursor across all publishable rewrites, with each new shard
+version. An explicitly empty reservation set leaves W/A sufficient. Every
+producer, copy, recovery and projection path derives `F = min(W, A, R)`
+from the same immutable inputs. A release that advances F can require a
+new version even if selected bases do not change.
+
+Before dispatch, reject a reservation below the committed F. During group
+publication, compute A from the actual replacement bases and keep other
+reservations in R. Never release the outgoing reservation before the selected
+outputs protect their own cursors. Recovery restores the live reservation
+set before new publication while retaining each old version's frozen bounds.
+
 ## Supported read Schema
 
 SchemaVersion is persisted with each immutable collection snapshot. Initial
@@ -603,11 +619,16 @@ recognizes the CollectionMeta tombstone and removes the remaining DataView keys.
 
 `DataViewRetention(pchannel)` selects the smallest DataVersion still present in
 each Collection's version map, including temporary GC tombstones. Since each
-shard's F=min(W,A) is nondecreasing across DataVersions, this covers all retained
+shard's F is nondecreasing across DataVersions, this covers all retained
 versions. `GetDataViewRetention` returns a map from each matching VChannel to F;
 it does not aggregate the map into one minimum. Collections without a published
 snapshot contribute no entries. RecoveryStorage keeps those channels protected
 by their recovered creation TimeTicks (or zero if unknown).
+
+The proposed rewrite constraint participates in the retained version's F.
+Ordinary L0 retirement separately uses the **latest committed** version's F
+and durable M. The Summary retention query must never return that Delta
+watermark in place of the oldest retained version's F.
 
 SN merges returned entries into its per-VChannel retention map before GC. An
 omission never clears a pin. Summary remains a continuous PChannel log: each

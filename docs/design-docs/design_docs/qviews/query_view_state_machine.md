@@ -38,6 +38,11 @@ Checkpoint reports cannot generate a DataView. A Manifest update need not advanc
 the frontier. The production Balancer consumes DataView publications and prepares
 a replacement when DataVersion advances, even if membership is unchanged.
 
+The [protected Mix compaction proposal](../20261223-nonexclusive-compaction.md#coverage-and-watermarks)
+extends the producer calculation to `min(W, A, R)` using the reservation
+bound frozen with that DataVersion. The state machine consumes the same
+exclusive replay start, including when only a reservation release advances it.
+
 ### 1.1 Preparing
 
 **Entry Conditions:**
