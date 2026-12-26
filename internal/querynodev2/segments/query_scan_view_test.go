@@ -20,6 +20,7 @@ import (
 	"context"
 	"testing"
 
+	"github.com/apache/arrow/go/v17/arrow"
 	"github.com/apache/arrow/go/v17/arrow/array"
 	"github.com/apache/arrow/go/v17/arrow/memory"
 	"github.com/bytedance/mockey"
@@ -30,6 +31,8 @@ import (
 	"github.com/milvus-io/milvus/internal/util/function/chain"
 	"github.com/milvus-io/milvus/internal/util/function/grep/native"
 	"github.com/milvus-io/milvus/internal/util/segcore"
+	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/util/conc"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -121,7 +124,7 @@ func TestQueryScanUsesQueryViewNativeHandle(t *testing.T) {
 					require.NoError(t, err)
 					record := scanIdentityRecord(alloc, []int64{7, 11}, []int64{1, 2}, []int64{10, 20}, false)
 					defer record.Release()
-					result, err := runQueryScanSegment(context.Background(), 101, 10, repr, RetrieveSegmentResult{Segment: s, Record: record}, plan)
+					result, err := runQueryScanSegment(context.Background(), 101, "", 10, repr, RetrieveSegmentResult{Segment: s, Record: record}, plan)
 					if outcome == "empty" {
 						require.NoError(t, err)
 						require.NotNil(t, result)
@@ -143,5 +146,60 @@ func TestQueryScanUsesQueryViewNativeHandle(t *testing.T) {
 				})
 			})
 		}
+	}
+}
+
+func TestQueryScanGrepInputBinding(t *testing.T) {
+	paramtable.Init()
+	for _, tc := range []struct {
+		name     string
+		fieldID  int64
+		dataType schemapb.DataType
+		path     []string
+		pointer  string
+	}{
+		{"varchar", 101, schemapb.DataType_VarChar, nil, ""},
+		{"text", 102, schemapb.DataType_Text, nil, ""},
+		{"payload", 103, schemapb.DataType_JSON, nil, ""},
+		{`payload["a/b"]["~events"][0]["msg"]`, 103, schemapb.DataType_JSON, []string{"a/b", "~events", "0", "msg"}, "/a~1b/~0events/0/msg"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mockey.PatchConvey("forward the resolved input to the native segment", t, func() {
+				pool := conc.NewPool[any](1)
+				defer pool.Release()
+				mockey.Mock(GetChainPool).Return(pool).Build()
+				var got native.ScanRequest
+				mockey.Mock(segcore.NewGrepSegment).Return(grepScanFunc(func(_ context.Context, _ *array.Int64, req native.ScanRequest) (*native.ScanResult, error) {
+					got = req
+					return nil, context.Canceled
+				})).Build()
+				chainPB := &schemapb.FunctionChain{
+					Stage: schemapb.FunctionChainStage_FunctionChainStageQueryScan,
+					Ops:   []*schemapb.FunctionChainOp{{Op: "grep", Inputs: []string{tc.name}, Outputs: []string{"matches"}, Params: map[string]*schemapb.FunctionParamValue{"arguments": {Value: &schemapb.FunctionParamValue_StringValue{StringValue: "-e timeout"}}}}},
+				}
+				record := scanIdentityRecord(memory.DefaultAllocator, []int64{7}, []int64{1}, []int64{10}, false)
+				defer record.Release()
+				segment := &LocalSegment{baseSegment: baseSegment{segmentType: SegmentTypeSealed}, csegment: &mock_segcore.MockCSegment{}}
+				resolved := chain.ResolvedChainInput{LogicalName: tc.name, SourceFieldID: tc.fieldID, DataType: tc.dataType, NestedPath: tc.path}
+				q, err := PrepareQueryScan(
+					&querypb.QueryRequest{Req: &internalpb.RetrieveRequest{Limit: 10}},
+					&schemapb.CollectionSchema{},
+					&chain.QueryChainPlan{
+						Chain:        chainPB,
+						InputPlan:    &chain.DataFrameInputPlan{Inputs: []chain.ResolvedChainInput{resolved}},
+						OutputSchema: arrow.NewSchema(nil, nil),
+					},
+					[]RetrieveSegmentResult{{Segment: segment, Record: record}},
+					&segcore.RetrievePlan{},
+				)
+				require.NoError(t, err)
+				require.Equal(t, tc.fieldID, q.fieldID)
+				require.Equal(t, tc.pointer, q.jsonPointer)
+				err = q.Scan(context.Background(), 0)
+				require.ErrorIs(t, err, context.Canceled)
+				require.Equal(t, tc.fieldID, got.FieldID)
+				require.Equal(t, tc.pointer, got.JSONPointer)
+			})
+		})
 	}
 }
