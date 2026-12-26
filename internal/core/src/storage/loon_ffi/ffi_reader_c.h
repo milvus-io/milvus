@@ -83,6 +83,8 @@ NewPackedFFIReaderWithManifest(const LoonManifest* loon_manifest,
  * This is used when the caller already has the physical file layout, such as
  * StorageV3 deltalogs from a manifest. The reader uses the same property
  * injection and CMEK path as NewPackedFFIReaderWithManifest.
+ *
+ * schema may be NULL: each column's type is then taken from the source format.
  */
 CStatus
 NewPackedFFIReaderWithColumnGroups(const LoonColumnGroups* column_groups,
@@ -96,6 +98,26 @@ NewPackedFFIReaderWithColumnGroups(const LoonColumnGroups* column_groups,
                                    const char* external_source,
                                    const char* external_spec,
                                    int64_t buffer_size);
+
+/**
+ * @brief Reports which columns of a column group its file really has.
+ *
+ * A column group names the columns its caller wants; nothing checks that the
+ * file has them. This opens the file's own schema, without reading any data,
+ * so the caller can leave out the columns it lacks. For a Lance fragment that
+ * is the schema of the dataset version the fragment is pinned to.
+ *
+ * @param column_groups  One column group with one file.
+ * @param exists         Output array with one entry per column of the group,
+ *                       true when the file has a column of that name.
+ */
+CStatus
+FindFFIFileColumns(const LoonColumnGroups* column_groups,
+                   CStorageConfig c_storage_config,
+                   int64_t collection_id,
+                   const char* external_source,
+                   const char* external_spec,
+                   bool* exists);
 
 /**
  * @brief Gets an ArrowArrayStream from the FFI reader for streaming data access.

@@ -118,7 +118,8 @@ func addDeltaLogsToManifest(
 	// The C++ loon library converts absolute paths to relative at commit time
 	for _, deltaLog := range deltaLogs {
 		cPath := C.CString(deltaLog.Path)
-		result := C.loon_transaction_add_delta_log(transactionHandle, cPath, C.int64_t(deltaLog.NumEntries))
+		result := C.loon_transaction_add_delta_log(
+			transactionHandle, cPath, C.int64_t(deltaLog.NumEntries), 0, 0, nil) // the sizes are unknown
 		C.free(unsafe.Pointer(cPath))
 
 		if err := HandleLoonFFIResult(result); err != nil {

@@ -23,6 +23,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -513,6 +514,37 @@ func TestMinioObjectStorageWalkWithObjectsMapsErrors(t *testing.T) {
 		})
 		assert.ErrorIs(t, err, context.Canceled)
 	})
+}
+
+// TestMinioObjectStorageWalkWithObjectsStopsEarly checks that a walk that stops
+// before the last object does not leave the goroutine that lists the objects behind.
+func TestMinioObjectStorageWalkWithObjectsStopsEarly(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/xml")
+		fmt.Fprint(w, "<ListBucketResult><IsTruncated>false</IsTruncated>")
+		for i := range 5 {
+			fmt.Fprintf(w, "<Contents><Key>p/%d</Key><LastModified>2026-01-01T00:00:00.000Z</LastModified></Contents>", i)
+		}
+		fmt.Fprint(w, "</ListBucketResult>")
+	}))
+	defer server.Close()
+	client, err := minio.New(strings.TrimPrefix(server.URL, "http://"), &minio.Options{
+		Creds:  credentials.NewStaticV4("access-key", "secret-key", ""),
+		Region: "us-east-1",
+	})
+	require.NoError(t, err)
+
+	var seen []string
+	storage := &MinioObjectStorage{Client: client}
+	require.NoError(t, storage.WalkWithObjects(context.Background(), "test-bucket", "p/", true, func(info *ChunkObjectInfo) bool {
+		seen = append(seen, info.FilePath)
+		return false
+	}))
+	assert.Equal(t, []string{"p/0"}, seen)
+	assert.Eventually(t, func() bool {
+		stacks := make([]byte, 1<<20)
+		return !strings.Contains(string(stacks[:runtime.Stack(stacks, true)]), "listObjects")
+	}, 5*time.Second, 10*time.Millisecond)
 }
 
 func TestMapObjectStorageError_MinIO_NewErrors(t *testing.T) {

@@ -89,13 +89,10 @@ type Checker struct {
 	closeOnce sync.Once
 	closeChan chan struct{}
 
-	// Preparation owns no worker tasks until its complete plan is durable.
-	// Bound source I/O separately from the state-machine loop and stop all
-	// attempts before releasing this checker on leadership loss/shutdown.
-	prepareMu     sync.Mutex
-	preparing     map[int64]context.CancelFunc
-	prepareWG     sync.WaitGroup
-	prepareClosed bool
+	// One pool for each kind, so that Lance datasets whose source does not answer
+	// do not hold up snapshot imports.
+	snapshotPreparer preparer
+	lancePreparer    preparer
 }
 
 func NewImportChecker(ctx context.Context,
@@ -147,7 +144,8 @@ func (c *Checker) runStateMachineLoop() {
 			mlog.Info(c.Ctx, "import checker state-machine loop exited")
 			return
 		case <-ticker.C:
-			c.cancelInactiveSnapshotPreparations()
+			c.snapshotPreparer.cancelInactive(c.Ctx, c.ImportMeta)
+			c.lancePreparer.cancelInactive(c.Ctx, c.ImportMeta)
 			jobs := c.ImportMeta.GetJobBy(c.Ctx,
 				WithJobVersions(internalpb.ImportVersion_ImportVersionV2),
 				WithoutJobStates(internalpb.ImportJobState_Completed))
@@ -213,14 +211,9 @@ func (c *Checker) runGCLoop() {
 
 func (c *Checker) Close() {
 	c.closeOnce.Do(func() {
-		c.prepareMu.Lock()
-		c.prepareClosed = true
-		for _, cancel := range c.preparing {
-			cancel()
-		}
 		close(c.closeChan)
-		c.prepareMu.Unlock()
-		c.prepareWG.Wait()
+		c.snapshotPreparer.close()
+		c.lancePreparer.close()
 	})
 }
 
@@ -296,7 +289,13 @@ func (c *Checker) getLackFilesForImports(job ImportJob) []*datapb.ImportFileStat
 
 func (c *Checker) CheckPendingJob(job ImportJob) {
 	if importutilv2.IsSnapshotPreparation(job.GetFiles()) {
-		c.scheduleSnapshotPreparation(job)
+		c.snapshotPreparer.start(c.Ctx, job, c.prepareSnapshotJob)
+		return
+	}
+	if importutilv2.IsLanceUnsplit(job.GetFiles(), job.GetOptions()) {
+		c.lancePreparer.start(c.Ctx, job, func(ctx context.Context, job ImportJob) {
+			splitLanceJob(ctx, c.Meta.ChunkManager, c.alloc, c.ImportMeta, job)
+		})
 		return
 	}
 	log := mlog.With(mlog.FieldJobID(job.GetJobID()))
@@ -962,6 +961,12 @@ func (c *Checker) CheckGC(job ImportJob) {
 			}
 		}
 		if !shouldRemoveJob {
+			return
+		}
+		// It comes before the rollback, so that a removal that is tried again does not
+		// broadcast the rollback again.
+		if err := removeLanceManifests(c.Ctx, c.Meta.ChunkManager, job); err != nil {
+			log.Warn(c.Ctx, "remove lance explore manifests failed, will retry", mlog.Err(err))
 			return
 		}
 		// In a CDC replicating cluster, a failed 2PC source import must release the

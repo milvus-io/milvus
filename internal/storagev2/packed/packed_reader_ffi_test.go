@@ -1,15 +1,18 @@
 package packed
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"math"
+	"os"
 	"path"
 	"testing"
 
 	"github.com/apache/arrow/go/v17/arrow"
 	"github.com/apache/arrow/go/v17/arrow/array"
 	"github.com/apache/arrow/go/v17/arrow/memory"
+	"github.com/apache/arrow/go/v17/parquet/pqarrow"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/exp/rand"
@@ -18,6 +21,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 func TestPackedFFIReader(t *testing.T) {
@@ -523,4 +527,46 @@ func TestPackedFFIReaderMilvusTableFieldMapping(t *testing.T) {
 	require.NoError(t, err)
 	_, err = NewFFIPackedReader(corrupt, schema, []string{"101", "103"}, 8192, config, nil, ExternalReaderContext{})
 	require.Error(t, err)
+}
+
+// TestFindFragmentColumns checks that a file reports which of the wanted
+// columns it has, including one it lacks, which a reader refuses to open.
+func TestFindFragmentColumns(t *testing.T) {
+	paramtable.Init()
+	dir := t.TempDir()
+	schema := arrow.NewSchema([]arrow.Field{
+		{Name: "id", Type: arrow.PrimitiveTypes.Int64},
+		{Name: "$meta", Type: arrow.BinaryTypes.String},
+		{Name: "unused", Type: arrow.PrimitiveTypes.Int32},
+	}, nil)
+	b := array.NewRecordBuilder(memory.DefaultAllocator, schema)
+	defer b.Release()
+	b.Field(0).(*array.Int64Builder).Append(1)
+	b.Field(1).(*array.StringBuilder).Append("{}")
+	b.Field(2).(*array.Int32Builder).Append(1)
+	rec := b.NewRecord()
+	defer rec.Release()
+	file, err := os.Create(path.Join(dir, "a.parquet"))
+	require.NoError(t, err)
+	writer, err := pqarrow.NewFileWriter(schema, file, nil, pqarrow.DefaultWriterProps())
+	require.NoError(t, err)
+	require.NoError(t, writer.Write(rec))
+	require.NoError(t, writer.Close())
+
+	storageConfig := &indexpb.StorageConfig{RootPath: dir, StorageType: "local"}
+	fragment := Fragment{FilePath: file.Name(), EndRow: 1, RowCount: 1}
+	find := func(fragment Fragment, columns ...string) (typeutil.Set[string], error) {
+		return FindFragmentColumns(context.Background(), columns, "parquet", fragment, storageConfig, ExternalSpecContext{})
+	}
+
+	found, err := find(fragment, "id", "tag", "$meta")
+	require.NoError(t, err)
+	assert.Equal(t, typeutil.NewSet("id", "$meta"), found)
+
+	found, err = find(fragment)
+	require.NoError(t, err)
+	assert.Empty(t, found)
+
+	_, err = find(Fragment{FilePath: path.Join(dir, "missing.parquet"), EndRow: 1, RowCount: 1}, "id")
+	assert.ErrorContains(t, err, "missing.parquet")
 }

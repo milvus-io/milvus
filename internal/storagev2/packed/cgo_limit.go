@@ -66,6 +66,10 @@ import (
 //     (C.loon_exttable_explore)                                   explore_ffi.go
 //   - ReadFileInfosFromManifestPath
 //     (C.loon_exttable_read_manifest)                             explore_ffi.go
+//   - ExploreLanceDataset
+//     (C.loon_exttable_explore)                                   lance_ffi.go
+//   - FindFragmentColumns
+//     (C.FindFFIFileColumns)                                      packed_reader_ffi.go
 //
 // Async manifest executor worker (wrapped):
 //   - runWorker               (C.milvusRunManifestTask)           manifest_async.go

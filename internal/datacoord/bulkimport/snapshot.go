@@ -39,54 +39,8 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/parameterutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
-	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
-
-// cancelInactiveSnapshotPreparations is called each checker tick, including
-// for jobs whose channels are not ready. A terminal job must not keep doing I/O.
-func (c *Checker) cancelInactiveSnapshotPreparations() {
-	c.prepareMu.Lock()
-	defer c.prepareMu.Unlock()
-	for id, cancel := range c.preparing {
-		job := c.ImportMeta.GetJob(c.Ctx, id)
-		if job == nil || job.GetState() != internalpb.ImportJobState_Pending || !importutilv2.IsSnapshotPreparation(job.GetFiles()) {
-			cancel()
-		}
-	}
-}
-
-func (c *Checker) scheduleSnapshotPreparation(job ImportJob) {
-	c.prepareMu.Lock()
-	// A fixed small bound prevents a backlog from creating one goroutine and
-	// source client per pending job. The next checker tick admits queued work.
-	if c.prepareClosed || c.preparing[job.GetJobID()] != nil || len(c.preparing) >= 4 {
-		c.prepareMu.Unlock()
-		return
-	}
-	ctx, cancel := context.WithCancel(c.Ctx)
-	if job.GetTimeoutTs() != 0 {
-		cancel()
-		deadline, _ := tsoutil.ParseTS(job.GetTimeoutTs())
-		ctx, cancel = context.WithDeadline(c.Ctx, deadline)
-	}
-	if c.preparing == nil {
-		c.preparing = make(map[int64]context.CancelFunc)
-	}
-	c.preparing[job.GetJobID()] = cancel
-	c.prepareWG.Add(1)
-	c.prepareMu.Unlock()
-	go func() {
-		defer c.prepareWG.Done()
-		defer func() {
-			cancel()
-			c.prepareMu.Lock()
-			delete(c.preparing, job.GetJobID())
-			c.prepareMu.Unlock()
-		}()
-		c.prepareSnapshotJob(ctx, job)
-	}()
-}
 
 func (c *Checker) prepareSnapshotJob(ctx context.Context, job ImportJob) {
 	// Recovered jobs must validate the reference before doing source I/O.

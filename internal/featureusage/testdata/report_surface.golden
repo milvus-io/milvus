@@ -177,6 +177,7 @@ counter	mixcoord	import_file_type=JSONLine
 counter	mixcoord	import_file_type=NumPy
 counter	mixcoord	import_file_type=Parquet
 counter	mixcoord	import_file_type=CSV
+counter	mixcoord	import_file_type=Lance
 counter	mixcoord	import_file_type=binlog
 counter	mixcoord	compaction=mix
 counter	mixcoord	compaction=l0

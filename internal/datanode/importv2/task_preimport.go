@@ -196,7 +196,7 @@ func (t *PreImportTask) Execute() []*conc.Future[any] {
 			t.manager.Update(t.GetTaskID(), UpdateState(datapb.ImportTaskStateV2_Failed), UpdateReason(reason))
 			return err
 		}
-		mlog.Info(t.ctx, "read file stat done", WrapLogFields(t, mlog.Strings("files", file.GetPaths()),
+		mlog.Info(t.ctx, "read file stat done", WrapLogFields(t, mlog.String("file", file.String()),
 			mlog.Duration("dur", time.Since(start)))...)
 		return nil
 	}

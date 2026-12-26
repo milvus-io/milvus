@@ -997,7 +997,7 @@ func GetTaskProgresses(ctx context.Context, job ImportJob, importMeta ImportMeta
 		}
 		for _, fileStat := range task.GetFileStats() {
 			progresses = append(progresses, &internalpb.ImportTaskProgress{
-				FileName:     fmt.Sprintf("%v", fileStat.GetImportFile().GetPaths()),
+				FileName:     importutilv2.FileName(fileStat.GetImportFile()),
 				FileSize:     fileStat.GetFileSize(),
 				Reason:       task.GetReason(),
 				Progress:     progress,
@@ -1023,7 +1023,7 @@ func GetTaskProgresses(ctx context.Context, job ImportJob, importMeta ImportMeta
 func getV3TaskProgresses(ctx context.Context, job ImportJob, importMeta ImportMeta) []*internalpb.ImportTaskProgress {
 	pathsByFile := make(map[int64]string)
 	for _, file := range job.GetFiles() {
-		pathsByFile[file.GetId()] = fmt.Sprintf("%v", file.GetPaths())
+		pathsByFile[file.GetId()] = importutilv2.FileName(file)
 	}
 	rowsByFile, sizeByFile := make(map[int64]int64), make(map[int64]int64)
 	for _, task := range importMeta.GetTaskByJob(ctx, job.GetJobID(), WithType(PreImportTaskV3Type)) {
@@ -1321,8 +1321,8 @@ func ValidateImportFilePaths(cm storage.ChunkManager, files []*msgpb.ImportFile,
 			paramtable.Get().MinioCfg.RootPath.GetValue(), common.SegmentInsertLogPath)
 		denied = appendDenied(denied, legacyInsertLog, localStorage)
 	} else {
-		// Explore planning manifests live at the bucket root on remote storage,
-		// outside minio.rootPath (external_collection_refresh_manager.go
+		// The explore manifests of an external collection refresh live at the bucket
+		// root on remote storage, outside minio.rootPath (externalrefresh/manager.go
 		// exploreDirForChunkManager), so no root-anchored entry can reach them.
 		// They are milvus-table-explore.json, which the import extension
 		// whitelist accepts, so nothing else bounds them either.

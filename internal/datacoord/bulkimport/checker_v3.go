@@ -73,6 +73,8 @@ type importCheckerV3 struct {
 	retrying typeutil.UniqueSet // Failed jobs waiting for the next 2s tick to retry task cleanup
 	wakeChan chan struct{}
 
+	preparer preparer
+
 	wg        sync.WaitGroup
 	closeOnce sync.Once
 }
@@ -152,6 +154,9 @@ func shouldWakeV3Job(before, after ImportJob) bool {
 		return true
 	}
 	if before != nil && !JobIDRangesSet(before) && JobIDRangesSet(after) {
+		return true
+	}
+	if needsPreparation(before) && !needsPreparation(after) {
 		return true
 	}
 	return afterState == internalpb.ImportJobState_Committing && allVchannelsCommitted(after) &&
@@ -259,6 +264,7 @@ func (c *importCheckerV3) Start() {
 			mlog.Info(c.ctx, "import checker v3 state-machine loop exited")
 			return
 		case <-ticker.C:
+			c.preparer.cancelInactive(c.ctx, c.importMeta)
 			c.enqueueActiveJobs()
 		}
 	}
@@ -408,6 +414,7 @@ func (c *importCheckerV3) runGCLoop() {
 func (c *importCheckerV3) Close() {
 	c.closeOnce.Do(func() {
 		c.cancel()
+		c.preparer.close()
 	})
 }
 

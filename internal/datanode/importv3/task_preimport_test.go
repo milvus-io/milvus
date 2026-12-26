@@ -30,6 +30,7 @@ import (
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/util/importutilv2"
 	importcommon "github.com/milvus-io/milvus/internal/util/importutilv2/common"
+	"github.com/milvus-io/milvus/internal/util/importutilv2/lance"
 	"github.com/milvus-io/milvus/internal/util/importutilv2/numpy"
 	"github.com/milvus-io/milvus/internal/util/importutilv2/parquet"
 	"github.com/milvus-io/milvus/pkg/v3/common"
@@ -146,6 +147,19 @@ func TestPreImportCheapRowCountDispatchesByFileType(t *testing.T) {
 			return 44, 55, 66, nil
 		}).Build()
 	defer numpyMock.UnPatch()
+	lanceCalls := 0
+	// The mock records its arguments; the subtest asserts them with its own t.
+	var lanceDir string
+	var lanceVersion uint64
+	lanceMock := mockey.Mock(lance.NumRowsAndBytes).To(
+		func(_ context.Context, _ storage.ChunkManager, _ *schemapb.CollectionSchema, version uint64, source *internalpb.LanceImportSource,
+			_ *indexpb.StorageConfig, _ *lance.ExternalSource,
+		) (int64, int64, error) {
+			lanceCalls++
+			lanceDir, lanceVersion = source.GetDatasetPath(), version
+			return 77, 88, nil
+		}).Build()
+	defer lanceMock.UnPatch()
 
 	t.Run("parquet reads the footer", func(t *testing.T) {
 		rows, bytes, size, cheap, err := task.simpleRowCount(context.Background(), task.cm,
@@ -165,6 +179,20 @@ func TestPreImportCheapRowCountDispatchesByFileType(t *testing.T) {
 		require.Equal(t, int64(44), rows)
 		require.Equal(t, int64(55), bytes)
 		require.Equal(t, int64(66), size)
+	})
+
+	t.Run("lance reads the manifest", func(t *testing.T) {
+		task.req.Options = []*commonpb.KeyValuePair{{Key: importutilv2.LanceVersion, Value: "7"}}
+		defer func() { task.req.Options = nil }()
+		rows, bytes, size, cheap, err := task.simpleRowCount(context.Background(), task.cm,
+			&internalpb.ImportFile{LanceSource: &internalpb.LanceImportSource{DatasetPath: "ds.lance"}})
+		require.NoError(t, err)
+		require.True(t, cheap)
+		require.Equal(t, "ds.lance", lanceDir)
+		require.Equal(t, uint64(7), lanceVersion)
+		require.Equal(t, int64(77), rows)
+		require.Equal(t, int64(88), bytes)
+		require.Equal(t, int64(88), size, "maxImportFileSizeInGB applies to the estimated size of the range")
 	})
 
 	t.Run("csv and json take the scan path", func(t *testing.T) {
@@ -188,6 +216,7 @@ func TestPreImportCheapRowCountDispatchesByFileType(t *testing.T) {
 
 	require.Equal(t, 1, parquetCalls, "only the parquet case may touch the parquet footer")
 	require.Equal(t, 1, numpyCalls, "only the numpy case may touch the numpy header")
+	require.Equal(t, 1, lanceCalls, "only the lance case may read a lance dataset")
 }
 
 // TestPreImportV3RejectsNumpyNamingNoField pins that a file set naming no

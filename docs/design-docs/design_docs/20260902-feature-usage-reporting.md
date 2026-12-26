@@ -825,7 +825,7 @@ These differ in kind from the rest: they report what was **materialized**, not w
 They require a pass over segment metadata, which is why they were planned as a separate phase.
 
 Import file types and compaction types are not coordinator metadata (the job records are
-garbage-collected), so they are **request-group counters**: `import_file_type=<JSON|JSONLine|NumPy|Parquet|CSV|binlog>` (`CSV` is
+garbage-collected), so they are **request-group counters**: `import_file_type=<JSON|JSONLine|NumPy|Parquet|CSV|Lance|binlog>` (`CSV` and `Lance` are
 *(undocumented)*; `binlog` is a milvus-backup restore or an L0 import, whose files are binlog path
 prefixes with no file type of their own, decided from the `backup` / `l0_import` option) and `compaction=<mix|l0|clustering|sort|partition_key_sort|clustering_partition_key_sort|bump_schema_version>`,
 one value per `CompactionType` (`sort` and `mix` are *(undocumented)*; unrecognized types fold to

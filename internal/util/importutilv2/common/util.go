@@ -129,6 +129,28 @@ func CheckValidString(s string, maxLength int64, field *schemapb.FieldSchema) er
 	return nil
 }
 
+// CheckProvidedField returns an error when an import file provides a field that
+// Milvus generates: an auto-ID primary key, unless the collection sets
+// allow_insert_auto_id, and a function output, unless it is not a BM25 one and
+// the collection allows inserting such outputs.
+func CheckProvidedField(schema *schemapb.CollectionSchema, field *schemapb.FieldSchema) error {
+	if typeutil.IsAutoPKField(field) {
+		if allowInsertAutoID, _ := common.IsAllowInsertAutoID(schema.GetProperties()...); !allowInsertAutoID {
+			return merr.WrapErrImportFailedMsg("the primary key '%s' is auto-generated, no need to provide", field.GetName())
+		}
+	}
+	if field.GetIsFunctionOutput() {
+		if typeutil.IsBM25FunctionOutputField(field, schema) {
+			return merr.WrapErrImportFailedMsg("not allowed to provide data for BM25 function output field '%s'", field.GetName())
+		}
+		if !common.GetCollectionAllowInsertNonBM25FunctionOutputs(schema.GetProperties()) {
+			return merr.WrapErrImportFailedMsg("not allowed to provide data for function output field '%s', "+
+				"set collection property '%s' to enable", field.GetName(), common.CollectionAllowInsertNonBM25FunctionOutputs)
+		}
+	}
+	return nil
+}
+
 // RemoveUnpopulatedFunctionOutputFields removes function output fields that have no data
 // from the InsertData. These fields are computed downstream (e.g., BM25 sparse vectors),
 // not from the data source.

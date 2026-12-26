@@ -773,6 +773,13 @@ func (c *Callbacks) UpdateImportAckCallback(ctx context.Context, result message.
 	// file has rows.
 	idRanges := body.GetIdRanges()
 	files := job.GetFiles()
+	if job.GetState() == internalpb.ImportJobState_Pending && importutilv2.IsLanceUnsplit(files, job.GetOptions()) {
+		// The primary splits a Lance dataset into import files before it assigns
+		// ranges to them; this cluster has not finished its own, identical split.
+		// Retry until it has, or until the split fails the job. Only a Pending job
+		// is ever split: retrying for any other would never end.
+		return merr.WrapErrServiceUnavailable(fmt.Sprintf("import job %d has not split its lance dataset yet", jobID))
+	}
 	if len(idRanges) != len(files) {
 		reason := fmt.Sprintf("UpdateImport carries %d file ranges but the job has %d files", len(idRanges), len(files))
 		mlog.Warn(ctx, "UpdateImport file count does not match the job; failing import",
