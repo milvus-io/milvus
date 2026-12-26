@@ -3,7 +3,11 @@ package qnview
 import (
 	"context"
 
+	"github.com/pingcap/failpoint"
+	"go.opentelemetry.io/otel/trace"
+
 	"github.com/milvus-io/milvus/internal/querynodev2/segments"
+	"github.com/milvus-io/milvus/internal/util/pklookupfixture"
 	"github.com/milvus-io/milvus/internal/views/optimizer"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/sqscheduler"
@@ -74,6 +78,14 @@ func (h *QNQueryViewHandler) pinSealed(ctx context.Context, key qviews.QueryView
 		selected[i].Segment = read.QuerySegment()
 		if id := SearchReadIdentity(handle); id != (SegmentReadIdentity{}) {
 			selected[i].ReadIdentity = id
+			failpoint.Inject("pinPKLookupRead", func(value failpoint.Value) {
+				if id.read != nil {
+					pklookupfixture.PinRead(ctx, value, pklookupfixture.Handle{
+						Trace: trace.SpanContextFromContext(ctx).TraceID().String(),
+						View:  key.String(), Timestamp: ts, Segment: handle.ID(), Manifest: id.read.manifest,
+					})
+				}
+			})
 		}
 	}
 	return sqscheduler.NewPinnedSegments(collection, querypb.DataScope_Historical, ts, key.ShardID.VChannel, selected, release), nil

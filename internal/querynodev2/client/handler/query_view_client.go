@@ -17,6 +17,7 @@ import (
 
 // QueryViewClient is the QueryView domain client under the QueryNode handler client.
 type QueryViewClient interface {
+	ReadHitsOnView(context.Context, int64, *viewpb.ReadHitsOnViewRequest) (*viewpb.ReadHitsOnViewResponse, error)
 	StatisticsOnView(ctx context.Context, nodeID int64, req *viewpb.StatisticsOnViewRequest) (*viewpb.StatisticsOnViewResponse, error)
 
 	SearchOnView(ctx context.Context, nodeID int64, req *viewpb.SearchOnViewRequest) (*viewpb.SearchOnViewResponse, error)
@@ -112,5 +113,11 @@ func (qvc *queryViewClient) close() {
 func (qvc *queryViewClient) StatisticsOnView(ctx context.Context, nodeID int64, req *viewpb.StatisticsOnViewRequest) (*viewpb.StatisticsOnViewResponse, error) {
 	return executeViewQueryRPC(ctx, qvc, nodeID, func(ctx context.Context, client viewpb.ViewQueryServiceClient) (*viewpb.StatisticsOnViewResponse, error) {
 		return client.StatisticsOnView(ctx, req)
+	})
+}
+
+func (qvc *queryViewClient) ReadHitsOnView(ctx context.Context, nodeID int64, req *viewpb.ReadHitsOnViewRequest) (*viewpb.ReadHitsOnViewResponse, error) {
+	return executeViewQueryRPC(ctx, qvc, nodeID, func(ctx context.Context, client viewpb.ViewQueryServiceClient) (*viewpb.ReadHitsOnViewResponse, error) {
+		return client.ReadHitsOnView(ctx, req)
 	})
 }

@@ -1099,12 +1099,16 @@ func TestGetSegmentsByStates(t *testing.T) {
 			}
 			for _, ds := range tc.droppedSegments {
 				segInfo := &datapb.SegmentInfo{
-					ID:            ds,
-					CollectionID:  tc.collID,
-					PartitionID:   tc.partID,
-					InsertChannel: channelName + fmt.Sprint(tc.collID),
-					State:         commonpb.SegmentState_Dropped,
-					NumOfRows:     1024,
+					ID:             ds,
+					CollectionID:   tc.collID,
+					PartitionID:    tc.partID,
+					InsertChannel:  channelName + fmt.Sprint(tc.collID),
+					State:          commonpb.SegmentState_Dropped,
+					NumOfRows:      1024,
+					Level:          datapb.SegmentLevel_L1,
+					IsSorted:       true,
+					StorageVersion: 2,
+					CompactionFrom: []int64{20, 21},
 				}
 				assert.Nil(t, svr.meta.AddSegment(context.TODO(), meta.NewSegmentInfo(segInfo)))
 			}
@@ -1157,6 +1161,39 @@ func TestGetSegmentsByStates(t *testing.T) {
 		assert.NoError(t, err)
 		assert.Equal(t, commonpb.ErrorCode_Success, resp.GetStatus().GetErrorCode())
 		assert.ElementsMatch(t, []int64{5, 8, 12}, resp.GetSegments())
+
+		// Every selected ID carries its details, healthy or
+		// dropped, so the caller needs no second lookup by ID.
+		for _, states := range [][]commonpb.SegmentState{
+			{commonpb.SegmentState_Sealed, commonpb.SegmentState_Flushed},
+			{commonpb.SegmentState_Growing, commonpb.SegmentState_Dropped},
+		} {
+			resp, err = svr.GetSegmentsByStates(context.Background(), &datapb.GetSegmentsByStatesRequest{
+				CollectionID: 1,
+				PartitionID:  -1,
+				States:       states,
+			})
+			assert.NoError(t, err)
+			assert.Equal(t, commonpb.ErrorCode_Success, resp.GetStatus().GetErrorCode())
+			assert.NotEmpty(t, resp.GetSegments())
+			require.Len(t, resp.GetInfos(), len(resp.GetSegments()))
+			for i, info := range resp.GetInfos() {
+				id := resp.GetSegments()[i]
+				seg := svr.meta.GetSegment(context.Background(), id)
+				require.NotNil(t, seg)
+				assert.Contains(t, states, info.GetState())
+				assert.Equal(t, id, info.GetSegmentID())
+				assert.Equal(t, seg.GetCollectionID(), info.GetCollectionID())
+				assert.Equal(t, seg.GetPartitionID(), info.GetPartitionID())
+				assert.Equal(t, seg.GetNumOfRows(), info.GetNumRows())
+				assert.Equal(t, seg.GetState(), info.GetState())
+				assert.EqualValues(t, seg.GetLevel(), info.GetLevel())
+				assert.Equal(t, seg.GetIsSorted(), info.GetIsSorted())
+				assert.Equal(t, seg.GetStorageVersion(), info.GetStorageVersion())
+				assert.Equal(t, seg.GetInsertChannel(), info.GetInsertChannel())
+				assert.Equal(t, seg.GetCompactionFrom(), info.GetCompactionFrom())
+			}
+		}
 	})
 
 	t.Run("with closed server", func(t *testing.T) {

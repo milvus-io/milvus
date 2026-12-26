@@ -90,7 +90,7 @@ Format: `"field_name:direction"` where direction is `asc` (default) or `desc`. M
 
 1. **Type check**: Only sortable types are allowed (see table above). Vectors, arrays, JSON (without path) are rejected.
 2. **GROUP BY compatibility**: When GROUP BY is present, ORDER BY can only reference columns in the GROUP BY clause or aggregate function results (e.g., `sum(price)`).
-3. **limit required**: ORDER BY always requires an explicit limit, regardless of whether a predicate is present. Unlike plain queries (which can stream results without limit, protected by `MaxOutputSize` at the proxy reduce stage), ORDER BY must load all matching rows into the segcore SortBuffer for in-memory sorting — a stage where `MaxOutputSize` provides no protection. Requests with ORDER BY but no limit are rejected with `"ORDER BY requires explicit limit"`.
+3. **limit required**: ORDER BY always requires an explicit limit, regardless of whether a predicate is present. Unlike plain queries (which can stream results without limit, protected by `MaxOutputSize` at the proxy reduce stage), ORDER BY must load all matching rows into the segcore SortBuffer for in-memory sorting — a stage where `MaxOutputSize` provides no protection. Requests with ORDER BY but no limit are rejected with `"ORDER BY requires explicit limit"`. A grouped query ordered by an aggregate expression is the exception: segments do not sort it, and the Proxy sorts the finalized groups (see [20261208-grouped-query-order-by-count.md](20261208-grouped-query-order-by-count.md)).
 
 ### 3.3 Plan Assembly
 
@@ -315,7 +315,7 @@ Validation constraints:
 - Aggregate aliases must be unique within one query.
 - Bare function names (for example `ORDER BY sum`) are rejected in GROUP BY mode because they are ambiguous across multiple aggregate expressions.
 
-This validation is enforced by `validateOrderByFieldsWithGroupBy` at the proxy level before plan creation.
+For [grouped aggregate ordering](20261208-grouped-query-order-by-count.md), the Proxy implements expression identity locally. `AggregationPlan.OrderedFieldMap` binds each sort expression to a logical output position. The Proxy clears the worker sort and limit, merges all groups, and sorts by the finalized keys. This path needs no cross-layer expression IDs or aliases.
 
 ### 10.3 Proxy Pipeline (Go)
 
@@ -366,7 +366,7 @@ Plain ORDER BY uses RemapOperator because segcore produces a positional layout `
 | Condition | Behavior |
 |-----------|----------|
 | `limit=0` (explicit) | Rejected by `validateMaxQueryResultWindow`: `"limit [0] is invalid, should be greater than 0"` |
-| No limit + ORDER BY (with or without predicate) | Rejected at PreExecute: `"ORDER BY requires explicit limit"`. Unlike plain queries which can stream results protected by `MaxOutputSize`, ORDER BY loads all matching rows into the segcore SortBuffer for in-memory sorting — `MaxOutputSize` only applies at the proxy reduce stage and cannot prevent OOM during segment-level sorting. |
+| No limit + ORDER BY (with or without predicate) | Rejected at PreExecute: `"ORDER BY requires explicit limit"`. Unlike plain queries which can stream results protected by `MaxOutputSize`, ORDER BY loads all matching rows into the segcore SortBuffer for in-memory sorting — `MaxOutputSize` only applies at the proxy reduce stage and cannot prevent OOM during segment-level sorting. Grouped queries ordered by an aggregate expression accept a missing limit. |
 
 ### 12.2 Empty Result Sets
 

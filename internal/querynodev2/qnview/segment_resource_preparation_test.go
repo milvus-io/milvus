@@ -1004,7 +1004,7 @@ func TestPublishDuringPreparationPrefersReadyReadOverFailedCatchup(t *testing.T)
 		ctx: t.Context(), req: (&resourceTestFixture{}).request(1, 1, 1),
 		collection: &fakeCollectionRuntimeGuard{schemaVersion: 1}, buffer: shareReplayRange(&fakeTransformLogGuard{}),
 	}
-	v.req.OnUnrecoverable = func() { close(failed) }
+	v.req.OnUnrecoverable = func(...*viewpb.SegmentPerparingFailure) { close(failed) }
 	v.req.OnReady = nil
 	b := &segmentBinding{manifest: 1, view: v}
 	bad := &preparedSegmentRead{schema: 1, load: 1, manifest: 1, base: &segmentBase{catchupErr: context.Canceled}}
@@ -1066,7 +1066,7 @@ func TestAsyncInvalidManifestFailsMatchingViewsTogether(t *testing.T) {
 		}
 		var failed atomic.Int32
 		first, second := f.request(1, 1, 1), f.request(2, 1, 1)
-		first.OnUnrecoverable = func() { failed.Add(1) }
+		first.OnUnrecoverable = func(...*viewpb.SegmentPerparingFailure) { failed.Add(1) }
 		second.OnUnrecoverable = first.OnUnrecoverable
 		f.manager.Acquire(first)
 		f.manager.Acquire(second)

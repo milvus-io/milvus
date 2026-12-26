@@ -1086,7 +1086,7 @@ dataCoord:
       batchSize: 1000 # Target number of SegmentIndex catalog records migrated per scan. Whole segments are selected, so the last segment may exceed this budget; the pending gauge counts the full backlog.
       concurrency: 16 # Number of segments whose manifest index backfill may run in parallel. Each segment batches its indexes into one commit unless the etcd transaction operation limit requires splitting.
     multiScalarIndex:
-      enable: auto # Whether one scalar field may carry several indexes. auto: enable once all registered online components reach 3.1.0 and the stability window elapses; false: disable outright; true: force enable and bypass the software-version gate (a QueryNode without multi-scalar load support asserts while loading a segment whose load config carries two indexes on one field).
+      enable: false # Whether one scalar field may carry several indexes.
       maxNumPerField: 10 # Maximum number of scalar indexes allowed on a single scalar field or on a single JSON path.
   enableGarbageCollection: true # Switch value to control if to enable garbage collection to clear the discarded data in MinIO or S3 service.
   gc:
@@ -1615,6 +1615,7 @@ common:
     cacheTtl: 15m # Idle lease for on-demand analyzer resource files after their last consumer releases them. Accepts duration strings such as 30s or 15m; 0s disables retention. Takes effect on restart.
   percentile:
     defaultBuckets: 1024 # Equal-depth summary buckets per segment, group and input field.
+    maxCells: 1000000 # Maximum percentile values finalized per query. Each distinct percentile used for sorting counts once per group. Other distinct percentiles count once per returned row. Invalid or non-positive values use the default.
   groupBy:
     maxGroups: 100000 # Maximum number of groups allowed in GROUP BY aggregation, enforced both per segment and during cross-segment merge. Exceeding this limit fails the query.
 
@@ -2141,6 +2142,7 @@ function:
         url:  # Your siliconflow embedding url, Default is the official embedding url
       tei:
         credential:  # The name in the crendential configuration item
+        credential_endpoints:  # Endpoints (scheme://host[:port] with an ASCII host, path ignored; a YAML list or a comma-separated string) that a function may use with a credential configured on the server, whether named by this provider's credential item or by the credential param of a function. A function that uses such a credential with any other endpoint is rejected. Only the endpoint the function calls is checked: redirects returned by a listed endpoint are still followed, and the Authorization header is kept on a redirect to the same host on another port or scheme, or to a subdomain of it.
         enable: true # Whether to enable TEI model service
       vertexai:
         credential:  # The name in the crendential configuration item
@@ -2171,9 +2173,11 @@ function:
           url:  # Your siliconflow rerank url, Default is the official rerank url
         tei:
           credential:  # The name in the crendential configuration item
+          credential_endpoints:  # Endpoints (scheme://host[:port] with an ASCII host, path ignored; a YAML list or a comma-separated string) that a function may use with a credential configured on the server, whether named by this provider's credential item or by the credential param of a function. A function that uses such a credential with any other endpoint is rejected. Only the endpoint the function calls is checked: redirects returned by a listed endpoint are still followed, and the Authorization header is kept on a redirect to the same host on another port or scheme, or to a subdomain of it.
           enable: true # Whether to enable TEI rerank service
         vllm:
           credential:  # The name in the crendential configuration item
+          credential_endpoints:  # Endpoints (scheme://host[:port] with an ASCII host, path ignored; a YAML list or a comma-separated string) that a function may use with a credential configured on the server, whether named by this provider's credential item or by the credential param of a function. A function that uses such a credential with any other endpoint is rejected. Only the endpoint the function calls is checked: redirects returned by a listed endpoint are still followed, and the Authorization header is kept on a redirect to the same host on another port or scheme, or to a subdomain of it.
           enable: true # Whether to enable vllm rerank service
         voyageai:
           credential:  # The name in the crendential configuration item

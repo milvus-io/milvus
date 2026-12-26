@@ -96,6 +96,62 @@ func (suite *SearchReduceSuite) TestReduceSearchResultsEmptyInputPreservesNQ() {
 	suite.Empty(decoded[0].GetScores())
 }
 
+func (suite *SearchReduceSuite) TestGroupByWinningLocations() {
+	for _, composite := range []bool{false, true} {
+		suite.Run(map[bool]string{false: "single", true: "composite"}[composite], func() {
+			// Worker B's first row loses by PK, its second by group size.
+			// Its third row must keep its original offset after both skips.
+			a := mock_segcore.GenSearchResultData(1, 3, []int64{1, 2}, []float32{9, 6}, []int64{2})
+			b := mock_segcore.GenSearchResultData(1, 3, []int64{1, 3, 4}, []float32{8, 7, 5}, []int64{3})
+			a.GroupByFieldValues = []*schemapb.FieldData{makeInt64Field(101, "group", []int64{10, 20})}
+			b.GroupByFieldValues = []*schemapb.FieldData{makeInt64Field(101, "group", []int64{20, 10, 30})}
+			fields := []int64{101}
+			if composite {
+				fields = []int64{102, 101}
+				a.GroupByFieldValues = append(a.GroupByFieldValues, makeInt64Field(102, "tenant", []int64{1, 1}))
+				b.GroupByFieldValues = append(b.GroupByFieldValues, makeInt64Field(102, "tenant", []int64{1, 1, 1}))
+			}
+			inputs := []*internalpb.SearchResults{
+				{ResultData: a, HitLocations: &internalpb.SearchHitLocations{
+					SegmentIds: []int64{11, 11}, SegmentOffsets: []int64{12, 19}, SourceIndices: []uint32{0, 0},
+				}},
+				{ResultData: b, HitLocations: &internalpb.SearchHitLocations{
+					SegmentIds: []int64{22, 22, 22}, SegmentOffsets: []int64{31, 32, 37}, SourceIndices: []uint32{1, 1, 1},
+				}},
+			}
+			info := reduce.NewReduceSearchResultInfo(1, 3).WithGroupSize(1).WithGroupByFieldIds(fields)
+			ctx := suite.T().Context()
+			result, err := ReduceSearchResults(ctx, inputs, info)
+			suite.Require().NoError(err)
+			data, err := DecodeSearchResults(ctx, []*internalpb.SearchResults{result})
+			suite.Require().NoError(err)
+			suite.Require().Len(data, 1)
+			suite.Equal([]int64{1, 2, 4}, data[0].Ids.GetIntId().Data)
+			suite.Equal([]float32{9, 6, 5}, data[0].Scores)
+			suite.Require().NotNil(result.HitLocations)
+			suite.Equal([]int64{11, 11, 22}, result.HitLocations.SegmentIds)
+			suite.Equal([]int64{12, 19, 37}, result.HitLocations.SegmentOffsets)
+			suite.Equal([]uint32{0, 0, 1}, result.HitLocations.SourceIndices)
+		})
+	}
+}
+
+func (suite *SearchReduceSuite) TestOnlyWinningRowsRequireLocations() {
+	loc := &internalpb.SearchHitLocations{SegmentIds: []int64{11}, SegmentOffsets: []int64{42}}
+	current := &internalpb.SearchResults{ResultData: mock_segcore.GenSearchResultData(1, 1, []int64{1}, []float32{2}, []int64{1}), HitLocations: loc}
+	legacy := &internalpb.SearchResults{ResultData: mock_segcore.GenSearchResultData(1, 1, []int64{1}, []float32{1}, []int64{1})}
+	inputs := []*internalpb.SearchResults{legacy, current}
+	info := reduce.NewReduceSearchResultInfo(1, 1)
+	result, err := ReduceSearchResults(suite.T().Context(), inputs, info)
+	suite.Require().NoError(err)
+	suite.True(proto.Equal(loc, result.HitLocations))
+
+	legacy.ResultData.Scores[0] = 3
+	result, err = ReduceSearchResults(suite.T().Context(), inputs, info)
+	suite.Require().NoError(err)
+	suite.Nil(result.HitLocations)
+}
+
 func (suite *SearchReduceSuite) TestResult_SearchGroupByResult() {
 	const (
 		nq   = 1

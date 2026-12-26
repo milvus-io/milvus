@@ -43,7 +43,8 @@ type LegacyClient interface {
 }
 
 type LegacySearchRequest struct {
-	Req *internalpb.SearchRequest
+	ReturnHitLocations bool
+	Req                *internalpb.SearchRequest
 	// MVCC, when supplied, overrides consistency-level sampling across retries.
 	MVCC *viewpb.QueryPlanMVCC
 	// BarrierMVCC fixes a scalar snapshot and actively establishes WAL coverage.
@@ -58,6 +59,7 @@ type LegacySearchRequest struct {
 }
 
 type LegacySearchResult struct {
+	Hits    *SearchHitMaterialization
 	Results []*internalpb.SearchResults
 	Stream  searchreducestream.ReduceStream
 	// SubStreams contains one final stream per Hybrid sub-search, in request order.
@@ -185,6 +187,20 @@ func (c *legacyClient) MaxRetries() int {
 
 func (c *legacyClient) Search(ctx context.Context, req *LegacySearchRequest) (result *LegacySearchResult, err error) {
 	defer func() { err = ToMilvusError(err) }()
+	if req.ReturnHitLocations {
+		// Bind sources to this attempt only. Concurrent searches share the base client.
+		routes := &searchHitRoutes{client: c.shardClient.queryServiceClient}
+		shard := *c.shardClient
+		shard.queryServiceClient = &locationSearchClient{ViewQueryServiceClient: shard.queryServiceClient, routes: routes}
+		client := *c
+		client.shardClient = &shard
+		c = &client
+		defer func() {
+			if err == nil && result != nil {
+				result.Hits = NewSearchHitMaterialization(routes)
+			}
+		}()
+	}
 	if req.AllowStreaming {
 		c.shardClient.selection.maybeCleanup(time.Now())
 		return c.searchStream(ctx, req, req.ReduceStreamChunkBytes)

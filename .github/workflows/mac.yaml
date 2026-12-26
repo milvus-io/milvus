@@ -76,12 +76,12 @@ jobs:
           # patched bottle.
           brew update
           brew install aws-sdk-cpp || brew upgrade aws-sdk-cpp
-          # Install llvm@17 explicitly as a stable version
-          brew install llvm@17
+          # Install llvm@19 explicitly as a stable version
+          brew install llvm@19
           if [[ ! -d "${BREW_PREFIX}/opt/llvm" ]]; then
-            ln -s ${BREW_PREFIX}/opt/llvm@17 ${BREW_PREFIX}/opt/llvm
+            ln -s ${BREW_PREFIX}/opt/llvm@19 ${BREW_PREFIX}/opt/llvm
           fi
-          pip3 install conan==2.25.1
+          pip3 install conan==2.33.0
           make milvus
       - name: Upload Cmake log
         uses: actions/upload-artifact@v4

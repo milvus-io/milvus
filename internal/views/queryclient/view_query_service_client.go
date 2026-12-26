@@ -17,6 +17,7 @@ type compositeViewQueryServiceClient struct {
 }
 
 type StreamingNodeViewQueryServiceClient interface {
+	SearchHitClient[types.PChannelInfo]
 	SearchOnView(ctx context.Context, pchannel types.PChannelInfo, req *viewpb.SearchOnViewRequest) (*viewpb.SearchOnViewResponse, error)
 	SearchOnViewStream(ctx context.Context, pchannel types.PChannelInfo, req *viewpb.SearchOnViewRequest) (searchreducestream.ReduceStream, error)
 	QueryOnView(ctx context.Context, pchannel types.PChannelInfo, req *viewpb.QueryOnViewRequest) (*viewpb.QueryOnViewResponse, error)
@@ -24,6 +25,7 @@ type StreamingNodeViewQueryServiceClient interface {
 }
 
 type QueryNodeViewQueryServiceClient interface {
+	SearchHitClient[int64]
 	StatisticsOnView(ctx context.Context, nodeID int64, req *viewpb.StatisticsOnViewRequest) (*viewpb.StatisticsOnViewResponse, error)
 
 	SearchOnView(ctx context.Context, nodeID int64, req *viewpb.SearchOnViewRequest) (*viewpb.SearchOnViewResponse, error)

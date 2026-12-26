@@ -24,8 +24,11 @@
 #include "common/EasyAssert.h"
 #include "common/Types.h"
 #include "fmt/core.h"
-#include "pb/index_coord.pb.h"
 #include "pb/schema.pb.h"
+
+namespace milvus::proto::index {
+enum IndexStorePathVersion : int;
+}
 
 namespace milvus::storage {
 
@@ -102,10 +105,9 @@ struct IndexMeta {
     int64_t dim{0};
     bool index_non_encoding{false};
     // Path format version used by the worker/loader to assemble the object-storage prefix.
-    // See milvus.proto.index.IndexStorePathVersion.
+    // See milvus.proto.index.IndexStorePathVersion (0 == INDEX_STORE_PATH_VERSION_BUILD_ROOTED).
     milvus::proto::index::IndexStorePathVersion index_store_path_version{
-        milvus::proto::index::IndexStorePathVersion::
-            INDEX_STORE_PATH_VERSION_BUILD_ROOTED};
+        static_cast<milvus::proto::index::IndexStorePathVersion>(0)};
     // Complete segment-rooted artifact prefix from the coordinator or loader.
     std::string index_file_prefix;
 };

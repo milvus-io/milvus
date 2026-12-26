@@ -128,26 +128,89 @@ avoids the corresponding read.
 | --- | --- |
 | PK Contain | Binary search key bounds when available. Stop on the first hit without constructing a row bitmap. |
 | PK FindFirstN | Scan key blocks in order until a further distinct passing key establishes has_more. Carry a numeric duplicate across cuts and retain the largest unfiltered original offset per key. |
-| Equality, membership and range | Read candidate key blocks. Postings address global result bits directly. A repeated key may span multiple blocks. |
-| Not equal and negative membership | Subtract matching postings from the valid coordinates. This also handles arrays with matching and nonmatching elements. |
+| Equality, membership and range | Locate candidate intervals in global key order. Mark sparse matches from postings or scan forward blocks for dense matches. A repeated key may span multiple blocks. |
+| Not equal and negative membership | Subtract matches from the valid coordinates. Multivalued arrays always use postings so a matching element excludes its entire row. |
 | Null checks | Skip uniform forward blocks using valid counts. Mixed blocks supply the actual validity mask. |
 | Lookup and gather | Locate forward cells by row and then key cells by ordinal. NULL has no second read. Gather resolves bounded windows and preserves callback order and string lifetimes. |
 | String patterns | Scan key dictionaries, with prefix narrowing inside the block. |
 | JSON path existence | The first cell owns the segment-wide existence bitmap and reads the missing-path sidecar when present. |
 
-For a wide range on a single-valued field, the reader can scan the global
-ordinals in the forward blocks if they are already cached. For a near-total
-numeric range it can also clear excluded rows from the validity bitmap
-when the excluded key blocks are resident. Neither optimization requires
-warming the reverse map for a cold range query.
+For single-valued fields, membership sorts and deduplicates query keys
+once. For a single distinct numeric IN value, the reader counts rows
+in blocks whose bounds both equal that value. If those rows alone
+justify a scan, it prices the whole run as an equality range. Partial
+boundary blocks cannot trigger this shortcut.
+
+Boolean membership checks the two possible values directly. Sparse
+boolean exclusions can clear postings directly when validity is free.
+With cold mixed blocks, the combined reads for validity and excluded
+postings must fit both the forward scan and the opposite posting run
+in bytes and batches. For long strings without directory bounds, the
+first and last keys in each pinned dictionary bound the query subrange.
+
+The reader merges adjacent matches within each pinned block and marks
+sparse hits immediately. It can fill a bitmap range for a long string
+posting after verifying that every row ID is consecutive. Repeated
+rows and gaps use individual marks. An all-valid negative predicate
+can flip the sparse bitmap in place. Coverage is tracked in key order
+independently of scan selection, so excluding every indexed value
+returns an empty result without reading validity.
+
+For N coordinates, the v6 cost thresholds are N/16 rows per numeric scan
+and N/32 units per string scan. A string dictionary entry costs four
+units plus its posting row count. Only unmarked hits count toward a new
+scan. A run adjacent to an already deferred interval can extend it
+without another pass. At most 16 numeric or 32 string intervals are
+deferred. The reader combines the scan and posting bitmaps and excludes
+nulls from negative results. Both the cost estimate and scan skip
+all-null forward blocks, preserving original row offsets.
+
+If the dictionary size alone does not justify a string range scan, the
+reader counts postings while each matching key block is pinned. It marks
+sparse slices immediately. If an unmarked slice and the remaining keys
+justify a scan, the reader stops opening key windows, releases its pins
+and scans the entire interval. Rejecting the scan needs no second walk
+over the keys.
+
+The reader compares missing bytes and read batches, accounting for gaps,
+pin windows, mapped block limits and encrypted cells. A dense scan may
+add one batch of up to 8 MiB. Otherwise it must fit both costs of the
+posting path. Reads already spent on string estimation or membership
+cannot offset a later scan. String estimation credits only windows
+beyond the current pin, including when the decision falls partway
+through a window. For negative membership the posting path also
+needs each missing mixed validity cell. A scan may fetch those same
+cells in contiguous batches. When there are no outstanding key reads,
+the estimator can stop once the missing data exceeds both budgets.
+
+After multiple key windows, the reader checks residency again before
+executing deferred membership scans. If later pins evicted the row map,
+the fallback reopens only the blocks for deferred intervals and merges
+those hits with the sparse bitmap. Residency can still change during I/O.
+
+A full interval can use validity directly. For near-total numeric
+coverage, the reader can clear the excluded rows if their key blocks
+are resident. Uniform validity comes from the directory. For positive
+matches, a validity shortcut that needs mixed blocks must fit the
+postings budget in both bytes and reads. Each missing mixed block
+requires a separate pin that also loads its row-to-ordinal map.
+If individual pins cost too many reads for a full interval, the reader
+can batch forward cells within the posting budget. This fallback has
+no speculative allowance.
+
+The expression layer can reuse a directory-only validity result for
+eligible full-segment queries on all-valid or all-null fields. A field
+with mixed validity still needs a segment-sized bitmap on a cache miss.
+Uniform blocks contribute runs of bits. Each cold mixed block also
+loads its row-to-ordinal map, even for a narrow equality query.
 
 The reader pins candidate cells in windows targeting 8 MiB for sync reads
 and 32 MiB for async reads. It releases each window after processing it.
 Gather groups scattered row and key accesses by cell. When the requested
 key cells are cached and fit within 32 MiB, it can pin them together and
 pass values directly to the callback in request order. Arithmetic filters
-use Gather to batch reverse lookups. Membership and pattern predicates
-write global row IDs into a shared result bitmap across candidate blocks.
+use Gather to batch reverse lookups. Posting-based predicates write
+global row IDs into a shared result bitmap across candidate blocks.
 
 The translator sorts missing cell IDs and combines consecutive misses
 into batches targeting 8 MiB, including during warmup. A batch always

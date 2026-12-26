@@ -102,6 +102,9 @@ class PhyExistsFilterExpr : public SegmentExpr {
         return true;
     }
 
+    std::optional<ExprIndexRequirement>
+    GetIndexRequirement() const override;
+
     void
     SetFilterNegated(bool negated) override {
         filter_negated_ = negated;

@@ -1017,7 +1017,11 @@ class TestMilvusClientUpsertValid(TestMilvusClientV2Base):
 
         # 2. Upsert data whose pk exists
         upsert_rows = cf.gen_row_data_by_schema(nb=upsert_nb, schema=schema, start=start)
-        float_values = [row[default_float_field_name] for row in upsert_rows]
+        pk = ct.default_int64_field_name
+        expected = {row[pk]: row for row in initial_rows}
+        for row in upsert_rows:
+            row[default_float_field_name] = float(-1 - row[pk])
+        expected.update({row[pk]: row for row in upsert_rows})
         results = self.upsert(client, collection_name, upsert_rows)[0]
         assert results["upsert_count"] == upsert_nb
 
@@ -1031,9 +1035,22 @@ class TestMilvusClientUpsertValid(TestMilvusClientV2Base):
         self.load_collection(client, collection_name)
 
         exp = f"int64 >= {start} && int64 < {upsert_nb + start}"
-        res = self.query(client, collection_name, filter=exp, output_fields=[default_float_field_name])[0]
-        assert len(res) == upsert_nb
-        assert [res[i][default_float_field_name] for i in range(upsert_nb)] == float_values
+        fields = [pk, default_float_field_name, default_float_vec_field_name]
+
+        def check_range(expr, keys):
+            res = self.query(client, collection_name, filter=expr, output_fields=fields)[0]
+            assert len(res) == len(keys)
+            assert {row[pk] for row in res} == keys
+            for row in res:
+                truth = expected[row[pk]]
+                assert row[default_float_field_name] == np.float32(truth[default_float_field_name])
+                np.testing.assert_array_equal(
+                    row[default_float_vec_field_name], np.asarray(truth[default_float_vec_field_name], dtype=np.float32)
+                )
+
+        check_range("int64 >= 0", set(range(initial_nb)))
+        check_range(exp, set(range(start, start + upsert_nb)))
+        assert not client.query(collection_name, filter=f"({exp}) and {default_float_field_name} >= 0")
 
         self.drop_collection(client, collection_name)
 

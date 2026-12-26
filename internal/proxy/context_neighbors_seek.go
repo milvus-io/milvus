@@ -37,6 +37,14 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
+func uniqueTemplateParam(existing map[string]*schemapb.TemplateValue, base string) string {
+	name := base
+	for i := 0; existing[name] != nil; i++ {
+		name = base + "_" + strconv.Itoa(i)
+	}
+	return name
+}
+
 func setNeighborFilter[ID int64 | string](q *milvuspb.QueryRequest, p neighborPlan, ids []ID) {
 	values := &schemapb.TemplateArrayValue{}
 	switch keys := any(ids).(type) {
@@ -48,8 +56,9 @@ func setNeighborFilter[ID int64 | string](q *milvuspb.QueryRequest, p neighborPl
 	if q.ExprTemplateValues == nil {
 		q.ExprTemplateValues = make(map[string]*schemapb.TemplateValue)
 	}
-	q.ExprTemplateValues["neighborIDs"] = &schemapb.TemplateValue{Val: &schemapb.TemplateValue_ArrayVal{ArrayVal: values}}
-	filter := p.primary + " in {neighborIDs}"
+	param := uniqueTemplateParam(q.ExprTemplateValues, "neighborIDs")
+	q.ExprTemplateValues[param] = &schemapb.TemplateValue{Val: &schemapb.TemplateValue_ArrayVal{ArrayVal: values}}
+	filter := p.primary + " in {" + param + "}"
 	if p.scope != "" {
 		filter = "(" + p.scope + ") and " + filter
 	}
@@ -115,30 +124,39 @@ func anchorKeys(res *milvuspb.QueryResults, fields []string, n int) (neighborAnc
 }
 
 func (fields neighborAnchorFields) rangeRequest(base *milvuspb.QueryRequest, p neighborPlan, ts uint64, i, k int, before bool) (*milvuspb.QueryRequest, error) {
-	group := make([]neighbors.SeekKey, len(p.partitionBy))
-	for j, name := range p.partitionBy {
-		group[j] = fields[name].keys[i]
-	}
-	tuple := make([]neighbors.SeekKey, 0, len(p.order)+1)
-	for _, o := range p.order {
-		key := fields[o.name].keys[i]
-		key.Desc = o.desc
-		tuple = append(tuple, key)
-	}
-	tuple = append(tuple, fields[p.primary].keys[i])
-	expr, order, err := neighbors.Seek(p.scope, group, tuple, before)
-	if err != nil {
-		return nil, err
-	}
 	q := proto.Clone(base).(*milvuspb.QueryRequest)
-	for _, col := range fields {
+	paramNames := make(map[string]string, len(fields))
+	for name, col := range fields {
 		if param := col.keys[i].Parameter; param != "" {
 			if q.ExprTemplateValues == nil {
 				q.ExprTemplateValues = make(map[string]*schemapb.TemplateValue)
 			}
-			value := col.strings[i]
-			q.ExprTemplateValues[param] = &schemapb.TemplateValue{Val: &schemapb.TemplateValue_StringVal{StringVal: value}}
+			unique := uniqueTemplateParam(q.ExprTemplateValues, param)
+			paramNames[name] = unique
+			q.ExprTemplateValues[unique] = &schemapb.TemplateValue{Val: &schemapb.TemplateValue_StringVal{StringVal: col.strings[i]}}
 		}
+	}
+	keyFor := func(name string) neighbors.SeekKey {
+		key := fields[name].keys[i]
+		if unique, ok := paramNames[name]; ok {
+			key.Parameter = unique
+		}
+		return key
+	}
+	group := make([]neighbors.SeekKey, len(p.partitionBy))
+	for j, name := range p.partitionBy {
+		group[j] = keyFor(name)
+	}
+	tuple := make([]neighbors.SeekKey, 0, len(p.order)+1)
+	for _, o := range p.order {
+		key := keyFor(o.name)
+		key.Desc = o.desc
+		tuple = append(tuple, key)
+	}
+	tuple = append(tuple, keyFor(p.primary))
+	expr, order, err := neighbors.Seek(p.scope, group, tuple, before)
+	if err != nil {
+		return nil, err
 	}
 	q.Expr = expr
 	q.OutputFields = make([]string, 0, len(fields))

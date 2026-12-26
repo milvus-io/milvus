@@ -31,12 +31,14 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/util/function/chain/types"
 	"github.com/milvus-io/milvus/internal/util/segcore"
+	"github.com/milvus-io/milvus/internal/views/queryclient"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metric"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+	"github.com/milvus-io/milvus/pkg/v3/util/testutils"
 	"github.com/milvus-io/milvus/pkg/v3/util/timerecord"
 )
 
@@ -250,4 +252,96 @@ func TestHybridDynamicInputPlan(t *testing.T) {
 			assert.Equal(t, []string{"title"}, plan.DynamicFields)
 		}
 	})
+}
+
+func TestSearchHitProjectionExcludesDynamicRerankInput(t *testing.T) {
+	task := newHybridDynamicSearchTask(t, []string{"title"}, hybridDynamicSortChain(`$meta["profile"]["rank"]`))
+	task.physicalHits = queryclient.NewSearchHitMaterialization(&offsetTestReader{})
+	op, err := newRequeryOperator(task, nil)
+	require.NoError(t, err)
+	out, err := op.run(t.Context(), trace.SpanFromContext(t.Context()), testSearchResultIDs(7), segcore.StorageCost{})
+	require.NoError(t, err)
+	require.Equal(t, []string{"title"}, out[0].(*searchHitProjection).dynamic)
+	require.NotContains(t, task.userDynamicFields, "profile")
+}
+
+func TestSearchHitDynamicOrderByProjection(t *testing.T) {
+	paramtable.Init()
+	for _, tc := range []struct {
+		output string
+		keys   []string
+	}{
+		{common.MetaFieldName, nil},
+		{"*", nil},
+		{"title", []string{"title", "age"}},
+	} {
+		t.Run(tc.output, func(t *testing.T) {
+			task := &SearchTask{
+				ctx: t.Context(), SearchRequest: &internalpb.SearchRequest{Base: &commonpb.MsgBase{}},
+				request:       &milvuspb.SearchRequest{OutputFields: []string{tc.output}},
+				schema:        newFunctionChainJSONTestSchema(),
+				orderByFields: []OrderByField{{OutputFieldName: "age"}},
+				physicalHits:  queryclient.NewSearchHitMaterialization(&offsetTestReader{}),
+			}
+			var err error
+			task.translatedOutputFields, _, task.userDynamicFields, _, _, err = translateOutputFields(task.request.OutputFields, task.schema, true)
+			require.NoError(t, err)
+			op, err := newRequeryOperator(task, nil)
+			require.NoError(t, err)
+			out, err := op.run(t.Context(), trace.SpanFromContext(t.Context()), testSearchResultIDs(7), segcore.StorageCost{})
+			require.NoError(t, err)
+			projection := out[0].(*searchHitProjection)
+			require.Contains(t, projection.fields, int64(103))
+			require.ElementsMatch(t, tc.keys, projection.dynamic)
+		})
+	}
+}
+
+type hybridWinnerReader struct {
+	t     *testing.T
+	calls int
+}
+
+func (r *hybridWinnerReader) Read(_ context.Context, rows *internalpb.SearchHitLocations, fields []int64, dynamic []string) ([]*schemapb.FieldData, error) {
+	r.calls++
+	require.Equal(r.t, []int64{104}, fields)
+	require.Empty(r.t, dynamic)
+	require.Equal(r.t, []int64{2, 2}, rows.SegmentOffsets)
+	return []*schemapb.FieldData{
+		testutils.GenerateVectorFieldDataWithValue(schemapb.DataType_FloatVector, "vec", 104, []float32{1, 2, 3, 4, 1, 2, 3, 4}, 4),
+	}, nil
+}
+
+func TestSearchHitHybridProjectsOnlyWinners(t *testing.T) {
+	paramtable.Init()
+	task := newHybridDynamicSearchTask(t, []string{"vec"}, hybridDynamicSortChain(`$meta["profile"]["rank"]`))
+	require.True(t, task.needRequery)
+	task.rankParams.limit = 1
+	reader := &hybridWinnerReader{t: t}
+	task.physicalHits = queryclient.NewSearchHitMaterialization(reader)
+	input := &internalpb.SearchResults{Status: merr.Success(), IsAdvanced: true}
+	for i, sub := range task.GetSubReqs() {
+		plan := &planpb.PlanNode{}
+		require.NoError(t, proto.Unmarshal(sub.SerializedExprPlan, plan))
+		require.Equal(t, []int64{103}, plan.OutputFieldIds)
+		// Both searches return the same rows. Only the dynamic rank input
+		// travels with the candidates, and the final vector read runs once.
+		ids := []int64{1, 2, 3, 1, 2, 3}
+		input.SubResults = append(input.SubResults, &internalpb.SubSearchResults{
+			ReqIndex: int64(i), MetricType: metric.IP, NumQueries: 2, TopK: 3,
+			ResultData: &schemapb.SearchResultData{
+				NumQueries: 2, TopK: 3, Topks: []int64{3, 3}, Ids: testSearchResultIDs(ids...),
+				Scores: []float32{3, 2, 1, 3, 2, 1}, FieldsData: hybridDynamicFields(ids)[2:],
+			},
+			HitLocations: &internalpb.SearchHitLocations{SegmentIds: []int64{11, 11, 11, 11, 11, 11}, SegmentOffsets: ids, SourceIndices: make([]uint32, 6)},
+		})
+	}
+	pipeline, err := newSearchPipeline(task)
+	require.NoError(t, err)
+	result, _, err := pipeline.Run(task.ctx, trace.SpanFromContext(task.ctx), []*internalpb.SearchResults{input}, segcore.StorageCost{})
+	require.NoError(t, err)
+	require.Equal(t, 1, reader.calls)
+	require.Equal(t, []int64{2, 2}, result.Results.Ids.GetIntId().GetData())
+	require.Len(t, result.Results.FieldsData, 1)
+	require.Equal(t, "vec", result.Results.FieldsData[0].FieldName)
 }

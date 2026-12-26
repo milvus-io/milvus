@@ -141,6 +141,36 @@ func TestCollectionCacheWriteTs(t *testing.T) {
 		}
 	})
 
+	t.Run("copy_keeps_concurrent_alias_update", func(t *testing.T) {
+		cache := newCollectionCache(nil)
+		cache.UpdateWriteTs(keyA, 10)
+		aliasKey := newCollectionCacheKey("default", "alias_a")
+		stop := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+					cache.CopyWriteTs(keyA, aliasKey)
+				}
+			}
+		}()
+		defer wg.Wait()
+		defer close(stop)
+		// the source stays older than the alias, so a copy that is not atomic
+		// shows up as an alias timestamp going backwards
+		for ts := uint64(1000); ts < 11000; ts++ {
+			cache.UpdateWriteTs(aliasKey, ts)
+			if got := cache.GetWriteTs(aliasKey); got != ts {
+				t.Fatalf("expected alias timestamp %d, got %d", ts, got)
+			}
+		}
+	})
+
 	t.Run("rename_write_ts", func(t *testing.T) {
 		cache := newCollectionCache(nil)
 		cache.UpdateWriteTs(keyA, 10)

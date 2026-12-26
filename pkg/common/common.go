@@ -378,6 +378,11 @@ func ParseTalonEnabledStages(value string) (uint32, bool) {
 	return mask, true
 }
 
+// KVIndexType is the index type of the KV index. With unique=true on the
+// primary key field, it deduplicates writes by primary key and has no
+// per-segment build.
+const KVIndexType = "KV"
+
 // Search, Index parameter keys
 const (
 	TopKKey                             = "topk"
@@ -402,6 +407,7 @@ const (
 
 	ParamsKey      = "params"
 	IndexTypeKey   = "index_type"
+	IndexUniqueKey = "unique"
 	MetricTypeKey  = "metric_type"
 	DimKey         = "dim"
 	MaxLengthKey   = "max_length"
@@ -643,6 +649,21 @@ func IsIndexVisible(kvs ...*commonpb.KeyValuePair) (bool, bool) {
 		}
 	}
 	return true, false
+}
+
+// IsIndexUnique returns whether "unique" is true and whether it was
+// explicitly set to a valid boolean. Returns (false, false) when unset or invalid.
+func IsIndexUnique(kvs ...*commonpb.KeyValuePair) (bool, bool) {
+	for _, kv := range kvs {
+		if kv.GetKey() == IndexUniqueKey {
+			unique, err := strconv.ParseBool(kv.GetValue())
+			if err != nil {
+				return false, false
+			}
+			return unique, true
+		}
+	}
+	return false, false
 }
 
 // GetWarmupPolicy returns the warmup policy value and whether it exists from key-value pairs

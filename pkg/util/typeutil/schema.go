@@ -467,6 +467,14 @@ func CreateSchemaHelper(schema *schemapb.CollectionSchema) (*SchemaHelper, error
 	return &schemaHelper, nil
 }
 
+// Returns CollectionSchema.Fields without traversing StructArrayFields.
+// Older schemas may store flattened children here; callers binding document
+// fields must also exclude names recognized by IsStructSubField.
+// The borrowed slice and field nodes must not be mutated.
+func (helper *SchemaHelper) TopLevelFields() []*schemapb.FieldSchema {
+	return helper.schema.GetFields()
+}
+
 // GetTimezone returns the timezone string associated with the schema.
 func (helper *SchemaHelper) GetTimezone() string {
 	return helper.timezone

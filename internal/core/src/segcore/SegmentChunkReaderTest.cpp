@@ -398,6 +398,12 @@ class ReaderSnapshot : public SegmentReadSnapshot {
         return {};
     }
 
+    std::vector<std::pair<segcore::IndexRegistration,
+                          std::optional<segcore::StaticIndexCapability>>>
+    PeekIndexCapabilities(FieldId field_id) const override {
+        return {};
+    }
+
     const FieldMeta&
     GetFieldMeta(FieldId field_id) const override {
         return (*schema_)[field_id];
