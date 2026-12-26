@@ -23,6 +23,8 @@
 package queryutil
 
 import (
+	"math"
+
 	"github.com/apache/arrow/go/v17/arrow"
 	"github.com/apache/arrow/go/v17/arrow/array"
 	"google.golang.org/protobuf/proto"
@@ -1947,8 +1949,28 @@ func getRowCount(result *internalpb.RetrieveResults) int {
 	return 0
 }
 
+// compareFloats orders NaN after every other value and equal to itself, so the
+// comparison is a total order. It matches comparePrimitiveAsc in segcore.
+func compareFloats[T float32 | float64](a, b T) int {
+	aNaN, bNaN := math.IsNaN(float64(a)), math.IsNaN(float64(b))
+	switch {
+	case aNaN && bNaN:
+		return 0
+	case aNaN:
+		return 1
+	case bNaN:
+		return -1
+	case a < b:
+		return -1
+	case a > b:
+		return 1
+	}
+	return 0
+}
+
 // compareValues compares two non-null values of the given data type
-// Returns -1 if a < b, 0 if equal, 1 if a > b
+// Returns -1 if a < b, 0 if equal, 1 if a > b.
+// For Float and Double, NaN is greater than every other value.
 func compareValues(a, b any, dataType schemapb.DataType) int {
 	switch dataType {
 	case schemapb.DataType_Bool:
@@ -1985,26 +2007,10 @@ func compareValues(a, b any, dataType schemapb.DataType) int {
 		return 0
 
 	case schemapb.DataType_Float:
-		va := a.(float32)
-		vb := b.(float32)
-		if va < vb {
-			return -1
-		}
-		if va > vb {
-			return 1
-		}
-		return 0
+		return compareFloats(a.(float32), b.(float32))
 
 	case schemapb.DataType_Double:
-		va := a.(float64)
-		vb := b.(float64)
-		if va < vb {
-			return -1
-		}
-		if va > vb {
-			return 1
-		}
-		return 0
+		return compareFloats(a.(float64), b.(float64))
 
 	case schemapb.DataType_String, schemapb.DataType_VarChar:
 		va := a.(string)
