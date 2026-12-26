@@ -14,9 +14,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 #include <atomic>
+#include <chrono>
 #include <functional>
 #include <future>
 #include <memory>
+#include <thread>
 #include <unordered_set>
 #include <vector>
 
@@ -28,9 +30,14 @@
 #include <parquet/arrow/writer.h>
 
 #include "common/OpContext.h"
+#include "folly/ScopeGuard.h"
+#include "folly/coro/BlockingWait.h"
+#include "monitor/Monitor.h"
 #include "milvus-storage/common/constants.h"
 #include "segcore/memory_planner.h"
 #include "storage/KeyRetriever.h"
+#include "storage/LoadConfig.h"
+#include "storage/LoadAdmissionController.h"
 
 namespace milvus::segcore {
 namespace {
@@ -46,6 +53,7 @@ struct ReadCounts {
     std::atomic<int> data_reads{0};
     std::atomic<bool> fail_reads{false};
     std::atomic<bool> fail_opens{false};
+    std::function<void(const std::string&)> on_open;
     std::function<void()> on_data_read;
 };
 
@@ -159,6 +167,9 @@ class CountedFileSystem : public arrow::fs::SubTreeFileSystem {
             return arrow::Status::IOError("missing file: ", path);
         }
         ++counts->opens;
+        if (counts->on_open) {
+            counts->on_open(path);
+        }
         return std::make_shared<CountedInput>(data_, counts);
     }
     arrow::Result<std::shared_ptr<arrow::io::RandomAccessFile>>
@@ -318,6 +329,153 @@ TEST_F(MemoryPlannerFooterReuseTest, FactoryFailuresKeepContextReusable) {
     ExpectTables(recovered.ValueOrDie(), 2);
     EXPECT_EQ(fs_->counts->footer_reads, footer_reads_);
     EXPECT_EQ(fs_->counts->handles, 0);
+}
+
+class GrowingFooterTest : public ::testing::Test {
+ protected:
+    void
+    SetUp() override {
+        storage::SetLoadAsyncReadEnabled(true);
+        admission.SetCapacitySlots(2);
+    }
+
+    void
+    TearDown() override {
+        storage::SetLoadAsyncReadEnabled(previous_mode);
+        admission.SetCapacitySlots(previous_slots);
+    }
+
+    storage::LoadAdmissionController& admission =
+        storage::LoadAdmissionController::GetInstance();
+    const bool previous_mode = storage::LoadAsyncReadEnabled();
+    const size_t previous_slots = admission.CapacitySlots();
+    const std::vector<std::string> keys = {"a", "b", "c", "d", "e"};
+    const std::shared_ptr<CountedFileSystem> fs =
+        std::make_shared<CountedFileSystem>(MakePackedFile().ValueOrDie(),
+                                            keys);
+    static constexpr auto priority = proto::common::LoadPriority::HIGH;
+};
+
+TEST_F(GrowingFooterTest, OverlapsOpensAndReusesFootersInBinlogOrder) {
+    std::promise<void> second_open;
+    auto ready = second_open.get_future();
+    std::atomic<int> started{0};
+    fs->counts->on_open = [&](const std::string&) {
+        const int index = ++started;
+        if (index == 1) {
+            EXPECT_EQ(ready.wait_for(std::chrono::seconds(5)),
+                      std::future_status::ready);
+        } else if (index == 2) {
+            second_open.set_value();
+        }
+    };
+    auto files =
+        PrepareGrowingParquetFiles(keys, fs, priority, nullptr, 1, 100);
+    ASSERT_EQ(files.size(), keys.size());
+    EXPECT_EQ(fs->counts->opens, keys.size());
+    EXPECT_EQ(fs->counts->handles, 0);
+    const auto reads = fs->counts->footer_reads.load();
+    EXPECT_GT(reads, 0);
+
+    std::vector<std::string> opened;
+    fs->counts->on_open = [&](const std::string& path) {
+        opened.push_back(path);
+    };
+    for (const auto& file : files) {
+        ASSERT_TRUE(file->MakeReader().ok());
+    }
+    EXPECT_EQ(opened, keys);
+    EXPECT_EQ(fs->counts->footer_reads, reads);
+    EXPECT_EQ(fs->counts->handles, 0);
+}
+
+TEST_F(GrowingFooterTest, OneSlotMakesProgressAndIsReturnedOnFailure) {
+    admission.SetCapacitySlots(1);
+    fs->counts->on_open = [&](const std::string&) {
+        admission.UpdateMetrics();
+        EXPECT_EQ(monitor::internal_load_admission_reserved_slots.Value(), 1);
+        EXPECT_EQ(monitor::internal_load_admission_reserved_bytes.Value(), 0);
+    };
+    EXPECT_EQ(
+        PrepareGrowingParquetFiles(keys, fs, priority, nullptr, 1, 100).size(),
+        keys.size());
+    EXPECT_EQ(fs->counts->handles, 0);
+
+    const std::vector<std::string> files(128, "missing");
+    const auto& submitted =
+        monitor::internal_storage_pool_task_submitted_total_high;
+    const auto before = submitted.Value();
+    try {
+        PrepareGrowingParquetFiles(files, fs, priority, nullptr, 1, 100);
+        FAIL() << "expected missing file";
+    } catch (const SegcoreError& e) {
+        EXPECT_EQ(e.get_error_code(), ErrorCode::StorageError);
+        EXPECT_NE(std::string(e.what()).find("missing"), std::string::npos);
+    }
+    // After the first failure, cancelled siblings should skip rescheduling.
+    EXPECT_LT(submitted.Value() - before, files.size());
+    admission.UpdateMetrics();
+    EXPECT_EQ(monitor::internal_load_admission_reserved_slots.Value(), 0);
+    EXPECT_EQ(fs->counts->handles, 0);
+}
+
+TEST_F(GrowingFooterTest, CancelWhileWaitingForSlots) {
+    using namespace std::chrono_literals;
+    admission.SetCapacitySlots(1);
+    auto lease = folly::coro::blockingWait(
+        admission.AcquireAsync({0, 1}, storage::LoadSchedulingPriority::High));
+    folly::CancellationSource cancel;
+    OpContext ctx(cancel.getToken());
+    ctx.runtime_load_priority = proto::common::LoadPriority::LOW;
+    auto load = std::async(std::launch::async, [&] {
+        return PrepareGrowingParquetFiles(keys, fs, priority, &ctx, 1, 100);
+    });
+    auto cleanup = folly::makeGuard([&] {
+        cancel.requestCancellation();
+        lease.Release();
+    });
+
+    const auto& pending = monitor::internal_load_admission_pending_requests_low;
+    const auto deadline = std::chrono::steady_clock::now() + 5s;
+    do {
+        admission.UpdateMetrics();
+        if (pending.Value() >= 4) {
+            break;
+        }
+        std::this_thread::sleep_for(1ms);
+    } while (std::chrono::steady_clock::now() < deadline);
+    EXPECT_EQ(pending.Value(), 4);
+    cancel.requestCancellation();
+    ASSERT_EQ(load.wait_for(5s), std::future_status::ready);
+    try {
+        load.get();
+        FAIL() << "expected cancellation without releasing the occupied slot";
+    } catch (const SegcoreError& e) {
+        EXPECT_EQ(e.get_error_code(), ErrorCode::FollyCancel);
+    }
+    admission.UpdateMetrics();
+    EXPECT_EQ(pending.Value(), 0);
+    EXPECT_EQ(fs->counts->opens, 0);
+}
+
+TEST_F(GrowingFooterTest, CancelDuringOpenDrainsIssuedRead) {
+    admission.SetCapacitySlots(1);
+    folly::CancellationSource cancel;
+    OpContext ctx(cancel.getToken());
+    fs->counts->on_open = [&](const std::string&) {
+        cancel.requestCancellation();
+    };
+    try {
+        PrepareGrowingParquetFiles(keys, fs, priority, &ctx, 1, 100);
+        FAIL() << "expected cancellation";
+    } catch (const SegcoreError& e) {
+        EXPECT_EQ(e.get_error_code(), ErrorCode::FollyCancel);
+    }
+    EXPECT_EQ(fs->counts->opens, 1);
+    EXPECT_GT(fs->counts->footer_reads, 0);
+    EXPECT_EQ(fs->counts->handles, 0);
+    admission.UpdateMetrics();
+    EXPECT_EQ(monitor::internal_load_admission_reserved_slots.Value(), 0);
 }
 
 TEST_F(MemoryPlannerFooterReuseTest, LoadWithStrategyPreCancelled) {
