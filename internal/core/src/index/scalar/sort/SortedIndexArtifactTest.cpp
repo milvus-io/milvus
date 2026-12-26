@@ -16,6 +16,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -26,6 +27,7 @@
 #include <map>
 #include <numeric>
 #include <optional>
+#include <random>
 #include <string_view>
 #include <utility>
 #include <vector>
@@ -2970,6 +2972,115 @@ TEST(SortedIndexArtifactTest, BlockedStringQueriesSpanBlocksAndRejectDamage) {
     }
 }
 
+// Replaces the keys at positions [first, end) of a sorted int64 payload, an
+// array of IndexStructure<int64_t>, with the lowest int64. Loading does not
+// check the order of the keys, so only a search that reads one of them can
+// miss the keys it hides.
+void
+HideNumericKeys(std::vector<uint8_t>& payload, size_t first, size_t end) {
+    using Entry = IndexStructure<int64_t>;
+    ASSERT_LE(end * sizeof(Entry), payload.size());
+    for (size_t i = first; i < end; ++i) {
+        Entry entry;
+        std::memcpy(&entry, payload.data() + i * sizeof(Entry), sizeof(entry));
+        entry.a_ = std::numeric_limits<int64_t>::min();
+        std::memcpy(payload.data() + i * sizeof(Entry), &entry, sizeof(entry));
+    }
+}
+
+// The keys at positions 1, 3, 5, ... from `start` of the keys 0, 2, 4, ...
+std::vector<int64_t>
+OddPositionKeys(size_t start, size_t count) {
+    std::vector<int64_t> keys;
+    for (size_t i = 0; i < count; ++i) {
+        keys.push_back(2 * static_cast<int64_t>(start + 1 + 2 * i));
+    }
+    return keys;
+}
+
+// Rows r of `rows` rows that hold the key 2 * r and whose key is in `list`.
+size_t
+EvenKeyHits(size_t rows, const std::vector<int64_t>& list) {
+    size_t hits = 0;
+    for (size_t r = 0; r < rows; ++r) {
+        hits +=
+            std::find(list.begin(), list.end(), 2 * static_cast<int64_t>(r)) !=
+            list.end();
+    }
+    return hits;
+}
+
+// The lockstep search starts in the middle of its keys, and the keys in the
+// middle half of the second key block are hidden, so it finds none of that
+// block's keys before them, while the gallop over keys near the block's start
+// never reads the hidden ones. Engine 7 chooses the search for the values in
+// the key range of each key block: only the second block's values count, even
+// in a long list.
+TEST(SortedIndexArtifactTest, BlockedNumericSearchIsChosenPerKeyBlock) {
+    constexpr size_t kBlockRows = 1024;
+    constexpr size_t kRows = 4 * kBlockRows;
+    std::vector<int64_t> values(kRows);
+    for (size_t r = 0; r < kRows; ++r) {
+        values[r] = 2 * static_cast<int64_t>(r);
+    }
+    ScalarTestData<int64_t> data(values);
+    auto params = ScalarReaderBackends()
+                      .Get<int64_t>("SortedInt64")
+                      .LoadParams({.row_count = kRows});
+    params[SCALAR_INDEX_ENGINE_VERSION] = 7;
+    params["sort_block_rows"] = std::to_string(kBlockRows);
+    auto artifact = BuildRows(data, 7, params);
+    const auto& blocks = artifact.metadata.at("sort_blocks");
+    ASSERT_EQ(blocks.size(), 4);
+    ASSERT_EQ(blocks[1]["start_ordinal"], kBlockRows);
+    auto& payload = artifact.entries.at(
+        sort_format::BlockEntry(1, sort_format::kIndexData));
+    ASSERT_EQ(payload.size(), kBlockRows * sizeof(IndexStructure<int64_t>));
+    HideNumericKeys(payload, kBlockRows / 4, 3 * kBlockRows / 4);
+    // Every fifth key and the absent values after them, in the blocks before
+    // and after the damaged one, and values outside the key range.
+    std::vector<int64_t> others{-7,
+                                -1,
+                                static_cast<int64_t>(2 * kRows + 1),
+                                static_cast<int64_t>(3 * kRows)};
+    for (const size_t block : {0, 2, 3}) {
+        for (size_t i = 0; i < kBlockRows; i += 5) {
+            const auto key = 2 * static_cast<int64_t>(block * kBlockRows + i);
+            others.push_back(key);
+            others.push_back(key + 1);
+        }
+    }
+    // kLockstepMinQueries, written out so that a change of it fails here.
+    const size_t threshold = 2;
+    for (bool mmap : {false, true}) {
+        auto reader =
+            OpenSortedRows(
+                MakePackedArtifactBuffer(artifact), params, false, mmap)
+                ->CreateReader(nullptr);
+        ASSERT_NE(
+            dynamic_cast<const BlockedSortedReader<int64_t>*>(reader.get()),
+            nullptr);
+        const auto& pred =
+            dynamic_cast<IScalarPredicateReader<int64_t>&>(*reader);
+        for (size_t count = threshold - 1; count <= threshold + 1; ++count) {
+            SCOPED_TRACE(::testing::Message()
+                         << "mmap=" << mmap << " count=" << count);
+            const auto in_block = OddPositionKeys(kBlockRows, count);
+            auto spread = in_block;
+            spread.insert(spread.end(), others.begin(), others.end());
+            std::sort(spread.begin(), spread.end());
+            for (const auto& list : {in_block, spread}) {
+                const size_t lost =
+                    count < threshold ? 0 : EvenKeyHits(kRows, in_block);
+                const size_t expected = EvenKeyHits(kRows, list) - lost;
+                EXPECT_EQ(pred.In(list.size(), list.data()).count(), expected);
+                EXPECT_EQ(pred.NotIn(list.size(), list.data()).count(),
+                          kRows - expected);
+            }
+        }
+    }
+}
+
 std::vector<uint8_t>
 PackedBytes(std::initializer_list<uint32_t> words) {
     std::vector<uint8_t> bytes;
@@ -3253,6 +3364,228 @@ TEST(SortedIndexArtifactTest, NestedElementNullableNumericAndStringAllNull) {
                 "SortedVarcharNested", "aa", "", "bb", all_null, mmap);
         }
     }
+}
+
+// IN and NOT IN of the blocked reader against a scan of the rows. Key blocks
+// hold 1,024 entries. The shapes put runs of equal keys across block cuts, and
+// the nullable variants move the cuts against the keys. The lists hold the
+// first and last key of every block, values that all fall into one block,
+// values spread over every block, absent values between keys and values
+// outside the key range, in increasing, reversed, repeated and shuffled order
+// and with NaN. A block receives few or many values of a list, and its matches
+// are sparse or dense; the scan checks only the rows, not which search ran.
+template <typename T>
+void
+CheckBlockedMembershipMatchesScan(std::string_view backend_name) {
+    constexpr size_t kBlockRows = 1024;
+    constexpr size_t rows = 6 * kBlockRows + 300;
+    std::mt19937_64 rng(20261227);
+    std::vector<std::pair<std::string, std::vector<T>>> shapes;
+    {
+        std::vector<T> values(rows);
+        for (size_t i = 0; i < rows; ++i) {
+            values[i] = static_cast<T>(3 * static_cast<int64_t>(i) - 9000);
+        }
+        std::shuffle(values.begin(), values.end(), rng);
+        shapes.emplace_back("unique", std::move(values));
+    }
+    {
+        // Runs of 1 to 2,100 rows; the long ones span two or three cuts.
+        const size_t runs[] = {1, 2, 700, 1500, 2100, 33, 1024, 1025, 9};
+        std::vector<T> values;
+        for (size_t j = 0; values.size() < rows; ++j) {
+            const size_t run =
+                std::min(runs[j % std::size(runs)], rows - values.size());
+            values.insert(values.end(), run, static_cast<T>(5 * j));
+        }
+        std::shuffle(values.begin(), values.end(), rng);
+        shapes.emplace_back("runs", std::move(values));
+    }
+    {
+        std::vector<T> values(rows);
+        for (size_t i = 0; i < rows; ++i) {
+            values[i] = static_cast<T>(10 * static_cast<int64_t>(i % 12) - 40);
+        }
+        std::shuffle(values.begin(), values.end(), rng);
+        shapes.emplace_back("low_cardinality", std::move(values));
+    }
+    {
+        std::vector<T> values(rows);
+        for (size_t i = 0; i < rows; ++i) {
+            values[i] =
+                static_cast<T>(static_cast<int64_t>(rng() % 2001) - 1000);
+        }
+        shapes.emplace_back("random", std::move(values));
+    }
+    const auto& backend = ScalarReaderBackends().Get<T>(backend_name);
+    for (const auto& [shape, values] : shapes) {
+        for (const int nulls : {0, 1, 2}) {
+            SCOPED_TRACE(::testing::Message()
+                         << "shape=" << shape << " nulls=" << nulls);
+            ScalarTestData<T> data(values);
+            for (size_t i = 0; i < rows; ++i) {
+                if ((nulls == 1 && i % 7 == 3) ||
+                    (nulls == 2 && i >= 1500 && i < 3600)) {
+                    data.validity.reset(i);
+                }
+            }
+            auto params = backend.LoadParams({.row_count = rows});
+            params[SCALAR_INDEX_ENGINE_VERSION] = 7;
+            params["sort_block_rows"] = std::to_string(kBlockRows);
+            auto reader =
+                OpenSortedRows(
+                    MakePackedArtifactBuffer(BuildRows(data, 7, params)),
+                    params)
+                    ->CreateReader(nullptr);
+            ASSERT_NE(dynamic_cast<const BlockedSortedReader<T>*>(reader.get()),
+                      nullptr);
+            const auto& pred =
+                dynamic_cast<const IScalarPredicateReader<T>&>(*reader);
+
+            std::vector<T> sorted;
+            for (size_t i = 0; i < rows; ++i) {
+                if (data.validity[i]) {
+                    sorted.push_back(values[i]);
+                }
+            }
+            std::sort(sorted.begin(), sorted.end());
+            std::vector<T> keys = sorted;
+            keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
+            std::vector<T> boundaries;
+            for (size_t start = 0; start < sorted.size(); start += kBlockRows) {
+                boundaries.push_back(sorted[start]);
+                boundaries.push_back(
+                    sorted[std::min(start + kBlockRows, sorted.size()) - 1]);
+            }
+            // A run can fill a block or continue into the next one.
+            boundaries.erase(std::unique(boundaries.begin(), boundaries.end()),
+                             boundaries.end());
+            std::vector<T> absent;
+            for (size_t k = 0; k + 1 < keys.size(); ++k) {
+                const T between = static_cast<T>(
+                    std::is_floating_point_v<T> ? (keys[k] + keys[k + 1]) / 2
+                                                : keys[k] + 1);
+                if (keys[k] < between && between < keys[k + 1]) {
+                    absent.push_back(between);
+                }
+            }
+            const std::vector<T> outside{static_cast<T>(keys.front() - 100),
+                                         static_cast<T>(keys.front() - 1),
+                                         static_cast<T>(keys.back() + 1),
+                                         static_cast<T>(keys.back() + 100)};
+            // Keys of the third block only.
+            std::vector<T> one_block;
+            const size_t third =
+                std::min<size_t>(2, (sorted.size() - 1) / kBlockRows);
+            const T block_first = sorted[third * kBlockRows];
+            const T block_last =
+                sorted[std::min((third + 1) * kBlockRows, sorted.size()) - 1];
+            for (T key : keys) {
+                if (!(key < block_first) && !(block_last < key)) {
+                    one_block.push_back(key);
+                }
+            }
+            auto sample = [&](const std::vector<T>& pool, size_t count) {
+                std::vector<T> picked = pool;
+                std::shuffle(picked.begin(), picked.end(), rng);
+                picked.resize(std::min(count, picked.size()));
+                std::sort(picked.begin(), picked.end());
+                return picked;
+            };
+            std::vector<std::pair<std::string, std::vector<T>>> lists;
+            lists.emplace_back("boundaries", boundaries);
+            lists.emplace_back("all_keys", keys);
+            for (size_t length : {1, 2, 3, 5, 64, 65, 200}) {
+                lists.emplace_back("one_block_" + std::to_string(length),
+                                   sample(one_block, length));
+            }
+            for (size_t length : {1, 2, 3, 4, 63, 64, 65, 129, 1000}) {
+                lists.emplace_back("spread_" + std::to_string(length),
+                                   sample(keys, length));
+            }
+            for (size_t length : {64, 1000}) {
+                auto list = sample(absent, length - length / 32);
+                const auto present = sample(keys, length / 32);
+                list.insert(list.end(), present.begin(), present.end());
+                std::sort(list.begin(), list.end());
+                lists.emplace_back("mostly_absent_" + std::to_string(length),
+                                   list);
+            }
+            {
+                auto list = outside;
+                const auto present = sample(boundaries, 3);
+                list.insert(list.end(), present.begin(), present.end());
+                std::sort(list.begin(), list.end());
+                lists.emplace_back("outside", list);
+            }
+            {
+                auto list = keys;
+                list.insert(list.end(), absent.begin(), absent.end());
+                list.insert(list.end(), outside.begin(), outside.end());
+                std::sort(list.begin(), list.end());
+                lists.emplace_back("everything", list);
+            }
+            for (const auto& [list_name, increasing] : lists) {
+                std::vector<T> reversed(increasing.rbegin(), increasing.rend());
+                // Sorted but not strictly increasing: must not be used in
+                // place.
+                std::vector<T> repeated;
+                for (T v : increasing) {
+                    repeated.insert(repeated.end(), {v, v});
+                }
+                std::vector<T> duplicated = increasing;
+                duplicated.insert(
+                    duplicated.end(), increasing.begin(), increasing.end());
+                std::shuffle(duplicated.begin(), duplicated.end(), rng);
+                std::vector<std::pair<std::string, std::vector<T>>> orders{
+                    {"increasing", increasing},
+                    {"reversed", reversed},
+                    {"repeated", repeated},
+                    {"duplicated", duplicated}};
+                if constexpr (std::is_floating_point_v<T>) {
+                    auto with_nan = increasing;
+                    with_nan.insert(with_nan.begin() + with_nan.size() / 2,
+                                    std::numeric_limits<T>::quiet_NaN());
+                    orders.emplace_back("nan", with_nan);
+                }
+                for (const auto& [order, list] : orders) {
+                    SCOPED_TRACE(::testing::Message()
+                                 << "list=" << list_name << " order=" << order);
+                    for (const bool match : {true, false}) {
+                        const auto result =
+                            match ? pred.In(list.size(), list.data())
+                                  : pred.NotIn(list.size(), list.data());
+                        ASSERT_EQ(result.size(), rows);
+                        size_t wrong = 0;
+                        size_t first_wrong = rows;
+                        for (size_t i = 0; i < rows; ++i) {
+                            const bool found =
+                                std::binary_search(increasing.begin(),
+                                                   increasing.end(),
+                                                   values[i]);
+                            const bool expected =
+                                data.validity[i] && found == match;
+                            if (bool(result[i]) != expected) {
+                                first_wrong = std::min(first_wrong, i);
+                                ++wrong;
+                            }
+                        }
+                        EXPECT_EQ(wrong, 0u)
+                            << (match ? "IN" : "NOT IN") << " first wrong row "
+                            << first_wrong;
+                    }
+                }
+            }
+        }
+    }
+}
+
+TEST(SortedIndexArtifactTest, BlockedMembershipMatchesScan) {
+    CheckBlockedMembershipMatchesScan<int64_t>("SortedInt64");
+    CheckBlockedMembershipMatchesScan<double>("SortedDouble");
+    CheckBlockedMembershipMatchesScan<int32_t>("SortedInt32");
+    CheckBlockedMembershipMatchesScan<float>("SortedFloat");
+    CheckBlockedMembershipMatchesScan<int16_t>("SortedInt16");
 }
 
 }  // namespace
