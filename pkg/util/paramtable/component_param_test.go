@@ -3113,6 +3113,48 @@ func TestWALReplicaReadAheadBuffer(t *testing.T) {
 	}
 }
 
+func TestDataCoordGCBatchDeleteParams(t *testing.T) {
+	base := NewBaseTable(SkipRemote(true))
+	t.Cleanup(base.mgr.Close)
+	params := &ComponentParam{}
+	params.Init(base)
+	cfg := &params.DataCoordCfg
+
+	// Defaults.
+	assert.Equal(t, "dataCoord.gc.droppedSegment.batchDelete.batchSize", cfg.GCDroppedSegmentBatchSize.Key)
+	assert.Equal(t, 256, cfg.GCDroppedSegmentBatchSize.GetAsInt())
+	assert.Equal(t, "dataCoord.gc.batchDelete.enableBulkRemove", cfg.GCBatchDeleteEnableBulkRemove.Key)
+	assert.True(t, cfg.GCBatchDeleteEnableBulkRemove.GetAsBool())
+	assert.Equal(t, "dataCoord.gc.batchDelete.maxDeleteKeysPerSec", cfg.GCBatchDeleteMaxDeleteKeysPerSec.Key)
+	assert.Equal(t, 2000.0, cfg.GCBatchDeleteMaxDeleteKeysPerSec.GetAsFloat())
+
+	// Dropped segment batchSize valid range 1..1000, invalid falls back to 256.
+	require.NoError(t, params.Save(cfg.GCDroppedSegmentBatchSize.Key, "1000"))
+	assert.Equal(t, 1000, cfg.GCDroppedSegmentBatchSize.GetAsInt())
+	require.NoError(t, params.Save(cfg.GCDroppedSegmentBatchSize.Key, "1"))
+	assert.Equal(t, 1, cfg.GCDroppedSegmentBatchSize.GetAsInt())
+	for _, bad := range []string{"0", "-10", "1001", "invalid"} {
+		require.NoError(t, params.Save(cfg.GCDroppedSegmentBatchSize.Key, bad))
+		assert.Equal(t, 256, cfg.GCDroppedSegmentBatchSize.GetAsInt(), "batchSize=%s", bad)
+	}
+
+	// Bulk remove switch is dynamically refreshable.
+	require.NoError(t, params.Save(cfg.GCBatchDeleteEnableBulkRemove.Key, "false"))
+	assert.False(t, cfg.GCBatchDeleteEnableBulkRemove.GetAsBool())
+	require.NoError(t, params.Save(cfg.GCBatchDeleteEnableBulkRemove.Key, "true"))
+	assert.True(t, cfg.GCBatchDeleteEnableBulkRemove.GetAsBool())
+
+	// Rate limit accepts 0 (unlimited) and positive floats; negative/invalid falls back to 2000.
+	require.NoError(t, params.Save(cfg.GCBatchDeleteMaxDeleteKeysPerSec.Key, "0"))
+	assert.Equal(t, 0.0, cfg.GCBatchDeleteMaxDeleteKeysPerSec.GetAsFloat())
+	require.NoError(t, params.Save(cfg.GCBatchDeleteMaxDeleteKeysPerSec.Key, "500"))
+	assert.Equal(t, 500.0, cfg.GCBatchDeleteMaxDeleteKeysPerSec.GetAsFloat())
+	for _, bad := range []string{"-1", "invalid"} {
+		require.NoError(t, params.Save(cfg.GCBatchDeleteMaxDeleteKeysPerSec.Key, bad))
+		assert.Equal(t, 2000.0, cfg.GCBatchDeleteMaxDeleteKeysPerSec.GetAsFloat(), "rate=%s", bad)
+	}
+}
+
 func TestSnapshotInlineV3MetadataConfig(t *testing.T) {
 	params := &ComponentParam{}
 	params.Init(NewBaseTable(SkipRemote(true)))

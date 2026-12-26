@@ -29,7 +29,8 @@ func (gc *GarbageCollector) recycleSummaryIndexes(ctx context.Context, io *packe
 		if ctx.Err() != nil {
 			return
 		}
-		gc.recycleUnusedSegIndexesForSegment(ctx, io, segment.GetID(), gc.Option.IndexMeta.GetAllSegmentIndexSummaries(segment.GetID()), signal)
+		items := gc.recycleUnusedSegIndexesForSegment(ctx, io, segment.GetID(), gc.Option.IndexMeta.GetAllSegmentIndexSummaries(segment.GetID()), signal)
+		gc.recycleRecordOnlySegmentIndexes(ctx, signal, items)
 	}
 	// Tasks may outlive their segment row. Completed artifacts never enter this map.
 	for _, task := range gc.Option.IndexMeta.GetAllSegIndexes() {
@@ -37,7 +38,8 @@ func (gc *GarbageCollector) recycleSummaryIndexes(ctx context.Context, io *packe
 			return
 		}
 		if gc.Meta.GetSegment(ctx, task.SegmentID) == nil {
-			gc.recycleUnusedSegIndexesForSegment(ctx, io, task.SegmentID, []*model.SegmentIndexSummary{model.SummarizeSegmentIndex(task)}, signal)
+			items := gc.recycleUnusedSegIndexesForSegment(ctx, io, task.SegmentID, []*model.SegmentIndexSummary{model.SummarizeSegmentIndex(task)}, signal)
+			gc.recycleRecordOnlySegmentIndexes(ctx, signal, items)
 		}
 	}
 }

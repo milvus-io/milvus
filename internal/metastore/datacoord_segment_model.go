@@ -25,6 +25,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/metastore/kv/binlog"
+	"github.com/milvus-io/milvus/internal/storagecommon"
 	"github.com/milvus-io/milvus/internal/util/segmentutil"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -307,19 +308,86 @@ func segmentPrefix(seg *datapb.SegmentInfo) []string {
 	return []string{id(seg.GetCollectionID()), id(seg.GetPartitionID()), id(seg.GetID())}
 }
 
+// canSkipBinlogSubtreeDrop reports whether seg is proven to have no persisted
+// per-field binlog KV subtrees. segmentBinlogActions and AlterSegmentActions
+// skip all binlog KV writes whenever ManifestPath != "", ListSegments loads
+// any persisted binlog KV subtrees into the in-memory slices, and no in-place
+// V2->V3 conversion exists. Requiring StorageV3, non-empty ManifestPath, and
+// all four in-memory binlog slices empty preserves Phase 1 subtree cleanup for
+// every non-V3, placeholder, or legacy-binlog-carrying segment.
+func canSkipBinlogSubtreeDrop(seg *datapb.SegmentInfo) bool {
+	return seg.GetStorageVersion() == storagecommon.StorageV3 &&
+		seg.GetManifestPath() != "" &&
+		len(seg.GetBinlogs()) == 0 &&
+		len(seg.GetDeltalogs()) == 0 &&
+		len(seg.GetStatslogs()) == 0 &&
+		len(seg.GetBm25Statslogs()) == 0
+}
+
 // DropSegment removes the record and the binlogs of seg: the binlogs
 // first, so a crash between the two leaves the record for GC to retry.
 func DropSegment(ctx context.Context, c GenericCatalog, seg *datapb.SegmentInfo) error {
-	subtrees := make([]UpdateAction, 0, len(binlogKinds))
-	for _, kind := range binlogKinds {
-		subtrees = append(subtrees, dropSubtree(kind.t, segmentPrefix(seg)...))
-	}
-	if err := c.Update(ctx, subtrees...); err != nil {
-		return err
+	if !canSkipBinlogSubtreeDrop(seg) {
+		subtrees := make([]UpdateAction, 0, len(binlogKinds))
+		for _, kind := range binlogKinds {
+			subtrees = append(subtrees, dropSubtree(kind.t, segmentPrefix(seg)...))
+		}
+		if err := c.Update(ctx, subtrees...); err != nil {
+			return err
+		}
 	}
 	return c.Update(ctx, drop(&datapb.SegmentInfo{
 		ID: seg.GetID(), CollectionID: seg.GetCollectionID(), PartitionID: seg.GetPartitionID(),
 	}))
+}
+
+// DropSegments removes the binlogs and records of segments in two phases:
+// every binlog subtree first, then the exact segment records. Clean StorageV3
+// segments with a manifest and no legacy binlog slices skip Phase 1 subtree
+// scans. A failure in either phase is retryable, including after some bounded
+// batches commit, and exact record deletes never affect sibling IDs that share
+// a prefix.
+func DropSegments(ctx context.Context, c GenericCatalog, segments []*datapb.SegmentInfo) error {
+	if len(segments) == 0 {
+		return nil
+	}
+	subtrees := make([]UpdateAction, 0, len(binlogKinds)*len(segments))
+	drops := make([]UpdateAction, 0, len(segments))
+	seen := make(map[[3]int64]struct{}, len(segments))
+	for _, seg := range segments {
+		if seg == nil {
+			continue
+		}
+		key := [3]int64{seg.GetCollectionID(), seg.GetPartitionID(), seg.GetID()}
+		if _, ok := seen[key]; ok {
+			continue
+		}
+		seen[key] = struct{}{}
+		if !canSkipBinlogSubtreeDrop(seg) {
+			prefix := segmentPrefix(seg)
+			for _, kind := range binlogKinds {
+				subtrees = append(subtrees, dropSubtree(kind.t, prefix...))
+			}
+		}
+		drops = append(drops, drop(&datapb.SegmentInfo{
+			ID: seg.GetID(), CollectionID: seg.GetCollectionID(), PartitionID: seg.GetPartitionID(),
+		}))
+	}
+	if len(drops) == 0 {
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if len(subtrees) > 0 {
+		if err := c.Update(ctx, subtrees...); err != nil {
+			return err
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+	return c.Update(ctx, drops...)
 }
 
 // ListSegments returns the segments of collectionID with their binlogs.
