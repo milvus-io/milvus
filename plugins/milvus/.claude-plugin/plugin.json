@@ -1,0 +1,20 @@
+{
+  "name": "milvus",
+  "version": "0.1.0",
+  "description": "Build, run, and contribute to the Milvus vector database using repo workflows, client SDKs, and MCP setup guidance.",
+  "author": {
+    "name": "Milvus",
+    "url": "https://milvus.io"
+  },
+  "homepage": "https://milvus.io",
+  "repository": "https://github.com/milvus-io/milvus",
+  "license": "Apache-2.0",
+  "keywords": [
+    "milvus",
+    "vector-database",
+    "search",
+    "rag",
+    "pymilvus",
+    "mcp"
+  ]
+}
