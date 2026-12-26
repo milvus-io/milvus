@@ -63,7 +63,13 @@ func sendFirstTimeTick(ctx context.Context, underlyingWALImpls walimpls.WALImpls
 		WithBody(&message.RecoveryBarrierMessageBody{}).
 		WithAllVChannel().
 		MustBuildMutable()
-	return appendStartupMessage(ctx, underlyingWALImpls, barrier, lastConfirmedMessageID)
+	msg, err = appendStartupMessage(ctx, underlyingWALImpls, barrier, lastConfirmedMessageID)
+	if err == nil && lastConfirmedMessageID != nil {
+		// A resumed writer can have cached IDs older than the previous owner's
+		// binlogs. Sealed V2 readers and index builders order files by log ID.
+		resource.Resource().IDAllocator().Sync()
+	}
+	return msg, err
 }
 
 // The physical writer is fenced before startup appends bypass the interceptors.
