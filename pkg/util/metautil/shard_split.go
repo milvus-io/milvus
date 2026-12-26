@@ -16,10 +16,26 @@
 
 package metautil
 
-import "fmt"
+import (
+	"fmt"
+
+	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
+)
 
 const ShardSplitTaskPrefix = "datacoord-meta/shard-split-task/"
 
 func ShardSplitTaskKey(collectionID, taskID int64) string {
 	return fmt.Sprintf("%s%d/%d", ShardSplitTaskPrefix, collectionID, taskID)
+}
+
+// IsRetiredSplitSource recognizes a terminal shard, including the interval in which
+// its sealed segment and historical schema references are still draining.
+func IsRetiredSplitSource(meta *streamingpb.VChannelMeta) bool {
+	s := meta.GetSplit()
+	return meta.GetState() == streamingpb.VChannelState_VCHANNEL_STATE_SPLITTED && s.GetSourceVchannel() == meta.GetVchannel() && s.GetSwitchTimeTick() > 0
+}
+
+func IsCompactSplitTombstone(meta *streamingpb.VChannelMeta) bool {
+	return IsRetiredSplitSource(meta) && meta.GetSplit().GetSplitTaskId() > 0 && meta.GetCollectionInfo().GetCollectionId() > 0 &&
+		len(meta.GetCollectionInfo().GetSchemas()) == 0 && len(meta.GetCollectionInfo().GetPartitions()) == 0
 }

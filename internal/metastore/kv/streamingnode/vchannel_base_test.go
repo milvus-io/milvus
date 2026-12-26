@@ -61,3 +61,43 @@ func TestGetVChannelBase(t *testing.T) {
 	_, err = catalog.GetVChannelBase(ctx, "p1", "v1")
 	require.ErrorIs(t, err, failure)
 }
+
+func TestListVChannelReopensCompactSplitTombstone(t *testing.T) {
+	ctx := t.Context()
+	client, _ := kvfactory.GetEtcdAndPath()
+	kv := etcdkv.NewEtcdKV(client, "split-retired-recovery-"+uuid.NewString())
+	t.Cleanup(func() { require.NoError(t, kv.RemoveWithPrefix(context.Background(), "")) })
+	catalog := NewCataLog(kv)
+	const vc = "p_10v0"
+	tombstone := &streamingpb.VChannelMeta{
+		Vchannel: vc, State: streamingpb.VChannelState_VCHANNEL_STATE_SPLITTED,
+		CheckpointTimeTick: 400, CollectionInfo: &streamingpb.CollectionInfoOfVChannel{CollectionId: 10},
+		Split: &streamingpb.VChannelSplitState{SplitTaskId: 11, SourceVchannel: vc, SwitchTimeTick: 200},
+	}
+	write := func(meta *streamingpb.VChannelMeta) {
+		b, err := proto.Marshal(meta)
+		require.NoError(t, err)
+		require.NoError(t, kv.Save(ctx, buildVChannelKey("p", vc), string(b)))
+	}
+	write(tombstone)
+	reopened, err := catalog.ListVChannel(ctx, "p")
+	require.NoError(t, err)
+	require.Len(t, reopened, 1)
+	require.True(t, proto.Equal(tombstone, reopened[0]))
+	for name, change := range map[string]func(*streamingpb.VChannelMeta){
+		"ordinary drop": func(m *streamingpb.VChannelMeta) { m.Split = nil },
+		"live source":   func(m *streamingpb.VChannelMeta) { m.State = streamingpb.VChannelState_VCHANNEL_STATE_NORMAL },
+		"wrong source":  func(m *streamingpb.VChannelMeta) { m.Split.SourceVchannel = "other" },
+		"no switch":     func(m *streamingpb.VChannelMeta) { m.Split.SwitchTimeTick = 0 },
+		"no split id":   func(m *streamingpb.VChannelMeta) { m.Split.SplitTaskId = 0 },
+		"no collection": func(m *streamingpb.VChannelMeta) { m.CollectionInfo = nil },
+	} {
+		t.Run(name, func(t *testing.T) {
+			incomplete := proto.Clone(tombstone).(*streamingpb.VChannelMeta)
+			change(incomplete)
+			write(incomplete)
+			_, err := catalog.ListVChannel(ctx, "p")
+			require.ErrorIs(t, err, merr.ErrDataIntegrity)
+		})
+	}
+}
