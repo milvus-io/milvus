@@ -114,13 +114,7 @@ func TestRecoveryScannerStopsAtSwitchWithAuto(t *testing.T) {
 	target := wp.NewWpID(&wplog.LogMessageId{SegmentId: 1, EntryId: 0})
 	marker := message.NewAlterWALMessageBuilderV2().WithHeader(&message.AlterWALMessageHeader{TargetWalName: commonpb.WALName_WoodPecker}).WithBody(&message.AlterWALMessageBody{}).WithAllVChannel().MustBuildMutable().WithTimeTick(20).WithLastConfirmed(first.MessageID())
 	message.SetWALSwitchStart(marker, target)
-	for {
-		if _, err := l.Append(context.Background(), marker); err == nil {
-			break
-		} else {
-			require.EqualError(t, err, "random error")
-		}
-	}
+	appendToRecoveryTestWAL(t, l, marker)
 	probe := appendRecoveryTestMessage(t, l, message.MessageTypeRecoveryBarrier, 100)
 	auto := autowalimpls.New(l, func(ctx context.Context, _ message.WALName, mode types.AccessMode) (walimpls.WALImpls, error) {
 		require.Equal(t, types.AccessModeRO, mode, "reader traversal must not acquire the next writer")

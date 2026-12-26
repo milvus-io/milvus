@@ -306,25 +306,9 @@ func TestReplicaReadRangeTruncatedStartRejected(t *testing.T) {
 	expectedPayload := large.IntoMessageProto().GetPayload()
 	chunks := message.SplitIntoChunks(large, (len(expectedPayload)+1)/2)
 	require.Len(t, chunks, 2)
-	// The test WAL occasionally rejects an append with an injected "random
-	// error" (see walimplstest.walImpls.Append); retry it the same way
-	// appendRecoveryTestMessage does so the chunked layout stays deterministic.
-	appendChunk := func(msg message.MutableMessage) message.MessageID {
-		var id message.MessageID
-		var err error
-		for attempt := 0; attempt < 100; attempt++ {
-			id, err = chunkWAL.Append(ctx, msg)
-			if err == nil {
-				return id
-			}
-			require.EqualError(t, err, "random error")
-		}
-		require.NoError(t, err)
-		return id
-	}
-	chunk0ID := appendChunk(chunks[0])
+	chunk0ID := appendToRecoveryTestWAL(t, chunkWAL, chunks[0])
 	interleaved := appendRecoveryTestMessage(t, chunkWAL, message.MessageTypeTimeTick, 24)
-	appendChunk(chunks[1])
+	appendToRecoveryTestWAL(t, chunkWAL, chunks[1])
 	appendRecoveryTestMessage(t, chunkWAL, message.MessageTypeTimeTick, 30)
 	chunkCh := chunkWAL.Channel()
 	chunkCh.AccessMode, chunkCh.Term = types.AccessModeRO, 0

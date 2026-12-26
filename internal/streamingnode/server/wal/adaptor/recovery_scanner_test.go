@@ -65,6 +65,12 @@ func newRecoveryTestWAL(t *testing.T) walimpls.WALImpls {
 func appendRecoveryTestMessage(t *testing.T, l walimpls.WALImpls, kind message.MessageType, tt uint64) message.ImmutableMessage {
 	t.Helper()
 	msg := recoveryTestMessage(t, kind, tt)
+	return msg.IntoImmutableMessage(appendToRecoveryTestWAL(t, l, msg))
+}
+
+// appendToRecoveryTestWAL appends an already built message to the raw test WAL.
+func appendToRecoveryTestWAL(t *testing.T, l walimpls.WALImpls, msg message.MutableMessage) message.MessageID {
+	t.Helper()
 	// The test WAL occasionally rejects an append before writing it. Retry only
 	// that injected failure; every successful append still has one physical record.
 	var id message.MessageID
@@ -77,7 +83,7 @@ func appendRecoveryTestMessage(t *testing.T, l walimpls.WALImpls, kind message.M
 		require.EqualError(t, err, "random error")
 	}
 	require.NoError(t, err)
-	return msg.IntoImmutableMessage(id)
+	return id
 }
 
 func receiveRecoveryTestMessage(t *testing.T, stream recovery.RecoveryStream) message.ImmutableMessage {
