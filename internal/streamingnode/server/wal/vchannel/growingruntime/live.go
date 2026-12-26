@@ -58,7 +58,13 @@ func (r *Runtime) applyMessage(ctx context.Context, msg message.ImmutableMessage
 		applyGrowing = timeTick > r.growingWatermark.Current()
 		applyTransform = messageAdvancesTransformFrontier(msg) && timeTick > r.transformWatermark.Current()
 	}
-	if err := r.dispatchMessageWithSource(ctx, msg, applyGrowing, applyTransform, fromSplitSource); err != nil {
+	var err error
+	if fromSplitSource {
+		err = r.dispatchMessageWithSource(ctx, msg, applyGrowing, applyTransform, true)
+	} else {
+		err = r.dispatchMessage(ctx, msg, applyGrowing, applyTransform)
+	}
+	if err != nil {
 		return err
 	}
 	var transform uint64

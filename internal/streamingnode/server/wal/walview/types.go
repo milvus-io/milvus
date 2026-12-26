@@ -37,6 +37,9 @@ type VChannelWALView struct {
 	RequiredStreamingVersion int64
 	// SyncShardAssignments enqueues catalog-confirmed first seals after local WAL catch-up.
 	SyncShardAssignments func(context.Context, int64, func(VChannelResourceEvent) bool) error
+	// SyncSplitSource waits for split-source cutover and enqueues split-source
+	// first seals through the requested DataVersion before the ready barrier.
+	SyncSplitSource func(context.Context, qviews.DataVersion, func(VChannelResourceEvent) bool) error
 
 	PChannel     string
 	VChannel     string

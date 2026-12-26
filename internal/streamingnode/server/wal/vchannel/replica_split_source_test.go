@@ -23,6 +23,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
@@ -228,7 +229,7 @@ func TestReplicaQueriesSplitSourceCaptureAndSeals(t *testing.T) {
 
 	// syncSplitSourceSeals emits SegmentSealedEvent for 502 from SealedSegmentIDs / parent catalog.
 	var sealed []int64
-	require.NoError(t, q.syncSplitSourceSeals(ctx, t1, 1, 2, func(ev walview.VChannelResourceEvent) bool {
+	require.NoError(t, q.syncSplitSourceSeals(ctx, t1, dv2, func(ev walview.VChannelResourceEvent) bool {
 		if ev.SegmentSealed != nil {
 			sealed = append(sealed, ev.SegmentSealed.SegmentID)
 		}
@@ -290,6 +291,7 @@ func TestReplicaQueriesRestartPreservesAuthoritativeParentSealVersion(t *testing
 	cat.EXPECT().ListSegmentAssignment(ctx, "p0").RunAndReturn(func(context.Context, string) ([]*streamingpb.SegmentAssignmentMeta, error) {
 		return assignments, nil
 	})
+	cat.EXPECT().ListSegmentAssignment(ctx, "p1").Return(nil, nil).Maybe()
 	resource.InitForTest(t, resource.OptStreamingNodeCatalog(cat))
 
 	q := NewReplicaQueries(ctx, "p1", replica.NewBuffer(0), 0)
@@ -315,7 +317,7 @@ func TestReplicaQueriesRestartPreservesAuthoritativeParentSealVersion(t *testing
 	require.Equal(t, dv5, qviews.FromProtoDataVersion(segs[502].GetSealedAtDataVersion()))
 
 	sealedEvents := map[int64]qviews.DataVersion{}
-	require.NoError(t, q.syncSplitSourceSeals(ctx, t1, 0, 7, func(ev walview.VChannelResourceEvent) bool {
+	require.NoError(t, q.syncSplitSourceSeals(ctx, t1, dv7, func(ev walview.VChannelResourceEvent) bool {
 		if ev.SegmentSealed != nil {
 			sealedEvents[ev.SegmentSealed.SegmentID] = ev.SegmentSealed.SealedAtDataVersion
 		}
@@ -337,7 +339,7 @@ func TestReplicaQueriesRestartPreservesAuthoritativeParentSealVersion(t *testing
 	}}
 	_, err = q.captureSplitParent(ctx, meta, captureGrowing, map[int64]*streamingpb.SegmentAssignmentMeta{})
 	require.ErrorIs(t, err, merr.ErrServiceNotReady)
-	err = q.syncSplitSourceSeals(ctx, t1, 0, 7, func(walview.VChannelResourceEvent) bool { return true })
+	err = q.syncSplitSourceSeals(ctx, t1, dv7, func(walview.VChannelResourceEvent) bool { return true })
 	require.ErrorIs(t, err, merr.ErrServiceNotReady)
 }
 
@@ -629,6 +631,10 @@ func (m *splitTestRuntimeModule) Advance(qviews.DataVersion) {}
 func (m *splitTestRuntimeModule) Close()                     {}
 
 func TestSplitSourceFollowerStartupBufferingAndRetryRescan(t *testing.T) {
+	cat := mock_metastore.NewMockStreamingNodeCataLog(t)
+	cat.EXPECT().ListSegmentAssignment(mock.Anything, "p0").Return(nil, nil).Maybe()
+	cat.EXPECT().ListSegmentAssignment(mock.Anything, "p1").Return(nil, nil).Maybe()
+	resource.InitForTest(t, resource.OptStreamingNodeCatalog(cat))
 	ctx := t.Context()
 	srcVC := "p0_77v0"
 	t1 := "p1_77v1"
@@ -741,6 +747,7 @@ func TestSplitSourceFollowerStartupBufferingAndRetryRescan(t *testing.T) {
 		resources: mgr,
 		refs:      make(map[qviews.QueryViewKey]*snview.AcquireResource),
 	}
+	defer mgr.Close()
 	q.active.Insert(t1, ch)
 
 	dv1 := qviews.DataVersion{StreamingVersion: 1}
@@ -794,4 +801,134 @@ func TestSplitSourceFollowerStartupBufferingAndRetryRescan(t *testing.T) {
 	appliedMu.Lock()
 	require.Equal(t, []uint64{20, 25}, appliedFrom2)
 	appliedMu.Unlock()
+}
+
+func TestSplitSourceSyncAcrossCompactionVersionAndPostDrain(t *testing.T) {
+	ctx := t.Context()
+	srcVC := "p0_10v0"
+	t1 := "p1_10v1"
+
+	var parentAssignments []*streamingpb.SegmentAssignmentMeta
+	localAssignments := []*streamingpb.SegmentAssignmentMeta{
+		{
+			SegmentId:           901,
+			CollectionId:        10,
+			PartitionId:         2,
+			Vchannel:            t1,
+			State:               streamingpb.SegmentAssignmentState_SEGMENT_ASSIGNMENT_STATE_FLUSHED,
+			SealedAtDataVersion: (&qviews.DataVersion{StreamingVersion: 6}).IntoProto(),
+		},
+	}
+	cat := mock_metastore.NewMockStreamingNodeCataLog(t)
+	cat.EXPECT().ListSegmentAssignment(ctx, "p0").RunAndReturn(func(context.Context, string) ([]*streamingpb.SegmentAssignmentMeta, error) {
+		return parentAssignments, nil
+	})
+	cat.EXPECT().ListSegmentAssignment(ctx, "p1").RunAndReturn(func(context.Context, string) ([]*streamingpb.SegmentAssignmentMeta, error) {
+		return localAssignments, nil
+	}).Maybe()
+	resource.InitForTest(t, resource.OptStreamingNodeCatalog(cat))
+	t.Cleanup(func() { resource.InitForTest(t) })
+
+	q := NewReplicaQueries(ctx, "p1", replica.NewBuffer(0), 0)
+	defer q.Close()
+	ch := &queryChannel{refs: make(map[qviews.QueryViewKey]*snview.AcquireResource)}
+	q.active.Insert(t1, ch)
+
+	// Step 1: Prewarming at dv=5/0 (RequiredStreamingVersion=0) while parent segment 505 is still flushing.
+	dv50 := qviews.DataVersion{StreamingVersion: 5, CompactVersion: 0}
+	parentAssignments = []*streamingpb.SegmentAssignmentMeta{{
+		SegmentId:           505,
+		CollectionId:        10,
+		PartitionId:         2,
+		Vchannel:            srcVC,
+		SplitTargetVchannel: t1,
+		State:               streamingpb.SegmentAssignmentState_SEGMENT_ASSIGNMENT_STATE_GROWING,
+	}}
+	meta50 := &viewpb.QueryViewMeta{
+		CollectionId: 10,
+		Vchannel:     t1,
+		Version:      &viewpb.QueryViewVersion{DataVersion: dv50.IntoProto(), QueryVersion: 1},
+		SplitSource:  &viewpb.SplitSource{ParentVchannel: srcVC, GrowingStartAfterTimetick: 10},
+	}
+	q.updateSplitSource(ch, &snview.AcquireResource{
+		Key:  qviews.QueryViewKey{ShardID: qviews.ShardID{VChannel: t1}, QueryViewVersion: qviews.QueryViewVersion{DataVersion: dv50, QueryVersion: 1}},
+		Meta: meta50,
+	})
+
+	var mu sync.Mutex
+	emitted := make(map[int64]qviews.DataVersion)
+	drainCompleted := false
+	var events []walview.VChannelResourceEvent
+	record := func(ev walview.VChannelResourceEvent) bool {
+		events = append(events, ev)
+		return true
+	}
+	require.NoError(t, q.syncSplitSource(ctx, t1, srcVC, dv50, &mu, emitted, &drainCompleted, nil, record))
+	require.Empty(t, events)
+
+	// Step 2: Parent segment 505 finishes flushing at 5/0, and SwitchShardSplitView publishes dv=5/1
+	// (only CompactionVersion advances 0->1, RequiredStreamingVersion remains 0).
+	parentAssignments = []*streamingpb.SegmentAssignmentMeta{{
+		SegmentId:           505,
+		CollectionId:        10,
+		PartitionId:         2,
+		Vchannel:            srcVC,
+		SplitTargetVchannel: t1,
+		State:               streamingpb.SegmentAssignmentState_SEGMENT_ASSIGNMENT_STATE_FLUSHED,
+		SealedAtDataVersion: dv50.IntoProto(),
+	}}
+	dv51 := qviews.DataVersion{StreamingVersion: 5, CompactVersion: 1}
+	meta51 := &viewpb.QueryViewMeta{
+		CollectionId: 10,
+		Vchannel:     t1,
+		Version:      &viewpb.QueryViewVersion{DataVersion: dv51.IntoProto(), QueryVersion: 1},
+		SplitSource:  &viewpb.SplitSource{ParentVchannel: srcVC, GrowingStartAfterTimetick: 10, SwitchTimetick: 50},
+	}
+	q.updateSplitSource(ch, &snview.AcquireResource{
+		Key:              qviews.QueryViewKey{ShardID: qviews.ShardID{VChannel: t1}, QueryViewVersion: qviews.QueryViewVersion{DataVersion: dv51, QueryVersion: 1}},
+		Meta:             meta51,
+		SealedSegmentIDs: []int64{505, 901},
+	})
+	require.NoError(t, q.syncSplitSource(ctx, t1, srcVC, dv51, &mu, emitted, &drainCompleted, nil, record))
+	require.Len(t, events, 1, "must emit seal for 505 at 5/1 without touching local segment 901")
+	require.EqualValues(t, 505, events[0].SegmentSealed.SegmentID)
+	require.Equal(t, dv50, events[0].SegmentSealed.SealedAtDataVersion)
+	require.False(t, drainCompleted)
+
+	// Step 3: Post-drain dv=5/2 clears SplitSource=nil while coalescing a last drained segment 506.
+	events = nil
+	dv52 := qviews.DataVersion{StreamingVersion: 5, CompactVersion: 2}
+	parentAssignments = append(parentAssignments, &streamingpb.SegmentAssignmentMeta{
+		SegmentId:           506,
+		CollectionId:        10,
+		PartitionId:         2,
+		Vchannel:            srcVC,
+		SplitTargetVchannel: t1,
+		State:               streamingpb.SegmentAssignmentState_SEGMENT_ASSIGNMENT_STATE_FLUSHED,
+		SealedAtDataVersion: dv51.IntoProto(),
+	})
+	meta52 := &viewpb.QueryViewMeta{
+		CollectionId: 10,
+		Vchannel:     t1,
+		Version:      &viewpb.QueryViewVersion{DataVersion: dv52.IntoProto(), QueryVersion: 1},
+	}
+	q.updateSplitSource(ch, &snview.AcquireResource{
+		Key:              qviews.QueryViewKey{ShardID: qviews.ShardID{VChannel: t1}, QueryViewVersion: qviews.QueryViewVersion{DataVersion: dv52, QueryVersion: 1}},
+		Meta:             meta52,
+		SealedSegmentIDs: []int64{505, 506, 901},
+	})
+	require.NoError(t, q.syncSplitSource(ctx, t1, srcVC, dv52, &mu, emitted, &drainCompleted, nil, record))
+	require.True(t, drainCompleted)
+	require.Len(t, events, 2, "must emit final seal 506 plus post-drain split-source barrier")
+	require.NotNil(t, events[0].SegmentSealed)
+	require.EqualValues(t, 506, events[0].SegmentSealed.SegmentID)
+	require.Equal(t, dv51, events[0].SegmentSealed.SealedAtDataVersion)
+	require.NotNil(t, events[1].QueryBarrier)
+	require.True(t, events[1].FromSplitSource)
+
+	// Subsequent normal views after drain are O(1) no-ops.
+	events = nil
+	dv70 := qviews.DataVersion{StreamingVersion: 7}
+	require.NoError(t, q.syncSplitSource(ctx, t1, srcVC, dv70, &mu, emitted, &drainCompleted, nil, record))
+	require.Empty(t, events)
 }
