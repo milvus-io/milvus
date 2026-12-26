@@ -44,6 +44,7 @@ func TestNQSignatureSegmentScan(t *testing.T) {
 	for _, change := range []func(*querypb.SearchRequest){
 		func(r *querypb.SearchRequest) { r.FilterOnly = true },
 		func(r *querypb.SearchRequest) { r.EnableExprCache = true },
+		func(r *querypb.SearchRequest) { r.Req.ConsistencyLevel = commonpb.ConsistencyLevel_Bounded },
 		func(r *querypb.SearchRequest) { r.Req.MvccTimestamp++ },
 		func(r *querypb.SearchRequest) { r.Req.CollectionTtlTimestamps++ },
 		func(r *querypb.SearchRequest) { r.Req.SerializedExprPlan[0]++ },
