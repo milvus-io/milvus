@@ -63,5 +63,19 @@ func TestReranker(t *testing.T) {
 		params := rr.GetParams()
 		assert.True(t, checkParam(params, rerankType, weightedRerankType))
 		assert.True(t, checkParam(params, rerankParams, `{"weights":[1,2,1]}`))
+
+		weights := []float64{0.2, 0.8}
+		first := NewWeightedReranker(weights)
+		weights[0], weights[1] = 0.7, 0.3
+		second := NewWeightedReranker(weights)
+		weights[0], weights[1] = 0.5, 0.5
+		assert.True(t, checkParam(first.GetParams(), rerankParams, `{"weights":[0.2,0.8]}`))
+		assert.True(t, checkParam(second.GetParams(), rerankParams, `{"weights":[0.7,0.3]}`))
+
+		for _, weights := range [][]float64{nil, {}} {
+			rr := NewWeightedReranker(weights)
+			assert.Equal(t, weights == nil, rr.Weights == nil)
+			assert.True(t, checkParam(rr.GetParams(), rerankParams, `{}`))
+		}
 	})
 }
