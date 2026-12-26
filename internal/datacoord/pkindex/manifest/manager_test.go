@@ -1533,3 +1533,90 @@ func TestDropIndexNotifiesObserver(t *testing.T) {
 
 	assert.Equal(t, []Target{{CollectionID: 1, IndexID: testIndexID, VChannel: vch}}, obs.dropped)
 }
+
+func TestLoadPointersCached(t *testing.T) {
+	ctx := context.Background()
+	m, meta, store := assigned(t, 1)
+	target := Target{CollectionID: 1, IndexID: testIndexID, VChannel: vch}
+
+	// CommitFlush populates the pointer cache so LoadPointersCached makes 0 MultiLoad calls.
+	_, err := m.CommitFlush(ctx, flush(1, 10, 1, 2))
+	require.NoError(t, err)
+	res := m.LoadPointersCached(ctx, []Target{target})
+	require.Len(t, res, 1)
+	require.NoError(t, res[0].Err)
+	require.NotNil(t, res[0].Pointer)
+	assert.EqualValues(t, 1, res[0].Pointer.GetVersion())
+	assert.Equal(t, 0, meta.MultiLoadCalls)
+
+	// CommitCompaction updates the pointer cache in place (still 0 MultiLoad calls).
+	_, err = m.CommitCompaction(ctx, 1, testIndexID, vch, Compaction{
+		Inputs:  []int64{1, 2},
+		Outputs: []*pkindexpb.SSTRef{sstRef(10, 100, "a", "z")},
+	})
+	require.NoError(t, err)
+	res = m.LoadPointersCached(ctx, []Target{target})
+	require.NoError(t, res[0].Err)
+	assert.EqualValues(t, 2, res[0].Pointer.GetVersion())
+	assert.Equal(t, 0, meta.MultiLoadCalls)
+
+	// AdvanceMaxReclaimedSSTID updates the cached pointer too.
+	rawPtr, found, err := meta.Load(ctx, PointerKey(1, testIndexID, vch))
+	require.NoError(t, err)
+	require.True(t, found)
+	require.NoError(t, m.AdvanceMaxReclaimedSSTID(ctx, 1, testIndexID, vch, rawPtr, 5))
+	res = m.LoadPointersCached(ctx, []Target{target})
+	require.NoError(t, res[0].Err)
+	assert.EqualValues(t, 5, res[0].Pointer.GetMaxReclaimedSstId())
+	assert.Equal(t, 0, meta.MultiLoadCalls)
+
+	// Strong LoadPointers always bypasses the cache and calls MultiLoad.
+	strong := m.LoadPointers(ctx, []Target{target})
+	require.NoError(t, strong[0].Err)
+	assert.EqualValues(t, 2, strong[0].Pointer.GetVersion())
+	assert.Equal(t, 1, meta.MultiLoadCalls)
+
+	// Fresh Manager (e.g. after DataCoord restart): first LoadPointersCached misses
+	// once and warms the cache; second call hits cache with 0 extra MultiLoad calls.
+	restarted := New(meta, store, "files")
+	res = restarted.LoadPointersCached(ctx, []Target{target})
+	require.NoError(t, res[0].Err)
+	assert.EqualValues(t, 2, res[0].Pointer.GetVersion())
+	assert.Equal(t, 2, meta.MultiLoadCalls)
+
+	res = restarted.LoadPointersCached(ctx, []Target{target})
+	require.NoError(t, res[0].Err)
+	assert.EqualValues(t, 2, res[0].Pointer.GetVersion())
+	assert.Equal(t, 2, meta.MultiLoadCalls)
+
+	// DropIndex evicts the pointer cache; next cached lookup reloads and sees nil.
+	require.NoError(t, restarted.DropIndex(ctx, 1, testIndexID, []string{vch}))
+	res = restarted.LoadPointersCached(ctx, []Target{target})
+	require.NoError(t, res[0].Err)
+	assert.Nil(t, res[0].Pointer)
+	assert.Equal(t, 3, meta.MultiLoadCalls)
+
+	// Concurrent DropIndex completing after MultiLoad read the pre-drop pointer
+	// must not resurrect the dropped pointer in the cache (dropEpoch guard).
+	m2 := New(meta, store, "files")
+	_, err = m2.CommitFlush(ctx, flush(1, 20, 20))
+	require.NoError(t, err)
+	cold := New(meta, store, "files")
+	meta.AfterMultiLoad = func() {
+		// DropIndex runs after MultiLoad already read the pre-drop pointer,
+		// before LoadPointersCached refills cold.pointers.
+		require.NoError(t, cold.DropIndex(ctx, 1, testIndexID, []string{vch}))
+	}
+	res = cold.LoadPointersCached(ctx, []Target{target})
+	require.NoError(t, res[0].Err)
+	require.NotNil(t, res[0].Pointer, "in-flight read saw the pre-drop pointer")
+	// Cache must remain empty (dropEpoch prevented refilling stale entry).
+	cold.mu.Lock()
+	_, exists := cold.pointers[PointerKey(1, testIndexID, vch)]
+	cold.mu.Unlock()
+	assert.False(t, exists)
+	// Next cached lookup reloads from meta and observes nil.
+	res = cold.LoadPointersCached(ctx, []Target{target})
+	require.NoError(t, res[0].Err)
+	assert.Nil(t, res[0].Pointer)
+}

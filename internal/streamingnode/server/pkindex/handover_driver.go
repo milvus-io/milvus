@@ -31,20 +31,30 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
-// warnFailures is the number of failed handovers in a row after which a failed
-// handover logs at warn level.
-const warnFailures = 5
+const (
+	// warnFailures is the number of failed handovers in a row after which a failed
+	// handover logs at warn level.
+	warnFailures = 5
+
+	// scheduleState values for handoverSchedule.running. Handover and periodic
+	// manifest refresh claim the same atomic state via CAS so they never run
+	// concurrently on the same Index, while reapHandover only reaps handover
+	// tasks and cannot clobber an active refresh.
+	scheduleIdle     int32 = 0
+	scheduleHandover int32 = 1
+	scheduleRefresh  int32 = 2
+)
 
 // handoverSchedule is what the driver keeps about the handovers of one Index:
-// whether one runs, whether they stopped, the highest requested flush time
-// tick, and when the next one may start. The driver step reads and changes it
-// only while running is false, and the handover task only while running is
-// true. running is set before the submit and cleared as the last action of the
-// task, so the two never overlap. The atomics are the exception: the observe
-// raises requestedFlushTT and reads the others from its own goroutine.
+// whether a handover or refresh runs, whether handovers stopped, the highest
+// requested flush time tick, and when the next handover may start. The driver
+// step reads and changes the non-atomic fields only while running is not
+// scheduleHandover, and the handover task only while running is
+// scheduleHandover. The atomics are the exception: the observe raises
+// requestedFlushTT and reads the others from its own goroutine.
 type handoverSchedule struct {
-	// running is true from the submit of a handover until its end.
-	running atomic.Bool
+	// running holds scheduleIdle, scheduleHandover, or scheduleRefresh.
+	running atomic.Int32
 	// stopped is set after a fatal handover error. The Index keeps serving
 	// writes, but it does not hand over again.
 	stopped atomic.Bool
@@ -62,6 +72,10 @@ type handoverSchedule struct {
 	handle   nodescheduler.TaskHandle
 }
 
+func (s *handoverSchedule) isRunning() bool {
+	return s.running.Load() != scheduleIdle
+}
+
 // nextAttempt returns the instant of the next attempt after a failure, the
 // zero time when the Index is not in backoff.
 func (s *handoverSchedule) nextAttempt() time.Time {
@@ -73,9 +87,8 @@ func (s *handoverSchedule) nextAttempt() time.Time {
 }
 
 // startDriver starts the driver goroutine. It sleeps until ObserveTimeTick
-// signals a trigger or the backoff of a failed handover ends. There is no
-// ticker: the persisted TimeTicks of the WAL are the clock of the triggers,
-// and the WAL appends one at least every forced persist interval.
+// signals a trigger, the backoff of a failed handover ends, or the periodic
+// manifest refresh interval elapses.
 func (c *PChannelIndexManager) startDriver(done chan struct{}) {
 	go func() {
 		defer close(done)
@@ -84,6 +97,9 @@ func (c *PChannelIndexManager) startDriver(done chan struct{}) {
 			<-timer.C
 		}
 		defer timer.Stop()
+		if next := c.initRefreshSchedule(time.Now()); !next.IsZero() {
+			timer.Reset(max(time.Duration(0), time.Until(next)))
+		}
 		for {
 			select {
 			case <-c.ctx.Done():
@@ -91,36 +107,59 @@ func (c *PChannelIndexManager) startDriver(done chan struct{}) {
 			case <-c.wake:
 			case <-timer.C:
 			}
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
 			if next := c.step(time.Now()); !next.IsZero() {
-				timer.Reset(time.Until(next))
+				timer.Reset(max(time.Duration(0), time.Until(next)))
 			}
 		}
 	}()
 }
 
-// step picks the indexes that hand over now and submits their handovers. It
-// returns when the driver must wake again for a handover in backoff, zero
-// when none is.
+// step picks the indexes that hand over now, submits their handovers, and
+// triggers a periodic manifest refresh pass when due. It returns the earliest
+// instant at which the driver must wake again (for handover backoff or the
+// next manifest refresh), or zero when neither is scheduled.
 func (c *PChannelIndexManager) step(now time.Time) time.Time {
 	if !c.lifetime.Add(typeutil.LifetimeStateWorking) {
 		return time.Time{}
 	}
 	defer c.lifetime.Done()
 	c.steps.Add(1)
-	picks, next := c.pickHandovers(now)
+	for _, idx := range c.dirtyIndexes() {
+		c.reapHandover(&idx.schedule)
+	}
+	picks, preempt, next := c.evaluate(now)
+	for _, idx := range preempt {
+		idx.cancelRefresh()
+	}
+	c.submitHandoverPicks(picks)
+	refreshNext := c.maybeScheduleRefresh(now)
+	return earliestTime(next, refreshNext)
+}
+
+func (c *PChannelIndexManager) submitHandoverPicks(picks []flushPick) {
 	stalled := false
 	for _, p := range picks {
-		if p.trigger == flushTriggerStall {
-			stalled = true
+		if c.submitHandover(p) {
+			if p.trigger == flushTriggerStall {
+				stalled = true
+			}
+		} else if p.trigger != flushTriggerSize {
+			// An urgent handover lost the CAS to a concurrent periodic refresh;
+			// cancel the refresh so it yields and wakes the driver promptly.
+			p.idx.cancelRefresh()
 		}
-		c.submitHandover(p)
 	}
 	if stalled {
 		// the next stall pick comes a stall timeout later, not at the next
 		// TimeTick while this handover runs
 		c.stallSince.Store(0)
 	}
-	return next
 }
 
 // pickHandovers returns the indexes that hand over now (each labeled with its
@@ -131,7 +170,8 @@ func (c *PChannelIndexManager) pickHandovers(now time.Time) ([]flushPick, time.T
 	for _, idx := range c.dirtyIndexes() {
 		c.reapHandover(&idx.schedule)
 	}
-	return c.evaluate(now)
+	picks, _, next := c.evaluate(now)
+	return picks, next
 }
 
 // stalledFor returns how long, by observed time, the index has held the
@@ -153,32 +193,39 @@ func (c *PChannelIndexManager) stalledFor() time.Duration {
 // driver, so an Index in backoff does not wake the driver: the backoff timer
 // of the driver does. It only reads.
 func (c *PChannelIndexManager) wantsHandover() bool {
-	picks, _ := c.evaluate(time.Now())
-	return len(picks) > 0
+	picks, preempt, _ := c.evaluate(time.Now())
+	return len(picks) > 0 || len(preempt) > 0
 }
 
 // submitHandover submits one handover of p.idx to the node scheduler. Only the
-// driver step and the tests call it.
-func (c *PChannelIndexManager) submitHandover(p flushPick) {
+// driver step and the tests call it. It claims s.running via CAS to remain
+// mutually exclusive with periodic manifest refresh on the same Index, and
+// returns whether a handover task was submitted.
+func (c *PChannelIndexManager) submitHandover(p flushPick) bool {
 	s := &p.idx.schedule
-	s.running.Store(true)
+	if !s.running.CompareAndSwap(scheduleIdle, scheduleHandover) {
+		return false
+	}
 	s.handle = c.m.cfg.Sched.Submit(&handoverTask{c: c, idx: p.idx, trigger: p.trigger})
+	return true
 }
 
-// reapHandover clears running when the scheduler finished the task without
-// running it, for example after the scheduler closed. Only the driver step
-// calls it.
+// reapHandover clears running when the scheduler finished a handover task
+// without running it, for example after the scheduler closed. Only the driver
+// step calls it, and it only touches scheduleHandover so a stale completed
+// handle can never clear an active periodic manifest refresh.
 func (c *PChannelIndexManager) reapHandover(s *handoverSchedule) {
-	if s.handle == nil || !s.running.Load() {
+	if s.handle == nil || s.running.Load() != scheduleHandover {
 		return
 	}
 	done, cancel := context.WithCancel(context.Background())
 	cancel()
-	// Wait returns nil only when the task is finished. A finished task that
-	// ran already cleared running, so this store changes nothing for it.
+	// Wait returns nil only when the task is finished. Use CAS so a handover
+	// that just finished and was immediately followed by a refresh cannot have
+	// the refresh's scheduleRefresh state clobbered.
 	if s.handle.Wait(done) == nil {
 		s.handle = nil
-		s.running.Store(false)
+		s.running.CompareAndSwap(scheduleHandover, scheduleIdle)
 	}
 }
 
@@ -203,7 +250,7 @@ func (c *PChannelIndexManager) runHandover(ctx context.Context, idx *Index, trig
 	s := &idx.schedule
 	retry := false
 	defer func() {
-		s.running.Store(false)
+		s.running.Store(scheduleIdle)
 		if !c.holdsCheckpointBack(*c.tail.Load()) {
 			c.stallSince.Store(0)
 		}
@@ -269,12 +316,16 @@ func (c *PChannelIndexManager) runHandover(ctx context.Context, idx *Index, trig
 //
 // The observe calls it from its goroutine and the driver step from its own,
 // so it only reads: the dirty set, the stats of the engines, and atomics.
-func (c *PChannelIndexManager) evaluate(now time.Time) ([]flushPick, time.Time) {
+func (c *PChannelIndexManager) evaluate(now time.Time) ([]flushPick, []*Index, time.Time) {
 	dirty := c.dirtyIndexes()
 	if len(dirty) == 0 {
-		return nil, time.Time{}
+		return nil, nil, time.Time{}
 	}
-	return pickFlushes(c.snapshotFlushState(dirty), c.m.cfg.Params(), now)
+	state := c.snapshotFlushState(dirty)
+	params := c.m.cfg.Params()
+	picks, next := pickFlushes(state, params, now)
+	preempt := pickPreemptedRefreshes(state, params, now)
+	return picks, preempt, next
 }
 
 // snapshotFlushState collects the read-only state evaluated by pickFlushes.
@@ -283,9 +334,12 @@ func (c *PChannelIndexManager) snapshotFlushState(dirty []*Index) flushPolicySta
 	candidates := make([]flushCandidate, len(dirty))
 	for i, idx := range dirty {
 		s := &idx.schedule
+		running := s.running.Load()
+		ready := !s.stopped.Load() && idx.Ready()
 		candidates[i] = flushCandidate{
 			idx:              idx,
-			runnable:         !s.running.Load() && !s.stopped.Load() && idx.Ready(),
+			runnable:         running == scheduleIdle && ready,
+			refreshing:       running == scheduleRefresh && ready,
 			retryAt:          s.nextAttempt(),
 			dirty:            idx.dirty(),
 			hasPending:       idx.hasPending(),

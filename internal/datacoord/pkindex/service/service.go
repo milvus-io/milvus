@@ -88,7 +88,12 @@ func (s *Service) GetRecoveryManifests(ctx context.Context, req *pkindexpb.GetRe
 	if err != nil {
 		return &pkindexpb.GetRecoveryManifestsResponse{Status: merr.Status(err)}, nil
 	}
-	results := m.LoadPointers(ctx, targets)
+	var results []manifest.PointerResult
+	if req.GetAllowCache() {
+		results = m.LoadPointersCached(ctx, targets)
+	} else {
+		results = m.LoadPointers(ctx, targets)
+	}
 	entries := make([]*pkindexpb.ManifestPointerEntry, 0, len(results))
 	for i, r := range results {
 		if r.Err != nil {

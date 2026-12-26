@@ -104,6 +104,11 @@ message ManifestTarget {
 message GetRecoveryManifestsRequest {
   // At most 10000 targets, without duplicates.
   repeated ManifestTarget targets = 1;
+  // When true, the coordinator may serve pointers from its in-memory cache
+  // (populated on commits and cache-miss loads) instead of reading etcd on
+  // every call. Recovery keeps this false for a strong read; periodic
+  // streaming node manifest refresh sets it true.
+  bool allow_cache = 2;
 }
 
 // ManifestPointerEntry is the result for one ManifestTarget.

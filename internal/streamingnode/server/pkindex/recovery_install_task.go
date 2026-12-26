@@ -85,7 +85,10 @@ func (idx *Index) install(ctx context.Context) error {
 	if err := idx.sstStore.reconcileDir(ctx, view); err != nil {
 		return idx.closedOr(err)
 	}
-	if err := idx.sstStore.installIfNewer(ctx, idx.eng, *view, nil, installGuard{resetTT: &idx.resetTT}); err != nil {
+	if err := idx.sstStore.installIfNewer(ctx, idx.eng, *view, nil, installGuard{
+		resetTT:              &idx.resetTT,
+		keepDownloadsOnError: true,
+	}); err != nil {
 		return idx.closedOr(err)
 	}
 	idx.recoveredMu.Lock()
