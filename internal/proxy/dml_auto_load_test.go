@@ -437,3 +437,27 @@ func waitDMLQueueIdle(t *testing.T, node *Proxy) {
 		return false
 	}, time.Second, time.Millisecond)
 }
+
+// QueryCoord marks CollectionNotLoaded as an input error when its own copy of
+// proxy.enableAutoLoad is off. The setting is refreshed per process, so the
+// Proxy may already have it on: its own value decides whether to load.
+func TestShouldRetryDMLLoadIgnoresRemoteInputMark(t *testing.T) {
+	node := &Proxy{}
+	notLoaded := merr.WrapErrCollectionNotLoaded(1)
+	marked := merr.WrapErrAsInputError(notLoaded)
+	t.Cleanup(func() { Params.Reset(Params.ProxyCfg.EnableAutoLoad.Key) })
+
+	require.NoError(t, Params.Save(Params.ProxyCfg.EnableAutoLoad.Key, "true"))
+	require.True(t, node.shouldRetryDMLLoad(notLoaded))
+	require.True(t, node.shouldRetryDMLLoad(marked))
+	require.True(t, node.shouldRetryDMLLoad(merr.Wrap(merr.ErrQueryViewNotReady, "retired")))
+	// an input error other than not-loaded still ends the request
+	require.False(t, node.shouldRetryDMLLoad(merr.WrapErrAsInputError(merr.Wrap(merr.ErrQueryViewNotReady, "retired"))))
+	require.False(t, node.shouldRetryDMLLoad(merr.WrapErrParameterInvalidMsg("bad expr")))
+	require.False(t, node.shouldRetryDMLLoad(merr.Combine(marked, context.Canceled)))
+	require.False(t, node.shouldRetryDMLLoad(nil))
+
+	require.NoError(t, Params.Save(Params.ProxyCfg.EnableAutoLoad.Key, "false"))
+	require.False(t, node.shouldRetryDMLLoad(notLoaded))
+	require.False(t, node.shouldRetryDMLLoad(marked))
+}

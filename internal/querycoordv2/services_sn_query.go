@@ -5,6 +5,7 @@ import (
 
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
 // GetQueryViewLoadInfo exposes the collection load configuration shared by SN and QN.
@@ -27,6 +28,16 @@ func (s *Server) GetQueryViewLoadInfo(ctx context.Context, req *querypb.GetQuery
 	}
 	info, err := s.qviewsRuntime.loadConfigStore.GetLoadInfo(ctx, req.GetCollectionID(), req.GetVersion())
 	if err != nil {
+		// CollectionNotLoaded means the collection has no active load
+		// configuration. Without automatic loading only the user loads and
+		// releases collections, so the request is at fault. With it the system
+		// must load the collection, and may have released it as well: the error
+		// stays a system error, and the Proxy loads the collection and retries.
+		// Only version zero can return this error. The worker nodes ask for an
+		// exact version and get ServiceNotReady instead.
+		if !paramtable.Get().ProxyCfg.EnableAutoLoad.GetAsBool() {
+			err = merr.WrapErrAsInputErrorWhen(err, merr.ErrCollectionNotLoaded)
+		}
 		resp.Status = merr.Status(err)
 		return resp, nil
 	}

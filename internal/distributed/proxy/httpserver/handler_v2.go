@@ -857,11 +857,12 @@ func (h *HandlersV2) wrapperProxyWithLimit(ctx context.Context, ginCtx *gin.Cont
 	}
 	mlog.Debug(ctx, "high level restful api, try to do a grpc call")
 	var limitErr error
+	var limitRejection any
 	limitedHandler := func(reqCtx context.Context, req any) (any, error) {
 		if checkLimit {
 			rejection, err := CheckLimiter(reqCtx, req, pxy)
 			if err != nil {
-				limitErr = err
+				limitErr, limitRejection = err, rejection
 				mlog.Warn(reqCtx, "high level restful api, fail to check limiter", mlog.Err(err), mlog.String("method", fullMethod))
 				// After needs a native failure status so it can clean up
 				// resources prepared by Before. Render the REST error outside
@@ -880,7 +881,12 @@ func (h *HandlersV2) wrapperProxyWithLimit(ctx context.Context, ginCtx *gin.Cont
 			HTTPReturnCode:    merr.Code(merr.ErrHTTPRateLimit),
 			HTTPReturnMessage: merr.ErrHTTPRateLimit.Error() + ", error: " + limitErr.Error(),
 		})
-		return nil, RestRequestInterceptorErr
+		// Hand the limiter's response to the metrics wrapper, which reads the
+		// outcome from its status: a rate limit (ErrServiceRateLimit) then
+		// counts as status="retry", like on the gRPC path. With a nil response
+		// it counted as a system rejection. The HTTP response is already
+		// written; the sentinel error tells the caller to skip its own.
+		return limitRejection, RestRequestInterceptorErr
 	}
 	if response != nil {
 		ginCtx.Set(ContextResponse, response)
