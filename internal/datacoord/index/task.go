@@ -952,6 +952,27 @@ func (it *indexBuildTask) prepareJobRequest(ctx context.Context, segment *meta.S
 	// external_source is passed raw (AWS-form or Milvus-form). C++ indexbuilder
 	// InjectExternalSpecProperties handles Tier-1/2 endpoint derivation + AWS-form swap.
 	fieldSize, readBasis := taskresource.IndexFieldSizes(segment, schema, field)
+	insertLogs := segment.GetBinlogs()
+	if len(insertLogs) == 0 && field.GetDataType() == schemapb.DataType_ArrayOfVector {
+		if committed, err := meta.HasCommittedManifest(segment); err != nil {
+			log.Warn(ctx, "failed to check committed manifest for array of vector insert logs", mlog.Err(err))
+		} else if committed {
+			// Rolling-upgrade compatibility: an older DataNode computes ArrayOfVector
+			// DISKANN budgets solely from InsertLogs. For a committed V3 segment whose
+			// in-memory Binlogs are empty, carry a size-only entry (without a fake
+			// LogPath); C++ reads exclusively from Manifest when Manifest is non-empty.
+			syntheticSize := readBasis
+			if syntheticSize <= 0 {
+				syntheticSize = fieldSize
+			}
+			if syntheticSize > 0 {
+				insertLogs = []*datapb.FieldBinlog{{
+					FieldID: fieldID,
+					Binlogs: []*datapb.Binlog{{MemorySize: syntheticSize}},
+				}}
+			}
+		}
+	}
 	req := &workerpb.CreateJobRequest{
 		ClusterID:                 Params.CommonCfg.ClusterPrefix.GetValue(),
 		IndexFilePrefix:           path.Join(it.chunkManager.RootPath(), common.SegmentIndexV0Path),
@@ -979,7 +1000,7 @@ func (it *indexBuildTask) prepareJobRequest(ctx context.Context, segment *meta.S
 		StorageVersion:            segment.GetStorageVersion(),
 		TaskSlot:                  it.taskSlot,
 		LackBinlogRows:            segIndex.NumRows - totalRows,
-		InsertLogs:                segment.GetBinlogs(),
+		InsertLogs:                insertLogs,
 		ReadBasisBytes:            readBasis,
 		Manifest:                  segment.GetManifestPath(),
 		ExternalSource:            schema.GetExternalSource(),
