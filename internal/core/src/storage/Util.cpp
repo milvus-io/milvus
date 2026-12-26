@@ -2088,14 +2088,21 @@ static arrow::Result<size_t>
 ReadVectorInput(milvus_storage::api::Reader& reader,
                 size_t expected_rows,
                 size_t row_bytes,
-                const std::function<uint8_t*()>& allocate) {
+                const std::function<uint8_t*()>& allocate,
+                const folly::CancellationToken& cancel_token) {
     ARROW_ASSIGN_OR_RAISE(auto scan, reader.get_record_batch_reader(""));
     if (row_bytes == 0 || expected_rows > SIZE_MAX / row_bytes) {
         return arrow::Status::Invalid("Invalid vector input size");
     }
+    if (cancel_token.isCancellationRequested()) {
+        ThrowInfo(FollyCancel, "manifest vector input read cancelled");
+    }
     auto* destination = allocate();
     size_t rows = 0;
     while (true) {
+        if (cancel_token.isCancellationRequested()) {
+            ThrowInfo(FollyCancel, "manifest vector input read cancelled");
+        }
         ARROW_ASSIGN_OR_RAISE(auto batch, scan->Next());
         if (!batch) {
             break;
@@ -2136,7 +2143,8 @@ std::optional<size_t>
 ReadFieldDataFromManifestInto(const std::string& manifest_path,
                               const FileManagerContext& context,
                               size_t expected_rows,
-                              const std::function<uint8_t*()>& allocate) {
+                              const std::function<uint8_t*()>& allocate,
+                              const folly::CancellationToken& cancel_token) {
     const auto& schema = context.fieldDataMeta.field_schema;
     const auto type = static_cast<DataType>(schema.data_type());
     const auto mapping =
@@ -2193,7 +2201,8 @@ ReadFieldDataFromManifestInto(const std::string& manifest_path,
             *reader,
             expected_rows,
             vector_bytes_per_element(type, context.indexMeta.dim),
-            allocate);
+            allocate,
+            cancel_token);
         if (!read.ok()) {
             ThrowInfo(ArrowStatusToErrorCode(read.status()),
                       "Failed to read manifest input: {}",

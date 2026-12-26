@@ -19,6 +19,7 @@ import "C"
 import (
 	"context"
 	"runtime"
+	"sync"
 	"unsafe"
 
 	"github.com/apache/arrow/go/v17/arrow"
@@ -43,9 +44,9 @@ type CodecIndex interface {
 // Delete also releases input when a task is canceled before building.
 type PreparedIndex interface {
 	CodecIndex
-	LoadData() error
+	LoadData(ctx context.Context) error
 	TryReserveBuild() (bool, error)
-	Build() error
+	Build(ctx context.Context) error
 }
 
 var (
@@ -53,9 +54,22 @@ var (
 	_ PreparedIndex = (*CgoIndex)(nil)
 )
 
+type cgoIndexState struct {
+	mu        sync.Mutex
+	cond      *sync.Cond
+	indexPtr  C.CIndex
+	inFlight  int
+	closing   bool
+	deleting  bool
+	closed    bool
+	deleteErr error
+}
+
+// Keep synchronization state in a separate heap allocation with no back-pointer
+// to CgoIndex so sync.NewCond(&state.mu) does not form a cycle on an object
+// carrying runtime.SetFinalizer.
 type CgoIndex struct {
-	indexPtr C.CIndex
-	close    bool
+	state *cgoIndexState
 }
 
 func CreateIndex(ctx context.Context, info *indexcgopb.BuildIndexInfo) (CodecIndex, error) {
@@ -81,7 +95,7 @@ func buildIndex(ctx context.Context, info *indexcgopb.BuildIndexInfo, reader arr
 		err = index.loadTextData(ctx, reader)
 		reader.Release()
 	} else {
-		err = index.LoadData()
+		err = index.LoadData(ctx)
 	}
 	if err == nil {
 		err = ctx.Err()
@@ -94,7 +108,7 @@ func buildIndex(ctx context.Context, info *indexcgopb.BuildIndexInfo, reader arr
 		}
 	}
 	if err == nil {
-		err = index.Build()
+		err = index.Build(ctx)
 	}
 	if err != nil {
 		_ = index.Delete()
@@ -138,6 +152,11 @@ func (index *CgoIndex) loadTextData(ctx context.Context, reader array.RecordRead
 	if schema := reader.Schema(); schema == nil || schema.NumFields() != 1 || schema.Field(0).Type.ID() != arrow.STRING {
 		return merr.WrapErrDataIntegrityMsg("sorted text index input requires one string column")
 	}
+	ptr, err := index.beginOp()
+	if err != nil {
+		return err
+	}
+	defer index.endOp()
 	source := &textIndexReader{RecordReader: reader, ctx: ctx}
 	defer source.buffers.Unpin()
 	var stream cdata.CArrowArrayStream
@@ -145,7 +164,7 @@ func (index *CgoIndex) loadTextData(ctx context.Context, reader array.RecordRead
 	input := (*C.struct_ArrowArrayStream)(unsafe.Pointer(&stream))
 	// ImportRecordBatchReader moves the stream on success.
 	defer C.releaseTextIndexStream(input)
-	status := C.LoadTextIndexData(index.indexPtr, input)
+	status := C.LoadTextIndexData(ptr, input)
 	// Preserve the Go error that stopped the stream. A later cancellation
 	// must not mask a native failure such as a genuine row count mismatch.
 	if err := source.Err(); err != nil {
@@ -185,39 +204,118 @@ func newIndexBuilder(ctx context.Context, buildIndexInfo *indexcgopb.BuildIndexI
 		return nil, err
 	}
 
-	index := &CgoIndex{
-		indexPtr: indexPtr,
-		close:    false,
-	}
-
-	runtime.SetFinalizer(index, func(index *CgoIndex) {
-		if index != nil && !index.close {
-			mlog.Error(ctx, "there is leakage in index object, please check.")
-		}
+	index := newCgoIndex(indexPtr, func() {
+		mlog.Error(context.Background(), "there is leakage in index object, please check.")
 	})
 
 	return index, nil
 }
 
-func (index *CgoIndex) LoadData() error {
-	if index.close || index.indexPtr == nil {
-		return merr.WrapErrServiceInternalMsg("index builder is closed")
+func newCgoIndex(indexPtr C.CIndex, onLeak func()) *CgoIndex {
+	state := &cgoIndexState{
+		indexPtr: indexPtr,
 	}
-	status := C.LoadIndexData(index.indexPtr)
+	state.cond = sync.NewCond(&state.mu)
+
+	index := &CgoIndex{
+		state: state,
+	}
+	runtime.SetFinalizer(index, func(idx *CgoIndex) {
+		if idx == nil || idx.state == nil {
+			return
+		}
+		idx.state.mu.Lock()
+		closed := idx.state.closed
+		idx.state.mu.Unlock()
+		if !closed && onLeak != nil {
+			onLeak()
+		}
+	})
+	return index
+}
+
+func (index *CgoIndex) cancel() {
+	s := index.state
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	if s.closed || s.closing || s.deleting || s.indexPtr == nil {
+		s.mu.Unlock()
+		return
+	}
+	ptr := s.indexPtr
+	s.inFlight++
+	s.mu.Unlock()
+
+	defer index.endOp()
+	status := C.CancelIndexBuild(ptr)
+	_ = HandleCStatus(&status, "failed to cancel index build")
+}
+
+func (index *CgoIndex) beginOp() (C.CIndex, error) {
+	s := index.state
+	if s == nil {
+		return nil, merr.WrapErrServiceInternalMsg("index builder is closed")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed || s.closing || s.deleting || s.indexPtr == nil {
+		return nil, merr.WrapErrServiceInternalMsg("index builder is closed")
+	}
+	s.inFlight++
+	return s.indexPtr, nil
+}
+
+func (index *CgoIndex) endOp() {
+	s := index.state
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.inFlight--
+	if s.inFlight == 0 {
+		s.cond.Broadcast()
+	}
+	s.mu.Unlock()
+}
+
+func (index *CgoIndex) LoadData(ctx context.Context) error {
+	ptr, err := index.beginOp()
+	if err != nil {
+		return err
+	}
+	defer index.endOp()
+	if ctx != nil {
+		stop := context.AfterFunc(ctx, index.cancel)
+		defer stop()
+	}
+	status := C.LoadIndexData(ptr)
 	return HandleCStatus(&status, "failed to load index data")
 }
 
 func (index *CgoIndex) TryReserveBuild() (bool, error) {
+	ptr, err := index.beginOp()
+	if err != nil {
+		return false, err
+	}
+	defer index.endOp()
 	var admitted C.bool
-	status := C.TryReserveIndexBuild(index.indexPtr, &admitted)
+	status := C.TryReserveIndexBuild(ptr, &admitted)
 	return bool(admitted), HandleCStatus(&status, "failed to reserve index build")
 }
 
-func (index *CgoIndex) Build() error {
-	if index.close || index.indexPtr == nil {
-		return merr.WrapErrServiceInternalMsg("index builder is closed")
+func (index *CgoIndex) Build(ctx context.Context) error {
+	ptr, err := index.beginOp()
+	if err != nil {
+		return err
 	}
-	status := C.BuildIndex(index.indexPtr)
+	defer index.endOp()
+	if ctx != nil {
+		stop := context.AfterFunc(ctx, index.cancel)
+		defer stop()
+	}
+	status := C.BuildIndex(ptr)
 	return HandleCStatus(&status, "failed to build index")
 }
 
@@ -263,18 +361,77 @@ func CreateJSONKeyStats(ctx context.Context, buildIndexInfo *indexcgopb.BuildInd
 }
 
 func (index *CgoIndex) Delete() error {
-	if index.close {
+	s := index.state
+	if s == nil {
 		return nil
 	}
-	status := C.DeleteIndex(index.indexPtr)
-	index.close = true
-	return HandleCStatus(&status, "failed to delete index")
+	s.mu.Lock()
+	if s.closed {
+		err := s.deleteErr
+		s.mu.Unlock()
+		runtime.SetFinalizer(index, nil)
+		return err
+	}
+	needCancel := false
+	var cancelPtr C.CIndex
+	if !s.closing {
+		s.closing = true
+		if s.indexPtr != nil && s.inFlight > 0 {
+			needCancel = true
+			cancelPtr = s.indexPtr
+			s.inFlight++
+		}
+	}
+	if needCancel {
+		s.mu.Unlock()
+		status := C.CancelIndexBuild(cancelPtr)
+		_ = HandleCStatus(&status, "failed to cancel index build")
+		s.mu.Lock()
+		s.inFlight--
+		if s.inFlight == 0 {
+			s.cond.Broadcast()
+		}
+	}
+	for (s.inFlight > 0 || s.deleting) && !s.closed {
+		s.cond.Wait()
+	}
+	if s.closed {
+		err := s.deleteErr
+		s.mu.Unlock()
+		runtime.SetFinalizer(index, nil)
+		return err
+	}
+	ptr := s.indexPtr
+	s.indexPtr = nil
+	s.deleting = true
+	s.mu.Unlock()
+
+	var err error
+	if ptr != nil {
+		status := C.DeleteIndex(ptr)
+		err = HandleCStatus(&status, "failed to delete index")
+	}
+
+	s.mu.Lock()
+	s.deleting = false
+	s.closed = true
+	s.deleteErr = err
+	s.cond.Broadcast()
+	s.mu.Unlock()
+
+	runtime.SetFinalizer(index, nil)
+	return err
 }
 
 func (index *CgoIndex) UpLoad() (*cgopb.IndexStats, error) {
+	ptr, err := index.beginOp()
+	if err != nil {
+		return nil, err
+	}
+	defer index.endOp()
 	result := C.CreateProtoLayout()
 	defer C.ReleaseProtoLayout(result)
-	status := C.SerializeIndexAndUpLoad(index.indexPtr, result)
+	status := C.SerializeIndexAndUpLoad(ptr, result)
 	if err := HandleCStatus(&status, "failed to serialize index and upload index"); err != nil {
 		return nil, err
 	}

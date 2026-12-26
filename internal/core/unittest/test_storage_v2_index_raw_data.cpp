@@ -574,6 +574,27 @@ TEST_F(CacheRawDataToDiskTest, ManifestRoundTripHeaderAndPayload) {
     ASSERT_TRUE(read_rows.has_value());
     EXPECT_EQ(*read_rows, total_rows);
 
+    {
+        folly::CancellationSource cancel_source;
+        std::vector<uint8_t> canceled_buf;
+        try {
+            (void)ReadFieldDataFromManifestInto(
+                data.ManifestPathJson(),
+                ctx,
+                total_rows,
+                [&] {
+                    canceled_buf.resize(total_rows * kDim * sizeof(float));
+                    cancel_source.requestCancellation();
+                    return canceled_buf.data();
+                },
+                cancel_source.getToken());
+            FAIL() << "Expected ReadFieldDataFromManifestInto to throw on "
+                      "cancellation";
+        } catch (const SegcoreError& err) {
+            EXPECT_EQ(err.get_error_code(), FollyCancel);
+        }
+    }
+
     std::vector<uint8_t> visited;
     auto outcome = VisitFieldDataFromManifest(
         data.ManifestPathJson(),

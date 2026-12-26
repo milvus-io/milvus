@@ -19,7 +19,9 @@ package indexcgowrapper
 import (
 	"context"
 	"runtime"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/apache/arrow/go/v17/arrow"
 	"github.com/apache/arrow/go/v17/arrow/array"
@@ -83,4 +85,58 @@ func TestTextIndexReaderArrowStream(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestCgoIndexFinalizerAllowsGC(t *testing.T) {
+	t.Run("unclosed_index_triggers_leak_finalizer", func(t *testing.T) {
+		leaked := make(chan struct{}, 1)
+		func() {
+			idx := newCgoIndex(nil, func() {
+				select {
+				case leaked <- struct{}{}:
+				default:
+				}
+			})
+			runtime.KeepAlive(idx)
+		}()
+
+		require.Eventually(t, func() bool {
+			runtime.GC()
+			select {
+			case <-leaked:
+				return true
+			default:
+				return false
+			}
+		}, 2*time.Second, 10*time.Millisecond)
+	})
+
+	t.Run("deleted_index_clears_finalizer_and_is_collected", func(t *testing.T) {
+		var leaked atomic.Bool
+		collected := make(chan struct{}, 1)
+		func() {
+			idx := newCgoIndex(nil, func() {
+				leaked.Store(true)
+			})
+			require.NoError(t, idx.Delete())
+			runtime.SetFinalizer(idx, func(*CgoIndex) {
+				select {
+				case collected <- struct{}{}:
+				default:
+				}
+			})
+			runtime.KeepAlive(idx)
+		}()
+
+		require.Eventually(t, func() bool {
+			runtime.GC()
+			select {
+			case <-collected:
+				return true
+			default:
+				return false
+			}
+		}, 2*time.Second, 10*time.Millisecond)
+		require.False(t, leaked.Load())
+	})
 }
