@@ -993,20 +993,22 @@ func (s *Server) CheckAllReplicasServiceable(ctx context.Context, collectionID i
 	if len(replicas) == 0 {
 		return merr.WrapErrServiceInternalMsg("no replica found")
 	}
+	checker := utils.NewSegmentDataChecker(s.dist)
 	for _, replica := range replicas {
-		if err := s.checkReplicaServiceable(ctx, replica); err != nil {
+		if err := s.checkReplicaServiceable(ctx, replica, checker); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (s *Server) checkReplicaServiceable(ctx context.Context, replica *meta.Replica) error {
+func (s *Server) checkReplicaServiceable(ctx context.Context, replica *meta.Replica, checker *utils.SegmentDataChecker) error {
 	channels := s.targetMgr.GetDmChannelsByCollection(ctx, replica.GetCollectionID(), meta.CurrentTarget)
 	if len(channels) == 0 {
 		return merr.WrapErrServiceInternalMsg("no channels in current target")
 	}
-	for channelName := range channels {
+	needSegmentDataReady := paramtable.Get().QueryCoordCfg.UpdateTargetNeedSegmentDataReady.GetAsBool()
+	for channelName, target := range channels {
 		leader := s.dist.ChannelDistManager.GetShardLeader(channelName, replica)
 		if leader == nil || leader.View == nil {
 			return merr.WrapErrServiceInternalMsg("replica %d (rg=%s): no leader for channel %s",
@@ -1019,6 +1021,17 @@ func (s *Server) checkReplicaServiceable(ctx context.Context, replica *meta.Repl
 			err := merr.WrapErrChannelNotAvailable(channelName, "delegator reported not serviceable")
 			return merr.Wrapf(err, "replica %d (rg=%s) not serviceable", replica.GetID(), replica.GetResourceGroup())
 		}
+		if needSegmentDataReady {
+			if target.LacksSegmentVersions {
+				return merr.WrapErrCollectionOnRecovering(replica.GetCollectionID(), "waiting for segment versions")
+			}
+			if err := checker.CheckDelegatorSegmentDataReady(ctx, s.targetMgr, leader.View, meta.CurrentTarget, false); err != nil {
+				return merr.Wrapf(err, "replica %d (rg=%s) not serviceable", replica.GetID(), replica.GetResourceGroup())
+			}
+			if leader.View.TargetVersion < target.RequiredTargetVersion {
+				return merr.WrapErrChannelNotAvailable(channelName, "delegator has not acknowledged current target")
+			}
+		}
 	}
 	return nil
 }
@@ -1030,8 +1043,9 @@ func (s *Server) checkReplicaServiceable(ctx context.Context, replica *meta.Repl
 func (s *Server) CheckReplicasServiceable(ctx context.Context, collectionID int64) map[int64]error {
 	replicas := s.meta.GetByCollection(ctx, collectionID)
 	errs := make(map[int64]error)
+	checker := utils.NewSegmentDataChecker(s.dist)
 	for _, replica := range replicas {
-		if err := s.checkReplicaServiceable(ctx, replica); err != nil {
+		if err := s.checkReplicaServiceable(ctx, replica, checker); err != nil {
 			errs[replica.GetID()] = err
 		}
 	}

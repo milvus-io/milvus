@@ -28,6 +28,7 @@ import (
 	"github.com/milvus-io/milvus/internal/querycoordv2/session"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
+	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -104,33 +105,97 @@ func CheckSegmentDataReady(ctx context.Context, collectionID int64, distManager 
 		}
 
 		for _, segment := range segments {
-			cmp, err := packed.CompareManifestPath(segment.ManifestPath, segmentInfo.GetManifestPath())
-			if err != nil {
-				mlog.RatedWarn(context.TODO(), rate.Limit(10), "segment manifest path not comparable",
-					mlog.Int64("segmentID", segmentID),
-					mlog.String("distManifest", segment.ManifestPath),
-					mlog.String("targetManifest", segmentInfo.GetManifestPath()),
-					mlog.Err(err))
+			if err := checkSegmentVersionReady(segment, segmentInfo); err != nil {
 				return err
 			}
-			if cmp < 0 {
-				// dist manifest is older than target, segment data is not ready yet
-				mlog.RatedInfo(context.TODO(), rate.Limit(10), "segment manifest is outdated",
-					mlog.Int64("segmentID", segmentID),
-					mlog.String("distManifest", segment.ManifestPath),
-					mlog.String("targetManifest", segmentInfo.GetManifestPath()))
-				return merr.WrapErrSegmentNotLoaded(segmentID)
+		}
+	}
+	return nil
+}
+
+func checkSegmentVersionReady(segment *meta.Segment, targetInfo *datapb.SegmentInfo) error {
+	segmentID := segment.GetID()
+	cmp, err := packed.CompareManifestPath(segment.ManifestPath, targetInfo.GetManifestPath())
+	if err != nil {
+		mlog.RatedWarn(context.TODO(), rate.Limit(10), "segment manifest path not comparable",
+			mlog.FieldSegmentID(segmentID),
+			mlog.String("distManifest", segment.ManifestPath),
+			mlog.String("targetManifest", targetInfo.GetManifestPath()),
+			mlog.Err(err))
+		return err
+	}
+	if cmp < 0 {
+		// dist manifest is older than target, segment data is not ready yet
+		mlog.RatedInfo(context.TODO(), rate.Limit(10), "segment manifest is outdated",
+			mlog.FieldSegmentID(segmentID),
+			mlog.String("distManifest", segment.ManifestPath),
+			mlog.String("targetManifest", targetInfo.GetManifestPath()))
+		return merr.WrapErrSegmentNotLoaded(segmentID)
+	}
+	// cmp >= 0: dist manifest is same or newer than target.
+	// Still check DataVersion for storage v2 binlog changes that don't move the manifest.
+	// Skip when the QueryNode did not report DataVersion (old node in mixed-version rollout).
+	if segment.DataVersion != nil && *segment.DataVersion < targetInfo.GetDataVersion() {
+		mlog.RatedInfo(context.TODO(), rate.Limit(10), "segment data version is outdated",
+			mlog.FieldSegmentID(segmentID),
+			mlog.Int32("distDataVersion", *segment.DataVersion),
+			mlog.Int32("targetDataVersion", targetInfo.GetDataVersion()))
+		return merr.WrapErrSegmentNotLoaded(segmentID)
+	}
+	return nil
+}
+
+type nodeSegmentKey struct {
+	nodeID, segmentID int64
+}
+
+// SegmentDataChecker lazily snapshots a collection's distribution once per
+// observer pass. A checker is local to the caller and is never shared across rounds.
+type SegmentDataChecker struct {
+	dist             *meta.DistributionManager
+	byNodeAndSegment map[nodeSegmentKey]*meta.Segment
+}
+
+func NewSegmentDataChecker(dist *meta.DistributionManager) *SegmentDataChecker {
+	return &SegmentDataChecker{dist: dist}
+}
+
+// CheckDelegatorSegmentDataReady checks only copies used by this leader.
+// Partial search may omit routes, but every existing route must be verifiable.
+func (c *SegmentDataChecker) CheckDelegatorSegmentDataReady(ctx context.Context, targetMgr meta.TargetManagerInterface, leader *meta.LeaderView, scope meta.TargetScope, partial bool) error {
+	targets := targetMgr.GetSealedSegmentsByChannel(ctx, leader.CollectionID, leader.Channel, scope)
+	return c.CheckRoutedSegments(leader, targets, func(int64) bool { return partial })
+}
+
+// CheckRoutedSegments also accepts the fixed segment snapshot of a pending refresh.
+func (c *SegmentDataChecker) CheckRoutedSegments(leader *meta.LeaderView, targets map[int64]*datapb.SegmentInfo, allowMissing func(int64) bool) error {
+	if len(targets) == 0 {
+		return nil
+	}
+	if c.byNodeAndSegment == nil {
+		segments := c.dist.SegmentDistManager.GetByFilter(meta.WithCollectionID(leader.CollectionID))
+		c.byNodeAndSegment = make(map[nodeSegmentKey]*meta.Segment, len(segments))
+		for _, segment := range segments {
+			key := nodeSegmentKey{segment.Node, segment.GetID()}
+			if prev := c.byNodeAndSegment[key]; prev == nil || segment.Version > prev.Version {
+				c.byNodeAndSegment[key] = segment
 			}
-			// cmp >= 0: dist manifest is same or newer than target.
-			// Still check DataVersion for storage v2 binlog changes that don't move the manifest.
-			// Skip when the QueryNode did not report DataVersion (old node in mixed-version rollout).
-			if segment.DataVersion != nil && *segment.DataVersion < segmentInfo.GetDataVersion() {
-				mlog.RatedInfo(context.TODO(), rate.Limit(10), "segment data version is outdated",
-					mlog.Int64("segmentID", segmentID),
-					mlog.Int32("distDataVersion", *segment.DataVersion),
-					mlog.Int32("targetDataVersion", segmentInfo.GetDataVersion()))
-				return merr.WrapErrSegmentNotLoaded(segmentID)
-			}
+		}
+	}
+	for id, target := range targets {
+		route, ok := leader.Segments[id]
+		if !ok && allowMissing(id) {
+			continue
+		}
+		if !ok {
+			return merr.WrapErrSegmentLack(id)
+		}
+		segment := c.byNodeAndSegment[nodeSegmentKey{route.GetNodeID(), id}]
+		if segment == nil {
+			return merr.WrapErrSegmentLack(id)
+		}
+		if err := checkSegmentVersionReady(segment, target); err != nil {
+			return err
 		}
 	}
 	return nil

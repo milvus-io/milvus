@@ -18,6 +18,7 @@ package meta
 
 import (
 	"context"
+	"maps"
 	"time"
 
 	"github.com/samber/lo"
@@ -75,6 +76,36 @@ func NewCollectionTarget(segments map[int64]*datapb.SegmentInfo, dmChannels map[
 	}
 }
 
+// Repeated pulls and expiry of old dropped IDs need no new acknowledgement.
+func (p *CollectionTarget) setRequiredTargetVersions(current *CollectionTarget) {
+	samePartitions := current != nil && maps.Equal(p.partitions, current.partitions)
+	for name, channel := range p.dmChannels {
+		channel.RequiredTargetVersion = p.version
+		if !samePartitions {
+			continue
+		}
+		prev := current.dmChannels[name]
+		if prev == nil || prev.LacksSegmentVersions {
+			continue
+		}
+		if dropped := channel.GetDroppedSegmentIds(); len(dropped) > 0 && !typeutil.NewSet(prev.GetDroppedSegmentIds()...).Contain(dropped...) {
+			continue
+		}
+		segments := p.channel2Segments[name]
+		if len(segments) != len(current.channel2Segments[name]) {
+			continue
+		}
+		unchanged := lo.EveryBy(segments, func(segment *datapb.SegmentInfo) bool {
+			old := current.segments[segment.GetID()]
+			return old != nil && old.GetInsertChannel() == name && old.GetNumOfRows() == segment.GetNumOfRows() &&
+				old.GetManifestPath() == segment.GetManifestPath() && old.GetDataVersion() == segment.GetDataVersion()
+		})
+		if unchanged {
+			channel.RequiredTargetVersion = prev.RequiredTargetVersion
+		}
+	}
+}
+
 func FromPbCollectionTarget(target *querypb.CollectionTarget) *CollectionTarget {
 	segments := make(map[int64]*datapb.SegmentInfo)
 	dmChannels := make(map[string]*DmChannel)
@@ -112,6 +143,8 @@ func FromPbCollectionTarget(target *querypb.CollectionTarget) *CollectionTarget 
 			partitions = append(partitions, partition.GetPartitionID())
 		}
 		dmChannels[t.GetChannelName()] = &DmChannel{
+			RequiredTargetVersion: target.GetVersion(),
+			LacksSegmentVersions:  len(channel2Segments[t.GetChannelName()]) > 0,
 			VchannelInfo: &datapb.VchannelInfo{
 				CollectionID:        target.GetCollectionID(),
 				ChannelName:         t.GetChannelName(),
