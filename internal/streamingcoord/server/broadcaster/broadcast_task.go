@@ -237,8 +237,26 @@ func (b *broadcastTask) ControlChannelTimeTick() uint64 {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	for idx, vc := range b.header().VChannels {
-		if funcutil.IsControlChannel(vc) && idx < len(b.task.AckedCheckpoints) {
-			return b.task.AckedCheckpoints[idx].GetTimeTick()
+		if funcutil.IsControlChannel(vc) {
+			if idx < len(b.task.AckedCheckpoints) {
+				return b.task.AckedCheckpoints[idx].GetTimeTick()
+			}
+			return 0
+		}
+	}
+	return 0
+}
+
+// AckedTimeTick returns the persisted ack timetick for vchannel, or 0 if not yet acked.
+func (b *broadcastTask) AckedTimeTick(vchannel string) uint64 {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for idx, vc := range b.header().VChannels {
+		if vc == vchannel {
+			if idx < len(b.task.AckedCheckpoints) {
+				return b.task.AckedCheckpoints[idx].GetTimeTick()
+			}
+			return 0
 		}
 	}
 	return 0

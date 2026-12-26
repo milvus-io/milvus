@@ -19,9 +19,10 @@ import (
 type partialUpdateState struct {
 	channel types.PChannelInfo
 	// Immutable lower bound for proofs backed by this WAL lifecycle's state.
-	historyStartTs uint64
-	pkVersions     *pkVersionIndex
-	fences         *collectionFenceIndex
+	historyStartTs     uint64
+	targetHistoryStart *vchannelFenceIndex
+	pkVersions         *pkVersionIndex
+	fences             *collectionFenceIndex
 	// incompleteTxnFences records replicated commits whose write set is not
 	// fully known in this WAL lifecycle.
 	incompleteTxnFences *vchannelFenceIndex
@@ -42,6 +43,7 @@ func newPartialUpdateStateWithBudget(
 	versionIndexBudget *versionByteBudget,
 ) *partialUpdateState {
 	return &partialUpdateState{
+		targetHistoryStart:  newVChannelFenceIndex(),
 		pkVersions:          newPKVersionIndexWithBudget(versionIndexTTL, versionIndexBudget),
 		fences:              newCollectionFenceIndex(),
 		incompleteTxnFences: newVChannelFenceIndex(),
@@ -53,6 +55,7 @@ func newPartialUpdateStateWithBudget(
 // removeDroppedVChannel releases all proof state after DropCollection is
 // durably appended under the vchannel exclusive lock.
 func (s *partialUpdateState) removeDroppedVChannel(vchannel string, collectionID int64) {
+	s.targetHistoryStart.Remove(vchannel)
 	s.pkVersions.Remove(vchannel)
 	s.incompleteTxnFences.Remove(vchannel)
 	s.fences.Remove(vchannel, collectionID)
@@ -247,6 +250,9 @@ func (s *partialUpdateState) validateLocalCAS(msg message.MutableMessage, collec
 			"partial update read ts %d is older than WAL history start ts %d, vchannel: %s",
 			meta.GetReadTs(), s.historyStartTs, msg.VChannel(),
 		)
+	}
+	if err := s.targetHistoryStart.Verify(msg.VChannel(), meta.GetReadTs()); err != nil {
+		return err
 	}
 	if err := s.incompleteTxnFences.Verify(msg.VChannel(), meta.GetReadTs()); err != nil {
 		return err

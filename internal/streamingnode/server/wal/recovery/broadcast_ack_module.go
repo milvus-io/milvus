@@ -27,21 +27,22 @@ const (
 )
 
 type broadcastAckModule struct {
-	runtime    moduleapi.Runtime
-	staging    atomic.Bool
-	admission  atomic.Pointer[replica.PersistenceAdmission]
-	ctx        context.Context
-	cancel     context.CancelFunc
-	retryDelay time.Duration
-	closeOnce  sync.Once
-	workerMu   sync.Mutex
-	closed     bool
-	workerWG   sync.WaitGroup
-	ackTaskMu  sync.Mutex
-	ackTasks   []*broadcastAckTask
-	wakeup     chan struct{}
-	ack        func(context.Context, message.ImmutableMessage, *anypb.Any) error
-	observe    func(context.Context, ...message.ImmutableMessage) error
+	runtime       moduleapi.Runtime
+	staging       atomic.Bool
+	admission     atomic.Pointer[replica.PersistenceAdmission]
+	ctx           context.Context
+	cancel        context.CancelFunc
+	retryDelay    time.Duration
+	closeOnce     sync.Once
+	workerMu      sync.Mutex
+	closed        bool
+	workerWG      sync.WaitGroup
+	ackTaskMu     sync.Mutex
+	ackTasks      []*broadcastAckTask
+	wakeup        chan struct{}
+	prepareSwitch func(context.Context, message.ImmutableMessage) error
+	ack           func(context.Context, message.ImmutableMessage, *anypb.Any) error
+	observe       func(context.Context, ...message.ImmutableMessage) error
 }
 
 func newBroadcastAckModule(runtime moduleapi.Runtime) *broadcastAckModule {
@@ -64,12 +65,17 @@ func newBroadcastAckModule(runtime moduleapi.Runtime) *broadcastAckModule {
 	return m
 }
 
+func isSourceSwitchShardSplit(msg message.ImmutableMessage) bool {
+	return msg.MessageType() == message.MessageTypeSwitchShardSplit &&
+		msg.VChannel() == message.MustAsImmutableSwitchShardSplitMessageV2(msg).Header().SourceVchannel
+}
+
 func (m *broadcastAckModule) Accept(
 	owner message.OwnedImmutableMessage,
 	extra *anypb.Any,
 ) {
 	msg := owner.Message()
-	if msg.BroadcastHeader() == nil {
+	if msg.BroadcastHeader() == nil && !isSourceSwitchShardSplit(msg) {
 		owner.Release()
 		return
 	}
@@ -243,6 +249,7 @@ type broadcastAckTask struct {
 	poisoned       bool // Protected by ackTaskMu, even before exclusive ownership.
 	inFlight       bool
 	completed      bool
+	prepared       bool
 }
 
 // execute owns no NodeScheduler slot. The same shard stays queued through retry,
@@ -314,9 +321,21 @@ func (t *broadcastAckTask) execute(ctx context.Context, pendingReplicated []pend
 
 		// Historical business-channel CommitImport must finish its RPC before ACK.
 		msg := t.msg
-		err := ackLegacyCommitImport(runCtx, msg)
-		if err == nil {
-			err = t.module.ack(runCtx, msg, t.extra)
+		if isSourceSwitchShardSplit(msg) && !t.prepared {
+			if err := t.module.prepareSwitch(runCtx, msg); err != nil {
+				if canceled := runCtx.Err(); canceled != nil {
+					return false, canceled
+				}
+				return true, err
+			}
+			t.prepared = true
+		}
+		var err error
+		if msg.BroadcastHeader() != nil {
+			err = ackLegacyCommitImport(runCtx, msg)
+			if err == nil {
+				err = t.module.ack(runCtx, msg, t.extra)
+			}
 		}
 		if canceled := runCtx.Err(); canceled != nil {
 			return false, canceled

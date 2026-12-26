@@ -134,6 +134,7 @@ func prepareRunner(ctx context.Context, preparation *function.PreparationRequire
 // waitUntilGrowingSegmentReady waits for the target of a row-bearing write.
 func (r *redoAppendInterceptor) waitUntilGrowingSegmentReady(ctx context.Context, msg message.MutableMessage) error {
 	var collectionID int64
+	splitTarget := message.SplitTargetOf(msg).GetVchannel()
 	var partitions []*message.PartitionSegmentAssignment
 	switch msg.MessageType() {
 	case message.MessageTypeInsert:
@@ -158,7 +159,7 @@ func (r *redoAppendInterceptor) waitUntilGrowingSegmentReady(ctx context.Context
 		return nil
 	}
 	for _, partition := range partitions {
-		uniqueKey := shards.PartitionUniqueKey{CollectionID: collectionID, PartitionID: partition.PartitionId}
+		uniqueKey := shards.PartitionUniqueKey{CollectionID: collectionID, PartitionID: partition.PartitionId, SplitTargetVchannel: splitTarget}
 		ready, err := r.shardManager.WaitUntilGrowingSegmentReady(uniqueKey)
 		if err != nil {
 			if errors.IsAny(err, shards.ErrCollectionNotFound, shards.ErrPartitionNotFound) {

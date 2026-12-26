@@ -7,18 +7,23 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/resource"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/shard/stats"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/shard/utils"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/splitstate"
+	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
+	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 )
 
 // AssignSegmentRequest is a request to allocate segment.
 type AssignSegmentRequest struct {
-	CollectionID     int64
-	PartitionID      int64
-	ModifiedMetrics  stats.ModifiedMetrics
-	RuntimeFlushSize uint64
-	TimeTick         uint64
-	TxnSession       TxnSession
+	CollectionID        int64
+	PartitionID         int64
+	ModifiedMetrics     stats.ModifiedMetrics
+	RuntimeFlushSize    uint64
+	SplitTargetVchannel string
+	SplitTarget         *message.SplitTarget
+	TimeTick            uint64
+	TxnSession          TxnSession
 }
 
 // AssignSegmentResult is a result of segment allocation.
@@ -39,6 +44,22 @@ func (m *shardManagerImpl) CheckIfSegmentCanBeCreated(uniquePartitionKey Partiti
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
+	target := uniquePartitionKey.SplitTargetVchannel
+	uniquePartitionKey.SplitTargetVchannel = ""
+	if info := m.collections[uniquePartitionKey.CollectionID]; info != nil && (info.Split.Split != nil || info.Split.VChannelState != streamingpb.VChannelState_VCHANNEL_STATE_UNKNOWN || target != "") {
+		switch info.Split.EffectiveState() {
+		case streamingpb.VChannelState_VCHANNEL_STATE_NORMAL, streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_SOURCE_PREPARING:
+			pm := m.partitionManagers[uniquePartitionKey]
+			if pm == nil {
+				return ErrPartitionNotFound
+			}
+			if pm.onAllocating[target] == nil {
+				return status.NewRoutingStale("segment allocation predates split transition")
+			}
+		default:
+			return status.NewShardFenced("cannot allocate on %s", info.VChannel)
+		}
+	}
 	return m.checkIfSegmentCanBeCreated(uniquePartitionKey, segmentID)
 }
 
@@ -147,10 +168,12 @@ func (m *shardManagerImpl) WaitUntilGrowingSegmentReady(uniquePartitionKey Parti
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
+	target := uniquePartitionKey.SplitTargetVchannel
+	uniquePartitionKey.SplitTargetVchannel = ""
 	if err := m.checkIfPartitionExists(uniquePartitionKey); err != nil {
 		return nil, err
 	}
-	return m.partitionManagers[uniquePartitionKey].WaitPendingGrowingSegmentReady(), nil
+	return m.partitionManagers[uniquePartitionKey].WaitPendingGrowingSegmentReady(target), nil
 }
 
 // FlushAndFenceSegmentAllocUntil flush all segment that contains the message which timetick is less than the incoming timetick.
@@ -237,6 +260,11 @@ func (m *shardManagerImpl) AssignSegments(requests []*AssignSegmentRequest) ([]*
 	allocations := make([]stats.Allocation, len(requests))
 	waiting := false
 	for index, req := range requests {
+		if info := m.collections[req.CollectionID]; info != nil {
+			if _, err := splitstate.Target(info.Split, info.VChannel, req.SplitTarget, false); err != nil {
+				return nil, err
+			}
+		}
 		pm := m.partitionManagers[PartitionUniqueKey{CollectionID: req.CollectionID, PartitionID: req.PartitionID}]
 		if pm == nil {
 			return nil, ErrPartitionNotFound
