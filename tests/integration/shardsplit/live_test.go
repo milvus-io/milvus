@@ -109,15 +109,19 @@ func ensureSharedMiniCluster(t *testing.T, maxRows int) *minicluster.MiniCluster
 	paramtable.Init()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute) //nolint:gosec // canceled in TestMain after m.Run()
 	sharedMiniCancel = cancel
+	extraEnv := map[string]string{
+		"DATACOORD_SHARDSPLIT_ENABLE":        "true",
+		"DATACOORD_SHARDSPLIT_MAXSHARDROWS":  strconv.Itoa(maxRows),
+		"DATACOORD_SHARDSPLIT_CHECKINTERVAL": "1",
+		"ROOTCOORD_DMLCHANNELNUM":            "16",
+	}
+	if mq := os.Getenv("MQ_TYPE"); mq != "" {
+		extraEnv["MQ_TYPE"] = mq
+	}
 	sharedMiniCluster = minicluster.NewMiniClusterV3(
 		ctx,
 		minicluster.WithWorkDir(workDir),
-		minicluster.WithExtraEnv(map[string]string{
-			"DATACOORD_SHARDSPLIT_ENABLE":        "true",
-			"DATACOORD_SHARDSPLIT_MAXSHARDROWS":  strconv.Itoa(maxRows),
-			"DATACOORD_SHARDSPLIT_CHECKINTERVAL": "1",
-			"ROOTCOORD_DMLCHANNELNUM":            "16",
-		}),
+		minicluster.WithExtraEnv(extraEnv),
 	)
 	return sharedMiniCluster
 }
@@ -161,7 +165,7 @@ func connectWithShards(t *testing.T, auto, loaded bool, shards int) *cluster {
 	if uri == "" {
 		mc := ensureSharedMiniCluster(t, rows)
 		uri = "http://127.0.0.1:19530"
-		root = path.Join(mc.RootPath(), paramtable.Get().EtcdCfg.MetaRootPath.GetValue())
+		root = path.Join(mc.RootPath(), paramtable.Get().EtcdCfg.MetaSubPath.GetValue())
 		etcdCli = mc.EtcdCli
 	} else {
 		endpoint := os.Getenv("MILVUS_SPLIT_ETCD")
