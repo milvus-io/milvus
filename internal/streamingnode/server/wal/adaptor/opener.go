@@ -414,8 +414,15 @@ func (o *openerAdaptorImpl) openWriter(ctx context.Context, l walimpls.WALImpls,
 		return nil, err
 	}
 
-	for vchannel := range snapshot.WritePathRecovery.VChannels {
-		param.MVCCManager.ApplyRecoveryBarrier(vchannel, param.LastTimeTickMessage.TimeTick())
+	for vchannel, state := range snapshot.WritePathRecovery.VChannels {
+		split := state.Split
+		if state.State == streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_TARGET_PREPARING || state.State == streamingpb.VChannelState_VCHANNEL_STATE_SPLITTED {
+			continue
+		}
+		if split.GetSourceVchannel() == vchannel && split.GetSwitchTimeTick() > 0 {
+			param.MVCCManager.QueryMVCC().FenceReads(vchannel)
+		}
+		param.MVCCManager.ApplyRecoveryBarrier(vchannel, max(param.LastTimeTickMessage.TimeTick(), state.CheckpointTimeTick, split.GetSwitchTimeTick()))
 	}
 	wal := adaptImplsToRWWAL(roWAL, o.interceptorBuilders, param)
 	wal.readSide = readSide

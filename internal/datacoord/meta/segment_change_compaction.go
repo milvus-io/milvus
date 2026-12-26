@@ -58,7 +58,7 @@ func (m *Meta) SegmentChangeL0Channels(copyCollectionIDs []int64) typeutil.Set[s
 // as group ID gives retries a durable identity, including empty-output tasks.
 // Inspect this identity before consulting the opt-in flag or parent health.
 func (m *Meta) compactionChangeGroupLocked(task *datapb.CompactionTask) (*model.SegmentChangeGroup, error) {
-	if task.GetType() != datapb.CompactionType_MixCompaction && task.GetType() != datapb.CompactionType_SortCompaction && task.GetType() != datapb.CompactionType_ClusteringCompaction && task.GetType() != datapb.CompactionType_BumpSchemaVersionCompaction {
+	if task.GetType() != datapb.CompactionType_HashSplitCompaction && task.GetType() != datapb.CompactionType_MixCompaction && task.GetType() != datapb.CompactionType_SortCompaction && task.GetType() != datapb.CompactionType_ClusteringCompaction && task.GetType() != datapb.CompactionType_BumpSchemaVersionCompaction {
 		return nil, nil
 	}
 	g := m.segmentChangeGroups[task.GetPlanID()]
@@ -153,7 +153,7 @@ func (m *Meta) stagedCompactionResultLocked(task *datapb.CompactionTask, result 
 // Sorting incomplete outputs remain private members of this group until their
 // sort results replace them through completeGroupSortLocked.
 func (m *Meta) canStageCompactionOutputs(task *datapb.CompactionTask, outputs []*SegmentInfo) bool {
-	return Params.DataCoordCfg.SegmentChangeEnabled.GetAsBool() && task.GetType() == datapb.CompactionType_MixCompaction
+	return task.GetType() == datapb.CompactionType_HashSplitCompaction || (Params.DataCoordCfg.SegmentChangeEnabled.GetAsBool() && task.GetType() == datapb.CompactionType_MixCompaction)
 }
 
 func (m *Meta) stageCompactionOutputsLocked(ctx context.Context, task *datapb.CompactionTask, outputs []*SegmentInfo) error {

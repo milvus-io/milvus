@@ -18,6 +18,7 @@ package rootcoord
 
 import (
 	"context"
+	"slices"
 
 	"google.golang.org/protobuf/proto"
 
@@ -36,6 +37,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 )
 
 type collectionDataViewCreator interface {
@@ -113,10 +115,10 @@ func (c *Core) broadcastCreateCollectionV1(ctx context.Context, req *milvuspb.Cr
 }
 
 func (c *DDLCallback) createCollectionV1AckCallback(ctx context.Context, result message.BroadcastResultCreateCollectionMessageV1) error {
-	return c.applyCollectionCreation(ctx, result, etcdpb.CollectionState_CollectionCreated)
+	return c.applyCollectionCreation(ctx, result, etcdpb.CollectionState_CollectionCreated, nil)
 }
 
-func (c *DDLCallback) applyCollectionCreation(ctx context.Context, result message.BroadcastResultCreateCollectionMessageV1, state etcdpb.CollectionState) error {
+func (c *DDLCallback) applyCollectionCreation(ctx context.Context, result message.BroadcastResultCreateCollectionMessageV1, state etcdpb.CollectionState, restored *datapb.SnapshotShardRouting) error {
 	msg := result.Message
 	header := msg.Header()
 	body := msg.MustBody()
@@ -141,6 +143,16 @@ func (c *DDLCallback) applyCollectionCreation(ctx context.Context, result messag
 	}
 	newCollInfo := newCollectionModelWithMessage(header, body, result)
 	newCollInfo.State = state
+	if restored != nil {
+		byChannel, ok := metautil.IndexShardResidues(restored.GetShards())
+		if !ok {
+			return merr.WrapErrDataIntegrityMsg("invalid restored snapshot shard routing for collection %d", header.CollectionId)
+		}
+		for _, name := range newCollInfo.VirtualChannelNames {
+			newCollInfo.ShardInfos[name].Residues = slices.Clone(byChannel[name])
+		}
+		newCollInfo.ShardModulus = restored.ShardModulus
+	}
 	if err := c.meta.AddCollection(ctx, newCollInfo); err != nil {
 		return merr.Wrap(err, "failed to add collection to meta table")
 	}

@@ -16,6 +16,7 @@ import (
 	"github.com/milvus-io/milvus/internal/proxy/dql"
 	"github.com/milvus-io/milvus/internal/proxy/fieldvalidator"
 	"github.com/milvus-io/milvus/internal/proxy/taskmodel"
+	"github.com/milvus-io/milvus/internal/util/routing"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -28,6 +29,7 @@ import (
 )
 
 type InsertTask struct {
+	writeRoute *routing.WriteRoute
 	baseTask
 	// req *milvuspb.InsertRequest
 	Condition
@@ -42,14 +44,17 @@ type InsertTask struct {
 	schema          *schemapb.CollectionSchema
 	partitionKeys   *schemapb.FieldData
 	schemaTimestamp uint64
+	routeUpdateTS   uint64
 	collectionID    int64
 	schemaVersion   int32
 
 	meterWriteUsage bool
 	writeBytes      int64
 
-	idempotencyEnabled bool
-	idempotencyKey     string
+	idempotencyEnabled   bool
+	idempotencyKey       string
+	excludeAutoIDPrimary bool
+	primaryFieldSchema   *schemapb.FieldSchema
 }
 
 // NewInsertTask constructs an insert task. It takes the host node and the
@@ -192,7 +197,7 @@ func (it *InsertTask) PreExecute(ctx context.Context) error {
 		return err
 	}
 
-	collID, err := it.GetMetaCache().GetCollectionID(context.Background(), it.insertMsg.GetDbName(), collectionName)
+	collID, err := it.GetMetaCache().GetCollectionID(ctx, it.insertMsg.GetDbName(), collectionName)
 	if err != nil {
 		log.Warn(ctx, "fail to get collection id", mlog.Err(err))
 		return err
@@ -204,6 +209,8 @@ func (it *InsertTask) PreExecute(ctx context.Context) error {
 		log.Warn(ctx, "fail to get collection info", mlog.Err(err))
 		return err
 	}
+	it.writeRoute = colInfo.WriteRoute
+	it.vChannels = colInfo.VChannels
 	canonicalDBName := colInfo.DBName
 	if canonicalDBName == "" {
 		canonicalDBName = it.insertMsg.GetDbName()
@@ -225,10 +232,13 @@ func (it *InsertTask) PreExecute(ctx context.Context) error {
 		}
 	}
 
-	schema, err := colInfo.GetWriteSchema(ctx)
+	colInfo, schema, err := resolveWriteSchemaWithSplitRefresh(ctx, it.GetMetaCache(), canonicalDBName, collID, colInfo)
 	if err != nil {
 		return err
 	}
+	it.writeRoute = colInfo.WriteRoute
+	it.routeUpdateTS = colInfo.UpdateTimestamp
+	it.vChannels = colInfo.VChannels
 	it.schema = schema.CollectionSchema
 	it.schemaVersion = schema.Version
 	if err := common.CheckNamespaceUnsupported(it.insertMsg.Namespace); err != nil {
@@ -248,6 +258,8 @@ func (it *InsertTask) PreExecute(ctx context.Context) error {
 	}
 	excludeAutoIDPrimary := primaryFieldSchema.GetAutoID() &&
 		!typeutil.IsPrimaryFieldDataExist(it.insertMsg.GetFieldsData(), primaryFieldSchema)
+	it.primaryFieldSchema = primaryFieldSchema
+	it.excludeAutoIDPrimary = excludeAutoIDPrimary
 	if err := it.prepareIdempotencyKey(colInfo.Properties); err != nil {
 		return err
 	}

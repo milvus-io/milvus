@@ -45,8 +45,9 @@ type ReshardTaskPlan struct {
 	// Row limit of one fragment, 0 for none. Set for a row capped collection
 	// (dataCoord.segment.maxRows); a DataNode that does not know the field cuts
 	// on fragment_size alone.
-	FragmentMaxRows   int64        `protobuf:"varint,9,opt,name=fragment_max_rows,json=fragmentMaxRows,proto3" json:"fragment_max_rows,omitempty"`
-	RlsCheckPredicate *planpb.Expr `protobuf:"bytes,10,opt,name=rls_check_predicate,json=rlsCheckPredicate,proto3" json:"rls_check_predicate,omitempty"`
+	FragmentMaxRows   int64                          `protobuf:"varint,9,opt,name=fragment_max_rows,json=fragmentMaxRows,proto3" json:"fragment_max_rows,omitempty"`
+	RlsCheckPredicate *planpb.Expr                   `protobuf:"bytes,10,opt,name=rls_check_predicate,json=rlsCheckPredicate,proto3" json:"rls_check_predicate,omitempty"`
+	ShardRouting      *internalpb.ImportShardRouting `protobuf:"bytes,11,opt,name=shard_routing,json=shardRouting,proto3" json:"shard_routing,omitempty"`
 }
 
 func (x *ReshardTaskPlan) Reset() {
@@ -140,6 +141,13 @@ func (x *ReshardTaskPlan) GetFragmentMaxRows() int64 {
 func (x *ReshardTaskPlan) GetRlsCheckPredicate() *planpb.Expr {
 	if x != nil {
 		return x.RlsCheckPredicate
+	}
+	return nil
+}
+
+func (x *ReshardTaskPlan) GetShardRouting() *internalpb.ImportShardRouting {
+	if x != nil {
+		return x.ShardRouting
 	}
 	return nil
 }
@@ -763,7 +771,7 @@ var file_import_v3_proto_rawDesc = []byte{
 	0x2e, 0x70, 0x72, 0x6f, 0x74, 0x6f, 0x1a, 0x0e, 0x69, 0x6e, 0x74, 0x65, 0x72, 0x6e, 0x61, 0x6c,
 	0x2e, 0x70, 0x72, 0x6f, 0x74, 0x6f, 0x1a, 0x0a, 0x70, 0x6c, 0x61, 0x6e, 0x2e, 0x70, 0x72, 0x6f,
 	0x74, 0x6f, 0x1a, 0x0c, 0x73, 0x63, 0x68, 0x65, 0x6d, 0x61, 0x2e, 0x70, 0x72, 0x6f, 0x74, 0x6f,
-	0x22, 0xdd, 0x03, 0x0a, 0x0f, 0x52, 0x65, 0x73, 0x68, 0x61, 0x72, 0x64, 0x54, 0x61, 0x73, 0x6b,
+	0x22, 0xad, 0x04, 0x0a, 0x0f, 0x52, 0x65, 0x73, 0x68, 0x61, 0x72, 0x64, 0x54, 0x61, 0x73, 0x6b,
 	0x50, 0x6c, 0x61, 0x6e, 0x12, 0x23, 0x0a, 0x0d, 0x63, 0x6f, 0x6c, 0x6c, 0x65, 0x63, 0x74, 0x69,
 	0x6f, 0x6e, 0x5f, 0x69, 0x64, 0x18, 0x01, 0x20, 0x01, 0x28, 0x03, 0x52, 0x0c, 0x63, 0x6f, 0x6c,
 	0x6c, 0x65, 0x63, 0x74, 0x69, 0x6f, 0x6e, 0x49, 0x64, 0x12, 0x52, 0x0a, 0x11, 0x63, 0x6f, 0x6c,
@@ -793,6 +801,11 @@ var file_import_v3_proto_rawDesc = []byte{
 	0x20, 0x01, 0x28, 0x0b, 0x32, 0x17, 0x2e, 0x6d, 0x69, 0x6c, 0x76, 0x75, 0x73, 0x2e, 0x70, 0x72,
 	0x6f, 0x74, 0x6f, 0x2e, 0x70, 0x6c, 0x61, 0x6e, 0x2e, 0x45, 0x78, 0x70, 0x72, 0x52, 0x11, 0x72,
 	0x6c, 0x73, 0x43, 0x68, 0x65, 0x63, 0x6b, 0x50, 0x72, 0x65, 0x64, 0x69, 0x63, 0x61, 0x74, 0x65,
+	0x12, 0x4e, 0x0a, 0x0d, 0x73, 0x68, 0x61, 0x72, 0x64, 0x5f, 0x72, 0x6f, 0x75, 0x74, 0x69, 0x6e,
+	0x67, 0x18, 0x0b, 0x20, 0x01, 0x28, 0x0b, 0x32, 0x29, 0x2e, 0x6d, 0x69, 0x6c, 0x76, 0x75, 0x73,
+	0x2e, 0x70, 0x72, 0x6f, 0x74, 0x6f, 0x2e, 0x69, 0x6e, 0x74, 0x65, 0x72, 0x6e, 0x61, 0x6c, 0x2e,
+	0x49, 0x6d, 0x70, 0x6f, 0x72, 0x74, 0x53, 0x68, 0x61, 0x72, 0x64, 0x52, 0x6f, 0x75, 0x74, 0x69,
+	0x6e, 0x67, 0x52, 0x0c, 0x73, 0x68, 0x61, 0x72, 0x64, 0x52, 0x6f, 0x75, 0x74, 0x69, 0x6e, 0x67,
 	0x22, 0xbd, 0x01, 0x0a, 0x12, 0x46, 0x72, 0x61, 0x67, 0x6d, 0x65, 0x6e, 0x74, 0x44, 0x65, 0x73,
 	0x63, 0x72, 0x69, 0x70, 0x74, 0x6f, 0x72, 0x12, 0x25, 0x0a, 0x0e, 0x76, 0x63, 0x68, 0x61, 0x6e,
 	0x6e, 0x65, 0x6c, 0x5f, 0x69, 0x6e, 0x64, 0x65, 0x78, 0x18, 0x01, 0x20, 0x01, 0x28, 0x05, 0x52,
@@ -904,37 +917,39 @@ func file_import_v3_proto_rawDescGZIP() []byte {
 
 var file_import_v3_proto_msgTypes = make([]protoimpl.MessageInfo, 9)
 var file_import_v3_proto_goTypes = []interface{}{
-	(*ReshardTaskPlan)(nil),           // 0: milvus.proto.importv3.ReshardTaskPlan
-	(*FragmentDescriptor)(nil),        // 1: milvus.proto.importv3.FragmentDescriptor
-	(*ReshardManifest)(nil),           // 2: milvus.proto.importv3.ReshardManifest
-	(*FragmentRef)(nil),               // 3: milvus.proto.importv3.FragmentRef
-	(*ColumnGroupSpec)(nil),           // 4: milvus.proto.importv3.ColumnGroupSpec
-	(*TextColumnWriteSpec)(nil),       // 5: milvus.proto.importv3.TextColumnWriteSpec
-	(*V2PackedIOConfig)(nil),          // 6: milvus.proto.importv3.V2PackedIOConfig
-	(*WriterSpec)(nil),                // 7: milvus.proto.importv3.WriterSpec
-	(*ImportTaskPlan)(nil),            // 8: milvus.proto.importv3.ImportTaskPlan
-	(*schemapb.CollectionSchema)(nil), // 9: milvus.proto.schema.CollectionSchema
-	(*internalpb.ImportFile)(nil),     // 10: milvus.proto.internal.ImportFile
-	(*commonpb.KeyValuePair)(nil),     // 11: milvus.proto.common.KeyValuePair
-	(*planpb.Expr)(nil),               // 12: milvus.proto.plan.Expr
+	(*ReshardTaskPlan)(nil),               // 0: milvus.proto.importv3.ReshardTaskPlan
+	(*FragmentDescriptor)(nil),            // 1: milvus.proto.importv3.FragmentDescriptor
+	(*ReshardManifest)(nil),               // 2: milvus.proto.importv3.ReshardManifest
+	(*FragmentRef)(nil),                   // 3: milvus.proto.importv3.FragmentRef
+	(*ColumnGroupSpec)(nil),               // 4: milvus.proto.importv3.ColumnGroupSpec
+	(*TextColumnWriteSpec)(nil),           // 5: milvus.proto.importv3.TextColumnWriteSpec
+	(*V2PackedIOConfig)(nil),              // 6: milvus.proto.importv3.V2PackedIOConfig
+	(*WriterSpec)(nil),                    // 7: milvus.proto.importv3.WriterSpec
+	(*ImportTaskPlan)(nil),                // 8: milvus.proto.importv3.ImportTaskPlan
+	(*schemapb.CollectionSchema)(nil),     // 9: milvus.proto.schema.CollectionSchema
+	(*internalpb.ImportFile)(nil),         // 10: milvus.proto.internal.ImportFile
+	(*commonpb.KeyValuePair)(nil),         // 11: milvus.proto.common.KeyValuePair
+	(*planpb.Expr)(nil),                   // 12: milvus.proto.plan.Expr
+	(*internalpb.ImportShardRouting)(nil), // 13: milvus.proto.internal.ImportShardRouting
 }
 var file_import_v3_proto_depIdxs = []int32{
 	9,  // 0: milvus.proto.importv3.ReshardTaskPlan.collection_schema:type_name -> milvus.proto.schema.CollectionSchema
 	10, // 1: milvus.proto.importv3.ReshardTaskPlan.files:type_name -> milvus.proto.internal.ImportFile
 	11, // 2: milvus.proto.importv3.ReshardTaskPlan.options:type_name -> milvus.proto.common.KeyValuePair
 	12, // 3: milvus.proto.importv3.ReshardTaskPlan.rls_check_predicate:type_name -> milvus.proto.plan.Expr
-	1,  // 4: milvus.proto.importv3.ReshardManifest.fragments:type_name -> milvus.proto.importv3.FragmentDescriptor
-	4,  // 5: milvus.proto.importv3.WriterSpec.groups:type_name -> milvus.proto.importv3.ColumnGroupSpec
-	5,  // 6: milvus.proto.importv3.WriterSpec.text:type_name -> milvus.proto.importv3.TextColumnWriteSpec
-	6,  // 7: milvus.proto.importv3.WriterSpec.v2:type_name -> milvus.proto.importv3.V2PackedIOConfig
-	3,  // 8: milvus.proto.importv3.ImportTaskPlan.fragments:type_name -> milvus.proto.importv3.FragmentRef
-	7,  // 9: milvus.proto.importv3.ImportTaskPlan.writer:type_name -> milvus.proto.importv3.WriterSpec
-	9,  // 10: milvus.proto.importv3.ImportTaskPlan.collection_schema:type_name -> milvus.proto.schema.CollectionSchema
-	11, // [11:11] is the sub-list for method output_type
-	11, // [11:11] is the sub-list for method input_type
-	11, // [11:11] is the sub-list for extension type_name
-	11, // [11:11] is the sub-list for extension extendee
-	0,  // [0:11] is the sub-list for field type_name
+	13, // 4: milvus.proto.importv3.ReshardTaskPlan.shard_routing:type_name -> milvus.proto.internal.ImportShardRouting
+	1,  // 5: milvus.proto.importv3.ReshardManifest.fragments:type_name -> milvus.proto.importv3.FragmentDescriptor
+	4,  // 6: milvus.proto.importv3.WriterSpec.groups:type_name -> milvus.proto.importv3.ColumnGroupSpec
+	5,  // 7: milvus.proto.importv3.WriterSpec.text:type_name -> milvus.proto.importv3.TextColumnWriteSpec
+	6,  // 8: milvus.proto.importv3.WriterSpec.v2:type_name -> milvus.proto.importv3.V2PackedIOConfig
+	3,  // 9: milvus.proto.importv3.ImportTaskPlan.fragments:type_name -> milvus.proto.importv3.FragmentRef
+	7,  // 10: milvus.proto.importv3.ImportTaskPlan.writer:type_name -> milvus.proto.importv3.WriterSpec
+	9,  // 11: milvus.proto.importv3.ImportTaskPlan.collection_schema:type_name -> milvus.proto.schema.CollectionSchema
+	12, // [12:12] is the sub-list for method output_type
+	12, // [12:12] is the sub-list for method input_type
+	12, // [12:12] is the sub-list for extension type_name
+	12, // [12:12] is the sub-list for extension extendee
+	0,  // [0:12] is the sub-list for field type_name
 }
 
 func init() { file_import_v3_proto_init() }

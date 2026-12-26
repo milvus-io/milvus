@@ -3,6 +3,7 @@ package recovery
 import (
 	"context"
 
+	"github.com/milvus-io/milvus/internal/streamingnode/server/resource"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 )
 
@@ -22,4 +23,18 @@ func (r *recoveryStorageImpl) observeQueryBarriers(ctx context.Context, msg mess
 		r.summaryManager.ObserveQueryBarrier(channel, tick)
 		module.ObserveQueryBarrier(ctx, tick)
 	}
+}
+
+// A moved segment already incorporates deletes through the source fence. Its
+// new VChannel must independently observe an ordered prefix through that cursor
+// before its catch-up can finish. Quiet targets have no DML to advance it.
+func (r *recoveryStorageImpl) ensureQuietTargetTransformCursor(ctx context.Context, channel string, cursor uint64) error {
+	module := r.vchannelManager.Module(channel)
+	if module == nil || !module.IsPreparingSplitTarget() {
+		return nil
+	}
+	if err := resource.Resource().TSOAllocator().BarrierUntil(ctx, cursor); err != nil {
+		return err
+	}
+	return resource.Resource().TimeTickInspector().EnsureBarrier(ctx, r.channel, channel, cursor)
 }

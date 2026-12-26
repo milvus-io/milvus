@@ -41,6 +41,7 @@ import (
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/util/importutilv2"
 	"github.com/milvus-io/milvus/internal/util/importutilv2/importid"
+	"github.com/milvus-io/milvus/internal/util/routing"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
@@ -287,10 +288,14 @@ func AssignSegments(job ImportJob, task ImportTask, alloc allocator.Allocator, m
 	addSegment := func(vchannel string, partitionID int64, size int64) error {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
+		route, err := routing.ImportSegmentRoute(job.GetShardRouting(), vchannel)
+		if err != nil {
+			return err
+		}
 		for size > 0 {
 			segmentInfo, err := AllocImportSegment(ctx, alloc, mt,
 				task.GetJobID(), task.GetTaskID(), task.GetCollectionID(),
-				partitionID, vchannel, job.GetDataTs(), segmentLevel, storageVersion, job.GetSchema().GetVersion())
+				partitionID, route, job.GetDataTs(), segmentLevel, storageVersion, job.GetSchema().GetVersion())
 			if err != nil {
 				return err
 			}
@@ -334,7 +339,7 @@ func AllocImportSegment(ctx context.Context,
 	mt *meta.Meta,
 	jobID int64, taskID int64,
 	collectionID UniqueID, partitionID UniqueID,
-	channelName string,
+	route routing.RouteTarget,
 	dataTimestamp uint64,
 	level datapb.SegmentLevel,
 	storageVersion int64,
@@ -351,14 +356,14 @@ func AllocImportSegment(ctx context.Context,
 			return nil, err
 		}
 	}
-	return addImportSegment(ctx, mt, id, jobID, taskID, collectionID, partitionID, channelName, level, storageVersion, schemaVersion)
+	return addImportSegment(ctx, mt, id, jobID, taskID, collectionID, partitionID, route, level, storageVersion, schemaVersion)
 }
 
 func addImportSegment(
 	ctx context.Context,
 	mt *meta.Meta,
 	id, jobID, taskID, collectionID, partitionID int64,
-	channelName string,
+	route routing.RouteTarget,
 	level datapb.SegmentLevel,
 	storageVersion int64,
 	schemaVersion int32,
@@ -367,7 +372,7 @@ func addImportSegment(
 		ID:             id,
 		CollectionID:   collectionID,
 		PartitionID:    partitionID,
-		InsertChannel:  channelName,
+		InsertChannel:  route.PhysicalWriteVChannel,
 		NumOfRows:      0,
 		State:          commonpb.SegmentState_Importing,
 		MaxRowNum:      0,
@@ -375,6 +380,14 @@ func addImportSegment(
 		LastExpireTime: math.MaxUint64,
 		StorageVersion: storageVersion,
 		SchemaVersion:  schemaVersion,
+	}
+	if route.Preparing() {
+		defer mt.LockShardSplit(collectionID)()
+		target, err := mt.IncomingShardSplitTarget(ctx, collectionID, route.PhysicalWriteVChannel, route.LogicalVChannel)
+		if err != nil {
+			return nil, err
+		}
+		segmentInfo.SplitTargetVchannel = target
 	}
 	segmentInfo.IsImporting = true
 	segment := meta.NewSegmentInfo(segmentInfo)
@@ -436,7 +449,8 @@ func assemblePreImportRequest(task ImportTask, job ImportJob, importFiles []*int
 		TaskID:           task.GetTaskID(),
 		CollectionID:     task.GetCollectionID(),
 		PartitionIDs:     importTaskPartitionIDs(task, job),
-		Vchannels:        job.GetVchannels(),
+		Vchannels:        routing.ImportChannels(job.GetShardRouting(), job.GetVchannels()),
+		ShardRouting:     job.GetShardRouting(),
 		Schema:           job.GetSchema(),
 		ImportFiles:      importFiles,
 		Options:          job.GetOptions(),
@@ -470,7 +484,8 @@ func AssembleImportRequest(task ImportTask, job ImportJob, mt *meta.Meta, alloc 
 		TaskID:           task.GetTaskID(),
 		CollectionID:     task.GetCollectionID(),
 		PartitionIDs:     importTaskPartitionIDs(task, job),
-		Vchannels:        job.GetVchannels(),
+		Vchannels:        routing.ImportChannels(job.GetShardRouting(), job.GetVchannels()),
+		ShardRouting:     job.GetShardRouting(),
 		Schema:           job.GetSchema(),
 		Files:            importFiles,
 		Options:          job.GetOptions(),
@@ -489,10 +504,14 @@ func AssembleImportRequest(task ImportTask, job ImportJob, mt *meta.Meta, alloc 
 		if segment == nil {
 			return nil, merr.WrapErrSegmentNotFound(segmentID, "assemble import request failed")
 		}
+		logical := segment.GetSplitTargetVchannel()
+		if logical == "" {
+			logical = segment.GetInsertChannel()
+		}
 		requestSegments = append(requestSegments, &datapb.ImportRequestSegment{
 			SegmentID:   segment.GetID(),
 			PartitionID: segment.GetPartitionID(),
-			Vchannel:    segment.GetInsertChannel(),
+			Vchannel:    logical,
 		})
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -587,7 +606,7 @@ func regroupImportFilesBySize(job ImportJob, files []*datapb.ImportFileStats, se
 	if files[0].GetImportFile().GetSnapshotSource().GetTargetPartitionId() != 0 {
 		partitionNum = 1
 	}
-	maxSizePerFileGroup := segmentMaxSize * partitionNum * len(job.GetVchannels())
+	maxSizePerFileGroup := segmentMaxSize * partitionNum * len(routing.ImportChannels(job.GetShardRouting(), job.GetVchannels()))
 	if maxSizePerFileGroup > threshold {
 		maxSizePerFileGroup = threshold
 	}

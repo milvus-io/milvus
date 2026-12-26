@@ -30,6 +30,7 @@ import (
 	internaltypes "github.com/milvus-io/milvus/internal/types"
 	"github.com/milvus-io/milvus/internal/util/idalloc"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
+	"github.com/milvus-io/milvus/pkg/v3/kv"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
@@ -81,6 +82,29 @@ func TestWAL(t *testing.T) {
 	f.Run()
 }
 
+type testMetaKV struct {
+	kv.MetaKv
+	mu   sync.Mutex
+	data map[string]string
+}
+
+func (m *testMetaKV) Save(_ context.Context, key, value string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.data[key] = value
+	return nil
+}
+
+func (m *testMetaKV) Load(_ context.Context, key string) (string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	v, ok := m.data[key]
+	if !ok {
+		return "", merr.ErrIoKeyNotFound
+	}
+	return v, nil
+}
+
 func initResourceForTest(t *testing.T) {
 	paramtable.Init()
 	params := paramtable.Get()
@@ -107,6 +131,7 @@ func initResourceForTest(t *testing.T) {
 		resource.OptMixCoordClient(fMixCoordClient),
 		resource.OptStreamingNodeCatalog(catalog),
 		resource.OptChunkManager(storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))),
+		resource.OptMetaKV(&testMetaKV{data: make(map[string]string)}),
 	)
 }
 

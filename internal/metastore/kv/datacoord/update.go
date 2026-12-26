@@ -46,13 +46,32 @@ func (kc *Catalog) UpdateAtomic(ctx context.Context, actions ...metastore.Update
 func (kc *Catalog) update(ctx context.Context, atomic bool, actions []metastore.UpdateAction) error {
 	_, revisioned := kc.MetaKv.(revisionLoader)
 	b := txn.New()
+	var retiredViews []string
+	var stagedChunks []stagedViewChunk
 	for _, action := range actions {
-		if err := applyAction(b, action, revisioned); err != nil {
+		if err := kc.applyAction(ctx, b, action, revisioned, &retiredViews, &stagedChunks); err != nil {
+			for _, c := range stagedChunks {
+				kc.cleanupOrphanViewChunks(ctx, "", "", c.prefix)
+			}
 			return err
 		}
 	}
+	var err error
 	if atomic {
-		return txn.CommitWithoutFallback(ctx, kc.MetaKv, b)
+		err = txn.CommitWithoutFallback(ctx, kc.MetaKv, b)
+	} else {
+		err = txn.Commit(ctx, kc.MetaKv, b)
 	}
-	return txn.Commit(ctx, kc.MetaKv, b)
+	if err != nil {
+		for _, c := range stagedChunks {
+			kc.cleanupOrphanViewChunks(ctx, c.key, c.val, c.prefix)
+		}
+		return err
+	}
+	for _, key := range retiredViews {
+		if err := kc.forgetRetiredDataView(ctx, key); err != nil {
+			return err
+		}
+	}
+	return nil
 }
