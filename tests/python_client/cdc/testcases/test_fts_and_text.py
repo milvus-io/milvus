@@ -727,3 +727,236 @@ class TestCDCSyncFTSAndText(TestCDCSyncBase):
             duration = time.time() - start_time
             self.log_test_end("test_fts_after_switchover", False, duration)
             raise exc
+
+    # -------------------------------------------------------------------------
+    # Test 6: StructArray VarChar TEXT_MATCH / PHRASE_MATCH / FUZZY + Evolution
+    # -------------------------------------------------------------------------
+
+    def test_struct_array_text_match_sync(
+        self,
+        upstream_client,
+        downstream_client,
+        sync_timeout,
+    ):
+        """Test StructArray VarChar text/phrase/fuzzy match and schema evolution replication.
+
+        Verifies:
+        1. __array_text_match__="true" marker on reviews[body] replicates to downstream.
+        2. Exact PK sets match between upstream and downstream for TEXT_MATCH,
+           PHRASE_MATCH (including cross-element boundary isolation & slop=1),
+           TEXT_MATCH_FUZZY, ELEMENT_FILTER, empty arrays, and row/element NULLs.
+        3. Deletes replicate with zero delete revival.
+        4. Adding a new text-match VarChar sub-field (reviews[summary]) via
+           add_collection_field replicates schema, marker, new hits, and old NULLs.
+        """
+        start_time = time.time()
+        collection_name = self.gen_unique_name("struct_txt", max_length=50)
+        dim = 16
+
+        self.log_test_start(
+            "test_struct_array_text_match_sync",
+            "StructArray VarChar TEXT_MATCH / PHRASE_MATCH / FUZZY + evolution",
+            collection_name,
+        )
+
+        self._upstream_client = upstream_client
+        self.resources_to_cleanup.append(("collection", collection_name))
+
+        def _vec(seed):
+            return [float((seed + i) % 7 + 1) * 0.1 for i in range(dim)]
+
+        try:
+            self.cleanup_collection(upstream_client, collection_name)
+
+            schema = upstream_client.create_schema(auto_id=False, enable_dynamic_field=False)
+            schema.add_field("pk", DataType.INT64, is_primary=True)
+            schema.add_field("dense_vector", DataType.FLOAT_VECTOR, dim=dim)
+
+            struct_schema = upstream_client.create_struct_field_schema()
+            struct_schema.add_field(
+                "body",
+                DataType.VARCHAR,
+                max_length=256,
+                nullable=True,
+                enable_analyzer=True,
+                enable_match=True,
+                analyzer_params={"type": "standard"},
+            )
+            struct_schema.add_field("lang", DataType.VARCHAR, max_length=16, nullable=False)
+            struct_schema.add_field("vec", DataType.FLOAT_VECTOR, dim=dim)
+            schema.add_field(
+                "reviews",
+                datatype=DataType.ARRAY,
+                element_type=DataType.STRUCT,
+                struct_schema=struct_schema,
+                max_capacity=8,
+                nullable=True,
+            )
+
+            upstream_client.create_collection(collection_name, schema=schema)
+
+            index_params = upstream_client.prepare_index_params()
+            index_params.add_index(
+                field_name="dense_vector",
+                index_type="HNSW",
+                metric_type="COSINE",
+                params={"M": 8, "efConstruction": 64},
+            )
+            index_params.add_index(
+                field_name="reviews[vec]",
+                index_type="HNSW",
+                metric_type="COSINE",
+                params={"M": 8, "efConstruction": 64},
+            )
+            upstream_client.create_index(collection_name, index_params)
+            upstream_client.load_collection(collection_name)
+
+            initial_rows = [
+                {
+                    "pk": 1,
+                    "dense_vector": _vec(1),
+                    "reviews": [
+                        {"body": "visiting new york harbor today", "lang": "en", "vec": _vec(11)},
+                        {"body": "sunny paris cafe", "lang": "fr", "vec": _vec(12)},
+                    ],
+                },
+                {
+                    "pk": 2,
+                    "dense_vector": _vec(2),
+                    "reviews": [
+                        {"body": "new york deleted target", "lang": "en", "vec": _vec(21)},
+                    ],
+                },
+                {
+                    "pk": 3,
+                    "dense_vector": _vec(3),
+                    "reviews": [
+                        {"body": "brand new release", "lang": "en", "vec": _vec(31)},
+                        {"body": "old york tower", "lang": "en", "vec": _vec(32)},
+                    ],
+                },
+                {
+                    "pk": 4,
+                    "dense_vector": _vec(4),
+                    "reviews": [
+                        {"body": None, "lang": "en", "vec": _vec(41)},
+                        {"body": "new big york skyline", "lang": "en", "vec": _vec(42)},
+                    ],
+                },
+                {
+                    "pk": 5,
+                    "dense_vector": _vec(5),
+                    "reviews": [
+                        {"body": "milvus tantivy vector engine", "lang": "en", "vec": _vec(51)},
+                    ],
+                },
+                {"pk": 6, "dense_vector": _vec(6), "reviews": []},
+                {"pk": 7, "dense_vector": _vec(7), "reviews": None},
+            ]
+            upstream_client.insert(collection_name, initial_rows)
+            upstream_client.delete(collection_name, filter="pk == 2")
+            upstream_client.flush(collection_name)
+
+            # Schema evolution: add a second text-match VarChar sub-field on upstream
+            upstream_client.add_collection_field(
+                collection_name,
+                field_name="reviews[summary]",
+                data_type=DataType.VARCHAR,
+                max_length=128,
+                nullable=True,
+                enable_analyzer=True,
+                enable_match=True,
+            )
+            upstream_client.insert(
+                collection_name,
+                [
+                    {
+                        "pk": 8,
+                        "dense_vector": _vec(8),
+                        "reviews": [
+                            {
+                                "body": "tokyo express",
+                                "lang": "en",
+                                "vec": _vec(81),
+                                "summary": "san francisco bridge",
+                            },
+                            {
+                                "body": "kyoto temple",
+                                "lang": "en",
+                                "vec": _vec(82),
+                                "summary": None,
+                            },
+                        ],
+                    }
+                ],
+            )
+            upstream_client.flush(collection_name)
+
+            def check_markers_replicated():
+                if not downstream_client.has_collection(collection_name):
+                    return False
+                desc = downstream_client.describe_collection(collection_name)
+                found = {}
+                for sf in desc.get("struct_array_fields", []):
+                    if sf.get("name") == "reviews":
+                        for f in sf.get("fields", []):
+                            found[f.get("name")] = f.get("params", {}).get("__array_text_match__")
+                return found.get("body") == "true" and found.get("summary") == "true"
+
+            assert self.wait_for_sync(
+                check_markers_replicated,
+                sync_timeout,
+                f"StructArray __array_text_match__ markers for '{collection_name}'",
+            ), f"StructArray __array_text_match__ markers did not replicate on '{collection_name}'"
+
+            checks = [
+                ("all_active", "pk > 0", [1, 3, 4, 5, 6, 7, 8]),
+                ("deleted_absent", "pk == 2", []),
+                ("text_match", 'MATCH_ANY(reviews, TEXT_MATCH($[body], "york"))', [1, 3, 4]),
+                ("phrase_exact", 'MATCH_ANY(reviews, PHRASE_MATCH($[body], "new york"))', [1]),
+                ("phrase_slop1", 'MATCH_ANY(reviews, PHRASE_MATCH($[body], "new york", 1))', [1, 4]),
+                (
+                    "fuzzy_d1",
+                    'MATCH_ANY(reviews, TEXT_MATCH_FUZZY($[body], "mlivus", max_edit_distance=1))',
+                    [5],
+                ),
+                (
+                    "elem_filter",
+                    'ELEMENT_FILTER(reviews, PHRASE_MATCH($[body], "new york", 1) && $[lang] == "en")',
+                    [1, 4],
+                ),
+                ("evolved_phrase", 'MATCH_ANY(reviews, PHRASE_MATCH($[summary], "san francisco"))', [8]),
+                ("evolved_null", "MATCH_ANY(reviews, $[summary] IS NULL)", [1, 3, 4, 5, 8]),
+            ]
+
+            def check_all_queries_synced():
+                try:
+                    for label, expr, expected_pks in checks:
+                        ds_rows = downstream_client.query(
+                            collection_name,
+                            filter=expr,
+                            output_fields=["pk"],
+                            limit=100,
+                        )
+                        got_pks = sorted({r["pk"] for r in ds_rows})
+                        if got_pks != expected_pks:
+                            logger.info(f"[VERIFY] {label} mismatch: downstream={got_pks}, expected={expected_pks}")
+                            return False
+                    return True
+                except Exception as e:
+                    logger.warning(f"StructArray text match CDC verify failed: {e}")
+                    return False
+
+            assert self.wait_for_sync(
+                check_all_queries_synced,
+                sync_timeout,
+                f"StructArray text match CDC parity for '{collection_name}'",
+            ), f"StructArray text match query results did not converge on downstream for '{collection_name}'"
+
+            duration = time.time() - start_time
+            self.log_test_end("test_struct_array_text_match_sync", True, duration)
+
+        except Exception as exc:
+            duration = time.time() - start_time
+            self.log_test_end("test_struct_array_text_match_sync", False, duration)
+            raise exc
