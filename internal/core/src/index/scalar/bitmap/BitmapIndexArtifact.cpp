@@ -77,7 +77,8 @@ SerializeData(const BitmapArtifactPostingMap<T>& postings) {
             const auto key_size = key.size();
             std::memcpy(cursor, &key_size, sizeof(key_size));
             cursor += sizeof(key_size);
-            std::memcpy(cursor, key.data(), key_size);
+            std::copy_n(
+                reinterpret_cast<const uint8_t*>(key.data()), key_size, cursor);
             cursor += key_size;
         } else {
             std::memcpy(cursor, &key, sizeof(T));

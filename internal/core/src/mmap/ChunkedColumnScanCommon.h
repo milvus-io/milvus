@@ -453,13 +453,7 @@ class TakeResult {
         TakeItem<T> item;
         const auto set_value = [&](auto&& value) {
             if (state.is_valid && !state.data_skipped) {
-                if constexpr (std::is_pointer_v<
-                                  std::remove_reference_t<decltype(value)>>) {
-                    // Raw fixed-width values may follow an unaligned validity bitmap.
-                    std::memcpy(&item.value.emplace(), value, sizeof(T));
-                } else {
-                    item.value.emplace(std::forward<decltype(value)>(value));
-                }
+                item.value.emplace(std::forward<decltype(value)>(value));
             }
         };
         if constexpr (std::is_same_v<T, std::string_view>) {
@@ -473,7 +467,12 @@ class TakeResult {
         } else if constexpr (std::is_same_v<T, VectorArrayView>) {
             set_value(VectorArrayAt(index, state));
         } else {
-            set_value(FixedValueAt(index, state));
+            static_assert(std::is_trivially_copyable_v<T>);
+            const void* value = FixedValueAt(index, state);
+            if (state.is_valid && !state.data_skipped) {
+                // Raw fixed-width values may follow an unaligned validity bitmap.
+                std::memcpy(&item.value.emplace(), value, sizeof(T));
+            }
         }
         item.is_valid = state.is_valid;
         item.data_skipped = state.data_skipped;

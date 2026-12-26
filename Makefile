@@ -326,6 +326,39 @@ cppcheck:
 	@(env bash ${PWD}/scripts/check_cpp_fmt.sh)
 	@cmake -DWORK_DIR=$(PWD)/cmake_build/compile-checks -P $(PWD)/internal/core/unittest/check_compile_options.cmake
 
+TIDY_BASE ?= origin/master
+TIDY_JOBS ?= $(shell nproc 2>/dev/null || sysctl -n hw.logicalcpu 2>/dev/null || echo 4)
+CLANG_TIDY_BIN ?= auto
+TIDY_FILES ?=
+TIDY_CHECKS ?=
+TIDY_LOG ?= cmake_build/clang-tidy.log
+
+.PHONY: tidy-check tidy-check-all tidy-fix
+tidy-check:
+	@python3 $(PWD)/scripts/run_clang_tidy_ci.py \
+		--clang-tidy-binary "$(CLANG_TIDY_BIN)" \
+		--jobs "$(TIDY_JOBS)" \
+		--log-file "$(TIDY_LOG)" \
+		$(if $(TIDY_CHECKS),--checks "$(TIDY_CHECKS)",) \
+		$(if $(TIDY_FILES),--files $(TIDY_FILES),--git-diff "$(TIDY_BASE)")
+
+tidy-check-all:
+	@python3 $(PWD)/scripts/run_clang_tidy_ci.py \
+		--clang-tidy-binary "$(CLANG_TIDY_BIN)" \
+		--jobs "$(TIDY_JOBS)" \
+		--log-file "$(TIDY_LOG)" \
+		$(if $(TIDY_CHECKS),--checks "$(TIDY_CHECKS)",) \
+		--all
+
+tidy-fix:
+	@python3 $(PWD)/scripts/run_clang_tidy_ci.py \
+		--clang-tidy-binary "$(CLANG_TIDY_BIN)" \
+		--jobs "$(TIDY_JOBS)" \
+		--log-file "$(TIDY_LOG)" \
+		--fix \
+		$(if $(TIDY_CHECKS),--checks "$(TIDY_CHECKS)",) \
+		$(if $(TIDY_ALL),--all,$(if $(TIDY_FILES),--files $(TIDY_FILES),--git-diff "$(TIDY_BASE)"))
+
 rustfmt:
 	@echo  "Running cargo format"
 	@env bash ${PWD}/scripts/run_cargo_format.sh ${PWD}/internal/core/thirdparty/tantivy/tantivy-binding/

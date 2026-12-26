@@ -175,7 +175,8 @@ VortexColumnGroup::VortexColumnGroup(
             // partial coverage and out-of-order manifest entries.
             const auto add_delta = [&](uint64_t row, int64_t delta) {
                 auto it = source.row_deltas.try_emplace(row, 0).first;
-                if ((it->second += delta) == 0) {
+                it->second += delta;
+                if (it->second == 0) {
                     source.row_deltas.erase(it);
                 }
             };

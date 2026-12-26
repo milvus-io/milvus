@@ -751,7 +751,7 @@ JsonKeyStats::CollectSingleJsonStatsInfo(
     int token_capacity = 16;
     std::vector<jsmntok_t> tokens(token_capacity);
 
-    while (1) {
+    while (true) {
         int r = jsmn_parse(&parser,
                            json_str.data(),
                            json_str.size(),
@@ -1111,7 +1111,7 @@ JsonKeyStats::ParseJsonForBuildStats(
     int token_capacity = 16;
     std::vector<jsmntok_t> tokens(token_capacity);
 
-    while (1) {
+    while (true) {
         int r = jsmn_parse(&parser,
                            json_str.data(),
                            json_str.size(),

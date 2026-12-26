@@ -48,7 +48,7 @@ KnowhereInitImpl(const char* conf_file) {
             gflags::SetCommandLineOption("flagfile", conf_file);
         }
 #endif
-        setbuf(stdout, NULL);
+        std::setvbuf(stdout, nullptr, _IONBF, 0);
     };
 
     std::call_once(init_knowhere_once_, init);

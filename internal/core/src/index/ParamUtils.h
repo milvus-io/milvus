@@ -175,7 +175,7 @@ ReadAliasedParam(std::initializer_list<std::string_view> keys,
             on_conflict(first_key, key);
         }
         if (!result.has_value()) {
-            result = *value;
+            result = value;
             first_key = key;
         }
     }

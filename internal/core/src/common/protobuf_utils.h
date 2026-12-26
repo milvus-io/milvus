@@ -31,19 +31,17 @@
 #include "common/EasyAssert.h"
 #include "pb/common.pb.h"
 
-using std::string;
-
 namespace milvus {
 
 template <typename T>
 using ProtoRepeated = google::protobuf::RepeatedPtrField<T>;
 using ProtoParams = ProtoRepeated<proto::common::KeyValuePair>;
 
-[[maybe_unused]] static std::map<string, string>
+[[maybe_unused]] static std::map<std::string, std::string>
 RepeatedKeyValToMap(
     const google::protobuf::RepeatedPtrField<proto::common::KeyValuePair>&
         kvs) {
-    std::map<string, string> mapping;
+    std::map<std::string, std::string> mapping;
     for (auto& kv : kvs) {
         AssertInfo(
             !mapping.count(kv.key()), "repeat key({}) in protobuf", kv.key());

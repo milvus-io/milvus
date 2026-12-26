@@ -484,15 +484,24 @@ VectorMemBuilder<T>::Build(VectorBuildInput<T>&& input) && {
 
         AssertInfo(input.physical_rows > 0,
                    "non-empty memory vector input has no physical vectors");
+        const auto physical_rows = input.physical_rows;
+        const auto logical_rows = input.logical_rows;
+        const auto input_dim = input.dim;
+        auto* const op_context = input.op_context;
         auto scalar_info = CopyScalarInfo(input);
+        std::vector<size_t> offsets;
+        if (prepared.embedding_list) {
+            offsets.assign(input.embedding_offsets->begin(),
+                           input.embedding_offsets->end());
+        }
+        const auto* borrowed_values = input.physical_values.data();
         knowhere::DataSetPtr dataset;
         if (auto tensor = std::move(input).TakeOwnedTensor()) {
             dataset = knowhere::GenDataSet(
-                input.physical_rows, engine.Dim(), std::move(tensor));
+                physical_rows, engine.Dim(), std::move(tensor));
         } else {
-            dataset = knowhere::GenDataSet(input.physical_rows,
-                                           engine.Dim(),
-                                           input.physical_values.data());
+            dataset = knowhere::GenDataSet(
+                physical_rows, engine.Dim(), borrowed_values);
         }
         if constexpr (std::is_same_v<T, sparse_u32_f32>) {
             dataset->SetIsSparse(true);
@@ -501,10 +510,7 @@ VectorMemBuilder<T>::Build(VectorBuildInput<T>&& input) && {
         if (!scalar_info.empty()) {
             dataset->Set(knowhere::meta::SCALAR_INFO, std::move(scalar_info));
         }
-        std::vector<size_t> offsets;
         if (prepared.embedding_list) {
-            offsets.assign(input.embedding_offsets->begin(),
-                           input.embedding_offsets->end());
             dataset->Set(knowhere::meta::EMB_LIST_OFFSET,
                          const_cast<const size_t*>(offsets.data()));
             // knowhere requires the explicit list count next to the offsets
@@ -513,8 +519,7 @@ VectorMemBuilder<T>::Build(VectorBuildInput<T>&& input) && {
                          static_cast<int64_t>(offsets.size() - 1));
         }
         if (prepared.nullable) {
-            dataset->SetIdMapData(
-                prepared.IdMapDataFor(input.logical_rows, true));
+            dataset->SetIdMapData(prepared.IdMapDataFor(logical_rows, true));
         }
 
         auto config = PrepareBuildConfig(build_params_);
@@ -522,7 +527,7 @@ VectorMemBuilder<T>::Build(VectorBuildInput<T>&& input) && {
                                                       config,
                                                       engine.UseBuildPool(),
                                                       prepared.options,
-                                                      input.op_context);
+                                                      op_context);
         if (status != knowhere::Status::success) {
             ThrowInfo(KnowhereBuildStatusToErrorCode(status),
                       "failed to build memory vector index: status {} ({})",
@@ -531,7 +536,7 @@ VectorMemBuilder<T>::Build(VectorBuildInput<T>&& input) && {
         }
         // Encoded embedding-list indexes use a different ANN dimension;
         // queries and raw-vector retrieval still use the input dimension.
-        engine.SetDim(prepared.embedding_list ? input.dim
+        engine.SetDim(prepared.embedding_list ? input_dim
                                               : engine.native_index.Dim());
         if (prepared.nullable && !prepared.embedding_list) {
             const auto valid_count = engine.native_index.ValidCount();

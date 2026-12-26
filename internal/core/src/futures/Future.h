@@ -236,7 +236,7 @@ class Future : public IFuture {
     /// fn returns pointer to R (leaked, default memory allocator) if it is success, otherwise it will throw a exception.
     /// returned result or exception will be handled by consumer side.
     template <typename Fn,
-              typename = std::enable_if<
+              typename = std::enable_if_t<
                   std::is_invocable_r_v<R*, Fn, folly::CancellationToken>>>
     static std::unique_ptr<Future<R>>
     async(folly::Executor::KeepAlive<> executor,
@@ -321,7 +321,7 @@ class Future : public IFuture {
     /// @brief do the R produce operation in async way.
     template <typename Fn,
               typename... Args,
-              typename = std::enable_if<
+              typename = std::enable_if_t<
                   std::is_invocable_r_v<R*, Fn, folly::CancellationToken>>>
     void
     asyncProduce(folly::Executor::KeepAlive<> executor, int priority, Fn&& fn) {

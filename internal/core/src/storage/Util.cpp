@@ -1251,6 +1251,7 @@ PutIndexData(ChunkManager* remote_chunk_manager,
                data_slices.size(),
                slice_names.size());
 
+    futures.reserve(data_slices.size());
     for (int64_t i = 0; i < data_slices.size(); ++i) {
         futures.push_back(
             folly::via(&pool,
@@ -2455,7 +2456,9 @@ VisitFieldDataFromManifestPaged(
             }
             if (pending.valid()) {
                 auto start = now_ns();
-                auto field_data = std::move(pending).get();
+                auto current = std::exchange(
+                    pending, folly::SemiFuture<FieldDataPtr>::makeEmpty());
+                auto field_data = std::move(current).get();
                 auto decoded = now_ns();
                 stopped = visitor(std::move(field_data)) == VisitControl::Stop;
                 auto consumed = now_ns() - decoded;
@@ -2494,8 +2497,8 @@ VisitFieldDataFromManifestPaged(
                       error.what());
         }
         auto chunk_rows = chunk_rows_result.ValueOrDie();
-        int64_t segment_total_rows =
-            std::accumulate(chunk_rows.begin(), chunk_rows.end(), int64_t{0});
+        int64_t segment_total_rows = static_cast<int64_t>(
+            std::accumulate(chunk_rows.begin(), chunk_rows.end(), uint64_t{0}));
         LOG_DEBUG(
             "[StorageV3] segment number of rows is: {} first chunk rows "
             "is {}",
@@ -3124,8 +3127,8 @@ CacheRawDataAndFillMissing(const MemFileManagerImplPtr& file_manager,
 int64_t
 ExtractGroupIdFromPath(const std::string& path) {
     // find second last of / to get group_id
-    size_t last_slash = path.find_last_of("/");
-    size_t second_last_slash = path.find_last_of("/", last_slash - 1);
+    size_t last_slash = path.find_last_of('/');
+    size_t second_last_slash = path.find_last_of('/', last_slash - 1);
     return std::stol(
         path.substr(second_last_slash + 1, last_slash - second_last_slash - 1));
 }

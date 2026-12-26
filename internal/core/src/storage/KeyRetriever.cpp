@@ -248,12 +248,12 @@ DecodeKeyMetadata(const std::string& key_metadata) {
     };
     auto context = std::make_shared<OwnedContext>();
     try {
-        auto first_pos = key_metadata.find("_");
+        auto first_pos = key_metadata.find('_');
         if (first_pos == std::string::npos) {
             return nullptr;
         }
 
-        auto second_pos = key_metadata.find("_", first_pos + 1);
+        auto second_pos = key_metadata.find('_', first_pos + 1);
         if (second_pos == std::string::npos) {
             return nullptr;
         }

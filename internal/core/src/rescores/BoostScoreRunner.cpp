@@ -223,7 +223,7 @@ ComputeFunctionScores(exec::ExecContext* exec_context,
                 continue;
             }
             if (!output_scores[i].has_value()) {
-                output_scores[i] = scorer_scores[i].value();
+                output_scores[i] = scorer_scores[i];
             } else {
                 output_scores[i] =
                     function_score_merge(output_scores[i].value(),

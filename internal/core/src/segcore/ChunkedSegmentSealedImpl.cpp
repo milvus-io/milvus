@@ -3262,7 +3262,7 @@ ChunkedSegmentSealedImpl::LoadColumnGroups(
     const auto needed_columns = schema_snapshot->GetExternalColumnNames();
     const auto reader = std::shared_ptr<milvus_storage::api::Reader>(
         milvus_storage::api::Reader::create(column_groups,
-                                            /*arrow_schema=*/nullptr,
+                                            /*schema=*/nullptr,
                                             needed_columns,
                                             properties));
     storage::SetManifestKeyRetriever(
@@ -6860,7 +6860,7 @@ ChunkedSegmentSealedImpl::bulk_subscript_text_views_async_from_state(
     return std::move(pending).deferValue(
         [result = std::move(result),
          positions = std::move(positions),
-         snapshot](milvus_storage::lob_column::LobBatchViews&& texts) mutable {
+         snapshot](milvus_storage::lob_column::LobBatchViews texts) mutable {
             AssertInfo(texts.values.size() == positions.size(),
                        "TEXT batch returned an unexpected row count");
             for (size_t i = 0; i < positions.size(); ++i)
@@ -8686,8 +8686,8 @@ ChunkedSegmentSealedImpl::resolve_field_data_warmup_policy(
 
     if (is_vector && !has_index) {
         auto [has_index_warmup, index_warmup_policy] =
-            schema_snapshot->CollectionWarmupPolicy(/*is_vector=*/true,
-                                                    /*is_index=*/true);
+            schema_snapshot->CollectionWarmupPolicy(/*vector=*/true,
+                                                    /*index=*/true);
         if (has_index_warmup) {
             return index_warmup_policy;
         }
@@ -8706,7 +8706,7 @@ ChunkedSegmentSealedImpl::resolve_field_data_warmup_policy(
     }
 
     auto [has_field_warmup, field_warmup_policy] =
-        schema_snapshot->WarmupPolicy(field_id, is_vector, /*is_index=*/false);
+        schema_snapshot->WarmupPolicy(field_id, is_vector, /*index=*/false);
     return has_field_warmup ? field_warmup_policy : "";
 }
 
@@ -10421,7 +10421,7 @@ ChunkedSegmentSealedImpl::StageLoadDiff(
                 {.talon_stage = milvus::storage::kTalonStageLoadOpen});
             auto column_groups = segment_load_info.GetColumnGroups();
             auto arrow_schema = schema_snapshot->ConvertToLoonArrowSchema(
-                /*text_lob_as_binary=*/true);
+                /*lob=*/true);
             auto needed_columns = std::make_shared<std::vector<std::string>>();
             for (const auto& field_id : schema_snapshot->get_field_ids()) {
                 needed_columns->push_back(std::to_string(field_id.get()));

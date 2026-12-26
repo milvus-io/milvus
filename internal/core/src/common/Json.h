@@ -234,7 +234,7 @@ class Json {
     }
 
     operator std::string_view() const {
-        return data_;
+        return std::string_view(data_.data(), data_.size());
     }
 
     value_result<document>
@@ -246,8 +246,8 @@ class Json {
 
         // it's always safe to add the padding,
         // as we have allocated the memory with this padding
-        auto doc =
-            parser.iterate(data_, data_.size() + simdjson::SIMDJSON_PADDING);
+        auto doc = parser.iterate(std::string_view(data_.data(), data_.size()),
+                                  data_.size() + simdjson::SIMDJSON_PADDING);
         if (doc.error() != simdjson::SUCCESS) {
             ThrowInfo(SimdjsonParseErrorToErrorCode(doc.error()),
                       "failed to parse the json {}: {}",
@@ -435,7 +435,7 @@ class Json {
 
     std::string_view
     data() const {
-        return data_;
+        return std::string_view(data_.data(), data_.size());
     }
 
     const char*

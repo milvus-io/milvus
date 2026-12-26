@@ -53,6 +53,8 @@ future_create_test_case(int interval, int loop_cnt, int case_no) {
                 case 4:
                     throw milvus::SegcoreError(milvus::FieldNotLoaded,
                                                "case 4");
+                default:
+                    break;
             }
             return new int(case_no);
         });

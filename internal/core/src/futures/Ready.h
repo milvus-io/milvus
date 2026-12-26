@@ -76,7 +76,7 @@ class Ready {
     }
 
     /// @brief register a callback into Ready if value is not ready, otherwise call it directly.
-    template <typename Fn, typename = std::enable_if<std::is_invocable_v<Fn>>>
+    template <typename Fn, typename = std::enable_if_t<std::is_invocable_v<Fn>>>
     void
     callOrRegisterCallback(Fn&& fn) {
         mutex_.lock();
