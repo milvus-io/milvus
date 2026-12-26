@@ -12,8 +12,10 @@ import (
 )
 
 func TestDataViewRetentionSkipsLockedCollections(t *testing.T) {
+	// The first manager may initialize process-wide config watchers. Keep
+	// their network I/O outside the synctest bubble even in a shuffled run.
+	m := newManager(t.Context(), &fakeDataViewCatalog{}, nil)
 	synctest.Test(t, func(t *testing.T) {
-		m := newManager(t.Context(), &fakeDataViewCatalog{}, nil)
 		for _, event := range []CreateCollectionDataViewEvent{
 			{CollectionID: 1, VChannels: []string{"other_1v0"}, TransformStarts: map[string]uint64{"other_1v0": 10}},
 			{CollectionID: 2, VChannels: []string{"p_2v0"}, TransformStarts: map[string]uint64{"p_2v0": 20}},
@@ -52,8 +54,8 @@ func TestDataViewRetentionOldestVersion(t *testing.T) {
 		for _, channel := range channels {
 			view.Shards = append(view.Shards, &viewpb.DataViewOfShard{Vchannel: channel, GrowingTransformStartAfterTimetick: w, CompactedTransformStartAfterTimetick: a})
 		}
-		entry := &versionEntry{view: view, refs: &versionRefCounter{}}
-		state.versions[protoVersionToStruct(view.DataVersion)] = entry
+		entry := newVersionEntry(view)
+		state.putVersionLocked(entry)
 		if state.latest == nil || compareDataVersion(view.DataVersion, state.latest.view.DataVersion) > 0 {
 			state.latest = entry
 		}
@@ -63,6 +65,9 @@ func TestDataViewRetentionOldestVersion(t *testing.T) {
 	add(1, 2, 0, 100, 80, "p_1v0", "other_1v1")
 	add(2, 1, 0, 70, 60, "p_2v0")
 	check := func(want uint64) {
+		ts, found, busy := m.MinTransformStart(1, "p_1v0")
+		require.True(t, found && !busy)
+		require.Equal(t, want, ts)
 		require.Equal(t, map[string]uint64{"p_1v0": want, "p_2v0": 60}, m.DataViewRetention("p"))
 	}
 	m.states[3] = newCollectionState(3)
@@ -108,4 +113,87 @@ func TestDataViewRetentionFailedRecoveryBootstrap(t *testing.T) {
 	_, err = m.OnCreateCollection(t.Context(), CreateCollectionDataViewEvent{CollectionID: 1, VChannels: []string{"p_1v0"}, TransformStarts: map[string]uint64{"p_1v0": 10}})
 	require.NoError(t, err)
 	require.Equal(t, map[string]uint64{"p_1v0": 10, "p_2v0": 100}, m.DataViewRetention("p"))
+}
+
+func TestRetainedVersionQueries(t *testing.T) {
+	m := newManager(t.Context(), &fakeDataViewCatalog{}, nil)
+	state := newCollectionState(1)
+	m.states[1] = state
+	add := func(v, manifest int64, w, a uint64) *versionEntry {
+		view := &viewpb.DataViewOfCollection{
+			CollectionId: 1, DataVersion: version(v, 0),
+			Shards: []*viewpb.DataViewOfShard{{
+				Vchannel: "v", GrowingTransformStartAfterTimetick: w, CompactedTransformStartAfterTimetick: a,
+				Partitions: []*viewpb.DataViewOfPartition{{
+					SegmentIds: []int64{10, 100 + v}, SegmentManifestVersions: []int64{manifest, 0},
+				}},
+			}, {Vchannel: "empty", GrowingTransformStartAfterTimetick: 500, CompactedTransformStartAfterTimetick: 1}},
+		}
+		entry := newVersionEntry(view)
+		state.putVersionLocked(entry)
+		state.latest = entry
+		return entry
+	}
+	latest := add(3, 3, 40, 30)
+	old := add(1, 0, 20, 10)
+	old.isTombstone = true
+	add(2, 3, 35, 25)
+	state.latest = latest
+	check := func(collection, segment, want int64, found, busy bool) {
+		t.Helper()
+		v, ok, locked := m.MinManifestVersion(collection, segment)
+		require.Equal(t, want, v)
+		require.Equal(t, found, ok)
+		require.Equal(t, busy, locked)
+	}
+	check(1, 10, 0, true, false)
+	check(1, 101, 0, true, false)
+	check(1, 99, 0, false, false)
+	check(2, 10, 0, false, false)
+	require.NotContains(t, m.ReferencedSegments(), int64(101))
+	ids, busy := m.ReferencedSegmentsNonBlocking()
+	require.Empty(t, busy)
+	require.Contains(t, ids, int64(101))
+	require.True(t, m.HasLaggingManifest(-1, func(id int64) (int64, bool) { return 3, true }))
+	require.False(t, m.HasLaggingManifest(2, nil))
+	require.True(t, m.HasLaggingManifest(1, func(int64) (int64, bool) { return 0, false }))
+	require.NoError(t, m.GarbageCollect(t.Context(), 1, 2))
+	calls := map[int64]int{}
+	current := func(id int64) (int64, bool) {
+		require.True(t, state.mu.TryLock())
+		state.mu.Unlock()
+		require.True(t, m.mu.TryLock())
+		m.mu.Unlock()
+		calls[id]++
+		return map[int64]int64{10: 3}[id], true
+	}
+	require.False(t, m.HasLaggingManifest(-1, current))
+	require.Equal(t, map[int64]int{10: 1, 102: 1, 103: 1}, calls)
+	require.NoError(t, m.GarbageCollect(t.Context(), 1, 1))
+	check(1, 10, 3, true, false)
+	check(1, 103, 0, true, false)
+	check(1, 102, 0, false, false)
+	require.False(t, m.HasLaggingManifest(1, current))
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	check(1, 10, 0, false, true)
+	require.True(t, m.RetainsBefore(1, version(1, 0)))
+	require.True(t, m.HasLaggingManifest(-1, nil))
+	require.True(t, m.HasLaggingManifest(1, nil))
+	_, busy = m.ReferencedSegmentsNonBlocking()
+	require.Contains(t, busy, int64(1))
+}
+
+func TestMinTransformStartUnavailable(t *testing.T) {
+	m := newManager(t.Context(), &fakeDataViewCatalog{}, nil)
+	m.states[1] = newCollectionState(1)
+	for _, id := range []int64{1, 2} {
+		_, ok, busy := m.MinTransformStart(id, "missing")
+		require.False(t, ok || busy)
+	}
+	m.states[1].mu.Lock()
+	defer m.states[1].mu.Unlock()
+	_, ok, busy := m.MinTransformStart(1, "v")
+	require.False(t, ok)
+	require.True(t, busy)
 }

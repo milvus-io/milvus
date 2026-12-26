@@ -39,7 +39,6 @@ import (
 	"github.com/milvus-io/milvus/internal/util/schemautil"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
-	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
@@ -76,7 +75,11 @@ type createCollectionTask struct {
 // incremented during validation. Called when the task fails before Broadcast.
 func (t *createCollectionTask) releaseFileResources() {
 	if len(t.heldFileResourceIds) > 0 {
-		t.meta.DecFileResourceRefCnt(t.heldFileResourceIds)
+		if t.fromSnapshot {
+			rollbackAlterCollectionFileResourceRefs(t.ctx, t.meta, t.header.CollectionId, t.heldFileResourceIds)
+		} else {
+			t.meta.DecFileResourceRefCnt(t.heldFileResourceIds)
+		}
 		t.heldFileResourceIds = nil
 	}
 }
@@ -292,7 +295,12 @@ func (t *createCollectionTask) admitCollectionAnalyzers(ctx context.Context, sch
 	if len(schema.FileResourceIds) > 0 {
 		// Bind file resources to collection lifecycle: refCnt++ now, refCnt-- on
 		// drop. Under ddLock, atomic with RemoveFileResource. See #48612.
-		if err := reserveFileResourceRefs(t.meta, schema.FileResourceIds); err != nil {
+		if t.fromSnapshot {
+			err = reserveAlterCollectionFileResourceRefs(t.meta, t.header.CollectionId, schema.FileResourceIds)
+		} else {
+			err = reserveFileResourceRefs(t.meta, schema.FileResourceIds)
+		}
+		if err != nil {
 			return err
 		}
 		t.heldFileResourceIds = schema.FileResourceIds
@@ -813,8 +821,8 @@ func (t *createCollectionTask) validateIfCollectionExists(ctx context.Context) e
 
 	// A restoring target reserves its name even though public metadata reads
 	// hide it until data publication completes.
-	if existing, err := t.meta.GetCollectionByName(ctx, t.Req.GetDbName(), t.Req.GetCollectionName(), typeutil.MaxTimestamp, true); err == nil && existing.State == etcdpb.CollectionState_CollectionRestoring {
-		return merr.WrapErrParameterInvalidMsg("collection %s is being restored", t.Req.GetCollectionName())
+	if existing, err := t.meta.GetCollectionByName(ctx, t.Req.GetDbName(), t.Req.GetCollectionName(), typeutil.MaxTimestamp, true); err == nil && existing.IsRestoreTarget() {
+		return merr.WrapErrParameterInvalidMsg("collection %s is reserved by a restore", t.Req.GetCollectionName())
 	}
 	// Check if the collection already exists.
 	existedCollInfo, err := t.meta.GetCollectionByName(ctx, t.Req.GetDbName(), t.Req.GetCollectionName(), typeutil.MaxTimestamp, false)

@@ -3225,6 +3225,24 @@ func Test_dropCollectionTask_PreExecute(t *testing.T) {
 	assert.NoError(t, err)
 }
 
+func TestDropCollectionForwardsCacheMiss(t *testing.T) {
+	mockey.PatchConvey("unavailable restore targets are still droppable", t, func() {
+		get := mockey.Mock((*MetaCache).GetCollectionID).Return(int64(0), merr.ErrCollectionNotFound).Build()
+		type mixCoordTarget struct{ types.MixCoordClient }
+		forward := mockey.Mock((*mixCoordTarget).DropCollection).Return(merr.Success(), nil).Build()
+		task := &DropCollectionTask{mixCoord: &mixCoordTarget{}, DropCollectionRequest: &milvuspb.DropCollectionRequest{CollectionName: "hidden"}}
+		task.MetaCache = &MetaCache{}
+		for _, err := range []error{merr.ErrCollectionNotFound, merr.ErrDatabaseNotFound, nil} {
+			get.Return(int64(0), err)
+			require.NoError(t, task.PreExecute(t.Context()))
+			require.NoError(t, task.Execute(t.Context()))
+		}
+		get.Return(int64(0), merr.ErrServiceUnavailable)
+		require.ErrorIs(t, task.PreExecute(t.Context()), merr.ErrServiceUnavailable)
+		require.Equal(t, 3, forward.Times())
+	})
+}
+
 func Test_dropCollectionTask_Execute(t *testing.T) {
 	mockRC := mocks.NewMockMixCoordClient(t)
 	mockRC.On("DropCollection",

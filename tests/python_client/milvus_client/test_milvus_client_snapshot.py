@@ -3818,7 +3818,7 @@ class TestMilvusClientSnapshotLifecycle(TestMilvusClientSnapshotBase):
         """
         target: test dropping the target collection while restore is still in progress
         method: start restore -> immediately drop the target collection -> check restore state
-        expected: restore job should eventually fail; no resource leak
+        expected: drop succeeds and the name can be reused while the old job drains
         """
         client = self._client()
         collection_name = cf.gen_collection_name_by_testcase_name()
@@ -3842,45 +3842,20 @@ class TestMilvusClientSnapshotLifecycle(TestMilvusClientSnapshotBase):
         # 2. Start restore
         job_id, _ = self.restore_snapshot(client, snapshot_name, collection_name, restored_collection_name)
 
-        # 3. Immediately drop the target collection while restore is in progress
-        drop_res, is_succ = self.drop_collection(
-            client,
-            restored_collection_name,
-            timeout=30,
-            check_task=CheckTasks.check_nothing,
-        )
-        if not is_succ:
-            log.info(f"Drop target collection during restore: {drop_res}")
-
-        # 4. Wait and check restore state - should eventually reach terminal state
-        timeout = 120
-        start_time = time.time()
-        final_state = None
-        while time.time() - start_time < timeout:
-            state, _ = self.get_restore_snapshot_state(client, job_id)
-            final_state = state.state
-            if final_state in ("RestoreSnapshotCompleted", "RestoreSnapshotFailed"):
-                break
-            time.sleep(2)
-
-        log.info(f"Restore final state after dropping target collection: {final_state}")
-        # The restore should reach a terminal state (not hang forever)
-        assert final_state in ("RestoreSnapshotCompleted", "RestoreSnapshotFailed"), (
-            f"Restore job should reach terminal state, got: {final_state}"
-        )
-
-        # 5. Log collection state for diagnostics (existence is timing-dependent)
+        # Drop can race completion. The name must be reusable in either order.
+        self.drop_collection(client, restored_collection_name, timeout=30)
         collections, _ = self.list_collections(client)
-        log.info(f"Collections after race (target may or may not exist): {collections}")
+        assert restored_collection_name not in collections
+        replacement, _ = self.restore_snapshot(client, snapshot_name, collection_name, restored_collection_name)
+        assert replacement != job_id
+        wait_for_restore_terminal(self, client, job_id, timeout=120)
+        wait_for_restore_complete(self, client, replacement, timeout=120)
+        self.load_collection(client, restored_collection_name)
+        rows, _ = self.query(client, restored_collection_name, filter="id >= 0", output_fields=["count(*)"])
+        assert rows[0]["count(*)"] == default_nb
 
-        # Cleanup
         self.drop_snapshot(client, snapshot_name, collection_name)
-        self.drop_collection(
-            client,
-            restored_collection_name,
-            timeout=30,
-            check_task=CheckTasks.check_nothing,
-        )
+        self.drop_collection(client, restored_collection_name)
 
     @pytest.mark.tags(CaseLabel.L2)
     def test_snapshot_rename_source_collection(self):

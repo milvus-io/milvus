@@ -228,10 +228,9 @@ func TestNewCopySegmentTask(t *testing.T) {
 func TestCopySegmentTask_CleanupUsesTargetManager(t *testing.T) {
 	sourceCM := &copySegmentChunkManagerTarget{}
 	targetCM := &copySegmentChunkManagerTarget{}
-	var sourceRemovedFiles, targetRemovedFiles [][]string
-	mockRemove := mockey.Mock((*copySegmentChunkManagerTarget).MultiRemove).To(
-		func(cm *copySegmentChunkManagerTarget, _ context.Context, filePaths []string) error {
-			removed := append([]string(nil), filePaths...)
+	var sourceRemovedFiles, targetRemovedFiles []string
+	mockRemove := mockey.Mock((*copySegmentChunkManagerTarget).Remove).To(
+		func(cm *copySegmentChunkManagerTarget, _ context.Context, removed string) error {
 			if cm == sourceCM {
 				sourceRemovedFiles = append(sourceRemovedFiles, removed)
 			} else {
@@ -315,13 +314,13 @@ func TestCopySegmentTask_CleanupUsesTargetManager(t *testing.T) {
 	assert.Empty(t, task.(*CopySegmentTask).copiedFiles)
 	copyTask := manager.Get(task.GetTaskID()).(*CopySegmentTask)
 	assert.Len(t, copyTask.copiedFiles, 1)
-	copyTask.CleanupCopiedFiles()
+	assert.NoError(t, copyTask.CleanupCopiedFiles())
 
 	assert.Empty(t, sourceRemovedFiles)
 	assert.Len(t, targetRemovedFiles, 1)
-	assert.Len(t, targetRemovedFiles[0], 1)
+
 	assert.Len(t, copyCalls, 2)
-	assert.Equal(t, copyCalls[0].dstObject, targetRemovedFiles[0][0])
+	assert.Equal(t, copyCalls[0].dstObject, targetRemovedFiles[0])
 }
 
 func TestCopySegmentTask_CopySegmentsAllowsManifestOnlyStorageV3(t *testing.T) {
@@ -724,10 +723,10 @@ func TestCopySegmentTask_CleanupCopiedFiles(t *testing.T) {
 			if scenario == "empty" {
 				files, expected = nil, nil
 			}
-			defer mockey.Mock((*copySegmentChunkManagerTarget).MultiRemove).To(
-				func(_ *copySegmentChunkManagerTarget, _ context.Context, removed []string) error {
+			defer mockey.Mock((*copySegmentChunkManagerTarget).Remove).To(
+				func(_ *copySegmentChunkManagerTarget, _ context.Context, removed string) error {
+					assert.Equal(t, expected[calls], removed)
 					calls++
-					assert.Equal(t, expected, removed)
 					if scenario == "remove failure" {
 						return errors.New("cleanup failed")
 					}
@@ -736,17 +735,26 @@ func TestCopySegmentTask_CleanupCopiedFiles(t *testing.T) {
 			manager, original := newTask(targetCM)
 			manager.Update(original.GetTaskID(), UpdateCopiedFiles(files))
 			task := manager.Get(original.GetTaskID()).(*CopySegmentTask)
-			assert.NotPanics(t, task.CleanupCopiedFiles)
+			err := task.CleanupCopiedFiles()
+			if scenario == "remove failure" {
+				assert.ErrorContains(t, err, "cleanup failed")
+			} else {
+				assert.NoError(t, err)
+			}
 			switch scenario {
 			case "repeat":
-				task.CleanupCopiedFiles()
+				assert.NoError(t, task.CleanupCopiedFiles())
 				assert.Equal(t, 2, calls)
 			case "empty":
 				assert.Zero(t, calls)
 			default:
-				assert.Equal(t, 1, calls)
+				assert.Equal(t, 2, calls)
 			}
-			assert.Equal(t, files, task.copiedFiles, "cleanup keeps the manager-owned inventory")
+			if scenario == "remove failure" {
+				assert.Equal(t, expected, task.copiedFiles)
+			} else {
+				assert.Empty(t, task.copiedFiles)
+			}
 		})
 	}
 
@@ -755,9 +763,9 @@ func TestCopySegmentTask_CleanupCopiedFiles(t *testing.T) {
 			t.Run(root, func(t *testing.T) {
 				targetCM := &copySegmentChunkManagerTarget{}
 				var removed []string
-				defer mockey.Mock((*copySegmentChunkManagerTarget).MultiRemove).To(
-					func(_ *copySegmentChunkManagerTarget, _ context.Context, files []string) error {
-						removed = append([]string(nil), files...)
+				defer mockey.Mock((*copySegmentChunkManagerTarget).Remove).To(
+					func(_ *copySegmentChunkManagerTarget, _ context.Context, file string) error {
+						removed = append(removed, file)
 						return nil
 					}).Build().UnPatch()
 				manager, task := newTask(targetCM)
@@ -775,23 +783,23 @@ func TestCopySegmentTask_CleanupCopiedFiles(t *testing.T) {
 				}
 				manager.Update(task.GetTaskID(), UpdateCopiedFiles(append([]string{lob, otherPartitionLOB, lob}, private...)))
 				task = manager.Get(task.GetTaskID()).(*CopySegmentTask)
-				task.CleanupCopiedFiles()
+				assert.NoError(t, task.CleanupCopiedFiles())
 				assert.Equal(t, private, removed)
-				assert.Len(t, task.copiedFiles, 7, "cleanup must not mutate the manager-owned file list")
+				assert.Empty(t, task.copiedFiles)
 			})
 		}
 	})
 
 	t.Run("only shared LOBs", func(t *testing.T) {
 		targetCM := &copySegmentChunkManagerTarget{}
-		defer mockey.Mock((*copySegmentChunkManagerTarget).MultiRemove).To(
-			func(_ *copySegmentChunkManagerTarget, _ context.Context, _ []string) error {
+		defer mockey.Mock((*copySegmentChunkManagerTarget).Remove).To(
+			func(_ *copySegmentChunkManagerTarget, _ context.Context, _ string) error {
 				t.Fatal("shared LOBs must never enter task deletion")
 				return nil
 			}).Build().UnPatch()
 		manager, task := newTask(targetCM)
 		manager.Update(task.GetTaskID(), UpdateCopiedFiles([]string{"files/insert_log/444/555/lobs/101/_data/shared.vx"}))
-		manager.Get(task.GetTaskID()).(*CopySegmentTask).CleanupCopiedFiles()
+		assert.NoError(t, manager.Get(task.GetTaskID()).(*CopySegmentTask).CleanupCopiedFiles())
 	})
 
 	t.Run("failed task preserves completed task's shared LOB", func(t *testing.T) {
@@ -818,7 +826,7 @@ func TestCopySegmentTask_CleanupCopiedFiles(t *testing.T) {
 		manager.Update(1001, UpdateCopiedFiles([]string{lobPaths[1], private}), UpdateState(datapb.ImportTaskStateV2_Failed))
 		failed := manager.Get(1001).(*CopySegmentTask)
 		for i := 0; i < 2; i++ {
-			failed.CleanupCopiedFiles()
+			assert.NoError(t, failed.CleanupCopiedFiles())
 			exists, err := cm.Exist(ctx, lobPaths[0])
 			assert.NoError(t, err)
 			assert.True(t, exists)
@@ -1045,5 +1053,28 @@ func TestImportTaskGetResource(t *testing.T) {
 		assert.Equal(t, priced, NewL0ImportTask(importReq, manager, nil, nil, priced).Clone().GetResource())
 		assert.Equal(t, priced, NewPreImportTask(preimportReq, manager, nil, priced).Clone().GetResource())
 		assert.Equal(t, priced, NewL0PreImportTask(preimportReq, manager, nil, priced).Clone().GetResource())
+	}
+}
+
+func TestUpdateCopyFailureManifestStatus(t *testing.T) {
+	for _, tc := range []struct {
+		err       error
+		permanent bool
+	}{
+		{objectstorage.ErrLoonPermanent, true},
+		{merr.WrapErrStorage(objectstorage.ErrLoonPermanent, "read manifest"), true},
+		{objectstorage.ErrLoonTransient, false},
+		{merr.WrapErrStorage(objectstorage.ErrLoonTransient, "read manifest"), false},
+		{merr.WrapErrStorage(errors.New("unknown"), "read manifest"), false},
+		{errors.Join(objectstorage.ErrLoonPermanent, objectstorage.ErrLoonTransient), false},
+	} {
+		task := &CopySegmentTask{}
+		UpdateCopyFailure(tc.err)(task)
+		got := merr.Error(task.GetFailureStatus())
+		assert.Error(t, got)
+		assert.Equal(t, tc.permanent, errors.Is(got, merr.ErrDataIntegrity), tc.err.Error())
+		if !tc.permanent {
+			assert.Equal(t, merr.Status(tc.err).GetCode(), task.GetFailureStatus().GetCode())
+		}
 	}
 }

@@ -225,17 +225,25 @@ as before; they are recovery positions, not proof of this Flush's completion.
 
 ## Snapshot API Completion
 
-CreateSnapshot broadcasts with `AckSyncUp` to every collection VChannel plus
+CreateSnapshot broadcasts with `BARRIER` to every collection VChannel plus
 CChannel under the existing collection/snapshot resource locks. The append
 interceptor fences segment allocation, and business-channel consuming-side Acks
 wait for earlier L1 final commits and L0 output/registration. L0 treats each
 CreateSnapshot as a hard batch boundary, including requests behind active work.
 
-The all-Ack callback derives each channel's snapshot position from that channel's
-broadcast append result and excludes CChannel. The shared WAL recovery checkpoint
-is not the snapshot cut. Snapshot generation receives these positions explicitly;
-it neither calls Flush RPC nor waits for DataCoord channel checkpoints. Existing
-compaction protection and snapshot publication remain in the snapshot manager.
+Each cluster persists its own business ACK position and `AckDataVersion`.
+The broadcaster holds those DataView references through durable TOMBSTONE
+and reattaches them before GC on restart. AckAll excludes CChannel and reads
+each shard at the pinned manifest revisions. Its L0 window runs from the
+minimum of the shard's growing and compacted Transform starts through its
+local ACK TimeTick. Earlier CommitImport callbacks can publish bases after
+the pin, so AckAll includes those bases once, excluding retired partitions,
+truncated data and descendants already represented by pinned parents.
+
+The primary assigns the snapshot ID before broadcast. Replaying the same
+committed generation completes the callback without rewriting its files.
+Legacy SYNC_UP or zero-ID records use the previous position-based generator.
+See the [snapshot replication design](../20261221-snapshot-cdc-replication.md).
 
 ## Truncate and partition drop
 

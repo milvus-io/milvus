@@ -19,6 +19,15 @@ Milvus supports multi-cluster WAL replication via a star topology: one PRIMARY c
 
 ## Message-Level Replication Skip
 
+CreateSnapshot, DropSnapshot and in-cluster RestoreSnapshot use a stable
+snapshot generation across clusters. On RestoreSnapshot the secondary maps
+`Collection.PhysicalChannelNames` and `Collection.VirtualChannelNames`, keeps
+`CollectionHeader` intact and derives start positions from its own WAL append
+results. Each cluster pins and copies from its local snapshot. External restore
+is restricted to standalone clusters and sets `_ur`. See [restore ordering and
+recovery](../message/message-semantic-collection.md#restore-ordering-and-recovery)
+for the shared source locks, callback retries and failed-target cleanup.
+
 Some DDL/control messages cannot be safely replayed on a SECONDARY until their replay contract is deterministic across clusters. Producers mark those concrete WAL messages with the `Unreplicable` (`_ur`) message property. The CDC sender treats them like ignored messages and advances replication progress without sending them. The SECONDARY replicate interceptor also ignores replicated messages that carry `_ur`, which protects mixed-version or already-forwarded traffic.
 
 This is a **message property**, not a static `MessageType` rule. Future support for one of these DDLs should stop setting `_ur` on newly generated messages; old WAL messages that already carry `_ur` remain skipped for rolling-upgrade compatibility.

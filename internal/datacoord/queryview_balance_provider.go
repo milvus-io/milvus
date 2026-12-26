@@ -65,7 +65,13 @@ func (s *Server) BroadcastDataViews() broadcaster.DataViewSource {
 
 func (s *Server) refreshBroadcastDataView(ctx context.Context, collectionID int64) (dataview.DataViewRef, error) {
 	// A replicated shard may arrive before collection creation is published.
-	if !s.meta.GetCollection(collectionID).IsCreated() {
+	coll := s.meta.GetCollection(collectionID)
+	if coll != nil && (coll.IsRestoreFailed() || coll.IsDropped()) {
+		// Pin only the existing view. Recomputing from partial copies would
+		// publish uncommitted data and could block the shard ACK queue.
+		return s.dataViewManager.Latest(ctx, collectionID)
+	}
+	if !coll.IsCreated() {
 		return nil, merr.WrapErrServiceNotReadyMsg("waiting for collection %d publication before pinning DataView", collectionID)
 	}
 	return s.refreshImportDataView(ctx, collectionID)

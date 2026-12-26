@@ -28,7 +28,15 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
+
+func TestLocalChunkManagerCopyMissingSource(t *testing.T) {
+	root := t.TempDir()
+	cm := NewLocalChunkManager(objectstorage.RootPath(root))
+	err := cm.Copy(t.Context(), filepath.Join(root, "missing"), filepath.Join(root, "target"))
+	require.ErrorIs(t, err, merr.ErrIoKeyNotFound)
+}
 
 func TestLocalChunkManagerWriteReplacesAtomically(t *testing.T) {
 	root := t.TempDir()

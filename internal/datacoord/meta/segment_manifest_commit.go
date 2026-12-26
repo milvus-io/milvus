@@ -118,8 +118,8 @@ const (
 	// SegmentIndexUpsert projects a worker result into memory and retires the
 	// etcd task row while the manifest revision publishes its artifact.
 	SegmentIndexUpsert SegmentIndexMutationType = iota + 1
-	// SegmentIndexRemove deletes the record, retiring an artifact the manifest
-	// revision retracts.
+	// SegmentIndexRemove retires an artifact. A retraction can leave a
+	// deleted record until the last reader of the old revision releases it.
 	SegmentIndexRemove
 	// SegmentIndexBackfill copies an existing finished artifact into _index,
 	// publishes its destination layout and retires its historical catalog row.
@@ -140,6 +140,9 @@ type SegmentIndexMutation struct {
 	// record from. Required for SegmentIndexUpsert, rejected for
 	// SegmentIndexRemove and SegmentIndexBackfill.
 	FinishedTask *workerpb.IndexTaskInfo
+	// Tombstone preserves the physical file inventory across restart. Only
+	// SegmentIndexRemove may stage it with the new manifest pointer.
+	Tombstone *model.SegmentIndex
 }
 
 // stagedSegmentIndexMutation carries a SegmentIndex change from its projection

@@ -323,7 +323,7 @@ func (lcm *LocalChunkManager) Copy(ctx context.Context, srcFilePath string, dstF
 	// Read source file
 	srcFile, err := Open(srcFilePath)
 	if err != nil {
-		return merr.WrapErrIoFailed(srcFilePath, err)
+		return merr.Wrapf(err, "failed to open source file %s", srcFilePath)
 	}
 	defer srcFile.Close()
 

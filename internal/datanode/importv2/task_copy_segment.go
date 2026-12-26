@@ -19,18 +19,22 @@ package importv2
 import (
 	"context"
 	"fmt"
+	"os"
 	"path"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/cockroachdb/errors"
 	"github.com/samber/lo"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/util/hookutil"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
+	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 	objectstore "github.com/milvus-io/milvus/pkg/v3/objectstorage/store"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
@@ -40,15 +44,24 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
+// Copy-on-write task snapshots share one lifetime. Drop serializes with
+// submission and waits without holding the TaskManager lock used by workers.
+type copyAttempt struct {
+	mu   sync.Mutex
+	done chan struct{}
+}
+
 // CopySegmentTask manages the copying of multiple segment pairs from source to target.
 type CopySegmentTask struct {
-	ctx            context.Context                     // Context for cancellation and timeout
-	cancel         context.CancelFunc                  // Cancel function for aborting task execution
-	jobID          int64                               // Parent job ID for tracking related tasks
-	taskID         int64                               // Unique task ID assigned by DataCoord
-	collectionID   int64                               // Target collection ID
-	partitionIDs   []int64                             // Target partition IDs (deduplicated from targets)
-	state          datapb.ImportTaskStateV2            // Current task state (Pending/InProgress/Completed/Failed)
+	attempt        *copyAttempt
+	ctx            context.Context          // Context for cancellation and timeout
+	cancel         context.CancelFunc       // Cancel function for aborting task execution
+	jobID          int64                    // Parent job ID for tracking related tasks
+	taskID         int64                    // Unique task ID assigned by DataCoord
+	collectionID   int64                    // Target collection ID
+	partitionIDs   []int64                  // Target partition IDs (deduplicated from targets)
+	state          datapb.ImportTaskStateV2 // Current task state (Pending/InProgress/Completed/Failed)
+	failureStatus  *commonpb.Status
 	reason         string                              // Failure reason if state is Failed
 	slots          int64                               // Resource slots allocated for this task
 	resource       taskcommon.Resource                 // cpu/memory estimated by DataCoord
@@ -118,6 +131,7 @@ func NewCopySegmentTask(
 
 	// Step 3: Create task with all components
 	task := &CopySegmentTask{
+		attempt:        &copyAttempt{},
 		ctx:            ctx,
 		cancel:         cancel,
 		jobID:          req.GetJobID(),
@@ -181,6 +195,26 @@ func (t *CopySegmentTask) GetReason() string {
 	return t.reason
 }
 
+func (t *CopySegmentTask) GetTaskVersion() int64 {
+	return t.req.GetTaskVersion()
+}
+
+func (t *CopySegmentTask) GetFailureStatus() *commonpb.Status {
+	return t.failureStatus
+}
+
+// UpdateCopyFailure keeps the typed execution error in the manager-owned snapshot.
+func UpdateCopyFailure(err error) UpdateAction {
+	// Native sentinels lose their identity across the worker RPC. Preserve
+	// permanent failures for restore jobs that otherwise retry indefinitely.
+	if errors.Is(err, objectstorage.ErrLoonPermanent) && !errors.Is(err, objectstorage.ErrLoonTransient) {
+		err = merr.WrapErrDataIntegrity(err, "permanent storage manifest error")
+	}
+	return func(task Task) {
+		task.(*CopySegmentTask).failureStatus = merr.Status(err)
+	}
+}
+
 func (t *CopySegmentTask) GetSchema() *schemapb.CollectionSchema {
 	return nil // CopySegmentTask doesn't need schema (copies files directly)
 }
@@ -215,6 +249,7 @@ func (t *CopySegmentTask) Clone() Task {
 	copiedFiles := append([]string(nil), t.copiedFiles...)
 
 	return &CopySegmentTask{
+		attempt:        t.attempt,
 		ctx:            t.ctx,
 		cancel:         t.cancel,
 		jobID:          t.jobID,
@@ -223,6 +258,7 @@ func (t *CopySegmentTask) Clone() Task {
 		partitionIDs:   t.partitionIDs,
 		state:          t.state,
 		reason:         t.reason,
+		failureStatus:  typeutil.Clone(t.failureStatus),
 		slots:          t.slots,
 		resource:       t.resource,
 		segmentResults: results,
@@ -259,6 +295,14 @@ func (t *CopySegmentTask) GetSegmentResults() map[int64]*datapb.CopySegmentResul
 // a bounded worker. The orchestrator stays outside the import pool:
 // waiting inside that pool could occupy a slot needed by a preparation worker.
 func (t *CopySegmentTask) Execute() []*conc.Future[any] {
+	t.attempt.mu.Lock()
+	if t.attempt.done != nil || t.ctx.Err() != nil {
+		t.attempt.mu.Unlock()
+		return nil
+	}
+	done := make(chan struct{})
+	t.attempt.done = done
+	t.attempt.mu.Unlock()
 	mlog.Info(t.ctx, "start copy segment task", WrapLogFields(t)...)
 
 	// Step 1: Update task state to InProgress
@@ -270,22 +314,25 @@ func (t *CopySegmentTask) Execute() []*conc.Future[any] {
 	// Step 2: Validate input
 	if len(sources) == 0 {
 		reason := "no source segments to copy"
-		t.manager.Update(t.GetTaskID(), UpdateState(datapb.ImportTaskStateV2_Failed), UpdateReason(reason))
+		t.manager.Update(t.GetTaskID(), UpdateState(datapb.ImportTaskStateV2_Failed), UpdateReason(reason), UpdateCopyFailure(merr.WrapErrDataIntegrityMsg("%s", reason)))
+		close(done)
 		return nil
 	}
 	if len(sources) != len(targets) {
 		reason := fmt.Sprintf("source segments count (%d) does not match target segments count (%d)",
 			len(sources), len(targets))
-		t.manager.Update(t.GetTaskID(), UpdateState(datapb.ImportTaskStateV2_Failed), UpdateReason(reason))
+		t.manager.Update(t.GetTaskID(), UpdateState(datapb.ImportTaskStateV2_Failed), UpdateReason(reason), UpdateCopyFailure(merr.WrapErrDataIntegrityMsg("%s", reason)))
+		close(done)
 		return nil
 	}
 
 	finalizer := conc.Go(func() (any, error) {
+		defer close(done)
 		err := t.copySegments()
 		if err != nil {
 			t.cancel()
 			// Every stage has drained its workers and recorded confirmed writes.
-			t.manager.Update(t.GetTaskID(), UpdateState(datapb.ImportTaskStateV2_Failed), UpdateReason(err.Error()))
+			t.manager.Update(t.GetTaskID(), UpdateState(datapb.ImportTaskStateV2_Failed), UpdateReason(err.Error()), UpdateCopyFailure(err))
 		}
 		return nil, err
 	})
@@ -337,7 +384,7 @@ func (t *CopySegmentTask) copySegments() error {
 		source := sources[i]
 		if len(source.GetInsertBinlogs()) == 0 && len(source.GetDeltaBinlogs()) == 0 &&
 			(source.GetStorageVersion() < storage.StorageV3 || source.GetManifestPath() == "") {
-			return merr.WrapErrParameterInvalidMsg("no insert/delete binlogs for segment")
+			return merr.WrapErrDataIntegrityMsg("no insert/delete binlogs for segment")
 		}
 		if len(t.req.GetTargetIndexes()) > 0 {
 			targets[i] = proto.Clone(targets[i]).(*datapb.CopySegmentTarget)
@@ -390,6 +437,8 @@ func (t *CopySegmentTask) copySegments() error {
 // Cleanup on Failure
 // ============================================================================
 
+const copyCleanupTimeout = 30 * time.Second
+
 // CleanupCopiedFiles removes task-owned copied files for failed tasks.
 //
 // This is called by DropCopySegment RPC when DataCoord inspector detects a failed task.
@@ -397,26 +446,8 @@ func (t *CopySegmentTask) copySegments() error {
 // here could break a completed task, even if this task originally created the LOB.
 // Leave them to reference-aware LOB GC; disabling that GC can retain orphan LOBs.
 //
-// Process flow:
-//  1. Copy the immutable task snapshot's file list
-//  2. Early return if no files to cleanup
-//  3. Use ChunkManager.MultiRemove for batch deletion with timeout
-//  4. Log success/failure (failure is logged but doesn't block task removal)
-//
-// Why cleanup is necessary:
-//   - Failed copy tasks leave files in storage with no metadata references
-//   - Regular GC cannot clean these orphan files (not in any segment metadata)
-//   - Without cleanup, storage leaks accumulate over time
-//
-// Error handling:
-//   - Cleanup failure is logged but doesn't prevent task removal
-//   - Best-effort cleanup: some files may remain if deletion fails
-//   - 30-second timeout prevents cleanup from blocking indefinitely
-//
-// Idempotency:
-//   - Safe to call multiple times (operation is idempotent)
-//   - Subsequent calls will attempt to delete same files again
-func (t *CopySegmentTask) CleanupCopiedFiles() {
+// A failed delete retains the attempt for a synchronous Drop retry.
+func (t *CopySegmentTask) CleanupCopiedFiles() error {
 	// Match the actual target partition namespace, not any "/lobs/" component
 	// in a storage root or a segment-owned path. Preserve literal object keys.
 	sharedLOBPrefixes := typeutil.NewSet[string]()
@@ -429,10 +460,10 @@ func (t *CopySegmentTask) CleanupCopiedFiles() {
 		return index < 0 || !sharedLOBPrefixes.Contain(file[:index+len("/lobs/")])
 	})
 
-	// Step 2: Early return if no files to cleanup
+	t.copiedFiles = nil
 	if len(files) == 0 {
 		mlog.Info(t.ctx, "no files to cleanup", mlog.Int64("taskID", t.taskID))
-		return
+		return nil
 	}
 
 	mlog.Info(t.ctx, "cleaning up copied files for failed task",
@@ -441,20 +472,26 @@ func (t *CopySegmentTask) CleanupCopiedFiles() {
 		mlog.Int("fileCount", len(files)))
 
 	// Step 3: Delete all copied files with timeout
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(t.ctx), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(t.ctx), copyCleanupTimeout)
 	defer cancel()
 
-	if err := t.targetCM.MultiRemove(ctx, files); err != nil {
-		// Cleanup failure is logged but doesn't block task removal
-		mlog.Error(t.ctx, "failed to cleanup copied files",
-			mlog.Int64("taskID", t.taskID),
-			mlog.Int64("jobID", t.jobID),
-			mlog.Int("fileCount", len(files)),
-			mlog.Err(err))
-	} else {
-		mlog.Info(t.ctx, "successfully cleaned up copied files",
-			mlog.Int64("taskID", t.taskID),
-			mlog.Int64("jobID", t.jobID),
-			mlog.Int("fileCount", len(files)))
+	var firstErr error
+	for i, file := range files {
+		if err := ctx.Err(); err != nil {
+			t.copiedFiles = append(t.copiedFiles, files[i:]...)
+			if firstErr == nil {
+				firstErr = err
+			}
+			break
+		}
+		err := t.targetCM.Remove(ctx, file)
+		if err == nil || errors.Is(err, merr.ErrIoKeyNotFound) || errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		t.copiedFiles = append(t.copiedFiles, file)
+		if firstErr == nil {
+			firstErr = err
+		}
 	}
+	return merr.Wrap(firstErr, "failed to clean up copied files")
 }

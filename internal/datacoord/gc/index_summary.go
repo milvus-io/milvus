@@ -130,7 +130,7 @@ func (gc *GarbageCollector) referencedSummaryBuild(ctx context.Context, cache *i
 // dispatched after the scan has advanced. A pending snapshot owns its selected
 // revisions until its durable pins are installed.
 func (gc *GarbageCollector) guardIndexGC(collectionID int64) (func(), bool) {
-	if gc.Option.SnapshotMeta == nil || !gc.Option.IndexMeta.UsesSegmentSummaries() {
+	if gc.Option.SnapshotMeta == nil {
 		return func() {}, true
 	}
 	return gc.Option.SnapshotMeta.TryGuardIndexGC(collectionID)

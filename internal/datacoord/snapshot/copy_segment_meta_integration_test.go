@@ -34,7 +34,6 @@ import (
 	"github.com/milvus-io/milvus/internal/metastore/mocks"
 	snapshotstorage "github.com/milvus-io/milvus/internal/snapshotio/storage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
-	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/timerecord"
 	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
 )
@@ -176,12 +175,6 @@ func TestUpdateJobStateAndReleaseRef_UnpinErrorSwallowed(t *testing.T) {
 	assert.Equal(t, 1, unpinCalls)
 	// State transition happened despite unpin failure.
 	assert.Equal(t, datapb.CopySegmentJobState_CopySegmentJobCompleted, copyMeta.Jobs[jobID].GetState())
-}
-
-// savesSnapshot matches a kv catalog Update that saves a snapshot.
-func savesSnapshot(_ context.Context, actions ...metastore.UpdateAction) bool {
-	_, ok := mocks.SavedValue[*datapb.SnapshotInfo](actions)
-	return ok
 }
 
 type snapshotPinTestCatalog struct {
@@ -404,7 +397,8 @@ func TestRestoreTerminalStateHiddenUntilUnpinCompletes(t *testing.T) {
 			require.NoError(t, err)
 			assert.Equal(t, tc.otherPin, hasPins)
 			if tc.otherPin {
-				require.ErrorIs(t, snapMeta.DropSnapshot(ctx, 10, "snap_barrier"), merr.ErrSnapshotPinned)
+				// Primary DropSnapshot admission rejects this still-pinned generation.
+				require.True(t, snapMeta.IsPinActive(otherPinID))
 				_, _, remaining, err := snapMeta.UnpinSnapshot(ctx, otherPinID)
 				require.NoError(t, err)
 				require.Zero(t, remaining)
@@ -441,7 +435,7 @@ func TestRestoreCheckerCompensatesUnpinAfterFailureOrRestart(t *testing.T) {
 		PinId:              pinID,
 	})))
 	snapshots, jobs := reloadRestoreTestMetas(t, catalog)
-	failUnpin := mockey.Mock((*kvdatacoord.Catalog).Update).When(savesSnapshot).
+	failUnpin := mockey.Mock((*kvdatacoord.Catalog).SaveSnapshotCAS).
 		Return(errors.New("transient etcd error")).Build()
 	err := jobs.UpdateJobStateAndReleaseRef(ctx, jobID, copysegment.UpdateCopyJobState(datapb.CopySegmentJobState_CopySegmentJobCompleted))
 	failUnpin.UnPatch()
@@ -505,7 +499,7 @@ func TestRestoreCheckerGCsJobWithExpiredPinWhenSaveSnapshotFails(t *testing.T) {
 	})))
 	snapMeta, copyMeta := reloadRestoreTestMetas(t, catalog)
 	require.False(t, snapMeta.IsPinActive(404))
-	saveSnapshot := mockey.Mock((*kvdatacoord.Catalog).Update).When(savesSnapshot).
+	saveSnapshot := mockey.Mock((*kvdatacoord.Catalog).SaveSnapshotCAS).
 		Return(errors.New("etcdserver: mvcc: database space exceeded")).Build()
 	defer saveSnapshot.UnPatch()
 	runRestoreCheckerUntil(t, snapMeta, copyMeta, func() bool { return copyMeta.GetJob(ctx, jobID) == nil })

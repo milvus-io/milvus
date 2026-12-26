@@ -74,7 +74,7 @@ func TestDDLCallbacks_CreateSnapshotV2AckCallback_Success(t *testing.T) {
 	server := &Server{
 		snapshotManager: &snapshot.Manager{},
 	}
-	callbacks := newDDLCallbacks(server)
+	callbacks := newDDLCallbacks(seedCollections(server))
 
 	// Create test broadcast result using message builder
 	broadcastMsg := message.NewCreateSnapshotMessageBuilderV2().
@@ -129,7 +129,7 @@ func TestDDLCallbacks_CreateSnapshotV2AckCallback_WithPreAllocatedSnapshotID(t *
 	defer mockCreateWithID.UnPatch()
 
 	server := &Server{snapshotManager: &snapshot.Manager{}}
-	callbacks := newDDLCallbacks(server)
+	callbacks := newDDLCallbacks(seedCollections(server))
 
 	broadcastMsg := message.NewCreateSnapshotMessageBuilderV2().
 		WithHeader(&message.CreateSnapshotMessageHeader{
@@ -138,7 +138,8 @@ func TestDDLCallbacks_CreateSnapshotV2AckCallback_WithPreAllocatedSnapshotID(t *
 			SnapshotId:   4242,
 		}).
 		WithBody(&message.CreateSnapshotMessageBody{}).
-		WithBroadcast([]string{"control_channel"}).
+		WithBroadcast([]string{"control_channel"}, message.OptBuildBroadcastAckSyncUp()).
+		WithUnreplicable().
 		MustBuildBroadcast()
 
 	result := message.BroadcastResultCreateSnapshotMessageV2{
@@ -172,7 +173,7 @@ func TestDDLCallbacks_CreateSnapshotV2AckCallback_CreateError(t *testing.T) {
 	server := &Server{
 		snapshotManager: &snapshot.Manager{},
 	}
-	callbacks := newDDLCallbacks(server)
+	callbacks := newDDLCallbacks(seedCollections(server))
 
 	// Create test broadcast result
 	broadcastMsg := message.NewCreateSnapshotMessageBuilderV2().
@@ -223,7 +224,7 @@ func TestDDLCallbacks_DropSnapshotV2AckCallback_Success(t *testing.T) {
 	server := &Server{
 		snapshotManager: &snapshot.Manager{},
 	}
-	callbacks := newDDLCallbacks(server)
+	callbacks := newDDLCallbacks(seedCollections(server))
 
 	// Create test broadcast result
 	broadcastMsg := message.NewDropSnapshotMessageBuilderV2().
@@ -269,7 +270,7 @@ func TestDDLCallbacks_DropSnapshotV2AckCallback_DropError(t *testing.T) {
 	server := &Server{
 		snapshotManager: &snapshot.Manager{},
 	}
-	callbacks := newDDLCallbacks(server)
+	callbacks := newDDLCallbacks(seedCollections(server))
 
 	// Create test broadcast result
 	broadcastMsg := message.NewDropSnapshotMessageBuilderV2().
@@ -315,7 +316,7 @@ func TestDDLCallbacks_DropSnapshotsByCollectionV2AckCallback_Success(t *testing.
 	server := &Server{
 		snapshotManager: &snapshot.Manager{},
 	}
-	callbacks := newDDLCallbacks(server)
+	callbacks := newDDLCallbacks(seedCollections(server))
 
 	broadcastMsg := message.NewDropSnapshotsByCollectionMessageBuilderV2().
 		WithHeader(&message.DropSnapshotsByCollectionMessageHeader{
@@ -355,7 +356,7 @@ func TestDDLCallbacks_DropSnapshotsByCollectionV2AckCallback_Error(t *testing.T)
 	server := &Server{
 		snapshotManager: &snapshot.Manager{},
 	}
-	callbacks := newDDLCallbacks(server)
+	callbacks := newDDLCallbacks(seedCollections(server))
 
 	broadcastMsg := message.NewDropSnapshotsByCollectionMessageBuilderV2().
 		WithHeader(&message.DropSnapshotsByCollectionMessageHeader{
@@ -437,7 +438,7 @@ func TestDDLCallbacks_RestoreSnapshotV2AckCallback_Success(t *testing.T) {
 	server := &Server{
 		snapshotManager: &snapshot.Manager{},
 	}
-	callbacks := newDDLCallbacks(server)
+	callbacks := newDDLCallbacks(seedCollections(server))
 
 	// Create test broadcast result with pre-allocated jobID
 	broadcastMsg := message.NewRestoreSnapshotMessageBuilderV2().
@@ -491,7 +492,7 @@ func TestDDLCallbacks_RestoreSnapshotV2AckCallback_RestoreDataError(t *testing.T
 	server := &Server{
 		snapshotManager: &snapshot.Manager{},
 	}
-	callbacks := newDDLCallbacks(server)
+	callbacks := newDDLCallbacks(seedCollections(server))
 
 	// Create test broadcast result
 	broadcastMsg := message.NewRestoreSnapshotMessageBuilderV2().
@@ -552,7 +553,7 @@ func TestDDLCallbacks_RestoreSnapshotV2AckCallback_External(t *testing.T) {
 	server := &Server{
 		snapshotManager: &snapshot.Manager{},
 	}
-	callbacks := newDDLCallbacks(server)
+	callbacks := newDDLCallbacks(seedCollections(server))
 
 	broadcastMsg := message.NewRestoreSnapshotMessageBuilderV2().
 		WithHeader(&message.RestoreSnapshotMessageHeader{

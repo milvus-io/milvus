@@ -678,9 +678,16 @@ func (node *DataNode) copySegment(ctx context.Context, req *datapb.CopySegmentRe
 		targetBucket,
 		resource,
 	)
-	node.importTaskMgr.Add(task)
+	if err := ctx.Err(); err != nil {
+		task.Cancel()
+		return merr.Status(err), nil
+	}
+	if err := node.importTaskMgr.AddCopySegment(task, req.GetTaskVersion()); err != nil {
+		task.Cancel()
+		return merr.Status(err), nil
+	}
 
-	mlog.Info(context.TODO(), "datanode added copy segment task")
+	mlog.Info(ctx, "datanode added copy segment task", mlog.FieldTaskID(req.GetTaskID()), mlog.Int64("taskVersion", req.GetTaskVersion()))
 	return merr.Success(), nil
 }
 
@@ -689,8 +696,8 @@ func (node *DataNode) QueryCopySegment(ctx context.Context, req *datapb.QueryCop
 		return &datapb.QueryCopySegmentResponse{Status: merr.Status(err)}, nil
 	}
 
-	task := node.importTaskMgr.Get(req.GetTaskID())
-	if task == nil {
+	task, ok := node.importTaskMgr.Get(req.GetTaskID()).(*importv2.CopySegmentTask)
+	if !ok || (req.GetTaskVersion() > 0 && req.GetTaskVersion() != task.GetTaskVersion()) {
 		return &datapb.QueryCopySegmentResponse{
 			Status: merr.Status(importv2.WrapTaskNotFoundError(req.GetTaskID())),
 		}, nil
@@ -705,22 +712,22 @@ func (node *DataNode) QueryCopySegment(ctx context.Context, req *datapb.QueryCop
 	}
 
 	if task.GetState() == datapb.ImportTaskStateV2_InProgress {
-		mlog.RatedInfo(context.TODO(), rate.Limit(30), "datanode query copy segment", logFields...)
+		mlog.RatedInfo(ctx, rate.Limit(30), "datanode query copy segment", logFields...)
 	} else {
-		mlog.Info(context.TODO(), "datanode query copy segment", logFields...)
+		mlog.Info(ctx, "datanode query copy segment", logFields...)
 	}
 
 	// Collect segment results from CopySegmentTask
 	var segmentResults []*datapb.CopySegmentResult
-	if copyTask, ok := task.(*importv2.CopySegmentTask); ok {
-		for _, result := range copyTask.GetSegmentResults() {
-			segmentResults = append(segmentResults, result)
-		}
+	for _, result := range task.GetSegmentResults() {
+		segmentResults = append(segmentResults, result)
 	}
 
 	return &datapb.QueryCopySegmentResponse{
 		Status:         merr.Success(),
 		TaskID:         task.GetTaskID(),
+		TaskVersion:    task.GetTaskVersion(),
+		FailureStatus:  task.GetFailureStatus(),
 		State:          importStateV2ToCopySegmentTaskState(task.GetState()),
 		Reason:         task.GetReason(),
 		SegmentResults: segmentResults,
@@ -733,28 +740,10 @@ func (node *DataNode) DropCopySegment(ctx context.Context, req *datapb.DropCopyS
 		return merr.Status(err), nil
 	}
 
-	// Check task state before removal
-	task := node.importTaskMgr.Get(req.GetTaskID())
-	if task != nil {
-		// If the task is a failed CopySegmentTask, cleanup copied files
-		if copyTask, ok := task.(*importv2.CopySegmentTask); ok {
-			taskState := copyTask.GetState()
-			if taskState == datapb.ImportTaskStateV2_Failed {
-				mlog.Info(context.TODO(), "task failed, triggering cleanup of copied files",
-					mlog.String("state", taskState.String()),
-					mlog.String("reason", copyTask.GetReason()))
-
-				// Call task's cleanup method
-				copyTask.CleanupCopiedFiles()
-			}
-		}
+	if err := node.importTaskMgr.DropCopySegment(req.GetTaskID(), req.GetTaskVersion()); err != nil {
+		return merr.Status(err), nil
 	}
-
-	// Remove task from manager
-	node.importTaskMgr.Remove(req.GetTaskID())
-
-	mlog.Info(context.TODO(), "datanode drop copy segment done")
-
+	mlog.Info(ctx, "datanode drop copy segment done", mlog.FieldTaskID(req.GetTaskID()), mlog.Int64("taskVersion", req.GetTaskVersion()))
 	return merr.Success(), nil
 }
 
@@ -1224,13 +1213,15 @@ func (node *DataNode) QueryTask(ctx context.Context, request *workerpb.QueryTask
 		return wrapQueryTaskResult(resp, resProperties)
 	case taskcommon.CopySegment, taskcommon.ExternalCopySegment:
 		resp, err := node.QueryCopySegment(ctx, &datapb.QueryCopySegmentRequest{
-			ClusterID: clusterID,
-			TaskID:    taskID,
+			TaskVersion: reqProperties.GetTaskVersion(),
+			ClusterID:   clusterID,
+			TaskID:      taskID,
 		})
 		if err != nil {
 			return nil, err
 		}
 		resProperties := taskcommon.NewProperties(nil)
+		resProperties.AppendTaskVersion(resp.GetTaskVersion())
 		resProperties.AppendTaskState(taskcommon.FromCopySegmentState(resp.GetState()))
 		resProperties.AppendReason(resp.GetReason())
 		return wrapQueryTaskResult(resp, resProperties)
@@ -1288,7 +1279,7 @@ func (node *DataNode) DropTask(ctx context.Context, request *workerpb.DropTaskRe
 		}
 		return node.dropSnapshotExportCopy(ctx, clusterID, taskID)
 	case taskcommon.CopySegment, taskcommon.ExternalCopySegment:
-		return node.DropCopySegment(ctx, &datapb.DropCopySegmentRequest{TaskID: taskID})
+		return node.DropCopySegment(ctx, &datapb.DropCopySegmentRequest{TaskID: taskID, TaskVersion: properties.GetTaskVersion()})
 	case taskcommon.Compaction:
 		return node.DropCompactionPlan(ctx, &datapb.DropCompactionPlanRequest{PlanID: taskID})
 	case taskcommon.Index, taskcommon.Stats, taskcommon.Analyze:

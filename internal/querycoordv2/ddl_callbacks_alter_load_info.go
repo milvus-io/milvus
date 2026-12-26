@@ -25,6 +25,10 @@ import (
 
 // alterLoadConfigV2AckCallback is called when the put load config message is acknowledged
 func (s *Server) alterLoadConfigV2AckCallback(ctx context.Context, result message.BroadcastResultAlterLoadConfigMessageV2) error {
+	coll, _ := s.metaView.GetCollection(result.Message.Header().GetCollectionId())
+	if skip, err := coll.CheckRestoreDDL(ctx, result.Message.MessageType()); skip || err != nil {
+		return err
+	}
 	return s.applyLoadConfig(ctx, result.Message.Header())
 }
 

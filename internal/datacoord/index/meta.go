@@ -343,7 +343,8 @@ func (m *IndexMeta) updateSegmentIndex(segIdx *model.SegmentIndex) {
 		m.SegmentBuildInfo.Remove(segIdx.BuildID)
 		return
 	}
-	m.setSegmentIndexSlot(segIdx, false)
+	// A GC tombstone for an older build must not displace a newer task.
+	m.setSegmentIndexSlot(segIdx, segIdx.IsDeleted)
 	m.SegmentBuildInfo.Add(segIdx)
 	m.NotifyManifestIndexMigration(segIdx)
 }
@@ -1587,6 +1588,33 @@ func (m *IndexMeta) stageSegmentIndexMutation(mut meta.SegmentIndexMutation) (*m
 	}
 
 	previous, ok := m.SegmentBuildInfo.Get(mut.BuildID)
+	if tombstone := mut.Tombstone; tombstone != nil {
+		if mut.Type != meta.SegmentIndexRemove || !tombstone.IsDeleted || tombstone.ManifestPublished ||
+			tombstone.BuildID != mut.BuildID || tombstone.SegmentID != mut.SegmentID {
+			return nil, merr.WrapErrServiceInternalMsg("invalid segment index tombstone for build %d", mut.BuildID)
+		}
+		if ok {
+			staged.Summary = model.SummarizeSegmentIndex(previous)
+		} else {
+			staged.Summary, _ = m.completedIndexSummary(mut.SegmentID, mut.BuildID)
+		}
+		if staged.Summary == nil || staged.Summary.IndexID != tombstone.IndexID ||
+			staged.Summary.SegmentID != tombstone.SegmentID || staged.Summary.CollectionID != tombstone.CollectionID ||
+			staged.Summary.PartitionID != tombstone.PartitionID || staged.Summary.IndexState != commonpb.IndexState_Finished {
+			return nil, merr.WrapErrServiceNotReadyMsg("index inventory changed while retracting build %d", mut.BuildID)
+		}
+		action := metastore.SaveSegmentIndex(tombstone)
+		staged.Action = &action
+		staged.Record = tombstone
+		staged.Install = func() func() {
+			if !ok {
+				m.taskCounts.adjustSummary(staged.Summary, -1)
+			}
+			m.updateSegmentIndex(tombstone)
+			return m.taskCounts.publishStoredSizes
+		}
+		return staged, nil
+	}
 	if !ok && mut.Type == meta.SegmentIndexRemove {
 		if summary, exists := m.completedIndexSummary(mut.SegmentID, mut.BuildID); exists {
 			staged.Summary = summary
@@ -1658,7 +1686,7 @@ func (m *IndexMeta) stageSegmentIndexMutation(mut meta.SegmentIndexMutation) (*m
 		if !m.IsIndexExist(previous.CollectionID, previous.IndexID) {
 			// A dropped definition is owned by index GC. It cannot supply the
 			// identity fields a valid manifest entry requires, and publishing it
-			// here would race GC's delete-then-retract protocol.
+			// here would race GC's manifest retraction.
 			return staged, meta.ErrSegmentIndexBackfillSkipped
 		}
 		// A rebuild may replace the (segment, index) slot with a new BuildID

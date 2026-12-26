@@ -10,7 +10,7 @@ from pymilvus import DataType, MilvusException
 from pymilvus.client.types import LoadState
 from pymilvus.grpc_gen import milvus_pb2
 
-from .contract_helpers import assert_index_sync, logical_index, rows_equal, rpc
+from .contract_helpers import assert_index_sync, rows_equal, rpc
 
 pytestmark = pytest.mark.tags(CaseLabel.CDC, CaseLabel.L3)
 
@@ -208,8 +208,8 @@ class TestCDCStorageAPI:
         c.assert_rows(canary, c.data())
         assert [state(client) for client in (c.upstream, c.downstream)] == before
 
-    def test_external_snapshot_restore_does_not_replicate_destination(self, cdc_contract, storage):
-        """Export and restore on the primary; keep the destination local while source DML replicates."""
+    def test_external_snapshot_restore_rejected_during_replication(self, cdc_contract, storage):
+        """A valid export is local, and external restore fails before target creation."""
         c = cdc_contract
         configs, _, prefix = storage
         name = c.collection()
@@ -241,44 +241,27 @@ class TestCDCStorageAPI:
         c.wait(complete, "snapshot export")
         assert completed[0].snapshot_metadata_uri
         c.control_barrier()
-        assert snapshot not in c.downstream.list_snapshots(name)
+
+        def replicated():
+            assert snapshot in c.downstream.list_snapshots(name)
+
+        c.wait(replicated, "snapshot visibility before external restore")
         restored = c.name("external_restore")
         c.request.addfinalizer(lambda: c.upstream.drop_collection(restored))
-        response = rpc(
-            c.upstream,
-            "RestoreExternalSnapshot",
-            milvus_pb2.RestoreExternalSnapshotRequest(
-                target_collection_name=restored,
-                snapshot_metadata_uri=completed[0].snapshot_metadata_uri,
-            ),
-            timeout=c.timeout,
-        )
-
-        def restored_complete():
-            info = c.upstream.get_restore_snapshot_state(response.job_id)
-            assert info.state == "RestoreSnapshotCompleted", info
-
-        c.wait(restored_complete, "external snapshot restore")
-        source = c.upstream.describe_collection(name)
-        target = c.upstream.describe_collection(restored)
-        assert target["fields"] == source["fields"]
-        assert logical_index(c.upstream.describe_index(restored, "vector")) == logical_index(
-            c.upstream.describe_index(name, "vector")
-        )
-        c.upstream.load_collection(restored)
+        with pytest.raises(
+            MilvusException, match="external snapshot restore is not supported on a replicating cluster"
+        ):
+            rpc(
+                c.upstream,
+                "RestoreExternalSnapshot",
+                milvus_pb2.RestoreExternalSnapshotRequest(
+                    target_collection_name=restored,
+                    snapshot_metadata_uri=completed[0].snapshot_metadata_uri,
+                ),
+                timeout=c.timeout,
+            )
         c.control_barrier()
-        c.wait(lambda: rows_equal(c.upstream, restored, c.data()), "primary external restore rows")
-        assert not c.downstream.has_collection(restored, timeout=10)
-        assert response.job_id not in [info.job_id for info in c.downstream.list_restore_snapshot_jobs(timeout=10)]
-        assert any(
-            info.job_id == response.job_id
-            for info in c.upstream.list_restore_snapshot_jobs(collection_name=restored, timeout=10)
-        )
-        new_rows = c.data(100)
-        # The entire restore recipe is local, including destination creation.
-        # Exercise continued CDC on the independently replicated source collection.
-        c.upstream.insert(name, new_rows)
-        c.assert_rows(name, c.data() + new_rows)
-        rows_equal(c.upstream, restored, c.data())
-        assert not c.downstream.has_collection(restored, timeout=10)
-        assert response.job_id not in [info.job_id for info in c.downstream.list_restore_snapshot_jobs(timeout=10)]
+        for client in (c.upstream, c.downstream):
+            assert not client.has_collection(restored, timeout=10)
+        c.upstream.insert(name, c.data(100))
+        c.assert_rows(name, c.data() + c.data(100))

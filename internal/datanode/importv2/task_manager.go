@@ -22,10 +22,13 @@ import (
 
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
 type TaskManager interface {
 	Add(task Task)
+	AddCopySegment(task Task, version int64) error
+	DropCopySegment(taskID, version int64) error
 	Update(taskID int64, actions ...UpdateAction)
 	Get(taskID int64) Task
 	GetBy(filters ...TaskFilter) []Task
@@ -33,13 +36,15 @@ type TaskManager interface {
 }
 
 type taskManager struct {
-	mu    sync.RWMutex // guards tasks
-	tasks map[int64]Task
+	mu                  sync.RWMutex // guards tasks and droppedCopyVersions
+	droppedCopyVersions map[int64]int64
+	tasks               map[int64]Task
 }
 
 func NewTaskManager() TaskManager {
 	return &taskManager{
-		tasks: make(map[int64]Task),
+		tasks:               make(map[int64]Task),
+		droppedCopyVersions: make(map[int64]int64),
 	}
 }
 
@@ -98,4 +103,73 @@ func (m *taskManager) Remove(taskID int64) {
 		task.Cancel()
 	}
 	delete(m.tasks, taskID)
+}
+
+// AddCopySegment never replaces an attempt while it is executing or cleaning.
+// A repeated Create for the same assignment is idempotent.
+func (m *taskManager) AddCopySegment(task Task, version int64) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	id := task.GetTaskID()
+	if version > 0 && version <= m.droppedCopyVersions[id] {
+		return merr.WrapErrServiceNotReadyMsg("copy task %d version %d already dropped", id, version)
+	}
+	if existing := m.tasks[id]; existing != nil {
+		resident, ok := existing.(*CopySegmentTask)
+		if !ok || (version > 0 && resident.GetTaskVersion() != version) {
+			return merr.WrapErrServiceNotReadyMsg("copy task %d already has a different attempt", id)
+		}
+		return nil
+	}
+	m.tasks[id] = task
+	return nil
+}
+
+// DropCopySegment cancels and joins the exact attempt. Concurrent Drops share
+// the attempt lock. A late Drop must never clean or remove its replacement.
+func (m *taskManager) DropCopySegment(taskID, version int64) error {
+	// Fence late registration even if Create timed out before Add. Never
+	// hold the manager lock while joining workers or doing object I/O.
+	m.mu.Lock()
+	if version > m.droppedCopyVersions[taskID] {
+		m.droppedCopyVersions[taskID] = version
+	}
+	task, ok := m.tasks[taskID].(*CopySegmentTask)
+	m.mu.Unlock()
+	if !ok || (version > 0 && task.GetTaskVersion() != version) {
+		return nil
+	}
+	attempt := task.attempt
+	attempt.mu.Lock()
+	defer attempt.mu.Unlock()
+	task.Cancel()
+	if attempt.done != nil {
+		<-attempt.done
+	}
+	// The last copy worker can publish additional files during cancellation.
+	current, ok := m.Get(taskID).(*CopySegmentTask)
+	if !ok || current.attempt != attempt {
+		return nil
+	}
+	if current.GetState() != datapb.ImportTaskStateV2_Completed {
+		// Get returns an immutable snapshot. Publish only unresolved keys
+		// to the same attempt if a later Drop must resume cleanup.
+		cleanup := current.Clone().(*CopySegmentTask)
+		if err := cleanup.CleanupCopiedFiles(); err != nil {
+			m.mu.Lock()
+			if latest, ok := m.tasks[taskID].(*CopySegmentTask); ok && latest.attempt == attempt {
+				updated := latest.Clone().(*CopySegmentTask)
+				updated.copiedFiles = cleanup.copiedFiles
+				m.tasks[taskID] = updated
+			}
+			m.mu.Unlock()
+			return err
+		}
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if latest, ok := m.tasks[taskID].(*CopySegmentTask); ok && latest.attempt == attempt {
+		delete(m.tasks, taskID)
+	}
+	return nil
 }

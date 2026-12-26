@@ -1529,7 +1529,7 @@ func TestSnapshotMeta_DropSnapshot_MarkDeletingError_WithMockey(t *testing.T) {
 
 	// Assert - If marking as Deleting fails, operation should fail
 	assert.Error(t, err)
-	assert.Equal(t, expectedErr, err)
+	assert.ErrorIs(t, err, expectedErr)
 	// Verify snapshot is still in memory (operation failed before removal)
 	_, exists := sm.SnapshotID2Info.Get(snapshotData.SnapshotInfo.GetId())
 	assert.True(t, exists)
@@ -4476,7 +4476,7 @@ func TestSnapshotMeta_UnpinSnapshot_NotPinned(t *testing.T) {
 	assert.NoError(t, err)
 }
 
-func TestSnapshotMeta_DropSnapshot_RejectPinned(t *testing.T) {
+func TestSnapshotMeta_DropSnapshot_RetirePinned(t *testing.T) {
 	ctx := context.Background()
 
 	sm := &SnapshotMeta{
@@ -4493,9 +4493,133 @@ func TestSnapshotMeta_DropSnapshot_RejectPinned(t *testing.T) {
 	nameMap.Insert("snap1", 1)
 	sm.SnapshotName2ID.Insert(100, nameMap)
 
-	err := sm.DropSnapshot(ctx, 100, "snap1")
-	assert.Error(t, err)
-	assert.Contains(t, err.Error(), "pinned")
+	mockSave := patchSnapshotCatalog(&snapshotCatalogHook{save: func(context.Context, *datapb.SnapshotInfo) error { return nil }})
+	defer mockSave.UnPatch()
+	require.NoError(t, sm.DropSnapshot(ctx, 100, "snap1"))
+	_, err := sm.GetSnapshot(ctx, 100, "snap1")
+	require.ErrorIs(t, err, merr.ErrSnapshotNotFound)
+	retired, ok := sm.SnapshotID2Info.Get(1)
+	require.True(t, ok)
+	require.Equal(t, datapb.SnapshotState_SnapshotStateDeleting, retired.State)
+	require.True(t, sm.IsPinActive(5001))
+}
+
+func TestDeletingSnapshotRetriesCatalogFailures(t *testing.T) {
+	ctx := t.Context()
+	sm := CreateTestSnapshotMeta(t)
+	t.Cleanup(sm.Close)
+	const id, pin = 10, 51
+	info := &datapb.SnapshotInfo{
+		Id: id, Name: "cut", CollectionId: 1, State: datapb.SnapshotState_SnapshotStateDeleting,
+		PinIds: []int64{pin}, PinExpireAtMs: map[int64]int64{pin: time.Now().Add(-time.Minute).UnixMilli()},
+	}
+	sm.ensurePinMaps()
+	sm.SnapshotID2Info.Insert(id, info)
+	sm.SnapshotID2RefIndex.Insert(id, NewLoadedSnapshotRefIndex([]int64{3}, []int64{4}))
+	sm.pinID2SnapshotID.Insert(pin, id)
+	sm.RebuildAllSegmentProtection()
+
+	defer mockey.Mock((*kv_datacoord.Catalog).LoadSnapshot).To(func(context.Context, int64, int64) (*datapb.SnapshotInfo, bool, error) {
+		current, ok := sm.SnapshotID2Info.Get(id)
+		return current, ok, nil
+	}).Build().UnPatch()
+	var saves, drops, cleanups int
+	defer patchSnapshotCatalog(&snapshotCatalogHook{
+		save: func(_ context.Context, updated *datapb.SnapshotInfo) error {
+			require.Empty(t, updated.GetPinIds())
+			require.Empty(t, updated.GetPinExpireAtMs())
+			saves++
+			if saves == 1 {
+				return merr.ErrServiceUnavailable
+			}
+			return nil
+		},
+		drop: func(context.Context, int64, int64) error {
+			drops++
+			if drops == 1 {
+				return merr.ErrServiceUnavailable
+			}
+			return nil
+		},
+	}).UnPatch()
+	remove := func(context.Context) error {
+		cleanups++
+		return nil
+	}
+	// A failed TTL update must not retire the reverse index or touch files.
+	// Once pruning succeeds, a failed catalog drop must retain GC protection.
+	for attempt := range 2 {
+		deleted, err := sm.CleanupDeletingSnapshot(ctx, info, remove)
+		require.ErrorIs(t, err, merr.ErrServiceUnavailable)
+		require.False(t, deleted)
+		require.Equal(t, attempt, cleanups)
+		require.Equal(t, attempt == 0, sm.pinID2SnapshotID.Contain(pin))
+		require.True(t, sm.SnapshotID2Info.Contain(id))
+		require.True(t, sm.IsSegmentGCBlocked(1, 3))
+		require.True(t, sm.IsBuildIDGCBlocked(1, 4))
+	}
+	info, _ = sm.SnapshotID2Info.Get(id)
+	deleted, err := sm.CleanupDeletingSnapshot(ctx, info, remove)
+	require.NoError(t, err)
+	require.True(t, deleted)
+	require.Equal(t, 2, saves)
+	require.Equal(t, 2, cleanups)
+	require.False(t, sm.SnapshotID2Info.Contain(id))
+	require.False(t, sm.IsSegmentGCBlocked(1, 3))
+	require.False(t, sm.IsBuildIDGCBlocked(1, 4))
+}
+
+func TestConcurrentUnpinDoesNotUpdateReusedName(t *testing.T) {
+	sm := CreateTestSnapshotMeta(t)
+	t.Cleanup(sm.Close)
+	defer patchSnapshotCatalog(&snapshotCatalogHook{save: func(context.Context, *datapb.SnapshotInfo) error { return nil }}).UnPatch()
+	InsertTestSnapshot(sm, &datapb.SnapshotInfo{Id: 1, CollectionId: 100, Name: "cut"}, nil, nil)
+	pinID, _, err := sm.PinSnapshot(t.Context(), 100, "cut", 0)
+	require.NoError(t, err)
+	require.NoError(t, sm.DropSnapshot(t.Context(), 100, "cut"))
+	InsertTestSnapshot(sm, &datapb.SnapshotInfo{Id: 2, CollectionId: 100, Name: "cut"}, nil, nil)
+	next, _, err := sm.PinSnapshot(t.Context(), 100, "cut", 0)
+	require.NoError(t, err)
+
+	// Make both unpins resolve the old ID before either takes the lock.
+	lock := sm.getPinLock(1)
+	ready := make(chan struct{}, 2)
+	lock.Lock()
+	unlock := sync.OnceFunc(lock.Unlock)
+	defer unlock()
+	defer mockey.Mock((*SnapshotMeta).getPinLock).To(func(_ *SnapshotMeta, _ int64) *sync.Mutex {
+		ready <- struct{}{}
+		return lock
+	}).Build().UnPatch()
+	type result struct {
+		name string
+		err  error
+	}
+	done := make(chan result, 2)
+	for range 2 {
+		go func() {
+			_, name, _, err := sm.UnpinSnapshot(t.Context(), pinID)
+			done <- result{name, err}
+		}()
+	}
+	for range 2 {
+		select {
+		case <-ready:
+		case <-time.After(5 * time.Second):
+			t.Fatal("unpin did not resolve the retired generation")
+		}
+	}
+	unlock()
+	for range 2 {
+		r := <-done
+		require.NoError(t, r.err)
+		require.Empty(t, r.name)
+	}
+	require.False(t, sm.IsPinActive(pinID))
+	require.True(t, sm.IsPinActive(next))
+	current, err := sm.GetSnapshot(t.Context(), 100, "cut")
+	require.NoError(t, err)
+	require.EqualValues(t, 2, current.GetId())
 }
 
 func TestSnapshotMeta_DropSnapshot_ExpiredPinAllowsDrop(t *testing.T) {
@@ -4604,7 +4728,7 @@ func TestSnapshotMeta_DropSnapshot_CatalogFailure_RollbackPins(t *testing.T) {
 	assert.Equal(t, now-500, restored.PinExpireAtMs[5002])
 }
 
-func TestSnapshotMeta_DropSnapshotsByCollection_SkipPinned(t *testing.T) {
+func TestSnapshotMeta_DropSnapshotsByCollection_RetirePinned(t *testing.T) {
 	ctx := context.Background()
 
 	// Mock catalog operations used by DropSnapshot flow
@@ -4668,7 +4792,7 @@ func TestSnapshotMeta_PinSnapshot_RejectDeleting(t *testing.T) {
 
 	_, _, err := sm.PinSnapshot(ctx, 100, "snap1", 0)
 	assert.Error(t, err)
-	assert.Contains(t, err.Error(), "being deleted")
+	assert.ErrorIs(t, err, merr.ErrSnapshotNotFound)
 }
 
 func TestSnapshotMeta_PinSnapshot_CatalogError_Rollback(t *testing.T) {
@@ -5502,10 +5626,10 @@ func TestSnapshotMeta_SaveSnapshot_RebuildDuringAdoption(t *testing.T) {
 
 	// Pause after persistence returns the original commit but before the
 	// RefIndex is installed. A rebuild here must still see pending protection.
-	var adopt func(*SnapshotMeta, *datapb.SnapshotInfo, []int64, []int64)
+	var adopt func(*SnapshotMeta, *snapshotstorage.SnapshotData)
 	var rebuilt bool
 	defer mockey.Mock((*SnapshotMeta).adoptCommittedSnapshot).Origin(&adopt).To(
-		func(meta *SnapshotMeta, info *datapb.SnapshotInfo, segments, builds []int64) {
+		func(meta *SnapshotMeta, data *snapshotstorage.SnapshotData) {
 			done := make(chan struct{})
 			go func() {
 				meta.RebuildAllSegmentProtection()
@@ -5516,7 +5640,7 @@ func TestSnapshotMeta_SaveSnapshot_RebuildDuringAdoption(t *testing.T) {
 			require.True(t, meta.IsSegmentGCBlocked(100, 1081))
 			require.True(t, meta.IsBuildIDGCBlocked(100, 8101))
 			require.True(t, meta.IsSegmentCompactionProtected(1081))
-			adopt(meta, info, segments, builds)
+			adopt(meta, data)
 		}).Build().UnPatch()
 
 	retry := newTestSmallSnapshotData(100, 81, "handover")
