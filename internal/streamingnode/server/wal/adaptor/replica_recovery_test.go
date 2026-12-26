@@ -306,11 +306,9 @@ func TestReplicaReadRangeTruncatedStartRejected(t *testing.T) {
 	expectedPayload := large.IntoMessageProto().GetPayload()
 	chunks := message.SplitIntoChunks(large, (len(expectedPayload)+1)/2)
 	require.Len(t, chunks, 2)
-	chunk0ID, err := chunkWAL.Append(ctx, chunks[0])
-	require.NoError(t, err)
+	chunk0ID := appendToRecoveryTestWAL(t, chunkWAL, chunks[0])
 	interleaved := appendRecoveryTestMessage(t, chunkWAL, message.MessageTypeTimeTick, 24)
-	_, err = chunkWAL.Append(ctx, chunks[1])
-	require.NoError(t, err)
+	appendToRecoveryTestWAL(t, chunkWAL, chunks[1])
 	appendRecoveryTestMessage(t, chunkWAL, message.MessageTypeTimeTick, 30)
 	chunkCh := chunkWAL.Channel()
 	chunkCh.AccessMode, chunkCh.Term = types.AccessModeRO, 0
