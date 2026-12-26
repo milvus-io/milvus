@@ -1,15 +1,25 @@
+import io
+import json
+import math
+import os
+import posixpath
+import re
+import subprocess
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from urllib.parse import unquote, urlparse
 
 import numpy as np
 import pytest
+import requests
 from base.client_v2_base import TestMilvusClientV2Base
 from common import common_func as cf
 from common import common_type as ct
+from common import external_table_common as etc
 from common.common_type import CaseLabel, CheckTasks
 from ml_dtypes import bfloat16
-from pymilvus import DataType, MilvusException
+from pymilvus import DataType, Function, FunctionType, MilvusException
 from pymilvus.client.embedding_list import EmbeddingList
 from utils.util_log import test_log as log
 
@@ -58,6 +68,190 @@ class TestMilvusClientSnapshotBase(TestMilvusClientV2Base):
         super().setup_method(method)
         self.tear_down_collection_names = []
         self.resource_group_list = []
+
+    @staticmethod
+    def _snapshot_uri_object_key(s3_location, bucket):
+        """Normalize a snapshot s3_location URI or relative key to its object key inside bucket."""
+        loc = (s3_location or "").strip()
+        if "://" in loc:
+            path = unquote(urlparse(loc).path).lstrip("/")
+            bucket_prefix = f"{bucket}/"
+            if path.startswith(bucket_prefix):
+                return path[len(bucket_prefix) :]
+            return path
+        return loc.lstrip("/")
+
+    @staticmethod
+    def _read_minio_bytes(store, bucket, key):
+        resp = store.get_object(bucket, key)
+        try:
+            return resp.read()
+        finally:
+            resp.close()
+            resp.release_conn()
+
+    @classmethod
+    def _verify_restored_index_ownership(
+        cls,
+        store,
+        bucket,
+        s3_location,
+        source_collection_id,
+        restored_collection_id,
+        expected_physical_indexes,
+        expected_total_rows,
+        expected_text_index_field_ids=(),
+    ):
+        """Verify captured snapshot manifests, physical index objects, and prebuilt text index stats."""
+        import fastavro
+
+        metadata_key = cls._snapshot_uri_object_key(s3_location, bucket)
+        anchor = re.fullmatch(r"(?:(.*)/)?snapshots/[0-9]+/metadata/[0-9]+\.json", metadata_key)
+        assert anchor, f"Unexpected snapshot metadata key format: {metadata_key}"
+        root = anchor.group(1) or ""
+        metadata = json.loads(cls._read_minio_bytes(store, bucket, metadata_key))
+        manifest_list = metadata.get("manifest_list") or []
+        assert manifest_list, f"Snapshot {metadata_key} has no segment manifests: {metadata}"
+
+        packed_manifests = {}
+        for item in metadata.get("storagev2_manifest_list") or []:
+            manifest_ref = json.loads(item["manifest"])
+            base_path = cls._snapshot_uri_object_key(manifest_ref["base_path"], bucket).rstrip("/")
+            ver = int(manifest_ref["ver"])
+            assert base_path and ver > 0, manifest_ref
+            packed_manifests[int(item["segment_id"])] = (base_path, ver)
+
+        data_segments = []
+        for raw_path in manifest_list:
+            seg_key = cls._snapshot_uri_object_key(raw_path, bucket)
+            records = list(fastavro.reader(io.BytesIO(cls._read_minio_bytes(store, bucket, seg_key))))
+            assert len(records) == 1, f"Expected 1 record in {seg_key}, got {len(records)}"
+            rec = records[0]
+            if int(rec.get("segment_level", 0)) == 1 or int(rec.get("num_of_rows", 0)) <= 0:
+                continue
+            data_segments.append(rec)
+        assert data_segments, f"No L1 data segments in snapshot {metadata_key}"
+        assert sum(int(seg["num_of_rows"]) for seg in data_segments) == expected_total_rows, (
+            f"Snapshot row count mismatch: expected {expected_total_rows}, got {data_segments}"
+        )
+
+        source_marker = f"/{source_collection_id}/" if source_collection_id is not None else None
+        verified_indexes = {}
+        verified_text_indexes = {}
+        for seg in data_segments:
+            seg_id = int(seg["segment_id"])
+            part_id = int(seg["partition_id"])
+            assert seg_id in packed_manifests, f"Segment {seg_id} missing from storagev2_manifest_list"
+            base_path, ver = packed_manifests[seg_id]
+            expected_base = posixpath.join(root, f"insert_log/{restored_collection_id}/{part_id}/{seg_id}")
+            assert base_path == expected_base, (
+                f"Segment {seg_id} manifest base_path {base_path!r} != expected {expected_base!r}"
+            )
+            manifest_key = f"{base_path}/_metadata/manifest-{ver}.avro"
+            assert store.stat_object(bucket, manifest_key).size > 0, f"Empty packed manifest {manifest_key}"
+            manifest_records = list(fastavro.reader(io.BytesIO(cls._read_minio_bytes(store, bucket, manifest_key))))
+            assert len(manifest_records) == 1, f"Expected 1 record in {manifest_key}, got {len(manifest_records)}"
+            packed_manifest = manifest_records[0]
+
+            entries = [(entry, None) for entry in packed_manifest.get("indexes") or []]
+            for legacy in seg.get("index_files") or []:
+                assert int(legacy["segment_id"]) == seg_id, legacy
+                direct_paths = [
+                    cls._snapshot_uri_object_key(path, bucket) for path in legacy.get("index_file_paths") or []
+                ]
+                entries.append((legacy, direct_paths))
+
+            for entry, direct_paths in entries:
+                idx_name = entry.get("index_name")
+                if idx_name not in expected_physical_indexes:
+                    continue
+                assert int(entry["num_rows"]) == int(seg["num_of_rows"]), entry
+                paths = entry.get("index_file_keys") if direct_paths is None else direct_paths
+                if not paths and int(entry.get("serialized_size", 0)) == 0:
+                    continue
+                assert int(entry.get("serialized_size", 0)) > 0, entry
+                build, version = int(entry["build_id"]), int(entry["index_version"])
+                assert build > 0 and version >= 0, entry
+                if direct_paths is None:
+                    rel_path = entry["path"]
+                    assert rel_path and "://" not in rel_path and not rel_path.startswith("/"), entry
+                    directory = posixpath.normpath(posixpath.join(base_path, "_index", rel_path))
+                    names = entry["index_file_keys"]
+                    files = [f"{directory}/{name}" for name in names]
+                else:
+                    files = direct_paths
+                    assert files, entry
+                    directory = posixpath.dirname(files[0])
+                    assert all(posixpath.dirname(path) == directory for path in files), files
+                    names = [posixpath.basename(path) for path in files]
+                path_version = int(entry["index_store_path_version"])
+                if path_version == 2:
+                    expected_dir = posixpath.join(base_path, "_index", str(build), str(version))
+                elif path_version == 1:
+                    expected_dir = posixpath.join(
+                        root, f"index_v1/{restored_collection_id}/{part_id}/{seg_id}/{build}/{version}"
+                    )
+                else:
+                    assert path_version == 0, f"Unsupported index path version: {path_version}"
+                    expected_dir = posixpath.join(root, f"index_files/{build}/{version}/{part_id}/{seg_id}")
+                assert directory == expected_dir, (
+                    f"Index {idx_name} path version {path_version}: expected {expected_dir!r}, got {directory!r}"
+                )
+                assert names and len(names) == len(set(names)), entry
+                assert all(name and "/" not in name and name not in (".", "..") for name in names), names
+                for key in files:
+                    if source_marker is not None:
+                        assert source_marker not in f"/{key}", (
+                            f"Restored index {idx_name} object {key!r} references source collection {source_collection_id}"
+                        )
+                    assert store.stat_object(bucket, key).size > 0, f"Index object {key!r} is empty"
+                verified_indexes.setdefault(idx_name, set()).update(files)
+
+            stats_map = packed_manifest.get("stats") or {}
+            stats_root = f"{base_path}/_stats/"
+            for field_id in expected_text_index_field_ids:
+                stat_key = f"text_index.{field_id}"
+                stat_entry = stats_map.get(stat_key)
+                assert stat_entry is not None, (
+                    f"Segment {seg_id} manifest {manifest_key} missing prebuilt {stat_key!r}; "
+                    f"stats keys={sorted(stats_map)}"
+                )
+                raw_paths = stat_entry.get("paths") or []
+                assert raw_paths, f"Segment {seg_id} stat {stat_key!r} has empty paths: {stat_entry}"
+                resolved_paths = []
+                for raw_stat_path in raw_paths:
+                    assert raw_stat_path and "://" not in raw_stat_path, stat_entry
+                    if raw_stat_path.startswith(stats_root):
+                        resolved = posixpath.normpath(raw_stat_path)
+                    else:
+                        assert not raw_stat_path.startswith("/"), stat_entry
+                        resolved = posixpath.normpath(posixpath.join(base_path, "_stats", raw_stat_path))
+                    assert resolved.startswith(stats_root), (
+                        f"Text index {stat_key!r} object {resolved!r} escapes target segment stats root {stats_root!r}"
+                    )
+                    if source_marker is not None:
+                        assert source_marker not in f"/{resolved}", (
+                            f"Restored text index {stat_key!r} object {resolved!r} references source collection "
+                            f"{source_collection_id}"
+                        )
+                    assert store.stat_object(bucket, resolved).size > 0, f"Text index object {resolved!r} is empty"
+                    resolved_paths.append(resolved)
+                verified_text_indexes.setdefault(stat_key, set()).update(resolved_paths)
+
+        missing = set(expected_physical_indexes) - set(verified_indexes)
+        assert not missing, (
+            f"Snapshot {metadata_key} missing nonempty physical index objects for {sorted(missing)}; "
+            f"verified={sorted(verified_indexes)}"
+        )
+        missing_text = {f"text_index.{fid}" for fid in expected_text_index_field_ids} - set(verified_text_indexes)
+        assert not missing_text, (
+            f"Snapshot {metadata_key} missing nonempty prebuilt text index entries for {sorted(missing_text)}; "
+            f"verified={sorted(verified_text_indexes)}"
+        )
+        return {
+            **{name: sorted(keys) for name, keys in verified_indexes.items()},
+            **{name: sorted(keys) for name, keys in verified_text_indexes.items()},
+        }
 
 
 class TestMilvusClientSnapshotDefault(TestMilvusClientSnapshotBase):
@@ -1245,6 +1439,209 @@ class TestMilvusClientSnapshotDataOperations(TestMilvusClientSnapshotBase):
         self.drop_snapshot(client, snapshot_name, collection_name)
         self.drop_collection(client, restored_collection_name)
 
+    @staticmethod
+    def _l0_multi_partition_fixture_ready(metadata, data, deletes):
+        """Verify the source snapshot captured all 315 raw rows and both L0 delete scopes by channel."""
+        partitions = {name: int(pid) for name, pid in metadata["collection"]["partitions"].items()}
+        assert set(partitions) == {"_default", "part_a", "part_b"}, partitions
+        assert len(set(partitions.values())) == 3 and all(pid > 0 for pid in partitions.values())
+
+        counts = {
+            name: sum(int(seg["num_of_rows"]) for seg in data if int(seg["partition_id"]) == pid)
+            for name, pid in partitions.items()
+        }
+        channels = {
+            name: {seg["channel_name"] for seg in data if int(seg["partition_id"]) == pid}
+            for name, pid in partitions.items()
+        }
+        common_channels = channels["_default"]
+        if (
+            counts != {"_default": 100, "part_a": 115, "part_b": 100}
+            or sum(counts.values()) != 315
+            or len(common_channels) != 2
+            or any(chs != common_channels for chs in channels.values())
+        ):
+            return False
+
+        part_a_pid = partitions["part_a"]
+        expected_part_a_pks = {50, *range(100, 140)}
+        expected_coll_pks = {*range(0, 30), *range(200, 250)}
+        part_a_by_channel = {}
+        coll_by_channel = {}
+        for (channel, pid), records in deletes.items():
+            if not records:
+                continue
+            pks = {pk for pk, _ in records}
+            if pid == part_a_pid:
+                part_a_by_channel[channel] = pks
+            elif pid == -1:
+                coll_by_channel[channel] = pks
+            else:
+                return False
+
+        if set(part_a_by_channel) != common_channels:
+            return False
+        if set(coll_by_channel) != common_channels:
+            return False
+
+        # Each PK routes to one vchannel; channel-scoped delete sets must be disjoint and complete.
+        part_a_union = set().union(*part_a_by_channel.values())
+        coll_union = set().union(*coll_by_channel.values())
+        if sum(len(pks) for pks in part_a_by_channel.values()) != len(part_a_union):
+            return False
+        if sum(len(pks) for pks in coll_by_channel.values()) != len(coll_union):
+            return False
+        return part_a_union == expected_part_a_pks and coll_union == expected_coll_pks
+
+    @pytest.mark.tags(CaseLabel.L2)
+    def test_snapshot_restore_multi_partition_l0_deletes_and_reinsert(self, minio_host, minio_bucket):
+        """
+        target: verify snapshot restore materializes both partition-scoped and collection-scoped L0 deletes
+                across multiple partitions and preserves higher-timestamp re-inserts
+        method: flush rows into _default, part_a, part_b across 2 shards -> perform partition-scoped delete in
+                part_a, collection-scoped delete spanning _default and part_b, and re-insert a subset of deleted
+                PKs into part_a without compaction -> snapshot -> confirm source snapshot captured 315 raw rows
+                and both L0 delete scopes by channel -> restore -> drop source -> verify each partition
+        expected: every partition in the restored collection has exact surviving and re-inserted rows
+        """
+        from common.snapshot_import_common import read_snapshot_partition_inventory
+
+        client = self._client()
+        collection_name = cf.gen_collection_name_by_testcase_name()
+        snapshot_name = cf.gen_unique_str(prefix)
+        restored_collection_name = cf.gen_unique_str(prefix + "_restored")
+        minio_cfg = etc.get_minio_config(minio_host, minio_bucket)
+        store = etc.new_minio_client(minio_cfg)
+        bucket = minio_cfg["bucket"]
+
+        schema, _ = self.create_schema(client, enable_dynamic_field=False, auto_id=False)
+        schema.add_field("id", DataType.INT64, is_primary=True)
+        schema.add_field("vector", DataType.FLOAT_VECTOR, dim=default_dim)
+        schema.add_field("version", DataType.INT64)
+
+        index_params, _ = self.prepare_index_params(client)
+        index_params.add_index("vector", index_type="FLAT", metric_type="L2")
+
+        snapshot_created = False
+        restored_created = False
+        try:
+            rng = np.random.default_rng(seed=56344)
+
+            def make_rows(ids, version):
+                return [
+                    {
+                        "id": pk,
+                        "vector": rng.normal(size=default_dim).astype(np.float32).tolist(),
+                        "version": version,
+                    }
+                    for pk in ids
+                ]
+
+            evidence = ""
+            for attempt in range(1, 4):
+                self.create_collection(client, collection_name, schema=schema, index_params=index_params, num_shards=2)
+                self.create_partition(client, collection_name, "part_a")
+                self.create_partition(client, collection_name, "part_b")
+
+                self.insert(client, collection_name, make_rows(range(0, 100), 1))
+                self.insert(client, collection_name, make_rows(range(100, 200), 1), partition_name="part_a")
+                self.insert(client, collection_name, make_rows(range(200, 300), 1), partition_name="part_b")
+                self.flush(client, collection_name)
+
+                # Partition-scoped L0 delete in part_a (delete 100..139 plus PK 50, which exists only in
+                # _default so ignoring partition_name would erroneously remove PK 50 from _default).
+                self.delete(client, collection_name, ids=[50] + list(range(100, 140)), partition_name="part_a")
+                # Collection-scoped L0 delete spanning _default (0..29) and part_b (200..249).
+                self.delete(client, collection_name, ids=list(range(0, 30)) + list(range(200, 250)))
+                # Re-insert PKs 100..114 into part_a with version=2 (newer timestamp than the L0 delete).
+                self.insert(client, collection_name, make_rows(range(100, 115), 2), partition_name="part_a")
+
+                self.create_snapshot(client, snapshot_name, collection_name, compaction_protection_seconds=3600)
+                snapshot_created = True
+                snap_info, _ = self.describe_snapshot(client, snapshot_name, collection_name)
+                metadata, data, deletes, _ = read_snapshot_partition_inventory(
+                    store,
+                    bucket,
+                    snap_info.s3_location,
+                    case_id="L0-MULTI-PARTITION",
+                    allow_empty=True,
+                )
+                evidence = (
+                    f"attempt={attempt}, raw_rows={sum(int(seg['num_of_rows']) for seg in data)}, "
+                    f"deletes={ {k: len(v) for k, v in deletes.items()} }"
+                )
+                if self._l0_multi_partition_fixture_ready(metadata, data, deletes):
+                    log.info(f"Multi-partition L0 snapshot fixture captured: {evidence}")
+                    break
+                log.warning(f"Multi-partition L0 snapshot fixture incomplete, retrying: {evidence}")
+                self.drop_snapshot(client, snapshot_name, collection_name)
+                snapshot_created = False
+                self.drop_collection(client, collection_name)
+            else:
+                pytest.fail(f"Failed to capture both L0 delete scopes in source snapshot: {evidence}")
+
+            job_id, _ = self.restore_snapshot(client, snapshot_name, collection_name, restored_collection_name)
+            restored_created = True
+            wait_for_restore_complete(self, client, job_id, timeout=120)
+
+            self.drop_snapshot(client, snapshot_name, collection_name)
+            snapshot_created = False
+            self.drop_collection(client, collection_name)
+
+            self.load_collection(client, restored_collection_name)
+
+            expected_by_partition = {
+                "_default": {pk: 1 for pk in range(30, 100)},
+                "part_a": {**{pk: 2 for pk in range(100, 115)}, **{pk: 1 for pk in range(140, 200)}},
+                "part_b": {pk: 1 for pk in range(250, 300)},
+            }
+            for part_name, expected in expected_by_partition.items():
+                count_res, _ = self.query(
+                    client,
+                    restored_collection_name,
+                    filter="",
+                    output_fields=["count(*)"],
+                    partition_names=[part_name],
+                )
+                assert count_res == [{"count(*)": len(expected)}], (
+                    f"Partition {part_name} count(*) mismatch after L0 delete snapshot restore: "
+                    f"expected {len(expected)}, got {count_res}"
+                )
+                rows, _ = self.query(
+                    client,
+                    restored_collection_name,
+                    filter="id >= 0",
+                    output_fields=["id", "version"],
+                    partition_names=[part_name],
+                    limit=500,
+                )
+                assert len(rows) == len(expected), (
+                    f"Partition {part_name} row count mismatch (possible duplicate PKs): "
+                    f"expected {len(expected)} rows, got {len(rows)} rows"
+                )
+                actual = {row["id"]: row["version"] for row in rows}
+                assert actual == expected, (
+                    f"Partition {part_name} mismatch after L0 delete snapshot restore: "
+                    f"expected {len(expected)} rows, got {len(actual)} rows"
+                )
+
+            stale_v1_rows, _ = self.query(
+                client,
+                restored_collection_name,
+                filter="id >= 100 and id < 115 and version == 1",
+                output_fields=["id", "version"],
+                partition_names=["part_a"],
+                limit=100,
+            )
+            assert stale_v1_rows == [], (
+                f"Expected old version=1 rows for reinserted PKs 100..114 to be deleted in part_a, got {stale_v1_rows}"
+            )
+        finally:
+            if snapshot_created:
+                self.drop_snapshot(client, snapshot_name, collection_name, check_task=CheckTasks.check_nothing)
+            if restored_created:
+                self.drop_collection(client, restored_collection_name, check_task=CheckTasks.check_nothing)
+
 
 class TestMilvusClientSnapshotIndex(TestMilvusClientSnapshotBase):
     """Test snapshot with various index types - L2"""
@@ -1302,6 +1699,260 @@ class TestMilvusClientSnapshotIndex(TestMilvusClientSnapshotBase):
         # Cleanup
         self.drop_snapshot(client, snapshot_name, collection_name)
         self.drop_collection(client, restored_collection_name)
+
+    @pytest.mark.tags(CaseLabel.L2)
+    def test_snapshot_restore_text_and_json_indexes_after_source_drop(self, minio_host, minio_bucket):
+        """
+        target: verify snapshot restore copies and rewrites Text Match, BM25, JSON Path, and JSON Flat indexes
+        method: create collection with >1024 rows, enable_match VARCHAR + BM25 function, JSON Path (VARCHAR/DOUBLE)
+                and JSON Flat (JSON) indexes -> flush -> snapshot -> restore -> drop source ->
+                verify target snapshot manifest and physical index file ownership -> query and search
+        expected: all indexes survive restore with target-owned physical index objects and queries match oracle
+        """
+        client = self._client()
+        collection_name = cf.gen_collection_name_by_testcase_name()
+        snapshot_name = cf.gen_unique_str(prefix)
+        verify_snapshot_name = cf.gen_unique_str(prefix + "_verify_idx")
+        restored_collection_name = cf.gen_unique_str(prefix + "_restored")
+
+        nb = 1500
+        schema, _ = self.create_schema(client, enable_dynamic_field=False, auto_id=False)
+        schema.add_field("id", DataType.INT64, is_primary=True)
+        schema.add_field("vector", DataType.FLOAT_VECTOR, dim=default_dim)
+        schema.add_field("doc_text", DataType.VARCHAR, max_length=1024, enable_analyzer=True, enable_match=True)
+        schema.add_field("sparse_bm25", DataType.SPARSE_FLOAT_VECTOR)
+        schema.add_field("meta", DataType.JSON)
+        schema.add_function(
+            Function(
+                name="doc_text_bm25",
+                input_field_names=["doc_text"],
+                output_field_names=["sparse_bm25"],
+                function_type=FunctionType.BM25,
+            )
+        )
+
+        index_params, _ = self.prepare_index_params(client)
+        index_params.add_index("vector", index_type="IVF_FLAT", metric_type="L2", params={"nlist": 32})
+        index_params.add_index("sparse_bm25", index_type="SPARSE_INVERTED_INDEX", metric_type="BM25")
+        index_params.add_index(
+            "meta",
+            index_type="INVERTED",
+            index_name="idx_meta_category",
+            params={"json_cast_type": "VARCHAR", "json_path": 'meta["category"]'},
+        )
+        index_params.add_index(
+            "meta",
+            index_type="INVERTED",
+            index_name="idx_meta_score",
+            params={"json_cast_type": "DOUBLE", "json_path": 'meta["score"]'},
+        )
+        index_params.add_index(
+            "meta",
+            index_type="INVERTED",
+            index_name="idx_meta_nested_flat",
+            params={"json_cast_type": "JSON", "json_path": 'meta["nested"]'},
+        )
+
+        self.create_collection(client, collection_name, schema=schema, index_params=index_params, num_shards=1)
+
+        snapshot_created = False
+        verify_snapshot_created = False
+        restored_created = False
+        try:
+            rng = np.random.default_rng(seed=56345)
+            vectors = TestMilvusClientSnapshotDataIntegrity._gen_clustered_vectors(rng, nb, default_dim)
+            categories = ["alpha", "beta", "gamma", "delta", "epsilon"]
+            rows = []
+            for i in range(nb):
+                special_token = "quantumsnapshotneedle" if i % 50 == 7 else f"topic{i % 25}"
+                rows.append(
+                    {
+                        "id": i,
+                        "vector": vectors[i],
+                        "doc_text": f"document {i} about {special_token} in category {categories[i % len(categories)]}",
+                        "meta": {
+                            "category": categories[i % len(categories)],
+                            "score": float(i % 100),
+                            "nested": {
+                                "tag": "targetflattag" if i % 60 == 3 else f"tag{i % 10}",
+                                "rank": i % 7,
+                            },
+                        },
+                    }
+                )
+            self.insert(client, collection_name, rows)
+            self.flush(client, collection_name)
+
+            # Wait for all indexes to finish building on the flushed segment so snapshot copies index files.
+            # Physical indexes must report indexed_rows == nb; JSON Flat (idx_meta_nested_flat) is logical-only.
+            for idx_name, expected_rows in (
+                ("vector", nb),
+                ("sparse_bm25", nb),
+                ("idx_meta_category", nb),
+                ("idx_meta_score", nb),
+                ("idx_meta_nested_flat", None),
+            ):
+                deadline = time.time() + 120
+                last_info = None
+                while time.time() < deadline:
+                    idx_info, _ = self.describe_index(client, collection_name, idx_name)
+                    last_info = idx_info
+                    state = (idx_info or {}).get("state")
+                    if state == "Failed":
+                        pytest.fail(f"Index {idx_name} on {collection_name} failed to build: {idx_info}")
+                    if state == "Finished" and idx_info.get("pending_index_rows", 1) == 0:
+                        if expected_rows is None or (
+                            idx_info.get("indexed_rows") == expected_rows
+                            and idx_info.get("total_rows") == expected_rows
+                        ):
+                            break
+                    time.sleep(1)
+                else:
+                    pytest.fail(
+                        f"Index {idx_name} on {collection_name} did not become ready within 120s "
+                        f"(expected_rows={expected_rows}): {last_info}"
+                    )
+
+            source_desc, _ = self.describe_collection(client, collection_name)
+            source_collection_id = source_desc["collection_id"]
+            source_doc_text_field_id = next(f["field_id"] for f in source_desc["fields"] if f["name"] == "doc_text")
+
+            minio_cfg = etc.get_minio_config(minio_host, minio_bucket)
+            store = etc.new_minio_client(minio_cfg)
+            expected_physical_indexes = ("vector", "sparse_bm25", "idx_meta_category", "idx_meta_score")
+
+            # Confirm the source snapshot captures both the physical indexes and the prebuilt TEXT_MATCH
+            # text_index.<field_id> entry before restoring (retry briefly in case text index stats lag).
+            source_err = None
+            for attempt in range(1, 4):
+                self.create_snapshot(client, snapshot_name, collection_name)
+                snapshot_created = True
+                source_snap_info, _ = self.describe_snapshot(client, snapshot_name, collection_name)
+                try:
+                    self._verify_restored_index_ownership(
+                        store=store,
+                        bucket=minio_cfg["bucket"],
+                        s3_location=source_snap_info.s3_location,
+                        source_collection_id=None,
+                        restored_collection_id=source_collection_id,
+                        expected_physical_indexes=expected_physical_indexes,
+                        expected_total_rows=nb,
+                        expected_text_index_field_ids=(source_doc_text_field_id,),
+                    )
+                    break
+                except AssertionError as exc:
+                    source_err = exc
+                    if attempt == 3:
+                        raise
+                    log.warning(f"Source snapshot attempt {attempt} missing prebuilt text index, retrying: {exc}")
+                    self.drop_snapshot(client, snapshot_name, collection_name)
+                    snapshot_created = False
+                    time.sleep(2)
+            else:
+                raise AssertionError(source_err)
+
+            job_id, _ = self.restore_snapshot(client, snapshot_name, collection_name, restored_collection_name)
+            restored_created = True
+            wait_for_restore_complete(self, client, job_id, timeout=120)
+
+            # Drop source snapshot and collection so restored index reads cannot depend on source files.
+            self.drop_snapshot(client, snapshot_name, collection_name)
+            snapshot_created = False
+            self.drop_collection(client, collection_name)
+
+            restored_desc, _ = self.describe_collection(client, restored_collection_name)
+            restored_collection_id = restored_desc["collection_id"]
+            restored_doc_text_field_id = next(f["field_id"] for f in restored_desc["fields"] if f["name"] == "doc_text")
+
+            restored_indexes, _ = self.list_indexes(client, restored_collection_name)
+            for expected_idx in ("idx_meta_category", "idx_meta_score", "idx_meta_nested_flat"):
+                assert expected_idx in restored_indexes, (
+                    f"Expected JSON index {expected_idx} in restored indexes {restored_indexes}"
+                )
+
+            # Capture a verification snapshot of the restored collection before loading and verify its target
+            # manifest, nonempty physical index objects, and prebuilt text_index.<field_id> files belong to target.
+            self.create_snapshot(client, verify_snapshot_name, restored_collection_name)
+            verify_snapshot_created = True
+            verify_snap_info, _ = self.describe_snapshot(client, verify_snapshot_name, restored_collection_name)
+            self._verify_restored_index_ownership(
+                store=store,
+                bucket=minio_cfg["bucket"],
+                s3_location=verify_snap_info.s3_location,
+                source_collection_id=source_collection_id,
+                restored_collection_id=restored_collection_id,
+                expected_physical_indexes=expected_physical_indexes,
+                expected_total_rows=nb,
+                expected_text_index_field_ids=(restored_doc_text_field_id,),
+            )
+            self.drop_snapshot(client, verify_snapshot_name, restored_collection_name)
+            verify_snapshot_created = False
+
+            self.load_collection(client, restored_collection_name)
+
+            # 1. Text Match query
+            expected_text_ids = {i for i in range(nb) if i % 50 == 7}
+            text_res, _ = self.query(
+                client,
+                restored_collection_name,
+                filter='TEXT_MATCH(doc_text, "quantumsnapshotneedle")',
+                output_fields=["id"],
+                limit=200,
+            )
+            assert {r["id"] for r in text_res} == expected_text_ids
+
+            # 2. BM25 search
+            bm25_res, _ = self.search(
+                client,
+                restored_collection_name,
+                data=["quantumsnapshotneedle"],
+                anns_field="sparse_bm25",
+                limit=10,
+                output_fields=["id"],
+            )
+            bm25_hits = bm25_res[0]
+            assert len(bm25_hits) == 10
+            bm25_ids = [hit["id"] for hit in bm25_hits]
+            assert len(set(bm25_ids)) == 10, f"Expected 10 distinct BM25 hit IDs, got {bm25_ids}"
+            assert set(bm25_ids) <= expected_text_ids, f"Unexpected BM25 hit IDs: {bm25_ids}"
+            bm25_scores = [hit["distance"] for hit in bm25_hits]
+            assert all(math.isfinite(score) and score > 0 for score in bm25_scores), (
+                f"Expected finite positive BM25 scores, got {bm25_scores}"
+            )
+            assert bm25_scores == sorted(bm25_scores, reverse=True), (
+                f"Expected non-increasing BM25 scores, got {bm25_scores}"
+            )
+
+            # 3. JSON Path index filters (VARCHAR + DOUBLE)
+            expected_path_ids = {i for i in range(nb) if categories[i % len(categories)] == "gamma" and (i % 100) >= 95}
+            path_res, _ = self.query(
+                client,
+                restored_collection_name,
+                filter='meta["category"] == "gamma" and meta["score"] >= 95',
+                output_fields=["id"],
+                limit=200,
+            )
+            assert {r["id"] for r in path_res} == expected_path_ids
+
+            # 4. JSON Flat index filter on nested subtree
+            expected_flat_ids = {i for i in range(nb) if i % 60 == 3}
+            flat_res, _ = self.query(
+                client,
+                restored_collection_name,
+                filter='meta["nested"]["tag"] == "targetflattag"',
+                output_fields=["id"],
+                limit=200,
+            )
+            assert {r["id"] for r in flat_res} == expected_flat_ids
+        finally:
+            if verify_snapshot_created:
+                self.drop_snapshot(
+                    client, verify_snapshot_name, restored_collection_name, check_task=CheckTasks.check_nothing
+                )
+            if snapshot_created:
+                self.drop_snapshot(client, snapshot_name, collection_name, check_task=CheckTasks.check_nothing)
+            if restored_created:
+                self.drop_collection(client, restored_collection_name, check_task=CheckTasks.check_nothing)
 
 
 class TestMilvusClientSnapshotDataIntegrity(TestMilvusClientSnapshotBase):
@@ -1473,6 +2124,753 @@ class TestMilvusClientSnapshotDataIntegrity(TestMilvusClientSnapshotBase):
         # Cleanup
         self.drop_snapshot(client, snapshot_name, collection_name)
         self.drop_collection(client, restored_collection_name)
+
+    @staticmethod
+    def _management_base_url():
+        """Resolve Proxy management HTTP base URL (defaults to port 9091 on Milvus host)."""
+        override = os.getenv("MILVUS_MANAGEMENT_URL", "").strip()
+        if override:
+            return override.rstrip("/")
+        uri = getattr(cf.param_info, "param_uri", "") or ""
+        parsed = urlparse(uri) if uri else None
+        host = (parsed.hostname if parsed and parsed.hostname else None) or cf.param_info.param_host or "localhost"
+        port = os.getenv("MILVUS_MANAGEMENT_PORT", "9091").strip() or "9091"
+        return f"http://{host}:{port}"
+
+    @staticmethod
+    def _management_auth():
+        """Build HTTP Basic Auth tuple for Proxy management endpoints when credentials exist."""
+        token = getattr(cf.param_info, "param_token", "") or ""
+        if ":" in token:
+            user, password = token.split(":", 1)
+            if user and password:
+                return (user, password)
+        user = getattr(cf.param_info, "param_user", "") or ""
+        password = getattr(cf.param_info, "param_password", "") or ""
+        if user and password:
+            return (user, password)
+        return None
+
+    @classmethod
+    def _fetch_datacoord_json(cls, path, params=None, timeout=15):
+        """Send an authenticated management GET request to Proxy and return decoded JSON."""
+        url = f"{cls._management_base_url()}{path}"
+        headers = {"X-Milvus-Admin-Request": "true"}
+        resp = requests.get(
+            url,
+            params=params,
+            headers=headers,
+            auth=cls._management_auth(),
+            timeout=timeout,
+        )
+        assert resp.status_code == 200, f"Management API {url} returned HTTP {resp.status_code}: {resp.text[:500]}"
+        return resp.json()
+
+    @classmethod
+    def _wait_for_datacoord_flushed_segments(cls, collection_id, expected_rows, timeout=30):
+        """Poll DataCoord /api/v1/_dc/segments?in=dc until active flushed segments cover expected_rows.
+
+        ``in=dc`` is passed explicitly because ``getDataComponentMetrics`` drops
+        handler-level customParams, so DataCoord routes to ``GetSegmentsMetrics``
+        (which reports ``mem_size = SegmentInfo.GetSegmentSize()``) only when
+        ``in=dc`` is present in the query string.
+        """
+        deadline = time.time() + timeout
+        last_segments = []
+        while time.time() < deadline:
+            payload = cls._fetch_datacoord_json(
+                "/api/v1/_dc/segments",
+                params={"in": "dc", "collection_id": str(collection_id)},
+            )
+            assert isinstance(payload, list), f"Unexpected /_dc/segments payload: {payload!r}"
+            flushed = [
+                seg
+                for seg in payload
+                if int(seg.get("collection_id", 0)) == int(collection_id)
+                and seg.get("state") == "Flushed"
+                and not seg.get("compacted", False)
+                and not seg.get("is_importing", False)
+                and seg.get("level") != "L0"
+                and int(seg.get("num_of_rows", 0)) > 0
+            ]
+            last_segments = flushed
+            if sum(int(seg.get("num_of_rows", 0)) for seg in flushed) == expected_rows:
+                return flushed
+            time.sleep(1)
+        raise AssertionError(
+            f"DataCoord flushed segments for collection_id={collection_id} did not reach "
+            f"{expected_rows} rows within {timeout}s; last_segments={last_segments}"
+        )
+
+    @classmethod
+    def _get_datacoord_index_id(cls, collection_id, index_name):
+        """Return the active DataCoord index_id for (collection_id, index_name)."""
+        payload = cls._fetch_datacoord_json("/api/v1/_index/list", params={"collection_id": str(collection_id)})
+        assert isinstance(payload, list), f"Unexpected /_index/list payload: {payload!r}"
+        matches = [
+            idx
+            for idx in payload
+            if int(idx.get("collection_id", 0)) == int(collection_id)
+            and idx.get("name") == index_name
+            and not idx.get("is_deleted", False)
+        ]
+        assert len(matches) == 1, (
+            f"Expected exactly 1 active index named {index_name!r} for collection_id={collection_id}, "
+            f"got {matches} (all={payload})"
+        )
+        return int(matches[0]["index_id"])
+
+    @classmethod
+    def _get_datacoord_build_index_tasks(cls, collection_id, index_id=None):
+        """Return DataCoord build_index task stats filtered to collection_id (and optional index_id)."""
+        payload = cls._fetch_datacoord_json("/api/v1/_dc/tasks/build_index")
+        assert isinstance(payload, list), f"Unexpected /_dc/tasks/build_index payload: {payload!r}"
+        return [
+            task
+            for task in payload
+            if int(task.get("collection_id", 0)) == int(collection_id)
+            and (index_id is None or int(task.get("index_id", 0)) == int(index_id))
+        ]
+
+    @staticmethod
+    def _decode_segment_statistics_proto(data):
+        """Decode insert_binlog_size (field 1) and null_counts (field 13) from datapb.Statistics wire bytes."""
+
+        def read_varint(buf, pos):
+            shift = 0
+            result = 0
+            while True:
+                b = buf[pos]
+                pos += 1
+                result |= (b & 0x7F) << shift
+                if not (b & 0x80):
+                    return result, pos
+                shift += 7
+
+        def decode_map_entry(entry_buf):
+            key = 0
+            val = 0
+            p = 0
+            n = len(entry_buf)
+            while p < n:
+                tag, p = read_varint(entry_buf, p)
+                field_no, wire_type = tag >> 3, tag & 0x7
+                if wire_type == 0:
+                    v, p = read_varint(entry_buf, p)
+                    if field_no == 1:
+                        key = v
+                    elif field_no == 2:
+                        val = v
+                elif wire_type == 1:
+                    p += 8
+                elif wire_type == 2:
+                    length, p = read_varint(entry_buf, p)
+                    p += length
+                elif wire_type == 5:
+                    p += 4
+                else:
+                    raise ValueError(f"Unsupported protobuf wire type {wire_type} in map entry")
+            return key, val
+
+        insert_binlog_size = 0
+        null_counts = {}
+        pos = 0
+        end = len(data)
+        while pos < end:
+            tag, pos = read_varint(data, pos)
+            field_no, wire_type = tag >> 3, tag & 0x7
+            if wire_type == 0:
+                val, pos = read_varint(data, pos)
+                if field_no == 1:
+                    insert_binlog_size = val
+            elif wire_type == 1:
+                pos += 8
+            elif wire_type == 2:
+                length, pos = read_varint(data, pos)
+                chunk = data[pos : pos + length]
+                pos += length
+                if field_no == 13:
+                    k, v = decode_map_entry(chunk)
+                    null_counts[k] = v
+            elif wire_type == 5:
+                pos += 4
+            else:
+                raise ValueError(f"Unsupported protobuf wire type {wire_type} in datapb.Statistics")
+        return {"insert_binlog_size": insert_binlog_size, "null_counts": null_counts}
+
+    @classmethod
+    def _read_snapshot_segment_statistics(cls, store, bucket, s3_location):
+        """Read persisted datapb.Statistics and storage metadata from each L1 segment manifest in a snapshot bundle."""
+        import fastavro
+
+        metadata_key = cls._snapshot_uri_object_key(s3_location, bucket)
+        metadata = json.loads(cls._read_minio_bytes(store, bucket, metadata_key))
+        manifest_list = metadata.get("manifest_list") or []
+        assert manifest_list, f"Snapshot metadata {metadata_key} has no segment manifests: {metadata}"
+        packed_manifests = {}
+        for item in metadata.get("storagev2_manifest_list") or []:
+            manifest_ref = json.loads(item["manifest"])
+            if manifest_ref.get("base_path") and int(manifest_ref.get("ver", 0)) > 0:
+                packed_manifests[int(item["segment_id"])] = manifest_ref
+
+        stats_records = []
+        for raw_path in manifest_list:
+            manifest_key = cls._snapshot_uri_object_key(raw_path, bucket)
+            avro_bytes = cls._read_minio_bytes(store, bucket, manifest_key)
+            records = list(fastavro.reader(io.BytesIO(avro_bytes)))
+            assert len(records) == 1, f"Expected 1 record in snapshot manifest {manifest_key}, got {len(records)}"
+            rec = records[0]
+            if int(rec.get("segment_level", 0)) == 1 or int(rec.get("num_of_rows", 0)) <= 0:
+                continue
+            stats_bytes = rec.get("stats")
+            assert stats_bytes, f"Segment {rec.get('segment_id')} snapshot manifest has empty stats: {rec}"
+            seg_id = int(rec["segment_id"])
+            stats_records.append(
+                {
+                    "segment_id": seg_id,
+                    "num_of_rows": int(rec["num_of_rows"]),
+                    "storage_version": int(rec.get("storage_version", 0)),
+                    "binlog_files": rec.get("binlog_files") or [],
+                    "has_packed_manifest": seg_id in packed_manifests,
+                    **cls._decode_segment_statistics_proto(stats_bytes),
+                }
+            )
+        assert stats_records, f"No L1 data segment manifests found in snapshot {metadata_key}"
+        return stats_records
+
+    @classmethod
+    def _verify_restored_lob_manifests(
+        cls,
+        store,
+        bucket,
+        s3_location,
+        source_collection_id,
+        restored_collection_id,
+        field_id,
+        expected_total_rows=None,
+    ):
+        """Verify Storage V3 segment manifests published by a verification snapshot reference target-owned LOBs."""
+        import fastavro
+        from common.snapshot_import_common import snapshot_manifest_versions
+
+        metadata_key = cls._snapshot_uri_object_key(s3_location, bucket)
+        anchor = re.fullmatch(r"(?:(.*)/)?snapshots/[0-9]+/metadata/[0-9]+\.json", metadata_key)
+        assert anchor, f"Unexpected snapshot metadata key format: {metadata_key}"
+        root = anchor.group(1) or ""
+        metadata = json.loads(cls._read_minio_bytes(store, bucket, metadata_key))
+        manifest_list = metadata.get("manifest_list") or []
+        assert manifest_list, f"Snapshot {metadata_key} has no segment manifests: {metadata}"
+
+        packed_manifests = snapshot_manifest_versions(metadata)
+        assert packed_manifests, f"Snapshot {metadata_key} has no storagev2_manifest_list entries: {metadata}"
+
+        data_segments = []
+        for raw_path in manifest_list:
+            seg_key = cls._snapshot_uri_object_key(raw_path, bucket)
+            seg_records = list(fastavro.reader(io.BytesIO(cls._read_minio_bytes(store, bucket, seg_key))))
+            assert len(seg_records) == 1, f"Expected 1 record in {seg_key}, got {len(seg_records)}"
+            rec = seg_records[0]
+            if int(rec.get("segment_level", 0)) == 1 or int(rec.get("num_of_rows", 0)) <= 0:
+                continue
+            data_segments.append(rec)
+        assert data_segments, f"No L1 data segments in snapshot {metadata_key}"
+        data_seg_ids = {int(seg["segment_id"]) for seg in data_segments}
+        assert len(data_seg_ids) == len(data_segments), f"Duplicate segment IDs in snapshot {metadata_key}"
+        if metadata.get("segment_ids") is not None:
+            assert data_seg_ids <= {int(seg_id) for seg_id in metadata["segment_ids"]}, (
+                f"Data segment IDs {sorted(data_seg_ids)} missing from metadata.segment_ids={metadata['segment_ids']}"
+            )
+        assert set(packed_manifests) == data_seg_ids, (
+            f"Snapshot {metadata_key} storagev2_manifest_list segment IDs {sorted(packed_manifests)} "
+            f"!= data segment IDs {sorted(data_seg_ids)}"
+        )
+        if expected_total_rows is not None:
+            assert sum(int(seg["num_of_rows"]) for seg in data_segments) == expected_total_rows, (
+                f"Snapshot row count mismatch: expected {expected_total_rows}, got {data_segments}"
+            )
+
+        target_prefix = posixpath.join(root, f"insert_log/{restored_collection_id}") + "/"
+        source_segment_marker = f"/insert_log/{source_collection_id}/"
+        verified_lob_keys = set()
+        for seg in sorted(data_segments, key=lambda s: int(s["segment_id"])):
+            seg_id = int(seg["segment_id"])
+            part_id = int(seg["partition_id"])
+            raw_base_path, version = packed_manifests[seg_id]
+            seg_base = cls._snapshot_uri_object_key(raw_base_path, bucket).rstrip("/")
+            expected_base = posixpath.join(root, f"insert_log/{restored_collection_id}/{part_id}/{seg_id}")
+            assert seg_base == expected_base, (
+                f"Segment {seg_id} manifest base_path {seg_base!r} != expected {expected_base!r}"
+            )
+            manifest_key = f"{seg_base}/_metadata/manifest-{version}.avro"
+            assert store.stat_object(bucket, manifest_key).size > 0, f"Empty packed manifest {manifest_key}"
+            avro_bytes = cls._read_minio_bytes(store, bucket, manifest_key)
+            records = list(fastavro.reader(io.BytesIO(avro_bytes)))
+            assert len(records) == 1, f"Expected 1 record in {manifest_key}, got {len(records)}"
+            lob_root = seg_base.rsplit("/", 1)[0] + "/lobs/"
+            for entry in records[0].get("lob_files") or []:
+                assert int(entry["field_id"]) == int(field_id), (
+                    f"Unexpected LOB field_id in {manifest_key}: expected {field_id}, got {entry}"
+                )
+                rel_or_abs = entry["path"]
+                assert rel_or_abs and "://" not in rel_or_abs and ".." not in rel_or_abs.split("/"), (
+                    f"Invalid LOB path in {manifest_key}: {entry}"
+                )
+                lob_key = rel_or_abs if rel_or_abs.startswith(lob_root) else lob_root + rel_or_abs
+                assert lob_key.startswith(target_prefix), (
+                    f"Restored LOB path {lob_key!r} is not owned by target prefix {target_prefix!r}"
+                )
+                assert source_segment_marker not in f"/{lob_key}", (
+                    f"Restored LOB path {lob_key!r} still references source collection {source_collection_id}"
+                )
+                assert lob_key.startswith(f"{lob_root}{field_id}/_data/"), (
+                    f"Restored LOB path {lob_key!r} is outside field {field_id} namespace under {lob_root!r}"
+                )
+                assert 0 < int(entry["valid_rows"]) <= int(entry["total_rows"]), (
+                    f"Invalid LOB row counts in {manifest_key}: {entry}"
+                )
+                stat = store.stat_object(bucket, lob_key)
+                assert stat.size > 0, f"Target-owned LOB object {lob_key} is empty"
+                verified_lob_keys.add(lob_key)
+
+        assert verified_lob_keys, (
+            f"Restored verification snapshot {metadata_key} registered no lob_files for field_id={field_id}: "
+            f"{packed_manifests}"
+        )
+        return sorted(verified_lob_keys)
+
+    @staticmethod
+    def _gen_clustered_vectors(rng, count, dim, num_clusters=16):
+        """Generate structured clustered float32 vectors suitable for trainable IVF indexes."""
+        centers = rng.normal(loc=0.0, scale=1.0, size=(num_clusters, dim)).astype(np.float32)
+        cluster_ids = rng.integers(0, num_clusters, size=count)
+        noise = rng.normal(loc=0.0, scale=0.1, size=(count, dim)).astype(np.float32)
+        vectors = centers[cluster_ids] + noise
+        return vectors.tolist()
+
+    @staticmethod
+    def _restart_milvus_via_env():
+        """Run user-supplied restart command for L3 post-restart regression tests."""
+        restart_cmd = os.getenv("MILVUS_RESTART_CMD", "").strip()
+        if not restart_cmd:
+            pytest.skip("MILVUS_RESTART_CMD is required to restart Milvus/DataCoord for this L3 case")
+        log.info(f"Running MILVUS_RESTART_CMD: {restart_cmd}")
+        res = subprocess.run(restart_cmd, shell=True, check=False, capture_output=True, text=True, timeout=300)
+        assert res.returncode == 0, (
+            f"MILVUS_RESTART_CMD failed (rc={res.returncode}): stdout={res.stdout[-500:]} stderr={res.stderr[-500:]}"
+        )
+
+    def _wait_for_client_reconnect(self, timeout=60):
+        """Reconnect MilvusClient with bounded retry after a server/DataCoord restart."""
+        deadline = time.time() + timeout
+        last_err = None
+        while time.time() < deadline:
+            uri = cf.param_info.param_uri or f"http://{cf.param_info.param_host}:{cf.param_info.param_port}"
+            res, is_succ = self.init_milvus_client(
+                uri=uri,
+                token=cf.param_info.param_token,
+                check_task=CheckTasks.check_nothing,
+            )
+            if is_succ and res is not None:
+                return res
+            last_err = res
+            time.sleep(2)
+        raise AssertionError(f"Failed to reconnect MilvusClient within {timeout}s after restart: {last_err}")
+
+    def _run_snapshot_restore_segment_size_check(
+        self, collection_name, restart_before_snapshot=False, minio_host=None, minio_bucket=None
+    ):
+        """Shared flow verifying DataCoord flushed segment mem_size, NullCounts stats, and nullable vector indexing."""
+        if restart_before_snapshot and not os.getenv("MILVUS_RESTART_CMD", "").strip():
+            pytest.skip("MILVUS_RESTART_CMD is required to restart Milvus/DataCoord for this L3 case")
+
+        client = self._client()
+        snapshot_name = cf.gen_unique_str(prefix)
+        verify_snapshot_name = cf.gen_unique_str(prefix + "_verify")
+        restored_collection_name = cf.gen_unique_str(prefix + "_restored")
+
+        nb = 3000
+        expected_null_count = nb // 10  # 300 nulls -> 2700 non-null vectors (>= 1024 trainable threshold)
+        schema, _ = self.create_schema(client, enable_dynamic_field=False, auto_id=False)
+        schema.add_field("id", DataType.INT64, is_primary=True)
+        schema.add_field("vector", DataType.FLOAT_VECTOR, dim=default_dim)
+        schema.add_field("nullable_vector", DataType.FLOAT_VECTOR, dim=default_dim, nullable=True)
+        schema.add_field("varchar_field", DataType.VARCHAR, max_length=256)
+
+        # Create the collection without auto-loading so nullable_vector stays unindexed before snapshot.
+        self.create_collection(
+            client,
+            collection_name,
+            schema=schema,
+            num_shards=1,
+        )
+        index_params, _ = self.prepare_index_params(client)
+        index_params.add_index("vector", index_type="IVF_FLAT", metric_type="L2", params={"nlist": 32})
+        self.create_index(client, collection_name, index_params)
+
+        snapshot_created = False
+        verify_snapshot_created = False
+        restored_created = False
+        try:
+            rng = np.random.default_rng(seed=56343)
+            vectors = self._gen_clustered_vectors(rng, nb, default_dim)
+            nullable_vectors = self._gen_clustered_vectors(rng, nb, default_dim)
+            rows = [
+                {
+                    "id": i,
+                    "vector": vectors[i],
+                    "nullable_vector": None if i % 10 == 0 else nullable_vectors[i],
+                    "varchar_field": f"payload_{i:06d}_{'x' * 64}",
+                }
+                for i in range(nb)
+            ]
+            self.insert(client, collection_name, rows)
+            self.flush(client, collection_name)
+
+            source_desc, _ = self.describe_collection(client, collection_name)
+            source_collection_id = source_desc["collection_id"]
+            source_segments = self._wait_for_datacoord_flushed_segments(source_collection_id, expected_rows=nb)
+            source_total_mem_size = sum(int(seg.get("mem_size", 0)) for seg in source_segments)
+
+            # Raw float32 payload of 3000 dense + 2700 nullable 128D vectors is ~2.78 MB.
+            # Require at least half of that so statslog-only fallback (tens of KB) cannot pass.
+            expected_min_bytes = (nb * default_dim * 4 * 2) // 2
+            assert source_total_mem_size >= expected_min_bytes, (
+                f"Source DataCoord flushed mem_size unexpectedly small: "
+                f"{source_total_mem_size} < {expected_min_bytes}, segments={source_segments}"
+            )
+
+            if restart_before_snapshot:
+                # Restart DataCoord/standalone so Storage V3 segments reload from etcd as manifest-only
+                # (empty Binlogs, persisted Statistics), matching the #56343 reproduction precondition.
+                self._restart_milvus_via_env()
+                client = self._wait_for_client_reconnect(timeout=60)
+                source_segments = self._wait_for_datacoord_flushed_segments(source_collection_id, expected_rows=nb)
+                source_total_mem_size = sum(int(seg.get("mem_size", 0)) for seg in source_segments)
+                assert source_total_mem_size >= expected_min_bytes, (
+                    f"Post-restart source DataCoord flushed mem_size unexpectedly small: "
+                    f"{source_total_mem_size} < {expected_min_bytes}, segments={source_segments}"
+                )
+
+            self.create_snapshot(client, snapshot_name, collection_name)
+            snapshot_created = True
+
+            # Verify the source snapshot's persisted datapb.Statistics (and for the restart case, confirm
+            # the #56343 manifest-only precondition: storage_version == 3, packed manifest, empty binlog_files).
+            source_nullable_field_id = next(
+                int(f["field_id"]) for f in source_desc["fields"] if f["name"] == "nullable_vector"
+            )
+            source_snap_info, _ = self.describe_snapshot(client, snapshot_name, collection_name)
+            minio_cfg = etc.get_minio_config(minio_host, minio_bucket)
+            store = etc.new_minio_client(minio_cfg)
+            source_stats = self._read_snapshot_segment_statistics(
+                store, minio_cfg["bucket"], source_snap_info.s3_location
+            )
+            assert sum(item["insert_binlog_size"] for item in source_stats) >= expected_min_bytes, (
+                f"Source snapshot Statistics.insert_binlog_size below floor: {source_stats}"
+            )
+            assert all(source_nullable_field_id in item["null_counts"] for item in source_stats), (
+                f"Source snapshot missing NullCounts for nullable_vector field_id={source_nullable_field_id}: "
+                f"{source_stats}"
+            )
+            source_null_count = sum(item["null_counts"][source_nullable_field_id] for item in source_stats)
+            assert source_null_count == expected_null_count, (
+                f"Source snapshot NullCounts mismatch for nullable_vector field_id={source_nullable_field_id}: "
+                f"expected {expected_null_count}, got {source_null_count}, stats={source_stats}"
+            )
+            if restart_before_snapshot:
+                assert all(item["storage_version"] == 3 for item in source_stats), (
+                    f"Expected Storage V3 segments after restart for #56343 precondition: {source_stats}"
+                )
+                assert all(item["has_packed_manifest"] for item in source_stats), (
+                    f"Expected packed manifest reference after restart for #56343 precondition: {source_stats}"
+                )
+                assert all(not item["binlog_files"] for item in source_stats), (
+                    f"Expected empty binlog_files (manifest-only segment) after restart for #56343: {source_stats}"
+                )
+
+            job_id, _ = self.restore_snapshot(client, snapshot_name, collection_name, restored_collection_name)
+            restored_created = True
+            wait_for_restore_complete(self, client, job_id)
+
+            restored_desc, _ = self.describe_collection(client, restored_collection_name)
+            restored_collection_id = restored_desc["collection_id"]
+            nullable_field_id = next(
+                int(f["field_id"]) for f in restored_desc["fields"] if f["name"] == "nullable_vector"
+            )
+            restored_segments = self._wait_for_datacoord_flushed_segments(restored_collection_id, expected_rows=nb)
+            restored_total_mem_size = sum(int(seg.get("mem_size", 0)) for seg in restored_segments)
+            log.info(
+                f"Snapshot restore DataCoord segment mem_size comparison "
+                f"(restart_before_snapshot={restart_before_snapshot}): "
+                f"source={source_total_mem_size} ({len(source_segments)} segs), "
+                f"restored={restored_total_mem_size} ({len(restored_segments)} segs)"
+            )
+
+            assert restored_total_mem_size >= expected_min_bytes, (
+                f"Restored DataCoord flushed mem_size dropped below insert payload floor "
+                f"(possible #56343 insert-stats loss): restored={restored_total_mem_size}, "
+                f"source={source_total_mem_size}, segments={restored_segments}"
+            )
+            allowed_delta = max(int(source_total_mem_size * 0.1), 64 * 1024)
+            assert abs(restored_total_mem_size - source_total_mem_size) <= allowed_delta, (
+                f"Restored DataCoord flushed mem_size diverged from source: "
+                f"restored={restored_total_mem_size}, source={source_total_mem_size}, "
+                f"allowed_delta={allowed_delta}, restored_segments={restored_segments}"
+            )
+
+            # Directly verify restored DataCoord segment Statistics (including NullCounts for nullable_vector)
+            # by snapshotting the restored collection and decoding the persisted datapb.Statistics payload.
+            self.create_snapshot(client, verify_snapshot_name, restored_collection_name)
+            verify_snapshot_created = True
+            verify_snap_info, _ = self.describe_snapshot(client, verify_snapshot_name, restored_collection_name)
+            restored_stats = self._read_snapshot_segment_statistics(
+                store, minio_cfg["bucket"], verify_snap_info.s3_location
+            )
+            assert sum(item["insert_binlog_size"] for item in restored_stats) >= expected_min_bytes, (
+                f"Restored snapshot Statistics.insert_binlog_size below floor: {restored_stats}"
+            )
+            assert all(nullable_field_id in item["null_counts"] for item in restored_stats), (
+                f"Missing NullCounts entry for nullable_vector field_id={nullable_field_id}: {restored_stats}"
+            )
+            restored_null_count = sum(item["null_counts"][nullable_field_id] for item in restored_stats)
+            assert restored_null_count == expected_null_count, (
+                f"Restored NullCounts mismatch for nullable_vector field_id={nullable_field_id}: "
+                f"expected {expected_null_count}, got {restored_null_count}, stats={restored_stats}"
+            )
+            self.drop_snapshot(client, verify_snapshot_name, restored_collection_name)
+            verify_snapshot_created = False
+
+            # Build a trainable index on the restored nullable vector and verify DataCoord dispatched
+            # a real worker build specifically for nullable_vector's index_id.
+            nullable_index_params, _ = self.prepare_index_params(client)
+            nullable_index_params.add_index(
+                "nullable_vector",
+                index_type="IVF_FLAT",
+                metric_type="L2",
+                params={"nlist": 32},
+            )
+            self.create_index(client, restored_collection_name, nullable_index_params, sync=True)
+
+            idx_desc, _ = self.describe_index(client, restored_collection_name, "nullable_vector")
+            assert idx_desc.get("state") == "Finished", f"Expected Finished index state, got {idx_desc}"
+            assert idx_desc.get("indexed_rows") == nb, f"Expected indexed_rows={nb}, got {idx_desc}"
+
+            nullable_index_id = self._get_datacoord_index_id(restored_collection_id, "nullable_vector")
+            # Filter by collection_id AND index_id (rather than pre-index segment IDs, which SortCompaction
+            # can replace) so tasks for the non-nullable vector index cannot mask nullable_vector.
+            build_tasks = self._get_datacoord_build_index_tasks(restored_collection_id, index_id=nullable_index_id)
+            assert build_tasks, (
+                f"Expected DataCoord build_index task records for restored collection_id={restored_collection_id}, "
+                f"index_id={nullable_index_id}"
+            )
+            for task in build_tasks:
+                fail_reason = task.get("fail_reason") or ""
+                assert "fake finished" not in fail_reason.lower(), (
+                    f"Restored nullable vector index task fake-finished (missing NullCounts): {task}"
+                )
+                assert int(task.get("node_id", 0)) > 0 or int(task.get("index_size", 0)) > 0, (
+                    f"Restored index task was not dispatched to a worker and produced 0 index bytes: {task}"
+                )
+
+            self.load_collection(client, restored_collection_name)
+            res, _ = self.query(client, restored_collection_name, filter="", output_fields=["count(*)"])
+            assert res[0]["count(*)"] == nb, f"Expected {nb} rows after restore, got {res[0]['count(*)']}"
+        finally:
+            if verify_snapshot_created:
+                self.drop_snapshot(
+                    client, verify_snapshot_name, restored_collection_name, check_task=CheckTasks.check_nothing
+                )
+            if snapshot_created:
+                self.drop_snapshot(client, snapshot_name, collection_name, check_task=CheckTasks.check_nothing)
+            if restored_created:
+                self.drop_collection(client, restored_collection_name, check_task=CheckTasks.check_nothing)
+
+    @pytest.mark.tags(CaseLabel.L3)
+    def test_snapshot_restore_preserves_datacoord_segment_size(self, minio_host, minio_bucket):
+        """
+        target: verify snapshot restore preserves DataCoord segment size statistics, NullCounts, and nullable vector indexability
+        method: flush segment with >1024 rows and nullable vector (with nulls) -> record source mem_size via Proxy
+                management GET /api/v1/_dc/segments?in=dc -> snapshot & restore -> compare restored
+                flushed mem_size, verify persisted Statistics.NullCounts directly, and build trainable IVF_FLAT index
+                on the restored nullable vector isolated by index_id
+        expected: restored DataCoord flushed mem_size and NullCounts match source and restored nullable
+                  vector is dispatched to a real index worker rather than fake-finishing
+        """
+        self._run_snapshot_restore_segment_size_check(
+            cf.gen_collection_name_by_testcase_name(),
+            restart_before_snapshot=False,
+            minio_host=minio_host,
+            minio_bucket=minio_bucket,
+        )
+
+    @pytest.mark.tags(CaseLabel.L3)
+    def test_snapshot_restore_after_restart_preserves_datacoord_segment_size(self, minio_host, minio_bucket):
+        """
+        target: regression test for #56343 — verify manifest-only Storage V3 segments preserve DataCoord
+                segment size statistics, NullCounts, and nullable vector indexability after DataCoord restart + restore
+        method: flush Storage V3 segment -> restart Milvus/DataCoord via MILVUS_RESTART_CMD so segment
+                reloads from etcd with empty Binlogs -> snapshot & restore -> compare DataCoord flushed
+                mem_size via GET /api/v1/_dc/segments?in=dc, verify Statistics.NullCounts directly, and build
+                IVF_FLAT on nullable_vector isolated by index_id
+        expected: restored DataCoord flushed mem_size and NullCounts match post-restart source (do not drop
+                  to 0/missing) and restored nullable vector builds on a worker rather than fake-finishing
+        """
+        self._run_snapshot_restore_segment_size_check(
+            cf.gen_collection_name_by_testcase_name(),
+            restart_before_snapshot=True,
+            minio_host=minio_host,
+            minio_bucket=minio_bucket,
+        )
+
+    @pytest.mark.tags(CaseLabel.L1)
+    def test_snapshot_restore_text_lob_after_source_drop(self, minio_host, minio_bucket):
+        """
+        target: verify snapshot restore copies out-of-line DataType.TEXT LOB objects independently of source
+        method: insert inline and >64 KiB LOB payloads into a DataType.TEXT field with enable_match and BM25 ->
+                flush -> snapshot -> restore -> drop source snapshot and collection -> verify restored manifest
+                references target-owned LOB objects in storage -> read back and query
+        expected: restored manifests reference only target-owned existing LOB objects, every inline and >64 KiB LOB
+                  payload matches byte-for-byte after source drop, and text_match plus BM25 search match oracle
+        """
+        client = self._client()
+        collection_name = cf.gen_collection_name_by_testcase_name()
+        snapshot_name = cf.gen_unique_str(prefix)
+        verify_snapshot_name = cf.gen_unique_str(prefix + "_verify_lob")
+        restored_collection_name = cf.gen_unique_str(prefix + "_restored")
+
+        schema, _ = self.create_schema(client, enable_dynamic_field=False, auto_id=False)
+        schema.add_field("id", DataType.INT64, is_primary=True)
+        schema.add_field("vector", DataType.FLOAT_VECTOR, dim=default_dim)
+        schema.add_field("content", DataType.TEXT, enable_analyzer=True, enable_match=True)
+        schema.add_field("content_bm25", DataType.SPARSE_FLOAT_VECTOR)
+        schema.add_function(
+            Function(
+                name="content_lob_bm25",
+                input_field_names=["content"],
+                output_field_names=["content_bm25"],
+                function_type=FunctionType.BM25,
+            )
+        )
+
+        index_params, _ = self.prepare_index_params(client)
+        index_params.add_index("vector", index_type="FLAT", metric_type="L2")
+        index_params.add_index("content_bm25", index_type="SPARSE_INVERTED_INDEX", metric_type="BM25")
+        self.create_collection(client, collection_name, schema=schema, index_params=index_params, num_shards=1)
+
+        snapshot_created = False
+        verify_snapshot_created = False
+        restored_created = False
+        try:
+            rng = np.random.default_rng(seed=56346)
+            # Mix short inline strings (<64 KiB) with out-of-line LOB payloads (>64 KiB).
+            expected_texts = {}
+            rows = []
+            for i in range(12):
+                if i % 2 == 0:
+                    filler = f"lobchunk{i:02d} " * 7000  # ~77 KiB -> forces out-of-line LOB storage
+                    sentinel = "lobsentinelzero" if i % 3 == 0 else f"lobsentinel{i % 3}"
+                    text = f"lobheader{i} {sentinel} {filler} lobtail{i}"
+                else:
+                    text = f"inlinedoc{i} shorttoken{i % 3}"
+                expected_texts[i] = text
+                rows.append(
+                    {
+                        "id": i,
+                        "vector": rng.normal(size=default_dim).astype(np.float32).tolist(),
+                        "content": text,
+                    }
+                )
+
+            self.insert(client, collection_name, rows)
+            self.flush(client, collection_name)
+
+            source_desc, _ = self.describe_collection(client, collection_name)
+            source_collection_id = str(source_desc["collection_id"])
+
+            self.create_snapshot(client, snapshot_name, collection_name)
+            snapshot_created = True
+
+            job_id, _ = self.restore_snapshot(client, snapshot_name, collection_name, restored_collection_name)
+            restored_created = True
+            wait_for_restore_complete(self, client, job_id, timeout=120)
+
+            restored_desc, _ = self.describe_collection(client, restored_collection_name)
+            restored_collection_id = str(restored_desc["collection_id"])
+            content_field_id = next(int(f["field_id"]) for f in restored_desc["fields"] if f["name"] == "content")
+
+            # Drop source snapshot and collection, then capture a verification snapshot before load
+            # to verify the exact DataCoord-published Storage V3 manifest revisions point only at
+            # target-owned LOB objects (not source paths masked by the 1h LOB GC safety window).
+            self.drop_snapshot(client, snapshot_name, collection_name)
+            snapshot_created = False
+            self.drop_collection(client, collection_name)
+
+            self.create_snapshot(client, verify_snapshot_name, restored_collection_name)
+            verify_snapshot_created = True
+            verify_snap_info, _ = self.describe_snapshot(client, verify_snapshot_name, restored_collection_name)
+
+            minio_cfg = etc.get_minio_config(minio_host, minio_bucket)
+            store = etc.new_minio_client(minio_cfg)
+            verified_lobs = self._verify_restored_lob_manifests(
+                store,
+                minio_cfg["bucket"],
+                verify_snap_info.s3_location,
+                source_collection_id,
+                restored_collection_id,
+                content_field_id,
+                expected_total_rows=len(expected_texts),
+            )
+            log.info(f"Verified target-owned restored LOB objects: {verified_lobs}")
+            self.drop_snapshot(client, verify_snapshot_name, restored_collection_name)
+            verify_snapshot_created = False
+
+            self.load_collection(client, restored_collection_name)
+            res, _ = self.query(
+                client,
+                restored_collection_name,
+                filter="id >= 0",
+                output_fields=["id", "content"],
+                limit=50,
+            )
+            assert len(res) == len(expected_texts)
+            assert {row["id"] for row in res} == set(expected_texts), (
+                f"Restored LOB readback PK set mismatch: expected {sorted(expected_texts)}, "
+                f"got {sorted(row['id'] for row in res)}"
+            )
+            for row in res:
+                pk = row["id"]
+                assert row["content"] == expected_texts[pk], (
+                    f"TEXT/LOB payload mismatch at id={pk}: len={len(row['content'])} vs {len(expected_texts[pk])}"
+                )
+
+            expected_match_ids = {i for i in range(12) if i % 2 == 0 and i % 3 == 0}
+            match_res, _ = self.query(
+                client,
+                restored_collection_name,
+                filter='TEXT_MATCH(content, "lobsentinelzero")',
+                output_fields=["id"],
+                limit=20,
+            )
+            assert {r["id"] for r in match_res} == expected_match_ids
+
+            bm25_res, _ = self.search(
+                client,
+                restored_collection_name,
+                data=["lobsentinelzero"],
+                anns_field="content_bm25",
+                limit=len(expected_match_ids),
+                output_fields=["id"],
+            )
+            assert {hit["id"] for hit in bm25_res[0]} == expected_match_ids
+        finally:
+            if verify_snapshot_created:
+                self.drop_snapshot(
+                    client, verify_snapshot_name, restored_collection_name, check_task=CheckTasks.check_nothing
+                )
+            if snapshot_created:
+                self.drop_snapshot(client, snapshot_name, collection_name, check_task=CheckTasks.check_nothing)
+            if restored_created:
+                self.drop_collection(client, restored_collection_name, check_task=CheckTasks.check_nothing)
 
 
 class TestMilvusClientSnapshotBoundary(TestMilvusClientSnapshotBase):
@@ -5657,6 +7055,64 @@ class TestMilvusClientSnapshotPin(TestMilvusClientSnapshotBase):
 
         snapshots, _ = self.list_snapshots(client, collection_name=collection_name)
         assert snapshot_name not in snapshots
+
+    @pytest.mark.tags(CaseLabel.L2)
+    def test_pin_snapshot_ttl_expiration_allows_drop(self):
+        """
+        target: verify expired snapshot pins no longer block drop_snapshot while active pins still do
+        method: create short-TTL (5s) pin -> verify drop is blocked -> add long-TTL (120s) pin ->
+                wait for short TTL to expire -> verify long pin still blocks drop -> unpin only the long pin ->
+                verify drop_snapshot succeeds without manually unpinning the expired short pin
+        expected: expired pins no longer block drop while active pins still do
+        """
+        client = self._client()
+        collection_name, snapshot_name = self._prepare(client, nb=200)
+
+        long_pin_id = None
+        snapshot_dropped = False
+        try:
+            short_pin_id, _ = self.pin_snapshot_data(client, snapshot_name, collection_name, ttl_seconds=5)
+            assert short_pin_id > 0
+
+            # First verify the short-TTL pin blocks drop on its own before adding a long-lived pin.
+            error = {ct.err_code: 2601, ct.err_msg: "active pins exist"}
+            self.drop_snapshot(
+                client,
+                snapshot_name,
+                collection_name,
+                timeout=30,
+                check_task=CheckTasks.err_res,
+                check_items=error,
+            )
+
+            long_pin_id, _ = self.pin_snapshot_data(client, snapshot_name, collection_name, ttl_seconds=120)
+            assert long_pin_id > 0 and short_pin_id != long_pin_id
+
+            # Wait for the 5s pin to expire; the 120s pin must still block drop.
+            time.sleep(7)
+            self.drop_snapshot(
+                client,
+                snapshot_name,
+                collection_name,
+                timeout=30,
+                check_task=CheckTasks.err_res,
+                check_items=error,
+            )
+
+            # Unpin only the long-lived pin; drop must succeed because short_pin_id expired.
+            self.unpin_snapshot_data(client, long_pin_id)
+            long_pin_id = None
+
+            self.drop_snapshot(client, snapshot_name, collection_name)
+            snapshot_dropped = True
+
+            snapshots, _ = self.list_snapshots(client, collection_name=collection_name)
+            assert snapshot_name not in snapshots
+        finally:
+            if long_pin_id is not None:
+                self.unpin_snapshot_data(client, long_pin_id, check_task=CheckTasks.check_nothing)
+            if not snapshot_dropped:
+                self.drop_snapshot(client, snapshot_name, collection_name, check_task=CheckTasks.check_nothing)
 
     @pytest.mark.tags(CaseLabel.L1)
     def test_pin_snapshot_invalid_ttl_negative(self):
