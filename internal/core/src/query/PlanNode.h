@@ -22,6 +22,9 @@
 #include "common/QueryInfo.h"
 #include "common/Types.h"
 
+namespace milvus::proto::plan {
+class ContextTopK;
+}
 namespace milvus::plan {
 class PlanNode;
 };
@@ -67,6 +70,7 @@ struct RetrievePlanNode : PlanNode {
 
     int64_t limit_;
     bool has_order_by_ = false;
+    std::shared_ptr<const milvus::proto::plan::ContextTopK> context_topk_;
     // Percentile aggregation carries ARRAY summaries and candidate payloads.
     // SegmentInterface applies the retrieve byte limit to those payloads after
     // materialization.

@@ -20,6 +20,7 @@
 #include <limits>
 #include <initializer_list>
 #include <map>
+#include <set>
 #include <memory>
 
 #include "segcore/SegcoreConfig.h"
@@ -1371,6 +1372,49 @@ ProtoParser::CreateRetrievePlan(const proto::plan::PlanNode& plan_node_proto) {
 std::unique_ptr<RetrievePlan>
 ProtoParser::CreateRetrievePlanImpl(
     const proto::plan::PlanNode& plan_node_proto) {
+    if (plan_node_proto.has_context_topk()) {
+        const auto& spec = plan_node_proto.context_topk();
+        AssertInfo(
+            spec.anchors_size() > 0 && spec.anchors_size() <= 100 &&
+                spec.before() <= 32 && spec.after() <= 32 &&
+                (spec.before() + spec.after()) * spec.anchors_size() <= 4096,
+            "Invalid context window budget");
+        const auto pk = schema->get_primary_field_id();
+        const auto groups = spec.group_field_ids_size();
+        AssertInfo(
+            pk && pk->get() == spec.pk_field_id() && groups > 0 && groups <= 3,
+            "Invalid context identity");
+        for (const auto& a : spec.anchors()) {
+            AssertInfo(a.group_size() == groups, "Invalid group tuple");
+        }
+        AssertInfo(plan_node_proto.output_field_ids_size() == groups + 2,
+                   "Invalid context projection");
+        std::set<int64_t> unique;
+        for (int i = 0; i < groups + 2; ++i) {
+            const auto id = plan_node_proto.output_field_ids(i);
+            const auto expected = i < groups
+                                      ? spec.group_field_ids(i)
+                                      : (i == groups ? spec.sequence_field_id()
+                                                     : spec.pk_field_id());
+            AssertInfo(id == expected && unique.insert(id).second,
+                       "Invalid context field");
+            const auto& field = (*schema)[FieldId(id)];
+            AssertInfo(field.get_data_type() == DataType::INT64 &&
+                           !field.is_nullable(),
+                       "Context keys require non-null Int64 columns");
+        }
+        // Reuse normal filter planning, schema access tracking and MVCC.
+        auto normalized = plan_node_proto;
+        auto* query = normalized.mutable_query();
+        if (spec.has_predicates()) {
+            *query->mutable_predicates() = spec.predicates();
+        }
+        query->set_limit(4096);
+        auto plan = CreateRetrievePlanImpl(normalized);
+        plan->plan_node_->context_topk_ =
+            std::make_shared<proto::plan::ContextTopK>(spec);
+        return plan;
+    }
     auto retrieve_plan = std::make_unique<RetrievePlan>(schema);
     retrieve_plan->plan_node_ = RetrievePlanNodeFromProto(plan_node_proto);
     retrieve_plan->access_entries_ = CollectAccessFieldIDs(plan_node_proto);

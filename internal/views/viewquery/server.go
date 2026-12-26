@@ -133,6 +133,12 @@ func (s *Framework) SearchOnViewStream(stream viewpb.ViewQueryService_SearchOnVi
 	return nil
 }
 
+// ContextTopKOnView shares admission, view pinning and execution with QueryOnView.
+// The distinct method protects workers that predate the ContextTopK plan arm.
+func (s *Framework) ContextTopKOnView(ctx context.Context, req *viewpb.QueryOnViewRequest) (*viewpb.QueryOnViewResponse, error) {
+	return s.QueryOnView(ctx, req)
+}
+
 func (s *Framework) QueryOnView(ctx context.Context, req *viewpb.QueryOnViewRequest) (*viewpb.QueryOnViewResponse, error) {
 	if err := s.enterRPC(); err != nil {
 		return nil, err

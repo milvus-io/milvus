@@ -509,6 +509,8 @@ service ViewQueryService {
     rpc StatisticsOnView(StatisticsOnViewRequest) returns (StatisticsOnViewResponse) {}
     // Read projected fields from the physical rows returned by SearchOnView.
     rpc ReadHitsOnView(ReadHitsOnViewRequest) returns (ReadHitsOnViewResponse) {}
+    // Older workers reject this method before interpreting an unknown plan arm.
+    rpc ContextTopKOnView(QueryOnViewRequest) returns (QueryOnViewResponse) {}
 }
 
 // Runtime physical row statistics: no expression, TTL or historical snapshot.

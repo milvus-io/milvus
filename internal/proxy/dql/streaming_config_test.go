@@ -290,7 +290,7 @@ func TestStreamingReductionSchemaCoverage(t *testing.T) {
 		{
 			message:   &planpb.PlanNode{},
 			reduction: `vector_anns query output_field_ids dynamic_fields scorers score_option querynode_function_chains`,
-			other:     `predicates plan_options namespace`,
+			other:     `predicates plan_options namespace context_topk`,
 		},
 		{
 			message:   &planpb.QueryPlanNode{},

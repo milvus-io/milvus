@@ -264,8 +264,11 @@ func TestQueryTaskPreExecuteSnapshotFences(t *testing.T) {
 	for _, scenario := range []struct {
 		name                               string
 		guarantee, wantMvcc, wantGuarantee uint64
-		iterator, requery                  bool
+		iterator, requery, ordered, lookup bool
 	}{
+		{name: "ordered_stale", ordered: true, guarantee: 150},
+		{name: "ordered_snapshot", ordered: true, guarantee: 400, wantMvcc: 400, wantGuarantee: 400},
+		{name: "lookup_snapshot", lookup: true, guarantee: 400, wantMvcc: 400, wantGuarantee: 400},
 		{name: "strong_first_read", wantGuarantee: 300},
 		{name: "ordinary_customized", guarantee: 400, wantGuarantee: 400},
 		{name: "iterator_continuation", guarantee: 150, iterator: true, wantMvcc: 150, wantGuarantee: 150},
@@ -293,8 +296,21 @@ func TestQueryTaskPreExecuteSnapshotFences(t *testing.T) {
 			if scenario.guarantee > 0 {
 				task.request.ConsistencyLevel = commonpb.ConsistencyLevel_Customized
 			}
+			if scenario.lookup {
+				task.ctx = WithQuerySnapshot(ctx, scenario.guarantee)
+				task.request.ConsistencyLevel = commonpb.ConsistencyLevel_Strong
+			}
+			if scenario.ordered {
+				task.ctx = WithQuerySnapshot(ctx, scenario.guarantee)
+				task.request.ConsistencyLevel = commonpb.ConsistencyLevel_Strong
+				task.request.QueryParams = []*commonpb.KeyValuePair{{Key: OrderByFieldsKey, Value: "id:desc"}, {Key: LimitKey, Value: "1"}}
+			}
 			if scenario.iterator {
 				task.request.QueryParams = []*commonpb.KeyValuePair{{Key: IteratorField, Value: "true"}}
+			}
+			if scenario.ordered && scenario.guarantee < 300 {
+				require.ErrorContains(t, task.PreExecute(ctx), "invalid internal query snapshot")
+				return
 			}
 			require.NoError(t, task.PreExecute(ctx))
 			require.Equal(t, scenario.wantMvcc, task.GetMvccTimestamp())
@@ -2530,4 +2546,74 @@ func TestQueryTaskIteratorByPrimaryKey(t *testing.T) {
 	require.Equal(t, task.request.GuaranteeTimestamp, task.GetMvccTimestamp())
 	require.Equal(t, tsoutil.ComposeTSByTime(snapshot.Add(-time.Minute)), task.GetCollectionTtlTimestamps())
 	require.True(t, task.GetReduceStopForBest())
+}
+
+func TestContextNeighborsShardCoverage(t *testing.T) {
+	partial := []*internalpb.RetrieveResults{{}, {HasMoreResult: true}}
+	require.NoError(t, checkShardCoverage(t.Context(), partial))
+	ctx := WithCompleteShardRead(t.Context())
+	require.Error(t, checkShardCoverage(ctx, partial))
+	require.NoError(t, checkShardCoverage(ctx, partial[:1]))
+
+	task := &QueryTask{
+		ctx:             ctx,
+		RetrieveRequest: &internalpb.RetrieveRequest{},
+		resultBuf:       &typeutil.ConcurrentSet[*internalpb.RetrieveResults]{},
+	}
+	task.resultBuf.Insert(partial[1])
+	require.ErrorContains(t, task.PostExecute(ctx), "incomplete shard result")
+}
+
+func TestContextTopKBinding(t *testing.T) {
+	schema := mustNewSchemaInfo(&schemapb.CollectionSchema{Name: "events", Fields: []*schemapb.FieldSchema{
+		{FieldID: 100, Name: "id", IsPrimaryKey: true, DataType: schemapb.DataType_Int64},
+		{FieldID: 101, Name: "seq", DataType: schemapb.DataType_Int64},
+		{FieldID: 102, Name: "tenant", DataType: schemapb.DataType_Int64},
+	}})
+	q := &planpb.QueryPlanNode{Predicates: &planpb.Expr{}}
+	spec := &planpb.ContextTopK{GroupFieldIds: []int64{102}, PkFieldId: 100, SequenceFieldId: 101, Before: 1, Anchors: []*planpb.ContextTopK_Anchor{{Group: []int64{8}, Pk: 12}}}
+	task := &QueryTask{ctx: t.Context(), schema: schema, plan: &planpb.PlanNode{Node: &planpb.PlanNode_Query{Query: q}}, queryParams: &queryParams{}, RetrieveRequest: &internalpb.RetrieveRequest{OutputFieldsId: []int64{100, 101, 102}}}
+	require.Error(t, task.bindContextTopK(spec))
+	task.ctx = WithQuerySnapshot(t.Context(), 123)
+	require.NoError(t, task.bindContextTopK(spec))
+	require.Same(t, q.Predicates, task.plan.GetContextTopk().GetPredicates())
+	require.Nil(t, spec.Predicates)
+	require.Nil(t, task.plan.GetQuery())
+	require.Equal(t, []int64{102, 101, 100}, task.plan.OutputFieldIds)
+}
+
+func TestContextNeighborsSnapshotTTL(t *testing.T) {
+	schema := createTestSchema()
+	schema.Properties = []*commonpb.KeyValuePair{{Key: common.CollectionTTLConfigKey, Value: "60"}}
+	at := time.Unix(1700000000, 123000000)
+	ts := tsoutil.ComposeTSByTime(at)
+	info := &collectionInfo{Schema: schema, UpdateTimestamp: ts}
+	mockTest(t, (*metacache.MetaCache).GetCollectionID, int64(42), nil)
+	mockTest(t, (*metacache.MetaCache).GetCollectionInfo, info, nil)
+	mockTest(t, (*metacache.MetaCache).GetPartitions, map[string]int64{"p0": 17}, nil)
+	ctx := WithQuerySnapshot(t.Context(), ts)
+	read := func(delay time.Duration) *QueryTask {
+		task := &QueryTask{
+			ctx: ctx, baseTask: baseTask{MetaCache: newTestCache()},
+			RetrieveRequest: &internalpb.RetrieveRequest{Base: &commonpb.MsgBase{}},
+			request:         &milvuspb.QueryRequest{CollectionName: schema.Name, Expr: "id > 0", OutputFields: []string{"id"}, GuaranteeTimestamp: ts, ConsistencyLevel: commonpb.ConsistencyLevel_Strong},
+		}
+		task.SetTs(tsoutil.ComposeTSByTime(at.Add(delay)))
+		return task
+	}
+	// Recreate the task after the TTL interval as on a delayed retry.
+	for _, delay := range []time.Duration{time.Second, time.Hour} {
+		task := read(delay)
+		require.NoError(t, task.PreExecute(ctx))
+		require.False(t, task.IsIterator)
+		require.Equal(t, ts, task.MvccTimestamp)
+		require.Equal(t, ts, task.GuaranteeTimestamp)
+		require.Equal(t, uint64(at.UnixMicro()), task.EntityTtlPhysicalTime)
+		require.Equal(t, tsoutil.ComposeTSByTime(at.Add(-time.Minute)), task.GetCollectionTtlTimestamps())
+	}
+	task := read(time.Hour)
+	task.request.GuaranteeTimestamp++
+	require.ErrorContains(t, task.PreExecute(ctx), "invalid internal query snapshot")
+	info.UpdateTimestamp++
+	require.ErrorContains(t, read(time.Hour).PreExecute(ctx), "invalid internal query snapshot")
 }
