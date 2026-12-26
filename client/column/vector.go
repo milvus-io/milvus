@@ -73,8 +73,11 @@ func NewColumnFloatVector(fieldName string, dim int, data [][]float32) *ColumnFl
 
 // AppendValue appends vector value into values.
 // override default type constrains, add `[]float32` conversion
+// A nil value is appended as null, which returns an error for non-nullable columns.
 func (c *ColumnFloatVector) AppendValue(i interface{}) error {
 	switch vector := i.(type) {
+	case nil:
+		return c.AppendNull()
 	case entity.FloatVector:
 		c.appendValue(vector)
 	case []float32:
@@ -106,8 +109,11 @@ func NewColumnBinaryVector(fieldName string, dim int, data [][]byte) *ColumnBina
 
 // AppendValue appends vector value into values.
 // override default type constrains, add `[]byte` conversion
+// A nil value is appended as null, which returns an error for non-nullable columns.
 func (c *ColumnBinaryVector) AppendValue(i interface{}) error {
 	switch vector := i.(type) {
+	case nil:
+		return c.AppendNull()
 	case entity.BinaryVector:
 		c.appendValue(vector)
 	case []byte:
@@ -147,8 +153,11 @@ func NewColumnFloat16VectorFromFp32Vector(fieldName string, dim int, data [][]fl
 // AppendValue appends vector value into values.
 // Override default type constrains, add `[]byte`, `entity.FloatVector` and
 // `[]float32` conversion.
+// A nil value is appended as null, which returns an error for non-nullable columns.
 func (c *ColumnFloat16Vector) AppendValue(i interface{}) error {
 	switch vector := i.(type) {
+	case nil:
+		return c.AppendNull()
 	case entity.Float16Vector:
 		c.appendValue(vector)
 	case []byte:
@@ -192,8 +201,11 @@ func NewColumnBFloat16VectorFromFp32Vector(fieldName string, dim int, data [][]f
 // AppendValue appends vector value into values.
 // Override default type constrains, add `[]byte`, `entity.FloatVector` and
 // `[]float32` conversion.
+// A nil value is appended as null, which returns an error for non-nullable columns.
 func (c *ColumnBFloat16Vector) AppendValue(i interface{}) error {
 	switch vector := i.(type) {
+	case nil:
+		return c.AppendNull()
 	case entity.BFloat16Vector:
 		c.appendValue(vector)
 	case []byte:
@@ -229,8 +241,11 @@ func NewColumnInt8Vector(fieldName string, dim int, data [][]int8) *ColumnInt8Ve
 
 // AppendValue appends vector value into values.
 // override default type constrains, add `[]int8` conversion
+// A nil value is appended as null, which returns an error for non-nullable columns.
 func (c *ColumnInt8Vector) AppendValue(i interface{}) error {
 	switch vector := i.(type) {
+	case nil:
+		return c.AppendNull()
 	case entity.Int8Vector:
 		c.appendValue(vector)
 	case []int8:
