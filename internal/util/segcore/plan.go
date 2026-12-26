@@ -173,17 +173,41 @@ func (plan *SearchPlan) parsePlaceholderGroup(blob []byte) (C.CPlaceholderGroup,
 // WithPlaceholderGroup borrows the immutable plan and request metadata for
 // one scan. The callback may use the private placeholders until it returns.
 func (req *SearchRequest) WithPlaceholderGroup(blob []byte, visit func(*SearchRequest) error) error {
-	if len(blob) == 0 {
-		return merr.WrapErrParameterInvalidMsg("empty search vector placeholder")
-	}
-	group, err := req.plan.parsePlaceholderGroup(blob)
+	group, err := req.PreparePlaceholders(blob)
 	if err != nil {
 		return err
 	}
-	defer deletePlaceholderGroup(unsafe.Pointer(group))
+	defer group.Release()
+	return group.Visit(visit)
+}
+
+// PreparedPlaceholders owns only the parsed vectors. The plan remains
+// borrowed from the original request, which must outlive every Visit.
+type PreparedPlaceholders struct{ scan SearchRequest }
+
+func (req *SearchRequest) PreparePlaceholders(blob []byte) (*PreparedPlaceholders, error) {
+	if len(blob) == 0 {
+		return nil, merr.WrapErrParameterInvalidMsg("empty search vector placeholder")
+	}
+	group, err := req.plan.parsePlaceholderGroup(blob)
+	if err != nil {
+		return nil, err
+	}
 	scan := *req
 	scan.cPlaceholderGroup = group
+	return &PreparedPlaceholders{scan: scan}, nil
+}
+
+// Visit gives each concurrent segment its own request metadata. As in
+// searchSegmentsAttempt, the plan and const PlaceholderGroup are borrowed.
+// The callback must neither delete nor retain the request.
+func (p *PreparedPlaceholders) Visit(visit func(*SearchRequest) error) error {
+	scan := p.scan
 	return visit(&scan)
+}
+
+func (p *PreparedPlaceholders) Release() {
+	deletePlaceholderGroup(unsafe.Pointer(p.scan.cPlaceholderGroup))
 }
 
 func (req *SearchRequest) GetNumOfQuery() int64 {
