@@ -56,10 +56,12 @@ func TestShardSplitInspectorEnforcesLifecycleCompactionGuardAndL0SwitchCut(t *te
 	taskMeta, err := ctask.NewCompactionTaskMeta(ctx, catalog)
 	require.NoError(t, err)
 	alloc := allocator.NewMockAllocator(t)
-	alloc.EXPECT().AllocTimestamp(mock.Anything).Return(uint64(100), nil).Once()
+	alloc.EXPECT().AllocTimestamp(mock.Anything).Return(uint64(100), nil).Times(2)
 	inspector := NewCompactionInspector(m, taskMeta, nil, nil, nil, nil, nil, alloc, nil, nil, nil, nil)
 
-	// Ordinary MixCompaction is blocked on source S already during Compacting/Prewarming.
+	// Ordinary MixCompaction and automatic SortCompaction are blocked on source S
+	// during Compacting/Prewarming, while pre-switch ImportV2 SortCompaction on an
+	// IsImporting segment is admitted.
 	prewarm := &datapb.ShardSplitTaskInfo{
 		TaskId:          19,
 		CollectionId:    31,
@@ -71,16 +73,36 @@ func TestShardSplitInspectorEnforcesLifecycleCompactionGuardAndL0SwitchCut(t *te
 	for _, id := range []int64{11, 12} {
 		m.Segments.SetSegment(id, meta.NewSegmentInfo(&datapb.SegmentInfo{ID: id, CollectionID: prewarm.CollectionId, PartitionID: 5, InsertChannel: prewarm.SourceVchannel, State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L0}))
 	}
+	m.Segments.SetSegment(13, meta.NewSegmentInfo(&datapb.SegmentInfo{ID: 13, CollectionID: prewarm.CollectionId, PartitionID: 5, InsertChannel: prewarm.SourceVchannel, State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L1}))
+	for _, id := range []int64{14, 15} {
+		m.Segments.SetSegment(id, meta.NewSegmentInfo(&datapb.SegmentInfo{ID: id, CollectionID: prewarm.CollectionId, PartitionID: 5, InsertChannel: prewarm.SourceVchannel, SplitTargetVchannel: "p1_31v1", IsImporting: true, State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L1}))
+	}
 	mixJob := &datapb.CompactionTask{
 		PlanID: 99, TriggerID: 1, CollectionID: prewarm.CollectionId, PartitionID: 5,
 		Channel: prewarm.SourceVchannel, Type: datapb.CompactionType_MixCompaction, InputSegments: []int64{11},
 	}
 	require.ErrorIs(t, inspector.EnqueueCompactionWithContext(ctx, mixJob), merr.ErrCompactionPlanConflict)
+	ordinarySort := &datapb.CompactionTask{
+		PlanID: 98, TriggerID: 1, CollectionID: prewarm.CollectionId, PartitionID: 5,
+		Channel: prewarm.SourceVchannel, Type: datapb.CompactionType_SortCompaction, InputSegments: []int64{13},
+	}
+	require.ErrorIs(t, inspector.EnqueueCompactionWithContext(ctx, ordinarySort), merr.ErrCompactionPlanConflict)
+	importSort := &datapb.CompactionTask{
+		PlanID: 97, TriggerID: 1, CollectionID: prewarm.CollectionId, PartitionID: 5,
+		Channel: prewarm.SourceVchannel, Type: datapb.CompactionType_SortCompaction, InputSegments: []int64{14},
+	}
+	require.NoError(t, inspector.EnqueueCompactionWithContext(ctx, importSort))
 
-	// Transition to Draining with SwitchTimeTick = 70: split-tagged L0 matching switch tick succeeds.
+	// Transition to Draining with SwitchTimeTick = 70: split-tagged L0 matching switch tick succeeds,
+	// while post-switch IsImporting SortCompaction on source S is rejected.
 	draining := proto.CloneOf(prewarm)
 	draining.State, draining.SwitchTimeTick = datapb.ShardSplitTaskState_ShardSplitDraining, 70
 	require.NoError(t, m.SaveShardSplitTask(ctx, prewarm, draining))
+	postSwitchImportSort := &datapb.CompactionTask{
+		PlanID: 96, TriggerID: 1, CollectionID: draining.CollectionId, PartitionID: 5,
+		Channel: draining.SourceVchannel, Type: datapb.CompactionType_SortCompaction, InputSegments: []int64{15},
+	}
+	require.ErrorIs(t, inspector.EnqueueCompactionWithContext(ctx, postSwitchImportSort), merr.ErrCompactionPlanConflict)
 
 	job := &datapb.CompactionTask{
 		PlanID: 100, TriggerID: 1, CollectionID: draining.CollectionId, PartitionID: 5,
@@ -105,8 +127,15 @@ func TestShardSplitInspectorEnforcesLifecycleCompactionGuardAndL0SwitchCut(t *te
 
 	persisted, err := metastore.ListValues[*datapb.CompactionTask](ctx, catalog, metastore.CompactionTaskType, nil)
 	require.NoError(t, err)
-	require.Len(t, persisted, 1)
-	require.EqualValues(t, 100, persisted[0].PlanID)
-	require.EqualValues(t, 70, persisted[0].Pos.Timestamp)
+	require.Len(t, persisted, 2)
+	byPlan := make(map[int64]*datapb.CompactionTask, len(persisted))
+	for _, item := range persisted {
+		byPlan[item.GetPlanID()] = item
+	}
+	require.Contains(t, byPlan, int64(97))
+	require.Contains(t, byPlan, int64(100))
+	require.EqualValues(t, 70, byPlan[100].GetPos().GetTimestamp())
 	require.False(t, m.Segments.GetSegment(12).IsCompacting)
+	require.False(t, m.Segments.GetSegment(13).IsCompacting)
+	require.False(t, m.Segments.GetSegment(15).IsCompacting)
 }
