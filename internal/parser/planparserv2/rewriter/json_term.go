@@ -1,6 +1,9 @@
 package rewriter
 
 import (
+	"maps"
+	"slices"
+
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 )
@@ -114,16 +117,10 @@ func normalizeTermExpr(original *planpb.Expr, term *planpb.TermExpr) *planpb.Exp
 
 	// Preserve an unexpected kind instead of dropping user values. The final
 	// planner validation/segcore guard remains responsible for rejecting kinds
-	// that cannot be executed.
-	for kind, values := range buckets {
-		known := false
-		for _, orderedKind := range jsonTermKindOrder {
-			if kind == orderedKind {
-				known = true
-				break
-			}
-		}
-		if !known && len(values) > 0 {
+	// that cannot be executed. Visit them in sorted order so that the plan does
+	// not depend on map iteration order.
+	for _, kind := range slices.Sorted(maps.Keys(buckets)) {
+		if values := buckets[kind]; !slices.Contains(jsonTermKindOrder, kind) && len(values) > 0 {
 			parts = append(parts, newTermExpr(term.GetColumnInfo(), sortGenericValues(values)))
 		}
 	}

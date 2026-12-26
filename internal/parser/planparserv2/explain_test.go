@@ -183,19 +183,17 @@ func TestExplainPlan_NestedTree(t *testing.T) {
 	require.NotNil(t, root.Left)
 	require.NotNil(t, root.Right)
 
-	// The rewriter may reorder AND operands, so match children by field.
-	byField := map[string]*PredicateNode{
-		root.Left.Field.Name:  root.Left,
-		root.Right.Field.Name: root.Right,
-	}
-	intSide, ok := byField["Int64Field"]
-	require.True(t, ok)
+	// The rewriter keeps the written order of AND operands.
+	intSide := root.Left
+	require.NotNil(t, intSide.Field)
+	assert.Equal(t, "Int64Field", intSide.Field.Name)
 	assert.Equal(t, NodeUnaryRange, intSide.Node)
 	assert.Equal(t, "GreaterThan", intSide.Op)
 	assert.Equal(t, int64(1), intSide.Value)
 
-	strSide, ok := byField["VarCharField"]
-	require.True(t, ok)
+	strSide := root.Right
+	require.NotNil(t, strSide.Field)
+	assert.Equal(t, "VarCharField", strSide.Field.Name)
 	assert.Equal(t, NodeUnaryRange, strSide.Node)
 	assert.Equal(t, "Equal", strSide.Op)
 	assert.Equal(t, "a", strSide.Value)

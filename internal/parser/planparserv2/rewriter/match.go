@@ -52,31 +52,36 @@ func (v *visitor) normalizeMatchPredicateValueExprs(e *planpb.Expr) *planpb.Expr
 	return e
 }
 
+// mergeElementComparisons merges the element scalar comparisons among parts
+// and keeps the written operand order (see applyOperandMerges).
 func (v *visitor) mergeElementComparisons(op planpb.BinaryExpr_BinaryOp, parts []*planpb.Expr, foldZeroHits bool) *planpb.Expr {
-	var comparisons, others []*planpb.Expr
-	for _, p := range parts {
+	var comparisons []*planpb.Expr
+	var positions []int
+	for i, p := range parts {
 		if isElementScalarComparison(p.GetUnaryRangeExpr()) {
 			comparisons = append(comparisons, p)
-		} else {
-			others = append(others, p)
+			positions = append(positions, i)
 		}
 	}
 	if len(comparisons) < 2 {
 		return foldBinary(op, parts)
 	}
-	before := len(comparisons)
+	var merges []operandMerge
 	if op == planpb.BinaryExpr_LogicalOr {
-		comparisons = v.combineOrEqualsToIn(comparisons)
+		merges = planOrEqualsToIn(comparisons)
 	} else {
 		if foldZeroHits && conflictingElementEqualities(comparisons) {
 			return newAlwaysFalseExpr()
 		}
-		comparisons = combineAndRangePredicates(comparisons, func(*planpb.ColumnInfo) bool { return foldZeroHits })
+		merges = planAndRangePredicates(comparisons, func(*planpb.ColumnInfo) bool { return foldZeroHits })
 	}
-	if len(comparisons) == before {
-		return foldBinary(op, parts)
+	// The merges index the comparisons; map them back to positions in parts.
+	for _, m := range merges {
+		for j, i := range m.members {
+			m.members[j] = positions[i]
+		}
 	}
-	return foldBinary(op, append(others, comparisons...))
+	return foldBinary(op, applyOperandMerges(parts, merges))
 }
 
 func conflictingElementEqualities(parts []*planpb.Expr) bool {
