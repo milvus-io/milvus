@@ -27,6 +27,7 @@ type Condition interface {
 	WaitToFinish() error
 	Notify(err error)
 	Ctx() context.Context
+	SetOnContextDone(handler func())
 }
 
 // make sure interface implementation
