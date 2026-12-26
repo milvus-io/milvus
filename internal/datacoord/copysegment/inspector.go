@@ -29,6 +29,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/session"
 	"github.com/milvus-io/milvus/internal/datacoord/task"
 	"github.com/milvus-io/milvus/internal/metastore/model"
+	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
@@ -263,7 +264,7 @@ func (s *Inspector) inspect() {
 				}
 			}
 			if job.GetState() == datapb.CopySegmentJobState_CopySegmentJobFailed || hasFailedTask {
-				_, _ = dropLegacyJobTargets(s.Ctx, s.Meta, s.CopyMeta, job)
+				_ = dropLegacyJobTargets(s.Ctx, s.Meta, s.CopyMeta, job)
 			}
 			continue
 		}
@@ -280,12 +281,13 @@ func (s *Inspector) inspect() {
 
 // FenceLegacyUpgradeTargets drops uncommitted target segments of non-Completed
 // pre-master CopySegmentJobs before DataView recovery and query serving.
-// Non-L0 targets are always dropped before L0 targets so a mid-cleanup failure
-// or restart can never leave an L1 segment recoverable without its L0 deletes.
-// Returns the unique collection IDs whose segments were modified.
-func FenceLegacyUpgradeTargets(ctx context.Context, mt *meta.Meta, copyMeta CopySegmentMeta) ([]int64, error) {
+// Non-L0 targets are always dropped before L0 targets, and any Flushed L0
+// segment whose deletes still apply to a retained live non-L0 segment (a
+// COMMITTED sibling task target or a live compaction descendant) is preserved
+// rather than dropped.
+func FenceLegacyUpgradeTargets(ctx context.Context, mt *meta.Meta, copyMeta CopySegmentMeta) error {
 	if mt == nil || copyMeta == nil {
-		return nil, nil
+		return nil
 	}
 	if ctx == nil {
 		ctx = context.TODO()
@@ -294,32 +296,54 @@ func FenceLegacyUpgradeTargets(ctx context.Context, mt *meta.Meta, copyMeta Copy
 	sort.Slice(jobs, func(i, j int) bool {
 		return jobs[i].GetJobId() < jobs[j].GetJobId()
 	})
-	var fenced []int64
-	seen := make(map[int64]struct{})
 	for _, job := range jobs {
 		if !isLegacyUpgradeCopyJob(job) || job.GetState() == datapb.CopySegmentJobState_CopySegmentJobCompleted {
 			continue
 		}
-		changed, err := dropLegacyJobTargets(ctx, mt, copyMeta, job)
-		if err != nil {
-			return nil, err
-		}
-		if changed {
-			if _, ok := seen[job.GetCollectionId()]; !ok {
-				seen[job.GetCollectionId()] = struct{}{}
-				fenced = append(fenced, job.GetCollectionId())
-			}
+		if err := dropLegacyJobTargets(ctx, mt, copyMeta, job); err != nil {
+			return err
 		}
 	}
-	return fenced, nil
+	return nil
+}
+
+// LegacyUpgradeCopyCollectionIDs returns sorted unique collection IDs owned by
+// persisted non-Completed pre-master CopySegmentJobs. Used during startup
+// recovery so every affected live collection gets a confirmed DataView rebuild
+// even across retries or restarts.
+func LegacyUpgradeCopyCollectionIDs(ctx context.Context, copyMeta CopySegmentMeta) []int64 {
+	if copyMeta == nil {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.TODO()
+	}
+	seen := make(map[int64]struct{})
+	var collIDs []int64
+	for _, job := range copyMeta.GetJobBy(ctx) {
+		if !isLegacyUpgradeCopyJob(job) || job.GetState() == datapb.CopySegmentJobState_CopySegmentJobCompleted {
+			continue
+		}
+		collID := job.GetCollectionId()
+		if _, ok := seen[collID]; ok {
+			continue
+		}
+		seen[collID] = struct{}{}
+		collIDs = append(collIDs, collID)
+	}
+	sort.Slice(collIDs, func(i, j int) bool { return collIDs[i] < collIDs[j] })
+	return collIDs
 }
 
 // dropLegacyJobTargets retires all uncommitted target segments of a legacy copy
 // job in two strict phases: every non-L0 target across all non-committed tasks
-// and uncovered job mappings must be Dropped before any L0 target is dropped.
-func dropLegacyJobTargets(ctx context.Context, mt *meta.Meta, copyMeta CopySegmentMeta, job CopySegmentJob) (bool, error) {
+// and uncovered job mappings must be Dropped before any L0 target is dropped,
+// and Flushed L0 targets depended on by any live COMMITTED target or live
+// compaction descendant are preserved (with IsImporting cleared so deletes stay
+// active for query recovery and L0 compaction).
+func dropLegacyJobTargets(ctx context.Context, mt *meta.Meta, copyMeta CopySegmentMeta, job CopySegmentJob) error {
 	if mt == nil || copyMeta == nil || job == nil {
-		return false, nil
+		return nil
 	}
 	if ctx == nil {
 		ctx = context.TODO()
@@ -331,8 +355,21 @@ func dropLegacyJobTargets(ctx context.Context, mt *meta.Meta, copyMeta CopySegme
 
 	coveredTargets := make(map[int64]struct{}, len(job.GetIdMappings()))
 	candidateSeen := make(map[int64]struct{}, len(job.GetIdMappings()))
-	var candidateIDs []int64
+	allTargetSeen := make(map[int64]struct{}, len(job.GetIdMappings()))
+	var (
+		candidateIDs     []int64
+		committedTargets []int64
+		allTargetIDs     []int64
+	)
+	addAllTarget := func(segID int64) {
+		if _, ok := allTargetSeen[segID]; ok {
+			return
+		}
+		allTargetSeen[segID] = struct{}{}
+		allTargetIDs = append(allTargetIDs, segID)
+	}
 	addCandidate := func(segID int64) {
+		addAllTarget(segID)
 		if _, ok := candidateSeen[segID]; ok {
 			return
 		}
@@ -342,18 +379,26 @@ func dropLegacyJobTargets(ctx context.Context, mt *meta.Meta, copyMeta CopySegme
 
 	for _, task := range tasks {
 		for _, mapping := range task.GetIdMappings() {
-			coveredTargets[mapping.GetTargetSegmentId()] = struct{}{}
+			segID := mapping.GetTargetSegmentId()
+			coveredTargets[segID] = struct{}{}
+			addAllTarget(segID)
 		}
 		if group := mt.ProducerChangeGroup(model.SegmentChangeSourceCopySegment, task.GetTaskId(), ""); group != nil {
 			if group.State == model.SegmentChangeStateCommitted {
+				for _, mapping := range task.GetIdMappings() {
+					committedTargets = append(committedTargets, mapping.GetTargetSegmentId())
+				}
 				continue
 			}
 			if err := abortCopyProducerChange(ctx, mt, task.GetTaskId(), "copy task failed"); err != nil {
 				mlog.RatedWarn(ctx, rate.Every(10*time.Second), "cannot reclaim failed copy publication",
 					mlog.FieldJobID(job.GetJobId()), mlog.FieldTaskID(task.GetTaskId()), mlog.Err(err))
-				return false, err
+				return err
 			}
 			if fresh := mt.ProducerChangeGroup(model.SegmentChangeSourceCopySegment, task.GetTaskId(), ""); fresh != nil && fresh.State == model.SegmentChangeStateCommitted {
+				for _, mapping := range task.GetIdMappings() {
+					committedTargets = append(committedTargets, mapping.GetTargetSegmentId())
+				}
 				continue
 			}
 		}
@@ -368,14 +413,82 @@ func dropLegacyJobTargets(ctx context.Context, mt *meta.Meta, copyMeta CopySegme
 		}
 		addCandidate(targetSegID)
 	}
-	return dropTargetSegmentsNonL0First(ctx, mt, job.GetJobId(), candidateIDs)
+	retainedDependents := collectRetainedLegacyNonL0Dependents(ctx, mt, committedTargets, allTargetIDs)
+	return dropTargetSegmentsNonL0First(ctx, mt, job.GetJobId(), candidateIDs, retainedDependents)
 }
 
-func dropTargetSegmentsNonL0First(ctx context.Context, mt *meta.Meta, jobID int64, targetSegIDs []int64) (bool, error) {
+func collectRetainedLegacyNonL0Dependents(ctx context.Context, mt *meta.Meta, committedTargets, allTargetIDs []int64) []*meta.SegmentInfo {
+	var retained []*meta.SegmentInfo
+	retainedSeen := make(map[int64]struct{})
+	addRetained := func(seg *meta.SegmentInfo) {
+		if seg == nil || seg.GetLevel() == datapb.SegmentLevel_L0 || seg.GetState() == commonpb.SegmentState_Dropped {
+			return
+		}
+		if _, ok := retainedSeen[seg.GetID()]; ok {
+			return
+		}
+		retainedSeen[seg.GetID()] = struct{}{}
+		retained = append(retained, seg)
+	}
+
+	for _, segID := range committedTargets {
+		addRetained(mt.GetSegment(ctx, segID))
+	}
+
+	visited := make(map[int64]struct{}, len(allTargetIDs))
+	queue := make([]int64, 0, len(allTargetIDs))
+	for _, segID := range allTargetIDs {
+		if _, ok := visited[segID]; ok {
+			continue
+		}
+		visited[segID] = struct{}{}
+		queue = append(queue, segID)
+	}
+	for len(queue) > 0 {
+		parentID := queue[0]
+		queue = queue[1:]
+		children, _ := mt.GetCompactionTo(parentID)
+		for _, child := range children {
+			if child == nil {
+				continue
+			}
+			childID := child.GetID()
+			if _, ok := visited[childID]; ok {
+				continue
+			}
+			visited[childID] = struct{}{}
+			queue = append(queue, childID)
+			addRetained(child)
+		}
+	}
+	return retained
+}
+
+func l0AppliesToSegment(l0, seg *meta.SegmentInfo) bool {
+	if l0 == nil || seg == nil {
+		return false
+	}
+	if l0.GetInsertChannel() != "" && seg.GetInsertChannel() != "" && l0.GetInsertChannel() != seg.GetInsertChannel() {
+		return false
+	}
+	return l0.GetPartitionID() == common.AllPartitionsID || l0.GetPartitionID() == seg.GetPartitionID()
+}
+
+func hasRetainedDependentForL0(l0 *meta.SegmentInfo, retainedDependents []*meta.SegmentInfo) bool {
+	for _, dep := range retainedDependents {
+		if l0AppliesToSegment(l0, dep) {
+			return true
+		}
+	}
+	return false
+}
+
+func dropTargetSegmentsNonL0First(ctx context.Context, mt *meta.Meta, jobID int64, targetSegIDs []int64, retainedDependents []*meta.SegmentInfo) error {
 	var (
-		changed  bool
-		firstErr error
-		l0IDs    []int64
+		droppedCount     int
+		activatedL0Count int
+		firstErr         error
+		l0IDs            []int64
 	)
 	for _, segID := range targetSegIDs {
 		segment := mt.GetSegment(ctx, segID)
@@ -388,26 +501,55 @@ func dropTargetSegmentsNonL0First(ctx context.Context, mt *meta.Meta, jobID int6
 		}
 		dropped, err := dropSingleTargetSegment(ctx, mt, jobID, segID)
 		if dropped {
-			changed = true
+			droppedCount++
 		}
 		if err != nil && firstErr == nil {
 			firstErr = err
 		}
 	}
 	if firstErr != nil {
-		return changed, firstErr
+		if droppedCount > 0 {
+			mlog.Info(ctx, "partially dropped non-L0 target segments after copy failure, deferring L0",
+				mlog.FieldJobID(jobID), mlog.Int("droppedCount", droppedCount))
+		}
+		return firstErr
 	}
-	// Only drop L0 segments after every non-L0 target is confirmed Dropped/absent.
+	// Only retire L0 segments after every non-L0 target is confirmed Dropped/absent.
+	// Preserve any Flushed L0 whose deletes still apply to a retained live non-L0 segment.
 	for _, segID := range l0IDs {
+		segment := mt.GetSegment(ctx, segID)
+		if segment == nil {
+			continue
+		}
+		if segment.GetState() == commonpb.SegmentState_Flushed && hasRetainedDependentForL0(segment, retainedDependents) {
+			if segment.GetIsImporting() {
+				if err := mt.UpdateSegmentsInfo(ctx, meta.UpdateIsImporting(segID, false)); err != nil {
+					mlog.RatedWarn(ctx, rate.Every(10*time.Second), "failed to clear IsImporting on preserved legacy L0 segment",
+						mlog.FieldJobID(jobID), mlog.FieldSegmentID(segID), mlog.Err(err))
+					if firstErr == nil {
+						firstErr = err
+					}
+				} else {
+					activatedL0Count++
+				}
+			}
+			continue
+		}
 		dropped, err := dropSingleTargetSegment(ctx, mt, jobID, segID)
 		if dropped {
-			changed = true
+			droppedCount++
 		}
 		if err != nil && firstErr == nil {
 			firstErr = err
 		}
 	}
-	return changed, firstErr
+	if droppedCount > 0 || activatedL0Count > 0 {
+		mlog.Info(ctx, "reconciled target segments for failed copy job",
+			mlog.FieldJobID(jobID),
+			mlog.Int("droppedCount", droppedCount),
+			mlog.Int("activatedL0Count", activatedL0Count))
+	}
+	return firstErr
 }
 
 func dropSingleTargetSegment(ctx context.Context, mt *meta.Meta, jobID, targetSegID int64) (bool, error) {
@@ -423,8 +565,6 @@ func dropSingleTargetSegment(ctx context.Context, mt *meta.Meta, jobID, targetSe
 			mlog.FieldJobID(jobID), mlog.FieldSegmentID(targetSegID), mlog.Err(err))
 		return false, err
 	}
-	mlog.Info(ctx, "dropped target segment after copy task failed",
-		mlog.FieldJobID(jobID), mlog.FieldSegmentID(targetSegID))
 	return true, nil
 }
 
@@ -491,15 +631,8 @@ func (s *Inspector) ProcessFailed(task CopySegmentTask) {
 	for _, mapping := range task.GetIdMappings() {
 		targetIDs = append(targetIDs, mapping.GetTargetSegmentId())
 	}
-	_, _ = dropTargetSegmentsNonL0First(ctx, s.Meta, task.GetJobId(), targetIDs)
-}
-
-func (s *Inspector) dropTargetSegment(jobID, targetSegID int64) {
-	ctx := s.Ctx
-	if ctx == nil {
-		ctx = context.TODO()
-	}
-	_, _ = dropSingleTargetSegment(ctx, s.Meta, jobID, targetSegID)
+	retainedDependents := collectRetainedLegacyNonL0Dependents(ctx, s.Meta, nil, targetIDs)
+	_ = dropTargetSegmentsNonL0First(ctx, s.Meta, task.GetJobId(), targetIDs, retainedDependents)
 }
 
 func (s *Inspector) releaseTerminalWorker(task CopySegmentTask) {
