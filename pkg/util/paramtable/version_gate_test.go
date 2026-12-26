@@ -22,6 +22,7 @@ import (
 	"net"
 	"os"
 	"path"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -367,6 +368,9 @@ func waitGateResolved(t *testing.T, c *confirmator) {
 // server, so later tests can point their own confirmator client at it.
 var embedEtcdClientPort int
 
+// embedEtcdTempDir lives until TestMain stops the shared server.
+var embedEtcdTempDir string
+
 // setupEmbedEtcd starts the embedded etcd server (singleton) and returns a
 // client plus the client port. The server is stopped by TestMain after all
 // tests.
@@ -378,9 +382,11 @@ func setupEmbedEtcd(t *testing.T) (*clientv3.Client, int) {
 		return cli, embedEtcdClientPort
 	}
 	clientPort, peerPort := freePort(t), freePort(t)
-	dataDir, err := os.MkdirTemp("", "test-versiongate-etcd-*")
+	tempDir, err := os.MkdirTemp("", "test-versiongate-etcd-*")
 	require.NoError(t, err)
-	cfgFile, err := os.CreateTemp("", "test-versiongate-etcd-*.yaml")
+	embedEtcdTempDir = tempDir
+	dataDir := filepath.Join(tempDir, "data")
+	cfgFile, err := os.Create(filepath.Join(tempDir, "etcd.yaml"))
 	require.NoError(t, err)
 	_, err = fmt.Fprintf(cfgFile, `name: default
 data-dir: %s
@@ -393,11 +399,6 @@ initial-cluster-state: new
 `, dataDir, clientPort, clientPort, peerPort, peerPort, peerPort)
 	require.NoError(t, err)
 	require.NoError(t, cfgFile.Close())
-	t.Cleanup(func() {
-		os.RemoveAll(dataDir)
-		os.Remove(cfgFile.Name())
-	})
-
 	require.NoError(t, etcdkv.InitEtcdServer(true, cfgFile.Name(), dataDir, "stdout", "error"))
 	cli, err := etcdkv.GetEmbedEtcdClient()
 	require.NoError(t, err)
