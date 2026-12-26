@@ -310,7 +310,7 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
                       const IndexKey& key) const override;
 
     index::GrowingIndexSnapshotPin
-    PinGrowingIndex(milvus::OpContext*, FieldId) const override {
+    PinGrowingIndex(milvus::OpContext*, FieldId, int64_t = 0) const override {
         return {};
     }
 

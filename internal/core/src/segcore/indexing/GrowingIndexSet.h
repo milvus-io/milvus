@@ -173,13 +173,15 @@ class GrowingIndexSet {
     // publication for deferred publishers. Synchronous vector owners only
     // check published failure state before pinning the available record.
     index::GrowingIndexSnapshotPin
-    PinSnapshot(milvus::OpContext* op_ctx, FieldId field_id) const {
+    PinSnapshot(milvus::OpContext* op_ctx,
+                FieldId field_id,
+                int64_t required_row_end = 0) const {
         std::shared_lock lock(mutex_);
         auto it = appenders_.find(field_id);
         if (it == appenders_.end() || !it->second.owner) {
             return {};
         }
-        it->second.owner->CommitIfNeeded();
+        it->second.owner->CommitIfNeeded(required_row_end);
         return it->second.owner->PinSnapshot(op_ctx);
     }
 

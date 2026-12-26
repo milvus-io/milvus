@@ -545,8 +545,9 @@ class SegmentGrowingImpl : public SegmentGrowing {
 
     index::GrowingIndexSnapshotPin
     PinGrowingIndex(milvus::OpContext* op_ctx,
-                    FieldId field_id) const override {
-        return growing_indexes_.PinSnapshot(op_ctx, field_id);
+                    FieldId field_id,
+                    int64_t required_row_end = 0) const override {
+        return growing_indexes_.PinSnapshot(op_ctx, field_id, required_row_end);
     }
 
     std::shared_ptr<ColumnInterface>

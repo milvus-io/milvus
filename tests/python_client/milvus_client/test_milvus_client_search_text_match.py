@@ -325,6 +325,52 @@ class TestSearchTextMatchIndependent(TestMilvusClientV2Base):
         )
         assert {row["id"] for row in zero_res} == set()
 
+    @pytest.mark.tags(CaseLabel.L1)
+    def test_text_match_sees_row_inserted_just_before(self):
+        """
+        target: a Strong query and a delete by filter see a row that was inserted just before them
+        method: insert a filler row, which lets the growing segment commit its text index, then at once a row
+                with a word of its own, and look up or delete that word without waiting; repeat
+        expected: each query returns the row, each delete reports it, and no deleted row comes back
+        issue: https://github.com/milvus-io/milvus/issues/56440
+        """
+        client = self._client()
+        collection_name = cf.gen_collection_name_by_testcase_name()
+        dim = 8
+        schema = self.create_schema(client)[0]
+        schema.add_field("id", DataType.INT64, is_primary=True)
+        schema.add_field(
+            "text",
+            DataType.VARCHAR,
+            max_length=65535,
+            enable_analyzer=True,
+            enable_match=True,
+            analyzer_params={"tokenizer": "standard"},
+        )
+        schema.add_field("float32_emb", DataType.FLOAT_VECTOR, dim=dim)
+        idx = self.prepare_index_params(client)[0]
+        idx.add_index(field_name="float32_emb", index_type="FLAT", metric_type="L2", params={})
+        self.create_collection(client, collection_name, schema=schema, index_params=idx, consistency_level="Strong")
+
+        def insert(pk, text):
+            self.insert(client, collection_name, data=[{"id": pk, "text": text, "float32_emb": [0.1] * dim}])
+
+        deleted = []
+        for i in range(20):
+            insert(2 * i, "filler")
+            pk, word = 2 * i + 1, f"word{i}"
+            insert(pk, word)
+            expr = f'text_match(text, "{word}")'
+            if i % 2 == 0:
+                res, _ = self.query(client, collection_name, filter=expr, output_fields=["id"])
+                assert [row["id"] for row in res] == [pk]
+            else:
+                res, _ = self.delete(client, collection_name, filter=expr)
+                assert res["delete_count"] == 1
+                deleted.append(pk)
+        res, _ = self.query(client, collection_name, filter=f"id in {deleted}", output_fields=["id"])
+        assert res == []
+
     @pytest.mark.tags(CaseLabel.L0)
     @pytest.mark.parametrize("enable_partition_key", [True, False])
     @pytest.mark.parametrize("enable_inverted_index", [True, False])

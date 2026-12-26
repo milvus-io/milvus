@@ -343,8 +343,11 @@ class SegmentInterface {
 
     // Growing publication is independent from sealed reader creation. One pin
     // binds an immutable reader generation to its contiguous covered row end.
+    // Rows below required_row_end do not wait for a commit interval.
     virtual index::GrowingIndexSnapshotPin
-    PinGrowingIndex(milvus::OpContext* op_ctx, FieldId field_id) const = 0;
+    PinGrowingIndex(milvus::OpContext* op_ctx,
+                    FieldId field_id,
+                    int64_t required_row_end = 0) const = 0;
 
     virtual void
     BulkGetJsonData(milvus::OpContext* op_ctx,
