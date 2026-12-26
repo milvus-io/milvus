@@ -65,7 +65,7 @@ class Ready {
         }
         auto v(std::move(value_.value()));
         value_.reset();
-        return std::move(v);
+        return v;
     }
 
     /// @brief check if the value is ready.

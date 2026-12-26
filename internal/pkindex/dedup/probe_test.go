@@ -23,6 +23,8 @@ import (
 	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/require"
 
+	pkroot "github.com/milvus-io/milvus/internal/pkindex"
+	"github.com/milvus-io/milvus/internal/pkindex/codec"
 	"github.com/milvus-io/milvus/internal/pkindex/engine"
 )
 
@@ -31,23 +33,23 @@ func TestProbeKeepsTheOrderOfTheKeys(t *testing.T) {
 	d := New("v1", NewMemoryEngine(), Config{}).(*decider)
 	defer d.Close()
 
-	present, err := d.probe(ctx, []PK{Int64PK(1)})
+	present, err := d.probePresent(ctx, []PK{Int64PK(1)})
 	require.NoError(t, err)
 	require.Empty(t, present)
 
 	require.NoError(t, writeRecords(ctx, d.eng, 100, int64PKs(1), nil))
 	require.NoError(t, writeRecords(ctx, d.eng, 200, int64PKs(2), nil))
-	present, err = d.probe(ctx, []PK{Int64PK(2), Int64PK(3), Int64PK(1)})
+	present, err = d.probePresent(ctx, []PK{Int64PK(2), Int64PK(3), Int64PK(1)})
 	require.NoError(t, err)
 	require.Equal(t, []PK{Int64PK(2), Int64PK(1)}, present)
 
 	// a tombstone makes the key absent
 	require.NoError(t, writeRecords(ctx, d.eng, 0, nil, int64PKs(1)))
-	present, err = d.probe(ctx, []PK{Int64PK(1)})
+	present, err = d.probePresent(ctx, []PK{Int64PK(1)})
 	require.NoError(t, err)
 	require.Empty(t, present)
 
-	present, err = d.probe(ctx, nil)
+	present, err = d.probePresent(ctx, nil)
 	require.NoError(t, err)
 	require.Empty(t, present)
 }
@@ -58,9 +60,33 @@ func TestProbeDoesNotDecodeTheValue(t *testing.T) {
 	defer d.Close()
 	require.NoError(t, d.eng.Write(ctx, []engine.Mutation{{Key: Int64PK(1).Encode(), Value: []byte{1, 2, 3}}}))
 
-	present, err := d.probe(ctx, []PK{Int64PK(1)})
+	present, err := d.probePresent(ctx, []PK{Int64PK(1)})
 	require.NoError(t, err)
 	require.Equal(t, []PK{Int64PK(1)}, present)
+}
+
+func TestProbePartitionMatchDecodesPartitionID(t *testing.T) {
+	ctx := context.Background()
+	d := New("v1", NewMemoryEngine(), Config{}).(*decider)
+	defer d.Close()
+
+	require.NoError(t, d.eng.Write(ctx, []engine.Mutation{
+		{Key: Int64PK(1).Encode(), Value: codec.EncodePKEntry(codec.PKEntry{SegmentID: 100, PartitionID: 10})},
+		{Key: Int64PK(2).Encode(), Value: codec.EncodePKEntry(codec.PKEntry{SegmentID: 101, PartitionID: 20})},
+		{Key: Int64PK(3).Encode(), Value: codec.EncodePKEntry(codec.PKEntry{SegmentID: 102, PartitionID: 10})},
+	}))
+
+	matched, err := d.probePartitionMatch(ctx, int64PKs(1, 2, 3, 4), 10)
+	require.NoError(t, err)
+	require.Equal(t, []int{0, 2}, matched)
+
+	// Corrupted value triggers ErrCorrupted.
+	require.NoError(t, d.eng.Write(ctx, []engine.Mutation{
+		{Key: Int64PK(5).Encode(), Value: []byte{1, 2, 3}},
+	}))
+	_, err = d.probePartitionMatch(ctx, int64PKs(1, 5), 10)
+	require.Error(t, err)
+	require.True(t, errors.Is(err, pkroot.ErrCorrupted))
 }
 
 func TestProbeAfterEngineClose(t *testing.T) {
@@ -68,7 +94,7 @@ func TestProbeAfterEngineClose(t *testing.T) {
 	d := New("v1", eng, Config{}).(*decider)
 	defer d.Close()
 	require.NoError(t, eng.Close())
-	_, err := d.probe(context.Background(), []PK{Int64PK(1)})
+	_, err := d.probePresent(context.Background(), []PK{Int64PK(1)})
 	require.True(t, errors.Is(err, engine.ErrClosed))
 }
 
@@ -95,7 +121,10 @@ func TestProbeRejectsAWrongLength(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			d := New("v1", &fakeLengthEngine{returnLen: tc.returnLen}, Config{}).(*decider)
 			defer d.Close()
-			_, err := d.probe(ctx, []PK{Int64PK(1), Int64PK(2)})
+			_, err := d.probePresent(ctx, []PK{Int64PK(1), Int64PK(2)})
+			require.Error(t, err)
+			require.True(t, errors.Is(err, errValueCountMismatch))
+			_, err = d.probePartitionMatch(ctx, []PK{Int64PK(1), Int64PK(2)}, 10)
 			require.Error(t, err)
 			require.True(t, errors.Is(err, errValueCountMismatch))
 		})

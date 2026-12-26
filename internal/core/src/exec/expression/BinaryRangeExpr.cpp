@@ -186,7 +186,11 @@ PhyBinaryRangeFilterExpr::Eval(EvalCtx& context, VectorPtr& result) {
                     break;
                 }
                 case proto::plan::GenericValue::ValCase::kFloatVal: {
-                    result = ExecRangeVisitorImplForArray<double>(context);
+                    if (expr_->column_.element_type_ == DataType::FLOAT) {
+                        result = ExecRangeVisitorImplForArray<float>(context);
+                    } else {
+                        result = ExecRangeVisitorImplForArray<double>(context);
+                    }
                     break;
                 }
                 case proto::plan::GenericValue::ValCase::kStringVal: {
@@ -252,42 +256,37 @@ PhyBinaryRangeFilterExpr::ExecRangeVisitorImplForJsonPreciseNumeric(
             processed_cursor += size;
             return;
         }
-        const bool has_bitmap_input = !bitmap_input.empty();
-        for (int i = 0; i < size; ++i) {
+        ForEachActiveRow(bitmap_input, processed_cursor, size, [&](int i) {
             auto offset = i;
             if constexpr (filter_type == FilterType::random) {
                 offset = offsets ? offsets[i] : i;
             }
             if (valid_data && !valid_data[offset]) {
                 res[i] = valid_res[i] = false;
-                continue;
-            }
-            if (has_bitmap_input && !bitmap_input[processed_cursor + i]) {
-                continue;
+                return;
             }
 
-            auto number = data[offset].at_numeric(pointer);
-            if (number.error()) {
+            auto number = ExtractJsonNumberWithUint64DoubleFallback(
+                data[offset], pointer);
+            if (!number.has_value()) {
                 res[i] = valid_res[i] = false;
-                continue;
+                return;
             }
             auto lower_comparison =
-                CompareJsonNumberToBoundWithUint64DoubleFallback(number.value(),
-                                                                 lower_bound);
+                CompareExtractedJsonNumberToBound(*number, lower_bound);
             auto upper_comparison =
-                CompareJsonNumberToBoundWithUint64DoubleFallback(number.value(),
-                                                                 upper_bound);
+                CompareExtractedJsonNumberToBound(*number, upper_bound);
             if (!lower_comparison.has_value() ||
                 !upper_comparison.has_value()) {
                 res[i] = false;
-                continue;
+                return;
             }
             const auto lower_matches = lower_inclusive ? *lower_comparison >= 0
                                                        : *lower_comparison > 0;
             const auto upper_matches = upper_inclusive ? *upper_comparison <= 0
                                                        : *upper_comparison < 0;
             res[i] = lower_matches && upper_matches;
-        }
+        });
         processed_cursor += size;
     };
 
@@ -1154,7 +1153,8 @@ PhyBinaryRangeFilterExpr::ExecRangeVisitorImplForPk(EvalCtx& context) {
                                   expr_->lower_inclusive_,
                                   upper_pk,
                                   expr_->upper_inclusive_,
-                                  cache_view);
+                                  cache_view,
+                                  snapshot_);
     }
 
     auto res = MoveOrSliceBitmap(
@@ -1163,18 +1163,8 @@ PhyBinaryRangeFilterExpr::ExecRangeVisitorImplForPk(EvalCtx& context) {
     return res;
 }
 
-void
-PhyBinaryRangeFilterExpr::DetermineExecPath() {
-    // PkIndex (binary range only supports PK on sealed segments)
-    if (is_pk_field_ && segment_->type() == SegmentType::Sealed) {
-        exec_path_ = ExprExecPath::PkIndex;
-        return;
-    }
-
-    // JsonStats is the fallback applied by EnsureExecPathDetermined() when no
-    // index below serves this expression; see SegmentExpr::
-    // FallbackToJsonStatsIfEligible().
-
+std::optional<ExprIndexRequirement>
+PhyBinaryRangeFilterExpr::GetIndexRequirement() const {
     auto data_type = expr_->column_.data_type_;
     if (expr_->column_.element_level_) {
         data_type = expr_->column_.element_type_;
@@ -1194,23 +1184,38 @@ PhyBinaryRangeFilterExpr::DetermineExecPath() {
                  expr_->lower_val_) ||
              JsonNumericBoundRequiresPreciseInt64Comparison(expr_->upper_val_));
         if (requires_precise_int64_comparison) {
-            exec_path_ = ExprExecPath::RawData;
-            return;
+            return std::nullopt;
         }
     }
 
     // ARRAY type cannot use scalar index.
     if (data_type == DataType::ARRAY) {
-        exec_path_ = ExprExecPath::RawData;
-        return;
+        return std::nullopt;
     }
 
     auto req = MakeIndexRequirement(RequiredReader::Predicate);
+    req.is_range = true;
     req.value_type = field_type_ == DataType::JSON ? value_type_ : data_type;
-    SelectAndCreateIndexReader(req);
-    if (exec_path_ != ExprExecPath::ScalarIndex) {
+    return req;
+}
+
+void
+PhyBinaryRangeFilterExpr::DetermineExecPath() {
+    // PkIndex (binary range only supports PK on sealed segments)
+    if (is_pk_field_ && segment_->type() == SegmentType::Sealed) {
+        exec_path_ = ExprExecPath::PkIndex;
         return;
     }
+
+    // JsonStats is the fallback applied by EnsureExecPathDetermined() when no
+    // index below serves this expression; see SegmentExpr::
+    // FallbackToJsonStatsIfEligible().
+    auto req = GetIndexRequirement();
+    if (!req.has_value()) {
+        exec_path_ = ExprExecPath::RawData;
+        return;
+    }
+    SelectAndCreateIndexReader(*req);
 }
 
 void

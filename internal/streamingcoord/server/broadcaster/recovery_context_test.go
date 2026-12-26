@@ -9,7 +9,6 @@ import (
 	"github.com/stretchr/testify/require"
 
 	catalog "github.com/milvus-io/milvus/internal/metastore/kv/streamingcoord"
-	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/registry"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/resource"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
@@ -17,13 +16,12 @@ import (
 )
 
 func TestRecoveryContextDoesNotOwnBroadcasterLifetime(t *testing.T) {
+	register := prepareTestAckOnce(t)
 	paramtable.Init()
-	registry.ResetRegistration()
-	t.Cleanup(registry.ResetRegistration)
 	type recoveryKey struct{}
 	ctx, cancel := context.WithTimeout(context.WithValue(context.Background(), recoveryKey{}, "recovery-only"), time.Hour)
 	defer cancel()
-	task := createTruncateBroadcastTask(109, []string{"v1", "v2"})
+	task := createCommitImportBroadcastTask(109, []string{"v1", "v2"})
 	// A recovered replicated task waits for incoming ACKs without appending WAL.
 	task.State = streamingpb.BroadcastTaskState_BROADCAST_TASK_STATE_REPLICATED
 	meta := catalog.NewCataLog(nil)
@@ -48,11 +46,11 @@ func TestRecoveryContextDoesNotOwnBroadcasterLifetime(t *testing.T) {
 	require.False(t, hasDeadline)
 	require.Nil(t, bm.ctx.Value(recoveryKey{}))
 	called := false
-	registry.RegisterTruncateCollectionV2AckOnceCallback(func(ctx context.Context, _ message.AckResultTruncateCollectionMessageV2) error {
+	register(func(ctx context.Context, _ message.AckResultCommitImportMessageV2) error {
 		called = true
 		return ctx.Err()
 	})
-	require.NoError(t, bc.Ack(context.Background(), newTruncateCollectionAckMessage(109, "v1")))
+	require.NoError(t, bc.Ack(context.Background(), newCommitImportAckMessage(109, "v1"), nil))
 	require.True(t, called, "canceling recovery must not prevent subsequent ACKs")
 }
 

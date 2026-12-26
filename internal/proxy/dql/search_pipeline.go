@@ -27,6 +27,7 @@ import (
 	"strings"
 
 	"github.com/apache/arrow/go/v17/arrow/memory"
+	"github.com/cockroachdb/errors"
 	"github.com/samber/lo"
 	"github.com/tidwall/gjson"
 	"go.opentelemetry.io/otel"
@@ -44,6 +45,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/function/models"
 	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/internal/views/queryclient"
+	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
@@ -53,6 +55,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metric"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+	"github.com/milvus-io/milvus/pkg/v3/util/retry"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
@@ -188,6 +191,7 @@ func newSearchScoreInfo(metricType string, rewritten bool) searchScoreInfo {
 }
 
 type searchReduceOperator struct {
+	hits                *queryclient.SearchHitMaterialization
 	scoreRewritten      bool
 	traceCtx            context.Context
 	primaryFieldSchema  *schemapb.FieldSchema
@@ -213,6 +217,7 @@ func newSearchReduceOperator(t *SearchTask, params map[string]any) (operator, er
 		offset = v
 	}
 	return &searchReduceOperator{
+		hits:                t.physicalHits,
 		scoreRewritten:      chain.QueryNodeChainsWriteScore(t.request.GetFunctionChains()),
 		traceCtx:            t.TraceCtx(),
 		primaryFieldSchema:  pkField,
@@ -234,7 +239,7 @@ func (op *searchReduceOperator) run(ctx context.Context, span trace.Span, inputs
 	metricType := getMetricType(toReduceResults)
 	result, err := reduceResults(
 		op.traceCtx, toReduceResults, op.nq, op.topK, op.offset,
-		metricType, op.primaryFieldSchema.GetDataType(), op.queryInfos[0], false, op.isSearchAggregation, op.collectionID, op.partitionIDs, op.scoreRewritten)
+		metricType, op.primaryFieldSchema.GetDataType(), op.queryInfos[0], false, op.isSearchAggregation, op.collectionID, op.partitionIDs, op.scoreRewritten, op.hits)
 	if err != nil {
 		return nil, err
 	}
@@ -243,6 +248,7 @@ func (op *searchReduceOperator) run(ctx context.Context, span trace.Span, inputs
 }
 
 type hybridSearchReduceOperator struct {
+	hits               *queryclient.SearchHitMaterialization
 	scoresRewritten    []bool
 	traceCtx           context.Context
 	subReqs            []*internalpb.SubSearchRequest
@@ -259,6 +265,7 @@ func newHybridSearchReduceOperator(t *SearchTask, _ map[string]any) (operator, e
 		return nil, err
 	}
 	return &hybridSearchReduceOperator{
+		hits:               t.physicalHits,
 		scoresRewritten:    t.subSearchScoresRewritten(),
 		traceCtx:           t.TraceCtx(),
 		subReqs:            t.GetSubReqs(),
@@ -285,6 +292,7 @@ func (op *hybridSearchReduceOperator) run(ctx context.Context, span trace.Span, 
 		for _, subResult := range searchResult.GetSubResults() {
 			// swallow copy
 			internalResults := &internalpb.SearchResults{
+				HitLocations:   subResult.GetHitLocations(),
 				MetricType:     subResult.GetMetricType(),
 				NumQueries:     subResult.GetNumQueries(),
 				TopK:           subResult.GetTopK(),
@@ -307,7 +315,7 @@ func (op *hybridSearchReduceOperator) run(ctx context.Context, span trace.Span, 
 		subMetricType := getMetricType(internalResults)
 		result, err := reduceResults(
 			op.traceCtx, internalResults, subReq.GetNq(), subReq.GetTopk(), subReq.GetOffset(), subMetricType,
-			op.primaryFieldSchema.GetDataType(), op.queryInfos[index], true, false, op.collectionID, op.partitionIDs, scoreRewrittenAt(op.scoresRewritten, index))
+			op.primaryFieldSchema.GetDataType(), op.queryInfos[index], true, false, op.collectionID, op.partitionIDs, scoreRewrittenAt(op.scoresRewritten, index), op.hits)
 		if err != nil {
 			return nil, err
 		}
@@ -319,12 +327,14 @@ func (op *hybridSearchReduceOperator) run(ctx context.Context, span trace.Span, 
 }
 
 type elementBestCollapseOperator struct {
+	hits               *queryclient.SearchHitMaterialization
 	configs            []elementCollapseConfig
 	elementLevelHybrid bool
 }
 
 func newElementBestCollapseOperator(t *SearchTask, _ map[string]any) (operator, error) {
 	return &elementBestCollapseOperator{
+		hits:               t.physicalHits,
 		configs:            t.hybridCollapseConfigs(),
 		elementLevelHybrid: t.hybridElementLevel,
 	}, nil
@@ -406,7 +416,7 @@ func (op *elementBestCollapseOperator) run(ctx context.Context, span trace.Span,
 		if err := validateElementCollapseMetricType(config, metricType); err != nil {
 			return nil, err
 		}
-		collapsed[i], err = collapseElementLevelResultWithMetricDirection(result, info.LargerIsBetter, strings.TrimSpace(metricType) != "", config)
+		collapsed[i], err = collapseElementLevelResultWithMetricDirection(result, info.LargerIsBetter, strings.TrimSpace(metricType) != "", config, op.hits)
 		if err != nil {
 			return nil, err
 		}
@@ -451,10 +461,10 @@ func collapseElementLevelResultByBestScore(result *milvuspb.SearchResults, large
 }
 
 func collapseElementLevelResult(result *milvuspb.SearchResults, largerScoreIsBetter bool, config elementCollapseConfig) (*milvuspb.SearchResults, error) {
-	return collapseElementLevelResultWithMetricDirection(result, largerScoreIsBetter, true, config)
+	return collapseElementLevelResultWithMetricDirection(result, largerScoreIsBetter, true, config, nil)
 }
 
-func collapseElementLevelResultWithMetricDirection(result *milvuspb.SearchResults, largerScoreIsBetter bool, metricKnown bool, config elementCollapseConfig) (*milvuspb.SearchResults, error) {
+func collapseElementLevelResultWithMetricDirection(result *milvuspb.SearchResults, largerScoreIsBetter bool, metricKnown bool, config elementCollapseConfig, materialization *queryclient.SearchHitMaterialization) (*milvuspb.SearchResults, error) {
 	if result == nil || result.GetResults() == nil || result.GetResults().GetElementIndices() == nil {
 		return result, nil
 	}
@@ -523,6 +533,15 @@ func collapseElementLevelResultWithMetricDirection(result *milvuspb.SearchResult
 		output.Recalls = make([]float32, 0, totalRows)
 	}
 
+	var locations *internalpb.SearchHitLocations
+	var selected []int64
+	if materialization != nil {
+		var err error
+		locations, err = materialization.Locations(data)
+		if err != nil {
+			return nil, err
+		}
+	}
 	idxComputer := typeutil.NewFieldDataIdxComputer(data.GetFieldsData())
 	offset := int64(0)
 	for _, topk := range topks {
@@ -530,15 +549,20 @@ func collapseElementLevelResultWithMetricDirection(result *milvuspb.SearchResult
 		groupOrder := make(map[any]int)
 		for i := int64(0); i < topk; i++ {
 			rowIdx := offset + i
-			pk := typeutil.GetPK(data.GetIds(), rowIdx)
-			if pk == nil {
-				continue
+			var key any
+			if locations != nil {
+				key = [2]int64{locations.SegmentIds[rowIdx], locations.SegmentOffsets[rowIdx]}
+			} else {
+				key = typeutil.GetPK(data.GetIds(), rowIdx)
+				if key == nil {
+					continue
+				}
 			}
-			score := data.GetScores()[rowIdx]
-			if _, ok := grouped[pk]; !ok {
-				groupOrder[pk] = int(i)
+			score := data.Scores[rowIdx]
+			if _, ok := grouped[key]; !ok {
+				groupOrder[key] = int(i)
 			}
-			grouped[pk] = append(grouped[pk], bestElementHit{
+			grouped[key] = append(grouped[key], bestElementHit{
 				rowIdx: rowIdx,
 				score:  score,
 				order:  int(i),
@@ -546,9 +570,9 @@ func collapseElementLevelResultWithMetricDirection(result *milvuspb.SearchResult
 		}
 
 		hits := make([]bestElementHit, 0, len(grouped))
-		for pk, pkHits := range grouped {
-			hit := aggregateElementHits(pkHits, config, largerScoreIsBetter)
-			hit.order = groupOrder[pk]
+		for key, groupedHits := range grouped {
+			hit := aggregateElementHits(groupedHits, config, largerScoreIsBetter)
+			hit.order = groupOrder[key]
 			hits = append(hits, hit)
 		}
 		sort.SliceStable(hits, func(i, j int) bool {
@@ -573,6 +597,9 @@ func collapseElementLevelResultWithMetricDirection(result *milvuspb.SearchResult
 		}
 
 		for i, hit := range hits {
+			if materialization != nil {
+				selected = append(selected, hit.rowIdx)
+			}
 			typeutil.AppendIDs(output.Ids, data.GetIds(), int(hit.rowIdx))
 			output.Scores = append(output.Scores, hit.aggregate)
 			// For aggregate collapse strategies, Score is the row aggregate while
@@ -590,6 +617,9 @@ func collapseElementLevelResultWithMetricDirection(result *milvuspb.SearchResult
 		offset += topk
 	}
 
+	if materialization != nil {
+		materialization.Gather(data, output, selected)
+	}
 	return copySearchResultsWithData(result, output), nil
 }
 
@@ -991,6 +1021,7 @@ func serializeAggHitFields(fields map[int64]interface{}, fieldIDToName map[int64
 }
 
 type rerankOperator struct {
+	hits             *queryclient.SearchHitMaterialization
 	nq               int64
 	topK             int64
 	offset           int64
@@ -1051,6 +1082,7 @@ func newRerankOperator(t *SearchTask, params map[string]any) (operator, error) {
 			})
 		}
 		return &rerankOperator{
+			hits:             t.physicalHits,
 			nq:               t.GetNq(),
 			topK:             t.rankParams.limit,
 			offset:           t.rankParams.offset,
@@ -1065,6 +1097,7 @@ func newRerankOperator(t *SearchTask, params map[string]any) (operator, error) {
 		}, nil
 	}
 	return &rerankOperator{
+		hits:             t.physicalHits,
 		nq:               t.GetNq(),
 		topK:             t.GetTopk(),
 		offset:           0, // Search performs Offset in the reduce phase
@@ -1144,7 +1177,18 @@ func (op *rerankOperator) run(ctx context.Context, span trace.Span, inputs ...an
 		if result == nil || result.GetResults() == nil {
 			continue
 		}
-		df, err := chain.FromSearchResultData(result.GetResults(), alloc, inputPlan)
+		var rows *chain.PhysicalRows
+		if op.hits != nil {
+			loc, err := op.hits.Locations(result.Results)
+			if err != nil {
+				for _, d := range dataframes {
+					d.Release()
+				}
+				return nil, err
+			}
+			rows = &chain.PhysicalRows{Segments: loc.GetSegmentIds(), Offsets: loc.GetSegmentOffsets()}
+		}
+		df, err := chain.FromSearchResultDataWithRows(result.GetResults(), alloc, inputPlan, rows)
 		if err != nil {
 			for _, d := range dataframes {
 				d.Release()
@@ -1248,9 +1292,19 @@ func (op *rerankOperator) run(ctx context.Context, span trace.Span, inputs ...an
 		exportOpts = &chain.ExportOptions{GroupByField: op.groupByFieldName}
 	}
 	resultData, err := chain.ToSearchResultDataWithOptions(resultDF, exportOpts)
-	resultDF.Release()
+	defer resultDF.Release()
 	if err != nil {
 		return nil, err
+	}
+
+	if op.hits != nil && len(resultData.Scores) > 0 {
+		rows, err := chain.ExportPhysicalRows(resultDF)
+		if err != nil {
+			return nil, err
+		}
+		if err := op.hits.BindRanked(reducedResults, resultData, rows.Segments, rows.Offsets); err != nil {
+			return nil, err
+		}
 	}
 
 	// Aggregate all search count
@@ -1264,8 +1318,11 @@ func (op *rerankOperator) run(ctx context.Context, span trace.Span, inputs ...an
 }
 
 type requeryOperator struct {
-	readSchema     *schemaInfo
-	queryViewPlans []queryclient.ShardPlan
+	hits              *queryclient.SearchHitMaterialization
+	userDynamicFields []string
+	allDynamicFields  bool
+	readSchema        *schemaInfo
+	queryViewPlans    []queryclient.ShardPlan
 
 	traceCtx         context.Context
 	outputFieldNames []string
@@ -1284,11 +1341,11 @@ type requeryOperator struct {
 	node taskmodel.TaskNode
 }
 
-// requeryOutputFields is shared by Phase 1 dependency validation and field refill.
-// These internal dependencies do not change the final user output projection.
+// requeryOutputFields includes internal sort and highlight dependencies. Only
+// legacy PK requery also supplies the hybrid rerank inputs.
 func (t *SearchTask) requeryOutputFields() ([]string, error) {
 	outputFieldNames := typeutil.NewSet(t.translatedOutputFields...)
-	if t.GetIsAdvanced() && t.rerankMeta != nil {
+	if t.physicalHits == nil && t.GetIsAdvanced() && t.rerankMeta != nil {
 		outputFieldNames.Insert(t.rerankMeta.GetInputFieldNames()...)
 	}
 	// Union order_by field names with output fields for requery
@@ -1330,6 +1387,9 @@ func newRequeryOperator(t *SearchTask, _ map[string]any) (operator, error) {
 		dbName = t.request.GetDbName()
 	}
 	return &requeryOperator{
+		hits:               t.physicalHits,
+		userDynamicFields:  t.userDynamicFields,
+		allDynamicFields:   len(t.userDynamicFields) == 0 && slices.Contains(t.translatedOutputFields, common.MetaFieldName),
 		readSchema:         t.schema,
 		queryViewPlans:     t.queryViewPlans,
 		traceCtx:           t.TraceCtx(),
@@ -1351,6 +1411,26 @@ func newRequeryOperator(t *SearchTask, _ map[string]any) (operator, error) {
 func (op *requeryOperator) run(ctx context.Context, span trace.Span, inputs ...any) ([]any, error) {
 	allIDs := inputs[0].(*schemapb.IDs)
 	storageCostFromLastOp := inputs[1].(segcore.StorageCost)
+	if op.hits != nil && op.hits.HasMissingLocations() {
+		return nil, merr.Wrap(merr.ErrQueryViewNotReady, "Search is missing physical hit locations")
+	}
+	if op.hits != nil && typeutil.GetSizeOfIDs(allIDs) > 0 {
+		names, _, dynamic, _, _, err := translateOutputFields(op.outputFieldNames, op.readSchema, false)
+		if err != nil {
+			return nil, err
+		}
+		fields, err := getOutputFieldIDs(op.readSchema, names)
+		if err != nil {
+			return nil, err
+		}
+		if op.allDynamicFields {
+			// An internal sort or highlight key must not narrow a requested full root.
+			dynamic = nil
+		} else {
+			dynamic = typeutil.NewSet(append(dynamic, op.userDynamicFields...)...).Collect()
+		}
+		return []any{&searchHitProjection{materialization: op.hits, fields: fields, dynamic: dynamic}, storageCostFromLastOp}, nil
+	}
 	if typeutil.GetSizeOfIDs(allIDs) == 0 {
 		return []any{[]*schemapb.FieldData{}, storageCostFromLastOp}, nil
 	}
@@ -1431,6 +1511,9 @@ func (op *requeryOperator) requery(ctx context.Context, span trace.Span, ids *sc
 }
 
 type organizeOperator struct {
+	node               taskmodel.TaskNode
+	partitionIDs       []int64
+	isIterator         bool
 	traceCtx           context.Context
 	primaryFieldSchema *schemapb.FieldSchema
 	schema             *schemapb.CollectionSchema
@@ -1447,6 +1530,9 @@ func newOrganizeOperator(t *SearchTask, _ map[string]any) (operator, error) {
 		return nil, err
 	}
 	return &organizeOperator{
+		node:               t.node,
+		partitionIDs:       t.GetPartitionIDs(),
+		isIterator:         t.GetIsIterator(),
 		traceCtx:           t.TraceCtx(),
 		primaryFieldSchema: pkField,
 		schema:             t.schema.CollectionSchema,
@@ -1479,6 +1565,23 @@ func (op *organizeOperator) run(ctx context.Context, span trace.Span, inputs ...
 	_, sp := otel.Tracer(typeutil.ProxyRole).Start(op.traceCtx, "organizeOperator")
 	defer sp.End()
 
+	if projection, ok := inputs[0].(*searchHitProjection); ok {
+		if len(inputs) < 3 {
+			return nil, merr.WrapErrServiceInternalMsg("missing Search projection source")
+		}
+		fields, err := projection.read(ctx, inputs[2])
+		if err != nil {
+			if op.node != nil {
+				err = QueryViewLoadError(ctx, op.node, op.collectionID, op.partitionIDs, err)
+			}
+			if op.isIterator && errors.Is(err, merr.ErrCollectionNotLoaded) {
+				// Auto-loading a new collection cannot restore the iterator's original view.
+				err = retry.Unrecoverable(err)
+			}
+			return nil, err
+		}
+		return []any{fields}, nil
+	}
 	fields := inputs[0].([]*schemapb.FieldData)
 	var idsList []*schemapb.IDs
 	switch inputs[1].(type) {
@@ -3319,7 +3422,7 @@ var searchWithRequeryPipe = &pipelineDef{
 		},
 		{
 			name:    "organize",
-			inputs:  []string{"fields", "ids"},
+			inputs:  []string{"fields", "ids", "reduced"},
 			outputs: []string{"organized_fields"},
 			opName:  organizeOp,
 		},
@@ -3439,7 +3542,7 @@ var searchWithRerankRequeryPipe = &pipelineDef{
 		},
 		{
 			name:    "organize",
-			inputs:  []string{"fields", "ids"},
+			inputs:  []string{"fields", "ids", "rank_result"},
 			outputs: []string{"organized_fields"},
 			opName:  organizeOp,
 		},
@@ -3537,7 +3640,7 @@ var hybridSearchWithRequeryAndRerankByFieldDataPipe = &pipelineDef{
 		},
 		{
 			name:    "organize_rank_data",
-			inputs:  []string{"fields", "id_list"},
+			inputs:  []string{"fields", "id_list", "collapsed"},
 			outputs: []string{"organized_fields"},
 			opName:  organizeOp,
 		},
@@ -3576,7 +3679,7 @@ var hybridSearchWithRequeryAndRerankByFieldDataPipe = &pipelineDef{
 		},
 		{
 			name:    "organize_result",
-			inputs:  []string{"fields", "ids"},
+			inputs:  []string{"fields", "ids", "rank_result"},
 			outputs: []string{"organized_fields"},
 			opName:  organizeOp,
 		},
@@ -3639,7 +3742,7 @@ var hybridSearchWithRequeryPipe = &pipelineDef{
 		},
 		{
 			name:    "organize",
-			inputs:  []string{"fields", "ids"},
+			inputs:  []string{"fields", "ids", "rank_result"},
 			outputs: []string{"organized_fields"},
 			opName:  organizeOp,
 		},
@@ -3703,7 +3806,7 @@ var searchWithOrderByPipe = &pipelineDef{
 		},
 		{
 			name:    "organize",
-			inputs:  []string{"fields", "ids"},
+			inputs:  []string{"fields", "ids", "reduced"},
 			outputs: []string{"organized_fields"},
 			opName:  organizeOp,
 		},
@@ -3730,15 +3833,17 @@ var searchWithOrderByPipe = &pipelineDef{
 	},
 }
 
+func (t *SearchTask) usesOrderByPipeline() bool {
+	return !t.GetIsAdvanced() && len(t.orderByFields) > 0
+}
+
 func newBuiltInPipeline(t *SearchTask) (*pipeline, error) {
 	if t.aggCtx != nil {
 		return newPipeline(searchWithAggPipe, t)
 	}
 
-	hasOrderBy := len(t.orderByFields) > 0
-
 	// Common search with order_by: reduce without offset, then order and slice.
-	if !t.GetIsAdvanced() && hasOrderBy {
+	if t.usesOrderByPipeline() {
 		return newPipeline(searchWithOrderByPipe, t)
 	}
 
@@ -3759,17 +3864,13 @@ func newBuiltInPipeline(t *SearchTask) (*pipeline, error) {
 		return newPipeline(hybridSearchPipe, t)
 	}
 	if t.GetIsAdvanced() && t.needRequery {
-		if t.rerankMeta != nil && len(t.rerankMeta.GetInputFieldIDs()) > 0 {
-			// When the function score need field data, we need to requery to fetch the field data before rerank.
-			// The requery will fetch the field data of all search results,
-			// so there's some memory overhead.
+		// QueryView sub-search plans already return the L2 inputs. Keep the
+		// pre-rank PK lookup only for the legacy path without physical hits.
+		if t.physicalHits == nil && t.rerankMeta != nil && len(t.rerankMeta.GetInputFieldIDs()) > 0 {
 			return newPipeline(hybridSearchWithRequeryAndRerankByFieldDataPipe, t)
-		} else {
-			// Otherwise, rerank first and requery only the rows emitted by the reranker.
-			// Hybrid Function Chains use their explicit Limit or the request limit
-			// before requery; legacy paths use their server-built limit.
-			return newPipeline(hybridSearchWithRequeryPipe, t)
 		}
+		// Apply the chain or request limit before projecting the winners.
+		return newPipeline(hybridSearchWithRequeryPipe, t)
 	}
 	return nil, merr.WrapErrServiceInternal("unsupported pipeline")
 }

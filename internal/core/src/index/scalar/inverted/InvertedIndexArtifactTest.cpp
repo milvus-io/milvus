@@ -530,6 +530,10 @@ TEST(InvertedIndexArtifactTest,
     const auto* nulls = dynamic_cast<const INullReader*>(legacy_reader.get());
     ASSERT_NE(nulls, nullptr);
     EXPECT_EQ(nulls->IsNull().count(), 0);
+    const auto shared_validity = nulls->SharedValidity();
+    ASSERT_TRUE(shared_validity.has_value());
+    EXPECT_EQ(shared_validity->kind, ValidityKind::AllValid);
+    EXPECT_FALSE(shared_validity->bits);
 
     // element_nullable=true enforces element-domain null offsets and rejects
     // out-of-range offsets.
@@ -594,6 +598,11 @@ TEST(InvertedIndexArtifactTest,
             ASSERT_NE(pred, nullptr);
             const auto is_null = nulls->IsNull();
             const auto is_not_null = nulls->IsNotNull();
+            const auto shared = nulls->SharedValidity();
+            ASSERT_TRUE(shared.has_value());
+            ASSERT_EQ(shared->kind, ValidityKind::Mixed);
+            ASSERT_NE(shared->bits, nullptr);
+            EXPECT_EQ(shared->bits->count(), is_not_null.count());
             const int64_t key = 10;
             const auto eq = pred->In(1, &key);
             const auto neq = pred->NotIn(1, &key);

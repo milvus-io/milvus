@@ -141,9 +141,12 @@ const (
 	//   Creation, restore and build dispatch require a resolved scalar version
 	//   >= 6. An older build worker rejects element-nullable ARRAY input with
 	//   NotImplemented so the task is retried until an upgraded worker runs it.
+	// Version 7 enables partial loading of globally sorted STL_SORT.
+	// Keep new builds at version 6 by default until cold-query and synchronous
+	// warmup costs are evaluated.
 	MinimalScalarIndexEngineVersion = int32(0)
 	CurrentScalarIndexEngineVersion = int32(6)
-	MaximumScalarIndexEngineVersion = int32(6)
+	MaximumScalarIndexEngineVersion = int32(7)
 
 	// MinScalarIndexVersionForJsonPathMultiType is the minimum scalar index
 	// engine version that supports STL_SORT / BITMAP / HYBRID on JSON fields.
@@ -375,6 +378,11 @@ func ParseTalonEnabledStages(value string) (uint32, bool) {
 	return mask, true
 }
 
+// KVIndexType is the index type of the KV index. With unique=true on the
+// primary key field, it deduplicates writes by primary key and has no
+// per-segment build.
+const KVIndexType = "KV"
+
 // Search, Index parameter keys
 const (
 	TopKKey                             = "topk"
@@ -394,8 +402,12 @@ const (
 	SearchTopkRatioKey = "search_topk_ratio"
 	RefineTopkRatioKey = "refine_topk_ratio"
 
+	AutoInFilterKey           = "__auto_in_filter"
+	AutoInFilterSampleRowsKey = "__auto_in_filter_sample_rows"
+
 	ParamsKey      = "params"
 	IndexTypeKey   = "index_type"
+	IndexUniqueKey = "unique"
 	MetricTypeKey  = "metric_type"
 	DimKey         = "dim"
 	MaxLengthKey   = "max_length"
@@ -438,9 +450,10 @@ const (
 
 // Doc-in-doc-out
 const (
-	EnableAnalyzerKey = `enable_analyzer`
-	AnalyzerParamKey  = `analyzer_params`
-	EnableMatchKey    = `enable_match`
+	EnableAnalyzerKey     = `enable_analyzer`
+	AnalyzerParamKey      = `analyzer_params`
+	MultiAnalyzerParamKey = `multi_analyzer_params`
+	EnableMatchKey        = `enable_match`
 )
 
 //  Collection properties key
@@ -636,6 +649,21 @@ func IsIndexVisible(kvs ...*commonpb.KeyValuePair) (bool, bool) {
 		}
 	}
 	return true, false
+}
+
+// IsIndexUnique returns whether "unique" is true and whether it was
+// explicitly set to a valid boolean. Returns (false, false) when unset or invalid.
+func IsIndexUnique(kvs ...*commonpb.KeyValuePair) (bool, bool) {
+	for _, kv := range kvs {
+		if kv.GetKey() == IndexUniqueKey {
+			unique, err := strconv.ParseBool(kv.GetValue())
+			if err != nil {
+				return false, false
+			}
+			return unique, true
+		}
+	}
+	return false, false
 }
 
 // GetWarmupPolicy returns the warmup policy value and whether it exists from key-value pairs

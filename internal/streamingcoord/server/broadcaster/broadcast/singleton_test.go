@@ -14,8 +14,10 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/balancer"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/balancer/balance"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster"
+	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
@@ -40,6 +42,31 @@ func TestBroadcastCanceledBeforeBalancerRegistration(t *testing.T) {
 	api, err = StartUnreplicableBroadcastWithResourceKeys(ctx)
 	assert.ErrorIs(t, err, context.Canceled)
 	assert.Nil(t, api)
+}
+
+func TestStartUnreplicableBroadcastWithResourceKeys(t *testing.T) {
+	paramtable.Init()
+	snmanager.ResetDoNothingStreamingNodeManager(t)
+	ResetBroadcaster()
+	bc := mock_broadcaster.NewMockBroadcaster(t)
+	bc.EXPECT().Close().Return()
+	Register(bc)
+	t.Cleanup(ResetBroadcaster)
+
+	key := message.NewExclusiveClusterResourceKey()
+	shutdown := status.NewOnShutdownError("broadcaster is closing")
+	bc.EXPECT().WithUnreplicableResourceKeys(mock.Anything, key).Return(nil, shutdown).Once()
+	api, err := StartUnreplicableBroadcastWithResourceKeys(t.Context(), key)
+	assert.Nil(t, api)
+	assert.ErrorIs(t, err, merr.ErrServiceUnavailable)
+	assert.ErrorIs(t, err, shutdown)
+	assert.True(t, merr.Status(err).GetRetriable())
+
+	bc.EXPECT().WithUnreplicableResourceKeys(mock.Anything, key).Return(nil, context.Canceled).Once()
+	api, err = StartUnreplicableBroadcastWithResourceKeys(t.Context(), key)
+	assert.Nil(t, api)
+	assert.ErrorIs(t, err, context.Canceled)
+	assert.False(t, merr.Status(err).GetRetriable())
 }
 
 func TestStartBroadcastWithSecondaryClusterResourceKey(t *testing.T) {

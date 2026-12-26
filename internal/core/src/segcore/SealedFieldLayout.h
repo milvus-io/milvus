@@ -135,6 +135,12 @@ class SealedFieldLayout {
                                      schema_->ShouldLoadRawField(id));
     }
     bool
+    NeedsManifestKeyRetriever() const {
+        // A milvus-table snapshot can reference another collection's files.
+        return schema_->has_encryption_zone() ||
+               schema_->is_milvus_table_external_collection();
+    }
+    bool
     is_external_collection() const {
         return schema_->is_external_collection();
     }
@@ -345,6 +351,7 @@ class SealedFieldLayout {
         }
         schema->UpdateLoadFields(fields);
         schema->set_schema_version(get_schema_version());
+        schema->set_has_encryption_zone(schema_->has_encryption_zone());
         schema->set_external_source(get_external_source());
         schema->set_external_spec(get_external_spec());
         return schema;

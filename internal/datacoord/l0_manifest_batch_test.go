@@ -74,6 +74,7 @@ func TestL0ManifestBatchRecordsManifestSize(t *testing.T) {
 	if cfg.GetStorageType() == "local" {
 		t.Skip("local storage records no manifest size")
 	}
+	packed.EnsureTestBucket(t, cfg)
 	executor := meta.NewManifestCommitExecutor(1)
 	defer executor.Close()
 	base := path.Join(cfg.GetRootPath(), fmt.Sprintf("l0-manifest-size/%d", time.Now().UnixNano()))

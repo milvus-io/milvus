@@ -108,13 +108,15 @@ FileWriter::FileWriter(std::string filename, io::Priority priority)
     : filename_(std::move(filename)),
       priority_(priority),
       rate_limiter_(io::WriteRateLimiter::GetInstance()) {
-    // high priority always use buffered mode, otherwise use the global mode
-    auto mode =
-        priority_ == io::Priority::HIGH ? WriteMode::BUFFERED : GetMode();
-
-    use_direct_io_ = mode == WriteMode::DIRECT;
-    // allocate an internal aligned buffer for both modes to batch writes
-    size_t buf_size = GetBufferSize();
+    // Capture both settings before allocating or opening the file.
+    size_t buf_size;
+    {
+        std::lock_guard lock(config_mutex_);
+        use_direct_io_ =
+            priority_ != io::Priority::HIGH && mode_ == WriteMode::DIRECT;
+        // Admission charges the same buffer size for every writer priority.
+        buf_size = buffer_size_;
+    }
     AssertInfo(
         buf_size != 0 && (buf_size % ALIGNMENT_BYTES) == 0,
         "Buffer size must be greater than 0 and aligned to the alignment "
@@ -210,15 +212,18 @@ FileWriter::PositionedWriteWithCheck(const void* data,
 
 void
 FileWriter::SyncFileData() {
-    if (sync_file_data_hook_for_test_) {
-        sync_file_data_hook_for_test_();
-        return;
-    }
+    int ret;
+    do {
+        if (sync_file_data_hook_for_test_) {
+            ret = sync_file_data_hook_for_test_();
+        } else {
 #ifdef __APPLE__
-    auto ret = fsync(fd_);
+            ret = fsync(fd_);
 #else
-    auto ret = fdatasync(fd_);
+            ret = fdatasync(fd_);
 #endif
+        }
+    } while (ret == -1 && errno == EINTR);
     if (ret != 0) {
         auto saved_errno = errno;
         write_failed_ = true;
@@ -549,11 +554,12 @@ PositionedFileWriter::Finish() {
     return file_size_;
 }
 
+std::mutex FileWriter::config_mutex_;
 FileWriter::WriteMode FileWriter::mode_ = FileWriter::WriteMode::BUFFERED;
 size_t FileWriter::buffer_size_ = DEFAULT_BUFFER_SIZE;
 
 void
-FileWriter::SetMode(WriteMode mode) {
+FileWriter::Configure(WriteMode mode, size_t buffer_size) {
     if (mode != WriteMode::BUFFERED && mode != WriteMode::DIRECT) {
         LOG_WARN(
             "Invalid write mode: {}, expected: BUFFERED or DIRECT, "
@@ -561,12 +567,19 @@ FileWriter::SetMode(WriteMode mode) {
             static_cast<int>(mode));
         mode = WriteMode::BUFFERED;
     }
-    mode_ = mode;
-    LOG_INFO("Set write mode to {}", static_cast<uint8_t>(mode));
+    buffer_size = NormalizeBufferSize(buffer_size);
+    {
+        std::lock_guard lock(config_mutex_);
+        mode_ = mode;
+        buffer_size_ = buffer_size;
+    }
+    LOG_INFO("Configured file writer: mode={}, effectiveBufferSizeKiB={}",
+             mode == WriteMode::DIRECT ? "direct" : "buffered",
+             buffer_size / 1024);
 }
 
-void
-FileWriter::SetBufferSize(size_t buffer_size) {
+size_t
+FileWriter::NormalizeBufferSize(size_t buffer_size) {
     if (buffer_size > MAX_BUFFER_SIZE) {
         LOG_WARN("Invalid buffer size: {}, expected: <= {}, set to {}",
                  buffer_size,
@@ -582,17 +595,18 @@ FileWriter::SetBufferSize(size_t buffer_size) {
     } else {
         buffer_size = (buffer_size + ALIGNMENT_MASK) & ~ALIGNMENT_MASK;
     }
-    buffer_size_ = buffer_size;
-    LOG_INFO("Set buffer size to {}", buffer_size);
+    return buffer_size;
 }
 
 FileWriter::WriteMode
 FileWriter::GetMode() {
+    std::lock_guard lock(config_mutex_);
     return mode_;
 }
 
 size_t
 FileWriter::GetBufferSize() {
+    std::lock_guard lock(config_mutex_);
     return buffer_size_;
 }
 

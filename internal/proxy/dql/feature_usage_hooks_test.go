@@ -31,6 +31,7 @@ import (
 	"github.com/milvus-io/milvus/internal/proxy/metacache"
 	"github.com/milvus-io/milvus/internal/util/function/chain"
 	chaintypes "github.com/milvus-io/milvus/internal/util/function/chain/types"
+	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -531,17 +532,31 @@ func TestFeatureUsageHooks(t *testing.T) {
 
 // aggregatesOf resolves aggregation output expressions the way the query task
 // does, into the per-operator aggregates it keeps.
-func aggregatesOf(t *testing.T, exprs ...string) []agg.AggregateBase {
+func aggregatesOf(t *testing.T, exprs ...string) []agg.LogicalAggregate {
 	t.Helper()
-	var out []agg.AggregateBase
+	var out []agg.LogicalAggregate
 	for _, e := range exprs {
 		_, op, _ := agg.MatchAggregationExpression(e)
 		fieldType := schemapb.DataType_Int64
-		aggs, err := agg.NewAggregate(op, 100, e, fieldType)
+		operator, err := agg.NewAggregate(op, 100, e, fieldType)
 		require.NoError(t, err, e)
-		out = append(out, aggs...)
+		out = append(out, operator)
 	}
 	return out
+}
+
+func TestQueryHiddenAggregateOrderFeatureUsage(t *testing.T) {
+	task := &QueryTask{
+		RetrieveRequest: &internalpb.RetrieveRequest{},
+		request:         &milvuspb.QueryRequest{OutputFields: []string{"pk", "count(*)"}},
+		schema:          mustNewSchemaInfo(testSchema()),
+		queryParams:     &queryParams{groupByFields: []string{"pk"}, orderByFields: []string{"avg(val):desc"}},
+		collectFeatures: true,
+	}
+	require.NoError(t, task.createPlan(t.Context()))
+	assert.True(t, task.features.Has(featureusage.FeatureQueryAggCount))
+	assert.True(t, task.features.Has(featureusage.FeatureQueryAggAvg))
+	assert.False(t, task.features.Has(featureusage.FeatureQueryAggSum))
 }
 
 func TestFeatureUsageHooksBlockA(t *testing.T) {
@@ -633,6 +648,17 @@ func TestFeatureUsageHooksBlockA(t *testing.T) {
 		before := counterSnapshot()
 		collectHybridShape(2, featureusage.HybridFamilyDense, nil)
 		assert.Empty(t, delta(before, counterSnapshot()))
+	})
+
+	t.Run("query aggregation uses logical names for aliased metrics", func(t *testing.T) {
+		p, err := agg.NewPercentileAggregate("percentile_cont", 100, "median_age", schemapb.DataType_Int64, 0.5)
+		require.NoError(t, err)
+		before := counterSnapshot()
+		recordQueryAggregationFeatures([]agg.LogicalAggregate{agg.NewAvgAggregate(100, "mean_age"), p})
+		assert.Equal(t, map[string]int64{
+			"query_aggregation=avg":        1,
+			"query_aggregation=percentile": 1,
+		}, delta(before, counterSnapshot()))
 	})
 
 	t.Run("query aggregation: avg counts as avg, not sum and count", func(t *testing.T) {
@@ -856,7 +882,7 @@ func recordQueryIteratorFeature(isIterator bool) {
 }
 
 // recordQueryAggregationFeatures counts them on their own, once each.
-func recordQueryAggregationFeatures(aggs []agg.AggregateBase) {
+func recordQueryAggregationFeatures(aggs []agg.LogicalAggregate) {
 	if len(aggs) == 0 || !featureusage.Enabled() {
 		return
 	}

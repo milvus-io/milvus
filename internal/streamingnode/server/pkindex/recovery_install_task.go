@@ -38,10 +38,10 @@ import (
 // before any Apply and before any write of the Index. The manifest version is
 // at least 1.
 func (idx *Index) setCommitted(v ManifestView) {
-	idx.recoveredMu.Lock()
+	idx.sstStore.mu.Lock()
 	view := v
 	idx.recovered = &view
-	idx.recoveredMu.Unlock()
+	idx.sstStore.mu.Unlock()
 	idx.lastCommitted.Store(v.CheckpointTimeTick)
 	idx.ch.refreshDirty(idx)
 }
@@ -70,10 +70,14 @@ func (idx *Index) install(ctx context.Context) error {
 	idx.recoveredMu.Lock()
 	view := idx.recovered
 	idx.recoveredMu.Unlock()
-	if view == nil {
-		// Clean any orphan SST links left in sst/ before marking ready.
-		if err := idx.sstStore.reconcileDir(ctx, &ManifestView{}); err != nil {
-			return idx.closedOr(err)
+	resetTT := idx.resetTT.Load()
+	if view == nil || view.CheckpointTimeTick < resetTT {
+		// Clean any orphan SST links left in sst/ before marking ready, unless
+		// a truncate reset has already occurred on this Index.
+		if resetTT == 0 {
+			if err := idx.sstStore.reconcileDir(ctx, &ManifestView{}); err != nil {
+				return idx.closedOr(err)
+			}
 		}
 		idx.MarkReady(ctx)
 		return nil
@@ -81,7 +85,7 @@ func (idx *Index) install(ctx context.Context) error {
 	if err := idx.sstStore.reconcileDir(ctx, view); err != nil {
 		return idx.closedOr(err)
 	}
-	if err := idx.sstStore.installIfNewer(ctx, idx.eng, *view, nil); err != nil {
+	if err := idx.sstStore.installIfNewer(ctx, idx.eng, *view, nil, installGuard{resetTT: &idx.resetTT}); err != nil {
 		return idx.closedOr(err)
 	}
 	idx.recoveredMu.Lock()

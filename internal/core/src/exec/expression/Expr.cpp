@@ -16,6 +16,7 @@
 
 #include "Expr.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <map>
@@ -399,7 +400,8 @@ CompileExpression(const expr::TypedExprPtr& expr,
             context->query_config()->get_expr_batch_size(),
             context->get_consistency_level(),
             plan_options,
-            context->get_enable_sub_expr_cache_write());
+            context->get_enable_sub_expr_cache_write(),
+            context->get_read_snapshot().get());
     } else if (auto casted_expr = std::dynamic_pointer_cast<
                    const milvus::expr::LogicalUnaryExpr>(expr)) {
         result =
@@ -419,7 +421,8 @@ CompileExpression(const expr::TypedExprPtr& expr,
             context->get_query_timestamp(),
             context->query_config()->get_expr_batch_size(),
             context->get_consistency_level(),
-            plan_options);
+            plan_options,
+            context->get_read_snapshot().get());
     } else if (auto casted_expr = std::dynamic_pointer_cast<
                    const milvus::expr::LogicalBinaryExpr>(expr)) {
         if (casted_expr->op_type_ ==
@@ -449,7 +452,8 @@ CompileExpression(const expr::TypedExprPtr& expr,
             context->get_active_count(),
             context->query_config()->get_expr_batch_size(),
             context->get_consistency_level(),
-            plan_options);
+            plan_options,
+            context->get_read_snapshot().get());
     } else if (auto casted_expr = std::dynamic_pointer_cast<
                    const milvus::expr::AlwaysTrueExpr>(expr)) {
         result = std::make_shared<PhyAlwaysTrueExpr>(
@@ -470,7 +474,8 @@ CompileExpression(const expr::TypedExprPtr& expr,
             context->get_segment(),
             context->get_active_count(),
             context->query_config()->get_expr_batch_size(),
-            context->get_consistency_level());
+            context->get_consistency_level(),
+            context->get_read_snapshot().get());
     } else if (auto casted_expr = std::dynamic_pointer_cast<
                    const milvus::expr::TimestamptzArithCompareExpr>(expr)) {
         result = std::make_shared<PhyTimestamptzArithCompareExpr>(
@@ -481,7 +486,8 @@ CompileExpression(const expr::TypedExprPtr& expr,
             context->get_segment(),
             context->get_active_count(),
             context->query_config()->get_expr_batch_size(),
-            context->get_consistency_level());
+            context->get_consistency_level(),
+            context->get_read_snapshot().get());
     } else if (auto casted_expr =
                    std::dynamic_pointer_cast<const milvus::expr::CompareExpr>(
                        expr)) {
@@ -492,7 +498,8 @@ CompileExpression(const expr::TypedExprPtr& expr,
             op_ctx,
             context->get_segment(),
             context->get_active_count(),
-            context->query_config()->get_expr_batch_size());
+            context->query_config()->get_expr_batch_size(),
+            context->get_read_snapshot().get());
     } else if (auto casted_expr =
                    std::dynamic_pointer_cast<const milvus::expr::ExistsExpr>(
                        expr)) {
@@ -505,7 +512,8 @@ CompileExpression(const expr::TypedExprPtr& expr,
             context->get_active_count(),
             context->query_config()->get_expr_batch_size(),
             context->get_consistency_level(),
-            plan_options);
+            plan_options,
+            context->get_read_snapshot().get());
     } else if (auto casted_expr = std::dynamic_pointer_cast<
                    const milvus::expr::JsonContainsExpr>(expr)) {
         result = std::make_shared<PhyJsonContainsFilterExpr>(
@@ -517,7 +525,8 @@ CompileExpression(const expr::TypedExprPtr& expr,
             context->get_active_count(),
             context->query_config()->get_expr_batch_size(),
             context->get_consistency_level(),
-            plan_options);
+            plan_options,
+            context->get_read_snapshot().get());
     } else if (auto value_expr =
                    std::dynamic_pointer_cast<const milvus::expr::ValueExpr>(
                        expr)) {
@@ -540,7 +549,8 @@ CompileExpression(const expr::TypedExprPtr& expr,
             op_ctx,
             context->get_segment(),
             context->get_active_count(),
-            context->query_config()->get_expr_batch_size());
+            context->query_config()->get_expr_batch_size(),
+            context->get_read_snapshot().get());
     } else if (auto column_expr =
                    std::dynamic_pointer_cast<const milvus::expr::NullExpr>(
                        expr)) {
@@ -552,7 +562,8 @@ CompileExpression(const expr::TypedExprPtr& expr,
             context->get_segment(),
             context->get_active_count(),
             context->query_config()->get_expr_batch_size(),
-            context->get_consistency_level());
+            context->get_consistency_level(),
+            context->get_read_snapshot().get());
     } else if (auto casted_expr = std::dynamic_pointer_cast<
                    const milvus::expr::GISFunctionFilterExpr>(expr)) {
         result = std::make_shared<PhyGISFunctionFilterExpr>(
@@ -563,7 +574,8 @@ CompileExpression(const expr::TypedExprPtr& expr,
             context->get_segment(),
             context->get_active_count(),
             context->query_config()->get_expr_batch_size(),
-            context->get_consistency_level());
+            context->get_consistency_level(),
+            context->get_read_snapshot().get());
     } else if (auto match_expr =
                    std::dynamic_pointer_cast<const milvus::expr::MatchExpr>(
                        expr)) {
@@ -575,6 +587,7 @@ CompileExpression(const expr::TypedExprPtr& expr,
             context->get_segment(),
             context->get_active_count(),
             context->query_config()->get_expr_batch_size());
+        result->SetSnapshot(context->get_read_snapshot().get());
     } else if (auto bloom_filter_expr = std::dynamic_pointer_cast<
                    const milvus::expr::BloomFilterExpr>(expr)) {
         result = std::make_shared<PhyBloomFilterExpr>(
@@ -585,7 +598,8 @@ CompileExpression(const expr::TypedExprPtr& expr,
             context->get_segment(),
             context->get_active_count(),
             context->query_config()->get_expr_batch_size(),
-            context->get_consistency_level());
+            context->get_consistency_level(),
+            context->get_read_snapshot().get());
     } else if (auto roaring_filter_expr = std::dynamic_pointer_cast<
                    const milvus::expr::RoaringFilterExpr>(expr)) {
         result = std::make_shared<PhyRoaringFilterExpr>(
@@ -596,14 +610,11 @@ CompileExpression(const expr::TypedExprPtr& expr,
             context->get_segment(),
             context->get_active_count(),
             context->query_config()->get_expr_batch_size(),
-            context->get_consistency_level());
+            context->get_consistency_level(),
+            context->get_read_snapshot().get());
     } else {
         ThrowInfo(UnexpectedError, "unsupport expr: {}", expr->ToString());
     }
-    // Bind the request-scoped sealed read snapshot (nullptr for growing /
-    // non-pinned paths) to this expression. Runs for the whole compiled tree
-    // because CompileExpression is recursive over inputs.
-    result->SetSnapshot(context->get_read_snapshot().get());
     result->SetResultCacheAllowed(expr->IsResultCacheAllowed());
     result->SetLogicalExpression(expr);
     if (plan_options.feature_recorder) {
@@ -657,6 +668,7 @@ SplitFuseGISConjunct(std::shared_ptr<milvus::exec::PhyConjunctFilterExpr>& expr,
         return;
     }
     auto* qc = context->get_query_context();
+    const auto snapshot = qc->get_read_snapshot();
     auto* segment = qc->get_segment();
     if (!segment) {
         return;
@@ -725,7 +737,8 @@ SplitFuseGISConjunct(std::shared_ptr<milvus::exec::PhyConjunctFilterExpr>& expr,
                 GISGroupState::Pred p;
                 p.op = le->op_;
                 p.query_wkt = le->geometry_wkt_;
-                p.has_index = segment->HasIndex(FieldId(field));
+                p.has_index = (snapshot ? snapshot->HasIndex(FieldId(field))
+                                        : segment->HasIndex(FieldId(field)));
                 state->preds.push_back(std::move(p));
             }
             auto coarse = std::make_shared<PhyGISCoarseConjunctExpr>(
@@ -735,7 +748,8 @@ SplitFuseGISConjunct(std::shared_ptr<milvus::exec::PhyConjunctFilterExpr>& expr,
                 segment,
                 active,
                 bs,
-                cl);
+                cl,
+                snapshot.get());
             // The coarse pass is where the R-Tree serves the group. The refine
             // pass always re-checks its candidates on raw data by design, so
             // it records nothing.
@@ -752,7 +766,8 @@ SplitFuseGISConjunct(std::shared_ptr<milvus::exec::PhyConjunctFilterExpr>& expr,
                 segment,
                 active,
                 bs,
-                cl));
+                cl,
+                snapshot.get()));
         };
 
     const auto& inputs = expr->GetInputsRef();
@@ -810,7 +825,9 @@ SplitFuseGISConjunct(std::shared_ptr<milvus::exec::PhyConjunctFilterExpr>& expr,
     // leave the original leaf untouched.
     if (kept.empty() && new_nodes.empty() && direct.size() == 1) {
         auto it = direct.begin();
-        if (it->second.size() == 1 && !segment->HasIndex(FieldId(it->first))) {
+        if (it->second.size() == 1 &&
+            !(snapshot ? snapshot->HasIndex(FieldId(it->first))
+                       : segment->HasIndex(FieldId(it->first)))) {
             return;
         }
     }
@@ -837,10 +854,126 @@ SplitFuseGISConjunct(std::shared_ptr<milvus::exec::PhyConjunctFilterExpr>& expr,
     expr->RebuildInputs(std::move(rebuilt));
 }
 
+static bool
+CanPromoteToIndexedExpr(const segcore::SegmentInternalInterface* segment,
+                        const segcore::SegmentReadSnapshot* snapshot,
+                        const std::shared_ptr<Expr>& input) {
+    const auto* seg_expr = dynamic_cast<const SegmentExpr*>(input.get());
+    if (seg_expr == nullptr) {
+        return false;
+    }
+    const auto req = seg_expr->GetIndexRequirement();
+    if (!req.has_value()) {
+        return false;
+    }
+    const auto peeked = snapshot
+                            ? snapshot->PeekIndexCapabilities(req->field_id)
+                            : segment->PeekIndexCapabilities(req->field_id);
+    if (peeked.empty()) {
+        return false;
+    }
+
+    std::vector<segcore::IndexCapabilityEntry> entries;
+    entries.reserve(peeked.size());
+    for (const auto& [reg, cap] : peeked) {
+        if (reg.pk_index_type != segcore::PkIndexType::UNKNOWN) {
+            continue;
+        }
+        if (cap.has_value()) {
+            entries.push_back(segcore::IndexCapabilityEntry{
+                .key = reg.key,
+                .json_path = reg.json_path,
+                .json_cast_type = reg.json_cast_type,
+                .family = cap->family,
+                .value_type = cap->value_type,
+                .caps = cap->caps,
+                .params = reg.params,
+            });
+            continue;
+        }
+        // Unresolved lazy entry without static capability (cold HYBRID, cold
+        // JSON path projection, or cold nested StructArray index): build a
+        // zero-I/O placeholder so first-query reordering matches warm state.
+        if (reg.kind == segcore::IndexKind::Vector) {
+            continue;
+        }
+        if (reg.kind == segcore::IndexKind::Ngram) {
+            entries.push_back(segcore::IndexCapabilityEntry{
+                .key = reg.key,
+                .json_path = reg.json_path,
+                .json_cast_type = reg.json_cast_type,
+                .family = index::families::kNgram,
+                .value_type = DataType::VARCHAR,
+                .caps = {.ngram_candidates = true, .exact = false},
+                .params = reg.params,
+            });
+            continue;
+        }
+        if (reg.kind == segcore::IndexKind::Scalar) {
+            DataType placeholder_type = req->value_type;
+            index::ReaderCaps placeholder_caps{
+                .predicate = true,
+                .pattern_match = IsStringDataType(req->value_type),
+                .nested = req->require_nested,
+                .exact = !req->require_nested,
+            };
+            if (reg.json_cast_type.data_type() !=
+                JsonCastType::DataType::UNKNOWN) {
+                const auto elem = reg.json_cast_type.element_type();
+                placeholder_type = (elem == JsonCastType::DataType::BOOL ||
+                                    elem == JsonCastType::DataType::DOUBLE ||
+                                    elem == JsonCastType::DataType::VARCHAR)
+                                       ? reg.json_cast_type.ToMilvusDataType()
+                                       : DataType::NONE;
+                placeholder_caps.pattern_match =
+                    reg.json_cast_type.data_type() ==
+                    JsonCastType::DataType::VARCHAR;
+                placeholder_caps.nested = false;
+                placeholder_caps.json_paths = true;
+                placeholder_caps.exact = true;
+            }
+            // Cold scalar entry with unknown concrete family (e.g. cold HYBRID):
+            // fall back to kBitmap as the conservative lower bound so pattern
+            // promotion matches warm state.
+            const std::string placeholder_family =
+                (!reg.family.empty() && reg.family != index::families::kHybrid)
+                    ? reg.family
+                    : std::string(index::families::kBitmap);
+            entries.push_back(segcore::IndexCapabilityEntry{
+                .key = reg.key,
+                .json_path = reg.json_path,
+                .json_cast_type = reg.json_cast_type,
+                .family = placeholder_family,
+                .value_type = placeholder_type,
+                .caps = placeholder_caps,
+                .params = reg.params,
+            });
+        }
+    }
+
+    const segcore::FieldIndexCapability capabilities(req->field_id,
+                                                     std::move(entries));
+    const auto decision = exec::DetermineExecPath(*req, capabilities);
+    if (decision.candidates.empty()) {
+        return false;
+    }
+    if (req->reader == RequiredReader::PatternMatch) {
+        if (!req->has_pattern) {
+            return false;
+        }
+        const auto* top = capabilities.Find(decision.candidates.front());
+        return top != nullptr &&
+               index_path_detail::SupportsFastExactPatternLookup(
+                   top->family, top->caps, req->pattern_op);
+    }
+    return true;
+}
+
 void
 ReorderConjunctExpr(std::shared_ptr<milvus::exec::PhyConjunctFilterExpr>& expr,
                     ExecContext* context,
                     bool& has_heavy_operation) {
+    const auto snapshot = context->get_query_context()->get_read_snapshot();
     auto* segment = context->get_query_context()->get_segment();
     if (!segment || !expr) {
         return;
@@ -919,8 +1052,11 @@ ReorderConjunctExpr(std::shared_ptr<milvus::exec::PhyConjunctFilterExpr>& expr,
                 numeric_expr.push_back(i);
                 continue;
             }
-            if (segment->HasIndex(column.field_id_) && !IsLikeExpr(input)) {
+            if (CanPromoteToIndexedExpr(segment, snapshot.get(), input)) {
                 indexed_expr.push_back(i);
+                if (and_conjunction && IsLikeExpr(input)) {
+                    like_indices.push_back(i);
+                }
                 continue;
             }
 
@@ -1074,6 +1210,12 @@ EvalExprSetOverAllBatches(ExprSet& expr_set,
     std::vector<VectorPtr> results;
     TargetBitmap bitset;
     TargetBitmap valid_bitset;
+    // Appending past capacity reallocates to the exact new size and copies
+    // the whole prefix; both bitmaps end at total_rows bits.
+    const auto final_rows =
+        static_cast<size_t>(std::max<int64_t>(total_rows, 0));
+    bitset.reserve(final_rows);
+    valid_bitset.reserve(final_rows);
     while (static_cast<int64_t>(bitset.size()) < total_rows) {
         expr_set.Eval(0, 1, true, eval_ctx, results);
 

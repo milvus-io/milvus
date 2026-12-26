@@ -53,7 +53,7 @@ type IDAllocator func(ctx context.Context, n int64) (begin int64, end int64, err
 // Committer is the manifest manager as the compaction uses it.
 type Committer interface {
 	Current(ctx context.Context, t manifest.Target, observedVersion int64) (*pkindexpb.Manifest, error)
-	CommitCompaction(ctx context.Context, collectionID int64, vchannel string, c manifest.Compaction) (*pkindexpb.Manifest, error)
+	CommitCompaction(ctx context.Context, collectionID, indexID int64, vchannel string, c manifest.Compaction) (*pkindexpb.Manifest, error)
 }
 
 // Task is one compaction in the generic task scheduler. The scheduler calls
@@ -140,7 +140,7 @@ func (t *Task) progress() int64 {
 
 func (t *Task) logFields(fields ...mlog.Field) []mlog.Field {
 	return append([]mlog.Field{
-		mlog.FieldTaskID(t.taskID), mlog.FieldCollectionID(t.target.CollectionID), mlog.FieldVChannel(t.target.VChannel),
+		mlog.FieldTaskID(t.taskID), mlog.FieldCollectionID(t.target.CollectionID), mlog.Int64("indexID", t.target.IndexID), mlog.FieldVChannel(t.target.VChannel),
 		mlog.String("rule", t.rule.String()), mlog.Int("inputs", len(t.inputs)), mlog.Int64("inputBytes", t.inputBytes),
 	}, fields...)
 }
@@ -161,7 +161,7 @@ func (t *Task) CreateTaskOnWorker(nodeID int64, cluster session.Cluster, resourc
 		return
 	}
 	req := &pkindexpb.CompactionRequest{
-		TaskId: t.taskID, CollectionId: t.target.CollectionID, Vchannel: t.target.VChannel, SstBasePath: t.sstBasePath,
+		TaskId: t.taskID, CollectionId: t.target.CollectionID, IndexId: t.target.IndexID, Vchannel: t.target.VChannel, SstBasePath: t.sstBasePath,
 		Inputs: t.inputs, SortedRunId: t.sortedRunID, OutputIdBegin: begin, OutputIdEnd: end,
 		TargetFileSize: t.cfg.TargetFileSize, DropTombstones: t.dropTombstones,
 		StorageConfig: compaction.CreateStorageConfig(),
@@ -280,7 +280,7 @@ func (t *Task) commit(cluster session.Cluster, outputs []*pkindexpb.SSTRef) {
 	}
 	ctx, cancel := context.WithTimeout(t.ctx, commitTimeout)
 	defer cancel()
-	_, err := t.committer.CommitCompaction(ctx, t.target.CollectionID, t.target.VChannel, manifest.Compaction{Inputs: inputs, Outputs: outputs})
+	_, err := t.committer.CommitCompaction(ctx, t.target.CollectionID, t.target.IndexID, t.target.VChannel, manifest.Compaction{Inputs: inputs, Outputs: outputs})
 	switch {
 	case err == nil:
 		// With empty outputs the manager cannot distinguish our applied retry

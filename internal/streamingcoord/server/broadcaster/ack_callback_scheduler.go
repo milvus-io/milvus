@@ -2,7 +2,6 @@ package broadcaster
 
 import (
 	"context"
-	"fmt"
 	"sort"
 	"sync"
 	"time"
@@ -14,6 +13,7 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/registry"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/syncutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
@@ -25,6 +25,7 @@ func newAckCallbackScheduler(logger *mlog.Logger) *ackCallbackScheduler {
 		notifier:           syncutil.NewAsyncTaskNotifier[struct{}](),
 		pending:            typeutil.NewMultipartQueue[*broadcastTask](),
 		triggerChan:        make(chan struct{}, 1),
+		keysReleased:       make(chan struct{}, 1),
 		rkLockerMu:         sync.Mutex{},
 		rkLocker:           newResourceKeyLocker(),
 		tombstoneScheduler: newTombstoneScheduler(logger),
@@ -38,18 +39,17 @@ type ackCallbackScheduler struct {
 
 	notifier           *syncutil.AsyncTaskNotifier[struct{}]
 	triggerChan        chan struct{}
+	keysReleased       chan struct{} // Separate from triggerChan so promotion cannot consume scheduler wakeups.
+	callbacks          sync.WaitGroup
 	tombstoneScheduler *tombstoneScheduler
 	// Only enqueue and queue exchange hold pendingMu; task inspection and
 	// resource-key scheduling run after releasing it.
 	pendingMu         sync.Mutex
 	pending           *typeutil.MultipartQueue[*broadcastTask]
-	pendingAckedTasks []*broadcastTask // should already sorted by the broadcastID
-	// For the task that hold the conflicted resource-key (which is protected by the resource-key lock),
-	// broadcastID is always increasing,
-	// the task which broadcastID is smaller happens before the task which broadcastID is larger.
-	// Meanwhile the timetick order of any vchannel of those two tasks are same with the order of broadcastID,
-	// so the smaller broadcastID task is always acked before the larger broadcastID task.
-	// so we can exeucte the tasks by the order of the broadcastID to promise the ack order is same with wal order.
+	pendingAckedTasks []*broadcastTask // Ordered by the control-channel ACK.
+	// Callbacks acquire their keys in control-channel order before waiting for
+	// business-channel ACKs. Conflicting tasks can span different business
+	// channels, so all-key dependencies must also be retained while pending.
 	rkLockerMu sync.Mutex // because batch lock operation will be executed on rkLocker,
 	// so we may encounter following cases:
 	// 1. task A, B, C are competing with rkLocker, and we want the operation is executed in order of A -> B -> C.
@@ -109,6 +109,7 @@ func (s *ackCallbackScheduler) notify() {
 func (s *ackCallbackScheduler) Close() {
 	s.notifier.Cancel()
 	s.notifier.BlockUntilFinish()
+	s.callbacks.Wait()
 
 	// close the tombstone scheduler after the ack scheduler is closed.
 	s.tombstoneScheduler.Close()
@@ -160,23 +161,42 @@ func (s *ackCallbackScheduler) triggerAckCallback() {
 	defer s.rkLockerMu.Unlock()
 
 	pendingTasks := make([]*broadcastTask, 0, len(s.pendingAckedTasks))
+	// An earlier task may be blocked on just one of its keys. Reserve its
+	// other conflicting keys for this pass too, or a later callback can
+	// overtake it.
+	blockedKeys := make(map[resourceLockKey]bool) // whether a pending writer needs the key
 	for _, task := range s.pendingAckedTasks {
 		if task.IsForcePromoteMessage() {
 			// Force promote: handle fix + ack callback entirely in background goroutine.
 			// No FastLock needed upfront — fix doesn't require resource key lock,
 			// and the goroutine acquires the lock itself before running ack callback.
-			go s.doForcePromoteFixIncompleteBroadcasts(task)
+			s.callbacks.Go(func() { s.doForcePromoteFixIncompleteBroadcasts(task) })
 			continue
 		}
 
-		g, err := s.rkLocker.FastLock(task.Header().ResourceKeys.Collect()...)
+		keys := task.Header().ResourceKeys.Collect()
+		var g *lockGuards
+		var err error
+		for _, key := range keys {
+			if exclusive, pending := blockedKeys[newResourceLockKey(key)]; pending && (exclusive || !key.Shared) {
+				err = errFastLockFailed
+				break
+			}
+		}
+		if err == nil {
+			g, err = s.rkLocker.FastLock(keys...)
+		}
 		if err != nil {
 			pendingTasks = append(pendingTasks, task)
+			for _, key := range keys {
+				k := newResourceLockKey(key)
+				blockedKeys[k] = blockedKeys[k] || !key.Shared
+			}
 			continue
 		}
 
 		// Execute the ack callback in background.
-		go s.doAckCallback(task, g)
+		s.callbacks.Go(func() { s.doAckCallback(task, g) })
 	}
 	s.pendingAckedTasks = pendingTasks
 	if len(pendingTasks) > 0 {
@@ -197,74 +217,93 @@ func (s *ackCallbackScheduler) doForcePromoteFixIncompleteBroadcasts(bt *broadca
 	ctx := s.notifier.Context()
 
 	if err := bt.BlockUntilAllAck(ctx); err != nil {
-		logger.Warn(context.TODO(), "force promote BlockUntilAllAck failed", mlog.Err(err))
+		logger.Warn(ctx, "force promote BlockUntilAllAck failed", mlog.Err(err))
 		return
 	}
 
 	if err := s.fixIncompleteBroadcastsForForcePromote(ctx); err != nil {
-		logger.Warn(context.TODO(), "force promote fix incomplete broadcasts aborted", mlog.Err(err))
+		logger.Warn(ctx, "force promote fix incomplete broadcasts aborted", mlog.Err(err))
 		return
 	}
-	logger.Info(context.TODO(), "completed fixing incomplete broadcasts for force promote")
+	logger.Info(ctx, "completed fixing incomplete broadcasts for force promote")
 
-	// Acquire resource key lock before executing ack callback.
-	g := s.rkLocker.Lock(bt.Header().ResourceKeys.Collect()...)
-	s.doAckCallback(bt, g)
+	// A waiting RWMutex writer would block new SharedCluster readers, including
+	// callbacks needed by the current readers. Retry without parking a writer.
+	keys := bt.Header().ResourceKeys.Collect()
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		s.rkLockerMu.Lock()
+		g, err := s.rkLocker.FastLock(keys...)
+		s.rkLockerMu.Unlock()
+		if err == nil {
+			if ctx.Err() != nil {
+				s.releaseCallbackKeys(g)
+				return
+			}
+			s.doAckCallback(bt, g)
+			return
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-s.keysReleased:
+		case <-ticker.C:
+		}
+	}
 }
 
-// fixIncompleteBroadcastsForForcePromote fixes incomplete broadcasts for force promote.
-// It marks incomplete AlterReplicateConfig messages with ignore=true, then delegates
-// all incomplete tasks to broadcastScheduler for WAL append, ack, callback, and tombstone.
+// fixIncompleteBroadcastsForForcePromote fences superseded configurations,
+// supplements missing copies in ascending BroadcastID order, and waits for
+// every pre-promotion incomplete task to reach durable TOMBSTONE.
 func (s *ackCallbackScheduler) fixIncompleteBroadcastsForForcePromote(ctx context.Context) error {
 	incompleteTasks := s.bm.getIncompleteBroadcastTasks()
-
-	// Sort by broadcastID to preserve the original order of DDL messages.
+	if len(incompleteTasks) == 0 {
+		s.Logger().Info(ctx, "no incomplete broadcasts to fix for force promote")
+		return nil
+	}
 	sort.Slice(incompleteTasks, func(i, j int) bool {
 		return incompleteTasks[i].Header().BroadcastID < incompleteTasks[j].Header().BroadcastID
 	})
 
-	if len(incompleteTasks) == 0 {
-		s.Logger().Info(ctx, "No incomplete broadcasts to fix for force promote")
-		return nil
-	}
+	s.Logger().Info(ctx, "fixing incomplete broadcasts for force promote", mlog.Int("incompleteTasks", len(incompleteTasks)))
 
-	s.Logger().Info(ctx, "Fixing incomplete broadcasts for force promote", mlog.Int("incompleteTasks", len(incompleteTasks)))
-
-	// Mark AlterReplicateConfig tasks with ignore=true (to prevent old config overwriting force promote config)
-	// MarkIgnore is a memory-only operation. It only runs on tasks where IsAlterReplicateConfigMessage() == true,
-	// so the parse inside MarkIgnore cannot fail — panic if it does.
+	// Persist Ignore before any supplement can unblock an older config.
 	for _, task := range incompleteTasks {
 		if !task.IsAlterReplicateConfigMessage() {
 			continue
 		}
-		s.Logger().Info(ctx, "Marking AlterReplicateConfig task with ignore=true", mlog.FieldBroadcastID(task.Header().BroadcastID))
-
-		if err := task.MarkIgnore(); err != nil {
-			panic(fmt.Sprintf("unreachable: MarkIgnore failed on AlterReplicateConfig task %d: %v", task.Header().BroadcastID, err))
+		policy := backoff.NewExponentialBackOff()
+		policy.MaxElapsedTime = 0
+		if err := backoff.RetryNotify(func() error { return task.MarkIgnore(ctx) }, backoff.WithContext(policy, ctx), func(err error, delay time.Duration) {
+			s.Logger().Warn(ctx, "retrying persistence of superseded replication config",
+				mlog.FieldBroadcastID(task.Header().BroadcastID), mlog.Duration("nextInterval", delay), mlog.Err(err))
+		}); err != nil {
+			return err
 		}
 	}
 
-	// Delegate all incomplete tasks to broadcastScheduler for supplement.
-	// broadcastScheduler handles WAL append with retry; AddTask blocks until the task
-	// reaches tombstone (broadcast → ack → callback → tombstone).
 	for _, task := range incompleteTasks {
 		pending := newPendingBroadcastTask(task)
 		if pending == nil {
-			continue // no pending messages for this task
+			// WAL presence alone doesn't imply consuming ACK or durable TOMBSTONE.
+			if _, err := task.BlockUntilDone(ctx, nil); err != nil {
+				return err
+			}
+			continue
 		}
 		for i, msg := range pending.pendingMessages {
 			pending.pendingMessages[i] = message.ClearReplicateHeader(msg)
 		}
-		s.Logger().Info(ctx,
-			"Delegating incomplete task to broadcastScheduler",
+		s.Logger().Info(ctx, "supplementing incomplete broadcast",
 			mlog.FieldBroadcastID(task.Header().BroadcastID),
-			mlog.String("messageType", task.msg.MessageType().String()),
+			mlog.String("messageType", task.BroadcastMessage().MessageType().String()),
 			mlog.Int("pendingVChannels", len(pending.pendingMessages)))
 		if _, err := s.bm.broadcastScheduler.AddTask(ctx, pending); err != nil {
 			return merr.Wrapf(err, "failed to supplement task %d via broadcastScheduler", task.Header().BroadcastID)
 		}
 	}
-	s.Logger().Info(ctx, "All incomplete broadcasts fixed and tombstoned")
+	s.Logger().Info(ctx, "force promote incomplete broadcasts completed")
 	return nil
 }
 
@@ -278,16 +317,23 @@ func (s *ackCallbackScheduler) doAckCallback(bt *broadcastTask, g *lockGuards) e
 	return nil
 }
 
+func (s *ackCallbackScheduler) releaseCallbackKeys(g *lockGuards) {
+	s.rkLockerMu.Lock()
+	g.Unlock()
+	s.rkLockerMu.Unlock()
+	s.notify()
+	select {
+	case s.keysReleased <- struct{}{}:
+	default:
+	}
+}
+
 // executeAckCallback holds resource keys through callback completion and durable tombstoning.
 func (s *ackCallbackScheduler) executeAckCallback(bt *broadcastTask, g *lockGuards) (err error) {
 	ctx := s.notifier.Context()
 	logger := s.Logger().With(mlog.FieldBroadcastID(bt.Header().BroadcastID))
 	defer func() {
-		s.rkLockerMu.Lock()
-		g.Unlock()
-		s.rkLockerMu.Unlock()
-
-		s.notify()
+		s.releaseCallbackKeys(g)
 		if err == nil {
 			logger.Info(ctx, "execute ack callback done")
 		} else {
@@ -301,33 +347,32 @@ func (s *ackCallbackScheduler) executeAckCallback(bt *broadcastTask, g *lockGuar
 	logger.Debug(ctx, "all vchannels are acked")
 
 	msg, result := bt.BroadcastResult()
-	makeMap := make(map[string]*message.AppendResult, len(result))
-	for vchannel, result := range result {
-		makeMap[vchannel] = &message.AppendResult{
-			MessageID:              result.MessageID,
-			LastConfirmedMessageID: result.LastConfirmedMessageID,
-			TimeTick:               result.TimeTick,
-		}
+	makeMap := messageAppendResults(result)
+	// Lend only the reader to AckAll. DataView clones outside the task lock,
+	// and the RPC result never holds a reference to the view.
+	bt.mu.Lock()
+	for channel, ref := range bt.dataViewRefs {
+		makeMap[channel].DataView = ref.DataView
 	}
+	bt.mu.Unlock()
 	// call the ack callback until done, under the persisted trace context.
 	bt.ObserveAckCallbackBegin()
 	if err := runAckCallbackWithTrace(ctx, msg, func(spanCtx context.Context) error {
-		return s.callMessageAckCallbackUntilDone(spanCtx, msg, makeMap)
+		return s.callMessageAckCallbackUntilDone(spanCtx, bt, makeMap)
 	}); err != nil {
 		return err
 	}
 	bt.ObserveAckCallbackDone()
 
 	logger.Debug(ctx, "ack callback done")
-	if err := bt.MarkAckCallbackDone(ctx); err != nil {
-		// The catalog is reliable to write, so we can mark the ack callback done without retrying.
-		return err
-	}
-	return nil
+	// A lost catalog response must retry the tombstone without repeating AckAll.
+	policy := backoff.NewExponentialBackOff()
+	policy.MaxElapsedTime = 0
+	return backoff.Retry(func() error { return bt.MarkAckCallbackDone(ctx) }, backoff.WithContext(policy, ctx))
 }
 
 // callMessageAckCallbackUntilDone calls the message ack callback until done.
-func (s *ackCallbackScheduler) callMessageAckCallbackUntilDone(ctx context.Context, msg message.BroadcastMutableMessage, result map[string]*message.AppendResult) error {
+func (s *ackCallbackScheduler) callMessageAckCallbackUntilDone(ctx context.Context, bt *broadcastTask, result map[string]*message.AppendResult) error {
 	backoff := backoff.NewExponentialBackOff()
 	backoff.InitialInterval = 10 * time.Millisecond
 	backoff.MaxInterval = 10 * time.Second
@@ -335,6 +380,11 @@ func (s *ackCallbackScheduler) callMessageAckCallbackUntilDone(ctx context.Conte
 	backoff.Reset()
 
 	for {
+		// MarkIgnore may have replaced the configuration during the backoff.
+		msg := bt.BroadcastMessage()
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		err := registry.CallMessageAckCallback(ctx, msg, result)
 		if err == nil {
 			return nil
@@ -388,4 +438,20 @@ func sortByControlChannelTimeTick(tasks []*broadcastTask) {
 		}
 		return tasks[i].Header().BroadcastID < tasks[j].Header().BroadcastID
 	})
+}
+
+// messageAppendResults converts the acked results of a broadcast task into
+// the results that the ack callback receives.
+func messageAppendResults(results map[string]*types.AppendResult) map[string]*message.AppendResult {
+	out := make(map[string]*message.AppendResult, len(results))
+	for vchannel, result := range results {
+		out[vchannel] = &message.AppendResult{
+			AckDataVersion:         result.AckDataVersion,
+			MessageID:              result.MessageID,
+			LastConfirmedMessageID: result.LastConfirmedMessageID,
+			TimeTick:               result.TimeTick,
+			Extra:                  result.Extra,
+		}
+	}
+	return out
 }

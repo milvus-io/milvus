@@ -5,15 +5,17 @@ import (
 	"sync"
 
 	balancercache "github.com/milvus-io/milvus/internal/views/coord/balancer/cache"
+	"github.com/milvus-io/milvus/internal/views/coord/resourcewatermark"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 )
 
 // DefaultBalancePolicy computes placements against the cache and its pinned planning state.
 type DefaultBalancePolicy struct {
-	slow     slowStart
-	feedback ViewFeedbackReader
-	mu       sync.Mutex
+	slow               slowStart
+	feedback           ViewFeedbackReader
+	mu                 sync.Mutex
+	resourceWatermarks resourcewatermark.Reader
 }
 
 // NewDefaultBalancePolicy creates the standard balance policy.
@@ -46,6 +48,7 @@ func (p *DefaultBalancePolicy) Plan(reader balancercache.Reader, dirty []qviews.
 	snap.feedback = p.feedback
 	dirty = prepareLayouts(snap, dirty)
 	plan.RescanCollections = snap.changedLayouts
+	snap.resourceWatermarks = p.resourceWatermarks
 
 	var candidates []balanceCandidate
 	seen := make(map[qviews.ShardID]struct{}, len(dirty))
@@ -57,7 +60,8 @@ func (p *DefaultBalancePolicy) Plan(reader balancercache.Reader, dirty []qviews.
 
 		// Layout publication can refresh cached inputs. A concurrently loaded
 		// collection may not have been included in this pass's metadata read.
-		if cfg := snap.ConfigForShard(shardID); cfg != nil && snap.schemaVersions != nil {
+		cfg := snap.ConfigForShard(shardID)
+		if cfg != nil && snap.schemaVersions != nil {
 			if _, ok := snap.schemaVersions[cfg.CollectionID]; !ok {
 				plan.Retries = append(plan.Retries, shardID)
 				continue
@@ -72,7 +76,8 @@ func (p *DefaultBalancePolicy) Plan(reader balancercache.Reader, dirty []qviews.
 			plan.Releases = append(plan.Releases, shardID)
 		case actionMust, actionMayOptimize:
 			optional := action == actionMayOptimize
-			if optional && (snap.deferOptimization || !snap.GetBalanceConfig().OptimizationEnabled) {
+			if optional && (snap.deferOptimization || !snap.GetBalanceConfig().OptimizationEnabled) &&
+				!snap.GetCollection(cfg.CollectionID).GetShard(shardID).Stats().HasUnrecoverable {
 				continue
 			}
 			candidate := balanceCandidate{shardID: shardID, optional: optional}
@@ -108,7 +113,10 @@ func (p *DefaultBalancePolicy) Plan(reader balancercache.Reader, dirty []qviews.
 			plan.Retries = append(plan.Retries, candidate.shardID)
 			continue
 		}
-		if candidate.optional && assignmentsEqual(currentSegmentNodes(snap, candidate.shardID), result.assignments) {
+		// An unchanged successor retires an abandoned failed migration while
+		// preserving the latest QueryVersion fence and the serving layout.
+		if candidate.optional && assignmentsEqual(currentSegmentNodes(snap, candidate.shardID), result.assignments) &&
+			!snap.GetCollection(result.collectionID).GetShard(candidate.shardID).Stats().HasUnrecoverable {
 			addRows(projectedRows, oldRows)
 			continue
 		}

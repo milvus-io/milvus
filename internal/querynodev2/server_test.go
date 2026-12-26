@@ -19,6 +19,8 @@ package querynodev2
 import (
 	"context"
 	"fmt"
+	"path/filepath"
+	"strconv"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -49,6 +51,23 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
+
+func TestRepositoryTestConfigVectorIndexVersion(t *testing.T) {
+	t.Setenv("MILVUSCONF", filepath.Join("..", "..", "configs"))
+	overlay, err := paramtable.LoadRequiredYAML(paramtable.TestConfigFile)
+	require.NoError(t, err)
+	t.Cleanup(overlay.Manager().Close)
+
+	const key = "dataCoord.targetVecIndexVersion"
+	target, err := strconv.ParseInt(overlay.GetWithDefault(key, "-1"), 10, 32)
+	require.NoError(t, err, key)
+	// QueryNode advertises this linked engine's range to DataCoord at startup.
+	minimum, _, maximum := getIndexEngineVersion()
+	if target != -1 {
+		require.GreaterOrEqual(t, target, int64(minimum), key)
+		require.LessOrEqual(t, target, int64(maximum), key)
+	}
+}
 
 type QueryNodeSuite struct {
 	suite.Suite
@@ -431,7 +450,20 @@ func TestRegisterSegcoreConfigWatcher(t *testing.T) {
 	pt := paramtable.Get()
 	node := &QueryNode{ctx: t.Context()}
 
+	var workers, bufferSize int
+	updateDiskWriter := mockey.Mock(initcore.InitDiskFileWriterConfig).To(func(_ context.Context, params *paramtable.ComponentParam) error {
+		workers = params.QueryNodeCfg.LocalFileIOWorkers()
+		bufferSize = params.QueryNodeCfg.DiskWriteBufferSizeKb.GetAsInt()
+		return nil
+	}).Build()
+	defer updateDiskWriter.UnPatch()
+	const legacyKey = "common.diskWriteBufferSizeKb"
+	key := pt.QueryNodeCfg.LocalFileIOThreadPoolSizeFactor.Key
+	defer pt.Reset(legacyKey)
+	defer pt.Reset(key)
+	assert.NoError(t, pt.Save(key, "0.5"))
 	assert.NotPanics(t, func() { node.RegisterSegcoreConfigWatcher() })
+	assert.Equal(t, pt.QueryNodeCfg.LocalFileIOWorkers(), workers)
 
 	// verify watchers are triggered by saving config values
 	assert.NotPanics(t, func() {
@@ -456,6 +488,15 @@ func TestRegisterSegcoreConfigWatcher(t *testing.T) {
 		pt.Save(pt.QueryNodeCfg.LoadTransientBudgetBytes.Key, "67108864")
 	})
 	pt.Reset(pt.QueryNodeCfg.LoadTransientBudgetBytes.Key)
+
+	assert.NoError(t, pt.Save(legacyKey, "128"))
+	assert.Equal(t, 128, bufferSize)
+	assert.Positive(t, workers)
+	assert.NoError(t, pt.Save(key, "0"))
+	assert.Zero(t, workers)
+	assert.NoError(t, pt.Save(key, "0.5"))
+	assert.Equal(t, pt.QueryNodeCfg.LocalFileIOWorkers(), workers)
+	assert.Positive(t, workers)
 
 	var cellTarget int64
 	updateCellTarget := mockey.Mock(initcore.UpdateLoadFieldDataCellTargetSizeBytes).To(func(bytes int64) {

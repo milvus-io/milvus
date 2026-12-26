@@ -15,9 +15,12 @@
 
 #include "common/LoadInfo.h"
 #include "common/Types.h"
-#include "pb/segcore.pb.h"
 #include "segcore/SegmentInterface.h"
 #include "segcore/Types.h"
+
+namespace milvus::proto::segcore {
+class LoadSegmentMeta;
+}
 
 namespace milvus::segcore {
 

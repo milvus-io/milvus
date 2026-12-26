@@ -41,6 +41,7 @@
 #include "segcore/SegmentGrowingImpl.h"
 #include "segcore/Utils.h"
 #include "segcore/ChunkedSegmentSealedImpl.h"
+#include "mmap/ColumnGetter.h"
 #include "mmap/ChunkedColumn.h"
 #include "test_utils/cachinglayer_test_utils.h"
 #include "test_utils/DataGen.h"
@@ -374,8 +375,56 @@ class ReaderSegment : public ChunkedSegmentSealedImpl {
 
 class ReaderSnapshot : public SegmentReadSnapshot {
  public:
-    explicit ReaderSnapshot(std::shared_ptr<ChunkStorage> column)
-        : column_(std::move(column)) {
+    ReaderSnapshot(SchemaPtr schema, std::shared_ptr<ChunkStorage> column)
+        : schema_(std::move(schema)), column_(std::move(column)) {
+    }
+    bool
+    HasPkIndex() const override {
+        return false;
+    }
+
+    bool
+    IsPrimaryField(FieldId field_id) const override {
+        return schema_->get_primary_field_id() == field_id;
+    }
+
+    bool
+    HasIndex(FieldId field_id) const override {
+        return {};
+    }
+
+    std::vector<segcore::IndexRegistration>
+    IndexRegistrations(FieldId field_id) const override {
+        return {};
+    }
+
+    std::vector<std::pair<segcore::IndexRegistration,
+                          std::optional<segcore::StaticIndexCapability>>>
+    PeekIndexCapabilities(FieldId field_id) const override {
+        return {};
+    }
+
+    const FieldMeta&
+    GetFieldMeta(FieldId field_id) const override {
+        return (*schema_)[field_id];
+    }
+
+    bool
+    HasFieldData(FieldId) const override {
+        return true;
+    }
+
+    segcore::FieldIndexCapability
+    ResolveIndexCapability(
+        OpContext*,
+        FieldId field_id,
+        segcore::CapabilityResolveOption = {}) const override {
+        return segcore::FieldIndexCapability(field_id);
+    }
+
+    index::IIndexReaderBasePtr
+    CreateIndexReader(OpContext*, const segcore::IndexKey&) const override {
+        return {};
     }
     int64_t
     get_row_count() const override {
@@ -394,6 +443,7 @@ class ReaderSnapshot : public SegmentReadSnapshot {
     mutable int64_t column_reads = 0;
 
  private:
+    SchemaPtr schema_;
     std::shared_ptr<ChunkStorage> column_;
 };
 
@@ -618,7 +668,7 @@ TYPED_TEST(SegmentChunkReaderScalarTest,
         auto column = this->MakeColumn((*schema)[field], {5, 0, 3, 9}, stats);
         ASSERT_NE(column, nullptr);
         ReaderSegment segment(schema, column);
-        ReaderSnapshot snapshot(column);
+        ReaderSnapshot snapshot(schema, column);
         segment.forbid_live_column_read = true;
         auto logical = std::make_shared<expr::ColumnExpr>(
             expr::ColumnInfo(field, TypeParam::TypeKind));
@@ -665,6 +715,47 @@ TYPED_TEST(SegmentChunkReaderScalarTest,
         EXPECT_EQ(stats->legacy_spans, 0);
         EXPECT_EQ(stats->pins, 10);
         EXPECT_EQ(snapshot.column_reads, 1);
+    }
+}
+
+TYPED_TEST(SegmentChunkReaderScalarTest,
+           ScalarGetterReusesTakeWithoutHoldingPins) {
+    using T = typename TestFixture::T;
+    for (const auto policy :
+         {GetterPinPolicy::Auto, GetterPinPolicy::Transient}) {
+        for (const bool nullable : {false, true}) {
+            auto schema = std::make_shared<Schema>();
+            auto field =
+                schema->AddDebugField("value", TypeParam::TypeKind, nullable);
+            auto stats = std::make_shared<ReaderStats>();
+            auto column =
+                this->MakeColumn((*schema)[field], {5, 0, 3, 9}, stats);
+            ASSERT_NE(column, nullptr);
+            ColumnGetter<T> getter(nullptr, *column, policy);
+            EXPECT_EQ(stats->takes, 0);
+            EXPECT_EQ(getter.GetOwn(3), TestFixture::Value(3));
+            // The next lookup in the same Cell must pin again. A failed pin
+            // must not invalidate the reusable result or hide the failure.
+            stats->fail_pin = true;
+            EXPECT_THROW(getter.GetOwn(4), SegcoreError);
+            stats->fail_pin = false;
+            for (const auto row : {4, 8, 3, 6, 14, 6}) {
+                const auto value = policy == GetterPinPolicy::Auto
+                                       ? getter.Get(row)
+                                       : getter.GetOwn(row);
+                if (nullable && (row == 6 || row == 14)) {
+                    EXPECT_FALSE(value.has_value());
+                } else {
+                    EXPECT_EQ(value, TestFixture::Value(row));
+                }
+            }
+            EXPECT_EQ(stats->takes, 1);
+            EXPECT_EQ(stats->pins, 7);
+            column->ManualEvictCache();
+            EXPECT_TRUE(this->lifetimes_[0].expired());
+            EXPECT_TRUE(this->lifetimes_[2].expired());
+            EXPECT_TRUE(this->lifetimes_[3].expired());
+        }
     }
 }
 
@@ -727,7 +818,7 @@ TEST_P(SegmentChunkReaderStringTest, SmallWindowsDoNotRebuildWholeChunkViews) {
 }
 
 TEST_P(SegmentChunkReaderStringTest, StringAccessorsUseBoundSnapshot) {
-    ReaderSnapshot snapshot(column_);
+    ReaderSnapshot snapshot(schema_, column_);
     auto expression = MakeExpression(2);
     expression->SetSnapshot(&snapshot);
     segment_->forbid_live_column_read = true;
@@ -736,8 +827,7 @@ TEST_P(SegmentChunkReaderStringTest, StringAccessorsUseBoundSnapshot) {
     }
     Evaluate(*expression, 8192);
     Evaluate(*expression, 8194);
-    auto getter =
-        snapshot.GetColumn(field_)->OpenGetter<std::string_view>(nullptr);
+    ColumnGetter<std::string_view> getter(nullptr, *snapshot.GetColumn(field_));
     Check(getter.Get(8192), 8192);
     exec::OffsetVector offsets{8198, 0, 8198};
     Evaluate(*expression, 0, &offsets);
@@ -748,7 +838,7 @@ TEST_P(SegmentChunkReaderStringTest, StringAccessorsUseBoundSnapshot) {
 TEST_P(SegmentChunkReaderStringTest, IsNullUsesBoundSnapshot) {
     constexpr int64_t size = 18;
     const bool nullable = GetParam();
-    ReaderSnapshot snapshot(column_);
+    ReaderSnapshot snapshot(schema_, column_);
     auto logical = std::make_shared<expr::NullExpr>(
         expr::ColumnInfo(field_, DataType::VARCHAR, {}, nullable),
         proto::plan::NullExpr_NullOp_IsNull);
@@ -883,7 +973,7 @@ TEST_P(SegmentChunkReaderStringTest,
 
 TEST_P(SegmentChunkReaderStringTest, RandomGetterKeepsBorrowedDataPinned) {
     {
-        auto getter = column_->OpenGetter<std::string_view>(nullptr);
+        ColumnGetter<std::string_view> getter(nullptr, *column_);
         auto value = getter.Get(8192);
         column_->ManualEvictCache();
         EXPECT_FALSE(lifetimes_[1].expired());

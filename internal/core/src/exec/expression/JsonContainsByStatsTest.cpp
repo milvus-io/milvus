@@ -858,13 +858,13 @@ class GatedPrefetchColumn : public TestMetricsColumn {
           release_(std::move(release)) {
     }
 
-    void
-    PrefetchFrom(OpContext* ctx,
-                 int64_t start,
-                 const milvus::detail::ColumnFilterPtr& filter) const override {
-        started.set_value();
-        release_.wait();
-        TestMetricsColumn::PrefetchFrom(ctx, start, filter);
+    ScanResult
+    Scan(OpContext* ctx, const ScanOptions& options) const override {
+        if (options.prefetch) {
+            started.set_value();
+            release_.wait();
+        }
+        return TestMetricsColumn::Scan(ctx, options);
     }
 
     mutable std::promise<void> started;
@@ -3181,6 +3181,55 @@ class JsonStatsReadSnapshot : public segcore::SegmentReadSnapshot {
           field_(field),
           column_(std::move(column)) {
     }
+    bool
+    HasPkIndex() const override {
+        return source_->HasPkIndex();
+    }
+
+    bool
+    IsPrimaryField(FieldId field_id) const override {
+        return source_->IsPrimaryField(field_id);
+    }
+
+    bool
+    HasIndex(FieldId field_id) const override {
+        return source_->HasIndex(field_id);
+    }
+
+    std::vector<segcore::IndexRegistration>
+    IndexRegistrations(FieldId field_id) const override {
+        return source_->IndexRegistrations(field_id);
+    }
+
+    std::vector<std::pair<segcore::IndexRegistration,
+                          std::optional<segcore::StaticIndexCapability>>>
+    PeekIndexCapabilities(FieldId field_id) const override {
+        return source_->PeekIndexCapabilities(field_id);
+    }
+
+    const FieldMeta&
+    GetFieldMeta(FieldId field_id) const override {
+        return source_->GetFieldMeta(field_id);
+    }
+
+    bool
+    HasFieldData(FieldId field_id) const override {
+        return source_->HasFieldData(field_id);
+    }
+
+    segcore::FieldIndexCapability
+    ResolveIndexCapability(
+        OpContext* op_ctx,
+        FieldId field_id,
+        segcore::CapabilityResolveOption option = {}) const override {
+        return source_->ResolveIndexCapability(op_ctx, field_id, option);
+    }
+
+    index::IIndexReaderBasePtr
+    CreateIndexReader(OpContext* op_ctx,
+                      const segcore::IndexKey& key) const override {
+        return source_->CreateIndexReader(op_ctx, key);
+    }
     exec::ExprCacheGenerationPtr
     GetExprCacheGeneration() const override {
         return source_->GetExprCacheGeneration();
@@ -3868,5 +3917,172 @@ TEST(JsonStatsBuildBatchBytesTest, ByteLimitedBuildKeepsRowOrder) {
             EXPECT_EQ(result.count(), 1);
             EXPECT_TRUE(result[expected]);
         }
+    }
+}
+
+TEST(JsonStatsNumericPrecisionTest, SealedJsonStatsPreciseNumericUnaryAndTerm) {
+    DisableExprCache disable_cache;
+    auto schema = std::make_shared<Schema>();
+    auto json_fid = schema->AddDebugField("json", DataType::JSON);
+
+    // /n is shredded across INT64/DOUBLE columns; /mixed mixes numeric and
+    // non-numeric values so shared BSON evaluation is also exercised.
+    const std::vector<std::string> documents = {
+        R"({"n": 9007199254740991, "mixed": 9007199254740991})",  // 0: 2^53 - 1
+        R"({"n": 9007199254740992, "mixed": 9007199254740992})",  // 1: 2^53
+        R"({"n": 9007199254740993, "mixed": 9007199254740993})",  // 2: 2^53 + 1
+        R"({"n": 1, "mixed": 1})",                                // 3: int64 1
+        R"({"n": 1.5, "mixed": 1.5})",      // 4: double 1.5
+        R"({"n": 1e300, "mixed": "str"})",  // 5: 1e300 / string
+        R"({"n": -1e300, "mixed": null})",  // 6: -1e300 / null
+        R"({})",                            // 7: missing
+    };
+    const int64_t N = static_cast<int64_t>(documents.size());
+
+    auto stats = BuildAndLoadJsonKeyStats(documents,
+                                          json_fid,
+                                          TestLocalPath,
+                                          /*collection_id=*/1951,
+                                          /*partition_id=*/2951,
+                                          /*segment_id=*/3951,
+                                          json_fid.get(),
+                                          /*build_id=*/5951,
+                                          /*version_id=*/1);
+    EXPECT_FALSE(
+        stats->GetShreddingField(index::JsonPointer({"n"}), JSONType::INT64)
+            .empty());
+
+    auto segment = segcore::CreateSealedSegment(schema);
+    auto* sealed =
+        dynamic_cast<segcore::ChunkedSegmentSealedImpl*>(segment.get());
+    ASSERT_NE(sealed, nullptr);
+    sealed->SetJsonStatsForTesting(json_fid,
+                                   MakeTestJsonStatsSlot(std::move(stats)));
+
+    auto json_field = milvus::test::expr_index::JsonField(documents);
+    milvus::test::expr_index::RawFieldFiles files;
+    auto load_info = files.Prepare(json_fid, {json_field});
+    segment->LoadFieldData(load_info);
+    // Drop raw JSON data so every query below MUST execute through JsonStats.
+    segment->DropFieldData(json_fid);
+    ASSERT_FALSE(segment->HasFieldData(json_fid));
+
+    auto make_double = [](double v) {
+        proto::plan::GenericValue val;
+        val.set_float_val(v);
+        return val;
+    };
+    auto make_int64 = [](int64_t v) {
+        proto::plan::GenericValue val;
+        val.set_int64_val(v);
+        return val;
+    };
+    auto eval_expr = [&](const expr::TypedExprPtr& expr) {
+        auto plan =
+            std::make_shared<plan::FilterBitsNode>(DEFAULT_PLANNODE_ID, expr);
+        return query::ExecuteQueryExpr(plan, segment.get(), N, MAX_TIMESTAMP);
+    };
+
+    constexpr double kTwoPow53 = 9007199254740992.0;
+
+    for (const std::string& path : {"n", "mixed"}) {
+        SCOPED_TRACE(path);
+        const bool is_mixed = (path == "mixed");
+        auto col = expr::ColumnInfo(json_fid, DataType::JSON, {path});
+
+        auto unary_eq = std::make_shared<expr::UnaryRangeFilterExpr>(
+            col,
+            proto::plan::OpType::Equal,
+            make_double(kTwoPow53),
+            std::vector<proto::plan::GenericValue>{});
+        {
+            exec::PhyUnaryRangeFilterExpr phy(
+                {}, unary_eq, "unary-stats", nullptr, segment.get(), N, N, 0);
+            phy.EnsureExecPathDetermined();
+            EXPECT_EQ(phy.GetExecPath(), exec::ExprExecPath::JsonStats);
+        }
+        auto unary_eq_res = eval_expr(unary_eq);
+        EXPECT_FALSE(unary_eq_res[0]);
+        EXPECT_TRUE(unary_eq_res[1]);
+        EXPECT_FALSE(unary_eq_res[2]);
+
+        auto unary_gt = std::make_shared<expr::UnaryRangeFilterExpr>(
+            col,
+            proto::plan::OpType::GreaterThan,
+            make_double(kTwoPow53),
+            std::vector<proto::plan::GenericValue>{});
+        auto unary_gt_res = eval_expr(unary_gt);
+        EXPECT_FALSE(unary_gt_res[0]);
+        EXPECT_FALSE(unary_gt_res[1]);
+        EXPECT_TRUE(unary_gt_res[2]);
+        EXPECT_EQ(unary_gt_res[5], !is_mixed);
+        EXPECT_FALSE(unary_gt_res[6]);
+        EXPECT_FALSE(unary_gt_res[7]);
+
+        auto unary_ne = std::make_shared<expr::UnaryRangeFilterExpr>(
+            col,
+            proto::plan::OpType::NotEqual,
+            make_double(kTwoPow53),
+            std::vector<proto::plan::GenericValue>{});
+        auto unary_ne_res = eval_expr(unary_ne);
+        EXPECT_TRUE(unary_ne_res[0]);
+        EXPECT_FALSE(unary_ne_res[1]);
+        EXPECT_TRUE(unary_ne_res[2]);
+        EXPECT_EQ(unary_ne_res[5], !is_mixed);
+        EXPECT_EQ(unary_ne_res[6], !is_mixed);
+        EXPECT_FALSE(unary_ne_res[7]);
+
+        auto double_term = std::make_shared<expr::TermFilterExpr>(
+            col,
+            std::vector<proto::plan::GenericValue>{make_double(1.5),
+                                                   make_double(kTwoPow53)},
+            false);
+        {
+            exec::PhyTermFilterExpr phy({},
+                                        double_term,
+                                        "term-stats",
+                                        nullptr,
+                                        segment.get(),
+                                        N,
+                                        MAX_TIMESTAMP,
+                                        N,
+                                        0);
+            phy.EnsureExecPathDetermined();
+            EXPECT_EQ(phy.GetExecPath(), exec::ExprExecPath::JsonStats);
+        }
+        auto double_term_res = eval_expr(double_term);
+        EXPECT_FALSE(double_term_res[0]);
+        EXPECT_TRUE(double_term_res[1]);
+        EXPECT_FALSE(double_term_res[2]);
+        EXPECT_TRUE(double_term_res[4]);
+        EXPECT_FALSE(double_term_res[5]);
+        EXPECT_FALSE(double_term_res[6]);
+        EXPECT_FALSE(double_term_res[7]);
+
+        auto not_double_term = std::make_shared<expr::LogicalUnaryExpr>(
+            expr::LogicalUnaryExpr::OpType::LogicalNot, double_term);
+        auto not_double_term_res = eval_expr(not_double_term);
+        EXPECT_TRUE(not_double_term_res[0]);
+        EXPECT_FALSE(not_double_term_res[1]);
+        EXPECT_TRUE(not_double_term_res[2]);
+        EXPECT_TRUE(not_double_term_res[3]);
+        EXPECT_FALSE(not_double_term_res[4]);
+        EXPECT_EQ(not_double_term_res[5], !is_mixed);
+        EXPECT_EQ(not_double_term_res[6], !is_mixed);
+        EXPECT_FALSE(not_double_term_res[7]);
+
+        auto int_term = std::make_shared<expr::TermFilterExpr>(
+            col,
+            std::vector<proto::plan::GenericValue>{make_int64(1),
+                                                   make_int64(2)},
+            false);
+        auto not_int_term = std::make_shared<expr::LogicalUnaryExpr>(
+            expr::LogicalUnaryExpr::OpType::LogicalNot, int_term);
+        auto not_int_term_res = eval_expr(not_int_term);
+        EXPECT_FALSE(not_int_term_res[3]);
+        EXPECT_TRUE(not_int_term_res[4]);
+        EXPECT_EQ(not_int_term_res[5], !is_mixed);
+        EXPECT_EQ(not_int_term_res[6], !is_mixed);
+        EXPECT_FALSE(not_int_term_res[7]);
     }
 }

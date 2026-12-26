@@ -20,6 +20,7 @@
 
 #include "bitset/bitset.h"
 #include "common/Consts.h"
+#include "exec/expression/ActiveRows.h"
 #include "exec/expression/ExprCacheHelper.h"
 #include "common/EasyAssert.h"
 #include "common/Json.h"
@@ -78,23 +79,26 @@ PhyExistsFilterExpr::PrefetchJsonStatsPath(index::JsonKeyStats& stats,
     stats.PrefetchExistsColumns(op_ctx_, pointer);
 }
 
-void
-PhyExistsFilterExpr::DetermineExecPath() {
-    // JsonStats is the fallback applied by EnsureExecPathDetermined() when no
-    // index serves this path; see SegmentExpr::FallbackToJsonStatsIfEligible().
+std::optional<ExprIndexRequirement>
+PhyExistsFilterExpr::GetIndexRequirement() const {
     auto req = MakeIndexRequirement(RequiredReader::JsonPath);
     // EXISTS has no cast requirement. Multi-path JSON and projected exact-path
     // readers both answer Exists(Any); path matching still prevents a projected
     // reader from serving a sibling path.
     req.value_type = DataType::NONE;
-    if (!SelectAndCreateIndexReader(req)) {
-        return;
-    }
+    return req;
+}
+
+void
+PhyExistsFilterExpr::DetermineExecPath() {
+    // JsonStats is the fallback applied by EnsureExecPathDetermined() when no
+    // index serves this path; see SegmentExpr::FallbackToJsonStatsIfEligible().
+    auto req = GetIndexRequirement();
     const auto pointer = milvus::Json::pointer(expr_->column_.nested_path_);
-    if (json_reader_->CastTypesOf(pointer).empty()) {
-        ClearSelectedIndex();
-        exec_path_ = ExprExecPath::RawData;
-    }
+    SelectAndCreateIndexReader(*req, [&]() {
+        return json_reader_ != nullptr &&
+               !json_reader_->CastTypesOf(pointer).empty();
+    });
 }
 
 void
@@ -210,21 +214,17 @@ PhyExistsFilterExpr::EvalJsonExistsForDataSegment(EvalCtx& context) {
             processed_cursor += size;
             return;
         }
-        bool has_bitmap_input = !bitmap_input.empty();
-        for (int i = 0; i < size; ++i) {
+        ForEachActiveRow(bitmap_input, processed_cursor, size, [&](int i) {
             auto offset = i;
             if constexpr (filter_type == FilterType::random) {
                 offset = (offsets) ? offsets[i] : i;
             }
             if (valid_data && !valid_data[offset]) {
                 res[i] = false;
-                continue;
-            }
-            if (has_bitmap_input && !bitmap_input[processed_cursor + i]) {
-                continue;
+                return;
             }
             res[i] = data[offset].exist(pointer);
-        }
+        });
         processed_cursor += size;
     };
 

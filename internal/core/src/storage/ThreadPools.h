@@ -89,11 +89,15 @@ enum ThreadPoolPriority {
     LOW = 2,
 };
 
-inline ThreadPoolPriority
-PriorityForLoad(milvus::proto::common::LoadPriority priority) {
-    return priority == milvus::proto::common::LoadPriority::HIGH
-               ? ThreadPoolPriority::HIGH
-               : ThreadPoolPriority::LOW;
+inline constexpr ThreadPoolPriority
+PriorityForLoad(LoadSchedulingPriority priority) noexcept {
+    return priority == LoadSchedulingPriority::Low ? ThreadPoolPriority::LOW
+                                                   : ThreadPoolPriority::HIGH;
+}
+
+inline constexpr ThreadPoolPriority
+PriorityForLoad(proto::common::LoadPriority priority) noexcept {
+    return PriorityForLoad(ToLoadSchedulingPriority(priority));
 }
 
 inline milvus::proto::common::LoadPriority

@@ -141,6 +141,7 @@ func (w *walAdaptorImpl) ReadReplica() wal.WAL { return w.readSide }
 func (w *walAdaptorImpl) Demote() wal.WAL {
 	reader := w.readSide
 	w.closeWriter()
+	reader.replicaBuffer.SetCacheEnabled(true)
 	reader.startFollowing()
 	return reader
 }
@@ -213,7 +214,7 @@ func (w *walAdaptorImpl) Append(ctx context.Context, msg message.MutableMessage)
 	defer w.writeAdmission.Leave()
 	ctx, span := message.StartSpanForMessage(ctx, msg, message.SpanNameWALAppend)
 	defer func() {
-		if err != nil {
+		if err != nil && !status.AsStreamingError(err).IsIgnoredOperation() {
 			span.RecordError(err)
 			span.SetStatus(codes.Error, err.Error())
 		}
@@ -268,10 +269,14 @@ func (w *walAdaptorImpl) Append(ctx context.Context, msg message.MutableMessage)
 	ctx = utility.WithExtraAppendResult(ctx, &extraAppendResult)
 	messageID, err := w.interceptorBuildResult.Interceptor.DoAppend(ctx, msg,
 		func(ctx context.Context, msg message.MutableMessage) (message.MessageID, error) {
-			// The writer may have been fenced while this append waited for the
-			// interceptor lock. Recheck before attempting a physical write.
+			// The writer may have been fenced or marked unavailable while this append
+			// waited for the interceptor lock or PK lock. Recheck before attempting a
+			// physical write.
 			if w.isFenced.Load() {
 				return nil, walimpls.ErrFenced
+			}
+			if w.availableCtx.Err() != nil {
+				return nil, status.NewOnShutdownError("wal is on shutdown")
 			}
 
 			if notPersistHint := utility.GetNotPersisted(ctx); notPersistHint != nil {
@@ -283,6 +288,17 @@ func (w *walAdaptorImpl) Append(ctx context.Context, msg message.MutableMessage)
 			msgID, err := w.appendWithOptionalChunking(ctx, msg)
 			metricsGuard.FinishWALImplAppend()
 			if err != nil {
+				if errors.Is(err, walimpls.ErrFenced) {
+					// Fence BEFORE unwinding through lock's deferred PKIndexGuard release,
+					// so no woken same-PK writer can pass the isFenced guard above.
+					w.markFenced(ctx, err)
+				} else if w.availableCtx.Err() == nil {
+					// Any unexpected non-fenced physical WAL error while availableCtx is
+					// alive leaves physical durability ambiguous. Mark unavailable BEFORE
+					// unwinding so no woken writer can append to a broken WAL.
+					w.Logger().Error(ctx, "physical wal append failed unexpectedly, marking wal unavailable", mlog.Err(err))
+					w.markUnavailable(err)
+				}
 				return msgID, err
 			}
 
@@ -297,13 +313,21 @@ func (w *walAdaptorImpl) Append(ctx context.Context, msg message.MutableMessage)
 		})
 	metricsGuard.FinishAppend()
 	if err != nil {
+		// A 0-match single-partition Delete returns IgnoreOperation from
+		// shard.handleDeleteMessage WITHOUT entering the physical-append closure
+		// above. If a prior writer on the same PK failed at physical append,
+		// called markFenced/markUnavailable, and woke this Delete via
+		// NotAppended(), IgnoreOperation must never escape as a no-op success.
+		if sErr := status.AsStreamingError(err); sErr != nil && sErr.IsIgnoredOperation() {
+			if w.isFenced.Load() {
+				err = status.NewChannelFenced(w.Channel().String())
+			} else if w.availableCtx.Err() != nil {
+				err = status.NewOnShutdownError("wal is on shutdown")
+			}
+		}
 		appendMetrics.Done(ctx, nil, err)
 		if errors.Is(err, walimpls.ErrFenced) {
-			// if the append operation of wal is fenced, we should report the error to the client.
-			if w.isFenced.CompareAndSwap(false, true) {
-				w.forceCancelAfterGracefulTimeout()
-				w.Logger().Warn(ctx, "wal is fenced, mark as unavailable, all append opertions will be rejected", mlog.Err(err))
-			}
+			w.markFenced(ctx, err)
 			return nil, status.NewChannelFenced(w.Channel().String())
 		}
 		return nil, err
@@ -328,6 +352,13 @@ func (w *walAdaptorImpl) Append(ctx context.Context, msg message.MutableMessage)
 	}
 	appendMetrics.Done(ctx, r, nil)
 	return r, nil
+}
+
+func (w *walAdaptorImpl) markFenced(ctx context.Context, err error) {
+	if w.isFenced.CompareAndSwap(false, true) {
+		w.forceCancelAfterGracefulTimeout()
+		w.Logger().Warn(ctx, "wal is fenced, mark as unavailable, all append operations will be rejected", mlog.Err(err))
+	}
 }
 
 // appendWithOptionalChunking appends a logical message, splitting it into WAL
@@ -467,13 +498,14 @@ func (w *walAdaptorImpl) closeWriter() {
 
 	// begin to close the wal.
 	w.lifetime.SetState(typeutil.LifetimeStateStopped)
-	w.forceCancelAfterGracefulTimeout()
+	cancelAvailable := w.forceCancelAfterGracefulTimeout()
 	if w.readSide == nil && w.queryViewHandler != nil {
 		// Recovery waiters hold a lifetime reference. Wake them before waiting
 		// for in-flight operations, without releasing their query resources yet.
 		w.queryViewHandler.StopQueryAcquisition()
 	}
 	w.lifetime.Wait()
+	cancelAvailable()
 	if w.queryViewHandler != nil && w.readSide == nil {
 		w.queryViewHandler.CloseForHandoff()
 	}

@@ -4080,3 +4080,58 @@ func TestSampleExternalFieldSizesHistoricalStruct(t *testing.T) {
 		})
 	}
 }
+
+func TestMilvusTableInlineV3RowsAndDeletes(t *testing.T) {
+	metadata := &datapb.SnapshotMetadata{FormatVersion: 6, Storagev2ManifestList: []*datapb.StorageV2SegmentManifest{
+		{SegmentId: 3, Manifest: MarshalManifestPath("source/3", 4), SegmentMeta: &datapb.SnapshotSegmentMeta{NumOfRows: 42}},
+	}}
+	raw, err := protojson.Marshal(metadata)
+	require.NoError(t, err)
+	files, err := buildMilvusTableFileInfosFromSnapshotMetadata(raw, nil, nil)
+	require.NoError(t, err)
+	require.Equal(t, []FileInfo{{SourceSegmentID: 3, NumRows: 42, FilePath: metadata.Storagev2ManifestList[0].Manifest}}, files)
+	metadata.ManifestList = []string{"delete.avro"}
+	metadata.SegmentIds = []int64{1, 3}
+	raw, err = protojson.Marshal(metadata)
+	require.NoError(t, err)
+	l0 := &datapb.SegmentDescription{SegmentId: 1, SegmentLevel: datapb.SegmentLevel_L0, Deltalogs: []*datapb.FieldBinlog{{FieldID: 1}}}
+	read := func(string, int32) (*datapb.SegmentDescription, error) { return l0, nil }
+	files, err = buildMilvusTableFileInfosFromSnapshotMetadata(raw, read, nil)
+	require.NoError(t, err)
+	require.Equal(t, l0.Deltalogs, files[0].Deltalogs)
+	l0.SegmentId = 3
+	_, err = buildMilvusTableFileInfosFromSnapshotMetadata(raw, read, nil)
+	require.ErrorIs(t, err, merr.ErrDataIntegrity)
+}
+
+func TestBuildMilvusTableFileInfosFromSnapshotMetadata_SegmentIDs(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		ids  []int64
+		want string
+	}{
+		{"extra inline segment", []int64{1, 2}, "unexpected segment 3"},
+		{"missing declared segment", []int64{1, 2, 3, 4}, "missing segment 4"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw, err := protojson.Marshal(&datapb.SnapshotMetadata{
+				FormatVersion: 6, SegmentIds: tc.ids, ManifestList: []string{"delete.avro", "data.avro"},
+				Storagev2ManifestList: []*datapb.StorageV2SegmentManifest{
+					{SegmentId: 2, Manifest: MarshalManifestPath("source/2", 1)},
+					{SegmentId: 3, Manifest: MarshalManifestPath("source/3", 4), SegmentMeta: &datapb.SnapshotSegmentMeta{NumOfRows: 42}},
+				},
+			})
+			require.NoError(t, err)
+			read := func(path string, _ int32) (*datapb.SegmentDescription, error) {
+				if path == "delete.avro" {
+					return &datapb.SegmentDescription{SegmentId: 1, SegmentLevel: datapb.SegmentLevel_L0}, nil
+				}
+				return &datapb.SegmentDescription{SegmentId: 2, NumOfRows: 21}, nil
+			}
+			files, err := buildMilvusTableFileInfosFromSnapshotMetadata(raw, read, nil)
+			require.ErrorIs(t, err, merr.ErrDataIntegrity)
+			require.ErrorContains(t, err, tc.want)
+			require.Nil(t, files)
+		})
+	}
+}

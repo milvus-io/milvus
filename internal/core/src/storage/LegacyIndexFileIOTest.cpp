@@ -34,6 +34,9 @@
 #include <optional>
 
 namespace milvus::storage {
+using cachinglayer::LoadAdmissionController;
+using cachinglayer::LoadAdmissionLease;
+
 namespace {
 constexpr auto kPriority = proto::common::LoadPriority::HIGH;
 
@@ -628,11 +631,12 @@ TEST_F(LegacyIndexFileIOTest,
        UnalignedConcatenationUsesExplicitBufferedTarget) {
     test::TmpPath directory;
     const auto previous_mode = FileWriter::GetMode();
-    FileWriter::SetMode(FileWriter::WriteMode::DIRECT);
+    FileWriter::Configure(FileWriter::WriteMode::DIRECT,
+                          FileWriter::GetBufferSize());
     LocalFileIOPool::GetInstance().Configure(1);
     auto restore = folly::makeGuard([&] {
         LocalFileIOPool::GetInstance().Configure(0);
-        FileWriter::SetMode(previous_mode);
+        FileWriter::Configure(previous_mode, FileWriter::GetBufferSize());
     });
     auto manager =
         std::make_shared<LocalChunkManager>(directory.get().string());
@@ -670,8 +674,8 @@ class CheckingLocalChunkManager : public LocalChunkManager {
     using LocalChunkManager::LocalChunkManager;
     uint64_t
     Size(const std::string& path) override {
-        EXPECT_TRUE(folly::getCurrentThreadName().value_or("").starts_with(
-            "MILVUS_LF_IO_"));
+        EXPECT_TRUE(
+            folly::getCurrentThreadName().value_or("").starts_with("SEGC_IO_"));
         return LocalChunkManager::Size(path);
     }
     uint64_t
@@ -679,8 +683,8 @@ class CheckingLocalChunkManager : public LocalChunkManager {
          uint64_t offset,
          void* data,
          uint64_t bytes) override {
-        EXPECT_TRUE(folly::getCurrentThreadName().value_or("").starts_with(
-            "MILVUS_LF_IO_"));
+        EXPECT_TRUE(
+            folly::getCurrentThreadName().value_or("").starts_with("SEGC_IO_"));
         return LocalChunkManager::Read(path, offset, data, bytes);
     }
 };

@@ -16,6 +16,9 @@
 
 #include "storage/AsyncLoadExecutor.h"
 #include "index/test_utils/IndexCacheTestUtils.h"
+#include "index/test_utils/TestArtifactIO.h"
+#include "index/vector/VectorLoadExecution.h"
+#include "folly/system/ThreadName.h"
 
 #include <gtest/gtest.h>
 #include <array>
@@ -104,6 +107,8 @@ class LegacyTestFileSystem final : public arrow::fs::SubTreeFileSystem {
 // Opaque native bytes let estimation prove it never opens the main index.
 class ValidityEstimateArtifact final : public storage::Artifact {
  public:
+    using storage::Artifact::Serialize;
+
     void
     Serialize(storage::FileSink& sink) const override {
         sink.WriteRawEntry("engine", arrow::Buffer::FromString("opaque"));
@@ -120,7 +125,7 @@ class LegacyIndexLoadTest : public ::testing::Test {
     void
     SetUp() override {
         storage::LocalFileIOPool::GetInstance().Configure(1);
-        auto& admission = storage::LoadAdmissionController::GetInstance();
+        auto& admission = cachinglayer::LoadAdmissionController::GetInstance();
         old_slots_ = admission.CapacitySlots();
         admission.SetCapacitySlots(4);
         old_slice_ = FILE_SLICE_SIZE.exchange(256);
@@ -151,9 +156,9 @@ class LegacyIndexLoadTest : public ::testing::Test {
     }
     void
     TearDown() override {
-        auto& admission = storage::LoadAdmissionController::GetInstance();
+        auto& admission = cachinglayer::LoadAdmissionController::GetInstance();
         const bool released =
-            admission.TryAcquire({1, 4}, storage::LoadSchedulingPriority::High);
+            admission.TryAcquire({1, 4}, LoadSchedulingPriority::High);
         EXPECT_TRUE(released);
         if (released)
             admission.Release({1, 4});
@@ -647,9 +652,12 @@ TEST_F(LegacyIndexLoadTest, SyncMaterializationUsesDirectIO) {
     storage::V1RemoteSource source(context_, paths, {});
     source.SetLoadContext(proto::common::LoadPriority::LOW, {});
     const auto old_mode = storage::FileWriter::GetMode();
-    auto restore =
-        folly::makeGuard([&] { storage::FileWriter::SetMode(old_mode); });
-    storage::FileWriter::SetMode(storage::FileWriter::WriteMode::DIRECT);
+    auto restore = folly::makeGuard([&] {
+        storage::FileWriter::Configure(old_mode,
+                                       storage::FileWriter::GetBufferSize());
+    });
+    storage::FileWriter::Configure(storage::FileWriter::WriteMode::DIRECT,
+                                   storage::FileWriter::GetBufferSize());
     auto read = [](const std::string& path) {
         std::ifstream input(path, std::ios::binary);
         return std::vector<uint8_t>(std::istreambuf_iterator<char>(input), {});
@@ -691,7 +699,7 @@ TEST_F(LegacyIndexLoadTest, AsyncEnvelopeInspectionBoundsEachBatch) {
     PersistSorted();
     const auto file = DataFile();
     ASSERT_NE(file, nullptr);
-    auto& admission = storage::LoadAdmissionController::GetInstance();
+    auto& admission = cachinglayer::LoadAdmissionController::GetInstance();
     auto restore = folly::makeGuard([&] { admission.SetCapacitySlots(4); });
     struct Scenario {
         size_t slots;
@@ -765,7 +773,7 @@ TEST_F(LegacyIndexLoadTest, AsyncEnvelopeInspectionBoundsEachBatch) {
 }
 
 TEST_F(LegacyIndexLoadTest, AsyncEnvelopeInspectionOverlapsAndDrainsOnFailure) {
-    auto& admission = storage::LoadAdmissionController::GetInstance();
+    auto& admission = cachinglayer::LoadAdmissionController::GetInstance();
     auto restore = folly::makeGuard([&] { admission.SetCapacitySlots(4); });
     for (const auto [slots, mode] :
          {std::pair{0, 0}, {0, 1}, {0, 2}, {4, 0}, {4, 1}, {4, 2}}) {
@@ -842,11 +850,12 @@ TEST_F(LegacyIndexLoadTest, SyncEnvelopeBypassesPayloadAdmission) {
     storage::V1RemoteSource source(context_, {stats.Files()[0].file_name}, {});
     folly::CancellationSource cancel;
     source.SetLoadContext(proto::common::LoadPriority::LOW, cancel.getToken());
-    auto& budget = storage::LoadAdmissionController::GetInstance();
-    auto lease = Run([&]() -> folly::coro::Task<storage::LoadAdmissionLease> {
-        co_return co_await budget.AcquireAsync(
-            {1, 4}, storage::LoadSchedulingPriority::High);
-    }());
+    auto& budget = cachinglayer::LoadAdmissionController::GetInstance();
+    auto lease =
+        Run([&]() -> folly::coro::Task<cachinglayer::LoadAdmissionLease> {
+            co_return co_await budget.AcquireAsync(
+                {1, 4}, LoadSchedulingPriority::High);
+        }());
     manager->whole_reads = 0;
     auto load = std::async(std::launch::async,
                            [&] { return source.ReadEntry("payload"); });
@@ -872,11 +881,12 @@ TEST_F(LegacyIndexLoadTest, AsyncEnvelopeOpenWaitsForSharedSlots) {
     PersistSorted();
     auto source = Run(storage::V1RemoteSource::OpenAsync(context_, paths_, {}));
     fs_->opens = 0;
-    auto& budget = storage::LoadAdmissionController::GetInstance();
-    auto lease = Run([&]() -> folly::coro::Task<storage::LoadAdmissionLease> {
-        co_return co_await budget.AcquireAsync(
-            {1, 4}, storage::LoadSchedulingPriority::High);
-    }());
+    auto& budget = cachinglayer::LoadAdmissionController::GetInstance();
+    auto lease =
+        Run([&]() -> folly::coro::Task<cachinglayer::LoadAdmissionLease> {
+            co_return co_await budget.AcquireAsync(
+                {1, 4}, LoadSchedulingPriority::High);
+        }());
     folly::CancellationSource cancel;
     source->SetLoadContext(proto::common::LoadPriority::HIGH,
                            cancel.getToken());
@@ -1706,6 +1716,67 @@ TEST_F(LegacyIndexLoadTest, MidReadCancellationDrainsThenRetriesSameSlot) {
     }
 }
 
+TEST(VectorLoadExecutionTest, SkipOperationCancelledWhileQueued) {
+    struct CancelOnDispatch : folly::Executor {
+        folly::CancellationSource source;
+
+        void
+        add(folly::Func task) override {
+            source.requestCancellation();
+            task();
+        }
+    } executor;
+    bool called = false;
+    auto task = RunVectorEngineTask(&executor, [&] { called = true; });
+    EXPECT_THROW(folly::coro::blockingWait(folly::coro::co_withCancellation(
+                     executor.source.getToken(), std::move(task))),
+                 SegcoreError);
+    EXPECT_FALSE(called);
+}
+
+TEST(VectorLoadExecutionTest, SyncWarmupReusesCallerAndLazyPinUsesMiddle) {
+    TestArtifactData data;
+    for (bool warmup : {true, false}) {
+        auto cache = TestIndexCacheConfig();
+        if (!warmup) {
+            cache.meta.cache_warmup_policy =
+                CacheWarmupPolicy::CacheWarmupPolicy_Disable;
+        }
+        const auto caller = std::this_thread::get_id();
+        std::thread::id worker;
+        std::string name;
+        auto load = [&](storage::FileSource&,
+                        const storage::LoadOptions&,
+                        bool async,
+                        folly::Executor* executor)
+            -> folly::coro::Task<std::unique_ptr<KnowhereEngine>> {
+            EXPECT_TRUE(async);
+            auto deserialize = [&] {
+                worker = std::this_thread::get_id();
+                name = folly::getCurrentThreadName().value_or("");
+                throw std::runtime_error("deserialize failed");
+            };
+            co_await RunVectorEngineTask(executor, deserialize);
+            co_return nullptr;
+        };
+        auto attempt = [&] {
+            auto slot = CreateVectorSlot(
+                {std::make_shared<TestArtifactSource>(data), true},
+                {},
+                cache,
+                nullptr,
+                load);
+            slot->PinAllCells(nullptr).get();
+        };
+        EXPECT_THROW(attempt(), std::runtime_error);
+        if (warmup) {
+            EXPECT_EQ(worker, caller);
+        } else {
+            EXPECT_TRUE(name.starts_with("MIDD_SEGC_POOL")) << name;
+        }
+    }
+}
+
 TEST_F(LegacyIndexLoadTest, VectorHeapAndMmapPreserveNullableAndAllNullRows) {
     for (bool all_null : {false, true}) {
         for (bool mmap : {false, true}) {
@@ -1867,6 +1938,8 @@ class LegacyEmptyLists final : public storage::Artifact {
           disk_(disk),
           rows_(rows) {
     }
+
+    using storage::Artifact::Serialize;
 
     void
     Serialize(storage::FileSink& sink) const override {

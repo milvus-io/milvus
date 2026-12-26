@@ -40,6 +40,7 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/redo"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/shard/shards"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
+	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
@@ -338,11 +339,11 @@ func TestPKIndexAdmissionRejections(t *testing.T) {
 		assert.True(t, status.AsStreamingError(err).IsUnrecoverable())
 	})
 
-	t.Run("delete, replicated, and unregistered vchannel pass through", func(t *testing.T) {
+	t.Run("all-partitions delete, replicated, and unregistered vchannel pass through", func(t *testing.T) {
 		delMsg := message.NewDeleteMessageBuilderV1().
 			WithVChannel(vch).
 			WithHeader(&messagespb.DeleteMessageHeader{CollectionId: 1}).
-			WithBody(&msgpb.DeleteRequest{}).
+			WithBody(&msgpb.DeleteRequest{PartitionID: common.AllPartitionsID}).
 			MustBuildMutable()
 		_, rel, err := impl.pkIndex.Acquire(ctx, delMsg)
 		require.NoError(t, err)
@@ -613,7 +614,7 @@ func TestPKIndexDerivedMessageUntouchedOnErrors(t *testing.T) {
 		assert.Equal(t, 0, dedup.InflightLenForTest(target.Decider))
 	})
 
-	t.Run("WAL append failure after dispatch leaves original Insert V2 untouched and marks InDoubt", func(t *testing.T) {
+	t.Run("WAL append failure after dispatch leaves original Insert V2 untouched and marks NotAppended", func(t *testing.T) {
 		smFail := mock_shards.NewMockShardManager(t)
 		smFail.EXPECT().Logger().Return(mlog.With()).Maybe()
 		mockSuccessfulShardAssign(smFail, 1, schema, 720)
@@ -631,13 +632,8 @@ func TestPKIndexDerivedMessageUntouchedOnErrors(t *testing.T) {
 		require.Error(t, err)
 		assert.Equal(t, message.MessageTypeInsert, msg.MessageType(), "original Insert V2 is never mutated")
 		assert.Equal(t, origPayload, msg.IntoMessageProto().Payload)
-		assert.Equal(t, uint64(50), msg.TimeTick(), "original message preserves timetick for InDoubt")
-		assert.Equal(t, 2, dedup.InflightLenForTest(target.Decider), "post-dispatch failure must mark InDoubt")
+		assert.Equal(t, 0, dedup.InflightLenForTest(target.Decider), "post-dispatch failure must call NotAppended (wal_adaptor fences/invalidates WAL)")
 		assert.Equal(t, beforeCompanion, counterValue(t, metrics.StreamingNodePKIndexCompanionDeleteKeysTotal.WithLabelValues(nodeID)))
-
-		// Once observe passes tt=50, in-doubt keys are cleared.
-		dedup.ObserveTimeTickForTest(target.Decider, 50)
-		assert.Equal(t, 0, dedup.InflightLenForTest(target.Decider))
 	})
 }
 
@@ -768,7 +764,7 @@ func TestPKIndexAcquireErrorClassification(t *testing.T) {
 		})
 	}
 
-	t.Run("canceled context during Decide propagates ctx.Err", func(t *testing.T) {
+	t.Run("canceled context during Decide maps to OnShutdownError", func(t *testing.T) {
 		const vch = "p_err_class_cancel_v0"
 		impl, lookup, _ := newPKTestShardInterceptor(t, "", 0)
 		ctx, cancel := context.WithCancel(context.Background())
@@ -789,7 +785,8 @@ func TestPKIndexAcquireErrorClassification(t *testing.T) {
 		_, _, err := impl.pkIndex.Acquire(ctx, msg)
 		require.Error(t, err)
 		assert.True(t, multiGetCalled.Load(), "Decide/MultiGet must run before ctx cancellation is observed")
-		assert.True(t, status.IsCanceled(err))
+		assert.True(t, status.AsStreamingError(err).IsOnShutdown())
+		assert.False(t, status.IsCanceled(err), "must not wrap context.Canceled so local ResumableProducer resumes on new WAL")
 	})
 }
 
@@ -803,21 +800,43 @@ func (l errPKIndexLookup) Lookup(string) (interceptors.PKIndexTarget, bool, erro
 
 type openingPKIndexLookup struct {
 	*testPKIndexLookup
-	opened []struct {
-		vchannel     string
-		collectionID int64
-		pkDataType   schemapb.DataType
+	pending []struct {
+		vchannel string
+		indexID  int64
+		tt       uint64
+	}
+	dropped []struct {
+		vchannel string
+		indexIDs []int64
+		tt       uint64
 	}
 }
 
-func (l *openingPKIndexLookup) OpenCollection(_ context.Context, vchannel string, collectionID int64, pkDataType schemapb.DataType) error {
-	l.opened = append(l.opened, struct {
-		vchannel     string
-		collectionID int64
-		pkDataType   schemapb.DataType
-	}{vchannel: vchannel, collectionID: collectionID, pkDataType: pkDataType})
-	l.add(vchannel, pkDataType, dedup.Config{})
-	return nil
+func (l *openingPKIndexLookup) OnCreateIndexPending(vchannel string, indexID int64, tt uint64) {
+	l.pending = append(l.pending, struct {
+		vchannel string
+		indexID  int64
+		tt       uint64
+	}{vchannel: vchannel, indexID: indexID, tt: tt})
+}
+
+func (l *openingPKIndexLookup) OnDropIndexAppended(vchannel string, indexIDs []int64, tt uint64) {
+	l.dropped = append(l.dropped, struct {
+		vchannel string
+		indexIDs []int64
+		tt       uint64
+	}{vchannel: vchannel, indexIDs: indexIDs, tt: tt})
+}
+
+type fakePendingWaitErr struct {
+	waitCalled bool
+	waitErr    error
+}
+
+func (e *fakePendingWaitErr) Error() string { return "pending enable" }
+func (e *fakePendingWaitErr) Wait(context.Context) error {
+	e.waitCalled = true
+	return e.waitErr
 }
 
 func TestPKIndexLookupErrorMapsToStreamingStatus(t *testing.T) {
@@ -832,45 +851,253 @@ func TestPKIndexLookupErrorMapsToStreamingStatus(t *testing.T) {
 	assert.Equal(t, streamingpb.StreamingCode_STREAMING_CODE_INNER, se.Code)
 }
 
-func TestShardCreateCollectionOpensPKIndexOnlyAfterAppend(t *testing.T) {
+func TestPKIndexAcquireConvertsPendingWaitToWaitRequiredError(t *testing.T) {
+	const vch = "ch1_1v0"
+	waitErr := &fakePendingWaitErr{}
+	adapter := newPKIndexAdapter(&interceptors.InterceptorBuildParam{
+		PKIndexLookup: errPKIndexLookup{err: waitErr},
+	})
+	_, _, err := adapter.Acquire(context.Background(), newPKTestInsertV2(vch, 1, 10, []int64{1}, nil))
+	var reqWait *redo.WaitRequiredError
+	require.ErrorAs(t, err, &reqWait)
+	require.NoError(t, reqWait.Wait(context.Background()))
+	assert.True(t, waitErr.waitCalled)
+
+	// Closed engine during wait returns nil so redo re-enters safely.
+	waitErrClosed := &fakePendingWaitErr{waitErr: engine.ErrClosed}
+	adapter2 := newPKIndexAdapter(&interceptors.InterceptorBuildParam{
+		PKIndexLookup: errPKIndexLookup{err: waitErrClosed},
+	})
+	_, _, err = adapter2.Acquire(context.Background(), newPKTestInsertV2(vch, 1, 10, []int64{1}, nil))
+	require.ErrorAs(t, err, &reqWait)
+	require.NoError(t, reqWait.Wait(context.Background()))
+	assert.True(t, waitErrClosed.waitCalled)
+}
+
+func TestShardCreateIndexAndDropIndexNotifyPKIndex(t *testing.T) {
 	const (
-		vch   = "ch1_1v0"
-		colID = int64(1)
+		vch     = "ch1_1v0"
+		colID   = int64(1)
+		indexID = int64(42)
 	)
-	lookup := &openingPKIndexLookup{testPKIndexLookup: newTestPKIndexLookup()}
+	lookup := &openingPKIndexLookup{
+		testPKIndexLookup: newTestPKIndexLookup(),
+	}
 	t.Cleanup(lookup.closeAll)
 
 	sm := mock_shards.NewMockShardManager(t)
-	sm.EXPECT().CheckIfCollectionCanBeCreated(colID).Return(nil).Twice()
-	sm.EXPECT().CreateCollection(mock.Anything).Return().Once()
-	sm.EXPECT().GetCollectionSchemaSnapshot(colID).Return(pkTestSchema(schemapb.DataType_Int64)).Once()
-
 	param := &interceptors.InterceptorBuildParam{
 		ShardManager:  sm,
 		PKIndexLookup: lookup,
 	}
 	impl := NewInterceptorBuilder().Build(param).(*shardInterceptor)
 
-	createMsg := message.NewCreateCollectionMessageBuilderV1().
-		WithVChannel(vch).
-		WithHeader(&messagespb.CreateCollectionMessageHeader{CollectionId: colID, PartitionIds: []int64{10}}).
-		WithBody(&msgpb.CreateCollectionRequest{CollectionName: "col", CollectionSchema: pkTestSchema(schemapb.DataType_Int64)}).
-		MustBuildMutable()
+	newCreateIdx := func() message.MutableMessage {
+		return message.NewCreateIndexMessageBuilderV2().
+			WithVChannel(vch).
+			WithHeader(&message.CreateIndexMessageHeader{
+				CollectionId: colID,
+				FieldId:      100,
+				IndexId:      indexID,
+				IndexType:    common.KVIndexType,
+			}).
+			WithBody(&message.CreateIndexMessageBody{}).
+			MustBuildMutable()
+	}
 
-	// Failed append must not open the index.
-	_, err := impl.DoAppend(context.Background(), createMsg, func(context.Context, message.MutableMessage) (message.MessageID, error) {
+	// Failed append does not mark pending.
+	_, err := impl.DoAppend(context.Background(), newCreateIdx(), func(context.Context, message.MutableMessage) (message.MessageID, error) {
 		return nil, errors.New("append failed")
 	})
 	require.Error(t, err)
-	assert.Empty(t, lookup.opened)
+	assert.Empty(t, lookup.pending)
 
-	// Successful append opens the index synchronously before returning.
-	_, err = impl.DoAppend(context.Background(), createMsg, func(_ context.Context, _ message.MutableMessage) (message.MessageID, error) {
+	// Successful native append marks pending with indexID and timetick.
+	_, err = impl.DoAppend(context.Background(), newCreateIdx(), func(_ context.Context, m message.MutableMessage) (message.MessageID, error) {
+		m.WithTimeTick(60)
 		return walimplstest.NewTestMessageID(1), nil
 	})
 	require.NoError(t, err)
-	require.Len(t, lookup.opened, 1)
-	assert.Equal(t, vch, lookup.opened[0].vchannel)
-	assert.Equal(t, colID, lookup.opened[0].collectionID)
-	assert.Equal(t, schemapb.DataType_Int64, lookup.opened[0].pkDataType)
+	require.Len(t, lookup.pending, 1)
+	assert.Equal(t, vch, lookup.pending[0].vchannel)
+	assert.Equal(t, indexID, lookup.pending[0].indexID)
+	assert.Equal(t, uint64(60), lookup.pending[0].tt)
+
+	// Replicated CreateIndex also marks pending (protects SwitchOver before observe).
+	repCreate := newCreateIdx().WithReplicateHeader(&message.ReplicateHeader{
+		ClusterID:              "src",
+		VChannel:               vch,
+		TimeTick:               65,
+		MessageID:              walimplstest.NewTestMessageID(1),
+		LastConfirmedMessageID: walimplstest.NewTestMessageID(1),
+	})
+	_, err = impl.DoAppend(context.Background(), repCreate, func(_ context.Context, m message.MutableMessage) (message.MessageID, error) {
+		m.WithTimeTick(66)
+		return walimplstest.NewTestMessageID(2), nil
+	})
+	require.NoError(t, err)
+	require.Len(t, lookup.pending, 2)
+	assert.Equal(t, uint64(66), lookup.pending[1].tt)
+
+	// DropIndex notifies OnDropIndexAppended with timetick after append succeeds.
+	dropMsg := message.NewDropIndexMessageBuilderV2().
+		WithVChannel(vch).
+		WithHeader(&message.DropIndexMessageHeader{
+			CollectionId: colID,
+			IndexIds:     []int64{indexID},
+			IndexType:    common.KVIndexType,
+		}).
+		WithBody(&message.DropIndexMessageBody{}).
+		MustBuildMutable()
+	_, err = impl.DoAppend(context.Background(), dropMsg, func(_ context.Context, m message.MutableMessage) (message.MessageID, error) {
+		m.WithTimeTick(70)
+		return walimplstest.NewTestMessageID(3), nil
+	})
+	require.NoError(t, err)
+	require.Len(t, lookup.dropped, 1)
+	assert.Equal(t, []int64{indexID}, lookup.dropped[0].indexIDs)
+	assert.Equal(t, uint64(70), lookup.dropped[0].tt)
+}
+
+func newPKTestDeleteV1(vchannel string, colID, partID int64, pks []int64) message.MutableMessage {
+	ts := make([]uint64, len(pks))
+	for i := range pks {
+		ts[i] = uint64(i + 1)
+	}
+	return message.NewDeleteMessageBuilderV1().
+		WithVChannel(vchannel).
+		WithHeader(&message.DeleteMessageHeader{CollectionId: colID, Rows: uint64(len(pks))}).
+		WithBody(&msgpb.DeleteRequest{
+			CollectionID: colID,
+			PartitionID:  partID,
+			PrimaryKeys:  &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: pks}}},
+			Timestamps:   ts,
+			NumRows:      int64(len(pks)),
+		}).
+		MustBuildMutable()
+}
+
+func TestPKIndexDeleteFilteringAndRejections(t *testing.T) {
+	const vch = "ch_del_1v0"
+	impl, lookup, sm := newPKTestShardInterceptor(t, vch, schemapb.DataType_Int64)
+	schema := pkTestSchema(schemapb.DataType_Int64)
+	target, _, err := lookup.Lookup(vch)
+	require.NoError(t, err)
+	ctx := context.Background()
+	nodeID := paramtable.GetStringNodeID()
+
+	// Seed pk=1 in P10 (observed in engine), pk=2 in P20 (in-flight).
+	mockSuccessfulShardAssign(sm, 1, schema, 700)
+	_, err = runPKWrite(ctx, impl, newPKTestInsertV2(vch, 1, 10, []int64{1}, nil), 10, func(context.Context, message.MutableMessage) (message.MessageID, error) {
+		return walimplstest.NewTestMessageID(1), nil
+	})
+	require.NoError(t, err)
+	require.NoError(t, dedup.ObservePartitionForTest(ctx, target.Decider, 10, 700, 10, []dedup.PK{dedup.Int64PK(1)}, nil))
+
+	_, err = runPKWrite(ctx, impl, newPKTestInsertV2(vch, 1, 20, []int64{2}, nil), 11, func(context.Context, message.MutableMessage) (message.MessageID, error) {
+		return walimplstest.NewTestMessageID(2), nil
+	})
+	require.NoError(t, err)
+
+	t.Run("SerializedExprPlan rejected even for AllPartitionsID", func(t *testing.T) {
+		exprMsg := message.NewDeleteMessageBuilderV1().
+			WithVChannel(vch).
+			WithHeader(&message.DeleteMessageHeader{CollectionId: 1, Rows: 1}).
+			WithBody(&msgpb.DeleteRequest{
+				CollectionID:       1,
+				PartitionID:        common.AllPartitionsID,
+				SerializedExprPlan: []byte("expr"),
+			}).
+			MustBuildMutable()
+		_, _, err := impl.pkIndex.Acquire(ctx, exprMsg)
+		require.Error(t, err)
+		assert.True(t, status.AsStreamingError(err).IsUnrecoverable())
+	})
+
+	t.Run("AllPartitionsID transactional delete bypasses Acquire cleanly", func(t *testing.T) {
+		txnAll := newPKTestDeleteV1(vch, 1, common.AllPartitionsID, []int64{1}).WithTxnContext(message.TxnContext{TxnID: 1})
+		_, release, err := impl.pkIndex.Acquire(ctx, txnAll)
+		require.NoError(t, err)
+		release(nil)
+	})
+
+	t.Run("single-partition transactional delete is rejected", func(t *testing.T) {
+		txnSingle := newPKTestDeleteV1(vch, 1, 10, []int64{1}).WithTxnContext(message.TxnContext{TxnID: 2})
+		_, _, err := impl.pkIndex.Acquire(ctx, txnSingle)
+		require.Error(t, err)
+		assert.True(t, status.AsStreamingError(err).IsUnrecoverable())
+	})
+
+	t.Run("dropped collection checked before 0-match IgnoreOperation", func(t *testing.T) {
+		smDrop := mock_shards.NewMockShardManager(t)
+		smDrop.EXPECT().CheckIfCollectionExists(int64(1)).Return(shards.ErrCollectionNotFound)
+		impl.shardManager = smDrop
+		before := counterValue(t, metrics.StreamingNodePKIndexDeleteFilteredKeysTotal.WithLabelValues(nodeID))
+		_, err := runPKWrite(ctx, impl, newPKTestDeleteV1(vch, 1, 10, []int64{999}), 15, func(context.Context, message.MutableMessage) (message.MessageID, error) {
+			t.Fatal("appendOp must not run")
+			return nil, nil
+		})
+		require.Error(t, err)
+		assert.True(t, status.AsStreamingError(err).IsUnrecoverable())
+		assert.False(t, status.AsStreamingError(err).IsIgnoredOperation())
+		assert.Equal(t, before, counterValue(t, metrics.StreamingNodePKIndexDeleteFilteredKeysTotal.WithLabelValues(nodeID)))
+	})
+
+	t.Run("0-match single-partition delete returns IgnoreOperation without RecordDelete and increments metric", func(t *testing.T) {
+		smOK := mock_shards.NewMockShardManager(t)
+		smOK.EXPECT().CheckIfCollectionExists(int64(1)).Return(nil)
+		impl.shardManager = smOK
+		before := counterValue(t, metrics.StreamingNodePKIndexDeleteFilteredKeysTotal.WithLabelValues(nodeID))
+		_, err := runPKWrite(ctx, impl, newPKTestDeleteV1(vch, 1, 10, []int64{2, 999}), 16, func(context.Context, message.MutableMessage) (message.MessageID, error) {
+			t.Fatal("appendOp must not run on 0-match delete")
+			return nil, nil
+		})
+		require.Error(t, err)
+		assert.True(t, status.AsStreamingError(err).IsIgnoredOperation())
+		assert.Equal(t, before+2, counterValue(t, metrics.StreamingNodePKIndexDeleteFilteredKeysTotal.WithLabelValues(nodeID)))
+	})
+
+	t.Run("partial-match with intra-batch dups filters body and commits subset", func(t *testing.T) {
+		smOK := mock_shards.NewMockShardManager(t)
+		smOK.EXPECT().CheckIfCollectionExists(int64(1)).Return(nil)
+		smOK.EXPECT().RecordDelete(vch, uint64(20), uint64(1), mock.Anything).Once()
+		impl.shardManager = smOK
+		before := counterValue(t, metrics.StreamingNodePKIndexDeleteFilteredKeysTotal.WithLabelValues(nodeID))
+
+		orig := newPKTestDeleteV1(vch, 1, 10, []int64{1, 2, 1, 999})
+		var appendedMsg message.MutableMessage
+		_, err := runPKWrite(ctx, impl, orig, 20, func(_ context.Context, m message.MutableMessage) (message.MessageID, error) {
+			appendedMsg = m
+			return walimplstest.NewTestMessageID(20), nil
+		})
+		require.NoError(t, err)
+		require.NotNil(t, appendedMsg)
+		require.NotSame(t, orig, appendedMsg)
+		fBody, err := message.MustAsMutableDeleteMessageV1(appendedMsg).Body(ctx)
+		require.NoError(t, err)
+		assert.Equal(t, []int64{1}, fBody.GetPrimaryKeys().GetIntId().GetData())
+		assert.Equal(t, int64(1), fBody.GetNumRows())
+		assert.Equal(t, uint64(1), message.MustAsMutableDeleteMessageV1(appendedMsg).Header().GetRows())
+		assert.Equal(t, before+3, counterValue(t, metrics.StreamingNodePKIndexDeleteFilteredKeysTotal.WithLabelValues(nodeID)))
+		// pk=2 (in-flight from tt=11) + pk=1 (committed KindDelete at tt=20) remain; unmatched pk=999 dropped.
+		assert.Equal(t, 2, dedup.InflightLenForTest(target.Decider))
+	})
+
+	t.Run("full-match without dups passes zero-copy and downstream failure does not bump metric", func(t *testing.T) {
+		smOK := mock_shards.NewMockShardManager(t)
+		smOK.EXPECT().CheckIfCollectionExists(int64(1)).Return(nil)
+		smOK.EXPECT().RecordDelete(vch, uint64(25), uint64(1), mock.Anything).Once()
+		impl.shardManager = smOK
+		before := counterValue(t, metrics.StreamingNodePKIndexDeleteFilteredKeysTotal.WithLabelValues(nodeID))
+
+		orig := newPKTestDeleteV1(vch, 1, 20, []int64{2})
+		var appendedMsg message.MutableMessage
+		_, err := runPKWrite(ctx, impl, orig, 25, func(_ context.Context, m message.MutableMessage) (message.MessageID, error) {
+			appendedMsg = m
+			return nil, errors.New("physical wal error")
+		})
+		require.Error(t, err)
+		assert.Same(t, orig, appendedMsg, "full-match without dups must pass original msg zero-copy")
+		assert.Equal(t, before, counterValue(t, metrics.StreamingNodePKIndexDeleteFilteredKeysTotal.WithLabelValues(nodeID)))
+	})
 }

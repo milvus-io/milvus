@@ -19,7 +19,6 @@ package dql
 import (
 	"context"
 	"fmt"
-	"slices"
 	"strings"
 	"time"
 
@@ -158,7 +157,7 @@ func ValidateCollectionName(collName string) error {
 }
 
 // return value.
-func translateOutputFields(outputFields []string, schema *schemaInfo, removePkField bool) ([]string, []string, []string, []agg.AggregateBase, bool, error) {
+func translateOutputFields(outputFields []string, schema *schemaInfo, removePkField bool) ([]string, []string, []string, []agg.LogicalAggregate, bool, error) {
 	var primaryFieldName string
 	allFieldNameMap := make(map[string]*schemapb.FieldSchema)
 	resultFieldNameMap := make(map[string]bool)
@@ -168,7 +167,8 @@ func translateOutputFields(outputFields []string, schema *schemaInfo, removePkFi
 	userDynamicFieldsMap := make(map[string]bool)
 	userDynamicFields := make([]string, 0)
 	useAllDyncamicFields := false
-	aggregates := make([]agg.AggregateBase, 0)
+	aggregates := make([]agg.LogicalAggregate, 0)
+	seenAggregates := make(map[[2]string]bool)
 	for _, field := range schema.Fields {
 		if field.IsPrimaryKey {
 			primaryFieldName = field.Name
@@ -205,6 +205,10 @@ func translateOutputFields(outputFields []string, schema *schemaInfo, removePkFi
 			}
 			useAllDyncamicFields = true
 		} else {
+			// A visible column can also appear in ORDER BY.
+			if userOutputFieldsMap[outputFieldName] {
+				continue
+			}
 			percentile, err := planparserv2.ParsePercentileExpression(outputFieldName)
 			if err != nil {
 				return nil, nil, nil, nil, false, err
@@ -214,14 +218,7 @@ func translateOutputFields(outputFields []string, schema *schemaInfo, removePkFi
 				if !ok {
 					return nil, nil, nil, nil, false, merr.WrapErrParameterInvalidMsg("percentile field %s does not exist", percentile.Field)
 				}
-				direct := false
-				for _, schemaField := range schema.Fields {
-					if schemaField.GetFieldID() == field.GetFieldID() {
-						direct = true
-						break
-					}
-				}
-				if !direct {
+				if !lo.Contains(schema.Fields, field) {
 					return nil, nil, nil, nil, false, merr.WrapErrParameterInvalidMsg("percentile requires a direct schema field")
 				}
 				function, err := agg.NewPercentileAggregate(percentile.Name, field.GetFieldID(), outputFieldName, field.GetDataType(), percentile.Percentile)
@@ -234,33 +231,28 @@ func translateOutputFields(outputFields []string, schema *schemaInfo, removePkFi
 				continue
 			}
 			if isAgg, aggregateName, aggFieldName := agg.MatchAggregationExpression(outputFieldName); isAgg {
-				if userOutputFieldsMap[outputFieldName] {
-					// A repeated expression reuses the aggregates planned for its first occurrence.
+				// Keep each output spelling, but plan one set of states per
+				// normalized function and case-sensitive field name.
+				userOutputFieldsMap[outputFieldName] = true
+				key := [2]string{aggregateName, aggFieldName}
+				if seenAggregates[key] {
 					continue
 				}
-				if aggField, ok := allFieldNameMap[aggFieldName]; ok {
-					aggFuncs, aggErr := agg.NewAggregate(aggregateName, aggField.GetFieldID(), outputFieldName, aggField.GetDataType())
-					if aggErr != nil {
-						return nil, nil, nil, nil, false, aggErr
-					}
-					aggregates = append(aggregates, aggFuncs...)
-				} else if aggFieldName == "*" {
-					// only count(*) is allowed
+				seenAggregates[key] = true
+				field := allFieldNameMap[aggFieldName]
+				if aggFieldName == "*" {
 					if aggregateName != "count" {
 						return nil, nil, nil, nil, false, merr.WrapErrParameterInvalidMsg("%s(*) is not supported, only count(*) is allowed", aggregateName)
 					}
-					if err := agg.ValidateAggFieldType(aggregateName, schemapb.DataType_None); err != nil {
-						return nil, nil, nil, nil, false, err
-					}
-					aggFuncs, aggErr := agg.NewAggregate(aggregateName, 0, outputFieldName, schemapb.DataType_None)
-					if aggErr != nil {
-						return nil, nil, nil, nil, false, aggErr
-					}
-					aggregates = append(aggregates, aggFuncs...)
-				} else {
+					field = &schemapb.FieldSchema{}
+				} else if field == nil {
 					return nil, nil, nil, nil, false, merr.WrapErrParameterInvalidMsg("target field %s for aggregation:%s does not exist", aggFieldName, aggregateName)
 				}
-				userOutputFieldsMap[outputFieldName] = true
+				function, err := agg.NewAggregate(aggregateName, field.GetFieldID(), outputFieldName, field.GetDataType())
+				if err != nil {
+					return nil, nil, nil, nil, false, err
+				}
+				aggregates = append(aggregates, function)
 				continue
 			}
 
@@ -483,13 +475,47 @@ func reconstructStructFieldDataForQuery(results *milvuspb.QueryResults, schema *
 	)
 	// QueryScan and PostProcess exports have no schema ID. Struct reconstruction
 	// may already include them, and aggregates can also have a zero field ID.
+	var seen typeutil.Set[string]
 	for _, field := range fieldsData {
-		if field.GetFieldId() == 0 && !slices.Contains(outputFields, field.GetFieldName()) {
-			outputFields = append(outputFields, field.GetFieldName())
+		if field.GetFieldId() != 0 {
+			continue
+		}
+		if seen == nil {
+			seen = typeutil.NewSet(outputFields...)
+		}
+		name := field.GetFieldName()
+		if !seen.Contain(name) {
+			outputFields = append(outputFields, name)
+			seen.Insert(name)
 		}
 	}
 	results.FieldsData = fieldsData
 	results.OutputFields = outputFields
+}
+
+// timestampAliases maps repeated projections to the first field that will
+// convert their payload. Only indices survive into the conversion loop.
+func timestampAliases(results []*schemapb.FieldData) map[int]int {
+	var aliases map[int]int
+	first := make(map[*schemapb.TimestamptzArray]int)
+	for i, field := range results {
+		if field.GetType() != schemapb.DataType_Timestamptz {
+			continue
+		}
+		source := field.GetScalars().GetTimestamptzData()
+		if source == nil {
+			continue
+		}
+		if index, ok := first[source]; ok {
+			if aliases == nil {
+				aliases = make(map[int]int)
+			}
+			aliases[i] = index
+		} else {
+			first[source] = i
+		}
+	}
+	return aliases
 }
 
 func extractFieldsFromResults(results []*schemapb.FieldData, timezone string, fieldList []string) error {
@@ -499,8 +525,14 @@ func extractFieldsFromResults(results []*schemapb.FieldData, timezone string, fi
 		return merr.WrapErrParameterInvalidMsg("got invalid timezone: %s", timezone)
 	}
 
-	for _, fieldData := range results {
+	aliases := timestampAliases(results)
+	for i, fieldData := range results {
 		if fieldData.GetType() != schemapb.DataType_Timestamptz {
+			continue
+		}
+		if first, ok := aliases[i]; ok {
+			fieldData.GetScalars().Data = results[first].GetScalars().Data
+			fieldData.Type = schemapb.DataType_Array
 			continue
 		}
 
@@ -514,7 +546,7 @@ func extractFieldsFromResults(results []*schemapb.FieldData, timezone string, fi
 		}
 
 		utcTimestamps := scalarField.GetTimestamptzData().GetData()
-		extractedResults := make([]*schemapb.ScalarField, 0, len(fieldList))
+		extractedResults := make([]*schemapb.ScalarField, 0, len(utcTimestamps))
 
 		for _, ts := range utcTimestamps {
 			t := time.UnixMicro(ts).UTC()
@@ -534,7 +566,7 @@ func extractFieldsFromResults(results []*schemapb.FieldData, timezone string, fi
 			})
 		}
 
-		fieldData.GetScalars().Data = &schemapb.ScalarField_ArrayData{
+		scalarField.Data = &schemapb.ScalarField_ArrayData{
 			ArrayData: &schemapb.ArrayArray{
 				Data:        extractedResults,
 				ElementType: schemapb.DataType_Int64,
@@ -552,8 +584,13 @@ func timestamptzUTC2IsoStr(results []*schemapb.FieldData, colTimezone string) er
 		return merr.WrapErrParameterInvalidMsg("got invalid default timezone: %s", colTimezone)
 	}
 
-	for _, fieldData := range results {
+	aliases := timestampAliases(results)
+	for i, fieldData := range results {
 		if fieldData.GetType() != schemapb.DataType_Timestamptz {
+			continue
+		}
+		if first, ok := aliases[i]; ok {
+			fieldData.GetScalars().Data = results[first].GetScalars().Data
 			continue
 		}
 
@@ -585,7 +622,7 @@ func timestamptzUTC2IsoStr(results []*schemapb.FieldData, colTimezone string) er
 		}
 
 		// Replace the TimestamptzData with the new StringData in place.
-		fieldData.GetScalars().Data = &schemapb.ScalarField_StringData{
+		scalarField.Data = &schemapb.ScalarField_StringData{
 			StringData: &schemapb.StringArray{
 				Data: isoStrings,
 			},

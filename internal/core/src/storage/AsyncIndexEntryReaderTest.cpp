@@ -43,6 +43,7 @@
 #include "folly/ScopeGuard.h"
 #include "folly/system/ThreadName.h"
 #include "folly/coro/BlockingWait.h"
+#include "cachinglayer/LoadAdmissionController.h"
 #include "common/Common.h"
 #include "common/EasyAssert.h"
 #include "filemanager/InputStream.h"
@@ -68,6 +69,8 @@
 #include "test_utils/AsyncLoadTestUtils.h"
 
 using namespace milvus::storage;
+using milvus::LoadSchedulingPriority;
+using milvus::cachinglayer::LoadAdmissionController;
 
 namespace {
 // Occupies the single configured worker so a local-file phase stays queued.
@@ -1283,9 +1286,10 @@ TEST_F(AsyncIndexEntryReaderTest,
     auto& pool = LocalFileIOPool::GetInstance();
     pool.Configure(1);
     const auto old_mode = FileWriter::GetMode();
-    FileWriter::SetMode(FileWriter::WriteMode::DIRECT);
+    FileWriter::Configure(FileWriter::WriteMode::DIRECT,
+                          FileWriter::GetBufferSize());
     auto restore = folly::makeGuard([&] {
-        FileWriter::SetMode(old_mode);
+        FileWriter::Configure(old_mode, FileWriter::GetBufferSize());
         pool.Configure(0);
         budget.SetCapacitySlots(old_slots);
     });
@@ -1356,8 +1360,10 @@ TEST_F(AsyncIndexEntryReaderTest,
 TEST_F(AsyncIndexEntryReaderTest, SharedFilePadsEntryBoundaries) {
     milvus::test::ScopedLoadTransientBudget budget_guard(0);
     const auto old_mode = FileWriter::GetMode();
-    FileWriter::SetMode(FileWriter::WriteMode::DIRECT);
-    auto restore = folly::makeGuard([&] { FileWriter::SetMode(old_mode); });
+    FileWriter::Configure(FileWriter::WriteMode::DIRECT,
+                          FileWriter::GetBufferSize());
+    auto restore = folly::makeGuard(
+        [&] { FileWriter::Configure(old_mode, FileWriter::GetBufferSize()); });
     const auto a = GeneratePattern(33);
     const auto b = GeneratePattern(45);
     const auto path = kV3FilePath + "_shared_unaligned_file";
@@ -1783,7 +1789,7 @@ TEST_F(AsyncIndexEntryReaderTest, EncryptedMaterializationUsesSharedExecutor) {
         EXPECT_EQ(*other_target, other_data);
 
         for (const auto& read : input->ReadRanges()) {
-            EXPECT_TRUE(read.thread_name.starts_with("MILVUS_ASYNC"))
+            EXPECT_TRUE(read.thread_name.starts_with("SEGC_ALOAD_"))
                 << read.thread_name;
         }
         EXPECT_TRUE(budget.TryAcquire({kStreamSliceAlignment, 1},

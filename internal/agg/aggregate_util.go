@@ -9,8 +9,12 @@ import (
 	"strings"
 	"unsafe"
 
+	"google.golang.org/protobuf/proto"
+
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
@@ -369,148 +373,41 @@ func newStringFieldAccessor() FieldAccessor {
 	return &StringFieldAccessor{hasher: fnv.New64a()}
 }
 
-func AssembleBucket(bucket *Bucket, fieldDatas []*schemapb.FieldData) error {
-	colCount := len(fieldDatas)
-	for r := 0; r < bucket.RowCount(); r++ {
-		row := bucket.RowAt(r)
-		if err := AssembleSingleRow(colCount, row, fieldDatas); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func AssembleSingleRow(colCount int, row *Row, fieldDatas []*schemapb.FieldData) error {
-	for c := 0; c < colCount; c++ {
-		err := AssembleSingleValue(row.FieldValueAt(c), fieldDatas[c])
-		if err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func AssembleSingleValue(fv *FieldValue, fieldData *schemapb.FieldData) error {
-	isNull := fv.IsNull()
-	// Append validity data (true = valid, false = null)
-	typeutil.SetFieldDataValidData(fieldData, append(typeutil.GetFieldDataValidData(fieldData), !isNull))
-
-	// For null values, append zero/default values to maintain array alignment
-	if isNull {
-		switch fieldData.GetType() {
-		case schemapb.DataType_Bool:
-			fieldData.GetScalars().GetBoolData().Data = append(fieldData.GetScalars().GetBoolData().GetData(), false)
-		case schemapb.DataType_Int8, schemapb.DataType_Int16, schemapb.DataType_Int32:
-			fieldData.GetScalars().GetIntData().Data = append(fieldData.GetScalars().GetIntData().GetData(), 0)
-		case schemapb.DataType_Int64:
-			fieldData.GetScalars().GetLongData().Data = append(fieldData.GetScalars().GetLongData().GetData(), 0)
-		case schemapb.DataType_Timestamptz:
-			fieldData.GetScalars().GetTimestamptzData().Data = append(fieldData.GetScalars().GetTimestamptzData().GetData(), 0)
-		case schemapb.DataType_Float:
-			fieldData.GetScalars().GetFloatData().Data = append(fieldData.GetScalars().GetFloatData().GetData(), 0)
-		case schemapb.DataType_Double:
-			fieldData.GetScalars().GetDoubleData().Data = append(fieldData.GetScalars().GetDoubleData().GetData(), 0)
-		case schemapb.DataType_VarChar, schemapb.DataType_String:
-			fieldData.GetScalars().GetStringData().Data = append(fieldData.GetScalars().GetStringData().GetData(), "")
-		case schemapb.DataType_Array:
-			fieldData.GetScalars().GetArrayData().Data = append(fieldData.GetScalars().GetArrayData().GetData(), &schemapb.ScalarField{})
-		default:
-			return merr.WrapErrParameterInvalidMsg("unsupported DataType:%d", fieldData.GetType())
-		}
-		return nil
-	}
-
-	// For non-null values, append the actual value
-	val := fv.val
-	switch fieldData.GetType() {
-	case schemapb.DataType_Bool:
-		boolVal, ok := val.(bool)
-		if !ok {
-			return merr.WrapErrServiceInternalMsg("type assertion failed: expected bool, got %T", val)
-		}
-		fieldData.GetScalars().GetBoolData().Data = append(fieldData.GetScalars().GetBoolData().GetData(), boolVal)
-	case schemapb.DataType_Int8, schemapb.DataType_Int16, schemapb.DataType_Int32:
-		intVal, ok := val.(int32)
-		if !ok {
-			return merr.WrapErrServiceInternalMsg("type assertion failed: expected int32, got %T", val)
-		}
-		fieldData.GetScalars().GetIntData().Data = append(fieldData.GetScalars().GetIntData().GetData(), intVal)
-	case schemapb.DataType_Int64:
-		int64Val, ok := val.(int64)
-		if !ok {
-			return merr.WrapErrServiceInternalMsg("type assertion failed: expected int64, got %T", val)
-		}
-		fieldData.GetScalars().GetLongData().Data = append(fieldData.GetScalars().GetLongData().GetData(), int64Val)
-	case schemapb.DataType_Timestamptz:
-		timestampVal, ok := val.(int64)
-		if !ok {
-			return merr.WrapErrServiceInternalMsg("type assertion failed: expected int64 for Timestamptz, got %T", val)
-		}
-		fieldData.GetScalars().GetTimestamptzData().Data = append(fieldData.GetScalars().GetTimestamptzData().GetData(), timestampVal)
-	case schemapb.DataType_Float:
-		floatVal, ok := val.(float32)
-		if !ok {
-			return merr.WrapErrServiceInternalMsg("type assertion failed: expected float32, got %T", val)
-		}
-		fieldData.GetScalars().GetFloatData().Data = append(fieldData.GetScalars().GetFloatData().GetData(), floatVal)
-	case schemapb.DataType_Double:
-		doubleVal, ok := val.(float64)
-		if !ok {
-			return merr.WrapErrServiceInternalMsg("type assertion failed: expected float64, got %T", val)
-		}
-		fieldData.GetScalars().GetDoubleData().Data = append(fieldData.GetScalars().GetDoubleData().GetData(), doubleVal)
-	case schemapb.DataType_VarChar, schemapb.DataType_String:
-		stringVal, ok := val.(string)
-		if !ok {
-			return merr.WrapErrServiceInternalMsg("type assertion failed: expected string, got %T", val)
-		}
-		fieldData.GetScalars().GetStringData().Data = append(fieldData.GetScalars().GetStringData().GetData(), stringVal)
-	case schemapb.DataType_Array:
-		arrayVal, ok := val.(*schemapb.ScalarField)
-		if !ok {
-			return merr.WrapErrServiceInternalMsg("type assertion failed: expected array ScalarField, got %T", val)
-		}
-		fieldData.GetScalars().GetArrayData().Data = append(fieldData.GetScalars().GetArrayData().GetData(), arrayVal)
-	default:
-		return merr.WrapErrParameterInvalidMsg("unsupported DataType:%d", fieldData.GetType())
-	}
-	return nil
-}
-
 type AggregationFieldMap struct {
-	percentiles                  []*PercentileAggregate
-	percentileSlots              []int
-	userOriginalOutputFields     []string
-	userOriginalOutputFieldIdxes [][]int // Each user output field can map to multiple field indices (e.g., avg maps to sum and count)
+	minRowBytes, maxOutputSize int64
+	physical                   []*planpb.Aggregate
+	batchFinalizer             batchFinalizer
+	core                       *Core
+	keyCount                   int
+	resultPositions            []int
+	OrderPositions             []int
+	batchWidth                 int
+	userOriginalOutputFields   []string
 }
 
 func (aggMap *AggregationFieldMap) Count() int {
 	return len(aggMap.userOriginalOutputFields)
 }
 
-// IndexAt returns the first index for the given user output field index.
-// For avg this returns the sum index, and for variance aggregations the mean index.
-// For backward compatibility, this method is kept.
-func (aggMap *AggregationFieldMap) IndexAt(idx int) int {
-	if len(aggMap.userOriginalOutputFieldIdxes[idx]) > 0 {
-		return aggMap.userOriginalOutputFieldIdxes[idx][0]
-	}
-	return -1
-}
-
-// IndexesAt returns all indices for the given user output field index.
-// For avg aggregation, this returns the sum and count indices, and for variance
-// aggregations the mean, count and m2 indices.
-// For other aggregations, this returns a slice with a single index.
-func (aggMap *AggregationFieldMap) IndexesAt(idx int) []int {
-	return aggMap.userOriginalOutputFieldIdxes[idx]
-}
-
 func (aggMap *AggregationFieldMap) NameAt(idx int) string {
 	return aggMap.userOriginalOutputFields[idx]
 }
 
-func NewAggregationFieldMap(originalUserOutputFields []string, groupByFields []string, aggs []AggregateBase) (*AggregationFieldMap, error) {
+func NewAggregationFieldMap(originalUserOutputFields []string, groupByFields []string, aggs []LogicalAggregate) (*AggregationFieldMap, error) {
+	plan, err := CompileAggregationPlan(aggs)
+	if err != nil {
+		return nil, err
+	}
+	return plan.FieldMap(originalUserOutputFields, groupByFields)
+}
+
+func (p *AggregationPlan) FieldMap(originalUserOutputFields, groupByFields []string) (*AggregationFieldMap, error) {
+	return p.OrderedFieldMap(originalUserOutputFields, groupByFields, len(originalUserOutputFields))
+}
+
+// OrderedFieldMap binds sort expressions after the visible projection. Only
+// returned columns contribute to the output size and response metadata.
+func (p *AggregationPlan) OrderedFieldMap(originalUserOutputFields, groupByFields []string, visible int) (*AggregationFieldMap, error) {
 	numGroupingKeys := len(groupByFields)
 
 	groupByFieldMap := make(map[string]int, len(groupByFields))
@@ -518,70 +415,80 @@ func NewAggregationFieldMap(originalUserOutputFields []string, groupByFields []s
 		groupByFieldMap[field] = i
 	}
 
-	// Build a map from originalName to all indices (for avg, this will include both sum and count indices)
-	aggFieldMap := make(map[string][]int, len(aggs))
-	scalarIndex := numGroupingKeys
-	for _, agg := range aggs {
-		if _, ok := agg.(*PercentileAggregate); ok {
-			continue
-		}
-		originalName := agg.OriginalName()
-		idx := scalarIndex
-		scalarIndex++
-
-		// Check if this aggregate is part of an avg or variance aggregation
-		var partial bool
-		switch a := agg.(type) {
-		case *SumAggregate:
-			partial = a.partial
-		case *CountAggregate:
-			partial = a.partial
-		case *varianceSlotAggregate:
-			partial = true
-		}
-
-		if partial {
-			// For avg and variance aggregates, all state columns share the same originalName
-			// Add this index to the list for this originalName
-			aggFieldMap[originalName] = append(aggFieldMap[originalName], idx)
-		} else {
-			// For non-avg aggregates, each originalName maps to a single index
-			aggFieldMap[originalName] = []int{idx}
+	// ReduceForFinal keeps batch states out of the physical columns, so renumber
+	// the scalar refs. Logical positions stay separate from these refs.
+	scalar := p.executor
+	var batchOutputs []aggregateOutputBinding
+	batchNames := make(map[string]int)
+	batchIndices := make(map[any]int)
+	for _, b := range p.executor.outputs {
+		if op, deferred := b.operator.(deferredAggregate); deferred {
+			key := op.resultKey()
+			idx, ok := batchIndices[key]
+			if !ok {
+				idx = len(batchOutputs)
+				batchIndices[key] = idx
+				batchOutputs = append(batchOutputs, b)
+			}
+			batchNames[b.operator.OriginalName()] = idx
 		}
 	}
-
-	percentiles := make([]*PercentileAggregate, 0)
-	percentileSlots := make([]int, 0)
-	physicalSlot := 0
-	physicalPercentileSlots := make(map[int64]int)
-	for _, aggregate := range aggs {
-		percentile, ok := aggregate.(*PercentileAggregate)
-		if !ok {
-			physicalSlot++
-			continue
+	if len(batchOutputs) > 0 {
+		// Preserve the committed physical layout, including private allocations.
+		scalar = &Core{outputs: make([]aggregateOutputBinding, 0, len(p.executor.outputs)-len(batchOutputs))}
+		positions := make([]uint32, len(p.Physical))
+		for i, plan := range p.executor.plans {
+			if plan.operator.retain == nil {
+				positions[i] = uint32(scalar.width)
+				scalar.width++
+			}
 		}
-		slot, exists := physicalPercentileSlots[percentile.fieldID]
-		if !exists {
-			slot = physicalSlot
-			physicalPercentileSlots[percentile.fieldID] = slot
-			physicalSlot++
+		for _, b := range p.executor.outputs {
+			if _, deferred := b.operator.(deferredAggregate); deferred {
+				continue
+			}
+			b.columns = projectRefs(b.columns, positions)
+			scalar.outputs = append(scalar.outputs, b)
 		}
-		if _, exists := aggFieldMap[percentile.originalName]; exists {
-			continue
-		}
-		aggFieldMap[percentile.originalName] = []int{scalarIndex + len(percentiles)}
-		percentiles = append(percentiles, percentile)
-		percentileSlots = append(percentileSlots, slot)
 	}
-	userOriginalOutputFieldIdxes := make([][]int, len(originalUserOutputFields))
+	positions := make(map[string]int)
+	for i, b := range scalar.outputs {
+		name := CanonicalExpression(b.operator.OriginalName())
+		if _, ok := positions[name]; ok {
+			return nil, merr.WrapErrServiceInternalMsg("duplicate aggregate plan for %s", name)
+		}
+		positions[name] = numGroupingKeys + i
+	}
+	for name, i := range batchNames {
+		positions[name] = numGroupingKeys + len(scalar.outputs) + i
+	}
+	batch, err := bindBatchFinalizer(batchOutputs)
+	if err != nil {
+		return nil, err
+	}
+
+	var minRowBytes int64
+	resultPositions := make([]int, len(originalUserOutputFields))
 	for i, outputField := range originalUserOutputFields {
 		outputField = strings.TrimSpace(outputField)
 		if idx, exist := groupByFieldMap[outputField]; exist {
 			// Group by field maps to a single index
-			userOriginalOutputFieldIdxes[i] = []int{idx}
-		} else if indices, exist := aggFieldMap[outputField]; exist {
-			// Aggregate field may map to multiple indices (for avg: sum and count)
-			userOriginalOutputFieldIdxes[i] = indices
+			resultPositions[i] = idx
+			if i < visible {
+				minRowBytes++
+			}
+		} else if idx, exist := positions[CanonicalExpression(outputField)]; exist {
+			resultPositions[i] = idx
+			if i >= visible {
+				continue
+			}
+			// Count repeated projections even when they share physical states.
+			pos := idx - numGroupingKeys
+			if pos < len(scalar.outputs) {
+				minRowBytes += scalar.outputs[pos].operator.MinOutputBytesPerRow()
+			} else {
+				minRowBytes += batchOutputs[pos-len(scalar.outputs)].operator.MinOutputBytesPerRow()
+			}
 		} else {
 			// Field is neither a group_by field nor an aggregation — reject early.
 			// This covers two cases:
@@ -603,153 +510,70 @@ func NewAggregationFieldMap(originalUserOutputFields []string, groupByFields []s
 		}
 	}
 
+	// Keep the original binding even if a caller later reorders its request.
+	physical := make([]*planpb.Aggregate, len(p.Physical))
+	for i, col := range p.Physical {
+		physical[i] = proto.Clone(col).(*planpb.Aggregate)
+	}
 	return &AggregationFieldMap{
-		userOriginalOutputFields:     originalUserOutputFields,
-		userOriginalOutputFieldIdxes: userOriginalOutputFieldIdxes,
-		percentiles:                  percentiles,
-		percentileSlots:              percentileSlots,
+		minRowBytes:              minRowBytes,
+		maxOutputSize:            paramtable.Get().QuotaConfig.MaxOutputSize.GetAsInt64(),
+		core:                     scalar,
+		physical:                 physical,
+		resultPositions:          resultPositions[:visible],
+		OrderPositions:           resultPositions[visible:],
+		batchWidth:               len(batchOutputs),
+		keyCount:                 numGroupingKeys,
+		userOriginalOutputFields: originalUserOutputFields[:visible],
+		batchFinalizer:           batch,
 	}, nil
 }
 
-// Finalize builds the user output fields from the reduced state columns: avg
-// from sum and count, a variance function from count and m2, and any other
-// field from its single column.
-func (aggMap *AggregationFieldMap) Finalize(cols []*schemapb.FieldData) ([]*schemapb.FieldData, error) {
-	out := make([]*schemapb.FieldData, aggMap.Count())
-	for i, idxs := range aggMap.userOriginalOutputFieldIdxes {
-		name := aggMap.userOriginalOutputFields[i]
-		_, op, _ := MatchAggregationExpression(name)
-		variance := op == kVarPop || op == kVarSamp || op == kStddevPop || op == kStddevSamp
-		var fd *schemapb.FieldData
-		var err error
-		switch {
-		case op == kAvg && len(idxs) == 2:
-			fd, err = ComputeAvgFromSumAndCount(cols[idxs[0]], cols[idxs[1]])
-		case variance && len(idxs) == 3:
-			fd, err = ComputeVarianceFromCountAndM2(op, cols[idxs[1]], cols[idxs[2]])
-		case op != kAvg && !variance && len(idxs) == 1:
-			fd = cols[idxs[0]]
-		default:
-			err = merr.WrapErrServiceInternalMsg("output field %s has %d state columns", name, len(idxs))
-		}
-		if err != nil {
-			return nil, merr.Wrapf(err, "failed to finalize output field %s", name)
-		}
-		fd.FieldName = name
-		out[i] = fd
-	}
-	return out, nil
+// bindKey binds the incoming and accumulated key columns once per batch.
+// Group identity never depends on an aggregate's representation.
+type keyBinding struct {
+	equal  func(int, int) bool
+	append func(int)
 }
 
-// ComputeAvgFromSumAndCount computes average from sum and count field data.
-// It takes sumFieldData and countFieldData, computes avg = sum / count for each row,
-// and returns a new Double FieldData containing the average values.
-func ComputeAvgFromSumAndCount(sumFieldData *schemapb.FieldData, countFieldData *schemapb.FieldData) (*schemapb.FieldData, error) {
-	if sumFieldData == nil || countFieldData == nil {
-		return nil, merr.WrapErrServiceInternalMsg("sumFieldData and countFieldData cannot be nil")
-	}
-
-	sumType := sumFieldData.GetType()
-	countType := countFieldData.GetType()
-
-	if countType != schemapb.DataType_Int64 {
-		return nil, merr.WrapErrParameterInvalidMsg("count field must be Int64 type, got %s", countType.String())
-	}
-
-	countData := countFieldData.GetScalars().GetLongData().GetData()
-
-	// Create result FieldData with Double type
-	result := &schemapb.FieldData{
-		Type: schemapb.DataType_Double,
-		Field: &schemapb.FieldData_Scalars{
-			Scalars: &schemapb.ScalarField{
-				Data: &schemapb.ScalarField_DoubleData{
-					DoubleData: &schemapb.DoubleArray{},
-				},
-			},
+func keyOf[T comparable](in []T, valid []bool, out *[]T, f *schemapb.FieldData) keyBinding {
+	outValid := typeutil.GetFieldDataValidData(f)
+	return keyBinding{
+		equal: func(row, g int) bool {
+			ok := validAt(valid, row)
+			return ok == outValid[g] && (!ok || in[row] == (*out)[g])
+		},
+		append: func(row int) {
+			ok := validAt(valid, row)
+			var x T
+			if ok {
+				x = in[row]
+			}
+			*out = append(*out, x)
+			outValid = append(outValid, ok)
+			typeutil.SetFieldDataValidData(f, outValid)
 		},
 	}
+}
 
-	sumValid := typeutil.GetFieldDataValidData(sumFieldData)
-	countValid := typeutil.GetFieldDataValidData(countFieldData)
-	var values []float64
-	var validity []bool
-	var err error
-	switch sumType {
-	case schemapb.DataType_Int64:
-		values, validity, err = computeAvgValues(sumFieldData.GetScalars().GetLongData().GetData(), countData, sumValid, countValid)
-	case schemapb.DataType_Double:
-		values, validity, err = computeAvgValues(sumFieldData.GetScalars().GetDoubleData().GetData(), countData, sumValid, countValid)
+func bindKey(a FieldAccessor, f *schemapb.FieldData) keyBinding {
+	x := f.GetScalars()
+	switch a := a.(type) {
+	case *Int32FieldAccessor:
+		return keyOf(a.vals, a.validData, &x.GetIntData().Data, f)
+	case *Int64FieldAccessor:
+		return keyOf(a.vals, a.validData, &x.GetLongData().Data, f)
+	case *TimestamptzFieldAccessor:
+		return keyOf(a.vals, a.validData, &x.GetTimestamptzData().Data, f)
+	case *Float32FieldAccessor:
+		return keyOf(a.vals, a.validData, &x.GetFloatData().Data, f)
+	case *Float64FieldAccessor:
+		return keyOf(a.vals, a.validData, &x.GetDoubleData().Data, f)
+	case *StringFieldAccessor:
+		return keyOf(a.vals, a.validData, &x.GetStringData().Data, f)
+	case *BoolFieldAccessor:
+		return keyOf(a.vals, a.validData, &x.GetBoolData().Data, f)
 	default:
-		return nil, merr.WrapErrParameterInvalidMsg("unsupported sum field type for avg computation: %s", sumType.String())
+		return keyBinding{}
 	}
-	if err != nil {
-		return nil, err
-	}
-	result.GetScalars().GetDoubleData().Data = values
-	typeutil.SetFieldDataValidData(result, validity)
-	return result, nil
-}
-
-// ComputeVarianceFromCountAndM2 finalizes var_pop, var_samp, stddev_pop or
-// stddev_samp from the reduced count and m2 columns of a variance aggregate.
-// Rows with no values, or with 1 value for the sample functions, are NULL.
-func ComputeVarianceFromCountAndM2(op string, countFieldData *schemapb.FieldData,
-	m2FieldData *schemapb.FieldData,
-) (*schemapb.FieldData, error) {
-	counts := countFieldData.GetScalars().GetLongData().GetData()
-	m2s := m2FieldData.GetScalars().GetDoubleData().GetData()
-	m2Valid := typeutil.GetFieldDataValidData(m2FieldData)
-	if countFieldData.GetType() != schemapb.DataType_Int64 || m2FieldData.GetType() != schemapb.DataType_Double ||
-		len(counts) != len(m2s) {
-		return nil, merr.WrapErrServiceInternalMsg("invalid variance state: count %s with %d rows, m2 %s with %d rows",
-			countFieldData.GetType(), len(counts), m2FieldData.GetType(), len(m2s))
-	}
-	sample := op == kVarSamp || op == kStddevSamp
-	data := make([]float64, len(counts))
-	valid := make([]bool, len(counts))
-	for i, n := range counts {
-		if n == 0 || (sample && n == 1) {
-			continue
-		}
-		if n < 0 || !(m2s[i] >= 0) || (len(m2Valid) > 0 && !m2Valid[i]) {
-			return nil, merr.WrapErrServiceInternalMsg("invalid variance state at row %d: count %d, m2 %v", i, n, m2s[i])
-		}
-		denom := float64(n)
-		if sample {
-			denom--
-		}
-		data[i], valid[i] = m2s[i]/denom, true
-		if op == kStddevPop || op == kStddevSamp {
-			data[i] = math.Sqrt(data[i])
-		}
-	}
-	result := &schemapb.FieldData{
-		Type: schemapb.DataType_Double,
-		Field: &schemapb.FieldData_Scalars{
-			Scalars: &schemapb.ScalarField{
-				Data: &schemapb.ScalarField_DoubleData{DoubleData: &schemapb.DoubleArray{Data: data}},
-			},
-		},
-	}
-	typeutil.SetFieldDataValidData(result, valid)
-	return result, nil
-}
-
-func computeAvgValues[T int64 | float64](sums []T, counts []int64, sumValid, countValid []bool) ([]float64, []bool, error) {
-	if len(sums) != len(counts) {
-		return nil, nil, merr.WrapErrParameterInvalidMsg("sum and count field data must have the same length, got sum:%d, count:%d", len(sums), len(counts))
-	}
-	values := make([]float64, len(counts))
-	validity := make([]bool, len(counts))
-	for i, count := range counts {
-		// Match terminateAvg: a group with no contributors has no average.
-		// Keep its row and a dense placeholder; validity distinguishes it from 0.
-		if count == 0 || (len(sumValid) > 0 && !sumValid[i]) || (len(countValid) > 0 && !countValid[i]) {
-			continue
-		}
-		values[i] = float64(sums[i]) / float64(count)
-		validity[i] = true
-	}
-	return values, validity, nil
 }

@@ -49,6 +49,12 @@ enum	milvus.proto.milvus.WriteCondition.MissingRowPolicy.SKIP_IF_MISSING
 enum	milvus.proto.milvus.WriteCondition.Op.GT
 enum	milvus.proto.milvus.WriteCondition.Op.GTE
 enum	milvus.proto.milvus.WriteCondition.Op.OP_UNSPECIFIED
+enum	milvus.proto.plan.AggregateMergeRule.Function.ADD
+enum	milvus.proto.plan.AggregateMergeRule.Function.MAXIMUM
+enum	milvus.proto.plan.AggregateMergeRule.Function.MINIMUM
+enum	milvus.proto.plan.AggregateMergeRule.Function.PERCENTILE
+enum	milvus.proto.plan.AggregateMergeRule.Function.UNKNOWN
+enum	milvus.proto.plan.AggregateMergeRule.Function.VARIANCE
 enum	milvus.proto.plan.AggregateOp.avg
 enum	milvus.proto.plan.AggregateOp.count
 enum	milvus.proto.plan.AggregateOp.m2
@@ -317,10 +323,6 @@ field	milvus.proto.milvus.BatchUpdateManifestRequest.collection_name
 field	milvus.proto.milvus.BatchUpdateManifestRequest.db_name
 field	milvus.proto.milvus.BatchUpdateManifestRequest.field_names
 field	milvus.proto.milvus.BatchUpdateManifestRequest.items
-field	milvus.proto.milvus.CalcDistanceRequest.base
-field	milvus.proto.milvus.CalcDistanceRequest.op_left
-field	milvus.proto.milvus.CalcDistanceRequest.op_right
-field	milvus.proto.milvus.CalcDistanceRequest.params
 field	milvus.proto.milvus.CancelRequestsRequest.base
 field	milvus.proto.milvus.CancelRequestsRequest.reason
 field	milvus.proto.milvus.CancelRequestsRequest.request_ids
@@ -951,12 +953,6 @@ field	milvus.proto.milvus.UserEntity.name
 field	milvus.proto.milvus.UserInfo.password
 field	milvus.proto.milvus.UserInfo.roles
 field	milvus.proto.milvus.UserInfo.user
-field	milvus.proto.milvus.VectorIDs.collection_name
-field	milvus.proto.milvus.VectorIDs.field_name
-field	milvus.proto.milvus.VectorIDs.id_array
-field	milvus.proto.milvus.VectorIDs.partition_names
-field	milvus.proto.milvus.VectorsArray.data_array
-field	milvus.proto.milvus.VectorsArray.id_array
 field	milvus.proto.milvus.WriteCondition.field
 field	milvus.proto.milvus.WriteCondition.on_missing
 field	milvus.proto.milvus.WriteCondition.op
@@ -967,8 +963,12 @@ field	milvus.proto.msg.MsgPosition.msgID
 field	milvus.proto.msg.MsgPosition.timestamp
 field	milvus.proto.plan.Aggregate.field_id
 field	milvus.proto.plan.Aggregate.input_type
+field	milvus.proto.plan.Aggregate.merge_rule
 field	milvus.proto.plan.Aggregate.op
 field	milvus.proto.plan.Aggregate.percentile
+field	milvus.proto.plan.AggregateMergeRule.function
+field	milvus.proto.plan.AggregateMergeRule.read_refs
+field	milvus.proto.plan.AggregateMergeRule.write_refs
 field	milvus.proto.plan.Array.array
 field	milvus.proto.plan.Array.element_type
 field	milvus.proto.plan.Array.same_type
@@ -1090,6 +1090,7 @@ field	milvus.proto.plan.PlanNode.scorers
 field	milvus.proto.plan.PlanNode.vector_anns
 field	milvus.proto.plan.PlanOption.collect_feature_bits
 field	milvus.proto.plan.PlanOption.expr_use_json_stats
+field	milvus.proto.plan.PlanOption.resolved_timezone
 field	milvus.proto.plan.QueryInfo.bm25_avgdl
 field	milvus.proto.plan.QueryInfo.group_by_field_id
 field	milvus.proto.plan.QueryInfo.group_by_field_ids

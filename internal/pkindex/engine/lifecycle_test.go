@@ -518,3 +518,59 @@ func TestInstallCommittedLeavesStateOnOpenFailure(t *testing.T) {
 	assert.Equal(t, 1, e.Stats().CommittedTables)
 	requireSegment(t, e, pk(1), 10)
 }
+
+func TestReset(t *testing.T) {
+	ctx := context.Background()
+	e := newTestEngine(t)
+	dir := t.TempDir()
+
+	// Populate committed, frozen, and active generations.
+	tables := []CommittedTable{buildCommitted(t, dir, 1, map[int64][]byte{1: entry(1)})}
+	require.NoError(t, e.InstallCommitted(ctx, tables))
+	require.NoError(t, e.Write(ctx, []Mutation{put(pk(2), 2)}))
+	frozenGen, err := e.RotateGeneration(ctx)
+	require.NoError(t, err)
+	require.NoError(t, e.Write(ctx, []Mutation{put(pk(3), 3)}))
+
+	require.NoError(t, e.Reset(ctx))
+	for _, k := range []int64{1, 2, 3} {
+		assert.Nil(t, getOne(t, e, pk(k)), "key %d", k)
+	}
+	assert.Empty(t, e.FrozenGenerations())
+	s := e.Stats()
+	assert.Zero(t, s.CommittedTables)
+	assert.Zero(t, s.FrozenGenerations)
+
+	// Handover steps started before Reset find their generation gone.
+	require.ErrorIs(t, e.InstallCommitted(ctx, tables, frozenGen), ErrNotFrozen)
+	assert.Zero(t, e.Stats().CommittedTables, "a failed install changes nothing")
+	require.ErrorIs(t, e.DropFrozen(ctx, frozenGen), ErrNotFrozen)
+	_, err = e.StageFrozen(ctx, frozenGen)
+	require.ErrorIs(t, err, ErrNotFrozen)
+
+	// Engine accepts writes after reset.
+	require.NoError(t, e.Write(ctx, []Mutation{put(pk(4), 4)}))
+	requireSegment(t, e, pk(4), 4)
+
+	// Reopening brings back none of the retired generations.
+	cfg := e.cfg
+	require.NoError(t, e.Close())
+	reopened, err := Open(ctx, cfg)
+	require.NoError(t, err)
+	t.Cleanup(func() { reopened.Close() })
+	for _, k := range []int64{1, 2, 3} {
+		assert.Nil(t, getOne(t, reopened, pk(k)), "key %d", k)
+	}
+	assert.Empty(t, reopened.FrozenGenerations())
+	ents, err := os.ReadDir(cfg.Dir)
+	require.NoError(t, err)
+	for _, ent := range ents {
+		assert.NotContains(t, ent.Name(), retiredDirPrefix, "a retired generation stays on disk")
+	}
+}
+
+func TestResetOfAClosedEngineFails(t *testing.T) {
+	e := newTestEngine(t)
+	require.NoError(t, e.Close())
+	require.ErrorIs(t, e.Reset(context.Background()), ErrClosed)
+}

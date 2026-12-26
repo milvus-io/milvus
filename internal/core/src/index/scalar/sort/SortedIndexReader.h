@@ -16,6 +16,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -38,6 +39,7 @@
 #include "index/contracts/query/IScalarPredicateReader.h"
 #include "index/contracts/query/IScalarValueReader.h"
 #include "index/scalar/sort/IndexStructure.h"
+#include "index/scalar/sort/SortedMembership.h"
 #include "index/scalar/sort/SortedStringPostingList.h"
 
 // Numeric and string indexes share one public reader. Their distinct persisted
@@ -98,8 +100,14 @@ class SortedStringOffsetTable {
     Scan(const uint8_t* table, size_t count);
 
     // Returns the true section offset of entry `index` from its stored value.
+    // Defined inline: queries unwrap one offset per value they visit.
     uint64_t
-    Unwrap(size_t index, uint32_t stored) const;
+    Unwrap(size_t index, uint32_t stored) const {
+        const auto wraps = static_cast<uint64_t>(
+            std::upper_bound(wraps_.begin(), wraps_.end(), index) -
+            wraps_.begin());
+        return static_cast<uint64_t>(stored) + (wraps << 32);
+    }
 
     size_t
     WrapCount() const {
@@ -155,6 +163,35 @@ class SortedStringLayout {
 
 namespace sorted_reader_detail {
 
+// Scanning the row -> position map is one sequential pass with a fixed cost
+// per row, cheaper than a raw column scan at any selectivity. Writing matched
+// rows one at a time grows with the match: a random bit write per row, plus a
+// posting lookup per string value that costs a few row writes. These limits
+// are not a tuned crossover; they cap the per-row path at a small multiple of
+// one scan on any machine. Deciding reads O(1) entries for numeric data and
+// packed strings, the layout every loaded index uses. Scan
+// once the work of writing, in row units, exceeds count / divisor.
+inline constexpr size_t kNumericScanDivisor = 16;
+inline constexpr size_t kStringScanDivisor = 32;
+inline constexpr size_t kStringPostingWeight = 4;
+
+// IN values that are not adjacent in sorted order match several position
+// ranges, one vectorized scan each, so the budget grows with the scan count.
+// A scalar lookup per row costs about as much as writing every row, so it
+// never pays.
+inline bool
+NumericScanPays(size_t count, size_t matched, size_t scans) {
+    return scans <= kNumericScanDivisor &&
+           matched > scans * (count / kNumericScanDivisor);
+}
+
+inline bool
+StringScanPays(size_t count, size_t postings, size_t rows, size_t scans = 1) {
+    return scans <= kStringScanDivisor &&
+           postings * kStringPostingWeight + rows >
+               scans * (count / kStringScanDivisor);
+}
+
 struct SortedReaderState {
     std::shared_ptr<const TargetBitmap> valid_bitset;
     const int32_t* idx_to_offsets{nullptr};
@@ -162,6 +199,16 @@ struct SortedReaderState {
     std::shared_ptr<const void> idx_to_offsets_owner;
     size_t idx_to_offsets_heap_bytes{0};
     size_t idx_to_offsets_file_bytes{0};
+    // Null rows hold positions other than -1 in idx_to_offsets: older numeric
+    // builders left them at 0 or out of range. Set only for a file-backed
+    // map, which the loader keeps read-only as persisted; in a heap map the
+    // loader resets those rows to -1 and leaves this unset. A positive
+    // position scan of a flagged map also matches null rows, so the numeric
+    // storage view masks those scan results, and only those, with validity.
+    // The current builders write -1 and never set this, so it is never set
+    // for blocked forward cells (engine 7), which only they write, nor for
+    // strings.
+    bool nulls_hold_positions{false};
     size_t total_num_rows{0};
     DataType value_type{DataType::NONE};
     bool nested{false};
@@ -184,14 +231,28 @@ class SortedStorageView {
     explicit SortedStorageView(OpenArgs args);
 
     // Rows holding any of `values` (match), or valid rows holding none of
-    // them (!match). `positions` is as for Range.
+    // them (!match). `positions` and `nulls_hold_positions` are as for Range.
     TargetBitmap
     Membership(size_t count,
                const TargetBitmap& validity,
                const int32_t* positions,
+               bool nulls_hold_positions,
                size_t n,
                const T* values,
                bool match) const;
+
+    void
+    MarkMembership(TargetBitmap& result,
+                   size_t n,
+                   const T* values,
+                   bool match) const;
+
+    template <typename Queries, typename Visit>
+    void
+    VisitMatches(const Queries& keys, Visit visit) const {
+        detail::VisitSortedMatchRanges(
+            data_.data, data_.data + data_.size, keys, visit);
+    }
 
     // O(log n) point membership without materializing a full-row bitmap
     // (SORTED-equivalent PK lookup, design 20261119).
@@ -204,12 +265,23 @@ class SortedStorageView {
     std::pair<std::vector<int64_t>, bool>
     FindFirstN(int64_t limit, const BitsetTypeView& bitset) const;
 
+    // Append in global key order. Return true only for another distinct
+    // passing key beyond cap. Numeric duplicates can span adjacent cells.
+    bool
+    AppendPkOffsets(const BitsetTypeView& mask,
+                    size_t cap,
+                    std::vector<int64_t>& rows,
+                    std::optional<T>& tail) const;
+
     // `positions` is the row -> position map (SortedReaderState
     // idx_to_offsets) when every row has at most one value, else nullptr.
+    // `nulls_hold_positions` is SortedReaderState::nulls_hold_positions; when
+    // set, a result scanned from `positions` is masked with `validity`.
     TargetBitmap
     Range(size_t count,
           const TargetBitmap& validity,
           const int32_t* positions,
+          bool nulls_hold_positions,
           const T& value,
           CompareOp op) const;
 
@@ -217,10 +289,17 @@ class SortedStorageView {
     Range(size_t count,
           const TargetBitmap& validity,
           const int32_t* positions,
+          bool nulls_hold_positions,
           const T& lo,
           bool lo_inc,
           const T& hi,
           bool hi_inc) const;
+
+    size_t
+    Bound(const T& key, bool upper) const;
+
+    void
+    MarkRange(TargetBitmap& result, size_t first, size_t end, bool set) const;
 
     T
     ValueAt(size_t index) const;
@@ -243,6 +322,7 @@ class SortedStorageView {
     SelectPositions(size_t count,
                     const TargetBitmap& validity,
                     const int32_t* positions,
+                    bool nulls_hold_positions,
                     const IndexStructure<T>* first,
                     const IndexStructure<T>* last) const;
 
@@ -259,14 +339,36 @@ class SortedStorageView<std::string_view> {
     explicit SortedStorageView(OpenArgs args);
 
     // Rows holding any of `values` (match), or valid rows holding none of
-    // them (!match). `positions` is as for Range.
+    // them (!match). `positions` and the unused flag are as for Range.
     TargetBitmap
     Membership(size_t count,
                const TargetBitmap& validity,
                const int32_t* positions,
+               bool nulls_hold_positions,
                size_t n,
                const std::string_view* values,
                bool match) const;
+
+    void
+    MarkMembership(TargetBitmap& result,
+                   size_t n,
+                   const std::string_view* values,
+                   bool match) const;
+
+    template <typename Queries, typename Visit>
+    void
+    VisitMatches(const Queries& keys, Visit visit) const {
+        detail::VisitOrderedMatches(
+            layout_->UniqueCount(),
+            keys,
+            [&](size_t i) { return layout_->Value(i); },
+            [&](size_t i, auto) { visit(i, i + 1); });
+    }
+
+    size_t
+    PostingRows(size_t begin, size_t end) const {
+        return layout_->PostingRows(begin, end);
+    }
 
     // O(log n) point membership without materializing a full-row bitmap
     // (SORTED-equivalent PK lookup, design 20261119).
@@ -277,12 +379,23 @@ class SortedStorageView<std::string_view> {
     std::pair<std::vector<int64_t>, bool>
     FindFirstN(int64_t limit, const BitsetTypeView& bitset) const;
 
+    // Append in global key order. Return true only for another distinct
+    // passing key beyond cap. Numeric duplicates can span adjacent cells.
+    bool
+    AppendPkOffsets(const BitsetTypeView& mask,
+                    size_t cap,
+                    std::vector<int64_t>& rows,
+                    std::optional<std::string>& tail) const;
+
     // `positions` is the row -> unique value ordinal map (SortedReaderState
     // idx_to_offsets) when every row has at most one value, else nullptr.
+    // `nulls_hold_positions` keeps the numeric view's signature and is
+    // unused: the loader never sets it for strings.
     TargetBitmap
     Range(size_t count,
           const TargetBitmap& validity,
           const int32_t* positions,
+          bool nulls_hold_positions,
           const std::string_view& value,
           CompareOp op) const;
 
@@ -290,10 +403,17 @@ class SortedStorageView<std::string_view> {
     Range(size_t count,
           const TargetBitmap& validity,
           const int32_t* positions,
+          bool nulls_hold_positions,
           const std::string_view& lo,
           bool lo_inc,
           const std::string_view& hi,
           bool hi_inc) const;
+
+    size_t
+    Bound(const std::string_view& key, bool upper) const;
+
+    void
+    MarkRange(TargetBitmap& result, size_t first, size_t end, bool set) const;
 
     std::string_view
     ValueAt(size_t index) const;
@@ -307,17 +427,12 @@ class SortedStorageView<std::string_view> {
     int64_t
     FileUsage() const;
 
-    TargetBitmap
-    PatternMatch(size_t count, std::string_view pattern, PatternOp op) const;
+    void
+    MarkPattern(TargetBitmap& result,
+                std::string_view pattern,
+                PatternOp op) const;
 
  private:
-    // Rows whose values have unique ordinals [begin, end).
-    TargetBitmap
-    SelectValues(size_t count,
-                 const int32_t* positions,
-                 size_t begin,
-                 size_t end) const;
-
     std::shared_ptr<const SortedStringLayout> layout_;
 };
 
@@ -337,6 +452,7 @@ struct SortedIndexStorage {
     CellByteSize() const;
 
     sorted_reader_detail::SortedReaderState state;
+    ValidityKind validity_kind;
     sorted_reader_detail::SortedStorageView<T> values;
     std::shared_ptr<const TargetBitmap> json_exists;
 };
@@ -355,6 +471,11 @@ class SortedIndex final : public IIndex,
         std::shared_ptr<cachinglayer::CacheSlot<SortedIndexStorage<T>>> slot,
         IndexMetadata metadata);
 
+    SortedIndex(
+        std::shared_ptr<cachinglayer::CacheSlot<SortedIndexStorage<T>>> slot,
+        IndexMetadata metadata,
+        cachinglayer::cid_t cell);
+
     IndexMetadata
     Metadata() const override;
 
@@ -367,12 +488,14 @@ class SortedIndex final : public IIndex,
  private:
     friend class SortedIndexReader<T>;
     friend class JsonPathIndex;
+    friend class SortedIndexLoader;
     std::shared_ptr<const SortedIndexStorage<T>>
     PinStorage(milvus::OpContext* op_ctx) const;
 
     struct CachedStorage {
         std::shared_ptr<cachinglayer::CacheSlot<SortedIndexStorage<T>>> slot;
         IndexMetadata metadata;
+        cachinglayer::cid_t cell;
     };
     std::variant<std::shared_ptr<const SortedIndexStorage<T>>, CachedStorage>
         storage_;
@@ -449,6 +572,13 @@ class SortedIndexReader final
     TargetBitmap
     IsNotNull() const override;
 
+    std::optional<BitmapValidity>
+    SharedValidity() const override {
+        const auto& storage = GetStorage();
+        return BitmapValidity::Share(storage->validity_kind,
+                                     storage->state.valid_bitset);
+    }
+
  private:
     friend class SortedIndex<T>;
     SortedIndexReader(std::shared_ptr<const SortedIndex<T>> index,
@@ -462,8 +592,9 @@ class SortedIndexReader final
     TargetBitmap
     PatternMatchImpl(std::string_view pattern, PatternOp op) const {
         const auto& storage = GetStorage();
-        return storage->values.PatternMatch(
-            storage->state.total_num_rows, pattern, op);
+        TargetBitmap result(storage->state.total_num_rows, false);
+        storage->values.MarkPattern(result, pattern, op);
+        return result;
     }
 
     const std::shared_ptr<const SortedIndexStorage<T>>&

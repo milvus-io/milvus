@@ -101,17 +101,15 @@ func (q *ReplicaQueries) tryCaptureFromWriter(ctx context.Context, meta *viewpb.
 	}
 
 	q.events.Lock()
-	defer q.events.Unlock()
 	if err := q.waitForWALLocked(ctx, snap.frontier); err != nil {
+		q.events.Unlock()
 		return true, err
 	}
-	var delta []message.ImmutableMessage
-	if q.through > snap.observed {
-		delta, err = cursor.WindowAfter(snap.observed, q.through)
-		if err != nil {
-			return true, err
-		}
+	delta, err := q.catchUpDeltaLocked(ctx, cursor, snap.observed, meta.Vchannel, nil)
+	if err != nil {
+		return true, err
 	}
+	defer q.events.Unlock()
 	// Use the same schema, partition, seal and per-assignment checkpoint rules
 	// as catalog replay. Txn inserts inherit the outer message's commit tick.
 	view, err := buildReplicaView(ctx, meta, snap.vc, snap.segments, delta, q.through)

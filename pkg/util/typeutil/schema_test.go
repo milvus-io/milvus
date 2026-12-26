@@ -421,6 +421,43 @@ func TestSchema_GetVectorFieldSchemas(t *testing.T) {
 	})
 }
 
+func TestSchemaHelperTopLevelFields(t *testing.T) {
+	schema := &schemapb.CollectionSchema{
+		Fields: []*schemapb.FieldSchema{
+			{FieldID: 100, Name: "id", DataType: schemapb.DataType_Int64},
+			{FieldID: 101, Name: "flag", DataType: schemapb.DataType_Bool},
+		},
+		StructArrayFields: []*schemapb.StructArrayFieldSchema{{
+			FieldID: 200, Name: "items", Fields: []*schemapb.FieldSchema{
+				{FieldID: 201, Name: "items[value]", DataType: schemapb.DataType_Int64},
+			},
+		}},
+	}
+	helper, err := CreateSchemaHelper(schema)
+	require.NoError(t, err)
+	fields := helper.TopLevelFields()
+	require.Len(t, fields, len(schema.Fields))
+	for i, field := range fields {
+		require.Same(t, schema.Fields[i], field)
+		resolved, err := helper.GetFieldFromID(field.GetFieldID())
+		require.NoError(t, err)
+		require.Same(t, field, resolved)
+	}
+	child, err := helper.GetFieldFromID(201)
+	require.NoError(t, err)
+	require.Same(t, schema.StructArrayFields[0].Fields[0], child)
+	require.NotContains(t, fields, child)
+
+	legacy, err := CreateSchemaHelper(&schemapb.CollectionSchema{
+		Fields: []*schemapb.FieldSchema{schema.Fields[0], child},
+	})
+	require.NoError(t, err)
+	require.True(t, legacy.HasStructArrayField("items"))
+	require.Len(t, legacy.TopLevelFields(), 2)
+	require.Same(t, child, legacy.TopLevelFields()[1])
+	require.True(t, IsStructSubField(child.GetName()))
+}
+
 func TestSchemaHelper_GetDynamicField(t *testing.T) {
 	t.Run("with_dynamic_schema", func(t *testing.T) {
 		sch := &schemapb.CollectionSchema{
@@ -5714,6 +5751,67 @@ func TestIsExternalCollection(t *testing.T) {
 	// schema with StructArrayField.ExternalField set is external
 	structOnlyNoExt.StructArrayFields[0].ExternalField = "raw_items"
 	assert.True(t, IsExternalCollection(structOnlyNoExt))
+}
+
+func TestFindFieldSchemaByID(t *testing.T) {
+	rowID := &schemapb.FieldSchema{FieldID: 0}
+	top := &schemapb.FieldSchema{FieldID: 101}
+	sub := &schemapb.FieldSchema{FieldID: 201}
+	last := &schemapb.FieldSchema{FieldID: 301}
+	schema := &schemapb.CollectionSchema{
+		Fields: []*schemapb.FieldSchema{nil, rowID, top, {FieldID: 101}},
+		StructArrayFields: []*schemapb.StructArrayFieldSchema{
+			nil,
+			{FieldID: 200, Fields: []*schemapb.FieldSchema{nil, {FieldID: 101}, sub}},
+			{FieldID: 300, Fields: []*schemapb.FieldSchema{{FieldID: 201}, last}},
+		},
+	}
+
+	assert.Nil(t, FindFieldSchemaByID(nil, 0))
+	assert.Nil(t, FindFieldSchemaByID(&schemapb.CollectionSchema{}, 0))
+	assert.Same(t, rowID, FindFieldSchemaByID(schema, 0))
+	assert.Same(t, top, FindFieldSchemaByID(schema, 101))
+	assert.Nil(t, FindFieldSchemaByID(schema, 200)) // Struct parents are not fields.
+	assert.Same(t, sub, FindFieldSchemaByID(schema, 201))
+	assert.Same(t, last, FindFieldSchemaByID(schema, 301))
+	assert.Nil(t, FindFieldSchemaByID(schema, 999))
+
+	var found *schemapb.FieldSchema
+	allocs := testing.AllocsPerRun(100, func() {
+		found = FindFieldSchemaByID(schema, 301)
+	})
+	assert.Same(t, last, found)
+	assert.Zero(t, allocs)
+}
+
+func BenchmarkFindFieldSchemaByID(b *testing.B) {
+	schema := &schemapb.CollectionSchema{
+		Fields: []*schemapb.FieldSchema{{FieldID: 0}, {FieldID: 1}, {FieldID: 100}, {FieldID: 101}},
+		StructArrayFields: []*schemapb.StructArrayFieldSchema{
+			{Fields: []*schemapb.FieldSchema{{FieldID: 200}, {FieldID: 201}}},
+		},
+	}
+	for _, tc := range []struct {
+		name string
+		id   int64
+	}{{"Top", 101}, {"Sub", 201}, {"Missing", 999}} {
+		b.Run(tc.name+"/FindFieldSchemaByID", func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				FindFieldSchemaByID(schema, tc.id)
+			}
+		})
+		b.Run(tc.name+"/GetAllFieldSchemas", func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				for _, field := range GetAllFieldSchemas(schema) {
+					if field.GetFieldID() == tc.id {
+						break
+					}
+				}
+			}
+		})
+	}
 }
 
 func TestNormalizeAndValidateExternalCollectionSchema(t *testing.T) {

@@ -17,6 +17,7 @@
 package chain
 
 import (
+	"slices"
 	"strings"
 
 	"github.com/apache/arrow/go/v17/arrow"
@@ -24,6 +25,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/parser/planparserv2"
 	"github.com/milvus-io/milvus/internal/util/function/chain/types"
+	"github.com/milvus-io/milvus/internal/util/schemautil"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -98,19 +100,40 @@ func (p *DataFrameInputPlan) PhysicalFieldNames() []string {
 	return names
 }
 
+// userVisibleSchema hides storage system columns from Search and QueryScan.
+// Proxy normally supplies an already filtered schema. Never mutate the original
+// schema or its field slice, which may be shared by concurrent requests.
+func userVisibleSchema(schema *schemapb.CollectionSchema) *schemapb.CollectionSchema {
+	isSystem := func(field *schemapb.FieldSchema) bool {
+		return common.IsSystemField(field.GetFieldID())
+	}
+	if !slices.ContainsFunc(schema.GetFields(), isSystem) {
+		return schema
+	}
+	visible := schemautil.ShallowSchema(schema)
+	visible.Fields = slices.DeleteFunc(slices.Clone(schema.Fields), isSystem)
+	return visible
+}
+
+// NewSchemaHelper builds the field lookup shared by input planning and
+// expression preparation. Runtime columns such as $score are bound separately.
+func NewSchemaHelper(schema *schemapb.CollectionSchema) (*typeutil.SchemaHelper, error) {
+	return typeutil.CreateSchemaHelper(userVisibleSchema(schema))
+}
+
 // CompileDataFrameInputPlan resolves schema-backed chain inputs and builds their physical fetch plan.
 func CompileDataFrameInputPlan(repr *ChainRepr, schema *schemapb.CollectionSchema) (*DataFrameInputPlan, error) {
 	if repr == nil {
 		return nil, merr.WrapErrParameterInvalidMsg("function chain repr is nil")
 	}
-	schemaHelper, err := typeutil.CreateSchemaHelper(schema)
+	schemaHelper, err := NewSchemaHelper(schema)
 	if err != nil {
 		return nil, merr.Wrap(err, "function chain input plan: create schema helper")
 	}
 	return CompileDataFrameInputPlanWithSchemaHelper(repr, schemaHelper)
 }
 
-// CompileDataFrameInputPlanWithSchemaHelper resolves inputs using an existing schema helper.
+// CompileDataFrameInputPlanWithSchemaHelper resolves inputs using a helper from NewSchemaHelper.
 func CompileDataFrameInputPlanWithSchemaHelper(
 	repr *ChainRepr,
 	schemaHelper *typeutil.SchemaHelper,

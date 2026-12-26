@@ -91,6 +91,7 @@ func (b *readSchemaBinding) Prepare(ctx context.Context, provider LoadInfoProvid
 		if err != nil {
 			return err
 		}
+		view.LoadFields = info.LoadFields
 		view.RequiredFields = info.RequiredFields
 		view.IndexInfos = info.IndexInfos
 	}
@@ -121,12 +122,15 @@ func (b *readSchemaBinding) Release() {
 }
 
 type readSchema struct {
-	mu          sync.Mutex
-	collection  *segcore.CCollection
-	functionKey string
-	refs        int // pool base reference plus native execution handles
-	owners      int // View guards, protected by pool.mu
-	key         collectionSchemaKey
+	requiredFields  map[int64]struct{} // nil for legacy views without a load scope
+	mu              sync.Mutex
+	collection      *segcore.CCollection
+	functionKey     string
+	refs            int // pool base reference plus native execution handles
+	owners          int // View guards, protected by pool.mu
+	key             collectionSchemaKey
+	fieldIndexOnce  sync.Once
+	fieldIndexTypes map[int64]*viewpb.FieldIndexTypes
 }
 
 func (p *readSchemaPool) acquire(ctx context.Context, view walview.VChannelWALView, version uint64) (*readSchema, error) {
@@ -149,6 +153,12 @@ func (p *readSchemaPool) acquire(ctx context.Context, view walview.VChannelWALVi
 		return nil, err
 	}
 	schema := &readSchema{collection: collection, refs: 1, owners: 1, key: key, functionKey: fmt.Sprintf("query-read/%d/%d/%d", key.collectionID, key.schemaVersion, readSchemaGeneration.Add(1))}
+	if view.RequiredFields != nil {
+		schema.requiredFields = make(map[int64]struct{}, len(view.RequiredFields))
+		for _, field := range view.RequiredFields {
+			schema.requiredFields[field.GetFieldId()] = struct{}{}
+		}
+	}
 	if err := function.GetManager().Alloc(view.CollectionID, schema.functionKey, view.Schema); err != nil {
 		collection.Release()
 		return nil, err
@@ -270,6 +280,14 @@ type readSchemaHandle struct {
 }
 
 func (h *readSchemaHandle) Collection() *segcore.CCollection { return h.schema.collection }
+func (h *readSchemaHandle) CanReadHitField(id int64) bool {
+	if h.schema.requiredFields == nil {
+		return true
+	}
+	_, loaded := h.schema.requiredFields[id]
+	return loaded
+}
+
 func (h *readSchemaHandle) SearchIdentity() snview.GrowingSearchIdentity {
 	return snview.GrowingSearchIdentity{Segment: h.Segment().RawPointer(), Collection: h.Collection(), Version: h.version}
 }

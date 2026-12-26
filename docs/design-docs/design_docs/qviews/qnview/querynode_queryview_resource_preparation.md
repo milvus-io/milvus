@@ -246,7 +246,7 @@ preparation uses a separate exponential sequence per View, starting at 100 ms
 and sharing the same doubling, jitter and hard 5 s limit. It spans the complete
 dependency attempt: a successful collection acquisition followed by a failed
 buffer preparation must not reset the delay. A new View starts a new sequence.
-Neither retry path has an elapsed-time cutoff while its requirement is live;
+Neither general retry path has an elapsed-time cutoff while its requirement is live;
 Release and context cancellation interrupt waits promptly. Every retry selects work from current
 requirements and accepted metadata; it does not indefinitely execute an
 obsolete captured target.
@@ -256,6 +256,60 @@ required data fail the affected preparation bindings through OnUnrecoverable.
 Unrelated successfully prepared resources remain referenced for reuse until
 Release. Withdrawal and shutdown cancel their own work without reporting a new
 preparation failure for a replacement View.
+
+Segment admission distinguishes outstanding loader reservations from sustained
+capacity rejection. The loader captures competing memory/disk reservations from
+the same `segmentLoadPacer` admission check on the in-process typed error. Only
+reservations in the rejected resource dimension extend the five-second quiet
+grace window. Continuous capacity rejection is bounded by a thirty-second
+admission window even with competing loads; a rejection observed after either
+applicable window fails the affected View through `OnUnrecoverable`. The window
+observes the complete preparation attempt, including admission inside physical
+loading (`PrepareLoad`/`Admit`/`Execute`) and inner checks such as eager
+Bloom-filter memory reservation. Inner checks that do not expose a
+competing-reservation snapshot use the bounded thirty-second contention window.
+Once admission is reached, successful preparation or an unrelated failure resets
+both windows. This does not classify capacity errors as Input errors or impose
+a timeout on metadata, I/O, or native loading. Fallback loader admission retains
+its existing merr code and carries the specific memory or disk reason as an
+in-process typed error.
+
+When sustained capacity rejection fails a View, QN reports every unprepared
+binding in that View with an active capacity rejection, including bindings
+still within their own retry windows. The single `OnUnrecoverable` callback
+carries one `SegmentPerparingFailure` per rejected Segment, ordered by Segment
+ID, with its latest rejection reason. `QueryViewOfQueryNode.failed_segments`
+excludes siblings that are catching up, already Ready, or never rejected.
+Memory, disk and caching-layer reservation rejection have separate reasons.
+Actual segment preparation returning `ErrSegcoreUnsupported` reports
+`UnsupportedCapability` immediately, without the reservation retry window. It
+identifies only the failing segment and retains already prepared siblings. The
+existing Unrecoverable transition drives Coord replanning; this report adds no
+client-visible error status or persistence contract.
+Readiness and failure lists are independent positive facts: a Segment absent
+from both may still be loading, catching up after releasing its reservation, or
+awaiting its Ready callback. Never infer failure from the Ready-list complement.
+Failure facts are captured with the state transition and repeated on reconnect.
+Empty lists add no protobuf wire bytes; old reports or unknown reasons do not
+provide a capacity failure fact.
+
+Coordinator retains explicitly rejected QN requirements separately from successful
+resource facts, keyed by node, partition, segment, manifest, schema and
+LoadInfoVersion. Only legacy requirements without a manifest use DataVersion as
+a conservative fallback identity. Other shards' flushes cannot invalidate a
+versioned segment's rejection. New Up clears the successful node's matching
+failures; it does not assert that another node recovered capacity. Replacement
+prunes retired identities and evidence older than ten minutes.
+
+QN separately reports its loader admission memory/disk watermarks through the
+shared SyncView stream. These include physical usage and committed reservations,
+normalized to the applicable loader limit and clamped to [0,100]. They do not
+represent the native caching-layer ledger. QueryView itself carries only the
+segment failure reason. Watermark updates do not trigger balance. The
+[capacity-aware candidate policy](../balancer_scoring.md#52-capacity-failure-feedback)
+uses them during existing reconciliation, with hysteresis and bounded probing.
+Replacement still acquires resources before old references are released, and
+serving Up coverage is retired only after replacement reaches Up.
 
 ## 6. Physical preparation and sharing
 
@@ -267,13 +321,33 @@ Physical preparation includes:
 1. preparing a private load-info copy with QueryNode-local index parameters;
 2. resolving index metadata and reserving execution resources;
 3. loading or reopening required fields, indexes and materialized Function data;
-4. loading historical deltalogs and required PK/Bloom Filter resources;
+4. loading historical deltalogs and required PK/Bloom Filter resources once
+   per new physical base;
 5. validating required capabilities and publishing a pinned ReadState.
 
-Reservations and temporary resources are released on every outcome. A reopened
-Manifest is not complete until its associated historical deltas are applied.
-External formats follow their storage-specific contracts; milvus-table source
-deletes and real-PK filtering remain part of preparation when applicable.
+Reservations and temporary resources are released on every outcome. `LoadBase`
+owns historical deletes. A new non-L0 base loads them after the sealed data
+load. A new L0 base supplies a PK callback to `PrepareReadState` so its private
+plan admits and loads both PK and delta resources. Reopening an existing base
+shares its PK candidate and delete state. The reopen reserves only the work
+required by its native plan and skips historical deltalog loading.
+
+For a new ReadState, the resource skips bases with a recorded catch-up or live
+application failure. Sharing requires the same Manifest, or an ordinary sealed
+Segment with the same row count. External collections require the same Manifest
+even when row counts match. A refreshed milvus-table Manifest gets a new base
+that loads its source deletes and prepares real-PK filtering when applicable.
+
+Let `C_base` be the physical base's exclusive replay start and `C_new` the
+cursor in the fetched snapshot. A base with `C_base > C_new` is ineligible.
+For `F <= C_base <= C_new`, preparation can share the base during catch-up
+because the incoming View retains the entire replay suffix after `C_base`.
+For `C_base < F`, reuse requires completed catch-up and an active registration
+with `AppliedTimeTick() >= F`. This ensures that `(C_base, F]` has already
+been applied before the older View drops. The incoming View keeps
+`(F, C_new]` available in both the QN buffer and WALSummary.
+If F is unspecified (zero), use `C_new` as the conservative threshold.
+If no base qualifies, `LoadBase` loads the snapshot at `C_new`.
 
 With `queryNode.segcore.tieredStorage.lazyBloomFilterEnabled` (default
 `false`), ordinary sealed segments register a PK candidate during preparation
@@ -496,9 +570,12 @@ resource statistics and the certified Transform replay cursor must describe the
 same base; callers cannot combine a Manifest with a separately fetched cursor.
 
 A live SegmentResource shares the accepted snapshot across compatible View
-bindings. Reconciliation first reuses a compatible prepared ReadState. If an
-unmet binding needs a Manifest newer than the cached snapshot, or no snapshot
-exists, it performs Get outside resource/shard locks. NodeScheduler bounds
+bindings. Even with an unchanged Manifest, a compatible ReadState can be reused
+only if its base cursor reaches the incoming View's F or its caught-up
+registration has applied transforms through F. For an unmet binding, reconciliation
+performs Get outside resource/shard locks if the snapshot is missing, its
+Manifest is too old, or its cursor is below F. A response below F triggers
+backoff and retry without replacing the shared or binding snapshot. NodeScheduler bounds
 concurrent resource tasks, and the RPC has a timeout. The QN metadata adapter
 coalesces pending requests for the same Collection for up to 1 ms or 128 callers,
 deduplicates Segment IDs, then distributes individual results back to their
@@ -552,8 +629,8 @@ its exclusive replay start. It is fetched atomically with Manifest/binlogs in
 SegmentLoadInfo, never inferred from DeltaPosition/StartPosition. QueryView does
 not duplicate per-Segment cursors. A normal sealed View specifies a minimum
 Manifest version; external bases require the exact Manifest. An existing base
-keeps its original cursor/transform registration when compatible data resources
-are reused; a different fetched cursor never rewrites that registration. The buffer retains history required by live range
+keeps its original cursor and transform registration when reused under the
+coverage rules in Section 6. The buffer retains history required by live range
 references and unfinished replay. Compatible Views reuse one buffer and its
 subscription; moving a Segment within that covered range does not create an
 independent remote subscription for the Segment.
@@ -755,7 +832,7 @@ false Ready or silent indefinite waiting.
 | Schema owner retires while physical caches remain | Retained layouts own Schema/index metadata; Delete keeps independent PK state |
 | Original View exits before preparation completes | Reusable result has no dangling logical-schema borrow |
 | Result outlives native execution | Reduce, refill and zero-copy consumption retain all dependencies |
-| Same-ID Manifest update | Required content and deltas are applied before readiness |
+| Same-ID Manifest update | Reopen shares delete state only with compatible cursor coverage. A gap or changed external Manifest requires a fresh base with historical deltas. |
 | Query outlives View release and same-ID reconstruction | Its handles retain the exact resources and release their own owner |
 | Queued cancellation, running cancellation and shutdown | No leaked operation references or unresolved release completion |
 | Empty assignment, partial failure and reconnect | Complete readiness accounting and retained partial success |

@@ -294,7 +294,7 @@ func extractSegcoreResult(
 			return nil, err
 		}
 	}
-	if agg.HasPercentile(req.GetReq().GetAggregates()) {
+	if agg.RequiresSelection(req.GetReq().GetAggregates()) {
 		if err := CheckAggregationOutputSize(merged); err != nil {
 			return nil, err
 		}

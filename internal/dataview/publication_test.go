@@ -147,6 +147,8 @@ func TestRecoveryFootprintFillReplacesPublishedObjects(t *testing.T) {
 	require.Len(t, published, 2)
 	require.Equal(t, published[0].DataVersion, published[1].DataVersion)
 	require.Equal(t, int64(42), published[1].Shards[0].TotalRows)
+	require.True(t, published[0].Shards[0].SegmentsBySize[0].MissingRowCount)
+	require.False(t, published[1].Shards[0].SegmentsBySize[0].MissingRowCount)
 	require.Zero(t, published[0].Shards[0].TotalRows)
 	_, known = oldRef.Stats(100)
 	require.False(t, known, "old readers remain immutable through same-version fill")
