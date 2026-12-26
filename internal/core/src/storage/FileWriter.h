@@ -278,8 +278,6 @@ class FileWriter {
     std::string filename_{""};
     size_t file_size_{0};
 
-    bool use_writer_pool_{false};
-
     // for direct io
     bool use_direct_io_{false};
     void* aligned_buf_{nullptr};
@@ -400,7 +398,7 @@ class FileWriteWorkerPool {
             if (executor_->numThreads() == threads) {
                 return;
             }
-            executor_->setNumThreads(threads);
+            ResizeFixedLoadExecutor(*executor_, threads);
         }
         LOG_INFO("Set the number of write worker to {}", nr_worker);
     }
