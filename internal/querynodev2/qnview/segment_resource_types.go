@@ -21,7 +21,7 @@ type TransformLogBuffer interface {
 	// Close joins the owned workers after all guards and registrations are released.
 	Close()
 	Bind(view *qviews.QueryViewAtQueryNode) (TransformLogGuard, error)
-	RegisterSegment(ctx context.Context, segment TransformSegment) (TransformRegistration, error)
+	RegisterSegment(ctx context.Context, vchannel string, segment TransformSegment) (TransformRegistration, error)
 }
 
 // TransformLogGuard pins a local TransformLog buffer range for one QueryView
@@ -157,6 +157,8 @@ type LoadResult struct {
 }
 
 // PhysicalSegmentLoader borrows Reuse only during PrepareLoad, which pins a private read.
+// When Base is nil and Reuse is non-nil, PrepareLoad initializes a new physical
+// segment with an independent delete record while sharing Reuse's immutable columns.
 // The caller retains the collection, manifest and base through task cleanup.
 type PhysicalSegmentLoader interface {
 	PrepareLoad(context.Context, LoadRequest, *LoadResult) (scheduler.Prepared, error)

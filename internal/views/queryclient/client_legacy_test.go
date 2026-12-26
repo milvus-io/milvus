@@ -1202,3 +1202,7 @@ func TestLegacySearchHitSource(t *testing.T) {
 		}
 	}
 }
+
+func (r *legacyResolver) RefreshVChannels(ctx context.Context, collectionID int64) ([]string, error) {
+	return r.ResolveVChannels(ctx, collectionID)
+}

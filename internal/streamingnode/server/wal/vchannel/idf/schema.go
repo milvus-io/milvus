@@ -28,6 +28,9 @@ type schemaRefresh struct {
 
 func (s *schemaRefresh) includes(event walview.VChannelResourceEvent) bool {
 	if event.Message != nil {
+		if event.FromSplitSource {
+			return true
+		}
 		return event.Message.TimeTick() > s.timeTick
 	}
 	return event.SegmentSealed != nil && event.SegmentSealed.SealedAtDataVersion.GT(s.version)

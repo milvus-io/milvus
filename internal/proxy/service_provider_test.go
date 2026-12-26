@@ -625,3 +625,52 @@ func TestInterceptorImpl_DoesNotCountRequestAtServiceLayer(t *testing.T) {
 		})
 	}
 }
+
+func TestCachedDescribeCollectionHidesInternalSplitRoutingAndRefreshesVChannels(t *testing.T) {
+	paramtable.Init()
+	ctx := context.Background()
+
+	// Nil metaCache guard on RefreshCollectionVChannels and GetCollectionVChannels.
+	uninitProxy := &Proxy{}
+	_, err := uninitProxy.GetCollectionVChannels(ctx, 42)
+	assert.ErrorIs(t, err, merr.ErrServiceInternal)
+	_, err = uninitProxy.RefreshCollectionVChannels(ctx, 42)
+	assert.ErrorIs(t, err, merr.ErrServiceInternal)
+
+	schema, err := newSchemaInfo(&schemapb.CollectionSchema{
+		Name:   "split_coll",
+		Fields: []*schemapb.FieldSchema{{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true}},
+	})
+	assert.NoError(t, err)
+	collInfo := &collectionInfo{
+		CollID:        42,
+		DBName:        "default",
+		Schema:        schema,
+		VChannels:     []string{"a", "b"},
+		ReadVChannels: []string{"a", "b"},
+		PChannels:     []string{"p0", "p1"},
+		ShardsNum:     2,
+	}
+
+	mockCache := NewMockCache(t)
+	mockCache.EXPECT().GetCollectionID(mock.Anything, "default", "split_coll").Return(int64(42), nil).Once()
+	mockCache.EXPECT().GetCollectionInfo(mock.Anything, "default", "split_coll", int64(42)).Return(collInfo, nil).Once()
+	mockCache.EXPECT().RemoveCollectionsByID(mock.Anything, int64(42)).Return([]string{"split_coll"}).Once()
+	mockCache.EXPECT().GetCollectionInfo(mock.Anything, "", "", int64(42)).Return(collInfo, nil).Once()
+
+	p := &Proxy{metaCache: mockCache}
+	provider := &CachedProxyServiceProvider{Proxy: p}
+	resp, err := provider.DescribeCollection(ctx, &milvuspb.DescribeCollectionRequest{
+		DbName:         "default",
+		CollectionName: "split_coll",
+	})
+	assert.NoError(t, err)
+	assert.True(t, merr.Ok(resp.GetStatus()))
+	assert.Zero(t, resp.GetRoutingModulus())
+	assert.Empty(t, resp.GetShardBy())
+	assert.Empty(t, resp.GetShardInfos())
+
+	chans, err := p.RefreshCollectionVChannels(ctx, 42)
+	assert.NoError(t, err)
+	assert.Equal(t, []string{"a", "b"}, chans)
+}

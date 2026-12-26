@@ -1,0 +1,201 @@
+//go:build test && dynamic
+
+// Licensed to the LF AI & Data foundation under one
+// or more contributor license agreements. See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership. The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License. You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package transformlogbuffer
+
+import (
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal"
+	"github.com/milvus-io/milvus/internal/views/qviews"
+	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
+)
+
+func splitQueryView(vc string, start uint64, ss *viewpb.SplitSource) *qviews.QueryViewAtQueryNode {
+	meta := &viewpb.QueryViewMeta{
+		CollectionId:                1,
+		ReplicaId:                   1,
+		Vchannel:                    vc,
+		TransformStartAfterTimetick: start,
+		SplitSource:                 ss,
+		Version: &viewpb.QueryViewVersion{
+			DataVersion:  &viewpb.DataVersion{StreamingVersion: 1},
+			QueryVersion: 1,
+		},
+	}
+	return qviews.NewQueryViewAtQueryNode(meta, &viewpb.QueryViewOfQueryNode{}).(*qviews.QueryViewAtQueryNode)
+}
+
+func TestBufferSplitSourcePrewarmCutoverAndDrain(t *testing.T) {
+	ctx := t.Context()
+	mgr := newFakeStreamManager()
+	buf := New(mgr, 2)
+	defer buf.Close()
+
+	srcVC := "p0_1v0"
+	tgtVC := "p1_1v1"
+
+	// 1. Prewarm (SwitchTimeTick == 0): subscribes to parent S on p0.
+	prewarmGuard, err := buf.Bind(splitQueryView(tgtVC, 10, &viewpb.SplitSource{
+		ParentVchannel:            srcVC,
+		GrowingStartAfterTimetick: 10,
+		SwitchTimetick:            0,
+	}))
+	require.NoError(t, err)
+	_, err = prewarmGuard.Prepare(ctx)
+	require.NoError(t, err)
+	require.Equal(t, 1, mgr.callCount("p0"))
+	require.Equal(t, 0, mgr.callCount("p1"))
+
+	srcStream := mgr.stream("p0")
+	require.NotNil(t, srcStream)
+	srcStream.mu.Lock()
+	require.Len(t, srcStream.subscriptions, 1)
+	require.Equal(t, srcVC, srcStream.subscriptions[0].VChannel)
+	require.EqualValues(t, 10, srcStream.subscriptions[0].StartAfterTimeTick)
+	srcHandler := srcStream.subscriptions[0].Handler
+	srcStream.mu.Unlock()
+
+	seg := &fakeSegment{id: 101, vchannel: tgtVC, partitionID: 1, startAfter: 10}
+	reg, err := buf.RegisterSegment(ctx, tgtVC, seg)
+	require.NoError(t, err)
+
+	srcHandler.Handle(wal.TransformLogStreamEvent{Entry: &streamingpb.TransformLogEntry{TimeTick: 20}})
+	srcHandler.Handle(wal.TransformLogStreamEvent{SyncUp: &wal.TransformLogSyncUp{TimeTick: 30}})
+	require.NoError(t, reg.WaitCatchup(ctx))
+	require.Equal(t, []uint64{20}, seg.appliedTicks())
+
+	// 2. Cutover (SwitchTimeTick == 50): Prepare waits for S to reach 50,
+	// ignores S entries > 50, closes p0 stream, and opens target T1 on p1 from 50.
+	cutoverGuard, err := buf.Bind(splitQueryView(tgtVC, 10, &viewpb.SplitSource{
+		ParentVchannel:            srcVC,
+		GrowingStartAfterTimetick: 10,
+		SwitchTimetick:            50,
+	}))
+	require.NoError(t, err)
+
+	prepDone := make(chan error, 1)
+	go func() {
+		_, err := cutoverGuard.Prepare(ctx)
+		prepDone <- err
+	}()
+
+	srcHandler.Handle(wal.TransformLogStreamEvent{Entry: &streamingpb.TransformLogEntry{TimeTick: 40}})
+	srcHandler.Handle(wal.TransformLogStreamEvent{SyncUp: &wal.TransformLogSyncUp{TimeTick: 50}})
+	// Entries > 50 on S must be ignored once source finishes at SwitchTimeTick.
+	srcHandler.Handle(wal.TransformLogStreamEvent{Entry: &streamingpb.TransformLogEntry{TimeTick: 55}})
+
+	require.NoError(t, <-prepDone)
+	require.Equal(t, 1, mgr.callCount("p1"))
+	// p0 stream must be closed once S finished (no other buffer holds p0).
+	select {
+	case <-srcStream.Done():
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected parent p0 stream to close after reaching SwitchTimeTick")
+	}
+
+	tgtStream := mgr.stream("p1")
+	require.NotNil(t, tgtStream)
+	tgtStream.mu.Lock()
+	require.Len(t, tgtStream.subscriptions, 1)
+	require.Equal(t, tgtVC, tgtStream.subscriptions[0].VChannel)
+	require.EqualValues(t, 50, tgtStream.subscriptions[0].StartAfterTimeTick)
+	tgtHandler := tgtStream.subscriptions[0].Handler
+	tgtStream.mu.Unlock()
+
+	tgtHandler.Handle(wal.TransformLogStreamEvent{Entry: &streamingpb.TransformLogEntry{TimeTick: 65}})
+	tgtHandler.Handle(wal.TransformLogStreamEvent{SyncUp: &wal.TransformLogSyncUp{TimeTick: 70}})
+	require.NoError(t, cutoverGuard.WaitTransformVisible(ctx, 70))
+	require.Equal(t, []uint64{20, 40, 65}, seg.appliedTicks())
+
+	// 3. Post-drain steady-state view (SplitSource == nil): reuses target stream.
+	steadyGuard, err := buf.Bind(splitQueryView(tgtVC, 50, nil))
+	require.NoError(t, err)
+	_, err = steadyGuard.Prepare(ctx)
+	require.NoError(t, err)
+	require.Equal(t, 1, mgr.callCount("p1"))
+
+	reg.Unregister()
+	prewarmGuard.Release()
+	cutoverGuard.Release()
+	steadyGuard.Release()
+}
+
+func TestBufferSplitSourceFreshRestartMidDraining(t *testing.T) {
+	ctx := t.Context()
+	mgr := newFakeStreamManager()
+	buf := New(mgr, 2)
+	defer buf.Close()
+
+	srcVC := "p0_2v0"
+	tgtVC := "p1_2v1"
+
+	// Fresh QN starts directly in Draining (never saw Prewarm): replays S <= 50, then T1 > 50.
+	g, err := buf.Bind(splitQueryView(tgtVC, 15, &viewpb.SplitSource{
+		ParentVchannel:            srcVC,
+		GrowingStartAfterTimetick: 15,
+		SwitchTimetick:            50,
+	}))
+	require.NoError(t, err)
+
+	prepDone := make(chan error, 1)
+	go func() {
+		_, err := g.Prepare(ctx)
+		prepDone <- err
+	}()
+
+	require.Eventually(t, func() bool {
+		s := mgr.stream("p0")
+		if s == nil {
+			return false
+		}
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return len(s.subscriptions) == 1
+	}, 2*time.Second, time.Millisecond)
+
+	srcStream := mgr.stream("p0")
+	srcStream.mu.Lock()
+	srcHandler := srcStream.subscriptions[0].Handler
+	srcStream.mu.Unlock()
+
+	srcHandler.Handle(wal.TransformLogStreamEvent{Entry: &streamingpb.TransformLogEntry{TimeTick: 25}})
+	srcHandler.Handle(wal.TransformLogStreamEvent{Entry: &streamingpb.TransformLogEntry{TimeTick: 50}})
+	require.NoError(t, <-prepDone)
+
+	tgtStream := mgr.stream("p1")
+	require.NotNil(t, tgtStream)
+	tgtStream.mu.Lock()
+	tgtHandler := tgtStream.subscriptions[0].Handler
+	tgtStream.mu.Unlock()
+
+	seg := &fakeSegment{id: 201, vchannel: tgtVC, partitionID: 1, startAfter: 15}
+	reg, err := buf.RegisterSegment(ctx, tgtVC, seg)
+	require.NoError(t, err)
+	tgtHandler.Handle(wal.TransformLogStreamEvent{Entry: &streamingpb.TransformLogEntry{TimeTick: 80}})
+	tgtHandler.Handle(wal.TransformLogStreamEvent{SyncUp: &wal.TransformLogSyncUp{TimeTick: 80}})
+	require.NoError(t, reg.WaitCatchup(ctx))
+	require.Equal(t, []uint64{25, 50, 80}, seg.appliedTicks())
+
+	reg.Unregister()
+	g.Release()
+}

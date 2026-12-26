@@ -29,11 +29,15 @@ func (r *Runtime) ApplyLiveEvent(ctx context.Context, event walview.VChannelReso
 
 func (r *Runtime) applyEvent(ctx context.Context, event walview.VChannelResourceEvent) error {
 	if event.QueryBarrier != nil {
-		r.markTimeTicks(event.QueryBarrier.TimeTick, event.QueryBarrier.TimeTick)
+		if event.FromSplitSource {
+			r.markSplitSourceTimeTicks(event.QueryBarrier.TimeTick, event.QueryBarrier.TimeTick)
+		} else {
+			r.markTimeTicks(event.QueryBarrier.TimeTick, event.QueryBarrier.TimeTick)
+		}
 		return nil
 	}
 	if event.Message != nil {
-		return r.applyMessage(ctx, event.Message)
+		return r.applyMessage(ctx, event.Message, event.FromSplitSource)
 	}
 	if event.SegmentSealed != nil {
 		r.markSegmentSealed(event.SegmentSealed.SegmentID, event.SegmentSealed.SealedAtDataVersion)
@@ -41,21 +45,37 @@ func (r *Runtime) applyEvent(ctx context.Context, event walview.VChannelResource
 	return nil
 }
 
-func (r *Runtime) applyMessage(ctx context.Context, msg message.ImmutableMessage) error {
+func (r *Runtime) applyMessage(ctx context.Context, msg message.ImmutableMessage, fromSplitSource bool) error {
 	if r == nil || msg == nil {
 		return nil
 	}
 	timeTick := msg.TimeTick()
-	applyGrowing := timeTick > r.growingWatermark.Current()
-	applyTransform := messageAdvancesTransformFrontier(msg) && timeTick > r.transformWatermark.Current()
-	if err := r.dispatchMessage(ctx, msg, applyGrowing, applyTransform); err != nil {
+	var applyGrowing, applyTransform bool
+	if fromSplitSource {
+		applyGrowing = timeTick > r.splitSourceGrowingTimeTick.Load()
+		applyTransform = messageAdvancesTransformFrontier(msg) && timeTick > r.splitSourceTransformTimeTick.Load()
+	} else {
+		applyGrowing = timeTick > r.growingWatermark.Current()
+		applyTransform = messageAdvancesTransformFrontier(msg) && timeTick > r.transformWatermark.Current()
+	}
+	var err error
+	if fromSplitSource {
+		err = r.dispatchMessageWithSource(ctx, msg, applyGrowing, applyTransform, true)
+	} else {
+		err = r.dispatchMessage(ctx, msg, applyGrowing, applyTransform)
+	}
+	if err != nil {
 		return err
 	}
 	var transform uint64
 	if applyTransform {
 		transform = timeTick
 	}
-	r.markTimeTicks(timeTick, transform)
+	if fromSplitSource {
+		r.markSplitSourceTimeTicks(timeTick, transform)
+	} else {
+		r.markTimeTicks(timeTick, transform)
+	}
 	mlog.Debug(ctx, "applied live message to growing runtime",
 		mlog.FieldVChannel(msg.VChannel()),
 		mlog.String("messageType", msg.MessageType().String()),

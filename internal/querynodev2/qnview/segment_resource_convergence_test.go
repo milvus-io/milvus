@@ -14,6 +14,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/querynodev2/segmentload/scheduler"
 	"github.com/milvus-io/milvus/internal/querynodev2/segments"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
@@ -28,7 +29,7 @@ func TestSegmentResourceWaitsForManifestAndCatchup(t *testing.T) {
 		f.registerMock.UnPatch()
 		entered, caught := make(chan struct{}), make(chan struct{})
 		reg := &fakeTransformRegistration{waitCh: caught}
-		mockey.Mock((*fakeTransformLogBuffer).RegisterSegment).To(func(_ *fakeTransformLogBuffer, _ context.Context, segment TransformSegment) (TransformRegistration, error) {
+		mockey.Mock((*fakeTransformLogBuffer).RegisterSegment).To(func(_ *fakeTransformLogBuffer, _ context.Context, _ string, segment TransformSegment) (TransformRegistration, error) {
 			require.EqualValues(t, 50, segment.TransformStartAfterTimeTick())
 			close(entered)
 			return reg, nil
@@ -294,7 +295,7 @@ func TestSegmentResourceFailureLeavesOtherInstancesQueryable(t *testing.T) {
 		close(failedReg.waitCh)
 		failure := merr.WrapErrServiceInternalMsg("transform application failed")
 		var registered atomic.Int32
-		mockey.Mock((*fakeTransformLogBuffer).RegisterSegment).To(func(_ *fakeTransformLogBuffer, _ context.Context, segment TransformSegment) (TransformRegistration, error) {
+		mockey.Mock((*fakeTransformLogBuffer).RegisterSegment).To(func(_ *fakeTransformLogBuffer, _ context.Context, _ string, segment TransformSegment) (TransformRegistration, error) {
 			if segment.ID() == 1000 && registered.Add(1) == 1 {
 				return failedReg, nil
 			}
@@ -501,4 +502,148 @@ func TestSegmentResourceConcurrentViewPreparationPreservesSharedMetadata(t *test
 		awaitShutdown(t, dropped)
 		f.drop(t, second)
 	})
+}
+
+type splitResourceTestLoader struct {
+	*resourceTestLoader
+	shared atomic.Int32
+}
+
+func (l *splitResourceTestLoader) PrepareLoad(ctx context.Context, req LoadRequest, result *LoadResult) (scheduler.Prepared, error) {
+	if req.Base == nil && req.Reuse != nil {
+		return &resourceTestPlan{ctx: ctx, execute: func() error {
+			l.shared.Add(1)
+			s := &fakeTransformSegment{id: req.LoadInfo.GetSegmentID(), partitionID: req.LoadInfo.GetPartitionID()}
+			read, err := l.PrepareReadState(ctx, s, nil, req.Collection, SegmentLoadInfoSnapshot{LoadInfo: req.LoadInfo})
+			if err != nil {
+				_ = s.Release(ctx)
+				return err
+			}
+			result.Base = s
+			result.Read = read
+			return nil
+		}}, nil
+	}
+	return l.resourceTestLoader.PrepareLoad(ctx, req, result)
+}
+
+func TestSegmentResourceSplitPrewarmAndCatchup(t *testing.T) {
+	for _, sameNode := range []bool{true, false} {
+		name := "target on a separate node"
+		if sameNode {
+			name = "target colocated with source"
+		}
+		t.Run(name, func(t *testing.T) {
+			mockey.PatchConvey(name, t, func() {
+				f := setupResourceTest(t, nil)
+				defer f.manager.Close()
+				loader := &splitResourceTestLoader{resourceTestLoader: f.manager.loader.(*resourceTestLoader)}
+				f.manager.loader = loader
+				var cursor atomic.Uint64
+				cursor.Store(50)
+				f.getMock.To(func(_ *resourceTestMetadata, _ context.Context, c, s int64) (SegmentLoadInfoSnapshot, error) {
+					snap := resourceSnapshot(c, s, 1)
+					snap.LoadInfo.InsertChannel = "source"
+					snap.LoadInfo.TransformStartAfterTimetick = cursor.Load()
+					return snap, nil
+				})
+				type registration struct {
+					channel string
+					cursor  uint64
+					reg     *fakeTransformRegistration
+				}
+				registered := make(chan registration, 4)
+				f.registerMock.To(func(_ *fakeTransformLogBuffer, _ context.Context, channel string, segment TransformSegment) (TransformRegistration, error) {
+					reg := newFakeTransformRegistration()
+					registered <- registration{channel, segment.TransformStartAfterTimeTick(), reg}
+					return reg, nil
+				})
+				request := func(version int64, channel string, splitSource *viewpb.SplitSource, frontier uint64) AcquireSegments {
+					req := f.request(version, 1, 1)
+					req.Meta.Vchannel, req.Meta.SplitSource, req.Meta.TransformStartAfterTimetick = channel, splitSource, frontier
+					req.Key = qviews.NewQueryViewAtQueryNode(req.Meta, req.View).QueryViewKey()
+					return req
+				}
+				var old AcquireSegments
+				var handles []SealedSegmentHandle
+				var oldReg *fakeTransformRegistration
+				if sameNode {
+					old = request(1, "source", nil, 50)
+					f.manager.Acquire(old)
+					got := <-registered
+					require.Equal(t, "source", got.channel)
+					oldReg = got.reg
+					close(oldReg.waitCh)
+					f.await(t, 1)
+					var err error
+					handles, err = f.manager.AcquireSealedSegmentHandles(t.Context(), old.Key, old.View, 50)
+					require.NoError(t, err)
+					defer handles[0].Release()
+				}
+				// Standby prewarm (SwitchTimeTick == 0) loads the segment AND subscribes
+				// to TransformLog catch-up (routed to source S by transformlogbuffer),
+				// while rejecting query serving until cutover.
+				warm := request(2, "target", &viewpb.SplitSource{ParentVchannel: "source", GrowingStartAfterTimetick: 50}, 50)
+				f.manager.Acquire(warm)
+				warmGot := <-registered
+				require.Equal(t, "target", warmGot.channel)
+				require.EqualValues(t, 50, warmGot.cursor)
+				warmGot.reg.appliedTimeTick.Store(50)
+				close(warmGot.reg.waitCh)
+				f.await(t, 1)
+				_, err := f.manager.AcquireSealedSegmentHandles(t.Context(), warm.Key, warm.View, 50)
+				require.Error(t, err)
+				require.Error(t, f.manager.WaitTransformVisible(t.Context(), warm.Key, 50))
+				if sameNode {
+					require.EqualValues(t, 1, loader.shared.Load())
+				} else {
+					require.Zero(t, loader.shared.Load())
+				}
+				require.EqualValues(t, 1, f.loads.Load())
+
+				// Cutover (SwitchTimeTick == 60) reuses the prewarmed target base and
+				// its active TransformLog registration with zero reload or re-registration.
+				warmGot.reg.appliedTimeTick.Store(60)
+				next := request(3, "target", &viewpb.SplitSource{ParentVchannel: "source", GrowingStartAfterTimetick: 50, SwitchTimetick: 60}, 50)
+				f.manager.Acquire(next)
+				f.await(t, 1)
+				require.Empty(t, registered)
+				target, err := f.manager.AcquireSealedSegmentHandles(t.Context(), next.Key, next.View, 60)
+				require.NoError(t, err)
+				require.Equal(t, "target", target[0].Segment().VChannel())
+				target[0].Release()
+				require.EqualValues(t, 1, f.loads.Load())
+
+				// Post-drain view (SplitSource == nil, frontier == 100) waits until the
+				// existing target registration or certified cursor covers frontier 100,
+				// reusing the same target base without reloading or re-registering.
+				drained := request(4, "target", nil, 100)
+				f.manager.Acquire(drained)
+				require.Never(t, func() bool { return len(f.ready) != 0 }, 30*time.Millisecond, time.Millisecond)
+				_, err = f.manager.AcquireSealedSegmentHandles(t.Context(), drained.Key, drained.View, 0)
+				require.Error(t, err)
+				warmGot.reg.appliedTimeTick.Store(100)
+				f.await(t, 1)
+				require.Empty(t, registered)
+				target, err = f.manager.AcquireSealedSegmentHandles(t.Context(), drained.Key, drained.View, 100)
+				require.NoError(t, err)
+				require.Equal(t, "target", target[0].Segment().VChannel())
+				target[0].Release()
+				require.EqualValues(t, 1, f.loads.Load())
+				f.drop(t, next)
+				f.drop(t, warm)
+				if sameNode {
+					dropped := f.beginDrop(old)
+					requireDropPending(t, dropped)
+					require.False(t, oldReg.unregistered)
+					handles[0].Release()
+					awaitShutdown(t, dropped)
+					require.Eventually(t, func() bool { return oldReg.unregistered }, 5*time.Second, time.Millisecond)
+				}
+				require.False(t, warmGot.reg.unregistered)
+				f.drop(t, drained)
+				require.True(t, warmGot.reg.unregistered)
+			})
+		})
+	}
 }

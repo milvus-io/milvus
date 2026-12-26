@@ -27,6 +27,9 @@ func (w *walAdaptorImpl) RunAnalyzer(ctx context.Context, req *streamingpb.Strea
 		return nil, status.NewUnrecoverableError("analyzer requires the primary WAL")
 	}
 	field := req.GetFieldAnalyzer()
+	if st := w.param.ShardManager.SplitState(field.GetVchannel()).EffectiveState(); st == streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_FENCED || st == streamingpb.VChannelState_VCHANNEL_STATE_SPLITTED {
+		return nil, status.NewShardFenced("shard %s is %s", field.GetVchannel(), st)
+	}
 	key := shard.WALFunctionRunnerKey(field.GetVchannel())
 	if field.ReadSchemaVersion != nil {
 		snapshot, err := w.GetCollectionSchema(ctx, &streamingpb.StreamingNodeGetCollectionSchemaRequest{

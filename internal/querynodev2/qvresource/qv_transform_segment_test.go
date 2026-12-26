@@ -203,7 +203,7 @@ func TestQueryViewTransformSegment_AppliesDeleteWhileBloomIsLoading(t *testing.T
 	wrapped, segment := newTransformTestSegment(t, bloom)
 	segment.deleteStarted = make(chan struct{})
 	segment.finishDelete = make(chan struct{})
-	reg, err := buffer.RegisterSegment(ctx, wrapped)
+	reg, err := buffer.RegisterSegment(ctx, channel, wrapped)
 	require.NoError(t, err)
 	defer reg.Unregister()
 	defer bloom.Refund()

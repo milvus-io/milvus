@@ -24,6 +24,7 @@ import (
 
 	"github.com/cockroachdb/errors"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
@@ -384,5 +385,87 @@ func TestNativePKHashVectorsAndResidueRouting(t *testing.T) {
 			}
 		}
 		table = nextTable
+	}
+}
+
+func TestWriteRouteHashBucketsAndIndexes(t *testing.T) {
+	legacy := []string{"c0", "c1", "c2"}
+	var nilRoute *WriteRoute
+	if got := nilRoute.TargetCount(legacy); got != 3 {
+		t.Fatalf("nil TargetCount=%d, want 3", got)
+	}
+	if got := nilRoute.TargetForOffset(5, len(legacy)); got != 2 {
+		t.Fatalf("nil TargetForOffset=%d, want 2", got)
+	}
+	if got := nilRoute.ChannelNames(legacy); len(got) != 3 || got[1] != "c1" {
+		t.Fatalf("nil ChannelNames=%v", got)
+	}
+	if got := nilRoute.Target("c1"); got.LogicalVChannel != "c1" || got.PhysicalWriteVChannel != "c1" {
+		t.Fatalf("nil Target=%+v", got)
+	}
+	intIDs := &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{1, 2, 3, 4}}}}
+	nilBuckets, err := nilRoute.hashBuckets(intIDs, legacy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nilIdx, err := nilRoute.HashIndexes(intIDs, legacy)
+	if err != nil || len(nilIdx) != len(nilBuckets) {
+		t.Fatalf("nil HashIndexes=(%v,%v)", nilIdx, err)
+	}
+	for i := range nilBuckets {
+		if nilBuckets[i] != nilIdx[i] {
+			t.Fatalf("nil bucket %d != idx %d at %d", nilBuckets[i], nilIdx[i], i)
+		}
+	}
+
+	table, err := Compile(
+		[]string{"s", "u", "t1", "t2"},
+		[]*etcdpb.CollectionShardInfo{
+			{State: etcdpb.ShardState_ShardSplitSourcePreparing},
+			{Residues: []uint32{1, 3}},
+			{State: etcdpb.ShardState_ShardSplitTargetPreparing, Residues: []uint32{0}},
+			{State: etcdpb.ShardState_ShardSplitTargetPreparing, Residues: []uint32{2}},
+		},
+		4,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	route := NewWriteRoute(table)
+	if got := route.TargetCount(legacy); got != 3 {
+		t.Fatalf("split TargetCount=%d, want 3", got)
+	}
+	if got := route.TopUpAllocationCount([]int{math.MaxInt32, math.MaxInt32, math.MaxInt32}); got != math.MaxUint32 {
+		t.Fatalf("expected MaxUint32 clamp, got %d", got)
+	}
+	if got := nilRoute.TopUpAllocationCount([]int{math.MaxInt32, math.MaxInt32}); got != math.MaxUint32 {
+		t.Fatalf("expected legacy MaxUint32 clamp, got %d", got)
+	}
+	for _, ids := range []*schemapb.IDs{
+		intIDs,
+		{IdField: &schemapb.IDs_StrId{StrId: &schemapb.StringArray{Data: []string{"alpha", "beta", "gamma", "delta"}}}},
+	} {
+		buckets, err := route.hashBuckets(ids, legacy)
+		if err != nil {
+			t.Fatal(err)
+		}
+		indexes, err := route.HashIndexes(ids, legacy)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i, b := range buckets {
+			if b >= 4 {
+				t.Fatalf("bucket %d out of modulus range", b)
+			}
+			if want := uint32(route.Table.slots[b] - 1); indexes[i] != want {
+				t.Fatalf("index[%d]=%d, want %d for bucket %d", i, indexes[i], want, b)
+			}
+		}
+	}
+	if _, err := route.hashBuckets(&schemapb.IDs{}, legacy); !errors.Is(err, merr.ErrServiceInternal) {
+		t.Fatalf("expected ErrServiceInternal on empty IDs, got %v", err)
+	}
+	if _, err := route.HashIndexes(&schemapb.IDs{}, legacy); !errors.Is(err, merr.ErrServiceInternal) {
+		t.Fatalf("expected ErrServiceInternal on empty IDs, got %v", err)
 	}
 }

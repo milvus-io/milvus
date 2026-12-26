@@ -35,6 +35,9 @@ type VChannelWALView struct {
 	PrepareQueryView func() bool
 	// SyncShardAssignments enqueues catalog-confirmed first seals after local WAL catch-up.
 	SyncShardAssignments func(context.Context, int64, func(VChannelResourceEvent) bool) error
+	// SyncSplitSource waits for split-source cutover and enqueues split-source
+	// first seals through the requested DataVersion before the ready barrier.
+	SyncSplitSource func(context.Context, qviews.DataVersion, func(VChannelResourceEvent) bool) error
 
 	PChannel     string
 	VChannel     string
@@ -86,6 +89,7 @@ type VisibleSegment struct {
 
 	Assignment          *streamingpb.SegmentAssignmentMeta
 	SealedAtDataVersion *viewpb.DataVersion
+	FromSplitSource     bool
 
 	Data SegmentSnapshotData
 }
@@ -104,15 +108,17 @@ type FlushedSegment struct {
 	PartitionID         int64
 	FlushTimeTick       uint64
 	SealedAtDataVersion qviews.DataVersion
+	FromSplitSource     bool
 }
 
 // VChannelResourceEvent is the ordered live input delivered after a
 // VChannelWALView capture.
 type VChannelResourceEvent struct {
-	Barrier       func()
-	Message       message.ImmutableMessage
-	SegmentSealed *SegmentSealedEvent
-	QueryBarrier  *QueryBarrierEvent
+	Barrier         func()
+	Message         message.ImmutableMessage
+	SegmentSealed   *SegmentSealedEvent
+	QueryBarrier    *QueryBarrierEvent
+	FromSplitSource bool
 }
 
 // SegmentSealedEvent reports the DataVersion assigned when a flushed growing

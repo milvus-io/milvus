@@ -6,6 +6,7 @@ import (
 	schemapb "github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	shards "github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/shard/shards"
 	utils "github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/shard/utils"
+	splitstate "github.com/milvus-io/milvus/internal/streamingnode/server/wal/splitstate"
 	mlog "github.com/milvus-io/milvus/pkg/v3/mlog"
 	message "github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	types "github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
@@ -1145,6 +1146,86 @@ func (_c *MockShardManager_RecordDelete_Call) Return() *MockShardManager_RecordD
 
 func (_c *MockShardManager_RecordDelete_Call) RunAndReturn(run func(string, uint64, uint64, uint64)) *MockShardManager_RecordDelete_Call {
 	_c.Run(run)
+	return _c
+}
+
+// SetSplitState provides a mock function with given fields: collectionID, state
+func (_m *MockShardManager) SetSplitState(collectionID int64, state splitstate.State) {
+	_m.Called(collectionID, state)
+}
+
+// MockShardManager_SetSplitState_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'SetSplitState'
+type MockShardManager_SetSplitState_Call struct {
+	*mock.Call
+}
+
+// SetSplitState is a helper method to define mock.On call
+//   - collectionID int64
+//   - state splitstate.State
+func (_e *MockShardManager_Expecter) SetSplitState(collectionID interface{}, state interface{}) *MockShardManager_SetSplitState_Call {
+	return &MockShardManager_SetSplitState_Call{Call: _e.mock.On("SetSplitState", collectionID, state)}
+}
+
+func (_c *MockShardManager_SetSplitState_Call) Run(run func(collectionID int64, state splitstate.State)) *MockShardManager_SetSplitState_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		run(args[0].(int64), args[1].(splitstate.State))
+	})
+	return _c
+}
+
+func (_c *MockShardManager_SetSplitState_Call) Return() *MockShardManager_SetSplitState_Call {
+	_c.Call.Return()
+	return _c
+}
+
+func (_c *MockShardManager_SetSplitState_Call) RunAndReturn(run func(int64, splitstate.State)) *MockShardManager_SetSplitState_Call {
+	_c.Run(run)
+	return _c
+}
+
+// SplitState provides a mock function with given fields: vchannel
+func (_m *MockShardManager) SplitState(vchannel string) splitstate.State {
+	ret := _m.Called(vchannel)
+
+	if len(ret) == 0 {
+		panic("no return value specified for SplitState")
+	}
+
+	var r0 splitstate.State
+	if rf, ok := ret.Get(0).(func(string) splitstate.State); ok {
+		r0 = rf(vchannel)
+	} else {
+		r0 = ret.Get(0).(splitstate.State)
+	}
+
+	return r0
+}
+
+// MockShardManager_SplitState_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'SplitState'
+type MockShardManager_SplitState_Call struct {
+	*mock.Call
+}
+
+// SplitState is a helper method to define mock.On call
+//   - vchannel string
+func (_e *MockShardManager_Expecter) SplitState(vchannel interface{}) *MockShardManager_SplitState_Call {
+	return &MockShardManager_SplitState_Call{Call: _e.mock.On("SplitState", vchannel)}
+}
+
+func (_c *MockShardManager_SplitState_Call) Run(run func(vchannel string)) *MockShardManager_SplitState_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		run(args[0].(string))
+	})
+	return _c
+}
+
+func (_c *MockShardManager_SplitState_Call) Return(_a0 splitstate.State) *MockShardManager_SplitState_Call {
+	_c.Call.Return(_a0)
+	return _c
+}
+
+func (_c *MockShardManager_SplitState_Call) RunAndReturn(run func(string) splitstate.State) *MockShardManager_SplitState_Call {
+	_c.Call.Return(run)
 	return _c
 }
 

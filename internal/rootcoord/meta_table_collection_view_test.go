@@ -27,6 +27,7 @@ import (
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/fieldmaskpb"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
@@ -35,10 +36,16 @@ import (
 	"github.com/milvus-io/milvus/internal/metastore/mocks"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/balancer/channel"
+	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/registry"
+	"github.com/milvus-io/milvus/internal/util/routing"
 	"github.com/milvus-io/milvus/internal/util/schemautil"
 	"github.com/milvus-io/milvus/pkg/v3/common"
+	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	pb "github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/util"
+	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
@@ -762,4 +769,204 @@ func TestDescribeCollection_SchemaMatchesDeepCopy(t *testing.T) {
 	}
 	require.NotNil(t, text)
 	assert.Equal(t, schemapb.FieldState_FieldCreating, text.GetState())
+}
+
+func TestApplySplitRoutingPersistsAndPreservesCollection(t *testing.T) {
+	catalog := mocks.NewRootCoordCatalog(t)
+	mt := newViewTestMetaTable(t, catalog)
+	src, t1, t2 := "p0_100v0", "p1_100v1", "p2_100v2"
+	coll := newViewTestCollection()
+	coll.VirtualChannelNames = []string{src}
+	coll.PhysicalChannelNames = []string{"p0"}
+	coll.ShardsNum = 1
+	coll.ShardModulus = 1
+	coll.ShardInfos = map[string]*model.ShardInfo{
+		src: {PChannelName: "p0", VChannelName: src, State: pb.ShardState_ShardNormal, Residues: []uint32{0}},
+	}
+	mt.setCollectionLocked(coll)
+	stats := channel.StaticPChannelStatsManager.MustGet()
+	stats.AddVChannel(src)
+	require.ElementsMatch(t, []string{"p0"}, stats.PChannels())
+
+	catalog.EXPECT().AlterCollection(mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, false).Return(nil).Times(3)
+
+	// Unknown collection, unknown op, invalid targets, and unknown shard are handled safely.
+	nilView, err := mt.ApplySplitRouting(t.Context(), 99999, shardSplitRoutingPrepare, src, []string{t1, t2}, 105)
+	require.NoError(t, err)
+	require.Nil(t, nilView)
+	_, err = mt.ApplySplitRouting(t.Context(), viewTestCollID, datapb.ShardSplitTaskState(99), src, []string{t1, t2}, 106)
+	require.ErrorContains(t, err, "unknown split routing operation")
+	_, err = mt.ApplySplitRouting(t.Context(), viewTestCollID, shardSplitRoutingPrepare, src, []string{t1}, 107)
+	require.ErrorContains(t, err, "requires 2 target channels")
+	_, err = mt.ApplySplitRouting(t.Context(), viewTestCollID, shardSplitRoutingSwitch, src, []string{t1}, 108)
+	require.ErrorContains(t, err, "requires 2 target channels")
+	_, err = mt.ApplySplitRouting(t.Context(), viewTestCollID, shardSplitRoutingRetire, "unknown", nil, 109)
+	require.ErrorContains(t, err, "retiring unknown shard")
+
+	// Prepare registers targets in PChannelStatsManager and keeps published read epoch at 0 (reading src).
+	_, err = mt.ApplySplitRouting(t.Context(), viewTestCollID, shardSplitRoutingPrepare, src, []string{t1, t2}, 110)
+	require.NoError(t, err)
+	require.ElementsMatch(t, []string{"p0", "p1", "p2"}, stats.PChannels())
+	require.Equal(t, int32(1), mt.collID2Meta[viewTestCollID].ShardsNum)
+	// Replaying Prepare is idempotent and does not write catalog again.
+	_, err = mt.ApplySplitRouting(t.Context(), viewTestCollID, shardSplitRoutingPrepare, src, []string{t1, t2}, 111)
+	require.NoError(t, err)
+	// Retiring before Switch is rejected.
+	_, err = mt.ApplySplitRouting(t.Context(), viewTestCollID, shardSplitRoutingRetire, src, nil, 112)
+	require.ErrorContains(t, err, "retiring shard")
+
+	// Switch fences src and promotes t1/t2 as published read shards while preserving collection properties.
+	view, err := mt.ApplySplitRouting(t.Context(), viewTestCollID, shardSplitRoutingSwitch, src, []string{t1, t2}, 120)
+	require.NoError(t, err)
+	require.Equal(t, viewTestDBName, view.DatabaseName)
+	now := mt.collID2Meta[viewTestCollID]
+	require.Equal(t, coll.Properties, now.Properties)
+	require.Equal(t, int32(2), now.ShardsNum)
+	require.Equal(t, []string{t1, t2}, routing.PublishedReadVChannels(now.VirtualChannelNames, now.MarshalShardInfos()))
+	require.EqualValues(t, 1, routing.PublishedReadShardEpoch(now.MarshalShardInfos()))
+	require.Equal(t, pb.ShardState_ShardFenced, now.ShardInfos[src].State)
+	require.ElementsMatch(t, []string{"p0", "p1", "p2"}, stats.PChannels())
+	// Replaying Switch is idempotent and does not write catalog again.
+	_, err = mt.ApplySplitRouting(t.Context(), viewTestCollID, shardSplitRoutingSwitch, src, []string{t1, t2}, 121)
+	require.NoError(t, err)
+
+	// Retire transitions src to ShardRetired and releases p0 from PChannelStatsManager.
+	_, err = mt.ApplySplitRouting(t.Context(), viewTestCollID, shardSplitRoutingRetire, src, nil, 125)
+	require.NoError(t, err)
+	require.Equal(t, pb.ShardState_ShardRetired, mt.collID2Meta[viewTestCollID].ShardInfos[src].State)
+	require.ElementsMatch(t, []string{"p1", "p2"}, stats.PChannels(), "retiring source shard must release its VChannel from PChannelStatsManager")
+
+	// Retrying retirement or replaying Switch after retirement is idempotent.
+	_, err = mt.ApplySplitRouting(t.Context(), viewTestCollID, shardSplitRoutingRetire, src, nil, 126)
+	require.NoError(t, err)
+	_, err = mt.ApplySplitRouting(t.Context(), viewTestCollID, shardSplitRoutingSwitch, src, []string{t1, t2}, 120)
+	require.NoError(t, err)
+	require.Equal(t, pb.ShardState_ShardRetired, mt.collID2Meta[viewTestCollID].ShardInfos[src].State)
+}
+
+func TestTruncateCollectionWithRetiredShardAndStatsRecovery(t *testing.T) {
+	catalog := mocks.NewRootCoordCatalog(t)
+	mt := newViewTestMetaTable(t, catalog)
+	src, t1, t2 := "p0_100v0", "p1_100v1", "p2_100v2"
+	coll := newViewTestCollection()
+	coll.VirtualChannelNames = []string{src, t1, t2}
+	coll.PhysicalChannelNames = []string{"p0", "p1", "p2"}
+	coll.ShardsNum = 2
+	coll.ShardModulus = 2
+	coll.Properties = append(coll.Properties, &commonpb.KeyValuePair{Key: common.CollectionOnTruncatingKey, Value: "true"})
+	coll.ShardInfos = map[string]*model.ShardInfo{
+		src: {PChannelName: "p0", VChannelName: src, State: pb.ShardState_ShardRetired, LastTruncateTimeTick: 40},
+		t1:  {PChannelName: "p1", VChannelName: t1, State: pb.ShardState_ShardNormal, Residues: []uint32{0}, LastTruncateTimeTick: 40},
+		t2:  {PChannelName: "p2", VChannelName: t2, State: pb.ShardState_ShardNormal, Residues: []uint32{1}, LastTruncateTimeTick: 40},
+	}
+	mt.setCollectionLocked(coll)
+
+	catalog.EXPECT().AlterCollection(mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, false).Return(nil).Once()
+	truncateMsg := message.MustAsBroadcastTruncateCollectionMessageV2(
+		message.NewTruncateCollectionMessageBuilderV2().
+			WithHeader(&message.TruncateCollectionMessageHeader{CollectionId: viewTestCollID}).
+			WithBody(&message.TruncateCollectionMessageBody{}).
+			WithBroadcast(coll.DDLChannels()).
+			MustBuildBroadcast(),
+	)
+	err := mt.TruncateCollection(t.Context(), message.BroadcastResultTruncateCollectionMessageV2{
+		Message: truncateMsg,
+		Results: map[string]*message.AppendResult{
+			t1: {TimeTick: 910},
+			t2: {TimeTick: 920},
+		},
+	})
+	require.NoError(t, err)
+	updated := mt.collID2Meta[viewTestCollID]
+	require.EqualValues(t, 40, updated.ShardInfos[src].LastTruncateTimeTick)
+	require.EqualValues(t, 910, updated.ShardInfos[t1].LastTruncateTimeTick)
+	require.EqualValues(t, 920, updated.ShardInfos[t2].LastTruncateTimeTick)
+
+	// Startup reload must also exclude retired shards from StaticPChannelStatsManager.
+	catalog.EXPECT().ListDatabases(mock.Anything, mock.Anything).Return([]*model.Database{
+		{ID: 1, Name: util.DefaultDBName},
+		{ID: viewTestDBID, Name: viewTestDBName},
+	}, nil).Once()
+	catalog.EXPECT().ListCollectionsForRecovery(mock.Anything, mock.Anything, mock.Anything).Return(map[int64][]*model.Collection{
+		viewTestDBID: {updated.Clone()},
+	}, nil).Once()
+	catalog.EXPECT().ListAliases(mock.Anything, mock.Anything, mock.Anything).Return(nil, nil).Times(3)
+	catalog.EXPECT().ListFileResource(mock.Anything).Return([]*internalpb.FileResourceInfo{}, uint64(1), nil).Once()
+	channel.ResetStaticPChannelStatsManager()
+	require.NoError(t, mt.reload())
+	require.ElementsMatch(t, []string{"p1", "p2"}, channel.StaticPChannelStatsManager.MustGet().PChannels())
+}
+
+func TestSwitchShardSplitRequiresAllAcknowledgments(t *testing.T) {
+	control := funcutil.GetControlChannel("test")
+	channels := []string{"s", "a", "b", control}
+	msg := message.MustAsBroadcastSwitchShardSplitMessageV2(message.NewSwitchShardSplitMessageBuilderV2().WithHeader(&message.SwitchShardSplitMessageHeader{CollectionId: 1, SwitchTimeTick: 10, SourceVchannel: "s", TargetVchannels: []string{"a", "b"}}).WithBody(&message.SwitchShardSplitMessageBody{}).WithBroadcast(channels).MustBuildBroadcast())
+	for _, missing := range channels {
+		acks := map[string]*message.AppendResult{}
+		for _, ch := range channels {
+			if ch != missing {
+				acks[ch] = &message.AppendResult{TimeTick: 20}
+			}
+		}
+		callback := &DDLCallback{Core: &Core{}}
+		err := callback.switchShardSplitV2AckCallback(t.Context(), message.BroadcastResultSwitchShardSplitMessageV2{Message: msg, Results: acks})
+		require.ErrorContains(t, err, "ACK")
+	}
+	// Target tick <= source switch tick must be rejected.
+	callback := &DDLCallback{Core: &Core{}}
+	err := callback.switchShardSplitV2AckCallback(t.Context(), message.BroadcastResultSwitchShardSplitMessageV2{
+		Message: msg,
+		Results: map[string]*message.AppendResult{
+			"s":     {TimeTick: 20},
+			"a":     {TimeTick: 20},
+			"b":     {TimeTick: 25},
+			control: {TimeTick: 25},
+		},
+	})
+	require.ErrorContains(t, err, "does not follow source switch tick")
+}
+
+type splitAdmissionTestCoord struct {
+	SplitCoordinator
+	check func(context.Context, int64, string) error
+}
+
+func (s splitAdmissionTestCoord) CheckShardSplitOperation(ctx context.Context, id int64, operation string) error {
+	return s.check(ctx, id, operation)
+}
+
+func TestSplitAdmissionBeforeCollectionBroadcast(t *testing.T) {
+	channels := []string{"p_101v0"}
+	schemaMask := &fieldmaskpb.FieldMask{Paths: []string{message.FieldMaskCollectionSchema}}
+	tests := map[string]message.BroadcastMutableMessage{
+		"DropPartition":      message.NewDropPartitionMessageBuilderV1().WithHeader(&message.DropPartitionMessageHeader{CollectionId: 101}).WithBody(&message.DropPartitionRequest{}).WithBroadcast(channels).MustBuildBroadcast(),
+		"CreatePartition":    message.NewCreatePartitionMessageBuilderV1().WithHeader(&message.CreatePartitionMessageHeader{CollectionId: 101}).WithBody(&message.CreatePartitionRequest{}).WithBroadcast(channels).MustBuildBroadcast(),
+		"TruncateCollection": message.NewTruncateCollectionMessageBuilderV2().WithHeader(&message.TruncateCollectionMessageHeader{CollectionId: 101}).WithBody(&message.TruncateCollectionMessageBody{}).WithBroadcast(channels).MustBuildBroadcast(),
+		"AlterCollection":    message.NewAlterCollectionMessageBuilderV2().WithHeader(&message.AlterCollectionMessageHeader{CollectionId: 101, UpdateMask: schemaMask}).WithBody(&message.AlterCollectionMessageBody{}).WithBroadcast(channels).MustBuildBroadcast(),
+	}
+	for op, msg := range tests {
+		t.Run(op, func(t *testing.T) {
+			coord := splitAdmissionTestCoord{check: func(_ context.Context, id int64, operation string) error {
+				require.EqualValues(t, 101, id)
+				require.Equal(t, op, operation)
+				return context.DeadlineExceeded
+			}}
+			api := &splitAdmissionBroadcast{coord: coord}
+			_, err := api.Broadcast(t.Context(), msg)
+			require.ErrorIs(t, err, context.DeadlineExceeded)
+		})
+	}
+}
+
+func TestSplitDDLChannelsIncludePreparedTargetsAndExcludeRetiredSource(t *testing.T) {
+	c := &model.Collection{VirtualChannelNames: []string{"s", "u", "t0", "t1"}, ShardsNum: 2, ShardInfos: map[string]*model.ShardInfo{"s": {State: pb.ShardState_ShardSplitSourcePreparing}, "t0": {State: pb.ShardState_ShardSplitTargetPreparing}, "t1": {State: pb.ShardState_ShardSplitTargetPreparing}}}
+	require.Equal(t, c.VirtualChannelNames, c.DDLChannels())
+	c.ShardInfos["s"].State = pb.ShardState_ShardRetired
+	require.Equal(t, []string{"u", "t0", "t1"}, c.DDLChannels())
+}
+
+func TestSplitAckRegistrationAtRootStartup(t *testing.T) {
+	registry.ResetRegistration()
+	t.Cleanup(registry.ResetRegistration)
+	require.NotPanics(t, func() { RegisterDDLCallbacks(&Core{}) })
 }

@@ -871,3 +871,54 @@ func TestForcePromoteRechecksPredecessorsPoisonedBeforeConsumingAck(t *testing.T
 		})
 	}
 }
+
+func TestSourceSwitchShardSplitRetainsOwnerUntilSourceSwitchPersisted(t *testing.T) {
+	module := newBroadcastAckModule(moduleapi.Runtime{})
+	module.retryDelay = time.Millisecond
+	t.Cleanup(module.Close)
+	var acked atomic.Int32
+	module.ack = func(context.Context, message.ImmutableMessage, *anypb.Any) error {
+		acked.Add(1)
+		return nil
+	}
+	var prepared atomic.Int32
+	firstAttempt := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	module.prepareSwitch = func(context.Context, message.ImmutableMessage) error {
+		if prepared.Add(1) == 1 {
+			close(firstAttempt)
+			<-releaseFirst
+			return nodescheduler.ErrDelay
+		}
+		return nil
+	}
+	id := walimplstest.NewTestMessageID(3)
+	copies := message.NewSwitchShardSplitMessageBuilderV2().WithBroadcast([]string{"s", "a", "b"}).
+		WithHeader(&message.SwitchShardSplitMessageHeader{CollectionId: 1, SplitTaskId: 2, SourceVchannel: "s", TargetVchannels: []string{"a", "b"}, SwitchTimeTick: 4}).
+		WithBody(&message.SwitchShardSplitMessageBody{}).MustBuildBroadcast().
+		WithBroadcastID(7).SplitIntoMutableMessage()
+	var sourceCopy message.MutableMessage
+	for _, copy := range copies {
+		if copy.VChannel() == "s" {
+			sourceCopy = copy
+			break
+		}
+	}
+	require.NotNil(t, sourceCopy)
+	raw := sourceCopy.WithTimeTick(4).WithLastConfirmed(id).IntoImmutableMessage(id)
+	tracker := messageack.NewTracker(utility.WALCheckpoint{}, nil, nil)
+	tracked := tracker.Track(raw)
+	residualL0 := tracked.Clone()
+	module.Accept(tracked, nil)
+	<-firstAttempt
+	require.Zero(t, tracker.CompletedPoint().TimeTick)
+	require.Zero(t, acked.Load())
+	close(releaseFirst)
+	require.Eventually(t, func() bool { return acked.Load() == 1 }, time.Second, time.Millisecond)
+	require.EqualValues(t, 2, prepared.Load())
+	// ACK succeeds without waiting for residual L0/L1 handle release, while WAL
+	// checkpoint stays pinned until residualL0 finishes.
+	require.Zero(t, tracker.CompletedPoint().TimeTick)
+	residualL0.Release()
+	require.Eventually(t, func() bool { return tracker.CompletedPoint().TimeTick == 4 }, time.Second, time.Millisecond)
+}

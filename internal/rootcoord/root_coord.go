@@ -151,10 +151,11 @@ type Core struct {
 	idAllocator  allocator.Interface
 	tsoAllocator tso2.Allocator
 
-	mixCoord       types.MixCoord
-	streamingCoord *streamingcoord.Server
-	quotaCenter    *QuotaCenter
-	keyManager     *KeyManager
+	splitCoordinator SplitCoordinator
+	mixCoord         types.MixCoord
+	streamingCoord   *streamingcoord.Server
+	quotaCenter      *QuotaCenter
+	keyManager       *KeyManager
 
 	stateCode atomic.Int32
 	initOnce  sync.Once
@@ -1228,6 +1229,7 @@ func convertModelToDesc(collInfo *model.Collection, aliases []string, dbName str
 	resp.DbId = collInfo.DBID
 	resp.UpdateTimestamp = collInfo.UpdateTimestamp
 	resp.UpdateTimestampStr = strconv.FormatUint(collInfo.UpdateTimestamp, 10)
+	fillSplitRouting(collInfo, resp)
 	return resp
 }
 

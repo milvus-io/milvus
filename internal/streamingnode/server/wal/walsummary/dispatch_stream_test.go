@@ -73,6 +73,43 @@ func TestDispatchStreamScopeAndResume(t *testing.T) {
 	require.Equal(t, uint64(150), nextTransformEvent(t, h).SyncUp.TimeTick)
 }
 
+func TestFutureTransformCursorWaitsForOrderedOwnerBarrier(t *testing.T) {
+	requested := make(chan string, 1)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	released := make(chan struct{})
+	m := NewManager(ManagerConfig{EnsureFutureTransformCursor: func(ctx context.Context, channel string, cursor uint64) error {
+		requested <- fmt.Sprintf("%s/%d", channel, cursor)
+		<-ctx.Done()
+		close(released)
+		return ctx.Err()
+	}})
+	stream := NewDispatchStream(m)
+	defer stream.Close()
+	h := newRecordingTransformHandler()
+	sub, err := stream.Subscribe(ctx, wal.TransformLogSubscriptionOption{VChannel: "target", StartAfterTimeTick: 100, Handler: h})
+	require.NoError(t, err)
+	defer sub.Close()
+	select {
+	case request := <-requested:
+		require.Equal(t, "target/100", request)
+	case <-time.After(time.Second):
+		t.Fatal("owner did not receive the future cursor")
+	}
+	m.ObserveQueryBarrier("other", 150)
+	require.Empty(t, h.events)
+	m.ObserveQueryBarrier("target", 125)
+	require.EqualValues(t, 125, nextTransformEvent(t, h).SyncUp.TimeTick)
+	m.ObserveMessage(t.Context(), newTestDeleteMessage(t, "target", 130, 1, 1))
+	require.EqualValues(t, 130, nextTransformEvent(t, h).Entry.GetTimeTick())
+	cancel()
+	select {
+	case <-released:
+	case <-time.After(time.Second):
+		t.Fatal("subscription cancellation did not release owner barrier")
+	}
+}
+
 func waitDispatchLive(t *testing.T, sub wal.TransformLogSubscription) {
 	t.Helper()
 	d := sub.(*dispatchSubscription)

@@ -499,3 +499,54 @@ func newTestNativeLoad(t *testing.T) *segments.NativeLoad {
 	t.Cleanup(native.Close)
 	return native
 }
+
+func TestPrepareBaseFromReadAdoptsColumnsAndBudgetsBasePK(t *testing.T) {
+	ctx := t.Context()
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+		{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+	}}
+	info := &querypb.SegmentLoadInfo{CollectionID: 1, SegmentID: 2}
+	segment := newPhysicalTestSegment(t, schema, info)
+	shared := &struct{ segments.ReadState }{}
+
+	_, err := (*Loader)(nil).PrepareBaseFromRead(ctx, segment, shared, info)
+	require.Error(t, err)
+
+	loadRead := mockey.Mock((*segments.LocalSegment).LoadReadState).To(func(seg *segments.LocalSegment, r segments.ReadState) error {
+		require.Same(t, segment, seg)
+		require.Same(t, shared, r)
+		return nil
+	}).Build()
+	defer loadRead.UnPatch()
+
+	fakeNative := newTestNativeLoad(t)
+	prepRead := mockey.Mock((*segments.LocalSegment).PrepareReadLoad).Return(fakeNative, nil).Build()
+	defer prepRead.UnPatch()
+
+	var gotPK pkLoadMode
+	est := mockey.Mock(estimatePhysicalLoad).To(func(_ context.Context, _ *schemapb.CollectionSchema, _ *querypb.SegmentLoadInfo, _ segcore.SegmentLoadEstimate, pk pkLoadMode) (*loadEstimate, error) {
+		gotPK = pk
+		return nil, nil
+	}).Build()
+	defer est.UnPatch()
+
+	loader := &Loader{}
+	plan, err := loader.PrepareBaseFromRead(ctx, segment, shared, info)
+	require.NoError(t, err)
+	require.Same(t, segment, plan.base)
+	require.NotEqual(t, reusePK, gotPK)
+
+	loadRead.UnPatch()
+	loadReadErr := mockey.Mock((*segments.LocalSegment).LoadReadState).Return(merr.ErrServiceInternal).Build()
+	_, err = loader.PrepareBaseFromRead(ctx, segment, shared, info)
+	require.ErrorIs(t, err, merr.ErrServiceInternal)
+	loadReadErr.UnPatch()
+
+	loadRead2 := mockey.Mock((*segments.LocalSegment).LoadReadState).Return(nil).Build()
+	defer loadRead2.UnPatch()
+	prepRead.UnPatch()
+	prepReadErr := mockey.Mock((*segments.LocalSegment).PrepareReadLoad).Return(nil, merr.ErrServiceInternal).Build()
+	_, err = loader.PrepareBaseFromRead(ctx, segment, shared, info)
+	require.ErrorIs(t, err, merr.ErrServiceInternal)
+	prepReadErr.UnPatch()
+}
