@@ -1114,7 +1114,7 @@ func TestQueryNodeLoadMaxInflightRatio(t *testing.T) {
 	t.Cleanup(base.mgr.Close)
 	params.Init(base)
 	item := &params.QueryNodeCfg.LoadMaxInflightRatio
-	require.Equal(t, "queryNode.load.scheduler.maxInflightRatio", item.Key)
+	require.Equal(t, "queryNode.load.pacer.maxInflightRatio", item.Key)
 	require.Zero(t, item.GetAsFloat())
 	for _, value := range []string{"-0.1", "bad", "NaN", "+Inf", "-Inf", "1e309", ""} {
 		require.NoError(t, params.Save(item.Key, value))
@@ -1129,6 +1129,66 @@ func TestQueryNodeLoadMaxInflightRatio(t *testing.T) {
 	field, ok := reflect.TypeOf(&params.QueryNodeCfg).Elem().FieldByName("LoadMaxInflightRatio")
 	require.True(t, ok)
 	require.Equal(t, "true", field.Tag.Get("refreshable"))
+}
+
+func TestQueryNodeLoadInitialInflightRatio(t *testing.T) {
+	params := &ComponentParam{}
+	base := NewBaseTable(SkipRemote(true), SkipEnv(true), Files(nil))
+	t.Cleanup(base.mgr.Close)
+	params.Init(base)
+	item := &params.QueryNodeCfg.LoadInitialInflightRatio
+	require.Equal(t, "queryNode.load.pacer.initialInflightRatio", item.Key)
+	require.Equal(t, 0.4, item.GetAsFloat())
+	for _, value := range []string{"0", "-1", "NaN", "+Inf", "bad", "1e309"} {
+		require.NoError(t, params.Save(item.Key, value))
+		require.Equal(t, 0.4, item.GetAsFloat(), value)
+	}
+	for _, value := range []string{"0.25", "2.0"} {
+		require.NoError(t, params.Save(item.Key, value))
+		require.Equal(t, value, item.GetValue())
+	}
+}
+
+func TestQueryNodeLoadPacerSettings(t *testing.T) {
+	params := &ComponentParam{}
+	base := NewBaseTable(SkipRemote(true), SkipEnv(true), Files(nil))
+	t.Cleanup(base.mgr.Close)
+	params.Init(base)
+	cfg := &params.QueryNodeCfg
+	for _, tc := range []struct {
+		item                          *ParamItem
+		key, fallback, valid, invalid string
+	}{
+		{&cfg.LoadMinInflightRatio, "minInflightRatio", "0", "1.5", "-1"},
+		{&cfg.LoadDecreaseRatio, "decreaseRatio", "0.25", "0.5", "1.01"},
+		{&cfg.LoadIncreaseRatio, "increaseRatio", "0.02", "1", "0"},
+		{&cfg.LoadPressureWaitMs, "pressureWaitMs", "150", "1", "9223372036855"},
+	} {
+		require.Equal(t, "queryNode.load.pacer."+tc.key, tc.item.Key)
+		require.Equal(t, tc.fallback, tc.item.GetValue())
+		require.NoError(t, params.Save(tc.item.Key, tc.valid))
+		require.Equal(t, tc.valid, tc.item.GetValue())
+		for _, bad := range []string{tc.invalid, "NaN", "+Inf", "-1", "bad"} {
+			require.NoError(t, params.Save(tc.item.Key, bad))
+			require.Equal(t, tc.fallback, tc.item.GetValue(), "%s=%s", tc.key, bad)
+		}
+	}
+}
+
+func TestQueryNodeLoadDynamicInflightMode(t *testing.T) {
+	params := &ComponentParam{}
+	base := NewBaseTable(SkipRemote(true), SkipEnv(true), Files([]string{}))
+	t.Cleanup(base.mgr.Close)
+	params.Init(base)
+	mode := &params.QueryNodeCfg.LoadDynamicInflightMode
+	require.Equal(t, "queryNode.load.pacer.dynamicInflightMode", mode.Key)
+	require.Equal(t, "disabled", mode.GetValue())
+	for _, value := range []string{"observe", "enforce", "disabled"} {
+		require.NoError(t, params.Save(mode.Key, value))
+		require.Equal(t, value, mode.GetValue())
+	}
+	require.NoError(t, params.Save(mode.Key, "invalid"))
+	require.Equal(t, "disabled", mode.GetValue())
 }
 
 func TestComponentParam_LazyColumnGroupEnabled(t *testing.T) {

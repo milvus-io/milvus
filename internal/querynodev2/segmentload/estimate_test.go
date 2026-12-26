@@ -132,9 +132,7 @@ func (suite *SegmentLoaderDetailSuite) TestAdmitPlanWithDeltaLogs() {
 			return 100
 		}).Build()
 		defer patchUsedMemory.UnPatch()
-		patchTotalMemory := mockey.Mock(hardware.GetMemoryCount).To(func() uint64 {
-			return 1024 * 1024 * 1024
-		}).Build()
+		patchTotalMemory := mockey.Mock(hardware.GetMemoryCountWithStatus).Return(uint64(1<<30), true).Build()
 		defer patchTotalMemory.UnPatch()
 
 		suite.loader.duf.usage.Store(200)
@@ -324,7 +322,7 @@ func TestLoadingResourceJSONFlatReservation(t *testing.T) {
 			reserved, released := 0, 0
 			for _, patch := range []*mockey.Mocker{
 				mockey.Mock(hardware.GetUsedMemoryCount).Return(uint64(100)).Build(),
-				mockey.Mock(hardware.GetMemoryCount).Return(uint64(1000)).Build(),
+				mockey.Mock(hardware.GetMemoryCountWithStatus).Return(uint64(1000), true).Build(),
 				mockey.Mock(hardware.GetAllGPUMemoryInfo).Return([]hardware.GPUMemoryInfo{{TotalMemory: 100, FreeMemory: 100}}, nil).Build(),
 				mockey.Mock(loadresource.TryReserve).To(func(_ context.Context, got LoadResource) (bool, error) {
 					reserved++
@@ -389,7 +387,7 @@ func newResourceTestLoader(t *testing.T, tiered bool) *Loader {
 	}
 	for _, patch := range []*mockey.Mocker{
 		mockey.Mock(hardware.GetUsedMemoryCount).Return(uint64(100)).Build(),
-		mockey.Mock(hardware.GetMemoryCount).Return(uint64(1000)).Build(),
+		mockey.Mock(hardware.GetMemoryCountWithStatus).Return(uint64(1000), true).Build(),
 		mockey.Mock(hardware.GetAllGPUMemoryInfo).Return([]hardware.GPUMemoryInfo{{TotalMemory: 100, FreeMemory: 100}}, nil).Build(),
 	} {
 		t.Cleanup(func() { patch.UnPatch() })

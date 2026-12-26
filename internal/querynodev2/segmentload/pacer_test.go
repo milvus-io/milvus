@@ -346,7 +346,7 @@ func TestSegmentLoadPacerAdmissionRetryClassification(t *testing.T) {
 			case "canceled":
 				cancel()
 			}
-			defer mockey.Mock(hardware.GetMemoryCount).Return(totalMem).Build().UnPatch()
+			defer mockey.Mock(hardware.GetMemoryCountWithStatus).Return(totalMem, totalMem != 0).Build().UnPatch()
 			defer mockey.Mock(hardware.GetUsedMemoryCount).Return(usedMem).Build().UnPatch()
 			defer mockey.Mock(hardware.GetAllGPUMemoryInfo).Return([]hardware.GPUMemoryInfo{{TotalMemory: 100, FreeMemory: 100}}, gpuErr).Build().UnPatch()
 			outcome := "error"
@@ -526,7 +526,7 @@ func TestGPUPlacementFailureDoesNotRequestExclusiveAdmission(t *testing.T) {
 	setInflightRatio(t, "0.1")
 	require.NoError(t, paramtable.Get().Save(paramtable.Get().QueryNodeCfg.TieredEvictionEnabled.Key, "false"))
 	loader := &Loader{duf: &diskUsageFetcher{usage: atomic.NewInt64(0), err: atomic.NewError(nil)}}
-	defer mockey.Mock(hardware.GetMemoryCount).Return(uint64(1000)).Build().UnPatch()
+	defer mockey.Mock(hardware.GetMemoryCountWithStatus).Return(uint64(1000), true).Build().UnPatch()
 	defer mockey.Mock(hardware.GetUsedMemoryCount).Return(uint64(100)).Build().UnPatch()
 	active, err := admitInflight(t.Context(), loader, 40)
 	require.NoError(t, err)
@@ -773,8 +773,56 @@ func TestSegmentLoadPacerInflightRatioAboveOne(t *testing.T) {
 	require.Equal(t, uint64(math.MaxUint64), inflightLimit(1000, math.MaxFloat64))
 }
 
+func TestInflightFallbackSkipsCapacityRecheck(t *testing.T) {
+	paramtable.Init()
+	cfg := paramtable.Get()
+	mode := cfg.QueryNodeCfg.LoadDynamicInflightMode.Key
+	tiered := cfg.QueryNodeCfg.TieredEvictionEnabled.Key
+	setInflightRatio(t, "1")
+	t.Cleanup(func() {
+		require.NoError(t, cfg.Reset(mode))
+		require.NoError(t, cfg.Reset(tiered))
+	})
+	require.NoError(t, cfg.Save(mode, "enforce"))
+	sample := mockey.Mock(hardware.GetMemoryCountWithStatus).Return(uint64(1<<30), false).Build()
+	defer sample.UnPatch()
+	for _, enabled := range []string{"false", "true"} {
+		require.NoError(t, cfg.Save(tiered, enabled))
+		loader := &Loader{duf: &diskUsageFetcher{usage: atomic.NewInt64(0), err: atomic.NewError(nil)}}
+		p := &loader.pacer
+		p.inflight.count = 1
+		p.window = inflightWindow{mode: "enforce", capacity: 128 << 20, ceiling: 128 << 20, target: 48 << 20, sampledAt: time.Now()}
+		before := sample.Times()
+		_, err := admitInflight(t.Context(), loader, 64<<20)
+		var oversized *oversizedLoadError
+		require.ErrorAs(t, err, &oversized)
+		require.Equal(t, before+1, sample.Times(), "one lookup per admission check")
+		require.True(t, oversized.StillOversized())
+		require.Equal(t, before+2, sample.Times(), "one lookup per drain check")
+		require.EqualValues(t, 128<<20, p.window.ceiling)
+		require.EqualValues(t, 48<<20, p.window.target)
+	}
+}
+
+func TestSegmentLoadPacerExplicitStaticLimit(t *testing.T) {
+	loader := newResourceTestLoader(t, false)
+	require.Equal(t, "disabled", dynamicInflightMode())
+	setInflightRatio(t, "0.6") // The test loader has 1,000 bytes of memory.
+	first, err := admitInflight(t.Context(), loader, 600)
+	require.NoError(t, err)
+	defer first.admission.Release()
+	blocked, err := admitInflight(t.Context(), loader, 1)
+	require.ErrorIs(t, err, errInflightLimit)
+	require.True(t, blocked.RetryAdmission)
+	setInflightRatio(t, "0")
+	second, err := admitInflight(t.Context(), loader, 1)
+	require.NoError(t, err)
+	second.admission.Release()
+}
+
 func TestSegmentLoadPacerDefaultInflightAndOverflowRecovery(t *testing.T) {
 	loader := newResourceTestLoader(t, false)
+	require.Zero(t, inflightRatio())
 	first, err := admitInflight(context.Background(), loader, math.MaxUint64)
 	require.NoError(t, err)
 	second, err := admitInflight(context.Background(), loader, 10)
@@ -920,7 +968,7 @@ func TestSegmentLoadPacerTieredEvictionBeforeRSSCheck(t *testing.T) {
 	loader := &Loader{duf: &diskUsageFetcher{usage: atomic.NewInt64(0), err: atomic.NewError(nil)}}
 	used := uint64(1000)
 	defer mockey.Mock(hardware.GetUsedMemoryCount).To(func() uint64 { return used }).Build().UnPatch()
-	defer mockey.Mock(hardware.GetMemoryCount).Return(uint64(1000)).Build().UnPatch()
+	defer mockey.Mock(hardware.GetMemoryCountWithStatus).Return(uint64(1000), true).Build().UnPatch()
 	defer mockey.Mock(loadresource.TryReserve).To(func(context.Context, LoadResource) (bool, error) { used = 100; return true, nil }).Build().UnPatch()
 	defer mockey.Mock(loadresource.Release).To(func(LoadResource) {}).Build().UnPatch()
 	result, err := admitInflight(context.Background(), loader, 10)
@@ -979,7 +1027,7 @@ func TestSegmentLoadPacerRSSSamplingSerializesWithRelease(t *testing.T) {
 		}
 		return 100
 	}).Build().UnPatch()
-	defer mockey.Mock(hardware.GetMemoryCount).Return(uint64(1000)).Build().UnPatch()
+	defer mockey.Mock(hardware.GetMemoryCountWithStatus).Return(uint64(1000), true).Build().UnPatch()
 	first, err := testAdmit(context.Background(), loader, &loadEstimate{MemorySize: 700})
 	require.NoError(t, err)
 	block.Store(true)
@@ -1029,7 +1077,7 @@ func TestSegmentLoadPacerRechecksCapacityAfterCacheWait(t *testing.T) {
 	setInflightRatio(t, "0.2")
 	loader := &Loader{duf: &diskUsageFetcher{usage: atomic.NewInt64(0), err: atomic.NewError(nil)}}
 	capacity := uint64(1000)
-	defer mockey.Mock(hardware.GetMemoryCount).To(func() uint64 { return capacity }).Build().UnPatch()
+	defer mockey.Mock(hardware.GetMemoryCountWithStatus).To(func() (uint64, bool) { return capacity, true }).Build().UnPatch()
 	defer mockey.Mock(hardware.GetUsedMemoryCount).Return(uint64(100)).Build().UnPatch()
 	calls, released := 0, 0
 	defer mockey.Mock(loadresource.TryReserve).To(func(context.Context, LoadResource) (bool, error) {
@@ -1131,7 +1179,7 @@ func TestDisabledThrottleSamplesCapacityOnlyAfterCacheWait(t *testing.T) {
 	setInflightRatio(t, "0")
 	loader := &Loader{duf: &diskUsageFetcher{usage: atomic.NewInt64(0), err: atomic.NewError(nil)}}
 	samples := 0
-	defer mockey.Mock(hardware.GetMemoryCount).To(func() uint64 { samples++; return 1000 }).Build().UnPatch()
+	defer mockey.Mock(hardware.GetMemoryCountWithStatus).To(func() (uint64, bool) { samples++; return 1000, true }).Build().UnPatch()
 	defer mockey.Mock(hardware.GetUsedMemoryCount).Return(uint64(100)).Build().UnPatch()
 	defer mockey.Mock(loadresource.TryReserve).Return(true, nil).Build().UnPatch()
 	defer mockey.Mock(loadresource.Release).To(func(LoadResource) {}).Build().UnPatch()
@@ -1181,4 +1229,22 @@ func TestTieredDiskCapacityShrinksDuringReservation(t *testing.T) {
 	require.Equal(t, 1, released)
 	require.Zero(t, loader.pacer.inflight)
 	require.Zero(t, loader.pacer.ledger)
+}
+
+func TestInflightRefusalUsesUpdatedWindow(t *testing.T) {
+	e := inflightLoadError{weight: 60, maxOtherBytes: 40}
+	hint := scheduler.InflightHint{CheckBytes: true, UsedBytes: 50}
+	require.False(t, e.CanRetryAfter(hint))
+	hint.LimitBytes = 110
+	require.True(t, e.CanRetryAfter(hint))
+	hint.LimitBytes = 59
+	require.False(t, e.CanRetryAfter(hint))
+	e.waitForGPU = true
+	hint.LimitBytes = 110
+	require.False(t, e.CanRetryAfter(hint))
+	hint.CheckGPU = true
+	require.True(t, e.CanRetryAfter(hint))
+	hint.LimitBytes = 40
+	hint.UsedBytes = 0
+	require.True(t, e.CanRetryAfter(hint), "recheck an idle-only load after a shrink")
 }

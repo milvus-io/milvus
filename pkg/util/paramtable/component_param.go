@@ -4975,10 +4975,16 @@ type queryNodeConfig struct {
 	DiskWriteRateLimiterMiddlePriorityRatio ParamItem `refreshable:"true"`
 	DiskWriteRateLimiterLowPriorityRatio    ParamItem `refreshable:"true"`
 
-	LoadMaxInflightRatio ParamItem `refreshable:"true"`
-
 	// LoadMaxPendingPlans bounds Go physical preparation until execution starts.
 	LoadMaxPendingPlans ParamItem `refreshable:"true"`
+
+	LoadDynamicInflightMode  ParamItem `refreshable:"true"`
+	LoadMinInflightRatio     ParamItem `refreshable:"true"`
+	LoadInitialInflightRatio ParamItem `refreshable:"true"`
+	LoadMaxInflightRatio     ParamItem `refreshable:"true"`
+	LoadDecreaseRatio        ParamItem `refreshable:"true"`
+	LoadIncreaseRatio        ParamItem `refreshable:"true"`
+	LoadPressureWaitMs       ParamItem `refreshable:"true"`
 
 	// Load settings are internal and independent of the persisted storage format.
 	LoadAsyncReadEnabled             ParamItem `refreshable:"true"`
@@ -5113,6 +5119,74 @@ func (p *queryNodeConfig) ResolveLoadAdmissionLimits(asyncEnabled bool) (budgetB
 		return getAsInt64(value)
 	}
 	return resolve(&p.LoadTransientBudgetBytes), resolve(&p.LoadAdmissionSlots)
+}
+
+func (p *queryNodeConfig) initLoadPacerParams(base *BaseTable) {
+	const prefix = "queryNode.load.pacer."
+	p.LoadDynamicInflightMode = ParamItem{
+		Key:          prefix + "dynamicInflightMode",
+		Version:      "3.1.0",
+		DefaultValue: "disabled",
+		Export:       true,
+		Doc:          "Adjust the inflight byte limit on sustained native load queue pressure. Requires a positive maxInflightRatio. Use disabled (default), observe (record only), or enforce (apply to new admissions). Invalid values disable adjustment.",
+		Formatter: func(value string) string {
+			switch value {
+			case "observe", "enforce":
+				return value
+			default:
+				return "disabled"
+			}
+		},
+	}
+	p.LoadDynamicInflightMode.Init(base.mgr)
+
+	// Capacity ratios can exceed one because added bytes also include mmap files.
+	initRatio := func(item *ParamItem, name, fallback, doc string, valid func(float64) bool) {
+		*item = ParamItem{
+			Key:          prefix + name,
+			Version:      "3.1.0",
+			DefaultValue: fallback,
+			Export:       true,
+			Doc:          doc,
+			Formatter: func(value string) string {
+				ratio, err := strconv.ParseFloat(value, 64)
+				if err != nil || math.IsInf(ratio, 0) || !valid(ratio) {
+					return fallback
+				}
+				return value
+			},
+		}
+		item.Init(base.mgr)
+	}
+	capacityRatio := func(r float64) bool { return r >= 0 }
+	stepRatio := func(r float64) bool { return r > 0 && r <= 1 }
+	initRatio(&p.LoadMinInflightRatio, "minInflightRatio", "0",
+		"Minimum dynamic target as a fraction of QueryNode memory. The floor is at least 32 MiB and never exceeds the configured ceiling.", capacityRatio)
+	initRatio(&p.LoadInitialInflightRatio, "initialInflightRatio", "0.4",
+		"Starting fraction of QueryNode memory in observe and enforce modes, clamped to the floor and ceiling. Applies on mode entry or restart after idle.",
+		func(r float64) bool { return r > 0 })
+	initRatio(&p.LoadMaxInflightRatio, "maxInflightRatio", "0",
+		"Maximum estimated added bytes across pending cache reservations and executing loads as a fraction of QueryNode memory. Includes mmap disk volume and excludes temporary overhead. Values above 1 are allowed. The default of 0 disables byte limiting and dynamic adjustment while keeping resource checks. Oversized loads can run alone.", capacityRatio)
+	initRatio(&p.LoadDecreaseRatio, "decreaseRatio", "0.25",
+		"Fraction removed from the smaller of the current target and recent peak usage under sustained pressure. Valid range (0, 1].", stepRatio)
+	initRatio(&p.LoadIncreaseRatio, "increaseRatio", "0.02",
+		"Fraction of the ceiling added per recovery step when demand exceeds the target. Each step is at least 16 MiB, capped at the ceiling. Valid range (0, 1].", stepRatio)
+
+	p.LoadPressureWaitMs = ParamItem{
+		Key:          prefix + "pressureWaitMs",
+		Version:      "3.1.0",
+		DefaultValue: "150",
+		Export:       true,
+		Doc:          "Minimum age in milliseconds of the oldest queued native load for a pressure sample. Requires a positive integer.",
+		Formatter: func(value string) string {
+			ms, err := strconv.ParseInt(value, 10, 64)
+			if err != nil || ms <= 0 || ms > math.MaxInt64/int64(time.Millisecond) {
+				return p.LoadPressureWaitMs.DefaultValue
+			}
+			return value
+		},
+	}
+	p.LoadPressureWaitMs.Init(base.mgr)
 }
 
 func (p *queryNodeConfig) init(base *BaseTable, storage *LocalStorageConfig) {
@@ -6397,20 +6471,7 @@ user-task-polling:
 	// TODO: Check the combined Go and native worker counts against the node's thread budget.
 	p.initPoolParams(base)
 
-	p.LoadMaxInflightRatio = ParamItem{
-		Key:          "queryNode.load.scheduler.maxInflightRatio",
-		Version:      "3.1.0",
-		DefaultValue: "0",
-		Export:       true,
-		Doc:          "Maximum added loading volume across pending cache reservations and executing loads, as a ratio of QueryNode memory capacity (0.2 for 20%, 2.0 for 200%). Includes mmap disk volume but excludes temporary overhead. The default of 0 disables the byte limit while retaining accounting and resource checks. With a positive limit, an oversized request can run only when idle. Changes do not cancel executing tasks. Invalid values use 0.",
-		Formatter: func(value string) string {
-			if ratio, err := strconv.ParseFloat(value, 64); err != nil || ratio < 0 || math.IsNaN(ratio) || math.IsInf(ratio, 0) {
-				return p.LoadMaxInflightRatio.DefaultValue
-			}
-			return value
-		},
-	}
-	p.LoadMaxInflightRatio.Init(base.mgr)
+	p.initLoadPacerParams(base)
 
 	p.LoadMaxPendingPlans = ParamItem{
 		Key:          "queryNode.load.scheduler.maxPendingPlans",

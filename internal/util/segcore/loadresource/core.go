@@ -21,12 +21,14 @@ package loadresource
 #include <stdint.h>
 #include <stdlib.h>
 #include "common/protobuf_utils_c.h"
+#include "monitor/monitor_c.h"
 #include "segcore/segment_resource_c.h"
 */
 import "C"
 
 import (
 	"context"
+	"time"
 	"unsafe"
 
 	"google.golang.org/protobuf/proto"
@@ -40,6 +42,13 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
+
+// LoadAdmissionPressure reports the higher utilization of finite native byte and
+// slot budgets. The oldest wait is zero when all priority queues are empty.
+func LoadAdmissionPressure() (utilization float64, oldestWait time.Duration, ok bool) {
+	p := C.GetLoadAdmissionPressure()
+	return float64(p.utilization), time.Duration(float64(p.oldest_wait_seconds) * float64(time.Second)), bool(p.valid)
+}
 
 // estimateCoreResources supplies metadata and resolved local index options to
 // segcore. All field/index size calculations stay on the loading implementation's side.

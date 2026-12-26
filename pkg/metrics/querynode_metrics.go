@@ -641,6 +641,22 @@ var (
 			loadTypeName,
 		})
 
+	QueryNodeLoadInflightBytes = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Namespace: milvusNamespace,
+			Subsystem: typeutil.QueryNodeRole,
+			Name:      "load_inflight_bytes",
+			Help:      "Sampled in-flight load bytes, dynamic target, and effective byte limit during loading.",
+		}, []string{nodeIDLabelName, "kind"})
+
+	QueryNodeLoadInflightEvents = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: milvusNamespace,
+			Subsystem: typeutil.QueryNodeRole,
+			Name:      "load_inflight_events_total",
+			Help:      "Window increases, decreases, missed samples, and additional byte refusals predicted in observe mode.",
+		}, []string{nodeIDLabelName, "event"})
+
 	QueryNodeLoadIndexLatency = prometheus.NewHistogramVec(
 		prometheus.HistogramOpts{
 			Namespace: milvusNamespace,
@@ -1002,6 +1018,8 @@ func RegisterQueryNode(registry *prometheus.Registry) {
 	registry.MustRegister(StoppingBalanceNodeNum)
 	registry.MustRegister(StoppingBalanceChannelNum)
 	registry.MustRegister(QueryNodeLoadSegmentConcurrency)
+	registry.MustRegister(QueryNodeLoadInflightBytes)
+	registry.MustRegister(QueryNodeLoadInflightEvents)
 	registry.MustRegister(QueryNodeLoadIndexLatency)
 	registry.MustRegister(QueryNodeSegmentAccessTotal)
 	registry.MustRegister(QueryNodeSegmentAccessDuration)

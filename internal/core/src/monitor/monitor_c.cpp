@@ -11,6 +11,7 @@
 
 #include <stdlib.h>
 #include <string.h>
+#include <algorithm>
 #include <mutex>
 #include <string>
 
@@ -21,6 +22,42 @@
 #include "common/PrometheusClient.h"
 #include "monitor_c.h"
 #include "cachinglayer/LoadAdmissionController.h"
+#include "cachinglayer/LoadAdmissionMetrics.h"
+
+namespace {
+// UpdateMetrics publishes one snapshot as separate gauges. Serialize both readers.
+std::mutex scrape_mutex;
+}  // namespace
+
+CLoadAdmissionPressure
+GetLoadAdmissionPressure() {
+    try {
+        std::unique_lock lock(scrape_mutex, std::try_to_lock);
+        if (!lock.owns_lock()) {
+            return {};
+        }
+        // Refresh queue ages even when no admission or scrape has occurred.
+        milvus::cachinglayer::LoadAdmissionController::GetInstance()
+            .UpdateMetrics();
+        using namespace milvus::cachinglayer::monitor;
+        const auto utilization = [](double used, double capacity) {
+            return capacity > 0 ? used / capacity : 0.0;
+        };
+        const auto bytes =
+            utilization(internal_load_admission_reserved_bytes.Value(),
+                        internal_load_admission_capacity_bytes.Value());
+        const auto slots =
+            utilization(internal_load_admission_reserved_slots.Value(),
+                        internal_load_admission_capacity_slots.Value());
+        const auto oldest = std::max(
+            {internal_load_admission_oldest_wait_seconds_urgent.Value(),
+             internal_load_admission_oldest_wait_seconds_high.Value(),
+             internal_load_admission_oldest_wait_seconds_low.Value()});
+        return {std::max(bytes, slots), oldest, true};
+    }
+    CGO_CATCH_AND_LOG("GetLoadAdmissionPressure")
+    return {};
+}
 
 char*
 GetCoreMetrics() {
@@ -29,9 +66,6 @@ GetCoreMetrics() {
     // exception crossing the C boundary and terminating the process. Mirrors
     // GetKnowhereMetrics in segcore/metrics_c.cpp.
     try {
-        // Concurrent Go gathers must not interleave snapshot publication with
-        // collection and return mixed or stale admission gauges.
-        static std::mutex scrape_mutex;
         std::lock_guard lock(scrape_mutex);
         milvus::cachinglayer::LoadAdmissionController::GetInstance()
             .UpdateMetrics();

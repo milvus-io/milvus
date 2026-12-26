@@ -11,12 +11,24 @@
 
 #pragma once
 
+#include <stdbool.h>
+
 #ifdef __cplusplus
 extern "C" {
 #endif
 
 char*
 GetCoreMetrics();
+
+typedef struct {
+    double utilization;
+    double oldest_wait_seconds;
+    bool valid;
+} CLoadAdmissionPressure;
+
+// A concurrent metrics scrape can make this sample unavailable.
+CLoadAdmissionPressure
+GetLoadAdmissionPressure(void);
 
 #ifdef __cplusplus
 };

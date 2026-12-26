@@ -54,9 +54,8 @@ func (p *Plan) Admit(ctx context.Context) (scheduler.Admission, bool, error) {
 	if p.usage == nil {
 		return nil, false, nil
 	}
-	// Preserve the first attempt's capacity checks. Only skip sampling on GPU retries.
 	if p.gpuWait != nil {
-		if p.gpuWait.ratio == inflightRatio() && p.loader.pacer.gpuBusy() {
+		if p.loader.pacer.canReuseGPUWait(p.gpuWait) {
 			return nil, true, p.gpuWait
 		}
 		p.gpuWait = nil

@@ -44,6 +44,7 @@ type Admission interface {
 // InflightHint identifies which waiters may retry. Admission rechecks live limits.
 type InflightHint struct {
 	UsedBytes  uint64
+	LimitBytes uint64 // An updated limit, or zero to use the limit at refusal.
 	CheckBytes bool
 	CheckGPU   bool
 }
@@ -446,6 +447,43 @@ func (s *Scheduler) Notify() {
 	}
 }
 
+// StartInflightSampler runs once per node, outside dispatch and scheduler locks.
+// Only an increase in the enforced limit should return a retry hint.
+func (s *Scheduler) StartInflightSampler(period time.Duration, sample func(queued bool) InflightHint) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return
+	}
+	s.drain.Go(func() {
+		ticker := time.NewTicker(period)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-s.loopDone:
+				return
+			case <-ticker.C:
+			}
+			s.mu.Lock()
+			queued := s.ready.Len() != 0 || s.retry.Len() != 0
+			s.mu.Unlock()
+			hint := sample(queued)
+			if !hint.CheckBytes {
+				continue
+			}
+			s.mu.Lock()
+			if s.draining != nil {
+				// Force a live size check before waiting for the last worker.
+				s.exclusive.retry.at = time.Now()
+				s.Notify()
+			} else {
+				s.retryInflightLocked(hint)
+			}
+			s.mu.Unlock()
+		}
+	})
+}
+
 // Close cancels and joins preparation owners, queued/running tasks and cleanup.
 // Call outside manager locks and never from this scheduler's completion callback.
 // It does not close the shared execution pool.
@@ -505,7 +543,7 @@ func (s *Scheduler) run() {
 		if drain != nil && !time.Now().Before(retryAt) {
 			required := drain.StillOversized()
 			s.mu.Lock()
-			if s.exclusive == blocked {
+			if s.exclusive == blocked && blocked.retry.at.Equal(retryAt) {
 				if required {
 					blocked.retry.at = time.Now().Add(time.Second)
 				} else {
@@ -773,6 +811,11 @@ func (s *Scheduler) retryAdmissionLocked(t *task, err error) {
 		if t.retry.oversizedRefusals >= 2 {
 			s.exclusive, s.draining = t, oversized
 			t.retry.at = time.Now().Add(time.Second)
+			// A limit hint can arrive during Admit, before the drain is visible.
+			// Releases also carry the current limit, so recheck even if it did not grow.
+			if s.unclaimed.LimitBytes != 0 || s.claimedBytes.LimitBytes != 0 {
+				t.retry.at = time.Now()
+			}
 			s.enqueueReadyLocked(t)
 			return
 		}
@@ -849,7 +892,8 @@ func (s *Scheduler) promoteInflightLocked(hint InflightHint) bool {
 
 func (s *Scheduler) retryInflightLocked(released InflightHint) {
 	if s.promoteInflightLocked(released) {
-		if released.CheckBytes && (!s.claimedBytes.CheckBytes || released.UsedBytes < s.claimedBytes.UsedBytes) {
+		changed := released.LimitBytes != 0 && released.LimitBytes != s.claimedBytes.LimitBytes
+		if released.CheckBytes && (changed || !s.claimedBytes.CheckBytes || released.UsedBytes < s.claimedBytes.UsedBytes) {
 			s.claimedBytes = released
 		}
 		// With no ready tasks the dispatcher is not listening for pool capacity.
@@ -862,6 +906,9 @@ func (s *Scheduler) retryInflightLocked(released InflightHint) {
 	}
 	s.unclaimed.CheckGPU = s.unclaimed.CheckGPU || released.CheckGPU
 	s.unclaimed.CheckBytes = s.unclaimed.CheckBytes || released.CheckBytes
+	if released.LimitBytes != 0 {
+		s.unclaimed.LimitBytes = released.LimitBytes
+	}
 }
 
 func (s *Scheduler) finish(t *task) {
