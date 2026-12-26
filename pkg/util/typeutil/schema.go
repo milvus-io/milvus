@@ -1792,10 +1792,10 @@ func AppendFieldData(dst, src []*schemapb.FieldData, idx int64, fieldIdxs ...int
 								Contents: make([][]byte, 0),
 							},
 						}
-						dstVector.Dim = srcVector.SparseFloatVector.Dim
 					}
 					vec := dstVector.Data.(*schemapb.VectorField_SparseFloatVector).SparseFloatVector
 					appendSize += appendSparseFloatArraySingleRow(vec, srcVector.SparseFloatVector, fieldIdx)
+					dstVector.Dim = vec.Dim
 				}
 			case *schemapb.VectorField_Int8Vector:
 				if !isNullRow {

@@ -126,6 +126,9 @@ func (s *OrderedReduceStream) prepareOrderBy() error {
 	}
 	result.Status = merr.Success()
 	s.attachMetadata(result)
-	s.outputChunks, err = SplitRetrieveResult(result, s.chunkBytes)
-	return err
+	s.outputChunks = nil
+	return splitRetrieveResult(result, s.chunkBytes, true, func(chunk *internalpb.RetrieveResults) error {
+		s.outputChunks = append(s.outputChunks, chunk)
+		return nil
+	})
 }

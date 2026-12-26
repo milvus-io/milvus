@@ -26,6 +26,7 @@ import (
 	"github.com/bytedance/mockey"
 	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 
 	commonpb "github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
@@ -366,7 +367,11 @@ func TestSearchEmitsOversizedUnitAlone(t *testing.T) {
 		}},
 	})
 	const chunkBytes = 22 // First hit is 21 bytes; the second exceeds the budget on its own.
-	chunks, err := SplitSearchResult(result, chunkBytes)
+	var chunks []*internalpb.SearchResults
+	err := SplitSearchResult(result, chunkBytes, func(chunk *internalpb.SearchResults) error {
+		chunks = append(chunks, chunk)
+		return nil
+	})
 	require.NoError(t, err)
 	require.Len(t, chunks, 2)
 	assertSearchChunk(t, chunks[0], []int64{1}, []float32{0.9}, []int64{1})
@@ -767,7 +772,11 @@ func TestSplitSearchResultReusesSingleChunk(t *testing.T) {
 					result.SlicedNumCount = 2
 				}
 				before := proto.Clone(result)
-				chunks, err := SplitSearchResult(result, 256*1024)
+				var chunks []*internalpb.SearchResults
+				err := SplitSearchResult(result, 256*1024, func(chunk *internalpb.SearchResults) error {
+					chunks = append(chunks, chunk)
+					return nil
+				})
 				require.NoError(t, err)
 				require.Len(t, chunks, 1)
 				require.Same(t, result, chunks[0])
@@ -822,7 +831,11 @@ func TestSplitSearchResultNullableVectorCopyScansLinearly(t *testing.T) {
 			}).Build()
 			defer patch.UnPatch()
 
-			chunks, err := SplitSearchResult(result, 1)
+			var chunks []*internalpb.SearchResults
+			err := SplitSearchResult(result, 1, func(chunk *internalpb.SearchResults) error {
+				chunks = append(chunks, chunk)
+				return nil
+			})
 			require.NoError(t, err)
 			require.Len(t, chunks, rows)
 			for i, chunk := range chunks {
@@ -858,7 +871,11 @@ func TestSplitSearchResultSingleChunkThreshold(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			result := newSearchChunk(1, int64(len(tc.hits)), tc.hits)
-			chunks, err := SplitSearchResult(result, tc.chunkBytes)
+			var chunks []*internalpb.SearchResults
+			err := SplitSearchResult(result, tc.chunkBytes, func(chunk *internalpb.SearchResults) error {
+				chunks = append(chunks, chunk)
+				return nil
+			})
 			require.NoError(t, err)
 			require.Len(t, chunks, tc.chunks)
 			if tc.chunks == 1 {
@@ -883,7 +900,11 @@ func TestSplitSearchResultDoesNotUseBlobLengthForThreshold(t *testing.T) {
 	require.NoError(t, err)
 	require.Greater(t, searchChunkBytes(t, hits[:99]...), len(blob))
 	result.ResultData, result.SlicedBlob = nil, blob
-	chunks, err := SplitSearchResult(result, len(blob))
+	var chunks []*internalpb.SearchResults
+	err = SplitSearchResult(result, len(blob), func(chunk *internalpb.SearchResults) error {
+		chunks = append(chunks, chunk)
+		return nil
+	})
 	require.NoError(t, err)
 	require.Greater(t, len(chunks), 1)
 	var ids []int64
@@ -911,11 +932,148 @@ func TestSplitSearchResultSingleChunkStillValidates(t *testing.T) {
 			case "blob":
 				result.ResultData, result.SlicedBlob = nil, []byte{0xff}
 			}
-			chunks, err := SplitSearchResult(result, 256*1024)
+			var chunks []*internalpb.SearchResults
+			err := SplitSearchResult(result, 256*1024, func(chunk *internalpb.SearchResults) error {
+				chunks = append(chunks, chunk)
+				return nil
+			})
 			require.ErrorIs(t, err, merr.ErrServiceInternal)
 			require.Nil(t, chunks)
 		})
 	}
+}
+
+func TestSplitSearchResultSmallBlobFastPath(t *testing.T) {
+	t.Run("valid_small_blob_forwards_unchanged", func(t *testing.T) {
+		result := newSearchChunk(1, 2, []testHit{{1, .9}, {2, .8}})
+		blob, err := proto.Marshal(result.ResultData)
+		require.NoError(t, err)
+		require.LessOrEqual(t, len(blob), (256*1024)/8)
+		result.ResultData, result.SlicedBlob = nil, blob
+
+		var chunks []*internalpb.SearchResults
+		err = SplitSearchResult(result, 256*1024, func(chunk *internalpb.SearchResults) error {
+			chunks = append(chunks, chunk)
+			return nil
+		})
+		require.NoError(t, err)
+		require.Len(t, chunks, 1)
+		require.Same(t, result, chunks[0])
+		require.Nil(t, chunks[0].ResultData)
+		require.Equal(t, blob, chunks[0].SlicedBlob)
+	})
+
+	t.Run("mismatched_dimensions_rejected", func(t *testing.T) {
+		for _, field := range []string{"nq", "topK"} {
+			result := newSearchChunk(1, 2, []testHit{{1, .9}})
+			if field == "nq" {
+				result.ResultData.NumQueries = 2
+			} else {
+				result.ResultData.TopK = 3
+			}
+			blob, err := proto.Marshal(result.ResultData)
+			require.NoError(t, err)
+			result.ResultData, result.SlicedBlob = nil, blob
+
+			err = SplitSearchResult(result, 256*1024, func(*internalpb.SearchResults) error {
+				t.Fatal("invalid blob must not emit")
+				return nil
+			})
+			require.ErrorIs(t, err, merr.ErrServiceInternal)
+		}
+	})
+
+	t.Run("empty_small_blob_still_normalizes", func(t *testing.T) {
+		result := newSearchChunk(1, 2, nil)
+		blob, err := proto.Marshal(result.ResultData)
+		require.NoError(t, err)
+		result.ResultData, result.SlicedBlob = nil, blob
+
+		var chunks []*internalpb.SearchResults
+		err = SplitSearchResult(result, 256*1024, func(chunk *internalpb.SearchResults) error {
+			chunks = append(chunks, chunk)
+			return nil
+		})
+		require.NoError(t, err)
+		require.Len(t, chunks, 1)
+		require.Nil(t, chunks[0].SlicedBlob)
+		require.NotNil(t, chunks[0].ResultData)
+		require.Empty(t, chunks[0].ResultData.Scores)
+	})
+
+	t.Run("empty_result_data_normalizes_omitted_topks", func(t *testing.T) {
+		result := &internalpb.SearchResults{
+			Status:     merr.Success(),
+			MetricType: "IP",
+			NumQueries: 2,
+			TopK:       3,
+			ResultData: &schemapb.SearchResultData{
+				NumQueries: 2,
+				TopK:       3,
+			},
+		}
+		var chunks []*internalpb.SearchResults
+		err := SplitSearchResult(result, 256*1024, func(chunk *internalpb.SearchResults) error {
+			chunks = append(chunks, chunk)
+			return nil
+		})
+		require.NoError(t, err)
+		require.Len(t, chunks, 1)
+		require.NotSame(t, result, chunks[0])
+		require.Equal(t, []int64{0, 0}, chunks[0].GetResultData().GetTopks())
+		require.Empty(t, result.GetResultData().GetTopks(), "must not mutate caller result")
+	})
+
+	t.Run("differential_parity_across_small_blob_boundary", func(t *testing.T) {
+		// Malformed packed scores (len=5, not a multiple of 4).
+		var badPackedScores []byte
+		badPackedScores = protowire.AppendTag(badPackedScores, 1, protowire.VarintType)
+		badPackedScores = protowire.AppendVarint(badPackedScores, 1)
+		badPackedScores = protowire.AppendTag(badPackedScores, 2, protowire.VarintType)
+		badPackedScores = protowire.AppendVarint(badPackedScores, 2)
+		badPackedScores = protowire.AppendTag(badPackedScores, 4, protowire.BytesType)
+		badPackedScores = protowire.AppendBytes(badPackedScores, []byte{1, 2, 3, 4, 5})
+
+		// Empty Topks with non-empty hits.
+		missingTopks := newSearchChunk(1, 2, []testHit{{1, .9}})
+		missingTopks.ResultData.Topks = nil
+		missingTopksBlob, err := proto.Marshal(missingTopks.ResultData)
+		require.NoError(t, err)
+
+		// len(Scores) != hitCount (2 scores, 1 ID).
+		mismatchedScores := newSearchChunk(1, 2, []testHit{{1, .9}})
+		mismatchedScores.ResultData.Scores = []float32{0.9, 0.8}
+		mismatchedScoresBlob, err := proto.Marshal(mismatchedScores.ResultData)
+		require.NoError(t, err)
+
+		for _, tc := range []struct {
+			name string
+			blob []byte
+		}{
+			{name: "malformed_packed_scores", blob: badPackedScores},
+			{name: "missing_topks", blob: missingTopksBlob},
+			{name: "score_id_count_mismatch", blob: mismatchedScoresBlob},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				below := len(tc.blob)*8 - 1 // forces full decode (len(blob) > chunkBytes/8)
+				above := len(tc.blob) * 8   // hits small-blob check (len(blob) <= chunkBytes/8)
+				for _, chunkBytes := range []int{below, above} {
+					res := &internalpb.SearchResults{
+						Status:     merr.Success(),
+						MetricType: "IP",
+						NumQueries: 1,
+						TopK:       2,
+						SlicedBlob: tc.blob,
+					}
+					err := SplitSearchResult(res, chunkBytes, func(*internalpb.SearchResults) error {
+						t.Fatalf("chunkBytes=%d must not emit invalid blob", chunkBytes)
+						return nil
+					})
+					require.ErrorIs(t, err, merr.ErrServiceInternal, "chunkBytes=%d", chunkBytes)
+				}
+			})
+		}
+	})
 }
 
 func BenchmarkSplitSearchResultAndMarshal(b *testing.B) {
@@ -951,23 +1109,24 @@ func BenchmarkSplitSearchResultAndMarshal(b *testing.B) {
 					require.NoError(b, err)
 					result.ResultData, result.SlicedBlob = nil, blob
 				}
-				chunks, err := SplitSearchResult(result, 256*1024)
+				chunkCount := 0
+				err := SplitSearchResult(result, 256*1024, func(*internalpb.SearchResults) error {
+					chunkCount++
+					return nil
+				})
 				require.NoError(b, err)
 				b.ReportAllocs()
 				b.ResetTimer()
 				for i := 0; i < b.N; i++ {
-					chunks, err := SplitSearchResult(result, 256*1024)
+					err := SplitSearchResult(result, 256*1024, func(chunk *internalpb.SearchResults) error {
+						_, marshalErr := proto.Marshal(&viewpb.SearchOnViewStreamResponse{Payload: &viewpb.SearchOnViewStreamResponse_Chunk{Chunk: chunk}})
+						return marshalErr
+					})
 					if err != nil {
 						b.Fatal(err)
 					}
-					for _, chunk := range chunks {
-						_, err := proto.Marshal(&viewpb.SearchOnViewStreamResponse{Payload: &viewpb.SearchOnViewStreamResponse_Chunk{Chunk: chunk}})
-						if err != nil {
-							b.Fatal(err)
-						}
-					}
 				}
-				b.ReportMetric(float64(len(chunks)), "chunks/op")
+				b.ReportMetric(float64(chunkCount), "chunks/op")
 			})
 		}
 	}
@@ -979,10 +1138,14 @@ func TestSplitSearchResultPreservesQueryBoundaries(t *testing.T) {
 		[]testHit{{id: 10, score: 0.95}, {id: 11, score: 0.85}},
 	)
 
-	chunks, err := SplitSearchResult(result, searchChunkBytes(t,
+	var chunks []*internalpb.SearchResults
+	err := SplitSearchResult(result, searchChunkBytes(t,
 		testHit{id: 1, score: 0.9},
 		testHit{id: 2, score: 0.8},
-	))
+	), func(chunk *internalpb.SearchResults) error {
+		chunks = append(chunks, chunk)
+		return nil
+	})
 	require.NoError(t, err)
 	require.Len(t, chunks, 3)
 	assertSearchChunk(t, chunks[0], []int64{1, 2}, []float32{0.9, 0.8}, []int64{2, 0})
@@ -995,7 +1158,11 @@ func TestSplitSearchResultSlicesHitLocations(t *testing.T) {
 	result.HitLocations = &internalpb.SearchHitLocations{
 		SegmentIds: []int64{8, 6, 8}, SegmentOffsets: []int64{2, 90, 17},
 	}
-	chunks, err := SplitSearchResult(result, 1)
+	var chunks []*internalpb.SearchResults
+	err := SplitSearchResult(result, 1, func(chunk *internalpb.SearchResults) error {
+		chunks = append(chunks, chunk)
+		return nil
+	})
 	require.NoError(t, err)
 	require.Len(t, chunks, 3)
 	for i, chunk := range chunks {
@@ -1003,7 +1170,16 @@ func TestSplitSearchResultSlicesHitLocations(t *testing.T) {
 		require.Equal(t, result.HitLocations.SegmentOffsets[i:i+1], chunk.HitLocations.SegmentOffsets)
 	}
 	result.HitLocations.SegmentOffsets = nil
-	_, err = SplitSearchResult(result, 1)
+	err = SplitSearchResult(result, 1, func(*internalpb.SearchResults) error { return nil })
+	require.Error(t, err)
+
+	// Small SlicedBlob carrying HitLocations must still validate HitLocations counts.
+	blob, marshalErr := proto.Marshal(result.ResultData)
+	require.NoError(t, marshalErr)
+	blobResult := proto.Clone(result).(*internalpb.SearchResults)
+	blobResult.ResultData = nil
+	blobResult.SlicedBlob = blob
+	err = SplitSearchResult(blobResult, 1<<20, func(*internalpb.SearchResults) error { return nil })
 	require.Error(t, err)
 }
 
@@ -1018,7 +1194,11 @@ func TestSplitSearchResultAcceptsUnitThatCrossesThreshold(t *testing.T) {
 		testHit{id: 2, score: 0.8},
 	) - 1
 
-	chunks, err := SplitSearchResult(result, chunkBytes)
+	var chunks []*internalpb.SearchResults
+	err := SplitSearchResult(result, chunkBytes, func(chunk *internalpb.SearchResults) error {
+		chunks = append(chunks, chunk)
+		return nil
+	})
 	require.NoError(t, err)
 	require.Len(t, chunks, 2)
 	assertSearchChunk(t, chunks[0], []int64{1, 2}, []float32{0.9, 0.8}, []int64{2})
@@ -1046,10 +1226,14 @@ func TestSplitSearchResultEmitsMetadataOnce(t *testing.T) {
 	result.FilterValidCounts = []int64{5, 6}
 	result.ResultData.AllSearchCount = 50
 
-	chunks, err := SplitSearchResult(result, searchChunkBytes(t,
+	var chunks []*internalpb.SearchResults
+	err := SplitSearchResult(result, searchChunkBytes(t,
 		testHit{id: 1, score: 0.9},
 		testHit{id: 2, score: 0.8},
-	))
+	), func(chunk *internalpb.SearchResults) error {
+		chunks = append(chunks, chunk)
+		return nil
+	})
 	require.NoError(t, err)
 	require.Len(t, chunks, 2)
 
@@ -1086,9 +1270,14 @@ func TestSplitSearchResultEmitsEmptyChunkWithMetadata(t *testing.T) {
 	result.ScannedTotalBytes = 40
 	result.ResultData.AllSearchCount = 50
 
-	chunks, err := SplitSearchResult(result, 2)
+	var chunks []*internalpb.SearchResults
+	err := SplitSearchResult(result, 2, func(chunk *internalpb.SearchResults) error {
+		chunks = append(chunks, chunk)
+		return nil
+	})
 	require.NoError(t, err)
 	require.Len(t, chunks, 1)
+	require.Same(t, result, chunks[0])
 	require.Empty(t, chunks[0].GetResultData().GetIds().GetIntId().GetData())
 	require.Equal(t, []int64{0}, chunks[0].GetResultData().GetTopks())
 	require.Equal(t, int64(100), chunks[0].GetCostAggregation().GetTotalRelatedDataSize())
@@ -1096,6 +1285,27 @@ func TestSplitSearchResultEmitsEmptyChunkWithMetadata(t *testing.T) {
 	require.Equal(t, int64(30), chunks[0].GetScannedRemoteBytes())
 	require.Equal(t, int64(40), chunks[0].GetScannedTotalBytes())
 	require.Equal(t, int64(50), chunks[0].GetResultData().GetAllSearchCount())
+}
+
+func TestSplitSearchResultStopsOnSendError(t *testing.T) {
+	result := newSearchChunk(1, 3,
+		[]testHit{{id: 1, score: 0.9}, {id: 2, score: 0.8}, {id: 3, score: 0.7}},
+	)
+	sendErr := errors.New("stream canceled")
+	emitted := 0
+	err := SplitSearchResult(result, 1, func(chunk *internalpb.SearchResults) error {
+		emitted++
+		if emitted == 1 {
+			assertSearchChunk(t, chunk, []int64{1}, []float32{0.9}, []int64{1})
+			return sendErr
+		}
+		return nil
+	})
+	require.ErrorIs(t, err, sendErr)
+	require.Equal(t, 1, emitted)
+
+	err = SplitSearchResult(result, 1, nil)
+	require.ErrorIs(t, err, merr.ErrServiceInternal)
 }
 
 func TestOrderedReduceStreamAggregatesMetadataOnce(t *testing.T) {
@@ -1443,7 +1653,11 @@ func TestOrderedReduceKeepsWinningPhysicalRows(t *testing.T) {
 	require.Equal(t, []int64{111, 222, 111}, loc.SegmentIds)
 
 	require.Equal(t, []uint32{0, 1, 0}, loc.SourceIndices)
-	chunks, err := SplitSearchResult(got, 1)
+	var chunks []*internalpb.SearchResults
+	err = SplitSearchResult(got, 1, func(chunk *internalpb.SearchResults) error {
+		chunks = append(chunks, chunk)
+		return nil
+	})
 	require.NoError(t, err)
 	require.Len(t, chunks, 3)
 	for i := range chunks {

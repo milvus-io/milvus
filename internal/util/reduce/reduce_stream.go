@@ -48,6 +48,7 @@ type ChildStreams[T any] struct {
 	streams     []ReduceStream[T]           // Child streams owned by this manager.
 	receiving   []bool                      // Whether each child has a Recv in progress.
 	drained     []bool                      // Whether each child has returned EOF.
+	pull        []chan struct{}             // Wakes each child's reusable Recv loop for the next Chunk.
 	completions chan childRecvCompletion[T] // Delivers asynchronous Recv results to the owner.
 	done        chan struct{}               // Signals cancellation to waiting receive calls.
 	cancelOnce  sync.Once                   // Ensures the cancellation signal is closed once.
@@ -67,9 +68,40 @@ func NewChildStreams[T any, S ReduceStream[T]](streams []S) *ChildStreams[T] {
 		streams:     children,
 		receiving:   make([]bool, len(children)),
 		drained:     make([]bool, len(children)),
+		pull:        make([]chan struct{}, len(children)),
 		completions: make(chan childRecvCompletion[T], max(1, len(children))),
 		done:        make(chan struct{}),
 	}
+}
+
+func (s *ChildStreams[T]) startReceive(i int) {
+	s.receiving[i] = true
+	if pull := s.pull[i]; pull != nil {
+		pull <- struct{}{}
+		return
+	}
+	pull := make(chan struct{}, 1)
+	s.pull[i] = pull
+	s.pending.Add(1)
+	go func(childIndex int, childStream ReduceStream[T], pull <-chan struct{}) {
+		defer s.pending.Done()
+		for {
+			chunk, err := childStream.Recv()
+			s.completions <- childRecvCompletion[T]{
+				childIndex: childIndex,
+				chunk:      chunk,
+				err:        err,
+			}
+			if err != nil {
+				return
+			}
+			select {
+			case <-s.done:
+				return
+			case <-pull:
+			}
+		}
+	}(i, s.streams[i], pull)
 }
 
 // ReceiveUntilReady receives until each active child's Buffer has a Unit.
@@ -85,7 +117,7 @@ func (s *ChildStreams[T]) ReceiveUntilReady(
 		}
 
 		allReady := true
-		for i, stream := range s.streams {
+		for i := range s.streams {
 			if s.drained[i] || hasUnit(i) {
 				continue
 			}
@@ -95,17 +127,7 @@ func (s *ChildStreams[T]) ReceiveUntilReady(
 				continue
 			}
 
-			s.receiving[i] = true
-			s.pending.Add(1)
-			go func(childIndex int, childStream ReduceStream[T]) {
-				defer s.pending.Done()
-				chunk, err := childStream.Recv()
-				s.completions <- childRecvCompletion[T]{
-					childIndex: childIndex,
-					chunk:      chunk,
-					err:        err,
-				}
-			}(i, stream)
+			s.startReceive(i)
 		}
 
 		if allReady {
@@ -119,6 +141,9 @@ func (s *ChildStreams[T]) ReceiveUntilReady(
 		case received = <-s.completions:
 		}
 		s.receiving[received.childIndex] = false
+		if received.err != nil {
+			s.pull[received.childIndex] = nil
+		}
 		if errors.Is(received.err, io.EOF) {
 			s.drained[received.childIndex] = true
 			continue
@@ -145,7 +170,7 @@ func (s *ChildStreams[T]) ReceiveAnyReady(
 		}
 
 		active := false
-		for i, stream := range s.streams {
+		for i := range s.streams {
 			if s.drained[i] {
 				continue
 			}
@@ -157,17 +182,7 @@ func (s *ChildStreams[T]) ReceiveAnyReady(
 				continue
 			}
 
-			s.receiving[i] = true
-			s.pending.Add(1)
-			go func(childIndex int, childStream ReduceStream[T]) {
-				defer s.pending.Done()
-				chunk, err := childStream.Recv()
-				s.completions <- childRecvCompletion[T]{
-					childIndex: childIndex,
-					chunk:      chunk,
-					err:        err,
-				}
-			}(i, stream)
+			s.startReceive(i)
 		}
 		if !active {
 			return nil
@@ -180,6 +195,9 @@ func (s *ChildStreams[T]) ReceiveAnyReady(
 		case received = <-s.completions:
 		}
 		s.receiving[received.childIndex] = false
+		if received.err != nil {
+			s.pull[received.childIndex] = nil
+		}
 		if errors.Is(received.err, io.EOF) {
 			s.drained[received.childIndex] = true
 			continue
@@ -225,6 +243,7 @@ func (s *ChildStreams[T]) Close() error {
 		<-s.completions
 	}
 	clear(s.receiving)
+	clear(s.pull)
 	if len(closeErrors) == 1 {
 		s.closeErr = closeErrors[0]
 	} else {

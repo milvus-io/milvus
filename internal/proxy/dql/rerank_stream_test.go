@@ -236,7 +236,11 @@ func TestRerankStreamingMatchesBatch(t *testing.T) {
 							for worker := 0; worker < 2; worker++ {
 								result := &internalpb.SearchResults{Status: merr.Success(), MetricType: metric, NumQueries: 2, TopK: 4, ResultData: proto.Clone(data).(*schemapb.SearchResultData)}
 								batchWorkers = append(batchWorkers, proto.Clone(result).(*internalpb.SearchResults))
-								chunks, err := searchreducestream.SplitSearchResult(result, chunkBytes)
+								var chunks []*internalpb.SearchResults
+								err := searchreducestream.SplitSearchResult(result, chunkBytes, func(chunk *internalpb.SearchResults) error {
+									chunks = append(chunks, chunk)
+									return nil
+								})
 								require.NoError(t, err)
 								leaf := &fakeLegacySearchStream{}
 								for _, chunk := range chunks {

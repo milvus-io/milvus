@@ -93,7 +93,11 @@ func runGroupedSearchComparison(t *testing.T, request *internalpb.SearchRequest,
 		var children []searchreducestream.ReduceStream
 		for i, node := range nodes {
 			batchInputs[i] = proto.Clone(node).(*internalpb.SearchResults)
-			chunks, err := searchreducestream.SplitSearchResult(proto.Clone(node).(*internalpb.SearchResults), chunkBytes)
+			var chunks []*internalpb.SearchResults
+			err := searchreducestream.SplitSearchResult(proto.Clone(node).(*internalpb.SearchResults), chunkBytes, func(chunk *internalpb.SearchResults) error {
+				chunks = append(chunks, chunk)
+				return nil
+			})
 			require.NoError(t, err)
 			children = append(children, &searchTaskReduceStream{chunks: chunks})
 		}
@@ -217,7 +221,11 @@ func TestSearchGroupByStreamingOrderByAppliesOffsetAfterSorting(t *testing.T) {
 	patch := mockey.Mock((*fakeLegacyQueryClient).Search).To(func(_ *fakeLegacyQueryClient, _ context.Context, req *queryclient.LegacySearchRequest) (*queryclient.LegacySearchResult, error) {
 		require.True(t, req.AllowStreaming)
 		require.Zero(t, req.Req.GetOffset())
-		chunks, err := searchreducestream.SplitSearchResult(input, 1)
+		var chunks []*internalpb.SearchResults
+		err := searchreducestream.SplitSearchResult(input, 1, func(chunk *internalpb.SearchResults) error {
+			chunks = append(chunks, chunk)
+			return nil
+		})
 		require.NoError(t, err)
 		stream, err := searchreducestream.NewReduceStream(req.Req, []searchreducestream.ReduceStream{&searchTaskReduceStream{chunks: chunks}}, 1)
 		require.NoError(t, err)

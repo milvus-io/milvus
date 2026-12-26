@@ -95,7 +95,11 @@ func TestOrderedReduceStreamIteratorDrainParity(t *testing.T) {
 						require.NoError(t, err)
 						children := make([]ReduceStream, len(inputs))
 						for i, input := range inputs {
-							chunks, err := SplitRetrieveResult(input, 1)
+							var chunks []*internalpb.RetrieveResults
+							err := SplitRetrieveResult(input, 1, func(chunk *internalpb.RetrieveResults) error {
+								chunks = append(chunks, chunk)
+								return nil
+							})
 							require.NoError(t, err)
 							require.Len(t, chunks, 2)
 							child := &queryTestStream{}
@@ -161,7 +165,11 @@ func TestShardReduceStreamTimestampTieAtIteratorBoundary(t *testing.T) {
 							require.NoError(t, err)
 							children := make([]ReduceStream, len(inputs))
 							for i, input := range inputs {
-								chunks, err := SplitRetrieveResult(input, chunkBytes)
+								var chunks []*internalpb.RetrieveResults
+								err := SplitRetrieveResult(input, chunkBytes, func(chunk *internalpb.RetrieveResults) error {
+									chunks = append(chunks, chunk)
+									return nil
+								})
 								require.NoError(t, err)
 								child := &queryTestStream{}
 								for _, chunk := range chunks {

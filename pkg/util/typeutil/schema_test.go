@@ -8434,3 +8434,32 @@ func TestHasVectorField(t *testing.T) {
 		}},
 	}))
 }
+
+func TestAppendFieldDataSparseFloatVectorSyncsOuterDim(t *testing.T) {
+	row0 := CreateSparseFloatRow([]uint32{2}, []float32{1.0})  // dim = 3
+	row1 := CreateSparseFloatRow([]uint32{10}, []float32{2.0}) // dim = 11
+	src := []*schemapb.FieldData{{
+		Type:      schemapb.DataType_SparseFloatVector,
+		FieldName: "sparse",
+		FieldId:   101,
+		Field: &schemapb.FieldData_Vectors{Vectors: &schemapb.VectorField{
+			Dim: 11,
+			Data: &schemapb.VectorField_SparseFloatVector{
+				SparseFloatVector: &schemapb.SparseFloatArray{
+					Dim:      11,
+					Contents: [][]byte{row0, row1},
+				},
+			},
+		}},
+	}}
+
+	dst := PrepareResultFieldData(src, 2)
+	computer := NewFieldDataIdxComputer(src)
+	AppendFieldData(dst, src, 0, computer.Compute(0)...)
+	assert.Equal(t, int64(3), dst[0].GetVectors().GetDim())
+	assert.Equal(t, int64(3), dst[0].GetVectors().GetSparseFloatVector().GetDim())
+
+	AppendFieldData(dst, src, 1, computer.Compute(1)...)
+	assert.Equal(t, int64(11), dst[0].GetVectors().GetDim())
+	assert.Equal(t, int64(11), dst[0].GetVectors().GetSparseFloatVector().GetDim())
+}

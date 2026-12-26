@@ -286,7 +286,11 @@ func TestLegacyClientGroupedSearchStreamingSwitch(t *testing.T) {
 			service := &legacyServiceClient{searchResults: map[string]*internalpb.SearchResults{shard.VChannel: input}}
 			service.searchOnViewStream = func(ctx context.Context, _ qviews.WorkNode, req *viewpb.SearchOnViewRequest) (searchreducestream.ReduceStream, error) {
 				streamCalls++
-				chunks, err := searchreducestream.SplitSearchResult(proto.Clone(input).(*internalpb.SearchResults), int(req.GetStreamChunkBytes()))
+				var chunks []*internalpb.SearchResults
+				err := searchreducestream.SplitSearchResult(proto.Clone(input).(*internalpb.SearchResults), int(req.GetStreamChunkBytes()), func(chunk *internalpb.SearchResults) error {
+					chunks = append(chunks, chunk)
+					return nil
+				})
 				if err != nil {
 					return nil, err
 				}
@@ -525,7 +529,7 @@ func TestLegacyClientQueryReducesIteratorVChannelStreams(t *testing.T) {
 	require.Equal(t, []int64{1, 2}, first.GetIds().GetIntId().GetData())
 	second, err := result.Stream.Recv()
 	require.NoError(t, err)
-	require.Equal(t, []int64{3, 4}, second.GetIds().GetIntId().GetData())
+	require.Equal(t, []int64{3}, second.GetIds().GetIntId().GetData())
 	chunk, err := result.Stream.Recv()
 	require.Nil(t, chunk)
 	require.ErrorIs(t, err, io.EOF)

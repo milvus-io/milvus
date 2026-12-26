@@ -19,6 +19,7 @@ package dql
 import (
 	"context"
 	"fmt"
+	"math"
 	"strings"
 	"time"
 
@@ -49,6 +50,58 @@ const (
 	strongTS  = 0
 	boundedTS = 2
 )
+
+// The requested page is an upper bound, not an estimate of how many rows match.
+func initialStreamResultRows(rows int64, factor float64) int64 {
+	if factor == 1 { // Keep the exact limit rather than rounding it through float64.
+		return rows
+	}
+	return int64(math.Ceil(float64(rows) * factor))
+}
+
+func growStreamSlice[T any](src []T, stride, rows, limit int64) []T {
+	if stride <= 0 {
+		return src
+	}
+	capRows := int64(cap(src)) / stride
+	needed := int64(len(src))/stride + rows
+	if needed <= capRows {
+		return src
+	}
+	targetRows := min(limit, max(needed, 2*capRows))
+	if targetRows <= capRows {
+		return src
+	}
+	data := make([]T, len(src), targetRows*stride)
+	copy(data, src)
+	return data
+}
+
+// Reserve once per chunk: Go's smaller growth steps repeatedly copy wide
+// vectors on dense pages. Compact nullable payloads do not have one vector per row.
+func growStreamDenseVectors(output, chunk []*schemapb.FieldData, rows, limit int64) {
+	for i := 0; i < len(output) && i < len(chunk); i++ {
+		vectors := output[i].GetVectors()
+		dim := vectors.GetDim()
+		if vectors == nil || dim <= 0 || typeutil.IsCompactNullableVectorFieldData(chunk[i]) {
+			continue
+		}
+		switch dst := vectors.GetData().(type) {
+		case *schemapb.VectorField_FloatVector:
+			if dst.FloatVector != nil {
+				dst.FloatVector.Data = growStreamSlice(dst.FloatVector.Data, dim, rows, limit)
+			}
+		case *schemapb.VectorField_Float16Vector:
+			dst.Float16Vector = growStreamSlice(dst.Float16Vector, dim*2, rows, limit)
+		case *schemapb.VectorField_Bfloat16Vector:
+			dst.Bfloat16Vector = growStreamSlice(dst.Bfloat16Vector, dim*2, rows, limit)
+		case *schemapb.VectorField_Int8Vector:
+			dst.Int8Vector = growStreamSlice(dst.Int8Vector, dim, rows, limit)
+		case *schemapb.VectorField_BinaryVector:
+			dst.BinaryVector = growStreamSlice(dst.BinaryVector, dim/8, rows, limit)
+		}
+	}
+}
 
 // isAlpha returns true if the byte is an ASCII letter.
 func isAlpha(c uint8) bool {
