@@ -1264,31 +1264,29 @@ func (s *Server) GetSegmentsByStates(ctx context.Context, req *datapb.GetSegment
 		statesDict[state] = true
 	}
 
-	var segmentIDs []UniqueID
 	channels, err := s.getChannelsByCollectionID(ctx, collectionID)
 	if err != nil {
 		return &datapb.GetSegmentsByStatesResponse{
 			Status: merr.Status(err),
 		}, nil
 	}
+	var ret []UniqueID
+	var infos []*milvuspb.PersistentSegmentInfo
 	for _, channel := range channels {
-		channelSegmentsView := s.handler.GetCurrentSegmentsView(ctx, channel, partitionID)
-		if channelSegmentsView == nil {
+		view := s.handler.GetCurrentSegmentsView(ctx, channel, partitionID)
+		if view == nil {
 			continue
 		}
-		segmentIDs = append(segmentIDs, channelSegmentsView.FlushedSegmentIDs...)
-		segmentIDs = append(segmentIDs, channelSegmentsView.GrowingSegmentIDs...)
-		segmentIDs = append(segmentIDs, channelSegmentsView.L0SegmentIDs...)
-		segmentIDs = append(segmentIDs, channelSegmentsView.ImportingSegmentIDs...)
-	}
-
-	ret := make([]UniqueID, 0, len(segmentIDs))
-	infos := make([]*milvuspb.PersistentSegmentInfo, 0, len(segmentIDs))
-	for _, id := range segmentIDs {
-		seg := s.meta.GetHealthySegment(ctx, id)
-		if seg != nil && statesDict[seg.GetState()] {
-			ret = append(ret, id)
-			infos = append(infos, segmentutil.ToPersistentSegmentInfo(seg.SegmentInfo))
+		for _, ids := range [][]UniqueID{view.FlushedSegmentIDs, view.GrowingSegmentIDs, view.L0SegmentIDs, view.ImportingSegmentIDs} {
+			for _, id := range ids {
+				// Read from the view, not from meta: a compaction committed after
+				// the view was taken would hide this segment and its output.
+				seg := view.Segments[id]
+				if seg != nil && meta.IsSegmentHealthy(seg) && statesDict[seg.GetState()] {
+					ret = append(ret, id)
+					infos = append(infos, segmentutil.ToPersistentSegmentInfo(seg.SegmentInfo))
+				}
+			}
 		}
 	}
 
@@ -1301,7 +1299,12 @@ func (s *Server) GetSegmentsByStates(ctx context.Context, req *datapb.GetSegment
 					(partitionID < 0 || seg.GetPartitionID() == partitionID)
 			}),
 		)
+		selected := typeutil.NewUniqueSet(ret...)
 		for _, seg := range droppedSegments {
+			// A segment dropped after the view was taken is already listed.
+			if selected.Contain(seg.GetID()) {
+				continue
+			}
 			ret = append(ret, seg.GetID())
 			infos = append(infos, segmentutil.ToPersistentSegmentInfo(seg.SegmentInfo))
 		}

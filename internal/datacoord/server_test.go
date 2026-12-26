@@ -950,6 +950,59 @@ func TestGetFlushedSegments(t *testing.T) {
 	})
 }
 
+// compactAfterViewHandler commits a compaction right after the segments view is taken.
+type compactAfterViewHandler struct {
+	meta.Handler
+	compact func()
+}
+
+func (h *compactAfterViewHandler) GetCurrentSegmentsView(ctx context.Context, channel meta.RWChannel, partitionIDs ...UniqueID) *meta.SegmentsView {
+	view := h.Handler.GetCurrentSegmentsView(ctx, channel, partitionIDs...)
+	h.compact()
+	return view
+}
+
+func TestGetSegmentsByStatesCompactionAfterView(t *testing.T) {
+	newSegment := func(id int64, state commonpb.SegmentState, compactionFrom ...int64) *meta.SegmentInfo {
+		return meta.NewSegmentInfo(&datapb.SegmentInfo{
+			ID: id, CollectionID: 1, PartitionID: 1, InsertChannel: "ch1",
+			State: state, NumOfRows: 1000, CompactionFrom: compactionFrom,
+			StartPosition: &msgpb.MsgPosition{ChannelName: "ch1", MsgID: []byte{1}},
+			DmlPosition:   &msgpb.MsgPosition{ChannelName: "ch1", MsgID: []byte{2}, Timestamp: 2},
+		})
+	}
+	for _, states := range [][]commonpb.SegmentState{
+		{commonpb.SegmentState_Flushed},
+		{commonpb.SegmentState_Flushed, commonpb.SegmentState_Dropped},
+	} {
+		t.Run(fmt.Sprint(states), func(t *testing.T) {
+			svr := newTestServer(t)
+			defer closeTestServer(t, svr)
+			svr.meta.AddCollection(&meta.CollectionInfo{ID: 1, Partitions: []int64{1}, VChannelNames: []string{"ch1"}})
+			require.NoError(t, svr.meta.AddSegment(context.TODO(), newSegment(1, commonpb.SegmentState_Flushed)))
+			require.NoError(t, svr.meta.AddSegment(context.TODO(), newSegment(2, commonpb.SegmentState_Flushed)))
+			svr.handler = &compactAfterViewHandler{Handler: svr.handler, compact: func() {
+				svr.meta.Segments.PublishSegments([]*meta.SegmentInfo{
+					newSegment(1, commonpb.SegmentState_Dropped),
+					newSegment(3, commonpb.SegmentState_Flushed, 1),
+				})
+			}}
+
+			resp, err := svr.GetSegmentsByStates(context.TODO(), &datapb.GetSegmentsByStatesRequest{
+				CollectionID: 1, PartitionID: -1, States: states,
+			})
+			require.NoError(t, merr.CheckRPCCall(resp, err))
+			// The listing is the one from before the compaction, each segment once.
+			require.ElementsMatch(t, []int64{1, 2}, resp.GetSegments())
+			require.Len(t, resp.GetInfos(), len(resp.GetSegments()))
+			for i, info := range resp.GetInfos() {
+				require.Equal(t, resp.GetSegments()[i], info.GetSegmentID())
+				require.Equal(t, commonpb.SegmentState_Flushed, info.GetState())
+			}
+		})
+	}
+}
+
 func TestGetSegmentsByStates(t *testing.T) {
 	t.Run("normal case", func(t *testing.T) {
 		svr := newTestServer(t)
