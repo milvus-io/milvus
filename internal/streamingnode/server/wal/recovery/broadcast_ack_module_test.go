@@ -907,12 +907,18 @@ func TestSourceSwitchShardSplitRetainsOwnerUntilSourceSwitchPersisted(t *testing
 	require.NotNil(t, sourceCopy)
 	raw := sourceCopy.WithTimeTick(4).WithLastConfirmed(id).IntoImmutableMessage(id)
 	tracker := messageack.NewTracker(utility.WALCheckpoint{}, nil, nil)
-	module.Accept(tracker.Track(raw), nil)
+	tracked := tracker.Track(raw)
+	residualL0 := tracked.Clone()
+	module.Accept(tracked, nil)
 	<-firstAttempt
 	require.Zero(t, tracker.CompletedPoint().TimeTick)
 	require.Zero(t, acked.Load())
 	close(releaseFirst)
-	require.Eventually(t, func() bool { return tracker.CompletedPoint().TimeTick == 4 }, time.Second, time.Millisecond)
+	require.Eventually(t, func() bool { return acked.Load() == 1 }, time.Second, time.Millisecond)
 	require.EqualValues(t, 2, prepared.Load())
-	require.EqualValues(t, 1, acked.Load())
+	// ACK succeeds without waiting for residual L0/L1 handle release, while WAL
+	// checkpoint stays pinned until residualL0 finishes.
+	require.Zero(t, tracker.CompletedPoint().TimeTick)
+	residualL0.Release()
+	require.Eventually(t, func() bool { return tracker.CompletedPoint().TimeTick == 4 }, time.Second, time.Millisecond)
 }

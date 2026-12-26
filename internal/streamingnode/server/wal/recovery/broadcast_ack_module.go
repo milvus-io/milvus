@@ -97,6 +97,19 @@ func (m *broadcastAckModule) Accept(
 	m.ackTaskMu.Lock()
 	m.ackTasks = append(m.ackTasks, task)
 	m.ackTaskMu.Unlock()
+	if isSourceSwitchShardSplit(msg) && !message.IsAckBarrier(msg) {
+		task.poisoned = owner.IsPoisoned()
+		if task.poisoned {
+			owner.Release()
+			return
+		}
+		// Cut over as soon as SwitchTimeTick is durable in VChannelMeta
+		// (prepareSwitch); residual L1/L0 flushes drain during ShardSplitDraining
+		// while retaining their cloned handles in ackTracker for WAL replay safety.
+		task.exclusive.Store(true)
+		m.wakeDispatcher()
+		return
+	}
 	owner.RegisterExclusiveCallback(func() {
 		if owner.IsPoisoned() {
 			m.ackTaskMu.Lock()
