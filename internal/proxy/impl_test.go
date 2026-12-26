@@ -2284,6 +2284,34 @@ func TestRunAnalyzer(t *testing.T) {
 		require.Same(t, status, resp.GetStatus())
 		require.Equal(t, 1, call.Times())
 	})
+
+	for _, invalidParams := range []string{`{"type":`, `[]`, `null`, `123`, `"standard"`, `   `} {
+		mockey.PatchConvey(fmt.Sprintf("reject invalid inline analyzer params %s", invalidParams), t, func() {
+			mockStreamingAnalyzerClient()
+			call := mockey.Mock((*analyzerTestClient).RunAnalyzer).Return(&streamingpb.StreamingNodeRunAnalyzerResponse{Status: merr.Success()}, nil).Build()
+			resp, err := p.RunAnalyzer(ctx, &milvuspb.RunAnalyzerRequest{
+				AnalyzerParams: invalidParams,
+				Placeholder:    [][]byte{[]byte("hello")},
+			})
+			require.NoError(t, err)
+			require.ErrorIs(t, merr.Error(resp.GetStatus()), merr.ErrParameterInvalid)
+			require.Zero(t, call.Times())
+		})
+	}
+
+	for _, validParams := range []string{"", `{}`, `{"tokenizer":"standard"}`} {
+		mockey.PatchConvey(fmt.Sprintf("accept valid inline analyzer params %s", validParams), t, func() {
+			mockStreamingAnalyzerClient()
+			call := mockey.Mock((*analyzerTestClient).RunAnalyzer).Return(&streamingpb.StreamingNodeRunAnalyzerResponse{Status: merr.Success()}, nil).Build()
+			resp, err := p.RunAnalyzer(ctx, &milvuspb.RunAnalyzerRequest{
+				AnalyzerParams: validParams,
+				Placeholder:    [][]byte{[]byte("hello")},
+			})
+			require.NoError(t, err)
+			require.NoError(t, merr.Error(resp.GetStatus()))
+			require.Equal(t, 1, call.Times())
+		})
+	}
 }
 
 func Test_GetSegmentsInfo(t *testing.T) {

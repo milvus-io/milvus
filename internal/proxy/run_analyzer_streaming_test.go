@@ -197,3 +197,51 @@ func TestRunAnalyzerStreamingErrors(t *testing.T) {
 		})
 	}
 }
+
+func TestComputePhraseMatchSlopRejectsInvalidAnalyzerParams(t *testing.T) {
+	paramtable.Init()
+	for _, tc := range []struct {
+		name   string
+		params string
+	}{
+		{"malformed json", `{"type":`},
+		{"array", `[]`},
+		{"null", `null`},
+		{"number", `123`},
+		{"string", `"standard"`},
+		{"whitespace", `   `},
+	} {
+		mockey.PatchConvey(tc.name, t, func() {
+			node := &Proxy{}
+			node.UpdateStateCode(commonpb.StateCode_Healthy)
+			mockStreamingAnalyzerClient()
+			call := mockey.Mock((*analyzerTestClient).RunAnalyzer).Return(&streamingpb.StreamingNodeRunAnalyzerResponse{Status: merr.Success()}, nil).Build()
+			resp, err := node.ComputePhraseMatchSlop(t.Context(), &milvuspb.ComputePhraseMatchSlopRequest{
+				AnalyzerParams: tc.params,
+				QueryText:      "a b",
+				DataTexts:      []string{"a b"},
+			})
+			require.NoError(t, err)
+			require.ErrorIs(t, merr.Error(resp.GetStatus()), merr.ErrParameterInvalid)
+			require.Zero(t, call.Times())
+		})
+	}
+
+	mockey.PatchConvey("empty params uses default analyzer", t, func() {
+		node := &Proxy{}
+		node.UpdateStateCode(commonpb.StateCode_Healthy)
+		mockStreamingAnalyzerClient()
+		call := mockey.Mock((*analyzerTestClient).RunAnalyzer).Return(&streamingpb.StreamingNodeRunAnalyzerResponse{
+			Status: merr.Success(),
+			Result: &streamingpb.StreamingNodeRunAnalyzerResponse_PhraseMatch{PhraseMatch: &streamingpb.PhraseMatchResult{IsMatch: []bool{true}, Slops: []int64{0}}},
+		}, nil).Build()
+		resp, err := node.ComputePhraseMatchSlop(t.Context(), &milvuspb.ComputePhraseMatchSlopRequest{
+			AnalyzerParams: "",
+			QueryText:      "a b",
+			DataTexts:      []string{"a b"},
+		})
+		require.NoError(t, err)
+		require.NoError(t, merr.Error(resp.GetStatus()))
+		require.Equal(t, 1, call.Times())
+	})
+}
