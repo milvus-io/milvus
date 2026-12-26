@@ -3957,8 +3957,17 @@ OBJECT_FAILURES = {
     "corrupt_descriptor": ("job", r"failed to read manifest file.*invalid snapshot segment manifest"),
     "escape_descriptor": ("create", r"outside (?:snapshot|source) root|invalid snapshot object path"),
     "foreign_descriptor": ("create", r"outside snapshot root|does not match configured bucket"),
-    "missing_physical_manifest": ("job", r"File not found.*(?:Path does not exist|No such file or directory)"),
-    "corrupt_physical_manifest": ("job", r"Failed to deserialize Manifest.*(?:Invalid MILV magic|Invalid Avro)"),
+    "missing_physical_manifest": (
+        "job",
+        r"(?:File not found.*(?:Path does not exist|No such file or directory)|"
+        r"(?:AwsErrorNotFound|RESOURCE_NOT_FOUND|NO_SUCH_KEY|NoSuchKey).*loon FFI permanent error)",
+    ),
+    "corrupt_physical_manifest": (
+        "job",
+        r"(?:Failed to deserialize Manifest.*(?:Invalid MILV magic|Invalid Avro)|"
+        rf"Failed to read the complete file,\s*expected size=\d+,\s*actual size={len(CORRUPT_OBJECT_BYTES)}\b"
+        r".*loon FFI permanent error)",
+    ),
     "missing_data": (
         "job",
         r"failed to get reader stream.*(?:RESOURCE_NOT_FOUND|NO_SUCH_KEY|NoSuchKey|Path does not exist)",
@@ -4473,13 +4482,12 @@ class TestSnapshotImportErrors(SnapshotBatchBase):
             "missing_metadata",
             "missing_descriptor",
             "corrupt_descriptor",
-            "missing_physical_manifest",
             "missing_l0",
             "corrupt_l0",
             "missing_lob",
         ):
             pattern = rf"(?=[\s\S]*{re.escape(damaged)})[\s\S]*{pattern}"
-        elif variant in ("missing_data", "corrupt_data", "corrupt_lob"):
+        elif variant in ("missing_physical_manifest", "missing_data", "corrupt_data", "corrupt_lob"):
             # Loon names the source segment in these messages rather than its individual object.
             pattern = rf"(?=[\s\S]*{re.escape(base)})[\s\S]*{pattern}"
         batch.import_rejected(
