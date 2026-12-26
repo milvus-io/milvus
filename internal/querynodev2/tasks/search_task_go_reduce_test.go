@@ -50,6 +50,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
+	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/timerecord"
@@ -1638,7 +1639,21 @@ func TestExecuteMergedSubTasks_MixedTopKWithL1Rerank(t *testing.T) {
 	originNqs := []int64{1, 2}
 	originTopks := []int64{3, maxTopK}
 
-	ts := setupTestSegments(t, numSegments, msgLength, setupOpts{SkipSearchReq: true})
+	// Interleave the segments at 0.5, 1.5, ... on the first axis. Integer
+	// queries then have squared L2 distances with an exact fractional part of 0.25.
+	ts := setupTestSegments(t, numSegments, msgLength, setupOpts{
+		SkipSearchReq: true,
+		MutateInsertData: func(segmentIdx int, data *storage.InsertData) {
+			for _, field := range data.Data {
+				if vectors, ok := field.(*storage.FloatVectorFieldData); ok {
+					clear(vectors.Data)
+					for row := range msgLength {
+						vectors.Data[row*vectors.Dim] = float32(row*numSegments+segmentIdx) + 0.5
+					}
+				}
+			}
+		},
+	})
 	defer ts.cleanup()
 	ctx := context.Background()
 
@@ -1655,6 +1670,13 @@ func TestExecuteMergedSubTasks_MixedTopKWithL1Rerank(t *testing.T) {
 	for i := range originNqs {
 		req, err := mock_segcore.GenQueryRequest(
 			ts.collection.GetCCollection(), ts.segIDs, originNqs[i], originTopks[i], testCollectionID)
+		require.NoError(t, err)
+		queries := make([][]float32, originNqs[i])
+		for j := range queries {
+			queries[j] = make([]float32, mock_segcore.DefaultDim)
+			queries[j][0] = -float32(i + j)
+		}
+		req.Req.PlaceholderGroup, err = proto.Marshal(funcutil.Float32VectorsToPlaceholderGroup(queries))
 		require.NoError(t, err)
 		rawRequests[i] = req
 	}
