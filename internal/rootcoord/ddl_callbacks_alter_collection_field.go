@@ -114,16 +114,11 @@ func validateStructFieldAlterKeys(schema *schemapb.CollectionSchema, req *milvus
 }
 
 func (c *Core) broadcastAlterCollectionV2ForAlterCollectionField(ctx context.Context, req *milvuspb.AlterCollectionFieldRequest) error {
-	broadcastAPI, err := c.startBroadcastWithAliasOrCollectionLock(ctx, req.GetDbName(), req.GetCollectionName())
+	broadcastAPI, coll, err := c.startBroadcastWithAliasOrCollectionLock(ctx, req.GetDbName(), req.GetCollectionName(), false)
 	if err != nil {
 		return err
 	}
 	defer broadcastAPI.Close()
-
-	coll, err := c.meta.GetCollectionByName(ctx, req.GetDbName(), req.GetCollectionName(), typeutil.MaxTimestamp, false)
-	if err != nil {
-		return err
-	}
 
 	oldFieldProperties, err := GetFieldProperties(coll, req.GetFieldName())
 	if err != nil {

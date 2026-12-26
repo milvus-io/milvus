@@ -78,7 +78,9 @@ func TestDDLCallbacksSchemaEvolutionRejectsUnsafeAddCollectionFieldBeforeSideEff
 			mockBroadcastAPI.EXPECT().Broadcast(mock.Anything, mock.Anything).Run(func(context.Context, message.BroadcastMutableMessage) {
 				broadcasts++
 			}).Return(&types.BroadcastAppendResult{}, nil).Maybe()
-			lockMocker := mockey.Mock((*Core).startBroadcastWithAliasOrCollectionLock).Return(mockBroadcastAPI, nil).Build()
+			coll, err := core.meta.GetCollectionByName(ctx, dbName, collectionName, typeutil.MaxTimestamp, false)
+			require.NoError(t, err)
+			lockMocker := mockey.Mock((*Core).startBroadcastWithAliasOrCollectionLock).Return(mockBroadcastAPI, coll, nil).Build()
 			t.Cleanup(func() { lockMocker.UnPatch() })
 
 			schemaBytes, err := proto.Marshal(test.field)
@@ -329,7 +331,7 @@ func TestMilvusTableAdmitsStructDDL(t *testing.T) {
 			defer closeBroadcast.UnPatch()
 			lock := mockey.Mock((*Core).startBroadcastWithCollectionLock).Return(broadcast, nil).Build()
 			defer lock.UnPatch()
-			aliasLock := mockey.Mock((*Core).startBroadcastWithAliasOrCollectionLock).Return(broadcast, nil).Build()
+			aliasLock := mockey.Mock((*Core).startBroadcastWithAliasOrCollectionLock).Return(broadcast, coll, nil).Build()
 			defer aliasLock.UnPatch()
 			boundary := merr.WrapErrServiceUnavailableMsg("reached cache invalidation boundary")
 			cacheCalls := 0

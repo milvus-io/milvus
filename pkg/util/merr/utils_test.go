@@ -22,6 +22,8 @@ import (
 
 	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 )
@@ -127,6 +129,33 @@ func TestStatusInputErrorForcesNonRetriable(t *testing.T) {
 	// A non-input retriable error is unaffected.
 	plain := Status(retriable)
 	assert.True(t, plain.GetRetriable())
+}
+
+func TestErrCollectionDDLConflictWireContract(t *testing.T) {
+	err := WrapErrCollectionDDLConflictMsg("target changed concurrently: %s", "alias_x")
+	require.ErrorIs(t, err, ErrCollectionDDLConflict)
+	require.Equal(t, int32(113), Code(err))
+	require.Equal(t, SystemError, GetErrorType(err))
+	require.False(t, IsRetryableErr(err))
+	require.Contains(t, err.Error(), "target changed concurrently: alias_x")
+
+	st := Status(err)
+	require.Equal(t, int32(113), st.GetCode())
+	require.False(t, st.GetRetriable())
+	require.Empty(t, st.GetExtraInfo()[InputErrorFlagKey])
+
+	raw, marshalErr := proto.Marshal(st)
+	require.NoError(t, marshalErr)
+	var decoded commonpb.Status
+	require.NoError(t, proto.Unmarshal(raw, &decoded))
+
+	rt := Error(&decoded)
+	require.ErrorIs(t, rt, ErrCollectionDDLConflict)
+	require.Equal(t, int32(113), Code(rt))
+	require.Equal(t, SystemError, GetErrorType(rt))
+	require.False(t, IsRetryableErr(rt))
+	require.False(t, Status(rt).GetRetriable())
+	require.Contains(t, rt.Error(), "target changed concurrently: alias_x")
 }
 
 func TestIsMilvusError_WrappedChain(t *testing.T) {
