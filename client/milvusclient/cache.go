@@ -107,6 +107,10 @@ func (c *lruCache[V]) put(key collectionCacheKey, value V) {
 func (c *lruCache[V]) putMerge(key collectionCacheKey, value V, merge func(old, new V) V) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.putMergeLocked(key, value, merge)
+}
+
+func (c *lruCache[V]) putMergeLocked(key collectionCacheKey, value V, merge func(old, new V) V) {
 	if entry, ok := c.entries[key]; ok {
 		entry.value = merge(entry.value, value)
 		entry.lastAccess = c.nextAccess()
@@ -241,6 +245,16 @@ func (c *collectionSchemaCache) Insert(key collectionCacheKey, coll *entity.Coll
 	c.inner.put(key, coll)
 }
 
+// Check cancellation under the same lock as publication. A fetch abandoned
+// by all callers must never overwrite the result of its replacement.
+func (c *collectionSchemaCache) insertIfActive(ctx context.Context, key collectionCacheKey, coll *entity.Collection) {
+	c.inner.mu.Lock()
+	defer c.inner.mu.Unlock()
+	if ctx.Err() == nil {
+		c.inner.putMergeLocked(key, coll, func(_, next *entity.Collection) *entity.Collection { return next })
+	}
+}
+
 func (c *collectionSchemaCache) Remove(key collectionCacheKey) {
 	c.inner.remove(key)
 }
@@ -347,15 +361,15 @@ func (c *collectionCache) GetCollection(ctx context.Context, key collectionCache
 		}
 	}
 
-	coll, err, _ := c.sf.Do(key, func() (*entity.Collection, error) {
+	coll, err, _ := c.sf.DoContext(ctx, key, func(fetchCtx context.Context) (*entity.Collection, error) {
 		// fetch against the database recorded in the key, not the connection's
 		// current database: the key was built from the database at request
 		// time, and a concurrent UseDatabase must not move this fetch
-		coll, err := c.fetcher(ctx, key.db, key.collection)
+		coll, err := c.fetcher(fetchCtx, key.db, key.collection)
 		if err != nil {
 			return nil, err
 		}
-		c.collections.Insert(key, coll)
+		c.collections.insertIfActive(fetchCtx, key, coll)
 		return coll, nil
 	})
 	return coll, err
