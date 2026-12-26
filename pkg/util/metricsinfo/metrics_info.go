@@ -380,6 +380,7 @@ type DataCoordIndexInfo struct {
 	NumEntitiesIndexed int64
 	IndexName          string
 	FieldID            int64
+	IsVectorIndex      bool
 }
 
 type DataCoordCollectionInfo struct {

@@ -57,4 +57,7 @@ type QuotaSnapshot struct {
 	TotalBytes         int64
 	Collections        map[int64]*CollectionQuotaSnapshot
 	ScannedSegments    int
+	// IndexInfo holds the indexed rows of every collection, also when
+	// Collections has changes only.
+	IndexInfo map[int64][]*DataCoordIndexInfo
 }

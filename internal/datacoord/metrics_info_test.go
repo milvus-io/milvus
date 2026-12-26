@@ -19,6 +19,7 @@ package datacoord
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/assert"
@@ -30,6 +31,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/datacoord/index"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/datacoord/session"
@@ -38,6 +40,7 @@ import (
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/internal/mocks"
 	"github.com/milvus-io/milvus/internal/types"
+	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metricsinfo"
@@ -680,4 +683,116 @@ func TestServer_getSegmentsJSON(t *testing.T) {
 		assert.NoError(t, err)
 		assert.NotEmpty(t, result)
 	})
+}
+
+func TestServer_ReportsIndexedRows(t *testing.T) {
+	const (
+		indexedCollID   = int64(1)
+		growingCollID   = int64(2)
+		unindexedCollID = int64(3)
+
+		vectorIndexID  = int64(10)
+		scalarIndexID  = int64(11)
+		jsonIndexID    = int64(12)
+		droppedIndexID = int64(13)
+		structIndexID  = int64(14)
+	)
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+		{FieldID: 100, Name: "vector", DataType: schemapb.DataType_FloatVector},
+		{FieldID: 101, Name: "scalar", DataType: schemapb.DataType_Int64},
+		{FieldID: 102, Name: "json", DataType: schemapb.DataType_JSON},
+	}, StructArrayFields: []*schemapb.StructArrayFieldSchema{{
+		FieldID: 103, Name: "clips", Fields: []*schemapb.FieldSchema{
+			{FieldID: 104, Name: "clip_vector", DataType: schemapb.DataType_ArrayOfVector, ElementType: schemapb.DataType_FloatVector},
+		},
+	}}}
+	jsonFlat := []*commonpb.KeyValuePair{
+		{Key: common.IndexTypeKey, Value: "INVERTED"},
+		{Key: common.JSONCastTypeKey, Value: "JSON"},
+	}
+	build := func(segmentID, indexID int64, state commonpb.IndexState) *model.SegmentIndex {
+		return &model.SegmentIndex{
+			CollectionID: indexedCollID, SegmentID: segmentID, IndexID: indexID,
+			BuildID: segmentID*100 + indexID, IndexState: state,
+		}
+	}
+
+	im := newReadinessIndexMeta(indexedCollID, map[int64]*model.Index{
+		vectorIndexID:  {CollectionID: indexedCollID, FieldID: 100, IndexID: vectorIndexID, IndexName: "vector_idx"},
+		scalarIndexID:  {CollectionID: indexedCollID, FieldID: 101, IndexID: scalarIndexID, IndexName: "scalar_idx"},
+		jsonIndexID:    {CollectionID: indexedCollID, FieldID: 102, IndexID: jsonIndexID, IndexName: "json_idx", IndexParams: jsonFlat},
+		droppedIndexID: {CollectionID: indexedCollID, FieldID: 101, IndexID: droppedIndexID, IndexName: "dropped_idx", IsDeleted: true},
+		structIndexID:  {CollectionID: indexedCollID, FieldID: 104, IndexID: structIndexID, IndexName: "clip_idx"},
+	}, map[int64][]*model.SegmentIndex{
+		1: {
+			build(1, vectorIndexID, commonpb.IndexState_Finished),
+			build(1, scalarIndexID, commonpb.IndexState_Finished),
+			build(1, droppedIndexID, commonpb.IndexState_Finished),
+			build(1, structIndexID, commonpb.IndexState_Finished),
+		},
+		2: {
+			build(2, vectorIndexID, commonpb.IndexState_Finished),
+			build(2, scalarIndexID, commonpb.IndexState_InProgress),
+		},
+		// Compacted away, but its index records stay until garbage collection.
+		5: {build(5, vectorIndexID, commonpb.IndexState_Finished)},
+	})
+	im.Indexes[growingCollID] = map[int64]*model.Index{
+		vectorIndexID: {CollectionID: growingCollID, FieldID: 100, IndexID: vectorIndexID, IndexName: "vector_idx"},
+	}
+	mt := readinessMeta(&meta.CollectionInfo{ID: indexedCollID, Schema: schema}, im)
+	mt.AddCollection(&meta.CollectionInfo{ID: growingCollID, Schema: schema})
+	mt.AddCollection(&meta.CollectionInfo{ID: unindexedCollID, Schema: schema})
+	im.SetCollectionSchemaGetter(func(id int64) *schemapb.CollectionSchema { return mt.GetCollection(id).Schema })
+	for _, seg := range []*datapb.SegmentInfo{
+		{ID: 1, CollectionID: indexedCollID, NumOfRows: 100, State: commonpb.SegmentState_Flushed},
+		{ID: 2, CollectionID: indexedCollID, NumOfRows: 200, State: commonpb.SegmentState_Flushing},
+		{ID: 3, CollectionID: indexedCollID, NumOfRows: 400, State: commonpb.SegmentState_Flushed},
+		{ID: 4, CollectionID: indexedCollID, NumOfRows: 1000, State: commonpb.SegmentState_Growing},
+		{ID: 5, CollectionID: indexedCollID, NumOfRows: 5000, State: commonpb.SegmentState_Dropped},
+		{ID: 8, CollectionID: indexedCollID, NumOfRows: 50, State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L0},
+		{ID: 6, CollectionID: growingCollID, NumOfRows: 10, State: commonpb.SegmentState_Growing},
+		{ID: 7, CollectionID: unindexedCollID, NumOfRows: 20, State: commonpb.SegmentState_Flushed},
+	} {
+		mt.Segments.SetSegment(seg.GetID(), &meta.SegmentInfo{SegmentInfo: seg})
+	}
+	s := &Server{meta: mt, domainMetas: domainMetas{indexMeta: im}}
+	s.stateCode.Store(commonpb.StateCode_Healthy)
+
+	ctx := context.Background()
+	collections := s.getCollectionMetrics(ctx).Collections
+	require.Len(t, collections, 3)
+	assert.EqualValues(t, 1750, collections[indexedCollID].NumEntitiesTotal)
+	assert.ElementsMatch(t, []*metricsinfo.DataCoordIndexInfo{
+		{IndexName: "vector_idx", FieldID: 100, IsVectorIndex: true, NumEntitiesIndexed: 300},
+		{IndexName: "scalar_idx", FieldID: 101, NumEntitiesIndexed: 100},
+		// Served from the raw JSON of every flushed segment without a build, as DescribeIndex reports.
+		{IndexName: "json_idx", FieldID: 102, NumEntitiesIndexed: 700},
+		{IndexName: "clip_idx", FieldID: 104, IsVectorIndex: true, NumEntitiesIndexed: 100},
+	}, collections[indexedCollID].IndexInfo)
+	assert.Equal(t, []*metricsinfo.DataCoordIndexInfo{
+		{IndexName: "vector_idx", FieldID: 100, IsVectorIndex: true},
+	}, collections[growingCollID].IndexInfo)
+	assert.EqualValues(t, 20, collections[unindexedCollID].NumEntitiesTotal)
+	assert.Empty(t, collections[unindexedCollID].IndexInfo)
+
+	// The in-process snapshot of the local quota path hands over the same counts.
+	snapshot, err := s.ReadQuotaSnapshot(ctx, false)
+	require.NoError(t, err)
+	assert.ElementsMatch(t, collections[indexedCollID].IndexInfo, snapshot.IndexInfo[indexedCollID])
+
+	// Indexed rows are recounted once the refresh interval has passed.
+	builds, _ := im.SegmentIndexes.Get(2)
+	builds.Insert(scalarIndexID, build(2, scalarIndexID, commonpb.IndexState_Finished))
+	scalarRows := func() int64 {
+		for _, info := range s.getCollectionMetrics(ctx).Collections[indexedCollID].IndexInfo {
+			if info.IndexName == "scalar_idx" {
+				return info.NumEntitiesIndexed
+			}
+		}
+		return -1
+	}
+	assert.EqualValues(t, 100, scalarRows())
+	s.indexInfo.refreshedAt = time.Now().Add(-indexInfoRefreshInterval)
+	assert.EqualValues(t, 300, scalarRows())
 }
