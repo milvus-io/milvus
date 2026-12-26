@@ -40,7 +40,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
-	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/testutils"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
@@ -49,9 +48,10 @@ import (
 // dmlAutoLoadWAL records writes in place of the streaming WAL.
 type dmlAutoLoadWAL struct {
 	streaming.WALAccesser
-	err     error
-	calls   int
-	deleted []int64
+	waitForWriter func(context.Context) error
+	err           error
+	calls         int
+	deleted       []int64
 }
 
 func (w *dmlAutoLoadWAL) AppendMessages(_ context.Context, msgs ...message.MutableMessage) streaming.AppendResponses {
@@ -69,9 +69,18 @@ func (w *dmlAutoLoadWAL) AppendMessages(_ context.Context, msgs ...message.Mutab
 	return responses
 }
 
-// ResolvePChannelInfo gives partial upserts the term they read under.
-func (w *dmlAutoLoadWAL) ResolvePChannelInfo(_ context.Context, vchannel string) (types.PChannelInfo, error) {
-	return types.PChannelInfo{Name: funcutil.ToPhysicalChannel(vchannel), Term: 9, AccessMode: types.AccessModeRW}, nil
+// WaitForPChannelInfo gives partial upserts the terms they read under.
+func (w *dmlAutoLoadWAL) WaitForPChannelInfo(ctx context.Context, pchannels []string, suspend streaming.AssignmentWait) (map[string]types.PChannelInfo, error) {
+	if w.waitForWriter != nil && len(pchannels) == 1 && pchannels[0] == "v0" {
+		if err := suspend(ctx, w.waitForWriter); err != nil {
+			return nil, err
+		}
+	}
+	infos := make(map[string]types.PChannelInfo, len(pchannels))
+	for _, name := range pchannels {
+		infos[name] = types.PChannelInfo{Name: name, Term: 9, AccessMode: types.AccessModeRW}
+	}
+	return infos, nil
 }
 
 type dmlAutoLoadEnv struct {
@@ -352,6 +361,79 @@ func startDMLUpsert(ctx context.Context, env *dmlAutoLoadEnv, collection string,
 		done <- resp.GetStatus()
 	}()
 	return done
+}
+
+func TestDMLWriterWaitDoesNotBlockOtherCollection(t *testing.T) {
+	for _, outcome := range []string{"ready", "cancel"} {
+		t.Run(outcome, func(t *testing.T) {
+			env := newDMLAutoLoadEnv(t, "hot", false)
+			addReadyDMLCollection(t, env)
+			// The query fixture serves only v0. Supply the independent
+			// collection's v1 read timestamp while retaining both schedulers.
+			require.NoError(t, Params.Save(Params.ProxyCfg.EnableAutoLoad.Key, "false"))
+			query := mockey.Mock((*queryTask).Execute).
+				When(func(qt *queryTask, _ context.Context) bool { return qt.Request().GetCollectionName() == "ready" }).
+				To(func(qt *queryTask, _ context.Context) error {
+					qt.RecordChannelMvcc("v1", 1000)
+					return nil
+				}).Build()
+			t.Cleanup(func() { query.UnPatch() })
+
+			waiting, release := make(chan struct{}), make(chan struct{})
+			started := sync.OnceFunc(func() { close(waiting) })
+			env.wal.waitForWriter = func(ctx context.Context) error {
+				started()
+				select {
+				case <-release:
+					return nil
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			}
+			ctx, cancel := context.WithCancel(env.node.ctx)
+			t.Cleanup(func() {
+				cancel()
+				env.pending.Wait()
+				waitDMLQueueIdle(t, env.node)
+			})
+			cold := startDMLUpsert(ctx, env, "collection", true)
+			awaitAutoLoadSchedulerResult(t, waiting)
+
+			// MaxTaskNum is one. A second writer wait must fail fast, but
+			// unrelated writes and reads must still run while v0 has no writer.
+			overflow := startDMLUpsert(ctx, env, "collection", true)
+			require.ErrorIs(t, merr.Error(awaitAutoLoadSchedulerResult(t, overflow)), merr.ErrServiceTooManyRequests)
+			for _, partial := range []bool{false, true} {
+				ready := startDMLUpsert(ctx, env, "ready", partial)
+				require.NoError(t, merr.Error(awaitAutoLoadSchedulerResult(t, ready)))
+			}
+			select {
+			case <-cold:
+				t.Fatal("writer wait ended before recovery or cancellation")
+			default:
+			}
+
+			if outcome == "ready" {
+				close(release)
+			} else {
+				cancel()
+			}
+			status := awaitAutoLoadSchedulerResult(t, cold)
+			waitDMLQueueIdle(t, env.node)
+			if outcome == "ready" {
+				require.NoError(t, merr.Error(status))
+				require.Equal(t, 3, env.wal.calls)
+			} else {
+				require.Equal(t, merr.Code(context.Canceled), status.GetCode())
+				require.Equal(t, 2, env.wal.calls)
+				close(release)
+			}
+
+			// A completed or canceled wait must give back the writer budget.
+			after := startDMLUpsert(env.node.ctx, env, "collection", true)
+			require.NoError(t, merr.Error(awaitAutoLoadSchedulerResult(t, after)))
+		})
+	}
 }
 
 func TestDMLReadinessWaitDoesNotBlockOtherCollection(t *testing.T) {

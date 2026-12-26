@@ -321,6 +321,143 @@ func TestResolvePChannelInfoByVChannel(t *testing.T) {
 	})
 }
 
+func TestWaitForPChannelInfo(t *testing.T) {
+	newWAL := func(t *testing.T) (*walAccesserImpl, *mock_client.MockAssignmentService) {
+		w, coord, _, _ := createMockWAL(t)
+		w.ctx, w.cancel = context.WithCancel(t.Context())
+		service := mock_client.NewMockAssignmentService(t)
+		coord.EXPECT().Assignment().Return(service)
+		return w, service
+	}
+	snapshot := func(terms map[string]int64) *types.VersionedStreamingNodeAssignments {
+		nodes := make(map[int64]types.StreamingNodeAssignment)
+		for name, term := range terms {
+			nodes[int64(len(nodes))] = types.StreamingNodeAssignment{
+				Channels: map[string]types.PChannelInfo{name: {Name: name, Term: term}},
+			}
+		}
+		return &types.VersionedStreamingNodeAssignments{Assignments: nodes}
+	}
+
+	t.Run("ready without watching", func(t *testing.T) {
+		w, service := newWAL(t)
+		defer w.Close()
+		service.EXPECT().TryGetLatestAssignments().Return(snapshot(map[string]int64{"a": 7}), nil).Once()
+		infos, err := w.WaitForPChannelInfo(t.Context(), []string{"a"}, func(context.Context, func(context.Context) error) error {
+			t.Fatal("ready writers should not suspend the caller")
+			return nil
+		})
+		require.NoError(t, err)
+		require.EqualValues(t, 7, infos["a"].Term)
+	})
+
+	t.Run("cancellation wins over a ready snapshot", func(t *testing.T) {
+		w, service := newWAL(t)
+		defer w.Close()
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		service.EXPECT().TryGetLatestAssignments().RunAndReturn(
+			func() (*types.VersionedStreamingNodeAssignments, error) {
+				cancel()
+				return snapshot(map[string]int64{"a": 7}), nil
+			}).Once()
+		infos, err := w.WaitForPChannelInfo(ctx, []string{"a"}, nil)
+		require.ErrorIs(t, err, context.Canceled)
+		require.Empty(t, infos)
+	})
+
+	t.Run("all writers must coexist in one snapshot", func(t *testing.T) {
+		w, service := newWAL(t)
+		defer w.Close()
+		service.EXPECT().TryGetLatestAssignments().Return(snapshot(map[string]int64{"a": 7}), nil).Once()
+		service.EXPECT().TryGetLatestAssignments().Return(snapshot(map[string]int64{"a": 8, "b": 4}), nil).Once()
+		service.EXPECT().AssignmentDiscover(mock.Anything, mock.Anything).RunAndReturn(
+			func(ctx context.Context, cb func(*types.VersionedStreamingNodeAssignments) error) error {
+				require.NoError(t, cb(snapshot(map[string]int64{"unrelated": 1})))
+				require.NoError(t, cb(snapshot(map[string]int64{"b": 3})))
+				return cb(snapshot(map[string]int64{"a": 8, "b": 4}))
+			}).Once()
+		infos, err := w.WaitForPChannelInfo(t.Context(), []string{"a", "b"}, nil)
+		require.NoError(t, err)
+		require.EqualValues(t, 8, infos["a"].Term)
+		require.EqualValues(t, 4, infos["b"].Term)
+	})
+
+	t.Run("writer moves again while reacquiring the slot", func(t *testing.T) {
+		w, service := newWAL(t)
+		defer w.Close()
+		var current *types.VersionedStreamingNodeAssignments
+		service.EXPECT().TryGetLatestAssignments().RunAndReturn(func() (*types.VersionedStreamingNodeAssignments, error) {
+			return current, nil
+		}).Times(3)
+		var waits int64
+		service.EXPECT().AssignmentDiscover(mock.Anything, mock.Anything).RunAndReturn(
+			func(_ context.Context, cb func(*types.VersionedStreamingNodeAssignments) error) error {
+				current = snapshot(map[string]int64{"a": 7 + waits})
+				return cb(current)
+			}).Twice()
+		infos, err := w.WaitForPChannelInfo(t.Context(), []string{"a"}, func(ctx context.Context, wait func(context.Context) error) error {
+			waits++
+			require.NoError(t, wait(ctx))
+			if waits == 1 {
+				current = snapshot(nil)
+			}
+			return nil
+		})
+		require.NoError(t, err)
+		require.EqualValues(t, 2, waits)
+		require.EqualValues(t, 9, infos["a"].Term)
+	})
+
+	t.Run("snapshot error does not start a watch", func(t *testing.T) {
+		w, service := newWAL(t)
+		defer w.Close()
+		failure := status.NewOnShutdownError("assignment service closed")
+		service.EXPECT().TryGetLatestAssignments().Return(nil, failure).Once()
+		_, err := w.WaitForPChannelInfo(t.Context(), []string{"a"}, nil)
+		require.ErrorIs(t, err, failure)
+	})
+
+	t.Run("discovery error", func(t *testing.T) {
+		w, service := newWAL(t)
+		defer w.Close()
+		failure := status.NewOnShutdownError("discovery stopped")
+		service.EXPECT().TryGetLatestAssignments().Return(snapshot(nil), nil).Once()
+		service.EXPECT().AssignmentDiscover(mock.Anything, mock.Anything).Return(failure).Once()
+		infos, err := w.WaitForPChannelInfo(t.Context(), []string{"a"}, nil)
+		require.ErrorIs(t, err, failure)
+		require.Empty(t, infos)
+	})
+
+	t.Run("close interrupts pending watch", func(t *testing.T) {
+		w, service := newWAL(t)
+		watching := make(chan struct{})
+		service.EXPECT().TryGetLatestAssignments().Return(snapshot(nil), nil).Once()
+		service.EXPECT().AssignmentDiscover(mock.Anything, mock.Anything).RunAndReturn(
+			func(ctx context.Context, _ func(*types.VersionedStreamingNodeAssignments) error) error {
+				close(watching)
+				<-ctx.Done()
+				return ctx.Err()
+			}).Once()
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		done := make(chan error, 1)
+		go func() {
+			_, err := w.WaitForPChannelInfo(ctx, []string{"a"}, nil)
+			done <- err
+		}()
+		select {
+		case <-watching:
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+		w.Close()
+		require.ErrorIs(t, <-done, context.Canceled)
+		_, err := w.WaitForPChannelInfo(ctx, []string{"a"}, nil)
+		require.ErrorIs(t, err, ErrWALAccesserClosed)
+	})
+}
+
 func newInsertMessage(vChannel string) message.MutableMessage {
 	msg, err := message.NewInsertMessageBuilderV1().
 		WithVChannel(vChannel).

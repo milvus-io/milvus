@@ -5,6 +5,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/cockroachdb/errors"
 	clientv3 "go.etcd.io/etcd/client/v3"
 
 	"github.com/milvus-io/milvus/internal/distributed/streaming/internal/consumer"
@@ -18,6 +19,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/util/conc"
+	"github.com/milvus-io/milvus/pkg/v3/util/contextutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
@@ -149,12 +151,88 @@ func (w *walAccesserImpl) ResolvePChannelInfo(ctx context.Context, vchannel stri
 	if err != nil {
 		return types.PChannelInfo{}, err
 	}
-	for _, assignment := range assignments.Assignments {
-		if pchannelInfo, ok := assignment.Channels[pchannel]; ok {
-			return pchannelInfo, nil
-		}
+	if info, ok := lookupPChannel(assignments, pchannel); ok {
+		return info, nil
 	}
 	return types.PChannelInfo{}, status.NewChannelNotExist(pchannel)
+}
+
+func lookupPChannel(assignments *types.VersionedStreamingNodeAssignments, pchannel string) (types.PChannelInfo, bool) {
+	for _, assignment := range assignments.Assignments {
+		if info, ok := assignment.Channels[pchannel]; ok {
+			return info, true
+		}
+	}
+	return types.PChannelInfo{}, false
+}
+
+var errWritersReady = errors.New("all requested pchannel writers are ready")
+
+func (w *walAccesserImpl) WaitForPChannelInfo(ctx context.Context, pchannels []string, suspend AssignmentWait) (map[string]types.PChannelInfo, error) {
+	if !w.lifetime.Add(typeutil.LifetimeStateWorking) {
+		return nil, ErrWALAccesserClosed
+	}
+	defer w.lifetime.Done()
+
+	// Close waits for our lifetime before closing the assignment client.
+	ctx, cancel := contextutil.MergeContext(ctx, w.ctx)
+	defer cancel()
+
+	service := w.streamingCoordClient.Assignment()
+	infos := make(map[string]types.PChannelInfo, len(pchannels))
+	collect := func(snapshot *types.VersionedStreamingNodeAssignments) bool {
+		// A writer seen before a handoff may itself have moved while we
+		// waited for another channel. Rebuild the whole set on each update.
+		for _, name := range pchannels {
+			info, ok := lookupPChannel(snapshot, name)
+			if !ok {
+				return false
+			}
+			infos[name] = info
+		}
+		return true
+	}
+	wait := func(ctx context.Context) error {
+		// Discovery checks the latest snapshot under the watcher lock before
+		// waiting. Return from the callback before trying to reacquire a slot.
+		err := service.AssignmentDiscover(ctx, func(snapshot *types.VersionedStreamingNodeAssignments) error {
+			if collect(snapshot) {
+				return errWritersReady
+			}
+			return nil
+		})
+		if errors.Is(err, errWritersReady) {
+			return nil
+		}
+		if err == nil {
+			return status.NewOnShutdownError("assignment discovery stopped before writers were ready")
+		}
+		return err
+	}
+	for {
+		if err := context.Cause(ctx); err != nil {
+			return nil, err
+		}
+		current, err := service.TryGetLatestAssignments()
+		if err != nil {
+			return nil, err
+		}
+		if current != nil && collect(current) {
+			if err := context.Cause(ctx); err != nil {
+				return nil, err
+			}
+			return infos, nil
+		}
+		if suspend == nil {
+			if err := wait(ctx); err != nil {
+				return nil, err
+			}
+		} else if err := suspend(ctx, wait); err != nil {
+			return nil, err
+		}
+		// A writer can move again while the caller reacquires its slot.
+		// Recheck the whole batch within the original deadline.
+	}
 }
 
 // Broadcast returns a broadcast for broadcasting records to the wal.

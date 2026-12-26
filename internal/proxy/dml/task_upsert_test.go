@@ -29,6 +29,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/bytedance/mockey"
@@ -633,8 +634,9 @@ type partialUpdateCASTestWAL struct {
 	streaming.WALAccesser
 	term            int64
 	resolveErr      error
-	resolveHook     func(string)
-	resolveCalls    int
+	waitHook        func(context.Context) error
+	waitBatches     [][]string
+	terms           map[string]int64
 	appendCalls     int
 	appendHook      func(context.Context, ...streamingmessage.MutableMessage) streaming.AppendResponses
 	appended        []streamingmessage.MutableMessage
@@ -672,23 +674,25 @@ func newPartialUpdateCASTestWAL(t *testing.T, term int64) *partialUpdateCASTestW
 	return w
 }
 
-func (w *partialUpdateCASTestWAL) ResolvePChannelInfo(_ context.Context, vchannel string) (streamingtypes.PChannelInfo, error) {
-	w.resolveCalls++
-	if w.resolveHook != nil {
-		w.resolveHook(vchannel)
+func (w *partialUpdateCASTestWAL) WaitForPChannelInfo(ctx context.Context, pchannels []string, _ streaming.AssignmentWait) (map[string]streamingtypes.PChannelInfo, error) {
+	w.waitBatches = append(w.waitBatches, slices.Clone(pchannels))
+	if w.waitHook != nil {
+		if err := w.waitHook(ctx); err != nil {
+			return nil, err
+		}
 	}
 	if w.resolveErr != nil {
-		return streamingtypes.PChannelInfo{}, w.resolveErr
+		return nil, w.resolveErr
 	}
-	term := w.term
-	if term == 0 {
-		term = 9
+	infos := make(map[string]streamingtypes.PChannelInfo, len(pchannels))
+	for _, channel := range pchannels {
+		term, ok := w.terms[channel]
+		if !ok {
+			term = w.term
+		}
+		infos[channel] = streamingtypes.PChannelInfo{Name: channel, Term: term, AccessMode: streamingtypes.AccessModeRW}
 	}
-	return streamingtypes.PChannelInfo{
-		Name:       funcutil.ToPhysicalChannel(vchannel),
-		Term:       term,
-		AccessMode: streamingtypes.AccessModeRW,
-	}, nil
+	return infos, nil
 }
 
 type partialUpdateCASExpected struct{}
@@ -1395,7 +1399,7 @@ func TestFullAutoIDRoutesExistingInsertAndDeleteTogether(t *testing.T) {
 	require.EqualValues(t, 2*(8+4)+8, task.WriteBytes())
 	require.Equal(t, 1, reads)
 	require.Equal(t, 1, fakeWAL.appendCalls)
-	require.Zero(t, fakeWAL.resolveCalls, "Full Upsert must not prepare CAS terms")
+	require.Empty(t, fakeWAL.waitBatches, "Full Upsert must not prepare CAS terms")
 	insertChannels := make(map[int64]string)
 	deleteChannels := make(map[int64]string)
 	for _, msg := range fakeWAL.appended {
@@ -1524,7 +1528,8 @@ func TestPartialUpdateAppendAcceptsBuilderCASMetadata(t *testing.T) {
 	err := task.Execute(context.Background())
 	require.NoError(t, err)
 	expected := expectedPartialUpdateCASGroups(t, partialUpdateCASIDs([]int64{10, 20, 30}), partialUpdateCASTestVChannels)
-	require.Equal(t, len(expected), fakeWAL.resolveCalls)
+	require.Len(t, fakeWAL.waitBatches, 1)
+	require.Len(t, fakeWAL.waitBatches[0], len(expected))
 	require.Equal(t, 1, fakeWAL.appendCalls)
 	require.Len(t, fakeWAL.appended, len(insertMsgs))
 	requireAppendedPartialUpdateCASGroups(t, fakeWAL.appended, expected, 1000, 9)
@@ -1548,7 +1553,7 @@ func TestPartialUpdateAppendPacksMessagesAndAttachesCASMetadata(t *testing.T) {
 	err := task.Execute(context.Background())
 	require.NoError(t, err)
 	expected := expectedPartialUpdateCASGroups(t, partialUpdateCASIDs([]int64{10, 20, 30}), partialUpdateCASTestVChannels[:1])
-	require.Equal(t, 1, fakeWAL.resolveCalls)
+	require.Len(t, fakeWAL.waitBatches, 1)
 	require.Equal(t, 1, fakeWAL.appendCalls)
 	{
 		require.Len(t, fakeWAL.appended, 1)
@@ -1623,6 +1628,8 @@ func TestPartialUpdateRetriesAfterCASConflict(t *testing.T) {
 	// The retry takes its CAS snapshot from Strong planning without a Proxy TSO.
 	task.node.(*mockUpsertNode).tsoAllocator = nil
 	queryPatch := mockey.Mock((*mockUpsertNode).query).To(func(_ *mockUpsertNode, _ context.Context, qt *dql.QueryTask, _ trace.Span) (*milvuspb.QueryResults, segcore.StorageCost, error) {
+		require.Len(t, fakeWAL.waitBatches, 2, "the retry must wait again before its Strong read")
+		require.ElementsMatch(t, fakeWAL.waitBatches[0], fakeWAL.waitBatches[1])
 		require.Equal(t, commonpb.ConsistencyLevel_Strong, qt.Request().GetConsistencyLevel())
 		require.Zero(t, qt.Request().GetGuaranteeTimestamp())
 		require.Zero(t, qt.GetMvccTimestamp())
@@ -1903,10 +1910,11 @@ func TestPartialUpdateRetryResolvesTermBeforeQuery(t *testing.T) {
 	task.result = &milvuspb.MutationResult{}
 	task.node.(*mockUpsertNode).tsoAllocator = &mockTsoAllocator{}
 
-	events := make([]string, 0, len(partialUpdateCASTestVChannels)+1)
+	events := make([]string, 0, 2)
 	fakeWAL := newPartialUpdateCASTestWAL(t, 11)
-	fakeWAL.resolveHook = func(string) {
-		events = append(events, "resolve")
+	fakeWAL.waitHook = func(context.Context) error {
+		events = append(events, "wait")
+		return nil
 	}
 	oldWAL := streaming.WAL()
 	streaming.SetWALForTest(fakeWAL)
@@ -1925,11 +1933,8 @@ func TestPartialUpdateRetryResolvesTermBeforeQuery(t *testing.T) {
 	task.partialUpdateOriginalFields = cloneFieldDataList(task.req.GetFieldsData())
 	err := task.preparePartialUpdateRetryAttempt(context.Background())
 	require.NoError(t, err)
-	require.Len(t, events, len(partialUpdateCASTestVChannels)+1)
-	for _, event := range events[:len(events)-1] {
-		require.Equal(t, "resolve", event)
-	}
-	require.Equal(t, "query", events[len(events)-1])
+	require.Equal(t, []string{"wait", "query"}, events)
+	require.Len(t, fakeWAL.waitBatches[0], len(partialUpdateCASTestVChannels))
 }
 
 func TestPartialUpdateAppendAcceptsBuilderCASMetadataForVarCharPK(t *testing.T) {
@@ -1959,30 +1964,35 @@ func TestPartialUpdateAppendAcceptsBuilderCASMetadataForVarCharPK(t *testing.T) 
 	err := task.Execute(context.Background())
 	require.NoError(t, err)
 	expected := expectedPartialUpdateCASGroups(t, partialUpdateCASStringIDs([]string{"pk10", "pk20", "pk30"}), partialUpdateCASTestVChannels)
-	require.Equal(t, len(expected), fakeWAL.resolveCalls)
+	require.Len(t, fakeWAL.waitBatches, 1)
+	require.Len(t, fakeWAL.waitBatches[0], len(expected))
 	require.Equal(t, 1, fakeWAL.appendCalls)
 	require.Len(t, fakeWAL.appended, len(insertMsgs))
 	requireAppendedPartialUpdateCASGroups(t, fakeWAL.appended, expected, 1000, 9)
 }
 
 func TestPartialUpdateAutoIDPreparesAllDestinationChannels(t *testing.T) {
-	// One original PK covers only one channel; allocation can target the other.
+	// Allocation can target any of three VChannels sharing two PChannels.
 	task, _, _ := partialUpdateCASTestTask(t, true, []int64{10}, []int64{10}, nil)
 	task.schema.CollectionSchema.Fields[0].AutoID = true
+	vchannels := []string{"p0_1001v0", "p1_1001v1", "p0_1001v2"}
+	setPartialUpdateCASTestChannels(task, vchannels)
 	fakeWAL := newPartialUpdateCASTestWAL(t, 9)
+	fakeWAL.terms = map[string]int64{"p0": 11, "p1": 12}
 	oldWAL := streaming.WAL()
 	streaming.SetWALForTest(fakeWAL)
 	defer streaming.SetWALForTest(oldWAL)
 
 	require.NoError(t, task.preparePartialUpdateCASGroups(context.Background()))
-	require.Len(t, task.partialUpdateCASGroups, len(partialUpdateCASTestVChannels))
-	for _, vchannel := range partialUpdateCASTestVChannels {
+	require.Len(t, fakeWAL.waitBatches, 1)
+	require.ElementsMatch(t, []string{"p0", "p1"}, fakeWAL.waitBatches[0])
+	require.Len(t, task.partialUpdateCASGroups, len(vchannels))
+	for _, vchannel := range vchannels {
 		proof := task.partialUpdateCASGroups[vchannel]
 		require.NotNil(t, proof)
-		require.EqualValues(t, 9, proof.GetObservedPchannelTerm())
+		require.Equal(t, fakeWAL.terms[funcutil.ToPhysicalChannel(vchannel)], proof.GetObservedPchannelTerm())
 		require.Zero(t, proof.GetReadTs(), "snapshots must come from the subsequent query")
 	}
-	require.Equal(t, len(partialUpdateCASTestVChannels), fakeWAL.resolveCalls)
 	require.Zero(t, fakeWAL.appendCalls)
 }
 
@@ -1998,7 +2008,7 @@ func TestNonPartialUpsertDoesNotAttachCASMetadata(t *testing.T) {
 
 	err := task.Execute(context.Background())
 	require.NoError(t, err)
-	require.Equal(t, 0, fakeWAL.resolveCalls)
+	require.Empty(t, fakeWAL.waitBatches)
 	require.Equal(t, 1, fakeWAL.appendCalls)
 	require.Len(t, fakeWAL.appended, len(insertMsgs))
 	for _, msg := range fakeWAL.appended {
@@ -2015,11 +2025,120 @@ func TestPreparePartialUpdateCASGroupsResolveErrorStopsBeforeQuery(t *testing.T)
 	streaming.SetWALForTest(fakeWAL)
 	defer streaming.SetWALForTest(oldWAL)
 
-	err := task.preparePartialUpdateCASGroups(context.Background())
-	require.Error(t, err)
-	require.Equal(t, 1, fakeWAL.resolveCalls)
+	err := task.prepareUpsert(context.Background())
+	require.ErrorIs(t, err, fakeWAL.resolveErr)
+	require.Empty(t, task.partialUpdateCASGroups)
+	require.Len(t, fakeWAL.waitBatches, 1)
 	require.Equal(t, 0, fakeWAL.appendCalls)
 	require.Empty(t, fakeWAL.appended)
+
+	fakeWAL.resolveErr = context.DeadlineExceeded
+	err = task.prepareUpsert(context.Background())
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.ErrorContains(t, err, "waiting for partial update WAL writers")
+	require.Empty(t, task.partialUpdateCASGroups)
+	require.Zero(t, fakeWAL.appendCalls)
+}
+
+func TestPartialUpdateWaitOverloadAfterAppend(t *testing.T) {
+	for _, stage := range []string{"writer", "read"} {
+		t.Run(stage, func(t *testing.T) {
+			task, _, _ := partialUpdateCASTestTask(t, true, []int64{10, 20}, []int64{10, 20}, nil)
+			task.req.FieldOps[0].Op = schemapb.FieldPartialUpdateOp_REPLACE
+			wal := newPartialUpdateCASTestWAL(t, 9)
+			overload := merr.WrapErrTooManyRequests(1)
+			if stage == "writer" {
+				wal.resolveErr = overload
+			} else {
+				query := mockey.Mock((*UpsertTask).queryPreExecute).Return([]int(nil), overload).Build()
+				defer query.UnPatch()
+			}
+			oldWAL := streaming.WAL()
+			streaming.SetWALForTest(wal)
+			defer streaming.SetWALForTest(oldWAL)
+
+			appendAttempt := mockey.Mock((*UpsertTask).appendUpsertAttempt).To(
+				func(task *UpsertTask, _ context.Context, _ *streamingmessage.CipherConfig) error {
+					task.partialState.appendAttempted = true
+					task.partialState.written[0] = int64(10)
+					task.partialState.retryRows = []int{1}
+					return streamingstatus.NewPartialUpdateRetryable("conflict on second row")
+				}).Build()
+			defer appendAttempt.UnPatch()
+			err := task.Execute(t.Context())
+			require.ErrorIs(t, err, merr.ErrCollectionPartialUpdateConflict)
+			require.False(t, merr.Status(err).GetRetriable())
+			require.Equal(t, 1, appendAttempt.Times())
+		})
+	}
+}
+
+func TestPartialUpdateAssignmentWaitHonorsCallerDeadline(t *testing.T) {
+	task, _, _ := partialUpdateCASTestTask(t, true, []int64{10}, []int64{10}, nil)
+	fakeWAL := newPartialUpdateCASTestWAL(t, 9)
+	oldWAL := streaming.WAL()
+	streaming.SetWALForTest(fakeWAL)
+	defer streaming.SetWALForTest(oldWAL)
+
+	deadline := time.Now().Add(time.Second)
+	ctx, cancel := context.WithDeadline(t.Context(), deadline)
+	defer cancel()
+	fakeWAL.waitHook = func(waitCtx context.Context) error {
+		got, ok := waitCtx.Deadline()
+		require.True(t, ok)
+		require.Equal(t, deadline, got)
+		cancel()
+		return waitCtx.Err()
+	}
+	require.ErrorIs(t, task.prepareUpsert(ctx), context.Canceled)
+	require.Empty(t, task.partialUpdateCASGroups)
+	require.Zero(t, fakeWAL.appendCalls)
+}
+
+func TestPartialUpdateAssignmentWaitBudget(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		deadline    time.Duration
+		afterAppend bool
+		wantWait    time.Duration
+		wantErr     error
+	}{
+		{"short deadline", time.Second, false, time.Second, context.DeadlineExceeded},
+		{"long deadline", time.Minute, false, time.Minute, context.DeadlineExceeded},
+		{"long deadline on retry", time.Minute, true, time.Minute, context.DeadlineExceeded},
+		{"fallback before append", 0, false, 30 * time.Second, merr.ErrServiceUnavailable},
+		{"fallback after append", 0, true, 30 * time.Second, context.DeadlineExceeded},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			task, _, _ := partialUpdateCASTestTask(t, true, []int64{10}, []int64{10}, nil)
+			task.partialState.appendAttempted = tc.afterAppend
+			wal := newPartialUpdateCASTestWAL(t, 9)
+			oldWAL := streaming.WAL()
+			streaming.SetWALForTest(wal)
+			defer streaming.SetWALForTest(oldWAL)
+			synctest.Test(t, func(t *testing.T) {
+				ctx := t.Context()
+				if tc.deadline > 0 {
+					var cancel context.CancelFunc
+					ctx, cancel = context.WithTimeout(ctx, tc.deadline)
+					defer cancel()
+				}
+				wal.waitHook = func(waitCtx context.Context) error {
+					<-waitCtx.Done()
+					return context.Cause(waitCtx)
+				}
+				start := time.Now()
+				err := task.prepareUpsert(ctx)
+				require.Equal(t, tc.wantWait, time.Since(start))
+				require.ErrorIs(t, err, tc.wantErr)
+				status := merr.Status(err)
+				require.Equal(t, merr.Code(tc.wantErr), status.GetCode())
+				require.Equal(t, tc.wantErr == merr.ErrServiceUnavailable, status.GetRetriable())
+				require.Empty(t, task.partialUpdateCASGroups)
+				require.Zero(t, wal.appendCalls)
+			})
+		})
+	}
 }
 
 func TestPreparePartialUpdateCASGroupsRejectsInvalidTerm(t *testing.T) {
@@ -3571,8 +3690,12 @@ func TestUpdateTask_PreExecute_Success(t *testing.T) {
 
 		events := make([]string, 0, 2)
 		fakeWAL := newPartialUpdateCASTestWAL(t, 9)
-		fakeWAL.resolveHook = func(string) {
-			events = append(events, "resolve")
+		fakeWAL.waitHook = func(ctx context.Context) error {
+			deadline, ok := ctx.Deadline()
+			require.True(t, ok)
+			require.LessOrEqual(t, time.Until(deadline), partialUpdateAssignmentFallbackTimeout)
+			events = append(events, "wait")
+			return nil
 		}
 		oldWAL := streaming.WAL()
 		streaming.SetWALForTest(fakeWAL)
@@ -3603,11 +3726,7 @@ func TestUpdateTask_PreExecute_Success(t *testing.T) {
 		assert.Equal(t, int64(1001), task.collectionID)
 		assert.NotNil(t, task.schema)
 		assert.NotNil(t, task.upsertMsg)
-		require.GreaterOrEqual(t, len(events), 2)
-		for _, event := range events[:len(events)-1] {
-			require.Equal(t, "resolve", event)
-		}
-		require.Equal(t, "query", events[len(events)-1])
+		require.Equal(t, []string{"wait", "query"}, events)
 	})
 }
 
@@ -4156,7 +4275,10 @@ func TestPartialUpdateAutoIDDestinationSnapshotFromQueryRPC(t *testing.T) {
 			}).Build()
 			t.Cleanup(func() { alloc.UnPatch() })
 			fakeWAL := newPartialUpdateCASTestWAL(t, 9)
-			fakeWAL.resolveHook = func(channel string) { fakeWAL.term = terms[channel] }
+			fakeWAL.terms = map[string]int64{
+				funcutil.ToPhysicalChannel(source):      terms[source],
+				funcutil.ToPhysicalChannel(destination): terms[destination],
+			}
 			oldWAL := streaming.WAL()
 			streaming.SetWALForTest(fakeWAL)
 			t.Cleanup(func() { streaming.SetWALForTest(oldWAL) })
@@ -4220,7 +4342,8 @@ func TestPartialUpdateAutoIDDestinationSnapshotFromQueryRPC(t *testing.T) {
 				return
 			}
 			require.NoError(t, err)
-			require.Equal(t, len(wantChannels), fakeWAL.resolveCalls, "capture terms before reading, including empty destinations")
+			require.Len(t, fakeWAL.waitBatches, 1)
+			require.Len(t, fakeWAL.waitBatches[0], len(wantChannels), "capture terms before reading, including empty destinations")
 			require.Len(t, task.partialUpdateCASGroups, 1, "only the final write channel keeps its proof")
 			require.Contains(t, task.partialUpdateCASGroups, destination)
 			require.NoError(t, task.insertPreExecute(ctx))
@@ -8141,7 +8264,9 @@ func TestPartialUpsertSubsetRetryPreservesNullablePayloads(t *testing.T) {
 					reads := 0
 					read := mockey.Mock(retrieveByPKs).To(func(_ context.Context, task *UpsertTask, ids *schemapb.IDs, _ []string) (*milvuspb.QueryResults, segcore.StorageCost, error) {
 						reads++
+						require.Len(t, wal.waitBatches, reads)
 						if reads > 1 {
+							require.Equal(t, []string{funcutil.ToPhysicalChannel(channelFor(pks[1]))}, wal.waitBatches[1])
 							require.Equal(t, pks[1:], ids.GetIntId().GetData(), "committed rows must not be reread")
 						}
 						n := typeutil.GetSizeOfIDs(ids)

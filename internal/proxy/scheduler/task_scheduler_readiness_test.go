@@ -134,7 +134,7 @@ func TestDMLReadRetryBudgetAndCancellation(t *testing.T) {
 }
 
 func TestDMLReadRetryReacquiresSlotAndStopsOnCancellation(t *testing.T) {
-	for _, stage := range []string{"read", "continuation"} {
+	for _, stage := range []string{"read", "continuation", "writer"} {
 		for _, stop := range []string{"cancel", "shutdown"} {
 			t.Run(stage+"/"+stop, func(t *testing.T) {
 				sched := startReadinessDMLScheduler(t)
@@ -144,6 +144,18 @@ func TestDMLReadRetryReacquiresSlotAndStopsOnCancellation(t *testing.T) {
 				var readCalls, writes atomic.Int32
 				cold := newReadinessDMLTask(ctx)
 				cold.pre = func(ctx context.Context) error {
+					if stage == "writer" {
+						return taskmodel.WaitForDMLWriter(ctx, func(ctx context.Context) error {
+							close(waiting)
+							select {
+							case <-ready:
+								close(retryReturned)
+								return nil
+							case <-ctx.Done():
+								return context.Cause(ctx)
+							}
+						})
+					}
 					return taskmodel.RunDMLReadRetry(ctx, func(ctx context.Context, read func(context.Context) error) error {
 						if stage == "continuation" {
 							if err := read(ctx); err != nil {
@@ -184,7 +196,7 @@ func TestDMLReadRetryReacquiresSlotAndStopsOnCancellation(t *testing.T) {
 				}
 				require.ErrorIs(t, awaitReadinessDML(t, cold.done), context.Canceled)
 				require.Zero(t, writes.Load(), "a task without a slot must not continue to its mutation")
-				if stage == "read" {
+				if stage != "continuation" {
 					require.Zero(t, readCalls.Load())
 				} else {
 					require.EqualValues(t, 1, readCalls.Load())
@@ -219,4 +231,37 @@ func TestDMLReadRetryDuringExecuteAndShutdown(t *testing.T) {
 	sched.Close()
 	require.ErrorIs(t, awaitReadinessDML(t, task.done), context.Canceled)
 	require.EqualValues(t, 1, reads.Load())
+}
+
+// At capacity one, both kinds of wait can be occupied simultaneously.
+// A third worker must still be able to execute unrelated writes.
+func TestDMLWriterAndReadWaitLeaveExecutionCapacity(t *testing.T) {
+	sched := startReadinessDMLScheduler(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	blocked := make(chan struct{}, 2)
+	wait := func(ctx context.Context) error {
+		blocked <- struct{}{}
+		<-ctx.Done()
+		return context.Cause(ctx)
+	}
+	writer, reader := newReadinessDMLTask(ctx), newReadinessDMLTask(ctx)
+	writer.execute = func(ctx context.Context) error {
+		return taskmodel.WaitForDMLWriter(ctx, wait)
+	}
+	reader.pre = func(ctx context.Context) error {
+		return taskmodel.RunDMLReadRetry(ctx, func(ctx context.Context, _ func(context.Context) error) error {
+			return wait(ctx)
+		}, nil)
+	}
+	for _, task := range []*readinessDMLTask{writer, reader} {
+		require.NoError(t, sched.DmQueue.Enqueue(task))
+		awaitReadinessDML(t, blocked)
+	}
+	other := newReadinessDMLTask(t.Context())
+	require.NoError(t, sched.DmQueue.Enqueue(other))
+	require.NoError(t, awaitReadinessDML(t, other.done))
+	cancel()
+	require.ErrorIs(t, awaitReadinessDML(t, writer.done), context.Canceled)
+	require.ErrorIs(t, awaitReadinessDML(t, reader.done), context.Canceled)
 }

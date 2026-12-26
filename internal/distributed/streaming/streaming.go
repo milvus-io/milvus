@@ -83,6 +83,27 @@ func ResolvePChannelInfo(ctx context.Context, vchannel string) (types.PChannelIn
 	return resolver.ResolvePChannelInfo(ctx, vchannel)
 }
 
+// AssignmentWait runs a blocking discovery wait synchronously. The caller
+// can release execution capacity while waiting and reacquire it on return.
+type AssignmentWait func(context.Context, func(context.Context) error) error
+
+type pchannelInfoWaiter interface {
+	WaitForPChannelInfo(ctx context.Context, pchannels []string, suspend AssignmentWait) (map[string]types.PChannelInfo, error)
+}
+
+// WaitForPChannelInfo waits for all requested physical channels to have writers
+// in one assignment snapshot. The caller controls the wait budget via ctx.
+func WaitForPChannelInfo(ctx context.Context, pchannels []string, suspend AssignmentWait) (map[string]types.PChannelInfo, error) {
+	if len(pchannels) == 0 {
+		return nil, nil
+	}
+	waiter, ok := singleton.(pchannelInfoWaiter)
+	if !ok {
+		return nil, status.NewUnrecoverableError("wal accesser does not support pchannel assignment discovery")
+	}
+	return waiter.WaitForPChannelInfo(ctx, pchannels, suspend)
+}
+
 // AppendOption is the option for append operation.
 type AppendOption struct {
 	BarrierTimeTick uint64 // BarrierTimeTick is the barrier time tick of the message.
