@@ -35,6 +35,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
+	"go.etcd.io/etcd/api/v3/v3rpc/rpctypes"
 	"go.opentelemetry.io/otel"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
@@ -4556,50 +4557,899 @@ func TestSnapshotExportManager_ConcurrencyAndShutdownRecovery(t *testing.T) {
 	})
 }
 
+func newPinnedSnapshotExport(t *testing.T, job *snapshotExportJobView) (*SnapshotExportManager, *snapshotExportCatalogFake, *snapshotPinTestCatalog) {
+	t.Helper()
+	ctx := context.Background()
+	source := &datapb.SnapshotInfo{
+		Id: 1, CollectionId: 100, Name: "test_snapshot", State: datapb.SnapshotState_SnapshotStateCommitted,
+	}
+	snapCatalog := &snapshotPinTestCatalog{GenericCatalog: newRestoreTestCatalog(t, source)}
+	snapshots, err := NewSnapshotMeta(ctx, snapCatalog, nil)
+	require.NoError(t, err)
+	t.Cleanup(snapshots.Close)
+	pinID, _, err := snapshots.PinSnapshot(ctx, source.CollectionId, source.Name, 600)
+	require.NoError(t, err)
+	job.record.CollectionId, job.record.SnapshotName, job.record.PinId = source.CollectionId, source.Name, pinID
+	jobs := newSnapshotExportCatalogFake(job)
+	m, _ := newSnapshotExportWorkerTestManager(t, jobs)
+	m.snapshotManager = &Manager{snapshotMeta: snapshots}
+	return m, jobs, snapCatalog
+}
+
 func TestSnapshotExportManager_TerminalCleanupAndRetention(t *testing.T) {
 	key := Params.DataCoordCfg.SnapshotExportJobRetention.Key
-	Params.Save(key, "0")
+	Params.Save(key, "60")
 	defer Params.Reset(key)
+	defer mockey.Mock((*SnapshotMeta).generatePinID).Return(int64(7001), nil).Build().UnPatch()
 	job := &snapshotExportJobView{
 		record: &datapb.ExportSnapshotJob{
 			JobId:     9001,
 			State:     datapb.ExportSnapshotJobState_ExportSnapshotJobCompleted,
-			StartTime: uint64(time.Now().Add(-time.Minute).UnixMilli()),
-			EndTime:   uint64(time.Now().Add(-time.Second).UnixMilli()),
-			PinId:     7001,
+			StartTime: 1000,
+			EndTime:   2000,
 		},
 	}
-	catalog := newSnapshotExportCatalogFake(job)
-	meta, err := NewSnapshotExportMeta(context.Background(), catalog)
-	require.NoError(t, err)
-	var attempts atomic.Int32
-	mockUnpin := mockey.Mock((*SnapshotMeta).UnpinSnapshot).To(
-		func(*SnapshotMeta, context.Context, int64) (int64, string, int, error) {
-			if attempts.Add(1) == 1 {
-				return 100, "snapshot-1", 0, errors.New("etcd unavailable")
-			}
-			return 100, "snapshot-1", 0, nil
-		}).Build()
-	defer mockUnpin.UnPatch()
-	manager := newSnapshotExportManagerWithWorkers(t,
-		context.Background(),
-		meta,
-		&Manager{snapshotMeta: &SnapshotMeta{}},
-	)
-
+	manager, _, _ := newPinnedSnapshotExport(t, job)
+	meta := manager.meta
+	failedSave := mockey.Mock((*snapshotPinTestCatalog).Update).Return(rpctypes.ErrNoSpace).Build()
 	manager.checker.recycleJob(job, uint64(time.Now().UnixMilli()))
+	// Re-invoking with the stale pre-upgrade snapshot hits the already-persisted CleanupTime skip branch.
+	manager.checker.recycleJob(job, uint64(time.Now().UnixMilli()))
+	failedSave.UnPatch()
 	stillPinned, ok := meta.GetJob(job.record.GetJobId())
 	require.True(t, ok)
-	assert.Equal(t, int64(7001), stillPinned.record.GetPinId())
+	require.Equal(t, int64(7001), stillPinned.record.GetPinId())
+	require.True(t, manager.snapshotManager.snapshotMeta.IsPinActive(7001))
+	hidden, err := manager.GetJobInfo(9001)
+	require.NoError(t, err)
+	require.Equal(t, datapb.ExportSnapshotJobState_ExportSnapshotJobPublishing, hidden.GetState())
+	require.Equal(t, uint64(1000), hidden.GetTimeCost())
 
+	before := time.Now().Truncate(time.Millisecond)
 	manager.checker.recycleJob(stillPinned, uint64(time.Now().UnixMilli()))
 	cleaned, ok := meta.GetJob(job.record.GetJobId())
 	require.True(t, ok)
-	assert.Zero(t, cleaned.record.GetPinId())
+	require.Zero(t, cleaned.record.GetPinId())
+	require.Equal(t, uint64(2000), cleaned.record.GetEndTime())
+	require.WithinRange(t, time.UnixMilli(int64(cleaned.record.GetCleanupTime())), before.Add(time.Minute), time.Now().Add(time.Minute))
 
-	manager.checker.recycleJob(cleaned, uint64(time.Now().UnixMilli()))
+	manager.checker.recycleJob(cleaned, cleaned.record.GetCleanupTime()-1)
+	_, ok = meta.GetJob(job.record.GetJobId())
+	require.True(t, ok)
+	manager.checker.recycleJob(cleaned, cleaned.record.GetCleanupTime())
 	_, ok = meta.GetJob(job.record.GetJobId())
 	assert.False(t, ok)
+}
+
+func TestSnapshotExportChecker_LegacyJobWithoutEndTime(t *testing.T) {
+	job := &snapshotExportJobView{record: &datapb.ExportSnapshotJob{
+		JobId: 1, State: datapb.ExportSnapshotJobState_ExportSnapshotJobFailed,
+	}}
+	catalog := newSnapshotExportCatalogFake(job)
+	m, meta := newSnapshotExportWorkerTestManager(t, catalog)
+
+	m.checker.check()
+
+	_, exists := meta.GetJob(1)
+	require.True(t, exists)
+	require.Contains(t, catalog.jobs, int64(1))
+}
+
+func TestSnapshotExportManager_TerminalVisibilityUntilUnpin(t *testing.T) {
+	ctx := context.Background()
+	Params.Save(Params.DataCoordCfg.SnapshotRestorePinTTLSeconds.Key, "600")
+	defer Params.Reset(Params.DataCoordCfg.SnapshotRestorePinTTLSeconds.Key)
+	Params.Save(Params.DataCoordCfg.SnapshotExportJobTimeout.Key, "30")
+	defer Params.Reset(Params.DataCoordCfg.SnapshotExportJobTimeout.Key)
+	Params.Save(Params.DataCoordCfg.SnapshotExportJobRetention.Key, "60")
+	defer Params.Reset(Params.DataCoordCfg.SnapshotExportJobRetention.Key)
+	for _, tc := range []struct {
+		name           string
+		terminal       datapb.ExportSnapshotJobState
+		hidden         datapb.ExportSnapshotJobState
+		progress       int32
+		hiddenProgress int32
+		copied         int64
+		reason         string
+	}{
+		{
+			name: "completed", terminal: datapb.ExportSnapshotJobState_ExportSnapshotJobCompleted,
+			hidden: datapb.ExportSnapshotJobState_ExportSnapshotJobPublishing, progress: 100, hiddenProgress: 99, copied: 8,
+		},
+		{
+			name: "failed", terminal: datapb.ExportSnapshotJobState_ExportSnapshotJobFailed,
+			hidden: datapb.ExportSnapshotJobState_ExportSnapshotJobExecuting, progress: 50, hiddenProgress: 50, copied: 4, reason: "copy failed",
+		},
+		{
+			name: "failed at 100 percent", terminal: datapb.ExportSnapshotJobState_ExportSnapshotJobFailed,
+			hidden: datapb.ExportSnapshotJobState_ExportSnapshotJobExecuting, progress: 100, hiddenProgress: 99, copied: 8, reason: "publication failed",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var target storage.ChunkManager
+			var job *snapshotExportJobView
+			if tc.terminal == datapb.ExportSnapshotJobState_ExportSnapshotJobCompleted {
+				root := path.Join(t.TempDir(), "export")
+				target = storage.NewLocalChunkManager(objectstorage.RootPath(path.Dir(root)))
+				job = preparePublishingSnapshotExportJob(t, target, root, 1)
+			} else {
+				job = &snapshotExportJobView{
+					record: &datapb.ExportSnapshotJob{
+						JobId: 1, State: datapb.ExportSnapshotJobState_ExportSnapshotJobExecuting,
+						Progress: tc.progress, StartTime: uint64(time.Now().Add(-time.Second).UnixMilli()),
+					},
+					copyTasks: []*datapb.SnapshotExportCopyTask{{TaskId: 2, SegmentEnd: 1}},
+				}
+			}
+			job.record.TotalFiles, job.record.CopiedFiles, job.record.CopyCursor = 8, tc.copied, tc.copied
+			job.record.TotalBytes = 1234
+			m, catalog, _ := newPinnedSnapshotExport(t, job)
+			snapshots := m.snapshotManager.snapshotMeta
+			expireAt, present := snapshots.PinExpireAtMs(job.record.PinId)
+			require.True(t, present)
+			require.Greater(t, expireAt, int64(0))
+			if tc.terminal == datapb.ExportSnapshotJobState_ExportSnapshotJobCompleted {
+				require.NoError(t, m.completeSnapshotExportPublication(ctx, job, target, job.record.TargetS3Path))
+			} else {
+				require.True(t, m.failJob(1, tc.reason))
+			}
+			saved := catalog.jobs[1]
+			require.Equal(t, tc.terminal, saved.GetState())
+			require.Equal(t, uint64(expireAt)+uint64(time.Minute.Milliseconds()), saved.GetCleanupTime())
+			require.True(t, snapshots.IsPinActive(job.record.PinId))
+			require.ErrorIs(t, snapshots.DropSnapshot(ctx, 100, job.record.SnapshotName), merr.ErrSnapshotPinned)
+			hidden, err := m.GetJobInfo(1)
+			require.NoError(t, err)
+			require.Equal(t, tc.hidden, hidden.GetState())
+			require.Equal(t, tc.hiddenProgress, hidden.GetProgress())
+			require.Empty(t, hidden.GetSnapshotMetadataUri())
+			require.Zero(t, hidden.GetTotalBytes())
+			require.Empty(t, hidden.GetReason())
+			require.Equal(t, tc.copied, hidden.GetCopiedFiles())
+			require.EqualValues(t, 8, hidden.GetTotalFiles())
+			require.Equal(t, saved.GetEndTime()-saved.GetStartTime(), hidden.GetTimeCost())
+
+			before := time.Now().Truncate(time.Millisecond)
+			m.inspector.inspectCleanup()
+			m.checker.check()
+			require.Zero(t, catalog.jobs[1].GetPinId())
+			require.WithinRange(t, time.UnixMilli(int64(catalog.jobs[1].GetCleanupTime())), before.Add(time.Minute), time.Now().Add(time.Minute))
+			require.Less(t, catalog.jobs[1].GetCleanupTime(), saved.GetCleanupTime())
+			visible, err := m.GetJobInfo(1)
+			require.NoError(t, err)
+			require.Equal(t, tc.terminal, visible.GetState())
+			require.Equal(t, tc.progress, visible.GetProgress())
+			require.Equal(t, tc.reason, visible.GetReason())
+			require.Equal(t, tc.copied, visible.GetCopiedFiles())
+			require.EqualValues(t, 8, visible.GetTotalFiles())
+			require.Equal(t, hidden.GetTimeCost(), visible.GetTimeCost())
+			if tc.terminal == datapb.ExportSnapshotJobState_ExportSnapshotJobCompleted {
+				require.Equal(t, job.record.SnapshotMetadataUri, visible.GetSnapshotMetadataUri())
+				require.EqualValues(t, 1234, visible.GetTotalBytes())
+			} else {
+				require.Empty(t, visible.GetSnapshotMetadataUri())
+				require.Zero(t, visible.GetTotalBytes())
+			}
+			pinned, err := snapshots.HasActivePins(ctx, 100, job.record.SnapshotName)
+			require.NoError(t, err)
+			require.False(t, pinned)
+			defer mockey.Mock((*snapshotstorage.SnapshotWriter).Drop).Return(nil).Build().UnPatch()
+			require.NoError(t, snapshots.DropSnapshot(ctx, 100, job.record.SnapshotName))
+		})
+	}
+}
+
+func TestSnapshotExportManager_HiddenFailedPreservesShardProgress(t *testing.T) {
+	newCompletedTasks := func() []*datapb.SnapshotExportCopyTask {
+		return []*datapb.SnapshotExportCopyTask{
+			{TaskId: 2, SegmentStart: 0, SegmentEnd: 1, Result: &datapb.SnapshotExportCopyResponse{TaskId: 2, State: datapb.ImportTaskStateV2_Completed, CopiedFiles: 40, TotalFiles: 40}},
+			{TaskId: 3, SegmentStart: 1, SegmentEnd: 2, Result: &datapb.SnapshotExportCopyResponse{TaskId: 3, State: datapb.ImportTaskStateV2_Completed, CopiedFiles: 60, TotalFiles: 60}},
+		}
+	}
+	for _, tc := range []struct {
+		name           string
+		recordState    datapb.ExportSnapshotJobState
+		recordProgress int32
+		recordCopied   int64
+		recordTotal    int64
+		copyTasks      func() []*datapb.SnapshotExportCopyTask
+		hiddenProgress int32
+		hiddenCopied   int64
+		hiddenTotal    int64
+		reason         string
+	}{
+		{
+			name:           "finalization failed after shards completed",
+			recordState:    datapb.ExportSnapshotJobState_ExportSnapshotJobExecuting,
+			recordProgress: 5,
+			copyTasks:      newCompletedTasks,
+			hiddenProgress: 95,
+			hiddenCopied:   100,
+			hiddenTotal:    100,
+			reason:         "snapshot export job timed out",
+		},
+		{
+			name:           "executing failed before shard results",
+			recordState:    datapb.ExportSnapshotJobState_ExportSnapshotJobExecuting,
+			recordProgress: 5,
+			copyTasks: func() []*datapb.SnapshotExportCopyTask {
+				return []*datapb.SnapshotExportCopyTask{{TaskId: 2, SegmentEnd: 1}}
+			},
+			hiddenProgress: 5,
+			reason:         "copy failed",
+		},
+		{
+			name:           "publishing failed keeps finalized progress",
+			recordState:    datapb.ExportSnapshotJobState_ExportSnapshotJobPublishing,
+			recordProgress: 99,
+			recordCopied:   100,
+			recordTotal:    100,
+			copyTasks:      newCompletedTasks,
+			hiddenProgress: 99,
+			hiddenCopied:   100,
+			hiddenTotal:    100,
+			reason:         "publication timed out",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			job := &snapshotExportJobView{
+				record: &datapb.ExportSnapshotJob{
+					JobId:       1,
+					State:       tc.recordState,
+					Progress:    tc.recordProgress,
+					CopiedFiles: tc.recordCopied,
+					TotalFiles:  tc.recordTotal,
+					CopyCursor:  tc.recordCopied,
+					StartTime:   uint64(time.Now().Add(-time.Second).UnixMilli()),
+				},
+				copyTasks: tc.copyTasks(),
+			}
+			m, _, _ := newPinnedSnapshotExport(t, job)
+			require.True(t, m.failJob(1, tc.reason))
+
+			hidden, err := m.GetJobInfo(1)
+			require.NoError(t, err)
+			require.Equal(t, datapb.ExportSnapshotJobState_ExportSnapshotJobExecuting, hidden.GetState())
+			require.Equal(t, tc.hiddenProgress, hidden.GetProgress())
+			require.Equal(t, tc.hiddenCopied, hidden.GetCopiedFiles())
+			require.Equal(t, tc.hiddenTotal, hidden.GetTotalFiles())
+			require.Empty(t, hidden.GetReason())
+
+			m.inspector.inspectCleanup()
+			m.checker.check()
+
+			visible, err := m.GetJobInfo(1)
+			require.NoError(t, err)
+			require.Equal(t, datapb.ExportSnapshotJobState_ExportSnapshotJobFailed, visible.GetState())
+			require.Equal(t, tc.recordProgress, visible.GetProgress())
+			require.Equal(t, tc.recordCopied, visible.GetCopiedFiles())
+			require.Equal(t, tc.recordTotal, visible.GetTotalFiles())
+			require.Equal(t, tc.reason, visible.GetReason())
+		})
+	}
+}
+
+func TestSnapshotExportManager_TimeoutWaitsForSourceRead(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		finalize bool
+	}{
+		{"preparing without tasks", false},
+		{"finalizing after worker drain", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req, result := snapshotPreparedTaskFixture(1)
+			req.TaskId = 0
+			req.DeadlineTime = uint64(time.Now().Add(time.Minute).UnixMilli())
+			job := &snapshotExportJobView{record: &datapb.ExportSnapshotJob{
+				JobId: req.JobId, State: datapb.ExportSnapshotJobState_ExportSnapshotJobExecuting,
+				CopyRequest: req, DeadlineTime: req.DeadlineTime, CopyPlanComplete: tc.finalize,
+			}}
+			if tc.finalize {
+				job.copyTasks = []*datapb.SnapshotExportCopyTask{{TaskId: result.TaskId, SegmentEnd: 1, Result: result}}
+			}
+			m, _, _ := newPinnedSnapshotExport(t, job)
+			snapshots := m.snapshotManager.snapshotMeta
+			defer mockey.Mock(storage.NewRemoteChunkManager).Return(&storage.RemoteChunkManager{}, nil).Build().UnPatch()
+			resolved := &snapshotstorage.ResolvedForeignStorage{
+				ForeignCM:            &struct{ storage.ChunkManager }{},
+				ForeignBucket:        "bucket",
+				ForeignStorageConfig: snapshotExportStorageConfig("bucket"),
+			}
+			defer mockey.Mock(snapshotstorage.ResolveForeignStorage).Return(resolved, nil).Build().UnPatch()
+			started := make(chan context.Context, 1)
+			release := make(chan struct{})
+			unblock := sync.OnceFunc(func() { close(release) })
+			defer mockey.Mock((*storage.RemoteChunkManager).Read).To(func(ctx context.Context, key string) ([]byte, error) {
+				assert.Equal(t, req.SnapshotMetadataPath, key)
+				started <- ctx
+				<-release
+				return nil, ctx.Err()
+			}).Build().UnPatch()
+			defer m.Close()
+			defer unblock()
+
+			m.checker.check()
+			var readCtx context.Context
+			select {
+			case readCtx = <-started:
+			case <-time.After(5 * time.Second):
+				t.Fatal("source metadata read did not start")
+			}
+			updateSnapshotExportJob(t, m.ctx, m.meta, req.JobId, func(latest *snapshotExportJobView) {
+				latest.record.DeadlineTime = uint64(time.Now().Add(-time.Second).UnixMilli())
+			})
+			m.checker.check()
+			failed, ok := m.meta.GetJob(req.JobId)
+			require.True(t, ok)
+			require.Equal(t, datapb.ExportSnapshotJobState_ExportSnapshotJobFailed, failed.record.State)
+			require.ErrorIs(t, readCtx.Err(), context.Canceled)
+			require.True(t, m.isRunning(req.JobId))
+			if tc.finalize {
+				require.Len(t, failed.copyTasks, 1)
+				require.Zero(t, failed.copyTasks[0].NodeId)
+				m.inspector.inspectCleanup()
+				_, drained := m.inspector.drained.Load(req.JobId)
+				require.True(t, drained)
+				require.Len(t, m.wakeCh, 1)
+				<-m.wakeCh
+			} else {
+				require.Empty(t, failed.copyTasks)
+			}
+			m.checker.check()
+			require.True(t, snapshots.IsPinActive(job.record.PinId))
+			hidden, err := m.GetJobInfo(req.JobId)
+			require.NoError(t, err)
+			require.Equal(t, datapb.ExportSnapshotJobState_ExportSnapshotJobExecuting, hidden.GetState())
+			require.Empty(t, hidden.GetReason())
+			if tc.finalize {
+				require.EqualValues(t, 95, hidden.GetProgress())
+				require.EqualValues(t, 1, hidden.GetCopiedFiles())
+				require.EqualValues(t, 1, hidden.GetTotalFiles())
+			}
+
+			unblock()
+			select {
+			case <-m.wakeCh:
+			case <-time.After(5 * time.Second):
+				t.Fatal("terminal runner did not wake the checker on exit")
+			}
+			require.False(t, m.isRunning(req.JobId))
+			m.checker.check()
+			require.False(t, snapshots.IsPinActive(job.record.PinId))
+			visible, err := m.GetJobInfo(req.JobId)
+			require.NoError(t, err)
+			require.Equal(t, datapb.ExportSnapshotJobState_ExportSnapshotJobFailed, visible.GetState())
+			require.Equal(t, "snapshot export job timed out", visible.GetReason())
+		})
+	}
+}
+
+func TestSnapshotExportManager_WorkerFailureCancelsRunner(t *testing.T) {
+	req, _ := snapshotRangeTaskFixture(1)
+	job := &snapshotExportJobView{
+		record:    &datapb.ExportSnapshotJob{JobId: req.JobId, State: datapb.ExportSnapshotJobState_ExportSnapshotJobExecuting, CopyRequest: req},
+		copyTasks: []*datapb.SnapshotExportCopyTask{{TaskId: req.TaskId, NodeId: 10, SegmentEnd: 1}},
+	}
+	m, _, _ := newPinnedSnapshotExport(t, job)
+	started := make(chan context.Context, 1)
+	defer mockey.Mock((*SnapshotExportManager).copyOnWorker).To(func(ctx context.Context, _ *snapshotExportJobView) error {
+		started <- ctx
+		<-ctx.Done()
+		return ctx.Err()
+	}).Build().UnPatch()
+	defer m.Close()
+	require.True(t, m.tryStartJob(req.JobId, 1))
+	select {
+	case ctx := <-started:
+		require.False(t, m.updateFailedJob(req.JobId, "stale failure", false, false, req.TaskId+1))
+		require.NoError(t, ctx.Err())
+		worker := &snapshotExportCopyTask{manager: m, request: req}
+		worker.fail(merr.ErrServiceUnavailable)
+		require.ErrorIs(t, ctx.Err(), context.Canceled)
+	case <-time.After(5 * time.Second):
+		t.Fatal("runner did not start")
+	}
+	m.wg.Wait()
+	failed, ok := m.meta.GetJob(req.JobId)
+	require.True(t, ok)
+	require.Equal(t, datapb.ExportSnapshotJobState_ExportSnapshotJobFailed, failed.record.State)
+	require.True(t, m.snapshotManager.snapshotMeta.IsPinActive(job.record.PinId))
+}
+
+func TestSnapshotExportManager_StartWakesCleanupBeforeTicker(t *testing.T) {
+	ctx := context.Background()
+	source := &datapb.SnapshotInfo{
+		Id: 1, CollectionId: 100, Name: "test_snapshot", State: datapb.SnapshotState_SnapshotStateCommitted,
+	}
+	snapCatalog := &snapshotPinTestCatalog{GenericCatalog: newRestoreTestCatalog(t, source)}
+	snapshots, err := NewSnapshotMeta(ctx, snapCatalog, nil)
+	require.NoError(t, err)
+	defer snapshots.Close()
+	pinID, _, err := snapshots.PinSnapshot(ctx, source.CollectionId, source.Name, 600)
+	require.NoError(t, err)
+
+	root := path.Join(t.TempDir(), "export")
+	target := storage.NewLocalChunkManager(objectstorage.RootPath(path.Dir(root)))
+	job := preparePublishingSnapshotExportJob(t, target, root, 1)
+	job.record.CollectionId, job.record.SnapshotName, job.record.PinId = source.CollectionId, source.Name, pinID
+	job.copyTasks = []*datapb.SnapshotExportCopyTask{{TaskId: 2, SegmentEnd: 1}}
+
+	jobs := newSnapshotExportCatalogFake()
+	m, _ := newSnapshotExportWorkerTestManager(t, jobs)
+	m.snapshotManager = &Manager{snapshotMeta: snapshots}
+	initialCheckDone := make(chan struct{})
+	checkOnce := sync.OnceFunc(func() { close(initialCheckDone) })
+	var origCheck func(*snapshotExportChecker)
+	defer mockey.Mock((*snapshotExportChecker).check).Origin(&origCheck).To(func(c *snapshotExportChecker) {
+		origCheck(c)
+		checkOnce()
+	}).Build().UnPatch()
+	initialCleanupDone := make(chan struct{})
+	cleanupOnce := sync.OnceFunc(func() { close(initialCleanupDone) })
+	var origCleanup func(*snapshotExportInspector)
+	defer mockey.Mock((*snapshotExportInspector).inspectCleanup).Origin(&origCleanup).To(func(i *snapshotExportInspector) {
+		origCleanup(i)
+		cleanupOnce()
+	}).Build().UnPatch()
+	start := time.Now()
+	m.Start()
+	defer m.Close()
+
+	select {
+	case <-initialCheckDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("initial checker scan did not finish")
+	}
+	select {
+	case <-initialCleanupDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("initial cleanup scan did not finish")
+	}
+
+	require.NoError(t, m.meta.CreateJob(ctx, job))
+
+	require.NoError(t, m.completeSnapshotExportPublication(ctx, job, target, job.record.TargetS3Path))
+	require.Eventually(t, func() bool {
+		info, infoErr := m.GetJobInfo(1)
+		return infoErr == nil && info.GetState() == datapb.ExportSnapshotJobState_ExportSnapshotJobCompleted
+	}, 600*time.Millisecond, 5*time.Millisecond)
+	require.Less(t, time.Since(start), snapshotExportReconcileInterval)
+	defer mockey.Mock((*snapshotstorage.SnapshotWriter).Drop).Return(nil).Build().UnPatch()
+	require.NoError(t, snapshots.DropSnapshot(ctx, source.CollectionId, source.Name))
+}
+
+func TestSnapshotExportManager_DeleteOnlyGCWithoutSpace(t *testing.T) {
+	t.Run("pin released but job save failed", func(t *testing.T) {
+		Params.Save(Params.DataCoordCfg.SnapshotExportJobRetention.Key, "60")
+		defer Params.Reset(Params.DataCoordCfg.SnapshotExportJobRetention.Key)
+		job := &snapshotExportJobView{record: &datapb.ExportSnapshotJob{
+			JobId: 1, State: datapb.ExportSnapshotJobState_ExportSnapshotJobExecuting,
+		}}
+		m, catalog, snapCatalog := newPinnedSnapshotExport(t, job)
+		require.True(t, m.failJob(1, "copy failed"))
+		failed, ok := m.meta.GetJob(1)
+		require.True(t, ok)
+		cutoff := failed.record.GetCleanupTime()
+		require.Greater(t, cutoff, failed.record.GetEndTime())
+		catalog.saveErr = rpctypes.ErrNoSpace
+		m.checker.recycleJob(failed, cutoff)
+		require.False(t, m.snapshotManager.snapshotMeta.IsPinActive(job.record.PinId))
+		visible, err := m.GetJobInfo(1)
+		require.NoError(t, err)
+		require.Equal(t, datapb.ExportSnapshotJobState_ExportSnapshotJobFailed, visible.GetState())
+		require.Equal(t, "copy failed", visible.GetReason())
+
+		m.Close()
+		reloadedSnapshots, err := NewSnapshotMeta(context.Background(), snapCatalog, nil)
+		require.NoError(t, err)
+		defer reloadedSnapshots.Close()
+		require.False(t, reloadedSnapshots.IsPinActive(job.record.PinId))
+		restarted, meta := newSnapshotExportTestManager(t, context.Background(), catalog, &Manager{snapshotMeta: reloadedSnapshots})
+		defer restarted.Close()
+		stale, ok := meta.GetJob(1)
+		require.True(t, ok)
+		require.Equal(t, job.record.PinId, stale.record.GetPinId())
+		require.Equal(t, cutoff, stale.record.GetCleanupTime())
+		restarted.checker.recycleJob(stale, cutoff-1)
+		_, ok = meta.GetJob(1)
+		require.True(t, ok)
+		restarted.checker.recycleJob(stale, cutoff)
+		_, ok = meta.GetJob(1)
+		require.False(t, ok)
+		require.Empty(t, catalog.jobs)
+	})
+
+	t.Run("hot-reloaded lower TTL preserves real pin expiry retention", func(t *testing.T) {
+		Params.Save(Params.DataCoordCfg.SnapshotExportJobRetention.Key, "60")
+		defer Params.Reset(Params.DataCoordCfg.SnapshotExportJobRetention.Key)
+		Params.Save(Params.DataCoordCfg.SnapshotRestorePinTTLSeconds.Key, "600")
+		defer Params.Reset(Params.DataCoordCfg.SnapshotRestorePinTTLSeconds.Key)
+		Params.Save(Params.DataCoordCfg.SnapshotExportJobTimeout.Key, "30")
+		defer Params.Reset(Params.DataCoordCfg.SnapshotExportJobTimeout.Key)
+		job := &snapshotExportJobView{record: &datapb.ExportSnapshotJob{
+			JobId: 1, State: datapb.ExportSnapshotJobState_ExportSnapshotJobExecuting,
+		}}
+		m, _, _ := newPinnedSnapshotExport(t, job)
+		expireAt, present := m.snapshotManager.snapshotMeta.PinExpireAtMs(job.record.PinId)
+		require.True(t, present)
+
+		Params.Save(Params.DataCoordCfg.SnapshotRestorePinTTLSeconds.Key, "300")
+		Params.Save(Params.DataCoordCfg.SnapshotExportJobTimeout.Key, "10")
+		require.Equal(t, 310*time.Second, snapshotExportPinTTL(10*time.Second))
+		require.True(t, m.failJob(1, "copy failed"))
+		failed, ok := m.meta.GetJob(1)
+		require.True(t, ok)
+		expectedCutoff := uint64(expireAt) + uint64(time.Minute.Milliseconds())
+		require.Equal(t, expectedCutoff, failed.record.GetCleanupTime())
+		require.Greater(t, failed.record.GetCleanupTime(), failed.record.GetEndTime()+uint64((370*time.Second).Milliseconds()))
+	})
+
+	t.Run("legacy job with expired pin preserves retention after expiry", func(t *testing.T) {
+		Params.Save(Params.DataCoordCfg.SnapshotExportJobRetention.Key, "60")
+		defer Params.Reset(Params.DataCoordCfg.SnapshotExportJobRetention.Key)
+		const (
+			endTimeMs   = uint64(1000)
+			pinExpireMs = int64(20_000)
+			retentionMs = uint64(60_000)
+			cutoff      = uint64(pinExpireMs) + retentionMs
+		)
+		source := &datapb.SnapshotInfo{
+			Id: 1, CollectionId: 100, Name: "legacy-expired", State: datapb.SnapshotState_SnapshotStateCommitted,
+			PinIds: []int64{7001}, PinExpireAtMs: map[int64]int64{7001: pinExpireMs},
+		}
+		catalog := &snapshotPinTestCatalog{GenericCatalog: newRestoreTestCatalog(t, source)}
+		snapshots, err := NewSnapshotMeta(context.Background(), catalog, nil)
+		require.NoError(t, err)
+		defer snapshots.Close()
+		job := &snapshotExportJobView{record: &datapb.ExportSnapshotJob{
+			JobId: 1, State: datapb.ExportSnapshotJobState_ExportSnapshotJobCompleted, PinId: 7001, EndTime: endTimeMs,
+			SnapshotMetadataUri: "s3://bucket/export/metadata.json",
+		}}
+		m, meta := newSnapshotExportTestManager(t, context.Background(), newSnapshotExportCatalogFake(job), &Manager{snapshotMeta: snapshots})
+		defer m.Close()
+		save := mockey.Mock((*snapshotPinTestCatalog).Update).Return(rpctypes.ErrNoSpace).Build()
+		defer save.UnPatch()
+
+		m.checker.recycleJob(job, cutoff-1)
+		require.Equal(t, 1, save.Times())
+		_, ok := meta.GetJob(1)
+		require.True(t, ok)
+		visible, err := m.GetJobInfo(1)
+		require.NoError(t, err)
+		require.Equal(t, datapb.ExportSnapshotJobState_ExportSnapshotJobCompleted, visible.GetState())
+		require.Equal(t, "s3://bucket/export/metadata.json", visible.GetSnapshotMetadataUri())
+
+		m.checker.recycleJob(job, cutoff)
+		_, ok = meta.GetJob(1)
+		require.False(t, ok)
+	})
+
+	t.Run("legacy expired pin persists cleanup deadline before unpin and survives save failure", func(t *testing.T) {
+		Params.Save(Params.DataCoordCfg.SnapshotExportJobRetention.Key, "60")
+		defer Params.Reset(Params.DataCoordCfg.SnapshotExportJobRetention.Key)
+		const (
+			endTimeMs   = uint64(1000)
+			pinExpireMs = int64(20_000)
+			retentionMs = uint64(60_000)
+			cutoff      = uint64(pinExpireMs) + retentionMs
+		)
+		newExpiredFixture := func(t *testing.T) (*SnapshotExportManager, *snapshotExportCatalogFake, *snapshotPinTestCatalog, *snapshotExportJobView) {
+			source := &datapb.SnapshotInfo{
+				Id: 1, CollectionId: 100, Name: "legacy-expired-unpin", State: datapb.SnapshotState_SnapshotStateCommitted,
+				PinIds: []int64{7001}, PinExpireAtMs: map[int64]int64{7001: pinExpireMs},
+			}
+			snapCatalog := &snapshotPinTestCatalog{GenericCatalog: newRestoreTestCatalog(t, source)}
+			snapshots, err := NewSnapshotMeta(context.Background(), snapCatalog, nil)
+			require.NoError(t, err)
+			t.Cleanup(func() { snapshots.Close() })
+			job := &snapshotExportJobView{record: &datapb.ExportSnapshotJob{
+				JobId: 1, State: datapb.ExportSnapshotJobState_ExportSnapshotJobCompleted, PinId: 7001, EndTime: endTimeMs,
+				SnapshotMetadataUri: "s3://bucket/export/metadata.json",
+			}}
+			jobCatalog := newSnapshotExportCatalogFake(job)
+			m, _ := newSnapshotExportTestManager(t, context.Background(), jobCatalog, &Manager{snapshotMeta: snapshots})
+			t.Cleanup(func() { m.Close() })
+			return m, jobCatalog, snapCatalog, job
+		}
+
+		// Case 1: pre-unpin save fails under NOSPACE -> skip unpin so PinExpireAtMs stays intact,
+		// retain before cutoff, and allow DELETE-only GC at cutoff.
+		m1, catalog1, _, job1 := newExpiredFixture(t)
+		catalog1.saveErr = rpctypes.ErrNoSpace
+		m1.checker.recycleJob(job1, cutoff-1)
+		expireAt, present := m1.snapshotManager.snapshotMeta.PinExpireAtMs(7001)
+		require.True(t, present)
+		require.Equal(t, pinExpireMs, expireAt)
+		_, ok := m1.meta.GetJob(1)
+		require.True(t, ok)
+		m1.checker.recycleJob(job1, cutoff)
+		_, ok = m1.meta.GetJob(1)
+		require.False(t, ok)
+		require.Empty(t, catalog1.jobs)
+
+		// Case 2: pre-unpin save succeeds, UnpinSnapshot removes PinExpireAtMs, then post-unpin
+		// save fails with NOSPACE -> after restart, persisted CleanupTime preserves retention until cutoff.
+		m2, catalog2, snapCatalog2, job2 := newExpiredFixture(t)
+		var origUnpin func(*SnapshotMeta, context.Context, int64) (int64, string, int, error)
+		unpinHook := mockey.Mock((*SnapshotMeta).UnpinSnapshot).Origin(&origUnpin).To(
+			func(sm *SnapshotMeta, ctx context.Context, id int64) (int64, string, int, error) {
+				collID, snapName, remaining, err := origUnpin(sm, ctx, id)
+				if err == nil && snapName != "" {
+					catalog2.saveErr = rpctypes.ErrNoSpace
+				}
+				return collID, snapName, remaining, err
+			}).Build()
+		m2.checker.recycleJob(job2, cutoff-1)
+		unpinHook.UnPatch()
+
+		_, present = m2.snapshotManager.snapshotMeta.PinExpireAtMs(7001)
+		require.False(t, present)
+
+		reloadedSnapshots, err := NewSnapshotMeta(context.Background(), snapCatalog2, nil)
+		require.NoError(t, err)
+		defer reloadedSnapshots.Close()
+		restarted, meta := newSnapshotExportTestManager(t, context.Background(), catalog2, &Manager{snapshotMeta: reloadedSnapshots})
+		defer restarted.Close()
+		stale, ok := meta.GetJob(1)
+		require.True(t, ok)
+		require.Equal(t, int64(7001), stale.record.GetPinId())
+		require.Equal(t, cutoff, stale.record.GetCleanupTime())
+
+		restarted.checker.recycleJob(stale, cutoff-1)
+		_, ok = meta.GetJob(1)
+		require.True(t, ok)
+		visible, err := restarted.GetJobInfo(1)
+		require.NoError(t, err)
+		require.Equal(t, datapb.ExportSnapshotJobState_ExportSnapshotJobCompleted, visible.GetState())
+		require.Equal(t, "s3://bucket/export/metadata.json", visible.GetSnapshotMetadataUri())
+
+		restarted.checker.recycleJob(stale, cutoff)
+		_, ok = meta.GetJob(1)
+		require.False(t, ok)
+		require.Empty(t, catalog2.jobs)
+
+		// Case 3: independent snapshot GC sweeps expired pin while pre-unpin job save fails ->
+		// observed expiry survives across retries without reverting to EndTime + retention.
+		m3, catalog3, snapCatalog3, job3 := newExpiredFixture(t)
+		var origSave func(*snapshotExportCatalogFake, context.Context, *datapb.ExportSnapshotJob) error
+		saveHook := mockey.Mock((*snapshotExportCatalogFake).SaveExportSnapshotJob).Origin(&origSave).To(
+			func(f *snapshotExportCatalogFake, ctx context.Context, rec *datapb.ExportSnapshotJob) error {
+				if f == catalog3 {
+					_ = m3.snapshotManager.snapshotMeta.CleanExpiredPinsForCollection(ctx, 100)
+					return context.DeadlineExceeded
+				}
+				return origSave(f, ctx, rec)
+			}).Build()
+		m3.checker.recycleJob(job3, uint64(pinExpireMs)+5_000)
+		saveHook.UnPatch()
+
+		_, present = m3.snapshotManager.snapshotMeta.PinExpireAtMs(7001)
+		require.False(t, present, "independent snapshot GC should have swept expired pin")
+		_, ok = m3.meta.GetJob(1)
+		require.True(t, ok, "job must not be dropped early when pin expiry was observed before sweep")
+
+		catalog3.saveErr = rpctypes.ErrNoSpace
+		m3.checker.recycleJob(job3, cutoff-1)
+		_, ok = m3.meta.GetJob(1)
+		require.True(t, ok)
+		visible3, err := m3.GetJobInfo(1)
+		require.NoError(t, err)
+		require.Equal(t, datapb.ExportSnapshotJobState_ExportSnapshotJobCompleted, visible3.GetState())
+		require.Equal(t, "s3://bucket/export/metadata.json", visible3.GetSnapshotMetadataUri())
+
+		// Restart after snapshot GC already swept the pin while legacy job still has CleanupTime==0 under NOSPACE:
+		// retention counts once from first post-restart observation without resetting on retries.
+		reloadedSnapshots3, err := NewSnapshotMeta(context.Background(), snapCatalog3, nil)
+		require.NoError(t, err)
+		defer reloadedSnapshots3.Close()
+		_, present = reloadedSnapshots3.PinExpireAtMs(7001)
+		require.False(t, present)
+		restarted3, meta3 := newSnapshotExportTestManager(t, context.Background(), catalog3, &Manager{snapshotMeta: reloadedSnapshots3})
+		defer restarted3.Close()
+		stale3, ok := meta3.GetJob(1)
+		require.True(t, ok)
+		require.Zero(t, stale3.record.GetCleanupTime())
+		beforeRestart := uint64(time.Now().UnixMilli())
+		restarted3.checker.recycleJob(stale3, beforeRestart)
+		afterRestart := uint64(time.Now().UnixMilli())
+		_, ok = meta3.GetJob(1)
+		require.True(t, ok)
+		cachedVal, cached := restarted3.checker.legacyCleanupDeadlines.Load(int64(1))
+		require.True(t, cached)
+		restartCutoff := cachedVal.(uint64)
+		require.GreaterOrEqual(t, restartCutoff, beforeRestart+retentionMs)
+		require.LessOrEqual(t, restartCutoff, afterRestart+retentionMs)
+
+		restarted3.checker.recycleJob(stale3, restartCutoff-1)
+		_, ok = meta3.GetJob(1)
+		require.True(t, ok)
+		visibleRestart3, err := restarted3.GetJobInfo(1)
+		require.NoError(t, err)
+		require.Equal(t, datapb.ExportSnapshotJobState_ExportSnapshotJobCompleted, visibleRestart3.GetState())
+
+		restarted3.checker.recycleJob(stale3, restartCutoff)
+		_, ok = meta3.GetJob(1)
+		require.False(t, ok)
+		require.Empty(t, catalog3.jobs)
+
+		// Verify original checker also drops at cutoff and cleans its cached deadline.
+		m3.checker.recycleJob(job3, cutoff)
+		_, ok = m3.meta.GetJob(1)
+		require.False(t, ok)
+		_, stillCached := m3.checker.legacyCleanupDeadlines.Load(int64(1))
+		require.False(t, stillCached)
+
+		// Case 4: multi-job check() where an earlier job blocks past pin expiry + GC sweep ->
+		// later legacy job starts retention from its actual observation time (t+5s -> t+65s),
+		// not the stale scan-start time (t=0 -> t+60s).
+		t0 := time.Now().Add(-10 * time.Second).Truncate(time.Millisecond)
+		var fakeNowMs atomic.Int64
+		fakeNowMs.Store(t0.UnixMilli())
+
+		pinExpireAt := t0.Add(3 * time.Second).UnixMilli()
+		source4 := &datapb.SnapshotInfo{
+			Id: 1, CollectionId: 100, Name: "legacy-scan-lag", State: datapb.SnapshotState_SnapshotStateCommitted,
+			PinIds: []int64{7002}, PinExpireAtMs: map[int64]int64{7002: pinExpireAt},
+		}
+		snapCatalog4 := &snapshotPinTestCatalog{GenericCatalog: newRestoreTestCatalog(t, source4)}
+		snapshots4, err := NewSnapshotMeta(context.Background(), snapCatalog4, nil)
+		require.NoError(t, err)
+		defer snapshots4.Close()
+		blockerJob := &snapshotExportJobView{record: &datapb.ExportSnapshotJob{
+			JobId: 1, State: datapb.ExportSnapshotJobState_ExportSnapshotJobCompleted,
+			StartTime: 100, EndTime: 1000, ExternalSpec: `{"secret":"redact"}`,
+		}}
+		legacyJob := &snapshotExportJobView{record: &datapb.ExportSnapshotJob{
+			JobId: 2, State: datapb.ExportSnapshotJobState_ExportSnapshotJobCompleted,
+			StartTime: 200, EndTime: 1000, PinId: 7002,
+			SnapshotMetadataUri: "s3://bucket/export/metadata2.json",
+		}}
+		catalog4 := newSnapshotExportCatalogFake(blockerJob, legacyJob)
+		m4, meta4 := newSnapshotExportTestManager(t, context.Background(), catalog4, &Manager{snapshotMeta: snapshots4})
+		defer m4.Close()
+		m4.checker.nowFn = func() time.Time {
+			return time.UnixMilli(fakeNowMs.Load())
+		}
+
+		var origSave4 func(*snapshotExportCatalogFake, context.Context, *datapb.ExportSnapshotJob) error
+		saveHook4 := mockey.Mock((*snapshotExportCatalogFake).SaveExportSnapshotJob).Origin(&origSave4).To(
+			func(f *snapshotExportCatalogFake, ctx context.Context, rec *datapb.ExportSnapshotJob) error {
+				if f == catalog4 && rec.GetJobId() == 1 {
+					// Advance clock across pin expiry (t+3s) and GC sweep (t+4s), finishing blocker at t+5s.
+					fakeNowMs.Store(t0.Add(4 * time.Second).UnixMilli())
+					_ = snapshots4.CleanExpiredPinsForCollection(ctx, 100)
+					fakeNowMs.Store(t0.Add(5 * time.Second).UnixMilli())
+					catalog4.saveErr = rpctypes.ErrNoSpace
+				}
+				return origSave4(f, ctx, rec)
+			}).Build()
+		m4.checker.check()
+		saveHook4.UnPatch()
+
+		_, present = snapshots4.PinExpireAtMs(7002)
+		require.False(t, present)
+		_, ok = meta4.GetJob(2)
+		require.True(t, ok)
+
+		// At t+60s (stale scan-start + retention), job 2 must still be retained and visible.
+		fakeNowMs.Store(t0.Add(60 * time.Second).UnixMilli())
+		m4.checker.check()
+		_, ok = meta4.GetJob(2)
+		require.True(t, ok)
+		visible4, err := m4.GetJobInfo(2)
+		require.NoError(t, err)
+		require.Equal(t, datapb.ExportSnapshotJobState_ExportSnapshotJobCompleted, visible4.GetState())
+		require.Equal(t, "s3://bucket/export/metadata2.json", visible4.GetSnapshotMetadataUri())
+
+		// At t+65s-1ms, still retained; at t+65s (observed t+5s + 60s retention), deleted.
+		fakeNowMs.Store(t0.Add(65*time.Second - time.Millisecond).UnixMilli())
+		m4.checker.check()
+		_, ok = meta4.GetJob(2)
+		require.True(t, ok)
+
+		fakeNowMs.Store(t0.Add(65 * time.Second).UnixMilli())
+		m4.checker.check()
+		_, ok = meta4.GetJob(2)
+		require.False(t, ok)
+		_, stillCached4 := m4.checker.legacyCleanupDeadlines.Load(int64(2))
+		require.False(t, stillCached4)
+	})
+
+	t.Run("legacy active pin persists cleanup deadline before unpin and survives repeated save failure", func(t *testing.T) {
+		Params.Save(Params.DataCoordCfg.SnapshotExportJobRetention.Key, "60")
+		defer Params.Reset(Params.DataCoordCfg.SnapshotExportJobRetention.Key)
+		job := &snapshotExportJobView{record: &datapb.ExportSnapshotJob{
+			JobId:               1,
+			State:               datapb.ExportSnapshotJobState_ExportSnapshotJobCompleted,
+			StartTime:           1000,
+			EndTime:             2000,
+			SnapshotMetadataUri: "s3://bucket/export/metadata.json",
+		}}
+		m, catalog, snapCatalog := newPinnedSnapshotExport(t, job)
+		pinID := job.record.GetPinId()
+		expireAt, present := m.snapshotManager.snapshotMeta.PinExpireAtMs(pinID)
+		require.True(t, present)
+		expectedCutoff := uint64(expireAt) + uint64(time.Minute.Milliseconds())
+
+		// Pre-unpin cleanup deadline persistence failure keeps the active pin intact.
+		catalog.saveErr = rpctypes.ErrNoSpace
+		m.checker.recycleJob(job, uint64(time.Now().UnixMilli()))
+		require.True(t, m.snapshotManager.snapshotMeta.IsPinActive(pinID))
+		saved, ok := m.meta.GetJob(1)
+		require.True(t, ok)
+		require.Zero(t, saved.record.GetCleanupTime())
+
+		// Persist deadline, release pin, then fail post-unpin job update with NOSPACE.
+		catalog.saveErr = nil
+		var origUnpin func(*SnapshotMeta, context.Context, int64) (int64, string, int, error)
+		unpinHook := mockey.Mock((*SnapshotMeta).UnpinSnapshot).Origin(&origUnpin).To(
+			func(sm *SnapshotMeta, ctx context.Context, id int64) (int64, string, int, error) {
+				collID, snapName, remaining, err := origUnpin(sm, ctx, id)
+				if err == nil && snapName != "" {
+					catalog.saveErr = rpctypes.ErrNoSpace
+				}
+				return collID, snapName, remaining, err
+			}).Build()
+		m.checker.recycleJob(saved, uint64(time.Now().UnixMilli()))
+		unpinHook.UnPatch()
+
+		require.False(t, m.snapshotManager.snapshotMeta.IsPinActive(pinID))
+		visible, err := m.GetJobInfo(1)
+		require.NoError(t, err)
+		require.Equal(t, datapb.ExportSnapshotJobState_ExportSnapshotJobCompleted, visible.GetState())
+		require.Equal(t, "s3://bucket/export/metadata.json", visible.GetSnapshotMetadataUri())
+
+		// Reload both catalogs under persistent NOSPACE; job survives until conservative cutoff.
+		m.Close()
+		reloadedSnapshots, err := NewSnapshotMeta(context.Background(), snapCatalog, nil)
+		require.NoError(t, err)
+		defer reloadedSnapshots.Close()
+		require.False(t, reloadedSnapshots.IsPinActive(pinID))
+		restarted, meta := newSnapshotExportTestManager(t, context.Background(), catalog, &Manager{snapshotMeta: reloadedSnapshots})
+		defer restarted.Close()
+		stale, ok := meta.GetJob(1)
+		require.True(t, ok)
+		require.Equal(t, pinID, stale.record.GetPinId())
+		require.Equal(t, expectedCutoff, stale.record.GetCleanupTime())
+
+		restarted.checker.recycleJob(stale, expectedCutoff-1)
+		_, ok = meta.GetJob(1)
+		require.True(t, ok)
+		visibleAfterRestart, err := restarted.GetJobInfo(1)
+		require.NoError(t, err)
+		require.Equal(t, datapb.ExportSnapshotJobState_ExportSnapshotJobCompleted, visibleAfterRestart.GetState())
+
+		restarted.checker.recycleJob(stale, expectedCutoff)
+		_, ok = meta.GetJob(1)
+		require.False(t, ok)
+		require.Empty(t, catalog.jobs)
+	})
+
+	t.Run("expired pin cannot be removed", func(t *testing.T) {
+		source := &datapb.SnapshotInfo{
+			Id: 1, CollectionId: 100, Name: "expired", State: datapb.SnapshotState_SnapshotStateCommitted,
+			PinIds: []int64{7001}, PinExpireAtMs: map[int64]int64{7001: 1},
+		}
+		catalog := &snapshotPinTestCatalog{GenericCatalog: newRestoreTestCatalog(t, source)}
+		snapshots, err := NewSnapshotMeta(context.Background(), catalog, nil)
+		require.NoError(t, err)
+		defer snapshots.Close()
+		job := &snapshotExportJobView{record: &datapb.ExportSnapshotJob{
+			JobId: 1, State: datapb.ExportSnapshotJobState_ExportSnapshotJobFailed, PinId: 7001, EndTime: 1, CleanupTime: 1000,
+		}}
+		m, meta := newSnapshotExportTestManager(t, context.Background(), newSnapshotExportCatalogFake(job), &Manager{snapshotMeta: snapshots})
+		defer m.Close()
+		save := mockey.Mock((*snapshotPinTestCatalog).Update).Return(rpctypes.ErrNoSpace).Build()
+		defer save.UnPatch()
+		m.checker.recycleJob(job, 999)
+		require.Equal(t, 1, save.Times())
+		_, ok := meta.GetJob(1)
+		require.True(t, ok)
+		m.checker.recycleJob(job, 1000)
+		_, ok = meta.GetJob(1)
+		require.False(t, ok)
+	})
 }
 
 func TestSnapshotExportManager_Observability(t *testing.T) {
@@ -8493,6 +9343,19 @@ func (s *snapshotExportTestScheduler) RemoveTask(id int64) {
 	if s.GlobalScheduler != nil {
 		s.GlobalScheduler.RemoveTask(id)
 	}
+}
+
+func TestSnapshotExportInspector_WakeCleanup(t *testing.T) {
+	var inspector *snapshotExportInspector
+	inspector.WakeCleanup()
+	inspector = &snapshotExportInspector{}
+	inspector.WakeCleanup()
+
+	m, _ := newSnapshotExportWorkerTestManager(t, newSnapshotExportCatalogFake())
+	m.inspector.WakeCleanup()
+	m.inspector.WakeCleanup()
+	require.Len(t, m.inspector.cleanupWakeCh, 1)
+	require.Empty(t, m.inspector.wakeCh)
 }
 
 func TestSnapshotExportInspector_CleanupWithoutSlots(t *testing.T) {

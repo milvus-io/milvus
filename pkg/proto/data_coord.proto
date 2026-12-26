@@ -2576,6 +2576,8 @@ message ExportSnapshotJob {
   bool copy_plan_complete = 24;
   int64 copy_segment_count = 25;
   int64 copy_segments_per_task = 26;
+  // Earliest GC time in Unix milliseconds. Includes the pin TTL until release.
+  uint64 cleanup_time = 27;
 }
 
 message ExportSnapshotJobInfo {
