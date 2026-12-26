@@ -66,10 +66,9 @@ func RegisterMgrRoute(proxy *Proxy) {
 			{management.RouteQueryCoordBalanceStatus, proxy.CheckQueryCoordBalanceStatus},
 			{management.RouteBackupEZ, proxy.BackupEZ},
 		}
-		// Off by default: the report is opt-in, so the route is not even
-		// registered unless the operator turns it on. The handler additionally
-		// verifies root Basic Auth on its own, independent of
-		// common.security.adminAuthEnabled.
+		// On by default. An operator who turns it off removes the route: it is
+		// not registered at all. The handler verifies root Basic Auth on its
+		// own, independent of common.security.adminAuthEnabled.
 		if paramtable.Get().CommonCfg.FeatureUsageEnabled.GetAsBool() {
 			routes = append(routes, struct {
 				path    string

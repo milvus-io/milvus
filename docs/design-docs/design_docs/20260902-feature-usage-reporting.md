@@ -234,7 +234,7 @@ Rules that apply across groups:
 | Port | Proxy management port (9091) |
 | Response | `FeatureUsageReport` serialized as JSON |
 | Registration | `internal/http` `Register(&Handler{...})`, alongside the other `/management/*` routes in `internal/http/router.go` |
-| Gate | `common.security.featureUsageEnabled`, default `false` |
+| Gate | `common.security.featureUsageEnabled`, default `true` |
 | Auth | HTTP Basic Auth as `root`, always: `internal/http.CheckRootAuth`, the root check of the management plane (#52580), with its cached root credential |
 
 The endpoint is registered on Proxy only, like the other `/management/*` routes. Every one of those routes
@@ -250,13 +250,14 @@ it goes through the root credential cache and the concurrency limits #52580 adde
 
 | Key | Default | Meaning |
 |---|---|---|
-| `common.security.featureUsageEnabled` | `false` | registers the HTTP endpoint |
+| `common.security.featureUsageEnabled` | `true` | registers the HTTP endpoint; `false` leaves the route unregistered (404) |
 | `common.featureUsage.countersEnabled` | `true` | enables the request counters on every role that has them (the Proxy request path, including the execution features it asks the QueryNodes to return, and DataCoord task creation). Read once at component start. When `false` the hooks return on their first line: no parameter scan, no expression walk and no JSON decode; the counters read back as zero and the node reports `counters_enabled=false` |
 
 The two keys are independent. `featureUsageEnabled` only decides whether the report can be read;
-`countersEnabled` decides whether the request path pays for counting. With the defaults the endpoint is
-off and the counters are on, so every deployment pays the request-path cost in "Cost summary" whether or
-not anyone reads the report.
+`countersEnabled` decides whether the request path pays for counting. Both default to on: every
+deployment pays the request-path cost in "Cost summary", and the report can be read with the root
+password without a restart. The endpoint was off by default until the collector needed it on every
+production instance (see D10).
 
 No metrics and no log lines are added.
 
@@ -995,7 +996,7 @@ for which of them were also exercised end to end.
 | `partition_names` | non-empty | no — broadly used, no information |
 | `limit` (search) | — | yes, as a distribution; see "Search shape" below |
 | `offset` / `round_decimal` | — | no — basic paging |
-| `query_aggregation=count` / `sum` / `min` / `max` / `avg` | the aggregation operators a query's output fields resolve to, once each | yes — `avg` reaches the Proxy as a sum and a count sharing the name `avg(x)`, so the operator is read back from that name and an `avg` does not also count as `sum` and `count` |
+| `query_aggregation=count` / `sum` / `min` / `max` / `avg` / `percentile` / `variance` / `stddev` | the aggregation operators a query's output fields resolve to, once each | yes — `avg` reaches the Proxy as a sum and a count sharing the name `avg(x)`, so the operator is read back from that name and an `avg` does not also count as `sum` and `count` |
 | `order_by` (query) | `order_by_fields` key present in the query params | yes |
 | `order_by_fields` (search) | `order_by_fields` key present in the search params | yes |
 | `search_aggregation` | `SearchRequest.search_aggregation` set | yes |
@@ -1071,6 +1072,7 @@ the two together with `index_types`.
 | `file_resource=add` | `AddFileResource` | yes |
 | `running_requests=list` / `running_requests=cancel` | `ListRunningRequests`, `CancelRequests` | yes |
 | `truncate_collection` | `TruncateCollection` | yes |
+| `execute_dql` | one `ExecuteDQL` batch, over gRPC or the RESTful API, however many operations it carries. Each Search in the batch also moves the search counters | yes |
 | `schema_change=add_field` / `alter_schema` / `alter_function` | `AddCollectionField` and `AddCollectionStructField`; `AlterCollectionSchema`; `AlterCollectionFunction` | yes |
 
 Every other request counter names an option inside a request. These name a call, and they exist
@@ -1304,7 +1306,7 @@ request already parsed and allocates nothing. A task that does not count pays a 
 ## Rollout
 
 1. Land P0 with `common.security.featureUsageEnabled=false`: the endpoint does not exist and nothing can
-   read the report. The counters are a separate default, `common.featureUsage.countersEnabled=true`, so
+   read the report. (The default became `true` later, see D10.) The counters are a separate default, `common.featureUsage.countersEnabled=true`, so
    the request and execution hooks run in every deployment from this release on; their per-request cost
    is in "Cost summary" (under a microsecond per search, with no allocation unless the legacy
    `norm_score` key is present).
@@ -1379,8 +1381,8 @@ move only when `PreExecute` accepted it (see "Counting rules"), which one of the
   because it follows the `ARRAY_APPEND` upsert on the same key; its `field_ops` counter had moved anyway.)
 
 **Gate and auth**, on the management port: no credentials `401`; wrong root password `401`; root `200`.
-Restarted without `common.security.featureUsageEnabled`, the same request returns `404`: the route does not
-exist.
+Restarted without `common.security.featureUsageEnabled` (the default was `false` when this was run; it
+now takes an explicit `false`), the same request returns `404`: the route does not exist.
 
 **Report.** `build_version=feat-feature-usage-report-20261014-aae7ffe2f4` (the PR head), `deploy_mode=STANDALONE`, three nodes, all
 `reachable=true`. Non-zero entries:
@@ -1634,12 +1636,20 @@ parses `common.go` and fails when a dotted key constant (the shape every collect
 has) is missing from it. A new key that is not dotted, such as an index parameter, reports as `_custom`
 until it is added; that is the safe direction, since `_custom` never carries a user string.
 
-### D10. Off by default, root Basic Auth, Proxy only
+### D10. On by default, root Basic Auth, Proxy only
 
-The endpoint is gated twice: it is registered only when `common.security.featureUsageEnabled` is on, and
-it always requires root Basic Auth through `CheckRootAuth`, the management-plane root check from #52580,
-whether or not `common.security.adminAuthEnabled` gates the rest of the port. Default-on would need an assessment of whether root Basic Auth is sufficient exposure for a
-report that, while sanitized, describes an instance's shape.
+The endpoint is gated twice: it is registered unless `common.security.featureUsageEnabled` is set to
+`false`, and it always requires root Basic Auth through `CheckRootAuth`, the management-plane root check
+from #52580, whether or not `common.security.adminAuthEnabled` gates the rest of the port.
+
+It first shipped off by default. The default is now on because the report is meant to be collected from
+every production instance, and a default of off made that a per-instance configuration change and a
+restart. The exposure this adds is bounded by what was already true of the port: the other
+`/management/*` routes are served without any authentication unless `adminAuthEnabled` is on, and this
+one asks for the root password in every configuration. The report carries no user string (see
+"Sanitization"). One case is worth knowing: an instance that never changed the initial root password
+serves the report to anyone who can reach the management port and knows that password. An operator who
+does not want the route sets the key to `false`.
 
 ### D11. No per-collection breakdown
 

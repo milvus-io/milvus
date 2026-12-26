@@ -661,6 +661,16 @@ func TestFeatureUsageHooksBlockA(t *testing.T) {
 		}, delta(before, counterSnapshot()))
 	})
 
+	t.Run("query aggregation: variance and stddev fold their pop and samp forms", func(t *testing.T) {
+		before := counterSnapshot()
+		recordQueryAggregationFeatures(aggregatesOf(t, "var_pop(age)", "var_samp(age)"))
+		assert.Equal(t, map[string]int64{"query_aggregation=variance": 1}, delta(before, counterSnapshot()))
+
+		before = counterSnapshot()
+		recordQueryAggregationFeatures(aggregatesOf(t, "stddev_pop(age)", "STDDEV_SAMP(age)"))
+		assert.Equal(t, map[string]int64{"query_aggregation=stddev": 1}, delta(before, counterSnapshot()))
+	})
+
 	t.Run("query aggregation: avg counts as avg, not sum and count", func(t *testing.T) {
 		before := counterSnapshot()
 		recordQueryAggregationFeatures(aggregatesOf(t, "avg(age)", "max(age)", "MAX(score)"))

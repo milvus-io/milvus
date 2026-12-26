@@ -206,3 +206,6 @@ counter	proxy	schema_change=alter_schema
 counter	proxy	schema_change=alter_function
 counter	proxy	query_function_chains
 counter	proxy	calc_distance
+counter	proxy	query_aggregation=variance
+counter	proxy	query_aggregation=stddev
+counter	proxy	execute_dql
