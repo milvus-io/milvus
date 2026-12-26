@@ -3,6 +3,7 @@ package shards
 import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/shard/utils"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/splitstate"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
@@ -12,6 +13,10 @@ type ShardManager interface {
 	mlog.WithLogger
 
 	Channel() types.PChannelInfo
+
+	// SplitState returns immutable local admission metadata for a VChannel.
+	SplitState(vchannel string) splitstate.State
+	SetSplitState(collectionID int64, state splitstate.State)
 
 	CheckIfCollectionCanBeCreated(collectionID int64) error
 

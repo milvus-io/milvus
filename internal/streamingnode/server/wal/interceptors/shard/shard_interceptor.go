@@ -43,6 +43,9 @@ type shardInterceptor struct {
 func (impl *shardInterceptor) initOpTable() {
 	impl.ops = map[message.MessageType]interceptors.AppendInterceptorCall{
 		message.MessageTypeCreateCollection:   impl.handleCreateCollection,
+		message.MessageTypePrepareShardSplit:  impl.handleSplit,
+		message.MessageTypeSwitchShardSplit:   impl.handleSplit,
+		message.MessageTypeRetireSplitSource:  impl.handleSplit,
 		message.MessageTypeRestoreSnapshot:    impl.handleRestoreSnapshot,
 		message.MessageTypeDropCollection:     impl.handleDropCollection,
 		message.MessageTypeCreateIndex:        impl.handleCreateIndex,
@@ -234,10 +237,17 @@ func (impl *shardInterceptor) handleLegacyInsert(ctx context.Context, msg messag
 	// Assign segment for insert message.
 	// Legacy Insert messages carry one partition.
 	header := insertMsg.Header()
+	splitTarget, err := impl.resolveReplicatedSplitTarget(msg)
+	if err != nil {
+		return nil, err
+	}
 	collectionID := header.GetCollectionId()
 	schemaVersion := header.GetSchemaVersion()
 	correctSchemaVersion, err := impl.shardManager.CheckIfCollectionSchemaVersionMatch(header)
 	if err != nil {
+		if se := status.AsStreamingError(err); se.IsShardFenced() || se.IsRoutingStale() {
+			return nil, err
+		}
 		if errors.Is(err, shards.ErrCollectionNotFound) {
 			return nil, status.NewUnrecoverableError("collection %d not found", collectionID)
 		}
@@ -298,8 +308,10 @@ func (impl *shardInterceptor) handleLegacyInsert(ctx context.Context, msg messag
 	}
 	for _, partition := range header.GetPartitions() {
 		req := &shards.AssignSegmentRequest{
-			CollectionID: header.GetCollectionId(),
-			PartitionID:  partition.GetPartitionId(),
+			CollectionID:        header.GetCollectionId(),
+			PartitionID:         partition.GetPartitionId(),
+			SplitTargetVchannel: splitTarget.GetVchannel(),
+			SplitTarget:         splitTarget,
 			ModifiedMetrics: stats.ModifiedMetrics{
 				Rows:       partition.GetRows(),
 				BinarySize: partition.GetBinarySize(),
@@ -351,6 +363,10 @@ func (impl *shardInterceptor) handleDeleteMessage(ctx context.Context, msg messa
 		return nil, status.NewUnrecoverableError(err.Error())
 	}
 
+	if _, err := impl.resolveSplitTarget(msg); err != nil {
+		return nil, err
+	}
+
 	outMsg, skip, err := impl.pkIndex.filterDeleteMessage(ctx, msg)
 	if err != nil {
 		return nil, err
@@ -364,7 +380,6 @@ func (impl *shardInterceptor) handleDeleteMessage(ctx context.Context, msg messa
 		utility.SetAppendResultMessage(ctx, outMsg)
 		return appendOp(ctx, outMsg)
 	}
-
 	impl.shardManager.RecordDelete(msg.VChannel(), msg.TimeTick(), header.GetRows(), uint64(msg.EstimateSize()))
 	return appendOp(ctx, msg)
 }
@@ -457,7 +472,10 @@ func (impl *shardInterceptor) handleAlterCollection(ctx context.Context, msg mes
 func (impl *shardInterceptor) handleCreateSegment(ctx context.Context, msg message.MutableMessage, appendOp interceptors.Append) (message.MessageID, error) {
 	createSegmentMsg := message.MustAsMutableCreateSegmentMessageV2(msg)
 	h := createSegmentMsg.Header()
-	if err := impl.shardManager.CheckIfSegmentCanBeCreated(shards.PartitionUniqueKey{CollectionID: h.GetCollectionId(), PartitionID: h.GetPartitionId()}, h.GetSegmentId()); err != nil {
+	if err := impl.shardManager.CheckIfSegmentCanBeCreated(shards.PartitionUniqueKey{CollectionID: h.GetCollectionId(), PartitionID: h.GetPartitionId(), SplitTargetVchannel: message.SplitTargetOf(msg).GetVchannel()}, h.GetSegmentId()); err != nil {
+		if se := status.AsStreamingError(err); se.IsShardFenced() || se.IsRoutingStale() {
+			return nil, err
+		}
 		// The segment can not be created at current shard, ignored
 		return nil, status.NewUnrecoverableError(err.Error())
 	}
@@ -538,6 +556,7 @@ func (impl *shardInterceptor) Close() {
 type mutableInsertOrUpsert struct {
 	ctx              context.Context
 	header           *message.InsertOrUpsertHeader
+	splitTarget      *message.SplitTarget
 	primary          *schemapb.FieldSchema
 	readRows         func(context.Context) (*message.InsertRows, error)
 	overwriteColumns func([]*schemapb.FieldData)
@@ -639,8 +658,16 @@ func (impl *shardInterceptor) handleInsertOrUpsert(ctx context.Context, msg mess
 	}
 	header := mutable.header
 	collectionID := header.GetCollectionId()
+	splitTarget, err := impl.resolveReplicatedSplitTarget(msg)
+	if err != nil {
+		return nil, err
+	}
+	mutable.splitTarget = splitTarget
 
-	version, err := impl.shardManager.CheckIfCollectionSchemaVersionMatch(&message.InsertMessageHeader{CollectionId: collectionID, SchemaVersion: header.SchemaVersion})
+	version, err := impl.shardManager.CheckIfCollectionSchemaVersionMatch(&message.InsertMessageHeader{
+		CollectionId:  collectionID,
+		SchemaVersion: header.SchemaVersion,
+	})
 	if errors.Is(err, shards.ErrCollectionSchemaVersionNotMatch) {
 		return nil, status.NewSchemaVersionMismatch("schema version mismatch, input schema version: %d, collection schema version: %d", header.GetSchemaVersion(), version)
 	}
@@ -763,7 +790,14 @@ func (impl *shardInterceptor) handleInsertOrUpsert(ctx context.Context, msg mess
 	requests := make([]*shards.AssignSegmentRequest, len(header.GetPartitions()))
 	for index, partition := range header.GetPartitions() {
 		partition.BinarySize = sizes[index]
-		requests[index] = &shards.AssignSegmentRequest{CollectionID: collectionID, PartitionID: partition.GetPartitionId(), ModifiedMetrics: stats.ModifiedMetrics{Rows: partition.GetRows(), BinarySize: partition.GetBinarySize()}, TimeTick: msg.TimeTick()}
+		requests[index] = &shards.AssignSegmentRequest{
+			CollectionID:        collectionID,
+			PartitionID:         partition.GetPartitionId(),
+			SplitTargetVchannel: mutable.splitTarget.GetVchannel(),
+			SplitTarget:         mutable.splitTarget,
+			ModifiedMetrics:     stats.ModifiedMetrics{Rows: partition.GetRows(), BinarySize: partition.GetBinarySize()},
+			TimeTick:            msg.TimeTick(),
+		}
 		if session != nil {
 			requests[index].TxnSession = session
 		}

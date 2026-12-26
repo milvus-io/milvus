@@ -39,6 +39,7 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/redo"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/shard/shards"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/splitstate"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
@@ -1046,6 +1047,7 @@ func TestPKIndexDeleteFilteringAndRejections(t *testing.T) {
 	t.Run("0-match single-partition delete returns IgnoreOperation without RecordDelete and increments metric", func(t *testing.T) {
 		smOK := mock_shards.NewMockShardManager(t)
 		smOK.EXPECT().CheckIfCollectionExists(int64(1)).Return(nil)
+		smOK.EXPECT().SplitState(vch).Return(splitstate.State{})
 		impl.shardManager = smOK
 		before := counterValue(t, metrics.StreamingNodePKIndexDeleteFilteredKeysTotal.WithLabelValues(nodeID))
 		_, err := runPKWrite(ctx, impl, newPKTestDeleteV1(vch, 1, 10, []int64{2, 999}), 16, func(context.Context, message.MutableMessage) (message.MessageID, error) {
@@ -1060,6 +1062,7 @@ func TestPKIndexDeleteFilteringAndRejections(t *testing.T) {
 	t.Run("partial-match with intra-batch dups filters body and commits subset", func(t *testing.T) {
 		smOK := mock_shards.NewMockShardManager(t)
 		smOK.EXPECT().CheckIfCollectionExists(int64(1)).Return(nil)
+		smOK.EXPECT().SplitState(vch).Return(splitstate.State{})
 		smOK.EXPECT().RecordDelete(vch, uint64(20), uint64(1), mock.Anything).Once()
 		impl.shardManager = smOK
 		before := counterValue(t, metrics.StreamingNodePKIndexDeleteFilteredKeysTotal.WithLabelValues(nodeID))
@@ -1086,6 +1089,7 @@ func TestPKIndexDeleteFilteringAndRejections(t *testing.T) {
 	t.Run("full-match without dups passes zero-copy and downstream failure does not bump metric", func(t *testing.T) {
 		smOK := mock_shards.NewMockShardManager(t)
 		smOK.EXPECT().CheckIfCollectionExists(int64(1)).Return(nil)
+		smOK.EXPECT().SplitState(vch).Return(splitstate.State{})
 		smOK.EXPECT().RecordDelete(vch, uint64(25), uint64(1), mock.Anything).Once()
 		impl.shardManager = smOK
 		before := counterValue(t, metrics.StreamingNodePKIndexDeleteFilteredKeysTotal.WithLabelValues(nodeID))

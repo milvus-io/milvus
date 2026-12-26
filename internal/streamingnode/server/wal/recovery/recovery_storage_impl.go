@@ -256,6 +256,7 @@ func newRecoveryStorage(channel types.PChannelInfo, cp *utility.WALCheckpoint, o
 		Notifier:     rs,
 		FlushBarrier: rs.flushBarrier,
 	})
+	rs.broadcastAck.prepareSwitch = rs.ensureSourceSwitchPersisted
 	rs.setPersistenceAdmission(rs.persistence)
 	return rs
 }
@@ -268,6 +269,30 @@ func (rs *recoveryStorageImpl) setStaging(staging bool) {
 func (rs *recoveryStorageImpl) setPersistenceAdmission(admission *replica.PersistenceAdmission) {
 	rs.taskScheduler.admission = admission
 	rs.broadcastAck.setAdmission(admission)
+}
+
+// ensureSourceSwitchPersisted waits until the source shard's VChannelMeta
+// persists SwitchTimeTick in etcd after Stage 1 SwitchShardSplit commits on
+// the source WAL, without blocking on residual tail flush or L0 materialization.
+func (r *recoveryStorageImpl) ensureSourceSwitchPersisted(ctx context.Context, msg message.ImmutableMessage) error {
+	h := message.MustAsImmutableSwitchShardSplitMessageV2(msg).Header()
+	meta, err := r.writerCatalog.GetVChannelBase(ctx, r.channel.Name, msg.VChannel())
+	if err != nil {
+		return err
+	}
+	if meta.GetState() == streamingpb.VChannelState_VCHANNEL_STATE_SPLITTED || meta.GetState() == streamingpb.VChannelState_VCHANNEL_STATE_TOMBSTONED || meta.GetState() == streamingpb.VChannelState_VCHANNEL_STATE_DROPPED {
+		return nil
+	}
+	module := r.vchannelManager.Module(msg.VChannel())
+	if module == nil && meta == nil {
+		return nil
+	}
+	split := meta.GetSplit()
+	if split.GetSplitTaskId() != h.SplitTaskId || split.GetSwitchTimeTick() == 0 {
+		r.notifyPersist()
+		return nodescheduler.ErrDelay
+	}
+	return nil
 }
 
 // recoveryStorageImpl is a component that manages the recovery info for the streaming service.
@@ -517,8 +542,9 @@ func (r *recoveryStorageImpl) newSummaryManager(runtime moduleapi.Runtime) (*wal
 		return nil, err
 	}
 	return walsummary.NewManager(walsummary.ManagerConfig{
-		PChannel: r.channel.Name,
-		Term:     r.channel.Term,
+		EnsureFutureTransformCursor: r.ensureQuietTargetTransformCursor,
+		PChannel:                    r.channel.Name,
+		Term:                        r.channel.Term,
 		Store: walsummary.NewStore(
 			resource.Resource().ChunkManager(),
 			r.channel.Name,

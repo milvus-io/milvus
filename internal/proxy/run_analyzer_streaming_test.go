@@ -3,6 +3,7 @@ package proxy
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/require"
@@ -13,6 +14,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/distributed/streaming"
+	"github.com/milvus-io/milvus/internal/proxy/metacache"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/extension"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
@@ -29,7 +31,17 @@ func (*analyzerTestClient) RunAnalyzer(context.Context, *streamingpb.StreamingNo
 
 func TestFieldAnalyzerRouting(t *testing.T) {
 	paramtable.Init()
-	for _, scenario := range []string{"success", "analyzer failure", "transport failure", "drop recreate", "resource group", "collection missing", "field missing", "no channel"} {
+	origBase, origMax := metacache.SplitRefusalRetryBaseDelay, metacache.SplitRefusalRetryMaxDelay
+	origStalled := metacache.SplitRefusalRetryMaxStalledAttempts
+	metacache.SplitRefusalRetryBaseDelay = time.Microsecond
+	metacache.SplitRefusalRetryMaxDelay = time.Microsecond
+	metacache.SplitRefusalRetryMaxStalledAttempts = 3
+	t.Cleanup(func() {
+		metacache.SplitRefusalRetryBaseDelay, metacache.SplitRefusalRetryMaxDelay = origBase, origMax
+		metacache.SplitRefusalRetryMaxStalledAttempts = origStalled
+	})
+
+	for _, scenario := range []string{"success", "sibling failover", "retired shard", "switch window", "stalled switch", "analyzer failure", "transport failure", "drop recreate", "resource group", "collection missing", "field missing", "no channel"} {
 		mockey.PatchConvey(scenario, t, func() {
 			// No scheduler, TSO allocator, Coordinator or load configuration is needed.
 			node := &Proxy{metaCache: &MetaCache{}}
@@ -44,6 +56,12 @@ func TestFieldAnalyzerRouting(t *testing.T) {
 				}
 				return id, nil
 			}).Build()
+			removedByID := 0
+			mockey.Mock((*MetaCache).RefreshCollectionByID).To(func(c *MetaCache, ctx context.Context, db string, collectionID int64, _ uint64) (*collectionInfo, error) {
+				require.Equal(t, int64(7), collectionID)
+				removedByID++
+				return c.GetCollectionInfo(ctx, db, "", collectionID)
+			}).Build()
 			mockey.Mock((*MetaCache).GetCollectionInfo).To(func(_ *MetaCache, _ context.Context, _, name string, collectionID int64) (*collectionInfo, error) {
 				require.Empty(t, name)
 				require.Equal(t, int64(7), collectionID)
@@ -53,7 +71,19 @@ func TestFieldAnalyzerRouting(t *testing.T) {
 					id = 8
 					return nil, merr.WrapErrCollectionNotFound(collectionID)
 				}
-				info := &collectionInfo{CollID: 7, VChannels: []string{"test_7v0"}, Schema: mustNewSchemaInfo(&schemapb.CollectionSchema{Version: 1, Fields: []*schemapb.FieldSchema{{Name: "text", FieldID: 101}}})}
+				vchannels := []string{"test_7v0"}
+				if scenario == "sibling failover" {
+					vchannels = []string{"test_7v0", "test_7v1"}
+				}
+				var updateTS uint64
+				if scenario == "switch window" || scenario == "stalled switch" {
+					updateTS = 10
+				}
+				if (scenario == "retired shard" && removedByID > 0) || (scenario == "switch window" && removedByID >= 3) {
+					vchannels = []string{"test_7v1"}
+					updateTS = 20
+				}
+				info := &collectionInfo{CollID: 7, UpdateTimestamp: updateTS, VChannels: vchannels, Schema: mustNewSchemaInfo(&schemapb.CollectionSchema{Version: 1, Fields: []*schemapb.FieldSchema{{Name: "text", FieldID: 101}}})}
 				if scenario == "field missing" {
 					info.Schema = mustNewSchemaInfo(&schemapb.CollectionSchema{})
 				}
@@ -72,7 +102,14 @@ func TestFieldAnalyzerRouting(t *testing.T) {
 				require.True(t, req.GetTokenize().GetWithHash())
 				require.Equal(t, request.GetAnalyzerNames(), req.GetFieldAnalyzer().GetAnalyzerNames())
 				require.Equal(t, int64(7), req.GetFieldAnalyzer().GetCollectionId())
-				require.Equal(t, "test_7v0", req.GetFieldAnalyzer().GetVchannel())
+				if (scenario == "sibling failover" || scenario == "retired shard" || scenario == "switch window" || scenario == "stalled switch") && req.GetFieldAnalyzer().GetVchannel() == "test_7v0" {
+					return nil, status.NewShardFenced("retired source shard")
+				}
+				if scenario == "sibling failover" || scenario == "retired shard" || scenario == "switch window" {
+					require.Equal(t, "test_7v1", req.GetFieldAnalyzer().GetVchannel())
+				} else {
+					require.Equal(t, "test_7v0", req.GetFieldAnalyzer().GetVchannel())
+				}
 				require.Equal(t, int64(101), req.GetFieldAnalyzer().GetFieldId())
 				if scenario == "transport failure" {
 					return nil, status.NewOnShutdownError("closing")
@@ -107,6 +144,27 @@ func TestFieldAnalyzerRouting(t *testing.T) {
 			case "transport failure":
 				require.ErrorIs(t, merr.Error(resp.GetStatus()), merr.ErrServiceUnavailable)
 				require.Equal(t, 1, calls, "Proxy must not wrap AnalyzerClient in another retry loop")
+				require.Zero(t, removedByID)
+			case "sibling failover":
+				require.NoError(t, merr.Error(resp.GetStatus()))
+				require.Equal(t, 2, calls)
+				require.Zero(t, removedByID)
+				require.Len(t, resp.GetResults(), 1)
+			case "retired shard":
+				require.NoError(t, merr.Error(resp.GetStatus()))
+				require.Equal(t, 2, calls)
+				require.Equal(t, 1, removedByID)
+				require.Len(t, resp.GetResults(), 1)
+			case "switch window":
+				require.NoError(t, merr.Error(resp.GetStatus()))
+				require.Equal(t, 4, calls)
+				require.Equal(t, 3, removedByID)
+				require.Len(t, resp.GetResults(), 1)
+			case "stalled switch":
+				require.ErrorIs(t, merr.Error(resp.GetStatus()), merr.ErrServiceNotReady)
+				require.True(t, resp.GetStatus().GetRetriable())
+				require.Equal(t, 4, calls)
+				require.Equal(t, 4, removedByID)
 			default:
 				require.NoError(t, err)
 				require.Len(t, resp.GetResults(), 1)
