@@ -29,6 +29,7 @@
 #include "segcore/Utils.h"
 #include "storage/FileManager.h"
 #include "storage/LoadConfig.h"
+#include "storage/loon_ffi/property_singleton.h"
 
 namespace milvus::segcore::storagev2translator {
 
@@ -136,6 +137,19 @@ JsonStatsTranslator::get_cells(
     milvus::storage::FileManagerContext file_ctx(
         field_data_meta, index_meta, chunk_manager_, fs_);
     file_ctx.use_async_load = use_async_load_;
+    if (load_info_.is_external_collection) {
+        auto& singleton =
+            milvus::storage::LoonFFIPropertiesSingleton::GetInstance();
+        const auto backends = singleton.GetParquetReaderBackends();
+        if (backends.external != backends.internal) {
+            auto base = singleton.GetProperties();
+            auto props =
+                base ? std::make_shared<milvus_storage::api::Properties>(*base)
+                     : std::make_shared<milvus_storage::api::Properties>();
+            (*props)[PROPERTY_READER_PARQUET_BACKEND] = backends.external;
+            file_ctx.set_loon_ffi_properties(std::move(props));
+        }
+    }
 
     milvus::Config config;
     std::vector<std::string> files;

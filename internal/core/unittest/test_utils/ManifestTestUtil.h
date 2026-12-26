@@ -16,6 +16,7 @@
 
 #pragma once
 
+#include "storage/loon_ffi/property_singleton.h"
 #include "storage/loon_ffi/util.h"
 #include <cstdint>
 #include <filesystem>
@@ -353,6 +354,8 @@ class V3SegmentTestData {
             reader_props, PROPERTY_FS_STORAGE_TYPE, LOON_FS_TYPE_LOCAL);
         milvus_storage::api::SetValue(
             reader_props, PROPERTY_FS_ROOT_PATH, kLoonLocalFSRootPath);
+        milvus::storage::LoonFFIPropertiesSingleton::GetInstance()
+            .ApplyParquetReaderBackend(reader_props);
         auto reader = milvus_storage::api::Reader::create(
             column_groups_,
             loon_schema_,
