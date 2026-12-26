@@ -975,8 +975,18 @@ func validateMultiAnalyzerAdmission(collSchema *schemapb.CollectionSchema, field
 	if field.GetDataType() != schemapb.DataType_VarChar && field.GetDataType() != schemapb.DataType_Text {
 		return merr.WrapErrParameterInvalidMsg("%s is only supported on VARCHAR/TEXT fields, got %s", common.MultiAnalyzerParamKey, field.GetName())
 	}
-	if typeutil.IsTextMatchEnabled(field) {
-		return merr.WrapErrParameterInvalidMsg("multi analyzer now only support for bm25, but now field %s enable match", field.GetName())
+	// Reject ambiguous flags because older Segcore versions treat "TrUe" as enabled.
+	if raw, ok := common.KeyValuePairs(field.GetTypeParams()).ToMap()[common.EnableMatchKey]; ok {
+		match, err := strconv.ParseBool(raw)
+		if err != nil {
+			return merr.WrapErrParameterInvalidMsg("%s must be a boolean on field %s with %s", common.EnableMatchKey, field.GetName(), common.MultiAnalyzerParamKey)
+		}
+		if match {
+			return merr.WrapErrParameterInvalidMsg("multi analyzer now only support for bm25, but now field %s enable match", field.GetName())
+		}
+	}
+	if typeutil.IsMinHashFunctionInputField(collSchema, field) {
+		return merr.WrapErrParameterInvalidMsg("MinHash input field %s cannot use %s", field.GetName(), common.MultiAnalyzerParamKey)
 	}
 	return nil
 }
