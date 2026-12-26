@@ -1563,6 +1563,627 @@ TEST(SortedStringMembershipTest, BorrowedViewsAndScanOracle) {
     }
 }
 
+// The interface that VisitStringDictionaryMatches reads, over sorted distinct
+// values. Each value has a heap block of its own, of its exact size plus the
+// detail::kStringChunkBytes bytes that must be readable after it, which hold
+// `noise` (-1: random bytes). A comparison must ignore them, and a read past
+// them is a heap overflow under AddressSanitizer. Counts the values read.
+class TestStringDictionary {
+ public:
+    TestStringDictionary(const std::vector<std::string>& values, int noise) {
+        std::mt19937_64 rng(values.size());
+        for (const auto& value : values) {
+            const size_t size = value.size() + detail::kStringChunkBytes;
+            auto block = std::make_unique<char[]>(size);
+            std::memcpy(block.get(), value.data(), value.size());
+            for (size_t i = value.size(); i < size; ++i) {
+                block[i] = static_cast<char>(noise < 0 ? rng() : noise);
+            }
+            sizes_.push_back(value.size());
+            blocks_.push_back(std::move(block));
+        }
+    }
+
+    size_t
+    UniqueCount() const {
+        return blocks_.size();
+    }
+
+    void
+    PrefetchValueOffset(size_t index) const {
+        EXPECT_LT(index, blocks_.size());
+    }
+
+    uint64_t
+    ValueOffset(size_t index) const {
+        EXPECT_LT(index, blocks_.size());
+        ++reads;
+        return index;
+    }
+
+    void
+    PrefetchValueBytes(uint64_t offset) const {
+        EXPECT_LT(offset, blocks_.size());
+    }
+
+    std::string_view
+    ValueAtOffset(uint64_t offset) const {
+        return {blocks_.at(offset).get(), sizes_.at(offset)};
+    }
+
+    mutable size_t reads = 0;
+
+ private:
+    std::vector<std::unique_ptr<char[]>> blocks_;
+    std::vector<size_t> sizes_;
+};
+
+// Copies of `values` in heap blocks of their exact size: a read past a query
+// value is a heap overflow under AddressSanitizer.
+class ExactStrings {
+ public:
+    explicit ExactStrings(const std::vector<std::string>& values) {
+        for (const auto& value : values) {
+            auto block = std::make_unique<char[]>(value.size());
+            std::memcpy(block.get(), value.data(), value.size());
+            views_.emplace_back(block.get(), value.size());
+            blocks_.push_back(std::move(block));
+        }
+    }
+
+    const std::vector<std::string_view>&
+    Views() const {
+        return views_;
+    }
+
+ private:
+    std::vector<std::unique_ptr<char[]>> blocks_;
+    std::vector<std::string_view> views_;
+};
+
+// Positions of the dictionary values equal to any query, from a lookup of
+// every dictionary value, independent of the searches under test.
+std::vector<size_t>
+BruteForceOrdinals(const std::vector<std::string>& dictionary,
+                   std::vector<std::string> queries) {
+    std::sort(queries.begin(), queries.end());
+    std::vector<size_t> expected;
+    for (size_t i = 0; i < dictionary.size(); ++i) {
+        if (std::binary_search(queries.begin(), queries.end(), dictionary[i])) {
+            expected.push_back(i);
+        }
+    }
+    return expected;
+}
+
+// Values must have been read through `dictionary`, which counts the reads.
+std::vector<size_t>
+DictionaryMatches(const TestStringDictionary& dictionary,
+                  const std::vector<std::string>& queries) {
+    const ExactStrings exact(queries);
+    const auto& views = exact.Views();
+    const auto original = views;
+    std::vector<size_t> visited;
+    detail::VisitStringDictionaryMatches(
+        dictionary,
+        views.size(),
+        views.empty() ? nullptr : views.data(),
+        [&](size_t i) { visited.push_back(i); });
+    EXPECT_EQ(views, original);
+    return visited;
+}
+
+// Calls the lockstep search directly, without the caller's trimming and
+// choice of search. No query may be below the first value.
+std::vector<size_t>
+LockstepStringMatches(const TestStringDictionary& dictionary,
+                      const std::vector<std::string>& queries) {
+    const ExactStrings exact(queries);
+    std::vector<size_t> visited;
+    detail::CollectLockstepStringMatches(
+        dictionary, exact.Views(), [&](size_t i) { visited.push_back(i); });
+    return visited;
+}
+
+// Against the brute force, with noise of 0xff bytes and of random bytes
+// after every dictionary value.
+void
+ExpectDictionaryMatches(const std::vector<std::string>& dictionary,
+                        const std::vector<std::string>& queries) {
+    const auto expected = BruteForceOrdinals(dictionary, queries);
+    for (int noise : {0xff, -1}) {
+        const TestStringDictionary values(dictionary, noise);
+        EXPECT_EQ(DictionaryMatches(values, queries), expected)
+            << "noise=" << noise;
+    }
+}
+
+// Every string of up to three bytes over bytes that compare specially:
+// NUL, the extremes of signed and unsigned char, and a letter.
+std::vector<std::string>
+ShortStrings() {
+    const char bytes[] = {'\0', '\x01', 'a', '\x7f', '\x80', '\xff'};
+    std::vector<std::string> strings{""};
+    for (size_t begin = 0, length = 0; length < 3; ++length) {
+        const size_t end = strings.size();
+        for (size_t i = begin; i < end; ++i) {
+            for (char byte : bytes) {
+                strings.push_back(strings[i] + byte);
+            }
+        }
+        begin = end;
+    }
+    return strings;
+}
+
+// Random strings of up to `max_length` bytes over few distinct bytes, so that
+// strings often share long prefixes.
+std::string
+RandomString(std::mt19937_64& rng, size_t max_length) {
+    const char bytes[] = {
+        '\0', '\x01', 'a', 'b', '\x7f', '\x80', '\xfe', '\xff'};
+    std::string value(rng() % (max_length + 1), ' ');
+    for (auto& byte : value) {
+        byte = bytes[rng() % std::size(bytes)];
+    }
+    return value;
+}
+
+// Sorted distinct dictionaries: none, one value, values that compare
+// specially, values around the width of the integer comparison, values
+// after a shared prefix longer than it, random values over few
+// bytes, and few values, as in a low-cardinality column.
+std::vector<std::pair<std::string, std::vector<std::string>>>
+StringDictionaries(std::mt19937_64& rng) {
+    std::vector<std::pair<std::string, std::vector<std::string>>> shapes;
+    shapes.emplace_back("empty", std::vector<std::string>{});
+    shapes.emplace_back("one", std::vector<std::string>{"m"});
+    shapes.emplace_back("special",
+                        std::vector<std::string>{"",
+                                                 std::string(1, '\0'),
+                                                 std::string(2, '\0'),
+                                                 "a",
+                                                 std::string("a\0", 2),
+                                                 std::string("a\0b", 3),
+                                                 "ab",
+                                                 "\x7f",
+                                                 "\x80",
+                                                 "\xff",
+                                                 "\xff\xff",
+                                                 "\xe4\xb8\xad\xe6\x96\x87",
+                                                 std::string(8192, 'x'),
+                                                 std::string(8192, 'x') + "a",
+                                                 std::string(8192, 'x') + "b"});
+    std::vector<std::string> widths;
+    for (size_t length = 1; length <= 4 * detail::kStringChunkBytes + 2;
+         ++length) {
+        for (char last : {'\0', 'a', 'w', '\xff'}) {
+            widths.push_back(std::string(length - 1, 'w') + last);
+        }
+        widths.push_back(std::string(length - 1, 'v') + '\x80');
+    }
+    shapes.emplace_back("widths", widths);
+    std::vector<std::string> prefixed;
+    for (int i = 0; i < 2000; ++i) {
+        prefixed.push_back(std::string(300, 'p') + RandomString(rng, 20));
+    }
+    shapes.emplace_back("long_prefix", prefixed);
+    std::vector<std::string> random;
+    for (int i = 0; i < 5000; ++i) {
+        random.push_back(RandomString(rng, 40));
+    }
+    shapes.emplace_back("random", random);
+    for (int count : {3, 10, 100}) {
+        std::vector<std::string> few;
+        for (int i = 0; i < count; ++i) {
+            few.push_back("value/" + std::to_string(i * 7919 % 1000));
+        }
+        shapes.emplace_back("few_" + std::to_string(count), few);
+    }
+    for (auto& [name, values] : shapes) {
+        std::sort(values.begin(), values.end());
+        values.erase(std::unique(values.begin(), values.end()), values.end());
+    }
+    return shapes;
+}
+
+// Every dictionary value and, between neighbouring values, a value that is
+// not in the dictionary.
+std::vector<std::string>
+InRangeStrings(const std::vector<std::string>& dictionary) {
+    std::vector<std::string> values;
+    for (size_t i = 0; i < dictionary.size(); ++i) {
+        values.push_back(dictionary[i]);
+        const auto between = dictionary[i] + '\0';
+        if (i + 1 < dictionary.size() && between < dictionary[i + 1]) {
+            values.push_back(between);
+        }
+    }
+    return values;
+}
+
+// Distinct values below the first dictionary value or above the last one.
+std::vector<std::string>
+OutsideStrings(const std::vector<std::string>& dictionary,
+               std::mt19937_64& rng) {
+    std::vector<std::string> candidates{"",
+                                        std::string(1, '\0'),
+                                        std::string(2, '\0'),
+                                        dictionary.front() + '\0',
+                                        dictionary.back() + '\0',
+                                        dictionary.back() + "z",
+                                        std::string(64, '\xff')};
+    for (int i = 0; i < 300; ++i) {
+        candidates.push_back(RandomString(rng, 40));
+    }
+    std::vector<std::string> values;
+    for (const auto& value : candidates) {
+        if (value < dictionary.front() || dictionary.back() < value) {
+            values.push_back(value);
+        }
+    }
+    std::sort(values.begin(), values.end());
+    values.erase(std::unique(values.begin(), values.end()), values.end());
+    return values;
+}
+
+TEST(SortedStringDictionaryTest, MatchesBruteForce) {
+    std::mt19937_64 rng(20261228);
+    std::vector<size_t> in_range_counts;
+    for (const auto& [shape, dictionary] : StringDictionaries(rng)) {
+        std::vector<std::pair<std::string, std::vector<std::string>>> pools;
+        if (dictionary.empty()) {
+            auto any = ShortStrings();
+            any.push_back(std::string(300, 'p'));
+            pools.emplace_back("any", any);
+        } else {
+            const auto in_range = InRangeStrings(dictionary);
+            const auto outside = OutsideStrings(dictionary, rng);
+            std::vector<std::string> mixed;
+            std::merge(in_range.begin(),
+                       in_range.end(),
+                       outside.begin(),
+                       outside.end(),
+                       std::back_inserter(mixed));
+            pools.emplace_back("in_range", in_range);
+            pools.emplace_back("mixed", mixed);
+            pools.emplace_back("outside", outside);
+            pools.emplace_back("dictionary", dictionary);
+        }
+        std::vector<TestStringDictionary> noisy;
+        noisy.emplace_back(dictionary, 0xff);
+        noisy.emplace_back(dictionary, -1);
+        for (const auto& [pool_name, pool] : pools) {
+            for (size_t length :
+                 {0, 1, 2, 3, 4, 63, 64, 65, 127, 128, 129, 3000}) {
+                for (const auto& [order, queries] :
+                     QueryLists(pool, length, rng)) {
+                    SCOPED_TRACE(testing::Message()
+                                 << "dictionary=" << shape
+                                 << " pool=" << pool_name
+                                 << " length=" << length << " order=" << order);
+                    in_range_counts.push_back(
+                        InRangeQueryCount(dictionary, queries));
+                    const auto expected =
+                        BruteForceOrdinals(dictionary, queries);
+                    // The lockstep search alone, which the callers skip for
+                    // single values and lists dense in the dictionary.
+                    auto searched = queries;
+                    std::sort(searched.begin(), searched.end());
+                    searched.erase(
+                        std::unique(searched.begin(), searched.end()),
+                        searched.end());
+                    if (!dictionary.empty()) {
+                        searched.erase(searched.begin(),
+                                       std::lower_bound(searched.begin(),
+                                                        searched.end(),
+                                                        dictionary.front()));
+                    }
+                    for (const auto& values : noisy) {
+                        EXPECT_EQ(DictionaryMatches(values, queries), expected);
+                        if (!dictionary.empty()) {
+                            EXPECT_EQ(LockstepStringMatches(values, searched),
+                                      expected);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Both searches and the group boundaries of the lockstep search ran.
+    for (size_t count : {0, 1, 2, 3, 4, 63, 64, 65, 127, 128, 129}) {
+        EXPECT_NE(
+            std::find(in_range_counts.begin(), in_range_counts.end(), count),
+            in_range_counts.end())
+            << count;
+    }
+    EXPECT_GE(*std::max_element(in_range_counts.begin(), in_range_counts.end()),
+              size_t{3000});
+}
+
+TEST(SortedStringDictionaryTest, CompareMatchesStringViewOrder) {
+    const auto suffixes = ShortStrings();
+    const auto sign = [](int v) { return (v > 0) - (v < 0); };
+    // Shared prefixes that end before, at and after the integer chunk, and
+    // further on.
+    for (size_t prefix : {0, 1, 7, 8, 9, 15, 16, 17, 23, 24, 25, 33}) {
+        SCOPED_TRACE(testing::Message() << "prefix=" << prefix);
+        std::vector<std::string> strings;
+        for (const auto& suffix : suffixes) {
+            strings.push_back(std::string(prefix, 'q') + suffix);
+        }
+        const ExactStrings exact(strings);
+        std::vector<detail::StringProbe> probes;
+        for (const auto view : exact.Views()) {
+            probes.push_back(detail::MakeStringProbe(view));
+        }
+        for (int noise : {0x00, 0xff, -1}) {
+            const TestStringDictionary values(strings, noise);
+            // Probes of the same strings followed by the noise, which must
+            // not change a comparison either.
+            std::vector<detail::StringProbe> noisy_probes;
+            for (size_t b = 0; b < strings.size(); ++b) {
+                noisy_probes.push_back(
+                    detail::MakeStringProbe(values.ValueAtOffset(b)));
+            }
+            size_t mismatches = 0;
+            for (size_t a = 0; a < strings.size(); ++a) {
+                const auto value = values.ValueAtOffset(a);
+                for (size_t b = 0; b < strings.size(); ++b) {
+                    const int expected =
+                        sign(std::string_view(strings[a]).compare(strings[b]));
+                    mismatches += sign(detail::CompareStringProbe(
+                                      value, probes[b])) != expected;
+                    mismatches += sign(detail::CompareStringProbe(
+                                      value, noisy_probes[b])) != expected;
+                }
+            }
+            EXPECT_EQ(mismatches, 0) << "noise=" << noise;
+        }
+    }
+}
+
+// An order-preserving string for each integer of [-50000, 50000), after
+// `prefix` bytes shared by every key: 0 compares in the integer chunk, 20
+// after it, with memcmp.
+std::string
+IntKey(int v, size_t prefix) {
+    const auto digits = std::to_string(v + 150000);
+    return std::string(prefix, 'k') + digits;
+}
+
+std::vector<std::string>
+IntKeys(const std::vector<int>& values, size_t prefix) {
+    std::vector<std::string> keys;
+    for (int v : values) {
+        keys.push_back(IntKey(v, prefix));
+    }
+    return keys;
+}
+
+const size_t kKeyPrefixes[] = {0, 20};
+
+// The strictly increasing list, searched in place, and its reverse, which
+// takes the sorted copy. The lists of these tests are dense in their small
+// dictionaries, where the gallop runs, so the lockstep search also runs
+// alone.
+void
+ExpectStringMatchesInBothOrders(const std::vector<int>& keys,
+                                const std::vector<int>& increasing) {
+    for (size_t prefix : kKeyPrefixes) {
+        SCOPED_TRACE(testing::Message() << "prefix=" << prefix);
+        const auto dictionary = IntKeys(keys, prefix);
+        auto queries = IntKeys(increasing, prefix);
+        ExpectDictionaryMatches(dictionary, queries);
+        const TestStringDictionary values(dictionary, -1);
+        EXPECT_EQ(LockstepStringMatches(values, queries),
+                  BruteForceOrdinals(dictionary, queries));
+        std::reverse(queries.begin(), queries.end());
+        ExpectDictionaryMatches(dictionary, queries);
+    }
+}
+
+TEST(SortedStringLockstepPathTest, CursorHitsAroundLockstepGroups) {
+    const auto keys = Sequence(0, 124, 2);
+    // 65 values in the dictionary's range, so the lockstep search splits
+    // them into groups of 33 and 32. The first group, 2..34, ends on the
+    // value 34. 36 and 37 then resolve at the cursor, the first immediately
+    // after the group. The second group holds the remaining 30 values and
+    // its last lane is the last value, 124.
+    const auto list =
+        Concat({Sequence(2, 34), {36, 37}, Sequence(50, 106, 2), {124}});
+    ASSERT_EQ(list.size(), 65u);
+    ExpectStringMatchesInBothOrders(keys, list);
+    // The same groups with the last lane on the value before the last.
+    auto before_last = list;
+    before_last.back() = 122;
+    ExpectStringMatchesInBothOrders(keys, before_last);
+    // With the first value and an absent value in front, every value up to
+    // 37 resolves at the cursor and only the last 30 go into the lockstep
+    // search.
+    ExpectStringMatchesInBothOrders(keys, Concat({{0, 1}, list}));
+    // The first group, 3..35, ends with an absent value: the cursor stays
+    // at 36, which then resolves there. 37 and 38 follow at the cursor; 50
+    // starts the second group.
+    const auto absent_tail =
+        Concat({Sequence(3, 35), {36, 37, 38}, Sequence(50, 104, 2), {124}});
+    ASSERT_EQ(absent_tail.size(), 65u);
+    ExpectStringMatchesInBothOrders(keys, absent_tail);
+    // An absent last lane followed by a value above the cursor: the second
+    // group, 40..102, starts at once.
+    const auto absent_then_group =
+        Concat({Sequence(3, 35), Sequence(40, 102, 2)});
+    ASSERT_EQ(absent_then_group.size(), 65u);
+    ExpectStringMatchesInBothOrders(keys, absent_then_group);
+}
+
+TEST(SortedStringLockstepPathTest, GroupSizesAfterCursorSteps) {
+    const auto keys = Sequence(0, 498, 2);
+    for (int steps : {0, 1, 2, 5}) {
+        for (int searched : {63, 64, 65, 127, 128, 129}) {
+            SCOPED_TRACE(testing::Message()
+                         << "steps=" << steps << " searched=" << searched);
+            // 0, 1, ... resolve at the cursor. Then values three apart: a
+            // dictionary value lies between any two of them, so each value
+            // after a group is above the cursor and all `searched` values
+            // go into the lockstep search, present and absent alternating.
+            const int start = steps + 3;
+            const auto list =
+                Concat({Sequence(0, steps - 1),
+                        Sequence(start, start + 3 * (searched - 1), 3)});
+            ExpectStringMatchesInBothOrders(keys, list);
+        }
+    }
+}
+
+// Values read per list value by one direct call of the lockstep search.
+double
+LockstepReadsPerValue(const std::vector<int>& keys,
+                      const std::vector<int>& list) {
+    const auto dictionary = IntKeys(keys, 0);
+    const auto queries = IntKeys(list, 0);
+    const TestStringDictionary values(dictionary, -1);
+    EXPECT_EQ(LockstepStringMatches(values, queries),
+              BruteForceOrdinals(dictionary, queries));
+    return static_cast<double>(values.reads) / list.size();
+}
+
+TEST(SortedStringLockstepCostTest, ValuesAfterTheFirstGroupResolveAtTheCursor) {
+    // 4096 values, so a lockstep search reads 12 values per list value and
+    // its equality check one more; a list value resolved at the cursor
+    // reads one.
+    const auto keys = Sequence(0, 4095 * 10, 10);
+    // Consecutive values: after the first group every value is at the
+    // cursor.
+    EXPECT_LT(LockstepReadsPerValue(keys, Sequence(10, 10000, 10)), 3.0);
+    // Each dictionary value after the nine absent values below it: after the
+    // first group every value is at the cursor too.
+    EXPECT_LT(LockstepReadsPerValue(keys, Sequence(1, 1000)), 3.0);
+}
+
+TEST(SortedStringLockstepCostTest, ValuesOutsideTheDictionaryAreNotSearched) {
+    const auto keys = Sequence(0, 4095);
+    const auto dictionary = IntKeys(keys, 0);
+    const TestStringDictionary values(dictionary, -1);
+    for (const auto& list :
+         {Sequence(-1000, -1),
+          Sequence(4096, 5095),
+          Concat({Sequence(-1000, -1), Sequence(4096, 5095)})}) {
+        values.reads = 0;
+        EXPECT_TRUE(DictionaryMatches(values, IntKeys(list, 0)).empty());
+        // Only the first and the last value.
+        EXPECT_EQ(values.reads, 2u);
+    }
+}
+
+// Values read by the gallop alone over the strictly increasing `queries`.
+size_t
+GallopReads(const TestStringDictionary& dictionary,
+            const std::vector<std::string>& queries) {
+    const ExactStrings exact(queries);
+    dictionary.reads = 0;
+    detail::VisitOrderedMatches(
+        dictionary.UniqueCount(),
+        exact.Views(),
+        [&](size_t i) {
+            return dictionary.ValueAtOffset(dictionary.ValueOffset(i));
+        },
+        [](size_t, auto) {});
+    return dictionary.reads;
+}
+
+TEST(SortedStringLockstepCostTest, SingleValueGallops) {
+    // Values near the start of 4096 values: the gallop reads a few values
+    // per list value, a lockstep search 13. The threshold is written out, so
+    // that a change of kLockstepMinStringQueries fails here.
+    const auto dictionary = IntKeys(Sequence(0, 4095), 0);
+    const TestStringDictionary values(dictionary, -1);
+    for (size_t count = 1; count <= 3; ++count) {
+        SCOPED_TRACE(testing::Message() << "count=" << count);
+        const auto queries =
+            IntKeys(Sequence(1, static_cast<int>(2 * count), 2), 0);
+        const size_t gallop = GallopReads(values, queries);
+        values.reads = 0;
+        EXPECT_EQ(DictionaryMatches(values, queries),
+                  BruteForceOrdinals(dictionary, queries));
+        if (count < 2) {
+            // Not trimmed, which would read both ends of the dictionary.
+            EXPECT_EQ(values.reads, gallop);
+        } else {
+            EXPECT_GE(values.reads - 2, 12 * count);
+        }
+    }
+    // Two values trimmed to one, which gallops.
+    const auto in_range = Sequence(1, 1);
+    const auto queries = IntKeys(Concat({in_range, {5000}}), 0);
+    ASSERT_EQ(queries.size(), 2u);
+    const size_t gallop = GallopReads(values, IntKeys(in_range, 0));
+    values.reads = 0;
+    EXPECT_EQ(DictionaryMatches(values, queries),
+              BruteForceOrdinals(dictionary, queries));
+    EXPECT_EQ(values.reads, 2 + gallop);
+}
+
+// Values read by one VisitOrderedStringMatchesInRange call, which the blocked
+// reader makes per key block with the queries between the block's first and
+// last value.
+size_t
+InRangeReads(const TestStringDictionary& dictionary,
+             const std::vector<std::string>& dictionary_values,
+             const std::vector<std::string>& queries) {
+    const ExactStrings exact(queries);
+    std::vector<size_t> visited;
+    dictionary.reads = 0;
+    detail::VisitOrderedStringMatchesInRange(
+        dictionary, exact.Views(), [&](size_t i) { visited.push_back(i); });
+    EXPECT_EQ(visited, BruteForceOrdinals(dictionary_values, queries));
+    return dictionary.reads;
+}
+
+TEST(SortedStringLockstepCostTest, InRangeSearchDoesNotTrim) {
+    // 4096 values: each lane of a lockstep group reads 12 values and its
+    // equality check one more, and each group of up to 64 values first reads
+    // the value at the cursor.
+    const auto dictionary = IntKeys(Sequence(0, 4095), 0);
+    const TestStringDictionary values(dictionary, -1);
+    // The thresholds are written out, so that a change of
+    // kLockstepMinStringQueries or kLockstepMinValuesPerQuery fails here.
+    const size_t threshold = 2;
+    // Values three apart from 1, so that each is above the cursor.
+    const auto spaced = [](size_t count) {
+        return IntKeys(Sequence(1, static_cast<int>(3 * count - 2), 3), 0);
+    };
+    for (size_t count : {1, 2, 3, 4, 5, 63, 64, 65, 127, 128, 129}) {
+        SCOPED_TRACE(testing::Message() << "count=" << count);
+        const auto queries = spaced(count);
+        const size_t reads = InRangeReads(values, dictionary, queries);
+        if (count < threshold) {
+            EXPECT_EQ(reads, GallopReads(values, queries));
+        } else {
+            EXPECT_EQ(reads, (count + 63) / 64 + 13 * count);
+        }
+    }
+    // The density rule: four dictionary values per list value, and one list
+    // value more.
+    const size_t dense = 4096 / 4;
+    for (size_t count : {dense, dense + 1}) {
+        SCOPED_TRACE(testing::Message() << "count=" << count);
+        const auto queries = spaced(count);
+        const size_t reads = InRangeReads(values, dictionary, queries);
+        if (count > dense) {
+            EXPECT_EQ(reads, GallopReads(values, queries));
+        } else {
+            EXPECT_EQ(reads, (count + 63) / 64 + 13 * count);
+        }
+    }
+    // Every value of a small dictionary, at its ends.
+    const auto small = IntKeys(Sequence(0, 3), 0);
+    const TestStringDictionary small_values(small, -1);
+    InRangeReads(small_values, small, small);
+    InRangeReads(small_values, small, {small.front()});
+    InRangeReads(small_values, small, {small.back()});
+}
+
 TEST(SortedMembershipTest, ValidatorSeesOutOfOrderEntriesInBoundRange) {
     using Entry = IndexStructure<int64_t>;
     std::vector<Entry> entries{{1, 0}, {3, 1}, {2, 2}, {4, 3}};

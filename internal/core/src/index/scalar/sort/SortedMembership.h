@@ -18,8 +18,11 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
+#include <cstring>
 #include <memory>
 #include <ranges>
 #include <span>
@@ -571,6 +574,263 @@ VisitSortedStringMatches(size_t size,
     queries.erase(std::unique(queries.begin(), queries.end()), queries.end());
     VisitOrderedMatches(
         size, queries, value_at, [&](size_t i, auto) { match(i); });
+}
+
+// The first bytes of two strings are compared as one big-endian integer, so
+// that integer order is byte order, and memcmp compares the rest only when
+// they are equal. A memcmp call per probe made short keys slower. With warm
+// caches one integer was as fast as two on short keys and faster after a
+// long shared prefix, where memcmp decides; with cold caches both were as
+// fast.
+inline constexpr size_t kStringChunkBytes = sizeof(uint64_t);
+
+inline uint64_t
+LoadStringChunk(const char* data) {
+    uint64_t chunk;
+    std::memcpy(&chunk, data, sizeof(chunk));
+    if constexpr (std::endian::native == std::endian::little) {
+        chunk = __builtin_bswap64(chunk);
+    }
+    return chunk;
+}
+
+// A query value with its first kStringChunkBytes bytes, zero-padded past its
+// end. It holds a pointer and a size, not a std::string_view, so that it is
+// trivially default constructible: the default constructor of
+// std::string_view is not trivial, and an array of kLockstepLanes probes would
+// be zeroed on every call.
+struct StringProbe {
+    const char* data;
+    size_t size;
+    uint64_t chunk;
+};
+static_assert(std::is_trivially_default_constructible_v<StringProbe>);
+
+inline StringProbe
+MakeStringProbe(std::string_view value) {
+    if (value.size() >= kStringChunkBytes) {
+        return {value.data(), value.size(), LoadStringChunk(value.data())};
+    }
+    // The bytes after a query value may not be readable.
+    uint64_t chunk = 0;
+    for (size_t i = 0; i < value.size(); ++i) {
+        chunk |= uint64_t{static_cast<unsigned char>(value[i])}
+                 << (8 * (kStringChunkBytes - 1 - i));
+    }
+    return {value.data(), value.size(), chunk};
+}
+
+// Three-way comparison of a dictionary value with a probe, in the order of
+// std::string_view: bytes as unsigned char, then length. At least
+// kStringChunkBytes readable bytes must follow `value`: its first chunk is
+// loaded whole and the bytes past its end are masked off.
+inline int
+CompareStringProbe(std::string_view value, const StringProbe& probe) {
+    uint64_t chunk = LoadStringChunk(value.data());
+    if (value.size() < kStringChunkBytes) {
+        chunk &= ~(~uint64_t{0} >> (8 * value.size()));
+    }
+    if (chunk != probe.chunk) {
+        return chunk < probe.chunk ? -1 : 1;
+    }
+    // Equal chunks, and one string ends in the chunk: it is a prefix of the
+    // other.
+    if (value.size() <= kStringChunkBytes || probe.size <= kStringChunkBytes) {
+        return (value.size() > probe.size) - (value.size() < probe.size);
+    }
+    return std::string_view(value.data() + kStringChunkBytes,
+                            value.size() - kStringChunkBytes)
+        .compare(std::string_view(probe.data + kStringChunkBytes,
+                                  probe.size - kStringChunkBytes));
+}
+
+// For each of probes[0, lanes), the position of the last dictionary value not
+// above it; no probe may be below the first value. As in LockstepLowerBounds,
+// the lanes run branch-free binary searches one level at a time. Reading a
+// value takes two dependent loads, its offset and then its bytes, so each
+// level makes two passes over the lanes: the first reads the offsets, which
+// the previous level prefetched, and prefetches the bytes; the second
+// compares and prefetches the offset of the next probe.
+template <typename Dictionary>
+void
+LockstepStringPredecessors(const Dictionary& dictionary,
+                           const StringProbe* probes,
+                           size_t lanes,
+                           size_t* bounds) {
+    std::array<uint64_t, kLockstepLanes> offsets;
+    std::fill_n(bounds, lanes, size_t{0});
+    for (size_t len = dictionary.UniqueCount(); len > 1;) {
+        const size_t half = len / 2;
+        len -= half;
+        for (size_t lane = 0; lane < lanes; ++lane) {
+            offsets[lane] = dictionary.ValueOffset(bounds[lane] + half);
+            dictionary.PrefetchValueBytes(offsets[lane]);
+        }
+        for (size_t lane = 0; lane < lanes; ++lane) {
+            const auto value = dictionary.ValueAtOffset(offsets[lane]);
+            bounds[lane] +=
+                half * static_cast<size_t>(
+                           CompareStringProbe(value, probes[lane]) <= 0);
+            dictionary.PrefetchValueOffset(bounds[lane] + len / 2);
+        }
+    }
+}
+
+// `queries` sorted and distinct, none below the first value. Dictionary
+// values are distinct, so the last value not above a query is the only one
+// that can equal it, and the values after it are above every later query.
+template <typename Dictionary, typename Match>
+void
+CollectLockstepStringMatches(const Dictionary& dictionary,
+                             std::span<const std::string_view> queries,
+                             Match match) {
+    const size_t size = dictionary.UniqueCount();
+    const size_t count = queries.size();
+    const auto compare_at = [&](size_t i, const StringProbe& probe) {
+        return CompareStringProbe(
+            dictionary.ValueAtOffset(dictionary.ValueOffset(i)), probe);
+    };
+    // The probes of one group. Each query's probe is built once: the probe of
+    // the cursor check becomes lane 0 of the group.
+    std::array<StringProbe, kLockstepLanes> probes;
+    std::array<size_t, kLockstepLanes> bounds;
+    // Values before the cursor are below every remaining query.
+    size_t cursor = 0;
+    size_t done = 0;
+    while (done < count && cursor != size) {
+        // As in VisitLockstepMatchRanges, a query not above the value at the
+        // cursor is resolved there with one comparison.
+        probes[0] = MakeStringProbe(queries[done]);
+        const int at_cursor = compare_at(cursor, probes[0]);
+        if (at_cursor >= 0) {
+            if (at_cursor == 0) {
+                match(cursor);
+                ++cursor;
+            }
+            ++done;
+            continue;
+        }
+        const size_t lanes = LockstepGroupLanes(count - done);
+        for (size_t lane = 1; lane < lanes; ++lane) {
+            probes[lane] = MakeStringProbe(queries[done + lane]);
+        }
+        LockstepStringPredecessors(
+            dictionary, probes.data(), lanes, bounds.data());
+        for (size_t lane = 0; lane < lanes; ++lane) {
+            if (compare_at(bounds[lane], probes[lane]) == 0) {
+                match(bounds[lane]);
+            }
+        }
+        cursor = bounds[lanes - 1] + 1;
+        done += lanes;
+    }
+}
+
+// Fewer string queries than this take the gallop, so a single query gallops.
+// In a microbenchmark on a 1M-value dictionary with lists of absent values,
+// the lockstep search was faster from two queries, both with a different list
+// in every call and with the same list in every call. For one query the
+// gallop was faster.
+inline constexpr size_t kLockstepMinStringQueries = 2;
+
+// A lockstep lane walks all log2(size) levels, while the gallop moves its
+// cursor by about the distance between matches. For lists of 16 and 256
+// present values that changed in every call, the gallop was 10-27% faster
+// with two or three dictionary values per query, the two were within 3% with
+// four and eight, and the lockstep search was faster with one.
+inline constexpr size_t kLockstepMinValuesPerQuery = 4;
+
+// Calls match(i) once for each position i, in increasing order, whose value
+// equals any of `queries`, which must be strictly increasing and inside
+// [first value, last value] of the dictionary. The dictionary holds strictly
+// increasing values at positions [0, UniqueCount()) and stores each value at
+// an offset, read in two steps so that a search can prefetch each step:
+//   size_t UniqueCount() const;
+//   void PrefetchValueOffset(size_t i) const;
+//   uint64_t ValueOffset(size_t i) const;
+//   void PrefetchValueBytes(uint64_t offset) const;
+//   std::string_view ValueAtOffset(uint64_t offset) const;
+// At least kStringChunkBytes readable bytes must follow every value. The
+// blocked reader passes each key block only the queries between its first and
+// last key, so this search does not trim them again.
+template <typename Dictionary, typename Match>
+void
+VisitOrderedStringMatchesInRange(const Dictionary& dictionary,
+                                 std::span<const std::string_view> queries,
+                                 Match match) {
+    const size_t size = dictionary.UniqueCount();
+    if (queries.empty() || size == 0) {
+        return;
+    }
+    const size_t count = queries.size();
+    if (count < kLockstepMinStringQueries ||
+        size < kLockstepMinValuesPerQuery * count) {
+        VisitOrderedMatches(
+            size,
+            queries,
+            [&](size_t i) {
+                return dictionary.ValueAtOffset(dictionary.ValueOffset(i));
+            },
+            [&](size_t i, auto) { match(i); });
+        return;
+    }
+    CollectLockstepStringMatches(dictionary, queries, match);
+}
+
+// VisitOrderedStringMatchesInRange for strictly increasing `queries` with any
+// values.
+template <typename Dictionary, typename Match>
+void
+VisitOrderedStringMatches(const Dictionary& dictionary,
+                          std::span<const std::string_view> queries,
+                          Match match) {
+    const size_t size = dictionary.UniqueCount();
+    // A single query takes the gallop untrimmed: trimming reads two values.
+    if (queries.size() < kLockstepMinStringQueries || size == 0) {
+        VisitOrderedStringMatchesInRange(dictionary, queries, match);
+        return;
+    }
+    // Queries outside [first value, last value] match nothing; the lockstep
+    // search would spend a full search on each of them.
+    const auto first_value =
+        dictionary.ValueAtOffset(dictionary.ValueOffset(0));
+    const auto last_value =
+        dictionary.ValueAtOffset(dictionary.ValueOffset(size - 1));
+    const auto lo = std::partition_point(
+        queries.begin(), queries.end(), [&](std::string_view v) {
+            return v < first_value;
+        });
+    const auto hi =
+        std::partition_point(lo, queries.end(), [&](std::string_view v) {
+            return !(last_value < v);
+        });
+    VisitOrderedStringMatchesInRange(
+        dictionary, std::span<const std::string_view>(lo, hi), match);
+}
+
+// VisitOrderedStringMatches for a list of `n` values in any order, with
+// duplicates.
+template <typename Dictionary, typename Match>
+void
+VisitStringDictionaryMatches(const Dictionary& dictionary,
+                             size_t n,
+                             const std::string_view* values,
+                             Match match) {
+    // The plan parser sorts and deduplicates IN lists, so only other callers
+    // pay for a sorted copy.
+    std::span<const std::string_view> queries(values, n);
+    std::vector<std::string_view> sorted;
+    if (std::adjacent_find(queries.begin(),
+                           queries.end(),
+                           [](std::string_view a, std::string_view b) {
+                               return !(a < b);
+                           }) != queries.end()) {
+        sorted.assign(queries.begin(), queries.end());
+        std::sort(sorted.begin(), sorted.end());
+        sorted.erase(std::unique(sorted.begin(), sorted.end()), sorted.end());
+        queries = sorted;
+    }
+    VisitOrderedStringMatches(dictionary, queries, match);
 }
 
 }  // namespace milvus::index::detail

@@ -156,6 +156,15 @@ size, a full key block holds a power-of-two number of entries, so
 probe steps of 256 entries or more are odd: halving that size would
 put the probes of each level into a few cache sets.
 
+Each pinned string key block likewise searches only the query keys
+between its first and last value. On the packed dictionary, two or
+more keys with at least four dictionary values per key run the
+lockstep search of the v6 string reader, which reads the offset and
+then the bytes of each probed value in two prefetched passes per
+level. Other lists gallop. The search runs where the dictionary
+layout is known, so its probes read the dictionary directly instead
+of through the layout interface.
+
 Boolean membership checks the two possible values directly. Sparse
 boolean exclusions can clear postings directly when validity is free.
 With cold mixed blocks, the combined reads for validity and excluded
