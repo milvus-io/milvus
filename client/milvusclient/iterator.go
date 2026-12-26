@@ -375,6 +375,16 @@ func (it *queryIterator) cacheNextBatch(rs ResultSet) (ResultSet, error) {
 		return ResultSet{}, io.EOF
 	}
 
+	// Validate PK column before slicing or mutating cache state so missing,
+	// empty, or length-mismatched PK columns fail without advancing the cursor.
+	rsPKColumn := rs.GetColumn(it.pkField.Name)
+	if rsPKColumn == nil || rsPKColumn.Len() == 0 {
+		return ResultSet{}, errors.Errorf("primary key column %q missing or empty in query result", it.pkField.Name)
+	}
+	if rsPKColumn.Len() != rs.ResultCount {
+		return ResultSet{}, errors.Errorf("primary key column %q length %d does not match query result count %d", it.pkField.Name, rsPKColumn.Len(), rs.ResultCount)
+	}
+
 	var result, remaining ResultSet
 	if rs.ResultCount > it.batchSize {
 		result = rs.Slice(0, it.batchSize)
@@ -385,20 +395,6 @@ func (it *queryIterator) cacheNextBatch(rs ResultSet) (ResultSet, error) {
 
 	// extract and update the last PK for pagination before committing cache state
 	pkColumn := result.GetColumn(it.pkField.Name)
-	if pkColumn == nil {
-		// try to find PK in Fields
-		for _, col := range result.Fields {
-			if col.Name() == it.pkField.Name {
-				pkColumn = col
-				break
-			}
-		}
-	}
-
-	if pkColumn == nil || pkColumn.Len() == 0 {
-		return ResultSet{}, errors.Errorf("primary key column %q missing or empty in query result", it.pkField.Name)
-	}
-
 	pk, err := pkColumn.Get(pkColumn.Len() - 1)
 	if err != nil {
 		return ResultSet{}, errors.Wrapf(err, "failed to get last pk value")

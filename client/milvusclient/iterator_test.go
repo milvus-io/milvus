@@ -1210,4 +1210,63 @@ func TestQueryIteratorCacheNextBatchPreservesCacheOnPKError(t *testing.T) {
 		assert.Equal(t, 2, it.cached.ResultCount)
 		assert.Equal(t, int64(0), it.lastPK)
 	})
+
+	t.Run("pk column shorter or longer than result count errors without advancing cursor or limit", func(t *testing.T) {
+		cases := []struct {
+			name      string
+			batchSize int
+			pks       []int64
+			wantErr   string
+		}{
+			{
+				name:      "empty pk column",
+				batchSize: 2,
+				pks:       []int64{},
+				wantErr:   `primary key column "ID" missing or empty`,
+			},
+			{
+				name:      "shorter pk column than result count",
+				batchSize: 2,
+				pks:       []int64{33},
+				wantErr:   `primary key column "ID" length 1 does not match query result count 2`,
+			},
+			{
+				name:      "longer pk column than result count (unsplit)",
+				batchSize: 2,
+				pks:       []int64{33, 44, 55},
+				wantErr:   `primary key column "ID" length 3 does not match query result count 2`,
+			},
+			{
+				name:      "longer pk column than result count (split)",
+				batchSize: 1,
+				pks:       []int64{33, 44, 55},
+				wantErr:   `primary key column "ID" length 3 does not match query result count 2`,
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				it := &queryIterator{
+					pkField:   entity.NewField().WithName("ID").WithDataType(entity.FieldTypeInt64).WithIsPrimaryKey(true),
+					batchSize: tc.batchSize,
+					limit:     2,
+					lastPK:    int64(0),
+					cached: ResultSet{
+						ResultCount: 2,
+						Fields: []column.Column{
+							column.NewColumnVarChar("Name", []string{"a", "b"}),
+							column.NewColumnInt64("ID", tc.pks),
+						},
+					},
+				}
+
+				_, err := it.Next(context.Background())
+				require.Error(t, err)
+				assert.ErrorContains(t, err, tc.wantErr)
+				assert.Equal(t, 2, it.cached.ResultCount)
+				assert.Equal(t, int64(0), it.lastPK)
+				assert.Equal(t, int64(2), it.limit)
+			})
+		}
+	})
 }
