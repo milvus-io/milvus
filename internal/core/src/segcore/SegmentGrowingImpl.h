@@ -1123,6 +1123,15 @@ class SegmentGrowingImpl : public SegmentGrowing {
     mutable std::shared_mutex text_lob_mutex_;
 };
 
+// Maximum logical rows fed in one iteration of
+// SegmentGrowingImpl::PublishGrowingIndexesThroughRawReady when a contiguous
+// staged vector input covers the feed cursor. Decouples growing vector Append
+// batching from storage chunkRows (default 128) while bounding transient
+// vector normalization/copy and validity buffers to ~8 MiB and at most 4096
+// logical rows (matching KnowhereGrowingVectorIndex catch-up slices).
+int64_t
+ResolveStagedVectorFeedBatchRows(const Schema& schema, int64_t min_batch_rows);
+
 inline SegmentGrowingPtr
 CreateGrowingSegment(
     SchemaPtr schema,
