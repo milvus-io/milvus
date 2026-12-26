@@ -35,29 +35,34 @@ type EnvSource struct {
 	prefix       string
 }
 
-func NewEnvSource(KeyFormatter func(string) string) EnvSource {
+func NewEnvSource(keyFormatter func(string) string) EnvSource {
+	return newEnvSource(keyFormatter, os.Environ())
+}
+
+func newEnvSource(keyFormatter func(string) string, env []string) EnvSource {
 	es := EnvSource{
 		configs:      typeutil.NewConcurrentMap[string, string](),
-		KeyFormatter: KeyFormatter,
+		KeyFormatter: keyFormatter,
 		prefix:       DefaultEnvPrefix,
 	}
 
-	for _, value := range os.Environ() {
-		rs := []rune(value)
-		in := strings.Index(value, "=")
-		key := string(rs[0:in])
-		value := string(rs[in+1:])
-		envKey := KeyFormatter(key)
+	insert := func(entry string) {
+		key, value, ok := strings.Cut(entry, "=")
+		if !ok {
+			return
+		}
 		es.configs.Insert(key, value)
-		es.configs.Insert(envKey, value)
+		es.configs.Insert(keyFormatter(key), value)
+	}
+	for _, entry := range env {
+		insert(entry)
+	}
 
-		// Handle prefixed environment variables
-		// e.g., MILVUS_MINIO_PORT will override MINIO_PORT
-		if strings.HasPrefix(key, es.prefix) {
-			originalKey := key[len(es.prefix):]
-			originalEnvKey := KeyFormatter(originalKey)
-			es.configs.Insert(originalKey, value)
-			es.configs.Insert(originalEnvKey, value)
+	// Apply aliases last so MILVUS_CONF_MINIO_PORT overrides MINIO_PORT
+	// regardless of the order in which the process inherited them.
+	for _, entry := range env {
+		if alias, ok := strings.CutPrefix(entry, es.prefix); ok {
+			insert(alias)
 		}
 	}
 	return es

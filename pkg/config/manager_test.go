@@ -38,6 +38,33 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 )
 
+func TestEnvSourcePrefixedOverride(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		env  []string
+	}{
+		{"prefixed first", []string{"MILVUS_CONF_MINIO_PORT=19000", "MINIO_PORT=9000"}},
+		{"prefixed last", []string{"MINIO_PORT=9000", "MILVUS_CONF_MINIO_PORT=19000"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			source := newEnvSource(formatKey, tc.env)
+			mgr, err := Init()
+			require.NoError(t, err)
+			defer mgr.Close()
+			require.NoError(t, mgr.AddSource(source))
+			_, port, err := mgr.GetConfig("minio.port")
+			require.NoError(t, err)
+			assert.Equal(t, "19000", port)
+
+			for _, key := range []string{"MINIO_PORT", formatKey("minio.port"), "MILVUS_CONF_MINIO_PORT", formatKey("MILVUS_CONF_MINIO_PORT")} {
+				value, err := source.GetConfigurationByKey(key)
+				require.NoError(t, err)
+				assert.Equal(t, "19000", value, key)
+			}
+		})
+	}
+}
+
 func TestAllConfigFromManager(t *testing.T) {
 	mgr, _ := Init()
 	all := mgr.GetConfigs()
