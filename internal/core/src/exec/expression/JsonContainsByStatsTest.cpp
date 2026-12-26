@@ -104,6 +104,11 @@ class JsonStatsProjectionTestAccessor {
     }
 
     static bool
+    BsonIndexLoaded(const JsonKeyStats& stats) {
+        return stats.bson_index_cache_slot_->IsCached(0);
+    }
+
+    static bool
     FirstCellLoaded(const JsonKeyStats& stats, const std::string& field) {
         const int64_t row = 0;
         return stats.shredding_columns_.at(field)->CellsLoaded(&row, 1);
@@ -1489,8 +1494,8 @@ TEST(JsonStatsUnaryRangeTest, PreservesObjectKeysAndArrayOffsets) {
         {{"1/b"}, true},
         {{"outer/", "~1b"}, true},
         {{"0"}, false},
-        {{"arr", "0"}, false},
-        {{"objects", "0", "1b"}, false},
+        {{"arr", "0"}, true},
+        {{"objects", "0", "1b"}, true},
         {{"2missing"}, true},
     };
     proto::plan::GenericValue one;
@@ -3266,10 +3271,12 @@ struct JsonStatsReadFixture {
 };
 
 JsonStatsReadFixture
-MakeJsonStatsReadFixture(const std::vector<std::string>& raw,
-                         const std::vector<std::string>& stats_input,
-                         const std::vector<uint8_t>& valid,
-                         bool legacy) {
+MakeJsonStatsReadFixture(
+    const std::vector<std::string>& raw,
+    const std::vector<std::string>& stats_input,
+    const std::vector<uint8_t>& valid,
+    bool legacy,
+    std::shared_ptr<CountingExistsColumn>* shared = nullptr) {
     static std::atomic<int64_t> next_id{5597800};
     const auto id = next_id++;
     auto schema = std::make_shared<Schema>();
@@ -3300,6 +3307,9 @@ MakeJsonStatsReadFixture(const std::vector<std::string>& raw,
         content = meta.dump();
         cm->Write(path, content.data(), content.size());
     }
+    if (shared) {
+        built.load_config[milvus::index::WARMUP] = "disable";
+    }
     auto* sealed =
         static_cast<segcore::ChunkedSegmentSealedImpl*>(segment.get());
     sealed->SetJsonStatsForTesting(
@@ -3315,6 +3325,13 @@ MakeJsonStatsReadFixture(const std::vector<std::string>& raw,
             fmt::format("legacy_exists_raw_{}", id),
             std::move(chunks)),
         nullptr);
+    if (shared) {
+        auto stats = sealed->GetJsonStats(nullptr, fid);
+        auto& source = JsonStatsProjectionTestAccessor::SharedColumn(*stats);
+        *shared = std::make_shared<CountingExistsColumn>(
+            slot, (*schema)[fid], source);
+        source = *shared;
+    }
     auto column = std::make_shared<JsonStatsRawReadColumn>(
         std::move(slot),
         (*schema)[fid],
@@ -3397,6 +3414,272 @@ CheckJsonStatsReads(JsonStatsReadFixture& fixture,
 }
 
 }  // namespace
+
+TEST(JsonStatsUnaryRangeTest, ArrayPositionsMatchRawAcrossLayouts) {
+    DisableExprCache disable_cache;
+    const std::vector<std::string> pattern{
+        R"({"a":[null,2],"rare":[1,2],"n":[[0,2]],"k/~":[{"x/y~":2}]})",
+        R"({"a":[0,2.5],"rare":{"1":3},"n":{"0":[1,3]}})",
+        R"({"a":[false,9007199254740993],"rare":[{},null],"n":{"0":{"1":4}}})",
+        R"({"a":[null,true],"rare":{"1":1.2},"n":[{"1":5}]})",
+        R"({"a":[{},false],"n":[null]})",
+        R"({"a":[1,""],"n":[[]]})",
+        R"({"a":[[], "text"],"n":{"0":{}}})",
+        R"({"a":[]})",
+        R"({"a":{"1":1}})",
+        R"({"a":{"1":2}})",
+        R"({"a":{"1":3}})",
+        R"({"a":{"1":4}})",
+        R"({"a":{"1":5}})",
+        R"({"a":{"1":true}})",
+        R"({"a":{"1":"text"}})",
+        R"({"a":[0,null]})",
+        R"({"a":null})",
+        R"({})",
+        R"({"a":{"1":6}})",
+        R"({"a":[0,2]})"};
+    auto rows = pattern;
+    rows.insert(rows.end(), pattern.begin(), pattern.end());
+    std::vector<uint8_t> valid((rows.size() + 7) / 8, 0xff);
+    valid.back() &= 0x7f;
+    auto f = MakeJsonStatsReadFixture(rows, rows, valid, false);
+    auto stats = f.segment->GetJsonStats(nullptr, f.fid);
+    ASSERT_FALSE(stats->GetShreddingField("/a", JSONType::ARRAY).empty());
+    ASSERT_FALSE(stats->GetShreddingField("/a/1", JSONType::INT64).empty());
+    ASSERT_TRUE(stats->GetShreddingField("/rare", JSONType::ARRAY).empty());
+    ASSERT_TRUE(stats->GetShreddingField("/rare/1", JSONType::INT64).empty());
+
+    proto::plan::GenericValue two, precise, fraction, text, empty, boolean;
+    two.set_int64_val(2);
+    precise.set_int64_val(9007199254740993LL);
+    fraction.set_float_val(2.5);
+    text.set_string_val("text");
+    empty.set_string_val("");
+    boolean.set_bool_val(true);
+    auto check = [&](std::vector<std::string> path,
+                     const proto::plan::GenericValue& bound) {
+        SCOPED_TRACE(Json::pointer(path));
+        SCOPED_TRACE(bound.DebugString());
+        for (auto op : {proto::plan::Equal,
+                        proto::plan::NotEqual,
+                        proto::plan::GreaterThan,
+                        proto::plan::GreaterEqual,
+                        proto::plan::LessThan,
+                        proto::plan::LessEqual}) {
+            SCOPED_TRACE(static_cast<int>(op));
+            auto filter = std::make_shared<expr::UnaryRangeFilterExpr>(
+                expr::ColumnInfo(f.fid, DataType::JSON, path),
+                op,
+                bound,
+                std::vector<proto::plan::GenericValue>{});
+            CheckJsonStatsReads(f, filter, {});
+        }
+    };
+    for (const auto& bound : {two, precise, fraction, text, empty, boolean}) {
+        check({"a", "1"}, bound);
+    }
+    check({"rare", "1"}, two);
+    check({"n", "0", "1"}, two);
+    check({"k/~", "0", "x/y~"}, two);
+    check({"a", "9223372036854775807"}, two);
+    check({"absent", "0"}, two);
+}
+
+TEST(JsonStatsUnaryRangeTest, DeepArrayPathSharedReads) {
+    DisableExprCache disable_cache;
+    // The first array may be at any digit, or all four may be object keys.
+    // Keep every individual variant below the shredding threshold.
+    const std::vector<std::string> mixed{
+        R"({"a/~":[[0,[[0,9]]]]})",
+        R"({"a/~":{"0":[0,[[0,8]]]}})",
+        R"({"a/~":{"0":{"1":[[0,7]]}}})",
+        R"({"a/~":{"0":{"1":{"0":[0,6]}}}})",
+        R"({"a/~":{"0":{"1":{"0":{"1":5}}}}})",
+        R"({"a/~":{"0":{"1":{"0":{"1":null}}}}})",
+        R"({"a/~":{"0":{"1":{"0":{"1":true}}}}})",
+        R"({"a/~":{"0":{"1":{"sibling":9}}}})",
+        R"({"a/~":[[]]})",
+        R"({"a/~":1})",
+        R"({"a/~":null})",
+        R"({})"};
+    const std::vector<std::string> dense{R"({"a/~":[[0,[[0,9]]]],"rare":1})",
+                                         R"({"a/~":[[0,[[0,null]]]]})",
+                                         R"({"a/~":[[0,[[0,false]]]]})",
+                                         R"({"a/~":[]})"};
+    // A shared parent with only siblings must not erase typed matches.
+    const std::vector<std::string> typed{
+        R"({"a/~":{"0":[0,[[0,9]]],"x":1}})",
+        R"({"a/~":{"0":[0,[[0,5]]]}})",
+        R"({"a/~":{"0":[0,[[0,4]]]}})",
+        R"({"a/~":{"0":{"1":{"0":{"1":9}}},"y":2}})",
+        R"({"a/~":{"0":{"1":{"0":{"1":5}}}}})",
+        R"({"a/~":{"0":{"1":{"0":{"1":4}}}}})",
+        R"({"a/~":[[0,[[0,8]]]]})",
+        R"({"a/~":{"0":{"1":[[0,7]]}}})"};
+    // The large document forces a second lookup at /a~1~0/0. Both
+    // arrays at the first prefix and the deeper shared key still matter.
+    const auto wide = [&] {
+        auto rows = mixed;
+        rows.front() = R"({"a/~":{"!":")" + std::string(256, 'x') +
+                       R"(","0":{"1":{"0":{"1":8}}}}})";
+        rows.back() = R"({"a/~":[[0,[[0,9]]]]})";
+        return rows;
+    }();
+    for (const auto* rows : {&mixed, &dense, &typed, &wide}) {
+        SCOPED_TRACE(rows->size());
+        std::shared_ptr<CountingExistsColumn> shared;
+        auto f = MakeJsonStatsReadFixture(
+            *rows,
+            *rows,
+            std::vector<uint8_t>((rows->size() + 7) / 8, 0xff),
+            false,
+            &shared);
+        auto stats = f.segment->GetJsonStats(nullptr, f.fid);
+        ASSERT_FALSE(JsonStatsProjectionTestAccessor::BsonIndexLoaded(*stats));
+        ASSERT_EQ(!stats->GetShreddingField("/a~1~0", JSONType::ARRAY).empty(),
+                  rows == &dense);
+        ASSERT_EQ(
+            !stats->GetShreddingField("/a~1~0/0", JSONType::ARRAY).empty(),
+            rows == &typed);
+        ASSERT_EQ(!stats->GetShreddingField("/a~1~0/0/1/0/1", JSONType::INT64)
+                       .empty(),
+                  rows == &typed);
+        proto::plan::GenericValue bound;
+        bound.set_int64_val(5);
+        for (auto op : {proto::plan::GreaterEqual, proto::plan::NotEqual}) {
+            auto filter = std::make_shared<expr::UnaryRangeFilterExpr>(
+                expr::ColumnInfo(
+                    f.fid, DataType::JSON, {"a/~", "0", "1", "0", "1"}),
+                op,
+                bound,
+                std::vector<proto::plan::GenericValue>{});
+            shared->shared_reads = 0;
+            CheckJsonStatsReads(f, filter, {});
+            EXPECT_EQ(shared->shared_reads,
+                      rows == &dense  ? 0
+                      : rows == &wide ? 2
+                                      : 1);
+            EXPECT_EQ(JsonStatsProjectionTestAccessor::BsonIndexLoaded(*stats),
+                      rows != &dense);
+        }
+    }
+}
+
+TEST(JsonStatsUnaryRangeTest, ArrayPositionFallbacks) {
+    DisableExprCache disable_cache;
+    const std::vector<std::string> rows{
+        R"({"a":[1,2]})", R"({"a":{"1":3}})", R"({"a":[]})", R"({})"};
+    auto f = MakeJsonStatsReadFixture(rows, rows, {0x0f}, false);
+    proto::plan::GenericValue number, text, array, large;
+    number.set_int64_val(2);
+    text.set_string_val("te%");
+    array.mutable_array_val()->add_array()->set_int64_val(1);
+    large.set_float_val(9007199254740992.0);
+    auto expect_raw = [&](const std::string& token,
+                          proto::plan::OpType op,
+                          const proto::plan::GenericValue& bound) {
+        auto filter = std::make_shared<expr::UnaryRangeFilterExpr>(
+            expr::ColumnInfo(f.fid, DataType::JSON, {"a", token}),
+            op,
+            bound,
+            std::vector<proto::plan::GenericValue>{});
+        exec::PhyUnaryRangeFilterExpr phy({},
+                                          filter,
+                                          "fallback",
+                                          nullptr,
+                                          f.segment.get(),
+                                          rows.size(),
+                                          rows.size(),
+                                          0);
+        phy.EnsureExecPathDetermined();
+        EXPECT_EQ(phy.GetExecPath(), exec::ExprExecPath::RawData);
+    };
+    for (auto token : {"-1", "+1", "01", "999999999999999999999999"}) {
+        expect_raw(token, proto::plan::Equal, number);
+    }
+    expect_raw("1", proto::plan::Match, text);
+    expect_raw("1", proto::plan::Equal, array);
+    expect_raw("1", proto::plan::GreaterThan, large);
+
+    auto filter = std::make_shared<expr::UnaryRangeFilterExpr>(
+        expr::ColumnInfo(f.fid, DataType::JSON, {"a", "1"}),
+        proto::plan::NotEqual,
+        number,
+        std::vector<proto::plan::GenericValue>{});
+    plan::FilterBitsNode node(DEFAULT_PLANNODE_ID, filter);
+    exec::OffsetVector offsets{2, 1, 0, 1};
+    auto result = milvus::test::gen_filter_res(
+        &node, f.segment.get(), rows.size(), MAX_TIMESTAMP, &offsets);
+    ASSERT_EQ(result->size(), offsets.size());
+    TargetBitmapView bits(result->GetRawData(), result->size());
+    TargetBitmapView valid(result->GetValidRawData(), result->size());
+    EXPECT_FALSE(valid[0]);
+    EXPECT_TRUE(valid[1] && bits[1]);
+    EXPECT_TRUE(valid[2] && !bits[2]);
+    EXPECT_TRUE(valid[3] && bits[3]);
+}
+
+TEST(JsonStatsUnaryRangeTest, ArrayTimestampScan) {
+    DisableExprCache disable_cache;
+    constexpr int64_t count = 32768;
+    constexpr int64_t base = 1700000000000LL;
+    std::vector<std::string> rows;
+    rows.reserve(count);
+    for (int64_t i = 0; i < count; ++i) {
+        rows.push_back(fmt::format(
+            R"({{"other":[1,2,3,4],"id":{},"k":[0,1,{}],"more":[5,6,7,8]}})",
+            i,
+            base + i));
+    }
+    auto f = MakeJsonStatsReadFixture(
+        rows, rows, std::vector<uint8_t>(count / 8, 0xff), false);
+    auto stats = f.segment->GetJsonStats(nullptr, f.fid);
+    ASSERT_FALSE(stats->GetShreddingField("/k", JSONType::ARRAY).empty());
+    proto::plan::GenericValue bound;
+    bound.set_int64_val(base + count / 2);
+    auto filter = std::make_shared<expr::UnaryRangeFilterExpr>(
+        expr::ColumnInfo(f.fid, DataType::JSON, {"k", "2"}),
+        proto::plan::GreaterEqual,
+        bound,
+        std::vector<proto::plan::GenericValue>{});
+    auto measure = [&](const segcore::SegmentInternalInterface* segment) {
+        auto start = std::chrono::steady_clock::now();
+        auto result =
+            milvus::test::EvalExprInBatches(filter, segment, count).result;
+        auto elapsed = std::chrono::duration<double, std::micro>(
+                           std::chrono::steady_clock::now() - start)
+                           .count();
+        TargetBitmapView bits(result->GetRawData(), count);
+        EXPECT_EQ(bits.count(), count / 2);
+        EXPECT_TRUE(TargetBitmapView(result->GetValidRawData(), count).all());
+        EXPECT_FALSE(bits[count / 2 - 1]);
+        EXPECT_TRUE(bits[count / 2]);
+        return elapsed;
+    };
+    measure(f.raw_segment.get());
+    measure(f.segment.get());
+    std::vector<double> raw, shredded;
+    for (int i = 0; i < 15; ++i) {
+        if (i % 2 == 0) {
+            raw.push_back(measure(f.raw_segment.get()));
+        }
+        shredded.push_back(measure(f.segment.get()));
+        if (i % 2 != 0) {
+            raw.push_back(measure(f.raw_segment.get()));
+        }
+    }
+    std::sort(raw.begin(), raw.end());
+    std::sort(shredded.begin(), shredded.end());
+    // Timings are diagnostic only. CI load must not decide correctness.
+    fmt::print(
+        "JSON array scan rows={} samples={} raw_p50_us={:.1f} "
+        "stats_p50_us={:.1f} speedup={:.2f}x\n",
+        count,
+        raw.size(),
+        raw[7],
+        shredded[7],
+        raw[7] / shredded[7]);
+}
 
 TEST(JsonStatsEmptyStringTest, LegacyScalarFiltersDoNotRecheckRaw) {
     DisableExprCache disable_cache;

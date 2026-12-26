@@ -3320,12 +3320,21 @@ class SegmentExpr : public Expr {
         return false;
     }
 
+    // A numeric token can be an object key or an array position. Readers
+    // must handle both layouts on the same segment before opting in.
+    virtual bool
+    SupportsJsonStatsIntegerPath() const {
+        return false;
+    }
+
     // Check whether this expression can use JsonStats without pinning.
     // All conditions are available before execution path determination.
     bool
     CanUseJsonStatsAtInit() const {
         return plan_options_.expr_use_json_stats && HasJsonStats(field_id_) &&
-               !nested_path_.empty() && !PathContainsInteger(nested_path_);
+               !nested_path_.empty() &&
+               (!PathContainsInteger(nested_path_) ||
+                SupportsJsonStatsIntegerPath());
     }
 
     // Whether Eval() implements ExprExecPath::JsonStats for this expression.

@@ -797,7 +797,19 @@ PhyUnaryRangeFilterExpr::ExecRangeVisitorImplJson(EvalCtx& context) {
     auto* input = context.get_offset_input();
     const auto& bitmap_input = context.get_bitmap_input();
 
-    if (!has_offset_input_ && exec_path_ == ExprExecPath::JsonStats) {
+    bool use_stats =
+        !has_offset_input_ && exec_path_ == ExprExecPath::JsonStats;
+    if constexpr (std::is_same_v<GetType, std::string_view>) {
+        // Legacy typed string columns lost empty strings. Preserve the
+        // previous raw semantics for numeric paths on those segments.
+        if (use_stats && PathContainsInteger(nested_path_)) {
+            auto stats = segment_->GetJsonStats(op_ctx_, field_id_);
+            use_stats =
+                stats && stats->CanUseForPath(
+                             milvus::Json::pointer(nested_path_), false);
+        }
+    }
+    if (use_stats) {
         milvus::ScopedTimer timer(
             "unary_range_json_by_stats",
             [this](double us) { json_filter_stats_latency_us_ += us; });
@@ -1024,6 +1036,250 @@ PhyUnaryRangeFilterExpr::ExecRangeVisitorImplJson(EvalCtx& context) {
     return res_vec;
 }
 
+namespace {
+
+// Each row is shredded only down to its first array. In /a/0/1 that
+// array can be at /a or /a/0, or both numbers may name object keys.
+template <typename Visitor>
+void
+ForEachJsonArrayPrefix(const std::vector<std::string>& path,
+                       const std::string& pointer,
+                       Visitor visit) {
+    // Only separators are literal slashes in an escaped JSON pointer.
+    std::string prefix;
+    size_t end = 0;
+    for (size_t i = 1; i < path.size(); ++i) {
+        end = pointer.find('/', end + 1);
+        if (milvus::IsInteger(path[i])) {
+            prefix.append(pointer, prefix.size(), end - prefix.size());
+            if (!visit(prefix, i)) {
+                break;
+            }
+        }
+    }
+}
+
+// BSON arrays use canonical decimal keys. Look up each suffix token in
+// its current container, without converting arbitrary keys to integers
+// or scanning the array again for each possible numeric type.
+std::optional<milvus::bson::value_view>
+FindJsonPathElement(milvus::bson::view_base container,
+                    const std::vector<std::string>& path,
+                    size_t start) {
+    auto data = container.data();
+    auto len = container.length();
+    for (size_t i = start; i < path.size(); ++i) {
+        bson_iter_t iter;
+        const auto& key = path[i];
+        if (!bson_iter_init_from_data(&iter, data, len) ||
+            !bson_iter_find_w_len(&iter, key.data(), key.size())) {
+            return std::nullopt;
+        }
+        if (i + 1 == path.size()) {
+            return milvus::bson::value_view(*bson_iter_value(&iter));
+        }
+        if (BSON_ITER_HOLDS_ARRAY(&iter)) {
+            bson_iter_array(&iter, &len, &data);
+        } else if (BSON_ITER_HOLDS_DOCUMENT(&iter)) {
+            bson_iter_document(&iter, &len, &data);
+        } else {
+            return std::nullopt;
+        }
+    }
+    return std::nullopt;
+}
+
+std::optional<bool>
+CompareJsonPathElement(const milvus::bson::value_view& element,
+                       const proto::plan::GenericValue& bound,
+                       proto::plan::OpType op) {
+    if (bound.has_bool_val()) {
+        if (auto v = BsonView::GetValueFromBsonView<bool>(element)) {
+            return UnaryCompare(*v, bound.bool_val(), op);
+        }
+    } else if (bound.has_string_val()) {
+        if (auto v =
+                BsonView::GetValueFromBsonView<std::string_view>(element)) {
+            return UnaryCompare(*v, bound.string_val(), op);
+        }
+    } else if (auto cmp = CompareBsonNumberToBound(element, bound)) {
+        return JsonNumberMatchesOp(*cmp, op);
+    }
+    return std::nullopt;
+}
+
+}  // namespace
+
+bool
+PhyUnaryRangeFilterExpr::SupportsJsonStatsIntegerPath() const {
+    const auto& bound = expr_->val_;
+    // Shared BSON has no entry for a root array. Keep ambiguous root
+    // paths and noncanonical indices on the raw JSON pointer reader.
+    if (field_type_ != DataType::JSON || has_offset_input_ ||
+        segment_->type() != SegmentType::Sealed ||
+        !IsCompareOp(expr_->op_type_) ||
+        milvus::IsInteger(nested_path_.front()) || bound.has_array_val()) {
+        return false;
+    }
+    // The raw double reader rounds int64 values at large floating bounds.
+    if (bound.has_float_val() &&
+        (!std::isfinite(bound.float_val()) ||
+         JsonNumericBoundRequiresPreciseInt64Comparison(bound))) {
+        return false;
+    }
+    for (const auto& token : nested_path_) {
+        if (milvus::IsInteger(token) &&
+            (token[0] == '-' || token[0] == '+' ||
+             (token.size() > 1 && token[0] == '0') || token.size() > 19)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void
+PhyUnaryRangeFilterExpr::PrefetchJsonStatsPath(
+    index::JsonKeyStats& stats, const std::string& pointer) const {
+    if (!PathContainsInteger(nested_path_)) {
+        SegmentExpr::PrefetchJsonStatsPath(stats, pointer);
+        return;
+    }
+    // A single ARRAY column may cover the whole segment. Defer shared
+    // index pins until demand instead of prefetching every missing prefix.
+    ForEachJsonArrayPrefix(
+        nested_path_, pointer, [&](const std::string& prefix, size_t) {
+            if (!stats.GetShreddingField(prefix, index::JSONType::ARRAY)
+                     .empty()) {
+                stats.PrefetchTypedColumns(
+                    op_ctx_, prefix, {index::JSONType::ARRAY});
+            }
+            return true;
+        });
+}
+
+// Returns true if the exact shared lookup is also resolved.
+bool
+PhyUnaryRangeFilterExpr::EvalJsonStatsArrayPrefixes(index::JsonKeyStats& stats,
+                                                    const std::string& pointer,
+                                                    proto::plan::OpType op,
+                                                    TargetBitmapView result,
+                                                    TargetBitmapView validity) {
+    auto evaluate = [&](milvus::bson::view_base container,
+                        size_t start,
+                        size_t row,
+                        TargetBitmapView matches,
+                        TargetBitmapView valid) {
+        auto element = FindJsonPathElement(container, nested_path_, start);
+        if (element) {
+            if (auto match =
+                    CompareJsonPathElement(*element, expr_->val_, op)) {
+                matches[row] = *match;
+                valid[row] = true;
+            }
+        }
+    };
+
+    size_t shared_start = 0;
+    bool covered = false;
+    ForEachJsonArrayPrefix(
+        nested_path_, pointer, [&](const std::string& prefix, size_t start) {
+            auto field =
+                stats.GetShreddingField(prefix, index::JSONType::ARRAY);
+            if (field.empty()) {
+                if (!shared_start) {
+                    shared_start = start;
+                }
+                return true;
+            }
+            milvus::ScopedTimer timer(
+                "unary_json_stats_shredding_data",
+                [this](double us) { json_stats_shredding_latency_us_ += us; });
+            size_t arrays = 0;
+            auto scan = [&](const std::string_view* src,
+                            ValidityView present,
+                            size_t size,
+                            TargetBitmapView matches,
+                            TargetBitmapView valid) {
+                for (size_t i = 0; i < size; ++i) {
+                    if (!present || present[i]) {
+                        ++arrays;
+                        evaluate(
+                            milvus::bson::array_view(
+                                reinterpret_cast<const uint8_t*>(src[i].data()),
+                                src[i].size()),
+                            start,
+                            i,
+                            matches,
+                            valid);
+                    }
+                }
+            };
+            stats.ExecutorForShreddingData<std::string_view>(
+                op_ctx_, field, scan, nullptr, result, validity);
+            // Even an empty array or a missing suffix rules out every
+            // other layout for this row. Count presence, not matches.
+            covered = arrays == result.size();
+            return !covered;
+        });
+    if (covered || !shared_start) {
+        return covered;
+    }
+
+    // ExtractBsonKeyOffsets indexes every non-null ancestor document,
+    // stopping at arrays. The first missing ARRAY prefix already has
+    // to be probed and contains every deeper shared candidate, including
+    // the exact numeric object key. Do not widen it to a higher ancestor.
+    milvus::ScopedTimer timer(
+        "unary_json_stats_shared_data",
+        [this](double us) { json_stats_shared_latency_us_ += us; });
+    // Bound the extra work of looking through object siblings. If a
+    // shared document exceeds two cache lines, use the next posting
+    // instead. Arrays have no descendant postings and must always be read.
+    constexpr uint32_t kInlineDocumentBytes = 128;
+    bool seek_deeper = false;
+    ForEachJsonArrayPrefix(
+        nested_path_, pointer, [&](const std::string& prefix, size_t start) {
+            if (start < shared_start ||
+                (start > shared_start &&
+                 !stats.GetShreddingField(prefix, index::JSONType::ARRAY)
+                      .empty())) {
+                return true;
+            }
+            seek_deeper = false;
+            stats.ExecuteForSharedData(
+                op_ctx_,
+                bson_index_,
+                prefix,
+                [&](BsonView bson, uint32_t row, uint32_t offset) {
+                    if (auto array = bson.ParseAsArrayAtOffset(offset)) {
+                        evaluate(*array, start, row, result, validity);
+                        return;
+                    }
+                    // After a wide document, the next lookup will cover
+                    // all remaining documents at this prefix.
+                    if (seek_deeper ||
+                        bson.data_[offset] != BSON_TYPE_DOCUMENT) {
+                        return;
+                    }
+                    bson_iter_t iter;
+                    if (!bson_iter_init_from_data_at_offset(
+                            &iter, bson.data_, bson.size_, offset, 0)) {
+                        return;
+                    }
+                    const uint8_t* data;
+                    uint32_t len;
+                    bson_iter_document(&iter, &len, &data);
+                    if (len > kInlineDocumentBytes) {
+                        seek_deeper = true;
+                        return;
+                    }
+                    evaluate({data, len}, start, row, result, validity);
+                });
+            return seek_deeper;
+        });
+    return !seek_deeper;
+}
+
 template <typename ExprValueType>
 VectorPtr
 PhyUnaryRangeFilterExpr::ExecRangeVisitorImplJsonByStats() {
@@ -1041,11 +1297,9 @@ PhyUnaryRangeFilterExpr::ExecRangeVisitorImplJsonByStats() {
     } else if (cached_index_chunk_id_ != 0 &&
                segment_->type() == SegmentType::Sealed) {
         auto cache_compute_start = CacheClock::now();
-        // Integer path components are excluded by CanUseJsonStatsAtInit.
-        // Digit-leading object keys are strings, not array offsets; preserve
-        // the complete escaped JSON pointer for the stats lookup.
-        const auto pointer = milvus::Json::pointer(expr_->column_.nested_path_);
-        const size_t array_index = INVALID_ARRAY_INDEX;
+        // Always evaluate the complete pointer as an object path. Array
+        // prefixes are independent sources, even for the same numeric token.
+        const auto pointer = milvus::Json::pointer(nested_path_);
 
         ExprValueType val = GetValueFromProto<ExprValueType>(expr_->val_);
         // for NotEqual: compute Equal and flip the result
@@ -1185,7 +1439,7 @@ PhyUnaryRangeFilterExpr::ExecRangeVisitorImplJsonByStats() {
         }
 
         bool skip_shared_data = false;
-        if (array_index == INVALID_ARRAY_INDEX) {
+        {
             if constexpr (std::is_same_v<GetType, std::string> ||
                           std::is_same_v<GetType, std::string_view>) {
                 skip_shared_data = index->HasAllShreddingFields(
@@ -1205,6 +1459,11 @@ PhyUnaryRangeFilterExpr::ExecRangeVisitorImplJsonByStats() {
             }
         }
 
+        if (PathContainsInteger(nested_path_) &&
+            EvalJsonStatsArrayPrefixes(
+                *index, pointer, op_type, res_view, valid_res_view)) {
+            skip_shared_data = true;
+        }
         if (!skip_shared_data) {
             // process shared data
             // Pre-construct context with LikePatternMatcher for Match ops on
@@ -1224,7 +1483,6 @@ PhyUnaryRangeFilterExpr::ExecRangeVisitorImplJsonByStats() {
                 regex_matcher.has_value() ? &regex_matcher.value() : nullptr};
             auto shared_executor = [op_type,
                                     val,
-                                    array_index,
                                     &numeric_bound,
                                     &res_view,
                                     &valid_res_view,
@@ -1241,56 +1499,17 @@ PhyUnaryRangeFilterExpr::ExecRangeVisitorImplJsonByStats() {
                 if constexpr (std::is_same_v<GetType, proto::plan::Array>) {
                     Assert(op_type == proto::plan::OpType::Equal ||
                            op_type == proto::plan::OpType::NotEqual);
-                    if (array_index != INVALID_ARRAY_INDEX) {
-                        auto array_value =
-                            bson.ParseAsArrayAtOffset(value_offset);
-                        if (!array_value.has_value()) {
-                            set_unknown(row_id);
-                            return;
-                        }
-                        auto sub_array = milvus::BsonView::GetNthElementInArray<
-                            milvus::bson::array_view>(
-                            array_value.value().data(), array_index);
-                        if (!sub_array.has_value()) {
-                            set_unknown(row_id);
-                            return;
-                        }
-                        set_known(
-                            row_id,
-                            op_type == proto::plan::OpType::Equal
-                                ? CompareTwoJsonArray(sub_array.value(), val)
-                                : !CompareTwoJsonArray(sub_array.value(), val));
-                    } else {
-                        auto array_value =
-                            bson.ParseAsArrayAtOffset(value_offset);
-                        if (!array_value.has_value()) {
-                            set_unknown(row_id);
-                            return;
-                        }
-                        set_known(
-                            row_id,
-                            op_type == proto::plan::OpType::Equal
-                                ? CompareTwoJsonArray(array_value.value(), val)
-                                : !CompareTwoJsonArray(array_value.value(),
-                                                       val));
+                    auto array_value = bson.ParseAsArrayAtOffset(value_offset);
+                    if (!array_value.has_value()) {
+                        set_unknown(row_id);
+                        return;
                     }
+                    set_known(row_id, CompareTwoJsonArray(*array_value, val));
                 } else {
                     if constexpr (std::is_same_v<GetType, int64_t> ||
                                   std::is_same_v<GetType, double>) {
-                        std::optional<int> comparison;
-                        if (array_index != INVALID_ARRAY_INDEX) {
-                            auto array_value =
-                                bson.ParseAsArrayAtOffset(value_offset);
-                            if (!array_value.has_value()) {
-                                set_unknown(row_id);
-                                return;
-                            }
-                            comparison = CompareBsonArrayNumberToBound(
-                                *array_value, array_index, numeric_bound);
-                        } else {
-                            comparison = CompareBsonNumberToBound(
-                                bson, value_offset, numeric_bound);
-                        }
+                        auto comparison = CompareBsonNumberToBound(
+                            bson, value_offset, numeric_bound);
                         if (!comparison.has_value()) {
                             set_unknown(row_id);
                             return;
@@ -1299,21 +1518,8 @@ PhyUnaryRangeFilterExpr::ExecRangeVisitorImplJsonByStats() {
                                   JsonNumberMatchesOp(*comparison, op_type));
                         return;
                     } else {
-                        std::optional<GetType> get_value;
-                        if (array_index != INVALID_ARRAY_INDEX) {
-                            auto array_value =
-                                bson.ParseAsArrayAtOffset(value_offset);
-                            if (!array_value.has_value()) {
-                                set_unknown(row_id);
-                                return;
-                            }
-                            get_value =
-                                milvus::BsonView::GetNthElementInArray<GetType>(
-                                    array_value.value().data(), array_index);
-                        } else {
-                            get_value = bson.ParseAsValueAtOffset<GetType>(
-                                value_offset);
-                        }
+                        auto get_value =
+                            bson.ParseAsValueAtOffset<GetType>(value_offset);
                         if (!get_value.has_value()) {
                             set_unknown(row_id);
                             return;

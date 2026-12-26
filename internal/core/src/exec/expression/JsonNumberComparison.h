@@ -224,26 +224,6 @@ CompareBsonNumberToBound(milvus::BsonView& bson,
 }
 
 inline std::optional<int>
-CompareBsonArrayNumberToBound(const milvus::bson::array_view& array,
-                              size_t index,
-                              const proto::plan::GenericValue& bound) {
-    if (auto integer32 = milvus::BsonView::GetNthElementInArray<int32_t>(
-            array.data(), index)) {
-        return CompareJsonNumberToBound(static_cast<int64_t>(*integer32),
-                                        bound);
-    }
-    if (auto integer = milvus::BsonView::GetNthElementInArray<int64_t>(
-            array.data(), index)) {
-        return CompareJsonNumberToBound(*integer, bound);
-    }
-    if (auto floating = milvus::BsonView::GetNthElementInArray<double>(
-            array.data(), index)) {
-        return CompareJsonNumberToBound(*floating, bound);
-    }
-    return std::nullopt;
-}
-
-inline std::optional<int>
 CompareJsonNumberToBound(const simdjson::ondemand::number& number,
                          const proto::plan::GenericValue& bound) {
     if (number.is_int64()) {
