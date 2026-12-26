@@ -76,6 +76,11 @@ type mixCoordImpl struct {
 	stopTiKVGC func()
 	stateCode  atomic.Int32
 
+	// Shutdown signals stopping before waiting for activation to finish using
+	// the sub-coordinators. The session must keep its ACTIVE lease meanwhile.
+	activateMu sync.Mutex
+	stopping   atomic.Bool
+
 	// onActive holds callbacks to run once this replica becomes ACTIVE -
 	// after initInternal has built the sub-coordinators and the state moved
 	// to Healthy. A standby replica never fires them; see OnActive.
@@ -138,22 +143,21 @@ func (s *mixCoordImpl) Register() error {
 	if err := s.session.Register(); err != nil {
 		return err
 	}
-	afterRegister := func() {
-		metrics.NumNodes.WithLabelValues(paramtable.GetStringNodeID(), typeutil.MixCoordRole).Inc()
-		mlog.Info(s.ctx, "MixCoord Register Finished")
-	}
-	go func() {
-		if err := s.session.ProcessActiveStandBy(s.activateFunc); err != nil {
-			if s.ctx.Err() == context.Canceled {
-				mlog.Info(s.ctx, "standby process canceled due to server shutdown")
-				return
-			}
-			mlog.Error(s.ctx, "failed to activate standby server", mlog.Err(err))
-			panic(err)
-		}
-		afterRegister()
-	}()
+	go s.runStandby()
 	return nil
+}
+
+func (s *mixCoordImpl) runStandby() {
+	if err := s.session.ProcessActiveStandBy(s.activateFunc); err != nil {
+		if s.ctx.Err() == context.Canceled || s.stopping.Load() {
+			mlog.Info(s.ctx, "standby process canceled due to server shutdown")
+			return
+		}
+		mlog.Error(s.ctx, "failed to activate standby server", mlog.Err(err))
+		panic(err)
+	}
+	metrics.NumNodes.WithLabelValues(paramtable.GetStringNodeID(), typeutil.MixCoordRole).Inc()
+	mlog.Info(s.ctx, "MixCoord Register Finished")
 }
 
 func (s *mixCoordImpl) Init() error {
@@ -170,6 +174,12 @@ func (s *mixCoordImpl) Init() error {
 }
 
 func (s *mixCoordImpl) activateFunc() error {
+	s.activateMu.Lock()
+	defer s.activateMu.Unlock()
+	if s.stopping.Load() || s.ctx.Err() != nil {
+		return context.Canceled
+	}
+
 	mlog.Info(s.ctx, "mixCoord switch from standby to active, activating")
 	var err error
 	s.initOnce.Do(func() {
@@ -179,6 +189,10 @@ func (s *mixCoordImpl) activateFunc() error {
 	})
 	if err != nil {
 		return err
+	}
+	// Stop may have started while the sub-coordinators were recovering.
+	if s.stopping.Load() || s.ctx.Err() != nil {
+		return context.Canceled
 	}
 	mlog.Info(s.ctx, "mixCoord startup success", mlog.String("address", s.session.GetAddress()))
 	s.enableExternalAccess()
@@ -483,6 +497,7 @@ func (s *mixCoordImpl) posixCleanupLoop(ctx context.Context) {
 }
 
 func (s *mixCoordImpl) Stop() error {
+	s.stopping.Store(true)
 	mlog.Info(s.ctx, "graceful stop")
 	// Deferred, not done first: /management/* is how an operator drives a
 	// drain, and unregistering up front would make this coordinator answer 503
@@ -494,13 +509,14 @@ func (s *mixCoordImpl) Stop() error {
 		}
 	}()
 
+	// Wait for activation before reading any state it initializes.
+	s.GracefulStop()
+	mlog.Info(s.ctx, "graceful stop done")
+
 	s.stopPosixCleanupTask()
 	if s.stopTiKVGC != nil {
 		s.stopTiKVGC()
 	}
-
-	s.GracefulStop()
-	mlog.Info(s.ctx, "graceful stop done")
 
 	if err := s.queryCoordServer.Stop(); err != nil {
 		mlog.Error(s.ctx, "Failed to stop queryCoord", mlog.Err(err))
@@ -521,11 +537,8 @@ func (s *mixCoordImpl) Stop() error {
 		s.fileResourceObserver.Stop()
 	}
 
-	// Cancel before stopping the session: on a standby, canceling the session
-	// makes ProcessActiveStandBy return context.Canceled, and the goroutine
-	// started in Register only treats that as a shutdown once s.ctx is done.
-	// The session context derives from s.ctx, and the lease is revoked with a
-	// background context, so the session still shuts down cleanly.
+	// Canceling s.ctx revokes the session's ACTIVE lease. Keep it until all
+	// sub-coordinators have stopped, then unblock any standby registration.
 	s.cancel()
 
 	// All coordinators have stopped. Now stop the session.
@@ -596,6 +609,10 @@ func (s *mixCoordImpl) GetStateCode() commonpb.StateCode {
 }
 
 func (s *mixCoordImpl) GracefulStop() {
+	s.stopping.Store(true)
+	s.activateMu.Lock()
+	defer s.activateMu.Unlock()
+
 	if s.streamingCoord != nil {
 		s.streamingCoord.Stop()
 		s.streamingCoord = nil

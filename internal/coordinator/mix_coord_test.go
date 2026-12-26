@@ -21,6 +21,7 @@ import (
 	"math/rand"
 	"os"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -101,7 +102,8 @@ func TestMixCoordGetCollectionProperties(t *testing.T) {
 	})
 }
 
-func TestMixcoord_EnableActiveStandby(t *testing.T) {
+func newStandbyMixCoord(t *testing.T) *mixCoordImpl {
+	t.Helper()
 	randVal := rand.Int()
 	paramtable.Init()
 	testutil.ResetEnvironment()
@@ -109,13 +111,13 @@ func TestMixcoord_EnableActiveStandby(t *testing.T) {
 	// Need to reset global etcd to follow new path
 	kvfactory.CloseEtcdClient()
 	paramtable.Get().Save(Params.MixCoordCfg.EnableActiveStandby.Key, "true")
-	defer paramtable.Get().Reset(Params.MixCoordCfg.EnableActiveStandby.Key)
+	t.Cleanup(func() { paramtable.Get().Reset(Params.MixCoordCfg.EnableActiveStandby.Key) })
 	paramtable.Get().Save(Params.CommonCfg.RootCoordTimeTick.Key, fmt.Sprintf("rootcoord-time-tick-%d", randVal))
-	defer paramtable.Get().Reset(Params.CommonCfg.RootCoordTimeTick.Key)
+	t.Cleanup(func() { paramtable.Get().Reset(Params.CommonCfg.RootCoordTimeTick.Key) })
 	paramtable.Get().Save(Params.CommonCfg.RootCoordStatistics.Key, fmt.Sprintf("rootcoord-statistics-%d", randVal))
-	defer paramtable.Get().Reset(Params.CommonCfg.RootCoordStatistics.Key)
+	t.Cleanup(func() { paramtable.Get().Reset(Params.CommonCfg.RootCoordStatistics.Key) })
 	paramtable.Get().Save(Params.CommonCfg.RootCoordDml.Key, fmt.Sprintf("rootcoord-dml-test-%d", randVal))
-	defer paramtable.Get().Reset(Params.CommonCfg.RootCoordDml.Key)
+	t.Cleanup(func() { paramtable.Get().Reset(Params.CommonCfg.RootCoordDml.Key) })
 
 	ctx := context.Background()
 	coreFactory := dependency.NewDefaultFactory(true)
@@ -127,30 +129,33 @@ func TestMixcoord_EnableActiveStandby(t *testing.T) {
 		Params.EtcdCfg.EtcdTLSKey.GetValue(),
 		Params.EtcdCfg.EtcdTLSCACert.GetValue(),
 		Params.EtcdCfg.EtcdTLSMinVersion.GetValue())
-	assert.NoError(t, err)
-	defer etcdCli.Close()
+	require.NoError(t, err)
+	t.Cleanup(func() { etcdCli.Close() })
 	metaKV, closeMetaKV, err := kvfactory.OpenMetaKV()
 	require.NoError(t, err)
-	defer closeMetaKV()
-	stopCChannel := cchannel.Register(ctx, metaKV)
-	defer stopCChannel()
+	t.Cleanup(closeMetaKV)
+	t.Cleanup(cchannel.Register(ctx, metaKV))
 	core, err := NewMixCoordServer(ctx, coreFactory)
+	require.NoError(t, err)
 	core.SetEtcdClient(etcdCli)
-	assert.NoError(t, err)
-	core.SetTiKVClient(tikv.SetupLocalTxn())
-
-	err = core.Init()
-	assert.NoError(t, err)
+	tikvCli := tikv.SetupLocalTxn()
+	t.Cleanup(func() { tikvCli.Close() })
+	core.SetTiKVClient(tikvCli)
+	require.NoError(t, core.Init())
 	assert.Equal(t, commonpb.StateCode_StandBy, core.GetStateCode())
-	err = core.Register()
-	assert.NoError(t, err)
-	err = core.Start()
-	assert.NoError(t, err)
+	return core
+}
 
-	assert.Eventually(t, func() bool {
+func TestMixcoord_EnableActiveStandby(t *testing.T) {
+	core := newStandbyMixCoord(t)
+	defer func() { assert.NoError(t, core.Stop()) }()
+	require.NoError(t, core.Register())
+	require.NoError(t, core.Start())
+
+	require.Eventually(t, func() bool {
 		return core.GetStateCode() == commonpb.StateCode_Healthy
-	}, time.Second*5, time.Millisecond*200)
-	resp, err := core.DescribeCollection(ctx, &milvuspb.DescribeCollectionRequest{
+	}, 30*time.Second, 200*time.Millisecond)
+	resp, err := core.DescribeCollection(t.Context(), &milvuspb.DescribeCollectionRequest{
 		Base: &commonpb.MsgBase{
 			MsgType:   commonpb.MsgType_DescribeCollection,
 			MsgID:     0,
@@ -161,8 +166,132 @@ func TestMixcoord_EnableActiveStandby(t *testing.T) {
 	})
 	assert.NoError(t, err)
 	assert.NotEqual(t, commonpb.ErrorCode_Success, resp.GetStatus().GetErrorCode())
-	err = core.Stop()
-	assert.NoError(t, err)
+}
+
+func TestMixcoord_StopDuringActivation(t *testing.T) {
+	core := newStandbyMixCoord(t)
+	var activated atomic.Bool
+	core.OnActive(func() { activated.Store(true) })
+
+	// Pause after DataCoord recovery, before the broadcaster takes its references.
+	entered := make(chan struct{})
+	resume := make(chan struct{})
+	var attached atomic.Bool
+	var attach func(context.Context, broadcaster.DataViewSource) error
+	patch := mockey.Mock(broadcast.AttachDataViews).To(func(ctx context.Context, source broadcaster.DataViewSource) error {
+		close(entered)
+		<-resume
+		err := attach(ctx, source)
+		attached.Store(err == nil)
+		return err
+	}).Origin(&attach).Build()
+	defer patch.UnPatch()
+
+	standbyDone := make(chan struct{})
+	var runStandby func(*mixCoordImpl)
+	standby := mockey.Mock((*mixCoordImpl).runStandby).To(func(s *mixCoordImpl) {
+		runStandby(s)
+		close(standbyDone)
+	}).Origin(&runStandby).Build()
+	defer standby.UnPatch()
+
+	// Keep the session live until Register has handled the activation result.
+	// This exercises the shutdown path even when core.ctx is still valid.
+	var release func()
+	releasePatch := mockey.Mock(broadcast.Release).To(func() {
+		assert.True(t, attached.Load(), "broadcaster released before AttachDataViews succeeded")
+		release()
+		select {
+		case <-standbyDone:
+			assert.NoError(t, core.ctx.Err())
+		case <-time.After(30 * time.Second):
+			t.Error("standby goroutine did not exit")
+		}
+	}).Origin(&release).Build()
+	defer releasePatch.UnPatch()
+
+	stop := sync.OnceValue(core.Stop)
+	defer func() { assert.NoError(t, stop()) }()
+	unblock := sync.OnceFunc(func() { close(resume) })
+	defer unblock()
+	require.NoError(t, core.Register())
+	select {
+	case <-entered:
+	case <-time.After(30 * time.Second):
+		t.Fatal("activation did not reach AttachDataViews")
+	}
+
+	stopped := make(chan error, 1)
+	go func() { stopped <- stop() }()
+	require.Eventually(t, core.stopping.Load, 10*time.Second, time.Millisecond)
+	assert.NoError(t, core.ctx.Err())
+	assert.Empty(t, stopped)
+	unblock()
+	require.NoError(t, <-stopped)
+	assert.Equal(t, 1, releasePatch.Times())
+	assert.Equal(t, commonpb.StateCode_StandBy, core.GetStateCode())
+	assert.False(t, activated.Load())
+	assert.Nil(t, core.posixCleanupCancel)
+	select {
+	case <-core.recoveryBarrier.ready:
+		t.Fatal("activation opened the recovery barrier during shutdown")
+	default:
+	}
+}
+
+func TestMixcoord_ActivateAfterGracefulStop(t *testing.T) {
+	core := newStandbyMixCoord(t)
+	defer func() { assert.NoError(t, core.Stop()) }()
+	core.GracefulStop()
+	require.Nil(t, core.streamingCoord)
+	require.True(t, core.stopping.Load())
+	require.NoError(t, core.ctx.Err())
+	require.ErrorIs(t, core.activateFunc(), context.Canceled)
+	assert.Equal(t, commonpb.StateCode_StandBy, core.GetStateCode())
+}
+
+func TestMixcoord_RegistrationFailures(t *testing.T) {
+	core := &mixCoordImpl{ctx: t.Context(), session: &sessionutil.Session{}}
+	defer mockey.Mock((*sessionutil.Session).Register).Return(merr.ErrServiceUnavailable).Build().UnPatch()
+	require.ErrorIs(t, core.Register(), merr.ErrServiceUnavailable)
+
+	// Without a shutdown in progress, an initialization failure is still fatal.
+	defer mockey.Mock((*sessionutil.Session).ProcessActiveStandBy).To(func(activate func() error) error {
+		return activate()
+	}).Build().UnPatch()
+	defer mockey.Mock((*mixCoordImpl).initInternal).Return(merr.ErrDataIntegrity).Build().UnPatch()
+	require.PanicsWithValue(t, merr.ErrDataIntegrity, core.runStandby)
+}
+
+func TestMixcoord_StopContinuesAfterCoordinatorErrors(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var gcStopped bool
+	core := &mixCoordImpl{
+		ctx:              ctx,
+		cancel:           cancel,
+		session:          &sessionutil.Session{},
+		queryCoordServer: &querycoordv2.Server{},
+		datacoordServer:  &datacoord.Server{},
+		rootcoordServer:  &rootcoord.Core{},
+		stopTiKVGC:       func() { gcStopped = true },
+	}
+	query := mockey.Mock((*querycoordv2.Server).Stop).Return(merr.ErrServiceUnavailable).Build()
+	defer query.UnPatch()
+	data := mockey.Mock((*datacoord.Server).Stop).Return(merr.ErrServiceUnavailable).Build()
+	defer data.UnPatch()
+	root := mockey.Mock((*rootcoord.Core).Stop).To(func() error {
+		assert.NoError(t, ctx.Err(), "the ACTIVE lease must survive sub-coordinator shutdown")
+		return merr.ErrServiceUnavailable
+	}).Build()
+	defer root.UnPatch()
+
+	require.NoError(t, core.Stop())
+	assert.True(t, gcStopped)
+	assert.Equal(t, 1, query.Times())
+	assert.Equal(t, 1, data.Times())
+	assert.Equal(t, 1, root.Times())
+	assert.ErrorIs(t, ctx.Err(), context.Canceled)
 }
 
 // A mixcoord that is still STANDBY when it is stopped never ran initInternal,
