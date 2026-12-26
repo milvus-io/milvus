@@ -18,6 +18,7 @@
 #include "exec/expression/function/FunctionFactory.h"
 #include "segcore/segment_c.h"
 #include "segcore/test_utils/TextMatchTestUtils.h"
+#include "test_utils/SegcoreConfigUtils.h"
 
 using namespace milvus;
 using namespace milvus::query;
@@ -213,6 +214,108 @@ TEST(SegmentTextMatchTest, GrowingIndexAheadOfActiveCount) {
         ASSERT_TRUE(result[2]);   // "football, swimming"
         ASSERT_TRUE(result[3]);   // "football, rugby"
         ASSERT_TRUE(result[4]);   // "football, cricket"
+    }
+}
+
+// Regression test for https://github.com/milvus-io/milvus/issues/56440
+// The text index of a growing segment commits inserted rows on an interval. Only
+// Bounded and Eventually reads may miss the rows that wait for it. A delete by
+// filter depends on that too: it looks up the primary keys with a Strong read,
+// and a row that this read misses is never deleted.
+TEST(SegmentTextMatchTest, GrowingReadThatMustSeeItsRowsCommitsThem) {
+    using proto::common::ConsistencyLevel;
+    const FieldId text(101);
+    auto schema = GenTestSchema();
+
+    // Rows 0 and 1 are committed. Rows 2 and 3 have the same texts and wait for
+    // a commit interval that does not end during the test.
+    auto make_segment = [&] {
+        ScopedSegcoreConfigRestore restore;
+        SegcoreConfig::default_config().set_growing_text_commit_interval_ms(
+            60 * 60 * 1000);
+        auto seg = CreateGrowingSegment(schema, empty_index_meta);
+        for (int64_t begin : {0, 2}) {
+            auto data = DataGen(schema, 2, 0, begin);
+            auto* strings = data.raw_->mutable_fields_data()
+                                ->at(1)
+                                .mutable_scalars()
+                                ->mutable_string_data()
+                                ->mutable_data();
+            strings->at(0) = "football, basketball";
+            strings->at(1) = "swimming";
+            seg->PreInsert(2);
+            seg->Insert(begin,
+                        2,
+                        data.row_ids_.data(),
+                        data.timestamps_.data(),
+                        data.owner);
+            // The first pin commits the first batch.
+            EXPECT_EQ(seg->PinGrowingIndex(nullptr, text).CoveredRowEnd(), 2);
+        }
+        return seg;
+    };
+    auto rows = [](const BitsetType& bits) {
+        std::vector<int64_t> hits;
+        for (size_t i = 0; i < bits.size(); ++i) {
+            if (bits[i]) {
+                hits.push_back(i);
+            }
+        }
+        return hits;
+    };
+    using Rows = std::vector<int64_t>;
+
+    struct Predicate {
+        OpType op;
+        std::string query;
+        int64_t extra;
+    };
+    const std::vector<Predicate> predicates{
+        {OpType::TextMatch, "football", 0},
+        {OpType::PhraseMatch, "football basketball", 0},
+        {OpType::PhraseMatch, "basketball football", 2},
+        {OpType::TextMatchFuzzy, "footbal", 1},
+    };
+    for (const auto& [op, query, extra] : predicates) {
+        SCOPED_TRACE(proto::plan::OpType_Name(op) + " " + query);
+        auto match = GetMatchExpr(schema, query, op, extra);
+        auto no_match = GetNotMatchExpr(schema, query, op, extra);
+
+        for (auto level : {ConsistencyLevel::Strong,
+                           ConsistencyLevel::Session,
+                           ConsistencyLevel::Customized}) {
+            SCOPED_TRACE(proto::common::ConsistencyLevel_Name(level));
+            for (const auto& [expr, expected] :
+                 {std::pair{match, Rows{0, 2}},
+                  std::pair{no_match, Rows{1, 3}}}) {
+                auto seg = make_segment();
+                EXPECT_EQ(rows(ExecuteQueryExpr(
+                              expr, seg.get(), 4, MAX_TIMESTAMP, level)),
+                          expected);
+                EXPECT_EQ(seg->PinGrowingIndex(nullptr, text).CoveredRowEnd(),
+                          4);
+            }
+
+            // The read sees only rows that are committed: nothing to commit.
+            auto seg = make_segment();
+            EXPECT_EQ(rows(ExecuteQueryExpr(match, seg.get(), 2, 1, level)),
+                      Rows{0});
+            EXPECT_EQ(seg->PinGrowingIndex(nullptr, text).CoveredRowEnd(), 2);
+        }
+
+        // The waiting rows neither match nor fail to match.
+        auto seg = make_segment();
+        for (auto level :
+             {ConsistencyLevel::Bounded, ConsistencyLevel::Eventually}) {
+            SCOPED_TRACE(proto::common::ConsistencyLevel_Name(level));
+            EXPECT_EQ(rows(ExecuteQueryExpr(
+                          match, seg.get(), 4, MAX_TIMESTAMP, level)),
+                      Rows{0});
+            EXPECT_EQ(rows(ExecuteQueryExpr(
+                          no_match, seg.get(), 4, MAX_TIMESTAMP, level)),
+                      Rows{1});
+        }
+        EXPECT_EQ(seg->PinGrowingIndex(nullptr, text).CoveredRowEnd(), 2);
     }
 }
 

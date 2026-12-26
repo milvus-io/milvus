@@ -237,7 +237,8 @@ ExecuteQueryExprImpl(std::shared_ptr<milvus::plan::PlanNode> plannode,
                      uint64_t timestamp,
                      int64_t entity_ttl_physical_time_us,
                      bool pin_snapshot,
-                     SchemaPtr read_schema = nullptr) {
+                     SchemaPtr read_schema = nullptr,
+                     int32_t consistency_level = 0) {
     auto plan_fragment = plan::PlanFragment(plannode);
 
     auto query_context = std::make_shared<milvus::exec::QueryContext>(
@@ -246,7 +247,7 @@ ExecuteQueryExprImpl(std::shared_ptr<milvus::plan::PlanNode> plannode,
         active_count,
         timestamp,
         0,
-        0,
+        consistency_level,
         milvus::query::PlanOptions(),
         std::make_shared<milvus::exec::QueryConfig>(),
         nullptr,
@@ -298,6 +299,23 @@ ExecuteQueryExpr(std::shared_ptr<milvus::plan::PlanNode> plannode,
                  uint64_t timestamp) {
     return ExecuteQueryExprImpl(
         std::move(plannode), segment, active_count, timestamp, 0, true);
+}
+
+// for test use only - at an explicit consistency level
+inline BitsetType
+ExecuteQueryExpr(std::shared_ptr<milvus::plan::PlanNode> plannode,
+                 const milvus::segcore::SegmentInternalInterface* segment,
+                 uint64_t active_count,
+                 uint64_t timestamp,
+                 proto::common::ConsistencyLevel consistency_level) {
+    return ExecuteQueryExprImpl(std::move(plannode),
+                                segment,
+                                active_count,
+                                timestamp,
+                                0,
+                                true,
+                                nullptr,
+                                consistency_level);
 }
 
 // for test use only - with explicit entity_ttl_physical_time_us

@@ -200,7 +200,7 @@ TantivyGrowingTextIndex::CommitAndPublish() {
 }
 
 void
-TantivyGrowingTextIndex::CommitIfNeeded() {
+TantivyGrowingTextIndex::CommitIfNeeded(int64_t required_row_end) {
     std::lock_guard lock(writer_mutex_);
     if (needs_recovery_) {
         RecoverUncommitted();
@@ -208,8 +208,11 @@ TantivyGrowingTextIndex::CommitIfNeeded() {
     if (committed_end_ > published_end_) {
         PublishCommitted();
     }
+    // The check is under the lock, so of several readers that wait for the same
+    // rows only the first one commits.
     if (accepted_end_ > committed_end_ &&
-        (published_end_ == 0 || commit_policy_.ShouldCommit())) {
+        (published_end_ == 0 || published_end_ < required_row_end ||
+         commit_policy_.ShouldCommit())) {
         CommitAndPublish();
     }
 }

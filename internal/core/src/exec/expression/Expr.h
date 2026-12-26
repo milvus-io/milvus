@@ -55,6 +55,7 @@
 #include "index/contracts/query/ITextMatchReader.h"
 #include "log/Log.h"
 #include "mmap/ChunkedColumnFilter.h"
+#include "pb/common.pb.h"
 #include "query/PlanProto.h"
 #include "segcore/SegmentSealed.h"
 #include "segcore/SegmentInterface.h"
@@ -3046,7 +3047,17 @@ class SegmentExpr : public Expr {
                    "selected index key is absent from field {} metadata",
                    field_id_.get());
         if (segment_->type() == SegmentType::Growing) {
-            growing_index_pin_ = segment_->PinGrowingIndex(op_ctx_, field_id_);
+            // A growing text index commits new rows on an interval, and text
+            // operators have no raw-data fallback: a row that waits for the
+            // commit is NULL. Only Bounded and Eventually reads accept stale
+            // data. All other reads ask for every row that they see.
+            const bool may_lag =
+                consistency_level_ ==
+                    proto::common::ConsistencyLevel::Bounded ||
+                consistency_level_ ==
+                    proto::common::ConsistencyLevel::Eventually;
+            growing_index_pin_ = segment_->PinGrowingIndex(
+                op_ctx_, field_id_, may_lag ? 0 : active_count_);
             if (!growing_index_pin_) {
                 return fail();
             }

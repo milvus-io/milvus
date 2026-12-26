@@ -444,6 +444,27 @@ TEST(GrowingIndexContractTest,
     EXPECT_EQ(empty.Reader().Count(), 0);
 }
 
+TEST(GrowingIndexContractTest, TextCommitsRequiredRowsBeforeItsInterval) {
+    TantivyGrowingTextIndex owner("contract-growing-required-text",
+                                  "milvus_tokenizer",
+                                  R"({"tokenizer":"standard"})",
+                                  DataType::VARCHAR,
+                                  1000000);
+    const std::array<std::string_view, 2> values{"alpha", "beta"};
+    const TextBatch batch{values.size(), values.data(), nullptr};
+    owner.Append(0, batch);
+    owner.CommitIfNeeded();
+    EXPECT_EQ(owner.PinSnapshot().CoveredRowEnd(), 2);
+
+    // Rows 2 and 3 wait for the interval as long as nobody needs them.
+    owner.Append(2, batch);
+    owner.CommitIfNeeded();
+    owner.CommitIfNeeded(2);
+    EXPECT_EQ(owner.PinSnapshot().CoveredRowEnd(), 2);
+    owner.CommitIfNeeded(3);
+    EXPECT_EQ(owner.PinSnapshot().CoveredRowEnd(), 4);
+}
+
 TEST(GrowingIndexContractTest, EmptyStringAndNullRowsStayDistinct) {
     TantivyGrowingTextIndex owner("contract-growing-empty-text",
                                   "milvus_tokenizer",

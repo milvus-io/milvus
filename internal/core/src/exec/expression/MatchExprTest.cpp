@@ -5528,6 +5528,17 @@ namespace {
 // longer than any test run; 0 commits every insert.
 constexpr int64_t kTextCommitAfterTestMs = 60 * 60 * 1000;
 
+// A Bounded read accepts that the text index lags behind the inserted rows.
+constexpr auto kTextMayLag = proto::common::ConsistencyLevel::Bounded;
+
+// Every way in which a text query knows all rows that it sees: the rows were
+// committed on insert, or the read has to see them and commits them first.
+constexpr std::pair<int64_t, proto::common::ConsistencyLevel>
+    kAllTextRowsKnown[] = {
+        {0, kTextMayLag},
+        {kTextCommitAfterTestMs, proto::common::ConsistencyLevel::Strong},
+};
+
 SegmentGrowingPtr
 CreateGrowingSegmentWithTextCommitInterval(const SchemaPtr& schema,
                                            int64_t interval_ms) {
@@ -5672,7 +5683,8 @@ TEST_P(MatchExprStructText, UncommittedGrowingTextRowsStayUnknownUnderMatch) {
         auto plan =
             CreateRetrievePlanByExpr(schema, bytes.data(), bytes.size());
         auto node = plan->plan_node_->plannodes_->sources().front();
-        auto hits = ExecuteQueryExpr(node, growing.get(), 4, MAX_TIMESTAMP);
+        auto hits = ExecuteQueryExpr(
+            node, growing.get(), 4, MAX_TIMESTAMP, kTextMayLag);
         ASSERT_EQ(hits.size(), 4);
         for (int64_t i = 0; i < 4; ++i) {
             EXPECT_EQ(bool(hits[i]), tc.uncommitted[i]);
@@ -5683,7 +5695,8 @@ TEST_P(MatchExprStructText, UncommittedGrowingTextRowsStayUnknownUnderMatch) {
                                  growing.get(),
                                  4,
                                  MAX_TIMESTAMP,
-                                 const_cast<exec::OffsetVector*>(&offsets));
+                                 const_cast<exec::OffsetVector*>(&offsets),
+                                 kTextMayLag);
         ASSERT_EQ(offset_batch->size(), offsets.size());
         TargetBitmapView values(offset_batch->GetRawData(),
                                 offset_batch->size());
@@ -5697,36 +5710,44 @@ TEST_P(MatchExprStructText, UncommittedGrowingTextRowsStayUnknownUnderMatch) {
     }
     ASSERT_EQ(growing->PinGrowingIndex(nullptr, body).CoveredRowEnd(), 2);
 
-    growing = make_growing(0);
-    ASSERT_EQ(growing->PinGrowingIndex(nullptr, body).CoveredRowEnd(), 4);
+    // Every query gets a fresh segment, because the first read that commits the
+    // waiting rows does it for all later ones.
+    for (const auto& [interval_ms, level] : kAllTextRowsKnown) {
+        for (const auto& tc : cases) {
+            SCOPED_TRACE(fmt::format("interval_ms={} level={} query={}",
+                                     interval_ms,
+                                     static_cast<int>(level),
+                                     tc.query));
+            auto bytes = handle.Parse(tc.query);
+            auto plan =
+                CreateRetrievePlanByExpr(schema, bytes.data(), bytes.size());
+            auto node = plan->plan_node_->plannodes_->sources().front();
+            growing = make_growing(interval_ms);
+            auto hits =
+                ExecuteQueryExpr(node, growing.get(), 4, MAX_TIMESTAMP, level);
+            ASSERT_EQ(hits.size(), 4);
+            for (int64_t i = 0; i < 4; ++i) {
+                EXPECT_EQ(bool(hits[i]), tc.committed[i]);
+            }
 
-    for (const auto& tc : cases) {
-        SCOPED_TRACE(tc.query);
-        auto bytes = handle.Parse(tc.query);
-        auto plan =
-            CreateRetrievePlanByExpr(schema, bytes.data(), bytes.size());
-        auto node = plan->plan_node_->plannodes_->sources().front();
-        auto hits = ExecuteQueryExpr(node, growing.get(), 4, MAX_TIMESTAMP);
-        ASSERT_EQ(hits.size(), 4);
-        for (int64_t i = 0; i < 4; ++i) {
-            EXPECT_EQ(bool(hits[i]), tc.committed[i]);
-        }
-
-        auto offset_batch =
-            test::gen_filter_res(node.get(),
-                                 growing.get(),
-                                 4,
-                                 MAX_TIMESTAMP,
-                                 const_cast<exec::OffsetVector*>(&offsets));
-        ASSERT_EQ(offset_batch->size(), offsets.size());
-        TargetBitmapView values(offset_batch->GetRawData(),
-                                offset_batch->size());
-        TargetBitmapView valid(offset_batch->GetValidRawData(),
-                               offset_batch->size());
-        for (size_t i = 0; i < offsets.size(); ++i) {
-            const auto row = offsets[i];
-            EXPECT_EQ(bool(values[i]), tc.committed[row]);
-            EXPECT_TRUE(bool(valid[i]));
+            growing = make_growing(interval_ms);
+            auto offset_batch =
+                test::gen_filter_res(node.get(),
+                                     growing.get(),
+                                     4,
+                                     MAX_TIMESTAMP,
+                                     const_cast<exec::OffsetVector*>(&offsets),
+                                     level);
+            ASSERT_EQ(offset_batch->size(), offsets.size());
+            TargetBitmapView values(offset_batch->GetRawData(),
+                                    offset_batch->size());
+            TargetBitmapView valid(offset_batch->GetValidRawData(),
+                                   offset_batch->size());
+            for (size_t i = 0; i < offsets.size(); ++i) {
+                const auto row = offsets[i];
+                EXPECT_EQ(bool(values[i]), tc.committed[row]);
+                EXPECT_TRUE(bool(valid[i]));
+            }
         }
     }
 }
@@ -5874,7 +5895,8 @@ TEST_P(MatchExprStructText,
                 solo_plan->plan_node_->plannodes_->sources().front(),
                 empty_growing.get(),
                 5,
-                MAX_TIMESTAMP);
+                MAX_TIMESTAMP,
+                kTextMayLag);
             ASSERT_EQ(solo_hits.size(), 5);
             EXPECT_EQ(bool(solo_hits[2]), ec.expected);
 
@@ -5885,7 +5907,8 @@ TEST_P(MatchExprStructText,
                 pair_plan->plan_node_->plannodes_->sources().front(),
                 empty_growing.get(),
                 5,
-                MAX_TIMESTAMP);
+                MAX_TIMESTAMP,
+                kTextMayLag);
             ASSERT_EQ(pair_hits.size(), 5);
             EXPECT_EQ(bool(pair_hits[2]), ec.expected);
 
@@ -5899,7 +5922,8 @@ TEST_P(MatchExprStructText,
                 empty_growing.get(),
                 5,
                 MAX_TIMESTAMP,
-                const_cast<exec::OffsetVector*>(&single_empty));
+                const_cast<exec::OffsetVector*>(&single_empty),
+                kTextMayLag);
             ASSERT_EQ(solo_offset_vec->size(), 1);
             TargetBitmapView solo_vals(solo_offset_vec->GetRawData(), 1);
             TargetBitmapView solo_valid(solo_offset_vec->GetValidRawData(), 1);
@@ -5911,7 +5935,8 @@ TEST_P(MatchExprStructText,
                 empty_growing.get(),
                 5,
                 MAX_TIMESTAMP,
-                const_cast<exec::OffsetVector*>(&tail_offsets));
+                const_cast<exec::OffsetVector*>(&tail_offsets),
+                kTextMayLag);
             ASSERT_EQ(batch_offset_vec->size(), tail_offsets.size());
             TargetBitmapView batch_vals(batch_offset_vec->GetRawData(),
                                         tail_offsets.size());
@@ -6016,7 +6041,8 @@ TEST_P(MatchExprStructText,
             auto plan =
                 CreateRetrievePlanByExpr(schema, bytes.data(), bytes.size());
             auto node = plan->plan_node_->plannodes_->sources().front();
-            auto hits = ExecuteQueryExpr(node, growing.get(), 5, MAX_TIMESTAMP);
+            auto hits = ExecuteQueryExpr(
+                node, growing.get(), 5, MAX_TIMESTAMP, kTextMayLag);
             ASSERT_EQ(hits.size(), 5);
             for (int64_t i = 0; i < 5; ++i) {
                 EXPECT_EQ(bool(hits[i]), tc.uncommitted[i]);
@@ -6027,7 +6053,8 @@ TEST_P(MatchExprStructText,
                 growing.get(),
                 5,
                 MAX_TIMESTAMP,
-                const_cast<exec::OffsetVector*>(&all_offsets));
+                const_cast<exec::OffsetVector*>(&all_offsets),
+                kTextMayLag);
             ASSERT_EQ(offset_batch->size(), all_offsets.size());
             TargetBitmapView values(offset_batch->GetRawData(),
                                     offset_batch->size());
@@ -6042,36 +6069,44 @@ TEST_P(MatchExprStructText,
         ASSERT_EQ(growing->PinGrowingIndex(nullptr, body).CoveredRowEnd(), 2);
     }
 
-    growing = make_growing(0);
-    ASSERT_EQ(growing->PinGrowingIndex(nullptr, body).CoveredRowEnd(), 5);
+    // Every query gets a fresh segment, because the first read that commits the
+    // waiting rows does it for all later ones.
+    for (const auto& [interval_ms, level] : kAllTextRowsKnown) {
+        for (const auto& tc : compound_cases) {
+            SCOPED_TRACE(fmt::format("interval_ms={} level={} query={}",
+                                     interval_ms,
+                                     static_cast<int>(level),
+                                     tc.query));
+            auto bytes = handle.Parse(tc.query);
+            auto plan =
+                CreateRetrievePlanByExpr(schema, bytes.data(), bytes.size());
+            auto node = plan->plan_node_->plannodes_->sources().front();
+            growing = make_growing(interval_ms);
+            auto hits =
+                ExecuteQueryExpr(node, growing.get(), 5, MAX_TIMESTAMP, level);
+            ASSERT_EQ(hits.size(), 5);
+            for (int64_t i = 0; i < 5; ++i) {
+                EXPECT_EQ(bool(hits[i]), tc.committed[i]);
+            }
 
-    for (const auto& tc : compound_cases) {
-        SCOPED_TRACE(tc.query);
-        auto bytes = handle.Parse(tc.query);
-        auto plan =
-            CreateRetrievePlanByExpr(schema, bytes.data(), bytes.size());
-        auto node = plan->plan_node_->plannodes_->sources().front();
-        auto hits = ExecuteQueryExpr(node, growing.get(), 5, MAX_TIMESTAMP);
-        ASSERT_EQ(hits.size(), 5);
-        for (int64_t i = 0; i < 5; ++i) {
-            EXPECT_EQ(bool(hits[i]), tc.committed[i]);
-        }
-
-        auto offset_batch =
-            test::gen_filter_res(node.get(),
-                                 growing.get(),
-                                 5,
-                                 MAX_TIMESTAMP,
-                                 const_cast<exec::OffsetVector*>(&all_offsets));
-        ASSERT_EQ(offset_batch->size(), all_offsets.size());
-        TargetBitmapView values(offset_batch->GetRawData(),
-                                offset_batch->size());
-        TargetBitmapView valid(offset_batch->GetValidRawData(),
-                               offset_batch->size());
-        for (size_t i = 0; i < all_offsets.size(); ++i) {
-            const auto row = all_offsets[i];
-            EXPECT_EQ(bool(values[i]), tc.committed[row]);
-            EXPECT_TRUE(bool(valid[i]));
+            growing = make_growing(interval_ms);
+            auto offset_batch = test::gen_filter_res(
+                node.get(),
+                growing.get(),
+                5,
+                MAX_TIMESTAMP,
+                const_cast<exec::OffsetVector*>(&all_offsets),
+                level);
+            ASSERT_EQ(offset_batch->size(), all_offsets.size());
+            TargetBitmapView values(offset_batch->GetRawData(),
+                                    offset_batch->size());
+            TargetBitmapView valid(offset_batch->GetValidRawData(),
+                                   offset_batch->size());
+            for (size_t i = 0; i < all_offsets.size(); ++i) {
+                const auto row = all_offsets[i];
+                EXPECT_EQ(bool(values[i]), tc.committed[row]);
+                EXPECT_TRUE(bool(valid[i]));
+            }
         }
     }
 }
