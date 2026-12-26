@@ -26,6 +26,10 @@ namespace milvus::storage {
 [[nodiscard]] folly::Executor::KeepAlive<>
 GetDefaultAsyncLoadExecutor();
 
+// Startup only. HIGH and LOW share the default async executor's workers.
+void
+SetAsyncLoadWorkerNice(int nice);
+
 // Configures workers without creating an unused executor. Positive values only.
 // Resizes the existing pool in place; call from a configuration thread because
 // shrinking may wait for running workers. Existing tasks and keep-alives survive.

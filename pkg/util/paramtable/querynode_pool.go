@@ -102,6 +102,15 @@ func (p *queryNodeConfig) initPoolParams(base *BaseTable) {
 		"Go LoadPool and C++ load executor. Auto uses common.threadCoreCoefficient.middlePriority (default 5 workers per CPU).")
 	initPoolSize(&p.AsyncLoadExecutorSize, "queryNode.segcore.load.executorPoolSizeFactor", 2,
 		"C++ workers for async storage loading.")
+	p.AsyncLoadExecutorNice = ParamItem{
+		Key:          "queryNode.segcore.load.executorNice",
+		Version:      "3.1.0",
+		DefaultValue: "10",
+		Doc:          "Linux nice value for async load workers shared by HIGH and LOW tasks (0-19). Higher values lower CPU priority. Requires restart.",
+		Export:       true,
+		Formatter:    niceFormatter("10"),
+	}
+	p.AsyncLoadExecutorNice.Init(base.mgr)
 
 	// These settings expose their original factors to callers.
 	p.ChainPoolSizeFactor = ParamItem{

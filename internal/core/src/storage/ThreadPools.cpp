@@ -14,13 +14,14 @@
 //
 
 #include "ThreadPools.h"
+#include "StorageThreadFactory.h"
+#include <array>
 #include "storage/LoadScheduling.h"
 
 #include <math.h>
 #include <atomic>
 #include <chrono>
 
-#include <folly/executors/thread_factory/NamedThreadFactory.h>
 #include <mutex>
 #include <utility>
 
@@ -76,6 +77,9 @@ SetThreadPoolMaxThreadsSize(const int size) {
 }
 
 namespace {
+
+// Protected by ThreadPools::mutex_. Each pool snapshots its value at creation.
+std::array<int, 3> worker_nice{10, 10, 19};
 
 struct PoolMetrics {
     prometheus::Gauge* capacity{};
@@ -207,6 +211,22 @@ ThreadPools::ExecutorDeleter::operator()(
 }
 
 void
+ThreadPools::SetWorkerNice(int high, int middle, int low) {
+    std::unique_lock<std::shared_mutex> lock(mutex_);
+    worker_nice = {high, middle, low};
+#ifdef __linux__
+    // Initialize on the startup thread before a low-priority caller can
+    // trigger lazy pool creation. Never throw through the C entry point.
+    try {
+        storage::StorageWorkerCreator();
+    } catch (const std::exception& e) {
+        LOG_WARN("Storage worker creator will retry on first use: {}",
+                 e.what());
+    }
+#endif
+}
+
+void
 ThreadPools::ShutDown() {
     thread_pool_map.clear();
 }
@@ -237,7 +257,8 @@ ThreadPools::GetExecutor(milvus::ThreadPoolPriority priority) {
         << " and max worker num:" << max_threads;
     const auto threads =
         std::pair<size_t, size_t>{static_cast<size_t>(max_threads), 1};
-    auto factory = std::make_shared<folly::NamedThreadFactory>(name);
+    auto factory =
+        storage::MakeStorageThreadFactory(name, worker_nice.at(priority));
     ExecutorPtr pool(
         priority == MIDDLE
             ? storage::MakeLoadPriorityExecutor(threads, factory, 1).release()

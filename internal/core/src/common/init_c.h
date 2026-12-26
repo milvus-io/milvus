@@ -47,6 +47,9 @@ void
 SetLowPriorityThreadCoreCoefficient(const float);
 
 void
+SetStoragePoolNice(int high, int middle, int low, int async_load);
+
+void
 SetThreadPoolMaxThreadsSize(const int);
 
 void

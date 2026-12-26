@@ -702,6 +702,7 @@ queryNode:
       prefetchPoolSizeFactor: auto # C++ workers for query driver prefetch. Auto uses the legacy read and CGO ratios (default 2 workers per CPU). Numeric factors set workers per CPU, rounded up. Invalid or non-positive factors and sizes above 1024 use the default factor, capped at 1024 workers per pool.
     load:
       executorPoolSizeFactor: 2 # C++ workers for async storage loading. Numeric factors set workers per CPU, rounded up. Invalid or non-positive factors and sizes above 1024 use the default factor, capped at 1024 workers per pool.
+      executorNice: 10 # Linux nice value for async load workers shared by HIGH and LOW tasks (0-19). Higher values lower CPU priority. Requires restart.
     chunkRows: 128 # Row count by which Segcore divides a segment into chunks.
     interimIndex:
       # Whether to create a temporary index for growing segments and sealed segments not yet indexed, improving search performance.

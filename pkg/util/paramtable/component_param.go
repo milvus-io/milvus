@@ -372,6 +372,9 @@ type commonConfig struct {
 	HighPriorityThreadCoreCoefficient   ParamItem `refreshable:"true"`
 	MiddlePriorityThreadCoreCoefficient ParamItem `refreshable:"true"`
 	LowPriorityThreadCoreCoefficient    ParamItem `refreshable:"true"`
+	HighPriorityNice                    ParamItem `refreshable:"false"`
+	MiddlePriorityNice                  ParamItem `refreshable:"false"`
+	LowPriorityNice                     ParamItem `refreshable:"false"`
 	ThreadPoolMaxThreadsSize            ParamItem `refreshable:"true"`
 	CGOFutureReadyNotifierEnabled       ParamItem `refreshable:"true"`
 	EnableMaterializedView              ParamItem `refreshable:"false"`
@@ -561,6 +564,16 @@ func (pi *ParamItem) watchEstimateLength(set func(int)) {
 	}
 	pi.manager.Dispatcher.Register(pi.Key, config.NewHandler(pi.Key+".estimate", func(*config.Event) { publish() }))
 	pi.manager.OnStartupSnapshot(publish)
+}
+
+func niceFormatter(defaultNice string) func(string) string {
+	return func(v string) string {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 0 || n > 19 {
+			return defaultNice
+		}
+		return v
+	}
 }
 
 func (p *commonConfig) init(base *BaseTable) {
@@ -953,6 +966,21 @@ This configuration is only used by querynode and indexnode, it selects CPU instr
 		Export: false,
 	}
 	p.CGOFutureReadyNotifierEnabled.Init(base.mgr)
+
+	initPoolNice := func(item *ParamItem, key, defaultNice string) {
+		*item = ParamItem{
+			Key:          "common.threadCoreCoefficient." + key,
+			Version:      "3.1.0",
+			DefaultValue: defaultNice,
+			Doc:          "Linux nice value for storage pool workers (0-19). Higher values lower CPU priority. Requires restart.",
+			Export:       false,
+			Formatter:    niceFormatter(defaultNice),
+		}
+		item.Init(base.mgr)
+	}
+	initPoolNice(&p.HighPriorityNice, "highPriorityNice", "10")
+	initPoolNice(&p.MiddlePriorityNice, "middlePriorityNice", "10")
+	initPoolNice(&p.LowPriorityNice, "lowPriorityNice", "19")
 
 	p.ThreadPoolMaxThreadsSize = ParamItem{
 		Key:          "common.threadCoreCoefficient.maxThreadsSize",
@@ -4947,6 +4975,8 @@ type queryNodeConfig struct {
 	SearchPrefetchPoolSize ParamItem `refreshable:"true"`
 	LoadPoolSize           ParamItem `refreshable:"true"`
 	AsyncLoadExecutorSize  ParamItem `refreshable:"true"`
+
+	AsyncLoadExecutorNice ParamItem `refreshable:"false"`
 
 	// ChainPoolSizeFactor bounds native chain execution independently of SQPool.
 	ChainPoolSizeFactor ParamItem `refreshable:"true"`
