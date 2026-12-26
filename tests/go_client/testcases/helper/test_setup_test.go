@@ -207,6 +207,11 @@ func TestGetServerConfig(t *testing.T) {
 			require.Equal(t, "milvus.example:9091", req.URL.Host)
 			require.Equal(t, "/management/config/get", req.URL.Path)
 			require.Equal(t, configKey, req.URL.Query().Get("keys"))
+			require.Equal(t, "true", req.Header.Get("X-Milvus-Admin-Request"))
+			u, p, ok := req.BasicAuth()
+			require.True(t, ok)
+			require.Equal(t, GetUser(), u)
+			require.Equal(t, GetPassword(), p)
 			return managementResponse(http.StatusOK,
 				`{"configs":[{"key":"`+configKey+`","value":"true"}]}`), nil
 		})
@@ -279,6 +284,11 @@ func TestAlterServerConfig(t *testing.T) {
 				postSeen = true
 				require.Equal(t, "milvus.example:9091", req.URL.Host)
 				require.Equal(t, "/management/config/alter", req.URL.Path)
+				require.Equal(t, "true", req.Header.Get("X-Milvus-Admin-Request"))
+				u, p, ok := req.BasicAuth()
+				require.True(t, ok)
+				require.Equal(t, GetUser(), u)
+				require.Equal(t, GetPassword(), p)
 				body, err := io.ReadAll(req.Body)
 				require.NoError(t, err)
 				require.JSONEq(t,

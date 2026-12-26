@@ -279,7 +279,7 @@ class TestFileResourceOperations(TestBase):
         assert resource_name in rsp["message"], rsp
         assert "not found" in rsp["message"], rsp
 
-    @pytest.mark.tags(CaseLabel.RBAC)
+    @pytest.mark.tags(CaseLabel.L1, CaseLabel.RBAC)
     def test_file_resource_management_requires_authentication(self):
         unauthenticated_client = FileResourceClient(self.endpoint, self.invalid_api_key)
         resource_name = gen_unique_str("unauthenticated_resource")
@@ -291,7 +291,7 @@ class TestFileResourceOperations(TestBase):
         rsp = unauthenticated_client.file_resource_remove({"name": resource_name})
         assert rsp["code"] == 1800, rsp
 
-    @pytest.mark.tags(CaseLabel.RBAC)
+    @pytest.mark.tags(CaseLabel.L1, CaseLabel.RBAC)
     def test_file_resource_management_privileges(self):
         resource_name, path = self._upload_file(b"search, retrieval, query\n")
         user_name = gen_unique_str("rest_file_resource_user")

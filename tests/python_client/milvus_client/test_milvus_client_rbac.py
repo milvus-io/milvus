@@ -3,55 +3,63 @@ import time
 import numpy as np
 import pytest
 from base.client_v2_base import TestMilvusClientV2Base
+from check.func_check import Error
 from common import common_func as cf
 from common import common_type as ct
 from common.common_type import CaseLabel, CheckTasks
 from pymilvus import DataType
 from utils.util_log import test_log as log
-from utils.util_pymilvus import *  # noqa: F403
 
-# RBAC test classes share teardown logic that lists and drops every user,
-# role, privilege group, and database on the server. Under pytest-xdist `-n`
-# this cross-deletes objects owned by sibling workers. Pin the whole module
-# to a single xdist worker (loadgroup) so tests run serially without
-# starving other test files of parallelism.
-pytestmark = pytest.mark.xdist_group(name="rbac_serial")
+# RBAC test classes track users, roles, privilege groups, and databases created
+# by each test so teardown cleans up only test-owned objects and stays safe
+# under pytest-xdist `-n` alongside other L0/L1 suites. Only globally-sensitive
+# tests (e.g. modifying root/public roles or asserting server-wide counts) are
+# pinned via `@pytest.mark.xdist_group(name="rbac_serial")`.
 
 
 prefix = "client_rbac"
 
 
 def _teardown_rbac(test_instance):
-    """Common teardown: drop all non-default users, roles, privilege groups, and databases"""
-    client = test_instance._client()
+    """Teardown only users, roles, privilege groups, and databases created by this test."""
+    users = list(getattr(test_instance, "_rbac_users", []))
+    roles = list(getattr(test_instance, "_rbac_roles", []))
+    priv_groups = list(getattr(test_instance, "_rbac_privilege_groups", []))
+    dbs = list(getattr(test_instance, "_rbac_databases", []))
+    if not (users or roles or priv_groups or dbs):
+        return
 
-    # drop users (revoke roles first)
-    users, _ = test_instance.list_users(client)
-    for user in users:
+    client = test_instance._client()
+    dbs_to_check = [ct.default_db, "*"] + [db for db in dbs if db not in (ct.default_db, "*")]
+
+    # drop tracked users (revoke roles first)
+    for user in reversed(users):
         if user != ct.default_user:
             try:
-                user_info, _ = test_instance.describe_user(client, user)
-                if user_info and user_info.get("roles"):
+                user_info, _ = test_instance.describe_user(client, user, check_task=CheckTasks.check_nothing)
+                if isinstance(user_info, dict) and user_info.get("roles"):
                     for role in user_info["roles"]:
                         try:
-                            test_instance.revoke_role(client, user, role)
+                            test_instance.revoke_role(client, user, role, check_task=CheckTasks.check_nothing)
                         except Exception:
                             pass
-                test_instance.drop_user(client, user)
+                test_instance.drop_user(client, user, check_task=CheckTasks.check_nothing)
             except Exception:
                 pass
 
-    # collect all dbs for cross-db privilege revocation
-    dbs, _ = test_instance.list_databases(client)
-
-    # drop roles (revoke privileges across all dbs first)
-    roles, _ = test_instance.list_roles(client)
-    for role in roles:
+    # drop tracked roles (revoke root binding and privileges across tracked dbs first)
+    for role in reversed(roles):
         if role not in ["admin", "public"]:
-            for db in dbs:
+            try:
+                test_instance.revoke_role(client, ct.default_user, role, check_task=CheckTasks.check_nothing)
+            except Exception:
+                pass
+            for db in dbs_to_check:
                 try:
-                    role_info, _ = test_instance.describe_role(client, role, db_name=db)
-                    if role_info and role_info.get("privileges"):
+                    role_info, _ = test_instance.describe_role(
+                        client, role, db_name=db, check_task=CheckTasks.check_nothing
+                    )
+                    if isinstance(role_info, dict) and role_info.get("privileges"):
                         for priv in role_info["privileges"]:
                             try:
                                 test_instance.revoke_privilege(
@@ -61,6 +69,7 @@ def _teardown_rbac(test_instance):
                                     priv["privilege"],
                                     priv["object_name"],
                                     db_name=priv.get("db_name", ""),
+                                    check_task=CheckTasks.check_nothing,
                                 )
                             except Exception:
                                 try:
@@ -70,43 +79,130 @@ def _teardown_rbac(test_instance):
                                         priv["privilege"],
                                         priv.get("object_name", "*"),
                                         db_name=priv.get("db_name", "*"),
+                                        check_task=CheckTasks.check_nothing,
                                     )
                                 except Exception:
                                     pass
                 except Exception:
                     pass
             try:
-                test_instance.drop_role(client, role)
+                client.drop_role(role, force_drop=True)
+            except Exception:
+                try:
+                    test_instance.drop_role(client, role, check_task=CheckTasks.check_nothing)
+                except Exception:
+                    pass
+
+    # drop tracked custom privilege groups
+    for group in reversed(priv_groups):
+        if group not in ct.built_in_privilege_groups:
+            try:
+                test_instance.drop_privilege_group(client, group, check_task=CheckTasks.check_nothing)
             except Exception:
                 pass
 
-    # drop custom privilege groups
-    try:
-        groups, _ = test_instance.list_privilege_groups(client)
-        for g in groups:
-            if g.get("privilege_group") not in ct.built_in_privilege_groups:
+    # drop tracked databases (verify db still exists and switch succeeded before dropping collections)
+    if dbs:
+        existing_dbs, _ = test_instance.list_databases(client, check_task=CheckTasks.check_nothing)
+        existing_db_set = set(existing_dbs) if isinstance(existing_dbs, list) else set()
+        for db in reversed(dbs):
+            if db != ct.default_db and db in existing_db_set:
                 try:
-                    test_instance.drop_privilege_group(client, g["privilege_group"])
+                    use_res, _ = test_instance.using_database(client, db, check_task=CheckTasks.check_nothing)
+                    if isinstance(use_res, (Error, Exception)):
+                        continue
+                    colls, _ = test_instance.list_collections(client, check_task=CheckTasks.check_nothing)
+                    if isinstance(colls, list):
+                        for c in colls:
+                            test_instance.drop_collection(client, c, check_task=CheckTasks.check_nothing)
+                    test_instance.using_database(client, ct.default_db, check_task=CheckTasks.check_nothing)
+                    test_instance.drop_database(client, db, check_task=CheckTasks.check_nothing)
                 except Exception:
-                    pass
-    except Exception:
-        pass
+                    try:
+                        test_instance.using_database(client, ct.default_db, check_task=CheckTasks.check_nothing)
+                    except Exception:
+                        pass
 
-    # drop databases
-    for db in dbs:
-        if db != ct.default_db:
-            try:
-                test_instance.using_database(client, db)
-                colls, _ = test_instance.list_collections(client)
-                for c in colls:
-                    test_instance.drop_collection(client, c)
-                test_instance.using_database(client, "default")
-                test_instance.drop_database(client, db)
-            except Exception:
-                try:
-                    test_instance.using_database(client, "default")
-                except Exception:
-                    pass
+
+class _TestMilvusClientRbacTrackedBase(TestMilvusClientV2Base):
+    """Base class that tracks per-test RBAC resources for parallel-safe teardown."""
+
+    skip_global_role_cleanup = True
+
+    def setup_method(self, method):
+        self._rbac_users = []
+        self._rbac_roles = []
+        self._rbac_privilege_groups = []
+        self._rbac_databases = []
+        super().setup_method(method)
+
+    def create_user(self, client, user_name, password, timeout=None, check_task=None, check_items=None, **kwargs):
+        res, check = super().create_user(
+            client, user_name, password, timeout=timeout, check_task=check_task, check_items=check_items, **kwargs
+        )
+        if (
+            not isinstance(res, (Error, Exception))
+            and isinstance(user_name, str)
+            and user_name
+            and user_name != ct.default_user
+        ):
+            if user_name not in self._rbac_users:
+                self._rbac_users.append(user_name)
+        return res, check
+
+    def create_role(self, client, role_name, timeout=None, check_task=None, check_items=None, **kwargs):
+        res, check = super().create_role(
+            client, role_name, timeout=timeout, check_task=check_task, check_items=check_items, **kwargs
+        )
+        if (
+            not isinstance(res, (Error, Exception))
+            and isinstance(role_name, str)
+            and role_name
+            and role_name not in ["admin", "public"]
+        ):
+            if role_name not in self._rbac_roles:
+                self._rbac_roles.append(role_name)
+        return res, check
+
+    def create_privilege_group(
+        self, client, privilege_group, timeout=None, check_task=None, check_items=None, **kwargs
+    ):
+        res, check = super().create_privilege_group(
+            client,
+            privilege_group,
+            timeout=timeout,
+            check_task=check_task,
+            check_items=check_items,
+            **kwargs,
+        )
+        if (
+            not isinstance(res, (Error, Exception))
+            and isinstance(privilege_group, str)
+            and privilege_group
+            and privilege_group not in ct.built_in_privilege_groups
+        ):
+            if privilege_group not in self._rbac_privilege_groups:
+                self._rbac_privilege_groups.append(privilege_group)
+        return res, check
+
+    def create_database(self, client, db_name, properties=None, check_task=None, check_items=None, **kwargs):
+        res, check = super().create_database(
+            client, db_name, properties=properties, check_task=check_task, check_items=check_items, **kwargs
+        )
+        if (
+            not isinstance(res, (Error, Exception))
+            and isinstance(db_name, str)
+            and db_name
+            and db_name != ct.default_db
+        ):
+            if db_name not in self._rbac_databases:
+                self._rbac_databases.append(db_name)
+        return res, check
+
+    def teardown_method(self, method):
+        log.info("[teardown_method] Start teardown RBAC test cases ...")
+        _teardown_rbac(self)
+        super().teardown_method(method)
 
 
 user_pre = "user"
@@ -126,14 +222,9 @@ default_float_field_name = ct.default_float_field_name
 default_string_field_name = ct.default_string_field_name
 
 
-@pytest.mark.tags(CaseLabel.RBAC)
-class TestMilvusClientRbacBase(TestMilvusClientV2Base):
+@pytest.mark.tags(CaseLabel.L0, CaseLabel.RBAC)
+class TestMilvusClientRbacBase(_TestMilvusClientRbacTrackedBase):
     """Test case of rbac interface"""
-
-    def teardown_method(self, method):
-        log.info("[teardown_method] Start teardown RBAC test cases ...")
-        _teardown_rbac(self)
-        super().teardown_method(method)
 
     def test_milvus_client_connect_using_token(self, host, port):
         """
@@ -438,15 +529,10 @@ class TestMilvusClientRbacBase(TestMilvusClientV2Base):
         self.create_collection(client, coll_name_2, schema=schema2, check_task=CheckTasks.check_permission_deny)
 
 
-@pytest.mark.tags(CaseLabel.RBAC)
-class TestMilvusClientRbacInvalid(TestMilvusClientV2Base):
+class TestMilvusClientRbacInvalid(_TestMilvusClientRbacTrackedBase):
     """Test case of rbac interface"""
 
-    def teardown_method(self, method):
-        log.info("[teardown_method] Start teardown RBAC invalid test cases ...")
-        _teardown_rbac(self)
-        super().teardown_method(method)
-
+    @pytest.mark.tags(CaseLabel.L1, CaseLabel.RBAC)
     def test_milvus_client_init_token_invalid(self, host, port):
         """
         target: test milvus client api token invalid
@@ -457,6 +543,7 @@ class TestMilvusClientRbacInvalid(TestMilvusClientV2Base):
         wrong_token = root_token + "kk"
         self.init_milvus_client(uri=uri, token=wrong_token, check_task=CheckTasks.check_auth_failure)
 
+    @pytest.mark.tags(CaseLabel.L1, CaseLabel.RBAC)
     def test_milvus_client_init_username_invalid(self, host, port):
         """
         target: test milvus client api username invalid
@@ -469,6 +556,7 @@ class TestMilvusClientRbacInvalid(TestMilvusClientV2Base):
             uri=uri, user=invalid_user_name, password=ct.default_password, check_task=CheckTasks.check_auth_failure
         )
 
+    @pytest.mark.tags(CaseLabel.L1, CaseLabel.RBAC)
     def test_milvus_client_init_password_invalid(self, host, port):
         """
         target: test milvus client api password invalid
@@ -481,6 +569,7 @@ class TestMilvusClientRbacInvalid(TestMilvusClientV2Base):
             uri=uri, user=ct.default_user, password=wrong_password, check_task=CheckTasks.check_auth_failure
         )
 
+    @pytest.mark.tags(CaseLabel.L1, CaseLabel.RBAC)
     @pytest.mark.parametrize("invalid_name", ["", "0", "n@me", "h h"])
     def test_milvus_client_create_user_value_invalid(self, host, port, invalid_name):
         """
@@ -497,6 +586,7 @@ class TestMilvusClientRbacInvalid(TestMilvusClientV2Base):
             check_items={ct.err_code: 1100, ct.err_msg: "invalid parameter"},
         )
 
+    @pytest.mark.tags(CaseLabel.L1, CaseLabel.RBAC)
     @pytest.mark.parametrize("invalid_name", [1, [], None, {}])
     def test_milvus_client_create_user_type_invalid(self, host, port, invalid_name):
         """
@@ -513,6 +603,7 @@ class TestMilvusClientRbacInvalid(TestMilvusClientV2Base):
             check_items={ct.err_code: 1, ct.err_msg: f"`user` value {invalid_name} is illegal"},
         )
 
+    @pytest.mark.tags(CaseLabel.L1, CaseLabel.RBAC)
     def test_milvus_client_create_user_exist(self, host, port):
         """
         target: test milvus client api create_user invalid
@@ -528,6 +619,7 @@ class TestMilvusClientRbacInvalid(TestMilvusClientV2Base):
             check_items={ct.err_code: 65535, ct.err_msg: "user already exists: root"},
         )
 
+    @pytest.mark.tags(CaseLabel.L1, CaseLabel.RBAC)
     @pytest.mark.parametrize("invalid_password", ["", "0", "p@ss", "h h", "1+1=2"])
     def test_milvus_client_create_user_password_invalid_value(self, host, port, invalid_password):
         """
@@ -545,6 +637,7 @@ class TestMilvusClientRbacInvalid(TestMilvusClientV2Base):
             check_items={ct.err_code: 1100, ct.err_msg: "invalid password"},
         )
 
+    @pytest.mark.tags(CaseLabel.L1, CaseLabel.RBAC)
     @pytest.mark.parametrize("invalid_password", [1, [], None, {}])
     def test_milvus_client_create_user_password_invalid_type(self, host, port, invalid_password):
         """
@@ -562,6 +655,7 @@ class TestMilvusClientRbacInvalid(TestMilvusClientV2Base):
             check_items={ct.err_code: 1, ct.err_msg: f"`password` value {invalid_password} is illegal"},
         )
 
+    @pytest.mark.tags(CaseLabel.L1, CaseLabel.RBAC)
     def test_milvus_client_update_password_user_not_exist(self, host, port):
         """
         target: test milvus client api update_password
@@ -581,6 +675,7 @@ class TestMilvusClientRbacInvalid(TestMilvusClientV2Base):
             check_items={ct.err_code: 1400, ct.err_msg: f"old password not correct for {user_name}: not authenticated"},
         )
 
+    @pytest.mark.tags(CaseLabel.L1, CaseLabel.RBAC)
     def test_milvus_client_update_password_password_wrong(self, host, port):
         """
         target: test milvus client api update_password
@@ -602,6 +697,7 @@ class TestMilvusClientRbacInvalid(TestMilvusClientV2Base):
             check_items={ct.err_code: 1400, ct.err_msg: f"old password not correct for {user_name}: not authenticated"},
         )
 
+    @pytest.mark.tags(CaseLabel.L1, CaseLabel.RBAC)
     def test_milvus_client_update_password_new_password_same(self, host, port):
         """
         target: test milvus client api update_password
@@ -614,6 +710,7 @@ class TestMilvusClientRbacInvalid(TestMilvusClientV2Base):
         self.create_user(client, user_name=user_name, password=password)
         self.update_password(client, user_name=user_name, old_password=password, new_password=password)
 
+    @pytest.mark.tags(CaseLabel.L1, CaseLabel.RBAC)
     @pytest.mark.parametrize("invalid_password", ["", "0", "p@ss", "h h", "1+1=2"])
     def test_milvus_client_update_password_new_password_invalid(self, host, port, invalid_password):
         """
@@ -625,15 +722,17 @@ class TestMilvusClientRbacInvalid(TestMilvusClientV2Base):
         user_name = cf.gen_unique_str(user_pre)
         password = cf.gen_str_by_length(contain_numbers=True)
         self.create_user(client, user_name=user_name, password=password)
+        expected_msg = "must update either password or description" if invalid_password == "" else "invalid password"
         self.update_password(
             client,
             user_name=user_name,
             old_password=password,
             new_password=invalid_password,
             check_task=CheckTasks.err_res,
-            check_items={ct.err_code: 1100, ct.err_msg: "invalid password"},
+            check_items={ct.err_code: 1100, ct.err_msg: expected_msg},
         )
 
+    @pytest.mark.tags(CaseLabel.L1, CaseLabel.RBAC)
     def test_milvus_client_create_role_exist(self, host, port):
         """
         target: test milvus client api create_role
@@ -652,6 +751,7 @@ class TestMilvusClientRbacInvalid(TestMilvusClientV2Base):
             check_items={ct.err_code: 65535, ct.err_msg: error_msg},
         )
 
+    @pytest.mark.tags(CaseLabel.L1, CaseLabel.RBAC)
     def test_milvus_client_drop_role_invalid(self, host, port):
         """
         target: test milvus client api drop_role
@@ -670,6 +770,7 @@ class TestMilvusClientRbacInvalid(TestMilvusClientV2Base):
             },
         )
 
+    @pytest.mark.tags(CaseLabel.L1, CaseLabel.RBAC)
     @pytest.mark.parametrize("role_name", ["admin", "public"])
     def test_milvus_client_drop_built_in_role(self, host, port, role_name):
         """
@@ -688,6 +789,7 @@ class TestMilvusClientRbacInvalid(TestMilvusClientV2Base):
             },
         )
 
+    @pytest.mark.tags(CaseLabel.L1, CaseLabel.RBAC)
     def test_milvus_client_describe_role_invalid(self, host, port):
         """
         target: test milvus client api describe_role
@@ -697,14 +799,15 @@ class TestMilvusClientRbacInvalid(TestMilvusClientV2Base):
         client = self._client()
         # describe a role that does not exist
         role_not_exist = cf.gen_unique_str(role_pre)
-        error_msg = "not found the role, maybe the role isn't existed or internal system error"
+        error_msg = f'the role "{role_not_exist}" does not exist'
         self.describe_role(
             client,
             role_name=role_not_exist,
             check_task=CheckTasks.err_res,
-            check_items={ct.err_code: 65535, ct.err_msg: error_msg},
+            check_items={ct.err_code: 1100, ct.err_msg: error_msg},
         )
 
+    @pytest.mark.tags(CaseLabel.L1, CaseLabel.RBAC)
     def test_milvus_client_grant_role_user_not_exist(self, host, port):
         """
         target: test milvus client api grant_role
@@ -721,11 +824,12 @@ class TestMilvusClientRbacInvalid(TestMilvusClientV2Base):
             role_name=role_name,
             check_task=CheckTasks.err_res,
             check_items={
-                ct.err_code: 65536,
-                ct.err_msg: "not found the user, maybe the user isn't existed or internal system error",
+                ct.err_code: 1100,
+                ct.err_msg: f'user "{user_name}" not found',
             },
         )
 
+    @pytest.mark.tags(CaseLabel.L1, CaseLabel.RBAC)
     def test_milvus_client_grant_role_role_not_exist(self, host, port):
         """
         target: test milvus client api grant_role
@@ -748,6 +852,7 @@ class TestMilvusClientRbacInvalid(TestMilvusClientV2Base):
             },
         )
 
+    @pytest.mark.tags(CaseLabel.L1, CaseLabel.RBAC)
     @pytest.mark.parametrize("name", [1, 1.0])
     def test_milvus_client_create_privilege_group_with_privilege_group_name_invalid_type(self, name, host, port):
         """
@@ -770,6 +875,7 @@ class TestMilvusClientRbacInvalid(TestMilvusClientV2Base):
         # cleanup
         self.drop_role(client, role_name=role_name)
 
+    @pytest.mark.tags(CaseLabel.L1, CaseLabel.RBAC)
     @pytest.mark.parametrize("name", ["n%$#@!", "test-role", "ff ff"])
     def test_milvus_client_create_privilege_group_with_privilege_group_name_invalid_value_1(self, name, host, port):
         """
@@ -792,6 +898,7 @@ class TestMilvusClientRbacInvalid(TestMilvusClientV2Base):
         # cleanup
         self.drop_role(client, role_name=role_name)
 
+    @pytest.mark.tags(CaseLabel.L1, CaseLabel.RBAC)
     @pytest.mark.parametrize("name", [1, 1.0])
     def test_milvus_client_drop_privilege_group_with_privilege_group_name_invalid_type(self, name, host, port):
         """
@@ -814,6 +921,7 @@ class TestMilvusClientRbacInvalid(TestMilvusClientV2Base):
         # cleanup
         self.drop_role(client, role_name=role_name)
 
+    @pytest.mark.tags(CaseLabel.L1, CaseLabel.RBAC)
     @pytest.mark.parametrize("name", [1, 1.0])
     def test_milvus_client_add_privileges_to_group_with_privilege_group_name_invalid_type(self, name, host, port):
         """
@@ -837,6 +945,7 @@ class TestMilvusClientRbacInvalid(TestMilvusClientV2Base):
         # cleanup
         self.drop_role(client, role_name=role_name)
 
+    @pytest.mark.tags(CaseLabel.L1, CaseLabel.RBAC)
     @pytest.mark.parametrize("name", ["n%$#@!", "test-role", "ff ff"])
     def test_milvus_client_add_privileges_to_group_with_privilege_group_name_invalid_value(self, name, host, port):
         """
@@ -860,6 +969,7 @@ class TestMilvusClientRbacInvalid(TestMilvusClientV2Base):
         # cleanup
         self.drop_role(client, role_name=role_name)
 
+    @pytest.mark.tags(CaseLabel.L1, CaseLabel.RBAC)
     def test_milvus_client_add_privilege_into_not_exist_privilege_group(self, host, port):
         """
         target: test milvus client api add privilege into not exist privilege group
@@ -883,6 +993,7 @@ class TestMilvusClientRbacInvalid(TestMilvusClientV2Base):
         # cleanup
         self.drop_role(client, role_name=role_name)
 
+    @pytest.mark.tags(CaseLabel.L1, CaseLabel.RBAC)
     @pytest.mark.parametrize("name", [1, 1.0, "n%$#@!", "test-role", "ff ff", "invalid_privilege"])
     def test_milvus_client_add_privileges_to_group_with_privilege_invalid(self, name, host, port):
         """
@@ -906,6 +1017,7 @@ class TestMilvusClientRbacInvalid(TestMilvusClientV2Base):
         # cleanup
         self.drop_role(client, role_name=role_name)
 
+    @pytest.mark.tags(CaseLabel.L1, CaseLabel.RBAC)
     @pytest.mark.parametrize("name", [1, 1.0, "n%$#@!", "test-role", "ff ff"])
     def test_milvus_client_remove_privileges_to_group_with_privilege_group_name_invalid(self, name, host, port):
         """
@@ -929,6 +1041,7 @@ class TestMilvusClientRbacInvalid(TestMilvusClientV2Base):
         # cleanup
         self.drop_role(client, role_name=role_name)
 
+    @pytest.mark.tags(CaseLabel.L1, CaseLabel.RBAC)
     @pytest.mark.parametrize("name", [1, 1.0, "n%$#@!", "test-role", "ff ff", "invalid_privilege"])
     def test_milvus_client_remove_privileges_to_group_with_privilege_invalid(self, name, host, port):
         """
@@ -954,6 +1067,8 @@ class TestMilvusClientRbacInvalid(TestMilvusClientV2Base):
 
     # ==================== P2 Edge Cases ====================
 
+    @pytest.mark.xdist_group(name="rbac_serial")
+    @pytest.mark.tags(CaseLabel.L2, CaseLabel.RBAC)
     def test_milvus_client_remove_root_from_default_role(self, host, port):
         """
         target: test milvus client api revoke root from admin and public role
@@ -974,6 +1089,7 @@ class TestMilvusClientRbacInvalid(TestMilvusClientV2Base):
         user_info, _ = self.describe_user(client, user_name=ct.default_user)
         assert "admin" in user_info.get("roles", [])
 
+    @pytest.mark.tags(CaseLabel.L1, CaseLabel.RBAC)
     def test_milvus_client_remove_user_from_unbind_role(self, host, port):
         """
         target: test milvus client api revoke role from user who is not bound
@@ -989,6 +1105,7 @@ class TestMilvusClientRbacInvalid(TestMilvusClientV2Base):
         # LOGIC CHANGE: server now silently succeeds on revoke_role for unbound user
         self.revoke_role(client, user_name=user_name, role_name=role_name)
 
+    @pytest.mark.tags(CaseLabel.L1, CaseLabel.RBAC)
     def test_milvus_client_remove_user_from_nonexistent_role(self, host, port):
         """
         target: test milvus client api revoke user from nonexistent role
@@ -1009,6 +1126,7 @@ class TestMilvusClientRbacInvalid(TestMilvusClientV2Base):
             check_items={ct.err_code: 65535, ct.err_msg: "not found the role"},
         )
 
+    @pytest.mark.tags(CaseLabel.L1, CaseLabel.RBAC)
     def test_milvus_client_remove_nonexistent_user_from_role(self, host, port):
         """
         target: test milvus client api revoke nonexistent user from role
@@ -1022,6 +1140,7 @@ class TestMilvusClientRbacInvalid(TestMilvusClientV2Base):
         # LOGIC CHANGE: server now silently succeeds on revoke_role for nonexistent user
         self.revoke_role(client, user_name=nonexistent_user, role_name=role_name)
 
+    @pytest.mark.tags(CaseLabel.L1, CaseLabel.RBAC)
     @pytest.mark.parametrize("role_name", ["admin", "public"])
     def test_milvus_client_remove_user_from_default_role(self, role_name, host, port):
         """
@@ -1043,6 +1162,7 @@ class TestMilvusClientRbacInvalid(TestMilvusClientV2Base):
         user_info, _ = self.describe_user(client, user_name=user_name)
         assert role_name not in user_info.get("roles", [])
 
+    @pytest.mark.tags(CaseLabel.L1, CaseLabel.RBAC)
     def test_milvus_client_remove_root_from_new_role(self, host, port):
         """
         target: test milvus client api grant and revoke root from new role
@@ -1063,6 +1183,7 @@ class TestMilvusClientRbacInvalid(TestMilvusClientV2Base):
         user_info, _ = self.describe_user(client, user_name=ct.default_user)
         assert role_name not in user_info.get("roles", [])
 
+    @pytest.mark.tags(CaseLabel.L1, CaseLabel.RBAC)
     def test_milvus_client_list_grant_by_role_and_not_exist_object(self, host, port):
         """
         target: test milvus client api describe role with no grants
@@ -1075,6 +1196,7 @@ class TestMilvusClientRbacInvalid(TestMilvusClientV2Base):
         role_info, _ = self.describe_role(client, role_name=role_name)
         assert role_info.get("privileges", []) == []
 
+    @pytest.mark.tags(CaseLabel.L1, CaseLabel.RBAC)
     def test_milvus_client_revoke_privilege_with_object_not_exist(self, host, port):
         """
         target: test milvus client api revoke privilege with random object type
@@ -1095,6 +1217,7 @@ class TestMilvusClientRbacInvalid(TestMilvusClientV2Base):
             check_items={ct.err_code: 65535, ct.err_msg: "the object entity in the request is nil or invalid"},
         )
 
+    @pytest.mark.tags(CaseLabel.L1, CaseLabel.RBAC)
     def test_milvus_client_revoke_privilege_with_privilege_not_exist(self, host, port):
         """
         target: test milvus client api revoke privilege with random privilege name
@@ -1115,6 +1238,7 @@ class TestMilvusClientRbacInvalid(TestMilvusClientV2Base):
             check_items={ct.err_code: 65535, ct.err_msg: "not found the privilege name"},
         )
 
+    @pytest.mark.tags(CaseLabel.L1, CaseLabel.RBAC)
     def test_milvus_client_grant_privilege_with_db_not_exist(self, host, port):
         """
         target: test milvus client api grant privilege with nonexistent db
@@ -1138,6 +1262,7 @@ class TestMilvusClientRbacInvalid(TestMilvusClientV2Base):
             check_items={ct.err_code: 2, ct.err_msg: "database not found"},
         )
 
+    @pytest.mark.tags(CaseLabel.L1, CaseLabel.RBAC)
     def test_milvus_client_revoke_db_not_existed(self, host, port):
         """
         target: test milvus client api revoke privilege with nonexistent db
@@ -1151,6 +1276,7 @@ class TestMilvusClientRbacInvalid(TestMilvusClientV2Base):
         nonexistent_db = cf.gen_unique_str(prefix)
         self.revoke_privilege(client, role_name, "Global", "All", "*", db_name=nonexistent_db)
 
+    @pytest.mark.tags(CaseLabel.L1, CaseLabel.RBAC)
     def test_milvus_client_list_grant_db_non_existed(self, host, port):
         """
         target: test milvus client api describe role with nonexistent db
@@ -1165,6 +1291,7 @@ class TestMilvusClientRbacInvalid(TestMilvusClientV2Base):
         role_info, _ = self.describe_role(client, role_name=role_name, db_name=nonexistent_db)
         assert role_info.get("privileges", []) == []
 
+    @pytest.mark.tags(CaseLabel.L1, CaseLabel.RBAC)
     def test_milvus_client_grant_v2_collection_name_invalid_type(self, host, port):
         """
         target: test milvus client api grant_privilege_v2 with invalid collection_name type
@@ -1183,6 +1310,7 @@ class TestMilvusClientRbacInvalid(TestMilvusClientV2Base):
             check_items={ct.err_code: 1, ct.err_msg: "is illegal"},
         )
 
+    @pytest.mark.tags(CaseLabel.L1, CaseLabel.RBAC)
     def test_milvus_client_grant_v2_db_name_invalid_type(self, host, port):
         """
         target: test milvus client api grant_privilege_v2 with invalid db_name type
@@ -1202,6 +1330,7 @@ class TestMilvusClientRbacInvalid(TestMilvusClientV2Base):
             check_items={ct.err_code: 1, ct.err_msg: "is illegal"},
         )
 
+    @pytest.mark.tags(CaseLabel.L1, CaseLabel.RBAC)
     def test_milvus_client_grant_v2_db_name_invalid_value(self, host, port):
         """
         target: test milvus client api grant_privilege_v2 with invalid db_name value
@@ -1221,6 +1350,7 @@ class TestMilvusClientRbacInvalid(TestMilvusClientV2Base):
             check_items={ct.err_code: 802, ct.err_msg: "database name can only contain"},
         )
 
+    @pytest.mark.tags(CaseLabel.L1, CaseLabel.RBAC)
     def test_milvus_client_grant_v2_not_exist_db_name(self, host, port):
         """
         target: test milvus client api grant_privilege_v2 with nonexistent db_name
@@ -1240,6 +1370,7 @@ class TestMilvusClientRbacInvalid(TestMilvusClientV2Base):
         self.remove_privileges_from_group(client, privilege_group=pg_name, privileges=["Insert"])
         self.drop_privilege_group(client, privilege_group=pg_name)
 
+    @pytest.mark.tags(CaseLabel.L1, CaseLabel.RBAC)
     def test_milvus_client_revoke_v2_privilege_invalid_type(self, host, port):
         """
         target: test milvus client api revoke_privilege_v2 with invalid privilege type
@@ -1258,6 +1389,7 @@ class TestMilvusClientRbacInvalid(TestMilvusClientV2Base):
             check_items={ct.err_code: 1, ct.err_msg: "is illegal"},
         )
 
+    @pytest.mark.tags(CaseLabel.L1, CaseLabel.RBAC)
     def test_milvus_client_revoke_v2_privilege_invalid_value(self, host, port):
         """
         target: test milvus client api revoke_privilege_v2 with invalid privilege value
@@ -1277,6 +1409,8 @@ class TestMilvusClientRbacInvalid(TestMilvusClientV2Base):
             check_items={ct.err_code: 65535, ct.err_msg: "not found the privilege name"},
         )
 
+    @pytest.mark.xdist_group(name="rbac_serial")
+    @pytest.mark.tags(CaseLabel.L2, CaseLabel.RBAC)
     def test_milvus_client_delete_all_users(self, host, port):
         """
         target: test milvus client api delete all non-root users
@@ -1303,14 +1437,9 @@ class TestMilvusClientRbacInvalid(TestMilvusClientV2Base):
         assert ct.default_user in users
 
 
-@pytest.mark.tags(CaseLabel.RBAC)
-class TestMilvusClientRbacAdvance(TestMilvusClientV2Base):
+@pytest.mark.tags(CaseLabel.L1, CaseLabel.RBAC)
+class TestMilvusClientRbacAdvance(_TestMilvusClientRbacTrackedBase):
     """Test case of rbac interface"""
-
-    def teardown_method(self, method):
-        log.info("[teardown_method] Start teardown RBAC test cases ...")
-        _teardown_rbac(self)
-        super().teardown_method(method)
 
     # NOTE: requires common.security.authorizationEnabled=true
     @pytest.mark.skip("requires specific multi-db RBAC setup")
@@ -2024,23 +2153,18 @@ class TestMilvusClientRbacAdvance(TestMilvusClientV2Base):
         assert role_name not in roles
 
         # try to describe non-existent role (should fail)
-        error_msg = "not found the role, maybe the role isn't existed or internal system error"
+        error_msg = f'the role "{role_name}" does not exist'
         self.describe_role(
             client,
             role_name=role_name,
             check_task=CheckTasks.err_res,
-            check_items={ct.err_code: 65535, ct.err_msg: error_msg},
+            check_items={ct.err_code: 1100, ct.err_msg: error_msg},
         )
 
 
-@pytest.mark.tags(CaseLabel.RBAC)
-class TestMilvusClientRbacPrivilegeVerify(TestMilvusClientV2Base):
+@pytest.mark.tags(CaseLabel.L1, CaseLabel.RBAC)
+class TestMilvusClientRbacPrivilegeVerify(_TestMilvusClientRbacTrackedBase):
     """Test case of rbac privilege verification"""
-
-    def teardown_method(self, method):
-        log.info("[teardown_method] Start teardown RBAC test cases ...")
-        _teardown_rbac(self)
-        super().teardown_method(method)
 
     # ==================== P0 Tests ====================
 
@@ -2386,7 +2510,9 @@ class TestMilvusClientRbacPrivilegeVerify(TestMilvusClientV2Base):
         self.create_user(client, user_name=user_name, password=password)
         self.create_role(client, role_name=role_name)
         self.grant_role(client, user_name=user_name, role_name=role_name)
+        # Global All on default db covers database/collection ops; db_name="*" covers cluster-level user/role ops
         self.grant_privilege(client, role_name, "Global", "All", "*")
+        self.grant_privilege(client, role_name, "Global", "All", "*", db_name="*")
         time.sleep(10)
 
         uri = f"http://{host}:{port}"
@@ -2786,7 +2912,7 @@ class TestMilvusClientRbacPrivilegeVerify(TestMilvusClientV2Base):
         self.create_user(client, user_name=user_name, password=password)
         self.create_role(client, role_name=role_name)
         self.grant_role(client, user_name=user_name, role_name=role_name)
-        self.grant_privilege(client, role_name, "Global", "CreateOwnership", "*")
+        self.grant_privilege(client, role_name, "Global", "CreateOwnership", "*", db_name="*")
         time.sleep(10)
 
         uri = f"http://{host}:{port}"
@@ -2817,7 +2943,7 @@ class TestMilvusClientRbacPrivilegeVerify(TestMilvusClientV2Base):
         self.create_user(client, user_name=user_name, password=password)
         self.create_role(client, role_name=role_name)
         self.grant_role(client, user_name=user_name, role_name=role_name)
-        self.grant_privilege(client, role_name, "Global", "DropOwnership", "*")
+        self.grant_privilege(client, role_name, "Global", "DropOwnership", "*", db_name="*")
         time.sleep(10)
 
         # root creates targets to drop
@@ -2846,7 +2972,7 @@ class TestMilvusClientRbacPrivilegeVerify(TestMilvusClientV2Base):
         self.create_user(client, user_name=user_name, password=password)
         self.create_role(client, role_name=role_name)
         self.grant_role(client, user_name=user_name, role_name=role_name)
-        self.grant_privilege(client, role_name, "Global", "SelectOwnership", "*")
+        self.grant_privilege(client, role_name, "Global", "SelectOwnership", "*", db_name="*")
         time.sleep(10)
 
         uri = f"http://{host}:{port}"
@@ -2870,7 +2996,7 @@ class TestMilvusClientRbacPrivilegeVerify(TestMilvusClientV2Base):
         self.create_user(client, user_name=user_name, password=password)
         self.create_role(client, role_name=role_name)
         self.grant_role(client, user_name=user_name, role_name=role_name)
-        self.grant_privilege(client, role_name, "Global", "ManageOwnership", "*")
+        self.grant_privilege(client, role_name, "Global", "ManageOwnership", "*", db_name="*")
         time.sleep(10)
 
         # root creates a second user and role
@@ -2905,7 +3031,7 @@ class TestMilvusClientRbacPrivilegeVerify(TestMilvusClientV2Base):
         self.create_user(client, user_name=user_name, password=password)
         self.create_role(client, role_name=role_name)
         self.grant_role(client, user_name=user_name, role_name=role_name)
-        self.grant_privilege_v2(client, role_name, "UpdateUser", collection_name="*")
+        self.grant_privilege_v2(client, role_name, "UpdateUser", collection_name="*", db_name="*")
         time.sleep(10)
 
         uri = f"http://{host}:{port}"
@@ -2939,6 +3065,7 @@ class TestMilvusClientRbacPrivilegeVerify(TestMilvusClientV2Base):
         users, _ = self.list_users(user_client)
         assert user_name in users
 
+    @pytest.mark.xdist_group(name="rbac_serial")
     @pytest.mark.skip("public role privileges may be granted via built-in groups and cannot be individually revoked")
     def test_milvus_client_revoke_public_role_privilege(self, host, port):
         """
@@ -3180,14 +3307,10 @@ class TestMilvusClientRbacPrivilegeVerify(TestMilvusClientV2Base):
         self.drop_collection(client, collection_name)
 
 
-@pytest.mark.tags(CaseLabel.RBAC)
-class TestMilvusClientRbacPrivilegeGroup(TestMilvusClientV2Base):
+@pytest.mark.xdist_group(name="rbac_serial")
+@pytest.mark.tags(CaseLabel.L2, CaseLabel.RBAC)
+class TestMilvusClientRbacPrivilegeGroup(_TestMilvusClientRbacTrackedBase):
     """Test case of rbac privilege group interface"""
-
-    def teardown_method(self, method):
-        log.info("[teardown_method] Start teardown privilege group test cases ...")
-        _teardown_rbac(self)
-        super().teardown_method(method)
 
     def test_milvus_client_create_large_numbers_privilege_groups(self, host, port):
         """
@@ -3219,7 +3342,7 @@ class TestMilvusClientRbacPrivilegeGroup(TestMilvusClientV2Base):
             assert pg_name not in pg_list
 
 
-@pytest.mark.tags(CaseLabel.RBAC)
+@pytest.mark.tags(CaseLabel.L1, CaseLabel.RBAC)
 class TestMilvusClientRbacPrefixIsolation(TestMilvusClientV2Base):
     """PR #48053 / Issue #47998: RBAC prefix isolation tests.
 
@@ -3572,14 +3695,9 @@ class TestMilvusClientRbacPrefixIsolation(TestMilvusClientV2Base):
         log.info(f"[pr48053] all checks passed, prefix={p}")
 
 
-@pytest.mark.tags(CaseLabel.RBAC)
-class TestMilvusClientRbacGrantV2(TestMilvusClientV2Base):
+@pytest.mark.tags(CaseLabel.L0, CaseLabel.RBAC)
+class TestMilvusClientRbacGrantV2(_TestMilvusClientRbacTrackedBase):
     """Test case of rbac grant v2 interface"""
-
-    def teardown_method(self, method):
-        log.info("[teardown_method] Start teardown grant v2 test cases ...")
-        _teardown_rbac(self)
-        super().teardown_method(method)
 
     def test_milvus_client_grant_revoke_v2_duplicate_privilege_and_privilege_group(self, host, port):
         """

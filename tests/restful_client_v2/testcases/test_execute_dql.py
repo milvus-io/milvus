@@ -746,7 +746,7 @@ class TestExecuteDQLValidation:
             assert [hit["distance"] for hit in data["data"]] == pytest.approx([1 / 62 + 1 / 61, 1 / 61])
 
 
-@pytest.mark.tags(CaseLabel.RBAC)
+@pytest.mark.tags(CaseLabel.L1, CaseLabel.RBAC)
 class TestExecuteDQLRBAC:
     def test_invalid_credentials_rejected(self, endpoint, token, search_targets):
         """Require authentication before serving a cached search.

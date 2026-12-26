@@ -42,6 +42,8 @@ class Error:
         self.exception_type = type(error)
         self.code = getattr(error, "code", -1)
         self.message = getattr(error, "message", str(error))
+        cause = getattr(error, "__cause__", None)
+        self.cause_message = str(cause) if cause is not None else ""
 
     def __str__(self):
         return f"Error(code={self.code}, message={self.message})"
@@ -816,7 +818,8 @@ class ResponseChecker:
     def check_permission_deny(res, actual=True):
         assert actual is False
         if isinstance(res, Error):
-            assert "permission deny" in res.message
+            msg = res.message.lower()
+            assert "permission deny" in msg or "privilege not permitted" in msg, res
         else:
             log.error(f"[CheckFunc] Response of API is not an error: {str(res)}")
             assert False
@@ -826,7 +829,8 @@ class ResponseChecker:
     def check_auth_failure(res, actual=True):
         assert actual is False
         if isinstance(res, Error):
-            assert "auth check failure" in res.message
+            combined = f"{res.message} {getattr(res, 'cause_message', '')}".lower()
+            assert "auth check failure" in combined or "unauthenticated" in combined, res
         else:
             log.error(f"[CheckFunc] Response of API is not an error: {str(res)}")
             assert False

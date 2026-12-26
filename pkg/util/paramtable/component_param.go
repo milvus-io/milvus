@@ -3230,9 +3230,11 @@ please adjust in embedded Milvus: false`,
 
 	p.MaxRoleNum = ParamItem{
 		Key:          "proxy.maxRoleNum",
-		DefaultValue: "10",
+		DefaultValue: "100",
 		Version:      "2.0.0",
 		PanicIfEmpty: true,
+		Doc:          "The maximum number of roles that can be created in Milvus, including built-in roles.",
+		Export:       true,
 	}
 	p.MaxRoleNum.Init(base.mgr)
 

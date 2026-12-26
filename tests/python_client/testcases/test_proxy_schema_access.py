@@ -1,5 +1,6 @@
 """Proxy schema selection stays coherent across TTL and collection identity changes."""
 
+import base64
 import time
 import uuid
 
@@ -10,17 +11,31 @@ from pymilvus import DataType, MilvusClient
 from pymilvus.grpc_gen import milvus_pb2, milvus_pb2_grpc
 
 
+class _AuthMetadataInterceptor(grpc.UnaryUnaryClientInterceptor):
+    def __init__(self, token):
+        encoded = base64.b64encode(token.encode("utf-8")).decode("utf-8")
+        self._metadata = (("authorization", encoded),)
+
+    def intercept_unary_unary(self, continuation, client_call_details, request):
+        metadata = list(client_call_details.metadata or ())
+        metadata.extend(self._metadata)
+        details = client_call_details._replace(metadata=tuple(metadata))
+        return continuation(details, request)
+
+
 @pytest.fixture
 def schema_access_client(request):
     host = request.config.getoption("--host")
     port = request.config.getoption("--port")
-    client = MilvusClient(uri=f"http://{host}:{port}")
-    channel = grpc.insecure_channel(f"{host}:{port}")
+    token = request.config.getoption("--token")
+    client = MilvusClient(uri=f"http://{host}:{port}", token=token)
+    raw_channel = grpc.insecure_channel(f"{host}:{port}")
+    channel = grpc.intercept_channel(raw_channel, _AuthMetadataInterceptor(token)) if token else raw_channel
     stub = milvus_pb2_grpc.MilvusServiceStub(channel)
     name = f"schema_access_{uuid.uuid4().hex}"
     yield client, stub, name
     client.drop_collection(name, timeout=60)
-    channel.close()
+    raw_channel.close()
     client.close()
 
 

@@ -5045,8 +5045,12 @@ func externalSnapshotTargetClient(ctx context.Context, t *testing.T, source *bas
 		return source
 	}
 	rg := common.GenRandomString("external_evolution_rg_", 8)
+	defaultCfg := hp.GetDefaultClientConfig()
 	target, err := base.NewMilvusClient(ctx, &client.ClientConfig{
-		Address: *externalSnapshotTargetAddress,
+		Address:  *externalSnapshotTargetAddress,
+		Username: defaultCfg.Username,
+		Password: defaultCfg.Password,
+		APIKey:   defaultCfg.APIKey,
 		DialOptions: []grpc.DialOption{grpc.WithChainUnaryInterceptor(func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoke grpc.UnaryInvoker, opts ...grpc.CallOption) error {
 			return invoke(metadata.AppendToOutgoingContext(ctx, "cluster_id", rg), method, req, reply, cc, opts...)
 		})},

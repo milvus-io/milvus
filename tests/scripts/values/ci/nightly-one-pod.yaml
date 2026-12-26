@@ -39,3 +39,5 @@ extraConfigFiles:
         dir: /var/lib/milvus/etcd
     common:
       storageType: local
+      security:
+        authorizationEnabled: true

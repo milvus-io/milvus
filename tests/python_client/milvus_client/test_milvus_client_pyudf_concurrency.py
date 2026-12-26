@@ -38,8 +38,16 @@ def runtime_connection(minio_host, minio_bucket):
 def require_config(request, expected):
     endpoint = request.config.getoption("--pyudf-management-endpoint")
     assert endpoint, "This L3 selection requires its isolated runtime management endpoint"
+    token = request.config.getoption("--token")
+    auth = tuple(token.split(":", 1)) if token and ":" in token else None
     for key, value in expected.items():
-        response = requests.get(endpoint.rstrip("/") + "/management/config/get", params={"keys": key}, timeout=10)
+        response = requests.get(
+            endpoint.rstrip("/") + "/management/config/get",
+            params={"keys": key},
+            headers={"X-Milvus-Admin-Request": "true"},
+            auth=auth,
+            timeout=10,
+        )
         response.raise_for_status()
         assert response.json()["configs"][0]["value"] == str(value), response.json()
 
@@ -540,8 +548,16 @@ def test_pyudf_admission_queue_expiry_and_server_deadline(request, runtime_conne
         "function.pyUDF.server.maxConcurrentRPCs": "2",
         "function.pyUDF.rpcTimeout": "5s",
     }
+    token = request.config.getoption("--token")
+    auth = tuple(token.split(":", 1)) if token and ":" in token else None
     for key, value in expected.items():
-        response = requests.get(endpoint.rstrip("/") + "/management/config/get", params={"keys": key}, timeout=10)
+        response = requests.get(
+            endpoint.rstrip("/") + "/management/config/get",
+            params={"keys": key},
+            headers={"X-Milvus-Admin-Request": "true"},
+            auth=auth,
+            timeout=10,
+        )
         response.raise_for_status()
         assert response.json()["configs"][0]["value"] == value, response.json()
     client, storage, minio_bucket = runtime_connection
@@ -593,8 +609,13 @@ def test_pyudf_message_limit_and_repeated_input_deduplication(request, runtime_c
     """Check both message directions at 1 MiB, keeping precise scalar recovery controls."""
     endpoint = request.config.getoption("--pyudf-management-endpoint")
     assert endpoint, "Requires the isolated 1 MiB runtime profile"
+    token = request.config.getoption("--token")
     response = requests.get(
-        endpoint.rstrip("/") + "/management/config/get", params={"keys": "function.pyUDF.maxMessageBytes"}, timeout=10
+        endpoint.rstrip("/") + "/management/config/get",
+        params={"keys": "function.pyUDF.maxMessageBytes"},
+        headers={"X-Milvus-Admin-Request": "true"},
+        auth=tuple(token.split(":", 1)) if token and ":" in token else None,
+        timeout=10,
     )
     response.raise_for_status()
     assert response.json()["configs"][0]["value"] == "1048576", response.json()

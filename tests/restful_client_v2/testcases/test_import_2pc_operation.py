@@ -2303,6 +2303,14 @@ class TestImport2PCRestOperation(TestBase):
         }
         return rsp
 
+    @staticmethod
+    def _assert_nonexistent_import_job_rejected(rsp):
+        assert rsp["code"] != 0, rsp
+        # With RBAC disabled, DataCoord surfaces "not found"; with RBAC enabled,
+        # Proxy intentionally hides absent job existence behind ErrPrivilegeNotPermitted (1401).
+        msg = str(rsp).lower()
+        assert "not found" in msg or (rsp["code"] == 1401 and "not allowed to access import job" in msg), rsp
+
     @pytest.mark.tags(CaseLabel.L0)
     def test_import_2pc_rest_api_contract_smoke(self):
         """
@@ -4167,17 +4175,15 @@ class TestImport2PCRestOperation(TestBase):
         """
         target: nonexistent import job handling
         method: call commit and abort with a syntactically valid numeric job id that does not exist
-        expected: both APIs return non-zero business errors with a not-found reason
+        expected: both APIs return non-zero business errors (not-found without RBAC, or 1401 privilege-not-permitted with RBAC)
         """
         nonexistent_job_id = "922337203685477001"
 
         commit_rsp = self.import_job_client.commit_import_job(nonexistent_job_id)
-        assert commit_rsp["code"] != 0, commit_rsp
-        assert "not found" in str(commit_rsp).lower(), commit_rsp
+        self._assert_nonexistent_import_job_rejected(commit_rsp)
 
         abort_rsp = self.import_job_client.abort_import_job(nonexistent_job_id)
-        assert abort_rsp["code"] != 0, abort_rsp
-        assert "not found" in str(abort_rsp).lower(), abort_rsp
+        self._assert_nonexistent_import_job_rejected(abort_rsp)
 
     @pytest.mark.tags(CaseLabel.L0)
     def test_import_2pc_consecutive_manual_imports_accumulate_rows(self):
@@ -8619,8 +8625,7 @@ class TestImport2PCRestOperation(TestBase):
         assert progress_rsp["data"]["state"] == "Failed", progress_rsp
 
         nonexistent_commit_rsp = self.import_job_client.commit_import_job("922337203685477000")
-        assert nonexistent_commit_rsp["code"] != 0, nonexistent_commit_rsp
-        assert "not found" in str(nonexistent_commit_rsp).lower(), nonexistent_commit_rsp
+        self._assert_nonexistent_import_job_rejected(nonexistent_commit_rsp)
 
     @pytest.mark.tags(CaseLabel.L0)
     def test_import_2pc_failed_job_exposes_actionable_reason_and_no_visible_rows(self):
