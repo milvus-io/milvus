@@ -16,11 +16,15 @@
 
 #include "exec/expression/MembershipFilterExpr.h"
 
+#include <fmt/core.h>
+
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <type_traits>
+#include <utility>
 
 #include "common/Json.h"
 #include "exec/expression/ActiveRows.h"
@@ -94,13 +98,34 @@ VectorPtr
 PhyMembershipFilterExpr<LogicalExpr, ProbePolicy>::ExecVisitorImpl(
     EvalCtx& context) {
     auto* input = context.get_offset_input();
+    const auto& bitmap_input = context.get_bitmap_input();
 
-    // Index-only sealed field: no raw data to scan. DetermineExecPath()
-    // committed to ScalarIndex iff a reverse-lookup-capable index was
-    // selected; route the probe through it. If it did NOT, fail with a clear
-    // SegcoreError rather than reading zero rows and tripping the batch-size
-    // assertion. Field data being absent is a load/state condition, not the
-    // request's fault, so this is a System error and stays retriable.
+    if constexpr (kHoldsValues) {
+        // Given candidate rows are few. Reading them back from the index costs
+        // less than looking the whole set up, if the index can do it.
+        if (UseIndexCursor() &&
+            !(has_offset_input_ &&
+              selected_index_entry_->caps.cheap_value_lookup)) {
+            return ExecPredicateIndex<T>(context);
+        }
+        // Other conditions may have left few rows to test. Suppose that they leave
+        // the same share of the batches to come.
+        const int64_t batch =
+            has_offset_input_ ? input->size() : GetNextBatchSize();
+        const int64_t rows =
+            bitmap_input.empty() ? batch : bitmap_input.count();
+        const int64_t left = has_offset_input_
+                                 ? 0
+                                 : active_count_ - GetCurrentPosition() - batch;
+        probe_.PrepareRowProbe(rows, batch == 0 ? 0 : rows * left / batch);
+    }
+
+    // DetermineExecPath() chose an index: read the values of the rows back from
+    // it and probe those. A sealed field with neither raw data nor a usable
+    // index fails with a clear SegcoreError rather than reading zero rows and
+    // tripping the batch-size assertion. Field data being absent is a
+    // load/state condition, not the request's fault, so this is a System error
+    // and stays retriable.
     if (UseIndexCursor()) {
         return ExecVisitorImplForIndex<T>(context);
     }
@@ -108,15 +133,17 @@ PhyMembershipFilterExpr<LogicalExpr, ProbePolicy>::ExecVisitorImpl(
         ThrowInfo(
             FieldNotLoaded,
             "{} cannot evaluate field {}: raw field data is not loaded and "
-            "no scalar index with a cheap per-row reverse lookup is available "
-            "(a BITMAP index without its offset cache is excluded because it "
-            "reverse-looks-up in O(cardinality) per row; load the raw field "
-            "data or set queryNode.indexOffsetCacheEnabled=true)",
+            "no scalar index {}",
             ProbePolicy::kKindName,
-            field_id_.get());
+            field_id_.get(),
+            kHoldsValues
+                ? "can look the values up"
+                : "with a cheap per-row reverse lookup is available "
+                  "(a BITMAP index without its offset cache is excluded "
+                  "because it reverse-looks-up in O(cardinality) per row; load "
+                  "the raw field data or set "
+                  "queryNode.indexOffsetCacheEnabled=true)");
     }
-
-    const auto& bitmap_input = context.get_bitmap_input();
 
     auto next_batch_size = GetNextRealBatchSize(input, false);
     if (!next_batch_size.has_value()) {
@@ -196,7 +223,7 @@ template <typename T>
 VectorPtr
 PhyMembershipFilterExpr<LogicalExpr, ProbePolicy>::ExecVisitorImplForIndex(
     EvalCtx& context) {
-    // Index-only path: recover each value from the selected index's typed
+    // Index path: recover each value from the selected index's typed
     // value-lookup reader and probe it exactly as the raw-data path would,
     // reusing the framework's mask-aware reverse-lookup helper. An empty
     // candidate mask degenerates to the unmasked behavior, so one code path
@@ -254,12 +281,8 @@ PhyMembershipFilterExpr<LogicalExpr, ProbePolicy>::ExecVisitorImplForIndex(
 
     int64_t processed_size;
     if (has_offset_input_) {
-        processed_size = ProcessDataByOffsetsWithMask<T>(execute_sub_batch,
-                                                         std::nullptr_t{},
-                                                         input,
-                                                         res,
-                                                         valid_res,
-                                                         bitmap_input);
+        processed_size = ProcessIndexLookupByOffsetsWithMask<T>(
+            execute_sub_batch, input, res, valid_res, bitmap_input);
     } else {
         // No offset input: reverse-look-up the contiguous global row range
         // [current_index_chunk_pos_, +real_batch_size) for this batch, without
@@ -284,6 +307,45 @@ PhyMembershipFilterExpr<LogicalExpr, ProbePolicy>::ExecVisitorImplForIndex(
                processed_size,
                real_batch_size);
     return res_vec;
+}
+
+template <typename LogicalExpr, typename ProbePolicy>
+template <typename T>
+VectorPtr
+PhyMembershipFilterExpr<LogicalExpr, ProbePolicy>::ExecPredicateIndex(
+    EvalCtx& context) {
+    auto* input = context.get_offset_input();
+    const auto batch_size = GetNextRealBatchSize(input, false);
+    if (!batch_size.has_value()) {
+        return nullptr;
+    }
+    if (cached_result_ == nullptr) {
+        const auto* reader = PredicateReader<T>();
+        AssertInfo(reader != nullptr && null_reader_ != nullptr,
+                   "selected index cannot look up the values of field {}",
+                   field_id_.get());
+        const auto& values = probe_.template Values<T>();
+        auto hits = std::make_shared<TargetBitmap>(
+            reader->In(values.size(), values.data()));
+        auto valid = std::make_shared<TargetBitmap>(null_reader_->IsNotNull());
+        AssertInfo(
+            hits->size() == active_count_ && valid->size() == active_count_,
+            "index covers {} rows of {}",
+            hits->size(),
+            active_count_);
+        cached_result_ = std::move(hits);
+        cached_valid_result_ = std::move(valid);
+    }
+    if (has_offset_input_) {
+        return GatherCachedResultByOffsets(
+            *cached_result_, *cached_valid_result_, *input);
+    }
+    auto result = MoveOrSliceBitmap(*cached_result_,
+                                    *cached_valid_result_,
+                                    current_index_chunk_pos_,
+                                    *batch_size);
+    MoveCursor();
+    return result;
 }
 
 template <typename LogicalExpr, typename ProbePolicy>
@@ -408,12 +470,45 @@ PhyMembershipFilterExpr<LogicalExpr, ProbePolicy>::ExecVisitorImplJson(
     return res_vec;
 }
 
-// The two kinds of the membership family. The aliases keep the historical
-// class names so factory construction strings and logs stay stable.
+// The bloom and roaring aliases keep the historical class names so factory
+// construction strings and logs stay stable.
 template class PhyMembershipFilterExpr<milvus::expr::BloomFilterExpr,
                                        BloomMembershipProbe>;
 template class PhyMembershipFilterExpr<milvus::expr::RoaringFilterExpr,
                                        RoaringMembershipProbe>;
+template class PhyMembershipFilterExpr<milvus::expr::ValueSetExpr,
+                                       ValueSetProbe>;
 
 }  // namespace exec
+
+std::string
+expr::ValueSetExpr::ToString() const {
+    // The values are user data and can be tens of megabytes.
+    return fmt::format("ValueSetExpr:[Column: {}, Values: {}]",
+                       column_.ToString(),
+                       values_->size());
+}
+
+void
+expr::ValueSetExpr::GatherInfo(ExprInfo& info) const {
+    auto& gathered = info.field_id_to_values[column_.field_id_.get()];
+    if (values_->size() == 0) {
+        return;
+    }
+    const auto gather = [&](size_t i) {
+        proto::plan::GenericValue value;
+        if (values_->type() == ValueSet::Type::Int64) {
+            value.set_int64_val(values_->ints()[i]);
+        } else {
+            value.set_string_val(std::string(values_->strings()[i]));
+        }
+        gathered.insert(std::move(value));
+    };
+    // The vector index only tells one value from several, so the two ends stand
+    // for the whole set.
+    gather(0);
+    if (values_->size() > 1) {
+        gather(values_->size() - 1);
+    }
+}
 }  // namespace milvus

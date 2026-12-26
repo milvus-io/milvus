@@ -24,6 +24,7 @@
 #include <memory>
 #include <random>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "index/scalar/sort/IndexStructure.h"
@@ -276,11 +277,13 @@ TEST(SortedStringMembershipTest, BorrowedViewsAndScanOracle) {
                 if (order == 2)
                     std::reverse(queries.begin(), queries.end());
                 const auto original = queries;
+                const std::vector<std::string_view> views(queries.begin(),
+                                                          queries.end());
                 std::vector<int> visits(size);
                 detail::VisitSortedStringMatches(
                     size,
                     n,
-                    n ? queries.data() : nullptr,
+                    n ? views.data() : nullptr,
                     [&](size_t i) { return std::string_view(dictionary[i]); },
                     [&](size_t i) { ++visits[i]; });
                 for (size_t i = 0; i < size; ++i) {
@@ -294,6 +297,38 @@ TEST(SortedStringMembershipTest, BorrowedViewsAndScanOracle) {
             }
         }
     }
+}
+
+TEST(SortedMembershipTest, OrderedQueriesCopiesOnlyWhatIsNotInOrder) {
+    const auto check = []<typename T>(const std::vector<T>& values,
+                                      const std::vector<T>& expected,
+                                      bool copies) {
+        std::unique_ptr<T[]> copy;
+        const auto queries =
+            detail::OrderedQueries(values.size(), values.data(), copy);
+        EXPECT_TRUE(std::equal(
+            queries.begin(), queries.end(), expected.begin(), expected.end()));
+        EXPECT_EQ(copy != nullptr, copies);
+        EXPECT_EQ(queries.data() == values.data(), !copies);
+    };
+    check(std::vector<int64_t>{7}, {7}, false);
+    check(std::vector<int64_t>{-5, 0, 7}, {-5, 0, 7}, false);
+    check(std::vector<int64_t>{-5, 7, 7}, {-5, 7}, true);
+    check(std::vector<int64_t>{7, 0, -5}, {-5, 0, 7}, true);
+    check(std::vector<std::string_view>{"", "a", "\x80"},
+          {"", "a", "\x80"},
+          false);
+    check(std::vector<std::string_view>{"b", "a", "b"}, {"a", "b"}, true);
+    // NaN is never handed on, not even alone, where nothing is out of order.
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    const double inf = std::numeric_limits<double>::infinity();
+    check(std::vector<double>{-inf, 0.0, inf}, {-inf, 0.0, inf}, false);
+    check(std::vector<double>{nan}, {}, true);
+    check(std::vector<double>{nan, nan}, {}, true);
+    check(std::vector<double>{nan, 1.0}, {1.0}, true);
+    check(std::vector<double>{1.0, nan}, {1.0}, true);
+    check(std::vector<double>{1.0, nan, 2.0}, {1.0, 2.0}, true);
+    check(std::vector<double>{-0.0, 0.0}, {0.0}, true);
 }
 
 TEST(SortedMembershipTest, ValidatorSeesOutOfOrderEntriesInBoundRange) {

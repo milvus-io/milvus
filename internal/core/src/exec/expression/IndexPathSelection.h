@@ -129,6 +129,10 @@ struct ExprIndexRequirement {
     // require an element-domain index (`caps.nested == true`). Legacy
     // row-domain indexes must not be selected and must fall back to RawData.
     bool require_nested{false};
+
+    // Consider only indexes of this family (index/Families.h); empty means any.
+    // For expressions whose cost depends on how the index looks values up.
+    std::string_view family;
 };
 
 struct ExecPathDecision {
@@ -526,6 +530,9 @@ DetermineExecPath(const ExprIndexRequirement& req,
         }
         const bool needs_refine =
             index_path_detail::NeedsCandidateRefine(req, entry);
+        if (!req.family.empty() && entry.family != req.family) {
+            continue;
+        }
         if (!index_path_detail::PathMatches(req, entry)) {
             continue;
         }

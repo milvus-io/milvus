@@ -11,12 +11,14 @@
 
 #include <arrow/api.h>
 #include <arrow/c/bridge.h>
+#include <folly/ScopeGuard.h>
 #include <gtest/gtest.h>
 #include <stdlib.h>
 
 #include <chrono>
 #include <map>
 #include <memory>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -24,6 +26,7 @@
 #include "common/Common.h"
 #include "common/Consts.h"
 #include "common/Schema.h"
+#include "futures/Executor.h"
 #include "futures/future_c.h"
 #include "knowhere/comp/index_param.h"
 #include "pb/plan.pb.h"
@@ -46,10 +49,12 @@ class BoostScoreCTest : public testing::Test {
                                           milvus::DataType::VECTOR_FLOAT,
                                           16,
                                           knowhere::metric::L2);
-        auto pk_fid = schema_->AddDebugField("pk", milvus::DataType::INT64);
-        schema_->set_primary_field_id(pk_fid);
+        pk_fid_ = schema_->AddDebugField("pk", milvus::DataType::INT64);
+        schema_->set_primary_field_id(pk_fid_);
 
         auto raw_data = milvus::segcore::DataGen(schema_, 100);
+        const auto pks = raw_data.get_col<int64_t>(pk_fid_);
+        pks_.assign(pks.begin(), pks.end());
         segment_ = CreateSealedWithFieldDataLoaded(schema_, raw_data);
 
         milvus::proto::plan::PlanNode plan_node;
@@ -70,6 +75,19 @@ class BoostScoreCTest : public testing::Test {
         scorer.set_weight(weight);
         scorer.set_type(milvus::proto::plan::FunctionType::FunctionTypeWeight);
         return scorer;
+    }
+
+    using ScorerHandle = std::unique_ptr<void, decltype(&DeleteScorer)>;
+
+    ScorerHandle
+    Parse(const milvus::proto::plan::ScoreFunction& function,
+          milvus::query::Plan* plan) {
+        const auto blob = function.SerializeAsString();
+        CScorer scorer = nullptr;
+        auto status = CreateScorer(
+            static_cast<CSearchPlan>(plan), blob.data(), blob.size(), &scorer);
+        EXPECT_EQ(status.error_code, milvus::Success) << status.error_msg;
+        return {scorer, DeleteScorer};
     }
 
     std::shared_ptr<arrow::Array>
@@ -113,14 +131,14 @@ class BoostScoreCTest : public testing::Test {
 
     milvus::SchemaPtr schema_;
     milvus::FieldId vec_fid_;
+    milvus::FieldId pk_fid_;
+    std::vector<int64_t> pks_;
     std::unique_ptr<milvus::segcore::SegmentSealed> segment_;
     std::unique_ptr<milvus::query::Plan> plan_;
 };
 
 TEST_F(BoostScoreCTest, ComputeScorerScoresSync) {
-    auto scorer = MakeWeightScorer(2.0F);
-    std::string scorer_blob;
-    ASSERT_TRUE(scorer.SerializeToString(&scorer_blob));
+    const auto scorer = Parse(MakeWeightScorer(2.0F), plan_.get());
 
     auto offsets = MakeOffsets({0, 1, 2});
     ArrowArray offset_array{};
@@ -135,8 +153,7 @@ TEST_F(BoostScoreCTest, ComputeScorerScoresSync) {
     auto status = ComputeScorerScoresOnOffsetChunks(
         static_cast<CSegmentInterface>(segment_.get()),
         static_cast<CSearchPlan>(plan_.get()),
-        scorer_blob.data(),
-        scorer_blob.size(),
+        scorer.get(),
         &offset_array,
         &offset_schema,
         1,
@@ -157,9 +174,7 @@ TEST_F(BoostScoreCTest, ComputeScorerScoresSync) {
 }
 
 TEST_F(BoostScoreCTest, ComputeScorerScoresAsync) {
-    auto scorer = MakeWeightScorer(3.0F);
-    std::string scorer_blob;
-    ASSERT_TRUE(scorer.SerializeToString(&scorer_blob));
+    const auto scorer = Parse(MakeWeightScorer(3.0F), plan_.get());
 
     auto offsets = MakeOffsets({0, 1, 2});
     ArrowArray offset_array{};
@@ -174,8 +189,7 @@ TEST_F(BoostScoreCTest, ComputeScorerScoresAsync) {
     auto future = AsyncComputeScorerScoresOnOffsetChunks(
         static_cast<CSegmentInterface>(segment_.get()),
         static_cast<CSearchPlan>(plan_.get()),
-        scorer_blob.data(),
-        scorer_blob.size(),
+        scorer.get(),
         &offset_array,
         &offset_schema,
         1,
@@ -214,13 +228,11 @@ TEST_F(BoostScoreCTest, AsyncPreflightFailureReturnsDestroyableFuture) {
     auto has_scores = std::make_unique<bool[]>(1);
     float* score_chunks[] = {scores.data()};
     bool* has_score_chunks[] = {has_scores.get()};
-    const char invalid_scorer_blob[] = {static_cast<char>(0xff), 0x01};
 
     auto future = AsyncComputeScorerScoresOnOffsetChunks(
         static_cast<CSegmentInterface>(segment_.get()),
         static_cast<CSearchPlan>(plan_.get()),
-        invalid_scorer_blob,
-        sizeof(invalid_scorer_blob),
+        /*scorer=*/nullptr,
         &offset_array,
         &offset_schema,
         1,
@@ -251,9 +263,7 @@ TEST_F(BoostScoreCTest, AsyncPreflightFailureReturnsDestroyableFuture) {
 }
 
 TEST_F(BoostScoreCTest, ValidateRequiredInputs) {
-    auto scorer = MakeWeightScorer(2.0F);
-    std::string scorer_blob;
-    ASSERT_TRUE(scorer.SerializeToString(&scorer_blob));
+    const auto scorer = Parse(MakeWeightScorer(2.0F), plan_.get());
 
     auto offsets = MakeOffsets({0});
     ArrowArray offset_array{};
@@ -268,8 +278,7 @@ TEST_F(BoostScoreCTest, ValidateRequiredInputs) {
     auto status =
         ComputeScorerScoresOnOffsetChunks(nullptr,
                                           static_cast<CSearchPlan>(plan_.get()),
-                                          scorer_blob.data(),
-                                          scorer_blob.size(),
+                                          scorer.get(),
                                           &offset_array,
                                           &offset_schema,
                                           1,
@@ -288,8 +297,7 @@ TEST_F(BoostScoreCTest, ValidateRequiredInputs) {
     status = ComputeScorerScoresOnOffsetChunks(
         static_cast<CSegmentInterface>(segment_.get()),
         nullptr,
-        scorer_blob.data(),
-        scorer_blob.size(),
+        scorer.get(),
         &offset_array,
         &offset_schema,
         1,
@@ -309,7 +317,6 @@ TEST_F(BoostScoreCTest, ValidateRequiredInputs) {
         static_cast<CSegmentInterface>(segment_.get()),
         static_cast<CSearchPlan>(plan_.get()),
         nullptr,
-        scorer_blob.size(),
         &offset_array,
         &offset_schema,
         1,
@@ -321,43 +328,212 @@ TEST_F(BoostScoreCTest, ValidateRequiredInputs) {
         has_score_chunks);
     EXPECT_NE(status.error_code, milvus::Success);
     ASSERT_NE(status.error_msg, nullptr);
-    EXPECT_NE(std::string(status.error_msg).find("score function is null"),
-              std::string::npos);
-    FreeStatus(&status);
-
-    status = ComputeScorerScoresOnOffsetChunks(
-        static_cast<CSegmentInterface>(segment_.get()),
-        static_cast<CSearchPlan>(plan_.get()),
-        scorer_blob.data(),
-        0,
-        &offset_array,
-        &offset_schema,
-        1,
-        milvus::MAX_TIMESTAMP,
-        0,
-        0,
-        0,
-        score_chunks,
-        has_score_chunks);
-    EXPECT_NE(status.error_code, milvus::Success);
-    ASSERT_NE(status.error_msg, nullptr);
-    EXPECT_NE(std::string(status.error_msg).find("score function is empty"),
+    EXPECT_NE(std::string(status.error_msg).find("scorer is null"),
               std::string::npos);
     FreeStatus(&status);
 
     ReleaseArrow(&offset_array, &offset_schema);
 }
 
+TEST_F(BoostScoreCTest, CreateScorerRejectsInvalidInput) {
+    const auto blob = MakeWeightScorer(2.0F).SerializeAsString();
+    auto random = MakeWeightScorer(2.0F);
+    random.set_type(milvus::proto::plan::FunctionType::FunctionTypeRandom);
+    auto* seed = random.add_params();
+    seed->set_key("seed");
+    seed->set_value("not a number");
+    const auto bad_seed = random.SerializeAsString();
+    const std::string malformed = "\xff\x01";
+    auto* plan = static_cast<CSearchPlan>(plan_.get());
+    struct Case {
+        CSearchPlan plan;
+        const void* data;
+        size_t size;
+        int code;
+        const char* message;
+    };
+    for (const auto& [case_plan, data, size, code, message] :
+         std::vector<Case>{{nullptr,
+                            blob.data(),
+                            blob.size(),
+                            milvus::UnexpectedError,
+                            "search plan is null"},
+                           {plan,
+                            nullptr,
+                            blob.size(),
+                            milvus::UnexpectedError,
+                            "score function is null"},
+                           {plan,
+                            blob.data(),
+                            0,
+                            milvus::UnexpectedError,
+                            "score function is empty"},
+                           {plan,
+                            malformed.data(),
+                            malformed.size(),
+                            milvus::UnexpectedError,
+                            "failed to parse score function"},
+                           // A mistake in the request keeps its code.
+                           {plan,
+                            bad_seed.data(),
+                            bad_seed.size(),
+                            milvus::InvalidParameter,
+                            "random seed"}}) {
+        CScorer scorer = nullptr;
+        auto status = CreateScorer(case_plan, data, size, &scorer);
+        EXPECT_EQ(status.error_code, code) << message;
+        ASSERT_NE(status.error_msg, nullptr);
+        EXPECT_NE(std::string(status.error_msg).find(message),
+                  std::string::npos)
+            << status.error_msg;
+        EXPECT_EQ(scorer, nullptr);
+        FreeStatus(&status);
+    }
+}
+
+// A new scorer often gets the memory of a deleted one. Without a seed it uses 0, not
+// the seed that is left there.
+TEST_F(BoostScoreCTest, MissingSeedIsZero) {
+    const auto scores_with = [&](const char* seed) {
+        auto function = MakeWeightScorer(2.0F);
+        function.set_type(
+            milvus::proto::plan::FunctionType::FunctionTypeRandom);
+        if (seed != nullptr) {
+            auto* param = function.add_params();
+            param->set_key("seed");
+            param->set_value(seed);
+        }
+        const auto scorer = Parse(function, plan_.get());
+
+        ArrowArray offset_array{};
+        ArrowSchema offset_schema{};
+        ExportOffsets(MakeOffsets({0, 1, 2}), &offset_array, &offset_schema);
+        std::vector<float> scores(3);
+        auto has_scores = std::make_unique<bool[]>(3);
+        float* score_chunks[] = {scores.data()};
+        bool* has_score_chunks[] = {has_scores.get()};
+        auto status = ComputeScorerScoresOnOffsetChunks(
+            static_cast<CSegmentInterface>(segment_.get()),
+            static_cast<CSearchPlan>(plan_.get()),
+            scorer.get(),
+            &offset_array,
+            &offset_schema,
+            1,
+            milvus::MAX_TIMESTAMP,
+            0,
+            0,
+            0,
+            score_chunks,
+            has_score_chunks);
+        EXPECT_EQ(status.error_code, milvus::Success) << status.error_msg;
+        FreeStatus(&status);
+        ReleaseArrow(&offset_array, &offset_schema);
+        return scores;
+    };
+    const auto zero = scores_with("0");
+    EXPECT_NE(scores_with("1"), zero);
+    EXPECT_EQ(scores_with(nullptr), zero);
+}
+
+// The segments of a search score at the same time and with the same scorer. A
+// computation that has been started also outlives the scorer.
+TEST_F(BoostScoreCTest, ComputationsShareOneScorer) {
+    auto* executor = milvus::futures::getSearchCPUExecutor();
+    const auto threads = executor->numThreads();
+    executor->setNumThreads(8);
+    const auto restore =
+        folly::makeGuard([&] { executor->setNumThreads(threads); });
+
+    std::set<int64_t> members;
+    for (size_t row = 0; row < pks_.size(); row += 3) {
+        members.insert(pks_[row]);
+    }
+    const std::vector<int64_t> values(members.begin(), members.end());
+    const auto bytes = [](auto value) {
+        return std::string(reinterpret_cast<const char*>(&value),
+                           sizeof(value));
+    };
+    // MVS1, see common/ValueSet.h.
+    auto blob = "MVS1" + bytes(uint16_t{1}) + bytes(uint16_t{1}) +
+                bytes(uint64_t{values.size()}) +
+                bytes(uint64_t{values.size() * sizeof(int64_t)}) +
+                bytes(uint64_t{0});
+    blob.append(reinterpret_cast<const char*>(values.data()),
+                values.size() * sizeof(int64_t));
+    auto function = MakeWeightScorer(2.0F);
+    auto* set = function.mutable_filter()->mutable_value_set_expr();
+    set->mutable_column_info()->set_field_id(pk_fid_.get());
+    set->mutable_column_info()->set_data_type(
+        milvus::proto::schema::DataType::Int64);
+    set->set_value_blob(blob);
+    auto scorer = Parse(function, plan_.get());
+
+    struct Computation {
+        std::vector<int64_t> rows;
+        ArrowArray offset_array{};
+        ArrowSchema offset_schema{};
+        std::vector<float> scores;
+        std::unique_ptr<bool[]> has_scores;
+        float* score_chunk;
+        bool* has_score_chunk;
+        CFuture* future;
+    };
+    std::vector<Computation> computations(16);
+    for (size_t i = 0; i < computations.size(); ++i) {
+        auto& computation = computations[i];
+        for (size_t row = i; row < pks_.size(); row += 1 + i % 5) {
+            computation.rows.push_back(static_cast<int64_t>(row));
+        }
+        ExportOffsets(MakeOffsets(computation.rows),
+                      &computation.offset_array,
+                      &computation.offset_schema);
+        computation.scores.resize(computation.rows.size());
+        computation.has_scores =
+            std::make_unique<bool[]>(computation.rows.size());
+        computation.score_chunk = computation.scores.data();
+        computation.has_score_chunk = computation.has_scores.get();
+        computation.future = AsyncComputeScorerScoresOnOffsetChunks(
+            static_cast<CSegmentInterface>(segment_.get()),
+            static_cast<CSearchPlan>(plan_.get()),
+            scorer.get(),
+            &computation.offset_array,
+            &computation.offset_schema,
+            1,
+            milvus::MAX_TIMESTAMP,
+            0,
+            0,
+            0,
+            &computation.score_chunk,
+            &computation.has_score_chunk);
+        ASSERT_NE(computation.future, nullptr);
+    }
+    scorer.reset();
+
+    for (auto& computation : computations) {
+        while (!future_is_ready(computation.future)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        void* result = nullptr;
+        auto status = future_leak_and_get(computation.future, &result);
+        EXPECT_EQ(status.error_code, milvus::Success) << status.error_msg;
+        FreeStatus(&status);
+        future_destroy(computation.future);
+        for (size_t i = 0; i < computation.rows.size(); ++i) {
+            const bool member = members.contains(pks_[computation.rows[i]]);
+            EXPECT_EQ(computation.has_scores[i], member);
+            EXPECT_FLOAT_EQ(computation.scores[i], member ? 2.0F : 0.0F);
+        }
+        ReleaseArrow(&computation.offset_array, &computation.offset_schema);
+    }
+}
+
 TEST_F(BoostScoreCTest, ZeroChunksSucceedsWithoutOutputBuffers) {
-    auto scorer = MakeWeightScorer(2.0F);
-    std::string scorer_blob;
-    ASSERT_TRUE(scorer.SerializeToString(&scorer_blob));
+    const auto scorer = Parse(MakeWeightScorer(2.0F), plan_.get());
 
     auto status = ComputeScorerScoresOnOffsetChunks(
         static_cast<CSegmentInterface>(segment_.get()),
         static_cast<CSearchPlan>(plan_.get()),
-        scorer_blob.data(),
-        scorer_blob.size(),
+        scorer.get(),
         nullptr,
         nullptr,
         0,
@@ -371,9 +547,7 @@ TEST_F(BoostScoreCTest, ZeroChunksSucceedsWithoutOutputBuffers) {
 }
 
 TEST_F(BoostScoreCTest, RejectInvalidOffsetChunks) {
-    auto scorer = MakeWeightScorer(2.0F);
-    std::string scorer_blob;
-    ASSERT_TRUE(scorer.SerializeToString(&scorer_blob));
+    const auto scorer = Parse(MakeWeightScorer(2.0F), plan_.get());
 
     arrow::Int32Builder int32_builder;
     ASSERT_TRUE(int32_builder.Append(1).ok());
@@ -391,8 +565,7 @@ TEST_F(BoostScoreCTest, RejectInvalidOffsetChunks) {
     auto status = ComputeScorerScoresOnOffsetChunks(
         static_cast<CSegmentInterface>(segment_.get()),
         static_cast<CSearchPlan>(plan_.get()),
-        scorer_blob.data(),
-        scorer_blob.size(),
+        scorer.get(),
         &int32_offset_array,
         &int32_offset_schema,
         1,
@@ -427,8 +600,7 @@ TEST_F(BoostScoreCTest, RejectInvalidOffsetChunks) {
     status = ComputeScorerScoresOnOffsetChunks(
         static_cast<CSegmentInterface>(segment_.get()),
         static_cast<CSearchPlan>(plan_.get()),
-        scorer_blob.data(),
-        scorer_blob.size(),
+        scorer.get(),
         &null_offset_array,
         &null_offset_schema,
         1,
@@ -510,7 +682,7 @@ TEST_F(BoostScoreCTest, NonNativeFilterScoresAllChunks) {
     query_info->set_search_params(R"({"nprobe": 10})");
     auto plan = milvus::query::CreateSearchPlanFromPlanNode(schema, plan_node);
 
-    auto scorer = MakeWeightScorer(2.0F);
+    auto function = MakeWeightScorer(2.0F);
     auto column_info = milvus::test::GenColumnInfo(
         101, milvus::proto::schema::DataType::VarChar, false, false);
     std::string query = "football";
@@ -520,9 +692,8 @@ TEST_F(BoostScoreCTest, NonNativeFilterScoresAllChunks) {
     auto slop = milvus::test::GenGenericValue(static_cast<int64_t>(0));
     unary_range_expr->add_extra_values()->CopyFrom(*slop);
     delete slop;
-    scorer.mutable_filter()->set_allocated_unary_range_expr(unary_range_expr);
-    std::string scorer_blob;
-    ASSERT_TRUE(scorer.SerializeToString(&scorer_blob));
+    function.mutable_filter()->set_allocated_unary_range_expr(unary_range_expr);
+    const auto scorer = Parse(function, plan.get());
 
     // Two offset chunks, both mixing matching and non-matching rows; the
     // second one reaches past the first expression batch.
@@ -550,8 +721,7 @@ TEST_F(BoostScoreCTest, NonNativeFilterScoresAllChunks) {
     auto status = ComputeScorerScoresOnOffsetChunks(
         static_cast<CSegmentInterface>(segment.get()),
         static_cast<CSearchPlan>(plan.get()),
-        scorer_blob.data(),
-        scorer_blob.size(),
+        scorer.get(),
         offset_arrays.data(),
         offset_schemas.data(),
         num_chunks,
@@ -639,7 +809,7 @@ TEST_F(BoostScoreCTest, AllEmptyChunksSkipNonNativeFilter) {
     query_info->set_search_params(R"({"nprobe": 10})");
     auto plan = milvus::query::CreateSearchPlanFromPlanNode(schema, plan_node);
 
-    auto scorer = MakeWeightScorer(2.0F);
+    auto function = MakeWeightScorer(2.0F);
     auto column_info = milvus::test::GenColumnInfo(
         101, milvus::proto::schema::DataType::VarChar, false, false);
     std::string query = "football";
@@ -649,9 +819,8 @@ TEST_F(BoostScoreCTest, AllEmptyChunksSkipNonNativeFilter) {
     auto slop = milvus::test::GenGenericValue(static_cast<int64_t>(0));
     unary_range_expr->add_extra_values()->CopyFrom(*slop);
     delete slop;
-    scorer.mutable_filter()->set_allocated_unary_range_expr(unary_range_expr);
-    std::string scorer_blob;
-    ASSERT_TRUE(scorer.SerializeToString(&scorer_blob));
+    function.mutable_filter()->set_allocated_unary_range_expr(unary_range_expr);
+    const auto scorer = Parse(function, plan.get());
 
     // Two chunks, both empty -- exactly what the Go path hands over when no
     // row of this segment needs a boost score.
@@ -668,8 +837,7 @@ TEST_F(BoostScoreCTest, AllEmptyChunksSkipNonNativeFilter) {
     auto status = ComputeScorerScoresOnOffsetChunks(
         static_cast<CSegmentInterface>(segment.get()),
         static_cast<CSearchPlan>(plan.get()),
-        scorer_blob.data(),
-        scorer_blob.size(),
+        scorer.get(),
         offset_arrays.data(),
         offset_schemas.data(),
         num_chunks,
@@ -700,8 +868,7 @@ TEST_F(BoostScoreCTest, AllEmptyChunksSkipNonNativeFilter) {
     status = ComputeScorerScoresOnOffsetChunks(
         static_cast<CSegmentInterface>(segment.get()),
         static_cast<CSearchPlan>(plan.get()),
-        scorer_blob.data(),
-        scorer_blob.size(),
+        scorer.get(),
         &offset_array,
         &offset_schema,
         1,

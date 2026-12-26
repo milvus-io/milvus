@@ -40,6 +40,7 @@ import "C"
 import (
 	"context"
 	"runtime"
+	"sync"
 	"unsafe"
 
 	"github.com/apache/arrow/go/v17/arrow"
@@ -52,6 +53,67 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
+
+// parsedScorers holds the parsed score functions of a search request. The segments
+// of the search share them, because the filter of a score function can hold sets of
+// many megabytes, and parsing it decodes them.
+type parsedScorers struct {
+	mu      sync.Mutex
+	scorers map[*planpb.ScoreFunction]parsedScorer
+}
+
+type parsedScorer struct {
+	scorer C.CScorer
+	err    error
+}
+
+// get parses the score function when the first segment asks for it. Segments that
+// ask in the meantime wait for the result, which can be an error. A scorer is valid
+// until release.
+func (p *parsedScorers) get(plan *SearchPlan, scoreFunction *planpb.ScoreFunction) (C.CScorer, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	parsed, ok := p.scorers[scoreFunction]
+	if !ok {
+		parsed.scorer, parsed.err = parseScorer(plan, scoreFunction)
+		if p.scorers == nil {
+			p.scorers = make(map[*planpb.ScoreFunction]parsedScorer)
+		}
+		p.scorers[scoreFunction] = parsed
+	}
+	return parsed.scorer, parsed.err
+}
+
+func (p *parsedScorers) release() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, parsed := range p.scorers {
+		if parsed.scorer != nil {
+			deleteScorer(unsafe.Pointer(parsed.scorer))
+		}
+	}
+	p.scorers = nil
+}
+
+func deleteScorer(scorer unsafe.Pointer) {
+	C.DeleteScorer(C.CScorer(scorer))
+}
+
+func parseScorer(plan *SearchPlan, scoreFunction *planpb.ScoreFunction) (C.CScorer, error) {
+	blob, err := proto.Marshal(scoreFunction)
+	if err != nil {
+		return nil, merr.Wrap(err, "failed to marshal score function")
+	}
+	if len(blob) == 0 {
+		return nil, merr.WrapErrParameterInvalidMsg("empty score function")
+	}
+	var scorer C.CScorer
+	status := C.CreateScorer(plan.cSearchPlan, unsafe.Pointer(&blob[0]), C.int64_t(len(blob)), &scorer)
+	if err := ConsumeCStatusIntoError(&status); err != nil {
+		return nil, merr.Wrap(err, "failed to create scorer")
+	}
+	return scorer, nil
+}
 
 func ComputeScorerScoresOnChunkedOffsets(segment CSegment, searchReq *SearchRequest, scoreFunction *planpb.ScoreFunction, offsets *arrow.Chunked) (*arrow.Chunked, error) {
 	return computeScorerScoresOnChunkedOffsets(context.Background(), segment, searchReq, scoreFunction, offsets, false)
@@ -78,18 +140,15 @@ func computeScorerScoresOnChunkedOffsets(ctx context.Context, segment CSegment, 
 		return nil, merr.WrapErrParameterInvalidMsg("offset column must be Int64, got %s", offsets.DataType())
 	}
 
-	scoreFunctionBlob, err := proto.Marshal(scoreFunction)
-	if err != nil {
-		return nil, merr.Wrap(err, "failed to marshal score function")
-	}
-	if len(scoreFunctionBlob) == 0 {
-		return nil, merr.WrapErrParameterInvalidMsg("empty score function")
-	}
-
 	numChunks := len(offsets.Chunks())
 	scoreArrays := make([]arrow.Array, numChunks)
 	if numChunks == 0 {
 		return arrow.NewChunked(arrow.PrimitiveTypes.Float32, scoreArrays), nil
+	}
+
+	scorer, err := searchReq.scorers.get(searchReq.plan, scoreFunction)
+	if err != nil {
+		return nil, err
 	}
 
 	offsetArrays := make([]C.struct_ArrowArray, numChunks)
@@ -157,8 +216,6 @@ func computeScorerScoresOnChunkedOffsets(ctx context.Context, segment CSegment, 
 
 	cSegment := C.CSegmentInterface(segment.RawPointer())
 	cPlan := searchReq.plan.cSearchPlan
-	scoreFunctionPtr := unsafe.Pointer(&scoreFunctionBlob[0])
-	scoreFunctionSize := C.int64_t(len(scoreFunctionBlob))
 	offsetArrayPtr := &offsetArrays[0]
 	offsetSchemaPtr := &offsetSchemas[0]
 	numChunk := C.int64_t(numChunks)
@@ -175,8 +232,7 @@ func computeScorerScoresOnChunkedOffsets(ctx context.Context, segment CSegment, 
 				return (cgo.CFuturePtr)(C.AsyncComputeScorerScoresOnOffsetChunks(
 					cSegment,
 					cPlan,
-					scoreFunctionPtr,
-					scoreFunctionSize,
+					scorer,
 					offsetArrayPtr,
 					offsetSchemaPtr,
 					numChunk,
@@ -198,8 +254,7 @@ func computeScorerScoresOnChunkedOffsets(ctx context.Context, segment CSegment, 
 		status := C.ComputeScorerScoresOnOffsetChunks(
 			cSegment,
 			cPlan,
-			scoreFunctionPtr,
-			scoreFunctionSize,
+			scorer,
 			offsetArrayPtr,
 			offsetSchemaPtr,
 			numChunk,
@@ -237,7 +292,6 @@ func computeScorerScoresOnChunkedOffsets(ctx context.Context, segment CSegment, 
 	runtime.KeepAlive(segment)
 	runtime.KeepAlive(searchReq)
 	runtime.KeepAlive(scoreFunction)
-	runtime.KeepAlive(scoreFunctionBlob)
 	runtime.KeepAlive(offsets)
 	runtime.KeepAlive(scoreChunks)
 	runtime.KeepAlive(hasScoreChunks)

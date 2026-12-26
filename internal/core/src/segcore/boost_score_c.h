@@ -31,11 +31,24 @@ extern "C" {
 struct ArrowArray;
 struct ArrowSchema;
 
+// A parsed planpb.ScoreFunction. The segments of a search use one together, also
+// at the same time, because the sets in its filter can take many megabytes.
+typedef void* CScorer;
+
+CStatus
+CreateScorer(CSearchPlan plan,
+             const void* serialized_score_function,
+             int64_t serialized_score_function_size,
+             CScorer* scorer);
+
+// Computations that have been started keep what they need of the scorer.
+void
+DeleteScorer(CScorer scorer);
+
 CStatus
 ComputeScorerScoresOnOffsetChunks(CSegmentInterface segment,
                                   CSearchPlan plan,
-                                  const void* serialized_score_function,
-                                  int64_t serialized_score_function_size,
+                                  CScorer scorer,
                                   struct ArrowArray* offset_chunks,
                                   struct ArrowSchema* offset_schemas,
                                   int64_t num_chunks,
@@ -49,8 +62,7 @@ ComputeScorerScoresOnOffsetChunks(CSegmentInterface segment,
 CFuture*
 AsyncComputeScorerScoresOnOffsetChunks(CSegmentInterface segment,
                                        CSearchPlan plan,
-                                       const void* serialized_score_function,
-                                       int64_t serialized_score_function_size,
+                                       CScorer scorer,
                                        struct ArrowArray* offset_chunks,
                                        struct ArrowSchema* offset_schemas,
                                        int64_t num_chunks,

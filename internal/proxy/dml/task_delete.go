@@ -313,8 +313,8 @@ func (dr *DeleteRunner) Init(ctx context.Context) error {
 	// Approximate membership_match filters carrying an MBF1 blob must not drive
 	// deletes: a false positive would
 	// remove rows outside the user's set (design doc
-	// 20260707-bloom-filter-expression). Exact Roaring/MRB1 kinds are
-	// allowed; anything whose kind cannot be proven exact is rejected.
+	// 20260707-bloom-filter-expression). The exact kinds, roaring and value
+	// set, are allowed; anything whose kind cannot be proven exact is rejected.
 	if planparserv2.PlanContainsMembershipFilterUnsafeForDelete(dr.plan) {
 		return merr.WrapErrAsInputError(planparserv2.ErrApproximateMembershipUnsafeForDelete())
 	}
