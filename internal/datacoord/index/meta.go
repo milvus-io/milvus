@@ -159,7 +159,7 @@ func NewSegmentIndexBuildInfo() *segmentBuildInfo {
 
 func (m *segmentBuildInfo) Add(segIdx *model.SegmentIndex) {
 	m.buildID2SegmentIndex.Insert(segIdx.BuildID, segIdx)
-	m.taskStats.Add(segIdx.BuildID, newIndexTaskStats(segIdx))
+	m.RecordTaskStats(segIdx)
 }
 
 // AddForRecovery inserts segment index during recovery. It skips the LRU write
@@ -171,6 +171,10 @@ func (m *segmentBuildInfo) AddForRecovery(segIdx *model.SegmentIndex) {
 	if m.taskStats.Len() >= taskStatsLRUCapacity && segIdx.IndexState == commonpb.IndexState_Finished {
 		return
 	}
+	m.RecordTaskStats(segIdx)
+}
+
+func (m *segmentBuildInfo) RecordTaskStats(segIdx *model.SegmentIndex) {
 	m.taskStats.Add(segIdx.BuildID, newIndexTaskStats(segIdx))
 }
 
@@ -1706,6 +1710,10 @@ func (m *IndexMeta) stageSegmentIndexMutation(mut meta.SegmentIndexMutation) (*m
 		finished.ManifestPublished = true
 		if replacedSummary != nil {
 			m.taskCounts.adjustSummary(replacedSummary, -1)
+		}
+		if m.UsesSegmentSummaries() {
+			// Retiring a live build still publishes its terminal task statistics.
+			m.SegmentBuildInfo.RecordTaskStats(finished)
 		}
 		m.updateSegmentIndex(finished)
 		// recordFinishedTask is observability only, and the stored-size gauge

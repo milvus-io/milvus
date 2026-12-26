@@ -51,8 +51,8 @@ import (
 )
 
 type walAtRestSuite struct {
-	rawDataSuite
-	fixture propagationFixture
+	RawDataSuite
+	fixture PropagationFixture
 	dir     string
 }
 
@@ -61,23 +61,23 @@ func TestWoodpeckerAtRest(t *testing.T) {
 }
 
 func (s *walAtRestSuite) SetupSuite() {
-	s.fixture.dir = s.T().TempDir()
+	s.fixture.Dir = s.T().TempDir()
 	s.dir = s.T().TempDir()
-	s.WithMilvusConfig("MILVUS_CMEK_FIXTURE_CONTROL", s.fixture.dir)
+	s.WithMilvusConfig("MILVUS_CMEK_FIXTURE_CONTROL", s.fixture.Dir)
 	s.WithMilvusConfig("mq.type", "woodpecker")
 	// The MiniCluster processes and the independent disk reader share this directory.
 	s.WithMilvusConfig("woodpecker.storage.type", "local")
 	s.WithMilvusConfig("woodpecker.storage.forceLocalStorage", "true")
 	s.WithMilvusConfig("woodpecker.storage.rootPath", s.dir)
-	s.setupRawData(2)
+	s.SetupRawData(2)
 }
 
 func (s *walAtRestSuite) TestDML() {
-	db, ez := s.dbName, s.ezID
-	defer func() { s.dbName, s.ezID = db, ez }()
+	db, ez := s.DBName, s.EZID
+	defer func() { s.DBName, s.EZID = db, ez }()
 	s.Run("encrypted", s.checkWAL)
 	s.Run("plaintext", func() {
-		s.dbName, s.ezID = s.propagationDatabase(s.Cluster.GetContext(), s.T(), false)
+		s.DBName, s.EZID = s.PropagationDatabase(s.Cluster.GetContext(), s.T(), false)
 		s.checkWAL()
 	})
 }
@@ -89,7 +89,7 @@ type walRow struct {
 
 func (r walRow) fields() []*schemapb.FieldData {
 	return []*schemapb.FieldData{
-		stringFieldData(fixturePrimaryKey, []string{r.pk}),
+		stringFieldData(FixturePrimaryKey, []string{r.pk}),
 		stringFieldData("payload", []string{r.value}),
 		testutils.NewFloatVectorFieldDataWithValue("embedding", r.vector, len(r.vector)),
 	}
@@ -98,14 +98,14 @@ func (r walRow) fields() []*schemapb.FieldData {
 func (s *walAtRestSuite) checkWAL() {
 	ctx, cancel := context.WithTimeout(s.Cluster.GetContext(), 3*time.Minute)
 	defer cancel()
-	defer s.fixture.restore(s.T())
+	defer s.fixture.Restore(s.T())
 	varchar := []*commonpb.KeyValuePair{{Key: common.MaxLengthKey, Value: "128"}}
-	target := s.prepareRawDataCollection(ctx, rawDataCampaign{
+	target := s.PrepareRawDataCollection(ctx, RawDataCampaign{
 		name: "wal", shardsNum: 1,
-		schema: &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
-			{Name: fixturePrimaryKey, IsPrimaryKey: true, DataType: schemapb.DataType_VarChar, TypeParams: varchar},
+		Schema: &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+			{Name: FixturePrimaryKey, IsPrimaryKey: true, DataType: schemapb.DataType_VarChar, TypeParams: varchar},
 			{Name: "payload", DataType: schemapb.DataType_VarChar, TypeParams: varchar},
-			vectorSchema("embedding", schemapb.DataType_FloatVector, rawDataDim),
+			vectorSchema("embedding", schemapb.DataType_FloatVector, RawDataDim),
 		}},
 	})
 	collection := target.GetCollectionName()
@@ -121,16 +121,16 @@ func (s *walAtRestSuite) checkWAL() {
 		switch op {
 		case "insert":
 			result, err = s.Cluster.MilvusClient.Insert(ctx, &milvuspb.InsertRequest{
-				DbName: s.dbName, CollectionName: collection, FieldsData: row.fields(),
+				DbName: s.DBName, CollectionName: collection, FieldsData: row.fields(),
 				HashKeys: integration.GenerateHashKeys(1), NumRows: 1,
 			})
 		case "delete":
 			result, err = s.Cluster.MilvusClient.Delete(ctx, &milvuspb.DeleteRequest{
-				DbName: s.dbName, CollectionName: collection, Expr: fmt.Sprintf("%s in [%q]", fixturePrimaryKey, row.pk),
+				DbName: s.DBName, CollectionName: collection, Expr: fmt.Sprintf("%s in [%q]", FixturePrimaryKey, row.pk),
 			})
 		case "upsert":
 			result, err = s.Cluster.MilvusClient.Upsert(ctx, &milvuspb.UpsertRequest{
-				DbName: s.dbName, CollectionName: collection, FieldsData: row.fields(),
+				DbName: s.DBName, CollectionName: collection, FieldsData: row.fields(),
 				HashKeys: integration.GenerateHashKeys(1), NumRows: 1,
 			})
 		}
@@ -139,18 +139,18 @@ func (s *walAtRestSuite) checkWAL() {
 
 	s.Require().NoError(write("insert", insert))
 	s.Require().NoError(write("delete", walRow{pk: deleted}))
-	if s.ezID != 0 {
-		fault := keyFaultControl{Role: "*", EZID: s.ezID, CollectionID: target.GetCollectionID(), Operation: "encrypt"}
-		s.fixture.setFault(s.T(), fault)
+	if s.EZID != 0 {
+		fault := KeyFaultControl{Role: "*", EZID: s.EZID, CollectionID: target.GetCollectionID(), Operation: "encrypt"}
+		s.fixture.SetFault(s.T(), fault)
 		for _, op := range []string{"insert", "delete", "upsert"} {
-			before := len(s.fixture.faultHits(s.T(), fault))
+			before := len(s.fixture.FaultHits(s.T(), fault))
 			s.Require().Error(write(op, blocked), op)
-			s.Require().Greater(len(s.fixture.faultHits(s.T(), fault)), before, "key fault not reached for %s", op)
+			s.Require().Greater(len(s.fixture.FaultHits(s.T(), fault)), before, "key fault not reached for %s", op)
 		}
-		s.fixture.restore(s.T())
+		s.fixture.Restore(s.T())
 	}
 	s.Require().NoError(write("upsert", upsert))
-	flush, err := s.Cluster.MilvusClient.Flush(ctx, &milvuspb.FlushRequest{DbName: s.dbName, CollectionNames: []string{collection}})
+	flush, err := s.Cluster.MilvusClient.Flush(ctx, &milvuspb.FlushRequest{DbName: s.DBName, CollectionNames: []string{collection}})
 	s.Require().NoError(merr.CheckRPCCall(flush, err))
 	// Flush waits for consumption on every collection VChannel. The response
 	// has no timestamp. This new collection has exactly one manual flush.
@@ -238,7 +238,7 @@ func (s *walAtRestSuite) decodeWALRow(rows *messagespb.InsertRows) walRow {
 
 func (s *walAtRestSuite) walBody(raw *wplog.LogMessage, payload []byte, collectionID int64, marker string) []byte {
 	encoded, encrypted := raw.Properties["_ch"]
-	s.Require().Equal(s.ezID != 0, encrypted)
+	s.Require().Equal(s.EZID != 0, encrypted)
 	if !encrypted {
 		s.Require().Contains(string(payload), marker)
 		return payload
@@ -252,9 +252,9 @@ func (s *walAtRestSuite) walBody(raw *wplog.LogMessage, payload []byte, collecti
 	}
 	var header messagespb.CipherHeader
 	s.Require().NoError(message.DecodeProto(encoded, &header))
-	s.Require().Equal(s.ezID, header.GetEzId())
+	s.Require().Equal(s.EZID, header.GetEzId())
 	s.Require().Equal(collectionID, header.GetCollectionId())
-	key := fixtureDataKey(s.T(), string(header.GetSafeKey()), s.ezID, collectionID)
+	key := fixtureDataKey(s.T(), string(header.GetSafeKey()), s.EZID, collectionID)
 	s.Require().Equal(int64(len(payload)), header.GetPayloadBytes())
 	plain := make([]byte, len(payload))
 	for i, b := range payload {
