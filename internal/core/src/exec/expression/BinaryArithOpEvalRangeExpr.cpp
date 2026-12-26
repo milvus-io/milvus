@@ -148,6 +148,30 @@ PhyBinaryArithOpEvalRangeExpr::Eval(EvalCtx& context, VectorPtr& result) {
     if (expr_->column_.element_level_ && !is_nested_array) {
         data_type = expr_->column_.element_type_;
     }
+    if (IsBitwiseArithOp(expr_->arith_op_type_)) {
+        if (data_type == DataType::ARRAY) {
+            if (is_nested_array ||
+                !IsIntegerDataTypeForBitwise(expr_->column_.element_type_)) {
+                ThrowInfo(ErrorCode::ExprInvalid,
+                          "bitwise operations can only apply on integer types, "
+                          "got ARRAY<{}>",
+                          expr_->column_.element_type_);
+            }
+        } else if (data_type != DataType::JSON &&
+                   !IsIntegerDataTypeForBitwise(data_type)) {
+            ThrowInfo(ErrorCode::ExprInvalid,
+                      "bitwise operations can only apply on integer types, "
+                      "got {}",
+                      data_type);
+        }
+        if (expr_->right_operand_.val_case() !=
+            proto::plan::GenericValue::ValCase::kInt64Val) {
+            ThrowInfo(
+                ErrorCode::ExprInvalid,
+                "bitwise operations require an integer right operand, got {}",
+                expr_->right_operand_.val_case());
+        }
+    }
     switch (data_type) {
         case DataType::BOOL: {
             result = ExecRangeVisitorImpl<bool>(input);
@@ -209,6 +233,7 @@ PhyBinaryArithOpEvalRangeExpr::Eval(EvalCtx& context, VectorPtr& result) {
                           "unsupported arith type for recursive ARRAY: {}",
                           expr_->arith_op_type_);
             }
+            const auto elem_type = expr_->column_.element_type_;
             auto value_type = expr_->value_.val_case();
             switch (value_type) {
                 case proto::plan::GenericValue::ValCase::kInt64Val: {
@@ -225,6 +250,10 @@ PhyBinaryArithOpEvalRangeExpr::Eval(EvalCtx& context, VectorPtr& result) {
                             result = ExecArrayLength<ArrayView, int64_t, false>(
                                 input);
                         }
+                    } else if (elem_type == DataType::FLOAT) {
+                        result = ExecRangeVisitorImplForArray<float>(input);
+                    } else if (elem_type == DataType::DOUBLE) {
+                        result = ExecRangeVisitorImplForArray<double>(input);
                     } else {
                         result = ExecRangeVisitorImplForArray<int64_t>(input);
                     }
@@ -316,7 +345,8 @@ PhyBinaryArithOpEvalRangeExpr::ExecRangeVisitorImplForJson(
 
     if (!arg_inited_) {
         value_arg_.SetValue<ValueType>(expr_->value_);
-        if (expr_->arith_op_type_ == proto::plan::ArithOpType::ArrayLength) {
+        if (expr_->arith_op_type_ == proto::plan::ArithOpType::ArrayLength ||
+            IsBitwiseArithOp(expr_->arith_op_type_)) {
             right_operand_arg_.SetValue(ValueType());
         } else {
             right_operand_arg_.SetValue<ValueType>(expr_->right_operand_);
@@ -382,50 +412,36 @@ PhyBinaryArithOpEvalRangeExpr::ExecRangeVisitorImplForJson(
         }                                                               \
     } while (false)
 
-#define BinaryArithRangeJSONBitwiseCompare(cmp)                            \
-    do {                                                                   \
-        int64_t rhs_i64 = 0;                                               \
-        const bool rhs_ok =                                                \
-            TryConvertToInt64ForBitwise(right_operand, rhs_i64);           \
-        for (size_t i = 0; i < size; ++i) {                                \
-            auto offset = i;                                               \
-            if constexpr (filter_type == FilterType::random) {             \
-                offset = (offsets) ? offsets[i] : i;                       \
-            }                                                              \
-            if (!rhs_ok || (valid_data && !valid_data[offset])) {          \
-                res[i] = false;                                            \
-                valid_res[i] = false;                                      \
-                continue;                                                  \
-            }                                                              \
-            int64_t json_i64 = 0;                                          \
-            if constexpr (std::is_same_v<GetType, int64_t> ||              \
-                          std::is_same_v<GetType, double>) {               \
-                auto x_num = ExtractJsonNumberWithUint64DoubleFallback(    \
-                    data[offset], pointer);                                \
-                if (!x_num.has_value()) {                                  \
-                    res[i] = false;                                        \
-                    valid_res[i] = false;                                  \
-                    continue;                                              \
-                }                                                          \
-                if (x_num->is_int64) {                                     \
-                    json_i64 = x_num->int64_val;                           \
-                } else if (!TryConvertToInt64ForBitwise(x_num->double_val, \
-                                                        json_i64)) {       \
-                    res[i] = false;                                        \
-                    valid_res[i] = false;                                  \
-                    continue;                                              \
-                }                                                          \
-            } else {                                                       \
-                auto x = data[offset].template at<GetType>(pointer);       \
-                if (x.error() ||                                           \
-                    !TryConvertToInt64ForBitwise(x.value(), json_i64)) {   \
-                    res[i] = false;                                        \
-                    valid_res[i] = false;                                  \
-                    continue;                                              \
-                }                                                          \
-            }                                                              \
-            res[i] = (cmp);                                                \
-        }                                                                  \
+#define BinaryArithRangeJSONBitwiseCompare(cmp)                        \
+    do {                                                               \
+        for (size_t i = 0; i < size; ++i) {                            \
+            auto offset = i;                                           \
+            if constexpr (filter_type == FilterType::random) {         \
+                offset = (offsets) ? offsets[i] : i;                   \
+            }                                                          \
+            if (valid_data && !valid_data[offset]) {                   \
+                res[i] = false;                                        \
+                valid_res[i] = false;                                  \
+                continue;                                              \
+            }                                                          \
+            auto x_num = ExtractJsonNumberWithUint64DoubleFallback(    \
+                data[offset], pointer);                                \
+            if (!x_num.has_value()) {                                  \
+                res[i] = false;                                        \
+                valid_res[i] = false;                                  \
+                continue;                                              \
+            }                                                          \
+            int64_t json_i64 = 0;                                      \
+            if (x_num->is_int64) {                                     \
+                json_i64 = x_num->int64_val;                           \
+            } else if (!TryConvertToInt64ForBitwise(x_num->double_val, \
+                                                    json_i64)) {       \
+                res[i] = false;                                        \
+                valid_res[i] = false;                                  \
+                continue;                                              \
+            }                                                          \
+            res[i] = (cmp);                                            \
+        }                                                              \
     } while (false)
 
 #define BinaryArithRangeJONCompareArrayLength(cmp)             \
@@ -453,9 +469,11 @@ PhyBinaryArithOpEvalRangeExpr::ExecRangeVisitorImplForJson(
         }                                                      \
     } while (false)
 
+    const int64_t rhs_i64 =
+        IsBitwiseArithOp(arith_type) ? expr_->right_operand_.int64_val() : 0;
     auto execute_sub_batch =
-        [ op_type,
-          arith_type ]<FilterType filter_type = FilterType::sequential>(
+        [ op_type, arith_type,
+          rhs_i64 ]<FilterType filter_type = FilterType::sequential>(
             const milvus::Json* data,
             ValidityView valid_data,
             const int32_t* offsets,
@@ -915,7 +933,11 @@ PhyBinaryArithOpEvalRangeExpr::ExecRangeVisitorImplForArray(
 
     if (!arg_inited_) {
         value_arg_.SetValue<ValueType>(expr_->value_);
-        right_operand_arg_.SetValue<ValueType>(expr_->right_operand_);
+        if (IsBitwiseArithOp(expr_->arith_op_type_)) {
+            right_operand_arg_.SetValue(ValueType());
+        } else {
+            right_operand_arg_.SetValue<ValueType>(expr_->right_operand_);
+        }
         arg_inited_ = true;
     }
 
@@ -968,15 +990,12 @@ PhyBinaryArithOpEvalRangeExpr::ExecRangeVisitorImplForArray(
 
 #define BinaryArithRangeArrayBitwiseCompare(cmp)                          \
     do {                                                                  \
-        int64_t rhs_i64 = 0;                                              \
-        const bool rhs_ok =                                               \
-            TryConvertToInt64ForBitwise(right_operand, rhs_i64);          \
         for (size_t i = 0; i < size; ++i) {                               \
             auto offset = i;                                              \
             if constexpr (filter_type == FilterType::random) {            \
                 offset = (offsets) ? offsets[i] : i;                      \
             }                                                             \
-            if (!rhs_ok || (valid_data && !valid_data[offset])) {         \
+            if (valid_data && !valid_data[offset]) {                      \
                 res[i] = false;                                           \
                 valid_res[i] = false;                                     \
                 continue;                                                 \
@@ -986,14 +1005,8 @@ PhyBinaryArithOpEvalRangeExpr::ExecRangeVisitorImplForArray(
                 valid_res[i] = false;                                     \
                 continue;                                                 \
             }                                                             \
-            auto value =                                                  \
-                data[offset].template get_data_unchecked<GetType>(index); \
-            int64_t lhs_i64 = 0;                                          \
-            if (!TryConvertToInt64ForBitwise(value, lhs_i64)) {           \
-                res[i] = false;                                           \
-                valid_res[i] = false;                                     \
-                continue;                                                 \
-            }                                                             \
+            const int64_t lhs_i64 =                                       \
+                data[offset].template get_data_unchecked<int64_t>(index); \
             res[i] = (cmp);                                               \
         }                                                                 \
     } while (false)
@@ -1004,9 +1017,11 @@ PhyBinaryArithOpEvalRangeExpr::ExecRangeVisitorImplForArray(
                   "arithmetic",
                   field_id_.get());
     }
+    const int64_t rhs_i64 =
+        IsBitwiseArithOp(arith_type) ? expr_->right_operand_.int64_val() : 0;
     auto make_sub_batch = [&]<typename ArrayType>() {
-        return [ op_type,
-                 arith_type ]<FilterType filter_type = FilterType::sequential>(
+        return [ op_type, arith_type,
+                 rhs_i64 ]<FilterType filter_type = FilterType::sequential>(
             const ArrayType* data,
             ValidityView valid_data,
             const int32_t* offsets,
