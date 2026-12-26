@@ -17,8 +17,10 @@
 package objectstorage
 
 import (
+	"context"
 	"io"
 	"io/fs"
+	"net"
 	"net/http"
 	"strings"
 	"syscall"
@@ -78,8 +80,10 @@ func ToMilvusIoError(fileName string, err error) error {
 	}
 
 	// Preserve context termination so callers can stop retries and classify
-	// canceled operations correctly.
-	if merr.IsCanceledOrTimeout(err) {
+	// canceled operations correctly. A transport timeout is not a context
+	// termination even though net/http reports it as context.DeadlineExceeded
+	// through errors.Is; it is classified below as a transient network error.
+	if merr.IsCanceledOrTimeout(err) && !isTransportTimeout(err) {
 		return err
 	}
 
@@ -193,7 +197,31 @@ func classifyHTTPStatusError(fileName string, statusCode int, err error) error {
 }
 
 func isTransientNetworkError(err error) bool {
-	return errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.EPIPE) || errors.Is(err, syscall.ETIMEDOUT)
+	return errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.EPIPE) || errors.Is(err, syscall.ETIMEDOUT) ||
+		isTransportTimeout(err)
+}
+
+// isTransportTimeout reports whether err is a timeout raised by the network
+// transport itself (dial, TLS handshake, response header or read timeout),
+// as opposed to the caller's context being canceled or reaching its deadline.
+//
+// Both satisfy net.Error with Timeout() == true, and net/http makes its
+// transport timeouts match context.DeadlineExceeded through errors.Is, so the
+// two are told apart by identity: a context termination carries the context
+// sentinel itself somewhere in its chain, a transport timeout does not.
+// The request never got an answer, so it is safe to send again.
+func isTransportTimeout(err error) bool {
+	var netErr net.Error
+	if !errors.As(err, &netErr) || !netErr.Timeout() {
+		return false
+	}
+	for e := err; e != nil; e = errors.UnwrapOnce(e) {
+		//nolint:errorlint // identity is the point: errors.Is cannot tell these apart.
+		if e == context.DeadlineExceeded || e == context.Canceled {
+			return false
+		}
+	}
+	return true
 }
 
 // isSTSThrottlingError matches raw STS rate-limit errors returned by third-party

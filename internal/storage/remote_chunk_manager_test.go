@@ -29,6 +29,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/policy"
@@ -2165,5 +2166,120 @@ func TestRemoteChunkManagerReadHTTPBackends(t *testing.T) {
 		size, err := reader.Size()
 		require.Equal(t, int64(-1), size)
 		require.ErrorIs(t, err, merr.ErrIoFailed)
+	})
+}
+
+type stubStatObjectStorage struct {
+	stubObjectStorage
+	statObject func(ctx context.Context, bucketName, objectName string) (int64, error)
+}
+
+func (s *stubStatObjectStorage) StatObject(ctx context.Context, bucketName, objectName string) (int64, error) {
+	return s.statObject(ctx, bucketName, objectName)
+}
+
+// responseHeaderTimeoutErr returns the error net/http produces when a server
+// accepts a request but does not send response headers in time.
+func responseHeaderTimeoutErr(t *testing.T) error {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+	client := &http.Client{Transport: &http.Transport{ResponseHeaderTimeout: 50 * time.Millisecond}}
+	_, err := client.Get(srv.URL) //nolint:bodyclose // the request fails, there is no body
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "timeout awaiting response headers")
+	return err
+}
+
+// A transport timeout means the object store did not answer one request in
+// time. Read and Size must retry it instead of returning on the first one.
+func TestRemoteChunkManagerRetriesTransportTimeout(t *testing.T) {
+	ctx := context.Background()
+	timeoutErr := responseHeaderTimeoutErr(t)
+
+	t.Run("Read retries a response header timeout", func(t *testing.T) {
+		var getCalls int
+		mcm := &RemoteChunkManager{
+			bucketName:        "bucket",
+			readRetryAttempts: 5,
+			client: &stubObjectStorage{
+				getObject: func(context.Context, string, string, int64, int64) (FileReader, error) {
+					getCalls++
+					if getCalls < 3 {
+						return &stubFileReader{
+							size:       4,
+							prefetchFn: func([]byte) (int, error) { return 0, timeoutErr },
+						}, nil
+					}
+					return &stubFileReader{data: []byte("data"), size: 4}, nil
+				},
+			},
+		}
+
+		data, err := mcm.Read(ctx, "delta_log/1/2/3/4")
+		require.NoError(t, err)
+		require.Equal(t, []byte("data"), data)
+		require.Equal(t, 3, getCalls)
+	})
+
+	t.Run("Size retries a response header timeout", func(t *testing.T) {
+		var statCalls int
+		mcm := &RemoteChunkManager{
+			bucketName:        "bucket",
+			readRetryAttempts: 5,
+			client: &stubStatObjectStorage{
+				statObject: func(context.Context, string, string) (int64, error) {
+					statCalls++
+					if statCalls < 3 {
+						return 0, timeoutErr
+					}
+					return 42, nil
+				},
+			},
+		}
+
+		size, err := mcm.Size(ctx, "insert_log/1/2/3/101/4")
+		require.NoError(t, err)
+		require.EqualValues(t, 42, size)
+		require.Equal(t, 3, statCalls)
+	})
+
+	t.Run("retries are bounded and the error stays retryable", func(t *testing.T) {
+		var statCalls int
+		mcm := &RemoteChunkManager{
+			bucketName:        "bucket",
+			readRetryAttempts: 2,
+			client: &stubStatObjectStorage{
+				statObject: func(context.Context, string, string) (int64, error) {
+					statCalls++
+					return 0, timeoutErr
+				},
+			},
+		}
+
+		_, err := mcm.Size(ctx, "insert_log/1/2/3/101/4")
+		require.Error(t, err)
+		require.Equal(t, 2, statCalls)
+		require.ErrorIs(t, err, merr.ErrServiceUnavailable)
+		require.Contains(t, err.Error(), "timeout awaiting response headers")
+	})
+
+	t.Run("the caller's own deadline is not retried", func(t *testing.T) {
+		var statCalls int
+		mcm := &RemoteChunkManager{
+			bucketName:        "bucket",
+			readRetryAttempts: 5,
+			client: &stubStatObjectStorage{
+				statObject: func(context.Context, string, string) (int64, error) {
+					statCalls++
+					return 0, &url.Error{Op: "Head", URL: "http://store/bucket/key", Err: context.DeadlineExceeded}
+				},
+			},
+		}
+
+		_, err := mcm.Size(ctx, "insert_log/1/2/3/101/4")
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.Equal(t, 1, statCalls)
 	})
 }

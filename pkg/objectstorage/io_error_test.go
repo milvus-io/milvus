@@ -17,9 +17,13 @@
 package objectstorage
 
 import (
+	"context"
 	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
 	"github.com/cockroachdb/errors"
@@ -144,4 +148,70 @@ func TestToMilvusIoError_TransientClassification(t *testing.T) {
 			assert.Equal(t, tc.retryable, merr.IsRetryableErr(got))
 		})
 	}
+}
+
+// A response header timeout comes from the HTTP transport, not from the
+// caller's context: the object store did not answer in time. It must be
+// classified as retryable, although net/http makes it match
+// context.DeadlineExceeded through errors.Is.
+func TestToMilvusIoError_TransportTimeout(t *testing.T) {
+	const fileName = "files/insert_log/1/2/3/101/10"
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-r.Context().Done():
+		case <-time.After(5 * time.Second):
+		}
+	}))
+	defer srv.Close()
+
+	t.Run("response header timeout is retryable", func(t *testing.T) {
+		client := &http.Client{Transport: &http.Transport{ResponseHeaderTimeout: 100 * time.Millisecond}}
+		_, err := client.Get(srv.URL)
+		assert.Error(t, err)
+		assert.Contains(t, err.Error(), "timeout awaiting response headers")
+
+		got := ToMilvusIoError(fileName, err)
+		assert.ErrorIs(t, got, merr.ErrServiceUnavailable)
+		assert.True(t, merr.IsRetryableErr(got))
+		assert.False(t, merr.IsNonRetryableErr(got))
+		assert.Contains(t, got.Error(), "timeout awaiting response headers")
+	})
+
+	t.Run("caller deadline during a request is preserved", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+		defer cancel()
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL, nil)
+		assert.NoError(t, err)
+		_, err = http.DefaultClient.Do(req)
+		assert.Error(t, err)
+
+		got := ToMilvusIoError(fileName, err)
+		assert.Equal(t, err, got, "context deadline must be returned unchanged")
+		assert.False(t, merr.IsRetryableErr(got))
+	})
+
+	t.Run("caller cancellation during a request is preserved", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		time.AfterFunc(100*time.Millisecond, cancel)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL, nil)
+		assert.NoError(t, err)
+		_, err = http.DefaultClient.Do(req)
+		assert.Error(t, err)
+
+		got := ToMilvusIoError(fileName, err)
+		assert.Equal(t, err, got, "context cancellation must be returned unchanged")
+	})
+
+	t.Run("context sentinels are preserved", func(t *testing.T) {
+		for _, err := range []error{
+			context.DeadlineExceeded,
+			context.Canceled,
+			&url.Error{Op: "Get", URL: "http://x", Err: context.DeadlineExceeded},
+			errors.Wrap(context.DeadlineExceeded, "read object"),
+		} {
+			assert.Equal(t, err, ToMilvusIoError(fileName, err))
+			assert.False(t, isTransportTimeout(err))
+		}
+	})
 }
