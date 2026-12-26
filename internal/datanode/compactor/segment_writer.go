@@ -330,7 +330,7 @@ func (w *MultiSegmentWriter) rotateWriterOrGrowCurrent() error {
 	if w.allocator.isSegmentIDBudgetExhausted() {
 		return nil
 	}
-	sizeFull := w.writer.GetWrittenUncompressed() >= uint64(w.segmentSize)
+	sizeFull := w.segmentSize > 0 && w.writer.GetWrittenUncompressed() >= uint64(w.segmentSize)
 	rowsFull := w.segmentMaxRows > 0 && w.currentRows >= w.segmentMaxRows
 	if !sizeFull && !rowsFull {
 		return nil
