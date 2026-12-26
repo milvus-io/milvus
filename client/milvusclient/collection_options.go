@@ -190,7 +190,12 @@ func (opt *createCollectionOption) IsFast() bool {
 	return opt.isFast
 }
 
-// SimpleCreateCollectionOptions returns a CreateCollectionOption with default fast collection options.
+// SimpleCreateCollectionOptions returns a [CreateCollectionOption] for quick-setup
+// collection creation with an int64 primary key ("id", AutoID enabled), a float
+// vector field ("vector") of dimension dim, dynamic schema enabled, COSINE
+// metric, a default index, and automatic loading into memory.
+// Chain WithAutoID, WithPKFieldName, WithVectorFieldName, WithMetricType,
+// WithShardNum, WithConsistencyLevel, or WithIndexOptions to customize defaults.
 func SimpleCreateCollectionOptions(name string, dim int64) *createCollectionOption {
 	return &createCollectionOption{
 		name:     name,
@@ -209,7 +214,9 @@ func SimpleCreateCollectionOptions(name string, dim int64) *createCollectionOpti
 	}
 }
 
-// NewCreateCollectionOption returns a CreateCollectionOption with customized collection schema
+// NewCreateCollectionOption returns a [CreateCollectionOption] using an explicit
+// [entity.Schema]. Chain WithIndexOptions, WithShardNum, WithConsistencyLevel,
+// WithNumPartitions, or WithProperty to configure additional settings.
 func NewCreateCollectionOption(name string, collectionSchema *entity.Schema) *createCollectionOption {
 	return &createCollectionOption{
 		name:             name,
@@ -232,6 +239,7 @@ func (opt *listCollectionOption) Request() *milvuspb.ShowCollectionsRequest {
 	return &milvuspb.ShowCollectionsRequest{}
 }
 
+// NewListCollectionOption creates an option for [Client.ListCollections].
 func NewListCollectionOption() *listCollectionOption {
 	return &listCollectionOption{}
 }
@@ -285,6 +293,7 @@ func (opt *hasCollectionOpt) Request() *milvuspb.DescribeCollectionRequest {
 	}
 }
 
+// NewHasCollectionOption creates an option for [Client.HasCollection].
 func NewHasCollectionOption(name string) HasCollectionOption {
 	return &hasCollectionOpt{
 		name: name,
@@ -306,6 +315,7 @@ func (opt *dropCollectionOption) Request() *milvuspb.DropCollectionRequest {
 	}
 }
 
+// NewDropCollectionOption creates an option for [Client.DropCollection].
 func NewDropCollectionOption(name string) *dropCollectionOption {
 	return &dropCollectionOption{
 		name: name,
@@ -328,6 +338,7 @@ func (opt *renameCollectionOption) Request() *milvuspb.RenameCollectionRequest {
 	}
 }
 
+// NewRenameCollectionOption creates an option for [Client.RenameCollection].
 func NewRenameCollectionOption(oldName, newName string) *renameCollectionOption {
 	return &renameCollectionOption{
 		oldCollectionName: oldName,
@@ -356,6 +367,8 @@ func (opt *alterCollectionPropertiesOption) Request() *milvuspb.AlterCollectionR
 	}
 }
 
+// NewAlterCollectionPropertiesOption creates an option for [Client.AlterCollectionProperties].
+// Chain WithProperty to specify key-value properties to set.
 func NewAlterCollectionPropertiesOption(collection string) *alterCollectionPropertiesOption {
 	return &alterCollectionPropertiesOption{collectionName: collection, properties: make(map[string]string)}
 }
@@ -376,6 +389,7 @@ func (opt *dropCollectionPropertiesOption) Request() *milvuspb.AlterCollectionRe
 	}
 }
 
+// NewDropCollectionPropertiesOption creates an option for [Client.DropCollectionProperties].
 func NewDropCollectionPropertiesOption(collection string, propertyKeys ...string) *dropCollectionPropertiesOption {
 	return &dropCollectionPropertiesOption{
 		collectionName: collection,
@@ -406,6 +420,8 @@ func (opt *alterCollectionFieldPropertiesOption) Request() *milvuspb.AlterCollec
 	}
 }
 
+// NewAlterCollectionFieldPropertiesOption creates an option for [Client.AlterCollectionFieldProperty].
+// Chain WithProperty to set field-level properties.
 func NewAlterCollectionFieldPropertiesOption(collectionName string, fieldName string) *alterCollectionFieldPropertiesOption {
 	return &alterCollectionFieldPropertiesOption{
 		collectionName: collectionName,
@@ -429,6 +445,7 @@ func (opt *truncateCollectionOption) Request() *milvuspb.TruncateCollectionReque
 	}
 }
 
+// NewTruncateCollectionOption creates an option for [Client.TruncateCollection].
 func NewTruncateCollectionOption(name string) *truncateCollectionOption {
 	return &truncateCollectionOption{name: name}
 }
@@ -447,6 +464,7 @@ func (opt *getCollectionStatsOption) Request() *milvuspb.GetCollectionStatistics
 	}
 }
 
+// NewGetCollectionStatsOption creates an option for [Client.GetCollectionStats].
 func NewGetCollectionStatsOption(collectionName string) *getCollectionStatsOption {
 	return &getCollectionStatsOption{collectionName: collectionName}
 }
