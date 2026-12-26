@@ -29,6 +29,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/client/v3/column"
 	"github.com/milvus-io/milvus/client/v3/entity"
+	"github.com/milvus-io/milvus/client/v3/index"
 )
 
 type SearchOptionSuite struct {
@@ -1017,5 +1018,31 @@ func TestAnnRequestWithIDs(t *testing.T) {
 
 		params := entity.KvPairsMap(searchReq.GetSearchParams())
 		assert.Equal(t, "16", params["nprobe"])
+	})
+}
+
+func TestAnnRequestUnserializableAnnParam(t *testing.T) {
+	t.Run("marshal_error_surfaces", func(t *testing.T) {
+		// A value json.Marshal rejects (NaN, Inf, channel, func, ...) must
+		// surface as an error instead of silently emitting an empty params
+		// string that drops every ann param (radius, ef, nprobe, ...).
+		ap := index.NewCustomAnnParam()
+		ap.WithExtraParam("radius", math.NaN())
+		req := NewAnnRequest("vector_field", 10).WithAnnParam(ap)
+
+		_, err := req.searchRequest()
+		assert.Error(t, err)
+		assert.Contains(t, err.Error(), "JSON-serializable")
+	})
+
+	t.Run("serializable_params_kept", func(t *testing.T) {
+		ap := index.NewCustomAnnParam()
+		ap.WithExtraParam("radius", 0.8)
+		req := NewAnnRequest("vector_field", 10).WithAnnParam(ap)
+
+		searchReq, err := req.searchRequest()
+		assert.NoError(t, err)
+		params := entity.KvPairsMap(searchReq.GetSearchParams())
+		assert.Contains(t, params[spParams], "radius")
 	})
 }
