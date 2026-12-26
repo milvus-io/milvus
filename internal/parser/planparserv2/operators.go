@@ -2,6 +2,7 @@ package planparserv2
 
 import (
 	"math"
+	"math/big"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	parser "github.com/milvus-io/milvus/internal/parser/planparserv2/generated"
@@ -312,6 +313,39 @@ func Modulo(a, b *planpb.GenericValue) (*ExprWithType, error) {
 	return ret, nil
 }
 
+// intPow returns a**b exactly when b is non-negative and the result fits in
+// int64. It reports ok=false otherwise; callers fall back to Double for those
+// powers, matching how an out-of-range integer power already behaved. The
+// exponent bound keeps the big.Int computation from growing a value that would
+// be discarded: for |a| >= 2, a**b leaves int64 range once b > 63.
+func intPow(a, b int64) (int64, bool) {
+	if b < 0 {
+		return 0, false
+	}
+	if b == 0 {
+		return 1, true
+	}
+	switch a {
+	case 0:
+		return 0, true
+	case 1:
+		return 1, true
+	case -1:
+		if b%2 == 0 {
+			return 1, true
+		}
+		return -1, true
+	}
+	if b > 63 {
+		return 0, false
+	}
+	result := new(big.Int).Exp(big.NewInt(a), big.NewInt(b), nil)
+	if !result.IsInt64() {
+		return 0, false
+	}
+	return result.Int64(), true
+}
+
 func Power(a, b *planpb.GenericValue) (*ExprWithType, error) {
 	ret := &ExprWithType{
 		expr: &planpb.Expr{
@@ -354,15 +388,18 @@ func Power(a, b *planpb.GenericValue) (*ExprWithType, error) {
 		ret.expr.GetValueExpr().Value = val
 	} else {
 		// aInt && bInt
-		// 2 ** (-1) = 0.5
-		target := math.Pow(float64(a.GetInt64Val()), float64(b.GetInt64Val()))
-		if math.IsNaN(target) {
-			return nil, nanInFilterExprError()
-		}
-		if b.GetInt64Val() >= 0 && target <= math.MaxInt64 {
+		// 2 ** (-1) = 0.5. Compute a non-negative integer power exactly while
+		// it fits in int64: math.Pow rounds representable int64 results above
+		// 2^53 (3 ** 39) and converting an out-of-range float to int64 is
+		// implementation-defined, which turned 2 ** 63 into MinInt64.
+		if exact, ok := intPow(a.GetInt64Val(), b.GetInt64Val()); ok {
 			ret.dataType = schemapb.DataType_Int64
-			ret.expr.GetValueExpr().Value = NewInt(int64(target))
+			ret.expr.GetValueExpr().Value = NewInt(exact)
 		} else {
+			target := math.Pow(float64(a.GetInt64Val()), float64(b.GetInt64Val()))
+			if math.IsNaN(target) {
+				return nil, nanInFilterExprError()
+			}
 			ret.dataType = schemapb.DataType_Double
 			ret.expr.GetValueExpr().Value = NewFloat(target)
 		}

@@ -5761,6 +5761,56 @@ func TestExpr_Power(t *testing.T) {
 	}
 }
 
+// TestExpr_PowerIntegerConstantFolding pins exact integer constant folding for
+// the power operator. Integer powers used to be computed through math.Pow, so a
+// representable int64 result above 2^53 was rounded to the nearest float64
+// (3 ** 39), and an out-of-range result went through an implementation-defined
+// float-to-int conversion: 2 ** 63 became MinInt64, which also flipped the sign
+// of every Double bound derived from it. Out-of-range integer powers must
+// instead fall back to Double, the same policy other overflowing integer powers
+// already followed.
+func TestExpr_PowerIntegerConstantFolding(t *testing.T) {
+	helper := newTestSchemaHelper(t)
+
+	exact := []struct {
+		expr string
+		want int64
+	}{
+		{"3 ** 39", 4052555153018976267},
+		{"7 ** 22", 3909821048582988049},
+		{"5 ** 27", 7450580596923828125},
+		{"(-3) ** 39", -4052555153018976267},
+		{"2 ** 62", 4611686018427387904},
+		{"(-2) ** 63", math.MinInt64},
+		{"10 ** 18", 1000000000000000000},
+	}
+	for _, tc := range exact {
+		expr, err := ParseExpr(helper, fmt.Sprintf("Int64Field == (%s)", tc.expr), nil)
+		require.NoError(t, err, tc.expr)
+		require.Equal(t, tc.want, expr.GetUnaryRangeExpr().GetValue().GetInt64Val(), tc.expr)
+	}
+
+	// A power that does not fit in int64 is a Double, never a wrapped int64.
+	for _, exprStr := range []string{
+		"Int64Field == (2 ** 63)",
+		"Int64Field == ((-10) ** 19)",
+	} {
+		_, err := ParseExpr(helper, exprStr, nil)
+		require.Error(t, err, exprStr)
+	}
+	for _, tc := range []struct {
+		expr string
+		want float64
+	}{
+		{"DoubleField > (2 ** 63)", math.Pow(2, 63)},
+		{"DoubleField > ((-10) ** 19)", math.Pow(-10, 19)},
+	} {
+		expr, err := ParseExpr(helper, tc.expr, nil)
+		require.NoError(t, err, tc.expr)
+		require.Equal(t, tc.want, expr.GetUnaryRangeExpr().GetValue().GetFloatVal(), tc.expr)
+	}
+}
+
 func TestExpr_TimestamptzFieldToField(t *testing.T) {
 	schema := newTestSchema(true)
 	schema.Fields = append(schema.Fields, &schemapb.FieldSchema{
