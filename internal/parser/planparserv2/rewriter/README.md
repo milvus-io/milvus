@@ -104,6 +104,11 @@ The rewriter can be configured via the following parameter (refreshable at runti
     - Disjoint intervals remain separate: `(10 < x < 20) OR (30 < x < 40)` → remains as OR
   - Inclusivity handling: AND prefers exclusive on equal bounds (stronger), OR prefers inclusive (weaker)
 
+### Operand Order
+- Every rule keeps the written order of an AND/OR chain. Operands that a rule does not merge keep their relative positions, a merged result takes the position of the first operand it replaces, and a chain where nothing merges comes out in its input order. Same-column groups are collected in maps, but the output position depends only on operand indices (`applyOperandMerges` in `util.go`), so the plan is deterministic.
+- Segcore cost-reorders the conjunct at the root of a filter and the AND/OR conjuncts nested directly in it (`ReorderConjunctExpr` does not recurse through NOT). Any other conjunct, for example one under NOT, runs its operands in plan order, and each operand receives the candidate rows left by the operands before it. Moving an expensive operand such as `MATCH_*` ahead of a cheap one would make it run without that candidate mask.
+- The order affects only cost: AND/OR are commutative in Kleene logic, so the result is the same in any order.
+
 ### General Notes
 - All merges require operands to target the same column (same `ColumnInfo`, including nested path/element type).
 - Rewrite runs after template value filling; template placeholders do not appear here.
@@ -117,7 +122,7 @@ The rewriter can be configured via the following parameter (refreshable at runti
   1. Merge connected integer equality and range predicates before a nested OR can turn its equalities into IN. Otherwise use the existing bottom-up traversal.
   2. ARRAY `Contains` / `ContainsAny` → `ContainsAny`
   3. OR `==` → IN
-  4. TEXT_MATCH merge (no options)
+  4. TEXT_MATCH merge (no options; currently disabled)
   5. Range weaken (same-direction bounds)
   6. BinaryRangeExpr merge (overlapping/adjacent intervals)
   7. IN ∪ IN union

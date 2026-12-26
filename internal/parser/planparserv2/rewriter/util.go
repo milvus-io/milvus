@@ -3,6 +3,7 @@ package rewriter
 import (
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 	"strings"
 
@@ -23,6 +24,48 @@ func supportsSetAndPointRangeRewrite(col *planpb.ColumnInfo) bool {
 	// predicates visible so a constant or simpler predicate cannot hide them.
 	return (typeutil.IsIntegerType(dt) || dt == schemapb.DataType_VarChar) &&
 		!col.GetIsPartitionKey() && !col.GetIsElementLevel() && len(col.GetNestedPath()) == 0
+}
+
+// operandMerge describes one merge of an AND/OR operand list: the operands at
+// members (indices into that list) are replaced by expr. A nil expr removes
+// the members without a replacement.
+type operandMerge struct {
+	members []int
+	expr    *planpb.Expr
+}
+
+// applyOperandMerges applies merges to the operands of one AND/OR chain and
+// keeps the written operand order: a merged expression takes the position of
+// its first member, the other members are removed, and every operand outside a
+// merge keeps its relative position. Segcore runs a conjunct that it does not
+// reorder (for example one under NOT) in plan order, so a rewrite must not move
+// operands it does not merge.
+//
+// The members of different merges must be disjoint. The result does not
+// depend on the order of merges, so callers may collect them from a map.
+func applyOperandMerges(parts []*planpb.Expr, merges []operandMerge) []*planpb.Expr {
+	if len(merges) == 0 {
+		return parts
+	}
+	removed := make([]bool, len(parts))
+	replacements := make([]*planpb.Expr, len(parts))
+	for _, m := range merges {
+		for _, i := range m.members {
+			removed[i] = true
+		}
+		if m.expr != nil {
+			replacements[slices.Min(m.members)] = m.expr
+		}
+	}
+	out := make([]*planpb.Expr, 0, len(parts))
+	for i, part := range parts {
+		if replacements[i] != nil {
+			out = append(out, replacements[i])
+		} else if !removed[i] {
+			out = append(out, part)
+		}
+	}
+	return out
 }
 
 func columnKey(c *planpb.ColumnInfo) string {

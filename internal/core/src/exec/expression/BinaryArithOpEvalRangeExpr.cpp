@@ -48,6 +48,7 @@ PhyBinaryArithOpEvalRangeExpr::Eval(EvalCtx& context, VectorPtr& result) {
 
     auto input = context.get_offset_input();
     SetHasOffsetInput((input != nullptr));
+    const auto candidates = SelectiveBitmapInput(context.get_bitmap_input());
     auto data_type = expr_->column_.data_type_;
     const bool is_nested_array =
         data_type == DataType::ARRAY &&
@@ -57,46 +58,49 @@ PhyBinaryArithOpEvalRangeExpr::Eval(EvalCtx& context, VectorPtr& result) {
     }
     switch (data_type) {
         case DataType::BOOL: {
-            result = ExecRangeVisitorImpl<bool>(input);
+            result = ExecRangeVisitorImpl<bool>(input, candidates);
             break;
         }
         case DataType::INT8: {
-            result = ExecRangeVisitorImpl<int8_t>(input);
+            result = ExecRangeVisitorImpl<int8_t>(input, candidates);
             break;
         }
         case DataType::INT16: {
-            result = ExecRangeVisitorImpl<int16_t>(input);
+            result = ExecRangeVisitorImpl<int16_t>(input, candidates);
             break;
         }
         case DataType::INT32: {
-            result = ExecRangeVisitorImpl<int32_t>(input);
+            result = ExecRangeVisitorImpl<int32_t>(input, candidates);
             break;
         }
         case DataType::INT64: {
-            result = ExecRangeVisitorImpl<int64_t>(input);
+            result = ExecRangeVisitorImpl<int64_t>(input, candidates);
             break;
         }
         case DataType::FLOAT: {
-            result = ExecRangeVisitorImpl<float>(input);
+            result = ExecRangeVisitorImpl<float>(input, candidates);
             break;
         }
         case DataType::DOUBLE: {
-            result = ExecRangeVisitorImpl<double>(input);
+            result = ExecRangeVisitorImpl<double>(input, candidates);
             break;
         }
         case DataType::JSON: {
             auto value_type = expr_->value_.val_case();
             switch (value_type) {
                 case proto::plan::GenericValue::ValCase::kBoolVal: {
-                    result = ExecRangeVisitorImplForJson<bool>(input);
+                    result =
+                        ExecRangeVisitorImplForJson<bool>(input, candidates);
                     break;
                 }
                 case proto::plan::GenericValue::ValCase::kInt64Val: {
-                    result = ExecRangeVisitorImplForJson<int64_t>(input);
+                    result =
+                        ExecRangeVisitorImplForJson<int64_t>(input, candidates);
                     break;
                 }
                 case proto::plan::GenericValue::ValCase::kFloatVal: {
-                    result = ExecRangeVisitorImplForJson<double>(input);
+                    result =
+                        ExecRangeVisitorImplForJson<double>(input, candidates);
                     break;
                 }
                 default: {
@@ -206,7 +210,7 @@ PhyBinaryArithOpEvalRangeExpr::Eval(EvalCtx& context, VectorPtr& result) {
 template <typename ValueType>
 VectorPtr
 PhyBinaryArithOpEvalRangeExpr::ExecRangeVisitorImplForJson(
-    OffsetVector* input) {
+    OffsetVector* input, const TargetBitmapView& candidates) {
     using GetType = std::conditional_t<std::is_same_v<ValueType, std::string>,
                                        std::string_view,
                                        ValueType>;
@@ -261,6 +265,9 @@ PhyBinaryArithOpEvalRangeExpr::ExecRangeVisitorImplForJson(
                 valid_res[i] = false;                                   \
                 continue;                                               \
             }                                                           \
+            if (excluded(i)) {                                          \
+                continue;                                               \
+            }                                                           \
             if constexpr (std::is_same_v<GetType, int64_t>) {           \
                 auto x_num = ExtractJsonNumberWithUint64DoubleFallback( \
                     data[offset], pointer);                             \
@@ -302,6 +309,9 @@ PhyBinaryArithOpEvalRangeExpr::ExecRangeVisitorImplForJson(
             if (!rhs_ok || (valid_data && !valid_data[offset])) {          \
                 res[i] = false;                                            \
                 valid_res[i] = false;                                      \
+                continue;                                                  \
+            }                                                              \
+            if (excluded(i)) {                                             \
                 continue;                                                  \
             }                                                              \
             int64_t json_i64 = 0;                                          \
@@ -347,6 +357,9 @@ PhyBinaryArithOpEvalRangeExpr::ExecRangeVisitorImplForJson(
                 valid_res[i] = false;                          \
                 continue;                                      \
             }                                                  \
+            if (excluded(i)) {                                 \
+                continue;                                      \
+            }                                                  \
             int array_length = 0;                              \
             auto doc = data[offset].doc();                     \
             auto array = doc.at_pointer(pointer).get_array();  \
@@ -360,9 +373,14 @@ PhyBinaryArithOpEvalRangeExpr::ExecRangeVisitorImplForJson(
         }                                                      \
     } while (false)
 
+    // The raw-data readers call the callback for every position of the batch,
+    // in batch order, so processed_cursor indexes `candidates` both for
+    // sequential chunks and for offset input.
+    const bool has_candidates = !candidates.empty();
+    int64_t processed_cursor = 0;
     auto execute_sub_batch =
-        [ op_type,
-          arith_type ]<FilterType filter_type = FilterType::sequential>(
+        [ op_type, arith_type, has_candidates, &candidates, &
+          processed_cursor ]<FilterType filter_type = FilterType::sequential>(
             const milvus::Json* data,
             ValidityView valid_data,
             const int32_t* offsets,
@@ -372,11 +390,16 @@ PhyBinaryArithOpEvalRangeExpr::ExecRangeVisitorImplForJson(
             ValueType val,
             ValueType right_operand,
             const std::string& pointer) {
-        // If data is nullptr, this chunk was skipped by SkipIndex.
-        // Nothing to do here since the caller has already handled valid_res.
+        // A null data pointer covers rows that the reader skipped; it has
+        // already handled their valid_res.
         if (data == nullptr) {
+            processed_cursor += size;
             return;
         }
+        // Rows outside bitmap_input keep their initial result.
+        const auto excluded = [&](size_t i) {
+            return has_candidates && !candidates[processed_cursor + i];
+        };
         switch (op_type) {
             case proto::plan::OpType::Equal: {
                 switch (arith_type) {
@@ -720,6 +743,7 @@ PhyBinaryArithOpEvalRangeExpr::ExecRangeVisitorImplForJson(
                           "arithmetic eval expr: {}",
                           op_type);
         }
+        processed_cursor += size;
     };
     int64_t processed_size;
     if (has_offset_input_) {
@@ -1513,9 +1537,10 @@ PhyBinaryArithOpEvalRangeExpr::ExecArrayLengthFromChunks(
 
 template <typename T>
 VectorPtr
-PhyBinaryArithOpEvalRangeExpr::ExecRangeVisitorImpl(OffsetVector* input) {
+PhyBinaryArithOpEvalRangeExpr::ExecRangeVisitorImpl(
+    OffsetVector* input, const TargetBitmapView& candidates) {
     if (exec_path_ == ExprExecPath::ScalarIndex) {
-        return ExecRangeVisitorImplForIndex<T>(input);
+        return ExecRangeVisitorImplForIndex<T>(input, candidates);
     } else {
         return ExecRangeVisitorImplForData<T>(input);
     }
@@ -1524,7 +1549,7 @@ PhyBinaryArithOpEvalRangeExpr::ExecRangeVisitorImpl(OffsetVector* input) {
 template <typename T>
 VectorPtr
 PhyBinaryArithOpEvalRangeExpr::ExecRangeVisitorImplForIndex(
-    OffsetVector* input) {
+    OffsetVector* input, const TargetBitmapView& candidates) {
     using Index = index::ScalarIndex<T>;
     typedef std::conditional_t<std::is_integral_v<T> &&
                                    !std::is_same_v<bool, T>,
@@ -1552,10 +1577,19 @@ PhyBinaryArithOpEvalRangeExpr::ExecRangeVisitorImplForIndex(
     auto op_type = expr_->op_type_;
     auto arith_type = expr_->arith_op_type_;
     auto sub_batch_size = has_offset_input_ ? input->size() : size_per_chunk_;
+    // ProcessIndexChunks evaluates every segment row once for all batches, so
+    // only an offset batch shares the mask's coordinates.
+    const TargetBitmapView* offset_candidates =
+        has_offset_input_ && !candidates.empty() ? &candidates : nullptr;
+    AssertInfo(offset_candidates == nullptr ||
+                   candidates.size() == static_cast<size_t>(real_batch_size),
+               "bitmap input size {} does not match offset batch size {}",
+               candidates.size(),
+               real_batch_size);
 
     auto execute_sub_batch =
-        [ op_type, arith_type,
-          sub_batch_size ]<FilterType filter_type = FilterType::sequential>(
+        [ op_type, arith_type, sub_batch_size,
+          offset_candidates ]<FilterType filter_type = FilterType::sequential>(
             Index * index_ptr,
             HighPrecisionType value,
             HighPrecisionType right_operand,
@@ -1574,7 +1608,8 @@ PhyBinaryArithOpEvalRangeExpr::ExecRangeVisitorImplForIndex(
                                              sub_batch_size,
                                              value,
                                              right_operand,
-                                             offsets));
+                                             offsets,
+                                             offset_candidates));
                         break;
                     }
                     case proto::plan::ArithOpType::Sub: {
@@ -1587,7 +1622,8 @@ PhyBinaryArithOpEvalRangeExpr::ExecRangeVisitorImplForIndex(
                                              sub_batch_size,
                                              value,
                                              right_operand,
-                                             offsets));
+                                             offsets,
+                                             offset_candidates));
                         break;
                     }
                     case proto::plan::ArithOpType::Mul: {
@@ -1600,7 +1636,8 @@ PhyBinaryArithOpEvalRangeExpr::ExecRangeVisitorImplForIndex(
                                              sub_batch_size,
                                              value,
                                              right_operand,
-                                             offsets));
+                                             offsets,
+                                             offset_candidates));
                         break;
                     }
                     case proto::plan::ArithOpType::Div: {
@@ -1613,7 +1650,8 @@ PhyBinaryArithOpEvalRangeExpr::ExecRangeVisitorImplForIndex(
                                              sub_batch_size,
                                              value,
                                              right_operand,
-                                             offsets));
+                                             offsets,
+                                             offset_candidates));
                         break;
                     }
                     case proto::plan::ArithOpType::Mod: {
@@ -1626,7 +1664,8 @@ PhyBinaryArithOpEvalRangeExpr::ExecRangeVisitorImplForIndex(
                                              sub_batch_size,
                                              value,
                                              right_operand,
-                                             offsets));
+                                             offsets,
+                                             offset_candidates));
                         break;
                     }
                     case proto::plan::ArithOpType::BitAnd: {
@@ -1639,7 +1678,8 @@ PhyBinaryArithOpEvalRangeExpr::ExecRangeVisitorImplForIndex(
                                              sub_batch_size,
                                              value,
                                              right_operand,
-                                             offsets));
+                                             offsets,
+                                             offset_candidates));
                         break;
                     }
                     case proto::plan::ArithOpType::BitOr: {
@@ -1652,7 +1692,8 @@ PhyBinaryArithOpEvalRangeExpr::ExecRangeVisitorImplForIndex(
                                              sub_batch_size,
                                              value,
                                              right_operand,
-                                             offsets));
+                                             offsets,
+                                             offset_candidates));
                         break;
                     }
                     case proto::plan::ArithOpType::BitXor: {
@@ -1665,7 +1706,8 @@ PhyBinaryArithOpEvalRangeExpr::ExecRangeVisitorImplForIndex(
                                              sub_batch_size,
                                              value,
                                              right_operand,
-                                             offsets));
+                                             offsets,
+                                             offset_candidates));
                         break;
                     }
                     default:
@@ -1689,7 +1731,8 @@ PhyBinaryArithOpEvalRangeExpr::ExecRangeVisitorImplForIndex(
                                              sub_batch_size,
                                              value,
                                              right_operand,
-                                             offsets));
+                                             offsets,
+                                             offset_candidates));
                         break;
                     }
                     case proto::plan::ArithOpType::Sub: {
@@ -1702,7 +1745,8 @@ PhyBinaryArithOpEvalRangeExpr::ExecRangeVisitorImplForIndex(
                                              sub_batch_size,
                                              value,
                                              right_operand,
-                                             offsets));
+                                             offsets,
+                                             offset_candidates));
                         break;
                     }
                     case proto::plan::ArithOpType::Mul: {
@@ -1715,7 +1759,8 @@ PhyBinaryArithOpEvalRangeExpr::ExecRangeVisitorImplForIndex(
                                              sub_batch_size,
                                              value,
                                              right_operand,
-                                             offsets));
+                                             offsets,
+                                             offset_candidates));
                         break;
                     }
                     case proto::plan::ArithOpType::Div: {
@@ -1728,7 +1773,8 @@ PhyBinaryArithOpEvalRangeExpr::ExecRangeVisitorImplForIndex(
                                              sub_batch_size,
                                              value,
                                              right_operand,
-                                             offsets));
+                                             offsets,
+                                             offset_candidates));
                         break;
                     }
                     case proto::plan::ArithOpType::Mod: {
@@ -1741,7 +1787,8 @@ PhyBinaryArithOpEvalRangeExpr::ExecRangeVisitorImplForIndex(
                                              sub_batch_size,
                                              value,
                                              right_operand,
-                                             offsets));
+                                             offsets,
+                                             offset_candidates));
                         break;
                     }
                     case proto::plan::ArithOpType::BitAnd: {
@@ -1754,7 +1801,8 @@ PhyBinaryArithOpEvalRangeExpr::ExecRangeVisitorImplForIndex(
                                              sub_batch_size,
                                              value,
                                              right_operand,
-                                             offsets));
+                                             offsets,
+                                             offset_candidates));
                         break;
                     }
                     case proto::plan::ArithOpType::BitOr: {
@@ -1767,7 +1815,8 @@ PhyBinaryArithOpEvalRangeExpr::ExecRangeVisitorImplForIndex(
                                              sub_batch_size,
                                              value,
                                              right_operand,
-                                             offsets));
+                                             offsets,
+                                             offset_candidates));
                         break;
                     }
                     case proto::plan::ArithOpType::BitXor: {
@@ -1780,7 +1829,8 @@ PhyBinaryArithOpEvalRangeExpr::ExecRangeVisitorImplForIndex(
                                              sub_batch_size,
                                              value,
                                              right_operand,
-                                             offsets));
+                                             offsets,
+                                             offset_candidates));
                         break;
                     }
                     default:
@@ -1804,7 +1854,8 @@ PhyBinaryArithOpEvalRangeExpr::ExecRangeVisitorImplForIndex(
                                              sub_batch_size,
                                              value,
                                              right_operand,
-                                             offsets));
+                                             offsets,
+                                             offset_candidates));
                         break;
                     }
                     case proto::plan::ArithOpType::Sub: {
@@ -1817,7 +1868,8 @@ PhyBinaryArithOpEvalRangeExpr::ExecRangeVisitorImplForIndex(
                                              sub_batch_size,
                                              value,
                                              right_operand,
-                                             offsets));
+                                             offsets,
+                                             offset_candidates));
                         break;
                     }
                     case proto::plan::ArithOpType::Mul: {
@@ -1830,7 +1882,8 @@ PhyBinaryArithOpEvalRangeExpr::ExecRangeVisitorImplForIndex(
                                              sub_batch_size,
                                              value,
                                              right_operand,
-                                             offsets));
+                                             offsets,
+                                             offset_candidates));
                         break;
                     }
                     case proto::plan::ArithOpType::Div: {
@@ -1843,7 +1896,8 @@ PhyBinaryArithOpEvalRangeExpr::ExecRangeVisitorImplForIndex(
                                              sub_batch_size,
                                              value,
                                              right_operand,
-                                             offsets));
+                                             offsets,
+                                             offset_candidates));
                         break;
                     }
                     case proto::plan::ArithOpType::Mod: {
@@ -1856,7 +1910,8 @@ PhyBinaryArithOpEvalRangeExpr::ExecRangeVisitorImplForIndex(
                                              sub_batch_size,
                                              value,
                                              right_operand,
-                                             offsets));
+                                             offsets,
+                                             offset_candidates));
                         break;
                     }
                     case proto::plan::ArithOpType::BitAnd: {
@@ -1869,7 +1924,8 @@ PhyBinaryArithOpEvalRangeExpr::ExecRangeVisitorImplForIndex(
                                              sub_batch_size,
                                              value,
                                              right_operand,
-                                             offsets));
+                                             offsets,
+                                             offset_candidates));
                         break;
                     }
                     case proto::plan::ArithOpType::BitOr: {
@@ -1882,7 +1938,8 @@ PhyBinaryArithOpEvalRangeExpr::ExecRangeVisitorImplForIndex(
                                              sub_batch_size,
                                              value,
                                              right_operand,
-                                             offsets));
+                                             offsets,
+                                             offset_candidates));
                         break;
                     }
                     case proto::plan::ArithOpType::BitXor: {
@@ -1895,7 +1952,8 @@ PhyBinaryArithOpEvalRangeExpr::ExecRangeVisitorImplForIndex(
                                              sub_batch_size,
                                              value,
                                              right_operand,
-                                             offsets));
+                                             offsets,
+                                             offset_candidates));
                         break;
                     }
                     default:
@@ -1919,7 +1977,8 @@ PhyBinaryArithOpEvalRangeExpr::ExecRangeVisitorImplForIndex(
                                              sub_batch_size,
                                              value,
                                              right_operand,
-                                             offsets));
+                                             offsets,
+                                             offset_candidates));
                         break;
                     }
                     case proto::plan::ArithOpType::Sub: {
@@ -1932,7 +1991,8 @@ PhyBinaryArithOpEvalRangeExpr::ExecRangeVisitorImplForIndex(
                                              sub_batch_size,
                                              value,
                                              right_operand,
-                                             offsets));
+                                             offsets,
+                                             offset_candidates));
                         break;
                     }
                     case proto::plan::ArithOpType::Mul: {
@@ -1945,7 +2005,8 @@ PhyBinaryArithOpEvalRangeExpr::ExecRangeVisitorImplForIndex(
                                              sub_batch_size,
                                              value,
                                              right_operand,
-                                             offsets));
+                                             offsets,
+                                             offset_candidates));
                         break;
                     }
                     case proto::plan::ArithOpType::Div: {
@@ -1958,7 +2019,8 @@ PhyBinaryArithOpEvalRangeExpr::ExecRangeVisitorImplForIndex(
                                              sub_batch_size,
                                              value,
                                              right_operand,
-                                             offsets));
+                                             offsets,
+                                             offset_candidates));
                         break;
                     }
                     case proto::plan::ArithOpType::Mod: {
@@ -1971,7 +2033,8 @@ PhyBinaryArithOpEvalRangeExpr::ExecRangeVisitorImplForIndex(
                                              sub_batch_size,
                                              value,
                                              right_operand,
-                                             offsets));
+                                             offsets,
+                                             offset_candidates));
                         break;
                     }
                     case proto::plan::ArithOpType::BitAnd: {
@@ -1984,7 +2047,8 @@ PhyBinaryArithOpEvalRangeExpr::ExecRangeVisitorImplForIndex(
                                              sub_batch_size,
                                              value,
                                              right_operand,
-                                             offsets));
+                                             offsets,
+                                             offset_candidates));
                         break;
                     }
                     case proto::plan::ArithOpType::BitOr: {
@@ -1997,7 +2061,8 @@ PhyBinaryArithOpEvalRangeExpr::ExecRangeVisitorImplForIndex(
                                              sub_batch_size,
                                              value,
                                              right_operand,
-                                             offsets));
+                                             offsets,
+                                             offset_candidates));
                         break;
                     }
                     case proto::plan::ArithOpType::BitXor: {
@@ -2010,7 +2075,8 @@ PhyBinaryArithOpEvalRangeExpr::ExecRangeVisitorImplForIndex(
                                              sub_batch_size,
                                              value,
                                              right_operand,
-                                             offsets));
+                                             offsets,
+                                             offset_candidates));
                         break;
                     }
                     default:
@@ -2034,7 +2100,8 @@ PhyBinaryArithOpEvalRangeExpr::ExecRangeVisitorImplForIndex(
                                              sub_batch_size,
                                              value,
                                              right_operand,
-                                             offsets));
+                                             offsets,
+                                             offset_candidates));
                         break;
                     }
                     case proto::plan::ArithOpType::Sub: {
@@ -2047,7 +2114,8 @@ PhyBinaryArithOpEvalRangeExpr::ExecRangeVisitorImplForIndex(
                                              sub_batch_size,
                                              value,
                                              right_operand,
-                                             offsets));
+                                             offsets,
+                                             offset_candidates));
                         break;
                     }
                     case proto::plan::ArithOpType::Mul: {
@@ -2060,7 +2128,8 @@ PhyBinaryArithOpEvalRangeExpr::ExecRangeVisitorImplForIndex(
                                              sub_batch_size,
                                              value,
                                              right_operand,
-                                             offsets));
+                                             offsets,
+                                             offset_candidates));
                         break;
                     }
                     case proto::plan::ArithOpType::Div: {
@@ -2073,7 +2142,8 @@ PhyBinaryArithOpEvalRangeExpr::ExecRangeVisitorImplForIndex(
                                              sub_batch_size,
                                              value,
                                              right_operand,
-                                             offsets));
+                                             offsets,
+                                             offset_candidates));
                         break;
                     }
                     case proto::plan::ArithOpType::Mod: {
@@ -2086,7 +2156,8 @@ PhyBinaryArithOpEvalRangeExpr::ExecRangeVisitorImplForIndex(
                                              sub_batch_size,
                                              value,
                                              right_operand,
-                                             offsets));
+                                             offsets,
+                                             offset_candidates));
                         break;
                     }
                     case proto::plan::ArithOpType::BitAnd: {
@@ -2099,7 +2170,8 @@ PhyBinaryArithOpEvalRangeExpr::ExecRangeVisitorImplForIndex(
                                              sub_batch_size,
                                              value,
                                              right_operand,
-                                             offsets));
+                                             offsets,
+                                             offset_candidates));
                         break;
                     }
                     case proto::plan::ArithOpType::BitOr: {
@@ -2112,7 +2184,8 @@ PhyBinaryArithOpEvalRangeExpr::ExecRangeVisitorImplForIndex(
                                              sub_batch_size,
                                              value,
                                              right_operand,
-                                             offsets));
+                                             offsets,
+                                             offset_candidates));
                         break;
                     }
                     case proto::plan::ArithOpType::BitXor: {
@@ -2125,7 +2198,8 @@ PhyBinaryArithOpEvalRangeExpr::ExecRangeVisitorImplForIndex(
                                              sub_batch_size,
                                              value,
                                              right_operand,
-                                             offsets));
+                                             offsets,
+                                             offset_candidates));
                         break;
                     }
                     default:
@@ -2149,7 +2223,8 @@ PhyBinaryArithOpEvalRangeExpr::ExecRangeVisitorImplForIndex(
                                              sub_batch_size,
                                              value,
                                              right_operand,
-                                             offsets));
+                                             offsets,
+                                             offset_candidates));
                         break;
                     }
                     case proto::plan::ArithOpType::Sub: {
@@ -2162,7 +2237,8 @@ PhyBinaryArithOpEvalRangeExpr::ExecRangeVisitorImplForIndex(
                                              sub_batch_size,
                                              value,
                                              right_operand,
-                                             offsets));
+                                             offsets,
+                                             offset_candidates));
                         break;
                     }
                     case proto::plan::ArithOpType::Mul: {
@@ -2175,7 +2251,8 @@ PhyBinaryArithOpEvalRangeExpr::ExecRangeVisitorImplForIndex(
                                              sub_batch_size,
                                              value,
                                              right_operand,
-                                             offsets));
+                                             offsets,
+                                             offset_candidates));
                         break;
                     }
                     case proto::plan::ArithOpType::Div: {
@@ -2188,7 +2265,8 @@ PhyBinaryArithOpEvalRangeExpr::ExecRangeVisitorImplForIndex(
                                              sub_batch_size,
                                              value,
                                              right_operand,
-                                             offsets));
+                                             offsets,
+                                             offset_candidates));
                         break;
                     }
                     case proto::plan::ArithOpType::Mod: {
@@ -2201,7 +2279,8 @@ PhyBinaryArithOpEvalRangeExpr::ExecRangeVisitorImplForIndex(
                                              sub_batch_size,
                                              value,
                                              right_operand,
-                                             offsets));
+                                             offsets,
+                                             offset_candidates));
                         break;
                     }
                     case proto::plan::ArithOpType::BitAnd: {
@@ -2214,7 +2293,8 @@ PhyBinaryArithOpEvalRangeExpr::ExecRangeVisitorImplForIndex(
                                              sub_batch_size,
                                              value,
                                              right_operand,
-                                             offsets));
+                                             offsets,
+                                             offset_candidates));
                         break;
                     }
                     case proto::plan::ArithOpType::BitOr: {
@@ -2227,7 +2307,8 @@ PhyBinaryArithOpEvalRangeExpr::ExecRangeVisitorImplForIndex(
                                              sub_batch_size,
                                              value,
                                              right_operand,
-                                             offsets));
+                                             offsets,
+                                             offset_candidates));
                         break;
                     }
                     case proto::plan::ArithOpType::BitXor: {
@@ -2240,7 +2321,8 @@ PhyBinaryArithOpEvalRangeExpr::ExecRangeVisitorImplForIndex(
                                              sub_batch_size,
                                              value,
                                              right_operand,
-                                             offsets));
+                                             offsets,
+                                             offset_candidates));
                         break;
                     }
                     default:
@@ -2989,7 +3071,7 @@ PhyBinaryArithOpEvalRangeExpr::PrefetchRawData() {
 
 template VectorPtr
 PhyBinaryArithOpEvalRangeExpr::ExecRangeVisitorImpl<int64_t>(
-    OffsetVector*);  // add this for macos
+    OffsetVector*, const TargetBitmapView&);  // add this for macos
 
 }  //namespace exec
 }  // namespace milvus

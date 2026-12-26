@@ -132,12 +132,9 @@ func TestExpr_BloomMatch(t *testing.T) {
 		require.NoError(t, err)
 		binary := expr.GetBinaryExpr()
 		require.NotNil(t, binary)
-		// the expression rewriter may reorder AND operands; find the bloom side.
-		bloomSide := binary.GetRight()
-		if bloomSide.GetBloomFilterExpr() == nil {
-			bloomSide = binary.GetLeft()
-		}
-		filter := requireBloomFilterExpr(t, bloomSide)
+		// The expression rewriter keeps the written order of AND operands.
+		require.NotNil(t, binary.GetLeft().GetUnaryRangeExpr())
+		filter := requireBloomFilterExpr(t, binary.GetRight())
 		assert.True(t, filter.TestInt64(1))
 	})
 

@@ -3,7 +3,6 @@ package rewriter
 import (
 	"fmt"
 	"math"
-	"slices"
 	"sort"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
@@ -146,6 +145,12 @@ func resolveBinaryRangeEffectiveType(col *planpb.ColumnInfo, lower, upper *planp
 }
 
 func combineAndRangePredicates(parts []*planpb.Expr, canFoldEmpty func(*planpb.ColumnInfo) bool) []*planpb.Expr {
+	return applyOperandMerges(parts, planAndRangePredicates(parts, canFoldEmpty))
+}
+
+// planAndRangePredicates returns the AND range-tightening merges of parts
+// without applying them, so that a caller can apply them to a sublist.
+func planAndRangePredicates(parts []*planpb.Expr, canFoldEmpty func(*planpb.ColumnInfo) bool) []operandMerge {
 	type group struct {
 		col    *planpb.ColumnInfo
 		effDt  schemapb.DataType // effective type for comparison
@@ -153,8 +158,6 @@ func combineAndRangePredicates(parts []*planpb.Expr, canFoldEmpty func(*planpb.C
 		uppers []bound
 	}
 	groups := map[string]*group{}
-	// exprs not eligible for range optimization
-	others := []int{}
 	isRangeOp := func(op planpb.OpType) bool {
 		return op == planpb.OpType_GreaterThan || op == planpb.OpType_GreaterEqual ||
 			op == planpb.OpType_LessThan || op == planpb.OpType_LessEqual
@@ -162,18 +165,15 @@ func combineAndRangePredicates(parts []*planpb.Expr, canFoldEmpty func(*planpb.C
 	for idx, e := range parts {
 		u := e.GetUnaryRangeExpr()
 		if u == nil || !isRangeOp(u.GetOp()) || u.GetValue() == nil {
-			others = append(others, idx)
 			continue
 		}
 		col := u.GetColumnInfo()
 		if col == nil {
-			others = append(others, idx)
 			continue
 		}
 		// Only optimize for supported types and matching value type
 		effDt, ok := resolveEffectiveType(col)
 		if !ok || !valueMatchesType(col, effDt, u.GetValue()) {
-			others = append(others, idx)
 			continue
 		}
 		// For JSON fields, determine the actual effective type from the literal value
@@ -181,7 +181,6 @@ func combineAndRangePredicates(parts []*planpb.Expr, canFoldEmpty func(*planpb.C
 			var typeOk bool
 			effDt, typeOk = resolveJSONEffectiveType(u.GetValue())
 			if !typeOk {
-				others = append(others, idx)
 				continue
 			}
 		}
@@ -204,15 +203,17 @@ func combineAndRangePredicates(parts []*planpb.Expr, canFoldEmpty func(*planpb.C
 			g.uppers = append(g.uppers, b)
 		}
 	}
-	used := make([]bool, len(parts))
-	out := make([]*planpb.Expr, 0, len(parts))
-	for _, idx := range others {
-		out = append(out, parts[idx])
-		used[idx] = true
-	}
+	var merges []operandMerge
 	for _, g := range groups {
 		if len(g.lowers)+len(g.uppers) == 1 {
 			continue
+		}
+		members := make([]int, 0, len(g.lowers)+len(g.uppers))
+		for _, b := range g.lowers {
+			members = append(members, b.exprIndex)
+		}
+		for _, b := range g.uppers {
+			members = append(members, b.exprIndex)
 		}
 		// Use the effective type stored in the group
 		var bestLower *bound
@@ -249,45 +250,27 @@ func combineAndRangePredicates(parts []*planpb.Expr, canFoldEmpty func(*planpb.C
 				continue
 			}
 
-			for _, b := range g.lowers {
-				used[b.exprIndex] = true
-			}
-			for _, b := range g.uppers {
-				used[b.exprIndex] = true
-			}
-
 			if isEmpty {
 				// Empty interval → constant false
-				out = append(out, newAlwaysFalseExpr())
+				merges = append(merges, operandMerge{members: members, expr: newAlwaysFalseExpr()})
 			} else {
-				out = append(out, newBinaryRangeExpr(g.col, bestLower.inclusive, bestUpper.inclusive, bestLower.value, bestUpper.value))
+				merges = append(merges, operandMerge{members: members, expr: newBinaryRangeExpr(g.col, bestLower.inclusive, bestUpper.inclusive, bestLower.value, bestUpper.value)})
 			}
 		} else if bestLower != nil {
-			for _, b := range g.lowers {
-				used[b.exprIndex] = true
-			}
 			op := planpb.OpType_GreaterThan
 			if bestLower.inclusive {
 				op = planpb.OpType_GreaterEqual
 			}
-			out = append(out, newUnaryRangeExpr(g.col, op, bestLower.value))
+			merges = append(merges, operandMerge{members: members, expr: newUnaryRangeExpr(g.col, op, bestLower.value)})
 		} else if bestUpper != nil {
-			for _, b := range g.uppers {
-				used[b.exprIndex] = true
-			}
 			op := planpb.OpType_LessThan
 			if bestUpper.inclusive {
 				op = planpb.OpType_LessEqual
 			}
-			out = append(out, newUnaryRangeExpr(g.col, op, bestUpper.value))
+			merges = append(merges, operandMerge{members: members, expr: newUnaryRangeExpr(g.col, op, bestUpper.value)})
 		}
 	}
-	for i := range parts {
-		if !used[i] {
-			out = append(out, parts[i])
-		}
-	}
-	return out
+	return merges
 }
 
 func (v *visitor) combineOrRangePredicates(parts []*planpb.Expr) []*planpb.Expr {
@@ -303,7 +286,6 @@ func (v *visitor) combineOrRangePredicates(parts []*planpb.Expr) []*planpb.Expr 
 		bounds   []bound
 	}
 	groups := map[key]*group{}
-	others := []int{}
 	isRangeOp := func(op planpb.OpType) bool {
 		return op == planpb.OpType_GreaterThan || op == planpb.OpType_GreaterEqual ||
 			op == planpb.OpType_LessThan || op == planpb.OpType_LessEqual
@@ -311,17 +293,14 @@ func (v *visitor) combineOrRangePredicates(parts []*planpb.Expr) []*planpb.Expr 
 	for idx, e := range parts {
 		u := e.GetUnaryRangeExpr()
 		if u == nil || !isRangeOp(u.GetOp()) || u.GetValue() == nil {
-			others = append(others, idx)
 			continue
 		}
 		col := u.GetColumnInfo()
 		if col == nil {
-			others = append(others, idx)
 			continue
 		}
 		effDt, ok := resolveEffectiveType(col)
 		if !ok || !valueMatchesType(col, effDt, u.GetValue()) {
-			others = append(others, idx)
 			continue
 		}
 		// For JSON fields, determine the actual effective type from the literal value
@@ -329,7 +308,6 @@ func (v *visitor) combineOrRangePredicates(parts []*planpb.Expr) []*planpb.Expr 
 			var typeOk bool
 			effDt, typeOk = resolveJSONEffectiveType(u.GetValue())
 			if !typeOk {
-				others = append(others, idx)
 				continue
 			}
 		}
@@ -347,15 +325,14 @@ func (v *visitor) combineOrRangePredicates(parts []*planpb.Expr) []*planpb.Expr 
 			exprIndex: idx,
 		})
 	}
-	used := make([]bool, len(parts))
-	out := make([]*planpb.Expr, 0, len(parts))
-	for _, idx := range others {
-		out = append(out, parts[idx])
-		used[idx] = true
-	}
+	var merges []operandMerge
 	for _, g := range groups {
 		if len(g.bounds) <= 1 {
 			continue
+		}
+		members := make([]int, 0, len(g.bounds))
+		for _, b := range g.bounds {
+			members = append(members, b.exprIndex)
 		}
 		if g.dirLower {
 			var best *bound
@@ -367,14 +344,11 @@ func (v *visitor) combineOrRangePredicates(parts []*planpb.Expr) []*planpb.Expr 
 					best = &b
 				}
 			}
-			for _, b := range g.bounds {
-				used[b.exprIndex] = true
-			}
 			op := planpb.OpType_GreaterThan
 			if best.inclusive {
 				op = planpb.OpType_GreaterEqual
 			}
-			out = append(out, newUnaryRangeExpr(g.col, op, best.value))
+			merges = append(merges, operandMerge{members: members, expr: newUnaryRangeExpr(g.col, op, best.value)})
 		} else {
 			var best *bound
 			for i := range g.bounds {
@@ -385,22 +359,14 @@ func (v *visitor) combineOrRangePredicates(parts []*planpb.Expr) []*planpb.Expr 
 					best = &b
 				}
 			}
-			for _, b := range g.bounds {
-				used[b.exprIndex] = true
-			}
 			op := planpb.OpType_LessThan
 			if best.inclusive {
 				op = planpb.OpType_LessEqual
 			}
-			out = append(out, newUnaryRangeExpr(g.col, op, best.value))
+			merges = append(merges, operandMerge{members: members, expr: newUnaryRangeExpr(g.col, op, best.value)})
 		}
 	}
-	for i := range parts {
-		if !used[i] {
-			out = append(out, parts[i])
-		}
-	}
-	return out
+	return applyOperandMerges(parts, merges)
 }
 
 func newBinaryRangeExpr(col *planpb.ColumnInfo, lowerInclusive bool, upperInclusive bool, lower *planpb.GenericValue, upper *planpb.GenericValue) *planpb.Expr {
@@ -559,19 +525,16 @@ func (v *visitor) combineAndBinaryRanges(parts []*planpb.Expr) []*planpb.Expr {
 		hasRange  bool
 	}
 	groups := map[string]*group{}
-	others := []int{}
 
 	for idx, e := range parts {
 		// Try BinaryRangeExpr
 		if bre := e.GetBinaryRangeExpr(); bre != nil {
 			col := bre.GetColumnInfo()
 			if col == nil {
-				others = append(others, idx)
 				continue
 			}
 			effDt, ok := resolveBinaryRangeEffectiveType(col, bre.GetLowerValue(), bre.GetUpperValue())
 			if !ok {
-				others = append(others, idx)
 				continue
 			}
 			key := columnKey(col) + fmt.Sprintf("|%d", effDt)
@@ -600,19 +563,16 @@ func (v *visitor) combineAndBinaryRanges(parts []*planpb.Expr) []*planpb.Expr {
 			if isEquality || op == planpb.OpType_GreaterThan || op == planpb.OpType_GreaterEqual ||
 				op == planpb.OpType_LessThan || op == planpb.OpType_LessEqual {
 				if col == nil {
-					others = append(others, idx)
 					continue
 				}
 				effDt, ok := resolveEffectiveType(col)
 				if !ok || !valueMatchesType(col, effDt, ure.GetValue()) {
-					others = append(others, idx)
 					continue
 				}
 				if effDt == schemapb.DataType_JSON {
 					var typeOk bool
 					effDt, typeOk = resolveJSONEffectiveType(ure.GetValue())
 					if !typeOk {
-						others = append(others, idx)
 						continue
 					}
 				}
@@ -624,8 +584,6 @@ func (v *visitor) combineAndBinaryRanges(parts []*planpb.Expr) []*planpb.Expr {
 				}
 				if isEquality {
 					g.equality = e
-					// Keep the original position if this point cannot be merged.
-					others = append(others, idx)
 					g.intervals = append(g.intervals, interval{
 						lower:     ure.GetValue(),
 						lowerInc:  true,
@@ -660,14 +618,9 @@ func (v *visitor) combineAndBinaryRanges(parts []*planpb.Expr) []*planpb.Expr {
 				continue
 			}
 		}
-
-		// Not a range expr we can optimize
-		others = append(others, idx)
 	}
 
-	used := make([]bool, len(parts))
-	var merged []*planpb.Expr
-
+	var merges []operandMerge
 	for _, g := range groups {
 		if g.effDt == schemapb.DataType_VarChar && !g.hasRange {
 			continue
@@ -713,6 +666,11 @@ func (v *visitor) combineAndBinaryRanges(parts []*planpb.Expr) []*planpb.Expr {
 			}
 		}
 
+		members := make([]int, 0, len(g.intervals))
+		for _, iv := range g.intervals {
+			members = append(members, iv.exprIndex)
+		}
+
 		// Check if intersection is empty
 		if finalLower != nil && finalUpper != nil {
 			c := cmpGeneric(g.effDt, finalLower, finalUpper)
@@ -730,54 +688,36 @@ func (v *visitor) combineAndBinaryRanges(parts []*planpb.Expr) []*planpb.Expr {
 					continue
 				}
 				// Empty intersection → constant false
-				for _, iv := range g.intervals {
-					used[iv.exprIndex] = true
-				}
-				merged = append(merged, newAlwaysFalseExpr())
+				merges = append(merges, operandMerge{members: members, expr: newAlwaysFalseExpr()})
 				continue
 			}
 		}
 
-		// Mark all intervals as used
-		for _, iv := range g.intervals {
-			used[iv.exprIndex] = true
-		}
-
 		// Emit the merged interval
+		var replacement *planpb.Expr
 		if g.equality != nil {
-			merged = append(merged, g.equality)
+			replacement = g.equality
 		} else if finalLower != nil && finalUpper != nil {
-			merged = append(merged, newBinaryRangeExpr(g.col, finalLowerInc, finalUpperInc, finalLower, finalUpper))
+			replacement = newBinaryRangeExpr(g.col, finalLowerInc, finalUpperInc, finalLower, finalUpper)
 		} else if finalLower != nil {
 			op := planpb.OpType_GreaterThan
 			if finalLowerInc {
 				op = planpb.OpType_GreaterEqual
 			}
-			merged = append(merged, newUnaryRangeExpr(g.col, op, finalLower))
+			replacement = newUnaryRangeExpr(g.col, op, finalLower)
 		} else if finalUpper != nil {
 			op := planpb.OpType_LessThan
 			if finalUpperInc {
 				op = planpb.OpType_LessEqual
 			}
-			merged = append(merged, newUnaryRangeExpr(g.col, op, finalUpper))
+			replacement = newUnaryRangeExpr(g.col, op, finalUpper)
+		}
+		if replacement != nil {
+			merges = append(merges, operandMerge{members: members, expr: replacement})
 		}
 	}
 
-	out := make([]*planpb.Expr, 0, len(parts))
-	for _, idx := range others {
-		if !used[idx] {
-			out = append(out, parts[idx])
-			used[idx] = true
-		}
-	}
-	out = append(out, merged...)
-	for i := range parts {
-		if !used[i] {
-			out = append(out, parts[i])
-		}
-	}
-
-	return out
+	return applyOperandMerges(parts, merges)
 }
 
 // combineOrPointRanges unions equality points with connected ranges on
@@ -864,7 +804,7 @@ func combineOrPointRanges(parts []*planpb.Expr) []*planpb.Expr {
 		}
 	}
 
-	var out []*planpb.Expr
+	var merges []operandMerge
 	for _, g := range groups {
 		if len(g.intervals) < 2 {
 			continue
@@ -882,7 +822,7 @@ func combineOrPointRanges(parts []*planpb.Expr) []*planpb.Expr {
 		for end := 0; end < len(g.intervals); {
 			start := end
 			merged := g.intervals[start]
-			anchor, hasPoint, hasRange := merged.index, merged.point, !merged.point
+			hasPoint, hasRange := merged.point, !merged.point
 			for end++; end < len(g.intervals); end++ {
 				iv := g.intervals[end]
 				if merged.upper != nil && iv.lower != nil {
@@ -903,7 +843,6 @@ func combineOrPointRanges(parts []*planpb.Expr) []*planpb.Expr {
 						merged.upperInc = merged.upperInc || iv.upperInc
 					}
 				}
-				anchor = min(anchor, iv.index)
 				hasPoint = hasPoint || iv.point
 				hasRange = hasRange || !iv.point
 			}
@@ -932,19 +871,14 @@ func combineOrPointRanges(parts []*planpb.Expr) []*planpb.Expr {
 				}
 				return []*planpb.Expr{newAlwaysTrueExpr()}
 			}
-			if out == nil {
-				out = slices.Clone(parts)
-			}
+			members := make([]int, 0, end-start)
 			for _, iv := range g.intervals[start:end] {
-				out[iv.index] = nil
+				members = append(members, iv.index)
 			}
-			out[anchor] = replacement
+			merges = append(merges, operandMerge{members: members, expr: replacement})
 		}
 	}
-	if out == nil {
-		return parts
-	}
-	return slices.DeleteFunc(out, func(e *planpb.Expr) bool { return e == nil })
+	return applyOperandMerges(parts, merges)
 }
 
 // combineOrBinaryRanges merges BinaryRangeExpr nodes with OR semantics (union if overlapping/adjacent).
@@ -964,19 +898,16 @@ func (v *visitor) combineOrBinaryRanges(parts []*planpb.Expr) []*planpb.Expr {
 		intervals []interval
 	}
 	groups := map[string]*group{}
-	others := []int{}
 
 	for idx, e := range parts {
 		// Try BinaryRangeExpr
 		if bre := e.GetBinaryRangeExpr(); bre != nil {
 			col := bre.GetColumnInfo()
 			if col == nil {
-				others = append(others, idx)
 				continue
 			}
 			effDt, ok := resolveBinaryRangeEffectiveType(col, bre.GetLowerValue(), bre.GetUpperValue())
 			if !ok {
-				others = append(others, idx)
 				continue
 			}
 			key := columnKey(col) + fmt.Sprintf("|%d", effDt)
@@ -1003,19 +934,16 @@ func (v *visitor) combineOrBinaryRanges(parts []*planpb.Expr) []*planpb.Expr {
 				op == planpb.OpType_LessThan || op == planpb.OpType_LessEqual {
 				col := ure.GetColumnInfo()
 				if col == nil {
-					others = append(others, idx)
 					continue
 				}
 				effDt, ok := resolveEffectiveType(col)
 				if !ok || !valueMatchesType(col, effDt, ure.GetValue()) {
-					others = append(others, idx)
 					continue
 				}
 				if effDt == schemapb.DataType_JSON {
 					var typeOk bool
 					effDt, typeOk = resolveJSONEffectiveType(ure.GetValue())
 					if !typeOk {
-						others = append(others, idx)
 						continue
 					}
 				}
@@ -1049,17 +977,9 @@ func (v *visitor) combineOrBinaryRanges(parts []*planpb.Expr) []*planpb.Expr {
 				continue
 			}
 		}
-
-		others = append(others, idx)
 	}
 
-	used := make([]bool, len(parts))
-	out := make([]*planpb.Expr, 0, len(parts))
-	for _, idx := range others {
-		out = append(out, parts[idx])
-		used[idx] = true
-	}
-
+	var merges []operandMerge
 	for _, g := range groups {
 		if len(g.intervals) == 0 {
 			continue
@@ -1198,24 +1118,15 @@ func (v *visitor) combineOrBinaryRanges(parts []*planpb.Expr) []*planpb.Expr {
 					}
 				}
 
-				// Mark both as used
-				used[first.exprIndex] = true
-				used[second.exprIndex] = true
-
-				// Emit merged interval
-				out = append(out, newBinaryRangeExpr(g.col, mergedLowerInc, mergedUpperInc, mergedLower, mergedUpper))
+				merges = append(merges, operandMerge{
+					members: []int{first.exprIndex, second.exprIndex},
+					expr:    newBinaryRangeExpr(g.col, mergedLowerInc, mergedUpperInc, mergedLower, mergedUpper),
+				})
 			}
 		}
 		// For more than 2 intervals, we'd need more sophisticated merging logic
 		// For now, we'll leave them separate
 	}
 
-	// Add unused parts
-	for i := range parts {
-		if !used[i] {
-			out = append(out, parts[i])
-		}
-	}
-
-	return out
+	return applyOperandMerges(parts, merges)
 }
