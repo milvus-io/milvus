@@ -48,6 +48,7 @@ import (
 var Params *paramtable.ComponentParam = paramtable.Get()
 
 type MixCoordClient struct {
+	serverID int64 // the active session used to establish this connection
 	rootcoordpb.RootCoordClient
 	datapb.DataCoordClient
 	querypb.QueryCoordClient
@@ -55,9 +56,10 @@ type MixCoordClient struct {
 
 // Client grpc client
 type Client struct {
-	grpcClient grpcclient.GrpcClient[MixCoordClient]
-	sess       *sessionutil.Session
-	ctx        context.Context
+	grpcClient      grpcclient.GrpcClient[MixCoordClient]
+	allocatorClient grpcclient.GrpcClient[MixCoordClient]
+	sess            *sessionutil.Session
+	ctx             context.Context
 }
 
 // NewClient create root coordinator client with specified etcd info and timeout
@@ -72,26 +74,42 @@ func NewClient(ctx context.Context) (types.MixCoordClient, error) {
 		mlog.Debug(ctx, "New MixCoord Client failed", mlog.Err(err))
 		return nil, err
 	}
+	return newClient(ctx, sess)
+}
+
+func newClient(ctx context.Context, sess *sessionutil.Session) (types.MixCoordClient, error) {
 	config := &Params.RootCoordGrpcClientCfg
-	client := &Client{
-		grpcClient: grpcclient.NewClientBase[MixCoordClient](config, "milvus.proto.rootcoord.RootCoord"),
-		sess:       sess,
-		ctx:        ctx,
+	main := grpcclient.NewClientBase[MixCoordClient](config, "milvus.proto.rootcoord.RootCoord")
+	alloc := grpcclient.NewClientBase[MixCoordClient](config, "milvus.proto.rootcoord.RootCoord")
+	client := &Client{grpcClient: main, allocatorClient: alloc, sess: sess, ctx: ctx}
+
+	// Both connections discover the same ACTIVE session. A retryable failure on
+	// the ordinary connection must not retire the one used for allocations.
+	bases := []*grpcclient.ClientBase[MixCoordClient]{main, alloc}
+	for _, base := range bases {
+		base.SetRole(typeutil.MixCoordRole)
+		base.SetSession(sess)
+		base.SetGetAddrFunc(func() (string, error) {
+			return client.getMixCoordAddr(base)
+		})
+		base.SetNewGrpcClientFunc(func(cc *grpc.ClientConn) MixCoordClient {
+			c := client.newGrpcClient(cc)
+			c.serverID = base.GetNodeID()
+			return c
+		})
 	}
-	client.grpcClient.SetRole(typeutil.MixCoordRole)
-	client.grpcClient.SetGetAddrFunc(client.getMixCoordAddr)
-	client.grpcClient.SetNewGrpcClientFunc(client.newGrpcClient)
-	client.grpcClient.SetSession(sess)
 
 	if Params.InternalTLSCfg.InternalTLSEnabled.GetAsBool() {
-		client.grpcClient.EnableEncryption()
 		cp, err := utils.CreateCertPoolforClient(Params.InternalTLSCfg.InternalTLSCaPemPath.GetValue(), "RootCoord")
 		if err != nil {
 			mlog.Error(ctx, "Failed to create cert pool for RootCoord client")
 			return nil, err
 		}
-		client.grpcClient.SetInternalTLSCertPool(cp)
-		client.grpcClient.SetInternalTLSServerName(Params.InternalTLSCfg.InternalTLSSNI.GetValue())
+		for _, base := range bases {
+			base.EnableEncryption()
+			base.SetInternalTLSCertPool(cp)
+			base.SetInternalTLSServerName(Params.InternalTLSCfg.InternalTLSSNI.GetValue())
+		}
 	}
 	return client, nil
 }
@@ -105,8 +123,10 @@ func (c *Client) newGrpcClient(cc *grpc.ClientConn) MixCoordClient {
 	}
 }
 
-func (c *Client) getMixCoordAddr() (string, error) {
-	key := c.grpcClient.GetRole()
+// Resolve both identity and address from the current ACTIVE key on every dial,
+// including reconnects across upgrades and rollbacks.
+func (c *Client) getMixCoordAddr(base grpcclient.GrpcClient[MixCoordClient]) (string, error) {
+	key := base.GetRole()
 	msess, _, err := c.sess.GetSessions(c.ctx, key)
 	if err != nil {
 		mlog.Debug(context.TODO(), "MixCoordClient GetSessions failed", mlog.Any("key", key))
@@ -115,7 +135,7 @@ func (c *Client) getMixCoordAddr() (string, error) {
 	ms, ok := msess[key]
 	if !ok {
 		if paramtable.GetRole() == typeutil.StandaloneRole {
-			return c.getCompatibleMixCoordAddr()
+			return c.getCompatibleMixCoordAddr(base)
 		} else {
 			mlog.Warn(context.TODO(), "MixCoordClient mess key not exist", mlog.Any("key", key))
 			return "", merr.WrapErrNodeNotFound(0, "find no available mixcoord, check mixcoord state")
@@ -125,12 +145,12 @@ func (c *Client) getMixCoordAddr() (string, error) {
 		mlog.String("address", ms.Address),
 		mlog.Int64("serverID", ms.ServerID),
 		mlog.String("role", key))
-	c.grpcClient.SetNodeID(ms.ServerID)
+	base.SetNodeID(ms.ServerID)
 	return ms.Address, nil
 }
 
 // compatible with standalone mode upgrade from 2.5, shoule be removed in 3.0
-func (c *Client) getCompatibleMixCoordAddr() (string, error) {
+func (c *Client) getCompatibleMixCoordAddr(base grpcclient.GrpcClient[MixCoordClient]) (string, error) {
 	msess, _, err := c.sess.GetSessions(c.ctx, typeutil.RootCoordRole)
 	if err != nil {
 		mlog.Debug(context.TODO(), "mixCoordClient getSessions failed", mlog.Any("key", typeutil.RootCoordRole), mlog.Err(err))
@@ -142,17 +162,21 @@ func (c *Client) getCompatibleMixCoordAddr() (string, error) {
 		return "", merr.WrapErrNodeNotFound(0, "find no available mixcoord, check mixcoord state")
 	}
 	mlog.Debug(context.TODO(), "MixCoordClient GetSessions use rootCoord", mlog.Any("key", typeutil.RootCoordRole))
-	c.grpcClient.SetNodeID(ms.ServerID)
+	base.SetNodeID(ms.ServerID)
 	return ms.Address, nil
 }
 
 // Close terminate grpc connection
 func (c *Client) Close() error {
-	return c.grpcClient.Close()
+	return errors.Join(c.grpcClient.Close(), c.allocatorClient.Close())
 }
 
 func wrapGrpcCall[T any](ctx context.Context, c *Client, call func(grpcClient MixCoordClient) (*T, error)) (*T, error) {
-	ret, err := c.grpcClient.ReCall(ctx, func(client MixCoordClient) (any, error) {
+	return callOn(ctx, c.grpcClient, call)
+}
+
+func callOn[T any](ctx context.Context, base grpcclient.GrpcClient[MixCoordClient], call func(MixCoordClient) (*T, error)) (*T, error) {
+	ret, err := base.ReCall(ctx, func(client MixCoordClient) (any, error) {
 		if !funcutil.CheckCtxValid(ctx) {
 			return nil, ctx.Err()
 		}
@@ -473,25 +497,23 @@ func (c *Client) ShowPartitionsInternal(ctx context.Context, in *milvuspb.ShowPa
 
 // AllocTimestamp global timestamp allocator
 func (c *Client) AllocTimestamp(ctx context.Context, in *rootcoordpb.AllocTimestampRequest, opts ...grpc.CallOption) (*rootcoordpb.AllocTimestampResponse, error) {
-	in = typeutil.Clone(in)
-	commonpbutil.UpdateMsgBase(
-		in.GetBase(),
-		commonpbutil.FillMsgBaseFromClient(paramtable.GetNodeID(), commonpbutil.WithTargetID(c.grpcClient.GetNodeID())),
-	)
-	return wrapGrpcCall(ctx, c, func(client MixCoordClient) (*rootcoordpb.AllocTimestampResponse, error) {
-		return client.AllocTimestamp(ctx, in)
+	return callOn(ctx, c.allocatorClient, func(client MixCoordClient) (*rootcoordpb.AllocTimestampResponse, error) {
+		req := typeutil.Clone(in)
+		commonpbutil.UpdateMsgBase(req.GetBase(),
+			commonpbutil.FillMsgBaseFromClient(paramtable.GetNodeID(), commonpbutil.WithTargetID(client.serverID)),
+		)
+		return client.AllocTimestamp(ctx, req, opts...)
 	})
 }
 
 // AllocID global ID allocator
 func (c *Client) AllocID(ctx context.Context, in *rootcoordpb.AllocIDRequest, opts ...grpc.CallOption) (*rootcoordpb.AllocIDResponse, error) {
-	in = typeutil.Clone(in)
-	commonpbutil.UpdateMsgBase(
-		in.GetBase(),
-		commonpbutil.FillMsgBaseFromClient(paramtable.GetNodeID(), commonpbutil.WithTargetID(c.grpcClient.GetNodeID())),
-	)
-	return wrapGrpcCall(ctx, c, func(client MixCoordClient) (*rootcoordpb.AllocIDResponse, error) {
-		return client.AllocID(ctx, in)
+	return callOn(ctx, c.allocatorClient, func(client MixCoordClient) (*rootcoordpb.AllocIDResponse, error) {
+		req := typeutil.Clone(in)
+		commonpbutil.UpdateMsgBase(req.GetBase(),
+			commonpbutil.FillMsgBaseFromClient(paramtable.GetNodeID(), commonpbutil.WithTargetID(client.serverID)),
+		)
+		return client.AllocID(ctx, req, opts...)
 	})
 }
 

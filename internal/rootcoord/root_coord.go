@@ -148,8 +148,9 @@ type Core struct {
 
 	metricsCacheManager *metricsinfo.MetricsCacheManager
 
-	idAllocator  allocator.Interface
-	tsoAllocator tso2.Allocator
+	idAllocator     allocator.Interface
+	tsoAllocator    tso2.Allocator
+	allocatorsReady chan struct{}
 
 	mixCoord       types.MixCoord
 	streamingCoord *streamingcoord.Server
@@ -191,9 +192,10 @@ func NewCore(c context.Context) (*Core, error) {
 	ctx, cancel := context.WithCancel(c)
 	rand.Seed(time.Now().UnixNano())
 	core := &Core{
-		ctx:            ctx,
-		cancel:         cancel,
-		metricsRequest: metricsinfo.NewMetricsRequest(),
+		ctx:             ctx,
+		cancel:          cancel,
+		allocatorsReady: make(chan struct{}),
+		metricsRequest:  metricsinfo.NewMetricsRequest(),
 	}
 
 	core.UpdateStateCode(commonpb.StateCode_Abnormal)
@@ -487,6 +489,11 @@ func (c *Core) initInternal() error {
 		return err
 	}
 
+	// Only the active MixCoord initializes the two persistent allocation
+	// windows. Keep advancing physical time while metadata is recovered.
+	c.startServerLoop()
+	close(c.allocatorsReady)
+
 	if err := c.initMetaTable(initCtx); err != nil {
 		return err
 	}
@@ -558,6 +565,12 @@ func (c *Core) Init() error {
 
 	c.initOnce.Do(func() {
 		initError = c.initInternal()
+		if initError != nil {
+			// Metadata recovery can fail after tsLoop has started.
+			c.cancel()
+			c.wg.Wait()
+			return
+		}
 		// Recover file resource refCnt for pending schema broadcast tasks before
 		// MixCoord registers DDL callbacks after coordinator recovery.
 		// See #48612.
@@ -566,8 +579,8 @@ func (c *Core) Init() error {
 			c.meta.RecoverFileResourceRefCnt(pending)
 			mlog.Info(context.TODO(), "recovered file resource refCnt from pending broadcast tasks", mlog.Int("count", len(pending)))
 		}
+		mlog.Info(context.TODO(), "RootCoord init successfully")
 	})
-	mlog.Info(context.TODO(), "RootCoord init successfully")
 	return initError
 }
 
@@ -742,7 +755,6 @@ func (c *Core) startInternal() error {
 		}
 	}()
 
-	c.startServerLoop()
 	c.UpdateStateCode(commonpb.StateCode_Healthy)
 	sessionutil.SaveServerInfo(typeutil.MixCoordRole, c.session.GetServerID())
 	mlog.Info(context.TODO(), "rootcoord startup successfully")
@@ -1744,9 +1756,26 @@ func (c *Core) GetPChannelInfo(ctx context.Context, in *rootcoordpb.GetPChannelI
 	return c.meta.GetPChannelInfo(ctx, in.GetPchannel()), nil
 }
 
+// AllocatorsReady is closed once both allocators can serve requests.
+func (c *Core) AllocatorsReady() <-chan struct{} {
+	return c.allocatorsReady
+}
+
+func (c *Core) checkAllocatorReady() error {
+	state := c.GetStateCode()
+	if state == commonpb.StateCode_Initializing && c.ctx.Err() == nil {
+		select {
+		case <-c.allocatorsReady:
+			return nil
+		default:
+		}
+	}
+	return merr.CheckHealthy(state)
+}
+
 // AllocTimestamp alloc timestamp
 func (c *Core) AllocTimestamp(ctx context.Context, in *rootcoordpb.AllocTimestampRequest) (*rootcoordpb.AllocTimestampResponse, error) {
-	if err := merr.CheckHealthy(c.GetStateCode()); err != nil {
+	if err := c.checkAllocatorReady(); err != nil {
 		return &rootcoordpb.AllocTimestampResponse{
 			Status: merr.Status(err),
 		}, nil
@@ -1788,7 +1817,7 @@ func (c *Core) AllocTimestamp(ctx context.Context, in *rootcoordpb.AllocTimestam
 
 // AllocID alloc ids
 func (c *Core) AllocID(ctx context.Context, in *rootcoordpb.AllocIDRequest) (*rootcoordpb.AllocIDResponse, error) {
-	if err := merr.CheckHealthy(c.GetStateCode()); err != nil {
+	if err := c.checkAllocatorReady(); err != nil {
 		return &rootcoordpb.AllocIDResponse{
 			Status: merr.Status(err),
 		}, nil

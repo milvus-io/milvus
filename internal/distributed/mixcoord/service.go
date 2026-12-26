@@ -28,6 +28,7 @@ import (
 	"go.uber.org/atomic"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/keepalive"
+	"google.golang.org/grpc/tap"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
@@ -36,7 +37,7 @@ import (
 	"github.com/milvus-io/milvus/internal/distributed/utils"
 	"github.com/milvus-io/milvus/internal/types"
 	"github.com/milvus-io/milvus/internal/util/dependency"
-	_ "github.com/milvus-io/milvus/internal/util/grpcclient"
+	"github.com/milvus-io/milvus/internal/util/grpcclient"
 	streamingserviceinterceptor "github.com/milvus-io/milvus/internal/util/streamingutil/service/interceptor"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
@@ -57,22 +58,18 @@ import (
 
 // Server grpc wrapper
 type Server struct {
-	mixCoord       types.MixCoordComponent
-	recoveryWaiter recoveryWaiter
-	grpcServer     *grpc.Server
-	listener       *netutil.NetListener
-	grpcErrChan    chan error
+	mixCoord        types.MixCoordComponent
+	allocatorsReady <-chan struct{}
+	recoveryDone    <-chan struct{}
+	grpcServer      *grpc.Server
+	listener        *netutil.NetListener
+	grpcErrChan     chan error
 
 	grpcWG    sync.WaitGroup
 	grpcReady atomic.Bool
 
-	// grpcServing is closed once this server answers gRPC. Work that has to be
-	// able to call the coordinator back - the extension seam's engine - waits
-	// on this rather than on activation, because activation runs ahead of the
-	// recovery barrier that gates Serve, and work that blocked the activation
-	// callbacks would keep Serve from ever starting.
-	grpcServing     chan struct{}
-	grpcServingOnce sync.Once
+	// The extension engine needs ordinary RPCs, not just the allocator APIs.
+	grpcServing chan struct{}
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -85,10 +82,6 @@ type Server struct {
 	mixCoordClient types.MixCoordClient
 }
 
-type recoveryWaiter interface {
-	WaitForRecovery(ctx context.Context) error
-}
-
 func NewServer(ctx context.Context, factory dependency.Factory) (*Server, error) {
 	ctx1, cancel := context.WithCancel(ctx) //nolint:gosec
 	s := &Server{
@@ -99,23 +92,21 @@ func NewServer(ctx context.Context, factory dependency.Factory) (*Server, error)
 	}
 
 	mixCoordServer, err := mixcoord.NewMixCoordServer(ctx, factory)
-	s.mixCoord = mixCoordServer
-	s.recoveryWaiter = mixCoordServer
-	mixCoordClient, _ := mix.NewClient(ctx1)
-	s.mixCoordClient = mixCoordClient
 	if err != nil {
+		cancel()
 		return nil, err
 	}
-	return s, err
+	s.mixCoord = mixCoordServer
+	s.allocatorsReady = mixCoordServer.AllocatorsReady()
+	s.recoveryDone = mixCoordServer.RecoveryDone()
+	mixCoordClient, _ := mix.NewClient(ctx1)
+	s.mixCoordClient = mixCoordClient
+	return s, nil
 }
 
 func (s *Server) Prepare() error {
-	// The listener is bound here (so the address can be advertised before
-	// recovery) but Serve is deferred until after the coordinator recovery
-	// barrier (startGrpcAfterRecovery). During recovery or while standby, the
-	// port accepts TCP connections but never answers HTTP/2: clients observe
-	// the dial timeout, not an immediate connection refused, and a TCP-socket
-	// liveness probe reports the never-accepting standby as up.
+	// Bind before registration. A standby does not serve gRPC until it
+	// becomes active and has initialized both allocation windows.
 	listener, err := netutil.NewListener(
 		netutil.OptIP(paramtable.Get().RootCoordGrpcServerCfg.IP),
 		netutil.OptPort(paramtable.Get().RootCoordGrpcServerCfg.Port.GetAsInt()),
@@ -196,6 +187,7 @@ func (s *Server) initGrpcServer() {
 	}
 
 	grpcOpts := []grpc.ServerOption{
+		grpc.InTapHandle(s.admitRPC),
 		grpc.KeepaliveEnforcementPolicy(kaep),
 		grpc.KeepaliveParams(kasp),
 		grpc.MaxRecvMsgSize(Params.ServerMaxRecvSize.GetAsInt()),
@@ -234,6 +226,22 @@ func (s *Server) initGrpcServer() {
 	s.mixCoord.RegisterPKIndexCoordGRPCService(s.grpcServer)
 }
 
+// admitRPC runs on the transport read loop before unary or stream handlers
+// receive a request. Never wait for recovery here: a connection may also carry TSO.
+func (s *Server) admitRPC(ctx context.Context, info *tap.Info) (context.Context, error) {
+	select {
+	case <-s.recoveryDone:
+		return ctx, nil
+	default:
+	}
+	switch info.FullMethodName {
+	case rootcoordpb.RootCoord_AllocTimestamp_FullMethodName, rootcoordpb.RootCoord_AllocID_FullMethodName:
+		return ctx, nil
+	default:
+		return ctx, grpcclient.ErrMixCoordRecovering
+	}
+}
+
 func (s *Server) startGrpc() error {
 	s.grpcWG.Add(1)
 	go s.startGrpcLoop()
@@ -242,7 +250,6 @@ func (s *Server) startGrpc() error {
 	case err := <-s.grpcErrChan:
 		if err == nil {
 			s.grpcReady.Store(true)
-			s.markGrpcServing()
 		}
 		return err
 	case <-s.ctx.Done():
@@ -265,21 +272,8 @@ func (s *Server) startGrpcLoop() {
 	}
 }
 
-// markGrpcServing releases everything waiting for this server to answer gRPC.
-func (s *Server) markGrpcServing() {
-	s.grpcServingOnce.Do(func() {
-		if s.grpcServing != nil {
-			close(s.grpcServing)
-		}
-	})
-}
-
-// waitGrpcServing blocks until this server answers gRPC, or ctx ends. A Server
-// built without the channel (a test that never serves) is not gated.
+// waitGrpcServing gates the extension engine on both gRPC startup and recovery.
 func (s *Server) waitGrpcServing(ctx context.Context) error {
-	if s.grpcServing == nil {
-		return nil
-	}
 	select {
 	case <-s.grpcServing:
 		return nil
@@ -303,34 +297,34 @@ func (s *Server) engineStartFailed(err error) {
 	}()
 }
 
-func (s *Server) startGrpcAfterRecovery(waiter recoveryWaiter) {
-	if err := waitForRecoveryAndStart(s.ctx, waiter, s.startGrpc); err != nil {
+func (s *Server) startGrpcWhenAllocatorsReady() {
+	select {
+	case <-s.ctx.Done():
+		return
+	case <-s.allocatorsReady:
+	}
+	if s.ctx.Err() != nil {
+		return
+	}
+	if err := s.startGrpc(); err != nil {
 		if s.ctx.Err() == nil {
-			mlog.Error(s.ctx, "failed to start MixCoord grpc server after recovery", mlog.Err(err))
-			// The failure happens after Run() has already returned, so it
-			// cannot propagate through the normal startup path. Stop the
-			// component from a separate goroutine (Stop waits on grpcWG, which
-			// includes this one) and terminate the process with a fatal exit
-			// instead of panicking from this detached goroutine.
+			mlog.Error(s.ctx, "failed to start MixCoord grpc server", mlog.Err(err))
+			// Run already returned. Stop waits for this goroutine, so run it separately.
 			go func() {
 				if err := s.Stop(); err != nil {
-					mlog.Warn(s.ctx, "failed to cleanly stop MixCoord after grpc startup failure", mlog.Err(err))
+					mlog.Warn(s.ctx, "failed to stop MixCoord after grpc startup failure", mlog.Err(err))
 				}
 				mlog.Cleanup()
 				os.Exit(1)
 			}()
 		}
+		return
 	}
-}
-
-func waitForRecoveryAndStart(ctx context.Context, waiter recoveryWaiter, start func() error) error {
-	if err := waiter.WaitForRecovery(ctx); err != nil {
-		return err
+	select {
+	case <-s.ctx.Done():
+	case <-s.recoveryDone:
+		close(s.grpcServing)
 	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	return start()
 }
 
 func (s *Server) start() error {
@@ -348,18 +342,14 @@ func (s *Server) start() error {
 	// The extension seam registers here; the engine itself starts on its own
 	// goroutine, once this replica is ACTIVE and gRPC is answering. An engine's
 	// first act is usually to read coordinator state, and the activation
-	// callbacks run ahead of the recovery barrier that gates Serve, so an
+	// callbacks run ahead of the recovery barrier for ordinary RPCs, so an
 	// engine started on that chain would deadlock its own first call.
 	if err := startCoordinatorEngine(s.ctx, s.mixCoord, s.mixCoordClient, s.waitGrpcServing, s.engineStartFailed); err != nil {
 		mlog.Error(s.ctx, "coordinator engine registration failed", mlog.Err(err))
 		return err
 	}
 
-	s.grpcWG.Add(1)
-	go func() {
-		defer s.grpcWG.Done()
-		s.startGrpcAfterRecovery(s.recoveryWaiter)
-	}()
+	s.grpcWG.Go(s.startGrpcWhenAllocatorsReady)
 	return nil
 }
 
@@ -399,8 +389,7 @@ func (s *Server) Stop() (err error) {
 		if s.grpcReady.Load() {
 			utils.GracefulStopGRPCServer(s.grpcServer)
 		} else {
-			// No external RPC has been admitted yet, so a direct stop avoids
-			// racing GracefulStop with the delayed Serve call.
+			// Serve may still be starting. Stop also closes a racing listener.
 			s.grpcServer.Stop()
 		}
 	}
