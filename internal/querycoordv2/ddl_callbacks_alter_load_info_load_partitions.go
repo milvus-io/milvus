@@ -42,6 +42,12 @@ func (s *Server) broadcastAlterLoadConfigCollectionV2ForLoadPartitions(ctx conte
 		return err
 	}
 
+	loadFields := loadmgr.PreloadFieldIDsForSchema(coll.Schema, req.GetLoadFields())
+	fieldIndexIDs, err := s.validateAndResolveLoadFieldIndexes(ctx, coll, loadFields, req.GetFieldIndexID())
+	if err != nil {
+		return err
+	}
+
 	replicaNumber, resourceGroups, scopedResourceGroups, userSpecifiedReplicaMode, err := s.getLoadReplicaConfigForRequest(
 		ctx,
 		req.GetReplicaNumber(),
@@ -96,8 +102,8 @@ func (s *Server) broadcastAlterLoadConfigCollectionV2ForLoadPartitions(ctx conte
 		Expected: job.ExpectedLoadConfig{
 			ExpectedPartitionIDs:             partitionIDsSet.Collect(),
 			ExpectedReplicaNumber:            expectedReplicasNumber,
-			ExpectedFieldIndexID:             req.GetFieldIndexID(),
-			ExpectedLoadFields:               loadmgr.PreloadFieldIDsForSchema(coll.Schema, req.GetLoadFields()),
+			ExpectedFieldIndexID:             fieldIndexIDs,
+			ExpectedLoadFields:               loadFields,
 			ExpectedRequiredFields:           loadmgr.FieldsToMessage(loadmgr.RequiredFieldsForSchema(coll.Schema)),
 			ExpectedPriority:                 req.GetPriority(),
 			ExpectedUserSpecifiedReplicaMode: userSpecifiedReplicaMode,
