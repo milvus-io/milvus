@@ -36,6 +36,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
@@ -219,7 +220,7 @@ func TestAppendFinalSearchChunkPreservesGroupValidity(t *testing.T) {
 	for row, group := range []any{int64(10), nil, int64(20)} {
 		request := &internalpb.SearchRequest{Nq: 1, Topk: 3, MetricType: "IP", GroupByFieldIds: []int64{101}}
 		chunk := groupStreamResult(t, request, [][]groupStreamHit{{{int64(row + 1), .9, group}}}, false)
-		_, err := appendFinalSearchChunk(output, chunk.GetResultData(), seen, 0, 3, 3, newSearchScoreInfo("IP", false), false)
+		_, err := appendFinalSearchChunk(output, chunk.GetResultData(), seen, 0, 3, 3, newSearchScoreInfo("IP", false), false, 0, paramtable.Get().QuotaConfig.MaxOutputSize.GetAsInt64())
 		require.NoError(t, err)
 	}
 	field := output.GetGroupByFieldValues()[0]

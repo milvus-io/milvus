@@ -1800,6 +1800,8 @@ func appendFinalSearchChunk(
 	initialRows int64,
 	scoreInfo searchScoreInfo,
 	preserveCandidates bool,
+	currentSize int64,
+	maxOutputSize int64,
 ) (int64, error) {
 	if chunk.GetNumQueries() != output.GetNumQueries() {
 		return 0, merr.WrapErrServiceInternalMsg("Search CHUNK nq %d does not match final result nq %d", chunk.GetNumQueries(), output.GetNumQueries())
@@ -1914,6 +1916,10 @@ func appendFinalSearchChunk(
 				fieldIndexes := groupIndexComputer.Compute(rowIndex)
 				appendedSize += typeutil.AppendFieldData(output.GroupByFieldValues, chunkGroups, rowIndex, fieldIndexes...)
 			}
+			if currentSize+appendedSize > maxOutputSize {
+				return appendedSize, merr.WrapErrParameterInvalidMsg(
+					"search results exceed the maxOutputSize Limit %d", maxOutputSize)
+			}
 			typeutil.AppendPKs(output.Ids, typeutil.GetPK(chunk.GetIds(), rowIndex))
 			score := chunk.GetScores()[rowIndex]
 			if negateScore {
@@ -1970,6 +1976,7 @@ func (t *SearchTask) consumeSearchResultStream(
 	}
 	var tags queryclient.HitRowTags
 	seenPerQuery := make([]int64, request.GetNq())
+	maxOutputSize := paramtable.Get().QuotaConfig.MaxOutputSize.GetAsInt64()
 	var resultSize int64
 	for {
 		chunk, recvErr := stream.Recv()
@@ -2003,6 +2010,8 @@ func (t *SearchTask) consumeSearchResultStream(
 			initialRows,
 			scoreInfo,
 			preserveCandidates,
+			resultSize,
+			maxOutputSize,
 		)
 		if restore != nil {
 			restore()
@@ -2011,10 +2020,6 @@ func (t *SearchTask) consumeSearchResultStream(
 			return nil, scoreInfo, appendErr
 		}
 		resultSize += appendedSize
-		if resultSize > paramtable.Get().QuotaConfig.MaxOutputSize.GetAsInt64() {
-			return nil, scoreInfo, merr.WrapErrParameterInvalidMsg(
-				"search results exceed the maxOutputSize Limit %d", paramtable.Get().QuotaConfig.MaxOutputSize.GetAsInt64())
-		}
 
 		// Hits arrive in query order: earlier vectors are complete even if they had fewer hits.
 		if !preserveCandidates && (len(data.Topks) == 0 || data.Topks[len(data.Topks)-1] == limit) {
