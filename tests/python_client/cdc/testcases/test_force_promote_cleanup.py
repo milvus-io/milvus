@@ -1,14 +1,56 @@
+import base64
 import importlib
 import importlib.util
 import sys
 import types
+
+import pytest
 
 if importlib.util.find_spec("yaml") is None:
     yaml = types.ModuleType("yaml")
     yaml.safe_dump = lambda *args, **kwargs: None
     sys.modules.setdefault("yaml", yaml)
 
-_TestCDCForcePromote = importlib.import_module("cdc.testcases.test_force_promote").TestCDCForcePromote
+if importlib.util.find_spec("pymilvus") is None:
+    from collections import namedtuple
+
+    _StubEnum = namedtuple("_StubEnum", ["name", "value"])
+
+    class _StubDataType:
+        def __getattr__(self, name):
+            return _StubEnum(name=name, value=name)
+
+    pymilvus = types.ModuleType("pymilvus")
+    pymilvus.DataType = _StubDataType()
+    pymilvus.MilvusClient = object
+    sys.modules.setdefault("pymilvus", pymilvus)
+
+_fp_mod = importlib.import_module("cdc.testcases.test_force_promote")
+_TestCDCForcePromote = _fp_mod.TestCDCForcePromote
+
+
+def _encode_varint(value: int) -> bytes:
+    out = bytearray()
+    while True:
+        chunk = value & 0x7F
+        value >>= 7
+        if value:
+            out.append(chunk | 0x80)
+        else:
+            out.append(chunk)
+            return bytes(out)
+
+
+def _pb_varint(field_num: int, value: int) -> bytes:
+    return _encode_varint((field_num << 3) | 0) + _encode_varint(value)
+
+
+def _pb_bytes(field_num: int, data: bytes) -> bytes:
+    return _encode_varint((field_num << 3) | 2) + _encode_varint(len(data)) + data
+
+
+def _pb_str(field_num: int, text: str) -> bytes:
+    return _pb_bytes(field_num, text.encode("utf-8"))
 
 
 class FakeClient:
@@ -37,3 +79,399 @@ def test_cleanup_downstream_only_collection_before_topology_restore():
     assert test._downstream_client.dropped == ["downstream_only"]
     assert ("collection", "downstream_only") not in test.resources_to_cleanup
     assert ("collection", "normal_collection") in test.resources_to_cleanup
+
+
+def test_parse_cchannel_and_pchannel_meta():
+    cchannel_raw = _pb_str(1, "mce-u-1-rootcoord-dml_0")
+    assert _fp_mod._parse_cchannel_pchannel(cchannel_raw) == "mce-u-1-rootcoord-dml_0"
+
+    pchannel_info = _pb_str(1, "mce-u-1-rootcoord-dml_3") + _pb_varint(2, 7)
+    node_info = _pb_varint(1, 42) + _pb_str(2, "10.104.18.224:22222")
+    pchannel_meta = _pb_bytes(1, pchannel_info) + _pb_bytes(2, node_info) + _pb_varint(3, 3)
+
+    assert _fp_mod._parse_pchannel_meta(pchannel_meta) == (
+        "mce-u-1-rootcoord-dml_3",
+        "10.104.18.224",
+        3,
+    )
+
+
+def test_select_non_control_streamingnode_from_state():
+    pods = [
+        {
+            "metadata": {"name": "mce-u-1-milvus-streamingnode-a"},
+            "status": {
+                "podIP": "10.0.0.1",
+                "conditions": [{"type": "Ready", "status": "True"}],
+            },
+        },
+        {
+            "metadata": {"name": "mce-u-1-milvus-streamingnode-b"},
+            "status": {
+                "podIP": "10.0.0.2",
+                "conditions": [{"type": "Ready", "status": "True"}],
+            },
+        },
+    ]
+    mapped = [f"mce-u-1-rootcoord-dml_{i}" for i in range(4)]
+    owners = {
+        "mce-u-1-rootcoord-dml_0": "10.0.0.1",
+        "mce-u-1-rootcoord-dml_1": "10.0.0.1",
+        "mce-u-1-rootcoord-dml_2": "10.0.0.2",
+        "mce-u-1-rootcoord-dml_3": "10.0.0.2",
+    }
+
+    pod_name, withheld = _fp_mod._select_non_control_streamingnode_from_state(
+        pods, "mce-u-1-rootcoord-dml_0", owners, mapped
+    )
+    assert pod_name == "mce-u-1-milvus-streamingnode-b"
+    assert withheld == ["mce-u-1-rootcoord-dml_2", "mce-u-1-rootcoord-dml_3"]
+
+    with pytest.raises(ValueError, match="at least 2 Ready streamingnode pods"):
+        _fp_mod._select_non_control_streamingnode_from_state(pods[:1], "mce-u-1-rootcoord-dml_0", owners, mapped)
+
+
+def test_parse_broadcast_task_and_partial_detection():
+    vchannels = [
+        "mce-d-1-rootcoord-dml_0_vcchan",
+        "mce-d-1-rootcoord-dml_1",
+        "mce-d-1-rootcoord-dml_2",
+    ]
+    bh_raw = _pb_varint(1, 99) + b"".join(_pb_str(2, vc) for vc in vchannels)
+    bh_b64 = base64.b64encode(bh_raw).decode("ascii")
+
+    props = [
+        _pb_str(1, "_t") + _pb_str(2, "800"),
+        _pb_str(1, "_bh") + _pb_str(2, bh_b64),
+    ]
+    msg_raw = b"".join(_pb_bytes(2, entry) for entry in props)
+
+    # Control channel (idx 0) and idx 1 ACKed, idx 2 still unacked.
+    partial_raw = _pb_bytes(1, msg_raw) + _pb_varint(2, 4) + _pb_bytes(3, bytes([1, 1, 0]))
+    partial_task = _fp_mod._parse_broadcast_task(partial_raw)
+    assert partial_task["state"] == 4
+    assert partial_task["message_type"] == "800"
+    assert partial_task["control_channel_acked"] is True
+    assert partial_task["acked_vchannels"] == ["mce-d-1-rootcoord-dml_0_vcchan", "mce-d-1-rootcoord-dml_1"]
+    assert partial_task["unacked_vchannels"] == ["mce-d-1-rootcoord-dml_2"]
+    assert _fp_mod._is_partial_replicated_alter_replicate_task(partial_task) is True
+
+    # Fully ACKed task is NOT partial.
+    full_raw = _pb_bytes(1, msg_raw) + _pb_varint(2, 4) + _pb_bytes(3, bytes([1, 1, 1]))
+    assert _fp_mod._is_partial_replicated_alter_replicate_task(_fp_mod._parse_broadcast_task(full_raw)) is False
+
+    # Unacked control channel is NOT in the parked-callback partial state.
+    no_cchannel_raw = _pb_bytes(1, msg_raw) + _pb_varint(2, 4) + _pb_bytes(3, bytes([0, 1, 1]))
+    assert _fp_mod._is_partial_replicated_alter_replicate_task(_fp_mod._parse_broadcast_task(no_cchannel_raw)) is False
+
+
+def test_parse_replicate_configuration_meta_and_reverse_cdc_filter():
+    cluster_b = _pb_str(1, "mce-d-1")
+    cluster_a = _pb_str(1, "mce-u-1")
+    edge_ba = _pb_str(1, "mce-d-1") + _pb_str(2, "mce-u-1")
+
+    standalone_meta = _pb_bytes(1, _pb_bytes(1, cluster_b))
+    assert _fp_mod._parse_replicate_configuration_meta(standalone_meta) == (["mce-d-1"], [])
+
+    switched_meta = _pb_bytes(1, _pb_bytes(1, cluster_b) + _pb_bytes(1, cluster_a) + _pb_bytes(2, edge_ba))
+    assert _fp_mod._parse_replicate_configuration_meta(switched_meta) == (
+        ["mce-d-1", "mce-u-1"],
+        [("mce-d-1", "mce-u-1")],
+    )
+
+    keys = [
+        "mce-d-1/meta/streamingcoord-meta/replicating-pchannel/mce-u-1-mce-d-1-rootcoord-dml_0",
+        "mce-d-1/meta/streamingcoord-meta/replicating-pchannel/other-mce-d-1-rootcoord-dml_0",
+    ]
+    assert _fp_mod._filter_reverse_cdc_task_keys(keys, "mce-u-1") == [keys[0]]
+
+
+def test_build_pod_partition_manifest():
+    manifest = _fp_mod._build_pod_partition_manifest(
+        "cdc-ps-test-1",
+        ["mce-u-1-milvus-cdc-abc"],
+        ["mce-u-1-milvus-streamingnode-b"],
+        "chaos-testing",
+    )
+    assert manifest["kind"] == "NetworkChaos"
+    assert manifest["metadata"] == {"name": "cdc-ps-test-1", "namespace": "chaos-testing"}
+    assert manifest["spec"]["action"] == "partition"
+    assert manifest["spec"]["direction"] == "both"
+    assert manifest["spec"]["selector"] == {"pods": {"chaos-testing": ["mce-u-1-milvus-cdc-abc"]}}
+    assert manifest["spec"]["target"]["selector"] == {"pods": {"chaos-testing": ["mce-u-1-milvus-streamingnode-b"]}}
+
+
+def _make_partial_switchover_fixture(monkeypatch, *, fail_force_promote=False):
+    """Wire deterministic fakes for test_force_promote_during_partial_switchover."""
+    events = []
+    chaos_state = {"active": False, "created": [], "deleted": []}
+    dn_topology = {"clusters": ["src-a", "dst-b"], "edges": [("src-a", "dst-b")]}
+
+    class DummyIndexParams:
+        def add_index(self, **kwargs):
+            pass
+
+    class DummyClient:
+        def __init__(self, label):
+            self.label = label
+            self.collections = {}
+
+        def create_schema(self, **kwargs):
+            return types.SimpleNamespace(add_field=lambda *a, **k: None)
+
+        def prepare_index_params(self):
+            return DummyIndexParams()
+
+        def has_collection(self, name):
+            return name in self.collections
+
+        def create_collection(self, collection_name, schema=None):
+            events.append((f"{self.label}:create_collection", collection_name, chaos_state["active"]))
+            self.collections[collection_name] = 0
+
+        def drop_collection(self, collection_name):
+            events.append((f"{self.label}:drop_collection", collection_name))
+            self.collections.pop(collection_name, None)
+
+        def create_index(self, name, params):
+            pass
+
+        def load_collection(self, name):
+            pass
+
+        def insert(self, name, data):
+            self.collections[name] = self.collections.get(name, 0) + len(data)
+            events.append((f"{self.label}:insert", name, len(data), chaos_state["active"]))
+
+        def flush(self, name):
+            pass
+
+        def query(self, collection_name, filter="", output_fields=None):
+            return [{"count(*)": self.collections.get(collection_name, 0)}]
+
+    up_client = DummyClient("up")
+    dn_client = DummyClient("dn")
+
+    # Mirror initial collection + rows to dn during baseline sync.
+    orig_up_create = up_client.create_collection
+    orig_up_insert = up_client.insert
+    orig_up_drop = up_client.drop_collection
+
+    def up_create(collection_name, schema=None):
+        orig_up_create(collection_name, schema=schema)
+        dn_client.collections[collection_name] = 0
+
+    def up_insert(name, data):
+        orig_up_insert(name, data)
+        dn_client.collections[name] = dn_client.collections.get(name, 0) + len(data)
+
+    def up_drop(collection_name):
+        orig_up_drop(collection_name)
+        dn_client.collections.pop(collection_name, None)
+
+    up_client.create_collection = up_create
+    up_client.insert = up_insert
+    up_client.drop_collection = up_drop
+
+    test = _TestCDCForcePromote()
+    test.setup_method()
+
+    monkeypatch.setattr(_fp_mod.time, "sleep", lambda _s: None)
+
+    def fake_get_component_pods(instance_label, component, milvus_ns):
+        if component == "cdc":
+            return [
+                {
+                    "metadata": {"name": f"{instance_label}-milvus-cdc-0"},
+                    "status": {"conditions": [{"type": "Ready", "status": "True"}]},
+                }
+            ]
+        return [
+            {
+                "metadata": {"name": f"{instance_label}-milvus-streamingnode-c"},
+                "status": {"podIP": "10.0.0.1", "conditions": [{"type": "Ready", "status": "True"}]},
+            },
+            {
+                "metadata": {"name": f"{instance_label}-milvus-streamingnode-x"},
+                "status": {"podIP": "10.0.0.2", "conditions": [{"type": "Ready", "status": "True"}]},
+            },
+        ]
+
+    vchannels = ["dst-b-rootcoord-dml_0_vcchan", "dst-b-rootcoord-dml_1"]
+    bh_raw = _pb_varint(1, 77) + b"".join(_pb_str(2, vc) for vc in vchannels)
+    msg_raw = _pb_bytes(2, _pb_str(1, "_t") + _pb_str(2, "800")) + _pb_bytes(
+        2, _pb_str(1, "_bh") + _pb_str(2, base64.b64encode(bh_raw).decode("ascii"))
+    )
+    partial_task_raw = _pb_bytes(1, msg_raw) + _pb_varint(2, 4) + _pb_bytes(3, bytes([1, 0]))
+
+    def fake_etcd_get(etcd_pod, milvus_ns, key, prefix=False, keys_only=False):
+        if key.endswith("/streamingcoord-meta/cchannel"):
+            return [(key, _pb_str(1, "src-a-rootcoord-dml_0"))]
+        if key.endswith("/streamingcoord-meta/pchannel/"):
+            p0 = (
+                _pb_bytes(1, _pb_str(1, "src-a-rootcoord-dml_0"))
+                + _pb_bytes(2, _pb_str(2, "10.0.0.1:22222"))
+                + _pb_varint(3, 3)
+            )
+            p1 = (
+                _pb_bytes(1, _pb_str(1, "src-a-rootcoord-dml_1"))
+                + _pb_bytes(2, _pb_str(2, "10.0.0.2:22222"))
+                + _pb_varint(3, 3)
+            )
+            return [(key + "0", p0), (key + "1", p1)]
+        if key.endswith("/streamingcoord-meta/broadcast-task/"):
+            return [(key + "77", partial_task_raw)]
+        if key.endswith("/streamingcoord-meta/replicating-pchannel/"):
+            return []
+        return []
+
+    def fake_subprocess_run(cmd, **kwargs):
+        if cmd[:3] == ["kubectl", "create", "-f"]:
+            chaos_state["active"] = True
+            chaos_state["created"].append(kwargs.get("input", ""))
+            events.append(("chaos:create",))
+        elif cmd[:3] == ["kubectl", "delete", "networkchaos"]:
+            chaos_state["active"] = False
+            chaos_state["deleted"].append(cmd[3])
+            events.append(("chaos:delete",))
+        return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    def fake_apply_config(uri, token, config, force_promote=False, timeout=60):
+        edges = [(e["source_cluster_id"], e["target_cluster_id"]) for e in config["cross_cluster_topology"]]
+        events.append(("apply_config", uri, force_promote, edges, chaos_state["active"]))
+        if force_promote and uri == "http://dn:19530":
+            if fail_force_promote:
+                raise TimeoutError("simulated unpatched #57125 deadlock timeout")
+            dn_topology["clusters"] = ["dst-b"]
+            dn_topology["edges"] = []
+
+    def fake_promote_until_writable(client, cluster_id, uri, token, pchannel_num, timeout=180):
+        events.append(("promote_until_writable", cluster_id))
+
+    def fake_restart_component(instance_label, component, milvus_ns, timeout=180):
+        events.append(("restart_component", instance_label, component))
+
+    def fake_switchover(new_src, new_dst):
+        events.append(("switchover_helper", new_src, new_dst, chaos_state["active"]))
+
+    monkeypatch.setattr(test, "_get_component_pods", fake_get_component_pods)
+    monkeypatch.setattr(test, "_find_etcd_pod", lambda inst, ns: f"{inst}-etcd-0")
+    monkeypatch.setattr(test, "_discover_meta_root", lambda pod, inst, ns: f"{inst}/meta")
+    monkeypatch.setattr(test, "_etcd_get", fake_etcd_get)
+    monkeypatch.setattr(
+        test, "_wait_for_network_chaos_injected", lambda name, ns, timeout=60: events.append(("chaos:injected",))
+    )
+    monkeypatch.setattr(test, "_apply_config_on_primary", fake_apply_config)
+    monkeypatch.setattr(test, "promote_call_until_writable", fake_promote_until_writable)
+    monkeypatch.setattr(test, "_restart_component_containers", fake_restart_component)
+    monkeypatch.setattr(
+        test,
+        "_get_replicate_topology",
+        lambda client, etcd_pod, meta_root, ns: (list(dn_topology["clusters"]), list(dn_topology["edges"])),
+    )
+    monkeypatch.setattr(_fp_mod.subprocess, "run", fake_subprocess_run)
+
+    return test, up_client, dn_client, fake_switchover, events, chaos_state
+
+
+def test_partial_switchover_orchestration_and_teardown(monkeypatch):
+    test, up_client, dn_client, fake_switchover, events, chaos_state = _make_partial_switchover_fixture(monkeypatch)
+
+    test.test_force_promote_during_partial_switchover(
+        upstream_client=up_client,
+        downstream_client=dn_client,
+        sync_timeout=10,
+        switchover_helper=fake_switchover,
+        milvus_ns="chaos-testing",
+        source_cluster_id="src-a",
+        target_cluster_id="dst-b",
+        upstream_uri="http://up:19530",
+        upstream_token="root:Milvus",
+        downstream_uri="http://dn:19530",
+        downstream_token="root:Milvus",
+        pchannel_num=2,
+    )
+
+    assert chaos_state["active"] is False
+    # Planned switchover sent ONLY to primary A while chaos is active.
+    assert ("apply_config", "http://up:19530", False, [("dst-b", "src-a")], True) in events
+    # Force-promote sent to B WHILE chaos is still active.
+    assert ("apply_config", "http://dn:19530", True, [], True) in events
+
+    # Verify teardown order: drop downstream-only c_after -> force-promote A ->
+    # write fresh A->B on A -> restart A's cdc -> switchover_helper(A, B).
+    promote_a_idx = events.index(("promote_until_writable", "src-a"))
+    refresh_a_idx = events.index(("apply_config", "http://up:19530", False, [("src-a", "dst-b")], False))
+    restart_cdc_idx = events.index(("restart_component", "src-a", "cdc"))
+    restore_sw_idx = events.index(("switchover_helper", "src-a", "dst-b", False))
+    assert promote_a_idx < refresh_a_idx < restart_cdc_idx < restore_sw_idx
+
+
+def test_partial_switchover_teardown_runs_on_force_promote_timeout(monkeypatch):
+    test, up_client, dn_client, fake_switchover, events, chaos_state = _make_partial_switchover_fixture(
+        monkeypatch, fail_force_promote=True
+    )
+
+    with pytest.raises(TimeoutError, match="#57125"):
+        test.test_force_promote_during_partial_switchover(
+            upstream_client=up_client,
+            downstream_client=dn_client,
+            sync_timeout=10,
+            switchover_helper=fake_switchover,
+            milvus_ns="chaos-testing",
+            source_cluster_id="src-a",
+            target_cluster_id="dst-b",
+            upstream_uri="http://up:19530",
+            upstream_token="root:Milvus",
+            downstream_uri="http://dn:19530",
+            downstream_token="root:Milvus",
+            pchannel_num=2,
+        )
+
+    assert chaos_state["active"] is False
+    assert ("chaos:delete",) in events
+    assert ("promote_until_writable", "src-a") in events
+    assert ("restart_component", "src-a", "cdc") in events
+    assert ("switchover_helper", "src-a", "dst-b", False) in events
+
+
+def test_get_replicate_topology_falls_back_to_etcd_on_rpc_error(monkeypatch):
+    test = _TestCDCForcePromote()
+
+    class FailingRpcClient:
+        def get_replicate_configuration(self, timeout=30):
+            raise RuntimeError("transient RPC error")
+
+    standalone_meta = _pb_bytes(1, _pb_bytes(1, _pb_str(1, "mce-d-1")))
+    monkeypatch.setattr(
+        test,
+        "_etcd_get",
+        lambda pod, ns, key, **kwargs: [(key, standalone_meta)],
+    )
+
+    assert test._get_replicate_topology(FailingRpcClient(), "mce-d-1-etcd-0", "mce-d-1/meta", "chaos-testing") == (
+        ["mce-d-1"],
+        [],
+    )
+
+
+def test_find_etcd_pod_uses_operator_label_before_namespace_scan(monkeypatch):
+    test = _TestCDCForcePromote()
+    seen_cmds = []
+
+    def fake_run(cmd, **kwargs):
+        seen_cmds.append(cmd)
+        if any("app.kubernetes.io/name=etcd" in arg for arg in cmd):
+            return types.SimpleNamespace(
+                returncode=0,
+                stdout='{"items":[{"metadata":{"name":"mce-d-1-etcd-0"},"status":{"conditions":[{"type":"Ready","status":"True"}]}}]}',
+                stderr="",
+            )
+        return types.SimpleNamespace(returncode=0, stdout='{"items":[]}', stderr="")
+
+    monkeypatch.setattr(_fp_mod.subprocess, "run", fake_run)
+
+    assert test._find_etcd_pod("mce-d-1", "chaos-testing") == "mce-d-1-etcd-0"
+    assert len(seen_cmds) == 2
+    assert "app.kubernetes.io/instance=mce-d-1-etcd" in seen_cmds[0]
+    assert "app.kubernetes.io/instance=mce-d-1,app.kubernetes.io/name=etcd" in seen_cmds[1]

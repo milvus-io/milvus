@@ -9,6 +9,7 @@ import (
 	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
 	"go.uber.org/atomic"
 
 	"github.com/milvus-io/milvus-proto/go-api/v2/msgpb"
@@ -163,6 +164,7 @@ func (w *walController) handleAppend(ctx context.Context, msgs []message.Mutable
 // setupMockWAL registers the walController as the mock WAL.
 func (w *walController) setupMockWAL(t *testing.T) {
 	mw := mock_streaming.NewMockWALAccesser(t)
+	mw.EXPECT().ControlChannel().Return("cc_vcchan").Maybe()
 	f := func(ctx context.Context, msgs ...message.MutableMessage) types.AppendResponses {
 		return w.handleAppend(ctx, msgs)
 	}
@@ -799,6 +801,125 @@ func TestForcePromoteLockContention(t *testing.T) {
 	// Both tasks should complete without panic. Task 10's ack callback holds the
 	// resource key lock while running; force promote must wait for it instead of panicking.
 	env.waitForTombstone(t, 30*time.Second, 10, 100)
+}
+
+func TestForcePromoteWithLivePartialAckAlterReplicateConfig(t *testing.T) {
+	// Regression test for issue #57125:
+	// A replicated AlterReplicateConfig task receives live ACKs on cc_vcchan and v1 via Ack()
+	// (triggering proto.Clone in copyAndSetAckedCheckpoints) while v2 remains unacked, leaving
+	// its ack callback parked on BlockUntilAllAck holding ExclusiveCluster.
+	// Force promote must still detect the task as incomplete, mark it Ignore=true, supplement
+	// only v2 locally, let the parked callback finish with Ignore=true and release ExclusiveCluster,
+	// and complete force promote without deadlock.
+	initForcePromoteTestGlobals(t)
+
+	type callbackEvent struct {
+		broadcastID  uint64
+		forcePromote bool
+		ignore       bool
+	}
+	var callbackMu sync.Mutex
+	var callbackEvents []callbackEvent
+
+	registry.ResetRegistration()
+	registry.RegisterAlterReplicateConfigV2AckCallback(func(ctx context.Context, msg message.BroadcastResultAlterReplicateConfigMessageV2) error {
+		header := msg.Message.Header()
+		callbackMu.Lock()
+		callbackEvents = append(callbackEvents, callbackEvent{
+			broadcastID:  msg.Message.BroadcastHeader().BroadcastID,
+			forcePromote: header.ForcePromote,
+			ignore:       header.Ignore,
+		})
+		callbackMu.Unlock()
+		return nil
+	})
+
+	vchannels := []string{"cc_vcchan", "v1", "v2"}
+	env := setupForcePromoteTest(t, nil, nil)
+	defer env.close()
+
+	bm := env.broadcaster.(*broadcastTaskManager)
+	ctx := context.Background()
+
+	// Build a replicated AlterReplicateConfig broadcast message holding ExclusiveCluster.
+	const oldBroadcastID uint64 = 10000
+	oldBroadcastMsg := createAlterReplicateConfigBroadcastMsg(vchannels, false).
+		OverwriteBroadcastHeader(oldBroadcastID, message.NewExclusiveClusterResourceKey())
+	splitMsgs := oldBroadcastMsg.SplitIntoMutableMessage()
+	msgByVChannel := make(map[string]message.ImmutableMessage, len(splitMsgs))
+	for i, m := range splitMsgs {
+		msgID := walimplstest.NewTestMessageID(int64(100 + i))
+		msgByVChannel[m.VChannel()] = m.WithTimeTick(uint64(200 + i)).
+			WithLastConfirmed(msgID).
+			WithReplicateHeader(&message.ReplicateHeader{
+				ClusterID:              "primary-cluster",
+				MessageID:              msgID,
+				LastConfirmedMessageID: msgID,
+				TimeTick:               uint64(200 + i),
+				VChannel:               m.VChannel(),
+			}).
+			IntoImmutableMessage(msgID)
+	}
+
+	// Process live ACKs on cc_vcchan and v1 while leaving v2 unacked.
+	require.NoError(t, env.broadcaster.Ack(ctx, msgByVChannel["cc_vcchan"]))
+	require.NoError(t, env.broadcaster.Ack(ctx, msgByVChannel["v1"]))
+
+	// Wait until the old task's ack callback has acquired ExclusiveCluster and parked on BlockUntilAllAck.
+	require.Eventually(t, func() bool {
+		bm.ackScheduler.rkLockerMu.Lock()
+		defer bm.ackScheduler.rkLockerMu.Unlock()
+		g, err := bm.ackScheduler.rkLocker.FastLock(message.NewExclusiveClusterResourceKey())
+		if err != nil {
+			return true
+		}
+		g.Unlock()
+		return false
+	}, 5*time.Second, 10*time.Millisecond, "old AlterReplicateConfig callback should be parked holding ExclusiveCluster")
+
+	// Confirm the partially ACKed task is still reported as incomplete with v2 pending.
+	incomplete := bm.getIncompleteBroadcastTasks()
+	require.Len(t, incomplete, 1)
+	assert.Equal(t, oldBroadcastID, incomplete[0].Header().BroadcastID)
+	pending := incomplete[0].PendingBroadcastMessages()
+	require.Len(t, pending, 1)
+	assert.Equal(t, "v2", pending[0].VChannel())
+
+	// Execute force promote through the real broadcaster API with a bounded timeout.
+	fpCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+
+	api, err := env.broadcaster.WithSecondaryClusterResourceKey(fpCtx)
+	require.NoError(t, err)
+	defer api.Close()
+
+	fpMsg := createAlterReplicateConfigBroadcastMsg([]string{"v1", "v2"}, true)
+	fpRes, err := api.Broadcast(fpCtx, fpMsg)
+	require.NoError(t, err, "force promote should complete cleanly without deadlock")
+	require.NotNil(t, fpRes)
+
+	env.waitForTombstone(t, 10*time.Second, oldBroadcastID, fpRes.BroadcastID)
+
+	// Verify only the missing non-control channel ("v2") was supplemented for the old task.
+	oldRecords := filterRecords(env.walCtrl.getAppendRecords(), oldBroadcastID)
+	require.Len(t, oldRecords, 1, "only the missing vchannel should be supplemented")
+	assert.Equal(t, "v2", oldRecords[0].VChannel)
+	assert.Equal(t, message.MessageTypeAlterReplicateConfig, oldRecords[0].MessageType)
+
+	// Verify the old AlterReplicateConfig callback saw Ignore=true before force promote completed.
+	callbackMu.Lock()
+	defer callbackMu.Unlock()
+	require.Len(t, callbackEvents, 2)
+	assert.Equal(t, callbackEvent{
+		broadcastID:  oldBroadcastID,
+		forcePromote: false,
+		ignore:       true,
+	}, callbackEvents[0])
+	assert.Equal(t, callbackEvent{
+		broadcastID:  fpRes.BroadcastID,
+		forcePromote: true,
+		ignore:       false,
+	}, callbackEvents[1])
 }
 
 // --- Record filtering helpers ---

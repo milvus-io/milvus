@@ -624,6 +624,113 @@ func TestPendingBroadcastMessages(t *testing.T) {
 	})
 }
 
+func TestPartialAckCheckpointsNormalizedAfterClone(t *testing.T) {
+	paramtable.Init()
+	registry.ResetRegistration()
+
+	buildSplitImmutableMsgs := func(broadcastID uint64, vchannels []string) (message.BroadcastMutableMessage, map[string]message.ImmutableMessage) {
+		broadcastMsg := createAlterReplicateConfigBroadcastMsg(vchannels, false).WithBroadcastID(broadcastID)
+		split := broadcastMsg.SplitIntoMutableMessage()
+		byVC := make(map[string]message.ImmutableMessage, len(split))
+		for i, m := range split {
+			msgID := walimplstest.NewTestMessageID(int64(10 + i))
+			byVC[m.VChannel()] = m.WithTimeTick(uint64(100 + i)).
+				WithLastConfirmed(msgID).
+				IntoImmutableMessage(msgID)
+		}
+		return broadcastMsg, byVC
+	}
+
+	t.Run("non_control_channel_unacked_after_multiple_acks", func(t *testing.T) {
+		meta := mock_metastore.NewMockStreamingCoordCataLog(t)
+		meta.EXPECT().SaveBroadcastTask(mock.Anything, mock.Anything, mock.Anything).Return(nil).Maybe()
+		resource.InitForTest(resource.OptStreamingCatalog(meta))
+
+		metrics := newBroadcasterMetrics()
+		ackScheduler := newAckCallbackScheduler(log.With())
+
+		vchannels := []string{"cc_vcchan", "v1", "v2"}
+		broadcastMsg, byVC := buildSplitImmutableMsgs(42, vchannels)
+		task := newBroadcastTaskFromBroadcastMessage(broadcastMsg, metrics, ackScheduler)
+		task.task.State = streamingpb.BroadcastTaskState_BROADCAST_TASK_STATE_REPLICATED
+		task.SetLogger(log.With())
+
+		// Drive multiple ACKs through the real Ack() path (invoking proto.Clone each time),
+		// leaving non-control channel "v2" unacked.
+		require.NoError(t, task.Ack(context.Background(), byVC["cc_vcchan"]))
+		require.NoError(t, task.Ack(context.Background(), byVC["v1"]))
+
+		missingIdx := findIdxOfVChannel("v2", task.Header().VChannels)
+		require.GreaterOrEqual(t, missingIdx, 0)
+		assert.Nil(t, task.task.AckedCheckpoints[missingIdx], "unacked checkpoint must remain nil after proto.Clone")
+		assert.True(t, task.isControlChannelAcked())
+		assert.Equal(t, byVC["cc_vcchan"].TimeTick(), task.ControlChannelTimeTick())
+
+		pending := task.PendingBroadcastMessages()
+		require.Len(t, pending, 1)
+		assert.Equal(t, "v2", pending[0].VChannel())
+
+		bm := &broadcastTaskManager{
+			mu:    &sync.Mutex{},
+			tasks: map[uint64]*broadcastTask{42: task},
+		}
+		incomplete := bm.getIncompleteBroadcastTasks()
+		require.Len(t, incomplete, 1)
+		assert.Equal(t, uint64(42), incomplete[0].Header().BroadcastID)
+
+		// Even if an empty (zero-TimeTick) checkpoint is present directly, it must not be treated as ACKed.
+		task.task.AckedCheckpoints[missingIdx] = &streamingpb.AckedCheckpoint{}
+		pending = task.PendingBroadcastMessages()
+		require.Len(t, pending, 1)
+		assert.Equal(t, "v2", pending[0].VChannel())
+		incomplete = bm.getIncompleteBroadcastTasks()
+		require.Len(t, incomplete, 1)
+		assert.Equal(t, uint64(42), incomplete[0].Header().BroadcastID)
+	})
+
+	t.Run("control_channel_unacked_after_non_control_acks", func(t *testing.T) {
+		meta := mock_metastore.NewMockStreamingCoordCataLog(t)
+		meta.EXPECT().SaveBroadcastTask(mock.Anything, mock.Anything, mock.Anything).Return(nil).Maybe()
+		resource.InitForTest(resource.OptStreamingCatalog(meta))
+
+		metrics := newBroadcasterMetrics()
+		ackScheduler := newAckCallbackScheduler(log.With())
+
+		vchannels := []string{"cc_vcchan", "v1", "v2"}
+		broadcastMsg, byVC := buildSplitImmutableMsgs(43, vchannels)
+		task := newBroadcastTaskFromBroadcastMessage(broadcastMsg, metrics, ackScheduler)
+		task.task.State = streamingpb.BroadcastTaskState_BROADCAST_TASK_STATE_REPLICATED
+		task.SetLogger(log.With())
+
+		// Ack both non-control channels while leaving the control channel unacked.
+		require.NoError(t, task.Ack(context.Background(), byVC["v1"]))
+		require.NoError(t, task.Ack(context.Background(), byVC["v2"]))
+
+		ccIdx := findIdxOfVChannel("cc_vcchan", task.Header().VChannels)
+		require.GreaterOrEqual(t, ccIdx, 0)
+		assert.Nil(t, task.task.AckedCheckpoints[ccIdx], "unacked control channel checkpoint must remain nil after proto.Clone")
+		assert.False(t, task.isControlChannelAcked())
+		assert.Equal(t, uint64(0), task.ControlChannelTimeTick())
+
+		pending := task.PendingBroadcastMessages()
+		require.Len(t, pending, 1)
+		assert.Equal(t, "cc_vcchan", pending[0].VChannel())
+
+		// Empty (zero-TimeTick) control channel checkpoint must still be treated as unacked.
+		task.task.AckedCheckpoints[ccIdx] = &streamingpb.AckedCheckpoint{}
+		assert.False(t, task.isControlChannelAcked())
+		assert.Equal(t, uint64(0), task.ControlChannelTimeTick())
+		pending = task.PendingBroadcastMessages()
+		require.Len(t, pending, 1)
+		assert.Equal(t, "cc_vcchan", pending[0].VChannel())
+
+		// Nil AckedCheckpoints slice must not panic in isControlChannelAcked or ControlChannelTimeTick.
+		task.task.AckedCheckpoints = nil
+		assert.False(t, task.isControlChannelAcked())
+		assert.Equal(t, uint64(0), task.ControlChannelTimeTick())
+	})
+}
+
 func TestMarkIgnore(t *testing.T) {
 	paramtable.Init()
 
