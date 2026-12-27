@@ -67,7 +67,7 @@ func (m *messageImpl) decodePayload(ctx context.Context) ([]byte, error) {
 		return nil, err
 	}
 	if ch != nil {
-		return decryptPayloadWithRetry(ctx, ch.EzId, ch.CollectionId, ch.SafeKey, m.bodyBytes)
+		return decryptPayloadWithRetry(ctx, ch.EzId, ch.CollectionId, ch.SafeKey, m.bodyBytes, false)
 	}
 	return m.bodyBytes, nil
 }
@@ -271,13 +271,12 @@ func (m *messageImpl) OverwriteBroadcastHeader(id uint64, rks ...ResourceKey) Br
 func (m *messageImpl) IntoImmutableMessage(id MessageID) ImmutableMessage {
 	m.sharedWire = true
 	parts := m.cloneParts()
-	// _ce is a transient pre-append marker; once persisted (encrypted at WAL
-	// boundary), the in-memory WAB copy is plaintext without _ce.
+	// _ce is a transient pre-append marker; strip it if still present so
+	// immutable messages never carry _ce.
 	parts.properties.Delete(messageCipherExpected)
 	return &immutableMessageImpl{
 		id:          id,
 		bodyCache:   newBodyCacheSlot(),
-		cipherState: newImmutableCipherState(&parts),
 		messageImpl: parts,
 	}
 }
@@ -454,18 +453,30 @@ func CloneMutableMessage(msg MutableMessage) MutableMessage {
 
 type immutableMessageImpl struct {
 	messageImpl
-	id          MessageID
-	bodyCache   *bodyCacheSlot
-	cipherState *immutableCipherState
+	id        MessageID
+	bodyCache *bodyCacheSlot
 }
 
 func (m *immutableMessageImpl) immutableMessage() *immutableMessageImpl {
 	return m
 }
 
+func (m *immutableMessageImpl) decryptedPayloadSlot() *bodyCacheSlot {
+	cache := globalBodyCache()
+	shard := &cache.shards[m.bodyCache.shard]
+	shard.mu.Lock()
+	if m.bodyCache.decryptedPayloadCache == nil {
+		m.bodyCache.decryptedPayloadCache = &bodyCacheSlot{shard: m.bodyCache.shard}
+	}
+	slot := m.bodyCache.decryptedPayloadCache
+	shard.mu.Unlock()
+	return slot
+}
+
 // Payload returns the logical plaintext payload of this immutable message.
-// For encrypted immutable messages, decryption runs lazily once and is shared
-// across subsequent Payload, Body and projection reads.
+// For encrypted immutable messages, decrypted plaintext is cached in the bounded
+// globalBodyCache while the immutable message retains its original encrypted
+// wire bytes and _ch property.
 func (m *immutableMessageImpl) Payload() []byte {
 	payload, err := m.decodePayload(context.Background())
 	if err != nil {
@@ -475,7 +486,7 @@ func (m *immutableMessageImpl) Payload() []byte {
 }
 
 func (m *immutableMessageImpl) decodePayload(ctx context.Context) ([]byte, error) {
-	if m.cipherState == nil {
+	if !m.properties.Exist(messageCipherHeader) {
 		return m.messageImpl.decodePayload(ctx)
 	}
 	if ctx == nil {
@@ -487,47 +498,16 @@ func (m *immutableMessageImpl) decodePayload(ctx context.Context) ([]byte, error
 	if err := ValidateMessageFrame(m); err != nil {
 		return nil, err
 	}
-	return m.cipherState.decryptOnce(ctx, m.decodeCipherHeader)
-}
-
-// EstimateSize returns an invariant size estimate that does not change when
-// Lazy-Once decryption replaces ciphertext with plaintext.
-func (m *immutableMessageImpl) EstimateSize() int {
-	if m.cipherState == nil {
-		return m.messageImpl.EstimateSize()
+	ch, err := m.decodeCipherHeader()
+	if err != nil {
+		return nil, err
 	}
-	if ch := m.cipherHeader(); ch != nil {
-		extra := 0
-		if m.framed {
-			extra = len(m.headerBytes) + frameTrailerSize
-		}
-		return int(ch.PayloadBytes) + extra + m.properties.EstimateSize()
+	if ch == nil {
+		return m.bodyBytes, nil
 	}
-	return m.messageImpl.EstimateSize()
-}
-
-// wireSize returns the original wire payload size without mutating or locking
-// cipherState so structured logging reports the true encrypted message size.
-func (m *immutableMessageImpl) wireSize() int {
-	if m.cipherState == nil {
-		return m.messageImpl.wireSize()
-	}
-	if m.framed {
-		return m.cipherState.cipherBodyLen + len(m.headerBytes) + frameTrailerSize
-	}
-	return m.cipherState.cipherBodyLen
-}
-
-// clonePartsWithPayload reconstructs a mutable messageImpl carrying the full
-// payload even when cipherState owns the encrypted/decrypted body bytes.
-func (m *immutableMessageImpl) clonePartsWithPayload() messageImpl {
-	if m.cipherState == nil {
-		return m.cloneParts()
-	}
-	payload, props := m.cipherState.wireSnapshot(&m.messageImpl)
-	cloned := newMessageImpl(payload, propertiesImpl(props))
-	cloned.sharedWire = true
-	return cloned
+	return globalBodyCache().getPayload(ctx, m.decryptedPayloadSlot(), func() ([]byte, error) {
+		return decryptPayloadWithRetry(ctx, ch.EzId, ch.CollectionId, ch.SafeKey, m.bodyBytes, true)
+	})
 }
 
 // WALName returns the name of message related wal.
@@ -573,7 +553,6 @@ func (m *immutableMessageImpl) clone() *immutableMessageImpl {
 	return &immutableMessageImpl{
 		id:          m.id,
 		bodyCache:   m.bodyCache,
-		cipherState: m.cipherState,
 		messageImpl: m.cloneParts(),
 	}
 }
@@ -593,14 +572,6 @@ func (m *immutableMessageImpl) overwriteLastConfirmedMessageID(id MessageID) {
 
 // IntoImmutableMessageProto converts the message to a protobuf immutable message.
 func (m *immutableMessageImpl) IntoImmutableMessageProto() *commonpb.ImmutableMessage {
-	if m.cipherState != nil {
-		payload, props := m.cipherState.wireSnapshot(&m.messageImpl)
-		return &commonpb.ImmutableMessage{
-			Id:         m.id.IntoProto(),
-			Payload:    payload,
-			Properties: props,
-		}
-	}
 	return &commonpb.ImmutableMessage{
 		Id:         m.id.IntoProto(),
 		Payload:    m.serializedPayload(),
@@ -618,7 +589,7 @@ func (m *immutableMessageImpl) IntoBroadcastMutableMessage() BroadcastMutableMes
 	if !m.properties.Exist(messageBroadcastHeader) {
 		panic("the message is not generated by broadcast message")
 	}
-	clone := m.clonePartsWithPayload()
+	clone := m.cloneParts()
 	return &clone
 }
 
@@ -666,9 +637,5 @@ func (m *immutableTxnMessageImpl) Size() int {
 
 // IntoMessageProto can be called concurrently by WAB readers.
 func (m *immutableMessageImpl) IntoMessageProto() *messagespb.Message {
-	if m.cipherState != nil {
-		payload, props := m.cipherState.wireSnapshot(&m.messageImpl)
-		return &messagespb.Message{Payload: payload, Properties: props}
-	}
 	return &messagespb.Message{Payload: m.serializedPayload(), Properties: m.properties.ToRawMap()}
 }

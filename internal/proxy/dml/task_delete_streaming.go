@@ -7,7 +7,6 @@ import (
 	"go.opentelemetry.io/otel"
 
 	"github.com/milvus-io/milvus/internal/distributed/streaming"
-	"github.com/milvus-io/milvus/internal/util/hookutil"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
@@ -61,7 +60,7 @@ func (dt *DeleteTask) Execute(ctx context.Context) (err error) {
 
 		var ez *message.CipherConfig
 		if dt.schema != nil && dt.schema.CollectionSchema != nil {
-			ez = hookutil.GetEzByCollProperties(dt.schema.CollectionSchema.GetProperties(), dt.collectionID).AsMessageConfig()
+			ez = resolveCollectionCipherConfig(dt.schema.CollectionSchema.GetProperties(), dt.collectionID)
 		}
 
 		items := make([]deleteWaveItem, 0, len(result))

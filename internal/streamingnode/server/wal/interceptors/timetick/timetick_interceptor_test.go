@@ -2,19 +2,23 @@ package timetick
 
 import (
 	"context"
+	"encoding/binary"
 	"strconv"
 	"testing"
 	"time"
 
 	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/resource"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/timetick/mvcc"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/txn"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
+	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/walimplstest"
@@ -239,4 +243,81 @@ func TestTimeTickUpsertBodyCompletion(t *testing.T) {
 			require.Equal(t, message.TxnStateCommitted, session.State())
 		})
 	}
+}
+
+func TestTimeTickAppendEncryptedOutboundSeedsPlaintextCache(t *testing.T) {
+	impl := newTestTimeTickAppendInterceptor(t)
+
+	reqBody := &msgpb.DeleteRequest{
+		CollectionID: 801,
+		NumRows:      2,
+		Timestamps:   []uint64{11, 22},
+	}
+	plainMsg, err := message.NewDeleteMessageBuilderV1().
+		WithVChannel("v1").
+		WithHeader(&message.DeleteMessageHeader{CollectionId: 801, Rows: 2}).
+		WithBody(reqBody).
+		WithCipherExpected(&message.CipherConfig{EzID: 81, CollectionID: 801}).
+		BuildMutable()
+	require.NoError(t, err)
+	plainPayload := append([]byte(nil), plainMsg.Payload()...)
+
+	expectedMsgID := walimplstest.NewTestMessageID(42)
+	extra := &utility.ExtraAppendResult{}
+	ctx := utility.WithExtraAppendResult(t.Context(), extra)
+
+	msgID, err := impl.DoAppend(ctx, plainMsg, func(ctx context.Context, m message.MutableMessage) (message.MessageID, error) {
+		ch, encErr := message.EncodeProto(&messagespb.CipherHeader{
+			EzId:         81,
+			SafeKey:      []byte("sk"),
+			PayloadBytes: int64(len(plainPayload)),
+		})
+		require.NoError(t, encErr)
+		props := m.Properties().ToRawMap()
+		clonedProps := make(map[string]string, len(props)+1)
+		for k, v := range props {
+			clonedProps[k] = v
+		}
+		delete(clonedProps, "_ce")
+		clonedProps["_ch"] = ch
+		// Replace body bytes in the framed wire payload with opaque ciphertext bytes
+		// while preserving the plaintext header trailer so ValidateMessageFrame passes.
+		origWire := m.IntoMessageProto().Payload
+		headerLen := int(binary.BigEndian.Uint32(origWire[len(origWire)-4:]))
+		headerAndTrailer := origWire[len(origWire)-4-headerLen:]
+		opaqueWire := append(append([]byte(nil), []byte("opaque-ciphertext-bytes")...), headerAndTrailer...)
+		outbound := message.NewMutableMessageBeforeAppend(opaqueWire, clonedProps)
+		utility.SetAppendResultMessage(ctx, outbound)
+		utility.SetAppendResultPlaintextPayload(ctx, plainPayload)
+		return expectedMsgID, nil
+	})
+	require.NoError(t, err)
+	require.True(t, expectedMsgID.EQ(msgID))
+	require.Nil(t, extra.Message, "ExtraAppendResult.Message must be cleared after appendMsg")
+	require.Nil(t, extra.PlaintextPayload, "ExtraAppendResult.PlaintextPayload must be cleared after appendMsg")
+
+	details, err := impl.operator.AckManager().SyncAndGetAcknowledged(t.Context())
+	require.NoError(t, err)
+	var ackedMsg message.ImmutableMessage
+	for _, detail := range details {
+		if detail.Message != nil && detail.Message.MessageType() == message.MessageTypeDelete {
+			ackedMsg = detail.Message
+			break
+		}
+	}
+	require.NotNil(t, ackedMsg)
+	require.True(t, message.HasCipherHeader(ackedMsg), "WAB message must carry _ch")
+	require.False(t, message.HasCipherExpected(ackedMsg), "WAB message must not carry _ce")
+
+	// Exported wire bytes stay encrypted.
+	wire := ackedMsg.IntoImmutableMessageProto()
+	require.Contains(t, wire.Properties, "_ch")
+	require.NotContains(t, wire.Properties, "_ce")
+	require.Contains(t, string(wire.Payload), "opaque-ciphertext-bytes")
+	require.NotContains(t, string(wire.Payload), string(plainPayload))
+
+	// Hot read hits seeded plaintext cache without decrypting.
+	gotBody, err := message.MustAsImmutableDeleteMessageV1(ackedMsg).Body(t.Context())
+	require.NoError(t, err)
+	require.True(t, proto.Equal(reqBody, gotBody))
 }

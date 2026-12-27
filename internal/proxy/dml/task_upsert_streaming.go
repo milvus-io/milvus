@@ -26,7 +26,6 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/distributed/streaming"
-	"github.com/milvus-io/milvus/internal/util/hookutil"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
@@ -56,8 +55,8 @@ func (ut *UpsertTask) Execute(ctx context.Context) (err error) {
 	defer sp.End()
 
 	var ez *message.CipherConfig
-	if ut.schema != nil {
-		ez = hookutil.GetEzByCollProperties(ut.schema.GetProperties(), ut.collectionID).AsMessageConfig()
+	if ut.schema != nil && ut.schema.CollectionSchema != nil {
+		ez = resolveCollectionCipherConfig(ut.schema.GetProperties(), ut.collectionID)
 	}
 
 	if ut.req.GetPartialUpdate() {

@@ -363,7 +363,7 @@ func TestDeleteTaskExecuteWaves(t *testing.T) {
 		wal.EXPECT().AppendMessages(mock.Anything, mock.Anything, mock.Anything).Return(streaming.AppendResponses{
 			Responses: []streaming.AppendResponse{
 				{Error: merr.WrapErrServiceRateLimit(0, "reach the limit")},
-				{AppendResult: &types.AppendResult{TimeTick: 100}},
+				{Error: merr.WrapErrServiceRateLimit(0, "reach the limit")},
 			},
 		}).Once()
 
@@ -376,6 +376,31 @@ func TestDeleteTaskExecuteWaves(t *testing.T) {
 		assert.Equal(t, int32(8), st.GetCode())
 		assert.True(t, st.GetRetriable())
 		assert.Equal(t, commonpb.ErrorCode_RateLimit, st.GetErrorCode())
+		assert.Zero(t, task.count)
+	})
+
+	t.Run("wave 0 partial commit with rate limit maps to non-retriable ErrServiceWriteOutcomeUnknown", func(t *testing.T) {
+		paramtable.Get().QuotaConfig.MaxDeleteSize.SwapTempValue(strconv.Itoa(singleLimit))
+		wal := mock_streaming.NewMockWALAccesser(t)
+		streaming.SetWALForTest(wal)
+
+		wal.EXPECT().AppendMessages(mock.Anything, mock.Anything, mock.Anything).Return(streaming.AppendResponses{
+			Responses: []streaming.AppendResponse{
+				{Error: merr.WrapErrServiceRateLimit(0, "reach the limit")},
+				{AppendResult: &types.AppendResult{TimeTick: 100}},
+			},
+		}).Once()
+
+		task := newTestDeleteTaskForWaves(vChannels2, keys2, 1000)
+		err := task.Execute(t.Context())
+		require.Error(t, err)
+		assert.ErrorIs(t, err, merr.ErrServiceWriteOutcomeUnknown)
+		assert.NotErrorIs(t, err, merr.ErrServiceRateLimit)
+		assert.False(t, merr.IsRetryableErr(err))
+		st := merr.Status(err)
+		assert.Equal(t, int32(13), st.GetCode())
+		assert.False(t, st.GetRetriable())
+		assert.Equal(t, commonpb.ErrorCode_UnexpectedError, st.GetErrorCode())
 		assert.Zero(t, task.count)
 	})
 

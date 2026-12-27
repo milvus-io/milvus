@@ -873,7 +873,10 @@ func (impl *shardInterceptor) resolveCipherEzIDForAppend(
 
 	expectedEzID, hasExpected, err := message.CipherExpectedEzID(msg)
 	if err != nil {
-		return nil, errors.Join(status.NewUnrecoverableError("invalid cipher expected marker: %v", err), err)
+		return nil, status.NewUnrecoverableError("invalid cipher expected marker: %s", err.Error())
+	}
+	if !hasExpected && !hookutil.IsClusterEncryptionEnabled() {
+		return ctx, nil
 	}
 
 	if schema == nil {
@@ -894,7 +897,7 @@ func (impl *shardInterceptor) resolveCipherEzIDForAppend(
 			)
 		}
 		ezID = expectedEzID
-	case schemaEZ != nil:
+	case schemaEZ != nil && schemaEZ.EzID > 0:
 		ezID = schemaEZ.EzID
 	default:
 		return ctx, nil

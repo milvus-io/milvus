@@ -2,6 +2,7 @@ package dml
 
 import (
 	"context"
+	stderrors "errors"
 	"fmt"
 	"io"
 	"testing"
@@ -20,6 +21,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/mq/msgstream"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
@@ -28,6 +30,9 @@ func TestStreamingMutationErrorProjection(t *testing.T) {
 	cas := status.NewPartialUpdateRetryable("conflict")
 	schema := status.NewSchemaVersionMismatch("schema changed")
 	unknown := status.MarkAppendOutcomeUnknown(io.ErrUnexpectedEOF)
+	unavailable := merr.WrapErrServiceUnavailable("kms throttled")
+	joinedCipherErr := stderrors.Join(status.NewUnrecoverableError("failed to encrypt message at WAL boundary"), unavailable)
+	unrecoverableCipherErr := status.NewUnrecoverableError("failed to encrypt message at WAL boundary")
 	for _, tc := range []struct {
 		name string
 		errs []error
@@ -48,13 +53,22 @@ func TestStreamingMutationErrorProjection(t *testing.T) {
 		{"deadline", []error{context.DeadlineExceeded}, context.DeadlineExceeded},
 		{"explicit expiry", []error{status.NewTransactionExpired("expired")}, nil},
 		{"same text without code", []error{status.NewUnrecoverableError(missing.Error())}, nil},
+		{"all shards retriable unavailable", []error{unavailable, unavailable}, unavailable},
+		{"partial commit then retriable unavailable", []error{nil, unavailable}, merr.ErrServiceWriteOutcomeUnknown},
+		{"retriable unavailable then partial commit", []error{unavailable, nil}, merr.ErrServiceWriteOutcomeUnknown},
+		{"partial commit then joined unrecoverable and retriable", []error{nil, joinedCipherErr}, merr.ErrServiceWriteOutcomeUnknown},
+		{"partial commit then non-retriable unrecoverable", []error{nil, unrecoverableCipherErr}, unrecoverableCipherErr},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			resp := streaming.AppendResponses{}
 			var channels []string
 			for i, err := range tc.errs {
 				channels = append(channels, fmt.Sprintf("v%d", i))
-				resp.Responses = append(resp.Responses, streaming.AppendResponse{Error: err})
+				var appendRes *types.AppendResult
+				if err == nil {
+					appendRes = &types.AppendResult{TimeTick: uint64(100 + i)}
+				}
+				resp.Responses = append(resp.Responses, streaming.AppendResponse{AppendResult: appendRes, Error: err})
 			}
 			want := tc.want
 			if want == nil {
@@ -64,6 +78,8 @@ func TestStreamingMutationErrorProjection(t *testing.T) {
 			require.ErrorIs(t, err, want)
 			if want == merr.ErrServiceWriteOutcomeUnknown {
 				assertWriteOutcomeUnknownStatus(t, merr.Status(err))
+			} else if want == unrecoverableCipherErr {
+				require.False(t, merr.Status(err).GetRetriable())
 			}
 		})
 	}
@@ -182,5 +198,74 @@ func TestStreamingMutationErrorCarriesFailingVChannel(t *testing.T) {
 		assertWriteOutcomeUnknownStatus(t, st)
 		require.Contains(t, st.GetReason(), "vchannel=failed-v")
 		require.NotContains(t, st.GetReason(), "healthy-v")
+	}
+}
+
+func TestPartialMultiShardCommitWithRetriableErrorNotRetriable(t *testing.T) {
+	retriableErrors := []struct {
+		name string
+		err  error
+	}{
+		{
+			name: "service_unavailable",
+			err:  merr.WrapErrServiceUnavailable("kms throttled"),
+		},
+		{
+			name: "joined_unrecoverable_and_service_unavailable",
+			err:  stderrors.Join(status.NewUnrecoverableError("failed to encrypt message at WAL boundary"), merr.WrapErrServiceUnavailable("kms throttled")),
+		},
+	}
+
+	for _, errCase := range retriableErrors {
+		for _, operation := range []string{"insert", "upsert", "delete"} {
+			t.Run(fmt.Sprintf("%s/%s", operation, errCase.name), func(t *testing.T) {
+				fakeWAL := newPartialUpdateCASTestWAL(t, 1)
+				var failedVChannel string
+				fakeWAL.appendHook = func(_ context.Context, msgs ...message.MutableMessage) streaming.AppendResponses {
+					require.Len(t, msgs, 2)
+					failedVChannel = msgs[1].VChannel()
+					return streaming.AppendResponses{
+						Responses: []streaming.AppendResponse{
+							{AppendResult: &types.AppendResult{TimeTick: 100}},
+							{Error: errCase.err},
+						},
+					}
+				}
+				oldWAL := streaming.WAL()
+				streaming.SetWALForTest(fakeWAL)
+				t.Cleanup(func() { streaming.SetWALForTest(oldWAL) })
+
+				var st *commonpb.Status
+				switch operation {
+				case "insert":
+					patch := mockey.Mock(repackInsertMessages).Return(newStreamingErrorTestMessages("insert-v1", "insert-v2"), nil).Build()
+					defer patch.UnPatch()
+					task := &InsertTask{
+						ctx: context.Background(), vChannels: []string{"insert-v1", "insert-v2"},
+						insertMsg: &msgstream.InsertMsg{InsertRequest: &msgpb.InsertRequest{Base: &commonpb.MsgBase{}}},
+						result:    &milvuspb.MutationResult{}, schema: &schemapb.CollectionSchema{},
+					}
+					require.NoError(t, task.Execute(context.Background()))
+					st = task.result.Status
+				case "upsert":
+					task, _, _ := partialUpdateCASTestTask(t, false, []int64{10}, []int64{10}, []int64{10})
+					msgs := newStreamingErrorTestMessages("upsert-v1", "upsert-v2")
+					packPatch := mockey.Mock((*UpsertTask).packUpsertMessages).Return(msgs, nil).Build()
+					defer packPatch.UnPatch()
+					st = merr.Status(task.Execute(context.Background()))
+				case "delete":
+					patch := mockey.Mock(repackDeleteMessages).Return([]*msgstream.DeleteMsg{
+						{DeleteRequest: &msgpb.DeleteRequest{CollectionID: 1, NumRows: 1, ShardName: "delete-v1"}},
+						{DeleteRequest: &msgpb.DeleteRequest{CollectionID: 1, NumRows: 1, ShardName: "delete-v2"}},
+					}, int64(2), nil).Build()
+					defer patch.UnPatch()
+					task := &DeleteTask{req: &milvuspb.DeleteRequest{Expr: "id in [1, 2]"}, vChannels: []string{"delete-v1", "delete-v2"}}
+					st = merr.Status(task.Execute(context.Background()))
+				}
+				assertWriteOutcomeUnknownStatus(t, st)
+				require.Contains(t, st.GetReason(), "vchannel="+failedVChannel)
+				require.Equal(t, 1, fakeWAL.appendCalls)
+			})
+		}
 	}
 }

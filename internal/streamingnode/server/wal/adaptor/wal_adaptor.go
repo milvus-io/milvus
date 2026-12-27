@@ -284,8 +284,17 @@ func (w *walAdaptorImpl) Append(ctx context.Context, msg message.MutableMessage)
 				return notPersistHint.MessageID, nil
 			}
 
+			// Prepare the outbound message (WAL-boundary encryption + _ce backstop)
+			// BEFORE attempting any physical write. Cipher / _ce errors occur before
+			// storage is touched, so physical durability is not ambiguous and they
+			// must never call markUnavailable on the shared PChannel WAL.
+			outbound, plaintextPayload, err := prepareOutboundForWAL(ctx, msg)
+			if err != nil {
+				return nil, err
+			}
+
 			metricsGuard.StartWALImplAppend()
-			msgID, err := w.appendWithOptionalChunking(ctx, msg)
+			msgID, err := w.appendOutboundWithOptionalChunking(ctx, outbound)
 			metricsGuard.FinishWALImplAppend()
 			if err != nil {
 				if errors.Is(err, walimpls.ErrFenced) {
@@ -300,6 +309,14 @@ func (w *walAdaptorImpl) Append(ctx context.Context, msg message.MutableMessage)
 					w.markUnavailable(err)
 				}
 				return msgID, err
+			}
+
+			if outbound != msg {
+				// Hand the encrypted outbound message (carrying _ch + ciphertext + updated _tc)
+				// and its plaintext body back to timetick so WAB retains encrypted wire bytes
+				// while local hot reads hit globalBodyCache without decrypting.
+				utility.SetAppendResultMessage(ctx, outbound)
+				utility.SetAppendResultPlaintextPayload(ctx, plaintextPayload)
 			}
 
 			if message.IsWALSwitch(msg) {
@@ -361,8 +378,32 @@ func (w *walAdaptorImpl) markFenced(ctx context.Context, err error) {
 	}
 }
 
-// appendWithOptionalChunking appends a logical message, splitting it into WAL
-// records when the payload exceeds the selected backend's payload budget.
+// prepareOutboundForWAL runs WAL-boundary encryption (when ezID is attached to
+// ctx) and enforces the fail-closed _ce backstop before any physical WAL write.
+// When encryption runs, it returns the cloned encrypted outbound message along
+// with the original plaintext body bytes so timetick can seed the plaintext
+// cache on the encrypted WAB immutable message.
+func prepareOutboundForWAL(ctx context.Context, msg message.MutableMessage) (message.MutableMessage, []byte, error) {
+	outbound := msg
+	var plaintextPayload []byte
+	if ezID, ok := utility.GetWALCipherEzID(ctx); ok {
+		var err error
+		outbound, err = message.EncryptMutableMessageForWAL(msg, ezID)
+		if err != nil {
+			return nil, nil, classifyWALCipherAppendError(ctx, err)
+		}
+		plaintextPayload = msg.Payload()
+	}
+	// Safety backstop: never persist an unencrypted message marked cipher-expected.
+	if message.HasCipherExpected(outbound) {
+		return nil, nil, status.NewUnrecoverableError("refusing to persist unencrypted message carrying cipher expected marker")
+	}
+	return outbound, plaintextPayload, nil
+}
+
+// appendWithOptionalChunking prepares and appends a logical message, splitting
+// it into WAL records when the payload exceeds the selected backend's payload
+// budget.
 //
 // The timetick durability barrier does not depend on record adjacency: a
 // TimeTick(T) message is only published after every message with ts <= T has
@@ -371,21 +412,22 @@ func (w *walAdaptorImpl) markFenced(ctx context.Context, err error) {
 // acknowledges exactly once -- when its whole run is persisted), so no
 // downstream component can ever observe a half-written pack.
 func (w *walAdaptorImpl) appendWithOptionalChunking(ctx context.Context, msg message.MutableMessage) (message.MessageID, error) {
-	// Acquire a one-time encryptor and encrypt right at the WAL storage boundary,
-	// leaving msg plaintext for the WriteAheadBuffer.
-	outbound := msg
-	if ezID, ok := utility.GetWALCipherEzID(ctx); ok {
-		var err error
-		outbound, err = message.EncryptMutableMessageForWAL(msg, ezID)
-		if err != nil {
-			return nil, classifyWALCipherAppendError(ctx, err)
-		}
+	outbound, plaintextPayload, err := prepareOutboundForWAL(ctx, msg)
+	if err != nil {
+		return nil, err
 	}
-	// Safety backstop: never persist an unencrypted message marked cipher-expected.
-	if message.HasCipherExpected(outbound) {
-		return nil, status.NewUnrecoverableError("refusing to persist unencrypted message carrying cipher expected marker")
+	msgID, err := w.appendOutboundWithOptionalChunking(ctx, outbound)
+	if err != nil {
+		return nil, err
 	}
+	if outbound != msg {
+		utility.SetAppendResultMessage(ctx, outbound)
+		utility.SetAppendResultPlaintextPayload(ctx, plaintextPayload)
+	}
+	return msgID, nil
+}
 
+func (w *walAdaptorImpl) appendOutboundWithOptionalChunking(ctx context.Context, outbound message.MutableMessage) (message.MessageID, error) {
 	// A switch link must be one complete physical record: splitting it would
 	// switch the backend before its remaining chunks were appended.
 	if outbound.MessageType() == message.MessageTypeAlterWAL {
@@ -410,6 +452,12 @@ func (w *walAdaptorImpl) appendWithOptionalChunking(ctx context.Context, msg mes
 		}
 		if i == 0 {
 			firstID = msgID
+			if chunk != outbound {
+				// Copy the wal.appendimpl trace context written onto chunk 0 back
+				// onto outbound when SplitIntoChunks returned a cloned chunk or
+				// legacy-normalized message.
+				message.OverwriteTraceContext(message.ExtractTraceContext(context.Background(), chunk), outbound)
+			}
 		}
 	}
 	return firstID, nil
@@ -419,10 +467,13 @@ func classifyWALCipherAppendError(ctx context.Context, err error) error {
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
+	// Do not errors.Join the raw plugin error: a retriable merr (such as
+	// merr.ErrServiceUnavailable) would leak through errors.As to merr.Status
+	// on the local WAL path and mark a partial multi-shard write retriable.
 	if message.IsKmsKeyInvalidError(err) {
-		return errors.Join(status.NewUnrecoverableError("kms key invalid when encrypting message at WAL boundary: %v", err), err)
+		return status.NewUnrecoverableError("kms key invalid when encrypting message at WAL boundary: %s", err.Error())
 	}
-	return errors.Join(status.NewUnrecoverableError("failed to encrypt message at WAL boundary: %v", err), err)
+	return status.NewUnrecoverableError("failed to encrypt message at WAL boundary: %s", err.Error())
 }
 
 // chunkPayloadSizeRefresh bounds how stale the cached chunk-payload budget may

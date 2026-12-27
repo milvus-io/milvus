@@ -94,14 +94,25 @@ func TestInsertTaskKeylessAutoIDIsNewWrite(t *testing.T) {
 
 func TestPrepareIdempotencyKeyEncryptedCollection(t *testing.T) {
 	paramtable.Init()
-	patch := mockey.Mock(hookutil.IsClusterEncryptionEnabled).Return(true).Build()
-	defer patch.UnPatch()
 	properties := []*commonpb.KeyValuePair{{Key: common.EncryptionEzIDKey, Value: "1"}}
-	keyless := &InsertTask{}
-	require.NoError(t, keyless.prepareIdempotencyKey(properties))
-	require.False(t, keyless.idempotencyEnabled)
-	keyed := &InsertTask{idempotencyKey: "key"}
-	require.ErrorIs(t, keyed.prepareIdempotencyKey(properties), merr.ErrParameterInvalid)
+
+	t.Run("cluster_enabled", func(t *testing.T) {
+		patch := mockey.Mock(hookutil.IsClusterEncryptionEnabled).Return(true).Build()
+		defer patch.UnPatch()
+		keyless := &InsertTask{}
+		require.NoError(t, keyless.prepareIdempotencyKey(properties))
+		require.False(t, keyless.idempotencyEnabled)
+		keyed := &InsertTask{idempotencyKey: "key"}
+		require.ErrorIs(t, keyed.prepareIdempotencyKey(properties), merr.ErrParameterInvalid)
+	})
+
+	t.Run("cluster_disabled", func(t *testing.T) {
+		patch := mockey.Mock(hookutil.IsClusterEncryptionEnabled).Return(false).Build()
+		defer patch.UnPatch()
+		keyed := &InsertTask{idempotencyKey: "key"}
+		require.NoError(t, keyed.prepareIdempotencyKey(properties))
+		require.True(t, keyed.idempotencyEnabled)
+	})
 }
 
 func TestInsertTaskIdempotencyAutoIDStableShardAssignment(t *testing.T) {

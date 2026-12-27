@@ -16,6 +16,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/hook"
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
@@ -68,6 +69,7 @@ type adaptorTestCipher struct {
 	box              adaptorTestAESBox
 	getEncryptorErr  error
 	getEncryptorCnt  atomic.Int64
+	getDecryptorCnt  atomic.Int64
 	lastEzID         atomic.Int64
 	lastCollectionID atomic.Int64
 }
@@ -85,6 +87,7 @@ func (c *adaptorTestCipher) GetEncryptor(ezID, collectionID int64) (hook.Encrypt
 }
 
 func (c *adaptorTestCipher) GetDecryptor(int64, int64, []byte) (hook.Decryptor, error) {
+	c.getDecryptorCnt.Add(1)
 	return c.box, nil
 }
 
@@ -116,7 +119,7 @@ func decryptFramedDeleteRecord(t *testing.T, box adaptorTestAESBox, rec message.
 	return got
 }
 
-func TestWALAdaptorEncryptsAtBoundaryAndLeavesWABPlaintext(t *testing.T) {
+func TestWALAdaptorEncryptsAtBoundaryAndSeedsWABPlaintextCache(t *testing.T) {
 	box := adaptorTestAESBox{key: bytes.Repeat([]byte{0x33}, 32)}
 	tc := &adaptorTestCipher{box: box}
 	useAdaptorTestCipher(t, tc)
@@ -147,7 +150,8 @@ func TestWALAdaptorEncryptsAtBoundaryAndLeavesWABPlaintext(t *testing.T) {
 		return id, nil
 	})})
 
-	ctx := utility.WithWALCipherEzID(t.Context(), 19)
+	extra := &utility.ExtraAppendResult{}
+	ctx := utility.WithExtraAppendResult(utility.WithWALCipherEzID(t.Context(), 19), extra)
 	msgID, err := w.appendWithOptionalChunking(ctx, msg)
 	require.NoError(t, err)
 	require.Len(t, persisted, 1)
@@ -155,13 +159,29 @@ func TestWALAdaptorEncryptsAtBoundaryAndLeavesWABPlaintext(t *testing.T) {
 	require.EqualValues(t, 19, tc.lastEzID.Load())
 	require.EqualValues(t, 0, tc.lastCollectionID.Load())
 
-	// WAB copy (created from original msg after append) is plaintext without _ch or _ce.
-	wabMsg := msg.IntoImmutableMessage(msgID)
-	require.False(t, message.HasCipherHeader(wabMsg))
+	// WAB copy is built from the encrypted outbound message recorded in ExtraAppendResult,
+	// with plaintext seeded into globalBodyCache so local hot reads skip decryption while
+	// wire export (replica spill / DumpMessages) stays encrypted with _ch.
+	outbound := utility.TakeAppendResultMessage(ctx)
+	require.NotNil(t, outbound)
+	plaintext := utility.TakeAppendResultPlaintextPayload(ctx)
+	require.Equal(t, plainBytes, plaintext)
+
+	wabMsg := outbound.IntoImmutableMessage(msgID)
+	message.CacheDecryptedPayload(wabMsg, plaintext)
+	require.True(t, message.HasCipherHeader(wabMsg))
 	require.False(t, message.HasCipherExpected(wabMsg))
+
 	wabBody, err := message.MustAsImmutableDeleteMessageV1(wabMsg).Body(t.Context())
 	require.NoError(t, err)
 	require.True(t, proto.Equal(reqBody, wabBody))
+	require.Zero(t, tc.getDecryptorCnt.Load(), "seeded WAB hot read must not call GetDecryptor")
+
+	// Wire export from WAB stays encrypted even after Body() decoded the plaintext.
+	wabWire := wabMsg.IntoImmutableMessageProto()
+	require.Contains(t, wabWire.Properties, "_ch")
+	require.NotContains(t, wabWire.Properties, "_ce")
+	require.NotContains(t, string(wabWire.Payload), string(plainBytes), "WAB wire bytes must stay encrypted for spill/dump")
 
 	// Cold-read catchup record decrypts back to the exact original body.
 	coldBody := decryptFramedDeleteRecord(t, box, persisted[0], 19)
@@ -257,21 +277,25 @@ func TestWALAdaptorCipherErrorClassificationAndBackstop(t *testing.T) {
 		require.False(t, called)
 	})
 
-	t.Run("ErrKmsKeyInvalid fails unrecoverable without persisting", func(t *testing.T) {
-		useAdaptorTestCipher(t, &adaptorTestCipher{getEncryptorErr: errors.Wrap(message.ErrKmsKeyInvalid, "revoked")})
+	t.Run("ErrKmsKeyInvalid fails unrecoverable without persisting or leaking retriable merr", func(t *testing.T) {
+		useAdaptorTestCipher(t, &adaptorTestCipher{getEncryptorErr: errors.Join(merr.ErrServiceUnavailable, errors.Wrap(message.ErrKmsKeyInvalid, "revoked"))})
 		_, err := w.appendWithOptionalChunking(utility.WithWALCipherEzID(t.Context(), 25), msg)
 		require.Error(t, err)
 		require.True(t, status.AsStreamingError(err).IsUnrecoverable())
-		require.ErrorIs(t, err, message.ErrKmsKeyInvalid)
+		require.True(t, message.IsKmsKeyInvalidError(err))
+		require.False(t, merr.IsRetryableErr(err), "must not leak retriable merr")
+		require.False(t, merr.Status(err).GetRetriable(), "merr.Status must report Retriable=false")
 		require.False(t, called)
 	})
 
-	t.Run("transient KMS error fails fast unrecoverable without persisting", func(t *testing.T) {
+	t.Run("transient KMS error fails fast unrecoverable without persisting or leaking retriable merr", func(t *testing.T) {
 		useAdaptorTestCipher(t, &adaptorTestCipher{getEncryptorErr: merr.ErrServiceUnavailable})
 		_, err := w.appendWithOptionalChunking(utility.WithWALCipherEzID(t.Context(), 25), msg)
 		require.Error(t, err)
 		require.True(t, status.AsStreamingError(err).IsUnrecoverable())
-		require.ErrorIs(t, err, merr.ErrServiceUnavailable)
+		require.False(t, merr.IsRetryableErr(err), "must not leak retriable merr.ErrServiceUnavailable")
+		require.False(t, merr.Status(err).GetRetriable(), "merr.Status must report Retriable=false")
+		require.Contains(t, err.Error(), merr.ErrServiceUnavailable.Error())
 		require.False(t, called)
 	})
 
@@ -280,6 +304,99 @@ func TestWALAdaptorCipherErrorClassificationAndBackstop(t *testing.T) {
 		_, err := w.appendWithOptionalChunking(utility.WithWALCipherEzID(t.Context(), 25), msg)
 		require.Error(t, err)
 		require.True(t, status.AsStreamingError(err).IsUnrecoverable())
+		require.False(t, merr.IsRetryableErr(err))
 		require.False(t, called)
+	})
+}
+
+type ezIDTestInterceptor struct {
+	attachEzID func(msg message.MutableMessage) (int64, bool)
+}
+
+func (i *ezIDTestInterceptor) DoAppend(
+	ctx context.Context,
+	msg message.MutableMessage,
+	appendOp interceptors.Append,
+) (message.MessageID, error) {
+	if i.attachEzID != nil {
+		if ezID, ok := i.attachEzID(msg); ok {
+			ctx = utility.WithWALCipherEzID(ctx, ezID)
+		}
+	}
+	return appendOp(ctx, msg)
+}
+
+func (i *ezIDTestInterceptor) Close() {}
+
+func TestWALAdaptorAppendCipherErrorsDoNotMarkWALUnavailable(t *testing.T) {
+	newDeleteMsg := func(vch string, collID int64, ezCfg *message.CipherConfig) message.MutableMessage {
+		b := message.NewDeleteMessageBuilderV1().
+			WithVChannel(vch).
+			WithHeader(&message.DeleteMessageHeader{CollectionId: collID, Rows: 1}).
+			WithBody(&msgpb.DeleteRequest{CollectionID: collID, NumRows: 1})
+		if ezCfg != nil {
+			b.WithCipherExpected(ezCfg)
+		}
+		m, err := b.BuildMutable()
+		require.NoError(t, err)
+		return m.WithTimeTick(100).WithLastConfirmedUseMessageID()
+	}
+
+	t.Run("GetEncryptor failure on one collection keeps WAL available for other collections", func(t *testing.T) {
+		useAdaptorTestCipher(t, &adaptorTestCipher{getEncryptorErr: merr.ErrServiceUnavailable})
+
+		var physCalls atomic.Int64
+		w := newFenceTestWAL(t, newFirstTimeTickWALImpls(func(ctx context.Context, _ message.MutableMessage) (message.MessageID, error) {
+			id := physCalls.Add(1)
+			return finishFenceTestAppend(ctx, id), nil
+		}), &ezIDTestInterceptor{
+			attachEzID: func(msg message.MutableMessage) (int64, bool) {
+				ezID, has, _ := message.CipherExpectedEzID(msg)
+				return ezID, has
+			},
+		})
+
+		// Collection A fails KMS encryption at the WAL boundary.
+		msgCollA := newDeleteMsg("p1_601v0", 601, &message.CipherConfig{EzID: 61, CollectionID: 601})
+		_, err := w.Append(t.Context(), msgCollA)
+		require.Error(t, err)
+		require.True(t, status.AsStreamingError(err).IsUnrecoverable())
+		require.False(t, merr.IsRetryableErr(err))
+		require.False(t, merr.Status(err).GetRetriable())
+		require.Zero(t, physCalls.Load(), "physical WAL must not be called when encryption fails")
+		require.NoError(t, w.availableCtx.Err(), "per-collection KMS error must never mark WAL unavailable")
+		require.False(t, w.isFenced.Load(), "per-collection KMS error must never fence WAL")
+
+		// Collection B (unencrypted) succeeds immediately on the same WAL adaptor.
+		msgCollB := newDeleteMsg("p1_602v0", 602, nil)
+		res, err := w.Append(t.Context(), msgCollB)
+		require.NoError(t, err)
+		require.NotNil(t, res)
+		require.EqualValues(t, 1, physCalls.Load())
+	})
+
+	t.Run("_ce backstop failure on one collection keeps WAL available for other collections", func(t *testing.T) {
+		var physCalls atomic.Int64
+		// Interceptor intentionally does NOT attach WALCipherEzID so the _ce backstop fires.
+		w := newFenceTestWAL(t, newFirstTimeTickWALImpls(func(ctx context.Context, _ message.MutableMessage) (message.MessageID, error) {
+			id := physCalls.Add(1)
+			return finishFenceTestAppend(ctx, id), nil
+		}))
+
+		msgCollA := newDeleteMsg("p1_603v0", 603, &message.CipherConfig{EzID: 63, CollectionID: 603})
+		_, err := w.Append(t.Context(), msgCollA)
+		require.Error(t, err)
+		require.True(t, status.AsStreamingError(err).IsUnrecoverable())
+		require.False(t, merr.IsRetryableErr(err))
+		require.Zero(t, physCalls.Load(), "physical WAL must not be called when _ce backstop rejects")
+		require.NoError(t, w.availableCtx.Err(), "_ce backstop error must never mark WAL unavailable")
+		require.False(t, w.isFenced.Load())
+
+		// Another collection succeeds on the same WAL adaptor.
+		msgCollB := newDeleteMsg("p1_604v0", 604, nil)
+		res, err := w.Append(t.Context(), msgCollB)
+		require.NoError(t, err)
+		require.NotNil(t, res)
+		require.EqualValues(t, 1, physCalls.Load())
 	})
 }

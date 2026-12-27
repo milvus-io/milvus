@@ -38,6 +38,7 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/metricsutil"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
+	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message/adaptor"
@@ -981,4 +982,89 @@ func TestDumpMessages_ChannelClosed(t *testing.T) {
 		StartMessageId: testStartMessageID(),
 	}, stream)
 	assert.NoError(t, err)
+}
+
+func TestDumpMessages_PreservesEncryptedCiphertextAndHeader(t *testing.T) {
+	ch, err := message.EncodeProto(&messagespb.CipherHeader{
+		EzId:         42,
+		SafeKey:      []byte("edek-dump-test"),
+		PayloadBytes: 64,
+	})
+	require.NoError(t, err)
+
+	makeEncryptedInsert := func(msgID message.MessageID, timetick uint64, ciphertext []byte, txnCtx *message.TxnContext) message.ImmutableMessage {
+		mut := message.NewInsertMessageBuilderV1().
+			WithHeader(&message.InsertMessageHeader{CollectionId: 100}).
+			WithBody(&msgpb.InsertRequest{CollectionName: "secret-collection"}).
+			WithVChannel("test-channel").
+			MustBuildMutable()
+		if txnCtx != nil {
+			mut = mut.WithTxnContext(*txnCtx)
+		}
+		base := mut.WithTimeTick(timetick).
+			WithLastConfirmed(msgID).
+			IntoImmutableMessage(msgID).
+			IntoImmutableMessageProto()
+		props := make(map[string]string, len(base.GetProperties())+1)
+		for k, v := range base.GetProperties() {
+			props[k] = v
+		}
+		props["_ch"] = ch
+		return message.NewImmutableMesasge(msgID, ciphertext, props)
+	}
+
+	standaloneCiphertext := []byte("opaque-standalone-ciphertext")
+	standaloneMsg := makeEncryptedInsert(testPulsarMessageID(10), 50, standaloneCiphertext, nil)
+
+	txnParts := buildTxnMessages(t, 60)
+	txnCtx := message.TxnContext{TxnID: 1, Keepalive: time.Second}
+	txnCiphertext := []byte("opaque-txn-body-ciphertext")
+	txnBodyMsg := makeEncryptedInsert(txnParts.insertMsgID, 60, txnCiphertext, &txnCtx)
+	txnMsg, err := message.NewImmutableTxnMessageBuilder(txnParts.begin).
+		Add(txnBodyMsg).
+		Build(txnParts.commit)
+	require.NoError(t, err)
+
+	mockScanner := mock_streaming.NewMockScanner(t)
+	mockScanner.EXPECT().Done().Return(make(chan struct{}))
+	mockScanner.EXPECT().Close()
+
+	mockWAL := mock_streaming.NewMockWALAccesser(t)
+	mockWAL.EXPECT().Read(mock.Anything, mock.Anything).RunAndReturn(
+		func(ctx context.Context, opts streaming.ReadOption) streaming.Scanner {
+			chHandler, ok := opts.MessageHandler.(adaptor.ChanMessageHandler)
+			require.True(t, ok)
+			chHandler <- standaloneMsg
+			chHandler <- txnMsg
+			chHandler <- buildTestImmutableMessage(200) // > endTimetick, stops loop
+			return mockScanner
+		})
+	prevWAL := streaming.WAL()
+	streaming.SetWALForTest(mockWAL)
+	defer streaming.SetWALForTest(prevWAL)
+
+	stream := &mockDumpMessagesServer{ctx: context.Background()}
+	node := &Proxy{}
+	node.UpdateStateCode(commonpb.StateCode_Healthy)
+
+	err = node.DumpMessages(&milvuspb.DumpMessagesRequest{
+		Pchannel:       "test-channel",
+		StartMessageId: testStartMessageID(),
+		EndTimetick:    100,
+	}, stream)
+	require.NoError(t, err)
+
+	sent := stream.getSent()
+	// 1 standalone insert + 3 expanded txn messages (begin, encrypted insert, commit).
+	require.Len(t, sent, 4)
+
+	dumpedStandalone := sent[0].GetMessage()
+	require.Equal(t, standaloneCiphertext, dumpedStandalone.GetPayload())
+	require.Equal(t, ch, dumpedStandalone.GetProperties()["_ch"])
+	require.NotContains(t, dumpedStandalone.GetProperties(), "_ce")
+
+	dumpedTxnBody := sent[2].GetMessage()
+	require.Equal(t, txnCiphertext, dumpedTxnBody.GetPayload())
+	require.Equal(t, ch, dumpedTxnBody.GetProperties()["_ch"])
+	require.NotContains(t, dumpedTxnBody.GetProperties(), "_ce")
 }

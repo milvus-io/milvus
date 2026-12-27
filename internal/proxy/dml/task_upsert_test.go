@@ -57,6 +57,7 @@ import (
 	"github.com/milvus-io/milvus/internal/proxy/metacache"
 	"github.com/milvus-io/milvus/internal/util/function/embedding"
 	"github.com/milvus-io/milvus/internal/util/function/models"
+	"github.com/milvus-io/milvus/internal/util/hookutil"
 	"github.com/milvus-io/milvus/internal/util/routing"
 	"github.com/milvus-io/milvus/internal/util/segcore"
 	streamingstatus "github.com/milvus-io/milvus/internal/util/streamingutil/status"
@@ -1173,21 +1174,25 @@ func TestUpsertDeleteMessageCipher(t *testing.T) {
 	streamingmessage.RegisterCipher(fixture)
 
 	for _, tc := range []struct {
-		name         string
-		collectionEZ bool
-		stringPK     bool
-		failGet      bool
-		failEncrypt  bool
+		name           string
+		clusterEnabled bool
+		collectionEZ   bool
+		stringPK       bool
+		failGet        bool
+		failEncrypt    bool
 	}{
-		{name: "cmek_int64", collectionEZ: true},
-		{name: "cmek_varchar", collectionEZ: true, stringPK: true},
-		{name: "plain_int64"},
-		{name: "plain_varchar", stringPK: true},
-		{name: "wal_boundary_key_unavailable", collectionEZ: true, failGet: true},
-		{name: "wal_boundary_encrypt_failure", collectionEZ: true, failEncrypt: true},
+		{name: "cmek_int64", clusterEnabled: true, collectionEZ: true},
+		{name: "cmek_varchar", clusterEnabled: true, collectionEZ: true, stringPK: true},
+		{name: "plain_int64", clusterEnabled: true},
+		{name: "plain_varchar", clusterEnabled: true, stringPK: true},
+		{name: "cluster_disabled", collectionEZ: true},
+		{name: "wal_boundary_key_unavailable", clusterEnabled: true, collectionEZ: true, failGet: true},
+		{name: "wal_boundary_encrypt_failure", clusterEnabled: true, collectionEZ: true, failEncrypt: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			*fixture = upsertMessageTestCipher{aead: aead, failGet: tc.failGet, failEncrypt: tc.failEncrypt}
+			patch := mockey.Mock(hookutil.IsClusterEncryptionEnabled).Return(tc.clusterEnabled).Build()
+			t.Cleanup(func() { patch.UnPatch() })
 			allocPatch := mockey.Mock((*allocator.IDAllocator).Alloc).Return(int64(1000), int64(1001), nil).Build()
 			t.Cleanup(func() { allocPatch.UnPatch() })
 
@@ -1243,12 +1248,13 @@ func TestUpsertDeleteMessageCipher(t *testing.T) {
 				}).Once()
 			require.NoError(t, task.Execute(context.Background()))
 			require.Len(t, persisted, 1)
+			encrypted := tc.clusterEnabled && tc.collectionEZ
 			// Proxy never invokes the cipher plugin directly; encryption runs at the WAL boundary.
 			require.Empty(t, fixture.encryptorContexts)
 			for _, wire := range persisted {
 				restored := streamingmessage.NewMutableMessageBeforeAppend(wire.Payload, wire.Properties)
 				require.NotContains(t, wire.Properties, "_ch")
-				if tc.collectionEZ {
+				if encrypted {
 					ezID, ok, err := streamingmessage.CipherExpectedEzID(restored)
 					require.NoError(t, err)
 					require.True(t, ok)
@@ -1264,7 +1270,7 @@ func TestUpsertDeleteMessageCipher(t *testing.T) {
 				require.True(t, proto.Equal(ids, body.DeleteEffects[0].GetPrimaryKeys()))
 				require.Equal(t, int64(20), body.DeleteEffects[0].GetPartitionId())
 				require.Empty(t, body.Rows.Columns, "PK is stored independently")
-				if tc.collectionEZ {
+				if encrypted {
 					outbound, encErr := streamingmessage.EncryptMutableMessageForWAL(restored, 7)
 					if tc.failGet || tc.failEncrypt {
 						require.ErrorIs(t, encErr, merr.ErrServiceInternal)
@@ -1285,7 +1291,7 @@ func TestUpsertDeleteMessageCipher(t *testing.T) {
 					require.Equal(t, restored.Payload(), plain)
 				}
 			}
-			if tc.collectionEZ {
+			if encrypted {
 				require.Equal(t, []streamingmessage.CipherConfig{{EzID: 7, CollectionID: 0}}, fixture.encryptorContexts)
 			} else {
 				require.Empty(t, fixture.encryptorContexts)

@@ -44,12 +44,10 @@ func NewImmutableMesasge(
 	payload []byte,
 	properties map[string]string,
 ) ImmutableMessage {
-	m := newMessageImpl(payload, properties)
 	return &immutableMessageImpl{
 		id:          id,
 		bodyCache:   newBodyCacheSlot(),
-		cipherState: newImmutableCipherState(&m),
-		messageImpl: m,
+		messageImpl: newMessageImpl(payload, properties),
 	}
 }
 
@@ -70,7 +68,7 @@ func NewReplicateMessage(clustrID string, im *commonpb.ImmutableMessage) (Replic
 		return nil, merr.WrapErrParameterInvalidMsg("message is already a replicate message")
 	}
 
-	m := msg.clonePartsWithPayload()
+	m := msg.cloneParts()
 	m.properties.Delete(messageLastConfirmedIDSameWithMessageID)
 	m.properties.Delete(messageTimeTick)
 	m.properties.Delete(messageLastConfirmed)

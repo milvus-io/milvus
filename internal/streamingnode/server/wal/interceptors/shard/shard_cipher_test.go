@@ -4,6 +4,7 @@ import (
 	"context"
 	"testing"
 
+	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/atomic"
@@ -14,6 +15,7 @@ import (
 	"github.com/milvus-io/milvus/internal/mocks/streamingnode/server/wal/interceptors/shard/mock_shards"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/shard/shards"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility"
+	"github.com/milvus-io/milvus/internal/util/hookutil"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
@@ -198,7 +200,10 @@ func TestShardInterceptorResolveCipherEzIDSuccessAndCDCSecondary(t *testing.T) {
 		require.Equal(t, ezID, seenEzID)
 	})
 
-	t.Run("CDC secondary plaintext message resolves local schema cipher.ezID", func(t *testing.T) {
+	t.Run("CDC secondary plaintext message resolves local schema cipher.ezID when cluster encryption enabled", func(t *testing.T) {
+		patch := mockey.Mock(hookutil.IsClusterEncryptionEnabled).Return(true).Build()
+		defer patch.UnPatch()
+
 		sm := mock_shards.NewMockShardManager(t)
 		sm.EXPECT().CheckIfCollectionExists(collID).Return(nil).Once()
 		sm.EXPECT().GetCollectionSchemaSnapshot(collID).Return(testEncryptedSchema("55")).Once()
@@ -223,6 +228,38 @@ func TestShardInterceptorResolveCipherEzIDSuccessAndCDCSecondary(t *testing.T) {
 		})
 		require.NoError(t, err)
 		require.True(t, seenOK)
+		require.Equal(t, ezID, seenEzID)
+	})
+
+	t.Run("schema cipher.ezID without cluster encryption skips fallback when _ce absent but keeps _ce fail-closed", func(t *testing.T) {
+		patch := mockey.Mock(hookutil.IsClusterEncryptionEnabled).Return(false).Build()
+		defer patch.UnPatch()
+
+		sm := mock_shards.NewMockShardManager(t)
+		sm.EXPECT().CheckIfCollectionExists(collID).Return(nil).Times(2)
+		sm.EXPECT().GetCollectionSchemaSnapshot(collID).Return(testEncryptedSchema("55")).Once()
+		sm.EXPECT().RecordDelete("p1_1v0", uint64(100), uint64(2), mock.Anything).Times(2)
+
+		impl := &shardInterceptor{shardManager: sm}
+		impl.initOpTable()
+
+		// Historical cipher.ezID on an unencrypted cluster without _ce: must NOT attach WALCipherEzID.
+		var seenOK bool
+		_, err := impl.DoAppend(t.Context(), testDeleteV1Msg(t, collID, nil), func(ctx context.Context, _ message.MutableMessage) (message.MessageID, error) {
+			_, seenOK = utility.GetWALCipherEzID(ctx)
+			return walimplstest.NewTestMessageID(10), nil
+		})
+		require.NoError(t, err)
+		require.False(t, seenOK, "must not attach WALCipherEzID when cluster encryption is disabled and _ce is absent")
+
+		// Explicit _ce on an unencrypted cluster: MUST still attach WALCipherEzID so wal_adaptor fails closed.
+		var seenEzID int64
+		_, err = impl.DoAppend(t.Context(), testDeleteV1Msg(t, collID, &message.CipherConfig{EzID: ezID, CollectionID: collID}), func(ctx context.Context, _ message.MutableMessage) (message.MessageID, error) {
+			seenEzID, seenOK = utility.GetWALCipherEzID(ctx)
+			return walimplstest.NewTestMessageID(11), nil
+		})
+		require.NoError(t, err)
+		require.True(t, seenOK, "explicit _ce must stay fail-closed even when cluster encryption is disabled")
 		require.Equal(t, ezID, seenEzID)
 	})
 

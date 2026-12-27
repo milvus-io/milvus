@@ -85,16 +85,29 @@ func TestWideScalarProjectionCacheAcrossSegmentSelections(t *testing.T) {
 			require.Equal(t, 1, decrypt.Times())
 
 			slot := raw.(*immutableMessageImpl).bodyCache.insertOrUpsertProjectionCache
+			payloadSlot := raw.(*immutableMessageImpl).bodyCache.decryptedPayloadCache
 			shard := &manager.shards[slot.shard]
 			shard.mu.Lock()
 			manager.remove(shard, slot)
+			payloadBytes := payloadSlot.bytes
 			shard.mu.Unlock()
-			require.Zero(t, manager.bytes.Load())
+			require.Equal(t, payloadBytes, manager.bytes.Load(), "decrypted payload remains accounted in globalBodyCache")
 			rebuilt, err := ReadInsertOrUpsertRowSelections(t.Context(), raw)
 			require.NoError(t, err)
 			require.Equal(t, first, rebuilt)
 			require.NotSame(t, &first[0][0], &rebuilt[0][0])
-			require.Equal(t, 1, decrypt.Times(), "Lazy-Once decryption avoids re-decrypting after projection cache eviction")
+			require.Equal(t, 1, decrypt.Times(), "cached decrypted payload avoids re-decrypting after projection cache eviction")
+
+			// Evicting both projection and decrypted payload frees all cache bytes and permits re-decryption.
+			shard.mu.Lock()
+			manager.remove(shard, slot)
+			manager.remove(shard, payloadSlot)
+			shard.mu.Unlock()
+			require.Zero(t, manager.bytes.Load())
+			rebuiltAfterPayloadEvict, err := ReadInsertOrUpsertRowSelections(t.Context(), raw)
+			require.NoError(t, err)
+			require.Equal(t, first, rebuiltAfterPayloadEvict)
+			require.Equal(t, 2, decrypt.Times(), "evicting decrypted payload permits reconstruction without invalidating existing readers")
 		})
 	}
 }
