@@ -1271,7 +1271,7 @@ func TestUpsertDeleteMessageCipher(t *testing.T) {
 				require.Equal(t, int64(20), body.DeleteEffects[0].GetPartitionId())
 				require.Empty(t, body.Rows.Columns, "PK is stored independently")
 				if encrypted {
-					outbound, encErr := streamingmessage.EncryptMutableMessageForWAL(restored, 7)
+					outbound, encErr := streamingmessage.EncryptMutableMessageForWAL(restored, 7, 10)
 					if tc.failGet || tc.failEncrypt {
 						require.ErrorIs(t, encErr, merr.ErrServiceInternal)
 						return
@@ -1282,6 +1282,7 @@ func TestUpsertDeleteMessageCipher(t *testing.T) {
 					header := &messagespb.CipherHeader{}
 					require.NoError(t, streamingmessage.DecodeProto(outWire.Properties["_ch"], header))
 					require.Equal(t, int64(7), header.EzId)
+					require.Equal(t, int64(10), header.CollectionId)
 					require.Equal(t, []byte("test-edek"), header.SafeKey)
 					props := maps.Clone(outWire.Properties)
 					delete(props, "_ch")
@@ -1292,7 +1293,7 @@ func TestUpsertDeleteMessageCipher(t *testing.T) {
 				}
 			}
 			if encrypted {
-				require.Equal(t, []streamingmessage.CipherConfig{{EzID: 7, CollectionID: 0}}, fixture.encryptorContexts)
+				require.Equal(t, []streamingmessage.CipherConfig{{EzID: 7, CollectionID: 10}}, fixture.encryptorContexts)
 			} else {
 				require.Empty(t, fixture.encryptorContexts)
 			}

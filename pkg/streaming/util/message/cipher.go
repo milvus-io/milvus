@@ -2,7 +2,9 @@ package message
 
 import (
 	"context"
+	"encoding/binary"
 	"fmt"
+	"math"
 	"net"
 	"strconv"
 	"strings"
@@ -92,13 +94,13 @@ func IsKmsKeyInvalidError(err error) bool {
 	return isKmsKeyInvalidError(err)
 }
 
-// EncryptMutableMessageForWAL acquires a one-time encryptor for ezID, encrypts
-// the body of msg immediately, and returns a shallow-cloned outbound message
-// carrying _ch without _ce. The encryptor and safeKey are never cached or passed
-// across layers. The original msg remains plaintext and unmodified so the caller
-// can seed globalBodyCache via CacheDecryptedPayload after constructing the
-// encrypted ImmutableMessage.
-func EncryptMutableMessageForWAL(msg MutableMessage, ezID int64) (MutableMessage, error) {
+// EncryptMutableMessageForWAL acquires a one-time encryptor for (ezID, collectionID),
+// encrypts the body of msg immediately, and returns an outbound message backed by a
+// single owned wire buffer carrying _ch without _ce. The encryptor and safeKey are
+// never cached or passed across layers. The original msg remains plaintext and
+// unmodified so the caller can seed globalBodyCache via CacheDecryptedPayload after
+// constructing the encrypted ImmutableMessage.
+func EncryptMutableMessageForWAL(msg MutableMessage, ezID int64, collectionID int64) (MutableMessage, error) {
 	if msg == nil {
 		return nil, merr.WrapErrServiceInternalMsg("nil message for WAL encryption")
 	}
@@ -120,8 +122,7 @@ func EncryptMutableMessageForWAL(msg MutableMessage, ezID int64) (MutableMessage
 	if err != nil {
 		return nil, err
 	}
-	// Cipher plugins ignore collectionID and key exclusively by ezID.
-	encryptor, safeKey, err := c.GetEncryptor(ezID, 0)
+	encryptor, safeKey, err := c.GetEncryptor(ezID, collectionID)
 	if err != nil {
 		return nil, err
 	}
@@ -136,6 +137,7 @@ func EncryptMutableMessageForWAL(msg MutableMessage, ezID int64) (MutableMessage
 	}
 	ch, err := EncodeProto(&messagespb.CipherHeader{
 		EzId:         ezID,
+		CollectionId: collectionID,
 		SafeKey:      safeKey,
 		PayloadBytes: int64(plaintextLen),
 	})
@@ -143,12 +145,35 @@ func EncryptMutableMessageForWAL(msg MutableMessage, ezID int64) (MutableMessage
 		return nil, merr.Wrap(err, "failed to encode cipher header")
 	}
 
-	outbound := m.cloneParts()
-	outbound.properties.Delete(messageCipherExpected)
-	outbound.properties.Set(messageCipherHeader, ch)
-	outbound.bodyBytes = ciphertext
-	outbound.wirePayload = nil
-	outbound.sharedWire = false
+	props := m.properties.Clone()
+	props.Delete(messageCipherExpected)
+	props.Set(messageCipherHeader, ch)
+
+	outbound := messageImpl{
+		properties: props,
+		sharedWire: true,
+	}
+	if m.framed {
+		bodyLen := len(ciphertext)
+		headerLen := len(m.headerBytes)
+		if uint64(headerLen) > math.MaxUint32 {
+			return nil, merr.WrapErrServiceInternalMsg("WAL header length %d exceeds uint32", headerLen)
+		}
+		headerEnd := bodyLen + headerLen
+		raw := make([]byte, headerEnd+frameTrailerSize)
+		copy(raw, ciphertext)
+		copy(raw[bodyLen:headerEnd], m.headerBytes)
+		binary.BigEndian.PutUint32(raw[headerEnd:], uint32(headerLen))
+
+		outbound.wirePayload = raw
+		outbound.bodyBytes = raw[:bodyLen:bodyLen]
+		outbound.headerBytes = raw[bodyLen:headerEnd:headerEnd]
+		outbound.framed = true
+	} else {
+		outbound.wirePayload = ciphertext
+		outbound.bodyBytes = ciphertext
+		outbound.headerBytes = nil
+	}
 	return &outbound, nil
 }
 

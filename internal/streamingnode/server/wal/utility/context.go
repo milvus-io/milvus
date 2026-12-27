@@ -18,7 +18,7 @@ var (
 	notPersistedValue      walCtxKey = 2
 	metricsValue           walCtxKey = 3
 	flushFromOldArchValue  walCtxKey = 4
-	walCipherEzIDValue     walCtxKey = 5
+	walCipherTargetValue   walCtxKey = 5
 )
 
 // ExtraAppendResult is the extra append result.
@@ -173,19 +173,29 @@ func GetFlushFromOldArch(ctx context.Context) bool {
 	return result != nil
 }
 
-// WithWALCipherEzID attaches the resolved encryption zone ID to ctx so
-// wal_adaptor can acquire a one-time encryptor at the WAL storage boundary.
-// Only the ezID metadata is passed — never an encryptor or key material.
-func WithWALCipherEzID(ctx context.Context, ezID int64) context.Context {
-	return context.WithValue(ctx, walCipherEzIDValue, ezID)
+// WALCipherTarget identifies the encryption zone and collection for
+// WAL-boundary encryption. Only metadata is passed through context —
+// never an encryptor or key material.
+type WALCipherTarget struct {
+	EzID         int64
+	CollectionID int64
 }
 
-// GetWALCipherEzID retrieves the resolved encryption zone ID from ctx.
-func GetWALCipherEzID(ctx context.Context) (int64, bool) {
-	val := ctx.Value(walCipherEzIDValue)
+// WithWALCipherTarget attaches the resolved encryption zone and collection ID
+// to ctx so wal_adaptor can acquire a one-time encryptor at the WAL storage boundary.
+func WithWALCipherTarget(ctx context.Context, ezID, collectionID int64) context.Context {
+	return context.WithValue(ctx, walCipherTargetValue, WALCipherTarget{
+		EzID:         ezID,
+		CollectionID: collectionID,
+	})
+}
+
+// GetWALCipherTarget retrieves the resolved WAL cipher target from ctx.
+func GetWALCipherTarget(ctx context.Context) (WALCipherTarget, bool) {
+	val := ctx.Value(walCipherTargetValue)
 	if val == nil {
-		return 0, false
+		return WALCipherTarget{}, false
 	}
-	ezID, ok := val.(int64)
-	return ezID, ok && ezID > 0
+	target, ok := val.(WALCipherTarget)
+	return target, ok && target.EzID > 0
 }

@@ -11,6 +11,7 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+	"unsafe"
 
 	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/require"
@@ -224,6 +225,18 @@ func TestBuilderWithCipherExpected(t *testing.T) {
 func TestEncryptMutableMessageForWALAndChunkRoundTrip(t *testing.T) {
 	resetCipher(t)
 	c := newTestAESGCMCipher()
+	var gotEncEzID, gotEncCollID atomic.Int64
+	var gotDecEzID, gotDecCollID atomic.Int64
+	c.getEncryptorFn = func(ezID, collectionID int64) (hook.Encryptor, []byte, error) {
+		gotEncEzID.Store(ezID)
+		gotEncCollID.Store(collectionID)
+		return &aesGCMBox{key: c.key, counter: &c.encryptCalls}, []byte("safe-key"), nil
+	}
+	c.getDecryptorFn = func(ezID, collectionID int64, safeKey []byte) (hook.Decryptor, error) {
+		gotDecEzID.Store(ezID)
+		gotDecCollID.Store(collectionID)
+		return &aesGCMBox{key: c.key, counter: &c.decryptCalls}, nil
+	}
 	RegisterCipher(c)
 
 	body := sampleUpsertBody(32, 16)
@@ -247,16 +260,18 @@ func TestEncryptMutableMessageForWALAndChunkRoundTrip(t *testing.T) {
 	typed.OverwriteHeader(h)
 	plainPayloadBefore := append([]byte(nil), orig.Payload()...)
 
-	outbound, err := EncryptMutableMessageForWAL(orig, 7)
+	outbound, err := EncryptMutableMessageForWAL(orig, 7, 200)
 	require.NoError(t, err)
 	require.EqualValues(t, 1, c.encryptCalls.Load())
-	// Verify CipherHeader records EzId=7 and leaves unused CollectionId=0.
+	require.EqualValues(t, 7, gotEncEzID.Load())
+	require.EqualValues(t, 200, gotEncCollID.Load())
+	// Verify CipherHeader records both EzId=7 and CollectionId=200.
 	rawCH, hasCH := outbound.Properties().Get(messageCipherHeader)
 	require.True(t, hasCH)
 	chProto := &messagespb.CipherHeader{}
 	require.NoError(t, DecodeProto(rawCH, chProto))
 	require.EqualValues(t, 7, chProto.GetEzId())
-	require.EqualValues(t, 0, chProto.GetCollectionId())
+	require.EqualValues(t, 200, chProto.GetCollectionId())
 
 	// Outbound carries _ch without _ce, ciphertext != plaintext, header remains plaintext.
 	require.True(t, HasCipherHeader(outbound))
@@ -306,22 +321,173 @@ func TestEncryptMutableMessageForWALAndChunkRoundTrip(t *testing.T) {
 	require.EqualValues(t, 999, MustAsImmutableUpsertMessageV2(reassembled).Header().Partitions[0].SegmentAssignment.SegmentId)
 	require.Zero(t, c.decryptCalls.Load())
 
-	// Body decrypts once and matches original.
+	// Body decrypts once with exact (EzId, CollectionId) and matches original.
 	gotBody, err := MustAsImmutableUpsertMessageV2(reassembled).Body(t.Context())
 	require.NoError(t, err)
 	require.True(t, proto.Equal(body, gotBody))
 	require.EqualValues(t, 1, c.decryptCalls.Load())
+	require.EqualValues(t, 7, gotDecEzID.Load())
+	require.EqualValues(t, 200, gotDecCollID.Load())
 
 	// Guard: double encryption is rejected without acquiring another encryptor.
-	_, err = EncryptMutableMessageForWAL(outbound, 7)
+	_, err = EncryptMutableMessageForWAL(outbound, 7, 200)
 	require.Error(t, err)
 	require.EqualValues(t, 1, c.encryptCalls.Load())
 
 	// One-time encryptor contract: a second WAL encryption acquires a fresh encryptor.
-	outbound2, err := EncryptMutableMessageForWAL(orig, 7)
+	outbound2, err := EncryptMutableMessageForWAL(orig, 7, 200)
 	require.NoError(t, err)
 	require.True(t, HasCipherHeader(outbound2))
 	require.EqualValues(t, 2, c.encryptCalls.Load())
+}
+
+func TestEncryptMutableMessageForWALOwnedContiguousFrame(t *testing.T) {
+	rangesOverlap := func(aStart, aLen, bStart, bLen uintptr) bool {
+		if aLen == 0 || bLen == 0 {
+			return false
+		}
+		return aStart < bStart+bLen && bStart < aStart+aLen
+	}
+
+	t.Run("framed builds one contiguous owned buffer with zero plaintext aliasing or extra proto copy", func(t *testing.T) {
+		resetCipher(t)
+		c := newTestAESGCMCipher()
+		var gotEzID, gotCollID int64
+		c.getEncryptorFn = func(ezID, collectionID int64) (hook.Encryptor, []byte, error) {
+			gotEzID, gotCollID = ezID, collectionID
+			return &aesGCMBox{key: c.key, counter: &c.encryptCalls}, []byte("safe-key"), nil
+		}
+		RegisterCipher(c)
+
+		// > 4 KiB body ensures orig is built with headerOverwriteHeadroom so
+		// OverwriteHeader mutates orig.wirePayload in place.
+		body := sampleUpsertBody(32, 64)
+		header := &UpsertMessageHeader{
+			CollectionId: 200,
+			Partitions:   []*PartitionSegmentAssignment{{PartitionId: 10, Rows: 32, SegmentAssignment: &SegmentAssignment{SegmentId: 999}}},
+		}
+		orig, err := NewUpsertMessageBuilderV2().
+			WithVChannel("v1").
+			WithHeader(header).
+			WithBody(body).
+			WithCipherExpected(&CipherConfig{EzID: 7, CollectionID: 200}).
+			BuildMutable()
+		require.NoError(t, err)
+		orig = orig.WithTimeTick(55).WithLastConfirmedUseMessageID()
+		origParts := messageParts(orig)
+		require.True(t, origParts.framed)
+		require.False(t, origParts.sharedWire)
+		require.Greater(t, cap(origParts.wirePayload), len(origParts.wirePayload))
+
+		outbound, err := EncryptMutableMessageForWAL(orig, 7, 200)
+		require.NoError(t, err)
+		require.EqualValues(t, 7, gotEzID)
+		require.EqualValues(t, 200, gotCollID)
+
+		outParts := messageParts(outbound)
+		require.True(t, outParts.framed)
+		require.True(t, outParts.sharedWire)
+		require.Nil(t, outParts.insertOrUpsertProjectionCache)
+
+		// (a) wirePayload, bodyBytes, and headerBytes share ONE single contiguous backing array with cap == len.
+		require.Equal(t, len(outParts.wirePayload), cap(outParts.wirePayload))
+		require.Equal(t, len(outParts.bodyBytes), cap(outParts.bodyBytes))
+		require.Equal(t, len(outParts.headerBytes), cap(outParts.headerBytes))
+		require.Equal(t, len(outParts.bodyBytes)+len(outParts.headerBytes)+frameTrailerSize, len(outParts.wirePayload))
+
+		wirePtr := uintptr(unsafe.Pointer(unsafe.SliceData(outParts.wirePayload)))
+		bodyPtr := uintptr(unsafe.Pointer(unsafe.SliceData(outParts.bodyBytes)))
+		headerPtr := uintptr(unsafe.Pointer(unsafe.SliceData(outParts.headerBytes)))
+		require.Equal(t, wirePtr, bodyPtr)
+		require.Equal(t, wirePtr+uintptr(len(outParts.bodyBytes)), headerPtr)
+
+		// (b) outbound backing storage is completely disjoint from orig, and in-place OverwriteHeader on orig does not mutate outbound.
+		origWirePtr := uintptr(unsafe.Pointer(unsafe.SliceData(origParts.wirePayload)))
+		origWireCap := uintptr(cap(origParts.wirePayload))
+		outWireCap := uintptr(cap(outParts.wirePayload))
+		require.False(t, rangesOverlap(wirePtr, outWireCap, origWirePtr, origWireCap))
+		require.False(t, rangesOverlap(headerPtr, uintptr(cap(outParts.headerBytes)), origWirePtr, origWireCap))
+
+		outHeaderSnapshot := append([]byte(nil), outParts.headerBytes...)
+		outWireSnapshot := append([]byte(nil), outParts.wirePayload...)
+		typedOrig := MustAsMutableUpsertMessageV2(orig)
+		mutatedHeader := typedOrig.Header()
+		mutatedHeader.Partitions[0].SegmentAssignment.SegmentId = 888
+		typedOrig.OverwriteHeader(mutatedHeader)
+		require.Equal(t, origWirePtr, uintptr(unsafe.Pointer(unsafe.SliceData(origParts.wirePayload))), "orig OverwriteHeader should happen in place")
+		require.Equal(t, outHeaderSnapshot, outParts.headerBytes)
+		require.Equal(t, outWireSnapshot, outParts.wirePayload)
+		require.EqualValues(t, 999, MustAsMutableUpsertMessageV2(outbound).Header().Partitions[0].SegmentAssignment.SegmentId)
+
+		// (c) IntoMessageProto and IntoImmutableMessageProto return wirePayload directly with zero extra copy.
+		msgProto := outbound.IntoMessageProto()
+		require.Equal(t, wirePtr, uintptr(unsafe.Pointer(unsafe.SliceData(msgProto.Payload))))
+		require.Equal(t, len(outParts.wirePayload), len(msgProto.Payload))
+
+		imm := outbound.IntoImmutableMessage(testMessageID("owned-1"))
+		immProto := imm.IntoImmutableMessageProto()
+		require.Equal(t, wirePtr, uintptr(unsafe.Pointer(unsafe.SliceData(immProto.Payload))))
+		require.Equal(t, len(outParts.wirePayload), len(immProto.Payload))
+	})
+
+	t.Run("unframed legacy message keeps single owned ciphertext buffer with zero extra proto copy", func(t *testing.T) {
+		resetCipher(t)
+		c := newTestAESGCMCipher()
+		var gotEzID, gotCollID int64
+		c.getEncryptorFn = func(ezID, collectionID int64) (hook.Encryptor, []byte, error) {
+			gotEzID, gotCollID = ezID, collectionID
+			return &aesGCMBox{key: c.key, counter: &c.encryptCalls}, []byte("safe-key"), nil
+		}
+		RegisterCipher(c)
+
+		req := &msgpb.DeleteRequest{CollectionID: 505, NumRows: 2, Timestamps: []uint64{1, 2}}
+		plainBody, err := proto.Marshal(req)
+		require.NoError(t, err)
+		encodedHeader, err := EncodeProto(&DeleteMessageHeader{CollectionId: 505, Rows: 2})
+		require.NoError(t, err)
+		props := propertiesImpl{
+			messageTypeKey:        MessageTypeDelete.marshal(),
+			messageVersion:        VersionV1.String(),
+			messageVChannel:       "v1",
+			messageHeader:         encodedHeader,
+			messageCipherExpected: "11",
+		}
+		orig := NewMutableMessageBeforeAppend(plainBody, props).WithTimeTick(66).WithLastConfirmedUseMessageID()
+		origParts := messageParts(orig)
+		require.False(t, origParts.framed)
+
+		outbound, err := EncryptMutableMessageForWAL(orig, 11, 505)
+		require.NoError(t, err)
+		require.EqualValues(t, 11, gotEzID)
+		require.EqualValues(t, 505, gotCollID)
+
+		rawCH, ok := outbound.Properties().Get(messageCipherHeader)
+		require.True(t, ok)
+		ch := &messagespb.CipherHeader{}
+		require.NoError(t, DecodeProto(rawCH, ch))
+		require.EqualValues(t, 11, ch.GetEzId())
+		require.EqualValues(t, 505, ch.GetCollectionId())
+
+		outParts := messageParts(outbound)
+		require.False(t, outParts.framed)
+		require.True(t, outParts.sharedWire)
+		require.Nil(t, outParts.headerBytes)
+		require.Nil(t, outParts.insertOrUpsertProjectionCache)
+
+		wirePtr := uintptr(unsafe.Pointer(unsafe.SliceData(outParts.wirePayload)))
+		bodyPtr := uintptr(unsafe.Pointer(unsafe.SliceData(outParts.bodyBytes)))
+		require.Equal(t, wirePtr, bodyPtr)
+		origBodyPtr := uintptr(unsafe.Pointer(unsafe.SliceData(origParts.bodyBytes)))
+		require.False(t, rangesOverlap(wirePtr, uintptr(cap(outParts.wirePayload)), origBodyPtr, uintptr(cap(origParts.bodyBytes))))
+
+		msgProto := outbound.IntoMessageProto()
+		require.Equal(t, wirePtr, uintptr(unsafe.Pointer(unsafe.SliceData(msgProto.Payload))))
+		require.Equal(t, len(outParts.wirePayload), len(msgProto.Payload))
+
+		gotReq, err := MustAsImmutableDeleteMessageV1(outbound.IntoImmutableMessage(testMessageID("unframed-1"))).Body(t.Context())
+		require.NoError(t, err)
+		require.True(t, proto.Equal(req, gotReq))
+	})
 }
 
 func TestImmutableLazyOnceDecryption(t *testing.T) {
@@ -459,7 +625,7 @@ func TestCacheDecryptedPayload(t *testing.T) {
 		plainMsg = plainMsg.WithTimeTick(77).WithLastConfirmedUseMessageID()
 		plaintext := append([]byte(nil), plainMsg.Payload()...)
 
-		outbound, err := EncryptMutableMessageForWAL(plainMsg, 19)
+		outbound, err := EncryptMutableMessageForWAL(plainMsg, 19, 301)
 		require.NoError(t, err)
 		encryptedWire := append([]byte(nil), outbound.IntoMessageProto().Payload...)
 		imm := outbound.IntoImmutableMessage(testMessageID("hot-1"))
@@ -885,7 +1051,7 @@ func BenchmarkCipherWritePathProxyVsWALBoundary(b *testing.B) {
 			}
 			typed.OverwriteBody(decoded)
 			// Single WAL-boundary encryption acquiring a one-time encryptor per message.
-			outbound, err := EncryptMutableMessageForWAL(msg, cfg.EzID)
+			outbound, err := EncryptMutableMessageForWAL(msg, cfg.EzID, cfg.CollectionID)
 			if err != nil {
 				b.Fatal(err)
 			}

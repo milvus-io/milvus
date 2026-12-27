@@ -156,15 +156,15 @@ func TestShardInterceptorResolveCipherEzIDValidation(t *testing.T) {
 		require.NoError(t, buildErr)
 		legacyOK = legacyOK.WithTimeTick(100).WithLastConfirmedUseMessageID()
 
-		var seenEzID int64
+		var seenTarget utility.WALCipherTarget
 		var seenOK bool
 		_, err = impl.DoAppend(t.Context(), legacyOK, func(ctx context.Context, _ message.MutableMessage) (message.MessageID, error) {
-			seenEzID, seenOK = utility.GetWALCipherEzID(ctx)
+			seenTarget, seenOK = utility.GetWALCipherTarget(ctx)
 			return walimplstest.NewTestMessageID(5), nil
 		})
 		require.NoError(t, err)
 		require.True(t, seenOK)
-		require.Equal(t, ezID, seenEzID)
+		require.Equal(t, utility.WALCipherTarget{EzID: ezID, CollectionID: collID}, seenTarget)
 	})
 }
 
@@ -177,7 +177,7 @@ func TestShardInterceptorResolveCipherEzIDSuccessAndCDCSecondary(t *testing.T) {
 	const collID = int64(202)
 	const ezID = int64(55)
 
-	t.Run("insert v2 with _ce attaches only ezID to ctx without touching cipher plugin", func(t *testing.T) {
+	t.Run("insert v2 with _ce attaches {ezID, collectionID} target to ctx without touching cipher plugin", func(t *testing.T) {
 		sm := mock_shards.NewMockShardManager(t)
 		sm.EXPECT().CheckIfCollectionSchemaVersionMatch(mock.Anything).Return(int32(0), nil).Once()
 		sm.EXPECT().GetCollectionSchemaSnapshot(collID).Return(testEncryptedSchema("55")).Once()
@@ -186,18 +186,18 @@ func TestShardInterceptorResolveCipherEzIDSuccessAndCDCSecondary(t *testing.T) {
 		impl := &shardInterceptor{shardManager: sm}
 		impl.initOpTable()
 
-		var seenEzID int64
+		var seenTarget utility.WALCipherTarget
 		var seenOK bool
 		msg := testInsertV2Msg(t, collID, &message.CipherConfig{EzID: ezID, CollectionID: collID})
 		_, err := impl.DoAppend(t.Context(), msg, func(ctx context.Context, m message.MutableMessage) (message.MessageID, error) {
-			seenEzID, seenOK = utility.GetWALCipherEzID(ctx)
+			seenTarget, seenOK = utility.GetWALCipherTarget(ctx)
 			require.True(t, message.HasCipherExpected(m))
 			require.False(t, message.HasCipherHeader(m))
 			return walimplstest.NewTestMessageID(1), nil
 		})
 		require.NoError(t, err)
 		require.True(t, seenOK)
-		require.Equal(t, ezID, seenEzID)
+		require.Equal(t, utility.WALCipherTarget{EzID: ezID, CollectionID: collID}, seenTarget)
 	})
 
 	t.Run("CDC secondary plaintext message resolves local schema cipher.ezID when cluster encryption enabled", func(t *testing.T) {
@@ -220,15 +220,15 @@ func TestShardInterceptorResolveCipherEzIDSuccessAndCDCSecondary(t *testing.T) {
 			TimeTick:               100,
 			VChannel:               "p1_1v0",
 		})
-		var seenEzID int64
+		var seenTarget utility.WALCipherTarget
 		var seenOK bool
 		_, err := impl.DoAppend(t.Context(), msg, func(ctx context.Context, _ message.MutableMessage) (message.MessageID, error) {
-			seenEzID, seenOK = utility.GetWALCipherEzID(ctx)
+			seenTarget, seenOK = utility.GetWALCipherTarget(ctx)
 			return walimplstest.NewTestMessageID(2), nil
 		})
 		require.NoError(t, err)
 		require.True(t, seenOK)
-		require.Equal(t, ezID, seenEzID)
+		require.Equal(t, utility.WALCipherTarget{EzID: ezID, CollectionID: collID}, seenTarget)
 	})
 
 	t.Run("schema cipher.ezID without cluster encryption skips fallback when _ce absent but keeps _ce fail-closed", func(t *testing.T) {
@@ -243,27 +243,27 @@ func TestShardInterceptorResolveCipherEzIDSuccessAndCDCSecondary(t *testing.T) {
 		impl := &shardInterceptor{shardManager: sm}
 		impl.initOpTable()
 
-		// Historical cipher.ezID on an unencrypted cluster without _ce: must NOT attach WALCipherEzID.
+		// Historical cipher.ezID on an unencrypted cluster without _ce: must NOT attach WALCipherTarget.
 		var seenOK bool
 		_, err := impl.DoAppend(t.Context(), testDeleteV1Msg(t, collID, nil), func(ctx context.Context, _ message.MutableMessage) (message.MessageID, error) {
-			_, seenOK = utility.GetWALCipherEzID(ctx)
+			_, seenOK = utility.GetWALCipherTarget(ctx)
 			return walimplstest.NewTestMessageID(10), nil
 		})
 		require.NoError(t, err)
-		require.False(t, seenOK, "must not attach WALCipherEzID when cluster encryption is disabled and _ce is absent")
+		require.False(t, seenOK, "must not attach WALCipherTarget when cluster encryption is disabled and _ce is absent")
 
-		// Explicit _ce on an unencrypted cluster: MUST still attach WALCipherEzID so wal_adaptor fails closed.
-		var seenEzID int64
+		// Explicit _ce on an unencrypted cluster: MUST still attach WALCipherTarget so wal_adaptor fails closed.
+		var seenTarget utility.WALCipherTarget
 		_, err = impl.DoAppend(t.Context(), testDeleteV1Msg(t, collID, &message.CipherConfig{EzID: ezID, CollectionID: collID}), func(ctx context.Context, _ message.MutableMessage) (message.MessageID, error) {
-			seenEzID, seenOK = utility.GetWALCipherEzID(ctx)
+			seenTarget, seenOK = utility.GetWALCipherTarget(ctx)
 			return walimplstest.NewTestMessageID(11), nil
 		})
 		require.NoError(t, err)
 		require.True(t, seenOK, "explicit _ce must stay fail-closed even when cluster encryption is disabled")
-		require.Equal(t, ezID, seenEzID)
+		require.Equal(t, utility.WALCipherTarget{EzID: ezID, CollectionID: collID}, seenTarget)
 	})
 
-	t.Run("legacy _ch message bypasses WAL-boundary ezID without double encryption", func(t *testing.T) {
+	t.Run("legacy _ch message bypasses WAL-boundary target without double encryption", func(t *testing.T) {
 		sm := mock_shards.NewMockShardManager(t)
 		sm.EXPECT().CheckIfCollectionExists(collID).Return(nil).Once()
 		sm.EXPECT().RecordDelete("p1_1v0", uint64(100), uint64(2), mock.Anything).Once()
@@ -278,7 +278,7 @@ func TestShardInterceptorResolveCipherEzIDSuccessAndCDCSecondary(t *testing.T) {
 
 		var seenOK bool
 		_, err = impl.DoAppend(t.Context(), msg, func(ctx context.Context, _ message.MutableMessage) (message.MessageID, error) {
-			_, seenOK = utility.GetWALCipherEzID(ctx)
+			_, seenOK = utility.GetWALCipherTarget(ctx)
 			return walimplstest.NewTestMessageID(3), nil
 		})
 		require.NoError(t, err)

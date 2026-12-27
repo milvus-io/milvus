@@ -378,25 +378,30 @@ func (w *walAdaptorImpl) markFenced(ctx context.Context, err error) {
 	}
 }
 
-// prepareOutboundForWAL runs WAL-boundary encryption (when ezID is attached to
-// ctx) and enforces the fail-closed _ce backstop before any physical WAL write.
-// When encryption runs, it returns the cloned encrypted outbound message along
+// prepareOutboundForWAL runs WAL-boundary encryption (when a WALCipherTarget is
+// attached to ctx) and enforces the fail-closed _ce backstop before any
+// physical WAL write. All errors returned here happen strictly before storage
+// persistence and are marked via utility.MarkPrePersistenceError so upstream
+// interceptors can roll back pre-allocated accounting.
+// When encryption runs, it returns the owned encrypted outbound message along
 // with the original plaintext body bytes so timetick can seed the plaintext
 // cache on the encrypted WAB immutable message.
 func prepareOutboundForWAL(ctx context.Context, msg message.MutableMessage) (message.MutableMessage, []byte, error) {
 	outbound := msg
 	var plaintextPayload []byte
-	if ezID, ok := utility.GetWALCipherEzID(ctx); ok {
+	if target, ok := utility.GetWALCipherTarget(ctx); ok {
 		var err error
-		outbound, err = message.EncryptMutableMessageForWAL(msg, ezID)
+		outbound, err = message.EncryptMutableMessageForWAL(msg, target.EzID, target.CollectionID)
 		if err != nil {
-			return nil, nil, classifyWALCipherAppendError(ctx, err)
+			return nil, nil, utility.MarkPrePersistenceError(classifyWALCipherAppendError(ctx, err))
 		}
 		plaintextPayload = msg.Payload()
 	}
 	// Safety backstop: never persist an unencrypted message marked cipher-expected.
 	if message.HasCipherExpected(outbound) {
-		return nil, nil, status.NewUnrecoverableError("refusing to persist unencrypted message carrying cipher expected marker")
+		return nil, nil, utility.MarkPrePersistenceError(
+			status.NewUnrecoverableError("refusing to persist unencrypted message carrying cipher expected marker"),
+		)
 	}
 	return outbound, plaintextPayload, nil
 }

@@ -269,7 +269,7 @@ func TestAppendWithOptionalChunkingOverwritesTraceContextOnEncryptedOutbound(t *
 	}
 
 	extra := &utility.ExtraAppendResult{}
-	ctx := utility.WithExtraAppendResult(utility.WithWALCipherEzID(sourceCtx, 71), extra)
+	ctx := utility.WithExtraAppendResult(utility.WithWALCipherTarget(sourceCtx, 71, 700), extra)
 	msgID, err := w.appendWithOptionalChunking(ctx, msg)
 	require.NoError(t, err)
 
@@ -325,7 +325,7 @@ func TestAppendWithOptionalChunkingOverwritesTraceContextOnEncryptedOutbound(t *
 		})}, nil),
 	}
 	extraChunked := &utility.ExtraAppendResult{}
-	ctxChunked := utility.WithExtraAppendResult(utility.WithWALCipherEzID(sourceCtx, 71), extraChunked)
+	ctxChunked := utility.WithExtraAppendResult(utility.WithWALCipherTarget(sourceCtx, 71, 701), extraChunked)
 	chunkedID, err := wChunked.appendWithOptionalChunking(ctxChunked, chunkedMsg)
 	require.NoError(t, err)
 	require.Greater(t, chunkCount, 1)
