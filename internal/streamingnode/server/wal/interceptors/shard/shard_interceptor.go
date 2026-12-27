@@ -16,6 +16,7 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/txn"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility"
 	"github.com/milvus-io/milvus/internal/util/function"
+	"github.com/milvus-io/milvus/internal/util/hookutil"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -266,6 +267,9 @@ func (impl *shardInterceptor) handleLegacyInsert(ctx context.Context, msg messag
 	if header.SchemaVersion == nil {
 		schemaVersion = function.LatestFunctionRunnerVersion
 	}
+	if ctx, err = impl.resolveCipherEzIDForAppend(ctx, msg, collectionID, nil); err != nil {
+		return nil, err
+	}
 	// Write-before function materialization is version-gated: it only runs once
 	// the whole cluster has confirmed version >= GateVersion (config default
 	// "auto"); before that the write path keeps the legacy format. The gate is
@@ -350,6 +354,10 @@ func (impl *shardInterceptor) handleDeleteMessage(ctx context.Context, msg messa
 	if err := impl.shardManager.CheckIfCollectionExists(header.GetCollectionId()); err != nil {
 		// The collection can not be deleted at current shard, ignored
 		return nil, status.NewUnrecoverableError(err.Error())
+	}
+	var err error
+	if ctx, err = impl.resolveCipherEzIDForAppend(ctx, msg, header.GetCollectionId(), nil); err != nil {
+		return nil, err
 	}
 
 	outMsg, skip, err := impl.pkIndex.filterDeleteMessage(ctx, msg)
@@ -694,6 +702,9 @@ func (impl *shardInterceptor) handleInsertOrUpsert(ctx context.Context, msg mess
 		return nil, errors.Join(status.NewUnrecoverableError("row-write schema has no primary key"), err)
 	}
 	mutable.primary = primary
+	if ctx, err = impl.resolveCipherEzIDForAppend(ctx, msg, collectionID, schema); err != nil {
+		return nil, err
+	}
 	materialized := false
 	if paramtable.Get().FunctionCfg.EnableWriteBeforeMaterialization.GetAsBool() {
 		materialized, err = function.GetManager().Materialize(function.WithDeferredPreparation(ctx), collectionID, WALFunctionRunnerKey(msg.VChannel()), version, mutable)
@@ -842,4 +853,52 @@ func insertOrUpsertSizingError(err error) error {
 
 func insertOrUpsertBodyDecodeError(ctx context.Context, err error) error {
 	return status.RowWriteDecodeError(ctx, err)
+}
+
+// resolveCipherEzIDForAppend validates _ce against collection metadata and
+// attaches only the resolved ezID (never an encryptor or key material) to ctx
+// so wal_adaptor can acquire a one-time encryptor right at the WAL boundary.
+func (impl *shardInterceptor) resolveCipherEzIDForAppend(
+	ctx context.Context,
+	msg message.MutableMessage,
+	collectionID int64,
+	schema *schemapb.CollectionSchema,
+) (context.Context, error) {
+	if message.HasCipherHeader(msg) {
+		if message.HasCipherExpected(msg) {
+			return nil, status.NewUnrecoverableError("message cannot carry both cipher header and cipher expected marker")
+		}
+		return ctx, nil
+	}
+
+	expectedEzID, hasExpected, err := message.CipherExpectedEzID(msg)
+	if err != nil {
+		return nil, errors.Join(status.NewUnrecoverableError("invalid cipher expected marker: %v", err), err)
+	}
+
+	if schema == nil {
+		schema = impl.shardManager.GetCollectionSchemaSnapshot(collectionID)
+	}
+	var schemaEZ *hookutil.EZ
+	if schema != nil {
+		schemaEZ = hookutil.GetEzByCollProperties(schema.GetProperties(), collectionID)
+	}
+
+	var ezID int64
+	switch {
+	case hasExpected:
+		if schemaEZ != nil && schemaEZ.EzID != expectedEzID {
+			return nil, status.NewUnrecoverableError(
+				"cipher expected ezID %d mismatches collection %d schema ezID %d",
+				expectedEzID, collectionID, schemaEZ.EzID,
+			)
+		}
+		ezID = expectedEzID
+	case schemaEZ != nil:
+		ezID = schemaEZ.EzID
+	default:
+		return ctx, nil
+	}
+
+	return utility.WithWALCipherEzID(ctx, ezID), nil
 }

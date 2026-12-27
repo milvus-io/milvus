@@ -18,6 +18,7 @@ var (
 	notPersistedValue      walCtxKey = 2
 	metricsValue           walCtxKey = 3
 	flushFromOldArchValue  walCtxKey = 4
+	walCipherEzIDValue     walCtxKey = 5
 )
 
 // ExtraAppendResult is the extra append result.
@@ -144,4 +145,21 @@ func WithFlushFromOldArch(ctx context.Context) context.Context {
 func GetFlushFromOldArch(ctx context.Context) bool {
 	result := ctx.Value(flushFromOldArchValue)
 	return result != nil
+}
+
+// WithWALCipherEzID attaches the resolved encryption zone ID to ctx so
+// wal_adaptor can acquire a one-time encryptor at the WAL storage boundary.
+// Only the ezID metadata is passed — never an encryptor or key material.
+func WithWALCipherEzID(ctx context.Context, ezID int64) context.Context {
+	return context.WithValue(ctx, walCipherEzIDValue, ezID)
+}
+
+// GetWALCipherEzID retrieves the resolved encryption zone ID from ctx.
+func GetWALCipherEzID(ctx context.Context) (int64, bool) {
+	val := ctx.Value(walCipherEzIDValue)
+	if val == nil {
+		return 0, false
+	}
+	ezID, ok := val.(int64)
+	return ezID, ok && ezID > 0
 }

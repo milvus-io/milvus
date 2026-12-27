@@ -371,10 +371,25 @@ func (w *walAdaptorImpl) markFenced(ctx context.Context, err error) {
 // acknowledges exactly once -- when its whole run is persisted), so no
 // downstream component can ever observe a half-written pack.
 func (w *walAdaptorImpl) appendWithOptionalChunking(ctx context.Context, msg message.MutableMessage) (message.MessageID, error) {
+	// Acquire a one-time encryptor and encrypt right at the WAL storage boundary,
+	// leaving msg plaintext for the WriteAheadBuffer.
+	outbound := msg
+	if ezID, ok := utility.GetWALCipherEzID(ctx); ok {
+		var err error
+		outbound, err = message.EncryptMutableMessageForWAL(msg, ezID)
+		if err != nil {
+			return nil, classifyWALCipherAppendError(ctx, err)
+		}
+	}
+	// Safety backstop: never persist an unencrypted message marked cipher-expected.
+	if message.HasCipherExpected(outbound) {
+		return nil, status.NewUnrecoverableError("refusing to persist unencrypted message carrying cipher expected marker")
+	}
+
 	// A switch link must be one complete physical record: splitting it would
 	// switch the backend before its remaining chunks were appended.
-	if msg.MessageType() == message.MessageTypeAlterWAL {
-		return w.appendOne(ctx, msg)
+	if outbound.MessageType() == message.MessageTypeAlterWAL {
+		return w.appendOne(ctx, outbound)
 	}
 
 	chunkPayloadSize := w.chunkPayloadSize()
@@ -385,7 +400,7 @@ func (w *walAdaptorImpl) appendWithOptionalChunking(ctx context.Context, msg mes
 	// supplies the logical message ID returned to the caller. On durable replay,
 	// the assembler keeps the later payload-identical retry observation, so its
 	// reassembled ID matches the acknowledged one.
-	chunks := message.SplitIntoChunks(msg, chunkPayloadSize)
+	chunks := message.SplitIntoChunks(outbound, chunkPayloadSize)
 
 	var firstID message.MessageID
 	for i, chunk := range chunks {
@@ -398,6 +413,16 @@ func (w *walAdaptorImpl) appendWithOptionalChunking(ctx context.Context, msg mes
 		}
 	}
 	return firstID, nil
+}
+
+func classifyWALCipherAppendError(ctx context.Context, err error) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if message.IsKmsKeyInvalidError(err) {
+		return errors.Join(status.NewUnrecoverableError("kms key invalid when encrypting message at WAL boundary: %v", err), err)
+	}
+	return errors.Join(status.NewUnrecoverableError("failed to encrypt message at WAL boundary: %v", err), err)
 }
 
 // chunkPayloadSizeRefresh bounds how stale the cached chunk-payload budget may
@@ -446,6 +471,9 @@ func (w *walAdaptorImpl) computeChunkPayloadSize() int {
 // autowalimpls' internal retries. A successful append must remain successful so
 // the interceptors can complete their in-memory state transitions.
 func (w *walAdaptorImpl) appendOne(ctx context.Context, msg message.MutableMessage) (message.MessageID, error) {
+	if message.HasCipherExpected(msg) {
+		return nil, status.NewUnrecoverableError("refusing to persist unencrypted message carrying cipher expected marker")
+	}
 	ctx, span := message.StartSpanForMessage(ctx, msg, message.SpanNameWALAppendImpl)
 	defer span.End()
 	message.OverwriteTraceContext(ctx, msg)

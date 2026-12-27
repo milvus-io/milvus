@@ -59,7 +59,7 @@ func (it *InsertTask) Execute(ctx context.Context) error {
 			mlog.Bool("is_parition_key", it.partitionKeys != nil))
 
 		var ez *message.CipherConfig
-		if hookutil.IsClusterEncryptionEnabled() {
+		if it.schema != nil {
 			ez = hookutil.GetEzByCollProperties(it.schema.GetProperties(), it.collectionID).AsMessageConfig()
 		}
 

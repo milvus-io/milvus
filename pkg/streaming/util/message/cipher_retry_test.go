@@ -33,6 +33,19 @@ func TestDecryptPayloadRetry(t *testing.T) {
 					syscall.ECONNRESET, status.Error(codes.ResourceExhausted, "KMS throttled"),
 					ErrKmsKeyInvalid,
 				}
+				if stage == "get decryptor" {
+					// GetDecryptor must also retry arbitrary plugin errors (e.g. IAM revocation,
+					// etcd reload failures, Tink keyset lag) that cross the Go plugin boundary.
+					failures = []error{
+						ErrKmsKeyInvalid,
+						errors.New("kms failed to decrypt: AccessDeniedException"),
+						errors.New("ezk reload failed, ezID=1, err=etcd unavailable"),
+						errors.New("ezk not found for ezID=1"),
+						status.Error(codes.Unavailable, "KMS unavailable"),
+						syscall.ECONNRESET,
+						ErrKmsKeyInvalid,
+					}
+				}
 				var attempts []time.Time
 				nextError := func() error {
 					attempts = append(attempts, time.Now())
@@ -213,4 +226,23 @@ func TestTryDecryptPayloadPreservesTransientFailures(t *testing.T) {
 			require.Equal(t, 1, calls, "dispatcher owns the retry")
 		})
 	}
+
+	t.Run("get decryptor arbitrary plugin error stays retryable without panicking", func(t *testing.T) {
+		resetCipher(t)
+		failure := errors.New("ezk reload failed, ezID=1, err=kms failed to decrypt: AccessDeniedException")
+		calls := 0
+		RegisterCipher(&mockCipher{getDecryptorFunc: func(int64, int64, []byte) (hook.Decryptor, error) {
+			calls++
+			return nil, failure
+		}})
+		var payload []byte
+		var err error
+		require.NotPanics(t, func() {
+			payload, err = TryDecryptPayload(msg)
+		})
+		require.Nil(t, payload)
+		require.ErrorIs(t, err, failure)
+		require.True(t, IsRetryableCipherError(err))
+		require.Equal(t, 1, calls)
+	})
 }

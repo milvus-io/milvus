@@ -327,8 +327,9 @@ func TestUpsertPackingEncodingWork(t *testing.T) {
 				require.Equal(t, len(messages), calls, "each logical message is encoded exactly once")
 				require.Less(t, encoded, count*4300, "encoded bytes scale with source rows")
 				if encrypted {
-					require.Equal(t, len(messages), fixture.encryptCalls)
-					require.Equal(t, encoded, fixture.encryptBytes)
+					require.Zero(t, fixture.encryptCalls, "Proxy defers WAL encryption to StreamingNode via _ce")
+					require.True(t, message.HasCipherExpected(messages[0]))
+					require.False(t, message.HasCipherHeader(messages[0]))
 				}
 				t.Logf("rows=%d messages=%d encoded_calls=%d encoded_bytes=%d encrypt_calls=%d encrypt_bytes=%d", count, len(messages), calls, encoded, fixture.encryptCalls, fixture.encryptBytes)
 			})

@@ -65,6 +65,7 @@ func TestMaterializationDefersPreparation(t *testing.T) {
 			build := mockey.Mock(function.BuildEmbeddingRunner).Return(nil, merr.ErrServiceInternal).Build()
 			mockey.Mock((*preparationShardManager).Logger).Return(mlog.With()).Build()
 			mockey.Mock((*preparationShardManager).CheckIfCollectionSchemaVersionMatch).Return(int32(1), nil).Build()
+			mockey.Mock((*preparationShardManager).GetCollectionSchemaSnapshot).Return(nil).Build()
 			schema := &schemapb.CollectionSchema{
 				Version: 1, FileResourceIds: []int64{7},
 				Fields: []*schemapb.FieldSchema{

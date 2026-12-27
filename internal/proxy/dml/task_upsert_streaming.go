@@ -56,7 +56,7 @@ func (ut *UpsertTask) Execute(ctx context.Context) (err error) {
 	defer sp.End()
 
 	var ez *message.CipherConfig
-	if hookutil.IsClusterEncryptionEnabled() {
+	if ut.schema != nil {
 		ez = hookutil.GetEzByCollProperties(ut.schema.GetProperties(), ut.collectionID).AsMessageConfig()
 	}
 

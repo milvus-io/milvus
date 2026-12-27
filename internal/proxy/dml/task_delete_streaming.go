@@ -60,7 +60,7 @@ func (dt *DeleteTask) Execute(ctx context.Context) (err error) {
 		}
 
 		var ez *message.CipherConfig
-		if hookutil.IsClusterEncryptionEnabled() {
+		if dt.schema != nil && dt.schema.CollectionSchema != nil {
 			ez = hookutil.GetEzByCollProperties(dt.schema.CollectionSchema.GetProperties(), dt.collectionID).AsMessageConfig()
 		}
 
@@ -84,7 +84,7 @@ func (dt *DeleteTask) Execute(ctx context.Context) (err error) {
 				WithBody(deleteMsg.DeleteRequest).
 				WithVChannel(target.PhysicalWriteVChannel).
 				WithSplitTarget(splitTarget).
-				WithCipher(ez).
+				WithCipherExpected(ez).
 				BuildMutable()
 			if err != nil {
 				return err

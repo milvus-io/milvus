@@ -160,16 +160,23 @@ func TestDecodePayloadReturnsDecryptErrors(t *testing.T) {
 		assert.ErrorContains(t, err, "cipher not registered")
 	})
 
-	t.Run("get decryptor", func(t *testing.T) {
+	t.Run("get decryptor always retries until recovery or cancel", func(t *testing.T) {
 		resetCipher(t)
-		expected := errors.New("decryptor unavailable")
+		attempts := 0
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
 		RegisterCipher(&mockCipher{
 			getDecryptorFunc: func(int64, int64, []byte) (hook.Decryptor, error) {
-				return nil, expected
+				attempts++
+				if attempts == 2 {
+					cancel()
+				}
+				return nil, errors.New("decryptor unavailable")
 			},
 		})
-		_, err := msg.decodePayload(context.Background())
-		assert.ErrorIs(t, err, expected)
+		_, err := msg.decodePayload(ctx)
+		assert.ErrorIs(t, err, context.Canceled)
+		assert.Equal(t, 2, attempts)
 	})
 
 	t.Run("decrypt", func(t *testing.T) {

@@ -57,7 +57,6 @@ import (
 	"github.com/milvus-io/milvus/internal/proxy/metacache"
 	"github.com/milvus-io/milvus/internal/util/function/embedding"
 	"github.com/milvus-io/milvus/internal/util/function/models"
-	"github.com/milvus-io/milvus/internal/util/hookutil"
 	"github.com/milvus-io/milvus/internal/util/routing"
 	"github.com/milvus-io/milvus/internal/util/segcore"
 	streamingstatus "github.com/milvus-io/milvus/internal/util/streamingutil/status"
@@ -1174,25 +1173,21 @@ func TestUpsertDeleteMessageCipher(t *testing.T) {
 	streamingmessage.RegisterCipher(fixture)
 
 	for _, tc := range []struct {
-		name           string
-		clusterEnabled bool
-		collectionEZ   bool
-		stringPK       bool
-		failGet        bool
-		failEncrypt    bool
+		name         string
+		collectionEZ bool
+		stringPK     bool
+		failGet      bool
+		failEncrypt  bool
 	}{
-		{name: "cmek_int64", clusterEnabled: true, collectionEZ: true},
-		{name: "cmek_varchar", clusterEnabled: true, collectionEZ: true, stringPK: true},
-		{name: "plain_int64", clusterEnabled: true},
-		{name: "plain_varchar", clusterEnabled: true, stringPK: true},
-		{name: "cluster_disabled", collectionEZ: true},
-		{name: "delete_key_unavailable", clusterEnabled: true, collectionEZ: true, failGet: true},
-		{name: "delete_encrypt_failure", clusterEnabled: true, collectionEZ: true, failEncrypt: true},
+		{name: "cmek_int64", collectionEZ: true},
+		{name: "cmek_varchar", collectionEZ: true, stringPK: true},
+		{name: "plain_int64"},
+		{name: "plain_varchar", stringPK: true},
+		{name: "wal_boundary_key_unavailable", collectionEZ: true, failGet: true},
+		{name: "wal_boundary_encrypt_failure", collectionEZ: true, failEncrypt: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			*fixture = upsertMessageTestCipher{aead: aead, failGet: tc.failGet, failEncrypt: tc.failEncrypt}
-			patch := mockey.Mock(hookutil.IsClusterEncryptionEnabled).Return(tc.clusterEnabled).Build()
-			t.Cleanup(func() { patch.UnPatch() })
 			allocPatch := mockey.Mock((*allocator.IDAllocator).Alloc).Return(int64(1000), int64(1001), nil).Build()
 			t.Cleanup(func() { allocPatch.UnPatch() })
 
@@ -1237,40 +1232,29 @@ func TestUpsertDeleteMessageCipher(t *testing.T) {
 			streaming.SetWALForTest(wal)
 			t.Cleanup(func() { streaming.SetWALForTest(oldWAL) })
 			var persisted []*messagespb.Message
-			if !tc.failGet && !tc.failEncrypt {
-				wal.EXPECT().AppendMessages(mock.Anything, mock.Anything, mock.Anything).RunAndReturn(
-					func(_ context.Context, msgs ...streamingmessage.MutableMessage) streaming.AppendResponses {
-						responses := streamingtypes.NewAppendResponseN(len(msgs))
-						for i, msg := range msgs {
-							// WAL backends serialize this representation. Payload() would
-							// decrypt first and cannot prove what is actually written.
-							persisted = append(persisted, proto.Clone(msg.IntoMessageProto()).(*messagespb.Message))
-							responses.FillResponseAtIdx(streamingtypes.AppendResponse{AppendResult: &streamingtypes.AppendResult{TimeTick: 12346}}, i)
-						}
-						return responses
-					}).Once()
-			}
-			err = task.Execute(context.Background())
-			if tc.failGet || tc.failEncrypt {
-				require.ErrorIs(t, err, merr.ErrServiceInternal)
-				wal.AssertNotCalled(t, "AppendMessages", mock.Anything, mock.Anything, mock.Anything)
-				require.Len(t, fixture.encryptorContexts, 1, "compound encryption fails before any append")
-				return
-			}
-			require.NoError(t, err)
+			wal.EXPECT().AppendMessages(mock.Anything, mock.Anything, mock.Anything).RunAndReturn(
+				func(_ context.Context, msgs ...streamingmessage.MutableMessage) streaming.AppendResponses {
+					responses := streamingtypes.NewAppendResponseN(len(msgs))
+					for i, msg := range msgs {
+						persisted = append(persisted, proto.Clone(msg.IntoMessageProto()).(*messagespb.Message))
+						responses.FillResponseAtIdx(streamingtypes.AppendResponse{AppendResult: &streamingtypes.AppendResult{TimeTick: 12346}}, i)
+					}
+					return responses
+				}).Once()
+			require.NoError(t, task.Execute(context.Background()))
 			require.Len(t, persisted, 1)
-			encrypted := tc.clusterEnabled && tc.collectionEZ
+			// Proxy never invokes the cipher plugin directly; encryption runs at the WAL boundary.
+			require.Empty(t, fixture.encryptorContexts)
 			for _, wire := range persisted {
 				restored := streamingmessage.NewMutableMessageBeforeAppend(wire.Payload, wire.Properties)
-				if encrypted {
-					require.NotContains(t, string(wire.Payload), "upsert_cipher")
-					header := &messagespb.CipherHeader{}
-					require.NoError(t, streamingmessage.DecodeProto(wire.Properties["_ch"], header))
-					require.Equal(t, int64(7), header.EzId)
-					require.Equal(t, int64(10), header.CollectionId)
-					require.Equal(t, []byte("test-edek"), header.SafeKey)
+				require.NotContains(t, wire.Properties, "_ch")
+				if tc.collectionEZ {
+					ezID, ok, err := streamingmessage.CipherExpectedEzID(restored)
+					require.NoError(t, err)
+					require.True(t, ok)
+					require.Equal(t, int64(7), ezID)
 				} else {
-					require.NotContains(t, wire.Properties, "_ch")
+					require.False(t, streamingmessage.HasCipherExpected(restored))
 				}
 				require.Equal(t, streamingmessage.MessageTypeUpsert, restored.MessageType())
 				body, err := streamingmessage.MustAsMutableUpsertMessageV2(restored).Body(context.Background())
@@ -1280,18 +1264,29 @@ func TestUpsertDeleteMessageCipher(t *testing.T) {
 				require.True(t, proto.Equal(ids, body.DeleteEffects[0].GetPrimaryKeys()))
 				require.Equal(t, int64(20), body.DeleteEffects[0].GetPartitionId())
 				require.Empty(t, body.Rows.Columns, "PK is stored independently")
-				if encrypted {
-					// Read the stored body without invoking the message decryptor.
-					props := maps.Clone(wire.Properties)
+				if tc.collectionEZ {
+					outbound, encErr := streamingmessage.EncryptMutableMessageForWAL(restored, 7)
+					if tc.failGet || tc.failEncrypt {
+						require.ErrorIs(t, encErr, merr.ErrServiceInternal)
+						return
+					}
+					require.NoError(t, encErr)
+					outWire := outbound.IntoMessageProto()
+					require.NotContains(t, outWire.Properties, "_ce")
+					header := &messagespb.CipherHeader{}
+					require.NoError(t, streamingmessage.DecodeProto(outWire.Properties["_ch"], header))
+					require.Equal(t, int64(7), header.EzId)
+					require.Equal(t, []byte("test-edek"), header.SafeKey)
+					props := maps.Clone(outWire.Properties)
 					delete(props, "_ch")
-					cipherBody := streamingmessage.NewMutableMessageBeforeAppend(wire.Payload, props).Payload()
+					cipherBody := streamingmessage.NewMutableMessageBeforeAppend(outWire.Payload, props).Payload()
 					plain, err := fixture.Decrypt(cipherBody)
 					require.NoError(t, err)
 					require.Equal(t, restored.Payload(), plain)
 				}
 			}
-			if encrypted {
-				require.Equal(t, []streamingmessage.CipherConfig{{EzID: 7, CollectionID: 10}}, fixture.encryptorContexts)
+			if tc.collectionEZ {
+				require.Equal(t, []streamingmessage.CipherConfig{{EzID: 7, CollectionID: 0}}, fixture.encryptorContexts)
 			} else {
 				require.Empty(t, fixture.encryptorContexts)
 			}
