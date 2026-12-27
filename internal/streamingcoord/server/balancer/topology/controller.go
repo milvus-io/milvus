@@ -19,13 +19,15 @@ type Catalog interface {
 // Controller is owned by the serialized balance loop. Desired records and RPC
 // responses are immutable after publication. Each pass gets a new session view.
 type Controller struct {
-	catalog    Catalog
-	allocate   func(context.Context) (uint64, error)
-	desired    map[string]*streamingpb.WALReplicaTopology
-	stale      bool
-	retryAfter map[string]time.Time
-	retryTimer <-chan time.Time
-	retryAt    time.Time
+	catalog       Catalog
+	allocate      func(context.Context) (uint64, error)
+	desired       map[string]*streamingpb.WALReplicaTopology
+	stale         bool
+	retryAfter    map[string]time.Time
+	retryTimer    <-chan time.Time
+	retryAt       time.Time
+	retryDelay    time.Duration
+	retryRevision int64
 }
 
 func Recover(ctx context.Context, catalog Catalog, allocate func(context.Context) (uint64, error)) (*Controller, error) {
@@ -107,7 +109,10 @@ func (c *Controller) ReloadIfStale(ctx context.Context) error {
 }
 
 // Plan persists changes one PChannel at a time. An uncertain write invalidates the cached catalog.
-func (c *Controller) Plan(ctx context.Context, writers map[string]int64, eligible, live map[int64]*types.StreamingNodeInfoWithResourceGroup, reports map[int64]*streamingpb.SyncWALReplicasResponse) error {
+// Pinned channels keep their explicit transfer destination for this round.
+func (c *Controller) Plan(ctx context.Context, writers map[string]int64, pinned map[string]bool,
+	eligible, live map[int64]*types.StreamingNodeInfoWithResourceGroup, reports map[int64]*streamingpb.SyncWALReplicasResponse,
+) error {
 	if err := c.ReloadIfStale(ctx); err != nil {
 		return err
 	}
@@ -142,6 +147,11 @@ func (c *Controller) Plan(ctx context.Context, writers map[string]int64, eligibl
 		if after := c.retryAfter[name]; retrying && time.Now().Before(after) {
 			continue
 		}
+		// Only registration loss permits overriding the policy's cold target.
+		// A live successor must finish its grant before normal placement resumes.
+		if !pinned[name] && writerNode != 0 && currentNode != 0 && live[currentNode] == nil {
+			writerNode = observed.failoverWriter(current, writerNode, eligible, load)
+		}
 		next, err := Next(ctx, current, writerNode, eligible, live, load, observed.members, c.allocate)
 		if err != nil {
 			return err
@@ -171,6 +181,33 @@ func (c *Controller) Plan(ctx context.Context, writers map[string]int64, eligibl
 	return nil
 }
 
+// failoverWriter keeps a ready policy target. Otherwise prefer a warm reader
+// in the target group, then the least loaded node, breaking ties by node ID.
+func (i inventory) failoverWriter(current *streamingpb.WALReplicaTopology, target int64, eligible map[int64]*types.StreamingNodeInfoWithResourceGroup, load map[int64]int) int64 {
+	group := eligible[target].ResourceGroup
+	var best int64
+	var bestInGroup bool
+	for _, m := range current.Members {
+		id := m.NodeId
+		state := i.members[m.WalReplicaId].GetState()
+		if id == target && (state == streamingpb.LocalWALReplica_RO || state == streamingpb.LocalWALReplica_RW) {
+			return target
+		}
+		if state != streamingpb.LocalWALReplica_RO || eligible[id] == nil {
+			continue
+		}
+		inGroup := eligible[id].ResourceGroup == group
+		if best == 0 || (inGroup && !bestInGroup) ||
+			(inGroup == bestInGroup && (load[id] < load[best] || load[id] == load[best] && id < best)) {
+			best, bestInGroup = id, inGroup
+		}
+	}
+	if best != 0 {
+		return best
+	}
+	return target
+}
+
 func (c *Controller) revision() int64 {
 	var revision int64
 	for _, t := range c.desired {
@@ -182,6 +219,7 @@ func (c *Controller) revision() int64 {
 // inventory is a snapshot of reports from current registrations for one full Sync revision.
 // WALReplicaIDs are globally allocated; match the placement before indexing by ID.
 type inventory struct {
+	revision int64
 	complete bool
 	members  map[int64]*streamingpb.LocalWALReplica
 	retiring map[string]bool
@@ -208,11 +246,16 @@ func (i inventory) converged(topologies []*streamingpb.WALReplicaTopology) bool 
 }
 
 func (c *Controller) observe(live map[int64]*types.StreamingNodeInfoWithResourceGroup, reports map[int64]*streamingpb.SyncWALReplicasResponse) inventory {
-	observed := inventory{complete: true, members: make(map[int64]*streamingpb.LocalWALReplica), retiring: make(map[string]bool), closed: make(map[string]bool)}
-	revision := c.revision()
+	observed := inventory{
+		revision: c.revision(),
+		complete: true,
+		members:  make(map[int64]*streamingpb.LocalWALReplica),
+		retiring: make(map[string]bool),
+		closed:   make(map[string]bool),
+	}
 	for id := range live {
 		response := reports[id]
-		if response == nil || response.ObservedRevision != revision {
+		if response == nil || response.ObservedRevision != observed.revision {
 			observed.complete = false
 			continue
 		}
@@ -247,14 +290,11 @@ func (c *Controller) Request(live map[int64]*types.StreamingNodeInfoWithResource
 	// A retryable SN operation can finish without changing its Preparing
 	// result. Resend the full topology even on an otherwise idle PChannel.
 	// Preserve the deadline across other balance events so they cannot delay retries.
-	if len(live) != 0 && !observed.converged(req.Topologies) {
-		if now := time.Now(); c.retryTimer == nil || !now.Before(c.retryAt) {
-			delay := paramtable.Get().StreamingCfg.WALBalancerBackoffMaxInterval.GetAsDurationByParse()
-			c.retryAt = now.Add(delay)
-			c.retryTimer = time.After(delay)
-		}
-	} else {
+	if len(live) == 0 || observed.converged(req.Topologies) {
 		c.retryTimer = nil
+		c.retryDelay = 0
+	} else {
+		c.scheduleRetry(observed.revision)
 	}
 	for _, t := range req.Topologies {
 		if len(t.Members) > 0 && observed.complete && !observed.retiring[t.Pchannel] {
@@ -262,4 +302,30 @@ func (c *Controller) Request(live map[int64]*types.StreamingNodeInfoWithResource
 		}
 	}
 	return req
+}
+
+func (c *Controller) scheduleRetry(revision int64) {
+	if c.retryRevision != revision {
+		c.retryRevision = revision
+		c.retryDelay = 0
+	}
+	now := time.Now()
+	if c.retryTimer != nil && now.Before(c.retryAt) {
+		return
+	}
+	cfg := &paramtable.Get().StreamingCfg
+	maxInterval := cfg.WALBalancerBackoffMaxInterval.GetAsDurationByParse()
+	capDelay := min(time.Second, maxInterval)
+	if capDelay <= 0 {
+		capDelay = maxInterval
+	}
+	if c.retryDelay == 0 {
+		initial := cfg.WALBalancerBackoffInitialInterval.GetAsDurationByParse()
+		c.retryDelay = min(max(100*time.Millisecond, initial), capDelay)
+	} else {
+		multiplier := max(cfg.WALBalancerBackoffMultiplier.GetAsFloat(), 1.0)
+		c.retryDelay = time.Duration(min(float64(c.retryDelay)*multiplier, float64(capDelay)))
+	}
+	c.retryAt = now.Add(c.retryDelay)
+	c.retryTimer = time.After(c.retryDelay)
 }

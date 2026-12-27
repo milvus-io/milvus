@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	pulsarclient "github.com/apache/pulsar-client-go/pulsar"
@@ -17,6 +18,7 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/recovery"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/replica"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility"
+	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/options"
@@ -25,6 +27,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/autowalimpls"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/pulsar"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/wp"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
 type recoveryPhysicalWAL struct {
@@ -253,14 +256,14 @@ func TestReplicaPromotionReleasesPin(t *testing.T) {
 				const floor = 10
 				buffer := replica.NewBuffer(floor)
 				reader := &roWALAdaptorImpl{replicaBuffer: buffer}
-				checkpoint := &streamingpb.WALCheckpoint{TimeTick: floor}
+				checkpoint := &streamingpb.WALCheckpoint{TimeTick: floor, MessageId: pulsar.NewPulsarID(pulsarclient.NewMessageID(1, 0, 0, 0)).IntoProto()}
 				if staleCheckpoint {
 					checkpoint.TimeTick--
 				}
 				mockey.Mock(recovery.ClaimWriterSnapshot).Return(&recovery.FrozenSnapshot{Checkpoint: checkpoint}, nil).Build()
 				buffer.Observe(nil, floor+1)
 				var activated bool
-				writer, err := reader.Promote(t.Context(), types.PChannelInfo{}, func(context.Context) error {
+				writer, err := reader.Promote(t.Context(), types.PChannelInfo{}, func(context.Context, message.WALName) error {
 					activated = true
 					return context.Canceled
 				})
@@ -272,6 +275,126 @@ func TestReplicaPromotionReleasesPin(t *testing.T) {
 				require.NoError(t, err)
 				defer cursor.Close()
 				require.EqualValues(t, floor+1, actual)
+			})
+		})
+	}
+}
+
+func TestPromotionBackendRetry(t *testing.T) {
+	busy := merr.WrapErrServiceUnavailable("ProducerBusy")
+	unmatched := status.NewUnmatchedChannelTerm("p", 2, 3)
+	for _, tc := range []struct {
+		name                        string
+		openErr, writerErr, wantErr error
+		cancelAfter                 time.Duration
+		switchBackend, supersede    bool
+		attempts                    int
+		elapsed                     time.Duration
+	}{
+		{name: "broker releases producer", attempts: 6, elapsed: 3400 * time.Millisecond},
+		{name: "AlterWAL during backoff", switchBackend: true, attempts: 2, elapsed: 200 * time.Millisecond},
+		{name: "cancel during backoff", cancelAfter: 50 * time.Millisecond, attempts: 1, elapsed: 50 * time.Millisecond, wantErr: context.Canceled},
+		{name: "grant superseded before retry", supersede: true, attempts: 1, elapsed: 200 * time.Millisecond, wantErr: unmatched},
+		{name: "unrecoverable", openErr: status.NewUnrecoverableError("permanent"), attempts: 1},
+		{name: "integrity", openErr: merr.ErrDataIntegrity, attempts: 1},
+		{name: "term consumed", openErr: wal.ErrWriterTermConsumed, attempts: 1},
+		{name: "writer recovery failed", writerErr: wal.ErrWriterTermConsumed, attempts: 1, wantErr: wal.ErrWriterTermConsumed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				target := types.PChannelInfo{Name: "p", Term: 2, WALReplicaID: 10, AccessMode: types.AccessModeRW}
+				buffer := replica.NewBuffer(10)
+				defer buffer.Close()
+				buffer.Observe(nil, 11)
+				primary, linked := &recoveryPhysicalOpener{}, &recoveryPhysicalOpener{}
+				reader := &roWALAdaptorImpl{replicaBuffer: buffer, replicaOpener: &openerAdaptorImpl{openerCache: map[message.WALName]walimpls.OpenerImpls{
+					message.WALNamePulsar: primary, message.WALNameWoodpecker: linked,
+				}}}
+				id := pulsar.NewPulsarID(pulsarclient.NewMessageID(1, 0, 0, 0))
+				snapshot := &recovery.FrozenSnapshot{Checkpoint: &streamingpb.WALCheckpoint{TimeTick: 10, MessageId: id.IntoProto()}}
+				prepare := mockey.Mock(recovery.PrepareWriterSnapshot).Return(snapshot, nil).Build()
+				defer prepare.UnPatch()
+				closeSnapshot := mockey.Mock((*recovery.FrozenSnapshot).Close).Return().Build()
+				defer closeSnapshot.UnPatch()
+				start := time.Now()
+				var calls []time.Duration
+				var activated []message.WALName
+				backend := &recoveryPhysicalWAL{}
+				open := mockey.Mock((*recoveryPhysicalOpener).Open).To(func(o *recoveryPhysicalOpener, _ context.Context, opt *walimpls.OpenOption) (walimpls.WALImpls, error) {
+					require.Equal(t, target, opt.Channel)
+					calls = append(calls, time.Since(start))
+					require.Equal(t, len(calls), len(activated))
+					require.Zero(t, closeSnapshot.Times())
+					if tc.switchBackend && len(calls) > 1 {
+						require.Same(t, linked, o)
+						require.Equal(t, message.WALNameWoodpecker, activated[len(calls)-1])
+					} else {
+						require.Same(t, primary, o)
+						require.Equal(t, message.WALNamePulsar, activated[len(calls)-1])
+					}
+					require.LessOrEqual(t, len(calls), tc.attempts)
+					if tc.openErr != nil {
+						return nil, tc.openErr
+					}
+					if tc.cancelAfter > 0 || tc.supersede || len(calls) < tc.attempts {
+						return nil, busy
+					}
+					return backend, nil
+				}).Build()
+				defer open.UnPatch()
+				writer := &roWALAdaptorImpl{}
+				finish := mockey.Mock((*openerAdaptorImpl).openWriter).To(func(_ context.Context, got walimpls.WALImpls, _ *wal.OpenOption, _ *roWALAdaptorImpl, cursor *replica.RecoveryCursor, frozen *recovery.FrozenSnapshot) (wal.WAL, error) {
+					require.Same(t, backend, got)
+					require.Same(t, snapshot, frozen)
+					if tc.writerErr != nil {
+						return nil, tc.writerErr
+					}
+					cursor.Close()
+					return writer, nil
+				}).Build()
+				defer finish.UnPatch()
+				if tc.cancelAfter > 0 {
+					time.AfterFunc(tc.cancelAfter, cancel)
+				}
+				if tc.switchBackend {
+					time.AfterFunc(100*time.Millisecond, func() { buffer.ObserveSwitch(11, wp.NewWpID(&wplog.LogMessageId{SegmentId: 1, EntryId: 0})) })
+				}
+				got, err := reader.Promote(ctx, target, func(_ context.Context, name message.WALName) error {
+					activated = append(activated, name)
+					buffer.Truncate(11)
+					floor, _ := buffer.Floor()
+					require.EqualValues(t, 10, floor)
+					if tc.supersede && len(activated) > 1 {
+						return unmatched
+					}
+					return nil
+				})
+				require.Equal(t, tc.elapsed, time.Since(start))
+				require.Equal(t, 1, prepare.Times())
+				require.Equal(t, 1, closeSnapshot.Times())
+				require.Len(t, calls, tc.attempts)
+				if tc.attempts == 6 {
+					require.Equal(t, []time.Duration{0, 200 * time.Millisecond, 600 * time.Millisecond, 1400 * time.Millisecond, 2400 * time.Millisecond, 3400 * time.Millisecond}, calls)
+				}
+				if tc.openErr != nil {
+					require.ErrorIs(t, err, tc.openErr)
+				} else {
+					require.ErrorIs(t, err, tc.wantErr)
+				}
+				if err == nil {
+					require.Same(t, writer, got)
+				} else {
+					require.Nil(t, got)
+				}
+				if err == nil || tc.writerErr != nil {
+					require.Equal(t, 1, finish.Times())
+				} else {
+					require.Zero(t, finish.Times())
+				}
+				floor, _ := buffer.Floor()
+				require.EqualValues(t, 11, floor)
 			})
 		})
 	}
