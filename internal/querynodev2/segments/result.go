@@ -57,6 +57,12 @@ func ReduceSearchResults(ctx context.Context, results []*internalpb.SearchResult
 	})
 
 	if len(results) == 1 {
+		if rd := results[0].GetResultData(); rd != nil {
+			maxOutputSize := paramtable.Get().QuotaConfig.MaxOutputSize.GetAsInt64()
+			if typeutil.CalcFieldDataPayloadSize(rd.GetFieldsData()...) > maxOutputSize {
+				return nil, merr.WrapErrParameterInvalidMsg("search results exceed the maxOutputSize Limit %d", maxOutputSize)
+			}
+		}
 		log.Debug("Shortcut return ReduceSearchResults", zap.Any("result info", info))
 		return results[0], nil
 	}
@@ -367,7 +373,7 @@ func MergeInternalRetrieveResult(ctx context.Context, retrieveResults []*interna
 
 		// limit retrieve result to avoid oom
 		if retSize > maxOutputSize {
-			return nil, merr.WrapErrServiceInternalMsg("query results exceed the maxOutputSize Limit %d", maxOutputSize)
+			return nil, merr.WrapErrParameterInvalidMsg("query results exceed the maxOutputSize Limit %d", maxOutputSize)
 		}
 
 		cursors[sel]++
@@ -540,7 +546,7 @@ func MergeSegcoreRetrieveResults(ctx context.Context, retrieveResults []*segcore
 
 			// limit retrieve result to avoid oom
 			if retSize > maxOutputSize {
-				return nil, merr.WrapErrServiceInternalMsg("query results exceed the maxOutputSize Limit %d", maxOutputSize)
+				return nil, merr.WrapErrParameterInvalidMsg("query results exceed the maxOutputSize Limit %d", maxOutputSize)
 			}
 		}
 	} else {
@@ -601,7 +607,7 @@ func MergeSegcoreRetrieveResults(ctx context.Context, retrieveResults []*segcore
 			segmentResOffset[selection.batchIndex]++
 			// limit retrieve result to avoid oom
 			if retSize > maxOutputSize {
-				return nil, merr.WrapErrServiceInternalMsg("query results exceed the maxOutputSize Limit %d", maxOutputSize)
+				return nil, merr.WrapErrParameterInvalidMsg("query results exceed the maxOutputSize Limit %d", maxOutputSize)
 			}
 		}
 	}
