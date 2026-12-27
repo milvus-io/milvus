@@ -2,20 +2,22 @@ package rewriter_test
 
 import (
 	"math"
+	"slices"
+	"strings"
 	"testing"
 
-	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	parser "github.com/milvus-io/milvus/internal/parser/planparserv2"
 	"github.com/milvus-io/milvus/internal/parser/planparserv2/rewriter"
+	"github.com/milvus-io/milvus/internal/util/exprutil"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
-func TestParseExpr_RejectsNaN(t *testing.T) {
+func TestParseExpr_AllowsNaNScalarPredicates(t *testing.T) {
 	schema := &schemapb.CollectionSchema{
 		Name: "nan_test",
 		Fields: []*schemapb.FieldSchema{
@@ -58,7 +60,7 @@ func TestParseExpr_RejectsNaN(t *testing.T) {
 		},
 	}
 
-	rejected := []struct {
+	accepted := []struct {
 		name string
 		expr string
 		tpl  map[string]*schemapb.TemplateValue
@@ -75,17 +77,20 @@ func TestParseExpr_RejectsNaN(t *testing.T) {
 		{"constant fold JSON path NaN", `JSONField["n"] == 1e308 * 10 - 1e308 * 10`, nil},
 		{"constant fold power NaN", `FloatField == (-1.0) ** 0.5`, nil},
 		{"constant fold power NaN predicate", `(-1.0) ** 0.5 != 1.0`, nil},
-		{"constant fold random_sample NaN", `random_sample((-1.0) ** 0.5)`, nil},
 	}
 
-	for _, tc := range rejected {
+	for _, tc := range accepted {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := parser.ParseExpr(helper, tc.expr, tc.tpl)
-			require.Error(t, err)
-			require.True(t, errors.Is(err, merr.ErrQueryPlan), "expected ErrQueryPlan, got %v", err)
-			require.ErrorContains(t, err, "cannot use NaN in filter expression")
+			expr, err := parser.ParseExpr(helper, tc.expr, tc.tpl)
+			require.NoError(t, err)
+			require.NotNil(t, expr)
 		})
 	}
+
+	t.Run("NaN is not a probability", func(t *testing.T) {
+		_, err := parser.ParseExpr(helper, `random_sample((-1.0) ** 0.5)`, nil)
+		require.ErrorIs(t, err, merr.ErrQueryPlan)
+	})
 
 	t.Run("positive and negative Inf remain allowed", func(t *testing.T) {
 		expr, err := parser.ParseExpr(helper, `DoubleField < 1e308 * 10 && DoubleField > -1e308 * 10`, nil)
@@ -187,4 +192,70 @@ func TestRewrite_NaNNotGroupedIntoTermExpr(t *testing.T) {
 		require.NotNil(t, be.GetLeft().GetUnaryRangeExpr())
 		require.NotNil(t, be.GetRight().GetUnaryRangeExpr())
 	})
+}
+
+// Compare independently specified matches with the bound and rewritten plans.
+// Rows 0, 1, 2 reproduce the NaN, 1, 2 ordering from #53971.
+func TestNaNPredicateTruthTable(t *testing.T) {
+	helper := ecBuildSchemaHelper(t)
+	rows := []float64{math.Float64frombits(0xfff8000000000042), 1, 2, math.Inf(-1), math.Copysign(0, -1), 0, 16777216, math.Inf(1)}
+	values := ecBuildTemplateValues(t, map[string]any{
+		"n": "NaN", "inf": math.Inf(1),
+		"a": []any{"NaN", 1.0, 16777216.0, "NaN"},
+		"b": []any{16777217.0, "NaN"},
+	})
+	for _, field := range []string{"NullableFloat32Field", "NullableDoubleField"} {
+		// 16777217 rounds to 16777216 only in a FLOAT column.
+		intersection := []int{0}
+		if field == "NullableFloat32Field" {
+			intersection = append(intersection, 6)
+		}
+		for _, tc := range []struct {
+			expr string
+			hits []int
+		}{
+			{"$ in [2.0]", []int{2}},
+			{"$ not in [2.0]", []int{0, 1, 3, 4, 5, 6, 7}},
+			{"isnan($)", []int{0}},
+			{"$ == {n}", []int{0}},
+			{"{n} == $", []int{0}},
+			{"$ != {n}", []int{1, 2, 3, 4, 5, 6, 7}},
+			{"{n} > $", []int{1, 2, 3, 4, 5, 6, 7}},
+			{"$ > {inf}", []int{0}},
+			{"{inf} < $ <= {n}", []int{0}},
+			{"{n} >= $ > {inf}", []int{0}},
+			{"$ == {n} && $ > 0", []int{0}},
+			{"$ == {n} && $ <= {inf}", nil},
+			{"isnan($) || $ == 0", []int{0, 4, 5}},
+			{"$ in {a} && $ in {b}", intersection},
+			{"$ in {a} && $ != {n}", []int{1, 6}},
+			{"$ in {a} && $ <= {inf}", []int{1, 6}},
+			{"$ not in {a} && $ < {n}", []int{2, 3, 4, 5, 7}},
+			{"$ == (-1.0) ** 0.5", []int{0}},
+			{"$ * 0.0 == {n}", []int{0, 3, 7}},
+		} {
+			str := strings.ReplaceAll(tc.expr, "$", field)
+			t.Run(str, func(t *testing.T) {
+				for _, negated := range []bool{false, true} {
+					predicate := str
+					if negated {
+						predicate = "not (" + predicate + ")"
+					}
+					for _, opt := range []bool{false, true} {
+						plan, raw, err := ecParsePlan(t, helper, predicate, values, opt, false)
+						require.NoError(t, err)
+						out, err := exprutil.ParseExprFromPlan(plan)
+						require.NoError(t, err)
+						for i, v := range rows {
+							row := ecRow{fields: map[int64]any{ecFieldNullableFloat32: float32(v), ecFieldNullableDouble: v}}
+							want := ecBoolTri(slices.Contains(tc.hits, i) != negated)
+							require.Equal(t, want, ecEvalExpr(t, raw, row), "%s row %d", predicate, i)
+							require.Equal(t, want, ecEvalExpr(t, out, row), "%s opt=%v row %d", predicate, opt, i)
+						}
+						require.Equal(t, ecTriUnknown, ecEvalExpr(t, out, ecRow{}), "%s opt=%v NULL", predicate, opt)
+					}
+				}
+			})
+		}
+	}
 }

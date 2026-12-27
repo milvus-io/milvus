@@ -53,7 +53,7 @@ BOUNDARY_VALUES = {
         -FLOAT64_INT_LIMIT,
         FLOAT64_INT_LIMIT + 1,
     ],
-    # Note: inf/-inf/NaN cannot be inserted into Milvus — test them only in expressions, not as data
+    # Python eval uses IEEE comparisons. Check non-finite data separately with explicit expected IDs.
     DataType.FLOAT: [0.0, 1.0, -1.0, 1e-7, -1e-7, 3.14, -3.14, 1e38, -1e38, 999.999],
     DataType.DOUBLE: [0.0, 1.0, -1.0, 1e-15, -1e-15, 2.718, -2.718, 1e38, -1e38, 12345.6789],
     DataType.BOOL: [True, False],
@@ -1549,6 +1549,8 @@ class TestCornerCaseExpressions(TestMilvusClientV2Base):
         schema.add_field("json_data", DataType.JSON, nullable=True)
         schema.add_field("int_val", DataType.INT64)
         schema.add_field("float_val", DataType.FLOAT)
+        schema.add_field("special_f", DataType.FLOAT, nullable=True)
+        schema.add_field("special_d", DataType.DOUBLE)
         schema.add_field("str_val", DataType.VARCHAR, max_length=256)
         self.create_collection(client, self.collection_name, schema=schema, force_teardown=False)
 
@@ -1563,6 +1565,8 @@ class TestCornerCaseExpressions(TestMilvusClientV2Base):
                 "json_data": {"num": INT64_MAX - 7},
                 "int_val": INT64_MAX - 1,
                 "float_val": 0.0,
+                "special_f": math.nan,
+                "special_d": -math.nan,
                 "str_val": "hello",
             },
             {
@@ -1574,6 +1578,8 @@ class TestCornerCaseExpressions(TestMilvusClientV2Base):
                 "json_data": {"num": 42},
                 "int_val": 100,
                 "float_val": 3.14,
+                "special_f": -math.inf,
+                "special_d": math.inf,
                 "str_val": "world",
             },
             {
@@ -1585,6 +1591,8 @@ class TestCornerCaseExpressions(TestMilvusClientV2Base):
                 "json_data": None,
                 "int_val": INT64_MIN,
                 "float_val": -1.0,
+                "special_f": math.inf,
+                "special_d": math.nan,
                 "str_val": "abc",
             },
             {
@@ -1596,6 +1604,8 @@ class TestCornerCaseExpressions(TestMilvusClientV2Base):
                 "json_data": {"num": 100},
                 "int_val": 200,
                 "float_val": 6.28,
+                "special_f": -0.0,
+                "special_d": 0.0,
                 "str_val": "str_0",
             },
             {
@@ -1607,6 +1617,8 @@ class TestCornerCaseExpressions(TestMilvusClientV2Base):
                 "json_data": {"num": FLOAT64_INT_LIMIT + 1},
                 "int_val": 50,
                 "float_val": 100.0,
+                "special_f": None,
+                "special_d": 1.0,
                 "str_val": "str_1",
             },
         ]
@@ -1623,6 +1635,30 @@ class TestCornerCaseExpressions(TestMilvusClientV2Base):
             self.drop_collection(self._client(alias=self.shared_alias), self.collection_name)
 
         request.addfinalizer(teardown)
+
+    @pytest.mark.tags(CaseLabel.L1)
+    def test_nan_scalar_filters(self):
+        """NaN is greater than positive infinity. NULL remains unknown under negation."""
+        client = self._client(alias=self.shared_alias)
+        cases = [
+            ("isnan(special_f)", {}, [0]),
+            ("not ISNAN(special_f)", {}, [1, 2, 3]),
+            ("isnan(special_d)", {}, [0, 2]),
+            ("special_f == {v}", {"v": -math.nan}, [0]),
+            ("special_f > {v}", {"v": math.inf}, [0]),
+            ("special_f < {v}", {"v": math.nan}, [1, 2, 3]),
+            ("special_f is null", {}, [4]),
+            ("special_d in {vs}", {"vs": [math.nan, -math.nan, -0.0]}, [0, 2, 3]),
+            ("special_f not in {vs}", {"vs": [math.nan, 0.0]}, [1, 2]),
+            ("special_f == special_d", {}, [0, 3]),
+            ("special_f < special_d", {}, [1, 2]),
+            ("special_f + 1 == {v}", {"v": math.nan}, [0]),
+        ]
+        for expr, params, expected_ids in cases:
+            rows = self.query(
+                client, self.collection_name, filter=expr, filter_params=params, output_fields=[default_pk]
+            )[0]
+            assert sorted(row[default_pk] for row in rows) == expected_ids, expr
 
     @pytest.mark.tags(CaseLabel.L0)
     @pytest.mark.xfail(reason="Known bug #48440: INT64 arithmetic overflow wrapping", strict=True)

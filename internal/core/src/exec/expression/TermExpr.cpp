@@ -260,9 +260,11 @@ PhyTermFilterExpr::ExecVisitorImplTemplateJson(EvalCtx& context) {
     if (expr_->is_in_field_) {
         return ExecTermJsonVariableInField<ValueType>(context);
     } else {
-        if (exec_path_ == ExprExecPath::ScalarIndex && !has_offset_input_) {
-            if constexpr (std::is_same_v<ValueType, int64_t>) {
-                return ExecVisitorImplForIndex<double>();
+        if (UseJsonPredicateIndex()) {
+            if constexpr (std::is_same_v<ValueType, int64_t> ||
+                          std::is_same_v<ValueType, double>) {
+                return ExecVisitorImplForIndex<double>(
+                    context.get_offset_input());
             } else {
                 return ExecVisitorImplForIndex<ValueType>();
             }
@@ -311,58 +313,52 @@ PhyTermFilterExpr::ExecTermArrayVariableInField(EvalCtx& context) {
     auto target_val = arg_val_.GetValue<ValueType>();
 
     int processed_cursor = 0;
-    auto execute_sub_batch =
-        [&processed_cursor, &
-         bitmap_input ]<FilterType filter_type = FilterType::sequential>(
-            const ArrayView* data,
+    auto make_sub_batch = [&]<typename ArrayType>() {
+        return [&processed_cursor, &
+                bitmap_input ]<FilterType filter_type = FilterType::sequential>(
+            const ArrayType* data,
             ValidityView valid_data,
             const int32_t* offsets,
             const int size,
             TargetBitmapView res,
             TargetBitmapView valid_res,
             const ValueType& target_val) {
-        // If data is nullptr, this chunk was skipped by SkipIndex.
-        // We only need to update processed_cursor for bitmap_input indexing.
-        if (data == nullptr) {
-            processed_cursor += size;
-            return;
-        }
-        auto executor = [&](size_t offset) {
-            for (int i = 0; i < data[offset].length(); i++) {
-                auto val = data[offset].template get_data_unchecked<GetType>(i);
-                if (val == target_val) {
-                    return true;
-                }
-            }
-            return false;
-        };
-        ForEachActiveRow(bitmap_input, processed_cursor, size, [&](int i) {
-            auto offset = i;
-            if constexpr (filter_type == FilterType::random) {
-                offset = (offsets) ? offsets[i] : i;
-            }
-            if (valid_data && !valid_data[offset]) {
-                res[i] = valid_res[i] = false;
+            // If data is nullptr, this chunk was skipped by SkipIndex.
+            // We only need to update processed_cursor for bitmap_input indexing.
+            if (data == nullptr) {
+                processed_cursor += size;
                 return;
             }
-            res[i] = executor(offset);
-        });
-        processed_cursor += size;
+            auto executor = [&](size_t offset) {
+                for (size_t i = 0; i < ArrayRowLength(data[offset]); ++i) {
+                    if (!ArrayElementValid(data[offset], i)) {
+                        continue;
+                    }
+                    auto val =
+                        data[offset].template get_data_unchecked<GetType>(i);
+                    if (ScalarEqual(val, target_val)) {
+                        return true;
+                    }
+                }
+                return false;
+            };
+            ForEachActiveRow(bitmap_input, processed_cursor, size, [&](int i) {
+                auto offset = i;
+                if constexpr (filter_type == FilterType::random) {
+                    offset = (offsets) ? offsets[i] : i;
+                }
+                if (valid_data && !valid_data[offset]) {
+                    res[i] = valid_res[i] = false;
+                    return;
+                }
+                res[i] = executor(offset);
+            });
+            processed_cursor += size;
+        };
     };
 
-    int64_t processed_size;
-    if (has_offset_input_) {
-        processed_size =
-            ProcessDataByOffsets<milvus::ArrayView>(execute_sub_batch,
-                                                    std::nullptr_t{},
-                                                    input,
-                                                    res,
-                                                    valid_res,
-                                                    target_val);
-    } else {
-        processed_size = ProcessDataByScan<milvus::ArrayView>(
-            execute_sub_batch, std::nullptr_t{}, res, valid_res, target_val);
-    }
+    int64_t processed_size =
+        ProcessArrayRows(make_sub_batch, input, res, valid_res, target_val);
     AssertInfo(processed_size == real_batch_size,
                "internal error: expr processed rows {} not equal "
                "expect batch size {}",
@@ -523,7 +519,7 @@ PhyTermFilterExpr::ExecTermJsonVariableInField(EvalCtx& context) {
                 if (val.error()) {
                     continue;
                 }
-                if (val.value() == target_val) {
+                if (ScalarEqual(val.value(), target_val)) {
                     return std::make_pair(true, true);
                 }
             }
@@ -906,16 +902,16 @@ PhyTermFilterExpr::ExecElementLevelEmptyTerm(EvalCtx& context) {
 
 template <typename T>
 VectorPtr
-PhyTermFilterExpr::ExecVisitorImplForIndex() {
+PhyTermFilterExpr::ExecVisitorImplForIndex(OffsetVector* input) {
     using ReaderType = index_value_t<T>;
     auto next_batch_size =
-        GetNextRealBatchSize(nullptr, expr_->column_.element_level_);
+        GetNextRealBatchSize(input, expr_->column_.element_level_);
     if (!next_batch_size.has_value()) {
         return nullptr;
     }
     auto real_batch_size = *next_batch_size;
     if (auto res = AdvanceEmptyElementBatch(
-            nullptr, expr_->column_.element_level_, real_batch_size)) {
+            input, expr_->column_.element_level_, real_batch_size)) {
         return res;
     }
 
@@ -935,11 +931,6 @@ PhyTermFilterExpr::ExecVisitorImplForIndex() {
             auto converted_val =
                 GetValueFromProtoWithOverflow<ReaderType>(val, overflowed);
             if (!overflowed) {
-                if constexpr (std::is_floating_point_v<ReaderType>) {
-                    if (std::isnan(converted_val)) {
-                        continue;
-                    }
-                }
                 vals.emplace_back(converted_val);
             }
         }
@@ -960,6 +951,10 @@ PhyTermFilterExpr::ExecVisitorImplForIndex() {
             TargetBitmap(real_batch_size, false),
             TargetBitmap(real_batch_size, true));
     }
+    if (input != nullptr) {
+        return GatherIndexPredicateByOffsets<ReaderType>(
+            *input, execute_sub_batch, args->values_);
+    }
     const auto* point =
         args->values_.size() == 1 ? args->values_.data() : nullptr;
     auto res = ProcessIndexChunksImpl<ReaderType>(
@@ -974,7 +969,7 @@ PhyTermFilterExpr::ExecVisitorImplForIndex() {
 
 template <>
 VectorPtr
-PhyTermFilterExpr::ExecVisitorImplForIndex<bool>() {
+PhyTermFilterExpr::ExecVisitorImplForIndex<bool>(OffsetVector*) {
     auto next_batch_size =
         GetNextRealBatchSize(nullptr, expr_->column_.element_level_);
     if (!next_batch_size.has_value()) {
@@ -1049,11 +1044,6 @@ PhyTermFilterExpr::ExecVisitorImplForData(EvalCtx& context) {
             auto converted_val =
                 GetValueFromProtoWithOverflow<T>(val, overflowed);
             if (!overflowed) {
-                if constexpr (std::is_floating_point_v<T>) {
-                    if (std::isnan(converted_val)) {
-                        continue;
-                    }
-                }
                 vals.emplace_back(converted_val);
             }
         }
@@ -1253,14 +1243,6 @@ PhyTermFilterExpr::GetIndexRequirement() const {
         return std::nullopt;
     }
 
-    if (data_type == DataType::JSON && !expr_->vals_.empty() &&
-        std::all_of(
-            expr_->vals_.begin(), expr_->vals_.end(), [](const auto& val) {
-                return val.has_float_val() && std::isnan(val.float_val());
-            })) {
-        return std::nullopt;
-    }
-
     if (data_type == DataType::JSON &&
         std::any_of(
             expr_->vals_.begin(), expr_->vals_.end(), [](const auto& val) {
@@ -1370,10 +1352,7 @@ PhyTermFilterExpr::GetSkipIndexQuery() {
                 // the prefetch executor where an assert surfaces as an opaque
                 // query failure. Accept both encodings, as the
                 // GetValueWithCastNumber this replaced did.
-                auto converted = GetValueWithCastNumber<ValueType>(value);
-                if (!std::isnan(converted)) {
-                    values.emplace_back(converted);
-                }
+                values.emplace_back(GetValueWithCastNumber<ValueType>(value));
             } else {
                 bool overflowed = false;
                 auto converted =

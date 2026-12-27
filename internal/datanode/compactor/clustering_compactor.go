@@ -998,6 +998,24 @@ func (t *clusteringCompactionTask) cleanUp(ctx context.Context) {
 	t.offsetToBufferFunc = nil
 }
 
+// Go cannot retrieve a map entry keyed by a NaN. Keep one reflexive
+// marker in the frequency table and use the original field type for bounds.
+type clusteringNaN struct{}
+
+func scalarClusteringMapKey(value any) any {
+	switch v := value.(type) {
+	case float32:
+		if math.IsNaN(float64(v)) {
+			return clusteringNaN{}
+		}
+	case float64:
+		if math.IsNaN(v) {
+			return clusteringNaN{}
+		}
+	}
+	return value
+}
+
 // Each reader borrows keys from its current Arrow batch. Only the merged
 // frequencies survive the next read, so copy strings at that boundary.
 type scalarFrequencies struct {
@@ -1126,7 +1144,7 @@ func (t *clusteringCompactionTask) scalarAnalyzeSegment(
 			if err != nil {
 				return err
 			}
-			batch[key]++
+			batch[scalarClusteringMapKey(key)]++
 			remained++
 		}
 		frequencies.merge(batch)
@@ -1146,6 +1164,13 @@ func (t *clusteringCompactionTask) scalarBucketBounds(counts map[any]int64) []st
 	var total int64
 	for key, rows := range counts {
 		total += rows
+		if _, isNaN := key.(clusteringNaN); isNaN {
+			if t.clusteringKeyField.GetDataType() == schemapb.DataType_Float {
+				key = float32(math.NaN())
+			} else {
+				key = math.NaN()
+			}
+		}
 		if key != nil {
 			keys = append(keys, storage.NewScalarFieldValue(t.clusteringKeyField.GetDataType(), key))
 		}
@@ -1163,7 +1188,7 @@ func (t *clusteringCompactionTask) scalarBucketBounds(counts map[any]int64) []st
 	var upper []storage.ScalarFieldValue
 	var size int64
 	for i, key := range keys {
-		rows := counts[key.GetValue()]
+		rows := counts[scalarClusteringMapKey(key.GetValue())]
 		if size > 0 && (rows > prefer || size+rows > maxRows) {
 			upper = append(upper, keys[i-1])
 			size = 0

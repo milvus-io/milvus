@@ -5,14 +5,12 @@ import (
 	"math"
 
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 // Compare numeric or string bounds without rounding integers to float64.
-// Missing, incompatible and unordered bounds are not comparable.
+// Missing and incompatible bounds are not comparable. NaN is the greatest number.
 func CompareRangeValues(a, b *planpb.GenericValue) (int, bool) {
-	if math.IsNaN(a.GetFloatVal()) || math.IsNaN(b.GetFloatVal()) {
-		return 0, false
-	}
 	switch x := a.GetVal().(type) {
 	case *planpb.GenericValue_Int64Val:
 		switch y := b.GetVal().(type) {
@@ -26,7 +24,7 @@ func CompareRangeValues(a, b *planpb.GenericValue) (int, bool) {
 		case *planpb.GenericValue_Int64Val:
 			return -compareInt64ToFloat64(y.Int64Val, x.FloatVal), true
 		case *planpb.GenericValue_FloatVal:
-			return cmp.Compare(x.FloatVal, y.FloatVal), true
+			return typeutil.ScalarCompare(x.FloatVal, y.FloatVal), true
 		}
 	case *planpb.GenericValue_StringVal:
 		if y, ok := b.GetVal().(*planpb.GenericValue_StringVal); ok {
@@ -37,7 +35,7 @@ func CompareRangeValues(a, b *planpb.GenericValue) (int, bool) {
 }
 
 // Compares an int64 and float64 without lossy integer
-// promotion. Callers must reject NaN before relying on the result.
+// promotion. Never narrow a non-finite value to int64.
 func compareInt64ToFloat64(lhs int64, rhs float64) int {
 	const (
 		int64Lower = -0x1p63
@@ -46,7 +44,7 @@ func compareInt64ToFloat64(lhs int64, rhs float64) int {
 	if rhs < int64Lower {
 		return 1
 	}
-	if rhs >= int64Upper {
+	if math.IsNaN(rhs) || rhs >= int64Upper {
 		return -1
 	}
 
@@ -54,5 +52,5 @@ func compareInt64ToFloat64(lhs int64, rhs float64) int {
 	if order := cmp.Compare(lhs, rhsInteger); order != 0 {
 		return order
 	}
-	return cmp.Compare(float64(rhsInteger), rhs)
+	return typeutil.ScalarCompare(float64(rhsInteger), rhs)
 }

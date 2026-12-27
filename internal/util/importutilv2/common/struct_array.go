@@ -526,18 +526,15 @@ func (l *arrayLeaf) parseInt64(i int, value any) (int64, error) {
 }
 
 func (l *arrayLeaf) parseFloat(i int, value any, bitSize int) (float64, error) {
-	number, ok := value.(json.Number)
+	number, ok := FloatLiteral(value)
 	if !ok {
 		return 0, l.typeErr(i, value)
 	}
-	num, err := strconv.ParseFloat(number.String(), bitSize)
+	num, err := strconv.ParseFloat(number, bitSize)
 	if err != nil {
 		return 0, merr.WrapErrImportFailedMsg(
 			"failed to parse '%s' as %s for field '%s' at %s: %v",
-			number.String(), l.elementType.String(), l.field.GetName(), l.position(i), err)
-	}
-	if err := typeutil.VerifyFloat(num); err != nil {
-		return 0, merr.Wrapf(err, "field '%s' at %s", l.field.GetName(), l.position(i))
+			number, l.elementType.String(), l.field.GetName(), l.position(i), err)
 	}
 	return num, nil
 }

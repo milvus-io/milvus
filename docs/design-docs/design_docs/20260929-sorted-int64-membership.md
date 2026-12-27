@@ -29,7 +29,7 @@ Query preparation depends on the type:
 | --- | --- |
 | Integers | Copy, sort, and deduplicate typed values. |
 | Bool | Track the presence of false and true with two flags; no allocation or sorting. |
-| Float/Double | Copy, sort, and deduplicate non-NaN queries; preserve the original lookup loop when any query value is NaN. |
+| Float/Double | Copy, sort and deduplicate typed values with NaN as the greatest key. |
 | String/VarChar | Sort and deduplicate borrowed `string_view`s without copying character buffers. |
 
 For ordered distinct queries, the cursor advances through index values using
@@ -46,15 +46,11 @@ query buffers nor stored entries are modified.
 
 ### Floating-point and string semantics
 
-Floating-point sorting, deduplication, and lookup use ordinary comparisons.
-Positive and negative zero match each other; infinities retain numeric ordering.
-The existing sorted-value precondition remains: this change does not define an
-ordering for stored NaNs.
-
-A NaN query has unusual existing behavior: the lower/upper-bound loop spans
-all indexed values, so `IN` selects every valid row and `NOT IN` clears them.
-Queries containing NaN retain that loop and its diagnostic callbacks to preserve
-compatibility. NaNs never reach query sorting or deduplication.
+Floating-point sorting, deduplication, row visits and range lookups use the
+[same scalar order](20261009-nan-total-order.md). Positive and negative zero
+match each other. All NaN terms compare equal above positive infinity. The
+precondition for the cursor is that the stored entries use this same order.
+Rebuild historical indexes that may have dropped or misordered NaNs.
 
 String views borrow the caller's buffers only for the synchronous lookup.
 Comparisons preserve full-length bytewise ordering, including embedded NULs.
@@ -62,7 +58,7 @@ Long common prefixes still incur character comparison costs.
 
 ### Cost and tradeoffs
 
-For queries other than Bool or NaN-containing lists, preparation costs
+For non-boolean queries, preparation costs
 `O(N log N)` comparisons and `O(N)` auxiliary elements, where `N` is the query
 count. Bool preparation takes `O(N)` time and constant storage. Deduplication
 reduces repeated bitmap writes; the monotonic cursor avoids restarting each
@@ -93,7 +89,7 @@ coverage. The C++ suite reported 9,734 of 9,734 tests passed.
 The focused tests compare supported types with scan oracles and cover empty,
 repeated, missing, extreme, and NULL values, query order, input immutability,
 reloads, heap/mmap storage, and synchronous/asynchronous loading. Floating-point
-tests cover signed zero, infinities, and NaN compatibility. String tests cover
+tests cover signed zero, infinities, and NaN equality. String tests cover
 empty strings, embedded NULs, high bytes, UTF-8, long common prefixes, and
 repeated terms.
 

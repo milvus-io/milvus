@@ -121,7 +121,7 @@ Rank(const BitmapPostingStorage<T, Posting>& storage,
         storage.range_keys.begin(),
         storage.range_keys.end(),
         it->first,
-        [](const T* key, const T& value) { return *key < value; });
+        [](const T* key, const T& value) { return ScalarLess(*key, value); });
     return static_cast<size_t>(pos - storage.range_keys.begin());
 }
 
@@ -335,11 +335,6 @@ class BitmapIndexReaderImplCommon : public BitmapIndexReader<T> {
             result &= storage.options.valid_bitset;
             return result;
         }
-        if constexpr (std::is_floating_point_v<T>) {
-            if (std::isnan(value)) {
-                return TargetBitmap(storage.options.total_num_rows, false);
-            }
-        }
 
         auto begin = storage.postings.begin();
         auto end = storage.postings.end();
@@ -367,12 +362,8 @@ class BitmapIndexReaderImplCommon : public BitmapIndexReader<T> {
     Range(const T& lo, bool lo_inc, const T& hi, bool hi_inc) const override {
         const auto& pin = GetStorage();
         const auto& storage = *pin;
-        if constexpr (std::is_floating_point_v<T>) {
-            if (std::isnan(lo) || std::isnan(hi)) {
-                return TargetBitmap(storage.options.total_num_rows, false);
-            }
-        }
-        if (hi < lo || (lo == hi && !(lo_inc && hi_inc))) {
+        if (ScalarLess(hi, lo) ||
+            (ScalarEqual(lo, hi) && !(lo_inc && hi_inc))) {
             return TargetBitmap(storage.options.total_num_rows, false);
         }
         const auto begin = lo_inc ? storage.postings.lower_bound(lo)
@@ -494,11 +485,6 @@ class BitmapIndexReaderImplCommon : public BitmapIndexReader<T> {
  private:
     static auto
     FindPosting(const Storage& storage, const T& value) {
-        if constexpr (std::is_floating_point_v<T>) {
-            if (std::isnan(value)) {
-                return storage.postings.end();
-            }
-        }
         return storage.postings.find(value);
     }
 

@@ -22,6 +22,7 @@
 #include <array>
 #include <chrono>
 #include <cstdint>
+#include <cmath>
 #include <filesystem>
 #include <functional>
 #include <limits>
@@ -33,6 +34,7 @@
 #include <string>
 #include <string_view>
 #include <tuple>
+#include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -49,6 +51,8 @@
 #include "common/Vector.h"
 #include "common/protobuf_utils.h"
 #include "exec/expression/EvalCtx.h"
+#include "exec/expression/JsonContainsExpr.h"
+#include "segcore/json_stats/bson_builder.h"
 #include "exec/expression/ExprBatchTestUtils.h"
 #include "exec/expression/ExprIndexIntegrationTestUtils.h"
 #include "exec/expression/UnaryExpr.h"
@@ -4732,6 +4736,10 @@ TEST(Expr, TestArrayLengthExprOperatorsAndLiterals) {
             return CompareArrayLength(op, length, literal.int64_val());
         }
         const auto value = literal.float_val();
+        if (std::isnan(value)) {
+            return op == proto::plan::NotEqual || op == proto::plan::LessThan ||
+                   op == proto::plan::LessEqual;
+        }
         switch (op) {
             case proto::plan::OpType::Equal:
                 return length == value;
@@ -5292,8 +5300,20 @@ RunElementNullableRowFilters(SegmentInternalInterface* segment,
         return std::make_shared<expr::TermFilterExpr>(col, std::move(vals));
     };
 
+    // A plan with is_in_field reads the same typed array as CONTAINS.
+    auto in_b = [&](int64_t value) {
+        return std::make_shared<expr::TermFilterExpr>(
+            b,
+            std::vector<proto::plan::GenericValue>{ElementNullInt(value)},
+            true);
+    };
+
     const std::vector<Case> cases = {
         // C7: null elements match nothing; only the NULL row is UNKNOWN.
+        {"1 in b", in_b(1), {1, 0, 0, -1, 0}},
+        {"9 in b", in_b(9), {0, 0, 0, -1, 0}},
+        // Only invalid element slots carry a zero payload.
+        {"0 in b", in_b(0), {0, 0, 0, -1, 0}},
         {"contains(b, 3)",
          contains(b, kContains, {ElementNullInt(3)}),
          {1, 0, 0, -1, 0}},
@@ -5474,29 +5494,6 @@ RunElementNullableRowFilters(SegmentInternalInterface* segment,
     };
     for (const auto& c : cases) {
         CheckElementNullExpr(segment, c.expr, c.expected, c.name);
-    }
-
-    // "1 in b" requests the legacy ArrayView on both Scan and Take.
-    plan::FilterBitsNode legacy_view_plan(
-        DEFAULT_PLANNODE_ID,
-        std::make_shared<expr::TermFilterExpr>(
-            b,
-            std::vector<proto::plan::GenericValue>{ElementNullInt(1)},
-            true));
-    exec::OffsetVector offsets = {0};
-    for (bool use_offsets : {false, true}) {
-        SCOPED_TRACE(use_offsets ? "1 in b (Take)" : "1 in b (Scan)");
-        try {
-            milvus::test::gen_filter_res(&legacy_view_plan,
-                                         segment,
-                                         kElementNullRows,
-                                         MAX_TIMESTAMP,
-                                         use_offsets ? &offsets : nullptr);
-            ADD_FAILURE() << "expected element-nullable ArrayView rejection";
-        } catch (const SegcoreError& error) {
-            EXPECT_EQ(error.get_error_code(), ErrorCode::NotImplemented)
-                << error.what();
-        }
     }
 
     // Other operators outside this scope stay rejected.
@@ -8915,5 +8912,902 @@ TEST(Expr, TestIndexedFloatArrayTermAndBinaryRangePrecision) {
     auto not_oob_arith_res = eval_expr(not_oob_arith);
     for (int i = 0; i < N; ++i) {
         EXPECT_FALSE(not_oob_arith_res[i]) << "row " << i;
+    }
+}
+
+namespace {
+// Build the same source field twice so physical scans and sorted-index dispatch
+// can share data while their query oracles remain local to each test.
+std::pair<SegmentSealedUPtr, SegmentSealedUPtr>
+MakeSortedScanSegments(const SchemaPtr& schema,
+                       FieldId fid,
+                       const FieldDataPtr& field,
+                       bool nested = false) {
+    const auto field_schema = (*schema)[fid].ToProto();
+    auto cm = storage::RemoteChunkManagerSingleton::GetInstance()
+                  .GetRemoteChunkManager();
+    auto raw = CreateSealedSegment(schema);
+    auto indexed = CreateSealedSegment(schema);
+    auto field_info = PrepareSingleFieldInsertBinlog(
+        kCollectionID, kPartitionID, kSegmentID, fid.get(), {field}, cm);
+    raw->LoadFieldData(field_info);
+    indexed->LoadFieldData(field_info);
+    auto opened = test::expr_index::BuildIndex(
+        fid,
+        static_cast<DataType>(field_schema.data_type()),
+        index::ASCENDING_SORT,
+        {field},
+        {{index::SCALAR_INDEX_ENGINE_VERSION, kArrayHybridStlSortMinVersion}},
+        static_cast<DataType>(field_schema.element_type()),
+        nested);
+    test::expr_index::InstallIndex(
+        *indexed,
+        fid,
+        static_cast<DataType>(field_schema.data_type()),
+        std::move(opened),
+        static_cast<DataType>(field_schema.element_type()));
+    return {std::move(raw), std::move(indexed)};
+}
+}  // namespace
+
+TEST(Expr, OrdinaryArraySortedIndexContainsMatchesRaw) {
+    auto schema = std::make_shared<Schema>();
+    auto pk = schema->AddDebugField("id", DataType::INT64);
+    auto fid =
+        schema->AddDebugField("tags", DataType::ARRAY, DataType::VARCHAR, true);
+    schema->set_primary_field_id(pk);
+    const std::vector<std::vector<std::string>> rows{
+        {"ignored"},
+        {},
+        {"apple", "banana", "apple"},
+        {"banana", "cherry"},
+        {"apple"},
+        {},
+        {"other"}};
+    const int64_t n = rows.size();
+    std::vector<Array> arrays;
+    for (const auto& row : rows) {
+        ScalarFieldProto scalar;
+        auto* strings = scalar.mutable_string_data();
+        for (const auto& value : row) {
+            strings->add_data(value);
+        }
+        arrays.emplace_back(scalar);
+    }
+    const uint8_t valid_bitmap = 0x7e;
+    auto field_data =
+        storage::CreateFieldData(DataType::ARRAY, DataType::VARCHAR, true);
+    field_data->FillFieldData(arrays.data(), &valid_bitmap, n, 0);
+    auto [raw_segment, index_segment] =
+        MakeSortedScanSegments(schema, fid, field_data, false);
+    ASSERT_TRUE(index_segment->HasIndex(fid));
+    ASSERT_FALSE(raw_segment->HasIndex(fid));
+
+    for (auto op : {proto::plan::JSONContainsExpr_JSONOp_ContainsAny,
+                    proto::plan::JSONContainsExpr_JSONOp_ContainsAll}) {
+        for (const auto& targets :
+             std::vector<std::vector<std::string>>{{},
+                                                   {"apple"},
+                                                   {"apple", "banana", "apple"},
+                                                   {"apple", "missing"}}) {
+            std::vector<proto::plan::GenericValue> values;
+            for (const auto& target : targets) {
+                proto::plan::GenericValue value;
+                value.set_string_val(target);
+                values.push_back(std::move(value));
+            }
+            auto expr = std::make_shared<expr::JsonContainsExpr>(
+                expr::ColumnInfo(
+                    fid, DataType::ARRAY, DataType::VARCHAR, {}, true),
+                op,
+                true,
+                values);
+            auto plan = std::make_shared<plan::FilterBitsNode>(
+                DEFAULT_PLANNODE_ID, expr);
+            auto raw = milvus::test::gen_filter_res(
+                plan.get(), raw_segment.get(), n, MAX_TIMESTAMP);
+            auto indexed = milvus::test::gen_filter_res(
+                plan.get(), index_segment.get(), n, MAX_TIMESTAMP);
+            BitsetTypeView raw_bits(raw->GetRawData(), raw->size());
+            BitsetTypeView raw_valid(raw->GetValidRawData(), raw->size());
+            BitsetTypeView index_bits(indexed->GetRawData(), indexed->size());
+            BitsetTypeView index_valid(indexed->GetValidRawData(),
+                                       indexed->size());
+            ASSERT_EQ(raw->size(), n);
+            ASSERT_EQ(indexed->size(), n);
+            for (size_t i = 0; i < rows.size(); ++i) {
+                EXPECT_EQ(index_bits[i], raw_bits[i]) << "row " << i;
+                EXPECT_EQ(index_valid[i], raw_valid[i]) << "row " << i;
+                EXPECT_EQ(index_valid[i], i != 0) << "row " << i;
+            }
+        }
+    }
+}
+
+namespace {
+
+// Independent SQL oracle: NaNs form the last equivalence class.
+template <typename T>
+int
+SqlFloatComparison(T left, T right) {
+    if (std::isnan(left)) {
+        return std::isnan(right) ? 0 : 1;
+    }
+    if (std::isnan(right)) {
+        return -1;
+    }
+    return left < right ? -1 : left > right ? 1 : 0;
+}
+
+template <typename T>
+bool
+SqlFloatMatches(T source, T target, proto::plan::OpType op) {
+    const int order = SqlFloatComparison(source, target);
+    switch (op) {
+        case proto::plan::Equal:
+            return order == 0;
+        case proto::plan::NotEqual:
+            return order != 0;
+        case proto::plan::LessThan:
+            return order < 0;
+        case proto::plan::LessEqual:
+            return order <= 0;
+        case proto::plan::GreaterThan:
+            return order > 0;
+        case proto::plan::GreaterEqual:
+            return order >= 0;
+        default:
+            return false;
+    }
+}
+
+template <typename T>
+bool
+SqlFloatContains(const std::vector<T>& values, T value) {
+    return std::any_of(values.begin(), values.end(), [&](T candidate) {
+        return SqlFloatComparison(candidate, value) == 0;
+    });
+}
+
+proto::plan::GenericValue
+FloatLiteral(double value) {
+    proto::plan::GenericValue literal;
+    literal.set_float_val(value);
+    return literal;
+}
+
+template <typename T>
+std::vector<proto::plan::GenericValue>
+FloatLiterals(const std::vector<T>& values) {
+    std::vector<proto::plan::GenericValue> literals;
+    for (T value : values) {
+        literals.push_back(FloatLiteral(value));
+    }
+    return literals;
+}
+
+template <typename T>
+Array
+FloatArray(const std::vector<T>& values) {
+    ScalarFieldProto scalar;
+    if constexpr (std::is_same_v<T, float>) {
+        scalar.mutable_float_data()->mutable_data()->Assign(values.begin(),
+                                                            values.end());
+    } else {
+        scalar.mutable_double_data()->mutable_data()->Assign(values.begin(),
+                                                             values.end());
+    }
+    return Array(scalar);
+}
+
+expr::TypedExprPtr
+NegateFloatFilter(const expr::TypedExprPtr& expression) {
+    return std::make_shared<expr::LogicalUnaryExpr>(
+        expr::LogicalUnaryExpr::OpType::LogicalNot, expression);
+}
+
+constexpr std::array kFloatComparisonOps{proto::plan::Equal,
+                                         proto::plan::NotEqual,
+                                         proto::plan::LessThan,
+                                         proto::plan::LessEqual,
+                                         proto::plan::GreaterThan,
+                                         proto::plan::GreaterEqual};
+
+template <typename T>
+void
+CheckOrdinaryArraySortedNaNContainsMatchesRaw() {
+    const DataType type =
+        std::is_same_v<T, float> ? DataType::FLOAT : DataType::DOUBLE;
+    SCOPED_TRACE(std::to_string(static_cast<int>(type)));
+    auto schema = std::make_shared<Schema>();
+    auto pk = schema->AddDebugField("id", DataType::INT64);
+    auto fid =
+        schema->AddDebugField("tags", DataType::ARRAY, type, true, false);
+    schema->set_primary_field_id(pk);
+    const T nan = std::numeric_limits<T>::quiet_NaN();
+    std::vector<std::vector<T>> rows{
+        {nan}, {3}, {nan, 3}, {3}, {}, {9}, {3}, {}};
+    for (size_t i = 0; i < 70; ++i) {
+        rows.back().push_back(static_cast<T>(i));
+    }
+    const int64_t n = rows.size();
+    std::vector<Array> arrays;
+    for (const auto& row : rows) {
+        arrays.push_back(FloatArray(row));
+    }
+    const uint8_t valid_bitmap = 0xbf;
+    auto field_data = storage::CreateFieldData(DataType::ARRAY, type, true);
+    field_data->FillFieldData(arrays.data(), &valid_bitmap, n, 0);
+    auto [raw_segment, index_segment] =
+        MakeSortedScanSegments(schema, fid, field_data, false);
+    ASSERT_TRUE(index_segment->HasIndex(fid));
+    ASSERT_FALSE(raw_segment->HasIndex(fid));
+
+    const expr::ColumnInfo column(fid, DataType::ARRAY, type, {}, true);
+    const expr::ColumnInfo first_element(
+        fid, DataType::ARRAY, type, {"0"}, true);
+    auto check = [&](const expr::TypedExprPtr& expression,
+                     auto predicate,
+                     bool element_access = false,
+                     bool null_operator = false) {
+        SCOPED_TRACE(expression->ToString());
+        auto plan = std::make_shared<plan::FilterBitsNode>(DEFAULT_PLANNODE_ID,
+                                                           expression);
+        for (const auto* segment : {raw_segment.get(), index_segment.get()}) {
+            auto result = milvus::test::gen_filter_res(
+                plan.get(), segment, n, MAX_TIMESTAMP);
+            ASSERT_EQ(result->size(), n);
+            BitsetTypeView bits(result->GetRawData(), result->size());
+            BitsetTypeView valid(result->GetValidRawData(), result->size());
+            for (size_t row = 0; row < rows.size(); ++row) {
+                const bool source_valid = (valid_bitmap >> row) & 1;
+                const bool expected_valid =
+                    null_operator ||
+                    (source_valid && (!element_access || !rows[row].empty()));
+                EXPECT_EQ(valid[row], expected_valid) << "row " << row;
+                EXPECT_EQ(bits[row],
+                          expected_valid && predicate(rows[row], source_valid))
+                    << "row " << row;
+            }
+        }
+    };
+
+    std::vector<std::vector<T>> target_sets{
+        {}, {3}, {9}, {3, 9}, {nan}, {3, nan}};
+    std::vector<T> large_targets;
+    for (size_t i = 0; i < 64; ++i) {
+        large_targets.push_back(static_cast<T>(i));
+    }
+    target_sets.push_back(large_targets);
+    large_targets.push_back(64);
+    target_sets.push_back(large_targets);
+    for (auto op : {proto::plan::JSONContainsExpr_JSONOp_ContainsAny,
+                    proto::plan::JSONContainsExpr_JSONOp_ContainsAll}) {
+        for (const auto& targets : target_sets) {
+            auto contains_expr = std::make_shared<expr::JsonContainsExpr>(
+                column, op, true, FloatLiterals(targets));
+            auto matches = [&](const std::vector<T>& row, bool) {
+                auto contains = [&](T target) {
+                    return SqlFloatContains(row, target);
+                };
+                return op == proto::plan::JSONContainsExpr_JSONOp_ContainsAll
+                           ? std::all_of(
+                                 targets.begin(), targets.end(), contains)
+                           : std::any_of(
+                                 targets.begin(), targets.end(), contains);
+            };
+            check(contains_expr, matches);
+            check(NegateFloatFilter(contains_expr),
+                  [&](const std::vector<T>& row, bool valid) {
+                      return !matches(row, valid);
+                  });
+        }
+    }
+
+    const auto three = FloatLiteral(3), nine = FloatLiteral(9),
+               two = FloatLiteral(2);
+
+    for (T query_target : {T(3), nan}) {
+        for (auto op : kFloatComparisonOps) {
+            check(
+                std::make_shared<expr::UnaryRangeFilterExpr>(
+                    first_element, op, FloatLiteral(query_target)),
+                [=](const std::vector<T>& row, bool) {
+                    return SqlFloatMatches(row[0], query_target, op);
+                },
+                true);
+        }
+    }
+    auto terms = std::make_shared<expr::TermFilterExpr>(
+        first_element, std::vector<proto::plan::GenericValue>{three, nine});
+    auto member = [](const std::vector<T>& row, bool) {
+        return SqlFloatContains(std::vector<T>{T(3), T(9)}, row[0]);
+    };
+    check(terms, member, true);
+    check(
+        NegateFloatFilter(terms),
+        [&](const std::vector<T>& row, bool valid) {
+            return !member(row, valid);
+        },
+        true);
+    check(
+        std::make_shared<expr::BinaryRangeFilterExpr>(
+            first_element, three, nine, true, false),
+        [](const std::vector<T>& row, bool) {
+            return SqlFloatComparison(row[0], T(3)) >= 0 &&
+                   SqlFloatComparison(row[0], T(9)) < 0;
+        },
+        true);
+    for (auto op : {proto::plan::Equal, proto::plan::NotEqual}) {
+        check(
+            std::make_shared<expr::BinaryArithOpEvalRangeExpr>(
+                first_element, op, proto::plan::Add, three, two),
+            [=](const std::vector<T>& row, bool) {
+                return SqlFloatMatches(row[0] + T(2), T(3), op);
+            },
+            true);
+    }
+
+    check(std::make_shared<expr::TermFilterExpr>(
+              column, FloatLiterals(std::vector<T>{nan}), true),
+          [](const std::vector<T>& row, bool) {
+              return std::any_of(row.begin(), row.end(), [](T value) {
+                  return std::isnan(value);
+              });
+          });
+    proto::plan::GenericValue array_three, array_nine;
+    for (auto* value : {&array_three, &array_nine}) {
+        value->mutable_array_val()->set_same_type(true);
+        value->mutable_array_val()->add_array()->set_float_val(
+            value == &array_three ? 3 : 9);
+    }
+    auto equals_three = std::make_shared<expr::UnaryRangeFilterExpr>(
+        column, proto::plan::Equal, array_three);
+    auto same_array = [](const std::vector<T>& row, bool) {
+        return row.size() == 1 && row[0] == T(3);
+    };
+    check(equals_three, same_array);
+    check(std::make_shared<expr::UnaryRangeFilterExpr>(
+              column, proto::plan::NotEqual, array_three),
+          [&](const std::vector<T>& row, bool valid) {
+              return !same_array(row, valid);
+          });
+    // Whole-array IN is normalized by the Go rewriter to equality OR branches.
+    auto array_in = std::make_shared<expr::LogicalBinaryExpr>(
+        expr::LogicalBinaryExpr::OpType::Or,
+        equals_three,
+        std::make_shared<expr::UnaryRangeFilterExpr>(
+            column, proto::plan::Equal, array_nine));
+    auto array_member = [](const std::vector<T>& row, bool) {
+        return row.size() == 1 && (row[0] == T(3) || row[0] == T(9));
+    };
+    check(array_in, array_member);
+    check(NegateFloatFilter(array_in),
+          [&](const std::vector<T>& row, bool valid) {
+              return !array_member(row, valid);
+          });
+    proto::plan::GenericValue array_nan;
+    array_nan.mutable_array_val()->set_same_type(true);
+    array_nan.mutable_array_val()->add_array()->set_float_val(nan);
+    check(std::make_shared<expr::UnaryRangeFilterExpr>(
+              column, proto::plan::Equal, array_nan),
+          [](const std::vector<T>& row, bool) {
+              return row.size() == 1 && std::isnan(row[0]);
+          });
+    proto::plan::GenericValue length;
+    length.set_int64_val(2);
+    check(std::make_shared<expr::BinaryArithOpEvalRangeExpr>(
+              column,
+              proto::plan::Equal,
+              proto::plan::ArrayLength,
+              length,
+              length),
+          [](const std::vector<T>& row, bool) { return row.size() == 2; });
+    check(
+        std::make_shared<expr::NullExpr>(column,
+                                         proto::plan::NullExpr_NullOp_IsNull),
+        [](const std::vector<T>&, bool valid) { return !valid; },
+        false,
+        true);
+    check(
+        std::make_shared<expr::NullExpr>(
+            column, proto::plan::NullExpr_NullOp_IsNotNull),
+        [](const std::vector<T>&, bool valid) { return valid; },
+        false,
+        true);
+}
+
+}  // namespace
+
+TEST(Expr, OrdinaryArraySortedNaNContainsMatchesRaw) {
+    CheckOrdinaryArraySortedNaNContainsMatchesRaw<float>();
+    CheckOrdinaryArraySortedNaNContainsMatchesRaw<double>();
+}
+
+namespace {
+
+template <typename T>
+void
+CheckScalarSortedNaNOperatorsMatchRawSQL() {
+    const DataType type =
+        std::is_same_v<T, float> ? DataType::FLOAT : DataType::DOUBLE;
+    SCOPED_TRACE(std::to_string(static_cast<int>(type)));
+    auto schema = std::make_shared<Schema>();
+    auto pk = schema->AddDebugField("id", DataType::INT64);
+    auto fid = schema->AddDebugField("value", type, true);
+    using Peer = std::conditional_t<std::is_same_v<T, float>, double, float>;
+    const DataType peer_type =
+        std::is_same_v<Peer, float> ? DataType::FLOAT : DataType::DOUBLE;
+    auto peer_fid = schema->AddDebugField("peer", peer_type, false);
+    schema->set_primary_field_id(pk);
+    constexpr size_t n = 96;
+    const T nan = std::numeric_limits<T>::quiet_NaN();
+    std::vector<T> rows(n);
+    std::vector<uint8_t> validity((n + 7) / 8, 0);
+    for (size_t row = 0; row < n; ++row) {
+        const T pattern[] = {nan,
+                             T(3),
+                             T(9),
+                             -std::numeric_limits<T>::infinity(),
+                             std::numeric_limits<T>::infinity(),
+                             -T(0),
+                             T(0),
+                             -nan};
+        rows[row] = pattern[row % 8];
+        if (row % 3 != 2) {
+            validity[row / 8] |= uint8_t(1) << (row % 8);
+        }
+    }
+    auto field_data = storage::CreateFieldData(type, DataType::NONE, true);
+    field_data->FillFieldData(rows.data(), validity.data(), n, 0);
+    auto [raw_segment, index_segment] =
+        MakeSortedScanSegments(schema, fid, field_data, false);
+    // The peer stays on the raw side so indexed comparisons cross both
+    // a value reader and an ordinary column. Cover NaN on either side.
+    auto peer_value = [](T source) -> Peer {
+        if (std::isnan(source)) {
+            return std::numeric_limits<Peer>::infinity();
+        }
+        if (source == T(3)) {
+            return -std::numeric_limits<Peer>::quiet_NaN();
+        }
+        return static_cast<Peer>(source);
+    };
+    std::vector<Peer> peers;
+    std::transform(
+        rows.begin(), rows.end(), std::back_inserter(peers), peer_value);
+    auto peer_data = storage::CreateFieldData(peer_type, DataType::NONE, false);
+    peer_data->FillFieldData(peers.data(), n);
+    auto cm = storage::RemoteChunkManagerSingleton::GetInstance()
+                  .GetRemoteChunkManager();
+    auto info = PrepareSingleFieldInsertBinlog(kCollectionID,
+                                               kPartitionID,
+                                               kSegmentID,
+                                               peer_fid.get(),
+                                               {peer_data},
+                                               cm);
+    raw_segment->LoadFieldData(info);
+    index_segment->LoadFieldData(info);
+    const expr::ColumnInfo column(fid, type, {}, true);
+    auto check = [&](const expr::TypedExprPtr& expression,
+                     auto predicate,
+                     bool null_operator = false) {
+        auto plan = std::make_shared<plan::FilterBitsNode>(DEFAULT_PLANNODE_ID,
+                                                           expression);
+        // Use real physical expression dispatch: contiguous SIMD batches,
+        // out-of-order offsets, and a prefilter bitmap containing both NaN
+        // and finite rows. Do not inspect unselected bitmap entries.
+        FixedVector<int32_t> offsets(n);
+        for (size_t i = 0; i < n; ++i) {
+            offsets[i] = static_cast<int32_t>(n - 1 - i);
+        }
+        for (int mode = 0; mode < 3; ++mode) {
+            SCOPED_TRACE(expression->ToString() + " mode " +
+                         std::to_string(mode));
+            auto evaluate = [&](const SegmentInternalInterface* segment) {
+                if (mode != 2) {
+                    return milvus::test::gen_filter_res(
+                        plan.get(),
+                        segment,
+                        n,
+                        MAX_TIMESTAMP,
+                        mode == 1 ? &offsets : nullptr);
+                }
+                auto query_context = std::make_shared<exec::QueryContext>(
+                    DEAFULT_QUERY_ID, segment, n, MAX_TIMESTAMP);
+                query_context->set_read_snapshot(
+                    segment->CaptureReadSnapshot());
+                exec::ExecContext exec_context(query_context.get());
+                exec::ExprSet expressions({expression}, &exec_context);
+                exec::EvalCtx eval_context(&exec_context);
+                TargetBitmap mask(n, false);
+                for (size_t i = 0; i < n; ++i) {
+                    mask[i] = i % 2 == 0;
+                }
+                eval_context.set_bitmap_input(std::move(mask));
+                std::vector<VectorPtr> results;
+                expressions.Eval(0, 1, true, eval_context, results);
+                return GetColumnVectorForTest(results.at(0));
+            };
+            for (const auto* segment :
+                 {raw_segment.get(), index_segment.get()}) {
+                SCOPED_TRACE(segment == raw_segment.get() ? "raw" : "index");
+                auto result = evaluate(segment);
+                ASSERT_EQ(result->size(), n);
+                BitsetTypeView bits(result->GetRawData(), result->size());
+                BitsetTypeView valid(result->GetValidRawData(), result->size());
+                for (size_t i = 0; i < n; ++i) {
+                    if (mode == 2 && i % 2 != 0) {
+                        continue;
+                    }
+                    const size_t row = mode == 1 ? offsets[i] : i;
+                    const bool source_valid = row % 3 != 2;
+                    const bool expected_valid = null_operator || source_valid;
+                    EXPECT_EQ(
+                        bits[i],
+                        expected_valid && predicate(rows[row], source_valid))
+                        << "row " << row;
+                    EXPECT_EQ(valid[i], expected_valid)
+                        << "validity row " << row;
+                }
+            }
+        }
+    };
+
+    for (T target : {T(3),
+                     T(9),
+                     nan,
+                     std::numeric_limits<T>::infinity(),
+                     -std::numeric_limits<T>::infinity(),
+                     T(0)}) {
+        const auto value = FloatLiteral(target);
+        for (auto op : kFloatComparisonOps) {
+            auto unary =
+                std::make_shared<expr::UnaryRangeFilterExpr>(column, op, value);
+            check(unary, [op, target](T source, bool) {
+                return SqlFloatMatches(source, target, op);
+            });
+            check(NegateFloatFilter(unary), [op, target](T source, bool) {
+                return !SqlFloatMatches(source, target, op);
+            });
+        }
+        auto terms = std::make_shared<expr::TermFilterExpr>(
+            column, std::vector<proto::plan::GenericValue>{value});
+        check(terms, [target](T source, bool) {
+            return SqlFloatComparison(source, target) == 0;
+        });
+        check(NegateFloatFilter(terms), [target](T source, bool) {
+            return !(SqlFloatComparison(source, target) == 0);
+        });
+    }
+    const auto lower = FloatLiteral(3);
+    for (T bound : {T(9), nan}) {
+        const auto upper = FloatLiteral(bound);
+        for (bool lower_inclusive : {false, true}) {
+            for (bool upper_inclusive : {false, true}) {
+                check(
+                    std::make_shared<expr::BinaryRangeFilterExpr>(
+                        column, lower, upper, lower_inclusive, upper_inclusive),
+                    [=](T source, bool) {
+                        return (lower_inclusive
+                                    ? SqlFloatComparison(source, T(3)) >= 0
+                                    : SqlFloatComparison(source, T(3)) > 0) &&
+                               (upper_inclusive
+                                    ? SqlFloatComparison(source, bound) <= 0
+                                    : SqlFloatComparison(source, bound) < 0);
+                    });
+            }
+        }
+    }
+    for (auto op : kFloatComparisonOps) {
+        for (T right_value : {T(2), T(-2), nan}) {
+            for (T query_value : {T(3),
+                                  nan,
+                                  std::numeric_limits<T>::max(),
+                                  std::numeric_limits<T>::infinity()}) {
+                for (auto arithmetic : {proto::plan::Add,
+                                        proto::plan::Sub,
+                                        proto::plan::Mul,
+                                        proto::plan::Div}) {
+                    check(std::make_shared<expr::BinaryArithOpEvalRangeExpr>(
+                              column,
+                              op,
+                              arithmetic,
+                              FloatLiteral(query_value),
+                              FloatLiteral(right_value)),
+                          [=](T source, bool) {
+                              T result = source;
+                              switch (arithmetic) {
+                                  case proto::plan::Add:
+                                      result += right_value;
+                                      break;
+                                  case proto::plan::Sub:
+                                      result -= right_value;
+                                      break;
+                                  case proto::plan::Mul:
+                                      result *= right_value;
+                                      break;
+                                  case proto::plan::Div:
+                                      result /= right_value;
+                                      break;
+                                  default:
+                                      break;
+                              }
+                              return SqlFloatMatches(result, query_value, op);
+                          });
+                }
+            }
+        }
+        // A physical field-to-field comparison deliberately bypasses parser
+        // simplification and exercises NaN on both operands.
+        check(std::make_shared<expr::CompareExpr>(fid, fid, type, type, op),
+              [=](T source, bool) {
+                  return SqlFloatMatches(source, source, op);
+              });
+        check(std::make_shared<expr::CompareExpr>(
+                  fid, peer_fid, type, peer_type, op),
+              [=](T source, bool) {
+                  return SqlFloatMatches(
+                      static_cast<double>(source),
+                      static_cast<double>(peer_value(source)),
+                      op);
+              });
+    }
+    check(
+        std::make_shared<expr::NullExpr>(column,
+                                         proto::plan::NullExpr_NullOp_IsNull),
+        [](T, bool valid) { return !valid; },
+        true);
+    check(
+        std::make_shared<expr::NullExpr>(
+            column, proto::plan::NullExpr_NullOp_IsNotNull),
+        [](T, bool valid) { return valid; },
+        true);
+}
+
+}  // namespace
+
+TEST(Expr, ScalarSortedNaNOperatorsMatchRawSQL) {
+    CheckScalarSortedNaNOperatorsMatchRawSQL<float>();
+    CheckScalarSortedNaNOperatorsMatchRawSQL<double>();
+}
+
+namespace {
+
+template <typename T>
+void
+CheckStructSortedSourceNaNIn() {
+    const DataType type =
+        std::is_same_v<T, float> ? DataType::FLOAT : DataType::DOUBLE;
+    auto schema = std::make_shared<Schema>();
+    auto pk = schema->AddDebugField("id", DataType::INT64);
+    auto fid = schema->AddDebugArrayField("objects[score]", type, false);
+    schema->set_primary_field_id(pk);
+    const T nan = std::numeric_limits<T>::quiet_NaN();
+    const std::vector<std::vector<T>> rows{
+        {nan, T(3)}, {}, {T(7), nan, T(3)}, {T(0), T(9), T(3)}, {nan}};
+    std::vector<Array> arrays;
+    std::vector<T> elements;
+    for (const auto& row : rows) {
+        arrays.push_back(FloatArray(row));
+        elements.insert(elements.end(), row.begin(), row.end());
+    }
+    auto field_data = storage::CreateFieldData(DataType::ARRAY, type, false);
+    field_data->FillFieldData(arrays.data(), rows.size());
+    auto [raw_segment, index_segment] =
+        MakeSortedScanSegments(schema, fid, field_data, true);
+    ASSERT_TRUE(index_segment->HasIndex(fid));
+    ASSERT_FALSE(raw_segment->HasIndex(fid));
+    ASSERT_NE(raw_segment->GetStructElementOffsets(fid), nullptr);
+    EXPECT_EQ(raw_segment->GetStructElementOffsets(fid)->GetTotalElementCount(),
+              elements.size());
+    expr::ColumnInfo column(fid, DataType::ARRAY, type);
+    column.element_level_ = true;
+    auto check = [&](const expr::TypedExprPtr& expression,
+                     size_t expected_size,
+                     auto expected) {
+        auto plan = std::make_shared<plan::FilterBitsNode>(DEFAULT_PLANNODE_ID,
+                                                           expression);
+        for (const auto* segment : {raw_segment.get(), index_segment.get()}) {
+            SCOPED_TRACE(segment == raw_segment.get() ? "raw" : "index");
+            auto result = milvus::test::gen_filter_res(
+                plan.get(), segment, rows.size(), MAX_TIMESTAMP);
+            ASSERT_EQ(result->size(), expected_size);
+            BitsetTypeView bits(result->GetRawData(), result->size());
+            BitsetTypeView valid(result->GetValidRawData(), result->size());
+            for (size_t i = 0; i < expected_size; ++i) {
+                EXPECT_EQ(bits[i], expected(i)) << "row/element " << i;
+                EXPECT_TRUE(valid[i]) << "row/element " << i;
+            }
+        }
+    };
+    std::vector<std::vector<T>> target_sets{
+        {}, {T(3)}, {T(0), T(3), T(7)}, {nan}, {T(3), nan}};
+    std::vector<T> large_targets;
+    for (int i = 0; i < 129; ++i) {
+        large_targets.push_back(T(i));
+    }
+    target_sets.push_back(std::move(large_targets));
+    for (const auto& targets : target_sets) {
+        auto terms = std::make_shared<expr::TermFilterExpr>(
+            column, FloatLiterals(targets));
+        for (const bool negated : {false, true}) {
+            SCOPED_TRACE("type " + std::to_string(static_cast<int>(type)) +
+                         " targets " + std::to_string(targets.size()) +
+                         " negated " + std::to_string(negated));
+            auto expression = negated ? NegateFloatFilter(terms) : terms;
+            auto matches = [&](T value) {
+                const bool hit = SqlFloatContains(targets, value);
+                return negated ? !hit : hit;
+            };
+            check(expression, elements.size(), [&](size_t i) {
+                return matches(elements[i]);
+            });
+            if (targets.size() == 1) {
+                for (auto match_type :
+                     {expr::MatchType::MatchAny, expr::MatchType::MatchAll}) {
+                    auto match = std::make_shared<expr::MatchExpr>(
+                        "objects", match_type, 0, expression);
+                    check(match, rows.size(), [&](size_t row) {
+                        return match_type == expr::MatchType::MatchAny
+                                   ? std::any_of(rows[row].begin(),
+                                                 rows[row].end(),
+                                                 matches)
+                                   : std::all_of(rows[row].begin(),
+                                                 rows[row].end(),
+                                                 matches);
+                    });
+                }
+            }
+        }
+    }
+}
+
+}  // namespace
+
+TEST(Expr, StructSortedSourceNaNInMatchesRaw) {
+    CheckStructSortedSourceNaNIn<float>();
+    CheckStructSortedSourceNaNIn<double>();
+}
+
+TEST(Expr, BsonNumericNaNContainsAllUsesScalarEquality) {
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    std::array<index::BsonDocument, 3> arrays;
+    BSON_APPEND_DOUBLE(arrays[0].get(), "0", nan);
+    BSON_APPEND_INT64(arrays[0].get(), "1", 3);
+    BSON_APPEND_INT64(arrays[1].get(), "0", 3);
+    BSON_APPEND_DOUBLE(arrays[2].get(), "0", -nan);
+    BSON_APPEND_INT64(arrays[2].get(), "1", 3);
+    std::array<std::string_view, 3> values;
+    for (size_t i = 0; i < arrays.size(); ++i) {
+        values[i] =
+            std::string_view(reinterpret_cast<const char*>(arrays[i].data()),
+                             arrays[i].length());
+    }
+    const std::set<double, ScalarLessThan<double>> targets{3, nan};
+    exec::ShreddingArrayBsonContainsAllExecutor<double> executor(targets);
+    TargetBitmap result(values.size(), false);
+    TargetBitmap valid(values.size(), true);
+    executor(values.data(),
+             {},
+             values.size(),
+             TargetBitmapView(result),
+             TargetBitmapView(valid));
+    EXPECT_TRUE(result[0]);
+    EXPECT_FALSE(result[1]);
+    EXPECT_TRUE(result[2]);
+    for (size_t i = 0; i < values.size(); ++i) {
+        EXPECT_TRUE(valid[i]);
+    }
+}
+
+TEST(Expr, LiteralNaNInArrayIgnoresInvalidMemberPayload) {
+    for (auto type : {DataType::FLOAT, DataType::DOUBLE}) {
+        auto schema = std::make_shared<Schema>();
+        auto pk = schema->AddDebugField("id", DataType::INT64);
+        auto fid =
+            schema->AddDebugField("values", DataType::ARRAY, type, true, true);
+        schema->set_primary_field_id(pk);
+        // Send [NULL], [NaN] and a NULL row through the normal growing
+        // writer. The null member carries a NaN payload to catch mask errors.
+        constexpr int64_t n = 3;
+        auto insert = std::make_shared<InsertRecordProto>();
+        insert->set_num_rows(n);
+        auto* ids = insert->add_fields_data();
+        ids->set_field_id(pk.get());
+        ids->set_type(proto::schema::DataType::Int64);
+        auto* field = insert->add_fields_data();
+        field->set_field_id(fid.get());
+        field->set_type(proto::schema::DataType::Array);
+        auto* rows = field->mutable_scalars()->mutable_array_data();
+        rows->set_element_type(static_cast<proto::schema::DataType>(type));
+        for (int i = 0; i < n; ++i) {
+            ids->mutable_scalars()->mutable_long_data()->add_data(i);
+            field->mutable_scalars()->add_valid_data(i != 2);
+            auto* member = rows->add_data();
+            if (type == DataType::FLOAT) {
+                auto* values = member->mutable_float_data();
+                if (i != 2) {
+                    values->add_data(std::numeric_limits<float>::quiet_NaN());
+                }
+            } else {
+                auto* values = member->mutable_double_data();
+                if (i != 2) {
+                    values->add_data(std::numeric_limits<double>::quiet_NaN());
+                }
+            }
+            if (i != 2) {
+                member->add_valid_data(i == 1);
+            }
+        }
+        auto segment = CreateGrowingSegment(schema, empty_index_meta);
+        std::array<int64_t, n> row_ids{0, 1, 2};
+        std::array<Timestamp, n> timestamps{1, 2, 3};
+        auto offset = segment->PreInsert(n);
+        segment->Insert(offset, n, row_ids.data(), timestamps.data(), insert);
+        const auto nan = FloatLiteral(std::numeric_limits<double>::quiet_NaN());
+        const expr::ColumnInfo column(fid, DataType::ARRAY, type, {}, true);
+        const expr::ColumnInfo member(fid, DataType::ARRAY, type, {"0"}, true);
+        const auto two = FloatLiteral(2);
+        std::vector<std::pair<expr::TypedExprPtr, bool>> expressions{
+            {std::make_shared<expr::TermFilterExpr>(
+                 column, std::vector<proto::plan::GenericValue>{nan}, true),
+             false},
+            {std::make_shared<expr::TermFilterExpr>(
+                 member, std::vector<proto::plan::GenericValue>{nan}),
+             true},
+            {std::make_shared<expr::UnaryRangeFilterExpr>(
+                 member, proto::plan::Equal, nan),
+             true},
+            {std::make_shared<expr::BinaryRangeFilterExpr>(
+                 member, nan, nan, true, true),
+             true},
+            {std::make_shared<expr::BinaryArithOpEvalRangeExpr>(
+                 member, proto::plan::Equal, proto::plan::Add, nan, two),
+             true},
+            {std::make_shared<expr::JsonContainsExpr>(
+                 column,
+                 proto::plan::JSONContainsExpr_JSONOp_ContainsAny,
+                 true,
+                 std::vector<proto::plan::GenericValue>{nan}),
+             false},
+            {std::make_shared<expr::JsonContainsExpr>(
+                 column,
+                 proto::plan::JSONContainsExpr_JSONOp_ContainsAll,
+                 true,
+                 std::vector<proto::plan::GenericValue>{nan}),
+             false},
+        };
+        proto::plan::GenericValue array_nan;
+        array_nan.mutable_array_val()->set_same_type(true);
+        *array_nan.mutable_array_val()->add_array() = nan;
+        auto check = [&](const expr::TypedExprPtr& expression,
+                         bool first_match,
+                         bool first_valid,
+                         bool second_match = true) {
+            SCOPED_TRACE(expression->ToString());
+            auto plan = std::make_shared<plan::FilterBitsNode>(
+                DEFAULT_PLANNODE_ID, expression);
+            auto result = milvus::test::gen_filter_res(
+                plan.get(), segment.get(), n, MAX_TIMESTAMP);
+            BitsetTypeView bits(result->GetRawData(), result->size());
+            BitsetTypeView valid(result->GetValidRawData(), result->size());
+            EXPECT_EQ(bits[0], first_match);
+            EXPECT_EQ(bits[1], second_match);
+            EXPECT_FALSE(bits[2]);
+            EXPECT_EQ(valid[0], first_valid);
+            EXPECT_TRUE(valid[1]);
+            EXPECT_FALSE(valid[2]);
+        };
+        for (auto op : {proto::plan::Equal, proto::plan::NotEqual}) {
+            check(std::make_shared<expr::UnaryRangeFilterExpr>(
+                      column, op, array_nan),
+                  op == proto::plan::NotEqual,
+                  true,
+                  op == proto::plan::Equal);
+        }
+        for (const auto& [expression, element_access] : expressions) {
+            check(expression, false, !element_access);
+        }
     }
 }

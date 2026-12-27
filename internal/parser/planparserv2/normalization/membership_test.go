@@ -158,6 +158,20 @@ func TestNormalizeNonMergeableMembership(t *testing.T) {
 	}
 }
 
+func TestNormalizeFloatTermsCoalesceNaNsAndSignedZeros(t *testing.T) {
+	for _, fieldType := range []schemapb.DataType{schemapb.DataType_Float, schemapb.DataType_Double} {
+		col := &planpb.ColumnInfo{FieldId: 111, DataType: fieldType}
+		in := term(col, floating(math.NaN()), floating(0), floating(math.Inf(1)),
+			floating(math.Float64frombits(0xfff8000000000001)), floating(math.Copysign(0, -1)), floating(math.Inf(-1)))
+		vals := Normalize(in).GetTermExpr().GetValues()
+		require.Len(t, vals, 4)
+		require.Equal(t, math.Inf(-1), vals[0].GetFloatVal())
+		require.Zero(t, vals[1].GetFloatVal())
+		require.Equal(t, math.Inf(1), vals[2].GetFloatVal())
+		require.True(t, math.IsNaN(vals[3].GetFloatVal()))
+	}
+}
+
 func TestNormalizeNaNComparisons(t *testing.T) {
 	col := &planpb.ColumnInfo{FieldId: 104, DataType: schemapb.DataType_Float}
 	eq := func(v float64) *planpb.Expr { return comparison(col, planpb.OpType_Equal, floating(v)) }

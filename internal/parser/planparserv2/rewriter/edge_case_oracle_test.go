@@ -36,10 +36,7 @@ func TestRewriterEdgeCaseOracle(t *testing.T) {
 	helper := ecBuildSchemaHelper(t)
 	rows := ecBuildTortureRows()
 
-	// Partition cases cleanly into pure-rewriter suites vs cross-component suites
-	// so `go test ... -run TestRewriterEdgeCaseOracle/Rewriter` runs cleanly even
-	// on branches that have not yet rebased onto #56797 (NaN parser rejection) or
-	// #56798 (exprutil/delete guards).
+	// Keep pure rewrites separate from parser and proxy contracts.
 	var (
 		okEquivCases         []ecCase
 		astInvariantCases    []ecCase
@@ -213,14 +210,14 @@ func TestRewriterEdgeCaseOracle(t *testing.T) {
 	})
 
 	t.Run("CrossComponent", func(t *testing.T) {
-		t.Run("ParserNaNRejection", func(t *testing.T) {
+		t.Run("InvalidNaNParametersAndBounds", func(t *testing.T) {
 			for _, tc := range parserNaNCases {
 				tc := tc
 				t.Run(tc.ID, func(t *testing.T) {
 					tpl := ecBuildTemplateValues(t, tc.TemplateValues)
 					for _, opt := range []bool{false, true} {
 						_, _, err := ecParsePlan(t, helper, tc.Expr, tpl, opt, false)
-						require.Error(t, err, "%s(opt=%v): NaN expression must be rejected: %s", tc.ID, opt, tc.Expr)
+						require.Error(t, err, "%s(opt=%v): invalid NaN parameter or reversed bound must be rejected: %s", tc.ID, opt, tc.Expr)
 					}
 				})
 			}

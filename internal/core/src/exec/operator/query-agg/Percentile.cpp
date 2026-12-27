@@ -11,11 +11,11 @@
 #include "Percentile.h"
 
 #include <algorithm>
+#include <bit>
 #include <climits>
-#include <cmath>
-#include <limits>
-#include <cstring>
 #include <unordered_map>
+
+#include "common/ScalarComparison.h"
 
 namespace milvus::exec {
 namespace {
@@ -43,15 +43,11 @@ CheckCancelled(const folly::CancellationToken& token) {
     }
 }
 
-// Signed words compare in the same order as the source numbers. Zero has
-// one representation so the group lookup and endpoint equality agree.
+// Match floatWord in internal/agg for both sample ranks and group keys.
+// The sign-bit flip maps unsigned keys to the existing signed wire format.
 int64_t
 FloatingWord(double v) {
-    int64_t bits = 0;
-    if (v != 0) {
-        std::memcpy(&bits, &v, sizeof(bits));
-    }
-    return bits < 0 ? bits ^ INT64_MAX : bits;
+    return std::bit_cast<int64_t>(FloatToSortableKey(v) ^ (uint64_t{1} << 63));
 }
 
 int64_t
@@ -126,11 +122,10 @@ class PercentileAggregate final : public Aggregate {
                         folly::CancellationToken token,
                         std::shared_ptr<const proto::plan::PercentileScan> scan)
         : Aggregate(DataType::NONE),
-          type_(type),
           field_(std::move(field)),
           token_(std::move(token)),
           scan_(std::move(scan)) {
-        CheckType(static_cast<SchemaDataType>(type_));
+        CheckType(static_cast<SchemaDataType>(type));
         if (scan_) {
             for (const auto& target : scan_->targets()) {
                 targets_.emplace(target.group_key(), &target);
@@ -211,7 +206,8 @@ class PercentileAggregate final : public Aggregate {
                 }
             }
             AssertInfo(words.size() <= INT_MAX,
-                       "Percentile state exceeds array size");
+                       "Percentile state exceeds array size for field {}",
+                       field_);
             int64_t empty = 0;
             column->SetValueAt<Array>(
                 row,
@@ -264,14 +260,6 @@ class PercentileAggregate final : public Aggregate {
             if (!state.target)
                 return;
         }
-        if ((type_ == DataType::FLOAT &&
-             !std::isfinite(col.ValueAt<float>(row))) ||
-            (type_ == DataType::DOUBLE &&
-             !std::isfinite(col.ValueAt<double>(row)))) {
-            ThrowInfo(DataFormatBroken,
-                      "Non-finite percentile input in field {}",
-                      field_);
-        }
         const auto word = NumericWord(col, row);
         if (!state.target) {
             state.samples.push_back(word);
@@ -290,7 +278,6 @@ class PercentileAggregate final : public Aggregate {
                 state.edges[i - 1].interior.push_back(word);
         }
     }
-    DataType type_;
     std::string field_;
     folly::CancellationToken token_;
     std::shared_ptr<const proto::plan::PercentileScan> scan_;

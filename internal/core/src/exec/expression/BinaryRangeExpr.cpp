@@ -423,21 +423,8 @@ PhyBinaryRangeFilterExpr::ExecRangeVisitorImplForIndex(OffsetVector* input) {
             return func(reader, val1, val2, lower_inclusive, upper_inclusive);
         };
     if (input != nullptr) {
-        if (cached_result_ == nullptr) {
-            const auto* reader = PredicateReader<ReaderType>();
-            AssertInfo(reader != nullptr, "invalid scalar predicate type");
-            cached_result_ = std::make_shared<TargetBitmap>(
-                execute_sub_batch(reader, val1, val2));
-            cached_valid_result_ = std::make_shared<TargetBitmap>(
-                GetCachedIndexValidBitmap().clone());
-            AssertInfo(
-                cached_result_->size() == static_cast<size_t>(active_count_),
-                "index range result size {} does not match row count {}",
-                cached_result_->size(),
-                active_count_);
-        }
-        return GatherCachedResultByOffsets(
-            *cached_result_, *cached_valid_result_, *input);
+        return GatherIndexPredicateByOffsets<ReaderType>(
+            *input, execute_sub_batch, val1, val2);
     }
     auto res = ProcessIndexChunks<T>(execute_sub_batch, val1, val2);
     AssertInfo(res->size() == real_batch_size,

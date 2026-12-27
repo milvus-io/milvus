@@ -18,6 +18,7 @@
 
 #include <immintrin.h>
 
+#include <limits>
 #include <type_traits>
 
 #include "bitset/common.h"
@@ -66,6 +67,34 @@ struct ComparePredicate<T, CompareOpType::NE> {
     static inline constexpr int value =
         std::is_floating_point_v<T> ? _CMP_NEQ_UQ : _MM_CMPINT_NE;
 };
+
+// A numeric upper bound excludes NaNs, so the ordinary ordered range
+// comparisons cover every lane (also when the lower bound is NaN).
+// Dispatch a scalar NaN upper bound once, outside the SIMD loop.
+template <RangeType Op,
+          template <typename, CompareOpType>
+          class Compare,
+          template <typename, RangeType>
+          class Range,
+          typename T>
+inline bool
+withinRangeNaNUpper(uint8_t* const __restrict out,
+                    const T& lower,
+                    const T* const __restrict values,
+                    size_t size) {
+    constexpr bool inclusive = Range2Compare<Op>::lower == CompareOpType::LE;
+    if constexpr (Range2Compare<Op>::upper == CompareOpType::LE) {
+        // x <= NaN always holds, including for NaNs.
+        constexpr auto cmp = inclusive ? CompareOpType::GE : CompareOpType::GT;
+        return Compare<T, cmp>::op_compare_val(out, values, size, lower);
+    } else {
+        // x < NaN is equivalent to x <= +infinity.
+        constexpr auto closed =
+            inclusive ? RangeType::IncInc : RangeType::ExcInc;
+        return Range<T, closed>::op_within_range_val(
+            out, lower, std::numeric_limits<T>::infinity(), values, size);
+    }
+}
 
 }  // namespace x86
 }  // namespace detail

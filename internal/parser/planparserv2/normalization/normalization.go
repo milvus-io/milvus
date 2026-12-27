@@ -2,7 +2,6 @@
 package normalization
 
 import (
-	"math"
 	"slices"
 	"sort"
 
@@ -86,7 +85,9 @@ func normalizeTermExpr(original *planpb.Expr, term *planpb.TermExpr) *planpb.Exp
 		case typeutil.IsIntegerType(kind) || kind == schemapb.DataType_Timestamptz:
 			term.Values = sortAndDeduplicateNumericValues(term.Values, (*planpb.GenericValue).GetInt64Val)
 		case typeutil.IsFloatingType(kind):
-			term.Values = sortAndDeduplicateNumericValues(term.Values, (*planpb.GenericValue).GetFloatVal)
+			term.Values = sortAndDeduplicateNumericValues(term.Values, func(v *planpb.GenericValue) uint64 {
+				return typeutil.Float64ToSortableUint64(v.GetFloatVal())
+			})
 		case kind == schemapb.DataType_VarChar && columnInfo.GetIsPrimaryKey():
 			// Simple deletes count every supplied ID, but do not require order.
 			term.Values = uniqueStringKeys(term.Values)
@@ -180,9 +181,9 @@ func newTermExpr(col *planpb.ColumnInfo, values []*planpb.GenericValue) *planpb.
 	}
 }
 
-// Keep a missing entry distinct from zero. Parser inputs have already
-// rejected NaN, but keep it last for directly constructed plans.
-func sortAndDeduplicateNumericValues[K int64 | float64](values []*planpb.GenericValue, key func(*planpb.GenericValue) K) []*planpb.GenericValue {
+// Keep a missing entry distinct from zero. Use one key for both ordering
+// and deduplication, so NaN payloads coalesce at the end of a floating list.
+func sortAndDeduplicateNumericValues[K int64 | uint64](values []*planpb.GenericValue, key func(*planpb.GenericValue) K) []*planpb.GenericValue {
 	if len(values) < 2 {
 		return values
 	}
@@ -199,8 +200,7 @@ func sortAndDeduplicateNumericValues[K int64 | float64](values []*planpb.Generic
 		}
 	}
 	sort.Slice(numbers, func(i, j int) bool {
-		x, y := key(numbers[i]), key(numbers[j])
-		return x < y || (math.IsNaN(float64(y)) && !math.IsNaN(float64(x)))
+		return key(numbers[i]) < key(numbers[j])
 	})
 	numbers = slices.CompactFunc(numbers, func(a, b *planpb.GenericValue) bool {
 		return key(a) == key(b)

@@ -57,6 +57,11 @@ func combineVariance(a, b varianceStats) (varianceStats, error) {
 		return b, nil
 	}
 	nt := na + nb
+	// A NaN M2 records a non-finite source value. This is distinct from
+	// +Inf M2 caused by overflow when all source values were finite.
+	if math.IsNaN(a.m2) || math.IsNaN(b.m2) {
+		return varianceStats{count: nt, mean: math.NaN(), m2: math.NaN()}, nil
+	}
 	d := b.mean - a.mean
 	// Multiplying the weight before the second delta avoids premature overflow.
 	m2 := a.m2 + b.m2 + d*(float64(na)*float64(nb)/float64(nt))*d
@@ -109,8 +114,12 @@ func (s *varianceState) update(v BatchView) error {
 		if err != nil {
 			return
 		}
+		sample := varianceStats{count: 1, mean: x}
+		if math.IsNaN(x) || math.IsInf(x, 0) {
+			sample.mean, sample.m2 = math.NaN(), math.NaN()
+		}
 		var next varianceStats
-		next, err = combineVariance(s.stats[g], varianceStats{count: 1, mean: x})
+		next, err = combineVariance(s.stats[g], sample)
 		if err == nil {
 			s.store(g, next)
 		}
@@ -147,7 +156,9 @@ func (c *varianceColumns) at(i int) (varianceStats, error) {
 	if n == 0 {
 		return varianceStats{}, nil
 	}
-	if !validAt(c.mv, i) || !validAt(c.qv, i) || !(c.m2[i] >= 0) {
+	// A non-finite input propagates as a pair of valid NaNs. A lone NaN
+	// M2 with a finite mean is still a malformed partial.
+	if !validAt(c.mv, i) || !validAt(c.qv, i) || c.m2[i] < 0 || (math.IsNaN(c.m2[i]) && !math.IsNaN(c.mean[i])) {
 		return varianceStats{}, merr.WrapErrServiceInternalMsg("invalid variance state")
 	}
 	return varianceStats{count: n, mean: c.mean[i], m2: c.m2[i]}, nil
@@ -191,24 +202,16 @@ func (v *VarianceAggregate) Finalize(input BatchView) (*schemapb.FieldData, erro
 		correction = 1
 	}
 	std := v.op == kStddevPop || v.op == kStddevSamp
-	counts, m2 := c.count, c.m2
-	cv, mv, qv := c.cv, c.mv, c.qv
-	data, valid := make([]float64, len(counts)), make([]bool, len(counts))
-	for i, n := range counts {
-		if n < 0 || !validAt(cv, i) {
-			return nil, merr.WrapErrServiceInternalMsg("invalid variance count")
+	data, valid := make([]float64, len(c.count)), make([]bool, len(c.count))
+	for i := range c.count {
+		stats, err := c.at(i)
+		if err != nil {
+			return nil, err
 		}
-		if n == 0 {
+		if stats.count <= correction {
 			continue
 		}
-		x := m2[i]
-		if !(x >= 0) || !validAt(mv, i) || !validAt(qv, i) {
-			return nil, merr.WrapErrServiceInternalMsg("invalid variance state")
-		}
-		if n == correction {
-			continue
-		}
-		x /= float64(n - correction)
+		x := stats.m2 / float64(stats.count-correction)
 		if std {
 			x = math.Sqrt(x)
 		}

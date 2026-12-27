@@ -116,20 +116,74 @@ func TestBatchOrderedAndNulls(t *testing.T) {
 	}
 }
 
-func TestOrderedNaN(t *testing.T) {
-	c, err := NewCore([]LogicalAggregate{&MinAggregate{}, &MaxAggregate{}})
-	require.NoError(t, err)
-	f := doubleColumn(4)
-	copy(f.GetScalars().GetDoubleData().Data, []float64{1, math.NaN(), math.NaN(), 2})
-	for i := range f.ValidData {
-		f.ValidData[i] = true
+func floatingColumn(t testing.TB, typ schemapb.DataType, values ...float64) *schemapb.FieldData {
+	t.Helper()
+	data := make([]any, len(values))
+	for i, v := range values {
+		if typ == schemapb.DataType_Float {
+			data[i] = float32(v)
+		} else {
+			data[i] = v
+		}
 	}
-	out, err := c.Aggregate(BatchView{columns: []*schemapb.FieldData{f}}, []int{0, 1, 2, 3}, []int{0, 0, 1, 1}, 2)
-	require.NoError(t, err)
-	for _, col := range out {
-		x := col.GetScalars().GetDoubleData().Data
-		require.Equal(t, 1.0, x[0])
-		require.True(t, math.IsNaN(x[1]))
+	return testRawColumn(t, typ, data...)
+}
+
+func floatingValue(f *schemapb.FieldData, row int) float64 {
+	if f.Type == schemapb.DataType_Float {
+		return float64(f.GetScalars().GetFloatData().Data[row])
+	}
+	return f.GetScalars().GetDoubleData().Data[row]
+}
+
+func TestOrderedNaN(t *testing.T) {
+	for _, typ := range []schemapb.DataType{schemapb.DataType_Float, schemapb.DataType_Double} {
+		t.Run(typ.String(), func(t *testing.T) {
+			c, err := NewCore([]LogicalAggregate{
+				&MinAggregate{}, &MaxAggregate{}, &SumAggregate{}, NewAvgAggregate(0, "avg(v)"), &CountAggregate{},
+			})
+			require.NoError(t, err)
+			// NaNs on either side of a number, all-NaN and all-NULL.
+			f := floatingColumn(t, typ, 1, math.NaN(), -math.NaN(), math.Inf(1), math.NaN(), math.NaN())
+			f.ValidData = []bool{true, true, true, true, true, false}
+			out, err := c.Aggregate(BatchView{columns: []*schemapb.FieldData{f}}, []int{0, 1, 2, 3, 4, 5}, []int{0, 0, 1, 1, 2, 3}, 4)
+			require.NoError(t, err)
+			require.Len(t, out, 5)
+			require.Equal(t, typ, out[0].Type)
+			require.Equal(t, typ, out[1].Type)
+			require.Equal(t, 1.0, floatingValue(out[0], 0))
+			require.True(t, math.IsInf(floatingValue(out[0], 1), 1))
+			require.True(t, math.IsNaN(floatingValue(out[0], 2)))
+			for i, col := range out[:4] {
+				require.Equal(t, []bool{true, true, true, false}, col.GetValidData())
+				if i > 0 {
+					for g := 0; g < 3; g++ {
+						require.True(t, math.IsNaN(floatingValue(col, g)))
+					}
+				}
+			}
+			require.Equal(t, []int64{2, 2, 1, 0}, out[4].GetScalars().GetLongData().GetData())
+		})
+	}
+}
+
+func TestVarianceNonFiniteRawSamples(t *testing.T) {
+	for _, op := range []string{kVarPop, kVarSamp, kStddevPop, kStddevSamp} {
+		c, err := NewCore([]LogicalAggregate{newVarianceAggregate(op, 1, op)})
+		require.NoError(t, err)
+		for _, x := range []float64{math.NaN(), math.Inf(-1), math.Inf(1)} {
+			f := floatingColumn(t, schemapb.DataType_Double, 1, x, x, x, 1, x)
+			f.ValidData = []bool{true, true, true, true, true, false}
+			out, err := c.Aggregate(BatchView{columns: []*schemapb.FieldData{f}}, []int{0, 1, 2, 3, 4, 5}, []int{0, 0, 1, 2, 2, 3}, 4)
+			require.NoError(t, err)
+			pop := op == kVarPop || op == kStddevPop
+			require.Equal(t, []bool{true, pop, true, false}, out[0].GetValidData())
+			for i, valid := range out[0].GetValidData() {
+				if valid {
+					require.True(t, math.IsNaN(floatingValue(out[0], i)), "%s, %v, group %d", op, x, i)
+				}
+			}
+		}
 	}
 }
 

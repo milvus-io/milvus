@@ -516,13 +516,13 @@ TEST(PreparedInQueryTest, NumericBoundsPreserveExistingDecisions) {
     EXPECT_FALSE(IntFieldChunkMetrics<int8_t>(10, 20, nullptr)
                      .CanSkipPreparedIn(PreparedInQuery({int64_t{100}})));
 
-    // Leading or trailing NaN must be ignored when computing float bounds, and
-    // a NaN-only list must fail open (false) without producing bounds.
+    // A complete finite chunk can be skipped for a NaN-only query.
+    // NaN is also the upper bound of a mixed list, independent of position.
     const float f_nan = std::numeric_limits<float>::quiet_NaN();
     FloatFieldChunkMetrics<float> float_metrics(0.0f, 10.0f);
-    EXPECT_FALSE(PreparedInQuery({f_nan}).Bounds().has_value());
-    EXPECT_FALSE(float_metrics.CanSkipIn({f_nan}));
-    EXPECT_FALSE(float_metrics.CanSkipPreparedIn(PreparedInQuery({f_nan})));
+    EXPECT_TRUE(PreparedInQuery({f_nan}).Bounds().has_value());
+    EXPECT_TRUE(float_metrics.CanSkipIn({f_nan}));
+    EXPECT_TRUE(float_metrics.CanSkipPreparedIn(PreparedInQuery({f_nan})));
     EXPECT_TRUE(float_metrics.CanSkipIn({f_nan, 20.0f}));
     EXPECT_TRUE(
         float_metrics.CanSkipPreparedIn(PreparedInQuery({f_nan, 20.0f})));
@@ -996,4 +996,110 @@ TEST_F(SkipIndexStatsBuilderTest,
     ASSERT_NE(metrics, nullptr);
     EXPECT_EQ(metrics->GetMetricsType(), FieldChunkMetricsType::NONE);
     EXPECT_FALSE(metrics->CanSkipUnaryRange(OpType::Equal, int32_t(15)));
+}
+
+TEST_F(SkipIndexStatsBuilderTest, RejectsUnorderedParquetFloatBounds) {
+    const auto check = [&]<typename DType>(DataType type) {
+        using T = typename DType::c_type;
+        const T nan = std::numeric_limits<T>::quiet_NaN();
+        const auto node = parquet::schema::PrimitiveNode::Make(
+            "f", parquet::Repetition::OPTIONAL, DType::type_num);
+        parquet::ColumnDescriptor descriptor(node, 1, 0);
+        const auto encode = [](T value) {
+            return std::string(reinterpret_cast<const char*>(&value),
+                               sizeof(value));
+        };
+        for (const auto& [lo, hi] : std::vector<std::pair<T, T>>{
+                 {nan, 7}, {3, nan}, {nan, nan}, {7, 3}}) {
+            // Decode existing footer bytes. Building statistics strips NaNs.
+            auto footer = parquet::Statistics::Make(&descriptor,
+                                                    encode(lo),
+                                                    encode(hi),
+                                                    3,
+                                                    0,
+                                                    0,
+                                                    true,
+                                                    true,
+                                                    false);
+            ASSERT_TRUE(footer->HasMinMax());
+            auto metrics = builder_->Build(type, footer);
+            ASSERT_NE(metrics, nullptr);
+            EXPECT_EQ(metrics->GetMetricsType(), FieldChunkMetricsType::NONE);
+            EXPECT_FALSE(metrics->CanSkipUnaryRange(OpType::Equal, T{3}));
+            EXPECT_FALSE(metrics->CanSkipPreparedIn(PreparedInQuery({T{3}})));
+            EXPECT_FALSE(metrics->CanSkipUnaryRange(OpType::Equal, nan));
+        }
+    };
+    check.template operator()<parquet::FloatType>(DataType::FLOAT);
+    check.template operator()<parquet::DoubleType>(DataType::DOUBLE);
+}
+
+TEST_F(SkipIndexStatsBuilderTest, NaNRowsSurviveRealArrowAndParquetBounds) {
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    const double inf = std::numeric_limits<double>::infinity();
+    const auto node = parquet::schema::PrimitiveNode::Make(
+        "d", parquet::Repetition::OPTIONAL, parquet::Type::DOUBLE);
+    parquet::ColumnDescriptor descriptor(node, 1, 0);
+    for (const auto& values : std::vector<std::vector<double>>{
+             {nan, 3.0}, {3.0, -nan}, {nan, -nan}}) {
+        auto footer = parquet::MakeStatistics<parquet::DoubleType>(
+            &descriptor, arrow::default_memory_pool());
+        footer->Update(values.data(), values.size(), 0);
+        auto from_footer = builder_->Build(DataType::DOUBLE, footer);
+
+        arrow::DoubleBuilder builder;
+        ASSERT_TRUE(builder.AppendValues(values).ok());
+        std::shared_ptr<arrow::Array> array;
+        ASSERT_TRUE(builder.Finish(&array).ok());
+        auto batch = arrow::RecordBatch::Make(
+            arrow::schema({arrow::field("d", arrow::float64())}),
+            values.size(),
+            {array});
+        auto from_data = builder_->Build({batch}, 0, arrow::Type::DOUBLE);
+
+        for (const auto* metrics : {from_footer.get(), from_data.get()}) {
+            ASSERT_NE(metrics, nullptr);
+            EXPECT_FALSE(metrics->CanSkipUnaryRange(OpType::Equal, nan));
+            EXPECT_FALSE(metrics->CanSkipUnaryRange(OpType::GreaterThan, inf));
+            EXPECT_FALSE(metrics->CanSkipBinaryRange(inf, nan, false, true));
+            EXPECT_FALSE(metrics->CanSkipPreparedIn(PreparedInQuery({-nan})));
+            if (values[0] == 3.0 || values[1] == 3.0) {
+                EXPECT_FALSE(metrics->CanSkipUnaryRange(OpType::Equal, 3.0));
+            }
+        }
+    }
+}
+
+TEST(FloatFieldChunkMetricsTest, SqlNaNOrderAndIncompleteParquetBounds) {
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    // Raw statistics include NaN as the maximum, so a finite > predicate
+    // cannot skip a chunk that contains a NaN row.
+    FloatFieldChunkMetrics<double> complete(3.0, nan);
+    EXPECT_FALSE(complete.CanSkipUnaryRange(OpType::GreaterThan, 9.0));
+    EXPECT_FALSE(complete.CanSkipUnaryRange(OpType::Equal, nan));
+    EXPECT_FALSE(complete.CanSkipIn({nan}));
+    EXPECT_TRUE(complete.CanSkipUnaryRange(OpType::LessThan, 3.0));
+    // Parquet min/max may describe [NaN, 3] as [3, 3]. Preserve NaN
+    // candidates, while keeping useful finite equality/range pruning.
+    FloatFieldChunkMetrics<double> incomplete(3.0, 3.0, true);
+    EXPECT_FALSE(incomplete.CanSkipUnaryRange(OpType::GreaterThan, 9.0));
+    EXPECT_FALSE(incomplete.CanSkipUnaryRange(OpType::Equal, nan));
+    EXPECT_FALSE(incomplete.CanSkipPreparedIn(PreparedInQuery({nan})));
+    EXPECT_FALSE(incomplete.CanSkipBinaryRange(9.0, nan, true, true));
+    EXPECT_TRUE(incomplete.CanSkipUnaryRange(OpType::Equal, 9.0));
+    EXPECT_TRUE(incomplete.CanSkipBinaryRange(9.0, 10.0, true, true));
+    auto cloned = incomplete.Clone();
+    EXPECT_FALSE(cloned->CanSkipUnaryRange(OpType::GreaterThan, 9.0));
+}
+
+TEST(FloatFieldChunkMetricsTest, NaNInQueryBoundsNeverPruneMatchingChunk) {
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    const FloatFieldChunkMetrics<double> all_nan(nan, nan);
+    const FloatFieldChunkMetrics<double> all_three(3.0, 3.0);
+    for (const auto& values :
+         std::vector<std::vector<Metrics>>{{nan, 3.0}, {3.0, nan}}) {
+        const PreparedInQuery query(values);
+        EXPECT_FALSE(all_nan.CanSkipPreparedIn(query));
+        EXPECT_FALSE(all_three.CanSkipPreparedIn(query));
+    }
 }

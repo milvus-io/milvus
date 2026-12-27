@@ -1248,7 +1248,7 @@ TEST(JsonNonIndexExistsTest, TestExistsExprSealedNoIndex) {
     }
 }
 
-TEST(JsonIndexNaNTest, TermExprWithNaNUsesIndexForMixedAndRawDataForAllNaN) {
+TEST(JsonIndexNaNTest, TermExprWithNaNUsesIndexAndPreservesValidity) {
     const std::vector<std::string> json_strs = {
         R"({"a": 1.0})",    // 0
         R"({"a": 2.0})",    // 1
@@ -1279,11 +1279,11 @@ TEST(JsonIndexNaNTest, TermExprWithNaNUsesIndexForMixedAndRawDataForAllNaN) {
     InstallJsonConsumerIndex(
         *seg, json_fid, {json_field}, "/a", JsonCastType::FromString("DOUBLE"));
 
-    // Also install an STL_SORT index on nullable DOUBLE (rows: 1.0, 2.0, 3.0,
+    // Also install an STL_SORT index on nullable DOUBLE (rows: 1.0, 2.0, NaN,
     // 4.0, NULL) to verify end-to-end TermExpr with [1.0, NaN] and [NaN, NaN].
     auto f64_field =
         std::make_shared<FieldData<double>>(DataType::DOUBLE, true);
-    const std::array<double, 5> f64_vals{1.0, 2.0, 3.0, 4.0, 0.0};
+    const std::array<double, 5> f64_vals{1.0, 2.0, -nan, 4.0, 0.0};
     const std::array<uint8_t, 1> f64_valid{0x0F};  // row 4 is NULL
     f64_field->FillFieldData(f64_vals.data(), f64_valid.data(), N, 0);
     auto sort_idx = milvus::test::expr_index::BuildIndex(
@@ -1314,8 +1314,8 @@ TEST(JsonIndexNaNTest, TermExprWithNaNUsesIndexForMixedAndRawDataForAllNaN) {
     const std::vector<proto::plan::GenericValue> all_nan_vals{make_double(nan),
                                                               make_double(nan)};
 
-    // JSON path DOUBLE index: [1.0, NaN] stays on ScalarIndex; [NaN, NaN] falls
-    // back to RawData so 3VL UNKNOWN on string/null/missing is preserved.
+    // Both membership lists use the JSON path DOUBLE index. Non-numeric and
+    // missing rows must remain unknown even when the only term is NaN.
     auto jcol = expr::ColumnInfo(json_fid, DataType::JSON, {"a"});
     auto j_mixed =
         std::make_shared<expr::TermFilterExpr>(jcol, mixed_vals, false);
@@ -1354,7 +1354,7 @@ TEST(JsonIndexNaNTest, TermExprWithNaNUsesIndexForMixedAndRawDataForAllNaN) {
                                     N,
                                     0);
         phy.EnsureExecPathDetermined();
-        EXPECT_EQ(phy.GetExecPath(), exec::ExprExecPath::RawData);
+        EXPECT_EQ(phy.GetExecPath(), exec::ExprExecPath::ScalarIndex);
     }
     auto j_all_nan_res = eval_expr(j_all_nan);
     for (int r = 0; r < N; ++r) {
@@ -1376,14 +1376,14 @@ TEST(JsonIndexNaNTest, TermExprWithNaNUsesIndexForMixedAndRawDataForAllNaN) {
     auto d_mixed_res = eval_expr(d_mixed);
     EXPECT_TRUE(d_mixed_res[0]);
     for (int r = 1; r < N; ++r) {
-        EXPECT_FALSE(d_mixed_res[r]) << "row " << r;
+        EXPECT_EQ(d_mixed_res[r], r == 2) << "row " << r;
     }
     auto not_d_mixed = std::make_shared<expr::LogicalUnaryExpr>(
         expr::LogicalUnaryExpr::OpType::LogicalNot, d_mixed);
     auto not_d_mixed_res = eval_expr(not_d_mixed);
     EXPECT_FALSE(not_d_mixed_res[0]);
     EXPECT_TRUE(not_d_mixed_res[1]);
-    EXPECT_TRUE(not_d_mixed_res[2]);
+    EXPECT_FALSE(not_d_mixed_res[2]);
     EXPECT_TRUE(not_d_mixed_res[3]);
     EXPECT_FALSE(not_d_mixed_res[4]);  // SQL NULL
 
@@ -1391,13 +1391,13 @@ TEST(JsonIndexNaNTest, TermExprWithNaNUsesIndexForMixedAndRawDataForAllNaN) {
         std::make_shared<expr::TermFilterExpr>(dcol, all_nan_vals, false);
     auto d_all_nan_res = eval_expr(d_all_nan);
     for (int r = 0; r < N; ++r) {
-        EXPECT_FALSE(d_all_nan_res[r]) << "row " << r;
+        EXPECT_EQ(d_all_nan_res[r], r == 2) << "row " << r;
     }
     auto not_d_all_nan = std::make_shared<expr::LogicalUnaryExpr>(
         expr::LogicalUnaryExpr::OpType::LogicalNot, d_all_nan);
     auto not_d_all_nan_res = eval_expr(not_d_all_nan);
     for (int r = 0; r < 4; ++r) {
-        EXPECT_TRUE(not_d_all_nan_res[r]) << "row " << r;
+        EXPECT_EQ(not_d_all_nan_res[r], r != 2) << "row " << r;
     }
     EXPECT_FALSE(not_d_all_nan_res[4]);  // SQL NULL
 }

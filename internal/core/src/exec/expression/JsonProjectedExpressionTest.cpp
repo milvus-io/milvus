@@ -11,6 +11,7 @@
 
 #include <gtest/gtest.h>
 
+#include <limits>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -407,5 +408,127 @@ TEST(JsonProjectedExpressionTest, StringToDoubleCastReachesExpression) {
         for (auto& id : expect_result) {
             EXPECT_TRUE(result[id]);
         }
+    }
+}
+
+// Regression for #53971. The explicit STRING_TO_DOUBLE index turns a valid
+// JSON string into a numeric NaN. A search for 2 must not match rows 0 or 1.
+TEST(JsonProjectedExpressionTest, SortedStringToDoubleNaNMembership) {
+    const std::vector<std::string> rows{R"({"a":"NaN"})",
+                                        R"({"a":"1"})",
+                                        R"({"a":"2"})",
+                                        R"({"a":null})",
+                                        R"({"a":2})",
+                                        R"({"a":"Nancy"})",
+                                        R"({"a":"nanoseconds"})"};
+    auto schema = std::make_shared<Schema>();
+    auto fid = schema->AddDebugField("json", DataType::JSON);
+    test::expr_index::RawFieldFiles raw_files;
+    auto field = test::expr_index::JsonField(rows);
+    auto info = raw_files.Prepare(fid, {field});
+    const expr::ColumnInfo col(fid, DataType::JSON, {"a"}, true);
+    proto::plan::GenericValue nan, two;
+    nan.set_float_val(-std::numeric_limits<double>::quiet_NaN());
+    two.set_int64_val(2);
+
+    enum class Path { Raw, Double, StringToDouble };
+    for (auto path : {Path::Raw, Path::Double, Path::StringToDouble}) {
+        const bool cast = path == Path::StringToDouble;
+        SCOPED_TRACE(static_cast<int>(path));
+        auto segment = segcore::CreateSealedSegment(schema);
+        segment->LoadFieldData(info);
+        if (path != Path::Raw) {
+            Config params{{JSON_PATH, "/a"}, {JSON_CAST_TYPE, "DOUBLE"}};
+            if (cast) {
+                params[JSON_CAST_FUNCTION] = "STRING_TO_DOUBLE";
+            }
+            auto opened = test::expr_index::BuildIndex(
+                fid, DataType::JSON, index::ASCENDING_SORT, {field}, params);
+            test::expr_index::InstallIndex(
+                *segment, fid, DataType::JSON, std::move(opened));
+        }
+        auto check = [&](const expr::TypedExprPtr& source,
+                         bool hit_nan,
+                         bool hit_two) {
+            SCOPED_TRACE(source->ToString());
+            ASSERT_EQ(test::CanExprExecuteAllAtOnce(
+                          source, segment.get(), rows.size()),
+                      path != Path::Raw);
+            for (bool negate : {false, true}) {
+                expr::TypedExprPtr predicate = source;
+                if (negate) {
+                    predicate = std::make_shared<expr::LogicalUnaryExpr>(
+                        expr::LogicalUnaryExpr::OpType::LogicalNot, source);
+                }
+                auto verify = [&](const ColumnVectorPtr& result,
+                                  const exec::OffsetVector& offsets) {
+                    ASSERT_NE(result, nullptr);
+                    ASSERT_EQ(result->size(), offsets.size());
+                    const BitsetTypeView hits(result->GetRawData(),
+                                              offsets.size());
+                    const BitsetTypeView valid(result->GetValidRawData(),
+                                               offsets.size());
+                    for (size_t i = 0; i < offsets.size(); ++i) {
+                        auto row = offsets[i];
+                        const bool valid_number = row == 4 || (cast && row < 3);
+                        const bool match =
+                            row == 0 ? hit_nan
+                                     : (row == 2 || row == 4) && hit_two;
+                        EXPECT_EQ(valid[i], valid_number) << row;
+                        EXPECT_EQ(hits[i], valid_number && (match != negate))
+                            << row;
+                    }
+                };
+                auto batch = test::EvalExprInBatches(
+                    predicate, segment.get(), rows.size());
+                verify(batch.result, {0, 1, 2, 3, 4, 5, 6});
+
+                // Iterative filtering requests sparse, unordered offsets. Reuse
+                // the same expression to verify repeated batches and duplicates.
+                auto query =
+                    std::make_shared<exec::QueryContext>(DEAFULT_QUERY_ID,
+                                                         segment.get(),
+                                                         rows.size(),
+                                                         MAX_TIMESTAMP);
+                query->set_read_snapshot(segment->CaptureReadSnapshot());
+                exec::ExecContext context(query.get());
+                auto compiled =
+                    exec::CompileExpressions({predicate}, &context, {}, false);
+                ASSERT_TRUE(compiled.front()->SupportOffsetInput());
+                for (auto offsets : {exec::OffsetVector{2, 5, 0, 4},
+                                     exec::OffsetVector{6, 1, 3, 2, 0, 0}}) {
+                    exec::EvalCtx eval(&context, &offsets);
+                    VectorPtr output;
+                    compiled.front()->Eval(eval, output);
+                    verify(std::dynamic_pointer_cast<ColumnVector>(output),
+                           offsets);
+                }
+            }
+        };
+        using Values = std::vector<proto::plan::GenericValue>;
+        check(std::make_shared<expr::TermFilterExpr>(col, Values{two}),
+              false,
+              true);
+        check(std::make_shared<expr::TermFilterExpr>(col, Values{nan}),
+              true,
+              false);
+        proto::plan::GenericValue two_double;
+        two_double.set_float_val(2);
+        check(std::make_shared<expr::TermFilterExpr>(col,
+                                                     Values{two_double, nan}),
+              true,
+              true);
+        check(std::make_shared<expr::UnaryRangeFilterExpr>(
+                  col, proto::plan::Equal, nan),
+              true,
+              false);
+        check(std::make_shared<expr::UnaryRangeFilterExpr>(
+                  col, proto::plan::GreaterThan, two),
+              true,
+              false);
+        check(std::make_shared<expr::BinaryRangeFilterExpr>(
+                  col, two, nan, true, true),
+              true,
+              true);
     }
 }

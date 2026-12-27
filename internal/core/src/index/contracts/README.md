@@ -140,6 +140,12 @@ Rust protobuf once before either reader call; malformed payloads throw there.
 
 ## Coordinates, values, and JSON
 
+- Floating scalar comparison uses one total order: all NaNs are equal and greater
+  than positive infinity, while negative and positive zero are equal. Floating
+  grouping hashes follow the same equivalence classes. Both contiguous and
+  blocked layouts keep the existing engine versions. Rebuild any old index
+  that may have omitted NaNs or encoded them as different terms.
+
 - For a nested index, `CoordDomain()` is `Element`, and `Count()` counts elements rather than rows.
   The index holds no column offsets and does not fold element hits into rows; the execution layer
   uses the column offsets to perform the projection and preserves the validity of each nullable

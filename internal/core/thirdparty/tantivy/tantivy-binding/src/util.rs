@@ -14,6 +14,19 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path};
 use tantivy::{directory::MmapDirectory, Index};
 
+/// All NaNs use the greatest sortable Tantivy key (u64::MAX); zeros share +0.
+/// Keep the same representation at document and query construction boundaries.
+#[inline]
+pub fn canonical_f64(value: f64) -> f64 {
+    if value.is_nan() {
+        f64::from_bits(0x7fff_ffff_ffff_ffff)
+    } else if value == 0.0 {
+        0.0
+    } else {
+        value
+    }
+}
+
 #[inline]
 pub fn c_ptr_to_str(ptr: *const c_char) -> Result<&'static str> {
     Ok(unsafe { CStr::from_ptr(ptr) }.to_str()?)

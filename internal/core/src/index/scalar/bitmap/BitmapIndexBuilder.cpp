@@ -157,7 +157,10 @@ class BitmapArrayBuilderImpl final : public BitmapArrayIndexBuilder::Impl {
     void
     AddRow(const ArrayView& value, uint32_t coordinate) override {
         for (int i = 0; i < value.length(); ++i) {
-            postings_[OwnValue(value.get_data_unchecked<T>(i))].add(coordinate);
+            if (value.is_element_valid(i)) {
+                postings_[OwnValue(value.get_data_unchecked<T>(i))].add(
+                    coordinate);
+            }
         }
     }
 

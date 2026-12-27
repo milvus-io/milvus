@@ -464,100 +464,100 @@
       "id": "C08-01",
       "category": "ieee754_nan_and_inf",
       "expr": "DoubleField == 1e308 * 10 - 1e308 * 10",
-      "negated_probe": false,
+      "negated_probe": true,
       "template_values": null,
       "schema_notes": "DoubleField: Double",
       "critical_data_rows": [],
-      "expected_kind": "parse_error",
-      "notes": "Issue #8: (+Inf) - (+Inf) = NaN must be rejected."
+      "expected_kind": "ok_equiv",
+      "notes": "Two positive infinities subtract to NaN, which matches stored NaNs."
     },
     {
       "id": "C08-02",
       "category": "ieee754_nan_and_inf",
       "expr": "DoubleField == (1e308 * 10) + (-1e308 * 10)",
-      "negated_probe": false,
+      "negated_probe": true,
       "template_values": null,
       "schema_notes": "DoubleField: Double",
       "critical_data_rows": [],
-      "expected_kind": "parse_error",
-      "notes": "(+Inf) + (-Inf) = NaN must be rejected."
+      "expected_kind": "ok_equiv",
+      "notes": "Opposite infinities add to NaN, which matches stored NaNs."
     },
     {
       "id": "C08-03",
       "category": "ieee754_nan_and_inf",
       "expr": "DoubleField < 0 * (1e308 * 10)",
-      "negated_probe": false,
+      "negated_probe": true,
       "template_values": null,
       "schema_notes": "DoubleField: Double",
       "critical_data_rows": [],
-      "expected_kind": "parse_error",
-      "notes": "0 * (+Inf) = NaN must be rejected."
+      "expected_kind": "ok_equiv",
+      "notes": "Zero times infinity gives NaN. Every non-NaN number is smaller."
     },
     {
       "id": "C08-04",
       "category": "ieee754_nan_and_inf",
       "expr": "DoubleField == (1e308 * 10) / (1e308 * 10)",
-      "negated_probe": false,
+      "negated_probe": true,
       "template_values": null,
       "schema_notes": "DoubleField: Double",
       "critical_data_rows": [],
-      "expected_kind": "parse_error",
-      "notes": "(+Inf) / (+Inf) = NaN must be rejected."
+      "expected_kind": "ok_equiv",
+      "notes": "Infinity divided by infinity gives NaN, which matches stored NaNs."
     },
     {
       "id": "C08-05",
       "category": "ieee754_nan_and_inf",
       "expr": "DoubleField in [1.0, 1e308 * 10 - 1e308 * 10]",
-      "negated_probe": false,
+      "negated_probe": true,
       "template_values": null,
       "schema_notes": "DoubleField: Double",
       "critical_data_rows": [],
-      "expected_kind": "parse_error",
-      "notes": "Constant-folded NaN inside IN list must be rejected."
+      "expected_kind": "ok_equiv",
+      "notes": "The constant-folded NaN is a distinct IN term."
     },
     {
       "id": "C08-06",
       "category": "ieee754_nan_and_inf",
       "expr": "JSONField[\"n\"] == 1e308 * 10 - 1e308 * 10",
-      "negated_probe": false,
+      "negated_probe": true,
       "template_values": null,
       "schema_notes": "JSONField: JSON",
       "critical_data_rows": [],
-      "expected_kind": "parse_error",
-      "notes": "Constant-folded NaN on JSON path must be rejected."
+      "expected_kind": "ok_equiv",
+      "notes": "JSON numeric comparison accepts a NaN bound without converting a string to a number."
     },
     {
       "id": "C08-07",
       "category": "ieee754_nan_and_inf",
       "expr": "DoubleField == (-1.0) ** 0.5",
-      "negated_probe": false,
+      "negated_probe": true,
       "template_values": null,
       "schema_notes": "DoubleField: Double",
       "critical_data_rows": [],
-      "expected_kind": "parse_error",
-      "notes": "Power yielding NaN must be rejected."
+      "expected_kind": "ok_equiv",
+      "notes": "A power yielding NaN is a valid floating operand."
     },
     {
       "id": "C08-08",
       "category": "ieee754_nan_and_inf",
       "expr": "(-1.0) ** 0.5 != 1.0",
-      "negated_probe": false,
+      "negated_probe": true,
       "template_values": null,
       "schema_notes": "any schema",
       "critical_data_rows": [],
-      "expected_kind": "parse_error",
-      "notes": "Pure constant comparison with NaN must be rejected before folding to true."
+      "expected_kind": "ok_equiv",
+      "notes": "NaN differs from 1.0, so the expression folds to true."
     },
     {
       "id": "C08-09",
       "category": "ieee754_nan_and_inf",
       "expr": "false && (DoubleField == 1e308 * 10 - 1e308 * 10)",
-      "negated_probe": false,
+      "negated_probe": true,
       "template_values": null,
       "schema_notes": "DoubleField: Double",
       "critical_data_rows": [],
-      "expected_kind": "parse_error",
-      "notes": "Short-circuit dead branch must not hide NaN."
+      "expected_kind": "ok_equiv",
+      "notes": "The dead branch contains a valid NaN predicate."
     },
     {
       "id": "C08-10",
@@ -585,20 +585,20 @@
       "id": "C08-12",
       "category": "ieee754_nan_and_inf",
       "expr": "Float32Field == {nan}",
-      "negated_probe": false,
+      "negated_probe": true,
       "template_values": {
         "nan": "NaN"
       },
       "schema_notes": "Float32Field: Float; template value is IEEE-754 NaN float",
       "critical_data_rows": [],
-      "expected_kind": "parse_error",
-      "notes": "Template scalar NaN must be rejected."
+      "expected_kind": "ok_equiv",
+      "notes": "The template supplies a numeric NaN."
     },
     {
       "id": "C08-13",
       "category": "ieee754_nan_and_inf",
       "expr": "DoubleField in {list_with_nan}",
-      "negated_probe": false,
+      "negated_probe": true,
       "template_values": {
         "list_with_nan": [
           1.0,
@@ -607,14 +607,14 @@
       },
       "schema_notes": "DoubleField: Double; template array contains float NaN",
       "critical_data_rows": [],
-      "expected_kind": "parse_error",
-      "notes": "Template mixed NaN list must be rejected."
+      "expected_kind": "ok_equiv",
+      "notes": "The list matches both finite terms and NaN."
     },
     {
       "id": "C08-14",
       "category": "ieee754_nan_and_inf",
       "expr": "DoubleField in {all_nan}",
-      "negated_probe": false,
+      "negated_probe": true,
       "template_values": {
         "all_nan": [
           "NaN",
@@ -623,14 +623,14 @@
       },
       "schema_notes": "DoubleField: Double; template array contains float NaNs",
       "critical_data_rows": [],
-      "expected_kind": "parse_error",
-      "notes": "Template all-NaN list must be rejected."
+      "expected_kind": "ok_equiv",
+      "notes": "All NaN terms are equal and match stored NaNs."
     },
     {
       "id": "C08-15",
       "category": "ieee754_nan_and_inf",
       "expr": "JSONField[\"a\"] == {nested_list_with_nan}",
-      "negated_probe": false,
+      "negated_probe": true,
       "template_values": {
         "nested_list_with_nan": [
           [
@@ -641,34 +641,34 @@
       },
       "schema_notes": "JSONField: JSON; nested TemplateArrayValueArray contains float NaN",
       "critical_data_rows": [],
-      "expected_kind": "parse_error",
-      "notes": "Nested template array containing NaN must be rejected recursively."
+      "expected_kind": "ok_equiv",
+      "notes": "A nested numeric template array can contain NaN."
     },
     {
       "id": "C08-16",
       "category": "ieee754_nan_and_inf",
       "expr": "false && DoubleField == {nan}",
-      "negated_probe": false,
+      "negated_probe": true,
       "template_values": {
         "nan": "NaN"
       },
       "schema_notes": "DoubleField: Double; template value is float NaN",
       "critical_data_rows": [],
-      "expected_kind": "parse_error",
-      "notes": "Short-circuit false && must not skip NaN template rejection."
+      "expected_kind": "ok_equiv",
+      "notes": "A valid NaN predicate does not prevent folding to false."
     },
     {
       "id": "C08-17",
       "category": "ieee754_nan_and_inf",
       "expr": "true || DoubleField == {nan}",
-      "negated_probe": false,
+      "negated_probe": true,
       "template_values": {
         "nan": "NaN"
       },
       "schema_notes": "DoubleField: Double; template value is float NaN",
       "critical_data_rows": [],
-      "expected_kind": "parse_error",
-      "notes": "Short-circuit true || must not skip NaN template rejection."
+      "expected_kind": "ok_equiv",
+      "notes": "A valid NaN predicate does not prevent folding to true."
     },
     {
       "id": "C08-18",
@@ -681,7 +681,7 @@
       "schema_notes": "DoubleField: Double; template value is float NaN",
       "critical_data_rows": [],
       "expected_kind": "parse_error",
-      "notes": "Chained range bound with template NaN must be rejected."
+      "notes": "NaN exceeds 5.0, so the lower bound is above the upper bound."
     },
     {
       "id": "C08-19",
@@ -740,7 +740,7 @@
         "NaN"
       ],
       "expected_kind": "ok_equiv",
-      "notes": "M1: Full (-inf, +inf) float OR coverage must NOT fold to AlwaysTrue because NaN evaluates FALSE on all 3 branches."
+      "notes": "The last branch also matches NaN, above every finite bound."
     },
     {
       "id": "C08-23",
@@ -755,7 +755,7 @@
         "NaN"
       ],
       "expected_kind": "ok_equiv",
-      "notes": "Overlapping double intervals covering R must NOT fold to AlwaysTrue (not(...) on NaN -> TRUE)."
+      "notes": "The second interval includes NaN."
     },
     {
       "id": "C08-24",
@@ -769,7 +769,7 @@
         "[{sub_float: 0.0f}]"
       ],
       "expected_kind": "ok_equiv",
-      "notes": "Non-nullable struct float subfield must also not fold to AlwaysTrue."
+      "notes": "A non-null NaN subfield satisfies the greater-than branch."
     },
     {
       "id": "C08-25",
@@ -828,7 +828,7 @@
         "NaN"
       ],
       "expected_kind": "ast_invariant",
-      "notes": "Defensive AST check: NaN branch must not merge/match."
+      "notes": "A NaN row satisfies the second branch."
     },
     {
       "id": "C08-29",
@@ -843,7 +843,7 @@
         "NaN"
       ],
       "expected_kind": "ast_invariant",
-      "notes": "Defensive AST check: multi-eq with NaN."
+      "notes": "NaN matches the last equality even if finite terms merge."
     },
     {
       "id": "C08-30",
@@ -858,7 +858,7 @@
         "NaN"
       ],
       "expected_kind": "ast_invariant",
-      "notes": "Defensive AST check: 3.0f and NaN both -> TRUE."
+      "notes": "3.0 matches both inequalities. NaN fails the second one."
     },
     {
       "id": "C08-31",
@@ -872,7 +872,7 @@
         "NaN"
       ],
       "expected_kind": "ast_invariant",
-      "notes": "1.0f -> TRUE, NaN -> FALSE (multi-value so it does not rewrite to ==)."
+      "notes": "Both 1.0 and NaN match."
     },
     {
       "id": "C08-32",
@@ -886,7 +886,7 @@
         "NaN"
       ],
       "expected_kind": "ast_invariant",
-      "notes": "All-NaN TermExpr: all rows FALSE."
+      "notes": "All NaN payloads count as one matching term."
     },
     {
       "id": "C08-33",
@@ -900,7 +900,7 @@
         "NaN"
       ],
       "expected_kind": "ast_invariant",
-      "notes": "Non-null column: all rows (including stored NaN) -> TRUE."
+      "notes": "NaN fails NOT IN. Other non-null numbers pass."
     },
     {
       "id": "C14-01",

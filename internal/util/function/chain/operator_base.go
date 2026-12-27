@@ -27,6 +27,7 @@ import (
 	"github.com/apache/arrow/go/v17/arrow/memory"
 
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 // =============================================================================
@@ -112,9 +113,9 @@ func pickInt32Lists(pool memory.Allocator, arr *array.List, indices []int) (arro
 	return builder.NewArray(), nil
 }
 
-// compareTyped compares two values in a typed array using cmp.Ordered.
+// compareTyped compares two values in a typed array using Milvus scalar order.
 func compareTyped[T cmp.Ordered, A typedArray[T]](arr A, i, j int) int {
-	return cmp.Compare(arr.Value(i), arr.Value(j))
+	return typeutil.ScalarCompare(arr.Value(i), arr.Value(j))
 }
 
 // =============================================================================

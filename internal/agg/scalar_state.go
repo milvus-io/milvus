@@ -219,7 +219,7 @@ func orderedState[T cmp.Ordered](f *schemapb.FieldData, min bool, values func(*s
 		valid := typeutil.GetFieldDataValidData(f)
 		return visit(v, *values(in.GetScalars()), func(g int, x T) {
 			prev := (*s.values)[g]
-			if !valid[g] || (min && x < prev) || (!min && x > prev) {
+			if !valid[g] || (min && typeutil.ScalarLess(x, prev)) || (!min && typeutil.ScalarLess(prev, x)) {
 				(*s.values)[g] = x
 				valid[g] = true
 			}

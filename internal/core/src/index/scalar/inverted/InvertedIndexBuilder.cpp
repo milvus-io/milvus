@@ -362,7 +362,21 @@ AddArrayDocument(milvus::tantivy::TantivyIndexWrapper& engine,
                  size_t offset,
                  bool single_segment) {
     const auto* values = static_cast<const T*>(array.data());
-    const auto length = static_cast<size_t>(array.length());
+    auto length = static_cast<size_t>(array.length());
+    std::unique_ptr<T[]> valid_values;
+    // Keep the usual all-valid row zero-copy. A null slot can carry
+    // arbitrary bits, including a NaN, and must never create a term.
+    if (array.has_invalid_element()) {
+        valid_values = std::make_unique<T[]>(length);
+        size_t valid_count = 0;
+        for (size_t i = 0; i < length; ++i) {
+            if (array.is_element_valid(i)) {
+                valid_values[valid_count++] = values[i];
+            }
+        }
+        values = valid_values.get();
+        length = valid_count;
+    }
     if (single_segment) {
         engine.add_array_data_by_single_segment_writer(values, length);
     } else {
@@ -417,6 +431,9 @@ AddArrayByType(milvus::tantivy::TantivyIndexWrapper& engine,
             string_scratch.clear();
             string_scratch.reserve(static_cast<size_t>(array.length()));
             for (int i = 0; i < array.length(); ++i) {
+                if (!array.is_element_valid(i)) {
+                    continue;
+                }
                 string_scratch.emplace_back(
                     array.get_data_unchecked<std::string_view>(i));
             }

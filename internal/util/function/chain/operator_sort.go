@@ -20,7 +20,6 @@ package chain
 
 import (
 	"fmt"
-	"math"
 	"sort"
 
 	"github.com/apache/arrow/go/v17/arrow"
@@ -28,6 +27,7 @@ import (
 
 	"github.com/milvus-io/milvus/internal/util/function/chain/types"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 func init() {
@@ -115,55 +115,39 @@ func (o *SortOp) Execute(ctx *types.FuncContext, input *DataFrame) (*OperatorRes
 			indices[i] = i
 		}
 
-		// Sort indices based on values, with tie-breaking by ID ascending.
-		// Numeric values precede NaNs, which precede nulls in either direction.
-		less, useTypedLess := makeArrayRowLess(sortChunk, tbChunk, o.desc)
-		if useTypedLess {
-			sort.SliceStable(indices, func(i, j int) bool {
-				return less(indices[i], indices[j])
-			})
-		} else {
-			sort.SliceStable(indices, func(i, j int) bool {
-				vi := indices[i]
-				vj := indices[j]
+		sortRowIndices(indices, sortChunk, tbChunk, o.desc)
+		selection.Chunks[chunkIdx] = RowIndices(indices)
+	}
+	return &OperatorResult{Selection: selection}, nil
+}
 
-				iNull := sortChunk.IsNull(vi)
-				jNull := sortChunk.IsNull(vj)
-				if iNull && jNull {
-					// Both null — use tie-break if available
-					if tbChunk != nil {
-						return compareArrayValues(tbChunk, vi, vj) < 0
-					}
-					return false
-				}
-				if iNull {
-					return false // null always goes after non-null
-				}
-				if jNull {
-					return true // non-null always goes before null
-				}
-				iNaN, jNaN := isArrayValueNaN(sortChunk, vi), isArrayValueNaN(sortChunk, vj)
-				if iNaN != jNaN {
-					return !iNaN
-				}
-
-				cmp := compareArrayValues(sortChunk, vi, vj)
-				if cmp != 0 {
-					if o.desc {
+// sortRowIndices compares rows in the original Arrow arrays. Both Sort and
+// GroupBy put nulls last in either direction and break ties in ascending order.
+func sortRowIndices(indices []int, values, ties arrow.Array, desc bool) {
+	if len(indices) < 2 {
+		return
+	}
+	less, fast := makeArrayRowLess(values, ties, desc)
+	if !fast {
+		less = func(i, j int) bool {
+			iNull, jNull := values.IsNull(i), values.IsNull(j)
+			if iNull != jNull {
+				return !iNull
+			}
+			if !iNull {
+				if cmp := compareArrayValues(values, i, j); cmp != 0 {
+					if desc {
 						return cmp > 0
 					}
 					return cmp < 0
 				}
-				// Tie-break: sort by tie-break column ascending
-				if tbChunk != nil {
-					return compareArrayValues(tbChunk, vi, vj) < 0
-				}
-				return false
-			})
+			}
+			return ties != nil && compareArrayValues(ties, i, j) < 0
 		}
-		selection.Chunks[chunkIdx] = RowIndices(indices)
 	}
-	return &OperatorResult{Selection: selection}, nil
+	sort.SliceStable(indices, func(i, j int) bool {
+		return less(indices[i], indices[j])
+	})
 }
 
 type rowLessFunc func(i, j int) bool
@@ -175,31 +159,14 @@ func makeArrayRowLess(sortArr arrow.Array, tieArr arrow.Array, desc bool) (rowLe
 	if scoreArr, ok := sortArr.(*array.Float32); ok && scoreArr.NullN() == 0 {
 		if idArr, ok := tieArr.(*array.Int64); ok && idArr.NullN() == 0 {
 			return func(i, j int) bool {
-				si := scoreArr.Value(i)
-				sj := scoreArr.Value(j)
-				iNaN, jNaN := math.IsNaN(float64(si)), math.IsNaN(float64(sj))
-				if iNaN != jNaN {
-					return !iNaN
-				}
-				if !iNaN && si != sj {
-					return si > sj
+				if cmp := typeutil.ScalarCompare(scoreArr.Value(i), scoreArr.Value(j)); cmp != 0 {
+					return cmp > 0
 				}
 				return idArr.Value(i) < idArr.Value(j)
 			}, true
 		}
 	}
 	return nil, false
-}
-
-func isArrayValueNaN(arr arrow.Array, index int) bool {
-	switch a := arr.(type) {
-	case *array.Float32:
-		return math.IsNaN(float64(a.Value(index)))
-	case *array.Float64:
-		return math.IsNaN(a.Value(index))
-	default:
-		return false
-	}
 }
 
 // isComparableType checks if an Arrow data type is comparable for sorting.

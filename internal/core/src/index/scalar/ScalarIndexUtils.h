@@ -23,9 +23,22 @@
 #include <vector>
 
 #include "common/Types.h"
+#include "common/ScalarComparison.h"
 #include "index/ParamUtils.h"
 
 namespace milvus::index {
+
+// Native containers must always have a strict weak ordering, including
+// during rolling upgrades. Raw operator< is not a valid comparator on NaNs.
+struct ScalarIndexLess {
+    using is_transparent = void;
+
+    template <typename T, typename U>
+    bool
+    operator()(const T& left, const U& right) const {
+        return ScalarLess(left, right);
+    }
+};
 
 inline bool
 ScalarValueTypesMatch(DataType actual, DataType expected) {

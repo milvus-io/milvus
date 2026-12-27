@@ -425,7 +425,7 @@ func printFieldDetail(field *schemapb.FieldSchema, oldVersion bool) gin.H {
 		HTTPReturnFieldNullable:      field.Nullable,
 	}
 	if field.DefaultValue != nil {
-		fieldDetail[HTTPRequestDefaultValue] = field.DefaultValue
+		fieldDetail[HTTPRequestDefaultValue], _ = restDefaultValue(field.DefaultValue)
 	}
 	if field.GetIsFunctionOutput() {
 		fieldDetail[HTTPReturnFieldIsFunctionOutput] = true
@@ -1093,6 +1093,11 @@ func checkAndSetData(body []byte, collSchema *schemapb.CollectionSchema, partial
 					}
 				}
 
+				// gjson.String turns an overflowing numeric token such as 1e400
+				// into "+Inf". Only an explicit string can request infinity.
+				if fieldValue.Type == gjson.Number && typeutil.IsFloatingType(fieldType) && math.IsInf(fieldValue.Num, 0) {
+					return reallyDataArray, validDataMap, merr.WrapErrParameterInvalidMsg("field %s exceeds the floating-point range", fieldName)
+				}
 				dataString := fieldValue.String()
 				// A vector element cannot be null either: the decoder turns one
 				// into 0, which is a coordinate the caller never sent. Not gated
@@ -2221,34 +2226,23 @@ func parseScalarArrayElements(elementType schemapb.DataType, vals []gjson.Result
 	case schemapb.DataType_Float:
 		arr := make([]float32, 0, len(vals))
 		for idx, v := range vals {
-			switch {
-			case v.Type == gjson.Number && legacyNumbers:
-				arr = append(arr, float32(v.Float()))
-			case v.Type == gjson.Number:
+			switch v.Type {
+			case gjson.Number:
 				// through float64 like every path this value will be compared
 				// against; see the Float case in checkAndSetData
 				parsed, err := strconv.ParseFloat(v.Raw, 64)
 				if err != nil {
 					return nil, elementErr(idx, v, "expect float in the float32 range")
 				}
-				// Verified after the cast, which is where a magnitude past the
-				// float32 range turns into an infinity.
-				value := float32(parsed)
-				if typeutil.VerifyFloat(float64(value)) != nil {
+				if math.IsInf(float64(float32(parsed)), 0) {
 					return nil, elementErr(idx, v, "expect float in the float32 range")
 				}
-				arr = append(arr, value)
-			case v.Type == gjson.String:
-				// cast.ToFloat32E is what a plain Float column falls back to, but
-				// it reads "NaN", "Inf" and "Infinity" -- case-insensitively --
-				// without an error, and an array element has no later check that
-				// would catch them: checkArrayElement compares the element's type
-				// and never calls VerifyFloats32 the way a plain column does. One
-				// of those stored is a row that cannot be served, since the
-				// encoder fails on it after the status and part of the body are
-				// already written.
+				arr = append(arr, float32(parsed))
+			case gjson.String:
+				// Typed floating strings include NaN and infinities, matching
+				// plain FLOAT columns and the REST response representation.
 				parsed, err := cast.ToFloat32E(v.String())
-				if err != nil || typeutil.VerifyFloat(float64(parsed)) != nil {
+				if err != nil {
 					return nil, elementErr(idx, v, "expect float in the float32 range")
 				}
 				arr = append(arr, parsed)
@@ -2262,21 +2256,18 @@ func parseScalarArrayElements(elementType schemapb.DataType, vals []gjson.Result
 	case schemapb.DataType_Double:
 		arr := make([]float64, 0, len(vals))
 		for idx, v := range vals {
-			switch {
-			case v.Type == gjson.Number && legacyNumbers:
-				arr = append(arr, v.Float())
-			case v.Type == gjson.Number:
+			switch v.Type {
+			case gjson.Number:
 				// gjson reads a magnitude past float64 as +Inf, a value no
 				// caller sent and one the decode this falls back from refuses.
 				parsed, err := strconv.ParseFloat(v.Raw, 64)
-				if err != nil || typeutil.VerifyFloat(parsed) != nil {
+				if err != nil {
 					return nil, elementErr(idx, v, "expect double in the float64 range")
 				}
 				arr = append(arr, parsed)
-			case v.Type == gjson.String:
-				// strconv reads NaN, Inf and Infinity without an error.
+			case gjson.String:
 				parsed, err := cast.ToFloat64E(v.String())
-				if err != nil || typeutil.VerifyFloat(parsed) != nil {
+				if err != nil {
 					return nil, elementErr(idx, v, "expect double in the float64 range")
 				}
 				arr = append(arr, parsed)
@@ -3150,14 +3141,14 @@ func scalarArrayToInterfaces(sf *schemapb.ScalarField, enableInt64 bool) []inter
 		src := sf.GetFloatData().GetData()
 		out := make([]interface{}, len(src))
 		for i, v := range src {
-			out[i] = v
+			out[i] = restFloatValue(v)
 		}
 		return out
 	case *schemapb.ScalarField_DoubleData:
 		src := sf.GetDoubleData().GetData()
 		out := make([]interface{}, len(src))
 		for i, v := range src {
-			out[i] = v
+			out[i] = restFloatValue(v)
 		}
 		return out
 	case *schemapb.ScalarField_StringData:
@@ -4364,7 +4355,8 @@ func resultErrMessage(err error) string {
 // the message as it stands, byte for byte.
 func legacyArrayValue(row *schemapb.ScalarField, enableInt64 bool) any {
 	if enableInt64 || !holdsInt64(row) {
-		return row
+		value, _ := restLegacyScalarField(row)
+		return value
 	}
 
 	switch data := row.GetData().(type) {
@@ -4429,6 +4421,13 @@ func scalarFieldToRESTAny(field *schemapb.ScalarField, enableInt64 bool) (any, e
 	}
 
 	if valid := typeutil.GetArrayElementValidData(field); len(valid) > 0 {
+		if field.GetArrayData() != nil {
+			values, err := nestedArrayToInterfaces(field, enableInt64)
+			if err != nil {
+				return nil, err
+			}
+			return expandElementValidity(values, valid)
+		}
 		return expandElementValidity(scalarArrayToInterfaces(field, enableInt64), valid)
 	}
 
@@ -4448,9 +4447,11 @@ func scalarFieldToRESTAny(field *schemapb.ScalarField, enableInt64 bool) (any, e
 		}
 		return formatInt64(values), nil
 	case *schemapb.ScalarField_FloatData:
-		return nonNilSlice(data.FloatData.GetData()), nil
+		values, _ := restFloatSlice(nonNilSlice(data.FloatData.GetData()))
+		return values, nil
 	case *schemapb.ScalarField_DoubleData:
-		return nonNilSlice(data.DoubleData.GetData()), nil
+		values, _ := restFloatSlice(nonNilSlice(data.DoubleData.GetData()))
+		return values, nil
 	case *schemapb.ScalarField_StringData:
 		return nonNilSlice(data.StringData.GetData()), nil
 	case *schemapb.ScalarField_ArrayData:
@@ -4590,9 +4591,9 @@ func buildQueryRespWithEncoding(rowsNum int64, needFields []string, fieldDataLis
 						row[fieldDataList[j].GetFieldName()] = strconv.FormatInt(fieldDataList[j].GetScalars().GetLongData().GetData()[dataIdx], 10)
 					}
 				case schemapb.DataType_Float:
-					row[fieldDataList[j].GetFieldName()] = fieldDataList[j].GetScalars().GetFloatData().GetData()[dataIdx]
+					row[fieldDataList[j].GetFieldName()] = restFloatValue(fieldDataList[j].GetScalars().GetFloatData().GetData()[dataIdx])
 				case schemapb.DataType_Double:
-					row[fieldDataList[j].GetFieldName()] = fieldDataList[j].GetScalars().GetDoubleData().GetData()[dataIdx]
+					row[fieldDataList[j].GetFieldName()] = restFloatValue(fieldDataList[j].GetScalars().GetDoubleData().GetData()[dataIdx])
 				case schemapb.DataType_Timestamptz:
 					if fieldDataList[j].GetScalars().GetTimestamptzData() != nil {
 						row[fieldDataList[j].FieldName] = fieldDataList[j].GetScalars().GetTimestamptzData().GetData()[dataIdx]
@@ -4984,7 +4985,7 @@ func metricValueToRESTAny(pb *schemapb.MetricValue, enableInt64 bool) interface{
 	case *schemapb.MetricValue_IntVal:
 		return formatRESTInt64(v.IntVal, enableInt64)
 	case *schemapb.MetricValue_DoubleVal:
-		return v.DoubleVal
+		return restFloatValue(v.DoubleVal)
 	case *schemapb.MetricValue_StringVal:
 		return v.StringVal
 	case *schemapb.MetricValue_BoolVal:
@@ -5034,9 +5035,9 @@ func aggHitFieldValueToRESTAny(pb *schemapb.AggHitField, enableInt64 bool) inter
 	case *schemapb.AggHitField_BoolVal:
 		return v.BoolVal
 	case *schemapb.AggHitField_FloatVal:
-		return v.FloatVal
+		return restFloatValue(v.FloatVal)
 	case *schemapb.AggHitField_DoubleVal:
-		return v.DoubleVal
+		return restFloatValue(v.DoubleVal)
 	case *schemapb.AggHitField_StringVal:
 		return v.StringVal
 	case *schemapb.AggHitField_BytesVal:
@@ -5110,6 +5111,29 @@ func convertConsistencyLevel(reqConsistencyLevel string) (commonpb.ConsistencyLe
 	return commonpb.ConsistencyLevel_Bounded, true, nil
 }
 
+// Floating defaults share the typed scalar decoder's legal JSON spellings for
+// NaN and infinities. Preserve the existing numeric conversion for finite
+// defaults; quoted finite numbers remain invalid defaults.
+func convertFloatingDefaultValue[T float32 | float64](value interface{}, bits int) (T, bool) {
+	if number, ok := value.(float64); ok {
+		// Do not turn an out-of-range finite default into infinity.
+		converted := T(number)
+		if math.IsInf(float64(converted), 0) && !math.IsInf(number, 0) {
+			return 0, false
+		}
+		return converted, true
+	}
+	text, ok := value.(string)
+	if !ok {
+		return 0, false
+	}
+	number, err := strconv.ParseFloat(text, bits)
+	if err != nil || (!math.IsNaN(number) && !math.IsInf(number, 0)) {
+		return 0, false
+	}
+	return T(number), true
+}
+
 func convertDefaultValue(value interface{}, dataType schemapb.DataType) (*schemapb.ValueField, error) {
 	if value == nil {
 		return nil, nil
@@ -5153,19 +5177,19 @@ func convertDefaultValue(value interface{}, dataType schemapb.DataType) (*schema
 		return data, nil
 
 	case schemapb.DataType_Float:
-		v, ok := value.(float64)
+		v, ok := convertFloatingDefaultValue[float32](value, 32)
 		if !ok {
 			return nil, merr.WrapErrParameterInvalidMsg(`cannot use "%v"(type: %T) as float default value`, value, value)
 		}
 		data := &schemapb.ValueField{
 			Data: &schemapb.ValueField_FloatData{
-				FloatData: float32(v),
+				FloatData: v,
 			},
 		}
 		return data, nil
 
 	case schemapb.DataType_Double:
-		v, ok := value.(float64)
+		v, ok := convertFloatingDefaultValue[float64](value, 64)
 		if !ok {
 			return nil, merr.WrapErrParameterInvalidMsg(`cannot use "%v"(type: %T) as float default value`, value, value)
 		}

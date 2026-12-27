@@ -31,6 +31,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/function/chain/types"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metric"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 // =============================================================================
@@ -787,7 +788,7 @@ func (op *MergeOp) collectWeightedScores(inputs []*DataFrame, chunkIdx int, layo
 type scoreMergeFunc func(existing float32, new float32, count int) (float32, int)
 
 func maxMergeFunc(existing, new float32, count int) (float32, int) {
-	if new > existing {
+	if typeutil.ScalarLess(existing, new) {
 		return new, count + 1
 	}
 	return existing, count + 1
@@ -1110,20 +1111,6 @@ func sortAndExtractResults(candidateScores map[candidateKey]float32, candidateLo
 	return scores, locs
 }
 
-// lessScoredID is the ordering sortIDs used to express directly, kept as a
-// predicate so the three-way comparator below is equivalent to the previous
-// sort.SliceStable call by construction -- including for scores that compare
-// unequal in both directions, such as NaN.
-func lessScoredID(a, b scoredID, descending bool) bool {
-	if a.score != b.score {
-		if descending {
-			return a.score > b.score
-		}
-		return a.score < b.score
-	}
-	return compareCandidateKeys(a.key, b.key) < 0
-}
-
 func compareCandidateKeys(a, b candidateKey) int {
 	if a.kind != b.kind {
 		if a.kind < b.kind {
@@ -1168,13 +1155,14 @@ func compareCandidateKeys(a, b candidateKey) int {
 // sortScoredIDs sorts by score with stable tie-breaking by ID.
 func sortScoredIDs(entries []scoredID, descending bool) {
 	slices.SortStableFunc(entries, func(a, b scoredID) int {
-		if lessScoredID(a, b, descending) {
-			return -1
+		// Function chains can derive $score from floating scalar fields.
+		if cmp := typeutil.ScalarCompare(a.score, b.score); cmp != 0 {
+			if descending {
+				return -cmp
+			}
+			return cmp
 		}
-		if lessScoredID(b, a, descending) {
-			return 1
-		}
-		return 0
+		return compareCandidateKeys(a.key, b.key)
 	})
 }
 

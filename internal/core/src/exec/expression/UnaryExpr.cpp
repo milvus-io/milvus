@@ -196,7 +196,7 @@ PhyUnaryRangeFilterExpr::Eval(EvalCtx& context, VectorPtr& result) {
                 }
             }
 
-            if (exec_path_ == ExprExecPath::ScalarIndex && !has_offset_input_) {
+            if (UseJsonPredicateIndex()) {
                 switch (val_type) {
                     case proto::plan::GenericValue::ValCase::kBoolVal:
                         result = ExecRangeVisitorImplForIndex<bool>();
@@ -207,11 +207,11 @@ PhyUnaryRangeFilterExpr::Eval(EvalCtx& context, VectorPtr& result) {
                             static_cast<double>(expr_->val_.int64_val()));
                         value_arg_.SetValue<double>(double_val);
                         arg_inited_ = true;
-                        result = ExecRangeVisitorImplForIndex<double>();
+                        result = ExecRangeVisitorImplForIndex<double>(input);
                         break;
                     }
                     case proto::plan::GenericValue::ValCase::kFloatVal:
-                        result = ExecRangeVisitorImplForIndex<double>();
+                        result = ExecRangeVisitorImplForIndex<double>(input);
                         break;
                     case proto::plan::GenericValue::ValCase::kStringVal:
                         result = ExecRangeVisitorImplForIndex<std::string>();
@@ -693,7 +693,9 @@ PhyUnaryRangeFilterExpr::ExecArrayEqualForIndex(EvalCtx& context,
         elems.reserve(val.array_size());
         for (auto const& element : val.array()) {
             auto e = GetValueFromProto<ReaderType>(element);
-            if (std::find(elems.begin(), elems.end(), e) == elems.end()) {
+            if (std::none_of(elems.begin(), elems.end(), [&e](const auto& v) {
+                    return ScalarEqual(v, e);
+                })) {
                 elems.push_back(std::move(e));
             }
         }
@@ -895,7 +897,7 @@ PhyUnaryRangeFilterExpr::ExecRangeVisitorImplJson(EvalCtx& context) {
                     if constexpr (std::is_same_v<GetType, proto::plan::Array>) {
                         res[i] = false;
                     } else {
-                        UnaryRangeJSONCompare(value > val);
+                        UnaryRangeJSONCompare(ScalarGreater(value, val));
                     }
                 });
                 break;
@@ -905,7 +907,7 @@ PhyUnaryRangeFilterExpr::ExecRangeVisitorImplJson(EvalCtx& context) {
                     if constexpr (std::is_same_v<GetType, proto::plan::Array>) {
                         res[i] = false;
                     } else {
-                        UnaryRangeJSONCompare(value >= val);
+                        UnaryRangeJSONCompare(ScalarGreaterEqual(value, val));
                     }
                 });
                 break;
@@ -915,7 +917,7 @@ PhyUnaryRangeFilterExpr::ExecRangeVisitorImplJson(EvalCtx& context) {
                     if constexpr (std::is_same_v<GetType, proto::plan::Array>) {
                         res[i] = false;
                     } else {
-                        UnaryRangeJSONCompare(value < val);
+                        UnaryRangeJSONCompare(ScalarLess(value, val));
                     }
                 });
                 break;
@@ -925,7 +927,7 @@ PhyUnaryRangeFilterExpr::ExecRangeVisitorImplJson(EvalCtx& context) {
                     if constexpr (std::is_same_v<GetType, proto::plan::Array>) {
                         res[i] = false;
                     } else {
-                        UnaryRangeJSONCompare(value <= val);
+                        UnaryRangeJSONCompare(ScalarLessEqual(value, val));
                     }
                 });
                 break;
@@ -941,7 +943,7 @@ PhyUnaryRangeFilterExpr::ExecRangeVisitorImplJson(EvalCtx& context) {
                         }
                         res[i] = CompareTwoJsonArray(array, val);
                     } else {
-                        UnaryRangeJSONCompare(value == val);
+                        UnaryRangeJSONCompare(ScalarEqual(value, val));
                     }
                 });
                 break;
@@ -957,7 +959,7 @@ PhyUnaryRangeFilterExpr::ExecRangeVisitorImplJson(EvalCtx& context) {
                         }
                         res[i] = !CompareTwoJsonArray(array, val);
                     } else {
-                        UnaryRangeJSONCompare(value != val);
+                        UnaryRangeJSONCompare(!ScalarEqual(value, val));
                     }
                 });
                 break;
@@ -1451,7 +1453,7 @@ PhyUnaryRangeFilterExpr::ExecRangeVisitorImplForPk(EvalCtx& context) {
 
 template <typename T>
 VectorPtr
-PhyUnaryRangeFilterExpr::ExecRangeVisitorImplForIndex() {
+PhyUnaryRangeFilterExpr::ExecRangeVisitorImplForIndex(OffsetVector* input) {
     typedef std::
         conditional_t<std::is_same_v<T, std::string_view>, std::string, T>
             IndexInnerType;
@@ -1462,16 +1464,16 @@ PhyUnaryRangeFilterExpr::ExecRangeVisitorImplForIndex() {
         arg_inited_ = true;
     }
     auto next_batch_size =
-        GetNextRealBatchSize(nullptr, expr_->column_.element_level_);
+        GetNextRealBatchSize(input, expr_->column_.element_level_);
     if (!next_batch_size.has_value()) {
         return nullptr;
     }
     auto real_batch_size = *next_batch_size;
     if (auto res = AdvanceEmptyElementBatch(
-            nullptr, expr_->column_.element_level_, real_batch_size)) {
+            input, expr_->column_.element_level_, real_batch_size)) {
         return res;
     }
-    if (auto res = PreCheckOverflow<T>(real_batch_size)) {
+    if (auto res = PreCheckOverflow<T>(real_batch_size, input)) {
         return res;
     }
     auto op_type = expr_->op_type_;
@@ -1535,6 +1537,10 @@ PhyUnaryRangeFilterExpr::ExecRangeVisitorImplForIndex() {
         return res;
     };
     const IndexInnerType& val = value_arg_.GetValue<IndexInnerType>();
+    if (input != nullptr) {
+        return GatherIndexPredicateByOffsets<ReaderType>(
+            *input, execute_sub_batch, val);
+    }
     const ReaderType point = val;
     auto res = ProcessIndexChunksImpl<T>(
         execute_sub_batch,

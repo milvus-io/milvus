@@ -472,18 +472,15 @@ func appendArrowScalar(row *schemapb.ScalarField, field *schemapb.FieldSchema, e
 		if !ok {
 			return WrapTypeErr(field, values.DataType().Name())
 		}
-		value := float32(v)
-		if err := typeutil.VerifyFloat(float64(value)); err != nil {
-			return merr.Wrap(err, "float32 verification failed")
+		value, err := convertFloat64Value[float32](v, field)
+		if err != nil {
+			return err
 		}
 		row.GetFloatData().Data = append(row.GetFloatData().Data, value)
 	case schemapb.DataType_Double:
 		v, ok := arrowFloatingValue(values, i)
 		if !ok {
 			return WrapTypeErr(field, values.DataType().Name())
-		}
-		if err := typeutil.VerifyFloat(v); err != nil {
-			return merr.Wrap(err, "float64 verification failed")
 		}
 		row.GetDoubleData().Data = append(row.GetDoubleData().Data, v)
 	case schemapb.DataType_String, schemapb.DataType_VarChar:

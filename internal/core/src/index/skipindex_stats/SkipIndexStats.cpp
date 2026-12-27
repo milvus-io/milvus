@@ -46,46 +46,28 @@ PreparedInQuery::PreparedInQuery(std::vector<Metrics> values)
                     }
                     return std::nullopt;
                 };
-                // Ignore floating-point NaNs when computing min/max bounds so
-                // a leading NaN cannot poison the range hull.
-                bool has_bound = false;
-                T min{};
-                T max{};
+                // Seed from the first literal: "" is a valid bound. Preserve
+                // a total-order fold for float NaNs.
+                T min = *extract(values_.front());
+                T max = min;
                 size_t min_index = 0;
                 size_t max_index = 0;
-                for (size_t i = 0; i < values_.size(); ++i) {
+                for (size_t i = 1; i < values_.size(); ++i) {
                     auto value = extract(values_[i]);
                     if (!value.has_value()) {
                         return;  // Mixed numeric types keep the old fallback.
                     }
-                    if constexpr (std::is_floating_point_v<T>) {
-                        if (std::isnan(*value)) {
-                            continue;
-                        }
-                    }
-                    if (!has_bound) {
-                        min = *value;
-                        max = *value;
-                        min_index = i;
-                        max_index = i;
-                        has_bound = true;
-                        continue;
-                    }
-                    if (*value < min) {
+                    if (ScalarLess(*value, min)) {
                         min = *value;
                         min_index = i;
                     }
-                    if (*value > max) {
+                    if (ScalarGreater(*value, max)) {
                         max = *value;
                         max_index = i;
                     }
                 }
-                if (has_bound) {
-                    // Copy owning strings rather than borrowing from values_, so
-                    // copying/moving a prepared query cannot invalidate its
-                    // bounds.
-                    bounds_.emplace(values_[min_index], values_[max_index]);
-                }
+                // Keep owning string literals alive across copies and moves.
+                bounds_.emplace(values_[min_index], values_[max_index]);
             }
         },
         values_.front());
@@ -115,8 +97,8 @@ SkipIndexStatsBuilder::Build(
 
     // A row group can carry a statistics object (is_stats_set()==true) that
     // still has no usable min/max: an all-null row group records only
-    // null_count, and Arrow omits min/max for a float row group that contains
-    // NaN (its ordering is undefined). Reading min()/max() in that state
+    // null_count, and Arrow can omit min/max for an all-NaN row group.
+    // Reading min()/max() in that state
     // returns unset/garbage bounds, which would let the skip check prune a cell
     // that actually holds matching rows. Treat "no min/max" as "no metric" so
     // the chunk is never skipped (conservative, no false negative).
@@ -135,6 +117,12 @@ SkipIndexStatsBuilder::Build(
         (statistic->EncodeMin().empty() || statistic->EncodeMax().empty())) {
         return with_null_state(std::make_unique<NoneFieldChunkMetrics>());
     }
+    // A footer can claim to have bounds even when an endpoint is NaN.
+    // Parquet bounds describe *numbers*. Deliberately use IEEE <= here to
+    // reject either NaN endpoint and inverted ranges before scalar pruning.
+    const auto usable_float_bounds = [](const auto& info) {
+        return info && info->min_ <= info->max_;
+    };
     std::unique_ptr<FieldChunkMetrics> chunk_metrics;
     switch (data_type) {
         case DataType::INT8: {
@@ -180,21 +168,21 @@ SkipIndexStatsBuilder::Build(
         case milvus::DataType::FLOAT: {
             auto info =
                 ProcessFieldMetrics<parquet::FloatType, float>(statistic);
-            if (!info.has_value()) {
+            if (!usable_float_bounds(info)) {
                 break;
             }
             chunk_metrics = std::make_unique<FloatFieldChunkMetrics<float>>(
-                info->min_, info->max_);
+                info->min_, info->max_, true);
             break;
         }
         case milvus::DataType::DOUBLE: {
             auto info =
                 ProcessFieldMetrics<parquet::DoubleType, double>(statistic);
-            if (!info.has_value()) {
+            if (!usable_float_bounds(info)) {
                 break;
             }
             chunk_metrics = std::make_unique<FloatFieldChunkMetrics<double>>(
-                info->min_, info->max_);
+                info->min_, info->max_, true);
             break;
         }
         case milvus::DataType::VARCHAR: {
@@ -217,8 +205,7 @@ SkipIndexStatsBuilder::Build(
         }
     }
     if (chunk_metrics == nullptr) {
-        // The typed-statistics cast failed: the footer's physical type does
-        // not match what `data_type` requires (mismatched or corrupt footer).
+        // The footer has a mismatched physical type or unusable bounds.
         // Degrade exactly like the missing-min/max case above: NONE metrics
         // never skip, so the chunk stays readable (no false negative).
         chunk_metrics = std::make_unique<NoneFieldChunkMetrics>();

@@ -18,13 +18,14 @@
 
 #include <algorithm>
 #include <array>
-#include <cmath>
 #include <cstddef>
 #include <string>
 #include <string_view>
 #include <type_traits>
 #include <utility>
 #include <vector>
+
+#include "common/ScalarComparison.h"
 
 namespace milvus::index::detail {
 
@@ -43,11 +44,11 @@ VisitOrderedMatches(size_t size,
         if (cursor == size) {
             break;
         }
-        if (value_at(cursor) < value) {
+        if (ScalarLess(value_at(cursor), value)) {
             const size_t remaining = size - cursor;
             size_t lo = 1;
             size_t hi = 1;
-            while (hi < remaining && value_at(cursor + hi) < value) {
+            while (hi < remaining && ScalarLess(value_at(cursor + hi), value)) {
                 lo = hi + 1;
                 hi = hi > remaining / 2 ? remaining : hi * 2;
             }
@@ -55,7 +56,7 @@ VisitOrderedMatches(size_t size,
             // signed extremes and infinities are ordinary comparison operands.
             while (lo < hi) {
                 const size_t mid = lo + (hi - lo) / 2;
-                if (value_at(cursor + mid) < value) {
+                if (ScalarLess(value_at(cursor + mid), value)) {
                     lo = mid + 1;
                 } else {
                     hi = mid;
@@ -81,8 +82,24 @@ VisitOrderedMatches(size_t size,
                         value_at,
                         match,
                         [](const auto& query, const auto& indexed) {
-                            return indexed == query;
+                            return ScalarEqual(indexed, query);
                         });
+}
+
+// Build the same distinct key sequence for row-at-a-time membership,
+// ranges of equal postings and block directory lookups.
+template <typename Value>
+std::vector<Value>
+SortedQueryKeys(size_t n, const Value* values) {
+    if (n == 0) {
+        return {};
+    }
+    std::vector<Value> queries(values, values + n);
+    std::sort(queries.begin(), queries.end(), ScalarLessThan<Value>{});
+    queries.erase(
+        std::unique(queries.begin(), queries.end(), ScalarEqualTo<Value>{}),
+        queries.end());
+    return queries;
 }
 
 // Visit matching original row offsets. Callers initialize IN to false and
@@ -107,7 +124,7 @@ VisitSortedMatches(Iterator first,
         visit(first[i].idx_);
     };
     const auto upper_bound_match = [](const auto& query, const auto& indexed) {
-        return !(query < indexed);
+        return !ScalarLess(query, indexed);
     };
     const size_t size = static_cast<size_t>(last - first);
     if constexpr (std::is_same_v<Value, bool>) {
@@ -133,22 +150,7 @@ VisitSortedMatches(Iterator first,
                                 upper_bound_match);
         }
     } else {
-        std::vector<Value> queries;
-        queries.reserve(n);
-        for (size_t i = 0; i < n; ++i) {
-            if constexpr (std::is_floating_point_v<Value>) {
-                if (std::isnan(values[i])) {
-                    continue;
-                }
-            }
-            queries.push_back(values[i]);
-        }
-        if (queries.empty()) {
-            return;
-        }
-        std::sort(queries.begin(), queries.end());
-        queries.erase(std::unique(queries.begin(), queries.end()),
-                      queries.end());
+        const auto queries = SortedQueryKeys(n, values);
         // Use upper-bound semantics so malformed ranges still reach validate.
         VisitOrderedMatches(size, queries, value_at, match, upper_bound_match);
     }
@@ -209,10 +211,12 @@ VisitSortedMatchRanges(Iterator first,
         }
         // Never subtract values: signed extremes and infinities are ordinary
         // comparison operands.
-        const auto lo =
-            gallop(cursor, [&](const auto& entry) { return entry.a_ < value; });
-        const auto hi =
-            gallop(lo, [&](const auto& entry) { return !(value < entry.a_); });
+        const auto lo = gallop(cursor, [&](const auto& entry) {
+            return ScalarLess(entry.a_, value);
+        });
+        const auto hi = gallop(lo, [&](const auto& entry) {
+            return !ScalarLess(value, entry.a_);
+        });
         if (lo != hi) {
             visit(static_cast<size_t>(lo - first),
                   static_cast<size_t>(hi - first));
@@ -221,28 +225,8 @@ VisitSortedMatchRanges(Iterator first,
     }
 }
 
-template <typename Value>
-std::vector<Value>
-SortedQueryKeys(size_t n, const Value* values) {
-    std::vector<Value> queries;
-    queries.reserve(n);
-    for (size_t i = 0; i < n; ++i) {
-        if constexpr (std::is_floating_point_v<Value>) {
-            if (std::isnan(values[i])) {
-                continue;
-            }
-        }
-        queries.push_back(values[i]);
-    }
-    std::sort(queries.begin(), queries.end());
-    queries.erase(std::unique(queries.begin(), queries.end()), queries.end());
-    return queries;
-}
-
 // Ranges of entries in [first, last) equal to any of `values`, found with two
 // searches per distinct query instead of a visit per matched entry.
-// Floating-point NaN query elements never match any indexed value under
-// IEEE-754 and are skipped before sorting and deduplicating finite queries.
 template <typename Iterator, typename Value>
 bool
 CollectSortedMatchRanges(Iterator first,

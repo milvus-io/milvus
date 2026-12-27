@@ -13,7 +13,7 @@ use crate::docid_collector::{DocIdCollector, DocIdCollectorI64};
 use crate::index_reader_c::{RegexMatchFn, SetBitsetFn};
 use crate::log::init_log;
 use crate::milvus_id_collector::MilvusIdCollector;
-use crate::util::{c_ptr_to_str, make_bounds};
+use crate::util::{c_ptr_to_str, canonical_f64, make_bounds};
 use crate::vec_collector::VecCollector;
 
 use crate::error::{Result, TantivyBindingError};
@@ -31,6 +31,7 @@ fn legacy_negative_zero_term(field: Field) -> Term {
 }
 
 fn f64_lower_bound(field: Field, value: f64, inclusive: bool) -> Bound<Term> {
+    let value = canonical_f64(value);
     let term = if value == 0.0 && inclusive {
         legacy_negative_zero_term(field)
     } else {
@@ -40,6 +41,7 @@ fn f64_lower_bound(field: Field, value: f64, inclusive: bool) -> Bound<Term> {
 }
 
 fn f64_upper_bound(field: Field, value: f64, inclusive: bool) -> Bound<Term> {
+    let value = canonical_f64(value);
     let term = if value == 0.0 && !inclusive {
         legacy_negative_zero_term(field)
     } else {
@@ -250,9 +252,12 @@ impl IndexReaderWrapper {
     }
 
     pub fn terms_query_f64(&self, terms: &[f64], bitset: *mut c_void) -> Result<()> {
-        self.batch_terms_query(terms, Term::from_field_f64, bitset)?;
-        // The regular constructor normalizes either sign to +0. Include the
-        // old persisted -0 term once, regardless of the query's zero sign.
+        self.batch_terms_query(
+            terms,
+            |field, value| Term::from_field_f64(field, canonical_f64(value)),
+            bitset,
+        )?;
+        // Older V5 artifacts may contain a separate negative-zero term.
         if terms.iter().any(|&term| term == 0.0) {
             self.single_term_query(legacy_negative_zero_term, bitset)?;
         }
@@ -405,9 +410,10 @@ impl IndexReaderWrapper {
         ub_inclusive: bool,
         bitset: *mut c_void,
     ) -> Result<()> {
-        if lower_bound > upper_bound
-            || (lower_bound == upper_bound && !(lb_inclusive && ub_inclusive))
-        {
+        let lower_bound = canonical_f64(lower_bound);
+        let upper_bound = canonical_f64(upper_bound);
+        let order = lower_bound.total_cmp(&upper_bound);
+        if order.is_gt() || (order.is_eq() && !(lb_inclusive && ub_inclusive)) {
             return Ok(());
         }
         let lb = f64_lower_bound(self.field, lower_bound, lb_inclusive);
@@ -928,9 +934,20 @@ mod test {
                 false,
             )
             .unwrap();
-            // Real V5 writes distinct IEEE encodings; V7 normalizes both.
+            // Bypass our new writer for this legacy V5 fixture. V5 used to
+            // store both signed zeros; the current writer canonicalizes them.
+            struct LegacyFloat(f64);
+            impl crate::index_writer::TantivyValue<tantivy_5::Document> for LegacyFloat {
+                fn add_to_document(&self, field: u32, doc: &mut tantivy_5::Document) {
+                    doc.add_f64(tantivy_5::schema::Field::from_field_id(field), self.0);
+                }
+            }
             for (row, value) in [-1.0, -0.0, 0.0, 1.0].into_iter().enumerate() {
-                writer.add(value, Some(row as i64)).unwrap();
+                let offset = Some(row as i64);
+                match &mut writer {
+                    IndexWriterWrapper::V5(old) => old.add(LegacyFloat(value), offset).unwrap(),
+                    IndexWriterWrapper::V7(_) => writer.add(value, offset).unwrap(),
+                }
             }
             writer.finish().unwrap();
             let reader = IndexReaderWrapper::load(path, false, set_bitset).unwrap();

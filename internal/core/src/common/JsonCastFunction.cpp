@@ -31,7 +31,14 @@ template <>
 std::optional<double>
 JsonCastFunction::cast<double, std::string>(const std::string& t) const {
     try {
-        return std::stod(t);
+        // std::stod accepts prefixes such as "Nan" in "Nancy". Only
+        // whitespace may follow the number in a JSON string.
+        std::size_t consumed = 0;
+        const auto value = std::stod(t, &consumed);
+        if (t.find_first_not_of(" \t\n\r\f\v", consumed) != std::string::npos) {
+            return std::nullopt;
+        }
+        return value;
     } catch (const std::exception&) {
         return std::nullopt;
     }

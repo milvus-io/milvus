@@ -339,15 +339,19 @@ The generic client/worker layer does not require output row counts to equal
 input row counts. The L2 expression checks per-query row counts and supported
 types; MapOp checks destination column count and converts numeric `$score`
 outputs to Float32. Intermediate scores may contain null, NaN, and infinity.
-Sort places numeric values (including infinities) before NaNs and nulls, in that
-order, for both ascending and descending sorts. Equal values use the configured
-ascending tie-break, or retain their input order when no tie-break is configured.
-`group_by` also puts numeric scores before NaNs for both within-group trimming
-and cross-group ranking, in either direction. NaN ties retain the existing
-rules: ID ascending within a group; group size descending, then first ID
-ascending, between groups. Sum/average aggregation can itself produce NaN
-(for example, from positive and negative infinity); that group ranks after
-numeric group scores.
+Sort and `group_by` use the [scalar order](20261009-nan-total-order.md).
+NaN follows all numbers in ascending order and precedes them in descending
+order. Null scores sort last in both directions, including during group
+trimming. Equal values use the configured tie-break, or retain input order
+when none is configured. Group trimming breaks ties by ID ascending.
+
+Group scorers ignore null scores among the retained rows. An all-null group
+has a null group score and ranks after groups with valid scores. Retained
+rows with null scores can still be rescored by a later operator. Cross-group
+ranking breaks ties by group size descending and then first ID ascending.
+A NaN produced by a sum or average uses the same ordering as a NaN supplied
+by the caller.
+
 When exporting to `SearchResultData.Scores`, the final `$score` must be Float32,
 non-null, and finite. L0 scores satisfy the same constraint before entering
 QueryNode heap merge, while their null bitmap is still available. Validation

@@ -21,6 +21,7 @@
 #include <ranges>
 #include <span>
 #include <unordered_map>
+#include "common/ScalarComparison.h"
 #include "index/scalar/sort/SortedBlockTranslator.h"
 
 namespace milvus::index {
@@ -94,25 +95,20 @@ class BlockedSortedReader final
 
     bool
     Contain(const T& key) const override {
-        if constexpr (std::is_floating_point_v<T>) {
-            if (std::isnan(key)) {
-                return false;
-            }
-        }
         const auto& keys = blocks_->keys;
         auto it = keys.begin();
         if (blocks_->bounded) {
             it = std::lower_bound(
                 it, keys.end(), key, [](const auto& b, const T& k) {
-                    return b.bounds->second < k;
+                    return ScalarLess(b.bounds->second, k);
                 });
         }
         for (; it != keys.end(); ++it) {
             if (it->bounds) {
-                if (key < it->bounds->first) {
+                if (ScalarLess(key, it->bounds->first)) {
                     break;
                 }
-                if (it->bounds->second < key) {
+                if (ScalarLess(it->bounds->second, key)) {
                     continue;
                 }
             }
@@ -402,8 +398,8 @@ class BlockedSortedReader final
     Ordinal(const T& key, bool upper) const {
         const auto& keys = blocks_->keys;
         auto before = [upper](const auto& block, const T& value) {
-            return upper ? block.bounds->second <= value
-                         : block.bounds->second < value;
+            return upper ? ScalarLessEqual(block.bounds->second, value)
+                         : ScalarLess(block.bounds->second, value);
         };
         auto it = keys.begin();
         if (blocks_->bounded) {
@@ -414,8 +410,8 @@ class BlockedSortedReader final
                 if (before(*it, key)) {
                     continue;
                 }
-                if (upper ? key < it->bounds->first
-                          : key <= it->bounds->first) {
+                if (upper ? ScalarLess(key, it->bounds->first)
+                          : ScalarLessEqual(key, it->bounds->first)) {
                     return it->start;
                 }
             }
@@ -433,15 +429,10 @@ class BlockedSortedReader final
 
     TargetBitmap
     SelectRange(const T* lo, bool lo_inc, const T* hi, bool hi_inc) const {
-        // NaN has no insertion point in the global order.
-        if constexpr (std::is_floating_point_v<T>) {
-            if ((lo && std::isnan(*lo)) || (hi && std::isnan(*hi))) {
-                return TargetBitmap(Count(), false);
-            }
-        }
         const auto& keys = blocks_->keys;
-        if (keys.empty() ||
-            (lo && hi && (*hi < *lo || (*lo == *hi && !(lo_inc && hi_inc))))) {
+        if (keys.empty() || (lo && hi &&
+                             (ScalarLess(*hi, *lo) || (ScalarEqual(*lo, *hi) &&
+                                                       !(lo_inc && hi_inc))))) {
             return TargetBitmap(Count(), false);
         }
         const auto first = lo ? Ordinal(*lo, !lo_inc) : 0;
@@ -886,11 +877,6 @@ class BlockedSortedReader final
         if (n == 0 || blocks_->keys.empty()) {
             return match ? TargetBitmap(Count(), false) : IsNotNull();
         }
-        if constexpr (std::is_floating_point_v<T>) {
-            if (n == 1 && std::isnan(keys[0])) {
-                return match ? TargetBitmap(Count(), false) : IsNotNull();
-            }
-        }
         if (!HasValueLookup()) {
             // A multivalued row can occur in unrelated cells. Negative
             // membership only clears bits, even for mixed matching rows.
@@ -898,7 +884,8 @@ class BlockedSortedReader final
             VisitKeys(
                 [&](const auto& b) {
                     return std::any_of(keys, keys + n, [&](const T& key) {
-                        return !(key < b.first || b.second < key);
+                        return !(ScalarLess(key, b.first) ||
+                                 ScalarLess(b.second, key));
                     });
                 },
                 [&](const auto& v) {
@@ -995,9 +982,11 @@ class BlockedSortedReader final
         size_t candidate_bytes = 0;
         for (const auto& b : blocks_->keys) {
             if (b.bounds) {
-                auto it = std::lower_bound(
-                    queries.begin(), queries.end(), b.bounds->first);
-                if (it == queries.end() || *it > b.bounds->second) {
+                auto it = std::lower_bound(queries.begin(),
+                                           queries.end(),
+                                           b.bounds->first,
+                                           ScalarLessThan<T>{});
+                if (it == queries.end() || ScalarLess(b.bounds->second, *it)) {
                     continue;
                 }
             }
@@ -1011,7 +1000,8 @@ class BlockedSortedReader final
                 candidates.size() > 1) {
                 size_t guaranteed = 0;
                 for (const auto* block : candidates) {
-                    if (block->bounds->first == block->bounds->second) {
+                    if (ScalarEqual(block->bounds->first,
+                                    block->bounds->second)) {
                         guaranteed += block->count;
                     }
                 }
@@ -1040,9 +1030,10 @@ class BlockedSortedReader final
                 b.bounds ? T(b.bounds->first) : values.ValueAt(0);
             const auto last_key =
                 b.bounds ? T(b.bounds->second) : values.ValueAt(b.count - 1);
-            const auto lo =
-                std::lower_bound(queries.begin(), queries.end(), first_key);
-            const auto hi = std::upper_bound(lo, queries.end(), last_key);
+            const auto lo = std::lower_bound(
+                queries.begin(), queries.end(), first_key, ScalarLessThan<T>{});
+            const auto hi = std::upper_bound(
+                lo, queries.end(), last_key, ScalarLessThan<T>{});
             auto emit = [&](size_t first, size_t end) {
                 covered += end - first;
                 if (!scans.empty() && scans.back().second == b.start + first) {

@@ -7976,7 +7976,7 @@ func Test_ValidateUtil_checkFloatFieldData(t *testing.T) {
 			},
 		},
 	}, nil))
-	assert.Error(t, v.checkFloatFieldData(&schemapb.FieldData{
+	assert.NoError(t, v.checkFloatFieldData(&schemapb.FieldData{
 		Field: &schemapb.FieldData_Scalars{
 			Scalars: &schemapb.ScalarField{
 				Data: &schemapb.ScalarField_FloatData{
@@ -8046,7 +8046,7 @@ func Test_ValidateUtil_checkDoubleFieldData(t *testing.T) {
 			},
 		},
 	}, nil))
-	assert.Error(t, v.checkDoubleFieldData(&schemapb.FieldData{
+	assert.NoError(t, v.checkDoubleFieldData(&schemapb.FieldData{
 		Field: &schemapb.FieldData_Scalars{
 			Scalars: &schemapb.ScalarField{
 				Data: &schemapb.ScalarField_DoubleData{
@@ -9994,7 +9994,7 @@ func TestValidateElementNullableArrayRejectsNilLeafPayload(t *testing.T) {
 	assert.Contains(t, err.Error(), "nil leaf payload")
 }
 
-func TestValidateArrayElementRejectsNaNAndInf(t *testing.T) {
+func TestValidateArrayElementAcceptsNaNAndInf(t *testing.T) {
 	t.Run("float array", func(t *testing.T) {
 		schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{{
 			Name:        "float_arr",
@@ -10004,18 +10004,18 @@ func TestValidateArrayElementRejectsNaNAndInf(t *testing.T) {
 		helper, err := typeutil.CreateSchemaHelper(schema)
 		require.NoError(t, err)
 
-		for _, badVal := range []float32{float32(math.NaN()), float32(math.Inf(1)), float32(math.Inf(-1))} {
+		for _, value := range []float32{float32(math.NaN()), float32(math.Inf(1)), float32(math.Inf(-1))} {
 			field := &schemapb.FieldData{
 				FieldName: "float_arr",
 				Type:      schemapb.DataType_Array,
 				Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{Data: &schemapb.ScalarField_ArrayData{
 					ArrayData: &schemapb.ArrayArray{Data: []*schemapb.ScalarField{{
-						Data: &schemapb.ScalarField_FloatData{FloatData: &schemapb.FloatArray{Data: []float32{1.0, badVal}}},
+						Data: &schemapb.ScalarField_FloatData{FloatData: &schemapb.FloatArray{Data: []float32{1.0, value}}},
 					}}},
 				}}},
 			}
 			err = NewValidateUtil(WithNANCheck()).Validate([]*schemapb.FieldData{field}, helper, 1)
-			require.ErrorIs(t, err, merr.ErrParameterInvalid)
+			require.NoError(t, err)
 		}
 	})
 
@@ -10028,18 +10028,18 @@ func TestValidateArrayElementRejectsNaNAndInf(t *testing.T) {
 		helper, err := typeutil.CreateSchemaHelper(schema)
 		require.NoError(t, err)
 
-		for _, badVal := range []float64{math.NaN(), math.Inf(1), math.Inf(-1)} {
+		for _, value := range []float64{math.NaN(), math.Inf(1), math.Inf(-1)} {
 			field := &schemapb.FieldData{
 				FieldName: "double_arr",
 				Type:      schemapb.DataType_Array,
 				Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{Data: &schemapb.ScalarField_ArrayData{
 					ArrayData: &schemapb.ArrayArray{Data: []*schemapb.ScalarField{{
-						Data: &schemapb.ScalarField_DoubleData{DoubleData: &schemapb.DoubleArray{Data: []float64{1.0, badVal}}},
+						Data: &schemapb.ScalarField_DoubleData{DoubleData: &schemapb.DoubleArray{Data: []float64{1.0, value}}},
 					}}},
 				}}},
 			}
 			err = NewValidateUtil(WithNANCheck()).Validate([]*schemapb.FieldData{field}, helper, 1)
-			require.ErrorIs(t, err, merr.ErrParameterInvalid)
+			require.NoError(t, err)
 		}
 	})
 }

@@ -155,18 +155,9 @@ func sortGenericValues(values []*planpb.GenericValue) []*planpb.GenericValue {
 		})
 		target = lo.UniqBy(target, func(v *planpb.GenericValue) int64 { return v.GetInt64Val() })
 	case "float":
-		sort.Slice(target, func(i, j int) bool {
-			a, b := target[i].GetFloatVal(), target[j].GetFloatVal()
-			// NaN sorts last to maintain strict weak ordering required by sort.Slice
-			if math.IsNaN(a) {
-				return false
-			}
-			if math.IsNaN(b) {
-				return true
-			}
-			return a < b
-		})
-		target = lo.UniqBy(target, func(v *planpb.GenericValue) float64 { return v.GetFloatVal() })
+		key := func(v *planpb.GenericValue) uint64 { return typeutil.Float64ToSortableUint64(v.GetFloatVal()) }
+		sort.Slice(target, func(i, j int) bool { return key(target[i]) < key(target[j]) })
+		target = lo.UniqBy(target, key)
 	case "string":
 		sort.Slice(target, func(i, j int) bool {
 			return target[i].GetStringVal() < target[j].GetStringVal()
@@ -337,7 +328,7 @@ func equalsGeneric(a, b *planpb.GenericValue) bool {
 		}
 	case *planpb.GenericValue_FloatVal:
 		if _, ok := b.GetVal().(*planpb.GenericValue_FloatVal); ok {
-			return a.GetFloatVal() == b.GetFloatVal()
+			return typeutil.ScalarEqual(a.GetFloatVal(), b.GetFloatVal())
 		}
 	case *planpb.GenericValue_StringVal:
 		if _, ok := b.GetVal().(*planpb.GenericValue_StringVal); ok {
