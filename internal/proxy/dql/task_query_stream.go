@@ -21,7 +21,6 @@ import (
 	"io"
 	"math"
 	"sync"
-	"unsafe"
 
 	"github.com/cockroachdb/errors"
 	"google.golang.org/protobuf/proto"
@@ -332,31 +331,48 @@ func queryChunkQuotaBytes(chunk *internalpb.RetrieveResults, startRow, rows int)
 	for _, col := range columns {
 		switch field := col.GetField().(type) {
 		case *schemapb.FieldData_Scalars:
-			switch field.Scalars.GetData().(type) {
+			switch data := field.Scalars.GetData().(type) {
 			case *schemapb.ScalarField_BoolData:
-				total += chargedRows * int64(unsafe.Sizeof(bool(false)))
-			case *schemapb.ScalarField_IntData:
-				total += chargedRows * int64(unsafe.Sizeof(int32(0)))
-			case *schemapb.ScalarField_LongData:
-				total += chargedRows * int64(unsafe.Sizeof(int64(0)))
-			case *schemapb.ScalarField_FloatData:
-				total += chargedRows * int64(unsafe.Sizeof(float32(0)))
-			case *schemapb.ScalarField_DoubleData:
-				total += chargedRows * int64(unsafe.Sizeof(float64(0)))
+				total += chargedRows
+			case *schemapb.ScalarField_IntData, *schemapb.ScalarField_FloatData:
+				total += chargedRows * 4
+			case *schemapb.ScalarField_LongData, *schemapb.ScalarField_DoubleData, *schemapb.ScalarField_TimestamptzData:
+				total += chargedRows * 8
 			case *schemapb.ScalarField_StringData:
-				total += chargedRows * int64(unsafe.Sizeof(""))
+				vals := data.StringData.GetData()
+				for i := startRow; i < rows && i < len(vals); i++ {
+					total += int64(len(vals[i]))
+				}
 			case *schemapb.ScalarField_BytesData:
-				total += chargedRows * int64(unsafe.Sizeof([]byte(nil)))
+				vals := data.BytesData.GetData()
+				for i := startRow; i < rows && i < len(vals); i++ {
+					total += int64(len(vals[i]))
+				}
 			case *schemapb.ScalarField_ArrayData:
-				total += chargedRows * int64(unsafe.Sizeof((*schemapb.ScalarField)(nil)))
+				vals := data.ArrayData.GetData()
+				for i := startRow; i < rows && i < len(vals); i++ {
+					total += int64(proto.Size(vals[i]))
+				}
 			case *schemapb.ScalarField_JsonData:
-				total += chargedRows * int64(unsafe.Sizeof([]byte(nil)))
-			case *schemapb.ScalarField_TimestamptzData:
-				total += chargedRows * int64(unsafe.Sizeof(int64(0)))
+				vals := data.JsonData.GetData()
+				for i := startRow; i < rows && i < len(vals); i++ {
+					total += int64(len(vals[i]))
+				}
 			case *schemapb.ScalarField_GeometryData:
-				total += chargedRows * int64(unsafe.Sizeof([]byte(nil)))
+				vals := data.GeometryData.GetData()
+				for i := startRow; i < rows && i < len(vals); i++ {
+					total += int64(len(vals[i]))
+				}
+			case *schemapb.ScalarField_GeometryWktData:
+				vals := data.GeometryWktData.GetData()
+				for i := startRow; i < rows && i < len(vals); i++ {
+					total += int64(len(vals[i]))
+				}
 			case *schemapb.ScalarField_MolData:
-				total += chargedRows * int64(unsafe.Sizeof([]byte(nil)))
+				vals := data.MolData.GetData()
+				for i := startRow; i < rows && i < len(vals); i++ {
+					total += int64(len(vals[i]))
+				}
 			}
 		case *schemapb.FieldData_Vectors:
 			valid := typeutil.GetFieldDataValidData(col)
@@ -376,14 +392,16 @@ func queryChunkQuotaBytes(chunk *internalpb.RetrieveResults, startRow, rows int)
 					}
 				}
 			}
+			dim := field.Vectors.GetDim()
 			switch vec := field.Vectors.GetData().(type) {
-			case *schemapb.VectorField_BinaryVector,
-				*schemapb.VectorField_Float16Vector,
-				*schemapb.VectorField_Bfloat16Vector,
-				*schemapb.VectorField_Int8Vector:
-				total += nonNull * int64(unsafe.Sizeof([]byte(nil)))
+			case *schemapb.VectorField_BinaryVector:
+				total += nonNull * (dim / 8)
 			case *schemapb.VectorField_FloatVector:
-				total += nonNull * int64(unsafe.Sizeof([]float32(nil)))
+				total += nonNull * (dim * 4)
+			case *schemapb.VectorField_Float16Vector, *schemapb.VectorField_Bfloat16Vector:
+				total += nonNull * (dim * 2)
+			case *schemapb.VectorField_Int8Vector:
+				total += nonNull * dim
 			case *schemapb.VectorField_SparseFloatVector:
 				contents := vec.SparseFloatVector.GetContents()
 				if len(valid) == 0 || typeutil.IsCompactNullableVectorFieldData(col) {
@@ -399,6 +417,19 @@ func queryChunkQuotaBytes(chunk *internalpb.RetrieveResults, startRow, rows int)
 						if valid[i] && typeutil.SparseFloatRowDim(contents[i]) > 0 {
 							total += int64(len(contents[i]))
 						}
+					}
+				}
+			case *schemapb.VectorField_VectorArray:
+				vals := vec.VectorArray.GetData()
+				if len(valid) > 0 && typeutil.IsCompactNullableVectorFieldData(col) {
+					from := min(int(priorValid), len(vals))
+					to := min(int(priorValid+nonNull), len(vals))
+					for _, elem := range vals[from:to] {
+						total += int64(proto.Size(elem))
+					}
+				} else {
+					for i := startRow; i < rows && i < len(vals); i++ {
+						total += int64(proto.Size(vals[i]))
 					}
 				}
 			}

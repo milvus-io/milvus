@@ -152,6 +152,9 @@ func (scr *SearchCommonReduce) ReduceSearchResultData(ctx context.Context, searc
 				fieldsData := searchResultData[sel].FieldsData
 				fieldIdxs := idxComputers[sel].Compute(idx)
 				retSize += typeutil.AppendFieldData(ret.FieldsData, fieldsData, idx, fieldIdxs...)
+				if retSize > maxOutputSize {
+					return nil, merr.WrapErrParameterInvalidMsg("search results exceed the maxOutputSize Limit %d", maxOutputSize)
+				}
 				typeutil.AppendPKs(ret.Ids, id)
 				ret.Scores = append(ret.Scores, score)
 				if searchResultData[sel].ElementIndices != nil && ret.ElementIndices != nil {
@@ -171,11 +174,6 @@ func (scr *SearchCommonReduce) ReduceSearchResultData(ctx context.Context, searc
 		// 	// return nil, errors.New("the length (topk) between all result of query is different")
 		// }
 		ret.Topks = append(ret.Topks, j)
-
-		// limit search result to avoid oom
-		if retSize > maxOutputSize {
-			return nil, merr.WrapErrParameterInvalidMsg("search results exceed the maxOutputSize Limit %d", maxOutputSize)
-		}
 	}
 	mlog.Debug(ctx, "skip duplicated search result", mlog.Int64("count", skipDupCnt))
 	return ret, nil
@@ -292,10 +290,10 @@ func (sbr *SearchGroupByReduce) ReduceSearchResultData(ctx context.Context, sear
 		var err error
 		if singleField {
 			j, fdelta, rsize, err = reduceGroupBySinglePerNq(searchResultData, resultOffsets, i,
-				info.GetTopK(), groupSize, groupBound, singleIters, idxComputers, ret, &acceptedRows, hasElementIndices)
+				info.GetTopK(), groupSize, groupBound, singleIters, idxComputers, ret, &acceptedRows, hasElementIndices, retSize, maxOutputSize)
 		} else {
 			j, fdelta, rsize, err = reduceGroupByMultiPerNq(searchResultData, resultOffsets, i,
-				info.GetTopK(), groupSize, groupBound, multiExtractors, idxComputers, ret, &acceptedRows, hasElementIndices)
+				info.GetTopK(), groupSize, groupBound, multiExtractors, idxComputers, ret, &acceptedRows, hasElementIndices, retSize, maxOutputSize)
 		}
 		if err != nil {
 			return nil, err
@@ -303,10 +301,6 @@ func (sbr *SearchGroupByReduce) ReduceSearchResultData(ctx context.Context, sear
 		filteredCount += fdelta
 		retSize += rsize
 		ret.Topks = append(ret.Topks, j)
-
-		if retSize > maxOutputSize {
-			return nil, merr.WrapErrParameterInvalidMsg("search results exceed the maxOutputSize Limit %d", maxOutputSize)
-		}
 	}
 	if err := writeGroupByOutput(ret, acceptedRows, searchResultData, info); err != nil {
 		return ret, merr.Wrap(err, "failed to construct group by output")
@@ -357,6 +351,7 @@ func reduceGroupBySinglePerNq(
 	ret *schemapb.SearchResultData,
 	acceptedRows *[]reduce.RowRef,
 	hasElementIndices bool,
+	currentSize, maxOutputSize int64,
 ) (j int64, filtered int64, retSize int64, err error) {
 	offsets := make([]int64, len(searchResultData))
 	dedupSet := make(map[interface{}]struct{})
@@ -386,6 +381,9 @@ func reduceGroupBySinglePerNq(
 			default:
 				fieldIdxs := idxComputers[sel].Compute(idx)
 				retSize += typeutil.AppendFieldData(ret.FieldsData, searchResultData[sel].FieldsData, idx, fieldIdxs...)
+				if currentSize+retSize > maxOutputSize {
+					return j, filtered, retSize, merr.WrapErrParameterInvalidMsg("search results exceed the maxOutputSize Limit %d", maxOutputSize)
+				}
 				typeutil.AppendPKs(ret.Ids, id)
 				ret.Scores = append(ret.Scores, score)
 				if searchResultData[sel].ElementIndices != nil && ret.ElementIndices != nil {
@@ -416,6 +414,7 @@ func reduceGroupByMultiPerNq(
 	ret *schemapb.SearchResultData,
 	acceptedRows *[]reduce.RowRef,
 	hasElementIndices bool,
+	currentSize, maxOutputSize int64,
 ) (j int64, filtered int64, retSize int64, err error) {
 	offsets := make([]int64, len(searchResultData))
 	dedupSet := make(map[interface{}]struct{})
@@ -452,6 +451,9 @@ func reduceGroupByMultiPerNq(
 				}
 				fieldIdxs := idxComputers[sel].Compute(idx)
 				retSize += typeutil.AppendFieldData(ret.FieldsData, searchResultData[sel].FieldsData, idx, fieldIdxs...)
+				if currentSize+retSize > maxOutputSize {
+					return j, filtered, retSize, merr.WrapErrParameterInvalidMsg("search results exceed the maxOutputSize Limit %d", maxOutputSize)
+				}
 				typeutil.AppendPKs(ret.Ids, id)
 				ret.Scores = append(ret.Scores, score)
 				if searchResultData[sel].ElementIndices != nil && ret.ElementIndices != nil {
