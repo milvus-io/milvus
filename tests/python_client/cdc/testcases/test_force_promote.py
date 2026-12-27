@@ -1263,6 +1263,50 @@ class TestCDCForcePromote(TestCDCSyncBase):
             f"NetworkChaos {chaos_name} did not reach AllInjected within {timeout}s; conditions={last_status}"
         )
 
+    def _delete_network_chaos(self, chaos_name, milvus_ns, timeout=30):
+        delete_res = subprocess.run(
+            [
+                "kubectl",
+                "delete",
+                "networkchaos",
+                chaos_name,
+                "-n",
+                milvus_ns,
+                "--ignore-not-found",
+                "--wait=true",
+                f"--timeout={timeout}s",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if delete_res.returncode != 0:
+            raise RuntimeError(
+                f"failed to delete NetworkChaos {chaos_name} (rc={delete_res.returncode}): "
+                f"stdout={delete_res.stdout!r}, stderr={delete_res.stderr!r}"
+            )
+        verify_res = subprocess.run(
+            [
+                "kubectl",
+                "get",
+                "networkchaos",
+                chaos_name,
+                "-n",
+                milvus_ns,
+                "--ignore-not-found",
+                "-o",
+                "name",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if verify_res.returncode != 0 or verify_res.stdout.strip():
+            raise RuntimeError(
+                f"NetworkChaos {chaos_name} still present or verification failed "
+                f"(rc={verify_res.returncode}): stdout={verify_res.stdout!r}, stderr={verify_res.stderr!r}"
+            )
+
     def _restart_component_containers(self, instance_label, component, milvus_ns, timeout=180):
         """Restart containers of a single Milvus component (e.g. upstream CDC)
         via Chaos Mesh container-kill while preserving Pod UIDs."""
@@ -1598,6 +1642,7 @@ class TestCDCForcePromote(TestCDCSyncBase):
 
             # 2. Partition ONLY upstream CDC <-> one upstream non-control streamingnode.
             manifest = _build_pod_partition_manifest(chaos_name, upstream_cdc_pod_names, [withheld_sn_pod], milvus_ns)
+            chaos_active = True
             apply_res = subprocess.run(
                 ["kubectl", "create", "-f", "-"],
                 input=json.dumps(manifest),
@@ -1606,7 +1651,6 @@ class TestCDCForcePromote(TestCDCSyncBase):
                 check=False,
             )
             assert apply_res.returncode == 0, f"failed to create NetworkChaos {chaos_name}: {apply_res.stderr}"
-            chaos_active = True
             self._wait_for_network_chaos_injected(chaos_name, milvus_ns, timeout=60)
 
             # 3. Trigger planned switchover (B -> A) on primary A ONLY.
@@ -1720,12 +1764,7 @@ class TestCDCForcePromote(TestCDCSyncBase):
             # 7. Release the partition so delayed switchover messages are delivered/rejected,
             # and verify B remains an independent primary with no reverse CDC tasks.
             logger.info(f"[PARTIAL_SW] deleting NetworkChaos {chaos_name} to release withheld channels")
-            subprocess.run(
-                ["kubectl", "delete", "networkchaos", chaos_name, "-n", milvus_ns, "--ignore-not-found"],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
+            self._delete_network_chaos(chaos_name, milvus_ns)
             chaos_active = False
             time.sleep(15)
 
@@ -1753,18 +1792,19 @@ class TestCDCForcePromote(TestCDCSyncBase):
             )
         finally:
             body_failed = sys.exc_info()[0] is not None
-            logger.info(f"[TEARDOWN] cleaning up NetworkChaos {chaos_name}")
-            subprocess.run(
-                ["kubectl", "delete", "networkchaos", chaos_name, "-n", milvus_ns, "--ignore-not-found"],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            if chaos_active:
-                # Give the unblocked partition time to settle before restoring topology.
-                time.sleep(10)
-
             restore_error = None
+            if chaos_active:
+                logger.info(f"[TEARDOWN] cleaning up NetworkChaos {chaos_name}")
+                try:
+                    self._delete_network_chaos(chaos_name, milvus_ns)
+                except Exception as e:
+                    logger.error(f"failed to delete NetworkChaos {chaos_name} during teardown: {e}")
+                    restore_error = e
+                else:
+                    chaos_active = False
+                    # Give the unblocked partition time to settle before restoring topology.
+                    time.sleep(10)
+
             try:
                 if switchover_sent:
                     # Inspect downstream B's actual state before promoting A:
@@ -1824,6 +1864,27 @@ class TestCDCForcePromote(TestCDCSyncBase):
                             force_promote=False,
                             timeout=FORCE_PROMOTE_RPC_TIMEOUT,
                         )
+                        reverse_clear_timeout = min(sync_timeout, 60)
+
+                        def _reverse_cdc_keys_cleared():
+                            remaining = _filter_reverse_cdc_task_keys(
+                                self._list_replicating_pchannel_keys(
+                                    downstream_etcd_pod, downstream_meta_root, milvus_ns
+                                ),
+                                source_cluster_id,
+                            )
+                            return not remaining
+
+                        if not self.wait_for_sync(
+                            _reverse_cdc_keys_cleared,
+                            reverse_clear_timeout,
+                            f"reverse CDC keys cleared on {target_cluster_id}",
+                        ):
+                            logger.warning(
+                                f"[TEARDOWN] reverse CDC keys on {target_cluster_id} targeting "
+                                f"{source_cluster_id} did not clear within {reverse_clear_timeout}s; "
+                                f"continuing topology restore"
+                            )
                     else:
                         logger.info(
                             f"[TEARDOWN] {target_cluster_id} is not yet standalone primary "
@@ -1883,7 +1944,12 @@ class TestCDCForcePromote(TestCDCSyncBase):
                 switchover_helper(source_cluster_id, target_cluster_id)
             except Exception as e:
                 logger.error(f"partial switchover topology restore failed: {e}")
-                restore_error = e
+                if restore_error is None:
+                    restore_error = e
+                else:
+                    restore_error = RuntimeError(
+                        f"teardown failed: chaos cleanup error: {restore_error}; topology restore error: {e}"
+                    )
 
             self.cleanup_resources()
             if restore_error is None:
