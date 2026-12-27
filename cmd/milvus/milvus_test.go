@@ -16,8 +16,22 @@
 
 package milvus
 
-import "testing"
+import (
+	"bytes"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+)
 
 func TestMilvus(t *testing.T) {
 	RunMilvus([]string{"", "dry-run", "embedded"})
+}
+
+func TestVersionCommand(t *testing.T) {
+	for _, arg := range []string{"version", "--version"} {
+		var out bytes.Buffer
+		require.NoError(t, runMilvus([]string{"milvus", arg}, &out))
+		require.Equal(t, getEffectiveVersion()+"\n", out.String())
+		require.Contains(t, usageLine, "milvus "+arg)
+	}
 }
