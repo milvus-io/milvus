@@ -42,7 +42,9 @@ DEFAULT_INSERT_COUNT = 200
 # Internal streamingcoord protobuf constants (see pkg/proto/streaming.proto and
 # pkg/proto/messages.proto). Decoded via wire format so tests need no Go-only
 # streamingpb Python bindings.
+BROADCAST_TASK_STATE_DONE = 2
 BROADCAST_TASK_STATE_REPLICATED = 4
+BROADCAST_TASK_STATE_TOMBSTONE = 5
 MESSAGE_TYPE_ALTER_REPLICATE_CONFIG = "800"
 CONTROL_CHANNEL_SUFFIX = "_vcchan"
 PCHANNEL_META_STATE_ASSIGNED = 3
@@ -178,6 +180,16 @@ def _is_partial_replicated_alter_replicate_task(task: dict) -> bool:
     )
 
 
+def _is_incomplete_alter_replicate_task(task: dict) -> bool:
+    """Return True when an AlterReplicateConfig broadcast task is still active
+    (neither DONE nor TOMBSTONE) — e.g. a parked partial REPLICATED task or an
+    in-flight PENDING/WAIT_ACK task."""
+    return task.get("message_type") == MESSAGE_TYPE_ALTER_REPLICATE_CONFIG and task.get("state") not in (
+        BROADCAST_TASK_STATE_DONE,
+        BROADCAST_TASK_STATE_TOMBSTONE,
+    )
+
+
 def _parse_replicate_configuration_meta(raw: bytes) -> tuple[list[str], list[tuple[str, str]]]:
     """Parse streamingpb.ReplicateConfigurationMeta -> (sorted cluster IDs, sorted edges)."""
     meta_fields = _decode_protobuf_fields(raw)
@@ -309,6 +321,18 @@ class TestCDCForcePromote(TestCDCSyncBase):
     # Helpers
     # ------------------------------------------------------------------
 
+    def _build_standalone_config(self, cluster_id, uri, token, pchannel_num):
+        return {
+            "clusters": [
+                {
+                    "cluster_id": cluster_id,
+                    "connection_param": {"uri": uri, "token": token},
+                    "pchannels": [f"{cluster_id}-rootcoord-dml_{i}" for i in range(pchannel_num)],
+                }
+            ],
+            "cross_cluster_topology": [],
+        }
+
     def do_force_promote(
         self,
         downstream_client,
@@ -319,16 +343,7 @@ class TestCDCForcePromote(TestCDCSyncBase):
         timeout=FORCE_PROMOTE_RPC_TIMEOUT,
     ):
         """Call force_promote on downstream with a standalone-primary config."""
-        config = {
-            "clusters": [
-                {
-                    "cluster_id": target_cluster_id,
-                    "connection_param": {"uri": downstream_uri, "token": downstream_token},
-                    "pchannels": [f"{target_cluster_id}-rootcoord-dml_{i}" for i in range(pchannel_num)],
-                }
-            ],
-            "cross_cluster_topology": [],
-        }
+        config = self._build_standalone_config(target_cluster_id, downstream_uri, downstream_token, pchannel_num)
         downstream_client.update_replicate_configuration(
             timeout=timeout,
             force_promote=True,
@@ -1448,13 +1463,14 @@ class TestCDCForcePromote(TestCDCSyncBase):
             keeps B as an independent primary even after the partition clears.
         """
         if pchannel_num < 2:
-            pytest.skip(f"partial switchover requires pchannel_num >= 2, got {pchannel_num}")
+            skip_msg = f"partial switchover requires pchannel_num >= 2, got {pchannel_num}"
+            logger.warning(f"[PARTIAL_SW][SKIP] {skip_msg}")
+            pytest.skip(skip_msg)
 
         upstream_cdc_pods = [
             p for p in self._get_component_pods(source_cluster_id, "cdc", milvus_ns) if _is_pod_ready(p)
         ]
-        if not upstream_cdc_pods:
-            pytest.skip(f"no Ready upstream CDC pod found for {source_cluster_id}")
+        assert upstream_cdc_pods, f"no Ready upstream CDC pod found for {source_cluster_id}"
         upstream_cdc_pod_names = sorted(p["metadata"]["name"] for p in upstream_cdc_pods)
 
         upstream_sn_pods = self._get_component_pods(source_cluster_id, "streamingnode", milvus_ns)
@@ -1481,10 +1497,15 @@ class TestCDCForcePromote(TestCDCSyncBase):
                 upstream_sn_pods, control_pchannel, pchannel_owners, mapped_pchannels
             )
         except ValueError as e:
-            pytest.skip(f"cluster layout cannot withhold a non-control streamingnode: {e}")
+            skip_msg = f"cluster layout cannot withhold a non-control streamingnode: {e}"
+            logger.warning(f"[PARTIAL_SW][SKIP] {skip_msg}")
+            pytest.skip(skip_msg)
 
         downstream_etcd_pod = self._find_etcd_pod(target_cluster_id, milvus_ns)
         downstream_meta_root = self._discover_meta_root(downstream_etcd_pod, target_cluster_id, milvus_ns)
+        standalone_b_config = self._build_standalone_config(
+            target_cluster_id, downstream_uri, downstream_token, pchannel_num
+        )
 
         start_time = time.time()
         c_name = self.gen_unique_name("test_fp_partial_sw", max_length=50)
@@ -1616,16 +1637,6 @@ class TestCDCForcePromote(TestCDCSyncBase):
             )
 
             # 5. Send force_promote=True to B WHILE the non-control channels remain withheld.
-            standalone_b_config = {
-                "clusters": [
-                    {
-                        "cluster_id": target_cluster_id,
-                        "connection_param": {"uri": downstream_uri, "token": downstream_token},
-                        "pchannels": [f"{target_cluster_id}-rootcoord-dml_{i}" for i in range(pchannel_num)],
-                    }
-                ],
-                "cross_cluster_topology": [],
-            }
             promote_start = time.time()
             self._apply_config_on_primary(
                 downstream_uri,
@@ -1719,9 +1730,83 @@ class TestCDCForcePromote(TestCDCSyncBase):
                 # Give the unblocked partition time to settle before restoring topology.
                 time.sleep(10)
 
-            self.cleanup_downstream_only_collection(c_after)
             restore_error = None
             try:
+                if switchover_sent:
+                    # Inspect downstream B's actual state before promoting A:
+                    # - Already standalone [B] with no active AlterReplicateConfig task:
+                    #   B is ready, go straight to promoting A.
+                    # - Already flipped to primary B -> A (e.g. delayed channels landed
+                    #   during the settle window): detach B to standalone [B] via
+                    #   force_promote=False (force_promote=True would fail with
+                    #   "current cluster is primary").
+                    # - Otherwise B is still secondary / holding a parked partial
+                    #   AlterReplicateConfig task: force-promote B to standalone [B] first
+                    #   so the parked task is cleared before promoting A.
+                    dn_clusters, dn_edges = self._get_replicate_topology(
+                        downstream_client, downstream_etcd_pod, downstream_meta_root, milvus_ns
+                    )
+                    dn_task_kvs = self._etcd_get(
+                        downstream_etcd_pod,
+                        milvus_ns,
+                        f"{downstream_meta_root}/streamingcoord-meta/broadcast-task/",
+                        prefix=True,
+                    )
+                    pending_alter_tasks = [
+                        key
+                        for key, raw_val in dn_task_kvs
+                        if _is_incomplete_alter_replicate_task(_parse_broadcast_task(raw_val))
+                    ]
+                    dn_cdc_keys = self._list_replicating_pchannel_keys(
+                        downstream_etcd_pod, downstream_meta_root, milvus_ns
+                    )
+                    dn_reverse_keys = _filter_reverse_cdc_task_keys(dn_cdc_keys, source_cluster_id)
+                    if dn_reverse_keys:
+                        logger.warning(
+                            f"[TEARDOWN] residual reverse CDC keys on {target_cluster_id} "
+                            f"targeting {source_cluster_id}: {dn_reverse_keys}"
+                        )
+                    logger.info(
+                        f"[TEARDOWN] {target_cluster_id} state before restoring {source_cluster_id}: "
+                        f"clusters={dn_clusters}, edges={dn_edges}, "
+                        f"pending_alter_tasks={pending_alter_tasks}, cdc_keys={len(dn_cdc_keys)}"
+                    )
+
+                    if dn_clusters == [target_cluster_id] and dn_edges == [] and not pending_alter_tasks:
+                        logger.info(
+                            f"[TEARDOWN] {target_cluster_id} is already standalone primary with no pending "
+                            f"AlterReplicateConfig task; proceeding to promote {source_cluster_id}"
+                        )
+                    elif (target_cluster_id, source_cluster_id) in dn_edges:
+                        logger.info(
+                            f"[TEARDOWN] {target_cluster_id} already flipped to primary "
+                            f"{target_cluster_id} -> {source_cluster_id}; detaching to standalone primary "
+                            f"via force_promote=False before promoting {source_cluster_id}..."
+                        )
+                        self._apply_config_on_primary(
+                            downstream_uri,
+                            downstream_token,
+                            standalone_b_config,
+                            force_promote=False,
+                            timeout=FORCE_PROMOTE_RPC_TIMEOUT,
+                        )
+                    else:
+                        logger.info(
+                            f"[TEARDOWN] {target_cluster_id} is not yet standalone primary "
+                            f"(clusters={dn_clusters}, edges={dn_edges}, "
+                            f"pending_alter_tasks={pending_alter_tasks}); "
+                            f"force-promoting {target_cluster_id} to standalone primary first..."
+                        )
+                        self.promote_call_until_writable(
+                            downstream_client,
+                            target_cluster_id,
+                            downstream_uri,
+                            downstream_token,
+                            pchannel_num,
+                        )
+
+                self.cleanup_downstream_only_collection(c_after)
+
                 if switchover_sent:
                     # A was flipped to secondary (B -> A) while B is now standalone primary.
                     # Calling switchover_helper(A, B) directly would park A in

@@ -156,9 +156,23 @@ def test_parse_broadcast_task_and_partial_detection():
     assert partial_task["unacked_vchannels"] == ["mce-d-1-rootcoord-dml_2"]
     assert _fp_mod._is_partial_replicated_alter_replicate_task(partial_task) is True
 
-    # Fully ACKed task is NOT partial.
+    # Fully ACKed task is NOT partial, but is still incomplete while state is REPLICATED.
     full_raw = _pb_bytes(1, msg_raw) + _pb_varint(2, 4) + _pb_bytes(3, bytes([1, 1, 1]))
-    assert _fp_mod._is_partial_replicated_alter_replicate_task(_fp_mod._parse_broadcast_task(full_raw)) is False
+    full_task = _fp_mod._parse_broadcast_task(full_raw)
+    assert _fp_mod._is_partial_replicated_alter_replicate_task(full_task) is False
+    assert _fp_mod._is_incomplete_alter_replicate_task(full_task) is True
+    assert _fp_mod._is_incomplete_alter_replicate_task(partial_task) is True
+
+    # DONE (2) and TOMBSTONE (5) AlterReplicateConfig tasks are complete.
+    done_raw = _pb_bytes(1, msg_raw) + _pb_varint(2, 2) + _pb_bytes(3, bytes([1, 1, 1]))
+    tombstone_raw = _pb_bytes(1, msg_raw) + _pb_varint(2, 5) + _pb_bytes(3, bytes([1, 1, 1]))
+    assert _fp_mod._is_incomplete_alter_replicate_task(_fp_mod._parse_broadcast_task(done_raw)) is False
+    assert _fp_mod._is_incomplete_alter_replicate_task(_fp_mod._parse_broadcast_task(tombstone_raw)) is False
+
+    # Non-AlterReplicateConfig tasks are ignored.
+    other_msg = _pb_bytes(2, _pb_str(1, "_t") + _pb_str(2, "201"))
+    other_raw = _pb_bytes(1, other_msg) + _pb_varint(2, 4) + _pb_bytes(3, bytes([1, 0]))
+    assert _fp_mod._is_incomplete_alter_replicate_task(_fp_mod._parse_broadcast_task(other_raw)) is False
 
     # Unacked control channel is NOT in the parked-callback partial state.
     no_cchannel_raw = _pb_bytes(1, msg_raw) + _pb_varint(2, 4) + _pb_bytes(3, bytes([0, 1, 1]))
@@ -201,11 +215,21 @@ def test_build_pod_partition_manifest():
     assert manifest["spec"]["target"]["selector"] == {"pods": {"chaos-testing": ["mce-u-1-milvus-streamingnode-b"]}}
 
 
-def _make_partial_switchover_fixture(monkeypatch, *, fail_force_promote=False):
+def _make_partial_switchover_fixture(
+    monkeypatch,
+    *,
+    fail_force_promote=False,
+    flip_b_to_ba_on_chaos_delete=False,
+    cdc_pods=None,
+    streamingnode_pods=None,
+    keep_pending_alter_task_after_promote=False,
+):
     """Wire deterministic fakes for test_force_promote_during_partial_switchover."""
     events = []
+    warnings = []
     chaos_state = {"active": False, "created": [], "deleted": []}
     dn_topology = {"clusters": ["src-a", "dst-b"], "edges": [("src-a", "dst-b")]}
+    dn_cdc_keys = []
 
     class DummyIndexParams:
         def add_index(self, **kwargs):
@@ -277,15 +301,20 @@ def _make_partial_switchover_fixture(monkeypatch, *, fail_force_promote=False):
     test.setup_method()
 
     monkeypatch.setattr(_fp_mod.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(_fp_mod.logger, "warning", lambda msg, *a, **k: warnings.append(str(msg)))
 
     def fake_get_component_pods(instance_label, component, milvus_ns):
         if component == "cdc":
+            if cdc_pods is not None:
+                return cdc_pods
             return [
                 {
                     "metadata": {"name": f"{instance_label}-milvus-cdc-0"},
                     "status": {"conditions": [{"type": "Ready", "status": "True"}]},
                 }
             ]
+        if streamingnode_pods is not None:
+            return streamingnode_pods
         return [
             {
                 "metadata": {"name": f"{instance_label}-milvus-streamingnode-c"},
@@ -303,6 +332,8 @@ def _make_partial_switchover_fixture(monkeypatch, *, fail_force_promote=False):
         2, _pb_str(1, "_bh") + _pb_str(2, base64.b64encode(bh_raw).decode("ascii"))
     )
     partial_task_raw = _pb_bytes(1, msg_raw) + _pb_varint(2, 4) + _pb_bytes(3, bytes([1, 0]))
+    tombstone_task_raw = _pb_bytes(1, msg_raw) + _pb_varint(2, 5) + _pb_bytes(3, bytes([1, 1]))
+    dn_broadcast_tasks = [("77", partial_task_raw)]
 
     def fake_etcd_get(etcd_pod, milvus_ns, key, prefix=False, keys_only=False):
         if key.endswith("/streamingcoord-meta/cchannel"):
@@ -320,9 +351,9 @@ def _make_partial_switchover_fixture(monkeypatch, *, fail_force_promote=False):
             )
             return [(key + "0", p0), (key + "1", p1)]
         if key.endswith("/streamingcoord-meta/broadcast-task/"):
-            return [(key + "77", partial_task_raw)]
+            return [(key + task_id, raw) for task_id, raw in dn_broadcast_tasks]
         if key.endswith("/streamingcoord-meta/replicating-pchannel/"):
-            return []
+            return [(k, b"") for k in dn_cdc_keys]
         return []
 
     def fake_subprocess_run(cmd, **kwargs):
@@ -334,19 +365,35 @@ def _make_partial_switchover_fixture(monkeypatch, *, fail_force_promote=False):
             chaos_state["active"] = False
             chaos_state["deleted"].append(cmd[3])
             events.append(("chaos:delete",))
+            if flip_b_to_ba_on_chaos_delete:
+                dn_topology["clusters"] = ["dst-b", "src-a"]
+                dn_topology["edges"] = [("dst-b", "src-a")]
+                dn_broadcast_tasks[:] = [("77", tombstone_task_raw)]
+                dn_cdc_keys[:] = ["dst-b/meta/streamingcoord-meta/replicating-pchannel/src-a-dst-b-rootcoord-dml_0"]
         return types.SimpleNamespace(returncode=0, stdout="", stderr="")
 
     def fake_apply_config(uri, token, config, force_promote=False, timeout=60):
         edges = [(e["source_cluster_id"], e["target_cluster_id"]) for e in config["cross_cluster_topology"]]
         events.append(("apply_config", uri, force_promote, edges, chaos_state["active"]))
-        if force_promote and uri == "http://dn:19530":
-            if fail_force_promote:
-                raise TimeoutError("simulated unpatched #57125 deadlock timeout")
-            dn_topology["clusters"] = ["dst-b"]
-            dn_topology["edges"] = []
+        if uri == "http://dn:19530":
+            if force_promote:
+                if fail_force_promote:
+                    raise TimeoutError("simulated unpatched #57125 deadlock timeout")
+                dn_topology["clusters"] = ["dst-b"]
+                dn_topology["edges"] = []
+                if not keep_pending_alter_task_after_promote:
+                    dn_broadcast_tasks[:] = [("77", tombstone_task_raw)]
+            elif edges == []:
+                dn_topology["clusters"] = ["dst-b"]
+                dn_topology["edges"] = []
+                dn_cdc_keys[:] = []
 
     def fake_promote_until_writable(client, cluster_id, uri, token, pchannel_num, timeout=180):
         events.append(("promote_until_writable", cluster_id))
+        if cluster_id == "dst-b":
+            dn_topology["clusters"] = ["dst-b"]
+            dn_topology["edges"] = []
+            dn_broadcast_tasks[:] = [("77", tombstone_task_raw)]
 
     def fake_restart_component(instance_label, component, milvus_ns, timeout=180):
         events.append(("restart_component", instance_label, component))
@@ -371,11 +418,13 @@ def _make_partial_switchover_fixture(monkeypatch, *, fail_force_promote=False):
     )
     monkeypatch.setattr(_fp_mod.subprocess, "run", fake_subprocess_run)
 
-    return test, up_client, dn_client, fake_switchover, events, chaos_state
+    return test, up_client, dn_client, fake_switchover, events, chaos_state, warnings
 
 
 def test_partial_switchover_orchestration_and_teardown(monkeypatch):
-    test, up_client, dn_client, fake_switchover, events, chaos_state = _make_partial_switchover_fixture(monkeypatch)
+    test, up_client, dn_client, fake_switchover, events, chaos_state, _warnings = _make_partial_switchover_fixture(
+        monkeypatch
+    )
 
     test.test_force_promote_during_partial_switchover(
         upstream_client=up_client,
@@ -398,17 +447,25 @@ def test_partial_switchover_orchestration_and_teardown(monkeypatch):
     # Force-promote sent to B WHILE chaos is still active.
     assert ("apply_config", "http://dn:19530", True, [], True) in events
 
+    # B is already standalone [dst-b] with only a tombstone AlterReplicateConfig task:
+    # teardown must skip re-promoting or detaching B and go straight to promoting A.
+    assert ("promote_until_writable", "dst-b") not in events
+    assert ("apply_config", "http://dn:19530", False, [], False) not in events
+
     # Verify teardown order: drop downstream-only c_after -> force-promote A ->
     # write fresh A->B on A -> restart A's cdc -> switchover_helper(A, B).
+    drop_after_idx = next(
+        idx for idx, ev in enumerate(events) if ev[0] == "dn:drop_collection" and ev[1].endswith("_after")
+    )
     promote_a_idx = events.index(("promote_until_writable", "src-a"))
     refresh_a_idx = events.index(("apply_config", "http://up:19530", False, [("src-a", "dst-b")], False))
     restart_cdc_idx = events.index(("restart_component", "src-a", "cdc"))
     restore_sw_idx = events.index(("switchover_helper", "src-a", "dst-b", False))
-    assert promote_a_idx < refresh_a_idx < restart_cdc_idx < restore_sw_idx
+    assert drop_after_idx < promote_a_idx < refresh_a_idx < restart_cdc_idx < restore_sw_idx
 
 
 def test_partial_switchover_teardown_runs_on_force_promote_timeout(monkeypatch):
-    test, up_client, dn_client, fake_switchover, events, chaos_state = _make_partial_switchover_fixture(
+    test, up_client, dn_client, fake_switchover, events, chaos_state, _warnings = _make_partial_switchover_fixture(
         monkeypatch, fail_force_promote=True
     )
 
@@ -429,10 +486,149 @@ def test_partial_switchover_teardown_runs_on_force_promote_timeout(monkeypatch):
         )
 
     assert chaos_state["active"] is False
-    assert ("chaos:delete",) in events
-    assert ("promote_until_writable", "src-a") in events
-    assert ("restart_component", "src-a", "cdc") in events
-    assert ("switchover_helper", "src-a", "dst-b", False) in events
+    # B remained un-promoted (A -> B with a parked partial AlterReplicateConfig task):
+    # teardown must force-promote B first before promoting A and restoring A -> B.
+    assert ("apply_config", "http://dn:19530", False, [], False) not in events
+    chaos_delete_idx = events.index(("chaos:delete",))
+    promote_b_idx = events.index(("promote_until_writable", "dst-b"))
+    promote_a_idx = events.index(("promote_until_writable", "src-a"))
+    refresh_a_idx = events.index(("apply_config", "http://up:19530", False, [("src-a", "dst-b")], False))
+    restart_cdc_idx = events.index(("restart_component", "src-a", "cdc"))
+    restore_sw_idx = events.index(("switchover_helper", "src-a", "dst-b", False))
+    assert chaos_delete_idx < promote_b_idx < promote_a_idx < refresh_a_idx < restart_cdc_idx < restore_sw_idx
+
+
+def test_partial_switchover_teardown_detaches_b_when_flipped_to_ba(monkeypatch):
+    test, up_client, dn_client, fake_switchover, events, chaos_state, warnings = _make_partial_switchover_fixture(
+        monkeypatch, fail_force_promote=True, flip_b_to_ba_on_chaos_delete=True
+    )
+
+    with pytest.raises(TimeoutError, match="#57125"):
+        test.test_force_promote_during_partial_switchover(
+            upstream_client=up_client,
+            downstream_client=dn_client,
+            sync_timeout=10,
+            switchover_helper=fake_switchover,
+            milvus_ns="chaos-testing",
+            source_cluster_id="src-a",
+            target_cluster_id="dst-b",
+            upstream_uri="http://up:19530",
+            upstream_token="root:Milvus",
+            downstream_uri="http://dn:19530",
+            downstream_token="root:Milvus",
+            pchannel_num=2,
+        )
+
+    assert chaos_state["active"] is False
+    # Delayed switchover already flipped B to primary B -> A: teardown must detach B
+    # with force_promote=False (NOT force_promote=True) before promoting A.
+    assert ("promote_until_writable", "dst-b") not in events
+    chaos_delete_idx = events.index(("chaos:delete",))
+    detach_b_idx = events.index(("apply_config", "http://dn:19530", False, [], False))
+    promote_a_idx = events.index(("promote_until_writable", "src-a"))
+    refresh_a_idx = events.index(("apply_config", "http://up:19530", False, [("src-a", "dst-b")], False))
+    restart_cdc_idx = events.index(("restart_component", "src-a", "cdc"))
+    restore_sw_idx = events.index(("switchover_helper", "src-a", "dst-b", False))
+    assert chaos_delete_idx < detach_b_idx < promote_a_idx < refresh_a_idx < restart_cdc_idx < restore_sw_idx
+    assert any("residual reverse CDC keys" in w for w in warnings)
+
+
+def test_partial_switchover_teardown_promotes_b_when_pending_alter_task_remains(monkeypatch):
+    test, up_client, dn_client, fake_switchover, events, chaos_state, _warnings = _make_partial_switchover_fixture(
+        monkeypatch, keep_pending_alter_task_after_promote=True
+    )
+
+    test.test_force_promote_during_partial_switchover(
+        upstream_client=up_client,
+        downstream_client=dn_client,
+        sync_timeout=10,
+        switchover_helper=fake_switchover,
+        milvus_ns="chaos-testing",
+        source_cluster_id="src-a",
+        target_cluster_id="dst-b",
+        upstream_uri="http://up:19530",
+        upstream_token="root:Milvus",
+        downstream_uri="http://dn:19530",
+        downstream_token="root:Milvus",
+        pchannel_num=2,
+    )
+
+    assert chaos_state["active"] is False
+    # Even when topology reports standalone [dst-b], a non-tombstone AlterReplicateConfig task
+    # must cause teardown to run promote_call_until_writable on B before promoting A.
+    promote_b_idx = events.index(("promote_until_writable", "dst-b"))
+    promote_a_idx = events.index(("promote_until_writable", "src-a"))
+    assert promote_b_idx < promote_a_idx
+
+
+def test_partial_switchover_fails_without_ready_upstream_cdc_pod(monkeypatch):
+    test, up_client, dn_client, fake_switchover, _events, _chaos_state, _warnings = _make_partial_switchover_fixture(
+        monkeypatch, cdc_pods=[]
+    )
+
+    with pytest.raises(AssertionError, match="no Ready upstream CDC pod found for src-a"):
+        test.test_force_promote_during_partial_switchover(
+            upstream_client=up_client,
+            downstream_client=dn_client,
+            sync_timeout=10,
+            switchover_helper=fake_switchover,
+            milvus_ns="chaos-testing",
+            source_cluster_id="src-a",
+            target_cluster_id="dst-b",
+            upstream_uri="http://up:19530",
+            upstream_token="root:Milvus",
+            downstream_uri="http://dn:19530",
+            downstream_token="root:Milvus",
+            pchannel_num=2,
+        )
+
+
+def test_partial_switchover_logs_warning_before_topology_skips(monkeypatch):
+    # Case 1: pchannel_num < 2
+    test1, up1, dn1, sw1, _e1, _c1, warnings1 = _make_partial_switchover_fixture(monkeypatch)
+    with pytest.raises(pytest.skip.Exception, match="pchannel_num >= 2"):
+        test1.test_force_promote_during_partial_switchover(
+            upstream_client=up1,
+            downstream_client=dn1,
+            sync_timeout=10,
+            switchover_helper=sw1,
+            milvus_ns="chaos-testing",
+            source_cluster_id="src-a",
+            target_cluster_id="dst-b",
+            upstream_uri="http://up:19530",
+            upstream_token="root:Milvus",
+            downstream_uri="http://dn:19530",
+            downstream_token="root:Milvus",
+            pchannel_num=1,
+        )
+    assert any("[PARTIAL_SW][SKIP]" in w and "pchannel_num >= 2" in w for w in warnings1)
+
+    # Case 2: < 2 Ready streamingnode pods
+    single_sn = [
+        {
+            "metadata": {"name": "src-a-milvus-streamingnode-c"},
+            "status": {"podIP": "10.0.0.1", "conditions": [{"type": "Ready", "status": "True"}]},
+        }
+    ]
+    test2, up2, dn2, sw2, _e2, _c2, warnings2 = _make_partial_switchover_fixture(
+        monkeypatch, streamingnode_pods=single_sn
+    )
+    with pytest.raises(pytest.skip.Exception, match="cluster layout cannot withhold a non-control streamingnode"):
+        test2.test_force_promote_during_partial_switchover(
+            upstream_client=up2,
+            downstream_client=dn2,
+            sync_timeout=10,
+            switchover_helper=sw2,
+            milvus_ns="chaos-testing",
+            source_cluster_id="src-a",
+            target_cluster_id="dst-b",
+            upstream_uri="http://up:19530",
+            upstream_token="root:Milvus",
+            downstream_uri="http://dn:19530",
+            downstream_token="root:Milvus",
+            pchannel_num=2,
+        )
+    assert any("[PARTIAL_SW][SKIP]" in w and "at least 2 Ready streamingnode pods" in w for w in warnings2)
 
 
 def test_get_replicate_topology_falls_back_to_etcd_on_rpc_error(monkeypatch):
