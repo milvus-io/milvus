@@ -162,7 +162,7 @@ Metadata is cloned under Coord's metadata lock. Fetching a deleted ID reports a
 system error and cannot silently select a replacement with the same name.
 
 Only BM25 functions support `multi_analyzer_params`. A top-level `VARCHAR` or
-`TEXT` field can declare this parameter before a BM25 function is added.
+`TEXT` field can declare this parameter even if no BM25 function uses it.
 Even if the value is empty, the same field cannot enable text match or serve
 as a MinHash input, including for character shingles. Omit `enable_match` or
 set it to a value that Go's `strconv.ParseBool` parses as `false`. RootCoord
