@@ -32,6 +32,7 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/metricsutil"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/moduleapi"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/recovery"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/splitstate"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility/primarykey"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
@@ -1367,6 +1368,13 @@ func newCASInsertMessage(
 type partialUpdateSchemaManagerTarget struct {
 	shards.ShardManager
 	primaryKeyDescriptorGetter
+}
+
+func (t *partialUpdateSchemaManagerTarget) SplitState(vc string) splitstate.State {
+	if t != nil && t.ShardManager != nil {
+		return t.ShardManager.SplitState(vc)
+	}
+	return splitstate.State{}
 }
 
 func withRawPartialUpdateCAS(msg message.MutableMessage, raw string) message.MutableMessage {

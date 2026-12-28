@@ -19,10 +19,10 @@ package datacoord
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"testing"
 
 	"github.com/bytedance/mockey"
+	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
