@@ -21,6 +21,7 @@
 #include <array>
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <coroutine>
 #include <exception>
 #include <fcntl.h>
@@ -113,6 +114,7 @@ class FileIoBackend final : public folly::IoUringBackend {
 
  public:
     FileIoBackend() : IoUringBackend(MakeOptions()) {
+        setPollLoopHook({.postLoopHook = &AfterPoll, .hookCtx = this});
     }
 
     bool
@@ -125,14 +127,19 @@ class FileIoBackend final : public folly::IoUringBackend {
         return false;
     }
 
-    int
-    eb_event_base_loop(int flags) override {
-        const int result = IoUringBackend::eb_event_base_loop(flags);
+ private:
+    static void
+    AfterPoll(void* context, int events) {
+        auto& io = *static_cast<FileIoBackend*>(context);
+        if (!io.waitingToSubmit_)
+            return;
         // Folly 2026.04.20 can miss a short submit if its next syscall fails.
         // With one submitter and no SQPOLL, the SQ head is authoritative.
-        if (waitingToSubmit_)
-            waitingToSubmit_ = io_uring_sq_ready(ioRingPtr());
-        return result;
+        const auto left = io_uring_sq_ready(io.ioRingPtr());
+        const auto previous = std::exchange(io.waitingToSubmit_, left);
+        // Folly retries inside its blocking poll loop on repeated EAGAIN.
+        if (events == 0 && left == previous)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
 };
 

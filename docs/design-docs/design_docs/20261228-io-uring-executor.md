@@ -75,9 +75,11 @@ The scheduler passes each admitted request to `IoUringBackend::submitNextLoop`.
 Folly prepares the batch, submits it and delivers the kernel results.
 In Folly 2026.04.20, a submission error after a short submit can leave
 the count of pending entries too high. The worker is the only submitter
-and kernel submission polling is disabled. At the end of each loop turn,
-the backend can therefore check any remaining count against the actual
-submission queue. This keeps shutdown from waiting for a duplicate completion.
+and kernel submission polling is disabled. After each poll the backend checks any remaining count
+against the actual submission queue. This keeps shutdown from waiting for
+a duplicate completion. If entries remain and the poll neither submits
+an entry nor returns a completion, the worker waits one millisecond before
+retrying. Normal batches have no added delay.
 
 Each completion releases its slot before the caller resumes. Use a non-inline
 executor to run continuations off the ring thread. If an inline continuation
