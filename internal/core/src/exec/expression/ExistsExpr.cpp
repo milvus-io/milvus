@@ -41,36 +41,6 @@
 namespace milvus {
 namespace exec {
 
-namespace {
-
-// Determine whether each unresolved BSON array contains a nonempty value for
-// EXISTS. Resolved rows in mixed scan batches need no BSON parsing.
-void
-EvaluateShreddedArrayExists(const std::string_view* values,
-                            ValidityView valid,
-                            size_t size,
-                            TargetBitmapView result,
-                            TargetBitmapView /*valid_result*/,
-                            TargetBitmapView resolved) {
-    // The executor slices result for each scan batch; resolved spans the segment.
-    const auto resolved_batch = resolved.view(result.offset(), size);
-    for (size_t i = 0; i < size; ++i) {
-        // Rows already matched by another descendant need no BSON parsing.
-        if (resolved_batch[i] || (valid && !valid[i])) {
-            result[i] = false;
-            continue;
-        }
-        // A nonempty BSON array establishes presence. The raw check resolves
-        // arrays the legacy evaluator considers empty.
-        BsonView bson(reinterpret_cast<const uint8_t*>(values[i].data()),
-                      values[i].size());
-        auto array = bson.ParseAsArrayAtOffset(0);
-        result[i] = array.has_value() && !BsonView::IsBsonValueEmpty(*array);
-    }
-}
-
-}  // namespace
-
 void
 PhyExistsFilterExpr::PrefetchJsonStatsPath(index::JsonKeyStats& stats,
                                            const std::string& pointer) const {
@@ -178,12 +148,7 @@ PhyExistsFilterExpr::EvalJsonExistsForIndex(const OffsetVector* offsets) {
         return GatherCachedResultByOffsets(
             *cached_index_chunk_res_, *cached_index_chunk_valid_res_, *offsets);
     }
-    auto res = MoveOrSliceBitmap(*cached_index_chunk_res_,
-                                 *cached_index_chunk_valid_res_,
-                                 current_index_chunk_pos_,
-                                 *batch_size);
-    current_index_chunk_pos_ += *batch_size;
-    return res;
+    return SliceCachedIndexResult(false);
 }
 
 VectorPtr
@@ -296,13 +261,9 @@ PhyExistsFilterExpr::EvalJsonExistsForDataSegmentByStats() {
                         });
                     auto shredding_fields =
                         index->GetShreddingFieldsWithPrefix(pointer);
-                    // Resolve cheap scalar validity first, regardless of field
-                    // name order, before reading any array payloads.
+                    // Every valid shredded column (scalar or array, including
+                    // empty arrays) establishes path presence via validity.
                     for (const auto& field : shredding_fields) {
-                        if (index->GetShreddingJsonType(field) ==
-                            index::JSONType::ARRAY) {
-                            continue;
-                        }
                         if (res_view.all()) {
                             break;
                         }
@@ -311,29 +272,6 @@ PhyExistsFilterExpr::EvalJsonExistsForDataSegmentByStats() {
                         index->ExecutorForGettingValid(
                             op_ctx_, field, temp_valid_view);
                         res_view |= temp_valid_view;
-                    }
-
-                    // Only read arrays if scalar validity left unresolved rows.
-                    for (const auto& field : shredding_fields) {
-                        if (index->GetShreddingJsonType(field) !=
-                            index::JSONType::ARRAY) {
-                            continue;
-                        }
-                        if (res_view.all()) {
-                            break;
-                        }
-                        TargetBitmap array_exists(active_count_, false);
-                        // Fully resolved cells need neither payload nor
-                        // validity. Mixed cells still skip resolved rows in
-                        // the evaluator; its validity output is unused.
-                        index->ExecutorForUnresolvedShreddingData<
-                            std::string_view>(op_ctx_,
-                                              field,
-                                              EvaluateShreddedArrayExists,
-                                              TargetBitmapView(array_exists),
-                                              TargetBitmapView(array_exists),
-                                              res_view);
-                        res_view |= TargetBitmapView(array_exists);
                     }
                 }
 
@@ -365,13 +303,44 @@ PhyExistsFilterExpr::EvalJsonExistsForDataSegmentByStats() {
             /*enable_cache_write=*/true,
             feature_recorder_,
             !expr_->column_.element_level_ ? &flight_options : nullptr);
-        cached_index_chunk_res_ = cached.result;
+        cached_index_chunk_res_ = std::move(cached.result);
+        cached_index_chunk_valid_res_ = std::move(cached.valid);
     }
 
-    auto res = MoveOrSliceBitmap(
+    AssertInfo(cached_index_chunk_res_ != nullptr &&
+                   cached_index_chunk_valid_res_ != nullptr,
+               "json stats cached bitmaps are missing");
+    if (execute_all_at_once_ && current_data_global_pos_ == 0 &&
+        int64_t(cached_index_chunk_res_->size()) == active_count_ &&
+        int64_t(cached_index_chunk_valid_res_->size()) == active_count_) {
+        current_data_global_pos_ = active_count_;
+        return ExprCacheHelper::MoveToColumn(
+            std::move(cached_index_chunk_res_),
+            std::move(cached_index_chunk_valid_res_));
+    }
+    AssertInfo(int64_t(cached_index_chunk_res_->size()) >=
+                   current_data_global_pos_ + real_batch_size,
+               "json stats bitmap covers {} rows, batch needs rows [{}, {})",
+               cached_index_chunk_res_->size(),
+               current_data_global_pos_,
+               current_data_global_pos_ + real_batch_size);
+    AssertInfo(
+        int64_t(cached_index_chunk_valid_res_->size()) >=
+            current_data_global_pos_ + real_batch_size,
+        "json stats valid bitmap covers {} rows, batch needs rows [{}, {})",
+        cached_index_chunk_valid_res_->size(),
+        current_data_global_pos_,
+        current_data_global_pos_ + real_batch_size);
+    TargetBitmap result;
+    TargetBitmap valid_result;
+    result.append(
         *cached_index_chunk_res_, current_data_global_pos_, real_batch_size);
+    valid_result.append(*cached_index_chunk_valid_res_,
+                        current_data_global_pos_,
+                        real_batch_size);
     MoveCursor();
-    return res;
+    return std::make_shared<ColumnVector>(std::move(result),
+                                          std::move(valid_result));
 }
 
 void
@@ -380,18 +349,118 @@ PhyExistsFilterExpr::CompleteJsonStatsExistence(const std::string& pointer,
     // Shared BSON postings skip explicit nulls and legacy shredded string
     // columns drop empty strings. Resolve remaining rows against the source
     // column before caching the full result.
+    if (exists.empty()) {
+        return;
+    }
+    const size_t total = exists.size();
+    const size_t resolved = exists.count();
+    const size_t unresolved = total - resolved;
+    if (unresolved == 0) {
+        return;
+    }
+
     auto column = CaptureDataScanResources().first;
     AssertInfo(column != nullptr,
                "JSON path existence requires the data column");
-    std::vector<int64_t> offsets;
-    const auto limit =
-        std::min(static_cast<size_t>(raw_batch_size_), exists.size());
-    offsets.reserve(limit);
-    for (auto row = exists.find_first(false); row.has_value();) {
+
+    const auto check_cancellation = [this]() {
         if (op_ctx_ != nullptr &&
             op_ctx_->cancellation_token.isCancellationRequested()) {
             throw folly::FutureCancellation();
         }
+    };
+
+    constexpr size_t kSparseRecheckMaxDenominator = 4;  // <= 25% unresolved
+    const auto batch_limit = std::max<int64_t>(raw_batch_size_, 1);
+
+    if (resolved == 0) {
+        // Completely unresolved segment: run a straight sequential raw scan.
+        check_cancellation();
+        auto options =
+            ColumnInterface::ScanOptions::ForData(0, DataTargetType<Json>());
+        options.prefetch = true;
+        auto cursor = column->Scan(op_ctx_, options);
+        AssertInfo(cursor != nullptr,
+                   "JSON path existence requires a scannable data column");
+        ScanBatch batch;
+        const auto total_rows = static_cast<int64_t>(total);
+        int64_t pos = 0;
+        while (pos < total_rows) {
+            check_cancellation();
+            const auto limit = std::min(batch_limit, total_rows - pos);
+            AssertInfo(
+                cursor->Next(limit, ScanReadMode::DataAndValidity, &batch) &&
+                    batch.row_id_start == pos && batch.size > 0 &&
+                    batch.size <= limit && !batch.data_skipped,
+                "Incomplete JSON existence scan at row {}",
+                pos);
+            const auto* values = batch.values.data_as<Json>();
+            for (int64_t i = 0; i < batch.size; ++i) {
+                exists[pos + i] = (!batch.validity || batch.validity[i]) &&
+                                  values[i].exist(pointer);
+            }
+            pos += batch.size;
+        }
+        return;
+    }
+
+    if (unresolved > total / kSparseRecheckMaxDenominator) {
+        // Dense unresolved set: sequential masked scan skips already-true rows
+        // and seeks past all-resolved gaps between batches.
+        auto first_unresolved = exists.find_first(false);
+        if (!first_unresolved.has_value()) {
+            return;
+        }
+        check_cancellation();
+        int64_t pos = static_cast<int64_t>(*first_unresolved);
+        auto options =
+            ColumnInterface::ScanOptions::ForData(pos, DataTargetType<Json>());
+        options.prefetch = true;
+        auto cursor = column->Scan(op_ctx_, options);
+        AssertInfo(cursor != nullptr,
+                   "JSON path existence requires a scannable data column");
+        ScanBatch batch;
+        const auto total_rows = static_cast<int64_t>(total);
+        while (pos < total_rows) {
+            check_cancellation();
+            const auto limit = std::min(batch_limit, total_rows - pos);
+            AssertInfo(
+                cursor->Next(limit, ScanReadMode::DataAndValidity, &batch) &&
+                    batch.row_id_start == pos && batch.size > 0 &&
+                    batch.size <= limit && !batch.data_skipped,
+                "Incomplete JSON existence masked scan at row {}",
+                pos);
+            const auto* values = batch.values.data_as<Json>();
+            for (int64_t i = 0; i < batch.size; ++i) {
+                const auto row_id = pos + i;
+                if (exists[row_id]) {
+                    continue;
+                }
+                exists[row_id] = (!batch.validity || batch.validity[i]) &&
+                                 values[i].exist(pointer);
+            }
+            pos += batch.size;
+            if (pos < total_rows) {
+                auto next = exists.find_next(pos - 1, false);
+                if (!next.has_value()) {
+                    break;
+                }
+                const auto next_pos = static_cast<int64_t>(*next);
+                if (next_pos > pos) {
+                    cursor->Seek(next_pos);
+                    pos = next_pos;
+                }
+            }
+        }
+        return;
+    }
+
+    // Sparse unresolved set: batch unresolved offsets into Take.
+    std::vector<int64_t> offsets;
+    const auto limit = std::min(static_cast<size_t>(batch_limit), unresolved);
+    offsets.reserve(limit);
+    for (auto row = exists.find_first(false); row.has_value();) {
+        check_cancellation();
         offsets.clear();
         while (row && offsets.size() < limit) {
             offsets.push_back(*row);

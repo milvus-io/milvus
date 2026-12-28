@@ -2591,8 +2591,16 @@ TEST_P(JsonStatsExistsOrderTest, ResolvedParentSkipsRemainingColumns) {
         17;  // Exercise a partial bitmap word and final batch.
     const bool array_first = GetParam();
     const std::string scalar_key = array_first ? "z" : "a";
-    enum LastRow { Scalar, ComplementaryScalars, Array, Shared, Empty };
-    for (auto last_row : {Scalar, ComplementaryScalars, Array, Shared, Empty}) {
+    enum LastRow {
+        Scalar,
+        ComplementaryScalars,
+        Array,
+        EmptyArray,
+        Shared,
+        Empty
+    };
+    for (auto last_row :
+         {Scalar, ComplementaryScalars, Array, EmptyArray, Shared, Empty}) {
         SCOPED_TRACE(last_row);
         const int64_t id = 55594 + last_row + (array_first ? 10 : 0);
         auto schema = std::make_shared<Schema>();
@@ -2615,12 +2623,19 @@ TEST_P(JsonStatsExistsOrderTest, ResolvedParentSkipsRemainingColumns) {
                 parent[scalar_key] = nullptr;
                 if (last_row == Array) {
                     parent["b"] = nlohmann::json::array({1});
-                } else if (last_row == Shared) {
-                    parent["c"] = 1;
+                } else if (last_row == EmptyArray) {
+                    // Valid shredded array with only null elements still
+                    // establishes path presence via validity alone.
+                    parent["b"] = nulls;
+                } else {
+                    parent["b"] = nullptr;
+                    parent["d"] = nullptr;
+                    if (last_row == Shared) {
+                        parent["c"] = 1;
+                    }
                 }
             }
-            // Resolved rows can have NULL array entries too. Skipping their
-            // cells must not read validity or erase the scalar's true result.
+            // Resolved rows can have NULL array entries too.
             if (i == 1) {
                 parent["b"] = nullptr;
                 parent["d"] = nullptr;
@@ -2755,20 +2770,21 @@ TEST_P(JsonStatsExistsOrderTest, ResolvedParentSkipsRemainingColumns) {
                       Json(simdjson::padded_string(rows[i])).exist("/parent"))
                 << i;
         }
-        const bool scalars_resolve =
-            last_row == Scalar || last_row == ComplementaryScalars;
-        EXPECT_EQ(array_b->array_scans, scalars_resolve ? 0 : 1);
+        const bool scalar_resolves_first = !array_first && last_row == Scalar;
+        const bool b_resolves_remaining =
+            !array_first && (last_row == Array || last_row == EmptyArray);
+        const bool needs_shared = last_row == Shared || last_row == Empty;
+        EXPECT_EQ(array_b->array_scans, scalar_resolves_first ? 0 : 1);
         EXPECT_EQ(array_d->array_scans,
-                  scalars_resolve || last_row == Array ? 0 : 1);
-        EXPECT_EQ(shared->shared_reads == 0,
-                  scalars_resolve || last_row == Array);
-        EXPECT_EQ(
-            array_b->pinned_chunks,
-            scalars_resolve ? std::vector<int64_t>{} : std::vector<int64_t>{2});
+                  scalar_resolves_first || b_resolves_remaining ? 0 : 1);
+        EXPECT_EQ(shared->shared_reads == 0, !needs_shared);
+        const std::vector<int64_t> all_chunks{0, 1, 2};
+        EXPECT_EQ(array_b->pinned_chunks,
+                  scalar_resolves_first ? std::vector<int64_t>{} : all_chunks);
         EXPECT_EQ(array_d->pinned_chunks,
-                  scalars_resolve || last_row == Array
+                  scalar_resolves_first || b_resolves_remaining
                       ? std::vector<int64_t>{}
-                      : std::vector<int64_t>{2});
+                      : all_chunks);
     }
 }
 
@@ -3451,13 +3467,61 @@ class JsonStatsRawReadColumn : public ChunkedVariableColumn<Json> {
     ScanResult
     Scan(OpContext* ctx, const ScanOptions& options) const override {
         ++scans;
-        return source_->Scan(ctx, options);
+        class CountingScanCursor : public ScanCursor {
+         public:
+            CountingScanCursor(
+                ScanResult inner,
+                std::vector<int64_t>& batches,
+                folly::CancellationSource* cancel_after_first_batch)
+                : inner_(std::move(inner)),
+                  batches_(batches),
+                  cancel_after_first_batch_(cancel_after_first_batch) {
+            }
+
+            int64_t
+            Position() const override {
+                return inner_->Position();
+            }
+
+            void
+            Seek(int64_t position) override {
+                inner_->Seek(position);
+            }
+
+            bool
+            Next(int64_t length,
+                 ScanReadMode read_mode,
+                 ScanBatch* out) override {
+                const bool ok = inner_->Next(length, read_mode, out);
+                if (ok) {
+                    batches_.push_back(out->size);
+                    if (cancel_after_first_batch_ != nullptr) {
+                        cancel_after_first_batch_->requestCancellation();
+                    }
+                }
+                return ok;
+            }
+
+         private:
+            ScanResult inner_;
+            std::vector<int64_t>& batches_;
+            folly::CancellationSource* cancel_after_first_batch_;
+        };
+        auto inner = source_->Scan(
+            cancel_on_scan_batch != nullptr ? nullptr : ctx, options);
+        if (!inner) {
+            return inner;
+        }
+        return std::make_unique<CountingScanCursor>(
+            std::move(inner), scan_batch_sizes, cancel_on_scan_batch);
     }
 
     mutable std::vector<int64_t> rows;
     mutable std::vector<int64_t> batch_sizes;
+    mutable std::vector<int64_t> scan_batch_sizes;
     mutable int64_t scans = 0;
     folly::CancellationSource* cancel_on_take = nullptr;
+    folly::CancellationSource* cancel_on_scan_batch = nullptr;
 
  private:
     std::shared_ptr<ColumnInterface> source_;
@@ -3638,6 +3702,7 @@ CheckJsonStatsReads(JsonStatsReadFixture& fixture,
             .result;
     fixture.column->rows.clear();
     fixture.column->batch_sizes.clear();
+    fixture.column->scan_batch_sizes.clear();
     fixture.column->scans = 0;
     exec::QueryContext query(
         DEAFULT_QUERY_ID, fixture.segment.get(), rows, MAX_TIMESTAMP);
@@ -3681,21 +3746,29 @@ CheckJsonStatsReads(JsonStatsReadFixture& fixture,
         }
         seen += column->size();
     }
-    EXPECT_EQ(fixture.column->scans, 0);
-    std::vector<int64_t> expected_all_reads;
-    std::vector<int64_t> expected_batches;
-    for (int64_t pass = 0; pass < read_passes; ++pass) {
-        expected_all_reads.insert(expected_all_reads.end(),
-                                  expected_reads.begin(),
-                                  expected_reads.end());
-        for (int64_t remaining = expected_reads.size(); remaining > 0;) {
-            const auto size = std::min(remaining, kTestBatchSize);
-            expected_batches.push_back(size);
-            remaining -= size;
+    const bool expect_scan =
+        expected_reads.size() > static_cast<size_t>(rows) / 4;
+    if (expect_scan) {
+        EXPECT_EQ(fixture.column->scans, read_passes);
+        EXPECT_TRUE(fixture.column->rows.empty());
+        EXPECT_TRUE(fixture.column->batch_sizes.empty());
+    } else {
+        EXPECT_EQ(fixture.column->scans, 0);
+        std::vector<int64_t> expected_all_reads;
+        std::vector<int64_t> expected_batches;
+        for (int64_t pass = 0; pass < read_passes; ++pass) {
+            expected_all_reads.insert(expected_all_reads.end(),
+                                      expected_reads.begin(),
+                                      expected_reads.end());
+            for (int64_t remaining = expected_reads.size(); remaining > 0;) {
+                const auto size = std::min(remaining, kTestBatchSize);
+                expected_batches.push_back(size);
+                remaining -= size;
+            }
         }
+        EXPECT_EQ(fixture.column->rows, expected_all_reads);
+        EXPECT_EQ(fixture.column->batch_sizes, expected_batches);
     }
-    EXPECT_EQ(fixture.column->rows, expected_all_reads);
-    EXPECT_EQ(fixture.column->batch_sizes, expected_batches);
 }
 
 }  // namespace
@@ -3928,50 +4001,58 @@ TEST(JsonStatsEmptyStringTest, ScalarParentIgnoresLegacyStringDescendants) {
 
 TEST(JsonStatsEmptyStringTest, ExistsRechecksOnlyUnresolvedRows) {
     DisableExprCache disable_cache;
-    // More than one default-sized batch of unresolved rows and an odd tail.
+    // Keep unresolved sets sparse (<= 25%) with multiple Take batches and an
+    // odd tail so this test exercises exact offset-based recheck.
     constexpr int64_t n = 3 * DEFAULT_EXEC_EVAL_EXPR_BATCH_SIZE + 11;
     std::vector<std::string> raw, legacy;
     std::vector<uint8_t> valid((n + 7) / 8, 0);
     std::vector<int64_t> parent_unresolved, leaf_unresolved, new_unresolved;
     for (int64_t row = 0; row < n; ++row) {
-        const auto kind = row % 12;
-        nlohmann::json parent = {{"arr", nlohmann::json::array({nullptr})}};
-        if (kind < 4) {
+        const auto kind = row % 32;
+        nlohmann::json parent = nlohmann::json::object();
+        if (kind < 24) {
             parent["b"] = "hit";
             parent["n"] = 1;
-        } else if (kind == 4 || kind == 6 || kind == 7 || kind == 8 ||
-                   kind == 9) {
+            if (kind < 12) {
+                parent["arr"] = nlohmann::json::array({nullptr});
+            }
+        } else if (kind == 24 || kind == 26 || kind == 27 || kind == 28 ||
+                   kind == 29) {
             parent["b"] = "";
-        } else if (kind == 5) {
+        } else if (kind == 25) {
             parent["b"] = nullptr;
-        } else if (kind == 11) {
+        } else if (kind == 31) {
             parent["b"] = nlohmann::json::object();
         }
-        if (kind == 6)
+        if (kind == 26)
             parent["n"] = 1;
-        if (kind == 7)
-            parent["arr"] = nlohmann::json::array({1});
-        if (kind == 8)
+        if (kind == 27)
+            // Shredded empty-by-legacy array still resolves parent existence
+            // via validity alone without falling back to raw Take.
+            parent["arr"] = nlohmann::json::array({nullptr});
+        if (kind == 28)
             parent["shared"] = 1;
         raw.push_back(nlohmann::json({{"a", parent}}).dump());
         if (parent.contains("b") && parent["b"] == "")
             parent["b"] = nullptr;
         legacy.push_back(nlohmann::json({{"a", parent}}).dump());
-        if (kind != 9)
+        if (kind != 29)
             valid[row / 8] |= 1 << (row % 8);
-        if (kind >= 4)
+        if (kind >= 24)
             leaf_unresolved.push_back(row);
-        if (kind == 4 || kind == 5 || kind >= 9)
+        if (kind == 24 || kind == 25 || kind >= 29)
             parent_unresolved.push_back(row);
-        if (kind == 5 || kind >= 9)
+        if (kind == 25 || kind >= 29)
             new_unresolved.push_back(row);
     }
-    ASSERT_GT(new_unresolved.size(), DEFAULT_EXEC_EVAL_EXPR_BATCH_SIZE);
-    ASSERT_NE(new_unresolved.size() % DEFAULT_EXEC_EVAL_EXPR_BATCH_SIZE, 0);
+    constexpr int64_t kTestBatchSize = 37;
+    ASSERT_GT(new_unresolved.size(), static_cast<size_t>(kTestBatchSize));
+    ASSERT_NE(new_unresolved.size() % kTestBatchSize, 0u);
     ASSERT_GT(parent_unresolved.size(), new_unresolved.size());
-    ASSERT_NE(parent_unresolved.size() % DEFAULT_EXEC_EVAL_EXPR_BATCH_SIZE, 0);
+    ASSERT_NE(parent_unresolved.size() % kTestBatchSize, 0u);
     ASSERT_GT(leaf_unresolved.size(), parent_unresolved.size());
-    ASSERT_NE(leaf_unresolved.size() % DEFAULT_EXEC_EVAL_EXPR_BATCH_SIZE, 0);
+    ASSERT_LE(leaf_unresolved.size(), static_cast<size_t>(n) / 4);
+    ASSERT_NE(leaf_unresolved.size() % kTestBatchSize, 0u);
     for (bool old : {false, true}) {
         auto fixture =
             MakeJsonStatsReadFixture(raw, old ? legacy : raw, valid, old);
@@ -4026,6 +4107,178 @@ TEST(JsonStatsEmptyStringTest, ExistsRechecksOnlyUnresolvedRows) {
                         std::make_shared<expr::LogicalUnaryExpr>(
                             expr::LogicalUnaryExpr::OpType::LogicalNot, exists),
                         {});
+}
+
+TEST(JsonStatsExistsTest, ShreddedEmptyArraysResolveWithoutRawReads) {
+    DisableExprCache disable_cache;
+    // Segment containing only shredded empty/null/empty-object arrays must
+    // resolve via validity alone without touching the raw JSON column.
+    const std::vector<std::string> only_empty_arrays{
+        R"({"a":[]})",
+        R"({"a":[null]})",
+        R"({"a":[{}]})",
+        R"({"a":[null,{},[]]})",
+        R"({"a":[]})",
+        R"({"a":[null,null]})",
+        R"({"a":[{}]})",
+        R"({"a":[[]]})",
+    };
+    auto all_valid = std::vector<uint8_t>{0xff};
+    auto fixture = MakeJsonStatsReadFixture(
+        only_empty_arrays, only_empty_arrays, all_valid, false);
+    auto stats = fixture.segment->GetJsonStats(nullptr, fixture.fid);
+    ASSERT_FALSE(stats->GetShreddingField("/a", JSONType::ARRAY).empty());
+    auto exists = std::make_shared<expr::ExistsExpr>(
+        expr::ColumnInfo(fixture.fid, DataType::JSON, {"a"}));
+    CheckJsonStatsReads(fixture, exists, {});
+    CheckJsonStatsReads(fixture,
+                        std::make_shared<expr::LogicalUnaryExpr>(
+                            expr::LogicalUnaryExpr::OpType::LogicalNot, exists),
+                        {});
+
+    // When a few rows are missing or SQL NULL, only those rows are rechecked
+    // via sparse Take; none of the empty-array rows trigger raw reads.
+    auto mixed = only_empty_arrays;
+    mixed.push_back(R"({})");
+    mixed.push_back(R"({"a":[]})");  // SQL NULL
+    std::vector<uint8_t> mixed_valid{0xff, 0x01};
+    auto mixed_fixture =
+        MakeJsonStatsReadFixture(mixed, mixed, mixed_valid, false);
+    auto mixed_stats =
+        mixed_fixture.segment->GetJsonStats(nullptr, mixed_fixture.fid);
+    ASSERT_FALSE(mixed_stats->GetShreddingField("/a", JSONType::ARRAY).empty());
+    auto mixed_exists = std::make_shared<expr::ExistsExpr>(
+        expr::ColumnInfo(mixed_fixture.fid, DataType::JSON, {"a"}));
+    CheckJsonStatsReads(mixed_fixture, mixed_exists, {8, 9});
+}
+
+TEST(JsonStatsEmptyStringTest,
+     ExistsUsesSequentialScanForAbsentAndDenseUnresolved) {
+    DisableExprCache disable_cache;
+    // 1) Completely unresolved (absent path) and dense unresolved (1% present,
+    //    99% unresolved) must use sequential Scan instead of Take.
+    {
+        constexpr int64_t rows = 300;
+        std::vector<std::string> raw;
+        raw.reserve(rows);
+        for (int64_t i = 0; i < rows; ++i) {
+            if (i % 100 == 0) {
+                raw.push_back(R"({"present":1,"rare":1})");
+            } else if (i % 100 == 50) {
+                raw.push_back(R"({"present":1,"rare":null})");
+            } else {
+                raw.push_back(R"({"present":1})");
+            }
+        }
+        std::vector<uint8_t> valid((rows + 7) / 8, 0xff);
+        auto fixture = MakeJsonStatsReadFixture(raw, raw, valid, false);
+        auto stats = fixture.segment->GetJsonStats(nullptr, fixture.fid);
+        ASSERT_FALSE(
+            stats->GetShreddingField("/present", JSONType::INT64).empty());
+        ASSERT_TRUE(stats->GetShreddingFields("/rare").empty());
+        ASSERT_TRUE(stats->GetShreddingFields("/absent").empty());
+
+        // Absent path: 0% resolved -> straight sequential Scan, no Take.
+        auto absent_exists = std::make_shared<expr::ExistsExpr>(
+            expr::ColumnInfo(fixture.fid, DataType::JSON, {"absent"}));
+        std::vector<int64_t> all_rows(rows);
+        std::iota(all_rows.begin(), all_rows.end(), 0);
+        CheckJsonStatsReads(fixture, absent_exists, all_rows);
+        EXPECT_EQ(fixture.column->scans, 1);
+        EXPECT_TRUE(fixture.column->rows.empty());
+
+        // 1% resolved in stats, 99% unresolved -> dense masked sequential Scan.
+        auto rare_exists = std::make_shared<expr::ExistsExpr>(
+            expr::ColumnInfo(fixture.fid, DataType::JSON, {"rare"}));
+        std::vector<int64_t> rare_unresolved;
+        for (int64_t i = 0; i < rows; ++i) {
+            if (i % 100 != 0) {
+                rare_unresolved.push_back(i);
+            }
+        }
+        CheckJsonStatsReads(fixture, rare_exists, rare_unresolved);
+        EXPECT_EQ(fixture.column->scans, 1);
+        EXPECT_TRUE(fixture.column->rows.empty());
+    }
+
+    // 2) Dense unresolved set with all-resolved leading and trailing regions
+    //    skips both ends via start_offset and early exit on masked scan.
+    {
+        constexpr int64_t rows = 450;
+        std::vector<std::string> raw;
+        raw.reserve(rows);
+        std::vector<int64_t> unresolved;
+        for (int64_t i = 0; i < rows; ++i) {
+            if (i < 100 || i >= 350) {
+                raw.push_back(R"({"a":1})");
+            } else if (i % 2 == 0) {
+                raw.push_back(R"({"a":null})");
+                unresolved.push_back(i);
+            } else {
+                raw.push_back(R"({})");
+                unresolved.push_back(i);
+            }
+        }
+        std::vector<uint8_t> valid((rows + 7) / 8, 0xff);
+        auto fixture = MakeJsonStatsReadFixture(raw, raw, valid, false);
+        auto stats = fixture.segment->GetJsonStats(nullptr, fixture.fid);
+        ASSERT_FALSE(stats->GetShreddingField("/a", JSONType::INT64).empty());
+        auto exists = std::make_shared<expr::ExistsExpr>(
+            expr::ColumnInfo(fixture.fid, DataType::JSON, {"a"}));
+        CheckJsonStatsReads(fixture, exists, unresolved);
+        EXPECT_EQ(fixture.column->scans, 1);
+        EXPECT_TRUE(fixture.column->rows.empty());
+        const int64_t scanned_rows =
+            std::accumulate(fixture.column->scan_batch_sizes.begin(),
+                            fixture.column->scan_batch_sizes.end(),
+                            int64_t{0});
+        EXPECT_LE(scanned_rows, 250 + 37);
+    }
+
+    // 3) Cancellation stops both completely-unresolved scan and dense masked
+    //    scan after the first raw batch.
+    {
+        constexpr int64_t batch = DEFAULT_EXEC_EVAL_EXPR_BATCH_SIZE;
+        milvus::test::ExprBatchSizeGuard batch_size_guard(batch);
+        constexpr int64_t rows = 3 * batch + 1;
+        std::vector<std::string> raw(rows, R"({"present":1})");
+        for (int64_t i = 0; i < rows; i += 10) {
+            raw[i] = R"({"present":1,"rare":1})";
+        }
+        std::vector<uint8_t> valid((rows + 7) / 8, 0xff);
+        auto fixture = MakeJsonStatsReadFixture(raw, raw, valid, false);
+        for (const char* path : {"absent", "rare"}) {
+            SCOPED_TRACE(path);
+            fixture.column->rows.clear();
+            fixture.column->batch_sizes.clear();
+            fixture.column->scan_batch_sizes.clear();
+            fixture.column->scans = 0;
+            folly::CancellationSource cancel;
+            OpContext op_context;
+            op_context.cancellation_token = cancel.getToken();
+            fixture.column->cancel_on_scan_batch = &cancel;
+            auto reset_guard = folly::makeGuard(
+                [&] { fixture.column->cancel_on_scan_batch = nullptr; });
+
+            auto exists = std::make_shared<expr::ExistsExpr>(
+                expr::ColumnInfo(fixture.fid, DataType::JSON, {path}));
+            exec::QueryContext query(
+                DEAFULT_QUERY_ID, fixture.segment.get(), rows, MAX_TIMESTAMP);
+            query.set_op_context(&op_context);
+            query.set_read_snapshot(fixture.snapshot);
+            exec::ExecContext exec_context(&query);
+            auto compiled =
+                exec::CompileExpressions({exists}, &exec_context, {}, false);
+            exec::EvalCtx eval_context(&exec_context);
+            VectorPtr result;
+            EXPECT_THROW(compiled[0]->Eval(eval_context, result),
+                         folly::FutureCancellation);
+            EXPECT_EQ(fixture.column->scans, 1);
+            EXPECT_EQ(fixture.column->scan_batch_sizes,
+                      std::vector<int64_t>{batch});
+            EXPECT_TRUE(fixture.column->rows.empty());
+        }
+    }
 }
 
 namespace {
@@ -4183,6 +4436,111 @@ TEST(ExprCacheFlightJsonStatsTest, ExistsComputesOnceAndMatchesRawData) {
             EXPECT_EQ(flights.GetStats().waiters, 0);
             EXPECT_EQ(manager.GetMaterializationBytes(), 0);
         }
+    }
+}
+
+TEST(ExprCacheFlightJsonStatsTest,
+     ExistsExecuteAllAtOnceRetainsMaterializationLease) {
+    auto& manager = exec::ExprResCacheManager::Instance();
+    const auto directory =
+        std::filesystem::temp_directory_path() /
+        ("json-stats-exists-lease-" +
+         std::to_string(
+             std::chrono::steady_clock::now().time_since_epoch().count()));
+    auto cleanup = folly::makeGuard([&] {
+        manager.Clear();
+        exec::ExprResCacheManager::SetEnabled(false);
+        std::filesystem::remove_all(directory);
+    });
+    auto schema = std::make_shared<Schema>();
+    auto field = schema->AddDebugField("json", DataType::JSON, true);
+    const std::vector<std::string> documents{R"({"n":1})",
+                                             R"({"n":2})",
+                                             R"({"n":null})",
+                                             R"({})",
+                                             R"({"n":5})",
+                                             R"({"n":6})",
+                                             R"({"n":7})",
+                                             R"({"n":8})"};
+    const std::vector<uint8_t> validity{0x7F};
+    const auto rows = static_cast<int64_t>(documents.size());
+
+    auto stats = BuildAndLoadJsonKeyStats(documents,
+                                          field,
+                                          TestLocalPath,
+                                          1802,
+                                          2802,
+                                          3802,
+                                          field.get(),
+                                          5802,
+                                          1,
+                                          &validity);
+    auto segment = segcore::CreateSealedSegment(schema, empty_index_meta, 3802);
+    auto* sealed =
+        dynamic_cast<segcore::ChunkedSegmentSealedImpl*>(segment.get());
+    ASSERT_NE(sealed, nullptr);
+    sealed->SetJsonStatsForTesting(field,
+                                   MakeTestJsonStatsSlot(std::move(stats)));
+    auto data = std::make_shared<FieldData<milvus::Json>>(DataType::JSON, true);
+    data->FillFieldData(MakeNullableJsonArray(documents, validity));
+    milvus::test::expr_index::RawFieldFiles files;
+    segment->LoadFieldData(files.Prepare(field, {data}));
+    auto expr = std::make_shared<expr::ExistsExpr>(
+        expr::ColumnInfo(field, DataType::JSON, {"n"}));
+
+    for (auto mode : {exec::CacheMode::Memory, exec::CacheMode::Disk}) {
+        SCOPED_TRACE(static_cast<int>(mode));
+        exec::ExprResCacheManager::SetEnabled(false);
+        manager.Clear();
+        exec::CacheConfig cache;
+        cache.mode = mode;
+        cache.disk_base_path = directory.string();
+        cache.mem_min_eval_duration_us = cache.disk_min_eval_duration_us = 0;
+        cache.admission_threshold = 1;
+        ASSERT_TRUE(manager.SetConfig(cache));
+        exec::ExprResCacheManager::SetEnabled(true);
+
+        // Warm the cache first.
+        auto warm =
+            milvus::test::EvalExprInBatches(expr, segment.get(), rows).result;
+        ASSERT_EQ(warm->size(), rows);
+        ASSERT_EQ(manager.GetEntryCount(), 1);
+        ASSERT_EQ(manager.GetMaterializationBytes(), 0u);
+
+        // Execute all-at-once on a cache hit and verify the materialization
+        // lease outlives the expression and cache clear until output dies.
+        exec::QueryContext query(
+            "json-stats-exists-lease", segment.get(), rows, MAX_TIMESTAMP);
+        query.set_read_snapshot(segment->CaptureReadSnapshot());
+        exec::ExecContext context(&query);
+        auto compiled = exec::CompileExpressions({expr}, &context, {}, false);
+        ASSERT_TRUE(compiled[0]->CanExecuteAllAtOnce());
+        compiled[0]->SetExecuteAllAtOnce();
+        exec::EvalCtx evaluation(&context);
+        VectorPtr output;
+        compiled[0]->Eval(evaluation, output);
+        auto column = std::dynamic_pointer_cast<ColumnVector>(output);
+        ASSERT_NE(column, nullptr);
+        ASSERT_EQ(column->size(), rows);
+        TargetBitmapView actual(column->GetRawData(), rows);
+        TargetBitmapView valid(column->GetValidRawData(), rows);
+        for (int64_t i = 0; i < rows; ++i) {
+            EXPECT_TRUE(valid[i]) << i;
+            EXPECT_EQ(bool(actual[i]), i != 3 && i != 7) << i;
+        }
+        // Second call must report exhaustion rather than touching moved state.
+        VectorPtr tail;
+        compiled[0]->Eval(evaluation, tail);
+        EXPECT_EQ(tail, nullptr);
+
+        const auto retained = manager.GetMaterializationBytes();
+        EXPECT_GT(retained, 0u);
+        compiled.clear();
+        manager.Clear();
+        EXPECT_EQ(manager.GetMaterializationBytes(), retained);
+        output.reset();
+        column.reset();
+        EXPECT_EQ(manager.GetMaterializationBytes(), 0u);
     }
 }
 

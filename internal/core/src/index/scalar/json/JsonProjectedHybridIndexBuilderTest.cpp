@@ -18,6 +18,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <memory>
 #include <tuple>
 #include <string>
@@ -33,7 +34,9 @@
 #include "index/IndexTypeAdapter.h"
 #include "index/Meta.h"
 #include "index/contracts/query/IJsonIndexReader.h"
+#include "index/contracts/query/INgramReader.h"
 #include "index/contracts/query/IScalarPredicateReader.h"
+#include "index/scalar/ngram/JsonProjectedString.h"
 #include "index/scalar/sort/SortedIndexFormat.h"
 #include "index/test_utils/ArtifactTestUtils.h"
 #include "indexbuilder/BuildInputMaterializer.h"
@@ -44,14 +47,23 @@ namespace milvus::index::test {
 namespace {
 
 FieldDataPtr
-RawJsonFieldData(const std::vector<std::string>& raw) {
+RawJsonFieldData(const std::vector<std::string>& raw,
+                 const std::vector<uint8_t>* validity = nullptr) {
     std::vector<Json> documents;
     documents.reserve(raw.size());
     for (const auto& value : raw) {
         documents.emplace_back(simdjson::padded_string(value));
     }
-    auto field = std::make_shared<FieldData<Json>>(DataType::JSON, false);
-    field->add_json_data(documents);
+    const bool nullable = validity != nullptr;
+    auto field = std::make_shared<FieldData<Json>>(DataType::JSON, nullable);
+    if (nullable) {
+        field->FillFieldData(documents.data(),
+                             validity->data(),
+                             static_cast<ssize_t>(documents.size()),
+                             0);
+    } else {
+        field->add_json_data(documents);
+    }
     return field;
 }
 
@@ -62,7 +74,9 @@ BuildProjectedIndex(const std::vector<std::string>& raw,
                     std::string_view path,
                     int cardinality_limit = 16,
                     int engine_version = 3,
-                    const std::string& index_type = HYBRID_INDEX_TYPE) {
+                    const std::string& index_type = HYBRID_INDEX_TYPE,
+                    const std::vector<uint8_t>* validity = nullptr,
+                    const std::string& cast_function = "") {
     Config params = {
         {"field_type", static_cast<int>(DataType::JSON)},
         {"value_type", static_cast<int>(value_type)},
@@ -75,6 +89,9 @@ BuildProjectedIndex(const std::vector<std::string>& raw,
         {SCALAR_INDEX_ENGINE_VERSION, engine_version},
         {ENABLE_ARRAY_SORT_INDEX, true},
     };
+    if (!cast_function.empty()) {
+        params[JSON_CAST_FUNCTION] = cast_function;
+    }
     if (engine_version >= sort_format::kMinBlockedEngineVersion) {
         params["sort_block_strategy"] = "rows";
     }
@@ -84,6 +101,10 @@ BuildProjectedIndex(const std::vector<std::string>& raw,
         params[HYBRID_HIGH_CARDINALITY_INDEX_TYPE] =
             value_type == DataType::VARCHAR ? INVERTED_INDEX_TYPE
                                             : ASCENDING_SORT;
+    } else if (index_type == NGRAM_INDEX_TYPE) {
+        params[MIN_GRAM] = 2;
+        params[MAX_GRAM] = 4;
+        params["local_dir"] = std::filesystem::temp_directory_path().string();
     }
     const auto adapted = AdaptIndexType({.index_type = index_type,
                                          .field_type = DataType::JSON,
@@ -93,7 +114,7 @@ BuildProjectedIndex(const std::vector<std::string>& raw,
     }
     auto materializer = indexbuilder::MakeScalarBuildInputMaterializer(
         DataType::JSON, value_type, raw.size(), adapted.family, adapted.params);
-    materializer->Add(RawJsonFieldData(raw));
+    materializer->Add(RawJsonFieldData(raw, validity));
     EXPECT_TRUE(materializer->TryReserveBuild());
     auto artifact = std::move(*materializer).Build();
     EXPECT_NE(artifact, nullptr);
@@ -476,6 +497,350 @@ TEST(JsonProjectedHybridIndexBuilderTest, FullJsonHasNoPhysicalIndex) {
             {.index_type = ASCENDING_SORT,
              .field_type = DataType::JSON,
              .params = {{JSON_PATH, "/a"}, {JSON_CAST_TYPE, "BOOL"}}}));
+    });
+}
+
+TEST(JsonProjectedHybridIndexBuilderTest,
+     SinglePassLocateCoversEdgePathsAndAllMaterializers) {
+    // 1) Root path ("") across DOUBLE, BOOL, VARCHAR, NGRAM, and ARRAY_DOUBLE,
+    //    including SQL NULL, empty bytes, explicit null, and empty containers.
+    {
+        const std::vector<std::string> raw = {
+            R"("sql-null")",   // 0: SQL NULL
+            "",                // 1: empty bytes (no document)
+            "null",            // 2: explicit root JSON null
+            "{}",              // 3: empty object
+            "[]",              // 4: empty array
+            "[null,{}]",       // 5: recursively empty array
+            "42",              // 6: integer -> double 42.0
+            "3.5",             // 7: double 3.5
+            "true",            // 8: bool true
+            "false",           // 9: bool false
+            R"("hello")",      // 10: string "hello"
+            R"("12.5")",       // 11: numeric string for STRING_TO_DOUBLE
+            "[42,3.5,\"x\"]",  // 12: non-empty array
+        };
+        const std::vector<uint8_t> validity{0xfe, 0x1f};
+        const BackendCaseMetadata meta{.row_count = raw.size(),
+                                       .values = {{JSON_PATH, ""}}};
+
+        // DOUBLE (direct DOM extraction)
+        {
+            const auto packed = BuildProjectedIndex(raw,
+                                                    DataType::DOUBLE,
+                                                    "DOUBLE",
+                                                    "",
+                                                    16,
+                                                    3,
+                                                    HYBRID_INDEX_TYPE,
+                                                    &validity);
+            auto reader = OpenV3(
+                ScalarReaderBackends().Get<double>("JsonProjectedHybridDouble"),
+                packed,
+                meta);
+            const auto* json =
+                dynamic_cast<const IJsonIndexReader*>(reader.get());
+            ASSERT_NE(json, nullptr);
+            ExpectHits(json->Exists(""),
+                       raw.size(),
+                       {2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12});
+            ExpectHits(json->IsJsonNull(""), raw.size(), {2});
+            auto resolved =
+                json->Resolve("", JsonCastType::FromString("DOUBLE"));
+            ASSERT_TRUE(static_cast<bool>(resolved));
+            const auto* pred =
+                dynamic_cast<const IScalarPredicateReader<double>*>(
+                    resolved.get());
+            ASSERT_NE(pred, nullptr);
+            const double keys[2] = {42.0, 3.5};
+            ExpectHits(pred->In(2, keys), raw.size(), {6, 7});
+        }
+
+        // DOUBLE with STRING_TO_DOUBLE cast function
+        {
+            const auto packed = BuildProjectedIndex(raw,
+                                                    DataType::DOUBLE,
+                                                    "DOUBLE",
+                                                    "",
+                                                    16,
+                                                    3,
+                                                    HYBRID_INDEX_TYPE,
+                                                    &validity,
+                                                    "STRING_TO_DOUBLE");
+            auto reader = OpenV3(
+                ScalarReaderBackends().Get<double>("JsonProjectedHybridDouble"),
+                packed,
+                meta);
+            const auto* json =
+                dynamic_cast<const IJsonIndexReader*>(reader.get());
+            ASSERT_NE(json, nullptr);
+            auto resolved =
+                json->Resolve("", JsonCastType::FromString("DOUBLE"));
+            ASSERT_TRUE(static_cast<bool>(resolved));
+            const auto* pred =
+                dynamic_cast<const IScalarPredicateReader<double>*>(
+                    resolved.get());
+            ASSERT_NE(pred, nullptr);
+            const double keys[2] = {42.0, 12.5};
+            ExpectHits(pred->In(2, keys), raw.size(), {6, 11});
+        }
+
+        // BOOL
+        {
+            const auto packed = BuildProjectedIndex(raw,
+                                                    DataType::BOOL,
+                                                    "BOOL",
+                                                    "",
+                                                    16,
+                                                    3,
+                                                    HYBRID_INDEX_TYPE,
+                                                    &validity);
+            auto reader = OpenV3(
+                ScalarReaderBackends().Get<bool>("JsonProjectedHybridBool"),
+                packed,
+                meta);
+            const auto* json =
+                dynamic_cast<const IJsonIndexReader*>(reader.get());
+            ASSERT_NE(json, nullptr);
+            ExpectHits(json->IsJsonNull(""), raw.size(), {2});
+            auto resolved = json->Resolve("", JsonCastType::FromString("BOOL"));
+            ASSERT_TRUE(static_cast<bool>(resolved));
+            const auto* pred =
+                dynamic_cast<const IScalarPredicateReader<bool>*>(
+                    resolved.get());
+            ASSERT_NE(pred, nullptr);
+            const bool t = true;
+            const bool f = false;
+            ExpectHits(pred->In(1, &t), raw.size(), {8});
+            ExpectHits(pred->In(1, &f), raw.size(), {9});
+        }
+
+        // VARCHAR
+        {
+            const auto packed = BuildProjectedIndex(raw,
+                                                    DataType::VARCHAR,
+                                                    "VARCHAR",
+                                                    "",
+                                                    16,
+                                                    3,
+                                                    HYBRID_INDEX_TYPE,
+                                                    &validity);
+            auto reader = OpenV3(ScalarReaderBackends().Get<std::string_view>(
+                                     "JsonProjectedHybridVarchar"),
+                                 packed,
+                                 meta);
+            const auto* json =
+                dynamic_cast<const IJsonIndexReader*>(reader.get());
+            ASSERT_NE(json, nullptr);
+            auto resolved =
+                json->Resolve("", JsonCastType::FromString("VARCHAR"));
+            ASSERT_TRUE(static_cast<bool>(resolved));
+            const auto* pred =
+                dynamic_cast<const IScalarPredicateReader<std::string_view>*>(
+                    resolved.get());
+            ASSERT_NE(pred, nullptr);
+            const std::string_view key = "hello";
+            ExpectHits(pred->In(1, &key), raw.size(), {10});
+        }
+
+        // NGRAM
+        {
+            const auto packed = BuildProjectedIndex(raw,
+                                                    DataType::VARCHAR,
+                                                    "VARCHAR",
+                                                    "",
+                                                    16,
+                                                    3,
+                                                    NGRAM_INDEX_TYPE,
+                                                    &validity);
+            auto reader =
+                OpenV3(ScalarReaderBackends().Get<JsonProjectedString>(
+                           "NgramJsonVarcharMin2Max4Heap"),
+                       packed,
+                       meta);
+            const auto* json =
+                dynamic_cast<const IJsonIndexReader*>(reader.get());
+            ASSERT_NE(json, nullptr);
+            ExpectHits(json->Exists(""),
+                       raw.size(),
+                       {2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12});
+            ExpectHits(json->IsJsonNull(""), raw.size(), {2});
+            auto resolved =
+                json->Resolve("", JsonCastType::FromString("VARCHAR"));
+            ASSERT_TRUE(static_cast<bool>(resolved));
+            const auto* ngram =
+                dynamic_cast<const INgramReader*>(resolved.get());
+            ASSERT_NE(ngram, nullptr);
+            TargetBitmap candidates(raw.size(), true);
+            ngram->Candidates("ell", PatternOp::InnerMatch, candidates);
+            ExpectHits(candidates, raw.size(), {10});
+        }
+
+        // ARRAY_DOUBLE at root path
+        {
+            const auto packed = BuildProjectedIndex(raw,
+                                                    DataType::DOUBLE,
+                                                    "ARRAY_DOUBLE",
+                                                    "",
+                                                    16,
+                                                    5,
+                                                    HYBRID_INDEX_TYPE,
+                                                    &validity);
+            auto reader = OpenV3(ScalarReaderBackends().Get<ArrayView>(
+                                     "JsonProjectedHybridArrayDouble"),
+                                 packed,
+                                 meta,
+                                 false,
+                                 nullptr,
+                                 5);
+            const auto* json =
+                dynamic_cast<const IJsonIndexReader*>(reader.get());
+            ASSERT_NE(json, nullptr);
+            auto resolved =
+                json->Resolve("", JsonCastType::FromString("ARRAY_DOUBLE"));
+            ASSERT_TRUE(static_cast<bool>(resolved));
+            const auto* pred =
+                dynamic_cast<const IScalarPredicateReader<double>*>(
+                    resolved.get());
+            const auto* nulls =
+                dynamic_cast<const INullReader*>(resolved.get());
+            ASSERT_NE(pred, nullptr);
+            ASSERT_NE(nulls, nullptr);
+            const double key = 42.0;
+            ExpectHits(pred->In(1, &key), raw.size(), {12});
+            ExpectHits(nulls->IsNotNull(), raw.size(), {4, 5, 12});
+        }
+    }
+
+    // 2) Escaped JSON Pointer tokens (~0, ~1, ~01), numeric object key vs
+    //    array index (/0, /01, /-), empty key (/), and multi-level nesting.
+    {
+        const std::vector<std::string> escaped_rows = {
+            R"({"a/b":{"c~d":"hit","~1":"tilde"}})",
+            R"({"a/b":{"c~d":null}})",
+            R"({"a/b":{"c~d":{}}})",
+            R"({"a/b":{}})",
+        };
+        const auto packed = BuildProjectedIndex(
+            escaped_rows, DataType::VARCHAR, "VARCHAR", "/a~1b/c~0d");
+        auto reader = OpenV3(ScalarReaderBackends().Get<std::string_view>(
+                                 "JsonProjectedHybridVarchar"),
+                             packed,
+                             {.row_count = escaped_rows.size(),
+                              .values = {{JSON_PATH, "/a~1b/c~0d"}}});
+        const auto* json = dynamic_cast<const IJsonIndexReader*>(reader.get());
+        ASSERT_NE(json, nullptr);
+        ExpectHits(json->Exists("/a~1b/c~0d"), escaped_rows.size(), {0, 1, 2});
+        ExpectHits(json->IsJsonNull("/a~1b/c~0d"), escaped_rows.size(), {1});
+        auto resolved =
+            json->Resolve("/a~1b/c~0d", JsonCastType::FromString("VARCHAR"));
+        const auto* pred =
+            dynamic_cast<const IScalarPredicateReader<std::string_view>*>(
+                resolved.get());
+        ASSERT_NE(pred, nullptr);
+        const std::string_view key = "hit";
+        ExpectHits(pred->In(1, &key), escaped_rows.size(), {0});
+
+        // Verify ~01 unescapes to "~1" rather than "/".
+        const auto tilde_packed = BuildProjectedIndex(
+            escaped_rows, DataType::VARCHAR, "VARCHAR", "/a~1b/~01");
+        auto tilde_reader = OpenV3(ScalarReaderBackends().Get<std::string_view>(
+                                       "JsonProjectedHybridVarchar"),
+                                   tilde_packed,
+                                   {.row_count = escaped_rows.size(),
+                                    .values = {{JSON_PATH, "/a~1b/~01"}}});
+        const auto* tilde_json =
+            dynamic_cast<const IJsonIndexReader*>(tilde_reader.get());
+        ASSERT_NE(tilde_json, nullptr);
+        ExpectHits(tilde_json->Exists("/a~1b/~01"), escaped_rows.size(), {0});
+    }
+
+    // Numeric key vs array index: /0 resolves both {"0":...} and [...],
+    // while /01 and /- resolve object keys only and reject arrays.
+    {
+        const std::vector<std::string> idx_rows = {
+            R"({"0":"obj0","01":"obj01","-":"dash"})",
+            R"(["arr0","arr1"])",
+            R"({"0":null})",
+            R"([null])",
+            R"([])",
+        };
+        for (const auto& [path,
+                          exists_hits,
+                          null_hits,
+                          expected_val,
+                          val_hits] :
+             std::vector<std::tuple<std::string,
+                                    std::vector<size_t>,
+                                    std::vector<size_t>,
+                                    std::string_view,
+                                    std::vector<size_t>>>{
+                 {"/0", {0, 1, 2, 3}, {2, 3}, "arr0", {1}},
+                 {"/01", {0}, {}, "obj01", {0}},
+                 {"/-", {0}, {}, "dash", {0}},
+             }) {
+            SCOPED_TRACE(path);
+            const auto packed = BuildProjectedIndex(
+                idx_rows, DataType::VARCHAR, "VARCHAR", path);
+            auto reader = OpenV3(
+                ScalarReaderBackends().Get<std::string_view>(
+                    "JsonProjectedHybridVarchar"),
+                packed,
+                {.row_count = idx_rows.size(), .values = {{JSON_PATH, path}}});
+            const auto* json =
+                dynamic_cast<const IJsonIndexReader*>(reader.get());
+            ASSERT_NE(json, nullptr);
+            ExpectHits(json->Exists(path), idx_rows.size(), exists_hits);
+            ExpectHits(json->IsJsonNull(path), idx_rows.size(), null_hits);
+            auto resolved =
+                json->Resolve(path, JsonCastType::FromString("VARCHAR"));
+            const auto* pred =
+                dynamic_cast<const IScalarPredicateReader<std::string_view>*>(
+                    resolved.get());
+            ASSERT_NE(pred, nullptr);
+            ExpectHits(pred->In(1, &expected_val), idx_rows.size(), val_hits);
+        }
+    }
+
+    // Empty key ("/") and multi-level object+array nesting ("/a/1/b~1c/0").
+    {
+        const std::vector<std::string> nested_rows = {
+            R"({"":"empty_key","a":[0,{"b/c":["deep"]}]})",
+            R"({"a":[0,{"b/c":[null]}]})",
+            R"({"a":[0]})",
+        };
+        const auto empty_key_packed =
+            BuildProjectedIndex(nested_rows, DataType::VARCHAR, "VARCHAR", "/");
+        auto empty_key_reader = OpenV3(
+            ScalarReaderBackends().Get<std::string_view>(
+                "JsonProjectedHybridVarchar"),
+            empty_key_packed,
+            {.row_count = nested_rows.size(), .values = {{JSON_PATH, "/"}}});
+        const auto* empty_key_json =
+            dynamic_cast<const IJsonIndexReader*>(empty_key_reader.get());
+        ASSERT_NE(empty_key_json, nullptr);
+        ExpectHits(empty_key_json->Exists("/"), nested_rows.size(), {0});
+
+        const auto deep_packed = BuildProjectedIndex(
+            nested_rows, DataType::VARCHAR, "VARCHAR", "/a/1/b~1c/0");
+        auto deep_reader = OpenV3(ScalarReaderBackends().Get<std::string_view>(
+                                      "JsonProjectedHybridVarchar"),
+                                  deep_packed,
+                                  {.row_count = nested_rows.size(),
+                                   .values = {{JSON_PATH, "/a/1/b~1c/0"}}});
+        const auto* deep_json =
+            dynamic_cast<const IJsonIndexReader*>(deep_reader.get());
+        ASSERT_NE(deep_json, nullptr);
+        ExpectHits(
+            deep_json->Exists("/a/1/b~1c/0"), nested_rows.size(), {0, 1});
+        ExpectHits(
+            deep_json->IsJsonNull("/a/1/b~1c/0"), nested_rows.size(), {1});
+    }
+
+    // Malformed non-empty JSON still raises DataFormatBroken.
+    ExpectSegcoreError(ErrorCode::DataFormatBroken, [&] {
+        static_cast<void>(
+            BuildProjectedIndex({"{bad"}, DataType::VARCHAR, "VARCHAR", "/a"));
     });
 }
 

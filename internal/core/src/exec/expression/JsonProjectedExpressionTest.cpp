@@ -11,6 +11,8 @@
 
 #include <gtest/gtest.h>
 
+#include <chrono>
+#include <filesystem>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -18,9 +20,12 @@
 #include <utility>
 #include <vector>
 
+#include <folly/ScopeGuard.h>
+
 #include "common/Consts.h"
 #include "common/Schema.h"
 #include "exec/expression/ExprBatchTestUtils.h"
+#include "exec/expression/ExprCache.h"
 #include "exec/expression/ExprIndexIntegrationTestUtils.h"
 #include "expr/ITypeExpr.h"
 #include "plan/PlanNode.h"
@@ -133,6 +138,116 @@ TEST(JsonProjectedExpressionTest, NullPredicatesMatchRawAndPackedIndexes) {
             ASSERT_FALSE(segment->HasFieldData(field));
             check(*segment, exists, {3, 4, 5, 6, 7, 8, 9});
             check(*segment, path_json_null, {3});
+        }
+    }
+}
+
+TEST(JsonProjectedExpressionTest,
+     ExistsAndIsJsonNullExecuteAllAtOnceRetainCacheLease) {
+    auto& manager = exec::ExprResCacheManager::Instance();
+    const auto directory =
+        std::filesystem::temp_directory_path() /
+        ("json-index-exists-lease-" +
+         std::to_string(
+             std::chrono::steady_clock::now().time_since_epoch().count()));
+    auto cleanup = folly::makeGuard([&] {
+        manager.Clear();
+        exec::ExprResCacheManager::SetEnabled(false);
+        std::filesystem::remove_all(directory);
+    });
+
+    const std::vector<std::string> rows = {
+        R"({"a":"sql-null payload"})",
+        "{}",
+        R"({"a":null})",
+        R"({"a":[]})",
+        R"({"a":"value"})",
+        R"({"a":1})",
+    };
+    const std::vector<uint8_t> validity{0x3e};
+    const auto data = test::expr_index::JsonField(rows, true, validity.data());
+    auto schema = std::make_shared<Schema>();
+    const auto field = schema->AddDebugField("json", DataType::JSON, true);
+    const expr::ColumnInfo path(field, DataType::JSON, {"a"}, true);
+    const auto exists = std::make_shared<expr::ExistsExpr>(path);
+    const auto path_json_null = std::make_shared<expr::NullExpr>(
+        path, proto::plan::NullExpr_NullOp_IsJsonNull);
+
+    test::expr_index::RawFieldFiles raw_files;
+    auto segment =
+        segcore::CreateSealedSegment(schema, empty_index_meta, 56864);
+    segment->LoadFieldData(raw_files.Prepare(field, {data}));
+    Config params{{JSON_PATH, "/a"},
+                  {JSON_CAST_TYPE, "VARCHAR"},
+                  {index::BITMAP_INDEX_CARDINALITY_LIMIT, 64}};
+    auto opened = test::expr_index::BuildIndex(
+        field, DataType::JSON, index::HYBRID_INDEX_TYPE, {data}, params);
+    test::expr_index::InstallIndex(
+        *segment, field, DataType::JSON, std::move(opened));
+    const auto count = static_cast<int64_t>(rows.size());
+
+    for (auto mode : {exec::CacheMode::Memory, exec::CacheMode::Disk}) {
+        SCOPED_TRACE(static_cast<int>(mode));
+        for (const auto& [predicate, expected_hits] :
+             std::vector<std::pair<expr::TypedExprPtr, std::vector<int>>>{
+                 {exists, {2, 3, 4, 5}}, {path_json_null, {2}}}) {
+            SCOPED_TRACE(predicate->ToString());
+            exec::ExprResCacheManager::SetEnabled(false);
+            manager.Clear();
+            exec::CacheConfig cache;
+            cache.mode = mode;
+            cache.disk_base_path = directory.string();
+            cache.mem_min_eval_duration_us = cache.disk_min_eval_duration_us =
+                0;
+            cache.admission_threshold = 1;
+            ASSERT_TRUE(manager.SetConfig(cache));
+            exec::ExprResCacheManager::SetEnabled(true);
+
+            // Warm the cache first.
+            auto warm =
+                test::EvalExprInBatches(predicate, segment.get(), count).result;
+            ASSERT_EQ(warm->size(), count);
+            ASSERT_EQ(manager.GetEntryCount(), 1);
+            ASSERT_EQ(manager.GetMaterializationBytes(), 0u);
+
+            // Evaluate all-at-once on a cache hit and verify the lease stays
+            // live until the returned ColumnVector is destroyed.
+            exec::QueryContext query(
+                "json-index-lease", segment.get(), count, MAX_TIMESTAMP);
+            query.set_read_snapshot(segment->CaptureReadSnapshot());
+            exec::ExecContext context(&query);
+            auto compiled =
+                exec::CompileExpressions({predicate}, &context, {}, false);
+            ASSERT_TRUE(compiled[0]->CanExecuteAllAtOnce());
+            compiled[0]->SetExecuteAllAtOnce();
+            exec::EvalCtx evaluation(&context);
+            VectorPtr output;
+            compiled[0]->Eval(evaluation, output);
+            auto column = std::dynamic_pointer_cast<ColumnVector>(output);
+            ASSERT_NE(column, nullptr);
+            ASSERT_EQ(column->size(), count);
+            TargetBitmapView actual(column->GetRawData(), count);
+            TargetBitmapView valid(column->GetValidRawData(), count);
+            TargetBitmap expected(count, false);
+            for (int hit : expected_hits) {
+                expected.set(hit);
+            }
+            for (int64_t i = 0; i < count; ++i) {
+                EXPECT_TRUE(valid[i]) << i;
+                EXPECT_EQ(bool(actual[i]), bool(expected[i])) << i;
+            }
+            VectorPtr tail;
+            compiled[0]->Eval(evaluation, tail);
+            EXPECT_EQ(tail, nullptr);
+
+            const auto retained = manager.GetMaterializationBytes();
+            EXPECT_GT(retained, 0u);
+            compiled.clear();
+            manager.Clear();
+            EXPECT_EQ(manager.GetMaterializationBytes(), retained);
+            output.reset();
+            column.reset();
+            EXPECT_EQ(manager.GetMaterializationBytes(), 0u);
         }
     }
 }
