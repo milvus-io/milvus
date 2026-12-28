@@ -179,7 +179,7 @@ schema.
 |---|---|---|
 | `field_types` | MixCoord | collections with at least one user field of this `DataType`. Fields the server adds to every collection (RowID, Timestamp, the namespace field) are not counted, or every collection would report as an Int64 user |
 | `index_types` | MixCoord | collections with at least one index of this `index_type` (vector and scalar share the namespace, as in `model.Index`) |
-| `metric_types` | MixCoord | collections with at least one index of this `metric_type` |
+| `metric_types` | MixCoord | collections with at least one index of this `metric_type`; a value the code does not recognize counts as `_other` |
 | `functions` | MixCoord | collections with at least one `FunctionSchema` of this `FunctionType` |
 | `providers` | MixCoord | collections with at least one embedding or rerank function of this provider |
 | `declared` | MixCoord | collections for which a hand-written predicate holds (e.g. `is_partition_key`) |
@@ -316,13 +316,20 @@ added; the last two rest on lists kept in code.
 
 1. **Enum walk.** `field_types`, `functions`: iterate `schemapb.DataType` / `schemapb.FunctionType`,
    count collections per value. A new enum value is counted the day it lands.
-2. **Open-value count.** `index_types`, `metric_types`: count the values that actually occur in index
-   meta. These sets are validated on write (`indexparamcheck`), so only legal values reach the metadata
-   and the output stays inside a code-defined set. A new index type from a Knowhere upgrade appears
-   without any Milvus-side change.
+2. **Open-value count.** `index_types`: count the values that actually occur in index meta. The index
+   type of every index, vector or scalar, is resolved to a registered checker on write
+   (`indexparamcheck`), so only legal values reach the metadata and the output stays inside a
+   code-defined set. A new index type from a Knowhere upgrade appears without any Milvus-side change.
 3. **Counts against a fixed list.**
    - `properties`, `database_properties`, `field_params`, `index_params`: count the keys that occur, name
      them if they are on the official-key allowlist, fold the rest into `_custom`.
+   - `metric_types`: the `metric_type` of an index, named if it is one of the metric types the
+     create-index path accepts on a vector field (listed in `internal/featureusage/static.go`), else
+     folded into `_other`. A vector index has the value checked on write. A scalar index does not: the
+     key is stored with whatever value the request carried, so an unchecked value must not reach the
+     report. A new metric type appears as `_other` until it is added to the list;
+     `TestVectorMetricsAreKnownFeatureMetricTypes` in `internal/util/indexparamcheck` fails when the
+     create-index lists gain a value the report does not know.
    - `providers`: the provider of an embedding function, named if it is one of the 13 providers the code
      knows (listed in `internal/featureusage/static.go`), else folded into `_other`. The provider is a
      free string in the function params, so an unknown value must not reach the report; a new provider
@@ -594,7 +601,8 @@ sets defined in code.
 | Property values (`cipher.key`, `cipher.ezID`, TTL seconds, resource group names) | yes | never emitted; booleans are the only values reported, as `key=true` / `key=false` |
 | Embedding and rerank model names, endpoints, credentials in function params | yes | never emitted |
 | Property / type-param / index-param **keys** | partly — official keys are constants, users may set arbitrary keys | official keys emitted verbatim; others folded into `_custom` |
-| Index type, metric type | no — validated by `indexparamcheck` | emitted |
+| Index type | no — validated by `indexparamcheck` | emitted |
+| Metric type | partly — checked on a vector index, stored unchecked on a scalar index | named if on the code's metric type list, else folded into `_other` |
 | Embedding / rerank provider | partly — a string in the function params, validated for embedding functions on creation | named if on the code's provider list, else folded into `_other` |
 | Field type, function type, consistency level, highlight type | no — enums | emitted |
 | Expression feature names | no — fixed by the counter table | emitted |
@@ -780,7 +788,7 @@ mechanism handles both.
 | Entry | Group | Source | Note |
 |---|---|---|---|
 | every `index_type` that occurs | `index_types` | open value | vector (`HNSW`, `IVF_*`, `DISKANN`, `SCANN`, `SPARSE_*`, `GPU_*`, RaBitQ, MinHash LSH, ...) and scalar (`INVERTED`, `BITMAP`, `HYBRID`, `NGRAM`, `RTREE`, `TRIE`, `STL_SORT`) in one namespace, `AUTOINDEX` included |
-| every `metric_type` that occurs | `metric_types` | open value | 2.6 has 14 values incl. the `MAX_SIM_*` family; master adds `MAX_SIM_L2` |
+| every recognized `metric_type` that occurs, `_other` for the rest | `metric_types` | fixed list | 2.6 has 14 values incl. the `MAX_SIM_*` family; master adds `MAX_SIM_L2` |
 | every official key in `UserIndexParams` | `index_params` | fixed list | includes `refine`, `refine_type`, `sq_type`, `nbits`, `drop_ratio_build`, `inverted_index_algo`, `hybrid_low_cardinality_index_type`, `bitmap_cardinality_limit`, `json_cast_type`, `json_path`, `json_cast_function`, `mmap.enabled`, `index.nonEncoding`, `indexoffsetcache.enabled`, and the scalar index parameters `min_gram` / `max_gram` (NGRAM) and `fm_sa_sample_rate` / `fm_block_bytes` (FMINDEX). Keys that only exist as Knowhere parameters are still counted: they are keys, not values. A key the allowlist does not have is reported as `_custom`; the local verification run found the NGRAM parameters missing that way, and `TestScalarIndexParamsAreOfficialFeatureKeys` in `internal/util/indexparamcheck` now keeps the scalar index parameters defined there on the list. **Note:** with `AUTOINDEX`, `refine` / `sq_type` are chosen server-side and do not appear in user params |
 | `autoindex` | `declared` | predicate | `model.Index.IsAutoIndex`, which the Proxy sets for scalar fields, **or** `AUTOINDEX` as the user index type, which is how a vector field built with AUTOINDEX (or with no `index_type`) is stored while the resolved type goes to `IndexParams` |
 | `external_collection` | `declared` | predicate | `model.Collection.ExternalSource` is set; the source is stored outside the properties and is never named |
@@ -1072,7 +1080,7 @@ the two together with `index_types`.
 | `file_resource=add` | `AddFileResource` | yes |
 | `running_requests=list` / `running_requests=cancel` | `ListRunningRequests`, `CancelRequests` | yes |
 | `truncate_collection` | `TruncateCollection` | yes |
-| `execute_dql` | one `ExecuteDQL` batch, over gRPC or the RESTful API, however many operations it carries. Each Search in the batch also moves the search counters | yes |
+| `execute_dql` | one `ExecuteDQL` batch, over gRPC or the RESTful API, however many operations it carries. Each Search in the batch also moves the search counters. Counted in `Proxy.RunExecuteDQL`, which both entries call after their own checks on the batch: a call the gRPC or RESTful entry rejects first (an empty batch, one over the size limit, an invalid `timeoutMs`, an operation other than Search, or the RESTful entry's queue-full `429`) is not counted | yes |
 | `schema_change=add_field` / `alter_schema` / `alter_function` | `AddCollectionField` and `AddCollectionStructField`; `AlterCollectionSchema`; `AlterCollectionFunction` | yes |
 
 Every other request counter names an option inside a request. These name a call, and they exist
