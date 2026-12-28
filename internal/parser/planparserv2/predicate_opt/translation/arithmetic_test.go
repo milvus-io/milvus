@@ -1,6 +1,7 @@
 package translation
 
 import (
+	"math"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -10,6 +11,7 @@ import (
 	"github.com/milvus-io/milvus/internal/parser/planparserv2/predicate_opt/expressions"
 	"github.com/milvus-io/milvus/internal/parser/planparserv2/predicate_opt/internal/assertions"
 	"github.com/milvus-io/milvus/internal/parser/planparserv2/predicate_opt/runtime"
+	rd "github.com/milvus-io/milvus/internal/parser/planparserv2/predicate_opt/runtime/declarations"
 	"github.com/milvus-io/milvus/internal/parser/planparserv2/predicate_opt/semantics"
 	"github.com/milvus-io/milvus/internal/parser/planparserv2/predicate_opt/semantics/functions"
 	functioncontext "github.com/milvus-io/milvus/internal/parser/planparserv2/predicate_opt/semantics/functions/context"
@@ -149,7 +151,7 @@ func TestTranslateArithmeticComparison(t *testing.T) {
 		{planpb.ArithOpType_Sub, functionutils.Subtract},
 		{planpb.ArithOpType_Div, functionutils.Divide},
 	} {
-		for _, fieldType := range []*semantics.Type{semantics.Int8Type, semantics.Int64Type, semantics.Float32Type, semantics.Float64Type} {
+		for _, fieldType := range []*semantics.Type{semantics.Int8Type, semantics.Int64Type, semantics.Float64Type} {
 			typ := semantics.Int64Type
 			operand, value := semantics.NewInteger(typ, 2), semantics.NewInteger(typ, 18)
 			if _, floating := fieldType.FloatWidth(); floating {
@@ -180,18 +182,109 @@ func TestTranslateArithmeticComparison(t *testing.T) {
 			require.NoError(t, err)
 			require.True(t, handle.Equal(comparison.Handle()))
 			exported, err := result.ToExpr()
-			if fieldType == semantics.Float32Type {
-				// A promoted DOUBLE call cannot be lowered to single-precision arithmetic.
-				var failure *expressions.ExpressionError
-				require.ErrorAs(t, err, &failure)
-				require.Equal(t, expressions.UnsupportedExpression, failure.Category())
-				require.Nil(t, exported)
-				continue
-			}
 			require.NoError(t, err)
 			require.True(t, proto.Equal(source, exported))
 		}
 	}
+}
+
+// Narrow both constants and keep the arithmetic result at single precision.
+func TestFloat32ArithmeticComparison(t *testing.T) {
+	translator := referenceTranslator(t, &schemapb.FieldSchema{FieldID: 100, Name: "f", DataType: schemapb.DataType_Float, Nullable: true})
+	translator.functions = runtime.SharedFunctionContext()
+	for _, tc := range []struct {
+		op             planpb.ArithOpType
+		name           functionutils.BuiltInFunctionName
+		operand, bound float64
+	}{
+		{planpb.ArithOpType_Add, functionutils.BuiltInFloat32Add, 0, 16777217},
+		{planpb.ArithOpType_Add, functionutils.BuiltInFloat32Add, 1, 16777216},
+		{planpb.ArithOpType_Sub, functionutils.BuiltInFloat32Subtract, 16777217, math.Copysign(0, -1)},
+		{planpb.ArithOpType_Mul, functionutils.BuiltInFloat32Multiply, 1.00000001, math.MaxFloat64},
+		{planpb.ArithOpType_Div, functionutils.BuiltInFloat32Divide, 1.00000001, 1.00000002},
+	} {
+		t.Run(tc.op.String(), func(t *testing.T) {
+			node := &planpb.BinaryArithOpEvalRangeExpr{
+				ColumnInfo:                  &planpb.ColumnInfo{FieldId: 100, DataType: schemapb.DataType_Float, Nullable: true},
+				ArithOp:                     tc.op,
+				RightOperand:                semantics.NewFloat(semantics.Float64Type, tc.operand).GetGenericValue(),
+				Op:                          planpb.OpType_Equal,
+				Value:                       semantics.NewFloat(semantics.Float64Type, tc.bound).GetGenericValue(),
+				OperandTemplateVariableName: "operand", ValueTemplateVariableName: "bound",
+			}
+			source := &planpb.Expr{Expr: &planpb.Expr_BinaryArithOpEvalRangeExpr{BinaryArithOpEvalRangeExpr: node}}
+			before := proto.Clone(source)
+			result, err := translator.FromExpr(source, semantics.BoolTypeNullable)
+			require.NoError(t, err)
+			comparison := result.(*expressions.CallExpression)
+			require.True(t, comparison.Type().Equal(semantics.BoolTypeNullable))
+			arithmetic := comparison.ChildAt(0).(*expressions.CallExpression)
+			require.True(t, arithmetic.Type().Equal(semantics.Float32TypeNullable))
+			handle, err := translator.functions.LookupBuiltInFunction(tc.name, []*semantics.Type{semantics.Float32TypeNullable, semantics.Float32Type})
+			require.NoError(t, err)
+			require.True(t, handle.Equal(arithmetic.Handle()))
+			exported, err := result.ToExpr()
+			require.NoError(t, err)
+			require.True(t, proto.Equal(before, source))
+			want := before.(*planpb.Expr).GetBinaryArithOpEvalRangeExpr()
+			want.RightOperand = semantics.NewFloat(semantics.Float32Type, float64(float32(tc.operand))).GetGenericValue()
+			want.Value = semantics.NewFloat(semantics.Float32Type, float64(float32(tc.bound))).GetGenericValue()
+			require.True(t, proto.Equal(before, exported))
+			require.Equal(t, math.Float64bits(want.Value.GetFloatVal()), math.Float64bits(exported.GetBinaryArithOpEvalRangeExpr().Value.GetFloatVal()))
+			again, err := translator.FromExpr(exported, nil)
+			require.NoError(t, err)
+			require.True(t, result.Equal(again))
+		})
+	}
+}
+
+// Preserve native errors and lookup gaps, but report ambiguous bindings and malformed literals.
+func TestFloat32ArithmeticFallback(t *testing.T) {
+	translator := referenceTranslator(t, &schemapb.FieldSchema{FieldID: 100, Name: "f", DataType: schemapb.DataType_Float})
+	translator.functions = runtime.SharedFunctionContext()
+	node := &planpb.BinaryArithOpEvalRangeExpr{
+		ColumnInfo:   &planpb.ColumnInfo{FieldId: 100, DataType: schemapb.DataType_Float},
+		ArithOp:      planpb.ArithOpType_Div,
+		RightOperand: semantics.NewFloat(semantics.Float64Type, math.SmallestNonzeroFloat64).GetGenericValue(),
+		Op:           planpb.OpType_GreaterThan,
+		Value:        semantics.NewFloat(semantics.Float64Type, 1).GetGenericValue(),
+	}
+	source := &planpb.Expr{Expr: &planpb.Expr_BinaryArithOpEvalRangeExpr{BinaryArithOpEvalRangeExpr: node}}
+	checkOpaque := func() {
+		t.Helper()
+		result, err := translator.FromExpr(source, nil)
+		require.NoError(t, err)
+		require.Equal(t, expressions.OpaqueKind, result.Kind())
+		require.True(t, result.Type().Equal(semantics.BoolType))
+		exported, err := result.ToExpr()
+		require.NoError(t, err)
+		require.Same(t, source, exported)
+	}
+	checkOpaque() // The divisor underflows to zero.
+	node.RightOperand = semantics.NewFloat(semantics.Float64Type, 2).GetGenericValue()
+	for _, entries := range [][]declarations.FunctionDeclaration{rd.ScalarArithmeticDeclarations(), rd.ScalarComparisonDeclarations()} {
+		translator.functions = functioncontext.NewFunctionContext(functioncontext.NewFunctionCatalog(entries), nil)
+		checkOpaque()
+	}
+
+	entries := rd.ScalarArithmeticDeclarations()
+	for _, entry := range entries {
+		if name, _ := entry.BuiltInName.Get(); name == functionutils.BuiltInFloat32Divide {
+			entry.Name = functionutils.NewFunctionName("test", "duplicate")
+			entries = append(entries, entry)
+			break
+		}
+	}
+	translator.functions = functioncontext.NewFunctionContext(functioncontext.NewFunctionCatalog(entries), nil)
+	_, err := translator.FromExpr(source, nil)
+	var lookup *functioncontext.CatalogError
+	require.ErrorAs(t, err, &lookup)
+	require.Equal(t, functioncontext.AmbiguousLookup, lookup.Category())
+
+	translator.functions = runtime.SharedFunctionContext()
+	node.RightOperand = semantics.NewInteger(semantics.Int64Type, 2).GetGenericValue()
+	_, err = translator.FromExpr(source, nil)
+	require.ErrorIs(t, err, merr.ErrServiceUnimplemented)
 }
 
 // A missing path can yield NULL even when the JSON column is not nullable.

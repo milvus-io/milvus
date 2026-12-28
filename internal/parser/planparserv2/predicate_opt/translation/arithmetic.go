@@ -42,7 +42,100 @@ func (t *Translator) translateArithmetic(context translatorContext, expectedType
 	return call, err
 }
 
-// Derives native numeric promotion while leaving operand Types unchanged.
+// Constructs a field arithmetic call followed by comparison, preserving the whole predicate on lookup gaps.
+func (t *Translator) translateArithmeticComparison(context translatorContext, expectedType *semantics.Type) (expressions.Expression, error) {
+	source := context.expr
+	node := source.GetBinaryArithOpEvalRangeExpr()
+	assertions.True(node != nil, "expected an arithmetic comparison payload")
+	comparison, err := comparisonOperator(node.Op)
+	if err != nil {
+		return nil, err
+	}
+	if node.ArithOp == planpb.ArithOpType_ArrayLength {
+		return t.preserveArrayLengthComparison(source, expectedType)
+	}
+	operator, err := arithmeticOperator(node.ArithOp)
+	if err != nil {
+		return nil, err
+	}
+	reference, err := t.translateReference(node.ColumnInfo, nil, context)
+	if err != nil {
+		return nil, err
+	}
+	operandType, err := numericLiteralType(node.RightOperand)
+	if err != nil {
+		return nil, err
+	}
+	predicateType := semantics.BoolType.WithNullability(reference.Type().Nullable())
+	if assertions.Enabled {
+		assertions.True(expectedType == nil || semantics.BoolType.EqualIgnoringOuterNullability(expectedType), "expected arithmetic comparison result Type")
+	}
+	if operator == 0 {
+		return expressions.NewOpaqueExpression(source, predicateType, "bitwise comparison"), nil
+	}
+	// An integer operand does not rule out fractional JSON values in other rows.
+	if node.ColumnInfo.DataType == schemapb.DataType_JSON {
+		return expressions.NewOpaqueExpression(source, predicateType, "JSON arithmetic comparison"), nil
+	}
+	if node.ColumnInfo.DataType == schemapb.DataType_Float {
+		// The parser casts integer constants to floating-point payloads before translation.
+		if _, ok := node.Value.GetVal().(*planpb.GenericValue_FloatVal); !ok || operandType != semantics.Float64Type {
+			return nil, unavailableType("expected FLOAT arithmetic literals")
+		}
+		// Keep native division errors when a nonzero divisor underflows to zero.
+		if operator == functionutils.Divide && float32(node.RightOperand.GetFloatVal()) == 0 {
+			return expressions.NewOpaqueExpression(source, predicateType, "zero FLOAT divisor"), nil
+		}
+	}
+	arithmetic, err := t.bindFieldArithmetic(operator, reference, node, operandType)
+	if missingOverload(err) {
+		return expressions.NewOpaqueExpression(source, predicateType, "arithmetic comparison without overload"), nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	value, err := translateFieldLiteral(node.Value, arithmetic.Type(), node.ValueTemplateVariableName)
+	if err != nil {
+		return nil, err
+	}
+	return t.bindComparison(comparison, arithmetic, value, expectedType, source)
+}
+
+// Selects the execution precision before applying general numeric promotion.
+func (t *Translator) bindFieldArithmetic(operator functionutils.OperatorType, reference expressions.Expression, node *planpb.BinaryArithOpEvalRangeExpr, operandType *semantics.Type) (expressions.Expression, error) {
+	if node.ColumnInfo.DataType == schemapb.DataType_Float {
+		return t.bindFloat32Arithmetic(operator, reference, node)
+	}
+	operand, err := translateLiteral(node.RightOperand, operandType, node.OperandTemplateVariableName)
+	if err != nil {
+		return nil, err
+	}
+	return t.bindArithmetic(operator, reference, operand, arithmeticResultType(operator, reference.Type(), operand.Type()))
+}
+
+// Keeps the operand and intermediate result at the field's execution width.
+func (t *Translator) bindFloat32Arithmetic(operator functionutils.OperatorType, reference expressions.Expression, node *planpb.BinaryArithOpEvalRangeExpr) (expressions.Expression, error) {
+	name, ok := map[functionutils.OperatorType]functionutils.BuiltInFunctionName{
+		functionutils.Add:      functionutils.BuiltInFloat32Add,
+		functionutils.Subtract: functionutils.BuiltInFloat32Subtract,
+		functionutils.Multiply: functionutils.BuiltInFloat32Multiply,
+		functionutils.Divide:   functionutils.BuiltInFloat32Divide,
+	}[operator]
+	if !ok {
+		return nil, unavailableType("unsupported FLOAT arithmetic operator")
+	}
+	operand, err := translateFieldLiteral(node.RightOperand, reference.Type(), node.OperandTemplateVariableName)
+	if err != nil {
+		return nil, err
+	}
+	handle, err := t.functions.LookupBuiltInFunction(name, []*semantics.Type{reference.Type(), operand.Type()})
+	if err != nil {
+		return nil, err
+	}
+	return expressions.NewCallExpression(t.functions, handle, []expressions.Expression{reference, operand})
+}
+
+// Derives general numeric promotion while leaving operand Types unchanged.
 func arithmeticResultType(operator functionutils.OperatorType, left, right *semantics.Type) *semantics.Type {
 	_, leftFloat := left.FloatWidth()
 	_, rightFloat := right.FloatWidth()
@@ -74,60 +167,6 @@ func (t *Translator) bindArithmetic(operator functionutils.OperatorType, left, r
 		return nil, err
 	}
 	return call, nil
-}
-
-// Constructs a field arithmetic call followed by comparison, preserving the whole predicate on lookup gaps.
-func (t *Translator) translateArithmeticComparison(context translatorContext, expectedType *semantics.Type) (expressions.Expression, error) {
-	source := context.expr
-	node := source.GetBinaryArithOpEvalRangeExpr()
-	assertions.True(node != nil, "expected an arithmetic comparison payload")
-	comparison, err := comparisonOperator(node.Op)
-	if err != nil {
-		return nil, err
-	}
-	if node.ArithOp == planpb.ArithOpType_ArrayLength {
-		return t.preserveArrayLengthComparison(source, expectedType)
-	}
-	operator, err := arithmeticOperator(node.ArithOp)
-	if err != nil {
-		return nil, err
-	}
-	reference, err := t.translateReference(node.ColumnInfo, nil, context)
-	if err != nil {
-		return nil, err
-	}
-	operandType, err := numericLiteralType(node.RightOperand)
-	if err != nil {
-		return nil, err
-	}
-	operand, err := translateLiteral(node.RightOperand, operandType, node.OperandTemplateVariableName)
-	if err != nil {
-		return nil, err
-	}
-	arithmeticType := arithmeticResultType(operator, reference.Type(), operand.Type())
-	predicateType := semantics.BoolType.WithNullability(arithmeticType.Nullable())
-	if assertions.Enabled {
-		assertions.True(expectedType == nil || semantics.BoolType.EqualIgnoringOuterNullability(expectedType), "expected arithmetic comparison result Type")
-	}
-	if operator == 0 {
-		return expressions.NewOpaqueExpression(source, predicateType, "bitwise comparison"), nil
-	}
-	// An integer operand does not rule out fractional JSON values in other rows.
-	if node.ColumnInfo.DataType == schemapb.DataType_JSON {
-		return expressions.NewOpaqueExpression(source, predicateType, "JSON arithmetic comparison"), nil
-	}
-	arithmetic, err := t.bindArithmetic(operator, reference, operand, arithmeticType)
-	if err != nil {
-		if missingOverload(err) {
-			return expressions.NewOpaqueExpression(source, predicateType, "arithmetic comparison without overload"), nil
-		}
-		return nil, err
-	}
-	value, err := translateInlineLiteral(node.Value, arithmeticType, node.ValueTemplateVariableName)
-	if err != nil {
-		return nil, err
-	}
-	return t.bindComparison(comparison, arithmetic, value, expectedType, source)
 }
 
 // Maps scalar arithmetic; zero denotes known integer operations retained as opaque pending dedicated operators.
