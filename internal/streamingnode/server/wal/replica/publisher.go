@@ -17,14 +17,17 @@ import (
 // active View. A slow reader retains at most its preceding snapshot, including
 // keys it may need to retire, without retaining the intervening event history.
 type Publisher struct {
-	selfReplicaID  int64
-	topology       *streamingpb.WALReplicaTopology
-	members        map[int64]bool
-	confirmed      bool
-	reportChanged  chan struct{}
-	cleanupChanged chan struct{}
+	selfReplicaID     int64
+	persistedTimeTick func() uint64
+	confirmedChanged  chan struct{}
+	topology          *streamingpb.WALReplicaTopology
+	members           map[int64]bool
+	confirmed         bool
+	reportChanged     chan struct{}
+	cleanupChanged    chan struct{}
 
 	mu            sync.Mutex
+	viewRevision  uint64
 	checkpoint    *streamingpb.WALCheckpoint
 	views         map[qviews.QueryViewKey]*viewpb.QueryViewOfShard
 	subscriptions map[int64]*Subscription
@@ -42,18 +45,46 @@ func WithSelfReplicaID(id int64) PublisherOption {
 
 func NewPublisher(checkpoint *streamingpb.WALCheckpoint, opts ...PublisherOption) *Publisher {
 	p := &Publisher{
-		members:        make(map[int64]bool),
-		subscriptions:  make(map[int64]*Subscription),
-		views:          make(map[qviews.QueryViewKey]*viewpb.QueryViewOfShard),
-		changed:        make(chan struct{}),
-		reportChanged:  make(chan struct{}),
-		cleanupChanged: make(chan struct{}, 1),
+		confirmedChanged: make(chan struct{}),
+		members:          make(map[int64]bool),
+		subscriptions:    make(map[int64]*Subscription),
+		views:            make(map[qviews.QueryViewKey]*viewpb.QueryViewOfShard),
+		changed:          make(chan struct{}),
+		reportChanged:    make(chan struct{}),
+		cleanupChanged:   make(chan struct{}, 1),
 	}
 	for _, opt := range opts {
 		opt(p)
 	}
 	p.PublishCheckpoint(checkpoint)
 	return p
+}
+
+// SetPersistedTimeTick binds the recovered writer before watch admission.
+func (p *Publisher) SetPersistedTimeTick(fn func() uint64) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.persistedTimeTick = fn
+}
+
+// ConfirmedPersistedTimeTick samples the writer outside the publisher lock.
+func (p *Publisher) ConfirmedPersistedTimeTick() (uint64, bool) {
+	p.mu.Lock()
+	if p.closed || !p.confirmed || p.persistedTimeTick == nil {
+		p.mu.Unlock()
+		return 0, false
+	}
+	fn := p.persistedTimeTick
+	p.mu.Unlock()
+	tt := fn()
+	return tt, tt > 0
+}
+
+// ConfirmedChanged wakes watches on the next membership confirmation.
+func (p *Publisher) ConfirmedChanged() <-chan struct{} {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.confirmedChanged
 }
 
 func (p *Publisher) notifyLocked() { close(p.changed); p.changed = make(chan struct{}) }
@@ -91,6 +122,7 @@ func (p *Publisher) PublishView(view *viewpb.QueryViewOfShard, state viewpb.Quer
 		// definition even when the target state has not changed.
 		p.views[key] = viewWithState(view, state)
 	}
+	p.viewRevision++
 	p.notifyLocked()
 }
 
@@ -103,7 +135,7 @@ func (p *Publisher) Subscribe(id int64) (*Subscription, *streamingpb.WALReplicaS
 		return nil, nil, io.EOF
 	}
 	if old := p.subscriptions[id]; old != nil {
-		close(old.done)
+		p.removeSubscriptionLocked(old)
 	}
 	s := &Subscription{publisher: p, id: id, done: make(chan struct{}), reports: make(map[qviews.QueryViewKey]viewpb.QueryViewState)}
 	p.subscriptions[id] = s
@@ -117,6 +149,7 @@ type Subscription struct {
 	id            int64
 	done          chan struct{}
 	previous      map[qviews.QueryViewKey]*viewpb.QueryViewOfShard
+	viewRevision  uint64
 	checkpoint    *streamingpb.WALCheckpoint
 	floor         uint64
 	floorReported bool
@@ -130,6 +163,10 @@ func (s *Subscription) diffLocked() *streamingpb.WALReplicaState {
 		change.Checkpoint = p.checkpoint
 		s.checkpoint = p.checkpoint
 	}
+	if s.previous != nil && s.viewRevision == p.viewRevision {
+		return change
+	}
+	s.viewRevision = p.viewRevision
 	for key, signal := range p.views {
 		if s.previous[key] != signal {
 			change.QueryViews = append(change.QueryViews, signal)
@@ -251,10 +288,14 @@ func (s *Subscription) Close() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.subscriptions[s.id] == s {
-		delete(p.subscriptions, s.id)
-		close(s.done)
+		p.removeSubscriptionLocked(s)
 		p.notifyReportsLocked()
 	}
+}
+
+func (p *Publisher) removeSubscriptionLocked(s *Subscription) {
+	delete(p.subscriptions, s.id)
+	close(s.done)
 }
 
 func (p *Publisher) Close() {
@@ -262,9 +303,8 @@ func (p *Publisher) Close() {
 	defer p.mu.Unlock()
 	p.closed = true
 	for _, s := range p.subscriptions {
-		close(s.done)
+		p.removeSubscriptionLocked(s)
 	}
-	clear(p.subscriptions)
 	p.notifyReportsLocked()
 	clear(p.views)
 	p.checkpoint = nil
@@ -287,12 +327,15 @@ func (p *Publisher) SetMembers(topology *streamingpb.WALReplicaTopology, confirm
 	}
 	for id, s := range p.subscriptions {
 		if !p.members[id] {
-			delete(p.subscriptions, id)
-			close(s.done)
+			p.removeSubscriptionLocked(s)
 		}
 	}
 	if confirmed && (!p.confirmed || topology.GetRevision() != p.topology.GetRevision()) {
 		p.notifyCleanupLocked()
+	}
+	if confirmed && !p.confirmed {
+		close(p.confirmedChanged)
+		p.confirmedChanged = make(chan struct{})
 	}
 	p.topology = topology
 	p.confirmed = confirmed

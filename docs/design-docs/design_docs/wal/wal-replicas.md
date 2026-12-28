@@ -1,6 +1,6 @@
 # WAL replica workflows
 
-Each replica of a PChannel reads the shared WAL independently. The read-write replica (RW) handles appends, WAL queries and RecoveryStorage persistence. A read-only replica (RO) owns a local WAL buffer, a scanner and any QueryRuntime instances its views require. The RW sends ROs its published WALCheckpoint and QueryView signals. All replicas have access to the same etcd metadata, objects and WAL for recovery. [Replica state machine](wal-replica-state-machine.md) · [Protocol and timing](wal-replica-protocol.md) · [Truncation and recovery](wal-replica-commit.md)
+Each replica of a PChannel reads the shared WAL independently. The read-write replica (RW) handles appends, Strong queries and RecoveryStorage persistence. A read-only replica (RO) owns a local WAL buffer, a scanner and any QueryRuntime instances its views require. The RW sends ROs its published WALCheckpoint, QueryView signals and persisted TimeTick heartbeats. Each RO derives its query MVCC frontiers from the local WAL scan, including persisted `RecoveryBarrier` records. All replicas have access to the same etcd metadata, objects and WAL for recovery. [Replica state machine](wal-replica-state-machine.md) · [Protocol and timing](wal-replica-protocol.md) · [Truncation and recovery](wal-replica-commit.md)
 
 | Workflow | Inputs and completion conditions |
 | --- | --- |
@@ -31,7 +31,29 @@ The original `walLifetime` orders assignments by term and availability and close
 | RW → RO | Catchup drains persistence. Seal closes Append and Strong admission and drains in-flight writes. If the replica remains a member, update its session entry to RO. Release writer-only state after relinquishing write ownership. The buffer has stayed active throughout the RW term, so the scanner, QueryRuntime and query references continue to work. |
 | RO or RW → Closed | On removal or replacement by a new ID, stop admission, withdraw the route and complete the old writer's handoff or fencing obligations. Cancel subscriptions, stop background work, drain references and close the instance. Report Closed while the target still names the ID. Omit it from the inventory once removed and drained. |
 
-All queries obtain their MVCC point from the current RW. ROs follow the WAL and prepare QueryViews. Routing queries to ROs is future work. The WAL portion of a query, including primary-key lookups, executes on the instance that supplied the MVCC point. Append and Strong also check writer admission and term. They can wait from A's Seal until B completes its barrier and clients discover it. Changing roles preserves an existing Up view. [Query discovery](../qviews/query/replica_discovery.md)
+Phase 1 Strong planning and `GetMVCCTimestamp` require the current RW, a matching positive term and open writer admission. Append and Strong planning can wait from A's Seal until B completes its barrier and clients discover it. For non-Strong Phase 1 planning, Proxy rotates across healthy WAL replicas in round-robin order. Once Phase 1 locks `(ShardID, Version, QueryPlanMVCC)`, Phase 2 growing-segment execution (including Strong, pre-first-chunk streaming, and retained requery) uses the same policy across healthy RW and RO replicas of the PChannel with the planning replica (`sourceWAL`) as fallback. An RO that lacks the exact Ready or Up View or cannot cover the plan's MVCC within the RO readiness budget returns `NotPrimary` so failover stays inside the SN branch. The session projection keeps `Channels` writer-only and lists valid RO advertisements in `ReadOnlyChannels`. Producers, consumers and TransformLog keep using the writer.
+
+Each successful watch subscription requests a persisted `RecoveryBarrier` on the
+active writer. All replica scanners see this PChannel record, including readers
+whose checkpoint follows collection creation. It establishes a common Growing
+and Transform baseline. The writer's Summary wakes all Transform subscribers,
+and each replica delivers progress to its local query runtimes. A local Create
+or Restore can also establish a baseline for that channel. A dropped channel
+or missing baseline causes `NotPrimary` during snapshot selection.
+
+While Coord confirms membership, the RW periodically sends its latest confirmed
+persisted TimeTick over the [watch](wal-replica-protocol.md#3-watch-snapshots-changes-and-reports).
+Bounded reads require a fresh sample received within `common.gracefulTime`; once
+the scanner catches up (`through >= persisted`) an idle channel keeps serving on
+the same persisted position, while a lagging scanner (`through < persisted`) also
+requires `time.Since(physical(through)) <= common.gracefulTime`. A disconnected watch,
+disabled grace period or excessive lag causes immediate Bounded fallback before
+View selection or at the MVCC recheck. Eventually reads use the local snapshot
+independently of the watch. Session, fixed barriers and explicit execution pairs
+can wait for missing physical coverage only if the last observed persisted
+TimeTick covers their floor. See the [query MVCC rules](../qviews/query/query_plan.md#ro-execution-frontiers).
+
+The WAL portion of a plan (Phase 2 Search/Query, worker-stream pre-first-chunk, and retained requery) uses the same selection policy for healthy `(ServerID, WALReplicaID)` replicas of the PChannel. Layer 1-A `WALReplicaExecutor` uses separate Phase 2 rotation state and falls back directly to `sourceWAL` on RO miss. An RO that lacks the exact Ready or Up View or lags beyond the RO readiness budget (applied only on RO entry, never on RW delegation or `Pin`) returns `NotPrimary` so failover stays inside the SN branch without canceling sibling QN work. In replica mode the physical reader owns each execution scope and pending segment pin. Seal, forced writer drain and in-place promotion or demotion preserve that reader. During forced drain the raw read lookup can still resolve the reader before the manager publishes the role change. Removing or replacing a replica cancels its reader waits and lets `WALReplicaExecutor` fail over to another member (or triggers Layer 2 replan if all WAL members fail). [Query discovery](../qviews/query/replica_discovery.md)
 
 On the read side, `ReplicaQueries` tracks QueryView references by VChannel. Preparing protects the version as soon as its reference is registered. Dropped releases it. Both a cold writer and a promoted RO bind the writer to these references before starting background cleanup. RecoveryStorage consults the oldest local DataVersion in use before deleting segment metadata and checks for outstanding references before removing a dropped VChannel. The VChannel lock serializes reference admission and advancement of the version floor. Segment metadata deletion requires that floor to be durable. Demotion detaches the writer while the reader retains its references and QueryRuntime.
 

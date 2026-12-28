@@ -270,12 +270,19 @@ func (h *SNQueryViewHandler) AcquireUpViewAtSchema(ctx context.Context, shardID 
 
 // PlanningOptions controls one plan without changing the shard's handoff window.
 type PlanningOptions struct {
-	BypassHandoff bool // Use the newest eligible View.
-	PrimaryOnly   bool // Keep the selected primary without advancing the mirror rotation.
+	RecoveryWaitDeadline time.Time // Bounds recovery only, leaving ready views eligible.
+	BypassHandoff        bool      // Use the newest eligible View.
+	PrimaryOnly          bool      // Keep the selected primary without advancing the mirror rotation.
 }
 
 // AcquireUpViewForPlanning applies handoff routing within the eligible schema and load generation.
 func (h *SNQueryViewHandler) AcquireUpViewForPlanning(ctx context.Context, shardID qviews.ShardID, schema *int32, opts PlanningOptions) (*QueryViewLease, error) {
+	waitCtx := ctx
+	if !opts.RecoveryWaitDeadline.IsZero() {
+		var cancel context.CancelFunc
+		waitCtx, cancel = WithROWaitDeadline(ctx, opts.RecoveryWaitDeadline)
+		defer cancel()
+	}
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -298,7 +305,7 @@ func (h *SNQueryViewHandler) AcquireUpViewForPlanning(ctx context.Context, shard
 		h.mu.Unlock()
 		// Check every replica before waiting: a recovering replica must not
 		// hide an already servable one. Never nest shard locks under h.mu.
-		waits := []reflect.SelectCase{{Dir: reflect.SelectRecv, Chan: reflect.ValueOf(ctx.Done())}}
+		waits := []reflect.SelectCase{{Dir: reflect.SelectRecv, Chan: reflect.ValueOf(waitCtx.Done())}}
 		for _, candidate := range candidates {
 			lease, changed, err := candidate.tryAcquireUpViewForSchema(ctx, schema, opts)
 			if lease != nil {
@@ -315,7 +322,10 @@ func (h *SNQueryViewHandler) AcquireUpViewForPlanning(ctx context.Context, shard
 		}
 		// Wake on any replica's progress, without polling or waiter goroutines.
 		if chosen, _, _ := reflect.Select(waits); chosen == 0 {
-			return nil, ctx.Err()
+			if ctx.Err() == nil && ROWaitExpired(waitCtx) {
+				return nil, viewerror.NewNotPrimaryError("query replica view is not ready for %s", shardID.String())
+			}
+			return nil, waitCtx.Err()
 		}
 	}
 }

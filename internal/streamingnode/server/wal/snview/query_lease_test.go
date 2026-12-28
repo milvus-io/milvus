@@ -45,7 +45,7 @@ func pushLeaseDown(h *SNQueryViewHandler, reports *reportCollector) {
 func TestExecutionLeaseDoesNotSnapshotTopology(t *testing.T) {
 	h, shard, entry, _, reports := leasedUpView(t, time.Minute)
 	version := newPreparingSNView(1).QueryViewKey().QueryViewVersion
-	lease, err := h.acquireUpView(context.Background(), shard.shardID, version, false)
+	lease, err := h.acquireView(t.Context(), t.Context(), shard.shardID, version, true)
 	require.NoError(t, err)
 	defer lease.Release()
 	require.Nil(t, lease.View)
@@ -282,7 +282,7 @@ func TestServingLeaseCancelledAndMissingAcquisitionDoesNotRenew(t *testing.T) {
 	version := newPreparingSNView(1).QueryViewKey().QueryViewVersion
 	_, err := h.AcquireUpView(ctx, shard.shardID, version)
 	require.ErrorIs(t, err, context.Canceled)
-	_, err = shard.acquireUpView(ctx, version, false)
+	_, err = shard.acquireView(ctx, ctx, version, true)
 	require.ErrorIs(t, err, context.Canceled)
 	_, err = shard.acquireLatestUpView(ctx)
 	require.ErrorIs(t, err, context.Canceled)

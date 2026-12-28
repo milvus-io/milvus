@@ -323,6 +323,7 @@ func (c *RecoveryCursor) Close() {
 	b.notifyLocked()
 }
 
+// WaitThrough requires physical scanner coverage for query floors and writer handoff.
 func (b *Buffer) WaitThrough(ctx context.Context, through uint64) error {
 	for {
 		b.mu.Lock()

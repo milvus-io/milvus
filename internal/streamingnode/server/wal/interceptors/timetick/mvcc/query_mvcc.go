@@ -28,6 +28,7 @@ func NewQueryMVCCManager(recoveryTimeTick uint64) *QueryMVCCManager {
 // publication because Acker.Ack precedes the callback.
 type QueryMVCCManager struct {
 	mu              sync.RWMutex
+	replica         *replicaBaseline
 	frontiers       map[string]QueryVChannelMVCC
 	pending         map[string]uint64
 	pendingAll      uint64
@@ -93,7 +94,7 @@ func (cm *QueryMVCCManager) Snapshot(channel string, minimum uint64) (QueryVChan
 
 // SnapshotAt returns execution frontiers equivalent to the fixed timestamp,
 // only after the complete published prefix covers it. Publication precedes
-// confirmation delivery; the caller acquires its View before sampling.
+// WAB delivery; the caller acquires its View before sampling.
 // If a frontier is below timestamp, the covered interval contains no relevant
 // events for that frontier. Otherwise timestamp excludes all later events.
 // A ready zero pair still denotes an absent channel, as with Snapshot.
@@ -128,10 +129,8 @@ func (cm *QueryMVCCManager) WaitSnapshot(ctx context.Context, channel string, mi
 	return snapshot, nil
 }
 
-// Publish consumes a complete successful ACK prefix before its confirmation is
-// appended to WAL/WAB. The data is already durable; execution still waits for
-// consumer visibility. Retained ACKs may be supplied again after an append-entry
-// cancellation, so messages covered by the previous prefix are not reapplied.
+// Publish consumes a complete ACK prefix after the confirmation append succeeds
+// and before WAB delivery. Execution still waits for consumer visibility.
 func (cm *QueryMVCCManager) Publish(messages iter.Seq2[message.ImmutableMessage, bool], through uint64, barrierChannels []string) {
 	cm.mu.Lock()
 	if messages != nil {
@@ -183,8 +182,11 @@ func (cm *QueryMVCCManager) applyLocked(msg message.ImmutableMessage, insertOnly
 		delete(cm.frontiers, channel)
 		return
 	}
+	if cm.replica != nil && !cm.replica.dropped[channel].IsZero() {
+		return
+	}
 	current, live := cm.frontiers[channel]
-	if !live && kind != message.MessageTypeCreateCollection && kind != message.MessageTypeRestoreSnapshot {
+	if !live && cm.replica == nil && kind != message.MessageTypeCreateCollection && kind != message.MessageTypeRestoreSnapshot {
 		return
 	}
 	if (kind == message.MessageTypeCommitTxn && insertOnly) || (kind == message.MessageTypeUpsert && !messageutil.AdvancesQueryTransformMVCC(msg)) {

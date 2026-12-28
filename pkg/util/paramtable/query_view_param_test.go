@@ -30,6 +30,15 @@ func TestQueryViewConfiguration(t *testing.T) {
 	params := &ComponentParam{}
 	params.Init(bt)
 	p := &params.QueryViewCfg
+	require.Equal(t, 4.0, p.ROWaitTimeTickMultiplier.GetAsFloat())
+	yaml := NewBaseTableFromYamlOnly("milvus.yaml")
+	t.Cleanup(yaml.mgr.Close)
+	require.Equal(t, p.ROWaitTimeTickMultiplier.DefaultValue, yaml.Get(p.ROWaitTimeTickMultiplier.Key))
+	for value, want := range map[string]float64{"2.5": 2.5, "0": 0, "-1": -1} {
+		require.NoError(t, params.Save("queryView.roWaitTimeTickMultiplier", value))
+		require.Equal(t, want, p.ROWaitTimeTickMultiplier.GetAsFloat())
+	}
+	require.NoError(t, params.Reset("queryView.roWaitTimeTickMultiplier"))
 	require.Equal(t, HandoffPolicyLinear, p.GetHandoffPolicy())
 	require.Equal(t, 30*time.Second, p.LinearHandoffDuration.GetAsDurationByParse())
 	require.Equal(t, .1, p.LinearHandoffInitialRatio.GetAsFloat())
@@ -49,6 +58,7 @@ func TestQueryViewConfiguration(t *testing.T) {
 	require.Equal(t, int64(64*1024), p.LogicalSizeBytesPerUnit.GetAsSize())
 	require.Equal(t, int64(100000), p.BalancerTargetLogicalSizePerNode.GetAsInt64())
 	defaults := map[string]string{
+		"roWaitTimeTickMultiplier":                         "4",
 		"handoffPolicy.mirroringLinear.mirrorDuration":     "30s",
 		"handoffPolicy.mirroringLinear.mirrorRatio":        "0.01",
 		"handoffPolicy.mirroringLinear.linearDuration":     "30s",

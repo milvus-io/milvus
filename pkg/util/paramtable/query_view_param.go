@@ -40,6 +40,7 @@ type queryViewConfig struct {
 	IDFLazyLoadSealedStats                 ParamItem `refreshable:"true"`
 	IDFSealedStatsLoadConcurrencyRatio     ParamItem `refreshable:"true"`
 	LeaseDuration                          ParamItem `refreshable:"false"`
+	ROWaitTimeTickMultiplier               ParamItem `refreshable:"true"`
 	LogicalSizeSource                      ParamItem `refreshable:"false"`
 	LogicalSizeBytesPerUnit                ParamItem `refreshable:"false"`
 	LogicalSizeSegmentBaseCost             ParamItem `refreshable:"true"`
@@ -134,6 +135,15 @@ func (p *queryViewConfig) init(base *BaseTable) {
 		Export:       true,
 	}
 	p.LeaseDuration.Init(base.mgr)
+
+	p.ROWaitTimeTickMultiplier = ParamItem{
+		Key:          "queryView.roWaitTimeTickMultiplier",
+		Version:      "3.1.0",
+		DefaultValue: "4",
+		Doc:          "Multiplier of proxy.timeTickInterval (WAL TimeTickSync interval) for RO WAL Phase 1 and Phase 2 MVCC and view readiness waits. Each RPC waits up to multiplier * timeTickInterval, capped at half the remaining caller deadline when present. Non-positive values fail over immediately to another WAL replica if the RO is behind.",
+		Export:       true,
+	}
+	p.ROWaitTimeTickMultiplier.Init(base.mgr)
 
 	p.LogicalSizeSource = ParamItem{
 		Key:          "queryView.logicalSize.source",
