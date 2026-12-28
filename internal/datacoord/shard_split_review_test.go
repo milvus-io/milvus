@@ -18,12 +18,14 @@ package datacoord
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"testing"
 
 	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
@@ -335,4 +337,93 @@ func TestShardSplitBroadcastPrepareReChecksPKIndex(t *testing.T) {
 	}))
 	err := s.broadcastShardSplit(ctx, preparing)
 	require.ErrorContains(t, err, "primary key index")
+}
+
+func TestDemotedSecondaryInSwitchingRefreshesPrewarmAndReportsReady(t *testing.T) {
+	ctx := t.Context()
+	s, task, views, _ := splitFixture(t)
+	views.loaded = true
+	views.ready = true
+
+	// Advance task to ShardSplitSwitching locally (as if former primary persisted
+	// Switching right before CDC SwitchOver demoted it prior to WAL broadcast).
+	switching := proto.CloneOf(task)
+	switching.State = datapb.ShardSplitTaskState_ShardSplitSwitching
+	require.NoError(t, s.meta.SaveShardSplitTask(ctx, nil, switching))
+
+	// stepShardSplit on the demoted secondary refreshes prewarm DataView without
+	// broadcasting SwitchShardSplit or rewinding forward-only task state.
+	require.NoError(t, s.stepShardSplit(ctx, switching, false, true))
+
+	local := Params.CommonCfg.ClusterPrefix.GetValue()
+	cfg := &commonpb.ReplicateConfiguration{
+		Clusters: []*commonpb.MilvusCluster{
+			{ClusterId: "new-primary", Pchannels: []string{"np0", "np1", "np2"}},
+			{ClusterId: local, Pchannels: []string{"p0", "p1", "p2"}},
+		},
+		CrossClusterTopology: []*commonpb.CrossClusterTopology{{
+			SourceClusterId: "new-primary",
+			TargetClusterId: local,
+		}},
+	}
+	topoPatch := mockey.Mock(ddl.GetReplicationTopology).Return(cfg, nil).Build()
+	defer topoPatch.UnPatch()
+	capPatch := mockey.Mock((*Server).checkSplitClusterCapabilities).Return(nil).Build()
+	defer capPatch.UnPatch()
+
+	ver, err := shardSplitTopologyVersion(cfg)
+	require.NoError(t, err)
+	rawReq, err := json.Marshal(shardSplitPeerProof{
+		Topology:   ver,
+		Collection: switching.GetCollectionId(),
+		Task:       switching.GetTaskId(),
+		Source:     switching.GetSourceVchannel(),
+	})
+	require.NoError(t, err)
+
+	// shardSplitPeerReadiness on the demoted secondary accepts ShardSplitSwitching,
+	// rechecks local preconditions, and reports Ready=true to the new primary.
+	rawResp, err := s.shardSplitPeerReadiness(ctx, nil, gjson.ParseBytes(rawReq))
+	require.NoError(t, err)
+	var proof shardSplitPeerProof
+	require.NoError(t, json.Unmarshal([]byte(rawResp), &proof))
+	require.True(t, proof.Ready)
+	require.True(t, proof.PrewarmReady)
+	require.Zero(t, proof.Mixed)
+}
+
+func TestDrainingWaitsForSwitchedViewsBeforeClearingSplitSource(t *testing.T) {
+	ctx := t.Context()
+	s, task, views, _ := splitFixture(t)
+	views.loaded = true
+	views.ready = false
+
+	draining := proto.CloneOf(task)
+	draining.State = datapb.ShardSplitTaskState_ShardSplitDraining
+	draining.SwitchTimeTick = 60
+	require.NoError(t, s.meta.SaveShardSplitTask(ctx, nil, draining))
+	require.NoError(t, s.meta.SwitchShardSplitView(ctx, draining, 60, 65))
+	s.meta.StreamingNodeCatalog = &splitTestWAL{
+		base: &streamingpb.VChannelMeta{
+			Vchannel:                      draining.GetSourceVchannel(),
+			State:                         streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_FENCED,
+			CheckpointTimeTick:            70,
+			TransformMaterializedTimeTick: 70,
+			Split:                         &streamingpb.VChannelSplitState{SplitTaskId: draining.GetTaskId(), SwitchTimeTick: 60},
+		},
+	}
+
+	// While target serving views have not applied V2 (ready=false), Draining must hold
+	// and keep SplitSource intact rather than jumping ahead to V3.
+	require.NoError(t, s.stepShardSplit(ctx, draining, true, false))
+	cur, err := s.meta.ActiveShardSplit(ctx, draining.GetCollectionId())
+	require.NoError(t, err)
+	require.Equal(t, datapb.ShardSplitTaskState_ShardSplitDraining, cur.GetState())
+
+	// Once V2 serving views report Up (ready=true), Draining completes and moves to RetiringSource.
+	views.ready = true
+	require.NoError(t, s.stepShardSplit(ctx, draining, true, false))
+	cur, err = s.meta.ActiveShardSplit(ctx, draining.GetCollectionId())
+	require.NoError(t, err)
+	require.Equal(t, datapb.ShardSplitTaskState_ShardSplitRetiringSource, cur.GetState())
 }

@@ -568,12 +568,25 @@ func (s *Server) stepShardSplit(ctx context.Context, t *datapb.ShardSplitTaskInf
 		if primary {
 			return s.broadcastShardSplit(ctx, t)
 		}
+		// Keep prewarm views published/refreshed on a former primary demoted by CDC
+		// SwitchOver after persisting Switching locally (before SwitchShardSplit
+		// committed on the WAL), so shardSplitPeerReadiness can verify readiness for
+		// the newly promoted primary without breaking forward-only state progression.
+		if s.splitQueryViews != nil && s.splitQueryViews.SplitCollectionLoaded(t.GetCollectionId()) {
+			_, err := s.refreshSplitPrewarm(ctx, t)
+			return err
+		}
+		return nil
 	case datapb.ShardSplitTaskState_ShardSplitDraining:
 		if s.splitQueryViews == nil {
 			return merr.WrapErrServiceNotReadyMsg("shard split query views are not initialized")
 		}
 		if err := s.splitQueryViews.ReleaseSplitShard(ctx, t.GetCollectionId(), t.GetSourceVchannel()); err != nil {
 			return err
+		}
+		if s.splitQueryViews.SplitCollectionLoaded(t.GetCollectionId()) &&
+			!s.splitQueryViews.SplitViewsReady(t.GetCollectionId(), slices.Clone(t.GetTargetVchannels()), qviews.DataVersion{}, false) {
+			return nil
 		}
 		ready, err := s.drainSplitSource(ctx, t)
 		if err != nil || !ready {

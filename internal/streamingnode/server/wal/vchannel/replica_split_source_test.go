@@ -932,3 +932,397 @@ func TestSplitSourceSyncAcrossCompactionVersionAndPostDrain(t *testing.T) {
 	require.NoError(t, q.syncSplitSource(ctx, t1, srcVC, dv70, &mu, emitted, &drainCompleted, nil, record))
 	require.Empty(t, events)
 }
+
+type fakeStatusSplitScanner struct {
+	fakeSplitCloser
+	doneCh chan struct{}
+	err    error
+}
+
+func (s *fakeStatusSplitScanner) Done() <-chan struct{} { return s.doneCh }
+func (s *fakeStatusSplitScanner) Error() error          { return s.err }
+
+func buildTestSplitInsertMsg(vchannel, splitTarget string, segID int64, tick uint64, txnCtx *message.TxnContext) message.ImmutableMessage {
+	version := int32(1)
+	b := message.NewInsertMessageBuilderV1().
+		WithVChannel(vchannel).
+		WithHeader(&message.InsertMessageHeader{
+			CollectionId:  10,
+			SchemaVersion: &version,
+			Partitions: []*messagespb.PartitionSegmentAssignment{{
+				PartitionId:       2,
+				Rows:              1,
+				SegmentAssignment: &messagespb.SegmentAssignment{SegmentId: segID},
+			}},
+		}).
+		WithBody(&message.InsertRequest{})
+	if splitTarget != "" {
+		b.WithSplitTarget(&message.SplitTarget{Ordinal: 0, Vchannel: splitTarget})
+	}
+	mut := b.MustBuildMutable().WithTimeTick(tick)
+	if txnCtx != nil {
+		mut = mut.WithTxnContext(*txnCtx)
+	}
+	id := rmq.NewRmqID(int64(tick))
+	return mut.WithLastConfirmed(id).IntoImmutableMessage(id)
+}
+
+func buildTestSplitTxnMsg(vchannel string, commitTick uint64, inners ...message.ImmutableMessage) message.ImmutableTxnMessage {
+	txnCtx := message.TxnContext{TxnID: message.TxnID(commitTick), Keepalive: time.Second}
+	beginID := rmq.NewRmqID(int64(commitTick*10 + 1))
+	begin := message.NewBeginTxnMessageBuilderV2().
+		WithVChannel(vchannel).
+		WithHeader(&message.BeginTxnMessageHeader{KeepaliveMilliseconds: 1000}).
+		WithBody(&message.BeginTxnMessageBody{}).
+		MustBuildMutable().
+		WithTimeTick(commitTick - 1).
+		WithTxnContext(txnCtx).
+		WithLastConfirmed(beginID).
+		IntoImmutableMessage(beginID)
+	tb := message.NewImmutableTxnMessageBuilder(message.MustAsImmutableBeginTxnMessageV2(begin))
+	for _, m := range inners {
+		tb.Add(m)
+	}
+	commitID := rmq.NewRmqID(int64(commitTick*10 + 2))
+	commit := message.NewCommitTxnMessageBuilderV2().
+		WithVChannel(vchannel).
+		WithHeader(&message.CommitTxnMessageHeader{}).
+		WithBody(&message.CommitTxnMessageBody{}).
+		MustBuildMutable().
+		WithTimeTick(commitTick).
+		WithTxnContext(txnCtx).
+		WithLastConfirmed(commitID).
+		IntoImmutableMessage(commitID)
+	txn, err := tb.Build(message.MustAsImmutableCommitTxnMessageV2(commit))
+	if err != nil {
+		panic(err)
+	}
+	return txn
+}
+
+func TestSplitSourceTxnUnpackingAndFiltering(t *testing.T) {
+	ctx := t.Context()
+	srcVC := "p0_10v0"
+	t1 := "p1_10v1"
+	t2 := "p2_10v2"
+
+	txnCtx20 := &message.TxnContext{TxnID: 20, Keepalive: time.Second}
+	mixedTxn := buildTestSplitTxnMsg(
+		srcVC,
+		20,
+		buildTestSplitInsertMsg(srcVC, t1, 701, 18, txnCtx20),
+		buildTestSplitInsertMsg(srcVC, t2, 702, 19, txnCtx20),
+	)
+	txnCtx30 := &message.TxnContext{TxnID: 30, Keepalive: time.Second}
+	multiMatchTxn := buildTestSplitTxnMsg(
+		srcVC,
+		30,
+		buildTestSplitInsertMsg(srcVC, t1, 703, 27, txnCtx30),
+		buildTestSplitInsertMsg(srcVC, t2, 704, 28, txnCtx30),
+		buildTestSplitInsertMsg(srcVC, t1, 705, 29, txnCtx30),
+	)
+	txnCtx40 := &message.TxnContext{TxnID: 40, Keepalive: time.Second}
+	otherOnlyTxn := buildTestSplitTxnMsg(
+		srcVC,
+		40,
+		buildTestSplitInsertMsg(srcVC, t2, 706, 38, txnCtx40),
+		buildTestSplitInsertMsg(srcVC, t2, 707, 39, txnCtx40),
+	)
+
+	// 1. Verify live splitSourceFollower unpacks mixed Txns, reassembles multi-match
+	// Txns at commitTick without leaking T2 segments, and emits final barrier on T2-only Txn.
+	var observed []walview.VChannelResourceEvent
+	follower := newSplitSourceFollower(
+		ctx,
+		srcVC,
+		t1,
+		10,
+		40,
+		func(_ context.Context, ev walview.VChannelResourceEvent) {
+			observed = append(observed, ev)
+		},
+		func(_ context.Context, _, _ string, _ uint64, handle func(message.ImmutableMessage) bool) (splitSourceCloser, error) {
+			go func() {
+				if handle(mixedTxn) && handle(multiMatchTxn) {
+					handle(otherOnlyTxn)
+				}
+			}()
+			return &fakeSplitCloser{}, nil
+		},
+	)
+	require.NoError(t, follower.WaitSwitch(ctx))
+	require.Len(t, observed, 3)
+
+	// Event 0: single T1 match unpacked to standalone Insert at commit TimeTick=20.
+	require.NotNil(t, observed[0].Message)
+	require.Equal(t, message.MessageTypeInsert, observed[0].Message.MessageType())
+	require.EqualValues(t, 20, observed[0].Message.TimeTick())
+	require.Equal(t, t1, message.SplitTargetOf(observed[0].Message).GetVchannel())
+
+	// Event 1: 2 T1 matches (out of 3) rebuilt into a filtered 2-message Txn at TimeTick=30.
+	require.NotNil(t, observed[1].Message)
+	require.Equal(t, message.MessageTypeTxn, observed[1].Message.MessageType())
+	require.EqualValues(t, 30, observed[1].Message.TimeTick())
+	rebuilt := message.AsImmutableTxnMessage(observed[1].Message)
+	require.Equal(t, 2, rebuilt.Size())
+
+	// Event 2: T2-only Txn at switchTick=40 dropped payload but emitted terminal QueryBarrier(40).
+	require.Nil(t, observed[2].Message)
+	require.NotNil(t, observed[2].QueryBarrier)
+	require.EqualValues(t, 40, observed[2].QueryBarrier.TimeTick)
+
+	follower.mu.Lock()
+	_, has701 := follower.trackedSegments[701]
+	_, has702 := follower.trackedSegments[702]
+	_, has703 := follower.trackedSegments[703]
+	_, has704 := follower.trackedSegments[704]
+	_, has705 := follower.trackedSegments[705]
+	follower.mu.Unlock()
+	require.True(t, has701 && has703 && has705)
+	require.False(t, has702 || has704)
+
+	// 2. Verify readSplitParentTail applies identical Txn filtering (including full-match Txn).
+	allMatchCtx := message.TxnContext{TxnID: 35, Keepalive: time.Second}
+	allMatchTxn := buildTestSplitTxnMsg(srcVC, 35,
+		buildTestSplitInsertMsg(srcVC, t1, 707, 34, &allMatchCtx),
+		buildTestSplitInsertMsg(srcVC, t1, 708, 34, &allMatchCtx),
+	)
+	q := NewReplicaQueries(ctx, "p1", replica.NewBuffer(1024), 0)
+	defer q.Close()
+	q.splitSourceScanner = func(_ context.Context, _, _ string, _ uint64, handle func(message.ImmutableMessage) bool) (splitSourceCloser, error) {
+		go func() {
+			handle(mixedTxn)
+			handle(multiMatchTxn)
+			handle(allMatchTxn)
+			handle(otherOnlyTxn)
+		}()
+		return &fakeSplitCloser{}, nil
+	}
+	tail, err := q.readSplitParentTail(ctx, "p0", srcVC, t1, 10, 40)
+	require.NoError(t, err)
+	require.Len(t, tail, 3)
+	require.Equal(t, message.MessageTypeInsert, tail[0].MessageType())
+	require.EqualValues(t, 20, tail[0].TimeTick())
+	require.Equal(t, message.MessageTypeTxn, tail[1].MessageType())
+	require.Equal(t, 2, message.AsImmutableTxnMessage(tail[1]).Size())
+	require.Equal(t, message.MessageTypeTxn, tail[2].MessageType())
+	require.Equal(t, 2, message.AsImmutableTxnMessage(tail[2]).Size())
+}
+
+func TestMultiReplicaPostDrainAndEarlyScannerTermination(t *testing.T) {
+	ctx := t.Context()
+	srcVC := "p0_11v0"
+	t1 := "p1_11v1"
+
+	cat := mock_metastore.NewMockStreamingNodeCataLog(t)
+	cat.EXPECT().ListSegmentAssignment(mock.Anything, "p0").Return(nil, nil).Maybe()
+	cat.EXPECT().ListSegmentAssignment(mock.Anything, "p1").Return(nil, nil).Maybe()
+	resource.InitForTest(t, resource.OptStreamingNodeCatalog(cat))
+
+	q := NewReplicaQueries(ctx, "p1", replica.NewBuffer(1024), 0)
+	defer q.Close()
+
+	deliverSwitch := make(chan struct{})
+	q.splitSourceScanner = func(_ context.Context, _, _ string, _ uint64, handle func(message.ImmutableMessage) bool) (splitSourceCloser, error) {
+		go func() {
+			<-deliverSwitch
+			handle(buildTestSplitInsertMsg(srcVC, t1, 801, 50, nil))
+		}()
+		return &fakeSplitCloser{}, nil
+	}
+
+	ch := &queryChannel{refs: make(map[qviews.QueryViewKey]*snview.AcquireResource)}
+	q.active.Insert(t1, ch)
+
+	// Replica 1 acquires V2 (dv=5/1, SwitchTimetick=50) and starts follower (blocked before 50).
+	dv51 := qviews.DataVersion{StreamingVersion: 5, CompactVersion: 1}
+	metaV2 := &viewpb.QueryViewMeta{
+		CollectionId: 11,
+		Vchannel:     t1,
+		Version:      &viewpb.QueryViewVersion{DataVersion: dv51.IntoProto(), QueryVersion: 1},
+		SplitSource:  &viewpb.SplitSource{ParentVchannel: srcVC, GrowingStartAfterTimetick: 10, SwitchTimetick: 50},
+	}
+	q.updateSplitSource(ch, &snview.AcquireResource{
+		Key:  qviews.QueryViewKey{ShardID: qviews.ShardID{VChannel: t1, ReplicaID: 1}, QueryViewVersion: qviews.QueryViewVersion{DataVersion: dv51, QueryVersion: 1}},
+		Meta: metaV2,
+	})
+	q.startSplitSourceFollower(metaV2)
+
+	// Replica 2 acquires post-drain V3 (dv=5/2, SplitSource=nil) while follower has not reached 50.
+	dv52 := qviews.DataVersion{StreamingVersion: 5, CompactVersion: 2}
+	metaV3 := &viewpb.QueryViewMeta{
+		CollectionId: 11,
+		Vchannel:     t1,
+		Version:      &viewpb.QueryViewVersion{DataVersion: dv52.IntoProto(), QueryVersion: 1},
+	}
+	q.updateSplitSource(ch, &snview.AcquireResource{
+		Key:  qviews.QueryViewKey{ShardID: qviews.ShardID{VChannel: t1, ReplicaID: 2}, QueryViewVersion: qviews.QueryViewVersion{DataVersion: dv52, QueryVersion: 1}},
+		Meta: metaV3,
+	})
+
+	// Replica 1's V2 syncSplitSource MUST remain blocked until follower reaches 50,
+	// and once 50 arrives, V2 (dv51 < dv52) must NOT emit the post-drain barrier.
+	var mu1 sync.Mutex
+	emitted1 := make(map[int64]qviews.DataVersion)
+	drain1 := false
+	var evs1 []walview.VChannelResourceEvent
+	v2Done := make(chan error, 1)
+	go func() {
+		v2Done <- q.syncSplitSource(ctx, t1, srcVC, dv51, &mu1, emitted1, &drain1, nil, func(ev walview.VChannelResourceEvent) bool {
+			evs1 = append(evs1, ev)
+			return true
+		})
+	}()
+	select {
+	case err := <-v2Done:
+		t.Fatalf("replica 1 V2 unexpectedly finished before switch tick: %v", err)
+	case <-time.After(40 * time.Millisecond):
+	}
+
+	close(deliverSwitch)
+	require.NoError(t, <-v2Done)
+	require.False(t, drain1, "V2 (< postDrainVersion) must not mark post-drain complete")
+	require.Empty(t, evs1)
+
+	// Replica 2's V3 (dv52 >= postDrainVersion) now completes post-drain cleanly.
+	var mu2 sync.Mutex
+	emitted2 := make(map[int64]qviews.DataVersion)
+	drain2 := false
+	var evs2 []walview.VChannelResourceEvent
+	require.NoError(t, q.syncSplitSource(ctx, t1, srcVC, dv52, &mu2, emitted2, &drain2, nil, func(ev walview.VChannelResourceEvent) bool {
+		evs2 = append(evs2, ev)
+		return true
+	}))
+	require.True(t, drain2)
+	require.Len(t, evs2, 1)
+	require.NotNil(t, evs2[0].QueryBarrier)
+
+	// Re-acquiring post-drain V3 after follower finished clears ch.splitFollower & ch.splitSource,
+	// and a subsequent cascading split from a new parent resets previous split state cleanly.
+	q.updateSplitSource(ch, &snview.AcquireResource{
+		Key:  qviews.QueryViewKey{ShardID: qviews.ShardID{VChannel: t1, ReplicaID: 2}, QueryViewVersion: qviews.QueryViewVersion{DataVersion: dv52, QueryVersion: 2}},
+		Meta: metaV3,
+	})
+	require.Nil(t, ch.splitFollower)
+	dv60 := qviews.DataVersion{StreamingVersion: 6}
+	q.updateSplitSource(ch, &snview.AcquireResource{
+		Key:  qviews.QueryViewKey{ShardID: qviews.ShardID{VChannel: t1, ReplicaID: 1}, QueryViewVersion: qviews.QueryViewVersion{DataVersion: dv60, QueryVersion: 1}},
+		Meta: &viewpb.QueryViewMeta{CollectionId: 11, Vchannel: t1, Version: &viewpb.QueryViewVersion{DataVersion: dv60.IntoProto(), QueryVersion: 1}, SplitSource: &viewpb.SplitSource{ParentVchannel: "p3_11v9", GrowingStartAfterTimetick: 60}},
+	})
+	require.False(t, ch.hasPostDrain)
+	require.Zero(t, ch.latestSwitchTick)
+
+	// Also verify early scanner termination via Done() (both non-nil and nil Error()) fails fast.
+	for _, scanErr := range []error{merr.WrapErrServiceUnavailableMsg("wal closed"), nil} {
+		earlyScanner := &fakeStatusSplitScanner{doneCh: make(chan struct{}), err: scanErr}
+		close(earlyScanner.doneCh)
+		earlyFollower := newSplitSourceFollower(ctx, srcVC, t1, 10, 80, nil, func(context.Context, string, string, uint64, func(message.ImmutableMessage) bool) (splitSourceCloser, error) {
+			return earlyScanner, nil
+		})
+		require.ErrorIs(t, earlyFollower.WaitSwitch(ctx), merr.ErrServiceUnavailable)
+
+		q.splitSourceScanner = func(context.Context, string, string, uint64, func(message.ImmutableMessage) bool) (splitSourceCloser, error) {
+			return earlyScanner, nil
+		}
+		_, err := q.readSplitParentTail(ctx, "p0", srcVC, t1, 10, 80)
+		require.ErrorIs(t, err, merr.ErrServiceUnavailable)
+	}
+	var closedCalled bool
+	(&splitScannerHandler{onClose: func() { closedCalled = true }}).Close()
+	require.True(t, closedCalled)
+}
+
+func TestCaptureSplitParentCreateSegmentAtGrowingStartAfter(t *testing.T) {
+	ctx := t.Context()
+	srcVC := "p0_12v0"
+	t1 := "p1_12v1"
+	t2 := "p2_12v2"
+
+	cat := mock_metastore.NewMockStreamingNodeCataLog(t)
+	// Unpersisted pending L1 segment 910 is not yet in etcd catalog when Draining capture runs.
+	cat.EXPECT().ListSegmentAssignment(ctx, "p0").Return(nil, nil)
+	cat.EXPECT().ListSegmentAssignment(ctx, "p1").Return(nil, nil).Maybe()
+	cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+	parentStore := walsummary.NewStore(cm, "p0", 1)
+	require.NoError(t, parentStore.WriteManifest(ctx, &streamingpb.PChannelSummaryManifest{
+		Coverage: &streamingpb.SummaryCoverage{StartTimeTick: 1, EndTimeTick: 80, Term: 1},
+	}))
+	resource.InitForTest(t, resource.OptStreamingNodeCatalog(cat), resource.OptChunkManager(cm))
+
+	q := NewReplicaQueries(ctx, "p1", replica.NewBuffer(0), 0)
+	defer q.Close()
+
+	var observedStartAfter uint64
+	id := rmq.NewRmqID(1)
+	createAtFrontier := message.NewCreateSegmentMessageBuilderV2().
+		WithVChannel(srcVC).
+		WithHeader(&message.CreateSegmentMessageHeader{CollectionId: 12, PartitionId: 2, SegmentId: 910}).
+		WithBody(&message.CreateSegmentMessageBody{}).
+		WithSplitTarget(&message.SplitTarget{Ordinal: 0, Vchannel: t1}).
+		MustBuildMutable().WithLastConfirmed(id).WithTimeTick(100).IntoImmutableMessage(id)
+	staleDeleteAtFrontier := message.NewDeleteMessageBuilderV1().
+		WithVChannel(srcVC).
+		WithHeader(&message.DeleteMessageHeader{CollectionId: 12}).
+		WithBody(&message.DeleteRequest{}).
+		MustBuildMutable().WithLastConfirmed(rmq.NewRmqID(2)).WithTimeTick(100).IntoImmutableMessage(rmq.NewRmqID(2))
+	insertAfterFrontier := buildTestSplitInsertMsg(srcVC, t1, 910, 120, nil)
+	actMsg := message.NewSwitchShardSplitMessageBuilderV2().
+		WithVChannel(srcVC).
+		WithHeader(&message.SwitchShardSplitMessageHeader{
+			CollectionId:    12,
+			SplitTaskId:     9,
+			SourceVchannel:  srcVC,
+			TargetVchannels: []string{t1, t2},
+			SwitchTimeTick:  150,
+		}).
+		WithBody(&message.SwitchShardSplitMessageBody{}).
+		MustBuildMutable().WithLastConfirmed(rmq.NewRmqID(4)).WithTimeTick(150).IntoImmutableMessage(rmq.NewRmqID(4))
+
+	q.splitSourceScanner = func(_ context.Context, parentPC, parentVC string, startAfter uint64, handle func(message.ImmutableMessage) bool) (splitSourceCloser, error) {
+		require.Equal(t, "p0", parentPC)
+		require.Equal(t, srcVC, parentVC)
+		observedStartAfter = startAfter
+		go func() {
+			// Emulate DeliverFilterTimeTickGT(startAfter): only ts > startAfter is delivered.
+			for _, m := range []message.ImmutableMessage{createAtFrontier, staleDeleteAtFrontier, insertAfterFrontier, actMsg} {
+				if m.TimeTick() > startAfter {
+					if !handle(m) {
+						return
+					}
+				}
+			}
+		}()
+		return &fakeSplitCloser{}, nil
+	}
+
+	dv2 := qviews.DataVersion{StreamingVersion: 2}
+	meta := &viewpb.QueryViewMeta{
+		CollectionId: 12,
+		Vchannel:     t1,
+		Version:      &viewpb.QueryViewVersion{DataVersion: dv2.IntoProto(), QueryVersion: 1},
+		SplitSource:  &viewpb.SplitSource{ParentVchannel: srcVC, GrowingStartAfterTimetick: 100, SwitchTimetick: 150},
+	}
+
+	segs := map[int64]*streamingpb.SegmentAssignmentMeta{}
+	parentCap, err := q.captureSplitParent(ctx, meta, captureGrowing, segs)
+	require.NoError(t, err)
+	require.NotNil(t, parentCap)
+	require.EqualValues(t, 99, observedStartAfter, "tail scan must start at GrowingStartAfterTimetick - 1 so CreateSegment at W_S passes strict GT filter")
+	require.Contains(t, segs, int64(910), "unpersisted segment created at GrowingStartAfterTimetick must be reconstructed")
+	for _, m := range parentCap.parentTail {
+		require.NotEqual(t, message.MessageTypeDelete, m.MessageType(), "non-CreateSegment message at <= GrowingStartAfterTimetick must not be replayed")
+	}
+
+	prep := message.NewPrepareShardSplitMessageBuilderV2().
+		WithVChannel(t1).
+		WithHeader(&message.PrepareShardSplitMessageHeader{CollectionId: 12, SplitTaskId: 9, SourceVchannel: srcVC, TargetVchannels: []string{t1, t2}}).
+		WithBody(&message.PrepareShardSplitMessageBody{Schema: &schemapb.CollectionSchema{Name: "c"}, PartitionIds: []int64{2}}).
+		MustBuildMutable().WithLastConfirmed(rmq.NewRmqID(5)).WithTimeTick(155).IntoImmutableMessage(rmq.NewRmqID(5))
+	view, err := buildReplicaView(ctx, meta, nil, segs, []message.ImmutableMessage{prep}, 160)
+	require.NoError(t, err)
+	require.NoError(t, parentCap.applyParentTailToView(ctx, &view))
+	require.Len(t, view.SegmentSnapshot.Segments, 1)
+	require.EqualValues(t, 910, view.SegmentSnapshot.Segments[0].SegmentID)
+	require.Len(t, view.SegmentSnapshot.Segments[0].Data.InsertMessages, 1, "tail insert after W_S must not be dropped when CreateSegment sits at GrowingStartAfterTimetick")
+	require.EqualValues(t, 120, view.SegmentSnapshot.Segments[0].Data.InsertMessages[0].TimeTick())
+}

@@ -265,3 +265,64 @@ func TestBufferSplitSourcePrewarmClockIsolationAndLateSourceCloseIgnored(t *test
 	prewarmGuard.Release()
 	cutoverGuard.Release()
 }
+
+func TestBufferSplitSourceV1ToV3DirectSkipPreservesStage1UntilPrewarmRelease(t *testing.T) {
+	ctx := t.Context()
+	mgr := newFakeStreamManager()
+	buf := New(mgr, 2)
+	defer buf.Close()
+
+	srcVC := "p0_4v0"
+	tgtVC := "p1_4v1"
+
+	// 1. Node binds V1 prewarm view (start=10, switch=0) and replays S up to 20.
+	v1Guard, err := buf.Bind(splitQueryView(tgtVC, 10, &viewpb.SplitSource{
+		ParentVchannel:            srcVC,
+		GrowingStartAfterTimetick: 10,
+		SwitchTimetick:            0,
+	}))
+	require.NoError(t, err)
+	_, err = v1Guard.Prepare(ctx)
+	require.NoError(t, err)
+
+	srcStream := mgr.stream("p0")
+	srcStream.mu.Lock()
+	srcHandler := srcStream.subscriptions[0].Handler
+	srcStream.mu.Unlock()
+
+	seg := &fakeSegment{id: 401, vchannel: tgtVC, partitionID: 1, startAfter: 10}
+	reg, err := buf.RegisterSegment(ctx, tgtVC, seg)
+	require.NoError(t, err)
+	srcHandler.Handle(wal.TransformLogStreamEvent{Entry: &streamingpb.TransformLogEntry{TimeTick: 20}})
+	srcHandler.Handle(wal.TransformLogStreamEvent{SyncUp: &wal.TransformLogSyncUp{TimeTick: 20}})
+	require.NoError(t, reg.WaitCatchup(ctx))
+	require.Equal(t, []uint64{20}, seg.appliedTicks())
+
+	// 2. Node receives post-drain V3 (start=60, SplitSource=nil) directly without V2.
+	// While V1 (retentionStart=10 < 60) is still held, Stage 1 must NOT finish early,
+	// so late S deletes in (20, T_switch=50] continue to apply to V1's segment.
+	v3Guard, err := buf.Bind(splitQueryView(tgtVC, 60, nil))
+	require.NoError(t, err)
+
+	vb := buf.channels[tgtVC]
+	vb.mu.Lock()
+	stillStage1 := !vb.sourceDone
+	vb.mu.Unlock()
+	require.True(t, stillStage1, "V1 -> V3 direct jump must not finish Stage 1 while V1 guard is still retained")
+
+	srcHandler.Handle(wal.TransformLogStreamEvent{Entry: &streamingpb.TransformLogEntry{TimeTick: 35}})
+	require.Equal(t, []uint64{20, 35}, seg.appliedTicks())
+
+	// 3. Releasing V1 advances retentionStart to 60 >= postDrainStart, finishing Stage 1 cleanly.
+	reg.Unregister()
+	v1Guard.Release()
+
+	vb.mu.Lock()
+	finishedAfterRelease := vb.sourceDone
+	vb.mu.Unlock()
+	require.True(t, finishedAfterRelease, "Stage 1 must finish once all pre-drain guards are released")
+
+	_, err = v3Guard.Prepare(ctx)
+	require.NoError(t, err)
+	v3Guard.Release()
+}

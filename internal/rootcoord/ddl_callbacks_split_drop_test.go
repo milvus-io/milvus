@@ -22,11 +22,17 @@ import (
 
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/types/known/anypb"
 	"google.golang.org/protobuf/types/known/fieldmaskpb"
+	"google.golang.org/protobuf/types/known/wrapperspb"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
+	"github.com/milvus-io/milvus/internal/metastore/mocks"
+	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/internal/mocks/streamingcoord/server/mock_broadcaster"
+	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
+	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
@@ -133,4 +139,79 @@ func TestSplitAdmissionBroadcastRejectsNonSchemaAlterCollection(t *testing.T) {
 	require.ErrorIs(t, err, merr.ErrServiceNotReady)
 	require.EqualValues(t, 43, checker.checkedColl)
 	require.Equal(t, "AlterCollection", checker.checkedOp)
+}
+
+type switchAckRecorder struct {
+	SplitCoordinator
+	observedTick uint64
+}
+
+func (r *switchAckRecorder) ObserveShardSplitAck(_ context.Context, _ message.BasicMessage, tick uint64) error {
+	r.observedTick = tick
+	return nil
+}
+
+func TestSwitchShardSplitAckUsesAuthoritativeExtraTimeTickOnRedelivery(t *testing.T) {
+	ctx := t.Context()
+	catalog := mocks.NewRootCoordCatalog(t)
+	catalog.EXPECT().AlterCollection(mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, false).Return(nil).Times(2)
+	mt := newViewTestMetaTable(t, catalog)
+
+	core := newTestCore(withValidMixCoord(), withValidProxyManager(), withTsoAllocator(withOkTso(t)), withMeta(mt))
+	rec := &switchAckRecorder{}
+	core.SetSplitCoordinator(rec)
+
+	src := "p0_100v0"
+	t1 := "p1_100v1"
+	t2 := "p2_100v2"
+	ctrl := funcutil.GetControlChannel("p0")
+	coll := newViewTestCollection()
+	coll.State = etcdpb.CollectionState_CollectionCreated
+	coll.ShardsNum = 1
+	coll.ShardModulus = 1
+	coll.PhysicalChannelNames = []string{"p0"}
+	coll.VirtualChannelNames = []string{src}
+	coll.ShardInfos = map[string]*model.ShardInfo{
+		src: {PChannelName: "p0", VChannelName: src, State: etcdpb.ShardState_ShardNormal, Residues: []uint32{0}},
+	}
+	mt.names.createDbIfNotExist(viewTestDBName)
+	mt.aliases.createDbIfNotExist(viewTestDBName)
+	mt.names.insert(viewTestDBName, coll.Name, viewTestCollID)
+	mt.setCollectionLocked(coll)
+	_, err := mt.ApplySplitRouting(ctx, viewTestCollID, shardSplitRoutingPrepare, src, []string{t1, t2}, 100)
+	require.NoError(t, err)
+
+	extra, err := anypb.New(wrapperspb.UInt64(500))
+	require.NoError(t, err)
+	raw := message.NewSwitchShardSplitMessageBuilderV2().
+		WithHeader(&message.SwitchShardSplitMessageHeader{
+			CollectionId:    viewTestCollID,
+			SplitTaskId:     9001,
+			SourceVchannel:  src,
+			TargetVchannels: []string{t1, t2},
+		}).
+		WithBody(&message.SwitchShardSplitMessageBody{}).
+		WithBroadcast([]string{src, t1, t2, ctrl}).
+		MustBuildBroadcast()
+
+	// Source originally committed at 500 and redelivered at 520 (Extra=500);
+	// target T1 committed at 510 (500 < 510 < 520) from a prefetched TSO batch.
+	cb := &DDLCallback{Core: core}
+	err = cb.switchShardSplitV2AckCallback(ctx, message.BroadcastResultSwitchShardSplitMessageV2{
+		Message: message.MustAsBroadcastSwitchShardSplitMessageV2(raw),
+		Results: map[string]*message.AppendResult{
+			src:  {TimeTick: 520, Extra: extra},
+			t1:   {TimeTick: 510},
+			t2:   {TimeTick: 515},
+			ctrl: {TimeTick: 525},
+		},
+	})
+	require.NoError(t, err)
+	require.EqualValues(t, 510, rec.observedTick)
+
+	updated, err := core.meta.GetCollectionByIDWithMaxTs(ctx, viewTestCollID)
+	require.NoError(t, err)
+	require.Equal(t, etcdpb.ShardState_ShardFenced, updated.ShardInfos[src].State)
+	require.Equal(t, etcdpb.ShardState_ShardNormal, updated.ShardInfos[t1].State)
+	require.Equal(t, etcdpb.ShardState_ShardNormal, updated.ShardInfos[t2].State)
 }

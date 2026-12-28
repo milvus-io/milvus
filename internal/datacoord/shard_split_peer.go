@@ -200,7 +200,8 @@ func (s *Server) shardSplitPeerReadiness(ctx context.Context, _ *milvuspb.GetMet
 		return "", err
 	}
 	if helper.GetCurrentCluster().Role() == replicateutil.RoleSecondary && version == proof.Topology &&
-		task.GetTaskId() == proof.Task && task.GetSourceVchannel() == proof.Source && task.GetState() == datapb.ShardSplitTaskState_ShardSplitPrewarming {
+		task.GetTaskId() == proof.Task && task.GetSourceVchannel() == proof.Source &&
+		(task.GetState() == datapb.ShardSplitTaskState_ShardSplitPrewarming || task.GetState() == datapb.ShardSplitTaskState_ShardSplitSwitching) {
 		if err := s.checkSplitClusterCapabilities(ctx); err != nil {
 			return "", err
 		}

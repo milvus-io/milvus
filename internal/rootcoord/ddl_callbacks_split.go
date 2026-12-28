@@ -3,6 +3,8 @@ package rootcoord
 import (
 	"context"
 
+	"google.golang.org/protobuf/types/known/wrapperspb"
+
 	"github.com/milvus-io/milvus/internal/metacache"
 	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/metastore/model"
@@ -214,6 +216,19 @@ func (c *DDLCallback) prepareShardSplitV2AckCallback(ctx context.Context, r mess
 	return c.applySplitAck(ctx, r.Message, h.CollectionId, shardSplitRoutingPrepare, h.SourceVchannel, h.TargetVchannels, r.GetMaxTimeTick(), tick)
 }
 
+func authoritativeSwitchAckTimeTick(res *message.AppendResult, headerTick uint64) uint64 {
+	if res != nil {
+		var extra wrapperspb.UInt64Value
+		if res.Extra != nil && res.Extra.MessageIs(&extra) && res.Extra.UnmarshalTo(&extra) == nil && extra.GetValue() != 0 {
+			return extra.GetValue()
+		}
+		if res.TimeTick != 0 {
+			return res.TimeTick
+		}
+	}
+	return headerTick
+}
+
 func (c *DDLCallback) switchShardSplitV2AckCallback(ctx context.Context, r message.BroadcastResultSwitchShardSplitMessageV2) error {
 	h := r.Message.Header()
 	// The broadcaster waits for all its recipients. Also verify the broadcast
@@ -221,10 +236,7 @@ func (c *DDLCallback) switchShardSplitV2AckCallback(ctx context.Context, r messa
 	if len(h.TargetVchannels) != 2 || h.TargetVchannels[0] == h.TargetVchannels[1] || r.GetControlChannelResult() == nil || r.Results[h.SourceVchannel] == nil {
 		return merr.WrapErrDataIntegrityMsg("incomplete SwitchShardSplit ACK for collection %d", h.CollectionId)
 	}
-	switchTick := r.Results[h.SourceVchannel].TimeTick
-	if switchTick == 0 {
-		switchTick = h.GetSwitchTimeTick()
-	}
+	switchTick := authoritativeSwitchAckTimeTick(r.Results[h.SourceVchannel], h.GetSwitchTimeTick())
 	tick := r.GetMaxTimeTick()
 	for _, ch := range h.TargetVchannels {
 		ack := r.Results[ch]

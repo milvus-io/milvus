@@ -134,7 +134,7 @@ func (b *Buffer) Bind(view *qviews.QueryViewAtQueryNode) (qnview.TransformLogGua
 		b.mu.Unlock()
 		return nil, err
 	}
-	cleanup = buf.configureSplitSourceLocked(parentVC, switchTick)
+	cleanup = buf.configureSplitSourceLocked(parentVC, switchTick, start)
 	b.mu.Unlock()
 	if cleanup != nil {
 		cleanup()
@@ -494,6 +494,7 @@ type vchannelBuffer struct {
 	sourceVChannel string
 	sourcePChannel string
 	switchTimeTick uint64
+	postDrainStart uint64
 	sourceReached  uint64
 	sourceDone     bool
 	sourceDoneCh   chan struct{}
@@ -543,17 +544,26 @@ func (b *vchannelBuffer) initSplitSource(sourceVChannel string, switchTimeTick u
 // configureSplitSourceLocked updates stage-1 split-source cutover state when a
 // newer QueryView binds to the same vchannelBuffer. Caller holds b.owner.mu;
 // any returned cleanup closure must run after releasing locks.
-func (b *vchannelBuffer) configureSplitSourceLocked(parentVC string, switchTick uint64) func() {
+func (b *vchannelBuffer) configureSplitSourceLocked(parentVC string, switchTick, viewStart uint64) func() {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.sourceVChannel == "" {
 		return nil
 	}
 	if parentVC == "" {
+		if viewStart > b.postDrainStart {
+			b.postDrainStart = viewStart
+		}
 		if !b.sourceDone {
-			// Do not drop stage 1 early if a still-retained guard range starts
-			// before switchTimeTick and stage 1 has not yet reached switchTimeTick.
-			if b.switchTimeTick > 0 && b.retentionStart.Load() < b.switchTimeTick && b.sourceReached < b.switchTimeTick {
+			// Never drop stage 1 without a known switchTimeTick that sourceReached
+			// has covered while pre-drain guards (< postDrainStart / < switchTimeTick)
+			// remain retained; otherwise V1 -> V3 skipping V2 would terminate S
+			// replay early and reuse an incomplete segment base.
+			if b.switchTimeTick == 0 {
+				if b.postDrainStart == 0 || b.retentionStart.Load() < b.postDrainStart {
+					return nil
+				}
+			} else if b.retentionStart.Load() < b.switchTimeTick && b.sourceReached < b.switchTimeTick {
 				return nil
 			}
 			if b.sub == nil {
@@ -1062,8 +1072,18 @@ func (b *vchannelBuffer) releaseGuard(startFrom uint64) {
 		return
 	}
 	b.trimLocked()
+	var finishCleanup func()
+	if !b.sourceDone && ((b.switchTimeTick > 0 && b.retentionStart.Load() >= b.switchTimeTick) || (b.postDrainStart > 0 && b.retentionStart.Load() >= b.postDrainStart)) {
+		if b.sub == nil {
+			b.syncUp.Store(false)
+		}
+		finishCleanup = b.finishSourceLocked()
+	}
 	b.mu.Unlock()
 	b.owner.mu.Unlock()
+	if finishCleanup != nil {
+		finishCleanup()
+	}
 }
 
 func (b *vchannelBuffer) trimLocked() {

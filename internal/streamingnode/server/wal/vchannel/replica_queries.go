@@ -64,6 +64,8 @@ type queryChannel struct {
 	splitSource       *viewpb.SplitSource
 	lastParentVC      string
 	latestSwitchTick  uint64
+	hasPostDrain      bool
+	postDrainVersion  qviews.DataVersion
 	splitFollower     *splitSourceFollower
 	sealedBySplitView map[int64]qviews.DataVersion
 }
