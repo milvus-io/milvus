@@ -29,11 +29,11 @@ namespace milvus {
 
 // Observe consumer value reads while retaining the real backend's predicates,
 // null semantics, capability metadata, and resource ownership.
-template <typename T>
-class CountingScalarReader final : public index::IIndexReaderBase,
-                                   public index::IScalarPredicateReader<T>,
-                                   public index::IScalarValueReader<T>,
-                                   public index::INullReader {
+template <typename T, typename Predicate = index::IScalarPredicateReader<T>>
+class CountingScalarReader : public index::IIndexReaderBase,
+                             public Predicate,
+                             public index::IScalarValueReader<T>,
+                             public index::INullReader {
  public:
     CountingScalarReader(index::IIndexReaderBasePtr reader,
                          std::atomic<int64_t>& lookup_calls)
@@ -120,6 +120,12 @@ class CountingScalarReader final : public index::IIndexReaderBase,
         values_.Gather(offsets, count, out);
     }
 
+ protected:
+    const Predicate&
+    PredicateReader() const {
+        return dynamic_cast<const Predicate&>(*reader_);
+    }
+
  private:
     index::IIndexReaderBasePtr reader_;
     const index::IScalarPredicateReader<T>& predicates_;
@@ -129,7 +135,7 @@ class CountingScalarReader final : public index::IIndexReaderBase,
 };
 
 // Instrument every request reader without changing the underlying Index lifetime.
-template <typename T>
+template <typename T, typename Reader = CountingScalarReader<T>>
 class CountingScalarIndex final : public index::IIndex {
  public:
     CountingScalarIndex(index::IndexPtr index, std::atomic<int64_t>& calls)
@@ -141,8 +147,7 @@ class CountingScalarIndex final : public index::IIndex {
     }
     index::IIndexReaderBasePtr
     CreateReader(OpContext* ctx) const override {
-        return std::make_unique<CountingScalarReader<T>>(
-            index_->CreateReader(ctx), calls_);
+        return std::make_unique<Reader>(index_->CreateReader(ctx), calls_);
     }
     void
     CancelWarmup() const override {

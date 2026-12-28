@@ -118,7 +118,9 @@
 #include "storage/Util.h"
 #include "storage/loon_ffi/property_singleton.h"
 #include "storage/loon_ffi/util.h"
+#include "index/contracts/query/IPkLookupReader.h"
 #include "test_utils/Constants.h"
+#include "test_utils/CountingScalarReader.h"
 #include "test_utils/DataGen.h"
 #include "test_utils/GenExprProto.h"
 #include "test_utils/ManifestTestUtil.h"
@@ -501,6 +503,31 @@ TEST(ChunkedSegmentSealedStorageV2,
 
 class TestChunkSegmentStorageV2 : public testing::TestWithParam<bool> {
  protected:
+    LoadIndexInfo
+    MakeSystemPkIndex() {
+        const auto pk_field_id = fields.at("pk");
+        LoadIndexInfo info;
+        if (GetParam()) {
+            auto opened = BuildScalarReader<std::string>(pk_field_id,
+                                                         DataType::VARCHAR,
+                                                         index::ASCENDING_SORT,
+                                                         RowCount(),
+                                                         string_data.data());
+            info = MakeLoadIndexInfo(
+                std::move(opened), DataType::VARCHAR, pk_field_id.get());
+        } else {
+            auto opened = BuildScalarReader<int64_t>(pk_field_id,
+                                                     DataType::INT64,
+                                                     index::ASCENDING_SORT,
+                                                     RowCount(),
+                                                     int_pk_data.data());
+            info = MakeLoadIndexInfo(
+                std::move(opened), DataType::INT64, pk_field_id.get());
+        }
+        info.index_params[index::PK_INDEX_TYPE] = index::PK_INDEX_TYPE_STL_SORT;
+        return info;
+    }
+
     segcore::SegmentSealedUPtr
     CreateSegment(bool is_sorted_by_pk) {
         auto seg = segcore::CreateSealedSegment(
@@ -3913,31 +3940,6 @@ TEST_P(TestChunkSegmentStorageV2, LoadScalarIndexPkLookupConflict) {
         return info;
     };
 
-    // The system PK lookup index: STL_SORT over the PK column plus the fixed
-    // system-reserved marker that the DataCoord sets for pk_indexed segments.
-    auto make_system_pk_index = [&]() -> LoadIndexInfo {
-        LoadIndexInfo info;
-        if (GetParam()) {
-            auto opened = BuildScalarReader<std::string>(pk_field_id,
-                                                         DataType::VARCHAR,
-                                                         index::ASCENDING_SORT,
-                                                         RowCount(),
-                                                         string_data.data());
-            info = MakeLoadIndexInfo(
-                std::move(opened), DataType::VARCHAR, pk_field_id.get());
-        } else {
-            auto opened = BuildScalarReader<int64_t>(pk_field_id,
-                                                     DataType::INT64,
-                                                     index::ASCENDING_SORT,
-                                                     RowCount(),
-                                                     int_pk_data.data());
-            info = MakeLoadIndexInfo(
-                std::move(opened), DataType::INT64, pk_field_id.get());
-        }
-        info.index_params[index::PK_INDEX_TYPE] = index::PK_INDEX_TYPE_STL_SORT;
-        return info;
-    };
-
     // Scenario B: user scalar index first, then the system PK lookup index.
     // Both coexist under distinct index identities without replacing each other.
     {
@@ -3948,7 +3950,7 @@ TEST_P(TestChunkSegmentStorageV2, LoadScalarIndexPkLookupConflict) {
         ASSERT_EQ(before.size(), 1u);
         EXPECT_EQ(before.front().pk_index_type, PkIndexType::UNKNOWN);
 
-        auto system = make_system_pk_index();
+        auto system = MakeSystemPkIndex();
         ASSERT_NO_THROW(segment_b->LoadIndex(system));
         expect_coexistence(segment_b);
     }
@@ -3957,11 +3959,93 @@ TEST_P(TestChunkSegmentStorageV2, LoadScalarIndexPkLookupConflict) {
     // the same PK field. Both coexist without corrupting the PK lookup index.
     {
         auto segment_a = CreateSegment(false);
-        auto system = make_system_pk_index();
+        auto system = MakeSystemPkIndex();
         ASSERT_NO_THROW(segment_a->LoadIndex(system));
         auto user = make_user_pk_index();
         ASSERT_NO_THROW(segment_a->LoadIndex(user));
         expect_coexistence(segment_a);
+    }
+}
+
+namespace {
+// Keep the real STL_SORT predicate and static caps. Only toggle live reverse
+// lookup support, so the disabled case must fall back to the offset map.
+template <typename T, bool enabled>
+class BatchPkReader final
+    : public CountingScalarReader<T, index::IPkLookupReader<T>> {
+ public:
+    using Base = CountingScalarReader<T, index::IPkLookupReader<T>>;
+    using Base::Base;
+
+    bool
+    HasValueLookup() const override {
+        return enabled && Base::HasValueLookup();
+    }
+
+    bool
+    Contain(const T& value) const override {
+        return this->PredicateReader().Contain(value);
+    }
+
+    std::pair<std::vector<int64_t>, bool>
+    FindFirstN(int64_t limit, const BitsetTypeView& mask) const override {
+        return this->PredicateReader().FindFirstN(limit, mask);
+    }
+};
+}  // namespace
+
+TEST_P(TestChunkSegmentStorageV2, BatchPkDeleteTimestampBoundary) {
+    // The fixture sets insert timestamps to physical offsets. Probe keys out
+    // of order, including a miss and the same key at three delete timestamps.
+    auto key = [&](int64_t offset) -> PkType {
+        return GetParam() ? PkType(string_data[offset])
+                          : PkType(int_pk_data[offset]);
+    };
+    const PkType missing =
+        GetParam() ? PkType(std::string("not-a-key")) : PkType(int64_t{-1});
+    const std::vector<PkType> keys{
+        key(42), missing, key(42), key(42), key(7), key(99)};
+    const std::vector<Timestamp> timestamps{41, 100, 42, 43, 8, 98};
+
+    auto check = [&]<typename T, bool enabled>() {
+        SCOPED_TRACE(enabled);
+        std::atomic<int64_t> lookups{0};
+        auto seg = CreateSegment(false);
+        auto* sealed = dynamic_cast<ChunkedSegmentSealedImpl*>(seg.get());
+        ASSERT_NE(sealed, nullptr);
+        auto system = MakeSystemPkIndex();
+        system.index =
+            std::make_shared<CountingScalarIndex<T, BatchPkReader<T, enabled>>>(
+                std::move(system.index), lookups);
+        sealed->LoadIndex(system);
+        ASSERT_TRUE(sealed->HasPkIndex());
+        for (bool inclusive : {false, true}) {
+            SCOPED_TRACE(inclusive);
+            lookups = 0;
+            using Hit = std::pair<int64_t, Timestamp>;
+            std::vector<Hit> hits;
+            sealed->search_batch_pks(
+                keys,
+                [&](size_t i) { return timestamps.at(i); },
+                inclusive,
+                [&](SegOffset offset, Timestamp ts) {
+                    hits.emplace_back(offset.get(), ts);
+                });
+            std::sort(hits.begin(), hits.end());
+            std::vector<Hit> expected{{7, 8}, {42, 43}};
+            if (inclusive) {
+                expected.insert(expected.begin() + 1, Hit{42, 42});
+            }
+            EXPECT_EQ(hits, expected);
+            EXPECT_EQ(lookups.load(), enabled ? 3 : 0);
+        }
+    };
+    if (GetParam()) {
+        check.template operator()<std::string_view, true>();
+        check.template operator()<std::string_view, false>();
+    } else {
+        check.template operator()<int64_t, true>();
+        check.template operator()<int64_t, false>();
     }
 }
 

@@ -55,6 +55,7 @@ func (s *dispatchSuite) runReads(baseline bool) {
 }
 
 type readCase struct {
+	visibleIDs        []int64 // optional live subset, independent of the physical L1 keys
 	replay            bool
 	lexical           bool
 	growingID         int64
@@ -193,6 +194,9 @@ func (s *dispatchSuite) assertRows(res *milvuspb.QueryResults, r *readCase, limi
 		fields[f.GetFieldName()] = f
 	}
 	ids := r.orderedIDs()
+	if r.visibleIDs != nil {
+		ids = r.visibleIDs
+	}
 	if r.omitTen {
 		ids = slices.DeleteFunc(ids, func(id int64) bool { return id == 10 })
 	}
@@ -268,6 +272,9 @@ func (s *dispatchSuite) verifyRead(ctx context.Context, name string, r *readCase
 			reader = "system_reader"
 		}
 		rows := int64(r.rows)
+		if r.visibleIDs != nil {
+			rows = int64(len(r.visibleIDs))
+		}
 		if r.omitTen {
 			rows--
 		}
@@ -292,7 +299,7 @@ func (s *dispatchSuite) verifyRead(ctx context.Context, name string, r *readCase
 		return merr.CheckRPCCall(info, err) == nil && observation.AllSealed(info.GetInfos(), ids)
 	}, remaining(ctx, 45*time.Second), 300*time.Millisecond, "unsorted segments %v unavailable for %s", ids, phase)
 	s.verifyProbe(ctx, name, r, phase, want, fullReadLimit)
-	if r.rows == 3 && r.stage == originalRows {
+	if r.rows == 3 && r.stage == originalRows && r.visibleIDs == nil {
 		// Check native truncation before Proxy reduction as well as the first two ordered keys.
 		want[0].Returned = 2
 		s.verifyProbe(ctx, name, r, phase, want, 2)

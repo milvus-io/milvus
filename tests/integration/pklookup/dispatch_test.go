@@ -147,6 +147,7 @@ type dispatchCase struct {
 	withUser, holdUser     bool
 	read                   *readCase
 	mutation, baseline     bool
+	mixedDelete            bool
 }
 
 func remaining(ctx context.Context, maxWait time.Duration) time.Duration {
@@ -278,8 +279,14 @@ func (s *dispatchSuite) runCase(tc dispatchCase) {
 	})
 	s.Require().NoError(merr.CheckRPCCall(inserted, err))
 	s.Require().EqualValues(rows, inserted.GetInsertCnt())
+	var growingDelete uint64
 	if tc.read != nil {
 		s.verifyGrowing(ctx, name, tc.read)
+		if tc.mixedDelete {
+			growingDelete = s.deleteMixed(ctx, name, tc.read, 10)
+			tc.read.visibleIDs = []int64{20, 30}
+			s.queryRows(ctx, name, tc.read, fullReadLimit)
+		}
 		if tc.mutation {
 			s.checkFilters(ctx, name, tc.read)
 		}
@@ -370,6 +377,10 @@ func (s *dispatchSuite) runCase(tc dispatchCase) {
 		current := s.segment(name, hit.SegmentID)
 		s.Require().NotNil(current)
 		s.Require().Nil(summary(current, selected))
+	}
+	if tc.mixedDelete {
+		s.exerciseMixedDelete(ctx, heldCtx, name, reader, before, target, hit, growingDelete)
+		return
 	}
 	if tc.mutation {
 		s.exerciseMutation(ctx, heldCtx, name, pk, tc.read, before, &target, &hit)
