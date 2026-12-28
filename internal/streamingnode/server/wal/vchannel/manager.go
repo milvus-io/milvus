@@ -324,6 +324,18 @@ func (m *PChannelRecoveryManager) Start() {
 	}()
 }
 
+// StopQueryResources cancels active query runtime builds and live event
+// application across all modules before synchronous view handoff releases run.
+func (m *PChannelRecoveryManager) StopQueryResources() {
+	if m == nil || m.modules == nil {
+		return
+	}
+	m.modules.Range(func(_ string, module *VChannelRecoveryModule) bool {
+		module.StopQueryResources()
+		return true
+	})
+}
+
 func (m *PChannelRecoveryManager) Close() {
 	m.closeOnce.Do(func() {
 		m.closeCancel()

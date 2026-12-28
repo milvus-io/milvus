@@ -156,5 +156,9 @@ func (m *messageImpl) cloneParts() messageImpl {
 	clone.properties = m.properties.Clone()
 	clone.sharedWire = true
 	clone.insertOrUpsertProjectionCache = nil
+	if m.fallbackCipher != nil {
+		cfg := *m.fallbackCipher
+		clone.fallbackCipher = &cfg
+	}
 	return clone
 }

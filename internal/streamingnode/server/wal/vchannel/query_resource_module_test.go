@@ -158,3 +158,28 @@ func TestRecoveryModuleOwnsNonReplicaQueries(t *testing.T) {
 	_, ok = manager.GetQueryReadRuntime(key)
 	require.False(t, ok)
 }
+
+func TestPChannelRecoveryManagerStopQueryResourcesNilAndIdempotent(t *testing.T) {
+	var nilManager *PChannelRecoveryManager
+	nilManager.StopQueryResources()
+	(&PChannelRecoveryManager{}).StopQueryResources()
+
+	var nilModule *VChannelRecoveryModule
+	nilModule.StopQueryResources()
+	(&VChannelRecoveryModule{}).StopQueryResources()
+
+	vc := restoreSchemaTestMeta()
+	schema := mock_segcore.GenTestCollectionSchema("stop-query-resources", schemapb.DataType_Int64, false)
+	schema.Version = 1
+	vc.CollectionInfo.Schemas[1].Schema = schema
+	manager, err := NewPChannelRecoveryManager(PChannelManagerConfig{
+		PChannel:                   "p",
+		VChannelMetas:              map[string]*streamingpb.VChannelMeta{"v1": vc},
+		QueryRuntimeModuleBuilders: []queryresource.QueryRuntimeModuleBuilder{queryresource.NewReadSchemaModuleBuilder()},
+	})
+	require.NoError(t, err)
+	manager.StopQueryResources()
+	manager.StopQueryResources()
+	manager.Close()
+	manager.StopQueryResources()
+}

@@ -68,6 +68,23 @@ func HasCipherHeader(msg BasicMessage) bool {
 	return msg != nil && msg.Properties().Exist(messageCipherHeader)
 }
 
+// FallbackCipherConfig returns a copy of the transient non-wire fallback cipher
+// configuration attached to msg, or nil if msg is nil, already carries a cipher
+// header (_ch), or has no valid fallback cipher configuration.
+func FallbackCipherConfig(msg MutableMessage) *CipherConfig {
+	if msg == nil || HasCipherHeader(msg) {
+		return nil
+	}
+	cfg := messageParts(msg).fallbackCipher
+	if cfg == nil || cfg.EzID <= 0 {
+		return nil
+	}
+	return &CipherConfig{
+		EzID:         cfg.EzID,
+		CollectionID: cfg.CollectionID,
+	}
+}
+
 // IsKmsKeyInvalidError reports whether err represents a revoked or invalid KMS key.
 func IsKmsKeyInvalidError(err error) bool {
 	return isKmsKeyInvalidError(err)

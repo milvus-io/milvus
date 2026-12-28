@@ -499,6 +499,7 @@ message CreateProducerResponse {
            // for this producer in streamingnode lifetime.
     // Is used to identify the producer in streamingnode for other unary grpc
     // call at producer level.
+    bool wal_boundary_cipher = 3;   // indicates the StreamingNode encrypts unencrypted CMEK DML at the WAL storage boundary; older nodes omit it so proto3 decodes false.
 }
 
 // ProduceMessageResponse is the response of the ProduceMessage RPC.

@@ -1137,6 +1137,157 @@ func TestImmutableLazyOnceConcurrentMixedAccessRace(t *testing.T) {
 	require.Zero(t, manager.bytes.Load())
 }
 
+func TestFallbackCipherTransientLifecycle(t *testing.T) {
+	t.Run("WithFallbackCipher attaches transient config without encrypting or adding wire properties", func(t *testing.T) {
+		resetCipher(t)
+		var providerCalls atomic.Int32
+		RegisterCipherProvider(func() hook.Cipher {
+			providerCalls.Add(1)
+			return newTestAESGCMCipher()
+		})
+
+		body := sampleUpsertBody(4, 4)
+		header := &UpsertMessageHeader{
+			CollectionId: 901,
+			Partitions:   []*PartitionSegmentAssignment{{PartitionId: 1, Rows: 4}},
+		}
+
+		baseline, err := NewUpsertMessageBuilderV2().
+			WithVChannel("v1").
+			WithHeader(header).
+			WithBody(body).
+			BuildMutable()
+		require.NoError(t, err)
+
+		inputCfg := &CipherConfig{EzID: 42, CollectionID: 901}
+		msg, err := NewUpsertMessageBuilderV2().
+			WithVChannel("v1").
+			WithHeader(header).
+			WithBody(body).
+			WithFallbackCipher(inputCfg).
+			BuildMutable()
+		require.NoError(t, err)
+
+		// Mutating caller's input config after build must not affect stored config.
+		inputCfg.EzID = 999
+		inputCfg.CollectionID = 999
+
+		require.Zero(t, providerCalls.Load(), "WithFallbackCipher must not invoke cipher provider")
+		require.False(t, HasCipherHeader(msg))
+
+		gotCfg := FallbackCipherConfig(msg)
+		require.Equal(t, &CipherConfig{EzID: 42, CollectionID: 901}, gotCfg)
+
+		// Mutating the returned copy must not alias internal state.
+		gotCfg.EzID = 123
+		require.Equal(t, &CipherConfig{EzID: 42, CollectionID: 901}, FallbackCipherConfig(msg))
+
+		// Body remains plaintext and wire proto carries zero extra properties.
+		require.Equal(t, baseline.Payload(), msg.Payload())
+		baseProto := baseline.IntoMessageProto()
+		msgProto := msg.IntoMessageProto()
+		require.Equal(t, baseProto.Properties, msgProto.Properties)
+		require.Equal(t, baseProto.Payload, msgProto.Payload)
+		require.NotContains(t, msgProto.Properties, messageCipherHeader)
+
+		// Reconstructing from wire proto carries no fallbackCipher.
+		fromWire := NewMutableMessageBeforeAppend(msgProto.Payload, msgProto.Properties)
+		require.Nil(t, FallbackCipherConfig(fromWire))
+	})
+
+	t.Run("CloneMutableMessage preserves, IntoImmutableMessage drops, EncryptMutableMessageForWAL clears on outbound only", func(t *testing.T) {
+		resetCipher(t)
+		c := newTestAESGCMCipher()
+		RegisterCipher(c)
+
+		body := sampleUpsertBody(4, 4)
+		header := &UpsertMessageHeader{
+			CollectionId: 902,
+			Partitions:   []*PartitionSegmentAssignment{{PartitionId: 1, Rows: 4}},
+		}
+		orig, err := NewUpsertMessageBuilderV2().
+			WithVChannel("v1").
+			WithHeader(header).
+			WithBody(body).
+			WithFallbackCipher(&CipherConfig{EzID: 77, CollectionID: 902}).
+			BuildMutable()
+		require.NoError(t, err)
+		orig = orig.WithTimeTick(10).WithLastConfirmedUseMessageID()
+		plainBefore := append([]byte(nil), orig.Payload()...)
+
+		// CloneMutableMessage preserves FallbackCipherConfig with an independent copy.
+		cloned := CloneMutableMessage(orig)
+		require.Equal(t, &CipherConfig{EzID: 77, CollectionID: 902}, FallbackCipherConfig(cloned))
+		require.NotSame(t, messageParts(orig).fallbackCipher, messageParts(cloned).fallbackCipher)
+
+		// IntoImmutableMessage drops fallbackCipher on the immutable message while leaving orig intact.
+		imm := orig.IntoImmutableMessage(testMessageID("fb-imm-1"))
+		require.Nil(t, imm.(*immutableMessageImpl).fallbackCipher)
+		require.Equal(t, &CipherConfig{EzID: 77, CollectionID: 902}, FallbackCipherConfig(orig))
+		require.NotContains(t, imm.IntoImmutableMessageProto().Properties, messageCipherHeader)
+
+		// EncryptMutableMessageForWAL clears fallbackCipher on encrypted outbound while leaving orig plaintext + fallbackCipher intact.
+		outbound, err := EncryptMutableMessageForWAL(orig, 77, 902)
+		require.NoError(t, err)
+		require.True(t, HasCipherHeader(outbound))
+		require.Nil(t, messageParts(outbound).fallbackCipher)
+		require.Nil(t, FallbackCipherConfig(outbound))
+		require.False(t, HasCipherHeader(orig))
+		require.Equal(t, plainBefore, orig.Payload())
+		require.Equal(t, &CipherConfig{EzID: 77, CollectionID: 902}, FallbackCipherConfig(orig))
+	})
+
+	t.Run("validation and edge cases", func(t *testing.T) {
+		resetCipher(t)
+		c := newTestAESGCMCipher()
+		RegisterCipher(c)
+
+		require.Nil(t, FallbackCipherConfig(nil))
+
+		// nil fallback config produces nil FallbackCipherConfig.
+		plainMsg, err := NewDeleteMessageBuilderV1().
+			WithVChannel("v1").
+			WithHeader(&DeleteMessageHeader{CollectionId: 903, Rows: 1}).
+			WithBody(&msgpb.DeleteRequest{CollectionID: 903, NumRows: 1}).
+			WithFallbackCipher(nil).
+			BuildMutable()
+		require.NoError(t, err)
+		require.Nil(t, FallbackCipherConfig(plainMsg))
+
+		// EzID <= 0 fails closed during build.
+		_, err = NewDeleteMessageBuilderV1().
+			WithVChannel("v1").
+			WithHeader(&DeleteMessageHeader{CollectionId: 903, Rows: 1}).
+			WithBody(&msgpb.DeleteRequest{CollectionID: 903, NumRows: 1}).
+			WithFallbackCipher(&CipherConfig{EzID: 0, CollectionID: 903}).
+			BuildMutable()
+		require.ErrorIs(t, err, merr.ErrServiceInternal)
+
+		// Non-cipher message type panics consistently with WithCipher.
+		require.Panics(t, func() {
+			_, _ = NewCreateCollectionMessageBuilderV1().
+				WithVChannel("v1").
+				WithHeader(&CreateCollectionMessageHeader{CollectionId: 903}).
+				WithBody(&msgpb.CreateCollectionRequest{}).
+				WithFallbackCipher(&CipherConfig{EzID: 7, CollectionID: 903}).
+				BuildMutable()
+		})
+
+		// When WithCipher already encrypted the message (_ch set), fallbackCipher is not attached.
+		encMsg, err := NewDeleteMessageBuilderV1().
+			WithVChannel("v1").
+			WithHeader(&DeleteMessageHeader{CollectionId: 903, Rows: 1}).
+			WithBody(&msgpb.DeleteRequest{CollectionID: 903, NumRows: 1}).
+			WithCipher(&CipherConfig{EzID: 7, CollectionID: 903}).
+			WithFallbackCipher(&CipherConfig{EzID: 7, CollectionID: 903}).
+			BuildMutable()
+		require.NoError(t, err)
+		require.True(t, HasCipherHeader(encMsg))
+		require.Nil(t, messageParts(encMsg).fallbackCipher)
+		require.Nil(t, FallbackCipherConfig(encMsg))
+	})
+}
+
 func BenchmarkCipherWritePathProxyVsWALBoundary(b *testing.B) {
 	previous := cipherProvider.Swap(nil)
 	b.Cleanup(func() { cipherProvider.Store(previous) })

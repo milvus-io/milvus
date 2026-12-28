@@ -68,7 +68,7 @@ func TestBuildUpdateMessagesMaxInsertSize(t *testing.T) {
 	}}
 	const partitionID int64 = 20
 	build := func(channels []string) ([]message.MutableMessage, error) {
-		return buildUpdateMessages(10, 7, partitionID, channels, ids, assignments)
+		return buildUpdateMessages(10, 7, partitionID, channels, ids, assignments, nil)
 	}
 
 	for _, tc := range []struct {
@@ -131,6 +131,7 @@ func TestPKUpdatePreExecuteCollectionInfo(t *testing.T) {
 		require.Len(t, task.msgs, 1)
 		require.Equal(t, "p_10v0", task.msgs[0].VChannel())
 		require.Equal(t, int64(10), message.MustAsMutableUpdateMessageV2(task.msgs[0]).Header().GetCollectionId())
+		require.Nil(t, message.FallbackCipherConfig(task.msgs[0]))
 	})
 }
 
@@ -256,7 +257,7 @@ func TestPKUpdateMessageSizeAndRouting(t *testing.T) {
 	ids := &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{1, 2, 3, 4, 5, 6, 7, 8, 9, 10}}}}
 	assignments := []*messagespb.UpdateAssignment{{FieldId: 101, Literal: updateNull()}, {FieldId: 102, Literal: updateScalar(&schemapb.ValueField{Data: &schemapb.ValueField_StringData{StringData: strings.Repeat("x", 32)}})}}
 	channels := []string{"p0_10v0", "p1_10v1"}
-	msgs, err := buildUpdateMessages(10, 7, -1, channels, ids, assignments)
+	msgs, err := buildUpdateMessages(10, 7, -1, channels, ids, assignments, nil)
 	require.NoError(t, err)
 	require.Len(t, msgs, 2)
 	seen := map[int64]bool{}
@@ -279,15 +280,15 @@ func TestPKUpdateMessageSizeAndRouting(t *testing.T) {
 	}
 	require.Len(t, seen, 10)
 	stringsIDs := &schemapb.IDs{IdField: &schemapb.IDs_StrId{StrId: &schemapb.StringArray{Data: []string{"a", strings.Repeat("b", 4096)}}}}
-	msgs, err = buildUpdateMessages(10, 7, -1, channels[:1], stringsIDs, assignments)
+	msgs, err = buildUpdateMessages(10, 7, -1, channels[:1], stringsIDs, assignments, nil)
 	require.NoError(t, err)
 	require.Len(t, msgs, 1)
 	require.True(t, proto.Equal(stringsIDs, message.MustAsMutableUpdateMessageV2(msgs[0]).MustBody().PrimaryKeys))
 
-	msgs, err = buildUpdateMessages(10, 7, -1, channels[:1], partialUpdateCASIDs(nil), assignments)
+	msgs, err = buildUpdateMessages(10, 7, -1, channels[:1], partialUpdateCASIDs(nil), assignments, nil)
 	require.NoError(t, err)
 	require.Empty(t, msgs)
-	_, err = buildUpdateMessages(10, 7, -1, nil, ids, assignments)
+	_, err = buildUpdateMessages(10, 7, -1, nil, ids, assignments, nil)
 	require.ErrorIs(t, err, common.ErrRoutingTableNoValues)
 }
 

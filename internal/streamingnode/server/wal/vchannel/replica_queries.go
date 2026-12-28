@@ -210,12 +210,13 @@ func (q *ReplicaQueries) Release(req snview.ReleaseResource) {
 			onDropped()
 		}
 	}
-	// Serialize unregister/register of the same key. Release schedules cleanup
-	// and the callback outside the manager lock.
-	ch.resources.Release(req)
+	// Serialize unregister/register of the same key under q.mu, while running
+	// Advance and runtime stop/cleanup outside the PChannel-wide lock.
+	finishRelease := ch.resources.BeginRelease(req)
 	q.notifySegmentCleanupLocked(req.Key.ShardID.VChannel)
 	q.retryAdmissionLocked(ch)
 	q.mu.Unlock()
+	finishRelease()
 }
 
 func (q *ReplicaQueries) notifySegmentCleanupLocked(vc string) {
@@ -226,8 +227,21 @@ func (q *ReplicaQueries) notifySegmentCleanupLocked(vc string) {
 	}
 }
 
-func (q *ReplicaQueries) Close() {
+// Stop cancels live query resource event application and pending captures
+// before synchronous view handoff releases run.
+func (q *ReplicaQueries) Stop() {
+	if q == nil {
+		return
+	}
 	q.cancel()
+	q.active.Range(func(_ string, ch *queryChannel) bool {
+		ch.resources.Stop()
+		return true
+	})
+}
+
+func (q *ReplicaQueries) Close() {
+	q.Stop()
 	q.growingCaptures.wait()
 	q.metadataCaptures.wait()
 	q.mu.Lock()

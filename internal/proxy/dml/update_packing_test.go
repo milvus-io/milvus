@@ -54,11 +54,12 @@ func TestPKUpdateCipherPacking(t *testing.T) {
 	}
 	ids := &schemapb.IDs{IdField: &schemapb.IDs_StrId{StrId: &schemapb.StringArray{Data: keys}}}
 	assignments := []*messagespb.UpdateAssignment{{FieldId: 101, Literal: updateNull()}}
-	msgs, err := buildUpdateMessages(10, 7, -1, []string{"p_10v0"}, ids, assignments)
+	msgs, err := buildUpdateMessages(10, 7, -1, []string{"p_10v0"}, ids, assignments, &message.CipherConfig{EzID: 1, CollectionID: 10})
 	require.NoError(t, err)
 	require.Len(t, msgs, 1)
 	require.Zero(t, cipher.calls, "proxy must not invoke cipher when packing UPDATE messages")
 	require.False(t, message.HasCipherHeader(msgs[0]))
+	require.Equal(t, &message.CipherConfig{EzID: 1, CollectionID: 10}, message.FallbackCipherConfig(msgs[0]))
 
 	// WAL-boundary encryption encrypts each logical message once before chunking.
 	pre, err := message.EncryptBodyForWAL(msgs[0], 1, 10)
@@ -67,6 +68,7 @@ func TestPKUpdateCipherPacking(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, 1, cipher.calls, "encrypt each logical message exactly once at WAL boundary")
 	require.True(t, message.HasCipherHeader(encrypted))
+	require.Nil(t, message.FallbackCipherConfig(encrypted))
 	body := message.MustAsMutableUpdateMessageV2(encrypted).MustBody()
 	require.Equal(t, keys, body.GetPrimaryKeys().GetStrId().GetData())
 	require.True(t, proto.Equal(assignments[0], body.Assignments[0]))

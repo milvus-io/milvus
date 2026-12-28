@@ -7,6 +7,7 @@ import (
 	"go.opentelemetry.io/otel"
 
 	"github.com/milvus-io/milvus/internal/distributed/streaming"
+	"github.com/milvus-io/milvus/internal/util/hookutil"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
@@ -32,6 +33,11 @@ func (dt *DeleteTask) Execute(ctx context.Context) (err error) {
 	}
 
 	dt.tr = timerecord.NewTimeRecorder(fmt.Sprintf("proxy execute delete %d", dt.ID()))
+
+	var fallbackCipher *message.CipherConfig
+	if dt.schema != nil {
+		fallbackCipher = hookutil.GetEzByCollProperties(dt.schema.GetProperties(), dt.collectionID).AsMessageConfig()
+	}
 
 	rows := &splitWriteRows{}
 	routeRetry := newSplitRouteRetry(dt.routeUpdateTS)
@@ -78,6 +84,7 @@ func (dt *DeleteTask) Execute(ctx context.Context) (err error) {
 				WithBody(deleteMsg.DeleteRequest).
 				WithVChannel(target.PhysicalWriteVChannel).
 				WithSplitTarget(splitTarget).
+				WithFallbackCipher(fallbackCipher).
 				BuildMutable()
 			if err != nil {
 				return err

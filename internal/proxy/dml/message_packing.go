@@ -27,6 +27,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/allocator"
+	"github.com/milvus-io/milvus/internal/util/hookutil"
 	"github.com/milvus-io/milvus/internal/util/routing"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/mq/msgstream"
@@ -100,6 +101,7 @@ func packInsertOrUpsertMessages(ctx context.Context, cache Cache, channels []str
 	if err != nil {
 		return nil, err
 	}
+	fallbackCipher := hookutil.GetEzByCollProperties(schema.GetProperties(), source.GetCollectionID()).AsMessageConfig()
 	result := make([]message.MutableMessage, 0, len(channels))
 	for channelIndex, channel := range channels {
 		selected := grouped[channelIndex]
@@ -126,7 +128,7 @@ func packInsertOrUpsertMessages(ctx context.Context, cache Cache, channels []str
 				return nil, err
 			}
 			header := &message.InsertMessageHeaderV2{CollectionId: source.GetCollectionID(), Partitions: assignments, SchemaVersion: &version}
-			built, err = message.NewInsertMessageBuilderV2().WithVChannel(target.PhysicalWriteVChannel).WithHeader(header).WithBodyEncoder(encoder).WithIdempotencyKey(key).WithSplitTarget(splitTarget).BuildMutable()
+			built, err = message.NewInsertMessageBuilderV2().WithVChannel(target.PhysicalWriteVChannel).WithHeader(header).WithBodyEncoder(encoder).WithFallbackCipher(fallbackCipher).WithIdempotencyKey(key).WithSplitTarget(splitTarget).BuildMutable()
 			if err != nil {
 				return nil, err
 			}
@@ -149,7 +151,7 @@ func packInsertOrUpsertMessages(ctx context.Context, cache Cache, channels []str
 				return nil, err
 			}
 			header := &message.UpsertMessageHeader{CollectionId: source.GetCollectionID(), Partitions: assignments, SchemaVersion: &version, DeleteRows: uint64(len(offsets))}
-			builder := message.NewUpsertMessageBuilderV2().WithVChannel(target.PhysicalWriteVChannel).WithHeader(header).WithBodyEncoder(encoder).WithIdempotencyKey(key).WithSplitTarget(splitTarget)
+			builder := message.NewUpsertMessageBuilderV2().WithVChannel(target.PhysicalWriteVChannel).WithHeader(header).WithBodyEncoder(encoder).WithFallbackCipher(fallbackCipher).WithIdempotencyKey(key).WithSplitTarget(splitTarget)
 			if body.PartialUpdateCas != nil {
 				builder.WithProperty("_puc", "")
 			}

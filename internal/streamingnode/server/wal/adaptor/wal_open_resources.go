@@ -6,6 +6,7 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/replica"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/snview"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/vchannel"
 )
 
 type walOpenResources struct {
@@ -15,6 +16,7 @@ type walOpenResources struct {
 	cursor           *replica.RecoveryCursor
 	roWAL            *roWALAdaptorImpl
 	param            *interceptors.InterceptorBuildParam
+	queryManager     *vchannel.PChannelRecoveryManager
 	queryViewHandler *snview.SNQueryViewHandler
 }
 
@@ -23,6 +25,9 @@ func (r *walOpenResources) Close() {
 		return
 	}
 	r.once.Do(func() {
+		// Stop live query event application before synchronous handoff
+		// releases run, while keeping the recovery scheduler alive.
+		r.queryManager.StopQueryResources()
 		// Release callbacks require the recovery scheduler to remain running.
 		if r.queryViewHandler != nil {
 			r.queryViewHandler.CloseForHandoff()

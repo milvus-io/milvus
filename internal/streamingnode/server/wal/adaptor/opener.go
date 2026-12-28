@@ -361,6 +361,7 @@ func (o *openerAdaptorImpl) openWriter(ctx context.Context, l walimpls.WALImpls,
 				}
 				return detach
 			}
+			resources.queryManager = manager
 			resources.queryViewHandler = snview.RecoverPChannelSNQueryViewHandler(roWAL.availableCtx, opt.Channel.Name, catalog, manager, persistedViews)
 			return nil
 		}),

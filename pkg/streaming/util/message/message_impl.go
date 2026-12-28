@@ -11,6 +11,7 @@ import (
 
 type messageImpl struct {
 	insertOrUpsertProjectionCache       *bodyCacheSlot
+	fallbackCipher                      *CipherConfig
 	wirePayload, headerBytes, bodyBytes []byte
 	framed, sharedWire                  bool
 	properties                          propertiesImpl
@@ -270,10 +271,12 @@ func (m *messageImpl) OverwriteBroadcastHeader(id uint64, rks ...ResourceKey) Br
 // IntoImmutableMessage converts current message to immutable message.
 func (m *messageImpl) IntoImmutableMessage(id MessageID) ImmutableMessage {
 	m.sharedWire = true
+	parts := m.cloneParts()
+	parts.fallbackCipher = nil
 	return &immutableMessageImpl{
 		id:          id,
 		bodyCache:   newBodyCacheSlot(),
-		messageImpl: m.cloneParts(),
+		messageImpl: parts,
 	}
 }
 

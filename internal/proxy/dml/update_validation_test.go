@@ -130,7 +130,7 @@ func TestPKUpdateNullableArrayOnWire(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, proto.Equal(original, req))
 
-	msgs, err := buildUpdateMessages(10, 7, -1, []string{"p_10v0"}, partialUpdateCASIDs([]int64{1, 2}), assignments)
+	msgs, err := buildUpdateMessages(10, 7, -1, []string{"p_10v0"}, partialUpdateCASIDs([]int64{1, 2}), assignments, nil)
 	require.NoError(t, err)
 	require.Len(t, msgs, 1)
 	wire := msgs[0].IntoMessageProto()
@@ -266,7 +266,7 @@ func TestPKUpdateNullDefaultsOnWire(t *testing.T) {
 			}
 			require.NoError(t, err)
 			ids := &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{1}}}}
-			msgs, err := buildUpdateMessages(10, 7, -1, []string{"p_10v0"}, ids, got)
+			msgs, err := buildUpdateMessages(10, 7, -1, []string{"p_10v0"}, ids, got, nil)
 			require.NoError(t, err)
 			require.Len(t, msgs, 1)
 			wire := message.MustAsMutableUpdateMessageV2(msgs[0]).MustBody().GetAssignments()
@@ -466,7 +466,7 @@ func TestPKUpdateFloatScalar(t *testing.T) {
 				lit := updateScalar(value(x, f))
 				a, err := apply(lit)
 				require.NoError(t, err)
-				ms, err := buildUpdateMessages(10, 7, 3, []string{"p_10v0"}, partialUpdateCASIDs([]int64{10, 20}), a)
+				ms, err := buildUpdateMessages(10, 7, 3, []string{"p_10v0"}, partialUpdateCASIDs([]int64{10, 20}), a, nil)
 				require.NoError(t, err)
 				w := ms[0].IntoMessageProto()
 				b := message.MustAsMutableUpdateMessageV2(message.NewMutableMessageBeforeAppend(w.GetPayload(), w.GetProperties())).MustBody()

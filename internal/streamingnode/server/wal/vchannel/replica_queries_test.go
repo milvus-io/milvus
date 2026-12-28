@@ -8,9 +8,12 @@ import (
 	"time"
 
 	"github.com/bytedance/mockey"
+	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/hook"
+	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	sncatalog "github.com/milvus-io/milvus/internal/metastore/kv/streamingnode"
 	"github.com/milvus-io/milvus/internal/storage"
@@ -28,6 +31,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message/messageutil"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/walimplstest"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/nodescheduler"
@@ -1089,4 +1093,251 @@ func TestReplicaCaptureColdReadDoesNotBlockObserve(t *testing.T) {
 	close(reader.release)
 	require.NoError(t, <-done)
 	require.EqualValues(t, 60, captured.BaseGrowingTimeTick)
+}
+
+type replicaTestCipherDelegate struct {
+	current atomic.Pointer[hook.Cipher]
+}
+
+func (d *replicaTestCipherDelegate) Init(params map[string]string) error {
+	if c := d.current.Load(); c != nil && *c != nil {
+		return (*c).Init(params)
+	}
+	return nil
+}
+
+func (d *replicaTestCipherDelegate) GetEncryptor(ezID, collectionID int64) (hook.Encryptor, []byte, error) {
+	if c := d.current.Load(); c != nil && *c != nil {
+		return (*c).GetEncryptor(ezID, collectionID)
+	}
+	return nil, nil, errors.New("test cipher not configured")
+}
+
+func (d *replicaTestCipherDelegate) GetDecryptor(ezID, collectionID int64, safeKey []byte) (hook.Decryptor, error) {
+	if c := d.current.Load(); c != nil && *c != nil {
+		return (*c).GetDecryptor(ezID, collectionID, safeKey)
+	}
+	return nil, errors.New("test cipher not configured")
+}
+
+func (d *replicaTestCipherDelegate) GetUnsafeKey(ezID, collectionID int64) []byte {
+	if c := d.current.Load(); c != nil && *c != nil {
+		return (*c).GetUnsafeKey(ezID, collectionID)
+	}
+	return nil
+}
+
+var replicaQueriesCipherDelegate = &replicaTestCipherDelegate{}
+
+type replicaFailingDecryptCipher struct {
+	decryptAttempts atomic.Int64
+	reachedRetry    chan struct{}
+}
+
+type replicaNoopEncryptor struct{}
+
+func (replicaNoopEncryptor) Encrypt(plainText []byte) ([]byte, error) {
+	return append([]byte(nil), plainText...), nil
+}
+
+func (*replicaFailingDecryptCipher) Init(map[string]string) error { return nil }
+func (*replicaFailingDecryptCipher) GetEncryptor(int64, int64) (hook.Encryptor, []byte, error) {
+	return replicaNoopEncryptor{}, []byte("safe-key"), nil
+}
+
+func (c *replicaFailingDecryptCipher) GetDecryptor(int64, int64, []byte) (hook.Decryptor, error) {
+	if c.decryptAttempts.Add(1) == 2 {
+		close(c.reachedRetry)
+	}
+	return nil, errors.New("ezk not found for ezID=7")
+}
+
+func (*replicaFailingDecryptCipher) GetUnsafeKey(int64, int64) []byte { return nil }
+
+type replicaDecryptingModule struct {
+	applyErr atomic.Pointer[error]
+	closed   atomic.Bool
+}
+
+func (*replicaDecryptingModule) Prepare(context.Context, walview.VChannelWALView) error { return nil }
+func (m *replicaDecryptingModule) ApplyLiveEvent(ctx context.Context, event walview.VChannelResourceEvent) error {
+	if event.Message == nil {
+		return nil
+	}
+	err := messageutil.RangeDeleteEffects(ctx, event.Message, func(int64, *schemapb.IDs) {})
+	if err != nil {
+		m.applyErr.Store(&err)
+	}
+	return err
+}
+func (*replicaDecryptingModule) Advance(qviews.DataVersion) {}
+func (m *replicaDecryptingModule) Close()                   { m.closed.Store(true) }
+
+type replicaDecryptingModuleBuilder struct {
+	module *replicaDecryptingModule
+}
+
+func (b replicaDecryptingModuleBuilder) NewRuntime() (queryresource.QueryRuntimeModule, error) {
+	return b.module, nil
+}
+
+func TestReplicaQueriesDualViewDecryptRetryNoPChannelDeadlock(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		releaseSecond bool
+	}{
+		{name: "release_both_then_close", releaseSecond: true},
+		{name: "release_first_then_close", releaseSecond: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cipher := &replicaFailingDecryptCipher{reachedRetry: make(chan struct{})}
+			var h hook.Cipher = cipher
+			replicaQueriesCipherDelegate.current.Store(&h)
+			message.RegisterCipher(replicaQueriesCipherDelegate)
+			t.Cleanup(func() { replicaQueriesCipherDelegate.current.Store(nil) })
+
+			mutable := message.NewDeleteMessageBuilderV1().
+				WithVChannel("v-bad").
+				WithHeader(&message.DeleteMessageHeader{CollectionId: 100, Rows: 1}).
+				WithBody(&msgpb.DeleteRequest{
+					CollectionID: 100,
+					PartitionID:  10,
+					NumRows:      1,
+					PrimaryKeys:  &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{42}}}},
+				}).
+				MustBuildMutable()
+			pre, err := message.EncryptBodyForWAL(mutable, 7, 100)
+			require.NoError(t, err)
+			encrypted, err := message.AssembleEncryptedWALMessage(mutable, pre)
+			require.NoError(t, err)
+			imm := encrypted.
+				WithTimeTick(20).
+				WithLastConfirmed(walimplstest.NewTestMessageID(1)).
+				IntoImmutableMessage(walimplstest.NewTestMessageID(2))
+
+			q := NewReplicaQueries(t.Context(), "p", replica.NewBuffer(10), 10)
+			// Ensure at least 2 dispatcher workers so v-good can run its readiness
+			// barrier on this PChannel while v-bad occupies one worker in decrypt retry.
+			q.dispatch.Close()
+			q.dispatch = queryresource.NewDispatcher(2)
+			t.Cleanup(q.Close)
+
+			badMod := &replicaDecryptingModule{}
+			addChannel := func(vc string, builders []queryresource.QueryRuntimeModuleBuilder) {
+				q.active.Insert(vc, &queryChannel{
+					refs: make(map[qviews.QueryViewKey]*snview.AcquireResource),
+					resources: queryresource.NewManager(queryresource.Config{
+						Scheduler:  nodescheduler.Get(),
+						Dispatcher: q.dispatch,
+						Builders:   builders,
+						CaptureView: func(_ context.Context, _ *viewpb.QueryViewMeta, install func(walview.VChannelWALView)) error {
+							install(walview.VChannelWALView{VChannel: vc})
+							return nil
+						},
+					}),
+				})
+			}
+			addChannel("v-bad", []queryresource.QueryRuntimeModuleBuilder{replicaDecryptingModuleBuilder{module: badMod}})
+			addChannel("v-good", []queryresource.QueryRuntimeModuleBuilder{nil})
+
+			acquire := func(vc string, version int64) (qviews.QueryViewKey, <-chan bool) {
+				meta := &viewpb.QueryViewMeta{
+					Vchannel: vc, ReplicaId: 1,
+					Version: &viewpb.QueryViewVersion{DataVersion: &viewpb.DataVersion{StreamingVersion: version}},
+				}
+				key := qviews.QueryViewKey{
+					ShardID:          qviews.NewShardIDFromQVMeta(meta),
+					QueryViewVersion: qviews.FromProtoQueryViewVersion(meta.Version),
+				}
+				outcome := make(chan bool, 1)
+				q.Acquire(snview.AcquireResource{
+					Key:             key,
+					Meta:            meta,
+					OnReady:         func() { outcome <- true },
+					OnUnrecoverable: func() { outcome <- false },
+				})
+				return key, outcome
+			}
+
+			badKey1, badReady1 := acquire("v-bad", 1)
+			badKey2, badReady2 := acquire("v-bad", 2)
+			expectReplicaAdmission(t, badReady1, true)
+			expectReplicaAdmission(t, badReady2, true)
+
+			// Feed encrypted WAL message with cold body cache so v-bad enters GetDecryptor retry.
+			q.Observe([]message.ImmutableMessage{imm}, 20)
+			select {
+			case <-cipher.reachedRetry:
+			case <-time.After(5 * time.Second):
+				t.Fatal("timed out waiting for GetDecryptor retry loop on v-bad")
+			}
+
+			// Release View #1 on v-bad while View #2 remains. Must NOT block PChannel-wide q.mu.
+			badDropped1 := make(chan struct{})
+			release1Done := make(chan struct{})
+			go func() {
+				q.Release(snview.ReleaseResource{
+					Key:       badKey1,
+					OnDropped: func() { close(badDropped1) },
+				})
+				close(release1Done)
+			}()
+			select {
+			case <-release1Done:
+			case <-time.After(5 * time.Second):
+				t.Fatal("ReplicaQueries.Release(v-bad view1) deadlocked")
+			}
+
+			// Healthy vchannel v-good on the same PChannel must remain completely unaffected.
+			goodKey, goodReady := acquire("v-good", 1)
+			expectReplicaAdmission(t, goodReady, true)
+			goodDropped := make(chan struct{})
+			q.Release(snview.ReleaseResource{
+				Key:       goodKey,
+				OnDropped: func() { close(goodDropped) },
+			})
+			select {
+			case <-goodDropped:
+			case <-time.After(5 * time.Second):
+				t.Fatal("healthy vchannel v-good release was blocked by v-bad decrypt retry")
+			}
+
+			if tc.releaseSecond {
+				badDropped2 := make(chan struct{})
+				q.Release(snview.ReleaseResource{
+					Key:       badKey2,
+					OnDropped: func() { close(badDropped2) },
+				})
+				for name, ch := range map[string]chan struct{}{"badDropped1": badDropped1, "badDropped2": badDropped2} {
+					select {
+					case <-ch:
+					case <-time.After(5 * time.Second):
+						t.Fatalf("timed out waiting for %s", name)
+					}
+				}
+			}
+
+			closeDone := make(chan struct{})
+			go func() {
+				q.Close()
+				close(closeDone)
+			}()
+			select {
+			case <-closeDone:
+			case <-time.After(5 * time.Second):
+				t.Fatal("ReplicaQueries.Close() deadlocked while v-bad GetDecryptor was retrying")
+			}
+			select {
+			case <-badDropped1:
+			case <-time.After(5 * time.Second):
+				t.Fatal("timed out waiting for v-bad view1 OnDropped after ReplicaQueries.Close()")
+			}
+
+			require.True(t, badMod.closed.Load())
+			require.GreaterOrEqual(t, cipher.decryptAttempts.Load(), int64(2))
+			errPtr := badMod.applyErr.Load()
+			require.NotNil(t, errPtr)
+			require.ErrorIs(t, *errPtr, context.Canceled)
+		})
+	}
 }

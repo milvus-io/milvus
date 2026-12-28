@@ -571,8 +571,18 @@ func (w *walAdaptorImpl) closeWriter() {
 	}
 	w.lifetime.Wait()
 	cancelAvailable()
-	if w.queryViewHandler != nil && w.readSide == nil {
-		w.queryViewHandler.CloseForHandoff()
+	if w.readSide == nil {
+		var queryManager *vchannel.PChannelRecoveryManager
+		if w.param.RecoveryStorage != nil {
+			queryManager = w.param.RecoveryStorage.VChannelManager()
+		}
+		if queryManager == nil {
+			queryManager = w.viewResourceManager
+		}
+		queryManager.StopQueryResources()
+		if w.queryViewHandler != nil {
+			w.queryViewHandler.CloseForHandoff()
+		}
 	}
 
 	// close the recovery-owned persistence path.

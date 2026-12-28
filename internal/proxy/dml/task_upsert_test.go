@@ -1195,6 +1195,11 @@ func TestUpsertDeleteMessageCipher(t *testing.T) {
 				t.Fatal("Proxy DML must not trigger InitOnceCipher")
 			}).Build()
 			t.Cleanup(func() { initPatch.UnPatch() })
+			enabledPatch := mockey.Mock(hookutil.IsClusterEncryptionEnabled).To(func() bool {
+				t.Fatal("Proxy DML must not call IsClusterEncryptionEnabled")
+				return false
+			}).Build()
+			t.Cleanup(func() { enabledPatch.UnPatch() })
 			allocPatch := mockey.Mock((*allocator.IDAllocator).Alloc).Return(int64(1000), int64(1001), nil).Build()
 			t.Cleanup(func() { allocPatch.UnPatch() })
 
@@ -1239,10 +1244,12 @@ func TestUpsertDeleteMessageCipher(t *testing.T) {
 			streaming.SetWALForTest(wal)
 			t.Cleanup(func() { streaming.SetWALForTest(oldWAL) })
 			var persisted []*messagespb.Message
+			var fallbackConfigs []*streamingmessage.CipherConfig
 			wal.EXPECT().AppendMessages(mock.Anything, mock.Anything, mock.Anything).RunAndReturn(
 				func(_ context.Context, msgs ...streamingmessage.MutableMessage) streaming.AppendResponses {
 					responses := streamingtypes.NewAppendResponseN(len(msgs))
 					for i, msg := range msgs {
+						fallbackConfigs = append(fallbackConfigs, streamingmessage.FallbackCipherConfig(msg))
 						persisted = append(persisted, proto.Clone(msg.IntoMessageProto()).(*messagespb.Message))
 						responses.FillResponseAtIdx(streamingtypes.AppendResponse{AppendResult: &streamingtypes.AppendResult{TimeTick: 12346}}, i)
 					}
@@ -1250,6 +1257,12 @@ func TestUpsertDeleteMessageCipher(t *testing.T) {
 				}).Once()
 			require.NoError(t, task.Execute(context.Background()))
 			require.Len(t, persisted, 1)
+			require.Len(t, fallbackConfigs, 1)
+			if tc.collectionEZ {
+				require.Equal(t, &streamingmessage.CipherConfig{EzID: 7, CollectionID: 10}, fallbackConfigs[0])
+			} else {
+				require.Nil(t, fallbackConfigs[0])
+			}
 			encrypted := tc.clusterEnabled && tc.collectionEZ
 			// Proxy never invokes the cipher plugin directly; encryption runs at the WAL boundary.
 			require.Empty(t, fixture.encryptorContexts)

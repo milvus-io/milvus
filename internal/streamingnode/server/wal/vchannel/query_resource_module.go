@@ -62,6 +62,13 @@ func (m *VChannelRecoveryModule) QueryReadRuntime(key qviews.QueryViewKey) (*que
 	return m.queryResources.ReadRuntime(key)
 }
 
+func (m *VChannelRecoveryModule) StopQueryResources() {
+	if m == nil || m.queryResources == nil {
+		return
+	}
+	m.queryResources.Stop()
+}
+
 func (m *VChannelRecoveryModule) CloseQueryResources() {
 	if m == nil || m.queryResources == nil {
 		return
