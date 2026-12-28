@@ -29,7 +29,6 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/copysegment"
 	"github.com/milvus-io/milvus/internal/datacoord/index"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
-	"github.com/milvus-io/milvus/internal/metacache"
 	"github.com/milvus-io/milvus/internal/metastore"
 	kvdatacoord "github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
 	snapshotstorage "github.com/milvus-io/milvus/internal/snapshotio/storage"
@@ -109,28 +108,6 @@ func BootMetaForRestartWithSnapshot(t *testing.T, catalog metastore.GenericCatal
 
 type restoreBrokerTarget struct {
 	broker.Broker
-}
-
-// NewRestoreBrokerTarget returns a broker for restore tests that patch its
-// methods with mockey.
-func NewRestoreBrokerTarget() broker.Broker {
-	return &restoreBrokerTarget{}
-}
-
-// NewRestoreAbsentTargetMeta supplies admission metadata for tests focused on
-// later restore phases: every target database exists and no target
-// collection does. Concurrency tests exercise the changing target state.
-func NewRestoreAbsentTargetMeta() *meta.Meta {
-	store := metacache.NewMetaStore(nil)
-	store.SetCollectionSource(anyDatabaseSource{metacache.NewCollections()})
-	return &meta.Meta{MetaStore: store}
-}
-
-// anyDatabaseSource serves every database name as an existing database.
-type anyDatabaseSource struct{ *metacache.Collections }
-
-func (anyDatabaseSource) GetDatabase(dbName string) (*metacache.DatabaseInfo, bool) {
-	return &metacache.DatabaseInfo{Name: dbName}, true
 }
 
 func CreateTestSnapshotMeta(t *testing.T) *SnapshotMeta {

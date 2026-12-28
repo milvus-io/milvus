@@ -154,6 +154,8 @@ type CopySegmentJob interface {
 	GetCopiedSegments() int64
 	GetTotalRows() int64
 	GetSnapshotName() string
+	GetSnapshotId() int64
+	GetCreatesCollection() bool
 	GetSourceCollectionId() int64
 	GetPinId() int64
 	GetExternal() bool

@@ -145,6 +145,11 @@ type Manager interface {
 	Get(ctx context.Context, collectionID int64, dataVersion *viewpb.DataVersion) (DataViewRef, error)
 	// ReferencedSegments snapshots the IDs in retained DataViews for one GC sweep.
 	ReferencedSegments() map[int64]struct{}
+	// Non-blocking GC queries fail closed for collections undergoing publication.
+	ReferencedSegmentsNonBlocking() (segments, busyCollections map[int64]struct{})
+	MinTransformStart(collectionID int64, vchannel string) (minTs uint64, ok, busy bool)
+	MinManifestVersion(collectionID, segmentID int64) (minVersion int64, found, busy bool)
+	HasLaggingManifest(collectionID int64, currentVersion func(segmentID int64) (int64, bool)) bool
 	// DataViewRetention returns per-shard F from each collection's oldest retained view.
 	DataViewRetention(pchannel string) map[string]uint64
 	GarbageCollect(ctx context.Context, collectionID int64, retainLatest int) error
@@ -209,7 +214,10 @@ const (
 type SegmentStats = qviews.SegmentStats
 
 type versionEntry struct {
-	view *viewpb.DataViewOfCollection
+	// Immutable after construction. Recovery replaces the maps together with the view.
+	transformStarts  map[string]uint64
+	manifestVersions map[int64]int64
+	view             *viewpb.DataViewOfCollection
 	// stats is the per-segment published footprint (segmentID -> SegmentStats)
 	// of this version's snapshot. Immutable after publication: readers holding
 	// a ref to the entry may access it without the collection lock.
@@ -231,6 +239,7 @@ type collectionState struct {
 	changed  *syncutil.VersionedNotifier
 	id       int64
 	latest   *versionEntry
+	oldest   *versionEntry
 	versions map[qviews.DataVersion]*versionEntry
 	// Retain only the latest native projection, not one for every historical version.
 	publishedEntry *versionEntry
@@ -582,7 +591,7 @@ func loadRecoveredCollection(ctx context.Context, state *collectionState, views 
 			continue
 		}
 		entry := newVersionEntry(view)
-		state.versions[key] = entry
+		state.putVersionLocked(entry)
 		if state.latest == nil || compareDataVersion(entry.view.GetDataVersion(), state.latest.view.GetDataVersion()) > 0 {
 			state.latest = entry
 		}
@@ -742,7 +751,8 @@ func (m *dataViewManager) recompute(ctx context.Context, collectionID int64, pro
 				updated := *entry
 				m.prepareLogicalSizes(stats)
 				updated.stats = stats
-				state.versions[protoVersionToStruct(entry.view.GetDataVersion())] = &updated
+				populateVersionIndexes(&updated)
+				state.putVersionLocked(&updated)
 				state.latest = &updated
 			}
 		}
@@ -817,24 +827,13 @@ func (m *dataViewManager) Get(ctx context.Context, collectionID int64, version *
 // may still be acquired by Get. Version GC removes unreferenced old snapshots
 // before the segment GC sweep. Locks follow the usual per-state order.
 func (m *dataViewManager) ReferencedSegments() map[int64]struct{} {
-	m.mu.RLock()
-	states := make([]*collectionState, 0, len(m.states))
-	for _, state := range m.states {
-		states = append(states, state)
-	}
-	m.mu.RUnlock()
 	ids := make(map[int64]struct{})
-	for _, state := range states {
+	for _, state := range m.collectionStates() {
 		state.mu.Lock()
 		for _, entry := range state.versions {
-			if entry.isTombstone {
-				continue
-			}
-			for _, shard := range entry.view.GetShards() {
-				for _, partition := range shard.GetPartitions() {
-					for _, id := range partition.GetSegmentIds() {
-						ids[id] = struct{}{}
-					}
+			if !entry.isTombstone {
+				for id := range entry.manifestVersions {
+					ids[id] = struct{}{}
 				}
 			}
 		}
@@ -850,14 +849,11 @@ func (m *dataViewManager) RetainsBefore(collectionID int64, version *viewpb.Data
 	if state == nil {
 		return false
 	}
-	state.mu.Lock()
-	defer state.mu.Unlock()
-	for _, entry := range state.versions {
-		if !entry.isTombstone && compareDataVersion(entry.view.GetDataVersion(), version) < 0 {
-			return true
-		}
+	if !state.mu.TryLock() {
+		return true
 	}
-	return false
+	defer state.mu.Unlock()
+	return state.oldest != nil && compareDataVersion(state.oldest.view.GetDataVersion(), version) < 0
 }
 
 func (m *dataViewManager) GarbageCollect(ctx context.Context, collectionID int64, retainLatest int) error {
@@ -933,6 +929,12 @@ func (m *dataViewManager) GarbageCollect(ctx context.Context, collectionID int64
 			continue
 		}
 		delete(state.versions, candidate.key)
+		if state.oldest == entry {
+			state.oldest = nil
+		}
+	}
+	if state.oldest == nil {
+		state.recomputeOldestLocked()
 	}
 	return nil
 }
@@ -1073,7 +1075,7 @@ func (m *dataViewManager) persistMemoryLockedWithStats(state *collectionState, v
 		stats = make(map[int64]SegmentStats)
 	}
 	entry.stats = stats
-	state.versions[key] = entry
+	state.putVersionLocked(entry)
 	state.latest = entry
 	m.publishDataViewLocked(state)
 	return nil
@@ -1262,11 +1264,13 @@ func (r *dataViewRef) Deref() {
 }
 
 func newVersionEntry(view *viewpb.DataViewOfCollection) *versionEntry {
-	return &versionEntry{
+	entry := &versionEntry{
 		view:  view,
 		stats: make(map[int64]SegmentStats),
 		refs:  &versionRefCounter{},
 	}
+	populateVersionIndexes(entry)
+	return entry
 }
 
 func latestView(state *collectionState) *viewpb.DataViewOfCollection {
