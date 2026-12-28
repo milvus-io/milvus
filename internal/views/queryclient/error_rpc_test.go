@@ -67,7 +67,7 @@ func TestRetainedQueryPublicErrorOverGRPC(t *testing.T) {
 				calls := mockey.Mock((*fakeViewQueryServiceClient).QueryOnView).To(func(_ *fakeViewQueryServiceClient, ctx context.Context, _ qviews.WorkNode, req *viewpb.QueryOnViewRequest) (*viewpb.QueryOnViewResponse, error) {
 					return rpc.QueryOnView(contextutil.WithPickServerID(ctx, 19), req)
 				}).Build()
-				client := &legacyClient{shardClient: &shardViewQueryClient{queryServiceClient: service}}
+				client := &legacyClient{shardClient: newShardViewQueryClient(1, nil, service)}
 				plan := ShardPlan{ShardID: qviews.ShardID{VChannel: "p_1v0", ReplicaID: 2}, Version: &viewpb.QueryViewVersion{QueryVersion: 5}, Mvcc: &viewpb.QueryPlanMVCC{GrowingTimetick: 100, TransformingTimetick: 90}, WorkNodes: []qviews.WorkNode{qviews.NewQueryNode(19)}}
 				ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 				defer cancel()

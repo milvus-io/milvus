@@ -13,7 +13,6 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/service/balancer/picker"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/service/contextutil"
-	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
@@ -64,6 +63,7 @@ func TestPhase2WALFailover(t *testing.T) {
 	gone := viewerror.NewViewInvalidated("retired")
 	closed := viewerror.NewOnShutdownError("closing")
 	overload := viewerror.ConvertViewError("query", viewerror.NewGRPCStatusFromError(merr.ErrServiceTooManyRequests).Err())
+	stale := viewerror.NewSchemaMismatch("stale")
 	for _, tc := range []struct {
 		name     string
 		failures []error
@@ -79,8 +79,10 @@ func TestPhase2WALFailover(t *testing.T) {
 		{"source moved", []error{picker.ErrSubConnNotExist, lag}, []int64{1, 3, 2}, nil},
 		{"source unavailable", []error{picker.ErrSubConnNotReady, status.Error(codes.Unavailable, "down")}, []int64{1, 3, 2}, nil},
 		{"exhausted", []error{lag, closed, lag}, []int64{1, 3, 2}, closed},
+		{"overload then stale", []error{overload, stale}, []int64{1, 3}, stale},
 		{"input", []error{merr.ErrParameterInvalid}, []int64{1}, merr.ErrParameterInvalid},
 		{"deadline", []error{context.DeadlineExceeded}, []int64{1}, context.DeadlineExceeded},
+		{"stale", []error{stale}, []int64{1}, stale},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			routes := queryTestRoutes()
@@ -128,7 +130,7 @@ func TestWALGroupOverload(t *testing.T) {
 			require.Equal(t, merr.Code(merr.ErrServiceTooManyRequests), merr.Code(err))
 			calls = 0
 		}
-		_, err := client.GetQueryPlan(ctx, qviews.ShardID{VChannel: "p0_1v0"}, &viewpb.GetQueryPlanRequest{Mvcc: &viewpb.GetQueryPlanRequest_ConsistencyLevel{ConsistencyLevel: commonpb.ConsistencyLevel_Eventually}})
+		_, err := client.GetQueryPlan(ctx, "p0_1v0", &viewpb.GetQueryPlanRequest{Mvcc: &viewpb.GetQueryPlanRequest_ConsistencyLevel{ConsistencyLevel: commonpb.ConsistencyLevel_Eventually}})
 		check(err)
 		_, err = client.QueryOnView(ctx, routes[0].Channel, &viewpb.QueryOnViewRequest{})
 		check(err)
@@ -149,6 +151,7 @@ func TestWALGroupMixedOverload(t *testing.T) {
 		{"invalidated", viewerror.NewViewInvalidated("retired"), true},
 		{"shutdown", viewerror.NewOnShutdownError("closing"), false},
 		{"unavailable", status.Error(codes.Unavailable, "down"), false},
+		{"excluded", viewerror.NewAllCandidatesExcluded(), false},
 		{"not ready", picker.ErrSubConnNotReady, false},
 		{"not found", picker.ErrSubConnNotExist, false},
 	} {
@@ -198,7 +201,7 @@ func TestWALGroupMixedOverload(t *testing.T) {
 					require.ErrorIs(t, err, merr.ErrServiceTooManyRequests)
 				}
 			}
-			_, err := client.GetQueryPlan(ctx, qviews.ShardID{VChannel: "p0_1v0"}, &viewpb.GetQueryPlanRequest{Mvcc: &viewpb.GetQueryPlanRequest_BarrierMvcc{BarrierMvcc: 10}})
+			_, err := client.GetQueryPlan(ctx, "p0_1v0", &viewpb.GetQueryPlanRequest{Mvcc: &viewpb.GetQueryPlanRequest_BarrierMvcc{BarrierMvcc: 10}})
 			check(err, 1, 2)
 			_, err = client.SearchOnView(ctx, routes[0].Channel, &viewpb.SearchOnViewRequest{})
 			check(err, 1, 2)
@@ -362,7 +365,7 @@ func TestWALGroupCancellationWinsOverOverload(t *testing.T) {
 	}}, nil)
 	owner.watcher = fakeAssignmentWatcher{replicas: routes}
 	client := owner.QueryViewClient()
-	_, err := client.GetQueryPlan(ctx, qviews.ShardID{VChannel: "p0_1v0"}, &viewpb.GetQueryPlanRequest{Mvcc: &viewpb.GetQueryPlanRequest_ConsistencyLevel{ConsistencyLevel: commonpb.ConsistencyLevel_Eventually}})
+	_, err := client.GetQueryPlan(ctx, "p0_1v0", &viewpb.GetQueryPlanRequest{Mvcc: &viewpb.GetQueryPlanRequest_ConsistencyLevel{ConsistencyLevel: commonpb.ConsistencyLevel_Eventually}})
 	require.ErrorIs(t, err, context.Canceled)
 	_, err = client.QueryOnView(ctx, routes[0].Channel, &viewpb.QueryOnViewRequest{})
 	require.ErrorIs(t, err, context.Canceled)

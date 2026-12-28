@@ -341,6 +341,31 @@ func TestQueryTaskPreExecuteUsesStrongVisibility(t *testing.T) {
 	}, nil).Build()
 	defer partitionsMocker.UnPatch()
 
+	t.Run("iterator rebuild and retained refill", func(t *testing.T) {
+		ctx := WithIteratorSnapshot(t.Context())
+		for i := range 3 {
+			task := &QueryTask{
+				baseTask:        baseTask{MetaCache: metaCache},
+				Condition:       NewTaskCondition(ctx),
+				RetrieveRequest: &internalpb.RetrieveRequest{Base: &commonpb.MsgBase{}},
+				ctx:             ctx,
+				request:         &milvuspb.QueryRequest{CollectionName: "test_collection", Expr: "id in [1]", OutputFields: []string{"id"}},
+				reQuery:         i == 2,
+			}
+			if !task.reQuery {
+				task.request.QueryParams = []*commonpb.KeyValuePair{{Key: IteratorField, Value: "true"}}
+			}
+			require.NoError(t, task.OnEnqueue())
+			task.SetTs(tsoutil.ComposeTSByTime(schedulerTime.Add(time.Duration(i) * time.Hour)))
+			require.NoError(t, task.PreExecute(ctx))
+			require.Equal(t, schedulerTS, task.GetMvccTimestamp())
+			require.Equal(t, schedulerTS, task.GetGuaranteeTimestamp())
+			require.Equal(t, uint64(schedulerTime.UnixMilli()*1000), task.GetEntityTtlPhysicalTime())
+			require.Equal(t, tsoutil.ComposeTSByTime(schedulerTime.Add(-collectionTTL)), task.GetCollectionTtlTimestamps())
+			require.Zero(t, task.request.GetGuaranteeTimestamp())
+		}
+	})
+
 	for _, tc := range []struct {
 		name          string
 		updateTime    time.Time

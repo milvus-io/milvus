@@ -31,7 +31,7 @@ import (
 type QueryViewClient interface {
 	ReadHitsOnView(context.Context, types.PChannelInfo, *viewpb.ReadHitsOnViewRequest) (*viewpb.ReadHitsOnViewResponse, error)
 	// GetQueryPlan generates a shard-level query plan from the StreamingNode owning the shard pchannel.
-	GetQueryPlan(ctx context.Context, shardID qviews.ShardID, req *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error)
+	GetQueryPlan(ctx context.Context, vchannel string, req *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error)
 
 	// GetMVCCTimestamp returns query-plan MVCC frontiers from the StreamingNode owning the shard pchannel.
 	GetMVCCTimestamp(ctx context.Context, shardID qviews.ShardID, req *viewpb.GetMVCCTimestampRequest) (*viewpb.GetMVCCTimestampResponse, error)
@@ -79,8 +79,7 @@ func (qvc *queryViewClient) HasAlternativeWALReplica(ctx context.Context, vchann
 	return len(ready) >= 2
 }
 
-func (qvc *queryViewClient) GetQueryPlan(ctx context.Context, shardID qviews.ShardID, req *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
-	vchannel := shardID.VChannel
+func (qvc *queryViewClient) GetQueryPlan(ctx context.Context, vchannel string, req *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
 	level, samples := req.GetMvcc().(*viewpb.GetQueryPlanRequest_ConsistencyLevel)
 	strong := samples && level.ConsistencyLevel == commonpb.ConsistencyLevel_Strong
 	if !strong && req.GetMvcc() != nil {
@@ -220,7 +219,7 @@ func executeViewRPC[T any](
 		// the next assignment. Strong sampling must retain the writer term.
 		assign := qvc.owner.watcher.Get(ctx, pchannel)
 		if assign == nil {
-			return zero, nil, viewerror.NewViewNotFound("no available WAL replica")
+			return zero, nil, viewerror.NewAllCandidatesExcluded()
 		}
 		rpcCtx := contextutil.WithFailFastPick(contextutil.WithPickServerID(ctx, assign.Node.ServerID))
 		rpcCtx = worknodehandler.EncodeQueryViewPChannelToOutgoingContext(rpcCtx, assign.Channel)

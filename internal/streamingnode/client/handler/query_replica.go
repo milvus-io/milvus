@@ -101,7 +101,7 @@ func (qvc *queryViewClient) planOnReplica(ctx context.Context, channel string, r
 	failFast := contextutil.ExcludedQueryWALReplica(ctx) != nil || contextutil.FailFastQueryPlan(ctx)
 	routes, revision, availabilityChanged := qvc.candidates(ctx, channel)
 	if len(routes) == 0 && failFast {
-		return nil, viewerror.NewViewNotFound("no available WAL replica")
+		return nil, viewerror.NewAllCandidatesExcluded()
 	}
 	client, err := qvc.queryPlanService.GetService(ctx)
 	if err != nil {
@@ -141,7 +141,7 @@ func (qvc *queryViewClient) planOnReplica(ctx context.Context, channel string, r
 				lagErr = err
 			}
 			// A follower can lag the writer and lack an eligible, unexcluded View.
-			if route.Channel.AccessMode == types.AccessModeRO && ve.IsViewNotFound() {
+			if route.Channel.AccessMode == types.AccessModeRO && (ve.IsViewNotFound() || ve.IsAllCandidatesExcluded()) {
 				continue
 			}
 			shouldWait = true
@@ -237,14 +237,14 @@ func (e *walReplicaExecutor) retry(route types.PChannelInfoAssigned, err error) 
 	isSource := e.source != nil && sameWALReplica(route, *e.source)
 	ve := viewerror.AsViewError(err)
 	switch {
-	case merr.GetErrorType(err) == merr.InputError || (isSource && ve.IsViewInvalidated()):
+	case merr.GetErrorType(err) == merr.InputError || ve.IsSchemaMismatch() || (isSource && ve.IsViewInvalidated()):
 		return false
 	case merr.Code(err) == merr.Code(merr.ErrServiceTooManyRequests):
 		e.overload = err
 	case isWALReplicaLagError(ve):
 		e.lagErr = err
-	case queryViewRPCNeedsWaitForReady(err):
-		// Unavailable replicas cannot relieve overload.
+	case ve.IsAllCandidatesExcluded() || queryViewRPCNeedsWaitForReady(err):
+		// Excluded and unavailable replicas cannot relieve overload.
 	default:
 		return false
 	}

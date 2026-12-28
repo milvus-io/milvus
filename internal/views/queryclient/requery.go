@@ -12,14 +12,15 @@ import (
 // ShardPlan holds the Phase 1 result for a shard, retained for use
 // in Requery stages that dispatch QueryOnView using the same view version and MVCC.
 type ShardPlan struct {
-	walReplica       *types.PChannelInfoAssigned
-	plannedRetrieve  *internalpb.RetrieveRequest // effective first-pass request for percentile
-	Selections       []*viewpb.QueryPlanWorkNode
-	ExecutionSummary *viewpb.ExecutionSummary
-	ShardID          qviews.ShardID
-	Version          *viewpb.QueryViewVersion
-	Mvcc             *viewpb.QueryPlanMVCC
-	WorkNodes        []qviews.WorkNode
+	walReplica          *types.PChannelInfoAssigned
+	hasDifferentReplica bool                        // Availability of a distinct replica for a later refill failure.
+	plannedRetrieve     *internalpb.RetrieveRequest // effective first-pass request for percentile
+	Selections          []*viewpb.QueryPlanWorkNode
+	ExecutionSummary    *viewpb.ExecutionSummary
+	ShardID             qviews.ShardID
+	Version             *viewpb.QueryViewVersion
+	Mvcc                *viewpb.QueryPlanMVCC
+	WorkNodes           []qviews.WorkNode
 }
 
 // RequeryRunner handles the Requery stage of the query pipeline.

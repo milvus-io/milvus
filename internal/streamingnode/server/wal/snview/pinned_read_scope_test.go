@@ -216,13 +216,15 @@ func TestReadyScopeRetirement(t *testing.T) {
 			require.Equal(t, qviews.QueryViewStateReady, entry.sm.State())
 			require.NotNil(t, entry.sm.Meta())
 			require.Nil(t, entry.servingView)
-			_, err := h.AcquireUpView(ctx, key.ShardID, scope.Version)
+			_, err := h.PinView(ctx, key.ShardID, scope.Version, true)
+			require.True(t, viewerror.AsViewError(err).IsViewInvalidated())
+			_, err = h.AcquireUpView(ctx, key.ShardID, scope.Version)
 			require.True(t, viewerror.AsViewError(err).IsViewInvalidated())
 			_, err = h.AcquireLatestUpView(ctx, key.ShardID)
 			require.True(t, viewerror.AsViewError(err).IsViewNotFound())
 			schema = 1
 			_, err = h.OpenScope(ctx, scope)
-			require.True(t, viewerror.AsViewError(err).IsViewInvalidated())
+			require.True(t, viewerror.AsViewError(err).IsSchemaMismatch())
 			require.Zero(t, entry.queryRefs)
 			schema = 0
 			opened, err := h.OpenScope(ctx, scope)

@@ -30,7 +30,6 @@ import (
 )
 
 func TestShardSearchReturnsQueryPlanMVCCForRequery(t *testing.T) {
-	setupTestReplicaRouting(t)
 	shardID := qviews.ShardID{ReplicaID: 1, VChannel: "by-dev-rootcoord-dml_0_100v0"}
 	mvcc := &viewpb.QueryPlanMVCC{
 		GrowingTimetick:      100,
@@ -41,13 +40,13 @@ func TestShardSearchReturnsQueryPlanMVCCForRequery(t *testing.T) {
 	}
 	queryNode := qviews.NewQueryNode(11)
 	planClient := &fakeQueryPlanClient{
-		plan: &viewpb.QueryPlan{
+		plan: &fixturePlan{
 			ShardId: shardID.IntoProto(),
 			Version: version,
 			Mvcc:    mvcc,
-			Request: &viewpb.QueryPlan_LegacySearchRequest{
+			QueryPlanGroup: &viewpb.QueryPlanGroup{Request: &viewpb.QueryPlanGroup_LegacySearchRequest{
 				LegacySearchRequest: &internalpb.SearchRequest{},
-			},
+			}},
 			WorkNodes: []*viewpb.QueryPlanWorkNode{
 				{
 					Node: &viewpb.QueryPlanWorkNode_QueryNode{
@@ -63,6 +62,7 @@ func TestShardSearchReturnsQueryPlanMVCCForRequery(t *testing.T) {
 	planClient.executionSummary = &viewpb.ExecutionSummary{GlobalOptimizer: &viewpb.GlobalOptimizerExecutionSummary{Flags: 1 << viewpb.GlobalOptimizerExecutionSummary_PrunedByScalarFiltering}}
 	planClient.plan.WorkNodes[0].SegmentSelection = selection
 	planClient.plan.WorkNodes[0].SubSelections = subSelections
+	planClient.plan.Request = &viewpb.QueryPlanGroup_LegacySearchRequest{LegacySearchRequest: hybridStreamRequest()}
 	queryService := &fakeViewQueryServiceClient{}
 	client := newShardViewQueryClient(
 		1,
@@ -73,7 +73,7 @@ func TestShardSearchReturnsQueryPlanMVCCForRequery(t *testing.T) {
 	shardPlan, err := client.Search(context.Background(), &ShardSearchRequest{
 		VChannel: shardID.VChannel,
 		Req: &internalpb.SearchRequest{
-			CollectionID:     100,
+			IsAdvanced: true, SubReqs: hybridStreamRequest().SubReqs, CollectionID: 100,
 			ConsistencyLevel: commonpb.ConsistencyLevel_Bounded,
 			Nq:               1,
 			Topk:             1,
@@ -94,7 +94,6 @@ func TestShardSearchReturnsQueryPlanMVCCForRequery(t *testing.T) {
 }
 
 func TestSessionSearchPreservesGuaranteeForShardPlanning(t *testing.T) {
-	setupTestReplicaRouting(t)
 	shardID := qviews.ShardID{ReplicaID: 1, VChannel: "by-dev-rootcoord-dml_0_100v0"}
 	planClient := &fakeQueryPlanClient{
 		plan: newTestSearchQueryPlan(shardID, &viewpb.QueryPlanMVCC{
@@ -130,7 +129,6 @@ func TestSessionSearchPreservesGuaranteeForShardPlanning(t *testing.T) {
 }
 
 func TestStrongSearchAlwaysTargetsPrimary(t *testing.T) {
-	setupTestReplicaRouting(t)
 	vchannel := "by-dev-rootcoord-dml_0_100v0"
 	primaryShardID := qviews.ShardID{ReplicaID: 1, VChannel: vchannel}
 	planClient := &fakeQueryPlanClient{plan: newTestSearchQueryPlan(primaryShardID, &viewpb.QueryPlanMVCC{
@@ -158,10 +156,9 @@ func TestStrongSearchAlwaysTargetsPrimary(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	// The client always targets the primary replica: the plan request carries
-	// the primary shard ID and strong consistency is satisfied by the primary's
-	// WAL directly, without a cross-replica MVCC round trip.
-	require.Equal(t, primaryShardID.IntoProto(), planClient.planReq.GetShardId())
+	// Strong consistency targets the WAL owner, which selects the replica;
+	// it needs no cross-replica MVCC round trip.
+	require.Equal(t, vchannel, planClient.planReq.GetVchannel())
 	require.Equal(t, commonpb.ConsistencyLevel_Strong, planClient.planReq.GetConsistencyLevel())
 	require.Nil(t, planClient.planReq.GetQueryPlanMvcc())
 	require.Equal(t, 0, planClient.mvccReqCount)
@@ -178,7 +175,6 @@ func TestShardStreamsRejectCanceledContextBeforePlanning(t *testing.T) {
 }
 
 func TestShardSearchStreamReturnsPerVChannelReduceStream(t *testing.T) {
-	setupTestReplicaRouting(t)
 	shardID := qviews.ShardID{ReplicaID: 1, VChannel: "by-dev-rootcoord-dml_0_100v0"}
 	leftNode := qviews.NewQueryNode(11)
 	rightNode := qviews.NewQueryNode(12)
@@ -186,8 +182,8 @@ func TestShardSearchStreamReturnsPerVChannelReduceStream(t *testing.T) {
 	request.PlaceholderGroup = []byte("vectors")
 	request.SerializedExprPlan = annPlan(t, 101, &planpb.QueryInfo{Topk: 3})
 	plan := newTestSearchQueryPlan(shardID, &viewpb.QueryPlanMVCC{})
-	plan.Request = &viewpb.QueryPlan_LegacySearchRequest{LegacySearchRequest: proto.Clone(request).(*internalpb.SearchRequest)}
-	planResponse := &viewpb.GetQueryPlanResponse{Primary: &viewpb.PlannedQuery{Plan: plan}}
+	plan.Request = &viewpb.QueryPlanGroup_LegacySearchRequest{LegacySearchRequest: proto.Clone(request).(*internalpb.SearchRequest)}
+	planResponse := testResponse(plan)
 	qviews.OmitUnchangedQueryPayloads(planResponse, &viewpb.GetQueryPlanRequest{
 		Request: &viewpb.GetQueryPlanRequest_LegacySearchRequest{LegacySearchRequest: request},
 	})
@@ -215,7 +211,8 @@ func TestShardSearchStreamReturnsPerVChannelReduceStream(t *testing.T) {
 			}
 		},
 	}
-	planClient := &fakeQueryPlanClient{plan: plan, source: source, clientOptimizeInfo: planResponse.Primary.ClientOptimizeInfo}
+	plan.Request = planResponse.Groups[0].Request
+	planClient := &fakeQueryPlanClient{plan: plan, source: source, clientOptimizeInfo: planResponse.Groups[0].ClientOptimizeInfo}
 	client := newShardViewQueryClient(1, planClient, queryService)
 
 	request.ConsistencyLevel = commonpb.ConsistencyLevel_Customized
@@ -249,24 +246,23 @@ func TestShardSearchStreamReturnsPerVChannelReduceStream(t *testing.T) {
 }
 
 func TestShardQueryStreamReturnsPerVChannelReduceStream(t *testing.T) {
-	setupTestReplicaRouting(t)
 	shardID := qviews.ShardID{ReplicaID: 1, VChannel: "by-dev-rootcoord-dml_0_100v0"}
 	leftNode := qviews.NewQueryNode(11)
 	rightNode := qviews.NewQueryNode(12)
 	request := &internalpb.RetrieveRequest{CollectionID: 100, IsIterator: true, Limit: 3, SerializedExprPlan: []byte("filter plan")}
-	plan := &viewpb.QueryPlan{
+	plan := &fixturePlan{
 		ShardId: shardID.IntoProto(),
-		Version: &viewpb.QueryViewVersion{QueryVersion: 1},
+		Version: &viewpb.QueryViewVersion{DataVersion: &viewpb.DataVersion{}, QueryVersion: 1},
 		Mvcc:    &viewpb.QueryPlanMVCC{},
-		Request: &viewpb.QueryPlan_LegacyRetrieveRequest{
+		QueryPlanGroup: &viewpb.QueryPlanGroup{Request: &viewpb.QueryPlanGroup_LegacyRetrieveRequest{
 			LegacyRetrieveRequest: proto.Clone(request).(*internalpb.RetrieveRequest),
-		},
+		}},
 		WorkNodes: []*viewpb.QueryPlanWorkNode{
 			{Node: &viewpb.QueryPlanWorkNode_QueryNode{QueryNode: &viewpb.QueryWorkNode{NodeId: leftNode.ID}}},
 			{Node: &viewpb.QueryPlanWorkNode_QueryNode{QueryNode: &viewpb.QueryWorkNode{NodeId: rightNode.ID}}},
 		},
 	}
-	planResponse := &viewpb.GetQueryPlanResponse{Primary: &viewpb.PlannedQuery{Plan: plan}}
+	planResponse := testResponse(plan)
 	qviews.OmitUnchangedQueryPayloads(planResponse, &viewpb.GetQueryPlanRequest{
 		Request: &viewpb.GetQueryPlanRequest_LegacyRetrieveRequest{LegacyRetrieveRequest: request},
 	})
@@ -290,7 +286,8 @@ func TestShardQueryStreamReturnsPerVChannelReduceStream(t *testing.T) {
 			}
 		},
 	}
-	planClient := &fakeQueryPlanClient{plan: plan, source: source, clientOptimizeInfo: planResponse.Primary.ClientOptimizeInfo}
+	plan.Request = planResponse.Groups[0].Request
+	planClient := &fakeQueryPlanClient{plan: plan, source: source, clientOptimizeInfo: planResponse.Groups[0].ClientOptimizeInfo}
 	client := newShardViewQueryClient(1, planClient, queryService)
 
 	chunkBytes := 2 * (8 + 8 + 8) // Two rows with int64 PK, value and timestamp.
@@ -322,11 +319,10 @@ func TestShardQueryStreamReturnsPerVChannelReduceStream(t *testing.T) {
 }
 
 func TestShardSearchStreamCloseReleasesChildStream(t *testing.T) {
-	setupTestReplicaRouting(t)
 	shardID := qviews.ShardID{ReplicaID: 1, VChannel: "by-dev-rootcoord-dml_0_100v0"}
 	request := newTestSearchRequest(1)
 	plan := newTestSearchQueryPlan(shardID, &viewpb.QueryPlanMVCC{})
-	plan.Request = &viewpb.QueryPlan_LegacySearchRequest{LegacySearchRequest: proto.Clone(request).(*internalpb.SearchRequest)}
+	plan.Request = &viewpb.QueryPlanGroup_LegacySearchRequest{LegacySearchRequest: proto.Clone(request).(*internalpb.SearchRequest)}
 	childStream := &fakeSearchStream{}
 	client := newShardViewQueryClient(
 		1,
@@ -347,13 +343,13 @@ func TestShardSearchStreamCloseReleasesChildStream(t *testing.T) {
 
 func TestShardSearchClosesOpenedStreamsOnSetupFailure(t *testing.T) {
 	logs := mlog.CaptureGlobalLogs(t, &mlog.Config{Level: "warn"})
-	setupTestReplicaRouting(t)
+
 	shardID := qviews.ShardID{ReplicaID: 1, VChannel: "by-dev-rootcoord-dml_0_100v0"}
 	leftNode := qviews.NewQueryNode(11)
 	rightNode := qviews.NewQueryNode(12)
 	request := newTestSearchRequest(1)
 	plan := newTestSearchQueryPlan(shardID, &viewpb.QueryPlanMVCC{})
-	plan.Request = &viewpb.QueryPlan_LegacySearchRequest{LegacySearchRequest: proto.Clone(request).(*internalpb.SearchRequest)}
+	plan.Request = &viewpb.QueryPlanGroup_LegacySearchRequest{LegacySearchRequest: proto.Clone(request).(*internalpb.SearchRequest)}
 	plan.WorkNodes = []*viewpb.QueryPlanWorkNode{
 		{Node: &viewpb.QueryPlanWorkNode_QueryNode{QueryNode: &viewpb.QueryWorkNode{NodeId: leftNode.ID}}},
 		{Node: &viewpb.QueryPlanWorkNode_QueryNode{QueryNode: &viewpb.QueryWorkNode{NodeId: rightNode.ID}}},
@@ -385,7 +381,7 @@ func TestShardStreamSetupCancelsBlockedWorker(t *testing.T) {
 	for _, mode := range []string{"query", "search", "hybrid"} {
 		t.Run(mode, func(t *testing.T) {
 			search := mode != "query"
-			setupTestReplicaRouting(t)
+
 			shardID := qviews.ShardID{ReplicaID: 1, VChannel: "by-dev-rootcoord-dml_0_100v0"}
 			left, right := qviews.NewQueryNode(11), qviews.NewQueryNode(12)
 			searchReq := newTestSearchRequest(1)
@@ -395,9 +391,9 @@ func TestShardStreamSetupCancelsBlockedWorker(t *testing.T) {
 			queryReq := &internalpb.RetrieveRequest{CollectionID: 100, Limit: 1}
 			plan := newTestSearchQueryPlan(shardID, &viewpb.QueryPlanMVCC{})
 			if search {
-				plan.Request = &viewpb.QueryPlan_LegacySearchRequest{LegacySearchRequest: searchReq}
+				plan.Request = &viewpb.QueryPlanGroup_LegacySearchRequest{LegacySearchRequest: searchReq}
 			} else {
-				plan.Request = &viewpb.QueryPlan_LegacyRetrieveRequest{LegacyRetrieveRequest: queryReq}
+				plan.Request = &viewpb.QueryPlanGroup_LegacyRetrieveRequest{LegacyRetrieveRequest: queryReq}
 			}
 			plan.WorkNodes = []*viewpb.QueryPlanWorkNode{
 				{Node: &viewpb.QueryPlanWorkNode_QueryNode{QueryNode: &viewpb.QueryWorkNode{NodeId: left.ID}}},
@@ -446,12 +442,11 @@ func TestShardStreamSetupCancelsBlockedWorker(t *testing.T) {
 }
 
 func TestHybridSetupFailureCancelsOtherSubSearch(t *testing.T) {
-	setupTestReplicaRouting(t)
 	shardID := qviews.ShardID{ReplicaID: 1, VChannel: "by-dev-rootcoord-dml_0_100v0"}
 	left, right := qviews.NewQueryNode(11), qviews.NewQueryNode(12)
 	request := hybridStreamRequest()
 	plan := newTestSearchQueryPlan(shardID, &viewpb.QueryPlanMVCC{})
-	plan.Request = &viewpb.QueryPlan_LegacySearchRequest{LegacySearchRequest: request}
+	plan.Request = &viewpb.QueryPlanGroup_LegacySearchRequest{LegacySearchRequest: request}
 	plan.WorkNodes = []*viewpb.QueryPlanWorkNode{
 		{Node: &viewpb.QueryPlanWorkNode_QueryNode{QueryNode: &viewpb.QueryWorkNode{NodeId: left.ID}}},
 		{Node: &viewpb.QueryPlanWorkNode_QueryNode{QueryNode: &viewpb.QueryWorkNode{NodeId: right.ID}}},
@@ -511,12 +506,11 @@ func TestShardStreamCloseFailureStopsRetryWithPrimaryError(t *testing.T) {
 }
 
 func TestShardSearchUsesBatchPathForUnsupportedSearch(t *testing.T) {
-	setupTestReplicaRouting(t)
 	shardID := qviews.ShardID{ReplicaID: 1, VChannel: "by-dev-rootcoord-dml_0_100v0"}
 	request := newTestSearchRequest(1)
 	request.GroupByFieldId = 100
 	plan := newTestSearchQueryPlan(shardID, &viewpb.QueryPlanMVCC{})
-	plan.Request = &viewpb.QueryPlan_LegacySearchRequest{LegacySearchRequest: proto.Clone(request).(*internalpb.SearchRequest)}
+	plan.Request = &viewpb.QueryPlanGroup_LegacySearchRequest{LegacySearchRequest: proto.Clone(request).(*internalpb.SearchRequest)}
 	batchResult := newTestSearchChunk(1, []int64{10}, []float32{0.9})
 	queryService := &fakeViewQueryServiceClient{
 		searchResponse: &viewpb.SearchOnViewResponse{LegacyResults: batchResult},
@@ -546,7 +540,7 @@ type fakeQueryPlanClient struct {
 	clientOptimizeInfo    *viewpb.QueryPlanClientOptimizeInfo
 	executionSummary      *viewpb.ExecutionSummary
 	growingInlineResponse *viewpb.GrowingInlineResponse
-	plan                  *viewpb.QueryPlan
+	plan                  *fixturePlan
 	planReq               *viewpb.GetQueryPlanRequest
 	planReqCount          int
 	mvccReq               *viewpb.GetMVCCTimestampRequest
@@ -554,18 +548,23 @@ type fakeQueryPlanClient struct {
 	mvccReqCount          int
 }
 
-func (f *fakeQueryPlanClient) GetQueryPlan(ctx context.Context, _ qviews.ShardID, req *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
+func (f *fakeQueryPlanClient) GetQueryPlan(ctx context.Context, _ string, req *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
 	contextutil.RecordQueryWALReplica(ctx, f.source)
 	f.planReqCount++
 	f.planReq = proto.Clone(req).(*viewpb.GetQueryPlanRequest)
-	return &viewpb.GetQueryPlanResponse{Primary: &viewpb.PlannedQuery{Plan: f.plan, GrowingInlineResponse: f.growingInlineResponse, ExecutionSummary: f.executionSummary, ClientOptimizeInfo: f.clientOptimizeInfo}}, nil
+	resp := testResponse(f.plan)
+	g := resp.Groups[0]
+	g.GrowingInlineResponse = f.growingInlineResponse
+	g.ExecutionSummary = f.executionSummary
+	g.ClientOptimizeInfo = proto.CloneOf(f.clientOptimizeInfo)
+	return resp, nil
 }
 
 func (f *fakeQueryPlanClient) GetMVCCTimestamp(_ context.Context, shardID qviews.ShardID, req *viewpb.GetMVCCTimestampRequest) (*viewpb.GetMVCCTimestampResponse, error) {
 	f.mvccReq = proto.Clone(req).(*viewpb.GetMVCCTimestampRequest)
 	f.mvccShardID = shardID
 	f.mvccReqCount++
-	return &viewpb.GetMVCCTimestampResponse{Mvcc: f.plan.GetMvcc()}, nil
+	return &viewpb.GetMVCCTimestampResponse{Mvcc: f.plan.Mvcc}, nil
 }
 
 type fakeViewQueryServiceClient struct {
@@ -579,6 +578,14 @@ type fakeViewQueryServiceClient struct {
 	searchCalls        int
 	searchStreamCalls  int
 	queryStreamCalls   int
+}
+
+func (*fakeViewQueryServiceClient) UnavailableQueryNodes() ([]int64, <-chan struct{}) {
+	return nil, nil
+}
+
+func (*fakeViewQueryServiceClient) StatisticsOnView(context.Context, qviews.WorkNode, *viewpb.StatisticsOnViewRequest) (*viewpb.StatisticsOnViewResponse, error) {
+	panic("unexpected StatisticsOnView")
 }
 
 func (f *fakeViewQueryServiceClient) SearchOnView(_ context.Context, _ qviews.WorkNode, req *viewpb.SearchOnViewRequest) (*viewpb.SearchOnViewResponse, error) {
@@ -741,7 +748,7 @@ func (s *fakeQueryStream) closeCount() int {
 	return s.closeCalls
 }
 
-func newTestShardClient(maxRetries int, shardID qviews.ShardID, plan *viewpb.QueryPlan, queryService ViewQueryServiceClient) *shardViewQueryClient {
+func newTestShardClient(maxRetries int, shardID qviews.ShardID, plan *fixturePlan, queryService ViewQueryServiceClient) *shardViewQueryClient {
 	return newShardViewQueryClient(
 		maxRetries,
 		&fakeQueryPlanClient{plan: plan},
@@ -802,15 +809,15 @@ func newTestSearchChunk(topK int64, ids []int64, scores []float32) *internalpb.S
 	}
 }
 
-func newTestSearchQueryPlan(shardID qviews.ShardID, mvcc *viewpb.QueryPlanMVCC) *viewpb.QueryPlan {
+func newTestSearchQueryPlan(shardID qviews.ShardID, mvcc *viewpb.QueryPlanMVCC) *fixturePlan {
 	queryNode := qviews.NewQueryNode(11)
-	return &viewpb.QueryPlan{
+	return &fixturePlan{
 		ShardId: shardID.IntoProto(),
-		Version: &viewpb.QueryViewVersion{QueryVersion: 10},
+		Version: &viewpb.QueryViewVersion{DataVersion: &viewpb.DataVersion{}, QueryVersion: 10},
 		Mvcc:    mvcc,
-		Request: &viewpb.QueryPlan_LegacySearchRequest{
+		QueryPlanGroup: &viewpb.QueryPlanGroup{Request: &viewpb.QueryPlanGroup_LegacySearchRequest{
 			LegacySearchRequest: &internalpb.SearchRequest{},
-		},
+		}},
 		WorkNodes: []*viewpb.QueryPlanWorkNode{
 			{
 				Node: &viewpb.QueryPlanWorkNode_QueryNode{
@@ -819,4 +826,29 @@ func newTestSearchQueryPlan(shardID qviews.ShardID, mvcc *viewpb.QueryPlanMVCC) 
 			},
 		},
 	}
+}
+
+type fixturePlan struct {
+	*viewpb.QueryPlanGroup
+	ShardId   *viewpb.ShardID
+	WorkNodes []*viewpb.QueryPlanWorkNode
+	Version   *viewpb.QueryViewVersion
+	Mvcc      *viewpb.QueryPlanMVCC
+}
+
+func (p *fixturePlan) execution() *executionPlan {
+	return &executionPlan{QueryPlanGroup: p.QueryPlanGroup, WorkNodes: p.WorkNodes, Version: p.Version, Mvcc: p.Mvcc}
+}
+
+func testResponse(p *fixturePlan) *viewpb.GetQueryPlanResponse {
+	g := proto.CloneOf(p.QueryPlanGroup)
+	g.DataVersion = qviews.FromProtoDataVersion(p.Version.GetDataVersion()).IntoProto()
+	g.Routes = []*viewpb.ReplicaRoute{{ReplicaId: p.ShardId.ReplicaId, QueryVersion: p.Version.GetQueryVersion(), WorkNodes: p.WorkNodes}}
+	return &viewpb.GetQueryPlanResponse{Mvcc: p.Mvcc, Groups: []*viewpb.QueryPlanGroup{g}}
+}
+
+func fixtureFromResponse(resp *viewpb.GetQueryPlanResponse, vc string) *fixturePlan {
+	g := resp.Groups[0]
+	r := g.Routes[0]
+	return &fixturePlan{QueryPlanGroup: g, ShardId: &viewpb.ShardID{Vchannel: vc, ReplicaId: r.ReplicaId}, WorkNodes: r.WorkNodes, Version: &viewpb.QueryViewVersion{DataVersion: g.DataVersion, QueryVersion: r.QueryVersion}, Mvcc: resp.Mvcc}
 }

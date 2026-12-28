@@ -32,11 +32,7 @@ func TestQueryViewNodeNotMatchWire(t *testing.T) {
 	serverCalls := atomic.Int32{}
 	mvcc := &viewpb.QueryPlanMVCC{GrowingTimetick: 100, TransformingTimetick: 99}
 	response := &viewpb.GetQueryPlanResponse{
-		Primary: &viewpb.PlannedQuery{Plan: &viewpb.QueryPlan{Version: &viewpb.QueryViewVersion{QueryVersion: 1}, Mvcc: mvcc}},
-		Mirror: &viewpb.MirrorExecution{
-			Target:          &viewpb.PlannedQuery{Plan: &viewpb.QueryPlan{Version: &viewpb.QueryViewVersion{QueryVersion: 2}, Mvcc: mvcc}},
-			WarmupTimeoutMs: 125,
-		},
+		Mvcc: mvcc, Groups: []*viewpb.QueryPlanGroup{{Routes: []*viewpb.ReplicaRoute{{ReplicaId: 1, QueryVersion: 1}, {ReplicaId: 1, QueryVersion: 2, Dispatch: &viewpb.RouteDispatch{Mirror: true, WarmupTimeoutMs: 125}}}}},
 	}
 	conn := newQueryViewTestConn(t, func(ctx context.Context, req any) (any, error) {
 		serverCalls.Add(1)

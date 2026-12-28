@@ -4,7 +4,7 @@ import (
 	"context"
 	"sync"
 
-	"golang.org/x/sync/errgroup"
+	"github.com/cockroachdb/errors"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
@@ -142,7 +142,8 @@ func hitReadError(err error) error {
 		return nil
 	}
 	ve := viewerror.AsViewError(err)
-	if ve.IsOnShutdown() || ve.IsNotPrimary() || status.Code(err) == codes.Unavailable {
+	var session *viewerror.NodeSessionUnavailable
+	if errors.As(err, &session) || ve.IsOnShutdown() || ve.IsNotPrimary() || status.Code(err) == codes.Unavailable {
 		return ToMilvusError(viewerror.NewViewInvalidated("Search hit worker unavailable: %v", err))
 	}
 	return ToMilvusError(err)
@@ -219,58 +220,80 @@ func (s *searchHitRoutes) Read(ctx context.Context, loc *internalpb.SearchHitLoc
 		slots = append(slots, b.add(seg, loc.SegmentOffsets[i]))
 	}
 	s.mu.Unlock()
-	group, readCtx := errgroup.WithContext(ctx)
+	batchList := make([]*hitReadBatch, 0, len(batches))
 	for _, b := range batches {
 		b.groupIndex = nil
-		group.Go(func() error {
-			req := proto.Clone(b.owner.request).(*viewpb.ReadHitsOnViewRequest)
-			req.OutputFieldIds = fields
-			req.DynamicFields = dynamic
-			req.Segments = b.groups
-			response, err := s.client.ReadHitsOnView(contextutil.WithQueryWALReplica(readCtx, b.owner.walReplica), b.owner.node, req)
+		batchList = append(batchList, b)
+	}
+	var changed <-chan struct{}
+	if availability, ok := s.client.(interface {
+		UnavailableQueryNodes() ([]int64, <-chan struct{})
+	}); ok {
+		_, changed = availability.UnavailableQueryNodes()
+	}
+	if err := fanOut(ctx, len(batchList), func(readCtx context.Context, i int) error {
+		b := batchList[i]
+		req := proto.Clone(b.owner.request).(*viewpb.ReadHitsOnViewRequest)
+		req.OutputFieldIds = fields
+		req.DynamicFields = dynamic
+		req.Segments = b.groups
+		rpcCtx := contextutil.WithQueryWALReplica(readCtx, b.owner.walReplica)
+		if changed != nil {
+			rpcCtx = context.WithValue(rpcCtx, routingAttemptKey{}, &routingAttempt{
+				pickerChanged: changed,
+				collectionID:  req.GetCollectionId(),
+			})
+		}
+		response, err := s.client.ReadHitsOnView(rpcCtx, b.owner.node, req)
+		if err != nil {
+			return err
+		}
+		result := response.GetLegacyResults()
+		if result == nil {
+			return merr.WrapErrServiceInternalMsg("missing ReadHitsOnView results")
+		}
+		if err := merr.CheckRPCCall(result, nil); err != nil {
+			return err
+		}
+		if len(result.FieldsData) != len(fields) {
+			return merr.WrapErrServiceInternalMsg("incomplete Search hit response")
+		}
+		n := 0
+		for _, g := range b.groups {
+			b.starts = append(b.starts, n)
+			n += len(g.Offsets)
+		}
+		byID := make(map[int64]*schemapb.FieldData, len(fields))
+		for _, f := range result.FieldsData {
+			byID[f.GetFieldId()] = f
+		}
+		b.result = make([]*schemapb.FieldData, len(fields))
+		for i, id := range fields {
+			f := byID[id]
+			if f == nil {
+				return merr.WrapErrServiceInternalMsg("missing Search hit response field %d", id)
+			}
+			b.result[i] = f
+			count, err := funcutil.GetNumRowOfFieldData(f)
 			if err != nil {
-				return hitReadError(err)
-			}
-			result := response.GetLegacyResults()
-			if result == nil {
-				return merr.WrapErrServiceInternalMsg("missing ReadHitsOnView results")
-			}
-			if err := merr.CheckRPCCall(result, nil); err != nil {
 				return err
 			}
-			if len(result.FieldsData) != len(fields) {
-				return merr.WrapErrServiceInternalMsg("incomplete Search hit response")
+			if count != uint64(n) {
+				return merr.WrapErrServiceInternalMsg("incomplete Search hit field %d", f.FieldId)
 			}
-			n := 0
-			for _, g := range b.groups {
-				b.starts = append(b.starts, n)
-				n += len(g.Offsets)
+		}
+		b.prepareScatter(n)
+		return nil
+	}); err != nil {
+		public := hitReadError(err)
+		if r := QueryRetryContextFromContext(ctx); r != nil {
+			_ = r.publicError(err)
+			if errors.IsAny(public, merr.ErrServiceUnavailable, merr.ErrQueryViewNotReady) &&
+				r.WorkerAttributedFailure() && !IsAllCandidatesExcluded(public) && retryableQueryError(err) {
+				r.MarkRetainedFailure()
 			}
-			byID := make(map[int64]*schemapb.FieldData, len(fields))
-			for _, f := range result.FieldsData {
-				byID[f.GetFieldId()] = f
-			}
-			b.result = make([]*schemapb.FieldData, len(fields))
-			for i, id := range fields {
-				f := byID[id]
-				if f == nil {
-					return merr.WrapErrServiceInternalMsg("missing Search hit response field %d", id)
-				}
-				b.result[i] = f
-				count, err := funcutil.GetNumRowOfFieldData(f)
-				if err != nil {
-					return err
-				}
-				if count != uint64(n) {
-					return merr.WrapErrServiceInternalMsg("incomplete Search hit field %d", f.FieldId)
-				}
-			}
-			b.prepareScatter(n)
-			return nil
-		})
-	}
-	if err := group.Wait(); err != nil {
-		return nil, err
+		}
+		return nil, public
 	}
 	return scatterSearchHits(slots)
 }

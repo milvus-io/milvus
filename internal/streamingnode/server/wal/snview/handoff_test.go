@@ -12,7 +12,9 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/snview/candidate"
 	"github.com/milvus-io/milvus/internal/views/qviews"
+	"github.com/milvus-io/milvus/internal/views/viewerror"
 	"github.com/milvus-io/milvus/internal/views/worknode/handler"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -82,6 +84,52 @@ func TestHandoffRetrySelectsTargetWithinEligibility(t *testing.T) {
 	lease, err = h.AcquireUpViewForPlanning(t.Context(), time.Time{}, time.Time{}, shard.shardID, &schema, PlanningOptions{BypassHandoff: true})
 	require.NoError(t, err)
 	require.EqualValues(t, 4, lease.Version.QueryVersion, "retry respects the greatest Up LoadInfoVersion")
+	lease.Release()
+}
+
+func TestHandoffRoutingExclusions(t *testing.T) {
+	useLinearHandoff(t)
+	h, shard, source, _, _ := leasedUpView(t, time.Minute)
+	schema := source.sm.meta.GetSchemaVersion()
+	target := addHandoffView(t, h, 2, schema, source.sm.meta.GetLoadInfoVersion())
+	patch := mockey.Mock(rand.Float64).Return(.99).Build()
+	defer patch.UnPatch()
+	id := shard.shardID
+	exclude := func(entry *snViewEntry) *qviews.QueryRoutingExclusions {
+		return qviews.NewQueryRoutingExclusions(id.VChannel, &viewpb.QueryRoutingConstraints{
+			ExcludedQueryNodeIds: []int64{11},
+			ExcludedQueryViews:   []*viewpb.QueryViewIdentity{{ReplicaId: id.ReplicaID, Version: entry.View.QueryViewKey().QueryViewVersion.IntoProto()}},
+		})
+	}
+	lease, err := h.AcquireUpViewForRouting(t.Context(), id.VChannel, &schema, PlanningOptions{}, exclude(source), nil)
+	require.NoError(t, err)
+	require.Equal(t, target.View.QueryViewKey().QueryViewVersion, lease.Version)
+	require.Zero(t, source.queryRefs)
+	require.True(t, source.leaseExpireAt.IsZero())
+	require.True(t, target.leaseExpireAt.IsZero(), "worker admission still pending")
+	lease.Renew()
+	lease.Release()
+	require.False(t, target.leaseExpireAt.IsZero())
+
+	// A client retry skips sampling and can still use the source.
+	lease, err = h.AcquireUpViewForRouting(t.Context(), id.VChannel, &schema, PlanningOptions{BypassHandoff: true}, exclude(target), nil)
+	require.NoError(t, err)
+	require.Equal(t, source.View.QueryViewKey().QueryViewVersion, lease.Version)
+	require.Nil(t, lease.Mirror)
+	lease.Release()
+	// Statistics and ignore_growing must use the target, even on retry.
+	for _, bypass := range []bool{false, true} {
+		opts := PlanningOptions{TargetOnly: true, BypassHandoff: bypass}
+		lease, err = h.AcquireUpViewForRouting(t.Context(), id.VChannel, &schema, opts, exclude(target), nil)
+		require.Nil(t, lease)
+		require.Error(t, err)
+		require.True(t, viewerror.AsViewError(err).IsAllCandidatesExcluded())
+		require.Zero(t, source.queryRefs)
+	}
+	require.NotNil(t, target.handoff)
+	lease, err = h.AcquireUpViewForRouting(t.Context(), id.VChannel, &schema, PlanningOptions{}, nil, nil)
+	require.NoError(t, err)
+	require.Equal(t, source.View.QueryViewKey().QueryViewVersion, lease.Version)
 	lease.Release()
 }
 
@@ -170,9 +218,10 @@ func TestHandoffTermination(t *testing.T) {
 			case "source down":
 				old.sm.OnCoordStateDelivered(qviews.QueryViewStateDown)
 			}
-			version, selected, _, _ := shard.selectHandoffLocked(target.View.QueryViewKey().QueryViewVersion, target, PlanningOptions{})
-			require.Same(t, target, selected)
-			require.Equal(t, int64(2), version.QueryVersion)
+			candidate, err := h.InspectCandidate(t.Context(), shard.shardID, candidate.RouteRequest{})
+			require.NoError(t, err)
+			require.Nil(t, candidate.HandoffSource)
+			require.Equal(t, int64(2), candidate.Target.QueryVersion)
 			require.Nil(t, target.handoff)
 		})
 	}
@@ -244,17 +293,21 @@ func TestHandoffRecoveryNeverFallsBackToOlderLoadInfo(t *testing.T) {
 	old, ok := resources.getAcquired(qviews.NewQueryViewAtWorkNodeFromProto(views[0]).QueryViewKey())
 	require.True(t, ok)
 	old.OnReady()
-	lease, changed, err := shard.tryAcquireUpViewForSchema(t.Context(), nil, PlanningOptions{})
+	inspected, err := h.InspectCandidate(t.Context(), shard.shardID, candidate.RouteRequest{})
 	require.NoError(t, err)
-	require.Nil(t, lease)
-	require.NotNil(t, changed, "newer load config recovery must block older admission")
+	require.Nil(t, inspected.Target)
+	require.True(t, inspected.Recovering)
+	require.NotNil(t, inspected.Changed, "newer load config recovery must block older admission")
 	newest, ok := resources.getAcquired(qviews.NewQueryViewAtWorkNodeFromProto(views[1]).QueryViewKey())
 	require.True(t, ok)
 	newest.OnUnrecoverable()
-	lease, changed, err = shard.tryAcquireUpViewForSchema(t.Context(), nil, PlanningOptions{})
-	require.Error(t, err)
+	inspected, err = h.InspectCandidate(t.Context(), shard.shardID, candidate.RouteRequest{})
+	require.NoError(t, err)
+	require.False(t, inspected.Recovering)
+	require.NotNil(t, inspected.Changed, "other replicas waiting on recovery must observe this shard too")
+	lease, err := h.AcquireLatestUpView(t.Context(), shard.shardID)
+	require.True(t, viewerror.AsViewError(err).IsViewNotFound(), "failed recovery cannot roll back the load boundary")
 	require.Nil(t, lease)
-	require.Nil(t, changed, "failed recovery cannot roll back the load boundary")
 }
 
 // Tests that specifically require the latest version use immediate explicitly.
@@ -524,15 +577,18 @@ func TestHandoffRecoveryDataVisibility(t *testing.T) {
 			require.True(t, ok)
 			oldResource.OnReady()
 			for _, bypass := range []bool{false, true} {
-				lease, wait, err := shard.tryAcquireUpViewForSchema(t.Context(), nil, PlanningOptions{BypassHandoff: bypass})
+				candidate, err := h.InspectCandidate(t.Context(), shard.shardID, candidate.RouteRequest{BypassHandoff: bypass})
 				require.NoError(t, err)
 				if tc.allowOld {
-					require.Nil(t, wait)
-					require.Equal(t, qviews.FromProtoQueryViewVersion(old.Version), lease.Version)
+					require.Equal(t, qviews.FromProtoQueryViewVersion(old.Version), *candidate.Target)
+					lease, err := h.AcquireUpViewForPlanning(t.Context(), shard.shardID, nil, PlanningOptions{BypassHandoff: bypass})
+					require.NoError(t, err)
+					require.Equal(t, *candidate.Target, lease.Version)
 					lease.Release()
 				} else {
-					require.NotNil(t, wait)
-					require.Nil(t, lease)
+					require.NotNil(t, candidate.Changed)
+					require.True(t, candidate.Recovering)
+					require.Nil(t, candidate.Target)
 				}
 			}
 			target, ok := resources.getAcquired(qviews.NewQueryViewAtWorkNodeFromProto(views[1]).QueryViewKey())
@@ -693,6 +749,38 @@ func TestMirroringLinearPlanning(t *testing.T) {
 		require.EqualValues(t, 1, old.queryRefs)
 		require.Zero(t, target.queryRefs)
 		require.True(t, target.leaseExpireAt.IsZero())
+	})
+	t.Run("bypass exposes the source without sampling", func(t *testing.T) {
+		candidate, err := h.InspectCandidate(t.Context(), shard.shardID, candidate.RouteRequest{SchemaVersion: &schema, BypassHandoff: true})
+		require.NoError(t, err)
+		require.NotNil(t, candidate.HandoffSource)
+		require.Equal(t, old.View.QueryViewKey().QueryViewVersion, *candidate.HandoffSource)
+		require.NotNil(t, candidate.AdvanceMirror)
+		require.Zero(t, target.handoff.mirrorOrdinal)
+	})
+	t.Run("excluded mirror does not consume the first sample", func(t *testing.T) {
+		exclusions := qviews.NewQueryRoutingExclusions(shard.shardID.VChannel, &viewpb.QueryRoutingConstraints{
+			ExcludedQueryViews: []*viewpb.QueryViewIdentity{{ReplicaId: shard.shardID.ReplicaID, Version: target.View.QueryViewKey().QueryViewVersion.IntoProto()}},
+		})
+		lease, err := h.AcquireUpViewForRouting(t.Context(), shard.shardID.VChannel, &schema, PlanningOptions{}, exclusions, nil)
+		require.NoError(t, err)
+		defer lease.Release()
+		require.EqualValues(t, 1, lease.Version.QueryVersion)
+		require.Nil(t, lease.Mirror)
+		require.Zero(t, target.queryRefs)
+		require.True(t, target.leaseExpireAt.IsZero())
+	})
+	t.Run("target only preserves the first mirror sample", func(t *testing.T) {
+		candidate, err := h.InspectCandidate(t.Context(), shard.shardID, candidate.RouteRequest{SchemaVersion: &schema, TargetOnly: true})
+		require.NoError(t, err)
+		require.Nil(t, candidate.HandoffSource)
+		require.Zero(t, candidate.TargetWeight)
+		require.Nil(t, candidate.AdvanceMirror)
+		lease := acquire(PlanningOptions{TargetOnly: true})
+		defer lease.Release()
+		require.Equal(t, target.View.QueryViewKey().QueryViewVersion, lease.Version)
+		require.Nil(t, lease.Mirror)
+		require.Zero(t, target.handoff.mirrorOrdinal)
 	})
 	bypass := PlanningOptions{BypassHandoff: true}
 	lease := acquire(bypass)
