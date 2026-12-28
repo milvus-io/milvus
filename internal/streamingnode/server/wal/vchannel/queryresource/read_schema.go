@@ -134,13 +134,16 @@ type readSchema struct {
 }
 
 func (p *readSchemaPool) acquire(ctx context.Context, view walview.VChannelWALView, version uint64) (*readSchema, error) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
 	key := collectionSchemaKey{view.CollectionID, view.Schema.GetVersion(), version}
-	if schema := p.resources[key]; schema != nil {
-		schema.owners++
-		return schema, nil
+	p.mu.Lock()
+	if existing := p.resources[key]; existing != nil {
+		existing.owners++
+		p.mu.Unlock()
+		return existing, nil
 	}
+	p.mu.Unlock()
+
+	// Creating a collection may wait for a cipher key. Keep unrelated views moving.
 	req := &segcore.CreateCCollectionRequest{CollectionID: view.CollectionID, Schema: view.Schema, ShareSchema: true}
 	if len(view.IndexInfos) > 0 {
 		index := segcore.ComposeCollectionIndexMeta(ctx, view.IndexInfos, view.Schema)
@@ -152,19 +155,34 @@ func (p *readSchemaPool) acquire(ctx context.Context, view walview.VChannelWALVi
 	if err != nil {
 		return nil, err
 	}
-	schema := &readSchema{collection: collection, refs: 1, owners: 1, key: key, functionKey: fmt.Sprintf("query-read/%d/%d/%d", key.collectionID, key.schemaVersion, readSchemaGeneration.Add(1))}
+	created := &readSchema{
+		collection:  collection,
+		functionKey: fmt.Sprintf("query-read/%d/%d/%d", key.collectionID, key.schemaVersion, readSchemaGeneration.Add(1)),
+		refs:        1,
+		owners:      1,
+		key:         key,
+	}
 	if view.RequiredFields != nil {
-		schema.requiredFields = make(map[int64]struct{}, len(view.RequiredFields))
+		created.requiredFields = make(map[int64]struct{}, len(view.RequiredFields))
 		for _, field := range view.RequiredFields {
-			schema.requiredFields[field.GetFieldId()] = struct{}{}
+			created.requiredFields[field.GetFieldId()] = struct{}{}
 		}
 	}
-	if err := function.GetManager().Alloc(view.CollectionID, schema.functionKey, view.Schema); err != nil {
+	if err := function.GetManager().Alloc(view.CollectionID, created.functionKey, view.Schema); err != nil {
 		collection.Release()
 		return nil, err
 	}
-	p.resources[key] = schema
-	return schema, nil
+
+	p.mu.Lock()
+	if existing := p.resources[key]; existing != nil {
+		existing.owners++
+		p.mu.Unlock()
+		created.release()
+		return existing, nil
+	}
+	p.resources[key] = created
+	p.mu.Unlock()
+	return created, nil
 }
 
 func (p *readSchemaPool) release(s *readSchema) {

@@ -546,14 +546,56 @@ pytest --tags=L0 -n auto
 
 #### Run with shared test configuration
 
-To exercise a feature before it becomes the default, add its configuration override to
-[`configs/_test.yaml`](configs/_test.yaml) in the same PR as the test that exercises it.
-Add a value check for each new override in `checkRepositoryOverrides` in
-[`test_config_test.go`](pkg/util/paramtable/test_config_test.go). CI fails if a setting has no check.
-Remove the override once the feature is enabled by default on that branch.
-When no overrides are needed, leave only comments. This keeps release defaults
-intact even if an older binary loads the file automatically. Use job-specific
-values for tests that force a downgrade of the scalar index engine.
+Use [`configs/_test.yaml`](configs/_test.yaml) to exercise a future default once
+it is ready for broad regression testing. A feature may ship as an option for
+several releases before it becomes the default. Keep workload-specific tuning,
+fault injection, test acceleration and forced index downgrades in the jobs that
+need them.
+
+- **Adding an override.** Describe the behavior to test and when to remove the
+  override. Link the tracking issue if available. Include a behavior test.
+  For a new setting, extend [`matchesReleaseDefault`](pkg/util/paramtable/test_config_test.go)
+  to validate its value and compare it with the release default.
+- **Reviewing a change.** Check both startup modes and consider whether a renamed
+  parameter or a change to a default affects existing overrides.
+- **Removing an override.** Remove it in the same PR that makes the value the
+  default on this branch. Also remove it if the feature is dropped, will remain
+  opt-in or is no longer suitable for broad testing. Leave only comments when
+  there are no overrides.
+
+Place the comment directly above the setting it describes. For example, a job
+using the shared profile could exercise Vortex before it becomes the default.
+
+```yaml
+dataNode:
+  storage:
+    # Purpose: Exercise Vortex for new writes in regression tests.
+    # Remove when: Vortex becomes the default storage format on this branch.
+    # Tracking issue: #<number>
+    format: vortex
+```
+
+Replace `#<number>` with the issue reference or omit that line. A single comment
+is fine when the purpose and removal condition are clear. CI does not enforce
+the comment format.
+
+Run the profile checks from the repository root.
+
+```bash
+(cd pkg && go test -tags dynamic,test -gcflags="all=-N -l" -count=1 -run '^TestRepositoryTestConfig(Files)?$' ./util/paramtable)
+```
+
+The check rejects unknown settings, invalid values and overrides that already
+match the release defaults in `milvus.yaml` or the built-in parameter definitions.
+It does not require an owner, a tracking issue or a target release.
+
+For `dataCoord.targetVecIndexVersion`, the profile check rejects values below
+`-1`. The QueryNode test checks explicit targets against the linked index
+engine's supported range. After building the native dependencies, run it with
+
+```bash
+go test -tags dynamic,test -gcflags="all=-N -l" -count=1 -run '^TestRepositoryTestConfigVectorIndexVersion$' ./internal/querynodev2
+```
 
 Set `MILVUS_ENABLE_TEST_CONFIG=true` on the Milvus processes at startup to load the
 file shipped in the image. Leave it unset to test release defaults with the same image.

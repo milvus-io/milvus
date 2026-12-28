@@ -19,6 +19,7 @@ package metacache
 import (
 	"context"
 	"fmt"
+	"math"
 	"slices"
 	"strconv"
 	"strings"
@@ -32,12 +33,15 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/types"
+	"github.com/milvus-io/milvus/internal/util/routing"
 	"github.com/milvus-io/milvus/internal/util/schemautil"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/config"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
+	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/rootcoordpb"
 	"github.com/milvus-io/milvus/pkg/v3/util"
 	"github.com/milvus-io/milvus/pkg/v3/util/commonpbutil"
@@ -111,6 +115,9 @@ type Cache interface {
 }
 
 type CollectionInfo struct {
+	WriteRoute            *routing.WriteRoute
+	ReadVChannels         []string
+	ReadShardEpoch        uint64
 	CollID                typeutil.UniqueID
 	DBID                  typeutil.UniqueID
 	DBName                string
@@ -430,11 +437,41 @@ func (m *MetaCache) validateAndTouchShard(collectionID typeutil.UniqueID, normal
 }
 
 func (m *MetaCache) update(ctx context.Context, database, collectionName string, collectionID typeutil.UniqueID) (*CollectionInfo, error) {
+	return m.updateInternal(ctx, database, collectionName, collectionID, false)
+}
+
+func (m *MetaCache) updateInternal(
+	ctx context.Context,
+	database, collectionName string,
+	collectionID typeutil.UniqueID,
+	forceRefresh bool,
+) (*CollectionInfo, error) {
 	if collInfo, ok := m.getCollection(database, collectionName, collectionID); ok {
-		return collInfo, nil
+		if !forceRefresh {
+			return collInfo, nil
+		}
+		if database == "" && collInfo.DBName != "" {
+			database = collInfo.DBName
+		}
 	}
 
 	collection, err := m.describeCollection(ctx, database, collectionName, collectionID)
+	if err != nil {
+		return nil, err
+	}
+	schemaInfo, err := loadCollectionSchema(ctx, collection)
+	if IsSplitRefusalError(err) {
+		prevTS := collection.GetUpdateTimestamp()
+		prevChannels := collection.GetVirtualChannelNames()
+		reCollection, descErr := m.describeCollection(ctx, database, collectionName, collectionID)
+		if descErr != nil {
+			return nil, descErr
+		}
+		if reCollection.GetUpdateTimestamp() != prevTS || !slices.Equal(reCollection.GetVirtualChannelNames(), prevChannels) {
+			collection = reCollection
+			schemaInfo, err = loadCollectionSchema(ctx, collection)
+		}
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -451,29 +488,33 @@ func (m *MetaCache) update(ctx context.Context, database, collectionName string,
 	}
 	queryMode := common.GetQueryMode(collection.Properties...)
 
-	schemaInfo, err := loadCollectionSchema(ctx, collection)
-	if err != nil {
-		return nil, err
+	info := newCollectionInfo(collection, schemaInfo, isolation, queryMode)
+	if collection.GetRoutingModulus() > 0 {
+		writeRoute, readVChannels, readEpoch, err := decodeSplitRouting(collection)
+		if err != nil {
+			return nil, err
+		}
+		info.WriteRoute = writeRoute
+		info.ReadShardEpoch = readEpoch
+		info.ReadVChannels = readVChannels
 	}
-
 	bucketDB := collection.GetDbName()
 	if bucketDB == "" {
-		if collectionID != 0 {
+		if collectionID != 0 && (!forceRefresh || database == "") {
 			// Old-rootcoord id-only describe: the response omits the db, so the
 			// entry's database is unknown and NO database DDL could ever
 			// reach it (no database event could ever name its db). Serve
 			// the response uncached instead of inventing a compat mechanism for
 			// an upgrade-window-only entry class -- repeat lookups just
 			// re-describe until the rootcoords are upgraded.
-			return newCollectionInfo(collection, schemaInfo, isolation, queryMode), nil
+			return info, nil
 		}
-		// By-name lookup: the request database is authoritative.
+		// By-name lookup (or refresh with known database): the request database is authoritative.
 		bucketDB = normalizeDBName(database)
 	} else {
 		bucketDB = normalizeDBName(bucketDB)
 	}
 
-	info := newCollectionInfo(collection, schemaInfo, isolation, queryMode)
 	if info.DBName == "" {
 		info.DBName = bucketDB // authoritative for by-name fills
 	}
@@ -492,6 +533,13 @@ func (m *MetaCache) update(ctx context.Context, database, collectionName string,
 	if prevNode, ok := shard.collections[collID]; ok {
 		prev := prevNode.info
 		if prev != nil && prev.Schema != nil {
+			// A by-name and a by-ID fill may complete in reverse order. Every
+			// routing ACK advances the catalog timestamp.
+			if prev.UpdateTimestamp > info.UpdateTimestamp {
+				shard.mu.Unlock()
+				m.idxMu.Unlock()
+				return prev, nil
+			}
 			prevName := prev.Schema.GetName()
 			prevDB := normalizeDBName(prev.DBName)
 			if prevName != "" && (prevDB != bucketDB || prevName != collectionName) {
@@ -608,6 +656,63 @@ func newCollectionInfo(collection *milvuspb.DescribeCollectionResponse, schemaIn
 	}
 }
 
+func decodeSplitRouting(collection *milvuspb.DescribeCollectionResponse) (*routing.WriteRoute, []string, uint64, error) {
+	rawModulus := collection.GetRoutingModulus()
+	if rawModulus > math.MaxUint32 {
+		return nil, nil, 0, merr.WrapErrDataIntegrityMsg("collection %d routing modulus %d overflows uint32", collection.GetCollectionID(), rawModulus)
+	}
+	shardInfos := collection.GetShardInfos()
+	if len(shardInfos) == 0 {
+		return nil, nil, 0, merr.WrapErrDataIntegrityMsg("collection %d has routing modulus %d without shard infos", collection.GetCollectionID(), rawModulus)
+	}
+	vchannels := make([]string, len(shardInfos))
+	infos := make([]*etcdpb.CollectionShardInfo, len(shardInfos))
+	for i, si := range shardInfos {
+		if si == nil || si.GetVchannelName() == "" {
+			return nil, nil, 0, merr.WrapErrDataIntegrityMsg("collection %d has empty shard routing entry at %d", collection.GetCollectionID(), i)
+		}
+		vchannels[i] = si.GetVchannelName()
+		var state etcdpb.ShardState
+		switch si.GetState() {
+		case schemapb.ShardState_ShardNormal:
+			state = etcdpb.ShardState_ShardNormal
+		case schemapb.ShardState_ShardSplitting:
+			state = etcdpb.ShardState_ShardSplitSourcePreparing
+		case schemapb.ShardState_ShardCreating:
+			state = etcdpb.ShardState_ShardSplitTargetPreparing
+		case schemapb.ShardState_ShardDropped:
+			state = etcdpb.ShardState_ShardFenced
+		default:
+			return nil, nil, 0, merr.WrapErrDataIntegrityMsg("collection %d shard %s has unknown state %v", collection.GetCollectionID(), si.GetVchannelName(), si.GetState())
+		}
+		var residues []uint32
+		if hr := si.GetHashRouting(); hr != nil && len(hr.GetBuckets()) > 0 {
+			residues = make([]uint32, len(hr.GetBuckets()))
+			for j, b := range hr.GetBuckets() {
+				if b > math.MaxUint32 {
+					return nil, nil, 0, merr.WrapErrDataIntegrityMsg("collection %d shard %s bucket %d overflows uint32", collection.GetCollectionID(), si.GetVchannelName(), b)
+				}
+				residues[j] = uint32(b)
+			}
+		}
+		infos[i] = &etcdpb.CollectionShardInfo{
+			State:                state,
+			Residues:             residues,
+			LastTruncateTimeTick: si.GetLastTruncateTimeTick(),
+		}
+	}
+	table, err := routing.Compile(vchannels, infos, uint32(rawModulus))
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	readVChannels := routing.PublishedReadVChannels(vchannels, infos)
+	// Prepare preserves the initial published read generation (epoch zero).
+	if len(readVChannels) == 0 {
+		return nil, nil, 0, merr.WrapErrDataIntegrityMsg("collection %d is missing its published shard topology", collection.GetCollectionID())
+	}
+	return routing.NewWriteRoute(table), readVChannels, routing.PublishedReadShardEpoch(infos), nil
+}
+
 func buildSfKeyByName(database, collectionName string) string {
 	return database + "-" + collectionName
 }
@@ -656,6 +761,27 @@ func fillError(ctx context.Context, err error) error {
 }
 
 func (m *MetaCache) updateWithSingleflight(
+	ctx context.Context,
+	key string,
+	database string,
+	collectionName string,
+	collectionID typeutil.UniqueID,
+) (*CollectionInfo, error) {
+	var retry SplitRefusalRetry
+	for {
+		collection, err := m.fillOnceWithSingleflight(ctx, key, database, collectionName, collectionID)
+		if !IsSplitRefusalError(err) {
+			return collection, err
+		}
+		// Back off outside fillMu.RLock so RootCoord's SwitchShardSplit cache
+		// invalidation and unrelated collections' cache fills are never blocked.
+		if waitErr := retry.Wait(ctx, collectionName, collectionID); waitErr != nil {
+			return nil, waitErr
+		}
+	}
+}
+
+func (m *MetaCache) fillOnceWithSingleflight(
 	ctx context.Context,
 	key string,
 	database string,
@@ -715,6 +841,39 @@ func (m *MetaCache) UpdateByID(ctx context.Context, database string, collectionI
 		"",
 		collectionID,
 	)
+}
+
+// RefreshCollectionByID refreshes collection metadata in-place under fillMu.RLock()
+// + singleflight when the cached entry has not advanced past knownTS (or unconditionally
+// when knownTS == 0), avoiding RemoveCollectionsByID's global fillMu.Lock() and
+// preserving partitionCache[collectionID].
+func (m *MetaCache) RefreshCollectionByID(ctx context.Context, database string, collectionID typeutil.UniqueID, knownTS uint64) (*CollectionInfo, error) {
+	if cached, ok := m.getCollection(database, "", collectionID); ok {
+		if knownTS != 0 && cached.UpdateTimestamp > knownTS {
+			return cached, nil
+		}
+		if database == "" && cached.DBName != "" {
+			database = cached.DBName
+		}
+	}
+	key := "refresh--" + strconv.FormatInt(collectionID, 10)
+	var retry SplitRefusalRetry
+	for {
+		m.fillMu.RLock()
+		collection, err, _ := m.sfGlobal.Do(key, func() (*CollectionInfo, error) {
+			fillCtx, cancel := newFillContext(ctx)
+			defer cancel()
+			info, err := m.updateInternal(fillCtx, database, "", collectionID, true)
+			return info, fillError(fillCtx, err)
+		})
+		m.fillMu.RUnlock()
+		if !IsSplitRefusalError(err) {
+			return collection, err
+		}
+		if waitErr := retry.Wait(ctx, "", collectionID); waitErr != nil {
+			return nil, waitErr
+		}
+	}
 }
 
 // GetCollectionID returns the corresponding collection id for provided collection name
@@ -1105,8 +1264,7 @@ func (m *MetaCache) describeCollection(ctx context.Context, database, collection
 	if err != nil {
 		return nil, err
 	}
-	err = merr.Error(coll.GetStatus())
-	if err != nil {
+	if err = merr.Error(coll.GetStatus()); err != nil {
 		return nil, err
 	}
 	return coll, nil

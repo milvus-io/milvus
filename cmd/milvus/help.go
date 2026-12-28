@@ -13,8 +13,13 @@ const (
 
 var (
 	usageLine = fmt.Sprintf("Usage:\n"+
-		"%s\n%s\n%s\n%s\n", runLine, stopLine, mckLine, serverTypeLine)
+		"%s\n%s\n%s\n%s\n%s\n", runLine, stopLine, mckLine, versionLine, serverTypeLine)
 
+	versionLine = `
+milvus version
+milvus --version
+	Print the Milvus binary version without starting a server.
+`
 	serverTypeLine = `
 [server type]
 	` + strings.Join(typeutil.ServerTypeList(), "\n\t") + `

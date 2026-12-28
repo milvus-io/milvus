@@ -281,17 +281,19 @@ func TestRESTProxyHookAfterReceivesQuotaRejection(t *testing.T) {
 					t.Fatal("business handler must not run when quota rejects the request")
 					return nil, nil
 				})
-			assert.Nil(t, resp)
 			assert.Equal(t, []string{"before", "quota", "after"}, phases)
 			assert.Equal(t, http.StatusOK, w.Code)
 			actualResponse, _ := c.Get(ContextResponse)
 			assert.Same(t, previous, actualResponse)
 			code, _ := c.Get(HTTPReturnCode)
 			if tc.afterErr == nil {
+				// the limiter's own response, which the request metrics read
+				assert.Equal(t, tc.rejection, resp)
 				assert.ErrorIs(t, err, RestRequestInterceptorErr)
 				assert.EqualValues(t, merr.Code(merr.ErrHTTPRateLimit), code)
 				assert.Contains(t, w.Body.String(), merr.ErrServiceQuotaExceeded.Error())
 			} else {
+				assert.Nil(t, resp)
 				assert.Equal(t, codes.InvalidArgument, status.Code(err))
 				assert.EqualValues(t, merr.Code(err), code)
 				assert.Contains(t, w.Body.String(), tc.afterErr.Error())

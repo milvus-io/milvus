@@ -14,196 +14,107 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package cmek
+package propagationimport
 
 import (
 	"context"
 	"fmt"
 	"maps"
+	"os"
 	"path"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/suite"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus/internal/util/importutilv2"
-	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/importv3pb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
-	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+	"github.com/milvus-io/milvus/tests/integration/cmek"
 	"github.com/milvus-io/milvus/tests/integration/cmek/inspector"
 )
 
-type propagationFlushSuite struct {
-	rawDataSuite
-	fixture propagationFixture
-	version int64
-	fault   bool
+func TestMain(m *testing.M) { os.Exit(cmek.RunFixtureTestMain(m)) }
+
+func TestKeyPropagationImport(t *testing.T) {
+	runImportMatrix(t, prepareImportBackup)
 }
 
-func (s *propagationFlushSuite) SetupSuite() {
-	s.fixture.dir = s.T().TempDir()
-	s.WithMilvusConfig("MILVUS_CMEK_FIXTURE_CONTROL", s.fixture.dir)
-	s.setupRawData(s.version)
-}
+type importTarget func(t *testing.T, encrypted bool, stage string)
 
-func (s *propagationFlushSuite) TestFlush() {
-	defer s.fixture.restore(s.T())
-	ctx, cancel := context.WithTimeout(s.Cluster.GetContext(), 5*time.Minute)
-	defer cancel()
-	campaign := consumerCampaign("propagation_flush")
-	description := s.prepareRawDataCollection(ctx, campaign)
-	collection, collectionID := description.GetCollectionName(), description.GetCollectionID()
-	prefixes := []string{
-		fmt.Sprintf("insert_log/%d", collectionID),
-		fmt.Sprintf("stats_log/%d", collectionID),
-		fmt.Sprintf("delta_log/%d", collectionID),
-	}
-	before := s.objectSnapshot(ctx, prefixes...)
-	s.Require().Empty(before)
-	fault := keyFaultControl{
-		Role: "streamingnode", EZID: s.ezID, CollectionID: collectionID,
-		Operation: "unsafe", Caller: "(*BulkPackWriterV2).getPluginContext",
-	}
-	if s.fault {
-		s.fixture.setFault(s.T(), fault)
-	}
-	fields, expected := consumerBatch(0, 128, 1)
-	insert := s.insertRawDataBatch(ctx, description, fields, len(expected))
-	type flushResult struct {
-		response *milvuspb.FlushResponse
-		err      error
-	}
-	flushed := make(chan flushResult, 1)
-	// Flush now waits for consuming-side L1/L0 completion. Observe the fault
-	// while that same request is in flight, then let it finish after recovery.
-	go func() {
-		response, err := s.Cluster.MilvusClient.Flush(ctx, &milvuspb.FlushRequest{
-			DbName: s.dbName, CollectionNames: []string{collection},
-		})
-		flushed <- flushResult{response, err}
-	}()
-	if s.fault {
-		s.fixture.waitForRetry(s.T(), fault, func() {
-			s.Require().True(maps.Equal(before, s.objectSnapshot(ctx, prefixes...)),
-				"key-unavailable flush created or overwrote target objects, including unpublished files")
-			select {
-			case result := <-flushed:
-				s.T().Fatalf("original Flush returned while writer key was unavailable: response=%v err=%v", result.response, result.err)
-			default:
-			}
-			state, err := s.Cluster.MixCoordClient.GetFlushState(ctx, &datapb.GetFlushStateRequest{
-				FlushTs: insert.GetTimestamp(), CollectionID: collectionID,
+func runImportMatrix(t *testing.T, prepare func(group, first *testing.T, protocol int, source bool) importTarget) {
+	for _, protocol := range []int{2, 3} {
+		for _, source := range []bool{false, true} {
+			t.Run(fmt.Sprintf("protocol%d/source=%t", protocol, source), func(group *testing.T) {
+				// Only the first selected TestBackup starts the shared source.
+				// Targets run serially and own their own fault and cleanup state.
+				var run importTarget
+				runImportTargets(group, protocol, func(t *testing.T, encrypted bool, stage string) {
+					if run == nil {
+						run = prepare(group, t, protocol, source)
+					}
+					run(t, encrypted, stage)
+				})
 			})
-			s.Require().NoError(merr.CheckRPCCall(state, err))
-			s.Require().False(state.GetFlushed(), "original batch completed while writer key was unavailable")
-			segments, err := s.Cluster.ShowSegmentsWithDB(s.dbName, collection)
-			s.Require().NoError(err)
-			ids := make([]int64, 0, len(segments))
-			for _, segment := range segments {
-				ids = append(ids, segment.GetID())
-			}
-			if len(ids) == 0 {
-				return // Segment allocation may not yet have reached DataCoord.
-			}
-			info, err := s.Cluster.MixCoordClient.GetSegmentInfo(ctx, &datapb.GetSegmentInfoRequest{
-				SegmentIDs: ids, IncludeUnHealthy: true,
-			})
-			if err = merr.CheckRPCCall(info, err); err != nil {
-				// A newly allocated segment may not yet have been reported.
-				s.Require().ErrorIs(err, merr.ErrSegmentNotFound)
-				return
-			}
-			for _, position := range info.GetChannelCheckpoint() {
-				if position != nil {
-					s.Require().Less(position.GetTimestamp(), insert.GetTimestamp(),
-						"flush checkpoint passed the blocked input batch")
-				}
-			}
-			for _, segment := range info.GetInfos() {
-				s.Require().NotEqual(commonpb.SegmentState_Flushed, segment.GetState())
-			}
-		})
-		// No new insert or flush request: recovery must finish this exact batch.
-		s.fixture.restore(s.T())
-	}
-	var flush *milvuspb.FlushResponse
-	select {
-	case result := <-flushed:
-		s.Require().NoError(merr.CheckRPCCall(result.response, result.err))
-		flush = result.response
-	case <-ctx.Done():
-		s.T().Fatalf("original Flush did not finish after key recovery: %v", ctx.Err())
-	}
-	ids := flush.GetFlushCollSegIDs()[collection].GetData()
-	s.Require().NotEmpty(ids)
-	flushTs := flush.GetCollFlushTs()[collection]
-	s.WaitForFlush(ctx, ids, flushTs, s.dbName, collection)
-	segments := s.rawFlushedSegments(collection, ids)
-	var rows int64
-	for _, segment := range segments {
-		rows += segment.GetNumOfRows()
-		s.Require().Equal(s.version, segment.GetStorageVersion())
-	}
-	s.Require().Equal(int64(len(expected)), rows)
-	var manifests map[int64]inspector.ManifestLocatorV3
-	if s.version == 3 {
-		manifests, _ = s.inspectRawDataV3(ctx, segments, collectionID, "")
-	} else {
-		objects, err := inspector.LocateRawDataV2(s.Cluster.RootPath(), segments)
-		s.Require().NoError(err)
-		s.Require().NotEmpty(objects)
-		for _, object := range objects {
-			raw, err := s.Cluster.ChunkManager.Read(ctx, object.Path)
-			s.Require().NoError(err)
-			_, err = inspector.InspectEncryptedParquet(raw, s.ezID, collectionID)
-			s.Require().NoError(err, "object=%s", object.Path)
 		}
 	}
-	status, err := s.Cluster.MilvusClient.ReleaseCollection(ctx, &milvuspb.ReleaseCollectionRequest{
-		DbName: s.dbName, CollectionName: collection,
-	})
-	s.Require().NoError(merr.CheckRPCCall(status, err))
-	s.CheckCollectionCacheReleased(collectionID)
-	status, err = s.Cluster.MilvusClient.LoadCollection(ctx, &milvuspb.LoadCollectionRequest{
-		DbName: s.dbName, CollectionName: collection, ReplicaNumber: 1, LoadFields: campaign.loadFields,
-	})
-	s.Require().NoError(merr.CheckRPCCall(status, err))
-	s.WaitForLoadWithDB(ctx, s.dbName, collection)
-	if s.version == 3 {
-		snapshot := s.parquetReadSnapshot(ctx, collectionID)
-		s.Require().True(snapshot.matches(manifests, s.manifestIdentity(s.currentParquetSegments(ctx, collectionID))))
-	} else {
-		s.assertRawLoadedSegments(ctx, collectionID, segments)
+}
+
+// Keep TestBackup as a real suite method so both -testify.m and the final
+// component of -run select the case before any MiniCluster work.
+type importCaseSuite struct {
+	suite.Suite
+	run       importTarget
+	encrypted bool
+	stage     string
+}
+
+func (s *importCaseSuite) TestBackup() {
+	s.run(s.T(), s.encrypted, s.stage)
+}
+
+func runImportTargets(t *testing.T, protocol int, run importTarget) {
+	for _, target := range []bool{false, true} {
+		stages := []string{"none"}
+		if target {
+			stages = append(stages, "preimport", "import")
+			if protocol == 3 {
+				stages = append(stages, "reshard")
+			}
+		}
+		for _, stage := range stages {
+			t.Run(fmt.Sprintf("target=%t/fault=%s", target, stage), func(t *testing.T) {
+				suite.Run(t, &importCaseSuite{run: run, encrypted: target, stage: stage})
+			})
+		}
 	}
-	s.assertConsumerRows(ctx, collection, expected)
-	s.T().Logf("stage=flush-recovered storage=%d ez=%d collection=%d segments=%v rows=%d fault=%t",
-		s.version, s.ezID, collectionID, ids, rows, s.fault)
 }
 
 type propagationImportSuite struct {
-	rawDataSuite
-	fixture         propagationFixture
+	cmek.RawDataSuite
+	fixture         cmek.PropagationFixture
 	protocol        int
 	sourceEncrypted bool
+	targetEncrypted bool
 }
 
 func (s *propagationImportSuite) setupImport(group *testing.T) {
-	s.fixture.dir = group.TempDir()
+	s.fixture.Dir = group.TempDir()
 	group.Cleanup(func() {
 		if s.Cluster != nil {
 			s.TearDownSuite()
 		}
 	})
-	s.WithMilvusConfig("MILVUS_CMEK_FIXTURE_CONTROL", s.fixture.dir)
+	s.WithMilvusConfig("MILVUS_CMEK_FIXTURE_CONTROL", s.fixture.Dir)
 	s.WithMilvusConfig("dataCoord.import.enableImportV3", strconv.FormatBool(s.protocol == 3))
 	s.WithMilvusConfig("dataCoord.compaction.bumpSchemaVersion.enabled", "true")
 	s.WithMilvusConfig("dataCoord.import.enableIDRangeMsg", "true")
@@ -215,31 +126,7 @@ func (s *propagationImportSuite) setupImport(group *testing.T) {
 	s.WithMilvusConfig("dataCoord.import.scheduleInterval", "0.1")
 	s.WithMilvusConfig("dataCoord.taskCheckInterval", "1")
 	s.WithMilvusConfig("dataCoord.taskRetryBackoffMaxInterval", "2")
-	s.setupRawData(2) // backup input is a real packed-binlog collection
-}
-
-func (s *rawDataSuite) propagationDatabase(ctx context.Context, owner *testing.T, encrypted bool) (string, int64) {
-	name := "propagation_" + funcutil.GenRandomStr()
-	var properties []*commonpb.KeyValuePair
-	if encrypted {
-		properties = []*commonpb.KeyValuePair{
-			{Key: common.EncryptionEnabledKey, Value: "true"},
-			{Key: common.EncryptionRootKeyKey, Value: "fixture-root-key"},
-		}
-	}
-	status, err := s.Cluster.MilvusClient.CreateDatabase(ctx, &milvuspb.CreateDatabaseRequest{DbName: name, Properties: properties})
-	s.Require().NoError(merr.CheckRPCCall(status, err))
-	owner.Cleanup(func() {
-		status, err := s.Cluster.MilvusClient.DropDatabase(context.Background(), &milvuspb.DropDatabaseRequest{DbName: name})
-		s.NoError(merr.CheckRPCCall(status, err))
-	})
-	info, err := s.Cluster.MilvusClient.DescribeDatabase(ctx, &milvuspb.DescribeDatabaseRequest{DbName: name})
-	s.Require().NoError(merr.CheckRPCCall(info, err))
-	if encrypted {
-		return name, info.GetDbID()
-	}
-	s.Require().Empty(propertyValue(info.GetProperties(), common.EncryptionEzIDKey))
-	return name, 0
+	s.SetupRawData(2) // backup input is a real packed-binlog collection
 }
 
 type propagationImportTask struct {
@@ -257,7 +144,7 @@ func (s *propagationImportSuite) stageTasks(ctx context.Context, jobID int64, st
 	}
 	switch {
 	case stage == "preimport" && s.protocol == 2:
-		for _, task := range readPropagationRecords(ctx, &s.rawDataSuite, "datacoord-meta/preimport-task", func() *datapb.PreImportTask { return &datapb.PreImportTask{} }) {
+		for _, task := range cmek.ReadPropagationRecords(ctx, &s.RawDataSuite, "datacoord-meta/preimport-task", func() *datapb.PreImportTask { return &datapb.PreImportTask{} }) {
 			var rows int64
 			for _, stats := range task.GetFileStats() {
 				rows += stats.GetTotalRows()
@@ -265,7 +152,7 @@ func (s *propagationImportSuite) stageTasks(ctx context.Context, jobID int64, st
 			add(task.GetJobID(), task.GetTaskID(), task.GetNodeID(), rows, task.GetState(), task.GetReason())
 		}
 	case stage == "preimport":
-		for _, task := range readPropagationRecords(ctx, &s.rawDataSuite, "datacoord-meta/preimport-v3-task", func() *datapb.PreImportTaskV3 { return &datapb.PreImportTaskV3{} }) {
+		for _, task := range cmek.ReadPropagationRecords(ctx, &s.RawDataSuite, "datacoord-meta/preimport-v3-task", func() *datapb.PreImportTaskV3 { return &datapb.PreImportTaskV3{} }) {
 			var rows int64
 			for _, stats := range task.GetFileStats() {
 				rows += stats.GetTotalRows()
@@ -273,15 +160,15 @@ func (s *propagationImportSuite) stageTasks(ctx context.Context, jobID int64, st
 			add(task.GetJobId(), task.GetTaskId(), task.GetNodeId(), rows, task.GetState(), task.GetReason())
 		}
 	case stage == "reshard":
-		for _, task := range readPropagationRecords(ctx, &s.rawDataSuite, "datacoord-meta/reshard-task", func() *datapb.ReshardTask { return &datapb.ReshardTask{} }) {
+		for _, task := range cmek.ReadPropagationRecords(ctx, &s.RawDataSuite, "datacoord-meta/reshard-task", func() *datapb.ReshardTask { return &datapb.ReshardTask{} }) {
 			add(task.GetJobId(), task.GetTaskId(), task.GetNodeId(), 0, task.GetState(), task.GetReason())
 		}
 	case s.protocol == 2:
-		for _, task := range readPropagationRecords(ctx, &s.rawDataSuite, "datacoord-meta/import-task", func() *datapb.ImportTaskV2 { return &datapb.ImportTaskV2{} }) {
+		for _, task := range cmek.ReadPropagationRecords(ctx, &s.RawDataSuite, "datacoord-meta/import-task", func() *datapb.ImportTaskV2 { return &datapb.ImportTaskV2{} }) {
 			add(task.GetJobID(), task.GetTaskID(), task.GetNodeID(), 0, task.GetState(), task.GetReason())
 		}
 	default:
-		for _, task := range readPropagationRecords(ctx, &s.rawDataSuite, "datacoord-meta/import-task-v3", func() *datapb.ImportTaskV3 { return &datapb.ImportTaskV3{} }) {
+		for _, task := range cmek.ReadPropagationRecords(ctx, &s.RawDataSuite, "datacoord-meta/import-task-v3", func() *datapb.ImportTaskV3 { return &datapb.ImportTaskV3{} }) {
 			add(task.GetJobId(), task.GetTaskId(), task.GetNodeId(), task.GetRows(), task.GetState(), task.GetReason())
 		}
 	}
@@ -292,7 +179,7 @@ type importBackup struct {
 	collectionID, ezID int64
 	files              []*internalpb.ImportFile
 	options            []*commonpb.KeyValuePair
-	expected           map[int64]consumerRow
+	expected           map[int64]cmek.ConsumerRow
 }
 
 func prepareImportBackup(group, first *testing.T, protocol int, sourceEncrypted bool) importTarget {
@@ -306,21 +193,22 @@ func prepareImportBackup(group, first *testing.T, protocol int, sourceEncrypted 
 	return func(t *testing.T, encrypted bool, stage string) {
 		s.SetT(t)
 		t.Cleanup(func() { s.SetT(group) })
-		s.importBackup(backup, encrypted, stage)
+		s.targetEncrypted = encrypted
+		s.importBackup(backup, stage)
 	}
 }
 
 func (s *propagationImportSuite) makeBackup(group *testing.T) importBackup {
 	ctx, cancel := context.WithTimeout(s.Cluster.GetContext(), 9*time.Minute)
 	defer cancel()
-	originalDB, originalEZ := s.dbName, s.ezID
-	defer func() { s.dbName, s.ezID = originalDB, originalEZ }()
-	s.dbName, s.ezID = s.propagationDatabase(ctx, group, s.sourceEncrypted)
-	sourceDB, sourceEZ := s.dbName, s.ezID
-	source := s.prepareRawDataCollectionFor(ctx, group, consumerCampaign("source"))
-	fields, expected := consumerBatch(0, 128, 1)
-	s.insertRawDataBatch(ctx, source, fields, len(expected))
-	sourceSegments := s.flushConsumerCollection(ctx, source)
+	originalDB, originalEZ := s.DBName, s.EZID
+	defer func() { s.DBName, s.EZID = originalDB, originalEZ }()
+	s.DBName, s.EZID = s.PropagationDatabase(ctx, group, s.sourceEncrypted)
+	sourceDB, sourceEZ := s.DBName, s.EZID
+	source := s.PrepareRawDataCollectionFor(ctx, group, cmek.ConsumerCampaign("source"))
+	fields, expected := cmek.ConsumerBatch(0, 128, 1)
+	s.InsertRawDataBatch(ctx, source, fields, len(expected))
+	sourceSegments := s.FlushConsumerCollection(ctx, source)
 	s.WaitForIndexBuiltWithDB(ctx, sourceDB, source.GetCollectionName(), "float_vector")
 	s.inspectPropagationV2(ctx, sourceSegments, source.GetCollectionID(), sourceEZ)
 	options := []*commonpb.KeyValuePair{{Key: "backup", Value: "true"}, {Key: importutilv2.StorageVersion, Value: "2"}}
@@ -338,16 +226,16 @@ func (s *propagationImportSuite) makeBackup(group *testing.T) importBackup {
 	return importBackup{collectionID: source.GetCollectionID(), ezID: sourceEZ, files: files, options: options, expected: expected}
 }
 
-func (s *propagationImportSuite) importBackup(backup importBackup, targetEncrypted bool, faultStage string) {
+func (s *propagationImportSuite) importBackup(backup importBackup, faultStage string) {
 	ctx, cancel := context.WithTimeout(s.Cluster.GetContext(), 9*time.Minute)
 	defer cancel()
-	defer s.fixture.restore(s.T())
-	originalDB, originalEZ := s.dbName, s.ezID
-	defer func() { s.dbName, s.ezID = originalDB, originalEZ }()
-	s.dbName, s.ezID = s.propagationDatabase(ctx, s.T(), targetEncrypted)
-	target := s.prepareRawDataCollection(ctx, consumerCampaign("target"))
+	defer s.fixture.Restore(s.T())
+	originalDB, originalEZ := s.DBName, s.EZID
+	defer func() { s.DBName, s.EZID = originalDB, originalEZ }()
+	s.DBName, s.EZID = s.PropagationDatabase(ctx, s.T(), s.targetEncrypted)
+	target := s.PrepareRawDataCollection(ctx, cmek.ConsumerCampaign("target"))
 	collectionID := target.GetCollectionID()
-	nodeID := s.coldDataNode(s.fixture)
+	nodeID := s.ColdDataNode(s.fixture)
 	stages := []string{"preimport", "import"}
 	if s.protocol == 3 {
 		stages = []string{"preimport", "reshard", "import"}
@@ -356,8 +244,8 @@ func (s *propagationImportSuite) importBackup(backup importBackup, targetEncrypt
 	if s.protocol == 3 {
 		callers["import"] = "(*importTaskV3).CreateTaskOnWorker"
 	}
-	stageFault := func(stage string) keyFaultControl {
-		return keyFaultControl{Role: "mixcoord", EZID: s.ezID, CollectionID: collectionID, Operation: "unsafe", Caller: callers[stage]}
+	stageFault := func(stage string) cmek.KeyFaultControl {
+		return cmek.KeyFaultControl{Role: "mixcoord", EZID: s.EZID, CollectionID: collectionID, Operation: "unsafe", Caller: callers[stage]}
 	}
 	// With event-driven Import V3 dispatch, stage i+1 is enqueued immediately
 	// once stage i finishes. When target encryption is active, pre-arming the
@@ -365,24 +253,24 @@ func (s *propagationImportSuite) importBackup(backup importBackup, targetEncrypt
 	// until the test finishes assertions and swaps in a cold DataNode. On
 	// protocol 3 with an unencrypted target, no target key is ever registered
 	// and only reshard reads the source, so a single cold DataNode suffices.
-	replaceBetweenStages := targetEncrypted || s.protocol == 2
+	replaceBetweenStages := s.targetEncrypted || s.protocol == 2
 	armNextStageGate := func(stageIdx int) {
-		if !targetEncrypted {
+		if !s.targetEncrypted {
 			return
 		}
 		if stageIdx+1 < len(stages) {
-			s.fixture.setFault(s.T(), stageFault(stages[stageIdx+1]))
+			s.fixture.SetFault(s.T(), stageFault(stages[stageIdx+1]))
 		} else {
-			s.fixture.restore(s.T())
+			s.fixture.Restore(s.T())
 		}
 	}
 	if faultStage == "preimport" {
-		s.fixture.setFault(s.T(), stageFault("preimport"))
+		s.fixture.SetFault(s.T(), stageFault("preimport"))
 	} else {
 		armNextStageGate(0)
 	}
 	response, err := s.Cluster.ProxyClient.ImportV2(ctx, &internalpb.ImportRequest{
-		DbName: s.dbName, CollectionName: target.GetCollectionName(),
+		DbName: s.DBName, CollectionName: target.GetCollectionName(),
 		PartitionName: paramtable.Get().CommonCfg.DefaultPartitionName.GetValue(),
 		Files:         backup.files, Options: backup.options,
 	})
@@ -392,22 +280,22 @@ func (s *propagationImportSuite) importBackup(backup importBackup, targetEncrypt
 	prefixes := []string{fmt.Sprintf("insert_log/%d", collectionID), fmt.Sprintf("stats_log/%d", collectionID), fmt.Sprintf("import_v3/%d", jobID)}
 	for i, stage := range stages {
 		if i > 0 && replaceBetweenStages {
-			s.stopDataNodes()
+			s.StopDataNodes()
 			for _, task := range s.stageTasks(ctx, jobID, stage) {
 				s.Require().LessOrEqual(task.nodeID, int64(0), "stage %s was dispatched before cold-node replacement", stage)
 				s.Require().NotEqual(datapb.ImportTaskStateV2_Completed, task.state)
 			}
-			nodeID = s.startColdDataNode(s.fixture)
+			nodeID = s.StartColdDataNode(s.fixture)
 			if stage != faultStage {
 				armNextStageGate(i)
 			}
 		}
 		var blocked map[int64]propagationImportTask
 		if stage == faultStage {
-			before := s.objectSnapshot(ctx, prefixes...)
-			s.fixture.waitForRetry(s.T(), stageFault(stage), func() {
-				s.Require().True(maps.Equal(before, s.objectSnapshot(ctx, prefixes...)), "unavailable key produced target output")
-				s.fixture.assertNotRegistered(s.T(), nodeID, s.ezID)
+			before := s.ObjectSnapshot(ctx, prefixes...)
+			s.fixture.WaitForRetry(s.T(), stageFault(stage), func() {
+				s.Require().True(maps.Equal(before, s.ObjectSnapshot(ctx, prefixes...)), "unavailable key produced target output")
+				s.fixture.AssertNotRegistered(s.T(), nodeID, s.EZID)
 				blocked = s.stageTasks(ctx, jobID, stage)
 				for _, task := range blocked {
 					s.Require().LessOrEqual(task.nodeID, int64(0))
@@ -452,17 +340,17 @@ func (s *propagationImportSuite) importBackup(backup importBackup, targetEncrypt
 			}
 		}
 		if s.sourceEncrypted && (stage == "preimport" && s.protocol == 2 || stage == "reshard" || stage == "import" && s.protocol == 2) {
-			s.fixture.assertCppCipherOperation(s.T(), nodeID, backup.ezID, backup.collectionID, "read_keyset")
-			if backup.ezID != s.ezID {
-				s.fixture.assertNotRegistered(s.T(), nodeID, backup.ezID)
+			s.fixture.AssertCppCipherOperation(s.T(), nodeID, backup.ezID, backup.collectionID, "read_keyset")
+			if backup.ezID != s.EZID {
+				s.fixture.AssertNotRegistered(s.T(), nodeID, backup.ezID)
 			}
 		}
-		if targetEncrypted && stage != "preimport" {
-			s.fixture.assertNativeCipherOperation(s.T(), nodeID, s.ezID, collectionID, "write_keyset")
+		if s.targetEncrypted && stage != "preimport" {
+			s.fixture.AssertNativeCipherOperation(s.T(), nodeID, s.EZID, collectionID, "write_keyset")
 			if stage == "import" && s.protocol == 3 {
 				// The final writer also opens encrypted reshard fragments with
 				// the target keyset in this same cold DataNode process.
-				s.fixture.assertNativeCipherOperation(s.T(), nodeID, s.ezID, collectionID, "read_keyset")
+				s.fixture.AssertNativeCipherOperation(s.T(), nodeID, s.EZID, collectionID, "read_keyset")
 			}
 		}
 		if stage == "reshard" {
@@ -470,12 +358,12 @@ func (s *propagationImportSuite) importBackup(backup importBackup, targetEncrypt
 		}
 	}
 	s.Require().Eventually(func() bool {
-		progress, err := s.Cluster.ProxyClient.GetImportProgress(ctx, &internalpb.GetImportProgressRequest{DbName: s.dbName, JobID: response.GetJobID()})
+		progress, err := s.Cluster.ProxyClient.GetImportProgress(ctx, &internalpb.GetImportProgressRequest{DbName: s.DBName, JobID: response.GetJobID()})
 		s.Require().NoError(merr.CheckRPCCall(progress, err))
 		s.Require().NotEqual(internalpb.ImportJobState_Failed, progress.GetState(), progress.GetReason())
 		return progress.GetState() == internalpb.ImportJobState_Completed
 	}, 2*time.Minute, 200*time.Millisecond)
-	segments, err := s.Cluster.ShowSegmentsWithDB(s.dbName, target.GetCollectionName())
+	segments, err := s.Cluster.ShowSegmentsWithDB(s.DBName, target.GetCollectionName())
 	s.Require().NoError(err)
 	var outputs []*datapb.SegmentInfo
 	var rows int64
@@ -486,49 +374,35 @@ func (s *propagationImportSuite) importBackup(backup importBackup, targetEncrypt
 		}
 	}
 	s.Require().Equal(int64(len(backup.expected)), rows)
-	s.inspectPropagationV2(ctx, outputs, collectionID, s.ezID)
-	s.WaitForIndexBuiltWithDB(ctx, s.dbName, target.GetCollectionName(), "float_vector")
-	status, err := s.Cluster.MilvusClient.ReleaseCollection(ctx, &milvuspb.ReleaseCollectionRequest{DbName: s.dbName, CollectionName: target.GetCollectionName()})
+	s.inspectPropagationV2(ctx, outputs, collectionID, s.EZID)
+	s.WaitForIndexBuiltWithDB(ctx, s.DBName, target.GetCollectionName(), "float_vector")
+	status, err := s.Cluster.MilvusClient.ReleaseCollection(ctx, &milvuspb.ReleaseCollectionRequest{DbName: s.DBName, CollectionName: target.GetCollectionName()})
 	s.Require().NoError(merr.CheckRPCCall(status, err))
 	s.CheckCollectionCacheReleased(collectionID)
-	status, err = s.Cluster.MilvusClient.LoadCollection(ctx, &milvuspb.LoadCollectionRequest{DbName: s.dbName, CollectionName: target.GetCollectionName()})
+	status, err = s.Cluster.MilvusClient.LoadCollection(ctx, &milvuspb.LoadCollectionRequest{DbName: s.DBName, CollectionName: target.GetCollectionName()})
 	s.Require().NoError(merr.CheckRPCCall(status, err))
-	s.WaitForLoadWithDB(ctx, s.dbName, target.GetCollectionName())
-	s.assertRawLoadedSegments(ctx, collectionID, outputs)
-	s.assertConsumerRows(ctx, target.GetCollectionName(), backup.expected)
+	s.WaitForLoadWithDB(ctx, s.DBName, target.GetCollectionName())
+	s.AssertRawLoadedSegments(ctx, collectionID, outputs)
+	s.AssertConsumerRows(ctx, target.GetCollectionName(), backup.expected)
 }
 
-func (s *rawDataSuite) inspectPropagationV2(ctx context.Context, segments []*datapb.SegmentInfo, collectionID, ezID int64) {
+func (s *propagationImportSuite) inspectPropagationV2(ctx context.Context, segments []*datapb.SegmentInfo, collectionID, ezID int64) {
 	objects, err := inspector.LocateRawDataV2(s.Cluster.RootPath(), segments)
 	s.Require().NoError(err)
 	s.Require().NotEmpty(objects)
 	for _, object := range objects {
-		s.inspectPropagationParquet(ctx, object.Path, collectionID, ezID)
-	}
-}
-
-func (s *rawDataSuite) inspectPropagationParquet(ctx context.Context, object string, collectionID, ezID int64) {
-	raw, err := s.Cluster.ChunkManager.Read(ctx, object)
-	s.Require().NoError(err)
-	if ezID != 0 {
-		_, err = inspector.InspectEncryptedParquet(raw, ezID, collectionID)
-		s.Require().NoError(err, object)
-	} else {
-		table, err := inspector.ReadEncryptedParquet(raw, nil)
-		s.Require().NoError(err, "plaintext target must be readable without any key: %s", object)
-		s.Require().Positive(table.NumRows())
-		table.Release()
+		s.InspectPropagationParquet(ctx, object.Path, collectionID, ezID)
 	}
 }
 
 // The completed task's manifest is authoritative for the full fragment set;
 // storage enumeration also catches files that were never published there.
 func (s *propagationImportSuite) inspectReshardFragments(ctx context.Context, jobID, collectionID, expectedRows int64, completed map[int64]propagationImportTask) {
-	objects := s.objectSnapshot(ctx, metautil.BuildImportV3JobPath(jobID))
+	objects := s.ObjectSnapshot(ctx, metautil.BuildImportV3JobPath(jobID))
 	s.Require().NotEmpty(objects, "snapshot must include reshard outputs in the cluster's storage root")
 	fragments := make(map[string]struct{})
 	var rows int64
-	for _, task := range readPropagationRecords(ctx, &s.rawDataSuite, "datacoord-meta/reshard-task", func() *datapb.ReshardTask { return &datapb.ReshardTask{} }) {
+	for _, task := range cmek.ReadPropagationRecords(ctx, &s.RawDataSuite, "datacoord-meta/reshard-task", func() *datapb.ReshardTask { return &datapb.ReshardTask{} }) {
 		if task.GetJobId() != jobID {
 			continue
 		}
@@ -546,7 +420,7 @@ func (s *propagationImportSuite) inspectReshardFragments(ctx context.Context, jo
 			s.Require().Positive(fragment.GetRows())
 			fragments[fragment.GetPath()] = struct{}{}
 			rows += fragment.GetRows()
-			s.inspectPropagationParquet(ctx, fragment.GetPath(), collectionID, s.ezID)
+			s.InspectPropagationParquet(ctx, fragment.GetPath(), collectionID, s.EZID)
 		}
 	}
 	s.Require().NotEmpty(fragments)

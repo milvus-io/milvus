@@ -111,14 +111,103 @@ func TestCoreInitWithEtcd(t *testing.T) {
 	require.NoError(t, err)
 }
 
+func TestAllocatorsDuringMetadataRecovery(t *testing.T) {
+	client := newIsolatedEtcdClient(t)
+	core, err := NewCore(t.Context())
+	require.NoError(t, err)
+	defer core.cancel()
+	core.SetEtcdClient(client)
+	tsReq := &rootcoordpb.AllocTimestampRequest{Count: 2}
+	idReq := &rootcoordpb.AllocIDRequest{Count: 3}
+	checkNotReady := func() {
+		ts, err := core.AllocTimestamp(t.Context(), tsReq)
+		require.NoError(t, err)
+		require.ErrorIs(t, merr.Error(ts.GetStatus()), merr.ErrServiceNotReady)
+		id, err := core.AllocID(t.Context(), idReq)
+		require.NoError(t, err)
+		require.ErrorIs(t, merr.Error(id.GetStatus()), merr.ErrServiceNotReady)
+	}
+	checkNotReady()
+
+	// Exercise the real allocators while the catalog is still unavailable.
+	recovery := mockey.Mock((*Core).initMetaTable).To(func(c *Core, ctx context.Context) error {
+		require.Equal(t, commonpb.StateCode_Initializing, c.GetStateCode())
+		select {
+		case <-c.AllocatorsReady():
+		default:
+			t.Fatal("allocators not published before metadata recovery")
+		}
+		ts, err := c.AllocTimestamp(ctx, tsReq)
+		require.NoError(t, err)
+		require.NoError(t, merr.Error(ts.GetStatus()))
+		require.Equal(t, tsReq.Count, ts.Count)
+		physical, _ := tsoutil.ParseTS(ts.Timestamp)
+		require.Eventually(t, func() bool {
+			next, err := c.AllocTimestamp(ctx, tsReq)
+			if err != nil || merr.Error(next.GetStatus()) != nil {
+				return false
+			}
+			now, _ := tsoutil.ParseTS(next.Timestamp)
+			return now.After(physical)
+		}, 2*time.Second, 10*time.Millisecond)
+
+		id, err := c.AllocID(ctx, idReq)
+		require.NoError(t, err)
+		require.NoError(t, merr.Error(id.GetStatus()))
+		require.Equal(t, idReq.Count, id.Count)
+		require.Positive(t, id.ID)
+		return context.DeadlineExceeded
+	}).Build()
+	defer recovery.UnPatch()
+	require.ErrorIs(t, core.Init(), context.DeadlineExceeded)
+	require.Nil(t, core.scheduler)
+	require.ErrorIs(t, core.ctx.Err(), context.Canceled)
+	checkNotReady()
+}
+
+func TestAllocatorsRejectCanceledCore(t *testing.T) {
+	// RootCoord can already be healthy while MixCoord is still recovering.
+	core := newTestCore(withHealthyCode(), withTsoAllocator(newMockTsoAllocator()), withIDAllocator(newMockIDAllocator()))
+	ctx, cancel := context.WithCancel(t.Context())
+	core.ctx = ctx
+	cancel()
+
+	ts, err := core.AllocTimestamp(t.Context(), &rootcoordpb.AllocTimestampRequest{Count: 1})
+	require.NoError(t, err)
+	require.ErrorIs(t, merr.Error(ts.GetStatus()), merr.ErrServiceNotReady)
+	require.True(t, ts.GetStatus().GetRetriable())
+	id, err := core.AllocID(t.Context(), &rootcoordpb.AllocIDRequest{Count: 1})
+	require.NoError(t, err)
+	require.ErrorIs(t, merr.Error(id.GetStatus()), merr.ErrServiceNotReady)
+	require.True(t, id.GetStatus().GetRetriable())
+}
+
+func TestAllocTimestampCanceledDuringBlock(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	alloc := newMockTsoAllocator()
+	now := time.Now()
+	alloc.GetLastSavedTimeF = func() time.Time {
+		cancel()
+		return now
+	}
+	core := newTestCore(withHealthyCode(), withTsoAllocator(alloc))
+	core.ctx = ctx
+	ts, err := core.AllocTimestamp(t.Context(), &rootcoordpb.AllocTimestampRequest{
+		Count: 1, BlockTimestamp: tsoutil.ComposeTSByTime(now.Add(time.Second)),
+	})
+	require.NoError(t, err)
+	require.ErrorIs(t, merr.Error(ts.GetStatus()), merr.ErrServiceNotReady)
+}
+
 func TestCoreInitStopsBeforeScheduling(t *testing.T) {
-	for failure, name := range []string{"ID allocator", "TSO allocator", "metadata"} {
+	for failure, name := range []string{"ID allocator", "TSO allocator"} {
 		t.Run(name, func(t *testing.T) {
 			core, err := NewCore(t.Context())
 			require.NoError(t, err)
 			defer core.cancel()
 			mockey.PatchConvey("propagate startup failure", t, func() {
-				for i, step := range []func(*Core, context.Context) error{(*Core).initIDAllocator, (*Core).initTSOAllocator, (*Core).initMetaTable} {
+				for i, step := range []func(*Core, context.Context) error{(*Core).initIDAllocator, (*Core).initTSOAllocator} {
 					if i == failure {
 						mockey.Mock(step).Return(context.DeadlineExceeded).Build()
 						break
@@ -127,6 +216,11 @@ func TestCoreInitStopsBeforeScheduling(t *testing.T) {
 				}
 				require.ErrorIs(t, core.initInternal(), context.DeadlineExceeded)
 				require.Nil(t, core.scheduler)
+				select {
+				case <-core.AllocatorsReady():
+					t.Fatal("failed allocator initialization published readiness")
+				default:
+				}
 			})
 		})
 	}

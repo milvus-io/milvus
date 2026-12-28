@@ -71,7 +71,7 @@ func runMain(args []string) int {
 		return superviseSubprocess(subArgs, profileEnv, defaultCleanChildSession)
 	}
 
-	if err := runMilvus(args); err != nil {
+	if err := runMilvus(args, os.Stdout); err != nil {
 		return 1
 	}
 	return 0

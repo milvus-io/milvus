@@ -276,6 +276,31 @@ fn test_mapping_char_filter_single_character_expansion_uses_full_source_span() {
 }
 
 #[test]
+fn test_chained_mapping_restores_source_offsets_after_partial_deletion() {
+    let params = r#"{
+        "char_filter": [
+            {"type":"mapping", "mappings":["x=>ab", "中=>cd"]},
+            {"type":"mapping", "mappings":["a=>", "b=>x", "c=>", "d=>猫"]}
+        ],
+        "tokenizer":"standard"
+    }"#;
+    let mut analyzer = create_analyzer(params, "").unwrap();
+    // Both parts of each expansion refer to the same source character.
+    // Deleting the first part must not shift the second or the suffix.
+    let input = "x 中 ABC";
+    let mut stream = analyzer.token_stream(input);
+    for (term, start, end, source) in [("x", 0, 1, "x"), ("猫", 2, 5, "中"), ("ABC", 6, 9, "ABC")]
+    {
+        assert!(stream.advance());
+        let token = stream.token();
+        assert_eq!(token.text, term);
+        assert_eq!((token.offset_from, token.offset_to), (start, end));
+        assert_eq!(&input[token.offset_from..token.offset_to], source);
+    }
+    assert!(!stream.advance());
+}
+
+#[test]
 fn test_mapping_char_filter_boundary_mode_preserves_character_boundaries() {
     let params = r#"{
         "char_filter": [

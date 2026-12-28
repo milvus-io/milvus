@@ -20,10 +20,12 @@ import (
 	"context"
 	"time"
 
+	"github.com/pingcap/failpoint"
 	"github.com/samber/lo"
 
 	"github.com/milvus-io/milvus/internal/querynodev2/segments/state"
 	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/internal/util/pklookupfixture"
 	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -149,6 +151,15 @@ func (p *NativeLoad) Execute(ctx context.Context, cm storage.ChunkManager, loadD
 			if err := loadDelta(ctx, p.read.parent); err != nil {
 				return err
 			}
+			failpoint.Inject("rejectPKLookupLoad", func(value failpoint.Value) {
+				for _, index := range p.info.GetIndexInfos() {
+					if pklookupfixture.RejectLoad(value, pklookupfixture.LoadIdentity{
+						Collection: p.info.GetCollectionID(), Segment: p.info.GetSegmentID(), Index: index.GetIndexID(), Build: index.GetBuildID(), Version: index.GetIndexVersion(),
+					}, p.info.GetManifestPath()) {
+						failpoint.Return(merr.WrapErrServiceUnavailableMsg("injected lookup load failure for segment %d", p.info.GetSegmentID()))
+					}
+				}
+			})
 			// TODO: Bound native scratch by the admitted limits. Growing the
 			// executor during delta replay can increase the number of mmap writers.
 			if err := p.plan.Execute(ctx); err != nil {

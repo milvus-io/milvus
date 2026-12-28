@@ -21,6 +21,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus/pkg/v3/kv"
@@ -243,4 +244,65 @@ func TestCatalog_WalkSnapshotPayloads_ResumeAfterTimeout(t *testing.T) {
 		require.Equal(t, keys, seen)
 	}
 	require.Equal(t, []string{"", keys[1], keys[1], keys[3]}, paged.cursors)
+}
+
+func TestCatalog_ReplaceSnapshotCAS(t *testing.T) {
+	ctx := t.Context()
+	legacy := &datapb.SnapshotInfo{CollectionId: 100, Id: 1, Name: "cut", State: datapb.SnapshotState_SnapshotStateCommitted}
+	retiring := &datapb.SnapshotInfo{CollectionId: 100, Id: 1, Name: "cut", State: datapb.SnapshotState_SnapshotStateDeleting}
+	pending := &datapb.SnapshotInfo{CollectionId: 100, Id: 2, Name: "cut", State: datapb.SnapshotState_SnapshotStatePending}
+	committed := &datapb.SnapshotInfo{CollectionId: 100, Id: 2, Name: "cut", State: datapb.SnapshotState_SnapshotStateCommitted, Replicable: true}
+	encode := func(info *datapb.SnapshotInfo) string {
+		value, err := marshalSnapshotInfo(info)
+		require.NoError(t, err)
+		return string(value)
+	}
+	oldKey, key := buildSnapshotKey(100, 1), buildSnapshotKey(100, 2)
+	for _, inline := range []bool{false, true} {
+		expected := pending
+		condition := predicates.ValueEqual(key, encode(pending))
+		var payload []byte
+		saves := map[string]string{oldKey: encode(retiring), key: encode(committed)}
+		if inline {
+			expected = nil
+			payload = []byte("data")
+			condition = predicates.KeyNotExist(key)
+			saves[buildSnapshotPayloadKey(100, 2)] = string(payload)
+		}
+		calls := 0
+		cat := NewCatalog(&fakeSnapshotPayloadKV{onMulti: func(ctx context.Context, got map[string]string, removes []string, preds ...predicates.Predicate) error {
+			calls++
+			require.Equal(t, saves, got)
+			require.Empty(t, removes)
+			require.Equal(t, []predicates.Predicate{predicates.ValueEqual(oldKey, encode(legacy)), condition}, preds)
+			return nil
+		}}, "")
+		require.NoError(t, cat.ReplaceSnapshotCAS(ctx, legacy, retiring, expected, committed, payload))
+		require.Equal(t, 1, calls)
+	}
+
+	backend := newCatalogCompactionTargetMemoryKV()
+	catalog := NewCatalog(backend, "")
+	legacy.PinIds = []int64{11, 12}
+	legacy.PinExpireAtMs = map[int64]int64{11: 10, 12: 20}
+	// An earlier generic catalog may have serialized map entries in reverse order.
+	part := &datapb.SnapshotInfo{PinExpireAtMs: map[int64]int64{12: 20}}
+	first := encode(part)
+	part.PinExpireAtMs = map[int64]int64{11: 10}
+	wire := first + encode(part) + encode(&datapb.SnapshotInfo{Id: 1, CollectionId: 100, Name: "cut", State: legacy.State, PinIds: legacy.PinIds})
+	require.NoError(t, backend.Save(ctx, oldKey, wire))
+	actual, err := catalog.snapshotCompareBytes(ctx, legacy)
+	require.NoError(t, err)
+	require.Equal(t, wire, string(actual))
+	legacy.PinExpireAtMs[11]++
+	require.True(t, errors.Is(catalog.ReplaceSnapshotCAS(ctx, legacy, retiring, pending, committed, nil), predicates.ErrNotMet))
+	legacy.PinExpireAtMs[11]--
+	require.True(t, errors.Is(catalog.ReplaceSnapshotCAS(ctx, legacy, retiring, pending, committed, nil), predicates.ErrNotMet))
+	require.NoError(t, catalog.SaveSnapshot(ctx, pending))
+	require.NoError(t, catalog.ReplaceSnapshotCAS(ctx, legacy, retiring, pending, committed, nil))
+	for k, v := range map[string]string{key: encode(committed), oldKey: encode(retiring)} {
+		value, err := backend.Load(ctx, k)
+		require.NoError(t, err)
+		require.Equal(t, v, value)
+	}
 }

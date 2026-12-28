@@ -49,6 +49,8 @@ import (
 	"github.com/milvus-io/milvus/internal/parser/planparserv2"
 	"github.com/milvus-io/milvus/internal/proxy/accesslog"
 	"github.com/milvus-io/milvus/internal/proxy/connection"
+	"github.com/milvus-io/milvus/internal/proxy/dml"
+	"github.com/milvus-io/milvus/internal/proxy/metacache"
 	"github.com/milvus-io/milvus/internal/proxy/privilege"
 	"github.com/milvus-io/milvus/internal/proxy/replicate"
 	"github.com/milvus-io/milvus/internal/proxy/taskmodel"
@@ -2557,11 +2559,6 @@ func (node *Proxy) Upsert(ctx context.Context, request *milvuspb.UpsertRequest) 
 	if err := it.WaitToFinish(); err != nil {
 		mlog.Warn(context.TODO(), "Failed to execute insert task in task scheduler",
 			mlog.Err(err))
-		// Not every error case changes the status internally
-		// change status there to handle it
-		if it.Result().GetStatus().GetErrorCode() == commonpb.ErrorCode_Success {
-			it.Result().Status = merr.Status(err)
-		}
 
 		numRows := request.NumRows
 		errIndex := make([]uint32, numRows)
@@ -2623,6 +2620,57 @@ func (node *Proxy) Upsert(ctx context.Context, request *milvuspb.UpsertRequest) 
 
 	mlog.Debug(context.TODO(), "Finish processing upsert request in Proxy")
 	return it.Result(), nil
+}
+
+// Update accepts one literal assignment set for a list of primary keys.
+func (node *Proxy) Update(ctx context.Context, request *milvuspb.UpdateRequest) (*milvuspb.MutationResult, error) {
+	ctx, sp := otel.Tracer(typeutil.ProxyRole).Start(ctx, "Proxy-Update")
+	defer sp.End()
+
+	metrics.GetStats(ctx).
+		SetNodeID(paramtable.GetNodeID()).
+		SetInboundLabel(metrics.UpdateLabel).
+		SetDatabaseName(request.GetDbName()).
+		SetCollectionName(request.GetCollectionName())
+
+	if !paramtable.Get().ProxyCfg.PKUpdateEnabled.GetAsBool() {
+		return failedMutationResult(merr.Wrap(merr.ErrServiceUnimplemented, "PK-update admission is disabled (proxy.pkUpdate.enabled=false)")), nil
+	}
+	if err := merr.CheckHealthy(node.GetStateCode()); err != nil {
+		return failedMutationResult(err), nil
+	}
+	tr := timerecord.NewTimeRecorder("Update")
+	task := dml.NewUpdateTask(ctx, node.GetMetaCache(), request)
+	reporting := node.requestUsage()
+	if reporting.collectWrite {
+		task.EnableWriteUsage()
+	}
+	if err := node.sched.DmQueue.Enqueue(task); err != nil {
+		mlog.Warn(ctx, "Failed to enqueue update task", mlog.FieldCollectionName(request.GetCollectionName()), mlog.Err(err))
+		return failedMutationResult(err), nil
+	}
+	if err := task.WaitToFinish(); err != nil {
+		mlog.Warn(ctx, "Failed to execute update task", mlog.FieldCollectionName(request.GetCollectionName()), mlog.Err(err))
+		return failedMutationResult(err), nil
+	}
+	result := task.Result()
+
+	requestSize := proto.Size(request)
+	rateCol.Add(internalpb.RateType_DMLInsert.String(), float64(requestSize))
+
+	dbName := request.GetDbName()
+	nodeID := paramtable.GetStringNodeID()
+	// Report the same submitted PK count as the successful Update response.
+	report := map[string]any{
+		hookutil.RequestDataSizeKey: requestSize,
+		hookutil.SuccessCntKey:      result.GetUpdateCnt(),
+		hookutil.FailCntKey:         len(result.GetErrIndex()),
+	}
+	reporting.reportMutation(ctx, result.GetStatus(), hookutil.OpTypeUpdate, dbName, report, mutationUsage{writeBytes: task.WriteBytes()})
+	metrics.ProxyUpdateKeys.WithLabelValues(nodeID).Add(float64(result.GetUpdateCnt()))
+	metrics.ProxyMutationLatency.WithLabelValues(nodeID, metrics.UpdateLabel, dbName, request.GetCollectionName()).
+		Observe(float64(tr.ElapseSpan().Milliseconds()))
+	return result, nil
 }
 
 func GetCollectionRateSubLabel(req any) string {
@@ -6424,20 +6472,21 @@ func DeregisterSubLabel(subLabel string) {
 func (node *Proxy) RegisterRestRouter(router gin.IRouter) {
 	// Routes that read coordinator metrics report cluster-wide data and can
 	// select other metrics actions through their query parameters, so all of
-	// them need the grant GetMetrics needs.
+	// them need the grant GetMetrics needs. The connected clients and slow
+	// query routes report every user's entries, so they need it as well.
 	diagnosticsAuth := ConsoleDiagnosticsAuthMiddleware()
 
 	// Cluster request that executed by proxy
 	router.GET(http.ClusterInfoPath, diagnosticsAuth, getClusterInfo(node))
 	router.GET(http.ClusterConfigsPath, getProjectedConfigs(paramtable.Get().GetConfigsView))
-	router.GET(http.ClusterClientsPath, getConnectedClients)
+	router.GET(http.ClusterClientsPath, diagnosticsAuth, getConnectedClients)
 	router.GET(http.ClusterDependenciesPath, getDependencies)
 
 	// Hook request that executed by proxy
 	router.GET(http.HookConfigsPath, getProjectedConfigs(paramtable.GetHookParams().GetAll))
 
 	// Slow query request that executed by proxy
-	router.GET(http.SlowQueryPath, getSlowQuery(node))
+	router.GET(http.SlowQueryPath, diagnosticsAuth, getSlowQuery(node))
 
 	// QueryCoord requests that are forwarded from proxy
 	router.GET(http.QCTargetPath, diagnosticsAuth, getQueryComponentMetrics(node, metricsinfo.TargetKey))
@@ -6661,6 +6710,42 @@ func (node *Proxy) RunAnalyzer(ctx context.Context, req *milvuspb.RunAnalyzerReq
 			Tokenize: &streamingpb.TokenizeOptions{WithDetail: req.GetWithDetail(), WithHash: req.GetWithHash()},
 		},
 	}
+	var cache Cache
+	var collectionID int64
+	var routeUpdateTS uint64
+	var candidateChannels []string
+	bindFieldAnalyzer := func(info *collectionInfo) error {
+		fieldID, exists := info.Schema.MapFieldID(req.GetFieldName())
+		if !exists {
+			return merr.WrapErrAsInputError(merr.WrapErrFieldNotFound(req.GetFieldName()))
+		}
+		candidates := info.PreferredVChannels()
+		if len(candidates) == 0 {
+			return merr.WrapErrServiceNotReadyMsg("collection has no analyzer channel")
+		}
+		candidateChannels = candidates
+		routeUpdateTS = info.UpdateTimestamp
+		request.Source = &streamingpb.StreamingNodeRunAnalyzerRequest_FieldAnalyzer{FieldAnalyzer: &streamingpb.StreamingFieldAnalyzer{
+			CollectionId: collectionID, Vchannel: candidates[0], FieldId: fieldID, AnalyzerNames: req.GetAnalyzerNames(),
+		}}
+		return nil
+	}
+	runAnalyzerWithSiblingFailover := func() (*streamingpb.StreamingNodeRunAnalyzerResponse, error) {
+		if len(candidateChannels) == 0 {
+			return streaming.WAL().AnalyzerClient().RunAnalyzer(ctx, request)
+		}
+		var resp *streamingpb.StreamingNodeRunAnalyzerResponse
+		var runErr error
+		for _, vc := range candidateChannels {
+			request.GetFieldAnalyzer().Vchannel = vc
+			resp, runErr = streaming.WAL().AnalyzerClient().RunAnalyzer(ctx, request)
+			if !metacache.IsSplitRefusalError(runErr) {
+				return resp, runErr
+			}
+		}
+		return nil, runErr
+	}
+
 	if req.GetCollectionName() == "" {
 		request.Source = &streamingpb.StreamingNodeRunAnalyzerRequest_InlineAnalyzer{
 			InlineAnalyzer: &streamingpb.StreamingInlineAnalyzer{AnalyzerParams: req.GetAnalyzerParams()},
@@ -6669,29 +6754,36 @@ func (node *Proxy) RunAnalyzer(ctx context.Context, req *milvuspb.RunAnalyzerReq
 		if err := validateRunAnalyzer(req); err != nil {
 			return &milvuspb.RunAnalyzerResponse{Status: merr.Status(merr.WrapErrAsInputError(err))}, nil
 		}
-		cache := node.GetMetaCache()
-		id, err := cache.GetCollectionID(ctx, req.GetDbName(), req.GetCollectionName())
+		cache = node.GetMetaCache()
+		var err error
+		collectionID, err = cache.GetCollectionID(ctx, req.GetDbName(), req.GetCollectionName())
 		if err != nil {
 			return &milvuspb.RunAnalyzerResponse{Status: merr.Status(err)}, nil
 		}
 		// Resolve by ID so drop/recreate cannot redirect this request to a new collection.
-		info, err := cache.GetCollectionInfo(ctx, req.GetDbName(), "", id)
+		info, err := cache.GetCollectionInfo(ctx, req.GetDbName(), "", collectionID)
 		if err != nil {
 			return &milvuspb.RunAnalyzerResponse{Status: merr.Status(err)}, nil
 		}
-		fieldID, exists := info.Schema.MapFieldID(req.GetFieldName())
-		if !exists {
-			return &milvuspb.RunAnalyzerResponse{Status: merr.Status(merr.WrapErrAsInputError(merr.WrapErrFieldNotFound(req.GetFieldName())))}, nil
+		if err := bindFieldAnalyzer(info); err != nil {
+			return &milvuspb.RunAnalyzerResponse{Status: merr.Status(err)}, nil
 		}
-		if len(info.VChannels) == 0 {
-			return &milvuspb.RunAnalyzerResponse{Status: merr.Status(merr.WrapErrServiceNotReadyMsg("collection has no analyzer channel"))}, nil
-		}
-		request.Source = &streamingpb.StreamingNodeRunAnalyzerRequest_FieldAnalyzer{FieldAnalyzer: &streamingpb.StreamingFieldAnalyzer{
-			CollectionId: id, Vchannel: info.VChannels[0], FieldId: fieldID, AnalyzerNames: req.GetAnalyzerNames(),
-		}}
 	}
 
-	response, err := streaming.WAL().AnalyzerClient().RunAnalyzer(ctx, request)
+	response, err := runAnalyzerWithSiblingFailover()
+	if cache != nil && metacache.IsSplitRefusalError(err) {
+		splitRetry := metacache.NewImmediateSplitRefusalRetry(routeUpdateTS)
+		for metacache.IsSplitRefusalError(err) {
+			info, refreshErr := splitRetry.RefreshCollection(ctx, cache, req.GetDbName(), collectionID)
+			if refreshErr != nil {
+				return &milvuspb.RunAnalyzerResponse{Status: merr.Status(refreshErr)}, nil
+			}
+			if refreshErr := bindFieldAnalyzer(info); refreshErr != nil {
+				return &milvuspb.RunAnalyzerResponse{Status: merr.Status(refreshErr)}, nil
+			}
+			response, err = runAnalyzerWithSiblingFailover()
+		}
+	}
 	if err != nil {
 		err = analyzerTransportError(err)
 		return &milvuspb.RunAnalyzerResponse{Status: merr.Status(err)}, nil
@@ -7412,6 +7504,9 @@ func (node *Proxy) PushClientCommand(ctx context.Context, req *milvuspb.PushClie
 // ListClientCommands lists the commands rootcoord is currently holding for clients.
 func (node *Proxy) ListClientCommands(ctx context.Context, req *rootcoordpb.ListClientCommandsRequest) (*rootcoordpb.ListClientCommandsResponse, error) {
 	if err := merr.CheckHealthy(node.GetStateCode()); err != nil {
+		return &rootcoordpb.ListClientCommandsResponse{Status: merr.Status(err)}, nil
+	}
+	if err := checkTelemetryAdmin(ctx, "ListClientCommands"); err != nil {
 		return &rootcoordpb.ListClientCommandsResponse{Status: merr.Status(err)}, nil
 	}
 

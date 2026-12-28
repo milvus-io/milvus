@@ -15,7 +15,7 @@ Runtime observability for inspecting which index executed and why fallbacks occu
 ```text
 Control Plane (DDL)
   CreateIndex / AlterIndex(visible) / DropIndex
-        |  validate canonical build key, per-target cap, VersionGate (3.1)
+        |  validate canonical build key, per-target cap, multiScalarIndex.enable
         v
     DataCoord --> builds all indexes (including visible=false)
         |  publishes visible=true indexes to active LoadConfig
@@ -243,14 +243,14 @@ System-injected predicates (Entity TTL, `$namespace_id`) and rescore boost filte
 
 | Config | Default | Purpose |
 | --- | --- | --- |
-| `dataCoord.index.multiScalarIndex.enable` | `"auto"` | VersionGate switch enabling multi-scalar creation and snapshot restore automatically at `3.1.0` (`"auto"`, `"true"`, `"false"`). |
+| `dataCoord.index.multiScalarIndex.enable` | `false` | Manual switch enabling multi-scalar creation and snapshot restore (`false` by default). |
 | `dataCoord.index.multiScalarIndex.maxNumPerField` | `10` | Maximum distinct scalar indexes per `field_id` or `(field_id, json_path)` target. |
 
 ### Upgrade, Snapshot Restore, and Replication
 
-Multi-scalar creation and snapshot restore use the `VersionGate` `"auto"` configuration mode and activate at `3.1.0`, avoiding multi-scalar load plans on older QueryNodes during rolling upgrades. All new protobuf fields (`PlanOption` hint fields) are optional and safely ignored by older nodes, and existing single-index workflows keep their prior behavior with zero added read-path overhead.
+Multi-scalar creation and snapshot restore are gated by `dataCoord.index.multiScalarIndex.enable` (`false` by default). All new protobuf fields (`PlanOption` hint fields) are optional and safely ignored by older nodes, and existing single-index workflows keep their prior behavior with zero added read-path overhead.
 
-Snapshot restore validates restored indexes with the same creation rules and version gate locally (unreplicable). Under CDC replication, `CreateIndex`, `AlterIndex`, and `DropIndex` validate on the primary before WAL broadcast, and secondary clusters replay the WAL messages to build and load physical indexes locally so `visible` transitions apply consistently across clusters.
+Snapshot restore validates restored indexes with the same creation rules and switch locally (unreplicable). Under CDC replication, `CreateIndex`, `AlterIndex`, and `DropIndex` validate on the primary before WAL broadcast, and secondary clusters replay the WAL messages to build and load physical indexes locally so `visible` transitions apply consistently across clusters.
 
 ## Design Trade-Offs and Rejected Alternatives
 

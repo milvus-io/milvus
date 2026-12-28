@@ -25,12 +25,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus/internal/util/componentutil"
+	"github.com/milvus-io/milvus/internal/util/sessionutil"
 	"github.com/milvus-io/milvus/pkg/v3/proto/rootcoordpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/interceptor"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -81,6 +83,69 @@ func coordinatorHealth(ctx context.Context, base *ClientBase[rootcoordpb.RootCoo
 	return base.Call(ctx, func(client rootcoordpb.RootCoordClient) (any, error) {
 		return client.GetComponentStates(ctx, &milvuspb.GetComponentStatesRequest{})
 	})
+}
+
+func (*recoveringCoordinator) ListDatabases(context.Context, *milvuspb.ListDatabasesRequest) (*milvuspb.ListDatabasesResponse, error) {
+	return nil, ErrMixCoordRecovering
+}
+
+func TestCoordinatorRecoveryExhausted(t *testing.T) {
+	service, addr := newRecoveringCoordinator(t)
+	base := newRecoveringClient(t, addr, service.serverID.Load)
+	for _, tc := range []struct {
+		name      string
+		attempts  uint
+		backoff   float64
+		wantCalls int
+	}{
+		{"single attempt", 1, 0.01, 1},
+		{"retry limit", 2, 0.01, 2},
+		{"deadline before next retry", 3, 10, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			ctx = retry.WithMaxAttemptsContext(ctx, tc.attempts)
+			base.InitialBackoff, base.MaxBackoff = tc.backoff, tc.backoff
+			calls := 0
+			_, err := base.ReCall(ctx, func(client rootcoordpb.RootCoordClient) (any, error) {
+				calls++
+				return client.ListDatabases(ctx, &milvuspb.ListDatabasesRequest{})
+			})
+			require.Equal(t, tc.wantCalls, calls)
+			require.ErrorIs(t, err, ErrMixCoordRecovering)
+			st := merr.Status(err)
+			require.Equal(t, merr.Code(merr.ErrServiceUnavailable), st.GetCode())
+			require.True(t, st.GetRetriable())
+		})
+	}
+}
+
+func TestCoordinatorRecoverySessionChangedDuringRecovery(t *testing.T) {
+	service, addr := newRecoveringCoordinator(t)
+	base := newRecoveringClient(t, addr, service.serverID.Load)
+	base.InitialBackoff = 0.01
+	sess := sessionutil.NewMockSession(t)
+	sess.EXPECT().GetSessions(mock.Anything, typeutil.MixCoordRole).Return(map[string]*sessionutil.Session{
+		typeutil.MixCoordRole: {SessionRaw: sessionutil.SessionRaw{ServerID: 97}},
+	}, 0, nil).Once()
+	base.sess = sess
+
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	attempts := 0
+	result, err := base.Call(ctx, func(client rootcoordpb.RootCoordClient) (any, error) {
+		attempts++
+		if attempts == 1 {
+			// The recovering peer is reachable, but the active session has changed.
+			service.serverID.Store(97)
+			return nil, ErrMixCoordRecovering
+		}
+		return client.GetComponentStates(ctx, &milvuspb.GetComponentStatesRequest{})
+	})
+	require.NoError(t, err)
+	require.Equal(t, 2, attempts)
+	require.EqualValues(t, 97, result.(*milvuspb.ComponentStates).GetState().GetNodeID())
 }
 
 func TestCoordinatorRecoveryNewIdentity(t *testing.T) {
