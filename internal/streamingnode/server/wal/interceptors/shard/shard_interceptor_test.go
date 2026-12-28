@@ -360,6 +360,7 @@ func TestShardInterceptorDeleteAppliesBeforeAppend(t *testing.T) {
 		MustBuildMutable().WithTimeTick(1)
 
 	shardManager.EXPECT().CheckIfCollectionExists(int64(1)).Return(nil)
+	shardManager.EXPECT().GetCollectionSchemaSnapshot(int64(1)).Return(&schemapb.CollectionSchema{}).Maybe()
 	shardManager.EXPECT().ApplyDelete(mock.MatchedBy(func(deleteMsg message.MutableDeleteMessageV1) bool {
 		return deleteMsg.Header().GetCollectionId() == int64(1) && deleteMsg.Header().GetRows() == uint64(10)
 	})).Return(nil)
@@ -408,6 +409,7 @@ func TestShardInterceptorPassesExplicitNonZeroSchemaVersion(t *testing.T) {
 		return h != nil && h.GetCollectionId() == int64(1) && h.SchemaVersion != nil && h.GetSchemaVersion() == 3
 	})
 	shardManager.EXPECT().CheckIfCollectionSchemaVersionMatch(insertHdrMatcher).Return(int32(3), nil)
+	shardManager.EXPECT().GetCollectionSchemaSnapshot(int64(1)).Return(&schemapb.CollectionSchema{}).Maybe()
 	shardManager.EXPECT().AssignSegment(mock.Anything).Return(&shards.AssignSegmentResult{SegmentID: 1, Acknowledge: atomic.NewInt32(1)}, nil)
 
 	msgID, err := i.DoAppend(context.Background(), msg, func(ctx context.Context, msg message.MutableMessage) (message.MessageID, error) {
@@ -455,6 +457,7 @@ func TestShardInterceptorPassesExplicitZeroSchemaVersion(t *testing.T) {
 		return h != nil && h.GetCollectionId() == int64(1) && h.SchemaVersion != nil && h.GetSchemaVersion() == 0
 	})
 	shardManager.EXPECT().CheckIfCollectionSchemaVersionMatch(insertHdrMatcher).Return(int32(0), nil)
+	shardManager.EXPECT().GetCollectionSchemaSnapshot(int64(1)).Return(&schemapb.CollectionSchema{}).Maybe()
 	shardManager.EXPECT().AssignSegment(mock.Anything).Return(&shards.AssignSegmentResult{SegmentID: 1, Acknowledge: atomic.NewInt32(1)}, nil)
 
 	msgID, err := i.DoAppend(context.Background(), msg, func(ctx context.Context, msg message.MutableMessage) (message.MessageID, error) {
@@ -522,6 +525,7 @@ func TestShardInterceptorAllowsLegacyInsertWithoutCollectionSchema(t *testing.T)
 		MustBuildMutable().WithTimeTick(1)
 
 	shardManager.EXPECT().CheckIfCollectionSchemaVersionMatch(mock.Anything).Return(int32(0), nil)
+	shardManager.EXPECT().GetCollectionSchemaSnapshot(int64(99102)).Return(&schemapb.CollectionSchema{}).Maybe()
 	shardManager.EXPECT().AssignSegment(mock.Anything).Return(&shards.AssignSegmentResult{SegmentID: 1, Acknowledge: atomic.NewInt32(1)}, nil)
 	msgID, err := i.DoAppend(context.Background(), msg, func(context.Context, message.MutableMessage) (message.MessageID, error) {
 		return rmq.NewRmqID(1), nil
@@ -638,7 +642,7 @@ func TestShardInterceptor(t *testing.T) {
 		}).
 		WithBody(&messagespb.CreateSegmentMessageBody{}).
 		MustBuildMutable()
-	patch := mockey.Mock((*mock_shards.MockShardManager).GetCollectionSchemaSnapshot).Return((*schemapb.CollectionSchema)(nil)).Build()
+	patch := mockey.Mock((*mock_shards.MockShardManager).GetCollectionSchemaSnapshot).Return(&schemapb.CollectionSchema{}).Build()
 	defer patch.UnPatch()
 	shardManager.EXPECT().CheckIfSegmentCanBeCreated(mock.Anything, mock.Anything).Return(nil)
 	shardManager.EXPECT().CreateSegment(mock.Anything).Return()

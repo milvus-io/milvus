@@ -258,8 +258,12 @@ func (impl *timeTickAppendInterceptor) appendMsg(
 	append func(context.Context, message.MutableMessage) (message.MessageID, error),
 ) (message.ImmutableMessage, error) {
 	msgID, err := append(ctx, msg)
+	rewritten := utility.TakeAppendResultMessage(ctx)
 	if err != nil {
 		return nil, err
+	}
+	if rewritten != nil {
+		msg = rewritten
 	}
 	immutableMsg := msg.IntoImmutableMessage(msgID)
 	utility.ReplaceAppendResultTimeTick(ctx, immutableMsg.TimeTick())

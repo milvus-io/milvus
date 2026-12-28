@@ -208,11 +208,24 @@ func (w *walAdaptorImpl) Append(ctx context.Context, msg message.MutableMessage)
 				return notPersistHint.MessageID, nil
 			}
 
+			// Prepare the outbound message (fail-closed WALCipherDecision check +
+			// encrypted message assembly) BEFORE attempting any physical write.
+			outbound, err := prepareOutboundForWAL(ctx, msg)
+			if err != nil {
+				return nil, err
+			}
+
 			metricsGuard.StartWALImplAppend()
-			msgID, err := w.retryAppendWhenRecoverableError(ctx, msg)
+			msgID, err := w.retryAppendWhenRecoverableError(ctx, outbound)
 			metricsGuard.FinishWALImplAppend()
 			if err != nil {
 				return msgID, err
+			}
+
+			if outbound != msg {
+				// Hand the encrypted outbound message (carrying _ch + ciphertext)
+				// back to timetick so WAB retains encrypted wire bytes.
+				utility.SetAppendResultMessage(ctx, outbound)
 			}
 
 			if msg.MessageType() == message.MessageTypeAlterWAL {
@@ -271,6 +284,27 @@ func (w *walAdaptorImpl) Read(ctx context.Context, opts wal.ReadOption) (wal.Sca
 	// Automatically add the append rate counter to the read options.
 	opts.AppendRateCounter = w.appendRateCounter
 	return w.roWALAdaptorImpl.Read(ctx, opts)
+}
+
+// prepareOutboundForWAL enforces the fail-closed WALCipherDecision contract for
+// cipher-eligible messages and assembles the owned encrypted WAL message from
+// shard_interceptor's pre-encrypted body before any physical WAL write.
+func prepareOutboundForWAL(ctx context.Context, msg message.MutableMessage) (message.MutableMessage, error) {
+	if !msg.MessageType().CanEnableCipher() || message.HasCipherHeader(msg) {
+		return msg, nil
+	}
+	decision, ok := utility.GetWALCipherDecision(ctx)
+	if !ok {
+		return nil, status.NewUnrecoverableError("missing WAL cipher decision for %s message", msg.MessageType())
+	}
+	if decision.Encrypted == nil {
+		return msg, nil
+	}
+	outbound, err := message.AssembleEncryptedWALMessage(msg, decision.Encrypted)
+	if err != nil {
+		return nil, status.NewUnrecoverableError("failed to assemble encrypted WAL message: %s", err.Error())
+	}
+	return outbound, nil
 }
 
 // retryAppendWhenRecoverableError retries the append operation when recoverable error occurs.

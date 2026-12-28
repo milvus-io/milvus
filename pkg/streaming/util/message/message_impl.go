@@ -15,6 +15,10 @@ type messageImpl struct {
 	properties propertiesImpl
 }
 
+func (m *messageImpl) innerMessage() *messageImpl {
+	return m
+}
+
 // MessageType returns the type of message.
 func (m *messageImpl) MessageType() MessageType {
 	val, ok := m.properties.Get(messageTypeKey)

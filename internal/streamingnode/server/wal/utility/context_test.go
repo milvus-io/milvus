@@ -101,3 +101,40 @@ func TestWithFlushFromOldArch(t *testing.T) {
 	ctx = WithFlushFromOldArch(ctx)
 	assert.True(t, GetFlushFromOldArch(ctx))
 }
+
+func TestSetAndTakeAppendResultMessage(t *testing.T) {
+	emptyCtx := context.Background()
+	msg := message.NewMutableMessageBeforeAppend([]byte("payload"), map[string]string{"k": "v"})
+	SetAppendResultMessage(emptyCtx, msg)
+	assert.Nil(t, TakeAppendResultMessage(emptyCtx))
+
+	result := &ExtraAppendResult{}
+	ctx := WithExtraAppendResult(context.Background(), result)
+	assert.Nil(t, TakeAppendResultMessage(ctx))
+
+	SetAppendResultMessage(ctx, msg)
+	assert.Same(t, msg, result.Message)
+	assert.Same(t, msg, TakeAppendResultMessage(ctx))
+	assert.Nil(t, result.Message)
+	assert.Nil(t, TakeAppendResultMessage(ctx))
+}
+
+func TestWithWALCipherDecision(t *testing.T) {
+	ctx := context.Background()
+	decision, ok := GetWALCipherDecision(ctx)
+	assert.False(t, ok)
+	assert.Nil(t, decision.Encrypted)
+
+	decision, ok = GetWALCipherDecision(WithWALCipherPlaintext(ctx))
+	assert.True(t, ok)
+	assert.Nil(t, decision.Encrypted)
+
+	pre := &message.PreEncryptedWALBody{}
+	decision, ok = GetWALCipherDecision(WithWALCipherEncrypted(ctx, pre))
+	assert.True(t, ok)
+	assert.Same(t, pre, decision.Encrypted)
+
+	assert.Panics(t, func() {
+		WithWALCipherEncrypted(ctx, nil)
+	})
+}

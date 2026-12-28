@@ -7,6 +7,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unsafe"
 
 	"github.com/cockroachdb/errors"
 
@@ -48,6 +49,159 @@ func getCipher() (hook.Cipher, error) {
 		}
 	}
 	return nil, merr.WrapErrServiceInternalMsg("cipher not registered")
+}
+
+// HasCipher reports whether a non-nil cipher plugin is registered.
+func HasCipher() bool {
+	c, err := getCipher()
+	return err == nil && c != nil
+}
+
+// HasCipherHeader reports whether msg carries an encrypted WAL cipher header (_ch).
+func HasCipherHeader(msg BasicMessage) bool {
+	return msg != nil && msg.Properties().Exist(messageCipherHeader)
+}
+
+// IsKmsKeyInvalidError reports whether err represents a revoked or invalid KMS key.
+func IsKmsKeyInvalidError(err error) bool {
+	return isKmsKeyInvalidError(err)
+}
+
+func messageParts(msg BasicMessage) *messageImpl {
+	if local, ok := msg.(interface{ innerMessage() *messageImpl }); ok {
+		return local.innerMessage()
+	}
+	wire := msg.IntoMessageProto()
+	return &messageImpl{
+		payload:    wire.Payload,
+		properties: wire.Properties,
+	}
+}
+
+// PreEncryptedWALBody holds the opaque ciphertext, encoded cipher header (_ch),
+// and source body identity produced by EncryptBodyForWAL so WAL assembly can
+// pack the final message properties and header after mutation without retaining
+// any encryptor or key material.
+type PreEncryptedWALBody struct {
+	ciphertext          []byte
+	encodedCipherHeader string
+	sourceBodyPtr       *byte
+	sourceBodyLen       int
+}
+
+// EncryptBodyForWAL acquires a one-time encryptor for (ezID, collectionID),
+// encrypts the payload of msg immediately, encodes _ch, and discards the
+// encryptor and safeKey before returning. The returned PreEncryptedWALBody
+// retains only the opaque ciphertext, encoded _ch, and source payload identity
+// guard for AssembleEncryptedWALMessage. The original msg remains plaintext
+// and unmodified.
+func EncryptBodyForWAL(msg MutableMessage, ezID, collectionID int64) (*PreEncryptedWALBody, error) {
+	if msg == nil {
+		return nil, merr.WrapErrServiceInternalMsg("nil message for WAL encryption")
+	}
+	if ezID <= 0 {
+		return nil, merr.WrapErrServiceInternalMsg("invalid encryption zone id %d", ezID)
+	}
+	if !msg.MessageType().CanEnableCipher() {
+		return nil, merr.WrapErrServiceInternalMsg("message type %s cannot enable cipher", msg.MessageType())
+	}
+	m := messageParts(msg)
+	if m.properties.Exist(messageCipherHeader) {
+		return nil, merr.WrapErrServiceInternalMsg("message already carries cipher header")
+	}
+
+	c, err := getCipher()
+	if err != nil {
+		return nil, err
+	}
+	encryptor, safeKey, err := c.GetEncryptor(ezID, collectionID)
+	if err != nil {
+		return nil, err
+	}
+	if encryptor == nil {
+		return nil, merr.WrapErrServiceInternalMsg("cipher plugin returned nil encryptor for ezID %d", ezID)
+	}
+
+	plaintextLen := len(m.payload)
+	ciphertext, err := encryptor.Encrypt(m.payload)
+	if err != nil {
+		return nil, err
+	}
+	ch, err := EncodeProto(&messagespb.CipherHeader{
+		EzId:         ezID,
+		CollectionId: collectionID,
+		SafeKey:      safeKey,
+		PayloadBytes: int64(plaintextLen),
+	})
+	if err != nil {
+		return nil, merr.Wrap(err, "failed to encode cipher header")
+	}
+
+	return &PreEncryptedWALBody{
+		ciphertext:          ciphertext,
+		encodedCipherHeader: ch,
+		sourceBodyPtr:       unsafe.SliceData(m.payload),
+		sourceBodyLen:       len(m.payload),
+	}, nil
+}
+
+// AssembleEncryptedWALMessage combines pre-encrypted ciphertext and _ch from
+// EncryptBodyForWAL with the final properties and header of msg into an
+// outbound MutableMessage backed by an owned payload buffer with zero slice
+// references to msg. Fails closed if msg's payload was replaced or resized
+// after EncryptBodyForWAL.
+func AssembleEncryptedWALMessage(msg MutableMessage, pre *PreEncryptedWALBody) (MutableMessage, error) {
+	if msg == nil {
+		return nil, merr.WrapErrServiceInternalMsg("nil message for WAL encryption assembly")
+	}
+	if pre == nil || pre.encodedCipherHeader == "" {
+		return nil, merr.WrapErrServiceInternalMsg("nil or empty pre-encrypted WAL body")
+	}
+	if !msg.MessageType().CanEnableCipher() {
+		return nil, merr.WrapErrServiceInternalMsg("message type %s cannot enable cipher", msg.MessageType())
+	}
+	m := messageParts(msg)
+	if m.properties.Exist(messageCipherHeader) {
+		return nil, merr.WrapErrServiceInternalMsg("message already carries cipher header")
+	}
+	if unsafe.SliceData(m.payload) != pre.sourceBodyPtr || len(m.payload) != pre.sourceBodyLen {
+		return nil, merr.WrapErrServiceInternalMsg("message body mutated after WAL pre-encryption")
+	}
+
+	props := m.properties.Clone()
+	props.Set(messageCipherHeader, pre.encodedCipherHeader)
+
+	raw := pre.ciphertext
+	if slicesOverlap(raw, m.payload) {
+		raw = append([]byte(nil), raw...)
+	}
+	raw = raw[:len(raw):len(raw)]
+
+	return &messageImpl{
+		payload:    raw,
+		properties: props,
+	}, nil
+}
+
+func slicesOverlap(a, b []byte) bool {
+	if len(a) == 0 || len(b) == 0 {
+		return false
+	}
+	aStart := uintptr(unsafe.Pointer(unsafe.SliceData(a)))
+	bStart := uintptr(unsafe.Pointer(unsafe.SliceData(b)))
+	return aStart < bStart+uintptr(cap(b)) && bStart < aStart+uintptr(cap(a))
+}
+
+// EncryptMutableMessageForWAL acquires a one-time encryptor for (ezID, collectionID),
+// encrypts the body of msg immediately, and returns an outbound message backed by an
+// owned payload buffer carrying _ch. The encryptor and safeKey are never cached or
+// passed across layers, and the original msg remains plaintext and unmodified.
+func EncryptMutableMessageForWAL(msg MutableMessage, ezID, collectionID int64) (MutableMessage, error) {
+	pre, err := EncryptBodyForWAL(msg, ezID, collectionID)
+	if err != nil {
+		return nil, err
+	}
+	return AssembleEncryptedWALMessage(msg, pre)
 }
 
 // ErrKmsKeyInvalid is the error returned when a KMS key is invalid or revoked.

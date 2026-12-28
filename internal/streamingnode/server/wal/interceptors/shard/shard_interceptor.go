@@ -5,6 +5,7 @@ import (
 
 	"github.com/cockroachdb/errors"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/redo"
@@ -13,6 +14,7 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/txn"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility"
 	"github.com/milvus-io/milvus/internal/util/function"
+	"github.com/milvus-io/milvus/internal/util/hookutil"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
@@ -211,6 +213,11 @@ func (impl *shardInterceptor) handleInsertMessage(ctx context.Context, msg messa
 			// version gate is off (matching pre-feature behavior).
 			partition.BinarySize = uint64(msg.EstimateSize())
 		}
+	}
+	if ctx, err = impl.prepareWALCipherForAppend(ctx, msg, collectionID, nil); err != nil {
+		return nil, err
+	}
+	for _, partition := range header.GetPartitions() {
 		req := &shards.AssignSegmentRequest{
 			CollectionID: header.GetCollectionId(),
 			PartitionID:  partition.GetPartitionId(),
@@ -265,6 +272,10 @@ func (impl *shardInterceptor) handleDeleteMessage(ctx context.Context, msg messa
 		return nil, status.NewUnrecoverableError(err.Error())
 	}
 
+	var err error
+	if ctx, err = impl.prepareWALCipherForAppend(ctx, msg, header.GetCollectionId(), nil); err != nil {
+		return nil, err
+	}
 	impl.shardManager.ApplyDelete(deleteMessage)
 	return appendOp(ctx, msg)
 }
@@ -421,4 +432,54 @@ func (impl *shardInterceptor) Close() {
 			function.GetManager().Release(collectionID, walFunctionRunnerKey(schemaInfo.VChannel))
 		}
 	}
+}
+
+// prepareWALCipherForAppend resolves the collection's WAL encryption policy
+// directly from the authoritative schema snapshot, encrypts the finalized
+// message body before segment/delete accounting runs, and attaches only a
+// WALCipherDecision (verified plaintext or opaque pre-encrypted body; never
+// keys or encryptors) to ctx for wal_adaptor message assembly.
+func (impl *shardInterceptor) prepareWALCipherForAppend(
+	ctx context.Context,
+	msg message.MutableMessage,
+	collectionID int64,
+	schema *schemapb.CollectionSchema,
+) (context.Context, error) {
+	if message.HasCipherHeader(msg) {
+		return ctx, nil
+	}
+
+	if schema == nil {
+		schema = impl.shardManager.GetCollectionSchemaSnapshot(collectionID)
+		if schema == nil {
+			return nil, status.NewUnrecoverableError("missing collection schema for collection %d when resolving WAL cipher", collectionID)
+		}
+	}
+
+	schemaEZ := hookutil.GetEzByCollProperties(schema.GetProperties(), collectionID)
+	if schemaEZ == nil {
+		return utility.WithWALCipherPlaintext(ctx), nil
+	}
+	if schemaEZ.EzID <= 0 {
+		return nil, status.NewUnrecoverableError("invalid cipher ezID %d on collection %d", schemaEZ.EzID, collectionID)
+	}
+
+	pre, err := message.EncryptBodyForWAL(msg, schemaEZ.EzID, collectionID)
+	if err != nil {
+		return nil, classifyWALCipherAppendError(ctx, err)
+	}
+	return utility.WithWALCipherEncrypted(ctx, pre), nil
+}
+
+func classifyWALCipherAppendError(ctx context.Context, err error) error {
+	if ctx.Err() != nil {
+		return status.NewOnShutdownError("wal is on shutdown while encrypting message at WAL boundary: %s", err.Error())
+	}
+	// Do not errors.Join the raw plugin error: a retriable merr (such as
+	// merr.ErrServiceUnavailable) would leak through errors.As to merr.Status
+	// on the local WAL path and mark a partial multi-shard write retriable.
+	if message.IsKmsKeyInvalidError(err) {
+		return status.NewUnrecoverableError("kms key invalid when encrypting message at WAL boundary: %s", err.Error())
+	}
+	return status.NewUnrecoverableError("failed to encrypt message at WAL boundary: %s", err.Error())
 }

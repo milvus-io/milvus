@@ -71,6 +71,49 @@ func TestTimeTickCommitAdmissionRejects(t *testing.T) {
 	requireCommitAckerError(t, impl, expectedErr)
 }
 
+func TestTimeTickUsesAppendResultMessageForWAB(t *testing.T) {
+	impl := newTestTimeTickAppendInterceptor(t)
+
+	plain := message.CreateTestEmptyInsertMesage(1, nil)
+	outbound := message.CloneMutableMessage(plain)
+	outbound.Properties().ToRawMap()["_ch"] = "encrypted-header"
+	expectedMsgID := walimplstest.NewTestMessageID(42)
+
+	extra := &utility.ExtraAppendResult{}
+	ctx := utility.WithExtraAppendResult(context.Background(), extra)
+	msgID, err := impl.DoAppend(ctx, plain, func(ctx context.Context, msg message.MutableMessage) (message.MessageID, error) {
+		outbound = outbound.WithTimeTick(msg.TimeTick()).WithLastConfirmed(walimplstest.NewTestMessageID(0))
+		utility.SetAppendResultMessage(ctx, outbound)
+		return expectedMsgID, nil
+	})
+	require.NoError(t, err)
+	require.True(t, expectedMsgID.EQ(msgID))
+	require.Nil(t, extra.Message, "TakeAppendResultMessage must clear ExtraAppendResult.Message")
+
+	details, err := impl.operator.AckManager().SyncAndGetAcknowledged(context.Background())
+	require.NoError(t, err)
+	var acked message.ImmutableMessage
+	for _, detail := range details {
+		if detail.Message != nil && detail.Message.MessageID().EQ(expectedMsgID) {
+			acked = detail.Message
+			break
+		}
+	}
+	require.NotNil(t, acked)
+	require.True(t, message.HasCipherHeader(acked), "WAB acked message must carry encrypted outbound _ch")
+	require.False(t, message.HasCipherHeader(plain), "caller message must remain unmutated")
+
+	// On append error, ExtraAppendResult.Message is still cleared.
+	extraErr := &utility.ExtraAppendResult{}
+	ctxErr := utility.WithExtraAppendResult(context.Background(), extraErr)
+	_, err = impl.DoAppend(ctxErr, plain, func(ctx context.Context, _ message.MutableMessage) (message.MessageID, error) {
+		utility.SetAppendResultMessage(ctx, outbound)
+		return nil, errors.New("append failed")
+	})
+	require.Error(t, err)
+	require.Nil(t, extraErr.Message)
+}
+
 func TestCommitCancellationKeepsReferencesForRecovery(t *testing.T) {
 	for _, replicated := range []bool{false, true} {
 		t.Run(map[bool]string{false: "local", true: "replicated"}[replicated], func(t *testing.T) {
