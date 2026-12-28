@@ -34,6 +34,7 @@
 #include "folly/ScopeGuard.h"
 #include "folly/coro/BlockingWait.h"
 #include "folly/coro/Collect.h"
+#include "folly/executors/InlineExecutor.h"
 #include "folly/executors/ManualExecutor.h"
 #include "gtest/gtest.h"
 
@@ -74,6 +75,27 @@ class IoUringExecutorTest : public ::testing::Test {
         barrier.requestCancellation();
         while (!marker.isReady()) worker.drive();
         EXPECT_EQ(std::move(marker).get().value, -ECANCELED);
+    }
+
+    // Resume on the ring thread after the only request completes. All the
+    // follow-up requests then arrive before the next scheduling decision.
+    void
+    SubmitAfterIdle(std::vector<Request> jobs) {
+        auto run = [&]() -> folly::coro::Task<void> {
+            io_uring_sqe seed{};
+            io_uring_prep_nop(&seed);
+            const auto first = co_await ring.Submit(seed, {});
+            EXPECT_EQ(first.value, 0);
+            auto results =
+                co_await folly::coro::collectAllRange(std::move(jobs));
+            for (auto result : results) {
+                EXPECT_EQ(result.value, 0);
+                EXPECT_TRUE(result.received_cqe);
+            }
+        };
+        folly::coro::co_withExecutor(&folly::InlineExecutor::instance(), run())
+            .start()
+            .get();
     }
 
     void
@@ -241,6 +263,31 @@ TEST_F(IoUringExecutorTest, SyncLimitLeavesSpaceForOtherRequests) {
     EXPECT_EQ(other.get().value, 0);
     for (auto result : std::move(pending).get()) EXPECT_GT(result.value, 0);
     EXPECT_EQ(syncs.load(), 32);
+}
+
+TEST_F(IoUringExecutorTest, IdleRingStartsNextBurstWithUrgent) {
+    IoUringExecutor::SetMaxInflight(2);
+    std::vector<int> issued;
+    issued.reserve(4);
+    submit = [&](io_uring* r) {
+        for (auto i = r->sq.sqe_head; i != r->sq.sqe_tail; ++i) {
+            auto& sqe = r->sq.sqes[i & r->sq.ring_mask];
+            issued.push_back(sqe.off);
+            sqe.off = 0;
+        }
+        return io_uring_submit(r);
+    };
+    std::vector<Request> jobs;
+    jobs.reserve(3);
+    io_uring_sqe nop{};
+    io_uring_prep_nop(&nop);
+    nop.off = 1;
+    jobs.push_back(ring.Submit(nop, {}, {LoadSchedulingPriority::Urgent, 0}));
+    nop.off = 2;
+    jobs.push_back(ring.Submit(nop, {}));
+    jobs.push_back(ring.Submit(nop, {}));
+    SubmitAfterIdle(std::move(jobs));
+    EXPECT_EQ(issued, (std::vector<int>{0, 1, 2, 2}));
 }
 
 TEST_F(IoUringExecutorTest, BlockedSyncKeepsItsTurnAcrossEmptyClasses) {

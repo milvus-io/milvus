@@ -283,10 +283,14 @@ struct IoUringExecutor::Impl final : folly::EventHandler,
             rebuild_after = Clock::now() + kRebuildCooldown;
             return rc;
         }
-        all = {};
-        ordinary = {};
         failure = 0;
         return 0;
+    }
+
+    void
+    ResetRounds() noexcept {
+        all = {};
+        ordinary = {};
     }
 
     // Called only on the EventBase. Coalesce arrivals into one loop callback.
@@ -303,6 +307,8 @@ struct IoUringExecutor::Impl final : folly::EventHandler,
                 return;
             }
         }
+        if (waiting == 0 && inflight == 0 && prepared == 0)
+            ResetRounds();
         // Boost inserts before upper_bound, preserving FIFO for equal sequences.
         auto& queues = request->IsSync() ? sync_pending : pending;
         queues[PriorityIndex(request->order.priority)].insert(*request);
@@ -420,8 +426,7 @@ struct IoUringExecutor::Impl final : folly::EventHandler,
         const auto current = GetLoadSchedulingWeights();
         if (weights != current) {
             weights = current;
-            all = {};
-            ordinary = {};
+            ResetRounds();
         }
         const auto limit = max_inflight.load(std::memory_order_relaxed);
         // Leave room for a non-sync request unless all I/O is serial.

@@ -33,11 +33,12 @@ For limits from 2 through 16, one slot stays available for other operations.
 A limit of 1 serializes all operations.
 
 Each batch uses the existing load scheduling weights for Urgent, High and
-Low. A weight change starts a new round. Within each class, numbered
-requests run in sequence order, followed by unnumbered requests. Syncs and
-ordinary operations have separate queues so a blocked sync cannot stall
-other work. An eligible sync wins a tie between queues. Each queue keeps
-arrival order for ties. When a sync is next but the sync limit is full,
+Low. A weight change starts a new round. Once no requests are queued,
+prepared or in flight, the next burst starts with Urgent. Within each
+class, numbered requests run in sequence order, followed by unnumbered
+requests. Syncs and ordinary operations have separate queues so a blocked
+sync cannot stall other work. An eligible sync wins a tie between queues.
+Each queue keeps arrival order for ties. When the sync limit is full,
 its class keeps its turn. Ordinary I/O uses a separate weighted round so
 newer requests can run without taking the blocked sync's turn.
 
