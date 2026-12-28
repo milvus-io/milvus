@@ -607,8 +607,10 @@ TEST(CipherPluginContextTest, SegmentWriterAndReaderFFIWithPluginContext) {
         folly::makeGuard([&] { std::filesystem::remove_all(root); });
 
     auto make_loon_props = [&](const CPluginContext* enc_ctx) {
-        std::vector<std::string> keys = {
-            "fs.storage_type", "fs.root_path", "writer.policy", "writer.format"};
+        std::vector<std::string> keys = {"fs.storage_type",
+                                         "fs.root_path",
+                                         "writer.policy",
+                                         "writer.format"};
         std::vector<std::string> vals = {
             "local", root.string(), "single", "parquet"};
         if (enc_ctx != nullptr) {
@@ -893,9 +895,9 @@ TEST(CipherPluginContextTest, SegmentWriterAndReaderFFIWithPluginContext) {
                                {PROPERTY_FS_ROOT_PATH, root.string()}}),
                        seg1)
                   .ValueOrDie();
-    auto txn1 = milvus_storage::api::transaction::Transaction::Open(
-                    fs, seg1, ver1)
-                    .ValueOrDie();
+    auto txn1 =
+        milvus_storage::api::transaction::Transaction::Open(fs, seg1, ver1)
+            .ValueOrDie();
     auto manifest1 = txn1->GetManifest().ValueOrDie();
     auto raw_reader = milvus_storage::api::Reader::create(
         std::make_shared<milvus_storage::api::ColumnGroups>(
@@ -947,8 +949,8 @@ TEST(CipherPluginContextTest, SegmentWriterAndReaderFFIWithPluginContext) {
             lob_path2 = root / lob_path2;
         }
         std::ifstream in(lob_path2, std::ios::binary);
-        ASSERT_TRUE(in.is_open()) << "failed to open rewritten LOB file: "
-                                  << lob_path2;
+        ASSERT_TRUE(in.is_open())
+            << "failed to open rewritten LOB file: " << lob_path2;
         std::string bytes((std::istreambuf_iterator<char>(in)),
                           std::istreambuf_iterator<char>());
         ASSERT_GT(bytes.size(), 0u);

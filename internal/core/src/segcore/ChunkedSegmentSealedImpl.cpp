@@ -13213,7 +13213,8 @@ ChunkedSegmentSealedImpl::TryTakeForRetrieve(
                 return false;
             }
             text_lob = TextLobReadContext{
-                &path_it->second, snapshot->fields->NeedsManifestKeyRetriever()};
+                &path_it->second,
+                snapshot->fields->NeedsManifestKeyRetriever()};
         }
         auto data_array = ArrowToDataArray(arr,
                                            field_meta,
@@ -13466,7 +13467,8 @@ ChunkedSegmentSealedImpl::TryTakeForSearch(
                 return false;
             }
             text_lob = TextLobReadContext{
-                &path_it->second, snapshot->fields->NeedsManifestKeyRetriever()};
+                &path_it->second,
+                snapshot->fields->NeedsManifestKeyRetriever()};
         }
         auto data_array = ArrowToDataArray(arr,
                                            field_meta,

@@ -103,7 +103,8 @@ class TextColumnCache {
     GetOrCreateReader(
         const std::string& lob_base_path,
         std::shared_ptr<arrow::fs::FileSystem> fs,
-        const std::shared_ptr<const milvus_storage::api::Properties>& properties,
+        const std::shared_ptr<const milvus_storage::api::Properties>&
+            properties,
         milvus_storage::KeyRetriever key_retriever = nullptr);
 
     // Consumes/copies encoded references before returning. The future retains
@@ -115,7 +116,8 @@ class TextColumnCache {
     ReadBatchViewsAsync(
         const std::string& lob_base_path,
         std::shared_ptr<arrow::fs::FileSystem> fs,
-        const std::shared_ptr<const milvus_storage::api::Properties>& properties,
+        const std::shared_ptr<const milvus_storage::api::Properties>&
+            properties,
         const std::vector<milvus_storage::lob_column::EncodedRef>& encoded_refs,
         milvus_storage::KeyRetriever key_retriever = nullptr);
 
@@ -123,7 +125,8 @@ class TextColumnCache {
     ReadBatch(
         const std::string& lob_base_path,
         std::shared_ptr<arrow::fs::FileSystem> fs,
-        const std::shared_ptr<const milvus_storage::api::Properties>& properties,
+        const std::shared_ptr<const milvus_storage::api::Properties>&
+            properties,
         const std::vector<milvus_storage::lob_column::EncodedRef>& encoded_refs,
         milvus_storage::KeyRetriever key_retriever = nullptr);
 
@@ -138,7 +141,8 @@ class TextColumnCache {
     ReadBatchInto(
         const std::string& lob_base_path,
         std::shared_ptr<arrow::fs::FileSystem> fs,
-        const std::shared_ptr<const milvus_storage::api::Properties>& properties,
+        const std::shared_ptr<const milvus_storage::api::Properties>&
+            properties,
         const std::vector<milvus_storage::lob_column::EncodedRef>& encoded_refs,
         google::protobuf::RepeatedPtrField<std::string>* dst,
         milvus_storage::KeyRetriever key_retriever = nullptr);

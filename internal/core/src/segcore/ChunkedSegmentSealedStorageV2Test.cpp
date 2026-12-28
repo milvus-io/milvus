@@ -7908,8 +7908,8 @@ TEST(LazyManifest, EncryptedTextLobReadsAndIndexBuild) {
             }
             GetGlobalTextColumnCache().Clear();
         });
-    auto cipher = std::make_shared<ToggleCipherPlugin>(
-        kEzId, kCollectionId, kEdek, kDek);
+    auto cipher =
+        std::make_shared<ToggleCipherPlugin>(kEzId, kCollectionId, kEdek, kDek);
     loader.registerPluginForTest(cipher);
 
     const FieldId pk_id(100);
@@ -7941,7 +7941,8 @@ TEST(LazyManifest, EncryptedTextLobReadsAndIndexBuild) {
 
     const auto partition_path = UniqueManifestTestPath("text_cmek_part");
     const auto seg_path = partition_path + "/3202";
-    const auto lob_path = partition_path + "/lobs/" + std::to_string(text_id.get());
+    const auto lob_path =
+        partition_path + "/lobs/" + std::to_string(text_id.get());
     const auto fs = GetDefaultArrowFileSystem();
     StorageV2TempDirGuard dir_guard(fs, partition_path);
     ASSERT_TRUE(fs->CreateDir(partition_path).ok());
@@ -7977,12 +7978,12 @@ TEST(LazyManifest, EncryptedTextLobReadsAndIndexBuild) {
                      false,
                      arrow::key_value_metadata({"PARQUET:field_id"},
                                                {std::to_string(pk_id.get())})),
-        arrow::field(std::to_string(text_id.get()),
-                     arrow::utf8(),
-                     false,
-                     arrow::key_value_metadata(
-                         {"PARQUET:field_id"},
-                         {std::to_string(text_id.get())})),
+        arrow::field(
+            std::to_string(text_id.get()),
+            arrow::utf8(),
+            false,
+            arrow::key_value_metadata({"PARQUET:field_id"},
+                                      {std::to_string(text_id.get())})),
     });
     auto batch = arrow::RecordBatch::Make(
         arrow_schema,
@@ -8014,8 +8015,8 @@ TEST(LazyManifest, EncryptedTextLobReadsAndIndexBuild) {
         txn->AddLobFile(lob_file);
     }
     const auto manifest_path =
-        nlohmann::json({{"base_path", seg_path},
-                        {"ver", txn->Commit().ValueOrDie()}})
+        nlohmann::json(
+            {{"base_path", seg_path}, {"ver", txn->Commit().ValueOrDie()}})
             .dump();
 
     // 1. Manifest TEXT reader (index-build path in storage/Util.cpp).

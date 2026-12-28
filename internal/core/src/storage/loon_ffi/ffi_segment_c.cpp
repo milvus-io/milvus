@@ -205,8 +205,9 @@ OpenFFISegmentReader(const char* segment_path,
 
         auto fs_result = milvus_storage::FilesystemCache::getInstance().get(
             reader_props, segment_path);
-        RETURN_ARROW_ERROR_IF(
-            fs_result.status(), LOON_ARROW_ERROR, fs_result.status().ToString());
+        RETURN_ARROW_ERROR_IF(fs_result.status(),
+                              LOON_ARROW_ERROR,
+                              fs_result.status().ToString());
         auto fs = std::move(fs_result).ValueOrDie();
 
         auto txn_result = milvus_storage::api::transaction::Transaction::Open(
@@ -328,8 +329,9 @@ NewFFISegmentWriterWithPluginContext(struct ArrowSchema* schema_raw,
 
         auto fs_result = milvus_storage::FilesystemCache::getInstance().get(
             props_map, cpp_config.segment_path);
-        RETURN_ARROW_ERROR_IF(
-            fs_result.status(), LOON_ARROW_ERROR, fs_result.status().ToString());
+        RETURN_ARROW_ERROR_IF(fs_result.status(),
+                              LOON_ARROW_ERROR,
+                              fs_result.status().ToString());
 
         auto writer_result = milvus_storage::segment::SegmentWriter::Create(
             std::move(fs_result).ValueOrDie(), schema, cpp_config);
@@ -355,8 +357,9 @@ WriteFFISegmentWriter(CFFISegmentWriter handle, struct ArrowArray* array) {
             static_cast<milvus_storage::segment::SegmentWriter*>(handle);
         auto rb_result = milvus_storage::ImportWriterBatch(
             array, writer->GetOriginalSchema());
-        RETURN_ARROW_ERROR_IF(
-            rb_result.status(), LOON_ARROW_ERROR, rb_result.status().ToString());
+        RETURN_ARROW_ERROR_IF(rb_result.status(),
+                              LOON_ARROW_ERROR,
+                              rb_result.status().ToString());
         auto status = writer->Write(std::move(rb_result).ValueOrDie());
         RETURN_ARROW_ERROR_IF(status, LOON_ARROW_ERROR, status.ToString());
         RETURN_SUCCESS();
