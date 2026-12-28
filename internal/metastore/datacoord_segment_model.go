@@ -26,6 +26,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/metastore/kv/binlog"
 	"github.com/milvus-io/milvus/internal/util/segmentutil"
+	"github.com/milvus-io/milvus/internal/util/shallowcopy"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
@@ -51,15 +52,23 @@ var SegmentType = RegisterModelType(ModelType{
 	},
 	Marshal: func(v any) ([]byte, error) {
 		segment := v.(*datapb.SegmentInfo)
-		record := proto.Clone(segment).(*datapb.SegmentInfo)
-		record.Binlogs, record.Deltalogs, record.Statslogs, record.Bm25Statslogs = nil, nil, nil, nil
-		// Row-count reconciliation from the binlogs is V2-only: a V3
-		// segment's arrays may be empty and its row count is authoritative.
-		if !isV3Segment(segment) {
-			segmentutil.ReCalcRowCount(segment, record)
+		record := segment
+		if len(segment.GetBinlogs()) > 0 || len(segment.GetDeltalogs()) > 0 ||
+			len(segment.GetStatslogs()) > 0 || len(segment.GetBm25Statslogs()) > 0 {
+			record = shallowcopy.Message(segment)
+			record.Binlogs, record.Deltalogs, record.Statslogs, record.Bm25Statslogs = nil, nil, nil, nil
+			// V2 uses the original insert logs. V3's row count is authoritative.
+			if !isV3Segment(segment) {
+				segmentutil.ReCalcRowCount(segment, record)
+			}
 		}
-		metautil.ExtractTextLogFilenames(record.GetTextStatsLogs())
-		metautil.ExtractJSONKeyStatsRelativePaths(record.GetJsonKeyStats())
+		if len(record.GetTextStatsLogs()) > 0 || len(record.GetJsonKeyStats()) > 0 {
+			// Path normalization mutates nested messages. Clone only after
+			// excluding the binlogs so the caller's stats stay unchanged.
+			record = proto.CloneOf(record)
+			metautil.ExtractTextLogFilenames(record.GetTextStatsLogs())
+			metautil.ExtractJSONKeyStatsRelativePaths(record.GetJsonKeyStats())
+		}
 		value, err := proto.Marshal(record)
 		if err != nil {
 			return nil, merr.WrapErrSerializationFailed(err, "marshal segment: %d", segment.GetID())
