@@ -3,6 +3,7 @@ package handler
 import (
 	"context"
 	"io"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -706,9 +707,14 @@ func TestQueryWALReplicaFailover(t *testing.T) {
 				return nil
 			}).Build()
 			defer reports.UnPatch()
+			var attempted atomic.Pointer[types.PChannelInfoAssigned]
 			var ids []int64
 			svc.getQueryPlan = func(ctx context.Context, _ *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
 				id, _ := contextutil.GetPickServerID(ctx)
+				require.NotNil(t, attempted.Load())
+				require.Equal(t, id, attempted.Load().Node.ServerID)
+				require.Equal(t, id+10, attempted.Load().Channel.WALReplicaID)
+				require.Zero(t, attempted.Load().Channel.Term)
 				ids = append(ids, id)
 				if len(ids) <= len(tc.failures) {
 					return nil, tc.failures[len(ids)-1]
@@ -716,6 +722,7 @@ func TestQueryWALReplicaFailover(t *testing.T) {
 				return &viewpb.GetQueryPlanResponse{}, nil
 			}
 			ctx := contextutil.WithPreviousQueryWALReplica(t.Context(), &routes[0])
+			ctx = contextutil.WithQueryWALReplicaAttemptSink(ctx, &attempted)
 			var selected *types.PChannelInfoAssigned
 			req := &viewpb.GetQueryPlanRequest{Mvcc: &viewpb.GetQueryPlanRequest_ConsistencyLevel{ConsistencyLevel: commonpb.ConsistencyLevel_Session}}
 			_, err := owner.QueryViewClient().GetQueryPlan(contextutil.WithQueryWALReplicaSink(ctx, &selected), "p0_100v0", req)
@@ -882,11 +889,13 @@ func TestQueryWALReplicaNoAttemptBeforeServiceReady(t *testing.T) {
 	conn.Close()
 	client := newTestHandlerClient(nil, nil, nil).QueryViewClient().(*queryViewClient)
 	client.queryPlanService = lazygrpc.WithServiceCreator(conn, viewpb.NewQueryPlanServiceClient)
-	ctx := t.Context()
+	var attempt atomic.Pointer[types.PChannelInfoAssigned]
+	ctx := contextutil.WithQueryWALReplicaAttemptSink(t.Context(), &attempt)
 	for _, level := range []commonpb.ConsistencyLevel{commonpb.ConsistencyLevel_Strong, commonpb.ConsistencyLevel_Bounded} {
 		req := &viewpb.GetQueryPlanRequest{Mvcc: &viewpb.GetQueryPlanRequest_ConsistencyLevel{ConsistencyLevel: level}}
 		_, err := client.GetQueryPlan(ctx, "p0_100v0", req)
 		require.Error(t, err)
+		require.Nil(t, attempt.Load())
 	}
 }
 
@@ -1073,6 +1082,8 @@ func TestStrongFailFastQueryPlan(t *testing.T) {
 		route := queryTestRoutes()[0]
 		req := &viewpb.GetQueryPlanRequest{Mvcc: &viewpb.GetQueryPlanRequest_ConsistencyLevel{ConsistencyLevel: commonpb.ConsistencyLevel_Strong}}
 		ctx := contextutil.WithFailFastQueryPlan(t.Context())
+		var attempt atomic.Pointer[types.PChannelInfoAssigned]
+		ctx = contextutil.WithQueryWALReplicaAttemptSink(ctx, &attempt)
 		failure := viewerror.NewNotPrimaryError("writer moved")
 		call := mockey.Mock((*fakeQueryPlanServiceClient).GetQueryPlan).To(func(_ *fakeQueryPlanServiceClient, ctx context.Context, _ *viewpb.GetQueryPlanRequest, opts ...grpc.CallOption) (*viewpb.GetQueryPlanResponse, error) {
 			id, ok := contextutil.GetPickServerID(ctx)
@@ -1090,9 +1101,11 @@ func TestStrongFailFastQueryPlan(t *testing.T) {
 		_, err := owner.QueryViewClient().GetQueryPlan(ctx, "p0_100v0", req)
 		require.True(t, viewerror.AsViewError(err).IsAllCandidatesExcluded())
 		require.Zero(t, call.Times())
+		require.Nil(t, attempt.Load())
 		owner.watcher = fakeAssignmentWatcher{assignment: &route}
 		_, err = owner.QueryViewClient().GetQueryPlan(ctx, "p0_100v0", req)
 		require.Same(t, failure, err)
+		require.Equal(t, &route, attempt.Load())
 		require.Equal(t, 1, call.Times())
 		require.Equal(t, 1, reports.Times())
 	})

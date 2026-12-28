@@ -163,7 +163,7 @@ func TestFanOutIndependentEvidenceSurvivesCancellation(t *testing.T) {
 			<-child.Done()
 		}
 		err := []error{q1, viewerror.NewViewInvalidated("stale"), picker.ErrSubConnNotReady, context.Canceled}[i]
-		return client.workerError(child, qviews.NewQueryNode(int64(i+1)), key.ShardID.IntoProto(), key.QueryViewVersion.IntoProto(), time.Now(), err)
+		return client.workerError(child, qviews.NewQueryNode(int64(i+1)), 0, key.ShardID.IntoProto(), key.QueryViewVersion.IntoProto(), time.Now(), err)
 	})
 	require.ErrorIs(t, err, q1)
 	require.Contains(t, b.views["a"], key)

@@ -268,3 +268,86 @@ func TestInvalidStreamCannotDispatchLocalCandidates(t *testing.T) {
 		require.Nil(t, plan)
 	}
 }
+
+func TestWeightedCandidatePool(t *testing.T) {
+	req := &viewpb.GetQueryPlanRequest{CollectionId: 99, Vchannel: "p_1v0", Request: &viewpb.GetQueryPlanRequest_LegacySearchRequest{LegacySearchRequest: &internalpb.SearchRequest{}}}
+	resp := retrySearchPlan(req.Vchannel, 1, 11, true)
+	addAlternative(resp, 1, 13)
+	plan, err := resolvePlan(req, resp, nil)
+	require.NoError(t, err)
+	require.EqualValues(t, 99, plan.CollectionID)
+	a, b, c := plan.Routes[0], plan.Routes[1], plan.Routes[2]
+	f := RouteFilter{BypassHandoff: true, FailedQueryNodes: map[int64]struct{}{13: {}}, selection: SelectionConfig{LatencyWeighted: true, Decay: time.Minute}}
+	// A healthy lower version cannot make a replica with a failed target disjoint.
+	require.Equal(t, []int64{2}, filterCandidatePool(plan, f).ids)
+	for _, s := range []RouteSelector{RandomRouteSelector{}, latencyWeightedSelector{}} {
+		result, ok := s.Select(t.Context(), plan, f)
+		require.True(t, ok)
+		require.Same(t, b, result.Primary)
+	}
+	f.BypassHandoff = false
+	require.Len(t, filterCandidatePool(plan, f).ids, 2)
+	f.TriedReplicas = map[int64]struct{}{1: {}, 2: {}}
+	require.Len(t, filterCandidatePool(plan, f).ids, 2)
+	require.Same(t, c, costRoutes([]*CandidateRoute{a, c}, true)[0])
+	require.Same(t, c, costRoutes([]*CandidateRoute{c, a}, true)[0])
+	nodes := map[int64]nodeEstimate{
+		11: {known: true, mean: time.Millisecond, inflight: 1},
+		13: {penalty: 8 * time.Millisecond},
+	}
+	routes := []*CandidateRoute{a, c}
+	require.Len(t, costRoutes(routes, false), 2)
+	require.Equal(t, float64(5*time.Millisecond), replicaCost(routes, nodes, time.Millisecond))
+	a.Dispatch = &viewpb.RouteDispatch{Weight: 0.75}
+	c.Dispatch = &viewpb.RouteDispatch{Weight: 0.25}
+	require.Equal(t, float64(3500*time.Microsecond), replicaCost(routes, nodes, time.Millisecond))
+	a.Dispatch.Weight, c.Dispatch.Weight = 0, 0
+	require.Equal(t, float64(5*time.Millisecond), replicaCost(routes, nodes, time.Millisecond))
+	c.Dispatch.Mirror = true
+	require.Same(t, a, costRoutes(routes, false)[0])
+	require.Same(t, a, costRoutes([]*CandidateRoute{c, a}, false)[0])
+	sn := qviews.NewStreamingNodeFromVChannel(req.Vchannel)
+	require.Equal(t, float64(minNodeCost), (&CandidateRoute{WorkNodes: []qviews.WorkNode{sn}}).cost(nodes, time.Second))
+	a.WorkNodes = append(a.WorkNodes, sn, qviews.NewQueryNode(13))
+	require.Equal(t, float64(8*time.Millisecond), a.cost(nodes, time.Millisecond))
+}
+
+func TestWeightedReplicaShare(t *testing.T) {
+	now := time.Now()
+	const decay = time.Minute
+	stats := &qnStatsStore{}
+	selector := latencyWeightedSelector{stats}
+	plan := &ResolvedPlan{CollectionID: 1}
+	for id := int64(1); id <= 2; id++ {
+		plan.Routes = append(plan.Routes, &CandidateRoute{ShardID: qviews.ShardID{ReplicaID: id}, WorkNodes: []qviews.WorkNode{qviews.NewQueryNode(id)}})
+	}
+	firstShare := func(floor float64) float64 {
+		f := RouteFilter{selection: SelectionConfig{LatencyWeighted: true, Decay: decay, MinShare: floor}}
+		n := 0
+		for range 4000 {
+			res, _ := selector.Select(t.Context(), plan, f)
+			if res.Primary == plan.Routes[0] {
+				n++
+			}
+		}
+		return float64(n) / 4000
+	}
+	require.InDelta(t, 0.5, firstShare(0), 0.06)
+	stats.record(t.Context(), qnKey{1, 1}, now.Add(-time.Millisecond), now, decay, queryOK)
+	// An unknown node starts at the known mean.
+	require.InDelta(t, 0.5, firstShare(0), 0.06)
+	stats.record(t.Context(), qnKey{1, 2}, now.Add(-time.Millisecond), now, decay, queryOK)
+	stats.record(t.Context(), qnKey{1, 2}, now, now, decay, queryQNOverload)
+	require.InDelta(t, 0.5, firstShare(0), 0.06)
+	for range 3 {
+		stats.record(t.Context(), qnKey{1, 2}, now, now, decay, queryNodeFailure)
+	}
+	require.Greater(t, firstShare(0), 0.97)
+	require.InDelta(t, 0.8, firstShare(0.2), 0.05)
+	require.InDelta(t, 0.5, firstShare(0.8), 0.06)
+	stats.record(t.Context(), qnKey{2, 1}, now.Add(-time.Second), now, decay, queryOK)
+	require.Equal(t, time.Millisecond, stats.estimate(qnKey{1, 1}, now, decay).mean)
+	require.Greater(t, stats.estimate(qnKey{3, 1}, now, decay).mean, 400*time.Millisecond)
+	plan.Routes[1].WorkNodes = []qviews.WorkNode{qviews.NewStreamingNodeFromVChannel("p_1v0"), qviews.NewQueryNode(1)}
+	require.InDelta(t, 0.5, firstShare(0), 0.06)
+}

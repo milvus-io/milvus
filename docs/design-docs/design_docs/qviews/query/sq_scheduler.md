@@ -144,7 +144,7 @@ For each primary scan the dispatcher visits groups in bucket admission order, up
 
 When Phase 2 RPC admission is full, the Framework asks the scheduler to clean up handles still waiting for their first claim. It removes canceled and expired handles and returns `DeadlineExceeded` to those within `queryNode.scheduler.scheduleReadPolicy.taskDeadlineAdvance` of their RPC deadline (default 50 ms). A zero advance preserves the actual deadline. Cleanup scans are spaced by `taskCleanupInterval` (default 1 ms, zero allows every attempt). Requests preparing reads, already running or sending results retain their RPC slots. Admission rechecks capacity after cleanup and refuses the incoming RPC if the limit still holds.
 
-`queryNode.scheduler.maxQueueWaitRatio` defaults to 0.15. A nonpositive ratio disables the additional queue time budget. `maxQueueWait` defaults to 1 s and applies only when the ratio is enabled. The handle's first initial scan submission starts one budget shared by all its segments and Hybrid subqueries. View and MVCC waits and plan preparation precede submission. The scheduler uses the earliest applicable limit.
+`queryNode.scheduler.maxQueueWaitRatio` defaults to 0.2. A nonpositive ratio disables the additional queue time budget. `maxQueueWait` defaults to 1 s and applies only when the ratio is enabled. The handle's first initial scan submission starts one budget shared by all its segments and Hybrid subqueries. View and MVCC waits and plan preparation precede submission. The scheduler uses the earliest applicable limit.
 
 - If the RPC has a deadline, multiply its remaining time by `min(maxQueueWaitRatio, 1)`.
 - If `maxQueueWait > 0`, also cap the wait at that duration.

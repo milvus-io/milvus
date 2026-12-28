@@ -518,7 +518,7 @@ proxy:
     decay: 10s # Time constant of the exponential decay for replica latency samples and failure penalties.
     minShare: 0.001 # Minimum selection share of each eligible replica so slow or recovering replicas keep being probed.
   hedging:
-    enabled: true # Enable hedged Search/Query attempts across replicas, independent of proxy.replicaSelectionPolicy. Sends at most one hedge per shard request across all retry rounds.
+    enabled: true # Enable hedged Search/Query attempts across replicas, independent of proxy.replicaSelectionPolicy. QueryView allows at most one planning hedge and one execution hedge per shard across all retry rounds.
     minDelay: 200ms # Minimum wait before dispatching a hedged attempt; actual delay is max(minDelay, recent p99 latency).
   mustUsePartitionKey: false # switch for whether proxy must use partition key for the collection
   resolveAliasForPrivilege: true # switch for whether proxy shall resolve alias to actual collection name during RBAC privilege checks
@@ -570,7 +570,7 @@ proxy:
   queryNodePooling:
     size: 10 # the size for shardleader(querynode) client pool
   reduceStream:
-    enabled: true # Refreshable. Route supported new requests through Streaming Reduce. Streaming Search and Query stay on SearchOnViewStream/QueryOnViewStream without latency-weighted selection or hedging; batch requests (enabled=false) use adaptive replica selection and hedging.
+    enabled: true # Refreshable. Use Streaming Reduce (SearchOnViewStream/QueryOnViewStream) for supported requests. Both streaming and batch (SearchOnView/QueryOnView) use Proxy replica selection and one fail-fast overload switch to a different replica.
     chunkBytes: 262144 # Refreshable. Reducible-payload byte threshold captured once per request. Invalid or non-positive values use the default of 262144 bytes.
     preAllocFactor: 1 # Fraction of the requested rows to reserve initially, rounded up. Use 0 for no initial reservation or 1 for the full page. Invalid values use 1.
   # The minimum data ratio required to return a partial search result instead of failing. The default of
@@ -863,9 +863,9 @@ queryNode:
   scheduler:
     unsolvedQueueSize: 1024 # Maximum pending legacy requests or concurrent Phase 2 QueryView RPCs per worker. Nonpositive disables the limit.
     # Share of the remaining RPC deadline allocated to initial QueryView queueing.
-    # A sustained wait above half this budget rejects new submissions. The first primary claim ends the budget.
+    # A sustained wait above half this budget rejects new submissions (with the default 0.2, 10% of the remaining deadline). The first primary claim ends the budget.
     # A nonpositive ratio disables both queue wait checks. RPC deadlines and capacity limits still apply.
-    maxQueueWaitRatio: 0.15
+    maxQueueWaitRatio: 0.2
     maxQueueWait: 1s # The longest a read task may wait in the queue when maxQueueWaitRatio is positive, whatever its deadline, and what a task without a deadline may wait. It supports duration strings such as 500ms and 1s. A bare number is interpreted as milliseconds.
     queueWaitSustainWindow: 100ms # Window for the minimum time to first dispatch per resource class. Zero checks only the current queue head. Bare numbers are milliseconds.
     cpuRatio: 10 # ratio used to estimate read task cpu usage.

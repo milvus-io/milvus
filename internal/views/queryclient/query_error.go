@@ -20,13 +20,14 @@ import (
 // workNodeFailure survives internal reduction and retains the full physical
 // View identity. The WAL worker's actual server may differ from the plan owner.
 type workNodeFailure struct {
-	node    qviews.WorkNode
-	nodeID  int64
-	shardID qviews.ShardID
-	version qviews.QueryViewVersion
-	changed <-chan struct{}
-	started time.Time
-	err     error
+	collectionID int64
+	node         qviews.WorkNode
+	nodeID       int64
+	shardID      qviews.ShardID
+	version      qviews.QueryViewVersion
+	changed      <-chan struct{}
+	started      time.Time
+	err          error
 }
 
 func (e *workNodeFailure) Error() string { return e.err.Error() }

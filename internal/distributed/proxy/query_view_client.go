@@ -97,8 +97,9 @@ func newDefaultProxyViewQueryClient(etcdCli *clientv3.Client, vchannelProvider r
 	)
 	client := queryclient.NewLegacyViewQueryClient(
 		queryclient.ViewQueryClientConfig{
-			LoadInfoClient: loadInfoClient,
-			QueryHook:      hook,
+			LoadInfoClient:  loadInfoClient,
+			SelectionConfig: proxySelectionConfig,
+			QueryHook:       hook,
 		},
 		queryPlanClient,
 		queryServiceClient,
@@ -111,4 +112,15 @@ func newDefaultProxyViewQueryClient(etcdCli *clientv3.Client, vchannelProvider r
 		queryNodeClient.Close()
 	}
 	return client, closeFunc, nil
+}
+
+func proxySelectionConfig() queryclient.SelectionConfig {
+	p := &paramtable.Get().ProxyCfg
+	return queryclient.SelectionConfig{
+		LatencyWeighted: p.ReplicaSelectionPolicy.GetValue() == "latency_weighted",
+		Decay:           p.LatencyWeightedDecay.GetAsDurationByParse(),
+		MinShare:        p.LatencyWeightedMinShare.GetAsFloat(),
+		HedgeEnabled:    p.HedgingEnabled.GetAsBool(),
+		HedgeMinDelay:   p.HedgingMinDelay.GetAsDurationByParse(),
+	}
 }

@@ -19,6 +19,7 @@ package grpcproxy
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/require"
@@ -169,4 +170,25 @@ func TestDefaultProxyViewQueryClientRequiresEnabledHooks(t *testing.T) {
 		_, _, err := newDefaultProxyViewQueryClient(nil, fakeViewQueryClientProxy{}, nil)
 		require.ErrorIs(t, err, merr.ErrServiceInternal)
 	})
+}
+
+func TestProxySelectionConfigRefresh(t *testing.T) {
+	params := paramtable.Get()
+	p := &params.ProxyCfg
+	for item, value := range map[*paramtable.ParamItem]string{
+		&p.ReplicaSelectionPolicy:  "latency_weighted",
+		&p.LatencyWeightedDecay:    "7s",
+		&p.LatencyWeightedMinShare: "0.03",
+		&p.HedgingEnabled:          "true",
+		&p.HedgingMinDelay:         "88ms",
+	} {
+		key, old := item.Key, item.GetValue()
+		t.Cleanup(func() { require.NoError(t, params.Save(key, old)) })
+		require.NoError(t, params.Save(key, value))
+	}
+	cfg := proxySelectionConfig()
+	require.Equal(t, queryclient.SelectionConfig{LatencyWeighted: true, Decay: 7 * time.Second, MinShare: 0.03, HedgeEnabled: true, HedgeMinDelay: 88 * time.Millisecond}, cfg)
+	require.NoError(t, params.Save(p.ReplicaSelectionPolicy.Key, "round_robin"))
+	require.False(t, proxySelectionConfig().LatencyWeighted)
+	require.True(t, cfg.LatencyWeighted)
 }

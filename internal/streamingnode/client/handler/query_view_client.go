@@ -17,6 +17,7 @@ import (
 	searchreducestream "github.com/milvus-io/milvus/internal/util/searchutil/reduce_stream"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/service/contextutil"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/service/lazygrpc"
+	"github.com/milvus-io/milvus/internal/views/lbstats"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 	worknodehandler "github.com/milvus-io/milvus/internal/views/worknode/handler"
@@ -48,6 +49,9 @@ type QueryViewClient interface {
 type queryViewClient struct {
 	rounds           sync.Map // Phase 1 PChannel -> *atomic.Uint64
 	phase2Rounds     sync.Map // Phase 2 PChannel -> *atomic.Uint64
+	stats            *snStatsStore
+	retryBudget      *lbstats.RetryBudget
+	config           func() snSelectionConfig
 	owner            *handlerClientImpl
 	queryPlanService lazygrpc.Service[viewpb.QueryPlanServiceClient]
 	viewQueryService lazygrpc.Service[viewpb.ViewQueryServiceClient]
@@ -61,6 +65,9 @@ type viewRPCResult[T any] struct {
 
 func newQueryViewClient(owner *handlerClientImpl, conn lazygrpc.Conn) QueryViewClient {
 	client := &queryViewClient{
+		stats:            &snStatsStore{},
+		retryBudget:      lbstats.NewRetryBudget(),
+		config:           proxySNSelectionConfig,
 		owner:            owner,
 		queryPlanService: lazygrpc.WithServiceCreator(conn, viewpb.NewQueryPlanServiceClient),
 		viewQueryService: lazygrpc.WithServiceCreator(conn, viewpb.NewViewQueryServiceClient),
@@ -137,13 +144,17 @@ func executeQueryPlanRPC[T any](
 	call func(context.Context, viewpb.QueryPlanServiceClient) (T, error),
 ) (T, *types.PChannelInfoAssigned, error) {
 	pchannel := funcutil.ToPhysicalChannel(vchannel)
+	decay := qvc.selectionConfig().Decay
 	logger := mlog.With(mlog.FieldPChannel(pchannel), mlog.String("handler", method))
 	return executeViewRPC(ctx, qvc, logger, pchannel, strong, method, func(ctx context.Context, assign *types.PChannelInfoAssigned) (viewRPCResult[T], error) {
 		client, err := qvc.queryPlanService.GetService(ctx)
 		if err != nil {
 			return viewRPCResult[T]{}, err
 		}
-		resp, err := call(ctx, client)
+		contextutil.RecordQueryWALReplicaAttempt(ctx, assign)
+		resp, err := observeSNRPC(ctx, qvc.stats, pchannel, *assign, decay, func() (T, error) {
+			return call(ctx, client)
+		})
 		return viewRPCResult[T]{resp: resp, source: assign, err: err}, nil
 	})
 }
@@ -296,5 +307,7 @@ func (qvc *queryViewClient) ReadHitsOnView(ctx context.Context, pchannel types.P
 	}
 	rpcCtx := contextutil.WithFailFastPick(contextutil.WithPickServerID(ctx, source.Node.ServerID))
 	rpcCtx = worknodehandler.EncodeQueryViewPChannelToOutgoingContext(rpcCtx, readChannel(source.Channel))
-	return client.ReadHitsOnView(rpcCtx, req, grpc.WaitForReady(false), grpc.MaxRetryRPCBufferSize(0))
+	return observeSNRPC(ctx, qvc.stats, pchannel.Name, *source, qvc.selectionConfig().Decay, func() (*viewpb.ReadHitsOnViewResponse, error) {
+		return client.ReadHitsOnView(rpcCtx, req, grpc.WaitForReady(false), grpc.MaxRetryRPCBufferSize(0))
+	})
 }

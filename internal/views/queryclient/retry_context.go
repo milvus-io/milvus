@@ -6,7 +6,11 @@ import (
 	"sync"
 	"time"
 
+	"github.com/cockroachdb/errors"
+
+	"github.com/milvus-io/milvus/internal/views/lbstats"
 	"github.com/milvus-io/milvus/internal/views/qviews"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
 const (
@@ -24,8 +28,13 @@ type logicalShard struct {
 }
 
 type shardBudget struct {
+	deposited        bool
+	planHedgeUsed    bool
+	execHedgeUsed    bool
+	charge           error // Failure authorizing the next controlled dispatch, including a whole retry.
 	attempts         int
 	overloadSwitched bool
+	pendingOverload  *overloadRetry
 	transient        *transientRetry
 }
 
@@ -130,6 +139,10 @@ func (r *QueryRetryContext) CanRetryWhole(vchannels []string) bool {
 func (r *QueryRetryContext) TryBeginWholeRetry(collectionID int64, vchannels []string) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	return r.tryBeginWholeRetryLocked(collectionID, vchannels)
+}
+
+func (r *QueryRetryContext) tryBeginWholeRetryLocked(collectionID int64, vchannels []string) bool {
 	var id *int64
 	if collectionID != 0 {
 		id = &collectionID
@@ -174,17 +187,55 @@ func (r *QueryRetryContext) ShardAttempts(collectionID int64, vchannel string) i
 	return r.shards[logicalShard{collectionID, vchannel}].attempts
 }
 
+func (r *QueryRetryContext) TryMarkDeposited(key logicalShard) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	b := r.shards[key]
+	if b.deposited {
+		return false
+	}
+	b.deposited = true
+	r.shards[key] = b
+	return true
+}
+
+func (r *QueryRetryContext) markCharge(key logicalShard, err error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.markChargeLocked(key, err)
+}
+
+func (r *QueryRetryContext) markChargeLocked(key logicalShard, err error) {
+	b := r.shards[key]
+	b.charge = err
+	r.shards[key] = b
+}
+
+// Planning failures count against the attempt limit without dispatching.
 func (r *QueryRetryContext) consumeShard(key logicalShard, switchReplica bool) bool {
+	ok, _ := r.admitShard(key, switchReplica, nil)
+	return ok
+}
+
+// Check both limits before committing either. The shared bucket never calls
+// back into a request. Planning waits preserve the pending charge.
+func (r *QueryRetryContext) admitShard(key logicalShard, switchReplica bool, bucket *lbstats.RetryBudget) (bool, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	budget := r.shards[key]
 	if budget.attempts >= r.maxShardAttempts || (switchReplica && budget.overloadSwitched) {
-		return false
+		return false, nil
+	}
+	if bucket != nil && budget.charge != nil {
+		if !bucket.TryConsume(time.Now()) {
+			return false, budget.charge
+		}
+		budget.charge = nil
 	}
 	budget.attempts++
 	budget.overloadSwitched = budget.overloadSwitched || switchReplica
 	r.shards[key] = budget
-	return true
+	return true, nil
 }
 
 func (r *QueryRetryContext) recordTransientLocked(key logicalShard, nodeID int64, a *routingAttempt) {
@@ -236,4 +287,138 @@ func (r *QueryRetryContext) endWait() bool {
 	}
 	r.routingWaitExhausted = remaining <= 0
 	return r.routingWaitExhausted
+}
+
+func (r *QueryRetryContext) CanClaimPlanHedge(key logicalShard) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return !r.shards[key].planHedgeUsed
+}
+
+func (r *QueryRetryContext) TryClaimPlanHedge(key logicalShard) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	b := r.shards[key]
+	if b.planHedgeUsed {
+		return false
+	}
+	b.planHedgeUsed = true
+	r.shards[key] = b
+	return true
+}
+
+func (r *QueryRetryContext) CanClaimExecHedge(key logicalShard) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return !r.shards[key].execHedgeUsed
+}
+
+func (r *QueryRetryContext) TryClaimExecHedge(key logicalShard) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	b := r.shards[key]
+	if b.execHedgeUsed {
+		return false
+	}
+	b.execHedgeUsed = true
+	r.shards[key] = b
+	return true
+}
+
+func (r *QueryRetryContext) markOverloadSwitched(key logicalShard) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	b := r.shards[key]
+	b.overloadSwitched = true
+	r.shards[key] = b
+}
+
+type overloadRetry struct {
+	err       error
+	replicaID int64
+}
+
+func (r *QueryRetryContext) takeOverload(key logicalShard) *overloadRetry {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	b := r.shards[key]
+	pending := b.pendingOverload
+	if pending != nil {
+		b.pendingOverload = nil
+		r.shards[key] = b
+	}
+	return pending
+}
+
+// A round belongs to a single Hybrid result. A final reducer can surface
+// only one error, so capture independent failures below that reducer.
+type hybridReceiveRound struct {
+	mu       sync.Mutex
+	failures []shardReceiveFailure
+}
+
+type shardReceiveFailure struct {
+	key               logicalShard
+	err               error
+	replicaID         int64
+	hasAlternative    bool
+	hedgeSent         bool
+	wasOverloadSwitch bool
+}
+
+func (round *hybridReceiveRound) record(f shardReceiveFailure) {
+	round.mu.Lock()
+	defer round.mu.Unlock()
+	round.failures = append(round.failures, f)
+}
+
+// AdmitStreamReceiveRetry runs after Close has joined every receiver. Only
+// Hybrid carries a round. Ordinary Search and Query retain their original gate.
+func (r *QueryRetryContext) AdmitStreamReceiveRetry(collectionID int64, result *LegacySearchResult, err error) bool {
+	unavailable := errors.IsAny(err, merr.ErrServiceUnavailable, merr.ErrQueryViewNotReady)
+	if merr.GetErrorType(err) == merr.InputError || merr.IsCanceledOrTimeout(err) || IsAllCandidatesExcluded(err) {
+		return false
+	}
+	if result == nil || result.round == nil {
+		return unavailable && r.WorkerAttributedFailure() && r.TryBeginWholeRetry(collectionID, nil)
+	}
+	if !unavailable && !errors.Is(err, merr.ErrServiceTooManyRequests) {
+		return false
+	}
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	overloads := make(map[logicalShard]overloadRetry)
+	var workers []*workNodeFailure
+	for _, f := range result.round.failures {
+		class := classifyQueryError(f.err)
+		if f.wasOverloadSwitch || class == queryWALOverload || isQueryInputError(f.err) || IsAllCandidatesExcluded(f.err) {
+			return false
+		}
+		var worker *workNodeFailure
+		if errors.As(f.err, &worker) {
+			workers = append(workers, worker)
+		}
+		if class == queryQNOverload {
+			if worker == nil || worker.node.NodeType() != qviews.NodeTypeQueryNode ||
+				f.hedgeSent || !f.hasAlternative || r.shards[f.key].overloadSwitched {
+				return false
+			}
+			overloads[f.key] = overloadRetry{f.err, f.replicaID}
+		}
+	}
+	if len(workers) == 0 || (!unavailable && len(overloads) == 0) || !r.tryBeginWholeRetryLocked(collectionID, nil) {
+		return false
+	}
+	// No shard is charged until every failure and the whole round qualify.
+	for _, worker := range workers {
+		r.markWholeChargeLocked(worker)
+	}
+	for key, pending := range overloads {
+		b := r.shards[key]
+		b.pendingOverload = &pending
+		r.shards[key] = b
+		r.markChargeLocked(key, pending.err)
+	}
+	return true
 }

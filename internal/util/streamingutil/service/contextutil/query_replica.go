@@ -2,6 +2,7 @@ package contextutil
 
 import (
 	"context"
+	"sync/atomic"
 
 	"github.com/cockroachdb/errors"
 
@@ -43,6 +44,21 @@ func WithQueryWALReplicaSink(ctx context.Context, out **types.PChannelInfoAssign
 func RecordQueryWALReplica(ctx context.Context, route *types.PChannelInfoAssigned) {
 	if out, _ := ctx.Value(queryReplicaSinkKey{}).(**types.PChannelInfoAssigned); out != nil {
 		*out = route
+	}
+}
+
+type queryReplicaAttemptKey struct{}
+
+// WithQueryWALReplicaAttemptSink lets a hedge observe the current planning RPC.
+func WithQueryWALReplicaAttemptSink(ctx context.Context, out *atomic.Pointer[types.PChannelInfoAssigned]) context.Context {
+	return context.WithValue(ctx, queryReplicaAttemptKey{}, out)
+}
+
+// RecordQueryWALReplicaAttempt publishes an immutable route before dispatch.
+// Transport failover may publish another route during the same GetQueryPlan.
+func RecordQueryWALReplicaAttempt(ctx context.Context, route *types.PChannelInfoAssigned) {
+	if out, _ := ctx.Value(queryReplicaAttemptKey{}).(*atomic.Pointer[types.PChannelInfoAssigned]); out != nil {
+		out.Store(route)
 	}
 }
 
@@ -98,3 +114,20 @@ func WithWriterFirstQueryPlan(ctx context.Context, source *types.PChannelInfoAss
 	return context.WithValue(WithFailFastQueryPlan(WithPreviousQueryWALReplica(ctx, source)), writerFirstKey{}, true)
 }
 func WriterFirstQueryPlan(ctx context.Context) bool { return ctx.Value(writerFirstKey{}) == true }
+
+// QueryPlanHedgeSlot limits speculative planning across retries of one shard.
+type QueryPlanHedgeSlot interface {
+	Available() bool
+	TryClaim() bool
+}
+
+type planHedgeSlotKey struct{}
+
+func WithQueryPlanHedgeSlot(ctx context.Context, slot QueryPlanHedgeSlot) context.Context {
+	return context.WithValue(ctx, planHedgeSlotKey{}, slot)
+}
+
+func QueryPlanHedgeSlotFromContext(ctx context.Context) QueryPlanHedgeSlot {
+	slot, _ := ctx.Value(planHedgeSlotKey{}).(QueryPlanHedgeSlot)
+	return slot
+}

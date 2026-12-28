@@ -52,12 +52,9 @@ func QueryViewLoadError(ctx context.Context, node taskmodel.TaskNode, collection
 // retryStreamReceive runs after all streams have closed and before Proxy
 // publishes any results. The task has no resolver output, so check every
 // tracked shard of this collection, including shards that already succeeded.
-func retryStreamReceive(ctx context.Context, collectionID int64, err error) bool {
+func retryStreamReceive(ctx context.Context, collectionID int64, err error, result *queryclient.LegacySearchResult) bool {
 	r := queryclient.QueryRetryContextFromContext(ctx)
-	if ctx.Err() != nil || !errors.IsAny(err, merr.ErrServiceUnavailable, merr.ErrQueryViewNotReady) ||
-		merr.GetErrorType(err) == merr.InputError || merr.IsCanceledOrTimeout(err) ||
-		queryclient.IsAllCandidatesExcluded(err) || !r.WorkerAttributedFailure() ||
-		!r.TryBeginWholeRetry(collectionID, nil) {
+	if ctx.Err() != nil || !r.AdmitStreamReceiveRetry(collectionID, result, err) {
 		return false
 	}
 	delay := time.Duration(50+rand.IntN(101)) * time.Millisecond
