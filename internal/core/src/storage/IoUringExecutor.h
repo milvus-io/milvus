@@ -42,7 +42,8 @@ class IoUringExecutor {
 
     // Call once and require success before Submit. Ring setup, opcode probe
     // and eventfd registration return negative errno on failure. Local resource
-    // failures throw. Destroy the executor if initialization fails.
+    // failures throw. Destroy the executor if initialization fails. The supplied
+    // registration function also runs when the ring is rebuilt.
     int
     Init(int (*register_eventfd)(io_uring*, int) = nullptr);
 
@@ -59,7 +60,8 @@ class IoUringExecutor {
      * enqueueing. Referenced buffers and fds remain caller-owned
      * and must survive until completion. Cancellation observed through batch
      * admission returns {-ECANCELED, false}. After admission the request drains
-     * even if the kernel has not yet accepted it.
+     * even if the kernel has not yet accepted it. A submission timeout returns
+     * {-EAGAIN, false}. New requests can rebuild the ring after it drains.
      */
     folly::coro::Task<Result>
     Submit(io_uring_sqe sqe,

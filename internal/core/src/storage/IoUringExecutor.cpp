@@ -21,6 +21,7 @@
 #include <array>
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <coroutine>
 #include <cstring>
 #include <system_error>
@@ -35,6 +36,10 @@
 namespace milvus::storage {
 
 namespace {
+using Clock = std::chrono::steady_clock;
+constexpr auto kRetryBudget = std::chrono::seconds(1);
+constexpr auto kRebuildCooldown = std::chrono::seconds(1);
+constexpr auto kMaxBackoff = std::chrono::milliseconds(32);
 constexpr size_t kRingEntries = 128;
 constexpr size_t kDefaultMaxInflight = 64;
 std::atomic<size_t> max_inflight{kDefaultMaxInflight};
@@ -157,10 +162,13 @@ struct IoUringExecutor::Impl final : folly::EventHandler,
     std::array<Request*, kRingEntries> batch{};
     size_t submitted{0};
     size_t prepared{0};
-    unsigned retries{0};
+    Clock::time_point retry_deadline{};
+    Clock::time_point rebuild_after{};
+    std::chrono::milliseconds backoff{1};
     size_t inflight{0};
     int failure{0};
     int (*submit)(io_uring*);
+    int (*register_eventfd)(io_uring*, int){nullptr};
 
     explicit Impl(int (*submit_fn)(io_uring*))
         : submit(submit_fn ? submit_fn : io_uring_submit) {
@@ -175,22 +183,27 @@ struct IoUringExecutor::Impl final : folly::EventHandler,
                 folly::EventHandler::detachEventBase();
                 cancelTimeout();
                 detachTimeoutManager();
-                if (initialized) {
-                    io_uring_queue_exit(&ring);
-                    initialized = false;
-                }
+                CloseRing();
             });
             worker.reset();
+        } else {
+            CloseRing();
         }
-        if (initialized)
-            io_uring_queue_exit(&ring);
         if (completion_fd >= 0)
             close(completion_fd);
     }
 
+    void
+    CloseRing() noexcept {
+        if (initialized) {
+            io_uring_queue_exit(&ring);
+            initialized = false;
+        }
+    }
+
     // Ordinary submission counts identify accepted SQEs; no SQPOLL/deferred work.
     int
-    Init(int (*register_eventfd)(io_uring*, int)) {
+    OpenRing() noexcept {
         const int result = io_uring_queue_init(kRingEntries, &ring, 0);
         if (result < 0)
             return result;
@@ -209,15 +222,23 @@ struct IoUringExecutor::Impl final : folly::EventHandler,
             !io_uring_opcode_supported(probe, IORING_OP_OPENAT) ||
             !io_uring_opcode_supported(probe, IORING_OP_CLOSE))
             return -EOPNOTSUPP;
+        return 0;
+    }
+
+    int
+    Init(int (*register_fn)(io_uring*, int)) {
+        const int rc = OpenRing();
+        if (rc < 0)
+            return rc;
         completion_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
         if (completion_fd < 0) {
             ThrowInfo(ErrorCode::FileWriteFailed,
                       "Cannot create io_uring notification fd: {}",
                       strerror(errno));
         }
-        const int registered =
-            (register_eventfd ? register_eventfd : io_uring_register_eventfd)(
-                &ring, completion_fd);
+        register_eventfd =
+            register_fn ? register_fn : io_uring_register_eventfd;
+        const int registered = register_eventfd(&ring, completion_fd);
         if (registered < 0)
             return registered;
         try {
@@ -249,16 +270,38 @@ struct IoUringExecutor::Impl final : folly::EventHandler,
         request->continuation.resume();
     }
 
+    // Reuse the worker and eventfd only after the old ring has drained.
+    int
+    Recover() noexcept {
+        if (failure != -EAGAIN || initialized || Clock::now() < rebuild_after)
+            return failure;
+        int rc = OpenRing();
+        if (rc == 0)
+            rc = register_eventfd(&ring, completion_fd);
+        if (rc < 0) {
+            CloseRing();
+            rebuild_after = Clock::now() + kRebuildCooldown;
+            return rc;
+        }
+        all = {};
+        ordinary = {};
+        failure = 0;
+        return 0;
+    }
+
     // Called only on the EventBase. Coalesce arrivals into one loop callback.
     void
     Enqueue(Request* request) noexcept {
-        if (failure) {
-            Complete(request, failure);
-            return;
-        }
         if (request->token.isCancellationRequested()) {
             Complete(request, -ECANCELED);
             return;
+        }
+        if (failure) {
+            const int rc = Recover();
+            if (rc < 0) {
+                Complete(request, rc);
+                return;
+            }
         }
         // Boost inserts before upper_bound, preserving FIFO for equal sequences.
         auto& queues = request->IsSync() ? sync_pending : pending;
@@ -347,9 +390,14 @@ struct IoUringExecutor::Impl final : folly::EventHandler,
     }
 
     void
-    FinishFailure() noexcept {
-        if (!failure || !initialized)
-            return;
+    FailBatch(int error) noexcept {
+        cancelLoopCallback();
+        failure = error;
+        waiting = 0;
+        for (auto* queues : {&pending, &sync_pending})
+            for (auto& queue : *queues)
+                queue.clear_and_dispose(
+                    [this](Request* r) { Complete(r, failure); });
         // Submissions have stopped and the ring has no SQPOLL thread.
         while (submitted < prepared) {
             auto* request = batch[submitted++];
@@ -357,11 +405,11 @@ struct IoUringExecutor::Impl final : folly::EventHandler,
                 --syncing;
             Complete(request, failure);
         }
-        if (inflight != 0)
-            return;
-        unregisterHandler();
-        io_uring_queue_exit(&ring);
-        initialized = false;
+        submitted = prepared = 0;
+        retry_deadline = {};
+        backoff = std::chrono::milliseconds(1);
+        if (inflight == 0)
+            CloseRing();
     }
 
     void
@@ -388,6 +436,21 @@ struct IoUringExecutor::Impl final : folly::EventHandler,
         }
     }
 
+    bool
+    ScheduleRetry() noexcept {
+        cancelLoopCallback();
+        const auto now = Clock::now();
+        if (retry_deadline == Clock::time_point{})
+            retry_deadline = now + kRetryBudget;
+        const auto remaining =
+            std::chrono::ceil<std::chrono::milliseconds>(retry_deadline - now);
+        // A pending poll may never signal. Bound the wait even with I/O in flight.
+        const auto delay =
+            std::min(remaining, inflight ? kMaxBackoff : backoff);
+        backoff = std::min(backoff * 2, kMaxBackoff);
+        return delay.count() > 0 && scheduleTimeout(delay);
+    }
+
     void
     timeoutExpired() noexcept override {
         runLoopCallback();
@@ -399,34 +462,22 @@ struct IoUringExecutor::Impl final : folly::EventHandler,
         if (!retrying)
             PrepareBatch();
         while (submitted < prepared) {
+            if (retry_deadline != Clock::time_point{} &&
+                Clock::now() >= retry_deadline)
+                return FailBatch(-EAGAIN);
             const int result = submit(&ring);
             if (result == -EINTR)
                 continue;
-            if (result <= 0) {
-                cancelLoopCallback();
-                if (result == -EAGAIN && retries < 6) {
-                    // A poll may never wake us. Give completions up to 32 ms
-                    // to free resources, or back off from 1 ms on an idle ring.
-                    const auto delay_ms = inflight ? 32u : (1u << retries);
-                    ++retries;
-                    if (scheduleTimeout(delay_ms))
-                        return;
-                }
-                // shortcut: ring stays failed until restart; add recovery if needed.
-                failure = result < 0 ? result : -EIO;
-                waiting = 0;
-                for (auto* queues : {&pending, &sync_pending})
-                    for (auto& queue : *queues)
-                        queue.clear_and_dispose(
-                            [this](Request* r) { Complete(r, failure); });
-                FinishFailure();
+            if (result == -EAGAIN && ScheduleRetry())
                 return;
-            }
-            retries = 0;
+            if (result <= 0)
+                return FailBatch(result < 0 ? result : -EIO);
+            backoff = std::chrono::milliseconds(1);
             submitted += result;
             inflight += result;
         }
         submitted = prepared = 0;
+        retry_deadline = {};
         // Arrivals during a retry could not start their own batch.
         if (retrying && waiting && !isLoopCallbackScheduled())
             worker->getEventBase()->runInLoop(this);
@@ -438,6 +489,9 @@ struct IoUringExecutor::Impl final : folly::EventHandler,
         while (read(completion_fd, &notifications, sizeof(notifications)) < 0 &&
                errno == EINTR) {
         }
+        // A late eventfd notification can outlive the retired ring.
+        if (!initialized)
+            return;
         unsigned head;
         io_uring_cqe* cqe;
         struct Completion {
@@ -452,10 +506,8 @@ struct IoUringExecutor::Impl final : folly::EventHandler,
         }
         io_uring_cq_advance(&ring, count);
         inflight -= count;
-        if (count && prepared && !failure) {
+        if (count && prepared && !failure)
             cancelTimeout();
-            retries = 0;
-        }
         if (count && !failure && (waiting || prepared) &&
             !isLoopCallbackScheduled())
             worker->getEventBase()->runInLoop(this);
@@ -465,7 +517,8 @@ struct IoUringExecutor::Impl final : folly::EventHandler,
                 --syncing;
             Complete(request, result, true);
         }
-        FinishFailure();
+        if (failure && inflight == 0)
+            CloseRing();
     }
 };
 

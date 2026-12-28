@@ -506,11 +506,12 @@ IoUringExecutorTest::CheckRetryWithPendingPoll(bool exhaust_retries) {
         close(gate);
     };
     int calls = 0;
+    bool restored = false;
     std::promise<void> started;
     submit = [&](io_uring* r) {
         if (++calls == 1)
             started.set_value();
-        else if (calls == 2 || exhaust_retries)
+        else if (!restored && (calls == 2 || exhaust_retries))
             return -EAGAIN;
         return io_uring_submit(r);
     };
@@ -523,13 +524,27 @@ IoUringExecutorTest::CheckRetryWithPendingPoll(bool exhaust_retries) {
     EXPECT_EQ(started.get_future().wait_for(3s), std::future_status::ready);
     auto other = std::async(std::launch::async,
                             [&] { return blockingWait(ring.Submit(nop, {})); });
-    EXPECT_EQ(other.wait_for(3s), std::future_status::ready);
+    const auto status = other.wait_for(3s);
+    EXPECT_EQ(status, std::future_status::ready);
+    if (exhaust_retries && status == std::future_status::ready) {
+        // The old poll still owns its ring. No new submission may reach it.
+        restored = true;
+        const auto blocked = blockingWait(ring.Submit(nop, {}));
+        EXPECT_EQ(blocked.value, -EAGAIN);
+        EXPECT_FALSE(blocked.received_cqe);
+    }
     EXPECT_EQ(eventfd_write(gate, 1), 0);
     EXPECT_GT(pending.get().value, 0);
     const auto result = other.get();
     EXPECT_EQ(result.value, exhaust_retries ? -EAGAIN : 0);
     EXPECT_EQ(result.received_cqe, !exhaust_retries);
-    EXPECT_EQ(calls, exhaust_retries ? 8 : 3);
+    if (exhaust_retries) {
+        const auto fresh = blockingWait(ring.Submit(nop, {}));
+        EXPECT_EQ(fresh.value, 0);
+        EXPECT_TRUE(fresh.received_cqe);
+    } else {
+        EXPECT_EQ(calls, 3);
+    }
 }
 
 TEST_F(IoUringExecutorTest, RetriesWhileAnEarlierPollIsStillPending) {
@@ -544,30 +559,58 @@ TEST_F(IoUringExecutorTest, RetriesWithoutInflightCompletions) {
     int calls = 0;
     submit = [&](io_uring* r) {
         EXPECT_EQ(io_uring_sq_ready(r), 1);
-        return ++calls <= 2 ? -EAGAIN : io_uring_submit(r);
+        return ++calls <= 7 ? -EAGAIN : io_uring_submit(r);
     };
     io_uring_sqe sqe{};
     io_uring_prep_nop(&sqe);
     const auto result = blockingWait(ring.Submit(sqe, {}));
     EXPECT_EQ(result.value, 0);
     EXPECT_TRUE(result.received_cqe);
-    EXPECT_EQ(calls, 3);
+    EXPECT_EQ(calls, 8);
 }
 
-TEST_F(IoUringExecutorTest, ExhaustsRetriesWithoutInflightCompletions) {
-    int calls = 0;
-    submit = [&](io_uring*) {
-        ++calls;
-        return -EAGAIN;
+TEST_F(IoUringExecutorTest, RebuildFailureBacksOffAndNeverReplaysExpiredClose) {
+    static int registrations;
+    registrations = 0;
+    IoUringExecutor other([](io_uring* r) {
+        if (registrations == 1)
+            return -EAGAIN;
+        EXPECT_EQ(io_uring_sq_ready(r), 1);
+        return io_uring_submit(r);
+    });
+    ASSERT_EQ(other.Init([](io_uring* r, int fd) {
+        if (++registrations == 2)
+            return -ENOMEM;
+        return io_uring_register_eventfd(r, fd);
+    }),
+              0);
+    const int fd = eventfd(0, EFD_CLOEXEC);
+    ASSERT_GE(fd, 0);
+    SCOPE_EXIT {
+        close(fd);
     };
-    io_uring_sqe sqe{};
-    io_uring_prep_nop(&sqe);
-    for (int i = 0; i < 2; ++i) {
-        const auto result = blockingWait(ring.Submit(sqe, {}));
-        EXPECT_EQ(result.value, -EAGAIN);
-        EXPECT_FALSE(result.received_cqe);
-        EXPECT_EQ(calls, 7);
-    }
+    io_uring_sqe close_sqe{}, nop{};
+    io_uring_prep_close(&close_sqe, fd);
+    io_uring_prep_nop(&nop);
+    const auto start = std::chrono::steady_clock::now();
+    const auto expired = blockingWait(other.Submit(close_sqe, {}));
+    EXPECT_EQ(expired.value, -EAGAIN);
+    EXPECT_FALSE(expired.received_cqe);
+    EXPECT_GE(std::chrono::steady_clock::now() - start, 1s);
+    EXPECT_EQ(registrations, 1);
+
+    const auto failed = blockingWait(other.Submit(nop, {}));
+    EXPECT_EQ(failed.value, -ENOMEM);
+    EXPECT_FALSE(failed.received_cqe);
+    EXPECT_EQ(blockingWait(other.Submit(nop, {})).value, -EAGAIN);
+    EXPECT_EQ(registrations, 2);
+
+    std::this_thread::sleep_for(1s);
+    const auto fresh = blockingWait(other.Submit(nop, {}));
+    EXPECT_EQ(fresh.value, 0);
+    EXPECT_TRUE(fresh.received_cqe);
+    EXPECT_EQ(registrations, 3);
+    EXPECT_NE(fcntl(fd, F_GETFD), -1);
 }
 
 TEST_F(IoUringExecutorTest, ReportsRegistrationFailure) {

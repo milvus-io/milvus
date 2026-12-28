@@ -50,19 +50,25 @@ cancellation check happens when a request enters a batch, before charging
 its scheduling quota. After that point cancellation cannot withdraw the
 request, including during preparation or a retry after a partial submission.
 
-An interrupted submit is retried. After a partial submission, the executor
-submits only the remaining entries. On `-EAGAIN`, it keeps those entries
-in place and retries after the next completion or 32 ms, whichever comes
-first. With nothing in flight, the delay doubles from 1 ms to 32 ms.
-The executor allows six retries without progress. Each accepted submission
-or reaped completion resets that budget.
+An interrupted submit is retried. After a partial submission, only the
+remaining entries are retried. The first `-EAGAIN` starts a one-second
+budget for that batch. Partial progress and completions never extend it.
+With I/O in flight, the next completion or a 32 ms timer triggers a retry.
+Otherwise the delay doubles from 1 ms to 32 ms.
 
-On a terminal submission error or exhausted retries, the executor stops
-submitting and immediately fails queued and unaccepted requests. The ring
-has no kernel submission polling thread (SQPOLL), so the unaccepted entries
-cannot run later. Accepted operations still complete normally before ring
-teardown. Future requests fail with the same submission error. An error
-in an individual completion affects only that operation.
+When the budget expires, queued and unaccepted requests fail with
+`-EAGAIN`. The executor stops submitting to that ring. With no kernel
+submission polling thread (SQPOLL), the unaccepted entries cannot run
+later. Accepted operations keep their buffers until completion. New
+requests receive `-EAGAIN` while those operations drain.
+
+Once the old ring closes, the next request creates a fresh ring on the
+same event thread and registers the existing eventfd. A failed rebuild
+returns its error to that request. For one second subsequent requests
+receive `-EAGAIN` before another request can try again. Other terminal
+submission errors still disable the executor. A kernel completion error
+affects only its own operation.
+
 The `received_cqe` flag identifies a kernel completion. A malformed close
 can fail before removing the descriptor, while a flush error can occur
 after removal. The executor rejects malformed close entries locally so
