@@ -154,48 +154,71 @@ func (s *Server) compactMixedSourceSegments(ctx context.Context, t *datapb.Shard
 		return false, nil
 	}
 
-	// Build parallel batches per partition:
-	// - Large already-sorted segments (>= expected/2 or >= maxRows/2) run 1-by-1 so
-	//   hashSplit preserves IsSorted=true and avoids redundant downstream SortCompaction.
-	// - Smaller or unsorted segments batch up to expected bytes / 2*maxRows / 128 segments
-	//   so multiple DataNode workers split in parallel without fragmenting tiny inputs.
+	// Build parallel batches per (partition, sortedness) targeting ~1 expected-size
+	// output segment per split target (at most 2 expected-size output segments per
+	// task across T1 + T2):
+	// - Sorted segments batch separately from unsorted segments (up to
+	//   MaxSegmentMergeSort inputs when UseMergeSort is enabled, otherwise 1) so
+	//   DataNode K-way merge sort preserves IsSorted=true across multiple sorted
+	//   inputs without emitting half-sized 0.5*expected segments or triggering
+	//   downstream SortCompaction / MixCompaction.
+	// - Target batch input is 2*expected bytes / 2*maxRows rows; non-empty batches
+	//   allow SegmentExpansionRate byte slack so two ~expected segments pair into
+	//   one batch, and seal immediately once >= 2*expected or >= 2*maxRows.
+	expansion := max(1.0, Params.DataCoordCfg.SegmentExpansionRate.GetAsFloat())
+	targetBatchBytes := 2 * expected
+	maxBatchBytes := int64(float64(targetBatchBytes) * expansion)
+	targetBatchRows := 2 * maxRows
+	maxSortedSegs := 1
+	if Params.DataNodeCfg.UseMergeSort.GetAsBool() {
+		maxSortedSegs = min(128, max(1, Params.DataNodeCfg.MaxSegmentMergeSort.GetAsInt()))
+	}
+	const maxUnsortedSegs = 128
+
+	type bucketKey struct {
+		partition int64
+		sorted    bool
+	}
 	var batches []splitBatch
-	byPartition := make(map[int64]*splitBatch)
-	var partitionOrder []int64
-	flushPartition := func(partID int64) {
-		b := byPartition[partID]
+	byBucket := make(map[bucketKey]*splitBatch)
+	var bucketOrder []bucketKey
+	flushBucket := func(k bucketKey) {
+		b := byBucket[k]
 		if b != nil && len(b.ids) > 0 {
 			batches = append(batches, *b)
-			delete(byPartition, partID)
+			delete(byBucket, k)
 		}
 	}
 	for _, seg := range eligible {
-		largeSorted := seg.GetIsSorted() &&
-			(seg.GetSegmentSize() >= expected/2 || (maxRows > 0 && seg.GetNumOfRows() >= maxRows/2))
-		if largeSorted {
-			batches = append(batches, splitBatch{
-				partition: seg.GetPartitionID(),
-				ids:       []int64{seg.GetID()},
-				rows:      seg.GetNumOfRows(),
-				bytes:     seg.GetSegmentSize(),
-			})
-			continue
+		k := bucketKey{partition: seg.GetPartitionID(), sorted: seg.GetIsSorted()}
+		capSegs := maxUnsortedSegs
+		if k.sorted {
+			capSegs = maxSortedSegs
 		}
-		b := byPartition[seg.GetPartitionID()]
+		segBytes := seg.GetSegmentSize()
+		segRows := seg.GetNumOfRows()
+		if b := byBucket[k]; b != nil && len(b.ids) > 0 {
+			exceedsBytes := expected > 0 && b.bytes+segBytes > maxBatchBytes
+			exceedsRows := maxRows > 0 && b.rows+segRows > targetBatchRows
+			if exceedsBytes || exceedsRows || len(b.ids) >= capSegs {
+				flushBucket(k)
+			}
+		}
+		b := byBucket[k]
 		if b == nil {
 			b = &splitBatch{partition: seg.GetPartitionID()}
-			byPartition[seg.GetPartitionID()] = b
-			partitionOrder = append(partitionOrder, seg.GetPartitionID())
+			byBucket[k] = b
+			bucketOrder = append(bucketOrder, k)
 		}
 		b.ids = append(b.ids, seg.GetID())
-		b.rows += seg.GetNumOfRows()
-		b.bytes += seg.GetSegmentSize()
-		if b.bytes >= expected || (maxRows > 0 && b.rows >= 2*maxRows) || len(b.ids) >= 128 {
-			flushPartition(seg.GetPartitionID())
+		b.rows += segRows
+		b.bytes += segBytes
+		if (expected > 0 && b.bytes >= targetBatchBytes) || (maxRows > 0 && b.rows >= targetBatchRows) || len(b.ids) >= capSegs {
+			flushBucket(k)
 		}
 	}
-	for _, partID := range partitionOrder {
-		flushPartition(partID)
+	for _, k := range bucketOrder {
+		flushBucket(k)
 	}
 	if len(batches) > budget {
 		batches = batches[:budget]
@@ -209,6 +232,7 @@ func (s *Server) compactMixedSourceSegments(ctx context.Context, t *datapb.Shard
 	if err != nil {
 		return false, err
 	}
+	planMaxSize := int64(float64(expected) * expansion)
 	for _, b := range batches {
 		// Each target can end a partial segment. Match the ordinary compactor's
 		// estimate headroom for compression and uneven row sizes.
@@ -228,7 +252,7 @@ func (s *Server) compactMixedSourceSegments(ctx context.Context, t *datapb.Shard
 			Schema:                 coll.Schema,
 			InputSegments:          b.ids,
 			TotalRows:              b.rows,
-			MaxSize:                expected,
+			MaxSize:                planMaxSize,
 			MaxSegmentRows:         maxRows,
 			CollectionTtl:          ttl.Nanoseconds(),
 			SplitRouting:           splitRouting,

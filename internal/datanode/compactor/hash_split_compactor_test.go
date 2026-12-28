@@ -34,6 +34,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/allocator"
 	"github.com/milvus-io/milvus/internal/storage"
@@ -161,7 +162,7 @@ func TestHashSplitMultiInputSourceDeletesAndOutputSize(t *testing.T) {
 		ids[out.GetSegmentID()] = true
 		require.Equal(t, "source", out.GetChannel())
 		require.Contains(t, []string{plan.SplitRouting.Targets[0].GetVchannel(), plan.SplitRouting.Targets[1].GetVchannel()}, out.GetSplitTargetVchannel())
-		require.False(t, out.GetIsSorted())
+		require.True(t, out.GetIsSorted(), "all-sorted multi-input hashSplit must preserve IsSorted via K-way merge sort")
 		require.Positive(t, out.GetNumOfRows())
 		require.LessOrEqual(t, out.GetNumOfRows(), plan.GetMaxSegmentRows())
 		input := &datapb.CompactionSegmentBinlogs{
@@ -173,6 +174,8 @@ func TestHashSplitMultiInputSourceDeletesAndOutputSize(t *testing.T) {
 			storage.WithStorageConfig(s.task.compactionParams.StorageConfig), storage.WithDownloader(s.mockBinlogIO.Download))
 		require.NoError(t, err)
 		defer reader.Close()
+		var prevPK int64
+		hasPrev := false
 		for {
 			rec, err := reader.Next()
 			if err == io.EOF {
@@ -183,6 +186,10 @@ func TestHashSplitMultiInputSourceDeletesAndOutputSize(t *testing.T) {
 			timestamps := rec.Column(common.TimeStampField).(*array.Int64)
 			for row := range rec.Len() {
 				pk := pks.Value(row)
+				if hasPrev {
+					require.Greater(t, pk, prevPK, "merge-sorted output PKs must be strictly ascending")
+				}
+				prevPK, hasPrev = pk, true
 				hash, err := typeutil.Hash32Int64(pk)
 				require.NoError(t, err)
 				target := hash % 2
@@ -198,6 +205,129 @@ func TestHashSplitMultiInputSourceDeletesAndOutputSize(t *testing.T) {
 	// Each target's seven-row cap applies across all three inputs. Writer rotation
 	// must not flush a partially filled segment just because an input reaches EOF.
 	require.Len(t, result.GetSegments(), (counts[0]+6)/7+(counts[1]+6)/7)
+
+	// When any input segment is unsorted, hashSplit falls back to sequential streaming (IsSorted=false).
+	plan.SegmentBinlogs[1].IsSorted = false
+	unsortedRes, err := s.task.Compact()
+	require.NoError(t, err)
+	for _, out := range unsortedRes.GetSegments() {
+		require.False(t, out.GetIsSorted())
+	}
+}
+
+func TestHashSplitMergeSortVarCharPKAndTTL(t *testing.T) {
+	s := newMixCompactionStorageV1SuiteForDirectTest(t)
+	plan := s.task.plan
+	s.task.compactionParams.StorageVersion = storage.StorageV1
+	plan.Type = datapb.CompactionType_HashSplitCompaction
+	plan.Channel, plan.SplitRouting = "source", hashSplitTaskInfo()
+	plan.MaxSegmentRows = 50
+	plan.SegmentBinlogs = nil
+
+	const vcPKField = int64(190)
+	const ttlField = int64(191)
+	vcSchema := &schemapb.CollectionSchema{
+		Name: "vc_ttl_split",
+		Fields: []*schemapb.FieldSchema{
+			{FieldID: common.RowIDField, Name: common.RowIDFieldName, DataType: schemapb.DataType_Int64},
+			{FieldID: common.TimeStampField, Name: common.TimeStampFieldName, DataType: schemapb.DataType_Int64},
+			{FieldID: vcPKField, Name: "pk", DataType: schemapb.DataType_VarChar, IsPrimaryKey: true, TypeParams: []*commonpb.KeyValuePair{{Key: common.MaxLengthKey, Value: "64"}}},
+			{FieldID: ttlField, Name: "ttl", DataType: schemapb.DataType_Timestamptz, Nullable: true},
+		},
+		Properties: []*commonpb.KeyValuePair{{Key: common.CollectionTTLFieldKey, Value: "ttl"}},
+	}
+	plan.Schema = vcSchema
+	s.task.sortByFieldIDs = nil
+
+	var objectsMu sync.RWMutex
+	objects := map[string][]byte{}
+	alloc := allocator.NewLocalAllocator(3000000, 4000000)
+	s.mockBinlogIO.EXPECT().Download(mock.Anything, mock.Anything).RunAndReturn(
+		func(_ context.Context, keys []string) ([][]byte, error) {
+			objectsMu.RLock()
+			defer objectsMu.RUnlock()
+			return downloadValuesForPathsForTest(objects, keys)
+		})
+	s.mockBinlogIO.EXPECT().Upload(mock.Anything, mock.Anything).RunAndReturn(
+		func(_ context.Context, blobs map[string][]byte) error {
+			objectsMu.Lock()
+			defer objectsMu.Unlock()
+			maps.Copy(objects, blobs)
+			return nil
+		})
+
+	nowPhysical := time.Now()
+	s.task.currentTime = nowPhysical
+	expiredTs := nowPhysical.Add(-time.Hour).UnixMicro()
+	aliveTs := nowPhysical.Add(time.Hour).UnixMicro()
+	rowTs := int64(tsoutil.ComposeTSByTime(getMilvusBirthday()))
+
+	for idx, keys := range [][]string{{"k01", "k03", "k05"}, {"k02", "k04", "k06"}} {
+		segID := int64(900 + idx)
+		sw, err := storage.NewBinlogRecordWriter(context.Background(), CollectionID, PartitionID, segID, vcSchema, alloc, 64<<20, 100,
+			storage.WithVersion(storage.StorageV1),
+			storage.WithUploader(func(_ context.Context, kvs map[string][]byte) error {
+				maps.Copy(objects, kvs)
+				return nil
+			}),
+		)
+		require.NoError(t, err)
+		vw := storage.NewBinlogValueWriter(sw, 100)
+		for rowIdx, k := range keys {
+			exp := aliveTs
+			if k == "k04" {
+				exp = expiredTs
+			}
+			val := map[int64]any{
+				common.RowIDField:     int64(idx*10 + rowIdx),
+				common.TimeStampField: rowTs,
+				vcPKField:             k,
+				ttlField:              exp,
+			}
+			require.NoError(t, vw.WriteValue(&storage.Value{
+				PK:        storage.NewVarCharPrimaryKey(k),
+				Timestamp: rowTs,
+				Value:     val,
+			}))
+		}
+		require.NoError(t, vw.Close())
+		fBinlogs, statsLog, _, _, _ := sw.GetLogs()
+		plan.SegmentBinlogs = append(plan.SegmentBinlogs, &datapb.CompactionSegmentBinlogs{
+			CollectionID: CollectionID, PartitionID: PartitionID,
+			SegmentID: segID, FieldBinlogs: storage.SortFieldBinlogs(fBinlogs),
+			Field2StatslogPaths: []*datapb.FieldBinlog{statsLog},
+			Level:               datapb.SegmentLevel_L1, InsertChannel: "source", IsSorted: true,
+		})
+	}
+
+	res, err := s.task.Compact()
+	require.NoError(t, err)
+	totalRows := int64(0)
+	for _, out := range res.GetSegments() {
+		require.True(t, out.GetIsSorted())
+		totalRows += out.GetNumOfRows()
+	}
+	require.EqualValues(t, 5, totalRows, "expired row k04 must be filtered during merge-sorted hashSplit")
+
+	// MergeSort writer failure propagates cleanly out of hashSplitMergeSort.
+	h01 := typeutil.HashString2Uint32("k01")
+	plan.SplitRouting = &datapb.HashSplitRouting{
+		TaskId:          19,
+		SourceVchannel:  "source",
+		NewShardModulus: 4,
+		Targets: []*datapb.ShardResidues{
+			{Vchannel: "left", Residues: []uint32{(h01 + 1) % 4}},
+			{Vchannel: "right", Residues: []uint32{(h01 + 2) % 4}},
+		},
+	}
+	_, err = s.task.hashSplit(t.Context())
+	require.ErrorContains(t, err, "outside both split targets")
+
+	// Reader preparation failure in parallel errgroup propagates cleanly.
+	plan.SplitRouting = hashSplitTaskInfo()
+	plan.SegmentBinlogs[0].Deltalogs = []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{LogPath: "missing-deltalog"}}}}
+	_, err = s.task.hashSplit(t.Context())
+	require.Error(t, err)
 }
 
 func TestHashSplitVarCharUsesProxyHashAndRefusesForeignRows(t *testing.T) {

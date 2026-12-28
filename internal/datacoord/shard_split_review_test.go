@@ -227,16 +227,25 @@ func TestShardSplitCompactMixedSegmentsParallelBatchesAndSortedFloor(t *testing.
 	ctx := t.Context()
 	coll := s.meta.GetCollection(task.CollectionId)
 	expected := policy.GetExpectedSegmentSize(s.indexMeta, coll.ID, coll.Schema)
+	expansion := max(1.0, Params.DataCoordCfg.SegmentExpansionRate.GetAsFloat())
+	wantPlanMaxSize := int64(float64(expected) * expansion)
 
-	// 1 large sorted segment (>= expected/2) -> must be emitted alone (1-by-1) to preserve IsSorted.
-	s.meta.Segments.SetSegment(101, meta.NewSegmentInfo(&datapb.SegmentInfo{
-		ID: 101, CollectionID: task.CollectionId, PartitionID: 12,
-		InsertChannel: task.SourceVchannel, State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L1,
-		IsSorted: true, NumOfRows: 1000,
-		Binlogs: []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{MemorySize: expected}}}},
-	}))
-	// 2 tiny sorted segments (< expected/2) -> should batch together rather than exploding job count.
-	for _, id := range []int64{102, 103} {
+	// 2 full sorted segments (~expected each, slightly over expected within expansion slack)
+	// pair into a single 2*expected K-way merge-sort batch so T1 and T2 each get
+	// ~1*expected sorted segment instead of half-sized 0.5*expected outputs; a 3rd
+	// full sorted segment starts a separate batch (expected output capped at <= 2 maxSize segments).
+	slightOver := expected + expected/20
+	for _, id := range []int64{101, 102, 103} {
+		s.meta.Segments.SetSegment(id, meta.NewSegmentInfo(&datapb.SegmentInfo{
+			ID: id, CollectionID: task.CollectionId, PartitionID: 12,
+			InsertChannel: task.SourceVchannel, State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L1,
+			IsSorted: true, NumOfRows: 1000,
+			Binlogs: []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{MemorySize: slightOver}}}},
+		}))
+	}
+	// 2 tiny sorted segments append onto segment 103's batch (staying <= 2.5*expected)
+	// while remaining isolated from unsorted segments below.
+	for _, id := range []int64{104, 105} {
 		s.meta.Segments.SetSegment(id, meta.NewSegmentInfo(&datapb.SegmentInfo{
 			ID: id, CollectionID: task.CollectionId, PartitionID: 12,
 			InsertChannel: task.SourceVchannel, State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L1,
@@ -244,8 +253,10 @@ func TestShardSplitCompactMixedSegmentsParallelBatchesAndSortedFloor(t *testing.
 			Binlogs: []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{MemorySize: 1024}}}},
 		}))
 	}
-	// 20 large unsorted segments -> capped at maxInFlightHashSplitCompactionsPerSplit (16) total jobs.
-	for i := int64(200); i < 220; i++ {
+	// 29 large unsorted segments (~expected each) produce 14 full 2*expected pairs [200..227]
+	// plus 1 tail [228]; together with full sorted pair [101, 102] and tail sorted [103, 104, 105]
+	// (17 batches total), enqueue is capped at 16 in-flight jobs.
+	for i := int64(200); i < 229; i++ {
 		s.meta.Segments.SetSegment(i, meta.NewSegmentInfo(&datapb.SegmentInfo{
 			ID: i, CollectionID: task.CollectionId, PartitionID: 12,
 			InsertChannel: task.SourceVchannel, State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L1,
@@ -264,8 +275,74 @@ func TestShardSplitCompactMixedSegmentsParallelBatchesAndSortedFloor(t *testing.
 	require.NoError(t, err)
 	require.False(t, done)
 	require.Len(t, queue.jobs, maxInFlightHashSplitCompactionsPerSplit)
-	// First batch is the large sorted segment 101 alone.
-	require.Equal(t, []int64{101}, queue.jobs[0].GetInputSegments())
+	// First sorted batch pairs [101, 102] (~2.1*expected -> <= 2 maxSize output segments) and seals immediately.
+	require.Equal(t, []int64{101, 102}, queue.jobs[0].GetInputSegments())
+	require.Equal(t, wantPlanMaxSize, queue.jobs[0].GetMaxSize())
+	// Full 2*expected unsorted batches seal immediately as they fill ([200, 201], ...).
+	require.Equal(t, []int64{200, 201}, queue.jobs[1].GetInputSegments())
+	// Partial sorted tail batch [103, 104, 105] flushes at end without mixing unsorted segment 228.
+	require.Equal(t, []int64{103, 104, 105}, queue.jobs[15].GetInputSegments())
+
+	// Row-cap & oversized-byte ceiling & UseMergeSort=false fallback:
+	// - When maxRows is set, packing stops before exceeding 2*maxRows;
+	// - Two oversized 1.4*expected segments (> 2*1.25*expected together) stay in separate tasks;
+	// - When UseMergeSort=false, sorted segments stay 1-by-1.
+	origMaxRows := Params.DataCoordCfg.SegmentMaxRows.SwapTempValue("100")
+	defer Params.DataCoordCfg.SegmentMaxRows.SwapTempValue(origMaxRows)
+	origUseMerge := Params.DataNodeCfg.UseMergeSort.SwapTempValue("false")
+	defer Params.DataNodeCfg.UseMergeSort.SwapTempValue(origUseMerge)
+
+	s2, task2, _, queue2 := splitFixture(t)
+	for _, seg := range s2.sourceSegments(ctx, task2) {
+		s2.meta.Segments.DropSegment(seg.GetID())
+	}
+	s2.allocator.(*allocator.MockAllocator).EXPECT().AllocN(mock.Anything).RunAndReturn(func(n int64) (int64, int64, error) {
+		begin := nextID
+		nextID += n
+		return begin, nextID, nil
+	})
+	// Sorted 301 & 302 stay 1-by-1 when UseMergeSort=false.
+	for _, id := range []int64{301, 302} {
+		s2.meta.Segments.SetSegment(id, meta.NewSegmentInfo(&datapb.SegmentInfo{
+			ID: id, CollectionID: task2.CollectionId, PartitionID: 12,
+			InsertChannel: task2.SourceVchannel, State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L1,
+			IsSorted: true, NumOfRows: 20,
+			Binlogs: []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{MemorySize: 1024}}}},
+		}))
+	}
+	// Unsorted 303 (120 rows) + 304 (200 rows) > 2*maxRows (200) -> flushes [303],
+	// and 304 (== 2*maxRows) immediately seals [304].
+	for _, tc := range []struct {
+		id   int64
+		rows int64
+	}{{303, 120}, {304, 200}} {
+		s2.meta.Segments.SetSegment(tc.id, meta.NewSegmentInfo(&datapb.SegmentInfo{
+			ID: tc.id, CollectionID: task2.CollectionId, PartitionID: 12,
+			InsertChannel: task2.SourceVchannel, State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L1,
+			IsSorted: false, NumOfRows: tc.rows,
+			Binlogs: []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{MemorySize: 1024}}}},
+		}))
+	}
+	// Unsorted 305 & 306 each 1.4*expected -> sum 2.8*expected > 2.5*expected -> separate tasks.
+	big := expected + (expected*2)/5
+	for _, id := range []int64{305, 306} {
+		s2.meta.Segments.SetSegment(id, meta.NewSegmentInfo(&datapb.SegmentInfo{
+			ID: id, CollectionID: task2.CollectionId, PartitionID: 12,
+			InsertChannel: task2.SourceVchannel, State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L1,
+			IsSorted: false, NumOfRows: 10,
+			Binlogs: []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{MemorySize: big}}}},
+		}))
+	}
+	done2, err := s2.compactMixedSourceSegments(ctx, task2)
+	require.NoError(t, err)
+	require.False(t, done2)
+	require.Len(t, queue2.jobs, 6)
+	require.Equal(t, []int64{301}, queue2.jobs[0].GetInputSegments())
+	require.Equal(t, []int64{302}, queue2.jobs[1].GetInputSegments())
+	require.Equal(t, []int64{303}, queue2.jobs[2].GetInputSegments())
+	require.Equal(t, []int64{304}, queue2.jobs[3].GetInputSegments())
+	require.Equal(t, []int64{305}, queue2.jobs[4].GetInputSegments())
+	require.Equal(t, []int64{306}, queue2.jobs[5].GetInputSegments())
 }
 
 func TestShardSplitPendingTransformBoundsAndQueryVChanPositionsDrainingRemap(t *testing.T) {
