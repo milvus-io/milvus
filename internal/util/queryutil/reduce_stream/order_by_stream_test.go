@@ -126,7 +126,11 @@ func TestShardOrderByStreamMatchesBatch(t *testing.T) {
 						require.NoError(t, err)
 						var children []ReduceStream
 						for _, input := range inputs {
-							chunks, err := SplitRetrieveResult(input, chunkBytes)
+							var chunks []*internalpb.RetrieveResults
+							err := SplitRetrieveResult(input, chunkBytes, func(chunk *internalpb.RetrieveResults) error {
+								chunks = append(chunks, chunk)
+								return nil
+							})
 							require.NoError(t, err)
 							child := &queryTestStream{}
 							for _, chunk := range chunks {
