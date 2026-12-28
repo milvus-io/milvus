@@ -101,14 +101,11 @@ func (m *dataViewManager) PublishChange(ctx context.Context, event ChangeGroupDa
 	if dataViewMembershipEqual(base, next) {
 		// Idempotent replay of an already-published batch: no new snapshot to
 		// persist, return the current one.
-		view := base
-		if view == nil {
-			view = next
-		}
+		// Return the private copy so callers cannot mutate a retained snapshot.
 		var once sync.Once
 		commit := func() { once.Do(unlock) }
 		abort := func() { once.Do(unlock) }
-		return view, commit, abort, nil
+		return next, commit, abort, nil
 	}
 	next.DataVersion = nextDataVersion(base, dataViewAdvanceCompact)
 	if event.PreserveHandoffBase {

@@ -21,6 +21,7 @@ import (
 	"maps"
 	"sort"
 
+	"github.com/milvus-io/milvus/internal/util/shallowcopy"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
@@ -109,6 +110,20 @@ func (m *dataViewManager) advanceTransformFrontiers(ctx context.Context, view *v
 	return nil
 }
 
+// Recovery only changes the two frontier timestamps on each shard. Keep
+// the immutable partition columns shared across the restored versions.
+func cloneForFrontierRestore(view *viewpb.DataViewOfCollection) *viewpb.DataViewOfCollection {
+	if !isCanonicalDataView(view) {
+		return canonicalDataViewClone(view)
+	}
+	restored := shallowcopy.Message(view)
+	restored.Shards = make([]*viewpb.DataViewOfShard, len(view.GetShards()))
+	for i, shard := range view.GetShards() {
+		restored.Shards[i] = shallowcopy.Message(shard)
+	}
+	return restored
+}
+
 // restoreTransformFrontiers validates each version's persisted W/A before it is
 // exposed. Only pre-W/A snapshots use the isolated legacy migration projection;
 // their reconstructed frontier is bounded by all retained successors.
@@ -136,7 +151,7 @@ func (m *dataViewManager) restoreTransformFrontiers(ctx context.Context, state *
 	successors := make(map[string]*viewpb.DataViewOfShard)
 	for _, entry := range entries {
 		{
-			restored := canonicalDataViewClone(entry.view)
+			restored := cloneForFrontierRestore(entry.view)
 			for _, shard := range restored.GetShards() {
 				one := &viewpb.DataViewOfCollection{CollectionId: state.id, Shards: []*viewpb.DataViewOfShard{shard}}
 				if shard.GetGrowingTransformStartAfterTimetick() == 0 {
@@ -160,8 +175,12 @@ func (m *dataViewManager) restoreTransformFrontiers(ctx context.Context, state *
 				}
 				successors[shard.GetVchannel()] = shard
 			}
-			entry.view = restored
-			populateVersionIndexes(entry)
+			// A retry for a legacy version can run while readers hold other,
+			// already validated versions. Keep those entries immutable.
+			if !transformFrontiersReady(entry.view) {
+				entry.view = restored
+				populateVersionIndexes(entry)
+			}
 		}
 		for _, shard := range entry.view.GetShards() {
 			if bounds != nil {

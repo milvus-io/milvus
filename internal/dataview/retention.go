@@ -9,26 +9,21 @@ import (
 
 func populateVersionIndexes(entry *versionEntry) {
 	entry.transformStarts = make(map[string]uint64, len(entry.view.GetShards()))
-	entry.manifestVersions = make(map[int64]int64)
 	for _, shard := range entry.view.GetShards() {
 		entry.transformStarts[shard.GetVchannel()] = transformStart(shard)
-		for _, partition := range shard.GetPartitions() {
-			versions := partition.GetSegmentManifestVersions()
-			for i, id := range partition.GetSegmentIds() {
-				// Zero is a retained legacy segment, including during V2 -> V3 migration.
-				var version int64
-				if i < len(versions) {
-					version = versions[i]
-				}
-				entry.manifestVersions[id] = version
-			}
-		}
 	}
 }
 
 func (state *collectionState) putVersionLocked(entry *versionEntry) {
 	version := entry.view.GetDataVersion()
-	state.versions[protoVersionToStruct(version)] = entry
+	key := protoVersionToStruct(version)
+	if existing := state.versions[key]; existing != nil && existing.view == entry.view {
+		// Recovery can replace just the stats of a published version.
+		entry.manifestVersions = existing.manifestVersions
+	} else {
+		entry.manifestVersions = state.indexManifestsLocked(entry.view)
+	}
+	state.versions[key] = entry
 	if state.oldest == nil || compareDataVersion(version, state.oldest.view.GetDataVersion()) <= 0 {
 		state.oldest = entry
 	}
@@ -49,14 +44,14 @@ func (m *dataViewManager) collectionStates() []*collectionState {
 	return slices.Collect(maps.Values(m.states))
 }
 
-// Snapshot only immutable map references. Never call into SegmentMeta with
+// Snapshot only immutable indexes. Never call into SegmentMeta with
 // state.mu held. Even temporary tombstones can become acquirable on a failed drop.
-func (state *collectionState) retainedManifests() ([]map[int64]int64, bool) {
+func (state *collectionState) retainedManifests() ([]manifestIndex, bool) {
 	if !state.mu.TryLock() {
 		return nil, false
 	}
 	defer state.mu.Unlock()
-	versions := make([]map[int64]int64, 0, len(state.versions))
+	versions := make([]manifestIndex, 0, len(state.versions))
 	for _, entry := range state.versions {
 		versions = append(versions, entry.manifestVersions)
 	}
@@ -74,7 +69,7 @@ func (m *dataViewManager) ReferencedSegmentsNonBlocking() (segments, busyCollect
 			continue
 		}
 		for _, manifests := range versions {
-			for id := range manifests {
+			for id := range manifests.all() {
 				segments[id] = struct{}{}
 			}
 		}
@@ -109,13 +104,13 @@ func (m *dataViewManager) MinManifestVersion(collectionID, segmentID int64) (int
 	}
 	defer state.mu.Unlock()
 	if len(state.versions) == 1 && state.latest != nil {
-		v, ok := state.latest.manifestVersions[segmentID]
+		v, ok := state.latest.manifestVersions.get(segmentID)
 		return v, ok, false
 	}
 	var minimum int64
 	var found bool
 	for _, entry := range state.versions {
-		if v, ok := entry.manifestVersions[segmentID]; ok && (!found || v < minimum) {
+		if v, ok := entry.manifestVersions.get(segmentID); ok && (!found || v < minimum) {
 			minimum, found = v, true
 		}
 	}
@@ -135,7 +130,7 @@ func (m *dataViewManager) HasLaggingManifest(collectionID int64, currentVersion 
 			cache = make(map[int64]int64)
 		}
 		for _, manifests := range versions {
-			for id, v := range manifests {
+			for id, v := range manifests.all() {
 				current, seen := cache[id]
 				if !seen {
 					var found bool

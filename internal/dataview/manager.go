@@ -214,9 +214,9 @@ const (
 type SegmentStats = qviews.SegmentStats
 
 type versionEntry struct {
-	// Immutable after construction. Recovery replaces the maps together with the view.
+	// Immutable once published. Restoring shard frontiers keeps the same segment membership.
 	transformStarts  map[string]uint64
-	manifestVersions map[int64]int64
+	manifestVersions manifestIndex
 	view             *viewpb.DataViewOfCollection
 	// stats is the per-segment published footprint (segmentID -> SegmentStats)
 	// of this version's snapshot. Immutable after publication: readers holding
@@ -235,12 +235,13 @@ type versionRefCounter struct {
 }
 
 type collectionState struct {
-	mu       sync.Mutex
-	changed  *syncutil.VersionedNotifier
-	id       int64
-	latest   *versionEntry
-	oldest   *versionEntry
-	versions map[qviews.DataVersion]*versionEntry
+	mu         sync.Mutex
+	changed    *syncutil.VersionedNotifier
+	id         int64
+	latest     *versionEntry
+	oldest     *versionEntry
+	versions   map[qviews.DataVersion]*versionEntry
+	membership membershipWriter
 	// Retain only the latest native projection, not one for every historical version.
 	publishedEntry *versionEntry
 	native         *api.CollectionDataView
@@ -577,6 +578,11 @@ type recoveredCollection struct {
 func loadRecoveredCollection(ctx context.Context, state *collectionState, views []*viewpb.DataViewOfCollection) {
 	state.mu.Lock()
 	defer state.mu.Unlock()
+	// Catalog key order is lexical. Install predecessors first for sharing,
+	// retaining the first record on duplicate versions.
+	slices.SortStableFunc(views, func(a, b *viewpb.DataViewOfCollection) int {
+		return compareDataVersion(a.GetDataVersion(), b.GetDataVersion())
+	})
 	for _, view := range views {
 		if !isCanonicalDataView(view) {
 			canonicalizeDataView(view)
@@ -832,7 +838,7 @@ func (m *dataViewManager) ReferencedSegments() map[int64]struct{} {
 		state.mu.Lock()
 		for _, entry := range state.versions {
 			if !entry.isTombstone {
-				for id := range entry.manifestVersions {
+				for id := range entry.manifestVersions.all() {
 					ids[id] = struct{}{}
 				}
 			}
@@ -1120,14 +1126,11 @@ func (m *dataViewManager) PrepareFlush(ctx context.Context, event FlushDataViewE
 	if dataViewMembershipEqual(base, next) {
 		// Idempotent replay of an already-seen flush (e.g. a retried flush
 		// RPC): no new snapshot to persist, return the current one.
-		view := base
-		if view == nil {
-			view = next
-		}
+		// Return the private copy so callers cannot mutate a retained snapshot.
 		var once sync.Once
 		commit := func() { once.Do(unlock) }
 		abort := func() { once.Do(unlock) }
-		return view, commit, abort, nil
+		return next, commit, abort, nil
 	}
 	next.DataVersion = version
 	next.MinimumHandoffDataVersion = inheritHandoffMinimumDataVersion(base, version)

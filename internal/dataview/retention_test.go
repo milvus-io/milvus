@@ -2,6 +2,8 @@ package dataview
 
 import (
 	"context"
+	"maps"
+	"reflect"
 	"testing"
 	"testing/synctest"
 
@@ -196,4 +198,58 @@ func TestMinTransformStartUnavailable(t *testing.T) {
 	_, ok, busy := m.MinTransformStart(1, "v")
 	require.False(t, ok)
 	require.True(t, busy)
+}
+
+func TestManifestIndexRetainedVersions(t *testing.T) {
+	state := newCollectionState(1)
+	put := func(sequence, firstID, lastID, firstVersion int64) manifestIndex {
+		partition := &viewpb.DataViewOfPartition{PartitionId: 1}
+		for id := firstID; id <= lastID; id++ {
+			partition.SegmentIds = append(partition.SegmentIds, id)
+			partition.SegmentManifestVersions = append(partition.SegmentManifestVersions, 0)
+			partition.SegmentTransformStartAfterTimeticks = append(partition.SegmentTransformStartAfterTimeticks, 1)
+		}
+		partition.SegmentManifestVersions[0] = firstVersion
+		entry := newVersionEntry(&viewpb.DataViewOfCollection{
+			CollectionId: 1, DataVersion: version(sequence, 0),
+			Shards: []*viewpb.DataViewOfShard{{Vchannel: "v", Partitions: []*viewpb.DataViewOfPartition{partition}}},
+		})
+		state.putVersionLocked(entry)
+		state.latest = entry
+		return entry.manifestVersions
+	}
+	check := func(index manifestIndex, id, want int64, present bool) {
+		t.Helper()
+		v, ok := index.get(id)
+		require.Equal(t, present, ok)
+		require.Equal(t, want, v)
+		enumerated := maps.Collect(index.all())
+		require.Len(t, enumerated, len(index.base)+len(index.added))
+		v, ok = enumerated[id]
+		require.Equal(t, present, ok)
+		require.Equal(t, want, v)
+	}
+
+	check(manifestIndex{}, 1, 0, false)
+	initial := put(1, 1, 16, 0)
+	first := put(2, 1, 17, 0)
+	second := put(3, 1, 18, 0)
+	require.Equal(t, reflect.ValueOf(initial.base).Pointer(), reflect.ValueOf(second.base).Pointer())
+	require.Equal(t, map[int64]int64{17: 0, 18: 0}, second.added)
+	check(initial, 17, 0, false)
+	check(first, 17, 0, true)
+	check(first, 18, 0, false)
+	check(second, 18, 0, true)
+
+	// More than one eighth of the base starts a new base.
+	rebased := put(4, 1, 19, 0)
+	require.Len(t, rebased.base, 19)
+	require.Empty(t, rebased.added)
+	updated := put(5, 1, 19, 3)
+	check(updated, 1, 3, true)
+	check(rebased, 1, 0, true)
+	removed := put(6, 2, 20, 0)
+	check(removed, 1, 0, false)
+	check(removed, 20, 0, true)
+	check(updated, 1, 3, true)
 }
