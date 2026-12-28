@@ -1,10 +1,6 @@
 package expression_fingerprint
 
-import (
-	"slices"
-
-	"github.com/milvus-io/milvus/internal/parser/planparserv2/predicate_opt/expressions"
-)
+import "github.com/milvus-io/milvus/internal/parser/planparserv2/predicate_opt/expressions"
 
 // Memoizes immutable expressions for its lifetime; the zero value is ready to use.
 // Not safe for concurrent use.
@@ -26,7 +22,6 @@ func (h *ExpressionHasher) Hash(expr expressions.Expression) Fingerprint {
 	var encoder basicHasher
 	encoder.init(uint64(expr.Kind()))
 	encoder.typ(expr.Type())
-	unordered := false
 	switch e := expr.(type) {
 	case *expressions.LiteralExpression:
 		// Match bound values independently of their template names.
@@ -60,7 +55,6 @@ func (h *ExpressionHasher) Hash(expr expressions.Expression) Fingerprint {
 		}
 	case *expressions.LogicalExpression:
 		encoder.uint64(uint64(e.Operator()))
-		unordered = e.Operator() == expressions.And || e.Operator() == expressions.Or
 	case *expressions.SpecialFormExpression:
 		encoder.uint64(uint64(e.Form()))
 	case *expressions.MatchExpression:
@@ -75,23 +69,10 @@ func (h *ExpressionHasher) Hash(expr expressions.Expression) Fingerprint {
 	case *expressions.OpaqueExpression:
 		// Intentionally coarse: exact matching must check occurrence identity.
 	}
-	if unordered {
-		children := make([]uint64, expr.ChildCount())
-		for i := range children {
-			children[i] = h.Hash(expr.ChildAt(i)).digest
-		}
-		slices.Sort(children)
-		children = slices.Compact(children)
-		encoder.uint64(uint64(len(children)))
-		for _, child := range children {
-			encoder.uint64(child)
-		}
-	} else {
-		// Ordered children can be encoded directly without a temporary slice.
-		encoder.uint64(uint64(expr.ChildCount()))
-		for i := 0; i < expr.ChildCount(); i++ {
-			encoder.uint64(h.Hash(expr.ChildAt(i)).digest)
-		}
+	// Conservative equivalence preserves child order and multiplicity, including AND and OR.
+	encoder.uint64(uint64(expr.ChildCount()))
+	for i := 0; i < expr.ChildCount(); i++ {
+		encoder.uint64(h.Hash(expr.ChildAt(i)).digest)
 	}
 	fp := encoder.result()
 	h.memo[expr] = fp

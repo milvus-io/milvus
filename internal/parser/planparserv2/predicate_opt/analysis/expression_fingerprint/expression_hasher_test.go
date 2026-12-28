@@ -18,7 +18,7 @@ func integer(value int64) expressions.Expression {
 	return expressions.NewLiteralExpression(semantics.NewInteger(semantics.Int64Type, value))
 }
 
-func TestExpressionHasherMemoAndLogicalSets(t *testing.T) {
+func TestExpressionHasherMemoAndLogicalOrder(t *testing.T) {
 	a := expressions.NewLiteralExpression(semantics.NewBool(semantics.BoolType, true))
 	b := expressions.NewLiteralExpression(semantics.NewBool(semantics.BoolType, false))
 	var h ExpressionHasher
@@ -29,7 +29,12 @@ func TestExpressionHasherMemoAndLogicalSets(t *testing.T) {
 		size := len(h.memo)
 		require.Equal(t, fp, h.Hash(left))
 		require.Len(t, h.memo, size)
-		require.Equal(t, fp, h.Hash(right))
+		bound := expressions.NewTemplateLiteralExpression(a.Value(), "flag")
+		same := expressions.NewLogicalExpression(op, []expressions.Expression{bound, b, a})
+		require.True(t, left.EquivalentConservatively(same))
+		require.Equal(t, fp, h.Hash(same))
+		require.NotEqual(t, fp, h.Hash(expressions.NewLogicalExpression(op, []expressions.Expression{a, b})))
+		require.NotEqual(t, fp, h.Hash(expressions.NewLogicalExpression(op, []expressions.Expression{b, a, a})))
 		require.Same(t, a, left.ChildAt(0))
 		require.Same(t, b, left.ChildAt(1))
 		require.Equal(t, 3, left.ChildCount())
@@ -125,12 +130,12 @@ func TestExpressionHasherExpressionVariants(t *testing.T) {
 }
 
 func TestExpressionHasherSharedDAG(t *testing.T) {
-	for _, ordered := range []bool{false, true} {
+	for _, special := range []bool{false, true} {
 		var node expressions.Expression = expressions.NewLiteralExpression(semantics.NewBool(semantics.BoolType, true))
 		const depth = 16
 		for i := 0; i < depth; i++ {
 			children := []expressions.Expression{node, node}
-			if ordered {
+			if special {
 				node = expressions.NewSpecialFormExpression(expressions.In, children)
 			} else {
 				node = expressions.NewLogicalExpression(expressions.And, children)
@@ -192,7 +197,7 @@ func TestExpressionHasherFieldScopes(t *testing.T) {
 	require.Equal(t, fp, h.Hash(first))
 	require.NotEqual(t, fp, h.Hash(expressions.NewReferenceExpression(column, semantics.BoolType, "")))
 	left := expressions.NewLogicalExpression(expressions.And, []expressions.Expression{first, other, same})
-	right := expressions.NewLogicalExpression(expressions.And, []expressions.Expression{other, same})
+	right := expressions.NewLogicalExpression(expressions.And, []expressions.Expression{same, other, first})
 	require.Equal(t, h.Hash(left), h.Hash(right))
 	var reversed ExpressionHasher
 	reversed.Hash(other)
@@ -211,7 +216,7 @@ func TestMatchFingerprint(t *testing.T) {
 	body := expressions.NewLogicalExpression(expressions.And, []expressions.Expression{yes, no})
 	original := makeMatch(scope, "items", planpb.MatchType_MatchLeast, 2, body)
 	reordered := makeMatch(scope, "items", planpb.MatchType_MatchLeast, 2, expressions.NewLogicalExpression(expressions.And, []expressions.Expression{no, yes}))
-	require.Equal(t, h.Hash(original), h.Hash(reordered))
+	require.NotEqual(t, h.Hash(original), h.Hash(reordered))
 	for _, other := range []expressions.Expression{
 		makeMatch(new(expressions.FieldScopeId), "items", planpb.MatchType_MatchLeast, 2, body),
 		makeMatch(scope, "other", planpb.MatchType_MatchLeast, 2, body),

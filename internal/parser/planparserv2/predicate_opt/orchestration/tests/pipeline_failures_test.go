@@ -128,7 +128,8 @@ func TestPipelineNaNComparisonAdmission(t *testing.T) {
 					source := &planpb.Expr{Expr: &planpb.Expr_UnaryRangeExpr{UnaryRangeExpr: &planpb.UnaryRangeExpr{ColumnInfo: column, Op: op, Value: value}}}
 					if arithmetic {
 						source = &planpb.Expr{Expr: &planpb.Expr_BinaryArithOpEvalRangeExpr{BinaryArithOpEvalRangeExpr: &planpb.BinaryArithOpEvalRangeExpr{
-							ColumnInfo: column, ArithOp: planpb.ArithOpType_Add, RightOperand: testutil.Integer(1), Op: op, Value: value,
+							ColumnInfo: column, ArithOp: planpb.ArithOpType_Add, Op: op, Value: value,
+							RightOperand: &planpb.GenericValue{Val: &planpb.GenericValue_FloatVal{FloatVal: 1}},
 						}}}
 					}
 					before, err := proto.Marshal(source)

@@ -27,9 +27,11 @@ func logical(op expressions.LogicalOperator, children ...expressions.Expression)
 	return expressions.NewLogicalExpression(op, children)
 }
 
-// Exercises fingerprint grouping and exact equality together.
+// Repeat the first operand to exercise fingerprint grouping even for a single pair.
 func matches(m *ExpressionMatcher, left, right expressions.Expression) bool {
-	return len(m.Deduplicate([]expressions.Expression{left, right})) == 1
+	input := slices.Repeat([]expressions.Expression{left}, smallSetSize+1)
+	input[smallSetSize] = right
+	return len(m.Deduplicate(input)) == 1
 }
 
 func matcherModes(t *testing.T, run func(*testing.T, *ExpressionMatcher)) {
@@ -51,16 +53,24 @@ func matcherModes(t *testing.T, run func(*testing.T, *ExpressionMatcher)) {
 	}
 }
 
-func TestExpressionMatcherLogicalSets(t *testing.T) {
+func TestExpressionMatcherOrderedLogicalOperands(t *testing.T) {
 	a, b, c := boolRef(1), boolRef(2), boolRef(3)
 	for _, op := range []expressions.LogicalOperator{expressions.And, expressions.Or} {
 		t.Run(op.String(), func(t *testing.T) {
 			matcherModes(t, func(t *testing.T, m *ExpressionMatcher) {
 				left := logical(op, a, b, a, boolRef(2))
-				right := logical(op, boolRef(2), boolRef(1))
+				right := logical(op, boolRef(1), boolRef(2), boolRef(1), boolRef(2))
+				reordered := logical(op, b, a, a, b)
+				shorter := logical(op, a, b)
+				for _, size := range []int{smallSetSize, smallSetSize + 1} {
+					input := slices.Repeat([]expressions.Expression{left}, size)
+					require.True(t, m.Contains(input, right))
+					require.False(t, m.Contains(input, reordered))
+					require.False(t, m.Contains(input, shorter))
+				}
 				require.True(t, matches(m, left, right))
-				require.True(t, matches(m, right, left))
-				require.True(t, matches(m, logical(op, a, a), logical(op, boolRef(1), a, a)))
+				require.False(t, matches(m, left, reordered))
+				require.False(t, matches(m, left, shorter))
 				require.False(t, matches(m, logical(op, a, a), logical(op, a, b)))
 				require.False(t, matches(m, logical(op, a, b), logical(op, a, a)))
 				require.False(t, matches(m, logical(op, a, b), logical(op, a, c)))
@@ -74,11 +84,10 @@ func TestExpressionMatcherLogicalSets(t *testing.T) {
 				for i := range repeated {
 					repeated[i] = boolRef(int64(i%2 + 1))
 				}
-				require.True(t, matches(m, logical(op, repeated...), right))
+				wide := logical(op, repeated...)
+				require.True(t, matches(m, logical(op, repeated...), wide))
 				repeated[len(repeated)-1] = c
-				require.False(t, matches(m, logical(op, repeated...), right))
-				require.False(t, left.Equal(right)) // Structural equality remains ordered.
-				require.True(t, left.EquivalentConservatively(right))
+				require.False(t, matches(m, logical(op, repeated...), wide))
 				require.Same(t, a, left.ChildAt(0))
 				require.Same(t, b, left.ChildAt(1))
 				require.Equal(t, 4, left.ChildCount())
@@ -177,13 +186,15 @@ func TestExpressionMatcherCallsAndSpecialForms(t *testing.T) {
 		require.False(t, matches(m, left, call(ctx, functionutils.NotEqual, a, b)))
 		require.False(t, matches(m, left, call(ctx, functionutils.Equal, b, a)))
 		require.True(t, matches(m, call(ctx, functionutils.Equal, logical(expressions.And, a, b), a),
-			call(ctx, functionutils.Equal, logical(expressions.And, b, a, a), a)))
+			call(ctx, functionutils.Equal, logical(expressions.And, boolRef(1), boolRef(2)), a)))
+		require.False(t, matches(m, call(ctx, functionutils.Equal, logical(expressions.And, a, b), a),
+			call(ctx, functionutils.Equal, logical(expressions.And, b, a), a)))
 		require.True(t, matches(m, in(a, b, a), in(boolRef(1), boolRef(2), boolRef(1))))
 		require.False(t, matches(m, in(a, b, a), in(a, a, b)))
 		require.False(t, matches(m, in(a, b), in(a, b, b)))
 		require.False(t, matches(m, in(a), isNull(a)))
 		require.False(t, matches(m, isNull(a), isNull(b)))
-		require.True(t, matches(m, isNull(logical(expressions.Or, a, b)), isNull(logical(expressions.Or, b, a))))
+		require.False(t, matches(m, isNull(logical(expressions.Or, a, b)), isNull(logical(expressions.Or, b, a))))
 	})
 }
 
@@ -204,7 +215,9 @@ func TestExpressionMatcherElementFilters(t *testing.T) {
 		require.False(t, matches(m, filter(opaque, nil, "items"), filter(opaque, a, "items")))
 		require.False(t, matches(m, filter(opaque, a, "items"), filter(opaque, b, "items")))
 		require.True(t, matches(m, filter(opaque, logical(expressions.And, a, b), "items"),
-			filter(opaque, logical(expressions.And, b, a, a), "items")))
+			filter(opaque, logical(expressions.And, boolRef(1), boolRef(2)), "items")))
+		require.False(t, matches(m, filter(opaque, logical(expressions.And, a, b), "items"),
+			filter(opaque, logical(expressions.And, b, a), "items")))
 	})
 }
 
