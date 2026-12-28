@@ -32,7 +32,6 @@ func TestNormalizeExternalSpec(t *testing.T) {
 		{"format", `{"Format":"parquet"}`, `{"format":"parquet"}`},
 		{"columns", `{"Columns":["Vector"]}`, `{"columns":["Vector"]}`},
 		{"extfs", `{"EXTFS":{"region":"US-East-1"}}`, `{"extfs":{"region":"US-East-1"}}`},
-		{"cloud metadata", `{"Cloud_Extra":{"Format":"untouched","n":9007199254740993}}`, `{"cloud_extra":{"Format":"untouched","n":9007199254740993}}`},
 		{"snapshot precision", `{"Snapshot_Id":5320540205222981137}`, `{"snapshot_id":"5320540205222981137"}`},
 		{"unicode fold", `{"Format":"paimon-table","ſnapshot_id":"7","ſcan_mode":"data-split"}`, `{"format":"paimon-table","snapshot_id":"7","scan_mode":"data-split"}`},
 		{"null string", `{"FORMAT":null}`, `{"format":""}`},

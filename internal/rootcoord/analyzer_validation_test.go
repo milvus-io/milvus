@@ -111,6 +111,8 @@ func TestBuiltinAnalyzerPersistence(t *testing.T) {
 	require.ErrorIs(t, task.validateIfCollectionExists(t.Context()), errIgnoredCreateCollection)
 	task.body.CollectionSchema.ExternalSpec = `{"format":"milvus-table","cloud_extra":{"name":"a","id":9007199254740992}}`
 	require.ErrorIs(t, task.validateIfCollectionExists(t.Context()), merr.ErrParameterInvalid)
+	task.body.CollectionSchema.ExternalSpec = `{"format":"milvus-table","cloud_extra":{"Name":"a","id":9007199254740993}}`
+	require.ErrorIs(t, task.validateIfCollectionExists(t.Context()), merr.ErrParameterInvalid)
 }
 
 func TestCollectAnalyzerInfosMultiAnalyzerAdmission(t *testing.T) {

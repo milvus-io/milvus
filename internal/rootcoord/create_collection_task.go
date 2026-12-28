@@ -850,13 +850,21 @@ func differentMilvusTableSource(previous, candidate *schemapb.CollectionSchema) 
 	if !sameSource {
 		return true
 	}
-	before, err := specutil.NormalizeExternalSpec(previous.GetExternalSpec())
-	if err != nil {
-		return true
+	comparable := func(raw string) map[string]string {
+		normalized, err := specutil.NormalizeExternalSpec(raw)
+		var fields map[string]json.RawMessage
+		if err != nil || json.Unmarshal([]byte(normalized), &fields) != nil {
+			return nil
+		}
+		// Match DescribeCollection's top-level keys without redacting credentials.
+		spec := make(map[string]string, len(fields))
+		for key, value := range fields {
+			spec[specutil.CanonicalSpecKey(key)] = string(value)
+		}
+		return spec
 	}
-	after, err := specutil.NormalizeExternalSpec(candidate.GetExternalSpec())
-	// Extension metadata such as cloud_extra is still raw JSON after normalization.
-	return err != nil || !sameJSONParams(before, after)
+	before := comparable(previous.GetExternalSpec())
+	return before == nil || !maps.EqualFunc(before, comparable(candidate.GetExternalSpec()), sameJSONParams)
 }
 
 func (t *createCollectionTask) validateIfCollectionExists(ctx context.Context) error {
