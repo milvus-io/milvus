@@ -45,8 +45,9 @@ type VChannelWALView struct {
 	VChannel     string
 	CollectionID int64
 
-	BaseGrowingTimeTick   uint64
-	BaseTransformTimeTick uint64
+	BaseGrowingTimeTick     uint64
+	BaseTransformTimeTick   uint64
+	BaseSplitSourceTimeTick uint64
 
 	LoadInfoVersion uint64
 	// PartitionIDs is nil for an unrestricted legacy snapshot. A non-nil empty
@@ -121,7 +122,14 @@ type VChannelResourceEvent struct {
 	SegmentSealed        *SegmentSealedEvent
 	SealedVersionCovered *SealedVersionCoveredEvent
 	QueryBarrier         *QueryBarrierEvent
+	SplitSourceDrained   *SplitSourceDrainedEvent
 	FromSplitSource      bool
+}
+
+// SplitSourceDrainedEvent reports a post-drain DataVersion at or before which
+// every inherited split-source growing segment has been sealed into QueryNodes.
+type SplitSourceDrainedEvent struct {
+	DataVersion qviews.DataVersion
 }
 
 // SegmentSealedEvent reports the DataVersion assigned when a flushed growing

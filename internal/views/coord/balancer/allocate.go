@@ -65,6 +65,18 @@ func allocate(p *planningContext, shardID qviews.ShardID, baseRows map[int64]int
 		}
 		ctx.capacity = newCapacityPlacement(p, shardID, ctx.segments, entry.Stats().FailedResources)
 	}
+	if original == nil {
+		if parentVC := shard.SplitSource.GetParentVchannel(); parentVC != "" {
+			parentID := qviews.ShardID{ReplicaID: shardID.ReplicaID, VChannel: parentVC}
+			if planned := p.plannedAssignments[parentID]; planned != nil {
+				original = planned
+			} else if current := currentSegmentNodes(p, parentID); current != nil {
+				original = current
+			} else if stats := p.GetShardStats(parentID); stats != nil && stats.UpPlacement != nil {
+				original = stats.UpPlacement.Assignments
+			}
+		}
+	}
 	eligible := make(map[int64]bool, len(ctx.nodes))
 	for _, node := range ctx.nodes {
 		eligible[node] = true
@@ -134,17 +146,13 @@ func allocate(p *planningContext, shardID qviews.ShardID, baseRows map[int64]int
 		ctx.optimize(entries)
 		after := ctx.score()
 		if after.global > before.global+scoreEpsilon || before.energy(ctx.config)-after.energy(ctx.config)-ctx.migrationCost(baseline) <= ctx.config.MinScoreGain {
-			ctx.assignments = baseline
+			clear(ctx.assignments)
 			clear(ctx.rows)
+			clear(ctx.sharedRows)
 			clear(ctx.counts)
 			ctx.opened = 0
-			for _, segment := range entries {
-				node := baseline[segment.SegmentID]
-				ctx.rows[node] += segment.LogicalSize
-				if ctx.counts[node] == 0 {
-					ctx.opened++
-				}
-				ctx.counts[node]++
+			for i, segment := range entries {
+				ctx.assign(entries[i:i+1], baseline[segment.SegmentID])
 			}
 		}
 	}
@@ -159,7 +167,8 @@ func (ctx *allocationContext) mustDestination(gains []float64, maxIndex int, col
 			continue
 		}
 		if ctx.config.ResourceGroupWeight > 0 {
-			load, bestLoad := ctx.base[node]+ctx.rows[node], ctx.base[best]+ctx.rows[best]
+			load := ctx.base[node] + ctx.rows[node] - ctx.sharedRows[node]
+			bestLoad := ctx.base[best] + ctx.rows[best] - ctx.sharedRows[best]
 			if load != bestLoad {
 				if load < bestLoad {
 					best = node

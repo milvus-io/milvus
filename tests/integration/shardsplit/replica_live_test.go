@@ -22,6 +22,8 @@ import (
 	"fmt"
 	"os"
 	"path"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -34,12 +36,14 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus/client/v3/milvusclient"
 	"github.com/milvus-io/milvus/internal/metastore/kv/streamingcoord"
+	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 )
 
 // The two clusters must already be paired. Setting MILVUS_SPLIT_SWITCHOVER=1
-// also switches the entire dedicated pair, retries on its new primary, and
-// restores its initial direction. The default only observes the replica.
+// holds Prewarming via an uncommitted import, switches roles mid-split,
+// commits/completes the split on the promoted primary, verifies post-switchover
+// writes replicate back to the demoted primary, and restores the initial topology.
 func TestReplicatedLiveSplit(t *testing.T) {
 	uri := os.Getenv("MILVUS_SPLIT_REPLICA_URI")
 	if uri == "" {
@@ -53,16 +57,115 @@ func TestReplicatedLiveSplit(t *testing.T) {
 	endpoint := os.Getenv("MILVUS_SPLIT_REPLICA_ETCD")
 	require.NotEmpty(t, endpoint)
 	var err error
-	replica.etcd, err = clientv3.New(clientv3.Config{Endpoints: []string{endpoint}, DialTimeout: 5 * time.Second})
+	replica.etcd, err = clientv3.New(clientv3.Config{Endpoints: strings.Split(endpoint, ","), DialTimeout: 5 * time.Second})
 	require.NoError(t, err)
-	t.Cleanup(func() { replica.etcd.Close() })
+	t.Cleanup(func() { _ = replica.etcd.Close() })
+
+	// Load the collection before triggering the split so online QueryView prewarm
+	// and cutover run on both primary and replica.
+	_, err = primary.do(t.Context(), "indexes/create", object{"indexParams": []object{indexParams()}}, "")
+	require.NoError(t, err)
+	_, err = primary.do(t.Context(), "collections/load", object{}, "")
+	require.NoError(t, err)
+	require.Eventually(t, func() bool {
+		raw, loadErr := replica.do(t.Context(), "collections/get_load_state", object{}, "")
+		return loadErr == nil && strings.Contains(string(raw), "LoadStateLoaded")
+	}, 2*time.Minute, 500*time.Millisecond)
+
+	switchOver := os.Getenv("MILVUS_SPLIT_SWITCHOVER") == "1"
+	var (
+		original *commonpb.ReplicateConfiguration
+		reversed *commonpb.ReplicateConfiguration
+		holdJob  struct {
+			ID string `json:"jobId"`
+		}
+	)
+	if switchOver {
+		initial, getErr := primary.etcd.Get(t.Context(), path.Join(primary.root, streamingcoord.ReplicateConfigurationKey))
+		require.NoError(t, getErr)
+		require.Len(t, initial.Kvs, 1)
+		var m streamingpb.ReplicateConfigurationMeta
+		require.NoError(t, proto.Unmarshal(initial.Kvs[0].Value, &m))
+		original = m.GetReplicateConfiguration()
+		require.Len(t, original.GetClusters(), 2)
+		require.Len(t, original.GetCrossClusterTopology(), 1)
+		reversed = proto.Clone(original).(*commonpb.ReplicateConfiguration)
+		edge := reversed.CrossClusterTopology[0]
+		edge.SourceClusterId, edge.TargetClusterId = edge.TargetClusterId, edge.SourceClusterId
+		// Restore before connect's collection cleanup executes, including if one
+		// of the two configuration acknowledgments fails.
+		t.Cleanup(func() { require.NoError(t, updateTopology(context.Background(), original, primary, &replica)) })
+
+		// Hold Prewarming before cutover using an uncommitted 0-row import.
+		holdKey := uploadSplitImportNamed(t, primary, "hold.json", []object{})
+		holdRaw, importErr := primary.do(t.Context(), "jobs/import/create", object{
+			"files":   [][]string{{holdKey}},
+			"options": object{"auto_commit": "false"},
+		}, "")
+		require.NoError(t, importErr)
+		require.NoError(t, json.Unmarshal(holdRaw, &holdJob))
+		require.NotEmpty(t, holdJob.ID)
+	}
+
 	before := primary.autoIDs(t, 17)
 	total := primary.threshold + primary.threshold/2 + len(before)
 	primary.write(t, 0, total-len(before), true)
 	primary.flush(t)
 
-	local := primary.await(t, 1, nil)[0]
+	if !switchOver {
+		local := primary.await(t, 1, nil)[0]
+		peer := replica.await(t, 1, nil)[0]
+		require.Equal(t, local.TaskId, peer.TaskId)
+		localModulus, localResidues := primary.collectionRouting(t)
+		peerModulus, peerResidues := replica.collectionRouting(t)
+		require.Equal(t, localModulus, peerModulus)
+		for i, tgt := range local.TargetVchannels {
+			require.Equal(t, localResidues[tgt], peerResidues[peer.TargetVchannels[i]])
+		}
+		require.Eventually(t, func() bool {
+			rows, qErr := replica.query(t.Context(), "version == -1", "id")
+			return qErr == nil && len(rows) == len(before)
+		}, 2*time.Minute, time.Second)
+		rows, err := replica.query(t.Context(), "version == -1", "id")
+		require.NoError(t, err)
+		ids := make([]json.Number, 0, len(rows))
+		for _, r := range rows {
+			ids = append(ids, r["id"].(json.Number))
+		}
+		require.ElementsMatch(t, before, ids)
+		return
+	}
+
+	held := waitForPrewarmingSplit(t, primary)
+	require.Zero(t, held.GetSwitchTimeTick())
+	require.Eventually(t, func() bool {
+		tasks, tErr := replica.tasks(t.Context())
+		if tErr != nil || len(tasks) != 1 || tasks[0].GetTaskId() != held.GetTaskId() || tasks[0].GetSwitchTimeTick() != 0 {
+			return false
+		}
+		if tasks[0].GetState() != datapb.ShardSplitTaskState_ShardSplitCompacting &&
+			tasks[0].GetState() != datapb.ShardSplitTaskState_ShardSplitPrewarming {
+			return false
+		}
+		raw, descErr := replica.do(t.Context(), "jobs/import/describe", object{"jobId": holdJob.ID}, "")
+		if descErr != nil {
+			return false
+		}
+		var progress struct {
+			State string `json:"state"`
+		}
+		return json.Unmarshal(raw, &progress) == nil && progress.State == "Uncommitted"
+	}, 2*time.Minute, 100*time.Millisecond)
+
+	// Switch roles mid-split while Prewarming is held, then commit the hold
+	// import and drive split completion on the promoted primary (replica).
+	require.NoError(t, updateTopology(t.Context(), reversed, primary, &replica))
+	_, err = replica.do(t.Context(), "jobs/import/commit", object{"jobId": holdJob.ID}, "")
+	require.NoError(t, err)
+
 	peer := replica.await(t, 1, nil)[0]
+	local := primary.await(t, 1, nil)[0]
+	require.Equal(t, held.TaskId, peer.TaskId)
 	require.Equal(t, local.TaskId, peer.TaskId)
 	localModulus, localResidues := primary.collectionRouting(t)
 	peerModulus, peerResidues := replica.collectionRouting(t)
@@ -71,42 +174,22 @@ func TestReplicatedLiveSplit(t *testing.T) {
 		require.Equal(t, localResidues[tgt], peerResidues[peer.TargetVchannels[i]])
 	}
 
-	_, err = primary.do(t.Context(), "indexes/create", object{"indexParams": []object{indexParams()}}, "")
-	require.NoError(t, err)
-	_, err = primary.do(t.Context(), "collections/load", object{}, "")
-	require.NoError(t, err)
-	require.Eventually(t, func() bool {
-		rows, err := replica.query(t.Context(), "version == -1", "id")
-		return err == nil && len(rows) == len(before)
-	}, 2*time.Minute, time.Second)
-	rows, err := replica.query(t.Context(), "version == -1", "id")
-	require.NoError(t, err)
-	ids := make([]json.Number, 0, len(rows))
-	for _, r := range rows {
-		ids = append(ids, r["id"].(json.Number))
-	}
-	require.ElementsMatch(t, before, ids)
-	if os.Getenv("MILVUS_SPLIT_SWITCHOVER") != "1" {
-		return
-	}
-
-	initial, err := primary.etcd.Get(t.Context(), path.Join(primary.root, streamingcoord.ReplicateConfigurationKey))
-	require.NoError(t, err)
-	require.Len(t, initial.Kvs, 1)
-	var m streamingpb.ReplicateConfigurationMeta
-	require.NoError(t, proto.Unmarshal(initial.Kvs[0].Value, &m))
-	original := m.GetReplicateConfiguration()
-	require.Len(t, original.GetClusters(), 2)
-	require.Len(t, original.GetCrossClusterTopology(), 1)
-	reversed := proto.Clone(original).(*commonpb.ReplicateConfiguration)
-	edge := reversed.CrossClusterTopology[0]
-	edge.SourceClusterId, edge.TargetClusterId = edge.TargetClusterId, edge.SourceClusterId
-	// Restore before connect's collection cleanup executes, including if one
-	// of the two configuration acknowledgments fails.
-	t.Cleanup(func() { require.NoError(t, updateTopology(context.Background(), original, primary, &replica)) })
-	require.NoError(t, updateTopology(t.Context(), reversed, primary, &replica))
 	afterSwitch := replica.autoIDs(t, 5)
 	replica.flush(t)
+	wantIDs := slices.Concat(before, afterSwitch)
+	for _, clusterView := range []*cluster{&replica, primary} {
+		require.Eventually(t, func() bool {
+			rows, qErr := clusterView.query(t.Context(), "version == -1", "id")
+			return qErr == nil && len(rows) == len(wantIDs)
+		}, 2*time.Minute, 500*time.Millisecond)
+		rows, qErr := clusterView.query(t.Context(), "version == -1", "id")
+		require.NoError(t, qErr)
+		ids := make([]json.Number, 0, len(rows))
+		for _, r := range rows {
+			ids = append(ids, r["id"].(json.Number))
+		}
+		require.ElementsMatch(t, wantIDs, ids)
+	}
 	raw, err := replica.do(t.Context(), "collections/get_stats", object{}, "")
 	require.NoError(t, err)
 	var stats struct {

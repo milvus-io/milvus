@@ -30,6 +30,7 @@ func TestShardSplitTaskKey(t *testing.T) {
 	if got := ShardSplitTaskKey(12, 34); got != "datacoord-meta/shard-split-task/12/34" {
 		t.Fatalf("unexpected key %q", got)
 	}
+	require.Equal(t, "datacoord-meta/shard-split-active/", ShardSplitActivePrefix)
 }
 
 func TestSplitL0MustCommitAgainstItsSwitchCut(t *testing.T) {

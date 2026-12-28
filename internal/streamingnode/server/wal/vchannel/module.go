@@ -864,7 +864,7 @@ func (m *VChannelRecoveryModule) ConsumeCleanupSnapshots(cleanup moduleapi.Clean
 				}
 				dropSnapshot.CollectionInfo.Schemas = nil
 				dropSnapshot.CollectionInfo.Partitions = nil
-				op = moduleapi.SnapshotOpUpsert
+				op = moduleapi.SnapshotOpUpsertBase
 			}
 			snapshots = append(snapshots,
 				newDirtySnapshot(
@@ -928,6 +928,9 @@ func (m *VChannelRecoveryModule) completeVChannelCleanup(checkpointTimeTick uint
 
 func (m *VChannelRecoveryModule) segmentCleanupReadyLocked(view *segment.SegmentView, physical uint64) bool {
 	if m.vchannelView == nil || !view.TombstonedCleanupReady(physical) {
+		return false
+	}
+	if view.HasSplitTarget() && m.vchannelView.RetainsSplitTargetSegments() {
 		return false
 	}
 	// TombstonedCleanupReady implies the TOMBSTONED state SealedDataVersion

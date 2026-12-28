@@ -71,10 +71,15 @@ func PrepareCollectionDataView(coll *CollectionDataView) *CollectionDataView {
 	coll.shardIndex = make(map[string]*ShardDataView, len(coll.Shards))
 	coll.segments = make(map[int64]*SegmentDataView)
 	for _, shard := range coll.Shards {
+		if shard != nil {
+			coll.shardIndex[shard.VChannel] = shard
+		}
+	}
+	for _, shard := range coll.Shards {
 		if shard == nil {
 			continue
 		}
-		coll.shardIndex[shard.VChannel] = shard
+		shadow := coll.IsStandbyShadowShard(shard)
 		shard.TotalRows, shard.LogicalSize = 0, 0
 		count := 0
 		for _, partition := range shard.Partitions {
@@ -93,13 +98,17 @@ func PrepareCollectionDataView(coll *CollectionDataView) *CollectionDataView {
 					continue
 				}
 				segment.PartitionID = partition.PartitionID
-				coll.segments[segment.SegmentID] = segment
+				if !shadow || coll.segments[segment.SegmentID] == nil {
+					coll.segments[segment.SegmentID] = segment
+				}
 				partition.TotalRows += segment.RowNum
 				shard.TotalRows += segment.RowNum
-				coll.TotalRows += segment.RowNum
 				partition.LogicalSize += segment.LogicalSize
 				shard.LogicalSize += segment.LogicalSize
-				coll.LogicalSize += segment.LogicalSize
+				if !shadow {
+					coll.TotalRows += segment.RowNum
+					coll.LogicalSize += segment.LogicalSize
+				}
 				shard.SegmentsBySize = append(shard.SegmentsBySize, segment)
 			}
 		}
@@ -112,6 +121,16 @@ func PrepareCollectionDataView(coll *CollectionDataView) *CollectionDataView {
 		})
 	}
 	return coll
+}
+
+// IsStandbyShadowShard reports whether shard is a pre-cutover standby split
+// target whose parent source shard is also present in this DataView.
+func (c *CollectionDataView) IsStandbyShadowShard(shard *ShardDataView) bool {
+	if c == nil || shard == nil || shard.SplitSource == nil || shard.SplitSource.GetSwitchTimetick() != 0 {
+		return false
+	}
+	parent := shard.SplitSource.GetParentVchannel()
+	return parent != "" && c.shardIndex[parent] != nil
 }
 
 func (c *CollectionDataView) Shard(vchannel string) *ShardDataView {

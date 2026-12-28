@@ -22,6 +22,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -41,19 +42,26 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metricsinfo"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 type metadataPrivilegeCoordinator struct {
 	types.MixCoordClient
-	policies      []string
-	describeCalls int
-	metadataCalls int
-	metricsCalls  int
-	collectionIDs []int64
+	policies       []string
+	describeCalls  int
+	metadataCalls  int
+	metricsCalls   int
+	lastMetricsReq *milvuspb.GetMetricsRequest
+	metricsErr     error
+	collectionIDs  []int64
 }
 
-func (c *metadataPrivilegeCoordinator) GetMetrics(context.Context, *milvuspb.GetMetricsRequest, ...grpc.CallOption) (*milvuspb.GetMetricsResponse, error) {
+func (c *metadataPrivilegeCoordinator) GetMetrics(_ context.Context, req *milvuspb.GetMetricsRequest, _ ...grpc.CallOption) (*milvuspb.GetMetricsResponse, error) {
 	c.metricsCalls++
+	c.lastMetricsReq = proto.Clone(req).(*milvuspb.GetMetricsRequest)
+	if c.metricsErr != nil {
+		return nil, c.metricsErr
+	}
 	return &milvuspb.GetMetricsResponse{Status: merr.Success(), Response: `{"ready":true}`}, nil
 }
 
@@ -511,4 +519,49 @@ func TestProxyGetMetricsShardSplitPreconditionPrivilege(t *testing.T) {
 	require.NoError(t, callErr)
 	require.NoError(t, merr.Error(resp.GetStatus()))
 	require.Equal(t, 2, coord.metricsCalls)
+	require.Equal(t, typeutil.DataCoordRole, gjson.Get(coord.lastMetricsReq.GetRequest(), metricsinfo.MetricRequestProcessInRoleKey).String())
+
+	// 5. Large 64-bit Snowflake collection_id is preserved lossless when ProcessRole is injected.
+	snowflakeReq := &milvuspb.GetMetricsRequest{
+		Request: `{"metric_type":"shard_split_precondition","collection_id":454123456789012345}`,
+	}
+	resp, callErr = node.GetMetrics(replCtx, snowflakeReq)
+	require.NoError(t, callErr)
+	require.NoError(t, merr.Error(resp.GetStatus()))
+	require.Equal(t, 3, coord.metricsCalls)
+	parsed := gjson.Parse(coord.lastMetricsReq.GetRequest())
+	require.Equal(t, typeutil.DataCoordRole, parsed.Get(metricsinfo.MetricRequestProcessInRoleKey).String())
+	require.Equal(t, int64(454123456789012345), parsed.Get("collection_id").Int())
+
+	// 6. Explicit non-DataCoord ProcessRole is rejected with ErrParameterInvalid before mixCoord RPC.
+	badRoleReq, err := metricsinfo.ConstructGetMetricsRequest(map[string]any{
+		metricsinfo.MetricTypeKey:                 metricsinfo.ShardSplitPrecondition,
+		metricsinfo.MetricRequestProcessInRoleKey: typeutil.QueryCoordRole,
+	})
+	require.NoError(t, err)
+	resp, callErr = node.GetMetrics(replCtx, badRoleReq)
+	require.NoError(t, callErr)
+	require.ErrorIs(t, merr.Error(resp.GetStatus()), merr.ErrParameterInvalid)
+	require.Equal(t, 3, coord.metricsCalls)
+
+	// 7. Explicit DataCoordRole succeeds, and mixCoord RPC error is wrapped into resp.Status.
+	dcRoleReq, err := metricsinfo.ConstructGetMetricsRequest(map[string]any{
+		metricsinfo.MetricTypeKey:                 metricsinfo.ShardSplitPrecondition,
+		metricsinfo.MetricRequestProcessInRoleKey: typeutil.DataCoordRole,
+	})
+	require.NoError(t, err)
+	coord.metricsErr = merr.WrapErrServiceUnavailableMsg("datacoord unreachable")
+	resp, callErr = node.GetMetrics(replCtx, dcRoleReq)
+	require.NoError(t, callErr)
+	require.ErrorIs(t, merr.Error(resp.GetStatus()), merr.ErrServiceUnavailable)
+	require.Equal(t, 4, coord.metricsCalls)
+
+	// 8. Malformed JSON accepted by lenient gjson but rejected by strict json.Unmarshal returns ErrParameterInvalid.
+	trailingBadJSONReq := &milvuspb.GetMetricsRequest{
+		Request: `{"metric_type":"shard_split_precondition", trailing}`,
+	}
+	resp, callErr = node.GetMetrics(replCtx, trailingBadJSONReq)
+	require.NoError(t, callErr)
+	require.ErrorIs(t, merr.Error(resp.GetStatus()), merr.ErrParameterInvalid)
+	require.Equal(t, 4, coord.metricsCalls)
 }

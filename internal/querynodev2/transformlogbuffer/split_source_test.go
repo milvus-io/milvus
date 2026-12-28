@@ -403,3 +403,380 @@ func TestBufferSplitSourceV1ToV3PrepareBeforeV1ReleaseSubscribesTarget(t *testin
 	reg3.Unregister()
 	v3Guard.Release()
 }
+
+func TestBufferSplitSourceStageSeparationCrossDomainClockAndInclusiveBoundary(t *testing.T) {
+	ctx := t.Context()
+	mgr := newFakeStreamManager()
+	buf := New(mgr, 2)
+	defer buf.Close()
+
+	srcVC := "p0_6v0"
+	tgtVC := "p1_6v1"
+
+	// 1. V1 prewarm binds with start=10, switch=0. P_source clock is at 200..500,
+	// ahead of P_target's post-drain V3 start=60.
+	v1Guard, err := buf.Bind(splitQueryView(tgtVC, 10, &viewpb.SplitSource{
+		ParentVchannel:            srcVC,
+		GrowingStartAfterTimetick: 10,
+		SwitchTimetick:            0,
+	}))
+	require.NoError(t, err)
+	_, err = v1Guard.Prepare(ctx)
+	require.NoError(t, err)
+
+	srcStream := mgr.stream("p0")
+	srcStream.mu.Lock()
+	srcHandler := srcStream.subscriptions[0].Handler
+	srcStream.mu.Unlock()
+
+	seg1 := &fakeSegment{id: 601, vchannel: tgtVC, partitionID: 1, startAfter: 10}
+	reg1, err := buf.RegisterSegment(ctx, tgtVC, seg1)
+	require.NoError(t, err)
+
+	srcHandler.Handle(wal.TransformLogStreamEvent{Entry: &streamingpb.TransformLogEntry{TimeTick: 50}})
+	srcHandler.Handle(wal.TransformLogStreamEvent{Entry: &streamingpb.TransformLogEntry{TimeTick: 200}})
+	srcHandler.Handle(wal.TransformLogStreamEvent{SyncUp: &wal.TransformLogSyncUp{TimeTick: 500}})
+	require.NoError(t, reg1.WaitCatchup(ctx))
+	require.Equal(t, []uint64{50, 200}, seg1.appliedTicks())
+
+	// 2. Direct V3 (postDrainStart=60) binds while V1 is still retained.
+	// sourceEntries is trimmed to <= 60; reg1.AppliedTimeTick() is capped at 59 (< 60);
+	// V3 skips Stage 1 completely and subscribes Stage 2 on p1.
+	v3Guard, err := buf.Bind(splitQueryView(tgtVC, 60, nil))
+	require.NoError(t, err)
+	require.EqualValues(t, 59, reg1.AppliedTimeTick(), "unbridged Stage-1 registration must cap AppliedTimeTick at postDrainStart-1")
+
+	_, err = v3Guard.Prepare(ctx)
+	require.NoError(t, err)
+	require.Equal(t, 1, mgr.callCount("p0"), "post-drain Prepare must skip Stage 1 completely")
+	require.Equal(t, 1, mgr.callCount("p1"))
+
+	tgtStream := mgr.stream("p1")
+	tgtStream.mu.Lock()
+	tgtHandler := tgtStream.subscriptions[0].Handler
+	tgtStream.mu.Unlock()
+
+	// Inclusive ts == postDrainStart (60) on S still applies to Stage-1 seg1, while ts > 60 on S is ignored.
+	srcHandler.Handle(wal.TransformLogStreamEvent{Entry: &streamingpb.TransformLogEntry{TimeTick: 60}})
+	srcHandler.Handle(wal.TransformLogStreamEvent{Entry: &streamingpb.TransformLogEntry{TimeTick: 61}})
+
+	// On Stage-2 target T1, ts <= 60 is ignored while ts > 60 buffers only in b.entries.
+	tgtHandler.Handle(wal.TransformLogStreamEvent{Entry: &streamingpb.TransformLogEntry{TimeTick: 60}})
+	tgtHandler.Handle(wal.TransformLogStreamEvent{Entry: &streamingpb.TransformLogEntry{TimeTick: 70}})
+	tgtHandler.Handle(wal.TransformLogStreamEvent{SyncUp: &wal.TransformLogSyncUp{TimeTick: 75}})
+
+	seg3 := &fakeSegment{id: 602, vchannel: tgtVC, partitionID: 1, startAfter: 60}
+	reg3, err := buf.RegisterSegment(ctx, tgtVC, seg3)
+	require.NoError(t, err)
+	require.NoError(t, reg3.WaitCatchup(ctx))
+	require.Equal(t, []uint64{70}, seg3.appliedTicks(), "Stage-2 registration must drain only Stage-2 entries")
+	require.EqualValues(t, 75, reg3.AppliedTimeTick())
+	require.EqualValues(t, 59, reg1.AppliedTimeTick())
+
+	vb := buf.channels[tgtVC]
+	vb.mu.Lock()
+	require.Equal(t, 2, len(vb.sourceEntries), "sourceEntries must hold only S entries <= postDrainStart (50, 60)")
+	require.Equal(t, 1, len(vb.entries), "entries must hold only T_i entries > postDrainStart (70)")
+	vb.mu.Unlock()
+
+	reg1.Unregister()
+	reg3.Unregister()
+	v1Guard.Release()
+	v3Guard.Release()
+}
+
+func TestBufferSplitSourceStage1FailureDoesNotPoisonPostDrainV3(t *testing.T) {
+	ctx := t.Context()
+	mgr := newFakeStreamManager()
+	buf := New(mgr, 2)
+	defer buf.Close()
+
+	srcVC := "p0_7v0"
+	tgtVC := "p1_7v1"
+
+	v1Guard, err := buf.Bind(splitQueryView(tgtVC, 10, &viewpb.SplitSource{
+		ParentVchannel:            srcVC,
+		GrowingStartAfterTimetick: 10,
+		SwitchTimetick:            0,
+	}))
+	require.NoError(t, err)
+	_, err = v1Guard.Prepare(ctx)
+	require.NoError(t, err)
+
+	v3Guard, err := buf.Bind(splitQueryView(tgtVC, 60, nil))
+	require.NoError(t, err)
+	_, err = v3Guard.Prepare(ctx)
+	require.NoError(t, err)
+
+	seg1 := &fakeSegment{id: 701, vchannel: tgtVC, partitionID: 1, startAfter: 10}
+	reg1, err := buf.RegisterSegment(ctx, tgtVC, seg1)
+	require.NoError(t, err)
+
+	seg3 := &fakeSegment{id: 702, vchannel: tgtVC, partitionID: 1, startAfter: 60}
+	reg3, err := buf.RegisterSegment(ctx, tgtVC, seg3)
+	require.NoError(t, err)
+
+	// Fail Stage-1 source stream while both V1 and post-drain V3 are active.
+	srcErr := wal.ErrTransformLogStartPointTruncated
+	mgr.stream("p0").failStream(srcErr)
+
+	require.ErrorIs(t, reg1.WaitCatchup(ctx), srcErr)
+	retryable, prepErr := v1Guard.Prepare(ctx)
+	require.False(t, retryable)
+	require.ErrorIs(t, prepErr, srcErr)
+	_, regErr := buf.RegisterSegment(ctx, tgtVC, &fakeSegment{id: 703, vchannel: tgtVC, partitionID: 1, startAfter: 15})
+	require.ErrorIs(t, regErr, srcErr)
+
+	// Post-drain V3 remains healthy and keeps serving Stage-2 events and registrations.
+	_, err = v3Guard.Prepare(ctx)
+	require.NoError(t, err)
+	tgtStream := mgr.stream("p1")
+	tgtStream.mu.Lock()
+	tgtHandler := tgtStream.subscriptions[0].Handler
+	tgtStream.mu.Unlock()
+	tgtHandler.Handle(wal.TransformLogStreamEvent{Entry: &streamingpb.TransformLogEntry{TimeTick: 70}})
+	tgtHandler.Handle(wal.TransformLogStreamEvent{SyncUp: &wal.TransformLogSyncUp{TimeTick: 75}})
+	require.NoError(t, reg3.WaitCatchup(ctx))
+	require.Equal(t, []uint64{70}, seg3.appliedTicks())
+	require.NoError(t, v3Guard.WaitTransformVisible(ctx, 75))
+
+	seg3Late := &fakeSegment{id: 704, vchannel: tgtVC, partitionID: 1, startAfter: 60}
+	reg3Late, err := buf.RegisterSegment(ctx, tgtVC, seg3Late)
+	require.NoError(t, err)
+	require.NoError(t, reg3Late.WaitCatchup(ctx))
+	require.Equal(t, []uint64{70}, seg3Late.appliedTicks())
+
+	reg1.Unregister()
+	reg3.Unregister()
+	reg3Late.Unregister()
+	v1Guard.Release()
+	v3Guard.Release()
+}
+
+func TestBufferSplitSourceBridgingViaEntryPastSwitchAndPostSwitchSegment(t *testing.T) {
+	ctx := t.Context()
+	mgr := newFakeStreamManager()
+	buf := New(mgr, 2)
+	defer buf.Close()
+
+	srcVC := "p0_8v0"
+	tgtVC := "p1_8v1"
+
+	cutoverGuard, err := buf.Bind(splitQueryView(tgtVC, 10, &viewpb.SplitSource{
+		ParentVchannel:            srcVC,
+		GrowingStartAfterTimetick: 10,
+		SwitchTimetick:            50,
+	}))
+	require.NoError(t, err)
+
+	prepDone := make(chan error, 1)
+	go func() {
+		_, err := cutoverGuard.Prepare(ctx)
+		prepDone <- err
+	}()
+
+	require.Eventually(t, func() bool {
+		s := mgr.stream("p0")
+		return s != nil && len(s.subscriptionVChannels()) == 1
+	}, 2*time.Second, time.Millisecond)
+
+	srcStream := mgr.stream("p0")
+	srcStream.mu.Lock()
+	srcHandler := srcStream.subscriptions[0].Handler
+	srcStream.mu.Unlock()
+
+	// Pre-switch segment starts in Stage 1; post-switch segment starts directly in Stage 2.
+	preSeg := &fakeSegment{id: 801, vchannel: tgtVC, partitionID: 1, startAfter: 10}
+	preReg, err := buf.RegisterSegment(ctx, tgtVC, preSeg)
+	require.NoError(t, err)
+	postSeg := &fakeSegment{id: 802, vchannel: tgtVC, partitionID: 1, startAfter: 50}
+	postReg, err := buf.RegisterSegment(ctx, tgtVC, postSeg)
+	require.NoError(t, err)
+
+	// S emits 30, then an entry at 55 > switchTick (50), finishing Stage 1 and advancing visibility to 50.
+	srcHandler.Handle(wal.TransformLogStreamEvent{Entry: &streamingpb.TransformLogEntry{TimeTick: 30}})
+	srcHandler.Handle(wal.TransformLogStreamEvent{Entry: &streamingpb.TransformLogEntry{TimeTick: 55}})
+	require.NoError(t, <-prepDone)
+	require.NoError(t, cutoverGuard.WaitTransformVisible(ctx, 50))
+
+	tgtStream := mgr.stream("p1")
+	tgtStream.mu.Lock()
+	tgtHandler := tgtStream.subscriptions[0].Handler
+	tgtStream.mu.Unlock()
+
+	tgtHandler.Handle(wal.TransformLogStreamEvent{Entry: &streamingpb.TransformLogEntry{TimeTick: 65}})
+	tgtHandler.Handle(wal.TransformLogStreamEvent{SyncUp: &wal.TransformLogSyncUp{TimeTick: 70}})
+
+	require.NoError(t, preReg.WaitCatchup(ctx))
+	require.NoError(t, postReg.WaitCatchup(ctx))
+	require.Equal(t, []uint64{30, 65}, preSeg.appliedTicks())
+	require.Equal(t, []uint64{65}, postSeg.appliedTicks())
+
+	preReg.Unregister()
+	postReg.Unregister()
+	cutoverGuard.Release()
+}
+
+func TestBufferSplitSourcePaginatedDrainRetentionTrimAndQueuedTargetHandoff(t *testing.T) {
+	ctx := t.Context()
+	mgr := newFakeStreamManager()
+	buf := New(mgr, 2)
+	defer buf.Close()
+
+	srcVC := "p0_9v0"
+	tgtVC := "p1_9v1"
+
+	// 1. Bind two prewarm guards (start=10 and start=300) and pre-buffer >256 entries on S
+	// so late registration exercises multi-page Stage-1 catchup and guard release trims sourceEntries.
+	g10, err := buf.Bind(splitQueryView(tgtVC, 10, &viewpb.SplitSource{
+		ParentVchannel:            srcVC,
+		GrowingStartAfterTimetick: 10,
+		SwitchTimetick:            0,
+	}))
+	require.NoError(t, err)
+	_, err = g10.Prepare(ctx)
+	require.NoError(t, err)
+
+	g300, err := buf.Bind(splitQueryView(tgtVC, 300, &viewpb.SplitSource{
+		ParentVchannel:            srcVC,
+		GrowingStartAfterTimetick: 300,
+		SwitchTimetick:            0,
+	}))
+	require.NoError(t, err)
+
+	srcStream := mgr.stream("p0")
+	srcStream.mu.Lock()
+	srcHandler := srcStream.subscriptions[0].Handler
+	srcStream.mu.Unlock()
+
+	for tick := uint64(11); tick <= 320; tick++ {
+		srcHandler.Handle(wal.TransformLogStreamEvent{Entry: &streamingpb.TransformLogEntry{TimeTick: tick}})
+	}
+	srcHandler.Handle(wal.TransformLogStreamEvent{SyncUp: &wal.TransformLogSyncUp{TimeTick: 320}})
+
+	seg := &fakeSegment{id: 901, vchannel: tgtVC, partitionID: 1, startAfter: 10}
+	reg, err := buf.RegisterSegment(ctx, tgtVC, seg)
+	require.NoError(t, err)
+	require.NoError(t, reg.WaitCatchup(ctx))
+	require.Len(t, seg.appliedTicks(), 310)
+
+	// Releasing g10 trims sourceEntries <= 300 while keeping 301..320.
+	g10.Release()
+	vb := buf.channels[tgtVC]
+	vb.mu.Lock()
+	require.Len(t, vb.sourceEntries, 20)
+	// Pre-seed a Stage-2 target entry (> switchTick 350) so finishSourceLocked promotes
+	// reg from sourceLive into pending to drain b.entries before entering Stage-2 live.
+	vb.entries = append(vb.entries, &streamingpb.TransformLogEntry{TimeTick: 360})
+	vb.mu.Unlock()
+
+	srcHandler.Handle(wal.TransformLogStreamEvent{SyncUp: &wal.TransformLogSyncUp{TimeTick: 350}})
+	cutoverGuard, err := buf.Bind(splitQueryView(tgtVC, 300, &viewpb.SplitSource{
+		ParentVchannel:            srcVC,
+		GrowingStartAfterTimetick: 300,
+		SwitchTimetick:            350,
+	}))
+	require.NoError(t, err)
+	_, err = cutoverGuard.Prepare(ctx)
+	require.NoError(t, err)
+
+	tgtStream := mgr.stream("p1")
+	tgtStream.mu.Lock()
+	tgtHandler := tgtStream.subscriptions[0].Handler
+	tgtStream.mu.Unlock()
+	tgtHandler.Handle(wal.TransformLogStreamEvent{SyncUp: &wal.TransformLogSyncUp{TimeTick: 370}})
+	require.Eventually(t, func() bool {
+		ticks := seg.appliedTicks()
+		return len(ticks) == 311 && ticks[len(ticks)-1] == 360 && reg.AppliedTimeTick() >= 370
+	}, 2*time.Second, time.Millisecond)
+
+	reg.Unregister()
+	g300.Release()
+	cutoverGuard.Release()
+}
+
+func TestBufferSplitSourceDrainingFailuresAndSubscribeErrors(t *testing.T) {
+	ctx := t.Context()
+
+	// Case 1: Unrecoverable Subscribe error on Stage-1 source stream fails non-post-drain buffer.
+	t.Run("unrecoverable_source_subscribe_error", func(t *testing.T) {
+		mgr := newFakeStreamManager()
+		s0 := newFakeStream()
+		s0.subscribeErr = wal.ErrTransformLogVChannelUnavailable
+		mgr.streams["p0"] = s0
+
+		buf := New(mgr, 1)
+		defer buf.Close()
+
+		g, err := buf.Bind(splitQueryView("p1_10v1", 10, &viewpb.SplitSource{
+			ParentVchannel: "p0_10v0",
+			SwitchTimetick: 0,
+		}))
+		require.NoError(t, err)
+		defer g.Release()
+
+		retryable, prepErr := g.Prepare(ctx)
+		require.False(t, retryable)
+		require.ErrorIs(t, prepErr, wal.ErrTransformLogVChannelUnavailable)
+	})
+
+	// Case 2: Already-terminated source stream observed at Prepare fails non-post-drain buffer.
+	t.Run("already_failed_source_stream_on_prepare", func(t *testing.T) {
+		mgr := newFakeStreamManager()
+		s0 := newFakeStream()
+		s0.failStream(wal.ErrTransformLogStartPointTruncated)
+		mgr.streams["p0"] = s0
+
+		buf := New(mgr, 1)
+		defer buf.Close()
+
+		g, err := buf.Bind(splitQueryView("p1_11v1", 10, &viewpb.SplitSource{
+			ParentVchannel: "p0_11v0",
+			SwitchTimetick: 0,
+		}))
+		require.NoError(t, err)
+		defer g.Release()
+
+		retryable, prepErr := g.Prepare(ctx)
+		require.False(t, retryable)
+		require.ErrorIs(t, prepErr, wal.ErrTransformLogStartPointTruncated)
+	})
+
+	// Case 3: During Draining (switchTimeTick > 0), Prepare context timeout is retryable,
+	// whereas Stage-1 source stream failure fails the whole buffer and unblocks Prepare.
+	t.Run("draining_prepare_timeout_and_source_failure", func(t *testing.T) {
+		mgr := newFakeStreamManager()
+		buf := New(mgr, 1)
+		defer buf.Close()
+
+		g, err := buf.Bind(splitQueryView("p1_12v1", 10, &viewpb.SplitSource{
+			ParentVchannel: "p0_12v0",
+			SwitchTimetick: 50,
+		}))
+		require.NoError(t, err)
+		defer g.Release()
+
+		shortCtx, cancel := context.WithTimeout(ctx, 20*time.Millisecond)
+		defer cancel()
+		retryable, prepErr := g.Prepare(shortCtx)
+		require.True(t, retryable)
+		require.ErrorIs(t, prepErr, context.DeadlineExceeded)
+
+		seg := &fakeSegment{id: 1201, vchannel: "p1_12v1", partitionID: 1, startAfter: 10}
+		reg, err := buf.RegisterSegment(ctx, "p1_12v1", seg)
+		require.NoError(t, err)
+		defer reg.Unregister()
+
+		prepDone := make(chan error, 1)
+		go func() {
+			_, err := g.Prepare(ctx)
+			prepDone <- err
+		}()
+
+		time.Sleep(15 * time.Millisecond)
+		mgr.stream("p0").failStream(wal.ErrTransformLogStartPointTruncated)
+
+		require.ErrorIs(t, <-prepDone, wal.ErrTransformLogStartPointTruncated)
+		require.ErrorIs(t, reg.WaitCatchup(ctx), wal.ErrTransformLogStartPointTruncated)
+	})
+}

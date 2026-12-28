@@ -163,9 +163,8 @@ func authorizeClusterDiagnostics(ctx context.Context, req interface{}, fullMetho
 // replication credentials (PrivilegeUpdateReplicateConfiguration) are both
 // permitted so replicated clusters do not require full cluster-admin tokens.
 func authorizeShardSplitPrecondition(ctx context.Context, req interface{}, fullMethod string) error {
-	err := authorizeClusterDiagnostics(ctx, req, fullMethod)
-	if err == nil || !errors.Is(err, merr.ErrPrivilegeNotPermitted) {
-		return err
-	}
-	return CheckClusterPrivilege(ctx, req, fullMethod, commonpb.ObjectPrivilege_PrivilegeUpdateReplicateConfiguration.String())
+	return CheckAnyClusterPrivilege(ctx, req, fullMethod,
+		commonpb.ObjectPrivilege_PrivilegeManageOwnership.String(),
+		commonpb.ObjectPrivilege_PrivilegeUpdateReplicateConfiguration.String(),
+	)
 }

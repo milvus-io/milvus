@@ -240,6 +240,13 @@ func (s replicateService) overwriteRestoreSnapshotMessage(sourceCluster *replica
 	if err := s.overwriteCollectionChannels(sourceCluster, body.GetCollection()); err != nil {
 		return err
 	}
+	for _, shard := range body.GetShardRouting().GetShards() {
+		mapped, err := s.getTargetVChannel(sourceCluster, shard.GetVchannel())
+		if err != nil {
+			return err
+		}
+		shard.Vchannel = mapped
+	}
 	restore.OverwriteBody(body)
 	return nil
 }

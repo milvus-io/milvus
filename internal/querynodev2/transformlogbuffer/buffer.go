@@ -171,7 +171,7 @@ func (b *Buffer) RegisterSegment(ctx context.Context, vchannel string, segment q
 // VChannel lock; a worker never holds drainMu while acquiring that lock.
 // The queue contains at most one task per registration and never blocks dispatch.
 func (b *vchannelBuffer) scheduleDrainLocked(reg *registration) {
-	if reg.scheduled || b.pending[reg] != reg || b.err != nil || reg.ctx.Err() != nil {
+	if reg.scheduled || b.pending[reg] != reg || b.err != nil || (reg.inSource && b.sourceErr != nil) || reg.ctx.Err() != nil {
 		return
 	}
 	reg.scheduled = true
@@ -335,12 +335,10 @@ func (h bufEventHandler) Close() {
 	// Once stage-1 split source replay finishes cleanly, tearing down the source
 	// subscription/stream must not poison the healthy target buffer.
 	if h.source {
-		h.buffer.mu.Lock()
-		done := h.buffer.sourceDone
-		h.buffer.mu.Unlock()
-		if done {
-			return
+		if err := h.stream.Error(); err != nil {
+			h.buffer.failSource(err)
 		}
+		return
 	}
 	// Logical termination publishes its error before closing handlers. Physical
 	// reconnects preserve this handler; canceling one subscription does not set
@@ -377,14 +375,18 @@ func (g *guard) Prepare(ctx context.Context) (bool, error) {
 	sourcePC := buf.sourcePChannel
 	sourceDone := buf.sourceDone
 	bufErr := buf.err
+	if !g.postDrain && bufErr == nil && buf.sourceErr != nil {
+		bufErr = buf.sourceErr
+	}
 	buf.mu.Unlock()
 	if bufErr != nil {
 		return false, bufErr
 	}
 
 	// Stage 1: while SplitSource is active and not yet past switchTick, subscribe
-	// to parent source S's TransformLog.
-	if sourceVC != "" && !sourceDone {
+	// to parent source S's TransformLog. A post-drain view (SplitSource == nil)
+	// skips Stage 1 completely even while a prewarm guard remains retained.
+	if !g.postDrain && sourceVC != "" && !sourceDone {
 		sourceStream, err := g.acquireStream(ctx, sourcePC)
 		if err != nil {
 			return true, err
@@ -394,6 +396,11 @@ func (g *guard) Prepare(ctx context.Context) (bool, error) {
 		buf.mu.Lock()
 		alreadyDone := buf.sourceDone
 		samePC := sourcePC == buf.pchannel
+		switchTick := buf.switchTimeTick
+		bufErr = buf.err
+		if bufErr == nil {
+			bufErr = buf.sourceErr
+		}
 		buf.mu.Unlock()
 		if alreadyDone {
 			if !samePC && sourcePC != "" {
@@ -404,49 +411,69 @@ func (g *guard) Prepare(ctx context.Context) (bool, error) {
 					_ = toClose.Close()
 				}
 			}
-		} else {
-			if err := sourceStream.stream.Error(); err != nil {
-				buf.fail(err)
-				return false, err
+			if bufErr != nil {
+				return false, bufErr
 			}
-			err = buf.ensureSourceSubscribed(ctx, sourceStream.stream)
-			if terminalErr := sourceStream.stream.Error(); terminalErr != nil {
-				buf.fail(terminalErr)
-			}
-			buf.mu.Lock()
-			if buf.err != nil {
-				err = buf.err
-			}
-			retryable := buf.err == nil
-			// Re-check current switch mode in case cutover arrived during subscribe.
-			switchTick := buf.switchTimeTick
-			sourceDone = buf.sourceDone
-			sourceDoneCh := buf.sourceDoneCh
-			buf.mu.Unlock()
-			if err != nil {
-				return retryable, err
-			}
-			// Standby prewarm (switchTick == 0): stay live on source S until cutover,
-			// unless this guard belongs to a post-drain view (g.postDrain), which must
-			// proceed to Stage 2 and subscribe to target T_i's TransformLog even while
-			// an earlier V1 prewarm guard is still retained.
 			if switchTick == 0 {
-				if !g.postDrain {
-					return true, nil
+				return true, nil
+			}
+		} else {
+			if streamErr := sourceStream.stream.Error(); streamErr != nil {
+				buf.mu.Lock()
+				done := buf.sourceDone
+				buf.mu.Unlock()
+				if !done {
+					buf.failSource(streamErr)
+					return false, streamErr
 				}
-			} else if !sourceDone {
-				// Post-cutover draining: wait for source S to reach switchTick before
-				// transitioning the tail subscription to target T_i.
-				select {
-				case <-sourceDoneCh:
-				case <-ctx.Done():
-					return true, ctx.Err()
+			} else {
+				err = buf.ensureSourceSubscribed(ctx, sourceStream.stream)
+				if terminalErr := sourceStream.stream.Error(); terminalErr != nil {
+					buf.mu.Lock()
+					done := buf.sourceDone
+					buf.mu.Unlock()
+					if !done {
+						buf.failSource(terminalErr)
+					}
 				}
 				buf.mu.Lock()
-				bufErr = buf.err
+				termErr := buf.err
+				if termErr == nil {
+					termErr = buf.sourceErr
+				}
+				if termErr != nil {
+					err = termErr
+				}
+				retryable := termErr == nil
+				// Re-check current switch mode in case cutover arrived during subscribe.
+				switchTick = buf.switchTimeTick
+				sourceDone = buf.sourceDone
+				sourceDoneCh := buf.sourceDoneCh
 				buf.mu.Unlock()
-				if bufErr != nil {
-					return false, bufErr
+				if err != nil {
+					return retryable, err
+				}
+				// Standby prewarm (switchTick == 0): stay live on source S until cutover.
+				if switchTick == 0 {
+					return true, nil
+				}
+				if !sourceDone {
+					// Post-cutover draining: wait for source S to reach switchTick before
+					// transitioning the tail subscription to target T_i.
+					select {
+					case <-sourceDoneCh:
+					case <-ctx.Done():
+						return true, ctx.Err()
+					}
+					buf.mu.Lock()
+					bufErr = buf.err
+					if bufErr == nil {
+						bufErr = buf.sourceErr
+					}
+					buf.mu.Unlock()
+					if bufErr != nil {
+						return false, bufErr
+					}
 				}
 			}
 		}
@@ -496,15 +523,23 @@ type vchannelBuffer struct {
 	subscribeAttempt *subscribeAttempt
 
 	// SplitSource stage-1 state (parent source S -> target T_i handoff).
-	sourceVChannel string
-	sourcePChannel string
-	switchTimeTick uint64
-	postDrainStart uint64
-	sourceReached  uint64
-	sourceDone     bool
-	sourceDoneCh   chan struct{}
-	sourceSub      wal.TransformLogSubscription
-	sourceAttempt  *subscribeAttempt
+	// Stage-1 (P_source) and Stage-2 (P_target) slices/frontiers stay separated
+	// so two PChannel clock domains are never interleaved in a single slice.
+	sourceVChannel   string
+	sourcePChannel   string
+	switchTimeTick   uint64
+	postDrainStart   uint64
+	switchTickAtomic atomic.Uint64
+	postDrainAtomic  atomic.Uint64
+	sourceEntries    []*streamingpb.TransformLogEntry
+	sourceReached    uint64
+	sourceSyncUp     bool
+	sourceErr        error
+	sourceLive       map[*registration]*registration
+	sourceDone       bool
+	sourceDoneCh     chan struct{}
+	sourceSub        wal.TransformLogSubscription
+	sourceAttempt    *subscribeAttempt
 
 	mu              sync.Mutex
 	retentionStart  atomic.Uint64
@@ -523,6 +558,7 @@ func newVChannelBuffer(owner *Buffer, pchannel string, vchannel string, startFro
 		owner:        owner,
 		pchannel:     pchannel,
 		vchannel:     vchannel,
+		sourceLive:   make(map[*registration]*registration),
 		sourceDone:   true,
 		sourceDoneCh: make(chan struct{}),
 		guards:       make(map[uint64]int),
@@ -536,10 +572,30 @@ func newVChannelBuffer(owner *Buffer, pchannel string, vchannel string, startFro
 	return b
 }
 
+func (b *vchannelBuffer) setSwitchTimeTickLocked(tick uint64) {
+	b.switchTimeTick = tick
+	b.switchTickAtomic.Store(tick)
+}
+
+func (b *vchannelBuffer) setPostDrainStartLocked(tick uint64) {
+	b.postDrainStart = tick
+	b.postDrainAtomic.Store(tick)
+}
+
+func (b *vchannelBuffer) trimSourceAfterLocked(maxInclusive uint64) {
+	cut := sort.Search(len(b.sourceEntries), func(i int) bool {
+		return b.sourceEntries[i].GetTimeTick() > maxInclusive
+	})
+	if cut < len(b.sourceEntries) {
+		clear(b.sourceEntries[cut:])
+		b.sourceEntries = b.sourceEntries[:cut]
+	}
+}
+
 func (b *vchannelBuffer) initSplitSource(sourceVChannel string, switchTimeTick uint64, startFrom uint64) {
 	b.sourceVChannel = sourceVChannel
 	b.sourcePChannel = funcutil.ToPhysicalChannel(sourceVChannel)
-	b.switchTimeTick = switchTimeTick
+	b.setSwitchTimeTickLocked(switchTimeTick)
 	if switchTimeTick == 0 || startFrom < switchTimeTick {
 		b.sourceDone = false
 		b.sourceDoneCh = make(chan struct{})
@@ -557,10 +613,10 @@ func (b *vchannelBuffer) configureSplitSourceLocked(parentVC string, switchTick,
 	}
 	if parentVC == "" {
 		if viewStart > b.postDrainStart {
-			b.postDrainStart = viewStart
-		}
-		if b.sub == nil {
-			b.syncUp.Store(false)
+			b.setPostDrainStartLocked(viewStart)
+			if b.switchTimeTick == 0 {
+				b.trimSourceAfterLocked(b.postDrainStart)
+			}
 		}
 		if !b.sourceDone {
 			// Never drop stage 1 without a known switchTimeTick that sourceReached
@@ -579,22 +635,25 @@ func (b *vchannelBuffer) configureSplitSourceLocked(parentVC string, switchTick,
 		return nil
 	}
 	if switchTick > 0 && b.switchTimeTick == 0 {
-		b.switchTimeTick = switchTick
-		if b.sub == nil {
-			b.syncUp.Store(false)
+		b.setSwitchTimeTickLocked(switchTick)
+		b.trimSourceAfterLocked(switchTick)
+		capped := min(b.sourceReached, switchTick)
+		if b.retentionStart.Load() >= switchTick {
+			capped = switchTick
 		}
+		if capped > b.visibleTimeTick.Load() {
+			b.visibleTimeTick.Store(capped)
+		}
+		b.visibility.Advance(capped)
 		if b.sourceReached >= switchTick || b.retentionStart.Load() >= switchTick {
-			if switchTick > b.visibleTimeTick.Load() {
-				b.visibleTimeTick.Store(switchTick)
-			}
-			b.visibility.Advance(switchTick)
 			return b.finishSourceLocked()
 		}
 	}
 	return nil
 }
 
-// finishSourceLocked marks stage-1 source S replay complete and detaches its
+// finishSourceLocked marks stage-1 source S replay complete, bridges any
+// caught-up Stage-1 registrations when switchTimeTick > 0, and detaches its
 // subscription so the caller can close it outside locks.
 func (b *vchannelBuffer) finishSourceLocked() func() {
 	if b.sourceDone {
@@ -602,6 +661,33 @@ func (b *vchannelBuffer) finishSourceLocked() func() {
 	}
 	b.sourceDone = true
 	close(b.sourceDoneCh)
+	if b.sourceErr == nil && b.err == nil && b.switchTimeTick > 0 {
+		b.sourceSyncUp = true
+		var lastSourceTick uint64
+		if len(b.sourceEntries) > 0 {
+			lastSourceTick = b.sourceEntries[len(b.sourceEntries)-1].GetTimeTick()
+		}
+		for _, reg := range b.sourceLive {
+			delete(b.sourceLive, reg)
+			if reg.drainedTo.Load() >= lastSourceTick && len(b.entries) == 0 {
+				reg.setInSource(false)
+				reg.publishProgress(b.switchTimeTick)
+				b.live[reg] = reg
+			} else {
+				if reg.drainedTo.Load() >= lastSourceTick {
+					reg.setInSource(false)
+					reg.publishProgress(b.switchTimeTick)
+				}
+				b.pending[reg] = reg
+				b.scheduleDrainLocked(reg)
+			}
+		}
+		for _, reg := range b.pending {
+			if reg.inSource {
+				b.scheduleDrainLocked(reg)
+			}
+		}
+	}
 	sub := b.sourceSub
 	b.sourceSub = nil
 	attempt := b.sourceAttempt
@@ -636,6 +722,11 @@ func (b *vchannelBuffer) ensureSourceSubscribed(ctx context.Context, stream wal.
 		b.mu.Unlock()
 		return err
 	}
+	if b.sourceErr != nil {
+		err := b.sourceErr
+		b.mu.Unlock()
+		return err
+	}
 	if b.sourceAttempt != nil {
 		attempt := b.sourceAttempt
 		b.mu.Unlock()
@@ -658,17 +749,25 @@ func (b *vchannelBuffer) subscribeSource(ctx context.Context, stream wal.Transfo
 		StartAfterTimeTick: startAfter,
 		Handler:            bufEventHandler{buffer: b, stream: stream, source: true},
 	})
-	if streamErr := stream.Error(); streamErr != nil {
-		b.fail(streamErr)
-		if err != nil {
-			err = streamErr
+	b.mu.Lock()
+	alreadyDone := b.sourceDone
+	b.mu.Unlock()
+	if !alreadyDone {
+		if streamErr := stream.Error(); streamErr != nil {
+			b.failSource(streamErr)
+			if err != nil {
+				err = streamErr
+			}
+		}
+		if err != nil && isUnrecoverableSubscribeError(err) {
+			b.failSource(err)
 		}
 	}
 	if err != nil {
-		if isUnrecoverableSubscribeError(err) {
-			b.fail(err)
-		}
 		b.mu.Lock()
+		if b.sourceDone && b.sourceErr == nil && b.err == nil && len(b.guards) > 0 {
+			err = nil
+		}
 		b.completeSourceSubscribeLocked(attempt, err)
 		b.mu.Unlock()
 		return
@@ -677,10 +776,13 @@ func (b *vchannelBuffer) subscribeSource(ctx context.Context, stream wal.Transfo
 	closeSub := false
 	b.mu.Lock()
 	err = b.err
-	if len(b.guards) == 0 || b.sourceDone {
+	if err == nil {
+		err = b.sourceErr
+	}
+	if len(b.guards) == 0 {
 		err = context.Canceled
 	}
-	if err != nil {
+	if err != nil || b.sourceDone {
 		closeSub = true
 		b.completeSourceSubscribeLocked(attempt, err)
 	} else {
@@ -701,73 +803,113 @@ func (b *vchannelBuffer) completeSourceSubscribeLocked(attempt *subscribeAttempt
 	}
 }
 
+func (b *vchannelBuffer) sourceFrontierLocked(limit int) uint64 {
+	if b.switchTimeTick > 0 {
+		if b.sourceDone {
+			return b.switchTimeTick
+		}
+		return min(b.sourceReached, b.switchTimeTick)
+	}
+	frontier := b.retentionStart.Load()
+	if limit > 0 {
+		frontier = max(frontier, b.sourceEntries[limit-1].GetTimeTick())
+	}
+	return frontier
+}
+
 func (b *vchannelBuffer) onSourceEntry(entry *streamingpb.TransformLogEntry) {
 	ts := entry.GetTimeTick()
 	b.mu.Lock()
-	if b.sourceDone {
+	if b.sourceDone || b.sourceErr != nil || b.err != nil {
 		b.mu.Unlock()
-		return
-	}
-	switchTick := b.switchTimeTick
-	if switchTick > 0 && ts > switchTick {
-		cleanup := b.finishSourceLocked()
-		b.mu.Unlock()
-		if cleanup != nil {
-			go cleanup()
-		}
 		return
 	}
 	if ts > b.sourceReached {
 		b.sourceReached = ts
 	}
-	b.mu.Unlock()
-
-	b.onEntryWithSource(entry, true)
-
-	if switchTick > 0 && ts >= switchTick {
-		b.mu.Lock()
+	switchTick := b.switchTimeTick
+	if switchTick > 0 && ts > switchTick {
+		if switchTick > b.visibleTimeTick.Load() {
+			b.visibleTimeTick.Store(switchTick)
+		}
+		b.visibility.Advance(switchTick)
 		cleanup := b.finishSourceLocked()
 		b.mu.Unlock()
 		if cleanup != nil {
 			go cleanup()
 		}
+		return
+	}
+	if switchTick == 0 && b.postDrainStart > 0 && ts > b.postDrainStart {
+		b.mu.Unlock()
+		return
+	}
+	if ts > b.retentionStart.Load() {
+		b.sourceEntries = append(b.sourceEntries, entry)
+	}
+	applies := make([]*registration, 0, len(b.sourceLive))
+	for _, reg := range b.sourceLive {
+		applies = append(applies, reg)
+	}
+	b.mu.Unlock()
+
+	for _, reg := range applies {
+		mlog.Debug(context.TODO(), "querynode transform log buffer applies source entry to stage-1 live segment",
+			mlog.FieldPChannel(b.sourcePChannel),
+			mlog.FieldVChannel(b.vchannel),
+			mlog.FieldSegmentID(reg.segment.ID()),
+			mlog.Uint64("timeTick", ts),
+		)
+		if err := reg.apply(reg.ctx, entry); err != nil {
+			b.removeRegistration(reg)
+		}
+	}
+
+	b.mu.Lock()
+	var cleanup func()
+	if !b.sourceDone && b.sourceErr == nil && b.err == nil {
+		if b.switchTimeTick > 0 {
+			capped := min(ts, b.switchTimeTick)
+			if capped > b.visibleTimeTick.Load() {
+				b.visibleTimeTick.Store(capped)
+			}
+			b.visibility.Advance(capped)
+		}
+		for _, reg := range b.pending {
+			if reg.inSource {
+				b.scheduleDrainLocked(reg)
+			}
+		}
+		if b.switchTimeTick > 0 && ts >= b.switchTimeTick {
+			cleanup = b.finishSourceLocked()
+		}
+	}
+	b.mu.Unlock()
+	if cleanup != nil {
+		go cleanup()
 	}
 }
 
 func (b *vchannelBuffer) onSourceSyncUp(timeTick uint64) {
 	b.mu.Lock()
-	if b.sourceDone {
+	if b.sourceDone || b.sourceErr != nil || b.err != nil {
 		b.mu.Unlock()
 		return
 	}
 	if timeTick > b.sourceReached {
 		b.sourceReached = timeTick
 	}
+	b.sourceSyncUp = true
 	switchTick := b.switchTimeTick
 	if switchTick == 0 {
 		// During Prewarming (switchTimeTick == 0), keep P_source's SyncUp tick
-		// isolated in sourceReached instead of writing it into visibleTimeTick /
-		// reg.drainedTo (which live in P_target's post-switch clock domain).
-		// Only advance progress to the latest actual buffered entry tick so
-		// prewarm WaitCatchup completes without ever advancing past a future
-		// T_switch and silently dropping post-switch T_i deletes.
-		frontier := b.retentionStart.Load()
-		if len(b.entries) > 0 {
-			frontier = max(frontier, b.entries[len(b.entries)-1].GetTimeTick())
-		}
-		if frontier > b.visibleTimeTick.Load() {
-			b.visibleTimeTick.Store(frontier)
-		}
-		if b.postDrainStart == 0 {
-			b.syncUp.Store(true)
-		}
-		for _, reg := range b.live {
-			if b.postDrainStart == 0 || reg.startFrom < b.postDrainStart {
-				reg.publishProgress(frontier)
-			}
+		// isolated in sourceReached without touching Stage-2 visibleTimeTick/syncUp.
+		frontier := b.sourceFrontierLocked(len(b.sourceEntries))
+		for _, reg := range b.sourceLive {
+			reg.publishProgress(frontier)
 		}
 		for _, reg := range b.pending {
-			if b.postDrainStart == 0 || reg.startFrom < b.postDrainStart {
+			if reg.inSource {
 				b.scheduleDrainLocked(reg)
 			}
 		}
@@ -778,11 +920,13 @@ func (b *vchannelBuffer) onSourceSyncUp(timeTick uint64) {
 	if capped > b.visibleTimeTick.Load() {
 		b.visibleTimeTick.Store(capped)
 	}
-	for _, reg := range b.live {
+	for _, reg := range b.sourceLive {
 		reg.publishProgress(capped)
 	}
 	for _, reg := range b.pending {
-		b.scheduleDrainLocked(reg)
+		if reg.inSource {
+			b.scheduleDrainLocked(reg)
+		}
 	}
 	b.visibility.Advance(capped)
 	var cleanup func()
@@ -917,6 +1061,16 @@ func (b *vchannelBuffer) acquireLocked(startFrom uint64) error {
 	return nil
 }
 
+func (b *vchannelBuffer) shouldStartInSourceLocked(startFrom uint64) bool {
+	if b.sourceVChannel == "" {
+		return false
+	}
+	if b.switchTimeTick > 0 {
+		return startFrom < b.switchTimeTick
+	}
+	return b.postDrainStart == 0 || startFrom < b.postDrainStart
+}
+
 func (b *vchannelBuffer) registerSegment(ctx context.Context, segment qnview.TransformSegment) (qnview.TransformRegistration, error) {
 	b.mu.Lock()
 	if b.err != nil {
@@ -928,17 +1082,25 @@ func (b *vchannelBuffer) registerSegment(ctx context.Context, segment qnview.Tra
 		b.mu.Unlock()
 		return nil, merr.WrapErrServiceInternalMsg("transform log buffer range starts from %d, cannot serve segment %d from %d", b.retentionStart.Load(), segment.ID(), startFrom)
 	}
+	inSource := b.shouldStartInSourceLocked(startFrom)
+	if inSource && b.sourceErr != nil {
+		err := b.sourceErr
+		b.mu.Unlock()
+		return nil, err
+	}
 	if err := ctx.Err(); err != nil {
 		b.mu.Unlock()
 		return nil, err
 	}
 	reg := newRegistration(b, segment)
+	reg.setInSource(inSource)
 	b.pending[reg] = reg
 	mlog.Debug(ctx, "querynode transform log buffer registered segment",
 		mlog.FieldPChannel(b.pchannel),
 		mlog.FieldVChannel(b.vchannel),
 		mlog.FieldSegmentID(segment.ID()),
 		mlog.Uint64("startAfterTimeTick", startFrom),
+		mlog.Bool("inSource", inSource),
 		mlog.Int("pendingSegments", len(b.pending)),
 		mlog.Int("liveSegments", len(b.live)),
 	)
@@ -954,12 +1116,70 @@ func (b *vchannelBuffer) drainRegistration(ctx context.Context, reg *registratio
 	b.mu.Lock()
 	if b.err != nil {
 		err = b.err
+	} else if reg.inSource && b.sourceErr != nil {
+		err = b.sourceErr
 	} else if b.pending[reg] != reg || ctx.Err() != nil {
 		err = context.Canceled
 	}
 	if err != nil {
 		b.mu.Unlock()
 		return false, false, err
+	}
+	if reg.inSource {
+		sourceLimit := len(b.sourceEntries)
+		if b.switchTimeTick > 0 {
+			sourceLimit = sort.Search(len(b.sourceEntries), func(i int) bool {
+				return b.sourceEntries[i].GetTimeTick() > b.switchTimeTick
+			})
+		} else if b.postDrainStart > 0 {
+			sourceLimit = sort.Search(len(b.sourceEntries), func(i int) bool {
+				return b.sourceEntries[i].GetTimeTick() > b.postDrainStart
+			})
+		}
+		sourceFrontier := b.sourceFrontierLocked(sourceLimit)
+		if b.switchTimeTick == 0 && b.sourceSyncUp {
+			reg.setCatchupFrontier(sourceFrontier)
+		}
+		first := sort.Search(sourceLimit, func(i int) bool {
+			return b.sourceEntries[i].GetTimeTick() > reg.drainedTo.Load()
+		})
+		end := min(first+256, sourceLimit)
+		batch := append([]*streamingpb.TransformLogEntry(nil), b.sourceEntries[first:end]...)
+		if len(batch) > 0 {
+			frontier := sourceFrontier
+			if end < sourceLimit {
+				frontier = batch[len(batch)-1].GetTimeTick()
+			}
+			b.mu.Unlock()
+			for _, entry := range batch {
+				if err := reg.apply(ctx, entry); err != nil {
+					return false, false, err
+				}
+			}
+			reg.publishProgress(frontier)
+			return true, false, nil
+		}
+		if b.switchTimeTick == 0 {
+			if !b.sourceSyncUp {
+				reg.scheduled = false
+				b.mu.Unlock()
+				return false, false, nil
+			}
+			delete(b.pending, reg)
+			b.sourceLive[reg] = reg
+			b.trimLocked()
+			reg.publishProgress(sourceFrontier)
+			b.mu.Unlock()
+			return false, true, nil
+		}
+		if !b.sourceDone {
+			reg.scheduled = false
+			b.mu.Unlock()
+			return false, false, nil
+		}
+		reg.setInSource(false)
+		reg.publishProgress(b.switchTimeTick)
+		b.trimLocked()
 	}
 	if b.syncUp.Load() {
 		reg.setCatchupFrontier(b.visibleTimeTick.Load())
@@ -1039,6 +1259,9 @@ func (b *vchannelBuffer) removeRegistration(reg *registration) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	delete(b.pending, reg)
+	if b.sourceLive[reg] == reg {
+		delete(b.sourceLive, reg)
+	}
 	if b.live[reg] == reg {
 		delete(b.live, reg)
 	}
@@ -1088,9 +1311,6 @@ func (b *vchannelBuffer) releaseGuard(startFrom uint64) {
 	b.trimLocked()
 	var finishCleanup func()
 	if !b.sourceDone && ((b.switchTimeTick > 0 && b.retentionStart.Load() >= b.switchTimeTick) || (b.postDrainStart > 0 && b.retentionStart.Load() >= b.postDrainStart)) {
-		if b.sub == nil {
-			b.syncUp.Store(false)
-		}
 		finishCleanup = b.finishSourceLocked()
 	}
 	b.mu.Unlock()
@@ -1128,30 +1348,43 @@ func (b *vchannelBuffer) trimLocked() {
 	// above remains determined by retained Views and pending replay pins.
 	clear(b.entries[len(kept):])
 	b.entries = kept
+	if len(b.sourceEntries) > 0 {
+		keptSource := b.sourceEntries[:0]
+		for _, entry := range b.sourceEntries {
+			if entry.GetTimeTick() > minStart {
+				keptSource = append(keptSource, entry)
+			}
+		}
+		clear(b.sourceEntries[len(keptSource):])
+		b.sourceEntries = keptSource
+	}
 	b.retentionStart.Store(minStart)
 	b.visibility.Advance(minStart)
 }
 
 func (b *vchannelBuffer) onEntry(entry *streamingpb.TransformLogEntry) {
-	b.onEntryWithSource(entry, false)
-}
-
-func (b *vchannelBuffer) onEntryWithSource(entry *streamingpb.TransformLogEntry, fromSource bool) {
+	ts := entry.GetTimeTick()
 	b.mu.Lock()
-	unbridgedDirectPostDrain := !b.sourceDone && b.switchTimeTick == 0 && b.postDrainStart > 0
-	if entry.GetTimeTick() > b.retentionStart.Load() && (!fromSource || !unbridgedDirectPostDrain || entry.GetTimeTick() < b.postDrainStart) {
+	if b.err != nil {
+		b.mu.Unlock()
+		return
+	}
+	minAfter := b.retentionStart.Load()
+	if b.switchTimeTick > minAfter {
+		minAfter = b.switchTimeTick
+	}
+	if b.switchTimeTick == 0 && b.postDrainStart > minAfter {
+		minAfter = b.postDrainStart
+	}
+	if (b.switchTimeTick > 0 && ts <= b.switchTimeTick) || (b.switchTimeTick == 0 && b.postDrainStart > 0 && ts <= b.postDrainStart) {
+		b.mu.Unlock()
+		return
+	}
+	if ts > minAfter {
 		b.entries = append(b.entries, entry)
 	}
 	applies := make([]*registration, 0, len(b.live))
 	for _, reg := range b.live {
-		if unbridgedDirectPostDrain {
-			if fromSource && reg.startFrom >= b.postDrainStart {
-				continue
-			}
-			if !fromSource && reg.startFrom < b.postDrainStart {
-				continue
-			}
-		}
 		applies = append(applies, reg)
 	}
 	b.mu.Unlock()
@@ -1161,7 +1394,7 @@ func (b *vchannelBuffer) onEntryWithSource(entry *streamingpb.TransformLogEntry,
 			mlog.FieldPChannel(b.pchannel),
 			mlog.FieldVChannel(b.vchannel),
 			mlog.FieldSegmentID(reg.segment.ID()),
-			mlog.Uint64("timeTick", entry.GetTimeTick()),
+			mlog.Uint64("timeTick", ts),
 		)
 		if err := reg.apply(reg.ctx, entry); err != nil {
 			// Apply has failed this concrete registration, not the shared log.
@@ -1171,23 +1404,29 @@ func (b *vchannelBuffer) onEntryWithSource(entry *streamingpb.TransformLogEntry,
 	}
 
 	b.mu.Lock()
-	if entry.GetTimeTick() > b.visibleTimeTick.Load() {
-		b.visibleTimeTick.Store(entry.GetTimeTick())
+	if ts > b.visibleTimeTick.Load() {
+		b.visibleTimeTick.Store(ts)
 		mlog.Debug(context.TODO(), "querynode transform log buffer advanced visible timetick",
 			mlog.FieldPChannel(b.pchannel),
 			mlog.FieldVChannel(b.vchannel),
 			mlog.Uint64("visibleTimeTick", b.visibleTimeTick.Load()),
 		)
-		b.visibility.Advance(entry.GetTimeTick())
+		b.visibility.Advance(ts)
 	}
 	for _, reg := range b.pending {
-		b.scheduleDrainLocked(reg)
+		if !reg.inSource {
+			b.scheduleDrainLocked(reg)
+		}
 	}
 	b.mu.Unlock()
 }
 
 func (b *vchannelBuffer) onSyncUp(timeTick uint64) {
 	b.mu.Lock()
+	if b.err != nil {
+		b.mu.Unlock()
+		return
+	}
 	if timeTick > b.visibleTimeTick.Load() {
 		b.visibleTimeTick.Store(timeTick)
 	}
@@ -1198,16 +1437,55 @@ func (b *vchannelBuffer) onSyncUp(timeTick uint64) {
 		mlog.Uint64("visibleTimeTick", b.visibleTimeTick.Load()),
 	)
 	for _, reg := range b.live {
-		if !b.sourceDone && b.switchTimeTick == 0 && b.postDrainStart > 0 && reg.startFrom < b.postDrainStart {
-			continue
-		}
 		reg.publishProgress(timeTick)
 	}
 	for _, reg := range b.pending {
-		b.scheduleDrainLocked(reg)
+		if !reg.inSource {
+			b.scheduleDrainLocked(reg)
+		}
 	}
 	b.visibility.Advance(timeTick)
 	b.mu.Unlock()
+}
+
+func (b *vchannelBuffer) failSource(err error) {
+	if err == nil {
+		return
+	}
+	b.mu.Lock()
+	if b.sourceDone || b.sourceErr != nil || b.err != nil {
+		b.mu.Unlock()
+		return
+	}
+	b.sourceErr = err
+	failWholeBuffer := b.postDrainStart == 0 || b.switchTimeTick > 0
+	cleanup := b.finishSourceLocked()
+	var regs []*registration
+	if !failWholeBuffer {
+		for _, reg := range b.sourceLive {
+			delete(b.sourceLive, reg)
+			regs = append(regs, reg)
+		}
+		for _, reg := range b.pending {
+			if reg.inSource {
+				delete(b.pending, reg)
+				regs = append(regs, reg)
+			}
+		}
+		b.trimLocked()
+	}
+	b.mu.Unlock()
+
+	if cleanup != nil {
+		go cleanup()
+	}
+	if failWholeBuffer {
+		b.fail(err)
+		return
+	}
+	for _, reg := range regs {
+		reg.finish(err)
+	}
 }
 
 func (b *vchannelBuffer) fail(err error) {
@@ -1222,7 +1500,10 @@ func (b *vchannelBuffer) fail(err error) {
 		close(b.sourceDoneCh)
 	}
 	b.visibility.Close(err)
-	regs := make([]*registration, 0, len(b.live)+len(b.pending))
+	regs := make([]*registration, 0, len(b.sourceLive)+len(b.live)+len(b.pending))
+	for _, reg := range b.sourceLive {
+		regs = append(regs, reg)
+	}
 	for _, reg := range b.live {
 		regs = append(regs, reg)
 	}
@@ -1238,6 +1519,8 @@ func (b *vchannelBuffer) fail(err error) {
 
 type registration struct {
 	scheduled       bool        // protected by buffer.mu; queued or executing catchup
+	inSource        bool        // protected by buffer.mu; true while draining/live on Stage-1 source S
+	inSourceAtomic  atomic.Bool // lock-free mirror of inSource for AppliedTimeTick
 	onFailure       func(error) // protected by errMu
 	applyMu         sync.Mutex
 	buffer          *vchannelBuffer
@@ -1270,6 +1553,11 @@ func newRegistration(buffer *vchannelBuffer, segment qnview.TransformSegment) *r
 	reg.drainedTo.Store(reg.startFrom)
 	reg.progress.Advance(reg.startFrom)
 	return reg
+}
+
+func (r *registration) setInSource(inSource bool) {
+	r.inSource = inSource
+	r.inSourceAtomic.Store(inSource)
 }
 
 func (r *registration) WaitCatchup(ctx context.Context) error {
@@ -1377,7 +1665,13 @@ func (r *registration) AppliedTimeTick() uint64 {
 	if r.loadErr() != nil {
 		return 0
 	}
-	return r.drainedTo.Load()
+	drained := r.drainedTo.Load()
+	if r.inSourceAtomic.Load() && r.buffer != nil && r.buffer.switchTickAtomic.Load() == 0 {
+		if pd := r.buffer.postDrainAtomic.Load(); pd > 0 {
+			return min(drained, pd-1)
+		}
+	}
+	return drained
 }
 
 func (r *registration) WaitTransformVisible(ctx context.Context, tick uint64) error {

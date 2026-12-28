@@ -23,7 +23,9 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal"
+	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/rmq"
 )
@@ -93,4 +95,78 @@ func TestSplitSourceSwitchCapsTransformLogSyncUp(t *testing.T) {
 			return
 		}
 	}
+}
+
+func TestRestoreTransformGCTimeTicksRestoresSplitSwitchCap(t *testing.T) {
+	ctx := t.Context()
+	m, _ := newTestManagerWithStore(t)
+
+	fencedSrc := "p0_1v0"
+	compactRetired := "p0_2v0"
+	targetVC := "p0_1v1"
+
+	m.RestoreTransformGCTimeTicks(map[string]*streamingpb.VChannelMeta{
+		fencedSrc: {
+			Vchannel:                      fencedSrc,
+			State:                         streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_FENCED,
+			TransformMaterializedTimeTick: 80,
+			CollectionInfo: &streamingpb.CollectionInfoOfVChannel{
+				CollectionId: 1,
+				Schemas: []*streamingpb.CollectionSchemaOfVChannel{{
+					Schema:             &schemapb.CollectionSchema{Name: "c"},
+					State:              streamingpb.VChannelSchemaState_VCHANNEL_SCHEMA_STATE_NORMAL,
+					CheckpointTimeTick: 10,
+				}},
+			},
+			Split: &streamingpb.VChannelSplitState{
+				SplitTaskId:    7,
+				SourceVchannel: fencedSrc,
+				SwitchTimeTick: 120,
+			},
+		},
+		compactRetired: {
+			Vchannel:           compactRetired,
+			State:              streamingpb.VChannelState_VCHANNEL_STATE_SPLITTED,
+			CheckpointTimeTick: 200,
+			CollectionInfo:     &streamingpb.CollectionInfoOfVChannel{CollectionId: 2},
+			Split: &streamingpb.VChannelSplitState{
+				SplitTaskId:    8,
+				SourceVchannel: compactRetired,
+				SwitchTimeTick: 150,
+			},
+		},
+		targetVC: {
+			Vchannel:       targetVC,
+			State:          streamingpb.VChannelState_VCHANNEL_STATE_NORMAL,
+			CollectionInfo: &streamingpb.CollectionInfoOfVChannel{CollectionId: 1},
+			Split: &streamingpb.VChannelSplitState{
+				SplitTaskId:    7,
+				SourceVchannel: fencedSrc,
+				SwitchTimeTick: 120,
+			},
+		},
+	})
+
+	// PChannel advances past 120 to 500 after restart without re-observing SwitchShardSplit.
+	tt := message.NewTimeTickMessageBuilderV1().WithAllVChannel().
+		WithHeader(&message.TimeTickMessageHeader{}).WithBody(&msgpb.TimeTickMsg{}).
+		MustBuildMutable().WithTimeTick(500).WithLastConfirmedUseMessageID().IntoImmutableMessage(rmq.NewRmqID(10))
+	m.ObserveMessage(ctx, tt)
+
+	// Restored splitSwitchCap caps fencedSrc's ReadTransform ReadableThrough at 120.
+	srcBatch, err := m.ReadTransform(ctx, fencedSrc, 0, 500, ReadLimits{MaxRows: 100, MaxBytes: 1 << 20})
+	require.NoError(t, err)
+	require.EqualValues(t, 120, srcBatch.ReadableThrough)
+
+	// Target vchannel and already-compacted split tombstones are not capped.
+	tgtBatch, err := m.ReadTransform(ctx, targetVC, 0, 500, ReadLimits{MaxRows: 100, MaxBytes: 1 << 20})
+	require.NoError(t, err)
+	require.EqualValues(t, 500, tgtBatch.ReadableThrough)
+
+	m.mu.Lock()
+	_, hasCompactCap := m.splitSwitchCap[compactRetired]
+	_, hasTargetCap := m.splitSwitchCap[targetVC]
+	m.mu.Unlock()
+	require.False(t, hasCompactCap, "compact split tombstone must not restore splitSwitchCap")
+	require.False(t, hasTargetCap, "split target must not restore splitSwitchCap")
 }

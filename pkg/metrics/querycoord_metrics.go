@@ -204,7 +204,7 @@ var (
 			Subsystem: typeutil.QueryCoordRole,
 			Name:      "split_release_duration_seconds",
 			Help:      "Duration of ReleaseSplitShard waiting for source shard views to drain during Cleaning",
-			Buckets:   secondsBuckets,
+			Buckets:   handoverDurationBuckets,
 		}, []string{statusLabelName})
 )
 

@@ -3,6 +3,7 @@ package loadstatus
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/require"
@@ -10,6 +11,7 @@ import (
 	"github.com/milvus-io/milvus/internal/views/coord/coordview"
 	"github.com/milvus-io/milvus/internal/views/coord/loadmgr"
 	"github.com/milvus-io/milvus/internal/views/coord/loadmgr/loadmgrtest"
+	"github.com/milvus-io/milvus/internal/views/coord/readiness"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 )
@@ -67,6 +69,13 @@ func TestProgress(t *testing.T) {
 	require.True(t, ready(true, qviews.DataVersion{}))
 	require.False(t, ready(false, qviews.DataVersion{}))
 	require.False(t, ready(true, qviews.DataVersion{CompactVersion: 1}))
+	// Standby split prewarm views must never count toward public serving readiness.
+	require.Zero(t, Get(store, &coordview.ShardViewRegistry{}, 1, channels).Percentage())
+	require.False(t, GetAtSchemaVersion(store, &coordview.ShardViewRegistry{}, 1, channels, 0).Ready())
+	require.False(t, GetAtVersions(store, &coordview.ShardViewRegistry{}, 1, channels, 0, qviews.DataVersion{}).Ready())
+	for _, channel := range channels {
+		stats[qviews.ShardID{ReplicaID: 10, VChannel: channel}].UpSplitPrewarm = false
+	}
 	// Load completion alone must not acknowledge a schema handoff.
 	require.False(t, GetAtSchemaVersion(store, &coordview.ShardViewRegistry{}, 1, channels, 2).Ready())
 	stats[qviews.ShardID{ReplicaID: 10, VChannel: "v0"}].UpSchemaVersion = 2
@@ -161,4 +170,38 @@ func TestProgress(t *testing.T) {
 	require.NoError(t, store.Put(ctx, cfg))
 	channels = []string{"v0"}
 	check(t, 0)
+}
+
+func TestWaitExcludesStandbySplitPrewarm(t *testing.T) {
+	ctx := t.Context()
+	store, err := loadmgr.RecoverLoadConfigStore(ctx, loadmgrtest.Dependencies(t))
+	require.NoError(t, err)
+	require.NoError(t, store.Put(ctx, &loadmgr.LoadConfig{
+		CollectionID: 1,
+		Replicas:     []*loadmgr.ReplicaAssignment{{ReplicaID: 10}},
+	}))
+	version := store.GetConfigVersion(1)
+	shardID := qviews.ShardID{ReplicaID: 10, VChannel: "v0"}
+	stats := map[qviews.ShardID]*coordview.ShardStats{
+		shardID: {
+			UpVersion:         &qviews.QueryViewVersion{},
+			UpLoadInfoVersion: version,
+			UpSchemaVersion:   0,
+			UpSplitPrewarm:    true,
+		},
+	}
+	patch := mockey.Mock((*coordview.ShardViewRegistry).SnapshotForShards).To(func(_ *coordview.ShardViewRegistry, _ []qviews.ShardID) *coordview.ShardViewSnapshot {
+		return coordview.NewShardViewSnapshot(1, stats)
+	}).Build()
+	defer patch.UnPatch()
+
+	changes := readiness.NewNotifications()
+	shortCtx, cancel := context.WithTimeout(ctx, 20*time.Millisecond)
+	defer cancel()
+	require.ErrorIs(t, Wait(shortCtx, store, &coordview.ShardViewRegistry{}, changes, 1, []string{"v0"}, 0, qviews.DataVersion{}), context.DeadlineExceeded)
+
+	stats[shardID].UpSplitPrewarm = false
+	changes.Notify(1)
+	require.NoError(t, Wait(ctx, store, &coordview.ShardViewRegistry{}, changes, 1, []string{"v0"}, 0, qviews.DataVersion{}))
+	require.NoError(t, WaitAtSchema(ctx, store, &coordview.ShardViewRegistry{}, changes, 1, []string{"v0"}, 0))
 }

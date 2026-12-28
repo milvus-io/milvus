@@ -2,6 +2,7 @@ package partialupdate
 
 import (
 	"context"
+	"slices"
 
 	"github.com/cockroachdb/errors"
 	"github.com/prometheus/client_golang/prometheus"
@@ -92,7 +93,7 @@ func (i *appendInterceptor) DoAppend(
 	switch msg.MessageType() {
 	case message.MessageTypeSwitchShardSplit:
 		id, err := appendOp(ctx, msg)
-		if err == nil && msg.VChannel() != message.MustAsMutableSwitchShardSplitMessageV2(msg).Header().SourceVchannel {
+		if err == nil && slices.Contains(message.MustAsMutableSwitchShardSplitMessageV2(msg).Header().GetTargetVchannels(), msg.VChannel()) {
 			i.state.targetHistoryStart.Update(msg.VChannel(), msg.TimeTick())
 		}
 		return id, err

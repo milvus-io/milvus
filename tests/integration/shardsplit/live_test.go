@@ -79,6 +79,7 @@ func resolveIntegrationWorkDir() (string, bool) {
 		os.Getenv(minicluster.MilvusWorkDirEnvKey),
 		".",
 		filepath.Clean("../.."),
+		filepath.Clean("../../.."),
 	}
 	for _, dir := range candidates {
 		if dir == "" {

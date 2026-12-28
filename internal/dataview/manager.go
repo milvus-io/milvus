@@ -1126,12 +1126,12 @@ func (m *dataViewManager) PrepareFlush(ctx context.Context, event FlushDataViewE
 		next = &viewpb.DataViewOfCollection{CollectionId: event.CollectionID}
 	}
 	version := nextDataVersion(base, dataViewAdvanceStreaming)
-	segments, growingStarts := remapDrainingSplitFlush(next, event)
+	segments := remapDrainingSplitFlush(next, event)
 	if err := addSegments(next, segments, version.StreamingVersion); err != nil {
 		unlock()
 		return nil, nil, nil, err
 	}
-	if err := m.advanceTransformFrontiers(ctx, next, growingStarts); err != nil {
+	if err := m.advanceTransformFrontiers(ctx, next, event.GrowingTransformStarts); err != nil {
 		unlock()
 		return nil, nil, nil, err
 	}

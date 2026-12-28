@@ -1,6 +1,7 @@
 package growingruntime
 
 import (
+	"math"
 	"sync"
 	"sync/atomic"
 
@@ -57,6 +58,9 @@ type Runtime struct {
 	splitSourceGrowingTimeTick   atomic.Uint64
 	splitSourceTransformTimeTick atomic.Uint64
 	hasPendingRelease            atomic.Bool
+	hasSplitSource               atomic.Bool
+	splitSourceDrainedVersion    qviews.DataVersion
+	hasSplitSourceDrained        bool
 }
 
 func newRuntime() *Runtime {
@@ -144,6 +148,16 @@ func (r *Runtime) removeSegmentMetadataLocked(segmentID int64) {
 	}
 }
 
+func (r *Runtime) pendingSealsPrunableLocked(appliedGrowingTimeTick, appliedSplitGrowingTimeTick uint64) bool {
+	if appliedGrowingTimeTick == 0 {
+		return false
+	}
+	if r.hasSplitSource.Load() || appliedSplitGrowingTimeTick > 0 {
+		return appliedSplitGrowingTimeTick >= math.MaxUint64-1
+	}
+	return true
+}
+
 func (r *Runtime) collectSegmentsToReleaseLocked() []*growingSegment {
 	if !r.hasTruncateDataVersion {
 		return nil
@@ -165,6 +179,16 @@ func (r *Runtime) collectSegmentsToReleaseLocked() []*growingSegment {
 		if release {
 			segmentsToRelease = append(segmentsToRelease, segment)
 			r.removeSegmentMetadataLocked(segmentID)
+		}
+	}
+	prunable := r.pendingSealsPrunableLocked(appliedGrowingTimeTick, appliedSplitGrowingTimeTick)
+	for id, sealedAt := range r.pendingSeals {
+		if !sealedAt.GT(r.truncateDataVersion) {
+			if prunable {
+				delete(r.pendingSeals, id)
+			} else {
+				pending = true
+			}
 		}
 	}
 	r.hasPendingRelease.Store(pending)

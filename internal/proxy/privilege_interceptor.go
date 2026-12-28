@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"reflect"
+	"strings"
 	"sync"
 
 	grpc_middleware "github.com/grpc-ecosystem/go-grpc-middleware"
@@ -510,6 +511,16 @@ func authorizeCreateReplicateStream(ctx context.Context) (context.Context, error
 // hookutil ActionAuthorize channel as every other privilege denial; pass the
 // same fullMethod the RPC reports under elsewhere.
 func CheckClusterPrivilege(ctx context.Context, req interface{}, fullMethod string, objectPrivilege string) error {
+	return CheckAnyClusterPrivilege(ctx, req, fullMethod, objectPrivilege)
+}
+
+// CheckAnyClusterPrivilege reports whether the caller identified by ctx holds
+// at least one of the given cluster-level object privileges, logging and
+// firing ReportAction at most once on a true denial across all candidates.
+func CheckAnyClusterPrivilege(ctx context.Context, req interface{}, fullMethod string, objectPrivileges ...string) error {
+	if len(objectPrivileges) == 0 {
+		return merr.WrapErrServiceInternalMsg("no cluster privilege specified")
+	}
 	if !Params.CommonCfg.AuthorizationEnabled.GetAsBool() {
 		return nil
 	}
@@ -534,25 +545,35 @@ func CheckClusterPrivilege(ctx context.Context, req interface{}, fullMethod stri
 	// dbName=AnyWord and GetObjectName returns AnyWord for object_name_index<=0.
 	object := funcutil.PolicyForResource(util.AnyWord, commonpb.ObjectType_Global.String(), util.AnyWord)
 	enforcer := privilege.GetEnforcer()
-	for _, roleName := range roleNames {
-		isPermit, cached, version := privilege.GetResultCache(roleName, object, objectPrivilege)
-		if !cached {
-			isPermit, err = enforcer.Enforce(roleName, object, objectPrivilege)
-			if err != nil {
-				return err
+	for _, objectPrivilege := range objectPrivileges {
+		for _, roleName := range roleNames {
+			isPermit, cached, version := privilege.GetResultCache(roleName, object, objectPrivilege)
+			if !cached {
+				isPermit, err = enforcer.Enforce(roleName, object, objectPrivilege)
+				if err != nil {
+					return err
+				}
+				privilege.SetResultCache(roleName, object, objectPrivilege, isPermit, version)
 			}
-			privilege.SetResultCache(roleName, object, objectPrivilege, isPermit, version)
-		}
-		if isPermit {
-			return nil
+			if isPermit {
+				return nil
+			}
 		}
 	}
 
-	mlog.Info(ctx, "cluster privilege denied",
-		mlog.String("username", username),
-		mlog.Strings("roles", roleNames),
-		mlog.String("privilege", objectPrivilege))
-	err = merr.WrapErrPrivilegeNotPermitted("%s is required", objectPrivilege)
+	if len(objectPrivileges) == 1 {
+		mlog.Info(ctx, "cluster privilege denied",
+			mlog.String("username", username),
+			mlog.Strings("roles", roleNames),
+			mlog.String("privilege", objectPrivileges[0]))
+		err = merr.WrapErrPrivilegeNotPermitted("%s is required", objectPrivileges[0])
+	} else {
+		mlog.Info(ctx, "cluster privilege denied",
+			mlog.String("username", username),
+			mlog.Strings("roles", roleNames),
+			mlog.Strings("privileges", objectPrivileges))
+		err = merr.WrapErrPrivilegeNotPermitted("one of [%s] is required", strings.Join(objectPrivileges, ", "))
+	}
 	// Same report UnaryServerInterceptor emits when PrivilegeInterceptor
 	// refuses, so a content-driven denial lands in the same audit stream as an
 	// annotation-driven one. The branches above are not reported: an internal

@@ -264,3 +264,67 @@ func TestQueryPlanBarrierReusesCompletePrefix(t *testing.T) {
 		require.Zero(t, ensured.Times(), "a dropped channel must not be revived by a barrier")
 	})
 }
+
+func TestResolveBarrierMVCCPostWaitSplitFenceAndChannelRetirement(t *testing.T) {
+	resource.InitForTest(t)
+	mockey.PatchConvey("ready branch and post-EnsureBarrier recheck split read fence and liveness", t, func() {
+		mockey.Mock((*roWALAdaptorImpl).Channel).Return(streamingtypes.PChannelInfo{AccessMode: streamingtypes.AccessModeRW}).Build()
+		mockey.Mock(mockey.GetMethod(resource.Resource().TSOAllocator(), "BarrierUntil")).Return(nil).Build()
+
+		// 1. Ready branch checks ReadsFenced directly inside resolveBarrierMVCC.
+		mgr1 := mvcc.NewMVCCManager(100)
+		mgr1.ApplyRecoveryBarrier("s", 100)
+		mgr1.QueryMVCC().FenceReads("s")
+		w1 := &walAdaptorImpl{roWALAdaptorImpl: &roWALAdaptorImpl{}, param: &interceptors.InterceptorBuildParam{MVCCManager: mgr1}}
+		got, err := w1.resolveBarrierMVCC(t.Context(), "s", 90)
+		require.Nil(t, got)
+		require.True(t, viewerror.AsViewError(err).IsSplitReadFenced())
+
+		// 2. Concurrent SwitchShardSplit fencing reads while EnsureBarrier is waiting returns SplitReadFenced.
+		mgr2 := mvcc.NewMVCCManager(100)
+		mgr2.ApplyRecoveryBarrier("s", 100)
+		var onEnsure func()
+		mockey.Mock(mockey.GetMethod(resource.Resource().TimeTickInspector(), "EnsureBarrier")).To(func(context.Context, streamingtypes.PChannelInfo, string, uint64) error {
+			if onEnsure != nil {
+				onEnsure()
+			}
+			return nil
+		}).Build()
+		w2 := &walAdaptorImpl{roWALAdaptorImpl: &roWALAdaptorImpl{}, param: &interceptors.InterceptorBuildParam{MVCCManager: mgr2}}
+		onEnsure = func() {
+			mgr2.QueryMVCC().FenceReads("s")
+		}
+		got, err = w2.resolveBarrierMVCC(t.Context(), "s", 150)
+		require.Nil(t, got)
+		require.True(t, viewerror.AsViewError(err).IsSplitReadFenced())
+
+		// 3. Concurrent RetireSplitSource (or DropCollection) published during EnsureBarrier
+		// clears both readFences and frontiers, and post-EnsureBarrier SnapshotAt returns ViewNotFound.
+		mgr3 := mvcc.NewMVCCManager(100)
+		mgr3.ApplyRecoveryBarrier("s", 100)
+		w3 := &walAdaptorImpl{roWALAdaptorImpl: &roWALAdaptorImpl{}, param: &interceptors.InterceptorBuildParam{MVCCManager: mgr3}}
+		onEnsure = func() {
+			retire := message.NewRetireSplitSourceMessageBuilderV2().
+				WithVChannel("s").
+				WithHeader(&message.RetireSplitSourceMessageHeader{CollectionId: 1, SplitTaskId: 3, SourceVchannel: "s"}).
+				WithBody(&message.RetireSplitSourceMessageBody{}).
+				MustBuildMutable().WithTimeTick(140)
+			mgr3.QueryMVCC().Publish(queryMVCCMessages([]message.ImmutableMessage{retire.IntoImmutableMessage(nil)}), 160, nil)
+		}
+		got, err = w3.resolveBarrierMVCC(t.Context(), "s", 150)
+		require.Nil(t, got)
+		require.True(t, viewerror.AsViewError(err).IsViewNotFound())
+
+		// 4. Live channel published during EnsureBarrier returns its exact SnapshotAt pair.
+		mgr4 := mvcc.NewMVCCManager(100)
+		mgr4.ApplyRecoveryBarrier("live", 100)
+		w4 := &walAdaptorImpl{roWALAdaptorImpl: &roWALAdaptorImpl{}, param: &interceptors.InterceptorBuildParam{MVCCManager: mgr4}}
+		onEnsure = func() {
+			mgr4.QueryMVCC().Publish(nil, 160, []string{"live"})
+		}
+		got, err = w4.resolveBarrierMVCC(t.Context(), "live", 150)
+		require.NoError(t, err)
+		require.EqualValues(t, 150, got.GetGrowingTimetick())
+		require.EqualValues(t, 150, got.GetTransformingTimetick())
+	})
+}

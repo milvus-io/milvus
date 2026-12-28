@@ -99,6 +99,32 @@ func (m *dataViewManager) advanceTransformFrontiers(ctx context.Context, view *v
 			delete(certificates, channel)
 		}
 	}
+	if len(certificates) != 0 {
+		shardsInView := make(map[string]struct{}, len(view.GetShards()))
+		for _, shard := range view.GetShards() {
+			shardsInView[shard.GetVchannel()] = struct{}{}
+			ss := shard.GetSplitSource()
+			if ss == nil || ss.GetSwitchTimetick() == 0 || ss.GetParentVchannel() == "" {
+				continue
+			}
+			srcCert, ok := certificates[ss.GetParentVchannel()]
+			if !ok {
+				continue
+			}
+			capped := min(srcCert, ss.GetSwitchTimetick())
+			if bound, hasBound := constraints[shard.GetVchannel()]; hasBound {
+				capped = min(capped, bound)
+			}
+			if capped > ss.GetGrowingStartAfterTimetick() {
+				ss.GrowingStartAfterTimetick = capped
+			}
+		}
+		for src := range certificates {
+			if _, ok := shardsInView[src]; !ok {
+				delete(certificates, src)
+			}
+		}
+	}
 	if len(certificates) == 0 {
 		certificates = nil
 	}

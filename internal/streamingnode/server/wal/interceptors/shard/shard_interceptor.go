@@ -20,6 +20,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message/messageutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/fastpb"
@@ -56,6 +57,8 @@ func (impl *shardInterceptor) initOpTable() {
 		message.MessageTypeUpsert:             impl.handleInsertOrUpsert,
 		message.MessageTypeDelete:             impl.handleDeleteMessage,
 		message.MessageTypeUpdate:             impl.handleUpdateMessage,
+		message.MessageTypeBeginTxn:           impl.handleTxnSplitAdmission,
+		message.MessageTypeCommitTxn:          impl.handleTxnSplitAdmission,
 		message.MessageTypeManualFlush:        impl.handleManualFlushMessage,
 		message.MessageTypeCreateSnapshot:     impl.handleCreateSnapshotMessage,
 		message.MessageTypeSchemaChange:       impl.handleSchemaChange,
@@ -385,7 +388,31 @@ func (impl *shardInterceptor) handleDeleteMessage(ctx context.Context, msg messa
 	return appendOp(ctx, msg)
 }
 
+func (impl *shardInterceptor) handleTxnSplitAdmission(ctx context.Context, msg message.MutableMessage, appendOp interceptors.Append) (message.MessageID, error) {
+	if !funcutil.IsControlChannel(msg.VChannel()) && impl.shardManager != nil {
+		effective := impl.shardManager.SplitState(msg.VChannel()).EffectiveState()
+		if effective != streamingpb.VChannelState_VCHANNEL_STATE_NORMAL &&
+			effective != streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_SOURCE_PREPARING {
+			return nil, status.NewShardFenced("shard %s is %s", msg.VChannel(), effective)
+		}
+	}
+	return appendOp(ctx, msg)
+}
+
 func (impl *shardInterceptor) handleUpdateMessage(ctx context.Context, msg message.MutableMessage, appendOp interceptors.Append) (message.MessageID, error) {
+	if impl.shardManager != nil {
+		effective := impl.shardManager.SplitState(msg.VChannel()).EffectiveState()
+		switch effective {
+		case streamingpb.VChannelState_VCHANNEL_STATE_NORMAL:
+			if message.SplitTargetOf(msg) != nil {
+				return nil, status.NewRoutingStale("unexpected split target for shard %s", msg.VChannel())
+			}
+		case streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_SOURCE_PREPARING:
+			return nil, status.NewRoutingStale("update is not supported while shard %s is %s", msg.VChannel(), effective)
+		default:
+			return nil, status.NewShardFenced("shard %s is %s", msg.VChannel(), effective)
+		}
+	}
 	update, err := message.AsMutableUpdateMessageV2(msg)
 	if err != nil {
 		return nil, status.NewInvalidArgument("invalid UPDATE message: %s", err)

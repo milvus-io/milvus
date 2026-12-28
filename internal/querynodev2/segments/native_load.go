@@ -274,8 +274,8 @@ func recordLoadedSegmentSize(local *LocalSegment) {
 	relatedDataSize := calculateSegmentLogSize(local.LoadInfo())
 	local.relatedDataSize.Store(relatedDataSize)
 	binlogSize := calculateSegmentMemorySize(local.LoadInfo())
-	local.manager.AddLoadedBinlogSize(binlogSize)
 	local.binlogSize.Store(binlogSize)
+	local.binlogAccount = newLoadedBinlogAccount(local.manager, binlogSize)
 }
 
 func (segment *LocalSegment) patchEntryNumber(ctx context.Context, loadInfo *querypb.SegmentLoadInfo, cm storage.ChunkManager) error {

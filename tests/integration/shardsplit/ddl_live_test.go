@@ -50,6 +50,11 @@ func splitImportRow(id, version int) object {
 
 func uploadSplitImport(t *testing.T, c *cluster, rows []object) string {
 	t.Helper()
+	return uploadSplitImportNamed(t, c, "rows.json", rows)
+}
+
+func uploadSplitImportNamed(t *testing.T, c *cluster, fileName string, rows []object) string {
+	t.Helper()
 	ctx := t.Context()
 	// Use the same object store settings as the test server (MILVUSCONF).
 	// The object belongs only to this newly-created collection.
@@ -57,7 +62,7 @@ func uploadSplitImport(t *testing.T, c *cluster, rows []object) string {
 	cfg := &paramtable.Get().MinioCfg
 	store, err := minio.New(cfg.Address.GetValue(), &minio.Options{Creds: credentials.NewStaticV4(cfg.AccessKeyID.GetValue(), cfg.SecretAccessKey.GetValue(), ""), Secure: cfg.UseSSL.GetAsBool()})
 	require.NoError(t, err)
-	key := path.Join("shardsplit-live-import", c.collection, "rows.json")
+	key := path.Join("shardsplit-live-import", c.collection, fileName)
 	payload, err := json.Marshal(object{"rows": rows})
 	require.NoError(t, err)
 	_, err = store.PutObject(ctx, cfg.BucketName.GetValue(), key, bytes.NewReader(payload), int64(len(payload)), minio.PutObjectOptions{})
@@ -90,11 +95,43 @@ func waitForPreparedSplit(t *testing.T, c *cluster) *datapb.ShardSplitTaskInfo {
 	return prepared
 }
 
+func waitForPrewarmingSplit(t *testing.T, c *cluster) *datapb.ShardSplitTaskInfo {
+	t.Helper()
+	ctx := t.Context()
+	var prewarming *datapb.ShardSplitTaskInfo
+	require.Eventually(t, func() bool {
+		tasks, err := c.tasks(ctx)
+		if err != nil {
+			return false
+		}
+		for _, task := range tasks {
+			if task.State == datapb.ShardSplitTaskState_ShardSplitPrewarming {
+				prewarming = task
+				return true
+			}
+		}
+		return false
+	}, 2*time.Minute, 10*time.Millisecond)
+	return prewarming
+}
+
 func TestLiveSplitDDLImportAndDrop(t *testing.T) {
 	c := connect(t, false, false)
 	ctx := t.Context()
 	_, err := c.do(ctx, "partitions/create", object{"partitionName": "before_split"}, "")
 	require.NoError(t, err)
+	// Create an uncommitted hold import before triggering the split so
+	// ShardSplitPrewarming deterministically parks while testing post-Prepare
+	// import ShardRouting pinning and DDL admission.
+	holdKey := uploadSplitImportNamed(t, c, "hold.json", []object{})
+	holdResult, err := c.do(ctx, "jobs/import/create", object{"files": [][]string{{holdKey}}, "options": object{"auto_commit": "false"}}, "")
+	require.NoError(t, err)
+	var holdJob struct {
+		ID string `json:"jobId"`
+	}
+	require.NoError(t, json.Unmarshal(holdResult, &holdJob))
+	require.NotEmpty(t, holdJob.ID)
+
 	key := uploadSplitImport(t, c, []object{splitImportRow(c.threshold*8+1, 1), splitImportRow(c.threshold*8+2, 1)})
 	rowCount := max(c.threshold+c.threshold/2, 1024)
 	var rows []object
@@ -105,7 +142,7 @@ func TestLiveSplitDDLImportAndDrop(t *testing.T) {
 	require.NoError(t, err)
 	c.flush(t)
 
-	prepared := waitForPreparedSplit(t, c)
+	prepared := waitForPrewarmingSplit(t, c)
 	state := func(label string) *datapb.ShardSplitTaskInfo {
 		t.Helper()
 		tasks, err := c.tasks(ctx)

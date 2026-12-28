@@ -24,6 +24,7 @@ type schemaRefresh struct {
 	sealCoverageKnown    bool
 	appliedSealedVersion int64
 	timeTick             uint64
+	splitSourceTimeTick  uint64
 	version              qviews.DataVersion
 	pending              []walview.VChannelResourceEvent
 	err                  error
@@ -32,12 +33,15 @@ type schemaRefresh struct {
 func (s *schemaRefresh) includes(event walview.VChannelResourceEvent) bool {
 	if s.capturing {
 		// The snapshot includes WAL messages through installation. Seal sync
-		// can advance independently after the segment baseline was read.
-		return event.SealedVersionCovered != nil || event.SegmentSealed != nil
+		// and split-source drain can advance independently after the segment baseline was read.
+		return event.SealedVersionCovered != nil || event.SegmentSealed != nil || event.SplitSourceDrained != nil
+	}
+	if event.SplitSourceDrained != nil {
+		return true
 	}
 	if event.Message != nil {
 		if event.FromSplitSource {
-			return true
+			return event.Message.TimeTick() > s.splitSourceTimeTick
 		}
 		return event.Message.TimeTick() > s.timeTick
 	}
@@ -202,6 +206,7 @@ func (b *viewBinding) prepareSnapshot(ctx context.Context, base walview.VChannel
 		view = v
 		r.mu.Lock()
 		stage.timeTick = v.BaseGrowingTimeTick
+		stage.splitSourceTimeTick = v.BaseSplitSourceTimeTick
 		stage.version = v.SegmentSnapshot.DataVersion
 		stage.capturing = false
 		r.mu.Unlock()
@@ -302,7 +307,11 @@ func (b *viewBinding) prepareSnapshot(ctx context.Context, base walview.VChannel
 		if len(batch) == 0 {
 			for field, oracle := range next {
 				field.oracle = oracle
-				field.coverage = schemaRefresh{timeTick: stage.timeTick, version: stage.version}
+				field.coverage = schemaRefresh{
+					timeTick:            stage.timeTick,
+					splitSourceTimeTick: stage.splitSourceTimeTick,
+					version:             stage.version,
+				}
 			}
 			r.refresh = nil
 			published = true

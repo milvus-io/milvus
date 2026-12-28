@@ -31,20 +31,31 @@ import (
 	catalogkv "github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
+	"github.com/milvus-io/milvus/pkg/v3/kv"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 )
 
-type interruptSplitDrain struct {
-	metastore.GenericCatalog
-	metastore.ShardSplitCatalog
+type interruptSplitMetaKv struct {
+	kv.MetaKv
 	remaining int
 }
 
-func (c *interruptSplitDrain) Update(ctx context.Context, actions ...metastore.UpdateAction) error {
-	if c.remaining == 0 {
+func (k *interruptSplitMetaKv) MultiSave(ctx context.Context, kvs map[string]string) error {
+	if k.remaining == 0 {
 		return context.Canceled
 	}
-	c.remaining--
+	k.remaining--
+	return k.MetaKv.MultiSave(ctx, kvs)
+}
+
+type updateCountCatalog struct {
+	metastore.GenericCatalog
+	metastore.ShardSplitCatalog
+	updateCalls int
+}
+
+func (c *updateCountCatalog) Update(ctx context.Context, actions ...metastore.UpdateAction) error {
+	c.updateCalls++
 	return c.GenericCatalog.Update(ctx, actions...)
 }
 
@@ -101,19 +112,26 @@ func TestShardSplitLargeDrainRestart(t *testing.T) {
 	targetView.Deref()
 	require.Equal(t, owners, published)
 
-	// Interrupt FinishShardSplitDrain partway through segment ownership rewrites.
-	m.Catalog = &interruptSplitDrain{GenericCatalog: catalog, ShardSplitCatalog: catalog, remaining: 50}
+	// Interrupt FinishShardSplitDrain partway through chunked etcd segment ownership rewrites,
+	// while verifying FinishShardSplitDrain batches all segment updates into a single Catalog.Update.
+	partialCat := catalogkv.NewCatalog(&interruptSplitMetaKv{MetaKv: catalog.MetaKv, remaining: 1}, "")
+	counted := &updateCountCatalog{GenericCatalog: partialCat, ShardSplitCatalog: partialCat}
+	m.Catalog = counted
 	require.ErrorIs(t, m.FinishShardSplitDrain(ctx, draining), context.Canceled)
+	require.Equal(t, 1, counted.updateCalls)
 
-	// Restart recovers remaining source rows and completes FinishShardSplitDrain idempotently.
+	// Restart recovers remaining source rows and completes FinishShardSplitDrain idempotently in 1 Update call.
 	restarted := BootMetaWithLoader(t, catalog, 19, withoutDomainMetas)
 	restarted.DataViewManager, err = dataview.RecoverManager(ctx, catalog, func(context.Context, int64) (bool, error) { return true, nil }, nil, nil, nil)
 	require.NoError(t, err)
 	require.NoError(t, restarted.RecoverShardSplits(ctx))
+	restartedCount := &updateCountCatalog{GenericCatalog: catalog, ShardSplitCatalog: catalog}
+	restarted.Catalog = restartedCount
 	liveTask, err := restarted.ActiveShardSplit(ctx, 19)
 	require.NoError(t, err)
 	require.Equal(t, datapb.ShardSplitTaskState_ShardSplitDraining, liveTask.State)
 	require.NoError(t, restarted.FinishShardSplitDrain(ctx, liveTask))
+	require.Equal(t, 1, restartedCount.updateCalls)
 
 	retiring, err := restarted.ActiveShardSplit(ctx, 19)
 	require.NoError(t, err)

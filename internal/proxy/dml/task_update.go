@@ -93,8 +93,15 @@ func (t *UpdateTask) PreExecute(ctx context.Context) error {
 		return err
 	}
 	t.info = info
+	if info.WriteRoute != nil {
+		return merr.WrapErrParameterInvalidMsg("PK-update does not support split collections")
+	}
 	schema, err := info.GetWriteSchema(ctx)
 	if err != nil {
+		if isSplitRefusal(err) {
+			t.GetMetaCache().RemoveCollectionsByID(ctx, info.CollID)
+			return merr.WrapErrParameterInvalidMsg("PK-update does not support split collections")
+		}
 		return err
 	}
 	if typeutil.IsExternalCollection(schema.CollectionSchema) {
@@ -152,6 +159,10 @@ func (t *UpdateTask) Execute(ctx context.Context) error {
 	if err := unwrapStreamingMutationError(resp, t.msgs); err != nil {
 		if status.AsStreamingError(err).IsSchemaVersionMismatch() {
 			return merr.ErrCollectionSchemaMismatch
+		}
+		if isSplitRefusal(err) {
+			t.GetMetaCache().RemoveCollectionsByID(ctx, t.info.CollID)
+			return merr.WrapErrParameterInvalidMsg("PK-update does not support split collections")
 		}
 		return err
 	}

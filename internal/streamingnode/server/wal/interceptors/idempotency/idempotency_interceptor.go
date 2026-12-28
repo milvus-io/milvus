@@ -32,11 +32,9 @@ var (
 )
 
 type idempotencyInterceptor struct {
-	splitMu        sync.RWMutex
-	splitAdmission map[string]splitstate.State
-	param          *interceptors.InterceptorBuildParam
-	config         WindowConfig
-	cache          *windowManager
+	param  *interceptors.InterceptorBuildParam
+	config WindowConfig
+	cache  *windowManager
 
 	txnInsertResultBuffers *idempotencyutils.TxnInsertResultBuffers
 	// A replicated append holds exclusive admission from checkpoint acceptance
@@ -94,7 +92,6 @@ func newIdempotencyInterceptorWithParam(config WindowConfig, param *interceptors
 	cache.start()
 	interceptor := &idempotencyInterceptor{
 		cache:                  cache,
-		splitAdmission:         make(map[string]splitstate.State),
 		param:                  param,
 		txnInsertResultBuffers: idempotencyutils.NewTxnInsertResultBuffers(currentTimeTick, txnActive),
 		txnActive:              txnActive,
@@ -102,13 +99,6 @@ func newIdempotencyInterceptorWithParam(config WindowConfig, param *interceptors
 		config:                 config,
 	}
 	if param != nil && param.InitialRecoverSnapshot != nil {
-		if snapshot := param.InitialRecoverSnapshot.WritePathRecovery; snapshot != nil {
-			for vc, state := range snapshot.VChannels {
-				if state.Split != nil || state.State != 0 {
-					interceptor.splitAdmission[vc] = splitstate.State{VChannelState: state.State, Split: state.Split}
-				}
-			}
-		}
 		interceptor.restoreReplicatedTxnBuffers(param.InitialRecoverSnapshot.TxnBuffer)
 	}
 	return interceptor
@@ -170,15 +160,11 @@ func (impl *idempotencyInterceptor) restoreReplicatedTxnBuffers(txnBuffer *utili
 	}
 }
 
-func (impl *idempotencyInterceptor) splitState(vc string) (splitstate.State, bool) {
+func (impl *idempotencyInterceptor) splitState(vc string) splitstate.State {
 	if impl.param != nil && impl.param.ShardManager != nil {
-		state := impl.param.ShardManager.SplitState(vc)
-		return state, state.Split != nil || state.VChannelState != 0
+		return impl.param.ShardManager.SplitState(vc)
 	}
-	impl.splitMu.RLock()
-	state, ok := impl.splitAdmission[vc]
-	impl.splitMu.RUnlock()
-	return state, ok
+	return splitstate.State{}
 }
 
 func (impl *idempotencyInterceptor) DoAppend(ctx context.Context, msg message.MutableMessage, append interceptors.Append) (message.MessageID, error) {
@@ -193,12 +179,6 @@ func (impl *idempotencyInterceptor) DoAppend(ctx context.Context, msg message.Mu
 				id, err = append(ctx, msg)
 			}
 			if err == nil {
-				if impl.param != nil && impl.param.ShardManager != nil {
-					state := impl.param.ShardManager.SplitState(msg.VChannel())
-					impl.splitMu.Lock()
-					impl.splitAdmission[msg.VChannel()] = state
-					impl.splitMu.Unlock()
-				}
 				if msg.MessageType() == message.MessageTypeRetireSplitSource {
 					impl.cache.dropVChannel(msg.VChannel())
 				}
@@ -229,8 +209,8 @@ func (impl *idempotencyInterceptor) DoAppend(ctx context.Context, msg message.Mu
 	case idempotencyKeyOf(msg) != "" || isTxnMessage(msg):
 		admission = impl.replicatedMu.RLocker()
 	default:
-		if state, ok := impl.splitState(msg.VChannel()); ok {
-			if err := validateSplitAdmission(msg, state); err != nil {
+		if !funcutil.IsControlChannel(msg.VChannel()) {
+			if err := validateSplitAdmission(msg, impl.splitState(msg.VChannel())); err != nil {
 				return nil, err
 			}
 		}
@@ -239,8 +219,8 @@ func (impl *idempotencyInterceptor) DoAppend(ctx context.Context, msg message.Mu
 	admission.Lock()
 	defer admission.Unlock()
 	for {
-		if state, ok := impl.splitState(msg.VChannel()); ok {
-			if err := validateSplitAdmission(msg, state); err != nil {
+		if !funcutil.IsControlChannel(msg.VChannel()) {
+			if err := validateSplitAdmission(msg, impl.splitState(msg.VChannel())); err != nil {
 				return nil, err
 			}
 		}
@@ -269,9 +249,6 @@ func (impl *idempotencyInterceptor) appendMessage(ctx context.Context, msg messa
 		id, err := append(ctx, msg)
 		if err == nil {
 			impl.cache.dropVChannel(msg.VChannel())
-			impl.splitMu.Lock()
-			delete(impl.splitAdmission, msg.VChannel())
-			impl.splitMu.Unlock()
 		}
 		return id, err
 	}

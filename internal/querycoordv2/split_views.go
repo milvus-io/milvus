@@ -27,6 +27,18 @@ func (s *Server) SplitViewsReady(collectionID int64, targets []string, version q
 // is bounded by splitReleaseWaitTimeout so a wedged worker surfaces as a
 // retriable Cleaning warning and metric rather than hanging DataCoord's loop.
 func (s *Server) ReleaseSplitShard(ctx context.Context, collectionID int64, channel string) error {
+	registry := s.qviewsRuntime.shardViewRegistry
+	hasTarget := false
+	for _, id := range registry.CollectionShards(collectionID) {
+		if id.VChannel == channel && registry.Get(id) != nil {
+			hasTarget = true
+			break
+		}
+	}
+	if !hasTarget {
+		return nil
+	}
+
 	start := time.Now()
 	status := metrics.SuccessLabel
 	defer func() {
@@ -36,7 +48,6 @@ func (s *Server) ReleaseSplitShard(ctx context.Context, collectionID int64, chan
 	waitCtx, cancel := context.WithTimeout(ctx, splitReleaseWaitTimeout)
 	defer cancel()
 
-	registry := s.qviewsRuntime.shardViewRegistry
 	removed := make(chan struct{}, 1)
 	unregister := registry.RegisterShardRemovalListener(collectionID, func() {
 		select {

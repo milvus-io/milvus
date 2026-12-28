@@ -323,9 +323,10 @@ func TestReplicaQueriesRestartPreservesAuthoritativeParentSealVersion(t *testing
 		}
 		return true
 	}))
-	// 502 uses persisted 5/0 from parent catalog; 599 (GC'd from parent catalog) falls back to view version 7/1.
+	// 502 uses persisted 5/0 from parent catalog; 599 (absent from parent catalog) must NOT synthesize a seal version from target view 7/1.
 	require.Equal(t, dv5, sealedEvents[502])
-	require.Equal(t, dv7, sealedEvents[599])
+	_, has599 := sealedEvents[599]
+	require.False(t, has599)
 
 	// If parent catalog still has SealedAtDataVersion == nil for a segment already in SealedSegmentIDs,
 	// both captureSplitParent and syncSplitSourceSeals wait with ErrServiceNotReady rather than guessing 7/1.
@@ -679,7 +680,7 @@ func TestSplitSourceFollowerStartupBufferingAndRetryRescan(t *testing.T) {
 	q.splitSourceScanner = func(_ context.Context, parentPC, parentVC string, startAfter uint64, handle func(message.ImmutableMessage) bool) (splitSourceCloser, error) {
 		require.Equal(t, "p0", parentPC)
 		require.Equal(t, srcVC, parentVC)
-		require.EqualValues(t, 10, startAfter)
+		require.EqualValues(t, 9, startAfter)
 		if scanAttempts.Add(1) == 1 {
 			handle1Ch <- handle
 			return closer1, nil
@@ -860,13 +861,12 @@ func TestSplitSourceSyncAcrossCompactionVersionAndPostDrain(t *testing.T) {
 
 	var mu sync.Mutex
 	emitted := make(map[int64]qviews.DataVersion)
-	drainCompleted := false
 	var events []walview.VChannelResourceEvent
 	record := func(ev walview.VChannelResourceEvent) bool {
 		events = append(events, ev)
 		return true
 	}
-	require.NoError(t, q.syncSplitSource(ctx, t1, srcVC, dv50, &mu, emitted, &drainCompleted, nil, record))
+	require.NoError(t, q.syncSplitSource(ctx, t1, srcVC, dv50, &mu, emitted, record))
 	require.Empty(t, events)
 
 	// Step 2: Parent segment 505 finishes flushing at 5/0, and SwitchShardSplitView publishes dv=5/1
@@ -892,11 +892,10 @@ func TestSplitSourceSyncAcrossCompactionVersionAndPostDrain(t *testing.T) {
 		Meta:             meta51,
 		SealedSegmentIDs: []int64{505, 901},
 	})
-	require.NoError(t, q.syncSplitSource(ctx, t1, srcVC, dv51, &mu, emitted, &drainCompleted, nil, record))
+	require.NoError(t, q.syncSplitSource(ctx, t1, srcVC, dv51, &mu, emitted, record))
 	require.Len(t, events, 1, "must emit seal for 505 at 5/1 without touching local segment 901")
 	require.EqualValues(t, 505, events[0].SegmentSealed.SegmentID)
 	require.Equal(t, dv50, events[0].SegmentSealed.SealedAtDataVersion)
-	require.False(t, drainCompleted)
 
 	// Step 3: Post-drain dv=5/2 clears SplitSource=nil while coalescing a last drained segment 506.
 	events = nil
@@ -920,19 +919,19 @@ func TestSplitSourceSyncAcrossCompactionVersionAndPostDrain(t *testing.T) {
 		Meta:             meta52,
 		SealedSegmentIDs: []int64{505, 506, 901},
 	})
-	require.NoError(t, q.syncSplitSource(ctx, t1, srcVC, dv52, &mu, emitted, &drainCompleted, nil, record))
-	require.True(t, drainCompleted)
-	require.Len(t, events, 2, "must emit final seal 506 plus post-drain split-source barrier")
+	require.NoError(t, q.syncSplitSource(ctx, t1, srcVC, dv52, &mu, emitted, record))
+	require.Len(t, events, 2, "must emit final seal 506 plus post-drain SplitSourceDrainedEvent")
 	require.NotNil(t, events[0].SegmentSealed)
 	require.EqualValues(t, 506, events[0].SegmentSealed.SegmentID)
 	require.Equal(t, dv51, events[0].SegmentSealed.SealedAtDataVersion)
-	require.NotNil(t, events[1].QueryBarrier)
+	require.NotNil(t, events[1].SplitSourceDrained)
+	require.Equal(t, dv52, events[1].SplitSourceDrained.DataVersion)
 	require.True(t, events[1].FromSplitSource)
 
 	// Subsequent normal views after drain are O(1) no-ops.
 	events = nil
 	dv70 := qviews.DataVersion{StreamingVersion: 7}
-	require.NoError(t, q.syncSplitSource(ctx, t1, srcVC, dv70, &mu, emitted, &drainCompleted, nil, record))
+	require.NoError(t, q.syncSplitSource(ctx, t1, srcVC, dv70, &mu, emitted, record))
 	require.Empty(t, events)
 }
 
@@ -1167,11 +1166,10 @@ func TestMultiReplicaPostDrainAndEarlyScannerTermination(t *testing.T) {
 	// and once 50 arrives, V2 (dv51 < dv52) must NOT emit the post-drain barrier.
 	var mu1 sync.Mutex
 	emitted1 := make(map[int64]qviews.DataVersion)
-	drain1 := false
 	var evs1 []walview.VChannelResourceEvent
 	v2Done := make(chan error, 1)
 	go func() {
-		v2Done <- q.syncSplitSource(ctx, t1, srcVC, dv51, &mu1, emitted1, &drain1, nil, func(ev walview.VChannelResourceEvent) bool {
+		v2Done <- q.syncSplitSource(ctx, t1, srcVC, dv51, &mu1, emitted1, func(ev walview.VChannelResourceEvent) bool {
 			evs1 = append(evs1, ev)
 			return true
 		})
@@ -1184,21 +1182,22 @@ func TestMultiReplicaPostDrainAndEarlyScannerTermination(t *testing.T) {
 
 	close(deliverSwitch)
 	require.NoError(t, <-v2Done)
-	require.False(t, drain1, "V2 (< postDrainVersion) must not mark post-drain complete")
+	require.False(t, ch.hasDrainedEmit, "V2 (< postDrainVersion) must not mark post-drain complete")
 	require.Empty(t, evs1)
 
 	// Replica 2's V3 (dv52 >= postDrainVersion) now completes post-drain cleanly.
 	var mu2 sync.Mutex
 	emitted2 := make(map[int64]qviews.DataVersion)
-	drain2 := false
 	var evs2 []walview.VChannelResourceEvent
-	require.NoError(t, q.syncSplitSource(ctx, t1, srcVC, dv52, &mu2, emitted2, &drain2, nil, func(ev walview.VChannelResourceEvent) bool {
+	require.NoError(t, q.syncSplitSource(ctx, t1, srcVC, dv52, &mu2, emitted2, func(ev walview.VChannelResourceEvent) bool {
 		evs2 = append(evs2, ev)
 		return true
 	}))
-	require.True(t, drain2)
+	require.True(t, ch.hasDrainedEmit)
+	require.Equal(t, dv52, ch.minDrainedEmitVersion)
 	require.Len(t, evs2, 1)
-	require.NotNil(t, evs2[0].QueryBarrier)
+	require.NotNil(t, evs2[0].SplitSourceDrained)
+	require.Equal(t, dv52, evs2[0].SplitSourceDrained.DataVersion)
 
 	// Re-acquiring post-drain V3 after follower finished clears ch.splitFollower & ch.splitSource,
 	// and a subsequent cascading split from a new parent resets previous split state cleanly.

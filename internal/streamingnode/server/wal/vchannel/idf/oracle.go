@@ -67,11 +67,14 @@ func (s bm25Stats) merge(src bm25Stats) {
 }
 
 type growingSegmentStats struct {
-	createTimeTick uint64
-	partitionID    int64
-	stats          bm25Stats
-	flushed        bool
-	sealedAt       *qviews.DataVersion
+	createTimeTick    uint64
+	replaySkipThrough uint64
+	partitionID       int64
+	stats             bm25Stats
+	flushed           bool
+	fromSplitSource   bool
+	sealedByDrain     bool
+	sealedAt          *qviews.DataVersion
 }
 
 // growingStatsStore belongs to one oracleRuntime. After initialization, its
@@ -132,6 +135,9 @@ func (s *growingStatsStore) appendInsert(insert walview.SegmentInsertMessage, st
 	segmentID := insert.Assignment.GetSegmentAssignment().GetSegmentId()
 	partitionID := insert.Assignment.GetPartitionId()
 	segment := s.getOrCreateSegment(segmentID, partitionID)
+	if insert.TimeTick <= segment.replaySkipThrough {
+		return nil
+	}
 	if segment.flushed {
 		return merr.WrapErrServiceInternalMsg("BM25 growing segment %d already flushed", segmentID)
 	}
@@ -166,10 +172,28 @@ func (s *growingStatsStore) markSealed(segmentID int64, sealedAt qviews.DataVers
 		return
 	}
 	segment := s.getOrCreateSegment(segmentID, 0)
-	if segment.sealedAt != nil && !segment.sealedAt.EQ(sealedAt) {
+	if segment.sealedAt != nil && !segment.sealedByDrain && !segment.sealedAt.EQ(sealedAt) {
 		panic("conflicting sealed data version for BM25 growing segment")
 	}
-	segment.sealedAt = &sealedAt
+	if segment.sealedAt != nil && segment.sealedByDrain && sealedAt.GT(*segment.sealedAt) {
+		return
+	}
+	v := sealedAt
+	segment.sealedAt = &v
+	segment.sealedByDrain = false
+}
+
+func (s *growingStatsStore) markSplitSourceDrained(drainedAt qviews.DataVersion) {
+	for _, segment := range s.segments {
+		if !segment.fromSplitSource {
+			continue
+		}
+		if segment.sealedAt == nil || segment.sealedAt.GT(drainedAt) {
+			v := drainedAt
+			segment.sealedAt = &v
+			segment.sealedByDrain = true
+		}
+	}
 }
 
 // selectForDataVersion returns membership and the statistics of changed segments.
@@ -355,11 +379,23 @@ func (r *oracleRuntime) loadInitialGrowing(ctx context.Context, walView walview.
 			continue
 		}
 		r.growingStore.registerSegment(segment.SegmentID, segment.PartitionID, segment.Assignment.GetStat().GetCreateSegmentTimeTick())
+		segStats := r.growingStore.segments[segment.SegmentID]
+		if segStats != nil {
+			segStats.fromSplitSource = segment.FromSplitSource
+			segStats.replaySkipThrough = segment.Assignment.GetCheckpointTimeTick()
+		}
 		if err := r.collectPersistedGrowingStats(ctx, segment); err != nil {
 			return err
 		}
 		for _, raw := range segment.Data.InsertMessages {
+			skipThrough := uint64(0)
+			if segStats != nil {
+				skipThrough = segStats.replaySkipThrough
+			}
 			if err := walview.ForEachSegmentInsertMessage(ctx, raw, segment.SegmentID, func(insert walview.SegmentInsertMessage) error {
+				if insert.TimeTick <= skipThrough {
+					return nil
+				}
 				stats, err := r.collectInsertStatsForWriteSchema(ctx, segment.Schema, insert)
 				if err != nil {
 					return err
@@ -583,7 +619,7 @@ func (r *oracleRuntime) materialize(call *materializationCall) (resultErr error)
 	}
 	for id, segment := range r.growingStore.segments {
 		_, sealedHere := sealed[id]
-		if segment.sealedAt == nil && (sealedHere || (!r.sealCoverageKnown && segment.flushed)) {
+		if segment.sealedAt == nil && (sealedHere || ((segment.fromSplitSource || !r.sealCoverageKnown) && segment.flushed)) {
 			return merr.WrapErrServiceNotReadyMsg("BM25 segment %d final commit is pending", id)
 		}
 	}
@@ -608,11 +644,15 @@ func (r *oracleRuntime) ApplyLiveEvent(ctx context.Context, event walview.VChann
 	if closed {
 		return nil
 	}
-	if event.Message != nil {
-		if err := r.applyLiveMessage(ctx, event.Message); err != nil {
-			return err
-		}
+	if event.SplitSourceDrained != nil {
+		r.applySplitSourceDrained(event.SplitSourceDrained.DataVersion)
 		return nil
+	}
+	if event.Message != nil {
+		if event.FromSplitSource {
+			return r.applyLiveMessageWithSource(ctx, event.Message, true)
+		}
+		return r.applyLiveMessage(ctx, event.Message)
 	}
 	if event.SegmentSealed != nil {
 		r.applySegmentSealed(event.SegmentSealed.SegmentID, event.SegmentSealed.SealedAtDataVersion)
@@ -667,6 +707,10 @@ func (r *oracleRuntime) collectInsertStatsForWriteSchema(ctx context.Context, wr
 }
 
 func (r *oracleRuntime) applyLiveMessage(ctx context.Context, msg message.ImmutableMessage) error {
+	return r.applyLiveMessageWithSource(ctx, msg, false)
+}
+
+func (r *oracleRuntime) applyLiveMessageWithSource(ctx context.Context, msg message.ImmutableMessage, fromSplitSource bool) error {
 	if msg == nil {
 		return nil
 	}
@@ -687,6 +731,11 @@ func (r *oracleRuntime) applyLiveMessage(ctx context.Context, msg message.Immuta
 		}
 		r.mu.Lock()
 		r.growingStore.registerSegment(segmentID, partitionID, msg.TimeTick())
+		if fromSplitSource {
+			if seg := r.growingStore.segments[segmentID]; seg != nil {
+				seg.fromSplitSource = true
+			}
+		}
 		if r.currentStats != nil {
 			_, sealed := r.currentSealed[segmentID]
 			if _, ok := r.currentGrowing[segmentID]; !ok {
@@ -701,16 +750,31 @@ func (r *oracleRuntime) applyLiveMessage(ctx context.Context, msg message.Immuta
 			return r.includesPartition(assignment.GetPartitionId())
 		}
 		return walview.ForEachInsertMessageMatching(ctx, msg, match, func(insert walview.SegmentInsertMessage) error {
+			segmentID := insert.Assignment.GetSegmentAssignment().GetSegmentId()
+			r.mu.RLock()
+			existing := r.growingStore.segments[segmentID]
+			skip := existing != nil && insert.TimeTick <= existing.replaySkipThrough
+			r.mu.RUnlock()
+			if skip {
+				return nil
+			}
 			stats, err := r.collectLiveInsertStats(ctx, insert)
 			if err != nil {
 				return err
 			}
 			r.mu.Lock()
 			defer r.mu.Unlock()
+			if seg := r.growingStore.segments[segmentID]; seg != nil && insert.TimeTick <= seg.replaySkipThrough {
+				return nil
+			}
 			if err := r.growingStore.appendInsert(insert, stats); err != nil {
 				return err
 			}
-			segmentID := insert.Assignment.GetSegmentAssignment().GetSegmentId()
+			if fromSplitSource {
+				if seg := r.growingStore.segments[segmentID]; seg != nil {
+					seg.fromSplitSource = true
+				}
+			}
 			if r.currentStats != nil {
 				if _, sealed := r.currentSealed[segmentID]; !sealed {
 					r.currentGrowing[segmentID] = struct{}{}
@@ -722,7 +786,7 @@ func (r *oracleRuntime) applyLiveMessage(ctx context.Context, msg message.Immuta
 	case message.MessageTypeManualFlush, message.MessageTypeFlushAll, message.MessageTypeAlterWAL, message.MessageTypeCreateSnapshot:
 		r.mu.Lock()
 		for id, segment := range r.growingStore.segments {
-			if segment.createTimeTick < msg.TimeTick() {
+			if !segment.fromSplitSource && segment.createTimeTick < msg.TimeTick() {
 				r.growingStore.markFlushed(id)
 			}
 		}
@@ -740,6 +804,13 @@ func (r *oracleRuntime) applySegmentSealed(segmentID int64, sealedAt qviews.Data
 	if _, exists := r.growingStore.segments[segmentID]; exists {
 		r.growingStore.markSealed(segmentID, sealedAt)
 	}
+	r.growingStore.cleanup(r.currentVersion, r.currentGrowing)
+	r.mu.Unlock()
+}
+
+func (r *oracleRuntime) applySplitSourceDrained(drainedAt qviews.DataVersion) {
+	r.mu.Lock()
+	r.growingStore.markSplitSourceDrained(drainedAt)
 	r.growingStore.cleanup(r.currentVersion, r.currentGrowing)
 	r.mu.Unlock()
 }
@@ -845,7 +916,7 @@ func (r *oracleRuntime) commitDiff(ctx context.Context, diff *idfDiff) error {
 	}
 	for id, segment := range r.growingStore.segments {
 		_, sealed := diff.nextSealed[id]
-		if segment.sealedAt == nil && (sealed || (!r.sealCoverageKnown && segment.flushed)) {
+		if segment.sealedAt == nil && (sealed || ((segment.fromSplitSource || !r.sealCoverageKnown) && segment.flushed)) {
 			return nodescheduler.ErrDelay
 		}
 	}

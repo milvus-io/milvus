@@ -27,9 +27,10 @@ func NewDefaultBalancePolicy(options ...PolicyOption) *DefaultBalancePolicy {
 }
 
 type balanceCandidate struct {
-	shardID  qviews.ShardID
-	size     int64
-	optional bool
+	shardID    qviews.ShardID
+	size       int64
+	optional   bool
+	splitChild bool
 }
 
 // Plan classifies dirty shards and allocates eligible placements against one
@@ -80,6 +81,9 @@ func (p *DefaultBalancePolicy) Plan(reader balancercache.Reader, dirty []qviews.
 				continue
 			}
 			candidate := balanceCandidate{shardID: shardID, optional: optional}
+			if shard := snap.DataViewForShard(shardID); shard != nil && shard.SplitSource.GetParentVchannel() != "" {
+				candidate.splitChild = true
+			}
 			if !snap.boundedBatch {
 				candidate.size = shardTotalLoad(snap, shardID)
 			}
@@ -108,6 +112,7 @@ func (p *DefaultBalancePolicy) Plan(reader balancercache.Reader, dirty []qviews.
 			continue
 		}
 		snap.acceptRows(candidate.shardID, result.rowsByNode)
+		snap.plannedAssignments[candidate.shardID] = result.assignments
 		plan.Prepares[candidate.shardID] = result.materialize(snap, candidate.shardID)
 		addRows(projectedRows, result.rowsByNode)
 	}
@@ -171,6 +176,9 @@ func sortCandidates(candidates []balanceCandidate) {
 	sort.Slice(candidates, func(i, j int) bool {
 		if candidates[i].optional != candidates[j].optional {
 			return !candidates[i].optional
+		}
+		if candidates[i].splitChild != candidates[j].splitChild {
+			return !candidates[i].splitChild
 		}
 		if candidates[i].size != candidates[j].size {
 			return candidates[i].size > candidates[j].size

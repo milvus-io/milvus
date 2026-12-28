@@ -13,6 +13,7 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/walview"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message/messageutil"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/rmq"
@@ -91,6 +92,113 @@ func TestRetainedOracleIgnoresDroppedFunctionInLiveWrites(t *testing.T) {
 	require.EqualValues(t, 1, recovered.growingStore.segments[20].stats[102].NumRow())
 	require.Zero(t, recovered.growingStore.segments[21].stats[102].NumRow())
 	require.EqualValues(t, 1, recovered.growingStore.segments[21].stats[104].NumRow())
+}
+
+func TestIDFOracleSplitSourceDrainedReplaySkipAndSchemaRefreshFilter(t *testing.T) {
+	ctx := t.Context()
+	id := rmq.NewRmqID(1)
+	msg30 := message.NewFlushMessageBuilderV2().WithVChannel("p0_1v0").
+		WithHeader(&message.FlushMessageHeader{CollectionId: 1, PartitionId: 10, SegmentId: 101}).
+		WithBody(&message.FlushMessageBody{}).MustBuildMutable().WithLastConfirmed(id).WithTimeTick(30).IntoImmutableMessage(id)
+	msg31 := message.NewFlushMessageBuilderV2().WithVChannel("p0_1v0").
+		WithHeader(&message.FlushMessageHeader{CollectionId: 1, PartitionId: 10, SegmentId: 101}).
+		WithBody(&message.FlushMessageBody{}).MustBuildMutable().WithLastConfirmed(id).WithTimeTick(31).IntoImmutableMessage(id)
+
+	dv51 := qviews.DataVersion{StreamingVersion: 5, CompactVersion: 1}
+	dv52 := qviews.DataVersion{StreamingVersion: 5, CompactVersion: 2}
+	dv53 := qviews.DataVersion{StreamingVersion: 5, CompactVersion: 3}
+
+	sr := &schemaRefresh{timeTick: 100, splitSourceTimeTick: 30, version: dv51}
+	require.False(t, sr.includes(walview.VChannelResourceEvent{Message: msg30, FromSplitSource: true}))
+	require.True(t, sr.includes(walview.VChannelResourceEvent{Message: msg31, FromSplitSource: true}))
+	require.True(t, sr.includes(walview.VChannelResourceEvent{SplitSourceDrained: &walview.SplitSourceDrainedEvent{DataVersion: dv52}, FromSplitSource: true}))
+
+	schema := fieldTestSchema(1, 102)
+	// Snapshot segment 501 has CheckpointTimeTick=25, plus an already-checkpointed tail insert at 20 (skipped) and uncheckpointed 30 (applied).
+	r, err := newOracleRuntime(ctx, &Provider{}, walview.VChannelWALView{
+		CollectionID:   1,
+		VChannel:       "p1_1v1",
+		Schema:         schema,
+		WriteSchema:    schema,
+		RequiredFields: testRequiredFields(schema),
+		SegmentSnapshot: walview.VisibleSegmentSnapshot{
+			DataVersion: dv51,
+			Segments: []walview.VisibleSegment{{
+				SegmentID:       501,
+				PartitionID:     10,
+				Schema:          schema,
+				FromSplitSource: true,
+				Assignment: &streamingpb.SegmentAssignmentMeta{
+					SegmentId:          501,
+					PartitionId:        10,
+					CheckpointTimeTick: 25,
+					Stat:               &streamingpb.SegmentAssignmentStat{CreateSegmentTimeTick: 10},
+				},
+				Data: walview.SegmentSnapshotData{
+					InsertMessages: []message.ImmutableMessage{
+						bm25Insert(t, 501, 2, 20), // <= CheckpointTimeTick(25): must skip
+						bm25Insert(t, 501, 4, 30), // > CheckpointTimeTick(25): must apply
+					},
+				},
+			}},
+		},
+	}, nil, true)
+	require.NoError(t, err)
+	defer r.Close()
+
+	require.EqualValues(t, 1, r.growingStore.segments[501].stats[102].NumRow())
+	require.True(t, r.growingStore.segments[501].fromSplitSource)
+
+	// Live replay at <= CheckpointTimeTick(25) must also be skipped without error or double-counting.
+	require.NoError(t, r.ApplyLiveEvent(ctx, walview.VChannelResourceEvent{Message: bm25Insert(t, 501, 2, 25), FromSplitSource: true}))
+	require.EqualValues(t, 1, r.growingStore.segments[501].stats[102].NumRow())
+
+	// Local segment 601 created at P_target tick 100; P_target ManualFlush at 150 flushes 601 but MUST NOT flush P_source 501.
+	createLocal := message.NewCreateSegmentMessageBuilderV2().WithVChannel("p1_1v1").
+		WithHeader(&message.CreateSegmentMessageHeader{CollectionId: 1, PartitionId: 10, SegmentId: 601}).
+		WithBody(&message.CreateSegmentMessageBody{}).MustBuildMutable().WithLastConfirmed(id).WithTimeTick(100).IntoImmutableMessage(id)
+	require.NoError(t, r.ApplyLiveEvent(ctx, walview.VChannelResourceEvent{Message: createLocal}))
+	require.NoError(t, r.ApplyLiveEvent(ctx, walview.VChannelResourceEvent{Message: bm25Insert(t, 601, 6, 110)}))
+	manualFlush := message.NewManualFlushMessageBuilderV2().WithVChannel("p1_1v1").
+		WithHeader(&message.ManualFlushMessageHeader{CollectionId: 1}).
+		WithBody(&message.ManualFlushMessageBody{}).MustBuildMutable().WithLastConfirmed(id).WithTimeTick(150).IntoImmutableMessage(id)
+	require.NoError(t, r.ApplyLiveEvent(ctx, walview.VChannelResourceEvent{Message: manualFlush}))
+	require.False(t, r.growingStore.segments[501].flushed, "P_target ManualFlush must not mark P_source growing segment flushed")
+	require.True(t, r.growingStore.segments[601].flushed)
+
+	// Live FromSplitSource CreateSegment(502) + Insert(502) also marks 502 fromSplitSource.
+	createSplit502 := message.NewCreateSegmentMessageBuilderV2().WithVChannel("p0_1v0").
+		WithHeader(&message.CreateSegmentMessageHeader{CollectionId: 1, PartitionId: 10, SegmentId: 502}).
+		WithBody(&message.CreateSegmentMessageBody{}).MustBuildMutable().WithLastConfirmed(id).WithTimeTick(40).IntoImmutableMessage(id)
+	require.NoError(t, r.ApplyLiveEvent(ctx, walview.VChannelResourceEvent{Message: createSplit502, FromSplitSource: true}))
+	require.NoError(t, r.ApplyLiveEvent(ctx, walview.VChannelResourceEvent{Message: bm25Insert(t, 502, 8, 45), FromSplitSource: true}))
+	require.True(t, r.growingStore.segments[502].fromSplitSource)
+
+	// SplitSourceDrained at dv53 drain-seals 501 & 502 at dv53 without touching local 601; earlier dv52 tightens them to dv52.
+	require.NoError(t, r.ApplyLiveEvent(ctx, walview.VChannelResourceEvent{
+		SplitSourceDrained: &walview.SplitSourceDrainedEvent{DataVersion: dv53},
+		FromSplitSource:    true,
+	}))
+	require.NotNil(t, r.growingStore.segments[501].sealedAt)
+	require.Equal(t, dv53, *r.growingStore.segments[501].sealedAt)
+	require.Nil(t, r.growingStore.segments[601].sealedAt)
+
+	require.NoError(t, r.ApplyLiveEvent(ctx, walview.VChannelResourceEvent{
+		SplitSourceDrained: &walview.SplitSourceDrainedEvent{DataVersion: dv52},
+		FromSplitSource:    true,
+	}))
+	require.Equal(t, dv52, *r.growingStore.segments[501].sealedAt)
+	// Late SegmentSealed at higher dv53 does not widen drain-sealed 502 past dv52.
+	require.NoError(t, r.ApplyLiveEvent(ctx, walview.VChannelResourceEvent{
+		SegmentSealed: &walview.SegmentSealedEvent{SegmentID: 502, SealedAtDataVersion: dv53},
+	}))
+	require.Equal(t, dv52, *r.growingStore.segments[502].sealedAt)
+
+	// Advancing lazy oracle to dv52 cleans up drain-sealed 501 & 502 while retaining local 601.
+	require.NoError(t, r.PrepareDataVersion(ctx, dv52))
+	require.NotContains(t, r.growingStore.segments, int64(501))
+	require.NotContains(t, r.growingStore.segments, int64(502))
+	require.Contains(t, r.growingStore.segments, int64(601))
 }
 
 func TestGrowingBM25StatsRejectIncompleteOutput(t *testing.T) {

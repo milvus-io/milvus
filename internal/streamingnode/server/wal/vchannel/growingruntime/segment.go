@@ -38,6 +38,7 @@ type growingSegment struct {
 	flushTimeTick          uint64
 	sealedAtDataVersion    qviews.DataVersion
 	hasSealedAtDataVersion bool
+	sealedByDrain          bool
 	fromSplitSource        bool
 	released               bool
 	refs                   int
@@ -367,11 +368,26 @@ func (s *growingSegment) markSealed(sealedAt qviews.DataVersion) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.hasSealedAtDataVersion && !s.sealedAtDataVersion.EQ(sealedAt) {
+	if s.hasSealedAtDataVersion && !s.sealedByDrain && !s.sealedAtDataVersion.EQ(sealedAt) {
 		panic("conflicting sealed data version for growing segment")
+	}
+	if s.hasSealedAtDataVersion && s.sealedByDrain && sealedAt.GT(s.sealedAtDataVersion) {
+		return
 	}
 	s.sealedAtDataVersion = sealedAt
 	s.hasSealedAtDataVersion = true
+	s.sealedByDrain = false
+}
+
+func (s *growingSegment) markSplitSourceDrained(drainedAt qviews.DataVersion) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.flushed = true
+	if !s.hasSealedAtDataVersion || s.sealedAtDataVersion.GT(drainedAt) {
+		s.sealedAtDataVersion = drainedAt
+		s.hasSealedAtDataVersion = true
+		s.sealedByDrain = true
+	}
 }
 
 // releaseAt distinguishes segments waiting only for replay from segments

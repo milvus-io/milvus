@@ -111,6 +111,13 @@ func (r *Runtime) prepareSegments(ctx context.Context, view walview.VChannelWALV
 		}
 	}
 	r.markTimeTicks(view.BaseGrowingTimeTick, view.BaseTransformTimeTick)
+	if view.SyncSplitSource != nil {
+		r.hasSplitSource.Store(true)
+	}
+	if view.BaseSplitSourceTimeTick > 0 {
+		r.hasSplitSource.Store(true)
+		r.markSplitSourceTimeTicks(view.BaseSplitSourceTimeTick, view.BaseSplitSourceTimeTick)
+	}
 	return nil
 }
 

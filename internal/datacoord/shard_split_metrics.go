@@ -67,9 +67,10 @@ func shardSplitStateLabel(state datapb.ShardSplitTaskState) string {
 }
 
 type splitTaskTiming struct {
-	startedAt  time.Time
-	stage      datapb.ShardSplitTaskState
-	stageStart time.Time
+	startedAt      time.Time
+	stage          datapb.ShardSplitTaskState
+	stageStart     time.Time
+	switchRecorded bool
 }
 
 // shardSplitMetrics tracks in-memory per-task stage timestamps for Prometheus
@@ -147,6 +148,30 @@ func (m *shardSplitMetrics) recordTaskDropped(taskID int64) {
 	delete(m.timings, taskID)
 	m.mu.Unlock()
 	metrics.DataCoordShardSplitTasksTotal.WithLabelValues(paramtable.GetStringNodeID(), shardSplitStatusDropped).Inc()
+}
+
+func (m *shardSplitMetrics) recordTaskWriteSwitchWindow(taskID int64, switchTick, genesisTick uint64) {
+	if switchTick == 0 || genesisTick <= switchTick {
+		return
+	}
+	if taskID != 0 {
+		m.mu.Lock()
+		if m.timings == nil {
+			m.timings = make(map[int64]*splitTaskTiming)
+		}
+		timing := m.timings[taskID]
+		if timing == nil {
+			timing = &splitTaskTiming{}
+			m.timings[taskID] = timing
+		}
+		if timing.switchRecorded {
+			m.mu.Unlock()
+			return
+		}
+		timing.switchRecorded = true
+		m.mu.Unlock()
+	}
+	m.recordWriteSwitchWindow(switchTick, genesisTick)
 }
 
 func (m *shardSplitMetrics) recordWriteSwitchWindow(switchTick, genesisTick uint64) {

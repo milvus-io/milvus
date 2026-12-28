@@ -15,8 +15,10 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/walsummary"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/walimplstest"
+	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 )
 
 type splitEvents chan wal.TransformLogStreamEvent
@@ -371,4 +373,190 @@ func TestRetireSplitSourceCompletesDropAndPublishesSplittedState(t *testing.T) {
 	require.EqualValues(t, 45, meta.GetCheckpointTimeTick())
 	require.EqualValues(t, 45, meta.GetTransformMaterializedTimeTick())
 	require.EqualValues(t, 45, tracker.CompletedPoint().TimeTick)
+}
+
+func TestSplitTargetSegmentRetentionAndRetiredCompactionSnapshotOp(t *testing.T) {
+	const src = "p0_1v0"
+	const t1 = "p1_1v1"
+
+	newSourceManager := func(state streamingpb.VChannelState, switchTick uint64) *PChannelRecoveryManager {
+		vchMeta := &streamingpb.VChannelMeta{
+			Vchannel:                      src,
+			State:                         state,
+			CheckpointTimeTick:            50,
+			TransformMaterializedTimeTick: 50,
+			SegmentDataVersionSummary:     &viewpb.DataVersion{StreamingVersion: 5},
+			CollectionInfo: &streamingpb.CollectionInfoOfVChannel{
+				CollectionId: 1,
+				Partitions: []*streamingpb.PartitionInfoOfVChannel{
+					{PartitionId: 10, State: streamingpb.PartitionState_PARTITION_STATE_NORMAL},
+				},
+				Schemas: []*streamingpb.CollectionSchemaOfVChannel{{
+					Schema:             &schemapb.CollectionSchema{Name: "c"},
+					State:              streamingpb.VChannelSchemaState_VCHANNEL_SCHEMA_STATE_NORMAL,
+					CheckpointTimeTick: 1,
+				}},
+			},
+			Split: &streamingpb.VChannelSplitState{
+				SplitTaskId:     7,
+				SourceVchannel:  src,
+				TargetVchannels: []string{t1, "p2_1v2"},
+				SwitchTimeTick:  switchTick,
+			},
+		}
+		segs := map[int64]*streamingpb.SegmentAssignmentMeta{
+			// 101: split-target segment (must be retained until S retires)
+			101: {
+				SegmentId:           101,
+				CollectionId:        1,
+				PartitionId:         10,
+				Vchannel:            src,
+				SplitTargetVchannel: t1,
+				State:               streamingpb.SegmentAssignmentState_SEGMENT_ASSIGNMENT_STATE_TOMBSTONED,
+				CheckpointTimeTick:  20,
+				SealedAtDataVersion: &viewpb.DataVersion{StreamingVersion: 3},
+			},
+			// 102: ordinary non-split source segment (eligible for normal cleanup)
+			102: {
+				SegmentId:           102,
+				CollectionId:        1,
+				PartitionId:         10,
+				Vchannel:            src,
+				State:               streamingpb.SegmentAssignmentState_SEGMENT_ASSIGNMENT_STATE_TOMBSTONED,
+				CheckpointTimeTick:  20,
+				SealedAtDataVersion: &viewpb.DataVersion{StreamingVersion: 3},
+			},
+		}
+		mgr, err := NewPChannelRecoveryManager(PChannelManagerConfig{
+			PChannel:      "p0",
+			VChannelMetas: map[string]*streamingpb.VChannelMeta{src: vchMeta},
+			Segments:      segs,
+		})
+		require.NoError(t, err)
+		t.Cleanup(mgr.Close)
+		return mgr
+	}
+
+	cleanupCtx := moduleapi.CleanupContext{
+		PhysicalTimeTick: 100,
+		SummaryRetired:   func(string, uint64) bool { return true },
+	}
+
+	// 1. During SPLIT_SOURCE_PREPARING and SPLIT_FENCED, split-target segment 101 is retained while ordinary 102 cleans up.
+	for _, st := range []struct {
+		state      streamingpb.VChannelState
+		switchTick uint64
+	}{
+		{streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_SOURCE_PREPARING, 0},
+		{streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_FENCED, 30},
+	} {
+		mgr := newSourceManager(st.state, st.switchTick)
+		snaps := mgr.ConsumeCleanupSnapshots(cleanupCtx)
+		require.Len(t, snaps, 1, "only non-split segment 102 may clean up in state %s", st.state)
+		require.Equal(t, int64(102), snaps[0].Key().SegmentID)
+		snaps[0].MarkPersisted()
+		require.Contains(t, mgr.Module(src).segments, int64(101), "split-target segment 101 must remain in P_source catalog")
+	}
+
+	// 2. Once S is retired (VCHANNEL_STATE_SPLITTED, SwitchTimeTick > 0), segment 101 cleans up,
+	// and VChannel compaction uses SnapshotOpDeleteSchemas + SnapshotOpUpsertBase in both normal and Replicated modes.
+	for _, replicated := range []bool{false, true} {
+		mgr := newSourceManager(streamingpb.VChannelState_VCHANNEL_STATE_SPLITTED, 30)
+		ctx := moduleapi.CleanupContext{
+			PhysicalTimeTick: 100,
+			ReplayFloor:      100,
+			Replicated:       replicated,
+			SummaryRetired:   func(string, uint64) bool { return true },
+		}
+		segSnaps := mgr.ConsumeCleanupSnapshots(ctx)
+		require.Len(t, segSnaps, 2)
+		for _, s := range segSnaps {
+			require.Equal(t, moduleapi.ModuleNameSegment, s.ModuleName())
+			require.Equal(t, moduleapi.SnapshotOpDelete, s.Op())
+			s.MarkPersisted()
+		}
+		require.Empty(t, mgr.Module(src).segments)
+
+		vchSnaps := mgr.ConsumeCleanupSnapshots(ctx)
+		require.Len(t, vchSnaps, 2)
+		require.Equal(t, moduleapi.SnapshotOpDeleteSchemas, vchSnaps[0].Op())
+		require.Equal(t, moduleapi.SnapshotOpUpsertBase, vchSnaps[1].Op(), "must use SnapshotOpUpsertBase for VChannelBaseMetas persistence")
+		compacted := vchSnaps[1].Payload().(*streamingpb.VChannelMeta)
+		require.True(t, metautil.IsCompactSplitTombstone(compacted))
+		for _, s := range vchSnaps {
+			s.MarkPersisted()
+		}
+		require.Nil(t, mgr.Module(src))
+		require.Equal(t, streamingpb.VChannelState_VCHANNEL_STATE_SPLITTED, mgr.RecoverySnapshot().VChannels[src].State)
+	}
+}
+
+func TestCompleteDropPreservesSplittedStateOnPostSwitchDropCollection(t *testing.T) {
+	const src = "p0_1v0"
+	const tgt = "p1_1v1"
+
+	// 1. Post-switch DropCollection on split source (SwitchTimeTick > 0) preserves VCHANNEL_STATE_SPLITTED.
+	postSwitchView := NewVChannelViewFromMeta(&streamingpb.VChannelMeta{
+		Vchannel:           src,
+		State:              streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_FENCED,
+		CheckpointTimeTick: 30,
+		CollectionInfo: &streamingpb.CollectionInfoOfVChannel{
+			CollectionId: 1,
+			Partitions:   []*streamingpb.PartitionInfoOfVChannel{{PartitionId: 10, State: streamingpb.PartitionState_PARTITION_STATE_NORMAL}},
+			Schemas:      []*streamingpb.CollectionSchemaOfVChannel{{Schema: &schemapb.CollectionSchema{Name: "c"}, State: streamingpb.VChannelSchemaState_VCHANNEL_SCHEMA_STATE_NORMAL, CheckpointTimeTick: 1}},
+		},
+		Split: &streamingpb.VChannelSplitState{
+			SplitTaskId:     7,
+			SourceVchannel:  src,
+			TargetVchannels: []string{tgt, "p2_1v2"},
+			SwitchTimeTick:  30,
+		},
+	})
+	dropMsg := message.NewDropCollectionMessageBuilderV1().WithVChannel(src).
+		WithHeader(&message.DropCollectionMessageHeader{CollectionId: 1}).
+		WithBody(&message.DropCollectionRequest{}).
+		MustBuildMutable().WithTimeTick(45).IntoImmutableMessage(walimplstest.NewTestMessageID(45))
+	require.True(t, postSwitchView.ObserveDropCollectionMessageV1(message.MustAsImmutableDropCollectionMessageV1(dropMsg)))
+	postSwitchView.CompleteDrop(45)
+	require.Equal(t, streamingpb.VChannelState_VCHANNEL_STATE_SPLITTED, postSwitchView.AssignmentMeta().GetState())
+	require.EqualValues(t, 30, postSwitchView.AssignmentMeta().GetSplit().GetSwitchTimeTick())
+	require.True(t, metautil.IsRetiredSplitSource(postSwitchView.AssignmentMeta()))
+
+	// 2. Pre-switch DropCollection on split source (SwitchTimeTick == 0) transitions to VCHANNEL_STATE_TOMBSTONED.
+	preSwitchView := NewVChannelViewFromMeta(&streamingpb.VChannelMeta{
+		Vchannel:           src,
+		State:              streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_SOURCE_PREPARING,
+		CheckpointTimeTick: 20,
+		CollectionInfo:     &streamingpb.CollectionInfoOfVChannel{CollectionId: 1},
+		Split: &streamingpb.VChannelSplitState{
+			SplitTaskId:     7,
+			SourceVchannel:  src,
+			TargetVchannels: []string{tgt, "p2_1v2"},
+			SwitchTimeTick:  0,
+		},
+	})
+	require.True(t, preSwitchView.ObserveDropCollectionMessageV1(message.MustAsImmutableDropCollectionMessageV1(dropMsg)))
+	preSwitchView.CompleteDrop(45)
+	require.Equal(t, streamingpb.VChannelState_VCHANNEL_STATE_TOMBSTONED, preSwitchView.AssignmentMeta().GetState())
+
+	// 3. Post-switch DropCollection on a split TARGET (SourceVchannel != Vchannel) transitions to VCHANNEL_STATE_TOMBSTONED.
+	targetView := NewVChannelViewFromMeta(&streamingpb.VChannelMeta{
+		Vchannel:           tgt,
+		State:              streamingpb.VChannelState_VCHANNEL_STATE_NORMAL,
+		CheckpointTimeTick: 35,
+		CollectionInfo:     &streamingpb.CollectionInfoOfVChannel{CollectionId: 1},
+		Split: &streamingpb.VChannelSplitState{
+			SplitTaskId:     7,
+			SourceVchannel:  src,
+			TargetVchannels: []string{tgt, "p2_1v2"},
+			SwitchTimeTick:  30,
+		},
+	})
+	tgtDrop := message.NewDropCollectionMessageBuilderV1().WithVChannel(tgt).
+		WithHeader(&message.DropCollectionMessageHeader{CollectionId: 1}).
+		WithBody(&message.DropCollectionRequest{}).
+		MustBuildMutable().WithTimeTick(50).IntoImmutableMessage(walimplstest.NewTestMessageID(50))
+	require.True(t, targetView.ObserveDropCollectionMessageV1(message.MustAsImmutableDropCollectionMessageV1(tgtDrop)))
+	targetView.CompleteDrop(50)
+	require.Equal(t, streamingpb.VChannelState_VCHANNEL_STATE_TOMBSTONED, targetView.AssignmentMeta().GetState())
 }

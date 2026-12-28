@@ -23,6 +23,7 @@ import (
 	"net/http"
 	"os"
 	"path"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -250,9 +251,17 @@ func TestLiveSplitHNSWIndexOnline(t *testing.T) {
 				continue
 			}
 			var hits []object
-			if json.Unmarshal(raw, &hits) == nil && len(hits) == 1 {
-				readOK.Add(1)
+			if decErr := json.Unmarshal(raw, &hits); decErr != nil {
+				readErrs.Add(1)
+				t.Logf("concurrent HNSW search decode error: %v", decErr)
+				continue
 			}
+			if len(hits) != 1 || fmt.Sprint(hits[0]["id"]) != "1" {
+				readErrs.Add(1)
+				t.Logf("concurrent HNSW search unexpected hits: %v", hits)
+				continue
+			}
+			readOK.Add(1)
 		}
 	}()
 	go func() {
@@ -274,7 +283,7 @@ func TestLiveSplitHNSWIndexOnline(t *testing.T) {
 		}
 	}()
 
-	_ = c.await(t, 1, nil)
+	done := c.await(t, 1, nil)[0]
 	stopWork()
 	wg.Wait()
 
@@ -282,7 +291,7 @@ func TestLiveSplitHNSWIndexOnline(t *testing.T) {
 	require.Zero(t, writeErrs.Load(), "concurrent insert encountered errors during HNSW split")
 	require.Positive(t, readOK.Load())
 
-	modulus, _ := c.collectionRouting(t)
+	modulus, residuesByShard := c.collectionRouting(t)
 	require.EqualValues(t, 2, modulus)
 
 	count, err := c.query(ctx, "id >= 0", "count(*)")
@@ -294,19 +303,37 @@ func TestLiveSplitHNSWIndexOnline(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, deleted)
 
-	// Verify exact top-1 HNSW recall for probe vectors on both split targets.
-	raw, err := c.do(ctx, "entities/search", object{
-		"data":             [][]float32{makeVec(1)},
-		"annsField":        "vector",
-		"limit":            1,
-		"outputFields":     []string{"id"},
-		"consistencyLevel": "Strong",
-	}, "")
-	require.NoError(t, err)
-	var hits []object
-	require.NoError(t, json.Unmarshal(raw, &hits))
-	require.Len(t, hits, 1)
-	require.Equal(t, "1", fmt.Sprint(hits[0]["id"]))
+	// Verify exact top-1 HNSW recall for a surviving PK mapped to each of the 2 split target shards.
+	require.Len(t, done.TargetVchannels, 2)
+	for _, target := range done.TargetVchannels {
+		residues := residuesByShard[target]
+		require.NotEmpty(t, residues, "missing routing residues for split target %s", target)
+		probePK := -1
+		for candidate := 0; candidate < n; candidate++ {
+			if candidate == 5 {
+				continue
+			}
+			hash, hashErr := typeutil.Hash32Int64(int64(candidate))
+			require.NoError(t, hashErr)
+			if slices.Contains(residues, hash%modulus) {
+				probePK = candidate
+				break
+			}
+		}
+		require.GreaterOrEqual(t, probePK, 0, "no surviving PK mapped to split target %s", target)
+		raw, err := c.do(ctx, "entities/search", object{
+			"data":             [][]float32{makeVec(probePK)},
+			"annsField":        "vector",
+			"limit":            1,
+			"outputFields":     []string{"id"},
+			"consistencyLevel": "Strong",
+		}, "")
+		require.NoError(t, err)
+		var hits []object
+		require.NoError(t, json.Unmarshal(raw, &hits))
+		require.Len(t, hits, 1)
+		require.Equal(t, strconv.Itoa(probePK), fmt.Sprint(hits[0]["id"]), "top-1 HNSW recall mismatch on target %s", target)
+	}
 }
 
 func TestLiveSplitPKIndexMutualExclusion(t *testing.T) {

@@ -195,3 +195,88 @@ func (r *cancelOnPollResolver) RefreshVChannels(context.Context, int64) ([]strin
 	r.onPoll()
 	return r.vchannels, nil
 }
+
+func TestAdaptiveShardCancelsHangingSiblingOnReadTopologyChanged(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	primaryEntered := make(chan struct{})
+	primaryCanceled := make(chan struct{})
+	planner := &adaptiveTestPlanner{plan: func(pCtx context.Context, shard qviews.ShardID, req *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
+		if shard.VChannel == "S" && shard.ReplicaID == 2 {
+			select {
+			case <-primaryEntered:
+			case <-pCtx.Done():
+				return nil, pCtx.Err()
+			}
+			return nil, viewerror.NewViewInvalidated("source retired during hedge")
+		}
+		plan := adaptiveTestPlan(shard)
+		if req.GetLegacyRetrieveRequest() != nil {
+			plan.Primary.Plan.Request = &viewpb.QueryPlan_LegacyRetrieveRequest{LegacyRetrieveRequest: req.GetLegacyRetrieveRequest()}
+		}
+		return plan, nil
+	}}
+	workers := &legacyServiceClient{
+		searchOnView: func(wCtx context.Context, _ qviews.WorkNode, req *viewpb.SearchOnViewRequest) (*viewpb.SearchOnViewResponse, error) {
+			if req.GetShardId().GetVchannel() == "S" && req.GetShardId().GetReplicaId() == 1 {
+				close(primaryEntered)
+				<-wCtx.Done()
+				close(primaryCanceled)
+				return nil, wCtx.Err()
+			}
+			return &viewpb.SearchOnViewResponse{LegacyResults: &internalpb.SearchResults{Status: merr.Success(), NumQueries: 1}}, nil
+		},
+	}
+
+	directory := &splitReadResolver{
+		legacyResolver: legacyResolver{vchannels: []string{"S"}},
+		fresh:          []string{"T1", "T2"},
+	}
+	client := newLegacyClient(ViewQueryClientConfig{ReplicaSelection: adaptiveTestConfig, MaxRetries: 3}, planner, workers, directory)
+	// Force first draw on "S" to select Replica 1 so Replica 2 runs as the hedge.
+	for i := range client.shardClient.selection.shards {
+		client.shardClient.selection.shards[i].rng.Seed(2)
+	}
+	client.shardClient.replicas.channels["S"] = &replicaRoute{
+		changed:  make(chan struct{}),
+		snapshot: qviews.ReplicaSnapshot{Valid: true, Replicas: []qviews.Replica{{ReplicaID: 1}, {ReplicaID: 2}}},
+	}
+	for _, ch := range []string{"T1", "T2"} {
+		client.shardClient.replicas.channels[ch] = &replicaRoute{
+			changed:  make(chan struct{}),
+			snapshot: qviews.ReplicaSnapshot{Valid: true, Replicas: []qviews.Replica{{ReplicaID: 1}}},
+		}
+	}
+
+	res, err := client.Search(ctx, &LegacySearchRequest{
+		Req: &internalpb.SearchRequest{CollectionID: 100, Nq: 1, Topk: 1, ConsistencyLevel: commonpb.ConsistencyLevel_Strong},
+	})
+	require.NoError(t, err)
+
+	select {
+	case <-primaryCanceled:
+	case <-time.After(time.Second):
+		t.Fatal("expected hanging sibling on retired S to be canceled promptly via roundCtx")
+	}
+	require.NoError(t, ctx.Err(), "caller ctx must remain active")
+
+	var channels []string
+	for _, p := range res.GetPlans() {
+		channels = append(channels, p.ShardID.VChannel)
+	}
+	require.ElementsMatch(t, []string{"T1", "T2"}, channels)
+
+	// Verify canceled sibling did not leak inflight count or penalize Replica 1 failures.
+	key := replicaPolicyKey{channel: "S", class: "search/Strong"}
+	shard := client.shardClient.selection.shardFor(key)
+	require.Eventually(t, func() bool {
+		shard.mu.Lock()
+		defer shard.mu.Unlock()
+		stats := shard.keys[key]
+		return stats != nil && stats.replicas[1].inflight == 0 && stats.replicas[2].inflight == 0
+	}, time.Second, time.Millisecond)
+	shard.mu.Lock()
+	require.Zero(t, shard.keys[key].replicas[1].failures)
+	shard.mu.Unlock()
+}

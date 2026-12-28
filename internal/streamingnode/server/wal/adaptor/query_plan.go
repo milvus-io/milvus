@@ -437,8 +437,12 @@ func (w *walAdaptorImpl) resolveBarrierMVCC(ctx context.Context, vchannel string
 	if barrier == 0 {
 		return nil, viewerror.NewUnknownError("query barrier timestamp is zero")
 	}
-	current, ready := w.param.MVCCManager.QueryMVCC().SnapshotAt(vchannel, barrier)
+	manager := w.param.MVCCManager.QueryMVCC()
+	current, ready := manager.SnapshotAt(vchannel, barrier)
 	if ready {
+		if manager.ReadsFenced(vchannel) {
+			return nil, viewerror.NewSplitReadFenced(vchannel)
+		}
 		if current.GrowingTimetick == 0 && current.TransformingTimetick == 0 {
 			return nil, viewerror.NewViewNotFound("query mvcc for vchannel %s is unavailable", vchannel)
 		}
@@ -459,6 +463,18 @@ func (w *walAdaptorImpl) resolveBarrierMVCC(ctx context.Context, vchannel string
 			return nil, viewerror.NewOnShutdownError("query barrier WAL is unavailable")
 		}
 		return nil, err
+	}
+	if manager.ReadsFenced(vchannel) {
+		return nil, viewerror.NewSplitReadFenced(vchannel)
+	}
+	if current, ready := manager.SnapshotAt(vchannel, barrier); ready {
+		if current.GrowingTimetick == 0 && current.TransformingTimetick == 0 {
+			return nil, viewerror.NewViewNotFound("query mvcc for vchannel %s is unavailable", vchannel)
+		}
+		return &viewpb.QueryPlanMVCC{
+			GrowingTimetick:      current.GrowingTimetick,
+			TransformingTimetick: current.TransformingTimetick,
+		}, nil
 	}
 	return &viewpb.QueryPlanMVCC{GrowingTimetick: barrier, TransformingTimetick: barrier}, nil
 }

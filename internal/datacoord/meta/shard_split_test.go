@@ -30,6 +30,7 @@ import (
 	"github.com/milvus-io/milvus/internal/metastore"
 	catalogkv "github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
 	"github.com/milvus-io/milvus/internal/mocks/mock_metastore"
+	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
@@ -195,12 +196,192 @@ func TestShardSplitPrewarmSwitchDrainAndRetention(t *testing.T) {
 func TestShardSplitMembershipRejectsInvalidInputs(t *testing.T) {
 	task := &datapb.ShardSplitTaskInfo{SourceVchannel: "s", TargetVchannels: []string{"a", "b"}, SwitchTimeTick: 30}
 	view := &viewpb.DataViewOfCollection{Shards: []*viewpb.DataViewOfShard{{Vchannel: "s", GrowingTransformStartAfterTimetick: 30, Partitions: []*viewpb.DataViewOfPartition{{PartitionId: 7, SegmentIds: []int64{1}, SegmentManifestVersions: []int64{1}, SegmentTransformStartAfterTimeticks: []uint64{20}}}}}}
-	source := map[int64]*SegmentInfo{1: NewSegmentInfo(&datapb.SegmentInfo{ID: 1, SplitTargetVchannel: "unknown", TransformStartAfterTimetick: 30})}
+	source := map[int64]*SegmentInfo{1: NewSegmentInfo(&datapb.SegmentInfo{ID: 1, State: commonpb.SegmentState_Flushed, SplitTargetVchannel: "unknown", TransformStartAfterTimetick: 30})}
+	lookup := func(m map[int64]*SegmentInfo) func(int64) *SegmentInfo {
+		return func(id int64) *SegmentInfo { return m[id] }
+	}
 	require.Error(t, prepareSplitMembership(view, task, nil, 0, 0))
-	require.Error(t, prepareSplitMembership(view, task, source, 0, 0))
+	require.Error(t, prepareSplitMembership(view, task, lookup(source), 0, 0))
 	require.Error(t, prepareSplitMembership(&viewpb.DataViewOfCollection{}, task, nil, 30, 35))
 	view.Shards = append(view.Shards, &viewpb.DataViewOfShard{Vchannel: "a"})
 	require.Error(t, prepareSplitMembership(view, task, nil, 0, 0))
+}
+
+func TestShardSplitManifestVersionRefreshAndPartitionStatsZero(t *testing.T) {
+	ctx := t.Context()
+	m, task := splitFixture(t)
+	mp := func(id, ver int64) string {
+		return packed.MarshalManifestPath(fmt.Sprintf("files/insert_log/19/7/%d", id), ver)
+	}
+
+	// Set PartitionStatsVersion on source DataView partition to ensure prewarm/switch do NOT copy it,
+	// and advance Segment 31's ManifestPath in SegmentMeta from v2 -> v5 (and TransformStart 45 -> 48)
+	// before PublishShardSplitPrewarm runs.
+	_, next, commit, abort, _, err := m.DataViewManager.BeginSplitViewUpdate(ctx, 19)
+	require.NoError(t, err)
+	for _, sh := range next.GetShards() {
+		if sh.GetVchannel() == "s" && len(sh.GetPartitions()) > 0 {
+			sh.Partitions[0].PartitionStatsVersion = 999
+		}
+	}
+	require.NoError(t, commit())
+	abort()
+
+	s31 := m.Segments.GetSegment(31).Clone()
+	s31.ManifestPath = mp(31, 5)
+	s31.TransformStartAfterTimetick = 48
+	require.NoError(t, m.Catalog.Update(ctx, metastore.UpdateSegment(s31.SegmentInfo)))
+	m.Segments.PublishSegments([]*SegmentInfo{s31})
+
+	// Malformed ManifestPath, negative manifest version, and regressing manifest version (v1 < stored v2) must fail cleanly.
+	s32Corrupt := m.Segments.GetSegment(32).Clone()
+	s32Corrupt.ManifestPath = "not-a-valid-manifest-json"
+	m.Segments.PublishSegments([]*SegmentInfo{s32Corrupt})
+	_, err = m.PublishShardSplitPrewarm(ctx, task)
+	require.ErrorIs(t, err, merr.ErrStorage)
+
+	s32Neg := m.Segments.GetSegment(32).Clone()
+	s32Neg.ManifestPath = mp(32, -1)
+	m.Segments.PublishSegments([]*SegmentInfo{s32Neg})
+	_, err = m.PublishShardSplitPrewarm(ctx, task)
+	require.ErrorIs(t, err, merr.ErrDataIntegrity)
+
+	s32Bad := m.Segments.GetSegment(32).Clone()
+	s32Bad.ManifestPath = mp(32, 1)
+	m.Segments.PublishSegments([]*SegmentInfo{s32Bad})
+	_, err = m.PublishShardSplitPrewarm(ctx, task)
+	require.ErrorIs(t, err, merr.ErrDataIntegrity)
+	// Restore s32 with empty ManifestPath (keeps stored version 2).
+	s32 := s32Bad.Clone()
+	s32.ManifestPath = ""
+	m.Segments.PublishSegments([]*SegmentInfo{s32})
+
+	_, err = m.PublishShardSplitPrewarm(ctx, task)
+	require.NoError(t, err)
+	ref, err := m.DataViewManager.Latest(ctx, 19)
+	require.NoError(t, err)
+	for _, sh := range ref.DataView().GetShards() {
+		if sh.GetVchannel() == "a" {
+			require.Zero(t, sh.GetPartitions()[0].GetPartitionStatsVersion())
+			require.Equal(t, []int64{5}, sh.GetPartitions()[0].GetSegmentManifestVersions())
+			require.Equal(t, []uint64{48}, sh.GetPartitions()[0].GetSegmentTransformStartAfterTimeticks())
+		}
+		if sh.GetVchannel() == "b" {
+			require.Zero(t, sh.GetPartitions()[0].GetPartitionStatsVersion())
+			require.Equal(t, []int64{2}, sh.GetPartitions()[0].GetSegmentManifestVersions())
+		}
+	}
+	ref.Deref()
+
+	// AdvanceSplitSourceTransformStart with SwitchTimeTick == 0 is a no-op.
+	require.NoError(t, m.AdvanceSplitSourceTransformStart(ctx, task))
+
+	// Switch to Draining, then simulate L0 delete compaction bumping Segment 31's manifest to v9
+	// in SegmentMeta before async RecomputeDataView drains, and verify FinishShardSplitDrain
+	// publishes v9 immediately alongside SplitSource=nil!
+	activating := proto.CloneOf(task)
+	activating.State = datapb.ShardSplitTaskState_ShardSplitSwitching
+	require.NoError(t, m.SaveShardSplitTask(ctx, task, activating))
+	require.NoError(t, m.SwitchShardSplitView(ctx, activating, 60, 65))
+	draining, err := m.ActiveShardSplit(ctx, 19)
+	require.NoError(t, err)
+
+	// Exercise idempotent post-switch prepareSplitMembership replay (source == nil, switching == true).
+	switchedRef, err := m.DataViewManager.Latest(ctx, 19)
+	require.NoError(t, err)
+	switchedClone := proto.CloneOf(switchedRef.DataView())
+	switchedRef.Deref()
+	s31v7 := m.Segments.GetSegment(31).Clone()
+	s31v7.ManifestPath = mp(31, 7)
+	m.Segments.PublishSegments([]*SegmentInfo{s31v7})
+	require.ErrorIs(t, prepareSplitMembership(proto.CloneOf(switchedClone), draining, nil, 60, 65), merr.ErrServiceNotReady)
+	require.NoError(t, prepareSplitMembership(switchedClone, draining, m.Segments.GetSegment, 60, 65))
+	for _, sh := range switchedClone.GetShards() {
+		if sh.GetVchannel() == "a" {
+			require.Equal(t, []int64{7}, sh.GetPartitions()[0].GetSegmentManifestVersions())
+		}
+	}
+
+	// Unhealthy/dropped published target segment, invalid SplitTargetVchannel on draining segment,
+	// or corrupt ManifestPath on published target segment block FinishShardSplitDrain cleanly.
+	s31BadTarget := m.Segments.GetSegment(31).Clone()
+	s31BadTarget.SplitTargetVchannel = "not-a-target"
+	m.Segments.PublishSegments([]*SegmentInfo{s31BadTarget})
+	require.ErrorIs(t, m.FinishShardSplitDrain(ctx, draining), merr.ErrDataIntegrity)
+	s31FixTarget := s31BadTarget.Clone()
+	s31FixTarget.SplitTargetVchannel = "a"
+	m.Segments.PublishSegments([]*SegmentInfo{s31FixTarget})
+
+	s32Dropped := m.Segments.GetSegment(32).Clone()
+	s32Dropped.State = commonpb.SegmentState_Dropped
+	m.Segments.PublishSegments([]*SegmentInfo{s32Dropped})
+	require.ErrorIs(t, m.FinishShardSplitDrain(ctx, draining), merr.ErrServiceNotReady)
+	s32CorruptDrain := s32.Clone()
+	s32CorruptDrain.ManifestPath = "corrupt-manifest"
+	m.Segments.PublishSegments([]*SegmentInfo{s32CorruptDrain})
+	require.ErrorIs(t, m.FinishShardSplitDrain(ctx, draining), merr.ErrStorage)
+	m.Segments.PublishSegments([]*SegmentInfo{s32})
+
+	s31v9 := m.Segments.GetSegment(31).Clone()
+	s31v9.ManifestPath = mp(31, 9)
+	require.NoError(t, m.Catalog.Update(ctx, metastore.UpdateSegment(s31v9.SegmentInfo)))
+	m.Segments.PublishSegments([]*SegmentInfo{s31v9})
+
+	// AdvanceSplitSourceTransformStart advances segments once, and second call is a no-op (len(actions) == 0).
+	require.NoError(t, m.AdvanceSplitSourceTransformStart(ctx, draining))
+	require.NoError(t, m.AdvanceSplitSourceTransformStart(ctx, draining))
+
+	changed, err := m.TryFinishShardSplitDrain(ctx, draining)
+	require.NoError(t, err)
+	require.True(t, changed)
+	// Evict in-memory activeShardSplits entry so priorSplitTaskForTransitionLocked exercises catalog fallback,
+	// and verify idempotent retry with stale draining still returns changed == false.
+	m.activeShardSplits.Delete(int64(19))
+	changedAgain, err := m.TryFinishShardSplitDrain(ctx, draining)
+	require.NoError(t, err)
+	require.False(t, changedAgain)
+	// After drain rewrote InsertChannel to targets, AdvanceSplitSourceTransformStart sees len(ids) == 0.
+	require.NoError(t, m.AdvanceSplitSourceTransformStart(ctx, draining))
+
+	ref, err = m.DataViewManager.Latest(ctx, 19)
+	require.NoError(t, err)
+	defer ref.Deref()
+	for _, sh := range ref.DataView().GetShards() {
+		if sh.GetVchannel() == "a" {
+			require.Nil(t, sh.GetSplitSource())
+			require.Equal(t, []int64{9}, sh.GetPartitions()[0].GetSegmentManifestVersions())
+		}
+	}
+
+	// Exercise terminal GetShardSplitTask fallback in priorSplitTaskForTransitionLocked after ShardSplitDone.
+	retiring, err := m.ActiveShardSplit(ctx, 19)
+	require.NoError(t, err)
+	done := proto.CloneOf(retiring)
+	done.State = datapb.ShardSplitTaskState_ShardSplitDone
+	doneChanged, err := m.TrySaveShardSplitTask(ctx, retiring, done)
+	require.NoError(t, err)
+	require.True(t, doneChanged)
+	doneReplay, err := m.TrySaveShardSplitTask(ctx, retiring, done)
+	require.NoError(t, err)
+	require.False(t, doneReplay)
+
+	// Guard checks for TryDropUnbroadcastShardSplit on nil/non-unbroadcast states and non-ShardSplitCatalog Meta.
+	droppedNil, err := m.TryDropUnbroadcastShardSplit(ctx, nil)
+	require.NoError(t, err)
+	require.False(t, droppedNil)
+	droppedDraining, err := m.TryDropUnbroadcastShardSplit(ctx, draining)
+	require.NoError(t, err)
+	require.False(t, droppedDraining)
+
+	unimplMeta := &Meta{}
+	_, err = unimplMeta.TrySaveShardSplitTask(ctx, nil, task)
+	require.ErrorIs(t, err, merr.ErrServiceUnimplemented)
+	_, err = unimplMeta.TrySwitchShardSplitView(ctx, task, 60, 65)
+	require.ErrorIs(t, err, merr.ErrServiceUnimplemented)
+	_, err = unimplMeta.TryFinishShardSplitDrain(ctx, draining)
+	require.ErrorIs(t, err, merr.ErrServiceUnimplemented)
+	_, err = unimplMeta.TryDropUnbroadcastShardSplit(ctx, &datapb.ShardSplitTaskInfo{CollectionId: 19, TaskId: 1, State: datapb.ShardSplitTaskState_ShardSplitPreparing})
+	require.ErrorIs(t, err, merr.ErrServiceUnimplemented)
 }
 
 func TestShardSplitIncomingTargetAndAdmission(t *testing.T) {

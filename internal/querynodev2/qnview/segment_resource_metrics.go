@@ -40,7 +40,8 @@ func (m *SegmentResourceManager) SegmentMetrics(collectionID, nodeID int64) []*m
 	byID := make(map[int64]*metricsinfo.Segment)
 	type storageGroupKey struct {
 		segmentID int64
-		owner     *segmentBase
+		group     uint64
+		unshared  *segmentBase
 	}
 	groupMem := make(map[storageGroupKey]int64)
 	for _, pinned := range bases {
@@ -59,12 +60,12 @@ func (m *SegmentResourceManager) SegmentMetrics(collectionID, nodeID int64) []*m
 			byID[s.ID()] = item
 		}
 		// Distinct physical bases add their memory, while zero-copy split bases
-		// sharing the same native storage owner deduplicate native MemSize.
-		owner := pinned.base.storageOwner
-		if owner == nil {
-			owner = pinned.base
+		// sharing the same storageGroup deduplicate native MemSize without
+		// retaining retired source segmentBase structs in memory.
+		gkey := storageGroupKey{segmentID: s.ID(), group: pinned.base.storageGroup}
+		if gkey.group == 0 {
+			gkey.unshared = pinned.base
 		}
-		gkey := storageGroupKey{segmentID: s.ID(), owner: owner}
 		mem := s.MemSize()
 		if prev, seen := groupMem[gkey]; !seen {
 			groupMem[gkey] = mem

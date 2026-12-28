@@ -97,7 +97,6 @@ func (b *ServerBuilder) Build() *Server {
 		resource.OptPKIndexManager(pkindexMgr),
 		resource.OptMixCoordClient(b.mixc),
 		resource.OptStreamingNodeCatalog(streamingnode.NewCataLog(b.kv)),
-		resource.OptMetaKV(b.kv),
 	)
 	s := &Server{
 		session:               b.session,

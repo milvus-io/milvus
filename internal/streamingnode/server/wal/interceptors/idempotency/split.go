@@ -123,14 +123,8 @@ func (impl *idempotencyInterceptor) activateSplit(ctx context.Context, msg messa
 	}
 	h.SwitchTimeTick = switchTick
 	m.OverwriteHeader(h)
-	if replicated {
-		if msg.BarrierTimeTick() < switchTick {
-			msg.WithBarrierTimeTick(switchTick)
-		}
-	} else if msg.BarrierTimeTick() == 0 {
-		msg.WithBarrierTimeTick(switchTick)
-	} else if msg.BarrierTimeTick() < switchTick {
-		return nil, status.NewInner("activation timestamp lower bound precedes local switch tick %d", switchTick)
+	if msg.BarrierTimeTick() < switchTick {
+		msg.OverwriteBarrierTimeTick(switchTick)
 	}
 	return appendOp(ctx, msg)
 }
@@ -144,6 +138,19 @@ func validateSplitAdmission(msg message.MutableMessage, state splitstate.State) 
 	case message.MessageTypeInsert, message.MessageTypeUpsert, message.MessageTypeDelete:
 		_, err := splitstate.Target(state, msg.VChannel(), message.SplitTargetOf(msg), msg.ReplicateHeader() != nil)
 		return err
+	case message.MessageTypeUpdate:
+		effective := state.EffectiveState()
+		switch effective {
+		case streamingpb.VChannelState_VCHANNEL_STATE_NORMAL:
+			if message.SplitTargetOf(msg) != nil {
+				return status.NewRoutingStale("unexpected split target for shard %s", msg.VChannel())
+			}
+			return nil
+		case streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_SOURCE_PREPARING:
+			return status.NewRoutingStale("update is not supported while shard %s is %s", msg.VChannel(), effective)
+		default:
+			return status.NewShardFenced("shard %s is %s", msg.VChannel(), effective)
+		}
 	case message.MessageTypeManualFlush:
 		return nil
 	case message.MessageTypeCreateSegment, message.MessageTypeBeginTxn, message.MessageTypeCommitTxn:

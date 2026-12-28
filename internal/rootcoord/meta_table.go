@@ -1609,7 +1609,14 @@ func (mt *MetaTable) GetPChannelInfo(ctx context.Context, pchannel string) *root
 			// streamingnode will get the dropping collection and drop it before streaming arch enabled.
 			continue
 		}
-		if idx := lo.IndexOf(collInfo.PhysicalChannelNames, pchannel); idx >= 0 {
+		for idx, pch := range collInfo.PhysicalChannelNames {
+			if pch != pchannel || idx >= len(collInfo.VirtualChannelNames) {
+				continue
+			}
+			vchannel := collInfo.VirtualChannelNames[idx]
+			if shard := collInfo.ShardInfos[vchannel]; shard != nil && shard.State == pb.ShardState_ShardRetired {
+				continue
+			}
 			partitions := make([]*rootcoordpb.PartitionInfoOnPChannel, 0, len(collInfo.Partitions))
 			for _, part := range collInfo.Partitions {
 				partitions = append(partitions, &rootcoordpb.PartitionInfoOnPChannel{
@@ -1619,9 +1626,10 @@ func (mt *MetaTable) GetPChannelInfo(ctx context.Context, pchannel string) *root
 			resp.Collections = append(resp.Collections, &rootcoordpb.CollectionInfoOnPChannel{
 				CollectionId: collInfo.CollectionID,
 				Partitions:   partitions,
-				Vchannel:     collInfo.VirtualChannelNames[idx],
+				Vchannel:     vchannel,
 				State:        collInfo.State,
 			})
+			break
 		}
 	}
 	return resp

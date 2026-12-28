@@ -13,10 +13,12 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	etcdkv "github.com/milvus-io/milvus/internal/kv/etcd"
 	"github.com/milvus-io/milvus/internal/metastore"
+	"github.com/milvus-io/milvus/internal/metastore/kv/streamingcoord"
 	kvfactory "github.com/milvus-io/milvus/internal/util/dependency/kv"
 	"github.com/milvus-io/milvus/pkg/v3/kv/predicates"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 )
 
 // Interrupt every transaction boundary, then reopen the catalog as a new owner.
@@ -212,5 +214,110 @@ func TestLegacyMigrationPublishesCheckpointAfterComponentBatches(t *testing.T) {
 			require.NoError(t, err)
 			require.Len(t, segments, 3)
 		})
+	}
+}
+
+func TestRetiredSplitSourceCompactionChunkedFallbackNeverOrphansUncompactedBase(t *testing.T) {
+	const vc = "p1_10v0"
+	for _, replicaGC := range []bool{false, true} {
+		// 1 VChannelBaseMetas save + 2 RemovedVChannelSchemas deletes (+ 1 ConsumeCheckpoint save on writer path).
+		totalBatches := 4
+		if replicaGC {
+			totalBatches = 3
+		}
+		for completed := 0; completed <= totalBatches; completed++ {
+			t.Run(fmt.Sprintf("replicaGC=%t/completed=%d", replicaGC, completed), func(t *testing.T) {
+				ctx := t.Context()
+				client, _ := kvfactory.GetEtcdAndPath()
+				store := etcdkv.NewEtcdKV(client, "retired-split-chunked-"+uuid.NewString())
+				t.Cleanup(func() { require.NoError(t, store.RemoveWithPrefix(context.Background(), "")) })
+
+				if replicaGC {
+					topo := streamingcoord.NewReplicaTopologyCatalog(store)
+					require.NoError(t, topo.Save(ctx, nil, &streamingpb.WALReplicaTopology{Pchannel: "p1", Revision: 5}))
+				}
+
+				catalog := claimWriter(t, NewCataLog(store), "p1", 1)
+				cp1 := &streamingpb.WALCheckpoint{TimeTick: 100, Term: 1}
+				initial := &streamingpb.VChannelMeta{
+					Vchannel:           vc,
+					State:              streamingpb.VChannelState_VCHANNEL_STATE_SPLITTED,
+					CheckpointTimeTick: 100,
+					CollectionInfo: &streamingpb.CollectionInfoOfVChannel{
+						CollectionId: 10,
+						Partitions: []*streamingpb.PartitionInfoOfVChannel{
+							{PartitionId: 100, State: streamingpb.PartitionState_PARTITION_STATE_NORMAL},
+						},
+						Schemas: []*streamingpb.CollectionSchemaOfVChannel{
+							{CheckpointTimeTick: 10, Schema: &schemapb.CollectionSchema{Version: 1}, State: streamingpb.VChannelSchemaState_VCHANNEL_SCHEMA_STATE_NORMAL},
+							{CheckpointTimeTick: 50, Schema: &schemapb.CollectionSchema{Version: 2}, State: streamingpb.VChannelSchemaState_VCHANNEL_SCHEMA_STATE_NORMAL},
+						},
+					},
+					Split: &streamingpb.VChannelSplitState{
+						SplitTaskId:    7,
+						SourceVchannel: vc,
+						SwitchTimeTick: 80,
+					},
+				}
+				require.NoError(t, catalog.SaveRecoverySnapshot(ctx, "p1", &metastore.WALRecoverySnapshot{
+					ConsumeCheckpoint: cp1,
+					VChannels:         map[string]*streamingpb.VChannelMeta{vc: initial},
+				}))
+
+				compactBase := proto.CloneOf(initial)
+				compactBase.CollectionInfo.Partitions = nil
+				compactBase.CollectionInfo.Schemas = nil
+				compaction := &metastore.WALRecoverySnapshot{
+					VChannelBaseMetas:      map[string]*streamingpb.VChannelMeta{vc: compactBase},
+					RemovedVChannelSchemas: map[string][]uint64{vc: {10, 50}},
+				}
+				if replicaGC {
+					compaction.CleanupRevision = 5
+				} else {
+					compaction.ConsumeCheckpoint = &streamingpb.WALCheckpoint{TimeTick: 120, Term: 1}
+				}
+
+				limitPatch := mockey.Mock(mockey.GetMethod(store, "MaxTxnOps")).Return(1).Build()
+				defer limitPatch.UnPatch()
+
+				calls := 0
+				failure := merr.WrapErrIoFailedReason("interrupted retired split compaction")
+				var write func(*recoverySnapshotKV, context.Context, map[string]string, []string, ...predicates.Predicate) error
+				patch := mockey.Mock((*recoverySnapshotKV).MultiSaveAndRemove).Origin(&write).To(
+					func(k *recoverySnapshotKV, ctx context.Context, saves map[string]string, removes []string, preds ...predicates.Predicate) error {
+						calls++
+						if calls > completed {
+							return failure
+						}
+						return write(k, ctx, saves, removes, preds...)
+					}).Build()
+				err := catalog.SaveRecoverySnapshot(ctx, "p1", compaction)
+				patch.UnPatch()
+				if completed < totalBatches {
+					require.ErrorIs(t, err, failure)
+				} else {
+					require.NoError(t, err)
+				}
+
+				// At EVERY crash point, ListVChannel MUST succeed without ErrDataIntegrity.
+				reopened := claimWriter(t, NewCataLog(store), "p1", 2)
+				channels, listErr := reopened.ListVChannel(ctx, "p1")
+				require.NoError(t, listErr)
+				require.Len(t, channels, 1)
+				if completed >= 3 {
+					require.True(t, metautil.IsCompactSplitTombstone(channels[0]))
+				}
+
+				// Retrying the compaction to completion leaves a clean compact split tombstone.
+				if !replicaGC {
+					compaction.ConsumeCheckpoint.Term = 2
+				}
+				require.NoError(t, reopened.SaveRecoverySnapshot(ctx, "p1", compaction))
+				channels, listErr = reopened.ListVChannel(ctx, "p1")
+				require.NoError(t, listErr)
+				require.Len(t, channels, 1)
+				require.True(t, metautil.IsCompactSplitTombstone(channels[0]))
+			})
+		}
 	}
 }

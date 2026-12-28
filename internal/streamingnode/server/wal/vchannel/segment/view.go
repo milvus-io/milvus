@@ -763,6 +763,14 @@ func (info *SegmentView) TombstonedCleanupReady(physicalTimeTick uint64) bool {
 	return info.tombstonedCleanupReadyLocked(physicalTimeTick)
 }
 
+// HasSplitTarget reports whether this segment was allocated on a split source
+// for a target shard without cloning SegmentAssignmentMeta.
+func (info *SegmentView) HasSplitTarget() bool {
+	info.mu.Lock()
+	defer info.mu.Unlock()
+	return info.meta.GetSplitTargetVchannel() != ""
+}
+
 func (info *SegmentView) tombstonedCleanupReadyLocked(physicalTimeTick uint64) bool {
 	checkpointTimeTick := info.meta.GetCheckpointTimeTick()
 	return info.meta.GetState() == streamingpb.SegmentAssignmentState_SEGMENT_ASSIGNMENT_STATE_TOMBSTONED &&

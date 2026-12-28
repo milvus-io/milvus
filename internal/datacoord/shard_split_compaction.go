@@ -176,8 +176,9 @@ func (s *Server) compactMixedSourceSegments(ctx context.Context, t *datapb.Shard
 	const maxUnsortedSegs = 128
 
 	type bucketKey struct {
-		partition int64
-		sorted    bool
+		partition         int64
+		sorted            bool
+		sortedByNamespace bool
 	}
 	var batches []splitBatch
 	byBucket := make(map[bucketKey]*splitBatch)
@@ -190,10 +191,16 @@ func (s *Server) compactMixedSourceSegments(ctx context.Context, t *datapb.Shard
 		}
 	}
 	for _, seg := range eligible {
-		k := bucketKey{partition: seg.GetPartitionID(), sorted: seg.GetIsSorted()}
+		k := bucketKey{
+			partition:         seg.GetPartitionID(),
+			sorted:            seg.GetIsSorted(),
+			sortedByNamespace: seg.GetIsSortedByNamespace(),
+		}
 		capSegs := maxUnsortedSegs
 		if k.sorted {
 			capSegs = maxSortedSegs
+		} else if k.sortedByNamespace {
+			capSegs = 1
 		}
 		segBytes := seg.GetSegmentSize()
 		segRows := seg.GetNumOfRows()
@@ -288,7 +295,6 @@ func (s *Server) drainSplitSource(ctx context.Context, t *datapb.ShardSplitTaskI
 	var l0 []int64
 	var partition int64
 	var target string
-	needCertificate := false
 	for _, seg := range s.sourceSegments(ctx, t) {
 		if seg.IsCompacting || seg.GetIsImporting() || excluded.Contain(seg.GetID()) || !meta.IsFlushState(seg.GetState()) {
 			return false, nil
@@ -305,14 +311,8 @@ func (s *Server) drainSplitSource(ctx context.Context, t *datapb.ShardSplitTaskI
 		if !slices.Contains(t.GetTargetVchannels(), seg.GetSplitTargetVchannel()) {
 			return false, merr.WrapErrDataIntegrityMsg("split %d reached draining with mixed segment %d", t.GetTaskId(), seg.GetID())
 		}
-		needCertificate = needCertificate || seg.GetTransformStartAfterTimetick() < tick
 	}
 	if len(l0) == 0 {
-		if needCertificate {
-			if err := s.meta.AdvanceSplitSourceTransformStart(ctx, t); err != nil {
-				return false, err
-			}
-		}
 		return true, nil
 	}
 	for _, tasks := range s.compactionTaskMeta.GetCompactionTasksByCollection(t.GetCollectionId()) {

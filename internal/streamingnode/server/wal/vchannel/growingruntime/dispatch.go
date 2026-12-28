@@ -2,6 +2,7 @@ package growingruntime
 
 import (
 	"context"
+	"math"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/storage"
@@ -33,6 +34,12 @@ func (r *Runtime) addSegment(segment *growingSegment) bool {
 }
 
 func (r *Runtime) attachSegmentLocked(segment *growingSegment) {
+	if segment.isFromSplitSource() {
+		r.hasSplitSource.Store(true)
+		if r.hasSplitSourceDrained {
+			segment.markSplitSourceDrained(r.splitSourceDrainedVersion)
+		}
+	}
 	if dv, ok := r.pendingSeals[segment.id()]; ok {
 		delete(r.pendingSeals, segment.id())
 		segment.markFlushed(0)
@@ -292,11 +299,20 @@ func (r *Runtime) markSegmentSealed(segmentID int64, sealedAt qviews.DataVersion
 		// Buffer early seal notifications by segmentID instead of fabricating a
 		// placeholder segment with partitionID 0 (which fails partitionLoaded(0)
 		// when partition-scoped loads are active).
+		if r.hasTruncateDataVersion && !sealedAt.GT(r.truncateDataVersion) &&
+			r.pendingSealsPrunableLocked(r.growingWatermark.Current(), r.splitSourceGrowingTimeTick.Load()) {
+			delete(r.pendingSeals, segmentID)
+			r.mu.Unlock()
+			return
+		}
 		if r.pendingSeals == nil {
 			r.pendingSeals = make(map[int64]qviews.DataVersion)
 		}
 		if prev, ok := r.pendingSeals[segmentID]; !ok || prev.GT(sealedAt) {
 			r.pendingSeals[segmentID] = sealedAt
+		}
+		if r.hasTruncateDataVersion && !r.pendingSeals[segmentID].GT(r.truncateDataVersion) {
+			r.hasPendingRelease.Store(true)
 		}
 		r.mu.Unlock()
 		return
@@ -324,6 +340,36 @@ func (r *Runtime) markSegmentSealed(segmentID int64, sealedAt qviews.DataVersion
 	}
 	r.mu.Unlock()
 	if ready {
+		segment.release()
+	}
+}
+
+func (r *Runtime) markSplitSourceDrained(drainedAt qviews.DataVersion) {
+	if r == nil {
+		return
+	}
+	r.hasSplitSource.Store(true)
+	advanceAtomicMax(&r.splitSourceTransformTimeTick, math.MaxUint64-1)
+	advanceAtomicMax(&r.splitSourceGrowingTimeTick, math.MaxUint64-1)
+
+	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		return
+	}
+	if !r.hasSplitSourceDrained || r.splitSourceDrainedVersion.GT(drainedAt) {
+		r.splitSourceDrainedVersion = drainedAt
+		r.hasSplitSourceDrained = true
+	}
+	effective := r.splitSourceDrainedVersion
+	for _, segment := range r.segments {
+		if segment.isFromSplitSource() {
+			segment.markSplitSourceDrained(effective)
+		}
+	}
+	segmentsToRelease := r.collectSegmentsToReleaseLocked()
+	r.mu.Unlock()
+	for _, segment := range segmentsToRelease {
 		segment.release()
 	}
 }

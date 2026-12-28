@@ -270,11 +270,25 @@ func TestActivateSplitWaitsWithoutBlockingUnrelatedVChannelsAndDropCleansSplitAd
 	close(releaseCatalog)
 	require.NoError(t, <-switchDone)
 
-	// DropCollection must evict splitAdmission[t1].
-	impl.splitMu.RLock()
-	_, existsBefore := impl.splitAdmission[t1]
-	impl.splitMu.RUnlock()
-	require.True(t, existsBefore)
+	// Record a window entry on t1, then verify DropCollection evicts t1's window
+	// and idempotency reads live split state directly from ShardManager.
+	win := impl.cache.acquireWindow(t1)
+	win.Record("k-drop", CommitResult{MessageID: message.MustMarshalMessageID(newTestMessageID(6))}, flushMsg)
+	win.release()
+	require.Equal(t, 1, testWindow(t, impl, t1).Len())
+
+	t1Dropped := false
+	shardMgr.EXPECT().SplitState(mock.Anything).Unset()
+	shardMgr.EXPECT().SplitState(mock.Anything).RunAndReturn(func(vc string) splitstate.State {
+		if vc == t1 && !t1Dropped {
+			return splitstate.State{
+				VChannelState: streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_TARGET_PREPARING,
+				Split:         &streamingpb.VChannelSplitState{SplitTaskId: 77, SourceVchannel: src, TargetVchannels: []string{t1, t2}},
+			}
+		}
+		return splitstate.State{}
+	})
+	require.Equal(t, streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_TARGET_PREPARING, impl.splitState(t1).EffectiveState())
 
 	dropMsg := message.NewDropCollectionMessageBuilderV1().
 		WithVChannel(t1).
@@ -282,14 +296,12 @@ func TestActivateSplitWaitsWithoutBlockingUnrelatedVChannelsAndDropCleansSplitAd
 		WithBody(&message.DropCollectionRequest{}).
 		MustBuildMutable()
 	_, err = impl.DoAppend(t.Context(), dropMsg, func(context.Context, message.MutableMessage) (message.MessageID, error) {
+		t1Dropped = true
 		return newTestMessageID(7), nil
 	})
 	require.NoError(t, err)
-
-	impl.splitMu.RLock()
-	_, existsAfter := impl.splitAdmission[t1]
-	impl.splitMu.RUnlock()
-	require.False(t, existsAfter)
+	require.Equal(t, streamingpb.VChannelState_VCHANNEL_STATE_NORMAL, impl.splitState(t1).EffectiveState())
+	require.True(t, testWindow(t, impl, t1).dropped)
 
 	// Context cancellation during waitLocalSourceSwitchTick exits promptly.
 	cancelCtx, cancel := context.WithCancel(t.Context())
@@ -298,4 +310,184 @@ func TestActivateSplitWaitsWithoutBlockingUnrelatedVChannelsAndDropCleansSplitAd
 		CollectionId: 10, SplitTaskId: 999, SourceVchannel: src,
 	}, t1)
 	require.ErrorIs(t, err, context.Canceled)
+}
+
+func TestActivateSplitOverwritesPrePopulatedBarrierTimeTick(t *testing.T) {
+	const (
+		src = "p0_10v0"
+		t1  = "p1_10v1"
+		t2  = "p2_10v2"
+	)
+	catalog := mock_metastore.NewMockStreamingNodeCataLog(t)
+	resource.InitForTest(t, resource.OptStreamingNodeCatalog(catalog))
+	catalog.EXPECT().GetVChannelBase(mock.Anything, "p0", src).Return(&streamingpb.VChannelMeta{
+		Vchannel: src,
+		State:    streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_FENCED,
+		Split: &streamingpb.VChannelSplitState{
+			SplitTaskId:     42,
+			SourceVchannel:  src,
+			TargetVchannels: []string{t1, t2},
+			SwitchTimeTick:  900,
+		},
+	}, nil).Maybe()
+
+	shardMgr := mock_shards.NewMockShardManager(t)
+	shardMgr.EXPECT().SplitState(t1).Return(splitstate.State{
+		VChannelState: streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_TARGET_PREPARING,
+		Split: &streamingpb.VChannelSplitState{
+			SplitTaskId:     42,
+			SourceVchannel:  src,
+			TargetVchannels: []string{t1, t2},
+		},
+	})
+	impl := newIdempotencyInterceptorWithParam(WindowConfig{}, &interceptors.InterceptorBuildParam{
+		ShardManager: shardMgr,
+	})
+	defer impl.Close()
+
+	// 1. Replicated message carrying pre-populated 0 < _btt (500) < switchTick (900) must overwrite to 900 without panicking.
+	raw := message.NewSwitchShardSplitMessageBuilderV2().
+		WithVChannel(t1).
+		WithHeader(&message.SwitchShardSplitMessageHeader{
+			CollectionId:    10,
+			SplitTaskId:     42,
+			SourceVchannel:  src,
+			TargetVchannels: []string{t1, t2},
+		}).
+		WithBody(&message.SwitchShardSplitMessageBody{}).
+		MustBuildMutable()
+	imm := raw.WithTimeTick(505).WithLastConfirmed(newTestMessageID(1)).IntoImmutableMessage(newTestMessageID(2))
+	repl := message.MustNewReplicateMessage("primary", imm.IntoImmutableMessageProto())
+	repl.WithBarrierTimeTick(500)
+	require.EqualValues(t, 500, repl.BarrierTimeTick())
+
+	_, err := impl.DoAppend(t.Context(), repl, func(_ context.Context, m message.MutableMessage) (message.MessageID, error) {
+		require.EqualValues(t, 900, m.BarrierTimeTick())
+		return newTestMessageID(3), nil
+	})
+	require.NoError(t, err)
+
+	// 2. Native message carrying pre-populated 0 < _btt (600) < switchTick (900) must overwrite to 900 without panicking.
+	nativeLow := message.NewSwitchShardSplitMessageBuilderV2().
+		WithVChannel(t1).
+		WithHeader(&message.SwitchShardSplitMessageHeader{
+			CollectionId:    10,
+			SplitTaskId:     42,
+			SourceVchannel:  src,
+			TargetVchannels: []string{t1, t2},
+			SwitchTimeTick:  900,
+		}).
+		WithBody(&message.SwitchShardSplitMessageBody{}).
+		MustBuildMutable().
+		WithBarrierTimeTick(600)
+	_, err = impl.DoAppend(t.Context(), nativeLow, func(_ context.Context, m message.MutableMessage) (message.MessageID, error) {
+		require.EqualValues(t, 900, m.BarrierTimeTick())
+		return newTestMessageID(4), nil
+	})
+	require.NoError(t, err)
+
+	// 3. Native message carrying _btt (1200) >= switchTick (900) preserves the higher barrier.
+	nativeHigh := message.NewSwitchShardSplitMessageBuilderV2().
+		WithVChannel(t1).
+		WithHeader(&message.SwitchShardSplitMessageHeader{
+			CollectionId:    10,
+			SplitTaskId:     42,
+			SourceVchannel:  src,
+			TargetVchannels: []string{t1, t2},
+			SwitchTimeTick:  900,
+		}).
+		WithBody(&message.SwitchShardSplitMessageBody{}).
+		MustBuildMutable().
+		WithBarrierTimeTick(1200)
+	_, err = impl.DoAppend(t.Context(), nativeHigh, func(_ context.Context, m message.MutableMessage) (message.MessageID, error) {
+		require.EqualValues(t, 1200, m.BarrierTimeTick())
+		return newTestMessageID(5), nil
+	})
+	require.NoError(t, err)
+}
+
+func TestSplitAdmissionUpdateAndFlushMessages(t *testing.T) {
+	const (
+		src = "p0_10v0"
+		t1  = "p1_10v1"
+		t2  = "p2_10v2"
+	)
+	splitMeta := &streamingpb.VChannelSplitState{
+		SplitTaskId:     42,
+		SourceVchannel:  src,
+		TargetVchannels: []string{t1, t2},
+	}
+	normalState := splitstate.State{}
+	preparingSource := splitstate.State{
+		VChannelState: streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_SOURCE_PREPARING,
+		Split:         splitMeta,
+	}
+	preparingTarget := splitstate.State{
+		VChannelState: streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_TARGET_PREPARING,
+		Split:         splitMeta,
+	}
+	fencedSource := splitstate.State{
+		VChannelState: streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_FENCED,
+		Split:         splitMeta,
+	}
+	retiredSource := splitstate.State{
+		VChannelState: streamingpb.VChannelState_VCHANNEL_STATE_SPLITTED,
+		Split:         splitMeta,
+	}
+
+	buildUpdate := func(st *message.SplitTarget) message.MutableMessage {
+		b := message.NewUpdateMessageBuilderV2().
+			WithVChannel(src).
+			WithHeader(&message.UpdateMessageHeader{CollectionId: 10}).
+			WithBody(&message.UpdateMessageBody{})
+		if st != nil {
+			b = b.WithSplitTarget(st)
+		}
+		return b.MustBuildMutable()
+	}
+	tag := &message.SplitTarget{Ordinal: 0, Vchannel: t1}
+
+	require.NoError(t, validateSplitAdmission(buildUpdate(nil), normalState))
+	require.True(t, status.AsStreamingError(validateSplitAdmission(buildUpdate(tag), normalState)).IsRoutingStale())
+	require.True(t, status.AsStreamingError(validateSplitAdmission(buildUpdate(nil), preparingSource)).IsRoutingStale())
+	require.True(t, status.AsStreamingError(validateSplitAdmission(buildUpdate(tag), preparingSource)).IsRoutingStale())
+	for _, fenced := range []splitstate.State{preparingTarget, fencedSource, retiredSource} {
+		require.True(t, status.AsStreamingError(validateSplitAdmission(buildUpdate(nil), fenced)).IsShardFenced(), fenced.VChannelState.String())
+		require.True(t, status.AsStreamingError(validateSplitAdmission(buildUpdate(tag), fenced)).IsShardFenced(), fenced.VChannelState.String())
+	}
+
+	// Verify DoAppend enforces Update split admission even on an unsplit NORMAL shard when _st != nil,
+	// and admits WAL-internal Flush with _st in SPLIT_SOURCE_PREPARING and SPLIT_FENCED.
+	currentState := normalState
+	shardMgr := mock_shards.NewMockShardManager(t)
+	shardMgr.EXPECT().SplitState(src).RunAndReturn(func(string) splitstate.State {
+		return currentState
+	})
+	impl := newIdempotencyInterceptorWithParam(WindowConfig{}, &interceptors.InterceptorBuildParam{
+		ShardManager: shardMgr,
+	})
+	defer impl.Close()
+
+	_, err := impl.DoAppend(t.Context(), buildUpdate(tag), func(context.Context, message.MutableMessage) (message.MessageID, error) {
+		t.Fatal("tagged Update on NORMAL shard must be rejected")
+		return nil, nil
+	})
+	require.True(t, status.AsStreamingError(err).IsRoutingStale())
+
+	for _, st := range []splitstate.State{preparingSource, fencedSource} {
+		currentState = st
+		flushWithTarget := message.NewFlushMessageBuilderV2().
+			WithVChannel(src).
+			WithSplitTarget(&message.SplitTarget{Vchannel: t1}).
+			WithHeader(&message.FlushMessageHeader{CollectionId: 10, PartitionId: 20, SegmentId: 300}).
+			WithBody(&message.FlushMessageBody{}).
+			MustBuildMutable()
+		appended := false
+		_, err := impl.DoAppend(t.Context(), flushWithTarget, func(context.Context, message.MutableMessage) (message.MessageID, error) {
+			appended = true
+			return newTestMessageID(30), nil
+		})
+		require.NoError(t, err)
+		require.True(t, appended)
+	}
 }

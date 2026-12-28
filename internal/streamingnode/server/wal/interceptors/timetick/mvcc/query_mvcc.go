@@ -57,8 +57,8 @@ func (cm *QueryMVCCManager) FenceReads(channel string) {
 }
 
 func (cm *QueryMVCCManager) ReadsFenced(channel string) bool {
-	cm.mu.Lock()
-	defer cm.mu.Unlock()
+	cm.mu.RLock()
+	defer cm.mu.RUnlock()
 	_, fenced := cm.readFences[channel]
 	return fenced
 }

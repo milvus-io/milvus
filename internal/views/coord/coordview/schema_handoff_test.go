@@ -143,3 +143,28 @@ func TestRegistrySchemaReleaseDuringPublication(t *testing.T) {
 	require.Empty(t, r.publishedSchemas)
 	require.Empty(t, r.publishingSchemas)
 }
+
+func TestStandbyPrewarmUpExcludedFromUpBySchema(t *testing.T) {
+	prewarm := buildTestViewWithVersion(1, 1, 1, 1)
+	prewarm.Meta.State = viewpb.QueryViewState_QueryViewStateUp
+	prewarm.Meta.SchemaVersion = 2
+	prewarm.Meta.LoadInfoVersion = 3
+	prewarm.Meta.SplitSource = &viewpb.SplitSource{ParentVchannel: "p_1v0", SwitchTimetick: 0}
+
+	mgr := newTestManager(t, newMockCatalog(), newMockSyncer(), prewarm)
+	stats := mgr.Stats()
+	require.NotNil(t, stats.UpVersion)
+	require.True(t, stats.UpSplitPrewarm)
+	require.Empty(t, stats.UpBySchema, "standby prewarm Up view must not populate serving UpBySchema")
+
+	// Once cutover sets SwitchTimetick > 0, the serving Up view populates UpBySchema.
+	cutover := buildTestViewWithVersion(1, 2, 1, 1)
+	cutover.Meta.State = viewpb.QueryViewState_QueryViewStateUp
+	cutover.Meta.SchemaVersion = 2
+	cutover.Meta.LoadInfoVersion = 3
+	cutover.Meta.SplitSource = &viewpb.SplitSource{ParentVchannel: "p_1v0", SwitchTimetick: 50}
+	mgr2 := newTestManager(t, newMockCatalog(), newMockSyncer(), cutover)
+	stats2 := mgr2.Stats()
+	require.False(t, stats2.UpSplitPrewarm)
+	require.Contains(t, stats2.UpBySchema, int32(2))
+}

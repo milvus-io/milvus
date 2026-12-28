@@ -21,7 +21,9 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
+	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/cockroachdb/errors"
@@ -34,12 +36,23 @@ import (
 )
 
 // Zero is an illegal protobuf tag. Small historical and new DataViews remain
-// regular protobufs. A large snapshot is published by a single root write.
+// regular protobufs. A large snapshot is published by a single root write,
+// while its chunks live under sibling prefix coord/dv-chunk/ so DataView
+// scans and watches on coord/dv/ never visit chunk pages.
 const (
 	viewPageMagic   = "\x00DV1"
 	retiredViewRoot = "\x00DV-GC"
 	viewPageBytes   = metastore.DataCoordMetadataPageBytes
+	viewChunkRoot   = "coord/dv-chunk"
 )
+
+func viewChunkBasePrefix(viewKeyOrPrefix string) string {
+	return viewChunkRoot + strings.TrimPrefix(viewKeyOrPrefix, metastore.DataViewType.Root)
+}
+
+func viewChunkKeyPrefix(viewKey string) string {
+	return viewChunkBasePrefix(viewKey) + "/chunk/"
+}
 
 func (kc *Catalog) prepareDataView(ctx context.Context, v *viewpb.DataViewOfCollection) (string, string, string, error) {
 	if v == nil || v.GetDataVersion() == nil {
@@ -54,7 +67,7 @@ func (kc *Catalog) prepareDataView(ctx context.Context, v *viewpb.DataViewOfColl
 		return key, string(value), "", err
 	}
 	digest := sha256.Sum256(value)
-	prefix := key + "/chunk/" + hex.EncodeToString(digest[:]) + "/"
+	prefix := viewChunkKeyPrefix(key) + hex.EncodeToString(digest[:]) + "/"
 	for start := 0; start < len(value); start += viewPageBytes {
 		if err := kc.MetaKv.Save(ctx, prefix+strconv.Itoa(start/viewPageBytes), string(value[start:min(len(value), start+viewPageBytes)])); err != nil {
 			kc.cleanupOrphanViewChunks(ctx, "", "", prefix)
@@ -80,7 +93,7 @@ func (kc *Catalog) cleanupOrphanViewChunks(ctx context.Context, viewKey, viewVal
 	_ = kc.MetaKv.RemoveWithPrefix(cleanupCtx, chunkPrefix)
 }
 
-func (kc *Catalog) readViewPages(ctx context.Context, key string, root []byte) ([]byte, error) {
+func (kc *Catalog) readViewPagesAt(ctx context.Context, key string, root []byte, revision int64) ([]byte, error) {
 	if len(root) != len(viewPageMagic)+8+sha256.Size {
 		return nil, merr.WrapErrDataIntegrityMsg("invalid paged DataView root at %s", key)
 	}
@@ -89,18 +102,61 @@ func (kc *Catalog) readViewPages(ctx context.Context, key string, root []byte) (
 	if size <= viewPageBytes {
 		return nil, merr.WrapErrDataIntegrityMsg("invalid paged DataView key or size at %s", key)
 	}
-	prefix := key + "/chunk/" + hex.EncodeToString(digest) + "/"
+	prefix := viewChunkKeyPrefix(key) + hex.EncodeToString(digest) + "/"
+	numPages := (size + viewPageBytes - 1) / viewPageBytes
 	var data []byte
-	for offset := uint64(0); offset < size; {
-		value, err := kc.MetaKv.Load(ctx, prefix+strconv.FormatUint(offset/viewPageBytes, 10))
-		if err != nil {
-			return nil, err
+	if scanner, ok := kc.MetaKv.(pageScanner); ok {
+		pages := make([][]byte, numPages)
+		seen := make([]bool, numPages)
+		after := ""
+		for {
+			var last string
+			rev, more, err := scanner.WalkPrefixPage(ctx, prefix, after, 0, revision, func(k, v []byte) error {
+				last = string(k)
+				rel := strings.TrimPrefix(last, prefix)
+				idx, parseErr := strconv.ParseUint(rel, 10, 64)
+				if parseErr != nil || idx >= numPages || seen[idx] {
+					return merr.WrapErrDataIntegrityMsg("unexpected DataView page key %s for %s", last, key)
+				}
+				wantLen := min(uint64(viewPageBytes), size-idx*viewPageBytes)
+				if uint64(len(v)) != wantLen {
+					return merr.WrapErrDataIntegrityMsg("incorrect DataView page length at %s", key)
+				}
+				pages[idx] = slices.Clone(v)
+				seen[idx] = true
+				return nil
+			})
+			if err != nil {
+				return nil, err
+			}
+			if revision == 0 {
+				revision = rev
+			}
+			if !more || last == "" {
+				break
+			}
+			after = last
 		}
-		if uint64(len(value)) != min(uint64(viewPageBytes), size-offset) {
-			return nil, merr.WrapErrDataIntegrityMsg("incorrect DataView page length at %s", key)
+		data = make([]byte, 0, size)
+		for i := uint64(0); i < numPages; i++ {
+			if !seen[i] {
+				return nil, merr.WrapErrDataIntegrityMsg("missing DataView page %d at %s", i, key)
+			}
+			data = append(data, pages[i]...)
 		}
-		data = append(data, value...)
-		offset += uint64(len(value))
+	} else {
+		data = make([]byte, 0, size)
+		for offset := uint64(0); offset < size; {
+			value, err := kc.MetaKv.Load(ctx, prefix+strconv.FormatUint(offset/viewPageBytes, 10))
+			if err != nil {
+				return nil, err
+			}
+			if uint64(len(value)) != min(uint64(viewPageBytes), size-offset) {
+				return nil, merr.WrapErrDataIntegrityMsg("incorrect DataView page length at %s", key)
+			}
+			data = append(data, value...)
+			offset += uint64(len(value))
+		}
 	}
 	actual := sha256.Sum256(data)
 	if string(actual[:]) != string(digest) {

@@ -94,10 +94,11 @@ func (c *catalog) SaveRecoverySnapshot(ctx context.Context, pChannelName string,
 			))
 		}
 	}
+	schemaRemoves := make([]string, 0)
 	for vchannel, timeticks := range snapshot.RemovedVChannelSchemas {
 		for _, timetick := range timeticks {
 			key := buildVChannelSchemaKey(pChannelName, vchannel, timetick)
-			removes = append(removes, key)
+			schemaRemoves = append(schemaRemoves, key)
 			// A schema change can be frozen after cleanup selected these durable
 			// tombstones. Do not rewrite them from that newer full snapshot.
 			delete(schemaSaves, key)
@@ -109,7 +110,9 @@ func (c *catalog) SaveRecoverySnapshot(ctx context.Context, pChannelName string,
 	// On chunked fallback, schemas must land before the base that publishes
 	// their visibility through its checkpoint. Recovery ignores schemas ahead
 	// of that checkpoint if a crash interrupts publication. The base must in
-	// turn precede dependent segments. Atomic commits are unaffected.
+	// turn precede dependent segments and any schema tombstones being pruned, so
+	// an interrupted retired split-source compaction never removes all schemas
+	// before updating the base record's Partitions = nil. Atomic commits are unaffected.
 	for k, v := range schemaSaves {
 		b.Save(k, v)
 	}
@@ -131,6 +134,9 @@ func (c *catalog) SaveRecoverySnapshot(ctx context.Context, pChannelName string,
 			return merr.WrapErrSerializationFailed(err, "marshal salvage checkpoint at pchannel %s", pChannelName)
 		}
 		b.Save(key, string(data))
+	}
+	for _, r := range schemaRemoves {
+		b.Remove(r)
 	}
 	snapshotKV, err := c.writable(pChannelName)
 	if err != nil {

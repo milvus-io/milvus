@@ -3,6 +3,8 @@ package rootcoord
 import (
 	"context"
 
+	"github.com/cockroachdb/errors"
+
 	"github.com/milvus-io/milvus/internal/metacache"
 	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/metastore/model"
@@ -55,7 +57,7 @@ func (b *splitAdmissionBroadcast) Broadcast(ctx context.Context, msg message.Bro
 	}
 	if operation != "" {
 		if err := b.coord.CheckShardSplitOperation(ctx, collectionID, operation); err != nil {
-			return nil, err
+			return nil, errors.Mark(err, broadcaster.ErrBroadcastTaskNotCreated)
 		}
 	}
 	return b.BroadcastAPI.Broadcast(ctx, msg)
@@ -152,6 +154,9 @@ func (mt *MetaTable) ApplySplitRouting(
 	if err := mt.catalog.AlterCollection(ctx, coll, next, metastore.MODIFY, next.UpdateTimestamp, false); err != nil {
 		return nil, err
 	}
+	if delta := int(next.ShardsNum) - int(coll.ShardsNum); delta != 0 && coll.Available() {
+		mt.generalCnt += coll.GetPartitionNum(true) * delta
+	}
 	stats := channel.StaticPChannelStatsManager.MustGet()
 	if op == shardSplitRoutingRetire {
 		stats.RemoveVChannel(source)
@@ -211,6 +216,11 @@ func (c *DDLCallback) prepareShardSplitV2AckCallback(ctx context.Context, r mess
 	if len(h.TargetVchannels) != 2 || r.Results[h.SourceVchannel] == nil {
 		return merr.WrapErrDataIntegrityMsg("incomplete PrepareShardSplit ACK for collection %d", h.CollectionId)
 	}
+	if c.meta != nil {
+		if skip, err := c.checkRestoreDDL(ctx, h.CollectionId, r.Message.MessageType()); skip || err != nil {
+			return err
+		}
+	}
 	tick := r.Results[h.SourceVchannel].TimeTick
 	return c.applySplitAck(ctx, r.Message, h.CollectionId, shardSplitRoutingPrepare, h.SourceVchannel, h.TargetVchannels, r.GetMaxTimeTick(), tick)
 }
@@ -221,6 +231,17 @@ func (c *DDLCallback) switchShardSplitV2AckCallback(ctx context.Context, r messa
 	// covered every participant required to switch this collection.
 	if len(h.TargetVchannels) != 2 || h.TargetVchannels[0] == h.TargetVchannels[1] || r.GetControlChannelResult() == nil || r.Results[h.SourceVchannel] == nil {
 		return merr.WrapErrDataIntegrityMsg("incomplete SwitchShardSplit ACK for collection %d", h.CollectionId)
+	}
+	if c.meta != nil {
+		if skip, err := c.checkRestoreDDL(ctx, h.CollectionId, r.Message.MessageType()); skip || err != nil {
+			return err
+		}
+		if _, err := c.meta.GetCollectionByIDWithMaxTs(ctx, h.CollectionId); err != nil {
+			if errors.Is(err, merr.ErrCollectionNotFound) {
+				return nil
+			}
+			return err
+		}
 	}
 	// Consume-side AckedCheckpoints never carry produce-side AppendResult.Extra,
 	// so after a source Stage 1 redelivery r.Results[h.SourceVchannel].TimeTick
@@ -236,7 +257,14 @@ func (c *DDLCallback) switchShardSplitV2AckCallback(ctx context.Context, r messa
 		}
 	}
 	if switchTick == 0 {
-		switchTick = max(r.Results[h.SourceVchannel].TimeTick, h.GetSwitchTimeTick())
+		if r.Message.ReplicateHeader() == nil {
+			switchTick = h.GetSwitchTimeTick()
+			if switchTick == 0 {
+				switchTick = r.Results[h.SourceVchannel].TimeTick
+			}
+		} else if c.splitCoordinator != nil {
+			return merr.WrapErrServiceNotReadyMsg("local switch timetick unavailable for replicated split %d on collection %d", h.GetSplitTaskId(), h.CollectionId)
+		}
 	}
 	tick := r.GetMaxTimeTick()
 	for _, ch := range h.TargetVchannels {

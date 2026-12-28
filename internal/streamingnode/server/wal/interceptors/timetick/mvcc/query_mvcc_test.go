@@ -3,6 +3,7 @@ package mvcc
 import (
 	"context"
 	"strconv"
+	"sync"
 	"testing"
 	"time"
 
@@ -407,4 +408,20 @@ func TestQueryMVCCSplitReadFenceAndRetirement(t *testing.T) {
 		WithBody(&message.RetireSplitSourceMessageBody{}).MustBuildMutable().WithTimeTick(25)
 	publishQueryTestPrefix(t, cm, 25, retireSource)
 	require.False(t, cm.ReadsFenced("s"))
+
+	// Exercise concurrent RLock ReadsFenced alongside SnapshotAt and FenceReads under -race.
+	cm.FenceReads("s2")
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 200; j++ {
+				require.True(t, cm.ReadsFenced("s2"))
+				require.False(t, cm.ReadsFenced("t1"))
+				_, _ = cm.SnapshotAt("t1", 20)
+			}
+		}()
+	}
+	wg.Wait()
 }

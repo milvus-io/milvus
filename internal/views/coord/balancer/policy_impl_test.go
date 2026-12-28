@@ -34,6 +34,12 @@ func shardDataView(vchannel string, partitionID int64, segmentIDs ...int64) *vie
 	}
 }
 
+func splitShardDataView(vchannel string, splitSource *viewpb.SplitSource, partitionID int64, segmentIDs ...int64) *viewpb.DataViewOfShard {
+	s := shardDataView(vchannel, partitionID, segmentIDs...)
+	s.SplitSource = splitSource
+	return s
+}
+
 func assignmentsFromBuilder(builder *qviews.QueryViewAtCoordBuilder) map[int64]int64 {
 	return flattenAssignments(builder.Build())
 }
@@ -642,4 +648,149 @@ func TestReleaseControlDistinguishesCollectionAndReplicaRemoval(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestSplitPrewarmAndDrainingCoLocationMustAndOptimize(t *testing.T) {
+	const collectionID, replicaID int64 = 1, 10
+	// Choose vchannel names where T1/T2 sort lexicographically BEFORE parent S so
+	// in-batch planning order must explicitly prioritize parent S over split children.
+	srcID := qviews.ShardID{ReplicaID: replicaID, VChannel: "by-dev-rootcoord-dml_2_1v0"}
+	t1ID := qviews.ShardID{ReplicaID: replicaID, VChannel: "by-dev-rootcoord-dml_0_1v1"}
+	t2ID := qviews.ShardID{ReplicaID: replicaID, VChannel: "by-dev-rootcoord-dml_1_1v2"}
+
+	makeSegments := func() map[int64]*SegmentDataView {
+		return map[int64]*SegmentDataView{
+			101: {SegmentID: 101, PartitionID: 1, LogicalSize: 300_000},
+		}
+	}
+
+	t.Run("in-batch initial load co-locates T1 and T2 on S node", func(t *testing.T) {
+		c := newTestCache(cfgFor(collectionID, replicaID, []int64{1}, nil))
+		publishTestNodes(c,
+			&NodeInfo{NodeID: 1, Alive: true, ResourceGroup: "rg1"},
+			&NodeInfo{NodeID: 2, Alive: true, ResourceGroup: "rg1"},
+		)
+		prewarmSS := &viewpb.SplitSource{ParentVchannel: srcID.VChannel, SwitchTimetick: 0}
+		publishTestData(c, collectionID, qviews.DataVersion{StreamingVersion: 2}, makeSegments(),
+			splitShardDataView(t1ID.VChannel, prewarmSS, 1, 101),
+			splitShardDataView(t2ID.VChannel, prewarmSS, 1, 101),
+			shardDataView(srcID.VChannel, 1, 101),
+		)
+
+		plan := NewDefaultBalancePolicy().Plan(c, []qviews.ShardID{t1ID, t2ID, srcID})
+		require.Len(t, plan.Prepares, 3)
+		srcAssign := assignmentsFromBuilder(plan.Prepares[srcID])
+		require.Equal(t, srcAssign, assignmentsFromBuilder(plan.Prepares[t1ID]))
+		require.Equal(t, srcAssign, assignmentsFromBuilder(plan.Prepares[t2ID]))
+	})
+
+	t.Run("prewarm must, steady-state optimize, and draining keep S/T1/T2 co-located", func(t *testing.T) {
+		cfg := policyTestConfig()
+		cfg.OptimizationEnabled = true
+		cfg.ResourceGroupAbsoluteTolerance = 10_000
+		cfg.ResourceGroupRelativeTolerance = 0.05
+		c := balancercache.New(cfg)
+		c.PublishLoadConfig(collectionID, cfgFor(collectionID, replicaID, []int64{1}, nil), 1)
+		publishTestNodes(c,
+			&NodeInfo{NodeID: 1, Alive: true, ResourceGroup: "rg1"},
+			&NodeInfo{NodeID: 2, Alive: true, ResourceGroup: "rg1"},
+		)
+
+		// 1. S is serving Up on Node 1 at DataVersion 1 while Node 2 is completely empty.
+		dv1 := qviews.DataVersion{StreamingVersion: 1}
+		sStats := withSegmentRows(upStats(dv1, placement(101, 1, 1, coordview.SegmentStateUp)), map[int64]int64{101: 300_000})
+		sStats.Resources = map[int64]map[coordview.ResourceKey]struct{}{
+			1: {{PartitionID: 1, SegmentID: 101, DataVersion: dv1, LoadInfoVersion: 1}: {}},
+		}
+		c.PublishShard(srcID, sStats)
+
+		// 2. DataView advances to DataVersion 2 with standby prewarm targets T1 and T2.
+		dv2 := qviews.DataVersion{StreamingVersion: 2}
+		prewarmSS := &viewpb.SplitSource{ParentVchannel: srcID.VChannel, SwitchTimetick: 0}
+		publishTestData(c, collectionID, dv2, makeSegments(),
+			shardDataView(srcID.VChannel, 1, 101),
+			splitShardDataView(t1ID.VChannel, prewarmSS, 1, 101),
+			splitShardDataView(t2ID.VChannel, prewarmSS, 1, 101),
+		)
+		require.Equal(t, int64(300_000), c.GetCollection(collectionID).LoadedSize())
+		require.Equal(t, int64(300_000), c.GetResourceGroup("rg1").Demand(2))
+
+		policy := NewDefaultBalancePolicy()
+		plan := policy.Plan(c, []qviews.ShardID{t1ID, t2ID})
+		require.Equal(t, map[int64]int64{101: 1}, assignmentsFromBuilder(plan.Prepares[t1ID]))
+		require.Equal(t, map[int64]int64{101: 1}, assignmentsFromBuilder(plan.Prepares[t2ID]))
+
+		// 3. Bring S, T1, T2 all Up at DataVersion 2 on Node 1 (raw TargetLogicalSize on Node 1 = 900k vs 0 on Node 2).
+		// Periodic actionMayOptimize must NOT migrate S, T1, or T2 away onto empty Node 2.
+		dv2Stats := func(prewarm bool) *coordview.ShardStats {
+			st := withSegmentRows(upStats(dv2, placement(101, 1, 1, coordview.SegmentStateUp)), map[int64]int64{101: 300_000})
+			st.UpSplitPrewarm = prewarm
+			st.Resources = map[int64]map[coordview.ResourceKey]struct{}{
+				1: {{PartitionID: 1, SegmentID: 101, DataVersion: dv2, LoadInfoVersion: 1}: {}},
+			}
+			return st
+		}
+		c.PublishShard(srcID, dv2Stats(false))
+		c.PublishShard(t1ID, dv2Stats(true))
+		c.PublishShard(t2ID, dv2Stats(true))
+		require.Equal(t, int64(900_000), c.GetNode(1).TargetSize())
+		require.Zero(t, c.GetNode(2).TargetSize())
+
+		optPlan := policy.Plan(c, []qviews.ShardID{srcID, t1ID, t2ID})
+		require.Empty(t, optPlan.Prepares, "actionMayOptimize must keep co-located S/T1/T2 together on Node 1")
+
+		// 4. Cutover Draining (SwitchTimetick = 50, S removed from DataView while S view remains resident on Node 1).
+		dv3 := qviews.DataVersion{StreamingVersion: 3}
+		drainSS := &viewpb.SplitSource{ParentVchannel: srcID.VChannel, SwitchTimetick: 50}
+		publishTestData(c, collectionID, dv3, makeSegments(),
+			splitShardDataView(t1ID.VChannel, drainSS, 1, 101),
+			splitShardDataView(t2ID.VChannel, drainSS, 1, 101),
+		)
+		drainPlan := policy.Plan(c, []qviews.ShardID{t1ID, t2ID})
+		require.Equal(t, map[int64]int64{101: 1}, assignmentsFromBuilder(drainPlan.Prepares[t1ID]))
+		require.Equal(t, map[int64]int64{101: 1}, assignmentsFromBuilder(drainPlan.Prepares[t2ID]))
+	})
+
+	t.Run("parent UpPlacement fallback when parent Target is nil", func(t *testing.T) {
+		c := newTestCache(cfgFor(collectionID, replicaID, []int64{1}, nil))
+		publishTestNodes(c,
+			&NodeInfo{NodeID: 1, Alive: true, ResourceGroup: "rg1"},
+			&NodeInfo{NodeID: 2, Alive: true, ResourceGroup: "rg1"},
+			&NodeInfo{NodeID: 3, Alive: true, Stopping: true, ResourceGroup: "rg1"},
+		)
+		dv1 := qviews.DataVersion{StreamingVersion: 1}
+		sStats := withSegmentRows(
+			upStats(
+				dv1,
+				placement(101, 1, 3, coordview.SegmentStateUp),
+				placement(102, 1, 1, coordview.SegmentStateUp),
+			),
+			map[int64]int64{101: 100_000, 102: 300_000},
+		)
+		sStats.Resources = map[int64]map[coordview.ResourceKey]struct{}{
+			1: {{PartitionID: 1, SegmentID: 102, DataVersion: dv1, LoadInfoVersion: 1}: {}},
+		}
+		c.PublishShard(srcID, sStats)
+		// Suspending replica activity clears S.Target() while leaving S.Stats().UpPlacement intact.
+		c.PublishReplicaActivity(c.GetCollection(collectionID), map[int64]bool{replicaID: false})
+		require.Nil(t, c.GetCollection(collectionID).GetShard(srcID).Target())
+
+		dv2 := qviews.DataVersion{StreamingVersion: 2}
+		prewarmSS := &viewpb.SplitSource{ParentVchannel: srcID.VChannel, SwitchTimetick: 0}
+		segs := map[int64]*SegmentDataView{
+			101: {SegmentID: 101, PartitionID: 1, LogicalSize: 100_000},
+			102: {SegmentID: 102, PartitionID: 1, LogicalSize: 300_000},
+		}
+		publishTestData(c, collectionID, dv2, segs,
+			shardDataView(srcID.VChannel, 1, 101, 102),
+			splitShardDataView(t1ID.VChannel, prewarmSS, 1, 101, 102),
+		)
+
+		pc := newPlanningContext(c)
+		pc.targets[replicaID] = []int64{1, 2}
+		res := allocate(pc, t1ID, map[int64]int64{}, false)
+		require.NotNil(t, res)
+		require.Equal(t, int64(1), res.assignments[102], "alive segment 102 must preserve parent UpPlacement on Node 1")
+		require.NotEqual(t, int64(3), res.assignments[101], "segment 101 on stopping Node 3 must relocate to an alive node")
+	})
 }

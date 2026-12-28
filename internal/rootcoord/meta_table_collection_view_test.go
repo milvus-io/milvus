@@ -918,7 +918,7 @@ func TestSwitchShardSplitRequiresAllAcknowledgments(t *testing.T) {
 		Message: msg,
 		Results: map[string]*message.AppendResult{
 			"s":     {TimeTick: 20},
-			"a":     {TimeTick: 20},
+			"a":     {TimeTick: 10},
 			"b":     {TimeTick: 25},
 			control: {TimeTick: 25},
 		},

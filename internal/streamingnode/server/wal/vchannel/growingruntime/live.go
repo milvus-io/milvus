@@ -28,6 +28,13 @@ func (r *Runtime) ApplyLiveEvent(ctx context.Context, event walview.VChannelReso
 }
 
 func (r *Runtime) applyEvent(ctx context.Context, event walview.VChannelResourceEvent) error {
+	if event.SplitSourceDrained != nil {
+		r.markSplitSourceDrained(event.SplitSourceDrained.DataVersion)
+		return nil
+	}
+	if event.FromSplitSource {
+		r.hasSplitSource.Store(true)
+	}
 	if event.QueryBarrier != nil {
 		if event.FromSplitSource {
 			r.markSplitSourceTimeTicks(event.QueryBarrier.TimeTick, event.QueryBarrier.TimeTick)

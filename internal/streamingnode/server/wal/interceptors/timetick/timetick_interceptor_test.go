@@ -9,12 +9,15 @@ import (
 	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/require"
 
+	"github.com/milvus-io/milvus/internal/mocks/streamingnode/server/wal/interceptors/shard/mock_shards"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/resource"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/timetick/mvcc"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/txn"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/splitstate"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
+	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/walimplstest"
@@ -239,4 +242,94 @@ func TestTimeTickUpsertBodyCompletion(t *testing.T) {
 			require.Equal(t, message.TxnStateCommitted, session.State())
 		})
 	}
+}
+
+func TestTimeTickBeginAndCommitTxnSplitStateAdmission(t *testing.T) {
+	paramtable.Init()
+	resource.InitForTest(t)
+
+	const vc = "test_10v0"
+	var currentState splitstate.State
+	shardMgr := mock_shards.NewMockShardManager(t)
+	shardMgr.EXPECT().SplitState(vc).RunAndReturn(func(string) splitstate.State {
+		return currentState
+	})
+
+	lastConfirmed := walimplstest.NewTestMessageID(0)
+	lastTimeTick := NewTimeTickMsg(1, lastConfirmed, 0, true).IntoImmutableMessage(lastConfirmed)
+	txnManager := txn.NewTxnManager(types.PChannelInfo{Name: "test"}, nil)
+	<-txnManager.RecoverDone()
+
+	param := &interceptors.InterceptorBuildParam{
+		ChannelInfo:            types.PChannelInfo{Name: "test"},
+		LastTimeTickMessage:    lastTimeTick,
+		LastConfirmedMessageID: lastConfirmed,
+		MVCCManager:            mvcc.NewMVCCManager(lastTimeTick.TimeTick()),
+		TxnManager:             txnManager,
+		ShardManager:           shardMgr,
+	}
+	impl, ok := NewInterceptorBuilder().Build(param).(*timeTickAppendInterceptor)
+	require.True(t, ok)
+	t.Cleanup(impl.Close)
+
+	// 1. BeginTxn & CommitTxn succeed in VCHANNEL_STATE_NORMAL and VCHANNEL_STATE_SPLIT_SOURCE_PREPARING.
+	for _, allowed := range []streamingpb.VChannelState{
+		streamingpb.VChannelState_VCHANNEL_STATE_NORMAL,
+		streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_SOURCE_PREPARING,
+	} {
+		currentState = splitstate.State{VChannelState: allowed}
+		commit, session := newCommitTxnMessageForExistingSession(t, impl, vc, message.MessageTypeInsert)
+		ctx := utility.WithExtraAppendResult(t.Context(), &utility.ExtraAppendResult{})
+		_, err := impl.DoAppend(ctx, commit, func(context.Context, message.MutableMessage) (message.MessageID, error) {
+			return walimplstest.NewTestMessageID(10), nil
+		})
+		require.NoError(t, err, allowed.String())
+		require.Equal(t, message.TxnStateCommitted, session.State())
+	}
+
+	// Open one active session while shard is SPLIT_SOURCE_PREPARING, then transition shard to fenced states
+	// to verify an in-flight CommitTxn is rejected under vchannelLocker BEFORE AllocateForAppend / handleCommit.
+	currentState = splitstate.State{VChannelState: streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_SOURCE_PREPARING}
+	pendingCommit, openSession := newCommitTxnMessageForExistingSession(t, impl, vc, message.MessageTypeInsert)
+	mvccBefore := impl.operator.MVCCManager().GetMVCCOfVChannel(vc).Timetick
+
+	for _, fenced := range []streamingpb.VChannelState{
+		streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_TARGET_PREPARING,
+		streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_FENCED,
+		streamingpb.VChannelState_VCHANNEL_STATE_SPLITTED,
+	} {
+		currentState = splitstate.State{VChannelState: fenced}
+		ctx := utility.WithExtraAppendResult(t.Context(), &utility.ExtraAppendResult{})
+
+		begin := message.NewBeginTxnMessageBuilderV2().
+			WithVChannel(vc).
+			WithHeader(&message.BeginTxnMessageHeader{KeepaliveMilliseconds: time.Second.Milliseconds()}).
+			WithBody(&message.BeginTxnMessageBody{}).
+			MustBuildMutable()
+		_, err := impl.DoAppend(ctx, begin, func(context.Context, message.MutableMessage) (message.MessageID, error) {
+			t.Fatal("BeginTxn must not reach append on fenced shard")
+			return nil, nil
+		})
+		require.True(t, status.AsStreamingError(err).IsShardFenced(), fenced.String())
+		require.Zero(t, begin.Properties().ToRawMap()["_tt"], "TimeTick must not be allocated before split-state rejection")
+
+		_, err = impl.DoAppend(ctx, pendingCommit, func(context.Context, message.MutableMessage) (message.MessageID, error) {
+			t.Fatal("CommitTxn must not reach append on fenced shard")
+			return nil, nil
+		})
+		require.True(t, status.AsStreamingError(err).IsShardFenced(), fenced.String())
+		require.Equal(t, message.TxnStateInFlight, openSession.State(), "session must not enter OnCommit/Committed when fenced")
+		require.Equal(t, mvccBefore, impl.operator.MVCCManager().GetMVCCOfVChannel(vc).Timetick)
+	}
+
+	// Control VChannel skips split-state fencing.
+	ctrlBegin := message.NewBeginTxnMessageBuilderV2().
+		WithVChannel("test_vcchan").
+		WithHeader(&message.BeginTxnMessageHeader{KeepaliveMilliseconds: time.Second.Milliseconds()}).
+		WithBody(&message.BeginTxnMessageBody{}).
+		MustBuildMutable()
+	_, err := impl.DoAppend(utility.WithExtraAppendResult(t.Context(), &utility.ExtraAppendResult{}), ctrlBegin, func(context.Context, message.MutableMessage) (message.MessageID, error) {
+		return walimplstest.NewTestMessageID(99), nil
+	})
+	require.NoError(t, err)
 }

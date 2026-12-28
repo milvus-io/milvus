@@ -144,16 +144,17 @@ func (kc *Catalog) applyValue(ctx context.Context, b *txn.Builder, action metast
 		b.Save(key, string(value))
 	case metastore.ActionDelete:
 		if t == metastore.DataViewType {
+			chunkPrefix := viewChunkKeyPrefix(key)
 			if _, ok := kc.MetaKv.(txn.KeysAndPrefixesRemover); ok {
 				b.Remove(key)
-				b.RemovePrefix(key + "/chunk/")
+				b.RemovePrefix(chunkPrefix)
 				break
 			}
 			// Backends without mixed exact+prefix delete keep a visible root
 			// and all its pages together even if GC crashes, then remove the
 			// tombstone conditionally in forgetRetiredDataView.
 			b.Save(key, retiredViewRoot)
-			b.RemovePrefix(key + "/chunk/")
+			b.RemovePrefix(chunkPrefix)
 			*retiredViews = append(*retiredViews, key)
 			break
 		}
@@ -211,6 +212,9 @@ func applySubtree(b *txn.Builder, action metastore.UpdateAction, s metastore.Sub
 		return err
 	}
 	b.RemovePrefix(prefix)
+	if s.Type == metastore.DataViewType {
+		b.RemovePrefix(viewChunkBasePrefix(prefix))
+	}
 	return nil
 }
 
@@ -239,7 +243,7 @@ func (kc *Catalog) Get(ctx context.Context, t *metastore.ModelType, coordinate [
 	}
 	raw := []byte(value)
 	if t == metastore.DataViewType && strings.HasPrefix(value, viewPageMagic) {
-		raw, err = kc.readViewPages(ctx, key, raw)
+		raw, err = kc.readViewPagesAt(ctx, key, raw, revision)
 		if err != nil {
 			return nil, 0, err
 		}
@@ -339,18 +343,15 @@ type lister struct {
 
 // visit decodes the record stored under key and adds it to res when it
 // matches.
-func (l *lister) visit(ctx context.Context, res *metastore.ListResult, key string, value []byte) error {
+func (l *lister) visit(ctx context.Context, res *metastore.ListResult, key string, value []byte, revision int64) error {
 	if l.typ == metastore.DataViewType {
-		if strings.Contains(key, "/chunk/") {
-			return nil
-		}
 		if string(value) == retiredViewRoot {
 			l.retiredViews = append(l.retiredViews, key)
 			return nil
 		}
 		if strings.HasPrefix(string(value), viewPageMagic) {
 			var err error
-			value, err = l.kc.readViewPages(ctx, key, value)
+			value, err = l.kc.readViewPagesAt(ctx, key, value, revision)
 			if err != nil {
 				return err
 			}
@@ -380,6 +381,10 @@ func (l *lister) full(res *metastore.ListResult) bool {
 // page is complete. A read stops at most one record past the page, which
 // tells whether a next page exists.
 func (l *lister) scan(ctx context.Context, scanner pageScanner) (metastore.ListResult, error) {
+	type rawEntry struct {
+		key   string
+		value []byte
+	}
 	res := metastore.ListResult{Revision: l.opts.Revision}
 	after := l.opts.After
 	for {
@@ -392,23 +397,32 @@ func (l *lister) scan(ctx context.Context, scanner pageScanner) (metastore.ListR
 		if want := l.opts.Limit - len(res.Values) + 1; l.opts.Limit > 0 && l.opts.Filter == nil && (size <= 0 || want < size) {
 			size = want
 		}
-		var last, pageEnd string
-		rest := false // a record follows the page's last match
+		var page []rawEntry
 		rev, more, err := scanner.WalkPrefixPage(ctx, l.prefix, after, size, int64(res.Revision), func(k, value []byte) error {
-			key := string(k)
-			last = key
-			if l.full(&res) {
-				rest = true
-				return nil
-			}
-			pageEnd = key
-			return l.visit(ctx, &res, key, value)
+			page = append(page, rawEntry{
+				key:   string(k),
+				value: slices.Clone(value),
+			})
+			return nil
 		})
 		if err != nil {
 			return metastore.ListResult{}, err
 		}
 		if res.Revision == 0 {
 			res.Revision = metastore.Revision(rev)
+		}
+		var last, pageEnd string
+		rest := false // a record follows the page's last match
+		for _, item := range page {
+			last = item.key
+			if l.full(&res) {
+				rest = true
+				break
+			}
+			pageEnd = item.key
+			if err := l.visit(ctx, &res, item.key, item.value, int64(res.Revision)); err != nil {
+				return metastore.ListResult{}, err
+			}
 		}
 		switch {
 		case l.full(&res):
@@ -443,7 +457,7 @@ func (l *lister) walk(ctx context.Context) (metastore.ListResult, error) {
 			return errPageFull
 		}
 		pageEnd = key
-		return l.visit(ctx, &res, key, value)
+		return l.visit(ctx, &res, key, value, 0)
 	})
 	if err != nil && !errors.Is(err, errPageFull) {
 		return metastore.ListResult{}, err

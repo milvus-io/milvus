@@ -127,6 +127,16 @@ func (info *VChannelView) AssignmentMeta() *streamingpb.VChannelMeta {
 	return proto.Clone(info.meta).(*streamingpb.VChannelMeta)
 }
 
+// RetainsSplitTargetSegments reports whether split-target segment assignments
+// on this source shard must stay in P_source's catalog until S has retired
+// (completed RetireSplitSource or tombstoned DropCollection).
+func (info *VChannelView) RetainsSplitTargetSegments() bool {
+	info.mu.Lock()
+	defer info.mu.Unlock()
+	return info.closingLocked(0) ||
+		(info.meta.GetState() != streamingpb.VChannelState_VCHANNEL_STATE_TOMBSTONED && !metautil.IsRetiredSplitSource(info.meta))
+}
+
 // WritePathRecoveryState captures write-path state with a shared, read-only
 // Schema. Callers may retain it across history updates and cleanup, but must
 // not modify the schema or its nested values.

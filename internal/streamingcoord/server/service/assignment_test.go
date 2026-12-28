@@ -24,10 +24,13 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/resource"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/cchannel"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
+	"github.com/milvus-io/milvus/pkg/v3/mocks/mock_kv"
 	"github.com/milvus-io/milvus/pkg/v3/mocks/proto/mock_streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/syncutil"
 )
@@ -1400,4 +1403,164 @@ func useTestClusterPrefix(t *testing.T) {
 	prefix := &paramtable.Get().CommonCfg.ClusterPrefix
 	oldPrefix := prefix.SwapTempValue("by-dev")
 	t.Cleanup(func() { prefix.SwapTempValue(oldPrefix) })
+}
+
+func TestUpdateReplicateConfigurationRejectsAddMemberDuringActiveShardSplit(t *testing.T) {
+	useTestClusterPrefix(t)
+
+	clusterA := &commonpb.MilvusCluster{
+		ClusterId:       "by-dev",
+		Pchannels:       []string{"by-dev-1"},
+		ConnectionParam: &commonpb.ConnectionParam{Uri: "http://a:19530", Token: "tok-a"},
+	}
+	clusterB := &commonpb.MilvusCluster{
+		ClusterId:       "test2",
+		Pchannels:       []string{"test2-1"},
+		ConnectionParam: &commonpb.ConnectionParam{Uri: "http://b:19530", Token: "tok-b"},
+	}
+	clusterC := &commonpb.MilvusCluster{
+		ClusterId:       "test3",
+		Pchannels:       []string{"test3-1"},
+		ConnectionParam: &commonpb.ConnectionParam{Uri: "http://c:19530", Token: "tok-c"},
+	}
+
+	standaloneCfg := &commonpb.ReplicateConfiguration{
+		Clusters: []*commonpb.MilvusCluster{clusterA},
+	}
+	twoClusterCfg := &commonpb.ReplicateConfiguration{
+		Clusters: []*commonpb.MilvusCluster{clusterA, clusterB},
+		CrossClusterTopology: []*commonpb.CrossClusterTopology{
+			{SourceClusterId: "by-dev", TargetClusterId: "test2"},
+		},
+	}
+	threeClusterCfg := &commonpb.ReplicateConfiguration{
+		Clusters: []*commonpb.MilvusCluster{clusterA, clusterB, clusterC},
+		CrossClusterTopology: []*commonpb.CrossClusterTopology{
+			{SourceClusterId: "by-dev", TargetClusterId: "test2"},
+			{SourceClusterId: "by-dev", TargetClusterId: "test3"},
+		},
+	}
+	switchOverCfg := &commonpb.ReplicateConfiguration{
+		Clusters: []*commonpb.MilvusCluster{clusterA, clusterB},
+		CrossClusterTopology: []*commonpb.CrossClusterTopology{
+			{SourceClusterId: "test2", TargetClusterId: "by-dev"},
+		},
+	}
+	failOverFromThreeCfg := &commonpb.ReplicateConfiguration{
+		Clusters: []*commonpb.MilvusCluster{clusterA, clusterC},
+		CrossClusterTopology: []*commonpb.CrossClusterTopology{
+			{SourceClusterId: "by-dev", TargetClusterId: "test3"},
+		},
+	}
+
+	// Unit-test addsNewReplicationMember across all topology transitions.
+	assert.True(t, addsNewReplicationMember(nil, twoClusterCfg))
+	assert.True(t, addsNewReplicationMember(standaloneCfg, twoClusterCfg))
+	assert.True(t, addsNewReplicationMember(twoClusterCfg, threeClusterCfg))
+	assert.False(t, addsNewReplicationMember(twoClusterCfg, switchOverCfg))
+	assert.False(t, addsNewReplicationMember(threeClusterCfg, twoClusterCfg))
+	assert.False(t, addsNewReplicationMember(twoClusterCfg, standaloneCfg))
+	assert.False(t, addsNewReplicationMember(&commonpb.ReplicateConfiguration{
+		Clusters: []*commonpb.MilvusCluster{clusterA, clusterB, clusterC},
+		CrossClusterTopology: []*commonpb.CrossClusterTopology{
+			{SourceClusterId: "test2", TargetClusterId: "by-dev"},
+			{SourceClusterId: "test2", TargetClusterId: "test3"},
+		},
+	}, failOverFromThreeCfg))
+
+	mockGetClusterChannels := mockey.Mock(channel.GetClusterChannels).Return(message.ClusterChannels{
+		Channels:       []string{"by-dev-1"},
+		ControlChannel: "by-dev-1_vcchan",
+	}).Build()
+	defer mockGetClusterChannels.UnPatch()
+
+	runCase := func(
+		t *testing.T,
+		currentCfg, incomingCfg *commonpb.ReplicateConfiguration,
+		setupKV func(*mock_kv.MockMetaKv),
+		expectBroadcast bool,
+	) error {
+		t.Helper()
+		metaKV := mock_kv.NewMockMetaKv(t)
+		if setupKV != nil {
+			setupKV(metaKV)
+		}
+		resource.InitForTest(resource.OptMetaKV(metaKV))
+		t.Cleanup(func() { resource.InitForTest() })
+
+		broadcast.ResetBroadcaster()
+		snmanager.ResetStreamingNodeManager()
+		b := mock_balancer.NewMockBalancer(t)
+		b.EXPECT().WatchChannelAssignments(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, cb balancer.WatchChannelAssignmentsCallback) error {
+			<-ctx.Done()
+			return ctx.Err()
+		}).Maybe()
+		b.EXPECT().GetLatestChannelAssignment().Return(&balancer.WatchChannelAssignmentsCallbackParam{
+			PChannelView: &channel.PChannelView{
+				Channels: map[channel.ChannelID]*channel.PChannelMeta{
+					{Name: "by-dev-1"}: channel.NewPChannelMeta("by-dev-1", types.AccessModeRW),
+				},
+			},
+			ReplicateConfiguration: currentCfg,
+		}, nil)
+		b.EXPECT().Close().Return().Maybe()
+		balance.Register(b)
+
+		mba := mock_broadcaster.NewMockBroadcastAPI(t)
+		if expectBroadcast {
+			mba.EXPECT().Broadcast(mock.Anything, mock.Anything).Return(&types.BroadcastAppendResult{}, nil).Once()
+		}
+		mba.EXPECT().Close().Return().Once()
+		mb := mock_broadcaster.NewMockBroadcaster(t)
+		mb.EXPECT().WithResourceKeys(mock.Anything, message.NewExclusiveClusterResourceKey()).Return(mba, nil).Once()
+		mb.EXPECT().Close().Return().Maybe()
+		broadcast.Register(mb)
+
+		as := NewAssignmentService()
+		_, err := as.UpdateReplicateConfiguration(context.Background(), &streamingpb.UpdateReplicateConfigurationRequest{
+			Configuration: incomingCfg,
+		})
+		return err
+	}
+
+	t.Run("standalone_to_replicated_blocked_when_split_active", func(t *testing.T) {
+		err := runCase(t, nil, twoClusterCfg, func(kv *mock_kv.MockMetaKv) {
+			kv.EXPECT().HasPrefix(mock.Anything, metautil.ShardSplitActivePrefix).Return(true, nil).Once()
+		}, false)
+		assert.ErrorIs(t, err, merr.ErrServiceNotReady)
+		assert.ErrorContains(t, err, "cannot add new replication target cluster while a shard split is active")
+	})
+
+	t.Run("add_new_member_blocked_when_split_active", func(t *testing.T) {
+		err := runCase(t, twoClusterCfg, threeClusterCfg, func(kv *mock_kv.MockMetaKv) {
+			kv.EXPECT().HasPrefix(mock.Anything, metautil.ShardSplitActivePrefix).Return(true, nil).Once()
+		}, false)
+		assert.ErrorIs(t, err, merr.ErrServiceNotReady)
+		assert.ErrorContains(t, err, "cannot add new replication target cluster while a shard split is active")
+	})
+
+	t.Run("add_new_member_propagates_metakv_error", func(t *testing.T) {
+		kvErr := errors.New("etcd unavailable")
+		err := runCase(t, twoClusterCfg, threeClusterCfg, func(kv *mock_kv.MockMetaKv) {
+			kv.EXPECT().HasPrefix(mock.Anything, metautil.ShardSplitActivePrefix).Return(false, kvErr).Once()
+		}, false)
+		assert.ErrorIs(t, err, kvErr)
+	})
+
+	t.Run("add_new_member_allowed_when_no_split_active", func(t *testing.T) {
+		err := runCase(t, twoClusterCfg, threeClusterCfg, func(kv *mock_kv.MockMetaKv) {
+			kv.EXPECT().HasPrefix(mock.Anything, metautil.ShardSplitActivePrefix).Return(false, nil).Once()
+		}, true)
+		assert.NoError(t, err)
+	})
+
+	t.Run("switchover_allowed_while_split_active", func(t *testing.T) {
+		err := runCase(t, twoClusterCfg, switchOverCfg, nil, true)
+		assert.NoError(t, err)
+	})
+
+	t.Run("remove_member_allowed_while_split_active", func(t *testing.T) {
+		err := runCase(t, threeClusterCfg, twoClusterCfg, nil, true)
+		assert.NoError(t, err)
+	})
 }

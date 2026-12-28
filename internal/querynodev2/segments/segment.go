@@ -355,6 +355,7 @@ type LocalSegment struct {
 	// cached results, to avoid too many CGO calls
 	memSize         *atomic.Int64
 	binlogSize      *atomic.Int64
+	binlogAccount   *loadedBinlogAccount
 	relatedDataSize *atomic.Int64
 	rowNum          *atomic.Int64
 	insertCount     *atomic.Int64
@@ -1158,8 +1159,11 @@ func (s *LocalSegment) Release(ctx context.Context, opts ...releaseOption) {
 	// Refund PK candidate resource
 	s.Refund()
 
-	binlogSize := s.binlogSize.Load()
-	if binlogSize > 0 {
+	if s.binlogAccount != nil {
+		s.binlogAccount.release()
+		s.binlogAccount = nil
+		s.binlogSize.Store(0)
+	} else if binlogSize := s.binlogSize.Load(); binlogSize > 0 {
 		// no concurrent change to s.binlogSize, so the subtraction is safe
 		s.manager.SubLoadedBinlogSize(binlogSize)
 		s.binlogSize.Store(0)

@@ -20,6 +20,7 @@ import (
 	"context"
 	"testing"
 
+	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/types/known/fieldmaskpb"
@@ -28,8 +29,11 @@ import (
 	"github.com/milvus-io/milvus/internal/metastore/mocks"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/internal/mocks/streamingcoord/server/mock_broadcaster"
+	"github.com/milvus-io/milvus/internal/streamingcoord/server/balancer/channel"
+	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster"
 	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/rmq"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
@@ -122,6 +126,7 @@ func TestSplitAdmissionBroadcastRejectsNonSchemaAlterCollection(t *testing.T) {
 		WithBroadcast([]string{"p_42v0"}).MustBuildBroadcast()
 	_, err := api.Broadcast(t.Context(), alterProp)
 	require.ErrorIs(t, err, merr.ErrServiceNotReady)
+	require.True(t, errors.Is(err, broadcaster.ErrBroadcastTaskNotCreated))
 	require.EqualValues(t, 42, checker.checkedColl)
 	require.Equal(t, "AlterCollection", checker.checkedOp)
 
@@ -135,6 +140,7 @@ func TestSplitAdmissionBroadcastRejectsNonSchemaAlterCollection(t *testing.T) {
 		WithBroadcast([]string{"p_43v0"}).MustBuildBroadcast()
 	_, err = api.Broadcast(t.Context(), renameMsg)
 	require.ErrorIs(t, err, merr.ErrServiceNotReady)
+	require.True(t, errors.Is(err, broadcaster.ErrBroadcastTaskNotCreated))
 	require.EqualValues(t, 43, checker.checkedColl)
 	require.Equal(t, "AlterCollection", checker.checkedOp)
 }
@@ -221,4 +227,165 @@ func TestSwitchShardSplitAckResolvesPersistedSwitchTimeTickWithoutExtra(t *testi
 	require.Equal(t, etcdpb.ShardState_ShardFenced, updated.ShardInfos[src].State)
 	require.Equal(t, etcdpb.ShardState_ShardNormal, updated.ShardInfos[t1].State)
 	require.Equal(t, etcdpb.ShardState_ShardNormal, updated.ShardInfos[t2].State)
+}
+
+func TestSplitRoutingGeneralCntGetPChannelInfoAndSwitchAckEdgeCases(t *testing.T) {
+	ctx := t.Context()
+	channel.ResetStaticPChannelStatsManager()
+	channel.RecoverPChannelStatsManager(nil)
+
+	catalog := mocks.NewRootCoordCatalog(t)
+	catalog.EXPECT().AlterCollection(mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, false).Return(nil).Times(3)
+	mt := newViewTestMetaTable(t, catalog)
+
+	src, t1, t2 := "p0_100v0", "p1_100v1", "p2_100v2"
+	ctrl := funcutil.GetControlChannel("p0")
+	coll := newViewTestCollection()
+	coll.State = etcdpb.CollectionState_CollectionCreated
+	coll.ShardsNum = 1
+	coll.ShardModulus = 1
+	coll.PhysicalChannelNames = []string{"p0"}
+	coll.VirtualChannelNames = []string{src}
+	coll.ShardInfos = map[string]*model.ShardInfo{
+		src: {PChannelName: "p0", VChannelName: src, State: etcdpb.ShardState_ShardNormal, Residues: []uint32{0}},
+	}
+	mt.names.createDbIfNotExist(viewTestDBName)
+	mt.aliases.createDbIfNotExist(viewTestDBName)
+	mt.names.insert(viewTestDBName, coll.Name, viewTestCollID)
+	mt.setCollectionLocked(coll)
+	partCount := coll.GetPartitionNum(true)
+	mt.generalCnt = partCount * int(coll.ShardsNum)
+
+	// Prepare keeps ShardsNum == 1 -> generalCnt unchanged.
+	_, err := mt.ApplySplitRouting(ctx, viewTestCollID, shardSplitRoutingPrepare, src, []string{t1, t2}, 100)
+	require.NoError(t, err)
+	require.Equal(t, partCount, mt.GetGeneralCount(ctx))
+	require.Len(t, mt.GetPChannelInfo(ctx, "p0").GetCollections(), 1)
+	require.Len(t, mt.GetPChannelInfo(ctx, "p1").GetCollections(), 1)
+
+	// Primary SwitchShardSplit with ResolveShardSplitSwitchTimeTick == 0 uses header SwitchTimeTick (500)
+	// even when source redelivered at 520 (500 < target 510 < 520).
+	core := newTestCore(withValidMixCoord(), withValidProxyManager(), withTsoAllocator(withOkTso(t)), withMeta(mt))
+	rec := &switchAckRecorder{persistedSwitchTick: 0}
+	core.SetSplitCoordinator(rec)
+	cb := &DDLCallback{Core: core}
+
+	raw := message.NewSwitchShardSplitMessageBuilderV2().
+		WithHeader(&message.SwitchShardSplitMessageHeader{
+			CollectionId:    viewTestCollID,
+			SplitTaskId:     9002,
+			SourceVchannel:  src,
+			TargetVchannels: []string{t1, t2},
+			SwitchTimeTick:  500,
+		}).
+		WithBody(&message.SwitchShardSplitMessageBody{}).
+		WithBroadcast([]string{src, t1, t2, ctrl}).
+		MustBuildBroadcast()
+
+	// Replicated SwitchShardSplit with persistedSwitchTick == 0 must return ErrServiceNotReady
+	// instead of falling back to primary's header SwitchTimeTick.
+	leg := raw.WithBroadcastID(1).SplitIntoMutableMessage()[0]
+	primary := leg.WithTimeTick(500).WithLastConfirmed(rmq.NewRmqID(1)).IntoImmutableMessage(rmq.NewRmqID(2))
+	replicated := message.MustNewReplicateMessage("primary", primary.IntoImmutableMessageProto())
+	secondary := replicated.WithTimeTick(501).WithLastConfirmed(rmq.NewRmqID(1)).IntoImmutableMessage(rmq.NewRmqID(3))
+	replBroadcast := message.MustAsBroadcastSwitchShardSplitMessageV2(secondary.IntoBroadcastMutableMessage())
+	replRes := message.BroadcastResultSwitchShardSplitMessageV2{
+		Message: replBroadcast,
+		Results: map[string]*message.AppendResult{
+			src:  {TimeTick: 520},
+			t1:   {TimeTick: 510},
+			t2:   {TimeTick: 515},
+			ctrl: {TimeTick: 525},
+		},
+	}
+	require.ErrorIs(t, cb.switchShardSplitV2AckCallback(ctx, replRes), merr.ErrServiceNotReady)
+
+	// Primary (non-replicated) succeeds using header SwitchTimeTick=500 and increments generalCnt by partCount * 1.
+	primaryRes := message.BroadcastResultSwitchShardSplitMessageV2{
+		Message: message.MustAsBroadcastSwitchShardSplitMessageV2(raw),
+		Results: replRes.Results,
+	}
+	require.NoError(t, cb.switchShardSplitV2AckCallback(ctx, primaryRes))
+	require.Equal(t, partCount*2, mt.GetGeneralCount(ctx))
+	// Idempotent Switch replay with zero header SwitchTimeTick falls back to Results[src].TimeTick on primary
+	// without double-incrementing generalCnt.
+	zeroHeaderRaw := message.NewSwitchShardSplitMessageBuilderV2().
+		WithHeader(&message.SwitchShardSplitMessageHeader{
+			CollectionId:    viewTestCollID,
+			SplitTaskId:     9002,
+			SourceVchannel:  src,
+			TargetVchannels: []string{t1, t2},
+			SwitchTimeTick:  0,
+		}).
+		WithBody(&message.SwitchShardSplitMessageBody{}).
+		WithBroadcast([]string{src, t1, t2, ctrl}).
+		MustBuildBroadcast()
+	require.NoError(t, cb.switchShardSplitV2AckCallback(ctx, message.BroadcastResultSwitchShardSplitMessageV2{
+		Message: message.MustAsBroadcastSwitchShardSplitMessageV2(zeroHeaderRaw),
+		Results: map[string]*message.AppendResult{
+			src:  {TimeTick: 505},
+			t1:   {TimeTick: 510},
+			t2:   {TimeTick: 515},
+			ctrl: {TimeTick: 525},
+		},
+	}))
+	require.Equal(t, partCount*2, mt.GetGeneralCount(ctx))
+
+	// Retire sets src to ShardRetired: generalCnt stays partCount*2, and GetPChannelInfo("p0") skips retired src!
+	_, err = mt.ApplySplitRouting(ctx, viewTestCollID, shardSplitRoutingRetire, src, nil, 600)
+	require.NoError(t, err)
+	require.Equal(t, partCount*2, mt.GetGeneralCount(ctx))
+	require.Empty(t, mt.GetPChannelInfo(ctx, "p0").GetCollections())
+	require.Len(t, mt.GetPChannelInfo(ctx, "p1").GetCollections(), 1)
+	require.Len(t, mt.GetPChannelInfo(ctx, "p2").GetCollections(), 1)
+
+	// Restoring collection waits (ErrServiceNotReady); permanently failed restore short-circuits cleanly.
+	prepRaw := message.NewPrepareShardSplitMessageBuilderV2().
+		WithHeader(&message.PrepareShardSplitMessageHeader{
+			CollectionId:    viewTestCollID,
+			SplitTaskId:     9002,
+			SourceVchannel:  src,
+			TargetVchannels: []string{t1, t2},
+		}).
+		WithBody(&message.PrepareShardSplitMessageBody{}).
+		WithBroadcast([]string{src, t1, t2, ctrl}).
+		MustBuildBroadcast()
+	prepRes := message.BroadcastResultPrepareShardSplitMessageV2{
+		Message: message.MustAsBroadcastPrepareShardSplitMessageV2(prepRaw),
+		Results: replRes.Results,
+	}
+	restoringColl := mt.collID2Meta[viewTestCollID].Clone()
+	restoringColl.State = etcdpb.CollectionState_CollectionRestoring
+	mt.setCollectionLocked(restoringColl)
+	require.ErrorIs(t, cb.prepareShardSplitV2AckCallback(ctx, prepRes), merr.ErrServiceNotReady)
+	require.ErrorIs(t, cb.switchShardSplitV2AckCallback(ctx, primaryRes), merr.ErrServiceNotReady)
+
+	restoreFailedColl := mt.collID2Meta[viewTestCollID].Clone()
+	restoreFailedColl.State = etcdpb.CollectionState_CollectionRestoreFailed
+	mt.setCollectionLocked(restoreFailedColl)
+	require.NoError(t, cb.prepareShardSplitV2AckCallback(ctx, prepRes))
+	require.NoError(t, cb.switchShardSplitV2AckCallback(ctx, primaryRes))
+
+	// Dropping (!coll.Available()) or missing collection short-circuits switchShardSplitV2AckCallback before ResolveShardSplitSwitchTimeTick.
+	rec.resolveErr = merr.WrapErrServiceInternalMsg("must not be called for dropped/dropping collection")
+	droppingColl := mt.collID2Meta[viewTestCollID].Clone()
+	droppingColl.State = etcdpb.CollectionState_CollectionDropping
+	mt.setCollectionLocked(droppingColl)
+	require.NoError(t, cb.switchShardSplitV2AckCallback(ctx, primaryRes))
+
+	missingRaw := message.NewSwitchShardSplitMessageBuilderV2().
+		WithHeader(&message.SwitchShardSplitMessageHeader{
+			CollectionId:    999999,
+			SplitTaskId:     9003,
+			SourceVchannel:  src,
+			TargetVchannels: []string{t1, t2},
+			SwitchTimeTick:  500,
+		}).
+		WithBody(&message.SwitchShardSplitMessageBody{}).
+		WithBroadcast([]string{src, t1, t2, ctrl}).
+		MustBuildBroadcast()
+	require.NoError(t, cb.switchShardSplitV2AckCallback(ctx, message.BroadcastResultSwitchShardSplitMessageV2{
+		Message: message.MustAsBroadcastSwitchShardSplitMessageV2(missingRaw),
+		Results: replRes.Results,
+	}))
 }

@@ -30,7 +30,10 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 )
 
-const ShardSplitTaskPrefix = "datacoord-meta/shard-split-task/"
+const (
+	ShardSplitTaskPrefix   = "datacoord-meta/shard-split-task/"
+	ShardSplitActivePrefix = "datacoord-meta/shard-split-active/"
+)
 
 func ShardSplitTaskKey(collectionID, taskID int64) string {
 	return fmt.Sprintf("%s%d/%d", ShardSplitTaskPrefix, collectionID, taskID)

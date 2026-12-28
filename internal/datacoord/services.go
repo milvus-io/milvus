@@ -2190,13 +2190,23 @@ func (s *Server) createImportJobFromAck(ctx context.Context, result message.Broa
 		resp.Status = merr.Status(err)
 		return resp, nil
 	}
+	collectionVChannels := importCollectionInfo.VChannelNames
+	if shardRouting == nil && len(vchannels) > 0 {
+		filtered := make([]string, 0, len(collectionVChannels))
+		for _, ch := range collectionVChannels {
+			if _, ok := result.Results[ch]; ok {
+				filtered = append(filtered, ch)
+			}
+		}
+		collectionVChannels = filtered
+	}
 	job := bulkimport.NewJob(&datapb.ImportJob{
 		ShardRouting:        shardRouting,
 		JobID:               jobID,
 		CollectionID:        body.GetCollectionID(),
 		CollectionName:      body.GetCollectionName(),
 		PartitionIDs:        body.GetPartitionIDs(),
-		Vchannels:           routing.ImportWALChannels(shardRouting, importCollectionInfo.VChannelNames),
+		Vchannels:           routing.ImportWALChannels(shardRouting, collectionVChannels),
 		Schema:              body.GetSchema(),
 		TimeoutTs:           timeoutTs,
 		CleanupTs:           math.MaxUint64,
@@ -2458,27 +2468,28 @@ func (s *Server) CreateSnapshot(ctx context.Context, req *datapb.CreateSnapshotR
 		return merr.Status(err), nil
 	}
 
-	// Re-check collection availability while holding the collection resource
-	// lock. DropCollection may win the race between the pre-lock collection
-	// resolution above and lock acquisition; in that case this request must
-	// terminate before broadcasting a CreateSnapshot message whose ack callback
-	// can no longer generate a valid snapshot.
-	current := s.meta.GetCollection(req.GetCollectionId())
-	if !current.IsCreated() {
+	// Re-check collection availability and refresh the routing image while holding
+	// the collection resource lock. DropCollection, RenameCollection, or a shard
+	// split may have run between pre-lock resolution and lock acquisition.
+	coll = s.meta.GetCollection(req.GetCollectionId())
+	if !coll.IsCreated() {
 		recordDuration = false
-		mlog.Warn(ctx, "CreateSnapshot: collection not found after lock")
+		mlog.Warn(ctx, "CreateSnapshot: collection not found after lock", mlog.FieldCollectionID(req.GetCollectionId()))
 		return merr.Status(merr.WrapErrCollectionNotFound(req.GetCollectionId())), nil
+	}
+	if coll.DatabaseName != dbName || coll.Schema.GetName() != collectionName {
+		recordDuration = false
+		mlog.Warn(ctx, "CreateSnapshot: collection renamed during lock acquisition",
+			mlog.FieldCollectionID(req.GetCollectionId()),
+			mlog.FieldDbName(dbName),
+			mlog.FieldCollectionName(collectionName))
+		return merr.Status(merr.WrapErrServiceNotReadyMsg("collection %d was renamed concurrently during CreateSnapshot; retry", req.GetCollectionId())), nil
 	}
 	// A restore of the snapshot would copy the rows without the writes of the
 	// WAL, so a collection with a primary key index has no snapshot.
 	if index.HasLivePKIndex(s.indexMeta, req.GetCollectionId()) {
 		recordDuration = false
 		return merr.Status(index.ErrPKIndexRejects("snapshot", req.GetCollectionId())), nil
-	}
-
-	if current.DatabaseName != dbName || current.Schema.GetName() != collectionName {
-		recordDuration = false
-		return merr.Status(merr.WrapErrServiceNotReadyMsg("collection %d renamed or moved during snapshot admission", req.GetCollectionId())), nil
 	}
 
 	// Double-check after acquiring lock — another goroutine may have created it.
@@ -2546,6 +2557,9 @@ func (s *Server) BatchUpdateManifest(ctx context.Context, req *datapb.BatchUpdat
 		return merr.Status(err), nil
 	}
 	defer broadcaster.Close()
+	if err := s.CheckShardSplitOperation(ctx, req.GetCollectionId(), "BatchUpdateManifest"); err != nil {
+		return merr.Status(err), nil
+	}
 
 	// Every item must name a segment of req.CollectionId, the collection the
 	// proxy resolved and authorized this request for. DataCoord cannot check

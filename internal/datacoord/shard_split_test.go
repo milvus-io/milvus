@@ -359,13 +359,15 @@ func TestShardSplitPlannerAndDrainingDeleteCertificate(t *testing.T) {
 	require.Equal(t, task.TargetVchannels[0], queue.jobs[2].SplitTargetVchannel)
 	require.EqualValues(t, 20, queue.jobs[2].SplitSwitchTimeTick)
 
-	// Once live L0 is gone and TransformMaterializedTimeTick >= 20, DataCoord
-	// advances TransformStartAfterTimetick locally without dispatching an empty L0 job!
+	// Once live L0 is gone and TransformMaterializedTimeTick >= 20, drainSplitSource
+	// returns true without dispatching an empty L0 job or redundantly rewriting segments
+	// before FinishShardSplitDrain!
 	s.meta.Segments.DropSegment(11)
 	done, err = s.drainSplitSource(ctx, task)
 	require.NoError(t, err)
 	require.True(t, done)
 	require.Len(t, queue.jobs, 3, "must not dispatch empty DataNode L0 job when len(l0)==0")
+	require.NoError(t, s.meta.AdvanceSplitSourceTransformStart(ctx, task))
 	for _, id := range []int64{2, 4, 6} {
 		require.EqualValues(t, 20, s.meta.GetSegment(ctx, id).GetTransformStartAfterTimetick())
 	}

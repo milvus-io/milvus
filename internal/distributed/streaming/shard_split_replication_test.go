@@ -30,6 +30,7 @@ import (
 	"github.com/milvus-io/milvus/internal/mocks/streamingcoord/mock_client"
 	"github.com/milvus-io/milvus/internal/mocks/streamingnode/client/mock_handler"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
+	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
@@ -101,6 +102,34 @@ func TestShardSplitReplicatedControlsUseLocalAddressesAndCertificates(t *testing
 	require.ErrorIs(t, m.header(&badSrc, []string{"a", "b"}), context.Canceled)
 	require.Error(t, m.header(&src, []string{"a"}))
 	require.Error(t, m.header(&src, []string{"a", "bad"}))
+
+	restoreRaw := message.NewRestoreSnapshotMessageBuilderV2().
+		WithHeader(&message.RestoreSnapshotMessageHeader{CollectionId: 100, JobId: 77, SnapshotId: 99}).
+		WithBody(&message.RestoreSnapshotMessageBody{
+			Collection: &msgpb.CreateCollectionRequest{
+				PhysicalChannelNames: []string{"pri_1", "pri_2"},
+				VirtualChannelNames:  []string{"pri_1_100v0", "pri_2_100v1"},
+			},
+			ShardRouting: &datapb.SnapshotShardRouting{
+				ShardModulus: 4,
+				Shards: []*datapb.ShardResidues{
+					{Vchannel: "pri_1_100v0", Residues: []uint32{0, 2}},
+					{Vchannel: "pri_2_100v1", Residues: []uint32{1, 3}},
+				},
+			},
+		}).
+		WithVChannel("pri_1_100v0").
+		MustBuildMutable()
+	restoreImm := restoreRaw.WithLastConfirmedUseMessageID().WithTimeTick(321).IntoImmutableMessage(pulsarwal.NewPulsarID(pulsar.NewMessageID(1, 2, 3, 4)))
+	restoreReplay := message.MustNewReplicateMessage("pri", restoreImm.IntoImmutableMessageProto())
+	require.NoError(t, service.overwriteRestoreSnapshotMessage(graph.GetCluster("pri"), restoreReplay))
+	restoredBody := message.MustAsMutableRestoreSnapshotMessageV2(restoreReplay).MustBody()
+	require.Equal(t, []string{"sec_1", "sec_2"}, restoredBody.GetCollection().GetPhysicalChannelNames())
+	require.Equal(t, []string{"sec_1_100v0", "sec_2_100v1"}, restoredBody.GetCollection().GetVirtualChannelNames())
+	require.Equal(t, []*datapb.ShardResidues{
+		{Vchannel: "sec_1_100v0", Residues: []uint32{0, 2}},
+		{Vchannel: "sec_2_100v1", Residues: []uint32{1, 3}},
+	}, restoredBody.GetShardRouting().GetShards())
 }
 
 func TestReplicateAppendRejectsUnmappedChannelInsideSplitMessage(t *testing.T) {
@@ -129,6 +158,21 @@ func TestReplicateAppendRejectsUnmappedChannelInsideSplitMessage(t *testing.T) {
 		{"switch target route", message.NewSwitchShardSplitMessageBuilderV2().
 			WithHeader(&message.SwitchShardSplitMessageHeader{SourceVchannel: source, TargetVchannels: []string{target0, unmapped}}).
 			WithBody(&message.SwitchShardSplitMessageBody{}).WithVChannel(source).MustBuildMutable()},
+		{"restore snapshot shard routing", message.NewRestoreSnapshotMessageBuilderV2().
+			WithHeader(&message.RestoreSnapshotMessageHeader{CollectionId: 9, JobId: 1, SnapshotId: 2}).
+			WithBody(&message.RestoreSnapshotMessageBody{
+				Collection: &msgpb.CreateCollectionRequest{
+					PhysicalChannelNames: []string{"pri_0", "pri_1"},
+					VirtualChannelNames:  []string{source, target0},
+				},
+				ShardRouting: &datapb.SnapshotShardRouting{
+					ShardModulus: 4,
+					Shards: []*datapb.ShardResidues{
+						{Vchannel: source, Residues: []uint32{0, 2}},
+						{Vchannel: unmapped, Residues: []uint32{1, 3}},
+					},
+				},
+			}).WithVChannel(source).MustBuildMutable()},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

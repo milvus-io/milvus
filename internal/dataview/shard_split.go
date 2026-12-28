@@ -119,19 +119,20 @@ func (m *dataViewManager) syncQuarantinedStateLocked(ctx context.Context, state 
 
 // remapDrainingSplitFlush routes tail segments flushed on a switched-out source
 // shard directly into their active target shard (whose SplitSource references
-// that parent), and advances the target shards' SplitSource.GrowingStartAfterTimetick
-// watermark (capped at SwitchTimeTick) when source WAL progress is reported.
-func remapDrainingSplitFlush(view *viewpb.DataViewOfCollection, event FlushDataViewEvent) ([]LoadableSegment, map[string]uint64) {
+// that parent), leaving event.GrowingTransformStarts untouched so
+// advanceTransformFrontiers can clamp draining SplitSource cursors against
+// pendingTransformProjector constraints.
+func remapDrainingSplitFlush(view *viewpb.DataViewOfCollection, event FlushDataViewEvent) []LoadableSegment {
 	shardsByVC := make(map[string]*viewpb.DataViewOfShard, len(view.GetShards()))
-	drainingTargets := make(map[string][]*viewpb.DataViewOfShard)
+	hasDrainingTargets := false
 	for _, sh := range view.GetShards() {
 		shardsByVC[sh.GetVchannel()] = sh
 		if ss := sh.GetSplitSource(); ss != nil && ss.GetSwitchTimetick() > 0 && ss.GetParentVchannel() != "" {
-			drainingTargets[ss.GetParentVchannel()] = append(drainingTargets[ss.GetParentVchannel()], sh)
+			hasDrainingTargets = true
 		}
 	}
-	if len(drainingTargets) == 0 {
-		return event.Segments, event.GrowingTransformStarts
+	if !hasDrainingTargets {
+		return event.Segments
 	}
 	segments := make([]LoadableSegment, len(event.Segments))
 	copy(segments, event.Segments)
@@ -145,27 +146,5 @@ func remapDrainingSplitFlush(view *viewpb.DataViewOfCollection, event FlushDataV
 			segments[i].VChannel = dst
 		}
 	}
-	starts := event.GrowingTransformStarts
-	for src, tick := range event.GrowingTransformStarts {
-		if shardsByVC[src] != nil || len(drainingTargets[src]) == 0 {
-			continue
-		}
-		for _, targetShard := range drainingTargets[src] {
-			ss := targetShard.GetSplitSource()
-			capped := min(tick, ss.GetSwitchTimetick())
-			if capped > ss.GetGrowingStartAfterTimetick() {
-				ss.GrowingStartAfterTimetick = capped
-			}
-		}
-		if starts != nil {
-			cloned := make(map[string]uint64, len(starts))
-			for k, v := range starts {
-				if k != src {
-					cloned[k] = v
-				}
-			}
-			starts = cloned
-		}
-	}
-	return segments, starts
+	return segments
 }

@@ -2,6 +2,7 @@ package vchannel
 
 import (
 	"context"
+	"math"
 	"sync/atomic"
 
 	"google.golang.org/protobuf/proto"
@@ -75,6 +76,10 @@ func (m *VChannelRecoveryModule) snapshotForReplica(prefix, floor uint64, includ
 }
 
 func (q *ReplicaQueries) tryCaptureFromWriter(ctx context.Context, meta *viewpb.QueryViewMeta, scope captureScope, install func(walview.VChannelWALView)) (bool, error) {
+	return q.tryCaptureFromWriterWithMode(ctx, meta, scope, scope == captureGrowing, install)
+}
+
+func (q *ReplicaQueries) tryCaptureFromWriterWithMode(ctx context.Context, meta *viewpb.QueryViewMeta, scope captureScope, startFollower bool, install func(walview.VChannelWALView)) (bool, error) {
 	// While a split target still anchors a parent SplitSource, growing/metadata
 	// capture must merge parent segments and chain parent->target TransformLog
 	// streams via the catalog path instead of reading only the local writer.
@@ -128,8 +133,11 @@ func (q *ReplicaQueries) tryCaptureFromWriter(ctx context.Context, meta *viewpb.
 			seg.Data.InsertMessages = append(pending, seg.Data.InsertMessages...)
 		}
 	}
+	if scope != captureSchema && !startFollower && q.channelHadSplitHistoryLocked(meta.Vchannel) {
+		view.BaseSplitSourceTimeTick = math.MaxUint64 - 1
+	}
 	view.TransformLogStream = stream
-	return true, q.installReplicaViewLocked(ctx, meta, scope, view, install)
+	return true, q.installReplicaViewWithModeLocked(ctx, meta, scope, startFollower, view, 0, install)
 }
 
 func (q *ReplicaQueries) trySyncAssignmentsFromWriter(ctx context.Context, vc string, covered *atomic.Int64, required int64, enqueue func(walview.VChannelResourceEvent) bool) (bool, error) {

@@ -8,6 +8,8 @@ import (
 
 	"github.com/milvus-io/milvus/internal/views/coord/balancer/api"
 	"github.com/milvus-io/milvus/internal/views/coord/coordview"
+	"github.com/milvus-io/milvus/internal/views/qviews"
+	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 )
 
 func TestPartitionLoadAccounting(t *testing.T) {
@@ -172,6 +174,74 @@ func TestFullCurrentDataViewDoesNotCoverHistoricalPartitions(t *testing.T) {
 	require.True(t, c.GetCollection(1).LoadsAllPartitions())
 	require.False(t, c.GetCollection(1).LoadsPartition(2), "full load applies to the current DataView only")
 	require.Equal(t, int64(100), c.GetNode(1).TargetSize(), "historical partitions still require filtering")
+}
+
+func TestStandbyShadowShardLoadScopeAndCompatibleResource(t *testing.T) {
+	c := New(nil)
+	c.PublishNode(1, &api.NodeInfo{NodeID: 1, Alive: true, ResourceGroup: "rg1"})
+	c.PublishNode(2, &api.NodeInfo{NodeID: 2, Alive: true, ResourceGroup: "rg1"})
+
+	data := api.PrepareCollectionDataView(&api.CollectionDataView{
+		CollectionID: 1,
+		Shards: []*api.ShardDataView{
+			{
+				VChannel: "s",
+				Partitions: []*api.PartitionDataView{
+					{PartitionID: 1, Segments: []*api.SegmentDataView{{SegmentID: 101, LogicalSize: 100}}},
+					{PartitionID: 2, Segments: []*api.SegmentDataView{{SegmentID: 201, LogicalSize: 300}}},
+				},
+			},
+			{
+				VChannel:    "t1",
+				SplitSource: &viewpb.SplitSource{ParentVchannel: "s", SwitchTimetick: 0},
+				Partitions: []*api.PartitionDataView{
+					{PartitionID: 1, Segments: []*api.SegmentDataView{{SegmentID: 101, LogicalSize: 100}}},
+					{PartitionID: 2, Segments: []*api.SegmentDataView{{SegmentID: 201, LogicalSize: 300}}},
+				},
+			},
+			{
+				VChannel:    "t2",
+				SplitSource: &viewpb.SplitSource{ParentVchannel: "s", SwitchTimetick: 0},
+				Partitions: []*api.PartitionDataView{
+					{PartitionID: 1, Segments: []*api.SegmentDataView{{SegmentID: 101, LogicalSize: 100}}},
+					{PartitionID: 2, Segments: []*api.SegmentDataView{{SegmentID: 201, LogicalSize: 300}}},
+				},
+			},
+		},
+	})
+	c.PublishDataView(1, data)
+
+	// Full partition load stays 1x (400) instead of 3x (1200).
+	fullCfg := cacheConfig(1, 10)
+	fullCfg.PartitionIDs = []int64{1, 2}
+	c.PublishLoadConfig(1, fullCfg, 1)
+	require.Equal(t, int64(400), c.GetCollection(1).LoadedSize())
+	require.Equal(t, int64(400), c.GetCollection(1).ShardLoadedSize("t1"))
+	require.Equal(t, int64(400), c.GetResourceGroup("rg1").Demand(2))
+
+	// Partial partition load stays 1x (100) instead of 3x (300), while ShardLoadedSize("t1") keeps t1's 100.
+	partialCfg := fullCfg.Clone()
+	partialCfg.PartitionIDs = []int64{1}
+	c.PublishLoadConfig(1, partialCfg, 2)
+	require.False(t, c.GetCollection(1).LoadsAllPartitions())
+	require.Equal(t, int64(100), c.GetCollection(1).LoadedSize())
+	require.Equal(t, int64(100), c.GetCollection(1).ShardLoadedSize("t1"))
+	require.Equal(t, int64(100), c.GetResourceGroup("rg1").Demand(2))
+
+	// Verify PlacementNode.HasCompatibleResource matches across DataVersions for identical (PartitionID, SegmentID, LoadInfoVersion).
+	c.PublishShard(qviews.ShardID{ReplicaID: 10, VChannel: "s"}, &coordview.ShardStats{
+		Resources: map[int64]map[coordview.ResourceKey]struct{}{
+			1: {
+				{PartitionID: 1, SegmentID: 101, DataVersion: qviews.DataVersion{StreamingVersion: 1}, LoadInfoVersion: 2}: {},
+			},
+		},
+	})
+	pn := c.GetCollection(1).PlacementNode(1)
+	require.NotNil(t, pn)
+	require.True(t, pn.HasCompatibleResource(1, 101, 2))
+	require.False(t, pn.HasCompatibleResource(1, 101, 3))
+	require.False(t, pn.HasCompatibleResource(2, 101, 2))
+	require.False(t, pn.HasCompatibleResource(1, 999, 2))
 }
 
 func BenchmarkLoadedRowSummaries(b *testing.B) {

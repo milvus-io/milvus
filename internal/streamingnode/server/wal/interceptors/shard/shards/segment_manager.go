@@ -161,6 +161,11 @@ func (s *segmentAllocManager) GetVChannel() string {
 	return s.inner.GetVchannel()
 }
 
+// GetSplitTargetVchannel returns the split target vchannel of the segment assignment meta.
+func (s *segmentAllocManager) GetSplitTargetVchannel() string {
+	return s.inner.GetSplitTargetVchannel()
+}
+
 // AckSem returns the ack sem.
 func (s *segmentAllocManager) AckSem() int32 {
 	return s.ackSem.Load()

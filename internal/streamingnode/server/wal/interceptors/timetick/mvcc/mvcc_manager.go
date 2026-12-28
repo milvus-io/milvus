@@ -106,7 +106,7 @@ func (cm *MVCCManager) UpdateMVCC(msg message.MutableMessage) {
 			return
 		}
 	case message.MessageTypeCreateCollection:
-	case message.MessageTypeDropCollection:
+	case message.MessageTypeDropCollection, message.MessageTypeRetireSplitSource:
 		cm.retiredTimeTick = max(cm.retiredTimeTick, progress.write, progress.opening, tt)
 		delete(cm.vchannelMVCCTimestamps, vchannel)
 		return

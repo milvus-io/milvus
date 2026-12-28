@@ -4035,7 +4035,10 @@ func TestServer_CreateSnapshotBarrierBroadcast(t *testing.T) {
 		allocator:       snapshotTestAllocator(t),
 		snapshotManager: snapshot.NewSnapshotManager(nil, nil, nil, nil, nil, nil, nil, nil),
 		handler:         &embeddedHandler{},
-		meta:            meta.NewMetaWithCollections(&meta.CollectionInfo{ID: 100, DatabaseName: "default", Schema: &schemapb.CollectionSchema{Name: "collection"}}),
+		meta: meta.NewMetaWithCollections(&meta.CollectionInfo{
+			ID: 100, DatabaseName: "default", Schema: &schemapb.CollectionSchema{Name: "collection"},
+			VChannelNames: []string{"p1_100v0", "p2_100v1"},
+		}),
 	}
 	server.stateCode.Store(commonpb.StateCode_Healthy)
 	resp, err := server.CreateSnapshot(ctx, &datapb.CreateSnapshotRequest{Name: "snap", CollectionId: 100})
@@ -4210,7 +4213,11 @@ func TestServer_CreateSnapshot_AdditionalCases(t *testing.T) {
 		server := &Server{
 			snapshotManager: snapshot.NewSnapshotManager(nil, nil, nil, nil, nil, nil, nil, nil),
 			handler:         fakeHandler,
-			meta:            meta.NewMetaWithCollections(&meta.CollectionInfo{ID: 100, DatabaseName: "default", Schema: &schemapb.CollectionSchema{Name: "test_collection"}}),
+			meta: meta.NewMetaWithCollections(&meta.CollectionInfo{
+				ID:           100,
+				DatabaseName: "default",
+				Schema:       &schemapb.CollectionSchema{Name: "test_collection"},
+			}),
 		}
 		server.stateCode.Store(commonpb.StateCode_Healthy)
 
@@ -8686,7 +8693,14 @@ func TestServer_CreateSnapshot_PreparationFailures(t *testing.T) {
 				return 7001, nil
 			}).Build()
 			defer alloc.UnPatch()
-			server = &Server{allocator: &testAllocator{}, snapshotManager: &snapshot.Manager{}, handler: &embeddedHandler{}, meta: meta.NewMetaWithCollections(&meta.CollectionInfo{ID: 100, DatabaseName: "default", Schema: &schemapb.CollectionSchema{Name: "books"}})}
+			server = &Server{
+				allocator:       &testAllocator{},
+				snapshotManager: &snapshot.Manager{},
+				handler:         &embeddedHandler{},
+				meta: meta.NewMetaWithCollections(&meta.CollectionInfo{
+					ID: 100, DatabaseName: "default", Schema: &schemapb.CollectionSchema{Name: "books"}, VChannelNames: []string{"p1_100v0"},
+				}),
+			}
 			if scenario == "unsupported_base" {
 				seg := admissionSegment(5)
 				seg.CollectionID = 100
@@ -8778,7 +8792,7 @@ func TestSnapshotCreateDurationMetrics(t *testing.T) {
 			collection := mockey.Mock((*embeddedHandler).GetCollection).Return(coll, nil).Build()
 			defer collection.UnPatch()
 			server := seedCollections(&Server{allocator: snapshotTestAllocator(t), snapshotManager: snapshot.NewSnapshotManager(nil, nil, nil, nil, nil, nil, nil, nil), handler: &embeddedHandler{}},
-				&meta.CollectionInfo{ID: tc.collectionID, DatabaseName: "default", Schema: &schemapb.CollectionSchema{Name: "books"}, State: tc.collectionState})
+				&meta.CollectionInfo{ID: tc.collectionID, State: tc.collectionState, DatabaseName: "default", Schema: &schemapb.CollectionSchema{Name: "books"}, VChannelNames: []string{"p1_47097v0"}})
 			server.stateCode.Store(tc.state)
 			start := mockey.Mock(broadcast.StartBroadcastWithResourceKeys).To(func(_ context.Context, _ ...message.ResourceKey) (broadcaster.BroadcastAPI, error) {
 				if tc.startBroadcastErr != nil {
@@ -8813,7 +8827,11 @@ func TestSnapshotCreateDurationMetrics(t *testing.T) {
 					if metaLookups >= 3 {
 						return nil
 					}
-					return coll
+					return &meta.CollectionInfo{
+						ID: id, State: etcdpb.CollectionState_CollectionCreated,
+						DatabaseName: "default", Schema: &schemapb.CollectionSchema{Name: "books"},
+						VChannelNames: []string{"p1_47097v0"},
+					}
 				}).Build()
 				defer getColl.UnPatch()
 			}

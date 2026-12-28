@@ -212,6 +212,7 @@ type Server struct {
 	splitSecondaries       SplitSecondaries
 	splitPeerClientsMu     sync.Mutex
 	splitPeerClients       map[splitPeerClientKey]*milvusclient.Client
+	splitPeerClientsClosed bool
 	splitWALAppendCooldown sync.Map
 	splitDeferredLog       sync.Map
 	splitMetrics           shardSplitMetrics

@@ -25,6 +25,8 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/mocks/streamingnode/server/wal/interceptors/shard/mock_shards"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/splitstate"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
@@ -297,9 +299,12 @@ func TestSplitAdmissionInsertV2UpsertV2AndManualFlush(t *testing.T) {
 	require.True(t, status.AsStreamingError(validateSplitAdmission(upsertTagged, preparingTarget)).IsShardFenced())
 
 	// Interceptor DoAppend must apply split admission to keyed and unkeyed UpsertMessageV2.
-	interceptor := newIdempotencyInterceptor(WindowConfig{MaxSize: 1 << 20})
+	shardMgr := mock_shards.NewMockShardManager(t)
+	shardMgr.EXPECT().SplitState(src).Return(preparingSource)
+	interceptor := newIdempotencyInterceptorWithParam(WindowConfig{MaxSize: 1 << 20}, &interceptors.InterceptorBuildParam{
+		ShardManager: shardMgr,
+	})
 	defer interceptor.Close()
-	interceptor.splitAdmission[src] = preparingSource
 	_, err := interceptor.DoAppend(t.Context(), upsertUntagged, func(context.Context, message.MutableMessage) (message.MessageID, error) {
 		t.Fatal("stale untagged upsert must be rejected before append")
 		return nil, nil

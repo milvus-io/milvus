@@ -927,6 +927,7 @@ func TestPKUpdateBodyDirectWAL(t *testing.T) {
 			old := gate.SwapTempValue(strconv.FormatBool(enable))
 			defer gate.SwapTempValue(old)
 			manager := mock_shards.NewMockShardManager(t)
+			manager.EXPECT().SplitState("p1_10v0").Return(splitstate.State{}).Maybe()
 			manager.EXPECT().CheckIfCollectionSchemaVersionMatch(mock.Anything).Return(int32(7), nil).Maybe()
 			env := newPartialUpdateChainTestEnvWithShardManager(t.Context(), t, nil, func(*txn.TxnManager) shards.ShardManager { return manager }, true)
 			require.Equal(t, enable, env.partial.enableCAS)
@@ -996,6 +997,7 @@ func TestPKUpdateBodyDirectWAL(t *testing.T) {
 func TestUpdateBodyDecodedOncePerAppend(t *testing.T) {
 	const channel = "p1_10v0"
 	manager := mock_shards.NewMockShardManager(t)
+	manager.EXPECT().SplitState(channel).Return(splitstate.State{}).Maybe()
 	manager.EXPECT().CheckIfCollectionSchemaVersionMatch(&message.InsertMessageHeader{
 		CollectionId: 10, SchemaVersion: proto.Int32(7),
 	}).Return(int32(7), nil).Times(3)
@@ -1479,4 +1481,49 @@ func TestPartialUpdateDisabledChainAllowsStaleCASCommits(t *testing.T) {
 		t.Fatal("disabled CAS commits were serialized")
 	}
 	require.Empty(t, env.partial.state.txns)
+}
+
+func TestSwitchShardSplitRecordsTargetHistoryStartOnlyForTargets(t *testing.T) {
+	interceptor := newTestAppendInterceptor(types.PChannelInfo{Name: "p1", Term: 1})
+	defer interceptor.Close()
+
+	const (
+		src   = "p0_10v0"
+		t1    = "p1_10v1"
+		t2    = "p2_10v2"
+		cchan = "p1_vcchan"
+	)
+
+	buildSwitch := func(vc string, tt uint64) message.MutableMessage {
+		return message.NewSwitchShardSplitMessageBuilderV2().
+			WithVChannel(vc).
+			WithHeader(&message.SwitchShardSplitMessageHeader{
+				CollectionId:    10,
+				SplitTaskId:     42,
+				SourceVchannel:  src,
+				TargetVchannels: []string{t1, t2},
+				SwitchTimeTick:  100,
+			}).
+			WithBody(&message.SwitchShardSplitMessageBody{}).
+			MustBuildMutable().
+			WithTimeTick(tt)
+	}
+	appendOK := func(context.Context, message.MutableMessage) (message.MessageID, error) {
+		return walimplstest.NewTestMessageID(1), nil
+	}
+
+	// SourceVchannel and CChannel must NOT record targetHistoryStart.
+	_, err := interceptor.DoAppend(t.Context(), buildSwitch(src, 100), appendOK)
+	require.NoError(t, err)
+	require.NoError(t, interceptor.state.targetHistoryStart.Verify(src, 50))
+
+	_, err = interceptor.DoAppend(t.Context(), buildSwitch(cchan, 105), appendOK)
+	require.NoError(t, err)
+	require.NoError(t, interceptor.state.targetHistoryStart.Verify(cchan, 50))
+
+	// TargetVchannel MUST record targetHistoryStart at msg.TimeTick() (110).
+	_, err = interceptor.DoAppend(t.Context(), buildSwitch(t1, 110), appendOK)
+	require.NoError(t, err)
+	require.Error(t, interceptor.state.targetHistoryStart.Verify(t1, 109))
+	require.NoError(t, interceptor.state.targetHistoryStart.Verify(t1, 110))
 }

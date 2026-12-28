@@ -24,8 +24,10 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/resource"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/shard/policy"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/shard/shards"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/shard/stats"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/shard/utils"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/moduleapi"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/recovery"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/splitstate"
@@ -1117,15 +1119,15 @@ func TestControlChannelPChannelLevelMessageRunsShardHandler(t *testing.T) {
 }
 
 func TestShardDispatcherPassThrough(t *testing.T) {
-	for _, kind := range []string{"unregistered_commit", "control_ddl", "control_upsert"} {
+	for _, kind := range []string{"unregistered_rollback", "control_ddl", "control_upsert"} {
 		for _, fail := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/failure=%t", kind, fail), func(t *testing.T) {
 				interceptor := &shardInterceptor{shardManager: mock_shards.NewMockShardManager(t)}
 				interceptor.initOpTable()
 				var msg message.MutableMessage
 				switch kind {
-				case "unregistered_commit":
-					msg = message.NewCommitTxnMessageBuilderV2().WithVChannel("p_1v0").WithHeader(&message.CommitTxnMessageHeader{}).WithBody(&message.CommitTxnMessageBody{}).MustBuildMutable()
+				case "unregistered_rollback":
+					msg = message.NewRollbackTxnMessageBuilderV2().WithVChannel("p_1v0").WithHeader(&message.RollbackTxnMessageHeader{}).WithBody(&message.RollbackTxnMessageBody{}).MustBuildMutable()
 				case "control_ddl":
 					msg = message.NewCreatePartitionMessageBuilderV1().WithVChannel("p_vcchan").WithHeader(&message.CreatePartitionMessageHeader{}).WithBody(&msgpb.CreatePartitionRequest{}).MustBuildMutable()
 				case "control_upsert":
@@ -1265,11 +1267,19 @@ func TestRecoveredSplitOwnerRoutesDML(t *testing.T) {
 		MustBuildMutable().WithTimeTick(17).WithLastConfirmed(id).WithReplicateHeader(replica)
 	_, err = interceptor.DoAppend(ctx, drop, appendOK)
 	require.NoError(t, err)
-	require.Empty(t, manager.SplitState(source))
-	prepare := message.NewPrepareShardSplitMessageBuilderV2().WithVChannel(source).
-		WithHeader(&message.PrepareShardSplitMessageHeader{CollectionId: 71, SplitTaskId: 75, SourceVchannel: source, TargetVchannels: split.TargetVchannels}).
-		WithBody(&message.PrepareShardSplitMessageBody{Schema: schema, PartitionIds: []int64{72}}).MustBuildMutable().WithTimeTick(18)
-	_, err = interceptor.DoAppend(ctx, prepare, rejectAppend)
+	// Switched split source transitions to SPLITTED on DropCollection so its compact tombstone matches post-restart recovery:
+	// RetireSplitSource for the same task is idempotent, while any new PrepareShardSplit is rejected.
+	require.Equal(t, streamingpb.VChannelState_VCHANNEL_STATE_SPLITTED, manager.SplitState(source).VChannelState)
+	require.EqualValues(t, 16, manager.SplitState(source).Split.GetSwitchTimeTick())
+	retire := message.NewRetireSplitSourceMessageBuilderV2().WithVChannel(source).
+		WithHeader(&message.RetireSplitSourceMessageHeader{CollectionId: 71, SplitTaskId: 75, SourceVchannel: source}).
+		WithBody(&message.RetireSplitSourceMessageBody{}).MustBuildMutable().WithTimeTick(18)
+	_, err = interceptor.DoAppend(ctx, retire, appendOK)
+	require.NoError(t, err)
+	prepareNewTask := message.NewPrepareShardSplitMessageBuilderV2().WithVChannel(source).
+		WithHeader(&message.PrepareShardSplitMessageHeader{CollectionId: 71, SplitTaskId: 76, SourceVchannel: source, TargetVchannels: split.TargetVchannels}).
+		WithBody(&message.PrepareShardSplitMessageBody{Schema: schema, PartitionIds: []int64{72}}).MustBuildMutable().WithTimeTick(19)
+	_, err = interceptor.DoAppend(ctx, prepareNewTask, rejectAppend)
 	require.True(t, status.AsStreamingError(err).IsUnrecoverable())
 }
 
@@ -1309,4 +1319,128 @@ func TestRecoveredRetiredSourceAcceptsRetireRedelivery(t *testing.T) {
 	got := manager.SplitState(source)
 	require.Equal(t, streamingpb.VChannelState_VCHANNEL_STATE_SPLITTED, got.VChannelState)
 	require.True(t, proto.Equal(retired, got.Split))
+}
+
+func TestShardBeginAndCommitTxnSplitAdmissionAndFlushSplitTarget(t *testing.T) {
+	paramtable.Init()
+	resource.InitForTest(t)
+
+	const (
+		source = "p0_81v0"
+		t1     = "p1_81v1"
+		t2     = "p2_81v2"
+	)
+
+	var currentState splitstate.State
+	mockMgr := mock_shards.NewMockShardManager(t)
+	mockMgr.EXPECT().SplitState(source).RunAndReturn(func(string) splitstate.State {
+		return currentState
+	})
+	impl := &shardInterceptor{shardManager: mockMgr}
+	impl.initOpTable()
+
+	beginMsg := message.NewBeginTxnMessageBuilderV2().
+		WithVChannel(source).
+		WithHeader(&message.BeginTxnMessageHeader{}).
+		WithBody(&message.BeginTxnMessageBody{}).
+		MustBuildMutable()
+	commitMsg := message.NewCommitTxnMessageBuilderV2().
+		WithVChannel(source).
+		WithHeader(&message.CommitTxnMessageHeader{}).
+		WithBody(&message.CommitTxnMessageBody{}).
+		MustBuildMutable()
+
+	for _, allowed := range []streamingpb.VChannelState{
+		streamingpb.VChannelState_VCHANNEL_STATE_NORMAL,
+		streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_SOURCE_PREPARING,
+	} {
+		currentState = splitstate.State{VChannelState: allowed}
+		for _, m := range []message.MutableMessage{beginMsg, commitMsg} {
+			appended := false
+			_, err := impl.DoAppend(t.Context(), m, func(context.Context, message.MutableMessage) (message.MessageID, error) {
+				appended = true
+				return rmq.NewRmqID(1), nil
+			})
+			require.NoError(t, err, allowed.String())
+			require.True(t, appended)
+		}
+	}
+
+	for _, fenced := range []streamingpb.VChannelState{
+		streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_TARGET_PREPARING,
+		streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_FENCED,
+		streamingpb.VChannelState_VCHANNEL_STATE_SPLITTED,
+	} {
+		currentState = splitstate.State{VChannelState: fenced}
+		for _, m := range []message.MutableMessage{beginMsg, commitMsg} {
+			_, err := impl.DoAppend(t.Context(), m, func(context.Context, message.MutableMessage) (message.MessageID, error) {
+				t.Fatal("txn message must not pass shard fence")
+				return nil, nil
+			})
+			require.True(t, status.AsStreamingError(err).IsShardFenced(), fenced.String())
+		}
+	}
+
+	// Verify shardInterceptor admits WAL-internal Flush carrying _st in both SPLIT_SOURCE_PREPARING and SPLIT_FENCED.
+	for _, state := range []streamingpb.VChannelState{
+		streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_SOURCE_PREPARING,
+		streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_FENCED,
+	} {
+		split := &streamingpb.VChannelSplitState{
+			SplitTaskId:     88,
+			SourceVchannel:  source,
+			TargetVchannels: []string{t1, t2},
+		}
+		if state == streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_FENCED {
+			split.SwitchTimeTick = 50
+		}
+		// Leave WAL future pending so AsyncFlushSegment marks the segment flushed without racing a background WAL append.
+		fut := syncutil.NewFuture[wal.WAL]()
+		realMgr := shards.RecoverShardManager(&shards.ShardManagerRecoverParam{
+			ChannelInfo: types.PChannelInfo{Name: "p0", Term: 1},
+			WAL:         fut,
+			InitialRecoverSnapshot: &recovery.RecoverySnapshot{
+				Checkpoint: &recovery.WALCheckpoint{TimeTick: 50},
+				WritePathRecovery: &moduleapi.WritePathRecoveryModuleSnapshot{
+					VChannels: map[string]moduleapi.VChannelWritePathRecoveryState{
+						source: {
+							VChannel: source, CollectionID: 81, PartitionIDs: []int64{82},
+							State: state, Split: split,
+						},
+					},
+					GrowingSegments: map[int64]moduleapi.SegmentWritePathRecoveryState{
+						830: {
+							VChannel: source, CollectionID: 81, PartitionID: 82, SegmentID: 830,
+							SplitTargetVchannel: t1,
+							Stat:                &streamingpb.SegmentAssignmentStat{MaxBinarySize: 1000, CreateSegmentTimeTick: 20},
+						},
+					},
+				},
+			},
+		})
+		realMgr.AsyncFlushSegment(utils.SealSegmentSignal{
+			SegmentBelongs: utils.SegmentBelongs{
+				PChannel: "p0", VChannel: source, CollectionID: 81, PartitionID: 82, SegmentID: 830,
+			},
+			SealPolicy: policy.PolicyCapacity(),
+		})
+		realInterceptor := NewInterceptorBuilder().Build(&interceptors.InterceptorBuildParam{ShardManager: realMgr})
+		flushMsg := message.NewFlushMessageBuilderV2().
+			WithVChannel(source).
+			WithSplitTarget(&message.SplitTarget{Vchannel: t1}).
+			WithHeader(&message.FlushMessageHeader{CollectionId: 81, PartitionId: 82, SegmentId: 830}).
+			WithBody(&message.FlushMessageBody{}).
+			MustBuildMutable().
+			WithTimeTick(60).
+			WithLastConfirmed(rmq.NewRmqID(9))
+		var observedTarget string
+		_, err := realInterceptor.DoAppend(t.Context(), flushMsg, func(_ context.Context, got message.MutableMessage) (message.MessageID, error) {
+			observedTarget = message.SplitTargetOf(got).GetVchannel()
+			return rmq.NewRmqID(10), nil
+		})
+		require.NoError(t, err, state.String())
+		require.Equal(t, t1, observedTarget)
+		realInterceptor.Close()
+		realMgr.Close()
+	}
 }

@@ -41,15 +41,16 @@ type planningContext struct {
 	priorityNow         time.Time
 	recovery            *publishedRecoveryBase
 	balancercache.Reader
-	schemaVersions map[int64]int32
-	collections    map[int64]*balancercache.CollectionEntry
-	nodeEntries    map[int64]*balancercache.NodeEntry
-	nodes          map[int64]*BalanceNode
-	groups         map[string][]int64
-	groupEntries   map[string]*balancercache.ResourceGroupEntry
-	config         *BalanceConfig
-	targets        map[int64][]int64
-	replicaDelta   map[int64]map[int64]int64
+	schemaVersions     map[int64]int32
+	collections        map[int64]*balancercache.CollectionEntry
+	nodeEntries        map[int64]*balancercache.NodeEntry
+	nodes              map[int64]*BalanceNode
+	groups             map[string][]int64
+	groupEntries       map[string]*balancercache.ResourceGroupEntry
+	config             *BalanceConfig
+	targets            map[int64][]int64
+	replicaDelta       map[int64]map[int64]int64
+	plannedAssignments map[qviews.ShardID]map[int64]int64
 }
 
 func newPlanningContext(reader balancercache.Reader) *planningContext {
@@ -60,6 +61,7 @@ func newPlanningContext(reader balancercache.Reader) *planningContext {
 	p.targets = make(map[int64][]int64)
 	p.groupEntries = make(map[string]*balancercache.ResourceGroupEntry)
 	p.replicaDelta = make(map[int64]map[int64]int64)
+	p.plannedAssignments = make(map[qviews.ShardID]map[int64]int64)
 	if p.config == nil {
 		p.config = DefaultBalanceConfig()
 	}

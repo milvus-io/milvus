@@ -26,8 +26,10 @@ import (
 
 	"github.com/milvus-io/milvus/internal/mocks/streamingnode/server/wal/interceptors/shard/mock_shards"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/shard/shards"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/splitstate"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/common"
+	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/walimplstest"
 )
@@ -36,6 +38,7 @@ func TestPKUpdateAppendValidation(t *testing.T) {
 	for _, name := range []string{"missing_version", "wrong_collection", "schema_mismatch", "missing_collection", "missing_schema", "canceled", "invalid_partition", "missing_partition", "dropped_collection", "valid"} {
 		t.Run(name, func(t *testing.T) {
 			manager := mock_shards.NewMockShardManager(t)
+			manager.EXPECT().SplitState("p_10v0").Return(splitstate.State{}).Maybe()
 			impl := &shardInterceptor{shardManager: manager}
 			impl.initOpTable()
 			header := &message.UpdateMessageHeader{CollectionId: 10, SchemaVersion: proto.Int32(7), PartitionId: -1}
@@ -113,6 +116,7 @@ func TestUpdateShardForwardsBodyWithoutDecoding(t *testing.T) {
 	for _, path := range []string{"local", "replicated"} {
 		t.Run(path, func(t *testing.T) {
 			manager := mock_shards.NewMockShardManager(t)
+			manager.EXPECT().SplitState("p_10v0").Return(splitstate.State{}).Once()
 			manager.EXPECT().CheckIfCollectionSchemaVersionMatch(mock.Anything).Return(int32(7), nil).Once()
 			impl := &shardInterceptor{shardManager: manager}
 			impl.initOpTable()
@@ -134,6 +138,108 @@ func TestUpdateShardForwardsBodyWithoutDecoding(t *testing.T) {
 			})
 			require.NoError(t, err)
 			require.Equal(t, wantID, id)
+		})
+	}
+}
+
+func TestPKUpdateSplitAdmission(t *testing.T) {
+	const (
+		src = "p0_10v0"
+		t1  = "p1_10v1"
+		t2  = "p2_10v2"
+	)
+	splitMeta := &streamingpb.VChannelSplitState{
+		SplitTaskId:     42,
+		SourceVchannel:  src,
+		TargetVchannels: []string{t1, t2},
+	}
+	header := &message.UpdateMessageHeader{CollectionId: 10, SchemaVersion: proto.Int32(1), PartitionId: common.AllPartitionsID}
+	buildMsg := func(st *message.SplitTarget) message.MutableMessage {
+		b := message.NewUpdateMessageBuilderV2().WithVChannel(src).WithHeader(header).WithBody(&message.UpdateMessageBody{})
+		if st != nil {
+			b = b.WithSplitTarget(st)
+		}
+		return b.MustBuildMutable()
+	}
+	tag := &message.SplitTarget{Ordinal: 0, Vchannel: t1}
+
+	cases := []struct {
+		name      string
+		state     splitstate.State
+		target    *message.SplitTarget
+		wantStale bool
+		wantFence bool
+	}{
+		{
+			name:   "normal_without_split_target",
+			state:  splitstate.State{},
+			target: nil,
+		},
+		{
+			name:      "normal_with_split_target_stale",
+			state:     splitstate.State{},
+			target:    tag,
+			wantStale: true,
+		},
+		{
+			name:      "preparing_source_untagged_stale",
+			state:     splitstate.State{VChannelState: streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_SOURCE_PREPARING, Split: splitMeta},
+			target:    nil,
+			wantStale: true,
+		},
+		{
+			name:      "preparing_source_tagged_stale",
+			state:     splitstate.State{VChannelState: streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_SOURCE_PREPARING, Split: splitMeta},
+			target:    tag,
+			wantStale: true,
+		},
+		{
+			name:      "preparing_target_fenced",
+			state:     splitstate.State{VChannelState: streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_TARGET_PREPARING, Split: splitMeta},
+			target:    nil,
+			wantFence: true,
+		},
+		{
+			name:      "split_fenced_source_fenced",
+			state:     splitstate.State{VChannelState: streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_FENCED, Split: splitMeta},
+			target:    tag,
+			wantFence: true,
+		},
+		{
+			name:      "splitted_source_fenced",
+			state:     splitstate.State{VChannelState: streamingpb.VChannelState_VCHANNEL_STATE_SPLITTED, Split: splitMeta},
+			target:    nil,
+			wantFence: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			manager := mock_shards.NewMockShardManager(t)
+			manager.EXPECT().SplitState(src).Return(tc.state).Once()
+			if !tc.wantStale && !tc.wantFence {
+				manager.EXPECT().CheckIfCollectionSchemaVersionMatch(mock.Anything).Return(int32(1), nil).Once()
+			}
+			impl := &shardInterceptor{shardManager: manager}
+			impl.initOpTable()
+
+			appended := false
+			_, err := impl.DoAppend(t.Context(), buildMsg(tc.target), func(context.Context, message.MutableMessage) (message.MessageID, error) {
+				appended = true
+				return walimplstest.NewTestMessageID(1), nil
+			})
+			if tc.wantStale {
+				require.False(t, appended)
+				require.True(t, status.AsStreamingError(err).IsRoutingStale())
+				return
+			}
+			if tc.wantFence {
+				require.False(t, appended)
+				require.True(t, status.AsStreamingError(err).IsShardFenced())
+				return
+			}
+			require.NoError(t, err)
+			require.True(t, appended)
 		})
 	}
 }

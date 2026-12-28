@@ -25,6 +25,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 )
 
 // Restore reads the newest complete manifest and its continuous tail. The
@@ -289,6 +290,12 @@ func (m *Manager) RestoreTransformGCTimeTicks(vchannels map[string]*streamingpb.
 		if frontier > m.gcFrontiers[vchannel] {
 			m.gcFrontiers[vchannel] = frontier
 			m.materializedFrontiers[vchannel] = max(m.materializedFrontiers[vchannel], frontier)
+		}
+		if split := meta.GetSplit(); split.GetSourceVchannel() == vchannel && split.GetSwitchTimeTick() > 0 && !metautil.IsCompactSplitTombstone(meta) {
+			if m.splitSwitchCap == nil {
+				m.splitSwitchCap = make(map[string]uint64)
+			}
+			m.splitSwitchCap[vchannel] = split.GetSwitchTimeTick()
 		}
 	}
 }

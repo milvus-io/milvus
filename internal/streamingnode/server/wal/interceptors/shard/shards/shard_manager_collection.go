@@ -125,7 +125,15 @@ func (m *shardManagerImpl) DropCollection(msg message.ImmutableDropCollectionMes
 		return
 	}
 
-	delete(m.splits, msg.VChannel())
+	vc := msg.VChannel()
+	if st, ok := m.splits[vc]; ok && st.Split.GetSourceVchannel() == vc && st.Split.GetSwitchTimeTick() > 0 {
+		m.splits[vc] = splitstate.State{
+			VChannelState: streamingpb.VChannelState_VCHANNEL_STATE_SPLITTED,
+			Split:         st.Split,
+		}
+	} else {
+		delete(m.splits, vc)
+	}
 	m.removeCollectionLocked(collectionID, logger)
 }
 

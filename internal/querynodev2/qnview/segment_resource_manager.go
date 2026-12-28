@@ -5,6 +5,7 @@ import (
 	"maps"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/cenkalti/backoff/v4"
@@ -115,13 +116,15 @@ type segmentMetadataFetch struct {
 	consumers []*segmentBinding // Bindings waiting for this segment when the RPC started.
 }
 
+var nextStorageGroupID atomic.Uint64
+
 type segmentBase struct {
 	vchannel       string
 	ctx            context.Context
 	cancel         context.CancelFunc
 	anchor         *preparedSegmentRead
-	storageOwner   *segmentBase // non-nil when columns/indexes are zero-copy shared from another base
-	operationRefs  int          // Query handles and metrics pins that prevent base pruning.
+	storageGroup   uint64 // non-zero group ID shared across bases sharing zero-copy native columns/indexes
+	operationRefs  int    // Query handles and metrics pins that prevent base pruning.
 	segment        TransformSegment
 	snapshot       SegmentLoadInfoSnapshot
 	registration   TransformRegistration
@@ -971,8 +974,9 @@ func (r *segmentResource) resolveLoadInfo(ctx context.Context, collection Collec
 // matches, it returns (nil, sharedColumns) if another vchannel's base can donate
 // immutable columns. The caller holds manager.mu and must establish any needed
 // operation/read references before unlocking.
-func (r *segmentResource) findCompatibleBaseLocked(vchannel string, info *querypb.SegmentLoadInfo, collection CollectionRuntime, viewCursor uint64) (*segmentBase, segments.ReadState, *segmentBase) {
-	var base, sharedOwner *segmentBase
+func (r *segmentResource) findCompatibleBaseLocked(vchannel string, info *querypb.SegmentLoadInfo, collection CollectionRuntime, viewCursor uint64) (*segmentBase, segments.ReadState, uint64) {
+	var base *segmentBase
+	var sharedGroup uint64
 	var reuse, sharedColumns segments.ReadState
 	external := typeutil.IsExternalCollection(collection.Schema())
 	for _, candidate := range r.bases {
@@ -984,11 +988,10 @@ func (r *segmentResource) findCompatibleBaseLocked(vchannel string, info *queryp
 			for _, read := range r.reads {
 				if read.base == candidate {
 					sharedColumns = read.read
-					if candidate.storageOwner != nil {
-						sharedOwner = candidate.storageOwner
-					} else {
-						sharedOwner = candidate
+					if candidate.storageGroup == 0 {
+						candidate.storageGroup = nextStorageGroupID.Add(1)
 					}
+					sharedGroup = candidate.storageGroup
 				}
 			}
 		}
@@ -999,9 +1002,9 @@ func (r *segmentResource) findCompatibleBaseLocked(vchannel string, info *queryp
 				reuse = read.read
 			}
 		}
-		return base, reuse, nil
+		return base, reuse, 0
 	}
-	return nil, sharedColumns, sharedOwner
+	return nil, sharedColumns, sharedGroup
 }
 
 func (r *segmentResource) catchup(base *segmentBase, replay *typeutil.SharedReference[replayRange]) {

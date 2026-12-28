@@ -18,6 +18,7 @@ package queryclient
 import (
 	"context"
 	"maps"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -145,6 +146,16 @@ func (s *shardViewQueryClient) executeAdaptiveShard(ctx context.Context, key rep
 		multiReplica := route.replicaCount() > 1
 		started := time.Now()
 		results := make(chan adaptiveReplicaResult, 2)
+		roundCtx, cancelRound := context.WithCancel(ctx)
+		var liveAttempts atomic.Int32
+		liveAttempts.Store(1)
+		releaseRound := func() {
+			if liveAttempts.Add(-1) == 0 {
+				cancelRound()
+			}
+		}
+		roundDone := sync.OnceFunc(releaseRound)
+		defer roundDone()
 		launch := func(candidate qviews.Replica, bypassHandoff bool) *replicaObservation {
 			tried[candidate] = false
 			attempts++
@@ -156,12 +167,14 @@ func (s *shardViewQueryClient) executeAdaptiveShard(ctx context.Context, key rep
 			params.tryClaimExtra = tryClaimExtra
 			knownDead := maps.Clone(deadNodes)
 			attemptStarted := time.Now()
+			liveAttempts.Add(1)
 			go func() {
-				branch, blocked := s.executeReplica(ctx, qviews.ShardID{ReplicaID: candidate.ReplicaID, VChannel: key.channel}, params, knownDead, bypassHandoff)
+				defer releaseRound()
+				branch, blocked := s.executeReplica(roundCtx, qviews.ShardID{ReplicaID: candidate.ReplicaID, VChannel: key.channel}, params, knownDead, bypassHandoff)
 				err := branch.err
 				var failure *workNodeFailure
 				qnFailure := errors.As(err, &failure) && failure.node.NodeType() == qviews.NodeTypeQueryNode
-				observation.finish(ctx, err, qnFailure, err == nil && !blocked)
+				observation.finish(roundCtx, err, qnFailure, err == nil && !blocked)
 				results <- adaptiveReplicaResult{candidate: candidate, branchResult: branch, latency: time.Since(attemptStarted), blocked: blocked}
 			}()
 			return observation
@@ -235,6 +248,12 @@ func (s *shardViewQueryClient) executeAdaptiveShard(ctx context.Context, key rep
 					recordCompleted(result.latency, true, hedgeWon)
 					return result.plan, nil
 				}
+				if errors.Is(result.err, errReadTopologyChanged) {
+					stopTimer()
+					cancelRound()
+					recordCompleted(time.Since(started), false, false)
+					return nil, result.err
+				}
 				retry.lastErr = result.err
 				if isOverloadErr(result.err) {
 					tried[result.candidate] = true
@@ -261,6 +280,7 @@ func (s *shardViewQueryClient) executeAdaptiveShard(ctx context.Context, key rep
 			}
 		}
 		stopTimer()
+		roundDone()
 		recordCompleted(time.Since(started), false, false)
 		retryRound = true
 		if terminalErr != nil {

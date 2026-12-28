@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"time"
 
+	"github.com/cockroachdb/errors"
 	"github.com/tidwall/gjson"
 	"golang.org/x/sync/errgroup"
 
@@ -56,6 +57,10 @@ func newSplitPeerClientKey(member *commonpb.MilvusCluster) splitPeerClientKey {
 func (s *Server) getSplitPeerClient(ctx context.Context, member *commonpb.MilvusCluster) (*milvusclient.Client, splitPeerClientKey, error) {
 	key := newSplitPeerClientKey(member)
 	s.splitPeerClientsMu.Lock()
+	if s.splitPeerClientsClosed {
+		s.splitPeerClientsMu.Unlock()
+		return nil, key, merr.WrapErrServiceNotReadyMsg("split peer client pool is closed")
+	}
 	if cli := s.splitPeerClients[key]; cli != nil {
 		s.splitPeerClientsMu.Unlock()
 		return cli, key, nil
@@ -69,6 +74,13 @@ func (s *Server) getSplitPeerClient(ctx context.Context, member *commonpb.Milvus
 
 	var stale []*milvusclient.Client
 	s.splitPeerClientsMu.Lock()
+	if s.splitPeerClientsClosed {
+		s.splitPeerClientsMu.Unlock()
+		closeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_ = cli.Close(closeCtx)
+		cancel()
+		return nil, key, merr.WrapErrServiceNotReadyMsg("split peer client pool is closed")
+	}
 	if s.splitPeerClients == nil {
 		s.splitPeerClients = make(map[splitPeerClientKey]*milvusclient.Client)
 	}
@@ -96,6 +108,36 @@ func (s *Server) getSplitPeerClient(ctx context.Context, member *commonpb.Milvus
 	return cli, key, nil
 }
 
+func shouldEvictSplitPeerClient(ctx context.Context, rpcErr, err error) bool {
+	if rpcErr != nil && ctx.Err() == nil {
+		return true
+	}
+	return errors.Is(err, merr.ErrPrivilegeNotAuthenticated) || errors.Is(err, merr.ErrPrivilegeNotPermitted)
+}
+
+func (s *Server) pruneSplitPeerClients(cfg *commonpb.ReplicateConfiguration, local string) {
+	active := make(map[string]struct{}, len(cfg.GetClusters()))
+	for _, member := range cfg.GetClusters() {
+		if id := member.GetClusterId(); id != "" && id != local {
+			active[id] = struct{}{}
+		}
+	}
+	var detached []*milvusclient.Client
+	s.splitPeerClientsMu.Lock()
+	for k, cli := range s.splitPeerClients {
+		if _, ok := active[k.clusterID]; !ok {
+			detached = append(detached, cli)
+			delete(s.splitPeerClients, k)
+		}
+	}
+	s.splitPeerClientsMu.Unlock()
+	for _, cli := range detached {
+		closeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_ = cli.Close(closeCtx)
+		cancel()
+	}
+}
+
 func (s *Server) evictSplitPeerClient(key splitPeerClientKey, cli *milvusclient.Client) {
 	if cli == nil {
 		return
@@ -116,6 +158,7 @@ func (s *Server) evictSplitPeerClient(key splitPeerClientKey, cli *milvusclient.
 
 func (s *Server) closeSplitPeerClients() {
 	s.splitPeerClientsMu.Lock()
+	s.splitPeerClientsClosed = true
 	clients := s.splitPeerClients
 	s.splitPeerClients = nil
 	s.splitPeerClientsMu.Unlock()
@@ -231,9 +274,11 @@ func (s *Server) CheckShardSplitSecondaries(ctx context.Context, task *datapb.Sh
 		return false, err
 	}
 	if version == 0 {
+		s.pruneSplitPeerClients(nil, "")
 		return true, nil
 	}
 	local := Params.CommonCfg.ClusterPrefix.GetValue()
+	s.pruneSplitPeerClients(cfg, local)
 	helper, err := replicateutil.NewConfigHelper(local, cfg)
 	if err != nil {
 		return false, err
@@ -281,9 +326,11 @@ func (s *Server) CheckShardSplitSecondaries(ctx context.Context, task *datapb.Sh
 			if err != nil {
 				return err
 			}
-			res, err := client.GetService().GetMetrics(ctx, req)
-			if err = merr.CheckRPCCall(res, err); err != nil {
-				s.evictSplitPeerClient(key, client)
+			res, rpcErr := client.GetService().GetMetrics(ctx, req)
+			if err = merr.CheckRPCCall(res, rpcErr); err != nil {
+				if shouldEvictSplitPeerClient(ctx, rpcErr, err) {
+					s.evictSplitPeerClient(key, client)
+				}
 				return err
 			}
 			var got shardSplitPeerProof
@@ -316,9 +363,11 @@ func (s *Server) CheckShardSplitPeersReachable(ctx context.Context, expectedVers
 		return merr.WrapErrServiceNotReadyMsg("replication topology changed during shard split admission")
 	}
 	if version == 0 {
+		s.pruneSplitPeerClients(nil, "")
 		return nil
 	}
 	local := Params.CommonCfg.ClusterPrefix.GetValue()
+	s.pruneSplitPeerClients(cfg, local)
 	helper, err := replicateutil.NewConfigHelper(local, cfg)
 	if err != nil {
 		return err
@@ -347,9 +396,11 @@ func (s *Server) CheckShardSplitPeersReachable(ctx context.Context, expectedVers
 			if err != nil {
 				return err
 			}
-			res, err := client.GetService().GetMetrics(ctx, req)
-			if err = merr.CheckRPCCall(res, err); err != nil {
-				s.evictSplitPeerClient(key, client)
+			res, rpcErr := client.GetService().GetMetrics(ctx, req)
+			if err = merr.CheckRPCCall(res, rpcErr); err != nil {
+				if shouldEvictSplitPeerClient(ctx, rpcErr, err) {
+					s.evictSplitPeerClient(key, client)
+				}
 				return merr.Wrapf(err, "standby %s rejected split admission probe", want.Cluster)
 			}
 			var got shardSplitPeerProof

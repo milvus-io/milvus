@@ -76,6 +76,9 @@ func (m *Meta) compactionChangeGroupLocked(task *datapb.CompactionTask) (*model.
 		return nil, nil
 	}
 	source := model.SegmentChangeSourceMixCompaction
+	if task.GetType() == datapb.CompactionType_HashSplitCompaction {
+		source = model.SegmentChangeSourceHashSplit
+	}
 	if task.GetType() == datapb.CompactionType_SortCompaction {
 		source = model.SegmentChangeSourceSortCompaction
 	}
@@ -165,6 +168,9 @@ func (m *Meta) stageCompactionOutputsLocked(ctx context.Context, task *datapb.Co
 		State: model.SegmentChangeStateStaged, SupersededSegmentIDs: append([]int64(nil), task.GetInputSegments()...),
 		CreateTS: time.Now().Unix(),
 	}
+	if task.GetType() == datapb.CompactionType_HashSplitCompaction {
+		g.Source = model.SegmentChangeSourceHashSplit
+	}
 	if task.GetType() == datapb.CompactionType_SortCompaction {
 		g.Source = model.SegmentChangeSourceSortCompaction
 	}
@@ -197,7 +203,7 @@ func (m *Meta) canSortGroupMemberLocked(id int64) bool {
 	g := m.segmentChangeGroups[m.stagedSegmentToGroup[id]]
 	seg := m.Segments.GetSegment(id)
 	return g != nil && g.State == model.SegmentChangeStateStaged && seg != nil && IsFlushState(seg.GetState()) &&
-		seg.GetIsInvisible() && !seg.GetIsImporting() && !seg.GetIsSorted() && !isEmptySegmentChangeOutput(seg)
+		seg.GetIsInvisible() && !seg.GetIsImporting() && !seg.GetIsSorted() && !seg.GetIsSortedByNamespace() && !isEmptySegmentChangeOutput(seg)
 }
 
 func (m *Meta) GroupSortCandidates(collectionID int64) map[int64]bool {

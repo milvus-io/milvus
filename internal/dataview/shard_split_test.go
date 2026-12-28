@@ -17,6 +17,7 @@
 package dataview
 
 import (
+	"context"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -179,6 +180,62 @@ func TestDataViewQuarantineSyncsCommittedViewBeforeConcurrentFlush(t *testing.T)
 		require.NotEqual(t, "s", sh.GetVchannel())
 		if sh.GetVchannel() == "a" {
 			require.Equal(t, []int64{88}, sh.GetPartitions()[0].GetSegmentIds())
+		}
+	}
+}
+
+func TestDataViewDrainingSplitSourceGrowingStartClampedByPendingConstraint(t *testing.T) {
+	ctx := t.Context()
+	catalog := &fakeDataViewCatalog{}
+	m := NewManager(catalog, nil, WithPendingTransformProjector(func(_ context.Context, _ *viewpb.DataViewOfCollection) (map[string]uint64, error) {
+		return map[string]uint64{"p1_1v1": 35}, nil
+	})).(*dataViewManager)
+
+	_, err := m.OnCreateCollection(ctx, CreateCollectionDataViewEvent{
+		CollectionID:    11,
+		VChannels:       []string{"p0_1v0"},
+		TransformStarts: map[string]uint64{"p0_1v0": 20},
+	})
+	require.NoError(t, err)
+
+	_, next, commit, abort, _, err := m.BeginSplitViewUpdate(ctx, 11)
+	require.NoError(t, err)
+	next.Shards = []*viewpb.DataViewOfShard{
+		{
+			Vchannel:                             "p1_1v1",
+			CompactedTransformStartAfterTimetick: 20,
+			GrowingTransformStartAfterTimetick:   60,
+			SplitSource:                          &viewpb.SplitSource{ParentVchannel: "p0_1v0", GrowingStartAfterTimetick: 20, SwitchTimetick: 50},
+		},
+		{
+			Vchannel:                             "p2_1v2",
+			CompactedTransformStartAfterTimetick: 20,
+			GrowingTransformStartAfterTimetick:   60,
+			SplitSource:                          &viewpb.SplitSource{ParentVchannel: "p0_1v0", GrowingStartAfterTimetick: 20, SwitchTimetick: 50},
+		},
+	}
+	require.NoError(t, commit())
+	abort()
+
+	// event.GrowingTransformStarts stays untouched by remapDrainingSplitFlush, and
+	// advanceTransformFrontiers clamps p1_1v1's SplitSource.GrowingStartAfterTimetick
+	// to constraints["p1_1v1"]=35 while advancing unconstrained p2_1v2 to SwitchTimetick=50.
+	starts := map[string]uint64{"p0_1v0": 70, "p1_1v1": 65}
+	flushView, commitFlush, abortFlush, err := m.PrepareFlush(ctx, FlushDataViewEvent{
+		CollectionID:           11,
+		GrowingTransformStarts: starts,
+	})
+	require.NoError(t, err)
+	commitFlush()
+	abortFlush()
+	require.Equal(t, map[string]uint64{"p0_1v0": 70, "p1_1v1": 65}, starts)
+	for _, sh := range flushView.GetShards() {
+		if sh.GetVchannel() == "p1_1v1" {
+			require.EqualValues(t, 35, sh.GetSplitSource().GetGrowingStartAfterTimetick())
+			require.EqualValues(t, 35, sh.GetCompactedTransformStartAfterTimetick())
+		} else {
+			require.EqualValues(t, 50, sh.GetSplitSource().GetGrowingStartAfterTimetick())
+			require.EqualValues(t, 50, sh.GetCompactedTransformStartAfterTimetick())
 		}
 	}
 }

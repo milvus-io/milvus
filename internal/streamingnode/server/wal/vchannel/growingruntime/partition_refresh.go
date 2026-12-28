@@ -12,22 +12,26 @@ import (
 )
 
 type partitionRefresh struct {
-	timeTick uint64
-	version  qviews.DataVersion
-	pending  []walview.VChannelResourceEvent
-	err      error
+	timeTick            uint64
+	splitSourceTimeTick uint64
+	version             qviews.DataVersion
+	pending             []walview.VChannelResourceEvent
+	err                 error
 }
 
 func (s *partitionRefresh) includes(event walview.VChannelResourceEvent) bool {
+	if event.SplitSourceDrained != nil {
+		return true
+	}
 	if event.QueryBarrier != nil {
 		if event.FromSplitSource {
-			return true
+			return event.QueryBarrier.TimeTick > s.splitSourceTimeTick
 		}
 		return event.QueryBarrier.TimeTick > s.timeTick
 	}
 	if event.Message != nil {
 		if event.FromSplitSource {
-			return true
+			return event.Message.TimeTick() > s.splitSourceTimeTick
 		}
 		return event.Message.TimeTick() > s.timeTick
 	}
@@ -84,7 +88,9 @@ func (r *Runtime) PreparePartitions(ctx context.Context, meta *viewpb.QueryViewM
 	if !base.Capture(ctx, target, func(captured walview.VChannelWALView) {
 		view = captured
 		r.eventMu.Lock()
-		stage.timeTick, stage.version = view.BaseGrowingTimeTick, view.SegmentSnapshot.DataVersion
+		stage.timeTick = view.BaseGrowingTimeTick
+		stage.splitSourceTimeTick = view.BaseSplitSourceTimeTick
+		stage.version = view.SegmentSnapshot.DataVersion
 		r.refresh = stage
 		r.eventMu.Unlock()
 	}) {
