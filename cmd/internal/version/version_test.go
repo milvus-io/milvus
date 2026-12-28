@@ -37,10 +37,11 @@ func TestPrint(t *testing.T) {
 		{"", common.Version.String()},
 	} {
 		for _, arg := range []string{"version", "--version"} {
-			var out bytes.Buffer
-			handled, err := Print([]string{"milvus", arg}, &out, tc.build)
+			var out, stderr bytes.Buffer
+			handled, err := Print([]string{"milvus", arg}, &out, &stderr, tc.build)
 			require.NoError(t, err)
 			require.True(t, handled)
+			require.Empty(t, stderr.String())
 			require.Equal(t, tc.want+"\n", out.String(), "build=%q arg=%q", tc.build, arg)
 		}
 	}
@@ -55,11 +56,12 @@ func TestPrintIgnoresOtherCommands(t *testing.T) {
 		{"milvus", "dry-run", "--version"},
 		{"milvus", "version", "extra"},
 	} {
-		var out bytes.Buffer
-		handled, err := Print(args, &out, "3.0.8")
+		var out, stderr bytes.Buffer
+		handled, err := Print(args, &out, &stderr, "3.0.8")
 		require.NoError(t, err)
 		require.False(t, handled, "%v", args)
 		require.Empty(t, out.String())
+		require.Empty(t, stderr.String())
 	}
 }
 
@@ -67,7 +69,9 @@ func TestPrintWriteError(t *testing.T) {
 	r, w := io.Pipe()
 	require.NoError(t, r.Close())
 	defer w.Close()
-	handled, err := Print([]string{"milvus", "version"}, w, "3.0.8")
+	var stderr bytes.Buffer
+	handled, err := Print([]string{"milvus", "version"}, w, &stderr, "3.0.8")
 	require.True(t, handled)
 	require.ErrorIs(t, err, io.ErrClosedPipe)
+	require.Equal(t, io.ErrClosedPipe.Error()+"\n", stderr.String())
 }

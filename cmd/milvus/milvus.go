@@ -18,7 +18,7 @@ var (
 	BuildTime     = "unknown"
 	GitCommit     = "unknown"
 	GoVersion     = "unknown"
-	MilvusVersion = "unknown"
+	MilvusVersion = version.BuildVersion
 )
 
 type command interface {
@@ -51,7 +51,7 @@ func runMilvus(args []string, stdout io.Writer) error {
 		fmt.Fprintln(os.Stderr, usageLine)
 		return nil
 	}
-	if handled, err := version.Print(args, stdout, MilvusVersion); handled {
+	if handled, err := version.Print(args, stdout, os.Stderr, MilvusVersion); handled {
 		return err
 	}
 	cmd := args[1]

@@ -28,10 +28,13 @@ func TestMilvus(t *testing.T) {
 }
 
 func TestVersionCommand(t *testing.T) {
+	var banner bytes.Buffer
+	(&run{}).printBanner(&banner)
 	for _, arg := range []string{"version", "--version"} {
 		var out bytes.Buffer
 		require.NoError(t, runMilvus([]string{"milvus", arg}, &out))
 		require.Equal(t, getEffectiveVersion()+"\n", out.String())
+		require.Contains(t, banner.String(), "Version:   "+out.String())
 		require.Contains(t, usageLine, "milvus "+arg)
 	}
 }

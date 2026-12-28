@@ -24,6 +24,9 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/common"
 )
 
+// BuildVersion is set once at link time for the version command and the server.
+var BuildVersion = "unknown"
+
 // Effective returns the version used by both the CLI and the startup banner.
 func Effective(build string) string {
 	if build == "" || build == "unknown" {
@@ -32,11 +35,14 @@ func Effective(build string) string {
 	return build
 }
 
-// Print handles a standalone version request. Leave subcommand arguments alone.
-func Print(args []string, stdout io.Writer, build string) (bool, error) {
+// Print handles a standalone version request and reports write failures on stderr.
+func Print(args []string, stdout, stderr io.Writer, build string) (bool, error) {
 	if len(args) != 2 || (args[1] != "version" && args[1] != "--version") {
 		return false, nil
 	}
 	_, err := fmt.Fprintln(stdout, Effective(build))
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+	}
 	return true, err
 }

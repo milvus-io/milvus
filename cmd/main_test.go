@@ -23,7 +23,8 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	"github.com/milvus-io/milvus/pkg/v3/common"
+	"github.com/milvus-io/milvus/cmd/internal/version"
+	"github.com/milvus-io/milvus/cmd/milvus"
 )
 
 // Re-exec the test binary with the same import graph as the server. A
@@ -39,7 +40,7 @@ func TestVersionBeforeServerInit(t *testing.T) {
 			cmd.Env = append(os.Environ(), "MILVUS_TEST_VERSION_CHILD=1")
 			output, err := cmd.CombinedOutput()
 			require.NoError(t, err, "%s", output)
-			require.Equal(t, common.Version.String()+"\n", string(output))
+			require.Equal(t, version.Effective(milvus.MilvusVersion)+"\n", string(output))
 		})
 	}
 }

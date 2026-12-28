@@ -18,24 +18,22 @@
 package earlyversion
 
 import (
-	"fmt"
 	"os"
 
 	"github.com/milvus-io/milvus/cmd/internal/version"
 )
 
-// Set alongside cmd/milvus.MilvusVersion by the binary build.
-var buildVersion string
-
 // Server dependencies initialize configuration, contact etcd and probe the
 // data directory before main runs. Keep this hook out of the embedded API.
+// Any binary importing this package exits before main when its only argument
+// is "version" or "--version". The cmd subprocess test relies on this. Normal
+// go test invocations include -test.* flags and reach the test runner.
 func init() {
-	handled, err := version.Print(os.Args, os.Stdout, buildVersion)
+	handled, err := version.Print(os.Args, os.Stdout, os.Stderr, version.BuildVersion)
 	if !handled {
 		return
 	}
 	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
 	os.Exit(0)
