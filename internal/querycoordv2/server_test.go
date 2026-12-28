@@ -54,6 +54,7 @@ import (
 	kvfactory "github.com/milvus-io/milvus/internal/util/dependency/kv"
 	"github.com/milvus-io/milvus/internal/util/sessionutil"
 	"github.com/milvus-io/milvus/internal/views/coord/balancer/api"
+	balancercache "github.com/milvus-io/milvus/internal/views/coord/balancer/cache"
 	"github.com/milvus-io/milvus/internal/views/coord/nodeview"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -1412,4 +1413,157 @@ func TestRewatchNodesColdStartWithNodeFilter(t *testing.T) {
 	})
 	assert.Equal(t, 0, downCalls)
 	assert.Equal(t, "rg_filtered", rm.GetResourceGroupByNodeID(20))
+}
+
+func TestRewatchNodesColdStartWithNodeFilterRepublishesSnapshot(t *testing.T) {
+	ctx := t.Context()
+	catalog := metastoreMocks.NewQueryCoordCatalog(t)
+	catalog.EXPECT().GetResourceGroups(mock.Anything).Return([]*querypb.ResourceGroup{
+		{
+			Name: meta.DefaultResourceGroupName,
+			Config: &rgpb.ResourceGroupConfig{
+				Requests: &rgpb.ResourceGroupLimit{NodeNum: 0},
+				Limits:   &rgpb.ResourceGroupLimit{NodeNum: 10000},
+			},
+		},
+		{
+			Name:  "rg_filtered",
+			Nodes: []int64{10},
+			Config: &rgpb.ResourceGroupConfig{
+				Requests: &rgpb.ResourceGroupLimit{NodeNum: 1},
+				Limits:   &rgpb.ResourceGroupLimit{NodeNum: 1},
+				NodeFilter: &rgpb.ResourceGroupNodeFilter{
+					NodeLabels: []*commonpb.KeyValuePair{
+						{Key: "role", Value: "search"},
+					},
+				},
+			},
+		},
+	}, nil)
+
+	// Cold start: Recover runs with an empty nodeMgr, then nodeview registers before rewatchNodes.
+	nodeMgr := session.NewNodeManager()
+	rm := meta.NewResourceManager(catalog, nodeMgr)
+	require.NoError(t, rm.Recover(ctx))
+
+	replay := mockey.Mock((*fakeRuntimeQueryNodeClient).RegisterQueryNodeListener).To(
+		func(_ *fakeRuntimeQueryNodeClient, _ context.Context, listener func(*qnmanager.NodeSnapshot)) (func(), error) {
+			listener(&qnmanager.NodeSnapshot{
+				Version: typeutil.VersionInt64(1),
+				Nodes: map[int64]*qnmanager.NodeInfo{
+					10: {ServerID: 10, ServerLabels: map[string]string{"role": "search"}},
+				},
+			})
+			return func() {}, nil
+		},
+	).Build()
+	t.Cleanup(func() { replay.UnPatch() })
+
+	publisher, err := nodeview.NewQueryNodePublisher(ctx, &fakeRuntimeQueryNodeClient{}, rm)
+	require.NoError(t, err)
+	t.Cleanup(publisher.Close)
+
+	cache := balancercache.New(nil)
+	t.Cleanup(publisher.RegisterNodeListener(cache.PublishNodeSnapshot))
+
+	// Before rewatchNodes populates nodeMgr, NodeFilter excludes node 10 from the RG snapshot.
+	require.Empty(t, publisher.Snapshot().Nodes[10].ResourceGroup)
+	require.Nil(t, cache.GetResourceGroup("rg_filtered"))
+
+	server := &Server{
+		ctx:                 ctx,
+		nodeMgr:             nodeMgr,
+		meta:                &meta.Meta{ResourceManager: rm},
+		metricsCacheManager: metricsinfo.NewMetricsCacheManager(),
+		qviewsRuntime:       &qviewsRuntime{nodePublisher: publisher},
+	}
+
+	sess := createTestSession(10, "10.0.0.1:21123", false)
+	sess.ServerLabels = map[string]string{"role": "search"}
+	require.NoError(t, server.rewatchNodes(map[string]*sessionutil.Session{
+		"querynode-10": sess,
+	}))
+
+	// Even with no RG mutation, CheckNodesInResourceGroup republishes filtered membership.
+	require.Equal(t, "rg_filtered", publisher.Snapshot().Nodes[10].ResourceGroup)
+	require.Equal(t, "rg_filtered", cache.GetNode(10).Info().ResourceGroup)
+	require.NotNil(t, cache.GetResourceGroup("rg_filtered"))
+	require.Equal(t, []int64{10}, slices.Collect(cache.GetResourceGroup("rg_filtered").RangeNodes))
+}
+
+func TestNodeDownInvalidatesBeforeNodeManagerRemoval(t *testing.T) {
+	oldSession := createTestSession(10, "10.0.0.1:21123", false)
+	oldSession.ServerLabels = map[string]string{"role": "search"}
+	newSession := createTestSession(20, "10.0.0.1:21123", false)
+	newSession.ServerLabels = map[string]string{"role": "search"}
+
+	for _, tc := range []struct {
+		name   string
+		depart func(*Server) error
+	}{
+		{
+			name: "session delete",
+			depart: func(s *Server) error {
+				s.handleSessionEvent(&sessionutil.SessionEvent{EventType: sessionutil.SessionDelEvent, Session: oldSession})
+				return nil
+			},
+		},
+		{
+			name: "same-address eviction on session add",
+			depart: func(s *Server) error {
+				s.handleSessionEvent(&sessionutil.SessionEvent{EventType: sessionutil.SessionAddEvent, Session: newSession})
+				return nil
+			},
+		},
+		{
+			name: "rewatch offline removal",
+			depart: func(s *Server) error {
+				return s.rewatchNodes(map[string]*sessionutil.Session{})
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			catalog := metastoreMocks.NewQueryCoordCatalog(t)
+			catalog.EXPECT().SaveResourceGroup(mock.Anything, mock.Anything).Return(nil).Maybe()
+			catalog.EXPECT().SaveResourceGroup(mock.Anything, mock.Anything, mock.Anything).Return(nil).Maybe()
+			server := createSimpleTestServer()
+			server.metricsCacheManager = metricsinfo.NewMetricsCacheManager()
+			rm := meta.NewResourceManager(catalog, server.nodeMgr)
+			server.meta = &meta.Meta{ResourceManager: rm}
+
+			replay := mockey.Mock((*fakeRuntimeQueryNodeClient).RegisterQueryNodeListener).To(
+				func(_ *fakeRuntimeQueryNodeClient, _ context.Context, listener func(*qnmanager.NodeSnapshot)) (func(), error) {
+					listener(&qnmanager.NodeSnapshot{
+						Version: typeutil.VersionInt64(1),
+						Nodes:   map[int64]*qnmanager.NodeInfo{10: {ServerID: 10}},
+					})
+					return func() {}, nil
+				},
+			).Build()
+			t.Cleanup(func() { replay.UnPatch() })
+
+			publisher, err := nodeview.NewQueryNodePublisher(ctx, &fakeRuntimeQueryNodeClient{}, rm)
+			require.NoError(t, err)
+			t.Cleanup(publisher.Close)
+			server.qviewsRuntime = &qviewsRuntime{nodePublisher: publisher}
+
+			server.handleSessionEvent(&sessionutil.SessionEvent{EventType: sessionutil.SessionAddEvent, Session: oldSession})
+			require.NotNil(t, publisher.Snapshot().Nodes[10])
+
+			var originRemove func(*session.NodeManager, int64)
+			removedChecked := false
+			patchRemove := mockey.Mock((*session.NodeManager).Remove).Origin(&originRemove).To(func(m *session.NodeManager, nodeID int64) {
+				if nodeID == 10 {
+					require.Nil(t, publisher.Snapshot().Nodes[10], "session must be invalidated before nodeMgr.Remove")
+					removedChecked = true
+				}
+				originRemove(m, nodeID)
+			}).Build()
+			t.Cleanup(func() { patchRemove.UnPatch() })
+
+			require.NoError(t, tc.depart(server))
+			require.True(t, removedChecked)
+		})
+	}
 }

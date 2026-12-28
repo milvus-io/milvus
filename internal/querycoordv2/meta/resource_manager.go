@@ -407,6 +407,8 @@ func (rm *ResourceManager) RemoveResourceGroup(ctx context.Context, rgName strin
 // Returns ignored=true if the resource group doesn't exist (idempotent
 // no-op for callers to translate to success).
 func (rm *ResourceManager) CheckIfResourceGroupDropable(ctx context.Context, rgName string) (ignored bool, err error) {
+	rm.rwmutex.Lock()
+	defer rm.rwmutex.Unlock()
 	if rm.groups[rgName] == nil {
 		// Idempotent promise: delete a non-exist rg should be ok
 		return true, nil
@@ -1214,6 +1216,10 @@ func (rm *ResourceManager) CheckNodesInResourceGroup(ctx context.Context, publis
 			rm.handleNodeUp(context.Background(), node.ID())
 		}
 	}
+
+	// Republish after nodeMgr is populated so NodeFilter groups expose
+	// recovered workers even when no physical membership changed.
+	rm.publishResourceGroupsLocked()
 }
 
 // RegisterResourceGroupListener atomically replays membership and subscribes to

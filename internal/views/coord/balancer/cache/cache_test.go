@@ -420,10 +420,42 @@ func TestPublishNodeSnapshotReconcilesAndNotifiesOnce(t *testing.T) {
 
 	// A full replay must also correct slots modified through PublishNode.
 	c.PublishNode(1, nil)
-	c.PublishNodeSnapshot(second, second)
+	c.PublishNodeSnapshot(nil, second)
 	require.True(t, c.GetNode(1).Info().Alive)
 	c.PublishNodeSnapshot(nil, &api.NodeSnapshot{Nodes: map[int64]*api.NodeInfo{}})
 	require.Empty(t, slices.Collect(c.RangeNodeIDs))
+}
+
+func TestPublishNodeSnapshotLiveTransitionLocksOnlyChangedNodes(t *testing.T) {
+	c := New(nil)
+	first := &api.NodeSnapshot{Version: 1, Nodes: map[int64]*api.NodeInfo{
+		1: {NodeID: 1, Alive: true, ResourceGroup: "rg1"},
+		2: {NodeID: 2, Alive: true, ResourceGroup: "rg1"},
+	}}
+	c.PublishNodeSnapshot(nil, first)
+
+	// Hold the unchanged node's slot lock across a live transition that updates only node 1.
+	// If PublishNodeSnapshot attempted to lock unchanged nodes, this call would deadlock.
+	unchangedSlot := c.node(2)
+	unchangedSlot.mu.Lock()
+	defer unchangedSlot.mu.Unlock()
+
+	second := &api.NodeSnapshot{Version: 2, Nodes: map[int64]*api.NodeInfo{
+		1: {NodeID: 1, Alive: true, Stopping: true, ResourceGroup: "rg1"},
+		2: first.Nodes[2],
+	}}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		c.PublishNodeSnapshot(first, second)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("live transition blocked on unchanged node slot lock")
+	}
+	require.True(t, c.GetNode(1).Info().Stopping)
+	require.Equal(t, []int64{2}, slices.Collect(c.GetResourceGroup("rg1").RangeNodes))
 }
 
 func TestPublishNodeSnapshotRefreshesEachShardOnce(t *testing.T) {

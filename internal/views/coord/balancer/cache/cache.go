@@ -733,24 +733,45 @@ func (c *Cache) PublishNode(id int64, info *api.NodeInfo) {
 }
 
 // PublishNodeSnapshot reconciles the initial replay against existing slots.
-// On subsequent transitions, IDs absent from curr have left discovery.
+// On subsequent transitions, only nodes whose published facts changed between
+// prev and curr are locked and applied.
 func (c *Cache) PublishNodeSnapshot(prev, curr *api.NodeSnapshot) {
 	if curr == nil {
 		return
 	}
 	c.nodePublishMu.Lock()
-	ids := slices.Collect(maps.Keys(curr.Nodes))
+	var ids []int64
 	if prev == nil {
+		ids = slices.Collect(maps.Keys(curr.Nodes))
 		c.mu.RLock()
 		ids = slices.AppendSeq(ids, maps.Keys(c.nodes))
 		c.mu.RUnlock()
+		slices.Sort(ids)
+		ids = slices.Compact(ids)
 	} else {
-		ids = slices.AppendSeq(ids, maps.Keys(prev.Nodes))
+		for id, next := range curr.Nodes {
+			if !sameNodeInfo(prev.Nodes[id], next) {
+				ids = append(ids, id)
+			}
+		}
+		for id, old := range prev.Nodes {
+			if _, ok := curr.Nodes[id]; !ok && old != nil {
+				ids = append(ids, id)
+			}
+		}
+		if len(ids) == 0 {
+			c.nodePublishMu.Unlock()
+			return
+		}
+		slices.Sort(ids)
 	}
-	slices.Sort(ids)
-	changed := c.applyNodeUpdatesLocked(slices.Compact(ids), func(id int64) *api.NodeInfo { return curr.Nodes[id] })
+	changed := c.applyNodeUpdatesLocked(ids, func(id int64) *api.NodeInfo { return curr.Nodes[id] })
 	c.nodePublishMu.Unlock()
 	c.notifyNodeUpdates(changed)
+}
+
+func sameNodeInfo(a, b *api.NodeInfo) bool {
+	return a == b || (a != nil && b != nil && *a == *b)
 }
 
 type nodeUpdate struct {

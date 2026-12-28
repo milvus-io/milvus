@@ -144,7 +144,9 @@ func (b *DefaultBalancer) publishScope(s TriggerScope) {
 		b.discovery.add(localChanges, TriggerScope{RetiringReplicas: []int64{replica}})
 	}
 	if len(s.DirtyNodes) > 0 {
-		b.discovery.add(topologyChanges, TriggerScope{DirtyNodes: slices.Clone(s.DirtyNodes)})
+		for _, node := range s.DirtyNodes {
+			b.discovery.add(topologyChanges, TriggerScope{DirtyNodes: []int64{node}})
+		}
 	} else if s.NodeChanged {
 		b.discovery.add(periodicScan, TriggerScope{NodeChanged: true})
 	}

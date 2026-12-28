@@ -73,6 +73,26 @@ func TestRetiringReplicaScopeUsesResidentChannels(t *testing.T) {
 	require.Empty(t, discoveredIDs(c, scope), "collection release owns teardown")
 }
 
+func TestPublishScopeDeduplicatesMultiNodeDirtyBatches(t *testing.T) {
+	c := balancercache.New(nil)
+	t.Cleanup(c.Close)
+	b := NewDefaultBalancer(c, nil, nil, nil)
+
+	b.publishScope(TriggerScope{DirtyNodes: []int64{1, 2}})
+	b.publishScope(TriggerScope{DirtyNodes: []int64{1, 2}})
+	require.EqualValues(t, 2, b.discovery.refreshingNodes.Load(), "repeated multi-node batches must deduplicate per node")
+	require.Len(t, b.discovery.pending, 2)
+
+	b.publishScope(TriggerScope{DirtyNodes: []int64{2, 3}})
+	require.EqualValues(t, 3, b.discovery.refreshingNodes.Load())
+	require.Len(t, b.discovery.pending, 3)
+
+	for b.dispatch(topologyChanges) >= 0 {
+	}
+	require.Zero(t, b.discovery.refreshingNodes.Load())
+	require.Empty(t, b.discovery.pending)
+}
+
 func setOf[T comparable](values ...T) map[T]struct{} {
 	set := make(map[T]struct{}, len(values))
 	for _, value := range values {

@@ -474,8 +474,8 @@ Key implementation packages are `internal/views/coord/balancer/cache/`,
   The owner stops the controller before calling `Cache.Close` and closing the
   node publisher.
 - `PublishNodeSnapshot` reconciles a baseline against all existing slots.
-  Live transitions compare the union of previous and current node IDs with
-  cached facts. Topology writers acquire `nodePublishMu`, changed node slots
+  Live transitions diff `prev` and `curr` and lock only nodes whose published
+  facts changed. Topology writers acquire `nodePublishMu`, changed node slots
   in ascending ID order, then the directory lock for the batch commit.
   Collection writers acquire their collection slot, a node slot and then the
   directory lock. Topology writers release all their locks before refreshing
