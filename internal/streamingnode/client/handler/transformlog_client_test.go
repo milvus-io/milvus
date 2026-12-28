@@ -50,7 +50,7 @@ func TestTransformLogClientSelectsOwner(t *testing.T) {
 			service := mockey.Mock((*analyzerService).GetService).Return(streamingpb.NewStreamingNodeHandlerServiceClient(nil), serviceErr).Build()
 			remoteStream := &remote.EventStream{}
 			calls := 0
-			client := &handlerClientImpl{lifetime: typeutil.NewLifetime(), watcher: &mock_assignment.MockWatcher{}, service: &analyzerService{}, newTransformLogEventStream: func(ctx context.Context, opt *remote.EventStreamOptions, _ streamingpb.StreamingNodeHandlerServiceClient) (*remote.EventStream, error) {
+			client := &handlerClientImpl{lifetime: typeutil.NewLifetime(), watcher: writerOnlyWatcher{&mock_assignment.MockWatcher{}}, service: &analyzerService{}, newTransformLogEventStream: func(ctx context.Context, opt *remote.EventStreamOptions, _ streamingpb.StreamingNodeHandlerServiceClient) (*remote.EventStream, error) {
 				calls++
 				require.Equal(t, assignment, opt.Assignment)
 				server, ok := contextutil.GetPickServerID(ctx)
