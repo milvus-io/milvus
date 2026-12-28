@@ -18,18 +18,24 @@ package objectstorage
 
 import (
 	"context"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
 
+	gcs "cloud.google.com/go/storage"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
+	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob"
 	"github.com/cockroachdb/errors"
 	"github.com/minio/minio-go/v7"
 	"github.com/stretchr/testify/assert"
 	"google.golang.org/api/googleapi"
+	"google.golang.org/api/option"
 
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
@@ -168,14 +174,17 @@ func TestToMilvusIoError_TransportTimeout(t *testing.T) {
 	t.Run("response header timeout is retryable", func(t *testing.T) {
 		client := &http.Client{Transport: &http.Transport{ResponseHeaderTimeout: 100 * time.Millisecond}}
 		_, err := client.Get(srv.URL)
-		assert.Error(t, err)
-		assert.Contains(t, err.Error(), "timeout awaiting response headers")
+		assertTransportTimeout(t, err)
 
 		got := ToMilvusIoError(fileName, err)
 		assert.ErrorIs(t, got, merr.ErrServiceUnavailable)
 		assert.True(t, merr.IsRetryableErr(got))
 		assert.False(t, merr.IsNonRetryableErr(got))
-		assert.Contains(t, got.Error(), "timeout awaiting response headers")
+		assert.Contains(t, got.Error(), err.Error())
+		// The classified error must not look like a context termination,
+		// or callers that test for one before retriability stop retrying.
+		assert.False(t, merr.IsCanceledOrTimeout(got))
+		assert.Equal(t, got, ToMilvusIoError(fileName, got), "classifying twice must not change the result")
 	})
 
 	t.Run("caller deadline during a request is preserved", func(t *testing.T) {
@@ -203,6 +212,92 @@ func TestToMilvusIoError_TransportTimeout(t *testing.T) {
 		assert.Equal(t, err, got, "context cancellation must be returned unchanged")
 	})
 
+	// A transport with a response header timeout, so that an SDK sees a
+	// transport timeout on every attempt and retries it on its own.
+	timeoutClient := &http.Client{Transport: &http.Transport{ResponseHeaderTimeout: 50 * time.Millisecond}}
+
+	// The GCS client retries a transport timeout itself. When the caller's
+	// context ends while it waits between attempts, it returns an error whose
+	// Unwrap chain leads to the transport timeout and which reports the
+	// context error only through its Is method.
+	t.Run("GCS: caller deadline between SDK retries is preserved", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+		defer cancel()
+		client, err := gcs.NewClient(ctx, option.WithEndpoint(srv.URL), option.WithoutAuthentication(), option.WithHTTPClient(timeoutClient))
+		assert.NoError(t, err)
+		_, err = client.Bucket("bucket").Object("key").Attrs(ctx)
+		assert.ErrorIs(t, err, context.DeadlineExceeded)
+		var netErr net.Error
+		assert.True(t, errors.As(err, &netErr) && netErr.Timeout(), "the last attempt must be a transport timeout: %v", err)
+
+		got := ToMilvusIoError(fileName, err)
+		assert.Equal(t, err, got, "context deadline must be returned unchanged")
+		assert.False(t, merr.IsRetryableErr(got))
+	})
+
+	t.Run("GCS: caller cancellation between SDK retries is preserved", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		client, err := gcs.NewClient(ctx, option.WithEndpoint(srv.URL), option.WithoutAuthentication(), option.WithHTTPClient(timeoutClient))
+		assert.NoError(t, err)
+		time.AfterFunc(500*time.Millisecond, cancel)
+		_, err = client.Bucket("bucket").Object("key").Attrs(ctx)
+		assert.ErrorIs(t, err, context.Canceled)
+		var netErr net.Error
+		assert.True(t, errors.As(err, &netErr) && netErr.Timeout(), "the last attempt must be a transport timeout: %v", err)
+
+		got := ToMilvusIoError(fileName, err)
+		assert.Equal(t, err, got, "context cancellation must be returned unchanged")
+		assert.False(t, merr.IsRetryableErr(got))
+	})
+
+	t.Run("Azure: caller deadline between SDK retries is preserved", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+		defer cancel()
+		opts := &azblob.ClientOptions{}
+		opts.Transport = timeoutClient
+		client, err := azblob.NewClientWithNoCredential(srv.URL, opts)
+		assert.NoError(t, err)
+		_, err = client.DownloadStream(ctx, "container", "key", nil)
+		assert.ErrorIs(t, err, context.DeadlineExceeded)
+
+		got := ToMilvusIoError(fileName, err)
+		assert.Equal(t, err, got, "context deadline must be returned unchanged")
+		assert.False(t, merr.IsRetryableErr(got))
+	})
+
+	t.Run("Azure: transport timeout is retryable", func(t *testing.T) {
+		opts := &azblob.ClientOptions{}
+		opts.Transport = timeoutClient
+		opts.Retry.MaxRetries = 1
+		opts.Retry.RetryDelay = 10 * time.Millisecond
+		client, err := azblob.NewClientWithNoCredential(srv.URL, opts)
+		assert.NoError(t, err)
+		_, err = client.DownloadStream(context.Background(), "container", "key", nil)
+		assertTransportTimeout(t, err)
+
+		got := ToMilvusIoError(fileName, err)
+		assert.ErrorIs(t, got, merr.ErrServiceUnavailable)
+		assert.True(t, merr.IsRetryableErr(got))
+		assert.False(t, merr.IsCanceledOrTimeout(got))
+	})
+
+	t.Run("an error with several causes is searched in full", func(t *testing.T) {
+		_, timeoutErr := timeoutClient.Get(srv.URL)
+		assertTransportTimeout(t, timeoutErr)
+
+		assert.False(t, isContextTermination(timeoutErr))
+		assert.False(t, isContextTermination(joinErrs(timeoutErr, io.ErrUnexpectedEOF)))
+		for _, err := range []error{
+			joinErrs(timeoutErr, context.DeadlineExceeded),
+			joinErrs(io.ErrUnexpectedEOF, errors.Wrap(context.Canceled, "read object")),
+			errors.Wrap(joinErrs(timeoutErr, context.DeadlineExceeded), "read object"),
+		} {
+			assert.True(t, isContextTermination(err), "%v", err)
+			assert.False(t, IsTransportTimeout(err), "%v", err)
+		}
+	})
+
 	t.Run("context sentinels are preserved", func(t *testing.T) {
 		for _, err := range []error{
 			context.DeadlineExceeded,
@@ -211,7 +306,35 @@ func TestToMilvusIoError_TransportTimeout(t *testing.T) {
 			errors.Wrap(context.DeadlineExceeded, "read object"),
 		} {
 			assert.Equal(t, err, ToMilvusIoError(fileName, err))
-			assert.False(t, isTransportTimeout(err))
+			assert.False(t, IsTransportTimeout(err))
 		}
 	})
 }
+
+// assertTransportTimeout checks the properties that make a transport timeout
+// look like a context termination: it is a timeout net.Error and it matches
+// context.DeadlineExceeded through errors.Is.
+func assertTransportTimeout(t *testing.T, err error) {
+	t.Helper()
+	var netErr net.Error
+	if assert.ErrorAs(t, err, &netErr) {
+		assert.True(t, netErr.Timeout())
+	}
+	assert.ErrorIs(t, err, context.DeadlineExceeded)
+	assert.True(t, IsTransportTimeout(err))
+}
+
+// multiCauseErr wraps several causes the way errors.Join does.
+type multiCauseErr []error
+
+func joinErrs(errs ...error) error { return multiCauseErr(errs) }
+
+func (e multiCauseErr) Error() string {
+	msgs := make([]string, 0, len(e))
+	for _, err := range e {
+		msgs = append(msgs, err.Error())
+	}
+	return strings.Join(msgs, "\n")
+}
+
+func (e multiCauseErr) Unwrap() []error { return e }

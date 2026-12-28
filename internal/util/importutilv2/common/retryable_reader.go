@@ -227,8 +227,10 @@ func (r *retryableReader) Read(p []byte) (int, error) {
 			}
 			return false, err
 		}
-		// Context canceled or deadline exceeded - don't retry
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		// Context canceled or deadline exceeded - don't retry. A transport
+		// timeout matches context.DeadlineExceeded through errors.Is but is
+		// not a termination of the caller's context; it is retried below.
+		if merr.IsCanceledOrTimeout(err) && !objectstorage.IsTransportTimeout(err) {
 			return false, err
 		}
 		mlog.Warn(r.ctx, "retryable reader read failed",

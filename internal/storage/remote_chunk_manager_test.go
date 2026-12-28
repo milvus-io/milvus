@@ -21,6 +21,7 @@ import (
 	"crypto/tls"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -2187,8 +2188,12 @@ func responseHeaderTimeoutErr(t *testing.T) error {
 	defer srv.Close()
 	client := &http.Client{Transport: &http.Transport{ResponseHeaderTimeout: 50 * time.Millisecond}}
 	_, err := client.Get(srv.URL) //nolint:bodyclose // the request fails, there is no body
-	require.Error(t, err)
-	require.Contains(t, err.Error(), "timeout awaiting response headers")
+	// The properties the classification depends on: a timeout net.Error that
+	// matches context.DeadlineExceeded through errors.Is.
+	var netErr net.Error
+	require.ErrorAs(t, err, &netErr)
+	require.True(t, netErr.Timeout())
+	require.ErrorIs(t, err, context.DeadlineExceeded)
 	return err
 }
 
@@ -2262,7 +2267,8 @@ func TestRemoteChunkManagerRetriesTransportTimeout(t *testing.T) {
 		require.Error(t, err)
 		require.Equal(t, 2, statCalls)
 		require.ErrorIs(t, err, merr.ErrServiceUnavailable)
-		require.Contains(t, err.Error(), "timeout awaiting response headers")
+		require.Contains(t, err.Error(), timeoutErr.Error())
+		require.False(t, merr.IsCanceledOrTimeout(err))
 	})
 
 	t.Run("the caller's own deadline is not retried", func(t *testing.T) {
