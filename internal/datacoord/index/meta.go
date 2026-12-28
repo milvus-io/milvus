@@ -711,7 +711,20 @@ func (m *IndexMeta) GetSegmentIndexState(collID, segmentID UniqueID, indexID Uni
 	return state
 }
 
+// GetIndexedSegments requires an index definition for every explicitly requested field.
 func (m *IndexMeta) GetIndexedSegments(collectionID int64, segmentIDs, fieldIDs []UniqueID) []int64 {
+	return m.getIndexedSegments(collectionID, segmentIDs, fieldIDs, true)
+}
+
+// GetSegmentsWithReadyIndexes checks the live indexes on the selected fields.
+// Schema evolution can add a vector before CreateIndex. Resolve definitions and
+// build requirements from one snapshot so a new definition cannot be skipped
+// between a separate field-existence check and the segment check.
+func (m *IndexMeta) GetSegmentsWithReadyIndexes(collectionID int64, segmentIDs, fieldIDs []UniqueID) []int64 {
+	return m.getIndexedSegments(collectionID, segmentIDs, fieldIDs, false)
+}
+
+func (m *IndexMeta) getIndexedSegments(collectionID int64, segmentIDs, fieldIDs []UniqueID, requireDefinition bool) []int64 {
 	classify := m.indexClassifier(collectionID)
 	m.fieldIndexLock.RLock()
 	indexes, exists := m.Indexes[collectionID]
@@ -722,7 +735,7 @@ func (m *IndexMeta) GetIndexedSegments(collectionID int64, segmentIDs, fieldIDs 
 		}
 	}
 	m.fieldIndexLock.RUnlock()
-	if !exists {
+	if !exists && (requireDefinition || len(fieldIDs) == 0) {
 		return nil
 	}
 	fieldIDSet := typeutil.NewUniqueSet(fieldIDs...)
@@ -740,18 +753,18 @@ func (m *IndexMeta) GetIndexedSegments(collectionID int64, segmentIDs, fieldIDs 
 		if !fieldIDSet.Contain(index.FieldID) {
 			continue
 		}
-		matchedFields.Insert(index.FieldID)
+		if requireDefinition {
+			matchedFields.Insert(index.FieldID)
+		}
 		if kind == indexPhysical {
 			targetIndices = append(targetIndices, index)
 		}
 	}
-	// A required field without any live definition is still missing an index.
-	if len(matchedFields) != len(fieldIDSet) {
+	if requireDefinition && len(matchedFields) != len(fieldIDSet) {
 		return nil
 	}
-	// Explicit logical-only targets require no segment records. For an empty
-	// target list, bypass the legacy map gate only for a confirmed flat-only
-	// collection; ordinary scalar collections retain their previous semantics.
+	// When no physical index applies, there is no segment build to wait for.
+	// Preserve the legacy segment-map check for an empty field list.
 	if len(targetIndices) == 0 && (len(fieldIDSet) > 0 || logicalOnly) {
 		return append([]int64(nil), segmentIDs...)
 	}

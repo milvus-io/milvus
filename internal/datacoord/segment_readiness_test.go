@@ -214,6 +214,34 @@ func TestSegmentReadiness_IndexTerm_NoIndexCollection(t *testing.T) {
 	require.True(t, r.IndexReady(seg), "no-index collection must be index-ready without any index")
 }
 
+func TestSegmentReadiness_IndexTerm_AddedVector(t *testing.T) {
+	schema := readinessVectorSchema()
+	schema.Version = 1
+	schema.Fields = append(schema.Fields, &schemapb.FieldSchema{
+		FieldID: 3, Name: "added", DataType: schemapb.DataType_FloatVector, Nullable: true,
+	})
+	coll := readinessCollection(readinessCollID, schema)
+	seg := readyFlushedSegment(1)
+	seg.SchemaVersion = schema.Version
+	seg.IsSorted = true
+	seg.NumOfRows = Params.DataCoordCfg.MinSegmentNumRowsToEnableIndex.GetAsInt64() + 1
+	im := newReadinessIndexMeta(readinessCollID,
+		map[int64]*model.Index{10: vectorIndex(2, 10)},
+		map[int64][]*model.SegmentIndex{1: {segmentIndex(1, 10, commonpb.IndexState_Finished)}},
+	)
+	r := readinessMeta(coll, im).PrepareReadiness(coll)
+	require.True(t, r.Ready(seg))
+
+	// The schema is unchanged. A definition added after preparation must
+	// still gate publication until this output's own build completes.
+	im.Indexes[readinessCollID][11] = vectorIndex(3, 11)
+	require.False(t, r.Ready(seg))
+	builds, ok := im.SegmentIndexes.Get(seg.GetID())
+	require.True(t, ok)
+	builds.Insert(11, segmentIndex(1, 11, commonpb.IndexState_Finished))
+	require.True(t, r.Ready(seg))
+}
+
 func TestSegmentReadiness_IndexTerm_VectorIndex(t *testing.T) {
 	coll := readinessCollection(readinessCollID, readinessVectorSchema())
 	const (
