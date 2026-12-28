@@ -1685,9 +1685,9 @@ func (mt *MetaTable) RemovePartition(ctx context.Context, collectionID UniqueID,
 	coll.Partitions = newPartitions
 	mt.setCollectionLocked(coll)
 
-	// Remove from partition name index
-	if mt.partitionName2ID[collectionID] != nil {
-		delete(mt.partitionName2ID[collectionID], partition.PartitionName)
+	// The name may have been reused while the old partition was dropping.
+	if names := mt.partitionName2ID[collectionID]; names[partition.PartitionName] == partitionID {
+		delete(names, partition.PartitionName)
 	}
 
 	mlog.Info(ctx, "remove partition", mlog.Int64("collection", collectionID), mlog.Int64("partition", partitionID), mlog.Uint64("ts", ts))
