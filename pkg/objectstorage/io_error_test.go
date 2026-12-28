@@ -251,6 +251,23 @@ func TestToMilvusIoError_TransportTimeout(t *testing.T) {
 		assert.False(t, merr.IsRetryableErr(got))
 	})
 
+	// With no caller deadline the GCS client returns once its own attempts
+	// are used up. The error wraps the last attempt's transport timeout and
+	// has no Is method that reports a context sentinel.
+	t.Run("GCS: transport timeout is retryable", func(t *testing.T) {
+		ctx := context.Background()
+		client, err := gcs.NewClient(ctx, option.WithEndpoint(srv.URL), option.WithoutAuthentication(), option.WithHTTPClient(timeoutClient))
+		assert.NoError(t, err)
+		client.SetRetry(gcs.WithMaxAttempts(2))
+		_, err = client.Bucket("bucket").Object("key").Attrs(ctx)
+		assertTransportTimeout(t, err)
+
+		got := ToMilvusIoError(fileName, err)
+		assert.ErrorIs(t, got, merr.ErrServiceUnavailable)
+		assert.True(t, merr.IsRetryableErr(got))
+		assert.False(t, merr.IsCanceledOrTimeout(got))
+	})
+
 	t.Run("Azure: caller deadline between SDK retries is preserved", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
 		defer cancel()
