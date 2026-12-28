@@ -60,7 +60,8 @@ class VectorDiskBuildMaterializer final : public BuildInputMaterializer {
                                 int64_t expected_rows,
                                 const index::IndexFamily& family,
                                 const index::BuildParams& params,
-                                milvus::OpContext* op_context = nullptr);
+                                milvus::OpContext* op_context = nullptr,
+                                int64_t field_size = 0);
     ~VectorDiskBuildMaterializer() override;
 
     VectorDiskBuildMaterializer(VectorDiskBuildMaterializer&&) noexcept;
@@ -82,13 +83,18 @@ class VectorDiskBuildMaterializer final : public BuildInputMaterializer {
     TryReserveBuild() override;
 
     uint8_t*
-    AllocateInput();
+    MutableInput();
 
     void
     FinishInput(size_t rows);
 
     bool
     RequiresEngineBuild() const;
+
+    size_t
+    ValidParentRows() const {
+        return physical_valid_parents_;
+    }
 
     const VectorPrimaryLayout&
     PrimaryLayout() const;
@@ -152,7 +158,7 @@ class VectorDiskBuildMaterializer final : public BuildInputMaterializer {
     void
     ValidateDense(FieldDataBase& batch, size_t physical_rows) const;
 
-    void
+    int64_t
     ValidateSparse(FieldDataBase& batch, size_t physical_rows) const;
 
     size_t
@@ -211,7 +217,7 @@ class VectorDiskBuildMaterializer final : public BuildInputMaterializer {
     index::BuilderInputSpec input_spec_;
     Builder builder_;
     milvus::OpContext* op_context_{nullptr};
-    std::unique_ptr<uint8_t[]> input_;
+    VectorBuildBuffer input_;
 };
 
 }  // namespace milvus::indexbuilder

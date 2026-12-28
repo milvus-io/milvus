@@ -6,6 +6,7 @@ import (
 
 	"github.com/cockroachdb/errors"
 
+	"github.com/milvus-io/milvus/internal/util/streamingutil/service/resolver"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/util/replicateutil"
@@ -18,7 +19,8 @@ var ErrWatcherClosed = errors.New("watcher is closed")
 // newWatcher creates a new watcher.
 func newWatcher() *watcher {
 	return &watcher{
-		cond: syncutil.NewContextCond(&sync.Mutex{}),
+		cond:        syncutil.NewContextCond(&sync.Mutex{}),
+		highestTerm: make(map[string]int64),
 		lastVersionedAssignment: types.VersionedStreamingNodeAssignments{
 			Version:               typeutil.VersionInt64Pair{Global: -1, Local: -1},
 			Assignments:           make(map[int64]types.StreamingNodeAssignment),
@@ -30,6 +32,8 @@ func newWatcher() *watcher {
 // watcher is the watcher for assignment discovery.
 type watcher struct {
 	cond                    *syncutil.ContextCond
+	routes                  *types.VersionedStreamingNodeAssignments
+	highestTerm             map[string]int64
 	lastVersionedAssignment types.VersionedStreamingNodeAssignments
 }
 
@@ -47,14 +51,14 @@ func (w *watcher) GetLatestStreamingVersion(ctx context.Context) (*streamingpb.S
 
 func (w *watcher) GetLatestDiscover(ctx context.Context) (*types.VersionedStreamingNodeAssignments, error) {
 	w.cond.L.Lock()
-	for w.lastVersionedAssignment.Version.Global == -1 && w.lastVersionedAssignment.Version.Local == -1 {
+	for w.routes == nil {
 		if err := w.cond.Wait(ctx); err != nil {
 			return nil, err
 		}
 	}
-	last := w.lastVersionedAssignment
+	last := w.routes
 	w.cond.L.Unlock()
-	return &last, nil
+	return last, nil
 }
 
 // GetLatestReplicateConfiguration returns the replicate configuration of the
@@ -79,9 +83,11 @@ func (w *watcher) GetLatestReplicateConfiguration(ctx context.Context) (*replica
 func (w *watcher) AssignmentDiscover(ctx context.Context, cb func(*types.VersionedStreamingNodeAssignments) error) error {
 	w.cond.L.Lock()
 	for {
-		if err := cb(&w.lastVersionedAssignment); err != nil {
-			w.cond.L.Unlock()
-			return err
+		if w.routes != nil {
+			if err := cb(w.routes); err != nil {
+				w.cond.L.Unlock()
+				return err
+			}
 		}
 		if err := w.cond.Wait(ctx); err != nil {
 			return err
@@ -96,4 +102,10 @@ func (w *watcher) Update(assignments types.VersionedStreamingNodeAssignments) {
 		w.lastVersionedAssignment = assignments
 	}
 	w.cond.L.Unlock()
+}
+
+func (w *watcher) updateSessions(state resolver.VersionedState) {
+	w.cond.LockAndBroadcast()
+	defer w.cond.L.Unlock()
+	w.routes = sessionAssignments(state, w.highestTerm)
 }

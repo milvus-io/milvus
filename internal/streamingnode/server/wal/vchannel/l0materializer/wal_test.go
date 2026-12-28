@@ -36,7 +36,11 @@ import (
 )
 
 func walDelete(tt uint64) message.ImmutableMessage {
-	return message.NewDeleteMessageBuilderV1().WithVChannel("v1").WithHeader(&message.DeleteMessageHeader{CollectionId: 1, Rows: 1}).WithBody(&msgpb.DeleteRequest{CollectionID: 1, PartitionID: 10, PrimaryKeys: &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{1}}}}, Timestamps: []uint64{tt}}).MustBuildMutable().WithTimeTick(tt).WithLastConfirmed(rmq.NewRmqID(int64(tt - 1))).IntoImmutableMessage(rmq.NewRmqID(int64(tt)))
+	return walDeleteOn("v1", tt)
+}
+
+func walDeleteOn(vchannel string, tt uint64) message.ImmutableMessage {
+	return message.NewDeleteMessageBuilderV1().WithVChannel(vchannel).WithHeader(&message.DeleteMessageHeader{CollectionId: 1, Rows: 1}).WithBody(&msgpb.DeleteRequest{CollectionID: 1, PartitionID: 10, PrimaryKeys: &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{1}}}}, Timestamps: []uint64{tt}}).MustBuildMutable().WithTimeTick(tt).WithLastConfirmed(rmq.NewRmqID(int64(tt - 1))).IntoImmutableMessage(rmq.NewRmqID(int64(tt)))
 }
 
 func walFlush(tt uint64) message.ImmutableMessage {
@@ -45,6 +49,9 @@ func walFlush(tt uint64) message.ImmutableMessage {
 
 func TestWALMaterializerExplicitMessagesSplitQueuedDeletes(t *testing.T) {
 	for name, build := range map[string]func() message.MutableMessage{
+		"SnapshotBarrier": func() message.MutableMessage {
+			return message.NewCreateSnapshotMessageBuilderV2().WithHeader(&message.CreateSnapshotMessageHeader{}).WithBody(&message.CreateSnapshotMessageBody{}).WithBroadcast([]string{"v1"}, message.OptBuildBroadcastAckBarrier()).MustBuildBroadcast().WithBroadcastID(42).SplitIntoMutableMessage()[0]
+		},
 		"ManualFlush": func() message.MutableMessage {
 			return message.NewManualFlushMessageBuilderV2().WithVChannel("v1").WithHeader(&message.ManualFlushMessageHeader{}).WithBody(&message.ManualFlushMessageBody{}).MustBuildMutable()
 		},
@@ -94,7 +101,9 @@ func TestWALMaterializerExplicitMessagesSplitQueuedDeletes(t *testing.T) {
 			require.Len(t, (*batches)[2].Entries, 1)
 			require.Equal(t, uint64(130), (*batches)[2].Entries[0].GetTimeTick())
 			require.Len(t, *tasks, 3, "the small post-boundary tail must not be forced")
-			require.Equal(t, deleteBytes(walDelete(150)), m.pendingBytes)
+			size, err := deleteBytes(context.Background(), walDelete(150))
+			require.NoError(t, err)
+			require.Equal(t, size, m.pendingBytes)
 			m.RequestPersistThrough(150)
 			require.NoError(t, (*tasks)[3].Execute(context.Background()))
 			require.Zero(t, m.pendingBytes)
@@ -135,7 +144,7 @@ func TestWALMaterializerImplicitTriggersKeepBatching(t *testing.T) {
 func walObserve(m *WALMaterializer, tracker *messageack.Tracker, msg message.ImmutableMessage) {
 	owner := tracker.Track(msg)
 	retained := owner.Clone()
-	m.ObserveMessage(retained)
+	m.ObserveMessage(context.Background(), retained)
 	retained.Release()
 	owner.Release()
 }

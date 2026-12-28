@@ -150,7 +150,8 @@ class SourceBuildTest : public ::testing::Test {
         // Like the sealed load config, take element nullability from the
         // field schema.
         const auto& schema = context.fieldDataMeta.field_schema;
-        if (schema.data_type() == proto::schema::DataType::ArrayOfVector) {
+        if (schema.data_type() == proto::schema::DataType::ArrayOfVector ||
+            schema.data_type() == proto::schema::DataType::Array) {
             options.params[index::ELEMENT_NULLABLE] = schema.element_nullable();
         }
         const auto loader =
@@ -173,7 +174,6 @@ class SourceBuildTest : public ::testing::Test {
                                  family == index::families::kInverted ||
                                  family == index::families::kNgram ||
                                  family == index::families::kRTree ||
-                                 family == index::families::kJsonFlat ||
                                  family == index::families::kHybrid;
         return loader
             .Load({index::IndexFiles{

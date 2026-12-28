@@ -2,6 +2,7 @@ package vchannel
 
 import (
 	"math"
+	"slices"
 	"sync"
 
 	"google.golang.org/protobuf/proto"
@@ -62,8 +63,9 @@ func NewVChannelMetaFromCreateCollectionMessage(msg message.ImmutableCreateColle
 	body := msg.MustBody()
 	schema := messageutil.MustGetSchemaFromCreateCollectionMessageBody(body)
 	return &streamingpb.VChannelMeta{
-		Vchannel: msg.VChannel(),
-		State:    streamingpb.VChannelState_VCHANNEL_STATE_NORMAL,
+		RecoveryVersion: streamingpb.RecoveryMagicRecoveryStorageV2,
+		Vchannel:        msg.VChannel(),
+		State:           streamingpb.VChannelState_VCHANNEL_STATE_NORMAL,
 		CollectionInfo: &streamingpb.CollectionInfoOfVChannel{
 			CollectionId: msg.Header().CollectionId,
 			Partitions:   partitions,
@@ -74,6 +76,7 @@ func NewVChannelMetaFromCreateCollectionMessage(msg message.ImmutableCreateColle
 					CheckpointTimeTick: msg.TimeTick(),
 				},
 			},
+			EverWritten: streamingpb.VChannelWriteHistory_VCHANNEL_WRITE_HISTORY_NEVER,
 		},
 		CheckpointTimeTick:       msg.TimeTick(),
 		CreateCollectionTimeTick: msg.TimeTick(),
@@ -454,6 +457,35 @@ func (info *VChannelView) ApplyPartitionCleanup(partitionIDs map[int64]uint64) b
 	return true
 }
 
+// Partition tombstones are embedded in the base record. Keep the live base
+// intact until the revision-guarded replacement actually commits.
+func (info *VChannelView) partitionCleanupSnapshot(ids map[int64]uint64) *streamingpb.VChannelMeta {
+	info.mu.Lock()
+	defer info.mu.Unlock()
+	if info.dirty || len(info.pendingDrops) > 0 {
+		return nil
+	}
+	meta := proto.CloneOf(info.meta)
+	removePartitionTombstones(meta, ids)
+	return meta
+}
+
+func removePartitionTombstones(meta *streamingpb.VChannelMeta, ids map[int64]uint64) {
+	meta.CollectionInfo.Partitions = slices.DeleteFunc(meta.CollectionInfo.Partitions, func(p *streamingpb.PartitionInfoOfVChannel) bool {
+		tick, ok := ids[p.PartitionId]
+		return ok && p.State == streamingpb.PartitionState_PARTITION_STATE_TOMBSTONED && p.CheckpointTimeTick == tick
+	})
+}
+
+func (info *VChannelView) markPartitionCleanupPersisted(ids map[int64]uint64) {
+	info.mu.Lock()
+	defer info.mu.Unlock()
+	removePartitionTombstones(info.meta, ids)
+	for _, d := range info.pendingDrops {
+		removePartitionTombstones(d.before, ids)
+	}
+}
+
 func (info *VChannelView) PartitionCleanupPlan(partitionIDs map[int64]uint64) map[int64]uint64 {
 	info.mu.Lock()
 	defer info.mu.Unlock()
@@ -584,6 +616,9 @@ func (info *VChannelView) ObserveTruncateCollectionMessageV2(msg message.Immutab
 	if info.closingLocked(0) || info.meta.GetState() != streamingpb.VChannelState_VCHANNEL_STATE_NORMAL {
 		return false
 	}
+	// The rows before the truncate are gone. The primary key index stays
+	// enabled; the index itself is reset in place.
+	info.meta.CollectionInfo.EverWritten = streamingpb.VChannelWriteHistory_VCHANNEL_WRITE_HISTORY_NEVER
 	info.meta.CheckpointTimeTick = msg.TimeTick()
 	info.dirty = true
 	return true

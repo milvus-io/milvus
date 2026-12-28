@@ -23,7 +23,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
-	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 // isPreserveFieldIDs reports whether a CreateCollection request asks RootCoord
@@ -33,16 +32,14 @@ func isPreserveFieldIDs(properties []*commonpb.KeyValuePair) bool {
 	return ok && value == "true"
 }
 
-// takePreservedSystemFields removes the dynamic field ($meta) and the
-// namespace field ($namespace_id) from a schema with preserved field IDs and
-// returns canonical forwarding stubs carrying only their source field IDs and
-// system roles. RootCoord creates both fields itself and keeps these IDs, so
-// they skip user-field validation while preserving partition-key semantics when
-// forwarded.
+// takePreservedSystemFields removes the dynamic field ($meta) from a schema
+// with preserved field IDs and returns a canonical forwarding stub carrying
+// only its source field ID and system role. RootCoord creates the field itself
+// and keeps this ID, so it skips user-field validation.
 func takePreservedSystemFields(schema *schemapb.CollectionSchema, properties []*commonpb.KeyValuePair) ([]*schemapb.FieldSchema, error) {
 	var taken []*schemapb.FieldSchema
 	fields := make([]*schemapb.FieldSchema, 0, len(schema.GetFields()))
-	metaCount, namespaceCount := 0, 0
+	metaCount := 0
 	for _, field := range schema.GetFields() {
 		switch field.GetName() {
 		case common.MetaFieldName:
@@ -66,30 +63,6 @@ func takePreservedSystemFields(schema *schemapb.CollectionSchema, properties []*
 				DataType:  schemapb.DataType_JSON,
 				IsDynamic: true,
 			})
-		case common.NamespaceFieldName:
-			namespaceCount++
-			if namespaceCount > 1 {
-				return nil, merr.WrapErrParameterInvalidMsg("the schema contains more than one %s field", common.NamespaceFieldName)
-			}
-			if err := common.ValidateNamespaceMode(properties...); err != nil {
-				return nil, err
-			}
-			if !schema.GetEnableNamespace() || typeutil.IsExternalCollection(schema) || !common.IsNamespaceModePartitionKey(properties...) {
-				return nil, merr.WrapErrParameterInvalidMsg(
-					"the schema contains the namespace field %s but the collection does not get a namespace field",
-					common.NamespaceFieldName)
-			}
-			if field.GetDataType() != schemapb.DataType_VarChar {
-				return nil, merr.WrapErrParameterInvalidMsg(
-					"with %s=true the namespace field %s must have data type VarChar; only its field ID is used",
-					util.PreserveFieldIdsKey, common.NamespaceFieldName)
-			}
-			taken = append(taken, &schemapb.FieldSchema{
-				FieldID:        field.GetFieldID(),
-				Name:           common.NamespaceFieldName,
-				DataType:       schemapb.DataType_VarChar,
-				IsPartitionKey: true,
-			})
 		default:
 			fields = append(fields, field)
 		}
@@ -100,18 +73,6 @@ func takePreservedSystemFields(schema *schemapb.CollectionSchema, properties []*
 				"name %s, is_dynamic=true, data type JSON, and the source field ID. Only its field ID is used; "+
 				"Milvus creates the field with its standard attributes",
 			schema.GetName(), util.PreserveFieldIdsKey, common.MetaFieldName)
-	}
-	if schema.GetEnableNamespace() && !typeutil.IsExternalCollection(schema) {
-		if err := common.ValidateNamespaceMode(properties...); err != nil {
-			return nil, err
-		}
-		if common.IsNamespaceModePartitionKey(properties...) && namespaceCount == 0 {
-			return nil, merr.WrapErrParameterInvalidMsg(
-				"the collection gets a namespace field, so with %s=true the schema fields must include it: "+
-					"name %s, data type VarChar, and the source field ID. Only its field ID is used; "+
-					"Milvus creates the field with its standard attributes",
-				util.PreserveFieldIdsKey, common.NamespaceFieldName)
-		}
 	}
 	schema.Fields = fields
 	return taken, nil

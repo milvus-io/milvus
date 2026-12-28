@@ -236,7 +236,7 @@ func newBroadcastTaskManagerForTest(t *testing.T, protos ...*streamingpb.Broadca
 	resource.InitForTest(resource.OptStreamingCatalog(meta))
 
 	operator := mock_streaming.NewMockWALAccesser(t)
-	operator.EXPECT().ControlChannel().Return("by-dev-rootcoord-dml_0_vcchan").Maybe()
+	mockControlChannel(t)
 	appendFn := func(ctx context.Context, msgs ...message.MutableMessage) types.AppendResponses {
 		resps := types.AppendResponses{Responses: make([]types.AppendResponse, len(msgs))}
 		for idx := range msgs {
@@ -495,7 +495,6 @@ func TestDuplicateWaitsForAnInFlightOriginal(t *testing.T) {
 	t.Cleanup(releaseAppends)
 
 	operator := mock_streaming.NewMockWALAccesser(t)
-	operator.EXPECT().ControlChannel().Return("by-dev-rootcoord-dml_0_vcchan").Maybe()
 	appendFn := func(ctx context.Context, msgs ...message.MutableMessage) types.AppendResponses {
 		<-release
 		resps := types.AppendResponses{Responses: make([]types.AppendResponse, len(msgs))}
@@ -716,7 +715,7 @@ func newBroadcastTaskManagerWithEntrypointForTest(t *testing.T, protos ...*strea
 	resource.InitForTest(resource.OptStreamingCatalog(meta), resource.OptMixCoordClient(f))
 
 	operator := mock_streaming.NewMockWALAccesser(t)
-	operator.EXPECT().ControlChannel().Return("by-dev-rootcoord-dml_0_vcchan").Maybe()
+	mockControlChannel(t)
 	appendFn := func(ctx context.Context, msgs ...message.MutableMessage) types.AppendResponses {
 		resps := types.AppendResponses{Responses: make([]types.AppendResponse, len(msgs))}
 		for idx := range msgs {

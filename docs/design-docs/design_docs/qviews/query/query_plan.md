@@ -19,6 +19,12 @@ fixes one MVCC and waits for the runtime's Growing and Transform data visibility
 It resolves the View's loaded partitions and optimizes against its exact read
 runtime. The lease is renewed just before a successful plan return.
 
+A mirrored plan shares the source's planning context and MVCC. If the target
+alone fails, SN can return the source. If the writer is sealed while building
+the target, a live caller receives a retriable `OnShutdown`. Caller cancellation
+or deadline expiry propagates to the caller. These cancellations discard both
+plans and release both references without renewing either lease on return.
+
 The selected QueryView determines read-schema identity and resource lifetime.
 A later write-schema change does not independently revoke fields in a retained
 serving View. Search, Query and requery share this rule; a missing or unavailable
@@ -42,13 +48,11 @@ serialized sync operator applies successful ACK messages in TimeTick order and
 atomically publishes both frontiers with the complete ACK-prefix position. A pair
 is never assembled from append-time maxima sampled at different stages.
 
-Strong/Session fixes its minimum once from the completed query-relevant writes
-of this VChannel and global publication operations. Later appends do not move
-that attempt's target. Eventually may reuse the current completed snapshot;
-Bounded also requires the prefix to cover the request's GuaranteeTimestamp.
-An adequate snapshot returns without sync. Otherwise ordinary TimeTick sync is
-triggered and the query waits under caller and WAL-owner cancellation. Pure
-Growing writes do not increase TransformMVCC or QueryNode's wait target.
+For ordinary Strong, Bounded, Session and Eventually queries the writer fixes
+its minimum once from completed query-relevant writes of this VChannel and
+global publication operations. Later appends do not move the attempt's target.
+A sufficient published snapshot returns immediately on an idle channel. Pending
+writes trigger TimeTick sync. Writer seal and caller cancellation interrupt waits.
 
 ACK publication can precede the deferred append callback. Callbacks at or below
 the published prefix are ignored; newer callbacks retain only a pending bound.
@@ -56,11 +60,10 @@ Only ordered publication changes channel membership, so delayed Create/Drop
 callbacks cannot register or revive channels. Recovery initializes live channels
 at its complete opening fence before append admission opens.
 
-Customized reads preserve the request's GuaranteeTimestamp as a lower bound
-on the logical snapshot. Planning chooses B as the maximum of that guarantee and
-the currently visible frontiers, then uses the same barrier resolution as an
-explicit BarrierMVCC. This preserves already observed writes without requiring
-both execution frontiers to reach the guarantee.
+For a Customized read, the query client puts the effective nonzero guarantee B
+in `barrier_mvcc`. The writer returns a snapshot at B, including when newer
+writes are already visible. A zero effective timestamp selects the latest
+writer snapshot. Retained execution MVCC and iterator snapshots take precedence.
 
 The manager logically owns (G,T,P): per-channel Growing/Transform frontiers and
 the shared PChannel complete-prefix boundary P (`through`). All three are read
@@ -169,18 +172,48 @@ runs on Proxy. The response carries fragments rather than detailed tokens.
 
 ## Payload ownership and wire compatibility
 
-Phase 1 can omit unchanged serialized plans/placeholders using
-`GetQueryPlanResponse.client_optimize_info.reused_payloads`.
-`QueryPlanClientOptimizeInfo` also carries optional `SearchOptimizationInfo` for
-client-side filter-first ANN tuning. Both are response metadata, outside the
-reusable QueryPlan and never forwarded to workers. Payload restoration clears
-only the reuse markers and preserves the search optimization inputs.
-The client restores only explicitly marked fields from its original immutable
-request. Optimized, replaced or deliberately cleared fields remain authoritative.
-Hybrid sub-request count/index checks prevent accidental cross-request reuse.
-Restoration occurs before per-node cloning and dispatch.
+Phase 1 can omit serialized expression plans and placeholders using
+`PlannedQuery.client_optimize_info.reused_payloads`. Each marker identifies
+the corresponding field in a fixed source. Primary uses the original request.
+The mirror uses the optimized primary. SN compares the mirror first, while
+the primary still contains every payload, then compares the primary with the
+input. A BM25 placeholder rewritten to sparse vectors therefore crosses the
+wire once even when both Views execute it.
 
-The added fields are `GetQueryPlanResponse.client_optimize_info` and
+Streaming and statistics callers drop the mirror before restoring the
+primary. When racing both plans, Proxy restores the primary first, then
+the mirror from that complete primary before either branch starts. Only explicitly marked,
+nonempty matches are borrowed. Different fields and intentional clearing
+survive the round trip. Hybrid markers follow subrequest order and the
+decoder validates the counts against the source and destination. Request
+messages stay independent. Both branches treat borrowed bytes as immutable.
+
+Each View supplies its own optimization inputs in `PlannedQuery.client_optimize_info`.
+The same `QueryPlanClientOptimizeInfo` carries ANN tuning inputs separately
+from the reusable worker plan. After pruning, SN supplies `SearchOptimizationInfo`
+for every non-skipped regular search, including a search with zero sealed
+segments. HybridSearch uses positional `sub_search_optimizations` parallel to
+`sub_reqs`, with empty messages in skipped slots. Payload restoration clears
+only the reuse markers.
+
+Coord publishes physical row counts from the selected DataView statistics in
+`QueryViewOfPartition.segment_row_counts`, parallel to `segment_ids`. A known
+empty segment contributes zero. A partition with incomplete statistics omits
+the array. SN intersects each QN's selection with the search partition scope.
+For a hybrid subrequest it uses the corresponding `sub_selections` entry when
+available, otherwise the worker selection. IDs outside the partition scope
+never change the count. `sealed_segment_count` counts selected segments.
+`sealed_segment_row_counts` is present only if all contributing partitions
+have aligned arrays. Legacy or incomplete views therefore retain the raw
+segment count fallback.
+
+SN resolves the vector dimension and index type from the leased read resources.
+The client uses these inputs for [single-stage and filter-first ANN](query_client.md#filter-first-ann-search)
+and decides eligibility independently for each subrequest. Phase 2 carries
+only the tuned request and execution controls, including positional
+`SubExecutionOptions` on hybrid batch requests.
+
+The added fields are `GetQueryPlanResponse.primary.client_optimize_info` and
 `StreamingFieldAnalyzer.read_schema_version`.
 This master-based extraction also synchronizes the query-facing schema contracts:
 `QueryViewMeta.schema_version`, Search/RetrieveRequest.schema_version,
@@ -191,8 +224,8 @@ Coordinator or QN/native implementations. The BarrierMVCC input and scoped WAL
 barrier implementation are already provided by master. The unused, unimplemented
 RequeryOnView RPC and its messages are removed; retained requery uses QueryOnView.
 DataView fields are preserved.
-Optional fields do not prove that an older peer enforces the new semantics:
-activation and mixed-version acceptance require integration validation.
+GetQueryPlan requires a same-version StreamingNode and Proxy deployment. Both
+peers must understand the primary and mirror envelopes before queries resume.
 
 ## Key packages
 
@@ -209,7 +242,7 @@ A `statistics_request` selects the latest Up View independently of a logical
 SchemaVersion. It reuses the outer `barrier_mvcc` and serving lease, counts
 growing resources before renewing the lease, and returns QN workers in the plan.
 The growing count is returned separately in
-`GetQueryPlanResponse.growing_inline_response.statistics_response`, including
+`GetQueryPlanResponse.primary.growing_inline_response.statistics_response`, including
 an explicit response for zero rows. QueryPlan itself contains no inline result.
 Resolved partition scope is echoed in `statistics_request`. This operation does
 not run query optimizers or use the barrier timestamp to filter historical rows. See [runtime statistics](query_client.md#runtime-row-statistics).

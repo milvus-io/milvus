@@ -34,6 +34,7 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	grpcstatus "google.golang.org/grpc/status"
 	"google.golang.org/grpc/test/bufconn"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
@@ -46,6 +47,7 @@ import (
 	"github.com/milvus-io/milvus/internal/proxy/taskmodel"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/snview"
+	"github.com/milvus-io/milvus/internal/util/reduce"
 	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/internal/views/queryclient"
 	"github.com/milvus-io/milvus/internal/views/qviews"
@@ -59,6 +61,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/ratelimitutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/testutils"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 func TestEnsureCollectionReadyUsesOneRPC(t *testing.T) {
@@ -251,6 +254,12 @@ func newAutoLoadSchedulingProxy(t *testing.T) (*Proxy, *mocks.MockMixCoordClient
 	})
 	require.NoError(t, err)
 	cache := NewMockCache(t)
+	var nextID atomic.Int64
+	allocID := mockey.Mock((*MockCache).AllocID).
+		When(func(c *MockCache, _ context.Context) bool { return c == cache }).
+		To(func(*MockCache, context.Context) (int64, error) { return nextID.Add(1), nil }).
+		Build()
+	t.Cleanup(func() { allocID.UnPatch() })
 	remove := mockey.Mock((*MockCache).RemoveCollection).Return().Build()
 	t.Cleanup(func() { remove.UnPatch() })
 	cache.EXPECT().GetCollectionID(mock.Anything, "db", "collection").Return(int64(100), nil).Maybe()
@@ -358,14 +367,16 @@ func TestAutoLoadBypassesSaturatedTaskQueues(t *testing.T) {
 type dqlRetryServer struct {
 	viewpb.UnimplementedQueryPlanServiceServer
 	viewpb.UnimplementedViewQueryServiceServer
-	loaded    atomic.Bool
-	injected  atomic.Bool
-	plans     atomic.Int32
-	searches  atomic.Int32
-	queries   atomic.Int32
-	failPhase string
-	// retrieved is what QueryOnView returns.
-	retrieved *schemapb.IDs
+	loaded         atomic.Bool
+	injected       atomic.Bool
+	plans          atomic.Int32
+	searches       atomic.Int32
+	reads          atomic.Int32
+	readFault      error
+	releaseOnRead  bool
+	queries        atomic.Int32
+	failPhase      string
+	retrieveResult *internalpb.RetrieveResults
 }
 
 func (s *dqlRetryServer) failure(phase string) error {
@@ -397,15 +408,43 @@ func (s *dqlRetryServer) GetQueryPlan(_ context.Context, req *viewpb.GetQueryPla
 	} else {
 		plan.Request = &viewpb.QueryPlan_LegacyRetrieveRequest{LegacyRetrieveRequest: req.GetLegacyRetrieveRequest()}
 	}
-	return &viewpb.GetQueryPlanResponse{Plan: plan}, nil
+	return &viewpb.GetQueryPlanResponse{Primary: &viewpb.PlannedQuery{Plan: plan}}, nil
 }
 
-func (s *dqlRetryServer) SearchOnView(context.Context, *viewpb.SearchOnViewRequest) (*viewpb.SearchOnViewResponse, error) {
+func (s *dqlRetryServer) SearchOnView(_ context.Context, req *viewpb.SearchOnViewRequest) (*viewpb.SearchOnViewResponse, error) {
 	s.searches.Add(1)
 	if err := s.failure("search"); err != nil {
 		return nil, err
 	}
-	return &viewpb.SearchOnViewResponse{LegacyResults: &internalpb.SearchResults{Status: merr.Success()}}, nil
+	result := &internalpb.SearchResults{Status: merr.Success()}
+	if req.GetExecutionOptions().GetReturnHitLocations() {
+		result.NumQueries, result.TopK, result.MetricType = 1, 1, "IP"
+		result.ResultData = &schemapb.SearchResultData{
+			NumQueries: 1, TopK: 1, Topks: []int64{1}, Scores: []float32{1},
+			Ids: &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{1}}}},
+		}
+		result.HitLocations = &internalpb.SearchHitLocations{SegmentIds: []int64{11}, SegmentOffsets: []int64{0}}
+		if req.GetLegacyReq().GetIsAdvanced() {
+			result.IsAdvanced = true
+			result.SubResults = []*internalpb.SubSearchResults{{
+				NumQueries: 1, TopK: 1, MetricType: "IP", ResultData: result.ResultData, HitLocations: result.HitLocations,
+			}}
+			result.ResultData, result.HitLocations = nil, nil
+		}
+	}
+	return &viewpb.SearchOnViewResponse{LegacyResults: result}, nil
+}
+
+func (s *dqlRetryServer) ReadHitsOnView(context.Context, *viewpb.ReadHitsOnViewRequest) (*viewpb.ReadHitsOnViewResponse, error) {
+	if s.reads.Add(1) == 1 {
+		if s.releaseOnRead {
+			s.loaded.Store(false)
+		}
+		return nil, s.readFault
+	}
+	return &viewpb.ReadHitsOnViewResponse{LegacyResults: &internalpb.RetrieveResults{
+		Status: merr.Success(), FieldsData: autoLoadTestRow()[1:],
+	}}, nil
 }
 
 func (s *dqlRetryServer) QueryOnView(context.Context, *viewpb.QueryOnViewRequest) (*viewpb.QueryOnViewResponse, error) {
@@ -413,7 +452,35 @@ func (s *dqlRetryServer) QueryOnView(context.Context, *viewpb.QueryOnViewRequest
 	if err := s.failure("query"); err != nil {
 		return nil, err
 	}
-	return &viewpb.QueryOnViewResponse{LegacyResults: &internalpb.RetrieveResults{Status: merr.Success(), Ids: s.retrieved}}, nil
+	return &viewpb.QueryOnViewResponse{LegacyResults: s.retrieveResult}, nil
+}
+
+func (s *dqlRetryServer) SearchOnViewStream(stream viewpb.ViewQueryService_SearchOnViewStreamServer) error {
+	initial, err := stream.Recv()
+	if err != nil {
+		return err
+	}
+	resp, err := s.SearchOnView(stream.Context(), initial.GetRequest())
+	if err != nil {
+		return err
+	}
+	return stream.Send(&viewpb.SearchOnViewStreamResponse{
+		Payload: &viewpb.SearchOnViewStreamResponse_Chunk{Chunk: resp.GetLegacyResults()},
+	})
+}
+
+func (s *dqlRetryServer) QueryOnViewStream(stream viewpb.ViewQueryService_QueryOnViewStreamServer) error {
+	initial, err := stream.Recv()
+	if err != nil {
+		return err
+	}
+	resp, err := s.QueryOnView(stream.Context(), initial.GetRequest())
+	if err != nil {
+		return err
+	}
+	return stream.Send(&viewpb.QueryOnViewStreamResponse{
+		Payload: &viewpb.QueryOnViewStreamResponse_Chunk{Chunk: resp.GetLegacyResults()},
+	})
 }
 
 type dqlRetryPlanClient struct {
@@ -438,8 +505,12 @@ func (c *dqlRetryPlanClient) GetQueryPlan(ctx context.Context, _ qviews.ShardID,
 }
 
 type dqlRetryServiceClient struct {
-	queryclient.ViewQueryServiceClient
 	client viewpb.ViewQueryServiceClient
+}
+
+func (c *dqlRetryServiceClient) ReadHitsOnView(ctx context.Context, _ qviews.WorkNode, req *viewpb.ReadHitsOnViewRequest) (*viewpb.ReadHitsOnViewResponse, error) {
+	resp, err := c.client.ReadHitsOnView(ctx, req)
+	return resp, viewerror.ConvertViewError("ReadHitsOnView", err)
 }
 
 func (c *dqlRetryServiceClient) SearchOnView(ctx context.Context, _ qviews.WorkNode, req *viewpb.SearchOnViewRequest) (*viewpb.SearchOnViewResponse, error) {
@@ -450,6 +521,19 @@ func (c *dqlRetryServiceClient) SearchOnView(ctx context.Context, _ qviews.WorkN
 func (c *dqlRetryServiceClient) QueryOnView(ctx context.Context, _ qviews.WorkNode, req *viewpb.QueryOnViewRequest) (*viewpb.QueryOnViewResponse, error) {
 	resp, err := c.client.QueryOnView(ctx, req)
 	return resp, viewerror.ConvertViewError("QueryOnView", err)
+}
+
+func (c *dqlRetryServiceClient) StatisticsOnView(ctx context.Context, _ qviews.WorkNode, req *viewpb.StatisticsOnViewRequest) (*viewpb.StatisticsOnViewResponse, error) {
+	resp, err := c.client.StatisticsOnView(ctx, req)
+	return resp, viewerror.ConvertViewError("StatisticsOnView", err)
+}
+
+func (c *dqlRetryServiceClient) SearchOnViewStream(ctx context.Context, _ qviews.WorkNode, req *viewpb.SearchOnViewRequest) (reduce.ReduceStream[*internalpb.SearchResults], error) {
+	return reduce.NewSearchGRPCReduceStream(ctx, c.client, req)
+}
+
+func (c *dqlRetryServiceClient) QueryOnViewStream(ctx context.Context, _ qviews.WorkNode, req *viewpb.QueryOnViewRequest) (reduce.ReduceStream[*internalpb.RetrieveResults], error) {
+	return reduce.NewQueryGRPCReduceStream(ctx, c.client, req)
 }
 
 type dqlRetryClient struct {
@@ -468,7 +552,7 @@ func (c *dqlRetryClient) ResolveVChannels(context.Context, int64) ([]string, err
 
 func newDQLRetryClient(t *testing.T, phase string, loadInfo queryclient.LoadInfoClient) *dqlRetryClient {
 	t.Helper()
-	server := &dqlRetryServer{failPhase: phase}
+	server := &dqlRetryServer{failPhase: phase, retrieveResult: &internalpb.RetrieveResults{Status: merr.Success()}}
 	server.loaded.Store(true)
 	listener := bufconn.Listen(1024 * 1024)
 	grpcServer := grpc.NewServer()
@@ -623,6 +707,7 @@ func TestDQLAutoLoadRetryThroughTaskAndGRPC(t *testing.T) {
 					return err
 				}
 				dql.SetQueryReadSchemaForTest(qt, schema)
+				qt.Limit = typeutil.Unlimited
 				qt.CollectionID = 100
 				return nil
 			}).Build()
@@ -941,7 +1026,7 @@ func TestDQLAutoLoadRetryPreservesSearchFallbackAndRecall(t *testing.T) {
 			}).Build()
 			defer ready.UnPatch()
 			calls := 0
-			search := mockey.Mock((*Proxy).search).To(func(_ *Proxy, _ context.Context, _ *milvuspb.SearchRequest, optimized, recall bool, _ bool) (*milvuspb.SearchResults, bool, bool, bool, error) {
+			search := mockey.Mock((*Proxy).search).To(func(_ *Proxy, _ context.Context, _ *milvuspb.SearchRequest, _ requestUsage, optimized, recall bool, _ bool) (*milvuspb.SearchResults, bool, bool, bool, error) {
 				calls++
 				if calls == 1 {
 					require.True(t, optimized)
@@ -971,7 +1056,7 @@ func TestDQLAutoLoadRetryPreservesInconsistentRequery(t *testing.T) {
 	node := &Proxy{metaCache: &MetaCache{}}
 	node.UpdateStateCode(commonpb.StateCode_Healthy)
 	calls := 0
-	search := mockey.Mock((*Proxy).hybridSearch).To(func(*Proxy, context.Context, *milvuspb.HybridSearchRequest, bool, bool) (*milvuspb.SearchResults, bool, bool, error) {
+	search := mockey.Mock((*Proxy).hybridSearch).To(func(*Proxy, context.Context, *milvuspb.HybridSearchRequest, requestUsage, bool, bool) (*milvuspb.SearchResults, bool, bool, error) {
 		calls++
 		if calls == 1 {
 			return &milvuspb.SearchResults{Status: merr.Status(merr.ErrInconsistentRequery)}, false, false, nil
@@ -1014,4 +1099,82 @@ func TestDQLQueryRetryCountsRequestOnce(t *testing.T) {
 	rate, err := rateCol.Rate(internalpb.RateType_DQLQuery.String(), ratelimitutil.DefaultWindow)
 	require.NoError(t, err)
 	require.InDelta(t, 1/float64(ratelimitutil.DefaultWindow/ratelimitutil.DefaultGranularity), rate, 1e-9)
+}
+
+func TestSearchPostExecuteViewRetry(t *testing.T) {
+	expired := viewerror.NewGRPCStatusFromViewError(viewerror.NewViewInvalidated("expired")).Err()
+	missing := viewerror.NewGRPCStatusFromViewError(viewerror.NewViewNotFound("gone")).Err()
+	for _, tc := range []struct {
+		name                                           string
+		fault                                          error
+		hybrid, iterator, release, partition, autoLoad bool
+		wantErr                                        error
+	}{
+		{name: "SearchExpired", fault: expired},
+		{name: "HybridExpired", fault: expired, hybrid: true},
+		{name: "Missing", fault: missing},
+		{name: "Shutdown", fault: viewerror.NewGRPCStatusFromViewError(viewerror.NewOnShutdownError("shutdown")).Err()},
+		{name: "NotPrimary", fault: viewerror.NewGRPCStatusFromViewError(viewerror.NewNotPrimaryError("moved")).Err()},
+		{name: "Unavailable", fault: grpcstatus.Error(codes.Unavailable, "unavailable")},
+		{name: "IteratorExpired", fault: expired, iterator: true, wantErr: merr.ErrQueryViewNotReady},
+		{name: "PartitionReleased", fault: missing, partition: true, wantErr: merr.ErrPartitionNotLoaded},
+		{name: "IteratorPartitionReleased", fault: missing, partition: true, iterator: true, wantErr: merr.ErrPartitionNotLoaded},
+		{name: "CollectionReleased", fault: missing, release: true, wantErr: merr.ErrCollectionNotLoaded},
+		{name: "CollectionReloaded", fault: missing, release: true, autoLoad: true},
+		{name: "IteratorCollectionReleased", fault: missing, release: true, autoLoad: true, iterator: true, wantErr: merr.ErrCollectionNotLoaded},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			node, client := newDQLRetryProxy(t, "hot")
+			client.server.readFault, client.server.releaseOnRead = tc.fault, tc.release
+			if !tc.autoLoad {
+				require.NoError(t, Params.Save(Params.ProxyCfg.EnableAutoLoad.Key, "false"))
+			} else if !tc.iterator {
+				client.expectAutoLoad(t)
+			}
+			require.NoError(t, node.sched.Start())
+			placeholder, err := proto.Marshal(&commonpb.PlaceholderGroup{Placeholders: []*commonpb.PlaceholderValue{{
+				Tag: "$0", Type: commonpb.PlaceholderType_FloatVector, Values: [][]byte{make([]byte, 16)},
+			}}})
+			require.NoError(t, err)
+			req := &milvuspb.SearchRequest{
+				DbName: "db", CollectionName: "collection", Nq: 1,
+				SearchInput: &milvuspb.SearchRequest_PlaceholderGroup{PlaceholderGroup: placeholder},
+				SearchParams: []*commonpb.KeyValuePair{
+					{Key: "anns_field", Value: "vector"},
+					{Key: "topk", Value: "1"},
+					{Key: "metric_type", Value: "IP"},
+					{Key: "params", Value: "{}"},
+				},
+			}
+			if tc.partition {
+				req.PartitionNames = []string{"p"}
+				node.metaCache.(*MockCache).EXPECT().GetPartitions(mock.Anything, "db", "collection").Return(map[string]int64{"p": 20}, nil)
+			}
+			if tc.iterator {
+				req.SearchParams = append(req.SearchParams, &commonpb.KeyValuePair{Key: IteratorField, Value: "true"})
+			}
+			var rsp *milvuspb.SearchResults
+			if tc.hybrid {
+				rsp, err = node.HybridSearch(node.ctx, &milvuspb.HybridSearchRequest{
+					DbName: "db", CollectionName: "collection", Requests: []*milvuspb.SearchRequest{req},
+					OutputFields: []string{"vector"}, RankParams: []*commonpb.KeyValuePair{{Key: "limit", Value: "1"}},
+				})
+			} else {
+				req.OutputFields = []string{"vector"}
+				rsp, err = node.Search(node.ctx, req)
+			}
+			require.NoError(t, err)
+			want := int32(2)
+			if tc.wantErr != nil {
+				want = 1
+				require.ErrorIs(t, merr.Error(rsp.GetStatus()), tc.wantErr)
+			} else {
+				require.NoError(t, merr.Error(rsp.GetStatus()))
+				require.Len(t, rsp.GetResults().GetFieldsData(), 1)
+			}
+			require.Equal(t, want, client.server.reads.Load())
+			require.Equal(t, want, client.server.plans.Load())
+			require.Equal(t, want, client.server.searches.Load())
+		})
+	}
 }

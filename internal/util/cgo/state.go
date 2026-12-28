@@ -69,12 +69,19 @@ func (s *futureState) LockForRelease() *lockGuard {
 	}
 }
 
-// checkUnready checks if the state is unready.
-func (s *futureState) CheckUnready() bool {
+// RunIfUnready runs fn under the state lock if the future is still unready
+// and reports whether it ran. Holding the lock keeps a concurrent Release from
+// destroying the C future while fn uses it, because Release requires the state
+// to have left unready first.
+func (s *futureState) RunIfUnready(fn func()) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	return s.inner == stateUnready
+	if s.inner != stateUnready {
+		return false
+	}
+	fn()
+	return true
 }
 
 // IntoReady changes the state to ready.

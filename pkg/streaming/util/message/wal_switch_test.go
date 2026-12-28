@@ -88,6 +88,7 @@ func TestWALSwitchEndsOldChunkRuns(t *testing.T) {
 func TestWALSwitchRejectsMissingOrCorruptHeader(t *testing.T) {
 	for _, raw := range []string{"", "invalid!"} {
 		msg := message.NewAlterWALMessageBuilderV2().WithHeader(&message.AlterWALMessageHeader{}).WithBody(&message.AlterWALMessageBody{}).WithAllVChannel().MustBuildMutable()
+		delete(msg.Properties().ToRawMap(), "_bf") // legacy header fixture
 		if raw == "" {
 			delete(msg.Properties().ToRawMap(), "_h")
 		} else {

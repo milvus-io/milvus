@@ -9,10 +9,15 @@ import (
 	"time"
 
 	"github.com/bytedance/mockey"
+	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 
+	etcdkv "github.com/milvus-io/milvus/internal/kv/etcd"
 	"github.com/milvus-io/milvus/internal/metastore"
+	nodecatalog "github.com/milvus-io/milvus/internal/metastore/kv/streamingnode"
+	kvfactory "github.com/milvus-io/milvus/internal/util/dependency/kv"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/worknode/handler"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
@@ -252,6 +257,73 @@ func TestSNHandler_AcquireUnrecoverableReportsUnrecoverable(t *testing.T) {
 	assert.Equal(t, 0, cat.savedCount())
 }
 
+// The same physical resources survive the writer-to-reader handoff.
+type replicaTestResources struct {
+	*mockResourceManager
+	reader bool
+}
+
+func (r *replicaTestResources) RetryFailedPreparation() bool { return r.reader }
+
+func TestSNHandler_RearmFailedPreparationOnDemotion(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		recovered bool
+		late      bool
+	}{
+		{"failed local preparation", false, false},
+		{"in-flight local failure", false, true},
+		{"in-flight recovery failure", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			res := &replicaTestResources{mockResourceManager: newMockResourceManager()}
+			view := newPreparingSNView(1)
+			key := view.QueryViewKey()
+			var durable []*viewpb.QueryViewOfShard
+			if tc.recovered {
+				durable = []*viewpb.QueryViewOfShard{newSNViewWithState(1, viewpb.QueryViewState_QueryViewStateUp).IntoProto()}
+			}
+			h := recoverSNQueryViewHandler(t.Context(), testPChannel, nil, res, durable)
+			writer, reader := &reportCollector{}, &reportCollector{}
+			h.ApplyViews([]handler.ApplyView{{View: view, OnReport: writer.onReport}})
+			old, ok := res.getAcquired(key)
+			require.True(t, ok)
+			if !tc.late {
+				old.OnUnrecoverable()
+				require.Equal(t, qviews.QueryViewStateUnrecoverable, writer.last().State())
+			}
+
+			res.reader = true
+			command := []handler.ApplyView{{View: view, OnReport: reader.onReport}}
+			h.ApplyViews(command)
+			if tc.late {
+				old.OnUnrecoverable()
+			}
+			require.Equal(t, qviews.QueryViewStatePreparing, reader.last().State())
+			h.ApplyViews(command)
+			require.Len(t, res.acquiredKeys(), 2)
+			require.Zero(t, res.releasedCount())
+			old.OnReady()
+			old.OnUnrecoverable()
+			require.Equal(t, 1, reader.count())
+
+			current, ok := res.getAcquired(key)
+			require.True(t, ok)
+			require.True(t, current.Retry)
+			current.OnReady()
+			require.Equal(t, qviews.QueryViewStateReady, reader.last().State())
+			h.ApplyViews([]handler.ApplyView{{View: newSNViewWithState(1, viewpb.QueryViewState_QueryViewStateDown), OnReport: reader.onReport}})
+			current.OnUnrecoverable()
+			require.Equal(t, qviews.QueryViewStateDown, reader.last().State())
+			require.Len(t, res.acquiredKeys(), 2)
+			h.ApplyViews([]handler.ApplyView{{View: newSNViewWithState(1, viewpb.QueryViewState_QueryViewStateDropped), OnReport: reader.onReport}})
+			res.invokeReleaseCallback(key)
+			require.Equal(t, qviews.QueryViewStateDropped, reader.last().State())
+			h.CloseForHandoff()
+		})
+	}
+}
+
 func TestSNHandler_ApplyViews_UnknownViewReportsUnrecoverable(t *testing.T) {
 	cat := newMockCatalog()
 	mgr := newMockResourceManager()
@@ -383,6 +455,110 @@ func TestSNHandler_PersistCancellationDoesNotReport(t *testing.T) {
 		}})
 	})
 	assert.Equal(t, 2, rc.count(), "unpersisted Up must not be reported")
+}
+
+func TestSNHandler_FencedTransitionOnCoordRepush(t *testing.T) {
+	for _, state := range []viewpb.QueryViewState{
+		viewpb.QueryViewState_QueryViewStateUp,
+		viewpb.QueryViewState_QueryViewStateDown,
+		viewpb.QueryViewState_QueryViewStateDropped,
+	} {
+		t.Run(state.String(), func(t *testing.T) {
+			ctx := t.Context()
+			client, _ := kvfactory.GetEtcdAndPath()
+			store := etcdkv.NewEtcdKV(client, "snview-fence-"+uuid.NewString())
+			t.Cleanup(func() { require.NoError(t, store.RemoveWithPrefix(context.Background(), "")) })
+			cat := nodecatalog.NewCataLog(store)
+			writer, err := cat.ClaimRecoveryWriter(ctx, "p0", 1)
+			require.NoError(t, err)
+			mgr := newMockResourceManager()
+			h := recoverSNQueryViewHandler(ctx, "p0", writer, mgr, nil)
+			reports := &reportCollector{}
+			push := func(version int64, state viewpb.QueryViewState) qviews.QueryViewKey {
+				meta := buildHandlerTestMeta(version)
+				meta.Vchannel = fmt.Sprintf("p0_%dv0", meta.CollectionId)
+				meta.State = state
+				var nodes []*viewpb.QueryViewOfQueryNode
+				if state == viewpb.QueryViewState_QueryViewStateUp {
+					nodes = []*viewpb.QueryViewOfQueryNode{{NodeId: version}}
+					meta.SchemaVersion = int32(version)
+					meta.LoadInfoVersion = uint64(version)
+				}
+				view := qviews.NewFullQueryViewAtStreamingNode(meta, &viewpb.QueryViewOfStreamingNode{}, nodes)
+				h.ApplyViews([]handler.ApplyView{{View: view, OnReport: reports.onReport}})
+				return view.QueryViewKey()
+			}
+			ready := func(version int64) {
+				key := push(version, viewpb.QueryViewState_QueryViewStatePreparing)
+				req, ok := mgr.getAcquired(key)
+				require.True(t, ok)
+				req.OnReady()
+			}
+			ready(1)
+			serving := push(1, viewpb.QueryViewState_QueryViewStateUp)
+			ready(2)
+			if state != viewpb.QueryViewState_QueryViewStateUp {
+				push(2, viewpb.QueryViewState_QueryViewStateUp)
+			}
+			before := reports.count()
+			_, err = cat.ClaimRecoveryWriter(ctx, "p0", 2)
+			require.NoError(t, err)
+
+			v2 := push(2, state)
+			push(2, state)
+			require.Equal(t, before, reports.count(), "a re-push must not acknowledge a fenced write")
+			require.Zero(t, mgr.releasedCount(), "a fenced delete must not release resources")
+
+			shard := serving.ShardID
+			expected := v2
+			if state == viewpb.QueryViewState_QueryViewStateUp {
+				expected = serving // Only v1 made it to the catalog.
+				_, err := h.AcquireUpView(ctx, shard, v2.QueryViewVersion)
+				require.Error(t, err)
+			}
+
+			watch := h.replicas.Watch()
+			defer watch.Close()
+			watch.Subscribe(shard.VChannel)
+			replicas := watch.Pop().GetReplicas()
+			require.Len(t, replicas, 1)
+			require.Equal(t, expected.QueryViewVersion, qviews.FromProtoQueryViewVersion(replicas[0].GetMaxUpViewVersion()))
+
+			latest, err := h.AcquireLatestUpView(ctx, shard)
+			require.NoError(t, err)
+			require.Equal(t, expected.QueryViewVersion, latest.Version)
+			latest.Release()
+			schema := int32(expected.QueryViewVersion.QueryVersion)
+			matching, err := h.AcquireUpViewAtSchema(ctx, shard, schema)
+			require.NoError(t, err)
+			require.Equal(t, expected.QueryViewVersion, matching.Version)
+			matching.Release()
+			exact, err := h.AcquireUpView(ctx, shard, expected.QueryViewVersion)
+			require.NoError(t, err)
+			require.Equal(t, viewpb.QueryViewState_QueryViewStateUp, exact.Meta.GetState())
+			require.True(t, proto.Equal(exact.Meta, exact.View.GetMeta()))
+			require.EqualValues(t, schema, exact.Meta.GetLoadInfoVersion())
+			require.Len(t, exact.View.GetQueryNode(), 1)
+			require.Equal(t, expected.QueryViewVersion.QueryVersion, exact.View.GetQueryNode()[0].GetNodeId())
+			exact.Release()
+
+			if state == viewpb.QueryViewState_QueryViewStateDown {
+				// Coord can strengthen an earlier Down after its catalog delete was fenced.
+				meta := buildHandlerTestMeta(2)
+				meta.Vchannel, meta.State = shard.VChannel, state
+				meta.Control = &viewpb.QueryViewControl{PreemptServingLease: true}
+				view := qviews.NewQueryViewAtStreamingNode(meta, &viewpb.QueryViewOfStreamingNode{})
+				h.ApplyViews([]handler.ApplyView{{View: view, OnReport: reports.onReport}})
+				_, err = h.AcquireUpView(ctx, shard, v2.QueryViewVersion)
+				require.Error(t, err)
+				require.Equal(t, serving.QueryViewVersion, qviews.FromProtoQueryViewVersion(watch.Pop().GetReplicas()[0].GetMaxUpViewVersion()))
+				require.Equal(t, before, reports.count())
+			}
+			lease, err := h.AcquireUpView(ctx, serving.ShardID, serving.QueryViewVersion)
+			require.NoError(t, err)
+			lease.Release()
+		})
+	}
 }
 
 func TestSNHandler_PersistFailureIsTerminal(t *testing.T) {

@@ -61,7 +61,8 @@ func (w *segmentLifecycleWriter) CommitL1Segment(ctx context.Context, meta *stre
 
 func (w *segmentLifecycleWriter) CommitL1SegmentWithTransformStart(ctx context.Context, meta *streamingpb.SegmentAssignmentMeta, startAfter uint64) (*viewpb.DataVersion, error) {
 	// All data packs have already published their positions. Preserve them on
-	// final commit, including retries recovered from SN metadata.
+	// final commit, including retries recovered from SN metadata. Coord can
+	// still be processing the new writer report when the first request arrives.
 	ctx = retry.WithMaxAttemptsContext(ctx, maxRPCAttempts)
 	req := buildCommitL1SegmentRequest(w.serverID, meta)
 	req.GrowingTransformStartAfterTimetick = startAfter
@@ -71,7 +72,7 @@ func (w *segmentLifecycleWriter) CommitL1SegmentWithTransformStart(ctx context.C
 			// A retired segment/channel does not need a fabricated publication version.
 			return nil, nil
 		}
-		if errors.Is(err, merr.ErrChannelMisrouted) || merr.GetErrorType(err) == merr.InputError {
+		if merr.GetErrorType(err) == merr.InputError {
 			err = retry.Unrecoverable(err)
 		}
 		return nil, err
@@ -113,9 +114,8 @@ func (w *segmentLifecycleWriter) saveBinlogPaths(ctx context.Context, req *datap
 			mlog.String("vchannel", req.GetChannel()))
 		return nil
 	}
-	if errors.Is(err, merr.ErrChannelMisrouted) || merr.GetErrorType(err) == merr.InputError {
-		// Lost WAL ownership is terminal for this publisher. A request-content
-		// rejection is also permanent — e.g. a TEXT segment
+	if merr.GetErrorType(err) == merr.InputError {
+		// A request-content rejection is permanent — e.g. a TEXT segment
 		// saved with a pre-V3 storage version, or a V3 segment without a
 		// manifest path. DataCoord will never accept the same request, so
 		// fail the segment instead of hot-looping on it.

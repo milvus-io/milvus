@@ -17,6 +17,7 @@
 package segments
 
 import (
+	"context"
 	"fmt"
 	"runtime"
 	"sync"
@@ -25,19 +26,24 @@ import (
 	"time"
 
 	"github.com/bytedance/mockey"
+	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/mocks/util/mock_segcore"
+	"github.com/milvus-io/milvus/internal/util/hookutil"
 	"github.com/milvus-io/milvus/internal/util/initcore"
 	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/pkg/v3/common"
+	"github.com/milvus-io/milvus/pkg/v3/mlog"
+	"github.com/milvus-io/milvus/pkg/v3/proto/indexcgopb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/segcorepb"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -104,35 +110,7 @@ func (s *CollectionManagerSuite) newSimpleRetrieveRequest(collection *Collection
 	}
 }
 
-func (s *CollectionManagerSuite) TestUpdateSchema() {
-	s.Run("normal_case", func() {
-		schema := mock_segcore.GenTestCollectionSchema("collection_1", schemapb.DataType_Int64, false)
-		schema.Version = 100
-		schema.Fields = append(schema.Fields, &schemapb.FieldSchema{
-			FieldID:  common.StartOfUserFieldID + int64(len(schema.Fields)),
-			Name:     "added_field",
-			DataType: schemapb.DataType_Bool,
-			Nullable: true,
-		})
-
-		err := s.cm.UpdateSchema(1, schema, 100)
-		s.NoError(err)
-		s.Equal(uint64(100), s.cm.Get(1).SchemaVersion())
-	})
-
-	s.Run("stale_version", func() {
-		currentSchema, currentVersion := s.cm.Get(1).SchemaAndVersion()
-		staleSchema := mock_segcore.GenTestCollectionSchema("stale_collection", schemapb.DataType_Int64, false)
-		staleSchema.Version = int32(currentVersion - 1)
-
-		err := s.cm.UpdateSchema(1, staleSchema, currentVersion+1)
-		s.NoError(err)
-
-		updatedSchema, updatedVersion := s.cm.Get(1).SchemaAndVersion()
-		s.Equal(currentVersion, updatedVersion)
-		s.Same(currentSchema, updatedSchema)
-	})
-
+func (s *CollectionManagerSuite) TestPutOrRefSchemaVersions() {
 	s.Run("stale_schema_version_with_larger_timestamp", func() {
 		cm := NewCollectionManager()
 		baseSchema := mock_segcore.GenTestCollectionSchema("collection_v7", schemapb.DataType_Int64, false)
@@ -153,15 +131,17 @@ func (s *CollectionManagerSuite) TestUpdateSchema() {
 			Nullable: true,
 		})
 
-		err = cm.UpdateSchema(10, schemaV8, 8)
-		s.NoError(err)
+		err = cm.PutOrRef(10, schemaV8, nil, &querypb.LoadMetaInfo{SchemaBarrierTs: 8})
+		s.Require().NoError(err)
+		defer cm.Unref(10, 1)
 		s.Equal(uint64(8), cm.Get(10).SchemaVersion())
 
 		schemaV7 := mock_segcore.GenTestCollectionSchema("collection_v7", schemapb.DataType_Int64, false)
 		schemaV7.Version = 7
 
-		err = cm.UpdateSchema(10, schemaV7, 200)
-		s.NoError(err)
+		err = cm.PutOrRef(10, schemaV7, nil, &querypb.LoadMetaInfo{SchemaBarrierTs: 200})
+		s.Require().NoError(err)
+		defer cm.Unref(10, 1)
 
 		updatedSchema, updatedVersion := cm.Get(10).SchemaAndVersion()
 		s.Equal(uint64(8), updatedVersion)
@@ -184,8 +164,9 @@ func (s *CollectionManagerSuite) TestUpdateSchema() {
 			{Key: common.CollectionTTLFieldKey, Value: "int64Field"},
 		}
 
-		err = cm.UpdateSchema(10, updatedSchema, 100)
-		s.NoError(err)
+		err = cm.PutOrRef(10, updatedSchema, nil, &querypb.LoadMetaInfo{SchemaBarrierTs: 100})
+		s.Require().NoError(err)
+		defer cm.Unref(10, 1)
 
 		schema, version := cm.Get(10).SchemaAndVersion()
 		s.Equal(uint64(0), version)
@@ -219,44 +200,6 @@ func (s *CollectionManagerSuite) TestUpdateSchema() {
 		s.Equal(uint64(2), plan.logicalSchemaVersion)
 		s.Equal(uint64(100), plan.schemaBarrierTs)
 		s.Equal(uint64(102), plan.segcoreSchemaVersion)
-	})
-
-	s.Run("manager_uses_schema_version_from_caller", func() {
-		cm := NewCollectionManager()
-		baseSchema := mock_segcore.GenTestCollectionSchema("collection_v0", schemapb.DataType_Int64, false)
-		err := cm.PutOrRef(10, baseSchema, mock_segcore.GenTestIndexMeta(10, baseSchema), &querypb.LoadMetaInfo{
-			LoadType: querypb.LoadType_LoadCollection,
-		})
-		s.Require().NoError(err)
-		defer cm.Unref(10, 1)
-
-		schema := mock_segcore.GenTestCollectionSchema("collection_v2", schemapb.DataType_Int64, false)
-		schema.Version = 2
-		err = cm.UpdateSchema(10, schema, 2)
-		s.NoError(err)
-
-		_, version := cm.Get(10).SchemaAndVersion()
-		s.Equal(uint64(2), version)
-	})
-
-	s.Run("not_exist_collection", func() {
-		schema := mock_segcore.GenTestCollectionSchema("collection_1", schemapb.DataType_Int64, false)
-		schema.Fields = append(schema.Fields, &schemapb.FieldSchema{
-			FieldID:  common.StartOfUserFieldID + int64(len(schema.Fields)),
-			Name:     "added_field",
-			DataType: schemapb.DataType_Bool,
-			Nullable: true,
-		})
-
-		err := s.cm.UpdateSchema(2, schema, 100)
-		s.Error(err)
-	})
-
-	s.Run("nil_schema", func() {
-		s.NotPanics(func() {
-			err := s.cm.UpdateSchema(1, nil, 101)
-			s.Error(err)
-		})
 	})
 }
 
@@ -396,7 +339,7 @@ func (s *CollectionManagerSuite) TestCollectionUpdateIndexMetaUnchangedBypassesS
 	s.Require().NotNil(coll)
 	indexMeta := proto.Clone(coll.GetCCollection().IndexMeta()).(*segcorepb.CollectionIndexMeta)
 
-	releaseReader := holdInsertSchemaTransition(s.T(), coll)
+	releaseReader := holdSchemaTransitionReader(s.T(), coll)
 	defer releaseReader()
 
 	done := make(chan error, 1)
@@ -418,7 +361,7 @@ func (s *CollectionManagerSuite) TestCollectionUpdateIndexMetaChangeWaitsForSche
 	indexMeta := proto.Clone(coll.GetCCollection().IndexMeta()).(*segcorepb.CollectionIndexMeta)
 	indexMeta.MaxIndexRowCount++
 
-	releaseReader := holdInsertSchemaTransition(s.T(), coll)
+	releaseReader := holdSchemaTransitionReader(s.T(), coll)
 	defer releaseReader()
 
 	done := make(chan error, 1)
@@ -508,37 +451,10 @@ func (s *CollectionManagerSuite) TestPutOrRefUpdateIndexMetaWaitsForCollectionNa
 	s.cm.Unref(1, 1)
 }
 
-func holdInsertSchemaTransition(t *testing.T, collection *Collection) func() {
+func holdSchemaTransitionReader(t *testing.T, collection *Collection) func() {
 	t.Helper()
-	entered := make(chan struct{})
-	release := make(chan struct{})
-	done := make(chan struct{})
-	var releaseOnce sync.Once
-
-	go func() {
-		defer close(done)
-		collection.WithInsertSchemaTransition(func(*schemapb.CollectionSchema) {
-			close(entered)
-			<-release
-		})
-	}()
-
-	select {
-	case <-entered:
-	case <-time.After(5 * time.Second):
-		t.Fatal("insert schema transition reader did not start")
-	}
-
-	return func() {
-		releaseOnce.Do(func() {
-			close(release)
-		})
-		select {
-		case <-done:
-		case <-time.After(5 * time.Second):
-			t.Fatal("insert schema transition reader did not stop")
-		}
-	}
+	collection.schemaTransitionMu.RLock()
+	return sync.OnceFunc(collection.schemaTransitionMu.RUnlock)
 }
 
 func waitForSchemaTransitionWriter(t *testing.T, collection *Collection) {
@@ -579,7 +495,7 @@ func mockNativeSchemaUpdate(t *testing.T) <-chan struct{} {
 }
 
 func (s *CollectionManagerSuite) assertNativeSchemaUpdateWaitsForTransitionReader(collection *Collection, update func() error) {
-	releaseReader := holdInsertSchemaTransition(s.T(), collection)
+	releaseReader := holdSchemaTransitionReader(s.T(), collection)
 	defer releaseReader()
 
 	nativeEntered := mockNativeSchemaUpdate(s.T())
@@ -606,24 +522,6 @@ func (s *CollectionManagerSuite) assertNativeSchemaUpdateWaitsForTransitionReade
 }
 
 func (s *CollectionManagerSuite) TestSchemaUpdateWaitsForTransitionReader() {
-	s.Run("UpdateSchema", func() {
-		coll := s.cm.Get(1)
-		s.Require().NotNil(coll)
-
-		schema := proto.Clone(coll.Schema()).(*schemapb.CollectionSchema)
-		schema.Version++
-		schema.Fields = append(schema.Fields, &schemapb.FieldSchema{
-			FieldID:  580,
-			Name:     "schema_transition_update",
-			DataType: schemapb.DataType_Bool,
-			Nullable: true,
-		})
-
-		s.assertNativeSchemaUpdateWaitsForTransitionReader(coll, func() error {
-			return s.cm.UpdateSchema(coll.ID(), schema, 1)
-		})
-	})
-
 	s.Run("PutOrRef", func() {
 		coll := s.cm.Get(1)
 		s.Require().NotNil(coll)
@@ -656,92 +554,33 @@ func (s *CollectionManagerSuite) TestSchemaUpdateDoesNotBlockUnrelatedCollection
 	}))
 	defer s.cm.Unref(2, 1)
 
-	for _, test := range []struct {
-		name   string
-		update func(collection *Collection, schema *schemapb.CollectionSchema) error
-		unref  bool
-	}{
-		{
-			name: "UpdateSchema",
-			update: func(collection *Collection, schema *schemapb.CollectionSchema) error {
-				return s.cm.UpdateSchema(collection.ID(), schema, 1)
-			},
-		},
-		{
-			name: "PutOrRef",
-			update: func(collection *Collection, schema *schemapb.CollectionSchema) error {
-				return s.cm.PutOrRef(collection.ID(), schema, nil, &querypb.LoadMetaInfo{
-					CollectionID:    collection.ID(),
-					LoadType:        querypb.LoadType_LoadCollection,
-					SchemaBarrierTs: 1,
-				})
-			},
-			unref: true,
-		},
-	} {
-		s.Run(test.name, func() {
-			coll := s.cm.Get(1)
-			schema := proto.Clone(coll.Schema()).(*schemapb.CollectionSchema)
-			schema.Version++
-
-			releaseReader := holdInsertSchemaTransition(s.T(), coll)
-			defer releaseReader()
-			updateDone := make(chan error, 1)
-			go func() {
-				updateDone <- test.update(coll, schema)
-			}()
-
-			waitForSchemaTransitionWriter(s.T(), coll)
-
-			getDone := make(chan *Collection, 1)
-			go func() {
-				getDone <- s.cm.Get(2)
-			}()
-			select {
-			case other := <-getDone:
-				s.Require().NotNil(other)
-			case <-time.After(5 * time.Second):
-				s.T().Fatal("schema update on one collection blocked Get on another collection")
-			}
-
-			releaseReader()
-			s.Require().NoError(<-updateDone)
-			if test.unref {
-				s.cm.Unref(coll.ID(), 1)
-			}
-		})
-	}
-}
-
-func (s *CollectionManagerSuite) TestSchemaUpdateLeaseKeepsCollectionAliveWhileWaiting() {
 	coll := s.cm.Get(1)
 	schema := proto.Clone(coll.Schema()).(*schemapb.CollectionSchema)
 	schema.Version++
 
-	releaseReader := holdInsertSchemaTransition(s.T(), coll)
+	releaseReader := holdSchemaTransitionReader(s.T(), coll)
 	defer releaseReader()
 	updateDone := make(chan error, 1)
 	go func() {
-		updateDone <- s.cm.UpdateSchema(coll.ID(), schema, 1)
+		updateDone <- s.cm.PutOrRef(coll.ID(), schema, nil, &querypb.LoadMetaInfo{SchemaBarrierTs: 1})
 	}()
 
 	waitForSchemaTransitionWriter(s.T(), coll)
 
-	unrefDone := make(chan bool, 1)
+	getDone := make(chan *Collection, 1)
 	go func() {
-		unrefDone <- s.cm.Unref(coll.ID(), 1)
+		getDone <- s.cm.Get(2)
 	}()
 	select {
-	case released := <-unrefDone:
-		s.False(released, "the update lease must retain the collection")
+	case other := <-getDone:
+		s.Require().NotNil(other)
 	case <-time.After(5 * time.Second):
-		s.T().Fatal("Unref blocked while schema update waited for transition reader")
+		s.T().Fatal("schema update on one collection blocked Get on another collection")
 	}
-	s.Same(coll, s.cm.Get(coll.ID()))
 
 	releaseReader()
 	s.Require().NoError(<-updateDone)
-	s.Nil(s.cm.Get(coll.ID()), "releasing the lease should complete the pending collection release")
+	s.cm.Unref(coll.ID(), 1)
 }
 
 func (s *CollectionManagerSuite) TestCollectionNativeWrapperMethods() {
@@ -758,7 +597,7 @@ func (s *CollectionManagerSuite) TestCollectionNativeWrapperMethods() {
 	s.Require().NoError(err)
 	retrievePlan.Delete()
 
-	csegment, err := coll.CreateCSegment(&segcore.CreateCSegmentRequest{
+	csegment, err := coll.CreateCSegment(s.T().Context(), &segcore.CreateCSegmentRequest{
 		SegmentID:   1,
 		SegmentType: SegmentTypeSealed,
 	})
@@ -785,7 +624,7 @@ func (s *CollectionManagerSuite) TestCollectionNativeWrapperMethodsReleased() {
 	s.Error(err)
 	_, err = coll.NewRetrievePlan(retrieveReq)
 	s.Error(err)
-	_, err = coll.CreateCSegment(&segcore.CreateCSegmentRequest{
+	_, err = coll.CreateCSegment(s.T().Context(), &segcore.CreateCSegmentRequest{
 		SegmentID:   1,
 		SegmentType: SegmentTypeSealed,
 	})
@@ -809,7 +648,8 @@ func (s *CollectionManagerSuite) TestPutOrRefKeepsFreshCollectionInSchemaVersion
 
 	updatedSchema := mock_segcore.GenTestCollectionSchema("collection_v1", schemapb.DataType_Int64, false)
 	updatedSchema.Version = 1
-	err = cm.UpdateSchema(10, updatedSchema, 200)
+	err = cm.PutOrRef(10, updatedSchema, nil, &querypb.LoadMetaInfo{SchemaBarrierTs: 200})
+	defer cm.Unref(10, 1)
 	s.Require().NoError(err)
 
 	schema, version := cm.Get(10).SchemaAndVersion()
@@ -1014,6 +854,39 @@ func (s *CollectionManagerSuite) TestRef() {
 	})
 }
 
+func TestCollectionRefRefreshesCipherContext(t *testing.T) {
+	paramtable.Init()
+	mockey.PatchConvey("a reused QueryView runtime keeps its reference even if refresh fails", t, func() {
+		const id = int64(991908)
+		schema := mock_segcore.GenTestCollectionSchema("encrypted", schemapb.DataType_Int64, false)
+		schema.Properties = []*commonpb.KeyValuePair{{Key: common.EncryptionEzIDKey, Value: "19"}}
+		manager := NewQueryViewCollectionManager()
+		lookup := mockey.Mock(hookutil.GetCollectionPluginContext).Return(nil, merr.ErrServiceUnavailable).Build()
+		register := mockey.Mock(segcore.PutOrRefPluginContext).Return(nil).Build()
+		unref := mockey.Mock(segcore.UnRefPluginContext).Return(nil).Build()
+
+		require.ErrorIs(t, manager.PutOrRef(id, schema, nil, nil), merr.ErrServiceUnavailable)
+		require.Nil(t, manager.Get(id))
+		lookup.Return(&indexcgopb.StoragePluginContext{EncryptionKey: "K1"}, nil)
+		require.NoError(t, manager.PutOrRef(id, schema, nil, nil))
+		require.Equal(t, 1, register.Times(), "creation already supplied the keyset")
+		require.True(t, manager.Ref(id, 1))
+		require.Equal(t, 2, register.Times(), "reusing a runtime must refresh its keyset")
+
+		lookup.Return(nil, merr.ErrServiceUnavailable)
+		logged := mockey.Mock(mlog.Error).To(func(_ context.Context, _ string, fields ...mlog.Field) {
+			require.Contains(t, fields, mlog.FieldCollectionID(id))
+			require.Contains(t, fields, mlog.Err(merr.ErrServiceUnavailable))
+		}).Build()
+		require.Equal(t, uint32(4), manager.Get(id).Ref(2))
+		require.Equal(t, 1, logged.Times())
+		require.False(t, manager.Unref(id, 3))
+		require.Zero(t, unref.Times())
+		require.True(t, manager.Unref(id, 1))
+		require.Equal(t, 1, unref.Times())
+	})
+}
+
 func (s *CollectionManagerSuite) TestUnref() {
 	s.Run("unref_non_existing_collection", func() {
 		// Unref on non-existing collection should return true
@@ -1081,6 +954,18 @@ func (s *CollectionManagerSuite) TestPutOrRef() {
 			LoadType: querypb.LoadType_LoadCollection,
 		})
 		s.NoError(err)
+	})
+
+	s.Run("refresh_when_another_caller_won_creation", func() {
+		// Simulate a miss before the existing collection becomes visible under the write lock.
+		defer mockey.Mock((*collectionManager).acquireCollectionLease).Return(nil, false).Build().UnPatch()
+		refresh := mockey.Mock(segcore.RefreshCollectionCipherContext).Return(nil).Build()
+		defer refresh.UnPatch()
+		collection := s.cm.Get(1)
+		refs := collection.refCount.Load()
+		s.Require().NoError(s.cm.PutOrRef(1, collection.Schema(), nil, nil))
+		s.Equal(1, refresh.Times())
+		s.Equal(refs+1, collection.refCount.Load())
 	})
 }
 

@@ -516,49 +516,56 @@ class TestSearchInvalidShared(TestMilvusClientV2Base):
     @pytest.mark.tags(CaseLabel.L1)
     @pytest.mark.parametrize("invalid_metric", ct.get_invalid_metric_type)
     def test_search_param_invalid_metric_type(self, invalid_metric):
-        """
-        target: test search with invalid parameter values
-        method: search with invalid metric type
-        expected: raise exception and report the error
+        """Reject an invalid metric on the shared COSINE collection.
+        1. Search with each unsupported metric value.
+        2. Check error 1100 and the expected and actual metrics, including JSON-encoded mappings.
         """
         client = self._client(alias=self.shared_alias)
         log.info("test_search_param_invalid_metric_type: searching with invalid metric_type")
+        expected_metric = (
+            {str(k): v for k, v in invalid_metric.items()} if isinstance(invalid_metric, dict) else str(invalid_metric)
+        )
         search_params = {"metric_type": invalid_metric, "params": {"nprobe": 10}}
-        if isinstance(invalid_metric, dict):
-            self.search(client, self.collection_name,
-                        data=vectors[:default_nq], anns_field=default_search_field,
-                        search_params=search_params, limit=default_limit,
-                        filter=v2_invalid_search_exp,
-                        check_task=CheckTasks.err_res,
-                        check_items={"err_code": 1,
-                                     "err_msg": "Dict key must be str"})
+        error, _ = self.search(
+            client, self.collection_name,
+            data=vectors[:default_nq], anns_field=default_search_field,
+            search_params=search_params, limit=default_limit,
+            filter=v2_invalid_search_exp,
+            check_task=CheckTasks.err_res,
+            check_items={"err_code": 1100, "err_msg": "metric type not match"},
+        )
+        assert error.code == 1100, error.message
+        _, separator, actual = error.message.partition("[expected=COSINE][actual=")
+        assert separator and actual.endswith("]"), error.message
+        if isinstance(expected_metric, dict):
+            # JSON object keys are strings and whitespace can vary by serializer.
+            try:
+                actual_metric = json.loads(actual[:-1])
+            except json.JSONDecodeError:
+                pytest.fail(f"Expected a JSON metric for {invalid_metric!r}, got {error.message}")
+            assert json.dumps(actual_metric, sort_keys=True) == json.dumps(expected_metric, sort_keys=True)
         else:
-            self.search(client, self.collection_name,
-                        data=vectors[:default_nq], anns_field=default_search_field,
-                        search_params=search_params, limit=default_limit,
-                        filter=v2_invalid_search_exp,
-                        check_task=CheckTasks.err_res,
-                        check_items={"err_code": 65535,
-                                     "err_msg": "metric type not match"})
+            assert actual[:-1] == expected_metric, error.message
 
     @pytest.mark.tags(CaseLabel.L1)
     def test_search_param_metric_type_not_match(self):
-        """
-        target: test search with invalid parameter values
-        method: search with invalid metric type
-        expected: raise exception and report the error
+        """Report a valid metric that conflicts with the index.
+        1. Request L2 on the shared COSINE collection.
+        2. Expect error 1100 identifying COSINE as expected and L2 as actual.
         """
         client = self._client(alias=self.shared_alias)
         log.info("test_search_param_metric_type_not_match: searching with not matched metric_type")
         search_params = {"metric_type": "L2", "params": {"nprobe": 10}}
-        self.search(client, self.collection_name,
-                    data=vectors[:default_nq], anns_field=default_search_field,
-                    search_params=search_params, limit=default_limit,
-                    filter=v2_invalid_search_exp,
-                    check_task=CheckTasks.err_res,
-                    check_items={"err_code": 65535,
-                                 "err_msg": "metric type not match: invalid parameter"
-                                            "[expected=COSINE][actual=L2]"})
+        error, _ = self.search(
+            client, self.collection_name,
+            data=vectors[:default_nq], anns_field=default_search_field,
+            search_params=search_params, limit=default_limit,
+            filter=v2_invalid_search_exp,
+            check_task=CheckTasks.err_res,
+            check_items={"err_code": 1100,
+                         "err_msg": "metric type not match: invalid parameter[expected=COSINE][actual=L2]"},
+        )
+        assert error.code == 1100, error.message
 
     @pytest.mark.tags(CaseLabel.L2)
     @pytest.mark.parametrize("invalid_limit", [p for p in ct.get_invalid_ints
@@ -3947,8 +3954,7 @@ class TestMilvusClientSearchNullExpr(TestMilvusClientV2Base):
 
     @pytest.mark.tags(CaseLabel.L1)
     @pytest.mark.parametrize("nullable", [True, False])
-    @pytest.mark.parametrize("json_flat_index", [True, False])
-    def test_milvus_client_search_null_expr_json(self, nullable, json_flat_index):
+    def test_milvus_client_search_null_expr_json(self, nullable):
         """
         target: test search with null expression on json fields
         method: create connection, collection, insert and search
@@ -3967,20 +3973,12 @@ class TestMilvusClientSearchNullExpr(TestMilvusClientV2Base):
         schema.add_field(nullable_field_name, DataType.JSON, nullable=nullable)
         index_params = self.prepare_index_params(client)[0]
         index_params.add_index(default_vector_field_name, metric_type="COSINE")
-        if json_flat_index:
-            index_params.add_index(field_name=nullable_field_name, index_name="json_index", index_type="INVERTED",
-                                params={"json_cast_type": "json",
-                                        "json_path": f"{nullable_field_name}['a']['b']"})
-            index_params.add_index(field_name=nullable_field_name, index_name="json_index_1", index_type="INVERTED",
-                                params={"json_cast_type": "json",
-                                        "json_path": f"{nullable_field_name}['a']['c']"})
-        else:
-            index_params.add_index(field_name=nullable_field_name, index_name="json_index", index_type="INVERTED",
-                                params={"json_cast_type": "double",
-                                        "json_path": f"{nullable_field_name}['a']['b']"})
-            index_params.add_index(field_name=nullable_field_name, index_name="json_index_1", index_type="INVERTED",
-                                params={"json_cast_type": "varchar",
-                                        "json_path": f"{nullable_field_name}['a']['c']"})
+        index_params.add_index(field_name=nullable_field_name, index_name="json_index", index_type="INVERTED",
+                            params={"json_cast_type": "double",
+                                    "json_path": f"{nullable_field_name}['a']['b']"})
+        index_params.add_index(field_name=nullable_field_name, index_name="json_index_1", index_type="INVERTED",
+                            params={"json_cast_type": "varchar",
+                                    "json_path": f"{nullable_field_name}['a']['c']"})
         self.create_collection(client, collection_name, dimension=dim, schema=schema, index_params=index_params)
         # 2. insert
         rng = np.random.default_rng(seed=19530)
@@ -4191,7 +4189,6 @@ _json_path_index_params = [
     ("INVERTED", "BOOL"),
     ("INVERTED", "DOUBLE"),
     ("INVERTED", "VARCHAR"),
-    ("INVERTED", "JSON"),
     ("STL_SORT", "DOUBLE"),
     ("STL_SORT", "VARCHAR"),
     ("BITMAP", "BOOL"),

@@ -57,9 +57,6 @@ type Balancer interface {
 	// ReplicateRole returns the replicate role of the balancer.
 	ReplicateRole() replicateutil.Role
 
-	// WaitUntilWALbasedDDLReady waits until the WAL based DDL is ready.
-	WaitUntilWALbasedDDLReady(ctx context.Context) error
-
 	// WaitUntilSchemaDropReady waits until schema-drop DDL can be accepted.
 	WaitUntilSchemaDropReady(ctx context.Context) error
 

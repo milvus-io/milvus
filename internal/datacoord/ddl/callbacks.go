@@ -26,6 +26,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/index"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/datacoord/snapshot"
+	"github.com/milvus-io/milvus/internal/dataview"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	snapshotstorage "github.com/milvus-io/milvus/internal/snapshotio/storage"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster"
@@ -33,14 +34,13 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/registry"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
-	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
 // Deps holds what the DDL ack callbacks read.
 type Deps struct {
-	RefreshDataView                  func(context.Context, int64) (*viewpb.DataVersion, error)
+	RefreshImportDataView            func(context.Context, int64) (dataview.DataViewRef, error)
 	Meta                             *meta.Meta
 	ImportMeta                       bulkimport.ImportMeta
 	IndexMeta                        *index.IndexMeta
@@ -49,14 +49,20 @@ type Deps struct {
 	ExternalCollectionRefreshManager externalrefresh.ExternalCollectionRefreshManager
 	Broker                           broker.Broker
 	NotifyIndexChan                  chan UniqueID
+	NotifyPKIndexFailed              func(ctx context.Context, collectionID, indexID int64)
 	// CreateImportJobFromAck creates the import job of an acked ImportMessageV1.
-	CreateImportJobFromAck func(ctx context.Context, result message.BroadcastResultImportMessageV1) (*internalpb.ImportResponse, error)
-	StageImportChange      func(context.Context, bulkimport.ImportJob, string, []int64, uint64, model.SegmentChangeSource) (bool, error)
+	CreateImportJobFromAck      func(ctx context.Context, result message.BroadcastResultImportMessageV1) (*internalpb.ImportResponse, error)
+	StageImportChange           func(context.Context, bulkimport.ImportJob, string, []int64, uint64, model.SegmentChangeSource) (bool, error)
+	GetImportLoadDemandRecorder func(context.Context, int64) func([]int64)
 }
 
 // Callbacks holds the DDL ack callbacks and the helpers they share with the RPC handlers.
 type Callbacks struct {
 	Deps
+}
+
+func (c *Callbacks) checkRestoreDDL(ctx context.Context, collectionID int64, msgType message.MessageType) (bool, error) {
+	return c.Meta.GetCollection(collectionID).CheckRestoreDDL(ctx, msgType)
 }
 
 func (c *Callbacks) RegisterIndexCallbacks() {
@@ -136,55 +142,19 @@ func (c *Callbacks) StartBroadcastForRestoreSnapshot(ctx context.Context, collec
 	return b, nil
 }
 
-// StartRestoreSnapshotLock acquires the Phase 0 restore lock set for RestoreSnapshot.
-//
-// These locks protect target validation and source snapshot pinning against
-// concurrent DropSnapshot / CreateCollection during Phase 0:
-//
-//   - Shared lock on target database
-//   - Exclusive lock on target collection name during validation
-//   - Exclusive lock on (sourceCollectionID, snapshotName) — namespaced by
-//     collection so cross-collection same-name snapshots do not contend,
-//     and serializes against DropSnapshot of the same source snapshot
-//
-// The returned broadcaster holds the locks only; Close() releases them
-// without broadcasting any message. Callers are expected to increment
-// the restore reference count while the lock is held, then Close() — the
-// pin becomes the persistent source guard after the lock is released. The
-// separate restore target lock serializes restore requests through job submission
-// and synchronous cleanup without holding the DDL lock across nested DDL calls.
-func (c *Callbacks) StartRestoreSnapshotLock(
-	ctx context.Context,
-	sourceCollectionID int64,
-	snapshotName, targetDbName, targetCollectionName string,
-) (broadcaster.BroadcastAPI, error) {
-	b, err := broadcast.StartBroadcastWithResourceKeys(
-		ctx,
-		message.NewSharedDBNameResourceKey(targetDbName),
-		message.NewExclusiveCollectionNameResourceKey(targetDbName, targetCollectionName),
-		message.NewExclusiveSnapshotNameResourceKey(sourceCollectionID, snapshotName),
-	)
-	if err != nil {
-		return nil, err
-	}
-
-	mlog.Info(ctx, "phase 0 restore lock acquired",
-		mlog.Int64("sourceCollectionID", sourceCollectionID),
-		mlog.String("snapshotName", snapshotName),
-		mlog.String("targetDbName", targetDbName),
-		mlog.String("targetCollectionName", targetCollectionName))
-	return b, nil
+// StartRestoreSnapshotLock acquires the broadcaster used for the restore itself.
+func (c *Callbacks) StartRestoreSnapshotLock(ctx context.Context, sourceID int64, name, db, target string) (broadcaster.BroadcastAPI, error) {
+	return snapshot.StartRestoreSnapshotLock(ctx, c.Meta, sourceID, name, db, target)
 }
 
-// StartExternalRestoreSnapshotLock acquires the Phase 0 restore lock set for an external RestoreSnapshot.
 func (c *Callbacks) StartExternalRestoreSnapshotLock(
 	ctx context.Context,
 	targetDbName, targetCollectionName string,
 ) (broadcaster.BroadcastAPI, error) {
 	// External restore has no source snapshot name to lock in this cluster. The
-	// phase-0 lock only reserves the target collection name while the external
-	// metadata is read and validated.
-	b, err := broadcast.StartBroadcastWithResourceKeys(
+	// local-only broadcaster holds SharedCluster so both replica roles reach
+	// the same topology check before opening foreign storage.
+	b, err := broadcast.StartUnreplicableBroadcastWithResourceKeys(
 		ctx,
 		message.NewSharedDBNameResourceKey(targetDbName),
 		message.NewExclusiveCollectionNameResourceKey(targetDbName, targetCollectionName),
@@ -193,7 +163,7 @@ func (c *Callbacks) StartExternalRestoreSnapshotLock(
 		return nil, err
 	}
 
-	mlog.Info(ctx, "phase 0 external restore lock acquired",
+	mlog.Info(ctx, "external restore lock acquired",
 		mlog.String("targetDbName", targetDbName),
 		mlog.String("targetCollectionName", targetCollectionName))
 	return b, nil

@@ -25,6 +25,7 @@ import (
 	"github.com/stretchr/testify/mock"
 
 	"github.com/milvus-io/milvus/internal/mocks/streamingnode/client/handler/mock_producer"
+	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/mocks/streaming/util/mock_message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 )
@@ -82,6 +83,7 @@ func TestProducerWithMetrics(t *testing.T) {
 
 func TestParseError(t *testing.T) {
 	assert.Equal(t, "ok", parseError(nil))
+	assert.Equal(t, "ok", parseError(status.NewIgnoreOperation("delete no-op")))
 	assert.Equal(t, "cancel", parseError(context.Canceled))
 	assert.Equal(t, "error", parseError(errors.New("test")))
 }

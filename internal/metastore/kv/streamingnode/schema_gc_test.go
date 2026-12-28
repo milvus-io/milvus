@@ -57,9 +57,7 @@ func TestSchemaGCCatalogRoundTripRetryAndFence(t *testing.T) {
 	require.Len(t, restored[0].CollectionInfo.Schemas, 2)
 	require.Equal(t, uint64(20), restored[0].CollectionInfo.Schemas[0].CheckpointTimeTick)
 	require.Equal(t, uint64(30), restored[0].CollectionInfo.Schemas[1].CheckpointTimeTick)
-	require.NoError(t, catalog.SaveRecoverySnapshot(ctx, "p1", &metastore.WALRecoverySnapshot{
-		ConsumeCheckpoint: &streamingpb.WALCheckpoint{TimeTick: 30, Term: 2},
-	}))
+	claimWriter(t, catalog, "p1", 2)
 	err = catalog.SaveRecoverySnapshot(ctx, "p1", &metastore.WALRecoverySnapshot{
 		ConsumeCheckpoint: checkpoint, RemovedVChannelSchemas: map[string][]uint64{"v1": {20}},
 	})

@@ -37,13 +37,34 @@ const (
 	IndexFMINDEX  IndexType = "FMINDEX"
 	IndexRTREE    IndexType = "RTREE"
 
+	// IndexKV is the KV index type (unique=true on primary key acts as the primary key index).
+	IndexKV IndexType = common.KVIndexType
+
 	AutoIndex IndexType = "AUTOINDEX"
 )
 
+// NormalizeScalarIndexType maps scalar index_type aliases to their canonical names.
+func NormalizeScalarIndexType(indexType IndexType) IndexType {
+	if indexType == IndexTrie {
+		return IndexTRIE
+	}
+	return indexType
+}
+
 func IsScalarIndexType(indexType IndexType) bool {
-	return indexType == IndexSTLSORT || indexType == IndexTRIE || indexType == IndexTrie ||
-		indexType == IndexBitmap || indexType == IndexHybrid || indexType == IndexINVERTED ||
-		indexType == IndexNGRAM || indexType == IndexFMINDEX
+	switch NormalizeScalarIndexType(indexType) {
+	case IndexSTLSORT, IndexTRIE, IndexBitmap, IndexHybrid, IndexINVERTED, IndexNGRAM, IndexFMINDEX, IndexRTREE:
+		return true
+	default:
+		return false
+	}
+}
+
+// IsSegmentLevelIndex reports whether an index of indexType has a build task
+// and index files for each segment. Channel-level indexes such as KV
+// have neither.
+func IsSegmentLevelIndex(indexType IndexType) bool {
+	return indexType != IndexKV
 }
 
 func IsGpuIndex(indexType IndexType) bool {
@@ -64,14 +85,12 @@ func IsDiskIndex(indexType IndexType) bool {
 }
 
 func IsScalarMmapIndex(indexType IndexType) bool {
-	return indexType == IndexSTLSORT ||
-		indexType == IndexINVERTED ||
-		indexType == IndexBitmap ||
-		indexType == IndexHybrid ||
-		indexType == IndexTrie ||
-		indexType == IndexTRIE ||
-		indexType == IndexNGRAM ||
-		indexType == IndexFMINDEX
+	switch NormalizeScalarIndexType(indexType) {
+	case IndexSTLSORT, IndexINVERTED, IndexBitmap, IndexHybrid, IndexTRIE, IndexNGRAM, IndexFMINDEX:
+		return true
+	default:
+		return false
+	}
 }
 
 func ValidateMmapIndexParams(indexType IndexType, indexParams map[string]string) error {
@@ -112,6 +131,51 @@ func ValidateWarmupIndexParams(indexParams map[string]string) error {
 	}
 	if err := common.ValidateWarmupPolicy(warmupPolicy); err != nil {
 		return err
+	}
+	return nil
+}
+
+func ValidateVisibleIndexParams(isVectorField bool, indexParams map[string]string) error {
+	raw, ok := indexParams[common.IndexVisibleKey]
+	if !ok {
+		return nil
+	}
+	visible, err := strconv.ParseBool(raw)
+	if err != nil {
+		return merr.WrapErrParameterInvalidMsg("invalid %s value: %s, expected: true, false", common.IndexVisibleKey, raw)
+	}
+	if isVectorField && !visible {
+		return merr.WrapErrParameterInvalidMsg("hiding vector index via %s=false is not supported", common.IndexVisibleKey)
+	}
+	return nil
+}
+
+// ValidateUniqueIndexParams validates the "unique" index parameter.
+// KV index requires unique=true; non-KV index types do not support unique.
+func ValidateUniqueIndexParams(indexType IndexType, indexParams map[string]string) error {
+	raw, ok := indexParams[common.IndexUniqueKey]
+	if indexType == IndexKV {
+		if !ok {
+			return merr.WrapErrParameterInvalidMsg(
+				"%s index requires %s=true; %s index currently only supports %s=true on the primary key field",
+				IndexKV, common.IndexUniqueKey, IndexKV, common.IndexUniqueKey)
+		}
+		unique, err := strconv.ParseBool(raw)
+		if err != nil {
+			return merr.WrapErrParameterInvalidMsg("invalid %s value: %s, expected: true, false", common.IndexUniqueKey, raw)
+		}
+		if !unique {
+			return merr.WrapErrParameterInvalidMsg(
+				"%s index currently only supports %s=true on the primary key field, got %s=%s",
+				IndexKV, common.IndexUniqueKey, common.IndexUniqueKey, raw)
+		}
+		return nil
+	}
+	if ok {
+		if indexType == "" {
+			return merr.WrapErrParameterInvalidMsg("%s parameter is only supported for %s index", common.IndexUniqueKey, IndexKV)
+		}
+		return merr.WrapErrParameterInvalidMsg("index type %s does not support %s parameter", indexType, common.IndexUniqueKey)
 	}
 	return nil
 }

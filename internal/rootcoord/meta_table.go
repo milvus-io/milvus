@@ -19,6 +19,7 @@ package rootcoord
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
@@ -89,6 +90,7 @@ type IMetaTable interface {
 
 	AddCollection(ctx context.Context, coll *model.Collection) error
 	CompleteRestoreCollection(ctx context.Context, collectionID UniqueID) error
+	FailRestoreCollection(ctx context.Context, collectionID UniqueID) error
 	DropCollection(ctx context.Context, collectionID UniqueID, ts Timestamp) error
 	RemoveCollection(ctx context.Context, collectionID UniqueID, ts Timestamp) error
 	// GetCollectionID retrieves the corresponding collectionID based on the collectionName.
@@ -174,6 +176,11 @@ type IMetaTable interface {
 
 // MetaTable is a persistent meta set of all databases, collections and partitions.
 type MetaTable struct {
+	quotaDBGeneration uint64
+	quotaGeneration   uint64
+	quotaDirty        map[int64]uint64
+	quotaReset        bool
+
 	ctx     context.Context
 	catalog metastore.RootCoordCatalog
 
@@ -200,7 +207,8 @@ type MetaTable struct {
 	fileResourceRefHolds  map[int64]map[int64]int                 // collection id -> file resource id -> pending alter reservation count
 	fileResourceVersion   uint64
 
-	generalCnt                   int // sum of product of partition number and shard number
+	generalCnt int // sum of product of partition number and shard number
+	// Admission counts include Created, Restoring and RestoreFailed collections, independently of public visibility.
 	availableCollectionCount     int
 	availableCollectionCountByDB map[int64]int
 
@@ -222,6 +230,7 @@ func NewMetaTable(ctx context.Context, catalog metastore.RootCoordCatalog, tsoAl
 	if err := mt.reload(); err != nil {
 		return nil, err
 	}
+	mt.refreshPrivilegeGroupCount(mt.ctx)
 	return mt, nil
 }
 
@@ -230,7 +239,9 @@ func (mt *MetaTable) reload() error {
 	defer mt.ddLock.Unlock()
 
 	record := timerecord.NewTimeRecorder("rootcoord")
+	defer mt.resetQuotaMetadataLocked()
 	mt.dbName2Meta = make(map[string]*model.Database)
+	mt.quotaDBGeneration++
 	mt.dbID2Name = make(map[int64]string)
 	mt.collID2Meta = make(map[UniqueID]*model.Collection)
 	for _, id := range mt.collViews.Keys() {
@@ -247,7 +258,6 @@ func (mt *MetaTable) reload() error {
 
 	metrics.RootCoordNumOfCollections.Reset()
 	metrics.RootCoordNumOfPartitions.Reset()
-	metrics.RootCoordNumOfDatabases.Set(0)
 
 	// recover databases.
 	dbs, err := mt.catalog.ListDatabases(mt.ctx, typeutil.MaxTimestamp)
@@ -280,6 +290,13 @@ func (mt *MetaTable) reload() error {
 	if err != nil {
 		return err
 	}
+	// Every recovered collection is indexed below; size the indexes once.
+	recoveredCollections := 0
+	for _, collections := range collectionsByDB {
+		recoveredCollections += len(collections)
+	}
+	mt.collID2Meta = make(map[UniqueID]*model.Collection, recoveredCollections)
+	mt.partitionName2ID = make(map[int64]map[string]int64, recoveredCollections)
 
 	// in order to support backward compatibility with meta of the old version, it also
 	// needs to reload collections that have no database
@@ -296,6 +313,7 @@ func (mt *MetaTable) reload() error {
 
 		start := time.Now()
 		collections := collectionsByDB[db.ID]
+		mt.names.reserve(dbName, len(collections))
 		for _, collection := range collections {
 			if collection.DBName != "" && collection.DBName != dbName {
 				mlog.Warn(mt.ctx,
@@ -310,16 +328,18 @@ func (mt *MetaTable) reload() error {
 			ensureCollectionMaxFieldIDProperty(collection)
 			mt.setCollectionLocked(collection)
 			// Build partition name index
-			mt.partitionName2ID[collection.CollectionID] = make(map[string]int64)
+			mt.partitionName2ID[collection.CollectionID] = make(map[string]int64, len(collection.Partitions))
 			for _, partition := range collection.Partitions {
 				if partition.Available() {
 					mt.partitionName2ID[collection.CollectionID][partition.PartitionName] = partition.PartitionID
 				}
 			}
-			if collection.Available() || collection.State == pb.CollectionState_CollectionRestoring {
+			if collection.ReservesName() {
 				mt.names.insert(dbName, collection.Name, collection.CollectionID)
-				for _, fileResourceID := range collection.FileResourceIds {
-					mt.fileResourceRefCnt[fileResourceID]++
+				if collection.State != pb.CollectionState_CollectionRestoreFailed {
+					for _, fileResourceID := range collection.FileResourceIds {
+						mt.fileResourceRefCnt[fileResourceID]++
+					}
 				}
 				pn := collection.GetPartitionNum(true)
 				mt.generalCnt += pn * int(collection.ShardsNum)
@@ -328,7 +348,6 @@ func (mt *MetaTable) reload() error {
 			}
 		}
 
-		metrics.RootCoordNumOfDatabases.Inc()
 		metrics.RootCoordNumOfCollections.WithLabelValues(dbName).Add(float64(collectionNum))
 		metrics.RootCoordNumOfPartitions.WithLabelValues().Add(float64(partitionNum))
 		mlog.Info(mt.ctx, "collections recovered from db", mlog.String("db_name", dbName),
@@ -354,7 +373,7 @@ func (mt *MetaTable) reload() error {
 	mlog.Info(mt.ctx, "rootcoord start to recover the channel stats for streaming coord balancer")
 	vchannels := make([]string, 0, len(mt.collID2Meta)*2)
 	for _, coll := range mt.collID2Meta {
-		if coll.Available() || coll.State == pb.CollectionState_CollectionRestoring {
+		if coll.ReservesName() {
 			vchannels = append(vchannels, coll.VirtualChannelNames...)
 		}
 	}
@@ -373,6 +392,7 @@ func (mt *MetaTable) reload() error {
 	}
 	mt.fileResourceVersion = version
 
+	metrics.RootCoordNumOfDatabases.Set(float64(len(mt.dbName2Meta)))
 	mlog.Info(mt.ctx, "RootCoord meta table reload done", mlog.Duration("duration", record.ElapseSpan()))
 	return nil
 }
@@ -381,6 +401,7 @@ func (mt *MetaTable) reload() error {
 func (mt *MetaTable) reloadWithNonDatabase(oldCollections []*model.Collection) error {
 	collectionNum := int64(0)
 	partitionNum := int64(0)
+	mt.names.reserve(util.DefaultDBName, len(oldCollections))
 	for _, collection := range oldCollections {
 		ensureCollectionMaxFieldIDProperty(collection)
 		mt.setCollectionLocked(collection)
@@ -467,7 +488,7 @@ func (mt *MetaTable) CreateDatabase(ctx context.Context, db *model.Database, ts 
 	if err := mt.createDatabasePrivate(ctx, db, ts); err != nil {
 		return err
 	}
-	metrics.RootCoordNumOfDatabases.Inc()
+	metrics.RootCoordNumOfDatabases.Set(float64(len(mt.dbName2Meta)))
 	return nil
 }
 
@@ -517,8 +538,8 @@ func (mt *MetaTable) CheckIfDatabaseDroppable(ctx context.Context, req *milvuspb
 	}
 
 	for _, collection := range mt.collID2Meta {
-		if collection.DBName == dbName && collection.State == pb.CollectionState_CollectionRestoring {
-			return merr.WrapErrParameterInvalidMsg("database:%s contains a restoring collection", dbName)
+		if collection.DBName == dbName && collection.IsRestoreTarget() {
+			return merr.WrapErrParameterInvalidMsg("database:%s contains an unfinished restore", dbName)
 		}
 	}
 	colls, err := mt.listCollectionFromCache(ctx, dbName, true)
@@ -549,7 +570,7 @@ func (mt *MetaTable) DropDatabase(ctx context.Context, dbName string, ts typeuti
 	mt.deleteDatabaseLocked(dbName)
 	delete(mt.availableCollectionCountByDB, db.ID)
 
-	metrics.RootCoordNumOfDatabases.Dec()
+	metrics.RootCoordNumOfDatabases.Set(float64(len(mt.dbName2Meta)))
 	mlog.Info(ctx, "drop database", mlog.String("db", dbName), mlog.Uint64("ts", ts))
 	return nil
 }
@@ -608,8 +629,8 @@ func (mt *MetaTable) AddCollection(ctx context.Context, coll *model.Collection) 
 	// Note:
 	// 1, idempotency check was already done outside;
 	// 2, no need to check time travel logic, since ts should always be the latest;
-	if coll.State != pb.CollectionState_CollectionCreated && coll.State != pb.CollectionState_CollectionRestoring {
-		return merr.WrapErrServiceInternalMsg("collection state should be created, collection name: %s, collection id: %d, state: %s", coll.Name, coll.CollectionID, coll.State)
+	if !coll.ReservesName() {
+		return merr.WrapErrServiceInternalMsg("collection state should be created, restoring or restore failed, collection name: %s, collection id: %d, state: %s", coll.Name, coll.CollectionID, coll.State)
 	}
 
 	mt.ddLock.RLock()
@@ -647,12 +668,15 @@ func (mt *MetaTable) AddCollection(ctx context.Context, coll *model.Collection) 
 		return nil
 	}
 
+	if coll.State == pb.CollectionState_CollectionRestoring {
+		// Only the preparing primary reserved these IDs. A replica or a
+		// replay before collection persistence must acquire its own references.
+		mt.applyAlterCollectionFileResourceRefCntLocked(ctx, coll.CollectionID, coll.FileResourceIds, nil)
+	}
 	mt.setCollectionLocked(coll.Clone())
 	added = true
 	mt.names.insert(coll.DBName, coll.Name, coll.CollectionID)
-	if coll.Available() {
-		mt.increaseAvailableCollectionCountLocked(coll.DBID)
-	}
+	mt.increaseAvailableCollectionCountLocked(coll.DBID)
 	// Build partition name index for the new collection
 	mt.partitionName2ID[coll.CollectionID] = make(map[string]int64)
 	for _, partition := range coll.Partitions {
@@ -678,6 +702,12 @@ func (mt *MetaTable) AddCollection(ctx context.Context, coll *model.Collection) 
 
 // CompleteRestoreCollection makes an already-published snapshot accessible.
 func (mt *MetaTable) CompleteRestoreCollection(ctx context.Context, collectionID UniqueID) error {
+	completed := false
+	defer func() {
+		if completed {
+			mt.collHooks.NotifyAdded(collectionID)
+		}
+	}()
 	mt.ddLock.Lock()
 	defer mt.ddLock.Unlock()
 	coll := mt.collID2Meta[collectionID]
@@ -690,14 +720,52 @@ func (mt *MetaTable) CompleteRestoreCollection(ctx context.Context, collectionID
 	if coll.State != pb.CollectionState_CollectionRestoring {
 		return merr.WrapErrServiceNotReadyMsg("collection %d is no longer restoring", collectionID)
 	}
-	clone := coll.Clone()
-	clone.State = pb.CollectionState_CollectionCreated
+	if err := mt.setRestoreStateLocked(ctx, coll, pb.CollectionState_CollectionCreated); err != nil {
+		return err
+	}
+	completed = true
+	return nil
+}
+
+// FailRestoreCollection may be replayed by the checker after a restart or a
+// lost catalog response. A concurrent drop always wins over a late failure.
+func (mt *MetaTable) FailRestoreCollection(ctx context.Context, collectionID UniqueID) error {
+	mt.ddLock.Lock()
+	defer mt.ddLock.Unlock()
+	coll := mt.collID2Meta[collectionID]
+	if coll == nil {
+		return merr.WrapErrCollectionNotFound(collectionID)
+	}
+	switch coll.State {
+	case pb.CollectionState_CollectionRestoring:
+		if err := mt.setRestoreStateLocked(ctx, coll, pb.CollectionState_CollectionRestoreFailed); err != nil {
+			return err
+		}
+		mt.releaseCollectionResourcesLocked(ctx, coll)
+		// Recovered pending schema changes will be skipped on this target.
+		for id, count := range mt.fileResourceRefHolds[collectionID] {
+			for range count {
+				mt.releaseFileResourceLocked(ctx, collectionID, id)
+			}
+		}
+		delete(mt.fileResourceRefHolds, collectionID)
+		return nil
+	case pb.CollectionState_CollectionRestoreFailed, pb.CollectionState_CollectionDropping, pb.CollectionState_CollectionDropped:
+		return nil
+	default:
+		return merr.WrapErrServiceNotReadyMsg("cannot fail restore for collection %d in state %s", collectionID, coll.State)
+	}
+}
+
+// The same write lock protects the catalog update and the published view.
+func (mt *MetaTable) setRestoreStateLocked(ctx context.Context, coll *model.Collection, state pb.CollectionState) error {
+	clone := coll.ShallowClone()
+	clone.State = state
 	ctx = contextutil.WithTenantID(ctx, Params.CommonCfg.ClusterName.GetValue())
 	if err := mt.catalog.AlterCollection(ctx, coll, clone, metastore.MODIFY, clone.UpdateTimestamp, false); err != nil {
 		return err
 	}
 	mt.setCollectionLocked(clone)
-	mt.increaseAvailableCollectionCountLocked(clone.DBID)
 	return nil
 }
 
@@ -723,8 +791,8 @@ func (mt *MetaTable) DropCollection(ctx context.Context, collectionID UniqueID, 
 }
 
 func (mt *MetaTable) markCollectionDropping(ctx context.Context, collectionID UniqueID, ts Timestamp) (string, string, bool, error) {
-	dbName, persisted, err := mt.persistCollectionDropping(ctx, collectionID, ts)
-	if err != nil || !persisted {
+	db, persisted, err := mt.persistCollectionDropping(ctx, collectionID, ts)
+	if err != nil || db == nil {
 		return "", "", false, err
 	}
 
@@ -734,21 +802,43 @@ func (mt *MetaTable) markCollectionDropping(ctx context.Context, collectionID Un
 	// Re-read after changing lock modes: partition GC may have removed a
 	// partition, or another drop may have already published the state.
 	coll, ok := mt.collID2Meta[collectionID]
-	if !ok || coll.State == pb.CollectionState_CollectionDropping {
+	if !ok || coll.State == pb.CollectionState_CollectionDropping || coll.State == pb.CollectionState_CollectionDropped {
 		return "", "", false, nil
 	}
+	// Restore completion uses this same write lock. Persist the current model
+	// even if completion won the race while we were switching lock modes.
+	if !persisted {
+		if err := mt.saveCollectionDroppingLocked(ctx, coll, ts); err != nil {
+			return "", "", false, err
+		}
+	}
+	mt.publishCollectionDroppingLocked(ctx, coll, db.Name, ts)
+	return db.Name, coll.Name, true, nil
+}
+
+func (mt *MetaTable) releaseFileResourceLocked(ctx context.Context, collectionID, fileResourceID int64) {
+	if mt.fileResourceRefCnt[fileResourceID] > 0 {
+		mt.fileResourceRefCnt[fileResourceID]--
+	} else {
+		mlog.Warn(ctx, "collection file resource refCnt underflow", mlog.FieldCollectionID(collectionID), mlog.Int64("fileResourceID", fileResourceID))
+	}
+}
+
+func (mt *MetaTable) releaseCollectionResourcesLocked(ctx context.Context, coll *model.Collection) {
+	for _, id := range coll.FileResourceIds {
+		mt.releaseFileResourceLocked(ctx, coll.CollectionID, id)
+	}
+}
+
+func (mt *MetaTable) publishCollectionDroppingLocked(ctx context.Context, coll *model.Collection, dbName string, ts Timestamp) {
+	collectionID := coll.CollectionID
 	clone := coll.ShallowClone()
 	clone.State = pb.CollectionState_CollectionDropping
 	clone.UpdateTimestamp = ts
 
 	mt.setCollectionLocked(clone)
-	for _, fileResourceID := range coll.FileResourceIds {
-		if mt.fileResourceRefCnt[fileResourceID] > 0 {
-			mt.fileResourceRefCnt[fileResourceID]--
-		} else {
-			mlog.Warn(ctx, "DropCollection: file resource refCnt underflow",
-				mlog.Int64("collectionID", collectionID), mlog.Int64("fileResourceID", fileResourceID))
-		}
+	if coll.State != pb.CollectionState_CollectionRestoreFailed {
+		mt.releaseCollectionResourcesLocked(ctx, coll)
 	}
 
 	mlog.Info(ctx, "update coll state to dropping",
@@ -759,7 +849,7 @@ func (mt *MetaTable) markCollectionDropping(ctx context.Context, collectionID Un
 	pn := coll.GetPartitionNum(true)
 
 	mt.generalCnt -= pn * int(coll.ShardsNum)
-	if coll.Available() {
+	if coll.ReservesName() {
 		mt.decreaseAvailableCollectionCountLocked(coll.DBID)
 	}
 	channel.StaticPChannelStatsManager.MustGet().RemoveVChannel(coll.VirtualChannelNames...)
@@ -768,8 +858,6 @@ func (mt *MetaTable) markCollectionDropping(ctx context.Context, collectionID Un
 
 	mlog.Info(ctx, "drop collection from meta table", mlog.Int64("collection", collectionID),
 		mlog.String("state", coll.State.String()), mlog.Uint64("ts", ts))
-
-	return dbName, coll.Name, true, nil
 }
 
 // persistCollectionDropping shares ddLock so catalog writes for different
@@ -777,29 +865,37 @@ func (mt *MetaTable) markCollectionDropping(ctx context.Context, collectionID Un
 // rewrites the collection record. Collection GC only removes Dropping collections,
 // for which this method is already a no-op. Normal DDL for this collection remains
 // ordered by the broadcaster resource locks.
-func (mt *MetaTable) persistCollectionDropping(ctx context.Context, collectionID UniqueID, ts Timestamp) (string, bool, error) {
+func (mt *MetaTable) persistCollectionDropping(ctx context.Context, collectionID UniqueID, ts Timestamp) (*model.Database, bool, error) {
 	mt.ddLock.RLock()
 	defer mt.ddLock.RUnlock()
 
 	coll, ok := mt.collID2Meta[collectionID]
-	if !ok || coll.State == pb.CollectionState_CollectionDropping {
-		return "", false, nil
+	if !ok || coll.State == pb.CollectionState_CollectionDropping || coll.State == pb.CollectionState_CollectionDropped {
+		return nil, false, nil
 	}
-
 	// Resolve the database before persistence so a lookup failure remains
 	// retryable without changing the collection state or its counters.
 	db, err := mt.getDatabaseByIDInternal(ctx, normalizeCollectionDBID(coll.DBID), typeutil.MaxTimestamp)
 	if err != nil {
-		return "", false, merr.Wrapf(err, "dbID not found for collection:%d", collectionID)
+		return nil, false, merr.Wrapf(err, "dbID not found for collection:%d", collectionID)
 	}
+	// Restoring can become Created outside the broadcaster. Defer its write
+	// until markCollectionDropping can publish it under the same lock.
+	if coll.IsRestoreTarget() {
+		return db, false, nil
+	}
+	if err := mt.saveCollectionDroppingLocked(ctx, coll, ts); err != nil {
+		return nil, false, err
+	}
+	return db, true, nil
+}
+
+func (mt *MetaTable) saveCollectionDroppingLocked(ctx context.Context, coll *model.Collection, ts Timestamp) error {
 	clone := coll.ShallowClone()
 	clone.State = pb.CollectionState_CollectionDropping
 	clone.UpdateTimestamp = ts
 	ctx1 := contextutil.WithTenantID(ctx, Params.CommonCfg.ClusterName.GetValue())
-	if err := mt.catalog.AlterCollection(ctx1, coll, clone, metastore.MODIFY, ts, false); err != nil {
-		return "", false, err
-	}
-	return db.Name, true, nil
+	return mt.catalog.AlterCollection(ctx1, coll, clone, metastore.MODIFY, ts, false)
 }
 
 func (mt *MetaTable) removeAllNamesIfMatchedInternal(ctx context.Context, dbName string, collectionID UniqueID, names []string) {
@@ -826,13 +922,14 @@ func (mt *MetaTable) removeAllNamesIfMatchedInternal(ctx context.Context, dbName
 func (mt *MetaTable) setCollectionLocked(coll *model.Collection) {
 	mt.collID2Meta[coll.CollectionID] = coll
 	mt.collViews.Insert(coll.CollectionID, mt.buildCollectionViewLocked(coll))
+	mt.invalidateQuotaMetadataLocked(coll.CollectionID)
 }
 
-// setDatabaseLocked stores db and publishes its DatabaseInfo view. Every
-// write to dbName2Meta goes through this helper or deleteDatabaseLocked.
+// setDatabaseLocked stores db and publishes its DatabaseInfo view.
 // The caller must hold ddLock for writing.
 func (mt *MetaTable) setDatabaseLocked(db *model.Database) {
 	mt.dbName2Meta[db.Name] = db
+	mt.quotaDBGeneration++
 	if mt.dbID2Name == nil {
 		mt.dbID2Name = make(map[int64]string)
 	}
@@ -851,6 +948,7 @@ func (mt *MetaTable) deleteDatabaseLocked(dbName string) {
 		delete(mt.dbID2Name, db.ID)
 	}
 	delete(mt.dbName2Meta, dbName)
+	mt.quotaDBGeneration++
 	mt.dbViews.Remove(dbName)
 }
 
@@ -859,6 +957,7 @@ func (mt *MetaTable) deleteDatabaseLocked(dbName string) {
 func (mt *MetaTable) deleteCollectionLocked(collectionID UniqueID) {
 	delete(mt.collID2Meta, collectionID)
 	mt.collViews.Remove(collectionID)
+	mt.invalidateQuotaMetadataLocked(collectionID)
 }
 
 func (mt *MetaTable) removeCollectionByIDInternal(ctx context.Context, collectionID UniqueID) {
@@ -1285,6 +1384,11 @@ func (mt *MetaTable) AlterCollection(ctx context.Context, result message.Broadca
 		// collection not exists, return directly.
 		return errAlterCollectionNotFound
 	}
+	if coll.State == pb.CollectionState_CollectionRestoreFailed {
+		// A mixed mask must not change the failed schema or its resource holds.
+		header = proto.CloneOf(header)
+		header.UpdateMask.Paths = slices.DeleteFunc(header.UpdateMask.Paths, func(p string) bool { return !isCollectionIdentityPath(p) })
+	}
 	oldColl := coll.Clone()
 	newColl := coll.Clone()
 	newColl.ApplyUpdates(header, body)
@@ -1295,7 +1399,7 @@ func (mt *MetaTable) AlterCollection(ctx context.Context, result message.Broadca
 		case message.FieldMaskCollectionSchema:
 			fieldModify = true
 		case message.FieldMaskDB:
-			dbChanged = true
+			dbChanged = oldColl.DBID != newColl.DBID
 		}
 	}
 	newColl.UpdateTimestamp = result.GetMaxTimeTick()
@@ -1333,7 +1437,7 @@ func (mt *MetaTable) AlterCollection(ctx context.Context, result message.Broadca
 
 	mt.names.remove(oldColl.DBName, oldColl.Name)
 	mt.names.insert(newColl.DBName, newColl.Name, newColl.CollectionID)
-	if dbChanged && oldColl.Available() && newColl.Available() {
+	if dbChanged && oldColl.ReservesName() {
 		mt.moveAvailableCollectionCountLocked(oldColl.DBID, newColl.DBID)
 	}
 	oldView, _ = mt.collViews.Get(newColl.CollectionID)
@@ -1361,6 +1465,9 @@ func (mt *MetaTable) BeginTruncateCollection(ctx context.Context, collectionID U
 	coll, ok := mt.collID2Meta[collectionID]
 	if !ok {
 		return errAlterCollectionNotFound
+	}
+	if coll.IsRestoreTarget() {
+		return merr.WrapErrServiceNotReadyMsg("collection %d is unavailable during restore", collectionID)
 	}
 
 	// Apply the properties to override the existing properties.
@@ -1393,6 +1500,9 @@ func (mt *MetaTable) TruncateCollection(ctx context.Context, result message.Broa
 	coll, ok := mt.collID2Meta[collectionID]
 	if !ok {
 		return errAlterCollectionNotFound
+	}
+	if coll.IsRestoreTarget() {
+		return merr.WrapErrServiceNotReadyMsg("collection %d is unavailable during restore", collectionID)
 	}
 
 	oldColl := coll.Clone()
@@ -1442,9 +1552,9 @@ func (mt *MetaTable) CheckIfCollectionRenamable(ctx context.Context, dbName stri
 		return merr.WrapErrAsInputError(merr.WrapErrAliasCollectionNameConflict(newDBName, newName))
 	}
 
-	// check new collection already exists
-	coll, err := mt.getCollectionByNameInternal(ctx, newDBName, newName, typeutil.MaxTimestamp, false)
-	if coll != nil {
+	// Unavailable restore targets reserve their name too; Dropping/Dropped names remain reusable.
+	coll, err := mt.getCollectionByNameInternal(ctx, newDBName, newName, typeutil.MaxTimestamp, true)
+	if coll != nil && coll.ReservesName() {
 		mlog.Warn(context.TODO(), "duplicated new collection name, already taken by another collection or alias.")
 		return merr.WrapErrParameterInvalidMsg("duplicated new collection name %s:%s with other collection name or alias", newDBName, newName)
 	}
@@ -1581,6 +1691,9 @@ func (mt *MetaTable) DropPartition(ctx context.Context, collectionID UniqueID, p
 	coll, ok := mt.collID2Meta[collectionID]
 	if !ok {
 		return nil
+	}
+	if coll.IsRestoreTarget() {
+		return merr.WrapErrServiceNotReadyMsg("collection %d is unavailable during restore", collectionID)
 	}
 	for idx, part := range coll.Partitions {
 		if part.PartitionID == partitionID {
@@ -1967,7 +2080,7 @@ func (mt *MetaTable) rebuildAvailableCollectionCountLocked() {
 		mt.availableCollectionCountByDB[db.ID] = 0
 	}
 	for _, coll := range mt.collID2Meta {
-		if !coll.Available() {
+		if !coll.ReservesName() {
 			continue
 		}
 		mt.increaseAvailableCollectionCountLocked(coll.DBID)
@@ -2003,6 +2116,8 @@ func (mt *MetaTable) moveAvailableCollectionCountLocked(fromDBID int64, toDBID i
 	mt.increaseAvailableCollectionCountLocked(toDBID)
 }
 
+// GetAvailableCollectionCount returns collection-count admission usage. Restore targets
+// reserve capacity even though public lookups hide them.
 func (mt *MetaTable) GetAvailableCollectionCount(ctx context.Context, dbID int64) (dbCount int, totalCount int, dbExists bool) {
 	mt.ddLock.RLock()
 	defer mt.ddLock.RUnlock()
@@ -2533,6 +2648,10 @@ func (mt *MetaTable) RestoreRBAC(ctx context.Context, tenant string, meta *milvu
 	mt.permissionLock.Lock()
 	defer mt.permissionLock.Unlock()
 
+	// Restore writes groups individually and can fail after some are persisted.
+	if len(meta.GetPrivilegeGroups()) > 0 {
+		defer mt.refreshPrivilegeGroupCount(ctx)
+	}
 	return mt.catalog.RestoreRBAC(ctx, tenant, meta)
 }
 
@@ -2578,7 +2697,11 @@ func (mt *MetaTable) CreatePrivilegeGroup(ctx context.Context, groupName string)
 		GroupName:  groupName,
 		Privileges: make([]*milvuspb.PrivilegeEntity, 0),
 	}
-	return mt.catalog.SavePrivilegeGroup(ctx, data)
+	if err := mt.catalog.SavePrivilegeGroup(ctx, data); err != nil {
+		return err
+	}
+	mt.refreshPrivilegeGroupCount(ctx)
+	return nil
 }
 
 func (mt *MetaTable) CheckIfPrivilegeGroupDropable(ctx context.Context, req *milvuspb.DropPrivilegeGroupRequest) error {
@@ -2625,14 +2748,33 @@ func (mt *MetaTable) DropPrivilegeGroup(ctx context.Context, groupName string) e
 	mt.permissionLock.Lock()
 	defer mt.permissionLock.Unlock()
 
-	return mt.catalog.DropPrivilegeGroup(ctx, groupName)
+	if err := mt.catalog.DropPrivilegeGroup(ctx, groupName); err != nil {
+		return err
+	}
+	mt.refreshPrivilegeGroupCount(ctx)
+	return nil
 }
 
 func (mt *MetaTable) ListPrivilegeGroups(ctx context.Context) ([]*milvuspb.PrivilegeGroupInfo, error) {
 	mt.permissionLock.RLock()
 	defer mt.permissionLock.RUnlock()
 
-	return mt.catalog.ListPrivilegeGroups(ctx)
+	return mt.listPrivilegeGroups(ctx)
+}
+
+// Caller holds permissionLock or is initializing the meta table.
+func (mt *MetaTable) listPrivilegeGroups(ctx context.Context) ([]*milvuspb.PrivilegeGroupInfo, error) {
+	groups, err := mt.catalog.ListPrivilegeGroups(ctx)
+	if err == nil {
+		metrics.RootCoordNumOfPrivilegeGroups.Set(float64(len(groups)))
+	}
+	return groups, err
+}
+
+func (mt *MetaTable) refreshPrivilegeGroupCount(ctx context.Context) {
+	if _, err := mt.listPrivilegeGroups(ctx); err != nil {
+		mlog.Warn(ctx, "failed to refresh custom privilege group count", mlog.Err(err))
+	}
 }
 
 // CheckIfPrivilegeGroupAlterable checks if the privilege group can be altered.
@@ -2913,6 +3055,9 @@ func (mt *MetaTable) RecoverFileResourceRefCnt(pendingCollections map[int64][]in
 	for collID, resourceIds := range pendingCollections {
 		existingResourceIDs := map[int64]struct{}{}
 		if coll, exists := mt.collID2Meta[collID]; exists {
+			if coll.State == pb.CollectionState_CollectionRestoreFailed {
+				continue
+			}
 			for _, id := range coll.FileResourceIds {
 				existingResourceIDs[id] = struct{}{}
 			}

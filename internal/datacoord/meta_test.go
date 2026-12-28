@@ -19,6 +19,7 @@ package datacoord
 import (
 	"context"
 	"math/rand"
+	"strconv"
 	"testing"
 	"time"
 
@@ -157,23 +158,23 @@ func TestGetCompactableSegmentGroupByCollectionNonL0Allocations(t *testing.T) {
 type MetaReloadSuite struct {
 	testutils.PromMetricsSuite
 
-	catalog *mocks2.DataCoordCatalog
+	catalog *mocks2.GenericCatalog
 	meta    *meta.Meta
 }
 
 func (suite *MetaReloadSuite) SetupTest() {
-	catalog := mocks2.NewDataCoordCatalog(suite.T())
-	catalog.EXPECT().ListSegmentChangeGroups(mock.Anything).Return(nil, nil).Maybe()
+	catalog := mocks2.NewGenericCatalog(suite.T())
+	catalog.EXPECT().List(mock.Anything, mocks2.TypeIn(metastore.SegmentGroupType, metastore.AnalyzeTaskType), mock.Anything, mock.Anything).Return(metastore.ListResult{}, nil).Maybe()
 	suite.catalog = catalog
 }
 
 func (suite *MetaReloadSuite) resetMock() {
 	suite.catalog.ExpectedCalls = nil
-	// newMeta calls ListSegmentChangeGroups (group recovery) on every
+	// newMeta scans segment change groups (group recovery) on every
 	// construction; SetupTest runs once per test method, not per subtest, so
 	// resetMock must re-register this default or the subtests that reach
 	// loadSegmentChangeGroups fail on an unexpected call (C12).
-	suite.catalog.EXPECT().ListSegmentChangeGroups(mock.Anything).Return(nil, nil).Maybe()
+	suite.catalog.EXPECT().List(mock.Anything, mocks2.TypeIn(metastore.SegmentGroupType, metastore.AnalyzeTaskType), mock.Anything, mock.Anything).Return(metastore.ListResult{}, nil).Maybe()
 }
 
 func (suite *MetaReloadSuite) TestReloadFromKV() {
@@ -183,17 +184,16 @@ func (suite *MetaReloadSuite) TestReloadFromKV() {
 	suite.Run("ListSegments_fail", func() {
 		defer suite.resetMock()
 		brk := broker.NewMockBroker(suite.T())
-		suite.catalog.EXPECT().ListSegments(mock.Anything, mock.Anything).Return(nil, errors.New("mock"))
-		suite.catalog.EXPECT().ListIndexes(mock.Anything).Return([]*model.Index{}, nil)
-		suite.catalog.EXPECT().ListSegmentIndexes(mock.Anything, mock.Anything).Return([]*model.SegmentIndex{}, nil).Maybe()
-		suite.catalog.EXPECT().ListAnalyzeTasks(mock.Anything).Return(nil, nil)
-		suite.catalog.EXPECT().ListCompactionTask(mock.Anything).Return(nil, nil)
-		suite.catalog.EXPECT().ListCompactionTargets(mock.Anything).Return(nil, nil).Maybe()
-		suite.catalog.EXPECT().ListPartitionStatsInfos(mock.Anything).Return(nil, nil)
-		suite.catalog.EXPECT().ListStatsTasks(mock.Anything).Return(nil, nil)
-		suite.catalog.EXPECT().ListSnapshots(mock.Anything).Return(nil, nil)
-		suite.catalog.EXPECT().ListExternalCollectionRefreshJobs(mock.Anything).Return(nil, nil)
-		suite.catalog.EXPECT().ListExternalCollectionRefreshTasks(mock.Anything).Return(nil, nil)
+		mocks2.ExpectListSegments(suite.catalog, mock.Anything, nil, errors.New("mock"))
+		suite.catalog.EXPECT().List(mock.Anything, metastore.IndexType, mock.Anything, mock.Anything).Return(mocks2.ListResultOf([]*model.Index{}), nil)
+		suite.catalog.EXPECT().List(mock.Anything, metastore.SegmentIndexType, mock.Anything, mock.Anything).Return(mocks2.ListResultOf([]*model.SegmentIndex{}), nil).Maybe()
+		suite.catalog.EXPECT().List(mock.Anything, metastore.CompactionTaskType, mock.Anything, mock.Anything).Return(mocks2.ListResultOf(nil), nil)
+		suite.catalog.EXPECT().List(mock.Anything, metastore.CompactionTargetType, mock.Anything, mock.Anything).Return(mocks2.ListResultOf(nil), nil).Maybe()
+		suite.catalog.EXPECT().List(mock.Anything, metastore.PartitionStatsInfoType, mock.Anything, mock.Anything).Return(mocks2.ListResultOf(nil), nil)
+		suite.catalog.EXPECT().List(mock.Anything, metastore.StatsTaskType, mock.Anything, mock.Anything).Return(mocks2.ListResultOf(nil), nil)
+		suite.catalog.EXPECT().List(mock.Anything, metastore.SnapshotType, mock.Anything, mock.Anything).Return(mocks2.ListResultOf(nil), nil)
+		suite.catalog.EXPECT().List(mock.Anything, metastore.RefreshJobType, mock.Anything, mock.Anything).Return(mocks2.ListResultOf(nil), nil)
+		suite.catalog.EXPECT().List(mock.Anything, metastore.RefreshTaskType, mock.Anything, mock.Anything).Return(mocks2.ListResultOf(nil), nil)
 
 		_, err := meta.NewMeta(ctx, suite.catalog, nil, meta.NewMetaStoreWithCollections(suite.catalog, 100), brk, loadDomainMetas(suite.catalog, nil, &domainMetas{}))
 		suite.Error(err)
@@ -202,18 +202,17 @@ func (suite *MetaReloadSuite) TestReloadFromKV() {
 	suite.Run("ListChannelCheckpoint_fail", func() {
 		defer suite.resetMock()
 		brk := broker.NewMockBroker(suite.T())
-		suite.catalog.EXPECT().ListSegments(mock.Anything, mock.Anything).Return([]*datapb.SegmentInfo{}, nil)
-		suite.catalog.EXPECT().ListChannelCheckpoint(mock.Anything).Return(nil, errors.New("mock"))
-		suite.catalog.EXPECT().ListIndexes(mock.Anything).Return([]*model.Index{}, nil)
-		suite.catalog.EXPECT().ListSegmentIndexes(mock.Anything, mock.Anything).Return([]*model.SegmentIndex{}, nil).Maybe()
-		suite.catalog.EXPECT().ListAnalyzeTasks(mock.Anything).Return(nil, nil)
-		suite.catalog.EXPECT().ListCompactionTask(mock.Anything).Return(nil, nil)
-		suite.catalog.EXPECT().ListCompactionTargets(mock.Anything).Return(nil, nil).Maybe()
-		suite.catalog.EXPECT().ListPartitionStatsInfos(mock.Anything).Return(nil, nil)
-		suite.catalog.EXPECT().ListStatsTasks(mock.Anything).Return(nil, nil)
-		suite.catalog.EXPECT().ListSnapshots(mock.Anything).Return(nil, nil)
-		suite.catalog.EXPECT().ListExternalCollectionRefreshJobs(mock.Anything).Return(nil, nil)
-		suite.catalog.EXPECT().ListExternalCollectionRefreshTasks(mock.Anything).Return(nil, nil)
+		mocks2.ExpectListSegments(suite.catalog, mock.Anything, []*datapb.SegmentInfo{}, nil)
+		suite.catalog.EXPECT().List(mock.Anything, metastore.ChannelCheckpointType, mock.Anything, mock.Anything).Return(mocks2.ChannelCheckpointsResult(nil), errors.New("mock"))
+		suite.catalog.EXPECT().List(mock.Anything, metastore.IndexType, mock.Anything, mock.Anything).Return(mocks2.ListResultOf([]*model.Index{}), nil)
+		suite.catalog.EXPECT().List(mock.Anything, metastore.SegmentIndexType, mock.Anything, mock.Anything).Return(mocks2.ListResultOf([]*model.SegmentIndex{}), nil).Maybe()
+		suite.catalog.EXPECT().List(mock.Anything, metastore.CompactionTaskType, mock.Anything, mock.Anything).Return(mocks2.ListResultOf(nil), nil)
+		suite.catalog.EXPECT().List(mock.Anything, metastore.CompactionTargetType, mock.Anything, mock.Anything).Return(mocks2.ListResultOf(nil), nil).Maybe()
+		suite.catalog.EXPECT().List(mock.Anything, metastore.PartitionStatsInfoType, mock.Anything, mock.Anything).Return(mocks2.ListResultOf(nil), nil)
+		suite.catalog.EXPECT().List(mock.Anything, metastore.StatsTaskType, mock.Anything, mock.Anything).Return(mocks2.ListResultOf(nil), nil)
+		suite.catalog.EXPECT().List(mock.Anything, metastore.SnapshotType, mock.Anything, mock.Anything).Return(mocks2.ListResultOf(nil), nil)
+		suite.catalog.EXPECT().List(mock.Anything, metastore.RefreshJobType, mock.Anything, mock.Anything).Return(mocks2.ListResultOf(nil), nil)
+		suite.catalog.EXPECT().List(mock.Anything, metastore.RefreshTaskType, mock.Anything, mock.Anything).Return(mocks2.ListResultOf(nil), nil)
 
 		_, err := meta.NewMeta(ctx, suite.catalog, nil, metacache.NewMetaStore(suite.catalog), brk, loadDomainMetas(suite.catalog, nil, &domainMetas{}))
 		suite.Error(err)
@@ -225,20 +224,19 @@ func (suite *MetaReloadSuite) TestReloadFromKV() {
 		defer paramtable.Get().Reset(Params.DataCoordCfg.EnableTargetBasedCompaction.Key)
 
 		brk := broker.NewMockBroker(suite.T())
-		suite.catalog.EXPECT().ListIndexes(mock.Anything).Return([]*model.Index{}, nil)
-		suite.catalog.EXPECT().ListSegmentIndexes(mock.Anything, mock.Anything).Return([]*model.SegmentIndex{}, nil).Maybe()
-		suite.catalog.EXPECT().ListAnalyzeTasks(mock.Anything).Return(nil, nil)
-		suite.catalog.EXPECT().ListCompactionTask(mock.Anything).Return(nil, nil)
-		suite.catalog.EXPECT().ListCompactionTargets(mock.Anything).Return([]*datapb.CompactionTarget{
+		suite.catalog.EXPECT().List(mock.Anything, metastore.IndexType, mock.Anything, mock.Anything).Return(mocks2.ListResultOf([]*model.Index{}), nil)
+		suite.catalog.EXPECT().List(mock.Anything, metastore.SegmentIndexType, mock.Anything, mock.Anything).Return(mocks2.ListResultOf([]*model.SegmentIndex{}), nil).Maybe()
+		suite.catalog.EXPECT().List(mock.Anything, metastore.CompactionTaskType, mock.Anything, mock.Anything).Return(mocks2.ListResultOf(nil), nil)
+		suite.catalog.EXPECT().List(mock.Anything, metastore.CompactionTargetType, mock.Anything, mock.Anything).Return(mocks2.ListResultOf([]*datapb.CompactionTarget{
 			{
 				TargetID: 10,
 				Intent:   datapb.TargetIntent_INTENT_REWRITE,
 				State:    datapb.TargetState_TARGET_STATE_ACTIVE,
 			},
-		}, nil)
-		suite.catalog.EXPECT().ListPartitionStatsInfos(mock.Anything).Return(nil, nil)
-		suite.catalog.EXPECT().ListStatsTasks(mock.Anything).Return(nil, nil)
-		suite.catalog.EXPECT().ListSegments(mock.Anything, mock.Anything).Return([]*datapb.SegmentInfo{
+		}), nil)
+		suite.catalog.EXPECT().List(mock.Anything, metastore.PartitionStatsInfoType, mock.Anything, mock.Anything).Return(mocks2.ListResultOf(nil), nil)
+		suite.catalog.EXPECT().List(mock.Anything, metastore.StatsTaskType, mock.Anything, mock.Anything).Return(mocks2.ListResultOf(nil), nil)
+		mocks2.ExpectListSegments(suite.catalog, mock.Anything, []*datapb.SegmentInfo{
 			{
 				ID:           1,
 				CollectionID: 1,
@@ -246,16 +244,16 @@ func (suite *MetaReloadSuite) TestReloadFromKV() {
 				State:        commonpb.SegmentState_Flushed,
 			},
 		}, nil)
-		suite.catalog.EXPECT().ListChannelCheckpoint(mock.Anything).Return(map[string]*msgpb.MsgPosition{
+		suite.catalog.EXPECT().List(mock.Anything, metastore.ChannelCheckpointType, mock.Anything, mock.Anything).Return(mocks2.ChannelCheckpointsResult(map[string]*msgpb.MsgPosition{
 			"ch": {
 				ChannelName: "cn",
 				MsgID:       []byte{},
 				Timestamp:   1000,
 			},
-		}, nil)
-		suite.catalog.EXPECT().ListSnapshots(mock.Anything).Return(nil, nil)
-		suite.catalog.EXPECT().ListExternalCollectionRefreshJobs(mock.Anything).Return(nil, nil)
-		suite.catalog.EXPECT().ListExternalCollectionRefreshTasks(mock.Anything).Return(nil, nil)
+		}), nil)
+		suite.catalog.EXPECT().List(mock.Anything, metastore.SnapshotType, mock.Anything, mock.Anything).Return(mocks2.ListResultOf(nil), nil)
+		suite.catalog.EXPECT().List(mock.Anything, metastore.RefreshJobType, mock.Anything, mock.Anything).Return(mocks2.ListResultOf(nil), nil)
+		suite.catalog.EXPECT().List(mock.Anything, metastore.RefreshTaskType, mock.Anything, mock.Anything).Return(mocks2.ListResultOf(nil), nil)
 
 		dm := &domainMetas{}
 		_, err := meta.NewMeta(ctx, suite.catalog, nil, meta.NewMetaStoreWithCollections(suite.catalog, 1), brk, loadDomainMetas(suite.catalog, nil, dm))
@@ -269,55 +267,59 @@ func (suite *MetaReloadSuite) TestReloadFromKV() {
 	suite.Run("ListIndexes_fail", func() {
 		defer suite.resetMock()
 		brk := broker.NewMockBroker(suite.T())
-		suite.catalog.EXPECT().ListIndexes(mock.Anything).Return(nil, errors.New("mock"))
-		suite.catalog.EXPECT().ListSegmentIndexes(mock.Anything, mock.Anything).Return([]*model.SegmentIndex{}, nil).Maybe()
-		suite.catalog.EXPECT().ListAnalyzeTasks(mock.Anything).Return(nil, nil)
-		suite.catalog.EXPECT().ListCompactionTask(mock.Anything).Return(nil, nil)
-		suite.catalog.EXPECT().ListCompactionTargets(mock.Anything).Return(nil, nil).Maybe()
-		suite.catalog.EXPECT().ListPartitionStatsInfos(mock.Anything).Return(nil, nil)
-		suite.catalog.EXPECT().ListStatsTasks(mock.Anything).Return(nil, nil)
-		suite.catalog.EXPECT().ListSnapshots(mock.Anything).Return(nil, nil)
-		suite.catalog.EXPECT().ListChannelCheckpoint(mock.Anything).Return(nil, nil)
-		suite.catalog.EXPECT().ListExternalCollectionRefreshJobs(mock.Anything).Return(nil, nil)
-		suite.catalog.EXPECT().ListExternalCollectionRefreshTasks(mock.Anything).Return(nil, nil)
+		suite.catalog.EXPECT().List(mock.Anything, metastore.IndexType, mock.Anything, mock.Anything).Return(mocks2.ListResultOf(nil), errors.New("mock"))
+		suite.catalog.EXPECT().List(mock.Anything, metastore.SegmentIndexType, mock.Anything, mock.Anything).Return(mocks2.ListResultOf([]*model.SegmentIndex{}), nil).Maybe()
+		suite.catalog.EXPECT().List(mock.Anything, metastore.CompactionTaskType, mock.Anything, mock.Anything).Return(mocks2.ListResultOf(nil), nil)
+		suite.catalog.EXPECT().List(mock.Anything, metastore.CompactionTargetType, mock.Anything, mock.Anything).Return(mocks2.ListResultOf(nil), nil).Maybe()
+		suite.catalog.EXPECT().List(mock.Anything, metastore.PartitionStatsInfoType, mock.Anything, mock.Anything).Return(mocks2.ListResultOf(nil), nil)
+		suite.catalog.EXPECT().List(mock.Anything, metastore.StatsTaskType, mock.Anything, mock.Anything).Return(mocks2.ListResultOf(nil), nil)
+		suite.catalog.EXPECT().List(mock.Anything, metastore.SnapshotType, mock.Anything, mock.Anything).Return(mocks2.ListResultOf(nil), nil)
+		suite.catalog.EXPECT().List(mock.Anything, metastore.ChannelCheckpointType, mock.Anything, mock.Anything).Return(mocks2.ChannelCheckpointsResult(nil), nil)
+		suite.catalog.EXPECT().List(mock.Anything, metastore.RefreshJobType, mock.Anything, mock.Anything).Return(mocks2.ListResultOf(nil), nil)
+		suite.catalog.EXPECT().List(mock.Anything, metastore.RefreshTaskType, mock.Anything, mock.Anything).Return(mocks2.ListResultOf(nil), nil)
 
 		_, err := meta.NewMeta(ctx, suite.catalog, nil, metacache.NewMetaStore(suite.catalog), brk, loadDomainMetas(suite.catalog, nil, &domainMetas{}))
 		suite.Error(err)
 	})
 
-	suite.Run("ListAnalyzeTasks_fail", func() {
+	suite.Run("ListAnalyzeTask_fail", func() {
 		defer suite.resetMock()
 		brk := broker.NewMockBroker(suite.T())
-		suite.catalog.EXPECT().ListIndexes(mock.Anything).Return([]*model.Index{}, nil)
-		suite.catalog.EXPECT().ListSegmentIndexes(mock.Anything, mock.Anything).Return([]*model.SegmentIndex{}, nil).Maybe()
-		suite.catalog.EXPECT().ListAnalyzeTasks(mock.Anything).Return(nil, errors.New("mock"))
-		suite.catalog.EXPECT().ListCompactionTask(mock.Anything).Return(nil, nil)
-		suite.catalog.EXPECT().ListCompactionTargets(mock.Anything).Return(nil, nil).Maybe()
-		suite.catalog.EXPECT().ListPartitionStatsInfos(mock.Anything).Return(nil, nil)
-		suite.catalog.EXPECT().ListStatsTasks(mock.Anything).Return(nil, nil)
-		suite.catalog.EXPECT().ListSnapshots(mock.Anything).Return(nil, nil)
-		suite.catalog.EXPECT().ListChannelCheckpoint(mock.Anything).Return(nil, nil)
-		suite.catalog.EXPECT().ListExternalCollectionRefreshJobs(mock.Anything).Return(nil, nil)
-		suite.catalog.EXPECT().ListExternalCollectionRefreshTasks(mock.Anything).Return(nil, nil)
+		// The analyze task list fails; every other List (segment change
+		// groups) keeps the default. The typed expectation goes first so it
+		// wins over the default registered by resetMock.
+		suite.catalog.ExpectedCalls = nil
+		suite.catalog.EXPECT().List(mock.Anything, metastore.AnalyzeTaskType, mock.Anything, mock.Anything).
+			Return(metastore.ListResult{}, errors.New("mock"))
+		suite.catalog.EXPECT().List(mock.Anything, mocks2.TypeIn(metastore.SegmentGroupType, metastore.AnalyzeTaskType), mock.Anything, mock.Anything).Return(metastore.ListResult{}, nil).Maybe()
+		suite.catalog.EXPECT().List(mock.Anything, metastore.IndexType, mock.Anything, mock.Anything).Return(mocks2.ListResultOf([]*model.Index{}), nil)
+		suite.catalog.EXPECT().List(mock.Anything, metastore.SegmentIndexType, mock.Anything, mock.Anything).Return(mocks2.ListResultOf([]*model.SegmentIndex{}), nil).Maybe()
+		suite.catalog.EXPECT().List(mock.Anything, metastore.CompactionTaskType, mock.Anything, mock.Anything).Return(mocks2.ListResultOf(nil), nil)
+		suite.catalog.EXPECT().List(mock.Anything, metastore.CompactionTargetType, mock.Anything, mock.Anything).Return(mocks2.ListResultOf(nil), nil).Maybe()
+		suite.catalog.EXPECT().List(mock.Anything, metastore.PartitionStatsInfoType, mock.Anything, mock.Anything).Return(mocks2.ListResultOf(nil), nil)
+		suite.catalog.EXPECT().List(mock.Anything, metastore.StatsTaskType, mock.Anything, mock.Anything).Return(mocks2.ListResultOf(nil), nil)
+		suite.catalog.EXPECT().List(mock.Anything, metastore.SnapshotType, mock.Anything, mock.Anything).Return(mocks2.ListResultOf(nil), nil)
+		suite.catalog.EXPECT().List(mock.Anything, metastore.ChannelCheckpointType, mock.Anything, mock.Anything).Return(mocks2.ChannelCheckpointsResult(nil), nil)
+		suite.catalog.EXPECT().List(mock.Anything, metastore.RefreshJobType, mock.Anything, mock.Anything).Return(mocks2.ListResultOf(nil), nil)
+		suite.catalog.EXPECT().List(mock.Anything, metastore.RefreshTaskType, mock.Anything, mock.Anything).Return(mocks2.ListResultOf(nil), nil)
 
 		_, err := meta.NewMeta(ctx, suite.catalog, nil, metacache.NewMetaStore(suite.catalog), brk, loadDomainMetas(suite.catalog, nil, &domainMetas{}))
 		suite.Error(err)
 	})
 
-	suite.Run("ListPartitionStatsInfos_fail", func() {
+	suite.Run("list_partition_stats_infos_fail", func() {
 		defer suite.resetMock()
 		brk := broker.NewMockBroker(suite.T())
-		suite.catalog.EXPECT().ListIndexes(mock.Anything).Return([]*model.Index{}, nil)
-		suite.catalog.EXPECT().ListSegmentIndexes(mock.Anything, mock.Anything).Return([]*model.SegmentIndex{}, nil).Maybe()
-		suite.catalog.EXPECT().ListAnalyzeTasks(mock.Anything).Return(nil, nil)
-		suite.catalog.EXPECT().ListCompactionTask(mock.Anything).Return(nil, nil)
-		suite.catalog.EXPECT().ListCompactionTargets(mock.Anything).Return(nil, nil).Maybe()
-		suite.catalog.EXPECT().ListPartitionStatsInfos(mock.Anything).Return(nil, errors.New("mock"))
-		suite.catalog.EXPECT().ListStatsTasks(mock.Anything).Return(nil, nil)
-		suite.catalog.EXPECT().ListSnapshots(mock.Anything).Return(nil, nil)
-		suite.catalog.EXPECT().ListChannelCheckpoint(mock.Anything).Return(nil, nil)
-		suite.catalog.EXPECT().ListExternalCollectionRefreshJobs(mock.Anything).Return(nil, nil)
-		suite.catalog.EXPECT().ListExternalCollectionRefreshTasks(mock.Anything).Return(nil, nil)
+		suite.catalog.EXPECT().List(mock.Anything, metastore.IndexType, mock.Anything, mock.Anything).Return(mocks2.ListResultOf([]*model.Index{}), nil)
+		suite.catalog.EXPECT().List(mock.Anything, metastore.SegmentIndexType, mock.Anything, mock.Anything).Return(mocks2.ListResultOf([]*model.SegmentIndex{}), nil).Maybe()
+		suite.catalog.EXPECT().List(mock.Anything, metastore.CompactionTaskType, mock.Anything, mock.Anything).Return(mocks2.ListResultOf(nil), nil)
+		suite.catalog.EXPECT().List(mock.Anything, metastore.CompactionTargetType, mock.Anything, mock.Anything).Return(mocks2.ListResultOf(nil), nil).Maybe()
+		suite.catalog.EXPECT().List(mock.Anything, metastore.PartitionStatsInfoType, mock.Anything, mock.Anything).Return(mocks2.ListResultOf(nil), errors.New("mock"))
+		suite.catalog.EXPECT().List(mock.Anything, metastore.StatsTaskType, mock.Anything, mock.Anything).Return(mocks2.ListResultOf(nil), nil)
+		suite.catalog.EXPECT().List(mock.Anything, metastore.SnapshotType, mock.Anything, mock.Anything).Return(mocks2.ListResultOf(nil), nil)
+		suite.catalog.EXPECT().List(mock.Anything, metastore.ChannelCheckpointType, mock.Anything, mock.Anything).Return(mocks2.ChannelCheckpointsResult(nil), nil)
+		suite.catalog.EXPECT().List(mock.Anything, metastore.RefreshJobType, mock.Anything, mock.Anything).Return(mocks2.ListResultOf(nil), nil)
+		suite.catalog.EXPECT().List(mock.Anything, metastore.RefreshTaskType, mock.Anything, mock.Anything).Return(mocks2.ListResultOf(nil), nil)
 
 		_, err := meta.NewMeta(ctx, suite.catalog, nil, metacache.NewMetaStore(suite.catalog), brk, loadDomainMetas(suite.catalog, nil, &domainMetas{}))
 		suite.Error(err)
@@ -326,17 +328,16 @@ func (suite *MetaReloadSuite) TestReloadFromKV() {
 	suite.Run("ListCompactionTask_fail", func() {
 		defer suite.resetMock()
 		brk := broker.NewMockBroker(suite.T())
-		suite.catalog.EXPECT().ListIndexes(mock.Anything).Return([]*model.Index{}, nil)
-		suite.catalog.EXPECT().ListSegmentIndexes(mock.Anything, mock.Anything).Return([]*model.SegmentIndex{}, nil).Maybe()
-		suite.catalog.EXPECT().ListAnalyzeTasks(mock.Anything).Return(nil, nil)
-		suite.catalog.EXPECT().ListCompactionTask(mock.Anything).Return(nil, errors.New("mock"))
-		suite.catalog.EXPECT().ListCompactionTargets(mock.Anything).Return(nil, nil).Maybe()
-		suite.catalog.EXPECT().ListPartitionStatsInfos(mock.Anything).Return(nil, nil)
-		suite.catalog.EXPECT().ListStatsTasks(mock.Anything).Return(nil, nil)
-		suite.catalog.EXPECT().ListSnapshots(mock.Anything).Return(nil, nil)
-		suite.catalog.EXPECT().ListChannelCheckpoint(mock.Anything).Return(nil, nil)
-		suite.catalog.EXPECT().ListExternalCollectionRefreshJobs(mock.Anything).Return(nil, nil)
-		suite.catalog.EXPECT().ListExternalCollectionRefreshTasks(mock.Anything).Return(nil, nil)
+		suite.catalog.EXPECT().List(mock.Anything, metastore.IndexType, mock.Anything, mock.Anything).Return(mocks2.ListResultOf([]*model.Index{}), nil)
+		suite.catalog.EXPECT().List(mock.Anything, metastore.SegmentIndexType, mock.Anything, mock.Anything).Return(mocks2.ListResultOf([]*model.SegmentIndex{}), nil).Maybe()
+		suite.catalog.EXPECT().List(mock.Anything, metastore.CompactionTaskType, mock.Anything, mock.Anything).Return(mocks2.ListResultOf(nil), errors.New("mock"))
+		suite.catalog.EXPECT().List(mock.Anything, metastore.CompactionTargetType, mock.Anything, mock.Anything).Return(mocks2.ListResultOf(nil), nil).Maybe()
+		suite.catalog.EXPECT().List(mock.Anything, metastore.PartitionStatsInfoType, mock.Anything, mock.Anything).Return(mocks2.ListResultOf(nil), nil)
+		suite.catalog.EXPECT().List(mock.Anything, metastore.StatsTaskType, mock.Anything, mock.Anything).Return(mocks2.ListResultOf(nil), nil)
+		suite.catalog.EXPECT().List(mock.Anything, metastore.SnapshotType, mock.Anything, mock.Anything).Return(mocks2.ListResultOf(nil), nil)
+		suite.catalog.EXPECT().List(mock.Anything, metastore.ChannelCheckpointType, mock.Anything, mock.Anything).Return(mocks2.ChannelCheckpointsResult(nil), nil)
+		suite.catalog.EXPECT().List(mock.Anything, metastore.RefreshJobType, mock.Anything, mock.Anything).Return(mocks2.ListResultOf(nil), nil)
+		suite.catalog.EXPECT().List(mock.Anything, metastore.RefreshTaskType, mock.Anything, mock.Anything).Return(mocks2.ListResultOf(nil), nil)
 
 		_, err := meta.NewMeta(ctx, suite.catalog, nil, metacache.NewMetaStore(suite.catalog), brk, loadDomainMetas(suite.catalog, nil, &domainMetas{}))
 		suite.Error(err)
@@ -345,17 +346,16 @@ func (suite *MetaReloadSuite) TestReloadFromKV() {
 	suite.Run("ListStatsTasks_fail", func() {
 		defer suite.resetMock()
 		brk := broker.NewMockBroker(suite.T())
-		suite.catalog.EXPECT().ListIndexes(mock.Anything).Return([]*model.Index{}, nil)
-		suite.catalog.EXPECT().ListSegmentIndexes(mock.Anything, mock.Anything).Return([]*model.SegmentIndex{}, nil).Maybe()
-		suite.catalog.EXPECT().ListAnalyzeTasks(mock.Anything).Return(nil, nil)
-		suite.catalog.EXPECT().ListCompactionTask(mock.Anything).Return(nil, nil)
-		suite.catalog.EXPECT().ListCompactionTargets(mock.Anything).Return(nil, nil).Maybe()
-		suite.catalog.EXPECT().ListPartitionStatsInfos(mock.Anything).Return(nil, nil)
-		suite.catalog.EXPECT().ListStatsTasks(mock.Anything).Return(nil, errors.New("mock"))
-		suite.catalog.EXPECT().ListSnapshots(mock.Anything).Return(nil, nil)
-		suite.catalog.EXPECT().ListChannelCheckpoint(mock.Anything).Return(nil, nil)
-		suite.catalog.EXPECT().ListExternalCollectionRefreshJobs(mock.Anything).Return(nil, nil)
-		suite.catalog.EXPECT().ListExternalCollectionRefreshTasks(mock.Anything).Return(nil, nil)
+		suite.catalog.EXPECT().List(mock.Anything, metastore.IndexType, mock.Anything, mock.Anything).Return(mocks2.ListResultOf([]*model.Index{}), nil)
+		suite.catalog.EXPECT().List(mock.Anything, metastore.SegmentIndexType, mock.Anything, mock.Anything).Return(mocks2.ListResultOf([]*model.SegmentIndex{}), nil).Maybe()
+		suite.catalog.EXPECT().List(mock.Anything, metastore.CompactionTaskType, mock.Anything, mock.Anything).Return(mocks2.ListResultOf(nil), nil)
+		suite.catalog.EXPECT().List(mock.Anything, metastore.CompactionTargetType, mock.Anything, mock.Anything).Return(mocks2.ListResultOf(nil), nil).Maybe()
+		suite.catalog.EXPECT().List(mock.Anything, metastore.PartitionStatsInfoType, mock.Anything, mock.Anything).Return(mocks2.ListResultOf(nil), nil)
+		suite.catalog.EXPECT().List(mock.Anything, metastore.StatsTaskType, mock.Anything, mock.Anything).Return(mocks2.ListResultOf(nil), errors.New("mock"))
+		suite.catalog.EXPECT().List(mock.Anything, metastore.SnapshotType, mock.Anything, mock.Anything).Return(mocks2.ListResultOf(nil), nil)
+		suite.catalog.EXPECT().List(mock.Anything, metastore.ChannelCheckpointType, mock.Anything, mock.Anything).Return(mocks2.ChannelCheckpointsResult(nil), nil)
+		suite.catalog.EXPECT().List(mock.Anything, metastore.RefreshJobType, mock.Anything, mock.Anything).Return(mocks2.ListResultOf(nil), nil)
+		suite.catalog.EXPECT().List(mock.Anything, metastore.RefreshTaskType, mock.Anything, mock.Anything).Return(mocks2.ListResultOf(nil), nil)
 
 		_, err := meta.NewMeta(ctx, suite.catalog, nil, metacache.NewMetaStore(suite.catalog), brk, loadDomainMetas(suite.catalog, nil, &domainMetas{}))
 		suite.Error(err)
@@ -364,17 +364,16 @@ func (suite *MetaReloadSuite) TestReloadFromKV() {
 	suite.Run("ListSnapshots_fail", func() {
 		defer suite.resetMock()
 		brk := broker.NewMockBroker(suite.T())
-		suite.catalog.EXPECT().ListIndexes(mock.Anything).Return([]*model.Index{}, nil)
-		suite.catalog.EXPECT().ListSegmentIndexes(mock.Anything, mock.Anything).Return([]*model.SegmentIndex{}, nil).Maybe()
-		suite.catalog.EXPECT().ListAnalyzeTasks(mock.Anything).Return(nil, nil)
-		suite.catalog.EXPECT().ListCompactionTask(mock.Anything).Return(nil, nil)
-		suite.catalog.EXPECT().ListCompactionTargets(mock.Anything).Return(nil, nil).Maybe()
-		suite.catalog.EXPECT().ListPartitionStatsInfos(mock.Anything).Return(nil, nil)
-		suite.catalog.EXPECT().ListStatsTasks(mock.Anything).Return(nil, nil)
-		suite.catalog.EXPECT().ListSnapshots(mock.Anything).Return(nil, errors.New("mock"))
-		suite.catalog.EXPECT().ListChannelCheckpoint(mock.Anything).Return(nil, nil)
-		suite.catalog.EXPECT().ListExternalCollectionRefreshJobs(mock.Anything).Return(nil, nil)
-		suite.catalog.EXPECT().ListExternalCollectionRefreshTasks(mock.Anything).Return(nil, nil)
+		suite.catalog.EXPECT().List(mock.Anything, metastore.IndexType, mock.Anything, mock.Anything).Return(mocks2.ListResultOf([]*model.Index{}), nil)
+		suite.catalog.EXPECT().List(mock.Anything, metastore.SegmentIndexType, mock.Anything, mock.Anything).Return(mocks2.ListResultOf([]*model.SegmentIndex{}), nil).Maybe()
+		suite.catalog.EXPECT().List(mock.Anything, metastore.CompactionTaskType, mock.Anything, mock.Anything).Return(mocks2.ListResultOf(nil), nil)
+		suite.catalog.EXPECT().List(mock.Anything, metastore.CompactionTargetType, mock.Anything, mock.Anything).Return(mocks2.ListResultOf(nil), nil).Maybe()
+		suite.catalog.EXPECT().List(mock.Anything, metastore.PartitionStatsInfoType, mock.Anything, mock.Anything).Return(mocks2.ListResultOf(nil), nil)
+		suite.catalog.EXPECT().List(mock.Anything, metastore.StatsTaskType, mock.Anything, mock.Anything).Return(mocks2.ListResultOf(nil), nil)
+		suite.catalog.EXPECT().List(mock.Anything, metastore.SnapshotType, mock.Anything, mock.Anything).Return(mocks2.ListResultOf(nil), errors.New("mock"))
+		suite.catalog.EXPECT().List(mock.Anything, metastore.ChannelCheckpointType, mock.Anything, mock.Anything).Return(mocks2.ChannelCheckpointsResult(nil), nil)
+		suite.catalog.EXPECT().List(mock.Anything, metastore.RefreshJobType, mock.Anything, mock.Anything).Return(mocks2.ListResultOf(nil), nil)
+		suite.catalog.EXPECT().List(mock.Anything, metastore.RefreshTaskType, mock.Anything, mock.Anything).Return(mocks2.ListResultOf(nil), nil)
 
 		_, err := meta.NewMeta(ctx, suite.catalog, nil, metacache.NewMetaStore(suite.catalog), brk, loadDomainMetas(suite.catalog, nil, &domainMetas{}))
 		suite.Error(err)
@@ -383,27 +382,30 @@ func (suite *MetaReloadSuite) TestReloadFromKV() {
 	suite.Run("test list segments", func() {
 		defer suite.resetMock()
 		brk := broker.NewMockBroker(suite.T())
-		suite.catalog.EXPECT().ListIndexes(mock.Anything).Return([]*model.Index{}, nil)
-		suite.catalog.EXPECT().ListSegmentIndexes(mock.Anything, mock.Anything).Return([]*model.SegmentIndex{}, nil).Maybe()
-		suite.catalog.EXPECT().ListAnalyzeTasks(mock.Anything).Return(nil, nil)
-		suite.catalog.EXPECT().ListCompactionTask(mock.Anything).Return(nil, nil)
-		suite.catalog.EXPECT().ListCompactionTargets(mock.Anything).Return(nil, nil).Maybe()
-		suite.catalog.EXPECT().ListPartitionStatsInfos(mock.Anything).Return(nil, nil)
-		suite.catalog.EXPECT().ListStatsTasks(mock.Anything).Return(nil, nil)
-		suite.catalog.EXPECT().ListChannelCheckpoint(mock.Anything).Return(nil, nil)
-		suite.catalog.EXPECT().ListSnapshots(mock.Anything).Return(nil, nil)
-		suite.catalog.EXPECT().ListExternalCollectionRefreshJobs(mock.Anything).Return(nil, nil)
-		suite.catalog.EXPECT().ListExternalCollectionRefreshTasks(mock.Anything).Return(nil, nil)
+		suite.catalog.EXPECT().List(mock.Anything, metastore.IndexType, mock.Anything, mock.Anything).Return(mocks2.ListResultOf([]*model.Index{}), nil)
+		suite.catalog.EXPECT().List(mock.Anything, metastore.SegmentIndexType, mock.Anything, mock.Anything).Return(mocks2.ListResultOf([]*model.SegmentIndex{}), nil).Maybe()
+		suite.catalog.EXPECT().List(mock.Anything, metastore.CompactionTaskType, mock.Anything, mock.Anything).Return(mocks2.ListResultOf(nil), nil)
+		suite.catalog.EXPECT().List(mock.Anything, metastore.CompactionTargetType, mock.Anything, mock.Anything).Return(mocks2.ListResultOf(nil), nil).Maybe()
+		suite.catalog.EXPECT().List(mock.Anything, metastore.PartitionStatsInfoType, mock.Anything, mock.Anything).Return(mocks2.ListResultOf(nil), nil)
+		suite.catalog.EXPECT().List(mock.Anything, metastore.StatsTaskType, mock.Anything, mock.Anything).Return(mocks2.ListResultOf(nil), nil)
+		suite.catalog.EXPECT().List(mock.Anything, metastore.ChannelCheckpointType, mock.Anything, mock.Anything).Return(mocks2.ChannelCheckpointsResult(nil), nil)
+		suite.catalog.EXPECT().List(mock.Anything, metastore.SnapshotType, mock.Anything, mock.Anything).Return(mocks2.ListResultOf(nil), nil)
+		suite.catalog.EXPECT().List(mock.Anything, metastore.RefreshJobType, mock.Anything, mock.Anything).Return(mocks2.ListResultOf(nil), nil)
+		suite.catalog.EXPECT().List(mock.Anything, metastore.RefreshTaskType, mock.Anything, mock.Anything).Return(mocks2.ListResultOf(nil), nil)
 
-		suite.catalog.EXPECT().ListSegments(mock.Anything, mock.Anything).RunAndReturn(
-			func(ctx context.Context, collectionID int64) ([]*datapb.SegmentInfo, error) {
-				return []*datapb.SegmentInfo{
+		suite.catalog.EXPECT().List(mock.Anything, mocks2.TypeIn(metastore.InsertBinlogType, metastore.DeltaBinlogType,
+			metastore.StatsBinlogType, metastore.BM25BinlogType), mock.Anything, mock.Anything).Return(metastore.ListResult{}, nil)
+		suite.catalog.EXPECT().List(mock.Anything, metastore.SegmentType, mock.Anything, mock.Anything).RunAndReturn(
+			func(_ context.Context, _ *metastore.ModelType, prefix []string, _ metastore.ListOptions) (metastore.ListResult, error) {
+				collectionID, err := strconv.ParseInt(prefix[0], 10, 64)
+				suite.Require().NoError(err)
+				return mocks2.ListResultOf([]*datapb.SegmentInfo{
 					{
 						ID:           rand.Int63(),
 						CollectionID: collectionID,
 						State:        commonpb.SegmentState_Flushed,
 					},
-				}, nil
+				}), nil
 			})
 
 		mt, err := meta.NewMeta(ctx, suite.catalog, nil, meta.NewMetaStoreWithCollections(suite.catalog, 100, 101, 102, 200, 201, 202), brk, loadDomainMetas(suite.catalog, nil, &domainMetas{}))
@@ -1174,14 +1176,19 @@ func (suite *MetaBasicSuite) TestCompleteMixCompactionMutation_UsesCompositeUpda
 	// catalog has no AlterSegments expectation: if completeMixCompactionMutation
 	// still called AlterSegments directly (the old two-call path), mockery
 	// would fail the test with an unexpected-call panic.
-	catalog := mocks2.NewDataCoordCatalog(suite.T())
-	catalog.EXPECT().ListSegmentChangeGroups(mock.Anything).Return(nil, nil).Maybe()
+	catalog := mocks2.NewGenericCatalog(suite.T())
+	catalog.EXPECT().List(mock.Anything, mocks2.TypeIn(metastore.SegmentGroupType, metastore.AnalyzeTaskType), mock.Anything, mock.Anything).Return(metastore.ListResult{}, nil).Maybe()
+	// The inputs' binlogs are stored, so their retirement writes the records
+	// alone.
+	catalog.EXPECT().List(mock.Anything, mocks2.TypeIn(metastore.InsertBinlogType, metastore.DeltaBinlogType, metastore.StatsBinlogType),
+		mock.Anything, mock.Anything).Return(mocks2.ListResultOf([]*metastore.InsertBinlog{{}}), nil).Maybe()
 	var gotActions []metastore.UpdateAction
-	catalog.EXPECT().Update(mock.Anything, mock.Anything, mock.Anything, mock.Anything).RunAndReturn(
-		func(ctx context.Context, actions ...metastore.UpdateAction) error {
-			gotActions = actions
-			return nil
-		}).Once()
+	updates := 0
+	mocks2.ExpectSegmentWrites(catalog, func(ctx context.Context, actions ...metastore.UpdateAction) error {
+		updates++
+		gotActions = actions
+		return nil
+	})
 
 	m := &meta.Meta{
 		Catalog:      catalog,
@@ -1192,23 +1199,21 @@ func (suite *MetaBasicSuite) TestCompleteMixCompactionMutation_UsesCompositeUpda
 	_, err := m.CompleteCompactionMutation(context.TODO(), task, result)
 	suite.NoError(err)
 
-	// One AddSegment for the compactTo segment, then one UpdateSegment per
-	// compactFrom segment (2). catalog.Update called exactly once (.Once()).
-	suite.Require().Len(gotActions, 3, "expected one add + two update actions")
+	// One Update: the compactTo segment's binlogs and record, then the
+	// retired compactFrom records.
+	suite.Equal(1, updates)
+	suite.Len(gotActions, 5, "two binlogs and three records")
+	segments := mocks2.SegmentsOf(gotActions)
+	suite.Require().Len(segments, 3)
 
-	// The compactTo add comes first, so it is published before the compactFrom
-	// segments are retired in the fallback (chunked) ordering.
-	compactToEntry, ok := gotActions[0].Entry.(metastore.SegmentEntry)
-	suite.Require().True(ok)
-	suite.Equal(metastore.ActionAdd, gotActions[0].Type)
-	suite.EqualValues(3, compactToEntry.Segment.GetID())
-
+	// The compactTo record comes first, so it is published before the
+	// compactFrom segments are retired in the fallback (chunked) ordering.
+	suite.EqualValues(3, segments[0].GetID())
+	suite.Equal(segments[0], gotActions[2].Entry, "the compactTo binlogs precede its record")
 	var compactFromIDs []int64
-	for _, a := range gotActions[1:] {
-		se, ok := a.Entry.(metastore.SegmentEntry)
-		suite.Require().True(ok)
-		suite.Equal(metastore.ActionUpdate, a.Type)
-		compactFromIDs = append(compactFromIDs, se.Segment.GetID())
+	for _, segment := range segments[1:] {
+		suite.Equal(commonpb.SegmentState_Dropped, segment.GetState())
+		compactFromIDs = append(compactFromIDs, segment.GetID())
 	}
 	suite.ElementsMatch([]int64{1, 2}, compactFromIDs)
 }
@@ -1233,8 +1238,8 @@ func (suite *MetaBasicSuite) TestBatchSaveDropSegments_UsesCompositeUpdate() {
 	// catalog has no SaveDroppedSegmentsInBatch expectation: if
 	// batchSaveDropSegments still called it directly (the old two-call path),
 	// mockery would fail the test with an unexpected-call panic.
-	catalog := mocks2.NewDataCoordCatalog(suite.T())
-	catalog.EXPECT().ListSegmentChangeGroups(mock.Anything).Return(nil, nil).Maybe()
+	catalog := mocks2.NewGenericCatalog(suite.T())
+	catalog.EXPECT().List(mock.Anything, mocks2.TypeIn(metastore.SegmentGroupType, metastore.AnalyzeTaskType), mock.Anything, mock.Anything).Return(metastore.ListResult{}, nil).Maybe()
 	var gotActions []metastore.UpdateAction
 	catalog.EXPECT().Update(mock.Anything, mock.Anything, mock.Anything, mock.Anything).RunAndReturn(
 		func(ctx context.Context, actions ...metastore.UpdateAction) error {
@@ -1255,17 +1260,17 @@ func (suite *MetaBasicSuite) TestBatchSaveDropSegments_UsesCompositeUpdate() {
 	suite.Require().Len(gotActions, 3, "expected two segment updates + one channel action")
 
 	// The channel flag delete is last, after the dropped segments.
-	channelEntry, ok := gotActions[2].Entry.(metastore.ChannelEntry)
+	channelFlag, ok := gotActions[2].Entry.(*metastore.ChannelFlag)
 	suite.Require().True(ok)
 	suite.Equal(metastore.ActionDelete, gotActions[2].Type)
-	suite.Require().Equal("ch-1", channelEntry.Channel)
+	suite.Require().Equal("ch-1", channelFlag.Channel)
 
 	var droppedIDs []int64
 	for _, a := range gotActions[:2] {
-		se, ok := a.Entry.(metastore.SegmentEntry)
+		se, ok := a.Entry.(*datapb.SegmentInfo)
 		suite.Require().True(ok)
 		suite.Equal(metastore.ActionUpdate, a.Type)
-		droppedIDs = append(droppedIDs, se.Segment.GetID())
+		droppedIDs = append(droppedIDs, se.GetID())
 	}
 	suite.ElementsMatch([]int64{1, 2}, droppedIDs)
 
@@ -1955,15 +1960,15 @@ func (suite *MetaBasicSuite) TestCompleteCompactionMutation_RecalculatePositions
 
 func (suite *MetaBasicSuite) TestSetSegment() {
 	mt := suite.meta
-	catalog := mocks2.NewDataCoordCatalog(suite.T())
-	catalog.EXPECT().ListSegmentChangeGroups(mock.Anything).Return(nil, nil).Maybe()
+	catalog := mocks2.NewGenericCatalog(suite.T())
+	catalog.EXPECT().List(mock.Anything, mocks2.TypeIn(metastore.SegmentGroupType, metastore.AnalyzeTaskType), mock.Anything, mock.Anything).Return(metastore.ListResult{}, nil).Maybe()
 	mt.Catalog = catalog
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
 	suite.Run("normal", func() {
 		segmentID := int64(1000)
-		catalog.EXPECT().AddSegment(mock.Anything, mock.Anything).Return(nil).Once()
+		defer mocks2.ExpectSegmentWrites(catalog, nil).Unset()
 		segment := meta.NewSegmentInfo(&datapb.SegmentInfo{
 			ID:            segmentID,
 			MaxRowNum:     30000,
@@ -1978,15 +1983,13 @@ func (suite *MetaBasicSuite) TestSetSegment() {
 			return true
 		}
 
-		catalog.EXPECT().AlterSegments(mock.Anything, mock.Anything).Return(nil).Once()
-
 		err = mt.UpdateSegment(segmentID, noOp)
 		suite.NoError(err)
 	})
 
 	suite.Run("not_updated", func() {
 		segmentID := int64(1001)
-		catalog.EXPECT().AddSegment(mock.Anything, mock.Anything).Return(nil).Once()
+		defer mocks2.ExpectSegmentWrites(catalog, nil).Unset()
 		segment := meta.NewSegmentInfo(&datapb.SegmentInfo{
 			ID:            segmentID,
 			MaxRowNum:     30000,
@@ -2007,7 +2010,7 @@ func (suite *MetaBasicSuite) TestSetSegment() {
 
 	suite.Run("catalog_error", func() {
 		segmentID := int64(1002)
-		catalog.EXPECT().AddSegment(mock.Anything, mock.Anything).Return(nil).Once()
+		added := mocks2.ExpectSegmentWrites(catalog, nil)
 		segment := meta.NewSegmentInfo(&datapb.SegmentInfo{
 			ID:            segmentID,
 			MaxRowNum:     30000,
@@ -2022,7 +2025,8 @@ func (suite *MetaBasicSuite) TestSetSegment() {
 			return true
 		}
 
-		catalog.EXPECT().AlterSegments(mock.Anything, mock.Anything).Return(errors.New("mocked")).Once()
+		added.Unset()
+		mocks2.ExpectSegmentWrites(catalog, errors.New("mocked"))
 
 		err = mt.UpdateSegment(segmentID, noOp)
 		suite.Error(err)
@@ -2775,21 +2779,17 @@ func (suite *MetaBasicSuite) TestCompleteBumpSchemaVersionCompactionMutation() {
 
 	suite.Run("replacement preserves input sort flags", func() {
 		for _, tc := range []struct {
-			name                      string
-			inputIsSorted             bool
-			inputIsSortedByNamespace  bool
-			resultIsSorted            bool
-			resultIsSortedByNamespace bool
+			name           string
+			inputIsSorted  bool
+			resultIsSorted bool
 		}{
 			{name: "sorted by pk", inputIsSorted: true},
-			{name: "sorted by namespace", inputIsSortedByNamespace: true},
-			{name: "ignores result-only flags", resultIsSorted: true, resultIsSortedByNamespace: true},
+			{name: "ignores result-only flags", resultIsSorted: true},
 		} {
 			suite.Run(tc.name, func() {
 				segs := makeSegments(1, commonpb.SegmentState_Flushed)
 				oldSegment := segs.GetSegment(1)
 				oldSegment.IsSorted = tc.inputIsSorted
-				oldSegment.IsSortedByNamespace = tc.inputIsSortedByNamespace
 				m := &meta.Meta{
 					Catalog:  &datacoord.Catalog{MetaKv: meta.NewMetaMemoryKV()},
 					Segments: segs,
@@ -2803,13 +2803,12 @@ func (suite *MetaBasicSuite) TestCompleteBumpSchemaVersionCompactionMutation() {
 				result := &datapb.CompactionPlanResult{
 					Segments: []*datapb.CompactionSegment{
 						{
-							SegmentID:           2,
-							NumOfRows:           5,
-							InsertLogs:          []*datapb.FieldBinlog{meta.GetFieldBinlogIDs(0, 10001)},
-							Manifest:            "manifest-new",
-							StorageVersion:      storage.StorageV3,
-							IsSorted:            tc.resultIsSorted,
-							IsSortedByNamespace: tc.resultIsSortedByNamespace,
+							SegmentID:      2,
+							NumOfRows:      5,
+							InsertLogs:     []*datapb.FieldBinlog{meta.GetFieldBinlogIDs(0, 10001)},
+							Manifest:       "manifest-new",
+							StorageVersion: storage.StorageV3,
+							IsSorted:       tc.resultIsSorted,
 						},
 					},
 				}
@@ -2818,12 +2817,10 @@ func (suite *MetaBasicSuite) TestCompleteBumpSchemaVersionCompactionMutation() {
 				suite.NoError(err)
 				suite.Require().Len(infos, 1)
 				suite.Equal(tc.inputIsSorted, infos[0].GetIsSorted())
-				suite.Equal(tc.inputIsSortedByNamespace, infos[0].GetIsSortedByNamespace())
 
 				created := m.Segments.GetSegment(2)
 				suite.Require().NotNil(created)
 				suite.Equal(tc.inputIsSorted, created.GetIsSorted())
-				suite.Equal(tc.inputIsSortedByNamespace, created.GetIsSortedByNamespace())
 			})
 		}
 	})
@@ -3276,9 +3273,10 @@ func (suite *MetaBasicSuite) TestCompleteBumpSchemaVersionCompactionMutation() {
 		segment.ManifestPath = currentManifest
 		catalogErr := errors.New("catalog error")
 		metakv := mockkv.NewMetaKv(suite.T())
-		metakv.EXPECT().MultiSave(mock.Anything, mock.Anything).Return(catalogErr).Once()
+		metakv.EXPECT().MaxTxnOps().Return(128).Maybe()
+		metakv.EXPECT().MultiSaveAndRemove(mock.Anything, mock.Anything, mock.Anything).Return(catalogErr).Once()
 		m := &meta.Meta{
-			Catalog:  datacoord.NewCatalog(metakv, "", ""),
+			Catalog:  datacoord.NewCatalog(metakv, ""),
 			Segments: segs,
 		}
 		task := &datapb.CompactionTask{
@@ -3310,10 +3308,12 @@ func (suite *MetaBasicSuite) TestCompleteBumpSchemaVersionCompactionMutation() {
 	suite.Run("catalog error replacement does not update memory", func() {
 		catalogErr := errors.New("catalog error")
 		metakv := mockkv.NewMetaKv(suite.T())
-		metakv.EXPECT().HasPrefix(mock.Anything, mock.Anything).Return(false, nil).Times(3)
-		metakv.EXPECT().MultiSave(mock.Anything, mock.Anything).Return(catalogErr).Once()
+		// The stored-binlog lookups of the dropped input find none.
+		metakv.EXPECT().WalkWithPrefix(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil).Times(3)
+		metakv.EXPECT().MaxTxnOps().Return(128).Maybe()
+		metakv.EXPECT().MultiSaveAndRemove(mock.Anything, mock.Anything, mock.Anything).Return(catalogErr).Once()
 		m := &meta.Meta{
-			Catalog:  datacoord.NewCatalog(metakv, "", ""),
+			Catalog:  datacoord.NewCatalog(metakv, ""),
 			Segments: makeSegments(1, commonpb.SegmentState_Flushed),
 		}
 		task := &datapb.CompactionTask{

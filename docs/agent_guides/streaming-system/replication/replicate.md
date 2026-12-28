@@ -19,6 +19,15 @@ Milvus supports multi-cluster WAL replication via a star topology: one PRIMARY c
 
 ## Message-Level Replication Skip
 
+CreateSnapshot, DropSnapshot and in-cluster RestoreSnapshot use a stable
+snapshot generation across clusters. On RestoreSnapshot the secondary maps
+`Collection.PhysicalChannelNames` and `Collection.VirtualChannelNames`, keeps
+`CollectionHeader` intact and derives start positions from its own WAL append
+results. Each cluster pins and copies from its local snapshot. External restore
+is restricted to standalone clusters and sets `_ur`. See [restore ordering and
+recovery](../message/message-semantic-collection.md#restore-ordering-and-recovery)
+for the shared source locks, callback retries and failed-target cleanup.
+
 Some DDL/control messages cannot be safely replayed on a SECONDARY until their replay contract is deterministic across clusters. Producers mark those concrete WAL messages with the `Unreplicable` (`_ur`) message property. The CDC sender treats them like ignored messages and advances replication progress without sending them. The SECONDARY replicate interceptor also ignores replicated messages that carry `_ur`, which protects mixed-version or already-forwarded traffic.
 
 This is a **message property**, not a static `MessageType` rule. Future support for one of these DDLs should stop setting `_ur` on newly generated messages; old WAL messages that already carry `_ur` remain skipped for rolling-upgrade compatibility.
@@ -59,6 +68,42 @@ restart resumes from the existing checkpoint and immutable source WAL; there is 
 additional replication-term high-water mark to allocate or recover. Existing WAL
 assignment terms and fencing retain their separate writer-ownership role.
 
+## Unified row-write format
+
+CDC forwards Upsert rows, partition identities, explicit delete effects, CAS proof,
+and original request mapping. The secondary preserves these decisions and assigns
+its own segments. It does not query a local PK index to infer deletes. Transaction
+replay retains Commit visibility and the existing source-ID prefix rules.
+
+3.1 produces Insert V2 and Upsert without a format setting, and SN always chunks
+oversized physical payloads when the backend has a configured chunk budget.
+Readers always reassemble before CDC sends logical records. The prerequisite
+latest 3.0 release must support final-format decoding, consumption and chunk
+reading. The reader-only [backport #55375](https://github.com/milvus-io/milvus/pull/55375)
+keeps existing producers and append handlers and adds no chunk writer; it does not
+enable new-format appends through a 3.0 SN. Deployment management keeps the secondary
+ahead of its primary and prohibits switchover during upgrades. Mixed-version
+appends may fail, wait or time out until the owner upgrades or moves. No automatic
+target negotiation or retained-history downgrade guarantee is provided.
+See [Unified Insert and Upsert WAL format](../../../design-docs/design_docs/wal/upsert_message.md).
+
+### Deployment-managed message size budget
+
+Deployment management must keep primary and secondary size-limit configurations
+consistent and provision the secondary Proxy's `proxy.grpc.serverMaxRecvSize`
+for the complete serialized `ReplicateRequest`. WAL backend chunking does not
+split CDC transport messages: CDC sends the reassembled logical record.
+
+Equal configuration alone does not prove that every record fits. Proxy's
+`quotaAndLimits.limits.maxInsertSize` bounds the materialized InsertRequest at
+that stage, not the final replication envelope. The transport budget must also
+cover later function outputs, encoded delete effects, encryption, message
+properties and the envelope. Disabling the write limit or setting it close to
+the receive limit removes that headroom. Milvus does not negotiate a target
+receive limit or automatically adapt to mismatched deployment configurations.
+An oversized record cannot advance replication while the receive limit remains
+too small; reconnect replays the pending record rather than dropping it.
+
 ## Recovery
 
 On WAL open, `RecoverReplicateManager` loads the `ReplicateConfig` and `ReplicateCheckpoint` from the [RecoveryStorage](../wal/recovery-storage.md) snapshot. For SECONDARY clusters, it also recovers in-progress transaction state from the `TxnBuffer` (uncommitted replicated transactions), so that the secondary can continue receiving body/commit messages for the interrupted transaction.
@@ -69,7 +114,7 @@ All topology changes are triggered by `AlterReplicateConfig` broadcast messages,
 
 - **AddNewMember**: Add a new cluster and topology edge. Replication starts from the current WAL position of new incoming `AlterReplicateConfig` message. Existing cluster attributes are immutable.
 - **AddNewPChannel**: Not supported via config change — all clusters must have equal PChannel count set at initial configuration.
-- **SwitchOver**: Update topology edges to reverse roles (e.g., PRIMARY A → SECONDARY B becomes PRIMARY B → SECONDARY A). On the new primary, `SwitchReplicateMode` drops the secondary state. On the old primary, which becomes a secondary, it creates a new secondary state that points to the new source. A secondary also creates a new secondary state when its source cluster changes.
+- **SwitchOver**: Update topology edges to reverse roles (e.g., PRIMARY A → SECONDARY B becomes PRIMARY B → SECONDARY A). After a successful WAL append, the new primary drops its secondary state. If the receiving PChannel already has the promoted configuration, it skips the replayed promotion before append, including after WAL recovery. On the old primary, which becomes a secondary, it creates a new secondary state that points to the new source. A secondary also creates a new secondary state when its source cluster changes.
 - **FailOver**: Remove the failed primary from topology edges and designate a secondary as the new primary by updating the topology. The CDC ChannelReplicator on the old primary stops when it detects its topology edge is removed.
 - **RemoveMember**: Remove topology edges pointing to the target cluster. The CDC ChannelReplicator detects the edge removal via `AlterReplicateConfig` message and cleans up the replicate PChannel metadata from etcd.
 

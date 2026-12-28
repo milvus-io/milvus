@@ -29,9 +29,6 @@ import (
 // Keep the real config store and waiter; replace persistence and node reports.
 func newHandoffServer(t *testing.T) (*Server, func(string, int64)) {
 	t.Helper()
-	previousCache := meta.GlobalFailedLoadCache
-	meta.GlobalFailedLoadCache = meta.NewFailedLoadCache()
-	t.Cleanup(func() { meta.GlobalFailedLoadCache = previousCache })
 	for _, patch := range []*mockey.Mocker{
 		mockey.Mock(catalogkv.Catalog.GetCollections).Return(nil, nil).Build(),
 		mockey.Mock(catalogkv.Catalog.GetPartitions).Return(nil, nil).Build(),
@@ -107,6 +104,14 @@ func TestQueryViewDataHandoffAndRefreshProgress(t *testing.T) {
 			require.Equal(t, []int64{50}, response.RefreshProgress)
 		}
 	}
+	progress, err := s.qviewsLoadProgress(ctx, 1)
+	require.NoError(t, err)
+	require.True(t, progress.Ready())
+	s.qviewsRuntime.resources.Reconciler = &datacoord.Server{}
+	patch := mockey.Mock((*datacoord.Server).RefreshDataView).Return(nil, context.DeadlineExceeded).Build()
+	defer patch.UnPatch()
+	require.ErrorIs(t, s.refreshCollection(ctx, 1), context.DeadlineExceeded)
+	require.Equal(t, 1, patch.Times(), "concurrent refresh passed the load-readiness gate")
 	// A config update invalidates even a sufficiently new Up data version.
 	cfg := s.qviewsRuntime.loadConfigStore.GetConfig(1).Clone()
 	cfg.PartitionIDs = append(cfg.PartitionIDs, 20)
@@ -119,9 +124,9 @@ func TestQueryViewDataHandoffAndRefreshProgress(t *testing.T) {
 	require.NoError(t, s.qviewsRuntime.resources.WaitDataVersion(ctx, 1, qviews.DataVersion{StreamingVersion: 1}))
 	version, _ := s.qviewsRuntime.refreshVersions.Load(int64(1))
 	require.Equal(t, qviews.DataVersion{StreamingVersion: 2}, version)
-	progress, err := s.qviewsRefreshProgress(ctx, 1, 100)
+	percentage, err := s.qviewsRefreshProgress(ctx, 1, 100)
 	require.NoError(t, err)
-	require.Equal(t, int64(100), progress)
+	require.Equal(t, int64(100), percentage)
 }
 
 func TestQueryViewDataHandoffCancellationAndRelease(t *testing.T) {
@@ -149,9 +154,6 @@ func TestQueryViewDataHandoffCancellationAndRelease(t *testing.T) {
 
 func TestCreatePartitionWaitsForQueryViewConfig(t *testing.T) {
 	s, up := newHandoffServer(t)
-	previous := meta.GlobalFailedLoadCache
-	meta.GlobalFailedLoadCache = meta.NewFailedLoadCache()
-	t.Cleanup(func() { meta.GlobalFailedLoadCache = previous })
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	applied := make(chan struct{}, 1)

@@ -139,10 +139,13 @@ Views locally and starts final drain; a context error is not proof of completed
 cleanup. Later Close calls join the same shutdown. On normal migration,
 ViewSync stays open through the last Dropped report; final drain closes its
 streams and joins SegmentManager callbacks and shared workers. Only successful
-Close permits the node to destroy segcore. QueryNode's legacy migration loop
-does not wait on or count QueryViews; an empty legacy manager cannot cut short
-the handler's deadline. A QV-only node waits for Coord withdrawal or that deadline,
-without using the legacy no-active-peer shortcut.
+Close permits the node to destroy segcore. After `queryNode.migrateDataTimeout`,
+a node still waiting for QueryViews or legacy resources checks QueryNode sessions.
+A successful lookup with no other non-stopping QueryNode ends migration and
+triggers local withdrawal. With an active peer or a failed lookup, the node
+continues waiting for coordinated migration up to the graceful-stop deadline.
+Once the legacy resources and the QueryView handler have both drained, Stop
+cancels and joins any outstanding session lookup before tearing down the node.
 
 ### 4.2 SN: ResourceManager + Catalog Interaction
 
@@ -157,13 +160,15 @@ without using the legacy no-active-peer shortcut.
 
 **Persist-before-report invariant**: Persistence is always executed before report. If SN crashes after reporting but before persisting, Coord would believe the state advanced while SN lost it.
 
-The StreamingNode catalog wraps its metadata KV with
-`ReliableWriteMetaKv`, so transient retry and undetermined-write handling are
-centralized in the metastore layer. The handler passes the WAL lifecycle
-context to catalog writes so shutdown cancels an in-progress reliable write.
-A canceled write does not advance the corresponding report or Release. Other
-write failures are terminal at this layer; the handler does not implement a
-second persistence retry mechanism above `ReliableWriteMetaKv`.
+The handler persists through
+a catalog handle scoped to the PChannel writer term. The catalog retries
+transient write failures under the WAL lifecycle context. The state machine
+keeps the write pending until it succeeds. If the writer is fenced, repeated
+Coord pushes still encounter that fence before reporting the transition or
+releasing its resources. Query leases and replica discovery use the same
+published Up snapshot, including its schema and topology. A fenced transition
+leaves that snapshot in place. An explicit lease preemption still withdraws
+admission immediately, and WAL shutdown stops new acquisitions.
 
 **Full-view persistence invariant**: The SN-persisted Up view is the complete
 `QueryViewOfShard` pushed by Coord, not just `QueryViewOfStreamingNode`. The

@@ -43,17 +43,27 @@ func (readSchemaBuilder) NewRuntime() (QueryRuntimeModule, error) {
 }
 
 type readSchemas struct {
-	pool    *readSchemaPool
-	capture func(*viewpb.QueryViewMeta, func(walview.VChannelWALView)) bool
+	pool               *readSchemaPool
+	capture            func(*viewpb.QueryViewMeta, func(walview.VChannelWALView)) bool
+	captureWithContext func(context.Context, *viewpb.QueryViewMeta, func(walview.VChannelWALView)) bool
 }
 
 func (r *readSchemas) Prepare(_ context.Context, view walview.VChannelWALView) error {
 	r.capture = view.CaptureQueryView
+	r.captureWithContext = view.CaptureQueryViewWithContext
+	if view.CaptureReadSchema != nil {
+		r.captureWithContext = view.CaptureReadSchema
+	} else if view.CaptureQueryMetadata != nil {
+		r.captureWithContext = view.CaptureQueryMetadata
+	}
 	return nil
 }
-func (*readSchemas) ApplyLiveEvent(context.Context, walview.VChannelResourceEvent) {}
-func (*readSchemas) Advance(qviews.DataVersion)                                    {}
-func (*readSchemas) Close()                                                        {} // View guards own the pool references.
+
+func (*readSchemas) ApplyLiveEvent(context.Context, walview.VChannelResourceEvent) error {
+	return nil
+}
+func (*readSchemas) Advance(qviews.DataVersion) {}
+func (*readSchemas) Close()                     {} // View guards own the pool references.
 func (r *readSchemas) BindView(meta *viewpb.QueryViewMeta) QueryViewResource {
 	return &readSchemaBinding{module: r, meta: meta}
 }
@@ -69,7 +79,8 @@ func (b *readSchemaBinding) Prepare(ctx context.Context, provider LoadInfoProvid
 		return nil
 	}
 	var view walview.VChannelWALView
-	if b.module.capture == nil || !b.module.capture(b.meta, func(v walview.VChannelWALView) { view = v }) {
+	base := walview.VChannelWALView{CaptureQueryView: b.module.capture, CaptureQueryViewWithContext: b.module.captureWithContext}
+	if !base.Capture(ctx, b.meta, func(v walview.VChannelWALView) { view = v }) {
 		return merr.WrapErrServiceNotReadyMsg("query view read schema snapshot is not ready")
 	}
 	if view.Schema == nil || view.Schema.GetVersion() != b.meta.GetSchemaVersion() {
@@ -80,6 +91,7 @@ func (b *readSchemaBinding) Prepare(ctx context.Context, provider LoadInfoProvid
 		if err != nil {
 			return err
 		}
+		view.LoadFields = info.LoadFields
 		view.RequiredFields = info.RequiredFields
 		view.IndexInfos = info.IndexInfos
 	}
@@ -110,22 +122,28 @@ func (b *readSchemaBinding) Release() {
 }
 
 type readSchema struct {
-	mu          sync.Mutex
-	collection  *segcore.CCollection
-	functionKey string
-	refs        int // pool base reference plus native execution handles
-	owners      int // View guards, protected by pool.mu
-	key         collectionSchemaKey
+	requiredFields  map[int64]struct{} // nil for legacy views without a load scope
+	mu              sync.Mutex
+	collection      *segcore.CCollection
+	functionKey     string
+	refs            int // pool base reference plus native execution handles
+	owners          int // View guards, protected by pool.mu
+	key             collectionSchemaKey
+	fieldIndexOnce  sync.Once
+	fieldIndexTypes map[int64]*viewpb.FieldIndexTypes
 }
 
 func (p *readSchemaPool) acquire(ctx context.Context, view walview.VChannelWALView, version uint64) (*readSchema, error) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
 	key := collectionSchemaKey{view.CollectionID, view.Schema.GetVersion(), version}
-	if schema := p.resources[key]; schema != nil {
-		schema.owners++
-		return schema, nil
+	p.mu.Lock()
+	if existing := p.resources[key]; existing != nil {
+		existing.owners++
+		p.mu.Unlock()
+		return existing, nil
 	}
+	p.mu.Unlock()
+
+	// Creating a collection may wait for a cipher key. Keep unrelated views moving.
 	req := &segcore.CreateCCollectionRequest{CollectionID: view.CollectionID, Schema: view.Schema, ShareSchema: true}
 	if len(view.IndexInfos) > 0 {
 		index := segcore.ComposeCollectionIndexMeta(ctx, view.IndexInfos, view.Schema)
@@ -137,13 +155,34 @@ func (p *readSchemaPool) acquire(ctx context.Context, view walview.VChannelWALVi
 	if err != nil {
 		return nil, err
 	}
-	schema := &readSchema{collection: collection, refs: 1, owners: 1, key: key, functionKey: fmt.Sprintf("query-read/%d/%d/%d", key.collectionID, key.schemaVersion, readSchemaGeneration.Add(1))}
-	if err := function.GetManager().Alloc(view.CollectionID, schema.functionKey, view.Schema); err != nil {
+	created := &readSchema{
+		collection:  collection,
+		functionKey: fmt.Sprintf("query-read/%d/%d/%d", key.collectionID, key.schemaVersion, readSchemaGeneration.Add(1)),
+		refs:        1,
+		owners:      1,
+		key:         key,
+	}
+	if view.RequiredFields != nil {
+		created.requiredFields = make(map[int64]struct{}, len(view.RequiredFields))
+		for _, field := range view.RequiredFields {
+			created.requiredFields[field.GetFieldId()] = struct{}{}
+		}
+	}
+	if err := function.GetManager().Alloc(view.CollectionID, created.functionKey, view.Schema); err != nil {
 		collection.Release()
 		return nil, err
 	}
-	p.resources[key] = schema
-	return schema, nil
+
+	p.mu.Lock()
+	if existing := p.resources[key]; existing != nil {
+		existing.owners++
+		p.mu.Unlock()
+		created.release()
+		return existing, nil
+	}
+	p.resources[key] = created
+	p.mu.Unlock()
+	return created, nil
 }
 
 func (p *readSchemaPool) release(s *readSchema) {
@@ -242,27 +281,49 @@ func (r *ReadRuntime) AcquireGrowingSegmentHandles(ctx context.Context, version 
 			}
 			return nil, merr.WrapErrServiceNotReadyMsg("query read schema is released")
 		}
-		handles[i] = &readSchemaHandle{GrowingSegmentHandle: handle, schema: r.schema, done: done}
+		pinned := &readSchemaHandle{GrowingSegmentHandle: handle, schema: r.schema, version: version, done: done}
+		pinned.refs.Store(1)
+		handles[i] = pinned
 	}
 	return handles, nil
 }
 
 type readSchemaHandle struct {
 	snview.GrowingSegmentHandle
-	schema *readSchema
-	done   func()
-	once   sync.Once
+	schema  *readSchema
+	version qviews.DataVersion
+	refs    atomic.Int64
+	done    func()
+	once    sync.Once
 }
 
 func (h *readSchemaHandle) Collection() *segcore.CCollection { return h.schema.collection }
-func (h *readSchemaHandle) Release() {
-	h.once.Do(func() {
+func (h *readSchemaHandle) CanReadHitField(id int64) bool {
+	if h.schema.requiredFields == nil {
+		return true
+	}
+	_, loaded := h.schema.requiredFields[id]
+	return loaded
+}
+
+func (h *readSchemaHandle) SearchIdentity() snview.GrowingSearchIdentity {
+	return snview.GrowingSearchIdentity{Segment: h.Segment().RawPointer(), Collection: h.Collection(), Version: h.version}
+}
+
+// A borrower must hold a live handle when it acquires another reference.
+func (h *readSchemaHandle) Borrow() func() {
+	h.refs.Add(1)
+	return sync.OnceFunc(h.dropRef)
+}
+
+func (h *readSchemaHandle) Release() { h.once.Do(h.dropRef) }
+
+func (h *readSchemaHandle) dropRef() {
+	if h.refs.Add(-1) == 0 {
 		h.GrowingSegmentHandle.Release()
 		h.schema.release()
-		if h.done != nil {
-			h.done()
-		}
-	})
+		h.done()
+	}
 }
 
 func (r *ReadRuntime) GlobalOptimizer() optimizer.GlobalOptimizer {

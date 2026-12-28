@@ -48,6 +48,13 @@ type ResultSet struct {
 	QueryElementOffsets [][]int64
 	Recall              float32 // recall of the query vector's search result (estimated by zilliz cloud)
 	Err                 error   // search error if any
+	// SessionTs is the server-assigned session timestamp of the enclosing
+	// response, used by session-like operations (e.g. iterators).
+	SessionTs uint64
+	// HighlightResults holds the highlighter output of the hits of this result
+	// set, one entry per field. It is nil when no highlighter was requested or
+	// returned. Each entry's Datas has one element per hit (row).
+	HighlightResults []*entity.HighlightResult
 }
 
 // GetColumn returns column with provided field name.
@@ -74,7 +81,8 @@ func (rs ResultSet) Slice(start, end int) ResultSet {
 		AggregationBuckets: rs.AggregationBuckets,
 		ResultCount:        end - start,
 		// Recall will not be sliced
-		Err: rs.Err,
+		Err:       rs.Err,
+		SessionTs: rs.SessionTs,
 	}
 
 	// Handle IDs - may be nil for Query results
@@ -84,6 +92,19 @@ func (rs ResultSet) Slice(start, end int) ResultSet {
 
 	if rs.GroupByValue != nil {
 		result.GroupByValue = rs.GroupByValue.Slice(start, end)
+	}
+
+	if len(rs.HighlightResults) > 0 {
+		result.HighlightResults = lo.Map(rs.HighlightResults, func(hl *entity.HighlightResult, _ int) *entity.HighlightResult {
+			var datas []*entity.HighlightData
+			if start < len(hl.Datas) {
+				datas = hl.Datas[start:min(end, len(hl.Datas))]
+			}
+			return &entity.HighlightResult{
+				FieldName: hl.FieldName,
+				Datas:     datas,
+			}
+		})
 	}
 
 	// Scores and offsets may be nil or empty for Query results

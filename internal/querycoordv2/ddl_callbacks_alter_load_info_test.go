@@ -28,6 +28,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
+	"github.com/milvus-io/milvus/internal/metacache"
 	"github.com/milvus-io/milvus/internal/metastore/mocks"
 	"github.com/milvus-io/milvus/internal/mocks/streamingcoord/server/mock_broadcaster"
 	"github.com/milvus-io/milvus/internal/querycoordv2/job"
@@ -99,8 +100,8 @@ func TestLoadCallbacksRecordDemandAfterBroadcast(t *testing.T) {
 				bapi.EXPECT().Close().Return().Once()
 				mockey.Mock((*Server).startBroadcastWithCollectionIDLock).Return(bapi, nil).Build()
 
-				memoryCounter := metrics.QueryCoordLoadDemandMemoryBytes.WithLabelValues(meta.DefaultResourceGroupName)
-				diskCounter := metrics.QueryCoordLoadDemandDiskBytes.WithLabelValues(meta.DefaultResourceGroupName)
+				memoryCounter := metrics.QueryCoordLoadDemandMemoryBytes.WithLabelValues(meta.DefaultResourceGroupName, metrics.LoadDemandSourceLoad)
+				diskCounter := metrics.QueryCoordLoadDemandDiskBytes.WithLabelValues(meta.DefaultResourceGroupName, metrics.LoadDemandSourceLoad)
 				memoryBefore := testutil.ToFloat64(memoryCounter)
 				diskBefore := testutil.ToFloat64(diskCounter)
 				broadcastErr := errors.New("broadcast failed")
@@ -196,8 +197,7 @@ func TestAlterLoadConfigV2AckCallbackUpdatesQViewsRuntime(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	meta.GlobalFailedLoadCache = meta.NewFailedLoadCache()
-	s := &Server{qviewsRuntime: runtime}
+	s := &Server{qviewsRuntime: runtime, metaView: metacache.NewMetaStore(nil)}
 
 	require.NoError(t, s.alterLoadConfigV2AckCallback(ctx, buildAlterLoadConfigBroadcastResult(100)))
 

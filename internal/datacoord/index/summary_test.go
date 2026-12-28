@@ -39,14 +39,13 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/workerpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
-	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
 func TestEmptyCompletionKeepsLegacyPublication(t *testing.T) {
 	ctx := context.Background()
 	mt, dm, err := NewMemoryMetaWithIndex(t)
 	require.NoError(t, err)
-	require.False(t, dm.IndexMeta.UsesSegmentSummaries())
+	require.True(t, dm.IndexMeta.UsesSegmentSummaries())
 	require.NoError(t, mt.AddSegment(ctx, meta.NewSegmentInfo(&datapb.SegmentInfo{
 		ID: 3, CollectionID: 1, PartitionID: 2,
 		State: commonpb.SegmentState_Flushed, StorageVersion: storage.StorageV3,
@@ -61,7 +60,7 @@ func TestEmptyCompletionKeepsLegacyPublication(t *testing.T) {
 	record, exists := dm.IndexMeta.GetIndexJob(20)
 	require.True(t, exists)
 	require.Equal(t, commonpb.IndexState_Finished, record.IndexState)
-	rows, err := mt.Catalog.ListSegmentIndexes(ctx, 1)
+	rows, err := metastore.ListSegmentIndexes(ctx, mt.Catalog, 1)
 	require.NoError(t, err)
 	require.Len(t, rows, 1)
 	require.Equal(t, commonpb.IndexState_Finished, rows[0].IndexState)
@@ -84,7 +83,7 @@ func TestSummaryModeEmptyCompletion(t *testing.T) {
 	// A local completion uses its scheduling context to publish the summary.
 	localCtx, cancel := context.WithCancel(ctx)
 	cancel()
-	canceledWrite := mockey.Mock((*datacoord.Catalog).Update).To(func(_ *datacoord.Catalog, writeCtx context.Context, _ ...metastore.UpdateAction) error {
+	canceledWrite := mockey.Mock((*datacoord.Catalog).UpdateAtomic).To(func(_ *datacoord.Catalog, writeCtx context.Context, _ ...metastore.UpdateAction) error {
 		return writeCtx.Err()
 	}).Build()
 	defer canceledWrite.UnPatch()
@@ -92,7 +91,7 @@ func TestSummaryModeEmptyCompletion(t *testing.T) {
 	require.True(t, dm.IndexMeta.HasBuildInfo(20))
 	require.Empty(t, mt.GetSegment(ctx, 3).GetIndexSummaries())
 	canceledWrite.UnPatch()
-	failure := mockey.Mock((*datacoord.Catalog).Update).Return(merr.ErrServiceUnavailable).Build()
+	failure := mockey.Mock((*datacoord.Catalog).UpdateAtomic).Return(merr.ErrServiceUnavailable).Build()
 	defer failure.UnPatch()
 	err = task.SetJobInfo(result)
 	require.ErrorIs(t, err, merr.ErrServiceUnavailable)
@@ -106,11 +105,11 @@ func TestSummaryModeEmptyCompletion(t *testing.T) {
 	require.Equal(t, commonpb.IndexState_Finished, task.IndexState)
 	require.False(t, dm.IndexMeta.HasBuildInfo(20))
 	require.Zero(t, dm.IndexMeta.SegmentIndexes.Len())
-	rows, err := mt.Catalog.ListSegmentIndexes(ctx, 1)
+	rows, err := metastore.ListSegmentIndexes(ctx, mt.Catalog, 1)
 	require.NoError(t, err)
 	require.Empty(t, rows)
 	require.NoError(t, task.SetJobInfo(result))
-	persisted, err := mt.Catalog.ListSegments(ctx, 1)
+	persisted, err := metastore.ListSegments(ctx, mt.Catalog, 1, "")
 	require.NoError(t, err)
 	require.Len(t, persisted, 1)
 	require.Len(t, persisted[0].GetIndexSummaries(), 1)
@@ -136,7 +135,7 @@ func TestSummaryModeEmptyCompletionForRetiredSegment(t *testing.T) {
 			task := NewIndexBuildTask(record, 1, mt, dm.IndexMeta, nil, nil, nil)
 			require.NoError(t, task.SetJobInfo(&workerpb.IndexTaskInfo{BuildID: 20, State: commonpb.IndexState_Finished}))
 			require.Equal(t, []int64{1}, recorder.calls)
-			rows, err := mt.Catalog.ListSegmentIndexes(ctx, 1)
+			rows, err := metastore.ListSegmentIndexes(ctx, mt.Catalog, 1)
 			require.NoError(t, err)
 			require.Len(t, rows, 1)
 			require.Equal(t, commonpb.IndexState_Finished, rows[0].IndexState)
@@ -182,7 +181,7 @@ func TestFinishTaskSummaryModeFallback(t *testing.T) {
 				require.ErrorIs(t, err, tc.wantErr)
 			}
 			require.Empty(t, mt.GetSegment(ctx, 3).GetIndexSummaries())
-			rows, err := mt.Catalog.ListSegmentIndexes(ctx, 1)
+			rows, err := metastore.ListSegmentIndexes(ctx, mt.Catalog, 1)
 			require.NoError(t, err)
 			require.Len(t, rows, 1)
 			require.Equal(t, tc.wantState, rows[0].IndexState)
@@ -191,14 +190,9 @@ func TestFinishTaskSummaryModeFallback(t *testing.T) {
 }
 
 func TestSummaryModeRestartPreservesInventory(t *testing.T) {
-	params := paramtable.Get()
-	key := params.DataCoordCfg.SegmentIndexSummariesEnabled.Key
-	previous := params.DataCoordCfg.SegmentIndexSummariesEnabled.GetValue()
-	params.Save(key, "true")
-	t.Cleanup(func() { params.Save(key, previous) })
 	meta.WithSegmentIndexManifestWrites(t, true)
 	manifests := meta.NewFakeManifestStore(t)
-	catalog := datacoord.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+	catalog := datacoord.NewCatalog(meta.NewMetaMemoryKV(), "")
 	mt, dm := BootMetaForRestart(t, catalog, meta.RestartCollID)
 	SeedRestartFixture(t, mt, dm.IndexMeta)
 	require.False(t, dm.IndexMeta.HasBuildInfo(meta.RestartBuildID))
@@ -239,11 +233,11 @@ func TestSummaryModeEmptyCompletionAfterDropIndex(t *testing.T) {
 				require.NoError(t, im.RemoveIndex(ctx, 1, 10))
 			}
 			require.NoError(t, task.SetJobInfo(&workerpb.IndexTaskInfo{BuildID: 20, State: commonpb.IndexState_Finished}))
-			persisted, err := mt.Catalog.ListSegments(ctx, 1)
+			persisted, err := metastore.ListSegments(ctx, mt.Catalog, 1, "")
 			require.NoError(t, err)
 			require.Len(t, persisted, 1)
 			require.Empty(t, persisted[0].GetIndexSummaries())
-			rows, err := mt.Catalog.ListSegmentIndexes(ctx, 1)
+			rows, err := metastore.ListSegmentIndexes(ctx, mt.Catalog, 1)
 			require.NoError(t, err)
 			require.Len(t, rows, 1)
 			require.Equal(t, commonpb.IndexState_Finished, rows[0].IndexState)
@@ -279,11 +273,6 @@ func TestSummaryColumnReplacementRetractsCompletedAndActiveBuilds(t *testing.T) 
 	require.NoError(t, dm.IndexMeta.UseSegmentSummaries(mt.MetaStore))
 	// The definition has already been removed; the summary still owns the field identity.
 	require.NoError(t, dm.IndexMeta.AddSegmentIndex(t.Context(), &model.SegmentIndex{CollectionID: 1, PartitionID: 2, SegmentID: 3, IndexID: 10, BuildID: 21, IndexState: commonpb.IndexState_InProgress}))
-	params := paramtable.Get()
-	key := params.DataCoordCfg.SegmentIndexSummariesEnabled.Key
-	previous := params.DataCoordCfg.SegmentIndexSummariesEnabled.GetValue()
-	params.Save(key, "true")
-	t.Cleanup(func() { params.Save(key, previous) })
 	commit := mockey.Mock(packed.CommitManifestUpdatesWithResultAsync).Return(packed.ManifestUpdateResult{
 		ManifestPath: packed.MarshalManifestPath(base, 2), HasIndexes: proto.Bool(false),
 	}, nil).Build()
@@ -301,17 +290,15 @@ func TestSummaryColumnReplacementRetractsCompletedAndActiveBuilds(t *testing.T) 
 }
 
 func TestSegmentIndexSummariesPreserveTaskStateAndCompletedBuilds(t *testing.T) {
-	for _, summaryMode := range []bool{false, true} {
-		name := "legacy"
-		if summaryMode {
-			name = "summaries"
+	for _, writeToManifest := range []bool{false, true} {
+		name := "writes disabled"
+		if writeToManifest {
+			name = "writes enabled"
 		}
 		t.Run(name, func(t *testing.T) {
+			meta.WithSegmentIndexManifestWrites(t, writeToManifest)
 			mt, dm, err := NewMemoryMetaWithIndex(t)
 			require.NoError(t, err)
-			if summaryMode {
-				require.NoError(t, dm.IndexMeta.UseSegmentSummaries(mt.MetaStore))
-			}
 			mt.MetaStore.PutSegment(&datapb.SegmentInfo{
 				ID: 3, CollectionID: 1, PartitionID: 2,
 				IndexSummaries: []*datapb.SegmentIndexSummary{
@@ -345,14 +332,10 @@ func TestSegmentIndexSummariesPreserveTaskStateAndCompletedBuilds(t *testing.T) 
 			require.True(t, byBuild[20].IsDeleted)
 			require.True(t, byBuild[20].HasArtifact)
 			require.True(t, byBuild[21].IsDeleted, "task deletion marker wins over the same completed build")
-			if summaryMode {
-				require.Len(t, summaries, 4)
-				require.Equal(t, commonpb.IndexState_Finished, byBuild[19].IndexState)
-				require.True(t, byBuild[19].HasArtifact)
-				require.False(t, byBuild[22].HasArtifact)
-			} else {
-				require.Len(t, summaries, 2)
-			}
+			require.Len(t, summaries, 4)
+			require.Equal(t, commonpb.IndexState_Finished, byBuild[19].IndexState)
+			require.True(t, byBuild[19].HasArtifact)
+			require.False(t, byBuild[22].HasArtifact)
 			byBuild[20].IsDeleted = false
 			record, exists := dm.IndexMeta.GetIndexJob(20)
 			require.True(t, exists)
@@ -360,4 +343,50 @@ func TestSegmentIndexSummariesPreserveTaskStateAndCompletedBuilds(t *testing.T) 
 			require.Equal(t, []string{"task-file"}, record.IndexFileKeys)
 		})
 	}
+}
+
+func TestSummaryOnlyRetirementStagesInventoryAndAccountsAfterCommit(t *testing.T) {
+	mt, dm, err := NewMemoryMetaWithIndex(t)
+	require.NoError(t, err)
+	require.NoError(t, dm.IndexMeta.CreateIndex(t.Context(), &model.Index{CollectionID: 1, IndexID: 10, FieldID: 100}))
+	mt.MetaStore.PutSegment(&datapb.SegmentInfo{
+		ID: 3, CollectionID: 1, PartitionID: 2, State: commonpb.SegmentState_Dropped,
+		IndexSummaries: []*datapb.SegmentIndexSummary{{
+			IndexId: 10, FieldId: 100, BuildId: 19, HasArtifact: true,
+			SerializedSize: 500, MemSize: 800, IndexVersion: 2, VectorEngineVersion: 3, ScalarEngineVersion: 4, IndexType: "HNSW",
+		}},
+	})
+	segment, exists := mt.MetaStore.GetSegment(3)
+	require.True(t, exists)
+	dm.IndexMeta.AccountCopiedIndexes(segment)
+	require.EqualValues(t, 1, dm.IndexMeta.taskCounts.snapshot()[indexTaskStateSlot(commonpb.IndexState_Finished)])
+	require.EqualValues(t, 500, dm.IndexMeta.taskCounts.activeSizes[1])
+	staged, err := dm.IndexMeta.StageSegmentIndexMutation(meta.SegmentIndexMutation{
+		Type: meta.SegmentIndexRemove, SegmentID: 3, BuildID: 19,
+	})
+	require.NoError(t, err)
+	require.Nil(t, staged.Record, "summary inventory must not masquerade as a task record")
+	require.Nil(t, staged.Action, "the completed summary has no catalog task row to delete")
+	require.NotNil(t, staged.Summary)
+	require.True(t, staged.Summary.HasArtifact)
+	require.EqualValues(t, 500, staged.Summary.IndexSerializedSize)
+	require.EqualValues(t, 2, staged.Summary.IndexVersion)
+	require.Equal(t, "HNSW", staged.Summary.IndexType)
+	require.False(t, dm.IndexMeta.HasBuildInfo(19))
+	locks := mt.GetSegmentManifestLocks()
+	locks.Lock(3)
+	defer locks.Unlock(3)
+	failure := mockey.Mock((*datacoord.Catalog).UpdateAtomic).Return(merr.ErrServiceUnavailable).Build()
+	defer failure.UnPatch()
+	require.ErrorIs(t, mt.RetireIndexSummaryLocked(t.Context(), 3, 19), merr.ErrServiceUnavailable)
+	require.Len(t, dm.IndexMeta.GetAllSegmentIndexSummaries(3), 1)
+	require.EqualValues(t, 1, dm.IndexMeta.taskCounts.snapshot()[indexTaskStateSlot(commonpb.IndexState_Finished)])
+	require.EqualValues(t, 500, dm.IndexMeta.taskCounts.activeSizes[1])
+	failure.UnPatch()
+	require.NoError(t, mt.RetireIndexSummaryLocked(t.Context(), 3, 19))
+	require.Empty(t, dm.IndexMeta.GetAllSegmentIndexSummaries(3))
+	require.EqualValues(t, 0, dm.IndexMeta.taskCounts.snapshot()[indexTaskStateSlot(commonpb.IndexState_Finished)])
+	require.Empty(t, dm.IndexMeta.taskCounts.activeSizes)
+	require.NoError(t, mt.RetireIndexSummaryLocked(t.Context(), 3, 19))
+	require.EqualValues(t, 0, dm.IndexMeta.taskCounts.snapshot()[indexTaskStateSlot(commonpb.IndexState_Finished)])
 }

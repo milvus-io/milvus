@@ -42,6 +42,8 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/testutils"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 // dmlAutoLoadWAL records writes in place of the streaming WAL.
@@ -87,7 +89,11 @@ func newDMLAutoLoadEnv(t *testing.T, phase string, autoID bool) *dmlAutoLoadEnv 
 	t.Helper()
 	metacache.MockWriteSchemaForTest(t)
 	node, client := newDQLRetryProxy(t, phase)
-	client.server.retrieved = &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{1, 2, 3}}}}
+	ids := []int64{1, 2, 3}
+	client.server.retrieveResult.Ids = &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: ids}}}
+	client.server.retrieveResult.FieldsData = []*schemapb.FieldData{
+		testutils.GenerateScalarFieldDataWithValue(schemapb.DataType_Int64, "id", 100, ids),
+	}
 
 	cache := node.metaCache.(*MockCache)
 	schema, err := cache.GetCollectionSchema(node.ctx, "db", "collection")
@@ -98,7 +104,6 @@ func newDMLAutoLoadEnv(t *testing.T, phase string, autoID bool) *dmlAutoLoadEnv 
 	cache.EXPECT().GetPartitionID(mock.Anything, "db", "collection", "_default").Return(int64(11), nil).Maybe()
 	chMgr := channelmgr.NewMockChannelsMgr(t)
 	chMgr.EXPECT().GetVChannels(int64(100)).Return([]string{"v0"}, nil).Maybe()
-	chMgr.EXPECT().GetChannels(int64(100)).Return([]string{"p0"}, nil).Maybe()
 	node.chMgr = chMgr
 
 	node.rowIDAllocator = &allocator.IDAllocator{}
@@ -114,6 +119,7 @@ func newDMLAutoLoadEnv(t *testing.T, phase string, autoID bool) *dmlAutoLoadEnv 
 
 	queryPre := mockey.Mock((*queryTask).PreExecute).To(func(qt *queryTask, _ context.Context) error {
 		dql.SetQueryReadSchemaForTest(qt, schema)
+		qt.Limit = typeutil.Unlimited
 		qt.CollectionID = 100
 		return nil
 	}).Build()
@@ -329,7 +335,6 @@ func addReadyDMLCollection(t *testing.T, env *dmlAutoLoadEnv) {
 	cache.EXPECT().GetPartitionID(mock.Anything, "db", "ready", "_default").Return(int64(21), nil).Maybe()
 	chMgr := env.node.chMgr.(*channelmgr.MockChannelsMgr)
 	chMgr.EXPECT().GetVChannels(int64(200)).Return([]string{"v1"}, nil).Maybe()
-	chMgr.EXPECT().GetChannels(int64(200)).Return([]string{"p1"}, nil).Maybe()
 }
 
 func startDMLUpsert(ctx context.Context, env *dmlAutoLoadEnv, collection string, partial bool) <-chan *commonpb.Status {
@@ -431,4 +436,28 @@ func waitDMLQueueIdle(t *testing.T, node *Proxy) {
 		}
 		return false
 	}, time.Second, time.Millisecond)
+}
+
+// QueryCoord marks CollectionNotLoaded as an input error when its own copy of
+// proxy.enableAutoLoad is off. The setting is refreshed per process, so the
+// Proxy may already have it on: its own value decides whether to load.
+func TestShouldRetryDMLLoadIgnoresRemoteInputMark(t *testing.T) {
+	node := &Proxy{}
+	notLoaded := merr.WrapErrCollectionNotLoaded(1)
+	marked := merr.WrapErrAsInputError(notLoaded)
+	t.Cleanup(func() { Params.Reset(Params.ProxyCfg.EnableAutoLoad.Key) })
+
+	require.NoError(t, Params.Save(Params.ProxyCfg.EnableAutoLoad.Key, "true"))
+	require.True(t, node.shouldRetryDMLLoad(notLoaded))
+	require.True(t, node.shouldRetryDMLLoad(marked))
+	require.True(t, node.shouldRetryDMLLoad(merr.Wrap(merr.ErrQueryViewNotReady, "retired")))
+	// an input error other than not-loaded still ends the request
+	require.False(t, node.shouldRetryDMLLoad(merr.WrapErrAsInputError(merr.Wrap(merr.ErrQueryViewNotReady, "retired"))))
+	require.False(t, node.shouldRetryDMLLoad(merr.WrapErrParameterInvalidMsg("bad expr")))
+	require.False(t, node.shouldRetryDMLLoad(merr.Combine(marked, context.Canceled)))
+	require.False(t, node.shouldRetryDMLLoad(nil))
+
+	require.NoError(t, Params.Save(Params.ProxyCfg.EnableAutoLoad.Key, "false"))
+	require.False(t, node.shouldRetryDMLLoad(notLoaded))
+	require.False(t, node.shouldRetryDMLLoad(marked))
 }

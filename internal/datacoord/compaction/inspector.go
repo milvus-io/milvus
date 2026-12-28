@@ -313,6 +313,15 @@ func (c *Inspector) schedule() []ctask.CompactionTask {
 		}
 
 		c.executingGuard.Lock()
+		// A dropped restore may have been dequeued just before cancellation.
+		if t.GetTaskProto().GetType() == datapb.CompactionType_RestoreLevel0DeleteCompaction && c.LookupRestoreJob != nil {
+			job := c.LookupRestoreJob(context.TODO(), t.GetTaskProto().GetTriggerID())
+			if job == nil || job.GetState() == datapb.CopySegmentJobState_CopySegmentJobFailed {
+				c.executingGuard.Unlock()
+				metrics.DataCoordCompactionTaskNum.WithLabelValues(fmt.Sprint(meta.NullNodeID), t.GetTaskProto().GetType().String(), metrics.Pending).Dec()
+				continue
+			}
+		}
 		c.executingTasks[t.GetTaskProto().GetPlanID()] = t
 		c.scheduler.Enqueue(t)
 		mlog.Info(context.TODO(), "compaction task enqueued",
@@ -465,6 +474,43 @@ func (c *Inspector) Stop() {
 	c.stopWg.Wait()
 }
 
+// AbortRestoreCompactions also drains work already handed to the global
+// scheduler. DropVirtualChannel may already have removed the local queue entry.
+func (c *Inspector) AbortRestoreCompactions(ctx context.Context, jobID int64) error {
+	c.queueTasks.RemoveAll(func(t ctask.CompactionTask) bool {
+		plan := t.GetTaskProto()
+		if plan.GetType() != datapb.CompactionType_RestoreLevel0DeleteCompaction || plan.GetTriggerID() != jobID {
+			return false
+		}
+		metrics.DataCoordCompactionTaskNum.WithLabelValues(fmt.Sprint(meta.NullNodeID), plan.GetType().String(), metrics.Pending).Dec()
+		return true
+	})
+	for _, plan := range c.compactionTaskMeta.GetCompactionTasksByTriggerID(jobID) {
+		if plan.GetType() != datapb.CompactionType_RestoreLevel0DeleteCompaction || ctask.IsCompactionTaskCleaned(plan) {
+			continue
+		}
+		id := plan.GetPlanID()
+		c.executingGuard.Lock()
+		if task := c.executingTasks[id]; task != nil {
+			delete(c.executingTasks, id)
+			metrics.DataCoordCompactionTaskNum.WithLabelValues(fmt.Sprint(task.GetTaskProto().GetNodeID()), plan.GetType().String(), metrics.Executing).Dec()
+		}
+		c.executingGuard.Unlock()
+		c.scheduler.AbortAndRemoveTask(id)
+		c.cleaningGuard.Lock()
+		delete(c.cleaningTasks, id)
+		c.cleaningGuard.Unlock()
+		plan.State = datapb.CompactionTaskState_cleaned
+		plan.TerminalState = datapb.CompactionTaskState_failed
+		plan.FailReason = "restore target dropped"
+		if err := c.compactionTaskMeta.SaveCompactionTask(ctx, plan); err != nil {
+			return err
+		}
+		c.meta.SetSegmentsCompacting(ctx, plan.GetInputSegments(), false)
+	}
+	return nil
+}
+
 func (c *Inspector) RemoveTasksByChannel(channel string) {
 	mlog.Info(context.TODO(), "removing tasks by channel", mlog.String("channel", channel))
 	c.queueTasks.RemoveAll(func(task ctask.CompactionTask) bool {
@@ -532,42 +578,81 @@ func (c *Inspector) getCompactionTask(planID int64) ctask.CompactionTask {
 	return t
 }
 
+type contextCompactionEnqueuer interface {
+	EnqueueCompactionWithContext(ctx context.Context, task *datapb.CompactionTask) error
+}
+
+func enqueueCompaction(ctx context.Context, inspector CompactionInspector, task *datapb.CompactionTask) error {
+	// A truncate or snapshot may have started since the policy selected the inputs.
+	// Single-segment sorts and schema rewrites can be prerequisites of earlier DDL.
+	switch task.GetType() {
+	case datapb.CompactionType_MixCompaction, datapb.CompactionType_Level0DeleteCompaction, datapb.CompactionType_ClusteringCompaction:
+		if policy.HasPendingTruncateOrSnapshot(task.GetCollectionID()) {
+			return merr.WrapErrCompactionPlanConflict("collection has a pending truncate or snapshot")
+		}
+	}
+	if enqueuer, ok := inspector.(contextCompactionEnqueuer); ok {
+		return enqueuer.EnqueueCompactionWithContext(ctx, task)
+	}
+	return inspector.EnqueueCompaction(task)
+}
+
 func (c *Inspector) EnqueueCompaction(task *datapb.CompactionTask) error {
+	return c.EnqueueCompactionWithContext(context.Background(), task)
+}
+
+func (c *Inspector) EnqueueCompactionWithContext(ctx context.Context, task *datapb.CompactionTask) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	log := mlog.With(mlog.Int64("planID", task.GetPlanID()), mlog.Int64("triggerID", task.GetTriggerID()), mlog.FieldCollectionID(task.GetCollectionID()), mlog.String("type", task.GetType().String()))
 	t, err := c.admitCompactionTask(task)
 	if err != nil {
 		// Conflict is normal
 		if errors.Is(err, merr.ErrCompactionPlanConflict) {
-			log.RatedInfo(context.TODO(), rate.Limit(60), "Failed to create compaction task, compaction plan conflict", mlog.Err(err))
+			log.RatedInfo(ctx, rate.Limit(60), "Failed to create compaction task, compaction plan conflict", mlog.Err(err))
 		} else {
-			log.Warn(context.TODO(), "Failed to create compaction task, unable to create compaction task", mlog.Err(err))
+			log.Warn(ctx, "Failed to create compaction task, unable to create compaction task", mlog.Err(err))
 		}
 		return err
 	}
 
-	taskCreateTS, err := c.allocator.AllocTimestamp(context.TODO())
+	taskCreateTS, err := c.allocator.AllocTimestamp(ctx)
 	if err != nil {
-		c.meta.SetSegmentsCompacting(context.TODO(), t.GetTaskProto().GetInputSegments(), false)
-		log.Warn(context.TODO(), "Failed to enqueue compaction task, unable to allocate task create timestamp", mlog.Err(err))
+		c.meta.SetSegmentsCompacting(context.Background(), t.GetTaskProto().GetInputSegments(), false)
+		log.Warn(ctx, "Failed to enqueue compaction task, unable to allocate task create timestamp", mlog.Err(err))
 		return err
 	}
 	startTime := tsoutil.PhysicalTime(taskCreateTS).Unix()
 	t.SetTask(t.ShadowClone(ctask.SetStartTime(startTime), ctask.SetCreateTs(taskCreateTS)))
-	err = t.SaveTaskMeta()
+	if err := ctx.Err(); err != nil {
+		c.meta.SetSegmentsCompacting(context.Background(), t.GetTaskProto().GetInputSegments(), false)
+		return err
+	}
+	err = c.compactionTaskMeta.SaveCompactionTask(ctx, t.GetTaskProto())
 	if err != nil {
-		c.meta.SetSegmentsCompacting(context.TODO(), t.GetTaskProto().GetInputSegments(), false)
-		log.Warn(context.TODO(), "Failed to enqueue compaction task, unable to save task meta", mlog.Err(err))
+		if ctx.Err() != nil {
+			if dropErr := c.compactionTaskMeta.DropCompactionTask(context.Background(), t.GetTaskProto()); dropErr != nil {
+				log.Warn(ctx, "failed to drop compaction task meta after canceled save", mlog.Err(dropErr))
+			}
+		}
+		c.meta.SetSegmentsCompacting(context.Background(), t.GetTaskProto().GetInputSegments(), false)
+		log.Warn(ctx, "Failed to enqueue compaction task, unable to save task meta", mlog.Err(err))
 		return err
 	}
 	if err = c.submitTask(t); err != nil {
-		log.Warn(context.TODO(), "submit compaction task failed", mlog.Err(err))
+		log.Warn(ctx, "submit compaction task failed", mlog.Err(err))
+		if dropErr := c.compactionTaskMeta.DropCompactionTask(context.Background(), t.GetTaskProto()); dropErr != nil {
+			log.Warn(ctx, "failed to drop compaction task meta after submit failure", mlog.Err(dropErr))
+		}
+		c.compactionTaskMeta.RemoveTaskStats(t.GetTaskProto().GetPlanID())
 		c.meta.SetSegmentsCompacting(context.Background(), t.GetTaskProto().GetInputSegments(), false)
 		return err
 	}
 	// After the queue accepted it: a full queue makes the trigger plan the
 	// same compaction again on its next tick.
 	recordCompactionType(task.GetType())
-	log.Info(context.TODO(), "Compaction plan submitted")
+	log.Info(ctx, "Compaction plan submitted")
 	return nil
 }
 
@@ -596,6 +681,15 @@ func (c *Inspector) newCompactionTask(t *datapb.CompactionTask) (ctask.Compactio
 // recovery path and must never be re-stamped or have its reservations rolled back
 // by EnqueueCompaction's new-task failure handling.
 func (c *Inspector) admitCompactionTask(t *datapb.CompactionTask) (ctask.CompactionTask, error) {
+	// A visible sort changes the segment ID and clears CommitTimestamp.
+	// Recheck at admission in case a snapshot started after policy selection.
+	if t.GetType() == datapb.CompactionType_SortCompaction && policy.HasPendingSnapshot(t.GetCollectionID()) {
+		for _, seg := range c.meta.GetSegmentInfos(t.GetInputSegments()) {
+			if !seg.GetIsInvisible() && !seg.GetIsImporting() {
+				return nil, merr.WrapErrCompactionPlanConflict("collection has a pending snapshot")
+			}
+		}
+	}
 	task, err := c.newCompactionTask(t)
 	if err != nil {
 		return nil, err

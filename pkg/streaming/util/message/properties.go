@@ -11,6 +11,7 @@ const (
 	messageLastConfirmedIDSameWithMessageID = "_lcs" // message last confirmed message id is the same with message id.
 	messageVChannel                         = "_vc"  // message virtual channel.
 	messageBroadcastHeader                  = "_bh"  // message broadcast header.
+	messageBodyFormat                       = "_bf"  // Payload framing version.
 	messageHeader                           = "_h"   // specialized message header.
 	messageTxnContext                       = "_tx"  // transaction context.
 	messageCipherHeader                     = "_ch"  // message cipher header.
@@ -23,6 +24,7 @@ const (
 	messageChunkIndex                       = "_ci"  // payload chunk index (0-based) of a chunked WAL record.
 	messageChunkTotal                       = "_ct"  // total chunk count of a chunked WAL record.
 	messageIdempotencyKey                   = "_ik"  // scoped idempotency key of an idempotent write, see `IdempotencyKey`.
+	messageSplitTarget                      = "_st"  // split target routing header during PreparingSplit, see `SplitTarget`.
 )
 
 var (

@@ -28,7 +28,7 @@
 #include "folly/coro/WithCancellation.h"
 #include "milvus-storage/common/extend_status.h"
 #include "segcore/storagev2translator/AsyncLoadException.h"
-#include "storage/AsyncLoadExecutor.h"
+#include "storage/LoadScheduling.h"
 #include "storage/EntryStreamUtils.h"
 
 namespace milvus::segcore::storagev2translator {
@@ -58,7 +58,7 @@ OpenOneChunkReaderAsync(
     const std::shared_ptr<milvus_storage::api::Reader>& reader,
     const size_t request_index,
     ChunkReaderOpenSpec spec,
-    const proto::common::LoadPriority priority) {
+    const LoadSchedulingPriority priority) {
     const auto& cancellation_token =
         co_await folly::coro::co_current_cancellation_token;
     CheckOpenCancellation(
@@ -99,7 +99,7 @@ OpenChunkReadersAsyncImpl(const int64_t segment_id,
                           std::shared_ptr<milvus_storage::api::Reader> reader,
                           std::vector<ChunkReaderOpenSpec> specs,
                           folly::CancellationToken context_cancellation_token,
-                          const proto::common::LoadPriority priority) {
+                          const LoadSchedulingPriority priority) {
     const auto caller_cancellation_token =
         co_await folly::coro::co_current_cancellation_token;
     const auto cancellation_token = folly::cancellation_token_merge(
@@ -153,8 +153,10 @@ OpenChunkReadersAsync(const milvus::OpContext* ctx,
                       std::vector<ChunkReaderOpenSpec> specs,
                       AsyncChunkReaderOpenOptions options) {
     try {
-        auto executor = storage::ResolveAsyncLoadExecutor(
-            std::move(options.executor), options.load_priority);
+        const auto priority = storage::ResolveLoadSchedulingPriority(
+            options.executor.get(), options.load_priority, ctx);
+        auto executor = storage::ResolveLoadExecutor(
+            std::move(options.executor), priority, ctx ? ctx->sequence_id : 0);
         const auto context_cancellation_token =
             ctx ? ctx->cancellation_token : folly::CancellationToken{};
         return detail::ClassifyAsyncLoadExceptions(OpenChunkReadersOnExecutor(
@@ -163,7 +165,7 @@ OpenChunkReadersAsync(const milvus::OpContext* ctx,
                                       std::move(reader),
                                       std::move(specs),
                                       context_cancellation_token,
-                                      options.load_priority)));
+                                      priority)));
     } catch (...) {
         detail::RethrowAsyncLoadException();
     }

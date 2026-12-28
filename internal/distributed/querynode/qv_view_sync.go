@@ -8,6 +8,7 @@ import (
 	"google.golang.org/grpc"
 
 	"github.com/milvus-io/milvus/internal/distributed/streaming"
+	"github.com/milvus-io/milvus/internal/querynodev2/pkoracle"
 	"github.com/milvus-io/milvus/internal/querynodev2/qnview"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal"
 	"github.com/milvus-io/milvus/internal/types"
@@ -21,9 +22,9 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/syncutil"
 )
 
-func registerQueryViewSyncHandler(grpcServer *grpc.Server, queryViewHandler *qnview.QNQueryViewHandler) {
+func registerQueryViewSyncHandler(grpcServer *grpc.Server, queryViewHandler *qnview.QNQueryViewHandler, options ...handler.SyncServerOption) {
 	viewpb.RegisterViewSyncServiceServer(grpcServer, &queryNodeViewSyncServer{
-		ViewSyncServer: handler.NewViewSyncServer(queryViewHandler),
+		ViewSyncServer: handler.NewViewSyncServer(queryViewHandler, options...),
 		closing:        queryViewHandler.Closing(),
 	})
 }
@@ -49,7 +50,9 @@ type lazyQNSegmentManager struct {
 func (m *lazyQNSegmentManager) Acquire(req qnview.AcquireSegments) {
 	manager := m.get()
 	if manager == nil {
-		m.submitCallback(req.OnUnrecoverable)
+		if req.OnUnrecoverable != nil {
+			m.submitCallback(func() { req.OnUnrecoverable() })
+		}
 		return
 	}
 	manager.Acquire(req)
@@ -69,6 +72,7 @@ func (m *lazyQNSegmentManager) Release(req qnview.ReleaseSegments) {
 func (m *lazyQNSegmentManager) Close() {
 	m.mu.Lock()
 	manager := m.manager
+	m.manager, m.build = nil, nil
 	m.mu.Unlock()
 	if manager != nil {
 		manager.Close()
@@ -89,6 +93,13 @@ type queryNodeTaskFunc func(context.Context) error
 
 func (f queryNodeTaskFunc) Execute(ctx context.Context) error {
 	return f(ctx)
+}
+
+func (m *lazyQNSegmentManager) SealedPKCandidates(key qviews.QueryViewKey, partitions []*viewpb.QueryViewOfPartition) []pkoracle.PKFilterTarget {
+	if manager := m.get(); manager != nil {
+		return manager.SealedPKCandidates(key, partitions)
+	}
+	return nil
 }
 
 func (m *lazyQNSegmentManager) AcquireSealedSegmentHandles(ctx context.Context, key qviews.QueryViewKey, view *viewpb.QueryViewOfQueryNode, timetick uint64) ([]qnview.SealedSegmentHandle, error) {

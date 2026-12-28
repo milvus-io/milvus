@@ -40,6 +40,7 @@
 
 #include "folly/CancellationToken.h"
 #include "folly/ScopeGuard.h"
+#include "cachinglayer/LoadAdmissionController.h"
 #include "common/Common.h"
 #include "common/EasyAssert.h"
 #include "common/Utils.h"
@@ -50,12 +51,16 @@
 #include "storage/IndexEntryEncryptedLocalWriter.h"
 #include "storage/IndexEntryReader.h"
 #include "storage/EntryStreamUtils.h"
+#include "storage/LocalChunkManager.h"
+#include "storage/MemFileManagerImpl.h"
 #include "storage/PluginLoader.h"
 #include "storage/RemoteInputStream.h"
 #include "storage/RemoteOutputStream.h"
 #include "storage/ThreadPools.h"
 
 using namespace milvus::storage;
+using milvus::LoadSchedulingPriority;
+using milvus::cachinglayer::LoadAdmissionController;
 
 namespace {
 
@@ -201,6 +206,21 @@ class MockCipherPlugin : public plugin::ICipherPlugin {
         return std::make_shared<MockDecryptor>(static_cast<uint8_t>(edek[0]));
     }
 
+    std::pair<std::shared_ptr<plugin::IEncryptor>, std::string>
+    GetEncryptorForKeyset(int64_t ez_id,
+                          int64_t coll_id,
+                          const std::string&) override {
+        return GetEncryptor(ez_id, coll_id);
+    }
+
+    std::shared_ptr<plugin::IDecryptor>
+    GetDecryptorForKeyset(int64_t ez_id,
+                          int64_t coll_id,
+                          const std::string&,
+                          const std::string& edek) const override {
+        return GetDecryptor(ez_id, coll_id, edek);
+    }
+
  private:
     mutable std::atomic<uint32_t> next_key_{0};
 };
@@ -247,6 +267,21 @@ class ExpandingMockCipherPlugin : public plugin::ICipherPlugin {
     std::shared_ptr<plugin::IDecryptor>
     GetDecryptor(int64_t, int64_t, const std::string&) const override {
         return nullptr;
+    }
+
+    std::pair<std::shared_ptr<plugin::IEncryptor>, std::string>
+    GetEncryptorForKeyset(int64_t ez_id,
+                          int64_t coll_id,
+                          const std::string&) override {
+        return GetEncryptor(ez_id, coll_id);
+    }
+
+    std::shared_ptr<plugin::IDecryptor>
+    GetDecryptorForKeyset(int64_t ez_id,
+                          int64_t coll_id,
+                          const std::string&,
+                          const std::string& safe_key) const override {
+        return GetDecryptor(ez_id, coll_id, safe_key);
     }
 };
 
@@ -544,6 +579,7 @@ TEST_F(IndexEntryWriterV3Test, SmallMemoryEntryRoundtrip) {
     {
         auto output = CreateOutputStream(file_path);
         IndexEntryDirectStreamWriter writer(output);
+        EXPECT_EQ(writer.IsEncrypted(), std::optional<bool>(false));
         writer.WriteEntry("small_entry", data.data(), data.size());
         writer.Finish();
     }
@@ -1171,6 +1207,138 @@ class IndexEntryEncryptedV3Test : public IndexEntryWriterV3Test {
     std::shared_ptr<MockCipherPlugin> mock_cipher_;
 };
 
+TEST_F(IndexEntryEncryptedV3Test, UnifiedWriterRequiresCipherPlugin) {
+    auto& loader = PluginLoader::GetInstance();
+    FileManagerContext context({100, 2, 3, 101},
+                               {3, 101, 1000, 1},
+                               std::make_shared<LocalChunkManager>("remote"),
+                               fs_);
+    context.set_plugin_context(
+        loader.registerCipherPluginContext(1, 100, "key"));
+    MemFileManagerImpl manager(context);
+    loader.unregisterPluginForTest("CipherPlugin");
+
+    for (bool is_index : {true, false}) {
+        const auto prefix = is_index ? manager.GetRemoteIndexObjectPrefix()
+                                     : manager.GetRemoteTextLogPrefix();
+        try {
+            manager.CreateIndexEntryWriterUnified(kV3FilePath, is_index);
+            ADD_FAILURE() << "opened a plaintext writer for an encrypted index";
+        } catch (const milvus::SegcoreError& e) {
+            EXPECT_EQ(e.get_error_code(), milvus::ErrorCode::ConfigInvalid);
+        }
+        auto info = fs_->GetFileInfo(prefix + "/" + kV3FilePath);
+        ASSERT_TRUE(info.ok());
+        EXPECT_EQ(info.ValueOrDie().type(), arrow::fs::FileType::NotFound);
+    }
+}
+
+TEST_F(IndexEntryEncryptedV3Test, UnifiedWriterRoundtrip) {
+    constexpr int64_t kEzId = 1;
+    FileManagerContext context({100, 2, 3, 101},
+                               {3, 101, 1000, 1},
+                               std::make_shared<LocalChunkManager>("remote"),
+                               fs_);
+    const auto data = GeneratePattern(1024);
+    for (bool encrypted : {false, true}) {
+        const auto path =
+            kV3FilePath + (encrypted ? "_unified_encrypted" : "_unified_plain");
+        if (encrypted) {
+            context.set_plugin_context(
+                PluginLoader::GetInstance().registerCipherPluginContext(
+                    kEzId, 100, "key"));
+        }
+        MemFileManagerImpl manager(context);
+        const auto prefix = manager.GetRemoteIndexObjectPrefix();
+        ASSERT_TRUE(fs_->CreateDir(prefix, true).ok());
+        auto writer = manager.CreateIndexEntryWriterUnified(path);
+        EXPECT_EQ(dynamic_cast<IndexEntryEncryptedLocalWriter*>(writer.get()) !=
+                      nullptr,
+                  encrypted);
+        writer->WriteEntry("data", data.data(), data.size());
+        writer->Finish();
+        auto input = manager.OpenInputStream(path);
+        const auto encryption =
+            ReadIndexEntryDirectory(input, input->Size(), {}).second;
+        ASSERT_EQ(encryption.has_value(), encrypted);
+        if (encrypted) {
+            EXPECT_EQ(encryption->ez_id, kEzId);
+            EXPECT_FALSE(encryption->edek.empty());
+        }
+        auto reader = IndexEntryReader::Open(input, input->Size(), 100);
+        EXPECT_EQ(reader->ReadEntry("data").data, data);
+    }
+}
+
+TEST_F(IndexEntryEncryptedV3Test, EncryptedDirectorySliceBounds) {
+    const auto path = kV3FilePath + "_bounds";
+    const auto data = GeneratePattern(kStreamSliceAlignment + 1);
+    {
+        IndexEntryEncryptedLocalWriter writer(path,
+                                              fs_,
+                                              mock_cipher_,
+                                              1,
+                                              100,
+                                              GetRootPath(),
+                                              kStreamSliceAlignment);
+        writer.WriteEntry("data", data.data(), data.size());
+        writer.Finish();
+    }
+    // The first data slice starts at zero and the last meta slice ends
+    // exactly at the directory. Both endpoints are valid.
+    VerifyEncryptedEntry(path, "data", data.size());
+    auto input = CreateInputStream(path);
+    EXPECT_NO_THROW(ReadIndexEntryDirectory(input, input->Size(), {}));
+    std::vector<uint8_t> bytes(input->Size());
+    ASSERT_EQ(input->ReadAt(bytes.data(), 0, bytes.size()), bytes.size());
+    input.reset();
+
+    auto* footer = bytes.data() + bytes.size() - MILVUS_V3_FOOTER_SIZE;
+    uint32_t dir_size;
+    std::memcpy(&dir_size, footer + 28, sizeof(dir_size));
+    auto* dir = footer - dir_size;
+    const uint64_t region = dir - bytes.data() - MILVUS_V3_MAGIC_SIZE;
+    auto directory = nlohmann::json::parse(dir, footer);
+    auto& slices = directory.at("entries").at(0).at("slices");
+    ASSERT_EQ(slices.size(), 2);
+
+    // Mutate a non-meta slice. Open must reject it before any payload read.
+    const auto expect_broken = [](auto read) {
+        try {
+            read();
+            ADD_FAILURE() << "accepted an invalid encrypted slice";
+        } catch (const milvus::SegcoreError& e) {
+            EXPECT_EQ(e.get_error_code(), milvus::ErrorCode::DataFormatBroken);
+        }
+    };
+    constexpr auto max = std::numeric_limits<uint64_t>::max();
+    for (const auto& slice : {SliceMeta{0, 0},
+                              SliceMeta{region, 1},
+                              SliceMeta{region - 1, 2},
+                              SliceMeta{region + 1, 1},
+                              SliceMeta{max, 2},
+                              SliceMeta{1, max}}) {
+        SCOPED_TRACE(::testing::Message() << slice.offset << "+" << slice.size);
+        slices.back() = {{"offset", slice.offset}, {"size", slice.size}};
+        const auto json = directory.dump();
+        dir_size = static_cast<uint32_t>(json.size());
+        std::memcpy(footer + 28, &dir_size, sizeof(dir_size));
+        auto output = CreateOutputStream(path);
+        output->Write(bytes.data(), dir - bytes.data());
+        output->Write(json.data(), json.size());
+        output->Write(footer, MILVUS_V3_FOOTER_SIZE);
+        output->Close();
+
+        const auto size = GetFileSize(path);
+        expect_broken([&] {
+            IndexEntryReader::Open(CreateInputStream(path), size, 100);
+        });
+        expect_broken([&] {
+            ReadIndexEntryDirectory(CreateInputStream(path), size, {});
+        });
+    }
+}
+
 TEST_F(IndexEntryEncryptedV3Test, EncryptedSmallEntryRoundtrip) {
     const std::string file_path = kV3FilePath + "_enc_small";
     const size_t entry_size = 1024;
@@ -1187,6 +1355,7 @@ TEST_F(IndexEntryEncryptedV3Test, EncryptedSmallEntryRoundtrip) {
                                               /*collection_id=*/100,
                                               GetRootPath(),
                                               slice_size);
+        EXPECT_EQ(writer.IsEncrypted(), std::optional<bool>(true));
         writer.WriteEntry("enc_entry", data.data(), data.size());
         writer.Finish();
     }
@@ -1746,9 +1915,11 @@ TEST_F(IndexEntryWriterV3Test, ReadEntryStreamMatchesReadEntry) {
 
 TEST_F(IndexEntryWriterV3Test, ReadEntryStreamToFileWritesEntry) {
     const auto previous_mode = FileWriter::GetMode();
-    auto restore =
-        folly::makeGuard([&] { FileWriter::SetMode(previous_mode); });
-    FileWriter::SetMode(FileWriter::WriteMode::DIRECT);
+    auto restore = folly::makeGuard([&] {
+        FileWriter::Configure(previous_mode, FileWriter::GetBufferSize());
+    });
+    FileWriter::Configure(FileWriter::WriteMode::DIRECT,
+                          FileWriter::GetBufferSize());
     const std::string file_path = kV3FilePath + "_stream_to_file";
     const size_t entry_size = 3 * 1024 * 1024 + 19;
     auto data = GeneratePattern(entry_size);
@@ -1853,7 +2024,7 @@ TEST_F(IndexEntryWriterV3Test,
     auto& budget = LoadAdmissionController::GetInstance();
     auto old_capacity = budget.CapacityBytes();
     budget.SetCapacityBytes(2 * entry_size);
-    budget.Acquire({entry_size, 1}, LoadAdmissionPriority::High);
+    budget.Acquire({entry_size, 1}, LoadSchedulingPriority::High);
     bool budget_held = true;
     auto budget_cleanup = folly::makeGuard([&]() {
         if (budget_held) {
@@ -1964,7 +2135,7 @@ class IndexEntryStreamAdmissionTest
     ExpectReservationReleased() {
         auto& admission = LoadAdmissionController::GetInstance();
         const bool acquired =
-            admission.TryAcquire({1, 1}, LoadAdmissionPriority::High);
+            admission.TryAcquire({1, 1}, LoadSchedulingPriority::High);
         EXPECT_TRUE(acquired);
         if (acquired) {
             admission.Release({1, 1});
@@ -2187,7 +2358,7 @@ TEST_F(IndexEntryWriterV3Test, ReadEntryStreamCancellationWhileWaitingBudget) {
     const auto old_slots = budget.CapacitySlots();
     budget.SetCapacityBytes(0);
     budget.SetCapacitySlots(1);
-    budget.Acquire({slice_size, 1}, LoadAdmissionPriority::High);
+    budget.Acquire({slice_size, 1}, LoadSchedulingPriority::High);
     auto cleanup =
         folly::makeGuard([&budget, old_capacity, old_slots, slice_size]() {
             budget.Release({slice_size, 1});
@@ -2251,9 +2422,11 @@ TEST_F(IndexEntryWriterV3Test, GetEntrySize) {
 // loop cannot reach future.get() until the worker releases that reservation.
 TEST_F(IndexEntryEncryptedV3Test, PositionedConsumerReleasesBeforeFutureGet) {
     const auto previous_mode = FileWriter::GetMode();
-    auto restore_mode =
-        folly::makeGuard([&] { FileWriter::SetMode(previous_mode); });
-    FileWriter::SetMode(FileWriter::WriteMode::DIRECT);
+    auto restore_mode = folly::makeGuard([&] {
+        FileWriter::Configure(previous_mode, FileWriter::GetBufferSize());
+    });
+    FileWriter::Configure(FileWriter::WriteMode::DIRECT,
+                          FileWriter::GetBufferSize());
     auto& budget = LoadAdmissionController::GetInstance();
     const auto previous = budget.CapacityBytes();
     auto restore = folly::makeGuard([&] { budget.SetCapacityBytes(previous); });
@@ -2425,9 +2598,11 @@ TEST_F(IndexEntryWriterV3Test, PositionedConsumerShortReadDrains) {
 TEST_F(IndexEntryWriterV3Test,
        PositionedConsumerPreservesUnalignedConcatenation) {
     const auto previous_mode = FileWriter::GetMode();
-    auto restore =
-        folly::makeGuard([&] { FileWriter::SetMode(previous_mode); });
-    FileWriter::SetMode(FileWriter::WriteMode::DIRECT);
+    auto restore = folly::makeGuard([&] {
+        FileWriter::Configure(previous_mode, FileWriter::GetBufferSize());
+    });
+    FileWriter::Configure(FileWriter::WriteMode::DIRECT,
+                          FileWriter::GetBufferSize());
     const auto path = kV3FilePath + "_positioned_concat";
     const auto first = GeneratePattern(kMinStreamSliceSize + 1);
     const auto second = GeneratePattern(997);
@@ -2581,7 +2756,7 @@ TEST_F(IndexEntryWriterV3Test, AsyncStreamAdmissionLeavesCallerResponsive) {
     for (bool positioned : {false, true}) {
         SCOPED_TRACE(positioned);
         folly::CancellationSource cancel;
-        budget.Acquire({0, 1}, LoadAdmissionPriority::High);
+        budget.Acquire({0, 1}, LoadSchedulingPriority::High);
         bool held = true;
         std::atomic<size_t> callbacks{0};
         auto task =
@@ -2718,4 +2893,16 @@ TEST_F(IndexEntryWriterV3Test, PrecancelledStreamFilePreservesExistingTarget) {
                              std::istreambuf_iterator<char>()};
     EXPECT_EQ(actual, original);
     ::unlink(target.c_str());
+}
+
+TEST(IndexEntryFooterSizeTest, RejectsSizesBeyondUint32Field) {
+    constexpr size_t kMax = std::numeric_limits<uint32_t>::max();
+    EXPECT_EQ(ToV3FooterSize(0, "meta"), 0U);
+    EXPECT_EQ(ToV3FooterSize(kMax, "meta"), kMax);
+    try {
+        static_cast<void>(ToV3FooterSize(kMax + 1, "directory"));
+        ADD_FAILURE() << "footer size beyond uint32 was accepted";
+    } catch (const milvus::SegcoreError& e) {
+        EXPECT_EQ(e.get_error_code(), milvus::ErrorCode::Unsupported);
+    }
 }

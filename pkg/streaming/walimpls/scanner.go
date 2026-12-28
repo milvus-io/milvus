@@ -15,6 +15,11 @@ type ReadOption struct {
 	ReadAheadBufferSize int
 	// DeliverPolicy sets the deliver policy of the reader.
 	DeliverPolicy options.DeliverPolicy
+	// VerifyStartPosition requests that compound scanners (such as autowalimpls)
+	// verify that the initial start position and every cross-WAL AlterWAL target
+	// anchor are still intact (or exactly inclusively truncated), failing with
+	// ErrReplayStartTruncated instead of silently skipping truncated prefixes.
+	VerifyStartPosition bool
 }
 
 // ScannerImpls is the interface for reading records from the wal.

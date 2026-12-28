@@ -101,10 +101,6 @@ func InitSegcore(nodeID int64) error {
 	cGpuMemoryPoolMaxSize := C.uint32_t(paramtable.Get().GpuConfig.MaxSize.GetAsUint32())
 	C.SegcoreSetKnowhereGpuMemoryPoolSize(cGpuMemoryPoolInitSize, cGpuMemoryPoolMaxSize)
 
-	if err := initcore.InitS3CrtQueueSizes(paramtable.Get()); err != nil {
-		return err
-	}
-
 	// Apply Arrow parquet reader range-coalescing config (hole/range size limits).
 	if err := initcore.InitArrowReaderConfig(paramtable.Get()); err != nil {
 		return err
@@ -125,9 +121,6 @@ func InitSegcore(nodeID int64) error {
 		return err
 	}
 
-	// Apply milvus-storage reader concurrency config: the global reader
-	// thread pool (chunk/file-level fan-out) and the index-build read
-	// window (row groups prefetched in parallel per round).
 	if err := initcore.InitLoonReaderConfig(paramtable.Get()); err != nil {
 		return err
 	}

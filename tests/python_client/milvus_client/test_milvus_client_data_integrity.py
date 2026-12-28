@@ -10,10 +10,12 @@ from contextlib import contextmanager
 
 import numpy as np
 import pytest
+import requests
 from base.client_v2_base import TestMilvusClientV2Base
 from common import common_func as cf
 from common import common_type as ct
 from common.common_type import CaseLabel
+from common.compaction_utils import expected_pk_policy, is_milvus_30, strict_pk_snapshot
 from pymilvus import BulkInsertState, DataType, DefaultConfig, FieldSchema, Function, FunctionType, MilvusException
 from pymilvus.bulk_writer import BulkFileType, RemoteBulkWriter
 from utils.etcd_config import MilvusEtcdConfigController
@@ -2108,7 +2110,8 @@ def _snapshot_compaction_integrity_segments(segments):
         segment.segment_id: {
             "segment_id": segment.segment_id,
             "state": segment.state_name,
-            "level": getattr(segment, "level_name", None),
+            "level": segment.level_name,
+            "node_ids": tuple(sorted(getattr(segment, "node_ids", ()))),
             "num_rows": segment.num_rows,
             "is_sorted": segment.is_sorted,
             "storage_version": segment.storage_version,
@@ -2181,16 +2184,21 @@ def _compaction_integrity_descendants(segment_id, children):
     return descendants
 
 
+def _compaction_integrity_children(checkpoint):
+    children = {}
+    for target_id, segment in checkpoint["all"].items():
+        for source_id in segment["compaction_from"]:
+            children.setdefault(source_id, set()).add(target_id)
+    return children
+
+
 def _compaction_integrity_task_reaches_active_frontier(task, checkpoint):
     active_segment_ids = set(checkpoint["active"])
     target_segment_ids = set(task["targets"])
     if target_segment_ids.intersection(active_segment_ids):
         return True
 
-    children = {}
-    for target_id, segment in checkpoint["all"].items():
-        for source_id in segment["compaction_from"]:
-            children.setdefault(source_id, set()).add(target_id)
+    children = _compaction_integrity_children(checkpoint)
     return any(
         _compaction_integrity_descendants(target_id, children).intersection(active_segment_ids)
         for target_id in target_segment_ids
@@ -2208,17 +2216,44 @@ def _compaction_integrity_new_roots(before_checkpoint, after_checkpoint):
 
 
 def _compaction_integrity_participating_roots(after_checkpoint, new_roots, round_edges):
-    children = {}
-    for target_id, target in after_checkpoint["all"].items():
-        for source_id in target["compaction_from"]:
-            children.setdefault(source_id, set()).add(target_id)
-
+    children = _compaction_integrity_children(after_checkpoint)
     edge_sources = {source_id for source_id, _ in round_edges}
     return {
         root_id
         for root_id in new_roots
         if ({root_id} | _compaction_integrity_descendants(root_id, children)).intersection(edge_sources)
     }
+
+
+def _assert_sorted_import(before, ingress):
+    # Check before manual Mix can hide an unsorted import behind its own output.
+    roots = _compaction_integrity_new_roots(before, ingress)
+    assert roots, "import produced no new input segment"
+    # An automatic Mix may have already replaced sorted inputs. Check each
+    # branch at its first successful Mix, or at the active segment if none.
+    # The shared checkpoint independently enforces PK readiness on Mix outputs.
+    if roots.difference(ingress["active"]):
+        _assert_compaction_integrity_graph_transition(before, ingress)
+    mixes = _compaction_integrity_successful_new_tasks(before, ingress, "MixCompaction")
+    mix_edges = {(src, dst) for task in mixes.values() for src in task["sources"] for dst in task["targets"]}
+    children = _compaction_integrity_children(ingress)
+    pending = list(roots)
+    visited = set()
+    required = set()
+    while pending:
+        sid = pending.pop()
+        if sid in visited:
+            continue
+        visited.add(sid)
+        if sid in ingress["active"]:
+            required.add(sid)
+        for child in children.get(sid, ()):
+            if (sid, child) in mix_edges:
+                required.add(sid)
+            else:
+                pending.append(child)
+    unsorted = sorted(sid for sid in required if not ingress["all"][sid]["is_sorted"])
+    assert not unsorted, f"unsorted import segments: {unsorted}"
 
 
 def _assert_compaction_integrity_graph_transition(
@@ -2312,6 +2347,47 @@ def _compaction_integrity_timeout_kwargs(remaining_timeout, deadline=None):
     return {"timeout": remaining}
 
 
+def _active_pk_ready(active, collection_id, policy, timeout):
+    """Use the configured DC policy. Older sorted segments need no management API."""
+    if policy == "none" or not active:
+        return True
+    unsorted = {sid for sid, segment in active.items() if not segment["is_sorted"]}
+    if policy == "sorted":
+        return not unsorted
+    required = set(active) if policy == "pk_indexed" else unsorted
+    if not required:
+        return True
+    # pk_lookup_ready is policy-dependent. A sorted segment under "either"
+    # and every segment under "none" may be ready without a system index.
+    try:
+        deadline = time.monotonic() + timeout
+        snapshot = strict_pk_snapshot(collection_id, required, deadline, expected_policy=policy)
+    except (requests.RequestException, KeyError, TypeError, ValueError) as exc:
+        status = getattr(getattr(exc, "response", None), "status_code", None)
+        pytest.fail(
+            f"BLOCKED PK readiness for collection {collection_id}, policy={policy}, "
+            f"{type(exc).__name__}, HTTP status={status}. Check MILVUS_MANAGEMENT_URI "
+            "and the MixCoord endpoint MILVUS_MIXCOORD_MANAGEMENT_URI.",
+            pytrace=False,
+        )
+    for sid in required:
+        active[sid]["pk_lookup_ready"] = snapshot.get(sid)
+    return all(snapshot.get(sid) is True for sid in required)
+
+
+def _physical_segments(segments, *, legacy_version_source=None):
+    # State names differ between DC and QN. These sealed properties must agree.
+    result = []
+    for sid, segment in segments.items():
+        version = segment["storage_version"]
+        if version == 0 and legacy_version_source is not None and sid in legacy_version_source:
+            version = legacy_version_source[sid]["storage_version"]
+        result.append(
+            (sid, segment["level"], segment["num_rows"], segment["partition_id"], segment["is_sorted"], version)
+        )
+    return tuple(sorted(result))
+
+
 def _wait_for_compaction_integrity_checkpoint(
     client,
     collection_name,
@@ -2325,6 +2401,7 @@ def _wait_for_compaction_integrity_checkpoint(
     require_exact_segment_rows=True,
     remaining_timeout=None,
 ):
+    pk_policy = expected_pk_policy()
     assert transition_policy in {"stable", "in_place_schema_bump", "replacement_schema_bump", "lineage"}
     if transition_policy in {"in_place_schema_bump", "replacement_schema_bump"}:
         assert required_task_types, f"{transition_policy} requires compaction task types"
@@ -2335,11 +2412,13 @@ def _wait_for_compaction_integrity_checkpoint(
     last_signature = None
     last_observation = {}
     reported_task_failures = set()
+    legacy_queryview = None
     while time.time() < deadline:
         poll_count += 1
-        all_segments = _snapshot_compaction_integrity_segments(
-            client.list_segments(collection_name, **_compaction_integrity_timeout_kwargs(remaining_timeout, deadline))
+        segments = client.list_segments(
+            collection_name, **_compaction_integrity_timeout_kwargs(remaining_timeout, deadline)
         )
+        all_segments = _snapshot_compaction_integrity_segments(segments)
         active_segments = {
             segment_id: segment
             for segment_id, segment in all_segments.items()
@@ -2410,11 +2489,42 @@ def _wait_for_compaction_integrity_checkpoint(
         task_requirement_satisfied = required_task_types is None or bool(successful_new_tasks)
         tasks_terminal = all(task["state"] in COMPACTION_INTEGRITY_TERMINAL_TASK_STATES for task in tasks.values())
         active_stable = (bool(active_segments) or expected_rows == 0) and all(
-            segment["state"] in COMPACTION_INTEGRITY_STABLE_STATES and segment["is_sorted"]
-            for segment in active_segments.values()
+            segment["state"] in COMPACTION_INTEGRITY_STABLE_STATES for segment in active_segments.values()
         )
-        serving_matches_active = set(serving_segments) == set(active_segments)
-        serving_sealed = all(segment["state"] == "Sealed" for segment in serving_segments.values())
+        if legacy_queryview is None and (
+            any(s["storage_version"] == 0 for s in serving_segments.values())
+            or (pk_policy == "either" and any(not s["is_sorted"] for s in active_segments.values()))
+        ):
+            budget = deadline - time.time()
+            if remaining_timeout is not None:
+                budget = min(budget, remaining_timeout())
+            if budget <= 0:
+                break
+            version_deadline = time.monotonic() + budget
+            legacy_queryview = is_milvus_30(
+                client._get_connection(), deadline=version_deadline, context=client._generate_call_context()
+            )
+            if legacy_queryview and pk_policy == "either":
+                pk_policy = "sorted"
+        if active_stable and active_segments:
+            budget = deadline - time.time()
+            if remaining_timeout is not None:
+                budget = min(budget, remaining_timeout())
+            active_stable = budget > 0 and _active_pk_ready(
+                active_segments, segments[0].collection_id, pk_policy, min(5, budget)
+            )
+        # Physical counts must agree between views even if mutations leave
+        # more physical rows than the logical dataset.
+        serving_physical = _physical_segments(serving_segments)
+        # Keep the raw version in the evidence and stability signature. Only
+        # the comparison may fill an omitted 3.0 value from the same DC segment.
+        comparable = serving_physical
+        if legacy_queryview:
+            comparable = _physical_segments(serving_segments, legacy_version_source=active_segments)
+        serving_matches_active = comparable == _physical_segments(active_segments)
+        serving_sealed = all(
+            segment["state"] == "Sealed" and segment["node_ids"] for segment in serving_segments.values()
+        )
         active_rows = sum(segment["num_rows"] for segment in active_segments.values())
         row_count_matches = active_rows == expected_rows
         # Mutations can leave deleted/older versions in physical segment rows;
@@ -2440,7 +2550,7 @@ def _wait_for_compaction_integrity_checkpoint(
         )
         signature = (
             tuple(sorted((segment_id, tuple(sorted(segment.items()))) for segment_id, segment in all_segments.items())),
-            tuple(sorted(serving_segments)),
+            serving_physical,
             tuple(sorted((task_id, tuple(sorted(task.items()))) for task_id, task in tasks.items())),
         )
         if ready and signature == last_signature:
@@ -2632,6 +2742,7 @@ def _compaction_integrity_frontier_signature(checkpoint):
                 (
                     segment_id,
                     segment["state"],
+                    segment["level"],
                     segment["num_rows"],
                     segment["is_sorted"],
                     segment["storage_version"],
@@ -2647,9 +2758,14 @@ def _compaction_integrity_frontier_signature(checkpoint):
                 (
                     segment_id,
                     segment["state"],
+                    segment["level"],
                     segment["num_rows"],
+                    segment["is_sorted"],
+                    segment["storage_version"],
                     segment["partition_id"],
                     segment["insert_channel"],
+                    # Rebalancing may change the owner without changing the logical frontier.
+                    bool(segment["node_ids"]),
                 )
                 for segment_id, segment in checkpoint["serving"].items()
             )
@@ -3281,6 +3397,36 @@ def test_compaction_integrity_round_requires_an_attributable_new_root_to_partici
 
 
 @pytest.mark.tags("CompactionIntegrityUnit")
+def test_import_requires_sorted_output_from_this_round():
+    # A previous Mix may leave a PK-indexed, unsorted segment active.
+    old = {"num_rows": 3, "is_sorted": False, "compaction_from": (), "state": "Flushed"}
+    before = {"all": {1: old}, "active": {1: old}}
+    with pytest.raises(AssertionError, match="no new input"):
+        _assert_sorted_import(before, before)
+    new = dict(old)
+    after = {"all": {1: old, 2: new}, "active": {1: old, 2: new}, "tasks": {}}
+    with pytest.raises(AssertionError, match="unsorted"):
+        _assert_sorted_import(before, after)
+    # Some servers expose only the already sorted import output.
+    new["is_sorted"] = True
+    _assert_sorted_import(before, after)
+    new.update(is_sorted=False, state="Dropped")
+    after["active"].pop(2)
+    with pytest.raises(AssertionError, match="no observable compaction"):
+        _assert_sorted_import(before, after)
+    after["all"][3] = after["active"][3] = dict(old, compaction_from=(2,), is_sorted=True)
+    _assert_sorted_import(before, after)
+    # A rewrite of only the old data is still subject to the common PK policy.
+    after["all"][1] = dict(old, state="Dropped")
+    after["active"].pop(1)
+    after["all"][4] = after["active"][4] = dict(old, compaction_from=(1,))
+    _assert_sorted_import(before, after)
+    after["all"][5] = after["active"][5] = dict(old, compaction_from=(2,))
+    with pytest.raises(AssertionError, match=r"unsorted import segments: \[5\]"):
+        _assert_sorted_import(before, after)
+
+
+@pytest.mark.tags("CompactionIntegrityUnit")
 def test_compaction_integrity_empty_round_start_is_a_stable_checkpoint(monkeypatch):
     class EmptyTasks:
         plans = ()
@@ -3317,6 +3463,7 @@ def test_compaction_integrity_frontier_signature_ignores_history_and_tasks_but_d
     active = {
         10: {
             "state": "Flushed",
+            "level": "L1",
             "num_rows": 100,
             "is_sorted": True,
             "storage_version": 3,
@@ -3328,7 +3475,11 @@ def test_compaction_integrity_frontier_signature_ignores_history_and_tasks_but_d
     serving = {
         10: {
             "state": "Sealed",
+            "node_ids": (42,),
+            "level": "L1",
             "num_rows": 100,
+            "is_sorted": True,
+            "storage_version": 3,
             "partition_id": 1,
             "insert_channel": "channel-1",
         }
@@ -4006,6 +4157,8 @@ class TestMilvusClientCompactionDataIntegrity(TestMilvusClientV2Base):
                 primary_key_type,
                 expected_storage_version=storage_version,
             )
+            if ingress_type == "import":
+                _assert_sorted_import(round_start_checkpoint, ingress_checkpoint)
             _log_compaction_integrity_evidence(
                 "round_ingress_checkpoint",
                 collection=collection_name,

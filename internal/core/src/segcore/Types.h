@@ -28,7 +28,6 @@
 #include "common/type_c.h"
 #include "index/contracts/query/IIndexReaderBase.h"
 #include "index/contracts/query/ReaderCaps.h"
-#include "pb/index_coord.pb.h"
 #include "segcore/indexing/IndexInventory.h"
 #include "storage/Types.h"
 
@@ -48,19 +47,24 @@ struct LoadIndexInfo {
     int64_t index_id;
     int64_t index_build_id;
     int64_t index_version;
+    // 0 == INDEX_STORE_PATH_VERSION_BUILD_ROOTED (checked via static_assert in DiskFileManagerImpl.cpp)
     proto::index::IndexStorePathVersion index_store_path_version{
-        proto::index::IndexStorePathVersion::
-            INDEX_STORE_PATH_VERSION_BUILD_ROOTED};
+        static_cast<proto::index::IndexStorePathVersion>(0)};
     std::map<std::string, std::string> index_params;
     std::vector<std::string> index_files;
     index::IndexPtr index;
     // Pending factory, moved into the inventory entry during registration.
     IndexInventory::Factory lazy_index_factory;
+    // LoadDiff captures this decision before admission; direct C loads decide at entry.
+    bool use_lazy_slot{false};
     // Query metadata captured when the Index is created.
     std::string index_family;
     DataType index_value_type{DataType::NONE};
     index::ReaderCaps index_caps;
+    bool skipped{false};
     std::string uri;
+    // Missing historical metadata preserves the compatibility estimate.
+    std::optional<bool> encrypted;
     IndexVersion index_engine_version;
     proto::schema::FieldSchema schema;
     // Remote pre-compression file size is a loading estimate, not a measurement
@@ -105,10 +109,13 @@ struct LoadIndexInfo {
           index_files(other.index_files),
           index(nullptr),
           lazy_index_factory(nullptr),
+          use_lazy_slot(other.use_lazy_slot),
           index_family(other.index_family),
           index_value_type(other.index_value_type),
           index_caps(other.index_caps),
+          skipped(other.skipped),
           uri(other.uri),
+          encrypted(other.encrypted),
           index_engine_version(other.index_engine_version),
           schema(other.schema),
           index_size(other.index_size),
@@ -139,10 +146,13 @@ struct LoadIndexInfo {
             index_files = other.index_files;
             index = nullptr;
             lazy_index_factory = nullptr;
+            use_lazy_slot = other.use_lazy_slot;
             index_family = other.index_family;
             index_value_type = other.index_value_type;
             index_caps = other.index_caps;
+            skipped = other.skipped;
             uri = other.uri;
+            encrypted = other.encrypted;
             index_engine_version = other.index_engine_version;
             schema = other.schema;
             index_size = other.index_size;

@@ -189,3 +189,32 @@ func TestAddStatsDeltaValidElementCounts(t *testing.T) {
 	got = addFileStatsDelta(ctx, 1, nil, &datapb.Statistics{ValidElementCounts: map[int64]int64{103: 4}})
 	assert.Equal(t, map[int64]int64{103: 4}, got.GetValidElementCounts())
 }
+
+func TestAddStatsDeltaMaterializedLayout(t *testing.T) {
+	base := &datapb.Statistics{Formats: []string{"parquet"}, LoadResource: &datapb.LoadResourceStatistics{ColumnGroups: []*datapb.ColumnGroupStatistics{{GroupId: 102, FieldIds: []int64{100}, MemorySize: 1000}}}}
+	delta := &datapb.Statistics{InsertBinlogCount: 1, Formats: []string{"parquet", "vortex"}, LoadResource: &datapb.LoadResourceStatistics{ColumnGroups: []*datapb.ColumnGroupStatistics{{GroupId: 102, FieldIds: []int64{102}, MemorySize: 5000}}}}
+	out := addFileStatsDelta(t.Context(), 1, base, delta)
+	assert.Equal(t, []string{"parquet", "vortex"}, out.GetFormats())
+	groups := out.GetLoadResource().GetColumnGroups()
+	if assert.Len(t, groups, 2) {
+		assert.NotEqual(t, groups[0].GroupId, groups[1].GroupId)
+		assert.Equal(t, []int64{102}, groups[0].FieldIds)
+		assert.EqualValues(t, 5000, groups[0].MemorySize)
+	}
+	assert.Len(t, base.LoadResource.ColumnGroups, 1)
+	assert.EqualValues(t, 102, delta.LoadResource.ColumnGroups[0].GroupId)
+	delta.LoadResource = nil
+	assert.Nil(t, addFileStatsDelta(t.Context(), 1, base, delta).LoadResource)
+}
+
+func TestMaterializationDeltaFromLegacyInsertLogs(t *testing.T) {
+	original := &datapb.Statistics{InsertBinlogCount: 1, InsertBinlogSize: 4096, StatsBinlogSize: 128}
+	result := &datapb.CompactionSegment{Stats: original, InsertLogs: []*datapb.FieldBinlog{{FieldID: 103, ChildFields: []int64{103}, Format: "parquet", Binlogs: []*datapb.Binlog{{MemorySize: 4096}}}}}
+	got := materializationDelta(result)
+	assert.Equal(t, []string{"parquet"}, got.GetFormats())
+	if assert.Len(t, got.GetLoadResource().GetColumnGroups(), 1) {
+		assert.EqualValues(t, 4096, got.LoadResource.ColumnGroups[0].MemorySize)
+	}
+	assert.EqualValues(t, 128, got.StatsBinlogSize)
+	assert.Nil(t, original.LoadResource)
+}

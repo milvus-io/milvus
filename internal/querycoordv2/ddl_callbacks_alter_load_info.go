@@ -19,21 +19,20 @@ package querycoordv2
 import (
 	"context"
 
-	"github.com/milvus-io/milvus/internal/querycoordv2/meta"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 )
 
 // alterLoadConfigV2AckCallback is called when the put load config message is acknowledged
 func (s *Server) alterLoadConfigV2AckCallback(ctx context.Context, result message.BroadcastResultAlterLoadConfigMessageV2) error {
+	coll, _ := s.metaView.GetCollection(result.Message.Header().GetCollectionId())
+	if skip, err := coll.CheckRestoreDDL(ctx, result.Message.MessageType()); skip || err != nil {
+		return err
+	}
 	return s.applyLoadConfig(ctx, result.Message.Header())
 }
 
 // applyLoadConfig is shared by AlterLoadConfig and CreatePartition callbacks.
 func (s *Server) applyLoadConfig(ctx context.Context, header *messagespb.AlterLoadConfigMessageHeader) error {
-	if err := s.qviewsRuntime.loadManager.ApplyLoadConfig(ctx, header); err != nil {
-		return err
-	}
-	meta.GlobalFailedLoadCache.Remove(header.GetCollectionId())
-	return nil
+	return s.qviewsRuntime.loadManager.ApplyLoadConfig(ctx, header)
 }

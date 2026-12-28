@@ -26,6 +26,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metric"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 	"github.com/milvus-io/milvus/tests/integration"
@@ -350,6 +351,19 @@ func (s *Suite) TestAggregationAndOrdering() {
 			"query_aggregation=sum":   1,
 			"query_aggregation=count": 1,
 		})
+	})
+
+	s.Run("percentile variants count once per query", func() {
+		before := counters(s.report(ctx), typeutil.ProxyRole)
+		result, err := s.Cluster.MilvusClient.Query(ctx, &milvuspb.QueryRequest{
+			CollectionName:        s.collection,
+			OutputFields:          []string{"percentile_cont(pk, 0.5)", "percentile_disc(pk, 0.9)", "approx_percentile(pk, 0.95)"},
+			UseDefaultConsistency: true,
+		})
+		s.Require().NoError(err)
+		s.Require().NoError(merr.Error(result.GetStatus()))
+		requireOnlyDelta(s.T(), before, counters(s.report(ctx), typeutil.ProxyRole),
+			map[string]int64{"query_aggregation=percentile": 1})
 	})
 
 	s.Run("order_by on query", func() {

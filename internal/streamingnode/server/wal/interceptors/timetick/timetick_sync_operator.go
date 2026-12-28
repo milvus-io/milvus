@@ -28,13 +28,31 @@ var _ inspector.TimeTickSyncOperator = &timeTickSyncOperator{}
 // NewTimeTickSyncOperator creates a new time tick sync operator.
 func newTimeTickSyncOperator(param *interceptors.InterceptorBuildParam) *timeTickSyncOperator {
 	metrics := metricsutil.NewTimeTickMetrics(param.ChannelInfo.Name)
+	var recovered []*ack.AckDetail
+	if param.InitialRecoverSnapshot != nil && param.InitialRecoverSnapshot.TxnBuffer != nil {
+		for id, builder := range param.InitialRecoverSnapshot.TxnBuffer.GetUncommittedMessageBuilder() {
+			session, err := param.TxnManager.GetSessionOfTxn(id)
+			if err != nil {
+				panic(err) // The manager and ACK state are built from the same startup snapshot.
+			}
+			begin, bodies := builder.Messages()
+			for _, msg := range append([]message.ImmutableMessage{begin}, bodies...) {
+				recovered = append(recovered, &ack.AckDetail{
+					Message: msg, TxnSession: session,
+					// The barrier fences every old-writer append, including its
+					// transient concurrency boundary that is not recorded in WAL.
+					EndTimestamp: param.LastTimeTickMessage.TimeTick(),
+				})
+			}
+		}
+	}
 	return &timeTickSyncOperator{
 		logger: resource.Resource().Logger().With(
 			mlog.FieldComponent("timetick-sync"),
 			mlog.Any("pchannel", param.ChannelInfo),
 		),
 		interceptorBuildParam: param,
-		ackManager:            ack.NewAckManager(param.LastTimeTickMessage.TimeTick(), param.LastConfirmedMessageID, metrics),
+		ackManager:            ack.NewAckManager(param.LastTimeTickMessage.TimeTick(), param.LastConfirmedMessageID, metrics, recovered...),
 		ackDetails:            ack.NewAckDetails(),
 		sourceID:              paramtable.GetNodeID(),
 		metrics:               metrics,
@@ -69,25 +87,35 @@ func (impl *timeTickSyncOperator) MVCCManager() *mvcc.MVCCManager {
 	return impl.interceptorBuildParam.MVCCManager
 }
 
-// Sync trigger a sync operation.
-// Sync operation is not thread safe, so call it in a single goroutine.
 func (impl *timeTickSyncOperator) Sync(ctx context.Context, persisted bool) {
-	_, _ = impl.SyncWithQueryBarriers(ctx, persisted, nil)
+	_, _ = impl.sync(ctx, persisted, nil)
 }
 
 func (impl *timeTickSyncOperator) SyncWithQueryBarriers(ctx context.Context, persisted bool, barriers map[string]uint64) (map[string]uint64, error) {
+	tick, err := impl.sync(ctx, persisted, barriers)
+	if err != nil || tick == 0 {
+		return nil, err
+	}
+	published := make(map[string]uint64, len(barriers))
+	for channel := range barriers {
+		published[channel] = tick
+	}
+	return published, nil
+}
+
+func (impl *timeTickSyncOperator) sync(ctx context.Context, persisted bool, barriers map[string]uint64) (uint64, error) {
 	impl.interceptorBuildParam.TimeTickSyncMu.Lock()
 	defer impl.interceptorBuildParam.TimeTickSyncMu.Unlock()
 	if impl.walShutdownOrFenced.Load() {
 		// skip append tt msg to a shutdown or fenced wal
-		return nil, status.NewChannelFenced(impl.Channel().Name)
+		return 0, status.NewChannelFenced(impl.Channel().Name)
 	}
 
 	// Sync operation cannot trigger until isReady.
 	wal, err := impl.interceptorBuildParam.WAL.GetWithContext(ctx)
 	if err != nil {
 		impl.logger.Warn(ctx, "unreachable: get wal failed", mlog.Err(err))
-		return nil, err
+		return 0, err
 	}
 
 	var target uint64
@@ -96,7 +124,7 @@ func (impl *timeTickSyncOperator) SyncWithQueryBarriers(ctx context.Context, per
 	}
 	if target > impl.lastPublishedTick {
 		if err := resource.Resource().TSOAllocator().BarrierUntil(ctx, target); err != nil {
-			return nil, err
+			return 0, err
 		}
 	}
 	impl.queryBarriers = barriers
@@ -115,15 +143,9 @@ func (impl *timeTickSyncOperator) SyncWithQueryBarriers(ctx context.Context, per
 		if s := status.AsStreamingError(err); s.IsFenced() || s.IsOnShutdown() {
 			impl.walShutdownOrFenced.Store(true)
 		}
-		return nil, err
+		return 0, err
 	}
-	published := make(map[string]uint64)
-	for vchannel := range barriers {
-		if impl.lastPublishedTick > 0 {
-			published[vchannel] = impl.lastPublishedTick
-		}
-	}
-	return published, nil
+	return impl.lastPublishedTick, nil
 }
 
 // AckManager returns the ack manager.
@@ -151,7 +173,7 @@ func (impl *timeTickSyncOperator) sendTsMsg(ctx context.Context, appender func(c
 	// Construct time tick message.
 	ts := impl.ackDetails.LastAllAcknowledgedTimestamp()
 	lastConfirmedMessageID := impl.ackDetails.EarliestLastConfirmedMessageID()
-	persist := (!impl.ackDetails.IsNoPersistedMessage() || forcePersisted)
+	persist := !impl.ackDetails.IsNoPersistedMessage() || forcePersisted || (len(impl.queryBarriers) > 0 && impl.Channel().WALReplicaID != 0)
 
 	return impl.sendTsMsgToWAL(ctx, ts, lastConfirmedMessageID, persist, appender)
 }
@@ -171,6 +193,8 @@ func (impl *timeTickSyncOperator) sendTsMsgToWAL(ctx context.Context,
 			channels = append(channels, channel)
 		}
 		slices.Sort(channels)
+		// All pending scopes share one confirmation. Its properties must fit one
+		// physical record; WAL admission/append panic if that invariant is broken.
 		builder := message.NewMVCCBarrierMessageBuilderV2().
 			WithHeader(&message.MVCCBarrierMessageHeader{Vchannels: channels}).
 			WithBody(&message.MVCCBarrierMessageBody{}).WithAllVChannel()

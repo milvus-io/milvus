@@ -128,7 +128,7 @@ func TestSortAndExtractResultsKeepsTuplesAligned(t *testing.T) {
 		{intID: 3}: {inputIdx: 30, rowIdx: 300},
 	}
 
-	scores, locs := sortAndExtractResults(idScores, idLocs, true)
+	scores, locs := sortAndExtractResults(idScores, idLocs, true, nil)
 	assert.Equal(t, []float32{0.9, 0.5, 0.1}, scores)
 	assert.Equal(t, []idLocation{{inputIdx: 20, rowIdx: 200}, {inputIdx: 30, rowIdx: 300}, {inputIdx: 10, rowIdx: 100}}, locs)
 }

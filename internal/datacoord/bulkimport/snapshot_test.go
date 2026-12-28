@@ -42,7 +42,6 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/allocator"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/metastore"
-	"github.com/milvus-io/milvus/internal/snapshotio"
 	snapshotstorage "github.com/milvus-io/milvus/internal/snapshotio/storage"
 	milvusstorage "github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagecommon"
@@ -53,11 +52,13 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
+	snapshotio "github.com/milvus-io/milvus/pkg/v3/snapshotio/format"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/walimplstest"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
@@ -246,7 +247,7 @@ func TestPrepareSnapshotImportAdmissionErrors(t *testing.T) {
 func TestSnapshotPreparationPersistence(t *testing.T) {
 	paramtable.Init()
 	type sourceCM struct{ milvusstorage.ChunkManager }
-	type catalog struct{ metastore.DataCoordCatalog }
+	type catalog struct{ metastore.GenericCatalog }
 	type alloc struct{ allocator.Allocator }
 	instance := mockey.Mock(snapshotstorage.ValidateInstanceSnapshotImportURI).Return(nil).Build()
 	defer instance.UnPatch()
@@ -288,7 +289,7 @@ func TestSnapshotPreparationPersistence(t *testing.T) {
 			payload, err := protojson.Marshal(metadata)
 			require.NoError(t, err)
 			objects["root/snapshots/1/metadata/2.json"] = payload
-			m := &Meta{Jobs: make(map[int64]ImportJob), tasks: newImportTasks(), Catalog: &catalog{}}
+			m := NewMetaForTest(&catalog{})
 			reads := 0
 			read := mockey.Mock((*sourceCM).Read).To(func(_ *sourceCM, _ context.Context, key string) ([]byte, error) {
 				reads++
@@ -333,9 +334,9 @@ func TestSnapshotPreparationPersistence(t *testing.T) {
 				job = &Job{ImportJob: &datapb.ImportJob{}}
 				require.NoError(t, proto.Unmarshal(encoded, job.ImportJob))
 			}
-			m.Jobs[10] = job
+			m.SetJobForTest(job)
 			failSave := mode == "save_retry" || mode == "fail_save"
-			save := mockey.Mock((*catalog).SaveImportJob).To(func(_ *catalog, _ context.Context, _ *datapb.ImportJob) error {
+			save := mockey.Mock((*catalog).Update).To(func(_ *catalog, _ context.Context, _ ...metastore.UpdateAction) error {
 				if failSave {
 					failSave = false
 					return merr.ErrIoFailed
@@ -425,7 +426,7 @@ func TestReadSnapshotImportMetadataStorageErrors(t *testing.T) {
 func TestSnapshotPreparationFinalPlanLimit(t *testing.T) {
 	paramtable.Init()
 	type sourceCM struct{ milvusstorage.ChunkManager }
-	type catalog struct{ metastore.DataCoordCatalog }
+	type catalog struct{ metastore.GenericCatalog }
 	type alloc struct{ allocator.Allocator }
 	instance := mockey.Mock(snapshotstorage.ValidateInstanceSnapshotImportURI).Return(nil).Build()
 	defer instance.UnPatch()
@@ -488,9 +489,10 @@ func TestSnapshotPreparationFinalPlanLimit(t *testing.T) {
 				JobID: 10, State: internalpb.ImportJobState_Pending, PartitionIDs: []int64{200},
 				Files: files, Options: options, Schema: SnapshotImportTestSchema(),
 			}}
-			m := &Meta{Jobs: map[int64]ImportJob{10: job}, tasks: newImportTasks(), Catalog: &catalog{}}
+			m := NewMetaForTest(&catalog{}, job)
 			failSave := mode == "save_retry"
-			save := mockey.Mock((*catalog).SaveImportJob).To(func(_ *catalog, _ context.Context, saved *datapb.ImportJob) error {
+			save := mockey.Mock((*catalog).Update).To(func(_ *catalog, _ context.Context, actions ...metastore.UpdateAction) error {
+				saved := actions[0].Entry.(*datapb.ImportJob)
 				if failSave {
 					failSave = false
 					return merr.ErrIoFailed
@@ -552,7 +554,7 @@ func TestSnapshotPreparationBoundedAndCanceled(t *testing.T) {
 	defer read.UnPatch()
 	options := append(SnapshotImportTestOptions(), &commonpb.KeyValuePair{Key: importutilv2.SnapshotSourceURI, Value: "s3://source/root/snapshots/1/metadata/2.json"},
 		&commonpb.KeyValuePair{Key: importutilv2.SnapshotLayout, Value: "referenced"})
-	m := &Meta{Jobs: make(map[int64]ImportJob), tasks: newImportTasks()}
+	m := NewMetaForTest(nil)
 	checker := &Checker{Ctx: context.Background(), Meta: &meta.Meta{ChunkManager: &sourceCM{}}, ImportMeta: m, closeChan: make(chan struct{})}
 	defer checker.Close()
 	for i := int64(1); i <= 5; i++ {
@@ -562,7 +564,7 @@ func TestSnapshotPreparationBoundedAndCanceled(t *testing.T) {
 				Version: importutilv2.SnapshotPreparationVersion,
 			}}},
 		}}
-		m.Jobs[i] = job
+		m.SetJobForTest(job)
 		checker.CheckPendingJob(job)
 		checker.CheckPendingJob(job) // Repeated ticks cannot duplicate an attempt.
 	}
@@ -679,7 +681,7 @@ func TestSnapshotImportL0URIRead(t *testing.T) {
 	}}
 	files := []*internalpb.ImportFile{{SnapshotSource: &internalpb.SnapshotImportSource{Version: 5, ManifestPath: manifest}}}
 	l0Sources, err := attachSnapshotImportSources(ctx, cm, "s3://source/"+strings.TrimPrefix(root, "/")+"/snapshots/1/metadata/2.json",
-		snapshot, data, deltas, files)
+		snapshot, data, deltas, files, false)
 	require.NoError(t, err)
 	l0Source, err := importutilv2.SnapshotTaskL0Source(files, l0Sources)
 	require.NoError(t, err)
@@ -689,7 +691,7 @@ func TestSnapshotImportL0URIRead(t *testing.T) {
 	for phase := 0; phase < 2; phase++ {
 		file := &internalpb.ImportFile{}
 		require.NoError(t, proto.Unmarshal(encoded, file))
-		readers := importutilv2.NewReaderFactory(ctx, cm, cfg, SnapshotImportTestOptions())
+		readers := importutilv2.NewReaderFactory(ctx, cm, cfg, SnapshotImportTestOptions(), nil)
 		shared, err := readers.PrepareSnapshotDeletes(ctx, schema, []*internalpb.ImportFile{file}, l0Source, 1024, 1024)
 		require.NoError(t, err)
 		reader, err := readers.NewReader(ctx, schema, file, 1024, 1024, shared)
@@ -742,7 +744,7 @@ func TestSnapshotImportL0URIValidation(t *testing.T) {
 			defer patch.UnPatch()
 			cm := milvusstorage.NewRemoteChunkManagerForTesting(nil, "source", "root")
 			files := []*internalpb.ImportFile{{}}
-			l0Sources, err := attachSnapshotImportSources(context.Background(), cm, tc.metadataURI, snapshot, data, deltas, files)
+			l0Sources, err := attachSnapshotImportSources(context.Background(), cm, tc.metadataURI, snapshot, data, deltas, files, false)
 			if tc.name == "packed_alias" || tc.name == "decoder_alias" {
 				require.NoError(t, err)
 				require.Equal(t, []string{packed.MarshalManifestPath("root/files/l0", 1)}, l0Sources[0].ManifestL0Paths)
@@ -776,7 +778,7 @@ func TestExpandSnapshotImportExternalStorage(t *testing.T) {
 				ForeignCM: foreignCM, ForeignStorageConfig: foreignCfg,
 			}, nil).Build()
 			defer resolve.UnPatch()
-			read := mockey.Mock(snapshotstorage.NewSnapshotReader).When(func(cm milvusstorage.ChunkManager) bool {
+			read := mockey.Mock(snapshotstorage.NewSnapshotReader).When(func(cm milvusstorage.ChunkManager, _ ...snapshotstorage.SnapshotReaderOption) bool {
 				require.Same(t, foreignCM, cm)
 				return true
 			}).Return(&snapshotstorage.SnapshotReader{}).Build()
@@ -784,10 +786,10 @@ func TestExpandSnapshotImportExternalStorage(t *testing.T) {
 			readSnapshot := mockey.Mock((*snapshotstorage.SnapshotReader).ReadSnapshotFromMetadata).Return(snapshot, nil).Build()
 			defer readSnapshot.UnPatch()
 			validate := mockey.Mock(snapshotstorage.ValidateExternalSnapshotDataFiles).To(func(ctx context.Context,
-				cm milvusstorage.ChunkManager, uri string, data *snapshotstorage.SnapshotData, cfg *indexpb.StorageConfig,
+				uri string, data *snapshotstorage.SnapshotData,
 			) error {
-				require.Same(t, foreignCM, cm)
-				require.Same(t, foreignCfg, cfg)
+				require.Equal(t, "s3://source/root/snapshots/1/metadata/2.json", uri)
+				require.Same(t, snapshot, data)
 				return nil
 			}).Build()
 			defer validate.UnPatch()
@@ -978,56 +980,66 @@ func TestExpandSnapshotImportPartitionMapping(t *testing.T) {
 	PatchSnapshotImportInstance(t)
 	for _, layout := range []datapb.SnapshotLayout{datapb.SnapshotLayout_SnapshotLayoutReferenced, datapb.SnapshotLayout_SnapshotLayoutSelfContained} {
 		for _, l0 := range []bool{false, true} {
-			t.Run(fmt.Sprintf("%s/l0=%v", layout, l0), func(t *testing.T) {
-				snapshot := SnapshotImportTestData(layout)
-				snapshot.Collection.Partitions = map[string]int64{"A": 10, "B": 20, "empty": 30}
-				snapshot.Segments[0].PartitionId = 20
-				for _, segment := range snapshot.Segments {
-					segment.ChannelName = "source"
-					segment.CommitTimestamp = 100
-				}
-				if l0 {
-					for _, id := range []int64{10, 20, common.AllPartitionsID} {
-						snapshot.Segments = append(snapshot.Segments, &datapb.SegmentDescription{
-							PartitionId: id, ChannelName: "source", SegmentLevel: datapb.SegmentLevel_L0, StorageVersion: milvusstorage.StorageV1,
-							Deltalogs: []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{LogPath: fmt.Sprintf("root/files/delete-%d", id)}}}},
+			for _, bounded := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/l0=%v/bounded=%v", layout, l0, bounded), func(t *testing.T) {
+					snapshot := SnapshotImportTestData(layout)
+					snapshot.Collection.Partitions = map[string]int64{"A": 10, "B": 20, "empty": 30}
+					snapshot.Segments[0].PartitionId = 20
+					for _, segment := range snapshot.Segments {
+						segment.ChannelName = "source"
+						segment.CommitTimestamp = 100
+					}
+					if l0 {
+						for _, id := range []int64{10, 20, common.AllPartitionsID} {
+							snapshot.Segments = append(snapshot.Segments, &datapb.SegmentDescription{
+								PartitionId: id, ChannelName: "source", SegmentLevel: datapb.SegmentLevel_L0, StorageVersion: milvusstorage.StorageV1,
+								Deltalogs: []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{LogPath: fmt.Sprintf("root/files/delete-%d", id)}}}},
+							})
+							snapshot.ManifestPaths = append(snapshot.ManifestPaths, "root/snapshots/1/manifests/extra.avro")
+						}
+					}
+					read := mockey.Mock((*snapshotstorage.SnapshotReader).ReadSnapshotFromMetadata).Return(snapshot, nil).Build()
+					defer read.UnPatch()
+					validate := mockey.Mock(snapshotstorage.ValidateExternalSnapshotDataFiles).Return(nil).Build()
+					defer validate.UnPatch()
+					opts := append(SnapshotImportTestOptions(), &commonpb.KeyValuePair{Key: importutilv2.PartitionMapping, Value: `{"A":"X","B":"Y","empty":"Z"}`})
+					if bounded {
+						opts = append(opts, &commonpb.KeyValuePair{
+							Key: importutilv2.SnapshotPChannelEndTs, Value: fmt.Sprintf(`{"source":"%d"}`, tsoutil.ComposeTSByTime(time.Now())),
 						})
-						snapshot.ManifestPaths = append(snapshot.ManifestPaths, "root/snapshots/1/manifests/extra.avro")
 					}
-				}
-				read := mockey.Mock((*snapshotstorage.SnapshotReader).ReadSnapshotFromMetadata).Return(snapshot, nil).Build()
-				defer read.UnPatch()
-				validate := mockey.Mock(snapshotstorage.ValidateExternalSnapshotDataFiles).Return(nil).Build()
-				defer validate.UnPatch()
-				opts := append(SnapshotImportTestOptions(), &commonpb.KeyValuePair{Key: importutilv2.PartitionMapping, Value: `{"A":"X","B":"Y","empty":"Z"}`})
-				files, normalized, l0Sources, err := expandSnapshotImportFiles(context.Background(), []int64{200, 100, 300}, milvusstorage.NewLocalChunkManager(), SnapshotImportTestSchema(),
-					"s3://source/root/snapshots/1/metadata/2.json", opts, &datapb.SnapshotMetadata{})
-				require.NoError(t, err)
-				require.NoError(t, importutilv2.ValidateSnapshotImportFiles(files, normalized))
-				require.Len(t, files, 2)
-				for i, target := range []int64{200, 100} {
-					source := files[i].GetSnapshotSource()
-					version := 3
-					if l0 {
-						version += 4
+					files, normalized, l0Sources, err := expandSnapshotImportFiles(context.Background(), []int64{200, 100, 300}, milvusstorage.NewLocalChunkManager(), SnapshotImportTestSchema(),
+						"s3://source/root/snapshots/1/metadata/2.json", opts, &datapb.SnapshotMetadata{})
+					require.NoError(t, err)
+					require.NoError(t, importutilv2.ValidateSnapshotImportFiles(files, normalized))
+					require.Equal(t, l0, len(l0Sources) != 0, "only deletes need an inventory")
+					require.Len(t, files, 2)
+					version := importutilv2.EncodeSnapshotSourceVersion(importutilv2.SnapshotSourceCapabilities{
+						PartitionMapping: true,
+						SharedL0:         l0,
+						Bounded:          bounded,
+					})
+					for i, target := range []int64{200, 100} {
+						source := files[i].GetSnapshotSource()
+						require.EqualValues(t, version, source.GetVersion())
+						require.Equal(t, target, source.GetTargetPartitionId())
+						require.EqualValues(t, 100, source.GetSourceCommitTimestamp())
+						require.Empty(t, files[i].GetPaths())
+						require.Equal(t, bounded, importutilv2.SnapshotSourceBounded(source))
+						if l0 {
+							shared, err := importutilv2.SnapshotTaskL0Source(files[i:i+1], l0Sources)
+							require.NoError(t, err)
+							require.ElementsMatch(t, []string{fmt.Sprintf("root/files/delete-%d", (i+1)*10), "root/files/delete--1"}, shared.GetLegacyL0Deltalogs())
+						}
 					}
-					require.EqualValues(t, version, source.GetVersion())
-					require.Equal(t, target, source.GetTargetPartitionId())
-					require.EqualValues(t, 100, source.GetSourceCommitTimestamp())
-					require.Empty(t, files[i].GetPaths())
-					if l0 {
-						shared, err := importutilv2.SnapshotTaskL0Source(files[i:i+1], l0Sources)
-						require.NoError(t, err)
-						require.ElementsMatch(t, []string{fmt.Sprintf("root/files/delete-%d", (i+1)*10), "root/files/delete--1"}, shared.GetLegacyL0Deltalogs())
-					}
-				}
-				// A data segment outside the declared source partition inventory
-				// must fail instead of falling back to a default destination.
-				snapshot.Segments[0].PartitionId = 999
-				_, _, _, err = expandSnapshotImportFiles(context.Background(), []int64{200, 100, 300}, milvusstorage.NewLocalChunkManager(), SnapshotImportTestSchema(),
-					"s3://source/root/snapshots/1/metadata/2.json", opts, &datapb.SnapshotMetadata{})
-				require.ErrorContains(t, err, "unknown source partition")
-			})
+					// A data segment outside the declared source partition inventory
+					// must fail instead of falling back to a default destination.
+					snapshot.Segments[0].PartitionId = 999
+					_, _, _, err = expandSnapshotImportFiles(context.Background(), []int64{200, 100, 300}, milvusstorage.NewLocalChunkManager(), SnapshotImportTestSchema(),
+						"s3://source/root/snapshots/1/metadata/2.json", opts, &datapb.SnapshotMetadata{})
+					require.ErrorContains(t, err, "unknown source partition")
+				})
+			}
 		}
 	}
 }
@@ -1289,7 +1301,7 @@ func TestSnapshotImportL0PlanErrors(t *testing.T) {
 			patch := mockey.Mock(packed.GetDeltaLogPathsFromManifest).Return(paths, nil).Build()
 			defer patch.UnPatch()
 			_, err := attachSnapshotImportSources(ctx, milvusstorage.NewLocalChunkManager(), metadataPath,
-				snapshot, data, deltas, []*internalpb.ImportFile{{}})
+				snapshot, data, deltas, []*internalpb.ImportFile{{}}, false)
 			if mode == "conflicting_decoder" {
 				require.NoError(t, err, "the worker detects conflicts after manifest resolution")
 				require.Zero(t, patch.Times())
@@ -1350,7 +1362,7 @@ func TestSnapshotSharedL0PlanAndTasks(t *testing.T) {
 		[]*datapb.SegmentDescription{{
 			PartitionId: common.AllPartitionsID, ChannelName: "source", StorageVersion: milvusstorage.StorageV1,
 			Deltalogs: []*datapb.FieldBinlog{{Binlogs: logs}},
-		}}, files)
+		}}, files, false)
 	require.NoError(t, err, "300 segments must not replicate the same 10 L0 paths 300 times")
 	require.Len(t, sources, 2, "one empty partition scope plus one channel-wide inventory")
 	options := SnapshotImportTestOptions()
@@ -1388,7 +1400,7 @@ func TestSnapshotSharedL0PlanAndTasks(t *testing.T) {
 	defer getJob.UnPatch()
 	groups := groupPreImportFiles(reloaded.Files, 7)
 	require.Len(t, groups, 43)
-	preTasks, err := NewPreImportTasks(groups, job, alloc, tm)
+	preTasks, err := NewPreImportTasks(groups, job, alloc, tm, 128<<20)
 	require.NoError(t, err)
 	var stats []*datapb.ImportFileStats
 	check := func(taskFiles []*internalpb.ImportFile, shared *internalpb.SnapshotImportL0Source) {
@@ -1448,6 +1460,8 @@ func TestSnapshotSharedL0AssemblyFailure(t *testing.T) {
 	// No worker/allocator is supplied: malformed immutable inventories must
 	// fail before dispatch/allocation, not keep the job retrying until timeout.
 	pre.CreateTaskOnWorker(1, nil, pre.GetTaskResource())
+	require.Equal(t, internalpb.ImportJobState_Failed, job.GetState())
+	job.State = internalpb.ImportJobState_Importing
 	imp.CreateTaskOnWorker(1, nil, imp.GetTaskResource())
 	require.Equal(t, 2, updates)
 	require.Equal(t, internalpb.ImportJobState_Failed, job.GetState())
@@ -1457,7 +1471,9 @@ func TestSnapshotSharedL0AssemblyFailure(t *testing.T) {
 	updateJob.UnPatch()
 	persistFailure := mockey.Mock((*failedSourceMeta).UpdateJob).Return(merr.ErrIoKeyNotFound).Build()
 	defer persistFailure.UnPatch()
+	job.State = internalpb.ImportJobState_PreImporting
 	pre.CreateTaskOnWorker(1, nil, pre.GetTaskResource())
+	job.State = internalpb.ImportJobState_Importing
 	imp.CreateTaskOnWorker(1, nil, imp.GetTaskResource())
 	require.Zero(t, pre.retryTimes, "catalog write failures must not dispatch a malformed task")
 	require.Zero(t, imp.retryTimes)
@@ -1550,7 +1566,7 @@ func TestSnapshotPartitionMappingTasksAndRecovery(t *testing.T) {
 	tm := &mappingMeta{}
 	getJob := mockey.Mock((*mappingMeta).GetJob).Return(job).Build()
 	defer getJob.UnPatch()
-	preTasks, err := NewPreImportTasks([][]*internalpb.ImportFile{reloaded.Files}, job, alloc, tm)
+	preTasks, err := NewPreImportTasks([][]*internalpb.ImportFile{reloaded.Files}, job, alloc, tm, 128<<20)
 	require.NoError(t, err)
 	require.Len(t, preTasks, 3)
 	stats := make([]*datapb.ImportFileStats, 0, 3)
@@ -2532,7 +2548,7 @@ func TestExpandSnapshotImportCommitTimestamps(t *testing.T) {
 				read := mockey.Mock((*snapshotstorage.SnapshotReader).ReadSnapshotFromMetadata).Return(snapshot, nil).Build()
 				defer read.UnPatch()
 				fileChecks, manifestChecks := 0, 0
-				validate := mockey.Mock(snapshotstorage.ValidateExternalSnapshotDataFiles).To(func(context.Context, milvusstorage.ChunkManager, string, *snapshotstorage.SnapshotData, *indexpb.StorageConfig) error {
+				validate := mockey.Mock(snapshotstorage.ValidateExternalSnapshotDataFiles).To(func(context.Context, string, *snapshotstorage.SnapshotData) error {
 					fileChecks++
 					return nil
 				}).Build()
@@ -2730,12 +2746,17 @@ func TestExpandSnapshotV2References(t *testing.T) {
 						}
 					}
 					snapshot.ManifestPaths = []string{"root/snapshots/1/manifests/arbitrary-first.avro", "root/snapshots/1/manifests/arbitrary-second.avro"}
+					snapshot.SegmentManifestPaths = map[int64]string{
+						20: snapshot.ManifestPaths[0],
+						10: snapshot.ManifestPaths[1],
+					}
 					if withL0 {
 						snapshot.Segments = append(snapshot.Segments, &datapb.SegmentDescription{
 							SegmentId: 99, PartitionId: 10, ChannelName: "source", SegmentLevel: datapb.SegmentLevel_L0, StorageVersion: milvusstorage.StorageV2,
 							Deltalogs: []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{LogPath: "root/files/delta"}}}},
 						})
 						snapshot.ManifestPaths = append(snapshot.ManifestPaths, "root/snapshots/1/manifests/l0.avro")
+						snapshot.SegmentManifestPaths[99] = "root/snapshots/1/manifests/l0.avro"
 					}
 					read := mockey.Mock((*snapshotstorage.SnapshotReader).ReadSnapshotFromMetadata).Return(snapshot, nil).Build()
 					defer read.UnPatch()
@@ -2776,27 +2797,29 @@ func TestExpandSnapshotV2References(t *testing.T) {
 	}
 }
 
-func TestExpandSnapshotManifestCountValidation(t *testing.T) {
+func TestExpandSnapshotInlineV3References(t *testing.T) {
 	paramtable.Init()
 	PatchSnapshotImportInstance(t)
-	for _, version := range []int64{milvusstorage.StorageV2, milvusstorage.StorageV3} {
-		for _, count := range []int{1, 3} {
-			t.Run(fmt.Sprintf("version=%d/count=%d", version, count), func(t *testing.T) {
-				snapshot := SnapshotImportTestData(datapb.SnapshotLayout_SnapshotLayoutReferenced)
-				for _, segment := range snapshot.Segments {
-					segment.StorageVersion = version
-				}
-				snapshot.ManifestPaths = make([]string, count)
-				read := mockey.Mock((*snapshotstorage.SnapshotReader).ReadSnapshotFromMetadata).Return(snapshot, nil).Build()
-				defer read.UnPatch()
-				files, _, sources, err := expandSnapshotImportFiles(context.Background(), nil, milvusstorage.NewLocalChunkManager(),
-					SnapshotImportTestSchema(), "s3://source/root/snapshots/1/metadata/2.json", SnapshotImportTestOptions(), &datapb.SnapshotMetadata{FormatVersion: 6})
-				require.ErrorIs(t, err, merr.ErrDataIntegrity)
-				require.Contains(t, err.Error(), "manifest counts differ")
-				require.Nil(t, files)
-				require.Nil(t, sources)
-			})
-		}
+	for _, mixed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("mixed=%t", mixed), func(t *testing.T) {
+			snapshot := SnapshotImportTestData(datapb.SnapshotLayout_SnapshotLayoutReferenced)
+			snapshot.ManifestPaths = nil
+			snapshot.SegmentManifestPaths = nil
+			if mixed {
+				seg := snapshot.Segments[0]
+				seg.StorageVersion, seg.ManifestPath = milvusstorage.StorageV2, ""
+				snapshot.ManifestPaths = []string{"root/snapshots/1/manifests/20.avro"}
+				snapshot.SegmentManifestPaths = map[int64]string{seg.SegmentId: snapshot.ManifestPaths[0]}
+			}
+			defer mockey.Mock((*snapshotstorage.SnapshotReader).ReadSnapshotFromMetadata).Return(snapshot, nil).Build().UnPatch()
+			files, _, _, err := expandSnapshotImportFiles(context.Background(), nil, milvusstorage.NewLocalChunkManager(),
+				SnapshotImportTestSchema(), "s3://source/root/snapshots/1/metadata/2.json", SnapshotImportTestOptions(), &datapb.SnapshotMetadata{FormatVersion: 6})
+			require.NoError(t, err)
+			require.Len(t, files, 2)
+			if mixed {
+				require.Equal(t, snapshot.ManifestPaths[0], files[1].GetSnapshotSource().GetV2Reference().GetSnapshotManifestPath())
+			}
+		})
 	}
 }
 
@@ -2804,7 +2827,7 @@ func TestAttachSnapshotImportSourcesPreservesVersion(t *testing.T) {
 	snapshot := SnapshotImportTestData(datapb.SnapshotLayout_SnapshotLayoutReferenced)
 	files := []*internalpb.ImportFile{{SnapshotSource: &internalpb.SnapshotImportSource{Version: 12}}, {}}
 	_, err := attachSnapshotImportSources(context.Background(), milvusstorage.NewLocalChunkManager(),
-		"root/snapshots/1/metadata/2.json", snapshot, snapshot.Segments, nil, files)
+		"root/snapshots/1/metadata/2.json", snapshot, snapshot.Segments, nil, files, false)
 	require.NoError(t, err)
 	require.EqualValues(t, 12, files[0].SnapshotSource.Version)
 	require.Zero(t, files[1].SnapshotSource.Version, "the expansion boundary owns capability encoding")
@@ -2819,8 +2842,13 @@ func TestExpandSnapshotV2ReferenceValidation(t *testing.T) {
 			snapshot.Segments[0].StorageVersion = milvusstorage.StorageV2
 			snapshot.Segments[0].ManifestPath = ""
 			snapshot.ManifestPaths = []string{"root/snapshots/1/manifests/20.avro", "root/snapshots/1/manifests/10.avro"}
+			snapshot.SegmentManifestPaths = map[int64]string{
+				20: "root/snapshots/1/manifests/20.avro",
+				10: "root/snapshots/1/manifests/10.avro",
+			}
 			if mode == "avro_count" {
 				snapshot.ManifestPaths = snapshot.ManifestPaths[:1]
+				delete(snapshot.SegmentManifestPaths, 20)
 			} else {
 				switch mode {
 				case "malformed_storage_manifest":
@@ -2842,7 +2870,7 @@ func TestExpandSnapshotV2ReferenceValidation(t *testing.T) {
 			require.Nil(t, sources)
 			if mode == "avro_count" {
 				require.ErrorIs(t, err, merr.ErrDataIntegrity)
-				require.Contains(t, err.Error(), "manifest counts differ")
+				require.Contains(t, err.Error(), "missing Avro manifest")
 			}
 		})
 	}
@@ -3280,4 +3308,125 @@ func TestSnapshotImportBareKeyAcrossPrimaryAndSecondaryBuckets(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A per-PChannel end bound needs each file's source channel, and the version it
+// stamps must be one a worker without the bound rejects, so the cut cannot be
+// silently dropped. A bound without deletes must not read as a shared-L0 job:
+// there is no inventory to build and no bitmap scan to pay for.
+func TestExpandSnapshotImportPChannelEndTs(t *testing.T) {
+	PatchSnapshotImportInstance(t)
+
+	const uri = "s3://source/root/snapshots/1/metadata/2.json"
+	// The expansion sorts by segment id; the fixture lists segment 20 first.
+	channelOf := map[int64]string{10: "dml_0_4600v0", 20: "dml_1_4600v0"}
+	channels := []string{channelOf[10], channelOf[20]}
+	snapshot := SnapshotImportTestData(datapb.SnapshotLayout_SnapshotLayoutReferenced)
+	for _, segment := range snapshot.Segments {
+		segment.ChannelName = channelOf[segment.GetSegmentId()]
+	}
+	currentSnapshot := snapshot
+	read := mockey.Mock((*snapshotstorage.SnapshotReader).ReadSnapshotFromMetadata).To(
+		func(_ *snapshotstorage.SnapshotReader, _ context.Context, _ string, _ *datapb.SnapshotMetadata, _ bool) (*snapshotstorage.SnapshotData, error) {
+			return currentSnapshot, nil
+		},
+	).Build()
+	defer read.UnPatch()
+
+	option := func(value string) *commonpb.KeyValuePair {
+		return &commonpb.KeyValuePair{Key: importutilv2.SnapshotPChannelEndTs, Value: value}
+	}
+	now := tsoutil.ComposeTSByTime(time.Now())
+	later := tsoutil.ComposeTSByTime(time.Now().Add(time.Second))
+	opts := append(SnapshotImportTestOptions(),
+		option(fmt.Sprintf(`{"dml_0":"%d","dml_1":"%d"}`, now, later)))
+
+	files, normalized, l0Sources, err := expandSnapshotImportFiles(context.Background(), nil,
+		milvusstorage.NewLocalChunkManager(), SnapshotImportTestSchema(), uri, opts, &datapb.SnapshotMetadata{})
+	require.NoError(t, err)
+	require.NoError(t, importutilv2.ValidateSnapshotImportFiles(files, normalized))
+	require.NoError(t, importutilv2.ValidateImportPlan(files, normalized, l0Sources))
+	require.Empty(t, l0Sources, "a bound without deletes needs no inventory")
+	require.Len(t, files, len(channels))
+	wantV3 := importutilv2.EncodeSnapshotSourceVersion(importutilv2.SnapshotSourceCapabilities{Bounded: true})
+	for i, channel := range channels {
+		source := files[i].GetSnapshotSource()
+		require.Empty(t, files[i].GetPaths())
+		require.EqualValues(t, wantV3, source.GetVersion())
+		require.True(t, importutilv2.SnapshotSourceBounded(source))
+		require.False(t, importutilv2.SnapshotSourceUsesSharedL0(source))
+		require.Equal(t, channel, source.GetSourceChannel())
+		shared, err := importutilv2.SnapshotTaskL0Source(files[i:i+1], l0Sources)
+		require.NoError(t, err)
+		require.Nil(t, shared, "the reader must resolve the bound per file, not through a task bitmap")
+	}
+
+	// Mixed V2/V3 snapshots retain V2Reference and source scope across both
+	// non-L0 (26) and shared-L0 (30) bounded descriptors.
+	for _, withL0 := range []bool{false, true} {
+		t.Run(fmt.Sprintf("mixed_v2_v3/l0=%v", withL0), func(t *testing.T) {
+			mixed := SnapshotImportTestData(datapb.SnapshotLayout_SnapshotLayoutReferenced)
+			mixed.Segments[0].StorageVersion = milvusstorage.StorageV2
+			mixed.Segments[0].ManifestPath = ""
+			for _, segment := range mixed.Segments {
+				segment.ChannelName = channelOf[segment.GetSegmentId()]
+			}
+			if withL0 {
+				mixed.Segments = append(mixed.Segments, &datapb.SegmentDescription{
+					SegmentId: 30, PartitionId: 10, ChannelName: channelOf[20],
+					SegmentLevel: datapb.SegmentLevel_L0, StorageVersion: milvusstorage.StorageV1,
+					Deltalogs: []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{LogPath: "root/files/delete-30"}}}},
+				})
+				mixed.ManifestPaths = append(mixed.ManifestPaths, "root/snapshots/1/manifests/30.avro")
+			}
+			currentSnapshot = mixed
+			defer func() { currentSnapshot = snapshot }()
+
+			files, normalized, l0Sources, err := expandSnapshotImportFiles(context.Background(), nil,
+				milvusstorage.NewLocalChunkManager(), SnapshotImportTestSchema(), uri, opts, &datapb.SnapshotMetadata{FormatVersion: 6})
+			require.NoError(t, err)
+			require.NoError(t, importutilv2.ValidateImportPlan(files, normalized, l0Sources))
+			require.Equal(t, withL0, len(l0Sources) != 0)
+			wantVersion := importutilv2.EncodeSnapshotSourceVersion(importutilv2.SnapshotSourceCapabilities{
+				SharedL0: withL0, V2Reference: true, Bounded: true,
+			})
+			require.Len(t, files, 2)
+			for i, channel := range channels {
+				source := files[i].GetSnapshotSource()
+				require.EqualValues(t, wantVersion, source.GetVersion())
+				require.True(t, importutilv2.SnapshotSourceBounded(source))
+				require.Equal(t, withL0, importutilv2.SnapshotSourceUsesSharedL0(source))
+				require.Equal(t, channel, source.GetSourceChannel())
+				require.EqualValues(t, 10, source.GetSourcePartitionId())
+				if i == 1 {
+					require.NotNil(t, source.GetV2Reference())
+					require.Equal(t, "root/snapshots/1/manifests/20.avro", source.GetV2Reference().GetSnapshotManifestPath())
+				} else {
+					require.Nil(t, source.GetV2Reference())
+				}
+				shared, err := importutilv2.SnapshotTaskL0Source(files[i:i+1], l0Sources)
+				require.NoError(t, err)
+				if withL0 {
+					require.NotNil(t, shared)
+					require.Equal(t, channel, shared.GetSourceChannel())
+				} else {
+					require.Nil(t, shared)
+				}
+			}
+		})
+	}
+
+	// A channel left out of the map would import its bundle past the point
+	// replication resumes, so the job fails instead.
+	_, _, _, err = expandSnapshotImportFiles(context.Background(), nil,
+		milvusstorage.NewLocalChunkManager(), SnapshotImportTestSchema(), uri,
+		append(SnapshotImportTestOptions(), option(fmt.Sprintf(`{"dml_0":"%d"}`, now))), &datapb.SnapshotMetadata{})
+	require.ErrorContains(t, err, "do not cover source channel dml_1_4600v0")
+
+	// Source segments name VChannels; expansion resolves their PCH keys. A
+	// segment without a source channel cannot be bounded and must fail.
+	snapshot.Segments[0].ChannelName = ""
+	_, _, _, err = expandSnapshotImportFiles(context.Background(), nil,
+		milvusstorage.NewLocalChunkManager(), SnapshotImportTestSchema(), uri, opts, &datapb.SnapshotMetadata{})
+	require.ErrorContains(t, err, "carries no source channel")
 }

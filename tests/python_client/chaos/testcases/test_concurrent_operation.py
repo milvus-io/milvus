@@ -26,6 +26,7 @@ from chaos.checker import (
     SearchChecker,
     SnapshotChecker,
     SnapshotRestoreChecker,
+    StructArrayTextMatchChecker,
     TextMatchChecker,
     UpsertChecker,
     configure_heavy_operation_schedules,
@@ -36,6 +37,7 @@ from common.common_type import CaseLabel
 from common.milvus_sys import MilvusSys
 from delayed_assert import assert_expectations
 from pymilvus import connections
+from utils.util_common import parse_duration_seconds
 from utils.util_k8s import get_milvus_instance_name, wait_pods_ready
 from utils.util_log import test_log as log
 
@@ -132,6 +134,9 @@ class TestOperations(TestBase):
             Op.null_vector_query: NullVectorQueryChecker(collection_name=c_name),
             Op.add_vector_field: AddVectorFieldChecker(collection_name=c_name),
         }
+        stm_checker = StructArrayTextMatchChecker()
+        if stm_checker.supported:
+            checkers[Op.struct_array_text_match] = stm_checker
         configure_heavy_operation_schedules(checkers)
         # The single-request workload creates the recovery collection; creating
         # one per concurrent worker would multiply the post-chaos workload.
@@ -151,16 +156,14 @@ class TestOperations(TestBase):
         # start the monitor threads to check the milvus ops
         log.info("*********************Test Start**********************")
         log.info(connections.get_connection_addr("default"))
+        request_duration_seconds = parse_duration_seconds(request_duration)
         self.init_health_checkers(collection_name=collection_name)
         recovery_checker = self.health_checkers.get(Op.recovery_continuation)
         with cc.monitor_threads(self.health_checkers):
             log.info("*********************Load Start**********************")
-            request_duration = request_duration.replace("h", "*3600+").replace("m", "*60+").replace("s", "")
-            if request_duration[-1] == "+":
-                request_duration = request_duration[:-1]
-            request_duration = eval(request_duration)
+            step_seconds = int(request_duration_seconds) // 10
             for i in range(10):
-                sleep(request_duration // 10)
+                sleep(step_seconds)
                 for checker in self.health_checkers.values():
                     checker.check_result()
             # The pod-failure experiment can still have most of its seven-minute

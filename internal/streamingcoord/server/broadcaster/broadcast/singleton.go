@@ -5,6 +5,7 @@ import (
 
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/balancer/balance"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster"
+	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/syncutil"
@@ -26,19 +27,21 @@ func GetWithContext(ctx context.Context) (broadcaster.Broadcaster, error) {
 	return singleton.GetWithContext(ctx)
 }
 
+// The broadcaster and balancer recover concurrently. Wait for the balancer to
+// persist streaming enablement before admitting DDL on a fresh cluster.
+func readyBroadcaster(ctx context.Context) (broadcaster.Broadcaster, error) {
+	if _, err := balance.GetWithContext(ctx); err != nil {
+		return nil, err
+	}
+	return singleton.GetWithContext(ctx)
+}
+
 // StartBroadcastWithResourceKeys starts a broadcast with resource keys.
 // Return ErrNotPrimary if the cluster is not primary, so no DDL message can be broadcasted.
 func StartBroadcastWithResourceKeys(ctx context.Context, resourceKeys ...message.ResourceKey) (broadcaster.BroadcastAPI, error) {
-	broadcaster, err := singleton.GetWithContext(ctx)
+	broadcaster, err := readyBroadcaster(ctx)
 	if err != nil {
 		return nil, err
-	}
-	b, err := balance.GetWithContext(ctx)
-	if err != nil {
-		return nil, err
-	}
-	if err := b.WaitUntilWALbasedDDLReady(ctx); err != nil {
-		return nil, merr.Wrap(err, "failed to wait until WAL based DDL ready")
 	}
 	return broadcaster.WithResourceKeys(ctx, resourceKeys...)
 }
@@ -46,36 +49,40 @@ func StartBroadcastWithResourceKeys(ctx context.Context, resourceKeys ...message
 // StartUnreplicableBroadcastWithResourceKeys starts a broadcast that stays in this cluster.
 // It is accepted on any replicate role. The message passed to Broadcast must be unreplicable.
 func StartUnreplicableBroadcastWithResourceKeys(ctx context.Context, resourceKeys ...message.ResourceKey) (broadcaster.BroadcastAPI, error) {
-	broadcaster, err := singleton.GetWithContext(ctx)
+	broadcaster, err := readyBroadcaster(ctx)
 	if err != nil {
 		return nil, err
 	}
-	b, err := balance.GetWithContext(ctx)
-	if err != nil {
-		return nil, err
+	api, err := broadcaster.WithUnreplicableResourceKeys(ctx, resourceKeys...)
+	// No task has been submitted yet, so even callers without an idempotency key can retry.
+	if err != nil && status.AsStreamingError(err).IsOnShutdown() {
+		return nil, merr.WrapErrServiceUnavailableErr(err, "failed to start local broadcast")
 	}
-	if err := b.WaitUntilWALbasedDDLReady(ctx); err != nil {
-		return nil, merr.Wrap(err, "failed to wait until WAL based DDL ready")
-	}
-	return broadcaster.WithUnreplicableResourceKeys(ctx, resourceKeys...)
+	return api, err
 }
 
 // StartBroadcastWithSecondaryClusterResourceKey starts a broadcast with exclusive cluster resource key
 // and verifies the cluster is secondary. Returns error if the cluster is primary.
 // This is used for force promote operations that should only be executed on secondary clusters.
 func StartBroadcastWithSecondaryClusterResourceKey(ctx context.Context) (broadcaster.BroadcastAPI, error) {
-	broadcaster, err := singleton.GetWithContext(ctx)
+	broadcaster, err := readyBroadcaster(ctx)
 	if err != nil {
 		return nil, err
-	}
-	b, err := balance.GetWithContext(ctx)
-	if err != nil {
-		return nil, err
-	}
-	if err := b.WaitUntilWALbasedDDLReady(ctx); err != nil {
-		return nil, merr.Wrap(err, "failed to wait until WAL based DDL ready")
 	}
 	return broadcaster.WithSecondaryClusterResourceKey(ctx)
+}
+
+// HasPendingBroadcast returns false before the broadcaster is registered.
+func HasPendingBroadcast(collectionID int64, msgTypes ...message.MessageType) bool {
+	return singleton.Ready() && singleton.Get().HasPendingBroadcast(collectionID, msgTypes...)
+}
+
+// PendingCommitImportAckTimeTick returns zero until the broadcaster is registered.
+func PendingCommitImportAckTimeTick(collectionID, jobID int64, vchannel string) uint64 {
+	if !singleton.Ready() {
+		return 0
+	}
+	return singleton.Get().PendingCommitImportAckTimeTick(collectionID, jobID, vchannel)
 }
 
 // GetPendingSchemaFileResources returns pending schema file resource IDs
@@ -102,4 +109,13 @@ func Release() {
 		return
 	}
 	singleton.Get().Close()
+}
+
+// AttachDataViews restores broadcast references before DataCoord starts GC.
+func AttachDataViews(ctx context.Context, source broadcaster.DataViewSource) error {
+	b, err := GetWithContext(ctx)
+	if err != nil {
+		return err
+	}
+	return b.AttachDataViews(ctx, source)
 }

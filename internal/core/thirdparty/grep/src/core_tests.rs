@@ -38,13 +38,14 @@ fn search(patterns: &[&str], options: MatchOptions, inputs: &[&str]) -> BatchRes
         .unwrap()
 }
 
+// Compare logical-line spans independently of retained output terminators.
 fn rows(result: &TextResult) -> Vec<(&str, Vec<(u64, u64)>)> {
     result
         .lines
         .iter()
         .map(|line| {
             (
-                line.content.as_ref(),
+                line.content.strip_suffix('\n').unwrap_or(&line.content),
                 line.spans.iter().map(|s| (s.start, s.end)).collect(),
             )
         })
@@ -172,7 +173,7 @@ fn byte_mode_preserves_partial_character_spans_and_context() {
         let partial = search(&[r"(?-u:\xA9)"], options, &["before\né中a\nafter"]);
         let lines = &partial.texts[0].lines;
         let hit = &lines[context as usize];
-        assert_eq!(hit.content.as_ref(), "é中a");
+        assert_eq!(hit.content.as_ref(), "é中a\n");
         assert_eq!((hit.line_number, hit.line_start_offset), (2, 7));
         assert_eq!(hit.spans.as_ref(), &[Span { start: 1, end: 2 }]);
         assert_eq!(lines.len(), 1 + 2 * context as usize);
@@ -234,7 +235,7 @@ fn rg_json_printer_agrees_for_common_patterns() {
                 let text = d["lines"]["text"].as_str().unwrap();
                 expected.push(Line {
                     is_match: record["type"] == "match",
-                    content: text.strip_suffix('\n').unwrap_or(text).into(),
+                    content: text.into(),
                     line_number: d["line_number"].as_u64().unwrap(),
                     line_start_offset: d["absolute_offset"].as_u64().unwrap(),
                     spans: d["submatches"]
@@ -484,27 +485,23 @@ fn invalid_limits_and_missing_patterns_are_rejected() {
 }
 
 #[test]
-fn invalid_later_text_fails_batch_before_matching_and_session_recovers() {
-    let mut session = Session::new(&plan(&["a"], MatchOptions::default()));
-    // Enough metadata, but no space for matching payload. Validate all inputs first.
-    let limits = (size_of::<BatchResult>() + 2 * size_of::<TextResult>()) as u64;
-    let error = session
-        .execute_accounted(&[b"a", &[0xff]], limits, ResultOverhead::default())
-        .unwrap_err();
+fn details_validate_only_retained_lines_and_preserve_batch_errors() {
+    let mut session = Session::new(&plan(&["hit"], MatchOptions::default()));
+    let run = |s: &mut Session, inputs: &[&[u8]]| {
+        s.execute_accounted(inputs, execution_limits(), ResultOverhead::default())
+    };
+    let ok = run(&mut session, &[b"\xff", b"hit\nmiss\xff"]).unwrap();
+    assert!(!ok.texts[0].matched);
+    assert_eq!(ok.texts[1].lines[0].content.as_ref(), "hit\n");
     assert!(matches!(
-        error,
-        Error::InvalidUtf8 {
+        run(&mut session, &[b"hit", b"hit\xff"]),
+        Err(Error::InvalidUtf8 {
             kind: InputKind::Text,
             index: 1,
             ..
-        }
+        })
     ));
-    assert!(!session
-        .execute_accounted(&[b"a"], execution_limits(), ResultOverhead::default())
-        .unwrap()
-        .texts[0]
-        .lines
-        .is_empty());
+    assert!(run(&mut session, &[b"hit"]).is_ok());
 }
 
 #[test]
@@ -690,7 +687,7 @@ fn original_line_coordinates_for_empty_lines_and_terminal_lf() {
             )
         })
         .collect();
-    assert_eq!(coordinates, [(1, 0, ""), (2, 1, "中\r"), (3, 6, "")]);
+    assert_eq!(coordinates, [(1, 0, "\n"), (2, 1, "中\r\n"), (3, 6, "\n")]);
     assert!(r.texts[1].lines.is_empty());
 }
 
@@ -790,14 +787,14 @@ fn max_count_does_not_bypass_validation_or_cancellation() {
         };
         assert!(Plan::compile(&[b"["], options, compile_limits()).is_err());
         let mut session = Session::new(&plan(&["error"], options));
-        assert!(matches!(
-            session.execute_accounted(
-                &[b"error\n\xff"],
+        let result = session
+            .execute_accounted(
+                &[b"error\nerror\xff"],
                 execution_limits(),
-                ResultOverhead::default()
-            ),
-            Err(Error::InvalidUtf8 { .. })
-        ));
+                ResultOverhead::default(),
+            )
+            .unwrap();
+        assert_eq!(result.texts[0].lines.len(), max_count.unwrap() as usize);
         session.cancellation_token().cancel();
         assert!(matches!(
             session.execute_accounted(&[b"error"], execution_limits(), ResultOverhead::default()),
@@ -831,7 +828,7 @@ fn context_windows_match_a_line_union_oracle() {
                     };
                     let result = search(&[pattern], options, &inputs);
                     for (text, actual) in inputs.iter().zip(&result.texts) {
-                        let lines: Vec<_> = text.split_terminator('\n').collect();
+                        let lines: Vec<_> = text.split_inclusive('\n').collect();
                         let hits: Vec<_> = lines
                             .iter()
                             .enumerate()
@@ -856,7 +853,7 @@ fn context_windows_match_a_line_union_oracle() {
                                     line.contains(pattern),
                                 ));
                             }
-                            offset += line.len() as u64 + 1;
+                            offset += line.len() as u64;
                         }
                         let actual: Vec<_> = actual
                             .lines
@@ -915,13 +912,18 @@ fn context_budget_validation_and_session_reuse() {
             1 + usize::from(before_context > 0) + usize::from(after_context > 0)
         );
         assert!(result.texts[1].lines.is_empty());
-        assert!(matches!(
-            session.execute_accounted(&[b"hit\n\xff"], execution_limits(), overhead),
-            Err(Error::InvalidUtf8 {
-                kind: InputKind::Text,
-                ..
-            })
-        ));
+        let result = session.execute_accounted(&[b"hit\n\xff"], execution_limits(), overhead);
+        if after_context > 0 {
+            assert!(matches!(
+                result,
+                Err(Error::InvalidUtf8 {
+                    kind: InputKind::Text,
+                    ..
+                })
+            ));
+        } else {
+            assert!(result.is_ok());
+        }
         session.cancellation_token().cancel();
         assert!(matches!(
             session.execute_accounted(&[text.as_bytes()], execution_limits(), overhead),
@@ -962,7 +964,10 @@ fn line_local_spans_ignore_buffer_position_and_terminal_lf() {
                             .find(|hit| hit.line_start_offset == prefix.len() as u64)
                             .unwrap();
                         assert!(hit.is_match, "{pattern:?}");
-                        assert_eq!(hit.content.as_ref(), line);
+                        assert_eq!(
+                            hit.content.as_ref(),
+                            format!("{line}{}", if suffix.is_empty() { "" } else { "\n" })
+                        );
                         assert_eq!(hit.spans.iter().map(|s| (s.start, s.end)).collect::<Vec<_>>(), spans,
                             "{pattern:?}, {before_context}/{after_context}, prefix bytes={}, suffix={suffix:?}", prefix.len());
                     }
@@ -970,4 +975,104 @@ fn line_local_spans_ignore_buffer_position_and_terminal_lf() {
             }
         }
     }
+}
+
+#[test]
+fn summaries_count_lines_without_allocating_details_and_reset_per_input() {
+    for mode in [crate::ResultMode::Count, crate::ResultMode::Exists] {
+        for cap in [None, Some(0), Some(1), Some(2), Some(8)] {
+            let p = plan(
+                &["hit", "hit"],
+                MatchOptions {
+                    result_mode: mode,
+                    max_count: cap,
+                    before_context: u64::MAX,
+                    after_context: u64::MAX,
+                    ..Default::default()
+                },
+            );
+            let mut session = Session::new(&p);
+            for _ in 0..2 {
+                let got = session
+                    .execute_accounted(
+                        &[b"before\nhit hit\nmiss\nhit\nhit\n", b"", b"miss", b"hit"],
+                        4096,
+                        ResultOverhead::default(),
+                    )
+                    .unwrap();
+                for (actual, total) in got.texts.iter().zip([3, 0, 0, 1]) {
+                    let limit = if cap == Some(0) {
+                        0
+                    } else if mode == crate::ResultMode::Exists {
+                        1
+                    } else {
+                        cap.unwrap_or(u64::MAX)
+                    };
+                    assert_eq!(actual.count, total.min(limit));
+                    assert_eq!(actual.matched, total.min(limit) > 0);
+                    assert!(actual.lines.is_empty());
+                    if total > 0 && limit > 0 {
+                        assert_eq!(actual.complete, total < limit);
+                    }
+                }
+            }
+        }
+    }
+    // Empty/zero-width patterns count matching lines, not their many spans.
+    let got = search(
+        &[""],
+        MatchOptions {
+            result_mode: crate::ResultMode::Count,
+            ..Default::default()
+        },
+        &["\né中\nx\r\n"],
+    );
+    assert_eq!(got.texts[0].count, 3);
+    assert!(got.texts[0].complete && got.texts[0].lines.is_empty());
+}
+
+#[test]
+fn summaries_avoid_detail_budgets_but_preserve_failures() {
+    let text = "hit ".repeat(20000);
+    for mode in [crate::ResultMode::Count, crate::ResultMode::Exists] {
+        let p = plan(
+            &["hit"],
+            MatchOptions {
+                result_mode: mode,
+                ..Default::default()
+            },
+        );
+        let mut session = Session::new(&p);
+        let got = session
+            .execute_accounted(&[text.as_bytes()], 1024, ResultOverhead::default())
+            .unwrap();
+        assert!(got.texts[0].matched && got.texts[0].lines.is_empty());
+        assert_eq!(got.texts[0].count, 1);
+        let binary = session
+            .execute_accounted(&[b"hit\xff\nhit"], 1024, ResultOverhead::default())
+            .unwrap();
+        assert!(binary.texts[0].matched && binary.texts[0].lines.is_empty());
+        assert_eq!(
+            binary.texts[0].count,
+            if mode == crate::ResultMode::Count {
+                2
+            } else {
+                1
+            }
+        );
+        assert!(matches!(
+            session.execute_accounted(&[b"hit"], 1, ResultOverhead::default()),
+            Err(Error::ResourceLimit(LimitKind::ResultBytes))
+        ));
+        session.cancellation_token().cancel();
+        assert!(matches!(
+            session.execute_accounted(&[b"hit"], 1024, ResultOverhead::default()),
+            Err(Error::Cancelled)
+        ));
+    }
+    let mut details = Session::new(&plan(&["hit"], MatchOptions::default()));
+    assert!(matches!(
+        details.execute_accounted(&[text.as_bytes()], 1024, ResultOverhead::default()),
+        Err(Error::ResourceLimit(LimitKind::ResultBytes))
+    ));
 }

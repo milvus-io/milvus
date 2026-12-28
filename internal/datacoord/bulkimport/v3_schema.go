@@ -38,7 +38,6 @@ type importSchemaProjection struct {
 	Functions       []*schemapb.FunctionSchema
 	Properties      []*commonpb.KeyValuePair
 	EnableDynamic   bool
-	EnableNamespace bool
 	FileResourceIDs []int64
 	DbName          string
 }
@@ -61,7 +60,6 @@ func compareImportSchemaProjection(frozen, current *schemapb.CollectionSchema) (
 func buildImportSchemaProjection(schema *schemapb.CollectionSchema) *importSchemaProjection {
 	projection := &importSchemaProjection{
 		EnableDynamic:   schema.GetEnableDynamicField(),
-		EnableNamespace: schema.GetEnableNamespace(),
 		FileResourceIDs: append([]int64(nil), schema.GetFileResourceIds()...),
 		DbName:          schema.GetDbName(),
 	}
@@ -106,9 +104,7 @@ func buildImportSchemaProjection(schema *schemapb.CollectionSchema) *importSchem
 		case common.CollectionTTLConfigKey,
 			common.CollectionTTLFieldKey,
 			common.TimezoneKey,
-			common.CollectionAllowInsertNonBM25FunctionOutputs,
-			common.NamespaceModeKey,
-			common.NamespaceShardingEnabledKey:
+			common.CollectionAllowInsertNonBM25FunctionOutputs:
 			projection.Properties = append(projection.Properties, proto.Clone(property).(*commonpb.KeyValuePair))
 		}
 	}
@@ -123,7 +119,7 @@ func buildImportSchemaProjection(schema *schemapb.CollectionSchema) *importSchem
 }
 
 func (p *importSchemaProjection) equal(other *importSchemaProjection) bool {
-	if p == nil || other == nil || p.EnableDynamic != other.EnableDynamic || p.EnableNamespace != other.EnableNamespace || p.DbName != other.DbName {
+	if p == nil || other == nil || p.EnableDynamic != other.EnableDynamic || p.DbName != other.DbName {
 		return false
 	}
 	if len(p.Fields) != len(other.Fields) || len(p.StructFields) != len(other.StructFields) || len(p.Functions) != len(other.Functions) ||

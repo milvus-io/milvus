@@ -32,11 +32,21 @@
 
 namespace milvus::storage {
 class V1RemoteSource;
-}
+struct EntryMeta;
+}  // namespace milvus::storage
 
 namespace milvus::index {
 
 struct PackedIndexSource;
+
+struct PackedReadEstimate {
+    uint64_t storage_bytes{0};
+    uint64_t scratch_bytes{0};
+    uint64_t largest_task{0};
+
+    void
+    AddEntry(const storage::EntryMeta& entry, bool async, bool may_write_files);
+};
 
 // Admission reserve for resident scalar reader metadata, charged once per index.
 inline constexpr uint64_t kScalarIndexFixedResidentBytes = 2 * 1024;
@@ -52,7 +62,8 @@ IndexLoadResource(DataType field_type,
                   const std::map<std::string, std::string>& index_params,
                   bool mmap_enable,
                   int64_t num_rows,
-                  int64_t dim);
+                  int64_t dim,
+                  std::optional<bool> encrypted = std::nullopt);
 
 LoadResourceRequest
 ScalarIndexLoadResource(DataType field_type,
@@ -60,7 +71,8 @@ ScalarIndexLoadResource(DataType field_type,
                         uint64_t index_size_in_bytes,
                         const std::map<std::string, std::string>& index_params,
                         bool mmap_enable,
-                        int64_t num_rows);
+                        int64_t num_rows,
+                        std::optional<bool> encrypted = std::nullopt);
 
 struct ScalarIndexLoadResources {
     LoadResourceRequest request;

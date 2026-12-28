@@ -7,6 +7,7 @@ import (
 	"github.com/stretchr/testify/assert"
 
 	"github.com/milvus-io/milvus/pkg/v3/common"
+	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mq/msgstream"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
@@ -43,18 +44,35 @@ func TestSelectMQType(t *testing.T) {
 	assert.Equal(t, mustSelectMQType(false, mqTypeWoodpecker, mqEnable{true, true, true, true}), mqTypeWoodpecker)
 }
 
-func TestTestRocksmqPath(t *testing.T) {
-	p1 := testRocksmqPath()
-	p2 := testRocksmqPath()
-	assert.NotEqual(t, p1, p2, "each call should return a unique path")
-	assert.Contains(t, p1, "rdb_data")
-}
-
 func TestNewDefaultFactory(t *testing.T) {
 	paramtable.Init()
 	f := NewDefaultFactory(true)
 	assert.NotNil(t, f)
 	assert.True(t, f.standAlone)
+}
+
+func TestStandaloneFactoryInitRegistersMQ(t *testing.T) {
+	paramtable.Init()
+	params := paramtable.Get()
+	mqType := params.MQCfg.Type.SwapTempValue(mqTypeRocksmq)
+	defer params.MQCfg.Type.SwapTempValue(mqType)
+	storageType := params.CommonCfg.StorageType.SwapTempValue("local")
+	defer params.CommonCfg.StorageType.SwapTempValue(storageType)
+	path := params.LocalStorageCfg.Path.SwapTempValue(t.TempDir())
+	defer params.LocalStorageCfg.Path.SwapTempValue(path)
+
+	var registered []string
+	patch := mockey.Mock(metrics.RegisterMQType).To(func(name string) {
+		registered = append(registered, name)
+	}).Build()
+	defer patch.UnPatch()
+	f := NewFactory(true)
+	f.Init(params)
+	f.Init(params)
+	assert.Equal(t, []string{mqTypeRocksmq}, registered)
+	manager, err := f.NewPersistentStorageChunkManager(t.Context())
+	assert.NoError(t, err)
+	assert.NotNil(t, manager)
 }
 
 func TestMockDefaultFactory(t *testing.T) {

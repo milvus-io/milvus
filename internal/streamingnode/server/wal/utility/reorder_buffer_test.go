@@ -110,7 +110,7 @@ func TestReOrderByTimeTickBufferDeduplicatesConfirmedTimeTick(t *testing.T) {
 
 			// The original has left the buffer. A retry can have a different
 			// physical ID but still belongs to the already confirmed prefix.
-			second := message.NewImmutableMesasge(newReorderBufferTestMessageID(2), first.Payload(), first.Properties().ToRawMap())
+			second := message.NewImmutableMesasge(newReorderBufferTestMessageID(2), first.IntoMessageProto().Payload, first.Properties().ToRawMap())
 			result, err = buf.Push(second)
 			require.NoError(t, err)
 			require.Equal(t, tc.dropped, result.Dropped)

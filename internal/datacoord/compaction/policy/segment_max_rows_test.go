@@ -17,6 +17,7 @@
 package policy
 
 import (
+	"math"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -70,6 +71,32 @@ func TestRowCapSizing(t *testing.T) {
 		require.Zero(t, PlanMaxSegmentRows(gb, gb, 0))
 		require.Zero(t, PlanMaxSegmentRows(0, gb, maxRows))
 	})
+}
+
+func TestFragmentRowBudgetPrecision(t *testing.T) {
+	const (
+		gb      int64 = 1 << 30
+		maxRows int64 = (1 << 53) + 3
+	)
+	tests := []struct {
+		name         string
+		planMaxSize  int64
+		expectedSize int64
+		maxRows      int64
+		want         int64
+	}{
+		{"large cap below a quarter boundary", gb / 4, gb, maxRows, 2251799813685248},
+		{"one row below the reported cap", gb / 4, gb, maxRows - 1, 2251799813685248},
+		{"at a quarter boundary", gb / 4, gb, maxRows + 1, 2251799813685249},
+		{"default cap", gb / 4, gb, 4_000_000, 1_000_000},
+		{"minimum positive budget", gb / 4, gb, 1, 1},
+		{"near full size with a wide product", math.MaxInt64 - 1, math.MaxInt64, math.MaxInt64, math.MaxInt64 - 1},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			require.Equal(t, tt.want, PlanMaxSegmentRows(tt.planMaxSize, tt.expectedSize, tt.maxRows))
+		})
+	}
 }
 
 // Clustering derives its row limits from the expected size and the measured

@@ -23,6 +23,7 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/resource"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/idempotency"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/lock"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/timetick"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/registry"
 	internaltypes "github.com/milvus-io/milvus/internal/types"
@@ -55,6 +56,7 @@ func TestWALIdempotencyAppend(t *testing.T) {
 	openerBuilder := registry.MustGetBuilder(
 		message.WALNameTest,
 		idempotency.NewInterceptorBuilder(),
+		lock.NewInterceptorBuilder(),
 		timetick.NewInterceptorBuilder(),
 	)
 	opener, err := openerBuilder.Build()
@@ -120,6 +122,7 @@ func TestRecoveryStartsWALSummary(t *testing.T) {
 	openerBuilder := registry.MustGetBuilder(
 		message.WALNameTest,
 		idempotency.NewInterceptorBuilder(),
+		lock.NewInterceptorBuilder(),
 		timetick.NewInterceptorBuilder(),
 	)
 	opener, err := openerBuilder.Build()
@@ -163,6 +166,11 @@ func initIdempotencyResourceForTest(t *testing.T) storage.ChunkManager {
 	vchannels := make(map[string]*streamingpb.VChannelMeta)
 
 	rc := mocks.NewMockMixCoordClient(t)
+	var nextID atomic.Int64
+	rc.EXPECT().AllocID(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, req *rootcoordpb.AllocIDRequest, opts ...grpc.CallOption) (*rootcoordpb.AllocIDResponse, error) {
+		start := nextID.Add(int64(req.Count)) - int64(req.Count) + 1
+		return &rootcoordpb.AllocIDResponse{Status: merr.Success(), ID: start, Count: req.Count}, nil
+	}).Maybe()
 	tso := atomic.Uint64{}
 	tso.Store(tsoutil.ComposeTSByTime(time.Now()))
 	rc.EXPECT().AllocTimestamp(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, req *rootcoordpb.AllocTimestampRequest, opts ...grpc.CallOption) (*rootcoordpb.AllocTimestampResponse, error) {

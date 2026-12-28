@@ -525,7 +525,7 @@ func TestFlushInsertBufferMaterializesMissingBM25Output(t *testing.T) {
 		before := proto.Clone(cached)
 		_, err := writer.FlushInsertBuffer(context.Background(), pack)
 		require.NoError(t, err)
-		_, stats, err := buildGrowingInsertData(schema, pack)
+		_, stats, err := buildGrowingInsertData(t.Context(), schema, pack)
 		require.NoError(t, err)
 		require.NotNil(t, stats[102])
 		require.True(t, proto.Equal(before, cached), "persistence retries cannot modify the cached raw Body")
@@ -557,10 +557,31 @@ func TestFlushInsertBufferMaterializesMissingBM25Output(t *testing.T) {
 		mockey.PatchConvey("no function execution for materialized WAL", t, func() {
 			patch := mockey.Mock((*function.FunctionRunnerLocalStore).FillEmbeddingData).
 				Return(merr.WrapErrServiceInternalMsg("must not execute again")).Build()
-			data, _, err := buildGrowingInsertData(schema, packFor())
+			data, _, err := buildGrowingInsertData(t.Context(), schema, packFor())
 			require.NoError(t, err)
 			require.Equal(t, expected, data[0].Data[102].(*storage.SparseFloatVectorFieldData).Contents)
 			require.Zero(t, patch.Times())
 		})
 	})
+}
+
+func TestBuildGrowingInsertDataRejectsInvalidPack(t *testing.T) {
+	schema := testGrowingPackSchema()
+	for _, tc := range []struct {
+		name   string
+		schema *schemapb.CollectionSchema
+		pack   *flushPack
+		want   string
+	}{
+		{"missing primary key", &schemapb.CollectionSchema{}, &flushPack{}, "primary field is not found"},
+		{"empty pack", schema, &flushPack{}, "growing insert pack has no insert messages"},
+		{"nil WAL message", schema, &flushPack{Inserts: []message.ImmutableMessage{nil}}, "nil insert WAL message"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			batches, stats, err := buildGrowingInsertData(context.Background(), tc.schema, tc.pack)
+			require.ErrorContains(t, err, tc.want)
+			require.Empty(t, batches)
+			require.Empty(t, stats)
+		})
+	}
 }

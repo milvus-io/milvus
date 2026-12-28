@@ -28,6 +28,8 @@ import (
 	"go.etcd.io/etcd/api/v3/v3rpc/rpctypes"
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/test/bufconn"
 )
 
@@ -66,6 +68,9 @@ func TestIsRetriableWatchErr_WatchCanceledByAuthFailure(t *testing.T) {
 		{"not capable", rpctypes.ErrGRPCNotCapable, false},
 		{"unhealthy", rpctypes.ErrGRPCUnhealthy, true},
 		{"too many requests", rpctypes.ErrGRPCRequestTooManyRequests, true},
+		{"grpc deadline exceeded", status.Error(codes.DeadlineExceeded, context.DeadlineExceeded.Error()), true},
+		{"etcd 3.5 unknown deadline", status.Error(codes.Unknown, context.DeadlineExceeded.Error()), true},
+		{"unmapped unknown error", status.Error(codes.Unknown, "other server error"), false},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

@@ -18,6 +18,7 @@ package producer
 
 import (
 	"context"
+	"fmt"
 	"sync"
 	"testing"
 	"time"
@@ -35,6 +36,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
+	upsertfixture "github.com/milvus-io/milvus/pkg/v3/streaming/util/message/testutils"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/walimplstest"
 )
@@ -178,15 +180,16 @@ func TestProduceGuard_Commit_NoMessages(t *testing.T) {
 	})
 }
 
-func TestProduceGuardCommitPartialUpdateSingleMessageUsesTxn(t *testing.T) {
+func TestProduceGuardCommitPartialUpdateMultiMessageUsesTxn(t *testing.T) {
 	rp := &ResumableProducer{opts: &ProducerOptions{PChannel: "p1"}}
 
-	msg := createRealPartialUpdateInsertMessage(t, "test-v")
+	first := createRealPartialUpdateUpsertMessage(t, "test-v")
+	second := createRealPartialUpdateUpsertMessage(t, "test-v")
 
 	var (
 		mu           sync.Mutex
 		seen         []message.MessageType
-		bodyTxn      *message.TxnContext
+		bodyTxns     []*message.TxnContext
 		commitMsg    message.MutableMessage
 		beginTxnCtx  = &message.TxnContext{TxnID: 1, Keepalive: time.Second}
 		producePatch = mockey.Mock((*ResumableProducer).produceInternal).To(
@@ -198,8 +201,8 @@ func TestProduceGuardCommitPartialUpdateSingleMessageUsesTxn(t *testing.T) {
 				switch m.MessageType() {
 				case message.MessageTypeBeginTxn:
 					return &types.AppendResult{TxnCtx: beginTxnCtx}, nil
-				case message.MessageTypeInsert:
-					bodyTxn = m.TxnContext()
+				case message.MessageTypeUpsert:
+					bodyTxns = append(bodyTxns, m.TxnContext())
 					return &types.AppendResult{TxnCtx: m.TxnContext()}, nil
 				case message.MessageTypeCommitTxn:
 					commitMsg = m
@@ -211,17 +214,21 @@ func TestProduceGuardCommitPartialUpdateSingleMessageUsesTxn(t *testing.T) {
 	)
 	defer producePatch.UnPatch()
 
-	guard := &ProduceGuard{producer: rp, msgs: []message.MutableMessage{msg}}
+	guard := &ProduceGuard{producer: rp, msgs: []message.MutableMessage{first, second}}
 	result, err := guard.commit(context.Background())
 	require.NoError(t, err)
 	require.NotNil(t, result)
 	assert.Equal(t, []message.MessageType{
 		message.MessageTypeBeginTxn,
-		message.MessageTypeInsert,
+		message.MessageTypeUpsert,
+		message.MessageTypeUpsert,
 		message.MessageTypeCommitTxn,
 	}, seen)
-	require.NotNil(t, bodyTxn)
-	assert.Equal(t, beginTxnCtx.TxnID, bodyTxn.TxnID)
+	require.Len(t, bodyTxns, 2)
+	for _, bodyTxn := range bodyTxns {
+		require.NotNil(t, bodyTxn)
+		assert.Equal(t, beginTxnCtx.TxnID, bodyTxn.TxnID)
+	}
 	require.NotNil(t, commitMsg)
 	require.True(t, message.HasPartialUpdateCAS(commitMsg))
 	marker, ok := commitMsg.Properties().Get("_puc")
@@ -230,7 +237,7 @@ func TestProduceGuardCommitPartialUpdateSingleMessageUsesTxn(t *testing.T) {
 }
 
 func TestProduceGuardPartialUpdateTxnExpiredReturnsCASRetry(t *testing.T) {
-	msg := createRealPartialUpdateInsertMessage(t, "test-v")
+	msg := createRealPartialUpdateUpsertMessage(t, "test-v")
 	guard := &ProduceGuard{
 		producer: &ResumableProducer{opts: &ProducerOptions{PChannel: "p1"}},
 		msgs:     []message.MutableMessage{msg},
@@ -256,57 +263,68 @@ func TestProduceGuardPartialUpdateTxnExpiredReturnsCASRetry(t *testing.T) {
 }
 
 func TestProduceGuardOrdinaryTxnExpiredReplaysWholeTransaction(t *testing.T) {
-	msgs := []message.MutableMessage{
-		createRealInsertMessage(t, "test-v"),
-		createRealInsertMessage(t, "test-v"),
-	}
-	guard := &ProduceGuard{
-		producer: &ResumableProducer{opts: &ProducerOptions{PChannel: "p1"}},
-		msgs:     msgs,
-	}
-
-	var (
-		mu        sync.Mutex
-		beginIDs  []message.TxnID
-		bodyCount = make(map[message.TxnID]int)
-		commitIDs []message.TxnID
-	)
-	nextTxnID := message.TxnID(1)
-	producePatch := mockey.Mock((*ResumableProducer).produceInternal).To(
-		func(_ *ResumableProducer, _ context.Context, msg message.MutableMessage) (*types.AppendResult, error) {
-			mu.Lock()
-			defer mu.Unlock()
-
-			switch msg.MessageType() {
-			case message.MessageTypeBeginTxn:
-				txnCtx := &message.TxnContext{TxnID: nextTxnID, Keepalive: time.Second}
-				nextTxnID++
-				beginIDs = append(beginIDs, txnCtx.TxnID)
-				return &types.AppendResult{TxnCtx: txnCtx}, nil
-			case message.MessageTypeCommitTxn:
-				txnID := msg.TxnContext().TxnID
-				commitIDs = append(commitIDs, txnID)
-				if txnID == 1 {
-					return nil, status.NewTransactionExpired("expired")
-				}
-				return &types.AppendResult{TxnCtx: msg.TxnContext()}, nil
-			default:
-				txnID := msg.TxnContext().TxnID
-				bodyCount[txnID]++
-				return &types.AppendResult{TxnCtx: msg.TxnContext()}, nil
+	for _, upsert := range []bool{false, true} {
+		t.Run(fmt.Sprintf("upsert_%t", upsert), func(t *testing.T) {
+			msgs := []message.MutableMessage{
+				createRealInsertMessage(t, "test-v"),
+				createRealInsertMessage(t, "test-v"),
 			}
-		},
-	).Build()
-	defer producePatch.UnPatch()
+			if upsert {
+				msgs[0] = message.NewUpsertMessageBuilderV2().WithVChannel("test-v").WithHeader(&message.UpsertMessageHeader{CollectionId: 1}).WithBody(upsertfixture.Body(&msgpb.InsertRequest{CollectionID: 1}, nil)).MustBuildMutable()
+			}
+			guard := &ProduceGuard{
+				producer: &ResumableProducer{opts: &ProducerOptions{PChannel: "p1"}},
+				msgs:     msgs,
+			}
 
-	result, err := guard.produceTxn(context.Background(), msgs...)
+			var (
+				mu        sync.Mutex
+				beginIDs  []message.TxnID
+				bodyCount = make(map[message.TxnID]int)
+				commitIDs []message.TxnID
+			)
+			nextTxnID := message.TxnID(1)
+			producePatch := mockey.Mock((*ResumableProducer).produceInternal).To(
+				func(_ *ResumableProducer, _ context.Context, msg message.MutableMessage) (*types.AppendResult, error) {
+					mu.Lock()
+					defer mu.Unlock()
 
-	require.NoError(t, err)
-	require.NotNil(t, result)
-	require.Equal(t, []message.TxnID{1, 2}, beginIDs)
-	require.Equal(t, []message.TxnID{1, 2}, commitIDs)
-	require.Equal(t, len(msgs), bodyCount[1])
-	require.Equal(t, len(msgs), bodyCount[2])
+					switch msg.MessageType() {
+					case message.MessageTypeBeginTxn:
+						txnCtx := &message.TxnContext{TxnID: nextTxnID, Keepalive: time.Second}
+						nextTxnID++
+						beginIDs = append(beginIDs, txnCtx.TxnID)
+						return &types.AppendResult{TxnCtx: txnCtx}, nil
+					case message.MessageTypeCommitTxn:
+						txnID := msg.TxnContext().TxnID
+						commitIDs = append(commitIDs, txnID)
+						if txnID == 1 {
+							require.Equal(t, len(msgs)+1, bodyCount[txnID])
+							return nil, status.NewTransactionExpired("body count mismatch after a resent body")
+						}
+						return &types.AppendResult{TxnCtx: msg.TxnContext()}, nil
+					default:
+						txnID := msg.TxnContext().TxnID
+						if txnID == 1 && bodyCount[txnID] == 0 {
+							bodyCount[txnID]++ // Simulate one body persisted twice after an acknowledgement was lost.
+						}
+						bodyCount[txnID]++
+						return &types.AppendResult{TxnCtx: msg.TxnContext()}, nil
+					}
+				},
+			).Build()
+			defer producePatch.UnPatch()
+
+			result, err := guard.produceTxn(context.Background(), msgs...)
+
+			require.NoError(t, err)
+			require.NotNil(t, result)
+			require.Equal(t, []message.TxnID{1, 2}, beginIDs)
+			require.Equal(t, []message.TxnID{1, 2}, commitIDs)
+			require.Equal(t, len(msgs)+1, bodyCount[1])
+			require.Equal(t, len(msgs), bodyCount[2])
+		})
+	}
 }
 
 func TestProduceGuardCommitExistingPartialUpdateTxnIsNotRewrapped(t *testing.T) {
@@ -328,7 +346,7 @@ func TestProduceGuardCommitExistingPartialUpdateTxnIsNotRewrapped(t *testing.T) 
 		{name: "replicated transactional message", replicate: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			msg := createRealPartialUpdateInsertMessage(t, "test-v").WithTxnContext(txnCtx)
+			msg := createRealPartialUpdateUpsertMessage(t, "test-v").WithTxnContext(txnCtx)
 			if tc.replicate {
 				msg = msg.WithReplicateHeader(replicateHeader)
 			}
@@ -348,7 +366,7 @@ func TestProduceGuardCommitExistingPartialUpdateTxnIsNotRewrapped(t *testing.T) 
 			_, err := guard.commit(context.Background())
 			require.NoError(t, err)
 			require.Len(t, seen, 1)
-			require.Equal(t, message.MessageTypeInsert, seen[0].MessageType())
+			require.Equal(t, message.MessageTypeUpsert, seen[0].MessageType())
 			require.Equal(t, txnCtx.TxnID, seen[0].TxnContext().TxnID)
 			if tc.replicate {
 				require.Equal(t, replicateHeader.ClusterID, seen[0].ReplicateHeader().ClusterID)
@@ -562,11 +580,11 @@ func validProducerPartialUpdateCAS() *messagespb.PartialUpdateCAS {
 	}
 }
 
-func createRealPartialUpdateInsertMessage(t *testing.T, vchannel string) message.MutableMessage {
+func createRealPartialUpdateUpsertMessage(t *testing.T, vchannel string) message.MutableMessage {
 	t.Helper()
-	builder := message.NewInsertMessageBuilderV1().
-		WithHeader(&message.InsertMessageHeader{CollectionId: 1}).
-		WithBody(&msgpb.InsertRequest{CollectionID: 1}).
+	builder := message.NewUpsertMessageBuilderV2().
+		WithHeader(&message.UpsertMessageHeader{CollectionId: 1}).
+		WithBody(&message.UpsertMessageBody{}).
 		WithVChannel(vchannel)
 	require.NoError(t, builder.AddPartialUpdateCAS(validProducerPartialUpdateCAS()))
 	return builder.MustBuildMutable()

@@ -16,32 +16,92 @@
 
 package paramtable
 
+import "strconv"
+
+// HandoffPolicy selects how new query plans move to a replacement QueryView.
+type HandoffPolicy string
+
+const (
+	HandoffPolicyImmediate       HandoffPolicy = "immediate"
+	HandoffPolicyLinear          HandoffPolicy = "linear"
+	HandoffPolicyMirroringLinear HandoffPolicy = "mirroringLinear"
+)
+
 // queryViewConfig owns QueryView execution and placement configuration.
 type queryViewConfig struct {
-	IDFLazyLoadSealedStats                  ParamItem `refreshable:"true"`
-	IDFSealedStatsLoadConcurrencyRatio      ParamItem `refreshable:"true"`
-	LeaseDuration                           ParamItem `refreshable:"false"`
-	LogicalSizeSource                       ParamItem `refreshable:"false"`
-	LogicalSizeBytesPerUnit                 ParamItem `refreshable:"false"`
-	LogicalSizeSegmentBaseCost              ParamItem `refreshable:"true"`
-	BalancerReconcileInterval               ParamItem `refreshable:"true"`
-	BalancerOptimizationEnabled             ParamItem `refreshable:"true"`
-	BalancerMinScoreGain                    ParamItem `refreshable:"true"`
-	BalancerMaxCandidateEvaluationsPerShard ParamItem `refreshable:"true"`
-	BalancerTargetLogicalSizePerNode        ParamItem `refreshable:"true"`
-	BalancerResourceGroupWeight             ParamItem `refreshable:"true"`
-	BalancerResourceGroupRelativeTolerance  ParamItem `refreshable:"true"`
-	BalancerResourceGroupAbsoluteTolerance  ParamItem `refreshable:"true"`
-	BalancerShardConcentrationWeight        ParamItem `refreshable:"true"`
-	BalancerCollectionConcentrationWeight   ParamItem `refreshable:"true"`
-	BalancerConcentrationRelativeTolerance  ParamItem `refreshable:"true"`
-	BalancerFanoutWeight                    ParamItem `refreshable:"true"`
-	BalancerFanoutHysteresis                ParamItem `refreshable:"true"`
-	BalancerMoveCostPerUnit                 ParamItem `refreshable:"true"`
-	BalancerLoadCostPerUnit                 ParamItem `refreshable:"true"`
+	HandoffPolicy                          ParamItem `refreshable:"true"`
+	LinearHandoffDuration                  ParamItem `refreshable:"true"`
+	LinearHandoffInitialRatio              ParamItem `refreshable:"true"`
+	MirroringLinearMirrorDuration          ParamItem `refreshable:"true"`
+	MirroringLinearMirrorRatio             ParamItem `refreshable:"true"`
+	MirroringLinearLinearDuration          ParamItem `refreshable:"true"`
+	MirroringLinearLinearInitialRatio      ParamItem `refreshable:"true"`
+	MirroringLinearTimeout                 ParamItem `refreshable:"true"`
+	IDFLazyLoadSealedStats                 ParamItem `refreshable:"true"`
+	IDFSealedStatsLoadConcurrencyRatio     ParamItem `refreshable:"true"`
+	LeaseDuration                          ParamItem `refreshable:"false"`
+	LogicalSizeSource                      ParamItem `refreshable:"false"`
+	LogicalSizeBytesPerUnit                ParamItem `refreshable:"false"`
+	LogicalSizeSegmentBaseCost             ParamItem `refreshable:"true"`
+	BalancerReconcileInterval              ParamItem `refreshable:"true"`
+	BalancerShardBatchSize                 ParamItem `refreshable:"true"`
+	BalancerOptimizationEnabled            ParamItem `refreshable:"true"`
+	BalancerMinScoreGain                   ParamItem `refreshable:"true"`
+	BalancerTargetLogicalSizePerNode       ParamItem `refreshable:"true"`
+	BalancerResourceGroupWeight            ParamItem `refreshable:"true"`
+	BalancerResourceGroupRelativeTolerance ParamItem `refreshable:"true"`
+	BalancerResourceGroupAbsoluteTolerance ParamItem `refreshable:"true"`
+	BalancerShardConcentrationWeight       ParamItem `refreshable:"true"`
+	BalancerCollectionConcentrationWeight  ParamItem `refreshable:"true"`
+	BalancerConcentrationRelativeTolerance ParamItem `refreshable:"true"`
+	BalancerFanoutWeight                   ParamItem `refreshable:"true"`
+	BalancerFanoutHysteresis               ParamItem `refreshable:"true"`
+	BalancerMoveCostPerUnit                ParamItem `refreshable:"true"`
+	BalancerLoadCostPerUnit                ParamItem `refreshable:"true"`
 }
 
 func (p *queryViewConfig) init(base *BaseTable) {
+	p.HandoffPolicy = ParamItem{
+		Key: "queryView.handoffPolicy.type", Version: "3.1.0", DefaultValue: string(HandoffPolicyLinear), Export: true,
+		Doc: "New query plan handoff policy: linear, mirroringLinear or immediate. Unknown values use immediate. Linear shifts traffic between Up Views with the same schema and greatest LoadInfoVersion when the source DataVersion meets the target's minimum_handoff_data_version. Legacy targets require the same DataVersion.",
+	}
+	p.HandoffPolicy.Init(base.mgr)
+	p.LinearHandoffDuration = ParamItem{
+		Key: "queryView.handoffPolicy.linear.duration", Version: "3.1.0", DefaultValue: "30s", Export: true,
+		Doc: "Linear handoff window from local Ready-to-Up. Sampled at transition; non-positive durations use immediate handoff for that transition.",
+	}
+	p.LinearHandoffDuration.Init(base.mgr)
+	p.LinearHandoffInitialRatio = ParamItem{
+		Key: "queryView.handoffPolicy.linear.initialRatio", Version: "3.1.0", DefaultValue: "0.1", Export: true,
+		Doc: "Initial fraction of new plans routed to the target View, in [0,1). Sampled at transition; invalid values use immediate handoff for that transition.",
+	}
+	p.LinearHandoffInitialRatio.Init(base.mgr)
+	p.MirroringLinearMirrorDuration = ParamItem{
+		Key: "queryView.handoffPolicy.mirroringLinear.mirrorDuration", Version: "3.1.0", DefaultValue: "30s", Export: true,
+		Doc: "Duration of the initial mirror phase from local Ready-to-Up. Non-positive values skip mirroring.",
+	}
+	p.MirroringLinearMirrorDuration.Init(base.mgr)
+	p.MirroringLinearMirrorRatio = ParamItem{
+		Key: "queryView.handoffPolicy.mirroringLinear.mirrorRatio", Version: "3.1.0", DefaultValue: "0.01", Export: true,
+		Doc: "Fraction of eligible plans mirrored by weighted round robin for each shard and target, starting with the first plan. Zero skips mirroring. Invalid values or values outside [0,1] use immediate handoff.",
+	}
+	p.MirroringLinearMirrorRatio.Init(base.mgr)
+	p.MirroringLinearLinearDuration = ParamItem{
+		Key: "queryView.handoffPolicy.mirroringLinear.linearDuration", Version: "3.1.0", DefaultValue: "30s", Export: true,
+		Doc: "Duration of the linear shift after mirroring in mirroringLinear policy. Non-positive values skip the linear shift.",
+	}
+	p.MirroringLinearLinearDuration.Init(base.mgr)
+	p.MirroringLinearLinearInitialRatio = ParamItem{
+		Key: "queryView.handoffPolicy.mirroringLinear.linearInitialRatio", Version: "3.1.0", DefaultValue: "0.1", Export: true,
+		Doc: "Initial fraction of new plans routed to the target View when mirroringLinear enters its linear shift, in [0,1). Invalid values use immediate handoff.",
+	}
+	p.MirroringLinearLinearInitialRatio.Init(base.mgr)
+	p.MirroringLinearTimeout = ParamItem{
+		Key: "queryView.handoffPolicy.mirroringLinear.timeout", Version: "3.1.0", DefaultValue: "5s", Export: true,
+		Doc: "Time allowed for the target to finish warming after the source wins. Non-positive values cancel it immediately.",
+	}
+	p.MirroringLinearTimeout.Init(base.mgr)
+
 	p.IDFLazyLoadSealedStats = ParamItem{
 		Key:          "queryView.idfOracle.lazyLoadSealedStats",
 		Version:      "3.1.0",
@@ -111,6 +171,15 @@ func (p *queryViewConfig) init(base *BaseTable) {
 	}
 	p.BalancerReconcileInterval.Init(base.mgr)
 
+	p.BalancerShardBatchSize = ParamItem{
+		Key:          "queryView.balancer.shardBatchSize",
+		Version:      "3.0.0",
+		DefaultValue: "100",
+		Export:       true,
+		Doc:          "Maximum number of queued shards selected for one serial placement and apply pass.",
+	}
+	p.BalancerShardBatchSize.Init(base.mgr)
+
 	p.BalancerOptimizationEnabled = ParamItem{
 		Key:          "queryView.balancer.optimization.enabled",
 		Version:      "3.0.0",
@@ -128,15 +197,6 @@ func (p *queryViewConfig) init(base *BaseTable) {
 		Doc:          "Positive minimum net weighted score gain after movement and loading costs for optional optimization. Increase to reject marginal moves; decrease to accept smaller improvements.",
 	}
 	p.BalancerMinScoreGain.Init(base.mgr)
-
-	p.BalancerMaxCandidateEvaluationsPerShard = ParamItem{
-		Key:          "queryView.balancer.optimization.maxCandidateEvaluationsPerShard",
-		Version:      "3.0.0",
-		DefaultValue: "100000",
-		Export:       true,
-		Doc:          "Positive maximum optional candidate evaluations per shard pass. Increase to search more candidates at higher CPU cost; decrease to yield earlier and continue on a later reconcile. Mandatory placement is not capped.",
-	}
-	p.BalancerMaxCandidateEvaluationsPerShard.Init(base.mgr)
 
 	p.BalancerTargetLogicalSizePerNode = ParamItem{
 		Key:          "queryView.balancer.scoring.targetLogicalSizePerNode",
@@ -236,4 +296,36 @@ func (p *queryViewConfig) init(base *BaseTable) {
 		Doc:          "Additional cost multiplier on logical size units needing a compatible destination load. Increase to favor protected ready-resource reuse; decrease to favor balance despite additional loading.",
 	}
 	p.BalancerLoadCostPerUnit.Init(base.mgr)
+}
+
+// GetHandoffPolicy resolves the current policy on every read so live updates
+// affect both new transitions and active handoff windows. Unknown values retain
+// the immediate fallback instead of admitting an unsupported strategy.
+func (p *queryViewConfig) GetHandoffPolicy() HandoffPolicy {
+	switch policy := HandoffPolicy(p.HandoffPolicy.GetValue()); policy {
+	case HandoffPolicyMirroringLinear, HandoffPolicyLinear:
+		return policy
+	default:
+		return HandoffPolicyImmediate
+	}
+}
+
+// GetHandoffRatios validates the configuration sampled at Ready-to-Up.
+// A malformed ratio disables handoff for this transition.
+func (p *queryViewConfig) GetHandoffRatios(policy HandoffPolicy) (initial, mirror float64, valid bool) {
+	initialItem := &p.LinearHandoffInitialRatio
+	if policy == HandoffPolicyMirroringLinear {
+		initialItem = &p.MirroringLinearLinearInitialRatio
+	}
+	initial, err := strconv.ParseFloat(initialItem.GetValue(), 64)
+	if err != nil || !(initial >= 0 && initial < 1) {
+		return 0, 0, false
+	}
+	if policy == HandoffPolicyMirroringLinear {
+		mirror, err = strconv.ParseFloat(p.MirroringLinearMirrorRatio.GetValue(), 64)
+		if err != nil || !(mirror >= 0 && mirror <= 1) {
+			return 0, 0, false
+		}
+	}
+	return initial, mirror, true
 }

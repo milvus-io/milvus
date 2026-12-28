@@ -29,7 +29,6 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/copysegment"
 	"github.com/milvus-io/milvus/internal/datacoord/index"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
-	"github.com/milvus-io/milvus/internal/metacache"
 	"github.com/milvus-io/milvus/internal/metastore"
 	kvdatacoord "github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
 	snapshotstorage "github.com/milvus-io/milvus/internal/snapshotio/storage"
@@ -43,7 +42,7 @@ import (
 func NewCopyCleanupLifecycle(t *testing.T) (*copysegment.Task, copysegment.CopySegmentMeta, *meta.Meta, *SnapshotTestMetas) {
 	t.Helper()
 	ctx := context.Background()
-	catalog := kvdatacoord.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+	catalog := kvdatacoord.NewCatalog(meta.NewMetaMemoryKV(), "")
 	m, dm := BootMetaForRestartWithSnapshot(t, catalog, 100)
 	root := t.TempDir()
 	m.ChunkManager = storage.NewLocalChunkManager(objectstorage.RootPath(root))
@@ -76,7 +75,7 @@ type SnapshotTestMetas struct {
 
 // loadSnapshotTestMetas returns a DomainMetaLoader that builds the index, analyze and snapshot metas into out.
 // It returns the index meta as the index catalog and the snapshot meta as the compaction protection.
-func loadSnapshotTestMetas(catalog metastore.DataCoordCatalog, cm storage.ChunkManager, out *SnapshotTestMetas) meta.DomainMetaLoader {
+func loadSnapshotTestMetas(catalog metastore.GenericCatalog, cm storage.ChunkManager, out *SnapshotTestMetas) meta.DomainMetaLoader {
 	return func(ctx context.Context, collectionIDs []int64) (meta.SegmentIndexCatalog, meta.CompactionProtection, error) {
 		var err error
 		if out.IndexMeta, err = index.NewIndexMeta(ctx, catalog, collectionIDs); err != nil {
@@ -93,14 +92,14 @@ func loadSnapshotTestMetas(catalog metastore.DataCoordCatalog, cm storage.ChunkM
 }
 
 // withSnapshotTestMetas returns a factory of loaders that build the snapshot-layer domain metas into out.
-func WithSnapshotTestMetas(out *SnapshotTestMetas) func(metastore.DataCoordCatalog, storage.ChunkManager) meta.DomainMetaLoader {
-	return func(catalog metastore.DataCoordCatalog, cm storage.ChunkManager) meta.DomainMetaLoader {
+func WithSnapshotTestMetas(out *SnapshotTestMetas) func(metastore.GenericCatalog, storage.ChunkManager) meta.DomainMetaLoader {
+	return func(catalog metastore.GenericCatalog, cm storage.ChunkManager) meta.DomainMetaLoader {
 		return loadSnapshotTestMetas(catalog, cm, out)
 	}
 }
 
 // bootMetaForRestartWithSnapshot is bootMetaForRestart with the index, analyze and snapshot metas.
-func BootMetaForRestartWithSnapshot(t *testing.T, catalog metastore.DataCoordCatalog, collectionID int64) (*meta.Meta, *SnapshotTestMetas) {
+func BootMetaForRestartWithSnapshot(t *testing.T, catalog metastore.GenericCatalog, collectionID int64) (*meta.Meta, *SnapshotTestMetas) {
 	t.Helper()
 	dm := &SnapshotTestMetas{}
 	m := meta.BootMetaWithLoader(t, catalog, collectionID, WithSnapshotTestMetas(dm))
@@ -109,28 +108,6 @@ func BootMetaForRestartWithSnapshot(t *testing.T, catalog metastore.DataCoordCat
 
 type restoreBrokerTarget struct {
 	broker.Broker
-}
-
-// NewRestoreBrokerTarget returns a broker for restore tests that patch its
-// methods with mockey.
-func NewRestoreBrokerTarget() broker.Broker {
-	return &restoreBrokerTarget{}
-}
-
-// NewRestoreAbsentTargetMeta supplies admission metadata for tests focused on
-// later restore phases: every target database exists and no target
-// collection does. Concurrency tests exercise the changing target state.
-func NewRestoreAbsentTargetMeta() *meta.Meta {
-	store := metacache.NewMetaStore(nil)
-	store.SetCollectionSource(anyDatabaseSource{metacache.NewCollections()})
-	return &meta.Meta{MetaStore: store}
-}
-
-// anyDatabaseSource serves every database name as an existing database.
-type anyDatabaseSource struct{ *metacache.Collections }
-
-func (anyDatabaseSource) GetDatabase(dbName string) (*metacache.DatabaseInfo, bool) {
-	return &metacache.DatabaseInfo{Name: dbName}, true
 }
 
 func CreateTestSnapshotMeta(t *testing.T) *SnapshotMeta {

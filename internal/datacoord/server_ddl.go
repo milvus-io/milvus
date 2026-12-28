@@ -40,7 +40,7 @@ func RegisterDDLCallbacks(s *Server) {
 func newDDLCallbacks(s *Server) *ddl.Callbacks {
 	return &ddl.Callbacks{Deps: ddl.Deps{
 		Meta:                             s.meta,
-		RefreshDataView:                  s.RefreshDataView,
+		RefreshImportDataView:            s.refreshImportDataView,
 		ImportMeta:                       s.importMeta,
 		IndexMeta:                        s.indexMeta,
 		SnapshotMeta:                     s.snapshotMeta,
@@ -48,7 +48,9 @@ func newDDLCallbacks(s *Server) *ddl.Callbacks {
 		ExternalCollectionRefreshManager: s.externalCollectionRefreshManager,
 		Broker:                           s.broker,
 		NotifyIndexChan:                  s.notifyIndexChan,
+		NotifyPKIndexFailed:              s.notifyPKIndexFailed,
 		CreateImportJobFromAck:           s.createImportJobFromAck,
 		StageImportChange:                s.stageImportChangeFromSource,
+		GetImportLoadDemandRecorder:      s.getImportLoadDemandRecorder,
 	}}
 }

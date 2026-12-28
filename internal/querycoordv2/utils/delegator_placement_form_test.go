@@ -99,8 +99,7 @@ func metaWithQueryClusters(t *testing.T, rgNames ...string) (context.Context, *m
 
 	ctx := context.Background()
 	nodeMgr := session.NewNodeManager()
-	m := meta.NewMeta(RandomIncrementIDAllocator(),
-		querycoord.NewCatalog(etcdKV.NewEtcdKV(cli, config.MetaRootPath.GetValue())),
+	m := meta.NewMeta(querycoord.NewCatalog(etcdKV.NewEtcdKV(cli, config.MetaRootPath.GetValue())),
 		nodeMgr, metacache.NewMetaStore(nil))
 	for i, rgName := range rgNames {
 		_, err = m.AddResourceGroup(ctx, rgName, &rgpb.ResourceGroupConfig{

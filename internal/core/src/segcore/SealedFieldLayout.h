@@ -35,10 +35,12 @@ class SealedFieldLayout {
         std::shared_ptr<const Schema> schema,
         LoadScope scope,
         IndexMetaPtr indexes = nullptr,
-        std::shared_ptr<const MilvusTableFieldIdMapping> mapping = nullptr)
+        std::shared_ptr<const MilvusTableFieldIdMapping> mapping = nullptr,
+        std::shared_ptr<const ExternalStructBindings> struct_bindings = nullptr)
         : schema_(std::move(schema)),
           index_meta_(std::move(indexes)),
           mapping_(std::move(mapping)),
+          struct_bindings_(std::move(struct_bindings)),
           scope_(scope.WithDependencies(*schema_)) {
         std::unordered_set<std::string> external_columns;
         external_columns_ = std::make_shared<std::vector<std::string>>();
@@ -77,13 +79,19 @@ class SealedFieldLayout {
     std::shared_ptr<const SealedFieldLayout>
     WithIndexMeta(IndexMetaPtr indexes) const {
         return std::make_shared<const SealedFieldLayout>(
-            schema_, scope_, std::move(indexes), mapping_);
+            schema_, scope_, std::move(indexes), mapping_, struct_bindings_);
     }
     std::shared_ptr<const SealedFieldLayout>
     WithManifestMapping(
-        std::shared_ptr<const MilvusTableFieldIdMapping> mapping) const {
+        std::shared_ptr<const MilvusTableFieldIdMapping> mapping,
+        std::shared_ptr<const ExternalStructBindings> struct_bindings =
+            nullptr) const {
         return std::make_shared<const SealedFieldLayout>(
-            schema_, scope_, index_meta_, std::move(mapping));
+            schema_,
+            scope_,
+            index_meta_,
+            std::move(mapping),
+            std::move(struct_bindings));
     }
     bool
     Matches(const SchemaPtr& schema,
@@ -127,8 +135,18 @@ class SealedFieldLayout {
                                      schema_->ShouldLoadRawField(id));
     }
     bool
+    NeedsManifestKeyRetriever() const {
+        // A milvus-table snapshot can reference another collection's files.
+        return schema_->has_encryption_zone() ||
+               schema_->is_milvus_table_external_collection();
+    }
+    bool
     is_external_collection() const {
         return schema_->is_external_collection();
+    }
+    bool
+    IsBM25FunctionOutput(FieldId id) const {
+        return has_field(id) && schema_->IsBM25FunctionOutput(id);
     }
     bool
     is_function_output(FieldId id) const {
@@ -147,9 +165,30 @@ class SealedFieldLayout {
                              : schema_->CollectionWarmupPolicy(vector, index);
     }
     bool
+    SameVortexLoadPolicy(FieldId id, const SealedFieldLayout& other) const {
+        // A physical Vortex group can fall back to Raw. Until the loader
+        // resolves usable indexes, either vector warmup policy may apply.
+        const bool vector = has_field(id) && (*schema_)[id].is_vector();
+        return MmapEnabled(id) == other.MmapEnabled(id) &&
+               WarmupPolicy(id, vector, false) ==
+                   other.WarmupPolicy(id, vector, false) &&
+               (!vector || (ShouldPreload(id) == other.ShouldPreload(id) &&
+                            CollectionWarmupPolicy(true, true) ==
+                                other.CollectionWarmupPolicy(true, true)));
+    }
+    bool
     HasManifestBinding(FieldId id) const {
-        return !mapping_ || !schema_->IsExternalDataField(id) ||
-               mapping_->physical_columns.count(id.get()) != 0;
+        if (!schema_->IsExternalDataField(id)) {
+            return true;
+        }
+        if (mapping_) {
+            return mapping_->physical_columns.count(id.get()) != 0;
+        }
+        return IsOrdinaryExternalStructChildBound(
+            (*schema_)[id],
+            schema_->IsOrdinaryExternalStruct(
+                schema_->GetPhysicalColumnName(id)),
+            struct_bindings_.get());
     }
     bool
     has_field(FieldId id) const {
@@ -312,6 +351,7 @@ class SealedFieldLayout {
         }
         schema->UpdateLoadFields(fields);
         schema->set_schema_version(get_schema_version());
+        schema->set_has_encryption_zone(schema_->has_encryption_zone());
         schema->set_external_source(get_external_source());
         schema->set_external_spec(get_external_spec());
         return schema;
@@ -321,6 +361,7 @@ class SealedFieldLayout {
     std::shared_ptr<const Schema> schema_;
     IndexMetaPtr index_meta_;
     std::shared_ptr<const MilvusTableFieldIdMapping> mapping_;
+    std::shared_ptr<const ExternalStructBindings> struct_bindings_;
     LoadScope scope_;
     std::vector<FieldId> field_ids_;
     std::unordered_map<std::string, bool> vortex_columns_;

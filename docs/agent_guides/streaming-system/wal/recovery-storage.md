@@ -12,9 +12,8 @@ Persists WAL consumer state to the catalog (etcd) and object storage. The author
 
 ## Recovery Flow
 
-Recovery magic 3 records a one-time collection schema alignment.
-After legacy-format migration and metadata validation, before module creation
-and WAL replay, older checkpoints fetch each active collection through
+Magic 2 identifies a confirmed global recovery checkpoint. Each migrated VChannel and segment assignment also carries its own recovery version.
+During legacy migration, the writer validates component metadata and fetches each active collection with a legacy VChannel record through
 `DescribeCollectionInternal`. The last retained NORMAL schema with the same
 SchemaVersion is replaced with an owned copy of the complete Coord schema,
 including fields, functions, TTL and the field-ID watermark;
@@ -22,12 +21,8 @@ including fields, functions, TTL and the field-ID watermark;
 timestamps are retained. If no matching version exists, history is unchanged;
 WAL replay supplies newer versions. This directly repairs schema
 updates that older nodes missed, including legacy property-only TTL changes.
-Aligned snapshots are saved before the new magic; failed saves leave the old
-marker and can be retried. Fresh checkpoints start at magic 3. Ordinary
-publication preserves the migrated marker. Legacy WAL switch stages are deprecated. Before the
-first hot switch, the publisher upgrades it to magic 4 without advancing the
-data checkpoint, requiring readers that understand durable WAL links. Schema
-alignment accepts and preserves magic 4; see [AlterWAL](../../../design-docs/design_docs/wal/alter-wal.md).
+The writer saves aligned schemas, unfinished assignments and tombstones for retired original segments before replay. When opening from v1, the fenced writer appends a PChannel-local, unreplicable FlushAll before its startup RecoveryBarrier. Replay closes old growing allocations and schedules pending L1, L0 and WALSummary work even on an idle channel. The resulting allocation snapshot excludes those closing segments. This FlushAll uses no coordinator broadcast. Normal persistence publishes magic 2 at the first confirmed WAL prefix and removes the inclusive migration seek atomically. All readers of this format follow durable WAL links. Fresh PChannels
+initialize at magic 2. See [AlterWAL](../../../design-docs/design_docs/wal/alter-wal.md).
 
 This upgrade uses an ordinary Describe snapshot, without an additional
 coordinator DDL completion barrier. It does not provide an atomic snapshot of
@@ -35,13 +30,11 @@ in-flight coordinator callbacks and the recovering WAL. Subsequent retained
 WAL messages use the normal mask application path. Alignment uses Coord as the
 authority only for the matching version; it never rolls a newer WAL version back.
 
-TODO(#40451): support mixed-version assignment and rollback after magic 3 is
-persisted. Older StreamingNodes reject this marker and cannot reopen an upgraded
-PChannel. This compatibility work is deferred; the current migration is not
-rollback-safe.
+Only V2-capable StreamingNodes may take ownership after migration. Deployment
+must enforce this during assignment and rollback (#40451).
 
 1. RW WAL opening constructs autowalimpls around the checkpoint physical writer and appends a RecoveryBarrier. RecoveryStorage observes AlterWAL, asks auto to select the linked writer, writes its next barrier and continues replay. Auto owns and reuses all physical handles; recovery completion initializes WAB and keeps that same auto. See [AlterWAL](../../../design-docs/design_docs/wal/alter-wal.md).
-2. **Metadata recovery** (`recoverRecoveryInfoFromMeta`): Claim the checkpoint with the assignment term, load component metadata and restore WALSummary. WALMaterializer restores its cursor and rebuilds unmaterialized Delete handles through WAL replay.
+2. **Metadata recovery** (`recoverRecoveryInfoFromMeta`): Claim the PChannel catalog writer term, then read the published checkpoint, load component metadata and restore WALSummary. Each catalog transaction checks that term. WALMaterializer restores its cursor and rebuilds unmaterialized Delete handles through WAL replay.
 3. **Startup recovery** (`runBoundedRecovery`): Use the ordinary scanner to observe the WAL from the checkpoint through this open's exact barrier. Capture the write-path snapshot and an independent copy of unfinished transaction builders, and restore idempotency snapshots from retained Summary history plus replayed records (retrying transient object reads until recovery or cancellation, and failing WAL open on permanent errors or cancellation); pause further raw input until write-path initialization finishes. Asynchronous persistence need not have finished.
 4. Resume the same scanner exclusively after the barrier through the opener-provided WAB, retaining its ordering and transaction state. An empty WAB needs no additional persisted TimeTick to switch. WAB retains the live suffix until RecoveryStorage reports complete consumption; capacity/keepalive cannot evict that suffix. After observing each confirmation, including Summary and ordered VChannel query-barrier dispatch, mark its complete prefix eligible for WAB eviction. Capacity/TTL still determines actual eviction, and the latest durable confirmation is retained separately for catchup handoff without pinning consumed volatile barriers in the queue. This consumption boundary is separate from persistence completion. WAB occupancy directly controls producer backpressure; scanner catchup/tailing transitions do not. Run AckTracker stall checks, independent Summary backlog checks, and catalog publication. Component snapshots precede checkpoint publication and WAL truncation. Poisoned messages remain incomplete and block the checkpoint.
 
@@ -54,14 +47,16 @@ filter runs after ordering and transaction assembly; raw transaction fragments
 before the checkpoint remain available to assemble commits beyond it. The exact
 RecoveryBarrier is still recognized independently of this observation filter.
 
-Legacy DataCoord seek timestamps are inclusive replay positions, not completed
-prefixes. Migration preserves the safe physical MessageID but publishes the
-final V2 checkpoint with TimeTick zero. Replay therefore includes the legacy
-boundary, even if the process restarts immediately after migration commits.
-Component checkpoints and the independent control frontier retain their existing
-values and provide deduplication. The preliminary legacy-format rewind keeps its
-original seek timestamp so an interrupted migration can still rebuild component
-baselines; only the final V2 global TimeTick is reset.
+The legacy DataCoord seek is inclusive. Before changing component records the
+writer saves its physical position in the PChannel catalog key
+`legacy-replay-anchor`. Only the writer's private replay cursor starts with a
+zero TimeTick, so it consumes the boundary record. Component checkpoints and
+the independent control frontier provide deduplication. The cluster still sees
+the original v1 checkpoint. If the writer stops after appending FlushAll, the
+next v1 attempt may append another one. Replay preserves the first closing
+boundary of each segment and skips segments whose final commit completed.
+Normal persistence publishes the acknowledged v2 checkpoint and removes the
+anchor atomically. RO and client appends wait for that commit.
 
 WAL append cancellation ends the writer lifecycle and requires this recovery flow
 before writes resume. It does not prove that the interrupted record was absent.
@@ -73,7 +68,7 @@ Explicitly ignored topology records have no abort effect. The old session is not
 for another Commit attempt on the cancelled writer. See
 [Append retry and writer lifetime](../walbackend/walbackend.md#append-retry-and-writer-lifetime).
 
-The temporary WAL L0 materializer retains Delete/Txn and explicit Flush handles.
+The temporary WAL L0 materializer retains Delete, delete-bearing Upsert/Txn, and explicit Flush handles.
 Size, buffer age, explicit Flush and recovery-tail requests trigger output.
 Materialization through T waits for final DataCoord publication of every L1
 created before T, across all partitions of the VChannel. Growing registration or
@@ -87,6 +82,17 @@ future Summary-based materialization and is not active simultaneously. QueryView
 query serving itself is already wired; it does not imply that this alternative
 materializer is active. Durable materialized
 metadata still governs Summary GC and tombstone retirement.
+
+## Unified Upsert recovery
+
+Upsert uses shared partition selections and `InsertRowsReader` for L1 row
+persistence. Explicit delete effects use the existing L0 path. Recovery restores
+L1 and L0 independently: completion on one side cannot suppress missing work on
+the other. Message completion joins all required effects before checkpoint
+publication. Transactions recover successful body counts and lightweight effects
+classification, without retaining complete members for Commit revalidation.
+Insert batch dispatch errors poison the outer message and return through startup recovery or the live fatal handler, before query/L0 observation. Native apply errors stop progress; no whole-unit predecode or rollback is added.
+See [Unified Insert and Upsert WAL format](../../../design-docs/design_docs/wal/upsert_message.md).
 
 ## Key Packages
 
@@ -105,6 +111,8 @@ The former `flusher/flusherimpl` path and periodic VChannel checkpoint reporting
 have been removed. Historical DataCoord checkpoints remain readable for legacy
 recovery. Dropped-segment GC reads `WALCheckpoint.time_tick` directly from
 StreamingNode catalog once per PChannel per sweep, reusing the value for all
-its segments. Missing checkpoints and read failures prevent reclamation for
-that PChannel. Native RecoveryStorage checkpoint persistence, replay and
-truncation remain independent.
+its segments. GC uses only a published V2 checkpoint. While V1 migration can
+still rewind, GC retains the segment metadata needed to restart it. Missing
+checkpoints and read failures also prevent reclamation for that PChannel.
+Native RecoveryStorage checkpoint persistence, replay and truncation remain
+independent.

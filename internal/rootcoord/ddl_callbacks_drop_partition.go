@@ -79,21 +79,24 @@ func (c *Core) broadcastDropPartition(ctx context.Context, in *milvuspb.DropPart
 			CollectionID:   collMeta.CollectionID,
 			PartitionID:    partID,
 		}).
-		WithBroadcast(channels).
+		WithBroadcast(channels, message.OptBuildBroadcastAckSyncUp()).
 		MustBuildBroadcast()
 	_, err = broadcaster.Broadcast(ctx, msg)
 	return err
 }
 
 func (c *DDLCallback) dropPartitionV1AckCallback(ctx context.Context, result message.BroadcastResultDropPartitionMessageV1) error {
+	if skip, err := c.checkRestoreDDL(ctx, result.Message.Header().GetCollectionId(), result.Message.MessageType()); skip || err != nil {
+		return err
+	}
 	header := result.Message.Header()
 	body := result.Message.MustBody()
 
+	// Retire each business shard after earlier CommitImport callbacks publish.
 	for vchannel := range result.Results {
 		if funcutil.IsControlChannel(vchannel) {
 			continue
 		}
-		// drop all historical partition data when the vchannel is acknowledged.
 		if err := c.mixCoord.NotifyDropPartition(ctx, vchannel, header.CollectionId, []int64{header.PartitionId}); err != nil {
 			return err
 		}

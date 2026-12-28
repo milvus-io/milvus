@@ -16,9 +16,11 @@
 
 #include "index/scalar/sort/SortedIndexArtifact.h"
 
-#include <type_traits>
+#include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <limits>
+#include <type_traits>
 #include <utility>
 
 #include "common/EasyAssert.h"
@@ -29,10 +31,19 @@
 namespace milvus::index {
 namespace {
 
+// Each string or posting entry is a 4-byte length followed by its payload.
+// Readers recover offsets stored modulo 2^32 only if every entry is shorter
+// than 2^32 bytes, so the entry sizes below are hard format limits.
+constexpr size_t kMaxPackedEntryBytes = std::numeric_limits<uint32_t>::max();
+constexpr size_t kMaxPackedValueLength =
+    kMaxPackedEntryBytes - sizeof(uint32_t);
+constexpr size_t kMaxPackedPostingRows =
+    (kMaxPackedEntryBytes - sizeof(uint32_t)) / sizeof(uint32_t);
+
 void
 CheckedAdd(size_t& total, size_t value) {
     if (value > std::numeric_limits<size_t>::max() - total) {
-        ThrowInfo(DataTypeInvalid,
+        ThrowInfo(Unsupported,
                   "sorted string serialized size overflows size_t");
     }
     total += value;
@@ -41,21 +52,10 @@ CheckedAdd(size_t& total, size_t value) {
 size_t
 CheckedMultiply(size_t left, size_t right) {
     if (right != 0 && left > std::numeric_limits<size_t>::max() / right) {
-        ThrowInfo(DataTypeInvalid,
+        ThrowInfo(Unsupported,
                   "sorted string serialized size multiplication overflows");
     }
     return left * right;
-}
-
-uint32_t
-ToUint32(size_t value, std::string_view label) {
-    if (value > std::numeric_limits<uint32_t>::max()) {
-        ThrowInfo(DataTypeInvalid,
-                  "sorted string {} {} exceeds uint32 domain",
-                  label,
-                  value);
-    }
-    return static_cast<uint32_t>(value);
 }
 
 template <typename T>
@@ -67,42 +67,44 @@ WritePod(std::vector<uint8_t>& output, size_t& offset, const T& value) {
     offset += sizeof(T);
 }
 
-std::vector<uint8_t>
-SerializeStrings(const SortedStringLayout& layout) {
-    const auto unique_count = ToUint32(layout.UniqueCount(), "unique count");
+// Persisted offsets are the true section offsets modulo 2^32. The truncation
+// is intended: PlanSortedStringPayload keeps adjacent offsets less than 2^32
+// apart and selects the version that tells readers offsets may have wrapped.
+uint32_t
+StoredOffset(size_t section_offset) {
+    return static_cast<uint32_t>(section_offset);
+}
 
-    size_t total = sizeof(uint32_t);
-    CheckedAdd(total, CheckedMultiply(layout.UniqueCount(), sizeof(uint32_t)));
-    for (size_t i = 0; i < layout.UniqueCount(); ++i) {
-        const auto value = layout.Value(i);
-        (void)ToUint32(value.size(), "value length");
-        CheckedAdd(total, sizeof(uint32_t));
-        CheckedAdd(total, value.size());
-    }
-    CheckedAdd(total, CheckedMultiply(layout.UniqueCount(), sizeof(uint32_t)));
-    for (size_t i = 0; i < layout.UniqueCount(); ++i) {
-        const auto posting = layout.Posting(i);
-        (void)ToUint32(posting.size, "posting length");
-        CheckedAdd(total, sizeof(uint32_t));
-        CheckedAdd(total, CheckedMultiply(posting.size, sizeof(uint32_t)));
-    }
-    CheckedAdd(total, sizeof(uint64_t));
+struct PackedStrings {
+    std::vector<uint8_t> bytes;
+    uint32_t version{sort_format::kStringVersion};
+};
 
-    std::vector<uint8_t> output(total);
+SortedStringPackedPlan
+PlanStrings(const SortedStringLayout& layout, size_t start, size_t count);
+
+PackedStrings
+SerializeStrings(const SortedStringLayout& layout, size_t start, size_t count) {
+    const auto plan = PlanStrings(layout, start, count);
+    const auto unique_count = static_cast<uint32_t>(count);
+
+    PackedStrings result;
+    result.version = plan.version;
+    auto& output = result.bytes;
+    output.resize(plan.bytes);
     size_t offset = 0;
     WritePod(output, offset, unique_count);
 
     const auto string_offsets_start = offset;
-    offset += layout.UniqueCount() * sizeof(uint32_t);
+    offset += count * sizeof(uint32_t);
     const auto string_data_start = offset;
-    for (size_t i = 0; i < layout.UniqueCount(); ++i) {
-        const auto value = layout.Value(i);
-        const auto relative =
-            ToUint32(offset - string_data_start, "string offset");
+    for (size_t i = 0; i < count; ++i) {
+        const auto value = layout.Value(start + i);
+        const auto relative = StoredOffset(offset - string_data_start);
         std::memcpy(output.data() + string_offsets_start + i * sizeof(uint32_t),
                     &relative,
                     sizeof(relative));
-        const auto length = ToUint32(value.size(), "value length");
+        const auto length = static_cast<uint32_t>(value.size());
         WritePod(output, offset, length);
         if (!value.empty()) {
             std::memcpy(output.data() + offset, value.data(), value.size());
@@ -111,17 +113,16 @@ SerializeStrings(const SortedStringLayout& layout) {
     }
 
     const auto posting_offsets_start = offset;
-    offset += layout.UniqueCount() * sizeof(uint32_t);
+    offset += count * sizeof(uint32_t);
     const auto posting_data_start = offset;
-    for (size_t i = 0; i < layout.UniqueCount(); ++i) {
-        const auto posting = layout.Posting(i);
-        const auto relative =
-            ToUint32(offset - posting_data_start, "posting offset");
+    for (size_t i = 0; i < count; ++i) {
+        const auto posting = layout.Posting(start + i);
+        const auto relative = StoredOffset(offset - posting_data_start);
         std::memcpy(
             output.data() + posting_offsets_start + i * sizeof(uint32_t),
             &relative,
             sizeof(relative));
-        const auto length = ToUint32(posting.size, "posting length");
+        const auto length = static_cast<uint32_t>(posting.size);
         WritePod(output, offset, length);
         for (size_t row = 0; row < posting.size; ++row) {
             WritePod(output, offset, posting.At(row));
@@ -131,7 +132,7 @@ SerializeStrings(const SortedStringLayout& layout) {
     WritePod(output, offset, sort_format::kStringMagic);
     AssertInfo(offset == output.size(),
                "sorted string serialized size mismatch");
-    return output;
+    return result;
 }
 
 std::vector<uint8_t>
@@ -145,24 +146,214 @@ SerializePackedValidity(const TargetBitmap& validity, size_t count) {
     return output;
 }
 
+SortedStringPackedPlan
+PlanStrings(const SortedStringLayout& layout,
+            size_t start,
+            size_t unique_count) {
+    if (unique_count >
+        static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
+        ThrowInfo(Unsupported,
+                  "sorted string index has too many unique values: {}",
+                  unique_count);
+    }
+    const auto offsets_bytes = CheckedMultiply(unique_count, sizeof(uint32_t));
+
+    size_t string_bytes = 0;
+    size_t last_string_start = 0;
+    for (size_t i = 0; i < unique_count; ++i) {
+        const auto length = layout.Value(start + i).size();
+        if (length > kMaxPackedValueLength) {
+            ThrowInfo(Unsupported,
+                      "sorted string value length {} exceeds limit {}",
+                      length,
+                      kMaxPackedValueLength);
+        }
+        last_string_start = string_bytes;
+        CheckedAdd(string_bytes, sizeof(uint32_t));
+        CheckedAdd(string_bytes, length);
+    }
+
+    size_t posting_bytes = 0;
+    size_t last_posting_start = 0;
+    for (size_t i = 0; i < unique_count; ++i) {
+        const auto rows = layout.Posting(start + i).size;
+        if (rows > kMaxPackedPostingRows) {
+            ThrowInfo(Unsupported,
+                      "sorted string posting list has {} rows, limit {}",
+                      rows,
+                      kMaxPackedPostingRows);
+        }
+        last_posting_start = posting_bytes;
+        CheckedAdd(posting_bytes, sizeof(uint32_t));
+        CheckedAdd(posting_bytes, CheckedMultiply(rows, sizeof(uint32_t)));
+    }
+
+    SortedStringPackedPlan plan;
+    plan.bytes = sizeof(uint32_t);
+    CheckedAdd(plan.bytes, offsets_bytes);
+    CheckedAdd(plan.bytes, string_bytes);
+    CheckedAdd(plan.bytes, offsets_bytes);
+    CheckedAdd(plan.bytes, posting_bytes);
+    CheckedAdd(plan.bytes, sizeof(uint64_t));
+    // Section start offsets grow monotonically, so the last entry of each
+    // section tells whether any stored offset wrapped.
+    constexpr size_t kMaxUnwrapped = std::numeric_limits<uint32_t>::max();
+    plan.version =
+        last_string_start > kMaxUnwrapped || last_posting_start > kMaxUnwrapped
+            ? sort_format::kStringWrappedVersion
+            : sort_format::kStringVersion;
+    return plan;
+}
+
+// The reverse map is indexed by original coordinate, independently of the
+// cuts in the sorted stream. Its entries retain the v6 global ordinals.
+void
+WriteForward(storage::IndexEntryWriter& writer,
+             BlockPolicy policy,
+             const TargetBitmap& valid,
+             const std::vector<int32_t>& offsets,
+             bool nested,
+             nlohmann::json keys) {
+    const size_t rows = valid.size();
+    const size_t step =
+        policy.by_rows
+            ? policy.limit
+            : (policy.limit / (64 * sizeof(int32_t) + sizeof(uint64_t))) * 64;
+    auto forward = nlohmann::json::array();
+    for (size_t start = 0; start < rows; start += step) {
+        const auto count = std::min(rows - start, step);
+        const auto id = keys.size() + forward.size();
+        const auto bits = valid.view(start, count);
+        TargetBitmap mask;
+        mask.append(bits);
+        writer.WriteEntry(
+            sort_format::BlockEntry(id, sort_format::kIdxToOffsets),
+            offsets.data() + start,
+            count * sizeof(int32_t));
+        writer.WriteEntry(
+            sort_format::BlockEntry(id, sort_format::kValidBitset),
+            mask.data(),
+            mask.size_in_bytes());
+        forward.push_back({{sort_format::kStartRow, start},
+                           {sort_format::kNumRows, count},
+                           {sort_format::kValidCount, mask.count()}});
+    }
+    writer.PutMeta(std::string(sort_format::kNumRows), rows);
+    writer.PutMeta(std::string(sort_format::kNested), nested);
+    writer.PutMeta(std::string(sort_format::kBlocks), std::move(keys));
+    writer.PutMeta(std::string(sort_format::kForwardBlocks),
+                   std::move(forward));
+}
+
 }  // namespace
+
+SortedStringPackedPlan
+PlanSortedStringPayload(const SortedStringLayout& layout) {
+    return PlanStrings(layout, 0, layout.UniqueCount());
+}
 
 template <typename T>
 SortedIndexArtifact<T>::SortedIndexArtifact(std::vector<IndexStructure<T>> data,
                                             TargetBitmap valid_bitset,
                                             std::vector<int32_t> idx_to_offsets,
                                             size_t total_num_rows,
-                                            bool nested)
+                                            bool nested,
+                                            bool exact_offsets)
     : data_(std::move(data)),
       valid_bitset_(std::move(valid_bitset)),
       idx_to_offsets_(std::move(idx_to_offsets)),
       total_num_rows_(total_num_rows),
-      nested_(nested) {
+      nested_(nested),
+      exact_offsets_(exact_offsets) {
     static_assert(std::is_trivially_copyable_v<IndexStructure<T>>);
 }
 
 template <typename T>
 SortedIndexArtifact<T>::~SortedIndexArtifact() = default;
+
+template <typename T>
+void
+SortedIndexArtifact<T>::SerializeBlocks(storage::IndexEntryWriter& writer,
+                                        BlockPolicy policy) const {
+    auto keys = nlohmann::json::array();
+    const size_t step = policy.by_rows
+                            ? policy.limit
+                            : policy.limit / sizeof(IndexStructure<T>);
+    for (size_t start = 0; start < data_.size(); start += step) {
+        const size_t count = std::min(step, data_.size() - start);
+        const auto* first = data_.data() + start;
+        const auto* last = first + count;
+        nlohmann::json bounds = nullptr;
+        bool bounded = true;
+        if constexpr (std::is_floating_point_v<T>) {
+            bounded = std::all_of(first, last, [](const auto& item) {
+                return std::isfinite(item.a_);
+            });
+        }
+        if (bounded) {
+            bounds = nlohmann::json::array({first->a_, (last - 1)->a_});
+        }
+        writer.WriteEntry(
+            sort_format::BlockEntry(keys.size(), sort_format::kIndexData),
+            first,
+            count * sizeof(*first));
+        keys.push_back({{sort_format::kStartOrdinal, start},
+                        {sort_format::kIndexLength, count},
+                        {sort_format::kBounds, std::move(bounds)}});
+    }
+    WriteForward(writer,
+                 policy,
+                 valid_bitset_,
+                 idx_to_offsets_,
+                 nested_,
+                 std::move(keys));
+}
+
+void
+SortedStringIndexArtifact::SerializeBlocks(storage::IndexEntryWriter& writer,
+                                           BlockPolicy policy) const {
+    auto keys = nlohmann::json::array();
+    for (size_t start = 0; start < layout_->UniqueCount();) {
+        size_t end = start;
+        size_t used = policy.by_rows ? 0 : sizeof(uint32_t) + sizeof(uint64_t);
+        // A dictionary entry and all its global postings remain indivisible.
+        while (end < layout_->UniqueCount()) {
+            const auto rows = layout_->Posting(end).size;
+            const auto cost = policy.by_rows ? rows
+                                             : (4 + rows) * sizeof(uint32_t) +
+                                                   layout_->Value(end).size();
+            if (end != start && used + cost > policy.limit) {
+                break;
+            }
+            used += cost;
+            ++end;
+        }
+        const auto first = layout_->Value(start);
+        const auto last = layout_->Value(end - 1);
+        nlohmann::json bounds = nullptr;
+        if (std::max(first.size(), last.size()) <= 64) {
+            bounds = nlohmann::json::array(
+                {std::vector<uint8_t>(first.begin(), first.end()),
+                 std::vector<uint8_t>(last.begin(), last.end())});
+        }
+        const auto packed = SerializeStrings(*layout_, start, end - start);
+        writer.WriteEntry(
+            sort_format::BlockEntry(keys.size(), sort_format::kIndexData),
+            packed.bytes.data(),
+            packed.bytes.size());
+        keys.push_back({{sort_format::kStartOrdinal, start},
+                        {sort_format::kIndexLength, end - start},
+                        {sort_format::kBounds, std::move(bounds)},
+                        {sort_format::kVersion, packed.version}});
+        start = end;
+    }
+    WriteForward(writer,
+                 policy,
+                 valid_bitset_,
+                 idx_to_offsets_,
+                 nested_,
+                 std::move(keys));
+}
 
 template <typename T>
 void
@@ -203,6 +394,10 @@ SortedIndexArtifact<T>::SerializeImpl(Output& sink) const {
                      nlohmann::json(total_num_rows_));
         sink.PutMeta(std::string(sort_format::kNested),
                      nlohmann::json(nested_));
+        if (exact_offsets_) {
+            sink.PutMeta(std::string(sort_format::kIdxToOffsetsExact),
+                         nlohmann::json(true));
+        }
         sink.WriteEntry(
             std::string(sort_format::kIndexData), data_.data(), data_bytes);
         sink.WriteEntry(std::string(sort_format::kIdxToOffsets),
@@ -245,11 +440,12 @@ SortedStringIndexArtifact::Serialize(storage::IndexEntryWriter& sink) const {
 template <typename Output>
 void
 SortedStringIndexArtifact::SerializeImpl(Output& sink) const {
-    const auto packed = SerializeStrings(*layout_);
+    const auto strings = SerializeStrings(*layout_, 0, layout_->UniqueCount());
+    const auto& packed = strings.bytes;
     const auto validity =
         SerializePackedValidity(valid_bitset_, total_num_rows_);
     if constexpr (std::is_same_v<Output, storage::FileSink>) {
-        const auto version = sort_format::kStringVersion;
+        const auto version = strings.version;
         sink.WriteEntry(
             std::string(sort_format::kVersion), &version, sizeof(version));
         sink.WriteEntry(
@@ -267,7 +463,7 @@ SortedStringIndexArtifact::SerializeImpl(Output& sink) const {
 
     if constexpr (std::is_same_v<Output, storage::IndexEntryWriter>) {
         sink.PutMeta(std::string(sort_format::kVersion),
-                     nlohmann::json(sort_format::kStringVersion));
+                     nlohmann::json(strings.version));
         sink.PutMeta(std::string(sort_format::kNumRows),
                      nlohmann::json(total_num_rows_));
         sink.PutMeta(std::string(sort_format::kNested),

@@ -10,6 +10,7 @@ const (
 	DirectorySchema        = "schema"
 	DirectorySummaryStore  = "summary"
 
-	KeyConsumeCheckpoint = "consume-checkpoint"
-	KeySalvageCheckpoint = "salvage-checkpoint"
+	keyLegacyReplayAnchor = "legacy-replay-anchor"
+	KeyConsumeCheckpoint  = "consume-checkpoint"
+	KeySalvageCheckpoint  = "salvage-checkpoint"
 )

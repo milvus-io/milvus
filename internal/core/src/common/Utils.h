@@ -367,6 +367,14 @@ Join(const std::vector<T>& items, const std::string& delimiter) {
     return ss.str();
 }
 
+// True spellings accepted by Go's strconv.ParseBool. Use for parameters
+// where an unrecognized string is treated as disabled.
+constexpr bool
+IsGoBoolTrue(std::string_view value) {
+    return value == "true" || value == "True" || value == "TRUE" ||
+           value == "1" || value == "t" || value == "T";
+}
+
 inline bool
 IsInteger(const std::string& str) {
     if (str.empty())
@@ -625,6 +633,8 @@ inline const char* const KMin = "min";
 inline const char* const KMax = "max";
 inline const char* const KCount = "count";
 inline const char* const KAvg = "avg";
+inline const char* const KM2 = "m2";
+inline const char* const KMean = "mean";
 
 inline DataType
 GetAggResultType(std::string func_name, DataType input_type) {
@@ -652,7 +662,7 @@ GetAggResultType(std::string func_name, DataType input_type) {
             }
         }
     }
-    if (func_name == KAvg) {
+    if (func_name == KAvg || func_name == KM2 || func_name == KMean) {
         switch (input_type) {
             case DataType::INT8:
             case DataType::INT16:

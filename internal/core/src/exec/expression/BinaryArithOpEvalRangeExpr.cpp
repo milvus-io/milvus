@@ -17,7 +17,10 @@
 #include "BinaryArithOpEvalRangeExpr.h"
 
 #include <simdjson.h>
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
+#include <optional>
 #include <string_view>
 #include <variant>
 #include <vector>
@@ -28,14 +31,105 @@
 #include "common/Tracer.h"
 #include "common/VectorArray.h"
 #include "exec/expression/Expr.h"
+#include "exec/expression/JsonNumberComparison.h"
 #include "exec/expression/Utils.h"
 #include "fmt/core.h"
+
 #include "opentelemetry/trace/span.h"
 
 namespace milvus {
 class SkipIndex;
 
 namespace exec {
+
+namespace {
+
+// `length <op> literal` for every valid row of a column ARRAY length batch,
+// either as one int64 comparison or as a constant.
+struct ArrayLengthCompare {
+    std::optional<bitset::CompareOpType> op;
+    int64_t value = 0;
+    // The result for every valid row when op is unset.
+    bool constant = false;
+
+    // Writes the result bits of the batch rows and clears both the result
+    // and the validity bits of its NULL rows.
+    void
+    Apply(const ColumnInterface::ArrayLengthBatch& batch,
+          TargetBitmapView res,
+          TargetBitmapView valid_res) const {
+        auto out = res.view(batch.out_pos, batch.size);
+        if (op.has_value()) {
+            out.inplace_compare_val(batch.lengths, batch.size, value, *op);
+        } else if (constant) {
+            out.set();
+        } else {
+            out.reset();
+        }
+        if (batch.validity) {
+            batch.validity.ApplyMask(out, batch.size);
+            batch.validity.ApplyMask(valid_res.view(batch.out_pos, batch.size),
+                                     batch.size);
+        }
+    }
+};
+
+ArrayLengthCompare
+MakeArrayLengthCompare(proto::plan::OpType op, int64_t value) {
+    switch (op) {
+        case proto::plan::OpType::Equal:
+            return {bitset::CompareOpType::EQ, value};
+        case proto::plan::OpType::NotEqual:
+            return {bitset::CompareOpType::NE, value};
+        case proto::plan::OpType::GreaterThan:
+            return {bitset::CompareOpType::GT, value};
+        case proto::plan::OpType::GreaterEqual:
+            return {bitset::CompareOpType::GE, value};
+        case proto::plan::OpType::LessThan:
+            return {bitset::CompareOpType::LT, value};
+        case proto::plan::OpType::LessEqual:
+            return {bitset::CompareOpType::LE, value};
+        default:
+            ThrowInfo(UnexpectedError,
+                      "unsupported operator type for ARRAY length "
+                      "expression: {}",
+                      op);
+    }
+}
+
+// A length is an integer in [0, 2^62), so comparing it with a double literal
+// equals comparing it with the literal's floor or ceiling clamped to
+// [-2^62, 2^62]. NaN, and equality with a literal that no length can equal,
+// give a constant.
+ArrayLengthCompare
+MakeArrayLengthCompare(proto::plan::OpType op, double value) {
+    static constexpr double kBound = 4611686018427387904.0;  // 2^62
+    const bool not_equal = op == proto::plan::OpType::NotEqual;
+    if (std::isnan(value)) {
+        return {std::nullopt, 0, not_equal};
+    }
+    auto clamped = [](double v) {
+        return static_cast<int64_t>(std::clamp(v, -kBound, kBound));
+    };
+    switch (op) {
+        case proto::plan::OpType::Equal:
+        case proto::plan::OpType::NotEqual:
+            if (std::floor(value) != value || std::abs(value) >= kBound) {
+                return {std::nullopt, 0, not_equal};
+            }
+            return MakeArrayLengthCompare(op, static_cast<int64_t>(value));
+        case proto::plan::OpType::GreaterThan:
+        case proto::plan::OpType::LessEqual:
+            return MakeArrayLengthCompare(op, clamped(std::floor(value)));
+        case proto::plan::OpType::GreaterEqual:
+        case proto::plan::OpType::LessThan:
+            return MakeArrayLengthCompare(op, clamped(std::ceil(value)));
+        default:
+            return MakeArrayLengthCompare(op, int64_t{0});
+    }
+}
+
+}  // namespace
 
 void
 PhyBinaryArithOpEvalRangeExpr::Eval(EvalCtx& context, VectorPtr& result) {
@@ -150,6 +244,9 @@ PhyBinaryArithOpEvalRangeExpr::Eval(EvalCtx& context, VectorPtr& result) {
                             result = ExecArrayLength<ArrayView, double, false>(
                                 input);
                         }
+                    } else if (expr_->column_.element_type_ ==
+                               DataType::FLOAT) {
+                        result = ExecRangeVisitorImplForArray<float>(input);
                     } else {
                         result = ExecRangeVisitorImplForArray<double>(input);
                     }
@@ -245,46 +342,90 @@ PhyBinaryArithOpEvalRangeExpr::ExecRangeVisitorImplForJson(
 // For int64_t GetType, uses at_numeric() to extract any JSON number in one
 // parse.  int64 values preserve precision; uint64/double fall back to double.
 // 'cmp' must reference 'json_v' (auto-typed as int64_t or double).
-#define BinaryArithRangeJSONCompare(cmp)                                    \
-    do {                                                                    \
-        for (size_t i = 0; i < size; ++i) {                                 \
-            auto offset = i;                                                \
-            if constexpr (filter_type == FilterType::random) {              \
-                offset = (offsets) ? offsets[i] : i;                        \
-            }                                                               \
-            if (valid_data && !valid_data[offset]) {                        \
-                res[i] = false;                                             \
-                valid_res[i] = false;                                       \
-                continue;                                                   \
-            }                                                               \
-            if constexpr (std::is_same_v<GetType, int64_t>) {               \
-                auto x_num = data[offset].at_numeric(pointer);              \
-                if (x_num.error()) {                                        \
-                    res[i] = false;                                         \
-                    valid_res[i] = false;                                   \
-                    continue;                                               \
-                }                                                           \
-                auto n = x_num.value();                                     \
-                if (n.is_int64()) {                                         \
-                    auto json_v = n.get_int64();                            \
-                    res[i] = (cmp);                                         \
-                } else {                                                    \
-                    auto json_v = n.is_uint64()                             \
-                                      ? static_cast<double>(n.get_uint64()) \
-                                      : n.get_double();                     \
-                    res[i] = (cmp);                                         \
-                }                                                           \
-            } else {                                                        \
-                auto x = data[offset].template at<GetType>(pointer);        \
-                if (x.error()) {                                            \
-                    res[i] = false;                                         \
-                    valid_res[i] = false;                                   \
-                    continue;                                               \
-                }                                                           \
-                auto json_v = x.value();                                    \
-                res[i] = (cmp);                                             \
-            }                                                               \
-        }                                                                   \
+#define BinaryArithRangeJSONCompare(cmp)                                \
+    do {                                                                \
+        for (size_t i = 0; i < size; ++i) {                             \
+            auto offset = i;                                            \
+            if constexpr (filter_type == FilterType::random) {          \
+                offset = (offsets) ? offsets[i] : i;                    \
+            }                                                           \
+            if (valid_data && !valid_data[offset]) {                    \
+                res[i] = false;                                         \
+                valid_res[i] = false;                                   \
+                continue;                                               \
+            }                                                           \
+            if constexpr (std::is_same_v<GetType, int64_t>) {           \
+                auto x_num = ExtractJsonNumberWithUint64DoubleFallback( \
+                    data[offset], pointer);                             \
+                if (!x_num.has_value()) {                               \
+                    res[i] = false;                                     \
+                    valid_res[i] = false;                               \
+                    continue;                                           \
+                }                                                       \
+                if (x_num->is_int64) {                                  \
+                    auto json_v = x_num->int64_val;                     \
+                    res[i] = (cmp);                                     \
+                } else {                                                \
+                    auto json_v = x_num->double_val;                    \
+                    res[i] = (cmp);                                     \
+                }                                                       \
+            } else {                                                    \
+                auto x = data[offset].template at<GetType>(pointer);    \
+                if (x.error()) {                                        \
+                    res[i] = false;                                     \
+                    valid_res[i] = false;                               \
+                    continue;                                           \
+                }                                                       \
+                auto json_v = x.value();                                \
+                res[i] = (cmp);                                         \
+            }                                                           \
+        }                                                               \
+    } while (false)
+
+#define BinaryArithRangeJSONBitwiseCompare(cmp)                            \
+    do {                                                                   \
+        int64_t rhs_i64 = 0;                                               \
+        const bool rhs_ok =                                                \
+            TryConvertToInt64ForBitwise(right_operand, rhs_i64);           \
+        for (size_t i = 0; i < size; ++i) {                                \
+            auto offset = i;                                               \
+            if constexpr (filter_type == FilterType::random) {             \
+                offset = (offsets) ? offsets[i] : i;                       \
+            }                                                              \
+            if (!rhs_ok || (valid_data && !valid_data[offset])) {          \
+                res[i] = false;                                            \
+                valid_res[i] = false;                                      \
+                continue;                                                  \
+            }                                                              \
+            int64_t json_i64 = 0;                                          \
+            if constexpr (std::is_same_v<GetType, int64_t> ||              \
+                          std::is_same_v<GetType, double>) {               \
+                auto x_num = ExtractJsonNumberWithUint64DoubleFallback(    \
+                    data[offset], pointer);                                \
+                if (!x_num.has_value()) {                                  \
+                    res[i] = false;                                        \
+                    valid_res[i] = false;                                  \
+                    continue;                                              \
+                }                                                          \
+                if (x_num->is_int64) {                                     \
+                    json_i64 = x_num->int64_val;                           \
+                } else if (!TryConvertToInt64ForBitwise(x_num->double_val, \
+                                                        json_i64)) {       \
+                    res[i] = false;                                        \
+                    valid_res[i] = false;                                  \
+                    continue;                                              \
+                }                                                          \
+            } else {                                                       \
+                auto x = data[offset].template at<GetType>(pointer);       \
+                if (x.error() ||                                           \
+                    !TryConvertToInt64ForBitwise(x.value(), json_i64)) {   \
+                    res[i] = false;                                        \
+                    valid_res[i] = false;                                  \
+                    continue;                                              \
+                }                                                          \
+            }                                                              \
+            res[i] = (cmp);                                                \
+        }                                                                  \
     } while (false)
 
 #define BinaryArithRangeJONCompareArrayLength(cmp)             \
@@ -348,8 +489,8 @@ PhyBinaryArithOpEvalRangeExpr::ExecRangeVisitorImplForJson(
                         break;
                     }
                     case proto::plan::ArithOpType::Div: {
-                        BinaryArithRangeJSONCompare(json_v / right_operand ==
-                                                    val);
+                        BinaryArithRangeJSONCompare(
+                            safe_div(json_v, right_operand) == val);
                         break;
                     }
                     case proto::plan::ArithOpType::Mod: {
@@ -363,28 +504,28 @@ PhyBinaryArithOpEvalRangeExpr::ExecRangeVisitorImplForJson(
                         break;
                     }
                     case proto::plan::ArithOpType::BitAnd: {
-                        BinaryArithRangeJSONCompare(
-                            (int64_t(json_v) & int64_t(right_operand)) == val);
+                        BinaryArithRangeJSONBitwiseCompare(
+                            (json_i64 & rhs_i64) == val);
                         break;
                     }
                     case proto::plan::ArithOpType::BitOr: {
-                        BinaryArithRangeJSONCompare(
-                            (int64_t(json_v) | int64_t(right_operand)) == val);
+                        BinaryArithRangeJSONBitwiseCompare(
+                            (json_i64 | rhs_i64) == val);
                         break;
                     }
                     case proto::plan::ArithOpType::BitXor: {
-                        BinaryArithRangeJSONCompare(
-                            (int64_t(json_v) ^ int64_t(right_operand)) == val);
+                        BinaryArithRangeJSONBitwiseCompare(
+                            (json_i64 ^ rhs_i64) == val);
                         break;
                     }
                     case proto::plan::ArithOpType::Shl: {
-                        BinaryArithRangeJSONCompare(
-                            (int64_t(json_v) << int64_t(right_operand)) == val);
+                        BinaryArithRangeJSONBitwiseCompare(
+                            (json_i64 << rhs_i64) == val);
                         break;
                     }
                     case proto::plan::ArithOpType::Shr: {
-                        BinaryArithRangeJSONCompare(
-                            (int64_t(json_v) >> int64_t(right_operand)) == val);
+                        BinaryArithRangeJSONBitwiseCompare(
+                            (json_i64 >> rhs_i64) == val);
                         break;
                     }
                     default:
@@ -414,8 +555,8 @@ PhyBinaryArithOpEvalRangeExpr::ExecRangeVisitorImplForJson(
                         break;
                     }
                     case proto::plan::ArithOpType::Div: {
-                        BinaryArithRangeJSONCompare(json_v / right_operand !=
-                                                    val);
+                        BinaryArithRangeJSONCompare(
+                            safe_div(json_v, right_operand) != val);
                         break;
                     }
                     case proto::plan::ArithOpType::Mod: {
@@ -429,28 +570,28 @@ PhyBinaryArithOpEvalRangeExpr::ExecRangeVisitorImplForJson(
                         break;
                     }
                     case proto::plan::ArithOpType::BitAnd: {
-                        BinaryArithRangeJSONCompare(
-                            (int64_t(json_v) & int64_t(right_operand)) != val);
+                        BinaryArithRangeJSONBitwiseCompare(
+                            (json_i64 & rhs_i64) != val);
                         break;
                     }
                     case proto::plan::ArithOpType::BitOr: {
-                        BinaryArithRangeJSONCompare(
-                            (int64_t(json_v) | int64_t(right_operand)) != val);
+                        BinaryArithRangeJSONBitwiseCompare(
+                            (json_i64 | rhs_i64) != val);
                         break;
                     }
                     case proto::plan::ArithOpType::BitXor: {
-                        BinaryArithRangeJSONCompare(
-                            (int64_t(json_v) ^ int64_t(right_operand)) != val);
+                        BinaryArithRangeJSONBitwiseCompare(
+                            (json_i64 ^ rhs_i64) != val);
                         break;
                     }
                     case proto::plan::ArithOpType::Shl: {
-                        BinaryArithRangeJSONCompare(
-                            (int64_t(json_v) << int64_t(right_operand)) != val);
+                        BinaryArithRangeJSONBitwiseCompare(
+                            (json_i64 << rhs_i64) != val);
                         break;
                     }
                     case proto::plan::ArithOpType::Shr: {
-                        BinaryArithRangeJSONCompare(
-                            (int64_t(json_v) >> int64_t(right_operand)) != val);
+                        BinaryArithRangeJSONBitwiseCompare(
+                            (json_i64 >> rhs_i64) != val);
                         break;
                     }
                     default:
@@ -480,8 +621,8 @@ PhyBinaryArithOpEvalRangeExpr::ExecRangeVisitorImplForJson(
                         break;
                     }
                     case proto::plan::ArithOpType::Div: {
-                        BinaryArithRangeJSONCompare(json_v / right_operand >
-                                                    val);
+                        BinaryArithRangeJSONCompare(
+                            safe_div(json_v, right_operand) > val);
                         break;
                     }
                     case proto::plan::ArithOpType::Mod: {
@@ -495,28 +636,28 @@ PhyBinaryArithOpEvalRangeExpr::ExecRangeVisitorImplForJson(
                         break;
                     }
                     case proto::plan::ArithOpType::BitAnd: {
-                        BinaryArithRangeJSONCompare(
-                            (int64_t(json_v) & int64_t(right_operand)) > val);
+                        BinaryArithRangeJSONBitwiseCompare(
+                            (json_i64 & rhs_i64) > val);
                         break;
                     }
                     case proto::plan::ArithOpType::BitOr: {
-                        BinaryArithRangeJSONCompare(
-                            (int64_t(json_v) | int64_t(right_operand)) > val);
+                        BinaryArithRangeJSONBitwiseCompare(
+                            (json_i64 | rhs_i64) > val);
                         break;
                     }
                     case proto::plan::ArithOpType::BitXor: {
-                        BinaryArithRangeJSONCompare(
-                            (int64_t(json_v) ^ int64_t(right_operand)) > val);
+                        BinaryArithRangeJSONBitwiseCompare(
+                            (json_i64 ^ rhs_i64) > val);
                         break;
                     }
                     case proto::plan::ArithOpType::Shl: {
-                        BinaryArithRangeJSONCompare(
-                            (int64_t(json_v) << int64_t(right_operand)) > val);
+                        BinaryArithRangeJSONBitwiseCompare(
+                            (json_i64 << rhs_i64) > val);
                         break;
                     }
                     case proto::plan::ArithOpType::Shr: {
-                        BinaryArithRangeJSONCompare(
-                            (int64_t(json_v) >> int64_t(right_operand)) > val);
+                        BinaryArithRangeJSONBitwiseCompare(
+                            (json_i64 >> rhs_i64) > val);
                         break;
                     }
                     default:
@@ -546,8 +687,8 @@ PhyBinaryArithOpEvalRangeExpr::ExecRangeVisitorImplForJson(
                         break;
                     }
                     case proto::plan::ArithOpType::Div: {
-                        BinaryArithRangeJSONCompare(json_v / right_operand >=
-                                                    val);
+                        BinaryArithRangeJSONCompare(
+                            safe_div(json_v, right_operand) >= val);
                         break;
                     }
                     case proto::plan::ArithOpType::Mod: {
@@ -561,28 +702,28 @@ PhyBinaryArithOpEvalRangeExpr::ExecRangeVisitorImplForJson(
                         break;
                     }
                     case proto::plan::ArithOpType::BitAnd: {
-                        BinaryArithRangeJSONCompare(
-                            (int64_t(json_v) & int64_t(right_operand)) >= val);
+                        BinaryArithRangeJSONBitwiseCompare(
+                            (json_i64 & rhs_i64) >= val);
                         break;
                     }
                     case proto::plan::ArithOpType::BitOr: {
-                        BinaryArithRangeJSONCompare(
-                            (int64_t(json_v) | int64_t(right_operand)) >= val);
+                        BinaryArithRangeJSONBitwiseCompare(
+                            (json_i64 | rhs_i64) >= val);
                         break;
                     }
                     case proto::plan::ArithOpType::BitXor: {
-                        BinaryArithRangeJSONCompare(
-                            (int64_t(json_v) ^ int64_t(right_operand)) >= val);
+                        BinaryArithRangeJSONBitwiseCompare(
+                            (json_i64 ^ rhs_i64) >= val);
                         break;
                     }
                     case proto::plan::ArithOpType::Shl: {
-                        BinaryArithRangeJSONCompare(
-                            (int64_t(json_v) << int64_t(right_operand)) >= val);
+                        BinaryArithRangeJSONBitwiseCompare(
+                            (json_i64 << rhs_i64) >= val);
                         break;
                     }
                     case proto::plan::ArithOpType::Shr: {
-                        BinaryArithRangeJSONCompare(
-                            (int64_t(json_v) >> int64_t(right_operand)) >= val);
+                        BinaryArithRangeJSONBitwiseCompare(
+                            (json_i64 >> rhs_i64) >= val);
                         break;
                     }
                     default:
@@ -612,8 +753,8 @@ PhyBinaryArithOpEvalRangeExpr::ExecRangeVisitorImplForJson(
                         break;
                     }
                     case proto::plan::ArithOpType::Div: {
-                        BinaryArithRangeJSONCompare(json_v / right_operand <
-                                                    val);
+                        BinaryArithRangeJSONCompare(
+                            safe_div(json_v, right_operand) < val);
                         break;
                     }
                     case proto::plan::ArithOpType::Mod: {
@@ -627,28 +768,28 @@ PhyBinaryArithOpEvalRangeExpr::ExecRangeVisitorImplForJson(
                         break;
                     }
                     case proto::plan::ArithOpType::BitAnd: {
-                        BinaryArithRangeJSONCompare(
-                            (int64_t(json_v) & int64_t(right_operand)) < val);
+                        BinaryArithRangeJSONBitwiseCompare(
+                            (json_i64 & rhs_i64) < val);
                         break;
                     }
                     case proto::plan::ArithOpType::BitOr: {
-                        BinaryArithRangeJSONCompare(
-                            (int64_t(json_v) | int64_t(right_operand)) < val);
+                        BinaryArithRangeJSONBitwiseCompare(
+                            (json_i64 | rhs_i64) < val);
                         break;
                     }
                     case proto::plan::ArithOpType::BitXor: {
-                        BinaryArithRangeJSONCompare(
-                            (int64_t(json_v) ^ int64_t(right_operand)) < val);
+                        BinaryArithRangeJSONBitwiseCompare(
+                            (json_i64 ^ rhs_i64) < val);
                         break;
                     }
                     case proto::plan::ArithOpType::Shl: {
-                        BinaryArithRangeJSONCompare(
-                            (int64_t(json_v) << int64_t(right_operand)) < val);
+                        BinaryArithRangeJSONBitwiseCompare(
+                            (json_i64 << rhs_i64) < val);
                         break;
                     }
                     case proto::plan::ArithOpType::Shr: {
-                        BinaryArithRangeJSONCompare(
-                            (int64_t(json_v) >> int64_t(right_operand)) < val);
+                        BinaryArithRangeJSONBitwiseCompare(
+                            (json_i64 >> rhs_i64) < val);
                         break;
                     }
                     default:
@@ -678,8 +819,8 @@ PhyBinaryArithOpEvalRangeExpr::ExecRangeVisitorImplForJson(
                         break;
                     }
                     case proto::plan::ArithOpType::Div: {
-                        BinaryArithRangeJSONCompare(json_v / right_operand <=
-                                                    val);
+                        BinaryArithRangeJSONCompare(
+                            safe_div(json_v, right_operand) <= val);
                         break;
                     }
                     case proto::plan::ArithOpType::Mod: {
@@ -693,28 +834,28 @@ PhyBinaryArithOpEvalRangeExpr::ExecRangeVisitorImplForJson(
                         break;
                     }
                     case proto::plan::ArithOpType::BitAnd: {
-                        BinaryArithRangeJSONCompare(
-                            (int64_t(json_v) & int64_t(right_operand)) <= val);
+                        BinaryArithRangeJSONBitwiseCompare(
+                            (json_i64 & rhs_i64) <= val);
                         break;
                     }
                     case proto::plan::ArithOpType::BitOr: {
-                        BinaryArithRangeJSONCompare(
-                            (int64_t(json_v) | int64_t(right_operand)) <= val);
+                        BinaryArithRangeJSONBitwiseCompare(
+                            (json_i64 | rhs_i64) <= val);
                         break;
                     }
                     case proto::plan::ArithOpType::BitXor: {
-                        BinaryArithRangeJSONCompare(
-                            (int64_t(json_v) ^ int64_t(right_operand)) <= val);
+                        BinaryArithRangeJSONBitwiseCompare(
+                            (json_i64 ^ rhs_i64) <= val);
                         break;
                     }
                     case proto::plan::ArithOpType::Shl: {
-                        BinaryArithRangeJSONCompare(
-                            (int64_t(json_v) << int64_t(right_operand)) <= val);
+                        BinaryArithRangeJSONBitwiseCompare(
+                            (json_i64 << rhs_i64) <= val);
                         break;
                     }
                     case proto::plan::ArithOpType::Shr: {
-                        BinaryArithRangeJSONCompare(
-                            (int64_t(json_v) >> int64_t(right_operand)) <= val);
+                        BinaryArithRangeJSONBitwiseCompare(
+                            (json_i64 >> rhs_i64) <= val);
                         break;
                     }
                     default:
@@ -744,7 +885,7 @@ PhyBinaryArithOpEvalRangeExpr::ExecRangeVisitorImplForJson(
                                                             right_operand,
                                                             pointer);
     } else {
-        processed_size = ProcessDataChunks<milvus::Json>(execute_sub_batch,
+        processed_size = ProcessDataByScan<milvus::Json>(execute_sub_batch,
                                                          std::nullptr_t{},
                                                          res,
                                                          valid_res,
@@ -825,6 +966,38 @@ PhyBinaryArithOpEvalRangeExpr::ExecRangeVisitorImplForArray(
         }                                                                 \
     } while (false)
 
+#define BinaryArithRangeArrayBitwiseCompare(cmp)                          \
+    do {                                                                  \
+        int64_t rhs_i64 = 0;                                              \
+        const bool rhs_ok =                                               \
+            TryConvertToInt64ForBitwise(right_operand, rhs_i64);          \
+        for (size_t i = 0; i < size; ++i) {                               \
+            auto offset = i;                                              \
+            if constexpr (filter_type == FilterType::random) {            \
+                offset = (offsets) ? offsets[i] : i;                      \
+            }                                                             \
+            if (!rhs_ok || (valid_data && !valid_data[offset])) {         \
+                res[i] = false;                                           \
+                valid_res[i] = false;                                     \
+                continue;                                                 \
+            }                                                             \
+            if (!HasArrayElementAt(data[offset], index)) {                \
+                res[i] = false;                                           \
+                valid_res[i] = false;                                     \
+                continue;                                                 \
+            }                                                             \
+            auto value =                                                  \
+                data[offset].template get_data_unchecked<GetType>(index); \
+            int64_t lhs_i64 = 0;                                          \
+            if (!TryConvertToInt64ForBitwise(value, lhs_i64)) {           \
+                res[i] = false;                                           \
+                valid_res[i] = false;                                     \
+                continue;                                                 \
+            }                                                             \
+            res[i] = (cmp);                                               \
+        }                                                                 \
+    } while (false)
+
     if (is_nested_array_field_) {
         ThrowInfo(ErrorCode::Unsupported,
                   "nested ARRAY field {} does not support element "
@@ -871,7 +1044,7 @@ PhyBinaryArithOpEvalRangeExpr::ExecRangeVisitorImplForArray(
                         }
                         case proto::plan::ArithOpType::Div: {
                             BinaryArithRangeArrayCompare(
-                                value / right_operand == val);
+                                safe_div(value, right_operand) == val);
                             break;
                         }
                         case proto::plan::ArithOpType::Mod: {
@@ -880,33 +1053,28 @@ PhyBinaryArithOpEvalRangeExpr::ExecRangeVisitorImplForArray(
                             break;
                         }
                         case proto::plan::ArithOpType::BitAnd: {
-                            BinaryArithRangeArrayCompare(
-                                (int64_t(value) & int64_t(right_operand)) ==
-                                val);
+                            BinaryArithRangeArrayBitwiseCompare(
+                                (lhs_i64 & rhs_i64) == val);
                             break;
                         }
                         case proto::plan::ArithOpType::BitOr: {
-                            BinaryArithRangeArrayCompare(
-                                (int64_t(value) | int64_t(right_operand)) ==
-                                val);
+                            BinaryArithRangeArrayBitwiseCompare(
+                                (lhs_i64 | rhs_i64) == val);
                             break;
                         }
                         case proto::plan::ArithOpType::BitXor: {
-                            BinaryArithRangeArrayCompare(
-                                (int64_t(value) ^ int64_t(right_operand)) ==
-                                val);
+                            BinaryArithRangeArrayBitwiseCompare(
+                                (lhs_i64 ^ rhs_i64) == val);
                             break;
                         }
                         case proto::plan::ArithOpType::Shl: {
-                            BinaryArithRangeArrayCompare(
-                                (int64_t(value) << int64_t(right_operand)) ==
-                                val);
+                            BinaryArithRangeArrayBitwiseCompare(
+                                (lhs_i64 << rhs_i64) == val);
                             break;
                         }
                         case proto::plan::ArithOpType::Shr: {
-                            BinaryArithRangeArrayCompare(
-                                (int64_t(value) >> int64_t(right_operand)) ==
-                                val);
+                            BinaryArithRangeArrayBitwiseCompare(
+                                (lhs_i64 >> rhs_i64) == val);
                             break;
                         }
                         default:
@@ -937,7 +1105,7 @@ PhyBinaryArithOpEvalRangeExpr::ExecRangeVisitorImplForArray(
                         }
                         case proto::plan::ArithOpType::Div: {
                             BinaryArithRangeArrayCompare(
-                                value / right_operand != val);
+                                safe_div(value, right_operand) != val);
                             break;
                         }
                         case proto::plan::ArithOpType::Mod: {
@@ -946,33 +1114,28 @@ PhyBinaryArithOpEvalRangeExpr::ExecRangeVisitorImplForArray(
                             break;
                         }
                         case proto::plan::ArithOpType::BitAnd: {
-                            BinaryArithRangeArrayCompare(
-                                (int64_t(value) & int64_t(right_operand)) !=
-                                val);
+                            BinaryArithRangeArrayBitwiseCompare(
+                                (lhs_i64 & rhs_i64) != val);
                             break;
                         }
                         case proto::plan::ArithOpType::BitOr: {
-                            BinaryArithRangeArrayCompare(
-                                (int64_t(value) | int64_t(right_operand)) !=
-                                val);
+                            BinaryArithRangeArrayBitwiseCompare(
+                                (lhs_i64 | rhs_i64) != val);
                             break;
                         }
                         case proto::plan::ArithOpType::BitXor: {
-                            BinaryArithRangeArrayCompare(
-                                (int64_t(value) ^ int64_t(right_operand)) !=
-                                val);
+                            BinaryArithRangeArrayBitwiseCompare(
+                                (lhs_i64 ^ rhs_i64) != val);
                             break;
                         }
                         case proto::plan::ArithOpType::Shl: {
-                            BinaryArithRangeArrayCompare(
-                                (int64_t(value) << int64_t(right_operand)) !=
-                                val);
+                            BinaryArithRangeArrayBitwiseCompare(
+                                (lhs_i64 << rhs_i64) != val);
                             break;
                         }
                         case proto::plan::ArithOpType::Shr: {
-                            BinaryArithRangeArrayCompare(
-                                (int64_t(value) >> int64_t(right_operand)) !=
-                                val);
+                            BinaryArithRangeArrayBitwiseCompare(
+                                (lhs_i64 >> rhs_i64) != val);
                             break;
                         }
                         default:
@@ -1002,8 +1165,8 @@ PhyBinaryArithOpEvalRangeExpr::ExecRangeVisitorImplForArray(
                             break;
                         }
                         case proto::plan::ArithOpType::Div: {
-                            BinaryArithRangeArrayCompare(value / right_operand >
-                                                         val);
+                            BinaryArithRangeArrayCompare(
+                                safe_div(value, right_operand) > val);
                             break;
                         }
                         case proto::plan::ArithOpType::Mod: {
@@ -1012,33 +1175,28 @@ PhyBinaryArithOpEvalRangeExpr::ExecRangeVisitorImplForArray(
                             break;
                         }
                         case proto::plan::ArithOpType::BitAnd: {
-                            BinaryArithRangeArrayCompare(
-                                (int64_t(value) & int64_t(right_operand)) >
-                                val);
+                            BinaryArithRangeArrayBitwiseCompare(
+                                (lhs_i64 & rhs_i64) > val);
                             break;
                         }
                         case proto::plan::ArithOpType::BitOr: {
-                            BinaryArithRangeArrayCompare(
-                                (int64_t(value) | int64_t(right_operand)) >
-                                val);
+                            BinaryArithRangeArrayBitwiseCompare(
+                                (lhs_i64 | rhs_i64) > val);
                             break;
                         }
                         case proto::plan::ArithOpType::BitXor: {
-                            BinaryArithRangeArrayCompare(
-                                (int64_t(value) ^ int64_t(right_operand)) >
-                                val);
+                            BinaryArithRangeArrayBitwiseCompare(
+                                (lhs_i64 ^ rhs_i64) > val);
                             break;
                         }
                         case proto::plan::ArithOpType::Shl: {
-                            BinaryArithRangeArrayCompare(
-                                (int64_t(value) << int64_t(right_operand)) >
-                                val);
+                            BinaryArithRangeArrayBitwiseCompare(
+                                (lhs_i64 << rhs_i64) > val);
                             break;
                         }
                         case proto::plan::ArithOpType::Shr: {
-                            BinaryArithRangeArrayCompare(
-                                (int64_t(value) >> int64_t(right_operand)) >
-                                val);
+                            BinaryArithRangeArrayBitwiseCompare(
+                                (lhs_i64 >> rhs_i64) > val);
                             break;
                         }
                         default:
@@ -1069,7 +1227,7 @@ PhyBinaryArithOpEvalRangeExpr::ExecRangeVisitorImplForArray(
                         }
                         case proto::plan::ArithOpType::Div: {
                             BinaryArithRangeArrayCompare(
-                                value / right_operand >= val);
+                                safe_div(value, right_operand) >= val);
                             break;
                         }
                         case proto::plan::ArithOpType::Mod: {
@@ -1078,33 +1236,28 @@ PhyBinaryArithOpEvalRangeExpr::ExecRangeVisitorImplForArray(
                             break;
                         }
                         case proto::plan::ArithOpType::BitAnd: {
-                            BinaryArithRangeArrayCompare(
-                                (int64_t(value) & int64_t(right_operand)) >=
-                                val);
+                            BinaryArithRangeArrayBitwiseCompare(
+                                (lhs_i64 & rhs_i64) >= val);
                             break;
                         }
                         case proto::plan::ArithOpType::BitOr: {
-                            BinaryArithRangeArrayCompare(
-                                (int64_t(value) | int64_t(right_operand)) >=
-                                val);
+                            BinaryArithRangeArrayBitwiseCompare(
+                                (lhs_i64 | rhs_i64) >= val);
                             break;
                         }
                         case proto::plan::ArithOpType::BitXor: {
-                            BinaryArithRangeArrayCompare(
-                                (int64_t(value) ^ int64_t(right_operand)) >=
-                                val);
+                            BinaryArithRangeArrayBitwiseCompare(
+                                (lhs_i64 ^ rhs_i64) >= val);
                             break;
                         }
                         case proto::plan::ArithOpType::Shl: {
-                            BinaryArithRangeArrayCompare(
-                                (int64_t(value) << int64_t(right_operand)) >=
-                                val);
+                            BinaryArithRangeArrayBitwiseCompare(
+                                (lhs_i64 << rhs_i64) >= val);
                             break;
                         }
                         case proto::plan::ArithOpType::Shr: {
-                            BinaryArithRangeArrayCompare(
-                                (int64_t(value) >> int64_t(right_operand)) >=
-                                val);
+                            BinaryArithRangeArrayBitwiseCompare(
+                                (lhs_i64 >> rhs_i64) >= val);
                             break;
                         }
                         default:
@@ -1134,8 +1287,8 @@ PhyBinaryArithOpEvalRangeExpr::ExecRangeVisitorImplForArray(
                             break;
                         }
                         case proto::plan::ArithOpType::Div: {
-                            BinaryArithRangeArrayCompare(value / right_operand <
-                                                         val);
+                            BinaryArithRangeArrayCompare(
+                                safe_div(value, right_operand) < val);
                             break;
                         }
                         case proto::plan::ArithOpType::Mod: {
@@ -1144,33 +1297,28 @@ PhyBinaryArithOpEvalRangeExpr::ExecRangeVisitorImplForArray(
                             break;
                         }
                         case proto::plan::ArithOpType::BitAnd: {
-                            BinaryArithRangeArrayCompare(
-                                (int64_t(value) & int64_t(right_operand)) <
-                                val);
+                            BinaryArithRangeArrayBitwiseCompare(
+                                (lhs_i64 & rhs_i64) < val);
                             break;
                         }
                         case proto::plan::ArithOpType::BitOr: {
-                            BinaryArithRangeArrayCompare(
-                                (int64_t(value) | int64_t(right_operand)) <
-                                val);
+                            BinaryArithRangeArrayBitwiseCompare(
+                                (lhs_i64 | rhs_i64) < val);
                             break;
                         }
                         case proto::plan::ArithOpType::BitXor: {
-                            BinaryArithRangeArrayCompare(
-                                (int64_t(value) ^ int64_t(right_operand)) <
-                                val);
+                            BinaryArithRangeArrayBitwiseCompare(
+                                (lhs_i64 ^ rhs_i64) < val);
                             break;
                         }
                         case proto::plan::ArithOpType::Shl: {
-                            BinaryArithRangeArrayCompare(
-                                (int64_t(value) << int64_t(right_operand)) <
-                                val);
+                            BinaryArithRangeArrayBitwiseCompare(
+                                (lhs_i64 << rhs_i64) < val);
                             break;
                         }
                         case proto::plan::ArithOpType::Shr: {
-                            BinaryArithRangeArrayCompare(
-                                (int64_t(value) >> int64_t(right_operand)) <
-                                val);
+                            BinaryArithRangeArrayBitwiseCompare(
+                                (lhs_i64 >> rhs_i64) < val);
                             break;
                         }
                         default:
@@ -1201,7 +1349,7 @@ PhyBinaryArithOpEvalRangeExpr::ExecRangeVisitorImplForArray(
                         }
                         case proto::plan::ArithOpType::Div: {
                             BinaryArithRangeArrayCompare(
-                                value / right_operand <= val);
+                                safe_div(value, right_operand) <= val);
                             break;
                         }
                         case proto::plan::ArithOpType::Mod: {
@@ -1210,33 +1358,28 @@ PhyBinaryArithOpEvalRangeExpr::ExecRangeVisitorImplForArray(
                             break;
                         }
                         case proto::plan::ArithOpType::BitAnd: {
-                            BinaryArithRangeArrayCompare(
-                                (int64_t(value) & int64_t(right_operand)) <=
-                                val);
+                            BinaryArithRangeArrayBitwiseCompare(
+                                (lhs_i64 & rhs_i64) <= val);
                             break;
                         }
                         case proto::plan::ArithOpType::BitOr: {
-                            BinaryArithRangeArrayCompare(
-                                (int64_t(value) | int64_t(right_operand)) <=
-                                val);
+                            BinaryArithRangeArrayBitwiseCompare(
+                                (lhs_i64 | rhs_i64) <= val);
                             break;
                         }
                         case proto::plan::ArithOpType::BitXor: {
-                            BinaryArithRangeArrayCompare(
-                                (int64_t(value) ^ int64_t(right_operand)) <=
-                                val);
+                            BinaryArithRangeArrayBitwiseCompare(
+                                (lhs_i64 ^ rhs_i64) <= val);
                             break;
                         }
                         case proto::plan::ArithOpType::Shl: {
-                            BinaryArithRangeArrayCompare(
-                                (int64_t(value) << int64_t(right_operand)) <=
-                                val);
+                            BinaryArithRangeArrayBitwiseCompare(
+                                (lhs_i64 << rhs_i64) <= val);
                             break;
                         }
                         case proto::plan::ArithOpType::Shr: {
-                            BinaryArithRangeArrayCompare(
-                                (int64_t(value) >> int64_t(right_operand)) <=
-                                val);
+                            BinaryArithRangeArrayBitwiseCompare(
+                                (lhs_i64 >> rhs_i64) <= val);
                             break;
                         }
                         default:
@@ -1306,12 +1449,6 @@ PhyBinaryArithOpEvalRangeExpr::ExecArrayLength(OffsetVector* input) {
         arg_inited_ = true;
     }
 
-    if constexpr (std::is_same_v<ArrayType, ArrayView> && !ElementLevel) {
-        if (UseArrayChunkLengths()) {
-            return ExecArrayLengthFromChunks<ValueType>(input, real_batch_size);
-        }
-    }
-
     auto res_vec =
         std::make_shared<ColumnVector>(TargetBitmap(real_batch_size, false),
                                        TargetBitmap(real_batch_size, true));
@@ -1343,6 +1480,38 @@ PhyBinaryArithOpEvalRangeExpr::ExecArrayLength(OffsetVector* input) {
         }
         return false;
     };
+
+    if constexpr (!ElementLevel) {
+        if (UsesColumnArrayLengths()) {
+            using Rows = ColumnInterface::ArrayLengthRows;
+            const Rows rows =
+                has_offset_input_
+                    ? Rows{OffsetView::From(input->data(), real_batch_size)}
+                    : Rows{ColumnInterface::RowRange{current_data_global_pos_,
+                                                     real_batch_size}};
+            const auto compare = MakeArrayLengthCompare(op_type, value);
+            int64_t done = 0;
+            array_length_column_->ReadArrayLengths(
+                op_ctx_,
+                rows,
+                [&](const ColumnInterface::ArrayLengthBatch& batch) {
+                    AssertInfo(batch.out_pos == done && batch.size >= 0 &&
+                                   batch.size <= real_batch_size - done,
+                               "ARRAY length batch [{}, +{}) after {} of {}",
+                               batch.out_pos,
+                               batch.size,
+                               done,
+                               real_batch_size);
+                    compare.Apply(batch, res, valid_res);
+                    done += batch.size;
+                });
+            AssertInfo(done == real_batch_size,
+                       "incomplete ARRAY length result");
+            if (!has_offset_input_)
+                MoveCursorForData();
+            return res_vec;
+        }
+    }
 
     auto execute_sub_batch =
         [ compare_length,
@@ -1394,10 +1563,10 @@ PhyBinaryArithOpEvalRangeExpr::ExecArrayLength(OffsetVector* input) {
         }
     } else {
         if constexpr (ElementLevel) {
-            processed_size = ProcessDataChunksForElementLevel<ArrayType>(
+            processed_size = ProcessElementLevelByScan<ArrayType>(
                 execute_sub_batch, std::nullptr_t{}, res, valid_res);
         } else {
-            processed_size = ProcessDataChunks<ArrayType>(
+            processed_size = ProcessDataByScan<ArrayType>(
                 execute_sub_batch, std::nullptr_t{}, res, valid_res);
         }
     }
@@ -1411,138 +1580,17 @@ PhyBinaryArithOpEvalRangeExpr::ExecArrayLength(OffsetVector* input) {
 }
 
 bool
-PhyBinaryArithOpEvalRangeExpr::UseArrayChunkLengths() const {
-    if (use_array_chunk_lengths_.has_value()) {
-        return *use_array_chunk_lengths_;
-    }
-    const auto& column = expr_->column_;
-    bool use =
-        expr_->arith_op_type_ == proto::plan::ArithOpType::ArrayLength &&
-        column.data_type_ == DataType::ARRAY &&
-        column.element_type_ != DataType::ARRAY && !column.element_level_ &&
-        column.nested_path_.empty() &&
-        segment_->type() == SegmentType::Sealed &&
-        // Native-list ARRAY columns are ColumnarArrayChunk, which has
-        // no per-row (offset, length) table; they keep the view path.
-        !(*segment_->get_schema_snapshot())[field_id_].is_native_list_array();
-    if (use) {
-        // Plain and struct-member ARRAY columns on sealed segments are made
-        // of ArrayChunk (see ChunkedArrayColumn / ProxyChunkColumn
-        // ArrayViews); keep the column for the chunk loop.
-        auto self = const_cast<PhyBinaryArithOpEvalRangeExpr*>(this);
-        self->array_length_column_ = CaptureDataScanResources().first;
-        use = array_length_column_ != nullptr;
-    }
-    use_array_chunk_lengths_ = use;
-    return use;
-}
-
-template <typename ValueType>
-VectorPtr
-PhyBinaryArithOpEvalRangeExpr::ExecArrayLengthFromChunks(
-    OffsetVector* input, int64_t real_batch_size) {
-    auto res_vec =
-        std::make_shared<ColumnVector>(TargetBitmap(real_batch_size, false),
-                                       TargetBitmap(real_batch_size, true));
-    TargetBitmapView res(res_vec->GetRawData(), real_batch_size);
-    TargetBitmapView valid_res(res_vec->GetValidRawData(), real_batch_size);
-    const auto value = value_arg_.GetValue<ValueType>();
-    const auto& column = *array_length_column_;
-
-    // The operator is fixed per expression: select the comparison once and
-    // run a tight loop over `count` rows of one chunk starting at `first`
-    // (sequential) or at the rows named by `rows` (offset input).
-    auto fill = [&](const ArrayChunk& chunk,
-                    auto&& row_in_chunk,
-                    int64_t out_start,
-                    int64_t count) {
-        auto run = [&](auto cmp) {
-            for (int64_t i = 0; i < count; ++i) {
-                const auto row = row_in_chunk(i);
-                if (!chunk.isValid(row)) {
-                    res[out_start + i] = false;
-                    valid_res[out_start + i] = false;
-                    continue;
-                }
-                if (cmp(static_cast<int64_t>(chunk.LengthAt(row)))) {
-                    res[out_start + i] = true;
-                }
-            }
-        };
-        switch (expr_->op_type_) {
-            case proto::plan::OpType::Equal:
-                run([value](int64_t len) { return len == value; });
-                break;
-            case proto::plan::OpType::NotEqual:
-                run([value](int64_t len) { return len != value; });
-                break;
-            case proto::plan::OpType::GreaterThan:
-                run([value](int64_t len) { return len > value; });
-                break;
-            case proto::plan::OpType::GreaterEqual:
-                run([value](int64_t len) { return len >= value; });
-                break;
-            case proto::plan::OpType::LessThan:
-                run([value](int64_t len) { return len < value; });
-                break;
-            case proto::plan::OpType::LessEqual:
-                run([value](int64_t len) { return len <= value; });
-                break;
-            default:
-                ThrowInfo(UnexpectedError,
-                          "unsupported operator type for ARRAY length "
-                          "expression: {}",
-                          expr_->op_type_);
+PhyBinaryArithOpEvalRangeExpr::UsesColumnArrayLengths() const {
+    if (!use_column_array_lengths_) {
+        const auto& column = expr_->column_;
+        if (expr_->arith_op_type_ == proto::plan::ArithOpType::ArrayLength &&
+            column.data_type_ == DataType::ARRAY && !column.element_level_ &&
+            column.nested_path_.empty()) {
+            array_length_column_ = CaptureDataScanResources().first;
         }
-    };
-
-    if (has_offset_input_) {
-        // Offset input (iterative filter): arbitrary rows; pin each chunk
-        // once per run of rows that fall into it.
-        std::vector<int64_t> rows(input->begin(), input->end());
-        auto [cids, offsets_in_chunk] =
-            column.GetChunkIDsByOffsets(rows.data(), real_batch_size);
-        int64_t i = 0;
-        while (i < real_batch_size) {
-            int64_t j = i + 1;
-            while (j < real_batch_size && cids[j] == cids[i]) {
-                ++j;
-            }
-            auto pw = column.GetChunk(op_ctx_, cids[i]);
-            const auto& chunk = *static_cast<const ArrayChunk*>(pw.get());
-            fill(
-                chunk,
-                [&, i](int64_t k) { return offsets_in_chunk[i + k]; },
-                i,
-                j - i);
-            i = j;
-        }
-        return res_vec;
+        use_column_array_lengths_ = array_length_column_ != nullptr;
     }
-
-    // Sequential batch starting at the data cursor; one chunk at a time.
-    int64_t done = 0;
-    while (done < real_batch_size) {
-        auto [cid, first] =
-            column.GetChunkIDByOffset(current_data_global_pos_ + done);
-        auto pw = column.GetChunk(op_ctx_, cid);
-        const auto& chunk = *static_cast<const ArrayChunk*>(pw.get());
-        const int64_t count =
-            std::min<int64_t>(chunk.RowNums() - first, real_batch_size - done);
-        AssertInfo(count > 0,
-                   "empty chunk range at row {}",
-                   current_data_global_pos_ + done);
-        fill(
-            chunk,
-            [first = static_cast<int64_t>(first)](int64_t k) {
-                return first + k;
-            },
-            done,
-            count);
-        done += count;
-    }
-    MoveCursorForData();
-    return res_vec;
+    return *use_column_array_lengths_;
 }
 
 template <typename T>
@@ -3159,7 +3207,7 @@ PhyBinaryArithOpEvalRangeExpr::ExecRangeVisitorImplForData(
     // wraparound/truncation and operation-specific edge cases make that
     // transformation unsafe in general; an empty callback conservatively
     // disables chunk pruning for this expression family.
-    SkipChunkFn skip_index_func;
+    SkipPredicate skip_index_func;
 
     int64_t processed_size;
     if (has_offset_input_) {
@@ -3184,15 +3232,14 @@ PhyBinaryArithOpEvalRangeExpr::ExecRangeVisitorImplForData(
     } else {
         if (expr_->column_.element_level_) {
             // For element-level filtering without offset input (brute force)
-            processed_size =
-                ProcessDataChunksForElementLevel<T>(execute_sub_batch,
-                                                    skip_index_func,
-                                                    res,
-                                                    valid_res,
-                                                    value,
-                                                    right_operand);
+            processed_size = ProcessElementLevelByScan<T>(execute_sub_batch,
+                                                          skip_index_func,
+                                                          res,
+                                                          valid_res,
+                                                          value,
+                                                          right_operand);
         } else {
-            processed_size = ProcessDataChunks<T>(execute_sub_batch,
+            processed_size = ProcessDataByScan<T>(execute_sub_batch,
                                                   skip_index_func,
                                                   res,
                                                   valid_res,

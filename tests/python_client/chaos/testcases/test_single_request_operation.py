@@ -31,6 +31,7 @@ from chaos.checker import (
     ResultAnalyzer,
     SearchChecker,
     SnapshotRestoreChecker,
+    StructArrayTextMatchChecker,
     TensorSearchChecker,
     TextMatchChecker,
     UpsertChecker,
@@ -40,6 +41,7 @@ from common.common_type import CaseLabel
 from common.milvus_sys import MilvusSys
 from delayed_assert import assert_expectations
 from pymilvus import connections, utility
+from utils.util_common import parse_duration_seconds
 from utils.util_k8s import get_milvus_instance_name, wait_pods_ready
 from utils.util_log import test_log as log
 
@@ -127,6 +129,9 @@ class TestOperations(TestBase):
             Op.restore_snapshot: SnapshotRestoreChecker(collection_name=c_name),
             Op.entity_ttl: EntityTTLChecker(),
         }
+        stm_checker = StructArrayTextMatchChecker()
+        if stm_checker.supported:
+            checkers[Op.struct_array_text_match] = stm_checker
         if bool(self.enable_import):
             checkers[Op.bulk_insert] = BulkInsertChecker(
                 collection_name=c_name, bucket_name=self.bucket_name, minio_endpoint=self.minio_endpoint
@@ -139,6 +144,7 @@ class TestOperations(TestBase):
         # start the monitor threads to check the milvus ops
         log.info("*********************Test Start**********************")
         log.info(connections.get_connection_addr("default"))
+        request_duration_seconds = parse_duration_seconds(request_duration)
         event_records = EventRecords()
         c_name = None
         event_records.insert("init_health_checkers", "start")
@@ -149,15 +155,15 @@ class TestOperations(TestBase):
         try:
             log.info("*********************Load Start**********************")
             # wait request_duration
-            request_duration = request_duration.replace("h", "*3600+").replace("m", "*60+").replace("s", "")
-            if request_duration[-1] == "+":
-                request_duration = request_duration[:-1]
-            request_duration = eval(request_duration)
+            step_seconds = int(request_duration_seconds) // 10
             for i in range(10):
-                sleep(request_duration // 10)
+                sleep(step_seconds)
                 # add an event so that the chaos can start to apply
                 if i == 3:
-                    event_records.insert("init_chaos", "ready")
+                    remaining_steps = 10 - (i + 1)
+                    event_records.insert(
+                        "init_chaos", "ready", deadline_ts=time.time() + remaining_steps * step_seconds
+                    )
                 for checker in self.health_checkers.values():
                     checker.check_result()
             if is_check:

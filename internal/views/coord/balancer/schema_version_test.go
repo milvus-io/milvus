@@ -3,7 +3,6 @@ package balancer
 import (
 	"context"
 	"testing"
-	"time"
 
 	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/require"
@@ -32,7 +31,7 @@ func TestInitialNonzeroDataViewSchemaAllowsQueryViewPlanning(t *testing.T) {
 	client, _ := kvfactory.GetEtcdAndPath()
 	store := etcdkv.NewEtcdKV(client, "55265-planner-"+funcutil.RandomString(12))
 	t.Cleanup(func() { require.NoError(t, store.RemoveWithPrefix(context.Background(), "")) })
-	manager, err := dataview.RecoverManager(t.Context(), datacoordkv.NewCatalog(store, "", ""), func(context.Context, int64) (bool, error) {
+	manager, err := dataview.RecoverManager(t.Context(), datacoordkv.NewCatalog(store, ""), func(context.Context, int64) (bool, error) {
 		return true, nil
 	}, nil, nil, nil)
 	require.NoError(t, err)
@@ -111,9 +110,7 @@ func TestReconcileUsesDataViewSchemaAndPreemptsObsoletePreparing(t *testing.T) {
 	next.SchemaVersion = 3
 	next.DataVersion.CompactVersion = 2
 	c.PublishDataView(1, next)
-	b.queue.mu.Lock()
-	b.queue.retryAt = time.Time{}
-	b.queue.mu.Unlock()
+	b.Trigger() // Periodic discovery re-reads previously unavailable metadata.
 	require.NoError(t, b.Reconcile(t.Context()))
 	require.Equal(t, latest, reg.Get(id).Stats().PreparingSchemaVersion)
 

@@ -21,53 +21,6 @@ func (_m *MockMetaWriter) EXPECT() *MockMetaWriter_Expecter {
 	return &MockMetaWriter_Expecter{mock: &_m.Mock}
 }
 
-// DropChannel provides a mock function with given fields: _a0, _a1
-func (_m *MockMetaWriter) DropChannel(_a0 context.Context, _a1 string) error {
-	ret := _m.Called(_a0, _a1)
-
-	if len(ret) == 0 {
-		panic("no return value specified for DropChannel")
-	}
-
-	var r0 error
-	if rf, ok := ret.Get(0).(func(context.Context, string) error); ok {
-		r0 = rf(_a0, _a1)
-	} else {
-		r0 = ret.Error(0)
-	}
-
-	return r0
-}
-
-// MockMetaWriter_DropChannel_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'DropChannel'
-type MockMetaWriter_DropChannel_Call struct {
-	*mock.Call
-}
-
-// DropChannel is a helper method to define mock.On call
-//   - _a0 context.Context
-//   - _a1 string
-func (_e *MockMetaWriter_Expecter) DropChannel(_a0 interface{}, _a1 interface{}) *MockMetaWriter_DropChannel_Call {
-	return &MockMetaWriter_DropChannel_Call{Call: _e.mock.On("DropChannel", _a0, _a1)}
-}
-
-func (_c *MockMetaWriter_DropChannel_Call) Run(run func(_a0 context.Context, _a1 string)) *MockMetaWriter_DropChannel_Call {
-	_c.Call.Run(func(args mock.Arguments) {
-		run(args[0].(context.Context), args[1].(string))
-	})
-	return _c
-}
-
-func (_c *MockMetaWriter_DropChannel_Call) Return(_a0 error) *MockMetaWriter_DropChannel_Call {
-	_c.Call.Return(_a0)
-	return _c
-}
-
-func (_c *MockMetaWriter_DropChannel_Call) RunAndReturn(run func(context.Context, string) error) *MockMetaWriter_DropChannel_Call {
-	_c.Call.Return(run)
-	return _c
-}
-
 // UpdateSync provides a mock function with given fields: _a0, _a1
 func (_m *MockMetaWriter) UpdateSync(_a0 context.Context, _a1 *SyncTask) error {
 	ret := _m.Called(_a0, _a1)
@@ -111,53 +64,6 @@ func (_c *MockMetaWriter_UpdateSync_Call) Return(_a0 error) *MockMetaWriter_Upda
 }
 
 func (_c *MockMetaWriter_UpdateSync_Call) RunAndReturn(run func(context.Context, *SyncTask) error) *MockMetaWriter_UpdateSync_Call {
-	_c.Call.Return(run)
-	return _c
-}
-
-// UpdateGrowingSourceSync provides a mock function with given fields: _a0, _a1
-func (_m *MockMetaWriter) UpdateGrowingSourceSync(_a0 context.Context, _a1 *GrowingSourceSyncTask) error {
-	ret := _m.Called(_a0, _a1)
-
-	if len(ret) == 0 {
-		panic("no return value specified for UpdateGrowingSourceSync")
-	}
-
-	var r0 error
-	if rf, ok := ret.Get(0).(func(context.Context, *GrowingSourceSyncTask) error); ok {
-		r0 = rf(_a0, _a1)
-	} else {
-		r0 = ret.Error(0)
-	}
-
-	return r0
-}
-
-// MockMetaWriter_UpdateGrowingSourceSync_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'UpdateGrowingSourceSync'
-type MockMetaWriter_UpdateGrowingSourceSync_Call struct {
-	*mock.Call
-}
-
-// UpdateGrowingSourceSync is a helper method to define mock.On call
-//   - _a0 context.Context
-//   - _a1 *GrowingSourceSyncTask
-func (_e *MockMetaWriter_Expecter) UpdateGrowingSourceSync(_a0 interface{}, _a1 interface{}) *MockMetaWriter_UpdateGrowingSourceSync_Call {
-	return &MockMetaWriter_UpdateGrowingSourceSync_Call{Call: _e.mock.On("UpdateGrowingSourceSync", _a0, _a1)}
-}
-
-func (_c *MockMetaWriter_UpdateGrowingSourceSync_Call) Run(run func(_a0 context.Context, _a1 *GrowingSourceSyncTask)) *MockMetaWriter_UpdateGrowingSourceSync_Call {
-	_c.Call.Run(func(args mock.Arguments) {
-		run(args[0].(context.Context), args[1].(*GrowingSourceSyncTask))
-	})
-	return _c
-}
-
-func (_c *MockMetaWriter_UpdateGrowingSourceSync_Call) Return(_a0 error) *MockMetaWriter_UpdateGrowingSourceSync_Call {
-	_c.Call.Return(_a0)
-	return _c
-}
-
-func (_c *MockMetaWriter_UpdateGrowingSourceSync_Call) RunAndReturn(run func(context.Context, *GrowingSourceSyncTask) error) *MockMetaWriter_UpdateGrowingSourceSync_Call {
 	_c.Call.Return(run)
 	return _c
 }

@@ -56,6 +56,8 @@ class EmptyArtifact final : public storage::Artifact {
     explicit EmptyArtifact(int marker = 0) : marker(marker) {
     }
 
+    using storage::Artifact::Serialize;
+
     void
     Serialize(storage::FileSink&) const override {
     }
@@ -435,6 +437,21 @@ TEST(RegistryTest, LoaderEntryRequiresBothFunctions) {
         static_cast<void>(
             incomplete.Load(ProbeLoadRequest(source))->CreateReader(nullptr));
     });
+}
+
+TEST(RegistryTest, CheckNestedCompatibleHookOnlyPresentWhereSupported) {
+    EXPECT_EQ((LoaderEntry{&LoaderProbeA::DeriveCaps, &LoaderProbeA::Create})
+                  .check_nested_compatible,
+              nullptr);
+    const auto& registry = LoaderRegistry::Instance();
+    EXPECT_NE(registry.Lookup(families::kBitmap).check_nested_compatible,
+              nullptr);
+    EXPECT_NE(registry.Lookup(families::kSort).check_nested_compatible,
+              nullptr);
+    EXPECT_NE(registry.Lookup(families::kInverted).check_nested_compatible,
+              nullptr);
+    EXPECT_EQ(registry.Lookup(families::kMarisa).check_nested_compatible,
+              nullptr);
 }
 
 TEST(RegistryTest, DuplicateLoaderRegistrationKeepsOriginalEntry) {

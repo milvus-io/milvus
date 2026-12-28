@@ -19,6 +19,7 @@ package segcore_test
 import (
 	"context"
 	"path/filepath"
+	"strconv"
 	"testing"
 
 	"github.com/apache/arrow/go/v17/arrow"
@@ -26,6 +27,7 @@ import (
 	"github.com/apache/arrow/go/v17/arrow/memory"
 	"github.com/stretchr/testify/require"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/mocks/util/mock_segcore"
 	"github.com/milvus-io/milvus/internal/util/initcore"
@@ -197,6 +199,15 @@ func newBoostScoreTestContext(t *testing.T) (*segcore.CCollection, segcore.CSegm
 func initBoostScoreTestEnv(t *testing.T) {
 	t.Helper()
 	paramtable.Init()
+	// Native initialization owns cache directories; keep them local to this test.
+	params := paramtable.Get()
+	root := t.TempDir()
+	oldLocal := params.LocalStorageCfg.Path.SwapTempValue(root)
+	oldMmap := params.QueryNodeCfg.MmapDirPath.SwapTempValue(root)
+	t.Cleanup(func() {
+		params.LocalStorageCfg.Path.SwapTempValue(oldLocal)
+		params.QueryNodeCfg.MmapDirPath.SwapTempValue(oldMmap)
+	})
 	initcore.InitExecExpressionFunctionFactory()
 	localDataRootPath := filepath.Join(paramtable.Get().LocalStorageCfg.Path.GetValue(), typeutil.QueryNodeRole)
 	require.NoError(t, initcore.InitLocalChunkManager(localDataRootPath))
@@ -275,5 +286,48 @@ func requireBoostScores(t *testing.T, scores *arrow.Chunked, expected [][]float3
 		for rowIdx, expectedScore := range expectedChunk {
 			require.InDelta(t, expectedScore, chunk.Value(rowIdx), 1e-6)
 		}
+	}
+}
+
+func TestComputeScorerDefaultRandomSeed(t *testing.T) {
+	collection, segment, searchReq := newBoostScoreTestContext(t)
+	defer collection.Release()
+	defer segment.Release()
+	defer searchReq.Delete()
+	offsets := newInt64Chunked(t, []int64{0, 1, 2, 3})
+	defer offsets.Release()
+	pk, err := typeutil.GetPrimaryFieldSchema(collection.Schema())
+	require.NoError(t, err)
+	for _, field := range []string{"", strconv.FormatInt(pk.GetFieldID(), 10)} {
+		t.Run("field="+field, func(t *testing.T) {
+			var params []*commonpb.KeyValuePair
+			if field != "" {
+				params = append(params, &commonpb.KeyValuePair{Key: "field_id", Value: field})
+			}
+			explicit, err := segcore.ComputeScorerScoresOnChunkedOffsets(segment, searchReq,
+				&planpb.ScoreFunction{
+					Weight: 2, Type: planpb.FunctionType_FunctionTypeRandom,
+					Params: append(append([]*commonpb.KeyValuePair(nil), params...), &commonpb.KeyValuePair{Key: "seed", Value: "0"}),
+				}, offsets)
+			require.NoError(t, err)
+			defer explicit.Release()
+			for seed := int64(1); seed <= 3; seed++ {
+				// Exercise allocation reuse after a different explicit seed, so
+				// an omitted seed cannot accidentally inherit a previous scorer.
+				dirty, err := segcore.ComputeScorerScoresOnChunkedOffsets(segment, searchReq,
+					&planpb.ScoreFunction{
+						Weight: 2, Type: planpb.FunctionType_FunctionTypeRandom,
+						Params: append(append([]*commonpb.KeyValuePair(nil), params...), &commonpb.KeyValuePair{Key: "seed", Value: strconv.FormatInt(seed, 10)}),
+					}, offsets)
+				require.NoError(t, err)
+				require.NotEqual(t, explicit.Chunk(0).(*array.Float32).Float32Values(), dirty.Chunk(0).(*array.Float32).Float32Values())
+				dirty.Release()
+				implicit, err := segcore.ComputeScorerScoresOnChunkedOffsets(segment, searchReq,
+					&planpb.ScoreFunction{Weight: 2, Type: planpb.FunctionType_FunctionTypeRandom, Params: params}, offsets)
+				require.NoError(t, err)
+				require.Equal(t, explicit.Chunk(0).(*array.Float32).Float32Values(), implicit.Chunk(0).(*array.Float32).Float32Values())
+				implicit.Release()
+			}
+		})
 	}
 }

@@ -49,9 +49,9 @@ func TestReloadLocalManifestPreservesPackedReferences(t *testing.T) {
 	f.AssertReadable(t, f.PhysicalManifest, f.LegacyRoot)
 	f.AssertNoCanonicalLayout(t)
 	originalFiles := ReadLocalPackedFixtureFiles(t, f.LegacyRoot)
-	catalog := catalogmocks.NewDataCoordCatalog(t)
-	catalog.EXPECT().ListSegments(mock.Anything, int64(1)).Return([]*datapb.SegmentInfo{f.Segment}, nil).Twice()
-	catalog.EXPECT().ListChannelCheckpoint(mock.Anything).Return(nil, nil).Twice()
+	catalog := catalogmocks.NewGenericCatalog(t)
+	catalogmocks.ExpectListSegments(catalog, int64(1), []*datapb.SegmentInfo{f.Segment}, nil)
+	catalog.EXPECT().List(mock.Anything, metastore.ChannelCheckpointType, mock.Anything, mock.Anything).Return(catalogmocks.ChannelCheckpointsResult(nil), nil).Twice()
 	mt := NewLocalManifestTestMeta(t, catalog, f.Cm)
 	originalSegment := proto.Clone(f.Segment)
 	for i := 0; i < 2; i++ {
@@ -84,11 +84,11 @@ func TestReloadLocalManifestCommitSegmentManifestCAS(t *testing.T) {
 			f := newLegacyLocalPackedFixture(t)
 			f.AssertNoCanonicalLayout(t)
 			stored := proto.Clone(f.Segment).(*datapb.SegmentInfo)
-			catalog := catalogmocks.NewDataCoordCatalog(t)
-			catalog.EXPECT().ListSegments(mock.Anything, int64(1)).RunAndReturn(func(context.Context, int64) ([]*datapb.SegmentInfo, error) {
+			catalog := catalogmocks.NewGenericCatalog(t)
+			catalogmocks.ExpectListSegmentsFunc(catalog, int64(1), func() ([]*datapb.SegmentInfo, error) {
 				return []*datapb.SegmentInfo{stored}, nil
 			}).Twice()
-			catalog.EXPECT().ListChannelCheckpoint(mock.Anything).Return(nil, nil).Twice()
+			catalog.EXPECT().List(mock.Anything, metastore.ChannelCheckpointType, mock.Anything, mock.Anything).Return(catalogmocks.ChannelCheckpointsResult(nil), nil).Twice()
 			mt := NewLocalManifestTestMeta(t, catalog, f.Cm)
 			ctx := context.Background()
 			require.NoError(t, LoadAndNormalize(ctx, mt, []int64{1}))
@@ -123,14 +123,14 @@ func TestReloadLocalManifestCommitSegmentManifestCAS(t *testing.T) {
 				commit.ExpectedManifest = f.PhysicalManifest
 				commit.Mutation.ManifestPath = actualPrepared
 			}
-			catalog.EXPECT().Update(mock.Anything, mock.Anything).RunAndReturn(func(_ context.Context, actions ...metastore.UpdateAction) error {
+			catalog.EXPECT().UpdateAtomic(mock.Anything, mock.Anything).RunAndReturn(func(_ context.Context, actions ...metastore.UpdateAction) error {
 				require.Equal(t, f.Segment.GetManifestPath(), stored.GetManifestPath(), "no startup write may precede the ordinary commit")
 				require.Equal(t, f.PhysicalManifest, mt.Segments.GetSegment(3).GetManifestPath(), "publish memory only after catalog success")
 				require.Len(t, actions, 1)
-				entry, ok := actions[0].Entry.(metastore.SegmentEntry)
+				segment, ok := actions[0].Entry.(*datapb.SegmentInfo)
 				require.True(t, ok)
-				require.Equal(t, prepared, entry.Segment.GetManifestPath())
-				stored = proto.Clone(entry.Segment).(*datapb.SegmentInfo)
+				require.Equal(t, prepared, segment.GetManifestPath())
+				stored = proto.Clone(segment).(*datapb.SegmentInfo)
 				return nil
 			}).Once()
 			require.NoError(t, mt.CommitSegmentManifest(ctx, commit))
@@ -145,7 +145,7 @@ func TestReloadLocalManifestCommitSegmentManifestCAS(t *testing.T) {
 			})
 			require.ErrorIs(t, err, ErrSegmentManifestStale)
 			require.Equal(t, prepared, stored.GetManifestPath())
-			catalog.AssertNumberOfCalls(t, "Update", 1)
+			catalog.AssertNumberOfCalls(t, "UpdateAtomic", 1)
 			require.NoError(t, LoadAndNormalize(ctx, mt, []int64{1}))
 			require.Equal(t, prepared, mt.Segments.GetSegment(3).GetManifestPath())
 			f.AssertNoCanonicalLayout(t)

@@ -22,6 +22,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/apache/arrow/go/v17/arrow/array"
 	"github.com/bytedance/mockey"
 	"github.com/samber/lo"
 	"github.com/stretchr/testify/assert"
@@ -32,15 +33,18 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/allocator"
 	"github.com/milvus-io/milvus/internal/compaction"
+	"github.com/milvus-io/milvus/internal/datanode/testutil"
 	"github.com/milvus-io/milvus/internal/mocks"
 	"github.com/milvus-io/milvus/internal/mocks/flushcommon/mock_util"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
+	"github.com/milvus-io/milvus/internal/util/indexcgowrapper"
 	"github.com/milvus-io/milvus/internal/util/initcore"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/indexcgopb"
 	"github.com/milvus-io/milvus/pkg/v3/util/hardware"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
@@ -125,7 +129,7 @@ type SortCompactionTaskSuite struct {
 	mockChunkManager *mocks.ChunkManager
 	mockBinlogIO     *mock_util.MockBinlogIO
 	meta             *etcdpb.CollectionMeta
-	segWriter        *SegmentWriter
+	segWriter        *testutil.SegmentWriter
 
 	task *sortCompactionTask
 }
@@ -164,7 +168,9 @@ func (s *SortCompactionTaskSuite) setupTest() {
 	pk, err := typeutil.GetPrimaryFieldSchema(plan.GetSchema())
 	s.NoError(err)
 
-	s.task = NewSortCompactionTask(context.Background(), s.mockChunkManager, plan, compaction.GenParams(), []int64{pk.GetFieldID()})
+	compactionParams, err := compaction.ParseParamsFromJSON(plan.GetJsonParams())
+	s.Require().NoError(err)
+	s.task = NewSortCompactionTask(context.Background(), s.mockChunkManager, plan, compactionParams, []int64{pk.GetFieldID()})
 	s.task.binlogIO = s.mockBinlogIO
 }
 
@@ -232,13 +238,17 @@ func (s *SortCompactionTaskSuite) TestPreCompactValidation() {
 }
 
 func (s *SortCompactionTaskSuite) prepareSortCompactionTask() {
+	s.mockBinlogIO.EXPECT().Upload(mock.Anything, mock.Anything).Return(nil)
+	s.prepareSortCompactionInput()
+}
+
+func (s *SortCompactionTaskSuite) prepareSortCompactionInput() {
 	segmentID := int64(1001)
 	alloc := allocator.NewLocalAllocator(100, math.MaxInt64)
-	s.mockBinlogIO.EXPECT().Upload(mock.Anything, mock.Anything).Return(nil)
 
 	// Initialize segment buffer with test data
 	s.initSegBuffer(int(s.task.plan.GetTotalRows()), segmentID)
-	kvs, fBinlogs, err := serializeWrite(context.TODO(), alloc, s.segWriter)
+	kvs, fBinlogs, err := s.segWriter.Serialize(alloc)
 	s.Require().NoError(err)
 
 	s.mockBinlogIO.EXPECT().Download(mock.Anything, mock.MatchedBy(func(keys []string) bool {
@@ -269,10 +279,10 @@ func (s *SortCompactionTaskSuite) prepareSortCompactionTask() {
 
 // parallelChunkReadSeen runs one sort compaction and returns every value the
 // sort handed to storage.WithParallelChunkRead.
-func (s *SortCompactionTaskSuite) parallelChunkReadSeen() []storage.ParallelChunkRead {
-	var seen []storage.ParallelChunkRead
-	var origin func(storage.ParallelChunkRead) storage.RwOption
-	mock := mockey.Mock(storage.WithParallelChunkRead).To(func(p storage.ParallelChunkRead) storage.RwOption {
+func (s *SortCompactionTaskSuite) parallelChunkReadSeen() []int {
+	var seen []int
+	var origin func(int) storage.RwOption
+	mock := mockey.Mock(storage.WithParallelChunkRead).To(func(p int) storage.RwOption {
 		seen = append(seen, p)
 		return origin(p)
 	}).Origin(&origin).Build()
@@ -286,23 +296,18 @@ func (s *SortCompactionTaskSuite) parallelChunkReadSeen() []storage.ParallelChun
 }
 
 func (s *SortCompactionTaskSuite) TestSortCompactionReadOptionsDefault() {
-	s.Equal([]storage.ParallelChunkRead{{
-		Concurrency: min(hardware.GetCPUNum(), 8),
-		BufferSize:  512 * 1024 * 1024,
-	}}, s.parallelChunkReadSeen(), "the input reader must be opened once, with the default read options")
+	seen := s.parallelChunkReadSeen()
+	s.Require().Len(seen, 1)
+	s.Equal(min(hardware.GetCPUNum(), 8), seen[0])
 }
 
 func (s *SortCompactionTaskSuite) TestSortCompactionReadOptionsFollowConfig() {
 	cfg := &paramtable.Get().DataNodeCfg
 	paramtable.Get().Save(cfg.SortReadConcurrency.Key, "3")
 	defer paramtable.Get().Reset(cfg.SortReadConcurrency.Key)
-	paramtable.Get().Save(cfg.SortReadBufferSize.Key, "16m")
-	defer paramtable.Get().Reset(cfg.SortReadBufferSize.Key)
-
-	s.Equal([]storage.ParallelChunkRead{{
-		Concurrency: 3,
-		BufferSize:  16 * 1024 * 1024,
-	}}, s.parallelChunkReadSeen(), "both settings must reach the reader")
+	seen := s.parallelChunkReadSeen()
+	s.Require().Len(seen, 1)
+	s.Equal(3, seen[0])
 }
 
 func (s *SortCompactionTaskSuite) TestSortCompactionReadOptionsSerialWhenSwitchedOff() {
@@ -312,7 +317,48 @@ func (s *SortCompactionTaskSuite) TestSortCompactionReadOptionsSerialWhenSwitche
 
 	seen := s.parallelChunkReadSeen()
 	s.Len(seen, 1)
-	s.Equal(1, seen[0].Concurrency, "1 is the way to get the serial reader back")
+	s.Equal(1, seen[0], "1 is the way to get the serial reader back")
+}
+
+func (s *SortCompactionTaskSuite) TestDeferredBloomFilter() {
+	for _, tc := range []struct {
+		name    string
+		version int64
+		rows    int64
+		enabled bool
+	}{
+		{"v2", storage.StorageV2, 6, true},
+		{"v3", storage.StorageV3, 6, true},
+		{"v2 all deleted", storage.StorageV2, 5, true},
+		{"v2 disabled in plan", storage.StorageV2, 6, false},
+	} {
+		s.Run(tc.name, func() {
+			if tc.enabled {
+				s.setupTest()
+			} else {
+				setupPlanWithDeferredBloomFilterDisabled(s.T(), s.setupTest)
+			}
+			s.task.plan.TotalRows = tc.rows
+			s.task.compactionParams.StorageVersion = tc.version
+			s.task.compactionParams.UseLoonFFI = tc.version == storage.StorageV3
+			s.Require().Equal(tc.enabled, s.task.compactionParams.EnableDeferredBloomFilter)
+			if tc.rows > 5 && tc.version == storage.StorageV2 {
+				s.mockBinlogIO.EXPECT().Upload(mock.Anything, mock.Anything).Return(nil)
+			}
+			s.prepareSortCompactionInput()
+			expectPkStatsCollector(s.T(), tc.rows, tc.enabled)
+			result, err := s.task.Compact()
+			s.Require().NoError(err)
+			s.Require().Len(result.GetSegments(), 1)
+			output := result.GetSegments()[0]
+			s.Equal(tc.rows-5, output.GetNumOfRows())
+			if tc.rows == 5 {
+				s.Empty(output.GetField2StatslogPaths())
+			} else {
+				s.Positive(output.GetStats().GetStatsBinlogSize())
+			}
+		})
+	}
 }
 
 func (s *SortCompactionTaskSuite) TestSortCompactionBasic() {
@@ -337,21 +383,42 @@ func (s *SortCompactionTaskSuite) TestSortCompactionBasic() {
 	s.Equal(int64(995), segment.GetNumOfRows())
 }
 
-func (s *SortCompactionTaskSuite) TestPartitionNamespaceMarksOutputPKSorted() {
-	s.task.plan.TotalRows = 6 // The fixture deletes the first five rows.
-	s.task.plan.Schema.EnableNamespace = true
-	s.task.plan.Schema.Properties = append(s.task.plan.Schema.Properties, &commonpb.KeyValuePair{
-		Key: common.NamespaceModeKey, Value: common.NamespaceModePartition,
-	})
-	s.prepareSortCompactionTask()
+func (s *SortCompactionTaskSuite) TestSortReusesTextAfterV1WriterClose() {
+	s.setupBM25Test()
+	s.task.compactionParams.StorageVersion = storage.StorageV1
+	field := s.task.plan.Schema.Fields[3]
+	s.Require().EqualValues(101, field.GetFieldID())
+	field.TypeParams = append(field.TypeParams, &commonpb.KeyValuePair{Key: common.EnableMatchKey, Value: "true"})
+	s.prepareSortCompactionWithBM25Task()
+
+	var captured *indexcgopb.BuildIndexInfo
+	var values []string
+	build := mockey.Mock(indexcgowrapper.CreateTextIndexFromArrow).To(
+		func(_ context.Context, info *indexcgopb.BuildIndexInfo, reader array.RecordReader) (indexcgowrapper.CodecIndex, error) {
+			defer reader.Release()
+			captured = info
+			for reader.Next() {
+				col := reader.Record().Column(0).(*array.String)
+				for i := 0; i < col.Len(); i++ {
+					values = append(values, col.Value(i))
+				}
+			}
+			return fakeTextIndex{}, reader.Err()
+		}).Build()
+	defer build.UnPatch()
+	fromStorage := mockey.Mock(indexcgowrapper.CreateIndex).Return(nil, assert.AnError).Build()
+	defer fromStorage.UnPatch()
 
 	result, err := s.task.Compact()
 	s.Require().NoError(err)
-	s.Require().Len(result.GetSegments(), 1)
-	segment := result.GetSegments()[0]
-	s.EqualValues(1, segment.GetNumOfRows())
-	s.True(segment.GetIsSorted())
-	s.False(segment.GetIsSortedByNamespace())
+	s.Require().Equal(datapb.CompactionTaskState_completed, result.GetState())
+	s.Require().NotNil(captured)
+	s.EqualValues(19531, captured.GetSegmentID())
+	s.EqualValues(1, captured.GetNumRows())
+	s.NotEmpty(captured.GetInsertFiles())
+	s.Equal([]string{"varchar"}, values)
+	s.EqualValues(0, fromStorage.Times())
+	s.Contains(result.GetSegments()[0].GetTextStatsLogs(), int64(101))
 }
 
 func (s *SortCompactionTaskSuite) TestSortCompactionWithBM25() {
@@ -406,7 +473,7 @@ func (s *SortCompactionTaskSuite) TestSortCompactionMaterializesNullableAddedFie
 	s.mockBinlogIO.EXPECT().Upload(mock.Anything, mock.Anything).Return(nil)
 
 	s.initSegBuffer(1, segmentID)
-	kvs, fBinlogs, err := serializeWrite(context.TODO(), alloc, s.segWriter)
+	kvs, fBinlogs, err := s.segWriter.Serialize(alloc)
 	s.Require().NoError(err)
 	removeFieldBinlogForTest(kvs, fBinlogs, StringField)
 
@@ -476,7 +543,7 @@ func (s *SortCompactionTaskSuite) prepareSortCompactionWithBM25Task(removeFieldI
 	s.mockBinlogIO.EXPECT().Upload(mock.Anything, mock.Anything).Return(nil)
 
 	s.initSegBufferWithBM25(segmentID)
-	kvs, fBinlogs, err := serializeWrite(context.TODO(), alloc, s.segWriter)
+	kvs, fBinlogs, err := s.segWriter.Serialize(alloc)
 	s.Require().NoError(err)
 	for _, fieldID := range removeFieldIDs {
 		removeFieldBinlogForTest(kvs, fBinlogs, fieldID)
@@ -508,7 +575,7 @@ func (s *SortCompactionTaskSuite) TestSortCompactionWithExpiredData() {
 	s.task.plan.CollectionTtl = int64(collTTL)
 	alloc := allocator.NewLocalAllocator(888888, math.MaxInt64)
 
-	kvs, fBinlogs, err := serializeWrite(context.TODO(), alloc, s.segWriter)
+	kvs, fBinlogs, err := s.segWriter.Serialize(alloc)
 	s.Require().NoError(err)
 
 	s.mockBinlogIO.EXPECT().Download(mock.Anything, mock.Anything).RunAndReturn(
@@ -560,7 +627,7 @@ func (s *SortCompactionTaskSuite) TestTaskInterface() {
 
 // Helper methods (copied/adapted from mix compaction tests)
 func (s *SortCompactionTaskSuite) initSegBuffer(size int, seed int64) {
-	s.segWriter, _ = NewSegmentWriter(s.meta.GetSchema(), int64(size), compactionBatchSize, 1, PartitionID, CollectionID, []int64{})
+	s.segWriter, _ = testutil.NewSegmentWriter(s.meta.GetSchema(), int64(size), compactionBatchSize, 1, PartitionID, CollectionID, []int64{})
 
 	for i := 0; i < size; i++ {
 		v := storage.Value{
@@ -571,11 +638,10 @@ func (s *SortCompactionTaskSuite) initSegBuffer(size int, seed int64) {
 		err := s.segWriter.Write(&v)
 		s.Require().NoError(err)
 	}
-	s.segWriter.FlushAndIsFull()
 }
 
 func (s *SortCompactionTaskSuite) initSegBufferWithBM25(seed int64) {
-	s.segWriter, _ = NewSegmentWriter(s.meta.GetSchema(), 1, compactionBatchSize, 1, PartitionID, CollectionID, []int64{102})
+	s.segWriter, _ = testutil.NewSegmentWriter(s.meta.GetSchema(), 1, compactionBatchSize, 1, PartitionID, CollectionID, []int64{102})
 
 	v := storage.Value{
 		PK:        storage.NewInt64PrimaryKey(seed),
@@ -584,7 +650,6 @@ func (s *SortCompactionTaskSuite) initSegBufferWithBM25(seed int64) {
 	}
 	err := s.segWriter.Write(&v)
 	s.Require().NoError(err)
-	s.segWriter.FlushAndIsFull()
 }
 
 func TestSortCompactionTaskBasic(t *testing.T) {

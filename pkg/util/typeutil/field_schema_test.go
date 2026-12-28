@@ -17,6 +17,7 @@
 package typeutil
 
 import (
+	"strconv"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -45,6 +46,80 @@ func TestIsTextMatchEnabled(t *testing.T) {
 			field := &schemapb.FieldSchema{DataType: tc.dataType}
 			for _, value := range tc.values {
 				field.TypeParams = append(field.TypeParams, &commonpb.KeyValuePair{Key: common.EnableMatchKey, Value: value})
+			}
+			require.Equal(t, tc.want, IsTextMatchEnabled(field))
+		})
+	}
+}
+
+func TestTextBooleanTypeParams(t *testing.T) {
+	for _, dt := range []schemapb.DataType{schemapb.DataType_VarChar, schemapb.DataType_Text, schemapb.DataType_Array} {
+		field := &schemapb.FieldSchema{DataType: dt}
+		if dt == schemapb.DataType_Array {
+			field.ElementType = schemapb.DataType_VarChar
+			field.TypeParams = []*commonpb.KeyValuePair{{Key: common.ArrayTextMatchKey, Value: "true"}}
+		}
+		require.False(t, CreateFieldSchemaHelper(field).EnableAnalyzer())
+		require.False(t, IsTextMatchEnabled(field))
+		analyzer := &commonpb.KeyValuePair{Key: common.EnableAnalyzerKey}
+		match := &commonpb.KeyValuePair{Key: common.EnableMatchKey}
+		field.TypeParams = append(field.TypeParams, analyzer, match)
+		for _, value := range []string{
+			"true", "True", "TRUE", "1", "t", "T", "TrUe", "TrueXXXX", " true", "true ",
+			"false", "False", "FALSE", "0", "f", "F", "",
+		} {
+			enabled, err := strconv.ParseBool(value)
+			want := err == nil && enabled
+			analyzer.Value, match.Value = value, value
+			require.Equal(t, want, CreateFieldSchemaHelper(field).EnableAnalyzer(), "%s %q", dt, value)
+			analyzer.Value = "true"
+			require.Equal(t, want, IsTextMatchEnabled(field), "%s %q", dt, value)
+		}
+	}
+}
+
+func TestStructTextAnalysisRequiresAdmissionMarker(t *testing.T) {
+	for _, name := range []string{"body", "reviews[body]"} {
+		for _, marker := range []string{"", "false", "invalid", "true"} {
+			t.Run(name+"/"+marker, func(t *testing.T) {
+				field := &schemapb.FieldSchema{
+					Name: name, DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_VarChar,
+					TypeParams: []*commonpb.KeyValuePair{
+						{Key: common.EnableAnalyzerKey, Value: "true"},
+						{Key: common.EnableMatchKey, Value: "true"},
+						{Key: common.AnalyzerParamKey, Value: "invalid legacy analyzer"},
+						{Key: "multi_analyzer_params", Value: "invalid legacy multi analyzer"},
+					},
+				}
+				if marker != "" {
+					field.TypeParams = append(field.TypeParams, &commonpb.KeyValuePair{Key: common.ArrayTextMatchKey, Value: marker})
+				}
+				h := CreateFieldSchemaHelper(field)
+				require.Equal(t, marker == "true", h.EnableAnalyzer())
+				require.Equal(t, marker == "true", IsTextMatchEnabled(field))
+				_, multi := h.GetMultiAnalyzerParams()
+				require.Equal(t, marker == "true", multi)
+			})
+		}
+	}
+	for _, tc := range []struct {
+		name   string
+		values []string
+		want   bool
+	}{
+		{name: "last marker enables", values: []string{"false", "true"}, want: true},
+		{name: "last marker disables", values: []string{"true", "false"}, want: false},
+	} {
+		t.Run("duplicate/"+tc.name, func(t *testing.T) {
+			field := &schemapb.FieldSchema{
+				Name: "reviews[body]", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_VarChar,
+				TypeParams: []*commonpb.KeyValuePair{
+					{Key: common.EnableAnalyzerKey, Value: "true"},
+					{Key: common.EnableMatchKey, Value: "true"},
+				},
+			}
+			for _, value := range tc.values {
+				field.TypeParams = append(field.TypeParams, &commonpb.KeyValuePair{Key: common.ArrayTextMatchKey, Value: value})
 			}
 			require.Equal(t, tc.want, IsTextMatchEnabled(field))
 		})

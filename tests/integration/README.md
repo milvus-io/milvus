@@ -17,6 +17,8 @@ The framework allows developers to:
 
 The test framework is built on top of Go's testing package and the testify/suite framework, making it easy to write structured and maintainable integration tests.
 
+Ordinary Flush publishes the original sealed segment synchronously. A later sort can replace it in a newer DataView. Suites that exercise batch staging enable `dataCoord.segmentChange.enabled` in their own setup.
+
 ## How to run integration test locally
 
 Because integration test is a multi-process framework, it requires some components to start:

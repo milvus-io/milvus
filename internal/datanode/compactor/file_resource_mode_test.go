@@ -82,30 +82,20 @@ func TestCreateTextIndexUsesActualFileResourceMode(t *testing.T) {
 
 			params := compaction.GenParams()
 			params.StorageConfig = &indexpb.StorageConfig{RootPath: "storage-root", StorageType: "local"}
-			_, err := createTextIndex(
-				context.Background(),
-				nil,
-				&datapb.CompactionPlan{
-					PlanID: 1,
-					Schema: textMatchSchema(101),
-					FileResources: []*internalpb.FileResourceInfo{
-						{Id: 7, Name: "dict", Path: "dict.jieba"},
-					},
+			indexes := newCompactionTextIndexes(nil, &datapb.CompactionPlan{
+				PlanID: 1,
+				Schema: textMatchSchema(101),
+				FileResources: []*internalpb.FileResourceInfo{
+					{Id: 7, Name: "dict", Path: "dict.jieba"},
 				},
-				params,
-				storage.StorageV2,
-				1,
-				2,
-				3,
-				1,
-				&datapb.CompactionSegment{SegmentID: 3, StorageVersion: storage.StorageV2},
-			)
+			}, params, 1, 2)
+			_, err := indexes.build(context.Background(), &datapb.CompactionSegment{SegmentID: 3, StorageVersion: storage.StorageV2}, indexes.fields, nil)
 			require.NoError(t, err)
 			require.NotNil(t, captured)
 			require.Equal(t, testCase.expectDownloads, manager.downloads)
 			require.Equal(t, testCase.expectDownloads, manager.releases)
 			if testCase.expectExtraInfo {
-				require.JSONEq(t, `{"resource_map":{"dict":7},"storage_name":"storage-root"}`, captured.GetAnalyzerExtraInfo())
+				require.JSONEq(t, `{"resource_map":{"dict":7},"storage_name":"storage-root","check_file_access":false}`, captured.GetAnalyzerExtraInfo())
 			} else {
 				require.Empty(t, captured.GetAnalyzerExtraInfo())
 			}

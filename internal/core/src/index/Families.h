@@ -35,10 +35,10 @@ inline constexpr const char* kBitmap = "bitmap";
 inline constexpr const char* kSort = "sort";
 inline constexpr const char* kMarisa = "marisa";
 inline constexpr const char* kFmIndex = "fmindex";
+inline constexpr const char* kBsi = "bsi";
 inline constexpr const char* kText = "text";
 inline constexpr const char* kNgram = "ngram";
 inline constexpr const char* kRTree = "rtree";
-inline constexpr const char* kJsonFlat = "json_flat";
 inline constexpr const char* kVectorMem = "vector_mem";
 inline constexpr const char* kVectorDisk = "vector_disk";
 
@@ -63,6 +63,7 @@ enum class ScalarIndexType : uint8_t {
     RTREE,
     NGRAM,
     FMINDEX,
+    BSI,
 };
 
 inline std::string
@@ -88,6 +89,8 @@ ToString(ScalarIndexType type) {
             return "NGRAM";
         case ScalarIndexType::FMINDEX:
             return "FMINDEX";
+        case ScalarIndexType::BSI:
+            return "BSI";
     }
     return "UNKNOWN";
 }

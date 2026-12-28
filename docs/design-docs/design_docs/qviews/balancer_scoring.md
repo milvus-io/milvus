@@ -2,7 +2,7 @@
 
 **Status: first implementation in this branch.** Incremental scoring, selected
 target accounting, protected partial-resource reuse evidence, dynamic scoring
-configuration, and per-shard search continuations are implemented. QueryCoord
+configuration, and size-ordered per-shard optimization are implemented. QueryCoord
 wires production cache sources; the existing QV readiness manager synchronously
 retains pending view references as described in the handler design.
 Fair bounded batch discovery, migration/loading budgets, and execution throttles
@@ -33,7 +33,7 @@ is owned upstream; the policy does not move data across an RG boundary to fix
 skew. A node reassignment invalidates both affected RGs.
 
 Preserve collection/RG replica node quotas, stable target ownership, eventual
-physical isolation, shortage suspension, and last-serving-cover protection.
+physical isolation, shortage suspension, and retention of existing views.
 QueryNode replicas remain the scope. StreamingNode replica placement, new RPCs,
 AnchorHash, and persistent Segment Groups are excluded.
 
@@ -183,7 +183,6 @@ The following keys are relative to `queryView.balancer`. The definitions in
 | `reconcileInterval` | `1m` | Positive duration with a unit; controls periodic reconciliation independently of events |
 | `optimization.enabled` | `true` | Enables optional optimization; mandatory recovery and version updates remain active |
 | `optimization.minScoreGain` | `1` | Higher values suppress small net improvements |
-| `optimization.maxCandidateEvaluationsPerShard` | `100000` | Lower values yield optional search earlier and schedule continuations |
 | `scoring.targetLogicalSizePerNode` | `100000` | Concentration scale Q in logical-size units; higher values favor fewer participants |
 | `scoring.resourceGroup.weight` | `1` | Higher values favor reducing RG logical-size skew |
 | `scoring.resourceGroup.relativeTolerance` | `0.1` | Higher values widen the RG balance band relative to mean demand |
@@ -231,6 +230,35 @@ segments. A DataVersion change requires fresh view metadata but does not by
 itself require relocating every surviving SegmentID. Placement retention and
 materialization compatibility are separate decisions.
 
+### Must placement
+
+For each unplaced segment, evaluate every eligible node against the current
+partial assignment. Keep the true maximum gain fixed. Only nodes satisfying
+`maxGain - gain <= scoreEpsilon` (1e-9) compete in the tie-break. Comparing
+each contender to the previous winner could admit a chain of progressively
+worse scores outside this band.
+
+1. With `ResourceGroupWeight > 0`, prefer the smallest projected logical size
+   `base[node] + rows[node]`. This includes the current shard's retained and
+   newly placed segments. The incoming segment adds the same size everywhere.
+   With `ResourceGroupWeight == 0`, skip this comparison.
+2. Prefer the smallest deterministic SplitMix64 value for the collection,
+   replica, stable 64-bit VChannel hash and node. The VChannel distinguishes
+   zero-size shards in one replica even when every projected load is equal.
+3. Break any remaining tie by smaller node ID.
+
+This spreads small collections inside the default 100,000-unit RG tolerance
+when gains tie. Fanout and reuse costs still affect gain. A small shard can
+stay on one node while the next collection chooses a lighter node.
+
+Ordinary planning subtracts the shard's old contribution and updates the
+batch projection after accepting a replacement. Published-schema recovery
+uses the same Must rule for retained membership. Each recovery starts from
+the pinned node totals minus that shard's contribution. It does not carry
+earlier recovery placements forward as batch deltas.
+
+### Optional optimization
+
 For optional work, search bounded candidates:
 
 - Move one segment between eligible nodes.
@@ -247,8 +275,12 @@ loading prices discourage expensive candidates.
 
 Keep Must before Optional, descending shard rows within the selected classes,
 and shared projected loads. Merge accepted changes into one final QueryView per
-changed shard. Plan the complete selected batch before applying it. Per-shard Optional
-search is bounded; collection batch size is not yet bounded. Speculative
+changed shard. Plan the complete selected batch before applying it. Within each shard,
+evaluate compound moves first. Before evaluating a smaller segment size, bound the
+possible gain of any remaining single move: only its source can reduce concentration,
+two nodes can reduce RG penalties, and at most one excess node can close. Stop when
+this upper bound is at or below MinScoreGain. A rejected large move alone cannot rule
+out a profitable smaller one. Speculative
 segment candidates never update cache facts. Healthy accepted Preparing targets remain
 stable while loading, unless topology or intent requires replacement.
 
@@ -313,7 +345,17 @@ Required sequence:
 3. Accept B and publish B's target contribution synchronously.
 4. On each overlapping node, acquire B's references before releasing A's.
 5. Release resources unique to A through ordinary teardown. Shared resources
-   remain held by B. If no replacement is needed, release A normally.
+   remain held by B. If optional optimization finds no better layout while an
+   Unrecoverable view remains, submit a replacement with the serving layout.
+   This also applies with optimization disabled: skip candidate optimization,
+   but complete the replacement/cleanup handover. The successor preserves the
+   durable QueryVersion boundary instead of deleting the latest failed version
+   in isolation. Failure history alone does not request another replacement.
+
+Required DataVersion, SchemaVersion and LoadInfoVersion updates still take the
+mandatory path before this fallback. An identical assignment does not imply
+that the old Up satisfies a newer version. Existing preparation is allowed to
+finish; repeated reconciles do not stack cleanup replacements.
 
 The resource manager must establish references before Acquire returns, or offer
 an equivalent ordered handover guarantee before old Release can unload them.
@@ -323,7 +365,70 @@ estimate must still fall back to correct loading. Lost nodes, incompatible
 materializations, and resources already being released receive no guaranteed
 reuse credit. Whole-view failure must not poison every successful segment.
 
-### 5.2 Published Evidence and Integration Boundary
+### 5.2 Capacity Failure Feedback
+
+`UnsupportedCapability` shares the same node/materialization failure history and
+replacement flow. It introduces no memory/disk pressure score: a rejected node
+is blocked while the fact applies, regardless of falling watermarks or the
+capacity probe interval. Mandatory placement retains the existing all-blocked
+fallback and preparation backoff when no eligible alternative exists. Loading
+identity changes, successful preparation, and history expiration use the existing
+cleanup rules; no additional normal-path maps or sampling are introduced.
+
+Explicit segment preparation failures restrict new loading candidates on both
+mandatory and optional paths. They never infer another node's or a sibling
+segment's failure from missing readiness. Failure identity is independent of
+collection DataVersion for versioned manifests; details are in
+[QN preparation](qnview/querynode_queryview_resource_preparation.md#54-retry-and-failure).
+
+Node-wide memory/disk watermarks arrive on SyncView and include the physical
+usage and committed reservations used by loader admission. Watermarks are in
+[0,100], relative to the applicable admission limit. The store never triggers
+balance; existing failure events, reconciliation and retries consume it.
+
+For a failed segment, memory rejection selects memory pressure, disk rejection
+selects disk pressure, and unspecified resource rejection selects the maximum.
+If different nodes report different dimensions, use their union for candidate
+ranking. The bounded pressure penalty is:
+
+```text
+w = ceil(relevantWatermark / 5) * 5
+pressureCost(w) = w / max(5, 100 - w)
+```
+
+An active failure for the exact load on a node takes precedence over that
+node's reuse evidence, including when the manifest version is zero or the
+schema changes. A saturated serving node retains its placement if only other
+nodes reported failures. Failure history expires independently on each node.
+
+For missing required placements, prefer unblocked candidates, then lower pressure,
+then the existing logical-load marginal gain. A rejected node becomes unblocked
+when its own rejected dimension drops at least five percentage points from the
+sample observed with the failure, or a one-minute probe interval expires. A
+fresh saturated watermark remains blocked for optional new loading. Unknown
+watermarks have the highest risk cost but may be probed; they are not free
+capacity and never create a permanent exclusion.
+
+If all required candidates remain blocked, retry the least recently failed
+placement under the existing preparation backoff. Keep serving Up coverage.
+Optional candidate search rejects blocked destinations and subtracts
+`LoadCostPerUnit * AdditionalLogicalSize * pressureCost` from candidate gain,
+while retaining the RG guard and final positive-gain requirement. A successful
+replacement clears only its successful node's failure, so another failed
+optional destination cannot be retried immediately after an unrelated success.
+
+This is an admission heuristic, not a guarantee that the next segment fits:
+absolute node capacities can differ, native caching has its own ledger, and
+concurrent reservations can change after a sample. Actual admission and the
+bounded probe path remain necessary. Five-point recovery hysteresis, retained
+placements, migration costs and absence of feedback-driven balance jointly
+limit oscillation.
+
+Healthy shards allocate no failure-scoring maps and perform no resource reads.
+The planning pass lazily pins node samples once; reports update O(nodes) state
+without scanning collections.
+
+### 5.3 Published Evidence and Integration Boundary
 
 The existing QN state machine preserves ready segment IDs when reporting
 Unrecoverable and does not immediately request Release. Coord defers Dropping
@@ -347,11 +452,10 @@ Topology/config/DataView publication refreshes affected targets. Node changes
 currently revisit resident shards of affected RG collections on the writer path.
 This is not a constant-time topology update.
 
-The branch defines the injected QV SegmentManager interface but has no concrete
-implementation. Its Acquire contract now explicitly requires reference
-registration before returning and retention of successful resources until Release.
-Actual physical sharing and handover still require resource-manager integration
-verification; the scorer's reuse estimate is not that guarantee.
+The concrete QV SegmentManager registers references before Acquire returns and
+retains successful resources until Release. Physical sharing and handover must
+still be verified through the resource manager and live QueryView transitions;
+the scorer's reuse estimate alone is not that guarantee.
 
 ## 6. Partial Scopes, Budgets, and Scenarios
 
@@ -368,7 +472,7 @@ An explicitly restricted collection batch cannot fix a problem requiring moves
 outside that scope. Periodic coverage supplies opportunities, not proof that a
 weighted greedy policy reaches a globally optimal placement.
 
-Bound Optional candidate evaluations, moved rows, additional loading rows,
+Bound execution work such as moved rows, additional loading rows,
 changed shards, and concurrent destination loading. An indivisible item larger
 than the per-pass budget requires accumulated credit or an explicit oversized
 item allowance; otherwise it can starve forever. Required recovery has separate
@@ -392,7 +496,7 @@ for enormous shards would require separate resumable/materialization work.
 Node loss cannot wait indefinitely for a presumed rolling replacement. Existing
 NodeInfo has no maintenance/replacement identity; such scenario-specific control
 requires a separate upstream contract. Preserve the current shortage suspension
-and last-serving-cover behavior in all cases.
+and retain existing views for replicas waiting for a target.
 
 ## 7. Guarantees, Delivery, and Verification
 
@@ -409,8 +513,7 @@ Delivery stages:
 
 1. Implemented: per-view target accounting, protected per-segment reuse evidence,
    objective deltas, incremental single-shard candidates, final gain acceptance,
-   and resumable per-shard Optional search. A continuation has its own plan field;
-   it does not become an allocation failure or retry backoff.
+   and size-ordered Optional search with a gain upper bound.
 2. Follow-up: fair bounded batch discovery, migration/loading budgets, and
    execution concurrency throttles.
 3. Calibration using reproducible event sequences; add multi-view exchanges or
@@ -446,13 +549,14 @@ planning, layout, and controller), its `cache/` and `api/` subpackages,
 ### 7.1 Cost of the First Implementation
 
 Each batch pins O(M) node entries. Desired row summaries and selected target
-contributions are maintained on publication. Each selected shard scans/copies node scalars in O(M), sorts its S
-segments and builds exact-compatible reuse evidence across its N target nodes,
-then evaluates candidate deltas. A one-segment delta touches at most two nodes;
-a whole-shard or source-node candidate also scans its member segments. Thus the
-candidate-count limit is not a CPU-time limit. The full candidate sweep includes
-O(S * N) member work; complete changed-view materialization is O(S), even when
-the search cursor resumes a small slice. Cross-collection load is read from node
+contributions are maintained on publication. DataView publication sorts one pointer
+index per shard by descending LogicalSize and ascending SegmentID. Placement shares
+this index for full loads and filters it in order for partial loads. Each selected
+shard reads node scalars in O(M) and builds compatible reuse evidence across its N
+target nodes. A single-segment candidate touches at most two nodes. Compound
+candidates scan their member segments, so worst-case candidate evaluation still takes
+O(S * N) for S loaded segments. A changed view requires O(S) materialization.
+Cross-collection load is read from node
 and RG summaries, without scanning unselected segment membership.
 
 Target aggregates count logical replica placements, not deduplicated physical

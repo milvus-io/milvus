@@ -33,6 +33,50 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/common"
 )
 
+func TestRegisterMixCoordObjectCounts(t *testing.T) {
+	registry := prometheus.NewRegistry()
+	RegisterMixCoord(registry)
+	count, err := testutil.GatherAndCount(registry,
+		"milvus_rootcoord_database_num",
+		"milvus_rootcoord_num_of_privilege_groups",
+	)
+	require.NoError(t, err)
+	require.Equal(t, 2, count)
+}
+
+func TestCleanupRootCoordCollectionMetrics(t *testing.T) {
+	mode := CollectionLevelMetricsMode()
+	SetCollectionLevelMetricsMode(CollectionLevelMetricsModeFull)
+	t.Cleanup(func() { SetCollectionLevelMetricsMode(mode) })
+	t.Cleanup(RootCoordNumEntities.Reset)
+	t.Cleanup(RootCoordIndexedNumEntities.Reset)
+
+	RootCoordNumEntities.WithLabelValues("db", "target", LoadedLabel).Set(5)
+	RootCoordNumEntities.WithLabelValues("db", "target", TotalLabel).Set(10)
+	RootCoordIndexedNumEntities.WithLabelValues("db", "target", "scalar", "false").Set(10)
+	RootCoordIndexedNumEntities.WithLabelValues("db", "target", "vector", "true").Set(10)
+
+	RootCoordNumEntities.WithLabelValues("db", "other", TotalLabel).Set(20)
+	RootCoordIndexedNumEntities.WithLabelValues("db", "other", "vector", "true").Set(20)
+	RootCoordNumEntities.WithLabelValues("other_db", "target", TotalLabel).Set(30)
+	RootCoordIndexedNumEntities.WithLabelValues("other_db", "target", "vector", "true").Set(30)
+
+	registry := prometheus.NewRegistry()
+	registry.MustRegister(RootCoordNumEntities, RootCoordIndexedNumEntities)
+
+	CleanupRootCoordCollectionMetrics("db", "target")
+
+	require.NoError(t, testutil.GatherAndCompare(registry, strings.NewReader(`# HELP milvus_rootcoord_entity_num number of entities, clustered by collection and their status(loaded/total)
+# TYPE milvus_rootcoord_entity_num gauge
+milvus_rootcoord_entity_num{collection_name="other",db_name="db",status="total"} 20
+milvus_rootcoord_entity_num{collection_name="target",db_name="other_db",status="total"} 30
+# HELP milvus_rootcoord_indexed_entity_num indexed number of entities, clustered by collection, index name and whether it's a vector index
+# TYPE milvus_rootcoord_indexed_entity_num gauge
+milvus_rootcoord_indexed_entity_num{collection_name="other",db_name="db",index_name="vector",is_vector_index="true"} 20
+milvus_rootcoord_indexed_entity_num{collection_name="target",db_name="other_db",index_name="vector",is_vector_index="true"} 30
+`)))
+}
+
 func TestRegisterMetrics(t *testing.T) {
 	assert.NotPanics(t, func() {
 		r := prometheus.NewRegistry()
@@ -52,24 +96,22 @@ func TestRegisterMetrics(t *testing.T) {
 }
 
 func TestRegisterQueryCoordInitializesLoadDemandMetrics(t *testing.T) {
-	QueryCoordLoadDemandMemoryBytes.DeleteLabelValues(common.DefaultResourceGroupName)
-	QueryCoordLoadDemandDiskBytes.DeleteLabelValues(common.DefaultResourceGroupName)
-	t.Cleanup(func() {
-		QueryCoordLoadDemandMemoryBytes.DeleteLabelValues(common.DefaultResourceGroupName)
-		QueryCoordLoadDemandDiskBytes.DeleteLabelValues(common.DefaultResourceGroupName)
-	})
+	DeleteQueryCoordLoadDemand(common.DefaultResourceGroupName)
+	t.Cleanup(func() { DeleteQueryCoordLoadDemand(common.DefaultResourceGroupName) })
 
 	registry := prometheus.NewRegistry()
 	RegisterQueryCoord(registry)
 
 	require.NoError(t, testutil.GatherAndCompare(
 		registry,
-		strings.NewReader(`# HELP milvus_querycoord_load_demand_disk_bytes cumulative estimated disk bytes required by load configuration changes successfully broadcast after resource precheck
+		strings.NewReader(`# HELP milvus_querycoord_load_demand_disk_bytes cumulative estimated disk bytes required by accepted load demand
 # TYPE milvus_querycoord_load_demand_disk_bytes counter
-milvus_querycoord_load_demand_disk_bytes{rg="__default_resource_group"} 0
-# HELP milvus_querycoord_load_demand_memory_bytes cumulative estimated memory bytes required by load configuration changes successfully broadcast after resource precheck
+milvus_querycoord_load_demand_disk_bytes{rg="__default_resource_group",source="import"} 0
+milvus_querycoord_load_demand_disk_bytes{rg="__default_resource_group",source="load"} 0
+# HELP milvus_querycoord_load_demand_memory_bytes cumulative estimated memory bytes required by accepted load demand
 # TYPE milvus_querycoord_load_demand_memory_bytes counter
-milvus_querycoord_load_demand_memory_bytes{rg="__default_resource_group"} 0
+milvus_querycoord_load_demand_memory_bytes{rg="__default_resource_group",source="import"} 0
+milvus_querycoord_load_demand_memory_bytes{rg="__default_resource_group",source="load"} 0
 `),
 		"milvus_querycoord_load_demand_memory_bytes",
 		"milvus_querycoord_load_demand_disk_bytes",
@@ -418,6 +460,48 @@ func TestCleanupProxyDBMetricsDropsEveryCollectionSeries(t *testing.T) {
 	CleanupProxyDBMetrics(nodeID, otherDB)
 }
 
+func TestProxyUsageMetrics(t *testing.T) {
+	registry := prometheus.NewRegistry()
+	RegisterProxy(registry)
+	const node = "7"
+	const db = "metered_db"
+	const otherDB = "other_metered_db"
+
+	t.Cleanup(func() {
+		CleanupProxyDBMetrics(7, db)
+		CleanupProxyDBMetrics(7, otherDB)
+	})
+	ProxyReadUsageBytes.WithLabelValues(node, QueryLabel, db, "query").Add(80)
+	ProxyReadUsageBytes.WithLabelValues(node, QueryLabel, db, "return").Add(16)
+	ProxyWriteUsageBytes.WithLabelValues(node, InsertLabel, db).Add(32)
+	ProxyWriteUsageBytes.WithLabelValues(node, DeleteLabel, otherDB).Add(8)
+
+	const readMetric = "milvus_proxy_read_usage_bytes_total"
+	const writeMetric = "milvus_proxy_write_usage_bytes_total"
+	require.NoError(t, testutil.GatherAndCompare(registry, strings.NewReader(`
+# HELP milvus_proxy_read_usage_bytes_total Total queried or client-returned bytes for successful metered requests.
+# TYPE milvus_proxy_read_usage_bytes_total counter
+milvus_proxy_read_usage_bytes_total{db_name="metered_db",msg_type="query",node_id="7",read_type="query"} 80
+milvus_proxy_read_usage_bytes_total{db_name="metered_db",msg_type="query",node_id="7",read_type="return"} 16
+# HELP milvus_proxy_write_usage_bytes_total Total write bytes for successful metered mutations.
+# TYPE milvus_proxy_write_usage_bytes_total counter
+milvus_proxy_write_usage_bytes_total{db_name="metered_db",msg_type="insert",node_id="7"} 32
+milvus_proxy_write_usage_bytes_total{db_name="other_metered_db",msg_type="delete",node_id="7"} 8
+`), readMetric, writeMetric))
+
+	CleanupProxyCollectionMetrics(7, db, "coll")
+	count, err := testutil.GatherAndCount(registry, readMetric, writeMetric)
+	require.NoError(t, err)
+	require.Equal(t, 4, count)
+
+	CleanupProxyDBMetrics(7, db)
+	require.NoError(t, testutil.GatherAndCompare(registry, strings.NewReader(`
+# HELP milvus_proxy_write_usage_bytes_total Total write bytes for successful metered mutations.
+# TYPE milvus_proxy_write_usage_bytes_total counter
+milvus_proxy_write_usage_bytes_total{db_name="other_metered_db",msg_type="delete",node_id="7"} 8
+`), readMetric, writeMetric))
+}
+
 // TestCollectionScopedMetricsAreComplete parses the metric declarations and
 // fails when a collection labeled metric is not wired into the matching drop
 // cleanup, which is how these series leaked in the first place.
@@ -425,11 +509,9 @@ func TestCollectionScopedMetricsAreComplete(t *testing.T) {
 	t.Run("proxy", func(t *testing.T) {
 		assertCleanupCoversLabels(t, "proxy_metrics.go", "proxyCollectionScopedMetrics",
 			map[string]string{
-				// ProxyReportValue is db-scoped only (no collection_name label), so it
-				// cannot join proxyCollectionScopedMetrics(): CleanupProxyCollectionMetrics
-				// passes collection_name too and would then match nothing for it. It is
-				// cleaned separately in CleanupProxyDBMetrics.
-				"ProxyReportValue": "db-scoped only, cleaned in CleanupProxyDBMetrics",
+				"ProxyReportValue":     "cleaned in CleanupProxyDBMetrics",
+				"ProxyReadUsageBytes":  "cleaned in CleanupProxyDBMetrics",
+				"ProxyWriteUsageBytes": "cleaned in CleanupProxyDBMetrics",
 			},
 			"databaseLabelName", "collectionName")
 	})
@@ -607,4 +689,57 @@ func isMetricVecConstructor(expr ast.Expr) bool {
 	default:
 		return false
 	}
+}
+
+func TestRegisterStreamingNodeHandoffMetrics(t *testing.T) {
+	QVHandoffPlans.WithLabelValues("source").Add(0)
+	QVHandoffWindows.WithLabelValues("started").Add(0)
+	t.Cleanup(func() {
+		QVHandoffPlans.DeleteLabelValues("source")
+		QVHandoffWindows.DeleteLabelValues("started")
+	})
+	registry := prometheus.NewRegistry()
+	RegisterStreamingNode(registry)
+	families, err := registry.Gather()
+	require.NoError(t, err)
+	names := make([]string, 0, len(families))
+	for _, family := range families {
+		names = append(names, family.GetName())
+	}
+	require.Contains(t, names, "milvus_qv_handoff_plans_total")
+	require.Contains(t, names, "milvus_qv_handoff_windows_total")
+}
+
+func TestRegisterProxyMetaCacheMetrics(t *testing.T) {
+	ProxyMetaCacheEntries.WithLabelValues("1", MetaCacheTypeCollection).Set(10)
+	ProxyMetaCacheEvictionsTotal.WithLabelValues("1", MetaCacheTypeCollection, MetaCacheEvictReasonCap).Add(0)
+	t.Cleanup(func() {
+		ProxyMetaCacheEntries.Reset()
+		ProxyMetaCacheEvictionsTotal.Reset()
+	})
+
+	registry := prometheus.NewRegistry()
+	RegisterProxy(registry)
+	families, err := registry.Gather()
+	require.NoError(t, err)
+
+	expected := map[string][]string{
+		"milvus_proxy_metacache_entries":         {cacheTypeLabelName, nodeIDLabelName},
+		"milvus_proxy_metacache_evictions_total": {cacheTypeLabelName, nodeIDLabelName, reasonLabelName},
+	}
+	found := make(map[string]bool, len(expected))
+	for _, family := range families {
+		wantLabels, ok := expected[family.GetName()]
+		if !ok {
+			continue
+		}
+		found[family.GetName()] = true
+		require.NotEmpty(t, family.GetMetric())
+		gotLabels := make([]string, 0, len(family.GetMetric()[0].GetLabel()))
+		for _, lp := range family.GetMetric()[0].GetLabel() {
+			gotLabels = append(gotLabels, lp.GetName())
+		}
+		require.Equal(t, wantLabels, gotLabels, "unexpected labels for %s", family.GetName())
+	}
+	require.Len(t, found, len(expected))
 }

@@ -424,7 +424,8 @@ Each index packs all O(1) metadata into a **single meta entry**, eliminating mul
 Meta structure definitions:
 
 ```cpp
-// ScalarIndexSort:  {"index_length": N, "num_rows": N, "is_nested": bool}
+// ScalarIndexSort:  {"index_length": N, "num_rows": N, "is_nested": bool,
+//                    "idx_to_offsets_exact": true}  // optional
 // BitmapIndex:      {"bitmap_index_length": N, "bitmap_index_num_rows": N}
 // StringIndexSort:  {"version": V, "num_rows": N, "is_nested": bool}
 // Tantivy:          {"file_names": [...], "has_null": bool}
@@ -432,6 +433,8 @@ Meta structure definitions:
 // RTree:            {"file_names": [...], "has_null": bool}
 // Hybrid:           {"index_type": uint8}
 ```
+
+`idx_to_offsets_exact` states that in `idx_to_offsets` every null row holds -1 and every valid row holds a position in `[0, index_length)`. The numeric builder writes it for maps with at most one value per row or element, and not for ARRAY rows, where a valid empty row holds -1. Older builders did not write it and could break either half, so the loader checks the map of a file without it when the map has a null row. Readers look keys up by name, so older readers ignore it.
 
 ### 5.4 Inheritance Patterns
 

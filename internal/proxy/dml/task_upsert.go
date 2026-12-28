@@ -34,6 +34,9 @@ import (
 	"github.com/milvus-io/milvus/internal/proxy/dql"
 	"github.com/milvus-io/milvus/internal/proxy/fieldvalidator"
 	"github.com/milvus-io/milvus/internal/proxy/taskmodel"
+	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/internal/util/querymeter"
+	"github.com/milvus-io/milvus/internal/util/routing"
 	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
@@ -50,6 +53,11 @@ import (
 )
 
 type UpsertTask struct {
+	splitRows      *splitWriteRows
+	routeRetry     *splitRouteRetry
+	writeRoute     *routing.WriteRoute
+	readShardEpoch uint64
+	routeUpdateTS  uint64
 	baseTask
 	Condition
 
@@ -68,7 +76,6 @@ type UpsertTask struct {
 	chMgr          channelmgr.ChannelsMgr
 
 	vChannels        []vChan
-	pChannels        []pChan
 	schema           *schemaInfo
 	partitionKeyMode bool
 	partitionKeys    *schemapb.FieldData
@@ -94,11 +101,14 @@ type UpsertTask struct {
 	partialUpdateResultIDs  *schemapb.IDs
 	fieldPartialUpdatePlans map[string]*fieldPartialUpdatePlan
 
-	partialState *partialUpsertState
-	storageCost  segcore.StorageCost
-	writeState   requestutil.ConditionalWriteState
-	requestSize  int
-	mutationSize int
+	queryUsage      *querymeter.ReadUsageAccumulator
+	meterWriteUsage bool
+	writeBytes      int64
+	partialState    *partialUpsertState
+	storageCost     segcore.StorageCost
+	writeState      requestutil.ConditionalWriteState
+	requestSize     int
+	mutationSize    int
 }
 
 // NewUpsertTask constructs an upsert task. It takes the host node and the
@@ -126,6 +136,30 @@ func NewUpsertTask(ctx context.Context, node taskmodel.TaskNode, request *milvus
 		schemaTimestamp: request.SchemaTimestamp,
 		node:            node,
 	}
+}
+
+// EnableQueryReadUsage opts the Upsert task into lookup metering.
+func (ut *UpsertTask) EnableQueryReadUsage() {
+	ut.queryUsage = &querymeter.ReadUsageAccumulator{}
+}
+
+func (ut *UpsertTask) QueryReadBytes() (int64, bool) {
+	if ut.queryUsage == nil {
+		return 0, false
+	}
+	return ut.queryUsage.Bytes()
+}
+
+// EnableWriteUsage opts the upsert into request byte metering.
+func (ut *UpsertTask) EnableWriteUsage() {
+	ut.meterWriteUsage = true
+}
+
+func (ut *UpsertTask) WriteBytes() int64 {
+	if ut.partialState != nil {
+		return ut.writeBytes + ut.partialState.deleteBytes
+	}
+	return ut.writeBytes + primaryKeyBytes(ut.UpsertMsg().DeleteMsg.GetPrimaryKeys())
 }
 
 // Result returns the mutation result after execution.
@@ -216,23 +250,6 @@ func (it *UpsertTask) refreshMutationResultCounts() {
 	it.result.UpsertCnt = it.result.InsertCnt
 }
 
-func (it *UpsertTask) SetChannels() error {
-	collID, err := it.GetMetaCache().GetCollectionID(it.ctx, it.req.GetDbName(), it.req.CollectionName)
-	if err != nil {
-		return err
-	}
-	channels, err := it.chMgr.GetChannels(collID)
-	if err != nil {
-		return err
-	}
-	it.pChannels = channels
-	return nil
-}
-
-func (it *UpsertTask) GetChannels() []pChan {
-	return it.pChannels
-}
-
 func (it *UpsertTask) OnEnqueue() error {
 	if it.req.Base == nil {
 		it.req.Base = commonpbutil.NewMsgBase()
@@ -287,7 +304,6 @@ func retrieveByPKsOnce(ctx context.Context, queryRunner taskmodel.QueryRunner, t
 		OutputFields:          outputFields,
 		UseDefaultConsistency: false,
 		GuaranteeTimestamp:    0,
-		Namespace:             t.req.Namespace,
 	}
 	pkField, err := typeutil.GetPrimaryFieldSchema(t.schema.CollectionSchema)
 	if err != nil {
@@ -318,7 +334,6 @@ func retrieveByPKsOnce(ctx context.Context, queryRunner taskmodel.QueryRunner, t
 	}
 
 	plan := planparserv2.CreateRequeryPlan(pkField, ids)
-	plan.Namespace = dql.NamespaceForPlan(t.schema.CollectionSchema, t.req.Namespace)
 	qt := dql.NewQueryTask(t.ctx, t.node, queryReq, plan, &internalpb.RetrieveRequest{
 		Base: commonpbutil.NewMsgBase(
 			commonpbutil.WithMsgType(commonpb.MsgType_Retrieve),
@@ -330,6 +345,17 @@ func retrieveByPKsOnce(ctx context.Context, queryRunner taskmodel.QueryRunner, t
 		MvccTimestamp:    0,
 		QueryLabel:       metrics.UpsertQueryLabel,
 	}, t.GetMetaCache(), false)
+	if t.queryUsage != nil {
+		qt.CollectQueryReadUsage = true
+		if condition := t.req.GetWriteCondition(); condition != nil {
+			// The version comparison in Proxy reads a separate source column.
+			field, err := readSchema.SchemaHelper.GetFieldFromName(condition.GetField())
+			if err != nil {
+				return nil, segcore.StorageCost{}, merr.WrapErrServiceInternalMsg("missing conditional upsert read field %q", condition.GetField())
+			}
+			qt.QueryReadFieldIds = []int64{field.GetFieldID()}
+		}
+	}
 	qt.BindReadSchema(t.collectionID, readSchema)
 	qt.SetActualChannelsMvcc(channelReadTs)
 	// The user issued an upsert, not a query: this retrieval reads the rows
@@ -343,9 +369,22 @@ func retrieveByPKsOnce(ctx context.Context, queryRunner taskmodel.QueryRunner, t
 	if err := merr.CheckRPCCall(queryResult, err); err != nil {
 		return nil, storageCost, err
 	}
+	if t.queryUsage != nil {
+		var returnedBytes uint64
+		if t.req.GetPartialUpdate() {
+			// Count the old values in the completed lookup before the merge modifies them.
+			returnedBytes, err = storage.LogicalQueryResultBytes(queryResult, readSchema.CollectionSchema)
+			if err != nil {
+				return nil, storageCost, err
+			}
+		}
+		if err := t.queryUsage.AddWithReturnedBytes(qt.ReadUsage(), returnedBytes); err != nil {
+			return nil, storageCost, err
+		}
+	}
 	if t.req.GetPartialUpdate() {
 		if err := t.bindPartialUpdateReadTimestamps(channelReadTs); err != nil {
-			return nil, storageCost, err
+			return nil, storageCost, t.reconcilePartialReadTopology(ctx, channelReadTs, err)
 		}
 	}
 	return queryResult, storageCost, err
@@ -886,6 +925,12 @@ func (it *UpsertTask) queryPreExecute(ctx context.Context) ([]int, error) {
 				typeutil.SetFieldDataValidData(existField, validData)
 			}
 
+			if upsertField == nil && fieldSchema.GetElementNullable() && fieldSchema.GetDataType() == schemapb.DataType_Array {
+				existField = proto.Clone(existField).(*schemapb.FieldData)
+				if err := compactRetrievedStructChild(existField, fieldSchema); err != nil {
+					return nil, merr.Wrapf(err, "retrieved array field %q", fieldSchema.GetName())
+				}
+			}
 			isNullableVector := typeutil.IsCompactNullableVectorFieldData(existField)
 			existComputer := typeutil.NewFieldDataIdxComputer([]*schemapb.FieldData{existField})
 			existSrcIndices := make([]int64, len(updateIdxInUpsert))
@@ -929,9 +974,22 @@ func (it *UpsertTask) queryPreExecute(ctx context.Context) ([]int, error) {
 					if plan.isPathReplace() {
 						pathIndex = []int{plan.index}
 					}
-					if err := typeutil.UpdateArrayFieldByColumnWithOp(
-						dstField, upsertField, dstIndices, upsertSrcIndices, op, readMaxCapacity(fieldSchema), pathIndex...,
-					); err != nil {
+					var mergeErr error
+					if plan.isPathReplace() && fieldSchema.GetElementNullable() {
+						rows := dstField.GetScalars().GetArrayData().GetData()
+						updates := upsertField.GetScalars().GetArrayData().GetData()
+						for i, src := range upsertSrcIndices {
+							rows[i], mergeErr = replaceNullableArrayElement(rows[i], updates[src], fieldSchema, plan.index)
+							if mergeErr != nil {
+								break
+							}
+						}
+					} else {
+						mergeErr = typeutil.UpdateArrayFieldByColumnWithOp(
+							dstField, upsertField, dstIndices, upsertSrcIndices, op, readMaxCapacity(fieldSchema), pathIndex...,
+						)
+					}
+					if err := mergeErr; err != nil {
 						// PATH_REPLACE operands and existing targets were validated
 						// above; a merge failure now indicates an internal invariant
 						// violation. APPEND can still exceed max_capacity after merge,
@@ -1913,11 +1971,6 @@ func (it *UpsertTask) insertPreExecute(ctx context.Context) error {
 		}
 	}
 
-	err = addNamespaceData(it.schema.CollectionSchema, it.upsertMsg.InsertMsg)
-	if err != nil {
-		return err
-	}
-
 	if err = checkAndFlattenStructFieldData(it.schema.CollectionSchema, it.upsertMsg.InsertMsg); err != nil {
 		return err
 	}
@@ -2087,7 +2140,7 @@ func (it *UpsertTask) PreExecute(ctx context.Context) error {
 	}
 
 	// check collection exists
-	collID, err := it.GetMetaCache().GetCollectionID(context.Background(), it.req.GetDbName(), collectionName)
+	collID, err := it.GetMetaCache().GetCollectionID(ctx, it.req.GetDbName(), collectionName)
 	if err != nil {
 		log.Warn(ctx, "fail to get collection id", mlog.Err(err))
 		return err
@@ -2099,6 +2152,7 @@ func (it *UpsertTask) PreExecute(ctx context.Context) error {
 		log.Warn(ctx, "fail to get collection info", mlog.Err(err))
 		return err
 	}
+	it.useCollectionRoute(colInfo)
 	it.collectionName = colInfo.Schema.GetName()
 	canonicalDBName := colInfo.DBName
 	if canonicalDBName == "" {
@@ -2116,13 +2170,20 @@ func (it *UpsertTask) PreExecute(ctx context.Context) error {
 		}
 	}
 
-	schema, err := colInfo.GetWriteSchema(ctx)
+	colInfo, schema, err := resolveWriteSchemaWithSplitRefresh(ctx, it.GetMetaCache(), canonicalDBName, collID, colInfo)
 	if err != nil {
 		return err
 	}
+	it.useCollectionRoute(colInfo)
 	it.schema = schema
 	it.schemaVersion = schema.Version
+	if err := common.CheckNamespaceUnsupported(it.req.Namespace); err != nil {
+		return err
+	}
 	if err := dql.ValidateTextStorageV3Enabled(schema.CollectionSchema); err != nil {
+		return err
+	}
+	if err := dql.ValidateNoBlobField(schema.CollectionSchema); err != nil {
 		return err
 	}
 	// Validate any FieldPartialUpdateOp directives attached to FieldData.
@@ -2142,14 +2203,6 @@ func (it *UpsertTask) PreExecute(ctx context.Context) error {
 		return err
 	}
 	recordUpsertFeatures(it.req)
-
-	partitionName, namespaceAsPartition, err := resolveNamespacePartitionName(schema.CollectionSchema, it.req.Namespace, it.req.GetPartitionName())
-	if err != nil {
-		return err
-	}
-	if namespaceAsPartition {
-		it.req.PartitionName = partitionName
-	}
 
 	it.partitionKeyMode = schema.IsPartitionKeyCollection()
 	if it.partitionKeyMode {
@@ -2199,7 +2252,6 @@ func (it *UpsertTask) PreExecute(ctx context.Context) error {
 				NumRows:        uint64(it.req.NumRows),
 				Version:        msgpb.InsertDataVersion_ColumnBased,
 				DbName:         canonicalDBName,
-				Namespace:      it.req.Namespace,
 			},
 		},
 		DeleteMsg: &msgstream.DeleteMsg{
@@ -2222,6 +2274,10 @@ func (it *UpsertTask) PreExecute(ctx context.Context) error {
 		return merr.WrapErrParameterInvalid("invalid num_rows", fmt.Sprint(it.req.NumRows), "num_rows should be greater than 0")
 	}
 
+	var usageErr error
+	if it.meterWriteUsage {
+		it.writeBytes, usageErr = writeRequestBytes(it.req.GetFieldsData(), schema)
+	}
 	if it.req.GetPartialUpdate() {
 		primaryData, err := typeutil.GetPrimaryFieldData(it.req.GetFieldsData(), primaryFieldSchema)
 		if err != nil {
@@ -2239,7 +2295,7 @@ func (it *UpsertTask) PreExecute(ctx context.Context) error {
 
 	if it.partialState != nil && len(it.partialState.writeRows) == 0 {
 		it.refreshMutationResultCounts()
-		return nil
+		return merr.Wrap(usageErr, "measure upsert write bytes")
 	}
 	err = it.insertPreExecute(ctx)
 	if err != nil {
@@ -2251,6 +2307,9 @@ func (it *UpsertTask) PreExecute(ctx context.Context) error {
 	if err != nil {
 		log.Warn(ctx, "Fail to deletePreExecute", mlog.Err(err))
 		return err
+	}
+	if usageErr != nil {
+		return merr.Wrap(usageErr, "measure upsert write bytes")
 	}
 
 	it.refreshMutationResultCounts()

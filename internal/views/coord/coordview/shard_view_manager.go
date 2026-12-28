@@ -7,10 +7,12 @@ import (
 	"time"
 
 	"github.com/milvus-io/milvus/internal/views/coord/coordview/syncer"
+	"github.com/milvus-io/milvus/internal/views/coord/resourcewatermark"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	qvobserve "github.com/milvus-io/milvus/internal/views/qviews/observe"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/stage"
 )
 
 // DataViewRefProvider acquires DataViewRefs for QueryViews. The DataView
@@ -37,15 +39,18 @@ type LoadInfoRefProvider interface {
 //
 // Thread-safety: All methods are thread-safe.
 type ShardViewManager struct {
-	ctx              context.Context // lifecycle context used by callbacks and event observation
-	mu               sync.Mutex
-	shardID          qviews.ShardID
-	eventSubmitter   dirtyViewEventSubmitter
-	observe          func(qviews.ShardID, *ShardViewManager, *ShardStats)
-	onReleasedEmpty  func(qviews.ShardID, *ShardViewManager)
-	prepareBackoff   preparationBackoff
-	releaseRequested bool
-	closed           bool // Failed recovery: ignore late sync callbacks.
+	ctx                 context.Context // lifecycle context used by callbacks and event observation
+	mu                  sync.Mutex
+	shardID             qviews.ShardID
+	eventSubmitter      dirtyViewEventSubmitter
+	observe             func(qviews.ShardID, *ShardViewManager, *ShardStats)
+	onReleasedEmpty     func(qviews.ShardID, *ShardViewManager)
+	maybeUped           bool // Sticky after observing Up or recovering evidence of a past Up.
+	prepareBackoff      preparationBackoff
+	resourceWatermarks  resourcewatermark.Reader
+	preparationFailures map[int64]map[FailedResourceKey]ResourceFailure
+	releaseRequested    bool
+	closed              bool // Failed recovery: ignore late sync callbacks.
 
 	// All active views keyed by version for O(1) lookup.
 	views map[qviews.QueryViewVersion]*CoordQueryViewStateMachine
@@ -81,6 +86,14 @@ type syncEntry struct {
 	views []qviews.QueryViewAtWorkNode
 }
 
+var (
+	prepareDuration      = stage.New("coord", "apply", "prepare")
+	preparePin           = stage.New("coord", "apply", "pin_dataview")
+	prepareLock          = stage.New("coord", "apply", "shard_lock_wait")
+	publishStatsDuration = stage.New("coord", "apply", "publish_stats")
+	reportDuration       = stage.New("coord", "sync", "apply_report")
+)
+
 // newShardViewManager creates a new ShardViewManager for the given shard.
 //
 // ctx is the lifecycle context used by callbacks and event observation.
@@ -103,6 +116,7 @@ func newShardViewManager(
 		eventSubmitter: eventSubmitter,
 		views:          make(map[qviews.QueryViewVersion]*CoordQueryViewStateMachine, len(recoveredViews)),
 		dataViewRefs:   dataViewRefs,
+		maybeUped:      recoveredMaybeUped(recoveredViews),
 	}
 
 	// Recover state machines from persisted views. Unlike
@@ -134,6 +148,18 @@ func newShardViewManager(
 	return m
 }
 
+// A persisted Unrecoverable can follow either Preparing or Up. Without the
+// transition history, treat it as possibly Up for AutoLoad scheduling.
+func recoveredMaybeUped(views []*viewpb.QueryViewOfShard) bool {
+	for _, view := range views {
+		switch qviews.QueryViewState(view.GetMeta().GetState()) {
+		case qviews.QueryViewStateUp, qviews.QueryViewStateDown, qviews.QueryViewStateUnrecoverable:
+			return true
+		}
+	}
+	return false
+}
+
 // RecoverShardViewManager restores a shard manager and rebuilds every durable
 // QueryView's DataView reference before the view can become active again.
 func RecoverShardViewManager(
@@ -150,6 +176,7 @@ func RecoverShardViewManager(
 		eventSubmitter: eventSubmitter,
 		views:          make(map[qviews.QueryViewVersion]*CoordQueryViewStateMachine, len(recoveredViews)),
 		dataViewRefs:   dataViewRefs,
+		maybeUped:      recoveredMaybeUped(recoveredViews),
 	}
 
 	if len(loadInfoRefs) > 0 {
@@ -235,9 +262,12 @@ func (m *ShardViewManager) Stats() *ShardStats {
 
 func (m *ShardViewManager) statsLocked() *ShardStats {
 	stats := &ShardStats{
-		Segments:   make(map[int64]*SegmentStats),
-		Resources:  make(map[int64]map[ResourceKey]struct{}),
-		UpBySchema: make(map[int32]SchemaUpView),
+		MaybeUped:       m.maybeUped,
+		PublishedSchema: m.publishedSchema,
+		Segments:        make(map[int64]*SegmentStats),
+		Resources:       make(map[int64]map[ResourceKey]struct{}),
+		FailedResources: cloneFailedResources(m.preparationFailures),
+		UpBySchema:      make(map[int32]SchemaUpView),
 	}
 	resident := make(map[int64]struct{})
 
@@ -252,6 +282,8 @@ func (m *ShardViewManager) statsLocked() *ShardStats {
 
 		version := sm.Version()
 		switch sm.State() {
+		case qviews.QueryViewStateUnrecoverable:
+			stats.HasUnrecoverable = true
 		case qviews.QueryViewStateUp:
 			schema := sm.View().GetMeta().GetSchemaVersion()
 			if old, ok := stats.UpBySchema[schema]; !ok || version.GT(old.Version) {
@@ -274,6 +306,7 @@ func (m *ShardViewManager) statsLocked() *ShardStats {
 		}
 
 		fillSegments(stats.Segments, sm.View().GetQueryNode(), baseState, sm.QNReadySegments())
+		stats.FailedResources = fillFailedResources(stats.FailedResources, sm, m.resourceWatermarks)
 		// A failed view still protects successfully loaded segments until
 		// replacement acquires them. Never infer readiness for unfinished loads.
 		if sm.State() != qviews.QueryViewStateDown && sm.View().GetMeta().GetLoadInfoVersion() != 0 {
@@ -449,7 +482,9 @@ func (m *ShardViewManager) AddPublishedRecovery(ctx context.Context, builder *qv
 	return m.addPreparing(ctx, builder, &source, nil)
 }
 
-func (m *ShardViewManager) addPreparing(ctx context.Context, builder *qviews.QueryViewAtCoordBuilder, source *qviews.QueryViewVersion, preparation *Preparation) error {
+func (m *ShardViewManager) addPreparing(ctx context.Context, builder *qviews.QueryViewAtCoordBuilder, source *qviews.QueryViewVersion, preparation *Preparation) (retErr error) {
+	timer := prepareDuration.Begin()
+	defer timer.EndError(&retErr)
 	newDV := builder.DataVersion()
 	view := builder.Build()
 	m.mu.Lock()
@@ -464,10 +499,12 @@ func (m *ShardViewManager) addPreparing(ctx context.Context, builder *qviews.Que
 	// callbacks, Stats and RequestRelease can continue while it waits.
 	var ref qviews.DataViewRef
 	if m.dataViewRefs != nil {
+		pinTimer := preparePin.Begin()
 		ref, err = m.dataViewRefs.Get(ctx, view.GetMeta().GetCollectionId(), newDV.IntoProto())
 		if err == nil && ref == nil {
 			err = merr.WrapErrServiceUnavailableMsg("DataView %s of collection %d is no longer available; replan the QueryView", newDV.String(), view.GetMeta().GetCollectionId())
 		}
+		pinTimer.End(err)
 	}
 	var releaseLoadInfo func()
 	if err == nil && m.loadInfoRefs != nil {
@@ -477,8 +514,12 @@ func (m *ShardViewManager) addPreparing(ctx context.Context, builder *qviews.Que
 			ref = nil
 		}
 	}
+	lockTimer := prepareLock.Begin()
 	m.mu.Lock()
+	lockTimer.End(nil)
+	holdTimer := prepareHold.Begin()
 	if err != nil {
+		holdTimer.End(nil)
 		m.releaseEmptyAfterFailedPrepareLocked()
 		return err
 	}
@@ -489,6 +530,7 @@ func (m *ShardViewManager) addPreparing(ctx context.Context, builder *qviews.Que
 		err = ctx.Err()
 	}
 	if err != nil {
+		holdTimer.End(nil)
 		m.releaseEmptyAfterFailedPrepareLocked()
 		if ref != nil {
 			ref.Deref()
@@ -498,8 +540,9 @@ func (m *ShardViewManager) addPreparing(ctx context.Context, builder *qviews.Que
 		}
 		return err
 	}
-	if source != nil {
-		// Recover the latest placement without waiting for its failed nodes.
+	if source != nil && m.views[*source].State() != qviews.QueryViewStateUnrecoverable {
+		// Evacuate ineligible nodes immediately. A reported preparation failure
+		// keeps its deadline even if the retry rotates to a different node.
 		m.prepareBackoff.notBefore = time.Time{}
 	}
 	qv := m.nextQueryVersion(newDV)
@@ -509,6 +552,7 @@ func (m *ShardViewManager) addPreparing(ctx context.Context, builder *qviews.Que
 		view.Meta.TransformStartAfterTimetick = m.views[*source].View().GetMeta().GetTransformStartAfterTimetick()
 	}
 	sm := NewCoordQueryViewStateMachineWithRef(view, ref)
+	retainFailedResources(m.preparationFailures, sm)
 	sm.releaseLoadInfo = releaseLoadInfo
 	sm.preparation = preparation
 	if preparation != nil {
@@ -554,6 +598,7 @@ func (m *ShardViewManager) addPreparing(ctx context.Context, builder *qviews.Que
 	event := m.consumeDirtyEventLocked()
 	m.publishStatsLocked()
 	m.submitDirtyEvent(event)
+	holdTimer.End(nil)
 	m.mu.Unlock()
 	return nil
 }
@@ -574,7 +619,25 @@ func (m *ShardViewManager) RequestRelease(ctx context.Context) error {
 // RequestReleaseWithControl adds explicit collection teardown policy without
 // changing the ordinary balancer retirement contract.
 func (m *ShardViewManager) RequestReleaseWithControl(ctx context.Context, control *viewpb.QueryViewControl) error {
+	return m.requestRelease(ctx, control, nil)
+}
+
+// RequestReplicaRetirement keeps the old view until its replacement can serve
+// the public read schema. The readiness predicate only reads published snapshots.
+func (m *ShardViewManager) RequestReplicaRetirement(ctx context.Context, schema int32, ready func() bool) error {
+	return m.requestRelease(ctx, nil, func() bool {
+		return m.publishedSchema != nil && *m.publishedSchema == schema && ready()
+	})
+}
+
+func (m *ShardViewManager) requestRelease(ctx context.Context, control *viewpb.QueryViewControl, allowed func() bool) (retErr error) {
+	timer := releaseDuration.Begin()
+	defer timer.EndError(&retErr)
 	m.mu.Lock()
+	if allowed != nil && !allowed() {
+		m.mu.Unlock()
+		return nil
+	}
 	m.releaseRequested = true
 
 	for _, sm := range m.views {
@@ -638,6 +701,7 @@ func (m *ShardViewManager) processStateMachine(sm *CoordQueryViewStateMachine) {
 		m.refreshNewestPreparingLocked()
 
 	case qviews.QueryViewStateUp:
+		m.maybeUped = true
 		if m.preparingView == sm {
 			m.refreshNewestPreparingLocked()
 		}
@@ -648,6 +712,7 @@ func (m *ShardViewManager) processStateMachine(sm *CoordQueryViewStateMachine) {
 		}
 		sm.completePreparation(nil)
 		m.prepareBackoff.onUp(sm.Version())
+		clearSuccessfulFailures(m.preparationFailures, sm)
 		m.downOlderUpView(sm)
 		m.refreshNewestUpLocked()
 		m.advanceUnrecoverableToDropping()
@@ -822,6 +887,8 @@ func (m *ShardViewManager) consumeDirtyEventLocked() dirtyViewEvent {
 // Returns true when this node has completed the sync represented by target.
 func (m *ShardViewManager) makeOnSyncResponse(version qviews.QueryViewVersion, target qviews.QueryViewAtWorkNode) func(resp qviews.QueryViewAtWorkNode) bool {
 	return func(resp qviews.QueryViewAtWorkNode) bool {
+		timer := reportDuration.Begin()
+		defer timer.End(nil)
 		m.mu.Lock()
 
 		sm, ok := m.views[version]
@@ -836,6 +903,9 @@ func (m *ShardViewManager) makeOnSyncResponse(version qviews.QueryViewVersion, t
 		if (before == qviews.QueryViewStatePreparing || before == qviews.QueryViewStateReady) &&
 			sm.State() == qviews.QueryViewStateUnrecoverable {
 			m.prepareBackoff.onFailure(version, time.Now())
+		}
+		if sm.State() == qviews.QueryViewStateUnrecoverable {
+			m.preparationFailures = fillFailedResources(m.preparationFailures, sm, m.resourceWatermarks)
 		}
 		qvobserve.Observe(m.ctx, qvobserve.CoordViewReportAppliedEvent{
 			ViewStateTransition: qvobserve.ViewStateTransition{
@@ -927,6 +997,8 @@ func (m *ShardViewManager) submitDirtyEvent(event dirtyViewEvent) {
 }
 
 func (m *ShardViewManager) publishStatsLocked() {
+	timer := publishStatsDuration.Begin()
+	defer timer.End(nil)
 	if m.observe != nil {
 		m.observe(m.shardID, m, m.statsLocked())
 	}
@@ -1087,3 +1159,8 @@ func (m *ShardViewManager) abortRecovery() {
 		ref.Deref()
 	}
 }
+
+var (
+	prepareHold     = stage.New("coord", "apply", "shard_lock_hold")
+	releaseDuration = stage.New("coord", "apply", "release")
+)

@@ -23,6 +23,7 @@ import (
 	"github.com/milvus-io/milvus/internal/querycoordv2/utils"
 	"github.com/milvus-io/milvus/internal/views/coord/loadmgr"
 	"github.com/milvus-io/milvus/pkg/v3/extension"
+	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
@@ -89,7 +90,7 @@ func (s *Server) broadcastAlterLoadConfigCollectionV2ForLoadPartitions(ctx conte
 		partitionIDsSet.Insert(partition)
 	}
 	alterLoadConfigReq := &job.AlterLoadConfigRequest{
-		Meta:           s.meta,
+		IDAllocator:    s.idAllocator,
 		CollectionInfo: coll,
 		Current:        currentLoadConfig,
 		Expected: job.ExpectedLoadConfig{
@@ -125,6 +126,6 @@ func (s *Server) broadcastAlterLoadConfigCollectionV2ForLoadPartitions(ctx conte
 	if err != nil {
 		return err
 	}
-	recordLoadResourceDemand(requiredByRG)
+	recordLoadResourceDemand(metrics.LoadDemandSourceLoad, requiredByRG)
 	return nil
 }

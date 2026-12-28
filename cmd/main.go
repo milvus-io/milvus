@@ -19,6 +19,7 @@ package main
 import (
 	"os"
 
+	_ "github.com/milvus-io/milvus/cmd/internal/earlyversion" // Handle version requests before server initialization.
 	"github.com/milvus-io/milvus/cmd/milvus"
 )
 

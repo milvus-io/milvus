@@ -33,6 +33,10 @@ func (*restoreSnapshotSource) UnpinSnapshot(context.Context, int64) (int64, stri
 	panic("UnpinSnapshot must be patched")
 }
 
+func (*restoreSnapshotSource) IsPinActive(int64) bool {
+	panic("IsPinActive must be patched")
+}
+
 type restoreCollectionTarget struct{}
 
 func (*restoreCollectionTarget) IsCollectionDropped(context.Context, int64) (bool, error) {
@@ -43,6 +47,14 @@ func (*restoreCollectionTarget) CompleteRestoreCollection(context.Context, int64
 	panic("CompleteRestoreCollection must be patched")
 }
 
+func (*restoreCollectionTarget) FailRestoreCollection(context.Context, int64) error {
+	panic("FailRestoreCollection must be patched")
+}
+
 type restoreAllocatorTarget struct{ allocator.Allocator }
+
+func (*restoreAllocatorTarget) AllocID(context.Context) (int64, error) {
+	panic("AllocID must be patched")
+}
 
 func (*restoreAllocatorTarget) AllocN(int64) (int64, int64, error) { panic("AllocN must be patched") }

@@ -18,6 +18,7 @@
 
 #include <memory>
 
+#include "common/BitmapValidity.h"
 #include "common/EasyAssert.h"
 #include "Types.h"
 #include "bitset/bitset.h"
@@ -113,12 +114,26 @@ class ColumnVector final : public SimpleVector {
  public:
     ColumnVector(DataType data_type,
                  size_t length,
-                 std::optional<size_t> null_count = std::nullopt)
+                 std::optional<size_t> null_count = std::nullopt,
+                 DataType element_type = DataType::NONE)
         : SimpleVector(data_type, length, null_count),
           is_bitmap_(false),
+          element_type_(element_type),
           valid_values_(length,
                         !null_count.has_value() || null_count.value() == 0) {
-        values_ = InitScalarFieldData(data_type, false, length);
+        if (data_type == DataType::ARRAY) {
+            AssertInfo(element_type_ != DataType::NONE,
+                       "ARRAY ColumnVector must specify an element type");
+            values_ = std::make_shared<FieldData<Array>>(length, element_type_);
+        } else {
+            AssertInfo(
+                element_type_ == DataType::NONE,
+                "non-ARRAY ColumnVector type {} must not specify element "
+                "type {}",
+                data_type,
+                element_type_);
+            values_ = InitScalarFieldData(data_type, false, length);
+        }
     }
 
     //    ColumnVector(FixedVector<bool>&& data)
@@ -137,12 +152,27 @@ class ColumnVector final : public SimpleVector {
                                                              std::move(bitmap));
     }
 
+    ColumnVector(TargetBitmap&& bitmap, BitmapValidity validity)
+        : ColumnVector(std::move(bitmap), TargetBitmap{}) {
+        SetValidity(std::move(validity));
+    }
+
+    ColumnVector(std::shared_ptr<const TargetBitmap> posting,
+                 BitmapValidity validity)
+        : SimpleVector(DataType::INT8, posting->size()),
+          is_bitmap_(true),
+          posting_(std::move(posting)) {
+        SetValidity(std::move(validity));
+    }
+
     ColumnVector(FieldDataPtr&& value,
                  TargetBitmap&& valid_bitmap,
-                 size_t null_count)
+                 size_t null_count,
+                 DataType element_type = DataType::NONE)
         : SimpleVector(value ? value->get_data_type() : DataType::NONE,
                        value ? value->Length() : 0),
           is_bitmap_(false),
+          element_type_(element_type),
           valid_values_(std::move(valid_bitmap)) {
         AssertInfo(value, "ColumnVector value cannot be null");
         AssertInfo(valid_values_.size() == length_,
@@ -153,15 +183,35 @@ class ColumnVector final : public SimpleVector {
                    "ColumnVector null count {} must not exceed length {}",
                    null_count,
                    length_);
+        if (type() == DataType::ARRAY) {
+            auto array_data =
+                std::dynamic_pointer_cast<FieldData<Array>>(value);
+            AssertInfo(array_data != nullptr,
+                       "ARRAY ColumnVector requires FieldData<Array> backing");
+            if (element_type_ == DataType::NONE) {
+                element_type_ = array_data->get_element_type();
+            }
+            AssertInfo(element_type_ != DataType::NONE,
+                       "ARRAY ColumnVector must specify an element type");
+            AssertInfo(array_data->get_element_type() == element_type_,
+                       "ARRAY FieldData element type {} does not match "
+                       "ColumnVector element type {}",
+                       array_data->get_element_type(),
+                       element_type_);
+        } else {
+            AssertInfo(
+                element_type_ == DataType::NONE,
+                "non-ARRAY ColumnVector type {} must not specify element "
+                "type {}",
+                type(),
+                element_type_);
+        }
         values_ = std::move(value);
         null_count_ =
             null_count > 0 ? std::optional<size_t>(null_count) : std::nullopt;
     }
 
-    virtual ~ColumnVector() override {
-        values_.reset();
-        valid_values_.reset();
-    }
+    ~ColumnVector() override = default;
 
     void*
     RawValueAt(size_t index, size_t size_of_element) override {
@@ -187,11 +237,21 @@ class ColumnVector final : public SimpleVector {
     void
     SetValueAt(size_t index, const T& value) {
         AssertInfo(index < length_, "SetValueAt index out of range");
-        *(reinterpret_cast<T*>(values_->Data()) + index) = value;
+        if constexpr (std::is_same_v<T, Array>) {
+            AssertInfo(type() == DataType::ARRAY,
+                       "Array value requires ARRAY ColumnVector");
+            AssertInfo(value.get_element_type() == element_type_,
+                       "ARRAY value element type {} does not match column "
+                       "element type {}",
+                       value.get_element_type(),
+                       element_type_);
+        }
+        *(reinterpret_cast<T*>(GetRawData()) + index) = value;
     }
 
     void
     nullAt(size_t index) {
+        MaterializeValidity();
         // Update null_count_ when setting a value to null
         if (valid_values_[index]) {
             // Was valid, now null: increment count
@@ -202,6 +262,7 @@ class ColumnVector final : public SimpleVector {
 
     void
     clearNullAt(size_t index) {
+        MaterializeValidity();
         // Update null_count_ when clearing a null value
         if (!valid_values_[index]) {
             // Was null, now valid: decrement count
@@ -215,23 +276,87 @@ class ColumnVector final : public SimpleVector {
 
     bool
     ValidAt(size_t index) override {
-        return valid_values_[index];
+        if (!validity_) {
+            return valid_values_[index];
+        }
+        return validity_->bits ? (*validity_->bits)[index]
+                               : validity_->kind == ValidityKind::AllValid;
+    }
+
+    const uint64_t*
+    BitmapWords() const {
+        return posting_ ? posting_->data()
+                        : static_cast<const uint64_t*>(values_->Data());
+    }
+
+    // Read-only pointers (including BitmapWords) are valid until the next
+    // mutation or detach. Writers must have exclusive access to this column.
+    const void*
+    GetRawData() const {
+        return posting_ ? posting_->data() : values_->Data();
     }
 
     void*
-    GetRawData() const {
+    GetRawData() {
+        return MutableRawData();
+    }
+
+    void*
+    MutableRawData() {
+        if (posting_) {
+            values_ = std::make_shared<FieldBitsetImpl<uint8_t>>(
+                DataType::INT8, posting_->clone());
+            posting_.reset();
+        }
         return values_->Data();
     }
 
     void*
     GetValidRawData() {
+        MaterializeValidity();
         return valid_values_.data();
+    }
+
+    // A writable mask has no cached statistics. Treat it as mixed even
+    // when the caller has just filled it with ones.
+    ValidityKind
+    GetValidityKind() const {
+        return validity_ ? validity_->kind : ValidityKind::Mixed;
+    }
+
+    uint64_t
+    ValidityWord(size_t i) const {
+        if (!validity_) {
+            return valid_values_.data()[i];
+        }
+        if (validity_->bits) {
+            return validity_->bits->data()[i];
+        }
+        return validity_->kind == ValidityKind::AllValid ? ~uint64_t{0} : 0;
+    }
+
+    void
+    SetValidity(BitmapValidity validity) {
+        AssertInfo(is_bitmap_ &&
+                       (validity.kind == ValidityKind::Mixed
+                            ? validity.bits && validity.bits->size() == length_
+                            : !validity.bits),
+                   "invalid bitmap validity");
+        valid_values_ = TargetBitmap{};
+        validity_ = std::move(validity);
+        null_count_.reset();
+    }
+
+    template <typename As>
+    const As*
+    RawAsValues() const {
+        return static_cast<const As*>(GetRawData());
     }
 
     template <typename As>
     As*
-    RawAsValues() const {
-        return reinterpret_cast<As*>(values_->Data());
+    RawAsValues() {
+        return static_cast<As*>(MutableRawData());
     }
 
     bool
@@ -239,12 +364,25 @@ class ColumnVector final : public SimpleVector {
         return is_bitmap_;
     }
 
+    DataType
+    element_type() const {
+        return element_type_;
+    }
+
     void
     resize(vector_size_t new_size, bool setNotNull = true) override {
         AssertInfo(!is_bitmap_, "Cannot resize bitmap column vector");
         auto old_size = length_;
         BaseVector::resize(new_size, setNotNull);
-        ResizeScalarFieldData(type(), new_size, values_);
+        if (type() == DataType::ARRAY) {
+            auto array_data =
+                std::dynamic_pointer_cast<FieldData<Array>>(values_);
+            AssertInfo(array_data != nullptr,
+                       "ARRAY ColumnVector requires FieldData<Array> backing");
+            array_data->resize_array_data(new_size);
+        } else {
+            ResizeScalarFieldData(type(), new_size, values_);
+        }
 
         if (new_size > old_size) {
             // Growing: new bits are added
@@ -289,7 +427,14 @@ class ColumnVector final : public SimpleVector {
                    "Cannot append ColumnVector with different type: {} != {}",
                    static_cast<int>(type()),
                    static_cast<int>(other.type()));
+        AssertInfo(element_type_ == other.element_type_,
+                   "Cannot append ColumnVector with different element type: {} "
+                   "!= {}",
+                   element_type_,
+                   other.element_type_);
 
+        AssertInfo(!is_bitmap_ && !other.is_bitmap_,
+                   "Cannot append bitmap vectors");
         auto old_size = length_;
         values_->FillFieldData(other.GetRawData(), other.size());
 
@@ -329,7 +474,8 @@ class ColumnVector final : public SimpleVector {
 
     VectorPtr
     cloneEmpty(vector_size_t size) const override {
-        return std::make_shared<ColumnVector>(type(), size, std::nullopt);
+        return std::make_shared<ColumnVector>(
+            type(), size, std::nullopt, element_type_);
     }
 
     // Check if all rows are definitely TRUE (valid=1, data=1)
@@ -343,10 +489,7 @@ class ColumnVector final : public SimpleVector {
             return true;
         }
 
-        const uint64_t* data =
-            reinterpret_cast<const uint64_t*>(values_->Data());
-        const uint64_t* valid =
-            reinterpret_cast<const uint64_t*>(valid_values_.data());
+        const uint64_t* data = BitmapWords();
 
         const size_t num_full_words = len / 64;
         const size_t tail_bits = len % 64;
@@ -357,7 +500,7 @@ class ColumnVector final : public SimpleVector {
 
         // Process full 64-bit words with early termination
         for (size_t i = 0; i < num_full_words; ++i) {
-            if ((data[i] & valid[i]) != all_ones) {
+            if ((data[i] & ValidityWord(i)) != all_ones) {
                 return false;
             }
         }
@@ -365,8 +508,8 @@ class ColumnVector final : public SimpleVector {
         // Process remaining bits (if any)
         if (tail_bits > 0) {
             const uint64_t mask = (1ULL << tail_bits) - 1;
-            if (((data[num_full_words] & valid[num_full_words]) & mask) !=
-                mask) {
+            if (((data[num_full_words] & ValidityWord(num_full_words)) &
+                 mask) != mask) {
                 return false;
             }
         }
@@ -385,10 +528,7 @@ class ColumnVector final : public SimpleVector {
             return true;
         }
 
-        const uint64_t* data =
-            reinterpret_cast<const uint64_t*>(values_->Data());
-        const uint64_t* valid =
-            reinterpret_cast<const uint64_t*>(valid_values_.data());
+        const uint64_t* data = BitmapWords();
 
         const size_t num_full_words = len / 64;
         const size_t tail_bits = len % 64;
@@ -399,7 +539,7 @@ class ColumnVector final : public SimpleVector {
 
         // Process full 64-bit words with early termination
         for (size_t i = 0; i < num_full_words; ++i) {
-            if ((valid[i] & ~data[i]) != all_ones) {
+            if ((ValidityWord(i) & ~data[i]) != all_ones) {
                 return false;
             }
         }
@@ -407,8 +547,8 @@ class ColumnVector final : public SimpleVector {
         // Process remaining bits (if any)
         if (tail_bits > 0) {
             const uint64_t mask = (1ULL << tail_bits) - 1;
-            if (((valid[num_full_words] & ~data[num_full_words]) & mask) !=
-                mask) {
+            if (((ValidityWord(num_full_words) & ~data[num_full_words]) &
+                 mask) != mask) {
                 return false;
             }
         }
@@ -417,8 +557,23 @@ class ColumnVector final : public SimpleVector {
     }
 
  private:
+    void
+    MaterializeValidity() {
+        if (validity_) {
+            valid_values_ =
+                validity_->bits
+                    ? validity_->bits->clone()
+                    : TargetBitmap(length_,
+                                   validity_->kind == ValidityKind::AllValid);
+            validity_.reset();
+        }
+    }
+
+    std::optional<BitmapValidity> validity_;
     bool is_bitmap_;  // TODO: remove the field after implementing BitmapVector
+    DataType element_type_{DataType::NONE};
     FieldDataPtr values_;
+    std::shared_ptr<const TargetBitmap> posting_;
     TargetBitmap valid_values_;  // false means the value is null
 };
 
@@ -509,8 +664,11 @@ class RowVector : public BaseVector {
         auto column_count = rowType->column_count();
         for (auto i = 0; i < column_count; i++) {
             auto column_type = rowType->column_type(i);
-            children_values_.emplace_back(
-                std::make_shared<ColumnVector>(column_type, size));
+            children_values_.emplace_back(std::make_shared<ColumnVector>(
+                column_type,
+                size,
+                std::nullopt,
+                rowType->column_element_type(i)));
         }
     }
 
@@ -530,12 +688,14 @@ class RowVector : public BaseVector {
 
     VectorPtr
     cloneEmpty(vector_size_t size) const override {
-        // Extract data types from existing children to preserve structure
-        std::vector<DataType> data_types;
+        std::vector<VectorPtr> children;
+        children.reserve(children_values_.size());
         for (const auto& child : children_values_) {
-            data_types.push_back(child->type());
+            children.emplace_back(child->cloneEmpty(size));
         }
-        return std::make_shared<RowVector>(data_types, size, std::nullopt);
+        auto result = std::make_shared<RowVector>(std::move(children));
+        result->resize(size);
+        return result;
     }
 
  private:

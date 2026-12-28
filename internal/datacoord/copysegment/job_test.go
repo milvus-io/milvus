@@ -476,6 +476,37 @@ func (s *CopySegmentJobSuite) TestUpdateCopyJobState_CleanupTsCalculation() {
 		"cleanup time %v should be before or equal to %v", cleanupTime, expectedMax)
 }
 
+func (s *CopySegmentJobSuite) TestUpdateCopyJobState_PinnedUsesPinTTLPlusRetention() {
+	retention := Params.DataCoordCfg.CopySegmentTaskRetention.GetAsDuration(time.Second)
+	for _, tc := range []struct {
+		state      datapb.CopySegmentJobState
+		ttlSeconds string
+		pinTTL     time.Duration
+	}{
+		{datapb.CopySegmentJobState_CopySegmentJobCompleted, "3600", time.Hour},
+		{datapb.CopySegmentJobState_CopySegmentJobFailed, "7200", 2 * time.Hour},
+		{datapb.CopySegmentJobState_CopySegmentJobFailed, "-60", 0},
+	} {
+		s.Run(tc.state.String()+"/ttl="+tc.ttlSeconds, func() {
+			param := &Params.DataCoordCfg.SnapshotRestorePinTTLSeconds
+			old := param.SwapTempValue(tc.ttlSeconds)
+			defer param.SwapTempValue(old)
+
+			job := &Job{CopySegmentJob: &datapb.CopySegmentJob{PinId: 77}}
+			before := time.Now().Truncate(time.Millisecond)
+			UpdateCopyJobState(tc.state)(job)
+			s.Equal(tc.state, job.GetState())
+			s.WithinRange(tsoutil.PhysicalTime(job.GetCleanupTs()),
+				before.Add(tc.pinTTL+retention), time.Now().Add(tc.pinTTL+retention))
+
+			before = time.Now().Truncate(time.Millisecond)
+			UpdateCopyJobCleanupTs()(job)
+			s.WithinRange(tsoutil.PhysicalTime(job.GetCleanupTs()),
+				before.Add(retention), time.Now().Add(retention))
+		})
+	}
+}
+
 func (s *CopySegmentJobSuite) TestJobWithEmptyIdMappings() {
 	job := &Job{
 		CopySegmentJob: &datapb.CopySegmentJob{

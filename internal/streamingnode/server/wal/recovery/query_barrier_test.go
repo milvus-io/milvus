@@ -51,7 +51,8 @@ func TestMVCCBarrierConsumptionIsPassiveAndScoped(t *testing.T) {
 
 func TestPersistedMVCCBarrierKeepsCompletePrefixDispatch(t *testing.T) {
 	mockey.PatchConvey("persisted MVCCBarrier retains complete-prefix resource effects", t, func() {
-		ordinary := mockey.Mock((*vchannel.PChannelRecoveryManager).ObserveMessage).To(func(_ *vchannel.PChannelRecoveryManager, _ context.Context, _ message.RetainedImmutableMessage) {
+		ordinary := mockey.Mock((*vchannel.PChannelRecoveryManager).ObserveMessage).To(func(_ *vchannel.PChannelRecoveryManager, _ context.Context, _ message.RetainedImmutableMessage) error {
+			return nil
 		}).Build()
 		r := &recoveryStorageImpl{vchannelManager: &vchannel.PChannelRecoveryManager{}, summaryManager: walsummary.NewManager(walsummary.ManagerConfig{})}
 		msg := message.NewMVCCBarrierMessageBuilderV2().WithHeader(&message.MVCCBarrierMessageHeader{Vchannels: []string{"v"}}).WithBody(&message.MVCCBarrierMessageBody{}).WithAllVChannel().MustBuildMutable().WithTimeTick(110).WithLastConfirmedUseMessageID().IntoImmutableMessage(walimplstest.NewTestMessageID(1))
@@ -69,7 +70,9 @@ func TestPersistedMVCCBarrierKeepsCompletePrefixDispatch(t *testing.T) {
 
 func TestTimeTickAdvancesRecoveryWithoutVChannelDispatch(t *testing.T) {
 	mockey.PatchConvey("ordinary TimeTick remains PChannel progress", t, func() {
-		dispatch := mockey.Mock((*vchannel.PChannelRecoveryManager).ObserveMessage).To(func(_ *vchannel.PChannelRecoveryManager, _ context.Context, _ message.RetainedImmutableMessage) {}).Build()
+		dispatch := mockey.Mock((*vchannel.PChannelRecoveryManager).ObserveMessage).To(func(_ *vchannel.PChannelRecoveryManager, _ context.Context, _ message.RetainedImmutableMessage) error {
+			return nil
+		}).Build()
 		r := newTestRecoveryStorage(t, &utility.WALCheckpoint{
 			MessageID: walimplstest.NewTestMessageID(1), TimeTick: 10,
 		})
@@ -80,6 +83,7 @@ func TestTimeTickAdvancesRecoveryWithoutVChannelDispatch(t *testing.T) {
 		r.summaryManager.InitLastAcked(10)
 		r.observeMessage(t.Context(), newAckTestTimeTickMessage(t, 20, 2))
 		require.Zero(t, dispatch.Times())
+		require.EqualValues(t, 20, r.vchannelManager.ObservedTimeTick())
 		require.EqualValues(t, 20, r.summaryManager.LastAcked())
 		require.EqualValues(t, 20, r.ackTracker.CompletedPoint().TimeTick)
 		checkpoint, _ := r.ackTracker.CheckpointThrough(r.summaryManager.LastAcked())
@@ -90,7 +94,9 @@ func TestTimeTickAdvancesRecoveryWithoutVChannelDispatch(t *testing.T) {
 
 func TestEmptyTransactionAdvancesRecoveryWithoutVChannelDispatch(t *testing.T) {
 	mockey.PatchConvey("historical empty commit has no query resource effects", t, func() {
-		dispatch := mockey.Mock((*vchannel.PChannelRecoveryManager).ObserveMessage).To(func(_ *vchannel.PChannelRecoveryManager, _ context.Context, _ message.RetainedImmutableMessage) {}).Build()
+		dispatch := mockey.Mock((*vchannel.PChannelRecoveryManager).ObserveMessage).To(func(_ *vchannel.PChannelRecoveryManager, _ context.Context, _ message.RetainedImmutableMessage) error {
+			return nil
+		}).Build()
 		r := newTestRecoveryStorage(t, &utility.WALCheckpoint{MessageID: walimplstest.NewTestMessageID(1), TimeTick: 10})
 		t.Cleanup(r.metrics.Close)
 		t.Cleanup(r.taskScheduler.Close)
@@ -109,6 +115,7 @@ func TestEmptyTransactionAdvancesRecoveryWithoutVChannelDispatch(t *testing.T) {
 		require.NoError(t, err)
 		r.observeMessage(t.Context(), empty)
 		require.Zero(t, dispatch.Times())
+		require.EqualValues(t, 20, r.vchannelManager.ObservedTimeTick())
 		require.EqualValues(t, 20, r.ackTracker.CompletedPoint().TimeTick)
 		batch, err := r.summaryManager.ReadTransform(t.Context(), "v", 0, 20, walsummary.ReadLimits{})
 		require.NoError(t, err)

@@ -13,6 +13,7 @@
 
 #include <chrono>
 #include <thread>
+#include "folly/ScopeGuard.h"
 #include "query/ExecPlanNodeVisitor.h"
 #include "exec/expression/function/FunctionFactory.h"
 #include "segcore/segment_c.h"
@@ -416,6 +417,49 @@ TEST(SegmentTextMatchTest, SealedNaive) {
         ASSERT_FALSE(final[0]);
         ASSERT_FALSE(final[1]);
     }
+}
+
+TEST(SegmentTextMatchTest, SealedReopenRebuildsAfterTextStatsAreRemoved) {
+    auto schema =
+        Schema::ParseFrom(GenTestSchema({{WARMUP_KEY, "disable"}})->ToProto());
+    const FieldId field_id(101);
+    auto raw_data = DataGen(schema, 2);
+    auto* strings = raw_data.raw_->mutable_fields_data(1)
+                        ->mutable_scalars()
+                        ->mutable_string_data();
+    strings->set_data(0, "football");
+    auto segment = CreateSealedWithFieldDataLoaded(schema, raw_data);
+    auto& sealed = static_cast<ChunkedSegmentSealedImpl&>(*segment);
+
+    auto& config = SegcoreConfig::default_config();
+    const auto lazy = config.get_lazy_index_slot_enabled();
+    auto restore =
+        folly::makeGuard([&] { config.set_lazy_index_slot_enabled(lazy); });
+    config.set_lazy_index_slot_enabled(true);
+    proto::segcore::SegmentLoadInfo load_info;
+    load_info.set_segmentid(sealed.get_segment_id());
+    load_info.set_num_of_rows(2);
+    sealed.SetLoadInfo(load_info);
+    sealed.CreateTextIndex(field_id);
+    ASSERT_TRUE(
+        sealed.TestGetLoadInfoSnapshot()->HasTextIndexCreated(field_id));
+
+    auto persisted = load_info;
+    auto& stats = (*persisted.mutable_textstatslogs())[field_id.get()];
+    stats.set_fieldid(field_id.get());
+    stats.set_buildid(5001);
+    // Reopen registers this lazy artifact without opening a file.
+    stats.add_files("unused-lazy-text-index");
+    sealed.Reopen(nullptr, persisted);
+    ASSERT_FALSE(
+        sealed.TestGetLoadInfoSnapshot()->HasTextIndexCreated(field_id));
+
+    sealed.Reopen(nullptr, load_info);
+    EXPECT_TRUE(
+        sealed.TestGetLoadInfoSnapshot()->HasTextIndexCreated(field_id));
+    auto reader = CreateSealedTextReader(sealed, field_id);
+    ASSERT_NE(reader, nullptr);
+    ExpectOnlyTextMatchHit(TextReader(*reader), "football", 0, 2);
 }
 
 TEST(SegmentTextMatchTest, SealedNaiveNullable) {

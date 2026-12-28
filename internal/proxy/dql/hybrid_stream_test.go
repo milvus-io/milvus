@@ -121,13 +121,17 @@ func TestHybridGroupStreamingCandidatesMatchBatch(t *testing.T) {
 							for _, nodeHits := range hits[shard*2 : shard*2+2] {
 								node := groupStreamResult(t, request, nodeHits[:nq], false)
 								workers = append(workers, proto.Clone(node).(*internalpb.SearchResults))
-								chunks, err := searchreducestream.SplitSearchResult(node, chunkBytes)
+								var chunks []*internalpb.SearchResults
+								err := searchreducestream.SplitSearchResult(node, chunkBytes, func(chunk *internalpb.SearchResults) error {
+									chunks = append(chunks, chunk)
+									return nil
+								})
 								require.NoError(t, err)
 								children = append(children, &searchTaskReduceStream{chunks: chunks})
 							}
 							batch, err := segments.ReduceSearchOnQueryNode(context.Background(), workers, info)
 							require.NoError(t, err)
-							decoded, err := decodeSearchResults(context.Background(), []*internalpb.SearchResults{batch})
+							decoded, err := decodeSearchResults(context.Background(), []*internalpb.SearchResults{batch}, nq)
 							require.NoError(t, err)
 							require.Len(t, decoded, 1)
 							batchShards = append(batchShards, decoded[0])
@@ -325,7 +329,11 @@ func (s *SearchPipelineSuite) TestHybridElementStreamingMatchesBatch() {
 										}
 									}
 									data[channel] = proto.Clone(chunk.ResultData).(*schemapb.SearchResultData)
-									chunks, err := searchreducestream.SplitSearchResult(chunk, 20)
+									var chunks []*internalpb.SearchResults
+									err := searchreducestream.SplitSearchResult(chunk, 20, func(part *internalpb.SearchResults) error {
+										chunks = append(chunks, part)
+										return nil
+									})
 									s.Require().NoError(err)
 									// Duplicate worker replies must retain distinct elements of the same PK.
 									workers := make([]searchreducestream.ReduceStream, 2)

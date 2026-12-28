@@ -16,7 +16,13 @@
 
 package queryutil
 
-import "github.com/apache/arrow/go/v17/arrow"
+import (
+	"github.com/apache/arrow/go/v17/arrow"
+	"github.com/apache/arrow/go/v17/arrow/array"
+	"github.com/apache/arrow/go/v17/arrow/memory"
+
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+)
 
 // ArrowSelection is an UNMATERIALIZED reduce result: the per-segment Arrow
 // records the retrieve produced, plus the rows the reduce chose from them.
@@ -66,4 +72,56 @@ func (s *ArrowSelection) Template() arrow.Record {
 		}
 	}
 	return nil
+}
+
+// AppendRow records one selected row in final output order.
+func (s *ArrowSelection) AppendRow(record int, row int64) {
+	s.Rows = append(s.Rows, rowRef{resultIdx: record, rowIdx: row})
+}
+
+// GatherFetchedRecords restores final row order after disjoint segment reads.
+// Each input contains only winning rows, including nested columns (such as
+// arrays) that scalar queries ordinarily leave in protobuf.
+func (s *ArrowSelection) GatherFetchedRecords() (arrow.Record, error) {
+	template := s.Template()
+	if template == nil {
+		return nil, nil
+	}
+	if err := checkRecordsAgree(s, template); err != nil {
+		return nil, err
+	}
+	columns := make([]arrow.Array, 0, template.NumCols())
+	defer func() {
+		for _, col := range columns {
+			col.Release()
+		}
+	}()
+	for c := range int(template.NumCols()) {
+		var runs []arrow.Array
+		for i := 0; i < len(s.Rows); {
+			row := s.Rows[i]
+			j := i + 1
+			for j < len(s.Rows) && s.Rows[j].resultIdx == row.resultIdx && s.Rows[j].rowIdx == s.Rows[j-1].rowIdx+1 {
+				j++
+			}
+			runs = append(runs, array.NewSlice(s.Records[row.resultIdx].Column(c), row.rowIdx, row.rowIdx+int64(j-i)))
+			i = j
+		}
+		switch len(runs) {
+		case 0:
+			columns = append(columns, array.NewSlice(template.Column(c), 0, 0))
+		case 1:
+			columns = append(columns, runs[0])
+		default:
+			col, err := array.Concatenate(runs, memory.DefaultAllocator)
+			for _, run := range runs {
+				run.Release()
+			}
+			if err != nil {
+				return nil, merr.Wrap(err, "gather fetched query fields")
+			}
+			columns = append(columns, col)
+		}
+	}
+	return array.NewRecord(template.Schema(), columns, int64(len(s.Rows))), nil
 }

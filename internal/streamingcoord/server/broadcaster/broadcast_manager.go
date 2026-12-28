@@ -1,15 +1,20 @@
 package broadcaster
 
 import (
+	"cmp"
 	"context"
+	"fmt"
+	"slices"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/cockroachdb/errors"
+	"google.golang.org/protobuf/types/known/anypb"
 
-	"github.com/milvus-io/milvus/internal/distributed/streaming"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/balancer/balance"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/resource"
+	"github.com/milvus-io/milvus/internal/util/streamingutil/cchannel"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
@@ -19,6 +24,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/contextutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/replicateutil"
+	"github.com/milvus-io/milvus/pkg/v3/util/retry"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
@@ -30,7 +36,96 @@ func RecoverBroadcaster(ctx context.Context) (Broadcaster, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := checkLegacyNamespaceBroadcastTasks(ctx, tasks); err != nil {
+		return nil, err
+	}
 	return newBroadcastTaskManager(tasks), nil
+}
+
+type legacyNamespaceBroadcastTask struct {
+	broadcastID uint64
+	description string
+}
+
+// checkLegacyNamespaceBroadcastTasks rejects startup before broadcaster scheduling
+// begins if any non-finished broadcast task would replay a CreateCollectionV1 or
+// RestoreSnapshotV2 carrying the removed enable_namespace=true schema flag.
+func checkLegacyNamespaceBroadcastTasks(ctx context.Context, protos []*streamingpb.BroadcastTask) error {
+	var found []legacyNamespaceBroadcastTask
+	for _, task := range protos {
+		if task.GetState() == streamingpb.BroadcastTaskState_BROADCAST_TASK_STATE_TOMBSTONE ||
+			task.GetState() == streamingpb.BroadcastTaskState_BROADCAST_TASK_STATE_DONE {
+			continue
+		}
+		msgProto := task.GetMessage()
+		if msgProto == nil {
+			continue
+		}
+		msg := message.NewBroadcastMutableMessageBeforeAppend(msgProto.Payload, msgProto.Properties)
+		broadcastID := msg.BroadcastHeader().BroadcastID
+		switch msg.MessageTypeWithVersion() {
+		case message.MessageTypeCreateCollectionV1:
+			createMsg, err := message.AsMutableCreateCollectionMessageV1(msg)
+			if err != nil {
+				return merr.Wrapf(err, "failed to decode CreateCollectionV1 broadcast task %d during legacy namespace recovery check", broadcastID)
+			}
+			body, err := createMsg.Body(ctx)
+			if err != nil {
+				return merr.Wrapf(err, "failed to decode CreateCollectionV1 broadcast task %d body during legacy namespace recovery check", broadcastID)
+			}
+			if body.GetCollectionSchema().GetEnableNamespace() {
+				header := createMsg.Header()
+				found = append(found, legacyNamespaceBroadcastTask{
+					broadcastID: broadcastID,
+					description: fmt.Sprintf(
+						"broadcast_id=%d(CreateCollectionV1,db=%d/%s,id=%d)",
+						broadcastID,
+						header.GetDbId(),
+						body.GetCollectionSchema().GetName(),
+						header.GetCollectionId(),
+					),
+				})
+			}
+		case message.MessageTypeRestoreSnapshotV2:
+			restoreMsg, err := message.AsMutableRestoreSnapshotMessageV2(msg)
+			if err != nil {
+				return merr.Wrapf(err, "failed to decode RestoreSnapshotV2 broadcast task %d during legacy namespace recovery check", broadcastID)
+			}
+			body, err := restoreMsg.Body(ctx)
+			if err != nil {
+				return merr.Wrapf(err, "failed to decode RestoreSnapshotV2 broadcast task %d body during legacy namespace recovery check", broadcastID)
+			}
+			if body.GetCollection().GetCollectionSchema().GetEnableNamespace() {
+				collHeader := body.GetCollectionHeader()
+				found = append(found, legacyNamespaceBroadcastTask{
+					broadcastID: broadcastID,
+					description: fmt.Sprintf(
+						"broadcast_id=%d(RestoreSnapshotV2,db=%d/%s,id=%d)",
+						broadcastID,
+						collHeader.GetDbId(),
+						body.GetCollection().GetCollectionSchema().GetName(),
+						collHeader.GetCollectionId(),
+					),
+				})
+			}
+		}
+	}
+	if len(found) == 0 {
+		return nil
+	}
+	slices.SortFunc(found, func(a, b legacyNamespaceBroadcastTask) int {
+		return cmp.Compare(a.broadcastID, b.broadcastID)
+	})
+	descriptions := make([]string, 0, len(found))
+	for _, entry := range found {
+		descriptions = append(descriptions, entry.description)
+	}
+	mlog.Error(ctx, "found pending legacy enable_namespace broadcast tasks during recovery",
+		mlog.Strings("tasks", descriptions))
+	return retry.Unrecoverable(merr.WrapErrServiceInternalMsg(
+		"collection namespace feature has been removed, found pending legacy enable_namespace=true broadcast tasks: [%s]; downgrade to the previous Milvus version to let these tasks finish, export data if needed, and drop these collections before upgrading",
+		strings.Join(descriptions, ", "),
+	))
 }
 
 // newBroadcastTaskManager creates a new broadcast task manager with recovery info.
@@ -53,9 +148,24 @@ func newBroadcastTaskManager(protos []*streamingpb.BroadcastTask) *broadcastTask
 	pendingAckCallbackTasks := make([]*broadcastTask, 0, len(recoveryTasks))
 	tombstoneIDs := make([]uint64, 0, len(recoveryTasks))
 	idxOfKeys := newIdempotencyIndex()
+	managerCtx, cancel := context.WithCancel(context.Background())
+	m := &broadcastTaskManager{
+		lifetime:          typeutil.NewLifetime(),
+		ctx:               managerCtx,
+		cancel:            cancel,
+		mu:                &sync.Mutex{},
+		tasks:             tasks,
+		schemaTasks:       schemaTasks,
+		idempotencyIndex:  idxOfKeys,
+		resourceKeyLocker: rkLocker,
+		metrics:           metrics,
+		ackScheduler:      ackScheduler,
+	}
+
 	for _, task := range recoveryTasks {
 		switch task.task.State {
 		case streamingpb.BroadcastTaskState_BROADCAST_TASK_STATE_PENDING, streamingpb.BroadcastTaskState_BROADCAST_TASK_STATE_WAIT_ACK:
+			m.pending.track(task)
 			guards, err := rkLocker.FastLock(task.Header().ResourceKeys.Collect()...)
 			if err != nil {
 				panic(err)
@@ -65,14 +175,15 @@ func newBroadcastTaskManager(protos []*streamingpb.BroadcastTask) *broadcastTask
 			if newPending := newPendingBroadcastTask(task); newPending != nil {
 				// if there's some pending messages that is not appended, it should be continued to be appended.
 				pendingTasks = append(pendingTasks, newPending)
-			} else {
+			} else if task.isControlChannelAcked() || isAllDone(task.task) {
 				// if there's no pending messages, it should be added to the pending ack callback tasks
 				// to call the ack callback function.
 				pendingAckCallbackTasks = append(pendingAckCallbackTasks, task)
 			}
 		case streamingpb.BroadcastTaskState_BROADCAST_TASK_STATE_REPLICATED:
-			// The task is recovered from the remote cluster, so it doesn't hold the resource lock.
-			// but the task execution order should be protected by the order of broadcastID (by ackCallbackScheduler)
+			m.pending.track(task)
+			// Replicated tasks bypass admission locks. The callback scheduler
+			// orders conflicting AckAll callbacks by CChannel TimeTick.
 			if task.isControlChannelAcked() || isAllDone(task.task) {
 				pendingAckCallbackTasks = append(pendingAckCallbackTasks, task)
 			}
@@ -87,21 +198,7 @@ func newBroadcastTaskManager(protos []*streamingpb.BroadcastTask) *broadcastTask
 		idxOfKeys.Add(task.IdempotencyScope(), task.Header().BroadcastID)
 	}
 
-	managerCtx, cancel := context.WithCancel(context.Background())
-	m := &broadcastTaskManager{
-		lifetime:           typeutil.NewLifetime(),
-		ctx:                managerCtx,
-		cancel:             cancel,
-		mu:                 &sync.Mutex{},
-		tasks:              tasks,
-		schemaTasks:        schemaTasks,
-		idempotencyIndex:   idxOfKeys,
-		resourceKeyLocker:  rkLocker,
-		metrics:            metrics,
-		broadcastScheduler: newBroadcasterScheduler(pendingTasks, logger),
-		ackScheduler:       ackScheduler,
-	}
-
+	m.broadcastScheduler = newBroadcasterScheduler(pendingTasks, logger)
 	// Set the broadcast task manager reference for accessing incomplete tasks.
 	ackScheduler.bm = m
 
@@ -121,8 +218,10 @@ type broadcastTaskManager struct {
 	// mu protects task membership and the idempotency index. Never acquire a
 	// published task's lock while holding mu; immutable task attributes are safe.
 	mu                 *sync.Mutex
+	dataViews          *DataViewSource
 	tasks              map[uint64]*broadcastTask // map the broadcastID to the broadcastTaskState
 	schemaTasks        *schemaTaskIndex
+	pending            pendingBroadcastIndex
 	idempotencyIndex   *idempotencyIndex // map the idempotency key to the broadcastID that owns it
 	resourceKeyLocker  *resourceKeyLocker
 	metrics            *broadcasterMetrics
@@ -138,14 +237,20 @@ func (bm *broadcastTaskManager) WithResourceKeys(ctx context.Context, resourceKe
 // WithUnreplicableResourceKeys acquires the resource keys for a broadcast that stays in this cluster.
 // The message never leaves this cluster, so the replicate role is not checked.
 func (bm *broadcastTaskManager) WithUnreplicableResourceKeys(ctx context.Context, resourceKeys ...message.ResourceKey) (BroadcastAPI, error) {
+	// A Flush retry can reach the old coordinator while gRPC is draining.
+	// Its previous task may still hold the collection lock until recovery.
+	if bm.ctx.Err() != nil {
+		return nil, broadcastShutdownError(ctx)
+	}
 	return bm.withResourceKeys(ctx, func(ctx context.Context) error { return ctx.Err() }, true, resourceKeys...)
 }
 
 // withResourceKeys acquires the resource keys, then checks the cluster with checkCluster.
 func (bm *broadcastTaskManager) withResourceKeys(ctx context.Context, checkCluster func(context.Context) error, unreplicable bool, resourceKeys ...message.ResourceKey) (BroadcastAPI, error) {
-	// Resolved before any lock is taken: it blocks until the first assignment
-	// arrives, and it panics when the streaming client is closing.
-	controlChannel := streaming.WAL().ControlChannel()
+	controlChannel, err := cchannel.Get(ctx)
+	if err != nil {
+		return nil, err
+	}
 
 	startLockInstant := time.Now()
 	resourceKeys = bm.appendSharedClusterRK(resourceKeys...)
@@ -177,8 +282,10 @@ func (bm *broadcastTaskManager) withResourceKeys(ctx context.Context, checkClust
 // and verifies the cluster is secondary. Returns error if the cluster is primary.
 // This is used for force promote operations that should only be executed on secondary clusters.
 func (bm *broadcastTaskManager) WithSecondaryClusterResourceKey(ctx context.Context) (BroadcastAPI, error) {
-	// Resolved before any lock is taken, see WithResourceKeys.
-	controlChannel := streaming.WAL().ControlChannel()
+	controlChannel, err := cchannel.Get(ctx)
+	if err != nil {
+		return nil, err
+	}
 
 	id, err := resource.Resource().IDAllocator().Allocate(ctx)
 	if err != nil {
@@ -269,11 +376,9 @@ func (bm *broadcastTaskManager) broadcast(
 ) (*types.BroadcastAppendResult, error) {
 	if !bm.lifetime.Add(typeutil.LifetimeStateWorking) {
 		guards.Unlock()
-		return nil, errors.Mark(status.NewOnShutdownError("broadcaster is closing"), ErrBroadcastTaskNotCreated)
+		return nil, errors.Mark(broadcastShutdownError(ctx), ErrBroadcastTaskNotCreated)
 	}
 	defer bm.lifetime.Done()
-	ctx, cancel := contextutil.MergeContext(ctx, bm.ctx)
-	defer cancel()
 
 	// Validation is now done before calling broadcast (in DataCoord for import operations)
 	// CheckCallback mechanism has been removed as part of the import refactoring
@@ -297,7 +402,7 @@ func (bm *broadcastTaskManager) broadcast(
 		// bounded by the request context, which answers with the caller's own timeout
 		// instead of an ID that nothing backs. An owner already tombstoned returns
 		// immediately.
-		result, err := task.BlockUntilDone(ctx)
+		result, err := task.BlockUntilDone(ctx, bm.ctx.Done())
 		if err != nil {
 			return nil, err
 		}
@@ -307,6 +412,14 @@ func (bm *broadcastTaskManager) broadcast(
 
 	// Add it into broadcast scheduler to broadcast the message into all vchannels.
 	return bm.broadcastScheduler.AddTask(ctx, newPendingBroadcastTask(task))
+}
+
+// Prefer the caller's cancellation or deadline if it races with shutdown.
+func broadcastShutdownError(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return status.NewOnShutdownError("broadcaster is closing")
 }
 
 // LegacyAck is the legacy ack function for the broadcast task.
@@ -323,11 +436,11 @@ func (bm *broadcastTaskManager) LegacyAck(ctx context.Context, broadcastID uint6
 		task.Logger().Warn(ctx, "vchannel is already acked, ignore the ack request", mlog.FieldMessage(task.BroadcastMessage()), mlog.String("vchannel", vchannel))
 		return nil
 	}
-	return bm.Ack(ctx, msg)
+	return bm.Ack(ctx, msg, nil)
 }
 
-// Ack acknowledges the message at the specified vchannel.
-func (bm *broadcastTaskManager) Ack(ctx context.Context, msg message.ImmutableMessage) error {
+// Ack acknowledges consumption of one broadcast copy.
+func (bm *broadcastTaskManager) Ack(ctx context.Context, msg message.ImmutableMessage, extra *anypb.Any) error {
 	if !bm.lifetime.Add(typeutil.LifetimeStateWorking) {
 		return status.NewOnShutdownError("broadcaster is closing")
 	}
@@ -343,7 +456,41 @@ func (bm *broadcastTaskManager) Ack(ctx context.Context, msg message.ImmutableMe
 			mlog.String("vchannel", msg.VChannel()))
 		return nil
 	}
-	return t.Ack(ctx, msg)
+	return t.Ack(ctx, msg, extra)
+}
+
+// Observe persists each task once, in the order its first copy appeared in the WAL.
+func (bm *broadcastTaskManager) Observe(ctx context.Context, msgs ...message.ImmutableMessage) error {
+	if !bm.lifetime.Add(typeutil.LifetimeStateWorking) {
+		return status.NewOnShutdownError("broadcaster is closing")
+	}
+	defer bm.lifetime.Done()
+	ctx, cancel := contextutil.MergeContext(ctx, bm.ctx)
+	defer cancel()
+
+	groups := make(map[uint64][]message.ImmutableMessage)
+	var order []uint64
+	for _, msg := range msgs {
+		if msg.ReplicateHeader() == nil {
+			continue
+		}
+		id := msg.BroadcastHeader().BroadcastID
+		if _, ok := groups[id]; !ok {
+			order = append(order, id)
+		}
+		groups[id] = append(groups[id], msg)
+	}
+	for _, id := range order {
+		taskMsgs := groups[id]
+		t, ok := bm.getOrCreateBroadcastTask(taskMsgs[0])
+		if !ok {
+			continue
+		}
+		if err := t.observe(ctx, taskMsgs...); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // DropTombstones drops the tombstones of the broadcast tasks with one catalog
@@ -389,6 +536,9 @@ func (bm *broadcastTaskManager) Close() {
 	bm.broadcastScheduler.Close()
 	bm.lifetime.Wait()
 	bm.ackScheduler.Close()
+	for _, task := range bm.tasks {
+		task.releaseDataViewRefs()
+	}
 }
 
 // getOrAddBroadcastTask resolves the idempotency scope and registers the task in
@@ -439,8 +589,10 @@ func (bm *broadcastTaskManager) getOrAddBroadcastTask(
 	// process. It builds no shared state, but it is cheap enough to hold bm.mu across
 	// at DDL frequency.
 	newIncomingTask := newBroadcastTaskFromBroadcastMessage(msg, bm.metrics, bm.ackScheduler)
+	newIncomingTask.dataViews = bm.dataViews
 	newIncomingTask.SetLogger(bm.Logger())
 	newIncomingTask.WithResourceKeyLockGuards(guards)
+	bm.pending.track(newIncomingTask)
 	bm.tasks[broadcastID] = newIncomingTask
 	newIncomingTask.schemaTasks = bm.schemaTasks
 	bm.idempotencyIndex.Add(scope, broadcastID)
@@ -466,7 +618,9 @@ func (bm *broadcastTaskManager) getOrCreateBroadcastTask(msg message.ImmutableMe
 	}
 
 	newBroadcastTask := newBroadcastTaskFromImmutableMessage(msg, bm.metrics, bm.ackScheduler)
+	newBroadcastTask.dataViews = bm.dataViews
 	newBroadcastTask.SetLogger(bm.Logger())
+	bm.pending.track(newBroadcastTask)
 	bm.tasks[bh.BroadcastID] = newBroadcastTask
 	newBroadcastTask.schemaTasks = bm.schemaTasks
 	bm.idempotencyIndex.Add(newBroadcastTask.IdempotencyScope(), bh.BroadcastID)
@@ -491,20 +645,25 @@ func (bm *broadcastTaskManager) removeBroadcastTask(broadcastIDs ...uint64) {
 	for _, broadcastID := range broadcastIDs {
 		if t, ok := bm.tasks[broadcastID]; ok {
 			bm.idempotencyIndex.Remove(t.IdempotencyScope(), broadcastID)
+			if t.pending != nil {
+				t.pending.remove(t.collectionID, broadcastID)
+			}
 		}
 		delete(bm.tasks, broadcastID)
 	}
 }
 
-// getIncompleteBroadcastTasks returns all incomplete broadcast tasks that have pending messages.
-// Tasks in PENDING or REPLICATED state with pending messages are considered incomplete.
+// Include fully observed tasks so promotion waits for durable completion even when
+// there is nothing to append. Never wait on the promotion doing the repair.
 func (bm *broadcastTaskManager) getIncompleteBroadcastTasks() []*broadcastTask {
 	var result []*broadcastTask
 	for _, task := range bm.snapshotBroadcastTasks() {
-		if !task.HasPendingMessagesInIncompleteState() {
-			continue
+		switch task.State() {
+		case streamingpb.BroadcastTaskState_BROADCAST_TASK_STATE_PENDING, streamingpb.BroadcastTaskState_BROADCAST_TASK_STATE_REPLICATED:
+			if !task.IsForcePromoteMessage() {
+				result = append(result, task)
+			}
 		}
-		result = append(result, task)
 	}
 	return result
 }

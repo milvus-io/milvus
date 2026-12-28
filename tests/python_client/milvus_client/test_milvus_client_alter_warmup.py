@@ -1597,8 +1597,7 @@ class TestMilvusClientWarmup(TestMilvusClientV2Base):
         """
         target: verify field/collection/index warmup do not break create_index idempotency
         method: set warmup at each level, create index twice
-        expected: 21.1/21.2 second create_index succeeds (idempotent);
-                  21.3 second create_index fails because index params contain warmup (distinct index)
+        expected: 21.1/21.2/21.3 second create_index succeeds (idempotent)
         """
         client = self._client()
 
@@ -1630,8 +1629,7 @@ class TestMilvusClientWarmup(TestMilvusClientV2Base):
         self.create_index(client, col2, index_params2)  # idempotent
         assert len(self.list_indexes(client, col2, field_name="vector")[0]) == 1
 
-        # 21.3 index level warmup - second create_index should fail
-        # because index params contain "warmup" making it a distinct index definition
+        # 21.3 index level warmup - create_index idempotent
         col3 = cf.gen_collection_name_by_testcase_name() + "_3"
         self.create_collection(client, col3, default_warmup_dim, consistency_level="Strong")
         self.release_collection(client, col3)
@@ -1644,13 +1642,7 @@ class TestMilvusClientWarmup(TestMilvusClientV2Base):
             params={"M": 8, "efConstruction": 200, "warmup": "sync"},
         )
         self.create_index(client, col3, index_params3)
-        self.create_index(
-            client,
-            col3,
-            index_params3,
-            check_task=CheckTasks.err_res,
-            check_items={ct.err_code: 65535, ct.err_msg: "at most one distinct index is allowed per field"},
-        )
+        self.create_index(client, col3, index_params3)  # idempotent
         assert len(self.list_indexes(client, col3, field_name="vector")[0]) == 1
 
         self.drop_collection(client, col1)
@@ -2388,7 +2380,7 @@ class TestMilvusClientWarmupAsync(TestMilvusClientV2Base):
         target: verify index-level async warmup full lifecycle and collection-level override behavior
         method:
             phase1 (full lifecycle): create_index with warmup=async; second create_index with same warmup
-                    param expects error; describe_index validates; alter to sync; drop warmup; reload+search
+                    param is idempotent; describe_index validates; alter to sync; drop warmup; reload+search
             phase2 (override): collection=sync, index=async; describe shows independent storage;
                     drop index warmup falls back to collection sync; reload+search
         expected: all describe checks pass; search succeeds at each stage
@@ -2416,14 +2408,8 @@ class TestMilvusClientWarmupAsync(TestMilvusClientV2Base):
         )
         self.create_collection(client, col1, schema=schema, index_params=index_params)
 
-        # second create_index with warmup param is treated as a different definition → expect error
-        self.create_index(
-            client,
-            col1,
-            index_params=index_params,
-            check_task=CheckTasks.err_res,
-            check_items={ct.err_code: 65535, ct.err_msg: "at most one distinct index is allowed per field"},
-        )
+        # second create_index with the same warmup param is idempotent
+        self.create_index(client, col1, index_params=index_params)
         idxs = self.list_indexes(client, col1)[0]
         assert len(idxs) == 1
 

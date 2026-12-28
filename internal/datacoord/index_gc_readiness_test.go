@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"sort"
+	"strconv"
 	"sync"
 	"testing"
 
@@ -41,7 +42,7 @@ import (
 // Embed the catalog interface so this fixture implements only the persistence
 // operations exercised here. Every persisted task is cloned, including reloads.
 type indexGCReadinessCatalog struct {
-	metastore.DataCoordCatalog
+	metastore.GenericCatalog
 	mu           sync.Mutex
 	indexes      []*model.Index
 	stored       map[int64]*model.SegmentIndex
@@ -98,6 +99,54 @@ func (c *indexGCReadinessCatalog) DropSegmentIndex(_ context.Context, _, _, _, b
 	return nil
 }
 
+// List serves indexes and segment indexes through ListIndexes and
+// ListSegmentIndexes.
+func (c *indexGCReadinessCatalog) List(ctx context.Context, t *metastore.ModelType, coordinate []string, _ metastore.ListOptions) (metastore.ListResult, error) {
+	var res metastore.ListResult
+	switch t {
+	case metastore.IndexType:
+		indexes, err := c.ListIndexes(ctx)
+		for _, idx := range indexes {
+			res.Values = append(res.Values, idx)
+		}
+		return res, err
+	case metastore.SegmentIndexType:
+		collectionID, err := strconv.ParseInt(coordinate[0], 10, 64)
+		if err != nil {
+			return res, err
+		}
+		indexes, err := c.ListSegmentIndexes(ctx, collectionID)
+		for _, idx := range indexes {
+			res.Values = append(res.Values, idx)
+		}
+		return res, err
+	}
+	return res, nil
+}
+
+// Update applies segment index saves through AlterSegmentIndexes and
+// segment index deletes through DropSegmentIndex.
+func (c *indexGCReadinessCatalog) Update(ctx context.Context, actions ...metastore.UpdateAction) error {
+	var saves []*model.SegmentIndex
+	for _, action := range actions {
+		segIdx, ok := action.Entry.(*model.SegmentIndex)
+		if !ok {
+			continue
+		}
+		if action.Type == metastore.ActionDelete {
+			if err := c.DropSegmentIndex(ctx, segIdx.CollectionID, segIdx.PartitionID, segIdx.SegmentID, segIdx.BuildID); err != nil {
+				return err
+			}
+			continue
+		}
+		saves = append(saves, segIdx)
+	}
+	if len(saves) == 0 {
+		return nil
+	}
+	return c.AlterSegmentIndexes(ctx, saves)
+}
+
 func newIndexGCReadinessServer(t *testing.T, secondIndex bool) (*Server, *model.Index, *indexGCReadinessCatalog) {
 	t.Helper()
 	s, idx := newIndexReadinessTestServer([]*datapb.SegmentInfo{
@@ -134,7 +183,7 @@ func patchIndexGCReadinessExternalIO(t *testing.T, s *Server, catalog *indexGCRe
 		sort.Slice(indexes, func(i, j int) bool { return indexes[i].IndexID < indexes[j].IndexID })
 		return indexes, map[string]struct{}{"index-artifact": {}}, gc.GcNotBlocked
 	}).Build()
-	files := mockey.Mock((*gc.GarbageCollector).RemoveDroppedSegmentFiles).To(func(_ *gc.GarbageCollector, _ context.Context, _ *meta.SegmentInfo, _ map[string]struct{}) error {
+	files := mockey.Mock((*gc.GarbageCollector).RemoveDroppedSegmentFiles).To(func(_ *gc.GarbageCollector, _ context.Context, _ *meta.SegmentInfo, _ map[string]struct{}, _ func() bool) error {
 		catalog.mu.Lock()
 		catalog.events = append(catalog.events, "files")
 		catalog.mu.Unlock()
@@ -150,7 +199,7 @@ func assertIndexGCReadinessInvalidated(t *testing.T, s *Server, idx *model.Index
 	t.Helper()
 	require.Equal(t, commonpb.IndexState_Unissued, s.indexMeta.GetSegmentIndexState(1, 1, 10).GetState())
 	require.Empty(t, s.indexMeta.GetIndexedSegments(1, []int64{1}, []int64{10}))
-	require.Empty(t, s.indexMeta.GetSegmentIndexes(1, 1))
+	require.Empty(t, s.indexMeta.GetSegmentIndexSummaries(1, 1))
 	require.Nil(t, s.indexMeta.GetSegmentsIndexStates(1, []int64{1})[1][10])
 	require.Len(t, s.indexMeta.GetAllSegmentIndexSummaries(1), 1, "GC retains the durable retry record")
 	require.ElementsMatch(t, []int64{3}, indexServingQueryIDs(s))

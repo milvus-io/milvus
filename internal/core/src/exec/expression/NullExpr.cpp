@@ -84,14 +84,7 @@ PhyNullExpr::Eval(EvalCtx& context, VectorPtr& result) {
             break;
         }
         case DataType::VARCHAR: {
-            if (segment_->type() == SegmentType::Growing &&
-                !storage::MmapManager::GetInstance()
-                     .GetMmapConfig()
-                     .growing_enable_mmap) {
-                result = ExecVisitorImpl<std::string>(input);
-            } else {
-                result = ExecVisitorImpl<std::string_view>(input);
-            }
+            result = ExecVisitorImpl<std::string_view>(input);
             break;
         }
         case DataType::JSON: {
@@ -107,14 +100,7 @@ PhyNullExpr::Eval(EvalCtx& context, VectorPtr& result) {
             break;
         }
         case DataType::GEOMETRY: {
-            if (segment_->type() == SegmentType::Growing &&
-                !storage::MmapManager::GetInstance()
-                     .GetMmapConfig()
-                     .growing_enable_mmap) {
-                result = ExecVisitorImpl<std::string>(input);
-            } else {
-                result = ExecVisitorImpl<std::string_view>(input);
-            }
+            result = ExecVisitorImpl<std::string_view>(input);
             break;
         }
         case DataType::VECTOR_FLOAT:
@@ -133,20 +119,38 @@ PhyNullExpr::Eval(EvalCtx& context, VectorPtr& result) {
     }
 }
 
-void
-PhyNullExpr::DetermineExecPath() {
-    // Element validity is read from raw data; a field without null elements
-    // is not read at all.
-    if (expr_->column_.element_level_ ||
-        IsVectorDataType(expr_->column_.data_type_)) {
-        exec_path_ = ExprExecPath::RawData;
-        return;
+std::optional<ExprIndexRequirement>
+PhyNullExpr::GetIndexRequirement() const {
+    // A field without null elements produces a constant result without
+    // touching raw data or pinning an index. Non-element-level ARRAY stays on
+    // raw data so legacy pre-3.0 BITMAP / HYBRID array artifacts without a
+    // validity sidecar (where RebuildValidity cannot distinguish empty [] from
+    // NULL) keep existing raw-data semantics.
+    if ((expr_->column_.element_level_ && !is_element_nullable_) ||
+        IsVectorDataType(expr_->column_.data_type_) ||
+        expr_->column_.data_type_ == DataType::JSON ||
+        (!expr_->column_.element_level_ &&
+         expr_->column_.data_type_ == DataType::ARRAY)) {
+        return std::nullopt;
     }
 
     auto req = MakeIndexRequirement(RequiredReader::Null);
-    req.value_type = expr_->column_.data_type_;
-    SelectAndCreateIndexReader(req);
-    if (SelectedIndexIsNested()) {
+    req.value_type = expr_->column_.element_level_
+                         ? expr_->column_.element_type_
+                         : expr_->column_.data_type_;
+    return req;
+}
+
+void
+PhyNullExpr::DetermineExecPath() {
+    auto req = GetIndexRequirement();
+    if (!req.has_value()) {
+        exec_path_ = ExprExecPath::RawData;
+        return;
+    }
+    SelectAndCreateIndexReader(*req);
+    if (exec_path_ == ExprExecPath::ScalarIndex &&
+        expr_->column_.element_level_ != SelectedIndexIsNested()) {
         ClearSelectedIndex();
         exec_path_ = ExprExecPath::RawData;
     }
@@ -183,7 +187,7 @@ PhyNullExpr::CanExecuteAllAtOnce() const {
 void
 PhyNullExpr::PrefetchRawData() {
     if (expr_->column_.element_level_) {
-        if (is_element_nullable_) {
+        if (is_element_nullable_ && exec_path_ == ExprExecPath::RawData) {
             SegmentExpr::PrefetchRawData();
         }
         return;
@@ -231,7 +235,8 @@ PhyNullExpr::ExecVectorNull(OffsetVector* input) {
                                                field_id_,
                                                offsets.data(),
                                                offsets.size(),
-                                               TargetBitmapView(valid_res));
+                                               TargetBitmapView(valid_res),
+                                               snapshot_);
         return BuildNullResult(std::move(valid_res));
     }
 
@@ -242,7 +247,8 @@ PhyNullExpr::ExecVectorNull(OffsetVector* input) {
                                          field_id_,
                                          current_data_global_pos_,
                                          batch_size,
-                                         TargetBitmapView(valid_res));
+                                         TargetBitmapView(valid_res),
+                                         snapshot_);
     current_data_global_pos_ += batch_size;
     return BuildNullResult(std::move(valid_res));
 }

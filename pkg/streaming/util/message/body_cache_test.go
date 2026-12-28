@@ -343,7 +343,7 @@ func TestImmutableBodyCacheIdentity(t *testing.T) {
 	clone.overwriteTimeTick(2)
 	require.Same(t, first, MustAsImmutableInsertMessageV1(clone).MustBody())
 	require.EqualValues(t, 2, clone.TimeTick())
-	reconstructed := NewImmutableMesasge(nil, raw.Payload(), raw.Properties().ToRawMap())
+	reconstructed := NewImmutableMesasge(nil, raw.IntoMessageProto().Payload, raw.Properties().ToRawMap())
 	other := MustAsImmutableInsertMessageV1(reconstructed).MustBody()
 	require.NotSame(t, first, other)
 	require.True(t, proto.Equal(first, other))
@@ -365,7 +365,7 @@ func TestImmutableBodyCacheDecodeRetry(t *testing.T) {
 		if calls == 1 {
 			return nil, context.Canceled
 		}
-		return m.payload, nil
+		return m.bodyBytes, nil
 	}).Build()
 	defer patch.UnPatch()
 	body, err := msg.Body(context.Background())
@@ -377,7 +377,7 @@ func TestImmutableBodyCacheDecodeRetry(t *testing.T) {
 	require.Same(t, body, msg.MustBody())
 	require.Equal(t, 2, calls, "failed decoding is retried; a successful decoding is reused")
 	patch.UnPatch()
-	corrupted := MustAsImmutableInsertMessageV1(NewImmutableMesasge(nil, []byte{0xff}, raw.Properties().ToRawMap()))
+	corrupted := MustAsImmutableInsertMessageV1(NewImmutableMesasge(nil, appendHeaderTrailer([]byte{0xff}, messageParts(raw).headerBytes), raw.Properties().ToRawMap()))
 	body, err = corrupted.Body(context.Background())
 	require.ErrorIs(t, err, ErrMalformedBody)
 	require.Nil(t, body)
@@ -397,7 +397,7 @@ func TestImmutableBodyCacheDecryptsOnce(t *testing.T) {
 	defer getCipher.UnPatch()
 	getDecryptor := mockey.Mock((*mockCipher).GetDecryptor).Return(&mockDecryptor{}, nil).Build()
 	defer getDecryptor.UnPatch()
-	raw := NewImmutableMesasge(nil, []byte("encrypted WAL payload"), properties)
+	raw := NewImmutableMesasge(nil, appendHeaderTrailer([]byte("encrypted WAL payload"), messageParts(mutable).headerBytes), properties)
 	first := MustAsImmutableInsertMessageV1(raw).MustBody()
 	require.EqualValues(t, 7, first.NumRows)
 	require.Same(t, first, MustAsImmutableInsertMessageV1(raw).MustBody())
@@ -575,7 +575,7 @@ func TestImmutableBodyAccountsInputWireSize(t *testing.T) {
 	// Repeated singular fields are valid protobuf, but occupy more wire bytes
 	// than proto.Size of the decoded message. Charge the bytes actually decoded.
 	payload := append(append([]byte(nil), mutable.Payload()...), mutable.Payload()...)
-	raw := NewImmutableMesasge(nil, payload, mutable.Properties().ToRawMap()).(*immutableMessageImpl)
+	raw := NewImmutableMesasge(nil, appendHeaderTrailer(payload[:len(payload):len(payload)], messageParts(mutable).headerBytes), mutable.Properties().ToRawMap()).(*immutableMessageImpl)
 	body := MustAsImmutableInsertMessageV1(raw).MustBody()
 	require.EqualValues(t, 7, body.NumRows)
 	m := globalBodyCache()

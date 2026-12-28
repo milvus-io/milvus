@@ -2,8 +2,6 @@ package dependency
 
 import (
 	"context"
-	"os"
-	"path/filepath"
 
 	"github.com/cockroachdb/errors"
 
@@ -33,26 +31,16 @@ type mqEnable struct {
 	Woodpecker bool
 }
 
-// DefaultFactory is a factory that produces instances of storage.ChunkManager and message queue.
+// DefaultFactory creates persistent storage chunk managers.
 type DefaultFactory struct {
 	standAlone          bool
 	chunkManagerFactory storage.Factory
-	msgStreamFactory    msgstream.Factory
-}
-
-// testRocksmqPath returns a unique temporary path for RocksMQ in tests.
-// This avoids RocksDB LOCK file conflicts when multiple test packages run in parallel.
-func testRocksmqPath() string {
-	dir, _ := os.MkdirTemp("", "milvus_ut_rocksmq_*")
-	return filepath.Join(dir, "rdb_data")
 }
 
 // Only for test
 func NewDefaultFactory(standAlone bool) *DefaultFactory {
-	params := paramtable.Get()
 	return &DefaultFactory{
-		standAlone:       standAlone,
-		msgStreamFactory: msgstream.NewRocksmqFactory(testRocksmqPath(), &params.ServiceParam),
+		standAlone: standAlone,
 		chunkManagerFactory: storage.NewChunkManagerFactory("local",
 			objectstorage.RootPath("/tmp/milvus")),
 	}
@@ -62,7 +50,6 @@ func NewDefaultFactory(standAlone bool) *DefaultFactory {
 func MockDefaultFactory(standAlone bool, params *paramtable.ComponentParam) *DefaultFactory {
 	return &DefaultFactory{
 		standAlone:          standAlone,
-		msgStreamFactory:    msgstream.NewRocksmqFactory(testRocksmqPath(), &params.ServiceParam),
 		chunkManagerFactory: storage.NewChunkManagerFactoryWithParam(params),
 	}
 }
@@ -73,44 +60,19 @@ func NewFactory(standAlone bool) *DefaultFactory {
 	return &DefaultFactory{standAlone: standAlone}
 }
 
-// Init create a msg factory(TODO only support one mq at the same time.)
-// In order to guarantee backward compatibility of config file, we still support multiple mq configs.
-// The initialization of MQ follows the following rules, if the mq.type is default.
-// 1. standalone(local) mode: rocksmq(default) > Pulsar > Kafka
-// 2. cluster mode:  Pulsar(default) > Kafka (rocksmq is unsupported in cluster mode)
+// Init configures persistent storage and registers the selected MQ backend.
 func (f *DefaultFactory) Init(params *paramtable.ComponentParam) {
 	// skip if using default factory
-	if f.msgStreamFactory != nil {
+	if f.chunkManagerFactory != nil {
 		return
 	}
 
 	f.chunkManagerFactory = storage.NewChunkManagerFactoryWithParam(params)
 
-	// initialize mq client or embedded mq.
-	if err := f.initMQ(f.standAlone, params); err != nil {
-		panic(err)
-	}
-}
-
-func (f *DefaultFactory) initMQ(standalone bool, params *paramtable.ComponentParam) error {
-	mqType := mustSelectMQType(standalone, params.MQCfg.Type.GetValue(), mqEnable{params.RocksmqEnable(), params.PulsarEnable(), params.KafkaEnable(), params.WoodpeckerEnable()})
+	// Publish the selected backend for observability. RocksMQ is opened by its WAL builder.
+	mqType := mustSelectMQType(f.standAlone, params.MQCfg.Type.GetValue(), mqEnable{params.RocksmqEnable(), params.PulsarEnable(), params.KafkaEnable(), params.WoodpeckerEnable()})
+	mlog.Info(context.TODO(), "try to init mq", mlog.Bool("standalone", f.standAlone), mlog.String("mqType", mqType))
 	metrics.RegisterMQType(mqType)
-	mlog.Info(context.TODO(), "try to init mq", mlog.Bool("standalone", standalone), mlog.String("mqType", mqType))
-
-	switch mqType {
-	case mqTypeRocksmq:
-		f.msgStreamFactory = msgstream.NewRocksmqFactory(params.RocksmqCfg.Path.GetValue(), &params.ServiceParam)
-	case mqTypePulsar:
-		f.msgStreamFactory = msgstream.NewPmsFactory(&params.ServiceParam)
-	case mqTypeKafka:
-		f.msgStreamFactory = msgstream.NewKmsFactory(&params.ServiceParam)
-	case mqTypeWoodpecker:
-		f.msgStreamFactory = msgstream.NewWpmsFactory(&params.ServiceParam)
-	}
-	if f.msgStreamFactory == nil {
-		return merr.WrapErrServiceInternalMsg("failed to create MQ: check the milvus log for initialization failures")
-	}
-	return nil
 }
 
 // Select valid mq if mq type is default.
@@ -151,24 +113,11 @@ func validateMQType(standalone bool, mqType string) error {
 	return nil
 }
 
-func (f *DefaultFactory) NewMsgStream(ctx context.Context) (msgstream.MsgStream, error) {
-	return f.msgStreamFactory.NewMsgStream(ctx)
-}
-
-func (f *DefaultFactory) NewTtMsgStream(ctx context.Context) (msgstream.MsgStream, error) {
-	return f.msgStreamFactory.NewTtMsgStream(ctx)
-}
-
-func (f *DefaultFactory) NewMsgStreamDisposer(ctx context.Context) func([]string, string) error {
-	return f.msgStreamFactory.NewMsgStreamDisposer(ctx)
-}
-
 func (f *DefaultFactory) NewPersistentStorageChunkManager(ctx context.Context) (storage.ChunkManager, error) {
 	return f.chunkManagerFactory.NewPersistentStorageChunkManager(ctx)
 }
 
 type Factory interface {
-	msgstream.Factory
 	Init(p *paramtable.ComponentParam)
 	NewPersistentStorageChunkManager(ctx context.Context) (storage.ChunkManager, error)
 }

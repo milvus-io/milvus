@@ -57,8 +57,8 @@ ln -sf /usr/bin/automake-1.16 /usr/bin/automake-1.15
 curl -fsSL "https://cmake.org/files/v3.27/cmake-3.27.5-linux-$(uname -m).tar.gz" \
   | tar --strip-components=1 -xz -C /usr/local
 
-python3 -m pip install --break-system-packages conan==2.25.1 \
-  || python3 -m pip install conan==2.25.1
+python3 -m pip install --break-system-packages conan==2.33.0 \
+  || python3 -m pip install conan==2.33.0
 conan profile detect --force
 conan remote add default-conan-local2 \
   https://milvus01.jfrog.io/artifactory/api/conan/default-conan-local2 \

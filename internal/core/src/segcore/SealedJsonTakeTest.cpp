@@ -48,9 +48,8 @@ class JsonTakeColumn : public Base {
 
     mutable int take_calls = 0;
 
-    ChunkedColumnInterface::TakeResultPtr
-    Take(OpContext* ctx,
-         ChunkedColumnInterface::TakeOptions options) const override {
+    ColumnInterface::TakeResultPtr
+    Take(OpContext* ctx, ColumnInterface::TakeOptions options) const override {
         ++take_calls;
         EXPECT_EQ(options.pin_policy, TakePinPolicy::Batch);
         return Base::Take(ctx, std::move(options));
@@ -125,15 +124,8 @@ class SealedJsonTakeTest
                 ASSERT_TRUE(writer->Flush().ok());
                 auto closed = writer->Close();
                 ASSERT_TRUE(closed.ok()) << closed.status().ToString();
-                const auto file = std::move(closed).ValueOrDie();
-                VortexColumn::FileInfo info;
+                auto info = std::move(closed).ValueOrDie();
                 info.path = path;
-                info.start_index = start;
-                info.end_index = start + 4;
-                info.file_size = file.Get<uint64_t>(
-                    milvus_storage::api::kPropertyFileSize, 0);
-                info.footer_size = file.Get<uint64_t>(
-                    milvus_storage::api::kPropertyFooterSize, 0);
                 files.push_back(std::move(info));
             } else {
                 auto chunk = create_chunk(meta, {array}, false);
@@ -175,12 +167,8 @@ class SealedJsonTakeTest
                 1,
                 CacheWarmupPolicy::CacheWarmupPolicy_Disable,
                 nullptr);
-            column_ =
-                std::make_shared<VortexColumn>(field_,
-                                               meta,
-                                               std::to_string(field_.get()),
-                                               properties,
-                                               std::move(group));
+            column_ = std::make_shared<VortexColumn>(
+                field_, meta, std::to_string(field_.get()), std::move(group));
         }
         segment_ = std::make_unique<ChunkedSegmentSealedImpl>(
             schema_, nullptr, SegcoreConfig::default_config(), 710201);
@@ -251,7 +239,7 @@ class SealedJsonTakeTest
     std::vector<std::string> values_;
     std::filesystem::path dir_;
     std::shared_ptr<ChunkedColumnGroup> group_;
-    std::shared_ptr<ChunkedColumnInterface> column_;
+    std::shared_ptr<ChunkStorage> column_;
     std::unique_ptr<ChunkedSegmentSealedImpl> segment_;
 };
 

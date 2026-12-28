@@ -122,13 +122,13 @@ func TestStatsCreateTextIndexUsesActualFileResourceMode(t *testing.T) {
 			taskManager.LoadOrStoreStatsTask(req.GetClusterID(), req.GetTaskID(), attempt)
 			task := NewStatsTask(ctx, cancel, req, taskManager, attempt, nil, nil, taskcommon.Resource{})
 
-			err := task.createTextIndex(ctx, req.GetStorageConfig(), 1, 2, 3, 1, 1, req.GetInsertLogs())
+			err := task.createTextIndex(ctx, task.fieldIndexBuild(), nil)
 			require.NoError(t, err)
 			require.NotNil(t, captured)
 			require.Equal(t, testCase.expectDownloads, manager.downloads)
 			require.Equal(t, testCase.expectDownloads, manager.releases)
 			if testCase.expectExtraInfo {
-				require.JSONEq(t, `{"resource_map":{"dict":7},"storage_name":"storage-root"}`, captured.GetAnalyzerExtraInfo())
+				require.JSONEq(t, `{"resource_map":{"dict":7},"storage_name":"storage-root","check_file_access":false}`, captured.GetAnalyzerExtraInfo())
 			} else {
 				require.Empty(t, captured.GetAnalyzerExtraInfo())
 			}

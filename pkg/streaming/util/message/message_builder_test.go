@@ -31,7 +31,7 @@ func TestMessage(t *testing.T) {
 	assert.Equal(t, "value", v)
 	assert.True(t, ok)
 	assert.Equal(t, message.MessageTypeTimeTick, mutableMessage.MessageType())
-	assert.Equal(t, 31, mutableMessage.EstimateSize())
+	assert.Equal(t, 37, mutableMessage.EstimateSize())
 	mutableMessage.WithTimeTick(123)
 	mutableMessage.WithBarrierTimeTick(456)
 	mutableMessage.WithWALTerm(1)

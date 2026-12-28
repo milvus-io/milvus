@@ -49,11 +49,22 @@ class ReduceHelper {
         Initialize();
     }
 
+    virtual ~ReduceHelper() = default;
+
     // PreReduce prepares per-segment SearchResults for the Go-based reduce
     // pipeline: filter invalid rows, optionally apply Global Refine
     // (truncate + refine), and fill primary keys.
     virtual void
     PreReduce();
+
+    // Selects candidates across this worker's segments and compacts the results.
+    // The caller retains the individual results across scheduler stages.
+    bool
+    SelectRefineCandidates();
+
+    // Complete an already selected result in a single segment execution slot.
+    void
+    FinishRefineSegment();
 
     int64_t
     GetAllSearchCount() const {

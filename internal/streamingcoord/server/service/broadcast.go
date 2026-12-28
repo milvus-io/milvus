@@ -8,6 +8,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/broadcast"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/resource"
+	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
@@ -42,6 +43,13 @@ type broadcastServceImpl struct{}
 // to ensure proper validation and job creation.
 func (s *broadcastServceImpl) Broadcast(ctx context.Context, req *streamingpb.BroadcastRequest) (*streamingpb.BroadcastResponse, error) {
 	msg := message.NewBroadcastMutableMessageBeforeAppend(req.Message.Payload, req.Message.Properties)
+
+	if message.IsChunkedPayload(msg) {
+		return nil, status.NewInvalidArgument("unexpected physical WAL chunk")
+	}
+	if err := message.ValidateMessageFrame(msg); err != nil {
+		return nil, status.NewInvalidArgument("%s", err)
+	}
 
 	// Check if this is an import message from old proxy
 	// If so, forward to DataCoord.ImportV2 for proper handling
@@ -157,8 +165,38 @@ func (s *broadcastServceImpl) Ack(ctx context.Context, req *streamingpb.Broadcas
 		message.MustUnmarshalMessageID(req.Message.Id),
 		req.Message.Payload,
 		req.Message.Properties,
-	)); err != nil {
+	), req.GetExtra()); err != nil {
 		return nil, err
 	}
 	return &streamingpb.BroadcastAckResponse{}, nil
+}
+
+// Observe validates the entire batch before registering any WAL copies.
+func (s *broadcastServceImpl) Observe(ctx context.Context, req *streamingpb.BroadcastObserveRequest) (*streamingpb.BroadcastObserveResponse, error) {
+	if len(req.GetMessages()) == 0 {
+		return &streamingpb.BroadcastObserveResponse{}, nil
+	}
+	msgs := make([]message.ImmutableMessage, len(req.Messages))
+	for i, wire := range req.Messages {
+		if wire == nil {
+			return nil, status.NewInvalidArgument("missing observation message at index %d", i)
+		}
+		id, err := message.UnmarshalMessageID(wire.Id)
+		if err != nil {
+			return nil, status.NewInvalidArgument("invalid observation message ID at index %d", i)
+		}
+		msgs[i] = message.NewImmutableMesasge(id, wire.Payload, wire.Properties)
+		if msgs[i].BroadcastHeader() == nil {
+			return nil, status.NewInvalidArgument("missing broadcast header at index %d", i)
+		}
+	}
+	broadcaster, err := broadcast.GetWithContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	ctx = context.WithoutCancel(ctx)
+	if err := broadcaster.Observe(ctx, msgs...); err != nil {
+		return nil, err
+	}
+	return &streamingpb.BroadcastObserveResponse{}, nil
 }

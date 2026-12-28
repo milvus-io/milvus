@@ -40,13 +40,7 @@ type VersionedStreamingNodeAssignments struct {
 	StreamingVersion      *streamingpb.StreamingVersion
 	Version               typeutil.VersionInt64Pair
 	Assignments           map[int64]StreamingNodeAssignment
-	CChannel              *streamingpb.CChannelAssignment
 	ReplicateConfigHelper *replicateutil.ConfigHelper
-}
-
-// PChannelOfCChannel returns the pchannel of the cchannel.
-func (v *VersionedStreamingNodeAssignments) PChannelOfCChannel() string {
-	return v.CChannel.Meta.Pchannel
 }
 
 // StreamingNodeAssignment is the relation between server and channels.

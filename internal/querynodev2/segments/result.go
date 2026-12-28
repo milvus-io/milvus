@@ -27,6 +27,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/featureusage"
 	"github.com/milvus-io/milvus/internal/util/reduce"
+	"github.com/milvus-io/milvus/internal/util/searchutil/hitlocation"
 	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
@@ -88,6 +89,11 @@ func ReduceSearchResults(ctx context.Context, results []*internalpb.SearchResult
 	mlog.Debug(ctx, "shard leader get valid search results", mlog.Int("numbers", len(searchResultData)))
 
 	for i, sData := range searchResultData {
+		normalized, err := reduce.NormalizeSearchResultTopks(sData, info.GetNq())
+		if err != nil {
+			return nil, merr.Wrapf(err, "decode worker search result %d", i)
+		}
+		searchResultData[i] = normalized
 		mlog.Debug(ctx, "reduceSearchResultData",
 			mlog.Int("result No.", i),
 			mlog.Int64("nq", sData.NumQueries),
@@ -96,7 +102,19 @@ func ReduceSearchResults(ctx context.Context, results []*internalpb.SearchResult
 			mlog.Int("fieldsData.len", len(sData.FieldsData)))
 	}
 
-	searchReduce := InitSearchReducer(info)
+	var selected hitlocation.Builder
+	var selectRow func(int, int64)
+	for i, result := range results {
+		if result.HitLocations != nil {
+			if err := hitlocation.Validate(result.HitLocations, len(searchResultData[i].Scores)); err != nil {
+				return nil, err
+			}
+			if selectRow == nil {
+				selectRow = func(source int, row int64) { selected.Append(results[source].HitLocations, row) }
+			}
+		}
+	}
+	searchReduce := searchReducerWithSelection(info, selectRow)
 	reducedResultData, err := searchReduce.ReduceSearchResultData(ctx, searchResultData, info)
 	if err != nil {
 		mlog.Warn(ctx, "shard leader reduce errors", mlog.Err(err))
@@ -107,6 +125,8 @@ func ReduceSearchResults(ctx context.Context, results []*internalpb.SearchResult
 		mlog.Warn(ctx, "shard leader encode search result errors", mlog.Err(err))
 		return nil, err
 	}
+
+	searchResults.HitLocations = selected.Locations()
 
 	requestCosts := lo.FilterMap(results, func(result *internalpb.SearchResults, _ int) (*internalpb.CostAggregation, bool) {
 		// delegator node won't be used to load sealed segment if stream node is enabled
@@ -161,6 +181,7 @@ func ReduceAdvancedSearchResults(ctx context.Context, results []*internalpb.Sear
 		// we just append here, no need to split subResult and reduce
 		// defer this reduction to proxy
 		subResult := &internalpb.SubSearchResults{
+			HitLocations:   result.HitLocations,
 			MetricType:     result.GetMetricType(),
 			NumQueries:     result.GetNumQueries(),
 			TopK:           result.GetTopK(),
@@ -234,9 +255,9 @@ func SelectSearchResultData(dataArray []*schemapb.SearchResultData, resultOffset
 				// A bad case happens where knowhere returns distance == +/-maxFloat32
 				// by mistake.
 				mlog.Warn(context.TODO(), "a bad distance is found, something is wrong here!", mlog.Float32("score", distance))
-			} else if typeutil.ComparePK(
-				typeutil.GetPK(dataArray[i].GetIds(), idx),
-				typeutil.GetPK(dataArray[sel].GetIds(), resultDataIdx)) {
+			} else if typeutil.CompareSearchResultTieKey(
+				dataArray[i], idx,
+				dataArray[sel], resultDataIdx) {
 				sel = i
 				maxDistance = distance
 				resultDataIdx = idx

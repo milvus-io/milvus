@@ -66,44 +66,6 @@ class SkipIndex;
 
 namespace exec {
 template <typename T>
-bool
-PhyUnaryRangeFilterExpr::CanUseIndexForArray() {
-    return selected_index_entry_.has_value() &&
-           selected_index_entry_->family != "hybrid" &&
-           selected_index_entry_->family != "bitmap";
-}
-
-template <>
-bool
-PhyUnaryRangeFilterExpr::CanUseIndexForArray<milvus::Array>() {
-    // Selection already fixed one exact entry; only check family compatibility.
-    switch (expr_->column_.element_type_) {
-        case DataType::BOOL:
-            return CanUseIndexForArray<bool>();
-        case DataType::INT8:
-            return CanUseIndexForArray<int8_t>();
-        case DataType::INT16:
-            return CanUseIndexForArray<int16_t>();
-        case DataType::INT32:
-            return CanUseIndexForArray<int32_t>();
-        case DataType::INT64:
-            return CanUseIndexForArray<int64_t>();
-        case DataType::FLOAT:
-        case DataType::DOUBLE:
-            // not accurate on floating point number, rollback to bruteforce.
-            return false;
-        case DataType::VARCHAR:
-        case DataType::STRING:
-            return CanUseIndexForArray<std::string_view>();
-        default:
-            ThrowInfo(UnexpectedError,
-                      "unsupported element type when execute array "
-                      "equal for index: {}",
-                      expr_->column_.element_type_);
-    }
-}
-
-template <typename T>
 VectorPtr
 PhyUnaryRangeFilterExpr::ExecRangeVisitorImplArrayForIndex(EvalCtx& context) {
     return ExecRangeVisitorImplArray<T>(context);
@@ -218,14 +180,7 @@ PhyUnaryRangeFilterExpr::Eval(EvalCtx& context, VectorPtr& result) {
         }
         case DataType::VARCHAR:
         case DataType::TEXT: {
-            if (segment_->type() == SegmentType::Growing &&
-                !storage::MmapManager::GetInstance()
-                     .GetMmapConfig()
-                     .growing_enable_mmap) {
-                result = ExecRangeVisitorImpl<std::string>(context);
-            } else {
-                result = ExecRangeVisitorImpl<std::string_view>(context);
-            }
+            result = ExecRangeVisitorImpl<std::string_view>(context);
             break;
         }
         case DataType::JSON: {
@@ -246,18 +201,15 @@ PhyUnaryRangeFilterExpr::Eval(EvalCtx& context, VectorPtr& result) {
                     case proto::plan::GenericValue::ValCase::kBoolVal:
                         result = ExecRangeVisitorImplForIndex<bool>();
                         break;
-                    case proto::plan::GenericValue::ValCase::kInt64Val:
-                        if (SelectedJsonIndexIsFlat()) {
-                            result = ExecRangeVisitorImplForIndex<int64_t>();
-                        } else {
-                            proto::plan::GenericValue double_val;
-                            double_val.set_float_val(
-                                static_cast<double>(expr_->val_.int64_val()));
-                            value_arg_.SetValue<double>(double_val);
-                            arg_inited_ = true;
-                            result = ExecRangeVisitorImplForIndex<double>();
-                        }
+                    case proto::plan::GenericValue::ValCase::kInt64Val: {
+                        proto::plan::GenericValue double_val;
+                        double_val.set_float_val(
+                            static_cast<double>(expr_->val_.int64_val()));
+                        value_arg_.SetValue<double>(double_val);
+                        arg_inited_ = true;
+                        result = ExecRangeVisitorImplForIndex<double>();
                         break;
+                    }
                     case proto::plan::GenericValue::ValCase::kFloatVal:
                         result = ExecRangeVisitorImplForIndex<double>();
                         break;
@@ -276,8 +228,8 @@ PhyUnaryRangeFilterExpr::Eval(EvalCtx& context, VectorPtr& result) {
                     case proto::plan::GenericValue::ValCase::kInt64Val:
                         if ((has_offset_input_ ||
                              exec_path_ != ExprExecPath::JsonStats) &&
-                            !IsInt64SafeForJsonDoubleIndex(
-                                expr_->val_.int64_val())) {
+                            JsonNumericBoundRequiresPreciseInt64Comparison(
+                                expr_->val_)) {
                             result =
                                 ExecRangeVisitorImplJsonPreciseNumeric(context);
                         } else {
@@ -285,7 +237,15 @@ PhyUnaryRangeFilterExpr::Eval(EvalCtx& context, VectorPtr& result) {
                         }
                         break;
                     case proto::plan::GenericValue::ValCase::kFloatVal:
-                        result = ExecRangeVisitorImplJson<double>(context);
+                        if ((has_offset_input_ ||
+                             exec_path_ != ExprExecPath::JsonStats) &&
+                            JsonNumericBoundRequiresPreciseInt64Comparison(
+                                expr_->val_)) {
+                            result =
+                                ExecRangeVisitorImplJsonPreciseNumeric(context);
+                        } else {
+                            result = ExecRangeVisitorImplJson<double>(context);
+                        }
                         break;
                     case proto::plan::GenericValue::ValCase::kStringVal:
                         result = ExecRangeVisitorImplJson<std::string>(context);
@@ -385,29 +345,26 @@ PhyUnaryRangeFilterExpr::ExecRangeVisitorImplJsonPreciseNumeric(
             processed_cursor += size;
             return;
         }
-        const bool has_bitmap_input = !bitmap_input.empty();
-        for (int i = 0; i < size; ++i) {
+        ForEachActiveRow(bitmap_input, processed_cursor, size, [&](int i) {
             auto offset = i;
             if constexpr (filter_type == FilterType::random) {
                 offset = offsets ? offsets[i] : i;
             }
             if (valid_data && !valid_data[offset]) {
                 res[i] = valid_res[i] = false;
-                continue;
-            }
-            if (has_bitmap_input && !bitmap_input[processed_cursor + i]) {
-                continue;
+                return;
             }
 
-            auto number = data[offset].at_numeric(pointer);
-            if (number.error()) {
+            auto number = ExtractJsonNumberWithUint64DoubleFallback(
+                data[offset], pointer);
+            if (!number.has_value()) {
                 res[i] = valid_res[i] = false;
-                continue;
+                return;
             }
-            auto comparison = CompareJsonNumberToBound(number.value(), bound);
+            auto comparison = CompareExtractedJsonNumberToBound(*number, bound);
             res[i] = comparison.has_value() &&
                      JsonNumberMatchesOp(*comparison, op_type);
-        }
+        });
         processed_cursor += size;
     };
 
@@ -416,7 +373,7 @@ PhyUnaryRangeFilterExpr::ExecRangeVisitorImplJsonPreciseNumeric(
         processed_size = ProcessDataByOffsets<milvus::Json>(
             execute_sub_batch, std::nullptr_t{}, input, res, valid_res);
     } else {
-        processed_size = ProcessDataChunks<milvus::Json>(
+        processed_size = ProcessDataByScan<milvus::Json>(
             execute_sub_batch, std::nullptr_t{}, res, valid_res);
     }
     AssertInfo(processed_size == real_batch_size,
@@ -728,108 +685,90 @@ PhyUnaryRangeFilterExpr::ExecArrayEqualForIndex(EvalCtx& context,
     }
 
     // cache the result to suit the framework.
-    auto batch_res = ProcessIndexChunksWithRowLevel<ReaderType>(
-        [this, &val, reverse](
-            const index::IScalarPredicateReader<ReaderType>* index_ptr) {
-            boost::container::vector<ReaderType> elems;
-            elems.reserve(val.array_size());
-            for (auto const& element : val.array()) {
-                auto e = GetValueFromProto<ReaderType>(element);
-                if (std::find(elems.begin(), elems.end(), e) == elems.end()) {
-                    elems.push_back(std::move(e));
-                }
+    auto batch_res = ProcessIndexChunksWithRowLevel<
+        ReaderType>([this, &val, reverse](
+                        const index::IScalarPredicateReader<ReaderType>*
+                            index_ptr) {
+        boost::container::vector<ReaderType> elems;
+        elems.reserve(val.array_size());
+        for (auto const& element : val.array()) {
+            auto e = GetValueFromProto<ReaderType>(element);
+            if (std::find(elems.begin(), elems.end(), e) == elems.end()) {
+                elems.push_back(std::move(e));
             }
+        }
 
-            // Convert element hits to candidate rows, then keep is_same_array as exact
-            // verification. TODO: migrate the callback/set path to bitmap query interfaces
-            // and the plan-selected projection constrained by index/contracts/README.md.
-            std::shared_ptr<const IStructElementOffsets> struct_element_offsets;
-            if (selected_element_level_result_) {
-                struct_element_offsets = GetStructElementOffsets(field_id_);
-                AssertInfo(struct_element_offsets != nullptr,
-                           "array offsets are required for nested ARRAY index");
-            }
+        // Convert element hits to candidate rows, then keep is_same_array as exact
+        // verification. TODO: migrate the callback/set path to bitmap query interfaces
+        // and the plan-selected projection constrained by index/contracts/README.md.
+        std::shared_ptr<const IStructElementOffsets> struct_element_offsets;
+        if (selected_element_level_result_) {
+            struct_element_offsets = GetStructElementOffsets(field_id_);
+            AssertInfo(struct_element_offsets != nullptr,
+                       "array offsets are required for nested ARRAY index");
+        }
 
-            auto to_row_offset =
-                [&struct_element_offsets](size_t offset) -> size_t {
-                if (struct_element_offsets == nullptr) {
-                    return offset;
-                }
-                auto [row_id, _] = struct_element_offsets->ElementIDToRowID(
-                    static_cast<int32_t>(offset));
-                return static_cast<size_t>(row_id);
-            };
+        auto to_row_offset =
+            [&struct_element_offsets](size_t offset) -> size_t {
+            if (struct_element_offsets == nullptr) {
+                return offset;
+            }
+            auto [row_id, _] = struct_element_offsets->ElementIDToRowID(
+                static_cast<int32_t>(offset));
+            return static_cast<size_t>(row_id);
+        };
 
-            TargetBitmap candidate_rows(active_count_, true);
-            for (size_t idx = 0; idx < elems.size(); idx++) {
-                auto element_hits = index_ptr->In(1, &elems[idx]);
-                TargetBitmap rows(active_count_, false);
-                for (auto hit = element_hits.find_first(); hit.has_value();
-                     hit = element_hits.find_next(*hit)) {
-                    const auto row_offset = to_row_offset(*hit);
-                    if (row_offset < static_cast<size_t>(active_count_)) {
-                        rows[row_offset] = true;
-                    }
-                }
-                candidate_rows &= rows;
-                if (candidate_rows.count() * 100 <
-                    static_cast<size_t>(active_count_)) {
-                    break;
+        TargetBitmap candidate_rows(active_count_, true);
+        for (size_t idx = 0; idx < elems.size(); idx++) {
+            auto element_hits = index_ptr->In(1, &elems[idx]);
+            TargetBitmap rows(active_count_, false);
+            for (auto hit = element_hits.find_first(); hit.has_value();
+                 hit = element_hits.find_next(*hit)) {
+                const auto row_offset = to_row_offset(*hit);
+                if (row_offset < static_cast<size_t>(active_count_)) {
+                    rows[row_offset] = true;
                 }
             }
-            TargetBitmap res(active_count_, reverse);
-            // The cached post-filter runs once for the complete candidate set.
-            if (candidate_rows.count() == 0) {
-                return res;
+            candidate_rows &= rows;
+            if (candidate_rows.count() * 100 <
+                static_cast<size_t>(active_count_)) {
+                break;
             }
-            if (segment_->is_chunked()) {
-                // Candidate order is immaterial to the result bitmap. Visiting
-                // rows in order lets Raw Take reuse one pin per touched Cell.
-                std::vector<int64_t> offsets;
-                offsets.reserve(candidate_rows.count());
-                for (auto row = candidate_rows.find_first(); row.has_value();
-                     row = candidate_rows.find_next(*row)) {
-                    offsets.push_back(*row);
-                }
-                auto resources = CaptureDataScanResources();
-                const auto& column = resources.first;
-                AssertInfo(column != nullptr,
-                           "ARRAY equality requires a data column");
-                auto take =
-                    column->Take(op_ctx_,
-                                 ChunkedColumnInterface::TakeOptions{
-                                     ChunkedColumnInterface::OffsetView::From(
-                                         offsets.data(), offsets.size()),
-                                     DataTargetType<milvus::ArrayView>(),
-                                     nullptr});
-                AssertInfo(take != nullptr && take->Size() == offsets.size(),
-                           "ARRAY equality requires one value per candidate");
-                const auto items = take->template Access<milvus::ArrayView>();
-                for (int64_t i = 0; i < items.Size(); ++i) {
-                    const auto item = items[i];
-                    // Consume the borrowed view before Take can switch pins;
-                    // GetOwn() would unnecessarily copy the array payloads.
-                    res[offsets[i]] =
-                        item.is_valid &&
-                        (item.value->is_same_array(val) ^ reverse);
-                }
-            } else {
-                auto size_per_chunk = segment_->size_per_chunk();
-                for (auto row = candidate_rows.find_first(); row.has_value();
-                     row = candidate_rows.find_next(*row)) {
-                    const auto candidate = *row;
-                    auto chunk_idx = candidate / size_per_chunk;
-                    auto chunk_offset = candidate % size_per_chunk;
-                    auto pw =
-                        GetChunkData<milvus::ArrayView>(field_id_, chunk_idx);
-                    const auto& chunk = pw.get();
-                    res[candidate] =
-                        chunk.data()[chunk_offset].is_same_array(val) ^ reverse;
-                }
-            }
+        }
+        TargetBitmap res(active_count_, reverse);
+        // The cached post-filter runs once for the complete candidate set.
+        if (candidate_rows.count() == 0) {
             return res;
-        },
-        IndexValidityMode::Default);
+        }
+        // Candidate order is immaterial to the result bitmap. Visiting
+        // rows in order lets Raw Take reuse one pin per touched Cell.
+        std::vector<int64_t> offsets;
+        offsets.reserve(candidate_rows.count());
+        for (auto row = candidate_rows.find_first(); row.has_value();
+             row = candidate_rows.find_next(*row)) {
+            offsets.push_back(*row);
+        }
+        auto resources = CaptureDataScanResources();
+        const auto& column = resources.first;
+        AssertInfo(column != nullptr, "ARRAY equality requires a data column");
+        auto take = column->Take(
+            op_ctx_,
+            ColumnInterface::TakeOptions{ColumnInterface::OffsetView::From(
+                                             offsets.data(), offsets.size()),
+                                         DataTargetType<milvus::ArrayView>(),
+                                         nullptr});
+        AssertInfo(take != nullptr && take->Size() == offsets.size(),
+                   "ARRAY equality requires one value per candidate");
+        const auto items = take->template Access<milvus::ArrayView>();
+        for (int64_t i = 0; i < items.Size(); ++i) {
+            const auto item = items[i];
+            // Consume the borrowed view before Take can switch pins;
+            // GetOwn() would unnecessarily copy the array payloads.
+            res[offsets[i]] =
+                item.is_valid && (item.value->is_same_array(val) ^ reverse);
+        }
+        return res;
+    });
     if (reverse) {
         auto column = std::dynamic_pointer_cast<ColumnVector>(batch_res);
         AssertInfo(column != nullptr && column->IsBitmap(),
@@ -895,33 +834,31 @@ PhyUnaryRangeFilterExpr::ExecRangeVisitorImplJson(EvalCtx& context) {
 // consistent with the Tantivy index and JSON-stats paths.
 // - 'cmp' must reference 'value' (auto-typed as int64_t or double).
 // Missing path and type mismatch are UNKNOWN/NULL under JSON 3VL semantics.
-#define UnaryRangeJSONCompare(cmp)                                     \
-    do {                                                               \
-        if constexpr (std::is_same_v<GetType, int64_t>) {              \
-            auto x_num = data[offset].at_numeric(pointer);             \
-            if (x_num.error()) {                                       \
-                res[i] = valid_res[i] = false;                         \
-                break;                                                 \
-            }                                                          \
-            auto n = x_num.value();                                    \
-            if (n.is_int64()) {                                        \
-                auto value = n.get_int64();                            \
-                res[i] = (cmp);                                        \
-            } else {                                                   \
-                auto value = n.is_uint64()                             \
-                                 ? static_cast<double>(n.get_uint64()) \
-                                 : n.get_double();                     \
-                res[i] = (cmp);                                        \
-            }                                                          \
-        } else {                                                       \
-            auto x = data[offset].template at<GetType>(pointer);       \
-            if (x.error()) {                                           \
-                res[i] = valid_res[i] = false;                         \
-                break;                                                 \
-            }                                                          \
-            auto value = x.value();                                    \
-            res[i] = (cmp);                                            \
-        }                                                              \
+#define UnaryRangeJSONCompare(cmp)                                  \
+    do {                                                            \
+        if constexpr (std::is_same_v<GetType, int64_t>) {           \
+            auto x_num = ExtractJsonNumberWithUint64DoubleFallback( \
+                data[offset], pointer);                             \
+            if (!x_num.has_value()) {                               \
+                res[i] = valid_res[i] = false;                      \
+                break;                                              \
+            }                                                       \
+            if (x_num->is_int64) {                                  \
+                auto value = x_num->int64_val;                      \
+                res[i] = (cmp);                                     \
+            } else {                                                \
+                auto value = x_num->double_val;                     \
+                res[i] = (cmp);                                     \
+            }                                                       \
+        } else {                                                    \
+            auto x = data[offset].template at<GetType>(pointer);    \
+            if (x.error()) {                                        \
+                res[i] = valid_res[i] = false;                      \
+                break;                                              \
+            }                                                       \
+            auto value = x.value();                                 \
+            res[i] = (cmp);                                         \
+        }                                                           \
     } while (false)
 
     int processed_cursor = 0;
@@ -939,195 +876,111 @@ PhyUnaryRangeFilterExpr::ExecRangeVisitorImplJson(EvalCtx& context) {
             processed_cursor += size;
             return;
         }
-        bool has_bitmap_input = !bitmap_input.empty();
+        auto for_each_valid_row = [&](auto&& func) {
+            ForEachActiveRow(bitmap_input, processed_cursor, size, [&](int i) {
+                auto offset = i;
+                if constexpr (filter_type == FilterType::random) {
+                    offset = (offsets) ? offsets[i] : i;
+                }
+                if (valid_data && !valid_data[offset]) {
+                    res[i] = valid_res[i] = false;
+                    return;
+                }
+                func(i, offset);
+            });
+        };
         switch (op_type) {
             case proto::plan::GreaterThan: {
-                for (size_t i = 0; i < size; ++i) {
-                    auto offset = i;
-                    if constexpr (filter_type == FilterType::random) {
-                        offset = (offsets) ? offsets[i] : i;
-                    }
-                    if (valid_data && !valid_data[offset]) {
-                        res[i] = valid_res[i] = false;
-                        continue;
-                    }
-                    if (has_bitmap_input &&
-                        !bitmap_input[i + processed_cursor]) {
-                        continue;
-                    }
+                for_each_valid_row([&](int i, int offset) {
                     if constexpr (std::is_same_v<GetType, proto::plan::Array>) {
                         res[i] = false;
                     } else {
                         UnaryRangeJSONCompare(value > val);
                     }
-                }
+                });
                 break;
             }
             case proto::plan::GreaterEqual: {
-                for (size_t i = 0; i < size; ++i) {
-                    auto offset = i;
-                    if constexpr (filter_type == FilterType::random) {
-                        offset = (offsets) ? offsets[i] : i;
-                    }
-                    if (valid_data && !valid_data[offset]) {
-                        res[i] = valid_res[i] = false;
-                        continue;
-                    }
-                    if (has_bitmap_input &&
-                        !bitmap_input[i + processed_cursor]) {
-                        continue;
-                    }
+                for_each_valid_row([&](int i, int offset) {
                     if constexpr (std::is_same_v<GetType, proto::plan::Array>) {
                         res[i] = false;
                     } else {
                         UnaryRangeJSONCompare(value >= val);
                     }
-                }
+                });
                 break;
             }
             case proto::plan::LessThan: {
-                for (size_t i = 0; i < size; ++i) {
-                    auto offset = i;
-                    if constexpr (filter_type == FilterType::random) {
-                        offset = (offsets) ? offsets[i] : i;
-                    }
-                    if (valid_data && !valid_data[offset]) {
-                        res[i] = valid_res[i] = false;
-                        continue;
-                    }
-                    if (has_bitmap_input &&
-                        !bitmap_input[i + processed_cursor]) {
-                        continue;
-                    }
+                for_each_valid_row([&](int i, int offset) {
                     if constexpr (std::is_same_v<GetType, proto::plan::Array>) {
                         res[i] = false;
                     } else {
                         UnaryRangeJSONCompare(value < val);
                     }
-                }
+                });
                 break;
             }
             case proto::plan::LessEqual: {
-                for (size_t i = 0; i < size; ++i) {
-                    auto offset = i;
-                    if constexpr (filter_type == FilterType::random) {
-                        offset = (offsets) ? offsets[i] : i;
-                    }
-                    if (valid_data && !valid_data[offset]) {
-                        res[i] = valid_res[i] = false;
-                        continue;
-                    }
-                    if (has_bitmap_input &&
-                        !bitmap_input[i + processed_cursor]) {
-                        continue;
-                    }
+                for_each_valid_row([&](int i, int offset) {
                     if constexpr (std::is_same_v<GetType, proto::plan::Array>) {
                         res[i] = false;
                     } else {
                         UnaryRangeJSONCompare(value <= val);
                     }
-                }
+                });
                 break;
             }
             case proto::plan::Equal: {
-                for (size_t i = 0; i < size; ++i) {
-                    auto offset = i;
-                    if constexpr (filter_type == FilterType::random) {
-                        offset = (offsets) ? offsets[i] : i;
-                    }
-                    if (valid_data && !valid_data[offset]) {
-                        res[i] = valid_res[i] = false;
-                        continue;
-                    }
-                    if (has_bitmap_input &&
-                        !bitmap_input[i + processed_cursor]) {
-                        continue;
-                    }
+                for_each_valid_row([&](int i, int offset) {
                     if constexpr (std::is_same_v<GetType, proto::plan::Array>) {
                         auto doc = data[offset].doc();
                         auto array = doc.at_pointer(pointer).get_array();
                         if (array.error()) {
                             res[i] = valid_res[i] = false;
-                            continue;
+                            return;
                         }
                         res[i] = CompareTwoJsonArray(array, val);
                     } else {
                         UnaryRangeJSONCompare(value == val);
                     }
-                }
+                });
                 break;
             }
             case proto::plan::NotEqual: {
-                for (size_t i = 0; i < size; ++i) {
-                    auto offset = i;
-                    if constexpr (filter_type == FilterType::random) {
-                        offset = (offsets) ? offsets[i] : i;
-                    }
-                    if (valid_data && !valid_data[offset]) {
-                        res[i] = valid_res[i] = false;
-                        continue;
-                    }
-                    if (has_bitmap_input &&
-                        !bitmap_input[i + processed_cursor]) {
-                        continue;
-                    }
+                for_each_valid_row([&](int i, int offset) {
                     if constexpr (std::is_same_v<GetType, proto::plan::Array>) {
                         auto doc = data[offset].doc();
                         auto array = doc.at_pointer(pointer).get_array();
                         if (array.error()) {
                             res[i] = valid_res[i] = false;
-                            continue;
+                            return;
                         }
                         res[i] = !CompareTwoJsonArray(array, val);
                     } else {
                         UnaryRangeJSONCompare(value != val);
                     }
-                }
+                });
                 break;
             }
             case proto::plan::InnerMatch:
             case proto::plan::PostfixMatch:
             case proto::plan::PrefixMatch: {
-                for (size_t i = 0; i < size; ++i) {
-                    auto offset = i;
-                    if constexpr (filter_type == FilterType::random) {
-                        offset = (offsets) ? offsets[i] : i;
-                    }
-                    if (valid_data && !valid_data[offset]) {
-                        res[i] = valid_res[i] = false;
-                        continue;
-                    }
-                    if (has_bitmap_input &&
-                        !bitmap_input[i + processed_cursor]) {
-                        continue;
-                    }
+                for_each_valid_row([&](int i, int offset) {
                     if constexpr (std::is_same_v<GetType, proto::plan::Array>) {
                         res[i] = false;
                     } else {
                         UnaryRangeJSONCompare(
                             milvus::query::Match(value, val, op_type));
                     }
-                }
+                });
                 break;
             }
             case proto::plan::Match: {
                 if constexpr (std::is_same_v<ExprValueType, std::string>) {
                     LikePatternMatcher matcher(val);
-                    for (size_t i = 0; i < size; ++i) {
-                        auto offset = i;
-                        if constexpr (filter_type == FilterType::random) {
-                            offset = (offsets) ? offsets[i] : i;
-                        }
-                        if (valid_data && !valid_data[offset]) {
-                            res[i] = valid_res[i] = false;
-                            continue;
-                        }
-                        if (has_bitmap_input &&
-                            !bitmap_input[i + processed_cursor]) {
-                            continue;
-                        }
+                    for_each_valid_row([&](int i, int offset) {
                         UnaryRangeJSONCompare(matcher(value));
-                    }
+                    });
                 } else {
                     ThrowInfo(OpTypeInvalid,
                               "Match operation only supports string type");
@@ -1137,21 +990,9 @@ PhyUnaryRangeFilterExpr::ExecRangeVisitorImplJson(EvalCtx& context) {
             case proto::plan::RegexMatch: {
                 if constexpr (std::is_same_v<ExprValueType, std::string>) {
                     PartialRegexMatcher matcher(val);
-                    for (size_t i = 0; i < size; ++i) {
-                        auto offset = i;
-                        if constexpr (filter_type == FilterType::random) {
-                            offset = (offsets) ? offsets[i] : i;
-                        }
-                        if (valid_data && !valid_data[offset]) {
-                            res[i] = valid_res[i] = false;
-                            continue;
-                        }
-                        if (has_bitmap_input &&
-                            !bitmap_input[i + processed_cursor]) {
-                            continue;
-                        }
+                    for_each_valid_row([&](int i, int offset) {
                         UnaryRangeJSONCompare(matcher(value));
-                    }
+                    });
                 } else {
                     ThrowInfo(OpTypeInvalid,
                               "RegexMatch operation only supports string type");
@@ -1172,7 +1013,7 @@ PhyUnaryRangeFilterExpr::ExecRangeVisitorImplJson(EvalCtx& context) {
             execute_sub_batch, std::nullptr_t{}, input, res, valid_res, val);
 
     } else {
-        processed_size = ProcessDataChunks<milvus::Json>(
+        processed_size = ProcessDataByScan<milvus::Json>(
             execute_sub_batch, std::nullptr_t{}, res, valid_res, val);
     }
     AssertInfo(processed_size == real_batch_size,
@@ -1181,20 +1022,6 @@ PhyUnaryRangeFilterExpr::ExecRangeVisitorImplJson(EvalCtx& context) {
                processed_size,
                real_batch_size);
     return res_vec;
-}
-
-std::pair<std::string, std::string>
-PhyUnaryRangeFilterExpr::SplitAtFirstSlashDigit(std::string input) {
-    // Find pattern /\d+ (slash followed by ASCII digits) without regex
-    // Use explicit ASCII range check to avoid locale-dependent std::isdigit behavior
-    auto is_ascii_digit = [](char c) { return c >= '0' && c <= '9'; };
-    for (size_t i = 0; i < input.size(); ++i) {
-        if (input[i] == '/' && i + 1 < input.size() &&
-            is_ascii_digit(input[i + 1])) {
-            return {input.substr(0, i), input.substr(i)};
-        }
-    }
-    return {input, ""};
 }
 
 template <typename ExprValueType>
@@ -1214,12 +1041,11 @@ PhyUnaryRangeFilterExpr::ExecRangeVisitorImplJsonByStats() {
     } else if (cached_index_chunk_id_ != 0 &&
                segment_->type() == SegmentType::Sealed) {
         auto cache_compute_start = CacheClock::now();
-        auto pointerpath = milvus::Json::pointer(expr_->column_.nested_path_);
-        auto pointerpair = SplitAtFirstSlashDigit(pointerpath);
-        std::string pointer = pointerpair.first;
-        size_t array_index = pointerpair.second.empty()
-                                 ? INVALID_ARRAY_INDEX
-                                 : std::stoi(pointerpair.second);
+        // Integer path components are excluded by CanUseJsonStatsAtInit.
+        // Digit-leading object keys are strings, not array offsets; preserve
+        // the complete escaped JSON pointer for the stats lookup.
+        const auto pointer = milvus::Json::pointer(expr_->column_.nested_path_);
+        const size_t array_index = INVALID_ARRAY_INDEX;
 
         ExprValueType val = GetValueFromProto<ExprValueType>(expr_->val_);
         // for NotEqual: compute Equal and flip the result
@@ -1529,12 +1355,12 @@ template <typename T>
 VectorPtr
 PhyUnaryRangeFilterExpr::ExecRangeVisitorImpl(EvalCtx& context) {
     if (IsTextIndexOpType(expr_->op_type_)) {
-        if (has_offset_input_) {
+        if (has_offset_input_ && !expr_->column_.element_level_) {
             ThrowInfo(
                 OpTypeInvalid,
                 fmt::format("match query does not support iterative filter"));
         }
-        return ExecTextMatch();
+        return ExecTextMatch(context.get_offset_input());
     } else if (CanUseNgramIndex()) {
         auto res = ExecNgramMatch(context);
         // If nullopt is returned, it means the query cannot be
@@ -1609,10 +1435,11 @@ PhyUnaryRangeFilterExpr::ExecRangeVisitorImplForPk(EvalCtx& context) {
         auto op_type = expr_->op_type_;
         PkType pk = value_arg_.GetValue<IndexInnerType>();
         if (op_type == proto::plan::NotEqual) {
-            segment_->pk_range(op_ctx_, proto::plan::Equal, pk, cache_view);
+            segment_->pk_range(
+                op_ctx_, proto::plan::Equal, pk, cache_view, snapshot_);
             cache_view.flip();
         } else {
-            segment_->pk_range(op_ctx_, op_type, pk, cache_view);
+            segment_->pk_range(op_ctx_, op_type, pk, cache_view, snapshot_);
         }
     }
 
@@ -1708,7 +1535,12 @@ PhyUnaryRangeFilterExpr::ExecRangeVisitorImplForIndex() {
         return res;
     };
     const IndexInnerType& val = value_arg_.GetValue<IndexInnerType>();
-    auto res = ProcessIndexChunks<T>(execute_sub_batch, val);
+    const ReaderType point = val;
+    auto res = ProcessIndexChunksImpl<T>(
+        execute_sub_batch,
+        false,
+        op_type == proto::plan::Equal ? &point : nullptr,
+        val);
     AssertInfo(res->size() == real_batch_size,
                "internal error: expr processed rows {} not equal "
                "expect batch size {}",
@@ -1979,39 +1811,28 @@ PhyUnaryRangeFilterExpr::ExecRangeVisitorImplForData(EvalCtx& context) {
         // so not divide data again for the reason that it may reduce performance if the null distribution is scattered
         // but to mask res with valid_data after the batch operation.
         if constexpr (filter_type == FilterType::sequential) {
-            if (bitmap_input.empty()) {
-                ApplyValidMask(valid_data, res, valid_res, size);
-            } else if (valid_data) {
-                for (int i = 0; i < size; i++) {
-                    if (!bitmap_input[i + processed_cursor]) {
-                        continue;
-                    }
-                    if (!valid_data[i]) {
-                        res[i] = valid_res[i] = false;
-                    }
-                }
+            if (valid_data) {
+                ApplyValidMaskForCandidates(valid_data,
+                                            res,
+                                            valid_res,
+                                            size,
+                                            &bitmap_input,
+                                            processed_cursor);
             }
         } else if (valid_data) {
-            for (int i = 0; i < size; i++) {
-                if (!bitmap_input.empty() &&
-                    !bitmap_input[i + processed_cursor]) {
-                    continue;
-                }
+            ForEachActiveRow(bitmap_input, processed_cursor, size, [&](int i) {
                 auto offset = (offsets) ? offsets[i] : i;
                 if (!valid_data[offset]) {
                     res[i] = valid_res[i] = false;
                 }
-            }
+            });
         }
         processed_cursor += size;
     };
 
-    SkipChunkFn skip_index_func;
+    SkipPredicate skip_index_func;
     if (CanUseSkipFilter(is_nullable_, null_rejecting_)) {
-        skip_index_func = [expr_type, val](const FieldSkipMetricsView& view,
-                                           int64_t chunk_id) {
-            return view.CanSkipUnaryRange<T>(chunk_id, expr_type, val);
-        };
+        skip_index_func = FieldSkipMetricsView::UnaryRange<T>(expr_type, val);
     }
 
     int64_t processed_size;
@@ -2032,10 +1853,10 @@ PhyUnaryRangeFilterExpr::ExecRangeVisitorImplForData(EvalCtx& context) {
     } else {
         if (expr_->column_.element_level_) {
             // For element-level filtering without offset input (brute force)
-            processed_size = ProcessDataChunksForElementLevel<T>(
+            processed_size = ProcessElementLevelByScan<T>(
                 execute_sub_batch, skip_index_func, res, valid_res, val);
         } else {
-            processed_size = ProcessDataChunksWithMask<T>(execute_sub_batch,
+            processed_size = ProcessDataByScanWithMask<T>(execute_sub_batch,
                                                           skip_index_func,
                                                           res,
                                                           valid_res,
@@ -2046,53 +1867,23 @@ PhyUnaryRangeFilterExpr::ExecRangeVisitorImplForData(EvalCtx& context) {
     AssertInfo(processed_size == real_batch_size,
                "internal error: expr processed rows {} not equal "
                "expect batch size {}, related params[active_count:{}, "
-               "current_data_chunk:{}, num_data_chunk:{}, current_data_pos:{}]",
+               "segment offset:{}]",
                processed_size,
                real_batch_size,
                active_count_,
-               current_data_chunk_,
-               num_data_chunk_,
-               current_data_chunk_pos_);
+               current_data_global_pos_);
     return res_vec;
 }
 
-std::string
-PhyUnaryRangeFilterExpr::StringLiteralForCostGuard() const {
-    switch (expr_->op_type_) {
-        // Anchored pattern ops, LIKE and regex: FMINDEX's count-first guard
-        // uses the literal to decline degenerate high-hit patterns.
-        // Equality (Equal/IN) is intentionally NOT accelerated by FMINDEX
-        // (the FM reader has no predicate capability), so it needs no literal here.
-        case proto::plan::PrefixMatch:
-        case proto::plan::PostfixMatch:
-        case proto::plan::InnerMatch:
-        case proto::plan::Match:
-        case proto::plan::RegexMatch:
-            return GetValueFromProto<std::string>(expr_->val_);
-        default:
-            return "";
-    }
-}
-
-void
-PhyUnaryRangeFilterExpr::DetermineExecPath() {
+std::optional<ExprIndexRequirement>
+PhyUnaryRangeFilterExpr::GetIndexRequirement() const {
     if (IsTextIndexOpType(expr_->op_type_)) {
         auto req = MakeIndexRequirement(RequiredReader::TextMatch);
-        req.value_type = field_type_;
-        SelectAndCreateIndexReader(req);
-        return;
+        req.value_type = expr_->column_.element_level_
+                             ? expr_->column_.element_type_
+                             : field_type_;
+        return req;
     }
-
-    // PkIndex: use primary key index for compare operations on PK fields.
-    if (is_pk_field_ && IsCompareOp(expr_->op_type_)) {
-        exec_path_ = ExprExecPath::PkIndex;
-        return;
-    }
-
-    // JsonStats is not chosen here: EnsureExecPathDetermined() upgrades a
-    // RawData outcome to JsonStats when the segment has stats for the field,
-    // so a usable JSON path index selected below always wins over the
-    // shredded-column scan.
 
     // JSON array literals are only executable from raw data. Decide this
     // before the base selector pins a JSON index so a cold or failed index
@@ -2100,8 +1891,7 @@ PhyUnaryRangeFilterExpr::DetermineExecPath() {
     if (expr_->column_.data_type_ == DataType::JSON &&
         expr_->val_.val_case() ==
             proto::plan::GenericValue::ValCase::kArrayVal) {
-        exec_path_ = ExprExecPath::RawData;
-        return;
+        return std::nullopt;
     }
 
     auto data_type = expr_->column_.data_type_;
@@ -2110,13 +1900,8 @@ PhyUnaryRangeFilterExpr::DetermineExecPath() {
     }
 
     if (data_type == DataType::JSON &&
-        expr_->op_type_ != proto::plan::OpType::Equal &&
-        expr_->op_type_ != proto::plan::OpType::NotEqual &&
-        expr_->val_.val_case() ==
-            proto::plan::GenericValue::ValCase::kInt64Val &&
-        !IsInt64SafeForJsonDoubleIndex(expr_->val_.int64_val())) {
-        exec_path_ = ExprExecPath::RawData;
-        return;
+        JsonNumericBoundRequiresPreciseInt64Comparison(expr_->val_)) {
+        return std::nullopt;
     }
 
     if (data_type == DataType::ARRAY) {
@@ -2142,9 +1927,7 @@ PhyUnaryRangeFilterExpr::DetermineExecPath() {
                     break;
                 case DataType::FLOAT:
                 case DataType::DOUBLE:
-                    expected_case =
-                        proto::plan::GenericValue::ValCase::kFloatVal;
-                    break;
+                    return false;
                 case DataType::VARCHAR:
                 case DataType::STRING:
                     expected_case =
@@ -2159,14 +1942,16 @@ PhyUnaryRangeFilterExpr::DetermineExecPath() {
                                    return element.val_case() == expected_case;
                                });
         };
+        // Whole native lists need ArrayValueView. The candidate recheck
+        // only supports ArrayView, so Eval will use the raw scan cursor.
         const auto can_use_array_index =
+            !is_native_list_array_ && has_data_rows_at_init_ &&
             val_case == proto::plan::GenericValue::ValCase::kArrayVal &&
             array.array_size() > 0 && literal_matches_index_type() &&
             (expr_->op_type_ == proto::plan::OpType::Equal ||
              expr_->op_type_ == proto::plan::OpType::NotEqual);
         if (!can_use_array_index) {
-            exec_path_ = ExprExecPath::RawData;
-            return;
+            return std::nullopt;
         }
     }
 
@@ -2176,107 +1961,80 @@ PhyUnaryRangeFilterExpr::DetermineExecPath() {
         expr_->op_type_ == proto::plan::OpType::PostfixMatch ||
         expr_->op_type_ == proto::plan::OpType::InnerMatch ||
         expr_->op_type_ == proto::plan::OpType::RegexMatch;
-    auto req = MakeIndexRequirement(is_pattern ? RequiredReader::Ngram
+    auto req = MakeIndexRequirement(is_pattern ? RequiredReader::PatternMatch
                                                : RequiredReader::Predicate);
+    if (is_pattern) {
+        if (expr_->val_.val_case() !=
+            proto::plan::GenericValue::ValCase::kStringVal) {
+            return std::nullopt;
+        }
+        // The literal decides whether an NGRAM index can serve this query at
+        // all, so selection gets it up front instead of discovering it after a
+        // pin.
+        req.has_pattern = true;
+        req.pattern = expr_->val_.string_val();
+        req.pattern_op = ToIndexPatternOp(expr_->op_type_);
+        req.accepts_candidates = !has_offset_input_ &&
+                                 segment_->type() == SegmentType::Sealed &&
+                                 has_data_rows_at_init_;
+    } else {
+        const auto op = expr_->op_type_;
+        req.is_range = op == proto::plan::OpType::GreaterThan ||
+                       op == proto::plan::OpType::GreaterEqual ||
+                       op == proto::plan::OpType::LessThan ||
+                       op == proto::plan::OpType::LessEqual;
+    }
+    req.is_whole_array =
+        data_type == DataType::ARRAY &&
+        expr_->val_.val_case() == proto::plan::GenericValue::ValCase::kArrayVal;
     req.value_type =
         data_type == DataType::ARRAY
             ? expr_->column_.element_type_
             : (field_type_ == DataType::JSON ? value_type_ : data_type);
-    req.requires_flat_json_index =
-        data_type == DataType::JSON &&
-        expr_->val_.val_case() ==
-            proto::plan::GenericValue::ValCase::kInt64Val &&
-        !IsInt64SafeForJsonDoubleIndex(expr_->val_.int64_val());
-    if (is_pattern && SelectAndCreateIndexReader(req) &&
-        ngram_reader_->CanHandle(GetValueFromProto<std::string>(expr_->val_),
-                                 ToIndexPatternOp(expr_->op_type_))) {
-        return;
-    }
-    if (is_pattern) {
-        ClearSelectedIndex();
-        req.reader = RequiredReader::PatternMatch;
-    }
-    SelectAndCreateIndexReader(req);
-    if (exec_path_ != ExprExecPath::ScalarIndex) {
+    return req;
+}
+
+void
+PhyUnaryRangeFilterExpr::DetermineExecPath() {
+    // PkIndex: use primary key index for compare operations on PK fields.
+    if (!IsTextIndexOpType(expr_->op_type_) && is_pk_field_ &&
+        IsCompareOp(expr_->op_type_)) {
+        exec_path_ = ExprExecPath::PkIndex;
         return;
     }
 
-    // Refine: check if the index supports this specific operation/type.
-    // May downgrade from ScalarIndex to RawData.
-
-    bool can_use = false;
-    switch (data_type) {
-        case DataType::BOOL:
-            can_use = SegmentExpr::CanUseIndexForOp<bool>(expr_->op_type_);
-            break;
-        case DataType::INT8:
-            can_use = SegmentExpr::CanUseIndexForOp<int8_t>(expr_->op_type_);
-            break;
-        case DataType::INT16:
-            can_use = SegmentExpr::CanUseIndexForOp<int16_t>(expr_->op_type_);
-            break;
-        case DataType::INT32:
-            can_use = SegmentExpr::CanUseIndexForOp<int32_t>(expr_->op_type_);
-            break;
-        case DataType::INT64:
-        case DataType::TIMESTAMPTZ:
-            can_use = SegmentExpr::CanUseIndexForOp<int64_t>(expr_->op_type_);
-            break;
-        case DataType::FLOAT:
-            can_use = SegmentExpr::CanUseIndexForOp<float>(expr_->op_type_);
-            break;
-        case DataType::DOUBLE:
-            can_use = SegmentExpr::CanUseIndexForOp<double>(expr_->op_type_);
-            break;
-        case DataType::VARCHAR:
-        case DataType::TEXT: {
-            can_use = SegmentExpr::CanUseIndexForOp<std::string>(
-                expr_->op_type_, StringLiteralForCostGuard());
-            break;
-        }
-        case DataType::JSON: {
-            const auto val_case = expr_->val_.val_case();
-            auto val_type = FromValCase(val_case);
-            switch (val_type) {
-                case DataType::STRING:
-                case DataType::VARCHAR:
-                    // FMINDEX is VARCHAR-only in this release; JSON string
-                    // paths never carry it, so no cost-guard literal is needed
-                    // here (other JSON string indexes judge on the op alone).
-                    can_use = SegmentExpr::CanUseIndexForOp<std::string>(
-                        expr_->op_type_);
-                    break;
-                default:
-                    can_use = true;
-            }
-            break;
-        }
-        case DataType::ARRAY: {
-            auto val_type = expr_->val_.val_case();
-            switch (val_type) {
-                case proto::plan::GenericValue::ValCase::kArrayVal:
-                    can_use =
-                        expr_->val_.array_val().array_size() > 0 &&
-                        (expr_->op_type_ == proto::plan::OpType::Equal ||
-                         expr_->op_type_ == proto::plan::OpType::NotEqual) &&
-                        CanUseIndexForArray<milvus::Array>();
-                    break;
-                default:
-                    can_use = false;
-            }
-            break;
-        }
-        default:
-            can_use = false;
-    }
-    if (!can_use) {
-        ClearSelectedIndex();
+    // JsonStats is not chosen here: EnsureExecPathDetermined() upgrades a
+    // RawData outcome to JsonStats when the segment has stats for the field,
+    // so a usable JSON path index selected below always wins over the
+    // shredded-column scan.
+    auto req = GetIndexRequirement();
+    if (!req.has_value()) {
         exec_path_ = ExprExecPath::RawData;
+        return;
     }
+    if (req->reader == RequiredReader::TextMatch) {
+        SelectAndCreateIndexReader(*req);
+        return;
+    }
+
+    SelectAndCreateIndexReader(*req, [&]() {
+        if (ngram_reader_ != nullptr) {
+            return (!selected_index_entry_.has_value() ||
+                    selected_index_entry_->params.ngram.min_gram == 0)
+                       ? ngram_reader_->CanHandle(req->pattern, req->pattern_op)
+                       : true;
+        }
+        if (req->has_pattern) {
+            return pattern_reader_ != nullptr &&
+                   pattern_reader_->ShouldUseForOp(req->pattern_op,
+                                                   req->pattern);
+        }
+        return true;
+    });
 }
 
 VectorPtr
-PhyUnaryRangeFilterExpr::ExecTextMatch() {
+PhyUnaryRangeFilterExpr::ExecTextMatch(const OffsetVector* offsets) {
     if (!arg_inited_) {
         value_arg_.SetValue<std::string>(expr_->val_);
         arg_inited_ = true;
@@ -2330,22 +2088,42 @@ PhyUnaryRangeFilterExpr::ExecTextMatch() {
         max_edit_distance = static_cast<uint32_t>(distance);
     }
 
-    auto real_batch_size = GetNextBatchSize();
-    if (real_batch_size == 0) {
+    const bool elements = expr_->column_.element_level_;
+    const auto batch = GetNextRealBatchSize(offsets, elements);
+    if (!batch.has_value()) {
         return nullptr;
     }
+    const auto real_batch_size = *batch;
+    if (auto empty =
+            AdvanceEmptyElementBatch(offsets, elements, real_batch_size)) {
+        return empty;
+    }
+    const auto mapping =
+        elements ? GetStructElementOffsets(field_id_) : nullptr;
+    AssertInfo(!elements || mapping,
+               "missing struct element offsets for text field {}",
+               field_id_.get());
+    const auto position = [&](int64_t row) -> int64_t {
+        return mapping ? mapping->ElementIDRangeOfRow(row).first : row;
+    };
 
     // Cache lookup + full-bitset compute via helper
     if (cached_match_res_ == nullptr) {
-        // Growing text-index visibility can change after commit/reload without
-        // changing active_count_. Only sealed text results are safe to cache
-        // across requests; a null cache segment bypasses both reads and writes.
+        // Shared cache slots contain segment-row bitmaps. The element bitmap
+        // lives on this expression so every batch uses the same pinned result.
+        // A growing text reader may also publish at a fixed active row count.
+        const auto visible_count = position(active_count_);
         const auto* cache_segment =
-            segment_->type() == SegmentType::Sealed ? segment_ : nullptr;
+            !elements && IsResultCacheAllowed() &&
+                    segment_->type() == SegmentType::Sealed
+                ? segment_
+                : nullptr;
+        const ExprCacheFlightOptions flight_options{
+            op_ctx_ ? &op_ctx_->cancellation_token : nullptr};
         auto cached = exec::ExprCacheHelper::GetOrCompute(
             cache_segment,
             snapshot_,
-            [this]() { return this->ToString(); },
+            [this]() { return CacheSignature(); },
             active_count_,
             [&]() -> exec::ExprCacheHelper::ComputeResult {
                 AssertInfo(text_reader_ != nullptr,
@@ -2365,47 +2143,59 @@ PhyUnaryRangeFilterExpr::ExecTextMatch() {
                               "unsupported operator type for match query: {}",
                               op_type);
                 }
-                const auto covered = selected_covered_row_end_;
-                AssertInfo(res.size() >= static_cast<size_t>(covered),
-                           "text index covers {} rows, snapshot requires {}",
-                           res.size(),
-                           covered);
+                if (elements && segment_->type() == SegmentType::Sealed) {
+                    AssertInfo(
+                        res.size() == mapping->GetTotalElementCount(),
+                        "text index has {} documents for {} struct elements",
+                        res.size(),
+                        mapping->GetTotalElementCount());
+                }
+                const auto covered = position(selected_covered_row_end_);
+                AssertInfo(
+                    res.size() >= static_cast<size_t>(covered),
+                    "text index covers {} documents, snapshot requires {}",
+                    res.size(),
+                    covered);
                 res.resize(covered);
                 auto valid_res = null_reader_->IsNotNull();
                 AssertInfo(
                     valid_res.size() >= static_cast<size_t>(covered),
-                    "text null index covers {} rows, snapshot requires {}",
+                    "text null index covers {} documents, snapshot requires {}",
                     valid_res.size(),
                     covered);
                 valid_res.resize(covered);
-                if (covered < active_count_) {
-                    TargetBitmap tail(active_count_ - covered);
+                if (covered < visible_count) {
+                    TargetBitmap tail(visible_count - covered);
                     res.append(tail);
                     valid_res.append(tail);
                 }
                 return {std::move(res), std::move(valid_res)};
             },
             enable_sub_expr_cache_write_,
-            feature_recorder_);
+            feature_recorder_,
+            &flight_options);
         cached_match_res_ = cached.result;
         cached_index_chunk_valid_res_ = cached.valid;
     }
 
-    // When execute_all_at_once_ and result is not shared with cache, move to avoid copy
-    if (execute_all_at_once_ && cached_match_res_.use_count() == 1) {
+    if (offsets != nullptr) {
+        return GatherCachedResultByOffsets(
+            *cached_match_res_, *cached_index_chunk_valid_res_, *offsets);
+    }
+
+    // GetOrCompute returns a private pair. A hit's two aliasing pointers share
+    // its lease owner, so use_count() is not a test for shared bitmap data.
+    if (execute_all_at_once_) {
         MoveCursor();
-        return std::make_shared<ColumnVector>(
-            std::move(*cached_match_res_),
-            std::move(*cached_index_chunk_valid_res_));
+        return ExprCacheHelper::MoveToColumn(cached_match_res_,
+                                             cached_index_chunk_valid_res_);
     }
 
     TargetBitmap result;
     TargetBitmap valid_result;
-    result.append(
-        *cached_match_res_, current_data_global_pos_, real_batch_size);
-    valid_result.append(*cached_index_chunk_valid_res_,
-                        current_data_global_pos_,
-                        real_batch_size);
+    const auto start = position(current_data_global_pos_);
+    result.append(*cached_match_res_, start, real_batch_size);
+    valid_result.append(*cached_index_chunk_valid_res_, start, real_batch_size);
     MoveCursor();
     return std::make_shared<ColumnVector>(std::move(result),
                                           std::move(valid_result));
@@ -2413,11 +2203,7 @@ PhyUnaryRangeFilterExpr::ExecTextMatch() {
 
 bool
 PhyUnaryRangeFilterExpr::CanUseNgramIndex() const {
-    if (ngram_reader_ == nullptr || has_offset_input_) {
-        return false;
-    }
-    auto literal = GetValueFromProto<std::string>(expr_->val_);
-    return ngram_reader_->CanHandle(literal, ToIndexPatternOp(expr_->op_type_));
+    return ngram_reader_ != nullptr && !has_offset_input_;
 }
 
 void
@@ -2476,7 +2262,7 @@ PhyUnaryRangeFilterExpr::ExecuteNgramPhase2(TargetBitmap& candidates,
                 }
             }
         };
-        ProcessDataChunkForRange<std::string_view>(
+        ProcessDataRange<std::string_view>(
             execute_batch, res, segment_offset, batch_size);
     };
     auto apply_json_predicate = [&](auto&& predicate) {
@@ -2491,7 +2277,7 @@ PhyUnaryRangeFilterExpr::ExecuteNgramPhase2(TargetBitmap& candidates,
                 }
             }
         };
-        ProcessDataChunkForRange<milvus::Json>(
+        ProcessDataRange<milvus::Json>(
             execute_batch, res, segment_offset, batch_size);
     };
     std::function<bool(std::string_view)> matches;
@@ -2580,11 +2366,11 @@ PhyUnaryRangeFilterExpr::CanUseFMPatternCandidates() {
     if (segment_->type() != SegmentType::Sealed) {
         return false;
     }
-    // num_data_chunk_ is the construction snapshot. ProcessDataByOffsets on a
+    // Raw field availability is captured at construction. ProcessDataByOffsets on a
     // ScalarIndex cursor with no data chunks routes to the value-lookup
     // reverse lookup, which FMINDEX does not expose (it is a pattern-match /
     // null reader only) -- so the phase-2 recheck needs real field data.
-    if (num_data_chunk_ <= 0) {
+    if (!has_data_rows_at_init_) {
         return false;
     }
     // Phase 1 comes from IPatternMatchReader, phase 2 needs the field's
@@ -2612,7 +2398,7 @@ PhyUnaryRangeFilterExpr::ExecFMPatternCandidates(EvalCtx& context) {
                "FMINDEX pattern path requires a pattern-match and null reader, "
                "field_id: {}",
                field_id_.get());
-    AssertInfo(num_data_chunk_ > 0,
+    AssertInfo(has_data_rows_at_init_,
                "FMINDEX pattern recheck needs sealed VARCHAR field data");
 
     // Phase 1: one segment-level index query, cached for every later batch.
@@ -2665,11 +2451,10 @@ PhyUnaryRangeFilterExpr::ExecFMPatternCandidates(EvalCtx& context) {
 
         OffsetVector offsets;
         offsets.reserve(batch_candidates.count());
-        for (int64_t i = 0; i < real_batch_size; ++i) {
-            if (batch_candidates[i]) {
+        ForEachActiveRow(
+            batch_candidates.view(), 0, real_batch_size, [&](int64_t i) {
                 offsets.push_back(static_cast<int32_t>(segment_offset + i));
-            }
-        }
+            });
 
         TargetBitmap compact(offsets.size(), false);
         TargetBitmap compact_valid(offsets.size(), true);
@@ -2739,11 +2524,6 @@ PhyUnaryRangeFilterExpr::ExecNgramMatch(EvalCtx& context) {
 
     // Phase 1: Execute once for entire segment (no bitmap_input needed)
     if (cached_phase1_res_ == nullptr) {
-        if (!ngram_reader_->CanHandle(literal,
-                                      ToIndexPatternOp(expr_->op_type_))) {
-            return std::nullopt;
-        }
-
         auto total_count = static_cast<size_t>(selected_reader_->Count());
         TargetBitmap candidates(total_count, true);
         ngram_reader_->Candidates(
@@ -2818,17 +2598,10 @@ PhyUnaryRangeFilterExpr::PrefetchRawData() {
             PrefetchRawData<double>();
             break;
         case DataType::VARCHAR:
-            if (segment_->type() == SegmentType::Growing &&
-                !storage::MmapManager::GetInstance()
-                     .GetMmapConfig()
-                     .growing_enable_mmap) {
-                PrefetchRawData<std::string>();
-            } else {
-                PrefetchRawData<std::string_view>();
-            }
+            PrefetchRawData<std::string_view>();
             break;
         default:
-            SegmentExpr::PrefetchRawData(expr_->column_.field_id_);
+            SegmentExpr::PrefetchRawData();
             break;
     }
 }
@@ -2837,7 +2610,7 @@ template <typename T>
 void
 PhyUnaryRangeFilterExpr::PrefetchRawData() {
     if (!CanUseSkipFilter(is_nullable_, null_rejecting_)) {
-        SegmentExpr::PrefetchRawData(field_id_);
+        SegmentExpr::PrefetchRawData();
         return;
     }
     using U =
@@ -2850,16 +2623,8 @@ PhyUnaryRangeFilterExpr::PrefetchRawData() {
 
     auto prefetch = [&](const auto& val) {
         using ValueType = std::decay_t<decltype(val)>;
-        std::vector<int64_t> chunks_may_hit;
-        for (size_t i = RawDataPrefetchStartChunk(); i < num_data_chunk_; i++) {
-            const bool skip =
-                skip_view_.CanSkipUnaryRange<ValueType>(i, op_type, val);
-            if (skip) {
-                continue;
-            }
-            chunks_may_hit.push_back(i);
-        }
-        segment_->prefetch_chunks(op_ctx_, field_id_, chunks_may_hit);
+        SegmentExpr::PrefetchRawData(
+            FieldSkipMetricsView::UnaryRange<ValueType>(op_type, val));
     };
 
     H val = GetValueWithCastNumber<H>(expr_->val_);
@@ -2877,7 +2642,7 @@ PhyUnaryRangeFilterExpr::PrefetchRawData() {
         // exactly what that path will read: all cells, or none.
         if (query::out_of_range<U>(val)) {
             if (is_nullable_ && !expr_->column_.element_level_) {
-                SegmentExpr::PrefetchRawData(field_id_);
+                SegmentExpr::PrefetchRawData();
             }
             return;
         }

@@ -19,13 +19,17 @@ package rootcoord
 import (
 	"context"
 	"fmt"
+	"maps"
 	"math"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/cockroachdb/errors"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
+	dto "github.com/prometheus/client_model/go"
 	"github.com/samber/lo"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
@@ -58,7 +62,7 @@ func TestQuotaCenter(t *testing.T) {
 	paramtable.Init()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	core, err := NewCore(ctx, nil)
+	core, err := NewCore(ctx)
 	assert.NoError(t, err)
 	core.tsoAllocator = newMockTsoAllocator()
 
@@ -765,6 +769,185 @@ func TestQuotaCenter(t *testing.T) {
 		paramtable.Get().Reset(Params.QuotaConfig.QueryNodeMemoryHighWaterLevel.Key)
 	})
 
+	t.Run("test QueryNode average MemoryFactor factors", func(t *testing.T) {
+		meta := mockrootcoord.NewIMetaTable(t)
+		meta.EXPECT().GetCollectionByIDWithMaxTs(mock.Anything, mock.Anything).Return(nil, merr.ErrCollectionNotFound).Maybe()
+		quotaCenter := NewQuotaCenter(pcm, dc, core.tsoAllocator, meta)
+
+		params := paramtable.Get()
+		params.Save(Params.QuotaConfig.QueryNodeMemoryAvgLowWaterLevel.Key, "0.7")
+		params.Save(Params.QuotaConfig.QueryNodeMemoryAvgHighWaterLevel.Key, "0.8")
+		params.Save(Params.QuotaConfig.QueryNodeMemoryLowWaterLevel.Key, "0.9")
+		params.Save(Params.QuotaConfig.QueryNodeMemoryHighWaterLevel.Key, "0.95")
+		defer params.Reset(Params.QuotaConfig.QueryNodeMemoryAvgLowWaterLevel.Key)
+		defer params.Reset(Params.QuotaConfig.QueryNodeMemoryAvgHighWaterLevel.Key)
+		defer params.Reset(Params.QuotaConfig.QueryNodeMemoryLowWaterLevel.Key)
+		defer params.Reset(Params.QuotaConfig.QueryNodeMemoryHighWaterLevel.Key)
+
+		type node struct {
+			used        uint64
+			total       uint64
+			collections []int64
+		}
+		tests := []struct {
+			name     string
+			nodes    []node
+			expected map[int64]float64
+		}{
+			{
+				name:     "below avg low",
+				nodes:    []node{{60, 100, []int64{1}}, {70, 100, []int64{1}}},
+				expected: map[int64]float64{},
+			},
+			{
+				name:     "avg between low and high",
+				nodes:    []node{{70, 100, []int64{1}}, {80, 100, []int64{1}}},
+				expected: map[int64]float64{1: 0.5},
+			},
+			{
+				name:     "avg at high denies writing",
+				nodes:    []node{{75, 100, []int64{1}}, {85, 100, []int64{1}}},
+				expected: map[int64]float64{1: 0},
+			},
+			{
+				name:     "weighted by node memory",
+				nodes:    []node{{50, 100, []int64{1}}, {255, 300, []int64{1}}},
+				expected: map[int64]float64{1: 0.375},
+			},
+			{
+				name:     "per collection nodes",
+				nodes:    []node{{60, 100, []int64{1, 2}}, {90, 100, []int64{2}}},
+				expected: map[int64]float64{2: 0.5},
+			},
+			{
+				name:     "max check wins over avg",
+				nodes:    []node{{20, 100, []int64{1}}, {94, 100, []int64{1}}},
+				expected: map[int64]float64{1: 0.2},
+			},
+			{
+				name:     "avg check wins over max",
+				nodes:    []node{{65, 100, []int64{1}}, {91, 100, []int64{1}}},
+				expected: map[int64]float64{1: 0.2},
+			},
+		}
+		for _, test := range tests {
+			t.Run(test.name, func(t *testing.T) {
+				quotaCenter.queryNodeMetrics = make(map[UniqueID]*metricsinfo.QueryNodeQuotaMetrics)
+				for i, n := range test.nodes {
+					nodeID := UniqueID(i + 1)
+					quotaCenter.queryNodeMetrics[nodeID] = &metricsinfo.QueryNodeQuotaMetrics{
+						Hms: metricsinfo.HardwareMetrics{
+							MemoryUsage: n.used,
+							Memory:      n.total,
+						},
+						Effect: metricsinfo.NodeEffect{
+							NodeID:        nodeID,
+							CollectionIDs: n.collections,
+						},
+					}
+				}
+				quotaCenter.dataNodeMetrics = nil
+				factors := quotaCenter.getMemoryFactor()
+				assert.Equal(t, len(test.expected), len(lo.PickBy(factors, func(_ int64, f float64) bool { return f < 1 })))
+				for collection, expected := range test.expected {
+					assert.InDelta(t, expected, factors[collection], 0.001, "collection %d", collection)
+				}
+			})
+		}
+	})
+
+	t.Run("test memory protection deny scope", func(t *testing.T) {
+		paramtable.Get().Save(Params.QuotaConfig.TtProtectionEnabled.Key, "false")
+		defer paramtable.Get().Reset(Params.QuotaConfig.TtProtectionEnabled.Key)
+		paramtable.Get().Save(Params.QuotaConfig.QueryNodeMemoryLowWaterLevel.Key, "0.8")
+		defer paramtable.Get().Reset(Params.QuotaConfig.QueryNodeMemoryLowWaterLevel.Key)
+		paramtable.Get().Save(Params.QuotaConfig.QueryNodeMemoryHighWaterLevel.Key, "0.9")
+		defer paramtable.Get().Reset(Params.QuotaConfig.QueryNodeMemoryHighWaterLevel.Key)
+
+		// Collections 1, 2 and 3 in db 0 are loaded, collection 4 in db 1 is not.
+		newQuotaCenter := func(t *testing.T, queryNodeMetrics map[UniqueID]*metricsinfo.QueryNodeQuotaMetrics) *QuotaCenter {
+			meta := mockrootcoord.NewIMetaTable(t)
+			meta.EXPECT().GetCollectionByIDWithMaxTs(mock.Anything, mock.Anything).Return(nil, merr.ErrCollectionNotFound).Maybe()
+			meta.EXPECT().GetDatabaseByID(mock.Anything, mock.Anything, mock.Anything).Return(nil, merr.ErrDatabaseNotFound).Maybe()
+			quotaCenter := NewQuotaCenter(pcm, dc, core.tsoAllocator, meta)
+			quotaCenter.writableCollections = map[int64]map[int64][]int64{
+				0: collectionIDToPartitionIDs,
+				1: {4: {}},
+			}
+			meta.EXPECT().ListAllAvailPartitions(mock.Anything).Return(quotaCenter.writableCollections).Maybe()
+			quotaCenter.collectionIDToDBID = collectionIDToDBID
+			quotaCenter.resetAllCurrentRates()
+			quotaCenter.queryNodeMetrics = queryNodeMetrics
+			return quotaCenter
+		}
+		deniedCollections := func(quotaCenter *QuotaCenter) map[int64]commonpb.ErrorCode {
+			denied := make(map[int64]commonpb.ErrorCode)
+			for db, collections := range quotaCenter.writableCollections {
+				for collection := range collections {
+					states := quotaCenter.rateLimiter.GetCollectionLimiters(db, collection).GetQuotaStates()
+					if stateInfo, ok := states.Get(milvuspb.QuotaState_DenyToWrite); ok {
+						denied[collection] = stateInfo.ErrorCode
+					}
+				}
+			}
+			return denied
+		}
+		// Node 1 is over the high water level and loads collection 1.
+		// Node 2 is under the low water level and loads collections 2 and 3.
+		oneNodeOverHighWater := func() map[UniqueID]*metricsinfo.QueryNodeQuotaMetrics {
+			return map[UniqueID]*metricsinfo.QueryNodeQuotaMetrics{
+				1: {
+					Hms:    metricsinfo.HardwareMetrics{MemoryUsage: 95, Memory: 100},
+					Effect: metricsinfo.NodeEffect{NodeID: 1, CollectionIDs: []int64{1}},
+				},
+				2: {
+					Hms:    metricsinfo.HardwareMetrics{MemoryUsage: 10, Memory: 100},
+					Effect: metricsinfo.NodeEffect{NodeID: 2, CollectionIDs: []int64{2, 3}},
+				},
+			}
+		}
+
+		t.Run("deny all loaded collections", func(t *testing.T) {
+			quotaCenter := newQuotaCenter(t, oneNodeOverHighWater())
+			assert.NoError(t, quotaCenter.calculateWriteRates())
+			assert.Equal(t, map[int64]commonpb.ErrorCode{
+				1: commonpb.ErrorCode_MemoryQuotaExhausted,
+				2: commonpb.ErrorCode_MemoryQuotaExhausted,
+				3: commonpb.ErrorCode_MemoryQuotaExhausted,
+			}, deniedCollections(quotaCenter))
+		})
+
+		t.Run("deny only collections on the node when disabled", func(t *testing.T) {
+			paramtable.Get().Save(Params.QuotaConfig.MemProtectionDenyAllLoaded.Key, "false")
+			defer paramtable.Get().Reset(Params.QuotaConfig.MemProtectionDenyAllLoaded.Key)
+			quotaCenter := newQuotaCenter(t, oneNodeOverHighWater())
+			assert.NoError(t, quotaCenter.calculateWriteRates())
+			assert.Equal(t, map[int64]commonpb.ErrorCode{
+				1: commonpb.ErrorCode_MemoryQuotaExhausted,
+			}, deniedCollections(quotaCenter))
+		})
+
+		t.Run("L0 overflow does not deny other loaded collections", func(t *testing.T) {
+			paramtable.Get().Save(Params.QuotaConfig.L0SegmentRowCountProtectionEnabled.Key, "true")
+			defer paramtable.Get().Reset(Params.QuotaConfig.L0SegmentRowCountProtectionEnabled.Key)
+			quotaCenter := newQuotaCenter(t, map[UniqueID]*metricsinfo.QueryNodeQuotaMetrics{
+				1: {
+					Hms:    metricsinfo.HardwareMetrics{MemoryUsage: 10, Memory: 100},
+					Effect: metricsinfo.NodeEffect{NodeID: 1, CollectionIDs: []int64{1, 2, 3}},
+				},
+			})
+			quotaCenter.dataCoordMetrics = &metricsinfo.DataCoordQuotaMetrics{
+				CollectionL0RowCount: map[int64]int64{
+					2: Params.QuotaConfig.L0SegmentRowCountHighWaterLevel.GetAsInt64(),
+				},
+			}
+			assert.NoError(t, quotaCenter.calculateWriteRates())
+			assert.Equal(t, map[int64]commonpb.ErrorCode{
+				2: commonpb.ErrorCode_MemoryQuotaExhausted,
+			}, deniedCollections(quotaCenter))
+		})
+	})
+
 	t.Run("test GrowingSegmentsSize factors", func(t *testing.T) {
 		meta := mockrootcoord.NewIMetaTable(t)
 		meta.EXPECT().GetCollectionByIDWithMaxTs(mock.Anything, mock.Anything).Return(nil, merr.ErrCollectionNotFound).Maybe()
@@ -1187,6 +1370,7 @@ func TestQuotaCenterAggregatesCollectionEntityMetrics(t *testing.T) {
 								NumEntitiesIndexed: 80,
 								IndexName:          "vector-index",
 								FieldID:            100,
+								IsVectorIndex:      true,
 							}},
 						},
 						2: {
@@ -1195,6 +1379,7 @@ func TestQuotaCenterAggregatesCollectionEntityMetrics(t *testing.T) {
 								NumEntitiesIndexed: 160,
 								IndexName:          "vector-index",
 								FieldID:            100,
+								IsVectorIndex:      true,
 							}},
 						},
 					},
@@ -1203,7 +1388,7 @@ func TestQuotaCenterAggregatesCollectionEntityMetrics(t *testing.T) {
 			ConnectedDataNodes: []metricsinfo.DataNodeInfos{{
 				BaseComponentInfos: metricsinfo.BaseComponentInfos{ID: 12},
 				QuotaMetrics: &metricsinfo.DataNodeQuotaMetrics{
-					Effect: metricsinfo.NodeEffect{NodeID: 12, CollectionIDs: []int64{1, 2}},
+					Effect: metricsinfo.NodeEffect{NodeID: 12},
 				},
 			}},
 		},
@@ -1225,6 +1410,7 @@ func TestQuotaCenterAggregatesCollectionEntityMetrics(t *testing.T) {
 
 	quotaCenter := NewQuotaCenter(proxyManager, mixCoord, nil, meta)
 	require.NoError(t, quotaCenter.collectMetrics())
+	assert.Empty(t, quotaCenter.writableCollections)
 	assert.Equal(t, float64(30), testutil.ToFloat64(
 		metrics.RootCoordNumEntities.WithLabelValues(databaseName, metrics.AllLabel, metrics.LoadedLabel)))
 	assert.Equal(t, float64(300), testutil.ToFloat64(
@@ -1232,6 +1418,254 @@ func TestQuotaCenterAggregatesCollectionEntityMetrics(t *testing.T) {
 	assert.Equal(t, float64(240), testutil.ToFloat64(
 		metrics.RootCoordIndexedNumEntities.WithLabelValues(
 			databaseName, metrics.AllLabel, "vector-index", "true")))
+	// Aggregate mode exports no per-collection series, so it must not hold memory
+	// for each collection to track them.
+	assert.Nil(t, quotaCenter.publishedTotals)
+	assert.Nil(t, quotaCenter.publishedIndexes)
+}
+
+func TestQuotaCenterReportsTotalEntityMetricsWithoutDataNodes(t *testing.T) {
+	for _, mode := range []string{metrics.CollectionLevelMetricsModeFull, metrics.CollectionLevelMetricsModeAggregate} {
+		t.Run(mode, func(t *testing.T) {
+			previousMode := metrics.CollectionLevelMetricsMode()
+			metrics.SetCollectionLevelMetricsMode(mode)
+			metrics.RootCoordNumEntities.Reset()
+			t.Cleanup(func() {
+				metrics.SetCollectionLevelMetricsMode(previousMode)
+				metrics.RootCoordNumEntities.Reset()
+				metrics.RootCoordIndexedNumEntities.Reset()
+			})
+
+			const databaseName = "test-db"
+			mixCoord := mocks.NewMixCoord(t)
+			mixCoord.EXPECT().GetQueryCoordTopology(mock.Anything, mock.Anything).
+				Return(&metricsinfo.QueryCoordTopology{}, nil).Once()
+			mixCoord.EXPECT().GetDataCoordTopology(mock.Anything, mock.Anything).
+				Return(&metricsinfo.DataCoordTopology{
+					Cluster: metricsinfo.DataClusterTopology{
+						Self: metricsinfo.DataCoordInfos{
+							CollectionMetrics: &metricsinfo.DataCoordCollectionMetrics{
+								Collections: map[int64]*metricsinfo.DataCoordCollectionInfo{
+									1: {NumEntitiesTotal: 100},
+									2: {NumEntitiesTotal: 0},
+									3: {NumEntitiesTotal: 200},
+								},
+							},
+						},
+					},
+				}, nil).Once()
+			meta := mockrootcoord.NewIMetaTable(t)
+			meta.EXPECT().GetCollectionByIDWithMaxTs(mock.Anything, mock.Anything).
+				RunAndReturn(func(_ context.Context, collectionID int64) (*model.Collection, error) {
+					if collectionID == 3 {
+						return nil, merr.ErrCollectionNotFound
+					}
+					return &model.Collection{
+						DBID:         10,
+						DBName:       databaseName,
+						CollectionID: collectionID,
+						Name:         fmt.Sprintf("collection-%d", collectionID),
+					}, nil
+				}).Times(3)
+			meta.EXPECT().ListDatabases(mock.Anything, mock.Anything).Return(nil, nil).Once()
+
+			quotaCenter := NewQuotaCenter(proxyutil.NewMockProxyClientManager(t), mixCoord, nil, meta)
+			require.NoError(t, quotaCenter.collectMetrics())
+			assert.Empty(t, quotaCenter.writableCollections)
+			if mode == metrics.CollectionLevelMetricsModeAggregate {
+				require.Equal(t, 1, testutil.CollectAndCount(metrics.RootCoordNumEntities))
+				assert.Equal(t, float64(100), testutil.ToFloat64(
+					metrics.RootCoordNumEntities.WithLabelValues(databaseName, metrics.AllLabel, metrics.TotalLabel)))
+			} else {
+				require.Equal(t, 2, testutil.CollectAndCount(metrics.RootCoordNumEntities))
+				assert.Equal(t, float64(100), testutil.ToFloat64(
+					metrics.RootCoordNumEntities.WithLabelValues(databaseName, "collection-1", metrics.TotalLabel)))
+				assert.Zero(t, testutil.ToFloat64(
+					metrics.RootCoordNumEntities.WithLabelValues(databaseName, "collection-2", metrics.TotalLabel)))
+			}
+		})
+	}
+}
+
+// gaugeSeriesForTest returns the exported series of a gauge, keyed by the given
+// labels joined with ",". Series that do not carry all of match are left out.
+func gaugeSeriesForTest(t *testing.T, gauge prometheus.Collector, match map[string]string, keys ...string) map[string]float64 {
+	t.Helper()
+	ch := make(chan prometheus.Metric, 64)
+	go func() {
+		defer close(ch)
+		gauge.Collect(ch)
+	}()
+	series := make(map[string]float64)
+	for metric := range ch {
+		var value dto.Metric
+		require.NoError(t, metric.Write(&value))
+		labels := make(map[string]string)
+		for _, label := range value.GetLabel() {
+			labels[label.GetName()] = label.GetValue()
+		}
+		if lo.EveryBy(lo.Entries(match), func(e lo.Entry[string, string]) bool { return labels[e.Key] == e.Value }) {
+			key := strings.Join(lo.Map(keys, func(key string, _ int) string { return labels[key] }), ",")
+			series[key] = value.GetGauge().GetValue()
+		}
+	}
+	return series
+}
+
+// totalEntitySeries returns the exported total entity gauges by collection.
+func totalEntitySeries(t *testing.T) map[string]float64 {
+	t.Helper()
+	return gaugeSeriesForTest(t, metrics.RootCoordNumEntities, map[string]string{"status": metrics.TotalLabel}, "collection_name")
+}
+
+// indexedEntitySeries returns the exported indexed entity gauges by collection,
+// index and whether it is a vector index.
+func indexedEntitySeries(t *testing.T) map[string]float64 {
+	t.Helper()
+	return gaugeSeriesForTest(t, metrics.RootCoordIndexedNumEntities, nil, "collection_name", "index_name", "is_vector_index")
+}
+
+func resetEntityMetricsForTest(t *testing.T) {
+	t.Helper()
+	reset := func() {
+		metrics.RootCoordNumEntities.Reset()
+		metrics.RootCoordIndexedNumEntities.Reset()
+	}
+	reset()
+	t.Cleanup(reset)
+}
+
+// quotaMetaWithNamesForTest names the collections of quotaMetaForTest c100, c101...
+func quotaMetaWithNamesForTest(collections int) *MetaTable {
+	meta := quotaMetaForTest(collections)
+	for id, coll := range meta.collID2Meta {
+		coll.DBName = "quota"
+		coll.Name = fmt.Sprintf("c%d", id)
+	}
+	return meta
+}
+
+func TestQuotaCenterRemovesStaleEntityMetrics(t *testing.T) {
+	type entities map[int64]*metricsinfo.DataCoordCollectionInfo
+	vectorIndex := func(rows int64) *metricsinfo.DataCoordIndexInfo {
+		return &metricsinfo.DataCoordIndexInfo{IndexName: "vec", IsVectorIndex: true, NumEntitiesIndexed: rows}
+	}
+	scalarIndex := func(rows int64) *metricsinfo.DataCoordIndexInfo {
+		return &metricsinfo.DataCoordIndexInfo{IndexName: "id", NumEntitiesIndexed: rows}
+	}
+	for _, tc := range []struct {
+		name            string
+		change          func(meta *MetaTable, reported entities)
+		err             error
+		expected        map[string]float64
+		expectedIndexed map[string]float64
+	}{
+		{
+			name: "dropped collection",
+			change: func(meta *MetaTable, reported entities) {
+				delete(meta.collID2Meta, 100)
+				delete(reported, 100)
+			},
+			expected:        map[string]float64{"c101": 2000},
+			expectedIndexed: map[string]float64{"c101,vec,true": 1500},
+		},
+		{
+			name: "dropped collection still counted by DataCoord",
+			change: func(meta *MetaTable, _ entities) {
+				delete(meta.collID2Meta, 100)
+			},
+			expected:        map[string]float64{"c101": 2000},
+			expectedIndexed: map[string]float64{"c101,vec,true": 1500},
+		},
+		{
+			name: "renamed collection",
+			change: func(meta *MetaTable, _ entities) {
+				renamed := meta.collID2Meta[100].Clone()
+				renamed.Name = "renamed"
+				meta.collID2Meta[100] = renamed
+			},
+			expected:        map[string]float64{"renamed": 1000, "c101": 2000},
+			expectedIndexed: map[string]float64{"renamed,vec,true": 800, "renamed,id,false": 0, "c101,vec,true": 1500},
+		},
+		{
+			name: "collection without segments left",
+			change: func(_ *MetaTable, reported entities) {
+				delete(reported, 100)
+			},
+			expected:        map[string]float64{"c101": 2000},
+			expectedIndexed: map[string]float64{"c101,vec,true": 1500},
+		},
+		{
+			name: "collection recreated with the same name",
+			change: func(meta *MetaTable, reported entities) {
+				recreated := meta.collID2Meta[100].Clone()
+				recreated.CollectionID = 200
+				delete(meta.collID2Meta, 100)
+				meta.collID2Meta[200] = recreated
+				delete(reported, 100)
+				reported[200] = &metricsinfo.DataCoordCollectionInfo{
+					NumEntitiesTotal: 5, IndexInfo: []*metricsinfo.DataCoordIndexInfo{vectorIndex(3)},
+				}
+			},
+			expected:        map[string]float64{"c100": 5, "c101": 2000},
+			expectedIndexed: map[string]float64{"c100,vec,true": 3, "c101,vec,true": 1500},
+		},
+		{
+			name: "dropped index",
+			change: func(_ *MetaTable, reported entities) {
+				reported[100] = &metricsinfo.DataCoordCollectionInfo{
+					NumEntitiesTotal: 1000, IndexInfo: []*metricsinfo.DataCoordIndexInfo{scalarIndex(1000)},
+				}
+			},
+			expected:        map[string]float64{"c100": 1000, "c101": 2000},
+			expectedIndexed: map[string]float64{"c100,id,false": 1000, "c101,vec,true": 1500},
+		},
+		{
+			name: "failed refresh keeps the last values",
+			change: func(_ *MetaTable, reported entities) {
+				delete(reported, 100)
+			},
+			err:             merr.ErrServiceNotReady,
+			expected:        map[string]float64{"c100": 1000, "c101": 2000},
+			expectedIndexed: map[string]float64{"c100,vec,true": 800, "c100,id,false": 0, "c101,vec,true": 1500},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resetEntityMetricsForTest(t)
+
+			meta := quotaMetaWithNamesForTest(2)
+			reported := entities{
+				100: {NumEntitiesTotal: 1000, IndexInfo: []*metricsinfo.DataCoordIndexInfo{vectorIndex(800), scalarIndex(0)}},
+				101: {NumEntitiesTotal: 2000, IndexInfo: []*metricsinfo.DataCoordIndexInfo{vectorIndex(1500)}},
+			}
+			var topologyErr error
+			mixCoord := mocks.NewMixCoord(t)
+			mixCoord.EXPECT().GetQueryCoordTopology(mock.Anything, mock.Anything).
+				Return(&metricsinfo.QueryCoordTopology{}, nil)
+			mixCoord.EXPECT().GetDataCoordTopology(mock.Anything, mock.Anything).
+				RunAndReturn(func(context.Context, *milvuspb.GetMetricsRequest) (*metricsinfo.DataCoordTopology, error) {
+					return &metricsinfo.DataCoordTopology{
+						Cluster: metricsinfo.DataClusterTopology{
+							Self: metricsinfo.DataCoordInfos{
+								CollectionMetrics: &metricsinfo.DataCoordCollectionMetrics{Collections: maps.Clone(reported)},
+							},
+						},
+					}, topologyErr
+				})
+			quotaCenter := NewQuotaCenter(proxyutil.NewMockProxyClientManager(t), mixCoord, nil, meta)
+			t.Cleanup(quotaCenter.cancel)
+
+			require.NoError(t, quotaCenter.collectMetrics())
+			require.Equal(t, map[string]float64{"c100": 1000, "c101": 2000}, totalEntitySeries(t))
+			require.Equal(t, map[string]float64{"c100,vec,true": 800, "c100,id,false": 0, "c101,vec,true": 1500}, indexedEntitySeries(t))
+
+			tc.change(meta, reported)
+			topologyErr = tc.err
+			require.ErrorIs(t, quotaCenter.collectMetrics(), tc.err)
+			require.Equal(t, tc.expected, totalEntitySeries(t))
+			require.Equal(t, tc.expectedIndexed, indexedEntitySeries(t))
+		})
+	}
 }
 
 func TestQuotaCenterKeepsAggregateEntityMetricsOnFailedRefresh(t *testing.T) {
@@ -1352,7 +1786,7 @@ func (s *QuotaCenterSuite) SetupSuite() {
 	paramtable.Init()
 
 	var err error
-	s.core, err = NewCore(context.Background(), nil)
+	s.core, err = NewCore(context.Background())
 
 	s.Require().NoError(err)
 }
@@ -1653,7 +2087,7 @@ func TestResetAllCurrentRates(t *testing.T) {
 	qc := mocks.NewMixCoord(t)
 	meta := mockrootcoord.NewIMetaTable(t)
 	pcm := proxyutil.NewMockProxyClientManager(t)
-	core, _ := NewCore(ctx, nil)
+	core, _ := NewCore(ctx)
 	core.tsoAllocator = newMockTsoAllocator()
 
 	meta.EXPECT().GetCollectionByIDWithMaxTs(mock.Anything, mock.Anything).Return(nil, errors.New("mock error"))
@@ -1687,7 +2121,7 @@ func TestResetAllCurrentRates(t *testing.T) {
 func newQuotaCenterForTesting(t *testing.T, ctx context.Context, meta IMetaTable) *QuotaCenter {
 	qc := mocks.NewMixCoord(t)
 	pcm := proxyutil.NewMockProxyClientManager(t)
-	core, _ := NewCore(ctx, nil)
+	core, _ := NewCore(ctx)
 	core.tsoAllocator = newMockTsoAllocator()
 	quotaCenter := NewQuotaCenter(pcm, qc, core.tsoAllocator, meta)
 	quotaCenter.rateLimiter.GetRootLimiters().GetLimiters().Insert(internalpb.RateType_DMLInsert, ratelimitutil.NewLimiter(500, 500))
@@ -1757,7 +2191,7 @@ func TestCheckDiskQuota(t *testing.T) {
 		qc := mocks.NewMixCoord(t)
 		meta := mockrootcoord.NewIMetaTable(t)
 		pcm := proxyutil.NewMockProxyClientManager(t)
-		core, _ := NewCore(ctx, nil)
+		core, _ := NewCore(ctx)
 		core.tsoAllocator = newMockTsoAllocator()
 		quotaCenter := NewQuotaCenter(pcm, qc, core.tsoAllocator, meta)
 
@@ -1919,7 +2353,7 @@ func TestTORequestLimiter(t *testing.T) {
 	qc := mocks.NewMixCoord(t)
 	meta := mockrootcoord.NewIMetaTable(t)
 	pcm := proxyutil.NewMockProxyClientManager(t)
-	core, _ := NewCore(ctx, nil)
+	core, _ := NewCore(ctx)
 	core.tsoAllocator = newMockTsoAllocator()
 
 	quotaCenter := NewQuotaCenter(pcm, qc, core.tsoAllocator, meta)
@@ -1950,7 +2384,7 @@ func TestDatabaseForceDenyDDL(t *testing.T) {
 		qc := mocks.NewMixCoord(t)
 		meta := mockrootcoord.NewIMetaTable(t)
 		pcm := proxyutil.NewMockProxyClientManager(t)
-		core, _ := NewCore(ctx, nil)
+		core, _ := NewCore(ctx)
 		core.tsoAllocator = newMockTsoAllocator()
 
 		quotaCenter := NewQuotaCenter(pcm, qc, core.tsoAllocator, meta)
@@ -2084,4 +2518,71 @@ func TestDatabaseForceDenyDDL(t *testing.T) {
 			assert.EqualValues(t, 0.0, limiter.Limit())
 		}
 	})
+}
+
+func TestQuotaCenterWatchQuotaAndLimitInitializesDiskQuotaScopes(t *testing.T) {
+	paramtable.Init()
+	pt := paramtable.Get()
+	nodeID := paramtable.GetStringNodeID()
+
+	for key, value := range map[string]string{
+		pt.QuotaConfig.DiskProtectionEnabled.Key:  "true",
+		pt.QuotaConfig.DiskQuota.Key:              "2048",
+		pt.QuotaConfig.DiskQuotaPerDB.Key:         "1024",
+		pt.QuotaConfig.DiskQuotaPerCollection.Key: "512",
+		pt.QuotaConfig.DiskQuotaPerPartition.Key:  "256",
+	} {
+		require.NoError(t, pt.Save(key, value))
+		defer pt.Reset(key)
+	}
+
+	scopes := []string{"cluster", "db", "collection", "partition"}
+	for _, scope := range scopes {
+		metrics.DiskQuota.DeleteLabelValues(nodeID, scope)
+	}
+
+	meta := mockrootcoord.NewIMetaTable(t)
+	quotaCenter := NewQuotaCenter(proxyutil.NewMockProxyClientManager(t), mocks.NewMixCoord(t), newMockTsoAllocator(), meta)
+	quotaCenter.watchQuotaAndLimit()
+
+	want := map[string]float64{
+		"cluster":    pt.QuotaConfig.DiskQuota.GetAsFloat(),
+		"db":         pt.QuotaConfig.DiskQuotaPerDB.GetAsFloat(),
+		"collection": pt.QuotaConfig.DiskQuotaPerCollection.GetAsFloat(),
+		"partition":  pt.QuotaConfig.DiskQuotaPerPartition.GetAsFloat(),
+	}
+	// A gauge that was never set reads 0, so require a non-zero partition quota.
+	require.NotZero(t, want["partition"])
+	for _, scope := range scopes {
+		assert.Equal(t, want[scope], testutil.ToFloat64(metrics.DiskQuota.WithLabelValues(nodeID, scope)), scope)
+	}
+}
+
+func TestQuotaCenterWatchQueryNodeMemoryAvgHighWaterLevel(t *testing.T) {
+	paramtable.Init()
+	params := paramtable.Get()
+	lowKey := params.QuotaConfig.QueryNodeMemoryAvgLowWaterLevel.Key
+	highKey := params.QuotaConfig.QueryNodeMemoryAvgHighWaterLevel.Key
+	defer params.Reset(lowKey)
+	defer params.Reset(highKey)
+
+	quotaCenter := &QuotaCenter{}
+	quotaCenter.watchQuotaAndLimit()
+	assert.Equal(t, 0.95, testutil.ToFloat64(metrics.QueryNodeMemoryAvgHighWaterLevel))
+
+	steps := []struct {
+		name     string
+		key      string
+		value    string
+		expected float64
+	}{
+		// 0.75 is below the default avg low (0.85), so it falls back to 0.95.
+		{"high below default low", highKey, "0.75", 0.95},
+		{"low lowered", lowKey, "0.7", 0.75},
+		{"high raised", highKey, "0.8", 0.8},
+	}
+	for _, step := range steps {
+		params.Save(step.key, step.value)
+		assert.Equal(t, step.expected, testutil.ToFloat64(metrics.QueryNodeMemoryAvgHighWaterLevel), step.name)
+	}
 }

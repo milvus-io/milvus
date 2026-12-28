@@ -1,6 +1,7 @@
 package segments
 
 import (
+	"context"
 	"strconv"
 	"sync"
 
@@ -9,6 +10,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/mocks/util/mock_segcore"
+	"github.com/milvus-io/milvus/internal/querynodev2/pkoracle"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/util/queryutil"
 	"github.com/milvus-io/milvus/internal/util/segcore"
@@ -21,7 +23,28 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
-// Exercise the production preparation path instead of a pin-only Go API.
+// prepareReadStateForTest exercises the private state lifecycle without admission.
+func prepareReadStateForTest(ctx context.Context, local *LocalSegment, reuse ReadState, info *querypb.SegmentLoadInfo, collection *Collection) (ReadState, error) {
+	prepared, err := PrepareSegmentLoadInfo(info, collection.Schema())
+	if err != nil {
+		return nil, err
+	}
+	read, err := local.pinReadState(reuse)
+	if err != nil {
+		return nil, err
+	}
+	err = read.native.Reopen(ctx, &segcore.ReopenRequest{LoadInfo: prepared, Collection: collection.GetCCollection(), LoadFields: collection.loadFields.Collect(), FieldHints: collection.fieldHints})
+	if err == nil {
+		err = read.validateLoad(ctx, prepared, collection)
+	}
+	if err != nil {
+		read.ReleaseReadState()
+		return nil, err
+	}
+	return read, nil
+}
+
+// Exercise a private reopen with the full collection scope.
 func (suite *SegmentSuite) prepareReadState(local *LocalSegment) (ReadState, error) {
 	var fields []int64
 	for _, field := range typeutil.GetAllFieldSchemas(suite.collection.Schema()) {
@@ -29,7 +52,32 @@ func (suite *SegmentSuite) prepareReadState(local *LocalSegment) (ReadState, err
 	}
 	collection := suite.collection.WithLoadScope([]int64{suite.partitionID}, fields, fields)
 	info := proto.Clone(local.LoadInfo()).(*querypb.SegmentLoadInfo)
-	return local.PrepareReadState(suite.T().Context(), nil, info, collection)
+	return prepareReadStateForTest(suite.T().Context(), local, nil, info, collection)
+}
+
+func (suite *SegmentSuite) TestInitialReadMatchesSameScopeReopen() {
+	local := suite.sealed.(*LocalSegment)
+	initial, err := local.PinInitialReadState(suite.T().Context(), local.LoadInfo(), suite.collection)
+	suite.Require().NoError(err)
+	defer initial.ReleaseReadState()
+	reopened, err := suite.prepareReadState(local)
+	suite.Require().NoError(err)
+	defer reopened.ReleaseReadState()
+	suite.Equal(reopened.RowNum(), initial.RowNum())
+	for _, field := range typeutil.GetAllFieldSchemas(suite.collection.Schema()) {
+		id := field.GetFieldID()
+		suite.Equal(reopened.HasRawData(id), initial.HasRawData(id), "field %d", id)
+	}
+}
+
+func (suite *SegmentSuite) TestViewReadStatePKCandidate() {
+	local := suite.sealed.(*LocalSegment)
+	candidate := pkoracle.NewBloomFilterSet(local.ID(), local.Partition(), local.Type())
+	local.SetPKCandidate(candidate)
+	read, err := suite.prepareReadState(local)
+	suite.Require().NoError(err)
+	defer read.ReleaseReadState()
+	suite.Same(candidate, read.PKCandidate())
 }
 
 func (suite *SegmentSuite) TestViewReadStateArrowSurvivesAdopt() {
@@ -60,7 +108,7 @@ func (suite *SegmentSuite) TestViewReadStateArrowSurvivesAdopt() {
 	retrieve := func(segment Segment, useArrow bool) *segcorepb.RetrieveResults {
 		suite.Require().NoError(params.Save(key, strconv.FormatBool(useArrow)))
 		selected := []Segment{segment}
-		results, err := RetrieveSelectedSegments(ctx, plan, req, selected)
+		results, err := retrievePinnedForTest(ctx, plan, req, selected)
 		suite.Require().NoError(err)
 		defer ReleaseRecords(results)
 		suite.Require().Len(results, 1)

@@ -56,6 +56,19 @@ func PrepareSearchResultsForExport(
 	sliceNQs []int64,
 	sliceTopKs []int64,
 ) (int64, error) {
+	return PrepareSearchResultsPhase(ctx, plan, placeholderGroup, searchResults, sliceNQs, sliceTopKs, PrepareAll)
+}
+
+type SearchPreparePhase int
+
+const (
+	PrepareAll             SearchPreparePhase = C.SearchPrepareAll
+	SelectRefineCandidates SearchPreparePhase = C.SearchSelectRefineCandidates
+	FinishRefineSegment    SearchPreparePhase = C.SearchFinishRefineSegment
+)
+
+// PrepareSearchResultsPhase selects across all segments or completes one selected segment.
+func PrepareSearchResultsPhase(ctx context.Context, plan *SearchPlan, placeholderGroup unsafe.Pointer, searchResults []*SearchResult, sliceNQs, sliceTopKs []int64, phase SearchPreparePhase) (int64, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
@@ -88,7 +101,7 @@ func PrepareSearchResultsForExport(
 	defer guard.Close()
 
 	var allSearchCount C.int64_t
-	status := C.PrepareSearchResultsForExport(
+	status := C.PrepareSearchResultsPhase(
 		traceCtx.ctx,
 		plan.cSearchPlan,
 		C.CPlaceholderGroup(placeholderGroup),
@@ -99,6 +112,7 @@ func PrepareSearchResultsForExport(
 		(*C.int64_t)(unsafe.Pointer(&sliceTopKs[0])),
 		&allSearchCount,
 		guard.Source(),
+		C.CSearchPreparePhase(phase),
 	)
 	runtime.KeepAlive(cResults)
 	runtime.KeepAlive(searchResults)

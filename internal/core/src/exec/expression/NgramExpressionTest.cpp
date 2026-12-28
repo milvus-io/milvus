@@ -889,36 +889,16 @@ TEST(NgramExpressionTest, NativeOffsetsDoNotFetchNgram) {
 
 namespace {
 
-class NgramRefinementSegment final : public ChunkedSegmentSealedImpl {
- public:
-    explicit NgramRefinementSegment(const SchemaPtr& schema)
-        : ChunkedSegmentSealedImpl(
-              schema, empty_index_meta, SegcoreConfig::default_config(), 0) {
-    }
-
-    mutable size_t raw_view_reads{0};
-
- protected:
-    PinWrapper<std::pair<std::vector<std::string_view>, ValidityView>>
-    chunk_string_view_impl(
-        OpContext* context,
-        FieldId field_id,
-        int64_t chunk_id,
-        std::optional<std::pair<int64_t, int64_t>> offset_len) const override {
-        ++raw_view_reads;
-        return ChunkedSegmentSealedImpl::chunk_string_view_impl(
-            context, field_id, chunk_id, offset_len);
-    }
-};
-
 struct NgramPhase2Fixture {
     NgramPhase2Fixture() {
         auto schema = std::make_shared<Schema>();
         field_id = schema->AddDebugField("text", DataType::VARCHAR, true);
         const uint8_t validity[] = {0x7F};
         auto field = test::expr_index::StringField(rows, true, validity);
-        segment = std::make_unique<NgramRefinementSegment>(schema);
-        segment->LoadFieldData(raw_files.Prepare(field_id, {field}));
+        segment = CreateSealedSegment(schema);
+        auto load = raw_files.Prepare(field_id, {field});
+        load.field_infos.at(field_id.get()).warmup_policy = "disable";
+        segment->LoadFieldData(load);
         auto opened = test::expr_index::BuildIndex(
             field_id,
             DataType::VARCHAR,
@@ -927,6 +907,13 @@ struct NgramPhase2Fixture {
             {{index::MIN_GRAM, 2}, {index::MAX_GRAM, 4}});
         test::expr_index::InstallIndex(
             *segment, field_id, DataType::VARCHAR, std::move(opened));
+    }
+
+    bool
+    RawCellLoaded() const {
+        // All eight rows share one raw Cell, independent of the index.
+        const int64_t offset = 0;
+        return segment->GetColumn(field_id)->CellsLoaded(&offset, 1);
     }
 
     exec::ExprPtr
@@ -985,26 +972,27 @@ struct NgramPhase2Fixture {
                                         "unused"};
     FieldId field_id{0};
     test::expr_index::RawFieldFiles raw_files;
-    std::unique_ptr<NgramRefinementSegment> segment;
+    SegmentSealedUPtr segment;
 };
 
 }  // namespace
 
 TEST(NgramExpressionTest, InnerMatchSkipsOnlyExactCandidateRefinement) {
     NgramPhase2Fixture fixture;
+    ASSERT_FALSE(fixture.RawCellLoaded());
     fixture.Expect(fixture.Unary("ab"), {0, 1, 4, 5, 6});
-    EXPECT_EQ(fixture.segment->raw_view_reads, 0);
+    EXPECT_FALSE(fixture.RawCellLoaded());
     fixture.Expect(fixture.Unary("中文"), {2, 3, 6});
-    EXPECT_EQ(fixture.segment->raw_view_reads, 0);
+    ASSERT_FALSE(fixture.RawCellLoaded());
     fixture.Expect(fixture.Unary("abcde"), {4});
-    EXPECT_GT(fixture.segment->raw_view_reads, 0);
-    fixture.segment->raw_view_reads = 0;
+    EXPECT_TRUE(fixture.RawCellLoaded());
+    // "xabx" is a gram candidate but not a prefix, even with the Cell warm.
     fixture.Expect(fixture.Unary("ab", proto::plan::PrefixMatch), {0, 4, 5, 6});
-    EXPECT_GT(fixture.segment->raw_view_reads, 0);
 }
 
 TEST(NgramExpressionTest, FusedInnerMatchesSkipExactCandidateRefinement) {
     NgramPhase2Fixture fixture;
+    ASSERT_FALSE(fixture.RawCellLoaded());
     auto fused = std::make_shared<exec::PhyConjunctFilterExpr>(
         std::vector<exec::ExprPtr>{fixture.Unary("ab"), fixture.Unary("中文")},
         true,
@@ -1016,5 +1004,5 @@ TEST(NgramExpressionTest, FusedInnerMatchesSkipExactCandidateRefinement) {
     EXPECT_NE(std::dynamic_pointer_cast<exec::PhyLikeConjunctExpr>(
                   fused->GetInputsRef().back()),
               nullptr);
-    EXPECT_EQ(fixture.segment->raw_view_reads, 0);
+    EXPECT_FALSE(fixture.RawCellLoaded());
 }

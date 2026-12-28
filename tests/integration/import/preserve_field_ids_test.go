@@ -49,7 +49,7 @@ import (
 // leaves field-ID holes (including a trailing hole above the largest surviving
 // field ID) that ordinary CreateCollection cannot reproduce; the restored
 // target must preserve every surviving field, struct, sub-field, $meta,
-// $namespace_id, function, and max_field_id without leaking preserve_field_ids
+// function, and max_field_id without leaking preserve_field_ids
 // into persisted collection properties.
 
 const (
@@ -397,11 +397,6 @@ func (s *importTestBase) pfiCreatePreservedTarget(ctx context.Context, sourceNam
 				FieldID: field.GetFieldID(), Name: common.MetaFieldName, DataType: schemapb.DataType_JSON, IsDynamic: true,
 			})
 		}
-		if field.GetName() == common.NamespaceFieldName {
-			schema.Fields = append(schema.Fields, &schemapb.FieldSchema{
-				FieldID: field.GetFieldID(), Name: common.NamespaceFieldName, DataType: schemapb.DataType_VarChar,
-			})
-		}
 	}
 
 	properties := append([]*commonpb.KeyValuePair{}, described.GetProperties()...)
@@ -409,15 +404,10 @@ func (s *importTestBase) pfiCreatePreservedTarget(ctx context.Context, sourceNam
 	schemaBytes, err := proto.Marshal(schema)
 	s.Require().NoError(err)
 
-	var numPartitions int64
-	if schema.GetEnableNamespace() && common.IsNamespaceModePartitionKey(properties...) {
-		numPartitions = described.GetNumPartitions()
-	}
 	status, err := s.Cluster.MilvusClient.CreateCollection(ctx, &milvuspb.CreateCollectionRequest{
 		CollectionName:   target,
 		Schema:           schemaBytes,
 		ShardsNum:        described.GetShardsNum(),
-		NumPartitions:    numPartitions,
 		Properties:       properties,
 		ConsistencyLevel: commonpb.ConsistencyLevel_Strong,
 	})
@@ -671,135 +661,6 @@ func (s *PreserveFieldIDsSnapshotImportV3Suite) TestSnapshotSourceImportWithPres
 	s.Require().NoError(WaitForImportDone(ctx, s.Cluster, impResp.GetJobID()))
 
 	s.pfiLoadAndCompare(ctx, src.name, target)
-}
-
-func (s *PreserveFieldIDsSnapshotImportV3Suite) TestNamespaceCollectionPreservesFieldIDs() {
-	ctx, cancel := context.WithTimeout(s.Cluster.GetContext(), 10*time.Minute)
-	defer cancel()
-
-	srcName := "pfi_ns_src_" + funcutil.RandomString(8)
-	srcSchema := &schemapb.CollectionSchema{
-		Name:               srcName,
-		EnableDynamicField: true,
-		EnableNamespace:    true,
-		Fields: []*schemapb.FieldSchema{
-			{Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
-			{Name: "hole", DataType: schemapb.DataType_Int64, Nullable: true},
-			{
-				Name: "vec", DataType: schemapb.DataType_FloatVector,
-				TypeParams: []*commonpb.KeyValuePair{enKV(common.DimKey, strconv.Itoa(pfiDim))},
-			},
-		},
-	}
-	schemaBytes, err := proto.Marshal(srcSchema)
-	s.Require().NoError(err)
-	status, err := s.Cluster.MilvusClient.CreateCollection(ctx, &milvuspb.CreateCollectionRequest{
-		CollectionName:   srcName,
-		Schema:           schemaBytes,
-		ShardsNum:        1,
-		ConsistencyLevel: commonpb.ConsistencyLevel_Strong,
-	})
-	s.Require().NoError(merr.CheckRPCCall(status, err))
-	s.pfiDropCleanup(srcName)
-
-	s.pfiDropField(ctx, srcName, "hole")
-
-	target := s.pfiCreatePreservedTarget(ctx, srcName)
-
-	// Verify partitionkey.isolation is present exactly once and namespace write/read works.
-	targetDesc, err := s.Cluster.MilvusClient.DescribeCollection(ctx, &milvuspb.DescribeCollectionRequest{CollectionName: target})
-	s.Require().NoError(merr.CheckRPCCall(targetDesc.GetStatus(), err))
-	isolationCount := 0
-	for _, kv := range targetDesc.GetProperties() {
-		if kv.GetKey() == common.PartitionKeyIsolationKey {
-			isolationCount++
-		}
-	}
-	s.Require().Equal(1, isolationCount)
-
-	// Verify an explicit multi-partition count is preserved when restoring a
-	// namespace collection with a minimal $namespace_id stub (IsPartitionKey omitted).
-	multiTarget := "pfi_ns_multi_" + funcutil.RandomString(8)
-	multiSchema := proto.Clone(targetDesc.GetSchema()).(*schemapb.CollectionSchema)
-	multiSchema.Name = multiTarget
-	for _, field := range s.pfiDescribeInternal(ctx, srcName).GetSchema().GetFields() {
-		switch field.GetName() {
-		case common.MetaFieldName:
-			multiSchema.Fields = append(multiSchema.Fields, &schemapb.FieldSchema{
-				FieldID: field.GetFieldID(), Name: common.MetaFieldName, DataType: schemapb.DataType_JSON, IsDynamic: true,
-			})
-		case common.NamespaceFieldName:
-			multiSchema.Fields = append(multiSchema.Fields, &schemapb.FieldSchema{
-				FieldID: field.GetFieldID(), Name: common.NamespaceFieldName, DataType: schemapb.DataType_VarChar,
-			})
-		}
-	}
-	multiSchemaBytes, err := proto.Marshal(multiSchema)
-	s.Require().NoError(err)
-	multiProps := append(append([]*commonpb.KeyValuePair{}, targetDesc.GetProperties()...), enKV(util.PreserveFieldIdsKey, "true"))
-	multiStatus, err := s.Cluster.MilvusClient.CreateCollection(ctx, &milvuspb.CreateCollectionRequest{
-		CollectionName:   multiTarget,
-		Schema:           multiSchemaBytes,
-		ShardsNum:        1,
-		NumPartitions:    8,
-		Properties:       multiProps,
-		ConsistencyLevel: commonpb.ConsistencyLevel_Strong,
-	})
-	s.Require().NoError(merr.CheckRPCCall(multiStatus, err))
-	s.pfiDropCleanup(multiTarget)
-	multiDesc, err := s.Cluster.MilvusClient.DescribeCollection(ctx, &milvuspb.DescribeCollectionRequest{CollectionName: multiTarget})
-	s.Require().NoError(merr.CheckRPCCall(multiDesc.GetStatus(), err))
-	s.Require().Equal(int64(8), multiDesc.GetNumPartitions())
-
-	idxStatus, err := s.Cluster.MilvusClient.CreateIndex(ctx, &milvuspb.CreateIndexRequest{
-		CollectionName: target,
-		FieldName:      "vec",
-		IndexName:      "idx_vec",
-		ExtraParams:    integration.ConstructIndexParam(pfiDim, integration.IndexFaissIvfFlat, metric.L2),
-	})
-	s.Require().NoError(merr.CheckRPCCall(idxStatus, err))
-	s.WaitForIndexBuilt(ctx, target, "vec")
-	loadStatus, err := s.Cluster.MilvusClient.LoadCollection(ctx, &milvuspb.LoadCollectionRequest{CollectionName: target})
-	s.Require().NoError(merr.CheckRPCCall(loadStatus, err))
-	s.WaitForLoad(ctx, target)
-
-	ns := "tenant_a"
-	insResp, err := s.Cluster.MilvusClient.Insert(ctx, &milvuspb.InsertRequest{
-		CollectionName: target,
-		Namespace:      &ns,
-		NumRows:        1,
-		FieldsData: []*schemapb.FieldData{
-			{
-				FieldName: "pk", Type: schemapb.DataType_Int64,
-				Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
-					Data: &schemapb.ScalarField_LongData{LongData: &schemapb.LongArray{Data: []int64{42}}},
-				}},
-			},
-			{
-				FieldName: "vec", Type: schemapb.DataType_FloatVector,
-				Field: &schemapb.FieldData_Vectors{Vectors: &schemapb.VectorField{
-					Dim: pfiDim, Data: &schemapb.VectorField_FloatVector{FloatVector: &schemapb.FloatArray{Data: pfiVector(42)}},
-				}},
-			},
-			{
-				FieldName: common.MetaFieldName, Type: schemapb.DataType_JSON, IsDynamic: true,
-				Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
-					Data: &schemapb.ScalarField_JsonData{JsonData: &schemapb.JSONArray{Data: [][]byte{[]byte(`{"k":"v"}`)}}},
-				}},
-			},
-		},
-	})
-	s.Require().NoError(merr.CheckRPCCall(insResp.GetStatus(), err))
-
-	qResp, err := s.Cluster.MilvusClient.Query(ctx, &milvuspb.QueryRequest{
-		CollectionName:   target,
-		Namespace:        &ns,
-		Expr:             "pk == 42",
-		OutputFields:     []string{"pk", "k"},
-		ConsistencyLevel: commonpb.ConsistencyLevel_Strong,
-	})
-	s.Require().NoError(merr.CheckRPCCall(qResp.GetStatus(), err))
-	s.Require().NotEmpty(qResp.GetFieldsData())
 }
 
 func TestPreserveFieldIDsSnapshotImportV3(t *testing.T) {

@@ -48,6 +48,18 @@ func New(initial walimpls.WALImpls, open OpenBackend) *WAL {
 func (w *WAL) Channel() types.PChannelInfo { return w.channel }
 func (w *WAL) WALName() message.WALName    { w.mu.Lock(); defer w.mu.Unlock(); return w.current.WALName() }
 
+func (w *WAL) TruncatedMessageID(ctx context.Context, walName message.WALName) (message.MessageID, error) {
+	b, err := w.backend(ctx, walName, false)
+	if err != nil {
+		return nil, err
+	}
+	inspector, ok := b.(walimpls.TruncationInspector)
+	if !ok {
+		return nil, nil
+	}
+	return inspector.TruncatedMessageID(ctx, walName)
+}
+
 // cachedBackend requires mu. Retired RW handles can serve reads and be reused
 // for a later switch; an RO handle cannot be used for writes.
 func (w *WAL) cachedBackend(name message.WALName, write bool) walimpls.WALImpls {

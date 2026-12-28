@@ -8,6 +8,7 @@ from chaos import constants
 from chaos.checker import DeleteChecker, InsertChecker, Op, QueryChecker, ResultAnalyzer, SearchChecker, UpsertChecker
 from common.common_type import CaseLabel
 from pymilvus import connections, db
+from utils.util_common import parse_duration_seconds
 from utils.util_log import test_log as log
 
 
@@ -93,6 +94,7 @@ class TestOperations(TestBase):
         # start the monitor threads to check the milvus ops
         log.info("*********************Test Start**********************")
         log.info(connections.get_connection_addr("default"))
+        request_duration_seconds = parse_duration_seconds(request_duration)
         all_checkers = []
 
         def worker(c_name):
@@ -125,12 +127,9 @@ class TestOperations(TestBase):
             cc.start_monitor_threads(checker)
 
         log.info("*********************Load Start**********************")
-        request_duration = request_duration.replace("h", "*3600+").replace("m", "*60+").replace("s", "")
-        if request_duration[-1] == "+":
-            request_duration = request_duration[:-1]
-        request_duration = eval(request_duration)
+        step_seconds = int(request_duration_seconds) // 10
         for i in range(10):
-            sleep(request_duration // 10)
+            sleep(step_seconds)
             for checker in all_checkers:
                 for k, v in checker.items():
                     v.check_result()

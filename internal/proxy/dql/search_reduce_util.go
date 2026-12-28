@@ -8,6 +8,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/util/reduce"
+	"github.com/milvus-io/milvus/internal/views/queryclient"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
@@ -253,7 +254,7 @@ func runSingleFieldGroupByHotLoop(
 				subResData := subSearchResultData[ref.ResultIdx]
 				if len(ret.Results.FieldsData) > 0 {
 					fieldIdxs := idxComputers[ref.ResultIdx].Compute(ref.RowIdx)
-					retSize += typeutil.AppendFieldData(ret.Results.FieldsData, subResData.FieldsData, ref.RowIdx, fieldIdxs...)
+					retSize += queryclient.AppendSearchFields(ret.Results.FieldsData, subResData.FieldsData, ref.RowIdx, fieldIdxs...)
 				}
 				typeutil.AppendPKs(ret.Results.Ids, typeutil.GetPK(subResData.GetIds(), ref.RowIdx))
 				ret.Results.Scores = append(ret.Results.Scores, subResData.GetScores()[ref.RowIdx])
@@ -377,7 +378,7 @@ func runMultiFieldGroupByHotLoop(
 			subResData := subSearchResultData[ref.ResultIdx]
 			if len(ret.Results.FieldsData) > 0 {
 				fieldIdxs := idxComputers[ref.ResultIdx].Compute(ref.RowIdx)
-				retSize += typeutil.AppendFieldData(ret.Results.FieldsData, subResData.FieldsData, ref.RowIdx, fieldIdxs...)
+				retSize += queryclient.AppendSearchFields(ret.Results.FieldsData, subResData.FieldsData, ref.RowIdx, fieldIdxs...)
 			}
 			typeutil.AppendPKs(ret.Results.Ids, typeutil.GetPK(subResData.GetIds(), ref.RowIdx))
 			ret.Results.Scores = append(ret.Results.Scores, subResData.GetScores()[ref.RowIdx])
@@ -726,7 +727,7 @@ func reduceSearchResultDataNoGroupBy(ctx context.Context, subSearchResultData []
 				if len(ret.Results.FieldsData) > 0 {
 					fieldsData := subSearchResultData[subSearchIdx].FieldsData
 					fieldIdxs := idxComputers[subSearchIdx].Compute(resultDataIdx)
-					retSize += typeutil.AppendFieldData(ret.Results.FieldsData, fieldsData, resultDataIdx, fieldIdxs...)
+					retSize += queryclient.AppendSearchFields(ret.Results.FieldsData, fieldsData, resultDataIdx, fieldIdxs...)
 				}
 				typeutil.CopyPk(ret.Results.Ids, subSearchResultData[subSearchIdx].GetIds(), int(resultDataIdx))
 				ret.Results.Scores = append(ret.Results.Scores, score)
@@ -811,13 +812,13 @@ func shouldRestoreDistance(metricType string, scoreRewritten bool) bool {
 	return !scoreRewritten && !metric.PositivelyRelated(metricType)
 }
 
-func reduceResults(ctx context.Context, toReduceResults []*internalpb.SearchResults, nq, topK, offset int64, metricType string, pkType schemapb.DataType, queryInfo *planpb.QueryInfo, isAdvance bool, isSearchAggregation bool, collectionID int64, partitionIDs []int64, scoreRewritten bool) (*milvuspb.SearchResults, error) {
+func reduceResults(ctx context.Context, toReduceResults []*internalpb.SearchResults, nq, topK, offset int64, metricType string, pkType schemapb.DataType, queryInfo *planpb.QueryInfo, isAdvance bool, isSearchAggregation bool, collectionID int64, partitionIDs []int64, scoreRewritten bool, physical ...*queryclient.SearchHitMaterialization) (*milvuspb.SearchResults, error) {
 	ctx, sp := otel.Tracer(typeutil.ProxyRole).Start(ctx, "reduceResults")
 	defer sp.End()
 
 	log := mlog.With()
 	// Decode all search results
-	validSearchResults, err := decodeSearchResults(ctx, toReduceResults)
+	validSearchResults, err := decodeSearchResults(ctx, toReduceResults, nq)
 	if err != nil {
 		log.Warn(ctx, "failed to decode search results", mlog.Err(err))
 		return nil, err
@@ -828,6 +829,25 @@ func reduceResults(ctx context.Context, toReduceResults []*internalpb.SearchResu
 		return fillInEmptyResult(nq), nil
 	}
 
+	var tags queryclient.HitRowTags
+	var hits *queryclient.SearchHitMaterialization
+	if len(physical) > 0 {
+		hits = physical[0]
+	}
+	if hits != nil {
+		i := 0
+		for _, source := range toReduceResults {
+			if source.GetResultData() == nil && source.GetSlicedBlob() == nil {
+				continue
+			}
+			restore, err := tags.Attach(validSearchResults[i], source.GetHitLocations())
+			if err != nil {
+				return nil, err
+			}
+			defer restore()
+			i++
+		}
+	}
 	// Reduce all search results
 	log.Debug(ctx, "proxy search post execute reduce",
 		mlog.Int64("collection", collectionID),
@@ -842,27 +862,37 @@ func reduceResults(ctx context.Context, toReduceResults []*internalpb.SearchResu
 		log.Warn(ctx, "failed to reduce search results", mlog.Err(err))
 		return nil, err
 	}
+	if hits != nil {
+		if err := hits.Capture(result.Results, &tags); err != nil {
+			return nil, err
+		}
+	}
 	return result, nil
 }
 
-func decodeSearchResults(ctx context.Context, searchResults []*internalpb.SearchResults) ([]*schemapb.SearchResultData, error) {
+func decodeSearchResults(ctx context.Context, searchResults []*internalpb.SearchResults, nq int64) ([]*schemapb.SearchResultData, error) {
 	ctx, sp := otel.Tracer(typeutil.ProxyRole).Start(ctx, "decodeSearchResults")
 	defer sp.End()
 	tr := timerecord.NewTimeRecorder("decodeSearchResults")
 	results := make([]*schemapb.SearchResultData, 0)
-	for _, partialSearchResult := range searchResults {
-		if partialSearchResult.ResultData != nil {
-			// Pre-decoded by delegator — use directly, no unmarshal needed.
-			results = append(results, partialSearchResult.ResultData)
-		} else if partialSearchResult.SlicedBlob != nil {
-			var partialResultData schemapb.SearchResultData
-			// Decode with the configured fast or standard protobuf decoder.
-			err := resource.UnmarshalSearchResultData(partialSearchResult.SlicedBlob, &partialResultData)
-			if err != nil {
+	for i, partialSearchResult := range searchResults {
+		// The delegator can provide either decoded data or serialized bytes.
+		data := partialSearchResult.GetResultData()
+		if data == nil {
+			blob := partialSearchResult.GetSlicedBlob()
+			if blob == nil {
+				continue
+			}
+			data = &schemapb.SearchResultData{}
+			if err := resource.UnmarshalSearchResultData(blob, data); err != nil {
 				return nil, err
 			}
-			results = append(results, &partialResultData)
 		}
+		normalized, err := reduce.NormalizeSearchResultTopks(data, nq)
+		if err != nil {
+			return nil, merr.Wrapf(err, "decode search result %d", i)
+		}
+		results = append(results, normalized)
 	}
 	tr.CtxElapse(ctx, "decodeSearchResults done")
 	return results, nil
@@ -908,9 +938,9 @@ func selectHighestScoreIndex(ctx context.Context, subSearchResultData []*schemap
 				// A bad case happens where Knowhere returns distance/score == +/-maxFloat32
 				// by mistake.
 				mlog.Error(ctx, "a bad score is returned, something is wrong here!", mlog.Float32("score", sScore))
-			} else if typeutil.ComparePK(
-				typeutil.GetPK(subSearchResultData[i].GetIds(), sIdx),
-				typeutil.GetPK(subSearchResultData[subSearchIdx].GetIds(), resultDataIdx)) {
+			} else if typeutil.CompareSearchResultTieKey(
+				subSearchResultData[i], sIdx,
+				subSearchResultData[subSearchIdx], resultDataIdx) {
 				subSearchIdx = i
 				resultDataIdx = sIdx
 				maxScore = sScore

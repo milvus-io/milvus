@@ -56,6 +56,7 @@
 #include "log/Log.h"
 #include "milvus-storage/filesystem/fs.h"
 #include "nlohmann/json.hpp"
+#include "pb/index_coord.pb.h"
 #include "pb/schema.pb.h"
 #include "storage/ChunkManager.h"
 #include "storage/DataCodec.h"
@@ -73,6 +74,39 @@ namespace milvus::storage {
 
 namespace {
 std::atomic<uint64_t> g_file_path_generation{0};
+static_assert(static_cast<int>(milvus::proto::index::IndexStorePathVersion::
+                                   INDEX_STORE_PATH_VERSION_BUILD_ROOTED) == 0,
+              "storage::IndexMeta and segcore::LoadIndexInfo rely on default "
+              "enum value 0");
+}  // namespace
+
+std::string
+FileManagerImpl::GetRemoteIndexObjectPrefix() const {
+    boost::filesystem::path prefix = rcm_->GetRootPath();
+    if (index_meta_.index_store_path_version ==
+        ::milvus::proto::index::IndexStorePathVersion::
+            INDEX_STORE_PATH_VERSION_SEGMENT_ROOTED) {
+        AssertInfo(!index_meta_.index_file_prefix.empty(),
+                   "segment-rooted index requires an artifact prefix");
+        return index_meta_.index_file_prefix;
+    }
+    if (index_meta_.index_store_path_version >=
+        ::milvus::proto::index::IndexStorePathVersion::
+            INDEX_STORE_PATH_VERSION_COLLECTION_ROOTED) {
+        // {root}/index_v1/{coll}/{part}/{seg}/{build}/{ver}
+        return NormalizePath(prefix / std::string(INDEX_ROOT_PATH_V1) /
+                             std::to_string(field_meta_.collection_id) /
+                             std::to_string(field_meta_.partition_id) /
+                             std::to_string(field_meta_.segment_id) /
+                             std::to_string(index_meta_.build_id) /
+                             std::to_string(index_meta_.index_version));
+    }
+    // {root}/index_files/{build}/{ver}/{part}/{seg}
+    return NormalizePath(prefix / std::string(INDEX_ROOT_PATH) /
+                         std::to_string(index_meta_.build_id) /
+                         std::to_string(index_meta_.index_version) /
+                         std::to_string(field_meta_.partition_id) /
+                         std::to_string(field_meta_.segment_id));
 }
 
 struct DiskFileManagerImpl::LocalDirState {
@@ -831,22 +865,22 @@ DiskFileManagerImpl::cache_raw_data_to_disk_common(
         file_created = true;
     }
     if (data_type == milvus::DataType::VECTOR_SPARSE_U32_F32) {
-        dim =
-            (uint32_t)(std::dynamic_pointer_cast<FieldData<SparseFloatVector>>(
-                           field_data)
-                           ->Dim());
+        const auto sparse_data =
+            std::dynamic_pointer_cast<FieldData<SparseFloatVector>>(field_data);
+        dim = std::max(dim, static_cast<uint32_t>(sparse_data->Dim()));
         auto sparse_rows =
-            static_cast<const knowhere::sparse::SparseRow<SparseValueType>*>(
+            static_cast<knowhere::sparse::SparseRow<SparseValueType>*>(
                 field_data->Data());
         for (size_t i = 0; i < field_data->get_valid_rows(); ++i) {
-            auto row = sparse_rows[i];
-            auto row_byte_size = row.data_byte_size();
+            auto& row = sparse_rows[i];
             uint32_t nnz = row.size();
-            local_chunk_manager->Write(local_data_path,
-                                       write_offset,
-                                       const_cast<uint32_t*>(&nnz),
-                                       sizeof(nnz));
+            local_chunk_manager->Write(
+                local_data_path, write_offset, &nnz, sizeof(nnz));
             write_offset += sizeof(nnz);
+            if (nnz == 0) {
+                continue;
+            }
+            const auto row_byte_size = row.data_byte_size();
             local_chunk_manager->Write(
                 local_data_path, write_offset, row.data(), row_byte_size);
             write_offset += row_byte_size;
@@ -1051,11 +1085,7 @@ DiskFileManagerImpl::cache_raw_data_to_disk_storage_v2(const Config& config) {
             // embedding-list segment would need full-column memory plus Arrow
             // buffers and can OOM the very large-segment index builds this
             // path is meant to bound. Stream each batch straight to the local
-            // file instead, exactly as the pre-pagination code did: retention
-            // drops to the reader's prefetch window plus the bounded streaming
-            // decode window, and the disk write overlaps fetch/decode. This is
-            // streaming only; it does not add partial-download support for
-            // VECTOR_ARRAY.
+            // file instead. Only the next batch overlaps the current decode.
             cached_already = true;
             IterateFieldDataFromManifest(
                 manifest_path_str,

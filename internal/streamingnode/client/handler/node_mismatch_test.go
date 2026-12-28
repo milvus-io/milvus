@@ -90,7 +90,7 @@ func TestQueryPlanNodeMismatchCancellation(t *testing.T) {
 	}
 }
 
-func TestPhaseTwoNodeMismatchWaitsForAssignmentThroughGRPC(t *testing.T) {
+func TestPhaseTwoNodeMismatchReplansOnNewWALThroughGRPC(t *testing.T) {
 	paramtable.Init()
 	fixture := newNodeMismatchFixture(t, true)
 	plans := &recordingQueryPlanClient{QueryViewClient: fixture.client.QueryViewClient()}
@@ -105,8 +105,8 @@ func TestPhaseTwoNodeMismatchWaitsForAssignmentThroughGRPC(t *testing.T) {
 		done <- err
 	}()
 	fixture.waitForReport(t, ctx)
-	// The plan succeeded and its execution was rejected: the request waits for
-	// the replacement SN and replays the same plan there.
+	// The first plan lost its MVCC source. The next planning attempt waits for
+	// the replacement and obtains its own View and MVCC.
 	fixture.publish(2, 2, 1683)
 	select {
 	case err := <-done:
@@ -114,7 +114,7 @@ func TestPhaseTwoNodeMismatchWaitsForAssignmentThroughGRPC(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
 	}
-	require.Equal(t, []codes.Code{codes.OK}, plans.codes)
+	require.Equal(t, []codes.Code{codes.OK, codes.OK}, plans.codes)
 	require.EqualValues(t, 1, fixture.executions.Load())
 }
 
@@ -253,14 +253,14 @@ func (s *nodeMismatchQueryServer) GetQueryPlan(ctx context.Context, req *viewpb.
 	} else {
 		assert.EqualValues(s.t, 2, pchannel.Term)
 	}
-	return &viewpb.GetQueryPlanResponse{Plan: &viewpb.QueryPlan{
+	return &viewpb.GetQueryPlanResponse{Primary: &viewpb.PlannedQuery{Plan: &viewpb.QueryPlan{
 		ShardId: &viewpb.ShardID{Vchannel: s.fixture.vchannel, ReplicaId: 22},
 		Version: &viewpb.QueryViewVersion{QueryVersion: pchannel.Term},
 		Request: &viewpb.QueryPlan_LegacySearchRequest{LegacySearchRequest: req.GetLegacySearchRequest()},
 		WorkNodes: []*viewpb.QueryPlanWorkNode{{Node: &viewpb.QueryPlanWorkNode_StreamingNode{
 			StreamingNode: &viewpb.StreamingWorkNode{Pchannel: "p0"},
 		}}},
-	}}, nil
+	}}}, nil
 }
 
 func (s *nodeMismatchQueryServer) GetMVCCTimestamp(ctx context.Context, _ *viewpb.GetMVCCTimestampRequest) (*viewpb.GetMVCCTimestampResponse, error) {
@@ -275,8 +275,7 @@ func (s *nodeMismatchQueryServer) SearchOnView(ctx context.Context, req *viewpb.
 	pchannel, err := worknodehandler.DecodeQueryViewPChannelFromIncomingContext(ctx)
 	assert.NoError(s.t, err)
 	assert.EqualValues(s.t, 2, pchannel.Term)
-	// The plan produced on term 1 is replayed unchanged.
-	assert.EqualValues(s.t, 1, req.GetVersion().GetQueryVersion())
+	assert.EqualValues(s.t, 2, req.GetVersion().GetQueryVersion())
 	md, ok := metadata.FromIncomingContext(ctx)
 	assert.True(s.t, ok)
 	assert.Equal(s.t, []string{"1683"}, md.Get(interceptor.ServerIDKey))

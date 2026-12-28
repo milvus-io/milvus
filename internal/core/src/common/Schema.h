@@ -361,18 +361,8 @@ class Schema {
     }
 
     void
-    set_namespace_field_id(FieldId field_id) {
-        this->namespace_field_id_opt_ = field_id;
-    }
-
-    void
     set_schema_version(uint64_t version) {
         this->schema_version_ = version;
-    }
-
-    std::optional<FieldId>
-    get_namespace_field_id() const {
-        return this->namespace_field_id_opt_;
     }
 
     uint64_t
@@ -473,6 +463,16 @@ class Schema {
     std::optional<FieldId>
     get_ttl_field_id() const {
         return ttl_field_id_opt_;
+    }
+
+    bool
+    has_encryption_zone() const {
+        return has_encryption_zone_;
+    }
+
+    void
+    set_has_encryption_zone(bool value) {
+        has_encryption_zone_ = value;
     }
 
     bool
@@ -587,10 +587,12 @@ class Schema {
     }
 
     bool
+    IsBM25FunctionOutput(FieldId field_id) const {
+        return bm25_function_output_fields_.count(field_id) > 0;
+    }
+
+    bool
     ShouldLoadRawField(FieldId field_id) const {
-        if (bm25_function_output_fields_.count(field_id) > 0) {
-            return false;
-        }
         auto it = fields_.find(field_id);
         return it == fields_.end() || it->second.NeedLoad();
     }
@@ -754,7 +756,6 @@ class Schema {
 
     std::optional<FieldId> primary_field_id_opt_;
     std::optional<FieldId> dynamic_field_id_opt_;
-    std::optional<FieldId> namespace_field_id_opt_;
     std::optional<FieldId> ttl_field_id_opt_;
 
     // field partial load list
@@ -802,6 +803,7 @@ class Schema {
     std::unordered_set<FieldId> function_output_field_ids_;
 
     bool is_milvus_table_external_ = false;
+    bool has_encryption_zone_ = false;
 
     mutable ArrowSchemaPtr loon_arrow_lob_schema_cache_;
 };

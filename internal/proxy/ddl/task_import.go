@@ -48,7 +48,6 @@ type ImportTask struct {
 	msgID        UniqueID
 	taskTS       Timestamp
 	vchannels    []string
-	pchannels    []string
 	partitionIDs []int64
 	collectionID UniqueID
 	schema       *schemaInfo
@@ -133,10 +132,10 @@ func (it *ImportTask) PreExecute(ctx context.Context) error {
 	if schema.CollectionSchema == nil || len(schema.GetFields()) == 0 {
 		return merr.WrapErrImportSysFailed("collection schema has no fields")
 	}
-	if err := importutilv2.ValidateImportSchema(schema.CollectionSchema, req.GetOptions()); err != nil {
+	if err := validateTextStorageV3Enabled(schema.CollectionSchema); err != nil {
 		return err
 	}
-	if err := validateTextStorageV3Enabled(schema.CollectionSchema); err != nil {
+	if err := validateNoBlobField(schema.CollectionSchema); err != nil {
 		return err
 	}
 	it.schema = schema
@@ -273,16 +272,6 @@ func (it *ImportTask) PreExecute(ctx context.Context) error {
 		}
 	}
 	it.partitionIDs = partitionIDs
-	return nil
-}
-
-func (it *ImportTask) SetChannels() error {
-	// import task only send message by broadcast, which didn't affect the time tick rule at proxy.
-	// so we don't need to set channels here.
-	return nil
-}
-
-func (it *ImportTask) GetChannels() []pChan {
 	return nil
 }
 

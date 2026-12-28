@@ -19,14 +19,15 @@ package datacoord
 import (
 	"context"
 	"sync"
+	"time"
 
 	"github.com/tidwall/gjson"
 	"golang.org/x/sync/errgroup"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
+	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/json"
-	"github.com/milvus-io/milvus/internal/types"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/util/hardware"
@@ -38,25 +39,115 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/uniquegenerator"
 )
 
+// indexInfoRefreshInterval bounds how often indexed rows are recounted. That
+// reads the index state of every flushed segment, and build progress does not
+// need the resolution of the quota round that reports it.
+const indexInfoRefreshInterval = 2 * time.Minute
+
+// indexInfoCache holds the indexed rows of every collection as last counted.
+type indexInfoCache struct {
+	mu          sync.Mutex
+	refreshedAt time.Time
+	collections map[int64][]*metricsinfo.DataCoordIndexInfo
+}
+
 // getQuotaMetrics returns DataCoordQuotaMetrics.
 func (s *Server) getQuotaMetrics() *metricsinfo.DataCoordQuotaMetrics {
 	info := s.meta.GetQuotaInfo()
 	return info
 }
 
+// getCollectionMetrics returns the total rows of every collection and the
+// indexed rows of each of its indexes.
 func (s *Server) getCollectionMetrics(ctx context.Context) *metricsinfo.DataCoordCollectionMetrics {
 	totalNumRows := s.meta.GetAllCollectionNumRows()
+	indexInfo := s.getIndexInfo()
 	ret := &metricsinfo.DataCoordCollectionMetrics{
 		Collections: make(map[int64]*metricsinfo.DataCoordCollectionInfo, len(totalNumRows)),
 	}
 	for collectionID, total := range totalNumRows {
-		if _, ok := ret.Collections[collectionID]; !ok {
-			ret.Collections[collectionID] = &metricsinfo.DataCoordCollectionInfo{
-				NumEntitiesTotal: 0,
-				IndexInfo:        make([]*metricsinfo.DataCoordIndexInfo, 0),
+		ret.Collections[collectionID] = &metricsinfo.DataCoordCollectionInfo{
+			NumEntitiesTotal: total,
+			IndexInfo:        indexInfo[collectionID],
+		}
+	}
+	return ret
+}
+
+// getIndexInfo returns the indexed rows of every collection, counted at most
+// indexInfoRefreshInterval ago. Callers must not modify the result.
+func (s *Server) getIndexInfo() map[int64][]*metricsinfo.DataCoordIndexInfo {
+	s.indexInfo.mu.Lock()
+	defer s.indexInfo.mu.Unlock()
+	if s.indexInfo.collections == nil || time.Since(s.indexInfo.refreshedAt) >= indexInfoRefreshInterval {
+		s.indexInfo.collections = s.countIndexInfo()
+		s.indexInfo.refreshedAt = time.Now()
+	}
+	return s.indexInfo.collections
+}
+
+// countIndexInfo counts the indexed rows of all collections in one pass over the
+// segments. Like the total rows it counts healthy segments only: the index
+// records of a compacted segment stay until garbage collection and would be
+// counted a second time.
+func (s *Server) countIndexInfo() map[int64][]*metricsinfo.DataCoordIndexInfo {
+	type flushedSegments struct {
+		ids  []int64
+		rows []int64
+	}
+	collections := make(map[int64]*flushedSegments)
+	s.meta.Segments.RangeReused(func(segment *meta.SegmentInfo) bool {
+		if !meta.IsSegmentHealthy(segment) {
+			return true
+		}
+		flushed, ok := collections[segment.GetCollectionID()]
+		if !ok {
+			flushed = &flushedSegments{}
+			collections[segment.GetCollectionID()] = flushed
+		}
+		if meta.IsFlush(segment) && segment.GetLevel() != datapb.SegmentLevel_L0 {
+			flushed.ids = append(flushed.ids, segment.GetID())
+			flushed.rows = append(flushed.rows, segment.GetNumOfRows())
+		}
+		return true
+	})
+
+	ret := make(map[int64][]*metricsinfo.DataCoordIndexInfo, len(collections))
+	for collectionID, flushed := range collections {
+		indexes := s.indexMeta.GetIndexesForCollection(collectionID, "")
+		collection := s.meta.GetCollection(collectionID)
+		if len(indexes) == 0 || collection == nil {
+			continue
+		}
+		var flushedRows int64
+		indexedRows := make(map[int64]int64, len(indexes))
+		states := s.indexMeta.GetSegmentsIndexStates(collectionID, flushed.ids)
+		for i, segmentID := range flushed.ids {
+			flushedRows += flushed.rows[i]
+			for indexID, state := range states[segmentID] {
+				if state.GetState() == commonpb.IndexState_Finished {
+					indexedRows[indexID] += flushed.rows[i]
+				}
 			}
 		}
-		ret.Collections[collectionID].NumEntitiesTotal = total
+		isJSONFlat := s.indexMeta.JSONFlatIndexFilter(collectionID)
+		for _, index := range indexes {
+			field := typeutil.GetFieldByID(collection.Schema, index.FieldID)
+			if field == nil {
+				continue
+			}
+			rows := indexedRows[index.IndexID]
+			if isJSONFlat(index) {
+				// It has no builds and covers every flushed row, see completeIndexInfo.
+				rows = flushedRows
+			}
+			ret[collectionID] = append(ret[collectionID], &metricsinfo.DataCoordIndexInfo{
+				NumEntitiesIndexed: rows,
+				IndexName:          index.IndexName,
+				FieldID:            index.FieldID,
+				IsVectorIndex:      typeutil.IsVectorType(field.GetDataType()),
+			})
+		}
 	}
 	return ret
 }
@@ -73,38 +164,6 @@ func (s *Server) getChannelsJSON(ctx context.Context, req *milvuspb.GetMetricsRe
 		}
 	}
 	return metricsinfo.MarshalGetMetricsValues(channels, err)
-}
-
-// mergeChannels merges the channel metrics from data nodes and channel watch infos from channel manager
-// dnChannels: a slice of Channel metrics from data nodes
-// dcChannels: a map of channel watch infos from the channel manager, keyed by node ID and channel name
-func mergeChannels(dnChannels []*metricsinfo.Channel, dcChannels map[int64]map[string]*datapb.ChannelWatchInfo) []*metricsinfo.Channel {
-	mergedChannels := make([]*metricsinfo.Channel, 0)
-
-	// Add or update channels from data nodes
-	for _, dnChannel := range dnChannels {
-		if dcChannelMap, ok := dcChannels[dnChannel.NodeID]; ok {
-			if dcChannel, ok := dcChannelMap[dnChannel.Name]; ok {
-				dnChannel.WatchState = dcChannel.State.String()
-				delete(dcChannelMap, dnChannel.Name)
-			}
-		}
-		mergedChannels = append(mergedChannels, dnChannel)
-	}
-
-	// Add remaining channels from channel manager
-	for nodeID, dcChannelMap := range dcChannels {
-		for _, dcChannel := range dcChannelMap {
-			mergedChannels = append(mergedChannels, &metricsinfo.Channel{
-				Name:         dcChannel.Vchan.ChannelName,
-				CollectionID: dcChannel.Vchan.CollectionID,
-				WatchState:   dcChannel.State.String(),
-				NodeID:       nodeID,
-			})
-		}
-	}
-
-	return mergedChannels
 }
 
 func (s *Server) getSegmentsJSON(ctx context.Context, req *milvuspb.GetMetricsRequest, jsonReq gjson.Result) (string, error) {
@@ -278,46 +337,6 @@ func (s *Server) getDataNodeMetrics(ctx context.Context, req *milvuspb.GetMetric
 	metrics, err := cli.GetMetrics(ctx, req)
 	if err != nil {
 		mlog.Warn(ctx, "invalid metrics of DataNode was found",
-			mlog.Err(err))
-		infos.ErrorReason = err.Error()
-		// err handled, returns nil
-		return infos, nil
-	}
-	infos.Name = metrics.GetComponentName()
-
-	if metrics.GetStatus().GetErrorCode() != commonpb.ErrorCode_Success {
-		mlog.Warn(ctx, "invalid metrics of DataNode was found",
-			mlog.Any("error_code", metrics.GetStatus().GetErrorCode()),
-			mlog.Any("error_reason", metrics.GetStatus().GetReason()))
-		infos.ErrorReason = metrics.GetStatus().GetReason()
-		return infos, nil
-	}
-
-	err = metricsinfo.UnmarshalComponentInfos(metrics.GetResponse(), &infos)
-	if err != nil {
-		mlog.Warn(ctx, "invalid metrics of DataNode found",
-			mlog.Err(err))
-		infos.ErrorReason = err.Error()
-		return infos, nil
-	}
-	infos.HasError = false
-	return infos, nil
-}
-
-func (s *Server) getIndexNodeMetrics(ctx context.Context, req *milvuspb.GetMetricsRequest, node types.DataNodeClient) (metricsinfo.DataNodeInfos, error) {
-	infos := metricsinfo.DataNodeInfos{
-		BaseComponentInfos: metricsinfo.BaseComponentInfos{
-			HasError: true,
-			ID:       int64(uniquegenerator.GetUniqueIntGeneratorIns().GetInt()),
-		},
-	}
-	if node == nil {
-		return infos, merr.WrapErrServiceInternalMsg("index node is nil")
-	}
-
-	metrics, err := node.GetMetrics(ctx, req)
-	if err != nil {
-		mlog.Warn(ctx, "invalid metrics of IndexNode was found",
 			mlog.Err(err))
 		infos.ErrorReason = err.Error()
 		// err handled, returns nil

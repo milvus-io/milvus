@@ -45,7 +45,11 @@ func TestLegacySearchStreamingSettings(t *testing.T) {
 			if request.GetStreamChunkBytes() != request.GetLegacyReq().GetReqID() {
 				return nil, fmt.Errorf("received Chunk bytes %d, expected %d", request.GetStreamChunkBytes(), request.GetLegacyReq().GetReqID())
 			}
-			chunks, err := searchreducestream.SplitSearchResult(proto.Clone(input).(*internalpb.SearchResults), int(request.GetStreamChunkBytes()))
+			var chunks []*internalpb.SearchResults
+			err := searchreducestream.SplitSearchResult(proto.Clone(input).(*internalpb.SearchResults), int(request.GetStreamChunkBytes()), func(chunk *internalpb.SearchResults) error {
+				chunks = append(chunks, chunk)
+				return nil
+			})
 			if err != nil {
 				return nil, err
 			}
@@ -60,7 +64,7 @@ func TestLegacySearchStreamingSettings(t *testing.T) {
 		&legacyPlanClient{getQueryPlan: func(_ context.Context, _ qviews.ShardID, request *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
 			plan := legacySearchPlan(shard, qviews.NewQueryNode(11))
 			plan.Request = &viewpb.QueryPlan_LegacySearchRequest{LegacySearchRequest: proto.Clone(request.GetLegacySearchRequest()).(*internalpb.SearchRequest)}
-			return &viewpb.GetQueryPlanResponse{Plan: plan}, nil
+			return &viewpb.GetQueryPlanResponse{Primary: &viewpb.PlannedQuery{Plan: plan}}, nil
 		}},
 		service, &legacyResolver{vchannels: []string{shard.VChannel}})
 	t.Run("concurrent", func(t *testing.T) {
@@ -113,7 +117,11 @@ func TestHybridStreamingChunkBytes(t *testing.T) {
 		calls++
 		chunk := newTestSearchChunk(req.GetLegacyReq().GetTopk(), []int64{1, 2}, []float32{.9, .8})
 		chunk.MetricType = req.GetLegacyReq().GetMetricType()
-		chunks, err := searchreducestream.SplitSearchResult(chunk, 1)
+		var chunks []*internalpb.SearchResults
+		err := searchreducestream.SplitSearchResult(chunk, 1, func(part *internalpb.SearchResults) error {
+			chunks = append(chunks, part)
+			return nil
+		})
 		require.NoError(t, err)
 		stream := &fakeSearchStream{ctx: ctx}
 		for _, part := range chunks {
@@ -125,7 +133,7 @@ func TestHybridStreamingChunkBytes(t *testing.T) {
 		&legacyPlanClient{getQueryPlan: func(_ context.Context, _ qviews.ShardID, request *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
 			plan := legacySearchPlan(shard, qviews.NewQueryNode(11))
 			plan.Request = &viewpb.QueryPlan_LegacySearchRequest{LegacySearchRequest: proto.Clone(request.GetLegacySearchRequest()).(*internalpb.SearchRequest)}
-			return &viewpb.GetQueryPlanResponse{Plan: plan}, nil
+			return &viewpb.GetQueryPlanResponse{Primary: &viewpb.PlannedQuery{Plan: plan}}, nil
 		}},
 		service, &legacyResolver{vchannels: []string{shard.VChannel}})
 	result, err := client.Search(context.Background(), &LegacySearchRequest{Req: request, AllowStreaming: true, ReduceStreamChunkBytes: 1})
@@ -153,7 +161,11 @@ func TestLegacyQueryStreamingSettings(t *testing.T) {
 			if request.GetStreamChunkBytes() != request.GetLegacyReq().GetBase().GetMsgID() {
 				return nil, fmt.Errorf("received Chunk bytes %d, expected %d", request.GetStreamChunkBytes(), request.GetLegacyReq().GetBase().GetMsgID())
 			}
-			chunks, err := queryreducestream.SplitRetrieveResult(proto.Clone(inputs[request.GetShardId().GetVchannel()]).(*internalpb.RetrieveResults), int(request.GetStreamChunkBytes()))
+			var chunks []*internalpb.RetrieveResults
+			err := queryreducestream.SplitRetrieveResult(proto.Clone(inputs[request.GetShardId().GetVchannel()]).(*internalpb.RetrieveResults), int(request.GetStreamChunkBytes()), func(chunk *internalpb.RetrieveResults) error {
+				chunks = append(chunks, chunk)
+				return nil
+			})
 			if err != nil {
 				return nil, err
 			}
@@ -168,7 +180,7 @@ func TestLegacyQueryStreamingSettings(t *testing.T) {
 		&legacyPlanClient{getQueryPlan: func(_ context.Context, shard qviews.ShardID, request *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
 			plan := legacyQueryPlan(shard, qviews.NewQueryNode(11))
 			plan.Request = &viewpb.QueryPlan_LegacyRetrieveRequest{LegacyRetrieveRequest: proto.Clone(request.GetLegacyRetrieveRequest()).(*internalpb.RetrieveRequest)}
-			return &viewpb.GetQueryPlanResponse{Plan: plan}, nil
+			return &viewpb.GetQueryPlanResponse{Primary: &viewpb.PlannedQuery{Plan: plan}}, nil
 		}}, service, &legacyResolver{vchannels: []string{"left", "right"}})
 	t.Run("concurrent", func(t *testing.T) {
 		for _, tc := range []struct {

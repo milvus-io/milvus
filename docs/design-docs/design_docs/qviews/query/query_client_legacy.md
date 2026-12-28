@@ -279,17 +279,7 @@ local TSO. Iterator's fixed scalar BarrierMVCC remains a distinct contract. See
 
 ### 8.1 Query Task
 
-Without a QueryViewClient, `QueryTask.Execute` retains the legacy/component-host
-fallback:
-
-```text
-t.lb.Execute
-  -> queryShard
-      -> QueryNodeClient.Query
-      -> t.resultBuf.Insert(result)
-```
-
-With the production QueryViewClient:
+`QueryTask.Execute` requires the QueryView client. A missing client returns a service internal error.
 
 ```text
 Legacy().Query
@@ -304,18 +294,7 @@ BarrierMVCC selected before execution as SessionTs.
 
 ### 8.2 Search Task
 
-Without a QueryViewClient, `SearchTask.Execute` retains the legacy/component-host
-fallback:
-
-```text
-t.lb.Execute
-  -> searchShard
-      -> QueryNodeClient.Search
-      -> t.resultBuf.Insert(result)
-      -> t.queryChannelsNode[channel] = nodeID
-```
-
-With the production QueryViewClient:
+`SearchTask.Execute` requires the QueryView client. A missing client returns a service internal error.
 
 ```text
 Legacy().Search
@@ -394,8 +373,7 @@ already expected by Proxy pipelines, including:
 
 ## 12. Production wiring and validation
 
-Proxy QueryTask and SearchTask use `Legacy()` when a QueryViewClient is installed;
-legacy/component hosts can still use their old execution fallback. The shared
+Proxy QueryTask and SearchTask use the injected QueryViewClient’s `Legacy()` domain. The shared
 client owns shard planning, dispatch/retry and shard-local raw reduction. Proxy
 continues cross-shard processing through its QueryPipeline and SearchPipeline.
 

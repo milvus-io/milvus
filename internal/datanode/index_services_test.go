@@ -416,7 +416,7 @@ func TestCreateIndexTaskPluginContextErrorRollsBackRegistration(t *testing.T) {
 }
 
 func TestCreateIndexTaskInitializesIndexStorePathVersion(t *testing.T) {
-	t.Run("CreateJobV2", func(t *testing.T) {
+	t.Run("createIndexTask", func(t *testing.T) {
 		ctx := context.Background()
 		paramtable.Init()
 		node := NewDataNode(ctx)
@@ -429,29 +429,13 @@ func TestCreateIndexTaskInitializesIndexStorePathVersion(t *testing.T) {
 			StorageConfig:         &indexpb.StorageConfig{StorageType: "local", RootPath: t.TempDir()},
 			IndexStorePathVersion: indexpb.IndexStorePathVersion_INDEX_STORE_PATH_VERSION_COLLECTION_ROOTED,
 		}
-		status, err := node.CreateJobV2(ctx, &workerpb.CreateJobV2Request{
-			ClusterID: "cluster-1",
-			TaskID:    1,
-			JobType:   indexpb.JobType_JobTypeIndexJob,
-			Request: &workerpb.CreateJobV2Request_IndexRequest{
-				IndexRequest: req,
-			},
-		})
+		status, err := node.createIndexTask(ctx, req, taskcommon.Resource{})
 		require.NoError(t, err)
 		require.NoError(t, merr.Error(status))
 
-		resp, err := node.QueryJobsV2(ctx, &workerpb.QueryJobsV2Request{
-			ClusterID: "cluster-1",
-			TaskIDs:   []int64{1},
-			JobType:   indexpb.JobType_JobTypeIndexJob,
-		})
-		require.NoError(t, err)
-		require.NoError(t, merr.Error(resp.GetStatus()))
-		require.Len(t, resp.GetIndexJobResults().GetResults(), 1)
-		assert.Equal(t,
-			indexpb.IndexStorePathVersion_INDEX_STORE_PATH_VERSION_COLLECTION_ROOTED,
-			resp.GetIndexJobResults().GetResults()[0].GetIndexStorePathVersion(),
-		)
+		info := node.taskManager.GetIndexTaskInfo(req.GetClusterID(), req.GetBuildID())
+		require.NotNil(t, info)
+		assert.Equal(t, req.GetIndexStorePathVersion(), info.IndexStorePathVersion)
 	})
 }
 
@@ -585,28 +569,22 @@ func (s *IndexServiceSuite) Test_CreateIndexJob_Compatibility() {
 				NumRows: s.numRows,
 			}
 
-			status, err := s.node.CreateJob(ctx, req)
+			status, err := s.node.createIndexTask(ctx, req, taskcommon.Resource{})
 			s.NoError(err)
 			err = merr.Error(status)
 			s.NoError(err)
 
 			for {
-				resp, err := s.node.QueryJobs(ctx, &workerpb.QueryJobsRequest{
-					ClusterID: "cluster1",
-					TaskIDs:   []int64{buildID},
-				})
-				s.NoError(err)
-				err = merr.Error(resp.GetStatus())
-				s.NoError(err)
-				s.Equal(1, len(resp.GetIndexInfos()))
-				if resp.GetIndexInfos()[0].GetState() == commonpb.IndexState_Finished {
+				state := s.node.taskManager.LoadIndexTaskState("cluster1", buildID)
+				if state == commonpb.IndexState_Finished {
 					break
 				}
-				require.Equal(s.T(), resp.GetIndexInfos()[0].GetState(), commonpb.IndexState_InProgress)
+				require.Equal(s.T(), commonpb.IndexState_InProgress, state)
 				time.Sleep(time.Second)
 			}
 
-			status, err = s.node.DropJobs(ctx, &workerpb.DropJobsRequest{
+			status, err = s.node.DropJobsV2(ctx, &workerpb.DropJobsV2Request{
+				JobType:   indexpb.JobType_JobTypeIndexJob,
 				ClusterID: "cluster1",
 				TaskIDs:   []int64{buildID},
 			})
@@ -654,28 +632,22 @@ func (s *IndexServiceSuite) Test_CreateIndexJob_Compatibility() {
 				DataIds: []int64{s.logID + 13},
 			}
 
-			status, err := s.node.CreateJob(ctx, req)
+			status, err := s.node.createIndexTask(ctx, req, taskcommon.Resource{})
 			s.NoError(err)
 			err = merr.Error(status)
 			s.NoError(err)
 
 			for {
-				resp, err := s.node.QueryJobs(ctx, &workerpb.QueryJobsRequest{
-					ClusterID: "cluster1",
-					TaskIDs:   []int64{buildID},
-				})
-				s.NoError(err)
-				err = merr.Error(resp.GetStatus())
-				s.NoError(err)
-				s.Equal(1, len(resp.GetIndexInfos()))
-				if resp.GetIndexInfos()[0].GetState() == commonpb.IndexState_Finished {
+				state := s.node.taskManager.LoadIndexTaskState("cluster1", buildID)
+				if state == commonpb.IndexState_Finished {
 					break
 				}
-				require.Equal(s.T(), resp.GetIndexInfos()[0].GetState(), commonpb.IndexState_InProgress)
+				require.Equal(s.T(), commonpb.IndexState_InProgress, state)
 				time.Sleep(time.Second)
 			}
 
-			status, err = s.node.DropJobs(ctx, &workerpb.DropJobsRequest{
+			status, err = s.node.DropJobsV2(ctx, &workerpb.DropJobsV2Request{
+				JobType:   indexpb.JobType_JobTypeIndexJob,
 				ClusterID: "cluster1",
 				TaskIDs:   []int64{buildID},
 			})
@@ -729,28 +701,22 @@ func (s *IndexServiceSuite) Test_CreateIndexJob_Compatibility() {
 				},
 			}
 
-			status, err := s.node.CreateJob(ctx, req)
+			status, err := s.node.createIndexTask(ctx, req, taskcommon.Resource{})
 			s.NoError(err)
 			err = merr.Error(status)
 			s.NoError(err)
 
 			for {
-				resp, err := s.node.QueryJobs(ctx, &workerpb.QueryJobsRequest{
-					ClusterID: "cluster1",
-					TaskIDs:   []int64{buildID},
-				})
-				s.NoError(err)
-				err = merr.Error(resp.GetStatus())
-				s.NoError(err)
-				s.Equal(1, len(resp.GetIndexInfos()))
-				if resp.GetIndexInfos()[0].GetState() == commonpb.IndexState_Finished {
+				state := s.node.taskManager.LoadIndexTaskState("cluster1", buildID)
+				if state == commonpb.IndexState_Finished {
 					break
 				}
-				require.Equal(s.T(), resp.GetIndexInfos()[0].GetState(), commonpb.IndexState_InProgress)
+				require.Equal(s.T(), commonpb.IndexState_InProgress, state)
 				time.Sleep(time.Second)
 			}
 
-			status, err = s.node.DropJobs(ctx, &workerpb.DropJobsRequest{
+			status, err = s.node.DropJobsV2(ctx, &workerpb.DropJobsV2Request{
+				JobType:   indexpb.JobType_JobTypeIndexJob,
 				ClusterID: "cluster1",
 				TaskIDs:   []int64{buildID},
 			})
@@ -792,28 +758,22 @@ func (s *IndexServiceSuite) Test_CreateIndexJob_ScalarIndex() {
 			CurrentScalarIndexVersion: 1,
 		}
 
-		status, err := s.node.CreateJob(ctx, req)
+		status, err := s.node.createIndexTask(ctx, req, taskcommon.Resource{})
 		s.NoError(err)
 		err = merr.Error(status)
 		s.NoError(err)
 
 		for {
-			resp, err := s.node.QueryJobs(ctx, &workerpb.QueryJobsRequest{
-				ClusterID: "cluster1",
-				TaskIDs:   []int64{buildID},
-			})
-			s.NoError(err)
-			err = merr.Error(resp.GetStatus())
-			s.NoError(err)
-			s.Equal(1, len(resp.GetIndexInfos()))
-			if resp.GetIndexInfos()[0].GetState() == commonpb.IndexState_Finished {
+			state := s.node.taskManager.LoadIndexTaskState("cluster1", buildID)
+			if state == commonpb.IndexState_Finished {
 				break
 			}
-			require.Equal(s.T(), commonpb.IndexState_InProgress, resp.GetIndexInfos()[0].GetState())
+			require.Equal(s.T(), commonpb.IndexState_InProgress, state)
 			time.Sleep(time.Second)
 		}
 
-		status, err = s.node.DropJobs(ctx, &workerpb.DropJobsRequest{
+		status, err = s.node.DropJobsV2(ctx, &workerpb.DropJobsV2Request{
+			JobType:   indexpb.JobType_JobTypeIndexJob,
 			ClusterID: "cluster1",
 			TaskIDs:   []int64{buildID},
 		})
@@ -853,23 +813,15 @@ func (s *IndexServiceSuite) Test_CreateAnalyzeTask() {
 			MaxClusterSize:      5 * 1024 * 1024 * 1024,
 		}
 
-		status, err := s.node.CreateJobV2(ctx, &workerpb.CreateJobV2Request{
-			ClusterID: "cluster1",
-			TaskID:    taskID,
-			JobType:   indexpb.JobType_JobTypeAnalyzeJob,
-			Request: &workerpb.CreateJobV2Request_AnalyzeRequest{
-				AnalyzeRequest: req,
-			},
-		})
+		status, err := s.node.createAnalyzeTask(ctx, req, taskcommon.Resource{})
 		s.NoError(err)
 		err = merr.Error(status)
 		s.NoError(err)
 
 		for {
-			resp, err := s.node.QueryJobsV2(ctx, &workerpb.QueryJobsV2Request{
+			resp, err := s.node.queryAnalyzeTask(ctx, &workerpb.QueryJobsRequest{
 				ClusterID: "cluster1",
 				TaskIDs:   []int64{taskID},
-				JobType:   indexpb.JobType_JobTypeAnalyzeJob,
 			})
 			s.NoError(err)
 			err = merr.Error(resp.GetStatus())
@@ -931,23 +883,15 @@ func (s *IndexServiceSuite) Test_CreateStatsTask() {
 			EnableJsonKeyStats: false,
 		}
 
-		status, err := s.node.CreateJobV2(ctx, &workerpb.CreateJobV2Request{
-			ClusterID: "cluster2",
-			TaskID:    taskID,
-			JobType:   indexpb.JobType_JobTypeStatsJob,
-			Request: &workerpb.CreateJobV2Request_StatsRequest{
-				StatsRequest: req,
-			},
-		})
+		status, err := s.node.createStatsTask(ctx, req, taskcommon.Resource{})
 		s.NoError(err)
 		err = merr.Error(status)
 		s.NoError(err)
 
 		for {
-			resp, err := s.node.QueryJobsV2(ctx, &workerpb.QueryJobsV2Request{
+			resp, err := s.node.queryStatsTask(ctx, &workerpb.QueryJobsRequest{
 				ClusterID: "cluster2",
 				TaskIDs:   []int64{taskID},
-				JobType:   indexpb.JobType_JobTypeStatsJob,
 			})
 			s.NoError(err)
 			err = merr.Error(resp.GetStatus())
@@ -963,7 +907,7 @@ func (s *IndexServiceSuite) Test_CreateStatsTask() {
 			time.Sleep(time.Second)
 		}
 
-		slotResp, err := s.node.GetJobStats(ctx, &workerpb.GetJobStatsRequest{})
+		slotResp, err := s.node.QuerySlot(ctx, &datapb.QuerySlotRequest{})
 		s.NoError(err)
 		err = merr.Error(slotResp.GetStatus())
 		s.NoError(err)
@@ -1012,23 +956,15 @@ func (s *IndexServiceSuite) Test_CreateStatsTask() {
 			SubJobType:      indexpb.StatsSubJob_Sort,
 		}
 
-		status, err := s.node.CreateJobV2(ctx, &workerpb.CreateJobV2Request{
-			ClusterID: "cluster2",
-			TaskID:    taskID,
-			JobType:   indexpb.JobType_JobTypeStatsJob,
-			Request: &workerpb.CreateJobV2Request_StatsRequest{
-				StatsRequest: req,
-			},
-		})
+		status, err := s.node.createStatsTask(ctx, req, taskcommon.Resource{})
 		s.NoError(err)
 		err = merr.Error(status)
 		s.NoError(err)
 
 		for {
-			resp, err := s.node.QueryJobsV2(ctx, &workerpb.QueryJobsV2Request{
+			resp, err := s.node.queryStatsTask(ctx, &workerpb.QueryJobsRequest{
 				ClusterID: "cluster2",
 				TaskIDs:   []int64{taskID},
-				JobType:   indexpb.JobType_JobTypeStatsJob,
 			})
 			s.NoError(err)
 			err = merr.Error(resp.GetStatus())
@@ -1043,7 +979,7 @@ func (s *IndexServiceSuite) Test_CreateStatsTask() {
 			time.Sleep(time.Second)
 		}
 
-		slotResp, err := s.node.GetJobStats(ctx, &workerpb.GetJobStatsRequest{})
+		slotResp, err := s.node.QuerySlot(ctx, &datapb.QuerySlotRequest{})
 		s.NoError(err)
 		err = merr.Error(slotResp.GetStatus())
 		s.NoError(err)
@@ -1219,4 +1155,44 @@ func generateDeleteData(collID, partID, segID int64, num int) ([]*storage.Blob, 
 		RowCount: int64(num),
 	})
 	return []*storage.Blob{blob}, err
+}
+
+func TestLegacyJobRPCs(t *testing.T) {
+	ctx := context.Background()
+	node := &DataNode{}
+	t.Run("CreateJob", func(t *testing.T) {
+		resp, err := node.CreateJob(ctx, &workerpb.CreateJobRequest{})
+		require.NoError(t, err)
+		require.ErrorIs(t, merr.Error(resp), merr.ErrServiceUnimplemented)
+	})
+	t.Run("QueryJobs", func(t *testing.T) {
+		resp, err := node.QueryJobs(ctx, &workerpb.QueryJobsRequest{})
+		require.NoError(t, err)
+		require.ErrorIs(t, merr.Error(resp.GetStatus()), merr.ErrServiceUnimplemented)
+	})
+	t.Run("DropJobs", func(t *testing.T) {
+		resp, err := node.DropJobs(ctx, &workerpb.DropJobsRequest{})
+		require.NoError(t, err)
+		require.ErrorIs(t, merr.Error(resp), merr.ErrServiceUnimplemented)
+	})
+	t.Run("GetJobStats", func(t *testing.T) {
+		resp, err := node.GetJobStats(ctx, &workerpb.GetJobStatsRequest{})
+		require.NoError(t, err)
+		require.ErrorIs(t, merr.Error(resp.GetStatus()), merr.ErrServiceUnimplemented)
+	})
+	t.Run("createIndexTask", func(t *testing.T) {
+		resp, err := node.CreateJobV2(ctx, &workerpb.CreateJobV2Request{})
+		require.NoError(t, err)
+		require.ErrorIs(t, merr.Error(resp), merr.ErrServiceUnimplemented)
+	})
+	t.Run("QueryJobsV2", func(t *testing.T) {
+		resp, err := node.QueryJobsV2(ctx, &workerpb.QueryJobsV2Request{})
+		require.NoError(t, err)
+		require.ErrorIs(t, merr.Error(resp.GetStatus()), merr.ErrServiceUnimplemented)
+	})
+	t.Run("queryIndexTask", func(t *testing.T) {
+		resp, err := node.queryIndexTask(ctx, &workerpb.QueryJobsRequest{})
+		require.NoError(t, err)
+		require.ErrorIs(t, merr.Error(resp.GetStatus()), merr.ErrServiceUnimplemented)
+	})
 }

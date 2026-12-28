@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
+	"github.com/milvus-io/milvus/pkg/v3/util/fips"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
@@ -71,6 +72,10 @@ func (r *runtimeConfiguration) initialize(ctx context.Context) error {
 	r.once.Do(func() {
 		config := Config{}
 		if configValue(ctx, &paramtable.Get().FunctionCfg.PyUDFEnabled, strconv.ParseBool) {
+			if fips.Enabled {
+				r.err = merr.WrapErrParameterInvalidMsg("FIPS builds require function.pyUDF.enabled=false")
+				return
+			}
 			config, r.err = NewConfig(ctx)
 			if r.err != nil {
 				return

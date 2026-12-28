@@ -7,12 +7,14 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message/messageutil"
-	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
-func (r *Runtime) ApplyLiveEvent(ctx context.Context, event walview.VChannelResourceEvent) {
+// ApplyLiveEvent applies an ordered event during catchup or live drain. On error,
+// its owner must discard unpublished resources or panic for a serving runtime;
+// the event may have already changed some of its segments.
+func (r *Runtime) ApplyLiveEvent(ctx context.Context, event walview.VChannelResourceEvent) error {
 	if r == nil {
-		return
+		return nil
 	}
 	r.eventMu.Lock()
 	defer r.eventMu.Unlock()
@@ -22,67 +24,50 @@ func (r *Runtime) ApplyLiveEvent(ctx context.Context, event walview.VChannelReso
 	if stage := r.refresh; stage != nil && stage.err == nil && stage.includes(event) {
 		stage.pending = append(stage.pending, event)
 	}
-	r.applyEvent(ctx, event)
+	return r.applyEvent(ctx, event)
 }
 
-func (r *Runtime) applyEvent(ctx context.Context, event walview.VChannelResourceEvent) {
+func (r *Runtime) applyEvent(ctx context.Context, event walview.VChannelResourceEvent) error {
 	if event.QueryBarrier != nil {
-		r.markGrowingTimeTick(event.QueryBarrier.TimeTick)
-		r.markTransformTimeTick(event.QueryBarrier.TimeTick)
-		return
+		r.markTimeTicks(event.QueryBarrier.TimeTick, event.QueryBarrier.TimeTick)
+		return nil
 	}
 	if event.Message != nil {
-		r.applyLiveMessage(ctx, event.Message)
-		return
+		return r.applyMessage(ctx, event.Message)
 	}
 	if event.SegmentSealed != nil {
 		r.markSegmentSealed(event.SegmentSealed.SegmentID, event.SegmentSealed.SealedAtDataVersion)
 	}
+	return nil
 }
 
-func (r *Runtime) applyLiveMessage(ctx context.Context, msg message.ImmutableMessage) {
+func (r *Runtime) applyMessage(ctx context.Context, msg message.ImmutableMessage) error {
 	if r == nil || msg == nil {
-		return
+		return nil
 	}
 	timeTick := msg.TimeTick()
-	applyGrowing := timeTick > r.appliedGrowingTimeTick.Load()
-	applyTransform := messageAdvancesTransformFrontier(msg) && timeTick > r.appliedTransformTimeTick.Load()
+	applyGrowing := timeTick > r.growingWatermark.Current()
+	applyTransform := messageAdvancesTransformFrontier(msg) && timeTick > r.transformWatermark.Current()
 	if err := r.dispatchMessage(ctx, msg, applyGrowing, applyTransform); err != nil {
-		panic(merr.Wrap(err, "failed to apply live message to growing runtime"))
+		return err
 	}
-	if applyGrowing {
-		r.markGrowingTimeTick(timeTick)
-	}
+	var transform uint64
 	if applyTransform {
-		r.markTransformTimeTick(timeTick)
+		transform = timeTick
 	}
+	r.markTimeTicks(timeTick, transform)
 	mlog.Debug(ctx, "applied live message to growing runtime",
 		mlog.FieldVChannel(msg.VChannel()),
 		mlog.String("messageType", msg.MessageType().String()),
 		mlog.Uint64("timeTick", timeTick),
 		mlog.Bool("applyGrowing", applyGrowing),
 		mlog.Bool("applyTransform", applyTransform),
-		mlog.Uint64("appliedGrowingTimeTick", r.appliedGrowingTimeTick.Load()),
-		mlog.Uint64("appliedTransformTimeTick", r.appliedTransformTimeTick.Load()),
+		mlog.Uint64("appliedGrowingTimeTick", r.growingWatermark.Current()),
+		mlog.Uint64("appliedTransformTimeTick", r.transformWatermark.Current()),
 	)
+	return nil
 }
 
 func messageAdvancesTransformFrontier(msg message.ImmutableMessage) bool {
 	return messageutil.ClassifyTransformLogMessage(msg) != messageutil.TransformLogKindNone
-}
-
-func advanceTimeTick(value interface {
-	Load() uint64
-	CompareAndSwap(old uint64, new uint64) bool
-}, next uint64,
-) bool {
-	for {
-		current := value.Load()
-		if next <= current {
-			return false
-		}
-		if value.CompareAndSwap(current, next) {
-			return true
-		}
-	}
 }

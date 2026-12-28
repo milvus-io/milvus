@@ -78,6 +78,15 @@ func (c *Client) UpdatePassword(ctx context.Context, opt UpdatePasswordOption, c
 	})
 }
 
+// UpdateUser updates a user's description without changing the password,
+// matching pymilvus's update_user / the C++ SDK's UpdateUser.
+func (c *Client) UpdateUser(ctx context.Context, opt UpdateUserOption, callOpts ...grpc.CallOption) error {
+	return c.callService(func(milvusService milvuspb.MilvusServiceClient) error {
+		resp, err := milvusService.UpdateCredential(ctx, opt.Request(), callOpts...)
+		return merr.CheckRPCCall(resp, err)
+	})
+}
+
 func (c *Client) DropUser(ctx context.Context, opt DropUserOption, callOpts ...grpc.CallOption) error {
 	return c.callService(func(milvusService milvuspb.MilvusServiceClient) error {
 		resp, err := milvusService.DeleteCredential(ctx, opt.Request(), callOpts...)

@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -40,6 +41,7 @@ const (
 	IteratorSearchBatchSizeKey = "search_iter_batch_size"
 	IteratorSearchLastBoundKey = "search_iter_last_bound"
 	IteratorSearchIDKey        = "search_iter_id"
+	IteratorSearchCursorKey    = "search_iter_cursor"
 	CollectionIDKey            = `collection_id`
 
 	// Unlimited
@@ -57,7 +59,7 @@ type SearchIterator interface {
 
 type searchIteratorV2 struct {
 	client *Client
-	option SearchIteratorOption
+	option *searchOption
 	schema *entity.Schema
 	limit  int64
 	db     string
@@ -91,7 +93,7 @@ func (it *searchIteratorV2) Next(ctx context.Context) (ResultSet, error) {
 }
 
 func (it *searchIteratorV2) next(ctx context.Context) (ResultSet, error) {
-	opt := it.option.SearchOption()
+	opt := it.option
 	req, err := opt.Request()
 	if err != nil {
 		return ResultSet{}, err
@@ -102,7 +104,8 @@ func (it *searchIteratorV2) next(ctx context.Context) (ResultSet, error) {
 	req.DbName = it.db
 
 	// pin the server-provided session timestamp once the first page has
-	// established the snapshot, so every subsequent page reads it
+	// established the snapshot, so every subsequent page reads the same MVCC
+	// snapshot (matching pymilvus / Java / C++ iterator internals)
 	if it.sessionTs > 0 {
 		req.GuaranteeTimestamp = it.sessionTs
 	}
@@ -123,6 +126,11 @@ func (it *searchIteratorV2) next(ctx context.Context) (ResultSet, error) {
 		iteratorInfo := resp.GetResults().GetSearchIteratorV2Results()
 		opt.annRequest.WithSearchParam(IteratorSearchIDKey, iteratorInfo.GetToken())
 		opt.annRequest.WithSearchParam(IteratorSearchLastBoundKey, fmt.Sprintf("%v", iteratorInfo.GetLastBound()))
+		if cursor := iteratorInfo.GetCursor(); cursor != "" {
+			opt.annRequest.WithSearchParam(IteratorSearchCursorKey, cursor)
+		} else {
+			delete(opt.annRequest.searchParam, IteratorSearchCursorKey)
+		}
 
 		resultSets, err := it.client.handleSearchResult(it.schema, req.GetOutputFields(), int(resp.GetResults().GetNumQueries()), resp)
 		if err != nil {
@@ -146,7 +154,7 @@ func (it *searchIteratorV2) next(ctx context.Context) (ResultSet, error) {
 }
 
 func (it *searchIteratorV2) setupCollectionID(ctx context.Context) error {
-	opt := it.option.SearchOption()
+	opt := it.option
 
 	return it.client.callService(func(milvusService milvuspb.MilvusServiceClient) error {
 		resp, err := milvusService.DescribeCollection(ctx, &milvuspb.DescribeCollectionRequest{
@@ -167,9 +175,7 @@ func (it *searchIteratorV2) setupCollectionID(ctx context.Context) error {
 // probeCompatiblity checks if the server support SearchIteratorV2.
 // It checks if the search result contains search iterator v2 results info and token.
 func (it *searchIteratorV2) probeCompatiblity(ctx context.Context) error {
-	opt := it.option.SearchOption()
-	opt.annRequest.topK = 1 // ok to leave it here, will be overwritten in next iteration
-	opt.annRequest.WithSearchParam(IteratorSearchBatchSizeKey, "1")
+	opt := it.option.cloneForIterator(1)
 	req, err := opt.Request()
 	if err != nil {
 		return err
@@ -200,9 +206,10 @@ func (it *searchIteratorV2) probeCompatiblity(ctx context.Context) error {
 // It sets up the collection ID and checks if the server supports search iterator V2.
 // If the server does not support search iterator V2, it returns an error.
 func newSearchIteratorV2(ctx context.Context, client *Client, option SearchIteratorOption) (*searchIteratorV2, error) {
+	search := option.SearchOption()
 	iter := &searchIteratorV2{
 		client: client,
-		option: option,
+		option: search.cloneForIterator(search.annRequest.topK),
 		limit:  option.Limit(),
 		db:     client.getCurrentDB(),
 	}
@@ -465,8 +472,8 @@ func newQueryIterator(ctx context.Context, client *Client, option QueryIteratorO
 		}
 	}
 	if !hasPK && len(outputFields) > 0 {
-		// modify the underlying option to include PK field
-		outputFields = append(outputFields, pkField.Name)
+		// The caller may have passed a subslice of a longer field list.
+		outputFields = append(slices.Clip(outputFields), pkField.Name)
 	}
 
 	iter := &queryIterator{

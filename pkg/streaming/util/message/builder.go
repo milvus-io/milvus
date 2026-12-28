@@ -11,6 +11,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
+	"github.com/milvus-io/milvus/pkg/v3/util/fastpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
@@ -20,24 +21,19 @@ import (
 // NewMutableMessageBeforeAppend creates a new mutable message.
 // !!! Only used at server side for streamingnode internal service, don't use it at client side.
 func NewMutableMessageBeforeAppend(payload []byte, properties map[string]string) MutableMessage {
-	m := &messageImpl{
-		payload:    payload,
-		properties: properties,
-	}
-	return m
+	m := newMessageImpl(payload, properties)
+	return &m
 }
 
 // NewBroadcastMutableMessageBeforeAppend creates a new broadcast mutable message.
 // !!! Only used at server side for streamingcoord internal service, don't use it at client side.
 func NewBroadcastMutableMessageBeforeAppend(payload []byte, properties map[string]string) BroadcastMutableMessage {
-	m := &messageImpl{
-		payload:    payload,
-		properties: properties,
-	}
+	m := newMessageImpl(payload, properties)
+	m.sharedWire = true
 	if !m.properties.Exist(messageBroadcastHeader) {
 		panic("current message is not a broadcast message")
 	}
-	return m
+	return &m
 }
 
 // NewImmutableMessage creates a new immutable message.
@@ -48,12 +44,9 @@ func NewImmutableMesasge(
 	properties map[string]string,
 ) ImmutableMessage {
 	return &immutableMessageImpl{
-		id:        id,
-		bodyCache: newBodyCacheSlot(),
-		messageImpl: messageImpl{
-			payload:    payload,
-			properties: properties,
-		},
+		id:          id,
+		bodyCache:   newBodyCacheSlot(),
+		messageImpl: newMessageImpl(payload, properties),
 	}
 }
 
@@ -74,14 +67,14 @@ func NewReplicateMessage(clustrID string, im *commonpb.ImmutableMessage) (Replic
 		return nil, merr.WrapErrParameterInvalidMsg("message is already a replicate message")
 	}
 
-	m := &messageImpl{
-		payload:    msg.payload,
-		properties: msg.properties.Clone(),
-	}
+	m := msg.cloneParts()
 	m.properties.Delete(messageLastConfirmedIDSameWithMessageID)
 	m.properties.Delete(messageTimeTick)
 	m.properties.Delete(messageLastConfirmed)
 	m.properties.Delete(messageWALTerm)
+	// A primary-cluster TSO barrier is meaningless in a secondary cluster's
+	// independent TSO allocator and must never leak across replication.
+	m.properties.Delete(messageBarrierTimeTick)
 	m.WithReplicateHeader(&ReplicateHeader{
 		ClusterID:              clustrID,
 		MessageID:              msg.MessageID(),
@@ -89,7 +82,7 @@ func NewReplicateMessage(clustrID string, im *commonpb.ImmutableMessage) (Replic
 		TimeTick:               msg.TimeTick(),
 		VChannel:               msg.VChannel(),
 	})
-	return m, nil
+	return &m, nil
 }
 
 func MilvusMessageToImmutableMessage(im *commonpb.ImmutableMessage) ImmutableMessage {
@@ -120,6 +113,10 @@ func newMutableMessageBuilder[H proto.Message, B proto.Message]() *mutableMesasg
 	properties := make(propertiesImpl)
 	properties.Set(messageTypeKey, messageType.MessageType.marshal())
 	properties.Set(messageVersion, messageType.Version.String())
+	if messageType.MessageType == MessageTypeRetireSplitSource {
+		// Each cluster retires the source after its own readers drain.
+		properties.Set(messageUnreplicable, "")
+	}
 	return &mutableMesasgeBuilder[H, B]{
 		properties: properties,
 	}
@@ -192,14 +189,28 @@ func (b *mutableMesasgeBuilder[H, B]) WithVChannel(vchannel string) *mutableMesa
 // OptBuildBroadcast is the option for building broadcast message.
 type OptBuildBroadcast func(*messagespb.BroadcastHeader)
 
-// OptBuildBroadcastAckSyncUp disables FastAck and waits for consuming-side Ack.
-// RecoveryStorage acknowledges only after all retained consumers have completed
-// their work and installed dirty recovery metadata. Ack does not wait for global
-// checkpoint publication; unfinished publication is recovered through WAL replay.
-func OptBuildBroadcastAckSyncUp() OptBuildBroadcast {
+// OptBuildBroadcastAckMode selects consuming-side ordering. Sync modes also
+// set the deprecated bool for older readers; they cannot enforce two-way
+// isolation on a consumer that does not support AckBarrier.
+func OptBuildBroadcastAckMode(mode BroadcastAckMode) OptBuildBroadcast {
+	effectiveMode := decodeBroadcastAckMode(&messagespb.BroadcastHeader{AckMode: mode})
 	return func(bh *messagespb.BroadcastHeader) {
-		bh.AckSyncUp = true
+		bh.AckMode = effectiveMode
+		bh.AckSyncUp = effectiveMode != BroadcastAckModeNone //nolint:staticcheck // Compatibility write for older consumers.
 	}
+}
+
+// OptBuildBroadcastAckSyncUp waits for consuming-side dependencies, without
+// waiting for global checkpoint publication.
+// This compatibility alias writes BroadcastAckModeSyncUp, which supersedes
+// the deprecated ack_sync_up wire field.
+func OptBuildBroadcastAckSyncUp() OptBuildBroadcast {
+	return OptBuildBroadcastAckMode(BroadcastAckModeSyncUp)
+}
+
+// OptBuildBroadcastAckBarrier also fences following Flush until durable ACK.
+func OptBuildBroadcastAckBarrier() OptBuildBroadcast {
+	return OptBuildBroadcastAckMode(BroadcastAckModeBarrier)
 }
 
 // WithBroadcast creates a new builder with broadcast property.
@@ -231,6 +242,7 @@ func (b *mutableMesasgeBuilder[H, B]) withBroadcastHeader(vchannels []string, op
 	deduplicated := typeutil.NewSet(vchannels...)
 	bhpb := &messagespb.BroadcastHeader{
 		Vchannels: deduplicated.Collect(),
+		AckMode:   BroadcastAckModeNone,
 	}
 	for _, opt := range opts {
 		opt(bhpb)
@@ -329,6 +341,19 @@ func (b *mutableMesasgeBuilder[H, B]) WithIdempotencyKey(key IdempotencyKey) *mu
 	return b
 }
 
+// WithSplitTarget attaches a split target routing header in the WAL envelope
+// property `_st`. Ordinary writes omit this property.
+func (b *mutableMesasgeBuilder[H, B]) WithSplitTarget(target *SplitTarget) *mutableMesasgeBuilder[H, B] {
+	if target != nil {
+		encoded, err := EncodeProto(target)
+		if err != nil {
+			panic("should not happen on split target header proto")
+		}
+		b.properties.Set(messageSplitTarget, encoded)
+	}
+	return b
+}
+
 // WithCipher creates a new builder with cipher property.
 func (b *mutableMesasgeBuilder[H, B]) WithCipher(cipherConfig *CipherConfig) *mutableMesasgeBuilder[H, B] {
 	b.cipherConfig = cipherConfig
@@ -401,17 +426,29 @@ func (b *mutableMesasgeBuilder[H, B]) build() (*messageImpl, error) {
 	}
 
 	// setup header.
-	sp, err := EncodeProto(b.header)
-	if err != nil {
-		return nil, errors.Wrap(err, "failed to encode header")
+	headerSize := proto.Size(b.header)
+	typ := MustGetMessageTypeWithVersion[H, B]().MessageType
+	tailForBody := func(bodySize int) int {
+		if b.cipherConfig != nil {
+			return 0
+		}
+		tail := headerSize + frameTrailerSize
+		if (typ == MessageTypeInsert || typ == MessageTypeUpsert) && bodySize >= headerOverwriteHeadroomMinBody {
+			tail += headerOverwriteHeadroom
+		}
+		return tail
 	}
-	b.properties.Set(messageHeader, sp)
+	var err error
+	b.properties.Delete(messageHeader)
+	b.properties.Set(messageBodyFormat, bodyFormatV1)
 
 	var payload []byte
 	if bodyEncoderSet {
-		payload, err = marshalBodyEncoder(b.bodyEncoder)
+		payload, err = marshalBodyEncoder(b.bodyEncoder, tailForBody)
 	} else {
-		payload, err = proto.Marshal(b.body)
+		body := fastpb.PrepareInsertOrUpsertBody(b.body)
+		bodySize := proto.Size(body)
+		payload, err = (proto.MarshalOptions{}).MarshalAppend(make([]byte, 0, bodySize+tailForBody(bodySize)), body)
 		if err != nil {
 			err = errors.Wrap(err, "failed to marshal body")
 		}
@@ -445,10 +482,19 @@ func (b *mutableMesasgeBuilder[H, B]) build() (*messageImpl, error) {
 		}
 		b.properties.Set(messageCipherHeader, ch)
 	}
-	return &messageImpl{
-		payload:    payload,
-		properties: b.properties,
-	}, nil
+	bodyLen := len(payload)
+	if cap(payload)-bodyLen < headerSize+frameTrailerSize {
+		buf := make([]byte, bodyLen, bodyLen+headerSize+frameTrailerSize)
+		copy(buf, payload)
+		payload = buf
+	}
+	raw, err := (proto.MarshalOptions{}).MarshalAppend(payload, b.header)
+	if err != nil {
+		return nil, merr.Wrap(err, "encode message header")
+	}
+	raw = appendHeaderLen(raw, len(raw)-bodyLen)
+	m := newMessageImpl(raw, b.properties)
+	return &m, nil
 }
 
 func isNilBodyEncoder[B proto.Message](bodyEncoder BodyEncoder[B]) bool {
@@ -465,7 +511,7 @@ func isNilBodyEncoder[B proto.Message](bodyEncoder BodyEncoder[B]) bool {
 	}
 }
 
-func marshalBodyEncoder[B proto.Message](bodyEncoder BodyEncoder[B]) ([]byte, error) {
+func marshalBodyEncoder[B proto.Message](bodyEncoder BodyEncoder[B], tailForBody func(int) int) ([]byte, error) {
 	size, err := bodyEncoder.EncodedSize()
 	if err != nil {
 		return nil, merr.Wrap(err, "failed to get encoded body size")
@@ -474,8 +520,8 @@ func marshalBodyEncoder[B proto.Message](bodyEncoder BodyEncoder[B]) ([]byte, er
 		return nil, merr.WrapErrServiceInternalMsg("body encoder returned negative encoded size %d", size)
 	}
 
-	payload := make([]byte, size)
-	written, err := bodyEncoder.MarshalTo(payload)
+	payload := make([]byte, size, size+tailForBody(size))
+	written, err := bodyEncoder.MarshalTo(payload[:size:size])
 	if err != nil {
 		return nil, merr.Wrap(err, "failed to marshal body")
 	}

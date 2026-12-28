@@ -281,6 +281,24 @@ TextIndexBuilder::AddBatch(const ScalarBuildBatch<std::string_view>& batch) {
     }
 }
 
+void
+TextIndexBuilder::AddNullDocuments(size_t count) {
+    AssertInfo(engine_ != nullptr, "text builder has no writer");
+    if (count == 0) {
+        return;
+    }
+    CheckAppend(count_, count);
+
+    static const std::string empty;
+    null_offsets_.reserve(null_offsets_.size() + count);
+    for (size_t i = 0; i < count; ++i) {
+        const auto offset = count_;
+        engine_->add_array_data(&empty, 0, static_cast<int64_t>(offset));
+        null_offsets_.push_back(offset);
+        ++count_;
+    }
+}
+
 storage::ArtifactPtr
 TextIndexBuilder::Build(const ScalarBuildInput<std::string_view>& input) && {
     for (const auto& batch : input.batches) {
@@ -338,6 +356,11 @@ TextIndexBuilder::Finish(size_t expected_rows) && {
                                                params.value_type,
                                                file_backed,
                                                payload_bytes);
+}
+
+std::unique_ptr<TextIndexBuilder>
+CreateTextIndexBuilder(const BuildParams& params) {
+    return std::make_unique<TextIndexBuilder>(ParseBuildParams(params));
 }
 
 namespace {

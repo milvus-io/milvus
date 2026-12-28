@@ -38,8 +38,9 @@ func (opt *searchOption) WithFunctionChains(chains ...*functionchain.FunctionCha
 	return opt
 }
 
-// WithFunctionChains sets top-level hybrid search chains. Supported stages and
-// chain combinations are validated by the server. Legacy rerankers cannot be combined.
+// WithFunctionChains sets the top-level hybrid merge chain. The server accepts
+// one L2 chain starting with Merge. It excludes other top-level rankers.
+// Each ANN request may independently use legacy Boost or L0/L1 chains.
 func (opt *hybridSearchOption) WithFunctionChains(chains ...*functionchain.FunctionChain) *hybridSearchOption {
 	opt.functionChains = append([]*functionchain.FunctionChain(nil), chains...)
 	return opt
@@ -83,8 +84,10 @@ func buildFunctionChains(chains []*functionchain.FunctionChain, kind string, has
 }
 
 // NewGrepOption creates a QueryScan grep query with limit 100. The optional
-// matchField defaults to "matches". Matching details are returned as a JSON
-// column; line numbers are one-based and spans are UTF-8 byte offsets.
+// matchField defaults to "matches". The JSON column contains an items object
+// for line details, a count object for -c, or an empty object for -l.
+// Nonmatching inputs are omitted. Detail line numbers are one-based; offsets
+// and spans use UTF-8 bytes. See functionchain/README.md for result semantics.
 // Requires a server supporting QueryScan grep. Older servers may ignore the
 // chain and return ordinary query results without grep filtering or an error.
 // Pagination uses WithLimit/WithOffset.
@@ -97,8 +100,10 @@ func NewGrepOption(collectionName, textField, arguments string, matchField ...st
 	return NewQueryOption(collectionName).WithLimit(100).WithFunctionChains(chain)
 }
 
-// Grep executes a query configured with NewGrepOption. It returns matching-line
-// details as a JSON column alongside ordinary fields, using the Query RPC.
+// Grep executes a query configured with NewGrepOption, using the Query RPC.
+// It returns a JSON column alongside ordinary fields: line details by default,
+// matching-line count for -c, or an empty existence object for -l.
+// Nonmatching inputs are omitted; -l takes precedence over -c in either order.
 // Callers must verify that their server supports QueryScan grep: older servers
 // may silently ignore the chain and return unfiltered rows without match details.
 // Empty results cannot distinguish unsupported servers from no matches. The SDK

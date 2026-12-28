@@ -16,7 +16,15 @@
 
 #pragma once
 
+#include <folly/system/ThreadName.h>
 #include <gtest/gtest.h>
+
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <set>
+#include <string>
+#include <vector>
 
 #include "mmap/ChunkedColumn.h"
 #include "segcore/ChunkedSegmentSealedImpl.h"
@@ -25,9 +33,9 @@ namespace milvus {
 
 // Synthetic, generation-owned summaries for Scan/Take contract tests. Real
 // Storage V1 columns intentionally expose no metrics; this test column does.
-class TestMetricsColumn : public ChunkedColumnInterface {
+class TestMetricsColumn : public ChunkStorage {
  public:
-    TestMetricsColumn(std::shared_ptr<ChunkedColumnInterface> column,
+    TestMetricsColumn(std::shared_ptr<ChunkStorage> column,
                       SkipMetricsList metrics)
         : column_(std::move(column)), metrics_(std::move(metrics)) {
     }
@@ -222,8 +230,73 @@ class TestMetricsColumn : public ChunkedColumnInterface {
     }
 
  private:
-    std::shared_ptr<ChunkedColumnInterface> column_;
+    std::shared_ptr<ChunkStorage> column_;
     SkipMetricsList metrics_;
+};
+
+// Records the prefetch requests that reach a column on a driver prefetch
+// worker (thread name prefix SEGC_PFETCH_). Query execution reads the same
+// cells on its own thread, so these requests are what driver prefetch adds.
+// Everything else, including the skip metrics, is delegated to the column.
+class PrefetchWorkerRecordingColumn : public TestMetricsColumn {
+ public:
+    explicit PrefetchWorkerRecordingColumn(std::shared_ptr<ChunkStorage> column)
+        : TestMetricsColumn(column, {}), column_(std::move(column)) {
+    }
+
+    const index::FieldChunkMetrics*
+    GetSkipMetrics(int64_t chunk_id) const override {
+        return column_->GetSkipMetrics(chunk_id);
+    }
+
+    std::optional<const SkipMetricsList*>
+    GetSkipMetricsList() const override {
+        return column_->GetSkipMetricsList();
+    }
+
+    void
+    PrefetchChunks(milvus::OpContext* op_ctx,
+                   const std::vector<int64_t>& chunk_ids) const override {
+        Record(chunk_ids);
+        TestMetricsColumn::PrefetchChunks(op_ctx, chunk_ids);
+    }
+
+    ScanResult
+    Scan(OpContext* ctx, const ScanOptions& options) const override {
+        if (options.prefetch) {
+            Record({});
+        }
+        return TestMetricsColumn::Scan(ctx, options);
+    }
+
+    int64_t
+    WorkerRequests() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return worker_requests_;
+    }
+
+    std::set<int64_t>
+    WorkerChunkIds() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return worker_chunk_ids_;
+    }
+
+ private:
+    void
+    Record(const std::vector<int64_t>& chunk_ids) const {
+        auto name = folly::getCurrentThreadName();
+        if (!name.has_value() || name->rfind("SEGC_PFETCH_", 0) != 0) {
+            return;
+        }
+        std::lock_guard<std::mutex> lock(mutex_);
+        ++worker_requests_;
+        worker_chunk_ids_.insert(chunk_ids.begin(), chunk_ids.end());
+    }
+
+    std::shared_ptr<ChunkStorage> column_;
+    mutable std::mutex mutex_;
+    mutable int64_t worker_requests_{0};
+    mutable std::set<int64_t> worker_chunk_ids_;
 };
 
 inline void
@@ -233,7 +306,7 @@ InstallTestSkipMetrics(segcore::SegmentSealed* segment,
     auto* sealed = dynamic_cast<segcore::ChunkedSegmentSealedImpl*>(segment);
     ASSERT_NE(sealed, nullptr);
     auto runtime = sealed->TestCloneMutableRuntimeResourceState();
-    auto column = runtime->fields.at(field_id);
+    auto column = runtime->GetChunkColumn(field_id);
     if (metrics.empty()) {
         metrics.resize(column->num_chunks(),
                        std::make_shared<index::NoneFieldChunkMetrics>());

@@ -34,21 +34,13 @@ import (
 )
 
 // SortFieldIDs returns the storage order shared by compaction and Import V3:
-// [namespace partition key, primary key] in partition-key namespace mode, and
-// [primary key] otherwise.
+// [primary key].
 func SortFieldIDs(schema *schemapb.CollectionSchema) ([]int64, error) {
 	pk, err := typeutil.GetPrimaryFieldSchema(schema)
 	if err != nil {
 		return nil, err
 	}
-	if !common.UsesNamespacePartitionKey(schema) {
-		return []int64{pk.GetFieldID()}, nil
-	}
-	partitionKey, err := typeutil.GetPartitionKeyFieldSchema(schema)
-	if err != nil {
-		return nil, err
-	}
-	return []int64{partitionKey.GetFieldID(), pk.GetFieldID()}, nil
+	return []int64{pk.GetFieldID()}, nil
 }
 
 // FragmentSchema returns the schema of the fields physically present in Import

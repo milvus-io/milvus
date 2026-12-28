@@ -8,11 +8,14 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus/internal/streamingcoord/client/assignment"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal"
+	"github.com/milvus-io/milvus/internal/util/streamingutil/cchannel"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
+	"github.com/milvus-io/milvus/pkg/v3/util/contextutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/replicateutil"
@@ -179,6 +182,10 @@ func (s replicateService) overwriteReplicateMessage(ctx context.Context, msg mes
 		if err := s.overwriteCreateCollectionMessage(sourceCluster, msg); err != nil {
 			return nil, err
 		}
+	case message.MessageTypeRestoreSnapshot:
+		if err := s.overwriteRestoreSnapshotMessage(sourceCluster, msg); err != nil {
+			return nil, err
+		}
 	case message.MessageTypeAlterReplicateConfig:
 		if err := s.overwriteAlterReplicateConfigMessage(cfg, msg); err != nil {
 			return nil, err
@@ -188,12 +195,12 @@ func (s replicateService) overwriteReplicateMessage(ctx context.Context, msg mes
 	}
 
 	if funcutil.IsControlChannel(msg.VChannel()) {
-		assignments, err := s.streamingCoordClient.Assignment().GetLatestAssignments(ctx)
+		name, err := s.getControlChannel(ctx)
 		if err != nil {
 			return nil, err
 		}
-		if !strings.HasPrefix(msg.VChannel(), assignments.PChannelOfCChannel()) {
-			return nil, status.NewReplicateViolation("invalid control channel %s, expected pchannel %s", msg.VChannel(), assignments.PChannelOfCChannel())
+		if msg.VChannel() != name {
+			return nil, status.NewReplicateViolation("invalid control channel %s, expected %s", msg.VChannel(), name)
 		}
 	}
 	return msg, nil
@@ -213,6 +220,29 @@ func (s replicateService) getTargetVChannel(sourceCluster *replicateutil.MilvusC
 func (s replicateService) overwriteCreateCollectionMessage(sourceCluster *replicateutil.MilvusCluster, msg message.ReplicateMutableMessage) error {
 	createCollectionMsg := message.MustAsMutableCreateCollectionMessageV1(msg)
 	body := createCollectionMsg.MustBody()
+	if err := s.overwriteCollectionChannels(sourceCluster, body); err != nil {
+		return err
+	}
+	createCollectionMsg.OverwriteBody(body)
+	return nil
+}
+
+func (s replicateService) overwriteRestoreSnapshotMessage(sourceCluster *replicateutil.MilvusCluster, msg message.ReplicateMutableMessage) error {
+	restore := message.MustAsMutableRestoreSnapshotMessageV2(msg)
+	body := restore.MustBody()
+	if body.GetCollection() == nil {
+		return nil // Legacy restore into an already-created collection.
+	}
+	if err := s.overwriteCollectionChannels(sourceCluster, body.GetCollection()); err != nil {
+		return err
+	}
+	restore.OverwriteBody(body)
+	return nil
+}
+
+// Replication preserves collection/partition/index identities and localizes
+// only the physical and virtual channel placement of the creation recipe.
+func (s replicateService) overwriteCollectionChannels(sourceCluster *replicateutil.MilvusCluster, body *msgpb.CreateCollectionRequest) error {
 	for idx, sourcePChannel := range body.PhysicalChannelNames {
 		targetPChannel, err := sourceCluster.GetTargetChannel(sourcePChannel, s.clusterID)
 		if err != nil {
@@ -221,7 +251,6 @@ func (s replicateService) overwriteCreateCollectionMessage(sourceCluster *replic
 		body.PhysicalChannelNames[idx] = targetPChannel
 		body.VirtualChannelNames[idx] = strings.Replace(body.VirtualChannelNames[idx], sourcePChannel, targetPChannel, 1)
 	}
-	createCollectionMsg.OverwriteBody(body)
 	return nil
 }
 
@@ -269,4 +298,11 @@ func (s replicateService) overwriteAlterLoadConfigMessage(msg message.ReplicateM
 	header := alterLoadConfigMsg.Header()
 	header.UseLocalReplicaConfig = true
 	alterLoadConfigMsg.OverwriteHeader(header)
+}
+
+// A replication request may hold the accessor lifetime while the node's catalog loader is blocked.
+func (w *walAccesserImpl) getControlChannel(ctx context.Context) (string, error) {
+	ctx, cancel := contextutil.MergeContext(ctx, w.ctx)
+	defer cancel()
+	return cchannel.Get(ctx)
 }

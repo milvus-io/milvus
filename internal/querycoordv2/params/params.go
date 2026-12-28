@@ -51,10 +51,6 @@ func GenerateEtcdConfig() *paramtable.EtcdConfig {
 	return &Params.EtcdCfg
 }
 
-func RandomMetaRootPath() string {
-	return "test-query-coord-" + strconv.FormatInt(rand.Int63(), 10)
-}
-
 func RandomIncrementIDAllocator() func() (int64, error) {
 	id := rand.Int63() / 2
 	return func() (int64, error) {

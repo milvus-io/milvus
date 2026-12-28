@@ -24,19 +24,16 @@ import (
 
 type Meta struct {
 	*CollectionManager
-	*ReplicaManager
 	*ResourceManager
 }
 
 func NewMeta(
-	idAllocator func() (int64, error),
 	catalog metastore.QueryCoordCatalog,
 	nodeMgr *session.NodeManager,
 	metaView metacache.MetaView,
 ) *Meta {
 	return &Meta{
-		NewCollectionManager(catalog, metaView),
-		NewReplicaManager(idAllocator, catalog),
+		NewCollectionManager(metaView),
 		NewResourceManager(catalog, nodeMgr),
 	}
 }

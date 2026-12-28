@@ -26,7 +26,7 @@ Each record contains:
 - exact field-to-index references: each LoadFieldConfig contains field_id and
   repeated index_ids, including all selected JSON path indexes for a field;
 - a persisted `auto_load` source flag, used by preparation priority only when the
-  target shard has no healthy Up View;
+  target shard is still in its initial load;
 - replica IDs, resource groups and priorities; target node placement belongs
   to Balancer and actual lifecycle state belongs to ShardViewRegistry.
 
@@ -112,14 +112,15 @@ of physical objects are distinct from recovering the new-format records.
 
 ## Index DDL updates
 
-CreateIndex and DropIndex update the corresponding active LoadInfo as part of
-their durable DDL completion workflow. AlterIndex retains its existing admission
-rule: index parameters cannot be hot-updated on a loaded collection. It does not
-publish a live LoadInfo update; the next load obtains the updated metadata.
+CreateIndex, DropIndex, and AlterIndex update the corresponding active LoadInfo as part of
+their durable DDL completion workflow. Non-hot-reloadable index parameters still cannot be
+updated on a loaded collection, while hot-reloadable properties (such as scalar index
+`visible`) may be altered while loaded and publish a live LoadInfo update immediately.
 
 | DDL | New LoadInfo contents | Preparation effect |
 | --- | --- | --- |
-| CreateIndex | Add the exact IndexID for the affected field | New Views prepare the selected index when its artifacts are available |
+| CreateIndex | Add the visible IndexID for the affected field | New Views prepare the selected index when its artifacts are available |
+| AlterIndex | Recompute visible IndexIDs for the affected collection | New Views load newly visible indexes and drop hidden ones |
 | DropIndex | Remove the index reference | New Views stop selecting that index and prepare the remaining query capabilities |
 
 Persist index metadata first, then publish the corresponding immutable LoadInfo
@@ -189,10 +190,9 @@ On recovery, rebuild all persisted View references before enabling GC. Merely
 loading current configuration is insufficient to decide which historical
 versions are unreferenced.
 
-Release stops new View planning for the collection and joins the next pending
-background reconciliation batch. Concurrent releases share that batch's
-completion, which drains any planning that captured the old intent. Each release
-then waits for its own QueryViews to complete node cleanup and durable removal.
+Release withdraws the collection's load intent and directly requests teardown
+on its resident shard managers. The callback waits for those managers to finish
+node cleanup and durable removal.
 It deletes **all** CollectionLoadConfig versions and
 completes the Release workflow. There is no retained maximum, inactive version
 or LoadInfo tombstone after Release. DropCollection likewise does not retain a
@@ -201,7 +201,7 @@ load version after its cleanup finishes.
 The existing durable DropLoadConfig broadcast owns Release completion and
 retries after failure. Startup recovers persisted requirements and View references,
 then starts worker synchronization and callback replay. A retried Release withdraws
-the recovered load intent and drains any reconciliation that already observed it.
+the recovered load intent and repeats the registry release request.
 It does not require a separate pending-release scan or an additional persisted
 intent flag. Callback completion waits for final deletion; Broadcaster retains the
 collection lock so a later Load cannot overtake cleanup. Startup must not wait for
@@ -238,14 +238,11 @@ Key source packages: `internal/views/coord/loadmgr/`,
 
 ### Serving-lease preemption on explicit release
 
-StopPlanning publishes the absence of collection load intent and triggers the
-Balancer. Its release plan carries QueryViewControl.preempt_serving_lease for
-all residual shards of unloaded collections. This includes
-old Views already waiting in Down. The ordinary balancer RequestRelease entry
-retains its lease semantics for replica retirement. Balancer applies the controlled release through the shard manager, including
-already-Down Views. DDL callbacks only withdraw intent and wait; they never
-modify View state directly. DropCollection shares the DropLoadConfig callback. Final registry removal and LoadConfig deletion remain
-the release completion fence.
+StopPlanning synchronously publishes the withdrawal. The registry snapshots
+resident managers and requests release with `preempt_serving_lease`, including
+for old Views already in Down. Replica retirement retains ordinary lease
+protection. DropCollection shares the DropLoadConfig callback. Final registry
+removal and LoadConfig deletion precede the acknowledgement.
 
 ### AutoLoad source
 
@@ -261,9 +258,9 @@ it. An explicit manual LoadCollection/LoadPartitions publishes false; refresh-on
 loads retain the existing intent. Full Release removes it with the load records.
 
 Recent traffic without a healthy Up View still selects the recovery baseline
-and traffic bonus first. Otherwise AutoLoad without a healthy Up View selects
-+10, even with cold access history. AutoLoad with a healthy Up View follows
-ordinary active/cold handoff scoring. Existing QueryView priorities stay immutable.
+and traffic bonus first. Otherwise AutoLoad selects +10 only until the shard has first reached Up.
+After Coord restart, surviving Up, Down, or Unrecoverable records count as
+evidence of a previous Up. Subsequent recovery uses ordinary access and health scoring. Existing QueryView priorities stay immutable.
 
 A source-only change retains LoadInfoVersion and all View references. Under the
 existing collection update lock, persist the replacement before publishing it to

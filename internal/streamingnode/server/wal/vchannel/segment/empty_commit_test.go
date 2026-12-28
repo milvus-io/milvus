@@ -94,6 +94,26 @@ func TestEmptyFinalCommitWaitsForRetirementAndRecovers(t *testing.T) {
 	require.True(t, recovered.EnsureFinalCommit())
 	require.Empty(t, recovered.pendingTasks)
 	require.Equal(t, 3, calls)
+
+	// An inherited allocation with no DML position can retire at the actual
+	// migration FlushAll, even when it never receives an Insert.
+	meta.State = streamingpb.SegmentAssignmentState_SEGMENT_ASSIGNMENT_STATE_SEALED
+	meta.CheckpointTimeTick = 0
+	empty := newSegmentViewFromMeta(meta, nil, config)
+	flushAll := message.NewFlushAllMessageBuilderV2().WithAllVChannel().WithUnreplicable().
+		WithHeader(&message.FlushAllMessageHeader{}).WithBody(&message.FlushAllMessageBody{}).
+		MustBuildMutable().WithTimeTick(100).IntoImmutableMessage(walimplstest.NewTestMessageID(100))
+	owner = message.NewOwnedImmutableMessage(flushAll, nil)
+	dispatch = owner.Clone()
+	require.True(t, empty.Flush(ctx, dispatch))
+	dispatch.Release()
+	owner.Release()
+	empty.ResumePendingRecovery()
+	require.NoError(t, empty.pendingFinalCommit.Execute(ctx))
+	committed := empty.ConsumeDirtyAndGetSnapshot()
+	require.Equal(t, streamingpb.SegmentAssignmentState_SEGMENT_ASSIGNMENT_STATE_TOMBSTONED, committed.GetState())
+	require.EqualValues(t, 100, committed.GetCheckpointTimeTick())
+	require.Equal(t, 4, calls)
 }
 
 func TestFinalCommitUsesCumulativeRows(t *testing.T) {

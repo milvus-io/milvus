@@ -62,14 +62,17 @@ func loadReshardResultManifest(ctx context.Context, cm storage.ChunkManager, job
 	return manifest, nil
 }
 
-func validateReshardManifest(manifest *importv3pb.ReshardManifest) error {
+func validateReshardManifest(manifest *importv3pb.ReshardManifest, expectedRunID int64) error {
 	if manifest == nil {
 		return merr.WrapErrDataIntegrityMsg("reshard manifest is nil")
 	}
+	// Older manifests omit run_id (0); keep accepting them across upgrades.
+	if manifest.GetRunId() < 0 || (manifest.GetRunId() > 0 && manifest.GetRunId() != expectedRunID) {
+		return merr.WrapErrDataIntegrityMsg("reshard manifest run_id mismatch: got=%d want=%d", manifest.GetRunId(), expectedRunID)
+	}
 	seen := make(map[string]struct{}, len(manifest.GetFragments()))
 	for _, fragment := range manifest.GetFragments() {
-		// LogicalBytes is the fragment's normalized decoded bytes; it only sizes
-		// segment plans, so the check stays a non-negativity guard.
+		// Older manifests may omit logical bytes; preserve those tasks during recovery.
 		if fragment == nil || fragment.GetPath() == "" || fragment.GetRows() < 0 || fragment.GetLogicalBytes() < 0 || fragment.GetVchannelIndex() < 0 || fragment.GetPartitionId() <= 0 {
 			return merr.WrapErrDataIntegrityMsg("invalid reshard fragment descriptor")
 		}
@@ -117,7 +120,7 @@ func validateImportResults(results []*datapb.ImportTaskV3Result, segmentCount in
 // persists the task Completed marker only after this function succeeds, which
 // keeps the existing V2 marker-last recovery shape: a crash between segment
 // batches and the task marker simply replays the same worker result.
-func applyImportResults(ctx context.Context, mt *meta.Meta, collectionID int64, schemaVersion int32, segmentIDs []int64, sorted, namespaceSorted bool, results []*datapb.ImportTaskV3Result) error {
+func applyImportResults(ctx context.Context, mt *meta.Meta, collectionID int64, schemaVersion int32, segmentIDs []int64, sorted bool, results []*datapb.ImportTaskV3Result) error {
 	for _, result := range results {
 		if result == nil || result.GetManifestPath() != "" {
 			continue
@@ -137,7 +140,7 @@ func applyImportResults(ctx context.Context, mt *meta.Meta, collectionID int64, 
 	operators := make([]meta.UpdateOperator, 0, len(results)*9)
 	for index, result := range results {
 		segmentID := segmentIDs[index]
-		operators = append(operators, validateImportResultSegmentOperator(collectionID, segmentID, result, sorted, namespaceSorted))
+		operators = append(operators, validateImportResultSegmentOperator(collectionID, segmentID, result, sorted))
 		if result.GetRows() == 0 {
 			// A zero-row result leaves the preallocated placeholder with nothing
 			// to load, index, or commit: drop it at acceptance. The drop is
@@ -156,7 +159,7 @@ func applyImportResults(ctx context.Context, mt *meta.Meta, collectionID int64, 
 				meta.UpdateImportedRows(segmentID, result.GetRows()),
 				meta.UpdateSegmentStats(segmentID, result.GetStatistics()),
 				meta.UpdateImportSegmentPosition(segmentID, result.GetStatistics().GetTimestampFrom(), result.GetStatistics().GetTimestampTo()),
-				updateImportResultProjectionOperator(segmentID, result, sorted, namespaceSorted),
+				updateImportResultProjectionOperator(segmentID, result, sorted),
 				meta.UpdateStatusOperator(segmentID, commonpb.SegmentState_Flushed),
 				updateImportV3SchemaVersion(segmentID, schemaVersion),
 			)
@@ -171,7 +174,7 @@ func applyImportResults(ctx context.Context, mt *meta.Meta, collectionID int64, 
 				meta.UpdateImportedRows(segmentID, result.GetRows()),
 				meta.UpdateSegmentStats(segmentID, result.GetStatistics()),
 				meta.UpdateImportSegmentPosition(segmentID, result.GetStatistics().GetTimestampFrom(), result.GetStatistics().GetTimestampTo()),
-				updateImportResultProjectionOperator(segmentID, result, sorted, namespaceSorted),
+				updateImportResultProjectionOperator(segmentID, result, sorted),
 				meta.UpdateStatusOperator(segmentID, commonpb.SegmentState_Flushed),
 				updateImportV3SchemaVersion(segmentID, schemaVersion),
 			)
@@ -212,7 +215,7 @@ func importV3SegmentStatsNonZero(stats *datapb.Statistics) bool {
 		stats.GetFieldLogicalSizes() != nil
 }
 
-func validateImportResultSegmentOperator(collectionID, segmentID int64, result *datapb.ImportTaskV3Result, sorted, namespaceSorted bool) meta.UpdateOperator {
+func validateImportResultSegmentOperator(collectionID, segmentID int64, result *datapb.ImportTaskV3Result, sorted bool) meta.UpdateOperator {
 	return func(pack *meta.UpdateSegmentPack) bool {
 		segment := pack.Get(segmentID)
 		if segment == nil {
@@ -245,7 +248,7 @@ func validateImportResultSegmentOperator(collectionID, segmentID int64, result *
 				return pack.Fail(merr.WrapErrDataIntegrityMsg("import v3 segment %d contains unaccepted output", segmentID))
 			}
 		case commonpb.SegmentState_Flushed:
-			if !acceptedImportSegmentMatches(segment, result, sorted, namespaceSorted) {
+			if !acceptedImportSegmentMatches(segment, result, sorted) {
 				return pack.Fail(merr.WrapErrDataIntegrityMsg("replayed import v3 result conflicts with segment %d", segmentID))
 			}
 		default:
@@ -273,23 +276,22 @@ func validateImportResultSegmentOperator(collectionID, segmentID int64, result *
 	}
 }
 
-func updateImportResultProjectionOperator(segmentID int64, result *datapb.ImportTaskV3Result, sorted, namespaceSorted bool) meta.UpdateOperator {
+func updateImportResultProjectionOperator(segmentID int64, result *datapb.ImportTaskV3Result, sorted bool) meta.UpdateOperator {
 	return func(pack *meta.UpdateSegmentPack) bool {
 		segment := pack.Get(segmentID)
 		if segment == nil {
 			return pack.Fail(merr.WrapErrDataIntegrityMsg("import v3 segment %d is missing", segmentID))
 		}
 		segment.IsSorted = sorted
-		segment.IsSortedByNamespace = namespaceSorted
 		segment.ExpirQuantiles = append([]int64(nil), result.GetExpirationQuantiles()...)
 		return true
 	}
 }
 
-func acceptedImportSegmentMatches(segment *meta.SegmentInfo, result *datapb.ImportTaskV3Result, sorted, namespaceSorted bool) bool {
+func acceptedImportSegmentMatches(segment *meta.SegmentInfo, result *datapb.ImportTaskV3Result, sorted bool) bool {
 	if segment.GetNumOfRows() != result.GetRows() || segment.GetManifestPath() != result.GetManifestPath() ||
 		segment.GetStartPosition().GetTimestamp() != result.GetStatistics().GetTimestampFrom() || segment.GetDmlPosition().GetTimestamp() != result.GetStatistics().GetTimestampTo() ||
-		segment.GetIsSorted() != sorted || segment.GetIsSortedByNamespace() != namespaceSorted ||
+		segment.GetIsSorted() != sorted ||
 		!slices.Equal(segment.GetExpirQuantiles(), result.GetExpirationQuantiles()) ||
 		!proto.Equal(segment.GetStats(), result.GetStatistics()) {
 		return false

@@ -68,64 +68,59 @@ func (stats *PrimaryKeyStats) UnmarshalJSON(data []byte) error {
 		return err
 	}
 
-	err = json.Unmarshal(*messageMap["fieldID"], &stats.FieldID)
+	fieldID := messageMap["fieldID"]
+	if fieldID == nil {
+		return merr.WrapErrServiceInternalMsg("missing field ID in PK stats")
+	}
+	var decoded PrimaryKeyStats
+	err = json.Unmarshal(*fieldID, &decoded.FieldID)
 	if err != nil {
 		return err
 	}
 
-	stats.PkType = int64(schemapb.DataType_Int64)
-	if value, ok := messageMap["pkType"]; ok && value != nil {
-		var typeValue int64
-		err = json.Unmarshal(*value, &typeValue)
-		if err != nil {
+	if value := messageMap["pkType"]; value != nil {
+		if err := json.Unmarshal(*value, &decoded.PkType); err != nil {
 			return err
-		}
-		// valid pkType
-		if typeValue > 0 {
-			stats.PkType = typeValue
 		}
 	}
+	if decoded.PkType <= 0 {
+		decoded.PkType = int64(schemapb.DataType_Int64)
+	}
 
-	switch schemapb.DataType(stats.PkType) {
+	minMessage, maxMessage := messageMap["minPk"], messageMap["maxPk"]
+	switch schemapb.DataType(decoded.PkType) {
 	case schemapb.DataType_Int64:
-		stats.MaxPk = &Int64PrimaryKey{}
-		stats.MinPk = &Int64PrimaryKey{}
-
-		// Compatible with versions that only support int64 type primary keys
-		err = json.Unmarshal(*messageMap["max"], &stats.Max)
-		if err != nil {
+		// Compatible with versions that only support int64 type primary keys.
+		minPK, maxPK := messageMap["min"], messageMap["max"]
+		if minPK == nil || maxPK == nil {
+			return merr.WrapErrServiceInternalMsg("missing int64 PK bounds in PK stats")
+		}
+		if err := json.Unmarshal(*maxPK, &decoded.Max); err != nil {
 			return err
 		}
-		err = stats.MaxPk.SetValue(stats.Max)
-		if err != nil {
+		if err := json.Unmarshal(*minPK, &decoded.Min); err != nil {
 			return err
 		}
-
-		err = json.Unmarshal(*messageMap["min"], &stats.Min)
-		if err != nil {
-			return err
-		}
-		err = stats.MinPk.SetValue(stats.Min)
-		if err != nil {
-			return err
-		}
+		decoded.MaxPk = NewInt64PrimaryKey(decoded.Max)
+		decoded.MinPk = NewInt64PrimaryKey(decoded.Min)
 	case schemapb.DataType_VarChar:
-		stats.MaxPk = &VarCharPrimaryKey{}
-		stats.MinPk = &VarCharPrimaryKey{}
+		if minMessage != nil {
+			decoded.MinPk = &VarCharPrimaryKey{}
+		}
+		if maxMessage != nil {
+			decoded.MaxPk = &VarCharPrimaryKey{}
+		}
 	default:
 		return merr.WrapErrServiceInternalMsg("Invalid PK Data Type")
 	}
 
-	if maxPkMessage, ok := messageMap["maxPk"]; ok && maxPkMessage != nil {
-		err = json.Unmarshal(*maxPkMessage, stats.MaxPk)
-		if err != nil {
+	if minMessage != nil {
+		if err := json.Unmarshal(*minMessage, decoded.MinPk); err != nil {
 			return err
 		}
 	}
-
-	if minPkMessage, ok := messageMap["minPk"]; ok && minPkMessage != nil {
-		err = json.Unmarshal(*minPkMessage, stats.MinPk)
-		if err != nil {
+	if maxMessage != nil {
+		if err := json.Unmarshal(*maxMessage, decoded.MaxPk); err != nil {
 			return err
 		}
 	}
@@ -136,7 +131,7 @@ func (stats *PrimaryKeyStats) UnmarshalJSON(data []byte) error {
 		if err != nil {
 			return err
 		}
-		stats.BFType = bfType
+		decoded.BFType = bfType
 	}
 
 	if bfMessage, ok := messageMap["bf"]; ok && bfMessage != nil {
@@ -145,8 +140,10 @@ func (stats *PrimaryKeyStats) UnmarshalJSON(data []byte) error {
 			mlog.Warn(context.TODO(), "Failed to unmarshal bloom filter, use AlwaysTrueBloomFilter instead of return err", mlog.Err(err))
 			bf = bloomfilter.AlwaysTrueBloomFilter
 		}
-		stats.BF = bf
+		decoded.BF = bf
 	}
+
+	*stats = decoded
 
 	return nil
 }
@@ -352,6 +349,14 @@ type BM25Stats struct {
 
 const BM25VERSION int32 = 0
 
+// Wire format written by Serialize/SerializeToWriter: a fixed header of
+// version(int32) + numRow(int64) + numToken(int64), then whole
+// key(uint32) + value(int32) entries.
+const (
+	bm25StatsHeaderSize = 4 + 8 + 8
+	bm25StatsEntrySize  = 4 + 4
+)
+
 func NewBM25Stats() *BM25Stats {
 	return &BM25Stats{}
 }
@@ -472,7 +477,7 @@ func (m *BM25Stats) Clone() *BM25Stats {
 }
 
 func (m *BM25Stats) Serialize() ([]byte, error) {
-	buffer := bytes.NewBuffer(make([]byte, 0, m.rowsWithToken.len()*8+20))
+	buffer := bytes.NewBuffer(make([]byte, 0, bm25StatsHeaderSize+m.rowsWithToken.len()*bm25StatsEntrySize))
 
 	if err := binary.Write(buffer, common.Endian, BM25VERSION); err != nil {
 		return nil, err
@@ -531,7 +536,7 @@ func (m *BM25Stats) SerializeToWriter(w io.Writer) error {
 }
 
 func (m *BM25Stats) Deserialize(bs []byte) error {
-	if len(bs) < 20 {
+	if len(bs) < bm25StatsHeaderSize {
 		// Match EOF at a header field boundary and truncation within a field.
 		if len(bs) == 0 || len(bs) == 4 || len(bs) == 12 {
 			return io.EOF
@@ -539,9 +544,18 @@ func (m *BM25Stats) Deserialize(bs []byte) error {
 		return io.ErrUnexpectedEOF
 	}
 
-	dim := (len(bs) - 20) / 8
+	// Reject incomplete entries before changing the destination statistics.
+	// Match DeserializeFromReader's EOF at an entry field boundary.
+	if remainder := (len(bs) - bm25StatsHeaderSize) % bm25StatsEntrySize; remainder != 0 {
+		if remainder == 4 {
+			return io.EOF
+		}
+		return io.ErrUnexpectedEOF
+	}
+
+	dim := (len(bs) - bm25StatsHeaderSize) / bm25StatsEntrySize
 	for i := 0; i < dim; i++ {
-		off := 20 + i*8
+		off := bm25StatsHeaderSize + i*bm25StatsEntrySize
 		key := common.Endian.Uint32(bs[off : off+4])
 		value := int32(common.Endian.Uint32(bs[off+4 : off+8]))
 		shard := shardOf(key)

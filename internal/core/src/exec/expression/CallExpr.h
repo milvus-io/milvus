@@ -33,7 +33,6 @@
 #include "exec/expression/Expr.h"
 #include "expr/ITypeExpr.h"
 #include "fmt/core.h"
-#include "segcore/SegmentInterface.h"
 
 namespace milvus {
 namespace exec {
@@ -44,16 +43,12 @@ class PhyCallExpr : public Expr {
                 const std::shared_ptr<const milvus::expr::CallExpr>& expr,
                 const std::string& name,
                 milvus::OpContext* op_ctx,
-                const segcore::SegmentInternalInterface* segment,
                 int64_t active_count,
                 int64_t batch_size)
         : Expr(DataType::BOOL, std::move(input), name, op_ctx),
           expr_(expr),
           active_count_(active_count),
-          segment_(segment),
           batch_size_(batch_size) {
-        size_per_chunk_ = segment_->size_per_chunk();
-        num_chunk_ = upper_div(active_count_, size_per_chunk_);
         AssertInfo(
             batch_size_ > 0,
             fmt::format("expr batch size should greater than zero, but now: {}",
@@ -109,10 +104,6 @@ class PhyCallExpr : public Expr {
     std::shared_ptr<const milvus::expr::CallExpr> expr_;
 
     int64_t active_count_{0};
-    int64_t num_chunk_{0};
-    int64_t size_per_chunk_{0};
-
-    const segcore::SegmentInternalInterface* segment_;
     int64_t batch_size_;
 };
 

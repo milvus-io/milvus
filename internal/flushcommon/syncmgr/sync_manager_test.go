@@ -135,6 +135,9 @@ func (s *SyncManagerSuite) TestClose() {
 	f, err := manager.SyncData(context.Background(), nil)
 	s.Error(err)
 	s.Nil(f)
+	f, err = manager.SyncDataWithChunkManager(context.Background(), nil, s.chunkManager)
+	s.Error(err)
+	s.Nil(f)
 }
 
 func (s *SyncManagerSuite) TestCompacted() {
@@ -149,16 +152,18 @@ func (s *SyncManagerSuite) TestCompacted() {
 	s.metacache.EXPECT().GetSegmentsBy(mock.Anything, mock.Anything, mock.Anything).Return([]*metacache.SegmentInfo{seg})
 	s.metacache.EXPECT().UpdateSegments(mock.Anything, mock.Anything).Return()
 
-	manager := NewSyncManager(s.chunkManager)
-	task := s.getSuiteSyncTask()
+	manager := NewSyncManager(nil)
+	defer manager.Close()
+	task := s.getSuiteSyncTask().WithChunkManager(nil)
 	task.WithMetaWriter(BrokerMetaWriter(s.broker, 1))
 
-	f, err := manager.SyncData(context.Background(), task)
+	f, err := manager.SyncDataWithChunkManager(context.Background(), task, s.chunkManager)
 	s.NoError(err)
 	s.NotNil(f)
 
 	_, err = f.Await()
 	s.NoError(err)
+	s.Same(s.chunkManager, task.chunkManager)
 	s.EqualValues(1001, segmentID.Load())
 }
 

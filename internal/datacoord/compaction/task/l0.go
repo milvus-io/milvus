@@ -72,9 +72,8 @@ func (t *L0CompactionTask) GetTaskState() taskcommon.State {
 
 // GetTaskResource prices an L0 compaction by what the worker holds in memory:
 // the delta logs of every input L0 segment, and the PK stats logs (bloom
-// filters) of every target segment the deletes are applied to. The worker's
-// l0_compactor.go loads these through loadBF in batches; summing all targets
-// is conservative across batches. On a large collection
+// filters) of every target segment the deletes are applied to. The worker holds all target filters
+// while it routes one batch of deletes at a time. On a large collection
 // the targets' stats logs usually outweigh the delta logs. The targets are
 // the segments the plan will select (targetSegments), read at pricing time;
 // a segment that flushes between pricing and dispatch is not counted.
@@ -86,7 +85,7 @@ func (t *L0CompactionTask) GetTaskResource() taskcommon.Resource {
 			if segment == nil {
 				return taskresource.Default(), false
 			}
-			deltaSize += segment.EnsureStats().GetDeltaBinlogSize()
+			deltaSize = meta.SaturatingAdd(deltaSize, segment.EnsureStats().GetDeltaBinlogSize())
 		}
 		targets, err := t.targetSegments()
 		if err != nil {
@@ -98,7 +97,7 @@ func (t *L0CompactionTask) GetTaskResource() taskcommon.Resource {
 		// priced again, on the stats logs its final flush added.
 		exact := true
 		for _, segment := range targets {
-			statsSize += segment.EnsureStats().GetStatsBinlogSize()
+			statsSize = meta.SaturatingAdd(statsSize, segment.EnsureStats().GetStatsBinlogSize())
 			if segment.GetState() == commonpb.SegmentState_Sealed {
 				exact = false
 			}
@@ -403,7 +402,6 @@ func (t *L0CompactionTask) SelectFlushedSegment() ([]*meta.SegmentInfo, []*datap
 			CollectionID:        info.GetCollectionID(),
 			PartitionID:         info.GetPartitionID(),
 			IsSorted:            info.GetIsSorted(),
-			IsSortedByNamespace: info.GetIsSortedByNamespace(),
 			Manifest:            info.GetManifestPath(),
 			CommitTimestamp:     info.GetCommitTimestamp(),
 		})
@@ -414,10 +412,6 @@ func (t *L0CompactionTask) SelectFlushedSegment() ([]*meta.SegmentInfo, []*datap
 
 func (t *L0CompactionTask) BuildCompactionRequest() (*datapb.CompactionPlan, error) {
 	taskProto := t.taskProto.Load().(*datapb.CompactionTask)
-	compactionParams, err := compaction.GenerateJSONParams(taskProto.GetSchema())
-	if err != nil {
-		return nil, err
-	}
 	plan := &datapb.CompactionPlan{
 		PlanID:        taskProto.GetPlanID(),
 		StartTime:     taskProto.GetStartTime(),
@@ -427,7 +421,6 @@ func (t *L0CompactionTask) BuildCompactionRequest() (*datapb.CompactionPlan, err
 		TotalRows:     taskProto.GetTotalRows(),
 		Schema:        taskProto.GetSchema(),
 		SlotUsage:     t.GetSlotUsage(),
-		JsonParams:    compactionParams,
 	}
 
 	log := mlog.With(mlog.FieldTaskID(taskProto.GetTriggerID()), mlog.Int64("planID", plan.GetPlanID()))
@@ -438,16 +431,15 @@ func (t *L0CompactionTask) BuildCompactionRequest() (*datapb.CompactionPlan, err
 			return nil, merr.WrapErrSegmentNotFound(segID)
 		}
 		plan.SegmentBinlogs = append(plan.SegmentBinlogs, &datapb.CompactionSegmentBinlogs{
-			SegmentID:           segID,
-			CollectionID:        segInfo.GetCollectionID(),
-			PartitionID:         segInfo.GetPartitionID(),
-			Level:               segInfo.GetLevel(),
-			InsertChannel:       segInfo.GetInsertChannel(),
-			Deltalogs:           segInfo.GetDeltalogs(),
-			IsSorted:            segInfo.GetIsSorted(),
-			IsSortedByNamespace: segInfo.GetIsSortedByNamespace(),
-			Manifest:            segInfo.GetManifestPath(),
-			CommitTimestamp:     segInfo.GetCommitTimestamp(),
+			SegmentID:       segID,
+			CollectionID:    segInfo.GetCollectionID(),
+			PartitionID:     segInfo.GetPartitionID(),
+			Level:           segInfo.GetLevel(),
+			InsertChannel:   segInfo.GetInsertChannel(),
+			Deltalogs:       segInfo.GetDeltalogs(),
+			IsSorted:        segInfo.GetIsSorted(),
+			Manifest:        segInfo.GetManifestPath(),
+			CommitTimestamp: segInfo.GetCommitTimestamp(),
 		})
 		segments = append(segments, segInfo)
 	}
@@ -457,11 +449,28 @@ func (t *L0CompactionTask) BuildCompactionRequest() (*datapb.CompactionPlan, err
 		log.Warn(context.TODO(), "invalid L0 compaction plan, unable to select flushed segments", mlog.Err(err))
 		return nil, err
 	}
+	params := compaction.GenParams()
+	var deltaSize, statsSize int64
+	for _, segment := range segments {
+		deltaSize = meta.SaturatingAdd(deltaSize, segment.EnsureStats().GetDeltaBinlogSize())
+	}
+	for _, segment := range flushedSegments {
+		statsSize = meta.SaturatingAdd(statsSize, segment.EnsureStats().GetStatsBinlogSize())
+	}
+	plan.ReadBasisBytes = taskresource.L0Basis(deltaSize, statsSize)
+	plan.JsonParams, err = params.MarshalForSchema(taskProto.GetSchema())
+	if err != nil {
+		return nil, err
+	}
 	if len(flushedSegments) == 0 {
 		// Fast finish: no target segments to compact with, return plan with only L0 segments
 		log.Info(context.TODO(), "l0Compaction available non-L0 Segments is empty, will fast finish",
 			mlog.Any("target position", taskProto.GetPos()))
 		return plan, nil
+	}
+
+	if err := meta.WrapPluginContext(taskProto.GetCollectionID(), taskProto.GetSchema().GetProperties(), plan); err != nil {
+		return nil, err
 	}
 
 	segments = append(segments, flushedSegments...)
@@ -479,9 +488,6 @@ func (t *L0CompactionTask) BuildCompactionRequest() (*datapb.CompactionPlan, err
 		mlog.Any("target segments count", len(flushedSegBinlogs)),
 		mlog.Any("PreAllocatedLogIDs", logIDRange))
 
-	if err := meta.WrapPluginContext(taskProto.GetCollectionID(), taskProto.GetSchema().GetProperties(), plan); err != nil {
-		return nil, err
-	}
 	return plan, nil
 }
 

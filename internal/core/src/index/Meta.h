@@ -82,6 +82,9 @@ constexpr const char* FM_SA_SAMPLE_RATE = "fm_sa_sample_rate";
 // FM-index build param: rank-directory block granularity in bytes (power-of-two
 // multiple of 8 in [8, 128]); larger shrinks resident directory RAM. Default 64.
 constexpr const char* FM_BLOCK_BYTES = "fm_block_bytes";
+// Bit-sliced index for INT8, INT16, INT32 and INT64 fields. Selected only by
+// this explicit index type.
+constexpr const char* BSI_INDEX_TYPE = "BSI";
 
 constexpr const char* JSON_KEY_STATS_INDEX_TYPE = "JsonKeyStats";
 // index meta
@@ -100,7 +103,17 @@ constexpr const char* HYBRID_LOW_CARDINALITY_INDEX_TYPE =
 constexpr const char* HYBRID_HIGH_CARDINALITY_INDEX_TYPE =
     "hybrid_high_cardinality_index_type";
 
+// System-reserved index-param key carrying the PK lookup index type (design
+// 20261119). Only DataCoord-set pk_indexed segments carry it; user scalar
+// indexes on the PK field never do, so segcore can distinguish the explicit
+// pk_indexed fact from a user INVERTED/Trie/STL_SORT index.
+constexpr const char* PK_INDEX_TYPE = "pk_index_type";
+// Values of PK_INDEX_TYPE. STL_SORT is the in-repo PK lookup implementation;
+// OTHER is a future implementation (e.g. a dedicated PK index family).
+constexpr const char* PK_INDEX_TYPE_STL_SORT = "STL_SORT";
+
 // index config key
+constexpr const char* ENABLE_ASYNC_LOAD = "enable_async_load";
 constexpr const char* MMAP_FILE_PATH = "mmap_filepath";
 constexpr const char* ENABLE_MMAP = "enable_mmap";
 constexpr const char* ENABLE_MMAP_I2O_MAP = "enable_mmap_i2o_map";
@@ -109,6 +122,7 @@ constexpr const char* WARMUP = "warmup";
 constexpr const char* INDEX_FILES = "index_files";
 constexpr const char* INDEX_SIZE = "index_size";
 constexpr const char* ENABLE_OFFSET_CACHE = "indexoffsetcache.enabled";
+constexpr const char* LEGACY_ROW_DOMAIN_KEY = "legacy_row_domain";
 
 // VecIndex file metas
 constexpr const char* DISK_ANN_PREFIX_PATH = "index_prefix";

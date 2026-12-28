@@ -75,9 +75,8 @@ func (suite *ResourceObserverSuite) SetupTest() {
 
 	// meta
 	suite.store = mocks.NewQueryCoordCatalog(suite.T())
-	idAllocator := RandomIncrementIDAllocator()
 	suite.nodeMgr = session.NewNodeManager()
-	suite.meta = meta.NewMeta(idAllocator, suite.store, suite.nodeMgr, metacache.NewMetaStore(nil))
+	suite.meta = meta.NewMeta(suite.store, suite.nodeMgr, metacache.NewMetaStore(nil))
 
 	suite.observer = NewResourceObserver(suite.meta)
 

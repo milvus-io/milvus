@@ -20,9 +20,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"strconv"
+	"strings"
 	"unsafe"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/hardware"
@@ -51,16 +53,45 @@ const (
 	MaxBeamWidth  = 16
 )
 
-var configableIndexParams = typeutil.NewSet[string]()
+var (
+	configableIndexParams    = typeutil.NewSet[string]()
+	hotReloadableIndexParams = typeutil.NewSet[string]()
+)
 
 func init() {
 	configableIndexParams.Insert(common.MmapEnabledKey)
 	configableIndexParams.Insert(common.IndexOffsetCacheEnabledKey)
 	configableIndexParams.Insert(common.WarmupKey)
+	configableIndexParams.Insert(common.IndexVisibleKey)
+
+	hotReloadableIndexParams.Insert(common.IndexVisibleKey)
 }
 
 func IsConfigableIndexParam(key string) bool {
 	return configableIndexParams.Contain(key)
+}
+
+func IsHotReloadableIndexParam(key string) bool {
+	return hotReloadableIndexParams.Contain(key)
+}
+
+// OnlyHotReloadableIndexParams reports whether an AlterIndex request only modifies
+// or deletes hot-reloadable properties that do not require collection release.
+func OnlyHotReloadableIndexParams(extraParams []*commonpb.KeyValuePair, deleteKeys []string) bool {
+	if len(extraParams) == 0 && len(deleteKeys) == 0 {
+		return false
+	}
+	for _, kv := range extraParams {
+		if !IsHotReloadableIndexParam(kv.GetKey()) {
+			return false
+		}
+	}
+	for _, key := range deleteKeys {
+		if !IsHotReloadableIndexParam(key) {
+			return false
+		}
+	}
+	return true
 }
 
 func getRowDataSizeOfFloatVector(numRows int64, dim int64) int64 {
@@ -173,8 +204,9 @@ func FillDiskIndexParams(params *paramtable.ComponentParam, indexParams map[stri
 	var pqCodeBudgetGBRatio string
 	var buildNumThreadsRatio string
 	var searchCacheBudgetGBRatio string
+	autoIndex := params.AutoIndexConfig.Enable.GetAsBool()
 
-	if params.AutoIndexConfig.Enable.GetAsBool() {
+	if autoIndex {
 		indexParams := params.AutoIndexConfig.IndexParams.GetAsJSONMap()
 		var ok bool
 		maxDegree, ok = indexParams[MaxDegreeKey]
@@ -200,11 +232,17 @@ func FillDiskIndexParams(params *paramtable.ComponentParam, indexParams map[stri
 		searchCacheBudgetGBRatio = params.CommonCfg.SearchCacheBudgetGBRatio.GetValue()
 	}
 
-	indexParams[MaxDegreeKey] = maxDegree
-	indexParams[SearchListSizeKey] = searchListSize
-	indexParams[PQCodeBudgetRatioKey] = pqCodeBudgetGBRatio
+	for key, value := range map[string]string{
+		MaxDegreeKey:              maxDegree,
+		SearchListSizeKey:         searchListSize,
+		PQCodeBudgetRatioKey:      pqCodeBudgetGBRatio,
+		SearchCacheBudgetRatioKey: searchCacheBudgetGBRatio,
+	} {
+		if _, exists := indexParams[key]; !exists || autoIndex {
+			indexParams[key] = value
+		}
+	}
 	indexParams[NumBuildThreadRatioKey] = buildNumThreadsRatio
-	indexParams[SearchCacheBudgetRatioKey] = searchCacheBudgetGBRatio
 
 	return nil
 }
@@ -221,6 +259,9 @@ func GetIndexParams(indexParams []*commonpb.KeyValuePair, key string) string {
 // UpdateDiskIndexBuildParams update index params for `buildIndex` (override search cache size in `CreateIndex`)
 func UpdateDiskIndexBuildParams(params *paramtable.ComponentParam, indexParams []*commonpb.KeyValuePair) ([]*commonpb.KeyValuePair, error) {
 	existedVal := GetIndexParams(indexParams, SearchCacheBudgetRatioKey)
+	if !params.AutoIndexConfig.Enable.GetAsBool() && len(existedVal) != 0 {
+		return indexParams, nil
+	}
 
 	var searchCacheBudgetGBRatio string
 	if params.AutoIndexConfig.Enable.GetAsBool() {
@@ -270,14 +311,6 @@ func UpdateDiskIndexBuildParams(params *paramtable.ComponentParam, indexParams [
 // SetDiskIndexBuildParams set index build params with ratio params on indexNode
 // IndexNode cal build param with ratio params and cpu count, memory count...
 func SetDiskIndexBuildParams(indexParams map[string]string, fieldDataSize int64) error {
-	pqCodeBudgetGBRatioStr, ok := indexParams[PQCodeBudgetRatioKey]
-	if !ok {
-		return merr.WrapErrParameterInvalidMsg("index param pqCodeBudgetGBRatio not exist")
-	}
-	pqCodeBudgetGBRatio, err := strconv.ParseFloat(pqCodeBudgetGBRatioStr, 64)
-	if err != nil {
-		return err
-	}
 	buildNumThreadsRatioStr, ok := indexParams[NumBuildThreadRatioKey]
 	if !ok {
 		return merr.WrapErrParameterInvalidMsg("index param buildNumThreadsRatio not exist")
@@ -287,16 +320,16 @@ func SetDiskIndexBuildParams(indexParams map[string]string, fieldDataSize int64)
 		return err
 	}
 
-	searchCacheBudgetGBRatioStr, ok := indexParams[SearchCacheBudgetRatioKey]
-	// set generate cache size when cache ratio param not set
-	if ok {
-		SearchCacheBudgetGBRatio, err := strconv.ParseFloat(searchCacheBudgetGBRatioStr, 64)
-		if err != nil {
-			return err
+	if pqCodeBudgetGBRatioStr, ok := indexParams[PQCodeBudgetRatioKey]; ok {
+		if pqCodeBudgetGBRatio, err := strconv.ParseFloat(pqCodeBudgetGBRatioStr, 64); err == nil {
+			indexParams[PQCodeBudgetKey] = fmt.Sprintf("%f", float32(fieldDataSize)*float32(pqCodeBudgetGBRatio)/(1<<30))
 		}
-		indexParams[SearchCacheBudgetKey] = fmt.Sprintf("%f", float32(fieldDataSize)*float32(SearchCacheBudgetGBRatio)/(1<<30))
 	}
-	indexParams[PQCodeBudgetKey] = fmt.Sprintf("%f", float32(fieldDataSize)*float32(pqCodeBudgetGBRatio)/(1<<30))
+	if searchCacheBudgetGBRatioStr, ok := indexParams[SearchCacheBudgetRatioKey]; ok {
+		if searchCacheBudgetGBRatio, err := strconv.ParseFloat(searchCacheBudgetGBRatioStr, 64); err == nil {
+			indexParams[SearchCacheBudgetKey] = fmt.Sprintf("%f", float32(fieldDataSize)*float32(searchCacheBudgetGBRatio)/(1<<30))
+		}
+	}
 	indexParams[NumBuildThreadKey] = strconv.Itoa(int(float32(hardware.GetCPUNum()) * float32(buildNumThreadsRatio)))
 	indexParams[BuildDramBudgetKey] = fmt.Sprintf("%f", float32(hardware.GetFreeMemoryCount())/(1<<30))
 	return nil
@@ -386,4 +419,18 @@ func AppendPrepareLoadParams(params *paramtable.ComponentParam, indexParams map[
 		indexParams[k] = v
 	}
 	return nil
+}
+
+// JSONFlatIndexDeprecationReason is returned on successful logical index creation.
+const JSONFlatIndexDeprecationReason = "JSON flat indexes are deprecated; the index definition is retained, but no physical index is built"
+
+// IsJSONFlatIndex identifies logical-only JSON flat definitions, independently
+// of the resolved index type or whether the path covers a root or subtree.
+// The field type must come from a schema; non-JSON indexes may carry ignored JSON params.
+func IsJSONFlatIndex(dataType schemapb.DataType, params []*commonpb.KeyValuePair) bool {
+	if dataType != schemapb.DataType_JSON {
+		return false
+	}
+	cast := strings.TrimSpace(GetIndexParams(params, common.JSONCastTypeKey))
+	return strings.EqualFold(cast, "JSON") || cast == strconv.Itoa(int(schemapb.DataType_JSON))
 }

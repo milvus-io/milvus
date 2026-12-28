@@ -10,7 +10,9 @@ import (
 
 	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/querynodev2/qnview"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
@@ -219,4 +221,111 @@ func TestDispatchHonorsExclusiveSegmentCursor(t *testing.T) {
 	}
 	require.NoError(t, reg.WaitTransformVisible(ctx, 110))
 	require.Equal(t, []uint64{110}, segment.appliedTicks())
+}
+
+func TestDispatchReplaysTransformPayload(t *testing.T) {
+	mockey.PatchConvey("retained entry payload reaches apply unchanged", t, func() {
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		streams := newFakeStreamManager()
+		buffer := New(streams, 1)
+		defer buffer.Close()
+		guard, err := buffer.Acquire(ctx, newTestQueryView("v", 0))
+		require.NoError(t, err)
+		defer guard.Release()
+		entry := &streamingpb.TransformLogEntry{TimeTick: 20, Entry: &streamingpb.TransformLogEntry_Delete{Delete: &streamingpb.TransformDeleteEntry{Blocks: []*streamingpb.TransformDeleteBlock{{PartitionId: 2, PrimaryKeys: &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{7, 9}}}}}}}}}
+		stream := streams.stream("v")
+		stream.emit(wal.TransformLogStreamEvent{VChannel: "v", Entry: entry})
+		stream.emit(wal.TransformLogStreamEvent{VChannel: "v", SyncUp: &wal.TransformLogSyncUp{TimeTick: 20}})
+		var got *streamingpb.TransformLogEntry
+		var original func(*fakeSegment, context.Context, *streamingpb.TransformLogEntry) error
+		mockey.Mock((*fakeSegment).ApplyTransform).Origin(&original).To(func(s *fakeSegment, ctx context.Context, entry *streamingpb.TransformLogEntry) error {
+			got = proto.Clone(entry).(*streamingpb.TransformLogEntry)
+			return original(s, ctx, entry)
+		}).Build()
+		registration, err := buffer.RegisterSegment(ctx, &fakeSegment{id: 1, vchannel: "v"})
+		require.NoError(t, err)
+		defer registration.Unregister()
+		require.NoError(t, registration.WaitCatchup(ctx))
+		require.True(t, proto.Equal(entry, got))
+	})
+}
+
+func TestTransformTargetWaitsIndependentOfOwnerLocks(t *testing.T) {
+	b := newVChannelBuffer(nil, "p", "v", 10)
+	r := newRegistration(b, &fakeSegment{id: 1, vchannel: "v", startAfter: 10})
+	defer r.Unregister()
+	for _, tc := range []struct {
+		name    string
+		mu      *sync.Mutex
+		wait    func(context.Context, uint64) error
+		count   func() int64
+		advance func(uint64)
+	}{
+		{"buffer", &b.mu, b.waitTransformVisible, b.visibility.WaiterCount, b.onSyncUp},
+		{"registration", &r.errMu, r.WaitTransformVisible, r.progress.WaiterCount, r.publishProgress},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			near, far := make(chan error, 1), make(chan error, 1)
+			func() {
+				tc.mu.Lock()
+				defer tc.mu.Unlock()
+				go func() { near <- tc.wait(ctx, 20) }()
+				go func() { far <- tc.wait(ctx, 30) }()
+				require.Eventually(t, func() bool { return tc.count() == 2 }, time.Second, time.Millisecond)
+			}()
+			tc.advance(20)
+			require.NoError(t, <-near)
+			require.EqualValues(t, 1, tc.count())
+			tc.advance(30)
+			require.NoError(t, <-far)
+		})
+	}
+	failure := merr.WrapErrServiceInternalMsg("stream failed")
+	b.fail(failure)
+	require.NoError(t, b.waitTransformVisible(t.Context(), 30))
+	require.ErrorIs(t, b.waitTransformVisible(t.Context(), 31), failure)
+	r.finish(failure)
+	require.ErrorIs(t, r.WaitTransformVisible(t.Context(), 0), failure)
+}
+
+func TestUnregisterWakesVisibilityBeforeApplyDrains(t *testing.T) {
+	b := newVChannelBuffer(nil, "p", "v", 0)
+	r := newRegistration(b, &fakeSegment{id: 1, vchannel: "v"})
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	wait := make(chan error, 1)
+	go func() { wait <- r.WaitTransformVisible(ctx, 10) }()
+	require.Eventually(t, func() bool { return r.progress.WaiterCount() == 1 }, time.Second, time.Millisecond)
+	unregistered := make(chan struct{})
+	func() {
+		r.applyMu.Lock()
+		defer r.applyMu.Unlock()
+		go func() { r.Unregister(); close(unregistered) }()
+		require.ErrorIs(t, <-wait, context.Canceled)
+	}()
+	<-unregistered
+}
+
+func TestVisibilityFailureAndAdmission(t *testing.T) {
+	b := newVChannelBuffer(nil, "p", "v", 10)
+	require.Error(t, b.acquireLocked(9))
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	segment := &fakeSegment{id: 1, vchannel: "v", startAfter: 10}
+	_, err := b.registerSegment(ctx, segment)
+	require.ErrorIs(t, err, context.Canceled)
+	r := newRegistration(b, segment)
+	defer r.Unregister()
+	done := make(chan error, 1)
+	go func() { done <- r.WaitTransformVisible(t.Context(), 11) }()
+	require.Eventually(t, func() bool { return r.progress.WaiterCount() == 1 }, time.Second, time.Millisecond)
+	failure := merr.WrapErrServiceInternalMsg("transport failed")
+	r.finish(failure)
+	require.ErrorIs(t, <-done, failure)
+	b.fail(failure)
+	require.ErrorIs(t, b.ensureSubscribed(t.Context(), nil), failure)
+	require.ErrorIs(t, b.acquireLocked(10), failure)
 }

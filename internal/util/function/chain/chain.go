@@ -133,6 +133,9 @@ func (fc *FuncChain) Validate() error {
 // validateOperators is an internal helper that validates all operators in a single pass.
 // It checks that operators are not nil, have valid functions, and support the given stage.
 func (fc *FuncChain) validateOperators(stage string) error {
+	if stage == types.StagePostProcess && len(fc.operators) == 0 {
+		return merr.WrapErrParameterInvalidMsg("PostProcess requires at least one operator")
+	}
 	if stage == types.StageQueryScan {
 		if len(fc.operators) != 1 {
 			return merr.WrapErrParameterInvalidMsg("QueryScan requires exactly one grep operator")
@@ -141,6 +144,24 @@ func (fc *FuncChain) validateOperators(stage string) error {
 	for i, op := range fc.operators {
 		if op == nil {
 			return merr.WrapErrServiceInternalMsg("operator[%d] is nil", i)
+		}
+
+		if stage == types.StagePostProcess {
+			switch op.(type) {
+			case *MapOp, *SortOp:
+			default:
+				return merr.WrapErrParameterInvalidMsg("PostProcess supports only map and sort operators")
+			}
+			for _, name := range op.Inputs() {
+				if IsFunctionChainSystemName(name) && name != types.IDFieldName {
+					return merr.WrapErrParameterInvalidMsg("unsupported PostProcess system input %q", name)
+				}
+			}
+			for _, name := range op.Outputs() {
+				if IsFunctionChainSystemName(name) {
+					return merr.WrapErrParameterInvalidMsg("PostProcess cannot write system column %q", name)
+				}
+			}
 		}
 
 		if stage == types.StageQueryScan {

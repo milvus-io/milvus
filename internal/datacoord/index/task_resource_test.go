@@ -34,11 +34,15 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/session"
 	globalTask "github.com/milvus-io/milvus/internal/datacoord/task"
 	"github.com/milvus-io/milvus/internal/datacoord/taskresource"
+	"github.com/milvus-io/milvus/internal/metastore"
 	catalogmocks "github.com/milvus-io/milvus/internal/metastore/mocks"
 	"github.com/milvus-io/milvus/internal/metastore/model"
+	"github.com/milvus-io/milvus/internal/mocks"
+	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/internal/util/indexparamcheck"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/workerpb"
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -46,8 +50,8 @@ import (
 
 // fixtureIndexMeta adds an HNSW index on the fixture's vector field to mt.
 func fixtureIndexMeta(t *testing.T, mt *meta.Meta) (*meta.Meta, *IndexMeta) {
-	catalog := catalogmocks.NewDataCoordCatalog(t)
-	catalog.EXPECT().AlterSegmentIndexes(mock.Anything, mock.Anything).Return(nil).Maybe()
+	catalog := catalogmocks.NewGenericCatalog(t)
+	catalog.EXPECT().Update(mock.Anything, catalogmocks.SaveOf(metastore.SegmentIndexType)).Return(nil).Maybe()
 	im := createIndexMetaWithSegment(catalog, taskresource.FixtureCollectionID, taskresource.FixturePartitionID,
 		taskresource.FixtureSegmentID, 4, 101, 5)
 	mt.IndexCatalog = im
@@ -87,7 +91,8 @@ func TestTaskResource_IndexVarCharColumnGroup(t *testing.T) {
 		{GroupId: 0, FieldIds: []int64{101, 102}, MemorySize: 1 << 30},
 	}}
 	// The shared group's vector bytes must not dominate this varchar build.
-	want := taskresource.Index(taskresource.BigFixtureRows*(64+4), false)
+	assert.EqualValues(t, taskresource.BigFixtureRows*68, taskresource.EstimateFieldSize(segment, taskresource.FixtureSchema(), 102))
+	want := taskresource.Index(taskresource.BigFixtureRows*68, false)
 	it := bigFixtureIndexTask(mt, im)
 	assert.Equal(t, want, it.GetTaskResource())
 	assert.Equal(t, want, it.GetTaskResource()) // Cached estimate keeps the same cap.
@@ -102,7 +107,161 @@ func TestTaskResource_IndexScalar(t *testing.T) {
 	idx.IndexParams = []*commonpb.KeyValuePair{{Key: "index_type", Value: "INVERTED"}}
 
 	it := NewIndexBuildTask(&model.SegmentIndex{CollectionID: 1, PartitionID: 2, SegmentID: 3, IndexID: 4, BuildID: 5, NumRows: 1000}, 1, mt, im, nil, nil, nil)
-	assert.Equal(t, taskresource.Index(1000*64, false), it.GetTaskResource())
+	assert.Equal(t, taskresource.Index(taskresource.FixtureRows*68, false), it.GetTaskResource())
+}
+
+func TestTaskResource_ScalarSchemaCacheMiss(t *testing.T) {
+	paramtable.Init()
+	mt, im := fixtureIndexMeta(t, taskresource.NewFixtureMeta(false))
+	idx := im.Indexes[1][4]
+	idx.FieldID = 102
+	idx.IndexParams = []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: "INVERTED"}}
+	taskresource.DropFixtureSchema(mt)
+	it := NewIndexBuildTask(&model.SegmentIndex{CollectionID: 1, SegmentID: 3, IndexID: 4}, 1, mt, im, nil, nil, nil)
+	assert.Equal(t, taskresource.Index(taskresource.FixtureSegmentSize, false), it.GetTaskResource())
+	schema := taskresource.FixtureSchema()
+	schema.Fields[2].DataType = schemapb.DataType_Int64
+	schema.Fields[2].TypeParams = nil
+	taskresource.PutFixtureSchema(mt, schema)
+	assert.Equal(t, taskresource.Index(taskresource.FixtureRows*8, false), it.GetTaskResource())
+}
+
+func TestTaskResource_IndexFieldLogicalSize(t *testing.T) {
+	paramtable.Init()
+	params := paramtable.Get()
+	require.NoError(t, params.Save(params.DataCoordCfg.TaskResourceIndexMemoryFactor.Key, "2"))
+	require.NoError(t, params.Save(params.DataCoordCfg.TaskResourceMinTaskMemory.Key, "1MB"))
+	require.NoError(t, params.Save(params.DataCoordCfg.TaskResourceDefaultCPU.Key, "1"))
+	require.NoError(t, params.Save(params.DataCoordCfg.TaskResourceVectorIndexCPU.Key, "8"))
+	t.Cleanup(func() {
+		params.Reset(params.DataCoordCfg.TaskResourceIndexMemoryFactor.Key)
+		params.Reset(params.DataCoordCfg.TaskResourceMinTaskMemory.Key)
+		params.Reset(params.DataCoordCfg.TaskResourceDefaultCPU.Key)
+		params.Reset(params.DataCoordCfg.TaskResourceVectorIndexCPU.Key)
+	})
+
+	for _, tc := range []struct {
+		name         string
+		indexType    string
+		fieldType    schemapb.DataType
+		payloadBytes uint64
+		validityBits uint64
+		wantCPU      int64
+		wantMemory   int64
+	}{
+		{"ngram payload", "NGRAM", schemapb.DataType_Text, 1 << 30, 0, 4, 2 << 30},
+		{"inverted payload", "INVERTED", schemapb.DataType_Text, 1 << 30, 0, 4, 2 << 30},
+		{"json payload", "INVERTED", schemapb.DataType_JSON, 1 << 30, 0, 4, 2 << 30},
+		{"integer payload", "INVERTED", schemapb.DataType_Int64, 8000000, 0, 4, 16000000},
+		{"large varchar payload", "INVERTED", schemapb.DataType_VarChar, 800 << 20, 0, 4, 1600 << 20},
+		{"large ngram payload", "NGRAM", schemapb.DataType_VarChar, 800 << 20, 0, 4, 1600 << 20},
+		{"varchar payload", "INVERTED", schemapb.DataType_VarChar, 32000000, 0, 4, 64000000},
+		// Half the million 128-dimensional vectors are null: 256 MB of values
+		// plus a 125 KB validity bitmap, with the existing 2x index factor.
+		{"nullable vector payload", "HNSW", schemapb.DataType_FloatVector, 256000000, 1000000, 8, 512250000},
+		// With the default FM parameters, the suffix-array phase determines
+		// these peaks for one million VARCHAR rows (including empty values).
+		{"fmindex payload", indexparamcheck.IndexFMINDEX, schemapb.DataType_VarChar, 32000000, 0, 4, 373930884},
+		{"ngram known zero", "NGRAM", schemapb.DataType_Text, 0, 0, 4, 2 << 20},
+		{"inverted known zero", "INVERTED", schemapb.DataType_Text, 0, 0, 4, 2 << 20},
+		{"fmindex known zero", indexparamcheck.IndexFMINDEX, schemapb.DataType_VarChar, 0, 0, 4, 64930884},
+		{"empty sparse vectors", "SPARSE_INVERTED_INDEX", schemapb.DataType_SparseFloatVector, 0, 0, 8, 2 << 20},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mt, im := fixtureIndexMeta(t, taskresource.NewFixtureMeta(true))
+			schema := taskresource.FixtureSchema()
+			schema.Fields[2].DataType = tc.fieldType
+			schema.Fields[2].TypeParams = nil
+			schema.Fields[2].Nullable = tc.validityBits > 0
+			switch tc.fieldType {
+			case schemapb.DataType_VarChar:
+				schema.Fields[2].TypeParams = []*commonpb.KeyValuePair{{Key: common.MaxLengthKey, Value: "64"}}
+			case schemapb.DataType_FloatVector:
+				schema.Fields[2].TypeParams = []*commonpb.KeyValuePair{{Key: common.DimKey, Value: "128"}}
+			}
+			taskresource.PutFixtureSchema(mt, schema)
+			idx := im.Indexes[1][4]
+			idx.FieldID = 102
+			idx.IndexParams = []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: tc.indexType}}
+			taskresource.UpdateFixtureSegment(mt, func(seg *datapb.SegmentInfo) {
+				seg.Level = datapb.SegmentLevel_L1
+				seg.ManifestPath = packed.MarshalManifestPath("files/insert_log/1/2/3", 1)
+				seg.FieldLogicalSizesManifest = seg.ManifestPath
+				seg.Stats.FieldLogicalSizes = &datapb.FieldLogicalSizes{
+					Version: 1, RowCount: taskresource.BigFixtureRows,
+					Fields: map[int64]*datapb.FieldLogicalSize{102: {PayloadBytes: tc.payloadBytes, ValidityBits: tc.validityBits}},
+				}
+				if tc.fieldType == schemapb.DataType_FloatVector {
+					seg.Stats.NullCounts = map[int64]int64{102: taskresource.BigFixtureRows / 2}
+				}
+				// Shared groups and TEXT references are not the field's logical size.
+				seg.Stats.LoadResource = &datapb.LoadResourceStatistics{
+					ColumnGroups: []*datapb.ColumnGroupStatistics{
+						{GroupId: 0, FieldIds: []int64{101, 102}, MemorySize: 512 << 20},
+					},
+				}
+				if tc.fieldType == schemapb.DataType_FloatVector {
+					// Nullable vector storage also carries (rows+1) int32 offsets;
+					// logical field bytes exclude that physical representation.
+					seg.Stats.LoadResource.ColumnGroups = []*datapb.ColumnGroupStatistics{
+						{GroupId: 102, FieldIds: []int64{102}, MemorySize: 260125004},
+					}
+					seg.Stats.InsertBinlogSize = 796125004
+				}
+			})
+
+			it := bigFixtureIndexTask(mt, im)
+			assert.Equal(t, taskcommon.Resource{CPU: tc.wantCPU, Memory: tc.wantMemory}, it.GetTaskResource())
+		})
+	}
+}
+
+func TestTaskResource_IndexUnknownText(t *testing.T) {
+	paramtable.Init()
+	params := paramtable.Get()
+	require.NoError(t, params.Save(params.DataCoordCfg.TaskResourceIndexMemoryFactor.Key, "2"))
+	require.NoError(t, params.Save(params.DataCoordCfg.TaskResourceMinTaskMemory.Key, "1MB"))
+	require.NoError(t, params.Save(params.DataCoordCfg.TaskResourceDefaultCPU.Key, "1"))
+	t.Cleanup(func() {
+		params.Reset(params.DataCoordCfg.TaskResourceIndexMemoryFactor.Key)
+		params.Reset(params.DataCoordCfg.TaskResourceMinTaskMemory.Key)
+		params.Reset(params.DataCoordCfg.TaskResourceDefaultCPU.Key)
+	})
+
+	for _, indexType := range []string{"NGRAM", "INVERTED"} {
+		for _, tc := range []struct {
+			name       string
+			recorded   int64
+			wantMemory int64
+		}{
+			// 1000 rows at 64 KiB, then the 2x index factor: 131072000 bytes.
+			{"reference group below fallback", 8 << 20, 131072000},
+			{"large standalone input", 320 << 20, 640 << 20},
+		} {
+			t.Run(indexType+"/"+tc.name, func(t *testing.T) {
+				mt, im := fixtureIndexMeta(t, taskresource.NewFixtureMeta(false))
+				schema := taskresource.FixtureSchema()
+				schema.Fields[2].DataType = schemapb.DataType_Text
+				schema.Fields[2].TypeParams = nil
+				taskresource.PutFixtureSchema(mt, schema)
+				idx := im.Indexes[1][4]
+				idx.FieldID = 102
+				idx.IndexParams = []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: indexType}}
+				taskresource.UpdateFixtureSegment(mt, func(seg *datapb.SegmentInfo) {
+					seg.Level = datapb.SegmentLevel_L1
+					seg.ManifestPath = packed.MarshalManifestPath("files/insert_log/1/2/3", 1)
+					seg.Stats.InsertBinlogSize = tc.recorded + 536000
+					seg.Stats.LoadResource = &datapb.LoadResourceStatistics{
+						ColumnGroups: []*datapb.ColumnGroupStatistics{{GroupId: 102, FieldIds: []int64{102}, MemorySize: tc.recorded}},
+					}
+				})
+				it := NewIndexBuildTask(&model.SegmentIndex{
+					CollectionID: 1, PartitionID: 2, SegmentID: 3, IndexID: 4, BuildID: 5, NumRows: 1000,
+				}, 1, mt, im, nil, nil, nil)
+				assert.Equal(t, taskcommon.Resource{CPU: taskresource.ScalarIndexCPU(), Memory: tc.wantMemory}, it.GetTaskResource())
+			})
+		}
+	}
 }
 
 // TestTaskResource_IndexFMIndex: an FM-index build is priced on its modeled
@@ -343,10 +502,10 @@ func TestIndexCoordinatorCompletionDeadlineReachesCatalog(t *testing.T) {
 	it := NewIndexBuildTask(job, 1, mt, im, nil, nil, nil)
 	mt.Segments.DropSegment(it.SegmentID)
 	require.True(t, it.CanCompleteOnCoordinator())
-	catalog := catalogmocks.NewDataCoordCatalog(t)
+	catalog := catalogmocks.NewGenericCatalog(t)
 	im.Catalog = catalog
-	catalog.EXPECT().AlterSegmentIndexes(mock.Anything, mock.Anything).RunAndReturn(
-		func(ctx context.Context, _ []*model.SegmentIndex) error {
+	catalog.EXPECT().Update(mock.Anything, catalogmocks.SaveOf(metastore.SegmentIndexType)).RunAndReturn(
+		func(ctx context.Context, _ ...metastore.UpdateAction) error {
 			_, deadline := ctx.Deadline()
 			require.True(t, deadline)
 			<-ctx.Done()
@@ -354,14 +513,14 @@ func TestIndexCoordinatorCompletionDeadlineReachesCatalog(t *testing.T) {
 		}).Once()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
 	defer cancel()
-	it.CompleteOnCoordinator(ctx)
+	it.CompleteOnCoordinator(ctx, nil)
 	assert.Equal(t, taskcommon.Init, it.GetTaskState())
 	assert.Zero(t, it.GetTaskVersion())
 	persisted, ok := im.GetIndexJob(it.BuildID)
 	require.True(t, ok)
 	assert.Equal(t, commonpb.IndexState_Unissued, persisted.IndexState)
-	catalog.EXPECT().AlterSegmentIndexes(mock.Anything, mock.Anything).Return(nil).Once()
-	it.CompleteOnCoordinator(context.Background())
+	catalog.EXPECT().Update(mock.Anything, catalogmocks.SaveOf(metastore.SegmentIndexType)).Return(nil).Once()
+	it.CompleteOnCoordinator(context.Background(), nil)
 	assert.Equal(t, taskcommon.Failed, it.GetTaskState())
 	assert.Zero(t, it.GetTaskVersion())
 	// Metadata removed between classification and persistence must stay absent.
@@ -390,7 +549,6 @@ func TestIndexCoordinatorClassificationUsesCachedMetadata(t *testing.T) {
 				im.SegmentBuildInfo.Add(segIndex)
 			case "nullable absent":
 				mt.GetCollection(1).Schema.Fields[1].Nullable = true
-				want = true
 			case "small":
 				segIndex.NumRows = 1
 				im.SegmentBuildInfo.Add(segIndex)
@@ -431,7 +589,7 @@ func TestIndexCoordinatorReclassificationNeedsWorker(t *testing.T) {
 			require.NoError(t, Params.Save(key, "10"))
 			lookup := mockey.Mock((*meta.NMockHandler).GetCollection).Return(collection, nil).Build()
 			defer lookup.UnPatch()
-			assert.Equal(t, globalTask.LocalNeedsWorker, it.CompleteOnCoordinator(context.Background()))
+			assert.Equal(t, globalTask.LocalNeedsWorker, it.CompleteOnCoordinator(context.Background(), nil))
 			assert.Equal(t, taskcommon.Init, it.GetTaskState())
 			assert.False(t, it.CanCompleteOnCoordinator(), "the new threshold requires worker placement")
 			assert.Zero(t, it.GetTaskVersion())
@@ -459,5 +617,90 @@ func TestIndexPreparationCollectionFailureRetries(t *testing.T) {
 			assert.Equal(t, commonpb.IndexState_Unissued, persisted.IndexState)
 			assert.Zero(t, it.GetTaskVersion())
 		})
+	}
+}
+
+// A recovered Retry can still belong to its previous worker. Only a
+// successful drop and persisted reset to Unissued authorize another Create.
+func TestIndexSchedulerRecoveredRetry(t *testing.T) {
+	paramtable.Init()
+	pt := paramtable.Get()
+	for _, item := range []*paramtable.ParamItem{&pt.DataCoordCfg.TaskScheduleInterval, &pt.DataCoordCfg.TaskRetryBackoffInterval, &pt.DataCoordCfg.MaxInProgressIndexTasks} {
+		t.Cleanup(func() { pt.Reset(item.Key) })
+	}
+	require.NoError(t, pt.Save(pt.DataCoordCfg.TaskScheduleInterval.Key, "10"))
+	require.NoError(t, pt.Save(pt.DataCoordCfg.TaskRetryBackoffInterval.Key, "0"))
+	for _, limit := range []string{"0", "-1", "1"} {
+		for _, scenario := range []string{"still running", "query and drop failed", "reset"} {
+			t.Run(limit+"/"+scenario, func(t *testing.T) {
+				require.NoError(t, pt.Save(pt.DataCoordCfg.MaxInProgressIndexTasks.Key, limit))
+				const buildID, oldNode, newNode, version = int64(5), int64(1), int64(2), int64(7)
+				mt, im := fixtureIndexMeta(t, taskresource.NewFixtureMeta(true))
+				job, ok := im.SegmentBuildInfo.buildID2SegmentIndex.Get(buildID)
+				require.True(t, ok)
+				job.IndexState, job.NodeID, job.IndexVersion = commonpb.IndexState_Retry, oldNode, version
+				job.NumRows = taskresource.BigFixtureRows
+				handler := meta.NewNMockHandler(t)
+				handler.EXPECT().GetCollection(mock.Anything, int64(1)).Return(mt.GetCollection(1), nil).Maybe()
+				cm := mocks.NewChunkManager(t)
+				cm.EXPECT().RootPath().Return("root").Maybe()
+				cluster := session.NewMockCluster(t)
+				running := &workerpb.IndexJobResults{Results: []*workerpb.IndexTaskInfo{{BuildID: buildID, State: commonpb.IndexState_InProgress}}}
+				switch scenario {
+				case "still running":
+					cluster.EXPECT().QueryIndex(oldNode, mock.Anything).Return(running, nil).Once()
+				case "query and drop failed":
+					cluster.EXPECT().QueryIndex(oldNode, mock.Anything).Return(nil, merr.ErrServiceUnavailable).Once()
+					cluster.EXPECT().DropIndex(oldNode, buildID).Return(merr.ErrServiceUnavailable).Once()
+				case "reset":
+					cluster.EXPECT().QueryIndex(oldNode, mock.Anything).Return(&workerpb.IndexJobResults{
+						Results: []*workerpb.IndexTaskInfo{{BuildID: buildID, State: commonpb.IndexState_Retry}},
+					}, nil).Once()
+					cluster.EXPECT().DropIndex(oldNode, buildID).Return(nil).Once()
+				}
+				cluster.EXPECT().QueryIndex(newNode, mock.Anything).Return(running, nil).Maybe()
+				cluster.EXPECT().CreateIndex(newNode, mock.Anything, mock.Anything).Return(nil).Maybe()
+				var placements atomic.Int32
+				cluster.EXPECT().QuerySlot().RunAndReturn(func() map[int64]*session.WorkerSlots {
+					placements.Add(1)
+					return map[int64]*session.WorkerSlots{newNode: {AvailableSlots: 1024}}
+				})
+				scheduler := globalTask.NewGlobalTaskScheduler(context.Background(), cluster)
+				NewIndexInspector(context.Background(), nil, mt, im, scheduler, nil, handler, cm, NewIndexEngineVersionManager()).reloadFromMeta()
+				if limit == "1" {
+					occupied := globalTask.NewMockTask(t)
+					occupied.EXPECT().GetTaskID().Return(6)
+					occupied.EXPECT().GetTaskType().Return(taskcommon.Index)
+					occupied.EXPECT().GetTaskState().Return(taskcommon.InProgress)
+					occupied.EXPECT().SetTaskTime(mock.Anything, mock.Anything).Return()
+					occupied.EXPECT().QueryTaskOnWorker(cluster).Return().Maybe()
+					scheduler.Enqueue(occupied)
+				}
+				func() {
+					scheduler.Start()
+					defer scheduler.Stop()
+					if limit == "1" {
+						require.Eventually(t, func() bool { return scheduler.GetPendingTaskCount(taskcommon.Index) == 1 }, 3*time.Second, time.Millisecond)
+						require.Never(t, func() bool { return placements.Load() > 0 }, 50*time.Millisecond, time.Millisecond)
+						scheduler.RemoveTask(6)
+					}
+					// Stop joins the selected round, including the Create callback.
+					require.Eventually(t, func() bool { return placements.Load() > 0 }, 3*time.Second, time.Millisecond)
+				}()
+				persisted, ok := im.GetIndexJob(buildID)
+				require.True(t, ok)
+				if scenario == "reset" {
+					cluster.AssertNumberOfCalls(t, "CreateIndex", 1)
+					assert.Equal(t, commonpb.IndexState_InProgress, persisted.IndexState)
+					assert.Equal(t, newNode, persisted.NodeID)
+					assert.Equal(t, version+1, persisted.IndexVersion)
+				} else {
+					cluster.AssertNumberOfCalls(t, "CreateIndex", 0)
+					assert.Equal(t, commonpb.IndexState_Retry, persisted.IndexState)
+					assert.Equal(t, oldNode, persisted.NodeID)
+					assert.Equal(t, version, persisted.IndexVersion)
+				}
+			})
+		}
 	}
 }

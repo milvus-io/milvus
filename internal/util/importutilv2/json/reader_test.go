@@ -156,6 +156,10 @@ func (suite *ReaderSuite) run(dataType schemapb.DataType, elemType schemapb.Data
 		expectInsertData := insertData
 		for fieldID, data := range actualInsertData.Data {
 			suite.Equal(expectRows, data.RowNum())
+			if text, ok := data.(*storage.StringFieldData); ok {
+				scanned := &storage.StringFieldData{Data: text.Data, ValidData: text.ValidData, Nullable: text.Nullable}
+				suite.Equal(scanned.GetMemorySize(), text.GetMemorySize())
+			}
 			for i := 0; i < expectRows; i++ {
 				expect := expectInsertData.Data[fieldID].GetRow(i + offsetBegin)
 				actual := data.GetRow(i)
@@ -410,6 +414,35 @@ func (suite *ReaderSuite) TestDecodeError() {
 	testLinesDecode("", true) // return EOF
 	testLinesDecode("{\"pk\": 3}", false)
 	testLinesDecode("{\"pk\": 3}\n{\"pk\": 4}\n", false)
+}
+
+func (suite *ReaderSuite) TestReadLinesBoundsGeneratedVectors() {
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+		{FieldID: 100, Name: "pk", IsPrimaryKey: true, DataType: schemapb.DataType_Int64},
+		{
+			FieldID: 101, Name: "text", DataType: schemapb.DataType_VarChar,
+			TypeParams: []*commonpb.KeyValuePair{{Key: common.MaxLengthKey, Value: "128"}},
+		},
+		{
+			FieldID: 102, Name: "vec", DataType: schemapb.DataType_FloatVector, IsFunctionOutput: true,
+			TypeParams: []*commonpb.KeyValuePair{{Key: common.DimKey, Value: "1536"}},
+		},
+	}}
+	cm := mocks.NewChunkManager(suite.T())
+	cm.EXPECT().Reader(mock.Anything, mock.Anything).Return(importcommon.NewMockReader(`{"pk":1,"text":"a"}
+{"pk":2,"text":"b"}
+{"pk":3,"text":"c"}`), nil)
+	reader, err := NewLinesReader(context.Background(), cm, schema, "vectors.jsonl", 10<<10)
+	suite.Require().NoError(err)
+	defer reader.Close()
+	for _, keys := range [][]int64{{1, 2}, {3}} {
+		data, err := reader.Read()
+		suite.Require().NoError(err)
+		suite.Equal(keys, data.Data[100].(*storage.Int64FieldData).Data)
+		suite.NotContains(data.Data, int64(102))
+	}
+	_, err = reader.Read()
+	suite.ErrorIs(err, io.EOF)
 }
 
 func (suite *ReaderSuite) TestReadCount() {

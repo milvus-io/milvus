@@ -38,7 +38,10 @@ import (
 func TestAnalyzerPhraseRemoteResources(t *testing.T) {
 	paramtable.Init()
 	require.NoError(t, analyzer.InitOptions())
-	file := filepath.Join(t.TempDir(), "stop.txt")
+	root := t.TempDir()
+	previousRoot := paramtable.Get().CommonCfg.FileResourceAllowedPath.SwapTempValue(root)
+	t.Cleanup(func() { paramtable.Get().CommonCfg.FileResourceAllowedPath.SwapTempValue(previousRoot) })
+	file := filepath.Join(root, "stop.txt")
 	require.NoError(t, os.WriteFile(file, []byte("the\n"), 0o600))
 	resourceID := time.Now().UnixNano()
 	lookups := 0
@@ -255,21 +258,28 @@ func TestValidateAnalyzerPreparesResources(t *testing.T) {
 			prepared = true
 			return &fileresource.Resources{}, prepareErr
 		}).Build()
-		native := mockey.Mock(analyzer.ValidateAnalyzer).To(func(string, string) ([]int64, error) {
+		native := mockey.Mock(analyzer.ValidateAnalyzer).To(func(params, extra string) ([]int64, error) {
 			require.True(t, prepared)
+			if params == `{"tokenizer":"standard"}` {
+				require.JSONEq(t, `{"storage_name":"","resource_map":{},"check_file_access":false}`, extra)
+				return nil, nil
+			}
+			require.Empty(t, extra)
 			return []int64{10, 20, 10}, nil
 		}).Build()
 		handler := NewHandlerService(nil)
-		req := &streamingpb.StreamingNodeValidateAnalyzerRequest{AnalyzerInfos: []*streamingpb.StreamingAnalyzerInfo{{Params: "{}"}, {Params: "{}"}}}
+		req := &streamingpb.StreamingNodeValidateAnalyzerRequest{AnalyzerInfos: []*streamingpb.StreamingAnalyzerInfo{
+			{Params: "{}"}, {Params: `{"tokenizer":"standard"}`, PreviouslyAdmitted: true}, {Params: "{}"},
+		}}
 		resp, err := handler.ValidateAnalyzer(context.Background(), req)
 		require.NoError(t, err)
 		require.ElementsMatch(t, []int64{10, 20}, resp.ResourceIds)
-		require.Equal(t, 2, native.Times())
+		require.Equal(t, 3, native.Times())
 		prepareErr = merr.ErrServiceUnavailable
 		resp, err = handler.ValidateAnalyzer(context.Background(), req)
 		require.NoError(t, err)
 		require.ErrorIs(t, merr.Error(resp.GetStatus()), prepareErr)
-		require.Equal(t, 2, native.Times())
+		require.Equal(t, 3, native.Times())
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
 		_, err = handler.ValidateAnalyzer(ctx, req)
@@ -347,6 +357,8 @@ func TestValidateAnalyzerNativeTransport(t *testing.T) {
 }
 
 func TestAnalyzerPreparationErrorClassification(t *testing.T) {
+	const params = `{"tokenizer":"standard","filter":[{"type":"stop","stop_words_file":{"type":"remote","resource_name":"dictionary","file_name":"dictionary.txt"}}]}`
+	req := &streamingpb.StreamingNodeValidateAnalyzerRequest{AnalyzerInfos: []*streamingpb.StreamingAnalyzerInfo{{Params: params}}}
 	cases := []struct {
 		name string
 		err  error
@@ -367,7 +379,7 @@ func TestAnalyzerPreparationErrorClassification(t *testing.T) {
 				return nil, nil
 			}).Build()
 			handler := NewHandlerService(nil)
-			resp, validateErr := handler.ValidateAnalyzer(t.Context(), &streamingpb.StreamingNodeValidateAnalyzerRequest{})
+			resp, validateErr := handler.ValidateAnalyzer(t.Context(), req)
 			require.NoError(t, validateErr)
 			want := merr.Status(tc.err)
 			require.True(t, proto.Equal(want, resp.GetStatus()))
@@ -451,6 +463,7 @@ func TestValidateAnalyzerFetchesMissingNames(t *testing.T) {
 }
 
 func TestValidateAnalyzerMissingFileStatus(t *testing.T) {
+	require.NoError(t, analyzer.InitOptions())
 	mockey.PatchConvey("missing local file is a validation result, not a transport failure", t, func() {
 		mockey.Mock(fileresource.Acquire).Return(&fileresource.Resources{}, nil).Build()
 		previous := fileresource.GlobalFileManager
@@ -464,7 +477,9 @@ func TestValidateAnalyzerMissingFileStatus(t *testing.T) {
 		conn, err := grpc.NewClient("passthrough:///missing-validation-file", grpc.WithUnaryInterceptor(interceptor.NewServiceUnaryClientInterceptor()), grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithContextDialer(func(context.Context, string) (net.Conn, error) { return listener.Dial() }))
 		require.NoError(t, err)
 		defer conn.Close()
-		params := `{"tokenizer":"standard","filter":[{"type":"stop","stop_words_file":{"type":"local","path":"` + filepath.Join(t.TempDir(), "missing.txt") + `"}}]}`
+		// A relative name stays within the configured dictionary base.
+		missingPath := "missing-" + filepath.Base(filepath.Dir(t.TempDir())) + ".txt"
+		params := `{"tokenizer":"standard","filter":[{"type":"stop","stop_words_file":{"type":"local","path":"` + missingPath + `"}}]}`
 		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 		defer cancel()
 		resp, err := streamingpb.NewStreamingNodeHandlerServiceClient(conn).ValidateAnalyzer(ctx, &streamingpb.StreamingNodeValidateAnalyzerRequest{AnalyzerInfos: []*streamingpb.StreamingAnalyzerInfo{{Params: params, Field: "body"}}})
@@ -474,7 +489,7 @@ func TestValidateAnalyzerMissingFileStatus(t *testing.T) {
 		require.False(t, resp.GetStatus().GetRetriable())
 		require.Equal(t, merr.SystemError, merr.GetErrorType(merr.Error(resp.GetStatus())))
 		require.Contains(t, resp.GetStatus().GetReason(), "body")
-		require.Contains(t, resp.GetStatus().GetReason(), "missing.txt")
+		require.NotContains(t, resp.GetStatus().GetReason(), missingPath)
 		require.Contains(t, resp.GetStatus().GetReason(), "No such file or directory")
 		require.Empty(t, resp.GetResourceIds())
 	})

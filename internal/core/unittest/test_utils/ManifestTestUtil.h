@@ -35,6 +35,7 @@
 #include "milvus-storage/manifest.h"
 #include "milvus-storage/properties.h"
 #include "milvus-storage/reader.h"
+#include "milvus-storage/segment/segment_writer.h"
 #include "milvus-storage/transaction/transaction.h"
 #include "milvus-storage/writer.h"
 #include "storage/Util.h"
@@ -83,13 +84,13 @@ GenerateColumnGroupPattern(const SchemaPtr& schema) {
 }
 
 // Write caller-provided Arrow batches through the storage V3 writer. Tests for
-// native lists use this instead of the retiring growing-segment flush path.
+// native lists and TEXT LOBs share the production Loon schema and writer.
 inline int64_t
 WriteRecordBatchesToV3(
     const SchemaPtr& schema,
     const std::string& base_path,
     const std::vector<std::shared_ptr<arrow::RecordBatch>>& batches,
-    const std::string& column_group_pattern) {
+    const std::string& column_group_pattern = "") {
     std::filesystem::create_directories(base_path);
     auto loon_schema = schema->ConvertToLoonArrowSchema();
     milvus_storage::api::Properties props;
@@ -97,38 +98,74 @@ WriteRecordBatchesToV3(
         props, PROPERTY_FS_STORAGE_TYPE, LOON_FS_TYPE_LOCAL);
     milvus_storage::api::SetValue(
         props, PROPERTY_FS_ROOT_PATH, kLoonLocalFSRootPath);
-    milvus_storage::api::SetValue(
-        props, PROPERTY_WRITER_POLICY, LOON_COLUMN_GROUP_POLICY_SCHEMA_BASED);
     milvus_storage::api::SetValue(props,
-                                  PROPERTY_WRITER_SCHEMA_BASE_PATTERNS,
-                                  column_group_pattern.c_str());
+                                  PROPERTY_WRITER_POLICY,
+                                  column_group_pattern.empty()
+                                      ? LOON_COLUMN_GROUP_POLICY_SINGLE
+                                      : LOON_COLUMN_GROUP_POLICY_SCHEMA_BASED);
+    if (!column_group_pattern.empty()) {
+        milvus_storage::api::SetValue(props,
+                                      PROPERTY_WRITER_SCHEMA_BASE_PATTERNS,
+                                      column_group_pattern.c_str());
+    }
     milvus_storage::api::SetValue(
         props, PROPERTY_WRITER_FORMAT, LOON_FORMAT_PARQUET);
     auto shared_properties =
         std::make_shared<const milvus_storage::api::Properties>(
             std::move(props));
-    auto policy_result =
-        milvus_storage::api::ColumnGroupPolicy::create_column_group_policy(
-            shared_properties, loon_schema);
-    AssertInfo(policy_result.ok(),
-               "failed to create column group policy: {}",
-               policy_result.status().ToString());
-    auto policy = std::move(policy_result).ValueOrDie();
-    auto writer = milvus_storage::api::Writer::create(
-        base_path, loon_schema, std::move(policy), shared_properties);
+    milvus_storage::segment::SegmentWriterConfig config;
+    config.segment_path = base_path;
+    config.properties = shared_properties;
+    auto writer_fields = loon_schema->fields();
+    for (const auto field_id : schema->get_field_ids()) {
+        if ((*schema)[field_id].get_data_type() != DataType::TEXT) {
+            continue;
+        }
+        milvus_storage::lob_column::LobColumnConfig lob;
+        lob.field_id = field_id.get();
+        lob.lob_base_path = (std::filesystem::path(base_path).parent_path() /
+                             "lobs" / std::to_string(field_id.get()))
+                                .string();
+        lob.properties = shared_properties;
+        config.lob_columns.emplace(field_id.get(), std::move(lob));
+        // SegmentWriter copies TEXT field metadata when replacing utf8 with
+        // binary LOB references. Match the field ID metadata supplied by the
+        // production Go record builder, retaining the Loon type and ordering.
+        auto index = loon_schema->GetFieldIndex(std::to_string(field_id.get()));
+        auto field = writer_fields[index];
+        auto metadata = field->metadata()
+                            ? field->metadata()->Copy()
+                            : std::make_shared<arrow::KeyValueMetadata>();
+        auto status = metadata->Set(milvus_storage::ARROW_FIELD_ID_KEY,
+                                    std::to_string(field_id.get()));
+        AssertInfo(status.ok(), "failed to set TEXT field ID metadata");
+        writer_fields[index] = field->WithMetadata(std::move(metadata));
+    }
+    auto writer_schema = arrow::schema(writer_fields);
+    auto writer_result = milvus_storage::segment::SegmentWriter::Create(
+        segcore::GetDefaultArrowFileSystem(), writer_schema, config);
+    AssertInfo(writer_result.ok(),
+               "failed to create storage V3 test writer: {}",
+               writer_result.status().ToString());
+    auto writer = std::move(writer_result).ValueOrDie();
     for (const auto& batch : batches) {
-        AssertInfo(batch->schema()->Equals(loon_schema),
+        AssertInfo(batch->schema()->Equals(*loon_schema, true),
                    "storage V3 test batch schema mismatch");
-        auto status = writer->write(batch);
+        auto status = batch->ValidateFull();
+        AssertInfo(status.ok(),
+                   "invalid storage V3 test batch: {}",
+                   status.ToString());
+        status = writer->Write(arrow::RecordBatch::Make(
+            writer_schema, batch->num_rows(), batch->columns()));
         AssertInfo(status.ok(),
                    "failed to write storage V3 test batch: {}",
                    status.ToString());
     }
-    auto close_result = writer->close();
+    auto close_result = writer->Close();
     AssertInfo(close_result.ok(),
                "failed to close storage V3 test writer: {}",
                close_result.status().ToString());
-    auto column_groups = std::move(close_result).ValueOrDie();
+    auto output = std::move(close_result).ValueOrDie();
     auto transaction_result =
         milvus_storage::api::transaction::Transaction::Open(
             milvus::segcore::GetDefaultArrowFileSystem(), base_path);
@@ -136,7 +173,10 @@ WriteRecordBatchesToV3(
                "failed to open storage V3 test transaction: {}",
                transaction_result.status().ToString());
     auto transaction = std::move(transaction_result).ValueOrDie();
-    transaction->AppendFiles(*column_groups);
+    transaction->AppendFiles(*output.column_groups);
+    for (const auto& lob : output.lob_files) {
+        transaction->AddLobFile(lob);
+    }
     auto commit_result = transaction->Commit();
     AssertInfo(commit_result.ok(),
                "failed to commit storage V3 test segment: {}",

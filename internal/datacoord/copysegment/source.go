@@ -25,6 +25,7 @@ import (
 	snapshotstorage "github.com/milvus-io/milvus/internal/snapshotio/storage"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
+	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
@@ -32,6 +33,10 @@ import (
 type SnapshotSource interface {
 	// ReadSnapshotData reads the snapshot data of a named snapshot of a collection from object storage.
 	ReadSnapshotData(ctx context.Context, collectionID int64, snapshotName string, includeSegments bool) (*snapshotstorage.SnapshotData, error)
+	// ReadSnapshotDataByID uses the generation from the restore broadcast.
+	ReadSnapshotDataByID(context.Context, int64, string, bool, int64) (*snapshotstorage.SnapshotData, error)
+	// ReadSnapshotDataByPin resolves the original generation while the job holds a pin.
+	ReadSnapshotDataByPin(ctx context.Context, collectionID int64, snapshotName string, includeSegments bool, pinID int64) (*snapshotstorage.SnapshotData, error)
 	// ReadExternalSnapshotDataWithChunkManager reads the snapshot data at an external location through the given chunk manager.
 	ReadExternalSnapshotDataWithChunkManager(
 		ctx context.Context,
@@ -41,10 +46,13 @@ type SnapshotSource interface {
 	) (*snapshotstorage.SnapshotData, error)
 	// UnpinSnapshot removes a pin ID from its snapshot and returns the collection ID, snapshot name and active pin count.
 	UnpinSnapshot(ctx context.Context, pinID int64) (int64, string, int, error)
+	// IsPinActive reports whether pinID is currently present on a snapshot and not yet expired.
+	IsPinActive(pinID int64) bool
 }
 
 func IsPermanentSnapshotError(err error) bool {
-	return errors.Is(err, merr.ErrDataIntegrity) ||
+	return (errors.Is(err, objectstorage.ErrLoonPermanent) && !errors.Is(err, objectstorage.ErrLoonTransient)) ||
+		errors.Is(err, merr.ErrDataIntegrity) || errors.Is(err, merr.ErrSnapshotNotFound) ||
 		merr.GetErrorType(err) == merr.InputError ||
 		merr.IsNonRetryableErr(err)
 }

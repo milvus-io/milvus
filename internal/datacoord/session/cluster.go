@@ -29,6 +29,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/pkindexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/workerpb"
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -125,6 +126,20 @@ type Cluster interface {
 	QueryCopySegment(nodeID int64, in *datapb.QueryCopySegmentRequest) (*datapb.QueryCopySegmentResponse, error)
 	// DropCopySegment drops a copy segment task
 	DropCopySegment(nodeID int64, taskID int64) error
+	DropCopySegmentAttempt(nodeID int64, in *datapb.DropCopySegmentRequest) error
+	// CreatePKIndexCompaction creates a primary key index compaction task.
+	// A non-nil error is a transport failure, or a node that cannot be reached (merr.ErrNodeNotFound).
+	CreatePKIndexCompaction(nodeID int64, in *pkindexpb.CompactionRequest, slot int64, resource taskcommon.Resource) error
+	// QueryPKIndexCompaction queries a primary key index compaction task.
+	// A non-nil error is a transport failure, or a node that cannot be reached (merr.ErrNodeNotFound).
+	// State taskcommon.None with a nil error means the node does not know the task
+	// (it restarted, or it deleted a finished task that nobody queried in time); the caller treats the task as lost.
+	// The result status is always Success, because the DataNode turns a non-success payload status into an RPC error.
+	// A failed task carries its class in result.retriable and its text in the returned reason.
+	QueryPKIndexCompaction(nodeID int64, taskID int64) (*pkindexpb.CompactionResult, taskcommon.State, string, error)
+	// DropPKIndexCompaction drops a primary key index compaction task.
+	// A non-nil error is a transport failure, or a node that cannot be reached (merr.ErrNodeNotFound).
+	DropPKIndexCompaction(nodeID int64, taskID int64) error
 }
 
 var _ Cluster = (*cluster)(nil)
@@ -1057,6 +1072,7 @@ func (c *cluster) QueryCopySegment(nodeID int64, in *datapb.QueryCopySegmentRequ
 	reqProperties.AppendClusterID(paramtable.Get().CommonCfg.ClusterPrefix.GetValue())
 	reqProperties.AppendTaskID(in.GetTaskID())
 	reqProperties.AppendType(taskcommon.CopySegment)
+	reqProperties.AppendTaskVersion(in.GetTaskVersion())
 	resp, err := c.queryTask(nodeID, reqProperties)
 	if err != nil {
 		return nil, err
@@ -1067,45 +1083,90 @@ func (c *cluster) QueryCopySegment(nodeID int64, in *datapb.QueryCopySegmentRequ
 	if err != nil {
 		return nil, err
 	}
-	reason := resProperties.GetTaskReason()
-
-	defaultResult := &datapb.QueryCopySegmentResponse{
-		State:  taskcommon.ToCopySegmentState(state),
-		Reason: reason,
+	result := &datapb.QueryCopySegmentResponse{
+		TaskVersion: resProperties.GetTaskVersion(),
+		State:       taskcommon.ToCopySegmentState(state),
+		Reason:      resProperties.GetTaskReason(),
 	}
-	payloadResultF := func() (*datapb.QueryCopySegmentResponse, error) {
-		result := &datapb.QueryCopySegmentResponse{}
-		err = proto.Unmarshal(resp.GetPayload(), result)
-		if err != nil {
-			return nil, err
-		}
+	if state == taskcommon.None || state == taskcommon.Init || state == taskcommon.Retry {
 		return result, nil
 	}
-
-	switch state {
-	case taskcommon.None, taskcommon.Init, taskcommon.Retry:
-		return defaultResult, nil
-	case taskcommon.InProgress:
-		if resp.GetPayload() != nil {
-			return payloadResultF()
+	if len(resp.GetPayload()) == 0 {
+		if state == taskcommon.Finished {
+			return nil, merr.WrapErrServiceInternalMsg("completed copy task %d on node %d is missing its result", in.GetTaskID(), nodeID)
 		}
-		return defaultResult, nil
-	case taskcommon.Finished, taskcommon.Failed:
-		if resp.GetPayload() != nil {
-			return payloadResultF()
-		}
-		mlog.Warn(context.TODO(), "the copy segment result payload must not be empty",
-			mlog.FieldTaskID(in.GetTaskID()), mlog.String("state", state.String()))
-		panic("the copy segment result payload must not be empty with Finished/Failed state")
-	default:
-		panic("should not happen")
+		// A legacy worker may report a failure reason without a typed status.
+		return result, nil
 	}
+	version := result.TaskVersion
+	if err := proto.Unmarshal(resp.GetPayload(), result); err != nil {
+		return nil, merr.Wrapf(err, "decode copy task %d on node %d", in.GetTaskID(), nodeID)
+	}
+	// Never lose a positive fence when only the envelope carries it. A
+	// contradictory reply must be re-polled before any result is installed.
+	if result.TaskVersion == 0 {
+		result.TaskVersion = version
+	} else if version > 0 && result.TaskVersion != version {
+		return nil, merr.WrapErrServiceInternalMsg("copy task %d has conflicting versions %d and %d", in.GetTaskID(), version, result.TaskVersion)
+	}
+	return result, nil
 }
 
 func (c *cluster) DropCopySegment(nodeID int64, taskID int64) error {
+	return c.DropCopySegmentAttempt(nodeID, &datapb.DropCopySegmentRequest{TaskID: taskID})
+}
+
+func (c *cluster) DropCopySegmentAttempt(nodeID int64, in *datapb.DropCopySegmentRequest) error {
+	properties := taskcommon.NewProperties(nil)
+	properties.AppendClusterID(paramtable.Get().CommonCfg.ClusterPrefix.GetValue())
+	properties.AppendTaskID(in.GetTaskID())
+	properties.AppendTaskVersion(in.GetTaskVersion())
+	properties.AppendType(taskcommon.CopySegment)
+	return c.dropTask(nodeID, properties)
+}
+
+func pkindexCompactionProperties(taskID int64) taskcommon.Properties {
 	properties := taskcommon.NewProperties(nil)
 	properties.AppendClusterID(paramtable.Get().CommonCfg.ClusterPrefix.GetValue())
 	properties.AppendTaskID(taskID)
-	properties.AppendType(taskcommon.CopySegment)
-	return c.dropTask(nodeID, properties)
+	properties.AppendType(taskcommon.PKIndexCompaction)
+	return properties
+}
+
+func (c *cluster) CreatePKIndexCompaction(nodeID int64, in *pkindexpb.CompactionRequest, slot int64, resource taskcommon.Resource) error {
+	properties := pkindexCompactionProperties(in.GetTaskId())
+	properties.AppendTaskSlot(slot)
+	properties.AppendCollectionID(in.GetCollectionId())
+	properties.AppendTaskResource(resource)
+	if err := c.createTask(nodeID, in, properties); err != nil {
+		return merr.Wrapf(err, "create pkindex compaction %d on node %d", in.GetTaskId(), nodeID)
+	}
+	return nil
+}
+
+func (c *cluster) QueryPKIndexCompaction(nodeID int64, taskID int64) (*pkindexpb.CompactionResult, taskcommon.State, string, error) {
+	resp, err := c.queryTask(nodeID, pkindexCompactionProperties(taskID))
+	if err != nil {
+		return nil, taskcommon.None, "", merr.Wrapf(err, "query pkindex compaction %d on node %d", taskID, nodeID)
+	}
+	resProperties := taskcommon.NewProperties(resp.GetProperties())
+	state, err := resProperties.GetTaskState()
+	if err != nil {
+		return nil, taskcommon.None, "", merr.Wrapf(err, "query pkindex compaction %d on node %d", taskID, nodeID)
+	}
+	if (state == taskcommon.Finished || state == taskcommon.Failed) && len(resp.GetPayload()) == 0 {
+		return nil, taskcommon.None, "", merr.WrapErrServiceInternalMsg("pkindex compaction %d on node %d: %s state without payload", taskID, nodeID, state.String())
+	}
+	result := &pkindexpb.CompactionResult{}
+	if err := proto.Unmarshal(resp.GetPayload(), result); err != nil {
+		return nil, taskcommon.None, "", merr.WrapErrServiceInternalErr(err, "unmarshal the result of pkindex compaction %d on node %d", taskID, nodeID)
+	}
+	return result, state, resProperties.GetTaskReason(), nil
+}
+
+func (c *cluster) DropPKIndexCompaction(nodeID int64, taskID int64) error {
+	if err := c.dropTask(nodeID, pkindexCompactionProperties(taskID)); err != nil {
+		return merr.Wrapf(err, "drop pkindex compaction %d on node %d", taskID, nodeID)
+	}
+	return nil
 }

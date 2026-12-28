@@ -15,25 +15,6 @@
 
 namespace milvus::monitor {
 
-// Load admission: gauges are refreshed at scrape time; queue waits are observed
-// only for queued requests, with bounded priority and outcome labels.
-DECLARE_PROMETHEUS_GAUGE(internal_load_admission_reserved_bytes);
-DECLARE_PROMETHEUS_GAUGE(internal_load_admission_capacity_bytes);
-DECLARE_PROMETHEUS_GAUGE(internal_load_admission_reserved_slots);
-DECLARE_PROMETHEUS_GAUGE(internal_load_admission_capacity_slots);
-DECLARE_PROMETHEUS_GAUGE(internal_load_admission_pending_requests_high);
-DECLARE_PROMETHEUS_GAUGE(internal_load_admission_pending_requests_low);
-DECLARE_PROMETHEUS_GAUGE(internal_load_admission_oldest_wait_seconds_high);
-DECLARE_PROMETHEUS_GAUGE(internal_load_admission_oldest_wait_seconds_low);
-DECLARE_PROMETHEUS_HISTOGRAM(
-    internal_load_admission_queue_wait_seconds_high_admitted);
-DECLARE_PROMETHEUS_HISTOGRAM(
-    internal_load_admission_queue_wait_seconds_high_cancelled);
-DECLARE_PROMETHEUS_HISTOGRAM(
-    internal_load_admission_queue_wait_seconds_low_admitted);
-DECLARE_PROMETHEUS_HISTOGRAM(
-    internal_load_admission_queue_wait_seconds_low_cancelled);
-
 DECLARE_PROMETHEUS_HISTOGRAM_FAMILY(internal_storage_kv_size);
 DECLARE_PROMETHEUS_HISTOGRAM(internal_storage_kv_size_get);
 DECLARE_PROMETHEUS_HISTOGRAM(internal_storage_kv_size_put);
@@ -113,6 +94,17 @@ DECLARE_PROMETHEUS_HISTOGRAM(internal_core_strict_group_phase2_search_latency);
 
 // expression result cache metrics
 DECLARE_PROMETHEUS_COUNTER(internal_expr_cache_hit_total);
+
+// growing interim index async first-build metrics
+DECLARE_PROMETHEUS_HISTOGRAM_FAMILY(internal_core_growing_index_latency);
+DECLARE_PROMETHEUS_HISTOGRAM(internal_core_growing_index_build_latency);
+DECLARE_PROMETHEUS_HISTOGRAM(internal_core_growing_index_catchup_latency);
+DECLARE_PROMETHEUS_COUNTER_FAMILY(internal_core_growing_index_failures);
+DECLARE_PROMETHEUS_COUNTER(internal_core_growing_index_submit_failures);
+DECLARE_PROMETHEUS_COUNTER(internal_core_growing_index_build_failures);
+DECLARE_PROMETHEUS_COUNTER(internal_core_growing_index_deadline_failures);
+DECLARE_PROMETHEUS_GAUGE_FAMILY(internal_core_growing_index_pool);
+DECLARE_PROMETHEUS_GAUGE(internal_core_growing_index_pool_queue_depth);
 
 // async cgo metrics
 DECLARE_PROMETHEUS_HISTOGRAM_FAMILY(internal_cgo_queue_duration_seconds);

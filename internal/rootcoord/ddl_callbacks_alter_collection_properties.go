@@ -2,7 +2,7 @@ package rootcoord
 
 import (
 	"context"
-	"strings"
+	"slices"
 
 	"github.com/cockroachdb/errors"
 	"github.com/samber/lo"
@@ -11,11 +11,11 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
-	"github.com/milvus-io/milvus/internal/distributed/streaming"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/registry"
 	"github.com/milvus-io/milvus/internal/util/hookutil"
+	"github.com/milvus-io/milvus/internal/util/streamingutil/cchannel"
 	qvresource "github.com/milvus-io/milvus/internal/views/coord/resource"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -51,14 +51,6 @@ func (c *Core) broadcastAlterCollectionForAlterCollection(ctx context.Context, r
 
 	if hookutil.ContainsCipherProperties(req.GetProperties(), req.GetDeleteKeys()) {
 		return merr.WrapErrParameterInvalidMsg("can not alter cipher related properties")
-	}
-
-	if err := common.ValidateNamespaceShardingEnabledNotAltered(req.GetProperties(), req.GetDeleteKeys()); err != nil {
-		return err
-	}
-
-	if err := validateNamespaceModeImmutable(req.GetProperties(), req.GetDeleteKeys()); err != nil {
-		return err
 	}
 
 	if funcutil.SliceContain(req.GetDeleteKeys(), common.EnableDynamicSchemaKey) {
@@ -226,26 +218,6 @@ func validateReservedCollectionProperties(properties []*commonpb.KeyValuePair, d
 	}
 	if funcutil.SliceContain(deleteKeys, common.MaxFieldIDKey) {
 		return merr.WrapErrParameterInvalidMsg("cannot delete reserved collection property %s", common.MaxFieldIDKey)
-	}
-	return nil
-}
-
-func validateNamespaceModeImmutable(properties []*commonpb.KeyValuePair, deleteKeys []string) error {
-	for _, prop := range properties {
-		if prop.GetKey() == common.NamespaceModeKey {
-			return merr.WrapErrParameterInvalidMsg("cannot alter %s via alter_collection_properties; namespace mode is immutable after collection creation", common.NamespaceModeKey)
-		}
-		if strings.EqualFold(prop.GetKey(), common.NamespaceModeKey) {
-			return merr.WrapErrParameterInvalidMsg("invalid property key %q, did you mean %q?", prop.GetKey(), common.NamespaceModeKey)
-		}
-	}
-	for _, key := range deleteKeys {
-		if key == common.NamespaceModeKey {
-			return merr.WrapErrParameterInvalidMsg("cannot delete %s; namespace mode is immutable after collection creation", common.NamespaceModeKey)
-		}
-		if strings.EqualFold(key, common.NamespaceModeKey) {
-			return merr.WrapErrParameterInvalidMsg("invalid property key %q, did you mean %q?", key, common.NamespaceModeKey)
-		}
 	}
 	return nil
 }
@@ -449,10 +421,18 @@ func (c *Core) getAlterLoadConfigOfAlterCollection(oldProps []*commonpb.KeyValue
 	}
 }
 
+func isCollectionIdentityPath(path string) bool {
+	return path == message.FieldMaskCollectionName || path == message.FieldMaskDB
+}
+
 func (c *DDLCallback) alterCollectionV2AckCallback(ctx context.Context, result message.BroadcastResultAlterCollectionMessageV2) error {
 	header := result.Message.Header()
-	body := result.Message.MustBody()
-	if messageutil.IsSchemaChange(header) {
+	rename := slices.ContainsFunc(header.GetUpdateMask().GetPaths(), isCollectionIdentityPath)
+	failed, err := c.checkRestoreDDLState(ctx, header.GetCollectionId(), result.Message.MessageType(), rename)
+	if err != nil || (failed && !rename) {
+		return err
+	}
+	if !failed && messageutil.IsSchemaChange(header) {
 		if err := c.prepareAndPublishCollectionSchema(ctx, result); err != nil {
 			if errors.Is(err, errAlterCollectionNotFound) {
 				return nil
@@ -466,35 +446,33 @@ func (c *DDLCallback) alterCollectionV2AckCallback(ctx context.Context, result m
 		}
 		return merr.Wrap(err, "failed to alter collection")
 	}
-	if body.Updates.AlterLoadConfig != nil {
-		err := qvresource.Resource().LoadManager.UpdateReplicaConfig(ctx, header.CollectionId,
-			body.Updates.AlterLoadConfig.ReplicaNumber, body.Updates.AlterLoadConfig.ResourceGroups)
-		if err != nil {
-			if !errors.Is(err, merr.ErrResourceGroupNotFound) {
-				return merr.Wrap(err, "failed to update load config")
+	if !failed {
+		body := result.Message.MustBody()
+		if body.Updates.AlterLoadConfig != nil {
+			err := qvresource.Resource().LoadManager.UpdateReplicaConfig(ctx, header.CollectionId,
+				body.Updates.AlterLoadConfig.ReplicaNumber, body.Updates.AlterLoadConfig.ResourceGroups)
+			if err != nil {
+				if !errors.Is(err, merr.ErrResourceGroupNotFound) {
+					return merr.Wrap(err, "failed to update load config")
+				}
+				// Properties are already persisted; still invalidate Proxy caches.
+				mlog.Warn(ctx, "failed to update load config due to missing resource group, stop retrying", mlog.Err(err))
 			}
-			// Properties are already persisted; still invalidate Proxy caches.
-			mlog.Warn(ctx, "failed to update load config due to missing resource group, stop retrying", mlog.Err(err))
+		}
+		if err := c.cascadeDropFieldIndexesInline(ctx, result); err != nil {
+			return err
 		}
 	}
-	if err := c.cascadeDropFieldIndexesInline(ctx, result); err != nil {
-		return err
-	}
-
 	// If the collection was renamed or moved to a different DB, grants were migrated
 	// in MetaTable.AlterCollection. Refresh the RBAC policy cache on all proxies so
 	// they pick up the new grant keys.
-	for _, path := range header.UpdateMask.GetPaths() {
-		if path == message.FieldMaskCollectionName || path == message.FieldMaskDB {
-			if err := c.proxyClientManager.RefreshPolicyInfoCache(ctx, &proxypb.RefreshPolicyInfoCacheRequest{
-				OpType: int32(typeutil.CacheRefresh),
-			}); err != nil {
-				mlog.Warn(ctx, "failed to refresh RBAC policy cache after collection rename, skipping", mlog.Err(err))
-			}
-			break
+	if rename {
+		if err := c.proxyClientManager.RefreshPolicyInfoCache(ctx, &proxypb.RefreshPolicyInfoCacheRequest{
+			OpType: int32(typeutil.CacheRefresh),
+		}); err != nil {
+			mlog.Warn(ctx, "failed to refresh RBAC policy cache after collection rename, skipping", mlog.Err(err))
 		}
 	}
-
 	return c.ExpireCaches(ctx, header)
 }
 
@@ -513,7 +491,7 @@ func (c *DDLCallback) prepareAndPublishCollectionSchema(ctx context.Context, res
 	// Publication may have succeeded before a cache invalidation failed. Replaying
 	// that callback must not wait for a retired schema or overwrite newer metadata.
 	if published.UpdateTimestamp >= result.GetMaxTimeTick() {
-		resources.ShardViews.PublishCollectionSchema(id, published.SchemaVersion)
+		resources.PublishCollectionSchema(id, published.SchemaVersion)
 		return nil
 	}
 	if err := c.applyBoundFieldIndexesInline(ctx, result); err != nil {
@@ -526,7 +504,7 @@ func (c *DDLCallback) prepareAndPublishCollectionSchema(ctx context.Context, res
 	if err := c.meta.AlterCollection(ctx, result); err != nil {
 		return merr.Wrap(err, "publish collection schema")
 	}
-	resources.ShardViews.PublishCollectionSchema(id, updates.GetSchema().GetVersion())
+	resources.PublishCollectionSchema(id, updates.GetSchema().GetVersion())
 	return nil
 }
 
@@ -545,6 +523,10 @@ func (c *DDLCallback) applyBoundFieldIndexesInline(ctx context.Context, result m
 		return nil
 	}
 
+	controlChannel, err := cchannel.Get(ctx)
+	if err != nil {
+		return err
+	}
 	controlChannelResult := result.GetControlChannelResult()
 	for _, fieldIndex := range boundFieldIndexes {
 		indexInfo := fieldIndex.GetIndexInfo()
@@ -565,12 +547,12 @@ func (c *DDLCallback) applyBoundFieldIndexesInline(ctx context.Context, result m
 			WithBody(&message.CreateIndexMessageBody{
 				FieldIndex: fieldIndex,
 			}).
-			WithBroadcast([]string{streaming.WAL().ControlChannel()}).
+			WithBroadcast([]string{controlChannel}).
 			MustBuildBroadcast().
 			WithBroadcastID(result.Message.BroadcastHeader().BroadcastID)
 
 		if err := registry.CallMessageAckCallback(ctx, createIndexMsg, map[string]*message.AppendResult{
-			streaming.WAL().ControlChannel(): controlChannelResult,
+			controlChannel: controlChannelResult,
 		}); err != nil {
 			return merr.Wrap(err, "failed to apply bound field index")
 		}
@@ -619,6 +601,10 @@ func (c *DDLCallback) cascadeDropFieldIndexesInline(ctx context.Context, result 
 		return nil
 	}
 
+	controlChannel, err := cchannel.Get(ctx)
+	if err != nil {
+		return err
+	}
 	controlChannelResult := result.GetControlChannelResult()
 	dropIndexMsg := message.NewDropIndexMessageBuilderV2().
 		WithHeader(&message.DropIndexMessageHeader{
@@ -626,12 +612,12 @@ func (c *DDLCallback) cascadeDropFieldIndexesInline(ctx context.Context, result 
 			IndexIds:     indexIDs,
 		}).
 		WithBody(&message.DropIndexMessageBody{}).
-		WithBroadcast([]string{streaming.WAL().ControlChannel()}).
+		WithBroadcast([]string{controlChannel}).
 		MustBuildBroadcast().
 		WithBroadcastID(result.Message.BroadcastHeader().BroadcastID)
 
 	if err := registry.CallMessageAckCallback(ctx, dropIndexMsg, map[string]*message.AppendResult{
-		streaming.WAL().ControlChannel(): controlChannelResult,
+		controlChannel: controlChannelResult,
 	}); err != nil {
 		return errors.Wrap(err, "failed to cascade drop field indexes")
 	}

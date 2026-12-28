@@ -31,6 +31,7 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/wab"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/metricsutil"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/replica"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility"
 	"github.com/milvus-io/milvus/pkg/v3/config"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -51,10 +52,13 @@ var (
 // scannerConfig supplies an already available WAB and an optional startup boundary.
 // Without an injected WAB, RW scanners resolve it through the TimeTick inspector.
 type scannerConfig struct {
+	replicaObserve func([]message.ImmutableMessage, uint64)
+	replicaBuffer  *replica.Buffer
 	// RecoveryStorage observes control records; public subscriptions receive confirmations.
-	deliverWALControl bool
-	writeAheadBuffer  wab.ROWriteAheadBuffer
-	startupBarrier    *scannerStartupBarrier
+	deliverWALControl   bool
+	verifyStartPosition bool
+	writeAheadBuffer    wab.ROWriteAheadBuffer
+	startupBarrier      *scannerStartupBarrier
 }
 
 // scannerStartupBarrier pauses raw input after this exact barrier until the
@@ -68,8 +72,7 @@ type scannerStartupBarrier struct {
 }
 
 func (b *scannerStartupBarrier) matches(msg message.ImmutableMessage) bool {
-	return msg.MessageType() == message.MessageTypeRecoveryBarrier &&
-		msg.TimeTick() == b.message.TimeTick() && msg.WALName() == b.message.WALName() && msg.MessageID().EQ(b.message.MessageID())
+	return msg.MessageType() == message.MessageTypeRecoveryBarrier && msg.TimeTick() == b.message.TimeTick()
 }
 
 // newScannerAdaptor creates a new scanner adaptor.
@@ -90,19 +93,25 @@ func newScannerAdaptor(
 		mlog.String("channel", l.Channel().Name),
 	)
 	s := &scannerAdaptorImpl{
-		logger:            logger,
-		deliverWALControl: config.deliverWALControl,
-		writeAheadBuffer:  config.writeAheadBuffer,
-		startupBarrier:    config.startupBarrier,
-		innerWAL:          l,
-		readOption:        readOption,
-		filterFunc:        options.GetFilterFunc(readOption.MessageFilter),
-		reorderBuffer:     utility.NewReOrderBuffer(),
-		pendingQueue:      utility.NewPendingQueue(),
-		txnBuffer:         utility.NewTxnBuffer(logger, scanMetrics),
-		cleanup:           cleanup,
-		ScannerHelper:     helper.NewScannerHelper(name),
-		metrics:           scanMetrics,
+		replicaObserve:      config.replicaObserve,
+		replicaBuffer:       config.replicaBuffer,
+		logger:              logger,
+		deliverWALControl:   config.deliverWALControl,
+		verifyStartPosition: config.verifyStartPosition,
+		writeAheadBuffer:    config.writeAheadBuffer,
+		startupBarrier:      config.startupBarrier,
+		innerWAL:            l,
+		readOption:          readOption,
+		filterFunc:          options.GetFilterFunc(readOption.MessageFilter),
+		reorderBuffer:       utility.NewReOrderBuffer(),
+		pendingQueue:        utility.NewPendingQueue(),
+		txnBuffer:           utility.NewTxnBuffer(logger, scanMetrics),
+		cleanup:             cleanup,
+		ScannerHelper:       helper.NewScannerHelper(name),
+		metrics:             scanMetrics,
+	}
+	if s.replicaBuffer != nil {
+		s.replicaTombstones = utility.NewTxnTombstones()
 	}
 	go s.execute()
 	return s
@@ -110,9 +119,14 @@ func newScannerAdaptor(
 
 // scannerAdaptorImpl is a wrapper of ScannerImpls to extend it into a Scanner interface.
 type scannerAdaptorImpl struct {
-	deliverWALControl bool
-	startupBarrier    *scannerStartupBarrier
-	startupTxnBuffer  *utility.TxnBuffer // published by delivery of the startup barrier
+	replicaObserve      func([]message.ImmutableMessage, uint64)
+	replicaTombstones   *utility.TxnTombstones
+	replicaPending      []message.ImmutableMessage // assembled messages awaiting a physical confirmation
+	replicaBuffer       *replica.Buffer
+	deliverWALControl   bool
+	verifyStartPosition bool
+	startupBarrier      *scannerStartupBarrier
+	startupTxnBuffer    *utility.TxnBuffer // published by delivery of the startup barrier
 	*helper.ScannerHelper
 	writeAheadBuffer wab.ROWriteAheadBuffer
 	logger           *mlog.Logger
@@ -213,6 +227,7 @@ func (s *scannerAdaptorImpl) produceEventLoop(msgChan chan<- message.ImmutableMe
 	}
 
 	scanner := newSwithableScanner(s.Name(), s.logger, s.innerWAL, wb, s.readOption.DeliverPolicy, msgChan, s.startupBarrier)
+	scanner.(*catchupScanner).verifyStartPosition = s.verifyStartPosition
 	s.logger.Info(context.TODO(), "start produce loop of scanner at model", mlog.String("model", getScannerModel(scanner)))
 	for {
 		if scanner, err = scanner.Do(s.Context()); err != nil {
@@ -349,6 +364,35 @@ func (s *scannerAdaptorImpl) handleUpstream(msg message.ImmutableMessage) error 
 	}
 	if s.startupBarrier != nil && s.startupBarrier.matches(msg) && s.startupTxnBuffer == nil {
 		s.startupTxnBuffer = s.txnBuffer.Snapshot()
+	}
+	if s.replicaBuffer != nil {
+		if message.IsWALSwitch(msg) {
+			start, err := message.WALSwitchStart(msg)
+			if err != nil {
+				return err
+			}
+			if start.WALName() != msg.WALName() {
+				s.replicaBuffer.ObserveSwitch(msg.TimeTick(), start)
+			}
+		}
+		s.replicaPending = append(s.replicaPending, msgs...)
+		if msg.IsPersisted() {
+			// The buffer may truncate these transactions before a future writer replays them.
+			s.replicaTombstones.Advance(msg.TimeTick())
+			for _, assembled := range s.replicaPending {
+				if transaction, ok := assembled.(message.ImmutableTxnMessage); ok {
+					s.replicaTombstones.Observe(transaction)
+				}
+			}
+			if msg.MessageType() == message.MessageTypeRecoveryBarrier {
+				s.replicaBuffer.ObserveRecoveryBarrier(msg, s.txnBuffer, s.replicaTombstones)
+			}
+			s.replicaBuffer.Observe(s.replicaPending, msg.TimeTick())
+			if s.replicaObserve != nil {
+				s.replicaObserve(s.replicaPending, msg.TimeTick())
+			}
+			s.replicaPending = nil
+		}
 	}
 	s.enqueue(msgs)
 	return nil

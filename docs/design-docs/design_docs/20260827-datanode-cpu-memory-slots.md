@@ -76,12 +76,11 @@ If no placement is possible,
 worker dispatch stops at that task. Later tasks that can finish on the coordinator
 may still complete locally. Tasks in failure backoff give way.
 
-Import tasks backed by the shared import allocator implement NodeMemoryBounded.
+Typed snapshot tasks backed by the snapshot allocator implement NodeMemoryBounded.
 Their selected price is min(estimate, machine memory x task share). Cluster
 workers expose the full machine capacity; standalone derives the machine size
 locally because coordinator and worker share a process. Plain preimport and L0
-import are not allocator-bounded. The bound includes importMemoryFactor for
-import's buffers and asynchronous copies; it remains an estimate.
+import are not allocator-bounded. Snapshot import accounts for both reader buffers and hashed copies.
 
 ## Coordinator-only completion
 
@@ -128,25 +127,13 @@ and releases the booking when execution exits or the pool rejects submission.
 
 ## Estimation
 
-Every normal task price has positive CPU and a configured memory floor.
+See [DataNode I/O budgets](20261209-datanode-io-optimization.md#task-estimates)
+for the task estimates, admission factors and worker buffer sizes.
+
 Missing inputs that can still resolve use a conservative estimate without
 caching. Obsolete index/stats work can complete on the coordinator. When recorded
 segment size is absent, the existing average-row schema estimate is used;
 variable-width distributions are not a strict bound.
-
-| Task | Memory model |
-|---|---|
-| Vector/scalar index | Estimated field size x indexMemoryFactor; FM index uses its existing peak-memory model |
-| Text/JSON/BM25 stats | Distinct input column groups/fields x statsMemoryFactor |
-| Sort compaction | Whole segment x statsMemoryFactor; sorting retains its input |
-| Mix / schema-bump compaction | Streaming writer budget + concurrently live reader budgets + delete maps |
-| L0 compaction | Deltalog bytes x l0CompactionMemoryFactor + target bloom-filter stats |
-| Clustering / analyze | Input sizes, with analyzeMemoryFactor for analyze |
-| Import / preimport | File reader buffers and snapshot delete budgets; import includes importMemoryFactor |
-| Import V3 reshard / merge | Existing reshardmem working-set model |
-| Preimport V3 | Number of files x base buffer |
-| Copy segment | Memory floor for streaming copies |
-| External refresh | externalRefreshMemory |
 
 Field-width helpers live under internal/datacoord/fieldsize. Metadata size
 estimation reuses FixedFieldWidth, but legacy scalar-slot estimates remain in the
@@ -155,8 +142,39 @@ meta.SupportsFieldProjection. That projection check recognizes StorageV3 with a
 manifest; task memory estimation also treats StorageV2 with a manifest as
 projecting. The paths share width helpers, not a single field-size policy.
 
-For task memory estimates, VarChar uses the smaller of the recorded field/group
-size and its schema bound: rows x (max_length + 4) plus the nullable bitmap.
+Task field estimates first use `meta.SegmentFieldLogicalSizes` to validate the
+statistics version, row count, and committed manifest binding. A present field
+entry supplies its payload bytes plus its validity bitmap, including a known
+zero. Zero payloads retain the index's CPU request and FM-index per-row model.
+TEXT payload includes inline and external bodies exactly once. Known
+totals are not capped by encoded group or segment sizes. Stats combines the
+selected known fields before rounding validity bits, prices unknown TEXT as
+described below, and estimates other fields through the existing group logic.
+A mixed known/unknown group can still
+include some encoded bytes of a known field in the unknown-field estimate.
+Unsigned logical counters and expanded task budgets saturate at `MaxInt64`.
+
+When a TEXT field has no valid logical total, its input estimate is
+`max(recorded field/group bytes, rows * 64 KiB)`. The fixed 64 KiB width is an
+assumed average, not a schema bound: TEXT writes do not enforce
+`max_length`. This covers missing historical statistics and compaction outputs
+that cannot measure reused LOB references without reading manifests, footers, or
+LOB bodies. Stats prices these unknown TEXT fields before applying encoded group
+caps to other unknown fields. Exact totals, including known zero, take precedence
+for all field types and index families. Ordinary indexes apply the vector or scalar index factor;
+FMINDEX applies its own peak-memory model to the same field input.
+
+For 100,000 unknown TEXT rows, the input estimate is 6,553,600,000 bytes
+(about 6.1 GiB), and the default 2x NGRAM budget is about 12.2 GiB. Larger recorded
+sizes are retained. A task whose budget exceeds every worker can still run
+through the existing idle-worker oversized path. The assumption can undercount
+fields whose actual average width exceeds 64 KiB. Logical input bytes exclude reader
+and index allocation overhead; the factors and memory floor remain resource
+estimates, not RSS bounds. Schemas or index parameters that have not been resolved
+still use the existing uncached segment fallback.
+
+For other fields without logical totals, VarChar uses the smaller of the recorded
+field/group size and its schema bound: rows x (max_length + 4) plus the nullable bitmap.
 Without a valid schema bound, the recorded size is retained. A projecting
 reader can cap non-nullable fixed-width fields at their schema width. For a
 nullable fixed-width field, the estimator keeps the recorded size when available.
@@ -164,26 +182,25 @@ The fallback schema bound for a nullable fixed-dimension vector includes its
 validity bitmap and `4 * (rows + 1)` bytes for Arrow offsets. V2 file readers
 keep the whole-group estimate for fixed-width fields. The VarChar cap estimates
 field input, not the peak memory of decoding a whole group. Stats deduplicates
-shared column groups as logical input; parallel field readers and index-building
+shared groups among the remaining unknown fields; parallel field readers and index-building
 allocations are additional overhead represented by the stats factor, not a
 proven upper bound on RSS.
 
-Coordinator and worker share CanMergeSort, including namespace sort order and
-fan-in limits. The worker uses parameters serialized into the plan by DataCoord.
-Merge sort keeps all input readers and delete maps alive; mergeSplit keeps only
-the current input's delete map. V1 reader budgets use the largest encoded plus
-decoded binlog chunk per field. Packed readers use the existing nominal read-buffer working-set estimate,
-bounded by the recorded input size. They no longer charge twice every entire
-segment. Backend row-group/chunk sizes are not a hard byte bound.
-Oversized row groups, retained FFI backing chunks, skewed variable-width rows
-and TEXT LOBs can exceed this estimate and require measurement-based tuning.
-
 ## Configuration and validation
 
-The existing refreshable `dataCoord.taskResource.*` settings remain: vectorIndexCPU
-8, analyzeCPU 8, clusteringCompactionCPU 8, defaultCPU 1; indexMemoryFactor,
-statsMemoryFactor, l0CompactionMemoryFactor, analyzeMemoryFactor and
-importMemoryFactor each 2; minTaskMemory 64MB; externalRefreshMemory 1GB.
+DataCoord reads one CPU request per task from `dataCoord.taskResource`.
+Standalone text and JSON jobs have separate requests. Building dictionaries
+inside a sort or merge uses the parent task's request. PreImport V3 selects
+the metadata request only when every file can skip the data scan.
+
+| Default cores | Configuration keys |
+| --- | --- |
+| 8 | `vectorIndexCPU`, `analyzeCPU`, `clusteringCompactionCPU`, `statsCPU` (BM25), `jsonKeyStatsCPU`, `importV2CPU`, `reshardCPU` |
+| 4 | `scalarIndexCPU`, `mixCompactionCPU`, `sortCPU`, `preImportV2CPU` |
+| 2 | `l0CompactionCPU`, `textStatsCPU`, `preImportV3CPU` (scan) |
+| 1 | `preImportV3MetadataCPU`, `importV3CPU`, `externalRefreshCPU`, `defaultCPU` |
+
+The default copy and external refresh reservations are 1 GiB each.
 
 Regression tests cover exact selected-price propagation, memory-only admission,
 task bookings across scheduling rounds, exclusive progress and FIFO blocking, local

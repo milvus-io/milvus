@@ -41,7 +41,7 @@ func TestSegmentChangeEmptyOutputs(t *testing.T) {
 			schema := readinessStatsSchema()
 			schema.Version = 2
 			m.AddCollection(&meta.CollectionInfo{ID: 10, Schema: schema, VChannelNames: []string{"ch-1"}})
-			manager := dataview.NewManager(m.Catalog.(dataview.Catalog), nil)
+			manager := dataview.NewManager(m.Catalog, nil)
 			m.DataViewManager = manager
 			_, err = manager.OnCreateCollection(ctx, dataview.CreateCollectionDataViewEvent{CollectionID: 10, VChannels: []string{"ch-1"}})
 			require.NoError(t, err)
@@ -84,7 +84,7 @@ func TestSegmentChangeEmptyOutputs(t *testing.T) {
 			}
 			require.NoError(t, m.AddSegmentChangeGroup(ctx, g))
 			inspector := newSegmentChangeInspector(ctx, m, meta.NewMockAllocator(t))
-			inspector.checkAllGroups(ctx)
+			inspector.evaluateStaged(ctx, g)
 			require.Equal(t, model.SegmentChangeStateReady, m.GetSegmentChangeGroup(ctx, 10, 1).State)
 			if shape != "no_op" {
 				require.Equal(t, commonpb.SegmentState_Flushed, m.GetSegment(ctx, 2001).GetState(), "parent remains live until publication")
@@ -131,7 +131,7 @@ func TestSegmentChangeEmptyOutputRecovery(t *testing.T) {
 	empty.NumOfRows = 0
 	empty.State = commonpb.SegmentState_Dropped
 	empty.Binlogs = nil
-	require.NoError(t, m.Catalog.AlterSegments(ctx, []*datapb.SegmentInfo{empty.SegmentInfo}))
+	require.NoError(t, metastore.AlterSegments(ctx, m.Catalog, []*datapb.SegmentInfo{empty.SegmentInfo}))
 	m.Segments.SetSegment(1001, empty)
 	require.ErrorIs(t, m.DropSegment(ctx, 1001), merr.ErrServiceUnavailable, "GC must retain the no-output evidence while its group is ALIVE")
 	recovered := reloadSegmentChangeMeta(t, m)

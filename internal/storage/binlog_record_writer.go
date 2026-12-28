@@ -59,6 +59,13 @@ type BinlogRecordWriter interface {
 	Schema() *schemapb.CollectionSchema
 }
 
+// AbortBinlogWriter discards unfinished writes without committing a manifest.
+func AbortBinlogWriter(writer BinlogRecordWriter) {
+	if aborter, ok := writer.(interface{ Abort() }); ok {
+		aborter.Abort()
+	}
+}
+
 // SegmentManifestBasePath returns the loon manifest base path for a segment's
 // insert log: <rootPath>/insert_log/<collectionID>/<partitionID>/<segmentID>.
 //
@@ -396,16 +403,25 @@ func (pw *PackedBinlogRecordWriter) finalizeBinlogs() {
 }
 
 func (pw *PackedBinlogRecordWriter) Close() error {
-	if pw.writer != nil {
-		if err := pw.writer.Close(); err != nil {
-			return err
-		}
+	if pw.writer == nil {
+		return nil
+	}
+	if err := pw.writer.Close(); err != nil {
+		return err
 	}
 	pw.finalizeBinlogs()
 	if err := pw.writeStats(); err != nil {
 		return err
 	}
 	return nil
+}
+
+// Abort discards the underlying writer without finalizing binlogs or stats.
+func (pw *PackedBinlogRecordWriter) Abort() {
+	if pw.writer != nil {
+		_ = pw.writer.Close()
+		pw.writer = nil
+	}
 }
 
 func newPackedBinlogRecordWriter(collectionID, partitionID, segmentID UniqueID, schema *schemapb.CollectionSchema,
@@ -514,6 +530,13 @@ func (pw *PackedManifestRecordWriter) Write(r Record) error {
 	}
 	pw.writtenUncompressed = pw.writer.GetWrittenUncompressed()
 	return nil
+}
+
+// Abort discards the open writer without committing a manifest.
+func (pw *PackedManifestRecordWriter) Abort() {
+	if pw.writer != nil {
+		pw.writer.Abort()
+	}
 }
 
 func (pw *PackedManifestRecordWriter) initWriters(r Record) error {
@@ -839,6 +862,13 @@ func (pw *PackedTextManifestRecordWriter) Close() error {
 	}
 	pw.manifest = newManifest
 	return nil
+}
+
+// Abort aborts the underlying V3 writer without committing a manifest.
+func (pw *PackedTextManifestRecordWriter) Abort() {
+	if pw.writer != nil {
+		pw.writer.Abort()
+	}
 }
 
 // NewPackedTextManifestRecordWriter creates a new BinlogRecordWriter for TEXT column compaction.

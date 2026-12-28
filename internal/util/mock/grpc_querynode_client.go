@@ -95,7 +95,9 @@ func (m *GrpcQueryNodeClient) Query(ctx context.Context, in *querypb.QueryReques
 }
 
 func (m *GrpcQueryNodeClient) QueryStream(ctx context.Context, in *querypb.QueryRequest, opts ...grpc.CallOption) (querypb.QueryNode_QueryStreamClient, error) {
-	return &streamrpc.LocalQueryClient{}, m.Err
+	stream := streamrpc.NewInMemoryStreamer[*internalpb.RetrieveResults](ctx, 0)
+	stream.Close()
+	return stream, m.Err
 }
 
 func (m *GrpcQueryNodeClient) QuerySegments(ctx context.Context, in *querypb.QueryRequest, opts ...grpc.CallOption) (*internalpb.RetrieveResults, error) {
@@ -111,7 +113,9 @@ func (m *GrpcQueryNodeClient) MaterializeSegments(ctx context.Context, in *query
 }
 
 func (m *GrpcQueryNodeClient) QueryStreamSegments(ctx context.Context, in *querypb.QueryRequest, opts ...grpc.CallOption) (querypb.QueryNode_QueryStreamSegmentsClient, error) {
-	return &streamrpc.LocalQueryClient{}, m.Err
+	stream := streamrpc.NewInMemoryStreamer[*internalpb.RetrieveResults](ctx, 0)
+	stream.Close()
+	return stream, m.Err
 }
 
 func (m *GrpcQueryNodeClient) SyncReplicaSegments(ctx context.Context, in *querypb.SyncReplicaSegmentsRequest, opts ...grpc.CallOption) (*commonpb.Status, error) {

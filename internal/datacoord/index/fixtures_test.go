@@ -35,7 +35,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
-func createIndexMeta(catalog metastore.DataCoordCatalog) *IndexMeta {
+func createIndexMeta(catalog metastore.GenericCatalog) *IndexMeta {
 	indexBuildInfo := NewSegmentIndexBuildInfo()
 	indexBuildInfo.Add(&model.SegmentIndex{
 		SegmentID:           meta.SegID,
@@ -460,7 +460,7 @@ func createIndexMeta(catalog metastore.DataCoordCatalog) *IndexMeta {
 	}
 }
 
-func createIndexMetaWithSegment(catalog metastore.DataCoordCatalog,
+func createIndexMetaWithSegment(catalog metastore.GenericCatalog,
 	collID, partID, segID, indexID, fieldID, buildID UniqueID,
 ) *IndexMeta {
 	tasks := typeutil.NewConcurrentMap[UniqueID, *model.SegmentIndex]()

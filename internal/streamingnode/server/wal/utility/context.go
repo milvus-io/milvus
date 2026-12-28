@@ -26,6 +26,10 @@ type ExtraAppendResult struct {
 	TxnCtx                 *message.TxnContext
 	Extra                  protoreflect.ProtoMessage
 	LastConfirmedMessageID message.MessageID
+	// Message carries a derived MutableMessage back from a downstream
+	// interceptor (such as shard) to timetick without mutating the caller's
+	// original message in place. Consumed and cleared by TakeAppendResultMessage.
+	Message message.MutableMessage
 }
 
 // NotPersistedHint is the hint of not persisted message.
@@ -94,6 +98,24 @@ func ReplaceAppendResultTxnContext(ctx context.Context, txnCtx *message.TxnConte
 	result.(*ExtraAppendResult).TxnCtx = txnCtx
 }
 
+// SetAppendResultMessage records a derived message in ExtraAppendResult when present.
+func SetAppendResultMessage(ctx context.Context, msg message.MutableMessage) {
+	if r := GetExtraAppendResult(ctx); r != nil {
+		r.Message = msg
+	}
+}
+
+// TakeAppendResultMessage returns and clears any derived message in ExtraAppendResult.
+func TakeAppendResultMessage(ctx context.Context) message.MutableMessage {
+	r := GetExtraAppendResult(ctx)
+	if r == nil {
+		return nil
+	}
+	msg := r.Message
+	r.Message = nil
+	return msg
+}
+
 // WithAppendMetricsContext create a context with metrics recording.
 func WithAppendMetricsContext(ctx context.Context, m *metricsutil.AppendMetrics) context.Context {
 	return context.WithValue(ctx, metricsValue, m)
@@ -102,6 +124,15 @@ func WithAppendMetricsContext(ctx context.Context, m *metricsutil.AppendMetrics)
 // MustGetAppendMetrics get append metrics from context
 func MustGetAppendMetrics(ctx context.Context) *metricsutil.AppendMetrics {
 	return ctx.Value(metricsValue).(*metricsutil.AppendMetrics)
+}
+
+// GetAppendMetrics returns append metrics from context, or nil if absent.
+func GetAppendMetrics(ctx context.Context) *metricsutil.AppendMetrics {
+	val := ctx.Value(metricsValue)
+	if val == nil {
+		return nil
+	}
+	return val.(*metricsutil.AppendMetrics)
 }
 
 // WithFlushFromOldArch set flush from old arch to context

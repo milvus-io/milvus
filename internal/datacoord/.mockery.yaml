@@ -13,8 +13,6 @@ packages:
           filename: mock_channel_store.go
       Cluster:
       ChannelManager:
-      SubCluster:
-      StatsJobManager:
   github.com/milvus-io/milvus/internal/datacoord/bulkimport:
     interfaces:
       ImportMeta:

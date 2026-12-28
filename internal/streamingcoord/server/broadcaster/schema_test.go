@@ -122,12 +122,12 @@ func TestSchemaTargetPersistenceBoundary(t *testing.T) {
 		mockey.Mock(registry.CallMessageAckOnceCallbacks).Return(nil).Build()
 		save = mockey.Mock((*schemaTestCatalog).SaveBroadcastTask).Return(context.Canceled).Build()
 		ack := schemaTestAck(msg, "v1", 10)
-		require.ErrorIs(t, task.Ack(ctx, ack), context.Canceled)
+		require.ErrorIs(t, task.Ack(ctx, ack, nil), context.Canceled)
 		require.Empty(t, requireSchemaTarget(t, bm, 100, 1).TimeTicks)
 		save.UnPatch()
 		save = mockey.Mock((*schemaTestCatalog).SaveBroadcastTask).Return(nil).Build()
-		require.NoError(t, task.Ack(t.Context(), ack))
-		require.NoError(t, task.Ack(t.Context(), ack), "duplicate ACK must not decode again")
+		require.NoError(t, task.Ack(t.Context(), ack, nil))
+		require.NoError(t, task.Ack(t.Context(), ack, nil), "duplicate ACK must not decode again")
 		require.Same(t, cachedSchema, bm.schemaTasks.collections[100].head.Schema, "index updates must not clone the cached schema")
 		snapshot := requireSchemaTarget(t, bm, 100, 1)
 		require.Equal(t, map[string]uint64{"v1": 10}, snapshot.TimeTicks)
@@ -175,8 +175,8 @@ func TestSchemaTargetSecondaryAndRecovery(t *testing.T) {
 			require.True(t, found)
 			require.Equal(t, streamingpb.BroadcastTaskState_BROADCAST_TASK_STATE_REPLICATED, task.State())
 			require.Equal(t, int(id-9), bm.schemaTaskCount(100), "registration alone is not durable")
-			require.NoError(t, bm.Ack(t.Context(), ack))
-			require.NoError(t, bm.Ack(t.Context(), ack), "duplicate ACK is idempotent")
+			require.NoError(t, bm.Ack(t.Context(), ack, nil))
+			require.NoError(t, bm.Ack(t.Context(), ack, nil), "duplicate ACK is idempotent")
 			requireSchemaTarget(t, bm, 100, 9)
 		}
 		require.Equal(t, 3, bm.schemaTaskCount(100))
@@ -252,7 +252,8 @@ func TestSchemaTargetIndexExclusions(t *testing.T) {
 				WithBroadcast([]string{"v1"}).MustBuildBroadcast().WithBroadcastID(1)
 			pb := createNewWaitAckBroadcastTaskFromMessage(msg, tc.state, []byte{1})
 			if tc.name == "tombstone" || tc.name == "done" {
-				pb.Message.Payload = []byte{0xff} // Completed bodies must not be decoded.
+				// Completed bodies must not be decoded. Keep the routing header valid.
+				pb.Message = message.WithTestMessageBody(msg, []byte{0xff}).IntoMessageProto()
 			}
 			index := newSchemaTaskIndex()
 			task := newBroadcastTaskFromProto(pb, newBroadcasterMetrics(), nil)

@@ -34,7 +34,7 @@ import (
 //
 // When the whole op set (every Save/Remove/RemovePrefix/CommitSave/
 // CommitRemove call) fits within that limit, it is applied atomically, in a
-// single guarded txn.
+// single txn.
 //
 // Otherwise Commit falls back to a caller-ordered, chunked flush: every
 // non-commit op is flushed first, in the order it was recorded. Consecutive
@@ -44,14 +44,17 @@ import (
 // key) AND within-kind ordering across batches (an earlier put group must
 // persist before a later one, e.g. compactTo before compactFrom) are
 // preserved. Finally, the commit ops (CommitSave/CommitRemove) are applied
-// together as the last guarded txn; this final txn is the sole visibility
+// together as the last txn; this final txn is the sole visibility
 // marker for the whole composite write; if the caller (or process) fails
 // partway through the flush, the non-commit ops sit inert until the commit
-// txn lands, since nothing but the commit txn is guarded/atomic.
+// txn lands, since nothing but the commit txn is atomic.
 func Commit(ctx context.Context, txn kv.TxnKV, b *Builder) error {
 	total := len(b.ops)
 	if total == 0 {
 		return nil
+	}
+	if b.guarded() {
+		return CommitWithoutFallback(ctx, txn, b)
 	}
 	limit := txn.MaxTxnOps()
 	if limit <= 0 {
@@ -63,7 +66,7 @@ func Commit(ctx context.Context, txn kv.TxnKV, b *Builder) error {
 	return commitFallback(ctx, txn, limit, b)
 }
 
-// CommitWithoutFallback applies b in one guarded txn, or returns an error
+// CommitWithoutFallback applies b in one txn, or returns an error
 // without writing anything when the backend's op limit cannot hold the whole
 // bundle. Use it for a composite metadata change whose records must never
 // become visible independently - the ordered chunked fallback that Commit
@@ -83,8 +86,16 @@ func CommitWithoutFallback(ctx context.Context, txn kv.TxnKV, b *Builder) error 
 	return commitAtomic(ctx, txn, b)
 }
 
-// commitAtomic applies every op in a single guarded txn.
-// commitAtomic folds every op into one guarded etcd txn. Note: puts and
+// KeysAndPrefixesRemover is an optional TxnKV capability: puts, exact
+// deletes and prefix deletes in one txn guarded by preds. Without it an
+// atomic commit cannot mix exact and prefix deletes, since
+// MultiSaveAndRemoveWithPrefix treats every removal as a prefix.
+type KeysAndPrefixesRemover interface {
+	MultiSaveAndRemoveKeysAndPrefixes(ctx context.Context, saves map[string]string, removals []string,
+		prefixRemovals []string, preds ...predicates.Predicate) error
+}
+
+// commitAtomic folds every op into one txn. Note: puts and
 // exact removals are collected into a map/slice, so a Save and a Remove of the
 // SAME key within one Update do NOT preserve their recorded order here (unlike
 // the ordered fallback). No caller stages a same-key save+remove in one Update
@@ -92,8 +103,7 @@ func CommitWithoutFallback(ctx context.Context, txn kv.TxnKV, b *Builder) error 
 // spaces don't overlap), so this is unreachable; revisit if that changes.
 func commitAtomic(ctx context.Context, txn kv.TxnKV, b *Builder) error {
 	saves := make(map[string]string)
-	var removals []string
-	var prefixRemovals []string
+	var removals, prefixRemovals []string
 	for _, o := range b.ops {
 		switch o.kind {
 		case opPut:
@@ -104,22 +114,28 @@ func commitAtomic(ctx context.Context, txn kv.TxnKV, b *Builder) error {
 			prefixRemovals = append(prefixRemovals, o.key)
 		}
 	}
-	preds := b.commitPredicates()
-	// A single etcd txn cannot express exact and prefix deletes together:
-	// MultiSaveAndRemoveWithPrefix deletes EVERY listed key by prefix, so an
-	// exact Remove("coll-1") routed through it would also nuke "coll-10" and
-	// "coll-1/x". Reject the mix rather than silently widen the delete.
-	if len(removals) > 0 && len(prefixRemovals) > 0 {
-		return merr.WrapErrParameterInvalidMsg("composite update cannot mix exact and prefix removals in one atomic transaction")
+	preds := b.require
+	// etcd caps the compares of a txn by the same limit as its ops
+	if limit := txn.MaxTxnOps(); len(preds) > limit {
+		return merr.WrapErrServiceInternalMsg(
+			"atomic composite update needs %d predicates but the transaction limit is %d", len(preds), limit)
 	}
-	if len(prefixRemovals) > 0 {
+	switch {
+	case len(prefixRemovals) == 0:
+		return txn.MultiSaveAndRemove(ctx, saves, removals, preds...)
+	case len(removals) == 0:
 		return txn.MultiSaveAndRemoveWithPrefix(ctx, saves, prefixRemovals, preds...)
 	}
-	return txn.MultiSaveAndRemove(ctx, saves, removals, preds...)
+	mixed, ok := txn.(KeysAndPrefixesRemover)
+	if !ok {
+		return merr.Wrap(merr.ErrServiceUnimplemented,
+			"meta kv backend cannot mix exact and prefix deletes in one transaction")
+	}
+	return mixed.MultiSaveAndRemoveKeysAndPrefixes(ctx, saves, removals, prefixRemovals, preds...)
 }
 
 // commitFallback flushes non-commit ops in recorded order, chunked by limit,
-// then applies the commit ops as the final guarded txn.
+// then applies the commit ops as the final txn.
 func commitFallback(ctx context.Context, txn kv.TxnKV, limit int, b *Builder) error {
 	nonCommit := make([]op, 0, len(b.ops))
 	commitSaves := make(map[string]string)
@@ -132,13 +148,7 @@ func commitFallback(ctx context.Context, txn kv.TxnKV, limit int, b *Builder) er
 		switch o.kind {
 		case opPut:
 			commitSaves[o.key] = o.value
-		case opDel, opDelPrefix:
-			// NOTE: commit-marked prefix removals are unsupported - the public
-			// Builder API only emits opDel for commit markers (CommitRemove), so
-			// opDelPrefix is unreachable here today. If a CommitRemovePrefix is
-			// ever added, this folds it into commitRemovals (flushed as an EXACT
-			// delete via MultiSaveAndRemove below), which is WRONG for a prefix.
-			// Revisit this branch before adding that method.
+		case opDel:
 			commitRemovals = append(commitRemovals, o.key)
 		}
 	}
@@ -155,23 +165,19 @@ func commitFallback(ctx context.Context, txn kv.TxnKV, limit int, b *Builder) er
 	}
 
 	// Nothing to commit: no commit-marked ops (the DataCoord over-limit case,
-	// which never attaches any). Issuing the final guarded txn here would just
+	// which never attaches any). Issuing the final txn here would just
 	// be an empty MultiSaveAndRemove round trip against etcd, so skip it.
 	if len(commitSaves)+len(commitRemovals) == 0 {
 		return nil
 	}
 
-	return txn.MultiSaveAndRemove(ctx, commitSaves, commitRemovals, b.commitPredicates()...)
+	return txn.MultiSaveAndRemove(ctx, commitSaves, commitRemovals)
 }
 
-// commitPredicates translates the builder's conditional-commit guard (see
-// CommitSaveIfValue) into a value-equality predicate. An empty slice when the
-// commit is unconditional.
-func (b *Builder) commitPredicates() []predicates.Predicate {
-	if b.cond == nil {
-		return nil
-	}
-	return []predicates.Predicate{predicates.ValueEqual(b.cond.key, b.cond.oldValue)}
+// guarded reports whether the write carries predicates, which only an
+// atomic commit can honor.
+func (b *Builder) guarded() bool {
+	return len(b.require) > 0
 }
 
 // flushNonCommitOps applies non-commit ops in recorded order. It groups
@@ -222,11 +228,11 @@ func flushRun(ctx context.Context, txn kv.TxnKV, limit int, kind opKind, run []o
 			}
 			err = txn.MultiSaveAndRemove(ctx, nil, keys)
 		case opDelPrefix:
-			keys := make([]string, 0, len(chunk))
+			prefixes := make([]string, 0, len(chunk))
 			for _, o := range chunk {
-				keys = append(keys, o.key)
+				prefixes = append(prefixes, o.key)
 			}
-			err = txn.MultiSaveAndRemoveWithPrefix(ctx, nil, keys)
+			err = txn.MultiSaveAndRemoveWithPrefix(ctx, nil, prefixes)
 		}
 		if err != nil {
 			return err

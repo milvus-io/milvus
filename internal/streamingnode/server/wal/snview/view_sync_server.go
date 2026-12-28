@@ -6,8 +6,13 @@ import (
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 	"github.com/milvus-io/milvus/internal/views/worknode/handler"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 )
+
+type pchannelWALProvider interface {
+	GetAvailableWAL(channel types.PChannelInfo) (wal.WAL, error)
+}
 
 var _ viewpb.ViewSyncServiceServer = (*PChannelViewSyncServer)(nil)
 
@@ -27,6 +32,9 @@ func (s *PChannelViewSyncServer) SyncQueryView(stream viewpb.ViewSyncService_Syn
 	pchannel, err := handler.DecodeQueryViewPChannelFromIncomingContext(stream.Context())
 	if err != nil {
 		return err
+	}
+	if pchannel.Term <= 0 {
+		return viewerror.NewNotPrimaryError("query view control stream requires a writer term")
 	}
 	rawWAL, err := s.walManager.GetAvailableWAL(pchannel)
 	if err != nil {

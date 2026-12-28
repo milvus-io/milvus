@@ -233,11 +233,16 @@ func TestCollectSubFieldLeavesRejectsBadIndex(t *testing.T) {
 	assert.Error(t, err, "out-of-range fieldIndex must be rejected")
 }
 
-// countingChunkManager wraps a ChunkManager and counts every byte pulled through
-// the streaming Reader() path, which is the path the parquet import reader uses.
+// countingChunkManager tracks both ranged prefetch and direct reader traffic.
 type countingChunkManager struct {
 	storage.ChunkManager
 	readBytes atomic.Int64
+}
+
+func (c *countingChunkManager) ReadAt(ctx context.Context, path string, off, length int64) ([]byte, error) {
+	data, err := c.ChunkManager.ReadAt(ctx, path, off, length)
+	c.readBytes.Add(int64(len(data)))
+	return data, err
 }
 
 func (c *countingChunkManager) Reader(ctx context.Context, filePath string) (storage.FileReader, error) {

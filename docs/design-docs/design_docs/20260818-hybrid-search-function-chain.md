@@ -277,13 +277,12 @@ contains. In particular, a typed `function_score` may add Boost scorers to each
 sub-search plan, and QueryNode requires those scorers to be mutually exclusive
 with `querynode_function_chains`.
 
-This change defines transport and execution only for nested
-`function_chains`. It does not add nested `function_score` to the compact
-`SubSearchRequest`, change its historical handling, or add a new conflict check
-between nested `function_score` and `function_chains`. SDKs should not combine
-the two in one `AnnSearchRequest` until that contract is defined separately.
+Proxy keeps each ANN request's `function_score` paired with its compact
+`SubSearchRequest` during conversion. The compact protobuf only carries
+`function_chains`. A non-empty sub-request `function_score` accepts Boost
+functions only. Proxy compiles them into that sub-request's plan.
 
-Conceptually, validation is:
+The following checks cover the top-level rerank configuration.
 
 ```go
 legacyRanker := hasRankParam("strategy") || hasRankParam("params")
@@ -322,6 +321,31 @@ them as `ParameterInvalid` before Proxy generates any sub-search plan.
 `rank_params` as a whole is not mutually exclusive with `function_chains`. Existing clients and REST conversion may still send `limit`, `offset`, and `round_decimal`. The public Hybrid L2 Function Chain falls back to the request `limit` and `offset` only when it contains no Limit operator. Request `round_decimal` remains unapplied; users express score rounding explicitly in the chain. Grouping keys remain valid ANN recall controls with the final-result limitation described below. Only meaningful legacy `strategy` and `params` values select a conflicting rerank source.
 
 When `function_chains` is selected, Proxy must not construct the implicit default legacy RRF ranker. The REST handler preserves its existing `rerank` conversion and may serialize `strategy=""` and `params=null` for a chain-only request. Proxy treats only those empty placeholders as absent; meaningful legacy values combined with a chain remain invalid.
+
+#### Boost compatibility
+
+Each ANN request owns its L0 scoring. Fusion happens after the ANN requests
+finish. A top-level legacy Boost applies to every ANN request, so it also
+conflicts with a legacy Boost on any individual request.
+
+| Hybrid Search configuration | Result |
+| --- | --- |
+| Legacy Boost and a chain on the same ANN request | Reject |
+| Legacy Boost on A and an L0 chain on B with a weighted ranker | Allow |
+| Top-level L2 merge chain with legacy Boost on A | Allow |
+| Top-level L2 merge chain with an L0 chain on B | Allow |
+| `boost_score` inside the top-level L2 chain | Reject. It runs only at L0. |
+| Top-level `function_score` containing Boost and a chain on B | Reject |
+
+REST Hybrid Search supports `functionScore` only at the top level. Within
+each `search[]` entry, REST accepts `functionChains` and silently ignores
+`functionScore`. If both appear in the same entry, Proxy receives only
+`functionChains` and cannot report the conflict shown in the first row.
+
+The [Python E2E suite](../../../tests/python_client/milvus_client/test_milvus_client_function_chain_builtin.py)
+covers these combinations in `test_hybrid_boost_interface_scope`. It checks
+the fused IDs and scores for accepted requests and error code 1100 with the
+specific validation reason for rejected requests.
 
 ### Supported stage and cardinality
 
@@ -445,25 +469,17 @@ validates the execution contract through that plan.
 For each `SubReqs[i]`, Proxy first splits `SubReqs[i].function_chains` by stage
 and rejects nil chains, duplicate stages, unknown stages, and nested L2. It then
 assigns the accepted L0/L1 chains to `plan.QuerynodeFunctionChains` before
-`marshalPlanWithMembershipFilterSizeLimit`. Proxy does not perform operator,
+`MarshalPlanWithMembershipFilterSizeLimit`. Proxy does not perform operator,
 function, field, or Arrow-type semantic validation for nested chains.
 No nested chain is assigned to `t.rerankMeta`, because `rerankMeta` owns only
 Proxy-side L2 execution and its requery inputs.
 
-`tryGeneratePlan` currently decides whether ANN-only optimization is safe by
-calling `hasFunctionRerank(t.request)`, which observes only the converted
-top-level request. It must instead receive an explicit per-plan
-`hasFunctionRerank` value:
-
-```text
-ordinary Search plan  top-level function_score or any top-level chain
-Hybrid sub-plan i     nested L0/L1 exists for sub-search i
-```
-
-Only affected sub-plans use `SearchType_DEFAULT`; sibling sub-searches without a
-chain may retain their existing optimization classification. This avoids both
-running an unsafe optimization for a chained sub-search and unnecessarily
-disabling optimization for every sibling.
+`tryGeneratePlan` receives a separate rerank flag for each plan. Ordinary
+Search sets the flag for any `function_score` or chain. A hybrid sub-search
+uses its own non-empty `function_score` when present and otherwise takes
+the top-level `function_score`. Either this effective score configuration
+or a local L0/L1 chain selects `SearchType_DEFAULT`. A top-level L2 chain
+alone leaves ANN optimization available to each sub-search.
 
 ### Validation before chain execution
 
@@ -697,8 +713,8 @@ retain their existing separate skip conditions.
 
 The following are input errors and return existing `merr` parameter errors:
 
-- `function_chains` is combined with legacy `strategy`/`params` or typed
-  `function_score`;
+- top-level `function_chains` is combined with legacy `strategy`/`params` or top-level `function_score`;
+- one ANN sub-request contains both a non-empty `function_score` and `function_chains`;
 - top-level `function_score` is combined with a nested L0/L1 chain;
 - unsupported chain stage or multiple L2 chains;
 - missing, duplicated, or misplaced Merge;
@@ -766,7 +782,7 @@ The Merge factory, metric injection, native element identity, and DataFrame elem
 1. Copy `HybridSearchRequest.function_chains` in `convertHybridSearchToSearch`.
 2. Introduce a rerank-source selector that:
    - selects the public chain without constructing an implicit legacy RRF ranker;
-   - rejects a chain combined with `function_score`; and
+   - rejects a top-level chain combined with top-level `function_score`; and
    - rejects a chain combined with the legacy `strategy` or `params` keys while allowing response-control rank parameters.
 3. Add Hybrid-specific chain validation:
    - exactly one L2 chain;
@@ -846,7 +862,7 @@ Existing Merge factory, strategy, identity, defensive-validation, and allocator 
   preserving stage-valid chains for QueryNode's existing semantic validation
   path before execution.
 - Old ranker without a chain remains unchanged.
-- `function_score` plus a top-level or nested chain is rejected.
+- Top-level `function_score` plus a top-level or nested chain is rejected.
 - Explicit legacy `strategy`/`params` plus a chain is rejected.
 - Response-only `rank_params` plus a chain is accepted.
 - Exactly one L2 chain with first Merge is accepted.

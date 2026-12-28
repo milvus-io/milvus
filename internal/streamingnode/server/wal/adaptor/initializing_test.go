@@ -82,7 +82,7 @@ func TestSendFirstTimeTickFastFailsOnAppendError(t *testing.T) {
 
 	require.Error(t, err)
 	assert.Nil(t, msg)
-	assert.Contains(t, err.Error(), "send first timestamp message failed")
+	assert.Contains(t, err.Error(), "temporary wal failure")
 	assert.Equal(t, int32(1), walImpls.appendCount.Load())
 }
 
@@ -117,4 +117,46 @@ func TestSendFirstTimeTickReturnsMessageOnSuccess(t *testing.T) {
 	assert.True(t, msg.MessageID().EQ(rmq.NewRmqID(1)))
 	assert.Equal(t, message.MessageTypeRecoveryBarrier, msg.MessageType())
 	assert.Equal(t, int32(1), walImpls.appendCount.Load())
+}
+
+func TestRecoveryBarrierFlushesOnlyLegacyWriters(t *testing.T) {
+	resource.InitForTest(t)
+	for _, tc := range []struct {
+		name              string
+		legacy, failFlush bool
+		want              []message.MessageType
+	}{
+		{name: "v2", want: []message.MessageType{message.MessageTypeRecoveryBarrier}},
+		{name: "v1", legacy: true, want: []message.MessageType{message.MessageTypeFlushAll, message.MessageTypeRecoveryBarrier}},
+		{name: "v1 flush failed", legacy: true, failFlush: true, want: []message.MessageType{message.MessageTypeFlushAll}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			confirmed := rmq.NewRmqID(5)
+			var appended []message.MessageType
+			var prev uint64
+			w := newFirstTimeTickWALImpls(func(_ context.Context, msg message.MutableMessage) (message.MessageID, error) {
+				appended = append(appended, msg.MessageType())
+				if tc.failFlush {
+					return nil, walimpls.ErrFenced
+				}
+				id := rmq.NewRmqID(5 + int64(len(appended)))
+				record := msg.IntoImmutableMessage(id)
+				require.True(t, confirmed.EQ(record.LastConfirmedMessageID()))
+				require.Greater(t, record.TimeTick(), prev)
+				prev = record.TimeTick()
+				return id, nil
+			})
+			builder := newRecoveryStreamBuilder(&roWALAdaptorImpl{roWALImpls: w}, nil, nil)
+			builder.flushLegacySegments = tc.legacy
+			cut, err := builder.appendRecoveryBarrier(t.Context(), confirmed)
+			require.Equal(t, tc.want, appended)
+			if tc.failFlush {
+				require.ErrorIs(t, err, walimpls.ErrFenced)
+				require.Nil(t, cut)
+			} else {
+				require.NoError(t, err)
+				require.Equal(t, prev, cut.TimeTick())
+			}
+		})
+	}
 }

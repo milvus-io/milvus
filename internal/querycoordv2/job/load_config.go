@@ -18,6 +18,8 @@ package job
 
 import (
 	"context"
+	"maps"
+	"slices"
 	"sort"
 
 	"github.com/samber/lo"
@@ -26,6 +28,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/metacache"
 	"github.com/milvus-io/milvus/internal/querycoordv2/meta"
+	"github.com/milvus-io/milvus/internal/views/coord/loadmgr"
 	"github.com/milvus-io/milvus/pkg/v3/extension"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
@@ -33,7 +36,7 @@ import (
 )
 
 type AlterLoadConfigRequest struct {
-	Meta           *meta.Meta
+	IDAllocator    func() (int64, error)
 	CollectionInfo *metacache.CollectionInfo
 	Expected       ExpectedLoadConfig
 	Current        CurrentLoadConfig
@@ -104,13 +107,6 @@ type CurrentLoadConfig struct {
 	Replicas   map[int64]*meta.Replica
 }
 
-func (c *CurrentLoadConfig) GetLoadPriority() commonpb.LoadPriority {
-	for _, replica := range c.Replicas {
-		return replica.LoadPriority()
-	}
-	return commonpb.LoadPriority_HIGH
-}
-
 func (c *CurrentLoadConfig) GetFieldIndexID() map[int64]int64 {
 	return c.Collection.FieldIndexID
 }
@@ -150,26 +146,15 @@ func (c *CurrentLoadConfig) IntoLoadConfigMessageHeader() *messagespb.AlterLoadC
 		return partitionIDs[i] < partitionIDs[j]
 	})
 
-	loadFields := generateLoadFields(c.GetLoadFields(), c.GetFieldIndexID())
+	loadFields := GenerateLoadFields(c.GetLoadFields(), c.GetFieldIndexID())
 
-	replicas := make([]*messagespb.LoadReplicaConfig, 0, len(c.Replicas))
-	for _, replica := range c.Replicas {
-		replicas = append(replicas, &messagespb.LoadReplicaConfig{
-			ReplicaId:         replica.GetID(),
-			ResourceGroupName: replica.GetResourceGroup(),
-			Priority:          replica.LoadPriority(),
-		})
-	}
-	sort.Slice(replicas, func(i, j int) bool {
-		return replicas[i].GetReplicaId() < replicas[j].GetReplicaId()
-	})
 	return &messagespb.AlterLoadConfigMessageHeader{
 		DbId:                     c.Collection.DbID,
 		CollectionId:             c.Collection.CollectionID,
 		PartitionIds:             partitionIDs,
 		LoadFields:               loadFields,
 		RequiredFields:           c.Collection.GetRequiredFields(),
-		Replicas:                 replicas,
+		Replicas:                 loadmgr.ReplicasToMessage(c.sortedReplicas()),
 		UserSpecifiedReplicaMode: c.GetUserSpecifiedReplicaMode(),
 		AutoLoad:                 c.AutoLoad,
 	}
@@ -179,8 +164,8 @@ func (c *CurrentLoadConfig) IntoLoadConfigMessageHeader() *messagespb.AlterLoadC
 // It returns a nil message (with a nil error) when the expected load config is identical to
 // the current one, i.e. there is nothing to broadcast and the operation is a no-op.
 func GenerateAlterLoadConfigMessage(ctx context.Context, req *AlterLoadConfigRequest) (message.BroadcastMutableMessage, error) {
-	loadFields := generateLoadFields(req.Expected.ExpectedLoadFields, req.Expected.ExpectedFieldIndexID)
-	loadReplicaConfigs, err := req.generateReplicas(ctx)
+	loadFields := GenerateLoadFields(req.Expected.ExpectedLoadFields, req.Expected.ExpectedFieldIndexID)
+	loadReplicaConfigs, err := req.generateReplicas()
 	if err != nil {
 		return nil, err
 	}
@@ -201,7 +186,7 @@ func GenerateAlterLoadConfigMessage(ctx context.Context, req *AlterLoadConfigReq
 		AutoLoad:                 req.Expected.ExpectedAutoLoad,
 	}
 	// check if the load configuration is changed; nothing to broadcast if not.
-	if previousHeader := req.Current.IntoLoadConfigMessageHeader(); proto.Equal(previousHeader, header) {
+	if previousHeader := req.Current.IntoLoadConfigMessageHeader(); EqualAlterLoadConfigHeaders(previousHeader, header) {
 		return nil, nil
 	}
 	return message.NewAlterLoadConfigMessageBuilderV2().
@@ -211,10 +196,45 @@ func GenerateAlterLoadConfigMessage(ctx context.Context, req *AlterLoadConfigReq
 		MustBuildBroadcast(), nil
 }
 
-// generateLoadFields generates the load fields for the collection.
-func generateLoadFields(loadedFields []int64, fieldIndexID map[int64]int64) []*messagespb.LoadFieldConfig {
+// EqualAlterLoadConfigHeaders compares two AlterLoadConfigMessageHeaders with
+// field lists compared by FieldId set and legacy LoadFieldConfig.IndexId ignored,
+// since LoadConfigStore resolves IndexIds from IndexMeta.
+func EqualAlterLoadConfigHeaders(a, b *messagespb.AlterLoadConfigMessageHeader) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return a.GetDbId() == b.GetDbId() &&
+		a.GetCollectionId() == b.GetCollectionId() &&
+		a.GetUserSpecifiedReplicaMode() == b.GetUserSpecifiedReplicaMode() &&
+		a.GetUseLocalReplicaConfig() == b.GetUseLocalReplicaConfig() &&
+		a.GetAutoLoad() == b.GetAutoLoad() &&
+		slices.Equal(a.GetPartitionIds(), b.GetPartitionIds()) &&
+		slices.EqualFunc(a.GetReplicas(), b.GetReplicas(), func(x, y *messagespb.LoadReplicaConfig) bool {
+			return proto.Equal(x, y)
+		}) &&
+		equalLoadFieldIDs(a.GetRequiredFields(), b.GetRequiredFields()) &&
+		equalLoadFieldIDs(a.GetLoadFields(), b.GetLoadFields())
+}
+
+func equalLoadFieldIDs(a, b []*messagespb.LoadFieldConfig) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	idsA := make([]int64, len(a))
+	idsB := make([]int64, len(b))
+	for i := range a {
+		idsA[i] = a[i].GetFieldId()
+		idsB[i] = b[i].GetFieldId()
+	}
+	slices.Sort(idsA)
+	slices.Sort(idsB)
+	return slices.Equal(idsA, idsB)
+}
+
+// GenerateLoadFields generates the load fields for the collection.
+func GenerateLoadFields(loadedFields []int64, fieldIndexID map[int64]int64) []*messagespb.LoadFieldConfig {
 	loadFields := lo.Map(loadedFields, func(fieldID int64, _ int) *messagespb.LoadFieldConfig {
-		if indexID, ok := fieldIndexID[fieldID]; ok {
+		if indexID, ok := fieldIndexID[fieldID]; ok && indexID != 0 {
 			return &messagespb.LoadFieldConfig{
 				FieldId: fieldID,
 				IndexId: indexID,
@@ -222,7 +242,6 @@ func generateLoadFields(loadedFields []int64, fieldIndexID map[int64]int64) []*m
 		}
 		return &messagespb.LoadFieldConfig{
 			FieldId: fieldID,
-			IndexId: 0,
 		}
 	})
 	sort.Slice(loadFields, func(i, j int) bool {
@@ -232,55 +251,19 @@ func generateLoadFields(loadedFields []int64, fieldIndexID map[int64]int64) []*m
 }
 
 // generateReplicas generates the replicas for the collection.
-func (req *AlterLoadConfigRequest) generateReplicas(ctx context.Context) ([]*messagespb.LoadReplicaConfig, error) {
-	// fill up the existsReplicaNum found the redundant replicas and the replicas that should be kept
-	existsReplicaNum := make(map[string]int)
-	keptReplicas := make(map[int64]struct{}) // replica that should be kept
-	redundantReplicas := make([]int64, 0)    // replica that should be removed
-	loadReplicaConfigs := make([]*messagespb.LoadReplicaConfig, 0)
-	for _, replica := range req.Current.Replicas {
-		if existsReplicaNum[replica.GetResourceGroup()] >= req.Expected.ExpectedReplicaNumber[replica.GetResourceGroup()] {
-			redundantReplicas = append(redundantReplicas, replica.GetID())
-			continue
-		}
-		keptReplicas[replica.GetID()] = struct{}{}
-		loadReplicaConfigs = append(loadReplicaConfigs, &messagespb.LoadReplicaConfig{
-			ReplicaId:         replica.GetID(),
-			ResourceGroupName: replica.GetResourceGroup(),
-			Priority:          replica.LoadPriority(),
-		})
-		existsReplicaNum[replica.GetResourceGroup()]++
+func (req *AlterLoadConfigRequest) generateReplicas() ([]*messagespb.LoadReplicaConfig, error) {
+	replicas, err := loadmgr.ReconcileReplicas(req.Current.sortedReplicas(), req.Expected.ExpectedReplicaNumber, req.Expected.ExpectedPriority, req.IDAllocator)
+	if err != nil {
+		return nil, err
 	}
+	return loadmgr.ReplicasToMessage(replicas), nil
+}
 
-	// check if there should generate new incoming replicas.
-	for rg, num := range req.Expected.ExpectedReplicaNumber {
-		for i := existsReplicaNum[rg]; i < num; i++ {
-			if len(redundantReplicas) > 0 {
-				// reuse the replica from redundant replicas.
-				// make a transfer operation from a resource group to another resource group.
-				replicaID := redundantReplicas[0]
-				redundantReplicas = redundantReplicas[1:]
-				loadReplicaConfigs = append(loadReplicaConfigs, &messagespb.LoadReplicaConfig{
-					ReplicaId:         replicaID,
-					ResourceGroupName: rg,
-					Priority:          req.Expected.ExpectedPriority,
-				})
-			} else {
-				// allocate a new replica.
-				newID, err := req.Meta.AllocateReplicaID(ctx)
-				if err != nil {
-					return nil, err
-				}
-				loadReplicaConfigs = append(loadReplicaConfigs, &messagespb.LoadReplicaConfig{
-					ReplicaId:         newID,
-					ResourceGroupName: rg,
-					Priority:          req.Expected.ExpectedPriority,
-				})
-			}
-		}
+func (c *CurrentLoadConfig) sortedReplicas() []*loadmgr.ReplicaAssignment {
+	replicas := make([]*loadmgr.ReplicaAssignment, 0, len(c.Replicas))
+	for _, id := range slices.Sorted(maps.Keys(c.Replicas)) {
+		r := c.Replicas[id]
+		replicas = append(replicas, &loadmgr.ReplicaAssignment{ReplicaID: r.GetID(), ResourceGroup: r.GetResourceGroup(), Priority: r.LoadPriority()})
 	}
-	sort.Slice(loadReplicaConfigs, func(i, j int) bool {
-		return loadReplicaConfigs[i].GetReplicaId() < loadReplicaConfigs[j].GetReplicaId()
-	})
-	return loadReplicaConfigs, nil
+	return replicas
 }

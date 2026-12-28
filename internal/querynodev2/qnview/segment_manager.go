@@ -3,6 +3,7 @@ package qnview
 import (
 	"context"
 
+	"github.com/milvus-io/milvus/internal/querynodev2/pkoracle"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 )
@@ -26,8 +27,10 @@ type AcquireSegments struct {
 	OnReady func(readySegments map[int64][]int64)
 
 	// OnUnrecoverable is called when a fatal error prevents segment loading.
+	// Optional failures identify requirements that actually failed. Omitted
+	// details mean unknown cause, never the complement of OnReady.
 	// Must NOT be called synchronously during Acquire.
-	OnUnrecoverable func()
+	OnUnrecoverable func(failures ...*viewpb.SegmentPerparingFailure)
 }
 
 // ReleaseSegments describes a segment release request for a query view.
@@ -80,6 +83,10 @@ type SegmentManager interface {
 	// Release decrements reference counts for all segments held by this view.
 	// Segments whose count reaches zero will be unloaded.
 	Release(req ReleaseSegments)
+
+	// SealedPKCandidates borrows the available PK statistics from the selected
+	// bindings while the caller holds the corresponding Ready view lease.
+	SealedPKCandidates(key qviews.QueryViewKey, partitions []*viewpb.QueryViewOfPartition) []pkoracle.PKFilterTarget
 
 	// AcquireSealedSegmentHandles acquires query lifecycle refs for selected
 	// sealed segments that already reached QueryView transform readiness, then

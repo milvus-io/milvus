@@ -10,13 +10,13 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
-	"github.com/milvus-io/milvus/internal/distributed/streaming"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/balancer"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/balancer/balance"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/balancer/channel"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/broadcast"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/registry"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/service/discover"
+	"github.com/milvus-io/milvus/internal/util/streamingutil/cchannel"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -78,7 +78,7 @@ func (s *assignmentServiceImpl) UpdateReplicateConfiguration(ctx context.Context
 	)
 
 	// Force promote path - promotes secondary cluster to standalone primary
-	// Check this BEFORE normal validation since force promote requires empty config
+	// Force promotion validates the caller-supplied configuration separately.
 	if req.GetForcePromote() {
 		return s.handleForcePromote(ctx, config)
 	}
@@ -215,6 +215,10 @@ func (s *assignmentServiceImpl) validateReplicateConfiguration(ctx context.Conte
 // 1. Must contain ONLY the current cluster
 // 2. Must have NO topology (no replication relationships)
 func validateForcePromoteConfiguration(config *commonpb.ReplicateConfiguration, currentClusterID string) error {
+	if config == nil {
+		return status.NewInvalidArgument("force promote requires a replicate configuration")
+	}
+
 	// Use config helper to validate the configuration structure
 	helper, err := replicateutil.NewConfigHelper(currentClusterID, config)
 	if err != nil {
@@ -284,10 +288,13 @@ func (s *assignmentServiceImpl) handleForcePromote(ctx context.Context, config *
 		return &streamingpb.UpdateReplicateConfigurationResponse{}, nil
 	}
 
-	// Create the AlterReplicateConfigMessage with force promote flag
+	controlChannel, err := cchannel.Get(ctx)
+	if err != nil {
+		return nil, err
+	}
 	cc := message.ClusterChannels{
 		Channels:       pchannels,
-		ControlChannel: streaming.WAL().ControlChannel(),
+		ControlChannel: controlChannel,
 	}
 	msg := message.NewAlterReplicateConfigMessageBuilderV2().
 		WithHeader(&message.AlterReplicateConfigMessageHeader{

@@ -233,7 +233,7 @@ class TestIndexOperation(TestcaseBase):
         c_name = cf.gen_unique_str(prefix)
         collection_w = self.init_collection_wrap(name=c_name)
         self.index_wrap.init_index(collection_w.collection, default_field_name, default_index_params)
-        error = {ct.err_code: 1100, ct.err_msg: "at most one distinct index is allowed per field"}
+        error = {ct.err_code: 1100, ct.err_msg: "creating multiple indexes on a vector field is not supported"}
         self.index_wrap.init_index(
             collection_w.collection,
             default_field_name,
@@ -355,7 +355,7 @@ class TestIndexOperation(TestcaseBase):
         collection_w.collection.create_index(default_field_name, index_params, index_name=index_name)
 
         # create index with the same index name and different index params
-        error = {ct.err_code: 999, ct.err_msg: "at most one distinct index is allowed per field"}
+        error = {ct.err_code: 999, ct.err_msg: "creating multiple indexes on a vector field is not supported"}
         self.index_wrap.init_index(
             collection_w.collection,
             default_field_name,
@@ -389,7 +389,7 @@ class TestIndexOperation(TestcaseBase):
         vec_index_name = "my_index"
 
         # create same index name on different vector fields
-        error = {ct.err_code: 999, ct.err_msg: "at most one distinct index is allowed per field"}
+        error = {ct.err_code: 999, ct.err_msg: "index name is already used by another index in this collection"}
         collection_w.create_index(vec_field.name, vec_index, index_name=vec_index_name)
         collection_w.create_index(
             vec_field2.name, vec_index, index_name=vec_index_name, check_task=CheckTasks.err_res, check_items=error
@@ -643,7 +643,7 @@ class TestNewIndexBase(TestcaseBase):
             check_task=CheckTasks.err_res,
             check_items={
                 ct.err_code: 999,
-                ct.err_msg: "CreateIndex failed: creating multiple indexes on same field is not supported",
+                ct.err_msg: "creating multiple indexes on a vector field is not supported",
             },
         )
 
@@ -1432,26 +1432,18 @@ class TestIndexInvalid(TestcaseBase):
     @pytest.mark.tags(CaseLabel.L2)
     def test_turning_on_mmap_for_scalar_index(self):
         """
-        target: turn on mmap for scalar indexes
-        method: turn on mmap for scalar indexes
-        expected: raise exception
+        target: enable mmap on an STL_SORT index
+        method: create the index, alter its mmap property and read it back
+        expected: the index reports mmap enabled
         """
         collection_w = self.init_collection_general(prefix, is_index=False, is_all_data_type=True)[0]
-        # Trie support now
-        scalar_index = ["STL_SORT"]
-        scalar_fields = [ct.default_int16_field_name]
-        for i in range(len(scalar_fields)):
-            index_name = f"scalar_index_name_{i}"
-            scalar_index_params = {"index_type": f"{scalar_index[i]}"}
-            collection_w.create_index(scalar_fields[i], index_params=scalar_index_params, index_name=index_name)
-            assert collection_w.has_index(index_name=index_name)[0] is True
-            collection_w.alter_index(
-                index_name,
-                {"mmap.enabled": True},
-                check_task=CheckTasks.err_res,
-                check_items={ct.err_code: 65535, ct.err_msg: f"index type {scalar_index[i]} does not support mmap"},
-            )
-            collection_w.drop_index(index_name)
+        index_name = "scalar_sort_index"
+        collection_w.create_index(
+            ct.default_int16_field_name, index_params={"index_type": "STL_SORT"}, index_name=index_name
+        )
+        collection_w.alter_index(index_name, {"mmap.enabled": True})
+        assert collection_w.index(index_name=index_name)[0].params["mmap.enabled"] == "True"
+        collection_w.drop_index(index_name)
 
     @pytest.mark.tags(CaseLabel.L2)
     def test_alter_index_invalid(self):
@@ -1790,7 +1782,10 @@ class TestIndexString(TestcaseBase):
             default_index_params,
             index_name=index_name2,
             check_task=CheckTasks.err_res,
-            check_items={ct.err_code: 1100, ct.err_msg: "at most one distinct index is allowed per field"},
+            check_items={
+                ct.err_code: 1100,
+                ct.err_msg: "index name is already used by another index in this collection",
+            },
         )
 
     @pytest.mark.tags(CaseLabel.L1)
@@ -2753,17 +2748,10 @@ class TestBitmapIndex(TestcaseBase):
     @pytest.mark.parametrize("primary_field", ["int64_pk", "varchar_pk"])
     def test_bitmap_insert_after_loading(self, request, primary_field, auto_id):
         """
-        target:
-            1. insert data after building `BITMAP` index and loading collection
-        method:
-            1. build index and loaded an empty collection
-            2. insert 3k data
-            3. check no indexed data
-            4. flush collection, re-build index and refresh load collection
-            5. row number of indexed data equal to insert data
-        expected:
-            1. insertion is successful
-            2. segment row number == inserted rows
+        Verify inserts into a loaded collection with bitmap indexes.
+
+        Check that the empty collection has no loaded segments, all inserted rows
+        are visible before flush, and the loaded segments contain all rows after refresh.
         """
         # init params
         collection_name, nb = f"{request.function.__name__}_{primary_field}_{auto_id}", 3000
@@ -2786,11 +2774,10 @@ class TestBitmapIndex(TestcaseBase):
         self.build_multi_index(index_params=index_params)
         assert sorted([n.field_name for n in self.collection_wrap.indexes]) == sorted(index_params.keys())
 
-        # load collection
         self.collection_wrap.load()
+        segments, _ = self.utility_wrap.get_query_segment_info(collection_name=collection_name)
+        assert not segments
 
-        # prepare 3k data (> 1024 triggering index building). Keep each insert
-        # below small segment boundaries while preserving the total row count.
         insert_batch_size = 500
         for start_id in range(0, nb, insert_batch_size):
             batch_size = min(insert_batch_size, nb - start_id)
@@ -2799,9 +2786,13 @@ class TestBitmapIndex(TestcaseBase):
                 check_task=CheckTasks.check_insert_result,
             )
 
-        # check no indexed segments
-        res, _ = self.utility_wrap.get_query_segment_info(collection_name=collection_name)
-        assert len(res) == 0
+        self.collection_wrap.query(
+            expr="",
+            output_fields=["count(*)"],
+            consistency_level="Strong",
+            check_task=CheckTasks.check_query_results,
+            check_items={"count(*)": nb},
+        )
 
         # flush collection, segment sealed
         self.collection_wrap.flush()
@@ -3198,6 +3189,7 @@ class TestBitmapIndex(TestcaseBase):
             ),
         )
 
+        bool_fields = {DataType.BOOL.name, f"{DataType.ARRAY.name}_{DataType.BOOL.name}"}
         for scalar_field in self.bitmap_support_dtype_names:
             # build scalar index
             self.collection_wrap.create_index(
@@ -3207,13 +3199,22 @@ class TestBitmapIndex(TestcaseBase):
             )
 
             # build scalar index with different `bitmap_cardinality_limit`
-            self.collection_wrap.create_index(
-                field_name=scalar_field,
-                index_name=scalar_field,
-                index_params={**index_params, "bitmap_cardinality_limit": 300},
-                check_task=CheckTasks.err_res,
-                check_items={ct.err_code: 65535, ct.err_msg: iem.OneIndexPerField},
-            )
+            if scalar_field in bool_fields:
+                # BOOL / ARRAY_BOOL AUTOINDEX resolves to BITMAP (not HYBRID),
+                # so bitmap_cardinality_limit does not change the build definition.
+                self.collection_wrap.create_index(
+                    field_name=scalar_field,
+                    index_name=scalar_field,
+                    index_params={**index_params, "bitmap_cardinality_limit": 300},
+                )
+            else:
+                self.collection_wrap.create_index(
+                    field_name=scalar_field,
+                    index_name=scalar_field,
+                    index_params={**index_params, "bitmap_cardinality_limit": 300},
+                    check_task=CheckTasks.err_res,
+                    check_items={ct.err_code: 1100, ct.err_msg: iem.DuplicateIndexName},
+                )
 
         self.drop_multi_index(self.bitmap_support_dtype_names)
 

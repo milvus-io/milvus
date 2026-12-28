@@ -15,30 +15,21 @@ import (
 // with extra fields mapping and methods
 type SchemaInfo struct {
 	*schemapb.CollectionSchema
-	FieldMap              *typeutil.ConcurrentMap[string, int64] // field name to id mapping
 	HasPartitionKeyField  bool
 	PkField               *schemapb.FieldSchema
-	MultiAnalyzerFieldMap *typeutil.ConcurrentMap[int64, int64] // multi analzyer field id to dependent field id mapping
+	multiAnalyzerFieldMap map[int64]int64 // read-only multi-analyzer field id -> dependent field id mapping; nil when unused
 	SchemaHelper          *typeutil.SchemaHelper
 }
 
 func NewSchemaInfo(schema *schemapb.CollectionSchema) (*SchemaInfo, error) {
-	fieldMap := typeutil.NewConcurrentMap[string, int64]()
 	hasPartitionkey := false
 	var pkField *schemapb.FieldSchema
 	for _, field := range schema.GetFields() {
-		fieldMap.Insert(field.GetName(), field.GetFieldID())
 		if field.GetIsPartitionKey() {
 			hasPartitionkey = true
 		}
 		if field.GetIsPrimaryKey() {
 			pkField = field
-		}
-	}
-	for _, structField := range schema.GetStructArrayFields() {
-		fieldMap.Insert(structField.GetName(), structField.GetFieldID())
-		for _, field := range structField.GetFields() {
-			fieldMap.Insert(field.GetName(), field.GetFieldID())
 		}
 	}
 	// skip load fields logic for now
@@ -51,18 +42,46 @@ func NewSchemaInfo(schema *schemapb.CollectionSchema) (*SchemaInfo, error) {
 	if err != nil {
 		return nil, merr.WrapErrServiceInternalErr(err, "failed to create Schema helper")
 	}
+
+	var multiAnalyzerFieldMap map[int64]int64
+	if len(schema.GetFunctions()) > 0 {
+		for _, field := range typeutil.GetAllFieldSchemas(schema) {
+			params, ok := typeutil.CreateFieldSchemaHelper(field).GetMultiAnalyzerParams()
+			if !ok || !typeutil.IsBm25FunctionInputField(schema, field) {
+				continue
+			}
+			analyzerFieldID, err := resolveMultiAnalyzerFieldID(schemaHelper, params)
+			if err != nil {
+				// Preserve lazy error reporting in GetMultiAnalyzerNameFieldID.
+				continue
+			}
+			if multiAnalyzerFieldMap == nil {
+				multiAnalyzerFieldMap = make(map[int64]int64)
+			}
+			multiAnalyzerFieldMap[field.GetFieldID()] = analyzerFieldID
+		}
+	}
+
 	return &SchemaInfo{
 		CollectionSchema:      schema,
-		FieldMap:              fieldMap,
 		HasPartitionKeyField:  hasPartitionkey,
 		PkField:               pkField,
-		MultiAnalyzerFieldMap: typeutil.NewConcurrentMap[int64, int64](),
+		multiAnalyzerFieldMap: multiAnalyzerFieldMap,
 		SchemaHelper:          schemaHelper,
 	}, nil
 }
 
 func (s *SchemaInfo) MapFieldID(name string) (int64, bool) {
-	return s.FieldMap.Get(name)
+	if s == nil || s.SchemaHelper == nil {
+		return 0, false
+	}
+	if field, err := s.SchemaHelper.GetFieldFromName(name); err == nil {
+		return field.GetFieldID(), true
+	}
+	if structField := s.SchemaHelper.GetStructArrayFieldFromName(name); structField != nil {
+		return structField.GetFieldID(), true
+	}
+	return 0, false
 }
 
 func (s *SchemaInfo) IsPartitionKeyCollection() bool {
@@ -76,27 +95,9 @@ func (s *SchemaInfo) GetPkField() (*schemapb.FieldSchema, error) {
 	return s.PkField, nil
 }
 
-func (s *SchemaInfo) GetMultiAnalyzerNameFieldID(id int64) (int64, error) {
-	if id, ok := s.MultiAnalyzerFieldMap.Get(id); ok {
-		return id, nil
-	}
-
-	field, err := s.SchemaHelper.GetFieldFromID(id)
-	if err != nil {
-		return 0, err
-	}
-
-	helper := typeutil.CreateFieldSchemaHelper(field)
-
-	params, ok := helper.GetMultiAnalyzerParams()
-	if !ok {
-		s.MultiAnalyzerFieldMap.Insert(id, 0)
-		return 0, nil
-	}
-
+func resolveMultiAnalyzerFieldID(schemaHelper *typeutil.SchemaHelper, params string) (int64, error) {
 	var raw map[string]json.RawMessage
-	err = json.Unmarshal([]byte(params), &raw)
-	if err != nil {
+	if err := json.Unmarshal([]byte(params), &raw); err != nil {
 		return 0, err
 	}
 
@@ -105,17 +106,32 @@ func (s *SchemaInfo) GetMultiAnalyzerNameFieldID(id int64) (int64, error) {
 		return 0, merr.WrapErrServiceInternal("multi_analyzer_params missing required 'by_field' key")
 	}
 	var analyzerFieldName string
-	err = json.Unmarshal(jsonFieldID, &analyzerFieldName)
+	if err := json.Unmarshal(jsonFieldID, &analyzerFieldName); err != nil {
+		return 0, err
+	}
+	analyzerField, err := schemaHelper.GetFieldFromName(analyzerFieldName)
 	if err != nil {
 		return 0, err
 	}
-	analyzerField, err := s.SchemaHelper.GetFieldFromName(analyzerFieldName)
+	return analyzerField.GetFieldID(), nil
+}
+
+func (s *SchemaInfo) GetMultiAnalyzerNameFieldID(id int64) (int64, error) {
+	if analyzerFieldID, ok := s.multiAnalyzerFieldMap[id]; ok {
+		return analyzerFieldID, nil
+	}
+
+	field, err := s.SchemaHelper.GetFieldFromID(id)
 	if err != nil {
 		return 0, err
 	}
 
-	s.MultiAnalyzerFieldMap.Insert(id, analyzerField.GetFieldID())
-	return analyzerField.GetFieldID(), nil
+	params, ok := typeutil.CreateFieldSchemaHelper(field).GetMultiAnalyzerParams()
+	if !ok || !typeutil.IsBm25FunctionInputField(s.CollectionSchema, field) {
+		return 0, nil
+	}
+
+	return resolveMultiAnalyzerFieldID(s.SchemaHelper, params)
 }
 
 // GetLoadFieldIDs returns field id for load field list.
@@ -216,8 +232,8 @@ func ShallowSchema(s *schemapb.CollectionSchema) *schemapb.CollectionSchema {
 	copy := &schemapb.CollectionSchema{
 		Name: s.Name, Description: s.Description, AutoID: s.AutoID,
 		Fields: s.Fields, StructArrayFields: s.StructArrayFields, Functions: s.Functions,
-		EnableDynamicField: s.EnableDynamicField, EnableNamespace: s.EnableNamespace,
-		Properties: s.Properties, DbName: s.DbName, Version: s.Version,
+		EnableDynamicField: s.EnableDynamicField,
+		Properties:         s.Properties, DbName: s.DbName, Version: s.Version,
 		FileResourceIds: s.FileResourceIds, ExternalSource: s.ExternalSource, ExternalSpec: s.ExternalSpec,
 		DoPhysicalBackfill: s.DoPhysicalBackfill,
 	}

@@ -33,6 +33,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	etcdkv "github.com/milvus-io/milvus/internal/kv/etcd"
 	"github.com/milvus-io/milvus/internal/metacache"
+	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/metastore/kv/binlog"
 	kvdatacoord "github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
 	kvstreamingnode "github.com/milvus-io/milvus/internal/metastore/kv/streamingnode"
@@ -58,11 +59,13 @@ func TestGarbageCollector_PhysicalCheckpoint(t *testing.T) {
 		name                                 string
 		tick                                 uint64
 		missing, corrupt, readError, removed bool
-		zeroDML                              bool
+		legacy, zeroDML                      bool
 		commitTick                           uint64
 		wantRetained                         bool
 	}{
 		{name: "behind despite newer control and historical checkpoints", tick: 119, wantRetained: true},
+		{name: "legacy checkpoint ahead of replay during migration", tick: 900, legacy: true, wantRetained: true},
+		{name: "newly migrated checkpoint before replay", tick: 0, wantRetained: true},
 		{name: "equal", tick: 120},
 		{name: "ahead", tick: 121},
 		{name: "missing", missing: true, wantRetained: true},
@@ -83,7 +86,7 @@ func TestGarbageCollector_PhysicalCheckpoint(t *testing.T) {
 			cli := storage.NewLocalChunkManager(objectstorage.RootPath(objectRoot))
 			rootPatch := mockey.Mock(binlog.GetRootPath).Return(objectRoot).Build()
 			defer rootPatch.UnPatch()
-			catalog := kvdatacoord.NewCatalog(kv, objectRoot, root)
+			catalog := kvdatacoord.NewCatalog(kv, root)
 			store := metacache.NewMetaStore(catalog)
 			m := &meta.Meta{Ctx: ctx, Catalog: catalog, Segments: meta.NewSegmentsInfo(store), MetaStore: store, ChannelSync: meta.NewChannelSync()}
 			gc := NewGarbageCollector(m, meta.NewMockHandler(), GcOption{Cli: cli, StreamingNodeCatalog: kvstreamingnode.NewCataLog(kv)})
@@ -91,18 +94,22 @@ func TestGarbageCollector_PhysicalCheckpoint(t *testing.T) {
 			const pchannel = "gc-physical"
 			const checkpointKey = "streamingnode-meta/wal/" + pchannel + "/consume-checkpoint"
 			const healthyCheckpointKey = "streamingnode-meta/wal/healthy/consume-checkpoint"
-			saveCheckpoint := func(tick uint64) {
-				data, err := proto.Marshal(&streamingpb.WALCheckpoint{TimeTick: tick, ControlCheckpointTimeTick: 1000})
+			saveCheckpoint := func(magic int64, tick uint64) {
+				data, err := proto.Marshal(&streamingpb.WALCheckpoint{RecoveryMagic: magic, TimeTick: tick, ControlCheckpointTimeTick: 1000})
 				require.NoError(t, err)
 				require.NoError(t, kv.Save(ctx, checkpointKey, string(data)))
 			}
 			if !tc.missing {
-				saveCheckpoint(tc.tick)
+				magic := streamingpb.RecoveryMagicRecoveryStorageV2
+				if tc.legacy {
+					magic = streamingpb.RecoveryMagicStreamingInitialized
+				}
+				saveCheckpoint(magic, tc.tick)
 			}
 			if tc.corrupt {
 				require.NoError(t, kv.Save(ctx, checkpointKey, "invalid protobuf"))
 			}
-			healthyData, err := proto.Marshal(&streamingpb.WALCheckpoint{TimeTick: 130})
+			healthyData, err := proto.Marshal(&streamingpb.WALCheckpoint{RecoveryMagic: streamingpb.RecoveryMagicRecoveryStorageV2, TimeTick: 130})
 			require.NoError(t, err)
 			require.NoError(t, kv.Save(ctx, healthyCheckpointKey, string(healthyData)))
 			// Different VChannels on the same PChannel must share a single read.
@@ -110,11 +117,11 @@ func TestGarbageCollector_PhysicalCheckpoint(t *testing.T) {
 			channels := []string{pchannel + "_1v0", pchannel + "_2v0", pchannel + "_1v0", "healthy_3v0"}
 			paths := make([]string, len(channels))
 			for i, channel := range channels {
-				marker := kvdatacoord.NonRemoveFlagTomestone
+				marker := metastore.ChannelFlagAdded
 				if tc.removed {
-					marker = kvdatacoord.RemoveFlagTomestone
+					marker = metastore.ChannelFlagRemoved
 				}
-				require.NoError(t, kv.Save(ctx, path.Join(kvdatacoord.ChannelRemovePrefix, channel), marker))
+				require.NoError(t, kv.Save(ctx, path.Join(metastore.ChannelFlagType.Root, channel), marker))
 				// A stale or even dropped historical checkpoint must have no influence.
 				store.LoadChannelCheckpoints(map[string]*msgpb.MsgPosition{channel: {Timestamp: ^uint64(0)}})
 				id := int64(i + 1)
@@ -154,7 +161,7 @@ func TestGarbageCollector_PhysicalCheckpoint(t *testing.T) {
 			if tc.wantRetained {
 				// A failed/old snapshot is never reused by the next sweep.
 				tc.readError = false
-				saveCheckpoint(130)
+				saveCheckpoint(streamingpb.RecoveryMagicRecoveryStorageV2, 130)
 				gc.RecycleDroppedSegments(ctx, nil)
 				require.Equal(t, map[string]int{checkpointKey: 2, healthyCheckpointKey: 1}, reads)
 				for i, file := range paths {

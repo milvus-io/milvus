@@ -7,23 +7,44 @@ import (
 	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/require"
 
+	"github.com/milvus-io/milvus/internal/distributed/streaming"
 	"github.com/milvus-io/milvus/internal/json"
 	"github.com/milvus-io/milvus/internal/querynodev2/qnview"
-	"github.com/milvus-io/milvus/internal/querynodev2/qvresource"
+	"github.com/milvus-io/milvus/internal/querynodev2/segmentload"
 	"github.com/milvus-io/milvus/internal/querynodev2/segments"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal"
 	"github.com/milvus-io/milvus/pkg/v3/util/metricsinfo"
 )
 
+type factoryTestWAL struct{ streaming.WALAccesser }
+
+func (factoryTestWAL) SchemaClient() streaming.SchemaClient { return nil }
+
+func newTestQueryViewManager(t *testing.T, node *QueryNode) qnview.SegmentManager {
+	t.Helper()
+	patch := mockey.Mock(streaming.WAL).Return(factoryTestWAL{}).Build()
+	defer patch.UnPatch()
+	manager := node.NewQueryViewSegmentManager(t.Context(),
+		&struct {
+			qnview.QueryViewLoadMetadataProvider
+		}{},
+		&struct{ wal.TransformLogStreamManager }{},
+		&struct{ qnview.SegmentLoadInfoProvider }{})
+	require.NotNil(t, manager)
+	t.Cleanup(manager.Close)
+	return manager
+}
+
 func TestQueryViewSegmentMetricsRegistration(t *testing.T) {
-	node := &QueryNode{serverID: 5, manager: &segments.Manager{Segment: segments.NewSegmentManager()}}
+	node := &QueryNode{serverID: 5, manager: &segments.Manager{Segment: segments.NewSegmentManager()}, loader: &segmentload.Loader{}}
 	// An unavailable factory must return a nil interface, not a typed nil.
-	require.Nil(t, node.NewQueryViewSegmentManager(t.Context(), nil, nil, nil))
+	if manager := node.NewQueryViewSegmentManager(t.Context(), nil, nil, nil); manager != nil {
+		t.Fatalf("expected nil with missing dependencies, got %T", manager)
+	}
 	require.Nil(t, node.queryViewSegments.Load())
 
 	mockey.PatchConvey("metrics reads the same resource manager used by QueryViews", t, func() {
-		resources := &qnview.SegmentResourceManager{}
-		mockey.Mock(qvresource.NewQueryViewSegmentManager).Return(resources).Build()
-		require.Same(t, resources, node.NewQueryViewSegmentManager(t.Context(), nil, nil, nil))
+		resources := newTestQueryViewManager(t, node)
 		require.Same(t, resources, node.queryViewSegments.Load())
 
 		mockey.Mock((*qnview.SegmentResourceManager).SegmentMetrics).To(func(m *qnview.SegmentResourceManager, collectionID, nodeID int64) []*metricsinfo.Segment {
@@ -38,6 +59,7 @@ func TestQueryViewSegmentMetricsRegistration(t *testing.T) {
 		require.Len(t, result, 1, "QV resources must be visible even when the legacy segment manager is empty")
 		require.EqualValues(t, 10, result[0].SegmentID)
 		require.EqualValues(t, 50, result[0].MemSize)
+		resources.Close()
 	})
 
 	// The published manager remains readable after all physical resources retire.

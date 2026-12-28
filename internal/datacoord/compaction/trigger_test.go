@@ -39,6 +39,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/index"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/metacache"
+	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/metastore/mocks"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/internal/storage"
@@ -106,8 +107,8 @@ func (h *spyCompactionInspector) Stop() {}
 var _ CompactionInspector = (*spyCompactionInspector)(nil)
 
 func Test_compactionTrigger_force_without_index(t *testing.T) {
-	catalog := mocks.NewDataCoordCatalog(t)
-	catalog.EXPECT().AlterSegments(mock.Anything, mock.Anything).Return(nil).Maybe()
+	catalog := mocks.NewGenericCatalog(t)
+	mocks.ExpectSegmentWrites(catalog, nil)
 
 	collectionID := int64(11)
 	binlogs := []*datapb.FieldBinlog{
@@ -214,8 +215,8 @@ func Test_compactionTrigger_force(t *testing.T) {
 		globalTrigger *time.Ticker
 	}
 
-	catalog := mocks.NewDataCoordCatalog(t)
-	catalog.EXPECT().AlterSegments(mock.Anything, mock.Anything).Return(nil).Maybe()
+	catalog := mocks.NewGenericCatalog(t)
+	mocks.ExpectSegmentWrites(catalog, nil)
 
 	vecFieldID := int64(201)
 	indexID := int64(1001)
@@ -2133,8 +2134,8 @@ func (s *CompactionTriggerSuite) SetupTest() {
 	s.indexID = 300
 	s.vecFieldID = 400
 	s.channel = "dml_0_100v0"
-	catalog := mocks.NewDataCoordCatalog(s.T())
-	catalog.EXPECT().SaveChannelCheckpoint(mock.Anything, s.channel, mock.Anything).Return(nil)
+	catalog := mocks.NewGenericCatalog(s.T())
+	catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.ChannelCheckpointType)).Return(nil)
 
 	seg1 := &meta.SegmentInfo{
 		SegmentInfo:   s.genSeg(1, 60),
@@ -2747,8 +2748,8 @@ func TestCompactionTriggerSuite(t *testing.T) {
 }
 
 func Test_compactionTrigger_generatePlans(t *testing.T) {
-	catalog := mocks.NewDataCoordCatalog(t)
-	catalog.EXPECT().AlterSegments(mock.Anything, mock.Anything).Return(nil).Maybe()
+	catalog := mocks.NewGenericCatalog(t)
+	mocks.ExpectSegmentWrites(catalog, nil)
 
 	vecFieldID := int64(201)
 	indexID := int64(1001)
@@ -3203,8 +3204,8 @@ func Test_compactionTrigger_generatePlansByTime(t *testing.T) {
 	Params.Save(Params.DataCoordCfg.TwoTierCompaction.Key, "true")
 	defer Params.Save(Params.DataCoordCfg.TwoTierCompaction.Key, "false")
 
-	catalog := mocks.NewDataCoordCatalog(t)
-	catalog.EXPECT().AlterSegments(mock.Anything, mock.Anything).Return(nil).Maybe()
+	catalog := mocks.NewGenericCatalog(t)
+	mocks.ExpectSegmentWrites(catalog, nil)
 
 	vecFieldID := int64(201)
 	indexID := int64(1001)
@@ -3645,6 +3646,91 @@ func Test_ShouldRebuildSegmentIndex_AutoUpgrade_ScalarUsesCorrectField(t *testin
 	})
 
 	Params.Save("dataCoord.autoUpgradeSegmentIndex", "false")
+}
+
+func Test_ShouldRebuildSegmentIndex_LegacyRowDomain(t *testing.T) {
+	paramtable.Init()
+	Params.Save("dataCoord.autoUpgradeSegmentIndex", "false")
+
+	collID, segID, indexID := int64(1), int64(100), int64(10)
+
+	t.Run("no rebuild while resolved scalar version < 4", func(t *testing.T) {
+		segIdx := &model.SegmentIndex{
+			SegmentID:                 segID,
+			CollectionID:              collID,
+			IndexID:                   indexID,
+			IndexState:                commonpb.IndexState_Finished,
+			IndexFileKeys:             []string{"file1"},
+			CurrentScalarIndexVersion: 3,
+			LegacyRowDomain:           true,
+		}
+		im := index.NewTestIndexMeta(collID, segID, indexID, "BITMAP", segIdx)
+		mockVM := index.NewMockVersionManager(t)
+		mockVM.On("ResolveScalarIndexVersion").Return(int32(3)).Maybe()
+
+		trigger := &compactionTrigger{
+			meta:                      &meta.Meta{IndexCatalog: im},
+			indexMeta:                 im,
+			indexEngineVersionManager: mockVM,
+		}
+		segment := &meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{ID: segID, CollectionID: collID}}
+		assert.False(t, trigger.ShouldRebuildSegmentIndex(segment))
+	})
+
+	t.Run("triggers rebuild when resolved scalar version >= 4", func(t *testing.T) {
+		for _, segIdx := range []*model.SegmentIndex{
+			{
+				SegmentID:                 segID,
+				CollectionID:              collID,
+				IndexID:                   indexID,
+				IndexState:                commonpb.IndexState_Finished,
+				IndexFileKeys:             []string{"file1"},
+				CurrentScalarIndexVersion: 3,
+				LegacyRowDomain:           true,
+			},
+			{
+				SegmentID:                 segID,
+				CollectionID:              collID,
+				IndexID:                   indexID,
+				IndexState:                commonpb.IndexState_Finished,
+				ArtifactPresent:           true,
+				CurrentScalarIndexVersion: 3,
+				LegacyRowDomain:           true,
+			},
+		} {
+			im := index.NewTestIndexMeta(collID, segID, indexID, "BITMAP", segIdx)
+			mockVM := index.NewMockVersionManager(t)
+			mockVM.On("ResolveScalarIndexVersion").Return(int32(4)).Maybe()
+
+			trigger := &compactionTrigger{
+				meta:                      &meta.Meta{IndexCatalog: im},
+				indexMeta:                 im,
+				indexEngineVersionManager: mockVM,
+			}
+			segment := &meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{ID: segID, CollectionID: collID}}
+			assert.True(t, trigger.ShouldRebuildSegmentIndex(segment))
+		}
+	})
+
+	t.Run("skips deleted, unfinished, or artifactless legacy segment index", func(t *testing.T) {
+		cases := []*model.SegmentIndex{
+			{SegmentID: segID, CollectionID: collID, IndexID: indexID, IndexState: commonpb.IndexState_Finished, IndexFileKeys: []string{"file1"}, LegacyRowDomain: true, IsDeleted: true},
+			{SegmentID: segID, CollectionID: collID, IndexID: indexID, IndexState: commonpb.IndexState_InProgress, IndexFileKeys: []string{"file1"}, LegacyRowDomain: true},
+			{SegmentID: segID, CollectionID: collID, IndexID: indexID, IndexState: commonpb.IndexState_Finished, LegacyRowDomain: true},
+		}
+		for _, segIdx := range cases {
+			im := index.NewTestIndexMeta(collID, segID, indexID, "BITMAP", segIdx)
+			mockVM := index.NewMockVersionManager(t)
+			mockVM.On("ResolveScalarIndexVersion").Return(int32(4)).Maybe()
+			trigger := &compactionTrigger{
+				meta:                      &meta.Meta{IndexCatalog: im},
+				indexMeta:                 im,
+				indexEngineVersionManager: mockVM,
+			}
+			segment := &meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{ID: segID, CollectionID: collID}}
+			assert.False(t, trigger.ShouldRebuildSegmentIndex(segment))
+		}
+	})
 }
 
 func Test_ShouldRebuildSegmentIndex_ForceRebuild_ScalarUsesCorrectField(t *testing.T) {

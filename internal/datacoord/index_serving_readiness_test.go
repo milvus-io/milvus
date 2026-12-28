@@ -46,7 +46,7 @@ func indexServingQueryIDs(s *Server) []int64 {
 func assertIndexServingState(t *testing.T, s *Server, index *model.Index, want commonpb.IndexState) {
 	t.Helper()
 	for _, realTime := range []bool{false, true} {
-		stats := s.selectSegmentIndexesStats(context.Background(), meta.WithCollection(1), meta.SegmentFilterFunc(func(segment *meta.SegmentInfo) bool {
+		stats := s.selectSegmentIndexesStats(context.Background(), 1, meta.SegmentFilterFunc(func(segment *meta.SegmentInfo) bool {
 			return segment.GetLevel() != datapb.SegmentLevel_L0 && (meta.IsFlush(segment) || segment.GetState() == commonpb.SegmentState_Dropped)
 		}))
 		info := &indexpb.IndexInfo{IndexID: index.IndexID}

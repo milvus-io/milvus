@@ -39,6 +39,8 @@ import (
 //     mc admin user add local arn-test-user arn-test-password
 //     mc admin policy attach local readwrite --user arn-test-user
 //  3. Milvus started with the env vars above
+//  4. Milvus started with common.security.allowExternalTableServerIdentity=true,
+//     since role_arn without a credential Broker uses the server's identity
 //
 // Set ARN_TEST_ENABLED=true to run this test.
 func TestExternalTableArnE2E(t *testing.T) {

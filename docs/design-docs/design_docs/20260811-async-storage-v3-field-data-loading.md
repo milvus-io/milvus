@@ -218,7 +218,7 @@ build manifest load tasks and projected-column specs
 ```
 
 The outer preparation call still waits for the batch before dispatching its
-translator-construction tasks. `PrepareManifestLoadTasks` is shared by the
+translator-construction tasks. `StageManifestLoadTasks` is shared by the
 regular and external-collection batch paths. It fetches size estimates once per
 column group from a prepared reader, avoiding an additional synchronous reader
 open solely for estimates. The translator retains the mode selected during
@@ -442,15 +442,16 @@ state.
 ### Load executor
 
 Reader preparation and cell loading share the default process-wide
-`folly::CPUThreadPoolExecutor`, resolved through `ResolveAsyncLoadExecutor`, with:
+`folly::CPUThreadPoolExecutor` through `ResolveLoadExecutor`.
 
-- a positive worker limit from `queryNode.segcore.load.executorThreads`,
-  defaulting to `max(1, min(CPU_NUM, 16))`;
-- two unbounded priority queues;
-- thread name prefix `MILVUS_ASYNC_LOAD_`;
+- A worker limit of `ceil(CPU_NUM × queryNode.segcore.load.executorPoolSizeFactor)`
+  with a default of 2 workers per CPU and a maximum of 1,024 workers.
+- Weighted URGENT, HIGH and LOW queues by default, or two Folly priorities
+  when `queryNode.segcore.load.useSequenceQueue` is disabled.
+- Thread name prefix `SEGC_ALOAD_`.
 - Linux worker nice value 19, applied at thread creation, including pool growth.
 
-Both HIGH and LOW task queues run on these nice-19 workers. OS CPU scheduling
+All priority classes run on these nice-19 workers. OS CPU scheduling
 priority is separate from the queue ordering: under CPU contention, loading can
 receive less CPU time, including demand loads that queries wait for. This is a
 fixed default-pool policy, not a dynamically configurable setting. Supplied
@@ -470,8 +471,8 @@ This worker limit is independent of admission slots and the legacy HIGH/LOW
 thread-pool coefficients. It does not add preemption or reserve capacity for HIGH
 work already blocked behind admitted LOW work.
 
-Milvus `LoadPriority::HIGH` maps to Folly high priority and
-`LoadPriority::LOW` maps to Folly low priority. The continuation after an
+With the Folly queues, Milvus `LoadPriority::HIGH` maps to Folly high priority
+and `LoadPriority::LOW` maps to Folly low priority. The continuation after an
 asynchronous storage future is also rebound to this executor and priority.
 
 Reader opening and cell loading can accept a custom executor for tests or
@@ -531,17 +532,17 @@ the CRT-backed S3 build path through `WITH_CRT`.
 
 ## Load Admission
 
-The pipeline uses the process-wide
-`storage::LoadAdmissionController::GetInstance()` instance. The controller is
-shared with legacy field-data batches and scalar-index V3 stream slices.
-Payload callers reserve one slot and their estimated transient
-bytes in a single request:
+The pipeline shares the process-wide `milvus-common` admission controller with
+legacy field-data batches and scalar-index V3 readers. Each window reserves
+one slot and its estimated transient bytes in a single request.
 
 ```cpp
+auto& admission = cachinglayer::LoadAdmissionController::GetInstance();
 auto lease = co_await admission.AcquireAsync(
-    {.transient_bytes = window.budget_bytes, .slots = 1},
-    priority,
-    cancellation_token);
+    {windows[i].budget_bytes, 1},
+    load_priority,
+    window_cancellation_token,
+    storage::GetLoadSequence(work_executor.get()));
 ```
 
 The returned move-only RAII lease owns both reservations. It moves into the
@@ -556,8 +557,9 @@ Admission has the following semantics:
 - both resources are checked and reserved under the same mutex; waiting requests
   hold neither resource;
 - capacity `0` disables only that dimension's limit;
-- high-priority waiters precede low-priority waiters, with FIFO within each class;
-  sustained high-priority traffic can starve low priority;
+- Urgent, High and Low share admission in weighted rounds (default 32:8:1).
+  Each class serves numbered requests in sequence order, breaking ties by
+  arrival time, then serves unsequenced requests in arrival order.
 - a queue head that cannot fit blocks later requests in that priority class,
   even if smaller requests could fit;
 - a request exceeding the byte capacity can run when no other bytes are
@@ -598,7 +600,7 @@ if measurements show that a window-level limit is insufficient.
 Explicitly setting both capacities to `0` removes both admission limits.
 When async loading is enabled, absent admission parameters default to a
 2 GiB transient byte budget
-and `10 * hardware.GetCPUNum()` slots. When async loading is disabled, absent
+and `20 * hardware.GetCPUNum()` slots. When async loading is disabled, absent
 parameters resolve to `0`, preserving the legacy unlimited admission behavior.
 Each explicitly configured value, including `0`, takes precedence independently
 of the switch. Negative values are normalized to the parameter's declared
@@ -658,7 +660,7 @@ hop after the remote future completes.
 ### Mmap-backed fields
 
 Mmap finalization creates local files and performs blocking write syscalls.
-`common.diskWriteNumThreads` defaults to Milvus's effective CPU count when unset.
+`queryNode.segcore.load.localFileIO.threadPoolSizeFactor` defaults to one worker per effective CPU core.
 When the effective value is positive, the translator asks
 `LocalFileIOPool` for a keep-alive token only after the remote read succeeds and
 then schedules the complete finalization task there.
@@ -673,15 +675,14 @@ disabling the local-file pool therefore does not wait for unrelated remote
 reads. Once finalization has been queued, pool shutdown drains that work before
 retiring the executor.
 
-`FileWriter` remains synchronous. A global `WritePermit` limits concurrent
-blocking writes to the configured local-file worker count across `FileWriter`
-callers, and the existing disk write rate limiter and load priority remain in
-effect.
+`FileWriter` remains synchronous and executes on its calling thread. The local
+file pool limits concurrency only for tasks submitted to it; synchronous callers
+outside the pool have no additional global write-concurrency limit. The existing
+disk write rate limiter and load priority remain in effect.
 
-If `common.diskWriteNumThreads` is explicitly `0`, no dedicated local-file
+If `queryNode.segcore.load.localFileIO.threadPoolSizeFactor` is explicitly `0`, no dedicated local-file
 executor exists and mmap finalization falls back to the async load executor.
-Positive overrides are preserved. The shipped YAML leaves this key unset so
-default async loads isolate blocking local writes without a separate override.
+Positive factors are multiplied by the effective CPU count and rounded up. The native pool allows more workers than CPU cores and caps the result at 1024 to limit accidental thread creation. Invalid or overflowing values use the default ratio of 1.
 
 ## Cancellation and Failure Propagation
 
@@ -768,23 +769,56 @@ remote record batches are not considered consumed until the final
 | Parameter | Default | Refresh behavior | Purpose |
 |---|---:|---|---|
 | `queryNode.segcore.load.asyncReadEnabled` | `true` | restart QueryNode; existing readers retain their mode | selects asynchronous storage reads for supported loaders |
-| `queryNode.segcore.load.executorThreads` | `min(CPUNUM, 16)`, at least 1 | watched dynamically; invalid/non-positive values restore the default | shared async executor worker limit; independent of admission slots |
+| `queryNode.segcore.load.executorPoolSizeFactor` | `2` | watched dynamically | Workers per CPU, rounded up, independent of admission slots. Invalid factors and requests above 1,024 workers restore the default. |
 | `queryNode.segcore.load.fieldData.cellTargetSizeBytes` | `4194304` (4 MiB) | watched dynamically; applies to newly built cells | target average field-data cell size, independent of async reads and cache eviction |
 | `queryNode.segcore.load.fieldData.readWindowSizeBytes` | `16777216` (16 MiB) | watched dynamically; non-positive values fall back to 16 MiB | target loaded bytes per contiguous read window |
 | `queryNode.segcore.load.admission.transientBudgetBytes` | unset: `2 GiB` with async enabled, otherwise `0` | refreshable; explicit values override the switch | QueryNode admitted transient bytes across load paths |
-| `queryNode.segcore.load.admission.slots` | unset: `10 × CPUNUM` with async enabled, otherwise `0` | refreshable; explicit values override the switch | QueryNode admitted, unfinished load windows, batches, index stream slices, and async metadata preparation operations |
-| `common.diskWriteNumThreads` | `CPUNUM` when unset | applied through disk-writer configuration | local mmap-finalization executor and write concurrency limit; explicit `0` disables both |
+| `queryNode.segcore.load.admission.slots` | unset: `20 × CPUNUM` with async enabled, otherwise `0` | refreshable; explicit values override the switch | QueryNode admitted, unfinished load windows, batches, index stream slices, and async metadata preparation operations |
+| `queryNode.segcore.load.localFileIO.threadPoolSizeFactor` | `1` | watched dynamically | dedicated local I/O workers per CPU core. Explicit `0` uses the async load executor |
 
-All six `queryNode.segcore.load` parameters and `common.diskWriteNumThreads`
-have `Export: false` and are absent from `milvus.yaml`. They remain available
-for explicit internal configuration.
+The shipped YAML includes `queryNode.segcore.load.executorPoolSizeFactor`.
+The remaining keys in this table, including the `localFileIO` group, are
+internal and can be set explicitly in custom configuration.
+
+Use the suffixes below under `queryNode.segcore.load.localFileIO` in custom
+YAML or dynamic configuration. For example, set
+`queryNode.segcore.load.localFileIO.threadPoolSizeFactor` to `0.5` for three
+workers on six effective cores.
+
+| Legacy key | New suffix | Default |
+|---|---|---|
+| `common.diskWriteNumThreads` (ignored) | `threadPoolSizeFactor` | `1` worker per effective core |
+| `common.diskWriteMode` | `writeMode` | `buffered` |
+| `common.diskWriteBufferSizeKb` | `writeBufferSizeKb` | `64` KiB |
+| `common.diskWriteRateLimiter.refillPeriodUs` | `rateLimiter.refillPeriodUs` | `100000` µs |
+| `common.diskWriteRateLimiter.avgKBps` | `rateLimiter.avgKBps` | `262144` KiB/s |
+| `common.diskWriteRateLimiter.maxBurstKBps` | `rateLimiter.maxBurstKBps` | `524288` KiB/s |
+| `common.diskWriteRateLimiter.highPriorityRatio` | `rateLimiter.highPriorityRatio` | `-1` (disabled) |
+| `common.diskWriteRateLimiter.middlePriorityRatio` | `rateLimiter.middlePriorityRatio` | `-1` (disabled) |
+| `common.diskWriteRateLimiter.lowPriorityRatio` | `rateLimiter.lowPriorityRatio` | `-1` (disabled) |
+
+To preserve an old worker count, divide it by the effective CPU count and
+set the factor explicitly. Use zero to keep the dedicated pool disabled.
+Rename `threadPoolSizeRatio` to `threadPoolSizeFactor` and keep the same number.
+The old ratio key is ignored.
+The other eight legacy keys still apply when the new value is missing or
+equals its default. Remove the old keys when migrating.
+
+`writeBufferSizeKb` applies to each new sequential writer in both buffered
+and direct modes. Values are clamped to 4–65536 KiB and rounded up to a
+multiple of 4 KiB. Older buffered deployments could ignore an override.
+Check existing overrides before upgrading because larger buffers increase
+memory use per concurrent writer.
+
 The previous `queryNode.segcore.storageV2` loading keys and `common` admission
 keys are removed without aliases; existing overrides must use the keys above.
 Async reads are enabled by default for supported loaders. Without explicit
 admission settings, QueryNode applies a 2 GiB transient-byte budget and
-10 × CPUNUM slots. The wider slot limit lets the byte budget govern more payload
+20 × CPUNUM slots. The wider slot limit lets the byte budget govern more payload
 loads while still bounding metadata operations that reserve slots without bytes.
-The executor worker default remains `min(CPUNUM, 16)`.
+The fixed worker-count setting `queryNode.segcore.load.executorThreads` has
+been removed. To keep 16 workers on a 32-CPU QueryNode, set
+`queryNode.segcore.load.executorPoolSizeFactor` to `0.5`.
 
 The native load-mode flag remains false until QueryNode initialization installs
 the admission limits and publishes the configured mode. This bootstrap value is
@@ -794,8 +828,12 @@ index loading is covered by the separate index design documents.
 
 Admission limits must be non-negative integers. Malformed strings, values outside
 int64, and negative values fall back to their declared defaults (2 GiB and
-10 × CPUNUM); a valid explicit zero still disables that limit. The async executor
-size must be a positive int32, and invalid values restore its default.
+20 × CPUNUM). An explicit zero still disables that limit. If the async executor
+factor is non-positive, malformed or would request more than 1,024 workers,
+QueryNode falls back to 2 workers per CPU, capped at 1,024. The warning
+records the configuration key (`key`), CPU count (`cpus`), worker limit
+(`maxWorkers`) and fallback size (`workers`). Check the configuration source
+for the rejected value.
 
 Disk writer configuration validates the mode and rate-limiter parameters before
 changing the mode, buffer size, or local-file pool. Pool configuration precedes
@@ -837,9 +875,9 @@ Deployment validation and rollback:
 1. Configure a positive `queryNode.segcore.load.admission.transientBudgetBytes` appropriate for the
    QueryNode memory envelope, and a positive `queryNode.segcore.load.admission.slots` to
    independently cap unfinished load work.
-2. The default `common.diskWriteNumThreads` isolates mmap finalization on a
-   local-file pool sized to the CPU count. Override it for the local disk workload;
-   this also limits synchronous FileWriter operations in legacy and index loads.
+2. The default `queryNode.segcore.load.localFileIO.threadPoolSizeFactor` isolates mmap finalization on a
+   local-file pool sized to the CPU count. Tune it for the local disk workload.
+   Synchronous FileWriter operations outside this pool run on the calling thread.
 3. Async reads are enabled by default. For a synchronous comparison cohort,
    explicitly set `queryNode.segcore.load.asyncReadEnabled=false`.
 4. Restart the affected QueryNodes after changing the mode so all translators
@@ -973,7 +1011,7 @@ sealed-segment tests, and `make verifiers`.
 | manifest translator integration | `internal/core/src/segcore/storagev2translator/ManifestGroupTranslator.{h,cpp}` |
 | per-process async configuration | `internal/core/src/storage/LoadConfig.{h,cpp}` |
 | cell metadata and size planning | `internal/core/src/segcore/storagev2translator/GroupCTMeta.h` |
-| bytes-and-slots load admission | `internal/core/src/storage/LoadAdmissionController.{h,cpp}` |
+| bytes-and-slots load admission | `milvus-common` in `include/cachinglayer/LoadAdmissionController.h` and `src/cachinglayer/LoadAdmissionController.cpp` |
 | mmap finalization executor | `internal/core/src/storage/LocalFileIOPool.{h,cpp}` |
 | synchronous local file writer and permits | `internal/core/src/storage/FileWriter.{h,cpp}` |
 | sealed segment translator construction | `internal/core/src/segcore/ChunkedSegmentSealedImpl.cpp` |

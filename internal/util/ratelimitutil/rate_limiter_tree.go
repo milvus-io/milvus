@@ -198,6 +198,13 @@ func (m *RateLimiterTree) GetRootLimiters() *RateLimiterNode {
 	return m.root
 }
 
+// UpdateNodeDefaults serializes a defaults change with creating and attaching new nodes.
+func (m *RateLimiterTree) UpdateNodeDefaults(update func()) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	update()
+}
+
 func (m *RateLimiterTree) ClearInvalidLimiterNode(req *proxypb.LimiterNode) {
 	m.mu.Lock()
 	defer m.mu.Unlock()

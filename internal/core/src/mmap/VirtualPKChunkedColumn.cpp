@@ -41,23 +41,25 @@ ValidateVirtualPKScanTargetType(TargetType requested) {
 
 void
 ValidateVirtualPKTakeTargetType(TargetType requested) {
-    AssertInfo(requested == TargetType::Int64,
-               "virtual PK target {} is not Int64",
+    AssertInfo(requested == TargetType::None || requested == TargetType::Int64,
+               "virtual PK target {} is neither None nor Int64",
                static_cast<int>(requested));
 }
 
 struct VirtualPKValues {
     std::vector<int64_t> values;
     FixedVector<bool> data_skipped;
+    TargetType target_type = TargetType::Int64;
 };
 
 ValueView
 MakeVirtualPKValueView(const VirtualPKValues& owner) {
     ValueView values;
-    values.target_type = TargetType::Int64;
+    values.target_type = owner.target_type;
     values.data = owner.values.empty() ? nullptr : owner.values.data();
     values.offset = 0;
-    values.byte_width = sizeof(int64_t);
+    values.byte_width =
+        owner.target_type == TargetType::None ? 0 : sizeof(int64_t);
     return values;
 }
 
@@ -164,12 +166,21 @@ class VirtualPKTakeResult final : public TakeResult {
         AssertInfo(
             size_ >= 0, "virtual PK take size {} must be non-negative", size_);
         AssertInfo(
-            owner_->data_skipped.empty()
+            owner_->target_type == TargetType::None ? owner_->values.empty()
+            : owner_->data_skipped.empty()
                 ? static_cast<int64_t>(owner_->values.size()) == size_
                 : (static_cast<int64_t>(owner_->data_skipped.size()) == size_ &&
                    owner_->values.empty()),
             "virtual PK take storage does not match logical size {}",
             size_);
+    }
+
+    VirtualPKTakeResult(int64_t shifted_id, int64_t first, int64_t count)
+        : owner_(std::make_shared<VirtualPKValues>()),
+          size_(count),
+          candidate_mask_(nullptr),
+          shifted_id_(shifted_id),
+          first_(first) {
     }
 
     int64_t
@@ -179,7 +190,7 @@ class VirtualPKTakeResult final : public TakeResult {
 
     TargetType
     GetTargetType() const override {
-        return TargetType::Int64;
+        return owner_->target_type;
     }
 
     DataType
@@ -203,11 +214,18 @@ class VirtualPKTakeResult final : public TakeResult {
  public:
     bool
     IsOwned() const override {
-        return true;
+        return first_ < 0 || !owner_->values.empty();
     }
 
     OwnedTakeData
     GetOwn() const override {
+        if (!IsOwned()) {
+            owner_->values.reserve(size_);
+            for (int64_t i = 0; i < size_; ++i) {
+                owner_->values.emplace_back(
+                    ComputeVirtualPKValue(shifted_id_, first_ + i));
+            }
+        }
         const auto data_skipped =
             owner_->data_skipped.empty()
                 ? ValidityView{}
@@ -221,6 +239,10 @@ class VirtualPKTakeResult final : public TakeResult {
     FixedValueAt(int64_t index, TakeItemState& state) const override {
         if (!PrepareValue(index, state)) {
             return nullptr;
+        }
+        if (!IsOwned()) {
+            current_ = ComputeVirtualPKValue(shifted_id_, first_ + index);
+            return &current_;
         }
         return owner_->values.data() + index;
     }
@@ -247,11 +269,20 @@ class VirtualPKTakeResult final : public TakeResult {
     std::shared_ptr<VirtualPKValues> owner_;
     int64_t size_;
     const TargetBitmapView* candidate_mask_;
+    int64_t shifted_id_ = 0;
+    int64_t first_ = -1;
+    mutable int64_t current_ = 0;
 };
 
 }  // namespace
 
-ChunkedColumnInterface::ScanResult
+ColumnInterface::ChunkReadMode
+VirtualPKChunkedColumn::GetChunkReadMode(TargetType target) const {
+    AssertInfo(target == TargetType::Int64, "virtual PK requires Int64");
+    return ChunkReadMode::Direct;
+}
+
+ColumnInterface::ScanResult
 VirtualPKChunkedColumn::Scan(milvus::OpContext*,
                              const ScanOptions& options) const {
     if (options.output != ScanOutput::Data ||
@@ -271,14 +302,14 @@ VirtualPKChunkedColumn::Scan(milvus::OpContext*,
               }});
 }
 
-ChunkedColumnInterface::TakeResultPtr
+ColumnInterface::TakeResultPtr
 VirtualPKChunkedColumn::Take(milvus::OpContext*, TakeOptions options) const {
     ValidateVirtualPKTakeTargetType(options.target_type);
     const auto offsets = options.offsets;
     AssertInfo(offsets.size >= 0,
                "virtual PK Take offset count must be non-negative, got {}",
                offsets.size);
-    AssertInfo(offsets.size == 0 || offsets.data != nullptr,
+    AssertInfo(offsets.size == 0 || offsets.HasData(),
                "virtual PK Take offsets are null with count {}",
                offsets.size);
     AssertInfo(options.candidate_mask == nullptr ||
@@ -289,21 +320,31 @@ VirtualPKChunkedColumn::Take(milvus::OpContext*, TakeOptions options) const {
         options.candidate_mask = nullptr;
     }
 
+    if (offsets.element_type == OffsetElementType::Range && offsets.size > 0 &&
+        !options.candidate_mask && !options.filter &&
+        options.target_type == TargetType::Int64) {
+        AssertInfo(offsets[0] >= 0 && offsets[offsets.size - 1] < num_rows_,
+                   "virtual PK range outside column");
+        return std::make_unique<VirtualPKTakeResult<false>>(
+            shifted_segment_id_, offsets[0], offsets.size);
+    }
     auto owner = std::make_shared<VirtualPKValues>();
+    owner->target_type = options.target_type;
+    const bool read_data = options.target_type != TargetType::None;
     const auto data_skipped =
-        offsets.size > 0 &&
+        read_data && offsets.size > 0 &&
         (options.candidate_mask == nullptr || options.candidate_mask->any()) &&
         ShouldSkipData(options.filter);
     if (data_skipped) {
         owner->data_skipped.resize(offsets.size, true);
-    } else {
+    } else if (read_data) {
         owner->values.reserve(offsets.size);
     }
     const auto make_result = [&]<bool HasCandidateMask>() -> TakeResultPtr {
         for (int64_t i = 0; i < offsets.size; ++i) {
             if constexpr (HasCandidateMask) {
                 if (!(*options.candidate_mask)[i]) {
-                    if (!data_skipped) {
+                    if (read_data && !data_skipped) {
                         owner->values.emplace_back(0);
                     }
                     continue;
@@ -314,7 +355,7 @@ VirtualPKChunkedColumn::Take(milvus::OpContext*, TakeOptions options) const {
                        "virtual PK Take offset {} is out of rows {}",
                        offset,
                        num_rows_);
-            if (!data_skipped) {
+            if (read_data && !data_skipped) {
                 owner->values.emplace_back(ComputeVirtualPK(offset));
             }
         }

@@ -36,8 +36,10 @@ instances do not expose that interface, and `Caps()` must match the actual inher
 attaches the adapter at its final concrete reader; Inverted and Sorted attach it at their own typed
 readers.
 
-Sorted uses a single `SortedIndexReader<T>`; the layout, search and accounting of numeric pairs and
-of string dictionary/postings are each encapsulated in a type-specific storage view. Bitmap posting
+Sorted uses `SortedIndexReader<T>` for the single-cell layout. Version 7
+uses `BlockedSortedReader<T>` over independently pinned slices of the same
+global sorted sequence and reverse map. Both readers share the typed
+storage views for numeric pairs and string dictionaries and postings. Bitmap posting
 keys use `owned_t<T>`, and string lookups use transparent comparison; `Lookup` returns owned values,
 and the `string_view` from `Gather` is valid only during the synchronous callback.
 
@@ -58,6 +60,13 @@ engine initialization run on LocalFileIOPool. Before file targets are committed,
 responsible for cleaning them up; after success, the storage's mapping/directory owner keeps them
 alive. Initialization without file targets stays on the async executor.
 
+STL_SORT at scalar engine version 7 stores global row IDs in key blocks.
+Predicates skip unrelated key blocks using bounds. Reverse lookup resolves
+a row in its forward block and locates the key block by global ordinal.
+See the [STL_SORT partial loading
+design](../../../../../docs/design-docs/design_docs/20261210-row-blocked-stl-sort.md)
+for the persisted layout and version checks.
+
 ## Family boundaries
 
 - Marisa, FM, Text, Ngram and RTree own their trie, FM, full-text, candidate and spatial algorithm
@@ -68,9 +77,8 @@ alive. Initialization without file targets stays on the async executor.
 - A JSON projected Artifact wraps a plain scalar Artifact and serializes the path, cast, row count
   and non-exist state; after loading, `JsonPathIndexReader` routes to the inner typed Reader, and the
   outer layer does not directly expose the inner predicate/pattern/ngram mixins.
-- JsonFlat's root and path Readers share immutable field state; the bool, numeric and string path
-  Readers implement boolean ranges, numeric bounds across int64/double, and string
-  ownership/pattern routing, respectively.
+- The `JSON` cast name remains parseable for logical index definitions, but native physical build
+  and load requests reject it as Unsupported. Only typed JSON-path indexes have physical artifacts.
 
 ## Parameter, storage and resource constraints
 
@@ -80,13 +88,15 @@ alive. Initialization without file targets stays on the async executor.
   parameters; the Loader treats a missing internal parameter as a contract violation.
 - The parameter helpers handle only aliases, consistency and basic type decoding. Supported types,
   required/default values, explicit null semantics and field/element/value type relationships are
-  defined by each family. Boolean parameters always use `GetValueFromConfig<bool>`.
+  defined by each family. Boolean parameters use `GetValueFromConfig<bool>` by default.
+  For `indexoffsetcache.enabled` strings, the Bitmap loader and legacy resource estimator use
+  `IsGoBoolTrue` to match Go's index parameter validation.
 - Bitmap's STRING/VARCHAR check does not include TEXT. Sorted reads exactly the declared file
   length, and a premature EOF is an error; Bitmap reports posting and file size overflow at its own
   format boundary.
 - Each Tantivy family defines its own reserved file names, sidecar set and per-storage-generation
   validation. The shared file enumeration explicitly distinguishes regular files from all
-  non-directory entries; JsonFlat performs its own file-set and sidecar-conflict validation.
+  non-directory entries.
 - Explicit close/unlink failures on the normal path must be reported; cleanup during destruction and
   exception unwinding is best-effort. A Reader must keep file mappings, the directory owner and
   other backing resources alive for the full lifetime of its query objects, and destroy them in

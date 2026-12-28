@@ -18,23 +18,20 @@ package msgstream
 
 import (
 	"fmt"
-	"strconv"
 
+	"github.com/apache/pulsar-client-go/pulsaradmin/pkg/admin"
+	"github.com/apache/pulsar-client-go/pulsaradmin/pkg/admin/config"
 	"github.com/confluentinc/confluent-kafka-go/kafka"
-	"github.com/samber/lo"
 
-	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	pcommon "github.com/milvus-io/milvus/pkg/v3/common"
-	"github.com/milvus-io/milvus/pkg/v3/mq/common"
-	kafkamqwrapper "github.com/milvus-io/milvus/pkg/v3/mq/msgstream/mqwrapper/kafka"
-	pulsarmqwrapper "github.com/milvus-io/milvus/pkg/v3/mq/msgstream/mqwrapper/pulsar"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
 // PulsarHealthCheck Perform a health check by retrieving cluster metadata
 func PulsarHealthCheck(clusterStatus *pcommon.MQClusterStatus) {
 	pulsarCfg := &paramtable.Get().PulsarCfg
-	admin, err := pulsarmqwrapper.NewAdminClient(pulsarCfg.WebAddress.GetValue(), pulsarCfg.AuthPlugin.GetValue(), pulsarCfg.AuthParams.GetValue())
+	admin, err := newPulsarAdminClient(pulsarCfg.WebAddress.GetValue(), pulsarCfg.AuthPlugin.GetValue(), pulsarCfg.AuthParams.GetValue())
 	if err != nil {
 		clusterStatus.Reason = fmt.Sprintf("establish client connection failed, err: %v", err)
 		return
@@ -74,7 +71,7 @@ func PulsarHealthCheck(clusterStatus *pcommon.MQClusterStatus) {
 
 // KafkaHealthCheck Perform a health check by retrieving cluster metadata
 func KafkaHealthCheck(clusterStatus *pcommon.MQClusterStatus) {
-	config := kafkamqwrapper.GetBasicConfig(&paramtable.Get().KafkaCfg)
+	config := kafkaHealthConfig(&paramtable.Get().KafkaCfg)
 	// Set extra config for producer
 	pConfig := (&paramtable.Get().KafkaCfg).ProducerExtraConfig.GetValue()
 	for k, v := range pConfig {
@@ -112,45 +109,55 @@ func KafkaHealthCheck(clusterStatus *pcommon.MQClusterStatus) {
 	clusterStatus.Members = healthList
 }
 
-func GetPorperties(msg TsMsg) map[string]string {
-	properties := map[string]string{}
-	properties[common.ChannelTypeKey] = msg.VChannel()
-	properties[common.MsgTypeKey] = msg.Type().String()
-	properties[common.MsgIdTypeKey] = strconv.FormatInt(msg.ID(), 10)
-	properties[common.CollectionIDTypeKey] = strconv.FormatInt(msg.CollID(), 10)
-	msgBase, ok := msg.(interface{ GetBase() *commonpb.MsgBase })
-	if ok {
-		properties[common.TimestampTypeKey] = strconv.FormatUint(msgBase.GetBase().GetTimestamp(), 10)
+func kafkaHealthConfig(config *paramtable.KafkaConfig) kafka.ConfigMap {
+	kafkaConfig := kafka.ConfigMap{
+		"bootstrap.servers":        config.Address.GetValue(),
+		"api.version.request":      true,
+		"reconnect.backoff.ms":     20,
+		"reconnect.backoff.max.ms": 5000,
 	}
 
-	return properties
+	if (config.SaslUsername.GetValue() == "" && config.SaslPassword.GetValue() != "") ||
+		(config.SaslUsername.GetValue() != "" && config.SaslPassword.GetValue() == "") {
+		panic("enable security mode need config username and password at the same time!")
+	}
+
+	if config.SecurityProtocol.GetValue() != "" {
+		kafkaConfig.SetKey("security.protocol", config.SecurityProtocol.GetValue())
+	}
+
+	if config.QueuedMessagesKbytes.GetValue() != "" {
+		kafkaConfig.SetKey("queued.max.messages.kbytes", config.QueuedMessagesKbytes.GetValue())
+	}
+
+	if config.SaslUsername.GetValue() != "" && config.SaslPassword.GetValue() != "" {
+		kafkaConfig.SetKey("sasl.mechanisms", config.SaslMechanisms.GetValue())
+		kafkaConfig.SetKey("sasl.username", config.SaslUsername.GetValue())
+		kafkaConfig.SetKey("sasl.password", config.SaslPassword.GetValue())
+	}
+
+	if config.KafkaUseSSL.GetAsBool() {
+		kafkaConfig.SetKey("ssl.certificate.location", config.KafkaTLSCert.GetValue())
+		kafkaConfig.SetKey("ssl.key.location", config.KafkaTLSKey.GetValue())
+		kafkaConfig.SetKey("ssl.ca.location", config.KafkaTLSCACert.GetValue())
+		if config.KafkaTLSKeyPassword.GetValue() != "" {
+			kafkaConfig.SetKey("ssl.key.password", config.KafkaTLSKeyPassword.GetValue())
+		}
+	}
+
+	return kafkaConfig
 }
 
-func BuildConsumeMsgPack(pack *MsgPack) *ConsumeMsgPack {
-	return &ConsumeMsgPack{
-		BeginTs: pack.BeginTs,
-		EndTs:   pack.EndTs,
-		Msgs: lo.Map(pack.Msgs, func(msg TsMsg, _ int) ConsumeMsg {
-			return &UnmarshaledMsg{msg: msg}
-		}),
-		StartPositions: pack.StartPositions,
-		EndPositions:   pack.EndPositions,
+func newPulsarAdminClient(address, authPlugin, authParams string) (admin.Client, error) {
+	cfg := config.Config{
+		WebServiceURL: address,
+		AuthPlugin:    authPlugin,
+		AuthParams:    authParams,
 	}
-}
+	adminClient, err := admin.New(&cfg)
+	if err != nil {
+		return nil, merr.WrapErrMqInternal(err, "failed to build pulsar admin client")
+	}
 
-// MustBuildMsgPackFromConsumeMsgPack is a helper function to build MsgPack from ConsumeMsgPack.
-func MustBuildMsgPackFromConsumeMsgPack(pack *ConsumeMsgPack, unmarshaler UnmarshalDispatcher) *MsgPack {
-	return &MsgPack{
-		BeginTs: pack.BeginTs,
-		EndTs:   pack.EndTs,
-		Msgs: lo.Map(pack.Msgs, func(msg ConsumeMsg, _ int) TsMsg {
-			tsMsg, err := msg.Unmarshal(unmarshaler)
-			if err != nil {
-				panic("failed to unmarshal msg: " + err.Error())
-			}
-			return tsMsg
-		}),
-		StartPositions: pack.StartPositions,
-		EndPositions:   pack.EndPositions,
-	}
+	return adminClient, nil
 }

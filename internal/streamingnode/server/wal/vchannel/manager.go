@@ -5,6 +5,7 @@ import (
 	"maps"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/milvus-io/milvus/internal/storage"
@@ -22,16 +23,26 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message/messageutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/nodescheduler"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
+// QueryRetention reads admitted local QueryView references. Writer admission and
+// cleanup both hold the VChannelRecoveryModule lock while using these references.
+type QueryRetention interface {
+	OldestDataVersion(vchannel string) (qviews.DataVersion, bool)
+}
+
 type PChannelManagerConfig struct {
+	QueryRetention             QueryRetention
+	QueryScheduler             nodescheduler.Scheduler
 	QueryStatsChunkManager     storage.ChunkManager
 	QueryRuntimeModuleBuilders []queryresource.QueryRuntimeModuleBuilder
 	QueryViewLoadInfoProvider  queryresource.LoadInfoProvider
 
-	PChannel string
+	PChannel                string
+	InitialObservedTimeTick uint64
 
 	VChannelMetas map[string]*streamingpb.VChannelMeta
 	Segments      map[int64]*streamingpb.SegmentAssignmentMeta
@@ -50,6 +61,7 @@ type PChannelManagerConfig struct {
 
 // PChannelRecoveryManager owns all vchannel recovery modules on one pchannel.
 type PChannelRecoveryManager struct {
+	observedTimeTick        atomic.Uint64
 	queryDispatcher         *queryresource.Dispatcher
 	queryTransformLogStream *walsummary.Stream
 
@@ -61,10 +73,11 @@ type PChannelRecoveryManager struct {
 	dirtyModules       map[string]*VChannelRecoveryModule
 	cleanupModules     map[string]*VChannelRecoveryModule
 
-	closeCh   chan struct{}
-	closeOnce sync.Once
-	wg        sync.WaitGroup
-	config    PChannelManagerConfig
+	closeCtx    context.Context
+	closeCancel context.CancelFunc
+	closeOnce   sync.Once
+	wg          sync.WaitGroup
+	config      PChannelManagerConfig
 }
 
 func NewPChannelRecoveryManager(config PChannelManagerConfig) (*PChannelRecoveryManager, error) {
@@ -73,14 +86,17 @@ func NewPChannelRecoveryManager(config PChannelManagerConfig) (*PChannelRecovery
 	}
 	segmentsByVChannel := groupSegmentsByVChannel(config.Segments)
 	manager := &PChannelRecoveryManager{
-		pchannel:                config.PChannel,
-		queryDispatcher:         queryresource.NewConfiguredDispatcher(),
-		queryTransformLogStream: walsummary.NewStream(config.SummaryManager),
-		modules:                 typeutil.NewConcurrentMap[string, *VChannelRecoveryModule](),
-		segmentsByVChannel:      segmentsByVChannel,
-		dirtyModules:            make(map[string]*VChannelRecoveryModule),
-		config:                  config,
-		closeCh:                 make(chan struct{}),
+		pchannel:           config.PChannel,
+		modules:            typeutil.NewConcurrentMap[string, *VChannelRecoveryModule](),
+		segmentsByVChannel: segmentsByVChannel,
+		dirtyModules:       make(map[string]*VChannelRecoveryModule),
+		config:             config,
+	}
+	manager.closeCtx, manager.closeCancel = context.WithCancel(context.Background()) // #nosec G118 -- Close cancels the manager lifetime, including on initialization failure.
+	manager.observedTimeTick.Store(config.InitialObservedTimeTick)
+	if config.QueryRetention == nil {
+		manager.queryDispatcher = queryresource.NewConfiguredDispatcher()
+		manager.queryTransformLogStream = walsummary.NewStream(config.SummaryManager)
 	}
 	for _, vchannel := range manager.initialVChannels(config) {
 		module, err := manager.newModule(vchannel)
@@ -134,31 +150,64 @@ func (m *PChannelRecoveryManager) releaseInitialState() {
 	m.segmentsByVChannel = nil
 }
 
+// SummaryStream isolates replay errors per capture while sharing the writer's
+// reader and cancellation signal across all shards.
+func (m *PChannelRecoveryManager) SummaryStream() wal.TransformLogStream {
+	if m.config.SummaryManager == nil {
+		return nil
+	}
+	return walsummary.NewStreamWithContext(m.closeCtx, m.config.SummaryManager)
+}
+
+func (m *PChannelRecoveryManager) ObservedTimeTick() uint64 {
+	return m.observedTimeTick.Load()
+}
+
+// ObserveProgress publishes a complete prefix after ordered recovery dispatch.
+func (m *PChannelRecoveryManager) ObserveProgress(tt uint64) {
+	for prev := m.observedTimeTick.Load(); tt > prev; prev = m.observedTimeTick.Load() {
+		if m.observedTimeTick.CompareAndSwap(prev, tt) {
+			return
+		}
+	}
+}
+
 func (m *PChannelRecoveryManager) ObserveMessage(
 	ctx context.Context,
 	retained message.RetainedImmutableMessage,
-) {
+) error {
 	if m == nil {
-		return
+		return nil
 	}
+	if err := m.dispatchMessage(ctx, retained); err != nil {
+		return err
+	}
+	m.ObserveProgress(retained.Message().TimeTick())
+	return nil
+}
+
+func (m *PChannelRecoveryManager) dispatchMessage(ctx context.Context, retained message.RetainedImmutableMessage) error {
 	msg := retained.Message()
 	if funcutil.IsControlChannel(msg.VChannel()) && !msg.IsPChannelLevel() {
-		return
+		return nil
 	}
 	if m.shouldBroadcast(msg) {
-		m.observeBroadcastMessage(ctx, retained)
-		return
+		return m.observeBroadcastMessage(ctx, retained)
 	}
 	for {
 		module := m.moduleForMessage(msg)
 		if module == nil {
-			return
+			return nil
 		}
-		if !module.ObserveMessage(ctx, retained) {
+		observed, err := module.ObserveMessage(ctx, retained)
+		if err != nil {
+			return err
+		}
+		if !observed {
 			continue
 		}
 		m.markModuleUpdated(module)
-		return
+		return nil
 	}
 }
 
@@ -223,6 +272,14 @@ func (m *PChannelRecoveryManager) Module(vchannel string) *VChannelRecoveryModul
 	return module
 }
 
+// RequestPersistAllThrough drains replayed data before the first migration checkpoint.
+func (m *PChannelRecoveryManager) RequestPersistAllThrough(targetTimeTick uint64) {
+	m.modules.Range(func(_ string, module *VChannelRecoveryModule) bool {
+		module.RequestPersistThrough(targetTimeTick)
+		return true
+	})
+}
+
 // RequestPersistThrough schedules persistence for buffered data of one
 // VChannel through targetTimeTick.
 func (m *PChannelRecoveryManager) RequestPersistThrough(vchannel string, targetTimeTick uint64) {
@@ -254,7 +311,7 @@ func (m *PChannelRecoveryManager) Start() {
 		defer ticker.Stop()
 		for {
 			select {
-			case <-m.closeCh:
+			case <-m.closeCtx.Done():
 				return
 			case now := <-ticker.C:
 				maxAge := paramtable.Get().DataNodeCfg.SyncPeriod.GetAsDuration(time.Second)
@@ -269,10 +326,14 @@ func (m *PChannelRecoveryManager) Start() {
 
 func (m *PChannelRecoveryManager) Close() {
 	m.closeOnce.Do(func() {
-		m.modules.Range(func(_ string, module *VChannelRecoveryModule) bool { module.CloseQueryResources(); return true })
-		_ = m.queryTransformLogStream.Close()
-		m.queryDispatcher.Close()
-		close(m.closeCh)
+		m.closeCancel()
+		if m.queryDispatcher != nil {
+			m.modules.Range(func(_ string, module *VChannelRecoveryModule) bool { module.CloseQueryResources(); return true })
+			m.queryDispatcher.Close()
+		}
+		if m.queryTransformLogStream != nil {
+			_ = m.queryTransformLogStream.Close()
+		}
 	})
 	m.wg.Wait()
 }
@@ -284,16 +345,22 @@ func (m *PChannelRecoveryManager) shouldBroadcast(msg message.ImmutableMessage) 
 func (m *PChannelRecoveryManager) observeBroadcastMessage(
 	ctx context.Context,
 	retained message.RetainedImmutableMessage,
-) {
+) error {
+	var observeErr error
 	m.modules.Range(func(_ string, module *VChannelRecoveryModule) bool {
 		dispatch := retained.Clone()
-		observed := module.ObserveMessage(ctx, dispatch)
+		observed, err := module.ObserveMessage(ctx, dispatch)
 		dispatch.Release()
+		if err != nil {
+			observeErr = err
+			return false
+		}
 		if observed {
 			m.markModuleUpdated(module)
 		}
 		return true
 	})
+	return observeErr
 }
 
 func (m *PChannelRecoveryManager) moduleForMessage(
@@ -326,6 +393,8 @@ func (m *PChannelRecoveryManager) newModule(vchannel string) (*VChannelRecoveryM
 		},
 	}
 	module, err := newModuleFromOwnedRecoveryState(ModuleConfig{
+		QueryRetention:             m.config.QueryRetention,
+		QueryScheduler:             m.config.QueryScheduler,
 		QueryRuntimeModuleBuilders: m.config.QueryRuntimeModuleBuilders,
 		QueryViewLoadInfoProvider:  m.config.QueryViewLoadInfoProvider,
 		QueryStatsChunkManager:     m.config.QueryStatsChunkManager,
@@ -376,9 +445,8 @@ func (m *PChannelRecoveryManager) removeModule(module *VChannelRecoveryModule) {
 		delete(m.cleanupModules, module.vchannel)
 	}
 	m.dirtyMu.Unlock()
-	// Report the GC boundary to the summary: the dropped vchannel's cleanup
-	// snapshot is durable, so its records — staged or already chunked — may
-	// be released by retention GC.
+	// VChannelMeta deletion is durable and Summary retirement already completed.
+	// Remove the lifetime's retention entry and query barriers from Summary.
 	if m.config.SummaryManager != nil {
 		m.config.SummaryManager.AdvanceGCTimeTick(module.vchannel, walsummary.DroppedVChannelTimeTick)
 	}
@@ -485,7 +553,7 @@ func (m *PChannelRecoveryManager) AcquireStream(ctx context.Context, pchannel st
 	select {
 	case <-ctx.Done():
 		return nil, ctx.Err()
-	case <-m.closeCh:
+	case <-m.closeCtx.Done():
 		return nil, wal.ErrTransformLogVChannelUnavailable
 	default:
 	}
@@ -493,7 +561,7 @@ func (m *PChannelRecoveryManager) AcquireStream(ctx context.Context, pchannel st
 	go func() {
 		select {
 		case <-ctx.Done():
-		case <-m.closeCh:
+		case <-m.closeCtx.Done():
 		case <-stream.Done():
 		}
 		_ = stream.Close()

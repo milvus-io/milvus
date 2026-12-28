@@ -168,3 +168,27 @@ func TestStructFieldAlterKeys(t *testing.T) {
 	require.ErrorContains(t, ValidateStructFieldAlterKeys("struct field", "s", []string{common.WarmupVectorIndexKey}),
 		"warmup.vectorIndex can not be altered on struct field s")
 }
+
+func TestNormalizeExternalStructSubFieldMapping(t *testing.T) {
+	parent := &schemapb.StructArrayFieldSchema{Name: "items", ExternalField: "source"}
+	for _, input := range []string{"", "label", "source[label]"} {
+		got, err := NormalizeExternalStructSubFieldMapping(parent, "label", input, true)
+		require.NoError(t, err)
+		require.Equal(t, "source[label]", got)
+	}
+	for _, input := range []string{"", "source[label]"} {
+		got, err := NormalizeExternalStructSubFieldMapping(parent, "label", input, false)
+		require.NoError(t, err)
+		require.Equal(t, "source[label]", got)
+	}
+	_, err := NormalizeExternalStructSubFieldMapping(parent, "label", "label", false)
+	require.ErrorContains(t, err, "must map to")
+	for _, input := range []string{"renamed", "items[label]", "source[other]"} {
+		_, err := NormalizeExternalStructSubFieldMapping(parent, "label", input, true)
+		require.ErrorContains(t, err, "must map to")
+	}
+	parent.ExternalField = ""
+	got, err := NormalizeExternalStructSubFieldMapping(parent, "label", "", true)
+	require.NoError(t, err)
+	require.Equal(t, "items[label]", got)
+}

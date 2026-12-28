@@ -222,9 +222,9 @@ GenIndexParams(const milvus::index::IIndexReaderBase* reader,
         {index::families::kInverted, index::INVERTED_INDEX_TYPE},
         {index::families::kMarisa, index::MARISA_TRIE},
         {index::families::kFmIndex, index::FMINDEX_INDEX_TYPE},
+        {index::families::kBsi, index::BSI_INDEX_TYPE},
         {index::families::kNgram, index::NGRAM_INDEX_TYPE},
         {index::families::kRTree, index::RTREE_INDEX_TYPE},
-        {index::families::kJsonFlat, "JSON_FLAT"},
     };
     const auto found = scalar_types.find(family);
     AssertInfo(found != scalar_types.end(),

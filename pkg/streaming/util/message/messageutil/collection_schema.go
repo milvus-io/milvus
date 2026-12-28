@@ -46,7 +46,6 @@ func ApplyCollectionSchemaUpdates(current *schemapb.CollectionSchema, header *me
 			schema.StructArrayFields = next.GetStructArrayFields()
 			schema.Functions = next.GetFunctions()
 			schema.EnableDynamicField = next.GetEnableDynamicField()
-			schema.EnableNamespace = next.GetEnableNamespace()
 			schema.Version = next.GetVersion()
 			schema.FileResourceIds = next.GetFileResourceIds()
 			schema.ExternalSource = next.GetExternalSource()

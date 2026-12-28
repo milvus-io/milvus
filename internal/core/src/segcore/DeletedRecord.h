@@ -600,7 +600,7 @@ class DeletedRecord {
     // which segcore is not compiled with
     using EarliestDeleteIndex = std::unordered_map<Offset, Timestamp>;
     std::unique_ptr<EarliestDeleteIndex> earliest_delete_ts_;
-    int32_t sealed_row_count_;
+    int32_t sealed_row_count_{0};
     // used to remove duplicated deleted records for fast access
     BitsetType deleted_mask_;
 

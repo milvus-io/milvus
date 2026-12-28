@@ -20,10 +20,12 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/cockroachdb/errors"
 	clientv3 "go.etcd.io/etcd/client/v3"
+	"google.golang.org/grpc/connectivity"
 
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
@@ -85,6 +87,10 @@ func filterate(key string, filters ...Filter) (string, bool) {
 }
 
 type Manager struct {
+	startupMu        sync.Mutex
+	startupComplete  bool
+	startupCallbacks []func()
+
 	// snapshotMutex keeps source/overlay values and the spelling policy used
 	// by external reads in the same generation. Acquire it before a source
 	// lock; never retain it while refreshing sources or dispatching callbacks.
@@ -135,6 +141,7 @@ type Manager struct {
 
 	cacheMutex  sync.RWMutex
 	configCache map[string]any
+	cacheEpoch  atomic.Uint64
 	// configCache *typeutil.ConcurrentMap[string, interface{}]
 }
 
@@ -172,6 +179,14 @@ func (m *Manager) GetCachedValue(key string) (interface{}, bool) {
 	return value, ok
 }
 
+// CacheEpoch returns a monotonically increasing generation counter that is
+// incremented whenever cached configuration views are invalidated. Callers
+// maintaining derived read-only caches (e.g. knowhereConfig) can validate
+// snapshots with a lock-free epoch comparison.
+func (m *Manager) CacheEpoch() uint64 {
+	return m.cacheEpoch.Load()
+}
+
 func (m *Manager) CASCachedValue(key string, origin string, value interface{}) bool {
 	m.cacheMutex.Lock()
 	defer m.cacheMutex.Unlock()
@@ -195,6 +210,7 @@ func (m *Manager) EvictCachedValue(key string) {
 	defer m.cacheMutex.Unlock()
 	// cause param'value may rely on other params, so we need to evict all the cached value when config is changed
 	clear(m.configCache)
+	m.cacheEpoch.Add(1)
 }
 
 func (m *Manager) EvictCacheValueByFormat(keys ...string) {
@@ -205,6 +221,7 @@ func (m *Manager) EvictCacheValueByFormat(keys ...string) {
 	defer m.cacheMutex.Unlock()
 	// cause param'value may rely on other params, so we need to evict all the cached value when config is changed
 	clear(m.configCache)
+	m.cacheEpoch.Add(1)
 }
 
 func (m *Manager) GetConfig(key string) (string, string, error) {
@@ -212,13 +229,13 @@ func (m *Manager) GetConfig(key string) (string, string, error) {
 	v, ok := m.overlays.Get(realKey)
 	if ok {
 		if v == TombValue {
-			return "", "", errors.Wrap(ErrKeyNotFound, key) // fmt.Errorf("key not found %s", key)
+			return "", "", errors.WithMessage(ErrKeyNotFound, key)
 		}
 		return RuntimeSource, v, nil
 	}
 	sourceName, ok := m.keySourceMap.Get(realKey)
 	if !ok {
-		return "", "", errors.Wrap(ErrKeyNotFound, key) // fmt.Errorf("key not found: %s", key)
+		return "", "", errors.WithMessage(ErrKeyNotFound, key)
 	}
 	v, err := m.getConfigValueBySource(realKey, sourceName)
 	return sourceName, v, err
@@ -337,6 +354,7 @@ func (m *Manager) AddSource(source Source) error {
 // Update config at runtime, which can be called by others
 // The most used scenario is UT
 func (m *Manager) SetConfig(key, value string) {
+	defer m.EvictCachedValue(key)
 	m.snapshotMutex.Lock()
 	defer m.snapshotMutex.Unlock()
 	realKey := formatKey(key)
@@ -355,6 +373,7 @@ func (m *Manager) SetConfig(key, value string) {
 }
 
 func (m *Manager) SetMapConfig(key, value string) {
+	defer m.EvictCachedValue(key)
 	m.snapshotMutex.Lock()
 	defer m.snapshotMutex.Unlock()
 	// Learn the pairing, for the same reason isStoredKey treats an overlay as
@@ -404,6 +423,7 @@ func (m *Manager) overlayKeys(key string) []string {
 // DeleteConfig hides every spelling of this identity, including source values.
 // Raw getters retain the historical tombstones; effective views omit them.
 func (m *Manager) DeleteConfig(key string) {
+	defer m.EvictCachedValue(key)
 	m.snapshotMutex.Lock()
 	defer m.snapshotMutex.Unlock()
 	for _, stored := range m.overlayKeys(key) {
@@ -413,6 +433,7 @@ func (m *Manager) DeleteConfig(key string) {
 
 // ResetConfig removes runtime overrides through any alias and reveals sources.
 func (m *Manager) ResetConfig(key string) {
+	defer m.EvictCachedValue(key)
 	m.snapshotMutex.Lock()
 	defer m.snapshotMutex.Unlock()
 	for _, stored := range m.overlayKeys(key) {
@@ -423,6 +444,11 @@ func (m *Manager) ResetConfig(key string) {
 // Ignore any of update events, which means the config cannot auto refresh anymore
 func (m *Manager) ForbidUpdate(key string) {
 	m.forbiddenKeys.Insert(formatKey(key))
+}
+
+// AllowUpdate releases a provisional freeze when the startup snapshot disables it.
+func (m *Manager) AllowUpdate(key string) {
+	m.forbiddenKeys.Remove(formatKey(key))
 }
 
 // It cannot be changed after the first startup, except for operation and maintenance
@@ -458,7 +484,62 @@ func (m *Manager) pullSourceConfigs(source string) error {
 	}
 
 	m.snapshotMutex.Lock()
-	defer m.snapshotMutex.Unlock()
+	m.indexSourceConfigs(configSource, configs)
+	m.snapshotMutex.Unlock()
+	m.EvictCachedValue(source)
+	return nil
+}
+
+// OnStartupSnapshot initializes state from the current sources. Packages can
+// initialize before Run, so repeat the initialization once with the first
+// authoritative startup snapshot, in dependency (registration) order.
+func (m *Manager) OnStartupSnapshot(init func()) {
+	m.startupMu.Lock()
+	defer m.startupMu.Unlock()
+	init()
+	if !m.startupComplete {
+		m.startupCallbacks = append(m.startupCallbacks, init)
+	}
+}
+
+// LoadEtcdConfigsAtStartup completes the initial source load if etcd was
+// unreachable during package initialization. Index the full snapshot, even
+// for keys whose runtime update events are ignored.
+func (m *Manager) LoadEtcdConfigsAtStartup(ctx context.Context, source *EtcdSource) error {
+	// A lazy client keeps its own reconnect backoff across reads. Allow the
+	// startup retry to redial even after a long outage.
+	if conn := source.etcdCli.ActiveConnection(); conn != nil && conn.GetState() == connectivity.TransientFailure {
+		conn.ResetConnectBackoff()
+	}
+	if err := source.refreshConfigurationsWithOpts(ctx); err != nil {
+		return err
+	}
+	// A background refresh may have published a newer snapshot since the read.
+	source.updateMu.Lock()
+	defer source.updateMu.Unlock()
+	m.snapshotMutex.Lock()
+	m.indexSourceConfigs(source, source.currentConfigs)
+	m.keySourceMap.Range(func(key, indexedSource string) bool {
+		if _, present := source.currentConfigs[key]; !present && indexedSource == source.GetSourceName() {
+			m.restoreLowerPrioritySource(key, indexedSource)
+		}
+		return true
+	})
+	m.snapshotMutex.Unlock()
+	m.EvictCachedValue(source.GetSourceName())
+	m.startupMu.Lock()
+	defer m.startupMu.Unlock()
+	for _, init := range m.startupCallbacks {
+		init()
+	}
+	m.startupCallbacks = nil
+	m.startupComplete = true
+	return nil
+}
+
+// Caller holds snapshotMutex.
+func (m *Manager) indexSourceConfigs(configSource Source, configs map[string]string) {
+	source := configSource.GetSourceName()
 	sourcePriority := configSource.GetPriority()
 	m.rememberSourceSnapshot(configs, source)
 	for key := range configs {
@@ -479,8 +560,6 @@ func (m *Manager) pullSourceConfigs(source string) error {
 			m.keySourceMap.Insert(key, source)
 		}
 	}
-
-	return nil
 }
 
 func (m *Manager) getConfigValueBySource(configKey, sourceName string) (string, error) {
@@ -529,13 +608,7 @@ func (m *Manager) updateEvent(e *Event) error {
 				e.EventSource, sourceName))
 			return ErrIgnoreChange
 		} else if sourceName == e.EventSource {
-			// find less priority source or delete key
-			source := m.findNextBestSource(e.Key, sourceName)
-			if source == nil {
-				m.keySourceMap.Remove(e.Key)
-			} else {
-				m.keySourceMap.Insert(e.Key, source.GetSourceName())
-			}
+			m.restoreLowerPrioritySource(e.Key, sourceName)
 		}
 	}
 
@@ -571,11 +644,17 @@ func (m *Manager) OnEvent(event *Event) {
 		mlog.Info(context.TODO(), "ignore event for forbidden key", m.eventLogFields(event)...)
 		return
 	}
+	wasUpdated := event.HasUpdated
 	err := m.updateEvent(event)
 	if err != nil {
 		mlog.Warn(context.TODO(), "failed in updating event with error",
 			append(m.eventLogFields(event), mlog.Err(err))...)
 		return
+	}
+	if !wasUpdated {
+		// Invalidate derived snapshots before exact-key watchers run. The
+		// prefix handler clears the typed config cache after those watchers.
+		m.cacheEpoch.Add(1)
 	}
 
 	m.Dispatcher.Dispatch(event)
@@ -583,6 +662,14 @@ func (m *Manager) OnEvent(event *Event) {
 
 func (m *Manager) GetIdentifier() string {
 	return "Manager"
+}
+
+func (m *Manager) restoreLowerPrioritySource(key, removedSource string) {
+	if source := m.findNextBestSource(key, removedSource); source != nil {
+		m.keySourceMap.Insert(key, source.GetSourceName())
+	} else {
+		m.keySourceMap.Remove(key)
+	}
 }
 
 func (m *Manager) findNextBestSource(configKey string, sourceName string) Source {

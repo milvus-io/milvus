@@ -110,7 +110,8 @@ class TextIndex final : public IIndex,
               bool file_backed,
               size_t payload_bytes);
 
-    explicit TextIndex(std::shared_ptr<const TextIndexStorage> storage);
+    explicit TextIndex(std::shared_ptr<const TextIndexStorage> storage,
+                       Domain domain = Domain::Row);
     TextIndex(std::shared_ptr<cachinglayer::CacheSlot<TextIndexStorage>> slot,
               IndexMetadata metadata);
 
@@ -131,6 +132,7 @@ class TextIndex final : public IIndex,
     };
     std::variant<std::shared_ptr<const TextIndexStorage>, CachedStorage>
         storage_;
+    const Domain domain_;
 };
 
 class TextIndexReader final : public IIndexReaderBase,

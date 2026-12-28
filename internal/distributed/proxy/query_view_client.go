@@ -61,21 +61,31 @@ func (s *Server) closeViewQueryClient() {
 }
 
 func newDefaultProxyViewQueryClient(etcdCli *clientv3.Client, vchannelProvider resolver.CollectionVChannelProvider, loadInfoClient queryclient.LoadInfoClient) (queryclient.Client, func(), error) {
+	autoIndexEnabled := paramtable.Get().AutoIndexConfig.Enable.GetAsBool()
+	autoFilterEnabled := paramtable.Get().AutoIndexConfig.AutoFilterStrategyEnable.GetAsBool()
 	hook, err := optimizers.LoadQueryHook()
-	if err != nil && paramtable.Get().AutoIndexConfig.Enable.GetAsBool() {
+	if err != nil && (autoIndexEnabled || autoFilterEnabled) {
 		return nil, nil, err
 	}
 	closeHook := func() {}
-	if hook != nil {
-		if err := optimizers.InitQueryHook(hook); err != nil {
-			if paramtable.Get().AutoIndexConfig.Enable.GetAsBool() {
+	if loadedHook := hook; loadedHook != nil {
+		if err := optimizers.InitQueryHook(loadedHook); err != nil {
+			if autoIndexEnabled {
 				return nil, nil, err
 			}
-			// Match QueryNode: a disabled AutoIndex does not require a usable hook.
+			// Match QueryNode: a disabled AutoIndex does not require a usable tuning hook,
+			// while an InFilterQueryHook still tracks dynamic policy updates.
 			hook = nil
+			if optimizers.ActiveInFilterHook() != nil {
+				closeHook = optimizers.WatchQueryHook(context.TODO(), loadedHook, "queryViewClientHook")
+			}
 		} else {
-			closeHook = optimizers.WatchQueryHook(context.TODO(), hook, "queryViewClientHook")
+			closeHook = optimizers.WatchQueryHook(context.TODO(), loadedHook, "queryViewClientHook")
 		}
+	}
+	if autoFilterEnabled && optimizers.ActiveInFilterHook() == nil {
+		closeHook()
+		return nil, nil, merr.WrapErrServiceInternalMsg("autoFilterStrategy.enable requires an InFilterQueryHook plugin")
 	}
 	shardResolver := resolver.NewShardResolverImpl(vchannelProvider)
 	queryNodeClient := querynodehandler.NewClient(etcdCli)
@@ -87,8 +97,9 @@ func newDefaultProxyViewQueryClient(etcdCli *clientv3.Client, vchannelProvider r
 	)
 	client := queryclient.NewLegacyViewQueryClient(
 		queryclient.ViewQueryClientConfig{
-			LoadInfoClient: loadInfoClient,
-			QueryHook:      hook,
+			LoadInfoClient:   loadInfoClient,
+			QueryHook:        hook,
+			ReplicaSelection: proxyReplicaSelectionConfig(),
 		},
 		queryPlanClient,
 		queryServiceClient,
@@ -101,4 +112,20 @@ func newDefaultProxyViewQueryClient(etcdCli *clientv3.Client, vchannelProvider r
 		queryNodeClient.Close()
 	}
 	return client, closeFunc, nil
+}
+
+// proxyReplicaSelectionConfig samples live replica-selection and hedging
+// settings once per shard request, keeping outstanding attempts on their
+// captured mode.
+func proxyReplicaSelectionConfig() func() queryclient.ReplicaSelectionConfig {
+	p := &paramtable.Get().ProxyCfg
+	return func() queryclient.ReplicaSelectionConfig {
+		return queryclient.ReplicaSelectionConfig{
+			LatencyWeighted: p.ReplicaSelectionPolicy.GetValue() == "latency_weighted",
+			Decay:           p.LatencyWeightedDecay.GetAsDurationByParse(),
+			MinShare:        p.LatencyWeightedMinShare.GetAsFloat(),
+			HedgeEnabled:    p.HedgingEnabled.GetAsBool(),
+			HedgeMinDelay:   p.HedgingMinDelay.GetAsDurationByParse(),
+		}
+	}
 }

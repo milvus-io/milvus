@@ -18,9 +18,11 @@ package paramtable
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -30,6 +32,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/config"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/util/etcd"
+	"github.com/milvus-io/milvus/pkg/v3/util/fips"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
@@ -58,7 +61,7 @@ const (
 	DefaultMinioRegion                                   = ""
 	DefaultMinioUseVirtualHost                           = "false"
 	DefaultMinioRequestTimeout                           = "10000"
-	DefaultMinioMaxConnections                           = "100"
+	DefaultMinioMaxConnections                           = "250"
 )
 
 // Const of Global Config List
@@ -66,10 +69,18 @@ func globalConfigPrefixs() []string {
 	return []string{"metastore", "localStorage", "etcd", "tikv", "minio", "pulsar", "kafka", "rocksmq", "log", "grpc", "common", "quotaAndLimits", "trace", "queryView"}
 }
 
-// support read "milvus.yaml", "_test.yaml", "default.yaml", "user.yaml" as this order.
-// order: milvus.yaml < _test.yaml < default.yaml < user.yaml, do not change the order below.
-// Use _test.yaml only for test related purpose.
-var defaultYaml = []string{"milvus.yaml", "_test.yaml", "default.yaml", "user.yaml"}
+// TestConfigFile is the optional test profile shipped with Milvus.
+const TestConfigFile = "_test.yaml"
+
+// Later files override earlier ones. Deployment and user settings take precedence
+// over the optional test configuration shipped in the image.
+func defaultConfigFiles(useTestConfig bool) []string {
+	files := []string{"milvus.yaml"}
+	if useTestConfig {
+		files = append(files, TestConfigFile)
+	}
+	return append(files, "default.yaml", "user.yaml")
+}
 
 // BaseTable the basics of paramtable
 type BaseTable struct {
@@ -81,7 +92,8 @@ type BaseTable struct {
 	// enabled. It is injected into the config etcd source and shared with other
 	// etcd users (e.g. the version gate confirmator); it lives for the process
 	// lifetime and is never closed by the source.
-	etcdClient *clientv3.Client
+	etcdClient    *clientv3.Client
+	bootstrapEtcd *EtcdConfig
 }
 
 type baseTableConfig struct {
@@ -89,6 +101,7 @@ type baseTableConfig struct {
 	refreshInterval time.Duration
 	skipRemote      bool
 	skipEnv         bool
+	useTestConfig   bool
 	yamlFiles       []string
 }
 
@@ -118,16 +131,30 @@ func SkipEnv(skip bool) Option {
 	}
 }
 
-// NewBaseTableFromYamlOnly only used in migration tool.
-// Maybe we shouldn't limit the configDir internally.
+// NewBaseTableFromYamlOnly loads a single file from the configuration directory.
 func NewBaseTableFromYamlOnly(yaml string) *BaseTable {
 	return NewBaseTable(Files([]string{yaml}), SkipRemote(true), SkipEnv(true))
 }
 
+// LoadRequiredYAML loads one local configuration file and returns its
+// read or parse error to callers that must not fall back to built-in defaults.
+func LoadRequiredYAML(name string) (*BaseTable, error) {
+	dir := initConfPath()
+	manager := config.NewManager()
+	source := config.NewFileSource(&config.FileInfo{Files: []string{path.Join(dir, name)}})
+	if err := manager.AddSource(source); err != nil {
+		manager.Close()
+		return nil, err
+	}
+	return &BaseTable{mgr: manager, config: &baseTableConfig{configDir: dir}}, nil
+}
+
 func NewBaseTable(opts ...Option) *BaseTable {
+	useTestConfig := os.Getenv("MILVUS_ENABLE_TEST_CONFIG") == "true"
 	defaultConfig := &baseTableConfig{
 		configDir:       initConfPath(),
-		yamlFiles:       defaultYaml,
+		yamlFiles:       defaultConfigFiles(useTestConfig),
+		useTestConfig:   useTestConfig,
 		refreshInterval: defaultRefreshInterval,
 		skipRemote:      false,
 		skipEnv:         false,
@@ -153,6 +180,7 @@ func (bt *BaseTable) init() {
 	}
 
 	var err error
+	bt.bootstrapEtcd = nil
 	bt.mgr, err = config.Init()
 	if err != nil {
 		mlog.Error(context.TODO(), "failed to initialize config manager", mlog.Err(err))
@@ -172,7 +200,7 @@ func (bt *BaseTable) init() {
 		}
 	}
 	if !bt.config.skipRemote {
-		bt.initConfigsFromRemote()
+		_ = bt.initConfigsFromRemote(context.Background())
 	}
 }
 
@@ -199,39 +227,50 @@ func (bt *BaseTable) initConfigsFromLocal() {
 	if err != nil {
 		mlog.Warn(context.TODO(), "init baseTable with file failed", mlog.Strings("configFile", bt.config.yamlFiles),
 			mlog.String("error", config.RedactedValue))
-		return
+		if bt.config.useTestConfig && slices.Contains(files, path.Join(bt.config.configDir, TestConfigFile)) {
+			// The files publish as one source. A failure in any layer drops the test overrides.
+			// Parser errors can include configuration values, so keep the startup diagnostic safe.
+			panic("failed to load local configuration including _test.yaml")
+		}
 	}
 }
 
-func (bt *BaseTable) initConfigsFromRemote() {
+// Tests replace these to observe a rejected FIPS check.
+var (
+	requireGoFIPS = fips.RequireGoModule
+	exitProcess   = os.Exit
+)
+
+func (bt *BaseTable) initConfigsFromRemote(ctx context.Context) error {
+	// Package-level paramtable.Get() calls reach this point before the startup
+	// check in cmd/milvus runs, and the etcd connection opened here is the
+	// process's first. A MILVUS_FIPS_ENABLED=ON build must not open it outside
+	// Go FIPS 140-3 mode.
+	if err := requireGoFIPS(); err != nil {
+		fmt.Fprintln(os.Stderr, "Milvus cannot start:", err)
+		exitProcess(1)
+		return err
+	}
 	refreshInterval := bt.config.refreshInterval
-	etcdConfig := EtcdConfig{}
-	etcdConfig.Init(bt)
-	etcdConfig.Endpoints.PanicIfEmpty = false
-	etcdConfig.RootPath.PanicIfEmpty = false
+	if bt.bootstrapEtcd == nil {
+		bt.bootstrapEtcd = &EtcdConfig{}
+		bt.bootstrapEtcd.Init(bt)
+		bt.bootstrapEtcd.Endpoints.PanicIfEmpty = false
+		bt.bootstrapEtcd.RootPath.PanicIfEmpty = false
+	}
+	etcdConfig := bt.bootstrapEtcd
 	if etcdConfig.Endpoints.GetValue() == "" {
-		return
+		return nil
 	}
 	if etcdConfig.UseEmbedEtcd.GetAsBool() && !etcd.HasServer() {
-		return
+		return nil
 	}
-	etcdCli, err := etcd.CreateEtcdClient(
-		etcdConfig.UseEmbedEtcd.GetAsBool(),
-		etcdConfig.EtcdEnableAuth.GetAsBool(),
-		etcdConfig.EtcdAuthUserName.GetValue(),
-		etcdConfig.EtcdAuthPassword.GetValue(),
-		etcdConfig.EtcdUseSSL.GetAsBool(),
-		etcdConfig.Endpoints.GetAsStrings(),
-		etcdConfig.EtcdTLSCert.GetValue(),
-		etcdConfig.EtcdTLSKey.GetValue(),
-		etcdConfig.EtcdTLSCACert.GetValue(),
-		etcdConfig.EtcdTLSMinVersion.GetValue(),
-		etcd.WithDialTimeout(etcdConfig.DialTimeout.GetAsDuration(time.Millisecond)))
+	etcdCli, err := etcdConfig.NewClient(ctx)
 	if err != nil {
 		// TLS and dial errors can contain protected paths, endpoints, or
 		// transport settings. Keep those details in the in-process error only.
-		mlog.Warn(context.TODO(), "init with etcd client failed", mlog.String("error", config.RedactedValue))
-		return
+		mlog.Warn(ctx, "init with etcd client failed", mlog.String("errorCategory", etcd.StartupErrorCategory(err)))
+		return err
 	}
 	bt.etcdClient = etcdCli
 
@@ -241,11 +280,33 @@ func (bt *BaseTable) initConfigsFromRemote() {
 	}
 	s, err := config.NewEtcdSource(etcdCli, info)
 	if err != nil {
-		mlog.Info(context.TODO(), "init with etcd failed", mlog.Err(err))
-		return
+		mlog.Info(ctx, "init with etcd failed", mlog.Err(err))
+		return err
 	}
-	bt.mgr.AddSource(s)
+	err = bt.mgr.AddSource(s)
 	s.SetEventHandler(bt.mgr)
+	return err
+}
+
+// WaitForRemoteConfig loads a real snapshot before components select a WAL or
+// register sessions. clientv3.New can succeed without contacting etcd.
+func (bt *BaseTable) WaitForRemoteConfig(ctx context.Context) error {
+	if bt.config.skipRemote {
+		return nil
+	}
+	return etcd.RetryAtStartup(ctx, func() error {
+		source, ok := bt.mgr.GetEtcdSource()
+		if !ok {
+			if err := bt.initConfigsFromRemote(ctx); err != nil {
+				return err
+			}
+			source, ok = bt.mgr.GetEtcdSource()
+			if !ok { // No remote source configured, or embedded etcd has yet to start.
+				return nil
+			}
+		}
+		return bt.mgr.LoadEtcdConfigsAtStartup(ctx, source)
+	})
 }
 
 // GetConfigDir returns the config directory

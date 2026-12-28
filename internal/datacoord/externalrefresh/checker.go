@@ -534,11 +534,16 @@ func (c *externalCollectionRefreshChecker) finishPublishedJob(job *datapb.Extern
 		job = c.refreshMeta.GetJob(job.GetJobId())
 	}
 	waitingForIndex := c.indexWaitEnabled() && !c.indexWaitDone(job)
-	if err := c.publishJobInfo(c.ctx, job); err != nil {
-		mlog.Info(c.ctx, "external refresh publication pending", mlog.FieldJobID(job.GetJobId()), mlog.Err(err))
+	publicationErr := c.publishJobInfo(c.ctx, job)
+	groupReady := c.groupPublicationReady(job)
+	if publicationErr != nil {
+		mlog.Info(c.ctx, "external refresh publication pending", mlog.FieldJobID(job.GetJobId()), mlog.Err(publicationErr))
 		return
 	}
-	if waitingForIndex {
+	// Publishing source/spec and refreshing the current view can succeed while
+	// the newly registered members are still private. Completion must join the
+	// group as well; otherwise a later load and row statistics see an empty base.
+	if !groupReady || waitingForIndex {
 		return
 	}
 	c.finishAppliedJob(job)

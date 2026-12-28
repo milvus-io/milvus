@@ -76,9 +76,9 @@ func NewColumnFloatVector(fieldName string, dim int, data [][]float32) *ColumnFl
 func (c *ColumnFloatVector) AppendValue(i interface{}) error {
 	switch vector := i.(type) {
 	case entity.FloatVector:
-		c.values = append(c.values, vector)
+		c.appendValue(vector)
 	case []float32:
-		c.values = append(c.values, vector)
+		c.appendValue(vector)
 	default:
 		return errors.Newf("unexpected append value type %T, field type %v", vector, c.fieldType)
 	}
@@ -109,9 +109,9 @@ func NewColumnBinaryVector(fieldName string, dim int, data [][]byte) *ColumnBina
 func (c *ColumnBinaryVector) AppendValue(i interface{}) error {
 	switch vector := i.(type) {
 	case entity.BinaryVector:
-		c.values = append(c.values, vector)
+		c.appendValue(vector)
 	case []byte:
-		c.values = append(c.values, vector)
+		c.appendValue(vector)
 	default:
 		return errors.Newf("unexpected append value type %T, field type %v", vector, c.fieldType)
 	}
@@ -150,13 +150,13 @@ func NewColumnFloat16VectorFromFp32Vector(fieldName string, dim int, data [][]fl
 func (c *ColumnFloat16Vector) AppendValue(i interface{}) error {
 	switch vector := i.(type) {
 	case entity.Float16Vector:
-		c.values = append(c.values, vector)
+		c.appendValue(vector)
 	case []byte:
-		c.values = append(c.values, vector)
+		c.appendValue(vector)
 	case entity.FloatVector:
-		c.values = append(c.values, vector.ToFloat16Vector())
+		c.appendValue(vector.ToFloat16Vector())
 	case []float32:
-		c.values = append(c.values, entity.FloatVector(vector).ToFloat16Vector())
+		c.appendValue(entity.FloatVector(vector).ToFloat16Vector())
 	default:
 		return errors.Newf("unexpected append value type %T, field type %v", vector, c.fieldType)
 	}
@@ -195,13 +195,13 @@ func NewColumnBFloat16VectorFromFp32Vector(fieldName string, dim int, data [][]f
 func (c *ColumnBFloat16Vector) AppendValue(i interface{}) error {
 	switch vector := i.(type) {
 	case entity.BFloat16Vector:
-		c.values = append(c.values, vector)
+		c.appendValue(vector)
 	case []byte:
-		c.values = append(c.values, vector)
+		c.appendValue(vector)
 	case entity.FloatVector:
-		c.values = append(c.values, vector.ToBFloat16Vector())
+		c.appendValue(vector.ToBFloat16Vector())
 	case []float32:
-		c.values = append(c.values, entity.FloatVector(vector).ToBFloat16Vector())
+		c.appendValue(entity.FloatVector(vector).ToBFloat16Vector())
 	default:
 		return errors.Newf("unexpected append value type %T, field type %v", vector, c.fieldType)
 	}
@@ -232,9 +232,9 @@ func NewColumnInt8Vector(fieldName string, dim int, data [][]int8) *ColumnInt8Ve
 func (c *ColumnInt8Vector) AppendValue(i interface{}) error {
 	switch vector := i.(type) {
 	case entity.Int8Vector:
-		c.values = append(c.values, vector)
+		c.appendValue(vector)
 	case []int8:
-		c.values = append(c.values, vector)
+		c.appendValue(vector)
 	default:
 		return errors.Newf("unexpected append value type %T, field type %v", vector, c.fieldType)
 	}

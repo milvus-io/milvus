@@ -23,6 +23,7 @@ type ResourceGroupStatePublisher interface {
 type nodeFacts struct {
 	label    string
 	stopping bool
+	down     bool
 }
 
 // QueryNodePublisher joins node facts with RG assignments on publication.
@@ -79,8 +80,25 @@ func (p *QueryNodePublisher) onNode(id int64, info *qnmanager.NodeInfo) {
 	if info == nil {
 		delete(p.facts, id)
 	} else {
-		p.facts[id] = nodeFacts{label: info.ServerLabels[sessionutil.LabelResourceGroup], stopping: info.Stopping}
+		facts := p.facts[id]
+		facts.label = info.ServerLabels[sessionutil.LabelResourceGroup]
+		facts.stopping = info.Stopping
+		p.facts[id] = facts
 	}
+	p.publishLocked(id)
+}
+
+// PublishNodeDown invalidates a known session before QueryCoord removes its
+// resource group membership. Resolver removal clears the invalidation.
+func (p *QueryNodePublisher) PublishNodeDown(id int64) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	facts, exists := p.facts[id]
+	if !exists || facts.down {
+		return
+	}
+	facts.down = true
+	p.facts[id] = facts
 	p.publishLocked(id)
 }
 
@@ -123,7 +141,8 @@ func (p *QueryNodePublisher) publishLocked(id int64) {
 		}
 	}
 	var next *api.NodeInfo
-	if exists && rg != "" {
+	// A Worker QN can still serve an UpView after leaving its resource group.
+	if exists && !facts.down {
 		next = &api.NodeInfo{NodeID: id, Alive: true, Stopping: facts.stopping, ResourceGroup: rg}
 	}
 	old := p.published[id]

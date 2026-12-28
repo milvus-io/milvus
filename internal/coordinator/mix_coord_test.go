@@ -37,10 +37,13 @@ import (
 	"github.com/milvus-io/milvus/internal/metacache"
 	"github.com/milvus-io/milvus/internal/querycoordv2"
 	"github.com/milvus-io/milvus/internal/rootcoord"
+	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster"
+	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/broadcast"
 	"github.com/milvus-io/milvus/internal/util/dependency"
 	kvfactory "github.com/milvus-io/milvus/internal/util/dependency/kv"
 	"github.com/milvus-io/milvus/internal/util/pathutil"
 	"github.com/milvus-io/milvus/internal/util/sessionutil"
+	"github.com/milvus-io/milvus/internal/util/streamingutil/cchannel"
 	"github.com/milvus-io/milvus/internal/util/testutil"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
@@ -126,6 +129,11 @@ func TestMixcoord_EnableActiveStandby(t *testing.T) {
 		Params.EtcdCfg.EtcdTLSMinVersion.GetValue())
 	assert.NoError(t, err)
 	defer etcdCli.Close()
+	metaKV, closeMetaKV, err := kvfactory.OpenMetaKV()
+	require.NoError(t, err)
+	defer closeMetaKV()
+	stopCChannel := cchannel.Register(ctx, metaKV)
+	defer stopCChannel()
 	core, err := NewMixCoordServer(ctx, coreFactory)
 	core.SetEtcdClient(etcdCli)
 	assert.NoError(t, err)
@@ -279,6 +287,19 @@ func TestMixCoordDropCollectionDataView(t *testing.T) {
 	})
 }
 
+func TestMixCoordDataViewRecoveryFailure(t *testing.T) {
+	mockey.PatchConvey("missing ACK version prevents GC startup", t, func() {
+		coord := &mixCoordImpl{ctx: t.Context(), datacoordServer: &datacoord.Server{}, queryCoordServer: &querycoordv2.Server{}}
+		mockey.Mock((*datacoord.Server).Init).Return(nil).Build()
+		mockey.Mock(broadcast.AttachDataViews).Return(merr.ErrDataIntegrity).Build()
+		queryInit := mockey.Mock((*querycoordv2.Server).Init).Return(nil).Build()
+		start := mockey.Mock((*datacoord.Server).Start).Return(nil).Build()
+		require.ErrorIs(t, coord.initDataAndQueryCoord(), merr.ErrDataIntegrity)
+		require.Zero(t, queryInit.Times())
+		require.Zero(t, start.Times())
+	})
+}
+
 func TestMixCoordInitializesBeforeStartingDataAndQueryCoord(t *testing.T) {
 	mockey.PatchConvey("initialize both coordinators before starting background workers", t, func() {
 		dataCoord := &datacoord.Server{}
@@ -295,25 +316,31 @@ func TestMixCoordInitializesBeforeStartingDataAndQueryCoord(t *testing.T) {
 			initialized.Add(1)
 			return nil
 		}).Build()
+		mockey.Mock(broadcast.AttachDataViews).To(func(_ context.Context, source broadcaster.DataViewSource) error {
+			assert.NotNil(t, source.Refresh)
+			assert.EqualValues(t, 1, initialized.Load())
+			initialized.Add(1)
+			return nil
+		}).Build()
 		mockey.Mock((*querycoordv2.Server).Init).To(func() error {
 			initialized.Add(1)
 			return nil
 		}).Build()
 		mockey.Mock((*datacoord.Server).Start).To(func() error {
-			if initialized.Load() != 2 {
+			if initialized.Load() != 3 {
 				startedTooEarly.Store(true)
 			}
 			return nil
 		}).Build()
 		mockey.Mock((*querycoordv2.Server).Start).To(func() error {
-			if initialized.Load() != 2 {
+			if initialized.Load() != 3 {
 				startedTooEarly.Store(true)
 			}
 			return nil
 		}).Build()
 
 		assert.NoError(t, coord.initDataAndQueryCoord())
-		assert.Equal(t, int32(2), initialized.Load())
+		assert.Equal(t, int32(3), initialized.Load())
 		assert.False(t, startedTooEarly.Load())
 	})
 }

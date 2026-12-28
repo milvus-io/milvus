@@ -681,6 +681,34 @@ func Test_IndexEngineVersionManager_ResolveVecIndexVersion(t *testing.T) {
 func Test_IndexEngineVersionManager_ResolveScalarIndexVersion(t *testing.T) {
 	paramtable.Init()
 
+	t.Run("row-blocked STL_SORT requires an explicit target", func(t *testing.T) {
+		m := NewIndexEngineVersionManager()
+		m.AddNode(&sessionutil.Session{
+			SessionRaw: sessionutil.SessionRaw{
+				ServerID: 1,
+				ScalarIndexEngineVersion: sessionutil.IndexEngineVersion{
+					CurrentIndexVersion: common.CurrentScalarIndexEngineVersion,
+					MaximumIndexVersion: common.MaximumScalarIndexEngineVersion,
+				},
+			},
+		})
+		target := &Params.DataCoordCfg.TargetScalarIndexVersion
+		original := target.SwapTempValue("-1")
+		defer target.SwapTempValue(original)
+
+		assert.Equal(t, int32(6), m.ResolveScalarIndexVersion())
+		target.SwapTempValue("7")
+		assert.Equal(t, int32(7), m.ResolveScalarIndexVersion())
+
+		m.AddNode(&sessionutil.Session{
+			SessionRaw: sessionutil.SessionRaw{
+				ServerID:                 2,
+				ScalarIndexEngineVersion: sessionutil.IndexEngineVersion{CurrentIndexVersion: 6},
+			},
+		})
+		assert.Equal(t, int32(6), m.ResolveScalarIndexVersion())
+	})
+
 	t.Run("no target override", func(t *testing.T) {
 		m := NewIndexEngineVersionManager()
 		m.AddNode(&sessionutil.Session{
@@ -942,17 +970,17 @@ func TestEmptySessionSetBoundsAnOverrideByThisBinary(t *testing.T) {
 	loadableVec := max(info.CurrentIndexVersion, info.MaxIndexVersion)
 	assert.Equal(t, loadableVec, m.GetMaximumIndexEngineVersion(),
 		"with no session the ceiling is the highest version this image can load")
-	assert.Equal(t, common.CurrentScalarIndexEngineVersion, m.GetMaximumScalarIndexEngineVersion())
+	assert.Equal(t, common.MaximumScalarIndexEngineVersion, m.GetMaximumScalarIndexEngineVersion())
 
 	p.Save(Params.DataCoordCfg.TargetVecIndexVersion.Key, strconv.Itoa(int(loadableVec)+5))
 	defer p.Reset(Params.DataCoordCfg.TargetVecIndexVersion.Key)
 	p.Save(Params.DataCoordCfg.TargetScalarIndexVersion.Key,
-		strconv.Itoa(int(common.CurrentScalarIndexEngineVersion)+5))
+		strconv.Itoa(int(common.MaximumScalarIndexEngineVersion)+5))
 	defer p.Reset(Params.DataCoordCfg.TargetScalarIndexVersion.Key)
 
 	assert.Equal(t, loadableVec, m.ResolveVecIndexVersion(),
 		"an override above what this image can load must be clamped to it")
-	assert.Equal(t, common.CurrentScalarIndexEngineVersion, m.ResolveScalarIndexVersion())
+	assert.Equal(t, common.MaximumScalarIndexEngineVersion, m.ResolveScalarIndexVersion())
 }
 
 // An override BELOW the bound is untouched: the clamp is a ceiling, not a

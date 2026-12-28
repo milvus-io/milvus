@@ -21,6 +21,7 @@ package failpoint
 const (
 	BeforeIdempotencyAppend = "github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/idempotency/beforeIdempotencyAppend"
 	AfterIdempotencyAppend  = "github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/idempotency/afterIdempotencyAppend"
+	AfterTxnBodyAppend      = "github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/idempotency/afterTxnBodyAppend"
 )
 
 // Config selects one request and, optionally, one shard. Each point fires once

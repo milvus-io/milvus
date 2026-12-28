@@ -118,7 +118,26 @@ AddTextCase(IndexTestCases& cases,
 
 void
 AddStandardEnglishCases(IndexTestCases& cases) {
+    using namespace std::string_literals;
     constexpr auto dataset = "TextEnglishNullable";
+    AddTextCase(cases,
+                "MatchEmbeddedNul",
+                dataset,
+                {TextQueryKind::Match, "basketball\0swimming"s, 2},
+                {8},
+                kStandardAnalyzer);
+    AddTextCase(cases,
+                "PhraseEmbeddedNul",
+                dataset,
+                {TextQueryKind::Phrase, "football\0swimming"s, 0},
+                {11},
+                kStandardAnalyzer);
+    AddTextCase(cases,
+                "FuzzyLeadingNul",
+                dataset,
+                {TextQueryKind::Fuzzy, "\0footbal"s, 1},
+                {0, 2, 9, 11},
+                kStandardAnalyzer);
     AddTextCase(cases,
                 "MatchFootballMin1",
                 dataset,

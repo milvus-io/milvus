@@ -242,7 +242,6 @@ func TestFieldNameErrorClassification(t *testing.T) {
 				} else {
 					schema.Fields = append(schema.Fields, &schemapb.FieldSchema{Name: name, DataType: schemapb.DataType_Int64})
 				}
-				requireKeywordValidationForTest(t, validateReservedFieldNames(schema), true)
 				requireKeywordValidationForTest(t, createKeywordSchemaForTest(t, schema), true)
 			}
 		})

@@ -35,7 +35,17 @@ var messageTypePropertiesMap = map[MessageType]MessageTypeProperties{
 		CipherEnabled:  true,
 		DMLMessageType: true,
 	},
+	MessageTypeUpsert: {
+		LogLevel:       mlog.DebugLevel,
+		CipherEnabled:  true,
+		DMLMessageType: true,
+	},
 	MessageTypeDelete: {
+		LogLevel:       mlog.DebugLevel,
+		CipherEnabled:  true,
+		DMLMessageType: true,
+	},
+	MessageTypeUpdate: {
 		LogLevel:       mlog.DebugLevel,
 		CipherEnabled:  true,
 		DMLMessageType: true,
@@ -63,6 +73,10 @@ var messageTypePropertiesMap = map[MessageType]MessageTypeProperties{
 	MessageTypeRollbackImport: {
 		ExclusiveRequired: true,
 	},
+	// Split phase changes must serialize against DML and transaction commits.
+	MessageTypePrepareShardSplit:   {ExclusiveRequired: true},
+	MessageTypeSwitchShardSplit:    {ExclusiveRequired: true},
+	MessageTypeRetireSplitSource:   {ExclusiveRequired: true},
 	MessageTypeBatchUpdateManifest: {},
 	MessageTypeCreateSegment: {
 		SelfControlled: true,
@@ -126,11 +140,18 @@ var messageTypePropertiesMap = map[MessageType]MessageTypeProperties{
 	MessageTypeDropResourceGroup:   {},
 	MessageTypeAddFileResource:     {},
 	MessageTypeRemoveFileResource:  {},
-	MessageTypeCreateIndex:         {},
-	MessageTypeAlterIndex:          {},
-	MessageTypeDropIndex:           {},
-	MessageTypeAlterRLSMetadata:    {},
-	MessageTypeDropRLSMetadata:     {},
+	// The control-channel copy of an index message takes the shared lock, so
+	// the exclusive lock applies only to the copies on the data vchannels.
+	// Only a primary key index message goes to the data vchannels.
+	MessageTypeCreateIndex: {
+		ExclusiveRequired: true,
+	},
+	MessageTypeAlterIndex: {},
+	MessageTypeDropIndex: {
+		ExclusiveRequired: true,
+	},
+	MessageTypeAlterRLSMetadata: {},
+	MessageTypeDropRLSMetadata:  {},
 	MessageTypeFlushAll: {
 		ExclusiveRequired: true,
 	},

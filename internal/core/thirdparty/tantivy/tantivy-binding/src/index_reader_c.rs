@@ -3,10 +3,9 @@ use std::ffi::{c_char, c_void, CStr};
 use crate::{
     array::RustResult,
     convert_to_rust_slice, cstr_to_str,
-    data_type::JsonExistValueType,
     index_reader::IndexReaderWrapper,
     ptr_to_str,
-    util::{create_binding, free_binding},
+    util::{create_binding, free_binding, input_text},
     util_c::tantivy_index_exist,
 };
 
@@ -139,22 +138,8 @@ unsafe fn keyword_spans<'a>(
     terms
         .iter()
         .zip(lengths)
-        .map(|(&term, &length)| keyword_span(term, length))
+        .map(|(&term, &length)| input_text(term, length))
         .collect()
-}
-
-unsafe fn keyword_span<'a>(term: *const c_char, length: usize) -> crate::error::Result<&'a str> {
-    use crate::error::TantivyBindingError;
-    if length == 0 {
-        return Ok("");
-    }
-    if term.is_null() {
-        return Err(TantivyBindingError::InvalidArgument(
-            "null keyword span".into(),
-        ));
-    }
-    std::str::from_utf8(std::slice::from_raw_parts(term as *const u8, length))
-        .map_err(|error| TantivyBindingError::InvalidArgument(error.to_string()))
 }
 
 #[no_mangle]
@@ -174,7 +159,7 @@ pub extern "C" fn tantivy_term_query_keyword_i64_with_len(
     term_len: usize,
 ) -> RustResult {
     let real = ptr as *mut IndexReaderWrapper;
-    let term = match unsafe { keyword_span(term, term_len) } {
+    let term = match unsafe { input_text(term, term_len) } {
         Ok(value) => value,
         Err(error) => return RustResult::from_binding_error(&error),
     };
@@ -347,7 +332,7 @@ pub extern "C" fn tantivy_lower_bound_range_query_keyword_with_len(
     bitset: *mut c_void,
 ) -> RustResult {
     let real = ptr as *mut IndexReaderWrapper;
-    let lower_bound = match unsafe { keyword_span(lower_bound, lower_bound_len) } {
+    let lower_bound = match unsafe { input_text(lower_bound, lower_bound_len) } {
         Ok(value) => value,
         Err(error) => return RustResult::from_binding_error(&error),
     };
@@ -383,7 +368,7 @@ pub extern "C" fn tantivy_upper_bound_range_query_keyword_with_len(
     bitset: *mut c_void,
 ) -> RustResult {
     let real = ptr as *mut IndexReaderWrapper;
-    let upper_bound = match unsafe { keyword_span(upper_bound, upper_bound_len) } {
+    let upper_bound = match unsafe { input_text(upper_bound, upper_bound_len) } {
         Ok(value) => value,
         Err(error) => return RustResult::from_binding_error(&error),
     };
@@ -425,11 +410,11 @@ pub extern "C" fn tantivy_range_query_keyword_with_len(
     bitset: *mut c_void,
 ) -> RustResult {
     let real = ptr as *mut IndexReaderWrapper;
-    let lower_bound = match unsafe { keyword_span(lower_bound, lower_bound_len) } {
+    let lower_bound = match unsafe { input_text(lower_bound, lower_bound_len) } {
         Ok(value) => value,
         Err(error) => return RustResult::from_binding_error(&error),
     };
-    let upper_bound = match unsafe { keyword_span(upper_bound, upper_bound_len) } {
+    let upper_bound = match unsafe { input_text(upper_bound, upper_bound_len) } {
         Ok(value) => value,
         Err(error) => return RustResult::from_binding_error(&error),
     };
@@ -477,441 +462,6 @@ pub extern "C" fn tantivy_regex_match_query(
             .regex_match_query(matcher_ctx, matcher, bitset)
             .into()
     }
-}
-
-// -------------------------json query--------------------
-#[no_mangle]
-pub extern "C" fn tantivy_json_term_query_i64(
-    ptr: *mut c_void,
-    json_path: *const c_char,
-    term: i64,
-    bitset: *mut c_void,
-) -> RustResult {
-    let real = ptr as *mut IndexReaderWrapper;
-    let json_path = cstr_to_str!(json_path);
-    unsafe { (*real).json_term_query_i64(json_path, term, bitset).into() }
-}
-
-#[no_mangle]
-pub extern "C" fn tantivy_json_term_query_u64(
-    ptr: *mut c_void,
-    json_path: *const c_char,
-    term: u64,
-    bitset: *mut c_void,
-) -> RustResult {
-    let real = ptr as *mut IndexReaderWrapper;
-    let json_path = cstr_to_str!(json_path);
-    unsafe { (*real).json_term_query_u64(json_path, term, bitset).into() }
-}
-
-#[no_mangle]
-pub extern "C" fn tantivy_json_term_query_f64(
-    ptr: *mut c_void,
-    json_path: *const c_char,
-    term: f64,
-    bitset: *mut c_void,
-) -> RustResult {
-    let real = ptr as *mut IndexReaderWrapper;
-    let json_path = cstr_to_str!(json_path);
-    unsafe { (*real).json_term_query_f64(json_path, term, bitset).into() }
-}
-
-#[no_mangle]
-pub extern "C" fn tantivy_json_term_query_bool(
-    ptr: *mut c_void,
-    json_path: *const c_char,
-    term: bool,
-    bitset: *mut c_void,
-) -> RustResult {
-    let real = ptr as *mut IndexReaderWrapper;
-    let json_path = cstr_to_str!(json_path);
-    unsafe { (*real).json_term_query_bool(json_path, term, bitset).into() }
-}
-
-#[no_mangle]
-pub extern "C" fn tantivy_json_term_query_keyword(
-    ptr: *mut c_void,
-    json_path: *const c_char,
-    term: *const c_char,
-    bitset: *mut c_void,
-) -> RustResult {
-    let real = ptr as *mut IndexReaderWrapper;
-    let json_path = cstr_to_str!(json_path);
-    let term = cstr_to_str!(term);
-    unsafe {
-        (*real)
-            .json_term_query_keyword(json_path, term, bitset)
-            .into()
-    }
-}
-
-#[no_mangle]
-pub extern "C" fn tantivy_json_term_query_keyword_with_len(
-    ptr: *mut c_void,
-    json_path: *const c_char,
-    term: *const c_char,
-    length: usize,
-    bitset: *mut c_void,
-) -> RustResult {
-    let json_path = cstr_to_str!(json_path);
-    let term = match unsafe { keyword_span(term, length) } {
-        Ok(term) => term,
-        Err(error) => return RustResult::from_binding_error(&error),
-    };
-    unsafe {
-        (*(ptr as *mut IndexReaderWrapper))
-            .json_term_query_keyword(json_path, term, bitset)
-            .into()
-    }
-}
-
-// Batch JSON terms queries
-#[no_mangle]
-pub extern "C" fn tantivy_json_terms_query_i64(
-    ptr: *mut c_void,
-    json_path: *const c_char,
-    terms: *const i64,
-    len: usize,
-    bitset: *mut c_void,
-) -> RustResult {
-    let real = ptr as *mut IndexReaderWrapper;
-    let json_path = cstr_to_str!(json_path);
-    let terms = unsafe { convert_to_rust_slice!(terms, len) };
-    unsafe {
-        (*real)
-            .json_terms_query_i64(json_path, terms, bitset)
-            .into()
-    }
-}
-
-#[no_mangle]
-pub extern "C" fn tantivy_json_terms_query_u64(
-    ptr: *mut c_void,
-    json_path: *const c_char,
-    terms: *const u64,
-    len: usize,
-    bitset: *mut c_void,
-) -> RustResult {
-    let real = ptr as *mut IndexReaderWrapper;
-    let json_path = cstr_to_str!(json_path);
-    let terms = unsafe { convert_to_rust_slice!(terms, len) };
-    unsafe {
-        (*real)
-            .json_terms_query_u64(json_path, terms, bitset)
-            .into()
-    }
-}
-
-#[no_mangle]
-pub extern "C" fn tantivy_json_terms_query_f64(
-    ptr: *mut c_void,
-    json_path: *const c_char,
-    terms: *const f64,
-    len: usize,
-    bitset: *mut c_void,
-) -> RustResult {
-    let real = ptr as *mut IndexReaderWrapper;
-    let json_path = cstr_to_str!(json_path);
-    let terms = unsafe { convert_to_rust_slice!(terms, len) };
-    unsafe {
-        (*real)
-            .json_terms_query_f64(json_path, terms, bitset)
-            .into()
-    }
-}
-
-#[no_mangle]
-pub extern "C" fn tantivy_json_terms_query_bool(
-    ptr: *mut c_void,
-    json_path: *const c_char,
-    terms: *const bool,
-    len: usize,
-    bitset: *mut c_void,
-) -> RustResult {
-    let real = ptr as *mut IndexReaderWrapper;
-    let json_path = cstr_to_str!(json_path);
-    let terms = unsafe { convert_to_rust_slice!(terms, len) };
-    unsafe {
-        (*real)
-            .json_terms_query_bool(json_path, terms, bitset)
-            .into()
-    }
-}
-
-#[no_mangle]
-pub extern "C" fn tantivy_json_terms_query_keyword(
-    ptr: *mut c_void,
-    json_path: *const c_char,
-    terms: *const *const c_char,
-    len: usize,
-    bitset: *mut c_void,
-) -> RustResult {
-    let real = ptr as *mut IndexReaderWrapper;
-    let json_path = cstr_to_str!(json_path);
-    let terms = unsafe { convert_to_rust_slice!(terms, len) };
-    unsafe {
-        (*real)
-            .json_terms_query_keyword(json_path, terms, bitset)
-            .into()
-    }
-}
-
-#[no_mangle]
-pub extern "C" fn tantivy_json_terms_query_keyword_with_len(
-    ptr: *mut c_void,
-    json_path: *const c_char,
-    terms: *const *const c_char,
-    lengths: *const usize,
-    len: usize,
-    bitset: *mut c_void,
-) -> RustResult {
-    let json_path = cstr_to_str!(json_path);
-    let terms = match unsafe { keyword_spans(terms, lengths, len) } {
-        Ok(terms) => terms,
-        Err(error) => return RustResult::from_binding_error(&error),
-    };
-    unsafe {
-        (*(ptr as *mut IndexReaderWrapper))
-            .json_terms_query_keyword_strs(json_path, &terms, bitset)
-            .into()
-    }
-}
-
-#[no_mangle]
-pub extern "C" fn tantivy_json_exist_query(
-    ptr: *mut c_void,
-    json_path: *const c_char,
-    json_subpaths: bool,
-    value_type: JsonExistValueType,
-    bitset: *mut c_void,
-) -> RustResult {
-    let real = ptr as *mut IndexReaderWrapper;
-    let json_path = cstr_to_str!(json_path);
-    unsafe {
-        (*real)
-            .json_exist_query(json_path, json_subpaths, value_type, bitset)
-            .into()
-    }
-}
-
-#[no_mangle]
-pub extern "C" fn tantivy_json_range_query_i64(
-    ptr: *mut c_void,
-    json_path: *const c_char,
-    lower_bound: i64,
-    higher_bound: i64,
-    lb_unbounded: bool,
-    up_unbounded: bool,
-    lb_inclusive: bool,
-    ub_inclusive: bool,
-    bitset: *mut c_void,
-) -> RustResult {
-    let real = ptr as *mut IndexReaderWrapper;
-    let json_path = cstr_to_str!(json_path);
-    unsafe {
-        (*real)
-            .json_range_query(
-                json_path,
-                lower_bound,
-                higher_bound,
-                lb_unbounded,
-                up_unbounded,
-                lb_inclusive,
-                ub_inclusive,
-                bitset,
-            )
-            .into()
-    }
-}
-
-#[no_mangle]
-pub extern "C" fn tantivy_json_range_query_u64(
-    ptr: *mut c_void,
-    json_path: *const c_char,
-    lower_bound: u64,
-    higher_bound: u64,
-    lb_unbounded: bool,
-    up_unbounded: bool,
-    lb_inclusive: bool,
-    ub_inclusive: bool,
-    bitset: *mut c_void,
-) -> RustResult {
-    let real = ptr as *mut IndexReaderWrapper;
-    let json_path = cstr_to_str!(json_path);
-    unsafe {
-        (*real)
-            .json_range_query(
-                json_path,
-                lower_bound,
-                higher_bound,
-                lb_unbounded,
-                up_unbounded,
-                lb_inclusive,
-                ub_inclusive,
-                bitset,
-            )
-            .into()
-    }
-}
-
-#[no_mangle]
-pub extern "C" fn tantivy_json_range_query_f64(
-    ptr: *mut c_void,
-    json_path: *const c_char,
-    lower_bound: f64,
-    higher_bound: f64,
-    lb_unbounded: bool,
-    up_unbounded: bool,
-    lb_inclusive: bool,
-    ub_inclusive: bool,
-    bitset: *mut c_void,
-) -> RustResult {
-    let real = ptr as *mut IndexReaderWrapper;
-    let json_path = cstr_to_str!(json_path);
-    unsafe {
-        (*real)
-            .json_range_query(
-                json_path,
-                lower_bound,
-                higher_bound,
-                lb_unbounded,
-                up_unbounded,
-                lb_inclusive,
-                ub_inclusive,
-                bitset,
-            )
-            .into()
-    }
-}
-
-#[no_mangle]
-pub extern "C" fn tantivy_json_range_query_bool(
-    ptr: *mut c_void,
-    json_path: *const c_char,
-    lower_bound: bool,
-    higher_bound: bool,
-    lb_unbounded: bool,
-    up_unbounded: bool,
-    lb_inclusive: bool,
-    ub_inclusive: bool,
-    bitset: *mut c_void,
-) -> RustResult {
-    let real = ptr as *mut IndexReaderWrapper;
-    let json_path = cstr_to_str!(json_path);
-    unsafe {
-        (*real)
-            .json_range_query(
-                json_path,
-                lower_bound,
-                higher_bound,
-                lb_unbounded,
-                up_unbounded,
-                lb_inclusive,
-                ub_inclusive,
-                bitset,
-            )
-            .into()
-    }
-}
-
-#[no_mangle]
-pub extern "C" fn tantivy_json_range_query_keyword(
-    ptr: *mut c_void,
-    json_path: *const c_char,
-    lower_bound: *const c_char,
-    higher_bound: *const c_char,
-    lb_unbounded: bool,
-    up_unbounded: bool,
-    lb_inclusive: bool,
-    ub_inclusive: bool,
-    bitset: *mut c_void,
-) -> RustResult {
-    let real = ptr as *mut IndexReaderWrapper;
-    let json_path = cstr_to_str!(json_path);
-    let lower_bound = cstr_to_str!(lower_bound);
-    let higher_bound = cstr_to_str!(higher_bound);
-    unsafe {
-        (*real)
-            .json_range_query_keyword(
-                json_path,
-                lower_bound,
-                higher_bound,
-                lb_unbounded,
-                up_unbounded,
-                lb_inclusive,
-                ub_inclusive,
-                bitset,
-            )
-            .into()
-    }
-}
-
-#[no_mangle]
-pub extern "C" fn tantivy_json_range_query_keyword_with_len(
-    ptr: *mut c_void,
-    json_path: *const c_char,
-    lower_bound: *const c_char,
-    lower_bound_len: usize,
-    higher_bound: *const c_char,
-    higher_bound_len: usize,
-    lb_unbounded: bool,
-    up_unbounded: bool,
-    lb_inclusive: bool,
-    ub_inclusive: bool,
-    bitset: *mut c_void,
-) -> RustResult {
-    let real = ptr as *mut IndexReaderWrapper;
-    let json_path = cstr_to_str!(json_path);
-    let lower_bound = match unsafe { keyword_span(lower_bound, lower_bound_len) } {
-        Ok(value) => value,
-        Err(error) => return RustResult::from_binding_error(&error),
-    };
-    let higher_bound = match unsafe { keyword_span(higher_bound, higher_bound_len) } {
-        Ok(value) => value,
-        Err(error) => return RustResult::from_binding_error(&error),
-    };
-    unsafe {
-        (*real)
-            .json_range_query_keyword(
-                json_path,
-                lower_bound,
-                higher_bound,
-                lb_unbounded,
-                up_unbounded,
-                lb_inclusive,
-                ub_inclusive,
-                bitset,
-            )
-            .into()
-    }
-}
-
-#[no_mangle]
-pub extern "C" fn tantivy_json_regex_query(
-    ptr: *mut c_void,
-    json_path: *const c_char,
-    pattern: *const u8,
-    pattern_len: usize,
-    bitset: *mut c_void,
-) -> RustResult {
-    let real = ptr as *mut IndexReaderWrapper;
-    let json_path = cstr_to_str!(json_path);
-    let pattern = ptr_to_str!(pattern, pattern_len);
-    unsafe { (*real).json_regex_query(json_path, pattern, bitset).into() }
-}
-
-#[no_mangle]
-pub extern "C" fn tantivy_json_prefix_query(
-    ptr: *mut c_void,
-    json_path: *const c_char,
-    prefix: *const u8,
-    prefix_len: usize,
-    bitset: *mut c_void,
-) -> RustResult {
-    let real = ptr as *mut IndexReaderWrapper;
-    let json_path = cstr_to_str!(json_path);
-    let prefix = ptr_to_str!(prefix, prefix_len);
-    unsafe { (*real).json_prefix_query(json_path, prefix, bitset).into() }
 }
 
 // The ngram entry points take (pointer, length) rather than C strings: a
@@ -975,7 +525,7 @@ pub extern "C" fn tantivy_ngram_term_posting_list(
 
 #[cfg(test)]
 mod keyword_span_tests {
-    use super::{keyword_span, keyword_spans};
+    use super::{input_text, keyword_spans};
     use crate::error::TantivyBindingError;
 
     #[test]
@@ -995,12 +545,12 @@ mod keyword_span_tests {
     #[test]
     fn keyword_spans_reject_invalid_arguments() {
         assert!(matches!(
-            unsafe { keyword_span(std::ptr::null(), 1) },
+            unsafe { input_text(std::ptr::null(), 1) },
             Err(TantivyBindingError::InvalidArgument(_))
         ));
         let invalid_utf8 = [0xffu8];
         assert!(matches!(
-            unsafe { keyword_span(invalid_utf8.as_ptr().cast(), 1) },
+            unsafe { input_text(invalid_utf8.as_ptr().cast(), 1) },
             Err(TantivyBindingError::InvalidArgument(_))
         ));
         assert!(matches!(

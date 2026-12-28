@@ -43,7 +43,7 @@ import (
 //     the layout is [group_cols, agg_cols].
 type OrderByLimitOperator struct {
 	orderByFields  []*orderby.OrderByField
-	fieldPositions []int // nil = default i+1; non-nil = explicit positions
+	fieldPositions []int // nil = resolve by FieldID
 	topK           int64 // max results to keep (offset+limit); <= 0 = unlimited
 }
 
@@ -77,56 +77,23 @@ func (op *OrderByLimitOperator) Run(ctx context.Context, span trace.Span, inputs
 	_, sp := otel.Tracer(typeutil.ProxyRole).Start(ctx, "OrderByLimitOperator")
 	defer sp.End()
 
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
 	result := inputs[0].(*internalpb.RetrieveResults)
 
 	if result == nil || len(result.GetFieldsData()) == 0 {
 		return []any{result}, nil
 	}
 
-	// Resolve field positions by FieldID if not explicitly set.
-	// This handles plain query (OrderBy PK) where PK can be at any position.
-	if op.fieldPositions == nil {
-		op.fieldPositions = make([]int, len(op.orderByFields))
-		for i, f := range op.orderByFields {
-			op.fieldPositions[i] = -1
-			for j, fd := range result.GetFieldsData() {
-				if fd.GetFieldId() == f.FieldID {
-					op.fieldPositions[i] = j
-					break
-				}
-			}
-			if op.fieldPositions[i] < 0 {
-				return nil, merr.WrapErrParameterInvalidMsg("ORDER BY field '%s' (ID=%d) not found in result FieldsData", f.FieldName, f.FieldID)
-			}
-		}
+	indices, err := SelectTopKRowIndices(ctx, result, op.orderByFields, op.fieldPositions, op.topK)
+	if err != nil {
+		return nil, err
 	}
-
-	rowCount := getRowCount(result)
-	if rowCount <= 1 {
+	if len(indices) <= 1 && len(indices) == getRowCount(result) {
 		return []any{result}, nil
 	}
-
-	k := int(op.topK)
-	if k > 0 && k < rowCount {
-		// Partial sort: use max-heap to select top-K indices, then sort them.
-		// O(N log K) instead of O(N log N).
-		indices := op.partialSort(result, rowCount, k)
-		sorted, err := op.reorderResult(result, indices)
-		if err != nil {
-			return nil, err
-		}
-		return []any{sorted}, nil
-	}
-
-	// Full sort fallback: K >= N or no limit specified.
-	// SliceStable preserves original order for equal elements.
-	indices := make([]int, rowCount)
-	for i := range indices {
-		indices[i] = i
-	}
-	sort.SliceStable(indices, func(i, j int) bool {
-		return op.compareRowsAt(result, indices[i], indices[j]) < 0
-	})
 
 	sorted, err := op.reorderResult(result, indices)
 	if err != nil {
@@ -135,27 +102,103 @@ func (op *OrderByLimitOperator) Run(ctx context.Context, span trace.Span, inputs
 	return []any{sorted}, nil
 }
 
+// SelectTopKRowIndices returns input-relative row indices in ORDER BY order.
+// A positive topK returns at most the first topK rows. A non-positive topK
+// returns every row in sorted order. Callers can use the returned indices to
+// select ordinary result columns and transient per-row finalize references in
+// lockstep without first materializing all aggregate payloads.
+func SelectTopKRowIndices(
+	ctx context.Context,
+	result *internalpb.RetrieveResults,
+	orderByFields []*orderby.OrderByField,
+	fieldPositions []int,
+	topK int64,
+) ([]int, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if result == nil {
+		return nil, nil
+	}
+
+	if fieldPositions == nil {
+		fieldPositions = make([]int, len(orderByFields))
+		for i, field := range orderByFields {
+			fieldPositions[i] = -1
+			for j, fd := range result.GetFieldsData() {
+				if fd.GetFieldId() == field.FieldID {
+					fieldPositions[i] = j
+					break
+				}
+			}
+			if fieldPositions[i] < 0 {
+				return nil, merr.WrapErrParameterInvalidMsg("ORDER BY field '%s' (ID=%d) not found in result FieldsData", field.FieldName, field.FieldID)
+			}
+		}
+	}
+
+	rowCount := getRowCount(result)
+	if rowCount == 0 {
+		return []int{}, nil
+	}
+	selector := &OrderByLimitOperator{
+		orderByFields:  orderByFields,
+		fieldPositions: fieldPositions,
+	}
+	if topK > 0 && topK < int64(rowCount) {
+		// The conversion is safe because topK is positive and smaller than an int row count.
+		return selector.partialSort(ctx, result, rowCount, int(topK))
+	}
+
+	indices := make([]int, rowCount)
+	for i := range indices {
+		indices[i] = i
+	}
+	sort.SliceStable(indices, func(i, j int) bool {
+		return selector.compareRowsAt(result, indices[i], indices[j]) < 0
+	})
+	return indices, ctx.Err()
+}
+
 // partialSort selects the top-K smallest row indices using a max-heap,
 // then sorts them. Returns a sorted slice of K indices.
 //
 // Algorithm:
-//  1. Build a max-heap of size K (worst-on-top).
+//  1. Heapify the first K row indices in O(K) time (worst-on-top).
 //  2. Scan remaining rows: if a row is better than the heap top, replace it.
 //  3. Extract all K indices from the heap and sort them.
 //
 // Complexity: O(N log K) for selection + O(K log K) for final sort.
-func (op *OrderByLimitOperator) partialSort(result *internalpb.RetrieveResults, rowCount, k int) []int {
+func (op *OrderByLimitOperator) partialSort(ctx context.Context, result *internalpb.RetrieveResults, rowCount, k int) ([]int, error) {
 	h := &maxIndexHeap{
-		indices: make([]int, 0, k),
+		indices: make([]int, k),
 		less: func(a, b int) bool {
-			return op.compareRowsAt(result, a, b) < 0
+			cmp := op.compareRowsAt(result, a, b)
+			// Match the full stable sort when rows have equal ORDER BY keys
+			// and no distinct PK tie-breaker (including SQL aggregate rows).
+			return cmp < 0 || (cmp == 0 && a < b)
 		},
 	}
 
-	for i := 0; i < rowCount; i++ {
-		if h.Len() < k {
-			heap.Push(h, i)
-		} else if op.compareRowsAt(result, i, h.indices[0]) < 0 {
+	// Bulk initialization avoids O(K log K) pushes when successive tied
+	// rows have increasing indices and would each rise to the heap root.
+	for i := range h.indices {
+		if i&1023 == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
+		h.indices[i] = i
+	}
+	heap.Init(h)
+
+	for i := k; i < rowCount; i++ {
+		if (i-k)&1023 == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
+		if h.less(i, h.indices[0]) {
 			// Current row is better (smaller) than the worst in heap; replace.
 			h.indices[0] = i
 			heap.Fix(h, 0)
@@ -164,10 +207,10 @@ func (op *OrderByLimitOperator) partialSort(result *internalpb.RetrieveResults, 
 
 	indices := h.indices
 	sort.SliceStable(indices, func(i, j int) bool {
-		return op.compareRowsAt(result, indices[i], indices[j]) < 0
+		return h.less(indices[i], indices[j])
 	})
 
-	return indices
+	return indices, ctx.Err()
 }
 
 // maxIndexHeap is a max-heap of row indices. The "worst" element (largest
@@ -265,47 +308,5 @@ func compareFieldDataRows(left *schemapb.FieldData, leftIndex int, right *schema
 
 // reorderResult reorders result rows by given indices.
 func (op *OrderByLimitOperator) reorderResult(result *internalpb.RetrieveResults, indices []int) (*internalpb.RetrieveResults, error) {
-	var computed []*schemapb.FieldData
-	if result.GetComputedResults() != nil {
-		refs := make([]rowRef, len(indices))
-		for i, index := range indices {
-			refs[i] = rowRef{rowIdx: int64(index)}
-		}
-		var err error
-		computed, err = selectComputedResults([]*internalpb.RetrieveResults{result}, refs)
-		if err != nil {
-			return nil, err
-		}
-	}
-
-	newResult := &internalpb.RetrieveResults{
-		ComputedResults: computed,
-		FieldsData:      make([]*schemapb.FieldData, len(result.GetFieldsData())),
-	}
-
-	if result.GetIds() != nil {
-		newResult.Ids = sliceIDs(result.GetIds(), indices)
-	}
-
-	for i, fd := range result.GetFieldsData() {
-		sliced, err := sliceFieldData(fd, indices)
-		if err != nil {
-			return nil, err
-		}
-		newResult.FieldsData[i] = sliced
-	}
-
-	// Propagate element-level metadata (defensive: ORDER BY and element-level
-	// are currently mutually exclusive, but this prevents silent data loss
-	// if the two features overlap in the future).
-	newResult.ElementLevel = result.GetElementLevel()
-	if len(result.GetElementIndices()) > 0 {
-		newElemIndices := make([]*internalpb.ElementIndices, len(indices))
-		for i, idx := range indices {
-			newElemIndices[i] = result.GetElementIndices()[idx]
-		}
-		newResult.ElementIndices = newElemIndices
-	}
-
-	return newResult, nil
+	return SelectRetrieveResultsRows(result, indices)
 }

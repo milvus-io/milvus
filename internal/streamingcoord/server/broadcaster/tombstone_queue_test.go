@@ -80,7 +80,7 @@ func TestTombstoneQueueDoesNotHoldCallbackLockDuringGC(t *testing.T) {
 	checkpointPatch := mockey.Mock(mockey.GetMethod(node, "GetConsumeCheckpoint")).To(func(context.Context, string) (*streamingpb.WALCheckpoint, error) {
 		enteredOnce.Do(func() { close(entered) })
 		<-release
-		return &streamingpb.WALCheckpoint{TimeTick: 1000}, nil
+		return &streamingpb.WALCheckpoint{TimeTick: 1000, RecoveryMagic: streamingpb.RecoveryMagicRecoveryStorageV2}, nil
 	}).Build()
 	defer checkpointPatch.UnPatch()
 	go func() { s.triggerGCTombstone(); close(gcDone) }()

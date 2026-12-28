@@ -108,7 +108,11 @@ impl IndexReaderWrapper {
     // split the query string into multiple tokens using index's default tokenizer,
     // and then execute the disconjunction of term query.
     pub(crate) fn phrase_match_query(&self, q: &str, slop: u32, bitset: *mut c_void) -> Result<()> {
-        let terms_with_offset = self.tokenize_terms(q);
+        let mut terms_with_offset = self.tokenize_terms(q);
+        // An analyzer can emit a token twice at one position. One copy is enough,
+        // and PhraseQuery would read its posting list once for each copy.
+        terms_with_offset.sort_unstable();
+        terms_with_offset.dedup();
         if terms_with_offset.len() <= 1 {
             // tantivy will panic when terms.len() <= 1, so we forward to text match instead.
             let terms: Vec<Term> = terms_with_offset.into_iter().map(|(_, t)| t).collect();
@@ -132,6 +136,134 @@ mod tests {
     use tempfile::TempDir;
 
     use crate::{index_writer::IndexWriterWrapper, util::set_bitset, TantivyIndexVersion};
+    #[test]
+    fn test_tokenizer_position_mode_phrase_match_after_reopen() {
+        use crate::{analyzer::create_analyzer, index_reader::IndexReaderWrapper};
+        use serde_json::json;
+
+        for name in ["icu", "thai", "jieba"] {
+            for mode in [None, Some("char"), Some("token")] {
+                let mut tokenizer = json!({"type": name, "mode": "exact"});
+                if let Some(mode) = mode {
+                    tokenizer["position_mode"] = json!(mode);
+                }
+                let params = json!({"tokenizer": tokenizer}).to_string();
+                let dir = TempDir::new().unwrap();
+                let path = dir.path().to_str().unwrap();
+                let mut writer = IndexWriterWrapper::create_text_writer(
+                    "text",
+                    path,
+                    "position_mode",
+                    &params,
+                    "",
+                    1,
+                    50_000_000,
+                    false,
+                    false,
+                    TantivyIndexVersion::default_version(),
+                )
+                .unwrap();
+                for (id, text) in ["alpha beta", "alpha x beta", "alpha longer beta"]
+                    .iter()
+                    .enumerate()
+                {
+                    writer.add(*text, Some(id as i64)).unwrap();
+                }
+                writer.commit().unwrap();
+                let growing_reader = writer.create_reader(set_bitset).unwrap();
+                let reloaded_reader = IndexReaderWrapper::load(path, true, set_bitset).unwrap();
+                reloaded_reader.register_tokenizer(
+                    "position_mode".to_string(),
+                    create_analyzer(&params, "").unwrap(),
+                );
+                for reader in [&growing_reader, &reloaded_reader] {
+                    // ICU and Jieba retain spaces; Thai emits only words.
+                    let slop = if name == "thai" { 1 } else { 2 };
+                    for (slop, expected) in [
+                        (0, vec![0]),
+                        (
+                            slop,
+                            if mode == Some("token") {
+                                vec![0, 1, 2]
+                            } else if name == "thai" {
+                                vec![0]
+                            } else {
+                                vec![0, 1]
+                            },
+                        ),
+                    ] {
+                        let mut result: HashSet<u32> = HashSet::new();
+                        reader
+                            .phrase_match_query(
+                                "alpha beta",
+                                slop,
+                                &mut result as *mut _ as *mut c_void,
+                            )
+                            .unwrap();
+                        assert_eq!(
+                            result,
+                            expected.into_iter().collect(),
+                            "{name}: {mode:?}, slop {slop}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_icu_keep_types_preserves_phrase_gaps_after_reopen() {
+        use crate::{analyzer::create_analyzer, index_reader::IndexReaderWrapper};
+        use serde_json::json;
+
+        for mode in ["char", "token"] {
+            let params = json!({"tokenizer": {
+                "type": "icu", "position_mode": mode,
+                "skip_none": true, "keep_types": ["letter"]
+            }})
+            .to_string();
+            let dir = TempDir::new().unwrap();
+            let path = dir.path().to_str().unwrap();
+            let mut writer = IndexWriterWrapper::create_text_writer(
+                "text",
+                path,
+                "icu",
+                &params,
+                "",
+                1,
+                50_000_000,
+                false,
+                false,
+                TantivyIndexVersion::default_version(),
+            )
+            .unwrap();
+            for (id, text) in ["a b", "a,  b", "a 123 b", "a 🔥 b"].iter().enumerate() {
+                writer.add(*text, Some(id as i64)).unwrap();
+            }
+            writer.commit().unwrap();
+            let growing_reader = writer.create_reader(set_bitset).unwrap();
+            let reloaded_reader = IndexReaderWrapper::load(path, true, set_bitset).unwrap();
+            reloaded_reader
+                .register_tokenizer("icu".to_string(), create_analyzer(&params, "").unwrap());
+            for reader in [&growing_reader, &reloaded_reader] {
+                for (query, expected) in [
+                    ("a b", vec![0, 1]),
+                    (
+                        "a 123 b",
+                        if mode == "token" { vec![2, 3] } else { vec![2] },
+                    ),
+                    ("a 🔥 b", if mode == "token" { vec![2, 3] } else { vec![3] }),
+                ] {
+                    let mut result: HashSet<u32> = HashSet::new();
+                    reader
+                        .phrase_match_query(query, 0, &mut result as *mut _ as *mut c_void)
+                        .unwrap();
+                    assert_eq!(result, expected.into_iter().collect(), "{mode}: {query}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn test_jeba() {
         let params = "{\"tokenizer\": \"jieba\"}".to_string();
@@ -171,6 +303,64 @@ mod tests {
             .phrase_match_query("网球滑雪", slop, &mut res as *mut _ as *mut c_void)
             .unwrap();
         assert_eq!(res, vec![0, 1].into_iter().collect::<HashSet<u32>>());
+    }
+
+    // jieba also emits the parts of a long word, and the pinyin filter spells out
+    // the word and each part: 上海市 has "shang" twice at one position. A
+    // decompounder does the same to a word that repeats a part.
+    #[test]
+    fn test_phrase_match_with_overlapping_tokens() {
+        let pinyin = r#"{"tokenizer": "jieba", "filter": ["pinyin"]}"#;
+        let decompounder = r#"{"tokenizer": "standard",
+            "filter": [{"type": "decompounder", "word_list": ["bank"]}]}"#;
+        for (params, texts, phrase, expected) in [
+            (pinyin, ["我在上海市工作", "伤害是"], "上海市", vec![0]),
+            (pinyin, ["向量数据库", "数据"], "数据库", vec![0]),
+            // jieba emits 自弃 before 自暴自弃, so "zi" is at the positions 2, 0, 2.
+            (pinyin, ["自暴自弃", "自弃"], "自暴自弃", vec![0]),
+            // The phrase needs "san" at three positions, 三十三万 has only two.
+            (pinyin, ["三十三三万", "三十三万"], "三十三三万", vec![0]),
+            (
+                decompounder,
+                ["a bankbank", "bankbank a"],
+                "a bankbank",
+                vec![0],
+            ),
+            (decompounder, ["bankbank", "note"], "bankbank", vec![0]),
+            // A repeated word is at two positions and stays two tokens.
+            (decompounder, ["x x", "x y"], "x x", vec![0]),
+        ] {
+            let dir = TempDir::new().unwrap();
+            let mut writer = IndexWriterWrapper::create_text_writer(
+                "text",
+                dir.path().to_str().unwrap(),
+                "doubled",
+                params,
+                "",
+                1,
+                50_000_000,
+                false,
+                false,
+                TantivyIndexVersion::default_version(),
+            )
+            .unwrap();
+            for (row, text) in texts.iter().enumerate() {
+                writer.add(*text, Some(row as i64)).unwrap();
+            }
+            writer.commit().unwrap();
+            let reader = writer.create_reader(set_bitset).unwrap();
+            for slop in [0, 1] {
+                let mut hits: HashSet<u32> = HashSet::new();
+                reader
+                    .phrase_match_query(phrase, slop, &mut hits as *mut _ as *mut c_void)
+                    .unwrap();
+                assert_eq!(
+                    hits,
+                    expected.iter().copied().collect(),
+                    "{phrase}, slop {slop}"
+                );
+            }
+        }
     }
 
     #[test]

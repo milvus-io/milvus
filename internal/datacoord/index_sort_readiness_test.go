@@ -28,20 +28,25 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/metastore"
+	catalogmocks "github.com/milvus-io/milvus/internal/metastore/mocks"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 )
 
 type indexSortReadinessCatalog struct {
-	metastore.DataCoordCatalog
+	metastore.GenericCatalog
 	segments []*datapb.SegmentInfo
 }
 
-func (c *indexSortReadinessCatalog) AlterSegments(_ context.Context, segments []*datapb.SegmentInfo, _ ...metastore.BinlogsIncrement) error {
-	for _, segment := range segments {
+func (c *indexSortReadinessCatalog) Update(_ context.Context, actions ...metastore.UpdateAction) error {
+	for _, segment := range catalogmocks.SegmentsOf(actions) {
 		c.segments = append(c.segments, proto.Clone(segment).(*datapb.SegmentInfo))
 	}
 	return nil
+}
+
+func (c *indexSortReadinessCatalog) List(context.Context, *metastore.ModelType, []string, metastore.ListOptions) (metastore.ListResult, error) {
+	return metastore.ListResult{}, nil
 }
 
 func TestIndexServingReadinessSortTransition(t *testing.T) {

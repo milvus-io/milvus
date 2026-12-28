@@ -113,7 +113,7 @@ func TestSnapshotImportWALReference(t *testing.T) {
 	wal := message.NewImportMessageBuilderV1().WithHeader(header).
 		WithBody(&msgpb.ImportMsg{PartitionIDs: []int64{20, 10}, Files: []*msgpb.ImportFile{{Id: 1}}, Options: funcutil.KeyValuePair2Map(options)}).
 		WithBroadcast([]string{"target_v1"}).MustBuildBroadcast()
-	decoded, err := message.AsBroadcastImportMessageV1(message.NewBroadcastMutableMessageBeforeAppend(wal.Payload(), wal.Properties().ToRawMap()))
+	decoded, err := message.AsBroadcastImportMessageV1(message.NewBroadcastMutableMessageBeforeAppend(wal.IntoMessageProto().Payload, wal.Properties().ToRawMap()))
 	require.NoError(t, err)
 	files := ImportFilesFromMessage(decoded.MustBody().GetFiles(), funcutil.Map2KeyValuePair(decoded.MustBody().Options))
 	require.NoError(t, importutilv2.ValidateImportPlan(files, options, nil))

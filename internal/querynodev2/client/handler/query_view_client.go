@@ -16,6 +16,7 @@ import (
 
 // QueryViewClient is the QueryView domain client under the QueryNode handler client.
 type QueryViewClient interface {
+	ReadHitsOnView(context.Context, int64, *viewpb.ReadHitsOnViewRequest) (*viewpb.ReadHitsOnViewResponse, error)
 	StatisticsOnView(ctx context.Context, nodeID int64, req *viewpb.StatisticsOnViewRequest) (*viewpb.StatisticsOnViewResponse, error)
 
 	SearchOnView(ctx context.Context, nodeID int64, req *viewpb.SearchOnViewRequest) (*viewpb.SearchOnViewResponse, error)
@@ -86,7 +87,11 @@ func executeViewQueryRPC[T any](
 		changed = qvc.owner.sessionChanges.Changed()
 	}
 	resp, err := call(contextutil.WithFailFastPick(contextutil.WithPickServerID(ctx, nodeID)), client)
-	if picker.IsErrSubConnNoExist(err) {
+	// A replacement process can reuse the old session's address before the
+	// resolver observes its removal. Retrying that NodeID cannot reach the old
+	// incarnation; replan as for a missing session and retain the revision
+	// captured before dispatch so a racing resolver update is not lost.
+	if err != nil && (picker.IsErrSubConnNoExist(err) || viewerror.AsViewError(err).IsNotPrimary()) {
 		err = &viewerror.NodeSessionUnavailable{Cause: err, Changed: changed}
 	}
 	return resp, err
@@ -99,5 +104,11 @@ func (qvc *queryViewClient) close() {
 func (qvc *queryViewClient) StatisticsOnView(ctx context.Context, nodeID int64, req *viewpb.StatisticsOnViewRequest) (*viewpb.StatisticsOnViewResponse, error) {
 	return executeViewQueryRPC(ctx, qvc, nodeID, func(ctx context.Context, client viewpb.ViewQueryServiceClient) (*viewpb.StatisticsOnViewResponse, error) {
 		return client.StatisticsOnView(ctx, req)
+	})
+}
+
+func (qvc *queryViewClient) ReadHitsOnView(ctx context.Context, nodeID int64, req *viewpb.ReadHitsOnViewRequest) (*viewpb.ReadHitsOnViewResponse, error) {
+	return executeViewQueryRPC(ctx, qvc, nodeID, func(ctx context.Context, client viewpb.ViewQueryServiceClient) (*viewpb.ReadHitsOnViewResponse, error) {
+		return client.ReadHitsOnView(ctx, req)
 	})
 }

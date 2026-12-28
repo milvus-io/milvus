@@ -324,6 +324,21 @@ AddPrimitiveProfiles(BackendCatalog& catalog, std::string_view type_name) {
                             hybrid_pattern);
 }
 
+// A bit-sliced index holds INT8 to INT64 only and is always loaded on the
+// heap, so the profiles do not request mmap.
+template <typename T>
+void
+AddBsiProfiles(BackendCatalog& catalog, std::string_view type_name) {
+    for (const bool nullable : {true, false}) {
+        catalog.Add<T>({
+            .name =
+                "Bsi" + std::string(type_name) + (nullable ? "" : "NonNull"),
+            .family = families::kBsi,
+            .nullable = nullable,
+        });
+    }
+}
+
 void
 AddTextProfile(BackendCatalog& catalog,
                std::string name,
@@ -520,28 +535,6 @@ AddSpatialProfiles(BackendCatalog& catalog) {
         AddNullablePair<std::string_view>(
             catalog, name, name + "NonNull", std::move(spec));
     }
-}
-
-void
-AddJsonFlatProfile(BackendCatalog& catalog,
-                   std::string name,
-                   std::string nonnull_name,
-                   int engine_version,
-                   bool mmap) {
-    BackendSpec spec;
-    spec.family = families::kJsonFlat;
-    spec.build_params = {
-        {FIELD_ID, 101},
-        {SCALAR_INDEX_ENGINE_VERSION, engine_version},
-    };
-    spec.enable_mmap = mmap;
-    spec.input_shape = BackendInputShape::JsonDocument;
-    spec.field_type = DataType::JSON;
-    spec.value_type = DataType::JSON;
-    spec.complete_build_params = CompleteJsonParams("JSON", "", true);
-    spec.complete_load_params = CompleteJsonParams("JSON", "", false);
-    AddNullablePair<std::string_view>(
-        catalog, name, std::move(nonnull_name), std::move(spec));
 }
 
 Config
@@ -751,9 +744,6 @@ AddProjectedProfiles(BackendCatalog& catalog) {
 
 void
 AddJsonProfiles(BackendCatalog& catalog) {
-    AddJsonFlatProfile(catalog, "JsonFlatV7", "JsonFlatV7NonNull", 3, false);
-    AddJsonFlatProfile(
-        catalog, "JsonFlatV7Mmap", "JsonFlatV7NonNullMmap", 3, true);
     AddProjectedProfiles(catalog);
 }
 
@@ -772,6 +762,11 @@ ScalarReaderBackends() {
         AddPrimitiveProfiles<float>(catalog, "Float");
         AddPrimitiveProfiles<double>(catalog, "Double");
         AddPrimitiveProfiles<std::string_view>(catalog, "Varchar");
+
+        AddBsiProfiles<int8_t>(catalog, "Int8");
+        AddBsiProfiles<int16_t>(catalog, "Int16");
+        AddBsiProfiles<int32_t>(catalog, "Int32");
+        AddBsiProfiles<int64_t>(catalog, "Int64");
 
         catalog.Add<std::string_view>({
             .name = "MarisaVarchar",

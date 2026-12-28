@@ -24,6 +24,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/blob"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/bloberror"
@@ -32,6 +33,7 @@ import (
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/service"
 
 	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
+	objectstore "github.com/milvus-io/milvus/pkg/v3/objectstorage/store"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
@@ -99,41 +101,62 @@ func azureServiceURL(host string, useSSL bool) (string, error) {
 // BlobReader is implemented because Azure's stream body does not have ReadAt and Seek interfaces.
 // BlobReader is not concurrency safe.
 type BlobReader struct {
-	client          *blockblob.Client
-	position        int64
-	body            io.ReadCloser
-	contentLength   int64
-	needResetStream bool
+	ctx           context.Context
+	client        *blockblob.Client
+	position      int64
+	start, end    int64 // Absolute bounds of a range request. A zero end reads to EOF.
+	body          io.ReadCloser
+	contentLength int64
+	hasSize       bool
 }
 
-func NewBlobReader(client *blockblob.Client, offset int64) (*BlobReader, error) {
-	return &BlobReader{client: client, position: offset, needResetStream: true}, nil
+func NewBlobReader(ctx context.Context, client *blockblob.Client, offset, size int64) (*BlobReader, error) {
+	if offset < 0 || (size > 0 && offset+size < offset) {
+		return nil, merr.WrapErrIoFailedReason("invalid blob range")
+	}
+	r := &BlobReader{ctx: ctx, client: client, position: offset}
+	if size > 0 {
+		r.start, r.end = offset, offset+size
+	}
+	return r, nil
+}
+
+// Azure uses count zero for an open-ended range, including a whole-blob GET.
+func (b *BlobReader) download(offset, count int64) (blob.DownloadStreamResponse, error) {
+	if offset < b.start || (b.end != 0 && offset >= b.end) {
+		return blob.DownloadStreamResponse{}, io.EOF
+	}
+	if b.end != 0 && (count == 0 || count > b.end-offset) {
+		count = b.end - offset
+	}
+	return b.client.DownloadStream(b.ctx, &blob.DownloadStreamOptions{
+		Range: blob.HTTPRange{Offset: offset, Count: count},
+	})
 }
 
 func (b *BlobReader) Read(p []byte) (n int, err error) {
-	ctx := context.TODO()
-
-	if b.needResetStream {
-		opts := &azblob.DownloadStreamOptions{
-			Range: blob.HTTPRange{
-				Offset: b.position,
-			},
-		}
-		object, err := b.client.DownloadStream(ctx, opts)
+	if b.body == nil {
+		object, err := b.download(b.position, 0)
 		if err != nil {
 			return 0, err
 		}
+		if object.ContentLength == nil || *object.ContentLength < 0 {
+			if object.Body != nil {
+				_ = object.Body.Close()
+			}
+			return 0, merr.WrapErrIoFailedReason("blob response missing valid content length")
+		}
 		b.body = object.Body
 		b.contentLength = *object.ContentLength
+		b.hasSize = true
 	}
-
+	// RemoteChunkManager primes the response headers with Read(nil).
+	if len(p) == 0 {
+		return 0, nil
+	}
 	n, err = b.body.Read(p)
-	if err != nil {
-		return n, err
-	}
 	b.position += int64(n)
-	b.needResetStream = false
-	return n, nil
+	return n, err
 }
 
 func (b *BlobReader) Close() error {
@@ -144,13 +167,10 @@ func (b *BlobReader) Close() error {
 }
 
 func (b *BlobReader) ReadAt(p []byte, off int64) (n int, err error) {
-	httpRange := blob.HTTPRange{
-		Offset: off,
-		Count:  int64(len(p)),
+	if len(p) == 0 {
+		return 0, nil
 	}
-	object, err := b.client.DownloadStream(context.Background(), &blob.DownloadStreamOptions{
-		Range: httpRange,
-	})
+	object, err := b.download(off, int64(len(p)))
 	if err != nil {
 		return 0, err
 	}
@@ -159,45 +179,57 @@ func (b *BlobReader) ReadAt(p []byte, off int64) (n int, err error) {
 }
 
 func (b *BlobReader) Seek(offset int64, whence int) (int64, error) {
-	props, err := b.client.GetProperties(context.Background(), &blob.GetPropertiesOptions{})
-	if err != nil {
-		return 0, err
-	}
-	size := *props.ContentLength
-	var newOffset int64
+	var base int64
 	switch whence {
 	case io.SeekStart:
-		newOffset = offset
 	case io.SeekCurrent:
-		newOffset = b.position + offset
+		base = b.position
 	case io.SeekEnd:
-		newOffset = size + offset
+		props, err := b.client.GetProperties(b.ctx, nil)
+		if err != nil {
+			return 0, err
+		}
+		base = *props.ContentLength
+		if b.end != 0 {
+			base = min(base, b.end)
+		}
 	default:
 		return 0, merr.WrapErrIoFailedReason("invalid whence")
 	}
-
-	b.position = newOffset
-	b.needResetStream = true
-	return newOffset, nil
+	position := base + offset
+	if position < b.start {
+		return 0, merr.WrapErrIoFailedReason("seek before blob range")
+	}
+	if position != b.position {
+		if err := b.Close(); err != nil {
+			return 0, err
+		}
+		b.body = nil
+		b.position = position
+	}
+	return position, nil
 }
 
 func (b *BlobReader) Size() (int64, error) {
+	if !b.hasSize {
+		return -1, merr.WrapErrIoFailedReason("blob size is unavailable before read")
+	}
 	return b.contentLength, nil
 }
 
 func (AzureObjectStorage *AzureObjectStorage) GetObject(ctx context.Context, bucketName, objectName string, offset int64, size int64) (FileReader, error) {
-	return NewBlobReader(AzureObjectStorage.Client.NewContainerClient(bucketName).NewBlockBlobClient(objectName), offset)
+	return NewBlobReader(ctx, AzureObjectStorage.Client.NewContainerClient(bucketName).NewBlockBlobClient(objectName), offset, size)
 }
 
 func (AzureObjectStorage *AzureObjectStorage) PutObject(ctx context.Context, bucketName, objectName string, reader io.Reader, objectSize int64) error {
 	_, err := AzureObjectStorage.Client.NewContainerClient(bucketName).NewBlockBlobClient(objectName).UploadStream(ctx, reader, &azblob.UploadStreamOptions{})
-	return mapObjectStorageError(objectName, err)
+	return objectstorage.ToMilvusIoError(objectName, err)
 }
 
 func (AzureObjectStorage *AzureObjectStorage) StatObject(ctx context.Context, bucketName, objectName string) (int64, error) {
 	info, err := AzureObjectStorage.Client.NewContainerClient(bucketName).NewBlockBlobClient(objectName).GetProperties(ctx, &blob.GetPropertiesOptions{})
 	if err != nil {
-		return 0, mapObjectStorageError(objectName, err)
+		return 0, objectstorage.ToMilvusIoError(objectName, err)
 	}
 	return *info.ContentLength, nil
 }
@@ -210,9 +242,12 @@ func (AzureObjectStorage *AzureObjectStorage) WalkWithObjects(ctx context.Contex
 		for pager.More() {
 			pageResp, err := pager.NextPage(ctx)
 			if err != nil {
-				return mapObjectStorageError(prefix, err)
+				return objectstorage.ToMilvusIoError(prefix, err)
 			}
 			for _, blob := range pageResp.Segment.BlobItems {
+				if azureZeroByteBlob(blob) {
+					continue
+				}
 				if !walkFunc(&ChunkObjectInfo{FilePath: *blob.Name, ModifyTime: *blob.Properties.LastModified}) {
 					return nil
 				}
@@ -225,7 +260,7 @@ func (AzureObjectStorage *AzureObjectStorage) WalkWithObjects(ctx context.Contex
 		for pager.More() {
 			pageResp, err := pager.NextPage(ctx)
 			if err != nil {
-				return mapObjectStorageError(prefix, err)
+				return objectstorage.ToMilvusIoError(prefix, err)
 			}
 
 			for _, blob := range pageResp.Segment.BlobItems {
@@ -245,10 +280,20 @@ func (AzureObjectStorage *AzureObjectStorage) WalkWithObjects(ctx context.Contex
 
 func (AzureObjectStorage *AzureObjectStorage) RemoveObject(ctx context.Context, bucketName, objectName string) error {
 	_, err := AzureObjectStorage.Client.NewContainerClient(bucketName).NewBlockBlobClient(objectName).Delete(ctx, &blob.DeleteOptions{})
-	return mapObjectStorageError(objectName, err)
+	return objectstorage.ToMilvusIoError(objectName, err)
 }
 
 func (AzureObjectStorage *AzureObjectStorage) CopyObjectCrossBucket(ctx context.Context, srcContainer, srcObjectName, dstContainer, dstObjectName string) error {
+	srcURL := AzureObjectStorage.sourceCopyURL(srcContainer, srcObjectName)
+	dstBlobClient := AzureObjectStorage.NewContainerClient(dstContainer).NewBlockBlobClient(dstObjectName)
+	// General object copies retain overwrite semantics. Only snapshot copies
+	// own immutable destinations and may reuse a previous completed copy.
+	_, err := startAzureCopy(ctx, dstBlobClient, srcURL, dstObjectName, &blob.StartCopyFromURLOptions{})
+	return err
+}
+
+// CopyObjectCrossBucketAndGetSize serves the immutable snapshot ObjectStore path.
+func (AzureObjectStorage *AzureObjectStorage) CopyObjectCrossBucketAndGetSize(ctx context.Context, srcContainer, srcObjectName, dstContainer, dstObjectName string) (int64, error) {
 	srcURL := AzureObjectStorage.sourceCopyURL(srcContainer, srcObjectName)
 	dstBlobClient := AzureObjectStorage.NewContainerClient(dstContainer).NewBlockBlobClient(dstObjectName)
 	return startOrResumeAzureCopy(ctx, dstBlobClient, srcURL, dstObjectName)
@@ -265,14 +310,28 @@ func (AzureObjectStorage *AzureObjectStorage) sourceCopyURL(srcContainer, srcObj
 		"?" + AzureObjectStorage.sourceSAS
 }
 
-// startOrResumeAzureCopy starts one asynchronous Azure copy. If an SDK retry
-// observes the copy already in progress, polling resumes that operation rather
-// than issuing another non-idempotent start request.
-func startOrResumeAzureCopy(ctx context.Context, dstBlobClient *blockblob.Client, srcURL, dstObjectName string) error {
-	response, err := dstBlobClient.StartCopyFromURL(ctx, srcURL, &blob.StartCopyFromURLOptions{})
-	if err != nil {
-		if !bloberror.HasCode(err, bloberror.PendingCopyOperation) {
-			return mapObjectStorageError(dstObjectName, err)
+// startOrResumeAzureCopy copies immutable snapshot objects into task/job-owned
+// destinations. Conditional creation prevents another task or an SDK retry from
+// replacing a completed copy's ID while its original caller is still polling.
+// Existing destinations are reusable only after source and status validation.
+// A stale failed/aborted copy may be replaced once, guarded by its ETag.
+func startOrResumeAzureCopy(ctx context.Context, dstBlobClient *blockblob.Client, srcURL, dstObjectName string) (int64, error) {
+	ifNoneMatch := azcore.ETag("*")
+	return startAzureCopy(ctx, dstBlobClient, srcURL, dstObjectName, &blob.StartCopyFromURLOptions{
+		AccessConditions: &blob.AccessConditions{
+			ModifiedAccessConditions: &blob.ModifiedAccessConditions{IfNoneMatch: &ifNoneMatch},
+		},
+	})
+}
+
+func startAzureCopy(ctx context.Context, dstBlobClient *blockblob.Client, srcURL, dstObjectName string, options *blob.StartCopyFromURLOptions) (int64, error) {
+	response, err := dstBlobClient.StartCopyFromURL(ctx, srcURL, options)
+	if err != nil && !bloberror.HasCode(err, bloberror.PendingCopyOperation) {
+		// Azurite reports BlobAlreadyExists for conditional creation. A
+		// conflict only permits polling; source, ID and status still validate
+		// the existing copy before it can be reported as successful.
+		if options.AccessConditions == nil || !bloberror.HasCode(err, bloberror.ConditionNotMet, bloberror.TargetConditionNotMet, bloberror.BlobAlreadyExists) {
+			return 0, objectstorage.ToMilvusIoError(dstObjectName, err)
 		}
 	}
 
@@ -280,7 +339,13 @@ func startOrResumeAzureCopy(ctx context.Context, dstBlobClient *blockblob.Client
 	if response.CopyID != nil {
 		copyID = *response.CopyID
 	}
-	return waitAzureCopyComplete(ctx, dstBlobClient, dstObjectName, srcURL, copyID)
+	// After an initial conditional-create conflict, only a failure observed on
+	// the first successful properties read may be restarted.
+	// If-Match retries and newly accepted copies must report their own failures.
+	restartFailed := err != nil && options.AccessConditions != nil &&
+		options.AccessConditions.ModifiedAccessConditions != nil &&
+		options.AccessConditions.ModifiedAccessConditions.IfNoneMatch != nil
+	return waitAzureCopyComplete(ctx, dstBlobClient, dstObjectName, srcURL, copyID, restartFailed)
 }
 
 func waitAzureCopyComplete(
@@ -289,7 +354,8 @@ func waitAzureCopyComplete(
 	dstObjectName string,
 	expectedSource string,
 	expectedCopyID string,
-) error {
+	restartFailed bool,
+) (int64, error) {
 	if _, ok := ctx.Deadline(); !ok {
 		timeoutCtx, cancel := context.WithTimeout(ctx, azureCopyDefaultTimeout)
 		defer cancel()
@@ -302,25 +368,29 @@ func waitAzureCopyComplete(
 
 	for {
 		if err := ctx.Err(); err != nil {
-			return err
+			return 0, err
 		}
 
 		props, err := dstBlobClient.GetProperties(ctx, &blob.GetPropertiesOptions{})
 		if err != nil {
 			if ctxErr := ctx.Err(); ctxErr != nil {
-				return ctxErr
+				return 0, ctxErr
 			}
-			mappedErr := mapObjectStorageError(dstObjectName, err)
+			mappedErr := objectstorage.ToMilvusIoError(dstObjectName, err)
 			if merr.IsNonRetryableErr(mappedErr) {
-				return mappedErr
+				return 0, mappedErr
 			}
 			// GetProperties is idempotent, so transient poll failures can be
 			// retried without replaying StartCopyFromURL.
 			if err := waitAzureCopyPoll(ctx, ticker); err != nil {
-				return err
+				return 0, err
 			}
 			continue
 		}
+		// Once a properties read observes pending, a later failure is reported
+		// without restarting that copy.
+		canRestart := restartFailed
+		restartFailed = false
 		if expectedSource != "" {
 			// The service echoes the copy source without a guarantee about the
 			// query string, so compare the URL identity only: a SAS-bearing
@@ -334,7 +404,7 @@ func waitAzureCopyComplete(
 				// Report credential-free identities only: the raw URLs may carry
 				// the source SAS in their query strings, and this error bubbles
 				// into snapshot job failure reasons and logs.
-				return merr.WrapErrIoFailedMsg(
+				return 0, merr.WrapErrIoFailedMsg(
 					"azure copy source mismatch for %s: expected %s, actual %s",
 					dstObjectName, expectedIdentity, actualIdentity)
 			}
@@ -346,30 +416,45 @@ func waitAzureCopyComplete(
 			if props.CopyID != nil {
 				actualCopyID = *props.CopyID
 			}
-			return merr.WrapErrIoFailedMsg(
+			return 0, merr.WrapErrIoFailedMsg(
 				"azure copy ID mismatch for %s: expected %s, actual %s",
 				dstObjectName, copyID, actualCopyID)
 		}
 		if props.CopyStatus == nil {
-			return merr.WrapErrIoFailedReason(fmt.Sprintf("azure copy status for %s is empty", dstObjectName))
+			return 0, merr.WrapErrIoFailedReason(fmt.Sprintf("azure copy status for %s is empty", dstObjectName))
 		}
 
 		switch *props.CopyStatus {
 		case blob.CopyStatusTypeSuccess:
-			return nil
+			// The successful poll already contains the destination size.
+			if props.ContentLength == nil || *props.ContentLength < 0 {
+				return 0, &objectstore.CopySizeError{Err: merr.WrapErrDataIntegrityMsg("Azure copy returned no valid size for %s", dstObjectName)}
+			}
+			return *props.ContentLength, nil
 		case blob.CopyStatusTypeFailed, blob.CopyStatusTypeAborted:
+			if canRestart && expectedSource != "" && copyID != "" &&
+				props.ETag != nil && *props.ETag != "" && *props.ETag != "*" {
+				// Replace only the failed version we just validated. A competing
+				// retry or an SDK replay loses this condition and joins the winner
+				// through startAzureCopy. If-Match disables further restarts.
+				return startAzureCopy(ctx, dstBlobClient, expectedSource, dstObjectName, &blob.StartCopyFromURLOptions{
+					AccessConditions: &blob.AccessConditions{
+						ModifiedAccessConditions: &blob.ModifiedAccessConditions{IfMatch: props.ETag},
+					},
+				})
+			}
 			statusDescription := ""
 			if props.CopyStatusDescription != nil {
 				statusDescription = *props.CopyStatusDescription
 			}
-			return merr.WrapErrIoFailedReason(
+			return 0, merr.WrapErrIoFailedReason(
 				fmt.Sprintf("azure copy for %s finished with status %s: %s", dstObjectName, *props.CopyStatus, statusDescription))
 		case blob.CopyStatusTypePending:
 			if err := waitAzureCopyPoll(ctx, ticker); err != nil {
-				return err
+				return 0, err
 			}
 		default:
-			return merr.WrapErrIoFailedReason(
+			return 0, merr.WrapErrIoFailedReason(
 				fmt.Sprintf("azure copy for %s returned unknown status %s", dstObjectName, *props.CopyStatus))
 		}
 	}
@@ -387,6 +472,14 @@ func waitAzureCopyPoll(ctx context.Context, ticker *time.Ticker) error {
 func azureCopySourceIdentity(sourceURL string) string {
 	if i := strings.Index(sourceURL, "?"); i >= 0 {
 		sourceURL = sourceURL[:i]
+	}
+	if u, err := url.Parse(sourceURL); err == nil && u.Host != "" && (u.Scheme == "http" || u.Scheme == "https") {
+		port := u.Port()
+		if (u.Scheme == "https" && port == "443") || (u.Scheme == "http" && port == "80") {
+			u.Host = strings.TrimSuffix(u.Host, ":"+port)
+		}
+		u.Host = strings.ToLower(u.Host)
+		sourceURL = u.String()
 	}
 	// Compare the unescaped form: the service may echo an equivalent source
 	// URL with different percent-encoding than the request carried.

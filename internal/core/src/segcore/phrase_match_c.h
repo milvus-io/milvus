@@ -11,6 +11,7 @@
 
 #pragma once
 
+#include <stddef.h>
 #include <stdint.h>
 
 #include "common/common_type_c.h"
@@ -20,10 +21,12 @@ extern "C" {
 #endif
 
 CStatus
-compute_phrase_match_slop_c(const char* params,
-                            const char* query,
-                            const char* data,
-                            uint32_t* slop);
+compute_phrase_match_slop_with_len_c(const char* params,
+                                     const char* query,
+                                     size_t query_len,
+                                     const char* data,
+                                     size_t data_len,
+                                     uint32_t* slop);
 
 #ifdef __cplusplus
 }

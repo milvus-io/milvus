@@ -100,6 +100,14 @@ type DataVersion struct {
 	CompactVersion   int64
 }
 
+// EffectiveHandoffMinimum restricts legacy or invalid snapshots to their own data version.
+func EffectiveHandoffMinimum(data, minimum DataVersion) DataVersion {
+	if minimum == (DataVersion{}) || minimum.GT(data) {
+		return data
+	}
+	return minimum
+}
+
 // String returns the string representation of the data version.
 func (dv DataVersion) String() string {
 	return fmt.Sprintf("%d/%d", dv.StreamingVersion, dv.CompactVersion)

@@ -40,7 +40,11 @@ func (r *Runtime) Prepare(ctx context.Context, view walview.VChannelWALView) err
 	r.collection = collection
 	r.writeSchema = writeView.Schema
 	// Retain only the recapture hooks, not the snapshot payload and WAL tail.
-	r.view = walview.VChannelWALView{CaptureQueryView: view.CaptureQueryView, RuntimeContext: view.RuntimeContext}
+	r.view = walview.VChannelWALView{
+		CaptureQueryView:            view.CaptureQueryView,
+		CaptureQueryViewWithContext: view.CaptureQueryViewWithContext,
+		RuntimeContext:              view.RuntimeContext,
+	}
 	if view.PartitionIDs != nil {
 		r.loadedPartitions = make(map[int64]struct{}, len(view.PartitionIDs))
 		for _, id := range view.PartitionIDs {
@@ -106,8 +110,7 @@ func (r *Runtime) prepareSegments(ctx context.Context, view walview.VChannelWALV
 			return err
 		}
 	}
-	r.markGrowingTimeTick(view.BaseGrowingTimeTick)
-	r.markTransformTimeTick(view.BaseTransformTimeTick)
+	r.markTimeTicks(view.BaseGrowingTimeTick, view.BaseTransformTimeTick)
 	return nil
 }
 

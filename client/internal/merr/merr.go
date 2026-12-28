@@ -93,11 +93,13 @@ var (
 	ErrServiceInternal      = newRPCError("service internal error", 5, commonpb.ErrorCode_UnexpectedError, false, false)
 	ErrServiceUnimplemented = newRPCError("service unimplemented", 10, commonpb.ErrorCode_UnexpectedError, false, false)
 
-	ErrCollectionNotFound       = newRPCError("collection not found", 100, commonpb.ErrorCode_CollectionNotExists, false, false)
-	ErrCollectionSchemaMismatch = newRPCError("collection schema mismatch", 109, commonpb.ErrorCode_SchemaMismatch, false, true)
-	ErrIndexNotFound            = newRPCError("index not found", 700, commonpb.ErrorCode_IndexNotExist, false, false)
-	ErrParameterInvalid         = newRPCError("invalid parameter", 1100, commonpb.ErrorCode_IllegalArgument, false, true)
-	ErrParameterMissing         = newRPCError("missing required parameters", 1101, commonpb.ErrorCode_IllegalArgument, false, true)
+	ErrCollectionNotFound                   = newRPCError("collection not found", 100, commonpb.ErrorCode_CollectionNotExists, false, false)
+	ErrCollectionSchemaMismatch             = newRPCError("collection schema mismatch", 109, commonpb.ErrorCode_SchemaMismatch, false, true)
+	ErrCollectionPartialUpdateConflict      = newRPCError("partial update conflict", 111, commonpb.ErrorCode_UnexpectedError, false, false)
+	ErrCollectionConditionalUpsertExecution = newRPCError("conditional upsert execution failed", 112, commonpb.ErrorCode_UnexpectedError, false, false)
+	ErrIndexNotFound                        = newRPCError("index not found", 700, commonpb.ErrorCode_IndexNotExist, false, false)
+	ErrParameterInvalid                     = newRPCError("invalid parameter", 1100, commonpb.ErrorCode_IllegalArgument, false, true)
+	ErrParameterMissing                     = newRPCError("missing required parameters", 1101, commonpb.ErrorCode_IllegalArgument, false, true)
 
 	errUnexpected = newRPCError("unexpected error", unexpectedCode, commonpb.ErrorCode_UnexpectedError, false, false)
 )
@@ -306,6 +308,18 @@ func WrapErrServiceInternal(reason string, messages ...string) error {
 	message := ErrServiceInternal.message + ": " + reason
 	if len(messages) > 0 {
 		message = strings.Join(messages, "->") + ": " + message
+	}
+	return cloneWithMessage(ErrServiceInternal, message)
+}
+
+// WrapErrServiceInternalMsg formats the reason with fmt.Sprintf, unlike
+// WrapErrServiceInternal which appends the reason verbatim. With no args the
+// format is used verbatim, so a '%' in dynamic content is not misinterpreted
+// as a printf verb.
+func WrapErrServiceInternalMsg(format string, args ...any) error {
+	message := ErrServiceInternal.message + ": " + format
+	if len(args) > 0 {
+		message = fmt.Sprintf(message, args...)
 	}
 	return cloneWithMessage(ErrServiceInternal, message)
 }

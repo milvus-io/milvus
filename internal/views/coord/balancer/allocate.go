@@ -3,7 +3,8 @@ package balancer
 import (
 	"maps"
 	"math"
-	"sort"
+
+	"github.com/cespare/xxhash/v2"
 
 	"github.com/milvus-io/milvus/internal/views/coord/loadmgr"
 	"github.com/milvus-io/milvus/internal/views/qviews"
@@ -16,7 +17,6 @@ type allocationResult struct {
 	entries      []*SegmentDataView
 	assignments  map[int64]int64
 	rowsByNode   map[int64]int64
-	more         bool
 }
 
 // allocate produces a complete candidate for shardID against the supplied
@@ -35,67 +35,103 @@ func allocate(p *planningContext, shardID qviews.ShardID, baseRows map[int64]int
 	if desired == nil || shard == nil {
 		return nil
 	}
-	var entries []*SegmentDataView
 	collection := p.collectionForShard(shardID)
-	// Published-schema recovery must preserve its historical membership even
-	// when the current desired config has already released some partitions.
+	entries := shard.SegmentsBySize
+	// Published-schema recovery uses every segment of the retained view.
 	retained := p.recovery != nil && p.recovery.shardID == shardID
-	allPartitions := retained || collection.LoadsAllPartitions()
-	if allPartitions {
-		entries = make([]*SegmentDataView, 0, shard.SegmentCount)
-	}
-	for _, part := range shard.Partitions {
-		if !allPartitions && !collection.LoadsPartition(part.PartitionID) {
-			continue
+	if !retained && !collection.LoadsAllPartitions() {
+		var loaded []*SegmentDataView
+		for _, segment := range entries {
+			if collection.LoadsPartition(segment.PartitionID) {
+				loaded = append(loaded, segment)
+			}
 		}
-		entries = append(entries, part.Segments...)
+		entries = loaded
 	}
-	sort.Slice(entries, func(i, j int) bool {
-		if entries[i].LogicalSize != entries[j].LogicalSize {
-			return entries[i].LogicalSize > entries[j].LogicalSize
-		}
-		return entries[i].SegmentID < entries[j].SegmentID
-	})
-	ctx := newAllocationContext(p, shardID, baseRows, entries)
+	replica := collection.Planning().Replica(shardID.ReplicaID)
+	previous := replica.Fanout(shardID.VChannel)
+	ctx := newAllocationContext(p, shardID, baseRows, entries, previous)
+	if ctx.fanout != previous {
+		replica.StoreFanout(shardID.VChannel, ctx.fanout)
+	}
 	if len(entries) > 0 && len(ctx.nodes) == 0 {
 		return nil
 	}
-	original := currentSegmentNodes(p, shardID)
+	// Pin failure facts once for both mandatory and optional placement.
+	var original map[int64]int64
+	if entry := collection.GetShard(shardID); entry != nil {
+		if target := entry.Target(); target != nil {
+			original = target.Assignments
+		}
+		ctx.capacity = newCapacityPlacement(p, shardID, ctx.segments, entry.Stats().FailedResources)
+	}
 	eligible := make(map[int64]bool, len(ctx.nodes))
 	for _, node := range ctx.nodes {
 		eligible[node] = true
 	}
 	for _, segment := range entries {
 		if node, exists := original[segment.SegmentID]; exists && eligible[node] {
+			if !optional && ctx.capacity != nil {
+				if blocked, selfFailed, _, _ := ctx.capacity.state(segment.SegmentID, node); blocked && selfFailed {
+					continue
+				}
+			}
 			ctx.assign([]*SegmentDataView{segment}, node)
 		}
 	}
-	for _, segment := range entries {
-		if _, placed := ctx.assignments[segment.SegmentID]; placed {
-			continue
-		}
+	if len(ctx.assignments) < len(entries) {
 		if optional {
 			return nil
 		}
-		best, bestGain := ctx.nodes[0], -math.MaxFloat64
-		for _, node := range ctx.nodes {
-			gain, _ := ctx.evaluate([]*SegmentDataView{segment}, node)
-			if gain > bestGain+scoreEpsilon {
-				best, bestGain = node, gain
+		gains := make([]float64, len(ctx.nodes))
+		vchannelHash := xxhash.Sum64String(shardID.VChannel)
+		for _, segment := range entries {
+			if _, placed := ctx.assignments[segment.SegmentID]; placed {
+				continue
 			}
+			if ctx.capacity == nil {
+				best := 0
+				for i, node := range ctx.nodes {
+					gains[i], _ = ctx.evaluate([]*SegmentDataView{segment}, node)
+					if gains[i] > gains[best] {
+						best = i
+					}
+				}
+				node := ctx.mustDestination(gains, best, desired.CollectionID, shardID.ReplicaID, vchannelHash)
+				ctx.assign([]*SegmentDataView{segment}, node)
+				continue
+			}
+			best, bestGain := ctx.nodes[0], -math.MaxFloat64
+			var bestFailure qviews.QueryViewVersion
+			bestBlocked, selected := false, false
+			bestRisk := 0.0
+			for _, node := range ctx.nodes {
+				gain, _ := ctx.evaluate([]*SegmentDataView{segment}, node)
+				blocked, selfFailed, risk, failure := ctx.capacity.state(segment.SegmentID, node)
+				if !selfFailed && ctx.reusable[segment.SegmentID][node] {
+					blocked, risk = false, 0
+				}
+				better := !selected || (bestBlocked && !blocked)
+				if selected && blocked == bestBlocked {
+					if blocked && failure != bestFailure {
+						// No feasible alternative: keep probing fairly under the existing
+						// preparation backoff, without dropping the old serving view.
+						better = bestFailure.GT(failure)
+					} else {
+						better = risk < bestRisk-scoreEpsilon || (math.Abs(risk-bestRisk) <= scoreEpsilon && gain > bestGain+scoreEpsilon)
+					}
+				}
+				if better {
+					best, bestGain, bestRisk, bestFailure, bestBlocked, selected = node, gain, risk, failure, blocked, true
+				}
+			}
+			ctx.assign([]*SegmentDataView{segment}, best)
 		}
-		ctx.assign([]*SegmentDataView{segment}, best)
 	}
-	more := false
-	if optional {
+	if optional && ctx.config.OptimizationEnabled && !p.deferOptimization {
 		before := ctx.score()
 		baseline := maps.Clone(ctx.assignments)
-		cursor := p.search[shardID]
-		if cursor == nil {
-			cursor = &searchCursor{}
-			p.search[shardID] = cursor
-		}
-		more = ctx.optimize(entries, cursor)
+		ctx.optimize(entries)
 		after := ctx.score()
 		if after.global > before.global+scoreEpsilon || before.energy(ctx.config)-after.energy(ctx.config)-ctx.migrationCost(baseline) <= ctx.config.MinScoreGain {
 			ctx.assignments = baseline
@@ -112,13 +148,44 @@ func allocate(p *planningContext, shardID qviews.ShardID, baseRows map[int64]int
 			}
 		}
 	}
-	return &allocationResult{collectionID: desired.CollectionID, shard: shard, entries: entries, assignments: ctx.assignments, rowsByNode: ctx.rows, more: more}
+	return &allocationResult{collectionID: desired.CollectionID, shard: shard, entries: entries, assignments: ctx.assignments, rowsByNode: ctx.rows}
 }
 
-// materialize is called only for submitted candidates. The private sorted slice
-// retains immutable segment metadata; no native DataView protobuf is needed.
+// Keep the band anchored at the true maximum even if a lower gain wins a tie.
+func (ctx *allocationContext) mustDestination(gains []float64, maxIndex int, collectionID, replicaID int64, vchannelHash uint64) int64 {
+	best := ctx.nodes[maxIndex]
+	for i, node := range ctx.nodes {
+		if i == maxIndex || gains[maxIndex]-gains[i] > scoreEpsilon {
+			continue
+		}
+		if ctx.config.ResourceGroupWeight > 0 {
+			load, bestLoad := ctx.base[node]+ctx.rows[node], ctx.base[best]+ctx.rows[best]
+			if load != bestLoad {
+				if load < bestLoad {
+					best = node
+				}
+				continue
+			}
+		}
+		tie := allocTie(collectionID, replicaID, vchannelHash, node)
+		bestTie := allocTie(collectionID, replicaID, vchannelHash, best)
+		if tie < bestTie || (tie == bestTie && node < best) {
+			best = node
+		}
+	}
+	return best
+}
+
+// Mix the VChannel into the node key before applying layoutTie's SplitMix64 mixer.
+func allocTie(collectionID, replicaID int64, vchannelHash uint64, node int64) uint64 {
+	return layoutTie(collectionID, replicaID, node^int64(vchannelHash))
+}
+
+// materialize is called only for submitted candidates. The sorted slice
+// shares immutable segment metadata; no native DataView protobuf is needed.
 func (r *allocationResult) materialize(p *planningContext, shardID qviews.ShardID) *qviews.QueryViewAtCoordBuilder {
 	assignments := make(map[int64]map[int64][]int64)
+	rows := make(map[int64]int64, len(r.entries))
 	manifests := make(map[int64]int64, len(r.entries))
 	for _, segment := range r.entries {
 		node := r.assignments[segment.SegmentID]
@@ -127,6 +194,9 @@ func (r *allocationResult) materialize(p *planningContext, shardID qviews.ShardI
 		}
 		assignments[node][segment.PartitionID] = append(assignments[node][segment.PartitionID], segment.SegmentID)
 		manifests[segment.SegmentID] = segment.ManifestVersion
+		if !segment.MissingRowCount {
+			rows[segment.SegmentID] = segment.RowNum
+		}
 	}
 	stats := make(map[int64]int64, len(r.shard.Partitions))
 	for _, partition := range r.shard.Partitions {
@@ -135,8 +205,11 @@ func (r *allocationResult) materialize(p *planningContext, shardID qviews.ShardI
 	dataVersion, _ := p.DataVersionForCollection(r.collectionID)
 	return qviews.NewQueryViewAtCoordBuilderFromMetadata(shardID, qviews.QueryViewBuilderMetadata{
 		CollectionID: r.collectionID, DataVersion: dataVersion,
+		MinimumHandoffDataVersion:   p.MinimumHandoffDataVersionForCollection(r.collectionID),
+		RequiredStreamingVersion:    r.shard.RequiredStreamingVersion,
 		SchemaVersion:               p.SchemaVersion(r.collectionID),
 		TransformStartAfterTimetick: r.shard.TransformStartAfterTimetick(),
+		SegmentRowCounts:            rows,
 		SegmentManifestVersions:     manifests, PartitionStatsVersions: stats,
 	}).SetAssignments(assignments).SetLoadInfoVersion(p.ConfigVersion(r.collectionID)).
 		SetPreparationPriority(p.preparationPriority(shardID))
@@ -162,20 +235,20 @@ func findReplica(cfg *loadmgr.LoadConfig, replicaID int64) *loadmgr.ReplicaAssig
 }
 
 // syntheticDataView constructs the minimal DataViewOfCollection the builder
-// needs from the native shard snapshot. Only DataVersion, CollectionId, and
+// needs from the native shard snapshot. Only collection identity, data version, handoff bound, and
 // the target shard are populated — the builder does not look at other shards.
 // The native structure is decoupled from the viewpb wire format, so the shard
 // is re-materialized as proto here at the builder boundary, retaining the
 // runtime transform frontier and the exact segment materialization metadata.
 func syntheticDataView(
-	cfg *loadmgr.LoadConfig,
-	dv qviews.DataVersion,
+	data *CollectionDataView,
 	shard *ShardDataView,
 ) *viewpb.DataViewOfCollection {
 	return &viewpb.DataViewOfCollection{
-		CollectionId: cfg.CollectionID,
-		DataVersion:  dv.IntoProto(),
-		Shards:       []*viewpb.DataViewOfShard{shardDataViewToProto(shard)},
+		CollectionId:              data.CollectionID,
+		DataVersion:               data.DataVersion.IntoProto(),
+		MinimumHandoffDataVersion: qviews.EffectiveHandoffMinimum(data.DataVersion, data.MinimumHandoffDataVersion).IntoProto(),
+		Shards:                    []*viewpb.DataViewOfShard{shardDataViewToProto(shard)},
 	}
 }
 
@@ -188,6 +261,7 @@ func shardDataViewToProto(shard *ShardDataView) *viewpb.DataViewOfShard {
 	}
 	protoShard := &viewpb.DataViewOfShard{
 		Vchannel:                             shard.VChannel,
+		RequiredStreamingVersion:             shard.RequiredStreamingVersion,
 		GrowingTransformStartAfterTimetick:   shard.GrowingTransformStartAfterTimetick,
 		CompactedTransformStartAfterTimetick: shard.CompactedTransformStartAfterTimetick,
 		Partitions:                           make([]*viewpb.DataViewOfPartition, 0, len(shard.Partitions)),

@@ -32,7 +32,11 @@ func (hs *handlerServiceImpl) RunAnalyzer(ctx context.Context, req *streamingpb.
 				return err
 			}
 			defer resources.Close()
-			tokenizer, err := analyzer.NewAnalyzer(source.InlineAnalyzer.GetAnalyzerParams(), resources.ExtraInfo())
+			extra, err := analyzer.WithFileAccessCheck(resources.ExtraInfo())
+			if err != nil {
+				return err
+			}
+			tokenizer, err := analyzer.NewAnalyzer(source.InlineAnalyzer.GetAnalyzerParams(), extra)
 			if err != nil {
 				return err
 			}
@@ -60,25 +64,42 @@ func (hs *handlerServiceImpl) RunAnalyzer(ctx context.Context, req *streamingpb.
 	}
 }
 
-// ValidateAnalyzer fetches names from the analyzer parameters and pins their
-// IDs before native validation.
+// ValidateAnalyzer pins bindings for the batch and returns the IDs used by native construction.
 // No collection, WAL ownership, QueryView or loaded segments are required.
 func (hs *handlerServiceImpl) ValidateAnalyzer(ctx context.Context, req *streamingpb.StreamingNodeValidateAnalyzerRequest) (*streamingpb.StreamingNodeValidateAnalyzerResponse, error) {
+	ids, err := validateAnalyzers(ctx, req)
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	return &streamingpb.StreamingNodeValidateAnalyzerResponse{Status: merr.Status(err), ResourceIds: ids}, nil
+}
+
+func validateAnalyzers(ctx context.Context, req *streamingpb.StreamingNodeValidateAnalyzerRequest) ([]int64, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	params := make([]string, 0, len(req.GetAnalyzerInfos()))
 	for _, info := range req.GetAnalyzerInfos() {
-		params = append(params, info.GetParams())
-	}
-	resources, err := fileresource.Acquire(ctx, nil, params...)
-	if err != nil {
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
+		if !info.GetPreviouslyAdmitted() {
+			params = append(params, info.GetParams())
 		}
-		return &streamingpb.StreamingNodeValidateAnalyzerResponse{Status: merr.Status(err)}, nil
 	}
-	defer resources.Close()
+	var fresh, stored *fileresource.Resources
+	var err error
+	if len(params) > 0 {
+		fresh, err = fileresource.Acquire(ctx, nil, params...)
+		if err != nil {
+			return nil, err
+		}
+		defer fresh.Close()
+	}
+	if len(params) < len(req.GetAnalyzerInfos()) {
+		stored, err = fileresource.AcquireAdmitted(ctx, req.GetAdmittedResources())
+		if err != nil {
+			return nil, err
+		}
+		defer stored.Close()
+	}
 	resourceIDs := typeutil.NewSet[int64]()
 	for _, info := range req.GetAnalyzerInfos() {
 		if err := ctx.Err(); err != nil {
@@ -87,18 +108,18 @@ func (hs *handlerServiceImpl) ValidateAnalyzer(ctx context.Context, req *streami
 		if info.GetParams() != "" {
 			var params map[string]json.RawMessage
 			if err := json.Unmarshal([]byte(info.GetParams()), &params); err != nil || params == nil {
-				return &streamingpb.StreamingNodeValidateAnalyzerResponse{Status: merr.Status(merr.WrapErrParameterInvalidMsg("analyzer parameters must be a JSON object for field: %s, name: %s", info.GetField(), info.GetName()))}, nil
+				return nil, merr.WrapErrParameterInvalidMsg("analyzer parameters must be a JSON object for field: %s, name: %s", info.GetField(), info.GetName())
 			}
+		}
+		resources := fresh
+		if info.GetPreviouslyAdmitted() {
+			resources = stored
 		}
 		ids, err := resources.ValidateAnalyzer(info.GetParams())
 		if err != nil {
-			err = merr.Wrapf(err, "validate analyzer failed for field: %s, name: %s", info.GetField(), info.GetName())
-			// Validation results must not enter the readiness retry loop. In
-			// particular, a valid reference can still encounter local I/O failures
-			// after metadata validation; preserve their original classification.
-			return &streamingpb.StreamingNodeValidateAnalyzerResponse{Status: merr.Status(err)}, nil
+			return nil, merr.Wrapf(err, "validate analyzer failed for field: %s, name: %s", info.GetField(), info.GetName())
 		}
 		resourceIDs.Insert(ids...)
 	}
-	return &streamingpb.StreamingNodeValidateAnalyzerResponse{Status: merr.Success(), ResourceIds: resourceIDs.Collect()}, nil
+	return resourceIDs.Collect(), nil
 }

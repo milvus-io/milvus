@@ -39,7 +39,6 @@
 #include "storage/PluginLoader.h"
 #include "storage/Types.h"
 #include "storage/Util.h"
-#include "storage/loon_ffi/property_singleton.h"
 #include "storage/loon_ffi/util.h"
 
 namespace milvus::indexbuilder {
@@ -142,8 +141,7 @@ ConfigureManifestContext(
                                      info.external_source(),
                                      info.external_spec());
     }
-    storage::LoonFFIPropertiesSingleton::GetInstance()
-        .ApplyIndexBuildReadWindow(*properties);
+    SetReadBatchBytes(*properties, info.read_batch_bytes());
     context.set_loon_ffi_properties(std::move(properties));
 
     const auto is_milvus_table =
@@ -178,6 +176,12 @@ AdaptParams(const proto::indexcgo::BuildIndexInfo& info) {
     params[DIM_KEY] = CanonicalBuildDimension(info);
     params[DATA_TYPE_KEY] = info.field_schema().data_type();
     params[ELEMENT_TYPE_KEY] = info.field_schema().element_type();
+    if (info.field_schema().data_type() == proto::schema::DataType::Array ||
+        info.field_schema().data_type() ==
+            proto::schema::DataType::ArrayOfVector) {
+        params[index::ELEMENT_NULLABLE] =
+            info.field_schema().element_nullable();
+    }
     if (!info.stats_base_path().empty()) {
         params[STATS_BASE_PATH_KEY] = info.stats_base_path();
     }
@@ -309,6 +313,20 @@ MakeFileManagerContext(
     auto fs = storage::InitArrowFileSystem(storage_config);
     storage::FileManagerContext context(
         field_meta, index_meta, chunk_manager, std::move(fs));
+    if (info.has_struct_text_source()) {
+        const auto& source = info.struct_text_source();
+        storage::StructTextIndexSource native_source;
+        if (source.has_sibling_field_schema()) {
+            native_source.sibling_field_schema = source.sibling_field_schema();
+        }
+        native_source.sibling_insert_files.assign(
+            source.sibling_insert_files().begin(),
+            source.sibling_insert_files().end());
+        native_source.candidate_sibling_schemas.assign(
+            source.candidate_sibling_schemas().begin(),
+            source.candidate_sibling_schemas().end());
+        context.struct_text_source = std::move(native_source);
+    }
     if (!info.stats_base_path().empty()) {
         context.set_stats_base_path(info.stats_base_path());
     }
@@ -336,8 +354,13 @@ AdaptBuildIndexInfo(const proto::indexcgo::BuildIndexInfo& info,
                "index-build purpose does not match field type {}",
                field_type);
     if (purpose == BuildPurpose::TextIndex) {
-        AssertInfo(IsStringDataType(field_type),
-                   "text index build requires a string field");
+        AssertInfo(IsStringDataType(field_type) ||
+                       (field_type == DataType::ARRAY &&
+                        info.field_schema().element_type() ==
+                            proto::schema::DataType::VarChar &&
+                        IsStructSubField(info.field_schema().name())),
+                   "text index build requires a string field or VarChar struct "
+                   "sub-field");
     }
 
     auto params = AdaptParams(info);
@@ -377,7 +400,8 @@ AdaptBuildIndexInfo(const proto::indexcgo::BuildIndexInfo& info,
     BuildOutputSpec output;
     output.generation =
         !vector_field && (info.current_scalar_index_version() >= 3 ||
-                          adapted.family == index::families::kFmIndex)
+                          adapted.family == index::families::kFmIndex ||
+                          adapted.family == index::families::kBsi)
             ? storage::Generation::V3
             : storage::Generation::V1V2;
     output.storage_namespace = adapted.family == index::families::kText
@@ -399,6 +423,9 @@ AdaptBuildIndexInfo(const proto::indexcgo::BuildIndexInfo& info,
         // job does not set it. The session derives the missing prefix from the
         // rows it decodes.
         .expected_rows = info.num_rows(),
+        .min_effective_rows = info.min_effective_rows(),
+        .field_size = info.field_size(),
+        .read_batch_bytes = info.read_batch_bytes(),
         .staging_parent = staging_parent,
         .output = std::move(output),
         .json_path = json_path,
@@ -415,6 +442,11 @@ proto::cgo::IndexStats
 AdaptArtifactStats(const storage::ArtifactStats& stats) {
     proto::cgo::IndexStats result;
     result.set_mem_size(stats.MemSize());
+    if (const auto encrypted = stats.IsEncrypted(); encrypted.has_value()) {
+        result.set_encryption_state(
+            *encrypted ? proto::index::INDEX_ENCRYPTION_ENCRYPTED
+                       : proto::index::INDEX_ENCRYPTION_PLAIN);
+    }
     for (const auto& file : stats.Files()) {
         auto* output = result.add_serialized_index_infos();
         output->set_file_name(file.file_name);

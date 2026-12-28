@@ -18,9 +18,9 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/util/hookutil"
+	"github.com/milvus-io/milvus/internal/util/schemautil"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/segcorepb"
-	"github.com/milvus-io/milvus/pkg/v3/util/externalspec"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
@@ -36,10 +36,24 @@ type CreateCCollectionRequest struct {
 
 // CreateCCollection creates a CCollection from a CreateCCollectionRequest.
 func CreateCCollection(req *CreateCCollectionRequest) (*CCollection, error) {
+	collection, err := createCCollection(req)
+	if err != nil {
+		return nil, err
+	}
+	release, err := acquireCollectionCipherContext(req.Schema.GetProperties(), req.CollectionID)
+	if err != nil {
+		collection.Release()
+		return nil, err
+	}
+	collection.releaseCipherContext = release
+	return collection, nil
+}
+
+func createCCollection(req *CreateCCollectionRequest) (*CCollection, error) {
 	if req.ShareSchema {
 		return createSharedSchemaCollection(req)
 	}
-	schemaBlob, err := externalspec.MarshalCollectionSchema(req.Schema)
+	schemaBlob, err := schemautil.MarshalCollectionSchemaForNative(req.Schema)
 	if err != nil {
 		return nil, merr.Wrap(err, "marshal schema failed")
 	}
@@ -96,11 +110,12 @@ type CCollection struct {
 	schemaMu     sync.RWMutex
 	// schemaVersion uses the same ordering token as the native Collection.
 	// WAL callers pass a timetick, not the logical Schema.Version.
-	schemaVersion uint64
-	schema        *schemapb.CollectionSchema
-	indexMetaMu   sync.RWMutex
-	indexMeta     *segcorepb.CollectionIndexMeta
-	releaseSchema func()
+	schemaVersion        uint64
+	schema               *schemapb.CollectionSchema
+	indexMetaMu          sync.RWMutex
+	indexMeta            *segcorepb.CollectionIndexMeta
+	releaseSchema        func()
+	releaseCipherContext func()
 }
 
 // ID returns the collection ID.
@@ -158,7 +173,7 @@ func (c *CCollection) UpdateSchema(sch *schemapb.CollectionSchema, version uint6
 		return merr.WrapErrServiceInternalMsg("cannot mutate a QueryView schema binding")
 	}
 
-	schemaBlob, err := externalspec.MarshalCollectionSchema(sch)
+	schemaBlob, err := schemautil.MarshalCollectionSchemaForNative(sch)
 	if err != nil {
 		return err
 	}
@@ -179,6 +194,10 @@ func (c *CCollection) Release() {
 	if c.releaseSchema != nil {
 		c.releaseSchema()
 		c.releaseSchema = nil
+	}
+	if c.releaseCipherContext != nil {
+		c.releaseCipherContext()
+		c.releaseCipherContext = nil
 	}
 }
 
@@ -237,7 +256,8 @@ func createSharedSchemaCollection(req *CreateCCollectionRequest) (*CCollection, 
 	readCollectionSchemas.Lock()
 	entry := readCollectionSchemas.entries[key]
 	if entry == nil {
-		owner, err := CreateCCollection(&CreateCCollectionRequest{CollectionID: req.CollectionID, Schema: req.Schema})
+		// Only bindings consume keys. The pool owner holds the parsed schema.
+		owner, err := createCCollection(&CreateCCollectionRequest{CollectionID: req.CollectionID, Schema: req.Schema})
 		if err != nil {
 			readCollectionSchemas.Unlock()
 			return nil, err

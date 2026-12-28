@@ -156,10 +156,6 @@ type PlanExplanation struct {
 	ScoreOption    *ScoreOptionExplanation    `json:"score_option,omitempty"`
 	FunctionChains []FunctionChainExplanation `json:"function_chains,omitempty"`
 	Options        *PlanOptionsExplanation    `json:"options,omitempty"`
-	// Namespace is set whenever the plan carries one, an empty string
-	// included: segcore adds a `$namespace == value` predicate on presence,
-	// so a present empty namespace is not the same plan as an absent one.
-	Namespace *string `json:"namespace,omitempty"`
 	// UnknownNodeCount counts expression nodes, value kinds, and plan node
 	// kinds this version does not recognize, whether they decode as a Go type
 	// this version has no case for or, when the plan comes from a newer
@@ -219,6 +215,9 @@ type GroupByExplanation struct {
 	Fields          []FieldRef `json:"fields"`
 	GroupSize       int64      `json:"group_size"`
 	StrictGroupSize bool       `json:"strict_group_size"`
+	// MaxGroupSize is how many entities per group the search keeps when it is
+	// larger than GroupSize, as in hybrid sub-searches.
+	MaxGroupSize int64 `json:"max_group_size,omitempty"`
 }
 
 // IteratorExplanation describes search-iterator paging. The session token is
@@ -502,10 +501,6 @@ func ExplainPlan(plan *planpb.PlanNode, schema *typeutil.SchemaHelper, opts *Exp
 		DynamicFields: append([]string{}, plan.GetDynamicFields()...),
 		Scorers:       make([]ScorerExplanation, 0, len(plan.GetScorers())),
 	}
-	if plan.Namespace != nil {
-		namespace := plan.GetNamespace()
-		out.Namespace = &namespace
-	}
 
 	switch node := plan.GetNode().(type) {
 	case *planpb.PlanNode_VectorAnns:
@@ -578,9 +573,6 @@ func (p *PlanExplanation) Text() string {
 	} else {
 		fmt.Fprintf(&b, "plan: %s\n", p.PlanType)
 	}
-	if p.Namespace != nil {
-		fmt.Fprintf(&b, "namespace: %q\n", *p.Namespace)
-	}
 	if vs := p.VectorSearch; vs != nil {
 		fmt.Fprintf(&b, "search: %s (%s) metric=%s topk=%d round_decimal=%d%s\n",
 			fieldLabel(vs.Field), vs.VectorType, vs.MetricType, vs.TopK, vs.RoundDecimal, indexLabel(vs.Field))
@@ -593,8 +585,12 @@ func (p *PlanExplanation) Text() string {
 			}
 		}
 		if g := vs.GroupBy; g != nil {
-			fmt.Fprintf(&b, "group_by: %s group_size=%d strict=%t\n",
+			fmt.Fprintf(&b, "group_by: %s group_size=%d strict=%t",
 				strings.Join(fieldLabels(g.Fields), ", "), g.GroupSize, g.StrictGroupSize)
+			if g.MaxGroupSize > 0 {
+				fmt.Fprintf(&b, " max_group_size=%d", g.MaxGroupSize)
+			}
+			b.WriteString("\n")
 		}
 		if it := vs.Iterator; it != nil {
 			fmt.Fprintf(&b, "iterator: batch_size=%d", it.BatchSize)
@@ -706,6 +702,9 @@ func (e *explainer) vectorSearch(anns *planpb.VectorANNS) *VectorSearchExplanati
 			Fields:          e.fields(groupIDs),
 			GroupSize:       info.GetGroupSize(),
 			StrictGroupSize: info.GetStrictGroupSize(),
+		}
+		if info.GetMaxGroupSize() > info.GetGroupSize() {
+			vs.GroupBy.MaxGroupSize = info.GetMaxGroupSize()
 		}
 	}
 	if it := info.GetSearchIteratorV2Info(); it != nil {

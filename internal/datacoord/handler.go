@@ -255,7 +255,7 @@ func retrieveQuerySegments(validSegmentInfos map[int64]*meta.SegmentInfo,
 ) (typeutil.UniqueSet, typeutil.UniqueSet) {
 	segmentIndexed := func(segID UniqueID) bool {
 		segment := validSegmentInfos[segID]
-		return indexed.Contain(segID) || (segment != nil && (segment.GetIsSorted() || segment.GetIsSortedByNamespace()) && segment.GetNumOfRows() < Params.DataCoordCfg.MinSegmentNumRowsToEnableIndex.GetAsInt64())
+		return indexed.Contain(segID) || (segment != nil && segment.GetIsSorted() && segment.GetNumOfRows() < Params.DataCoordCfg.MinSegmentNumRowsToEnableIndex.GetAsInt64())
 	}
 	fallbackParentReady := func(segID UniqueID) bool { return indexed.Contain(segID) }
 	return meta.RetrieveSegment(validSegmentInfos, flushedIDs, droppedIDs, segmentIndexed, fallbackParentReady)
@@ -278,13 +278,10 @@ func (h *ServerHandler) GetCurrentSegmentsView(ctx context.Context, channel meta
 		levelZeroIDs = make(typeutil.UniqueSet)
 	)
 
-	// cannot use GetSegmentsByChannel since dropped segments are needed here
-	segments := h.s.meta.GetRealSegmentsForChannel(channel.GetName())
-
-	// R10: staged (invisible) members of uncommitted groups are excluded from the
-	// segments view — they are unpublished by construction and must not leak
-	// into growingIDs.
-	unpublished := h.s.meta.UnpublishedSegmentMembers(ctx, channel.GetCollectionID())
+	// Dropped segments are needed here. R10: staged (invisible) members of
+	// uncommitted groups are left out — they are unpublished by construction
+	// and must not leak into growingIDs.
+	segments := h.s.meta.PublishedSegmentsForChannel(channel.GetCollectionID(), channel.GetName())
 
 	validSegmentInfos := make(map[int64]*meta.SegmentInfo)
 	for _, s := range segments {
@@ -305,10 +302,6 @@ func (h *ServerHandler) GetCurrentSegmentsView(ctx context.Context, channel meta
 		if !committed && s.GetStartPosition() == nil && s.GetDmlPosition() == nil && len(s.GetBinlogs()) == 0 {
 			continue
 		}
-		if unpublished.Contain(s.GetID()) {
-			continue
-		}
-
 		validSegmentInfos[s.GetID()] = s
 		switch {
 		case s.GetState() == commonpb.SegmentState_Dropped:
@@ -343,6 +336,7 @@ func (h *ServerHandler) GetCurrentSegmentsView(ctx context.Context, channel meta
 		DroppedSegmentIDs:   droppedIDs.Collect(),
 		L0SegmentIDs:        levelZeroIDs.Collect(),
 		ImportingSegmentIDs: importingIDs.Collect(),
+		Segments:            validSegmentInfos,
 	}
 }
 
@@ -568,14 +562,10 @@ func (h *ServerHandler) ListLoadedSegments(ctx context.Context) ([]int64, error)
 // - Point-in-time restore for data rollback
 // - Collection cloning to different database/cluster
 func (h *ServerHandler) GenSnapshot(ctx context.Context, collectionID UniqueID, channelSeekPositions []*msgpb.MsgPosition) (*snapshotstorage.SnapshotData, error) {
-	// get coll info
 	collInfo, err := h.s.meta.GetCollectionOrNotFound(collectionID)
 	if err != nil {
 		return nil, err
 	}
-	partitionIDs := append(slices.Clone(collInfo.Partitions), collInfo.DroppingPartitions...)
-	partitionMapping := maps.Clone(collInfo.PartitionIDsByName)
-
 	// These positions come from the consuming-acked CreateSnapshot broadcast.
 	// Recovery checkpoints may lag behind this collection's durable data.
 	if len(channelSeekPositions) == 0 {
@@ -591,24 +581,24 @@ func (h *ServerHandler) GenSnapshot(ctx context.Context, collectionID UniqueID, 
 		snapshotTs = min(snapshotTs, position.GetTimestamp())
 	}
 
-	indexes := h.s.indexMeta.GetIndexesForCollection(collectionID, "")
-	indexInfos := lo.FilterMap(indexes, func(idx *model.Index, _ int) (*indexpb.IndexInfo, bool) {
-		return &indexpb.IndexInfo{
-			IndexID:         idx.IndexID,
-			CollectionID:    idx.CollectionID,
-			FieldID:         idx.FieldID,
-			IndexName:       idx.IndexName,
-			TypeParams:      idx.TypeParams,
-			IndexParams:     idx.IndexParams,
-			IsAutoIndex:     idx.IsAutoIndex,
-			UserIndexParams: idx.UserIndexParams,
-		}, true
-	})
-
-	// get segment info
 	candidateSegments := h.s.meta.SnapshotCandidateSegments(collectionID)
-	segments := make([]*meta.SegmentInfo, 0, len(candidateSegments))
-	for _, info := range candidateSegments {
+	indexes := h.s.indexMeta.GetIndexesForCollection(collectionID, "")
+	physical := h.s.indexMeta.PhysicalIndexFilter(collectionID)
+	indexDefinitions := make(map[int64]*indexpb.IndexInfo, len(indexes))
+
+	for _, idx := range indexes {
+		if physical(idx) {
+			indexDefinitions[idx.IndexID] = snapshotIndexInfo(idx)
+		}
+	}
+
+	segmentInfos := make([]*datapb.SegmentInfo, 0, len(candidateSegments))
+	tasks := make(map[int64]map[int64]*model.SegmentIndex, len(candidateSegments))
+	for _, candidate := range candidateSegments {
+		info, records := h.captureSnapshotSegment(ctx, collectionID, candidate.GetID(), physical)
+		if info == nil {
+			return nil, merr.WrapErrServiceNotReadyMsg("snapshot segment %d changed during capture", candidate.GetID())
+		}
 		segmentHasData := len(info.GetBinlogs()) > 0 || len(info.GetDeltalogs()) > 0
 		if !segmentHasData {
 			segmentHasData, err = meta.HasCommittedManifest(info)
@@ -627,19 +617,16 @@ func (h *ServerHandler) GenSnapshot(ctx context.Context, collectionID UniqueID, 
 				info.GetInsertChannel())
 		}
 		if meta.SegmentEffectiveTs(info.SegmentInfo) < seekTs {
-			segments = append(segments, info)
+			segmentInfos = append(segmentInfos, info.SegmentInfo)
+			tasks[info.GetID()] = records
 		}
 	}
 
-	if len(segments) == 0 {
+	if len(segmentInfos) == 0 {
 		mlog.Info(ctx, "no segments found for collection when generating snapshot",
 			mlog.FieldCollectionID(collectionID),
 			mlog.Uint64("snapshotTs", snapshotTs))
 	}
-
-	segmentInfos := lo.Map(segments, func(segment *meta.SegmentInfo, _ int) *datapb.SegmentInfo {
-		return proto.Clone(segment.SegmentInfo).(*datapb.SegmentInfo)
-	})
 
 	err = binlog.DecompressMultiBinLogs(segmentInfos)
 	if err != nil {
@@ -651,7 +638,7 @@ func (h *ServerHandler) GenSnapshot(ctx context.Context, collectionID UniqueID, 
 	}
 
 	// get delta logs from compactTo segments
-	lo.ForEach(segmentInfos, func(segInfo *datapb.SegmentInfo, _ int) {
+	for _, segInfo := range segmentInfos {
 		deltalogs, err := h.GetDeltaLogFromCompactTo(ctx, segInfo.GetID())
 		if err != nil {
 			mlog.Error(ctx, "get delta logs from compactTo failed when generating snapshot",
@@ -659,76 +646,138 @@ func (h *ServerHandler) GenSnapshot(ctx context.Context, collectionID UniqueID, 
 				mlog.Uint64("snapshotTs", snapshotTs),
 				mlog.FieldSegmentID(segInfo.GetID()),
 				mlog.Err(err))
-			return
+			continue
 		}
-		segInfo.Deltalogs = append(segInfo.GetDeltalogs(), deltalogs...)
-	})
+		if len(deltalogs) > 0 {
+			segInfo.Deltalogs = append(segInfo.GetDeltalogs(), deltalogs...)
+			if segInfo.GetStorageVersion() >= storage.StorageV3 {
+				mergeSnapshotDeltaStats(segInfo.Stats, deltalogs)
+			}
+		}
+	}
 
+	var rootPath string
+	if h.s.meta.ChunkManager != nil {
+		rootPath = h.s.meta.ChunkManager.RootPath()
+	}
+	segmentIDs := make([]int64, 0, len(segmentInfos))
+	var manifestBuildIDs []int64
 	segDescList := make([]*datapb.SegmentDescription, 0, len(segmentInfos))
 	for _, segInfo := range segmentInfos {
-		indexesFiles, err := uncompressIndexFiles(h, segInfo)
+		indexFiles, buildIDs, err := collectSnapshotIndexSummaries(segInfo, indexDefinitions, tasks[segInfo.GetID()], rootPath)
 		if err != nil {
 			return nil, err
 		}
-		uncompressedJSONStats := make(map[int64]*datapb.JsonKeyStats)
-		for id, jsonStats := range segInfo.GetJsonKeyStats() {
-			uncompressedJSONStats[id] = uncompressJSONStats(h, segInfo, jsonStats)
+		segmentIDs = append(segmentIDs, segInfo.GetID())
+		manifestBuildIDs = append(manifestBuildIDs, buildIDs...)
+		segDescList = append(segDescList, h.snapshotDescription(segInfo, indexFiles, collInfo.IsExternal()))
+	}
+
+	data := &snapshotstorage.SnapshotData{
+		SnapshotInfo:           &datapb.SnapshotInfo{CollectionId: collectionID, CreateTs: int64(snapshotTs), ChannelSeekPositions: channelSeekPositions},
+		Segments:               segDescList,
+		SegmentIDs:             segmentIDs,
+		BuildIDs:               manifestBuildIDs,
+		IndexFilesFromManifest: h.s.indexMeta.UsesSegmentSummaries(),
+	}
+	// Pre-BARRIER WAL messages included partitions still being dropped.
+	data.SnapshotInfo.PartitionIds = append(slices.Clone(collInfo.Partitions), collInfo.DroppingPartitions...)
+	populateSnapshotMetadata(data, collInfo, indexes)
+	return data, nil
+}
+
+func snapshotIndexInfo(idx *model.Index) *indexpb.IndexInfo {
+	return &indexpb.IndexInfo{
+		IndexID:         idx.IndexID,
+		CollectionID:    idx.CollectionID,
+		FieldID:         idx.FieldID,
+		IndexName:       idx.IndexName,
+		TypeParams:      idx.TypeParams,
+		IndexParams:     idx.IndexParams,
+		IsAutoIndex:     idx.IsAutoIndex,
+		UserIndexParams: idx.UserIndexParams,
+	}
+}
+
+func populateSnapshotMetadata(data *snapshotstorage.SnapshotData, collInfo *meta.CollectionInfo, indexes []*model.Index) {
+	partitionIDs := data.SnapshotInfo.PartitionIds
+	partitionMapping := maps.Clone(collInfo.PartitionIDsByName)
+	for name, id := range partitionMapping {
+		if !slices.Contains(partitionIDs, id) {
+			delete(partitionMapping, name)
 		}
-		var fieldSizes *datapb.FieldLogicalSizes
-		if !collInfo.IsExternal() {
-			fieldSizes = meta.SegmentFieldLogicalSizes(segInfo)
-		}
-		segDescList = append(segDescList, &datapb.SegmentDescription{
-			SegmentId:         segInfo.GetID(),
-			SegmentLevel:      segInfo.GetLevel(),
-			PartitionId:       segInfo.GetPartitionID(),
-			ChannelName:       segInfo.GetInsertChannel(),
-			NumOfRows:         segInfo.GetNumOfRows(),
-			StartPosition:     segInfo.GetStartPosition(),
-			DmlPosition:       segInfo.GetDmlPosition(),
-			CommitTimestamp:   segInfo.GetCommitTimestamp(),
-			StorageVersion:    segInfo.GetStorageVersion(),
-			IsSorted:          segInfo.GetIsSorted(),
-			Binlogs:           segInfo.GetBinlogs(),
-			Deltalogs:         segInfo.GetDeltalogs(),
-			Statslogs:         segInfo.GetStatslogs(),
-			Bm25Statslogs:     segInfo.GetBm25Statslogs(),
-			IndexFiles:        indexesFiles,
-			JsonKeyIndexFiles: uncompressedJSONStats,
-			TextIndexFiles:    segInfo.GetTextStatsLogs(),
-			ManifestPath:      segInfo.GetManifestPath(),
-			ManifestHasIndex:  proto.Bool(segInfo.GetManifestHasIndex()),
-			FieldLogicalSizes: fieldSizes,
-		})
+	}
+
+	indexInfos := make([]*indexpb.IndexInfo, 0, len(indexes))
+	for _, idx := range indexes {
+		indexInfos = append(indexInfos, snapshotIndexInfo(idx))
 	}
 
 	// Clone schema and add consistency level to properties
 	// This is needed because mustConsumeConsistencyLevel in restore expects consistency level in schema.Properties
 	schema := proto.Clone(collInfo.Schema).(*schemapb.CollectionSchema)
+	isTruncatingFlag := func(property *commonpb.KeyValuePair) bool {
+		return property.GetKey() == common.CollectionOnTruncatingKey
+	}
+	schema.Properties = slices.DeleteFunc(schema.Properties, isTruncatingFlag)
 	schema.Properties = append(schema.Properties, &commonpb.KeyValuePair{
 		Key:   common.ConsistencyLevel,
 		Value: strconv.Itoa(int(collInfo.ConsistencyLevel)),
 	})
 
-	return &snapshotstorage.SnapshotData{
-		SnapshotInfo: &datapb.SnapshotInfo{
-			CollectionId:         collectionID,
-			PartitionIds:         partitionIDs,
-			CreateTs:             int64(snapshotTs),
-			ChannelSeekPositions: channelSeekPositions,
-		},
-		Collection: &datapb.CollectionDescription{
-			Schema:              schema,
-			NumShards:           int64(collInfo.ShardsNum),
-			NumPartitions:       int64(len(partitionIDs)),
-			ConsistencyLevel:    collInfo.ConsistencyLevel,
-			Properties:          common.CloneKeyValuePairs(collInfo.Properties),
-			Partitions:          partitionMapping,
-			VirtualChannelNames: slices.Clone(collInfo.VChannelNames),
-		},
-		Indexes:  indexInfos,
-		Segments: segDescList,
-	}, nil
+	data.Collection = &datapb.CollectionDescription{
+		Schema:              schema,
+		NumShards:           int64(collInfo.ShardsNum),
+		NumPartitions:       int64(len(partitionIDs)),
+		ConsistencyLevel:    collInfo.ConsistencyLevel,
+		Properties:          slices.DeleteFunc(common.CloneKeyValuePairs(collInfo.Properties), isTruncatingFlag),
+		Partitions:          partitionMapping,
+		VirtualChannelNames: slices.Clone(collInfo.VChannelNames),
+	}
+	data.Indexes = indexInfos
+}
+
+func (h *ServerHandler) captureSnapshotSegment(ctx context.Context, collectionID, segmentID int64, physical func(*model.Index) bool) (*meta.SegmentInfo, map[int64]*model.SegmentIndex) {
+	// Column replacement publishes the manifest and retires index rows under
+	// the writer lock, with the field-index lock acquired first.
+	h.s.indexMeta.RLockFieldIndexes()
+	defer h.s.indexMeta.RUnlockFieldIndexes()
+	defer h.s.meta.LockSegments(segmentID)()
+
+	info := h.s.meta.GetSegment(ctx, segmentID)
+	if info == nil || info.GetState() == commonpb.SegmentState_Dropped || info.GetIsImporting() ||
+		info.GetState() == commonpb.SegmentState_Importing {
+		return nil, nil
+	}
+	return info.Clone(), h.s.indexMeta.GetSegmentIndexTasksLocked(collectionID, segmentID, physical)
+}
+
+func collectSnapshotIndexSummaries(segment *datapb.SegmentInfo, definitions map[int64]*indexpb.IndexInfo, tasks map[int64]*model.SegmentIndex, rootPath string) ([]*indexpb.IndexFilePathInfo, []int64, error) {
+	records, artifacts, err := meta.MergeSegmentIndexSummaries(segment, tasks, func(id int64) bool { return definitions[id] != nil })
+	if err != nil {
+		return nil, nil, err
+	}
+	var explicit []*indexpb.IndexFilePathInfo
+	buildIDs := make([]int64, 0, len(artifacts))
+	for id, record := range records {
+		if record.IndexState != commonpb.IndexState_Finished || definitions[id] == nil {
+			continue
+		}
+		if _, hasArtifact := artifacts[id]; hasArtifact {
+			buildIDs = append(buildIDs, record.BuildID)
+			continue
+		}
+		definition := definitions[id]
+		params := segmentIndexParams(definition.GetIndexParams(), definition.GetTypeParams(), record.IndexType)
+		info := indexFilePathInfo(segment.GetID(), record, definition, params)
+		info.IndexName = definition.GetIndexName()
+		info.IndexFilePaths, err = meta.SegmentIndexFilePaths(rootPath, record, segment)
+		if err != nil {
+			return nil, nil, err
+		}
+		explicit = append(explicit, info)
+	}
+	return explicit, buildIDs, nil
 }
 
 func uncompressJSONStats(h *ServerHandler, segInfo *datapb.SegmentInfo, jsonStats *datapb.JsonKeyStats) *datapb.JsonKeyStats {
@@ -736,48 +785,6 @@ func uncompressJSONStats(h *ServerHandler, segInfo *datapb.SegmentInfo, jsonStat
 	statsMap := map[int64]*datapb.JsonKeyStats{jsonStats.GetFieldID(): uncompressedJSONStats}
 	metautil.BuildJSONKeyStatsPaths(h.s.meta.ChunkManager.RootPath(), segInfo, statsMap)
 	return uncompressedJSONStats
-}
-
-func uncompressIndexFiles(h *ServerHandler, segment *datapb.SegmentInfo) ([]*indexpb.IndexFilePathInfo, error) {
-	segIdxes := h.s.indexMeta.GetSegmentIndexesUnsafe(segment.GetCollectionID(), segment.GetID())
-	indexesFiles := make([]*indexpb.IndexFilePathInfo, 0)
-	for _, segIdx := range segIdxes {
-		if segIdx.IndexState == commonpb.IndexState_Finished {
-			fieldID := h.s.indexMeta.GetFieldIDByIndexID(segIdx.CollectionID, segIdx.IndexID)
-			indexName := h.s.indexMeta.GetIndexNameByID(segIdx.CollectionID, segIdx.IndexID)
-
-			// Use the segment already selected for this snapshot, rather than
-			// looking it up again while metadata may be changing.
-			indexFilePaths, err := meta.SegmentIndexFilePaths(h.s.meta.ChunkManager.RootPath(), segIdx, segment)
-			if err != nil {
-				return nil, err
-			}
-			indexParams := h.s.indexMeta.GetIndexParams(segIdx.CollectionID, segIdx.IndexID)
-			indexParams = append(indexParams, h.s.indexMeta.GetTypeParams(segIdx.CollectionID, segIdx.IndexID)...)
-			if segIdx.IndexType != "" {
-				setIndexParam(indexParams, common.IndexTypeKey, segIdx.IndexType)
-			}
-
-			indexesFiles = append(indexesFiles, &indexpb.IndexFilePathInfo{
-				SegmentID:                 segment.GetID(),
-				FieldID:                   fieldID,
-				IndexID:                   segIdx.IndexID,
-				BuildID:                   segIdx.BuildID,
-				IndexName:                 indexName,
-				IndexType:                 segIdx.IndexType,
-				IndexParams:               indexParams,
-				IndexFilePaths:            indexFilePaths,
-				SerializedSize:            segIdx.IndexSerializedSize,
-				MemSize:                   segIdx.IndexMemSize,
-				IndexVersion:              segIdx.IndexVersion,
-				NumRows:                   segIdx.NumRows,
-				CurrentIndexVersion:       segIdx.CurrentIndexVersion,
-				CurrentScalarIndexVersion: segIdx.CurrentScalarIndexVersion,
-				IndexStorePathVersion:     segIdx.IndexStorePathVersion,
-			})
-		}
-	}
-	return indexesFiles, nil
 }
 
 func (h *ServerHandler) GetDeltaLogFromCompactTo(ctx context.Context, segmentID UniqueID) ([]*datapb.FieldBinlog, error) {
@@ -810,4 +817,75 @@ func (h *ServerHandler) GetDeltaLogFromCompactTo(ctx context.Context, segmentID 
 	}
 
 	return getChildrenDelta(segmentID)
+}
+
+// mergeSnapshotDeltaStats incrementally folds compactTo deltalogs into stats
+// without resetting previously accumulated manifest-owned delta counters.
+func mergeSnapshotDeltaStats(stats *datapb.Statistics, addedDeltalogs []*datapb.FieldBinlog) {
+	if stats == nil || len(addedDeltalogs) == 0 {
+		return
+	}
+	deltaInc := storage.BuildStatsFromFieldBinlogs(nil, nil, nil, addedDeltalogs)
+	if inc := deltaInc.GetDeltaBinlogSize(); inc > 0 {
+		headroom := snapshotstorage.CapSegmentStatsSize(stats.GetInsertBinlogSize(), stats.GetStatsBinlogSize(), math.MaxInt64)
+		if stats.DeltaBinlogSize >= headroom {
+			stats.DeltaBinlogSize = headroom
+		} else if inc > headroom-stats.DeltaBinlogSize {
+			stats.DeltaBinlogSize = headroom
+		} else {
+			stats.DeltaBinlogSize += inc
+		}
+	}
+	stats.DeltaBinlogCount += deltaInc.GetDeltaBinlogCount()
+	stats.DeleteNumRows += deltaInc.GetDeleteNumRows()
+	if tsFrom := deltaInc.GetDeltaTimestampFrom(); tsFrom != 0 && (stats.DeltaTimestampFrom == 0 || tsFrom < stats.DeltaTimestampFrom) {
+		stats.DeltaTimestampFrom = tsFrom
+	}
+	if tsTo := deltaInc.GetDeltaTimestampTo(); tsTo > stats.DeltaTimestampTo {
+		stats.DeltaTimestampTo = tsTo
+	}
+}
+
+func (h *ServerHandler) snapshotDescription(segInfo *datapb.SegmentInfo, indexFiles []*indexpb.IndexFilePathInfo, external bool) *datapb.SegmentDescription {
+	uncompressedJSONStats := make(map[int64]*datapb.JsonKeyStats)
+	for id, jsonStats := range segInfo.GetJsonKeyStats() {
+		uncompressedJSONStats[id] = uncompressJSONStats(h, segInfo, jsonStats)
+	}
+	var fieldSizes *datapb.FieldLogicalSizes
+	if !external {
+		fieldSizes = meta.SegmentFieldLogicalSizes(segInfo)
+	}
+	var stats *datapb.Statistics
+	if segInfo.GetStorageVersion() >= storage.StorageV3 {
+		stats = segInfo.GetStats()
+		if stats != nil {
+			stats.FieldLogicalSizes = nil
+		}
+		if !snapshotstorage.HasNonEmptySegmentStats(stats) {
+			stats = nil
+		}
+	}
+	return &datapb.SegmentDescription{
+		SegmentId:         segInfo.GetID(),
+		SegmentLevel:      segInfo.GetLevel(),
+		PartitionId:       segInfo.GetPartitionID(),
+		ChannelName:       segInfo.GetInsertChannel(),
+		NumOfRows:         segInfo.GetNumOfRows(),
+		StartPosition:     segInfo.GetStartPosition(),
+		DmlPosition:       segInfo.GetDmlPosition(),
+		CommitTimestamp:   segInfo.GetCommitTimestamp(),
+		StorageVersion:    segInfo.GetStorageVersion(),
+		IsSorted:          segInfo.GetIsSorted(),
+		Binlogs:           segInfo.GetBinlogs(),
+		Deltalogs:         segInfo.GetDeltalogs(),
+		Statslogs:         segInfo.GetStatslogs(),
+		Bm25Statslogs:     segInfo.GetBm25Statslogs(),
+		IndexFiles:        indexFiles,
+		JsonKeyIndexFiles: uncompressedJSONStats,
+		TextIndexFiles:    segInfo.GetTextStatsLogs(),
+		ManifestPath:      segInfo.GetManifestPath(),
+		ManifestHasIndex:  proto.Bool(segInfo.GetManifestHasIndex()),
+		FieldLogicalSizes: fieldSizes,
+		Stats:             stats,
+	}
 }

@@ -6,6 +6,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus/internal/views/coord/balancer/api"
@@ -143,6 +144,79 @@ func TestCacheLateDataViewRefreshesOnlyUnknownFootprints(t *testing.T) {
 	c.PublishShard(shard, cacheStats(1000, 1, 7, coordview.SegmentStateUp, true))
 	c.PublishDataView(1, cacheData(1, shard.VChannel, 99))
 	require.Equal(t, int64(7), c.GetNode(1).Info().UpLogicalSize)
+}
+
+func TestInitialShardPublicationRetainsStoppingUpdate(t *testing.T) {
+	const (
+		upNode        int64 = 1
+		preparingNode int64 = 2
+		segment       int64 = 1000
+		rows          int64 = 100
+	)
+	c := New(nil)
+	shard := cacheShard(1, 10)
+	c.PublishNode(upNode, &api.NodeInfo{NodeID: upNode, Alive: true, ResourceGroup: "rg1"})
+	c.PublishNode(preparingNode, &api.NodeInfo{NodeID: preparingNode, Alive: true, ResourceGroup: "rg1"})
+	c.PublishLoadConfig(1, cacheConfig(1, 10), 1)
+	stats := cacheStats(segment, upNode, rows, coordview.SegmentStateUp, true)
+	stats.Segments[segment].Nodes[preparingNode] = coordview.SegmentStatePreparing
+	stats.UpNodes = []int64{upNode}
+	stats.UpPlacement = &coordview.ViewPlacement{
+		Assignments:    map[int64]int64{segment: upNode},
+		PartitionSizes: map[int64]map[int64]int64{1: {upNode: rows}},
+	}
+	stats.PreparingNodes = []int64{preparingNode}
+	stats.PreparingPlacement = &coordview.ViewPlacement{
+		Assignments:    map[int64]int64{segment: preparingNode},
+		PartitionSizes: map[int64]map[int64]int64{1: {preparingNode: rows}},
+	}
+
+	targetSelected := make(chan *coordview.ViewPlacement)
+	finishPublication := make(chan struct{})
+	var replaceTarget func(*Cache, *CollectionEntry, qviews.ShardID, *ShardEntry, *ShardEntry, map[int64]int64)
+	defer mockey.Mock((*Cache).replaceTarget).Origin(&replaceTarget).To(
+		func(cache *Cache, entry *CollectionEntry, id qviews.ShardID, old, next *ShardEntry, fallback map[int64]int64) {
+			replaceTarget(cache, entry, id, old, next, fallback)
+			targetSelected <- next.Target()
+			<-finishPublication
+		},
+	).Build().UnPatch()
+
+	refreshWaiting := make(chan struct{})
+	var lockCollection func(*Cache, int64) *collectionSlot
+	defer mockey.Mock((*Cache).lockCollection).Origin(&lockCollection).To(
+		func(cache *Cache, id int64) *collectionSlot {
+			if cache.GetNode(preparingNode).Info().Stopping {
+				close(refreshWaiting)
+			}
+			return lockCollection(cache, id)
+		},
+	).Build().UnPatch()
+
+	shardPublished := make(chan struct{})
+	go func() {
+		defer close(shardPublished)
+		c.PublishShard(shard, stats)
+	}()
+	initialTarget := <-targetSelected
+	nodePublished := make(chan struct{})
+	go func() {
+		defer close(nodePublished)
+		c.PublishNode(preparingNode, &api.NodeInfo{NodeID: preparingNode, Alive: true, Stopping: true, ResourceGroup: "rg1"})
+	}()
+	// Let the node update reach the collection lock or return before the shard is visible.
+	select {
+	case <-refreshWaiting:
+	case <-nodePublished:
+	}
+	close(finishPublication)
+	<-shardPublished
+	<-nodePublished
+
+	require.Same(t, stats.PreparingPlacement, initialTarget)
+	require.Same(t, stats.UpPlacement, c.GetCollection(1).GetShard(shard).Target())
+	require.Equal(t, rows, c.GetNode(upNode).TargetContribution(shard))
+	require.Zero(t, c.GetNode(preparingNode).TargetContribution(shard))
 }
 
 func TestCacheConcurrentFieldsAndContributions(t *testing.T) {

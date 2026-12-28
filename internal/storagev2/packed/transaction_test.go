@@ -919,11 +919,11 @@ func TestCreateMilvusTableManifestFromSegmentManifests_ImportsSourceBloomFilterS
 	require.NoError(t, err)
 
 	resolver := NewStatsResolver(targetManifest, storageConfig)
-	paths, err := resolver.BloomFilterPaths(100)
+	paths, err := resolver.BloomFilterPaths(t.Context(), 100)
 	require.NoError(t, err)
 	require.Equal(t, []string{sourceBFPath}, paths)
 
-	memorySize, err := resolver.BloomFilterMemorySize(100)
+	memorySize, err := resolver.BloomFilterMemorySize(t.Context(), 100)
 	require.NoError(t, err)
 	assert.EqualValues(t, 4096, memorySize)
 }
@@ -967,11 +967,11 @@ func TestCreateMilvusTableManifestFromSegmentManifests_VirtualPKSkipsSourceBloom
 	require.NoError(t, err)
 
 	resolver := NewStatsResolver(targetManifest, storageConfig)
-	paths, err := resolver.BloomFilterPaths(100)
+	paths, err := resolver.BloomFilterPaths(t.Context(), 100)
 	require.NoError(t, err)
 	assert.Empty(t, paths)
 
-	memorySize, err := resolver.BloomFilterMemorySize(100)
+	memorySize, err := resolver.BloomFilterMemorySize(t.Context(), 100)
 	require.NoError(t, err)
 	assert.EqualValues(t, 0, memorySize)
 }

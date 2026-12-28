@@ -23,7 +23,6 @@ import (
 	"os"
 	"path"
 	"strconv"
-	"sync"
 	"testing"
 	"time"
 
@@ -35,6 +34,7 @@ import (
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	clientv3 "go.etcd.io/etcd/client/v3"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
@@ -51,6 +51,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/datacoord/segment"
 	"github.com/milvus-io/milvus/internal/datacoord/session"
+	"github.com/milvus-io/milvus/internal/dataview"
 	etcdkv "github.com/milvus-io/milvus/internal/kv/etcd"
 	"github.com/milvus-io/milvus/internal/metacache"
 	mocks2 "github.com/milvus-io/milvus/internal/metastore/mocks"
@@ -69,7 +70,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
-	"github.com/milvus-io/milvus/pkg/v3/proto/workerpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/walimplstest"
 	"github.com/milvus-io/milvus/pkg/v3/util/etcd"
@@ -439,6 +440,84 @@ func TestGetCollectionStatisticsSchemaVersionConsistency(t *testing.T) {
 		assert.Equal(t, "1", m[common.SchemaVersionConsistentSegmentsKey])
 		assert.Equal(t, "1", m[common.SchemaVersionTotalSegmentsKey])
 	})
+
+	// DataView still serving a retired pre-backfill parent (e.g., while compacted
+	// replacement waits for index build) must keep consistent < total until DataView
+	// advances to the backfilled segment.
+	t.Run("DataView fallback parent blocks schema consistency until ready", func(t *testing.T) {
+		collectionID := int64(9008)
+		channel := "by-dev-rootcoord-dml_0_9008v0"
+		svr.meta.AddCollection(&meta.CollectionInfo{
+			ID:            collectionID,
+			Schema:        &schemapb.CollectionSchema{Version: 2},
+			VChannelNames: []string{channel},
+			Partitions:    []int64{10},
+		})
+		parent := meta.NewSegmentInfo(&datapb.SegmentInfo{
+			ID: 9500, CollectionID: collectionID, PartitionID: 10, InsertChannel: channel,
+			State: commonpb.SegmentState_Dropped, Compacted: true, SchemaVersion: 0,
+		})
+		child := meta.NewSegmentInfo(&datapb.SegmentInfo{
+			ID: 9501, CollectionID: collectionID, PartitionID: 10, InsertChannel: channel,
+			State: commonpb.SegmentState_Flushed, SchemaVersion: 2, CompactionFrom: []int64{9500},
+		})
+		assert.NoError(t, svr.meta.AddSegment(context.TODO(), parent))
+		assert.NoError(t, svr.meta.AddSegment(context.TODO(), child))
+
+		dvMgr := dataview.NewManager(svr.meta.Catalog, nil)
+		_, err := dvMgr.OnCreateCollection(svr.ctx, dataview.CreateCollectionDataViewEvent{
+			CollectionID: collectionID, SchemaVersion: 2, VChannels: []string{channel},
+		})
+		assert.NoError(t, err)
+		_, err = dvMgr.RecomputeNow(svr.ctx, collectionID, func(context.Context, int64, *viewpb.DataViewOfCollection) ([]dataview.LoadableSegment, error) {
+			return []dataview.LoadableSegment{{SegmentID: 9500, VChannel: channel, PartitionID: 10, SchemaVersion: 0}}, nil
+		})
+		assert.NoError(t, err)
+		prevDV := svr.meta.DataViewManager
+		svr.meta.DataViewManager = dvMgr
+		defer func() { svr.meta.DataViewManager = prevDV }()
+
+		resp, err := svr.GetCollectionStatistics(svr.ctx, &datapb.GetCollectionStatisticsRequest{CollectionID: collectionID})
+		assert.NoError(t, err)
+		m := statsMap(resp)
+		assert.Equal(t, "0", m[common.SchemaVersionConsistentSegmentsKey])
+		assert.Equal(t, "1", m[common.SchemaVersionTotalSegmentsKey])
+
+		// Once the backfilled child finishes indexing and enters DataView, the gate reports 1/1.
+		// Dropping partitions with outdated segments must not block consistency.
+		svr.meta.AddCollection(&meta.CollectionInfo{
+			ID:                 collectionID,
+			Schema:             &schemapb.CollectionSchema{Version: 2},
+			VChannelNames:      []string{channel},
+			Partitions:         []int64{10},
+			DroppingPartitions: []int64{11},
+		})
+		assert.NoError(t, svr.meta.AddSegment(context.TODO(), meta.NewSegmentInfo(&datapb.SegmentInfo{
+			ID: 9502, CollectionID: collectionID, PartitionID: 11, InsertChannel: channel,
+			State: commonpb.SegmentState_Dropped, SchemaVersion: 0,
+		})))
+		_, err = dvMgr.RecomputeNow(svr.ctx, collectionID, func(context.Context, int64, *viewpb.DataViewOfCollection) ([]dataview.LoadableSegment, error) {
+			return []dataview.LoadableSegment{
+				{SegmentID: 9501, VChannel: channel, PartitionID: 10, SchemaVersion: 2},
+				{SegmentID: 9502, VChannel: channel, PartitionID: 11, SchemaVersion: 0},
+			}, nil
+		})
+		assert.NoError(t, err)
+		resp, err = svr.GetCollectionStatistics(svr.ctx, &datapb.GetCollectionStatisticsRequest{CollectionID: collectionID})
+		assert.NoError(t, err)
+		m = statsMap(resp)
+		assert.Equal(t, "1", m[common.SchemaVersionConsistentSegmentsKey])
+		assert.Equal(t, "1", m[common.SchemaVersionTotalSegmentsKey])
+
+		// DataView.Latest error keeps the gate closed conservatively.
+		latestMock := mockey.Mock(mockey.GetMethod(dvMgr, "Latest")).Return(nil, errors.New("transform frontier not ready")).Build()
+		defer latestMock.UnPatch()
+		resp, err = svr.GetCollectionStatistics(svr.ctx, &datapb.GetCollectionStatisticsRequest{CollectionID: collectionID})
+		assert.NoError(t, err)
+		m = statsMap(resp)
+		assert.Equal(t, "0", m[common.SchemaVersionConsistentSegmentsKey])
+		assert.Equal(t, "1", m[common.SchemaVersionTotalSegmentsKey])
+	})
 }
 
 func TestGetPartitionStatistics(t *testing.T) {
@@ -672,7 +751,7 @@ func TestGetQueryViewSegmentLoadInfos(t *testing.T) {
 			IndexStorePathVersion: indexpb.IndexStorePathVersion_INDEX_STORE_PATH_VERSION_COLLECTION_ROOTED,
 		}))
 
-		infos, indexInfos, err := svr.GetQueryViewSegmentLoadInfos(context.Background(), collectionID, []int64{segmentID})
+		infos, indexInfos, err := svr.GetQueryViewSegmentLoadInfos(context.Background(), collectionID, []int64{segmentID}, types.QueryViewIndexFull)
 
 		require.NoError(t, err)
 		require.Len(t, infos, 1)
@@ -683,8 +762,10 @@ func TestGetQueryViewSegmentLoadInfos(t *testing.T) {
 		assert.Equal(t, partitionID, info.GetPartitionID())
 		assert.Equal(t, collectionID, info.GetCollectionID())
 		assert.Equal(t, "vchan", info.GetInsertChannel())
-		assert.Equal(t, startPos, info.GetStartPosition())
-		assert.Equal(t, dmlPos, info.GetDeltaPosition())
+		// The store may hold an interned copy of a position, so compare
+		// contents rather than message state.
+		assert.True(t, proto.Equal(startPos, info.GetStartPosition()))
+		assert.True(t, proto.Equal(dmlPos, info.GetDeltaPosition()))
 		assert.Equal(t, datapb.SegmentLevel_L1, info.GetLevel())
 		assert.Equal(t, int64(2), info.GetStorageVersion())
 		assert.True(t, info.GetIsSorted())
@@ -749,14 +830,10 @@ func TestGetQueryViewSegmentLoadInfos(t *testing.T) {
 			IndexState:   commonpb.IndexState_Finished,
 		}))
 
-		getSegmentIndexesMock := mockey.Mock((*index.IndexMeta).GetSegmentsIndexes).To(
-			func(im *index.IndexMeta, collectionID UniqueID, segmentIDs []UniqueID) map[int64]map[UniqueID]*model.SegmentIndex {
-				im.RLockFieldIndexes()
-				indexes := make(map[int64]map[UniqueID]*model.SegmentIndex, len(segmentIDs))
-				for _, segmentID := range segmentIDs {
-					indexes[segmentID] = im.GetSegmentIndexesUnsafe(collectionID, segmentID)
-				}
-				im.RUnlockFieldIndexes()
+		var getIndexSnapshotOrigin func(*index.IndexMeta, UniqueID, []UniqueID, func(int64, func())) ([]*model.Index, map[int64]map[UniqueID]*model.SegmentIndex)
+		getIndexSnapshotMock := mockey.Mock((*index.IndexMeta).GetQueryViewIndexSnapshot).To(
+			func(im *index.IndexMeta, collectionID UniqueID, segmentIDs []UniqueID, capture func(int64, func())) ([]*model.Index, map[int64]map[UniqueID]*model.SegmentIndex) {
+				definitions, indexes := getIndexSnapshotOrigin(im, collectionID, segmentIDs, capture)
 
 				replacement := &model.Index{
 					CollectionID: collectionID,
@@ -768,14 +845,15 @@ func TestGetQueryViewSegmentLoadInfos(t *testing.T) {
 					}},
 				}
 				require.NoError(t, im.AlterIndex(context.Background(), replacement))
-				return indexes
+				return definitions, indexes
 			},
-		).Build()
-		defer getSegmentIndexesMock.UnPatch()
+		).Origin(&getIndexSnapshotOrigin).Build()
+		defer getIndexSnapshotMock.UnPatch()
 
-		infos, indexInfos, err := svr.GetQueryViewSegmentLoadInfos(context.Background(), collectionID, []int64{segmentID})
+		infos, indexInfos, err := svr.GetQueryViewSegmentLoadInfos(context.Background(), collectionID, []int64{segmentID}, types.QueryViewIndexFull)
 
 		require.NoError(t, err)
+		assert.Equal(t, newFieldID, svr.indexMeta.GetFieldIDByIndexID(collectionID, indexID), "the index must change after the captured snapshot")
 		require.Len(t, infos, 1)
 		require.Len(t, indexInfos, 1)
 		require.Len(t, infos[0].GetLoadInfo().GetIndexInfos(), 1)
@@ -791,7 +869,7 @@ func TestGetQueryViewSegmentLoadInfos(t *testing.T) {
 		svr := newTestServer(t)
 		defer closeTestServer(t, svr)
 
-		results, _, err := svr.GetQueryViewSegmentLoadInfos(context.Background(), 100, []int64{404})
+		results, _, err := svr.GetQueryViewSegmentLoadInfos(context.Background(), 100, []int64{404}, types.QueryViewIndexFull)
 
 		require.NoError(t, err)
 		require.Len(t, results, 1)
@@ -825,7 +903,7 @@ func TestGetQueryViewSegmentLoadInfos(t *testing.T) {
 			JsonKeyStats:                map[int64]*datapb.JsonKeyStats{fieldID: jsonPlaceholder},
 			InsertChannel:               "vchan",
 		})))
-		infos, _, err := svr.GetQueryViewSegmentLoadInfos(context.Background(), collectionID, []int64{segmentID})
+		infos, _, err := svr.GetQueryViewSegmentLoadInfos(context.Background(), collectionID, []int64{segmentID}, types.QueryViewIndexFull)
 
 		require.NoError(t, err)
 		require.Len(t, infos, 1)
@@ -950,6 +1028,59 @@ func TestGetFlushedSegments(t *testing.T) {
 			assert.ErrorIs(t, merr.Error(resp.GetStatus()), merr.ErrServiceNotReady)
 		})
 	})
+}
+
+// compactAfterViewHandler commits a compaction right after the segments view is taken.
+type compactAfterViewHandler struct {
+	meta.Handler
+	compact func()
+}
+
+func (h *compactAfterViewHandler) GetCurrentSegmentsView(ctx context.Context, channel meta.RWChannel, partitionIDs ...UniqueID) *meta.SegmentsView {
+	view := h.Handler.GetCurrentSegmentsView(ctx, channel, partitionIDs...)
+	h.compact()
+	return view
+}
+
+func TestGetSegmentsByStatesCompactionAfterView(t *testing.T) {
+	newSegment := func(id int64, state commonpb.SegmentState, compactionFrom ...int64) *meta.SegmentInfo {
+		return meta.NewSegmentInfo(&datapb.SegmentInfo{
+			ID: id, CollectionID: 1, PartitionID: 1, InsertChannel: "ch1",
+			State: state, NumOfRows: 1000, CompactionFrom: compactionFrom,
+			StartPosition: &msgpb.MsgPosition{ChannelName: "ch1", MsgID: []byte{1}},
+			DmlPosition:   &msgpb.MsgPosition{ChannelName: "ch1", MsgID: []byte{2}, Timestamp: 2},
+		})
+	}
+	for _, states := range [][]commonpb.SegmentState{
+		{commonpb.SegmentState_Flushed},
+		{commonpb.SegmentState_Flushed, commonpb.SegmentState_Dropped},
+	} {
+		t.Run(fmt.Sprint(states), func(t *testing.T) {
+			svr := newTestServer(t)
+			defer closeTestServer(t, svr)
+			svr.meta.AddCollection(&meta.CollectionInfo{ID: 1, Partitions: []int64{1}, VChannelNames: []string{"ch1"}})
+			require.NoError(t, svr.meta.AddSegment(context.TODO(), newSegment(1, commonpb.SegmentState_Flushed)))
+			require.NoError(t, svr.meta.AddSegment(context.TODO(), newSegment(2, commonpb.SegmentState_Flushed)))
+			svr.handler = &compactAfterViewHandler{Handler: svr.handler, compact: func() {
+				svr.meta.Segments.PublishSegments([]*meta.SegmentInfo{
+					newSegment(1, commonpb.SegmentState_Dropped),
+					newSegment(3, commonpb.SegmentState_Flushed, 1),
+				})
+			}}
+
+			resp, err := svr.GetSegmentsByStates(context.TODO(), &datapb.GetSegmentsByStatesRequest{
+				CollectionID: 1, PartitionID: -1, States: states,
+			})
+			require.NoError(t, merr.CheckRPCCall(resp, err))
+			// The listing is the one from before the compaction, each segment once.
+			require.ElementsMatch(t, []int64{1, 2}, resp.GetSegments())
+			require.Len(t, resp.GetInfos(), len(resp.GetSegments()))
+			for i, info := range resp.GetInfos() {
+				require.Equal(t, resp.GetSegments()[i], info.GetSegmentID())
+				require.Equal(t, commonpb.SegmentState_Flushed, info.GetState())
+			}
+		})
+	}
 }
 
 func TestGetSegmentsByStates(t *testing.T) {
@@ -1101,12 +1232,16 @@ func TestGetSegmentsByStates(t *testing.T) {
 			}
 			for _, ds := range tc.droppedSegments {
 				segInfo := &datapb.SegmentInfo{
-					ID:            ds,
-					CollectionID:  tc.collID,
-					PartitionID:   tc.partID,
-					InsertChannel: channelName + fmt.Sprint(tc.collID),
-					State:         commonpb.SegmentState_Dropped,
-					NumOfRows:     1024,
+					ID:             ds,
+					CollectionID:   tc.collID,
+					PartitionID:    tc.partID,
+					InsertChannel:  channelName + fmt.Sprint(tc.collID),
+					State:          commonpb.SegmentState_Dropped,
+					NumOfRows:      1024,
+					Level:          datapb.SegmentLevel_L1,
+					IsSorted:       true,
+					StorageVersion: 2,
+					CompactionFrom: []int64{20, 21},
 				}
 				assert.Nil(t, svr.meta.AddSegment(context.TODO(), meta.NewSegmentInfo(segInfo)))
 			}
@@ -1159,6 +1294,39 @@ func TestGetSegmentsByStates(t *testing.T) {
 		assert.NoError(t, err)
 		assert.Equal(t, commonpb.ErrorCode_Success, resp.GetStatus().GetErrorCode())
 		assert.ElementsMatch(t, []int64{5, 8, 12}, resp.GetSegments())
+
+		// Every selected ID carries its details, healthy or
+		// dropped, so the caller needs no second lookup by ID.
+		for _, states := range [][]commonpb.SegmentState{
+			{commonpb.SegmentState_Sealed, commonpb.SegmentState_Flushed},
+			{commonpb.SegmentState_Growing, commonpb.SegmentState_Dropped},
+		} {
+			resp, err = svr.GetSegmentsByStates(context.Background(), &datapb.GetSegmentsByStatesRequest{
+				CollectionID: 1,
+				PartitionID:  -1,
+				States:       states,
+			})
+			assert.NoError(t, err)
+			assert.Equal(t, commonpb.ErrorCode_Success, resp.GetStatus().GetErrorCode())
+			assert.NotEmpty(t, resp.GetSegments())
+			require.Len(t, resp.GetInfos(), len(resp.GetSegments()))
+			for i, info := range resp.GetInfos() {
+				id := resp.GetSegments()[i]
+				seg := svr.meta.GetSegment(context.Background(), id)
+				require.NotNil(t, seg)
+				assert.Contains(t, states, info.GetState())
+				assert.Equal(t, id, info.GetSegmentID())
+				assert.Equal(t, seg.GetCollectionID(), info.GetCollectionID())
+				assert.Equal(t, seg.GetPartitionID(), info.GetPartitionID())
+				assert.Equal(t, seg.GetNumOfRows(), info.GetNumRows())
+				assert.Equal(t, seg.GetState(), info.GetState())
+				assert.EqualValues(t, seg.GetLevel(), info.GetLevel())
+				assert.Equal(t, seg.GetIsSorted(), info.GetIsSorted())
+				assert.Equal(t, seg.GetStorageVersion(), info.GetStorageVersion())
+				assert.Equal(t, seg.GetInsertChannel(), info.GetInsertChannel())
+				assert.Equal(t, seg.GetCompactionFrom(), info.GetCompactionFrom())
+			}
+		}
 	})
 
 	t.Run("with closed server", func(t *testing.T) {
@@ -1569,511 +1737,9 @@ func TestGetChannelSeekPosition(t *testing.T) {
 }
 
 func TestGetRecoveryInfo(t *testing.T) {
-	t.Run("test get recovery info with no segments", func(t *testing.T) {
-		svr := newTestServer(t)
-		defer closeTestServer(t, svr)
-		svr.mixCoordCreator = func(ctx context.Context) (types.MixCoord, error) {
-			return meta.NewMockMixCoord(), nil
-		}
-		mockHandler := meta.NewNMockHandler(t)
-		mockHandler.EXPECT().GetQueryVChanPositions(mock.Anything, mock.Anything).Return(&datapb.VchannelInfo{})
-		svr.handler = mockHandler
-		svr.meta.AddCollection(&meta.CollectionInfo{
-			ID:            0,
-			Schema:        meta.NewTestSchema(),
-			VChannelNames: []string{"vchan1"},
-		})
-
-		req := &datapb.GetRecoveryInfoRequest{
-			CollectionID: 0,
-			PartitionID:  0,
-		}
-		resp, err := svr.GetRecoveryInfo(context.TODO(), req)
-		assert.NoError(t, err)
-		assert.EqualValues(t, commonpb.ErrorCode_Success, resp.GetStatus().GetErrorCode())
-		assert.EqualValues(t, 0, len(resp.GetBinlogs()))
-		assert.EqualValues(t, 1, len(resp.GetChannels()))
-		assert.Nil(t, resp.GetChannels()[0].SeekPosition)
-	})
-
-	createSegment := func(id, collectionID, partitionID, numOfRows int64, posTs uint64,
-		channel string, state commonpb.SegmentState,
-	) *datapb.SegmentInfo {
-		return &datapb.SegmentInfo{
-			ID:            id,
-			CollectionID:  collectionID,
-			PartitionID:   partitionID,
-			InsertChannel: channel,
-			NumOfRows:     numOfRows,
-			State:         state,
-			DmlPosition: &msgpb.MsgPosition{
-				ChannelName: channel,
-				MsgID:       []byte{},
-				Timestamp:   posTs,
-			},
-			StartPosition: &msgpb.MsgPosition{
-				ChannelName: "",
-				MsgID:       []byte{},
-				MsgGroup:    "",
-				Timestamp:   0,
-			},
-		}
-	}
-
-	t.Run("test get earliest position of flushed segments as seek position", func(t *testing.T) {
-		svr := newTestServer(t)
-		defer closeTestServer(t, svr)
-		svr.mixCoordCreator = func(ctx context.Context) (types.MixCoord, error) {
-			return meta.NewMockMixCoord(), nil
-		}
-		svr.meta.AddCollection(&meta.CollectionInfo{
-			Schema:        meta.NewTestSchema(),
-			VChannelNames: []string{"vchan1"},
-		})
-
-		err := svr.meta.UpdateChannelCheckpoint(context.TODO(), "vchan1", &msgpb.MsgPosition{
-			ChannelName: "vchan1",
-			Timestamp:   10,
-			MsgID:       []byte{0, 0, 0, 0, 0, 0, 0, 0},
-		})
-		assert.NoError(t, err)
-
-		err = svr.indexMeta.CreateIndex(context.TODO(), &model.Index{
-			CollectionID: 0,
-			FieldID:      2,
-			IndexID:      rand.Int63n(1000),
-		})
-		assert.NoError(t, err)
-
-		seg1 := createSegment(0, 0, 0, 100, 10, "vchan1", commonpb.SegmentState_Flushed)
-		seg1.Binlogs = []*datapb.FieldBinlog{
-			{
-				FieldID: 1,
-				Binlogs: []*datapb.Binlog{
-					{
-						EntriesNum: 20,
-						LogID:      901,
-					},
-					{
-						EntriesNum: 20,
-						LogID:      902,
-					},
-					{
-						EntriesNum: 20,
-						LogID:      903,
-					},
-				},
-			},
-		}
-		seg2 := createSegment(1, 0, 0, 100, 20, "vchan1", commonpb.SegmentState_Flushed)
-		seg2.Binlogs = []*datapb.FieldBinlog{
-			{
-				FieldID: 1,
-				Binlogs: []*datapb.Binlog{
-					{
-						EntriesNum: 30,
-						LogID:      801,
-					},
-					{
-						EntriesNum: 70,
-						LogID:      802,
-					},
-				},
-			},
-		}
-		err = svr.meta.AddSegment(context.TODO(), meta.NewSegmentInfo(seg1))
-		assert.NoError(t, err)
-		err = svr.meta.AddSegment(context.TODO(), meta.NewSegmentInfo(seg2))
-		assert.NoError(t, err)
-		err = svr.indexMeta.AddSegmentIndex(context.TODO(), &model.SegmentIndex{
-			SegmentID: seg1.ID,
-			BuildID:   seg1.ID,
-		})
-		assert.NoError(t, err)
-		err = svr.indexMeta.FinishTask(&workerpb.IndexTaskInfo{
-			BuildID: seg1.ID,
-			State:   commonpb.IndexState_Finished,
-		})
-		assert.NoError(t, err)
-		err = svr.indexMeta.AddSegmentIndex(context.TODO(), &model.SegmentIndex{
-			SegmentID: seg2.ID,
-			BuildID:   seg2.ID,
-		})
-		assert.NoError(t, err)
-		err = svr.indexMeta.FinishTask(&workerpb.IndexTaskInfo{
-			BuildID: seg2.ID,
-			State:   commonpb.IndexState_Finished,
-		})
-		assert.NoError(t, err)
-
-		mockHandler := meta.NewNMockHandler(t)
-		mockHandler.EXPECT().GetQueryVChanPositions(mock.Anything, mock.Anything).Return(&datapb.VchannelInfo{})
-		svr.handler = mockHandler
-
-		req := &datapb.GetRecoveryInfoRequest{
-			CollectionID: 0,
-			PartitionID:  0,
-		}
-		resp, err := svr.GetRecoveryInfo(context.TODO(), req)
-		assert.NoError(t, err)
-		assert.EqualValues(t, commonpb.ErrorCode_Success, resp.GetStatus().GetErrorCode())
-		assert.EqualValues(t, 1, len(resp.GetChannels()))
-		assert.EqualValues(t, 0, len(resp.GetChannels()[0].GetUnflushedSegmentIds()))
-		// assert.ElementsMatch(t, []int64{0, 1}, resp.GetChannels()[0].GetFlushedSegmentIds())
-		// assert.EqualValues(t, 10, resp.GetChannels()[0].GetSeekPosition().GetTimestamp())
-		// assert.EqualValues(t, 2, len(resp.GetBinlogs()))
-		// Row count corrected from 100 + 100 -> 100 + 60.
-		// assert.EqualValues(t, 160, resp.GetBinlogs()[0].GetNumOfRows()+resp.GetBinlogs()[1].GetNumOfRows())
-	})
-
-	t.Run("test get recovery of unflushed segments ", func(t *testing.T) {
-		svr := newTestServer(t)
-		defer closeTestServer(t, svr)
-		svr.mixCoordCreator = func(ctx context.Context) (types.MixCoord, error) {
-			return meta.NewMockMixCoord(), nil
-		}
-		svr.meta.AddCollection(&meta.CollectionInfo{
-			ID:            0,
-			Schema:        meta.NewTestSchema(),
-			VChannelNames: []string{"vchan1"},
-		})
-
-		err := svr.meta.UpdateChannelCheckpoint(context.TODO(), "vchan1", &msgpb.MsgPosition{
-			ChannelName: "vchan1",
-			Timestamp:   0,
-			MsgID:       []byte{0, 0, 0, 0, 0, 0, 0, 0},
-		})
-		assert.NoError(t, err)
-
-		seg1 := createSegment(3, 0, 0, 100, 30, "vchan1", commonpb.SegmentState_Growing)
-		seg1.Binlogs = []*datapb.FieldBinlog{
-			{
-				FieldID: 1,
-				Binlogs: []*datapb.Binlog{
-					{
-						EntriesNum: 20,
-						LogID:      901,
-					},
-					{
-						EntriesNum: 20,
-						LogID:      902,
-					},
-					{
-						EntriesNum: 20,
-						LogID:      903,
-					},
-				},
-			},
-		}
-		seg2 := createSegment(4, 0, 0, 100, 40, "vchan1", commonpb.SegmentState_Growing)
-		seg2.Binlogs = []*datapb.FieldBinlog{
-			{
-				FieldID: 1,
-				Binlogs: []*datapb.Binlog{
-					{
-						EntriesNum: 30,
-						LogID:      801,
-					},
-					{
-						EntriesNum: 70,
-						LogID:      802,
-					},
-				},
-			},
-		}
-		err = svr.meta.AddSegment(context.TODO(), meta.NewSegmentInfo(seg1))
-		assert.NoError(t, err)
-		err = svr.meta.AddSegment(context.TODO(), meta.NewSegmentInfo(seg2))
-		assert.NoError(t, err)
-		// svr.indexCoord.(*mocks.MockIndexCoord).EXPECT().GetIndexInfos(mock.Anything, mock.Anything).Return(nil, nil)
-
-		req := &datapb.GetRecoveryInfoRequest{
-			CollectionID: 0,
-			PartitionID:  0,
-		}
-		resp, err := svr.GetRecoveryInfo(context.TODO(), req)
-		assert.NoError(t, err)
-		assert.EqualValues(t, commonpb.ErrorCode_Success, resp.GetStatus().GetErrorCode())
-		assert.EqualValues(t, 0, len(resp.GetBinlogs()))
-		assert.EqualValues(t, 1, len(resp.GetChannels()))
-		assert.NotNil(t, resp.GetChannels()[0].SeekPosition)
-		assert.NotEqual(t, 0, resp.GetChannels()[0].GetSeekPosition().GetTimestamp())
-	})
-
-	t.Run("test get binlogs", func(t *testing.T) {
-		svr := newTestServer(t)
-		defer closeTestServer(t, svr)
-		svr.mixCoordCreator = func(ctx context.Context) (types.MixCoord, error) {
-			return meta.NewMockMixCoord(), nil
-		}
-		svr.meta.AddCollection(&meta.CollectionInfo{
-			Schema:        meta.NewTestSchema(),
-			VChannelNames: []string{"vchan1"},
-		})
-
-		binlogReq := &datapb.SaveBinlogPathsRequest{
-			SegmentID:    10089,
-			CollectionID: 0,
-			Field2BinlogPaths: []*datapb.FieldBinlog{
-				{
-					FieldID:     1,
-					ChildFields: []int64{1, 2},
-					Format:      "parquet",
-					Binlogs: []*datapb.Binlog{
-						{
-							LogPath: "/binlog/1",
-						},
-						{
-							LogPath: "/binlog/2",
-						},
-					},
-				},
-			},
-			Field2StatslogPaths: []*datapb.FieldBinlog{
-				{
-					FieldID: 1,
-					Binlogs: []*datapb.Binlog{
-						{
-							LogPath: "/stats_log/1",
-						},
-						{
-							LogPath: "/stats_log/2",
-						},
-					},
-				},
-			},
-			Deltalogs: []*datapb.FieldBinlog{
-				{
-					Binlogs: []*datapb.Binlog{
-						{
-							TimestampFrom: 0,
-							TimestampTo:   1,
-							LogPath:       "/stats_log/1",
-							LogSize:       1,
-						},
-					},
-				},
-			},
-			Flushed: true,
-		}
-		seg := createSegment(binlogReq.SegmentID, 0, 1, 100, 10, "vchan1", commonpb.SegmentState_Growing)
-		// Native Flush carries the WAL-proven frontier; checkpoints cannot
-		// establish a DataView publication boundary.
-		seg.TransformStartAfterTimetick = 10
-		binlogReq.GrowingTransformStartAfterTimetick = 10
-
-		err := svr.meta.AddSegment(context.TODO(), meta.NewSegmentInfo(seg))
-		assert.NoError(t, err)
-
-		err = svr.indexMeta.CreateIndex(context.TODO(), &model.Index{
-			CollectionID: 0,
-			FieldID:      2,
-			IndexID:      rand.Int63n(1000),
-		})
-		assert.NoError(t, err)
-		err = svr.indexMeta.AddSegmentIndex(context.TODO(), &model.SegmentIndex{
-			SegmentID: seg.ID,
-			BuildID:   seg.ID,
-		})
-		assert.NoError(t, err)
-		err = svr.indexMeta.FinishTask(&workerpb.IndexTaskInfo{
-			BuildID: seg.ID,
-			State:   commonpb.IndexState_Finished,
-		})
-		assert.NoError(t, err)
-		paramtable.Get().Save(Params.DataCoordCfg.EnableSortCompaction.Key, "false")
-		defer paramtable.Get().Reset(Params.DataCoordCfg.EnableSortCompaction.Key)
-
-		sResp, err := svr.SaveBinlogPaths(context.TODO(), binlogReq)
-		assert.NoError(t, err)
-		assert.EqualValues(t, commonpb.ErrorCode_Success, sResp.ErrorCode)
-
-		req := &datapb.GetRecoveryInfoRequest{
-			CollectionID: 0,
-			PartitionID:  1,
-		}
-		resp, err := svr.GetRecoveryInfo(context.TODO(), req)
-		assert.NoError(t, err)
-		assert.EqualValues(t, commonpb.ErrorCode_Success, resp.GetStatus().GetErrorCode())
-		assert.EqualValues(t, 1, len(resp.GetBinlogs()))
-		assert.EqualValues(t, binlogReq.SegmentID, resp.GetBinlogs()[0].GetSegmentID())
-		assert.EqualValues(t, 1, len(resp.GetBinlogs()[0].GetFieldBinlogs()))
-		assert.EqualValues(t, 1, resp.GetBinlogs()[0].GetFieldBinlogs()[0].GetFieldID())
-		assert.ElementsMatch(t, []int64{1, 2}, resp.GetBinlogs()[0].GetFieldBinlogs()[0].GetChildFields())
-		assert.Equal(t, "parquet", resp.GetBinlogs()[0].GetFieldBinlogs()[0].GetFormat())
-		for _, binlog := range resp.GetBinlogs()[0].GetFieldBinlogs()[0].GetBinlogs() {
-			assert.Equal(t, "", binlog.GetLogPath())
-		}
-		for i, binlog := range resp.GetBinlogs()[0].GetFieldBinlogs()[0].GetBinlogs() {
-			assert.Equal(t, int64(i+1), binlog.GetLogID())
-		}
-	})
-	t.Run("with dropped segments", func(t *testing.T) {
-		svr := newTestServer(t)
-		defer closeTestServer(t, svr)
-		svr.mixCoordCreator = func(ctx context.Context) (types.MixCoord, error) {
-			return meta.NewMockMixCoord(), nil
-		}
-		svr.meta.AddCollection(&meta.CollectionInfo{
-			ID:            0,
-			Schema:        meta.NewTestSchema(),
-			VChannelNames: []string{"vchan1"},
-		})
-
-		err := svr.meta.UpdateChannelCheckpoint(context.TODO(), "vchan1", &msgpb.MsgPosition{
-			ChannelName: "vchan1",
-			Timestamp:   0,
-			MsgID:       []byte{0, 0, 0, 0, 0, 0, 0, 0},
-		})
-		assert.NoError(t, err)
-
-		seg1 := createSegment(7, 0, 0, 100, 30, "vchan1", commonpb.SegmentState_Growing)
-		seg2 := createSegment(8, 0, 0, 100, 40, "vchan1", commonpb.SegmentState_Dropped)
-		err = svr.meta.AddSegment(context.TODO(), meta.NewSegmentInfo(seg1))
-		assert.NoError(t, err)
-		err = svr.meta.AddSegment(context.TODO(), meta.NewSegmentInfo(seg2))
-		assert.NoError(t, err)
-
-		mockHandler := meta.NewNMockHandler(t)
-		mockHandler.EXPECT().GetQueryVChanPositions(mock.Anything, mock.Anything).Return(&datapb.VchannelInfo{})
-		svr.handler = mockHandler
-
-		req := &datapb.GetRecoveryInfoRequest{
-			CollectionID: 0,
-			PartitionID:  0,
-		}
-		resp, err := svr.GetRecoveryInfo(context.TODO(), req)
-		assert.NoError(t, err)
-		assert.EqualValues(t, commonpb.ErrorCode_Success, resp.GetStatus().GetErrorCode())
-		assert.EqualValues(t, 0, len(resp.GetBinlogs()))
-		assert.EqualValues(t, 1, len(resp.GetChannels()))
-		// assert.NotNil(t, resp.GetChannels()[0].SeekPosition)
-		assert.NotEqual(t, 0, resp.GetChannels()[0].GetSeekPosition().GetTimestamp())
-		// assert.Len(t, resp.GetChannels()[0].GetDroppedSegmentIds(), 1)
-		// assert.Equal(t, UniqueID(8), resp.GetChannels()[0].GetDroppedSegmentIds()[0])
-	})
-
-	t.Run("with fake segments", func(t *testing.T) {
-		svr := newTestServer(t)
-		defer closeTestServer(t, svr)
-		svr.mixCoordCreator = func(ctx context.Context) (types.MixCoord, error) {
-			return meta.NewMockMixCoord(), nil
-		}
-		svr.meta.AddCollection(&meta.CollectionInfo{
-			ID:            0,
-			Schema:        meta.NewTestSchema(),
-			VChannelNames: []string{"vchan1"},
-		})
-
-		err := svr.meta.UpdateChannelCheckpoint(context.TODO(), "vchan1", &msgpb.MsgPosition{
-			ChannelName: "vchan1",
-			Timestamp:   0,
-			MsgID:       []byte{0, 0, 0, 0, 0, 0, 0, 0},
-		})
-		require.NoError(t, err)
-
-		seg1 := createSegment(7, 0, 0, 100, 30, "vchan1", commonpb.SegmentState_Growing)
-		seg2 := createSegment(8, 0, 0, 100, 40, "vchan1", commonpb.SegmentState_Flushed)
-		seg2.IsFake = true
-		err = svr.meta.AddSegment(context.TODO(), meta.NewSegmentInfo(seg1))
-		assert.NoError(t, err)
-		err = svr.meta.AddSegment(context.TODO(), meta.NewSegmentInfo(seg2))
-		assert.NoError(t, err)
-
-		req := &datapb.GetRecoveryInfoRequest{
-			CollectionID: 0,
-			PartitionID:  0,
-		}
-		resp, err := svr.GetRecoveryInfo(context.TODO(), req)
-		assert.NoError(t, err)
-		assert.EqualValues(t, commonpb.ErrorCode_Success, resp.GetStatus().GetErrorCode())
-		assert.EqualValues(t, 0, len(resp.GetBinlogs()))
-		assert.EqualValues(t, 1, len(resp.GetChannels()))
-		assert.NotNil(t, resp.GetChannels()[0].SeekPosition)
-		assert.NotEqual(t, 0, resp.GetChannels()[0].GetSeekPosition().GetTimestamp())
-	})
-
-	t.Run("with continuous compaction", func(t *testing.T) {
-		svr := newTestServer(t)
-		defer closeTestServer(t, svr)
-		svr.mixCoordCreator = func(ctx context.Context) (types.MixCoord, error) {
-			return meta.NewMockMixCoord(), nil
-		}
-		svr.meta.AddCollection(&meta.CollectionInfo{
-			ID:            0,
-			Schema:        meta.NewTestSchema(),
-			VChannelNames: []string{"vchan1"},
-		})
-
-		err := svr.meta.UpdateChannelCheckpoint(context.TODO(), "vchan1", &msgpb.MsgPosition{
-			ChannelName: "vchan1",
-			Timestamp:   0,
-			MsgID:       []byte{0, 0, 0, 0, 0, 0, 0, 0},
-		})
-		assert.NoError(t, err)
-
-		seg1 := createSegment(9, 0, 0, 2048, 30, "vchan1", commonpb.SegmentState_Dropped)
-		seg2 := createSegment(10, 0, 0, 2048, 40, "vchan1", commonpb.SegmentState_Dropped)
-		seg3 := createSegment(11, 0, 0, 2048, 40, "vchan1", commonpb.SegmentState_Dropped)
-		seg3.CompactionFrom = []int64{9, 10}
-		seg4 := createSegment(12, 0, 0, 2048, 40, "vchan1", commonpb.SegmentState_Dropped)
-		seg5 := createSegment(13, 0, 0, 2048, 40, "vchan1", commonpb.SegmentState_Flushed)
-		seg5.CompactionFrom = []int64{11, 12}
-		err = svr.meta.AddSegment(context.TODO(), meta.NewSegmentInfo(seg1))
-		assert.NoError(t, err)
-		err = svr.meta.AddSegment(context.TODO(), meta.NewSegmentInfo(seg2))
-		assert.NoError(t, err)
-		err = svr.meta.AddSegment(context.TODO(), meta.NewSegmentInfo(seg3))
-		assert.NoError(t, err)
-		err = svr.meta.AddSegment(context.TODO(), meta.NewSegmentInfo(seg4))
-		assert.NoError(t, err)
-		err = svr.meta.AddSegment(context.TODO(), meta.NewSegmentInfo(seg5))
-		assert.NoError(t, err)
-		err = svr.indexMeta.CreateIndex(context.TODO(), &model.Index{
-			CollectionID: 0,
-			FieldID:      2,
-			IndexID:      rand.Int63n(1000),
-			IndexName:    "_default_idx_2",
-		})
-		assert.NoError(t, err)
-		svr.indexMeta.UpdateSegmentIndex(&model.SegmentIndex{
-			SegmentID:           seg4.ID,
-			CollectionID:        0,
-			PartitionID:         0,
-			NumRows:             100,
-			IndexID:             0,
-			BuildID:             0,
-			NodeID:              0,
-			IndexVersion:        1,
-			IndexState:          commonpb.IndexState_Finished,
-			FailReason:          "",
-			IsDeleted:           false,
-			CreatedUTCTime:      0,
-			IndexFileKeys:       nil,
-			IndexSerializedSize: 0,
-		})
-
-		req := &datapb.GetRecoveryInfoRequest{
-			CollectionID: 0,
-			PartitionID:  0,
-		}
-		resp, err := svr.GetRecoveryInfo(context.TODO(), req)
-		assert.NoError(t, err)
-		assert.EqualValues(t, commonpb.ErrorCode_Success, resp.GetStatus().GetErrorCode())
-		assert.NotNil(t, resp.GetChannels()[0].SeekPosition)
-		assert.NotEqual(t, 0, resp.GetChannels()[0].GetSeekPosition().GetTimestamp())
-		assert.ElementsMatch(t, []UniqueID{9, 10, 11, 12}, resp.GetChannels()[0].GetDroppedSegmentIds())
-		assert.ElementsMatch(t, []UniqueID{}, resp.GetChannels()[0].GetUnflushedSegmentIds())
-		assert.ElementsMatch(t, []UniqueID{13}, resp.GetChannels()[0].GetFlushedSegmentIds())
-	})
-
-	t.Run("with closed server", func(t *testing.T) {
-		svr := newTestServer(t)
-		closeTestServer(t, svr)
-		resp, err := svr.GetRecoveryInfo(context.TODO(), &datapb.GetRecoveryInfoRequest{})
-		assert.NoError(t, err)
-		assert.ErrorIs(t, merr.Error(resp.GetStatus()), merr.ErrServiceNotReady)
-	})
+	resp, err := (&Server{}).GetRecoveryInfo(context.Background(), &datapb.GetRecoveryInfoRequest{})
+	require.NoError(t, err)
+	require.ErrorIs(t, merr.Error(resp.GetStatus()), merr.ErrServiceUnimplemented)
 }
 
 func TestGetCompactionState(t *testing.T) {
@@ -2651,7 +2317,35 @@ func TestPostFlush(t *testing.T) {
 		meta.AssertBuildIndexEvents(t, 1)
 	})
 
+	t.Run("PK indexed flush triggers both index and stats builds", func(t *testing.T) {
+		svr := newPostFlushTestServer(&meta.CollectionInfo{
+			ID: 1,
+			Schema: &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+				{FieldID: 100, IsPrimaryKey: true, DataType: schemapb.DataType_Int64},
+			}},
+		}, &datapb.SegmentInfo{
+			ID:           1,
+			CollectionID: 1,
+			State:        commonpb.SegmentState_Flushed,
+			Level:        datapb.SegmentLevel_L1,
+			NumOfRows:    10,
+		})
+		meta.DrainBuildIndexChForTest()
+		defer meta.DrainBuildIndexChForTest()
+		meta.DrainStatsTaskChForTest()
+		defer meta.DrainStatsTaskChForTest()
+		meta.DrainStatsBuildChForTest()
+		defer meta.DrainStatsBuildChForTest()
+
+		require.NoError(t, svr.postFlush(context.Background(), 1))
+		meta.AssertBuildIndexEvents(t, 1)
+		assert.Equal(t, []UniqueID{1}, meta.DrainStatsBuildChForTest())
+		meta.AssertNoStatsTaskEvent(t)
+	})
+
 	t.Run("sort compaction post flush only triggers stats task", func(t *testing.T) {
+		meta.DrainStatsBuildChForTest()
+		defer meta.DrainStatsBuildChForTest()
 		svr := newPostFlushTestServer(nil, &datapb.SegmentInfo{
 			ID:           1,
 			CollectionID: 1,
@@ -2670,6 +2364,7 @@ func TestPostFlush(t *testing.T) {
 		err := svr.postFlush(context.Background(), 1)
 		assert.NoError(t, err)
 		meta.AssertNoBuildIndexEvent(t)
+		assert.Empty(t, meta.DrainStatsBuildChForTest())
 		select {
 		case segID := <-meta.GetStatsTaskChSingleton():
 			assert.Equal(t, UniqueID(1), segID)
@@ -3129,7 +2824,7 @@ func TestServer_initServiceDiscovery_BindIndexNodeDoesNotAffectQueryNodePathVers
 
 	mockSession := sessionutil.NewMockSession(t)
 	mockSession.EXPECT().
-		GetSessionsWithVersionRange(typeutil.DataNodeRole, mock.Anything).
+		GetSessions(mock.Anything, typeutil.DataNodeRole).
 		Return(map[string]*sessionutil.Session{}, int64(10), nil)
 	mockSession.EXPECT().
 		GetSessions(mock.Anything, typeutil.QueryNodeRole).
@@ -3142,7 +2837,7 @@ func TestServer_initServiceDiscovery_BindIndexNodeDoesNotAffectQueryNodePathVers
 			},
 		}, int64(20), nil)
 	mockSession.EXPECT().
-		WatchServicesWithVersionRange(typeutil.QueryNodeRole, mock.Anything, int64(21), mock.Anything).
+		WatchServices(typeutil.QueryNodeRole, int64(21), mock.Anything).
 		Return(sessionutil.EmptySessionWatcher())
 
 	server := &Server{
@@ -3273,67 +2968,10 @@ func Test_initGarbageCollection(t *testing.T) {
 	})
 }
 
-func TestUpdateAutoBalanceConfigLoop(t *testing.T) {
-	Params.Save(Params.DataCoordCfg.CheckAutoBalanceConfigInterval.Key, "1")
-	defer Params.Reset(Params.DataCoordCfg.CheckAutoBalanceConfigInterval.Key)
-
-	t.Run("test old node exist", func(t *testing.T) {
-		Params.Save(Params.DataCoordCfg.AutoBalance.Key, "false")
-		defer Params.Reset(Params.DataCoordCfg.AutoBalance.Key)
-		oldSessions := make(map[string]*sessionutil.Session)
-		oldSessions["s1"] = sessionutil.NewSession(context.Background())
-
-		server := &Server{}
-		mockSession := sessionutil.NewMockSession(t)
-		mockSession.EXPECT().GetSessionsWithVersionRange(mock.Anything, mock.Anything).Return(oldSessions, 0, nil).Maybe()
-		server.session = mockSession
-
-		ctx, cancel := context.WithCancel(context.Background())
-		wg := &sync.WaitGroup{}
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			time.Sleep(1500 * time.Millisecond)
-			server.updateBalanceConfigLoop(ctx)
-		}()
-		// old data node exist, disable auto balance
-		assert.Eventually(t, func() bool {
-			return !Params.DataCoordCfg.AutoBalance.GetAsBool()
-		}, 3*time.Second, 1*time.Second)
-
-		cancel()
-		wg.Wait()
-	})
-
-	t.Run("test all old node down", func(t *testing.T) {
-		Params.Save(Params.DataCoordCfg.AutoBalance.Key, "false")
-		defer Params.Reset(Params.DataCoordCfg.AutoBalance.Key)
-		server := &Server{}
-		mockSession := sessionutil.NewMockSession(t)
-		mockSession.EXPECT().GetSessionsWithVersionRange(mock.Anything, mock.Anything).Return(nil, 0, nil).Maybe()
-		server.session = mockSession
-
-		ctx, cancel := context.WithCancel(context.Background())
-		wg := &sync.WaitGroup{}
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			server.updateBalanceConfigLoop(ctx)
-		}()
-		// all old data node down, enable auto balance
-		assert.Eventually(t, func() bool {
-			return Params.DataCoordCfg.AutoBalance.GetAsBool()
-		}, 3*time.Second, 1*time.Second)
-
-		cancel()
-		wg.Wait()
-	})
-}
-
 func TestServer_InitMessageCallback(t *testing.T) {
 	ctx := context.Background()
 
-	mockCatalog := mocks2.NewDataCoordCatalog(t)
+	mockCatalog := mocks2.NewGenericCatalog(t)
 	mockChunkManager := mocks.NewChunkManager(t)
 	mockManager := segment.NewMockManager(t)
 

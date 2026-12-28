@@ -24,9 +24,10 @@
 #   - Rocky Linux 9
 #   - Amazon Linux 2023
 #
-# Compiler requirements:
-#   - macOS: LLVM/Clang 15-17
-#   - Linux: GCC 11-14
+# Compiler requirements (see DEVELOPMENT.md; the try-build-validated matrix
+# is macOS LLVM/Clang 19-23 and Linux GCC 12-16 / Clang 19-23):
+#   - macOS: LLVM/Clang 19-23
+#   - Linux: GCC 12-16
 #
 # Usage:
 #   ./scripts/install_deps.sh
@@ -57,7 +58,7 @@ print_error() {
 # Minimum version requirements
 MIN_CMAKE_VERSION="3.26"
 MIN_GO_VERSION="1.21"
-CONAN_VERSION="2.25.1"
+CONAN_VERSION="2.33.0"
 RUST_VERSION="1.95.0"
 
 #######################################
@@ -154,7 +155,7 @@ install_conan() {
 #######################################
 detect_llvm_version() {
     # Try versions from newest to oldest
-    for version in 17 16 15 14; do
+    for version in 23 22 21 20 19 18 17 16 15 14; do
         if brew list llvm@${version} &>/dev/null; then
             echo $version
             return 0
@@ -190,10 +191,11 @@ install_mac_deps() {
     # Detect or install LLVM
     local llvm_version=$(detect_llvm_version)
     if [ -z "$llvm_version" ]; then
-        # Install LLVM 17 as default (good balance of features and stability)
-        print_info "Installing LLVM 17..."
-        brew install llvm@17
-        llvm_version=17
+        # Install LLVM 19 as default (validated matrix entry; good balance of
+        # features and stability)
+        print_info "Installing LLVM 19..."
+        brew install llvm@19
+        llvm_version=19
     else
         print_info "Using existing LLVM ${llvm_version}"
     fi

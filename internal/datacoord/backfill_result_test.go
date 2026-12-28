@@ -22,8 +22,10 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/json"
 	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
 // mixedBackfillResultJSON mirrors the fixture shape in
@@ -86,6 +88,31 @@ func TestBackfillResult_ParseMixedV2V3(t *testing.T) {
 	assert.Len(t, v2.ColumnGroups, 2)
 	assert.Equal(t, int64(333333), v2.ColumnGroups[0].RowCount)
 	assert.Equal(t, []int64{100}, v2.ColumnGroups[0].FieldIDs)
+}
+
+func TestBackfillResult_SchemaVersion(t *testing.T) {
+	initial := &schemapb.CollectionSchema{Version: 0}
+	altered := &schemapb.CollectionSchema{Version: 1}
+	for _, tc := range []struct {
+		raw  string
+		live *schemapb.CollectionSchema
+		want error
+	}{
+		{`{"statsContractVersion":1,"schemaVersion":0}`, initial, nil},
+		{`{"statsContractVersion":1,"schemaVersion":0}`, altered, merr.ErrCollectionSchemaMismatch},
+		{`{"statsContractVersion":1,"schemaVersion":0}`, nil, merr.ErrServiceUnavailable},
+		{`{"schemaVersion":1}`, nil, merr.ErrServiceUnavailable},
+		{`{"statsContractVersion":1,"schemaVersion":1}`, altered, nil},
+		{`{"statsContractVersion":1}`, initial, merr.ErrParameterInvalid},
+		{`{"statsContractVersion":1,"schemaVersion":null}`, initial, merr.ErrParameterInvalid},
+		{`{"statsContractVersion":1,"schemaVersion":-1}`, initial, merr.ErrParameterInvalid},
+		{`{}`, altered, nil},
+		{`{"schemaVersion":0}`, altered, merr.ErrCollectionSchemaMismatch},
+	} {
+		var result BackfillResult
+		require.NoError(t, json.Unmarshal([]byte(tc.raw), &result))
+		require.ErrorIs(t, result.checkSchemaVersion(tc.live), tc.want, "result %s, live schema %v", tc.raw, tc.live)
+	}
 }
 
 func TestBackfillResult_IsV2(t *testing.T) {

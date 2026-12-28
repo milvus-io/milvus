@@ -63,6 +63,9 @@ class RawExprCacheAdapter final : public Expr {
     bool
     IsCacheable() const override;
 
+    int64_t
+    GrowingTextCoveredRowEnd() const override;
+
     bool
     CanUseNestedIndex() const override;
 
@@ -75,6 +78,9 @@ class RawExprCacheAdapter final : public Expr {
 
     void
     WaitPrefetch() override;
+
+    double
+    PrefetchWaitMicros() const override;
 
     const std::shared_ptr<SegmentExpr>&
     wrapped_expr() const {
@@ -106,7 +112,7 @@ class RawExprCacheAdapter final : public Expr {
     };
 
     void
-    EnsureLookup();
+    EnsureLookup(bool on_prefetch_thread = false);
 
     bool
     TryServeCacheHit(EvalCtx& context, VectorPtr& result);

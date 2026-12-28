@@ -23,6 +23,8 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/dataview"
 	"github.com/milvus-io/milvus/internal/metastore/model"
+	"github.com/milvus-io/milvus/internal/util/indexparamcheck"
+	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -72,10 +74,14 @@ func (m *Meta) LoadableProjection(ctx context.Context, collectionID int64, previ
 
 	var indexes []*model.Index
 	if m.IndexCatalog != nil {
+		// Let the state check distinguish confirmed flat from a cold schema.
 		indexes = m.IndexCatalog.GetIndexesForCollection(collectionID, "")
 	}
 	collection := m.GetCollection(collectionID)
-	requireSorted := EnableSortCompaction() && (collection == nil || !collection.IsExternal())
+	// PK-lookup term: the same collection-level PK-ready policy as segment
+	// change staging (design §5.3) — not the raw sort-compaction switch. A nil
+	// predicate (unknown or schema-less collection) leaves the gate off.
+	readiness := m.PrepareReadiness(collection)
 	ready := make(map[int64]bool)
 	isReady := func(id int64) bool {
 		if complete, ok := ready[id]; ok {
@@ -89,11 +95,14 @@ func (m *Meta) LoadableProjection(ctx context.Context, collectionID int64, previ
 			ready[id] = true // Ordinary Flush keeps its existing publication contract.
 			return true
 		}
-		if requireSorted && !segment.GetIsSorted() && !segment.GetIsSortedByNamespace() {
+		if readiness != nil && !readiness.PKLookupReady(segment) {
 			ready[id] = false
 			return false
 		}
 		for _, index := range indexes {
+			if !indexparamcheck.IsSegmentLevelIndex(common.GetIndexType(index.IndexParams)) {
+				continue
+			}
 			// Check IDs, not just fields: scalar and multiple JSON-path indexes all
 			// participate. Small/no-training builds are Finished by the scheduler.
 			if m.IndexCatalog.GetSegmentIndexState(collectionID, id, index.IndexID).GetState() != commonpb.IndexState_Finished {

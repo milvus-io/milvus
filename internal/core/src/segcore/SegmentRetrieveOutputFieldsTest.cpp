@@ -38,6 +38,7 @@
 #include "futures/Executor.h"
 #include "futures/future_c.h"
 #include "monitor/Monitor.h"
+#include "query/ExecPlanNodeVisitor.h"
 #include "query/PlanImpl.h"
 #include "query/PlanProto.h"
 #include "segcore/ChunkedSegmentSealedImpl.h"
@@ -189,15 +190,16 @@ TEST_P(RetrieveOutputFieldsPKTest,
     std::promise<void> last_started;
     auto last_ready = last_started.get_future();
     milvus::OpContext parent_ctx;
-    parent_ctx.runtime_load_priority = 1;
+    parent_ctx.runtime_load_priority = LoadSchedulingPriority::Low;
     parent_ctx.coload_fields = {first.get(), last.get()};
     parent_ctx.storage_usage.scanned_cold_bytes = 1000;
     parent_ctx.storage_usage.scanned_total_bytes = 2000;
     segment->before_fetch = [&](FieldId field_id, milvus::OpContext* ctx) {
         EXPECT_TRUE(folly::getCurrentThreadName().value_or("").starts_with(
-            "SRCH_FAN_POOL"));
+            "SEGC_SQ_FAN_"));
         EXPECT_EQ(segment->read_snapshot_captures.load(), 1);
         EXPECT_NE(ctx, &parent_ctx);
+        EXPECT_EQ(ctx->sequence_id, parent_ctx.sequence_id);
         EXPECT_EQ(ctx->runtime_load_priority, parent_ctx.runtime_load_priority);
         EXPECT_EQ(ctx->coload_fields, parent_ctx.coload_fields);
         EXPECT_EQ(ctx->storage_usage.scanned_cold_bytes.load(), 0);
@@ -235,6 +237,124 @@ TEST_P(RetrieveOutputFieldsPKTest,
     EXPECT_EQ(parent_ctx.storage_usage.scanned_cold_bytes.load(), 1000);
     EXPECT_EQ(parent_ctx.storage_usage.scanned_total_bytes.load(), 2000);
     EXPECT_EQ(segment->read_snapshot_captures.load(), 1);
+}
+
+TEST_P(RetrieveOutputFieldsPKTest,
+       LookupSegmentPkPropagatesOpContextAndStorageCost) {
+    auto expected = segment->SegmentGrowingImpl::bulk_subscript(
+        nullptr, pk, offsets.data(), offsets.size());
+    std::vector<PkType> expected_pks(offsets.size());
+    ParsePksFromFieldData(expected_pks, *expected);
+
+    SearchResult result;
+    result.search_storage_cost_.scanned_remote_bytes = 7;
+    result.search_storage_cost_.scanned_total_bytes = 11;
+    EXPECT_FALSE(
+        LookupSegmentPk(*segment, pk, -1, nullptr, result).has_value());
+
+    std::atomic<int> reads{0};
+    segment->before_fetch = [&](FieldId field_id, milvus::OpContext* ctx) {
+        EXPECT_EQ(field_id.get(), pk.get());
+        ASSERT_NE(ctx, nullptr);
+        EXPECT_EQ(ctx->runtime_load_priority, LoadSchedulingPriority::High);
+        ++reads;
+    };
+    EXPECT_EQ(LookupSegmentPk(*segment, pk, 1, nullptr, result),
+              expected_pks[1]);
+    EXPECT_EQ(reads.load(), 1);
+
+    folly::CancellationSource cancel_source;
+    milvus::OpContext parent_ctx(cancel_source.getToken());
+    parent_ctx.runtime_load_priority = LoadSchedulingPriority::Low;
+    parent_ctx.storage_usage.scanned_cold_bytes = 1000;
+    parent_ctx.storage_usage.scanned_total_bytes = 2000;
+
+    segment->before_fetch = [&](FieldId field_id, milvus::OpContext* ctx) {
+        EXPECT_EQ(field_id.get(), pk.get());
+        ASSERT_NE(ctx, nullptr);
+        EXPECT_NE(ctx, &parent_ctx);
+        EXPECT_EQ(ctx->sequence_id, parent_ctx.sequence_id);
+        EXPECT_EQ(ctx->runtime_load_priority, LoadSchedulingPriority::Low);
+        EXPECT_FALSE(ctx->cancellation_token.isCancellationRequested());
+        EXPECT_EQ(ctx->storage_usage.scanned_cold_bytes.load(), 0);
+        EXPECT_EQ(ctx->storage_usage.scanned_total_bytes.load(), 0);
+        ctx->storage_usage.scanned_cold_bytes += 13;
+        ctx->storage_usage.scanned_total_bytes += 29;
+        ++reads;
+    };
+    EXPECT_EQ(LookupSegmentPk(*segment, pk, 3, &parent_ctx, result),
+              expected_pks[0]);
+    EXPECT_EQ(reads.load(), 2);
+    EXPECT_EQ(result.search_storage_cost_.scanned_remote_bytes, 20);
+    EXPECT_EQ(result.search_storage_cost_.scanned_total_bytes, 40);
+    EXPECT_EQ(parent_ctx.storage_usage.scanned_cold_bytes.load(), 1013);
+    EXPECT_EQ(parent_ctx.storage_usage.scanned_total_bytes.load(), 2029);
+
+    cancel_source.requestCancellation();
+    try {
+        LookupSegmentPk(*segment, pk, 3, &parent_ctx, result);
+        FAIL() << "Expected SegcoreError on cancelled LookupSegmentPk";
+    } catch (const SegcoreError& e) {
+        EXPECT_EQ(e.get_error_code(), ErrorCode::FollyCancel);
+    }
+    EXPECT_EQ(reads.load(), 2);
+}
+
+TEST_P(RetrieveOutputFieldsPKTest, FullSearchPropagatesTieLookupStorageCost) {
+    auto search_schema = std::make_shared<Schema>();
+    auto search_pk = search_schema->AddDebugField("pk", pk_type);
+    auto vec = search_schema->AddDebugField(
+        "vec", DataType::VECTOR_FLOAT, 2, knowhere::metric::L2);
+    search_schema->set_primary_field_id(search_pk);
+
+    auto data = DataGen(search_schema, 3);
+    for (auto& fd : *data.raw_->mutable_fields_data()) {
+        if (fd.field_id() == vec.get()) {
+            auto* floats = fd.mutable_vectors()->mutable_float_vector();
+            floats->clear_data();
+            for (int i = 0; i < 3; ++i) {
+                floats->add_data(1.0f);
+                floats->add_data(0.0f);
+            }
+        }
+    }
+
+    InstrumentedRetrieveSegment search_segment(search_schema);
+    auto reserved = search_segment.PreInsert(3);
+    search_segment.Insert(reserved,
+                          3,
+                          data.row_ids_.data(),
+                          data.timestamps_.data(),
+                          std::make_shared<InsertRecordProto>(*data.raw_));
+
+    ScopedSchemaHandle schema_handle(*search_schema);
+    auto plan_bytes = schema_handle.ParseSearchIterator(
+        "", "vec", 2, knowhere::metric::L2, R"({"metric_type": "L2"})", 2);
+    auto search_plan = query::CreateSearchPlanByExpr(
+        search_schema, plan_bytes.data(), plan_bytes.size());
+    auto ph_group_raw =
+        CreatePlaceholderGroup(1, 2, std::vector<float>{1.0f, 0.0f});
+    auto ph_group = query::ParsePlaceholderGroup(
+        search_plan.get(), ph_group_raw.SerializeAsString());
+
+    std::atomic<int64_t> tie_reads{0};
+    search_segment.before_fetch = [&](FieldId field_id,
+                                      milvus::OpContext* ctx) {
+        if (field_id == search_pk && ctx != nullptr) {
+            ctx->storage_usage.scanned_cold_bytes += 17;
+            ctx->storage_usage.scanned_total_bytes += 31;
+            ++tie_reads;
+        }
+    };
+
+    auto result =
+        search_segment.Search(search_plan.get(), ph_group.get(), MAX_TIMESTAMP);
+    ASSERT_NE(result, nullptr);
+    ASSERT_GT(tie_reads.load(), 0);
+    EXPECT_EQ(result->search_storage_cost_.scanned_remote_bytes,
+              tie_reads.load() * 17);
+    EXPECT_GE(result->search_storage_cost_.scanned_total_bytes,
+              tie_reads.load() * 31);
 }
 
 TEST_P(RetrieveOutputFieldsPKTest, EmptyResultsConstructColumnsWithoutReads) {
@@ -331,10 +451,10 @@ TEST_F(RetrieveOutputFieldsTest, FieldReadsDefaultToHighAndPreserveOverrides) {
             SCOPED_TRACE(::testing::Message()
                          << "fields=" << field_count << " mode=" << mode);
             milvus::OpContext parent_ctx;
-            auto expected = proto::common::LoadPriority::HIGH;
+            auto expected = LoadSchedulingPriority::High;
             if (mode >= 2) {
-                expected = mode == 2 ? proto::common::LoadPriority::HIGH
-                                     : proto::common::LoadPriority::LOW;
+                expected = mode == 2 ? LoadSchedulingPriority::High
+                                     : LoadSchedulingPriority::Low;
                 parent_ctx.runtime_load_priority = expected;
             }
             std::atomic<int> reads{0};
@@ -405,14 +525,15 @@ TEST_P(RetrieveOutputFieldsPKTest, RetrieveByOffsetsUsesParallelFieldReads) {
             [&] { search->setNumThreads(original_search_size); });
         segment->read_snapshot_captures = 0;
         segment->before_snapshot = [] {
-            EXPECT_TRUE(folly::getCurrentThreadName().value_or("").starts_with(
-                "MILVUS_SEARCH_"));
+            const auto thread_name = folly::getCurrentThreadName().value_or("");
+            EXPECT_TRUE(thread_name.starts_with("SEGC_SQ_"));
+            EXPECT_FALSE(thread_name.starts_with("SEGC_SQ_FAN_"));
         };
         std::promise<void> last_started;
         auto last_ready = last_started.get_future();
         segment->before_fetch = [&](FieldId field_id, milvus::OpContext*) {
             EXPECT_TRUE(folly::getCurrentThreadName().value_or("").starts_with(
-                "SRCH_FAN_POOL"));
+                "SEGC_SQ_FAN_"));
             EXPECT_EQ(segment->read_snapshot_captures.load(), 1);
             if (field_id.get() == first.get()) {
                 EXPECT_EQ(last_ready.wait_for(5s), std::future_status::ready);
@@ -453,6 +574,29 @@ TEST_P(RetrieveOutputFieldsPKTest, RetrieveByOffsetsUsesParallelFieldReads) {
     });
 }
 
+TEST_F(RetrieveOutputFieldsTest, SplitArrowReadsCheckCombinedBudgetBeforeIO) {
+    auto second = std::make_unique<InstrumentedRetrieveSegment>(schema);
+    segment->read_snapshot_captures = 0;
+    CSegmentInterface selected[] = {segment.get(), second.get()};
+    int64_t row_counts[] = {2, 1};
+    auto row_size = segment->get_fields_avg_size(plan->field_ids_);
+    ASSERT_GT(row_size, 0);
+    auto limit = 2 * row_size;
+    for (int i = 0; i < 2; ++i) {
+        auto status = CheckRetrieveFieldBudget(
+            &selected[i], &row_counts[i], 1, plan.get(), limit);
+        ASSERT_EQ(status.error_code, 0) << status.error_msg;
+    }
+    auto status =
+        CheckRetrieveFieldBudget(selected, row_counts, 2, plan.get(), limit);
+    ASSERT_NE(status.error_code, 0);
+    EXPECT_NE(std::string(status.error_msg).find("estimated query output size"),
+              std::string::npos);
+    free(const_cast<char*>(status.error_msg));
+    EXPECT_EQ(segment->read_snapshot_captures.load(), 0);
+    EXPECT_EQ(second->read_snapshot_captures.load(), 0);
+}
+
 TEST_F(RetrieveOutputFieldsTest, OrderedArrowOutputUsesBothPoolsWithOneWorker) {
     AssertCompletesInChild([&] {
         auto* search = milvus::futures::getSearchCPUExecutor();
@@ -473,14 +617,15 @@ TEST_F(RetrieveOutputFieldsTest, OrderedArrowOutputUsesBothPoolsWithOneWorker) {
         for (auto* current : {segment.get(), second.get()}) {
             current->read_snapshot_captures = 0;
             current->before_snapshot = [] {
-                EXPECT_TRUE(
-                    folly::getCurrentThreadName().value_or("").starts_with(
-                        "MILVUS_SEARCH_"));
+                const auto thread_name =
+                    folly::getCurrentThreadName().value_or("");
+                EXPECT_TRUE(thread_name.starts_with("SEGC_SQ_"));
+                EXPECT_FALSE(thread_name.starts_with("SEGC_SQ_FAN_"));
             };
             current->before_fetch = [](FieldId, milvus::OpContext*) {
                 EXPECT_TRUE(
                     folly::getCurrentThreadName().value_or("").starts_with(
-                        "SRCH_FAN_POOL"));
+                        "SEGC_SQ_FAN_"));
             };
         }
         plan->field_ids_ = {last, first};
@@ -1030,6 +1175,151 @@ class InstrumentedSealedRetrieveSegment : public ChunkedSegmentSealedImpl {
 
     std::function<void(milvus::OpContext*)> before_system_fetch;
 };
+
+TEST(SealedReadEntryDeathTest, PinOncePerRequest) {
+    AssertCompletesInChild([] {
+        auto schema = std::make_shared<Schema>();
+        auto pk = schema->AddDebugField("pk", DataType::INT64);
+        auto vec = schema->AddDebugField(
+            "vec", DataType::VECTOR_FLOAT, 4, knowhere::metric::L2);
+        schema->set_primary_field_id(pk);
+        schema->set_schema_version(100);
+        struct CountingSegment : InstrumentedSealedRetrieveSegment {
+            using InstrumentedSealedRetrieveSegment::
+                InstrumentedSealedRetrieveSegment;
+
+            SegmentReadSnapshotPtr
+            CaptureReadSnapshot() const override {
+                auto snapshot = ChunkedSegmentSealedImpl::CaptureReadSnapshot();
+                ++captures;
+                last_snapshot = snapshot;
+                return snapshot;
+            }
+
+            mutable std::atomic<int> captures{0};
+            mutable std::weak_ptr<const SegmentReadSnapshot> last_snapshot;
+        };
+        CountingSegment segment(schema);
+        auto empty = segment.CaptureReadSnapshot();
+
+        // Only the index is ready at admission. After publication, only the
+        // raw column is ready. Both snapshots must report accessibility.
+        segment.TestPublishVectorIndexFacts(vec, true, false, false);
+        auto indexed = segment.CaptureReadSnapshot();
+        segment.TestPublishVectorIndexFacts(vec, false, false, std::nullopt);
+        LoadGeneratedDataIntoSegment(DataGen(schema, 4), &segment);
+        ASSERT_FALSE(segment.HasIndex(vec));
+        ASSERT_TRUE(segment.HasFieldData(vec));
+        EXPECT_TRUE(segment.FieldAccessible(vec, indexed));
+        EXPECT_TRUE(segment.FieldAccessible(vec));
+
+        auto get = [](CFuture* future, void** result, int expected = Success) {
+            auto destroy = folly::makeGuard([&] { future_destroy(future); });
+            while (!future_is_ready(future)) {
+                std::this_thread::sleep_for(1ms);
+            }
+            auto status = future_leak_and_get(future, result);
+            EXPECT_EQ(status.error_code, expected);
+            if (status.error_code != Success) {
+                free(const_cast<char*>(status.error_msg));
+            }
+        };
+        proto::plan::PlanNode node;
+        node.add_output_field_ids(pk.get());
+        node.mutable_query()->set_limit(4);
+        auto projection = query::ProtoParser(schema).CreateRetrievePlan(node);
+        segment.captures = 0;
+        void* raw = nullptr;
+        get(AsyncRetrieve({},
+                          &segment,
+                          projection.get(),
+                          MAX_TIMESTAMP,
+                          DEFAULT_MAX_OUTPUT_SIZE,
+                          false,
+                          0,
+                          0,
+                          0),
+            &raw);
+        ASSERT_NE(raw, nullptr);
+        DeleteRetrieveResult(static_cast<CRetrieveResult*>(raw));
+        EXPECT_EQ(segment.captures.load(), 1);
+
+        proto::plan::PlanNode search;
+        auto* anns = search.mutable_vector_anns();
+        anns->set_vector_type(proto::plan::VectorType::FloatVector);
+        anns->set_placeholder_tag("$0");
+        anns->set_field_id(vec.get());
+        auto* info = anns->mutable_query_info();
+        info->set_topk(1);
+        info->set_metric_type(knowhere::metric::L2);
+        info->set_search_params("{}");
+        auto plan = query::ProtoParser(schema).CreatePlan(search);
+        auto placeholders = query::ParsePlaceholderGroup(
+            plan.get(), CreatePlaceholderGroup(1, 4).SerializeAsString());
+        // A visitor given the earlier empty snapshot must take the zero-row
+        // path even though the current segment now has data.
+        query::ExecPlanNodeVisitor visitor(
+            segment, MAX_TIMESTAMP, placeholders.get());
+        visitor.SetReadSnapshot(empty);
+        auto zero = visitor.get_moved_result(*plan->plan_node_);
+        EXPECT_EQ(zero.read_snapshot_, empty);
+        EXPECT_EQ(zero.total_data_cnt_, 0);
+
+        auto check_search = [&](bool filter_only, int64_t topk) {
+            segment.captures = 0;
+            raw = nullptr;
+            get(AsyncSearch({},
+                            &segment,
+                            plan.get(),
+                            placeholders.get(),
+                            MAX_TIMESTAMP,
+                            0,
+                            0,
+                            0,
+                            filter_only,
+                            false),
+                &raw);
+            std::unique_ptr<SearchResult> result(
+                static_cast<SearchResult*>(raw));
+            ASSERT_NE(result, nullptr);
+            EXPECT_EQ(segment.captures.load(), 1);
+            ASSERT_NE(result->read_snapshot_, nullptr);
+            EXPECT_EQ(result->read_snapshot_, segment.last_snapshot.lock());
+            EXPECT_NE(result->read_lease_, nullptr);
+            EXPECT_EQ(result->unity_topK_, topk);
+            if (filter_only) {
+                EXPECT_EQ(result->valid_count_, 4);
+            }
+        };
+        check_search(false, 1);
+        check_search(true, 0);
+        segment.DropFieldData(vec);
+        ASSERT_FALSE(segment.FieldAccessible(vec));
+        check_search(false, 0);
+
+        // Filter-only skips the missing-target shortcut but still checks
+        // involved fields. A failed check must release the lease for Reopen.
+        raw = nullptr;
+        get(AsyncSearch({},
+                        &segment,
+                        plan.get(),
+                        placeholders.get(),
+                        MAX_TIMESTAMP,
+                        0,
+                        0,
+                        0,
+                        true,
+                        false),
+            &raw,
+            FieldNotLoaded);
+        ASSERT_EQ(raw, nullptr);
+        auto next = std::make_shared<Schema>();
+        next->set_primary_field_id(next->AddDebugField("pk", DataType::INT64));
+        next->set_schema_version(200);
+        segment.Reopen(next);
+        EXPECT_EQ(segment.TestGetSchemaSnapshot()->get_schema_version(), 200);
+    });
+}
 
 enum class RetrievePath { Normal, ByOffsets, OrderBy };
 

@@ -24,6 +24,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus/internal/datacoord/analyze"
 	"github.com/milvus-io/milvus/internal/metastore"
@@ -58,9 +59,9 @@ func TestPartitionStatsCleaner_CleanPartitionStatsInfo(t *testing.T) {
 	}
 
 	t.Run("no rollback needed", func(t *testing.T) {
-		catalog := mocks2.NewDataCoordCatalog(t)
+		catalog := mocks2.NewGenericCatalog(t)
 		var gotActions []metastore.UpdateAction
-		catalog.EXPECT().Update(mock.Anything, mock.Anything, mock.Anything).
+		catalog.EXPECT().UpdateAtomic(mock.Anything, mock.Anything, mock.Anything).
 			RunAndReturn(func(_ context.Context, actions ...metastore.UpdateAction) error {
 				gotActions = actions
 				return nil
@@ -89,11 +90,16 @@ func TestPartitionStatsCleaner_CleanPartitionStatsInfo(t *testing.T) {
 
 		require.Len(t, gotActions, 2)
 		assert.Equal(t, metastore.ActionDelete, gotActions[0].Type)
-		assert.Equal(t, metastore.AnalyzeTaskEntry{TaskID: 55}, gotActions[0].Entry)
-		assert.Equal(t, metastore.ActionDelete, gotActions[1].Type)
-		psEntry, ok := gotActions[1].Entry.(metastore.PartitionStatsEntry)
+		task, ok := gotActions[0].Entry.(*indexpb.AnalyzeTask)
 		require.True(t, ok)
-		assert.Same(t, info, psEntry.Info)
+		assert.True(t, proto.Equal(&indexpb.AnalyzeTask{TaskID: 55}, task), "%v", task)
+		assert.Equal(t, metastore.ActionDelete, gotActions[1].Type)
+		dropped, ok := gotActions[1].Entry.(*datapb.PartitionStatsInfo)
+		require.True(t, ok)
+		assert.True(t, proto.Equal(&datapb.PartitionStatsInfo{
+			CollectionID: info.GetCollectionID(), PartitionID: info.GetPartitionID(),
+			VChannel: info.GetVChannel(), Version: info.GetVersion(),
+		}, dropped), "%v", dropped)
 
 		// Memory updated after success.
 		assert.Nil(t, am.GetTask(55))
@@ -101,9 +107,9 @@ func TestPartitionStatsCleaner_CleanPartitionStatsInfo(t *testing.T) {
 	})
 
 	t.Run("rolls back current version", func(t *testing.T) {
-		catalog := mocks2.NewDataCoordCatalog(t)
+		catalog := mocks2.NewGenericCatalog(t)
 		var gotActions []metastore.UpdateAction
-		catalog.EXPECT().Update(mock.Anything, mock.Anything, mock.Anything, mock.Anything).
+		catalog.EXPECT().UpdateAtomic(mock.Anything, mock.Anything, mock.Anything, mock.Anything).
 			RunAndReturn(func(_ context.Context, actions ...metastore.UpdateAction) error {
 				gotActions = actions
 				return nil
@@ -136,15 +142,20 @@ func TestPartitionStatsCleaner_CleanPartitionStatsInfo(t *testing.T) {
 
 		require.Len(t, gotActions, 3)
 		assert.Equal(t, metastore.ActionDelete, gotActions[0].Type)
-		assert.Equal(t, metastore.AnalyzeTaskEntry{TaskID: 55}, gotActions[0].Entry)
+		task, ok := gotActions[0].Entry.(*indexpb.AnalyzeTask)
+		require.True(t, ok)
+		assert.True(t, proto.Equal(&indexpb.AnalyzeTask{TaskID: 55}, task), "%v", task)
 		assert.Equal(t, metastore.ActionUpdate, gotActions[1].Type)
-		assert.Equal(t, metastore.PartitionStatsVersionEntry{
+		assert.Equal(t, &metastore.PartitionStatsVersion{
 			CollectionID: 1, PartitionID: 2, VChannel: "ch-1", Version: 90,
 		}, gotActions[1].Entry)
 		assert.Equal(t, metastore.ActionDelete, gotActions[2].Type)
-		psEntry, ok := gotActions[2].Entry.(metastore.PartitionStatsEntry)
+		dropped, ok := gotActions[2].Entry.(*datapb.PartitionStatsInfo)
 		require.True(t, ok)
-		assert.Same(t, info, psEntry.Info)
+		assert.True(t, proto.Equal(&datapb.PartitionStatsInfo{
+			CollectionID: info.GetCollectionID(), PartitionID: info.GetPartitionID(),
+			VChannel: info.GetVChannel(), Version: info.GetVersion(),
+		}, dropped), "%v", dropped)
 
 		// Memory updated after success: rollback applied, dropped info gone.
 		assert.Equal(t, int64(90), psm.GetCurrentPartitionStatsVersion(1, 2, "ch-1"))
@@ -158,11 +169,11 @@ func TestPartitionStatsCleaner_CleanPartitionStatsInfo(t *testing.T) {
 		// cannot interleave between compute and apply and get clobbered. Assert
 		// both meta locks are held while catalog.Update runs: TryLock returns
 		// false only when the lock is already held.
-		catalog := mocks2.NewDataCoordCatalog(t)
+		catalog := mocks2.NewGenericCatalog(t)
 
 		var am *analyze.AnalyzeMeta
 		var psm *PartitionStatsMeta
-		catalog.EXPECT().Update(mock.Anything, mock.Anything, mock.Anything, mock.Anything).
+		catalog.EXPECT().UpdateAtomic(mock.Anything, mock.Anything, mock.Anything, mock.Anything).
 			RunAndReturn(func(_ context.Context, _ ...metastore.UpdateAction) error {
 				if psm.TryLock() {
 					psm.Unlock()
@@ -207,8 +218,8 @@ func TestPartitionStatsCleaner_CleanPartitionStatsInfo(t *testing.T) {
 	})
 
 	t.Run("catalog update failure leaves memory untouched", func(t *testing.T) {
-		catalog := mocks2.NewDataCoordCatalog(t)
-		catalog.EXPECT().Update(mock.Anything, mock.Anything, mock.Anything).Return(errors.New("update failed")).Once()
+		catalog := mocks2.NewGenericCatalog(t)
+		catalog.EXPECT().UpdateAtomic(mock.Anything, mock.Anything, mock.Anything).Return(errors.New("update failed")).Once()
 
 		am := &analyze.AnalyzeMeta{Ctx: ctx, Catalog: catalog, Tasks: map[int64]*indexpb.AnalyzeTask{
 			55: {TaskID: 55, CollectionID: 1},

@@ -17,11 +17,10 @@
 #include "common/OpContext.h"
 #include "storage/LocalFileIOPool.h"
 #include "index/vector/VectorMemLoader.h"
-#include "index/LegacyIndexLoad.h"
-#include "index/SingleCellIndexStorageTranslator.h"
-#include "cachinglayer/Manager.h"
+#include "index/vector/VectorLoadExecution.h"
 #include "index/vector/VectorLoadUtils.h"
 
+#include <atomic>
 #include <cstdint>
 #include <filesystem>
 #include <limits>
@@ -38,9 +37,11 @@
 #include "index/vector/VectorIndexReader.h"
 #include "index/vector/VectorIndexValidDataUtils.h"
 #include "index/vector/VectorLoadResource.h"
+#include "folly/CancellationToken.h"
 #include "knowhere/binaryset.h"
 #include "knowhere/comp/index_param.h"
 #include "nlohmann/json.hpp"
+#include "storage/ThreadPools.h"
 #include "storage/artifact/LocalDirectory.h"
 
 namespace milvus::index {
@@ -272,15 +273,13 @@ struct OpenedMemState {
 // stays synchronous.
 folly::coro::Task<void>
 PopulateState(bool use_async,
+              folly::Executor* executor,
               OpenedMemState& state,
               storage::FileSource& source,
               const storage::LoadOptions& opts,
               const RuntimeParams& params,
               const EntryPlan& plan) {
-    const auto priority =
-        opts.op_ctx && opts.op_ctx->runtime_load_priority.value_or(0) != 0
-            ? proto::common::LoadPriority::LOW
-            : proto::common::LoadPriority::HIGH;
+    const auto priority = milvus::ResolveLoadPriority(opts.op_ctx);
     auto config = params.knowhere_config;
     config.erase(MMAP_FILE_PATH);
     config.erase(EMB_LIST_META_PATH);
@@ -314,6 +313,19 @@ PopulateState(bool use_async,
         co_return path;
     };
 
+    auto import_validity =
+        [&](const knowhere::LoadOptions& options) -> folly::coro::Task<void> {
+        if (options.validity.has_value()) {
+            auto engine_task = [&] {
+                const auto status = state.engine.native_index.ImportValidity(
+                    *options.validity, options.mmap);
+                if (status != knowhere::Status::success) {
+                    ThrowDeserializeError(status);
+                }
+            };
+            co_await RunVectorEngineTask(executor, engine_task);
+        }
+    };
     if (plan.state == ArtifactState::EmptyEmbeddingList) {
         auto entries = co_await ReadEntries(use_async, source, plan.all_names);
         auto empty = DecodeEmptyEmbeddingList(entries);
@@ -322,20 +334,7 @@ PopulateState(bool use_async,
         const auto id_map_path = co_await stage_id_map_mmap_dir();
         const auto input = co_await ReadValidity(
             use_async, source, plan, params, id_map_path, entries);
-        if (input.validity.has_value()) {
-            auto local_io = [&] {
-                const auto status = state.engine.native_index.ImportValidity(
-                    *input.validity, input.mmap);
-                if (status != knowhere::Status::success) {
-                    ThrowDeserializeError(status);
-                }
-            };
-            if (use_async && id_map_mmap_requested) {
-                co_await storage::RunLocalFileIOAsync(local_io, priority);
-            } else {
-                local_io();
-            }
-        }
+        co_await import_validity(input);
         ValidateLoadedDimension(params,
                                 state.engine.Dim(),
                                 DimensionSource::PersistedArtifact,
@@ -350,20 +349,7 @@ PopulateState(bool use_async,
         knowhere::BinarySet entries;
         const auto input = co_await ReadValidity(
             use_async, source, plan, params, id_map_path, entries);
-        if (input.validity.has_value()) {
-            auto local_io = [&] {
-                const auto status = state.engine.native_index.ImportValidity(
-                    *input.validity, input.mmap);
-                if (status != knowhere::Status::success) {
-                    ThrowDeserializeError(status);
-                }
-            };
-            if (use_async && id_map_mmap_requested) {
-                co_await storage::RunLocalFileIOAsync(local_io, priority);
-            } else {
-                local_io();
-            }
-        }
+        co_await import_validity(input);
         ValidateLoadedDimension(params,
                                 state.engine.Dim(),
                                 DimensionSource::RuntimeMetadata,
@@ -414,22 +400,15 @@ PopulateState(bool use_async,
             const auto input = co_await ReadValidity(
                 use_async, source, plan, params, directory, validity_entries);
             {
-                auto local_io = [&] {
+                auto engine_task = [&] {
                     const auto status =
                         state.engine.native_index.DeserializeFromFile(
-                            main_path, config, input);
-                    // The knowhere deserialize API has no OpContext entrance. Remote
-                    // reads and local materialization observe the context captured by
-                    // FileSource; the borrowed opts.op_ctx is never retained here.
+                            main_path, config, input, opts.op_ctx);
                     if (status != knowhere::Status::success) {
                         ThrowDeserializeError(status);
                     }
                 };
-                if (use_async) {
-                    co_await storage::RunLocalFileIOAsync(local_io, priority);
-                } else {
-                    local_io();
-                }
+                co_await RunVectorEngineTask(executor, engine_task);
             }
         } else {
             config[ENABLE_MMAP] = false;
@@ -437,12 +416,31 @@ PopulateState(bool use_async,
                 co_await ReadEntries(use_async, source, plan.all_names);
             const auto input = co_await ReadValidity(
                 use_async, source, plan, params, std::string{}, entries);
-            const auto status =
-                state.engine.native_index.Deserialize(entries, config, input);
-            if (status != knowhere::Status::success) {
-                ThrowDeserializeError(status);
-            }
-            entries.clear();
+            // Drop the full index payload on cancellation while queued. Once
+            // the worker claims it, Deserialize borrows both entries and the
+            // validity bitmap in entries until it returns.
+            const auto token =
+                co_await folly::coro::co_current_cancellation_token;
+            std::atomic<bool> claimed{false};
+            folly::CancellationCallback release_on_cancel(
+                token, [&]() noexcept {
+                    if (!claimed.exchange(true)) {
+                        entries.clear();
+                    }
+                });
+            auto deserialize = [&] {
+                if (claimed.exchange(true)) {
+                    storage::ThrowIfCancelled(token, "vector load");
+                    return;
+                }
+                const auto status = state.engine.native_index.Deserialize(
+                    entries, config, input, opts.op_ctx);
+                entries.clear();
+                if (status != knowhere::Status::success) {
+                    ThrowDeserializeError(status);
+                }
+            };
+            co_await RunVectorEngineTask(executor, deserialize);
         }
         auto loaded_dim = state.engine.native_index.Dim();
         if (plan.has_emb_raw) {
@@ -493,19 +491,10 @@ VectorMemLoader::Load(milvus::OpContext* context,
                "cached vector construction consumed this loader");
 
     const auto params = ParseRuntimeParams(options_.params);
-    const bool use_async = source_->use_async;
     auto source = std::move(*source_);
     source_.reset();
-    auto load = [source = std::move(source),
-                 options = options_](OpContext* ctx) mutable {
-        return RunLegacyLoad<std::unique_ptr<KnowhereEngine>>(
-            source, options, &LoadEngine, ctx);
-    };
-    auto slot =
-        cachinglayer::Manager::GetInstance().CreateCacheSlot<KnowhereEngine>(
-            std::make_unique<SingleCellIndexStorageTranslator<KnowhereEngine>>(
-                cache, use_async, std::move(load)),
-            context);
+    auto slot = CreateVectorSlot(
+        std::move(source), std::move(options_), cache, context, &LoadEngine);
     return std::make_shared<VectorIndex>(std::move(slot),
                                          params.physical_type,
                                          params.index_type,
@@ -523,7 +512,8 @@ VectorMemLoader::DeriveCaps(const Config& index_meta) {
 folly::coro::Task<std::unique_ptr<KnowhereEngine>>
 VectorMemLoader::LoadEngine(storage::FileSource& source,
                             const storage::LoadOptions& opts,
-                            bool use_async) {
+                            bool use_async,
+                            folly::Executor* executor) {
     const auto params = ParseRuntimeParams(opts.params);
     if (source.Gen() != storage::Generation::V1V2) {
         ThrowInfo(Unsupported,
@@ -536,7 +526,8 @@ VectorMemLoader::LoadEngine(storage::FileSource& source,
                   "nullable vector mmap mapping requires a staging parent");
     }
     OpenedMemState state(params);
-    co_await PopulateState(use_async, state, source, opts, params, plan);
+    co_await PopulateState(
+        use_async, executor, state, source, opts, params, plan);
     co_return std::make_unique<KnowhereEngine>(std::move(state.engine));
 }
 

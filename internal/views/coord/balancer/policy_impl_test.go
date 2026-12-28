@@ -3,6 +3,7 @@ package balancer
 import (
 	"testing"
 
+	"github.com/cespare/xxhash/v2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -45,7 +46,7 @@ func upStats(version qviews.DataVersion, placements ...testSegmentPlacement) *co
 	)
 }
 
-func TestDefaultBalancePolicy_ReleaseResidualShard(t *testing.T) {
+func TestDefaultBalancePolicy_SkipsWithdrawnCollection(t *testing.T) {
 	shardID := qviews.ShardID{ReplicaID: 10, VChannel: "by-dev-rootcoord-dml_0_1v0"}
 	c := balancercache.New(policyTestConfig())
 	c.PublishShard(shardID, testShardStats(nil, 0, placement(101, 1, 1, coordview.SegmentStateUp)))
@@ -53,8 +54,15 @@ func TestDefaultBalancePolicy_ReleaseResidualShard(t *testing.T) {
 	plan := NewDefaultBalancePolicy().Plan(c, []qviews.ShardID{shardID, shardID})
 
 	require.Empty(t, plan.Prepares)
-	assert.Equal(t, []qviews.ShardID{shardID}, plan.Releases)
-	require.True(t, plan.ReleaseControls[shardID].GetPreemptServingLease())
+	require.Empty(t, plan.Releases)
+}
+
+// The two-node ordering tests use shards that all prefer node 2 on an empty
+// cluster. The second choice therefore depends on the first placement.
+func requirePrefersNodeTwo(t *testing.T, collection int64, id qviews.ShardID) {
+	t.Helper()
+	hash := xxhash.Sum64String(id.VChannel)
+	require.Less(t, allocTie(collection, id.ReplicaID, hash, 2), allocTie(collection, id.ReplicaID, hash, 1))
 }
 
 func TestDefaultBalancePolicy_MandatoryInitialLoadAllocatesLargestRowCountFirst(t *testing.T) {
@@ -75,8 +83,9 @@ func TestDefaultBalancePolicy_MandatoryInitialLoadAllocatesLargestRowCountFirst(
 
 	require.Contains(t, plan.Prepares, shardID)
 	assignments := assignmentsFromBuilder(plan.Prepares[shardID])
-	assert.Equal(t, int64(1), assignments[102], "segment with more rows claims the first empty node")
-	assert.Equal(t, int64(2), assignments[101], "segment with fewer rows fills the less loaded node")
+	requirePrefersNodeTwo(t, collectionID, shardID)
+	assert.Equal(t, int64(2), assignments[102], "the largest segment breaks the initial tie")
+	assert.Equal(t, int64(1), assignments[101], "segment with fewer rows fills the less loaded node")
 }
 
 func TestDefaultBalancePolicy_SmallShardStaysWithinOneNodeFanout(t *testing.T) {
@@ -147,8 +156,9 @@ func TestDefaultBalancePolicy_EqualRowsUseSegmentIDOrder(t *testing.T) {
 
 	require.Contains(t, plan.Prepares, shardID)
 	assignments := assignmentsFromBuilder(plan.Prepares[shardID])
-	assert.Equal(t, int64(1), assignments[101])
-	assert.Equal(t, int64(2), assignments[102])
+	requirePrefersNodeTwo(t, collectionID, shardID)
+	assert.Equal(t, int64(2), assignments[101])
+	assert.Equal(t, int64(1), assignments[102])
 }
 
 func TestDefaultBalancePolicy_PredictedLoadCoordinatesAcrossShards(t *testing.T) {
@@ -173,8 +183,10 @@ func TestDefaultBalancePolicy_PredictedLoadCoordinatesAcrossShards(t *testing.T)
 
 	require.Contains(t, plan.Prepares, shardA)
 	require.Contains(t, plan.Prepares, shardB)
-	assert.Equal(t, int64(1), assignmentsFromBuilder(plan.Prepares[shardA])[101])
-	assert.Equal(t, int64(2), assignmentsFromBuilder(plan.Prepares[shardB])[201])
+	requirePrefersNodeTwo(t, collectionID, shardA)
+	requirePrefersNodeTwo(t, collectionID, shardB)
+	assert.Equal(t, int64(2), assignmentsFromBuilder(plan.Prepares[shardA])[101])
+	assert.Equal(t, int64(1), assignmentsFromBuilder(plan.Prepares[shardB])[201])
 }
 
 func TestDefaultBalancePolicy_ReusedShardRowsAreNotDoubleCounted(t *testing.T) {
@@ -213,7 +225,7 @@ func TestDefaultBalancePolicy_ReusedShardRowsAreNotDoubleCounted(t *testing.T) {
 		"shard A must contribute 100k rows once, not 200k rows after reuse")
 }
 
-func TestDefaultBalancePolicy_ReleasedShardRowsAreRemovedBeforeAllocation(t *testing.T) {
+func TestDefaultBalancePolicy_RetainedOldReplicaDoesNotReserveTargetRows(t *testing.T) {
 	const collectionID, replicaID int64 = 1, 10
 	releaseShard := qviews.ShardID{ReplicaID: 99, VChannel: "by-dev-rootcoord-dml_0_1v9"}
 	loadShard := qviews.ShardID{ReplicaID: replicaID, VChannel: "by-dev-rootcoord-dml_0_1v0"}
@@ -235,10 +247,10 @@ func TestDefaultBalancePolicy_ReleasedShardRowsAreRemovedBeforeAllocation(t *tes
 
 	plan := NewDefaultBalancePolicy().Plan(c, []qviews.ShardID{loadShard, releaseShard})
 
-	assert.Equal(t, []qviews.ShardID{releaseShard}, plan.Releases)
+	assert.Empty(t, plan.Releases)
 	require.Contains(t, plan.Prepares, loadShard)
 	assert.Equal(t, int64(1), assignmentsFromBuilder(plan.Prepares[loadShard])[201],
-		"the released shard removes 100k rows from node 1 before new allocation")
+		"the old replica keeps its Up but no longer reserves target rows")
 }
 
 func TestDefaultBalancePolicy_OptionalOptimizationRequiresMovement(t *testing.T) {
@@ -283,7 +295,12 @@ func TestDefaultBalancePolicy_OptionalOptimizationAcceptedWhenWorthCost(t *testi
 
 	publishBackgroundRows(c, map[int64]int64{1: 890})
 
-	plan := NewDefaultBalancePolicy().Plan(c, []qviews.ShardID{shardID})
+	refreshing := newPlanningContext(c)
+	refreshing.deferOptimization = true
+	policy := NewDefaultBalancePolicy()
+	require.Empty(t, policy.Plan(refreshing, []qviews.ShardID{shardID}).Prepares, "partial target totals must not trigger an optional migration")
+
+	plan := policy.Plan(c, []qviews.ShardID{shardID})
 
 	require.Contains(t, plan.Prepares, shardID)
 	assert.Equal(t, int64(2), assignmentsFromBuilder(plan.Prepares[shardID])[101])
@@ -588,9 +605,11 @@ func TestDefaultBalancePolicy_LargerShardPrecedesSmallerShard(t *testing.T) {
 	config.CollectionConcentrationWeight = 0
 	config.MoveCostPerUnit, config.FanoutWeight = 0, 0
 	c := balancercache.New(config)
-	small, large := cacheShard(1, 10), cacheShard(2, 20)
+	small, large := cacheShard(1, 10), cacheShard(2, 22)
+	requirePrefersNodeTwo(t, 1, small)
+	requirePrefersNodeTwo(t, 2, large)
 	c.PublishLoadConfig(1, cfgFor(1, 10, []int64{1}, nil), 1)
-	c.PublishLoadConfig(2, cfgFor(2, 20, []int64{1}, nil), 1)
+	c.PublishLoadConfig(2, cfgFor(2, 22, []int64{1}, nil), 1)
 	c.PublishDataView(1, cacheData(1, small.VChannel, 100))
 	c.PublishDataView(2, cacheData(2, large.VChannel, 200))
 	publishTestNodes(c, &NodeInfo{NodeID: 1, Alive: true, ResourceGroup: "rg1"}, &NodeInfo{NodeID: 2, Alive: true, ResourceGroup: "rg1"})
@@ -598,8 +617,8 @@ func TestDefaultBalancePolicy_LargerShardPrecedesSmallerShard(t *testing.T) {
 		plan := NewDefaultBalancePolicy().Plan(c, dirty)
 		require.Empty(t, plan.Retries)
 		require.Len(t, plan.Prepares, 2)
-		require.Equal(t, map[int64]int64{2000: 1}, assignmentsFromBuilder(plan.Prepares[large]))
-		require.Equal(t, map[int64]int64{1000: 2}, assignmentsFromBuilder(plan.Prepares[small]))
+		require.Equal(t, map[int64]int64{2000: 2}, assignmentsFromBuilder(plan.Prepares[large]))
+		require.Equal(t, map[int64]int64{1000: 1}, assignmentsFromBuilder(plan.Prepares[small]))
 	}
 }
 
@@ -609,12 +628,18 @@ func TestReleaseControlDistinguishesCollectionAndReplicaRemoval(t *testing.T) {
 			shard := cacheShard(1, 10)
 			c := newTestCache(cfgFor(1, 11, nil, nil))    // Replica 10 is no longer desired.
 			c.PublishShard(shard, testShardStats(nil, 0)) // SN-only Down still needs cleanup.
+			target := cacheShard(1, 11)
+			c.PublishDataView(1, cacheData(1, target.VChannel))
+			c.PublishShard(target, testShardStats(ver(1, 0, 1), 1))
 			if collectionReleased {
 				c.PublishLoadConfig(1, nil, 2)
 			}
 			plan := NewDefaultBalancePolicy().Plan(c, []qviews.ShardID{shard})
-			require.Contains(t, plan.Releases, shard)
-			require.Equal(t, collectionReleased, plan.ReleaseControls[shard].GetPreemptServingLease())
+			if collectionReleased {
+				require.Empty(t, plan.Releases)
+			} else {
+				require.Contains(t, plan.Releases, shard)
+			}
 		})
 	}
 }

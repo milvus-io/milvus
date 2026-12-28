@@ -8,6 +8,7 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/resource"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/idempotencyview"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/moduleapi"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -46,6 +47,12 @@ func (r *recoveryStorageImpl) runBoundedRecovery(
 			r.Logger().Warn(context.TODO(), "recovery from wal stream failed", mlog.Err(err))
 		}
 	}()
+	replicaStream, fromReplica := rs.(ReplicaRecoveryStream)
+	var tombstones *utility.TxnTombstones
+	if !fromReplica {
+		tombstones = utility.NewTxnTombstones()
+		tombstones.Advance(lastTimeTickMessage.TimeTick())
+	}
 L:
 	for {
 		select {
@@ -58,19 +65,20 @@ L:
 				}
 				return nil, merr.WrapErrServiceUnavailableMsg("recovery stream ended before the startup barrier")
 			}
+			// Result recovery also uses complete transactions in the replayed prefix,
+			// even when their data effects are already checkpointed.
+			if !fromReplica {
+				tombstones.Observe(msg)
+			}
 			// LastConfirmedMessageID can replay an already completed prefix.
 			// Filter after scanner ordering and transaction assembly so older txn
 			// fragments can still contribute to a commit beyond the checkpoint.
 			if msg.TimeTick() > recoveryTimeTick {
-				if msg.MessageType() == message.MessageTypeCreateSegment {
-					header := message.MustAsImmutableCreateSegmentMessageV2(msg).Header()
-					if err := storagecommon.ValidateSegmentStorageVersion(header.GetSegmentId(), header.GetStorageVersion()); err != nil {
-						return nil, err
-					}
+				if err := r.observeRecoveryMessage(ctx, msg); err != nil {
+					return nil, err
 				}
-				r.observeMessage(ctx, msg)
 			}
-			if message.IsWALSwitch(msg) {
+			if !fromReplica && message.IsWALSwitch(msg) {
 				start, switchErr := message.WALSwitchStart(msg)
 				if switchErr != nil {
 					return nil, switchErr
@@ -97,15 +105,26 @@ L:
 					continue
 				}
 			}
-			if msg.MessageType() == message.MessageTypeRecoveryBarrier &&
-				msg.TimeTick() == lastTimeTickMessage.TimeTick() && msg.WALName() == lastTimeTickMessage.WALName() && msg.MessageID().EQ(lastTimeTickMessage.MessageID()) {
+			if msg.MessageType() == message.MessageTypeRecoveryBarrier && msg.TimeTick() == lastTimeTickMessage.TimeTick() {
 				break L
 			}
+		}
+	}
+	if r.pkindex != nil {
+		// After the barrier every replayed write is in the index, and no live
+		// writer runs before this function returns. The install tasks that Run
+		// submits run in the background.
+		if err := r.pkindex.Run(ctx); err != nil {
+			return nil, merr.Wrap(err, "finish the primary key index recovery")
 		}
 	}
 	snapshot = r.buildInitialRecoverySnapshot()
 	snapshot.RecoveryBarrier = lastTimeTickMessage
 	snapshot.TxnBuffer = rs.TxnBuffer()
+	if fromReplica {
+		tombstones = replicaStream.TxnTombstones()
+	}
+	snapshot.TxnTombstones = tombstones
 	snapshot.SummaryRecovery, err = r.buildIdempotencySnapshots(ctx)
 	if err != nil {
 		return nil, err
@@ -126,6 +145,20 @@ L:
 	return snapshot, nil
 }
 
+// observeRecoveryMessage validates replayed segment metadata before applying it.
+func (r *recoveryStorageImpl) observeRecoveryMessage(ctx context.Context, msg message.ImmutableMessage) error {
+	if msg.MessageType() == message.MessageTypeCreateSegment {
+		header := message.MustAsImmutableCreateSegmentMessageV2(msg).Header()
+		if err := storagecommon.ValidateSegmentStorageVersion(header.GetSegmentId(), header.GetStorageVersion()); err != nil {
+			return err
+		}
+	}
+	if err := r.observeMessage(ctx, msg); err != nil {
+		return merr.Wrap(err, "failed to dispatch recovery message")
+	}
+	return nil
+}
+
 func (r *recoveryStorageImpl) buildInitialRecoverySnapshot() *RecoverySnapshot {
 	snapshot := &RecoverySnapshot{
 		WritePathRecovery: &moduleapi.WritePathRecoveryModuleSnapshot{
@@ -137,6 +170,9 @@ func (r *recoveryStorageImpl) buildInitialRecoverySnapshot() *RecoverySnapshot {
 	}
 	if r.vchannelManager != nil {
 		snapshot.WritePathRecovery = r.vchannelManager.RecoverySnapshot()
+	}
+	if r.pkindex != nil {
+		snapshot.PKIndex = r.pkindex
 	}
 	return snapshot
 }

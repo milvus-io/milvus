@@ -1,3 +1,19 @@
+// Licensed to the LF AI & Data foundation under one
+// or more contributor license agreements. See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership. The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License. You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 package dml
 
 import (
@@ -10,7 +26,6 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/distributed/streaming"
-	"github.com/milvus-io/milvus/internal/proxy/dql"
 	"github.com/milvus-io/milvus/internal/util/hookutil"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -18,7 +33,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
-	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/timerecord"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -28,7 +42,16 @@ const (
 	partialUpdateCASRetryBackoff     = 10 * time.Millisecond
 )
 
-func (ut *UpsertTask) Execute(ctx context.Context) error {
+func (ut *UpsertTask) Execute(ctx context.Context) (err error) {
+	defer func() {
+		if ut.result != nil {
+			if err != nil {
+				ut.result.Status = merr.Status(err)
+			} else {
+				ut.result.Status = merr.Success()
+			}
+		}
+	}()
 	ctx, sp := otel.Tracer(typeutil.ProxyRole).Start(ctx, "Proxy-Upsert-Execute")
 	defer sp.End()
 
@@ -40,7 +63,7 @@ func (ut *UpsertTask) Execute(ctx context.Context) error {
 	if ut.req.GetPartialUpdate() {
 		return ut.executePartialUpdateWithCASRetry(ctx, ez)
 	}
-	return ut.appendUpsertAttempt(ctx, ez)
+	return ut.appendUpsertAttempt(ctx, ez, false)
 }
 
 func (ut *UpsertTask) executePartialUpdateWithCASRetry(ctx context.Context, ez *message.CipherConfig) error {
@@ -52,6 +75,8 @@ func (ut *UpsertTask) executePartialUpdateWithCASRetry(ctx context.Context, ez *
 	}
 	ut.requestSize = proto.Size(ut.req)
 	ut.mutationSize = ut.upsertMsg.InsertMsg.Size() + ut.upsertMsg.DeleteMsg.Size()
+	r := newSplitRouteRetry(ut.routeUpdateTS)
+	ut.routeRetry = &r
 	for attempt := 0; ; attempt++ {
 		if attempt > 0 {
 			delay := partialUpdateCASRetryBackoff * (1 << min(attempt-1, 2))
@@ -70,13 +95,19 @@ func (ut *UpsertTask) executePartialUpdateWithCASRetry(ctx context.Context, ez *
 				if ut.req.GetWriteCondition() != nil {
 					return conditionalExecutionError(err)
 				}
+				if len(ut.partialState.written) > 0 && triggersAutomaticClientReplay(err) {
+					mlog.Warn(ctx, "partial upsert retry preparation failed after earlier shards committed",
+						mlog.FieldCollectionID(ut.collectionID), mlog.Err(err))
+					return merr.Wrap(merr.ErrServiceWriteOutcomeUnknown, "partial upsert retry preparation failed after partial shard commit")
+				}
 				return err
 			}
 		}
 		if len(ut.partialState.writeRows) == 0 {
 			return nil
 		}
-		err := ut.appendUpsertAttempt(ctx, ez)
+		allowCASRetry := ut.canRetryPartialUpdateCASConflict() && attempt < partialUpdateCASMaxRetryAttempts-1
+		err := ut.appendUpsertAttempt(ctx, ez, allowCASRetry)
 		if err == nil {
 			return nil
 		}
@@ -84,12 +115,22 @@ func (ut *UpsertTask) executePartialUpdateWithCASRetry(ctx context.Context, ez *
 			if ut.req.GetWriteCondition() != nil && ut.partialState.appendAttempted {
 				return conditionalExecutionError(err)
 			}
+			if len(ut.partialState.written) > 0 && triggersAutomaticClientReplay(err) {
+				mlog.Warn(ctx, "partial upsert failed after earlier shards committed",
+					mlog.FieldCollectionID(ut.collectionID), mlog.Err(err))
+				return merr.Wrap(merr.ErrServiceWriteOutcomeUnknown, "partial upsert failed after partial shard commit")
+			}
 			return err
 		}
 		if !ut.canRetryPartialUpdateCASConflict() || (ut.req.GetWriteCondition() != nil && attempt == partialUpdateCASMaxRetryAttempts-1) {
 			return merr.WrapErrCollectionPartialUpdateConflictErr(err, "partial update conflict; request may have partially committed; automatic replay is unsafe")
 		}
 		if attempt == partialUpdateCASMaxRetryAttempts-1 {
+			if len(ut.partialState.written) > 0 {
+				mlog.Warn(ctx, "partial upsert CAS retries exhausted after earlier shards committed",
+					mlog.FieldCollectionID(ut.collectionID), mlog.Err(err))
+				return merr.Wrap(merr.ErrServiceWriteOutcomeUnknown, "partial upsert CAS retries exhausted after partial shard commit")
+			}
 			return projectPartialUpdateCASError(err, true)
 		}
 	}
@@ -98,7 +139,7 @@ func (ut *UpsertTask) executePartialUpdateWithCASRetry(ctx context.Context, ez *
 // Only streaming admission failures are rebuild signals. A public merr projection
 // owns the final decision, even when its diagnostic cause contains a CAS error.
 func isPartialUpdateCASRetry(err error) bool {
-	return err != nil && !merr.IsMilvusError(err) && status.AsStreamingError(err).IsPartialUpdateRetryableCAS()
+	return err != nil && !status.IsAppendOutcomeUnknown(err) && !merr.IsMilvusError(err) && status.AsStreamingError(err).IsPartialUpdateRetryableCAS()
 }
 
 func projectPartialUpdateCASError(err error, allowConflictRetry bool) error {
@@ -147,82 +188,133 @@ func cloneFieldDataList(fields []*schemapb.FieldData) []*schemapb.FieldData {
 	return cloned
 }
 
-func (ut *UpsertTask) appendUpsertAttempt(ctx context.Context, ez *message.CipherConfig) error {
+func (ut *UpsertTask) appendUpsertAttempt(ctx context.Context, ez *message.CipherConfig, allowCASRetry bool) error {
 	logger := mlog.With(mlog.FieldCollectionName(ut.req.CollectionName))
 
-	insertMsgs, err := ut.packInsertMessage(ctx, ez)
-	if err != nil {
-		logger.Warn(ctx, "pack insert message failed", mlog.Err(err))
+	if ut.partialState == nil {
+		ut.splitRows = &splitWriteRows{}
+	}
+	committedAny := false
+	var maxTimeTick uint64
+	projectFullUpsertPartialCommitErr := func(err error, sameRoundCommitted bool, msg string) error {
+		if ut.partialState == nil && (committedAny || sameRoundCommitted) && triggersAutomaticClientReplay(err) {
+			logger.Warn(ctx, msg, mlog.FieldCollectionID(ut.collectionID), mlog.Err(err))
+			return merr.Wrap(merr.ErrServiceWriteOutcomeUnknown, msg)
+		}
 		return err
 	}
-	deleteMsgs, err := ut.packDeleteMessage(ctx, ez)
-	if err != nil {
-		logger.Warn(ctx, "pack delete message failed", mlog.Err(err))
-		return err
+	routeRetry := ut.routeRetry
+	if routeRetry == nil {
+		r := newSplitRouteRetry(ut.routeUpdateTS)
+		routeRetry = &r
 	}
+	for {
+		messages, err := ut.packUpsertMessages(ctx, ez)
+		if err != nil {
+			logger.Warn(ctx, "failed to prepare Upsert WAL messages", mlog.Err(err))
+			return projectFullUpsertPartialCommitErr(err, false, "upsert repack failed after partial shard commit")
+		}
 
-	messages := append(insertMsgs, deleteMsgs...)
-	if ut.req.GetPartialUpdate() {
-		if err := ut.attachPartialUpdateCAS(messages); err != nil {
-			logger.Warn(ctx, "attach partial update CAS metadata failed", mlog.Err(err))
-			return err
+		if ut.req.GetPartialUpdate() {
+			if err := ut.validatePartialUpdateCASCoverage(messages); err != nil {
+				logger.Warn(ctx, "attach partial update CAS metadata failed", mlog.Err(err))
+				return err
+			}
 		}
-	}
-	if ut.req.GetWriteCondition() != nil {
-		if err := ctx.Err(); err != nil {
-			return ut.conditionalWriteState().Cancel(merr.Wrap(err, "conditional upsert canceled before WAL submission"))
+		if ut.req.GetWriteCondition() != nil {
+			if err := ctx.Err(); err != nil {
+				return ut.conditionalWriteState().Cancel(merr.Wrap(err, "conditional upsert canceled before WAL submission"))
+			}
+			if !ut.conditionalWriteState().TryAppend() {
+				return merr.Wrap(context.Canceled, "conditional upsert canceled before WAL submission")
+			}
 		}
-		if !ut.conditionalWriteState().TryAppend() {
-			return merr.Wrap(context.Canceled, "conditional upsert canceled before WAL submission")
+		if ut.partialState != nil {
+			// This marks an attempted call, not a successful commit, and persists
+			// across retries even if a later attempt fails before reaching WAL.
+			ut.partialState.appendAttempted = true
 		}
-	}
-	if ut.partialState != nil {
-		// This marks an attempted call, not a successful commit, and persists
-		// across retries even if a later attempt fails before reaching WAL.
-		ut.partialState.appendAttempted = true
-	}
-	resp := streaming.WAL().AppendMessages(ctx, messages...)
-	defer invalidateMismatchedWriteSchema(ctx, ut.GetMetaCache(), ut.collectionID, resp)
-	if ut.partialState != nil {
-		if err := ut.recordPartialAppend(messages, resp); err != nil {
-			return err
+		resp := streaming.WAL().AppendMessages(ctx, messages...)
+		invalidateMismatchedWriteSchema(ctx, ut.GetMetaCache(), ut.collectionID, resp)
+		if ut.partialState != nil {
+			if err := ut.recordPartialAppend(messages, resp); err != nil {
+				return err
+			}
 		}
-	}
-	appendErr := resp.UnwrapFirstError()
-	if ut.req.GetPartialUpdate() {
-		appendErr = unwrapPartialUpdateAppendError(resp)
-	}
-	if appendErr != nil {
-		logger.Warn(ctx, "append messages to wal failed", mlog.Err(appendErr))
-		if status.AsStreamingError(appendErr).IsSchemaVersionMismatch() {
-			return merr.ErrCollectionSchemaMismatch
-		}
-		return appendErr
-	}
-	// Update result.Timestamp for session consistency.
-	ut.result.Timestamp = resp.MaxTimeTick()
-	return nil
-}
-
-// unwrapPartialUpdateAppendError returns a CAS retry signal only when no
-// vchannel reported a failure with an unknown or non-CAS outcome.
-func unwrapPartialUpdateAppendError(resp streaming.AppendResponses) error {
-	var casErr error
-	for _, response := range resp.Responses {
-		if response.Error == nil {
+		outcome := evaluateSplitAppend(messages, resp, false)
+		refused, appendErr := outcome.refused, outcome.err
+		if len(refused) > 0 {
+			for i, msg := range messages {
+				if !refused[msg.VChannel()] && resp.Responses[i].Error == nil {
+					committedAny = true
+					if resp.Responses[i].AppendResult != nil {
+						maxTimeTick = max(maxTimeTick, resp.Responses[i].AppendResult.TimeTick)
+					}
+				}
+			}
+			if appendErr != nil {
+				// Mixed split refusal + PartialUpdateRetryableCAS: fail immediately if
+				// no further CAS rebuild attempt will run (unsafe relative mutation or
+				// terminal CAS attempt), otherwise refresh the split route before
+				// delegating rebuild to the CAS loop so we neither submit refused shards
+				// to stale channels nor burn CAS retries waiting for RootCoord's
+				// SwitchShardSplit callback.
+				if !allowCASRetry {
+					return appendErr
+				}
+				prevTS := ut.routeUpdateTS
+				for {
+					info, refreshErr := routeRetry.refresh(ctx, ut.GetMetaCache(), ut.collectionID)
+					if refreshErr != nil {
+						return refreshErr
+					}
+					ut.useCollectionRoute(info)
+					if prevTS == 0 || info.UpdateTimestamp > prevTS {
+						break
+					}
+				}
+				return appendErr
+			}
+			info, err := routeRetry.refresh(ctx, ut.GetMetaCache(), ut.collectionID)
+			if err != nil {
+				return projectFullUpsertPartialCommitErr(err, false, "upsert split route refresh failed after partial shard commit")
+			}
+			ut.useCollectionRoute(info)
+			if ut.partialState != nil {
+				// Only explicitly rejected rows are re-read, including relative updates.
+				if err = ut.retainRejectedRows(ctx); err != nil {
+					return err
+				}
+				if len(ut.partialState.writeRows) == 0 {
+					return nil
+				}
+			} else {
+				ut.splitRows.retry(refused)
+			}
 			continue
 		}
-		if !isPartialUpdateCASRetry(response.Error) {
-			return response.Error
+		if appendErr != nil {
+			logger.Warn(ctx, "append messages to wal failed", mlog.Err(appendErr))
+			if status.AsStreamingError(appendErr).IsSchemaVersionMismatch() {
+				appendErr = merr.ErrCollectionSchemaMismatch
+			}
+			return projectFullUpsertPartialCommitErr(appendErr, outcome.hasCommitted, "upsert failed after partial shard commit")
 		}
-		if casErr == nil {
-			casErr = response.Error
-		}
+		// Update result.Timestamp for session consistency across all committed rounds.
+		ut.result.Timestamp = max(maxTimeTick, resp.MaxTimeTick())
+		return nil
 	}
-	return casErr
 }
 
-func (ut *UpsertTask) packInsertMessage(ctx context.Context, ez *message.CipherConfig) ([]message.MutableMessage, error) {
+func (ut *UpsertTask) writeChannels() ([]string, error) {
+	if len(ut.vChannels) > 0 {
+		return ut.writeRoute.ChannelNames(ut.vChannels), nil
+	}
+	names, err := ut.chMgr.GetVChannels(ut.collectionID)
+	return ut.writeRoute.ChannelNames(names), err
+}
+
+func (ut *UpsertTask) packUpsertMessages(ctx context.Context, ez *message.CipherConfig) ([]message.MutableMessage, error) {
 	tr := timerecord.NewTimeRecorder(fmt.Sprintf("proxy insertExecute upsert %d", ut.ID()))
 	defer tr.Elapse("insert execute done when insertExecute")
 
@@ -232,11 +324,10 @@ func (ut *UpsertTask) packInsertMessage(ctx context.Context, ez *message.CipherC
 		mlog.FieldCollectionID(collID))
 
 	getMsgStreamDur := tr.RecordSpan()
-	channelNames, err := ut.chMgr.GetVChannels(collID)
+	channelNames, err := ut.writeChannels()
 	if err != nil {
 		log.Warn(ctx, "get vChannels failed when insertExecute",
 			mlog.Err(err))
-		ut.result.Status = merr.Status(err)
 		return nil, err
 	}
 
@@ -248,17 +339,9 @@ func (ut *UpsertTask) packInsertMessage(ctx context.Context, ez *message.CipherC
 		mlog.FieldTaskID(ut.ID()),
 		mlog.Duration("get msgStream duration", getMsgStreamDur))
 
-	// start to repack insert data
-	var msgs []message.MutableMessage
-	// Upsert never carries an idempotency key, so it passes no header decorator.
-	if ut.partitionKeys == nil {
-		msgs, err = repackInsertDataForStreamingService(ut.TraceCtx(), ut.GetMetaCache(), channelNames, ut.upsertMsg.InsertMsg, ut.result, ez, ut.schemaVersion, ut.partialUpdateCASGroups, nil)
-	} else {
-		msgs, err = repackInsertDataWithPartitionKeyForStreamingService(ut.TraceCtx(), ut.GetMetaCache(), channelNames, ut.upsertMsg.InsertMsg, ut.result, ut.partitionKeys, ez, ut.schema.CollectionSchema, ut.schemaVersion, ut.partialUpdateCASGroups, nil)
-	}
+	msgs, err := packInsertOrUpsertMessages(ctx, ut.GetMetaCache(), channelNames, ut.upsertMsg.InsertMsg, ut.result.GetIDs(), ut.partitionKeys, ut.schema.CollectionSchema, ut.schemaVersion, ez, ut.partialUpdateCASGroups, "", ut.upsertMsg.DeleteMsg.DeleteRequest, ut.BeginTs(), message.MessageTypeUpsert, ut.writeRoute, ut.splitRows)
 	if err != nil {
 		log.Warn(ctx, "assign segmentID and repack insert data failed", mlog.Err(err))
-		ut.result.Status = merr.Status(err)
 		return nil, err
 	}
 	if s := ut.partialState; s != nil {
@@ -271,79 +354,14 @@ func (ut *UpsertTask) packInsertMessage(ctx context.Context, ez *message.CipherC
 			if int(index) >= len(channelNames) {
 				return nil, merr.WrapErrServiceInternalMsg("partial update packed channel index %d is out of range", index)
 			}
-			channels[row] = channelNames[index]
+			channels[row] = ut.writeRoute.Target(channelNames[index]).PhysicalWriteVChannel
 		}
 		s.writeChannels = channels
 	}
 	return msgs, nil
 }
 
-func (ut *UpsertTask) packDeleteMessage(ctx context.Context, ez *message.CipherConfig) ([]message.MutableMessage, error) {
-	if ut.upsertMsg.DeleteMsg.PrimaryKeys == nil {
-		// Fall back only when no delete subset was prepared; an empty subset
-		// means no lookup IDs should be deleted.
-		ut.upsertMsg.DeleteMsg.PrimaryKeys = ut.oldIDs
-	}
-	if typeutil.GetSizeOfIDs(ut.upsertMsg.DeleteMsg.PrimaryKeys) == 0 {
-		return nil, nil
-	}
-	tr := timerecord.NewTimeRecorder(fmt.Sprintf("proxy deleteExecute upsert %d", ut.ID()))
-	collID := ut.upsertMsg.DeleteMsg.CollectionID
-	log := mlog.With(
-		mlog.FieldCollectionID(collID))
-	// hash primary keys to channels
-	vChannels, err := ut.chMgr.GetVChannels(collID)
-	if err != nil {
-		log.Warn(ctx, "get vChannels failed when deleteExecute", mlog.Err(err))
-		ut.result.Status = merr.Status(err)
-		return nil, err
-	}
-	result, numRows, err := repackDeleteMsgByHash(
-		ctx,
-		ut.upsertMsg.DeleteMsg.PrimaryKeys,
-		vChannels, ut.idAllocator,
-		ut.BeginTs(),
-		ut.upsertMsg.DeleteMsg.CollectionID, ut.upsertMsg.DeleteMsg.CollectionName,
-		ut.upsertMsg.DeleteMsg.PartitionID, ut.upsertMsg.DeleteMsg.PartitionName,
-		ut.upsertMsg.DeleteMsg.GetDbName(),
-		ut.req.Namespace,
-		ut.schema.CollectionSchema,
-	)
-	if err != nil {
-		return nil, err
-	}
-
-	var msgs []message.MutableMessage
-	for hashKey, deleteMsgs := range result {
-		vchannel := vChannels[hashKey]
-		for _, deleteMsg := range deleteMsgs {
-			msg, err := message.NewDeleteMessageBuilderV1().
-				WithHeader(&message.DeleteMessageHeader{
-					CollectionId: ut.upsertMsg.DeleteMsg.CollectionID,
-					Rows:         uint64(deleteMsg.NumRows),
-				}).
-				WithBody(deleteMsg.DeleteRequest).
-				WithVChannel(vchannel).
-				WithCipher(ez).
-				BuildMutable()
-			if err != nil {
-				return nil, err
-			}
-			msgs = append(msgs, msg)
-		}
-	}
-
-	log.Debug(ctx, "Proxy Upsert deleteExecute done",
-		mlog.FieldCollectionID(collID),
-		mlog.Strings("virtual_channels", vChannels),
-		mlog.FieldTaskID(ut.ID()),
-		mlog.Int64("numRows", numRows),
-		mlog.Duration("prepare duration", tr.ElapseSpan()))
-
-	return msgs, nil
-}
-
-func (ut *UpsertTask) attachPartialUpdateCAS(messages []message.MutableMessage) error {
+func (ut *UpsertTask) validatePartialUpdateCASCoverage(messages []message.MutableMessage) error {
 	groups := ut.partialUpdateCASGroups
 	if len(groups) == 0 {
 		return merr.WrapErrServiceInternalMsg("partial update CAS metadata snapshot is empty")
@@ -351,9 +369,6 @@ func (ut *UpsertTask) attachPartialUpdateCAS(messages []message.MutableMessage) 
 
 	attached := make(map[string]struct{}, len(groups))
 	for _, msg := range messages {
-		if msg.MessageType() != message.MessageTypeInsert {
-			continue
-		}
 		vchannel := msg.VChannel()
 		_, ok := groups[vchannel]
 		if !ok {
@@ -362,18 +377,7 @@ func (ut *UpsertTask) attachPartialUpdateCAS(messages []message.MutableMessage) 
 		if !message.HasPartialUpdateCAS(msg) {
 			return merr.WrapErrServiceInternalMsg("partial update insert is missing CAS metadata for vchannel %s", vchannel)
 		}
-		if paramtable.Get().ProxyCfg.SplitChunkProxy.GetAsBool() {
-			maxMessageSize := paramtable.Get().PulsarCfg.MaxMessageSize.GetAsInt()
-			messageSize := msg.EstimateSize()
-			if messageSize > maxMessageSize {
-				return merr.WrapErrServiceInternalMsg(
-					"partial update insert packer emitted oversized message for vchannel %s: size=%d, max=%d",
-					vchannel,
-					messageSize,
-					maxMessageSize,
-				)
-			}
-		}
+
 		attached[vchannel] = struct{}{}
 	}
 	for vchannel := range groups {
@@ -398,20 +402,15 @@ func (ut *UpsertTask) preparePartialUpdateCASGroups(ctx context.Context) error {
 	}
 	if pkSchema.GetAutoID() {
 		// Newly allocated PKs may target any shard. Capture terms before the
-		// single Strong read; namespace routing still fixes one destination.
-		vchannels, err := ut.chMgr.GetVChannels(ut.collectionID)
+		// single Strong read.
+		vchannels, err := ut.writeChannels()
 		if err != nil {
 			return err
 		}
-		_, fixedChannel, err := dql.NamespaceShardingChannelID(ut.schema.CollectionSchema, ut.req.Namespace, vchannels)
-		if err != nil {
-			return err
-		}
-		if !fixedChannel {
-			for _, channel := range vchannels {
-				if groups[channel] == nil {
-					groups[channel] = &messagespb.PartialUpdateCAS{}
-				}
+		for _, logical := range ut.writeRoute.ChannelNames(vchannels) {
+			channel := ut.writeRoute.Target(logical).PhysicalWriteVChannel
+			if groups[channel] == nil {
+				groups[channel] = &messagespb.PartialUpdateCAS{}
 			}
 		}
 	}
@@ -435,6 +434,40 @@ func (ut *UpsertTask) preparePartialUpdateCASGroups(ctx context.Context) error {
 	}
 	ut.partialUpdateCASGroups = groups
 	return nil
+}
+
+func (ut *UpsertTask) useCollectionRoute(info *collectionInfo) {
+	ut.writeRoute = info.WriteRoute
+	ut.vChannels = info.VChannels
+	ut.readShardEpoch = info.ReadShardEpoch
+	ut.routeUpdateTS = info.UpdateTimestamp
+}
+
+// A Strong read can replan onto the published children after the write task
+// captures S. Discard that read and capture fresh WAL terms before rereading.
+// Missing or zero MVCC on a channel in the same generation is a broken proof.
+func (ut *UpsertTask) reconcilePartialReadTopology(ctx context.Context, readTs *typeutil.ConcurrentMap[string, uint64], proofErr error) error {
+	if readTs.Len() == 0 {
+		return proofErr
+	}
+	for channel := range ut.partialUpdateCASGroups {
+		if readTs.Contain(channel) {
+			continue
+		}
+		fresh, err := refreshSplitRoute(ctx, ut.GetMetaCache(), ut.collectionID, 0, ut.routeUpdateTS)
+		if err != nil {
+			return err
+		}
+		if fresh.ReadShardEpoch <= ut.readShardEpoch {
+			return proofErr
+		}
+		ut.useCollectionRoute(fresh)
+		if err := ut.preparePartialUpdateCASGroups(ctx); err != nil {
+			return err
+		}
+		return merr.Wrap(merr.ErrQueryViewNotReady, "partial update must reread its published write channels")
+	}
+	return proofErr
 }
 
 // bindPartialUpdateReadTimestamps publishes proofs only after every candidate write
@@ -486,17 +519,18 @@ func (ut *UpsertTask) buildPartialUpdateCASGroups() (map[string]*messagespb.Part
 	if ut.chMgr == nil {
 		return nil, merr.WrapErrServiceInternalMsg("partial update channel manager is unavailable")
 	}
-	vchannels, err := ut.chMgr.GetVChannels(ut.collectionID)
+	vchannels, err := ut.writeChannels()
 	if err != nil {
 		return nil, err
 	}
+	vchannels = ut.writeRoute.ChannelNames(vchannels)
 	channelIndexes, err := ut.partialUpdateCASChannelIndexes(originalIDs, vchannels)
 	if err != nil {
 		return nil, err
 	}
 	groups := make(map[string]*messagespb.PartialUpdateCAS, len(vchannels))
 	for _, channelIndex := range channelIndexes {
-		vchannel := vchannels[channelIndex]
+		vchannel := ut.writeRoute.Target(vchannels[channelIndex]).PhysicalWriteVChannel
 		group := groups[vchannel]
 		if group == nil {
 			group = &messagespb.PartialUpdateCAS{}
@@ -509,19 +543,7 @@ func (ut *UpsertTask) buildPartialUpdateCASGroups() (map[string]*messagespb.Part
 // partialUpdateCASChannelIndexes mirrors normal upsert routing so CAS proof
 // and the corresponding DML transaction target the same vchannel.
 func (ut *UpsertTask) partialUpdateCASChannelIndexes(ids *schemapb.IDs, vchannels []string) ([]uint32, error) {
-	channelID, ok, err := dql.NamespaceShardingChannelID(ut.schema.CollectionSchema, ut.req.Namespace, vchannels)
-	if err != nil {
-		return nil, err
-	}
-	if !ok {
-		return typeutil.HashPK2Channels(ids, vchannels)
-	}
-	size := typeutil.GetSizeOfIDs(ids)
-	channelIndexes := make([]uint32, size)
-	for offset := range channelIndexes {
-		channelIndexes[offset] = channelID
-	}
-	return channelIndexes, nil
+	return ut.writeRoute.HashIndexes(ids, vchannels)
 }
 
 // canRetryPartialUpdateCASConflict reports whether rebuilding the whole request

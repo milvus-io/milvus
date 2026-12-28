@@ -19,6 +19,7 @@ package gc
 import (
 	"context"
 	"path"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -122,9 +123,10 @@ func (c *lobManifestCache) Size() int {
 
 // lobGCContext holds context for LOB garbage collection
 type lobGCContext struct {
-	gc            *GarbageCollector
-	cache         *lobManifestCache
-	storageConfig *indexpb.StorageConfig
+	gc                 *GarbageCollector
+	cache              *lobManifestCache
+	storageConfig      *indexpb.StorageConfig
+	snapshotGeneration uint64
 }
 
 // newLOBGCContext creates a new LOB GC context
@@ -184,7 +186,7 @@ func (gc *GarbageCollector) recycleUnusedLOBFiles(ctx context.Context) {
 }
 
 // collectUsedLOBFiles collects all LOB file paths that are referenced by active segments
-// and by dropped segments that are protected by snapshots.
+// and by dropped segments that are protected by DataViews or snapshots.
 // Returns a set of LOB file paths (relative paths within LOB directory).
 // Returns error if any segment's manifest cannot be read, to prevent
 // orphan deletion from removing files that are still in use.
@@ -194,37 +196,61 @@ func (lobCtx *lobGCContext) collectUsedLOBFiles(ctx context.Context) (typeutil.S
 	defer io.Close()
 	usedFiles := typeutil.NewSet[string]()
 
-	// Collect from active (non-dropped) segments
-	activeSegments := lobCtx.gc.Meta.SelectSegments(ctx, meta.SegmentFilterFunc(func(si *meta.SegmentInfo) bool {
-		return si.GetState() != commonpb.SegmentState_Dropped
-	}))
-	for _, segment := range activeSegments {
-		if err := lobCtx.collectLOBFilesFromSegment(ctx, io, segment, usedFiles); err != nil {
-			return nil, err
+	gc := lobCtx.gc
+	segments := gc.Meta.SelectSegments(ctx)
+	children := make(map[int64][]int64)
+	for _, segment := range segments {
+		for _, parent := range segment.GetCompactionFrom() {
+			children[parent] = append(children[parent], segment.GetID())
 		}
 	}
-
-	// Collect from dropped segments that are snapshot-protected.
-	// Use the same IsSegmentGCBlocked check as the standard segment GC to stay
-	// consistent: if a dropped segment is protected by a snapshot, its LOB files
-	// must also be kept alive.
-	snapshotMeta := lobCtx.gc.Option.SnapshotMeta
-	if snapshotMeta != nil {
-		droppedSegments := lobCtx.gc.Meta.SelectSegments(ctx, meta.SegmentFilterFunc(func(si *meta.SegmentInfo) bool {
-			return si.GetState() == commonpb.SegmentState_Dropped
-		}))
-		for _, segment := range droppedSegments {
-			if ctx.Err() != nil {
-				return usedFiles, nil
-			}
-			if segment.GetManifestPath() == "" {
-				continue
-			}
-			if snapshotMeta.IsSegmentGCBlocked(segment.GetCollectionID(), segment.GetID()) {
-				if err := lobCtx.collectLOBFilesFromSegment(ctx, io, segment, usedFiles); err != nil {
+	protected := gc.dataViewCompactionProtection(children)
+	// Published snapshots can outlive their DataViews. Lagging DataViews
+	// are checked per collection at deletion time without reading old manifests.
+	if sm := gc.Option.SnapshotMeta; sm != nil {
+		manifests, generation, complete := sm.RetainedManifests()
+		if !complete {
+			return nil, merr.WrapErrServiceNotReadyMsg("snapshot manifests unavailable during LOB GC")
+		}
+		lobCtx.snapshotGeneration = generation
+		for id, paths := range manifests {
+			for _, manifest := range paths {
+				if manifest == "" {
+					return nil, merr.WrapErrDataIntegrityMsg("empty snapshot LOB manifest for segment %d", id)
+				}
+				if local, ok := gc.Option.Cli.(*storage.LocalChunkManager); ok {
+					seg := gc.Meta.GetSegment(ctx, id)
+					if seg == nil {
+						return nil, merr.WrapErrServiceNotReadyMsg("missing local snapshot segment %d", id)
+					}
+					var err error
+					manifest, err = meta.NormalizeLocalManifestPath(manifest, local.RootPath(), Params.MinioCfg.RootPath.GetValue(),
+						seg.GetCollectionID(), seg.GetPartitionID(), id)
+					if err != nil {
+						return nil, merr.Wrapf(err, "normalize snapshot LOB manifest for segment %d", id)
+					}
+				}
+				if err := lobCtx.collectManifestLOBs(ctx, io, id, manifest, usedFiles); err != nil {
 					return nil, err
 				}
 			}
+		}
+	}
+	for _, segment := range segments {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if segment.GetManifestPath() == "" {
+			continue
+		}
+		if segment.GetState() == commonpb.SegmentState_Dropped && !gc.retainedByDataView(segment, protected) {
+			snapshots := gc.Option.SnapshotMeta
+			if snapshots == nil || !snapshots.IsSegmentGCBlocked(segment.GetCollectionID(), segment.GetID()) {
+				continue
+			}
+		}
+		if err := lobCtx.collectLOBFilesFromSegment(ctx, io, segment, usedFiles); err != nil {
+			return nil, err
 		}
 	}
 
@@ -236,17 +262,20 @@ func (lobCtx *lobGCContext) collectUsedLOBFiles(ctx context.Context) (typeutil.S
 // Returns error if the manifest cannot be read, so the caller can abort GC
 // and avoid deleting files that may still be referenced.
 func (lobCtx *lobGCContext) collectLOBFilesFromSegment(ctx context.Context, io *packed.ManifestIOContext, segment *meta.SegmentInfo, usedFiles typeutil.Set[string]) error {
+	return lobCtx.collectManifestLOBs(ctx, io, segment.GetID(), segment.GetManifestPath(), usedFiles)
+}
+
+func (lobCtx *lobGCContext) collectManifestLOBs(ctx context.Context, io *packed.ManifestIOContext, segmentID int64, manifestPath string, usedFiles typeutil.Set[string]) error {
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
-	manifestPath := segment.GetManifestPath()
 	if manifestPath == "" {
 		return nil
 	}
 
 	lobFiles, err := lobCtx.cache.Get(ctx, io, manifestPath, lobCtx.storageConfig)
 	if err != nil {
-		return merr.WrapErrServiceInternalErr(err, "failed to get LOB files from manifest for segment %d (path=%s)", segment.GetID(), manifestPath)
+		return merr.Wrapf(err, "failed to get LOB files from manifest for segment %d (path=%s)", segmentID, manifestPath)
 	}
 
 	for _, lobFile := range lobFiles {
@@ -309,7 +338,10 @@ func (lobCtx *lobGCContext) scanOrphanLOBFiles(ctx context.Context, usedFiles ty
 	return orphanFiles
 }
 
-// removeOrphanLOBFiles deletes orphan LOB files from storage
+const lobRemoveBatchSize = 64
+
+// removeOrphanLOBFiles deletes orphan LOB files from storage in bounded
+// per-collection batches so DataView convergence is checked once per batch.
 func (lobCtx *lobGCContext) removeOrphanLOBFiles(ctx context.Context, orphanFiles []*storage.ChunkObjectInfo) {
 	logger := mlog.With(mlog.Int("orphanCount", len(orphanFiles)))
 	logger.Info(ctx, "removing orphan LOB files...")
@@ -317,22 +349,56 @@ func (lobCtx *lobGCContext) removeOrphanLOBFiles(ctx context.Context, orphanFile
 	removed := atomic.NewInt32(0)
 	failed := atomic.NewInt32(0)
 
-	futures := make([]*conc.Future[struct{}], 0, len(orphanFiles))
+	rootPath := lobCtx.gc.Option.Cli.RootPath()
+	byCollection := make(map[int64][]string)
+	collectionOrder := make([]int64, 0)
 	for _, file := range orphanFiles {
-		filePath := file.FilePath
-		future := lobCtx.gc.Option.RemoveObjectPool.Submit(func() (struct{}, error) {
-			if err := lobCtx.gc.Option.Cli.Remove(ctx, filePath); err != nil {
-				mlog.Warn(ctx, "failed to remove orphan LOB file",
-					mlog.String("filePath", filePath),
-					mlog.Err(err))
-				failed.Inc()
-				return struct{}{}, err
-			}
-			mlog.Info(ctx, "removed orphan LOB file", mlog.String("filePath", filePath))
-			removed.Inc()
-			return struct{}{}, nil
-		})
-		futures = append(futures, future)
+		collectionID := lobCollectionID(rootPath, file.FilePath)
+		if _, exists := byCollection[collectionID]; !exists {
+			collectionOrder = append(collectionOrder, collectionID)
+		}
+		byCollection[collectionID] = append(byCollection[collectionID], file.FilePath)
+	}
+
+	futures := make([]*conc.Future[struct{}], 0, len(collectionOrder))
+	for _, collectionID := range collectionOrder {
+		files := byCollection[collectionID]
+		for start := 0; start < len(files); start += lobRemoveBatchSize {
+			end := min(start+lobRemoveBatchSize, len(files))
+			cid := collectionID
+			batch := files[start:end]
+			future := lobCtx.gc.Option.RemoveObjectPool.Submit(func() (struct{}, error) {
+				release, ok := lobCtx.gc.guardIndexGC(cid)
+				if !ok {
+					return struct{}{}, nil
+				}
+				defer release()
+				if lobCtx.gc.dataViewHasLaggingManifest(ctx, cid) {
+					return struct{}{}, nil
+				}
+				if sm := lobCtx.gc.Option.SnapshotMeta; sm != nil && !sm.ManifestGenerationMatches(lobCtx.snapshotGeneration) {
+					return struct{}{}, nil
+				}
+				var lastErr error
+				for _, filePath := range batch {
+					if ctx.Err() != nil {
+						return struct{}{}, ctx.Err()
+					}
+					if err := lobCtx.gc.Option.Cli.Remove(ctx, filePath); err != nil {
+						mlog.Warn(ctx, "failed to remove orphan LOB file",
+							mlog.String("filePath", filePath),
+							mlog.Err(err))
+						failed.Inc()
+						lastErr = err
+						continue
+					}
+					mlog.Info(ctx, "removed orphan LOB file", mlog.String("filePath", filePath))
+					removed.Inc()
+				}
+				return struct{}{}, lastErr
+			})
+			futures = append(futures, future)
+		}
 	}
 
 	// wait for all deletions to complete
@@ -343,6 +409,23 @@ func (lobCtx *lobGCContext) removeOrphanLOBFiles(ctx context.Context, orphanFile
 	logger.Info(ctx, "orphan LOB files removal completed",
 		mlog.Int32("removed", removed.Load()),
 		mlog.Int32("failed", failed.Load()))
+}
+
+// Unknown layouts require the cluster-wide guard.
+func lobCollectionID(root, file string) int64 {
+	rel, ok := strings.CutPrefix(file, path.Join(root, common.SegmentInsertLogPath)+"/")
+	parts := strings.SplitN(rel, "/", 4)
+	if !ok || len(parts) != 4 || parts[2] != "lobs" {
+		return -1
+	}
+	id, err := strconv.ParseInt(parts[0], 10, 64)
+	if err != nil || id < 0 {
+		return -1
+	}
+	if _, err := strconv.ParseInt(parts[1], 10, 64); err != nil {
+		return -1
+	}
+	return id
 }
 
 // isLOBFile checks if a file path is a LOB file

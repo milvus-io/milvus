@@ -29,51 +29,15 @@ import (
 	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/pkg/v3/kv/predicates"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
-	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
-
-// expectCheckpointFirstCreation mocks the first-creation path of the consume
-// checkpoint: Load reports not-found, then a version CAS on the absent key
-// creates it.
-func expectCheckpointFirstCreation(kv *mocks.MetaKv, pchannel string) {
-	kv.EXPECT().Load(mock.Anything, buildConsumeCheckpointKey(pchannel)).
-		Return("", merr.ErrIoKeyNotFound)
-	kv.EXPECT().CompareVersionAndSwap(mock.Anything, buildConsumeCheckpointKey(pchannel), int64(0), mock.Anything).
-		Return(true, nil)
-}
 
 // TestCatalog_SaveRecoverySnapshot_Nil proves a nil snapshot issues no KV
 // call (mocks.NewMetaKv with no EXPECT: any KV call fails the test).
 func TestCatalog_SaveRecoverySnapshot_Nil(t *testing.T) {
 	kv := mocks.NewMetaKv(t)
 	kv.EXPECT().MaxTxnOps().Return(128).Maybe()
-	catalog := NewCataLog(kv)
+	catalog := mockWriter(kv)
 	assert.NoError(t, catalog.SaveRecoverySnapshot(context.Background(), "p1", nil))
-}
-
-func TestCatalog_SaveRecoverySnapshot_CheckpointOnly(t *testing.T) {
-	checkpoint := &streamingpb.WALCheckpoint{TimeTick: 42}
-
-	t.Run("first creation", func(t *testing.T) {
-		kv := mocks.NewMetaKv(t)
-		expectCheckpointFirstCreation(kv, "p1")
-		err := NewCataLog(kv).SaveRecoverySnapshot(context.Background(), "p1", &metastore.WALRecoverySnapshot{
-			ConsumeCheckpoint: checkpoint,
-		})
-		assert.NoError(t, err)
-	})
-
-	t.Run("concurrent first creation loses the CAS", func(t *testing.T) {
-		kv := mocks.NewMetaKv(t)
-		kv.EXPECT().Load(mock.Anything, buildConsumeCheckpointKey("p1")).
-			Return("", merr.ErrIoKeyNotFound)
-		kv.EXPECT().CompareVersionAndSwap(mock.Anything, buildConsumeCheckpointKey("p1"), int64(0), mock.Anything).
-			Return(false, nil)
-		err := NewCataLog(kv).SaveRecoverySnapshot(context.Background(), "p1", &metastore.WALRecoverySnapshot{
-			ConsumeCheckpoint: checkpoint,
-		})
-		assert.Error(t, err)
-	})
 }
 
 // TestCatalog_SaveRecoverySnapshot_Atomic proves a full snapshot that fits
@@ -90,8 +54,7 @@ func TestCatalog_SaveRecoverySnapshot_Atomic(t *testing.T) {
 			removals = dels
 			return nil
 		}).Once()
-	expectExistingCheckpoint(t, kv, "p1", 42)
-	catalog := NewCataLog(kv)
+	catalog := mockWriter(kv)
 
 	snapshot := &metastore.WALRecoverySnapshot{
 		SegmentAssignments: map[int64]*streamingpb.SegmentAssignmentMeta{
@@ -142,7 +105,6 @@ func TestCatalog_SaveRecoverySnapshot_Atomic(t *testing.T) {
 func TestCatalog_SaveRecoverySnapshot_EmptyPartsSkipped(t *testing.T) {
 	kv := mocks.NewMetaKv(t)
 	kv.EXPECT().MaxTxnOps().Return(128).Maybe()
-	expectExistingCheckpoint(t, kv, "p1", 1)
 	var saves map[string]string
 	kv.EXPECT().MultiSaveAndRemove(mock.Anything, mock.Anything, mock.Anything, mock.Anything).
 		RunAndReturn(func(_ context.Context, s map[string]string, dels []string, _ ...predicates.Predicate) error {
@@ -150,7 +112,7 @@ func TestCatalog_SaveRecoverySnapshot_EmptyPartsSkipped(t *testing.T) {
 			assert.Empty(t, dels)
 			return nil
 		}).Once()
-	catalog := NewCataLog(kv)
+	catalog := mockWriter(kv)
 
 	err := catalog.SaveRecoverySnapshot(context.Background(), "p1", &metastore.WALRecoverySnapshot{
 		VChannels: map[string]*streamingpb.VChannelMeta{
@@ -171,13 +133,13 @@ func TestCatalog_SaveRecoverySnapshot_FlushedSegmentIsRetained(t *testing.T) {
 	kv.EXPECT().MaxTxnOps().Return(128).Maybe()
 	var saves map[string]string
 	var removals []string
-	kv.EXPECT().MultiSaveAndRemove(mock.Anything, mock.Anything, mock.Anything).
+	kv.EXPECT().MultiSaveAndRemove(mock.Anything, mock.Anything, mock.Anything, mock.Anything).
 		RunAndReturn(func(_ context.Context, s map[string]string, dels []string, _ ...predicates.Predicate) error {
 			saves = s
 			removals = dels
 			return nil
 		}).Once()
-	catalog := NewCataLog(kv)
+	catalog := mockWriter(kv)
 
 	err := catalog.SaveRecoverySnapshot(context.Background(), "p1", &metastore.WALRecoverySnapshot{
 		SegmentAssignments: map[int64]*streamingpb.SegmentAssignmentMeta{
@@ -196,13 +158,13 @@ func TestCatalog_SaveRecoverySnapshot_DroppedVChannelIsRetained(t *testing.T) {
 	kv.EXPECT().MaxTxnOps().Return(128).Maybe()
 	var saves map[string]string
 	var removals []string
-	kv.EXPECT().MultiSaveAndRemove(mock.Anything, mock.Anything, mock.Anything).
+	kv.EXPECT().MultiSaveAndRemove(mock.Anything, mock.Anything, mock.Anything, mock.Anything).
 		RunAndReturn(func(_ context.Context, s map[string]string, dels []string, _ ...predicates.Predicate) error {
 			saves = s
 			removals = dels
 			return nil
 		}).Once()
-	catalog := NewCataLog(kv)
+	catalog := mockWriter(kv)
 
 	err := catalog.SaveRecoverySnapshot(context.Background(), "p1", &metastore.WALRecoverySnapshot{
 		VChannels: map[string]*streamingpb.VChannelMeta{
@@ -249,13 +211,13 @@ func TestCatalog_SaveRecoverySnapshot_VChannelEncodingMatchesEncoder(t *testing.
 	var compositeSaves map[string]string
 	kv2 := mocks.NewMetaKv(t)
 	kv2.EXPECT().MaxTxnOps().Return(128).Maybe()
-	kv2.EXPECT().MultiSaveAndRemove(mock.Anything, mock.Anything, mock.Anything).
+	kv2.EXPECT().MultiSaveAndRemove(mock.Anything, mock.Anything, mock.Anything, mock.Anything).
 		RunAndReturn(func(_ context.Context, s map[string]string, dels []string, _ ...predicates.Predicate) error {
 			compositeSaves = s
 			assert.Empty(t, dels)
 			return nil
 		}).Once()
-	catalog2 := NewCataLog(kv2)
+	catalog2 := mockWriter(kv2)
 	assert.NoError(t, catalog2.SaveRecoverySnapshot(context.Background(), "p1", &metastore.WALRecoverySnapshot{VChannels: vchannels}))
 
 	assert.Equal(t, expectedSaves, compositeSaves)
@@ -271,7 +233,6 @@ func TestCatalog_SaveRecoverySnapshot_ConsumeCheckpointLastOnFallback(t *testing
 	// A limit of 1 forces the chunked fallback path.
 	kv.EXPECT().MaxTxnOps().Return(1).Maybe()
 	var calls []string
-	expectExistingCheckpoint(t, kv, "p1", 42)
 	write := mockey.Mock(mockey.GetMethod(kv, "MultiSaveAndRemove")).To(
 		func(_ context.Context, saves map[string]string, _ []string, preds ...predicates.Predicate) error {
 			assert.Len(t, preds, 1)
@@ -282,7 +243,7 @@ func TestCatalog_SaveRecoverySnapshot_ConsumeCheckpointLastOnFallback(t *testing
 		}).Build()
 	defer write.UnPatch()
 
-	catalog := NewCataLog(kv)
+	catalog := mockWriter(kv)
 	snapshot := &metastore.WALRecoverySnapshot{
 		SegmentAssignments: map[int64]*streamingpb.SegmentAssignmentMeta{
 			1: {SegmentId: 1, State: streamingpb.SegmentAssignmentState_SEGMENT_ASSIGNMENT_STATE_GROWING},
@@ -298,21 +259,4 @@ func TestCatalog_SaveRecoverySnapshot_ConsumeCheckpointLastOnFallback(t *testing
 		"save:" + buildSalvageCheckpointPath("p1", "cluster1"),
 		"save:" + buildConsumeCheckpointKey("p1"),
 	}, calls)
-}
-
-// expectExistingCheckpoint models the read before the transaction and its
-// verification read, without mocking the transaction's actual writes.
-func expectExistingCheckpoint(t *testing.T, store *mocks.MetaKv, pchannel string, nextTick uint64) {
-	t.Helper()
-	calls := 0
-	patch := mockey.Mock(mockey.GetMethod(store, "Load")).To(func(_ context.Context, key string) (string, error) {
-		assert.Equal(t, buildConsumeCheckpointKey(pchannel), key)
-		calls++
-		tick := uint64(0)
-		if calls > 1 {
-			tick = nextTick
-		}
-		return checkpointBytesOf(t, &streamingpb.WALCheckpoint{TimeTick: tick}), nil
-	}).Build()
-	t.Cleanup(func() { patch.UnPatch() })
 }

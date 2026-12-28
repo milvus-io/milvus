@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -82,6 +83,15 @@ func TestEmbeddedLocalStorageRoot(t *testing.T) {
 }
 
 func TestWAL(t *testing.T) {
+	// Each storage backend opens a fresh etcd connection. Allow time for
+	// authentication on busy CI workers without shortening a longer timeout.
+	const minDialTimeout = 15 * time.Second
+	dialTimeout := &paramtable.Get().EtcdCfg.DialTimeout
+	if dialTimeout.GetAsDuration(time.Millisecond) < minDialTimeout {
+		old := dialTimeout.SwapTempValue(strconv.FormatInt(minDialTimeout.Milliseconds(), 10))
+		t.Cleanup(func() { dialTimeout.SwapTempValue(old) })
+	}
+
 	testCases := []struct {
 		name        string
 		storageType string
@@ -158,6 +168,40 @@ func TestWAL(t *testing.T) {
 			walimpls.NewWALImplsTestFramework(t, 100, &builderImpl{}).Run()
 		})
 	}
+}
+
+func TestConcurrentWALReplicas(t *testing.T) {
+	cfg := &paramtable.Get().WoodpeckerCfg
+	require.NoError(t, paramtable.Get().Save(cfg.StorageType.Key, "local"))
+	require.NoError(t, paramtable.Get().Save(cfg.RootPath.Key, t.TempDir()))
+	t.Cleanup(func() {
+		paramtable.Get().Reset(cfg.StorageType.Key)
+		paramtable.Get().Reset(cfg.RootPath.Key)
+	})
+	opener, err := (&builderImpl{}).Build()
+	require.NoError(t, err)
+	defer func() {
+		opener.Close()
+		assert.NoError(t, woodpecker.StopEmbedLogStore())
+	}()
+	name := uniqueWpPChannel("replicas")
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	readOpts := &walimpls.OpenOption{Channel: types.PChannelInfo{Name: name, AccessMode: types.AccessModeRO, WALReplicaID: 2}}
+	_, err = opener.Open(ctx, readOpts)
+	require.Error(t, err, "opening a reader cannot create a missing log")
+	writer := openWpRWWAL(t, ctx, opener, name)
+	defer writer.Close()
+	reader, err := opener.Open(ctx, readOpts)
+	require.NoError(t, err)
+	defer reader.Close()
+	readOpts.Channel.WALReplicaID++
+	other, err := opener.Open(ctx, readOpts)
+	require.NoError(t, err)
+	defer other.Close()
+	ids := appendWpSeq(t, ctx, writer, 3, 0)
+	readExpectWpIDs(t, ctx, reader, "replica-a", options.DeliverPolicyAll(), ids)
+	readExpectWpIDs(t, ctx, other, "replica-b", options.DeliverPolicyAll(), ids)
 }
 
 // TestWpRetentionTruncateRead verifies the read semantics around woodpecker truncation.

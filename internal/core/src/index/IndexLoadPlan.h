@@ -41,6 +41,8 @@ namespace milvus::index {
 struct IndexLoadPlan {
     // BITMAP keeps its existing ordered staging/conversion path.
     bool worker_writes{true};
+    // Allow a single bounded read for neighboring plain entries.
+    bool coalesce{false};
     std::vector<storage::EntryLoadPlan> entries;
     std::any load_context;
 
@@ -52,6 +54,7 @@ struct IndexLoadPlan {
     /** @brief Transfer cleanup responsibility, leaving the old plan empty. */
     IndexLoadPlan(IndexLoadPlan&& other) noexcept
         : worker_writes(other.worker_writes),
+          coalesce(other.coalesce),
           entries(std::move(other.entries)),
           load_context(std::move(other.load_context)) {
         other.entries.clear();
