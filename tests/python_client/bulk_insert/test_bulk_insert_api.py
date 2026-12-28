@@ -398,12 +398,20 @@ class TestBulkInsert(TestcaseBaseBulkInsert):
                 ('MATCH_ANY(reviews, PHRASE_MATCH($[body], "new york", 1))', [1, 3]),
                 ('MATCH_ANY(reviews, TEXT_MATCH_FUZZY($[body], "mlivus", max_edit_distance=1))', [4]),
                 ("MATCH_ANY(reviews, $[body] IS NULL)", [3]),
-                ('ELEMENT_FILTER(reviews, PHRASE_MATCH($[body], "new york", 1) && $[lang] == "en")', [1, 3]),
             ]
             for expr, exp_pks in expected_cases:
                 res, _ = self.collection_wrap.query(expr=expr, output_fields=["pk"], consistency_level="Strong")
                 got_pks = sorted({r["pk"] for r in res})
                 assert got_pks == exp_pks, f"expr={expr} ({ext}): got={got_pks}, expected={exp_pks}"
+
+            elem_expr = 'ELEMENT_FILTER(reviews, PHRASE_MATCH($[body], "new york", 1) && $[lang] == "en")'
+            res, _ = self.collection_wrap.query(expr=elem_expr, output_fields=["pk"], consistency_level="Strong")
+            assert all("offset" in r and r["offset"] is not None for r in res), (
+                f"expr={elem_expr} ({ext}) missing element offset: {res}"
+            )
+            got_hits = sorted((r["pk"], r["offset"]) for r in res)
+            expected_hits = [(1, 0), (3, 1)]
+            assert got_hits == expected_hits, f"expr={elem_expr} ({ext}): got={got_hits}, expected={expected_hits}"
 
         _assert_queries()
         self.collection_wrap.release()
