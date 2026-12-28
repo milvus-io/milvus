@@ -34,6 +34,7 @@ import (
 
 	"github.com/apache/arrow/go/v17/arrow"
 	"github.com/apache/arrow/go/v17/arrow/cdata"
+	"github.com/cockroachdb/errors"
 	"github.com/samber/lo"
 
 	"github.com/milvus-io/milvus/internal/storagecommon"
@@ -113,7 +114,7 @@ func NewFFISegmentWriter(
 	// create writer
 	var writerHandle C.CFFISegmentWriter
 	result := C.NewFFISegmentWriterWithPluginContext(cSchema, cConfig, cProperties, pluginContextPtr, &writerHandle)
-	if err := HandleLoonFFIResult(result); err != nil {
+	if err := handleSegmentFFIResult(result, "open segment writer"); err != nil {
 		C.loon_properties_free(cProperties)
 		return nil, err
 	}
@@ -182,14 +183,28 @@ func (w *FFISegmentWriter) Write(record arrow.Record) error {
 	cArray := (*C.struct_ArrowArray)(unsafe.Pointer(&caa))
 
 	result := C.WriteFFISegmentWriter(w.handle, cArray)
-	return HandleLoonFFIResult(result)
+	return handleSegmentFFIResult(result, "write segment batch")
 }
 
 // SyncBuffered syncs buffered data to storage without closing the writer.
 // Used for mid-stream flushes; Close detaches output and finalizes the writer.
 func (w *FFISegmentWriter) SyncBuffered() error {
 	result := C.FlushFFISegmentWriter(w.handle)
-	return HandleLoonFFIResult(result)
+	return handleSegmentFFIResult(result, "flush segment writer")
+}
+
+func handleSegmentFFIResult(result C.LoonFFIResult, op string) error {
+	return classifySegmentFFIError(HandleLoonFFIResult(result), op)
+}
+
+func classifySegmentFFIError(err error, op string) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, ErrLoonTransient) {
+		return merr.WrapErrServiceUnavailableErr(err, "%s failed with transient error", op)
+	}
+	return merr.WrapErrStorage(err, "%s failed", op)
 }
 
 // SegmentOutput is the data carrier returned by FFISegmentWriter.Close.
@@ -281,7 +296,7 @@ func (w *FFISegmentWriter) Close() (WriterOutput, error) {
 	}()
 	var cOutput C.LoonSegmentWriteOutput
 	result := C.CloseFFISegmentWriter(w.handle, &cOutput)
-	if err := HandleLoonFFIResult(result); err != nil {
+	if err := handleSegmentFFIResult(result, "close segment writer"); err != nil {
 		return nil, err
 	}
 	var textLogicalBytes map[int64]uint64

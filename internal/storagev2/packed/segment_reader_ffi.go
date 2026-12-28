@@ -99,13 +99,13 @@ func NewFFISegmentReader(
 		pluginContextPtr,
 		&handle,
 	)
-	if err := HandleLoonFFIResult(result); err != nil {
+	if err := handleSegmentFFIResult(result, "open TEXT-decoding segment reader"); err != nil {
 		return nil, err
 	}
 
 	var outSchema cdata.CArrowSchema
 	result = C.GetFFISegmentReaderSchema(handle, (*C.struct_ArrowSchema)(unsafe.Pointer(&outSchema)))
-	if err := HandleLoonFFIResult(result); err != nil {
+	if err := handleSegmentFFIResult(result, "export TEXT-decoding segment reader schema"); err != nil {
 		C.CloseFFISegmentReader(handle)
 		return nil, err
 	}
@@ -175,8 +175,8 @@ func (r *FFISegmentReader) ReadNext() (arrow.Record, error) {
 	var batch C.struct_ArrowArray
 	var eof C.bool
 	result := C.ReadNextFFISegmentReader(r.handle, &batch, &eof)
-	if err := HandleLoonFFIResult(result); err != nil {
-		return nil, merr.Wrap(err, "failed to read TEXT-decoded segment batch")
+	if err := handleSegmentFFIResult(result, "read TEXT-decoded segment batch"); err != nil {
+		return nil, err
 	}
 	if bool(eof) {
 		return nil, io.EOF

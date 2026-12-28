@@ -664,3 +664,90 @@ func TestPackedTextManifestRecordWriter_PreservesRetryableError(t *testing.T) {
 	assert.True(t, merr.IsRetryableErr(err), "transient KMS error must stay retriable: %v", err)
 	assert.ErrorIs(t, err, merr.ErrServiceUnavailable)
 }
+
+func TestPackedTextManifestRecordWriter_WritePreservesTransientAndPermanentClassification(t *testing.T) {
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+		{FieldID: common.TimeStampField, Name: "ts", DataType: schemapb.DataType_Int64},
+		{FieldID: common.RowIDField, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+		{FieldID: 101, Name: "doc", DataType: schemapb.DataType_Text},
+	}}
+	columnGroups := []storagecommon.ColumnGroup{
+		{GroupID: 0, Columns: []int{0, 1, 2}, Fields: []int64{common.TimeStampField, common.RowIDField, 101}},
+	}
+	cfg := &indexpb.StorageConfig{StorageType: "local", RootPath: t.TempDir()}
+
+	buildRecord := func() Record {
+		tsBuilder := array.NewInt64Builder(memory.DefaultAllocator)
+		defer tsBuilder.Release()
+		tsBuilder.AppendValues([]int64{100}, nil)
+
+		pkBuilder := array.NewInt64Builder(memory.DefaultAllocator)
+		defer pkBuilder.Release()
+		pkBuilder.AppendValues([]int64{1}, nil)
+
+		docBuilder := array.NewBinaryBuilder(memory.DefaultAllocator, arrow.BinaryTypes.Binary)
+		defer docBuilder.Release()
+		docBuilder.Append([]byte("lob-ref"))
+
+		return NewSimpleArrowRecord(
+			array.NewRecord(
+				arrow.NewSchema([]arrow.Field{
+					{Name: "ts", Type: arrow.PrimitiveTypes.Int64},
+					{Name: "pk", Type: arrow.PrimitiveTypes.Int64},
+					{Name: "doc", Type: arrow.BinaryTypes.Binary},
+				}, nil),
+				[]arrow.Array{tsBuilder.NewArray(), pkBuilder.NewArray(), docBuilder.NewArray()},
+				1,
+			),
+			map[FieldID]int{common.TimeStampField: 0, common.RowIDField: 1, 101: 2},
+		)
+	}
+
+	for _, tc := range []struct {
+		name          string
+		writeErr      error
+		wantSentinel  error
+		wantRetryable bool
+	}{
+		{
+			name:          "transient_kms_error_during_rewrite",
+			writeErr:      merr.WrapErrServiceUnavailableErr(packed.ErrLoonTransient, "write segment batch failed with transient error"),
+			wantSentinel:  packed.ErrLoonTransient,
+			wantRetryable: true,
+		},
+		{
+			name:          "permanent_kms_error_during_rewrite",
+			writeErr:      merr.WrapErrStorage(packed.ErrLoonPermanent, "write segment batch failed"),
+			wantSentinel:  packed.ErrLoonPermanent,
+			wantRetryable: false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := buildRecord()
+			defer rec.Release()
+
+			newPatch := mockey.Mock(packed.NewFFISegmentWriter).Return(&packed.FFISegmentWriter{}, nil).Build()
+			defer newPatch.UnPatch()
+			writePatch := mockey.Mock((*packed.FFISegmentWriter).Write).Return(tc.writeErr).Build()
+			defer writePatch.UnPatch()
+
+			w, err := NewPackedTextManifestRecordWriter(
+				1, 2, 3, schema,
+				ChunkedBlobsWriter(func(_ []*Blob) error { return nil }),
+				allocator.NewLocalAllocator(1, 1<<20),
+				1024, 0, 0, columnGroups, cfg,
+				[]packed.TextColumnConfig{{FieldID: 101, LobBasePath: path.Join(cfg.RootPath, "lobs/101"), RewriteMode: true}},
+				&indexcgopb.StoragePluginContext{EncryptionZoneId: 1, CollectionId: 1, EncryptionKey: "k"},
+				"", nil,
+			)
+			require.NoError(t, err)
+
+			err = w.Write(rec)
+			require.Error(t, err)
+			assert.ErrorIs(t, err, tc.wantSentinel)
+			assert.Equal(t, tc.wantRetryable, merr.IsRetryableErr(err))
+			wireErr := merr.Error(merr.Status(err))
+			assert.Equal(t, tc.wantRetryable, merr.IsRetryableErr(wireErr), "wire projection mismatch: %v", wireErr)
+		})
+	}
+}

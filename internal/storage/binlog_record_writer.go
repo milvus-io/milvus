@@ -776,7 +776,7 @@ func (pw *PackedTextManifestRecordWriter) Write(r Record) error {
 
 	err := pw.writer.Write(r)
 	if err != nil {
-		return merr.WrapErrStorage(err, "write record batch error")
+		return merr.Wrap(err, "write record batch error")
 	}
 	pw.writtenUncompressed = pw.writer.GetWrittenUncompressed()
 	return nil

@@ -93,3 +93,33 @@ func TestPackedImportRequiresCipherCapability(t *testing.T) {
 	_, err = os.Stat(paths[0])
 	require.True(t, os.IsNotExist(err))
 }
+
+func TestClassifySegmentFFIError(t *testing.T) {
+	require.NoError(t, classifySegmentFFIError(nil, "write segment batch"))
+
+	transient := classifySegmentFFIError(
+		merr.Wrapf(ErrLoonTransient, "FFI operation failed (code=110): transient KMS error"),
+		"write segment batch",
+	)
+	require.ErrorIs(t, transient, ErrLoonTransient)
+	require.ErrorIs(t, transient, merr.ErrServiceUnavailable)
+	require.True(t, merr.IsRetryableErr(transient))
+	require.True(t, merr.IsRetryableErr(merr.Error(merr.Status(transient))))
+
+	noSuchUpload := classifySegmentFFIError(
+		noSuchUploadError{err: merr.Wrapf(ErrLoonTransient, "FFI operation failed (code=101): NoSuchUpload")},
+		"close segment writer",
+	)
+	require.ErrorIs(t, noSuchUpload, ErrLoonTransient)
+	require.True(t, IsNoSuchUpload(noSuchUpload))
+	require.True(t, merr.IsRetryableErr(merr.Error(merr.Status(noSuchUpload))))
+
+	permanent := classifySegmentFFIError(
+		merr.Wrapf(ErrLoonPermanent, "FFI operation failed (code=105): AccessDenied"),
+		"write segment batch",
+	)
+	require.ErrorIs(t, permanent, ErrLoonPermanent)
+	require.ErrorIs(t, permanent, merr.ErrStorage)
+	require.False(t, merr.IsRetryableErr(permanent))
+	require.False(t, merr.IsRetryableErr(merr.Error(merr.Status(permanent))))
+}
