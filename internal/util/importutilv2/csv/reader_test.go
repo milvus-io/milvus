@@ -533,3 +533,31 @@ func (suite *ReaderSuite) TestFunctionOutputField() {
 		suite.Equal(2, res.Data[102].RowNum())
 	}
 }
+
+func (suite *ReaderSuite) TestReadAutoPKWithDynamicField() {
+	schema := &schemapb.CollectionSchema{
+		EnableDynamicField: true,
+		Properties: []*commonpb.KeyValuePair{
+			{Key: common.AllowInsertAutoIDKey, Value: "true"},
+		},
+		Fields: []*schemapb.FieldSchema{
+			{FieldID: 100, Name: "pk", IsPrimaryKey: true, AutoID: true, DataType: schemapb.DataType_Int64},
+			{FieldID: 101, Name: "val", DataType: schemapb.DataType_Int64},
+			{FieldID: 9999, Name: "$meta", IsDynamic: true, DataType: schemapb.DataType_JSON},
+		},
+	}
+	content := "pk,val,extra\n42,7,a\n43,8,b"
+	cm := mocks.NewChunkManager(suite.T())
+	cm.EXPECT().Reader(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, s string) (storage.FileReader, error) {
+		return importcommon.NewMockReader(content), nil
+	})
+
+	reader, err := NewReader(context.Background(), cm, schema, "dummy.csv", 1024, ',', "")
+	suite.Require().NoError(err)
+	res, err := reader.Read()
+	suite.Require().NoError(err)
+	suite.Equal(2, res.GetRowNum())
+	suite.Equal([]int64{42, 43}, res.Data[100].(*storage.Int64FieldData).Data)
+	suite.Equal([]int64{7, 8}, res.Data[101].(*storage.Int64FieldData).Data)
+	suite.Equal([][]byte{[]byte(`{"extra":"a"}`), []byte(`{"extra":"b"}`)}, res.Data[9999].(*storage.JSONFieldData).Data)
+}

@@ -4,9 +4,12 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
+	"github.com/milvus-io/milvus-proto/go-api/v2/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v2/schemapb"
 	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/pkg/v2/common"
 	"github.com/milvus-io/milvus/pkg/v2/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v2/util/conc"
 )
@@ -246,6 +249,95 @@ func TestGetRowsStats(t *testing.T) {
 		for _, count := range channelRows {
 			assert.InDelta(t, expectedPerChannel, count, 1)
 		}
+	})
+}
+
+func TestGetRowsStatsAllowInsertAutoID(t *testing.T) {
+	channels := []string{"channel1", "channel2"}
+	newSchema := func(allow bool) *schemapb.CollectionSchema {
+		var props []*commonpb.KeyValuePair
+		if allow {
+			props = []*commonpb.KeyValuePair{{Key: common.AllowInsertAutoIDKey, Value: "true"}}
+		}
+		return &schemapb.CollectionSchema{
+			Properties: props,
+			Fields: []*schemapb.FieldSchema{
+				{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true, AutoID: true},
+				{FieldID: 101, Name: "val", DataType: schemapb.DataType_Int64, Nullable: true},
+			},
+		}
+	}
+	newTask := func(t *testing.T, schema *schemapb.CollectionSchema) *MockTask {
+		mockTask := NewMockTask(t)
+		mockTask.On("GetSchema").Return(schema).Maybe()
+		mockTask.On("GetVchannels").Return(channels).Maybe()
+		mockTask.On("GetPartitionIDs").Return([]int64{1}).Maybe()
+		return mockTask
+	}
+
+	t.Run("explicit pk only preserves pk column and hashes by pk", func(t *testing.T) {
+		schema := newSchema(true)
+		task := newTask(t, schema)
+
+		// Pick 4 PKs that all hash to channel 0 so PK hashing differs from even split.
+		hashFn := hashByVChannel(int64(len(channels)), schema.Fields[0])
+		pks := make([]int64, 0, 4)
+		for candidate := int64(1); len(pks) < 4; candidate++ {
+			if hashFn(candidate) == 0 {
+				pks = append(pks, candidate)
+			}
+		}
+
+		rows, err := storage.NewInsertData(schema)
+		require.NoError(t, err)
+		require.NoError(t, rows.Data[100].AppendRows(pks, nil))
+
+		stats, err := GetRowsStats(task, rows)
+		require.NoError(t, err)
+		require.Contains(t, rows.Data, int64(100))
+		require.Equal(t, len(pks), rows.GetRowNum())
+		require.Equal(t, int64(len(pks)), stats[channels[0]].PartitionRows[1])
+		require.Equal(t, int64(0), stats[channels[1]].PartitionRows[1])
+		require.Equal(t, int64(len(pks)*8), stats[channels[0]].PartitionDataSize[1])
+		require.Equal(t, int64(0), stats[channels[1]].PartitionDataSize[1])
+	})
+
+	t.Run("omitted pk still splits evenly across channels", func(t *testing.T) {
+		schema := newSchema(true)
+		task := newTask(t, schema)
+
+		rows, err := storage.NewInsertData(schema)
+		require.NoError(t, err)
+		vals := []int64{1, 2, 3, 4, 5, 6}
+		valid := []bool{true, true, true, true, true, true}
+		require.NoError(t, rows.Data[101].AppendRows(vals, valid))
+
+		stats, err := GetRowsStats(task, rows)
+		require.NoError(t, err)
+		require.NotContains(t, rows.Data, int64(100))
+		require.Equal(t, len(vals), rows.GetRowNum())
+		require.Equal(t, int64(3), stats[channels[0]].PartitionRows[1])
+		require.Equal(t, int64(3), stats[channels[1]].PartitionRows[1])
+	})
+
+	t.Run("disabled allow_insert_auto_id still drops pk and splits evenly", func(t *testing.T) {
+		schema := newSchema(false)
+		task := newTask(t, schema)
+
+		rows, err := storage.NewInsertData(schema)
+		require.NoError(t, err)
+		pks := []int64{10, 20, 30, 40}
+		vals := []int64{1, 2, 3, 4}
+		valid := []bool{true, true, true, true}
+		require.NoError(t, rows.Data[100].AppendRows(pks, nil))
+		require.NoError(t, rows.Data[101].AppendRows(vals, valid))
+
+		stats, err := GetRowsStats(task, rows)
+		require.NoError(t, err)
+		require.NotContains(t, rows.Data, int64(100))
+		require.Equal(t, len(vals), rows.GetRowNum())
+		require.Equal(t, int64(2), stats[channels[0]].PartitionRows[1])
+		require.Equal(t, int64(2), stats[channels[1]].PartitionRows[1])
 	})
 }
 

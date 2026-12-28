@@ -21,6 +21,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v2/schemapb"
 	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/pkg/v2/common"
 	"github.com/milvus-io/milvus/pkg/v2/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v2/util/typeutil"
 )
@@ -152,7 +153,9 @@ func GetRowsStats(task Task, rows *storage.InsertData) (map[string]*datapb.Parti
 	}
 
 	rowNum, _ := GetInsertDataRowCount(rows, schema)
-	if pkField.GetAutoID() {
+	pkColumn := rows.Data[id1]
+	allowInsertAutoID, _ := common.IsAllowInsertAutoID(schema.GetProperties()...)
+	if pkField.GetAutoID() && (pkColumn == nil || pkColumn.RowNum() == 0 || !allowInsertAutoID) {
 		fn := hashByPartition(int64(partitionNum), partKeyField)
 		rows.Data = lo.PickBy(rows.Data, func(fieldID int64, _ storage.FieldData) bool {
 			return fieldID != pkField.GetFieldID()

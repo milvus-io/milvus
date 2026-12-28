@@ -1069,3 +1069,81 @@ func TestParseStructArrayArrayOfVector_NonFloatElementTypes(t *testing.T) {
 		})
 	}
 }
+
+func TestParseAutoPKWithDynamicField(t *testing.T) {
+	int64Schema := &schemapb.CollectionSchema{
+		Name:               "docs",
+		EnableDynamicField: true,
+		Properties:         []*commonpb.KeyValuePair{{Key: common.AllowInsertAutoIDKey, Value: "true"}},
+		Fields: []*schemapb.FieldSchema{
+			{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true, AutoID: true},
+			{FieldID: 101, Name: "val", DataType: schemapb.DataType_Int64},
+			{FieldID: 9999, Name: "$meta", DataType: schemapb.DataType_JSON, IsDynamic: true},
+		},
+	}
+
+	t.Run("explicit int64 auto pk not swallowed by dynamic field", func(t *testing.T) {
+		parser, err := NewRowParser(int64Schema, []string{"pk", "val", "extra"}, "")
+		assert.NoError(t, err)
+
+		row, err := parser.Parse([]string{"42", "7", "dyn_val"})
+		assert.NoError(t, err)
+		assert.Equal(t, int64(42), row[100])
+		assert.Equal(t, int64(7), row[101])
+		assert.Equal(t, `{"extra":"dyn_val"}`, string(row[9999].([]byte)))
+	})
+
+	t.Run("explicit int64 auto pk with $meta column", func(t *testing.T) {
+		parser, err := NewRowParser(int64Schema, []string{"pk", "val", "$meta"}, "")
+		assert.NoError(t, err)
+
+		row, err := parser.Parse([]string{"42", "7", `{"a":1}`})
+		assert.NoError(t, err)
+		assert.Equal(t, int64(42), row[100])
+		assert.Equal(t, int64(7), row[101])
+		assert.Equal(t, `{"a":1}`, string(row[9999].([]byte)))
+	})
+
+	t.Run("omitted auto pk stays unset for generation", func(t *testing.T) {
+		parser, err := NewRowParser(int64Schema, []string{"val", "extra"}, "")
+		assert.NoError(t, err)
+
+		row, err := parser.Parse([]string{"7", "dyn_val"})
+		assert.NoError(t, err)
+		assert.NotContains(t, row, int64(100))
+		assert.Equal(t, int64(7), row[101])
+		assert.Equal(t, `{"extra":"dyn_val"}`, string(row[9999].([]byte)))
+	})
+
+	t.Run("invalid explicit int64 auto pk returns error", func(t *testing.T) {
+		parser, err := NewRowParser(int64Schema, []string{"pk", "val", "extra"}, "")
+		assert.NoError(t, err)
+
+		_, err = parser.Parse([]string{"not_an_int", "7", "dyn_val"})
+		assert.Error(t, err)
+	})
+
+	t.Run("explicit varchar auto pk not swallowed by dynamic field", func(t *testing.T) {
+		varcharSchema := &schemapb.CollectionSchema{
+			Name:               "docs_str",
+			EnableDynamicField: true,
+			Properties:         []*commonpb.KeyValuePair{{Key: common.AllowInsertAutoIDKey, Value: "true"}},
+			Fields: []*schemapb.FieldSchema{
+				{
+					FieldID: 100, Name: "pk", DataType: schemapb.DataType_VarChar, IsPrimaryKey: true, AutoID: true,
+					TypeParams: []*commonpb.KeyValuePair{{Key: common.MaxLengthKey, Value: "64"}},
+				},
+				{FieldID: 101, Name: "val", DataType: schemapb.DataType_Int64},
+				{FieldID: 9999, Name: "$meta", DataType: schemapb.DataType_JSON, IsDynamic: true},
+			},
+		}
+		parser, err := NewRowParser(varcharSchema, []string{"pk", "val", "extra"}, "")
+		assert.NoError(t, err)
+
+		row, err := parser.Parse([]string{"id_42", "7", "dyn_val"})
+		assert.NoError(t, err)
+		assert.Equal(t, "id_42", row[100])
+		assert.Equal(t, int64(7), row[101])
+		assert.Equal(t, `{"extra":"dyn_val"}`, string(row[9999].([]byte)))
+	})
+}
