@@ -75,7 +75,7 @@ case "${unameOut}" in
         # so a preset Apple clang or any other compiler must not bypass the
         # required toolchain silently (it would produce a broken build).
         if [[ "${CC}" != */llvm*/bin/clang || "${CXX}" != */llvm*/bin/clang++ ]]; then
-          echo "ERROR: CC/CXX are preset but not a Homebrew LLVM clang (CC=${CC:-unset}, CXX=${CXX:-unset}). The macOS build requires the Homebrew LLVM/libc++ toolchain. Run: brew install llvm@17" >&2
+          echo "ERROR: CC/CXX are preset but not a Homebrew LLVM clang (CC=${CC:-unset}, CXX=${CXX:-unset}). The macOS build requires the Homebrew LLVM/libc++ toolchain. Run: brew install llvm@19" >&2
           exit 1
         fi
         llvm_prefix="$(dirname "$(dirname "${CC}")")"
@@ -96,7 +96,7 @@ case "${unameOut}" in
           fi
         done
         if [ "${llvm_version}" = "NOT_FOUND" ] ; then
-          echo "ERROR: Valid LLVM (14-23) not installed. Run: brew install llvm@17"
+          echo "ERROR: Valid LLVM (14-23) not installed. Run: brew install llvm@19"
           exit 1
         fi
         llvm_prefix="$(brew --prefix llvm@${llvm_version})"
