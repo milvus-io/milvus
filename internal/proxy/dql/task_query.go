@@ -1701,6 +1701,18 @@ func (t *QueryTask) consumeQueryResultStream(stream queryreducestream.ReduceStre
 			output.CostAggregation.TotalRelatedDataSize = totalRelatedDataSize
 		}
 	}
+	if reusedChunk == nil {
+		// Match queryutil.buildMergedVectorField and single-Chunk reuse:
+		// PrepareResultFieldData + AppendFieldData leaves outer VectorField.Dim == 0
+		// for SparseFloatVector while updating only inner SparseFloatArray.Dim.
+		for _, fd := range output.GetFieldsData() {
+			if vf := fd.GetVectors(); vf != nil {
+				if sparse := vf.GetSparseFloatVector(); sparse != nil {
+					vf.Dim = sparse.GetDim()
+				}
+			}
+		}
+	}
 	return output, nil
 }
 
