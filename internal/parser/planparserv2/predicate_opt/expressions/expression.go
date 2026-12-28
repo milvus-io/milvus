@@ -48,8 +48,8 @@ type Expression interface {
 	WithChildren(children []Expression) (Expression, error)
 	// Compares typed semantic structure independently of native representation; this is not algebraic equivalence.
 	Equal(other Expression) bool
-	// Compares recursively with AND/OR children as unordered sets; other operands stay ordered.
-	// Preserves grouping and does not imply rewrite safety.
+	// Structural equality suffices; ordered comparison also ignores bound literal provenance.
+	// A mismatch does not prove semantic inequality, and a match does not authorize rewriting.
 	EquivalentConservatively(other Expression) bool
 	// Returns diagnostic text, not serialization or an identity key.
 	String() string

@@ -109,7 +109,7 @@ func TestMatchExpressionIdentity(t *testing.T) {
 	require.True(t, match.Equal(NewMatchExpression(differentNativeBody, body, scope)))
 	reordered := NewMatchExpression(source, reversed, scope)
 	require.False(t, match.Equal(reordered))
-	require.True(t, match.EquivalentConservatively(reordered))
+	require.False(t, match.EquivalentConservatively(reordered))
 	distinct := NewMatchExpression(source, body, new(FieldScopeId))
 	require.False(t, match.Equal(distinct))
 	require.False(t, match.EquivalentConservatively(distinct))

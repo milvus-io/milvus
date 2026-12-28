@@ -1,9 +1,5 @@
 package expressions
 
-import (
-	"slices"
-)
-
 // Binding precedes optimization: provenance does not change a literal's value.
 // Structural Equal still distinguishes metadata for rebuilding and round trips.
 func (e *LiteralExpression) EquivalentConservatively(other Expression) bool {
@@ -20,27 +16,21 @@ func (e *OpaqueExpression) EquivalentConservatively(other Expression) bool { ret
 // Compares operator, column identity, literal and execution options.
 func (e *TextMatchExpression) EquivalentConservatively(other Expression) bool { return e.Equal(other) }
 
-// Compares operator, type and grouping; AND/OR children are unordered sets.
+// Compare corresponding operands once, preserving order, duplicates and grouping.
 func (e *LogicalExpression) EquivalentConservatively(other Expression) bool {
 	logical, ok := other.(*LogicalExpression)
-	if !ok || e.operator != logical.operator || !e.typ.Equal(logical.typ) {
+	if !ok || e.operator != logical.operator || !e.typ.Equal(logical.typ) || len(e.children) != len(logical.children) {
 		return false
 	}
 	if e == logical {
 		return true
 	}
-	if e.operator == Not {
-		return e.children[0].EquivalentConservatively(logical.children[0])
-	}
-	containsAll := func(left, right []Expression) bool {
-		for _, child := range left {
-			if !slices.ContainsFunc(right, child.EquivalentConservatively) {
-				return false
-			}
+	for i, child := range e.children {
+		if !child.EquivalentConservatively(logical.children[i]) {
+			return false
 		}
-		return true
 	}
-	return containsAll(e.children, logical.children) && containsAll(logical.children, e.children)
+	return true
 }
 
 // Compares function identity and ordered arguments.

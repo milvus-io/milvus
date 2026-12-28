@@ -75,7 +75,7 @@ func TestLogicalRebuilding(t *testing.T) {
 	swapped, err := expression.WithChildren([]Expression{b, a})
 	require.NoError(t, err)
 	require.False(t, expression.Equal(swapped))
-	require.True(t, expression.EquivalentConservatively(swapped))
+	require.False(t, expression.EquivalentConservatively(swapped))
 	otherOperator := NewLogicalExpression(Or, []Expression{a, b})
 	require.False(t, expression.Equal(otherOperator))
 	for _, children := range [][]Expression{{a}, {a, integer}, {a, nullable}} {
@@ -267,8 +267,8 @@ func TestLogicalConstructionAssertions(t *testing.T) {
 	}
 }
 
-// Order and duplicate counts do not affect AND/OR equivalence; nesting still does.
-func TestLogicalSetEquivalence(t *testing.T) {
+// Preserve order, grouping and duplicate counts while ignoring bound literal provenance.
+func TestLogicalOrderedEquivalence(t *testing.T) {
 	ref := func(id int64) Expression {
 		return NewReferenceExpression(&planpb.ColumnInfo{FieldId: id, DataType: schemapb.DataType_Bool}, semantics.BoolType, "")
 	}
@@ -276,19 +276,78 @@ func TestLogicalSetEquivalence(t *testing.T) {
 	for _, op := range []LogicalOperator{And, Or} {
 		t.Run(op.String(), func(t *testing.T) {
 			node := func(children ...Expression) Expression { return NewLogicalExpression(op, children) }
-			left, right := node(a, b, a), node(ref(2), ref(1))
+			left, right := node(a, b, a), node(ref(1), ref(2), ref(1))
+			require.True(t, left.Equal(right))
 			require.True(t, left.EquivalentConservatively(right))
 			require.True(t, right.EquivalentConservatively(left))
-			require.True(t, node(a, a).EquivalentConservatively(node(ref(1), a, a)))
+			require.False(t, left.EquivalentConservatively(node(b, a, a)))
+			require.False(t, left.EquivalentConservatively(node(a, b)))
+			require.False(t, node(a, b).EquivalentConservatively(left))
 			require.False(t, node(a, a).EquivalentConservatively(node(a, b)))
 			require.False(t, node(a, b).EquivalentConservatively(node(a, a)))
 			require.False(t, node(a, b).EquivalentConservatively(node(a, c)))
 			require.False(t, node(a, node(b, c)).EquivalentConservatively(node(a, b, c)))
 			require.False(t, node(a, a).EquivalentConservatively(a))
 			require.True(t, NewLogicalExpression(Not, []Expression{left}).EquivalentConservatively(NewLogicalExpression(Not, []Expression{right})))
-			require.Equal(t, 3, left.ChildCount())
-			require.Same(t, a, left.ChildAt(0))
-			require.Same(t, b, left.ChildAt(1))
+			require.False(t, node(a, node(b, c)).EquivalentConservatively(node(node(a, b), c)))
+
+			bound := func(name string) Expression {
+				value := NewTemplateLiteralExpression(semantics.NewBool(semantics.BoolTypeNullable, true), name)
+				return NewLogicalExpression(Not, []Expression{node(a, value)})
+			}
+			x, y, z := bound("x"), bound("y"), bound("z")
+			require.False(t, x.Equal(y))
+			require.True(t, x.EquivalentConservatively(y))
+			require.True(t, y.EquivalentConservatively(x))
+			require.True(t, y.EquivalentConservatively(z))
+			require.True(t, x.EquivalentConservatively(z))
+		})
+	}
+}
+
+// Count leaf visits across both trees without instrumenting production code.
+type countedLogicalLeaf struct {
+	*LiteralExpression
+	visits *int
+}
+
+func (leaf *countedLogicalLeaf) EquivalentConservatively(other Expression) bool {
+	(*leaf.visits)++
+	right, ok := other.(*countedLogicalLeaf)
+	return ok && leaf.LiteralExpression.EquivalentConservatively(right.LiteralExpression)
+}
+
+// Independently allocated chains must not revisit a nested pair in reverse.
+func TestLogicalEquivalenceLinearWork(t *testing.T) {
+	for _, op := range []LogicalOperator{And, Or} {
+		t.Run(op.String(), func(t *testing.T) {
+			visits := 0
+			leaf := func(value bool) Expression {
+				return &countedLogicalLeaf{NewLiteralExpression(semantics.NewBool(semantics.BoolType, value)), &visits}
+			}
+			chain := func(depth int, reversed, last bool) Expression {
+				tree := leaf(last)
+				for i := 0; i < depth; i++ {
+					left, right := leaf(true), tree
+					if reversed {
+						left, right = right, left
+					}
+					tree = NewLogicalExpression(op, []Expression{left, right})
+				}
+				return tree
+			}
+			for _, depth := range []int{4, 8, 16} {
+				left := chain(depth, false, false)
+				visits = 0
+				require.True(t, left.EquivalentConservatively(chain(depth, false, false)))
+				require.Equal(t, depth+1, visits)
+				visits = 0
+				require.False(t, left.EquivalentConservatively(chain(depth, true, false)))
+				require.LessOrEqual(t, visits, depth+1)
+				visits = 0
+				require.False(t, left.EquivalentConservatively(chain(depth, false, true)))
+				require.Equal(t, depth+1, visits)
+			}
 		})
 	}
 }
