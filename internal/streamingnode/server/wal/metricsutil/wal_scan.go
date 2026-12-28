@@ -26,6 +26,7 @@ func NewScanMetrics(pchannel types.PChannelInfo) *ScanMetrics {
 		scannerTotal:  metrics.WALScannerTotal.MustCurryWith(constLabel),
 		scannerPaused: metrics.WALScannerPauseConsumption.With(constLabel),
 		tailing: underlyingScannerMetrics{
+			readerDedupDrop:        metrics.WALIdempotencyReaderDedupDropTotal.With(tailingLabel),
 			messageBytes:           metrics.WALScanMessageBytes.With(tailingLabel),
 			passMessageBytes:       metrics.WALScanPassMessageBytes.With(tailingLabel),
 			messageTotal:           metrics.WALScanMessageTotal.MustCurryWith(tailingLabel),
@@ -33,6 +34,7 @@ func NewScanMetrics(pchannel types.PChannelInfo) *ScanMetrics {
 			timeTickViolationTotal: metrics.WALScanTimeTickViolationMessageTotal.MustCurryWith(tailingLabel),
 		},
 		catchup: underlyingScannerMetrics{
+			readerDedupDrop:        metrics.WALIdempotencyReaderDedupDropTotal.With(catchupLabel),
 			messageBytes:           metrics.WALScanMessageBytes.With(catchupLabel),
 			passMessageBytes:       metrics.WALScanPassMessageBytes.With(catchupLabel),
 			messageTotal:           metrics.WALScanMessageTotal.MustCurryWith(catchupLabel),
@@ -59,6 +61,7 @@ type ScanMetrics struct {
 }
 
 type underlyingScannerMetrics struct {
+	readerDedupDrop        prometheus.Counter
 	messageBytes           prometheus.Observer
 	passMessageBytes       prometheus.Observer
 	messageTotal           *prometheus.CounterVec
@@ -106,6 +109,7 @@ func (m *ScanMetrics) Close() {
 	metrics.WALScanPassMessageBytes.DeletePartialMatch(m.constLabel)
 	metrics.WALScanMessageTotal.DeletePartialMatch(m.constLabel)
 	metrics.WALScanPassMessageTotal.DeletePartialMatch(m.constLabel)
+	metrics.WALIdempotencyReaderDedupDropTotal.DeletePartialMatch(m.constLabel)
 	metrics.WALScanTimeTickViolationMessageTotal.DeletePartialMatch(m.constLabel)
 	metrics.WALScanTxnTotal.DeletePartialMatch(m.constLabel)
 	metrics.WALScannerTimeTickBufBytes.Delete(m.constLabel)
@@ -156,6 +160,15 @@ func (m *ScannerMetrics) ObservePassedMessage(tailing bool, msgType message.Mess
 	}
 	underlying.passMessageBytes.Observe(float64(bytes))
 	underlying.passMessageTotal.WithLabelValues(msgType.String()).Inc()
+}
+
+// ObservePhysicalDedupDrop counts a physical retry discarded by the reorder buffer.
+func (m *ScannerMetrics) ObservePhysicalDedupDrop(tailing bool) {
+	if tailing {
+		m.tailing.readerDedupDrop.Inc()
+		return
+	}
+	m.catchup.readerDedupDrop.Inc()
 }
 
 // ObserveTimeTickViolation observes the time tick violation.

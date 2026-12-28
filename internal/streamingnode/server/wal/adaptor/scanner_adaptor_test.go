@@ -5,18 +5,26 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bytedance/mockey"
 	"github.com/cockroachdb/errors"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
 	"go.uber.org/atomic"
+	"google.golang.org/protobuf/proto"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus/internal/mocks/streamingnode/server/wal/interceptors/mock_wab"
 	"github.com/milvus-io/milvus/internal/mocks/streamingnode/server/wal/interceptors/timetick/mock_inspector"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/resource"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/timetick"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/metricsutil"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility"
 	"github.com/milvus-io/milvus/pkg/v3/config"
+	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/mocks/streaming/mock_walimpls"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
@@ -24,6 +32,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/helper"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/walimplstest"
 	"github.com/milvus-io/milvus/pkg/v3/util/lifetime"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
@@ -114,4 +123,168 @@ func TestPauseConsumption(t *testing.T) {
 	case <-time.After(500 * time.Millisecond):
 		t.Fatal("wait until start consumption timeout")
 	}
+}
+
+func TestScannerAdaptorCatchupDelivery(t *testing.T) {
+	resource.InitForTest(t)
+	defer resource.Resource().TimeTickInspector().Close()
+	for _, tc := range []struct {
+		name                        string
+		failures                    int
+		duplicate, legacy, recovery bool
+	}{
+		{name: "read_only_reconnect", failures: 2},
+		{name: "physical_retry", duplicate: true},
+		{name: "legacy_split_inserts", legacy: true},
+		{name: "recovery_reconnect_with_physical_retry", failures: 2, duplicate: true, recovery: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			log := newRecoveryTestWAL(t)
+			// The test WAL allocates IDs starting at zero. Start the subscription at ID 1.
+			persistRecoveryTestMessage(t, log, timetick.NewTimeTickMsg(90, nil, 0, true))
+			first := persistRecoveryTestMessage(t, log, timetick.NewTimeTickMsg(100, nil, 0, true))
+			insert := func(ts uint64) message.ImmutableMessage {
+				msg := message.NewInsertMessageBuilderV1().WithVChannel("v1").
+					WithHeader(&message.InsertMessageHeader{}).WithBody(&msgpb.InsertRequest{}).
+					MustBuildMutable().WithTimeTick(ts).WithLastConfirmed(first.MessageID())
+				return persistRecoveryTestMessage(t, log, msg)
+			}
+			legacyInsert := func(rowID int64) message.ImmutableMessage {
+				data, err := proto.Marshal(&msgpb.InsertRequest{
+					Base:      &commonpb.MsgBase{MsgType: commonpb.MsgType_Insert, Timestamp: 110},
+					ShardName: "v1", Timestamps: []uint64{110}, RowIDs: []int64{rowID}, NumRows: 1,
+				})
+				require.NoError(t, err)
+				return persistRecoveryTestMessage(t, log, message.NewMutableMessageBeforeAppend(data, map[string]string{}))
+			}
+			var original message.ImmutableMessage
+			if tc.legacy {
+				original = legacyInsert(1)
+				legacyInsert(2)
+			} else {
+				original = insert(110)
+				if tc.duplicate {
+					insert(110)
+				}
+			}
+			// StartFrom is inclusive. Both reopens replay the original insert and its confirmation.
+			confirmed := persistRecoveryTestMessage(t, log, timetick.NewTimeTickMsg(120, original.MessageID(), 0, true))
+			next := insert(130)
+			last := persistRecoveryTestMessage(t, log, timetick.NewTimeTickMsg(140, next.MessageID(), 0, true))
+
+			reader := &firstTimeTickWALImpls{channel: log.Channel()}
+			reader.channel.AccessMode = types.AccessModeRO
+			var starts []string
+			defer mockey.Mock((*firstTimeTickWALImpls).Read).To(func(ctx context.Context, opt walimpls.ReadOption) (walimpls.ScannerImpls, error) {
+				starts = append(starts, opt.DeliverPolicy.GetStartFrom().GetId())
+				scanner, err := log.Read(ctx, opt)
+				if err != nil || len(starts) > tc.failures {
+					return scanner, err
+				}
+				return interruptAfter(ctx, scanner, confirmed.MessageID())
+			}).Build().UnPatch()
+
+			scan := metricsutil.NewScanMetrics(reader.Channel())
+			defer scan.Close()
+			var scanner *scannerAdaptorImpl
+			if tc.recovery {
+				scanner = newRecoveryScannerAdaptor(reader, first.MessageID(), scan.NewScannerMetrics())
+			} else {
+				scanner = newScannerAdaptor(t.Name(), reader, wal.ReadOption{
+					DeliverPolicy: options.DeliverPolicyStartFrom(first.MessageID()),
+				}, scan.NewScannerMetrics(), nil, false)
+			}
+			defer scanner.Close()
+			var ids []string
+			var ticks []uint64
+			timeout := time.After(5 * time.Second)
+		readLoop:
+			for {
+				select {
+				case msg, ok := <-scanner.Chan():
+					require.True(t, ok)
+					ids = append(ids, msg.MessageID().Marshal())
+					ticks = append(ticks, msg.TimeTick())
+					if tc.legacy && msg.TimeTick() == 110 {
+						require.Equal(t, message.VersionOld, msg.Version())
+					}
+					if msg.MessageID().EQ(last.MessageID()) {
+						break readLoop
+					}
+				case <-timeout:
+					t.Fatalf("timed out waiting for final TimeTick, received IDs %v", ids)
+				}
+			}
+			require.NoError(t, scanner.Close())
+			require.Len(t, starts, tc.failures+1)
+			require.Equal(t, "1", starts[0])
+			for _, start := range starts[1:] {
+				require.Equal(t, original.MessageID().Marshal(), start)
+			}
+			if tc.legacy {
+				require.Equal(t, []uint64{100, 110, 110, 120, 130, 140}, ticks)
+				require.ElementsMatch(t, []string{"2", "3"}, ids[1:3])
+			} else {
+				require.Equal(t, []uint64{100, 110, 120, 130, 140}, ticks)
+				require.Equal(t, []string{"1", "2", confirmed.MessageID().Marshal(), next.MessageID().Marshal(), last.MessageID().Marshal()}, ids)
+			}
+			drops := metrics.WALIdempotencyReaderDedupDropTotal.WithLabelValues(paramtable.GetStringNodeID(), reader.Channel().Name, metrics.WALScannerModelCatchup)
+			if tc.duplicate {
+				require.Equal(t, float64(1), testutil.ToFloat64(drops))
+			} else {
+				require.Zero(t, testutil.ToFloat64(drops))
+			}
+		})
+	}
+}
+
+// interruptAfter returns the real WAL prefix through end, followed by a read error.
+func interruptAfter(ctx context.Context, scanner walimpls.ScannerImpls, end message.MessageID) (walimpls.ScannerImpls, error) {
+	defer scanner.Close()
+	var prefix []message.ImmutableMessage
+	for {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case msg, ok := <-scanner.Chan():
+			if !ok {
+				return nil, scanner.Error()
+			}
+			prefix = append(prefix, msg)
+			if msg.MessageID().EQ(end) {
+				return newInterruptedScanner(prefix...), nil
+			}
+		}
+	}
+}
+
+func TestScannerAdaptorTailingDedupAtWatermark(t *testing.T) {
+	scan := metricsutil.NewScanMetrics(types.PChannelInfo{Name: t.Name()})
+	defer scan.Close()
+	s := &scannerAdaptorImpl{
+		ScannerHelper:   helper.NewScannerHelper(t.Name()),
+		logger:          mlog.With(),
+		readOption:      wal.ReadOption{VChannel: "v1"},
+		metrics:         scan.NewScannerMetrics(),
+		reorderBuffer:   utility.NewReOrderBuffer(),
+		readRateCounter: utility.NewAverageRateCounter(time.Second),
+	}
+	defer s.metrics.Close()
+	s.reorderBuffer.PopUtilTimeTick(110)
+	push := func(vchannel string, tt uint64) {
+		msg := message.NewInsertMessageBuilderV1().WithVChannel(vchannel).
+			WithHeader(&message.InsertMessageHeader{}).WithBody(&msgpb.InsertRequest{}).
+			MustBuildMutable().WithTimeTick(tt).WithLastConfirmedUseMessageID().
+			IntoImmutableMessage(walimplstest.NewTestMessageID(int64(tt)))
+		s.handleUpstream(tailingImmutableMesasge{msg})
+	}
+	push("other", 110)
+	push("v1", 110)
+	push("v1", 109)
+	require.Zero(t, s.reorderBuffer.Len())
+	node := paramtable.GetStringNodeID()
+	drops := metrics.WALIdempotencyReaderDedupDropTotal.WithLabelValues(node, t.Name(), metrics.WALScannerModelTailing)
+	violations := metrics.WALScanTimeTickViolationMessageTotal.WithLabelValues(node, t.Name(), message.MessageTypeInsert.String(), metrics.WALScannerModelTailing)
+	require.Equal(t, float64(1), testutil.ToFloat64(drops))
+	require.Equal(t, float64(1), testutil.ToFloat64(violations))
 }

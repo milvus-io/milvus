@@ -1,11 +1,24 @@
 package adaptor
 
 import (
+	"context"
+	"io"
 	"testing"
+	"time"
 
+	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/timetick"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/wab"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/vchantempstore"
+	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	mock_message "github.com/milvus-io/milvus/pkg/v3/mocks/streaming/util/mock_message"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/util/options"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/helper"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/walimplstest"
 )
 
 func TestOldVersionLastConfirmedTracker_DefaultWindowSize(t *testing.T) {
@@ -105,4 +118,59 @@ func TestOldVersionLastConfirmedTracker_LargeWindow(t *testing.T) {
 			assert.Equal(t, expected, result, "should return ID from %d positions back at i=%d", windowSize, i)
 		}
 	}
+}
+
+// interruptedScanner reports a read failure after its buffered prefix is drained.
+type interruptedScanner struct {
+	*helper.ScannerHelper
+	ch chan message.ImmutableMessage
+}
+
+func (s *interruptedScanner) Chan() <-chan message.ImmutableMessage { return s.ch }
+
+func newInterruptedScanner(msgs ...message.ImmutableMessage) *interruptedScanner {
+	s := &interruptedScanner{helper.NewScannerHelper("interrupted"), make(chan message.ImmutableMessage, len(msgs))}
+	for _, msg := range msgs {
+		s.ch <- msg
+	}
+	close(s.ch)
+	s.Finish(io.ErrUnexpectedEOF)
+	return s
+}
+
+func TestCatchupReconnectPosition(t *testing.T) {
+	id := walimplstest.NewTestMessageID
+	confirmed := timetick.NewTimeTickMsg(120, id(2), 0, true).IntoImmutableMessage(id(3))
+	idle := timetick.NewTimeTickMsg(130, id(3), 0, false).IntoImmutableMessage(id(4))
+	last := timetick.NewTimeTickMsg(140, nil, 0, true).IntoImmutableMessage(id(5))
+	buffer := wab.NewWriteAheadBuffer(t.Name(), mlog.With(), 1024, time.Minute, last)
+	defer buffer.Close()
+	out := make(chan message.ImmutableMessage, 3)
+	reader := newFirstTimeTickWALImpls(nil)
+	s := newSwithableScanner(t.Name(), mlog.With(), reader, buffer, options.DeliverPolicyAll(), out).(*catchupScanner)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	_, err := s.consumeWithScanner(ctx, newInterruptedScanner(confirmed, idle))
+	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+	require.EqualValues(t, 120, s.exclusiveStartTimeTick)
+	require.Equal(t, options.DeliverPolicyStartFrom(id(2)), s.deliverPolicy)
+
+	// A reopened reader must never inherit v0 IDs from the previous read.
+	s.oldVersionLastConfirmedTracker = newOldVersionLastConfirmedTracker(3)
+	s.oldVersionLastConfirmedTracker.Track(id(1))
+	defer mockey.Mock((*firstTimeTickWALImpls).Read).Return(newInterruptedScanner(last), nil).Build().UnPatch()
+	switched, err := s.Do(ctx)
+	require.NoError(t, err)
+	require.IsType(t, &tailingScanner{}, switched)
+	require.Nil(t, s.oldVersionLastConfirmedTracker)
+	require.EqualValues(t, 140, s.exclusiveStartTimeTick)
+}
+
+func TestCatchupLegacyConversionInterrupted(t *testing.T) {
+	s := newSwithableScanner(t.Name(), mlog.With(), newFirstTimeTickWALImpls(nil), nil, options.DeliverPolicyAll(), nil).(*catchupScanner)
+	legacy := message.NewImmutableMesasge(walimplstest.NewTestMessageID(1), nil, nil)
+	defer mockey.Mock(newOldVersionImmutableMessage).Return(mockey.Sequence(nil, vchantempstore.ErrNotFound).Then(nil, context.Canceled)).Build().UnPatch()
+	_, err := s.consumeWithScanner(t.Context(), newInterruptedScanner(legacy, legacy))
+	require.ErrorIs(t, err, context.Canceled)
+	require.Zero(t, s.exclusiveStartTimeTick)
 }

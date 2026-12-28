@@ -125,6 +125,8 @@ func (s *catchupScanner) Do(ctx context.Context) (switchableScanner, error) {
 			// Only the cancellation error will be returned, other error will keep backoff.
 			return nil, err
 		}
+		// Replayed v0 records must rebuild the sliding window from the new read position.
+		s.oldVersionLastConfirmedTracker = nil
 		switchedScanner, err := s.consumeWithScanner(ctx, scanner)
 		if err != nil {
 			s.logger.Warn(ctx, "scanner consuming was interrpurted with error, start a backoff", mlog.Err(err))
@@ -179,9 +181,14 @@ func (s *catchupScanner) consumeWithScanner(ctx context.Context, scanner walimpl
 			if err := s.HandleMessage(ctx, msg); err != nil {
 				return nil, err
 			}
-			if msg.MessageType() != message.MessageTypeTimeTick || s.writeAheadBuffer == nil {
-				// Only timetick message is keep the same order with the write ahead buffer.
-				// So we can only use the timetick message to catchup the write ahead buffer.
+			if msg.MessageType() != message.MessageTypeTimeTick {
+				continue
+			}
+			// Recovery and read-only scanners also need a durable reconnect position.
+			if msg.IsPersisted() {
+				s.advanceReconnectPosition(msg)
+			}
+			if s.writeAheadBuffer == nil {
 				continue
 			}
 			// Here's a timetick message from the scanner, make tailing read if we catch up the writeahead buffer.
@@ -198,6 +205,13 @@ func (s *catchupScanner) consumeWithScanner(ctx context.Context, scanner walimpl
 				}, nil
 			}
 		}
+	}
+}
+
+func (s *catchupScanner) advanceReconnectPosition(msg message.ImmutableMessage) {
+	if start := msg.LastConfirmedMessageID(); start != nil {
+		s.deliverPolicy = options.DeliverPolicyStartFrom(start)
+		s.exclusiveStartTimeTick = msg.TimeTick()
 	}
 }
 
