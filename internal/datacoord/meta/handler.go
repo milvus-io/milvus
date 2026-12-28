@@ -43,4 +43,7 @@ type SegmentsView struct {
 	DroppedSegmentIDs   []int64
 	L0SegmentIDs        []int64
 	ImportingSegmentIDs []int64
+	// Segments holds the records the IDs above were selected from. Read
+	// details from here: a lookup by ID can see a later compaction.
+	Segments map[int64]*SegmentInfo
 }
