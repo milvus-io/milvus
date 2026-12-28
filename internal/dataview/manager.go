@@ -20,6 +20,7 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"maps"
 	"slices"
 	"sort"
 	"strconv"
@@ -221,7 +222,7 @@ type versionEntry struct {
 	// stats is the per-segment published footprint (segmentID -> SegmentStats)
 	// of this version's snapshot. Immutable after publication: readers holding
 	// a ref to the entry may access it without the collection lock.
-	stats map[int64]SegmentStats
+	stats segmentStatsSnapshot
 	refs  *versionRefCounter
 	// isTombstone marks an entry whose etcd snapshot key is being dropped by
 	// GarbageCollect while the per-collection lock is released for the
@@ -746,11 +747,10 @@ func (m *dataViewManager) recompute(ctx context.Context, collectionID int64, pro
 		// once: segment RowNum is immutable, so the fill is idempotent and
 		// never overwrites a published value (a normally-published entry is
 		// never empty).
-		if entry := state.latest; entry != nil && len(entry.stats) == 0 {
+		if entry := state.latest; entry != nil && len(entry.stats.base) == 0 {
 			if stats := buildSegmentStats(segments); len(stats) > 0 {
 				updated := *entry
-				m.prepareLogicalSizes(stats)
-				updated.stats = stats
+				updated.stats = m.fullStats(stats)
 				populateVersionIndexes(&updated)
 				state.putVersionLocked(&updated)
 				state.latest = &updated
@@ -989,7 +989,7 @@ func (m *dataViewManager) collectionDataViewLocked(state *collectionState) *api.
 				if index < len(partition.GetSegmentTransformStartAfterTimeticks()) {
 					segment.TransformStartAfterTimetick = partition.GetSegmentTransformStartAfterTimeticks()[index]
 				}
-				if stats, ok := entry.stats[segmentID]; ok {
+				if stats, ok := entry.stats.get(segmentID); ok {
 					segment.RowNum = stats.RowNum
 					segment.LogicalSize = stats.LogicalSize
 				} else {
@@ -1009,9 +1009,7 @@ func (m *dataViewManager) collectionDataViewLocked(state *collectionState) *api.
 }
 
 // persistLocked persists a snapshot and loads it into memory. A nil stats
-// map is normalized to an empty one so every published entry carries a
-// non-nil (possibly empty) footprint — the invariant the recovery fill and
-// Stats rely on.
+// map represents an empty footprint.
 func (m *dataViewManager) persistLocked(ctx context.Context, state *collectionState, view *viewpb.DataViewOfCollection) error {
 	return m.persistLockedWithStats(ctx, state, view, make(map[int64]SegmentStats))
 }
@@ -1033,11 +1031,11 @@ func (m *dataViewManager) persistLockedWithStats(ctx context.Context, state *col
 		m.publishDataViewLocked(state)
 		return nil
 	}
-	m.prepareLogicalSizes(stats)
+	snapshot := m.fullStats(stats)
 	if err := m.catalog.Update(ctx, metastore.SaveDataView(persisted)); err != nil {
 		return err
 	}
-	return m.persistMemoryLockedWithStats(state, persisted, stats)
+	return m.persistMemoryLockedWithStats(state, persisted, snapshot)
 }
 
 // persistMemoryLocked loads a snapshot that is already persisted in the
@@ -1045,7 +1043,7 @@ func (m *dataViewManager) persistLockedWithStats(ctx context.Context, state *col
 // path, where the catalog write happened inside the same txn as SegmentMeta).
 // The caller holds the Collection lock.
 func (m *dataViewManager) persistMemoryLocked(state *collectionState, view *viewpb.DataViewOfCollection) error {
-	return m.persistMemoryLockedWithStats(state, view, nil)
+	return m.persistMemoryLockedWithStats(state, view, segmentStatsSnapshot{})
 }
 
 // persistMemoryLockedWithStats loads a snapshot that is already persisted in
@@ -1053,7 +1051,7 @@ func (m *dataViewManager) persistMemoryLocked(state *collectionState, view *view
 // atomic-txn path, where the catalog write happened inside the same txn as
 // SegmentMeta). The caller holds the Collection lock. stats carries the
 // per-segment RowNum footprint of the projection that produced the snapshot.
-func (m *dataViewManager) persistMemoryLockedWithStats(state *collectionState, view *viewpb.DataViewOfCollection, stats map[int64]SegmentStats) error {
+func (m *dataViewManager) persistMemoryLockedWithStats(state *collectionState, view *viewpb.DataViewOfCollection, stats segmentStatsSnapshot) error {
 	persisted := canonicalDataViewClone(view)
 	key := protoVersionToStruct(persisted.GetDataVersion())
 	if existing := state.versions[key]; existing != nil {
@@ -1068,12 +1066,6 @@ func (m *dataViewManager) persistMemoryLockedWithStats(state *collectionState, v
 		return nil
 	}
 	entry := newVersionEntry(persisted)
-	// Normalize nil to empty so every published entry carries a non-nil
-	// (possibly empty) footprint — the invariant the recovery fill and
-	// Stats rely on.
-	if stats == nil {
-		stats = make(map[int64]SegmentStats)
-	}
 	entry.stats = stats
 	state.putVersionLocked(entry)
 	state.latest = entry
@@ -1132,20 +1124,7 @@ func (m *dataViewManager) PrepareFlush(ctx context.Context, event FlushDataViewE
 	next.DataVersion = version
 	next.MinimumHandoffDataVersion = inheritHandoffMinimumDataVersion(base, version)
 
-	// The flushed snapshot is incremental: next carries the base version's
-	// segments plus the flushed ones, so its stats index must merge the base
-	// entry's footprint with the flushed segments' RowNum — otherwise segments
-	// carried over from the base version would lose their published Stats.
-	stats := make(map[int64]SegmentStats)
-	if baseEntry := state.latest; baseEntry != nil {
-		for segmentID, rows := range baseEntry.stats {
-			stats[segmentID] = rows
-		}
-	}
-	for segmentID, rows := range buildSegmentStats(event.Segments) {
-		stats[segmentID] = rows
-	}
-	m.prepareLogicalSizes(stats)
+	stats := m.flushStats(state.latest, event.Segments)
 
 	var once sync.Once
 	commit := func() {
@@ -1240,14 +1219,13 @@ func (r *dataViewRef) Version() *viewpb.DataVersion {
 }
 
 // Stats returns the published SegmentStats of one segment in the referenced
-// version. It is a lock-free map lookup on the immutable versionEntry.stats;
+// version. The immutable snapshot supports lock-free lookups;
 // ok is false when the segment has no published footprint in this version.
 func (r *dataViewRef) Stats(segmentID int64) (SegmentStats, bool) {
 	if r == nil || r.entry == nil {
 		return SegmentStats{}, false
 	}
-	stat, ok := r.entry.stats[segmentID]
-	return stat, ok
+	return r.entry.stats.get(segmentID)
 }
 
 func (r *dataViewRef) Deref() {
@@ -1265,9 +1243,8 @@ func (r *dataViewRef) Deref() {
 
 func newVersionEntry(view *viewpb.DataViewOfCollection) *versionEntry {
 	entry := &versionEntry{
-		view:  view,
-		stats: make(map[int64]SegmentStats),
-		refs:  &versionRefCounter{},
+		view: view,
+		refs: &versionRefCounter{},
 	}
 	populateVersionIndexes(entry)
 	return entry
@@ -1782,16 +1759,89 @@ func (m *dataViewManager) publishDataViewDrop(collectionID int64) {
 	}
 }
 
-// prepareLogicalSizes owns the cost model at the DataView boundary. stats is a
-// new, unpublished map: existing snapshots and refs are never changed. Sample
-// configuration once even when an incremental update carries over old segments.
-func (m *dataViewManager) prepareLogicalSizes(stats map[int64]SegmentStats) {
+// A flush shares its immutable base and copies only the accumulated changes.
+// Snapshots never point to earlier version entries, so GC can reclaim them
+// independently and a read needs at most two map lookups.
+type segmentStatsSnapshot struct {
+	base     map[int64]SegmentStats
+	changes  map[int64]SegmentStats
+	baseCost int64
+}
+
+func (s segmentStatsSnapshot) get(id int64) (SegmentStats, bool) {
+	if stat, ok := s.changes[id]; ok {
+		return stat, true
+	}
+	stat, ok := s.base[id]
+	return stat, ok
+}
+
+func (s segmentStatsSnapshot) materialize() map[int64]SegmentStats {
+	stats := make(map[int64]SegmentStats, len(s.base)+len(s.changes))
+	maps.Copy(stats, s.base)
+	maps.Copy(stats, s.changes)
+	return stats
+}
+
+func (m *dataViewManager) fullStats(stats map[int64]SegmentStats) segmentStatsSnapshot {
+	cost := m.currentSegmentBaseCost()
+	m.prepareLogicalSizes(stats, cost)
+	return segmentStatsSnapshot{base: stats, baseCost: cost}
+}
+
+func (m *dataViewManager) flushStats(previous *versionEntry, segments []LoadableSegment) segmentStatsSnapshot {
+	added := buildSegmentStats(segments)
+	if previous == nil || len(previous.stats.base) == 0 {
+		return m.fullStats(added)
+	}
+
+	cost := m.currentSegmentBaseCost()
+	prev := previous.stats
+	sameCost := cost == prev.baseCost
+	if sameCost {
+		if len(added) == 0 {
+			return prev
+		}
+		// Carried-over entries already have the right size, even when
+		// this batch forces a new base.
+		m.prepareLogicalSizes(added, cost)
+	}
+
+	// Bound the incremental map to a fraction of the base and at most
+	// 256 entries. Repeated updates to one ID still occupy a single slot.
+	const maxChanges = 256
+	limit := min(maxChanges, len(prev.base)/8)
+	if sameCost && len(added) <= limit {
+		changes := added
+		if len(prev.changes) > 0 {
+			changes = maps.Clone(prev.changes)
+			maps.Copy(changes, added)
+		}
+		if len(changes) <= limit {
+			return segmentStatsSnapshot{base: prev.base, changes: changes, baseCost: cost}
+		}
+	}
+
+	stats := prev.materialize()
+	maps.Copy(stats, added)
+	if !sameCost {
+		m.prepareLogicalSizes(stats, cost)
+	}
+	return segmentStatsSnapshot{base: stats, baseCost: cost}
+}
+
+// Sample configuration once at snapshot construction, before commit.
+func (m *dataViewManager) currentSegmentBaseCost() int64 {
 	base := m.segmentBaseCost.Load()
 	value, err := strconv.ParseInt(paramtable.Get().QueryViewCfg.LogicalSizeSegmentBaseCost.GetValue(), 10, 64)
 	if err == nil && value >= 0 {
 		base = value
 		m.segmentBaseCost.Store(base)
 	}
+	return base
+}
+
+func (m *dataViewManager) prepareLogicalSizes(stats map[int64]SegmentStats, base int64) {
 	for id, stat := range stats {
 		size := stat.RowNum
 		if m.useInsertBytes && stat.Size > 0 {

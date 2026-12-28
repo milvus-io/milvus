@@ -324,3 +324,56 @@ func TestLogicalSizeFromBytesRecoveryAndZero(t *testing.T) {
 		require.Equal(t, want, stat.LogicalSize)
 	}
 }
+
+func TestFlushStatsFoldAndRefreshCost(t *testing.T) {
+	params := paramtable.Get()
+	cost := &params.QueryViewCfg.LogicalSizeSegmentBaseCost
+	original := cost.GetValue()
+	t.Cleanup(func() { require.NoError(t, params.Save(cost.Key, original)) })
+	require.NoError(t, params.Save(cost.Key, "10"))
+	manager, _ := newTestManager()
+	initial := make([]LoadableSegment, 16)
+	for i := range initial {
+		initial[i] = segmentWithRows(int64(i+1), "ch-1", 100, 1)
+	}
+	base := manager.flushStats(nil, initial)
+	flush := func(prev segmentStatsSnapshot, id, rows int64) segmentStatsSnapshot {
+		return manager.flushStats(&versionEntry{stats: prev}, []LoadableSegment{segmentWithRows(id, "ch-1", 100, rows)})
+	}
+	first := flush(base, 1, 3)
+	second := flush(first, 17, 4)
+	updated := flush(second, 1, 5)
+	require.Len(t, updated.changes, 2)
+	stat, ok := second.get(1)
+	require.True(t, ok)
+	require.Equal(t, int64(13), stat.LogicalSize)
+
+	folded := flush(updated, 18, 6)
+	require.Empty(t, folded.changes)
+	require.Len(t, folded.base, 18)
+	require.Equal(t, int64(15), folded.base[1].LogicalSize)
+	require.Equal(t, int64(14), folded.base[17].LogicalSize)
+	require.Equal(t, int64(16), folded.base[18].LogicalSize)
+
+	// A single batch larger than the limit (16/8) bypasses the delta map.
+	batch := manager.flushStats(&versionEntry{stats: updated}, []LoadableSegment{
+		segmentWithRows(1, "ch-1", 100, 8),
+		segmentWithRows(2, "ch-1", 100, 9),
+		segmentWithRows(18, "ch-1", 100, 6),
+	})
+	require.Empty(t, batch.changes)
+	for id, want := range map[int64]int64{1: 18, 2: 19, 3: 11, 17: 14, 18: 16} {
+		require.Equal(t, want, batch.base[id].LogicalSize)
+	}
+
+	require.NoError(t, params.Save(cost.Key, "20"))
+	refreshed := flush(updated, 19, 7)
+	for id, want := range map[int64]int64{1: 25, 2: 21, 17: 24, 19: 27} {
+		stat, ok := refreshed.get(id)
+		require.True(t, ok)
+		require.Equal(t, want, stat.LogicalSize)
+	}
+	stat, ok = updated.get(1)
+	require.True(t, ok)
+	require.Equal(t, int64(15), stat.LogicalSize)
+}

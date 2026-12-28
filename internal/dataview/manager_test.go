@@ -906,7 +906,7 @@ func TestManagerConflictingSnapshotRejected(t *testing.T) {
 	conflict := proto.Clone(latestViewState(manager, 1)).(*viewpb.DataViewOfCollection)
 	conflict.GetShards()[0].GetPartitions()[0].SegmentIds = []int64{999}
 	require.Error(t, manager.persistMemoryLockedWithStats(
-		manager.getState(1), conflict, map[int64]SegmentStats{999: {RowNum: 1}}))
+		manager.getState(1), conflict, segmentStatsSnapshot{base: map[int64]SegmentStats{999: {RowNum: 1}}}))
 	// The catalog-backed publish path rejects the same conflict.
 	require.Error(t, manager.persistLockedWithStats(
 		ctx, manager.getState(1), conflict, map[int64]SegmentStats{999: {RowNum: 1}}))
@@ -1477,15 +1477,19 @@ func TestManagerEntryCarriesRowStats(t *testing.T) {
 	require.NotNil(t, state)
 	entry := state.versions[protoVersionToStruct(state.latest.view.GetDataVersion())]
 	require.NotNil(t, entry)
-	require.Equal(t, int64(42), entry.stats[10].RowNum)
+	stat, ok := entry.stats.get(10)
+	require.True(t, ok)
+	require.Equal(t, int64(42), stat.RowNum)
 
 	// A recompute rebuild replaces stats from the freshest projection.
 	_, err = manager.RecomputeNow(ctx, 1, projectSegments(segmentWithRows(20, "ch-1", 100, 7)))
 	require.NoError(t, err)
 	entry = state.versions[protoVersionToStruct(state.latest.view.GetDataVersion())]
 	require.NotNil(t, entry)
-	require.Equal(t, int64(7), entry.stats[20].RowNum)
-	_, ok := entry.stats[10]
+	stat, ok = entry.stats.get(20)
+	require.True(t, ok)
+	require.Equal(t, int64(7), stat.RowNum)
+	_, ok = entry.stats.get(10)
 	require.False(t, ok)
 }
 
@@ -1660,4 +1664,78 @@ func TestShardPublicationVersionsSurviveReplayAndRecovery(t *testing.T) {
 	defer ref.Deref()
 	check(ref.DataView(), 2, 3)
 	require.Positive(t, ref.Version().CompactVersion)
+}
+
+func TestFlushStatsSurviveVersionGC(t *testing.T) {
+	ctx := t.Context()
+	manager, catalog := newTestManager()
+	initial := make([]LoadableSegment, 32)
+	for i := range initial {
+		initial[i] = segmentWithRows(int64(i+1), "ch-1", 100, int64(i+1))
+	}
+	_, err := manager.OnBootstrapCollection(ctx, BootstrapCollectionDataViewEvent{
+		CollectionID: 1, VChannels: []string{"ch-1"}, Segments: initial,
+	})
+	require.NoError(t, err)
+	flush := func(id int64) *viewpb.DataVersion {
+		t.Helper()
+		return flushAndCommit(t, manager, FlushDataViewEvent{
+			CollectionID: 1, Segments: []LoadableSegment{segmentWithRows(id, "ch-1", 100, id)},
+		})
+	}
+	first := flush(33)
+	pinned, err := manager.Get(ctx, 1, first)
+	require.NoError(t, err)
+	require.NotNil(t, pinned)
+	second := flush(34)
+	state := manager.getState(1)
+	require.Len(t, state.latest.stats.base, len(initial))
+	require.Len(t, state.latest.stats.changes, 2)
+	_, ok := pinned.Stats(34)
+	require.False(t, ok)
+
+	catalog.dropErr = errors.New("drop failed")
+	require.Error(t, manager.GarbageCollect(ctx, 1, 1))
+	catalog.dropErr = nil
+	require.NoError(t, manager.GarbageCollect(ctx, 1, 1))
+	require.Len(t, state.versions, 2)
+	for _, id := range []int64{1, 33} {
+		stat, found := pinned.Stats(id)
+		require.True(t, found)
+		require.Equal(t, id, stat.RowNum)
+	}
+	pinned.Deref()
+	require.NoError(t, manager.GarbageCollect(ctx, 1, 1))
+	require.Len(t, state.versions, 1)
+	ref, err := manager.Get(ctx, 1, second)
+	require.NoError(t, err)
+	require.NotNil(t, ref)
+	defer ref.Deref()
+	for id := int64(1); id <= 34; id++ {
+		stat, found := ref.Stats(id)
+		require.True(t, found)
+		require.Equal(t, id, stat.RowNum)
+	}
+
+	// Compaction must see both the base and the changes when removing parents.
+	_, commit, abort, err := manager.PublishChange(ctx, ChangeGroupDataViewEvent{
+		CollectionID: 1, SupersededSegmentIDs: []int64{1, 33},
+		NewSegments: []LoadableSegment{segmentWithRows(35, "ch-1", 100, 34)},
+	})
+	require.NoError(t, err)
+	defer abort()
+	commit()
+	current, err := manager.Latest(ctx, 1)
+	require.NoError(t, err)
+	require.NotNil(t, current)
+	defer current.Deref()
+	for _, id := range []int64{1, 33} {
+		_, found := current.Stats(id)
+		require.False(t, found)
+		_, found = ref.Stats(id)
+		require.True(t, found)
+	}
+	stat, found := current.Stats(34)
+	require.True(t, found)
+	require.Equal(t, int64(34), stat.RowNum)
 }
