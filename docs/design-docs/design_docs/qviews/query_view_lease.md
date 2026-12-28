@@ -12,7 +12,8 @@ the Coordinator's prepare/publish obligation.
 Keep an accessed SN QueryView in Up long enough for Phase 1 plans to reach
 Phase 2 during normal view replacement. This is an SN-local, renewable serving
 lease, separate from the existing call-scoped QueryView reference and physical
-segment handles. Only Up accepts new tasks; Down does not become queryable.
+segment handles. Only Up accepts planning. Explicit Phase 2 scopes can also
+use Ready. Down rejects new calls.
 
 ## Configuration and renewal
 
@@ -24,13 +25,16 @@ time.
 
 Successful acquisition of an Up view through GetQueryPlan, SearchOnView, or
 QueryOnView renews its local deadline to `max(deadline, now + duration)`.
-GetQueryPlan renews again immediately before a successful return so time spent
+When a planning request excludes QNs, acquisition takes the call reference and
+defers timed retention until worker admission. A rejected candidate releases its
+reference without extending the deadline.
+GetQueryPlan renews immediately before a successful return so time spent
 planning does not consume the entire inter-phase window. Failed acquisition,
 Coord state pushes, and repeated Down requests do not renew the deadline.
 The Search ignore-growing fast path does not access an Up view and grants no
 lease. A view never accessed by a query has no timed retention.
 
-GetQueryPlan selects the highest Up version matching the request's exact
+GetQueryPlan applies the [handoff policy](query/replica_discovery.md) within the request's exact
 SchemaVersion, including version zero. It does not fall back to a newer schema.
 Older Up versions remain accessible to explicit-version Phase 2 requests, and those accesses can
 continue renewing them without a hard lifetime cap. Continuous reuse of an old
@@ -63,10 +67,12 @@ new acquisition even if the timer callback has been delayed. A request already
 holding a call reference can finish deriving handles. The timed lease and
 reference count are both required to be exhausted before normal Down.
 
-Phase 2's internal lease acquisition copies only metadata, without snapshotting
-the QN/SN topology. Phase 1 and the public snapshot acquisition APIs still return
-an owned full view. Both paths share the same state checks, reference accounting,
-renewal and release logic; omitting the unused topology changes no lease behavior.
+Phase 2 copies only metadata. An exact Ready View can execute a plan while
+the writer's Up publication is in flight. Its reference never starts or extends
+timed retention. Ready may proceed directly to Down, but Dropping defers
+resource release until all call references drain. If Ready becomes Up first,
+the same reference participates in the normal pending Down check.
+Public snapshot acquisition, planning and handoff still require Up.
 
 ## Reference ownership and completion
 
@@ -84,7 +90,8 @@ persisted. The clock uses Go's monotonic time component. A crash or WAL ownershi
 change invalidates the continuity guarantee; callers retry through existing
 view/WAL errors. Recovery rebuilds persisted views as UpRecovering without a
 new lease; Coord re-delivers its desired state. Queries for a recovering view
-wait on local state notifications with the caller context. Recovery completion,
+wait on local state notifications under the caller context and, on RO, the
+per-RPC readiness budget. Recovery completion,
 failure, teardown and shutdown wake waiters to recheck state; waiting alone does
 not grant a serving lease.
 
@@ -132,8 +139,8 @@ On receiving controlled Down, SN closes that View's serving lease: disable
 future grants/renewal, clear the deadline, and stop its timer. The existing
 pending-Down check then waits only for call references to reach zero. The closed
 lease cannot reopen on a delayed ordinary push. Existing leases can release
-normally, but cannot renew; new acquisition is rejected and the View is removed
-from replica discovery while its existing calls drain.
+normally, but cannot renew; new acquisition and StreamingNode replica selection
+exclude the View while its existing calls drain.
 
 This control introduces no per-call cancellation context or separate recovery
 protocol. Active calls retain their original caller context and reference

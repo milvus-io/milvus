@@ -25,6 +25,7 @@ type StreamingNodeViewQueryServiceClient interface {
 }
 
 type QueryNodeViewQueryServiceClient interface {
+	UnavailableNodes() ([]int64, <-chan struct{})
 	SearchHitClient[int64]
 	StatisticsOnView(ctx context.Context, nodeID int64, req *viewpb.StatisticsOnViewRequest) (*viewpb.StatisticsOnViewResponse, error)
 
@@ -39,6 +40,10 @@ func NewCompositeViewQueryServiceClient(streamingNode StreamingNodeViewQueryServ
 		streamingNode: streamingNode,
 		queryNode:     queryNode,
 	}
+}
+
+func (c *compositeViewQueryServiceClient) UnavailableQueryNodes() ([]int64, <-chan struct{}) {
+	return c.queryNode.UnavailableNodes()
 }
 
 func (c *compositeViewQueryServiceClient) SearchOnView(ctx context.Context, node qviews.WorkNode, req *viewpb.SearchOnViewRequest) (*viewpb.SearchOnViewResponse, error) {

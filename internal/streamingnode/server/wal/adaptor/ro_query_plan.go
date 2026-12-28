@@ -62,7 +62,7 @@ func (w *roWALAdaptorImpl) GetQueryPlan(ctx context.Context, req *viewpb.GetQuer
 		if w.readQueries == nil {
 			return nil, viewerror.NewViewNotFound("query view read resources are unavailable")
 		}
-		if _, _, err := w.admitQueryPlanMVCC(req, req.GetShardId().GetVchannel()); err != nil {
+		if _, _, err := w.admitQueryPlanMVCC(req, req.GetVchannel()); err != nil {
 			return nil, err
 		}
 		planner := queryPlanner{

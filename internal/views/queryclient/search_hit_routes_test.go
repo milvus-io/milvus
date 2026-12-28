@@ -14,6 +14,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/util/searchutil/hitlocation"
 	searchstream "github.com/milvus-io/milvus/internal/util/searchutil/reduce_stream"
+	"github.com/milvus-io/milvus/internal/util/streamingutil/service/balancer/picker"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/service/contextutil"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
@@ -167,7 +168,14 @@ func TestSearchHitRPCsKeepIssuingWALReplica(t *testing.T) {
 }
 
 func TestSearchHitReadErrors(t *testing.T) {
-	for _, err := range []error{viewerror.NewViewInvalidated("expired"), viewerror.NewViewNotFound("gone"), viewerror.NewOnShutdownError("stopping"), viewerror.NewNotPrimaryError("moved"), status.Error(codes.Unavailable, "disconnected")} {
+	for _, err := range []error{
+		viewerror.NewViewInvalidated("expired"),
+		viewerror.NewViewNotFound("gone"),
+		viewerror.NewOnShutdownError("stopping"),
+		viewerror.NewNotPrimaryError("moved"),
+		status.Error(codes.Unavailable, "disconnected"),
+		&viewerror.NodeSessionUnavailable{NodeID: 11, Cause: picker.ErrSubConnNotExist},
+	} {
 		require.ErrorIs(t, hitReadError(err), merr.ErrQueryViewNotReady)
 	}
 	require.True(t, errors.Is(hitReadError(context.Canceled), context.Canceled))
@@ -241,4 +249,88 @@ func TestSearchHitLocationClientTracksExecutingWALReplica(t *testing.T) {
 	_, err = routes.Read(ctx, chunk.GetHitLocations(), []int64{101}, nil)
 	require.NoError(t, err)
 	require.Same(t, executed, reads.readReplica)
+}
+
+type fakeReadHitsViewService struct {
+	ViewQueryServiceClient
+	changed chan struct{}
+	resp    *viewpb.ReadHitsOnViewResponse
+	err     error
+}
+
+func (f *fakeReadHitsViewService) UnavailableQueryNodes() ([]int64, <-chan struct{}) {
+	return nil, f.changed
+}
+
+func (f *fakeReadHitsViewService) ReadHitsOnView(context.Context, qviews.WorkNode, *viewpb.ReadHitsOnViewRequest) (*viewpb.ReadHitsOnViewResponse, error) {
+	return f.resp, f.err
+}
+
+func TestSearchHitRoutesCircuitBreakerAndRetryContext(t *testing.T) {
+	paramtable.Init()
+	shardID := &viewpb.ShardID{ReplicaId: 1, Vchannel: "v0"}
+	version := &viewpb.QueryViewVersion{QueryVersion: 3}
+	for _, tc := range []struct {
+		name           string
+		resp           *viewpb.ReadHitsOnViewResponse
+		err            error
+		wantErr        error
+		wantAttributed bool
+		wantRetained   bool
+		wantViewExcl   bool
+		wantNodeExcl   bool
+	}{
+		{
+			name:           "view invalidated excludes view and marks retained",
+			err:            viewerror.NewViewInvalidated("expired"),
+			wantErr:        merr.ErrQueryViewNotReady,
+			wantAttributed: true,
+			wantRetained:   true,
+			wantViewExcl:   true,
+		},
+		{
+			name:           "gone node excludes node and marks retained",
+			err:            &viewerror.NodeSessionUnavailable{NodeID: 11, Cause: picker.ErrSubConnNotExist, Gone: true},
+			wantErr:        merr.ErrQueryViewNotReady,
+			wantAttributed: true,
+			wantRetained:   true,
+			wantNodeExcl:   true,
+		},
+		{
+			name:           "rate limit status is terminal",
+			resp:           &viewpb.ReadHitsOnViewResponse{LegacyResults: &internalpb.RetrieveResults{Status: merr.Status(merr.ErrServiceRateLimit)}},
+			wantErr:        merr.ErrServiceRateLimit,
+			wantAttributed: true,
+			wantRetained:   false,
+		},
+		{
+			name:           "local client error is not worker attributed",
+			err:            &viewerror.LocalClientError{Cause: viewerror.NewOnShutdownError("closing")},
+			wantErr:        merr.ErrQueryViewNotReady,
+			wantAttributed: false,
+			wantRetained:   false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			changed := make(chan struct{})
+			inner := &fakeReadHitsViewService{changed: changed, resp: tc.resp, err: tc.err}
+			shardClient := newShardViewQueryClient(2, nil, inner)
+			defer shardClient.Close()
+			routes := &searchHitRoutes{client: shardClient.queryServiceClient}
+			loc := &internalpb.SearchHitLocations{SegmentIds: []int64{7}, SegmentOffsets: []int64{8}}
+			req := &viewpb.SearchOnViewRequest{ShardId: shardID, Version: version, LegacyReq: &internalpb.SearchRequest{CollectionID: 100}}
+			require.NoError(t, routes.recorder(t.Context(), qviews.QueryNode{ID: 11}, req)(&internalpb.SearchResults{HitLocations: loc}))
+
+			r := NewQueryRetryContext()
+			ctx := WithQueryRetryContext(t.Context(), r)
+			_, err := routes.Read(ctx, loc, []int64{101}, nil)
+			require.ErrorIs(t, err, tc.wantErr)
+			require.Equal(t, tc.wantAttributed, r.WorkerAttributedFailure())
+			require.Equal(t, tc.wantRetained, r.RetainedFailure())
+
+			_, attempt := shardClient.breaker.begin(ctx, "v0", nil, changed)
+			require.Equal(t, tc.wantViewExcl, len(attempt.constraints.GetExcludedQueryViews()) > 0)
+			require.Equal(t, tc.wantNodeExcl, len(attempt.constraints.GetExcludedQueryNodeIds()) > 0)
+		})
+	}
 }

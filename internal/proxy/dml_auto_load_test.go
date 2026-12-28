@@ -37,6 +37,8 @@ import (
 	"github.com/milvus-io/milvus/internal/proxy/channelmgr"
 	"github.com/milvus-io/milvus/internal/proxy/dql"
 	"github.com/milvus-io/milvus/internal/proxy/metacache"
+	streamingstatus "github.com/milvus-io/milvus/internal/util/streamingutil/status"
+	"github.com/milvus-io/milvus/internal/views/queryclient"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
@@ -49,9 +51,10 @@ import (
 // dmlAutoLoadWAL records writes in place of the streaming WAL.
 type dmlAutoLoadWAL struct {
 	streaming.WALAccesser
-	err     error
-	calls   int
-	deleted []int64
+	err        error
+	calls      int
+	deleted    []int64
+	casBudgets []*queryclient.QueryRetryContext
 }
 
 func (w *dmlAutoLoadWAL) AppendMessages(_ context.Context, msgs ...message.MutableMessage) streaming.AppendResponses {
@@ -118,6 +121,18 @@ func newDMLAutoLoadEnv(t *testing.T, phase string, autoID bool) *dmlAutoLoadEnv 
 	t.Cleanup(func() { streaming.SetWALForTest(oldWAL) })
 
 	queryPre := mockey.Mock((*queryTask).PreExecute).To(func(qt *queryTask, _ context.Context) error {
+		r := queryclient.QueryRetryContextFromContext(qt.TraceCtx())
+		if r == nil {
+			return merr.WrapErrServiceInternalMsg("upsert query lost its read budget")
+		}
+		if fakeWAL.casBudgets != nil {
+			for range 2 {
+				if !r.TryBeginWholeRetry(100, nil) {
+					return merr.WrapErrServiceInternalMsg("CAS reread inherited an exhausted budget")
+				}
+			}
+			fakeWAL.casBudgets = append(fakeWAL.casBudgets, r)
+		}
 		dql.SetQueryReadSchemaForTest(qt, schema)
 		qt.Limit = typeutil.Unlimited
 		qt.CollectionID = 100
@@ -130,7 +145,9 @@ func newDMLAutoLoadEnv(t *testing.T, phase string, autoID bool) *dmlAutoLoadEnv 
 		return &milvuspb.QueryResults{Status: merr.Success(), FieldsData: autoLoadTestRow()}
 	}).Build()
 	t.Cleanup(func() { queryResult.UnPatch() })
-	upsertWrite := mockey.Mock((*upsertTask).Execute).To(func(*upsertTask, context.Context) error {
+	upsertWrite := mockey.Mock((*upsertTask).Execute).When(func(*upsertTask, context.Context) bool {
+		return fakeWAL.casBudgets == nil
+	}).To(func(*upsertTask, context.Context) error {
 		fakeWAL.calls++
 		return fakeWAL.err
 	}).Build()
@@ -193,7 +210,7 @@ func TestDMLReadLoadsUnloadedCollection(t *testing.T) {
 			require.NoError(t, merr.Error(resp.GetStatus()))
 			require.EqualValues(t, 1, env.client.loads.Load())
 			require.EqualValues(t, 1, env.client.checks.Load())
-			require.EqualValues(t, 1, env.client.server.plans.Load())
+			require.EqualValues(t, 2, env.client.server.plans.Load())
 			require.EqualValues(t, 1, env.client.server.queries.Load(), "the first read runs after the load finished")
 			require.Equal(t, 1, env.wal.calls)
 		})
@@ -231,7 +248,7 @@ func TestDMLWithoutReadDoesNotLoad(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			env := newDMLAutoLoadEnv(t, "", false)
-			env.client.server.loaded.Store(false)
+			env.client.server.replicaID.Store(0)
 
 			resp := tc.write(t, env)
 
@@ -247,7 +264,7 @@ func TestDMLReadWithAutoLoadDisabled(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			env := newDMLAutoLoadEnv(t, "", tc.autoID)
 			require.NoError(t, Params.Save(Params.ProxyCfg.EnableAutoLoad.Key, "false"))
-			env.client.server.loaded.Store(false)
+			env.client.server.replicaID.Store(0)
 
 			resp := tc.write(t, env)
 
@@ -284,7 +301,8 @@ func TestDMLFailsWhenLoadCannotStart(t *testing.T) {
 			resp := tc.write(t, env)
 
 			require.ErrorIs(t, merr.Error(resp.GetStatus()), merr.ErrIndexNotFound)
-			require.Zero(t, env.client.server.plans.Load())
+			require.EqualValues(t, 1, env.client.server.plans.Load())
+			require.Zero(t, env.client.server.queries.Load())
 			require.Zero(t, env.wal.calls)
 		})
 	}
@@ -303,7 +321,7 @@ func TestExpressionDeleteWritesTheRowsItRead(t *testing.T) {
 // An invalid expression fails before the read, so it must not load the tenant.
 func TestInvalidExpressionDeleteDoesNotLoad(t *testing.T) {
 	env := newDMLAutoLoadEnv(t, "", false)
-	env.client.server.loaded.Store(false)
+	env.client.server.replicaID.Store(0)
 
 	resp := env.delete(t, "no_such_field > 0")
 
@@ -370,8 +388,8 @@ func TestDMLReadinessWaitDoesNotBlockOtherCollection(t *testing.T) {
 							close(waiting)
 							select {
 							case <-release:
-								env.client.server.loaded.Store(true)
-								env.client.publishReplica()
+								env.client.server.replicaID.Store(2)
+
 								return merr.Success(), nil
 							case <-ctx.Done():
 								return nil, ctx.Err()
@@ -460,4 +478,28 @@ func TestShouldRetryDMLLoadIgnoresRemoteInputMark(t *testing.T) {
 	require.NoError(t, Params.Save(Params.ProxyCfg.EnableAutoLoad.Key, "false"))
 	require.False(t, node.shouldRetryDMLLoad(notLoaded))
 	require.False(t, node.shouldRetryDMLLoad(marked))
+}
+
+func TestUpsertCASConflictRefreshesReadBudget(t *testing.T) {
+	env := newDMLAutoLoadEnv(t, "hot", false)
+	env.wal.casBudgets = []*queryclient.QueryRetryContext{}
+	appendPatch := mockey.Mock((*dmlAutoLoadWAL).AppendMessages).To(func(w *dmlAutoLoadWAL, _ context.Context, msgs ...message.MutableMessage) streaming.AppendResponses {
+		w.calls++
+		resp := types.NewAppendResponseN(len(msgs))
+		if w.calls < 5 {
+			resp.FillAllError(streamingstatus.NewPartialUpdateRetryable("conflict"))
+		} else {
+			resp.FillAllResponse(types.AppendResponse{AppendResult: &types.AppendResult{TimeTick: 2000}})
+		}
+		return resp
+	}).Build()
+	defer appendPatch.UnPatch()
+	resp := env.upsert(t, true)
+	require.NoError(t, merr.Error(resp.GetStatus()))
+	require.Equal(t, 5, env.wal.calls)
+	require.Len(t, env.wal.casBudgets, 5)
+	for _, r := range env.wal.casBudgets {
+		require.False(t, r.CanRetryWhole(nil))
+		require.Equal(t, 1, r.ShardAttempts(100, "v0"))
+	}
 }
