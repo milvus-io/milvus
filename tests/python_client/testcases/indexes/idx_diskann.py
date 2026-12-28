@@ -55,7 +55,7 @@ class DISKANN:
             "expected": {"err_code": 1100, "err_msg": "invalid float value"},
         },
         {"description": "None Type Test", "params": {"search_cache_budget_gb_ratio": None}, "expected": success},
-        # pq_code_budget_gb_ratio
+        # pq_code_budget_gb_ratio (PQ navigation codec only; ignored by non-PQ DiskANN engines such as Cardinal v2)
         # Type: Float Range: (0.0, 0.25]
         # Default value: 0.125
         {"description": "Minimum Boundary Test", "params": {"pq_code_budget_gb_ratio": 0.0001}, "expected": success},
@@ -65,6 +65,7 @@ class DISKANN:
             "description": "Out of Range Test - Negative",
             "params": {"pq_code_budget_gb_ratio": -0.1},
             "expected": {"err_code": 1100, "err_msg": "param 'pq_code_budget_gb_ratio'"},
+            "optional_by_engine": True,
         },
         {
             "description": "Out of Range Test - Too Large",
@@ -76,6 +77,7 @@ class DISKANN:
             "description": "Boolean Type Test",
             "params": {"pq_code_budget_gb_ratio": True},
             "expected": {"err_code": 1100, "err_msg": "invalid float value"},
+            "optional_by_engine": True,
         },
         {"description": "None Type Test", "params": {"pq_code_budget_gb_ratio": None}, "expected": success},
         # max_degree

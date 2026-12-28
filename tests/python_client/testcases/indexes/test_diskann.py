@@ -1,5 +1,6 @@
 import pytest
 from base.client_v2_base import TestMilvusClientV2Base
+from check.func_check import ResponseChecker
 from common import common_func as cf
 from common import common_type as ct
 from common.common_type import CaseLabel, CheckTasks
@@ -54,12 +55,26 @@ class TestDiskannBuildParams(TestMilvusClientV2Base):
             index_type=index_type,
             params=build_params,
         )
-        if params.get("expected", None) != success:
+        expected = params.get("expected", None)
+        created = False
+        if expected != success and params.get("optional_by_engine", False):
+            # PQ-specific options (such as pq_code_budget_gb_ratio) are validated by native
+            # Knowhere's default PQ navigation config, while non-PQ DiskANN engines (such as
+            # Cardinal v2) do not consume PQ budgets and ignore the unused key.
+            res, is_succ = self.create_index(client, collection_name, index_params, check_task=CheckTasks.check_nothing)
+            if not is_succ:
+                ResponseChecker(res, "create_index", CheckTasks.err_res, expected, is_succ=False).run()
+            else:
+                created = True
+        elif expected != success:
             self.create_index(
-                client, collection_name, index_params, check_task=CheckTasks.err_res, check_items=params.get("expected")
+                client, collection_name, index_params, check_task=CheckTasks.err_res, check_items=expected
             )
         else:
             self.create_index(client, collection_name, index_params)
+            created = True
+
+        if created:
             self.wait_for_index_ready(client, collection_name, index_name=vector_field_name)
             self.load_collection(client, collection_name)
             nq = 2
