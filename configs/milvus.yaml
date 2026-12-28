@@ -1881,6 +1881,8 @@ streamingNode:
 
 # Any configuration related to query views.
 queryView:
+  cohortPromoteTimeout: 500ms # Maximum Coord wait for equivalent replica promotions. Zero disables this wait.
+  nonEquivalentCohortPromoteTimeout: 2s # Maximum Coord wait across schema, load or minimum data version changes. Zero disables this wait.
   handoffPolicy:
     type: linear # New query plan handoff policy: linear, mirroringLinear or immediate. Unknown values use immediate. Linear shifts traffic between Up Views with the same schema and greatest LoadInfoVersion when the source DataVersion meets the target's minimum_handoff_data_version. Legacy targets require the same DataVersion.
     linear:

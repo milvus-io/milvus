@@ -234,8 +234,8 @@ Every state-changing entry point follows the same pattern:
    updates `preparingView`, `upView`, and cascading Up-then-Down state.
 4. Move the accumulated effects into one immutable shard-scoped event with
    persistence, node-sync, and post-persist callback information.
-5. Call the non-blocking `DirtyViewFlushScheduler.Submit(event)` while still
-   holding `m.mu`.
+5. While holding `m.mu`, split out any Ready promotion as described below
+   and submit the remaining effects to `DirtyViewFlushScheduler` immediately.
 6. Release `m.mu`.
 
 The same pattern is used by `AddPreparing`, `RequestRelease`,
@@ -280,6 +280,41 @@ pending effects:
    arrays.
 
 No Catalog or ReliableSyncer call is performed while `m.mu` is held.
+
+#### Bounded replica promotion
+
+The registry's in-memory `CohortPromotionBarrier` can defer just the SN
+`Sync(Up)` emitted in Ready. Persistence, other syncs, post-persist callbacks
+and the shard's backoff continue on the ordinary lane. A promotion cannot
+overwrite that lane's deadline. Recovery never reconstructs a wait.
+
+The Balancer publishes the retained active ReplicaIDs and load configuration
+generation, excluding suspended replicas. At first Ready, peers are overlapping
+preparations for the same VChannel, SchemaVersion, LoadInfoVersion and
+DataVersion. Manual moves, missing peers, missing layouts and shards without
+provably healthy old Up coverage bypass the wait. Timeouts are sampled at
+preparation. `queryView.cohortPromoteTimeout` defaults to 500ms.
+`queryView.nonEquivalentCohortPromoteTimeout` defaults to 2s for schema
+or load changes and old data below the effective handoff minimum. Zero
+disables the corresponding wait. The shortest participating budget bounds
+the group from first Ready. Each VChannel has at most one waiting group.
+Duplicate reports cannot renew the deadline. Late members of a released
+group bypass the wait until a new preparation is accepted.
+
+Preemption, failure, release, schema publication, manager retirement, node
+loss and membership changes cancel invalid tickets and release valid peers.
+An offline or stopping target QN invalidates its ticket synchronously. Loss
+of old coverage alone releases the replacement. The barrier serializes
+manager generation, view key and event sequence validation with enqueue.
+The lock order is manager or publication writer, barrier, then scheduler.
+Node-loss cleanup enters managers separately after invalidation.
+
+All-ready, timeout and disruption use a short scheduler batch around enqueue.
+Inflight lanes, backoff, packing and the syncer's 16-view chunks can split
+delivery across RPCs. The guarantee is bounded, best-effort release.
+`milvus_qv_cohort_barrier_wait_ms` records waits by reason (`all_ready`,
+`timeout`, `disrupted`, `bypassed`). Ready state age includes this wait.
+DDL and Refresh still require confirmed Up coverage across configured replicas.
 
 ### 4.4 Keyed Concurrent Batch Flush
 

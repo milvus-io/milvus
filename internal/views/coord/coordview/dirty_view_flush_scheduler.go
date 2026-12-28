@@ -22,7 +22,8 @@ import (
 // dirtyViewEvent is one immutable shard-scoped set of external effects emitted
 // by ShardViewManager after an in-memory state transition.
 type dirtyViewEvent struct {
-	shardID qviews.ShardID
+	shardID       qviews.ShardID
+	promotionOnly bool // A released Ready ticket never changes the lane deadline.
 	// notBefore is authoritative for the current shard preparation. A later
 	// Release or node-loss event clears it, even when merging pending effects.
 	notBefore    time.Time
@@ -70,7 +71,9 @@ func newPendingDirtyViewEvent(id qviews.ShardID) *pendingDirtyViewEvent {
 }
 
 func (e *pendingDirtyViewEvent) merge(event dirtyViewEvent) {
-	e.notBefore = event.notBefore
+	if !event.promotionOnly {
+		e.notBefore = event.notBefore
+	}
 	for _, view := range event.persists {
 		e.persists[queryViewKeyFromProto(view)] = view
 	}
