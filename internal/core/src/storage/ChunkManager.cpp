@@ -31,6 +31,7 @@
 #include "common/EasyAssert.h"
 #include "log/Log.h"
 #include "milvus-storage/filesystem/s3/s3_fs.h"
+#include "milvus-storage/filesystem/s3/s3_internal.h"
 
 namespace milvus::storage {
 
@@ -74,7 +75,31 @@ generateConfig(const StorageConfig& storage_config) {
     if (storage_config.max_connections > 0) {
         config.maxConnections = storage_config.max_connections;
     }
+    config.retryStrategy = std::make_shared<ThrottlingRetryStrategy>();
     return config;
+}
+
+bool
+ThrottlingRetryStrategy::ShouldRetry(
+    const Aws::Client::AWSError<Aws::Client::CoreErrors>& error,
+    long attempted_retries) const {  // NOLINT runtime/int
+    if (milvus_storage::fs::internal::IsThrottlingError(error)) {
+        return milvus_storage::fs::internal::ConnectRetryStrategy().ShouldRetry(
+            error, attempted_retries);
+    }
+    return DefaultRetryStrategy::ShouldRetry(error, attempted_retries);
+}
+
+long  // NOLINT runtime/int
+ThrottlingRetryStrategy::CalculateDelayBeforeNextRetry(
+    const Aws::Client::AWSError<Aws::Client::CoreErrors>& error,
+    long attempted_retries) const {  // NOLINT runtime/int
+    if (milvus_storage::fs::internal::IsThrottlingError(error)) {
+        return milvus_storage::fs::internal::ConnectRetryStrategy()
+            .CalculateDelayBeforeNextRetry(error, attempted_retries);
+    }
+    return DefaultRetryStrategy::CalculateDelayBeforeNextRetry(
+        error, attempted_retries);
 }
 
 AwsChunkManager::AwsChunkManager(const StorageConfig& storage_config) {
