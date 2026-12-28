@@ -18,6 +18,7 @@ package meta
 
 import (
 	"context"
+	"slices"
 
 	"github.com/cockroachdb/errors"
 	"github.com/samber/lo"
@@ -493,6 +494,19 @@ func (m *Meta) SnapshotCandidateSegments(collectionID int64) []*SegmentInfo {
 	return m.Segments.GetSegmentsBySelector(WithCollection(collectionID), SegmentFilterFunc(func(info *SegmentInfo) bool {
 		return info.GetState() != commonpb.SegmentState_Dropped && !info.GetIsImporting() && !unpublished.Contain(info.GetID())
 	}))
+}
+
+// PublishedSegmentsForChannel returns the segments of a channel, Dropped ones
+// included, without the fake ones and the unpublished group members. Like
+// SnapshotCandidateSegments it reads both from one version: a publish between
+// two reads would list the replacements together with the parents they retire.
+func (m *Meta) PublishedSegmentsForChannel(collectionID int64, channel string) []*SegmentInfo {
+	m.groupMu.RLock()
+	defer m.groupMu.RUnlock()
+	unpublished := m.segmentChangeExclusionsLocked(collectionID, false)
+	return slices.DeleteFunc(m.Segments.GetRealSegmentsForChannel(channel), func(info *SegmentInfo) bool {
+		return unpublished.Contain(info.GetID())
+	})
 }
 
 // stagedSegmentMembers is the async-work set: terminal groups remain excluded

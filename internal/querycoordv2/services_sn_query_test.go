@@ -13,6 +13,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
 func TestQueryViewLoadInfoUsesExactSnapshots(t *testing.T) {
@@ -58,18 +59,33 @@ func TestQueryViewLoadInfoUsesExactSnapshots(t *testing.T) {
 	latest, err = s.GetQueryViewLoadInfo(ctx, &querypb.GetQueryViewLoadInfoRequest{CollectionID: 1})
 	require.NoError(t, err)
 	require.ErrorIs(t, merr.Error(latest.Status), merr.ErrCollectionNotLoaded)
+	require.Equal(t, merr.InputError, merr.GetErrorType(merr.Error(latest.Status)), "a released collection is the caller's mistake")
 	missing, err := s.GetQueryViewLoadInfo(ctx, &querypb.GetQueryViewLoadInfoRequest{CollectionID: 1, Version: 999})
 	require.NoError(t, err)
 	require.ErrorIs(t, merr.Error(missing.Status), merr.ErrServiceNotReady)
+	require.Equal(t, merr.SystemError, merr.GetErrorType(merr.Error(missing.Status)), "worker nodes must keep retrying an exact version")
 	for _, id := range []int64{0, 2} {
 		resp, err := s.GetQueryViewLoadInfo(ctx, &querypb.GetQueryViewLoadInfoRequest{CollectionID: id})
 		require.NoError(t, err)
 		require.Error(t, merr.Error(resp.Status))
 	}
+	neverLoaded, err := s.GetQueryViewLoadInfo(ctx, &querypb.GetQueryViewLoadInfoRequest{CollectionID: 2})
+	require.NoError(t, err)
+	require.ErrorIs(t, merr.Error(neverLoaded.Status), merr.ErrCollectionNotLoaded)
+	require.Equal(t, merr.InputError, merr.GetErrorType(merr.Error(neverLoaded.Status)))
+	// With automatic loading the system loads the collection. The Proxy stops
+	// its load-and-retry loop on an input error, so this must not be one.
+	paramtable.Get().Save(paramtable.Get().ProxyCfg.EnableAutoLoad.Key, "true")
+	defer paramtable.Get().Reset(paramtable.Get().ProxyCfg.EnableAutoLoad.Key)
+	neverLoaded, err = s.GetQueryViewLoadInfo(ctx, &querypb.GetQueryViewLoadInfoRequest{CollectionID: 2})
+	require.NoError(t, err)
+	require.ErrorIs(t, merr.Error(neverLoaded.Status), merr.ErrCollectionNotLoaded)
+	require.Equal(t, merr.SystemError, merr.GetErrorType(merr.Error(neverLoaded.Status)))
 	s.UpdateStateCode(commonpb.StateCode_Abnormal)
 	latest, err = s.GetQueryViewLoadInfo(ctx, &querypb.GetQueryViewLoadInfoRequest{CollectionID: 1})
 	require.NoError(t, err)
 	require.Error(t, merr.Error(latest.Status))
+	require.Equal(t, merr.SystemError, merr.GetErrorType(merr.Error(latest.Status)), "an unready coordinator does not know the load state")
 }
 
 func TestQueryViewLoadConfigFeedsAdmissionChecks(t *testing.T) {

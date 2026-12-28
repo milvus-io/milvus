@@ -102,14 +102,12 @@ func TestRotateWriter_TimeRotate(t *testing.T) {
 func TestRotateWriter_SizeRotate(t *testing.T) {
 	var Params paramtable.ComponentParam
 	Params.Init(paramtable.NewBaseTable(paramtable.SkipRemote(true)))
-	testPath := "/tmp/accesstest"
 	Params.Save(Params.ProxyCfg.AccessLog.Enable.Key, "true")
 	Params.Save(Params.ProxyCfg.AccessLog.Filename.Key, "test_access")
-	Params.Save(Params.ProxyCfg.AccessLog.LocalPath.Key, testPath)
+	Params.Save(Params.ProxyCfg.AccessLog.LocalPath.Key, t.TempDir())
 	Params.Save(Params.ProxyCfg.AccessLog.MinioEnable.Key, "true")
-	Params.Save(Params.ProxyCfg.AccessLog.RemotePath.Key, "access_log/")
+	Params.Save(Params.ProxyCfg.AccessLog.RemotePath.Key, "access_log_"+uuid.NewString())
 	Params.Save(Params.ProxyCfg.AccessLog.MaxSize.Key, "1")
-	defer os.RemoveAll(testPath)
 	fileNum := 5
 
 	logger, err := NewRotateWriter(&Params.ProxyCfg.AccessLog, &Params.MinioCfg)
@@ -151,12 +149,10 @@ func TestRotateWriter_SizeRotate(t *testing.T) {
 func TestRotateWriter_LocalRetention(t *testing.T) {
 	var Params paramtable.ComponentParam
 	Params.Init(paramtable.NewBaseTable(paramtable.SkipRemote(true)))
-	testPath := "/tmp/accesstest"
 	Params.Save(Params.ProxyCfg.AccessLog.Enable.Key, "true")
 	Params.Save(Params.ProxyCfg.AccessLog.Filename.Key, "test_access")
-	Params.Save(Params.ProxyCfg.AccessLog.LocalPath.Key, testPath)
+	Params.Save(Params.ProxyCfg.AccessLog.LocalPath.Key, t.TempDir())
 	Params.Save(Params.ProxyCfg.AccessLog.MaxBackups.Key, "1")
-	defer os.RemoveAll(testPath)
 
 	logger, err := NewRotateWriter(&Params.ProxyCfg.AccessLog, &Params.MinioCfg)
 	assert.NoError(t, err)
@@ -218,15 +214,13 @@ func TestRotateWriter_Close(t *testing.T) {
 	var Params paramtable.ComponentParam
 
 	Params.Init(paramtable.NewBaseTable(paramtable.SkipRemote(true)))
-	testPath := "/tmp/accesstest"
 	Params.Save(Params.ProxyCfg.AccessLog.Enable.Key, "true")
 	Params.Save(Params.ProxyCfg.AccessLog.Filename.Key, "test_access")
-	Params.Save(Params.ProxyCfg.AccessLog.LocalPath.Key, testPath)
+	Params.Save(Params.ProxyCfg.AccessLog.LocalPath.Key, t.TempDir())
 	Params.Save(Params.ProxyCfg.AccessLog.CacheSize.Key, "0")
 
 	logger, err := NewRotateWriter(&Params.ProxyCfg.AccessLog, &Params.MinioCfg)
 	assert.NoError(t, err)
-	defer os.RemoveAll(logger.dir())
 
 	_, err = logger.Write([]byte("test"))
 	assert.NoError(t, err)
@@ -235,6 +229,67 @@ func TestRotateWriter_Close(t *testing.T) {
 
 	_, err = logger.Write([]byte("test"))
 	assert.Error(t, err)
+	// a closed writer must not open a new file or queue an upload
+	assert.Error(t, logger.Rotate())
+	assert.Nil(t, logger.file)
+}
+
+// A rotation that overlaps with Close must not leave both of them stuck.
+func TestRotateWriter_CloseDuringRotate(t *testing.T) {
+	newWriter := func(t *testing.T) *RotateWriter {
+		var Params paramtable.ComponentParam
+		Params.Init(paramtable.NewBaseTable(paramtable.SkipRemote(true)))
+		Params.Save(Params.ProxyCfg.AccessLog.Filename.Key, "test_access")
+		Params.Save(Params.ProxyCfg.AccessLog.LocalPath.Key, t.TempDir())
+
+		logger, err := NewRotateWriter(&Params.ProxyCfg.AccessLog, &Params.MinioCfg)
+		require.NoError(t, err)
+		_, err = logger.Write([]byte("test"))
+		require.NoError(t, err)
+		return logger
+	}
+	requireClosed := func(t *testing.T, logger *RotateWriter) {
+		closed := make(chan error, 1)
+		go func() { closed <- logger.Close() }()
+		select {
+		case err := <-closed:
+			require.NoError(t, err)
+		case <-time.After(10 * time.Second):
+			t.Fatal("Close is stuck")
+		}
+	}
+
+	t.Run("background worker", func(t *testing.T) {
+		logger := newWriter(t)
+		// stands in for a rotation tick that fires while Close waits for the worker
+		rotated := make(chan error, 1)
+		logger.closeWg.Add(1)
+		go func() {
+			defer logger.closeWg.Done()
+			<-logger.closeCh
+			rotated <- logger.Rotate()
+		}()
+
+		requireClosed(t, logger)
+		assert.NoError(t, <-rotated)
+	})
+
+	t.Run("handler shutdown", func(t *testing.T) {
+		logger := newWriter(t)
+		// nobody reads the queue any more once the handler is stopping
+		handler := &minioHandler{closeCh: make(chan struct{}), taskCh: make(chan task)}
+		logger.handler = handler
+		rotated := make(chan error, 1)
+		handler.closeWg.Add(1)
+		go func() {
+			defer handler.closeWg.Done()
+			<-handler.closeCh
+			rotated <- logger.Rotate()
+		}()
+
+		requireClosed(t, logger)
+		assert.Error(t, <-rotated)
+	})
 }
 
 func TestCacheWriter_Normal(t *testing.T) {

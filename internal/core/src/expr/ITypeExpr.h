@@ -430,6 +430,9 @@ class ValueExpr : public ITypeExpr {
             case proto::plan::GenericValue::ValCase::kArrayVal:
                 type_ = DataType::ARRAY;
                 break;
+            case proto::plan::GenericValue::ValCase::kBytesVal:
+                type_ = DataType::NONE;
+                break;
             case proto::plan::GenericValue::ValCase::VAL_NOT_SET:
                 type_ = DataType::NONE;
                 break;

@@ -196,6 +196,17 @@ class TestMilvusClientDeleteValid(TestMilvusClientV2Base):
                    check_items={exp_res: rows[delete_num:],
                                 "with_vec": True,
                                 "pk_name": default_primary_key_field_name})
+        self.flush(client, collection_name)
+        self.release_collection(client, collection_name)
+        self.load_collection(client, collection_name)
+        probes = list(range(delete_num + 3))
+        actual = client.get(collection_name, ids=probes, output_fields=["*"])
+        assert sorted(row[default_primary_key_field_name] for row in actual) == probes[delete_num:]
+        for row in actual:
+            truth = rows[row[default_primary_key_field_name]]
+            assert row[default_string_field_name] == truth[default_string_field_name]
+            np.testing.assert_array_equal(row[default_vector_field_name],
+                                          np.asarray(truth[default_vector_field_name], dtype=np.float32))
         self.drop_collection(client, collection_name)
 
     @pytest.mark.tags(CaseLabel.L1)

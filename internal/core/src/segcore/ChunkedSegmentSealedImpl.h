@@ -301,6 +301,10 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
     std::vector<IndexRegistration>
     IndexRegistrations(FieldId field_id) const override;
 
+    std::vector<
+        std::pair<IndexRegistration, std::optional<StaticIndexCapability>>>
+    PeekIndexCapabilities(FieldId field_id) const override;
+
     index::IIndexReaderBasePtr
     CreateIndexReader(milvus::OpContext* op_ctx,
                       const IndexKey& key) const override;
@@ -2595,7 +2599,8 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
     index::IIndexReaderBasePtr
     CreatePkIndexReader(
         milvus::OpContext* op_ctx,
-        const std::shared_ptr<const RuntimeResourceState>& runtime) const;
+        const std::shared_ptr<const RuntimeResourceState>& runtime,
+        int64_t* selected_id = nullptr) const;
 
     // STL_SORT scalar-index operators for PK lookups (design 20261119).
     // Reader bitmaps live in the segment's row domain; OR only after a size

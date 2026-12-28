@@ -23,6 +23,7 @@
 #include <optional>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include <folly/synchronization/DistributedMutex.h>
@@ -63,6 +64,21 @@ class IndexInventory {
         const IndexRegistration&
         registration() const {
             return registration_;
+        }
+
+        std::optional<StaticIndexCapability>
+        KnownCapability() const {
+            if (IsResolved()) {
+                if (resolved_->index == nullptr) {
+                    return std::nullopt;
+                }
+                return StaticIndexCapability{
+                    .family = resolved_->family,
+                    .value_type = resolved_->value_type,
+                    .caps = resolved_->caps,
+                };
+            }
+            return static_capability_;
         }
 
         const ResolvedData&
@@ -126,6 +142,12 @@ class IndexInventory {
 
     std::vector<IndexKey>
     Keys(IndexKind kind) const;
+
+    // Copies registrations together with any already-resolved or static
+    // capability without triggering lazy initialization.
+    std::vector<
+        std::pair<IndexRegistration, std::optional<StaticIndexCapability>>>
+    PeekCapabilities(FieldId field_id) const;
 
     // Retain all entries without resolving them, for post-publication retirement.
     std::vector<std::shared_ptr<Entry>>

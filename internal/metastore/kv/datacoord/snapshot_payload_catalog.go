@@ -64,6 +64,28 @@ func marshalSnapshotInfo(snapshot *datapb.SnapshotInfo) ([]byte, error) {
 	return proto.MarshalOptions{Deterministic: true}.Marshal(snapshot)
 }
 
+// Old object snapshots could be saved by the generic protobuf catalog,
+// whose map order was unspecified. Compare the exact wire value after
+// checking semantic equality, so existing multi-pin records remain writable.
+func (kc *Catalog) snapshotCompareBytes(ctx context.Context, expected *datapb.SnapshotInfo) ([]byte, error) {
+	if expected.GetStorageMode() != datapb.SnapshotStorageMode_SnapshotStorageModeObjectStorage || len(expected.GetPinExpireAtMs()) < 2 {
+		return marshalSnapshotInfo(expected)
+	}
+	key := buildSnapshotKey(expected.GetCollectionId(), expected.GetId())
+	raw, err := kc.MetaKv.Load(ctx, key)
+	if err != nil {
+		return nil, err
+	}
+	var current datapb.SnapshotInfo
+	if err := proto.Unmarshal([]byte(raw), &current); err != nil {
+		return nil, err
+	}
+	if !proto.Equal(&current, expected) {
+		return nil, errors.Mark(merr.WrapErrIoFailedReason("snapshot changed concurrently", key), predicates.ErrNotMet)
+	}
+	return []byte(raw), nil
+}
+
 func (kc *Catalog) SaveSnapshot(ctx context.Context, snapshot *datapb.SnapshotInfo) error {
 	if err := kc.checkSnapshotKV(); err != nil {
 		return err
@@ -118,7 +140,7 @@ func (kc *Catalog) DropSnapshotCAS(ctx context.Context, expected *datapb.Snapsho
 		return kc.DropSnapshot(ctx, expected.GetCollectionId(), expected.GetId())
 	}
 	key := buildSnapshotKey(expected.GetCollectionId(), expected.GetId())
-	expectedBytes, err := marshalSnapshotInfo(expected)
+	expectedBytes, err := kc.snapshotCompareBytes(ctx, expected)
 	if err != nil {
 		return err
 	}
@@ -186,7 +208,7 @@ func (kc *Catalog) SaveSnapshotCAS(ctx context.Context, expected, updated *datap
 		return kc.SaveSnapshot(ctx, updated)
 	}
 	infoKey := buildSnapshotKey(updated.GetCollectionId(), updated.GetId())
-	expectedBytes, err := marshalSnapshotInfo(expected)
+	expectedBytes, err := kc.snapshotCompareBytes(ctx, expected)
 	if err != nil {
 		return err
 	}
@@ -310,7 +332,7 @@ func (kc *Catalog) DropSnapshotWithPayloadCAS(ctx context.Context, expected *dat
 	}
 	infoKey := buildSnapshotKey(expected.GetCollectionId(), expected.GetId())
 	payloadKey := buildSnapshotPayloadKey(expected.GetCollectionId(), expected.GetId())
-	expectedBytes, err := marshalSnapshotInfo(expected)
+	expectedBytes, err := kc.snapshotCompareBytes(ctx, expected)
 	if err != nil {
 		return err
 	}
@@ -337,4 +359,57 @@ func (kc *Catalog) DropSnapshotPayload(ctx context.Context, collectionID int64, 
 		return err
 	}
 	return kc.MetaKv.Remove(ctx, buildSnapshotPayloadKey(collectionID, snapshotID))
+}
+
+// ReplaceSnapshotCAS commits a replicated generation and retires its local
+// predecessor in the same transaction. The new generation is either absent
+// (inline payload) or the exact PENDING record that authorized the S3 writes.
+func (kc *Catalog) ReplaceSnapshotCAS(ctx context.Context, legacy, retiring, pending, committed *datapb.SnapshotInfo, payload []byte) error {
+	if err := kc.checkSnapshotKV(); err != nil {
+		return err
+	}
+	oldKey := buildSnapshotKey(legacy.GetCollectionId(), legacy.GetId())
+	key := buildSnapshotKey(committed.GetCollectionId(), committed.GetId())
+	oldBytes, err := kc.snapshotCompareBytes(ctx, legacy)
+	if err != nil {
+		return err
+	}
+	retiredBytes, err := marshalSnapshotInfo(retiring)
+	if err != nil {
+		return err
+	}
+	value, err := marshalSnapshotInfo(committed)
+	if err != nil {
+		return err
+	}
+	saves := map[string]string{oldKey: string(retiredBytes), key: string(value)}
+	condition := predicates.KeyNotExist(key)
+	if pending == nil {
+		saves[buildSnapshotPayloadKey(committed.GetCollectionId(), committed.GetId())] = string(payload)
+	} else {
+		expected, err := marshalSnapshotInfo(pending)
+		if err != nil {
+			return err
+		}
+		condition = predicates.ValueEqual(key, string(expected))
+	}
+	err = kc.MetaKv.MultiSaveAndRemove(ctx, saves, nil, predicates.ValueEqual(oldKey, string(oldBytes)), condition)
+	if !isPredicatesUnsupported(err) {
+		return err
+	}
+
+	// Embedded backends serialize both generations in SnapshotMeta. Validate
+	// the same preconditions before the single atomic batch, as in SaveSnapshotCAS.
+	old, _, err := kc.LoadSnapshot(ctx, legacy.GetCollectionId(), legacy.GetId())
+	if err != nil {
+		return err
+	}
+	current, _, err := kc.LoadSnapshot(ctx, committed.GetCollectionId(), committed.GetId())
+	if err != nil {
+		return err
+	}
+	if !proto.Equal(old, legacy) || !proto.Equal(current, pending) {
+		return errors.Mark(merr.WrapErrIoFailedReason("snapshot changed during replacement"), predicates.ErrNotMet)
+	}
+	return kc.MetaKv.MultiSave(ctx, saves)
 }

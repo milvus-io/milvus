@@ -79,6 +79,7 @@ class SortedBlockTranslator final
         bool encrypted{false};
         int64_t largest_file{0};
     };
+    static constexpr size_t kMaxMappedBlocks = 64;
     using Batch = std::vector<std::unique_ptr<Storage>>;
     using Load = std::function<folly::coro::Task<std::unique_ptr<Batch>>(
         size_t, size_t, OpContext*)>;
@@ -208,7 +209,6 @@ class SortedBlockTranslator final
  private:
     bool
     FitsBatch(size_t first, size_t last, size_t bytes) const {
-        constexpr size_t kMaxMappedBlocks = 64;
         return bytes <= sort_format::kReadBatchBytes &&
                (!sizes_[first].resident.file_bytes ||
                 last - first < kMaxMappedBlocks);

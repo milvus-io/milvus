@@ -21,7 +21,6 @@ import (
 
 	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/metastore/kv/txn"
-	pb "github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -53,8 +52,8 @@ func (kc *Catalog) Update(ctx context.Context, ts typeutil.Timestamp, actions ..
 			// the collection key as the visibility point, so children are
 			// persisted before the collection key on the ordered fallback
 			// path.
-			if coll.State != pb.CollectionState_CollectionCreated && coll.State != pb.CollectionState_CollectionRestoring {
-				return merr.WrapErrServiceInternalMsg("collection state should be created or restoring, collection name: %s, collection id: %d, state: %s", coll.Name, coll.CollectionID, coll.State)
+			if !coll.ReservesName() {
+				return merr.WrapErrServiceInternalMsg("collection state should be created, restoring or restore failed, collection name: %s, collection id: %d, state: %s", coll.Name, coll.CollectionID, coll.State)
 			}
 
 			k1, v1, err := buildCollectionKV(coll)

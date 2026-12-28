@@ -18,6 +18,8 @@ package milvusclient
 
 import (
 	"fmt"
+	"maps"
+	"strconv"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus/client/v3/entity"
@@ -25,7 +27,7 @@ import (
 )
 
 type SearchIteratorOption interface {
-	// SearchOption returns the search option when iterate search
+	// SearchOption returns the search configuration for the iterator.
 	SearchOption() *searchOption
 	// Limit returns the overall limit of entries to iterate
 	Limit() int64
@@ -35,14 +37,27 @@ type SearchIteratorOption interface {
 
 type searchIteratorOption struct {
 	*searchOption
-	batchSize     int
 	iteratorLimit int64
 }
 
 func (opt *searchIteratorOption) SearchOption() *searchOption {
-	opt.annRequest.topK = opt.batchSize
-	opt.WithSearchParam(IteratorSearchBatchSizeKey, fmt.Sprintf("%d", opt.batchSize))
 	return opt.searchOption
+}
+
+// cloneForIterator isolates the fields changed by the probe and page requests.
+// Query inputs such as the vectors are read-only and can be shared.
+func (opt *searchOption) cloneForIterator(batchSize int) *searchOption {
+	clone := *opt
+	ann := *opt.annRequest
+	ann.searchParam = maps.Clone(ann.searchParam)
+	clone.annRequest = &ann
+	clone.setIteratorBatchSize(batchSize)
+	return &clone
+}
+
+func (opt *searchOption) setIteratorBatchSize(batchSize int) {
+	opt.annRequest.topK = batchSize
+	opt.WithSearchParam(IteratorSearchBatchSizeKey, strconv.Itoa(batchSize))
 }
 
 func (opt *searchIteratorOption) Limit() int64 {
@@ -51,7 +66,7 @@ func (opt *searchIteratorOption) Limit() int64 {
 
 // ValidateParams performs the static params validation
 func (opt *searchIteratorOption) ValidateParams() error {
-	if opt.batchSize <= 0 {
+	if opt.annRequest.topK <= 0 {
 		return fmt.Errorf("batch size must be greater than 0")
 	}
 	if opt.searchAggregation != nil {
@@ -61,7 +76,7 @@ func (opt *searchIteratorOption) ValidateParams() error {
 }
 
 func (opt *searchIteratorOption) WithBatchSize(batchSize int) *searchIteratorOption {
-	opt.batchSize = batchSize
+	opt.setIteratorBatchSize(batchSize)
 	return opt
 }
 
@@ -180,13 +195,14 @@ func (opt *searchIteratorOption) WithIteratorLimit(limit int64) *searchIteratorO
 }
 
 func NewSearchIteratorOption(collectionName string, vector entity.Vector) *searchIteratorOption {
-	return &searchIteratorOption{
-		searchOption: NewSearchOption(collectionName, 1000, []entity.Vector{vector}).
+	const defaultBatchSize = 1000
+	opt := &searchIteratorOption{
+		searchOption: NewSearchOption(collectionName, defaultBatchSize, []entity.Vector{vector}).
 			WithSearchParam(IteratorKey, "true").
 			WithSearchParam(IteratorSearchV2Key, "true"),
-		batchSize:     1000,
 		iteratorLimit: Unlimited,
 	}
+	return opt.WithBatchSize(defaultBatchSize)
 }
 
 // QueryIteratorOption is the interface for query iterator options.
