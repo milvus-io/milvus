@@ -4805,7 +4805,8 @@ func CreateSparseFloatRowFromMap(input map[string]interface{}) ([]byte, error) {
 		default:
 			return 0, merr.WrapErrParameterInvalidMsg("invalid value type in JSON: %s", reflect.TypeOf(key))
 		}
-		if VerifyFloat(val) != nil {
+		// Check before float32 conversion can round a negative weight to zero.
+		if val < 0 || VerifyFloat(val) != nil {
 			return 0, merr.WrapErrParameterInvalidMsg("invalid value in JSON: %v", val)
 		}
 		if val > math.MaxFloat32 {
@@ -4833,6 +4834,9 @@ func CreateSparseFloatRowFromMap(input map[string]interface{}) ([]byte, error) {
 			}
 		default:
 			return 0, merr.WrapErrParameterInvalidMsg("invalid index type in JSON: %s", reflect.TypeOf(key))
+		}
+		if idx < 0 {
+			return 0, merr.WrapErrParameterInvalidMsg("negative index in JSON: %d", idx)
 		}
 		if idx >= math.MaxUint32 {
 			return 0, merr.WrapErrParameterInvalidMsg("index too large in JSON: %v", idx)
