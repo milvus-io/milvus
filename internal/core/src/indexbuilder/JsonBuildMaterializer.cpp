@@ -300,21 +300,43 @@ Locate(const JsonBatch& batch, size_t row, const ProjectionParams& params) {
     simdjson::dom::element element;
     if (params.json_path.empty()) {
         element = root.value_unsafe();
-    } else {
+    } else if (std::memchr(document.data().data(), '\\', document.size()) ==
+               nullptr) {
+        // Without a backslash in the raw JSON bytes, no object key can be
+        // escaped, so DOM at_pointer resolves the exact same member as
+        // on-demand in a single traversal.
         const auto resolved = root.value_unsafe().at_pointer(params.json_path);
         if (resolved.error() != simdjson::SUCCESS) {
             return {RowPresence::NoValue, std::nullopt};
         }
-        // DOM at_pointer matches unescaped object keys, whereas on-demand
-        // (raw Json::exist/is_null, JsonKeyStats, and JsonCastFunction) matches
-        // raw key bytes. Documents without '\' cannot have escaped keys, so
-        // only fall back to document.exist when a backslash is present.
-        const auto bytes = document.data();
-        if (std::memchr(bytes.data(), '\\', bytes.size()) != nullptr &&
-            !document.exist(params.json_path)) {
+        element = resolved.value_unsafe();
+    } else {
+        // Backslash present on a non-root path: resolve via on-demand
+        // at_pointer so presence, JSON null, legacy emptiness, and value
+        // extraction all come from the exact same literal-key member as raw
+        // Json::exist/is_null/at (including when an escaped key and a literal
+        // key coexist in the same object).
+        auto ondemand = document.doc();
+        if (ondemand.error() != simdjson::SUCCESS) {
             return {RowPresence::NoValue, std::nullopt};
         }
-        element = resolved.value_unsafe();
+        auto resolved = ondemand.at_pointer(params.json_path);
+        if (resolved.error() != simdjson::SUCCESS) {
+            return {RowPresence::NoValue, std::nullopt};
+        }
+        auto raw_slice = resolved.value_unsafe().raw_json();
+        if (raw_slice.error() != simdjson::SUCCESS) {
+            return {RowPresence::NoValue, std::nullopt};
+        }
+        thread_local simdjson::dom::parser member_parser;
+        auto parsed = member_parser.parse(
+            simdjson::padded_string(raw_slice.value_unsafe()));
+        if (parsed.error() != simdjson::SUCCESS) {
+            ThrowInfo(SimdjsonParseErrorToErrorCode(parsed.error()),
+                      "failed to parse resolved json member: {}",
+                      simdjson::error_message(parsed.error()));
+        }
+        element = parsed.value_unsafe();
     }
     if (element.is_null()) {
         return {RowPresence::JsonNull, element};
@@ -327,23 +349,29 @@ Locate(const JsonBatch& batch, size_t row, const ProjectionParams& params) {
 
 template <typename T>
 std::optional<T>
-ExtractScalar(const Json& document,
-              const simdjson::dom::element& element,
+ExtractScalar(const simdjson::dom::element& element,
               const ProjectionParams& params) {
     if constexpr (std::is_same_v<T, double>) {
         if (params.cast_function.match<double>()) {
-            const auto type = element.type();
-            if (type != simdjson::dom::element_type::STRING &&
-                type != simdjson::dom::element_type::DOUBLE &&
-                type != simdjson::dom::element_type::INT64 &&
-                type != simdjson::dom::element_type::UINT64) {
-                return std::nullopt;
-            }
-            try {
-                return JsonCastFunction::CastJsonValue<double>(
-                    params.cast_function, document, params.json_path);
-            } catch (const simdjson::simdjson_error&) {
-                return std::nullopt;
+            switch (element.type()) {
+                case simdjson::dom::element_type::DOUBLE:
+                    return element.get_double().value_unsafe();
+                case simdjson::dom::element_type::INT64:
+                    return static_cast<double>(
+                        element.get_int64().value_unsafe());
+                case simdjson::dom::element_type::UINT64:
+                    return static_cast<double>(
+                        element.get_uint64().value_unsafe());
+                case simdjson::dom::element_type::STRING: {
+                    auto str = element.get_string();
+                    if (str.error() != simdjson::SUCCESS) {
+                        return std::nullopt;
+                    }
+                    return params.cast_function.cast<double, std::string>(
+                        std::string(str.value_unsafe()));
+                }
+                default:
+                    return std::nullopt;
             }
         }
     }
@@ -469,8 +497,8 @@ class ScalarProjectedMaterializer final : public ProjectedBase<T> {
                     batch->validity[i] = false;
                     continue;
                 }
-                const auto value = ExtractScalar<T>(
-                    source.Document(row), *located.element, this->Params());
+                const auto value =
+                    ExtractScalar<T>(*located.element, this->Params());
                 batch->values[i] = value.value_or(T{});
                 batch->validity[i] = value.has_value();
             }
@@ -527,8 +555,8 @@ class ScalarProjectedMaterializer<bool> final : public ProjectedBase<bool> {
                     batch->validity[i] = false;
                     continue;
                 }
-                const auto value = ExtractScalar<bool>(
-                    source.Document(row), *located.element, this->Params());
+                const auto value =
+                    ExtractScalar<bool>(*located.element, this->Params());
                 batch->values[i] = value.value_or(false);
                 batch->validity[i] = value.has_value();
             }
@@ -583,8 +611,8 @@ class StringProjectedMaterializer final
                     batch->validity[i] = false;
                     continue;
                 }
-                const auto value = ExtractScalar<std::string_view>(
-                    source.Document(row), *located.element, Params());
+                const auto value =
+                    ExtractScalar<std::string_view>(*located.element, Params());
                 if (value.has_value())
                     batch->owners[i].assign(*value);
                 batch->validity[i] = value.has_value();
@@ -642,7 +670,7 @@ class NgramProjectedMaterializer final
                     states[i] = index::JsonProjectedStringState::NoValue;
                 } else {
                     const auto value = ExtractScalar<std::string_view>(
-                        source.Document(row), *located.element, Params());
+                        *located.element, Params());
                     if (value.has_value()) {
                         batch->owners[i].assign(*value);
                         states[i] = index::JsonProjectedStringState::Value;
