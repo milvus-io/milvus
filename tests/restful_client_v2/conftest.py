@@ -1,5 +1,20 @@
+import errno
+
 import pytest
 import yaml
+
+
+def _running_request_record_exists(record):
+    # Retry a single local I/O fault without replaying any cleanup RPC.
+    for attempt in range(2):
+        try:
+            record.stat()
+            return True
+        except FileNotFoundError:
+            return False
+        except OSError as error:
+            if error.errno != errno.EIO or attempt:
+                raise
 
 
 def pytest_sessionfinish(session):
@@ -11,7 +26,8 @@ def pytest_sessionfinish(session):
     try:
         directory = config._tmp_path_factory._basetemp
         if directory is None or not any(
-            (directory / name).exists() for name in ("running-requests.json", "running-requests.failed")
+            _running_request_record_exists(directory / name)
+            for name in ("running-requests.json", "running-requests.failed")
         ):
             return
         from testcases.test_running_requests import reconcile_rest_workload

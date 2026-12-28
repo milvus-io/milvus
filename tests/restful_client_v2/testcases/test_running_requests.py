@@ -1,15 +1,18 @@
 """Running-request REST lifecycle, filtering, and wire contracts."""
 
+import errno
 import json
 import logging
 import os
 import re
+import traceback
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 from fcntl import LOCK_EX, LOCK_NB, LOCK_SH, LOCK_UN, flock
 from math import isfinite
 from pathlib import Path
+from ssl import SSLCertVerificationError
 from time import monotonic, sleep, time
 from urllib.parse import urlsplit
 from uuid import uuid4
@@ -18,6 +21,8 @@ import numpy as np
 import pytest
 import requests
 from pymilvus import MilvusClient, MilvusException
+from urllib3 import exceptions as urllib3_errors
+from urllib3.util.ssl_match_hostname import CertificateError
 from utils.constant import CaseLabel
 
 WORKLOAD_ROWS = 30_000
@@ -57,11 +62,11 @@ def rest(pytestconfig):
 
 def check_request_id(request_id, proxy_id):
     # Only observed requests have server-generated IDs. Unknown IDs are echoed verbatim.
-    assert type(proxy_id) is int and proxy_id > 0, proxy_id
-    assert isinstance(request_id, str) and re.fullmatch(rf"{proxy_id}-[0-9a-z]+-[0-9a-z]+", request_id), (
-        request_id,
-        proxy_id,
-    )
+    assert type(proxy_id) is int and 0 < proxy_id < 2**63, proxy_id
+    assert isinstance(request_id, str), request_id
+    match = re.fullmatch(rf"{proxy_id}-([1-9a-z][0-9a-z]{{0,12}})-([1-9a-z][0-9a-z]{{0,12}})", request_id)
+    # Proxy start uses Unix seconds, so the 13-digit millisecond ceiling becomes 10 digits.
+    assert match and int(match[1], 36) < 10**10 and int(match[2], 36) < 2**64, (request_id, proxy_id)
 
 
 def check_queue_time(queued_ms, elapsed_ms, started):
@@ -84,19 +89,44 @@ class _Authorization(bytes):
         return "<redacted>"
 
 
+def _post_with_status(url, **kwargs):
+    # The response hook runs before Requests reads a potentially truncated body.
+    http_status = None
+
+    def record_status(response, **options):
+        nonlocal http_status
+        # Even with redirects disabled, Requests reads the body to prepare Response.next.
+        # A timeout there must not turn a rejected redirect into a retried Drop.
+        if 300 <= response.status_code < 400:
+            response.close()
+            raise requests.HTTPError(f"Unexpected HTTP {response.status_code}", response=response)
+        http_status = response.status_code
+
+    try:
+        return requests.post(url, hooks={"response": record_status}, **kwargs)
+    except requests.RequestException as error:
+        if type(http_status) is int and 100 <= http_status < 600 and http_status != 200:
+            error._running_request_http_status = http_status
+            if hasattr(error, "add_note"):
+                error.add_note(f"HTTP {http_status}")
+        raise
+
+
 def running_requests_rest_client(endpoint, token):
     # Keep ownership across List and Cancel responses for this client's private workload.
     endpoint = _PrivateArgument(endpoint)
     token = _PrivateArgument(token or "")
     endpoint = rest_endpoint(endpoint)
+    request_traces = {}
     task_owners = {}
     headers = {"Authorization": _Authorization(f"Bearer {token}", "utf-8")} if token else {}
 
     def post(path, payload, timeout=10, *, allow_int64=False, trace_id=None):
         trace_headers = {"traceparent": f"00-{trace_id}-{uuid4().hex[:16]}-00"} if trace_id else {}
         started = monotonic()
+        cleanup = path in ("collections/describe", "collections/drop")
         try:
-            response = requests.post(
+            response = _post_with_status(
                 f"{endpoint.rstrip('/')}/v2/vectordb/{path}",
                 data=encode_payload(payload),
                 headers={
@@ -109,18 +139,49 @@ def running_requests_rest_client(endpoint, token):
                 # Preserve the configured identity even when Requests finds netrc credentials.
                 auth=lambda request: request,
                 allow_redirects=False,
+                # Keep the setup status available to setup_failure if reading the body fails.
+                stream=path.startswith("collections/") or path == "entities/insert",
             )
+            # Classify a refusal before a truncated body can turn it into a transient read error.
+            if cleanup and response.status_code >= 400:
+                response.close()
+                if response.status_code == 408:
+                    raise requests.Timeout(f"{path} returned HTTP 408", response=response)
+                response.raise_for_status()
+            if path == "collections/create" and response.status_code in (401, 403):
+                # Index and Load authorization can fail after the same HTTP request has created the table.
+                try:
+                    denial = response.json()
+                except requests.exceptions.JSONDecodeError:
+                    denial = None
+                if isinstance(denial, dict) and type(denial.get("code")) is int:
+                    # REST resolves opaque API keys to a username before checking privileges.
+                    user = explicit_user(token)
+                    principal = re.escape(user) if user else r"[A-Za-z][A-Za-z0-9_.-]*"
+                    database = re.escape(payload.get("dbName") or "default")
+                    message = denial.get("message")
+                    if (
+                        response.status_code == 401
+                        and denial["code"] == 1800
+                        and message == "user hasn't authenticated"
+                    ) or (
+                        response.status_code == 403
+                        and token
+                        and (user or ":" not in token)
+                        and denial["code"] == 65535
+                        and isinstance(message, str)
+                        and re.fullmatch(
+                            r"rpc error: code = PermissionDenied desc = PrivilegeCreateCollection: "
+                            rf"permission deny to {principal} in the `{database}` database",
+                            message,
+                        )
+                    ):
+                        raise CollectionCreateRejected(denial)
+            assert response.status_code == 200, (path, response.status_code, response.text)
+            body = response.json()
         except requests.RequestException as error:
             # HTTP frames can expose raw Authorization bytes in pytest and JUnit.
             raise error.with_traceback(None) from None
-        # Let cleanup recheck ownership before retrying a potentially committed Drop.
-        if path in ("collections/describe", "collections/drop"):
-            if response.status_code == 408:
-                raise requests.Timeout(f"{path} returned HTTP 408", response=response)
-            if response.status_code in (502, 503, 504):
-                response.raise_for_status()
-        assert response.status_code == 200, (path, response.status_code, response.text)
-        body = response.json()
         assert isinstance(body, dict) and type(body.get("code")) is int, (path, body)
         if body["code"] != 0:
             message = body.get("message")
@@ -165,10 +226,13 @@ def running_requests_rest_client(endpoint, token):
                 assert type(row.get("cancellable")) is bool, (path, row)
                 for field in ("nq", "topk", "queuedMs", "elapsedMs"):
                     assert type(row.get(field)) is int and row[field] >= 0, (path, field, row)
-                assert type(row.get("startTimeMs")) is int and row["startTimeMs"] > 0, (path, row)
+                # Live Unix milliseconds have 13 digits. Both snapshots can agree on the wrong unit.
+                assert type(row.get("startTimeMs")) is int and 10**12 <= row["startTimeMs"] < 10**13, (path, row)
                 check_queue_time(row["queuedMs"], row["elapsedMs"], started)
                 check_request_id(row["requestId"], row["proxyId"])
                 assert row["proxyId"] in node_ids, (path, row)
+                original_trace = request_traces.setdefault(row["requestId"], row["traceId"])
+                assert original_trace == row["traceId"], (path, original_trace, row)
                 if path == "requests/running/list":
                     assert row["requestId"] not in seen, row
                     seen.add(row["requestId"])
@@ -198,12 +262,13 @@ def running_requests_rest_client(endpoint, token):
 
 
 def sdk_endpoint_for_rest(endpoint):
-    """Use the REST port for SDK calls. PyMilvus defaults to 19530 for HTTP without a port."""
+    """Use the REST origin. PyMilvus interprets a proxy path as a database or a local .db file."""
     parsed = urlsplit(endpoint)
-    if parsed.port is not None:
-        return endpoint
-    port = 443 if parsed.scheme == "https" else 80
-    return parsed._replace(netloc=f"{parsed.netloc}:{port}").geturl()
+    netloc = parsed.netloc
+    if parsed.port is None:
+        port = 443 if parsed.scheme == "https" else 80
+        netloc = f"{netloc.removesuffix(':')}:{port}"
+    return parsed._replace(netloc=netloc, path="").geturl()
 
 
 def successful(post, path, payload, timeout=10):
@@ -215,6 +280,7 @@ def successful(post, path, payload, timeout=10):
 @pytest.fixture(scope="module")
 def single_proxy_id(rest):
     data = successful(rest, "requests/running/list", {"collectionName": f"missing_{uuid4().hex}"})
+    assert data["requests"] == []
     if len(data["nodeResults"]) > 1:
         pytest.skip("Requires a single Proxy")
     return single_node_id(data)
@@ -255,7 +321,9 @@ def running_search(search, *args, **kwargs):
                 error = call.exception()
                 if error is not None and error is not original:
                     if hasattr(original, "add_note"):
-                        original.add_note(f"Concurrent Search: {type(error).__name__}: {str(error)[:256]}")
+                        status = getattr(error, "_running_request_http_status", None)
+                        detail = f"HTTP {status}" if status is not None else str(error)[:256]
+                        original.add_note(f"Concurrent Search: {type(error).__name__}: {detail}")
                 elif error is None:
                     reply = call.result()
                     if (
@@ -284,14 +352,17 @@ def probe_succeeded(response):
         return False
     body = response.json()
     assert isinstance(body, dict) and type(body.get("code")) is int, body
-    return body["code"] == 0
+    if body["code"] != 0:
+        return False
+    assert body["data"]["requests"] == []
+    return True
 
 
 @pytest.fixture(scope="module")
 def expected_request_user(pytestconfig):
     # The REST server ignores even explicit credentials when authorization is disabled.
     endpoint = rest_endpoint(pytestconfig.getoption("--endpoint"))
-    probe = requests.post(
+    probe = _post_with_status(
         f"{endpoint.rstrip('/')}/v2/vectordb/requests/running/list",
         json={"collectionName": f"missing_{uuid4().hex}"},
         timeout=10,
@@ -378,18 +449,56 @@ def rest_workload_slot(directory):
 
 
 class CollectionCreateRejected(AssertionError):
-    """The server rejected this request before creating a collection."""
+    """Create was rejected before execution or reached a capacity limit; teardown still checks Describe."""
 
     def __init__(self, reply):
         super().__init__(reply)
-        self.phase = "quota_exceeded" if reply["code"] == 102 else "limiter_rejected"
+        if reply["code"] in (1800, 65535):
+            self.phase = "auth_denied"
+        elif reply["code"] == 102:
+            self.phase = "quota_exceeded"
+        elif reply["code"] == 250:
+            self.phase = "capacity_exceeded"
+        elif reply["code"] == 1100:
+            if reply["message"].startswith("the length of a collection description "):
+                self.phase = "description_limit"
+            else:
+                self.phase = "field_limit" if reply["message"].startswith("maximum ") else "dimension_rejected"
+        elif reply["message"].startswith("request is rejected by limiter, error: quota exceeded[reason="):
+            self.phase = "force_denied"
+        else:
+            self.phase = "limiter_rejected"
+
+
+def connection_failed_before_send(error):
+    # This client uses Requests' default adapter (no retries) and disables redirects.
+    if isinstance(error, requests.ConnectTimeout):
+        return True
+    if not error.args or not isinstance(error.args[0], urllib3_errors.MaxRetryError):
+        return False
+    reason = error.args[0].reason
+    if isinstance(reason, urllib3_errors.ProxyError):
+        reason = reason.original_error
+    if isinstance(reason, urllib3_errors.SSLError):
+        # Only certificate verification proves a handshake failure. TLS reads can also fail.
+        return bool(reason.args) and isinstance(reason.args[0], (SSLCertVerificationError, CertificateError))
+    # Includes NewConnectionError and NameResolutionError, but not an interrupted write.
+    return isinstance(reason, urllib3_errors.ConnectTimeoutError)
 
 
 def create_outcome_uncertain(state):
     return not state["ready"] and state.get("recovery") not in (
+        "created",
+        "not_sent",
         "dropping",
         "dropped",
+        "auth_denied",
         "quota_exceeded",
+        "capacity_exceeded",
+        "force_denied",
+        "dimension_rejected",
+        "field_limit",
+        "description_limit",
         "limiter_rejected",
     )
 
@@ -398,15 +507,153 @@ class CleanupStopped(RuntimeError):
     """A final ownership or visibility decision that must not be retried."""
 
 
-def cleanup_error_summary(error):
+def _single_cleanup_error_summary(error):
     # HTTP exceptions can include URLs, headers and server-controlled response text.
     if isinstance(error, CleanupStopped):
         return str(error)
-    if isinstance(error, requests.HTTPError) and error.response is not None:
+    if isinstance(error, (requests.HTTPError, requests.Timeout)) and error.response is not None:
         return f"HTTP {error.response.status_code}"
     if isinstance(error, MilvusException) and type(error.code) is int:
         return f"Milvus code {error.code}"
     return type(error).__name__
+
+
+def cleanup_error_statuses(error):
+    seen = set()
+    parts = []
+    current = error
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        for summary in (_single_cleanup_error_summary(current), *vars(current).get("_cleanup_statuses", ())):
+            if summary not in parts:
+                parts.append(summary)
+        current = current.__cause__
+    return parts
+
+
+def cleanup_error_summary(error):
+    parts = cleanup_error_statuses(error)
+    if len(parts) <= 1:
+        return parts[0] if parts else type(error).__name__
+    return f"{parts[0]} ({'; '.join(parts[1:])})"
+
+
+_SETUP_FAILURE = re.compile(
+    r"(?:HTTP [0-9]{3}|Milvus code [0-9]{1,10}|CollectionCreateRejected|[A-Za-z]{0,40}(?:Error|Timeout)|Failed)"
+    r" at load_rest_collection:[0-9]{1,6}"
+)
+
+
+def setup_failure(error):
+    # Keep the exact failing check and status, never the traceback, URL or response.
+    line = None
+    status = _single_cleanup_error_summary(error) if isinstance(error, requests.HTTPError) else type(error).__name__
+    for frame, lineno in traceback.walk_tb(error.__traceback__):
+        if frame.f_globals is not globals():
+            continue
+        if frame.f_code.co_name == "mark_created":
+            return None  # Do not repeat a failed checkpoint write for diagnostics.
+        if frame.f_code is load_rest_collection.__code__:
+            line = lineno
+        if line and frame.f_code.co_name in ("load_rest_collection", "successful", "post"):
+            values = frame.f_locals
+            body = values.get("reply" if frame.f_code is load_rest_collection.__code__ else "body")
+            if isinstance(body, dict) and type(body.get("code")) is int and 0 < body["code"] <= 2**31 - 1:
+                status = f"Milvus code {body['code']}"
+            if frame.f_code.co_name == "post":
+                http = getattr(values.get("response"), "status_code", None)
+                if type(http) is int and 100 <= http < 600 and http != 200:
+                    status = f"HTTP {http}"
+    detail = f"{status} at load_rest_collection:{line}"
+    return detail if _SETUP_FAILURE.fullmatch(detail) else None
+
+
+def setup_failures(state):
+    details = state.get("setup_failures")
+    if not isinstance(details, list):
+        return []
+    return [detail for detail in details[:2] if isinstance(detail, str) and _SETUP_FAILURE.fullmatch(detail)]
+
+
+def include_recovery_failures(error, state):
+    details = setup_failures(state)
+    if details and hasattr(error, "add_note"):
+        error.add_note(f"Earlier setup failures: {', '.join(details)}")
+    # A different worker can resume a recovery after its transient budget was exhausted.
+    previous = state.get("recovery_statuses")
+    if not isinstance(previous, list):
+        return
+    current = cleanup_error_statuses(error)
+    for status in previous:
+        if isinstance(status, str) and re.fullmatch(RestWorkload.transient_code, status) and status not in current:
+            vars(error).setdefault("_cleanup_statuses", []).append(status)
+            current.append(status)
+            if hasattr(error, "add_note"):
+                error.add_note(f"Earlier recovery failure: {status}")
+
+
+def is_transient_cleanup_error(error):
+    if isinstance(error, requests.HTTPError):
+        return error.response is not None and error.response.status_code in (502, 503, 504)
+    if isinstance(error, MilvusException):
+        code = error.code
+        # HTTP 1807 covers both transient admission failures and permanent quota denials.
+        if code == 1807:
+            if error.message == (
+                "request is rejected by limiter, error: quota baseline has not been installed: service not ready"
+            ):
+                return True
+            return isinstance(error.message, str) and error.message.startswith(
+                "request is rejected by limiter, error: request is rejected by grpc RateLimiter middleware, "
+                "please retry later: rate limit exceeded[rate="
+            )
+        # REST omits the legacy status and retry flag. Match the Proxy admission errors exactly.
+        if code == 4:
+            return (
+                isinstance(error.message, str)
+                and re.fullmatch(r"too many concurrent requests, queue is full\[limit=[0-9]+\]", error.message)
+                is not None
+            )
+        if code == 1:
+            return (
+                isinstance(error.message, str)
+                and re.fullmatch(
+                    r"(?:state code: (?:Initializing|Abnormal|StandBy|Stopping): )?service not ready", error.message
+                )
+                is not None
+            )
+        return code in (2, 10001)
+    return isinstance(
+        error,
+        (
+            requests.Timeout,
+            requests.ConnectionError,
+            requests.exceptions.ChunkedEncodingError,
+            TimeoutError,
+            ConnectionError,
+        ),
+    )
+
+
+def is_terminal_cleanup_error(error):
+    seen = set()
+    current = error
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if isinstance(current, CleanupStopped) or not is_transient_cleanup_error(current):
+            return True
+        current = current.__cause__
+    return False
+
+
+def valid_ownership_record(state):
+    return (
+        isinstance(state, dict)
+        and isinstance(state.get("collection"), str)
+        and isinstance(state.get("owner"), str)
+        and re.fullmatch(r"running_requests_[0-9a-f]{32}", state["collection"]) is not None
+        and re.fullmatch(r"[0-9a-f]{32}", state["owner"]) is not None
+    )
 
 
 def save_workload_state(record, state):
@@ -426,7 +673,7 @@ def reconcile_rest_workload(directory, config):
                 break
             except BlockingIOError:
                 if monotonic() >= release_deadline:
-                    raise RuntimeError("Refusing cleanup while a REST worker still holds the lease") from None
+                    return ["Refusing cleanup while a REST worker still holds the lease"]
                 sleep(0.05)
         client = running_requests_rest_client(config.getoption("--endpoint"), config.getoption("--token"))
         deadline = monotonic() + 95
@@ -434,16 +681,24 @@ def reconcile_rest_workload(directory, config):
         def bounded_call(path, payload, timeout):
             remaining = deadline - monotonic()
             if remaining <= 0:
-                raise RuntimeError("REST controller cleanup budget exhausted")
+                raise CleanupStopped("REST controller cleanup budget exhausted")
             return client(path, payload, timeout=min(timeout, remaining))
 
         failures = []
         for name in ("running-requests.json", "running-requests.failed"):
             record = directory / name
-            if not record.exists():
-                continue
             try:
-                RestWorkload.cleanup_state(record, bounded_call)
+                try:
+                    raw = record.read_text()
+                except FileNotFoundError:
+                    continue
+                except OSError as error:
+                    if error.errno != errno.EIO:
+                        raise
+                    # Recover the worker verdict after one local I/O fault. Never replay cleanup itself.
+                    failures.append(f"{name}: initial read failed (EIO)")
+                    raw = record.read_text()
+                RestWorkload.cleanup_state(record, bounded_call, json.loads(raw))
             except Exception as error:
                 failures.append(f"{name}: {cleanup_error_summary(error)}")
         return failures
@@ -452,108 +707,328 @@ def reconcile_rest_workload(directory, config):
 class RestWorkload:
     """One private collection per pytest run, including local xdist workers."""
 
+    # Each recovery can exhaust lookup, Drop or confirmation. Carry distinct
+    # statuses across both recoveries and final cleanup, even if a write fails.
+    transient_code = (
+        r"(?:Milvus code [0-9]{1,10}|HTTP (?:408|50[234])|Timeout|TimeoutError|ReadTimeout|ConnectTimeout|"
+        r"ConnectionError|ProxyError|SSLError|ChunkedEncodingError)"
+    )
+    stop_code = re.compile(
+        rf"(?:Milvus code [0-9]{{1,10}}|HTTP [0-9]{{3}})(?: \(({transient_code}(?:; {transient_code}){{0,13}})\))?"
+    )
+
+    @classmethod
+    def valid_stop_code(cls, detail):
+        if not isinstance(detail, str) or len("running-requests.stopped-") + len(detail) > 255:
+            return False
+        match = cls.stop_code.fullmatch(detail)
+        if not match:
+            return False
+        statuses = match[1].split("; ") if match[1] else []
+        return len(statuses) == len(set(statuses))
+
     def __init__(self, directory, *, failfast_module=None, config=None):
         self.failfast_module = failfast_module
         self.config = config
         self.in_use = False
+        self.cleanup_handed_off = False
+        self.recovery_report = None
         self.stopping = directory / "running-requests.stopping"
         self.directory = directory
         self.state = directory / "running-requests.json"
-        # All workers collect before scheduling. Even a late user needs a lease.
-        self.lease = (directory / "running-requests.users").open("a")
-        flock(self.lease, LOCK_SH)
+        # A crash releases flock before xdist's replacement collects its queued tests.
+        # Append one byte per worker entry and exit under the shared lease.
+        self.lease = None
+        self.lease_error = None
+        try:
+            self.lease = (directory / "running-requests.users").open("a+b", buffering=0)
+            flock(self.lease, LOCK_SH)
+            if config is not None:
+                self.lease.write(b"+")
+        except OSError as error:
+            # Do not hold the lock through a traceback or fail collection of unrelated tests.
+            if self.lease is not None:
+                self.lease.close()
+            self.lease_error = f"Cannot register REST workload lease: {error}"
 
     def save(self, state):
-        save_workload_state(self.state, state)
+        try:
+            save_workload_state(self.state, state)
+        except OSError:
+            if state.get("cleanup_stopped"):
+                # Never leave a terminal denial queued for another worker or the controller.
+                # A rerun can replace the original failure. Preserve the sanitized
+                # verdict in the rename when the filesystem cannot accept a write.
+                detail = state.get("cleanup_error", "")
+                suffix = ".stopped"
+                if self.valid_stop_code(detail):
+                    suffix += f"-{detail}"
+                try:
+                    self.state.replace(self.state.with_suffix(suffix))
+                except OSError:
+                    logging.warning("Failed to quarantine REST cleanup record for %s", state["collection"])
+            raise
+
+    def save_setup_outcome(self, state):
+        try:
+            self.save(state)
+        except OSError:
+            # No consumer received the workload. Preserve the outcome for the next
+            # worker without repeating setup or hiding the original write failure.
+            try:
+                self.save(dict(state, active=False))
+            except OSError:
+                logging.warning("Failed to persist REST setup outcome for %s", state["collection"])
+            raise
 
     def cleanup(self, rest):
+        self.cleanup_handed_off = False
+        # Keep the verified state under the lease. A second read after a permanent
+        # denial can fail and leave the controller an obsolete Drop checkpoint.
+        state = json.loads(self.state.read_text())
         try:
-            self.cleanup_state(self.state, rest)
+            self.cleanup_state(self.state, rest, state)
         except Exception as error:
-            if isinstance(error, CleanupStopped) or isinstance(error.__cause__, CleanupStopped):
-                # Hand off the verdict, not another round of lookups, to xdist.
-                state = json.loads(self.state.read_text())
-                state["cleanup_stopped"] = True
-                save_workload_state(self.state, state)
+            terminal = is_terminal_cleanup_error(error)
+            if not terminal:
+                try:
+                    pending = self.state.exists()
+                except OSError as io_error:
+                    raise io_error from error
+                if not pending:
+                    # Reconciliation already removed the record. Report the original error locally.
+                    raise
+            if valid_ownership_record(state):
+                if terminal:
+                    state["cleanup_stopped"] = True
+                    state["cleanup_error"] = cleanup_error_summary(error)
+                else:
+                    state["worker_error"] = cleanup_error_summary(error)
+                try:
+                    self.save(state)
+                except OSError:
+                    logging.warning("Failed to persist REST cleanup state for %s", state["collection"])
+                else:
+                    self.cleanup_handed_off = True
+            else:
+                # The controller also rejects invalid ownership records without sending a Drop.
+                self.cleanup_handed_off = True
             failed = self.state.with_suffix(".failed")
-            if self.state.exists() and not failed.exists():
-                self.state.replace(failed)
+            try:
+                if not failed.exists():
+                    self.state.replace(failed)
+            except OSError:
+                # The controller also reads the original .json record.
+                logging.warning("Failed to move REST cleanup state to %s", failed.name)
             raise
 
     @staticmethod
-    def cleanup_state(record, rest):
-        if not record.exists():
-            return
-        state = json.loads(record.read_text())
-        if not re.fullmatch(r"running_requests_[0-9a-f]{32}", state["collection"]) or not re.fullmatch(
-            r"[0-9a-f]{32}", state["owner"]
-        ):
-            raise ValueError("Invalid REST running-request ownership record")
+    def cleanup_state(record, rest, state):
+        if not valid_ownership_record(state):
+            raise CleanupStopped("Invalid REST running-request ownership record")
         phase = state.get("recovery")
         uncertain = create_outcome_uncertain(state)
         if state.get("cleanup_stopped"):
+            if state.get("cleanup_reported"):
+                try:
+                    record.unlink(missing_ok=True)
+                except OSError:
+                    logging.warning("Failed to remove reported REST cleanup record %s", record.name)
+                return
+            detail = state.get("cleanup_error")
+            if isinstance(detail, str) and detail:
+                raise CleanupStopped(detail)
             raise CleanupStopped(f"Worker could not verify creation or ownership of {state['collection']}")
         if uncertain and state.get("check_until") is None:
             # A killed worker and its controller share one visibility window.
             state["check_until"] = monotonic() + 60
-            save_workload_state(record, state)
-        drop_rest_collection(
-            rest,
-            state["collection"],
-            state["owner"],
-            uncertain=uncertain,
-            phase=phase,
-            create_deadline=state.get("check_until"),
-            on_cleaned=record.unlink,
-        )
+            try:
+                save_workload_state(record, state)
+            except OSError:
+                logging.warning("Failed to persist REST visibility deadline for %s", state["collection"])
+        worker_error = state.get("worker_error")
 
-    @pytest.hookimpl(tryfirst=True)
+        def mark_owned():
+            # Even a ready collection can have an in-flight Drop when the controller takes over.
+            if state.get("recovery") not in ("dropping", "dropped"):
+                state.update(ready=False, recovery="dropping")
+                try:
+                    save_workload_state(record, state)
+                except OSError:
+                    # Checkpoint failures must not prevent cleanup of a verified collection.
+                    logging.warning("Failed to persist REST Drop checkpoint for %s", state["collection"])
+
+        try:
+            drop_rest_collection(
+                rest,
+                state["collection"],
+                state["owner"],
+                uncertain=uncertain,
+                phase=phase,
+                create_deadline=state.get("check_until"),
+                on_cleaned=record.unlink,
+                on_owned=mark_owned,
+            )
+        except Exception as error:
+            # The worker summary already includes recovery history. Append only the controller's own error.
+            controller_error = cleanup_error_summary(error)
+            include_recovery_failures(error, state)
+            if isinstance(worker_error, str) and worker_error:
+                if cleanup_error_summary(error) != worker_error:
+                    raise CleanupStopped(f"{worker_error}; {controller_error}") from None
+            raise
+        if isinstance(worker_error, str) and worker_error:
+            raise CleanupStopped(worker_error)
+
+    @pytest.hookimpl(wrapper=True, tryfirst=True)
     def pytest_runtest_logreport(self, report):
+        recovery = self.recovery_report if report.when == "setup" else None
+        self.recovery_report = None
+        if not self.lease_error and report.failed and report.nodeid.split("::", 1)[0] == self.failfast_module:
+            self.drain_on_failure(report, recovery)
+        result = yield
+        # Only acknowledge the recovery error after the worker sent its final report.
+        if recovery and report.failed:
+            try:
+                with rest_workload_slot(self.directory):
+                    try:
+                        state = self.read_verdict(self.state)
+                    except FileNotFoundError:
+                        # A fail-fast worker may still be waiting to restore this verdict.
+                        state, _ = self.quarantined_error()
+                    if state and state.get("collection") == recovery and state.get("cleanup_stopped"):
+                        state["cleanup_reported"] = True
+                        self.save(state)
+            except (OSError, ValueError, pytest.fail.Exception):
+                logging.warning("Failed to acknowledge REST recovery error for %s", recovery)
+        return result
+
+    @staticmethod
+    def read_verdict(record):
+        try:
+            raw = record.read_text()
+        except OSError as error:
+            if error.errno != errno.EIO:
+                raise
+            # A missed acknowledgment would make the controller report the same failure again.
+            logging.warning("Initial read of REST cleanup verdict failed for %s (EIO)", record.name)
+            raw = record.read_text()
+        return json.loads(raw)
+
+    def quarantined_error(self):
+        # A directory read failure must not look like an empty recovery queue.
+        for record in self.directory.iterdir():
+            if record.name != "running-requests.stopped" and not record.name.startswith("running-requests.stopped-"):
+                continue
+            try:
+                previous = self.read_verdict(record)
+            except (OSError, ValueError):
+                previous = None
+            if not valid_ownership_record(previous):
+                previous = None
+            detail = record.name.partition(".stopped-")[2]
+            if self.valid_stop_code(detail):
+                message = f"Shared REST collection cleanup stopped: {detail}"
+            else:
+                message = "Shared REST collection cleanup stopped before its verdict could be saved"
+            if previous is not None:
+                previous.update(cleanup_stopped=True, cleanup_error=message)
+            return previous, message
+        return None, None
+
+    def drain_on_failure(self, report, recovery):
         # With -x, xdist can terminate workers during sessionfinish. Drain this
         # module's workload before forwarding a final failure (never a rerun).
-        if not report.failed or report.nodeid.split("::", 1)[0] != self.failfast_module:
-            return
+        state = None
         try:
-            self.stopping.touch()
+            try:
+                self.stopping.touch(exist_ok=False)
+            except FileExistsError:
+                return
+            if recovery:
+                return
             # Without rerunfailures, call reports precede fixture teardown.
             with nullcontext() if self.in_use else rest_workload_slot(self.directory):
                 if self.state.exists():
+                    state = json.loads(self.state.read_text())
+                    # Leave the verdict in place until the reporting worker can acknowledge it.
+                    if state.get("cleanup_stopped"):
+                        return
                     option = self.config.getoption
                     self.cleanup(running_requests_rest_client(option("--endpoint"), option("--token")))
+                else:
+                    # A different worker's rerun may now be skipped. The controller
+                    # cannot see a quarantine marker left by a failed verdict write.
+                    previous, detail = self.quarantined_error()
+                    if detail:
+                        if previous is None:
+                            raise CleanupStopped(detail)
+                        # Restore only the verdict. A concurrent final report can
+                        # still acknowledge it before the controller takes over.
+                        try:
+                            save_workload_state(self.state, previous)
+                        except OSError:
+                            raise CleanupStopped(detail) from None
         except (Exception, pytest.fail.Exception) as error:
-            report.sections.append(("REST running-request cleanup", cleanup_error_summary(error)))
+            detail = cleanup_error_summary(error)
+            report.sections.append(("REST running-request cleanup", detail))
+            if self.cleanup_handed_off:
+                return
+            # A reconciled Drop may already have removed the record. xdist can
+            # discard later worker reports under -x, so delegate just the error.
+            failed = self.state.with_suffix(".failed")
+            if valid_ownership_record(state) and not self.state.exists() and not failed.exists():
+                try:
+                    save_workload_state(failed, dict(state, cleanup_stopped=True, cleanup_error=detail))
+                    return
+                except OSError:
+                    logging.warning("Failed to persist REST cleanup report for %s", state["collection"])
+            if hasattr(report.longrepr, "addsection"):
+                report.longrepr.addsection("REST running-request cleanup", detail)
+
+    @staticmethod
+    def report_cleanup_error(config, detail):
+        config.hook.pytest_collectreport(
+            report=pytest.CollectReport(
+                nodeid="REST running-request cleanup", outcome="failed", result=None, longrepr=detail
+            )
+        )
 
     def pytest_sessionfinish(self, session):
-        # An item's teardown can precede its retry. Only the last session
-        # releasing its lease knows that no consumer can still use the table.
+        if self.lease_error:
+            return
         with self.lease:
-            flock(self.lease, LOCK_UN)
             try:
+                if self.config is not None:
+                    self.lease.write(b"-")
+                flock(self.lease, LOCK_UN)
                 flock(self.lease, LOCK_EX | LOCK_NB)
+                if self.config is not None:
+                    # After a crash only the controller knows that all replacements have finished.
+                    self.lease.seek(0)
+                    events = self.lease.read()
+                    if events.count(b"+") != events.count(b"-"):
+                        return
             except BlockingIOError:
+                return
+            except OSError:
+                if self.config is None:
+                    raise
+                logging.warning("Cannot verify REST worker exits, deferring cleanup to the controller")
                 return
             if self.state.exists():
                 option = session.config.getoption
                 try:
                     self.cleanup(running_requests_rest_client(option("--endpoint"), option("--token")))
                 except Exception as error:
-                    if hasattr(session.config, "workerinput") and (
-                        isinstance(error, CleanupStopped) or isinstance(error.__cause__, CleanupStopped)
-                    ):
+                    if hasattr(session.config, "workerinput") and self.cleanup_handed_off:
                         # The controller reports this persisted failure once, including in JUnit.
                         return
                     if session.exitstatus == pytest.ExitCode.OK:
                         session.exitstatus = pytest.ExitCode.TESTS_FAILED
                     # xdist can discard sessionfinish exceptions. This worker may have no
                     # current test, so send a failure independent of any test item.
-                    session.config.hook.pytest_collectreport(
-                        report=pytest.CollectReport(
-                            nodeid="REST running-request cleanup",
-                            outcome="failed",
-                            result=None,
-                            longrepr=cleanup_error_summary(error),
-                        )
-                    )
+                    self.report_cleanup_error(session.config, cleanup_error_summary(error))
 
 
 def pytest_generate_tests(metafunc):
@@ -580,40 +1055,114 @@ def rest_workload(request, tmp_path_factory):
 @pytest.fixture
 def rest_search_workload(rest, single_proxy_id, rest_workload):
     shared = rest_workload
+    if shared.lease_error:
+        pytest.fail(shared.lease_error)
     with rest_workload_slot(shared.directory):
         if shared.stopping.exists():
             pytest.skip("REST workload is shutting down after a final failure with -x")
+        previous, detail = shared.quarantined_error()
+        if detail:
+            if previous is not None:
+                shared.recovery_report = previous["collection"]
+            pytest.fail(detail)
         state = json.loads(shared.state.read_text()) if shared.state.exists() else None
+        recovered_state = None
         if state is not None and not state["ready"]:
-            if state.get("recovery") == "quota_exceeded":
-                pytest.fail("Shared REST collection creation rejected by the collection limit (102)")
-            if state.get("rebuilt"):
-                pytest.fail("Shared REST collection setup failed after recovery")
+            if state.get("cleanup_stopped"):
+                shared.recovery_report = state["collection"]
+                error = pytest.fail.Exception(
+                    f"Shared REST collection cleanup stopped: {state.get('cleanup_error') or state['collection']}"
+                )
+                include_recovery_failures(error, state)
+                raise error
+            rejection = {
+                "auth_denied": "Shared REST collection creation denied by authentication or authorization",
+                "quota_exceeded": "Shared REST collection creation rejected by the collection limit (102)",
+                "capacity_exceeded": "Shared REST collection creation rejected by the general capacity limit (250)",
+                "description_limit": "Shared REST collection description exceeds the Proxy limit (1100)",
+                "field_limit": "Shared REST collection exceeds the Proxy field limit (1100)",
+                "dimension_rejected": "Shared REST collection dimension exceeds the Proxy limit (1100)",
+                "force_denied": "Shared REST collection creation denied by the DDL quota (1807)",
+            }.get(state.get("recovery"))
+            if rejection or state.get("rebuilt"):
+                error = pytest.fail.Exception(rejection or "Shared REST collection setup failed after recovery")
+                include_recovery_failures(error, state)
+                raise error
             # Share one recovery and one interrupted recovery's resume across
             # workers. Later items must not restart the entire timeout budget.
             if state.get("recovery_attempts", 0) >= 2:
-                pytest.fail("Shared REST collection recovery exhausted")
+                error = pytest.fail.Exception("Shared REST collection recovery exhausted")
+                include_recovery_failures(error, state)
+                raise error
             state["recovery_attempts"] = state.get("recovery_attempts", 0) + 1
             # Resume a dead worker's cleanup without treating a missing, unconfirmed Create as success.
             phase = state.get("recovery")
             if phase is None:
                 state["recovery"] = "checking"
                 state.setdefault("check_until", monotonic() + 60)
-            shared.save(state)
+            try:
+                shared.save(state)
+            except OSError as error:
+                include_recovery_failures(error, state)
+                raise
+
+            interrupted_phase = None
 
             def mark_recovery_drop(status):
+                nonlocal interrupted_phase
+                interrupted_phase = state["recovery"] if status == "dropping" else None
                 state["recovery"] = status
                 shared.save(state)
+                interrupted_phase = None
 
-            drop_rest_collection(
-                rest,
-                state["collection"],
-                state["owner"],
-                uncertain=create_outcome_uncertain(state),
-                phase=phase,
-                create_deadline=state.get("check_until"),
-                mark_recovery_drop=mark_recovery_drop,
-            )
+            try:
+                recovered = drop_rest_collection(
+                    rest,
+                    state["collection"],
+                    state["owner"],
+                    uncertain=create_outcome_uncertain(state),
+                    phase=phase,
+                    create_deadline=state.get("check_until"),
+                    mark_recovery_drop=mark_recovery_drop,
+                )
+            except Exception as error:
+                # If the pre-Drop write failed, no RPC was sent. Keep the existing
+                # ownership record so teardown can verify the owner and clean up.
+                include_recovery_failures(error, state)
+                if interrupted_phase is not None:
+                    # A rerun can replace this report. Carry earlier RPC failures
+                    # without advancing the checkpoint for the unsent Drop.
+                    statuses = [
+                        status
+                        for status in cleanup_error_statuses(error)
+                        if re.fullmatch(RestWorkload.transient_code, status)
+                    ]
+                    if not statuses or statuses == state.get("recovery_statuses"):
+                        raise
+                    state.update(recovery=interrupted_phase, recovery_statuses=statuses)
+                elif is_terminal_cleanup_error(error):
+                    state["cleanup_stopped"] = True
+                    state["cleanup_error"] = cleanup_error_summary(error)
+                    shared.recovery_report = state["collection"]
+                else:
+                    state["recovery_statuses"] = cleanup_error_statuses(error)
+                try:
+                    if interrupted_phase is not None or state.get("cleanup_stopped"):
+                        shared.save(state)
+                    else:
+                        # Persist transient diagnostics without repeating any recovery RPC.
+                        shared.save_setup_outcome(state)
+                except OSError:
+                    logging.warning("REST recovery checkpoint write raised an error for %s", state["collection"])
+                raise
+            if recovered:
+                previous = state.get("recovery_statuses")
+                if isinstance(previous, list):
+                    recovered.extend(item for item in previous if isinstance(item, str) and item not in recovered)
+                state["recovery_statuses"] = recovered
+                recovered_state = state
+        previous_statuses = state.get("recovery_statuses") if state else None
+        previous_setup = setup_failures(state) if state else []
         if state is None or not state["ready"]:
             state = {
                 "rebuilt": state is not None,
@@ -621,27 +1170,91 @@ def rest_search_workload(rest, single_proxy_id, rest_workload):
                 "owner": uuid4().hex,
                 "ready": False,
             }
-            # Persist ownership before Create so even a lost response can be reconciled.
-            shared.save(state)
+            if previous_setup:
+                state["setup_failures"] = previous_setup
+            if previous_statuses:
+                state["recovery_statuses"] = previous_statuses
         if state.get("active"):
             # The previous worker died while holding the slot. Its Search may still be live.
             listed = successful(rest, "requests/running/list", {"collectionName": state["collection"]})
             assert single_node_id(listed) == single_proxy_id and not listed["requests"], listed
+
+        create_recorded = False
+
+        def mark_creating():
+            # Finish local vector allocation before recording a potentially in-flight Create.
+            nonlocal create_recorded
+            shared.save(state)
+            create_recorded = True
+
+        def mark_created():
+            state["recovery"] = "created"
+            shared.save(state)
+
         # Share the collection, but keep the large query payload local to this item.
         try:
-            workload = prepare_rest_search_workload(rest, single_proxy_id, state)
-        except CollectionCreateRejected as error:
-            state["recovery"] = error.phase
-            shared.save(state)
+            workload = prepare_rest_search_workload(
+                rest, single_proxy_id, state, on_creating=mark_creating, on_created=mark_created
+            )
+        except (Exception, pytest.fail.Exception) as error:
+            # Another worker may report the final recovery guard before either
+            # builder reruns. Share diagnostics under the existing workload lock.
+            if state["ready"]:
+                raise
+            # This builder may be the final attempt, with no later recovery guard.
+            include_recovery_failures(error, state)
+            if not create_recorded:
+                if recovered_state is not None:
+                    # No new Create was sent. Keep the old generation's diagnostics for the next worker.
+                    try:
+                        shared.save(recovered_state)
+                    except OSError:
+                        logging.warning("Failed to persist REST recovery history for %s", recovered_state["collection"])
+                raise
+            detail = setup_failure(error)
+            if detail and detail not in previous_setup:
+                state["setup_failures"] = [*previous_setup, detail]
+            if isinstance(error, CollectionCreateRejected):
+                state["recovery"] = error.phase
+                if error.phase == "limiter_rejected":
+                    state["recovery_statuses"] = ["Milvus code 1807", *(previous_statuses or [])]
+            elif (
+                isinstance(error, requests.ConnectionError)
+                and "recovery" not in state
+                and connection_failed_before_send(error)
+            ):
+                state["recovery"] = "not_sent"
+                state["recovery_statuses"] = [type(error).__name__, *(previous_statuses or [])]
+            else:
+                if detail:
+                    try:
+                        shared.save(state)
+                    except OSError:
+                        logging.warning("Failed to persist REST setup failure for %s", state["collection"])
+                raise
+            # A rerun can replace both setup reports. Keep only sanitized failure classes.
+            try:
+                shared.save_setup_outcome(state)
+            except OSError as write_error:
+                raise error from write_error
             raise
+        state.pop("recovery_statuses", None)
+        state.pop("setup_failures", None)
+        state.pop("recovery", None)
         state.update(ready=True, active=True)
-        shared.save(state)
+        try:
+            shared.save_setup_outcome(state)
+        except OSError as error:
+            # The workload was never handed out. Keep prior failures on this report only.
+            include_recovery_failures(error, {"setup_failures": previous_setup, "recovery_statuses": previous_statuses})
+            raise
         shared.in_use = True
         try:
             yield workload
         finally:
             shared.in_use = False
-            if shared.state.exists():
+            # Fail-fast cleanup can have persisted a newer terminal verdict.
+            if shared.state.exists() and not shared.stopping.exists():
                 state["active"] = False
                 shared.save(state)
 
@@ -683,7 +1296,7 @@ def drop_owned_resource(
             sleep(min(0.5, max(0, deadline - monotonic())))
         uncertain = False
         if phase == "confirm":
-            raise RuntimeError(f"Collection {resource} still exists after acknowledged Drop")
+            raise CleanupStopped(f"Collection {resource} still exists after acknowledged Drop")
         if pending:
             # A lost reply can precede the original Drop becoming visible.
             sleep(0.5)
@@ -699,38 +1312,6 @@ def drop_owned_resource(
             mark_recovery_drop("dropped")
             assert not lookup(10), "Previous REST collection was not confirmed absent"
 
-    def transient(error):
-        if isinstance(error, requests.HTTPError):
-            return error.response is not None and error.response.status_code in (502, 503, 504)
-        if isinstance(error, MilvusException):
-            code = error.code
-            # HTTP 1807 also wraps quota denials. Only retry the rate limiter's transient rejection.
-            if code == 1807:
-                return isinstance(error.message, str) and error.message.startswith(
-                    "request is rejected by limiter, error: request is rejected by grpc RateLimiter middleware, "
-                    "please retry later: rate limit exceeded[rate="
-                )
-            # REST omits the legacy status and retry flag. Only accept the exact readiness responses.
-            if code == 1:
-                return (
-                    isinstance(error.message, str)
-                    and re.fullmatch(
-                        r"(?:state code: (?:Initializing|Abnormal|StandBy|Stopping): )?service not ready", error.message
-                    )
-                    is not None
-                )
-            return code in (2, 10001)
-        return isinstance(
-            error,
-            (
-                requests.Timeout,
-                requests.ConnectionError,
-                requests.exceptions.ChunkedEncodingError,
-                TimeoutError,
-                ConnectionError,
-            ),
-        )
-
     # Bound recovery independently at lookup, Drop and confirmation.
     retried = Counter()
     first_error = None
@@ -739,24 +1320,51 @@ def drop_owned_resource(
             attempt()
             break
         except Exception as error:
-            if not transient(error) or retried[phase] >= 2:
-                if first_error is not None and mark_recovery_drop is None:
+            if not is_transient_cleanup_error(error) or retried[phase] >= 2:
+                if first_error is not None:
+                    if mark_recovery_drop is not None:
+                        # Preserve the final recovery decision and the failure that triggered reconciliation.
+                        raise error from first_error
                     raise first_error from error
                 raise
             if first_error is None:
                 first_error = error
+            else:
+                # Keep intermediate verdicts for JUnit without retaining their tracebacks.
+                statuses = vars(first_error).setdefault("_cleanup_statuses", [])
+                status = _single_cleanup_error_summary(error)
+                if status != _single_cleanup_error_summary(first_error) and status not in statuses:
+                    statuses.append(status)
+                    if hasattr(first_error, "add_note"):
+                        first_error.add_note(f"Additional cleanup failure: {status}")
             retried[phase] += 1
             logging.warning("Rechecking REST cleanup after transient %s failure for %s", phase, resource)
             sleep(0.1 * retried[phase])
     if on_cleaned is not None:
         # A recovered RPC error still fails the test, but no Drop remains pending.
-        on_cleaned()
+        try:
+            on_cleaned()
+        except OSError as error:
+            if first_error is not None:
+                raise error from first_error
+            raise
     if first_error is not None and mark_recovery_drop is None:
         raise first_error
+    # A successful reconciliation can still precede a failed rebuild.
+    return cleanup_error_statuses(first_error)
 
 
 def drop_rest_collection(
-    rest, collection, owner, *, uncertain, mark_recovery_drop=None, phase=None, create_deadline=None, on_cleaned=None
+    rest,
+    collection,
+    owner,
+    *,
+    uncertain,
+    mark_recovery_drop=None,
+    phase=None,
+    create_deadline=None,
+    on_cleaned=None,
+    on_owned=None,
 ):
     filters = {"collectionName": collection}
 
@@ -772,9 +1380,11 @@ def drop_rest_collection(
             return False
         if info["data"].get("description") != owner:
             raise CleanupStopped(f"Refusing to drop collection {collection} without its test owner marker")
+        if on_owned is not None:
+            on_owned()
         return True
 
-    drop_owned_resource(
+    return drop_owned_resource(
         owned_collection_exists,
         lambda timeout: collection_call("drop", timeout),
         resource=collection,
@@ -787,7 +1397,7 @@ def drop_rest_collection(
     )
 
 
-def prepare_rest_search_workload(rest, node_id, state):
+def prepare_rest_search_workload(rest, node_id, state, *, on_creating, on_created):
     collection = state["collection"]
     filters = {"collectionName": collection}
     generator = np.random.default_rng(1113)
@@ -795,7 +1405,8 @@ def prepare_rest_search_workload(rest, node_id, state):
     batch_size = 5000
     try:
         if not state["ready"]:
-            load_rest_collection(rest, filters, state["owner"], inserted_vectors, batch_size)
+            on_creating()
+            load_rest_collection(rest, filters, state["owner"], inserted_vectors, batch_size, on_created=on_created)
 
         vectors = generator.random((NQ, 128), dtype=np.float32).astype("float64").round(6).tolist()
         probe = np.asarray(vectors[0], dtype=np.float32).astype(np.float64)
@@ -811,7 +1422,7 @@ def prepare_rest_search_workload(rest, node_id, state):
     return filters, node_id, vectors, expected
 
 
-def load_rest_collection(rest, filters, owner, inserted_vectors, batch_size):
+def load_rest_collection(rest, filters, owner, inserted_vectors, batch_size, *, on_created):
     collection = filters["collectionName"]
     try:
         reply = rest(
@@ -834,12 +1445,33 @@ def load_rest_collection(rest, filters, owner, inserted_vectors, batch_size):
             },
             timeout=120,
         )
-        # Only the Create HTTP limiter runs before dispatch. Later writes can fail after creation.
-        if reply["code"] == 102 or (
+        # HTTP Create also builds the index. These schema checks precede both operations.
+        if reply["code"] == 1100:
+            match = re.fullmatch(
+                r"invalid dimension: 128 of field vector\. float vector dimension should be in range 2 ~ "
+                r"([0-9]{1,3}): invalid parameter",
+                reply["message"],
+            )
+            description_limit = re.fullmatch(
+                r"the length of a collection description must not exceed ([-+]?[0-9]{1,18}) bytes: invalid parameter",
+                reply["message"],
+            )
+            if description_limit and len(owner.encode("utf-8")) > int(description_limit[1]):
+                raise CollectionCreateRejected(reply)
+            # The REST schema has two fields and a single vector.
+            if (match and int(match[1]) < 128) or re.fullmatch(
+                r"maximum field's number should be limited to [01]: invalid parameter", reply["message"]
+            ):
+                raise CollectionCreateRejected(reply)
+        # The HTTP limiter runs before dispatch. Both capacity checks precede broadcast
+        # but can follow a coordinator replay, so teardown still verifies ownership.
+        if reply["code"] in (102, 250) or (
             reply["code"] == 1807 and reply["message"].startswith("request is rejected by limiter, error: ")
         ):
             raise CollectionCreateRejected(reply)
         assert reply["code"] == 0, reply
+        # A failed Insert or a worker exit must not turn an acknowledged Create into an unknown one.
+        on_created()
         for start in range(0, len(inserted_vectors), batch_size):
             stop = min(start + batch_size, len(inserted_vectors))
             payload = {
@@ -861,8 +1493,22 @@ def load_rest_collection(rest, filters, owner, inserted_vectors, batch_size):
     successful(rest, "collections/flush", filters, timeout=120)
     successful(rest, "collections/load", filters, timeout=120)
     deadline = monotonic() + 120
-    while successful(rest, "collections/get_load_state", filters)["loadState"] != "LoadStateLoaded":
-        assert monotonic() < deadline, "Collection did not load"
+    while True:
+        status = successful(rest, "collections/get_load_state", filters)
+        state = status["loadState"]
+        progress = status.get("loadProgress")
+        if state == "LoadStateLoaded":
+            assert type(progress) is int and progress == 100, status
+            break
+        if state == "LoadStateLoading":
+            # Proxy reports -1 while its internal progress lookup is unavailable.
+            assert type(progress) is int and -1 <= progress < 100, status
+        else:
+            assert state == "LoadStateNotLoad" and "loadProgress" not in status, status
+        if monotonic() >= deadline:
+            if progress == -1:
+                pytest.fail("Collection did not load: GetLoadingProgress failed")
+            pytest.fail(f"Collection did not load: {state}, progress={progress}")
         sleep(0.5)
 
 
@@ -980,6 +1626,7 @@ def test_rest_search_cancel_lifecycle(rest, rest_search_workload, expected_reque
     assert result["topks"] == [TOPK] and type(result["topks"][0]) is int
     hits = result["data"]
     assert isinstance(hits, list) and len(hits) == TOPK
+    assert all(hit.keys() == {"id", "distance"} for hit in hits), "Unexpected Search fields"
     expected_ids, distances = expected
     assert [hit["id"] for hit in hits] == expected_ids
     assert [hit["distance"] for hit in hits] == pytest.approx(distances, abs=1e-4)
@@ -1038,6 +1685,7 @@ def test_rest_malformed_cancel_batch_preserves_live_request(
         assert canceled["notFound"] == canceled["undetermined"] == [], canceled
         outcome = call.result(timeout=95)
         assert outcome["code"] == 3002 and reason in outcome["message"], search_summary(outcome)
+        assert payload["reason"] not in outcome["message"]
     remaining = records()
     assert not remaining, remaining
 
@@ -1058,8 +1706,12 @@ def test_rest_list_rejects_additional_invalid_filter_types(rest, payload):
 def test_rest_list_live_request_snapshot_and_elapsed_filter(rest, rest_search_workload, expected_request_user):
     # The lifecycle case cancels immediately. Here allow elapsedMs to advance,
     # shortening the interval once only if this Search demonstrably succeeded.
+    request_users = {}
+    missed_reasons = []
     for interval in (0.02, 0.002):
-        if cancel_after_filter_checks(rest, rest_search_workload, expected_request_user, interval):
+        if cancel_after_filter_checks(
+            rest, rest_search_workload, expected_request_user, interval, request_users, missed_reasons
+        ):
             return
     pytest.fail("Search completed normally before the snapshot checks finished on both attempts")
 
@@ -1075,13 +1727,15 @@ def check_completed_search(outcome, vectors):
     try:
         ids = np.empty((nq, TOPK), dtype=np.int64)
         scores = np.empty((nq, TOPK), dtype=np.float64)
+        expected_fields = {"id", "distance"}
         for start in range(0, len(data), TOPK):
             seen = set()
             previous = 0
             for rank, hit in enumerate(data[start : start + TOPK]):
                 assert isinstance(hit, dict), (start, hit)
+                assert hit.keys() == expected_fields, (start, hit.keys())
                 pk = hit["id"]
-                assert isinstance(pk, str) and pk.isascii() and pk.isdecimal(), hit
+                assert isinstance(pk, str) and re.fullmatch(r"0|[1-9][0-9]{0,18}", pk), hit
                 pk = int(pk)
                 assert pk < WORKLOAD_ROWS and pk not in seen, hit
                 seen.add(pk)
@@ -1124,7 +1778,9 @@ def check_completed_search(outcome, vectors):
         ids = scores = stored = norms = block = distances = probes = expected = None
 
 
-def cancel_after_filter_checks(rest, rest_search_workload, expected_request_user, interval):
+def cancel_after_filter_checks(
+    rest, rest_search_workload, expected_request_user, interval, request_users, missed_reasons
+):
     filters, node_id, vectors, _ = rest_search_workload
     trace_id = uuid4().hex
     expr = "id >= 0"
@@ -1153,23 +1809,43 @@ def cancel_after_filter_checks(rest, rest_search_workload, expected_request_user
             assert not remaining, ("Search still registered", remaining)
             check_completed_search(call.result(timeout=2), vectors)
 
+        def check_snapshot(row, previous, previous_begin, previous_end, begin, end):
+            check_live_snapshot(previous, row)
+            assert row["elapsedMs"] <= (end - submitted) * 1000 + 1, row
+            # Each snapshot is taken within its RPC. Pre-registration work cannot extend this interval.
+            delta = row["elapsedMs"] - previous["elapsedMs"]
+            assert (begin - previous_end) * 1000 - 10 <= delta <= (end - previous_begin) * 1000 + 10, (previous, row)
+
+        skew = float(os.getenv("MILVUS_CLOCK_SKEW_MAX_MS", "5000"))
+        assert 0 <= skew <= 60_000
         deadline = monotonic() + 30
-        first = None
+        observed = None
         while monotonic() < deadline:
-            first_begin = monotonic()
+            begin = monotonic()
             rows = records()
-            first_end = monotonic()
-            first_wall_ms = time() * 1000
-            if not rows and first is not None:
+            end = monotonic()
+            wall_ms = time() * 1000
+            if not rows and observed is not None:
                 require_normal_completion()
                 return False
             if rows:
                 row = live_search_row(rows)
-                check_search_identity(
-                    row, filters["collectionName"], node_id, expr, trace_id, expected_request_user, previous=first
-                )
-                first = row
-                if first["state"] == "Running":
+                if observed is None:
+                    check_search_identity(
+                        row, filters["collectionName"], node_id, expr, trace_id, expected_request_user
+                    )
+                    assert row["requestId"] not in request_users, (row, request_users)
+                    # Even an opaque key must identify the same caller on both attempts.
+                    assert all(user == row["user"] for user in request_users.values()), (request_users, row)
+                    request_users[row["requestId"]] = row["user"]
+                    assert row["elapsedMs"] <= (end - submitted) * 1000 + 1, row
+                else:
+                    check_snapshot(row, *observed, begin, end)
+                # Registration starts the clock even if Search completes before we observe Running.
+                assert int(submitted_ms - skew) <= row["startTimeMs"] <= wall_ms + skew, row
+                assert abs(wall_ms - row["startTimeMs"] - row["elapsedMs"]) <= skew + (end - begin) * 1000 + 100, row
+                observed = row, begin, end
+                if row["state"] == "Running":
                     break
             if call.done():
                 require_normal_completion()
@@ -1178,22 +1854,8 @@ def cancel_after_filter_checks(rest, rest_search_workload, expected_request_user
         else:
             pytest.fail("List did not capture a Search in the Running state")
 
+        first, first_begin, first_end = observed
         request_id = first["requestId"]
-        assert first["elapsedMs"] <= (first_end - submitted) * 1000 + 1, first
-        skew = float(os.getenv("MILVUS_CLOCK_SKEW_MAX_MS", "5000"))
-        assert 0 <= skew <= 60_000
-        assert submitted_ms - skew <= first["startTimeMs"] <= first_wall_ms + skew, first
-        assert abs(first_wall_ms - first["startTimeMs"] - first["elapsedMs"]) <= (
-            skew + (first_end - first_begin) * 1000 + 100
-        ), first
-
-        def check_snapshot(row, previous, previous_begin, previous_end, begin, end):
-            check_live_snapshot(previous, row)
-            assert row["elapsedMs"] <= (end - submitted) * 1000 + 1, row
-            # Each snapshot is taken within its RPC. Pre-registration work cannot extend this interval.
-            delta = row["elapsedMs"] - previous["elapsedMs"]
-            assert (begin - previous_end) * 1000 - 10 <= delta <= (end - previous_begin) * 1000 + 10, (previous, row)
-
         sleep(interval)
         next_begin = monotonic()
         matches = records(dbName=first["dbName"], user=first["user"], minElapsedMs=max(1, first["elapsedMs"]))
@@ -1224,6 +1886,7 @@ def cancel_after_filter_checks(rest, rest_search_workload, expected_request_user
             )
             assert single_node_id(missed) == node_id
             assert missed["notFound"] == [request_id] and missed["canceled"] == missed["undetermined"] == [], missed
+            missed_reasons.append(rejected_reason)
         # The same request must survive the negative filters.
         last_begin = monotonic()
         still_running = records(user=first["user"], minElapsedMs=-1)
@@ -1236,7 +1899,7 @@ def cancel_after_filter_checks(rest, rest_search_workload, expected_request_user
         if call.done():
             require_normal_completion()
             return False
-        reason = "reason-start-" + "cancelreason" * 1024 + "-reason-end"
+        reason = f"reason-start-{trace_id}-" + "cancelreason" * 1024 + "-reason-end"
         cancel_begin = monotonic()
         result = successful(
             rest, "requests/running/cancel", {"requestIds": [request_id], "user": first["user"], "reason": reason}
@@ -1245,13 +1908,15 @@ def cancel_after_filter_checks(rest, rest_search_workload, expected_request_user
         assert single_node_id(result) == node_id
         if result["notFound"] == [request_id] and result["canceled"] == result["undetermined"] == []:
             require_normal_completion()
+            missed_reasons.append(reason)
             return False
         canceled = live_search_row(result["canceled"], call)
         check_snapshot(canceled, last, last_begin, last_end, cancel_begin, cancel_end)
         assert result["notFound"] == result["undetermined"] == []
         outcome = call.result(timeout=95)
         assert outcome["code"] == 3002 and reason in outcome["message"], search_summary(outcome)
-        assert rejected_reason not in outcome["message"]
+        for excluded in missed_reasons:
+            assert excluded not in outcome["message"]
     remaining = records()
     assert not remaining, remaining
     return True
@@ -1421,10 +2086,11 @@ def test_rest_exact_running_id_and_task_id_wire_types(rest, rest_search_workload
                 request_id
             )  # A request ID containing digits only in its varying fields may have no case variant.
             require_pending_search(call, "Search completed before wrong-ID Cancel")
+            rejected_reason = f"wrong-id-{uuid4().hex}"
             missed = successful(
                 rest,
                 "requests/running/cancel",
-                {"requestIds": sorted(nonmatching), "reason": f"wrong-id-{uuid4().hex}"},
+                {"requestIds": sorted(nonmatching), "reason": rejected_reason},
             )
             assert single_node_id(missed) == node_id
             assert sorted(missed["notFound"]) == sorted(nonmatching), missed
@@ -1443,6 +2109,7 @@ def test_rest_exact_running_id_and_task_id_wire_types(rest, rest_search_workload
             check_live_snapshot(still_running, canceled)
             outcome = call.result(timeout=95)
             assert outcome["code"] == 3002 and reason in outcome["message"], search_summary(outcome)
+            assert rejected_reason not in outcome["message"]
     finally:
         sdk.close()
     assert not records()
