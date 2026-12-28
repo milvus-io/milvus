@@ -31,6 +31,27 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
+// FormatUnknown marks that at least one column group in a segment had an
+// unrecorded/empty storage format alongside other groups whose formats are
+// known. When every group lacks a recorded format, Statistics.Formats stays
+// empty so V1/V2 segments pay zero overhead; when known and unknown groups
+// coexist (e.g. a legacy segment extended with a Vortex column group),
+// FormatUnknown prevents consumers from treating the partial format list as
+// complete coverage of every column group.
+const FormatUnknown = "unknown"
+
+// BinlogsHaveAnyFormat reports whether any FieldBinlog carries a known
+// non-empty storage format (excluding FormatUnknown), matching the formats
+// collected by BuildStatsFromFieldBinlogs.
+func BinlogsHaveAnyFormat(binlogs []*datapb.FieldBinlog) bool {
+	for _, fb := range binlogs {
+		if fmt := strings.TrimSpace(fb.GetFormat()); fmt != "" && fmt != FormatUnknown {
+			return true
+		}
+	}
+	return false
+}
+
 type quantileEntry struct {
 	tsTo uint64
 	rows int64
@@ -77,6 +98,7 @@ type StatisticsCollector struct {
 	quantileEntries     []quantileEntry
 	columnGroups        map[int64]*datapb.ColumnGroupStatistics
 	formats             map[string]struct{}
+	hasUnknownFormat    bool
 }
 
 // NewStatisticsCollector returns an empty collector.
@@ -96,7 +118,7 @@ func NewStatisticsCollector() *StatisticsCollector {
 // and existing statistics such as quantiles still start with the first new batch.
 func NewStatisticsCollectorFromStats(stats *datapb.Statistics, numRows int64) *StatisticsCollector {
 	if stats == nil {
-		return &StatisticsCollector{unmeasuredPrefix: numRows > 0}
+		return &StatisticsCollector{unmeasuredPrefix: numRows > 0, hasUnknownFormat: numRows > 0}
 	}
 	c := &StatisticsCollector{numRows: numRows}
 	if sizes := stats.GetFieldLogicalSizes(); FieldLogicalSizesCover(sizes, numRows) {
@@ -131,10 +153,19 @@ func NewStatisticsCollectorFromStats(stats *datapb.Statistics, numRows int64) *S
 		}
 	}
 	if fmts := stats.GetFormats(); len(fmts) > 0 {
-		c.formats = make(map[string]struct{}, len(fmts))
 		for _, f := range fmts {
+			if f == "" || f == FormatUnknown {
+				c.hasUnknownFormat = true
+				continue
+			}
+			if c.formats == nil {
+				c.formats = make(map[string]struct{}, len(fmts))
+			}
 			c.formats[f] = struct{}{}
 		}
+	} else if stats.GetInsertBinlogCount() > 0 || stats.GetInsertBinlogSize() > 0 ||
+		len(stats.GetLoadResource().GetColumnGroups()) > 0 || numRows > 0 {
+		c.hasUnknownFormat = true
 	}
 	// Rebuild quantile buckets from the persisted marks: bucket i carries the
 	// rows between the (i-1)th and ith cumulative thresholds, computed the same
@@ -286,11 +317,13 @@ func (c *StatisticsCollector) DigestWithFieldSizes(
 				c.nullCounts[f] += n
 			}
 		}
-		if fmt := strings.TrimSpace(fb.GetFormat()); fmt != "" {
+		if fmt := strings.TrimSpace(fb.GetFormat()); fmt != "" && fmt != FormatUnknown {
 			if c.formats == nil {
 				c.formats = make(map[string]struct{})
 			}
 			c.formats[fmt] = struct{}{}
+		} else {
+			c.hasUnknownFormat = true
 		}
 	}
 	if len(inserts) > 0 {
@@ -397,9 +430,12 @@ func (c *StatisticsCollector) Publish() *datapb.Statistics {
 	}
 	var formats []string
 	if len(c.formats) > 0 {
-		formats = make([]string, 0, len(c.formats))
+		formats = make([]string, 0, len(c.formats)+1)
 		for f := range c.formats {
 			formats = append(formats, f)
+		}
+		if c.hasUnknownFormat {
+			formats = append(formats, FormatUnknown)
 		}
 		slices.Sort(formats)
 	}
@@ -517,12 +553,19 @@ func BuildStatsFromFieldBinlogs(binlogs, statslogs, bm25logs, deltalogs []*datap
 	var tsTo uint64
 	var nullCounts map[int64]int64
 	var formatSet map[string]struct{}
+	hasUnknownFormat := false
 	for _, fb := range binlogs {
-		if fmt := strings.TrimSpace(fb.GetFormat()); fmt != "" {
+		if fmt := strings.TrimSpace(fb.GetFormat()); fmt != "" && fmt != FormatUnknown {
 			if formatSet == nil {
 				formatSet = make(map[string]struct{})
 			}
 			formatSet[fmt] = struct{}{}
+		} else if len(fb.GetBinlogs()) > 0 {
+			// Match StatisticsCollector: empty FieldBinlog placeholders without
+			// binlogs do not mark the segment as having an unknown-format group.
+			// Explicit non-empty formats on empty binlog slices remain collected
+			// for #52388 compatibility.
+			hasUnknownFormat = true
 		}
 		if len(fb.GetBinlogs()) == 0 {
 			continue
@@ -568,9 +611,12 @@ func BuildStatsFromFieldBinlogs(binlogs, statslogs, bm25logs, deltalogs []*datap
 	s.NullCounts = nullCounts
 	s.ValidElementCounts = buildValidElementCounts(binlogs)
 	if len(formatSet) > 0 {
-		formats := make([]string, 0, len(formatSet))
+		formats := make([]string, 0, len(formatSet)+1)
 		for f := range formatSet {
 			formats = append(formats, f)
+		}
+		if hasUnknownFormat {
+			formats = append(formats, FormatUnknown)
 		}
 		slices.Sort(formats)
 		s.Formats = formats

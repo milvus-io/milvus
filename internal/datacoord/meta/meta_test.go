@@ -3551,7 +3551,7 @@ func TestV3CompactionAndL0RetryDedupNormalization(t *testing.T) {
 				Field2StatslogPaths: []*datapb.FieldBinlog{mkBinlog(100, 12, 50, 64)},
 				Bm25Logs:            []*datapb.FieldBinlog{mkBinlog(101, 13, 50, 32)},
 				TextStatsLogs: map[int64]*datapb.TextIndexStats{
-					100: {FieldID: 100, BuildID: 99, Files: []string{"text.bin"}},
+					100: {FieldID: 100, BuildID: 99, Files: []string{"files/insert_log/1/2/202/_stats/text_index.100/text.bin"}},
 				},
 			}},
 		}

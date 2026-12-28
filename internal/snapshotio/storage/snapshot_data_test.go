@@ -5591,6 +5591,57 @@ func TestSnapshotWriterInlineV3MixedRoundTrip(t *testing.T) {
 	require.Nil(t, (*snapshotstorage.SnapshotData)(nil).InlineV3Segments())
 }
 
+func TestSnapshotWriterInlineV3NormalizedEmptyStatsFiles(t *testing.T) {
+	ctx := context.Background()
+	cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+	data := createTestSnapshotData()
+	data.Collection.VirtualChannelNames = []string{"v0"}
+	base := "files/insert_log/100/2/44"
+	normalized := &datapb.SegmentDescription{
+		SegmentId: 44, PartitionId: 2, SegmentLevel: datapb.SegmentLevel_L2,
+		ChannelName: "v0", NumOfRows: 256, CommitTimestamp: 5000, IsSorted: true,
+		StartPosition:    &msgpb.MsgPosition{ChannelName: "v0", Timestamp: 22},
+		DmlPosition:      &msgpb.MsgPosition{ChannelName: "v0", Timestamp: 30},
+		StorageVersion:   storage.StorageV3,
+		ManifestPath:     packed.MarshalManifestPath(base, 5),
+		ManifestHasIndex: proto.Bool(true),
+		TextIndexFiles: map[int64]*datapb.TextIndexStats{
+			11: {FieldID: 11, BuildID: 501, Version: 1},
+		},
+		JsonKeyIndexFiles: map[int64]*datapb.JsonKeyStats{
+			9: {FieldID: 9, BuildID: 502, Version: 1, JsonKeyStatsDataFormat: 3},
+		},
+	}
+	data.Segments = []*datapb.SegmentDescription{normalized}
+	data.SegmentIDs = []int64{44}
+
+	metadataPath, err := snapshotstorage.NewSnapshotWriter(cm, snapshotstorage.WithInlineV3Metadata(true)).Save(ctx, data)
+	require.NoError(t, err)
+
+	metadata := readSnapshotMetadataForTest(t, cm, metadataPath)
+	require.EqualValues(t, 6, metadata.GetFormatVersion())
+	require.Empty(t, metadata.GetManifestList(), "normalized committed V3 segment must inline without emitting external Avro manifests")
+	require.Len(t, metadata.GetStoragev2ManifestList(), 1)
+	entry := metadata.GetStoragev2ManifestList()[0]
+	require.NotNil(t, entry.GetSegmentMeta())
+	require.Equal(t, map[int64]int64{11: 501}, entry.GetSegmentMeta().GetTextIndexBuildIds())
+	require.Equal(t, map[int64]int64{9: 502}, entry.GetSegmentMeta().GetJsonKeyIndexBuildIds())
+
+	dir, _ := snapshotstorage.GetSnapshotPaths(cm.RootPath(), 100, 1)
+	exists, err := cm.Exist(ctx, snapshotstorage.GetSegmentManifestPath(dir, 44))
+	require.NoError(t, err)
+	require.False(t, exists)
+
+	got, err := snapshotstorage.NewSnapshotReader(cm).ReadSnapshot(ctx, metadataPath, true)
+	require.NoError(t, err)
+	require.Empty(t, got.SegmentManifestPaths)
+	require.Len(t, got.Segments, 1)
+	require.EqualValues(t, 501, got.Segments[0].GetTextIndexFiles()[11].GetBuildID())
+	require.Empty(t, got.Segments[0].GetTextIndexFiles()[11].GetFiles())
+	require.EqualValues(t, 502, got.Segments[0].GetJsonKeyIndexFiles()[9].GetBuildID())
+	require.Empty(t, got.Segments[0].GetJsonKeyIndexFiles()[9].GetFiles())
+}
+
 func TestSnapshotWriterInlineV3Fallback(t *testing.T) {
 	const base = "files/insert_log/100/1/42"
 	cases := []struct {
@@ -5614,16 +5665,25 @@ func TestSnapshotWriterInlineV3Fallback(t *testing.T) {
 			s.IndexFiles = []*indexpb.IndexFilePathInfo{{BuildID: 77, IndexStorePathVersion: indexpb.IndexStorePathVersion_INDEX_STORE_PATH_VERSION_SEGMENT_ROOTED}}
 		}},
 		{"legacy text stats", true, func(s *datapb.SegmentDescription) {
-			s.TextIndexFiles = map[int64]*datapb.TextIndexStats{1: {Files: []string{"files/text_log/index"}}}
+			s.TextIndexFiles = map[int64]*datapb.TextIndexStats{1: {BuildID: 99, Files: []string{"files/text_log/index"}}}
 		}},
-		{"empty text stats files", true, func(s *datapb.SegmentDescription) {
-			s.TextIndexFiles = map[int64]*datapb.TextIndexStats{1: {FieldID: 1, BuildID: 99}}
+		{"empty text stats files without build id", true, func(s *datapb.SegmentDescription) {
+			s.TextIndexFiles = map[int64]*datapb.TextIndexStats{1: {FieldID: 1}}
+		}},
+		{"blank text stats file entry", true, func(s *datapb.SegmentDescription) {
+			s.TextIndexFiles = map[int64]*datapb.TextIndexStats{1: {FieldID: 1, BuildID: 99, Files: []string{""}}}
 		}},
 		{"legacy json stats", true, func(s *datapb.SegmentDescription) {
-			s.JsonKeyIndexFiles = map[int64]*datapb.JsonKeyStats{2: {Files: []string{"files/json_stats/keys"}}}
+			s.JsonKeyIndexFiles = map[int64]*datapb.JsonKeyStats{2: {BuildID: 99, Files: []string{"files/json_stats/keys"}}}
+		}},
+		{"empty json stats files without build id", true, func(s *datapb.SegmentDescription) {
+			s.JsonKeyIndexFiles = map[int64]*datapb.JsonKeyStats{2: {FieldID: 2}}
 		}},
 		{"stats from other segment", true, func(s *datapb.SegmentDescription) {
-			s.TextIndexFiles = map[int64]*datapb.TextIndexStats{1: {Files: []string{base + "0/_stats/text_index.1/key"}}}
+			s.TextIndexFiles = map[int64]*datapb.TextIndexStats{1: {BuildID: 99, Files: []string{base + "0/_stats/text_index.1/key"}}}
+		}},
+		{"json stats from other segment", true, func(s *datapb.SegmentDescription) {
+			s.JsonKeyIndexFiles = map[int64]*datapb.JsonKeyStats{2: {BuildID: 99, Files: []string{base + "0/_stats/json_stats.2/key"}}}
 		}},
 		{"compactTo deltas", true, func(s *datapb.SegmentDescription) { s.Deltalogs = []*datapb.FieldBinlog{{FieldID: 2}} }},
 		{"explicit statslogs", true, func(s *datapb.SegmentDescription) { s.Statslogs = []*datapb.FieldBinlog{{FieldID: 2}} }},

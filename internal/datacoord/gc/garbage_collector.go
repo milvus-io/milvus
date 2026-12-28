@@ -49,6 +49,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
+	"github.com/milvus-io/milvus/pkg/v3/storagev2"
 	"github.com/milvus-io/milvus/pkg/v3/util/conc"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/hardware"
@@ -2871,11 +2872,7 @@ func (gc *GarbageCollector) RecycleUnusedAnalyzeFiles(ctx context.Context, signa
 }
 
 func isV3ManifestSegment(info *meta.SegmentInfo) bool {
-	if info.GetStorageVersion() != storage.StorageV3 || info.GetManifestPath() == "" {
-		return false
-	}
-	base, version, err := packed.UnmarshalManifestPath(info.GetManifestPath())
-	return err == nil && strings.TrimSpace(base) != "" && version > packed.ManifestEarliest
+	return info.GetStorageVersion() == storage.StorageV3 && storagev2.HasCommittedManifestPath(info.GetManifestPath())
 }
 
 // The three stats families have different layouts but share the same

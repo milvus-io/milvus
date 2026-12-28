@@ -590,12 +590,12 @@ func TestBuildStatsFromFieldBinlogs_Formats(t *testing.T) {
 		}, nil, nil, nil)
 		assert.Equal(t, []string{"lance", "parquet"}, s.GetFormats())
 	})
-	t.Run("empty format ignored", func(t *testing.T) {
+	t.Run("empty format with known format preserves unknown marker", func(t *testing.T) {
 		s := BuildStatsFromFieldBinlogs([]*datapb.FieldBinlog{
 			{FieldID: 0, Format: "", Binlogs: []*datapb.Binlog{{MemorySize: 100}}},
 			{FieldID: 1, Format: "parquet", Binlogs: []*datapb.Binlog{{MemorySize: 200}}},
 		}, nil, nil, nil)
-		assert.Equal(t, []string{"parquet"}, s.GetFormats())
+		assert.Equal(t, []string{"parquet", FormatUnknown}, s.GetFormats())
 	})
 	t.Run("no format at all", func(t *testing.T) {
 		s := BuildStatsFromFieldBinlogs([]*datapb.FieldBinlog{
@@ -648,6 +648,81 @@ func TestStatisticsCollector_FormatsDigestPublishCloneRestore(t *testing.T) {
 	// Restore accumulates new formats
 	restored.Digest(fb3, nil, 0, 30, 21, 30)
 	assert.Equal(t, []string{"lance", "orc", "parquet"}, restored.Publish().GetFormats())
+}
+
+func TestStatisticsCollector_PartialFormatsPreservesUnknownMarker(t *testing.T) {
+	t.Run("empty format group plus known format group emits unknown marker", func(t *testing.T) {
+		c := NewStatisticsCollector()
+		c.Digest(map[int64]*datapb.FieldBinlog{
+			0: {FieldID: 0, Format: "", Binlogs: []*datapb.Binlog{{MemorySize: 100, EntriesNum: 10}}},
+		}, nil, 0, 10, 1, 10)
+		assert.Empty(t, c.Publish().GetFormats(), "all-unknown groups keep Formats empty")
+
+		c.Digest(map[int64]*datapb.FieldBinlog{
+			1: {FieldID: 1, Format: "vortex", Binlogs: []*datapb.Binlog{{MemorySize: 200, EntriesNum: 10}}},
+		}, nil, 0, 10, 11, 20)
+		published := c.Publish()
+		assert.Equal(t, []string{FormatUnknown, "vortex"}, published.GetFormats())
+
+		// Clone and Restore round-trip preserve the unknown marker.
+		assert.Equal(t, []string{FormatUnknown, "vortex"}, c.Clone().Publish().GetFormats())
+		assert.Equal(t, []string{FormatUnknown, "vortex"}, NewStatisticsCollectorFromStats(published, 20).Publish().GetFormats())
+	})
+
+	t.Run("reseeded legacy stats without formats preserves unknown marker when vortex added", func(t *testing.T) {
+		legacy := &datapb.Statistics{InsertBinlogCount: 1, InsertBinlogSize: 100}
+		restored := NewStatisticsCollectorFromStats(legacy, 10)
+		restored.Digest(map[int64]*datapb.FieldBinlog{
+			1: {FieldID: 1, Format: "vortex", Binlogs: []*datapb.Binlog{{MemorySize: 200, EntriesNum: 10}}},
+		}, nil, 0, 10, 11, 20)
+		assert.Equal(t, []string{FormatUnknown, "vortex"}, restored.Publish().GetFormats())
+	})
+
+	t.Run("reseeded nil stats with nonempty rows preserves unknown marker when vortex added", func(t *testing.T) {
+		restored := NewStatisticsCollectorFromStats(nil, 10)
+		restored.Digest(map[int64]*datapb.FieldBinlog{
+			1: {FieldID: 1, Format: "vortex", Binlogs: []*datapb.Binlog{{MemorySize: 200, EntriesNum: 10}}},
+		}, nil, 0, 10, 11, 20)
+		assert.Equal(t, []string{FormatUnknown, "vortex"}, restored.Publish().GetFormats())
+	})
+}
+
+func TestFormatCollection_EmptyFormatlessGroupConsistency(t *testing.T) {
+	t.Run("empty formatless group alongside known format stays pure in both paths", func(t *testing.T) {
+		emptyGroup := &datapb.FieldBinlog{FieldID: 0}
+		vortexGroup := &datapb.FieldBinlog{
+			FieldID: 1,
+			Format:  "vortex",
+			Binlogs: []*datapb.Binlog{{MemorySize: 200, EntriesNum: 10}},
+		}
+
+		fromBinlogs := BuildStatsFromFieldBinlogs([]*datapb.FieldBinlog{emptyGroup, vortexGroup}, nil, nil, nil)
+		assert.Equal(t, []string{"vortex"}, fromBinlogs.GetFormats())
+
+		c := NewStatisticsCollector()
+		c.Digest(map[int64]*datapb.FieldBinlog{0: emptyGroup, 1: vortexGroup}, nil, 0, 10, 1, 10)
+		assert.Equal(t, []string{"vortex"}, c.Publish().GetFormats())
+	})
+
+	t.Run("nonempty formatless group alongside known format emits unknown in both paths", func(t *testing.T) {
+		formatlessGroup := &datapb.FieldBinlog{
+			FieldID: 0,
+			Format:  "",
+			Binlogs: []*datapb.Binlog{{MemorySize: 100, EntriesNum: 10}},
+		}
+		vortexGroup := &datapb.FieldBinlog{
+			FieldID: 1,
+			Format:  "vortex",
+			Binlogs: []*datapb.Binlog{{MemorySize: 200, EntriesNum: 10}},
+		}
+
+		fromBinlogs := BuildStatsFromFieldBinlogs([]*datapb.FieldBinlog{formatlessGroup, vortexGroup}, nil, nil, nil)
+		assert.Equal(t, []string{FormatUnknown, "vortex"}, fromBinlogs.GetFormats())
+
+		c := NewStatisticsCollector()
+		c.Digest(map[int64]*datapb.FieldBinlog{0: formatlessGroup, 1: vortexGroup}, nil, 0, 10, 1, 10)
+		assert.Equal(t, []string{FormatUnknown, "vortex"}, c.Publish().GetFormats())
+	})
 }
 
 func validElementBinlog(groupID int64, members []int64, counts ...map[int64]int64) map[int64]*datapb.FieldBinlog {

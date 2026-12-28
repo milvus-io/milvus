@@ -5367,7 +5367,7 @@ func TestGarbageCollector_V2OrphanStatsSkipsV3Segments(t *testing.T) {
 	mismatchText1 := metautil.BuildTextIndexPrefix(cm.RootPath(), 502, 1, 10, 20, 1003, 100) + "/old.bin"
 	mismatchText2 := metautil.BuildTextIndexPrefix(cm.RootPath(), 503, 1, 10, 20, 1004, 100) + "/old.bin"
 	mismatchText3 := metautil.BuildTextIndexPrefix(cm.RootPath(), 504, 1, 10, 20, 1005, 100) + "/old.bin"
-	historicalFormat1 := fmt.Sprintf("%s/%s/1/legacy/old.bin", cm.RootPath(), common.JSONStatsPath)
+	historicalFormat1 := metautil.BuildJSONKeyStatsPrefix(cm.RootPath(), 1, 605, 1, 10, 20, 1006, 101) + "/old.bin"
 	for _, f := range []string{mismatchText1, mismatchText2, mismatchText3, historicalFormat1} {
 		require.NoError(t, cm.Write(ctx, f, []byte("orphan")))
 	}

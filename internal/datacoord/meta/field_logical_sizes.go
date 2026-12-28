@@ -80,6 +80,24 @@ func (m *Meta) installReportedStats(segment *datapb.SegmentInfo, stats *datapb.S
 		}
 	}
 	segment.Stats = copyStatistics(stats)
+	// Rolling-upgrade backfill: older DataNodes may ship non-nil Stats that
+	// predate LoadResource (pre-8cbb7e0dda9) or Formats (pre-6b0e121e939) while
+	// still sending full Binlogs. Derive those missing fields onto the copied
+	// Stats before catalog persistence and V3 metacache normalization discard
+	// runtime Binlogs.
+	if segment.Stats != nil && len(segment.GetBinlogs()) > 0 {
+		needLoadResource := len(segment.Stats.GetLoadResource().GetColumnGroups()) == 0
+		needFormats := len(segment.Stats.GetFormats()) == 0 && storage.BinlogsHaveAnyFormat(segment.GetBinlogs())
+		if needLoadResource || needFormats {
+			rebuilt := storage.BuildStatsFromFieldBinlogs(segment.GetBinlogs(), nil, nil, nil)
+			if needLoadResource {
+				segment.Stats.LoadResource = rebuilt.GetLoadResource()
+			}
+			if needFormats {
+				segment.Stats.Formats = rebuilt.GetFormats()
+			}
+		}
+	}
 	bindFieldLogicalSizes(segment)
 	return nil
 }

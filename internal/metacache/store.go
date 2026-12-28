@@ -389,6 +389,9 @@ func segFormatLabel(seg *datapb.SegmentInfo) string {
 	if len(formats) > 1 {
 		return segFormatMixed
 	}
+	if formats[0] == "" || formats[0] == storage.FormatUnknown {
+		return segFormatUnknown
+	}
 	return formats[0]
 }
 
@@ -907,6 +910,8 @@ func (s *metaStore) normalizeCollectionSegments(ctx context.Context, collectionI
 	vchannels := vchannelsOf(coll)
 	var prunable map[int64]struct{}
 	prunableLoaded := false
+	var preserveCollBinlogs bool
+	preserveLoaded := false
 	for j, segment := range segments {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -922,7 +927,14 @@ func (s *metaStore) normalizeCollectionSegments(ctx context.Context, collectionI
 		if !prunableLoaded && len(segment.GetStats().GetNullCounts()) > 0 {
 			prunable, prunableLoaded = s.prunableFieldsOf(collectionID, coll), true
 		}
-		normalizeWith(segment, vchannels, prunable, preserveV3Binlogs(segment, coll), false)
+		preserveBinlogs := true
+		if qualifiesForV3BinlogClear(segment) {
+			if !preserveLoaded {
+				preserveCollBinlogs, preserveLoaded = preserveCollectionV3Binlogs(coll), true
+			}
+			preserveBinlogs = preserveCollBinlogs
+		}
+		normalizeWith(segment, vchannels, prunable, preserveBinlogs, false)
 	}
 	return segments, nil
 }

@@ -49,7 +49,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
 	"github.com/milvus-io/milvus/pkg/v3/util/indexparams"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
-	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/retry"
 )
 
@@ -944,6 +943,280 @@ func (s *indexTaskSuite) TestPrepareJobRequestUsesNullableStructArrayParentForSu
 	s.True(req.GetField().GetNullable())
 	s.False(childField.GetNullable())
 	s.NotSame(childField, req.GetField())
+}
+
+func (s *indexTaskSuite) TestPrepareJobRequestSynthesizesArrayOfVectorInsertLogsForCommittedV3() {
+	const (
+		dim        = 128
+		numRows    = int64(10000)
+		readBytes  = int64(256 << 20)
+		fieldBytes = int64(512 << 20)
+	)
+	base := fmt.Sprintf("/local/v3/insert_log/%d/%d/%d", s.collID, s.partID, s.segID)
+	committedManifest := packed.MarshalManifestPath(base, 1)
+	uncommittedManifest := packed.MarshalManifestPath(base, packed.ManifestEarliest)
+
+	logicalSizeStats := func(payload uint64, loadResourceBytes int64) *datapb.Statistics {
+		stats := &datapb.Statistics{
+			FieldLogicalSizes: &datapb.FieldLogicalSizes{
+				Version:  storage.FieldLogicalSizeVersion,
+				RowCount: numRows,
+				Fields: map[int64]*datapb.FieldLogicalSize{
+					s.fieldID: {PayloadBytes: payload},
+				},
+			},
+		}
+		if loadResourceBytes > 0 {
+			stats.LoadResource = &datapb.LoadResourceStatistics{
+				ColumnGroups: []*datapb.ColumnGroupStatistics{
+					{GroupId: s.fieldID, FieldIds: []int64{s.fieldID}, MemorySize: loadResourceBytes},
+				},
+			}
+		}
+		return stats
+	}
+
+	existingBinlogs := []*datapb.FieldBinlog{{
+		FieldID: s.fieldID,
+		Binlogs: []*datapb.Binlog{{LogID: 42, MemorySize: 12345}},
+	}}
+
+	tests := []struct {
+		name               string
+		dataType           schemapb.DataType
+		segment            *datapb.SegmentInfo
+		expectedReadBasis  int64
+		expectedFieldSize  int64
+		expectedInsertLogs []*datapb.FieldBinlog
+	}{
+		{
+			name:     "committed V3 ArrayOfVector empty binlogs prefers readBasis over fieldSize",
+			dataType: schemapb.DataType_ArrayOfVector,
+			segment: &datapb.SegmentInfo{
+				ID:                        s.segID,
+				CollectionID:              s.collID,
+				PartitionID:               s.partID,
+				NumOfRows:                 numRows,
+				Level:                     datapb.SegmentLevel_L1,
+				StorageVersion:            storage.StorageV3,
+				ManifestPath:              committedManifest,
+				FieldLogicalSizesManifest: committedManifest,
+				Stats:                     logicalSizeStats(uint64(readBytes), fieldBytes),
+			},
+			expectedReadBasis: readBytes,
+			expectedFieldSize: fieldBytes,
+			expectedInsertLogs: []*datapb.FieldBinlog{{
+				FieldID: s.fieldID,
+				Binlogs: []*datapb.Binlog{{MemorySize: readBytes}},
+			}},
+		},
+		{
+			name:     "committed V3 ArrayOfVector empty binlogs falls back to fieldSize when readBasis is zero",
+			dataType: schemapb.DataType_ArrayOfVector,
+			segment: &datapb.SegmentInfo{
+				ID:                        s.segID,
+				CollectionID:              s.collID,
+				PartitionID:               s.partID,
+				NumOfRows:                 numRows,
+				Level:                     datapb.SegmentLevel_L1,
+				StorageVersion:            storage.StorageV3,
+				ManifestPath:              committedManifest,
+				FieldLogicalSizesManifest: committedManifest,
+				Stats:                     logicalSizeStats(0, fieldBytes),
+			},
+			expectedReadBasis: 0,
+			expectedFieldSize: fieldBytes,
+			expectedInsertLogs: []*datapb.FieldBinlog{{
+				FieldID: s.fieldID,
+				Binlogs: []*datapb.Binlog{{MemorySize: fieldBytes}},
+			}},
+		},
+		{
+			name:     "uncommitted V3 manifest does not synthesize insertLogs",
+			dataType: schemapb.DataType_ArrayOfVector,
+			segment: &datapb.SegmentInfo{
+				ID:             s.segID,
+				CollectionID:   s.collID,
+				PartitionID:    s.partID,
+				NumOfRows:      numRows,
+				Level:          datapb.SegmentLevel_L1,
+				StorageVersion: storage.StorageV3,
+				ManifestPath:   uncommittedManifest,
+				Stats: &datapb.Statistics{
+					LoadResource: &datapb.LoadResourceStatistics{
+						ColumnGroups: []*datapb.ColumnGroupStatistics{
+							{GroupId: s.fieldID, FieldIds: []int64{s.fieldID}, MemorySize: fieldBytes},
+						},
+					},
+				},
+			},
+			expectedReadBasis:  fieldBytes,
+			expectedFieldSize:  fieldBytes,
+			expectedInsertLogs: nil,
+		},
+		{
+			name:     "V3 empty manifest does not synthesize insertLogs",
+			dataType: schemapb.DataType_ArrayOfVector,
+			segment: &datapb.SegmentInfo{
+				ID:             s.segID,
+				CollectionID:   s.collID,
+				PartitionID:    s.partID,
+				NumOfRows:      numRows,
+				Level:          datapb.SegmentLevel_L1,
+				StorageVersion: storage.StorageV3,
+				ManifestPath:   "",
+				Stats: &datapb.Statistics{
+					LoadResource: &datapb.LoadResourceStatistics{
+						ColumnGroups: []*datapb.ColumnGroupStatistics{
+							{GroupId: s.fieldID, FieldIds: []int64{s.fieldID}, MemorySize: fieldBytes},
+						},
+					},
+				},
+			},
+			expectedReadBasis:  fieldBytes,
+			expectedFieldSize:  fieldBytes,
+			expectedInsertLogs: nil,
+		},
+		{
+			name:     "non-V3 segment with manifest does not synthesize insertLogs",
+			dataType: schemapb.DataType_ArrayOfVector,
+			segment: &datapb.SegmentInfo{
+				ID:             s.segID,
+				CollectionID:   s.collID,
+				PartitionID:    s.partID,
+				NumOfRows:      numRows,
+				Level:          datapb.SegmentLevel_L1,
+				StorageVersion: storage.StorageV2,
+				ManifestPath:   committedManifest,
+				Stats: &datapb.Statistics{
+					LoadResource: &datapb.LoadResourceStatistics{
+						ColumnGroups: []*datapb.ColumnGroupStatistics{
+							{GroupId: s.fieldID, FieldIds: []int64{s.fieldID}, MemorySize: fieldBytes},
+						},
+					},
+				},
+			},
+			expectedReadBasis:  fieldBytes,
+			expectedFieldSize:  fieldBytes,
+			expectedInsertLogs: nil,
+		},
+		{
+			name:     "non-ArrayOfVector field does not synthesize insertLogs",
+			dataType: schemapb.DataType_FloatVector,
+			segment: &datapb.SegmentInfo{
+				ID:                        s.segID,
+				CollectionID:              s.collID,
+				PartitionID:               s.partID,
+				NumOfRows:                 numRows,
+				Level:                     datapb.SegmentLevel_L1,
+				StorageVersion:            storage.StorageV3,
+				ManifestPath:              committedManifest,
+				FieldLogicalSizesManifest: committedManifest,
+				Stats:                     logicalSizeStats(uint64(readBytes), fieldBytes),
+			},
+			expectedReadBasis:  readBytes,
+			expectedFieldSize:  fieldBytes,
+			expectedInsertLogs: nil,
+		},
+		{
+			name:     "non-empty insertLogs keeps original binlogs unchanged",
+			dataType: schemapb.DataType_ArrayOfVector,
+			segment: &datapb.SegmentInfo{
+				ID:                        s.segID,
+				CollectionID:              s.collID,
+				PartitionID:               s.partID,
+				NumOfRows:                 numRows,
+				Level:                     datapb.SegmentLevel_L1,
+				StorageVersion:            storage.StorageV3,
+				ManifestPath:              committedManifest,
+				FieldLogicalSizesManifest: committedManifest,
+				Binlogs:                   existingBinlogs,
+				Stats:                     logicalSizeStats(uint64(readBytes), fieldBytes),
+			},
+			expectedReadBasis:  readBytes,
+			expectedFieldSize:  12345,
+			expectedInsertLogs: existingBinlogs,
+		},
+		{
+			name:     "zero readBasis and zero fieldSize does not synthesize zero-size binlog",
+			dataType: schemapb.DataType_ArrayOfVector,
+			segment: &datapb.SegmentInfo{
+				ID:                        s.segID,
+				CollectionID:              s.collID,
+				PartitionID:               s.partID,
+				NumOfRows:                 numRows,
+				Level:                     datapb.SegmentLevel_L1,
+				StorageVersion:            storage.StorageV3,
+				ManifestPath:              committedManifest,
+				FieldLogicalSizesManifest: committedManifest,
+				Stats:                     logicalSizeStats(0, 0),
+			},
+			expectedReadBasis:  0,
+			expectedFieldSize:  0,
+			expectedInsertLogs: nil,
+		},
+	}
+
+	for _, tc := range tests {
+		s.Run(tc.name, func() {
+			catalog := catalogmocks.NewGenericCatalog(s.T())
+			mt := &meta.Meta{MetaStore: metacache.NewMetaStore(nil)}
+			im := createIndexMetaWithSegment(catalog, s.collID, s.partID, s.segID, s.indexID, s.fieldID, s.taskID)
+			mt.IndexCatalog = im
+			segIndex, ok := im.SegmentBuildInfo.Get(s.taskID)
+			s.Require().True(ok)
+			segIndex.NumRows = numRows
+
+			field := &schemapb.FieldSchema{
+				Name:       "vec",
+				FieldID:    s.fieldID,
+				DataType:   tc.dataType,
+				TypeParams: []*commonpb.KeyValuePair{{Key: common.DimKey, Value: fmt.Sprintf("%d", dim)}},
+			}
+			if tc.dataType == schemapb.DataType_ArrayOfVector {
+				field.ElementType = schemapb.DataType_FloatVector
+			}
+
+			handler := meta.NewNMockHandler(s.T())
+			handler.EXPECT().GetCollection(mock.Anything, s.collID).Return(&meta.CollectionInfo{
+				ID:         s.collID,
+				Schema:     &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{field}},
+				Partitions: []int64{s.partID},
+			}, nil)
+			cm := mocks.NewChunkManager(s.T())
+			cm.EXPECT().RootPath().Return("root")
+
+			it := NewIndexBuildTask(segIndex, 1, mt, im, handler, cm, NewIndexEngineVersionManager())
+			req, err := it.prepareJobRequest(
+				context.Background(),
+				meta.NewSegmentInfo(tc.segment),
+				segIndex,
+				[]*commonpb.KeyValuePair{
+					{Key: common.IndexTypeKey, Value: "DISKANN"},
+					{Key: common.MetricTypeKey, Value: "MAX_SIM_COSINE"},
+				},
+				"DISKANN",
+			)
+			s.Require().NoError(err)
+			s.Equal(tc.expectedReadBasis, req.GetReadBasisBytes())
+			s.Equal(tc.expectedFieldSize, req.GetFieldSize())
+			if tc.expectedInsertLogs == nil {
+				s.Empty(req.GetInsertLogs())
+			} else {
+				s.Require().Len(req.GetInsertLogs(), len(tc.expectedInsertLogs))
+				for i, want := range tc.expectedInsertLogs {
+					got := req.GetInsertLogs()[i]
+					s.Equal(want.GetFieldID(), got.GetFieldID())
+					s.Require().Len(got.GetBinlogs(), len(want.GetBinlogs()))
+					for j, wantBinlog := range want.GetBinlogs() {
+						s.Equal(wantBinlog.GetMemorySize(), got.GetBinlogs()[j].GetMemorySize())
+						s.Equal(wantBinlog.GetLogPath(), got.GetBinlogs()[j].GetLogPath())
+						s.Equal(wantBinlog.GetLogID(), got.GetBinlogs()[j].GetLogID())
+					}
+				}
+			}
+		})
+	}
 }
 
 func (s *indexTaskSuite) TestQueryTaskOnWorker() {
@@ -2014,6 +2287,7 @@ func TestVectorArrayNonElementNullableThresholdAfterV3Normalization(t *testing.T
 		name               string
 		nullable           bool
 		isSorted           bool
+		omitBinlogs        bool
 		numRows            int64
 		stats              *datapb.Statistics
 		wantVectorCount    int64
@@ -2106,9 +2380,10 @@ func TestVectorArrayNonElementNullableThresholdAfterV3Normalization(t *testing.T
 			expectCreateIndex:  true,
 		},
 		{
-			name:     "unknown count with no LoadResource groups falls back to manifestBacked and dispatches CreateIndex",
-			nullable: false,
-			numRows:  10,
+			name:        "unknown count with no LoadResource groups falls back to manifestBacked and dispatches CreateIndex",
+			nullable:    false,
+			omitBinlogs: true,
+			numRows:     10,
 			stats: &datapb.Statistics{
 				InsertBinlogCount: 1,
 			},
@@ -2142,12 +2417,14 @@ func TestVectorArrayNonElementNullableThresholdAfterV3Normalization(t *testing.T
 				StorageVersion: storage.StorageV3,
 				ManifestPath:   manifest,
 				SchemaVersion:  1,
-				Binlogs: []*datapb.FieldBinlog{{
+				Stats:          tc.stats,
+			}
+			if !tc.omitBinlogs {
+				published.Binlogs = []*datapb.FieldBinlog{{
 					FieldID:     fieldID,
 					ChildFields: []int64{fieldID},
 					Binlogs:     []*datapb.Binlog{{LogID: 1, EntriesNum: tc.numRows, MemorySize: tinyMemBytes}},
-				}},
-				Stats: tc.stats,
+				}}
 			}
 			ms.PutSegment(published)
 			cached, ok := ms.GetSegment(segID)
@@ -2202,127 +2479,6 @@ func TestVectorArrayNonElementNullableThresholdAfterV3Normalization(t *testing.T
 			}
 		})
 	}
-}
-
-func TestIndexBuildTask_V3ArrayOfVectorDiskANNCarriesFieldSizeAndCompatInsertLogs(t *testing.T) {
-	paramtable.Init()
-	const (
-		collID    = int64(10)
-		partID    = int64(20)
-		segID     = int64(300)
-		fieldID   = int64(103)
-		indexID   = int64(400)
-		buildID   = int64(500)
-		groupSize = int64(64 << 20)
-	)
-	manifest := packed.MarshalManifestPath("files/insert_log/10/20/300", 1)
-	vecArrayField := &schemapb.FieldSchema{
-		FieldID:     fieldID,
-		Name:        "clips[clip_embedding1]",
-		DataType:    schemapb.DataType_ArrayOfVector,
-		ElementType: schemapb.DataType_FloatVector,
-		TypeParams: []*commonpb.KeyValuePair{
-			{Key: common.DimKey, Value: "128"},
-		},
-	}
-	schema := &schemapb.CollectionSchema{
-		Name: "struct_diskann_test",
-		Fields: []*schemapb.FieldSchema{
-			{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
-		},
-		StructArrayFields: []*schemapb.StructArrayFieldSchema{
-			{
-				FieldID: 102,
-				Name:    "clips",
-				Fields:  []*schemapb.FieldSchema{vecArrayField},
-			},
-		},
-	}
-
-	ms := metacache.NewMetaStore(nil)
-	ms.PutCollection(&meta.CollectionInfo{
-		ID:         collID,
-		Schema:     schema,
-		Partitions: []int64{partID},
-	})
-	ms.PutSegment(&datapb.SegmentInfo{
-		ID:             segID,
-		CollectionID:   collID,
-		PartitionID:    partID,
-		InsertChannel:  "ch1",
-		NumOfRows:      3000,
-		MaxRowNum:      3000,
-		State:          commonpb.SegmentState_Flushed,
-		Level:          datapb.SegmentLevel_L2,
-		IsSorted:       true,
-		StorageVersion: storage.StorageV3,
-		ManifestPath:   manifest,
-		Binlogs: []*datapb.FieldBinlog{{
-			FieldID:     fieldID,
-			ChildFields: []int64{fieldID},
-			Binlogs:     []*datapb.Binlog{{LogID: 1, EntriesNum: 3000, MemorySize: groupSize}},
-		}},
-		Stats: &datapb.Statistics{
-			InsertBinlogCount:  1,
-			InsertBinlogSize:   groupSize,
-			ValidElementCounts: map[int64]int64{fieldID: 9000},
-			LoadResource: &datapb.LoadResourceStatistics{
-				ColumnGroups: []*datapb.ColumnGroupStatistics{{
-					GroupId:    fieldID,
-					FieldIds:   []int64{fieldID},
-					MemorySize: groupSize,
-				}},
-			},
-		},
-	})
-
-	cached, ok := ms.GetSegment(segID)
-	require.True(t, ok)
-	require.Empty(t, cached.GetBinlogs(), "real metacache normalization must clear V3 Binlogs")
-
-	catalog := catalogmocks.NewGenericCatalog(t)
-	catalog.EXPECT().Update(mock.Anything, catalogmocks.SaveOf(metastore.SegmentIndexType)).Return(nil).Maybe()
-	mt := &meta.Meta{
-		MetaStore: ms,
-		Segments:  meta.NewSegmentsInfo(ms),
-	}
-	im := createIndexMetaWithSegment(catalog, collID, partID, segID, indexID, fieldID, buildID)
-	mt.IndexCatalog = im
-	im.Indexes[collID][indexID].IndexParams = []*commonpb.KeyValuePair{
-		{Key: common.IndexTypeKey, Value: "DISKANN"},
-		{Key: common.MetricTypeKey, Value: "MAX_SIM_COSINE"},
-	}
-	segIndex, ok := im.SegmentBuildInfo.Get(buildID)
-	require.True(t, ok)
-	segIndex.NumRows = 3000
-
-	handler := meta.NewNMockHandler(t)
-	handler.EXPECT().GetCollection(mock.Anything, collID).Return(&meta.CollectionInfo{
-		ID:         collID,
-		Schema:     schema,
-		Partitions: []int64{partID},
-	}, nil).Maybe()
-	cm := mocks.NewChunkManager(t)
-	cm.EXPECT().RootPath().Return("root").Maybe()
-
-	var capturedReq *workerpb.CreateJobRequest
-	cluster := session.NewMockCluster(t)
-	cluster.EXPECT().CreateIndex(mock.Anything, mock.Anything, mock.Anything).RunAndReturn(
-		func(_ int64, req *workerpb.CreateJobRequest, _ taskcommon.Resource) error {
-			capturedReq = req
-			return nil
-		},
-	).Times(1)
-
-	it := NewIndexBuildTask(segIndex, 1, mt, im, handler, cm, NewIndexEngineVersionManager())
-	it.CreateTaskOnWorker(1, cluster, it.GetTaskResource())
-	require.Equal(t, indexpb.JobState_JobStateInProgress, indexpb.JobState(it.IndexState))
-	require.NotNil(t, capturedReq)
-	require.Equal(t, groupSize, capturedReq.GetFieldSize())
-	require.Len(t, capturedReq.GetInsertLogs(), 1)
-	require.Equal(t, fieldID, capturedReq.GetInsertLogs()[0].GetFieldID())
-	require.Len(t, capturedReq.GetInsertLogs()[0].GetBinlogs(), 1)
-	require.Equal(t, groupSize, capturedReq.GetInsertLogs()[0].GetBinlogs()[0].GetMemorySize())
 }
 
 func (s *indexTaskSuite) TestPrepareJobRequestDiskANNSearchCachePrecedence() {
@@ -2384,6 +2540,132 @@ func (s *indexTaskSuite) TestPrepareJobRequestDiskANNSearchCachePrecedence() {
 			val, err := GetIndexParam(req.GetIndexParams(), indexparams.SearchCacheBudgetRatioKey)
 			s.Require().NoError(err)
 			s.Equal(tc.want, val)
+		})
+	}
+}
+
+func TestPrepareJobRequestArrayOfVectorDiskANNEndToEndAfterMetacacheNormalization(t *testing.T) {
+	const (
+		collID    = int64(10)
+		partID    = int64(20)
+		segID     = int64(300)
+		fieldID   = int64(103)
+		indexID   = int64(400)
+		buildID   = int64(500)
+		readBytes = int64(256 << 20)
+		groupSize = int64(512 << 20)
+	)
+	manifest := packed.MarshalManifestPath("files/insert_log/10/20/300", 1)
+	vecArrayField := &schemapb.FieldSchema{
+		FieldID:     fieldID,
+		Name:        "clips[clip_embedding1]",
+		DataType:    schemapb.DataType_ArrayOfVector,
+		ElementType: schemapb.DataType_FloatVector,
+		TypeParams:  []*commonpb.KeyValuePair{{Key: common.DimKey, Value: "128"}},
+	}
+	schema := &schemapb.CollectionSchema{
+		Name:   "struct_diskann_e2e",
+		Fields: []*schemapb.FieldSchema{{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true}},
+		StructArrayFields: []*schemapb.StructArrayFieldSchema{{
+			FieldID: 102,
+			Name:    "clips",
+			Fields:  []*schemapb.FieldSchema{vecArrayField},
+		}},
+	}
+
+	// Publish through real metacache.PutSegment with Binlogs + complete V3 Stats,
+	// confirming real normalization clears Binlogs before index job dispatch.
+	ms := metacache.NewMetaStore(nil)
+	ms.PutCollection(&meta.CollectionInfo{ID: collID, Schema: schema, Partitions: []int64{partID}})
+	ms.PutSegment(&datapb.SegmentInfo{
+		ID:                        segID,
+		CollectionID:              collID,
+		PartitionID:               partID,
+		InsertChannel:             "ch1",
+		NumOfRows:                 3000,
+		MaxRowNum:                 3000,
+		State:                     commonpb.SegmentState_Flushed,
+		Level:                     datapb.SegmentLevel_L2,
+		IsSorted:                  true,
+		StorageVersion:            storage.StorageV3,
+		ManifestPath:              manifest,
+		FieldLogicalSizesManifest: manifest,
+		Binlogs: []*datapb.FieldBinlog{{
+			FieldID:     fieldID,
+			ChildFields: []int64{fieldID},
+			Format:      "parquet",
+			Binlogs:     []*datapb.Binlog{{LogID: 1, EntriesNum: 3000, MemorySize: groupSize}},
+		}},
+		Stats: &datapb.Statistics{
+			InsertBinlogCount:  1,
+			InsertBinlogSize:   groupSize,
+			Formats:            []string{"parquet"},
+			ValidElementCounts: map[int64]int64{fieldID: 9000},
+			FieldLogicalSizes: &datapb.FieldLogicalSizes{
+				Version:  storage.FieldLogicalSizeVersion,
+				RowCount: 3000,
+				Fields:   map[int64]*datapb.FieldLogicalSize{fieldID: {PayloadBytes: uint64(readBytes)}},
+			},
+			LoadResource: &datapb.LoadResourceStatistics{
+				ColumnGroups: []*datapb.ColumnGroupStatistics{{
+					GroupId:    fieldID,
+					FieldIds:   []int64{fieldID},
+					MemorySize: groupSize,
+				}},
+			},
+		},
+	})
+	cached, ok := ms.GetSegment(segID)
+	require.True(t, ok)
+	require.Empty(t, cached.GetBinlogs(), "real metacache normalization must clear V3 Binlogs")
+
+	catalog := catalogmocks.NewGenericCatalog(t)
+	catalog.EXPECT().Update(mock.Anything, catalogmocks.SaveOf(metastore.SegmentIndexType)).Return(nil).Maybe()
+	mt := &meta.Meta{MetaStore: ms, Segments: meta.NewSegmentsInfo(ms)}
+	im := createIndexMetaWithSegment(catalog, collID, partID, segID, indexID, fieldID, buildID)
+	mt.IndexCatalog = im
+	im.Indexes[collID][indexID].IndexParams = []*commonpb.KeyValuePair{
+		{Key: common.IndexTypeKey, Value: "DISKANN"},
+		{Key: common.MetricTypeKey, Value: "MAX_SIM_COSINE"},
+	}
+	segIndex, ok := im.SegmentBuildInfo.Get(buildID)
+	require.True(t, ok)
+	segIndex.NumRows = 3000
+
+	handler := meta.NewNMockHandler(t)
+	handler.EXPECT().GetCollection(mock.Anything, collID).Return(&meta.CollectionInfo{
+		ID: collID, Schema: schema, Partitions: []int64{partID},
+	}, nil).Maybe()
+	cm := mocks.NewChunkManager(t)
+	cm.EXPECT().RootPath().Return("root").Maybe()
+
+	it := NewIndexBuildTask(segIndex, 1, mt, im, handler, cm, NewIndexEngineVersionManager())
+	req, err := it.prepareJobRequest(context.Background(), meta.NewSegmentInfo(cached), segIndex, im.Indexes[collID][indexID].IndexParams, "DISKANN")
+	require.NoError(t, err)
+	require.Equal(t, readBytes, req.GetReadBasisBytes())
+	require.Equal(t, groupSize, req.GetFieldSize())
+	require.Len(t, req.GetInsertLogs(), 1)
+	require.Equal(t, fieldID, req.GetInsertLogs()[0].GetFieldID())
+	require.Equal(t, readBytes, req.GetInsertLogs()[0].GetBinlogs()[0].GetMemorySize())
+
+	// Verify both mixed-version (old DataNode reading InsertLogs) and post-restart
+	// (ReadBasisBytes > FieldSize) derive identical positive DISKANN budgets.
+	for _, tc := range []struct {
+		name string
+		size int64
+	}{
+		{"old-datanode-insert-logs", req.GetInsertLogs()[0].GetBinlogs()[0].GetMemorySize()},
+		{"new-datanode-read-basis", req.GetReadBasisBytes()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			params := map[string]string{
+				indexparams.PQCodeBudgetRatioKey:      "0.125",
+				indexparams.NumBuildThreadRatioKey:    "1.0",
+				indexparams.SearchCacheBudgetRatioKey: "0.10",
+			}
+			require.NoError(t, indexparams.SetDiskIndexBuildParams(params, tc.size))
+			require.Equal(t, "0.031250", params[indexparams.PQCodeBudgetKey])
+			require.Equal(t, "0.025000", params[indexparams.SearchCacheBudgetKey])
 		})
 	}
 }

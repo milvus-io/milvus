@@ -1884,6 +1884,7 @@ func UpdateManifestVersion(segmentID int64, manifestVersion int64) UpdateOperato
 		segment.ManifestPath = packed.MarshalManifestPath(basePath, manifestVersion)
 		// This external V3 pointer advance contains no changed-column list.
 		ClearFieldLogicalSizes(segment.SegmentInfo)
+		markSegmentFormatsUnknown(segment)
 		return true
 	}
 }

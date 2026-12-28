@@ -63,11 +63,19 @@ var SegmentType = RegisterModelType(ModelType{
 		if !isV3Segment(segment) {
 			segmentutil.ReCalcRowCount(segment, record)
 		}
-		if isV3ManifestSegment(segment) {
-			clearV3StatsFiles(record)
-		} else {
-			metautil.ExtractTextLogFilenames(record.GetTextStatsLogs())
-			metautil.ExtractJSONKeyStatsRelativePaths(record.GetJsonKeyStats())
+		hasTextFiles := hasTextStatsFiles(record.GetTextStatsLogs())
+		hasJSONFiles := hasJSONKeyStatsFiles(record.GetJsonKeyStats())
+		if hasTextFiles || hasJSONFiles {
+			if basePath, ok := committedV3ManifestBasePath(segment); ok {
+				clearV3ManifestOwnedStatsFiles(record, basePath)
+			} else {
+				if hasTextFiles {
+					metautil.ExtractTextLogFilenames(record.GetTextStatsLogs())
+				}
+				if hasJSONFiles {
+					metautil.ExtractJSONKeyStatsRelativePaths(record.GetJsonKeyStats())
+				}
+			}
 		}
 		value, err := proto.Marshal(record)
 		if err != nil {
@@ -80,13 +88,15 @@ var SegmentType = RegisterModelType(ModelType{
 		if err := proto.Unmarshal(value, segment); err != nil {
 			return nil, merr.WrapErrDataIntegrity(err, "failed to unmarshal datapb.SegmentInfo")
 		}
-		if isV3ManifestSegment(segment) {
-			clearV3StatsFiles(segment)
-		} else {
-			// JsonKeyStats.Files stay relative; callers rebuild full paths with
-			// the segment's base path. Text log paths need the chunk manager
-			// root: ListSegments rebuilds them.
-			metautil.ExtractJSONKeyStatsRelativePaths(segment.GetJsonKeyStats())
+		if hasTextStatsFiles(segment.GetTextStatsLogs()) || hasJSONKeyStatsFiles(segment.GetJsonKeyStats()) {
+			if basePath, ok := committedV3ManifestBasePath(segment); ok {
+				clearV3ManifestOwnedStatsFiles(segment, basePath)
+			} else {
+				// JsonKeyStats.Files stay relative; callers rebuild full paths with
+				// the segment's base path. Text log paths need the chunk manager
+				// root: ListSegments rebuilds them.
+				metautil.ExtractJSONKeyStatsRelativePaths(segment.GetJsonKeyStats())
+			}
 		}
 		return segment, nil
 	},
@@ -96,28 +106,71 @@ func isV3Segment(segment *datapb.SegmentInfo) bool {
 	return segment.GetManifestPath() != ""
 }
 
-// isV3ManifestSegment reports whether segment carries a committed V3 manifest
-// revision (non-empty base_path and ver > ManifestEarliest) whose stats files
-// are manifest-owned and cleaned by V3 prefix GC (matching metacache and GC).
-func isV3ManifestSegment(segment *datapb.SegmentInfo) bool {
-	if segment.GetStorageVersion() != storage.StorageV3 || segment.GetManifestPath() == "" {
-		return false
+// committedV3ManifestBasePath returns the committed V3 manifest base path when
+// segment carries StorageV3 and a valid committed revision (non-blank base_path
+// and ver > ManifestEarliest), matching metacache and GC ownership checks.
+func committedV3ManifestBasePath(segment *datapb.SegmentInfo) (string, bool) {
+	if segment.GetStorageVersion() != storage.StorageV3 {
+		return "", false
 	}
-	base, version, err := storagev2.UnmarshalManifestPath(segment.GetManifestPath())
-	return err == nil && strings.TrimSpace(base) != "" && version > storagev2.ManifestEarliest
+	return storagev2.CommittedManifestBasePath(segment.GetManifestPath())
 }
 
-// clearV3StatsFiles drops unused file-path slices from V3 TextStatsLogs and
-// JsonKeyStats while keeping maps and scalar metadata intact for rolling
-// upgrades and rollbacks.
-func clearV3StatsFiles(segment *datapb.SegmentInfo) {
-	for _, stats := range segment.GetTextStatsLogs() {
-		if stats != nil {
+// isV3ManifestSegment reports whether segment carries a committed V3 manifest
+// revision (non-blank base_path and ver > ManifestEarliest) whose stats files
+// are manifest-owned and cleaned by V3 prefix GC (matching metacache and GC).
+func isV3ManifestSegment(segment *datapb.SegmentInfo) bool {
+	_, ok := committedV3ManifestBasePath(segment)
+	return ok
+}
+
+func hasTextStatsFiles(logs map[int64]*datapb.TextIndexStats) bool {
+	for _, stats := range logs {
+		if len(stats.GetFiles()) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func hasJSONKeyStatsFiles(logs map[int64]*datapb.JsonKeyStats) bool {
+	for _, stats := range logs {
+		if len(stats.GetFiles()) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func bareTextStatsEntries(logs map[int64]*datapb.TextIndexStats) map[int64]*datapb.TextIndexStats {
+	var bare map[int64]*datapb.TextIndexStats
+	for fieldID, stats := range logs {
+		for _, f := range stats.GetFiles() {
+			if f != "" && !strings.ContainsRune(f, '/') {
+				if bare == nil {
+					bare = make(map[int64]*datapb.TextIndexStats)
+				}
+				bare[fieldID] = stats
+				break
+			}
+		}
+	}
+	return bare
+}
+
+// clearV3ManifestOwnedStatsFiles drops unused file-path slices from V3
+// TextStatsLogs and JsonKeyStats entries whose paths are manifest-owned (under
+// <basePath>/_stats/ or clean V3-relative names), while preserving legacy
+// external non-manifest paths so snapshot writers fall back to Avro instead of
+// dropping external references.
+func clearV3ManifestOwnedStatsFiles(segment *datapb.SegmentInfo, basePath string) {
+	for fieldID, stats := range segment.GetTextStatsLogs() {
+		if stats != nil && storagev2.IsManifestOwnedStatsFiles(basePath, storagev2.TextIndexStatPrefix, fieldID, stats.GetFiles()) {
 			stats.Files = nil
 		}
 	}
-	for _, stats := range segment.GetJsonKeyStats() {
-		if stats != nil {
+	for fieldID, stats := range segment.GetJsonKeyStats() {
+		if stats != nil && storagev2.IsManifestOwnedStatsFiles(basePath, storagev2.JSONKeyStatPrefix, fieldID, stats.GetFiles()) {
 			stats.Files = nil
 		}
 	}
@@ -400,11 +453,18 @@ func ListSegments(ctx context.Context, c GenericCatalog, collectionID int64, roo
 				return nil, err
 			}
 		}
-		if !isV3ManifestSegment(segment) {
-			// Restore full paths for text index logs (compatible with old
-			// versions).
-			metautil.BuildTextLogPaths(rootPath, segment.GetCollectionID(), segment.GetPartitionID(), segment.GetID(),
-				segment.GetTextStatsLogs())
+		if hasTextStatsFiles(segment.GetTextStatsLogs()) {
+			if !isV3ManifestSegment(segment) {
+				// Restore full paths for text index logs (compatible with old
+				// versions).
+				metautil.BuildTextLogPaths(rootPath, segment.GetCollectionID(), segment.GetPartitionID(), segment.GetID(),
+					segment.GetTextStatsLogs())
+			} else if bareOnly := bareTextStatsEntries(segment.GetTextStatsLogs()); len(bareOnly) > 0 {
+				// Expand legacy baseline-encoded bare basenames preserved by
+				// Unmarshal back to their full text_log/... paths so
+				// normalizeWith and CanInlineV3Segment preserve Avro fallback.
+				metautil.BuildTextLogPaths(rootPath, segment.GetCollectionID(), segment.GetPartitionID(), segment.GetID(), bareOnly)
+			}
 		}
 	}
 	return segments, nil

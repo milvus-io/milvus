@@ -18,6 +18,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"path"
+	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
@@ -32,6 +34,10 @@ const (
 	ManifestFileNameSuffix = ".avro"
 	// ManifestEarliest points to the earliest version (empty), used when writing a new segment.
 	ManifestEarliest int64 = 0
+	// TextIndexStatPrefix is the manifest _stats subdirectory prefix for text index files.
+	TextIndexStatPrefix = "text_index."
+	// JSONKeyStatPrefix is the manifest _stats subdirectory prefix for JSON key stats files.
+	JSONKeyStatPrefix = "json_stats."
 )
 
 type ManifestJSON struct {
@@ -75,6 +81,122 @@ func UnmarshalManifestPath(descriptor string) (string, int64, error) {
 		return "", 0, err
 	}
 	return value.BasePath, value.ManifestVersion, nil
+}
+
+// CommittedManifestBasePath parses descriptor and returns its non-blank base
+// path when it references a committed revision (ver > ManifestEarliest).
+// ManifestEarliest (0), negative selectors, blank base paths, and malformed
+// descriptors return ("", false).
+func CommittedManifestBasePath(descriptor string) (string, bool) {
+	if descriptor == "" {
+		return "", false
+	}
+	base, version, err := UnmarshalManifestPath(descriptor)
+	if err != nil || strings.TrimSpace(base) == "" || version <= ManifestEarliest {
+		return "", false
+	}
+	return base, true
+}
+
+// HasCommittedManifestPath reports whether descriptor is a valid manifest
+// descriptor referencing a committed revision (non-blank base_path and
+// ver > ManifestEarliest). ManifestEarliest (0), negative selectors, blank
+// base paths, and malformed descriptors return false.
+func HasCommittedManifestPath(descriptor string) bool {
+	_, ok := CommittedManifestBasePath(descriptor)
+	return ok
+}
+
+// IsManifestOwnedStatsFiles reports whether every path in files belongs to the
+// committed V3 segment's manifest-owned stats directory
+// (`<basePath>/_stats/<statPrefix><fieldID>/...`).
+//
+// For JSON key stats (`JSONKeyStatPrefix`), clean V3-relative paths (such as
+// `meta.json` or `shared_key_index/0`, which BuildJSONKeyStatsBasePath always
+// resolves under `<basePath>/_stats/json_stats.<fieldID>/` for manifest-backed
+// segments) are also manifest-owned.
+//
+// For text index stats (`TextIndexStatPrefix`), bare basenames without `/` are
+// NOT treated as manifest-owned because legacy KV records written by
+// metautil.ExtractTextLogFilenames compress external `text_log/...` paths to
+// bare basenames that ListSegments must expand back via BuildTextLogPaths.
+// Live/new V3 text stats carry full paths under `<basePath>/_stats/text_index.<fieldID>/`.
+func IsManifestOwnedStatsFiles(basePath, statPrefix string, fieldID int64, files []string) bool {
+	if len(files) == 0 || strings.TrimSpace(basePath) == "" {
+		return false
+	}
+	trimmedBase := strings.TrimRight(basePath, "/")
+	dir := trimmedBase + "/_stats/" + statPrefix + strconv.FormatInt(fieldID, 10) + "/"
+	allowRelative := statPrefix == JSONKeyStatPrefix
+	baseFirstSeg := firstPathSegment(trimmedBase)
+
+	for _, file := range files {
+		if file == "" {
+			return false
+		}
+		if strings.HasPrefix(file, dir) {
+			rel := file[len(dir):]
+			if rel == "" || hasParentTraversal(rel) {
+				return false
+			}
+			continue
+		}
+		if !allowRelative || !isV3RelativeStatsFile(file, baseFirstSeg) {
+			return false
+		}
+	}
+	return true
+}
+
+func firstPathSegment(p string) string {
+	if p == "" || strings.HasPrefix(p, "/") {
+		return ""
+	}
+	seg, _, _ := strings.Cut(p, "/")
+	return seg
+}
+
+func hasParentTraversal(rel string) bool {
+	for rest := rel; ; {
+		seg, after, found := strings.Cut(rest, "/")
+		if seg == "" || seg == "." || seg == ".." {
+			return true
+		}
+		if !found {
+			return false
+		}
+		rest = after
+	}
+}
+
+func isV3RelativeStatsFile(file, baseFirstSeg string) bool {
+	if strings.HasPrefix(file, "/") || strings.Contains(file, "://") {
+		return false
+	}
+	if !strings.ContainsRune(file, '/') {
+		return file != "." && file != ".."
+	}
+	first := ""
+	for rest := file; ; {
+		seg, after, found := strings.Cut(rest, "/")
+		if first == "" {
+			first = seg
+		}
+		if seg == "" || seg == "." || seg == ".." {
+			return false
+		}
+		if seg == "_stats" || seg == "json_key_index" || slices.Contains(common.InternalStorageRootSegments, seg) {
+			return false
+		}
+		if !found {
+			break
+		}
+		rest = after
+	}
+	if baseFirstSeg != "" && first == baseFirstSeg {
+		return false
+	}
+	return true
 }
 
 // ManifestObjectPath preserves the literal base key, including repeated separators.

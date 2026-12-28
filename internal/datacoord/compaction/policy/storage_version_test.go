@@ -604,6 +604,47 @@ func (s *StorageVersionUpgradePolicySuite) TestSegmentColumnGroupFormatsAllEqual
 		},
 		"vortex",
 	))
+	// Partial / unknown-format summaries must NOT suppress format compaction.
+	s.False(segmentColumnGroupFormatsAllEqual(
+		&meta.SegmentInfo{
+			SegmentInfo: &datapb.SegmentInfo{
+				ID:             113,
+				CollectionID:   collID,
+				StorageVersion: storage.StorageV3,
+				ManifestPath:   `{"ver":1,"base_path":"files/insert_log/100/10/113"}`,
+				Stats:          &datapb.Statistics{Formats: []string{storage.FormatUnknown, "vortex"}},
+			},
+		},
+		"vortex",
+	))
+	s.False(segmentColumnGroupFormatsAllEqual(
+		&meta.SegmentInfo{
+			SegmentInfo: &datapb.SegmentInfo{
+				ID:             114,
+				CollectionID:   collID,
+				StorageVersion: storage.StorageV3,
+				ManifestPath:   `{"ver":1,"base_path":"files/insert_log/100/10/114"}`,
+				Stats:          &datapb.Statistics{Formats: []string{storage.FormatUnknown}},
+			},
+		},
+		storage.FormatUnknown,
+	))
+	s.False(segmentColumnGroupFormatsAllEqual(
+		&meta.SegmentInfo{
+			SegmentInfo: &datapb.SegmentInfo{
+				ID:             115,
+				CollectionID:   collID,
+				StorageVersion: storage.StorageV3,
+				ManifestPath:   `{"ver":1,"base_path":"files/insert_log/100/10/115"}`,
+				Stats: storage.BuildStatsFromFieldBinlogs([]*datapb.FieldBinlog{
+					{FieldID: 0, Format: "", Binlogs: []*datapb.Binlog{{MemorySize: 100}}},
+					{FieldID: 1, Format: "vortex", Binlogs: []*datapb.Binlog{{MemorySize: 200}}},
+				}, nil, nil, nil),
+			},
+		},
+		"vortex",
+	))
+
 	// Empty Stats.Formats falls back to Binlogs.
 	s.True(segmentColumnGroupFormatsAllEqual(
 		&meta.SegmentInfo{
@@ -698,6 +739,218 @@ func (s *StorageVersionUpgradePolicySuite) TestTriggerFormatRefreshNoInfiniteLoo
 	mixView, ok := views[0].(*MixSegmentView)
 	s.Require().True(ok)
 	s.Equal(int64(202), mixView.GetSegmentsView()[0].ID)
+}
+
+func (s *StorageVersionUpgradePolicySuite) TestTriggerFormatRefreshOldEmptyStatsDeltaAndConverges() {
+	ctx := context.Background()
+	collID := int64(100)
+
+	paramtable.Get().Save(paramtable.Get().DataCoordCfg.StorageVersionCompactionEnabled.Key, "false")
+	paramtable.Get().Save(paramtable.Get().DataCoordCfg.StorageFormatCompactionEnabled.Key, "true")
+	paramtable.Get().Save(paramtable.Get().CommonCfg.UseLoonFFI.Key, "true")
+	paramtable.Get().Save(paramtable.Get().DataNodeCfg.StorageFormat.Key, "vortex")
+	defer func() {
+		paramtable.Get().Reset(paramtable.Get().DataCoordCfg.StorageVersionCompactionEnabled.Key)
+		paramtable.Get().Reset(paramtable.Get().DataCoordCfg.StorageFormatCompactionEnabled.Key)
+		paramtable.Get().Reset(paramtable.Get().CommonCfg.UseLoonFFI.Key)
+		paramtable.Get().Reset(paramtable.Get().DataNodeCfg.StorageFormat.Key)
+	}()
+
+	m, _, err := index.NewMemoryMetaWithIndex(s.T())
+	s.Require().NoError(err)
+	coll := &meta.CollectionInfo{ID: collID, Schema: meta.NewTestSchema()}
+	m.AddCollection(coll)
+
+	// Old Flushed V3 segment with NumOfRows > 0 and empty &datapb.Statistics{} (no Binlogs).
+	s.Require().NoError(m.AddSegment(ctx, &meta.SegmentInfo{
+		SegmentInfo: &datapb.SegmentInfo{
+			ID:             210,
+			CollectionID:   collID,
+			PartitionID:    10,
+			InsertChannel:  "ch-1",
+			Level:          datapb.SegmentLevel_L1,
+			State:          commonpb.SegmentState_Flushed,
+			NumOfRows:      1000,
+			StorageVersion: storage.StorageV3,
+			ManifestPath:   `{"ver":1,"base_path":"files/insert_log/100/10/210"}`,
+			Stats:          &datapb.Statistics{},
+		},
+	}))
+
+	// Extend the segment via addStatsDelta with a newly materialized vortex group.
+	result := &datapb.CompactionSegment{
+		SegmentID: 210,
+		NumOfRows: 1000,
+		Stats: &datapb.Statistics{
+			InsertBinlogCount: 1,
+			InsertBinlogSize:  512,
+			Formats:           []string{"vortex"},
+		},
+	}
+	s.Require().NoError(m.UpdateSegmentsInfo(ctx, meta.UpdateBumpSchemaVersionMaterializationOperator(210, coll.Schema, result)))
+	updated := m.GetSegment(ctx, 210)
+	s.Require().NotNil(updated)
+	s.Empty(updated.GetBinlogs())
+	s.Equal([]string{storage.FormatUnknown, "vortex"}, updated.GetStats().GetFormats())
+
+	// Reload into policy meta (Binlogs == nil) and run Round 1.
+	s.handler.EXPECT().GetCollection(mock.Anything, collID).Return(coll, nil)
+	s.mockAlloc.EXPECT().AllocID(mock.Anything).Return(int64(1001), nil).Once()
+	s.setPolicyMeta(collID, coll, map[UniqueID]*meta.SegmentInfo{
+		210: updated.Clone(),
+	})
+	s.Empty(s.policy.meta.GetSegment(ctx, 210).GetBinlogs())
+
+	views, err := s.policy.TriggerOneCollection(ctx, collID, 10)
+	s.NoError(err)
+	s.Require().Len(views, 1)
+	mixView, ok := views[0].(*MixSegmentView)
+	s.Require().True(ok)
+	s.Equal(int64(210), mixView.GetSegmentsView()[0].ID)
+
+	// Round 2: format compaction replaces 210 with pure-vortex segment 211 whose Binlogs are cleared by metacache.
+	s.setPolicyMeta(collID, coll, map[UniqueID]*meta.SegmentInfo{
+		211: meta.NewSegmentInfo(&datapb.SegmentInfo{
+			ID:             211,
+			CollectionID:   collID,
+			PartitionID:    10,
+			InsertChannel:  "ch-1",
+			Level:          datapb.SegmentLevel_L1,
+			State:          commonpb.SegmentState_Flushed,
+			NumOfRows:      1000,
+			StorageVersion: storage.StorageV3,
+			ManifestPath:   `{"ver":1,"base_path":"files/insert_log/100/10/211"}`,
+			Binlogs: []*datapb.FieldBinlog{
+				{FieldID: 0, ChildFields: []int64{100}, Format: "vortex", Binlogs: []*datapb.Binlog{{MemorySize: 4096, EntriesNum: 1000}}},
+			},
+		}),
+	})
+	s.Empty(s.policy.meta.GetSegment(ctx, 211).GetBinlogs())
+	s.Equal([]string{"vortex"}, s.policy.meta.GetSegment(ctx, 211).GetStats().GetFormats())
+
+	views, err = s.policy.TriggerOneCollection(ctx, collID, 10)
+	s.NoError(err)
+	s.Empty(views)
+}
+
+func (s *StorageVersionUpgradePolicySuite) TestTriggerFormatRefreshLegacyNilStatsBumpAndConverges() {
+	ctx := context.Background()
+	collID := int64(100)
+
+	paramtable.Get().Save(paramtable.Get().DataCoordCfg.StorageVersionCompactionEnabled.Key, "false")
+	paramtable.Get().Save(paramtable.Get().DataCoordCfg.StorageFormatCompactionEnabled.Key, "true")
+	paramtable.Get().Save(paramtable.Get().CommonCfg.UseLoonFFI.Key, "true")
+	paramtable.Get().Save(paramtable.Get().DataNodeCfg.StorageFormat.Key, "vortex")
+	defer func() {
+		paramtable.Get().Reset(paramtable.Get().DataCoordCfg.StorageVersionCompactionEnabled.Key)
+		paramtable.Get().Reset(paramtable.Get().DataCoordCfg.StorageFormatCompactionEnabled.Key)
+		paramtable.Get().Reset(paramtable.Get().CommonCfg.UseLoonFFI.Key)
+		paramtable.Get().Reset(paramtable.Get().DataNodeCfg.StorageFormat.Key)
+	}()
+
+	m, _, err := index.NewMemoryMetaWithIndex(s.T())
+	s.Require().NoError(err)
+	coll := &meta.CollectionInfo{ID: collID, Schema: meta.NewTestSchema()}
+	coll.Schema.Version = 2
+	m.AddCollection(coll)
+
+	m1 := `{"ver":1,"base_path":"files/insert_log/100/10/220"}`
+	m2 := `{"ver":2,"base_path":"files/insert_log/100/10/220"}`
+	s.Require().NoError(m.AddSegment(ctx, &meta.SegmentInfo{
+		SegmentInfo: &datapb.SegmentInfo{
+			ID:             220,
+			CollectionID:   collID,
+			PartitionID:    10,
+			InsertChannel:  "ch-1",
+			Level:          datapb.SegmentLevel_L1,
+			State:          commonpb.SegmentState_Flushed,
+			NumOfRows:      1000,
+			StorageVersion: storage.StorageV3,
+			ManifestPath:   m1,
+			SchemaVersion:  1,
+			Stats: &datapb.Statistics{
+				InsertBinlogCount: 1,
+				InsertBinlogSize:  4096,
+				Formats:           []string{"vortex"},
+				LoadResource: &datapb.LoadResourceStatistics{
+					ColumnGroups: []*datapb.ColumnGroupStatistics{
+						{GroupId: 0, FieldIds: []int64{100}, MemorySize: 4096},
+					},
+				},
+			},
+		},
+	}))
+
+	// Legacy v3.0.0 DataNode returns Stats == nil with echoed old vortex group + new parquet group.
+	_, err = m.CompleteCompactionMutation(ctx, &datapb.CompactionTask{
+		PlanID:        701,
+		Type:          datapb.CompactionType_BumpSchemaVersionCompaction,
+		CollectionID:  collID,
+		PartitionID:   10,
+		Channel:       "ch-1",
+		InputSegments: []int64{220},
+		Schema:        coll.Schema,
+	}, &datapb.CompactionPlanResult{
+		PlanID: 701,
+		Type:   datapb.CompactionType_BumpSchemaVersionCompaction,
+		Segments: []*datapb.CompactionSegment{{
+			SegmentID:      220,
+			NumOfRows:      1000,
+			StorageVersion: storage.StorageV3,
+			BaseManifest:   m1,
+			Manifest:       m2,
+			InsertLogs: []*datapb.FieldBinlog{
+				{FieldID: 0, ChildFields: []int64{100}, Format: "vortex", Binlogs: []*datapb.Binlog{{LogID: 1, MemorySize: 4096, EntriesNum: 1000}}},
+				{FieldID: 105, ChildFields: []int64{105}, Format: "parquet", Binlogs: []*datapb.Binlog{{LogID: 2, MemorySize: 2048, EntriesNum: 1000}}},
+			},
+			Stats: nil,
+		}},
+	})
+	s.Require().NoError(err)
+
+	updated := m.GetSegment(ctx, 220)
+	s.Require().NotNil(updated)
+	s.Empty(updated.GetBinlogs())
+	s.Equal([]string{"parquet", "vortex"}, updated.GetStats().GetFormats())
+	s.Len(updated.GetStats().GetLoadResource().GetColumnGroups(), 2)
+
+	// Round 1: policy selects 220 because Formats is ["parquet", "vortex"] != ["vortex"].
+	s.handler.EXPECT().GetCollection(mock.Anything, collID).Return(coll, nil)
+	s.mockAlloc.EXPECT().AllocID(mock.Anything).Return(int64(1002), nil).Once()
+	s.setPolicyMeta(collID, coll, map[UniqueID]*meta.SegmentInfo{
+		220: updated.Clone(),
+	})
+	views, err := s.policy.TriggerOneCollection(ctx, collID, 10)
+	s.NoError(err)
+	s.Require().Len(views, 1)
+	mixView, ok := views[0].(*MixSegmentView)
+	s.Require().True(ok)
+	s.Equal(int64(220), mixView.GetSegmentsView()[0].ID)
+
+	// Round 2: format compaction replaces 220 with pure-vortex segment 221 -> converges.
+	s.setPolicyMeta(collID, coll, map[UniqueID]*meta.SegmentInfo{
+		221: meta.NewSegmentInfo(&datapb.SegmentInfo{
+			ID:             221,
+			CollectionID:   collID,
+			PartitionID:    10,
+			InsertChannel:  "ch-1",
+			Level:          datapb.SegmentLevel_L1,
+			State:          commonpb.SegmentState_Flushed,
+			NumOfRows:      1000,
+			StorageVersion: storage.StorageV3,
+			ManifestPath:   `{"ver":1,"base_path":"files/insert_log/100/10/221"}`,
+			Binlogs: []*datapb.FieldBinlog{
+				{FieldID: 0, ChildFields: []int64{100}, Format: "vortex", Binlogs: []*datapb.Binlog{{MemorySize: 4096, EntriesNum: 1000}}},
+				{FieldID: 105, ChildFields: []int64{105}, Format: "vortex", Binlogs: []*datapb.Binlog{{MemorySize: 2048, EntriesNum: 1000}}},
+			},
+		}),
+	})
+	s.Empty(s.policy.meta.GetSegment(ctx, 221).GetBinlogs())
+	s.Equal([]string{"vortex"}, s.policy.meta.GetSegment(ctx, 221).GetStats().GetFormats())
+
+	views, err = s.policy.TriggerOneCollection(ctx, collID, 10)
+	s.NoError(err)
+	s.Empty(views)
 }
 
 func (s *StorageVersionUpgradePolicySuite) TestTriggerWithCompactingSegment() {

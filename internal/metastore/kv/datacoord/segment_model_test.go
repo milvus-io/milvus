@@ -18,16 +18,20 @@ package datacoord
 
 import (
 	"context"
+	"sync/atomic"
 	"testing"
 
+	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
+	"github.com/milvus-io/milvus/internal/metacache"
 	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	snapshotformat "github.com/milvus-io/milvus/pkg/v3/snapshotio/format"
 	"github.com/milvus-io/milvus/pkg/v3/storagev2"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
@@ -311,7 +315,7 @@ func TestSegmentModelTypes_V3StatsFilesCleared(t *testing.T) {
 		TextStatsLogs: map[int64]*datapb.TextIndexStats{
 			100: {
 				FieldID: 100, BuildID: 10, Version: 2, LogSize: 111, MemorySize: 222, CurrentScalarIndexVersion: 4,
-				Files: []string{"index.bin"},
+				Files: []string{"files/insert_log/2/1/1/_stats/text_index.100/index.bin"},
 			},
 		},
 		JsonKeyStats: map[int64]*datapb.JsonKeyStats{
@@ -357,7 +361,7 @@ func TestSegmentModelTypes_V3StatsFilesCleared(t *testing.T) {
 	assert.EqualValues(t, 10, record.GetTextStatsLogs()[100].GetBuildID())
 	assert.Empty(t, record.GetJsonKeyStats()[101].GetFiles())
 	assert.EqualValues(t, 20, record.GetJsonKeyStats()[101].GetBuildID())
-	assert.Equal(t, []string{"index.bin"}, legacy.GetTextStatsLogs()[100].GetFiles(), "Marshal must not mutate caller segment")
+	assert.Equal(t, []string{"files/insert_log/2/1/1/_stats/text_index.100/index.bin"}, legacy.GetTextStatsLogs()[100].GetFiles(), "Marshal must not mutate caller segment")
 	assert.Equal(t, []string{"files/insert_log/2/1/1/_stats/json_stats.101/shredding_data/data.parquet"}, legacy.GetJsonKeyStats()[101].GetFiles(), "Marshal must not mutate caller segment")
 
 	// Path/version mismatches (non-V3 with ManifestPath, or StorageV3 with empty
@@ -395,4 +399,192 @@ func TestSegmentModelTypes_V3StatsFilesCleared(t *testing.T) {
 			assert.Equal(t, []string{"shredding_data/data.parquet"}, loadedMismatch[0].GetJsonKeyStats()[101].GetFiles())
 		})
 	}
+}
+
+func TestSegmentModelTypes_SkipsManifestDecodeWhenNoStatsFiles(t *testing.T) {
+	ctx := context.Background()
+	kv := newCatalogCompactionTargetMemoryKV()
+	catalog := NewCatalog(kv, "")
+
+	committedManifest := storagev2.MarshalManifestPath("files/insert_log/2/1/99", 1)
+	var decodeCalls atomic.Int32
+	patch := mockey.Mock(storagev2.CommittedManifestBasePath).To(func(desc string) (string, bool) {
+		decodeCalls.Add(1)
+		if desc == committedManifest {
+			return "files/insert_log/2/1/99", true
+		}
+		return "", false
+	}).Build()
+	defer patch.UnPatch()
+
+	seg := &datapb.SegmentInfo{
+		ID: 99, CollectionID: 2, PartitionID: 1, State: commonpb.SegmentState_Flushed,
+		StorageVersion: storage.StorageV3, ManifestPath: committedManifest,
+		TextStatsLogs: map[int64]*datapb.TextIndexStats{
+			100: {FieldID: 100, BuildID: 10, Version: 2},
+		},
+		JsonKeyStats: map[int64]*datapb.JsonKeyStats{
+			101: {FieldID: 101, BuildID: 20, Version: 3, JsonKeyStatsDataFormat: 3},
+		},
+	}
+
+	require.NoError(t, catalog.Update(ctx, metastore.UpdateSegment(seg)))
+	loaded, err := metastore.ListSegments(ctx, catalog, 2, "files")
+	require.NoError(t, err)
+	require.Len(t, loaded, 1)
+	assert.EqualValues(t, 0, decodeCalls.Load(), "V3 segment with no stats Files must skip manifest decode across Marshal, Unmarshal, and ListSegments")
+}
+
+func TestSegmentModelTypes_V3LegacyExternalStatsFilesPreserved(t *testing.T) {
+	ctx := context.Background()
+	kv := newCatalogCompactionTargetMemoryKV()
+	catalog := NewCatalog(kv, "")
+
+	const base = "files/insert_log/2/1/77"
+	committedManifest := storagev2.MarshalManifestPath(base, 2)
+	legacyTextFile := metautil.BuildTextIndexPrefix("files", 10, 2, 2, 1, 77, 100) + "/index.bin"
+	legacyJSONFile := metautil.BuildJSONKeyStatsPrefix("files", 3, 20, 2, 2, 1, 77, 101) + "/meta.json"
+
+	// Contrast: segment 77 carries legacy external non-manifest paths; segment 78 carries manifest-owned paths.
+	legacySeg := &datapb.SegmentInfo{
+		ID: 77, CollectionID: 2, PartitionID: 1, State: commonpb.SegmentState_Flushed,
+		StorageVersion: storage.StorageV3, ManifestPath: committedManifest,
+		TextStatsLogs: map[int64]*datapb.TextIndexStats{
+			100: {FieldID: 100, BuildID: 10, Version: 2, Files: []string{legacyTextFile}},
+		},
+		JsonKeyStats: map[int64]*datapb.JsonKeyStats{
+			101: {FieldID: 101, BuildID: 20, Version: 2, JsonKeyStatsDataFormat: 3, Files: []string{legacyJSONFile}},
+		},
+	}
+	nativeBase := "files/insert_log/2/1/78"
+	nativeManifest := storagev2.MarshalManifestPath(nativeBase, 2)
+	nativeSeg := &datapb.SegmentInfo{
+		ID: 78, CollectionID: 2, PartitionID: 1, State: commonpb.SegmentState_Flushed,
+		StorageVersion: storage.StorageV3, ManifestPath: nativeManifest,
+		TextStatsLogs: map[int64]*datapb.TextIndexStats{
+			100: {FieldID: 100, BuildID: 11, Version: 2, Files: []string{nativeBase + "/_stats/text_index.100/index.bin"}},
+		},
+		JsonKeyStats: map[int64]*datapb.JsonKeyStats{
+			101: {FieldID: 101, BuildID: 21, Version: 2, JsonKeyStatsDataFormat: 3, Files: []string{"shared_key_index/0"}},
+		},
+	}
+
+	require.NoError(t, catalog.Update(ctx, metastore.UpdateSegment(legacySeg), metastore.UpdateSegment(nativeSeg)))
+	loaded, err := metastore.ListSegments(ctx, catalog, 2, "files")
+	require.NoError(t, err)
+	require.Len(t, loaded, 2)
+
+	byID := map[int64]*datapb.SegmentInfo{}
+	for _, s := range loaded {
+		byID[s.GetID()] = s
+	}
+
+	// Legacy external paths survive Marshal/Unmarshal/ListSegments and force Avro fallback in CanInlineV3Segment.
+	require.Equal(t, []string{legacyTextFile}, byID[77].GetTextStatsLogs()[100].GetFiles())
+	require.Equal(t, []string{legacyJSONFile}, byID[77].GetJsonKeyStats()[101].GetFiles())
+	assert.False(t, snapshotformat.CanInlineV3Segment(&datapb.SegmentDescription{
+		SegmentId:         77,
+		StorageVersion:    storage.StorageV3,
+		SegmentLevel:      datapb.SegmentLevel_L1,
+		ManifestPath:      committedManifest,
+		ManifestHasIndex:  proto.Bool(true),
+		TextIndexFiles:    byID[77].GetTextStatsLogs(),
+		JsonKeyIndexFiles: byID[77].GetJsonKeyStats(),
+	}))
+
+	// Manifest-owned paths are cleared to nil and inline cleanly in CanInlineV3Segment.
+	require.Empty(t, byID[78].GetTextStatsLogs()[100].GetFiles())
+	require.Empty(t, byID[78].GetJsonKeyStats()[101].GetFiles())
+	assert.True(t, snapshotformat.CanInlineV3Segment(&datapb.SegmentDescription{
+		SegmentId:         78,
+		StorageVersion:    storage.StorageV3,
+		SegmentLevel:      datapb.SegmentLevel_L1,
+		ManifestPath:      nativeManifest,
+		ManifestHasIndex:  proto.Bool(true),
+		TextIndexFiles:    byID[78].GetTextStatsLogs(),
+		JsonKeyIndexFiles: byID[78].GetJsonKeyStats(),
+	}))
+}
+
+func TestSegmentModelTypes_V3BaselineLegacyBareTextBasenameReloadPreservesAvroFallback(t *testing.T) {
+	ctx := context.Background()
+	kv := newCatalogCompactionTargetMemoryKV()
+	catalog := NewCatalog(kv, "")
+
+	const base = "files/insert_log/2/1/88"
+	committedManifest := storagev2.MarshalManifestPath(base, 3)
+	expectedExpanded := metautil.BuildTextIndexPrefix("files", 10, 2, 2, 1, 88, 100) + "/index.bin"
+
+	// Baseline 964fae3506 persisted external files/text_log/.../index.bin via
+	// ExtractTextLogFilenames as bare basename "index.bin" in KV bytes.
+	baselineKVRecord := &datapb.SegmentInfo{
+		ID: 88, CollectionID: 2, PartitionID: 1, State: commonpb.SegmentState_Flushed,
+		StorageVersion: storage.StorageV3, ManifestPath: committedManifest,
+		TextStatsLogs: map[int64]*datapb.TextIndexStats{
+			100: {FieldID: 100, BuildID: 10, Version: 2, Files: []string{"index.bin"}},
+		},
+		JsonKeyStats: map[int64]*datapb.JsonKeyStats{
+			101: {FieldID: 101, BuildID: 20, Version: 2, JsonKeyStatsDataFormat: 3, Files: []string{"shared_key_index/0"}},
+		},
+	}
+	raw, err := proto.Marshal(baselineKVRecord)
+	require.NoError(t, err)
+	require.NoError(t, kv.Save(ctx, "datacoord-meta/s/2/1/88", string(raw)))
+
+	// Unmarshal must NOT clear bare "index.bin", and ListSegments must expand it
+	// back to files/text_log/10/2/2/1/88/100/index.bin while V3-relative JSON
+	// stats still clear to nil.
+	loaded, err := metastore.ListSegments(ctx, catalog, 2, "files")
+	require.NoError(t, err)
+	require.Len(t, loaded, 1)
+	assert.Equal(t, []string{expectedExpanded}, loaded[0].GetTextStatsLogs()[100].GetFiles())
+	assert.Empty(t, loaded[0].GetJsonKeyStats()[101].GetFiles())
+
+	// Passing through real metacache normalization keeps the expanded external
+	// text path intact, so CanInlineV3Segment rejects inline and falls back to Avro.
+	ms := metacache.NewMetaStore(nil)
+	ms.PutSegment(loaded[0])
+	cached, ok := ms.GetSegment(88)
+	require.True(t, ok)
+	assert.Equal(t, []string{expectedExpanded}, cached.GetTextStatsLogs()[100].GetFiles())
+	assert.False(t, snapshotformat.CanInlineV3Segment(&datapb.SegmentDescription{
+		SegmentId:         88,
+		StorageVersion:    storage.StorageV3,
+		SegmentLevel:      datapb.SegmentLevel_L1,
+		ManifestPath:      committedManifest,
+		ManifestHasIndex:  proto.Bool(true),
+		TextIndexFiles:    cached.GetTextStatsLogs(),
+		JsonKeyIndexFiles: cached.GetJsonKeyStats(),
+	}))
+
+	// Contrast: native V3 manifest-owned path with the same basename clears on
+	// Marshal/reload and inlines cleanly in CanInlineV3Segment.
+	nativeBase := "files/insert_log/2/1/89"
+	nativeManifest := storagev2.MarshalManifestPath(nativeBase, 3)
+	nativeSeg := &datapb.SegmentInfo{
+		ID: 89, CollectionID: 2, PartitionID: 1, State: commonpb.SegmentState_Flushed,
+		StorageVersion: storage.StorageV3, ManifestPath: nativeManifest,
+		TextStatsLogs: map[int64]*datapb.TextIndexStats{
+			100: {FieldID: 100, BuildID: 11, Version: 2, Files: []string{nativeBase + "/_stats/text_index.100/index.bin"}},
+		},
+	}
+	require.NoError(t, catalog.Update(ctx, metastore.UpdateSegment(nativeSeg)))
+	reloaded, err := metastore.ListSegments(ctx, catalog, 2, "files")
+	require.NoError(t, err)
+	var gotNative *datapb.SegmentInfo
+	for _, s := range reloaded {
+		if s.GetID() == 89 {
+			gotNative = s
+		}
+	}
+	require.NotNil(t, gotNative)
+	assert.Empty(t, gotNative.GetTextStatsLogs()[100].GetFiles())
+	assert.True(t, snapshotformat.CanInlineV3Segment(&datapb.SegmentDescription{
+		SegmentId:        89,
+		StorageVersion:   storage.StorageV3,
+		SegmentLevel:     datapb.SegmentLevel_L1,
+		ManifestPath:     nativeManifest,
+		ManifestHasIndex: proto.Bool(true),
+		TextIndexFiles:   gotNative.GetTextStatsLogs(),
+	}))
 }

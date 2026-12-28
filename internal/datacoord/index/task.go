@@ -996,20 +996,21 @@ func (it *indexBuildTask) prepareJobRequest(ctx context.Context, segment *meta.S
 	fieldSize, readBasis := taskresource.IndexFieldSizes(segment, schema, field)
 	insertLogs := segment.GetBinlogs()
 	if len(insertLogs) == 0 && field.GetDataType() == schemapb.DataType_ArrayOfVector {
-		if size := fieldSize; size > 0 || readBasis > 0 {
-			if size <= 0 {
-				size = readBasis
+		if committed, err := meta.HasCommittedManifest(segment); err != nil {
+			log.Warn(ctx, "failed to check committed manifest for array of vector insert logs", mlog.Err(err))
+		} else if committed {
+			// Rolling-upgrade compatibility: an older DataNode computes ArrayOfVector
+			// DISKANN budgets solely from InsertLogs. For a committed V3 segment whose
+			// in-memory Binlogs are empty, carry a size-only entry (without a fake
+			// LogPath); C++ reads exclusively from Manifest when Manifest is non-empty.
+			syntheticSize := readBasis
+			if syntheticSize <= 0 {
+				syntheticSize = fieldSize
 			}
-			if committed, err := meta.HasCommittedManifest(segment); err == nil && committed {
-				// Rolling-upgrade compatibility: older DataNodes derive ArrayOfVector
-				// fieldDataSize (used for DISKANN pq_code_budget_gb and Knowhere
-				// resource params) solely from req.InsertLogs[fieldID].MemorySize.
-				// Manifest-backed C++ builds ignore SegmentInsertFiles when Manifest
-				// is set, so carrying the field size on the outbound request keeps
-				// mixed-version builds working without retaining Binlogs in memory.
+			if syntheticSize > 0 {
 				insertLogs = []*datapb.FieldBinlog{{
 					FieldID: fieldID,
-					Binlogs: []*datapb.Binlog{{MemorySize: size}},
+					Binlogs: []*datapb.Binlog{{MemorySize: syntheticSize}},
 				}}
 			}
 		}

@@ -79,9 +79,17 @@ func segmentColumnGroupFormatsAllEqual(segment *meta.SegmentInfo, targetFormat s
 	// Read persisted Stats.Formats first: V3 segments clear in-memory Binlogs
 	// after normalization and on restart. Use GetStats() directly (read-only)
 	// so we never mutate or recompute Stats on a shared SegmentInfo.
+	// Any empty or FormatUnknown entry indicates incomplete format coverage
+	// (e.g. a legacy segment extended with one column group, or a backfill
+	// without a full stats projection / prebuilt manifest replacement) and
+	// must not suppress format compaction.
+	// Note: compaction policies remain strictly zero-I/O and trust persisted
+	// Stats.Formats; a pre-upgrade segment whose Stats.Formats was already left
+	// single-valued by an older legacy backfill or pre-fix delta is not
+	// re-scanned against object storage here.
 	if formats := segment.GetStats().GetFormats(); len(formats) > 0 {
 		for _, format := range formats {
-			if format != targetFormat {
+			if format == "" || format == storage.FormatUnknown || format != targetFormat {
 				return false
 			}
 		}

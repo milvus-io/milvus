@@ -108,42 +108,20 @@ type columnGroup struct {
 	size   int64
 }
 
-// HasColumnGroups reports whether segment carries per-column-group layout
-// metadata (either in-memory FieldBinlogs or persisted Stats.LoadResource)
-// that EstimateFieldsReadSize can attribute per field.
-func HasColumnGroups(segment *SegmentInfo) bool {
-	return len(segment.GetBinlogs()) > 0 || len(segment.GetStats().GetLoadResource().GetColumnGroups()) > 0
-}
-
 // segmentColumnGroups returns the column groups of a segment, keyed by every
-// field they hold. When in-memory Binlogs are empty (e.g. normalized or
-// recovered manifest-backed V3 segments), it falls back to
-// Stats.LoadResource.ColumnGroups.
+// field they hold.
 func segmentColumnGroups(segment *SegmentInfo) map[int64]*columnGroup {
 	groups := make(map[int64]*columnGroup)
-	if binlogs := segment.GetBinlogs(); len(binlogs) > 0 {
-		for _, fieldBinlog := range binlogs {
-			fields := fieldBinlog.GetChildFields()
-			if len(fields) == 0 {
-				fields = []int64{fieldBinlog.GetFieldID()}
-			}
-			var size int64
-			for _, binlog := range fieldBinlog.GetBinlogs() {
-				size += binlog.GetMemorySize()
-			}
-			group := &columnGroup{fields: fields, size: size}
-			for _, fieldID := range fields {
-				groups[fieldID] = group
-			}
-		}
-		return groups
-	}
-	for _, cg := range segment.GetStats().GetLoadResource().GetColumnGroups() {
-		fields := cg.GetFieldIds()
+	for _, fieldBinlog := range segment.GetBinlogs() {
+		fields := fieldBinlog.GetChildFields()
 		if len(fields) == 0 {
-			fields = []int64{cg.GetGroupId()}
+			fields = []int64{fieldBinlog.GetFieldID()}
 		}
-		group := &columnGroup{fields: fields, size: cg.GetMemorySize()}
+		var size int64
+		for _, binlog := range fieldBinlog.GetBinlogs() {
+			size += binlog.GetMemorySize()
+		}
+		group := &columnGroup{fields: fields, size: size}
 		for _, fieldID := range fields {
 			groups[fieldID] = group
 		}

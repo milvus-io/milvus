@@ -314,10 +314,10 @@ func (it *indexBuildTask) createBuilder(ctx context.Context) error {
 	case schemapb.DataType_ArrayOfVector:
 		fieldDataSize = getFieldDataSizeFromBinlogs(it.req.GetInsertLogs(), it.req.GetField().GetFieldID())
 		if fieldDataSize == 0 {
-			if size := it.req.GetFieldSize(); size > 0 {
-				fieldDataSize = uint64(size)
-			} else if basis := it.req.GetReadBasisBytes(); basis > 0 {
+			if basis := it.req.GetReadBasisBytes(); basis > 0 {
 				fieldDataSize = uint64(basis)
+			} else if fieldSize := it.req.GetFieldSize(); fieldSize > 0 {
+				fieldDataSize = uint64(fieldSize)
 			}
 		}
 	}

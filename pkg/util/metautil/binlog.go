@@ -184,47 +184,33 @@ func ExtractJSONKeyStatsRelativePath(file string) string {
 	if !strings.Contains(file, common.JSONStatsPath) && !strings.Contains(file, "_stats") {
 		return file
 	}
-	for pos := 0; pos <= len(file); {
-		relEnd := strings.IndexByte(file[pos:], '/')
-		var segEnd int
-		if relEnd < 0 {
-			segEnd = len(file)
-		} else {
-			segEnd = pos + relEnd
-		}
-		seg := file[pos:segEnd]
-		if segEnd < len(file) {
-			switch seg {
-			case common.JSONStatsPath:
-				if tail, ok := skipPathSegments(file[segEnd+1:], 7); ok {
-					return cleanRelativeTail(tail)
-				}
-			case "_stats":
-				rest := file[segEnd+1:]
-				if nextSlash := strings.IndexByte(rest, '/'); nextSlash >= 0 && strings.HasPrefix(rest[:nextSlash], "json_stats.") {
-					return cleanRelativeTail(rest[nextSlash+1:])
-				}
-			}
-		}
-		if relEnd < 0 {
+	for rest := file; rest != ""; {
+		seg, after, found := strings.Cut(rest, pathSep)
+		if !found {
 			break
 		}
-		pos = segEnd + 1
+		switch seg {
+		case common.JSONStatsPath:
+			tail := after
+			ok := true
+			for range 7 {
+				_, tail, ok = strings.Cut(tail, pathSep)
+				if !ok {
+					break
+				}
+			}
+			if ok {
+				return cleanRelativeTail(tail)
+			}
+		case "_stats":
+			next, tail, ok := strings.Cut(after, pathSep)
+			if ok && strings.HasPrefix(next, "json_stats.") {
+				return cleanRelativeTail(tail)
+			}
+		}
+		rest = after
 	}
 	return file
-}
-
-// skipPathSegments advances past count '/'-delimited segments in s and returns
-// the remainder after the count-th '/'.
-func skipPathSegments(s string, count int) (string, bool) {
-	for range count {
-		idx := strings.IndexByte(s, '/')
-		if idx < 0 {
-			return "", false
-		}
-		s = s[idx+1:]
-	}
-	return s, true
 }
 
 // cleanRelativeTail matches path.Join(parts[k:]...) on the raw suffix after the
