@@ -52,15 +52,21 @@ func fixAckInfoFromProto(proto *streamingpb.BroadcastTask, vchannelCount int) {
 	bitmap := make([]byte, vchannelCount)
 	copy(bitmap, proto.AckedVchannelBitmap)
 
-	checkpoints := make([]*streamingpb.AckedCheckpoint, vchannelCount)
-	for i, cp := range proto.AckedCheckpoints {
-		if cp != nil && cp.TimeTick == 0 {
-			cp = nil
-		}
-		checkpoints[i] = cp
-	}
 	proto.AckedVchannelBitmap = bitmap
-	proto.AckedCheckpoints = checkpoints
+	proto.AckedCheckpoints = normalizeCheckpoints(vchannelCount, proto.AckedCheckpoints)
+}
+
+// normalizeCheckpoints ensures the checkpoint slice has length vchannelCount
+// and resets zero-TimeTick entries (materialized by proto unmarshal or proto.Clone)
+// back to nil so unacked vchannels remain nil in memory.
+func normalizeCheckpoints(vchannelCount int, checkpoints []*streamingpb.AckedCheckpoint) []*streamingpb.AckedCheckpoint {
+	normalized := make([]*streamingpb.AckedCheckpoint, vchannelCount)
+	for i := 0; i < vchannelCount && i < len(checkpoints); i++ {
+		if cp := checkpoints[i]; cp.GetTimeTick() != 0 {
+			normalized[i] = cp
+		}
+	}
+	return normalized
 }
 
 // newBroadcastTaskFromBroadcastMessage creates a new broadcast task from the broadcast message.
@@ -202,9 +208,11 @@ func (b *broadcastTask) BroadcastMessage() message.BroadcastMutableMessage {
 
 // ControlChannelTimeTick returns the time tick of the control channel.
 func (b *broadcastTask) ControlChannelTimeTick() uint64 {
-	for idx, vc := range b.Header().VChannels {
-		if funcutil.IsControlChannel(vc) {
-			return b.task.AckedCheckpoints[idx].TimeTick
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for idx, vc := range b.header().VChannels {
+		if funcutil.IsControlChannel(vc) && idx < len(b.task.AckedCheckpoints) {
+			return b.task.AckedCheckpoints[idx].GetTimeTick()
 		}
 	}
 	return 0
@@ -229,7 +237,7 @@ func (b *broadcastTask) PendingBroadcastMessages() []message.MutableMessage {
 	// filter out the vchannel that has been acked.
 	pendingMessages := make([]message.MutableMessage, 0, len(msgs))
 	for i, msg := range msgs {
-		if b.task.AckedVchannelBitmap[i] != 0 || (b.task.AckedCheckpoints != nil && b.task.AckedCheckpoints[i] != nil) {
+		if b.task.AckedVchannelBitmap[i] != 0 || (i < len(b.task.AckedCheckpoints) && b.task.AckedCheckpoints[i].GetTimeTick() != 0) {
 			continue
 		}
 		pendingMessages = append(pendingMessages, msg)
@@ -394,7 +402,7 @@ func (b *broadcastTask) isControlChannelAcked() bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	for idx, vc := range b.header().VChannels {
-		if funcutil.IsControlChannel(vc) && b.task.AckedCheckpoints[idx] != nil {
+		if funcutil.IsControlChannel(vc) && idx < len(b.task.AckedCheckpoints) && b.task.AckedCheckpoints[idx].GetTimeTick() != 0 {
 			return true
 		}
 	}
@@ -427,21 +435,21 @@ func (b *broadcastTask) BlockUntilAllAck(ctx context.Context) error {
 
 // copyAndSetAckedCheckpoints copies the task and set the acked checkpoints.
 func (b *broadcastTask) copyAndSetAckedCheckpoints(msgs ...message.ImmutableMessage) (isControlChannelAcked bool) {
+	vchannelCount := len(b.header().VChannels)
 	task := proto.Clone(b.task).(*streamingpb.BroadcastTask)
+	task.AckedCheckpoints = normalizeCheckpoints(vchannelCount, task.AckedCheckpoints)
+	if len(task.AckedVchannelBitmap) != vchannelCount {
+		bitmap := make([]byte, vchannelCount)
+		copy(bitmap, task.AckedVchannelBitmap)
+		task.AckedVchannelBitmap = bitmap
+	}
 	for _, msg := range msgs {
 		vchannel := msg.VChannel()
 		idx := findIdxOfVChannel(vchannel, b.header().VChannels)
 		if idx < 0 {
 			panic(fmt.Sprintf("broadcast task invariant violated: vchannel %s not in task's own VChannels list", vchannel))
 		}
-		if len(task.AckedVchannelBitmap) == 0 {
-			task.AckedVchannelBitmap = make([]byte, len(b.header().VChannels))
-		}
-		if len(task.AckedCheckpoints) == 0 {
-			task.AckedCheckpoints = make([]*streamingpb.AckedCheckpoint, len(b.header().VChannels))
-		}
-		if cp := task.AckedCheckpoints[idx]; cp != nil && cp.TimeTick != 0 {
-			// after proto.Clone, the cp is always not nil, so we also need to check the time tick.
+		if task.AckedCheckpoints[idx].GetTimeTick() != 0 {
 			continue
 		}
 		// the ack result is dirty, so we need to set the dirty flag to true.
