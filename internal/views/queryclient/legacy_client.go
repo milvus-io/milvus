@@ -600,6 +600,16 @@ func (plan ShardPlan) percentileRequest() (*internalpb.RetrieveRequest, *planpb.
 	return base, expr, nil
 }
 
+// The server checks the decoded size. gRPC applies the send limit after
+// compression, when the wire size is known.
+func percentileUncompressedLimit(client *paramtable.GrpcClientConfig, server *paramtable.GrpcServerConfig) int {
+	recv := server.ServerMaxRecvSize.GetAsInt()
+	if client.CompressionEnabled.GetAsBool() {
+		return recv
+	}
+	return min(recv, client.ClientMaxSendSize.GetAsInt())
+}
+
 // CheckPercentileRequestSize checks the full QueryOnViewRequest for every
 // retained worker before the finalizer copies group keys. Segcore reads the
 // serialized plan and the worker's partial reducer reads RetrieveRequest. Both
@@ -612,8 +622,8 @@ func CheckPercentileRequestSize(plans []ShardPlan, aggregateSizes []int) error {
 	queryBytes := aggregates + len(aggregateSizes)*protowire.SizeTag(5)    // QueryPlanNode.aggregates
 	requestBytes := aggregates + len(aggregateSizes)*protowire.SizeTag(22) // RetrieveRequest.aggregates
 	cfg := paramtable.Get()
-	queryLimit := min(cfg.QueryNodeGrpcClientCfg.ClientMaxSendSize.GetAsInt(), cfg.QueryNodeGrpcServerCfg.ServerMaxRecvSize.GetAsInt())
-	streamingLimit := min(cfg.StreamingNodeGrpcClientCfg.ClientMaxSendSize.GetAsInt(), cfg.StreamingNodeGrpcServerCfg.ServerMaxRecvSize.GetAsInt())
+	queryLimit := percentileUncompressedLimit(&cfg.QueryNodeGrpcClientCfg, &cfg.QueryNodeGrpcServerCfg)
+	streamingLimit := percentileUncompressedLimit(&cfg.StreamingNodeGrpcClientCfg, &cfg.StreamingNodeGrpcServerCfg)
 	for _, plan := range plans {
 		if len(plan.WorkNodes) == 0 {
 			continue

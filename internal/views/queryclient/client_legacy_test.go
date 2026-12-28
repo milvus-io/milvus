@@ -1150,33 +1150,52 @@ func TestPercentileRequestSizeMatchesWorkerPayload(t *testing.T) {
 	}}
 	client := &legacyClient{shardClient: &shardViewQueryClient{queryServiceClient: service}}
 	cfg := paramtable.Get()
+	compression := &cfg.QueryNodeGrpcClientCfg.CompressionEnabled // shared grpc.client setting
+	old := compression.GetValue()
+	t.Cleanup(func() { require.NoError(t, cfg.Save(compression.Key, old)) })
 	for _, tc := range []struct {
 		node, other qviews.WorkNode
-		limit       *paramtable.ParamItem
+		send, recv  *paramtable.ParamItem
 	}{
-		{qviews.NewQueryNode(4), qviews.StreamingNode{PChannel: "p"}, &cfg.QueryNodeGrpcClientCfg.ClientMaxSendSize},
-		{qviews.StreamingNode{PChannel: "p"}, qviews.NewQueryNode(4), &cfg.StreamingNodeGrpcServerCfg.ServerMaxRecvSize},
+		{qviews.NewQueryNode(4), qviews.StreamingNode{PChannel: "p"}, &cfg.QueryNodeGrpcClientCfg.ClientMaxSendSize, &cfg.QueryNodeGrpcServerCfg.ServerMaxRecvSize},
+		{qviews.StreamingNode{PChannel: "p"}, qviews.NewQueryNode(4), &cfg.StreamingNodeGrpcClientCfg.ClientMaxSendSize, &cfg.StreamingNodeGrpcServerCfg.ServerMaxRecvSize},
 	} {
 		t.Run(tc.node.String(), func(t *testing.T) {
+			require.NoError(t, cfg.Save(compression.Key, "false"))
 			plan.WorkNodes = []qviews.WorkNode{tc.node}
 			req := &LegacyQueryRequest{Req: &internalpb.RetrieveRequest{Aggregates: scans}, Plans: []ShardPlan{plan}, PercentileCandidates: true}
 			_, err := client.Query(t.Context(), req)
 			require.ErrorIs(t, err, merr.ErrQueryViewNotReady)
 			wire, err := proto.Marshal(sent)
 			require.NoError(t, err)
-			old := tc.limit.SwapTempValue(strconv.Itoa(len(wire)))
-			t.Cleanup(func() { tc.limit.SwapTempValue(old) })
+			oldSend := tc.send.SwapTempValue(strconv.Itoa(len(wire)))
+			oldRecv := tc.recv.SwapTempValue(strconv.Itoa(len(wire)))
+			t.Cleanup(func() {
+				tc.send.SwapTempValue(oldSend)
+				tc.recv.SwapTempValue(oldRecv)
+			})
 			require.NoError(t, CheckPercentileRequestSize(req.Plans, sizes))
 
 			// Only the second shard uses the worker with the smaller limit.
 			first := plan
 			first.ShardID.VChannel = "other"
 			first.WorkNodes = []qviews.WorkNode{tc.other}
-			tc.limit.SwapTempValue(strconv.Itoa(len(wire) - 1))
+			tc.send.SwapTempValue(strconv.Itoa(len(wire) - 1))
 			require.NoError(t, CheckPercentileRequestSize([]ShardPlan{first}, sizes))
 			err = CheckPercentileRequestSize([]ShardPlan{first, plan}, sizes)
 			require.ErrorIs(t, err, merr.ErrServiceQuotaExceeded)
 			require.ErrorContains(t, err, strconv.Itoa(len(wire)))
+
+			// The same decoded request can fit the send limit after compression.
+			require.NoError(t, cfg.Save(compression.Key, "true"))
+			require.NoError(t, CheckPercentileRequestSize([]ShardPlan{first, plan}, sizes))
+
+			// The receive limit still applies to the decoded size in both modes.
+			tc.recv.SwapTempValue(strconv.Itoa(len(wire) - 1))
+			require.ErrorIs(t, CheckPercentileRequestSize([]ShardPlan{first, plan}, sizes), merr.ErrServiceQuotaExceeded)
+			tc.send.SwapTempValue(strconv.Itoa(len(wire)))
+			require.NoError(t, cfg.Save(compression.Key, "false"))
+			require.ErrorIs(t, CheckPercentileRequestSize([]ShardPlan{first, plan}, sizes), merr.ErrServiceQuotaExceeded)
 		})
 	}
 }
