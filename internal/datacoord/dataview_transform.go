@@ -136,6 +136,17 @@ func pendingTransformBounds(ctx context.Context, metadata *meta.Meta, imports bu
 			bounds[channel] = start
 		}
 	}
+	pinSegment := func(segment *meta.SegmentInfo, start uint64) {
+		ch := segment.GetInsertChannel()
+		if _, inView := previousW[ch]; !inView {
+			if target := segment.GetSplitTargetVchannel(); target != "" {
+				if _, targetInView := previousW[target]; targetInView {
+					ch = target
+				}
+			}
+		}
+		pin(ch, start)
+	}
 	if imports != nil {
 		for _, job := range imports.GetJobBy(ctx, bulkimport.WithCollectionID(view.GetCollectionId()), bulkimport.WithoutJobStates(internalpb.ImportJobState_Completed, internalpb.ImportJobState_Failed)) {
 			for _, channel := range job.GetVchannels() {
@@ -194,7 +205,7 @@ func pendingTransformBounds(ctx context.Context, metadata *meta.Meta, imports bu
 			if start == 0 {
 				return nil, merr.WrapErrServiceNotReadyMsg("import group member %d has no Transform fence", segment.GetID())
 			}
-			pin(segment.GetInsertChannel(), start)
+			pinSegment(segment, start)
 			continue
 		}
 		if segment.GetIsImporting() {
@@ -212,7 +223,7 @@ func pendingTransformBounds(ctx context.Context, metadata *meta.Meta, imports bu
 			}
 			return nil, merr.WrapErrServiceNotReadyMsg("Segment %d Transform coverage is not ready", segment.GetID())
 		}
-		pin(segment.GetInsertChannel(), start)
+		pinSegment(segment, start)
 	}
 	return bounds, nil
 }

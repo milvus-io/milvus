@@ -57,6 +57,21 @@ func (kc *Catalog) ActiveShardSplit(ctx context.Context, collection int64) (*dat
 	return task, nil
 }
 
+func (kc *Catalog) GetShardSplitTask(ctx context.Context, collection, taskID int64) (*datapb.ShardSplitTaskInfo, error) {
+	raw, err := kc.MetaKv.Load(ctx, metautil.ShardSplitTaskKey(collection, taskID))
+	if errors.Is(err, merr.ErrIoKeyNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	task := &datapb.ShardSplitTaskInfo{}
+	if err := proto.Unmarshal([]byte(raw), task); err != nil {
+		return nil, err
+	}
+	return task, nil
+}
+
 func (kc *Catalog) ListShardSplitTasks(ctx context.Context) ([]*datapb.ShardSplitTaskInfo, error) {
 	var tasks []*datapb.ShardSplitTaskInfo
 	err := kc.MetaKv.WalkWithPrefix(ctx, metautil.ShardSplitTaskPrefix, kc.paginationSize, func(_, value []byte) error {
@@ -139,4 +154,11 @@ func (kc *Catalog) DropShardSplitTask(ctx context.Context, t *datapb.ShardSplitT
 		}
 	}
 	return nil
+}
+
+// DropCollectionShardSplitTasks removes all terminal and historical split task
+// records under the collection prefix after DropCollection has finished.
+func (kc *Catalog) DropCollectionShardSplitTasks(ctx context.Context, collection int64) error {
+	prefix := metautil.ShardSplitTaskPrefix + strconv.FormatInt(collection, 10) + "/"
+	return kc.MetaKv.RemoveWithPrefix(ctx, prefix)
 }

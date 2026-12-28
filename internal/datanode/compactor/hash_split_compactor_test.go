@@ -22,6 +22,7 @@ import (
 	"maps"
 	"math"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -101,15 +102,23 @@ func TestHashSplitMultiInputSourceDeletesAndOutputSize(t *testing.T) {
 	plan.SegmentBinlogs = nil
 
 	// Use actual serialized input and output binlogs; only object storage is in memory.
+	var objectsMu sync.RWMutex
 	objects := map[string][]byte{}
 	alloc := allocator.NewLocalAllocator(1000000, 2000000)
 	ctx := context.Background()
 	s.mockBinlogIO.EXPECT().Download(mock.Anything, mock.Anything).RunAndReturn(
 		func(_ context.Context, keys []string) ([][]byte, error) {
+			objectsMu.RLock()
+			defer objectsMu.RUnlock()
 			return downloadValuesForPathsForTest(objects, keys)
 		})
 	s.mockBinlogIO.EXPECT().Upload(mock.Anything, mock.Anything).RunAndReturn(
-		func(_ context.Context, blobs map[string][]byte) error { maps.Copy(objects, blobs); return nil })
+		func(_ context.Context, blobs map[string][]byte) error {
+			objectsMu.Lock()
+			defer objectsMu.Unlock()
+			maps.Copy(objects, blobs)
+			return nil
+		})
 
 	originalTs := tsoutil.ComposeTSByTime(getMilvusBirthday())
 	commit := tsoutil.ComposeTSByTime(getMilvusBirthday().Add(time.Hour))

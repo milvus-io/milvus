@@ -211,6 +211,8 @@ type Server struct {
 	splitSecondaries       SplitSecondaries
 	splitWALAppendCooldown sync.Map
 	splitDeferredLog       sync.Map
+	splitWakeCh            chan struct{}
+	splitWakeOnce          sync.Once
 
 	getImportLoadDemandRecorder func(context.Context, int64) func([]int64)
 
@@ -990,7 +992,7 @@ func (s *Server) initMeta(chunkManager storage.ChunkManager) error {
 	collections := recoveredMeta.GetCollections()
 	collectionIDs := lo.Map(collections, func(c *meta.CollectionInfo, _ int) int64 { return c.ID })
 	collectionVChannels := lo.SliceToMap(collections, func(c *meta.CollectionInfo) (int64, []string) {
-		return c.ID, c.VChannelNames
+		return c.ID, c.PublishedReadVChannels()
 	})
 	var manager dataview.Manager
 	firstAttempt := true

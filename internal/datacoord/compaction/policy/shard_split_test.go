@@ -67,18 +67,45 @@ func TestL0PolicySkipsFencedAndRetiredSplitSourceShards(t *testing.T) {
 	}).Build()
 	defer collPatch.UnPatch()
 
-	// 1. Prewarming (< Switching) still allows ordinary L0 compaction on source S.
-	activeTask = &datapb.ShardSplitTaskInfo{CollectionId: 31, SourceVchannel: "s", State: datapb.ShardSplitTaskState_ShardSplitPrewarming}
+	// 1. Prewarming (< Switching) still allows ordinary L0 compaction on source S and target t1.
+	activeTask = &datapb.ShardSplitTaskInfo{
+		CollectionId:    31,
+		SourceVchannel:  "s",
+		TargetVchannels: []string{"t1", "t2"},
+		State:           datapb.ShardSplitTaskState_ShardSplitPrewarming,
+	}
 	got := p.GroupL0ViewsByPartChan(31, segs, 100)
 	require.Len(t, got, 2)
 
-	// 2. Draining (>= Switching) skips source S while keeping target t1 eligible.
-	activeTask = &datapb.ShardSplitTaskInfo{CollectionId: 31, SourceVchannel: "s", State: datapb.ShardSplitTaskState_ShardSplitDraining}
-	got = p.GroupL0ViewsByPartChan(31, segs, 101)
+	// 2. Switching / Draining skip BOTH source S and target t1 (so target L0 cannot
+	// drop deletes while inherited segments still have InsertChannel == S).
+	for _, st := range []datapb.ShardSplitTaskState{
+		datapb.ShardSplitTaskState_ShardSplitSwitching,
+		datapb.ShardSplitTaskState_ShardSplitDraining,
+	} {
+		activeTask = &datapb.ShardSplitTaskInfo{
+			CollectionId:    31,
+			SourceVchannel:  "s",
+			TargetVchannels: []string{"t1", "t2"},
+			State:           st,
+		}
+		got = p.GroupL0ViewsByPartChan(31, segs, 101)
+		require.Empty(t, got)
+	}
+
+	// 3. RetiringSource (after FinishShardSplitDrain rewrote InsertChannel: S -> T_i)
+	// re-enables ordinary L0 on target t1 while keeping source S blocked.
+	activeTask = &datapb.ShardSplitTaskInfo{
+		CollectionId:    31,
+		SourceVchannel:  "s",
+		TargetVchannels: []string{"t1", "t2"},
+		State:           datapb.ShardSplitTaskState_ShardSplitRetiringSource,
+	}
+	got = p.GroupL0ViewsByPartChan(31, segs, 102)
 	require.Len(t, got, 1)
 	require.Equal(t, "t1", got[0].GetGroupLabel().Channel)
 
-	// 3. After split finishes (activeTask == nil), ShardFenced / ShardRetired in CollectionInfo remain skipped.
+	// 4. After split finishes (activeTask == nil), ShardFenced / ShardRetired in CollectionInfo remain skipped.
 	activeTask = nil
 	for _, st := range []etcdpb.ShardState{etcdpb.ShardState_ShardFenced, etcdpb.ShardState_ShardRetired} {
 		collInfo = &meta.CollectionInfo{

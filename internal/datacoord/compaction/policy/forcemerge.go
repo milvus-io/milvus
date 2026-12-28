@@ -93,7 +93,7 @@ func (policy *ForceMergeCompactionPolicy) TriggerOneCollection(
 	if err != nil {
 		return nil, 0, err
 	}
-	topology.NumShards = len(collection.VChannelNames)
+	topology.NumShards = len(collection.PublishedReadVChannels())
 
 	views := []view.CompactionView{}
 	for label, groups := range groupByPartitionChannel(segments) {

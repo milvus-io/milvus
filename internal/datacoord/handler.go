@@ -142,6 +142,18 @@ func (h *ServerHandler) GetQueryVChanPositions(channel meta.RWChannel, partition
 
 	// cannot use GetSegmentsByChannel since dropped segments are needed here
 	segments := h.s.meta.GetRealSegmentsForChannel(channel.GetName())
+	// During shard split Draining, inherited segments still carry InsertChannel == S
+	// and SplitTargetVchannel == T_i until FinishShardSplitDrain rewrites ownership.
+	if active, err := h.s.meta.ActiveShardSplit(h.s.ctx, channel.GetCollectionID()); err == nil &&
+		active != nil &&
+		active.GetState() >= datapb.ShardSplitTaskState_ShardSplitSwitching &&
+		slices.Contains(active.GetTargetVchannels(), channel.GetName()) {
+		for _, seg := range h.s.meta.GetRealSegmentsForChannel(active.GetSourceVchannel()) {
+			if seg.GetSplitTargetVchannel() == channel.GetName() {
+				segments = append(segments, seg)
+			}
+		}
+	}
 
 	// R10: staged (invisible) members of uncommitted groups are excluded from the
 	// query view by construction. They must not fall into growingIDs — a staged

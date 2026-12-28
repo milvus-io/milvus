@@ -37,6 +37,19 @@ func (m *Meta) ActiveShardSplits() []*datapb.ShardSplitTaskInfo {
 	return tasks
 }
 
+func (m *Meta) HasActiveOrHistoricalShardSplit(collectionID int64) bool {
+	if _, ok := m.activeShardSplits.Load(collectionID); ok {
+		return true
+	}
+	if _, ok := m.quarantinedShardSplits.Load(collectionID); ok {
+		return true
+	}
+	if c := m.GetCollection(collectionID); c != nil && (c.ShardModulus > 0 || len(c.ShardInfos) > 0) {
+		return true
+	}
+	return false
+}
+
 // IncomingShardSplitTarget validates segment allocation/flush split-target
 // metadata under the collection lifecycle lock. Residual <= T_switch segments
 // on source S may continue flushing through Draining until RetiringSource.

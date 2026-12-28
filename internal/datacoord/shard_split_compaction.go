@@ -44,6 +44,32 @@ func (s *Server) hasSplitImports(ctx context.Context, t *datapb.ShardSplitTaskIn
 	return false
 }
 
+func (s *Server) hasSourceSplitImports(ctx context.Context, t *datapb.ShardSplitTaskInfo) bool {
+	for _, j := range s.importMeta.GetJobBy(ctx, bulkimport.WithCollectionID(t.GetCollectionId()), bulkimport.WithoutJobStates(internalpb.ImportJobState_Completed, internalpb.ImportJobState_Failed)) {
+		if slices.Contains(j.GetVchannels(), t.GetSourceVchannel()) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) inFlightHashSplitCompactions(t *datapb.ShardSplitTaskInfo) int {
+	count := 0
+	for _, tasks := range s.compactionTaskMeta.GetCompactionTasksByCollection(t.GetCollectionId()) {
+		for _, job := range tasks {
+			if job.GetChannel() != t.GetSourceVchannel() || job.GetType() != datapb.CompactionType_HashSplitCompaction {
+				continue
+			}
+			switch job.GetState() {
+			case datapb.CompactionTaskState_completed, datapb.CompactionTaskState_failed, datapb.CompactionTaskState_timeout, datapb.CompactionTaskState_cleaned:
+			default:
+				count++
+			}
+		}
+	}
+	return count
+}
+
 func (s *Server) hasSplitCompactions(t *datapb.ShardSplitTaskInfo) bool {
 	for _, tasks := range s.compactionTaskMeta.GetCompactionTasksByCollection(t.GetCollectionId()) {
 		for _, job := range tasks {
@@ -70,12 +96,17 @@ func (s *Server) LocalShardSplitPrecondition(ctx context.Context, t *datapb.Shar
 	if mixed > 0 {
 		return mixed, false, nil
 	}
+	if s.hasSplitImports(ctx, t) {
+		return 0, false, nil
+	}
 	ready, err := s.splitTargetsReady(ctx, t)
 	if err != nil {
 		return 0, false, err
 	}
 	return 0, ready, nil
 }
+
+const maxInFlightHashSplitCompactionsPerSplit = 16
 
 func (s *Server) compactMixedSourceSegments(ctx context.Context, t *datapb.ShardSplitTaskInfo) (bool, error) {
 	coll, err := s.meta.GetCollectionOrNotFound(t.GetCollectionId())
@@ -95,9 +126,15 @@ func (s *Server) compactMixedSourceSegments(ctx context.Context, t *datapb.Shard
 		}
 		return 0
 	})
-	var mixed bool
-	var ids []int64
-	var partition, rows, bytes int64
+
+	type splitBatch struct {
+		partition int64
+		ids       []int64
+		rows      int64
+		bytes     int64
+	}
+	mixed := false
+	var eligible []*meta.SegmentInfo
 	for _, seg := range segments {
 		if seg.GetLevel() == datapb.SegmentLevel_L0 || seg.GetSplitTargetVchannel() != "" {
 			continue
@@ -106,28 +143,64 @@ func (s *Server) compactMixedSourceSegments(ctx context.Context, t *datapb.Shard
 		if seg.IsCompacting || excluded.Contain(seg.GetID()) || seg.GetIsImporting() || !meta.IsFlushState(seg.GetState()) || s.meta.IsSegmentCompactionProtected(seg.GetID()) {
 			continue
 		}
-		if len(ids) > 0 && seg.GetPartitionID() != partition {
-			continue
-		}
-		partition = seg.GetPartitionID()
-		rows += seg.GetNumOfRows()
-		bytes += seg.GetSegmentSize()
-		ids = append(ids, seg.GetID())
-		// Bound one job but keep typical small source segments together.
-		if bytes >= 4*expected || maxRows > 0 && rows >= 4*maxRows || len(ids) >= 128 {
-			break
-		}
+		eligible = append(eligible, seg)
 	}
-	if len(ids) == 0 {
+	if len(eligible) == 0 {
 		return !mixed, nil
 	}
-	// Each target can end a partial segment. Match the ordinary compactor's
-	// estimate headroom for compression and uneven row sizes.
-	estimated := int64(policy.RowCappedSize(float64(bytes), rows, expected, maxRows)/float64(expected)) + 1
-	planID, end, err := allocator.AllocNWithContext(ctx, s.allocator, 1+2+2*estimated)
-	if err != nil {
-		return false, err
+	inFlight := s.inFlightHashSplitCompactions(t)
+	budget := maxInFlightHashSplitCompactionsPerSplit - inFlight
+	if budget <= 0 {
+		return false, nil
 	}
+
+	// Build parallel batches per partition:
+	// - Large already-sorted segments (>= expected/2 or >= maxRows/2) run 1-by-1 so
+	//   hashSplit preserves IsSorted=true and avoids redundant downstream SortCompaction.
+	// - Smaller or unsorted segments batch up to expected bytes / 2*maxRows / 128 segments
+	//   so multiple DataNode workers split in parallel without fragmenting tiny inputs.
+	var batches []splitBatch
+	byPartition := make(map[int64]*splitBatch)
+	var partitionOrder []int64
+	flushPartition := func(partID int64) {
+		b := byPartition[partID]
+		if b != nil && len(b.ids) > 0 {
+			batches = append(batches, *b)
+			delete(byPartition, partID)
+		}
+	}
+	for _, seg := range eligible {
+		largeSorted := seg.GetIsSorted() &&
+			(seg.GetSegmentSize() >= expected/2 || (maxRows > 0 && seg.GetNumOfRows() >= maxRows/2))
+		if largeSorted {
+			batches = append(batches, splitBatch{
+				partition: seg.GetPartitionID(),
+				ids:       []int64{seg.GetID()},
+				rows:      seg.GetNumOfRows(),
+				bytes:     seg.GetSegmentSize(),
+			})
+			continue
+		}
+		b := byPartition[seg.GetPartitionID()]
+		if b == nil {
+			b = &splitBatch{partition: seg.GetPartitionID()}
+			byPartition[seg.GetPartitionID()] = b
+			partitionOrder = append(partitionOrder, seg.GetPartitionID())
+		}
+		b.ids = append(b.ids, seg.GetID())
+		b.rows += seg.GetNumOfRows()
+		b.bytes += seg.GetSegmentSize()
+		if b.bytes >= expected || (maxRows > 0 && b.rows >= 2*maxRows) || len(b.ids) >= 128 {
+			flushPartition(seg.GetPartitionID())
+		}
+	}
+	for _, partID := range partitionOrder {
+		flushPartition(partID)
+	}
+	if len(batches) > budget {
+		batches = batches[:budget]
+	}
+
 	ttl, err := common.GetCollectionTTL(coll.Properties)
 	if err != nil {
 		return false, err
@@ -136,8 +209,36 @@ func (s *Server) compactMixedSourceSegments(ctx context.Context, t *datapb.Shard
 	if err != nil {
 		return false, err
 	}
-	job := &datapb.CompactionTask{PlanID: planID, TriggerID: t.GetTaskId(), State: datapb.CompactionTaskState_pipelining, Type: datapb.CompactionType_HashSplitCompaction, CollectionID: coll.ID, PartitionID: partition, Channel: t.GetSourceVchannel(), Schema: coll.Schema, InputSegments: ids, TotalRows: rows, MaxSize: expected, MaxSegmentRows: maxRows, CollectionTtl: ttl.Nanoseconds(), SplitRouting: splitRouting, PreAllocatedSegmentIDs: &datapb.IDRange{Begin: planID + 1, End: end}}
-	return false, s.compactionInspector.EnqueueCompaction(job)
+	for _, b := range batches {
+		// Each target can end a partial segment. Match the ordinary compactor's
+		// estimate headroom for compression and uneven row sizes.
+		estimated := int64(policy.RowCappedSize(float64(b.bytes), b.rows, expected, maxRows)/float64(expected)) + 1
+		planID, end, err := allocator.AllocNWithContext(ctx, s.allocator, 1+2+2*estimated)
+		if err != nil {
+			return false, err
+		}
+		job := &datapb.CompactionTask{
+			PlanID:                 planID,
+			TriggerID:              t.GetTaskId(),
+			State:                  datapb.CompactionTaskState_pipelining,
+			Type:                   datapb.CompactionType_HashSplitCompaction,
+			CollectionID:           coll.ID,
+			PartitionID:            b.partition,
+			Channel:                t.GetSourceVchannel(),
+			Schema:                 coll.Schema,
+			InputSegments:          b.ids,
+			TotalRows:              b.rows,
+			MaxSize:                expected,
+			MaxSegmentRows:         maxRows,
+			CollectionTtl:          ttl.Nanoseconds(),
+			SplitRouting:           splitRouting,
+			PreAllocatedSegmentIDs: &datapb.IDRange{Begin: planID + 1, End: end},
+		}
+		if err := s.compactionInspector.EnqueueCompaction(job); err != nil {
+			return false, err
+		}
+	}
+	return false, nil
 }
 
 // drainSplitSource runs asynchronously during ShardSplitDraining after
@@ -155,7 +256,7 @@ func (s *Server) drainSplitSource(ctx context.Context, t *datapb.ShardSplitTaskI
 	if err != nil || !ready {
 		return false, err
 	}
-	if s.hasSplitImports(ctx, t) || s.hasSplitCompactions(t) {
+	if s.hasSourceSplitImports(ctx, t) || s.hasSplitCompactions(t) {
 		return false, nil
 	}
 	src := t.GetSourceVchannel()

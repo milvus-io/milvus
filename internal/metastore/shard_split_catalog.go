@@ -30,7 +30,9 @@ const DataCoordMetadataPageBytes = 512 << 10
 // shard split tasks alongside the GenericCatalog store.
 type ShardSplitCatalog interface {
 	DropShardSplitTask(context.Context, *datapb.ShardSplitTaskInfo) error
+	DropCollectionShardSplitTasks(context.Context, int64) error
 	ActiveShardSplit(context.Context, int64) (*datapb.ShardSplitTaskInfo, error)
+	GetShardSplitTask(context.Context, int64, int64) (*datapb.ShardSplitTaskInfo, error)
 	ListShardSplitTasks(context.Context) ([]*datapb.ShardSplitTaskInfo, error)
 	SaveShardSplitTask(ctx context.Context, previous, next *datapb.ShardSplitTaskInfo, view *viewpb.DataViewOfCollection) error
 }

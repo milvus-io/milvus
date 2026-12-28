@@ -109,6 +109,7 @@ type Meta struct {
 	splitLocks               *lock.KeyLock[int64]
 	splitLocksOnce           sync.Once
 	activeShardSplits        sync.Map // collection ID -> immutable task root
+	quarantinedShardSplits   sync.Map // collection ID -> struct{} when cache reconciliation failed
 	segmentLocks             *lock.KeyLock[int64]
 	segmentLocksOnce         sync.Once
 	segmentManifestLocksOnce sync.Once

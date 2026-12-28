@@ -356,4 +356,25 @@ func TestAmbiguousSwitchAndDrainReconcileAgainstConcurrentFlush(t *testing.T) {
 			require.Contains(t, sh.GetPartitions()[0].GetSegmentIds(), int64(33))
 		}
 	}
+
+	// 5. Quarantine forces ActiveShardSplit to reload persisted state after ambiguous SaveShardSplitTask failure.
+	doneTask := proto.CloneOf(retiring)
+	doneTask.State = datapb.ShardSplitTaskState_ShardSplitDone
+	wrapped.failSaveOnce = true
+	wrapped.failActiveOnce = true
+	require.ErrorIs(t, m.SaveShardSplitTask(ctx, retiring, doneTask), context.DeadlineExceeded)
+	// Next ActiveShardSplit reloads from catalog and observes nil (Done cleared active pointer).
+	afterReload, err := m.ActiveShardSplit(ctx, 19)
+	require.NoError(t, err)
+	require.Nil(t, afterReload)
+
+	// 6. GetShardSplitTask point-loads terminal task; CompleteDroppedShardSplit sweeps collection prefix.
+	terminal, err := m.GetShardSplitTask(ctx, 19, task.GetTaskId())
+	require.NoError(t, err)
+	require.NotNil(t, terminal)
+	require.Equal(t, datapb.ShardSplitTaskState_ShardSplitDone, terminal.GetState())
+	require.NoError(t, m.CompleteDroppedShardSplit(ctx, 19))
+	swept, err := m.GetShardSplitTask(ctx, 19, task.GetTaskId())
+	require.NoError(t, err)
+	require.Nil(t, swept)
 }

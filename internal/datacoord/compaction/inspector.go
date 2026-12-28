@@ -19,6 +19,7 @@ package compaction
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -730,6 +731,12 @@ func checkSplitCompactionAdmission(m *meta.Meta, active *datapb.ShardSplitTaskIn
 	tag := t.GetSplitRouting()
 	if tag != nil && (active.GetTaskId() != tag.GetTaskId() || active.GetCollectionDropping() || t.GetChannel() != tag.GetSourceVchannel()) {
 		return merr.WrapErrCompactionPlanConflict("shard split has ended or changed")
+	}
+	if active != nil && t.GetType() == datapb.CompactionType_Level0DeleteCompaction && tag == nil &&
+		slices.Contains(active.GetTargetVchannels(), t.GetChannel()) &&
+		active.GetState() >= datapb.ShardSplitTaskState_ShardSplitSwitching &&
+		active.GetState() < datapb.ShardSplitTaskState_ShardSplitRetiringSource {
+		return merr.WrapErrCompactionPlanConflict("split target is draining inherited source segments; ordinary L0 compaction is deferred")
 	}
 	if active == nil || active.GetSourceVchannel() != t.GetChannel() {
 		return nil

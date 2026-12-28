@@ -1,0 +1,338 @@
+// Licensed to the LF AI & Data foundation under one
+// or more contributor license agreements. See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership. The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License. You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package datacoord
+
+import (
+	"context"
+	"errors"
+	"testing"
+
+	"github.com/bytedance/mockey"
+	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
+
+	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
+	"github.com/milvus-io/milvus/internal/datacoord/allocator"
+	"github.com/milvus-io/milvus/internal/datacoord/bulkimport"
+	"github.com/milvus-io/milvus/internal/datacoord/compaction/policy"
+	"github.com/milvus-io/milvus/internal/datacoord/ddl"
+	"github.com/milvus-io/milvus/internal/datacoord/meta"
+	"github.com/milvus-io/milvus/internal/metastore/model"
+	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster"
+	"github.com/milvus-io/milvus/pkg/v3/common"
+	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/rmq"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+)
+
+type errSplitTestWAL struct {
+	splitTestWAL
+	err error
+}
+
+func (w *errSplitTestWAL) GetVChannelBase(context.Context, string, string) (*streamingpb.VChannelMeta, error) {
+	if w.err != nil {
+		return nil, w.err
+	}
+	return w.base, nil
+}
+
+func TestShardSplitObserveSwitchAckPropagatesCatalogErrorAndNoReplicatedFallback(t *testing.T) {
+	s, task, _, _ := splitFixture(t)
+	ctx := t.Context()
+	switching := proto.CloneOf(task)
+	switching.State = datapb.ShardSplitTaskState_ShardSplitSwitching
+	require.NoError(t, s.meta.SaveShardSplitTask(ctx, nil, switching))
+
+	walCat := &errSplitTestWAL{
+		splitTestWAL: splitTestWAL{base: &streamingpb.VChannelMeta{Vchannel: task.SourceVchannel}},
+	}
+	s.meta.StreamingNodeCatalog = walCat
+
+	rawSwitch := message.NewSwitchShardSplitMessageBuilderV2().
+		WithVChannel(task.TargetVchannels[0]).
+		WithHeader(&message.SwitchShardSplitMessageHeader{
+			CollectionId:    task.CollectionId,
+			SplitTaskId:     task.TaskId,
+			SourceVchannel:  task.SourceVchannel,
+			TargetVchannels: task.TargetVchannels,
+			SwitchTimeTick:  100,
+		}).
+		WithBody(&message.SwitchShardSplitMessageBody{}).
+		MustBuildMutable()
+	typedSwitch := message.MustAsMutableSwitchShardSplitMessageV2(rawSwitch)
+
+	// 1. Catalog lookup error must propagate rather than falling back to header tick.
+	walCat.err = errors.New("etcd timeout")
+	require.ErrorContains(t, s.ObserveShardSplitAck(ctx, typedSwitch, 120), "etcd timeout")
+	walCat.err = nil
+
+	// 2. Replicated SwitchShardSplit must NOT fall back to primary header SwitchTimeTick when local is 0.
+	imm := rawSwitch.WithTimeTick(100).WithLastConfirmedUseMessageID().IntoImmutableMessage(rmq.NewRmqID(1))
+	replMsg := message.MustAsMutableSwitchShardSplitMessageV2(message.MustNewReplicateMessage("primary", imm.IntoImmutableMessageProto()))
+	err := s.ObserveShardSplitAck(ctx, replMsg, 120)
+	require.ErrorIs(t, err, merr.ErrServiceNotReady)
+
+	// 3. Once local VChannelMeta persists local SwitchTimeTick (different from primary header), use local tick.
+	walCat.base = &streamingpb.VChannelMeta{
+		Vchannel: task.SourceVchannel,
+		Split:    &streamingpb.VChannelSplitState{SplitTaskId: task.TaskId, SwitchTimeTick: 110},
+	}
+	require.NoError(t, s.ObserveShardSplitAck(ctx, replMsg, 120))
+	after, err := s.meta.ActiveShardSplit(ctx, task.CollectionId)
+	require.NoError(t, err)
+	require.Equal(t, datapb.ShardSplitTaskState_ShardSplitDraining, after.GetState())
+	require.EqualValues(t, 110, after.GetSwitchTimeTick())
+}
+
+func TestShardSplitObservePrepareAckSkipsDroppedCollectionAndSupersedesLocalUnbroadcast(t *testing.T) {
+	s, task, _, _ := splitFixture(t)
+	ctx := t.Context()
+
+	prepMsg := func(collID, taskID int64, src string, targets []string) message.BasicMessage {
+		return message.MustAsMutablePrepareShardSplitMessageV2(message.NewPrepareShardSplitMessageBuilderV2().
+			WithVChannel(src).
+			WithHeader(&message.PrepareShardSplitMessageHeader{
+				CollectionId:    collID,
+				SplitTaskId:     taskID,
+				SourceVchannel:  src,
+				TargetVchannels: targets,
+			}).
+			WithBody(&message.PrepareShardSplitMessageBody{}).
+			MustBuildMutable())
+	}
+
+	// 1. Missing collection: late PrepareShardSplit ACK must not resurrect a task.
+	require.NoError(t, s.ObserveShardSplitAck(ctx, prepMsg(99999, 50, "p0_99999v0", []string{"p2_99999v1", "p3_99999v2"}), 100))
+	got, err := s.meta.ActiveShardSplit(ctx, 99999)
+	require.NoError(t, err)
+	require.Nil(t, got)
+
+	// 2. Dropping collection: late PrepareShardSplit ACK must be ignored.
+	dropping := &meta.CollectionInfo{
+		ID: 44, Schema: readinessVectorSchema(), State: etcdpb.CollectionState_CollectionDropping,
+		VChannelNames: []string{"p0_44v0"}, PChannelNames: []string{"p0"},
+	}
+	s.meta.AddCollection(dropping)
+	require.NoError(t, s.ObserveShardSplitAck(ctx, prepMsg(44, 51, "p0_44v0", []string{"p2_44v1", "p3_44v2"}), 100))
+	got, err = s.meta.ActiveShardSplit(ctx, 44)
+	require.NoError(t, err)
+	require.Nil(t, got)
+
+	// 3. Local un-broadcast Planning/Preparing task from demoted primary is superseded by new primary's committed PrepareShardSplit.
+	oldLocal := proto.CloneOf(task)
+	oldLocal.State = datapb.ShardSplitTaskState_ShardSplitPreparing
+	require.NoError(t, s.meta.SaveShardSplitTask(ctx, nil, oldLocal))
+	require.NoError(t, s.ObserveShardSplitAck(ctx, prepMsg(task.CollectionId, task.TaskId+100, task.SourceVchannel, task.TargetVchannels), 200))
+	got, err = s.meta.ActiveShardSplit(ctx, task.CollectionId)
+	require.NoError(t, err)
+	require.NotNil(t, got)
+	require.Equal(t, task.TaskId+100, got.GetTaskId())
+	require.Equal(t, datapb.ShardSplitTaskState_ShardSplitCompacting, got.GetState())
+
+	// 4. Demotion while in Planning/Preparing cleans up local un-broadcast task.
+	require.NoError(t, s.CompleteDroppedShardSplit(ctx, task.CollectionId))
+	require.NoError(t, s.meta.SaveShardSplitTask(ctx, nil, oldLocal))
+	require.NoError(t, s.stepShardSplit(ctx, oldLocal, false, true))
+	got, err = s.meta.ActiveShardSplit(ctx, task.CollectionId)
+	require.NoError(t, err)
+	require.Nil(t, got)
+}
+
+func TestShardSplitPrewarmingGuardReChecksMixedSegmentAndCapabilities(t *testing.T) {
+	s, task, _, _ := splitFixture(t)
+	ctx := t.Context()
+	prewarming := proto.CloneOf(task)
+	prewarming.State = datapb.ShardSplitTaskState_ShardSplitPrewarming
+	require.NoError(t, s.meta.SaveShardSplitTask(ctx, nil, prewarming))
+
+	// Simulate a mixed segment arriving right as the DDL broadcast guard is acquired (TOCTOU race).
+	lockPatch := mockey.Mock((*ddl.Callbacks).StartBroadcastWithCollectionID).To(func(*ddl.Callbacks, context.Context, int64) (broadcaster.BroadcastAPI, error) {
+		s.meta.Segments.SetSegment(901, meta.NewSegmentInfo(&datapb.SegmentInfo{
+			ID: 901, CollectionID: task.CollectionId, PartitionID: 12,
+			InsertChannel: task.SourceVchannel, State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L1,
+			TransformStartAfterTimetick: 10,
+		}))
+		return &noopBroadcastAPI{}, nil
+	}).Build()
+	defer lockPatch.UnPatch()
+
+	require.NoError(t, s.stepShardSplit(ctx, prewarming, true, false))
+	got, err := s.meta.ActiveShardSplit(ctx, task.CollectionId)
+	require.NoError(t, err)
+	require.Equal(t, datapb.ShardSplitTaskState_ShardSplitCompacting, got.GetState())
+
+	// Fail closed when session manager or splitQueryViews is nil.
+	s.session = nil
+	require.ErrorContains(t, s.checkSplitClusterCapabilities(ctx), "session manager is not initialized")
+	s.SetSplitQueryViews(nil)
+	ready, err := s.splitTargetsReady(ctx, prewarming)
+	require.False(t, ready)
+	require.ErrorContains(t, err, "query views are not initialized")
+
+	// classifySplitDeferredReason distinguishes capability & permission from peer_unreachable.
+	require.Equal(t, "capability_missing", classifySplitDeferredReason(errors.New("node querynode does not advertise shard split capability")))
+	require.Equal(t, "permission_denied", classifySplitDeferredReason(errors.New("permission denied on standby")))
+	require.Equal(t, "peer_unreachable", classifySplitDeferredReason(errors.New("standby s2 is unreachable")))
+}
+
+func TestShardSplitDrainIgnoresTargetImportAndPreconditionBlocksIt(t *testing.T) {
+	s, task, views, _ := splitFixture(t)
+	ctx := t.Context()
+	views.loaded = false
+	job := &bulkimport.Job{
+		ImportJob: &datapb.ImportJob{
+			JobID:        77,
+			CollectionID: task.CollectionId,
+			Vchannels:    []string{task.TargetVchannels[0]},
+			State:        internalpb.ImportJobState_Importing,
+		},
+	}
+	require.NoError(t, s.importMeta.AddJob(ctx, job))
+
+	// Target-only import blocks Prewarming/Precondition (via hasSplitImports)
+	require.True(t, s.hasSplitImports(ctx, task))
+	_, ready, err := s.LocalShardSplitPrecondition(ctx, task)
+	require.NoError(t, err)
+	require.False(t, ready)
+
+	// Target-only import does NOT block drainSplitSource (only source imports block draining).
+	require.False(t, s.hasSourceSplitImports(ctx, task))
+}
+
+func TestShardSplitCompactMixedSegmentsParallelBatchesAndSortedFloor(t *testing.T) {
+	s, task, _, queue := splitFixture(t)
+	ctx := t.Context()
+	coll := s.meta.GetCollection(task.CollectionId)
+	expected := policy.GetExpectedSegmentSize(s.indexMeta, coll.ID, coll.Schema)
+
+	// 1 large sorted segment (>= expected/2) -> must be emitted alone (1-by-1) to preserve IsSorted.
+	s.meta.Segments.SetSegment(101, meta.NewSegmentInfo(&datapb.SegmentInfo{
+		ID: 101, CollectionID: task.CollectionId, PartitionID: 12,
+		InsertChannel: task.SourceVchannel, State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L1,
+		IsSorted: true, NumOfRows: 1000,
+		Binlogs: []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{MemorySize: expected}}}},
+	}))
+	// 2 tiny sorted segments (< expected/2) -> should batch together rather than exploding job count.
+	for _, id := range []int64{102, 103} {
+		s.meta.Segments.SetSegment(id, meta.NewSegmentInfo(&datapb.SegmentInfo{
+			ID: id, CollectionID: task.CollectionId, PartitionID: 12,
+			InsertChannel: task.SourceVchannel, State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L1,
+			IsSorted: true, NumOfRows: 10,
+			Binlogs: []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{MemorySize: 1024}}}},
+		}))
+	}
+	// 20 large unsorted segments -> capped at maxInFlightHashSplitCompactionsPerSplit (16) total jobs.
+	for i := int64(200); i < 220; i++ {
+		s.meta.Segments.SetSegment(i, meta.NewSegmentInfo(&datapb.SegmentInfo{
+			ID: i, CollectionID: task.CollectionId, PartitionID: 12,
+			InsertChannel: task.SourceVchannel, State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L1,
+			IsSorted: false, NumOfRows: 1000,
+			Binlogs: []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{MemorySize: expected}}}},
+		}))
+	}
+	var nextID int64 = 5000
+	s.allocator.(*allocator.MockAllocator).EXPECT().AllocN(mock.Anything).RunAndReturn(func(n int64) (int64, int64, error) {
+		begin := nextID
+		nextID += n
+		return begin, nextID, nil
+	})
+
+	done, err := s.compactMixedSourceSegments(ctx, task)
+	require.NoError(t, err)
+	require.False(t, done)
+	require.Len(t, queue.jobs, maxInFlightHashSplitCompactionsPerSplit)
+	// First batch is the large sorted segment 101 alone.
+	require.Equal(t, []int64{101}, queue.jobs[0].GetInputSegments())
+}
+
+func TestShardSplitPendingTransformBoundsAndQueryVChanPositionsDrainingRemap(t *testing.T) {
+	s, task, _, _ := splitFixture(t)
+	ctx := t.Context()
+	draining := proto.CloneOf(task)
+	draining.State = datapb.ShardSplitTaskState_ShardSplitDraining
+	draining.SwitchTimeTick = 500
+	require.NoError(t, s.meta.SaveShardSplitTask(ctx, nil, draining))
+
+	// A flushed draining segment still carries InsertChannel == S and SplitTargetVchannel == T0.
+	seg := &datapb.SegmentInfo{
+		ID:                          777,
+		CollectionID:                task.CollectionId,
+		PartitionID:                 12,
+		InsertChannel:               task.SourceVchannel,
+		SplitTargetVchannel:         task.TargetVchannels[0],
+		State:                       commonpb.SegmentState_Flushed,
+		Level:                       datapb.SegmentLevel_L1,
+		NumOfRows:                   10,
+		Binlogs:                     []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{EntriesNum: 10}}}},
+		TransformStartAfterTimetick: 450,
+	}
+	s.meta.Segments.SetSegment(777, meta.NewSegmentInfo(seg))
+
+	// 1. pendingTransformBounds remaps segment 777's pin from absent S to present T0.
+	view := &viewpb.DataViewOfCollection{
+		CollectionId: task.CollectionId,
+		Shards: []*viewpb.DataViewOfShard{
+			{Vchannel: task.TargetVchannels[0], GrowingTransformStartAfterTimetick: 600},
+			{Vchannel: task.TargetVchannels[1], GrowingTransformStartAfterTimetick: 600},
+		},
+	}
+	bounds, err := pendingTransformBounds(ctx, s.meta, nil, view)
+	require.NoError(t, err)
+	require.EqualValues(t, 450, bounds[task.TargetVchannels[0]])
+	require.Zero(t, bounds[task.SourceVchannel])
+
+	// 2. GetQueryVChanPositions for T0 includes draining source segment 777.
+	s.ctx = ctx
+	h := newServerHandler(s)
+	vchan := h.GetQueryVChanPositions(&meta.ChannelMeta{
+		Name:         task.TargetVchannels[0],
+		CollectionID: task.CollectionId,
+	})
+	require.Contains(t, vchan.GetFlushedSegmentIds(), int64(777))
+}
+
+func TestShardSplitBroadcastPrepareReChecksPKIndex(t *testing.T) {
+	s, task, _, _ := splitFixture(t)
+	ctx := t.Context()
+	preparing := proto.CloneOf(task)
+	preparing.State = datapb.ShardSplitTaskState_ShardSplitPreparing
+	require.NoError(t, s.meta.SaveShardSplitTask(ctx, nil, preparing))
+
+	lockPatch := mockey.Mock((*ddl.Callbacks).StartBroadcastWithCollectionID).Return(&noopBroadcastAPI{}, nil).Build()
+	defer lockPatch.UnPatch()
+
+	c := s.meta.GetCollection(task.CollectionId)
+	require.NoError(t, s.indexMeta.CreateIndex(ctx, &model.Index{
+		CollectionID: c.ID,
+		FieldID:      c.Schema.Fields[0].FieldID,
+		IndexID:      809,
+		IndexName:    "pk_kv_race",
+		IndexParams: []*commonpb.KeyValuePair{
+			{Key: common.IndexTypeKey, Value: common.KVIndexType},
+			{Key: common.IndexUniqueKey, Value: "true"},
+		},
+	}))
+	err := s.broadcastShardSplit(ctx, preparing)
+	require.ErrorContains(t, err, "primary key index")
+}

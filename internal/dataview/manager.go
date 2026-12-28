@@ -831,6 +831,9 @@ func (m *dataViewManager) Get(ctx context.Context, collectionID int64, version *
 	}
 	state.mu.Lock()
 	defer state.mu.Unlock()
+	if err := m.syncQuarantinedStateLocked(ctx, state); err != nil {
+		return nil, err
+	}
 	return m.acquireReadyRefLocked(ctx, state, state.versions[protoVersionToStruct(version)])
 }
 

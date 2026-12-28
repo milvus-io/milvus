@@ -54,10 +54,33 @@ func (m *Meta) LockShardSplit(collection int64) func() {
 }
 
 func (m *Meta) ActiveShardSplit(ctx context.Context, collection int64) (*datapb.ShardSplitTaskInfo, error) {
+	if _, quarantined := m.quarantinedShardSplits.Load(collection); quarantined {
+		sc, err := m.requireSplitCatalog()
+		if err != nil {
+			return nil, err
+		}
+		persisted, err := m.reconcileActiveShardSplitLocked(ctx, sc, collection)
+		if err != nil {
+			return nil, err
+		}
+		m.quarantinedShardSplits.Delete(collection)
+		if persisted == nil || persisted.GetState() == datapb.ShardSplitTaskState_ShardSplitDone {
+			return nil, nil
+		}
+		return proto.CloneOf(persisted), nil
+	}
 	if value, ok := m.activeShardSplits.Load(collection); ok {
 		return proto.CloneOf(value.(*datapb.ShardSplitTaskInfo)), nil
 	}
 	return nil, nil
+}
+
+func (m *Meta) GetShardSplitTask(ctx context.Context, collection, taskID int64) (*datapb.ShardSplitTaskInfo, error) {
+	sc, ok := m.SplitCatalog()
+	if !ok {
+		return nil, nil
+	}
+	return sc.GetShardSplitTask(ctx, collection, taskID)
 }
 
 // RecoverShardSplits installs active split task roots before DataCoord starts
@@ -115,13 +138,18 @@ func (m *Meta) SaveShardSplitTask(ctx context.Context, old, next *datapb.ShardSp
 	}
 	defer m.LockShardSplit(next.GetCollectionId())()
 	if err := sc.SaveShardSplitTask(ctx, old, next, nil); err != nil {
-		if persisted, loadErr := m.reconcileActiveShardSplitLocked(ctx, sc, next.GetCollectionId()); loadErr == nil {
-			if (next.GetState() == datapb.ShardSplitTaskState_ShardSplitDone && persisted == nil) || proto.Equal(persisted, next) {
-				return nil
-			}
+		persisted, loadErr := m.reconcileActiveShardSplitLocked(ctx, sc, next.GetCollectionId())
+		if loadErr != nil {
+			m.quarantinedShardSplits.Store(next.GetCollectionId(), struct{}{})
+			return err
+		}
+		m.quarantinedShardSplits.Delete(next.GetCollectionId())
+		if (next.GetState() == datapb.ShardSplitTaskState_ShardSplitDone && persisted == nil) || proto.Equal(persisted, next) {
+			return nil
 		}
 		return err
 	}
+	m.quarantinedShardSplits.Delete(next.GetCollectionId())
 	if next.GetState() == datapb.ShardSplitTaskState_ShardSplitDone {
 		m.activeShardSplits.Delete(next.GetCollectionId())
 		return nil
@@ -282,11 +310,17 @@ func (m *Meta) PublishShardSplitPrewarm(ctx context.Context, t *datapb.ShardSpli
 	next.DataVersion = version
 	if err = sc.SaveShardSplitTask(ctx, t, t, next); err != nil {
 		persisted, loadErr := m.reconcileActiveShardSplitLocked(ctx, sc, t.GetCollectionId())
+		if loadErr != nil {
+			m.quarantinedShardSplits.Store(t.GetCollectionId(), struct{}{})
+		} else {
+			m.quarantinedShardSplits.Delete(t.GetCollectionId())
+		}
 		if !errors.Is(err, predicates.ErrNotMet) || loadErr != nil || proto.Equal(persisted, t) {
 			quarantine()
 		}
 		return qviews.DataVersion{}, err
 	}
+	m.quarantinedShardSplits.Delete(t.GetCollectionId())
 	return qviews.FromProtoDataVersion(version), commit()
 }
 
@@ -313,6 +347,11 @@ func (m *Meta) SwitchShardSplitView(ctx context.Context, t *datapb.ShardSplitTas
 	draining.SwitchTimeTick = switchTick
 	if err := sc.SaveShardSplitTask(ctx, t, draining, next); err != nil {
 		persisted, loadErr := m.reconcileActiveShardSplitLocked(ctx, sc, t.GetCollectionId())
+		if loadErr != nil {
+			m.quarantinedShardSplits.Store(t.GetCollectionId(), struct{}{})
+		} else {
+			m.quarantinedShardSplits.Delete(t.GetCollectionId())
+		}
 		if errors.Is(err, predicates.ErrNotMet) && loadErr == nil {
 			if persisted == nil || (persisted.GetTaskId() == t.GetTaskId() && persisted.GetState() >= datapb.ShardSplitTaskState_ShardSplitDraining) {
 				quarantine()
@@ -327,6 +366,7 @@ func (m *Meta) SwitchShardSplitView(ctx context.Context, t *datapb.ShardSplitTas
 		quarantine()
 		return err
 	}
+	m.quarantinedShardSplits.Delete(t.GetCollectionId())
 	m.activeShardSplits.Store(draining.GetCollectionId(), draining)
 	return commit()
 }
@@ -474,6 +514,11 @@ func (m *Meta) FinishShardSplitDrain(ctx context.Context, t *datapb.ShardSplitTa
 	retiring.State = datapb.ShardSplitTaskState_ShardSplitRetiringSource
 	if err := sc.SaveShardSplitTask(ctx, t, retiring, next); err != nil {
 		persisted, loadErr := m.reconcileActiveShardSplitLocked(ctx, sc, t.GetCollectionId())
+		if loadErr != nil {
+			m.quarantinedShardSplits.Store(t.GetCollectionId(), struct{}{})
+		} else {
+			m.quarantinedShardSplits.Delete(t.GetCollectionId())
+		}
 		if errors.Is(err, predicates.ErrNotMet) && loadErr == nil {
 			if persisted == nil || (persisted.GetTaskId() == t.GetTaskId() && persisted.GetState() >= datapb.ShardSplitTaskState_ShardSplitRetiringSource) {
 				quarantine()
@@ -488,8 +533,32 @@ func (m *Meta) FinishShardSplitDrain(ctx context.Context, t *datapb.ShardSplitTa
 		quarantine()
 		return err
 	}
+	m.quarantinedShardSplits.Delete(t.GetCollectionId())
 	m.activeShardSplits.Store(retiring.GetCollectionId(), retiring)
 	return commit()
+}
+
+// DropUnbroadcastShardSplit removes a local Planning/Preparing task that was
+// never broadcast to the WAL (e.g., after primary demotion or superseded by a
+// new primary's committed PrepareShardSplit).
+func (m *Meta) DropUnbroadcastShardSplit(ctx context.Context, t *datapb.ShardSplitTaskInfo) error {
+	if t == nil || (t.GetState() != datapb.ShardSplitTaskState_ShardSplitPlanning && t.GetState() != datapb.ShardSplitTaskState_ShardSplitPreparing) {
+		return nil
+	}
+	sc, err := m.requireSplitCatalog()
+	if err != nil {
+		return err
+	}
+	defer m.LockShardSplit(t.GetCollectionId())()
+	if err := sc.DropShardSplitTask(ctx, t); err != nil {
+		if _, loadErr := m.reconcileActiveShardSplitLocked(ctx, sc, t.GetCollectionId()); loadErr != nil {
+			m.quarantinedShardSplits.Store(t.GetCollectionId(), struct{}{})
+		}
+		return err
+	}
+	m.activeShardSplits.Delete(t.GetCollectionId())
+	m.quarantinedShardSplits.Delete(t.GetCollectionId())
+	return nil
 }
 
 // CompleteDroppedShardSplit removes the active split task after DropCollection
@@ -510,6 +579,10 @@ func (m *Meta) CompleteDroppedShardSplit(ctx context.Context, collection int64) 
 			return err
 		}
 	}
+	if err := sc.DropCollectionShardSplitTasks(ctx, collection); err != nil {
+		return err
+	}
 	m.activeShardSplits.Delete(collection)
+	m.quarantinedShardSplits.Delete(collection)
 	return nil
 }

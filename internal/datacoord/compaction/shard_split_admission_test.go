@@ -112,6 +112,16 @@ func TestShardSplitInspectorEnforcesLifecycleCompactionGuardAndL0SwitchCut(t *te
 	}
 	require.NoError(t, inspector.EnqueueCompactionWithContext(ctx, job))
 
+	// Ordinary L0 on target T1 is also deferred during Draining so post-switch
+	// deletes cannot drop before inherited source segments switch InsertChannel.
+	m.Segments.SetSegment(16, meta.NewSegmentInfo(&datapb.SegmentInfo{ID: 16, CollectionID: draining.CollectionId, PartitionID: 5, InsertChannel: "p1_31v1", State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L0}))
+	targetL0 := &datapb.CompactionTask{
+		PlanID: 102, TriggerID: 1, CollectionID: draining.CollectionId, PartitionID: 5,
+		Channel: "p1_31v1", Type: datapb.CompactionType_Level0DeleteCompaction, InputSegments: []int64{16},
+		Pos: &msgpb.MsgPosition{ChannelName: "p1_31v1", Timestamp: 90},
+	}
+	require.ErrorIs(t, inspector.EnqueueCompactionWithContext(ctx, targetL0), merr.ErrCompactionPlanConflict)
+
 	// Stale switch tick, untagged L0, MixCompaction, and HashSplitCompaction are rejected during Draining.
 	late := proto.CloneOf(job)
 	late.PlanID, late.InputSegments, late.SplitSwitchTimeTick = 101, []int64{12}, 69

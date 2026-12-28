@@ -107,7 +107,7 @@ func (t *mixCompactionTask) hashSplit(ctx context.Context) ([]*datapb.Compaction
 		if err != nil {
 			return nil, err
 		}
-		defer w.Close()
+		defer w.Abort()
 		w.SetSegmentMaxRows(t.plan.GetMaxSegmentRows())
 		w.setWriteBudget(writeBudget)
 		writers[i], sinks[i] = w, w.Write

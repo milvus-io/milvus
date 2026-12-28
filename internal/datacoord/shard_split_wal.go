@@ -21,10 +21,12 @@ import (
 	"slices"
 	"time"
 
+	"github.com/cockroachdb/errors"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus/internal/distributed/streaming"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
@@ -54,6 +56,13 @@ func (s *Server) broadcastShardSplit(ctx context.Context, t *datapb.ShardSplitTa
 	var msg message.BroadcastMutableMessage
 	switch t.GetState() {
 	case datapb.ShardSplitTaskState_ShardSplitPreparing:
+		hasPKIndex, err := s.collectionHasPKIndex(ctx, coll)
+		if err != nil {
+			return err
+		}
+		if hasPKIndex {
+			return merr.WrapErrParameterInvalidMsg("collection %d has a primary key index and is ineligible for online shard split", coll)
+		}
 		msg = message.NewPrepareShardSplitMessageBuilderV2().WithHeader(&message.PrepareShardSplitMessageHeader{CollectionId: coll, SplitTaskId: id, SourceVchannel: src, TargetVchannels: targets}).
 			WithBody(&message.PrepareShardSplitMessageBody{Schema: c.Schema, PartitionIds: c.Partitions}).
 			WithBroadcast(channels, message.OptBuildBroadcastAckSyncUp()).MustBuildBroadcast()
@@ -107,6 +116,7 @@ func (s *Server) retireSplitSource(ctx context.Context, t *datapb.ShardSplitTask
 		if err := s.splitRetirePublisher(ctx, t); err != nil {
 			return err
 		}
+		s.clearSplitDeferredLog(t.GetCollectionId())
 		return s.saveSplitState(ctx, t, datapb.ShardSplitTaskState_ShardSplitDone)
 	}
 	if s.splitWALAppendCoolingDown(t.GetTaskId(), "retire") {
@@ -126,6 +136,7 @@ type splitControl[H, B any] interface {
 }
 
 func (s *Server) ObserveShardSplitAck(ctx context.Context, msg message.BasicMessage, tick uint64) error {
+	replicated := msg.ReplicateHeader() != nil
 	switch msg := msg.(type) {
 	case splitControl[*message.PrepareShardSplitMessageHeader, *message.PrepareShardSplitMessageBody]:
 		h := msg.Header()
@@ -134,15 +145,25 @@ func (s *Server) ObserveShardSplitAck(ctx context.Context, msg message.BasicMess
 			return err
 		}
 		if t == nil {
+			// Verify the collection is still live (not dropped or dropping) so
+			// late/replayed PrepareShardSplit cannot resurrect a split task.
+			c, err := s.meta.GetCollectionOrNotFound(h.GetCollectionId())
+			if err != nil {
+				if errors.Is(err, merr.ErrCollectionNotFound) {
+					return nil
+				}
+				return err
+			}
+			if c.State != etcdpb.CollectionState_CollectionCreated {
+				return nil
+			}
 			// Replayed old broadcasts may arrive after terminal task cleanup.
-			all, err := s.meta.ListShardSplitTasks(ctx)
+			old, err := s.meta.GetShardSplitTask(ctx, h.GetCollectionId(), h.GetSplitTaskId())
 			if err != nil {
 				return err
 			}
-			for _, old := range all {
-				if old.GetTaskId() == h.GetSplitTaskId() && splitTerminal(old.GetState()) {
-					return nil
-				}
+			if old != nil && splitTerminal(old.GetState()) {
+				return nil
 			}
 			targets := h.GetTargetVchannels()
 			if len(targets) != 2 || funcutil.ToPhysicalChannel(targets[0]) == funcutil.ToPhysicalChannel(targets[1]) {
@@ -155,14 +176,52 @@ func (s *Server) ObserveShardSplitAck(ctx context.Context, msg message.BasicMess
 				TargetVchannels: slices.Clone(targets),
 				State:           datapb.ShardSplitTaskState_ShardSplitCompacting,
 			}
-			return s.meta.SaveShardSplitTask(ctx, nil, n)
+			if err := s.meta.SaveShardSplitTask(ctx, nil, n); err != nil {
+				return err
+			}
+			s.wakeSplitLoop()
+			return nil
 		}
-		if t.GetTaskId() != h.GetSplitTaskId() || t.GetState() != datapb.ShardSplitTaskState_ShardSplitPreparing || t.GetCollectionDropping() {
+		if t.GetCollectionDropping() {
+			return nil
+		}
+		// If a prior primary created a local un-broadcast Planning/Preparing task
+		// before SwitchOver and the new primary committed a PrepareShardSplit with
+		// a new TaskId, supersede the orphaned local task instead of wedging.
+		if t.GetTaskId() != h.GetSplitTaskId() {
+			if t.GetState() != datapb.ShardSplitTaskState_ShardSplitPlanning && t.GetState() != datapb.ShardSplitTaskState_ShardSplitPreparing {
+				return nil
+			}
+			targets := h.GetTargetVchannels()
+			if len(targets) != 2 || funcutil.ToPhysicalChannel(targets[0]) == funcutil.ToPhysicalChannel(targets[1]) {
+				return merr.WrapErrDataIntegrityMsg("prepare split %d has invalid target channels", h.GetSplitTaskId())
+			}
+			if err := s.meta.DropUnbroadcastShardSplit(ctx, t); err != nil {
+				return err
+			}
+			n := &datapb.ShardSplitTaskInfo{
+				TaskId:          h.GetSplitTaskId(),
+				CollectionId:    h.GetCollectionId(),
+				SourceVchannel:  h.GetSourceVchannel(),
+				TargetVchannels: slices.Clone(targets),
+				State:           datapb.ShardSplitTaskState_ShardSplitCompacting,
+			}
+			if err := s.meta.SaveShardSplitTask(ctx, nil, n); err != nil {
+				return err
+			}
+			s.wakeSplitLoop()
+			return nil
+		}
+		if t.GetState() != datapb.ShardSplitTaskState_ShardSplitPreparing {
 			return nil
 		}
 		n := proto.Clone(t).(*datapb.ShardSplitTaskInfo)
 		n.State = datapb.ShardSplitTaskState_ShardSplitCompacting
-		return s.meta.SaveShardSplitTask(ctx, t, n)
+		if err := s.meta.SaveShardSplitTask(ctx, t, n); err != nil {
+			return err
+		}
+		s.wakeSplitLoop()
+		return nil
 	case splitControl[*message.SwitchShardSplitMessageHeader, *message.SwitchShardSplitMessageBody]:
 		h := msg.Header()
 		t, err := s.meta.ActiveShardSplit(ctx, h.GetCollectionId())
@@ -178,17 +237,22 @@ func (s *Server) ObserveShardSplitAck(ctx context.Context, msg message.BasicMess
 				return err
 			}
 		}
-		// Resolve the cluster-local T_switch. Prefer source S's persisted
-		// VChannelMeta.Split.SwitchTimeTick (authoritative on both primary and
-		// CDC secondary), falling back to header.SwitchTimeTick.
-		switchTick := h.GetSwitchTimeTick()
+		// Resolve the cluster-local T_switch. Propagate catalog errors instead of
+		// swallowing them, and on replicated messages strictly require the local
+		// persisted SwitchTimeTick (never falling back to the primary's header tick).
+		var switchTick uint64
 		if s.meta.StreamingNodeCatalog != nil {
 			src := t.GetSourceVchannel()
-			if base, err := s.meta.StreamingNodeCatalog.GetVChannelBase(ctx, funcutil.ToPhysicalChannel(src), src); err == nil {
-				if local := base.GetSplit(); local.GetSplitTaskId() == t.GetTaskId() && local.GetSwitchTimeTick() != 0 {
-					switchTick = local.GetSwitchTimeTick()
-				}
+			base, err := s.meta.StreamingNodeCatalog.GetVChannelBase(ctx, funcutil.ToPhysicalChannel(src), src)
+			if err != nil {
+				return err
 			}
+			if local := base.GetSplit(); local.GetSplitTaskId() == t.GetTaskId() && local.GetSwitchTimeTick() != 0 {
+				switchTick = local.GetSwitchTimeTick()
+			}
+		}
+		if switchTick == 0 && !replicated {
+			switchTick = h.GetSwitchTimeTick()
 		}
 		if switchTick == 0 {
 			return merr.WrapErrServiceNotReadyMsg("local switch timetick unavailable for split %d", t.GetTaskId())
@@ -196,7 +260,11 @@ func (s *Server) ObserveShardSplitAck(ctx context.Context, msg message.BasicMess
 		if tick <= switchTick {
 			return merr.WrapErrDataIntegrityMsg("target genesis %d does not exceed local switch %d", tick, switchTick)
 		}
-		return s.meta.SwitchShardSplitView(ctx, t, switchTick, tick)
+		if err := s.meta.SwitchShardSplitView(ctx, t, switchTick, tick); err != nil {
+			return err
+		}
+		s.wakeSplitLoop()
+		return nil
 	default:
 		return merr.WrapErrDataIntegrityMsg("unsupported shard split acknowledgement %s", msg.MessageType())
 	}

@@ -57,9 +57,7 @@ func (kc *Catalog) prepareDataView(ctx context.Context, v *viewpb.DataViewOfColl
 	prefix := key + "/chunk/" + hex.EncodeToString(digest[:]) + "/"
 	for start := 0; start < len(value); start += viewPageBytes {
 		if err := kc.MetaKv.Save(ctx, prefix+strconv.Itoa(start/viewPageBytes), string(value[start:min(len(value), start+viewPageBytes)])); err != nil {
-			if start > 0 {
-				kc.cleanupOrphanViewChunks(ctx, "", "", prefix)
-			}
+			kc.cleanupOrphanViewChunks(ctx, "", "", prefix)
 			return "", "", "", err
 		}
 	}

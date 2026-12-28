@@ -307,7 +307,7 @@ func (s *Server) AllocSegment(ctx context.Context, req *datapb.AllocSegmentReque
 		return &datapb.AllocSegmentResponse{Status: merr.Status(merr.ErrParameterInvalid)}, nil
 	}
 	target := req.GetSplitTargetVchannel()
-	if target != "" {
+	if target != "" || s.meta.HasActiveOrHistoricalShardSplit(req.GetCollectionId()) {
 		defer s.meta.LockShardSplit(req.GetCollectionId())()
 		if seg := s.meta.GetSegment(ctx, req.GetSegmentId()); seg != nil {
 			return &datapb.AllocSegmentResponse{Status: merr.Success(), SegmentInfo: seg.SegmentInfo}, nil
@@ -723,7 +723,7 @@ func (s *Server) SaveBinlogPaths(ctx context.Context, req *datapb.SaveBinlogPath
 
 	if req.GetSegLevel() == datapb.SegmentLevel_L0 {
 		target := req.GetSplitTargetVchannel()
-		if target != "" {
+		if target != "" || s.meta.HasActiveOrHistoricalShardSplit(req.GetCollectionID()) {
 			defer s.meta.LockShardSplit(req.GetCollectionID())()
 			if s.meta.GetSegment(ctx, req.GetSegmentID()) == nil {
 				var err error

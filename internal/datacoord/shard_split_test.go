@@ -137,6 +137,12 @@ func splitFixture(t *testing.T) (*Server, *datapb.ShardSplitTaskInfo, *splitTest
 	imports, err := bulkimport.NewImportMeta(ctx, catalog, alloc, m)
 	require.NoError(t, err)
 	server := &Server{meta: m, ddl: &ddl.Callbacks{Deps: ddl.Deps{Meta: m}}, dataViewManager: manager, domainMetas: *dm, importMeta: imports, allocator: alloc, compactionInspector: queue}
+	sess := sessionutil.NewMockSession(t)
+	capableMap := map[string]*sessionutil.Session{
+		"1": {SessionRaw: sessionutil.SessionRaw{ServerID: 1, ShardSplitCapable: true}},
+	}
+	sess.EXPECT().GetSessions(mock.Anything, mock.Anything).Return(capableMap, int64(1), nil).Maybe()
+	server.session = sess
 	server.SetSplitQueryViews(views)
 	server.SetSplitRetirePublisher(func(context.Context, *datapb.ShardSplitTaskInfo) error { return nil })
 	return server, task, views, queue
@@ -294,13 +300,16 @@ func TestShardSplitPlannerAndDrainingDeleteCertificate(t *testing.T) {
 	put(4, 14, datapb.SegmentLevel_L1, "", 10)
 	put(6, 12, datapb.SegmentLevel_L1, "", 10)
 	alloc.EXPECT().AllocN(int64(5)).Return(100, 105, nil).Once()
+	alloc.EXPECT().AllocN(int64(5)).Return(110, 115, nil).Once()
 	done, err := s.compactMixedSourceSegments(ctx, task)
 	require.NoError(t, err)
 	require.False(t, done)
-	require.Len(t, queue.jobs, 1)
+	require.Len(t, queue.jobs, 2)
 	require.Equal(t, []int64{2, 6}, queue.jobs[0].InputSegments)
 	require.Equal(t, datapb.CompactionType_HashSplitCompaction, queue.jobs[0].Type)
 	require.EqualValues(t, 12, queue.jobs[0].PartitionID)
+	require.Equal(t, []int64{4}, queue.jobs[1].InputSegments)
+	require.EqualValues(t, 14, queue.jobs[1].PartitionID)
 
 	// Mark all segments pure and transition into Draining with SwitchTimeTick = 20.
 	for _, id := range []int64{2, 4, 6} {
@@ -326,12 +335,17 @@ func TestShardSplitPlannerAndDrainingDeleteCertificate(t *testing.T) {
 	require.False(t, done) // TransformMaterializedTimeTick still 12
 	wal.TransformMaterializedTimeTick = 20
 
-	// Active import blocks draining until finished.
+	// Target-only import does NOT block drainSplitSource, while source import DOES.
+	require.NoError(t, s.importMeta.AddJob(ctx, bulkimport.NewJob(&datapb.ImportJob{JobID: 41, CollectionID: 31, Vchannels: []string{task.TargetVchannels[0]}, State: internalpb.ImportJobState_Uncommitted})))
+	require.False(t, s.hasSourceSplitImports(ctx, task))
+	require.True(t, s.hasSplitImports(ctx, task))
+	require.NoError(t, s.importMeta.RemoveJob(ctx, 41))
+
 	require.NoError(t, s.importMeta.AddJob(ctx, bulkimport.NewJob(&datapb.ImportJob{JobID: 42, CollectionID: 31, Vchannels: []string{src}, State: internalpb.ImportJobState_Uncommitted})))
 	done, err = s.drainSplitSource(ctx, task)
 	require.NoError(t, err)
 	require.False(t, done)
-	require.Len(t, queue.jobs, 1)
+	require.Len(t, queue.jobs, 2)
 	require.NoError(t, s.importMeta.RemoveJob(ctx, 42))
 
 	// With live L0 on S, drainSplitSource enqueues a Level0DeleteCompaction with SplitSwitchTimeTick = 20.
@@ -340,10 +354,10 @@ func TestShardSplitPlannerAndDrainingDeleteCertificate(t *testing.T) {
 	done, err = s.drainSplitSource(ctx, task)
 	require.NoError(t, err)
 	require.False(t, done)
-	require.Len(t, queue.jobs, 2)
-	require.Equal(t, []int64{11}, queue.jobs[1].InputSegments)
-	require.Equal(t, task.TargetVchannels[0], queue.jobs[1].SplitTargetVchannel)
-	require.EqualValues(t, 20, queue.jobs[1].SplitSwitchTimeTick)
+	require.Len(t, queue.jobs, 3)
+	require.Equal(t, []int64{11}, queue.jobs[2].InputSegments)
+	require.Equal(t, task.TargetVchannels[0], queue.jobs[2].SplitTargetVchannel)
+	require.EqualValues(t, 20, queue.jobs[2].SplitSwitchTimeTick)
 
 	// Once live L0 is gone and TransformMaterializedTimeTick >= 20, DataCoord
 	// advances TransformStartAfterTimetick locally without dispatching an empty L0 job!
@@ -351,7 +365,7 @@ func TestShardSplitPlannerAndDrainingDeleteCertificate(t *testing.T) {
 	done, err = s.drainSplitSource(ctx, task)
 	require.NoError(t, err)
 	require.True(t, done)
-	require.Len(t, queue.jobs, 2, "must not dispatch empty DataNode L0 job when len(l0)==0")
+	require.Len(t, queue.jobs, 3, "must not dispatch empty DataNode L0 job when len(l0)==0")
 	for _, id := range []int64{2, 4, 6} {
 		require.EqualValues(t, 20, s.meta.GetSegment(ctx, id).GetTransformStartAfterTimetick())
 	}

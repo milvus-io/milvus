@@ -2,6 +2,7 @@ package policy
 
 import (
 	"context"
+	"slices"
 	"sync"
 	"time"
 
@@ -143,10 +144,16 @@ func (policy *L0CompactionPolicy) TriggerOneCollection(ctx context.Context, coll
 	return views, newTriggerID, nil
 }
 
-func (policy *L0CompactionPolicy) isFencedOrRetiredSplitSource(collectionID UniqueID, channel string) bool {
-	if active, err := policy.Meta.ActiveShardSplit(context.Background(), collectionID); err == nil && active != nil &&
-		active.GetSourceVchannel() == channel && active.GetState() >= datapb.ShardSplitTaskState_ShardSplitSwitching {
-		return true
+func (policy *L0CompactionPolicy) isSplitL0Blocked(collectionID UniqueID, channel string) bool {
+	if active, err := policy.Meta.ActiveShardSplit(context.Background(), collectionID); err == nil && active != nil {
+		if active.GetSourceVchannel() == channel && active.GetState() >= datapb.ShardSplitTaskState_ShardSplitSwitching {
+			return true
+		}
+		if slices.Contains(active.GetTargetVchannels(), channel) &&
+			active.GetState() >= datapb.ShardSplitTaskState_ShardSplitSwitching &&
+			active.GetState() < datapb.ShardSplitTaskState_ShardSplitRetiringSource {
+			return true
+		}
 	}
 	coll := policy.Meta.GetCollection(collectionID)
 	if coll == nil || len(coll.ShardInfos) == 0 {
@@ -166,7 +173,7 @@ func (policy *L0CompactionPolicy) isFencedOrRetiredSplitSource(collectionID Uniq
 func (policy *L0CompactionPolicy) GroupL0ViewsByPartChan(collectionID UniqueID, levelZeroSegments []*view.SegmentView, triggerID UniqueID) []view.CompactionView {
 	partChanView := make(map[string]*view.LevelZeroCompactionView) // "part-chan" as key
 	for _, segView := range levelZeroSegments {
-		if policy.isFencedOrRetiredSplitSource(collectionID, segView.Label.Channel) {
+		if policy.isSplitL0Blocked(collectionID, segView.Label.Channel) {
 			continue
 		}
 		key := segView.Label.Key()
