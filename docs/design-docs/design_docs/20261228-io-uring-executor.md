@@ -56,11 +56,12 @@ budget for that batch. Partial progress and completions never extend it.
 With I/O in flight, the next completion or a 32 ms timer triggers a retry.
 Otherwise the delay doubles from 1 ms to 32 ms.
 
-When the budget expires, queued and unaccepted requests fail with
-`-EAGAIN`. The executor stops submitting to that ring. With no kernel
-submission polling thread (SQPOLL), the unaccepted entries cannot run
-later. Accepted operations keep their buffers until completion. New
-requests receive `-EAGAIN` while those operations drain.
+When the executor stops submitting, cancelled requests still waiting in the
+queues receive `-ECANCELED`. Other waiters and unaccepted batch entries
+receive the submission error (`-EAGAIN` on timeout). Without a kernel
+submission polling thread (SQPOLL), those entries cannot run later.
+Accepted operations keep their buffers until completion. After a timeout,
+new requests receive `-EAGAIN` while those operations drain.
 
 Once the old ring closes, the next request creates a fresh ring on the
 same event thread and registers the existing eventfd. A failed rebuild

@@ -396,8 +396,11 @@ struct IoUringExecutor::Impl final : folly::EventHandler,
         waiting = 0;
         for (auto* queues : {&pending, &sync_pending})
             for (auto& queue : *queues)
-                queue.clear_and_dispose(
-                    [this](Request* r) { Complete(r, failure); });
+                queue.clear_and_dispose([error](Request* r) {
+                    Complete(r,
+                             r->token.isCancellationRequested() ? -ECANCELED
+                                                                : error);
+                });
         // Submissions have stopped and the ring has no SQPOLL thread.
         while (submitted < prepared) {
             auto* request = batch[submitted++];

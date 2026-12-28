@@ -423,6 +423,7 @@ IoUringExecutorTest::CheckPartialSubmission(int error) {
     std::promise<void> full;
     int calls = 0;
     folly::CancellationSource admitted;
+    folly::CancellationSource waiting;
     submit = [&](io_uring* r) {
         switch (++calls) {
             case 1:
@@ -441,6 +442,8 @@ IoUringExecutorTest::CheckPartialSubmission(int error) {
             case 4:
                 // A cancellation after admission cannot withdraw the suffix.
                 admitted.requestCancellation();
+                // The cancellation sweep cannot run until this hook returns.
+                waiting.requestCancellation();
                 return error;
             case 5:
                 // The poll and the accepted NOP must have been reaped.
@@ -462,10 +465,11 @@ IoUringExecutorTest::CheckPartialSubmission(int error) {
     sqe = {};
     io_uring_prep_nop(&sqe);
     std::vector<Request> jobs;
-    jobs.reserve(4);
+    jobs.reserve(5);
     for (int i = 0; i < 3; ++i)
         jobs.push_back(ring.Submit(sqe, admitted.getToken()));
     jobs.push_back(ring.Submit(sqe, {}));
+    jobs.push_back(ring.Submit(sqe, waiting.getToken()));
     auto queued = folly::coro::co_withExecutor(
                       &worker, folly::coro::collectAllRange(std::move(jobs)))
                       .start();
@@ -476,11 +480,13 @@ IoUringExecutorTest::CheckPartialSubmission(int error) {
     while (!poll.isReady() || !queued.isReady()) worker.drive();
     EXPECT_GT(std::move(poll).get().value, 0);
     const auto results = std::move(queued).get();
-    ASSERT_EQ(results.size(), 4);
+    ASSERT_EQ(results.size(), 5);
+    EXPECT_EQ(results.back().value, -ECANCELED);
+    EXPECT_FALSE(results.back().received_cqe);
     EXPECT_EQ(results[0].value, 0);
     EXPECT_TRUE(results[0].received_cqe);
     const bool recovered = error == -EAGAIN;
-    for (size_t i = 1; i < results.size(); ++i) {
+    for (size_t i = 1; i + 1 < results.size(); ++i) {
         EXPECT_EQ(results[i].value, recovered ? 0 : error);
         EXPECT_EQ(results[i].received_cqe, recovered);
     }
