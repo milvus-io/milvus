@@ -2897,10 +2897,64 @@ TEST(JsonStatsExistsTest, AllAtOnceBoundsUnresolvedRawReads) {
      public:
         using ChunkedVariableColumn<Json>::ChunkedVariableColumn;
         mutable std::vector<int64_t> sizes;
+        mutable std::vector<int64_t> scan_sizes;
+        mutable std::vector<int64_t> scan_requested_lengths;
+        mutable std::vector<int64_t> scan_starts;
+        mutable int64_t scans = 0;
+
         TakeResultPtr
         Take(OpContext* ctx, TakeOptions options) const override {
             sizes.push_back(options.offsets.size);
             return ChunkedVariableColumn<Json>::Take(ctx, std::move(options));
+        }
+
+        ScanResult
+        Scan(OpContext* ctx, const ScanOptions& options) const override {
+            ++scans;
+            scan_starts.push_back(options.start_offset);
+            class RecordingCursor final : public ScanCursor {
+             public:
+                RecordingCursor(ScanResult inner,
+                                std::vector<int64_t>& sizes_out,
+                                std::vector<int64_t>& requested_out)
+                    : inner_(std::move(inner)),
+                      sizes_out_(sizes_out),
+                      requested_out_(requested_out) {
+                }
+
+                int64_t
+                Position() const override {
+                    return inner_->Position();
+                }
+
+                void
+                Seek(int64_t position) override {
+                    inner_->Seek(position);
+                }
+
+                bool
+                Next(int64_t length,
+                     ScanReadMode read_mode,
+                     ScanBatch* out) override {
+                    requested_out_.push_back(length);
+                    const bool ok = inner_->Next(length, read_mode, out);
+                    if (ok) {
+                        sizes_out_.push_back(out->size);
+                    }
+                    return ok;
+                }
+
+             private:
+                ScanResult inner_;
+                std::vector<int64_t>& sizes_out_;
+                std::vector<int64_t>& requested_out_;
+            };
+            auto inner = ChunkedVariableColumn<Json>::Scan(ctx, options);
+            if (!inner) {
+                return inner;
+            }
+            return std::make_unique<RecordingCursor>(
+                std::move(inner), scan_sizes, scan_requested_lengths);
         }
     };
     class Segment final : public segcore::ChunkedSegmentSealedImpl {
@@ -2921,50 +2975,152 @@ TEST(JsonStatsExistsTest, AllAtOnceBoundsUnresolvedRawReads) {
         }
     };
 
-    constexpr int64_t n = 17;
-    constexpr int64_t id = 55631;
-    auto schema = std::make_shared<Schema>();
-    const auto fid = schema->AddDebugField("json", DataType::JSON);
-    const std::vector<std::string> rows(n, R"({"other":1})");
-    auto stats = BuildAndLoadJsonKeyStats(
-        rows, fid, TestLocalPath, id, id, id, fid.get(), id, 1);
-    arrow::BinaryBuilder builder;
-    for (const auto& row : rows) {
-        ASSERT_TRUE(builder.Append(row).ok());
+    constexpr int64_t kRawBatchSize = 7;
+    const auto run_case = [&](int64_t id,
+                              const std::string& slot_name,
+                              const std::vector<std::string>& rows,
+                              const std::string& path,
+                              const std::vector<bool>& expected_exists,
+                              const std::vector<int64_t>& expected_take_sizes,
+                              int64_t expected_scans,
+                              const std::vector<int64_t>& expected_scan_starts,
+                              const std::vector<int64_t>& expected_scan_sizes) {
+        SCOPED_TRACE(slot_name);
+        const auto n = static_cast<int64_t>(rows.size());
+        ASSERT_EQ(expected_exists.size(), static_cast<size_t>(n));
+        auto schema = std::make_shared<Schema>();
+        const auto fid = schema->AddDebugField("json", DataType::JSON);
+        auto stats = BuildAndLoadJsonKeyStats(
+            rows, fid, TestLocalPath, id, id, id, fid.get(), id, 1);
+        arrow::BinaryBuilder builder;
+        for (const auto& row : rows) {
+            ASSERT_TRUE(builder.Append(row).ok());
+        }
+        std::shared_ptr<arrow::Array> values;
+        ASSERT_TRUE(builder.Finish(&values).ok());
+        std::vector<std::unique_ptr<Chunk>> chunks;
+        chunks.push_back(create_chunk((*schema)[fid], {values}, false));
+        auto slot = cachinglayer::Manager::GetInstance().CreateCacheSlot<Chunk>(
+            std::make_unique<TestChunkTranslator>(
+                std::vector<int64_t>{n}, slot_name, std::move(chunks)),
+            nullptr);
+        Segment segment(schema,
+                        empty_index_meta,
+                        segcore::SegcoreConfig::default_config(),
+                        id);
+        segment.raw =
+            std::make_shared<RecordingColumn>(std::move(slot), (*schema)[fid]);
+        segment.SetJsonStatsForTesting(fid,
+                                       MakeTestJsonStatsSlot(std::move(stats)));
+        auto exists = std::make_shared<expr::ExistsExpr>(
+            expr::ColumnInfo(fid, DataType::JSON, {path}));
+        exec::PhyExistsFilterExpr probe({},
+                                        exists,
+                                        "exists-batches",
+                                        nullptr,
+                                        &segment,
+                                        n,
+                                        kRawBatchSize,
+                                        0);
+        probe.SetResultCacheAllowed(false);
+        ASSERT_TRUE(probe.CanExecuteAllAtOnce());
+        ASSERT_EQ(probe.GetExecPath(), exec::ExprExecPath::JsonStats);
+        probe.SetExecuteAllAtOnce();
+        exec::QueryContext query(DEAFULT_QUERY_ID, &segment, n, MAX_TIMESTAMP);
+        exec::ExecContext context(&query);
+        exec::EvalCtx eval(&context);
+        VectorPtr result;
+        probe.Eval(eval, result);
+        const auto column = milvus::test::GetColumnVectorForTest(result);
+        ASSERT_NE(column, nullptr);
+        ASSERT_EQ(column->size(), n);
+        TargetBitmapView actual(column->GetRawData(), n);
+        EXPECT_TRUE(TargetBitmapView(column->GetValidRawData(), n).all());
+        for (int64_t i = 0; i < n; ++i) {
+            EXPECT_EQ(actual[i], expected_exists[i]) << "row " << i;
+        }
+        EXPECT_EQ(segment.raw->sizes, expected_take_sizes);
+        EXPECT_EQ(segment.raw->scans, expected_scans);
+        EXPECT_EQ(segment.raw->scan_starts, expected_scan_starts);
+        EXPECT_EQ(segment.raw->scan_sizes, expected_scan_sizes);
+        EXPECT_EQ(segment.raw->scan_requested_lengths, expected_scan_sizes);
+    };
+
+    // 1) Sparse unresolved (17 / 68 == 25%): execute_all_at_once_ widens result
+    //    batching to 68, but sparse Take remains bounded by raw_batch_size_ = 7.
+    {
+        std::vector<std::string> rows;
+        std::vector<bool> expected;
+        rows.reserve(68);
+        expected.reserve(68);
+        for (int64_t i = 0; i < 68; ++i) {
+            if (i < 51) {
+                rows.push_back(R"({"target":1})");
+                expected.push_back(true);
+            } else if (i < 66) {
+                rows.push_back(R"({"other":1})");
+                expected.push_back(false);
+            } else {
+                rows.push_back(R"({"target":null})");
+                expected.push_back(true);
+            }
+        }
+        run_case(55631,
+                 "exists_raw_batches_sparse",
+                 rows,
+                 "target",
+                 expected,
+                 std::vector<int64_t>{7, 7, 3},
+                 /*expected_scans=*/0,
+                 /*expected_scan_starts=*/{},
+                 /*expected_scan_sizes=*/{});
     }
-    std::shared_ptr<arrow::Array> values;
-    ASSERT_TRUE(builder.Finish(&values).ok());
-    std::vector<std::unique_ptr<Chunk>> chunks;
-    chunks.push_back(create_chunk((*schema)[fid], {values}, false));
-    auto slot = cachinglayer::Manager::GetInstance().CreateCacheSlot<Chunk>(
-        std::make_unique<TestChunkTranslator>(
-            std::vector<int64_t>{n}, "exists_raw_batches", std::move(chunks)),
-        nullptr);
-    Segment segment(
-        schema, empty_index_meta, segcore::SegcoreConfig::default_config(), id);
-    segment.raw =
-        std::make_shared<RecordingColumn>(std::move(slot), (*schema)[fid]);
-    segment.SetJsonStatsForTesting(fid,
-                                   MakeTestJsonStatsSlot(std::move(stats)));
-    auto exists = std::make_shared<expr::ExistsExpr>(
-        expr::ColumnInfo(fid, DataType::JSON, {"missing"}));
-    exec::PhyExistsFilterExpr probe(
-        {}, exists, "exists-batches", nullptr, &segment, n, 7, 0);
-    probe.SetResultCacheAllowed(false);
-    ASSERT_TRUE(probe.CanExecuteAllAtOnce());
-    ASSERT_EQ(probe.GetExecPath(), exec::ExprExecPath::JsonStats);
-    probe.SetExecuteAllAtOnce();
-    exec::QueryContext query(DEAFULT_QUERY_ID, &segment, n, MAX_TIMESTAMP);
-    exec::ExecContext context(&query);
-    exec::EvalCtx eval(&context);
-    VectorPtr result;
-    probe.Eval(eval, result);
-    const auto column = milvus::test::GetColumnVectorForTest(result);
-    ASSERT_NE(column, nullptr);
-    ASSERT_EQ(column->size(), n);
-    EXPECT_EQ(TargetBitmapView(column->GetRawData(), n).count(), 0);
-    EXPECT_TRUE(TargetBitmapView(column->GetValidRawData(), n).all());
-    EXPECT_EQ(segment.raw->sizes, (std::vector<int64_t>{7, 7, 3}));
+
+    // 2) Completely unresolved (17 / 17 == 100%): routes to direct sequential
+    //    Scan (0 Take calls) with Scan batches bounded by raw_batch_size_ = 7.
+    {
+        const std::vector<std::string> rows(17, R"({"other":1})");
+        const std::vector<bool> expected(17, false);
+        run_case(55632,
+                 "exists_raw_batches_all_unresolved",
+                 rows,
+                 "missing",
+                 expected,
+                 /*expected_take_sizes=*/{},
+                 /*expected_scans=*/1,
+                 /*expected_scan_starts=*/std::vector<int64_t>{0},
+                 /*expected_scan_sizes=*/std::vector<int64_t>{7, 7, 3});
+    }
+
+    // 3) Dense unresolved (17 / 25 > 25%): routes to masked sequential Scan
+    //    starting at first unresolved row (8), bounded by raw_batch_size_ = 7.
+    {
+        std::vector<std::string> rows;
+        std::vector<bool> expected;
+        rows.reserve(25);
+        expected.reserve(25);
+        for (int64_t i = 0; i < 25; ++i) {
+            if (i < 8) {
+                rows.push_back(R"({"target":1})");
+                expected.push_back(true);
+            } else if (i < 23) {
+                rows.push_back(R"({"other":1})");
+                expected.push_back(false);
+            } else {
+                rows.push_back(R"({"target":null})");
+                expected.push_back(true);
+            }
+        }
+        run_case(55633,
+                 "exists_raw_batches_dense",
+                 rows,
+                 "target",
+                 expected,
+                 /*expected_take_sizes=*/{},
+                 /*expected_scans=*/1,
+                 /*expected_scan_starts=*/std::vector<int64_t>{8},
+                 /*expected_scan_sizes=*/std::vector<int64_t>{7, 7, 3});
+    }
 }
 
 TEST(JsonStatsExistsTest, LegacyPathIndexFallsBackToOriginalColumn) {
