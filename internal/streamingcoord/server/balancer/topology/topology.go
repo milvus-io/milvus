@@ -18,6 +18,22 @@ func Next(ctx context.Context, current *streamingpb.WALReplicaTopology, writerNo
 	eligible map[int64]*types.StreamingNodeInfoWithResourceGroup, live map[int64]*types.StreamingNodeInfoWithResourceGroup,
 	load map[int64]int, reported map[int64]*streamingpb.LocalWALReplica, allocate func(context.Context) (uint64, error),
 ) (*streamingpb.WALReplicaTopology, error) {
+	return nextTopology(ctx, current, writerNode, 0, eligible, live, load, reported, allocate)
+}
+
+// NextWarmup retains the confirmed writer and places the successor as a reader,
+// even if both nodes belong to the same resource group.
+func NextWarmup(ctx context.Context, current *streamingpb.WALReplicaTopology, writerNode, warmupNode int64,
+	eligible map[int64]*types.StreamingNodeInfoWithResourceGroup, live map[int64]*types.StreamingNodeInfoWithResourceGroup,
+	load map[int64]int, reported map[int64]*streamingpb.LocalWALReplica, allocate func(context.Context) (uint64, error),
+) (*streamingpb.WALReplicaTopology, error) {
+	return nextTopology(ctx, current, writerNode, warmupNode, eligible, live, load, reported, allocate)
+}
+
+func nextTopology(ctx context.Context, current *streamingpb.WALReplicaTopology, writerNode, warmupNode int64,
+	eligible map[int64]*types.StreamingNodeInfoWithResourceGroup, live map[int64]*types.StreamingNodeInfoWithResourceGroup,
+	load map[int64]int, reported map[int64]*streamingpb.LocalWALReplica, allocate func(context.Context) (uint64, error),
+) (*streamingpb.WALReplicaTopology, error) {
 	previous := make(map[int64]*streamingpb.WALReplicaPlacement, len(current.Members))
 	for _, member := range current.Members {
 		if reported[member.WalReplicaId].GetState() != streamingpb.LocalWALReplica_CLOSED {
@@ -37,7 +53,15 @@ func Next(ctx context.Context, current *streamingpb.WALReplicaTopology, writerNo
 		// An explicit close retains the last allocated writer term.
 		clear(selected)
 	}
-	ids := make([]int64, 0, len(selected))
+	ids := make([]int64, 0, len(selected)+1)
+	if warmupNode != 0 {
+		rg := eligible[warmupNode].ResourceGroup
+		if rg == eligible[writerNode].ResourceGroup {
+			ids = append(ids, warmupNode)
+		} else {
+			selected[rg] = warmupNode
+		}
+	}
 	for _, id := range selected {
 		ids = append(ids, id)
 	}

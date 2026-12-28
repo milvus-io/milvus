@@ -4,7 +4,7 @@ Singletons running inside StreamingCoord that manage [PChannel/VChannel/CChannel
 
 ## Functionality
 
-- **PChannel assignment**: Assigns each PChannel to exactly one StreamingNode via a pluggable balance policy (default: `vchannelfair`). Rebalancing is triggered by node join/leave, VChannel count change, periodic timer, or manual `Trigger()`.
+- **PChannel assignment**: Selects one writer per PChannel via a pluggable balance policy (default: `vchannelfair`). Rebalancing is triggered by node join/leave, VChannel count change, periodic timer, or manual `Trigger()`.
 - **Node health monitoring**: Watches StreamingNode status. Unhealthy nodes have their PChannels marked UNAVAILABLE and reassigned. StreamingNode file-resource consumers prepare their own inventories through the pull path; QN file-resource push acknowledgments are not a prerequisite for SN assignment.
 - **VChannel allocation**: `AllocVirtualChannels()` assigns new VChannels to the least-loaded `AvailableInReplication` PChannels.
 - **CChannel management**: Persists which PChannel hosts the singleton CChannel. The coordinator initializes the immutable binding. Streaming clients read its PChannel from the configured streaming catalog and cache the derived control VChannel.
@@ -13,18 +13,22 @@ Singletons running inside StreamingCoord that manage [PChannel/VChannel/CChannel
   - **No replication config** or **not joined**: All PChannels are available.
   - **Joined replication**: Only PChannels listed in the current cluster's `ReplicateConfiguration.pchannels` are available.
 
-## PChannel State Machine
+## PChannel placement and confirmation
 
-```
-UNINITIALIZED → ASSIGNING → ASSIGNED → UNAVAILABLE → ASSIGNING → ...
-```
+The balancer persists a `WALReplicaTopology` per PChannel. Each nonempty
+topology identifies the members, one writer replica and its term. Membership
+changes advance the revision and preserve the term when the writer stays
+in place. Coord broadcasts the complete topology set over Sync. The routing
+view in `ChannelManager.ObserveWriters` reflects matching RW reports from
+live registrations. A granted writer can still be opening.
 
-- **UNINITIALIZED**: Initial state for new PChannels (from config or dynamic `AddPChannels()`).
-- **ASSIGNING**: Term incremented, persisted to catalog. Waiting for StreamingNode to confirm WAL open.
-- **ASSIGNED**: StreamingNode confirmed. Operational.
-- **UNAVAILABLE**: Node failure or Term mismatch. Queued for reassignment.
-
-Assignment is two-phase: `AssignPChannels` (persist + increment Term) → `AssignPChannelsDone` (StreamingNode confirms). If the node fails during ASSIGNING, the PChannel stays in ASSIGNING and is re-assigned on the next rebalance cycle.
+For a voluntary move, keep the confirmed eligible writer serving while the
+destination warms as RO. Grant the next term when the destination confirms
+RO and its QueryViews are ready. Older replica-aware nodes omit the readiness
+bit, so their RO report suffices. Automatic moves share a per-destination
+concurrency limit across both phases. Cold starts, lost or ended writers and
+evacuation of stopping or frozen nodes bypass this admission step.
+See [WAL replica reconciliation](../../../design-docs/design_docs/wal/wal-replica-state-machine.md).
 
 ## Manual WAL migration
 
@@ -37,20 +41,19 @@ An omitted destination selects healthy, unfrozen SNs from the normal WAL
 resource-group eligibility set, excluding the source. Explicit destinations
 must satisfy the same eligibility checks. Copy mode is unsupported.
 
-Selection and migration execute in the Balancer's serialized request loop, so
-automatic balancing cannot change ownership between selection and assignment.
-The operation validates the selected channels before persisting any intent,
-then reuses normal assignment: persist ASSIGNING with a new term, remove old
-WAL assignments, ask the target SN to open the WAL, and persist ASSIGNED.
-Only completion of all selected assignments returns success. A canceled or
-failed operation can have partial effects; persisted ASSIGNING state remains
-recoverable by ordinary balancing. Cancellation while queued does not start a
-migration. Manual placement remains available when optional rebalance is off;
-it does not permanently pin the channels against later automatic balancing.
+The serialized balance loop validates the selected channels and destinations.
+It keeps each requested destination, source term and caller context in memory
+across rounds, including when automatic rebalancing is disabled. The request
+overrides policy during RO warm-up and promotion. It bypasses concurrency,
+interval and retry backoff for graceful moves. The RO readiness check still
+applies while the source remains a confirmed, eligible writer.
 
-Success is a WAL assignment barrier, not a barrier for associated QueryViews
-to become Up or for all in-flight queries to drain. No QueryView-ready wait is
-part of this API.
+The caller waits outside the loop until all destinations report RW at a
+higher term than their respective sources. This does not guarantee that
+in-flight queries have drained. Each intent expires on confirmation, caller
+cancellation or loss of destination eligibility. A newer request can replace
+it. Cancellation leaves already persisted topology changes in place. After a
+Coord restart, normal balancing resumes from the catalog and fresh inventories.
 
 The legacy Proxy REST `/management/querycoord/transfer/channel` is a deprecated
 successful no-op: it always responds HTTP 200 with a `msg` stating that it is

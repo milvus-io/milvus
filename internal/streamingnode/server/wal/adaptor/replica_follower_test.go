@@ -837,6 +837,7 @@ func TestReplicaFollowTruncatesWithPhysicalID(t *testing.T) {
 	w.replicaBuffer = b
 	w.readQueries = vchannel.NewReplicaQueries(ctx, "p", b, 10)
 	w.follower = newFollower("p", nil, nil)
+	w.follower.hasSnapshot = true
 	b.Observe([]message.ImmutableMessage{newScannerTestMessage(t, 20, "v1", message.MessageTypeInsert, true)}, 20)
 	id := walimplstest.NewTestMessageID(12)
 	applied := make(chan error, 1)
@@ -856,6 +857,8 @@ func TestReplicaFollowTruncatesWithPhysicalID(t *testing.T) {
 	}).Build().UnPatch()
 	w.startFollowing()
 	w.startFollowing()
+	hasSnapshot, _, _ := w.follower.readinessTargets()
+	require.False(t, hasSnapshot)
 	select {
 	case err := <-applied:
 		require.NoError(t, err)
@@ -876,4 +879,52 @@ func TestReplicaFollowTruncatesWithPhysicalID(t *testing.T) {
 	defer replay.UnPatch()
 	_, err = c.Window(ctx, 20, "")
 	require.ErrorIs(t, err, context.DeadlineExceeded)
+}
+
+func TestROQueryViewsReady(t *testing.T) {
+	w := &roWALAdaptorImpl{}
+	ready, _, _ := w.QueryViewsReady()
+	require.True(t, ready)
+	resources := newQueryShutdownTestResMgr(nil)
+	w.readViews = snview.RecoverPChannelSNQueryViewHandler(t.Context(), "p", nil, resources, nil)
+	defer w.readViews.CloseForHandoff()
+	ready, _, _ = w.QueryViewsReady()
+	require.True(t, ready)
+	f := newFollower("p", w.readViews, nil)
+	w.follower = f
+	ready, changed, _ := w.QueryViewsReady()
+	require.False(t, ready)
+	state := &streamingpb.WALReplicaState{}
+	require.NoError(t, f.apply(t.Context(), state, false))
+	require.NoError(t, f.apply(t.Context(), state, true))
+	select {
+	case <-changed:
+	default:
+		t.Fatal("snapshot did not wake subscriber")
+	}
+	ready, _, _ = w.QueryViewsReady()
+	require.True(t, ready)
+	view := newQueryShutdownTestView("p_1v0", 10, viewpb.QueryViewState_QueryViewStateUp)
+	state.QueryViews = []*viewpb.QueryViewOfShard{view}
+	mockey.PatchConvey("readiness is fenced while dispatching", t, func() {
+		mockey.Mock((*snview.SNQueryViewHandler).ApplyViews).To(func(_ *snview.SNQueryViewHandler, _ []handler.ApplyView) {
+			ready, ch, views := w.QueryViewsReady()
+			require.False(t, ready)
+			require.NotNil(t, ch)
+			require.Nil(t, views)
+		}).Build()
+		require.NoError(t, f.apply(t.Context(), state, false))
+	})
+	require.NoError(t, f.apply(t.Context(), state, true))
+	ready, _, views := w.QueryViewsReady()
+	require.False(t, ready)
+	acquired, ok := resources.getAcquired(viewKey(view))
+	require.True(t, ok)
+	acquired.OnReady()
+	select {
+	case <-views:
+	case <-time.After(time.Second):
+		t.Fatal("missing view notification")
+	}
+	require.Eventually(t, func() bool { ready, _, _ := w.QueryViewsReady(); return ready }, time.Second, time.Millisecond)
 }

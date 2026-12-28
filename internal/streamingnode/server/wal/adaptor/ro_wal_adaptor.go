@@ -255,6 +255,12 @@ func (w *roWALAdaptorImpl) startFollowing() {
 	if w.stopFollow != nil {
 		return
 	}
+	// A demoted reader can still hold the previous writer's snapshot.
+	// Wait for the new Watch before advertising readiness again.
+	w.follower.mu.Lock()
+	w.follower.hasSnapshot = false
+	w.follower.notifyTargetsLocked()
+	w.follower.mu.Unlock()
 	w.readQueries.SetWriter(false)
 	ctx, cancel := context.WithCancel(w.availableCtx)
 	w.stopFollow = cancel
@@ -334,4 +340,21 @@ func (w *roWALAdaptorImpl) ReadRange(ctx context.Context, startID message.Messag
 			}
 		}
 	}
+}
+
+// QueryViewsReady subscribes independently to writer targets and local recovery.
+func (w *roWALAdaptorImpl) QueryViewsReady() (bool, <-chan struct{}, <-chan struct{}) {
+	if w.readViews == nil {
+		return true, nil, nil
+	}
+	if w.follower == nil {
+		ready, changed := w.readViews.QueryViewsReady(nil)
+		return ready, nil, changed
+	}
+	snapshot, targets, followerChanged := w.follower.readinessTargets()
+	if !snapshot || targets == nil {
+		return false, followerChanged, nil
+	}
+	ready, changed := w.readViews.QueryViewsReady(targets)
+	return ready, followerChanged, changed
 }

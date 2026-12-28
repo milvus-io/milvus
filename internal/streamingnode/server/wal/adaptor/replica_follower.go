@@ -22,14 +22,17 @@ type followerView struct {
 	target     viewpb.QueryViewState
 }
 type replicaFollower struct {
-	channel   string
-	handler   *snview.SNQueryViewHandler
-	mu        sync.Mutex
-	current   map[qviews.QueryViewKey]*followerView
-	pending   map[qviews.QueryViewKey]*streamingpb.WALQueryViewReport
-	changed   chan struct{}
-	applyMu   sync.Mutex
-	sentFloor *uint64
+	channel        string
+	handler        *snview.SNQueryViewHandler
+	mu             sync.Mutex
+	current        map[qviews.QueryViewKey]*followerView
+	pending        map[qviews.QueryViewKey]*streamingpb.WALQueryViewReport
+	changed        chan struct{}
+	applyMu        sync.Mutex
+	sentFloor      *uint64
+	hasSnapshot    bool
+	applying       bool
+	targetsChanged chan struct{}
 }
 
 func newFollower(channel string, h *snview.SNQueryViewHandler, recovered []*viewpb.QueryViewOfShard) *replicaFollower {
@@ -54,6 +57,8 @@ func (f *replicaFollower) apply(ctx context.Context, state *streamingpb.WALRepli
 		targets[viewKey(view)] = &followerView{definition: view, target: view.Meta.State}
 	}
 	f.mu.Lock()
+	f.applying = true
+	f.notifyTargetsLocked()
 	if snapshot {
 		clear(f.pending)
 		f.sentFloor = nil
@@ -92,6 +97,11 @@ func (f *replicaFollower) apply(ctx context.Context, state *streamingpb.WALRepli
 		f.handler.ApplyViews(preparing[i : i+1])
 	}
 	f.handler.ApplyViews(retiring)
+	f.mu.Lock()
+	f.applying = false
+	f.hasSnapshot = f.hasSnapshot || snapshot
+	f.notifyTargetsLocked()
+	f.mu.Unlock()
 	return nil
 }
 
@@ -156,4 +166,30 @@ func (f *replicaFollower) nextRequest(ctx context.Context, buffer *replica.Buffe
 		case <-f.changed:
 		}
 	}
+}
+
+func (f *replicaFollower) notifyTargetsLocked() {
+	if f.targetsChanged != nil {
+		close(f.targetsChanged)
+		f.targetsChanged = nil
+	}
+}
+
+// A nil target set means dispatch is incomplete. An empty snapshot is valid.
+func (f *replicaFollower) readinessTargets() (bool, map[qviews.QueryViewKey]struct{}, <-chan struct{}) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.targetsChanged == nil {
+		f.targetsChanged = make(chan struct{})
+	}
+	if !f.hasSnapshot || f.applying {
+		return f.hasSnapshot, nil, f.targetsChanged
+	}
+	targets := make(map[qviews.QueryViewKey]struct{})
+	for key, cmd := range f.current {
+		if cmd.target == viewpb.QueryViewState_QueryViewStateUp {
+			targets[key] = struct{}{}
+		}
+	}
+	return true, targets, f.targetsChanged
 }

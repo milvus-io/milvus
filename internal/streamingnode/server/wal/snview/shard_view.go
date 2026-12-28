@@ -32,19 +32,20 @@ type snShardView struct {
 	recoveryChanged chan struct{}
 	// queriesStopped fails acquisitions with a shutdown error; set by WAL
 	// shutdown before it waits for in-flight queries.
-	queriesStopped  bool
-	closed          bool
-	detached        bool
-	ctx             context.Context
-	pchannel        string
-	shardID         qviews.ShardID
-	collectionID    int64
-	hasCollectionID bool
-	views           map[qviews.QueryViewVersion]*snViewEntry
-	catalog         metastore.StreamingNodeCataLog
-	resMgr          StreamingNodeResourceManager
-	leaseDuration   time.Duration
-	onEmpty         func(*snShardView) // called (under mu) when the last view entry is removed
+	queriesStopped    bool
+	closed            bool
+	detached          bool
+	ctx               context.Context
+	pchannel          string
+	shardID           qviews.ShardID
+	collectionID      int64
+	hasCollectionID   bool
+	views             map[qviews.QueryViewVersion]*snViewEntry
+	catalog           metastore.StreamingNodeCataLog
+	resMgr            StreamingNodeResourceManager
+	leaseDuration     time.Duration
+	onReadinessChange func()
+	onEmpty           func(*snShardView) // called (under mu) when the last view entry is removed
 }
 
 // snViewEntry pairs an ApplyView (carrying the OnReport callback) with its state machine.
@@ -269,6 +270,9 @@ func (s *snShardView) startPreparingLocked(av *handler.ApplyView, failed *snView
 		s.notifyRecoveryChangedLocked()
 	}
 	s.views[key.QueryViewVersion] = entry
+	if s.onReadinessChange != nil {
+		s.onReadinessChange()
+	}
 	s.publishReplicaLocked(entry)
 	qvobserve.Observe(s.ctx, qvobserve.StreamingNodeAcquireResourceEvent{View: key})
 	s.consumeReport(entry)
@@ -606,6 +610,9 @@ func (s *snShardView) stopQueryAcquisition() {
 }
 
 func (s *snShardView) notifyRecoveryChangedLocked() {
+	if s.onReadinessChange != nil {
+		s.onReadinessChange()
+	}
 	if s.recoveryChanged != nil {
 		close(s.recoveryChanged)
 		s.recoveryChanged = nil

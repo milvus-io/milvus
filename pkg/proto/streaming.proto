@@ -1423,6 +1423,10 @@ message LocalWALReplica {
     State state = 3;
     // Present only for RW and identifies the term actually serving writes.
     optional int64 writer_term = 4;
+    // Present on RO replicas supporting warm-up readiness reporting. True once
+    // catalog recovery finishes and the writer's Watch Up targets are locally Up.
+    // Absent on older nodes during rolling upgrades.
+    optional bool query_views_ready = 5;
 }
 
 message SyncWALReplicasResponse {

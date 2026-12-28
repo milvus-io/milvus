@@ -7,6 +7,7 @@ import (
 	"github.com/cockroachdb/errors"
 
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/balancer/channel"
+	"github.com/milvus-io/milvus/internal/streamingcoord/server/balancer/topology"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
@@ -97,8 +98,6 @@ func (b *balancerImpl) requestChannelTransfer(ctx context.Context, req TransferC
 	}
 	b.Logger().Info(ctx, "transfer WAL channels", mlog.Int64("source", req.SourceNodeID),
 		mlog.Int64("target", req.TargetNodeID), mlog.String("channel", req.ChannelName), mlog.Int("pchannelCount", len(assignments)))
-	// TODO: Only wait for targets accepted by the durable topology. An ongoing
-	// writer handoff can defer a conflicting manual transfer.
 	_, err = b.balanceWithTargets(ctx, assignments)
 	return assignments, err
 }
@@ -152,4 +151,36 @@ func planChannelTransfer(view *channel.PChannelView, nodes map[int64]*types.Stre
 		counts[target]++
 	}
 	return assignments, nil
+}
+
+type manualTransferIntent struct {
+	targetNode int64
+	fromTerm   int64
+	ctx        context.Context
+}
+
+// During warm-up the durable writer still points to the source. Keep the
+// requested destination across policy rounds until the call ends or succeeds.
+// nodeStatus has already been filtered by live placement eligibility.
+func (b *balancerImpl) applyManualTransfers(ctx context.Context, requested map[types.ChannelID]types.PChannelInfoAssigned,
+	targets map[string]int64, confirmed map[string]types.PChannelInfoAssigned, nodeStatus map[int64]*types.StreamingNodeStatus,
+) topology.PlanOptions {
+	if len(requested) > 0 && b.manualTransfers == nil {
+		b.manualTransfers = make(map[string]*manualTransferIntent)
+	}
+	for id, route := range requested {
+		b.manualTransfers[id.Name] = &manualTransferIntent{targetNode: route.Node.ServerID, fromTerm: route.Channel.Term, ctx: ctx}
+	}
+	opts := topology.PlanOptions{ImmediatePacing: make(map[string]bool, len(b.manualTransfers))}
+	for name, intent := range b.manualTransfers {
+		writer := confirmed[name]
+		if intent.ctx.Err() != nil || nodeStatus[intent.targetNode] == nil ||
+			(writer.Node.ServerID == intent.targetNode && writer.Channel.Term > intent.fromTerm) {
+			delete(b.manualTransfers, name)
+			continue
+		}
+		targets[name] = intent.targetNode
+		opts.ImmediatePacing[name] = true
+	}
+	return opts
 }
