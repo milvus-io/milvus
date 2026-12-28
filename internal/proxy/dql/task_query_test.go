@@ -217,7 +217,9 @@ func TestQueryTaskPreExecuteUsesStrongVisibility(t *testing.T) {
 		name          string
 		updateTime    time.Time
 		guaranteeTime time.Time
+		useDefault    bool
 	}{
+		{name: "collection default overrides request", updateTime: queryUpdateTime, guaranteeTime: schedulerTime, useDefault: true},
 		{name: "query timestamp", updateTime: queryUpdateTime, guaranteeTime: schedulerTime},
 		{name: "newer schema", updateTime: schedulerTime.Add(time.Second), guaranteeTime: schedulerTime.Add(time.Second)},
 	} {
@@ -241,12 +243,17 @@ func TestQueryTaskPreExecuteUsesStrongVisibility(t *testing.T) {
 					GuaranteeTimestamp: 0,
 				},
 			}
+			if tc.useDefault {
+				task.request.UseDefaultConsistency = true
+				task.request.ConsistencyLevel = commonpb.ConsistencyLevel_Bounded
+			}
 			require.NoError(t, task.OnEnqueue())
 			require.False(t, task.CanSkipAllocTimestamp())
 			task.SetTs(schedulerTS)
 
 			require.NoError(t, task.PreExecute(ctx))
 			require.Equal(t, commonpb.ConsistencyLevel_Strong, task.GetConsistencyLevel())
+			require.Equal(t, commonpb.ConsistencyLevel_Strong, task.shardQueryRequest(1, "ch").GetReq().GetConsistencyLevel())
 			require.Equal(t, tsoutil.ComposeTSByTime(tc.guaranteeTime), task.GetGuaranteeTimestamp())
 			// Strong Query uses its own timestamp plus the metadata fence, leaving
 			// MVCC selection to QueryNode. TTL clocks follow normal preprocessing.

@@ -2354,6 +2354,15 @@ PhyUnaryRangeFilterExpr::ExecTextMatch(const OffsetVector* offsets) {
                               ? snapshot_->GetTextIndex(op_ctx_, field_id_)
                               : segment_->GetTextIndex(op_ctx_, field_id_);
                 auto index = pw.get();
+                // A document missing from the growing reader is treated as
+                // NULL, even under NOT. Only relaxed reads may use that view.
+                if (segment_->type() == SegmentType::Growing &&
+                    consistency_level_ !=
+                        proto::common::ConsistencyLevel::Bounded &&
+                    consistency_level_ !=
+                        proto::common::ConsistencyLevel::Eventually) {
+                    index->EnsureAddedDocumentsVisible();
+                }
                 TargetBitmap res;
                 if (op_type == proto::plan::OpType::TextMatch) {
                     res = index->MatchQuery(query, min_should_match);

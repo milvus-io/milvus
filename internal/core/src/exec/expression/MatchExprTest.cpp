@@ -5545,8 +5545,10 @@ namespace {
 
 // Growing text indexes commit inserted rows on a wall-clock interval, which a
 // slow build can exceed at any point. Tests of uncommitted rows use an interval
-// longer than any test run and commit explicitly.
+// longer than any test run. Bounded reads keep the tail uncommitted until
+// the first Strong read makes it visible.
 constexpr int64_t kTextCommitAfterTestMs = 60 * 60 * 1000;
+using proto::common::ConsistencyLevel;
 
 SegmentGrowingPtr
 CreateGrowingSegmentWithTextCommitInterval(const SchemaPtr& schema,
@@ -5666,7 +5668,8 @@ TEST_P(MatchExprStructText, UncommittedGrowingTextRowsStayUnknownUnderMatch) {
         auto plan =
             CreateRetrievePlanByExpr(schema, bytes.data(), bytes.size());
         auto node = plan->plan_node_->plannodes_->sources().front();
-        auto hits = ExecuteQueryExpr(node, growing.get(), 4, MAX_TIMESTAMP);
+        auto hits = ExecuteQueryExpr(
+            node, growing.get(), 4, MAX_TIMESTAMP, ConsistencyLevel::Bounded);
         ASSERT_EQ(hits.size(), 4);
         EXPECT_EQ(bool(hits[0]), expected[0]);
         EXPECT_EQ(bool(hits[1]), expected[1]);
@@ -5674,8 +5677,12 @@ TEST_P(MatchExprStructText, UncommittedGrowingTextRowsStayUnknownUnderMatch) {
         EXPECT_FALSE(bool(hits[3]));
 
         exec::OffsetVector offsets{3, 1, 2, 0};
-        auto batch = test::gen_filter_res(
-            node.get(), growing.get(), 4, MAX_TIMESTAMP, &offsets);
+        auto batch = test::gen_filter_res(node.get(),
+                                          growing.get(),
+                                          4,
+                                          MAX_TIMESTAMP,
+                                          &offsets,
+                                          ConsistencyLevel::Bounded);
         ASSERT_EQ(batch->size(), offsets.size());
         TargetBitmapView data(batch->GetRawData(), batch->size());
         TargetBitmapView valid(batch->GetValidRawData(), batch->size());
@@ -5691,13 +5698,7 @@ TEST_P(MatchExprStructText, UncommittedGrowingTextRowsStayUnknownUnderMatch) {
     }
     ASSERT_EQ(growing->GetTextIndex(nullptr, body).get()->Count(), 2);
 
-    // Phase B: commit/reload makes all 5 elements visible and all rows
-    // definite.
-    {
-        auto idx = growing->GetTextIndex(nullptr, body);
-        idx.get()->Commit();
-        idx.get()->Reload();
-    }
+    // Phase B: the first Strong read makes all five elements visible.
     for (size_t idx_case = 0; idx_case < cases.size(); ++idx_case) {
         const auto& [query, expected] = cases[idx_case];
         SCOPED_TRACE("committed: " + query);
@@ -5784,7 +5785,7 @@ TEST_P(MatchExprStructText,
     };
 
     // Each uncommitted sub-phase uses a fresh segment. Rows 2-4 stay
-    // uncommitted until the test commits them.
+    // uncommitted until the first Strong read.
     auto make_uncommitted_growing = [&]() {
         auto seg = CreateGrowingSegmentWithTextCommitInterval(
             schema, kTextCommitAfterTestMs);
@@ -5860,7 +5861,8 @@ TEST_P(MatchExprStructText,
             solo_plan->plan_node_->plannodes_->sources().front(),
             empty_growing.get(),
             5,
-            MAX_TIMESTAMP);
+            MAX_TIMESTAMP,
+            ConsistencyLevel::Bounded);
         ASSERT_EQ(solo_hits.size(), 5);
         EXPECT_EQ(bool(solo_hits[2]), ec.expected);
 
@@ -5871,7 +5873,8 @@ TEST_P(MatchExprStructText,
             pair_plan->plan_node_->plannodes_->sources().front(),
             empty_growing.get(),
             5,
-            MAX_TIMESTAMP);
+            MAX_TIMESTAMP,
+            ConsistencyLevel::Bounded);
         ASSERT_EQ(pair_hits.size(), 5);
         EXPECT_EQ(bool(pair_hits[2]), ec.expected);
 
@@ -5880,24 +5883,26 @@ TEST_P(MatchExprStructText,
             schema, raw_bytes.data(), raw_bytes.size());
         auto raw_node = raw_plan->plan_node_->plannodes_->sources().front();
 
-        auto solo_offset_vec = test::gen_filter_res(
-            raw_node.get(),
-            empty_growing.get(),
-            5,
-            MAX_TIMESTAMP,
-            const_cast<exec::OffsetVector*>(&single_empty));
+        auto solo_offset_vec =
+            test::gen_filter_res(raw_node.get(),
+                                 empty_growing.get(),
+                                 5,
+                                 MAX_TIMESTAMP,
+                                 const_cast<exec::OffsetVector*>(&single_empty),
+                                 ConsistencyLevel::Bounded);
         ASSERT_EQ(solo_offset_vec->size(), 1);
         TargetBitmapView solo_vals(solo_offset_vec->GetRawData(), 1);
         TargetBitmapView solo_valid(solo_offset_vec->GetValidRawData(), 1);
         EXPECT_EQ(bool(solo_vals[0]), ec.expected);
         EXPECT_TRUE(bool(solo_valid[0]));
 
-        auto batch_offset_vec = test::gen_filter_res(
-            raw_node.get(),
-            empty_growing.get(),
-            5,
-            MAX_TIMESTAMP,
-            const_cast<exec::OffsetVector*>(&tail_offsets));
+        auto batch_offset_vec =
+            test::gen_filter_res(raw_node.get(),
+                                 empty_growing.get(),
+                                 5,
+                                 MAX_TIMESTAMP,
+                                 const_cast<exec::OffsetVector*>(&tail_offsets),
+                                 ConsistencyLevel::Bounded);
         ASSERT_EQ(batch_offset_vec->size(), tail_offsets.size());
         TargetBitmapView batch_vals(batch_offset_vec->GetRawData(),
                                     tail_offsets.size());
@@ -6000,7 +6005,11 @@ TEST_P(MatchExprStructText,
             auto plan =
                 CreateRetrievePlanByExpr(schema, bytes.data(), bytes.size());
             auto node = plan->plan_node_->plannodes_->sources().front();
-            auto hits = ExecuteQueryExpr(node, growing.get(), 5, MAX_TIMESTAMP);
+            auto hits = ExecuteQueryExpr(node,
+                                         growing.get(),
+                                         5,
+                                         MAX_TIMESTAMP,
+                                         ConsistencyLevel::Bounded);
             ASSERT_EQ(hits.size(), 5);
             for (int64_t i = 0; i < 5; ++i) {
                 EXPECT_EQ(bool(hits[i]), tc.uncommitted[i]);
@@ -6011,7 +6020,8 @@ TEST_P(MatchExprStructText,
                 growing.get(),
                 5,
                 MAX_TIMESTAMP,
-                const_cast<exec::OffsetVector*>(&all_offsets));
+                const_cast<exec::OffsetVector*>(&all_offsets),
+                ConsistencyLevel::Bounded);
             ASSERT_EQ(offset_batch->size(), all_offsets.size());
             TargetBitmapView values(offset_batch->GetRawData(),
                                     offset_batch->size());
@@ -6026,12 +6036,7 @@ TEST_P(MatchExprStructText,
         ASSERT_EQ(growing->GetTextIndex(nullptr, body).get()->Count(), 2);
     }
 
-    {
-        auto idx = growing->GetTextIndex(nullptr, body);
-        idx.get()->Commit();
-        idx.get()->Reload();
-    }
-
+    // The first Strong predicate must also refresh compound text filters.
     for (size_t idx_case = 0; idx_case < compound_cases.size(); ++idx_case) {
         const auto& tc = compound_cases[idx_case];
         SCOPED_TRACE(tc.query);

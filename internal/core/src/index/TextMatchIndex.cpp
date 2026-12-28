@@ -300,10 +300,14 @@ TextMatchIndex::AddTextsGrowing(size_t n,
                 null_offset_.end(), null_offsets.begin(), null_offsets.end());
         }
     }
-    wrapper_->add_data(texts, n, offset_begin);
-    if (n > 0) {
-        added_count_.fetch_add(static_cast<int64_t>(n),
-                               std::memory_order_release);
+    {
+        // Adding documents and committing both mutate the same Tantivy writer.
+        std::lock_guard lock(mtx_);
+        wrapper_->add_data(texts, n, offset_begin);
+        if (n > 0) {
+            added_count_.fetch_add(static_cast<int64_t>(n),
+                                   std::memory_order_release);
+        }
     }
     if (shouldTriggerCommit()) {
         Commit();
@@ -521,6 +525,31 @@ TextMatchIndex::RegisterAnalyzer(const char* analyzer_name,
     wrapper_->register_tokenizer(analyzer_name, analyzer_params);
 }
 
+void
+TextMatchIndex::EnsureAddedDocumentsVisible() {
+    // Counts track documents, not a contiguous row prefix. Inserts can finish
+    // out of order and a struct array row can contribute multiple documents.
+    const auto required = added_count_.load(std::memory_order_acquire);
+    if (reloaded_count_.load(std::memory_order_acquire) >= required) {
+        return;
+    }
+
+    // Commit() and Reload() use try_lock for periodic maintenance. A read
+    // requiring visibility must wait for the writer and recheck both stages.
+    std::lock_guard lock(mtx_);
+    if (committed_count_.load(std::memory_order_acquire) < required) {
+        const auto target = added_count_.load(std::memory_order_acquire);
+        wrapper_->commit();
+        committed_count_.store(target, std::memory_order_release);
+        last_commit_time_.store(stdclock::now());
+    }
+    if (reloaded_count_.load(std::memory_order_acquire) < required) {
+        const auto committed = committed_count_.load(std::memory_order_acquire);
+        wrapper_->reload();
+        reloaded_count_.store(committed, std::memory_order_release);
+    }
+}
+
 // Refresh a growing index if due, then allocate the result bitset. Shared by
 // the text-index query methods so the commit/reload logic lives in one place.
 TargetBitmap
@@ -530,19 +559,7 @@ TextMatchIndex::PrepareBitset() {
             reloaded_count_.load(std::memory_order_acquire) == 0 &&
             added_count_.load(std::memory_order_acquire) > 0;
         if (initial_publish) {
-            std::unique_lock<std::mutex> lck(mtx_);
-            const auto target = added_count_.load(std::memory_order_acquire);
-            if (committed_count_.load(std::memory_order_acquire) < target) {
-                wrapper_->commit();
-                committed_count_.store(target, std::memory_order_release);
-                last_commit_time_.store(stdclock::now());
-            }
-            const auto committed =
-                committed_count_.load(std::memory_order_acquire);
-            if (reloaded_count_.load(std::memory_order_acquire) < committed) {
-                wrapper_->reload();
-                reloaded_count_.store(committed, std::memory_order_release);
-            }
+            EnsureAddedDocumentsVisible();
         } else if (shouldTriggerCommit()) {
             Commit();
             Reload();

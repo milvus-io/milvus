@@ -171,13 +171,19 @@ gen_filter_res(milvus::plan::PlanNode* plan_node,
                const milvus::segcore::SegmentInternalInterface* segment,
                uint64_t active_count,
                uint64_t timestamp,
-               FixedVector<int32_t>* offsets = nullptr) {
+               FixedVector<int32_t>* offsets = nullptr,
+               int32_t consistency_level = 0) {
     auto filter_node = dynamic_cast<milvus::plan::FilterBitsNode*>(plan_node);
     assert(filter_node != nullptr);
     std::vector<milvus::expr::TypedExprPtr> filters;
     filters.emplace_back(filter_node->filter());
-    auto query_context = std::make_shared<milvus::exec::QueryContext>(
-        DEAFULT_QUERY_ID, segment, active_count, timestamp);
+    auto query_context =
+        std::make_shared<milvus::exec::QueryContext>(DEAFULT_QUERY_ID,
+                                                     segment,
+                                                     active_count,
+                                                     timestamp,
+                                                     0,
+                                                     consistency_level);
 
     std::unique_ptr<milvus::exec::ExecContext> exec_context =
         std::make_unique<milvus::exec::ExecContext>(query_context.get());

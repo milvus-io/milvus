@@ -95,6 +95,10 @@ class TextMatchIndex : public InvertedIndexTantivy<std::string> {
     void
     Reload();
 
+    // Wait for the growing reader to cover all documents added before this call.
+    void
+    EnsureAddedDocumentsVisible();
+
  public:
     void
     CreateReader(SetBitsetFn set_bitset);
