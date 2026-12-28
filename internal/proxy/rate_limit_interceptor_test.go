@@ -292,6 +292,15 @@ func TestRateLimitInterceptor(t *testing.T) {
 		assert.ErrorIs(t, merr.Error(importResponse.GetStatus()), merr.ErrServiceQuotaExceeded)
 		testGetFailedResponse(&milvuspb.SearchRequest{}, internalpb.RateType_DQLSearch, merr.ErrServiceDiskLimitExceeded, "search")
 		testGetFailedResponse(&milvuspb.QueryRequest{}, internalpb.RateType_DQLQuery, merr.ErrServiceQuotaExceeded, "query")
+		// Every request type that GetRequestInfo charges needs a response here:
+		// without one the rate limit is returned as a bare error, and the
+		// request metric counts it as a system rejection instead of a retry.
+		hybridResponse, ok := GetFailedResponse(&milvuspb.HybridSearchRequest{}, merr.ErrServiceRateLimit).(*milvuspb.SearchResults)
+		require.True(t, ok)
+		assert.ErrorIs(t, merr.Error(hybridResponse.GetStatus()), merr.ErrServiceRateLimit)
+		refreshResponse, ok := GetFailedResponse(&milvuspb.RefreshExternalCollectionRequest{}, merr.ErrServiceRateLimit).(*milvuspb.RefreshExternalCollectionResponse)
+		require.True(t, ok)
+		assert.ErrorIs(t, merr.Error(refreshResponse.GetStatus()), merr.ErrServiceRateLimit)
 		testGetFailedResponse(&milvuspb.CreateCollectionRequest{}, internalpb.RateType_DDLCollection, merr.ErrServiceRateLimit, "createCollection")
 		assert.NotNil(t, GetFailedResponse(&milvuspb.RestoreExternalSnapshotRequest{}, merr.ErrServiceRateLimit))
 		assert.NotNil(t, GetFailedResponse(&milvuspb.ExportSnapshotRequest{}, merr.ErrServiceRateLimit))

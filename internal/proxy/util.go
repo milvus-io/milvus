@@ -1661,12 +1661,16 @@ func GetFailedResponse(req any, err error) any {
 		return &internalpb.ImportResponse{
 			Status: merr.Status(err),
 		}
-	case *milvuspb.SearchRequest:
+	case *milvuspb.SearchRequest, *milvuspb.HybridSearchRequest:
 		return &milvuspb.SearchResults{
 			Status: merr.Status(err),
 		}
 	case *milvuspb.QueryRequest:
 		return &milvuspb.QueryResults{
+			Status: merr.Status(err),
+		}
+	case *milvuspb.RefreshExternalCollectionRequest:
+		return &milvuspb.RefreshExternalCollectionResponse{
 			Status: merr.Status(err),
 		}
 	case *milvuspb.CreateCollectionRequest, *milvuspb.DropCollectionRequest,
