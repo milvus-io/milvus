@@ -241,6 +241,7 @@ func ConflictingIndexType(indexType IndexType, params ...[]*commonpb.KeyValuePai
 	}
 	return "", false
 }
+
 func IsGpuIndex(indexType IndexType) bool {
 	return vecindexmgr.GetVecIndexMgrInstance().IsGPUVecIndex(indexType)
 }

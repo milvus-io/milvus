@@ -288,7 +288,7 @@ func (h *ServerHandler) GetCurrentSegmentsView(ctx context.Context, channel meta
 		if filterWithPartition && !validPartitionsMap[s.GetPartitionID()] {
 			continue
 		}
-		if unpublished.Contain(s.GetID()) || meta.IsFrozenRefreshCandidate(s) {
+		if meta.IsFrozenRefreshCandidate(s) {
 			continue
 		}
 		// External collection segments carry neither start nor dml position: they

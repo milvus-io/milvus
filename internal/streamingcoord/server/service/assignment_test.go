@@ -457,7 +457,7 @@ func TestForcePromoteRejectsMissingConfiguration(t *testing.T) {
 	broadcast.Register(mb)
 	t.Cleanup(broadcast.ResetBroadcaster)
 
-	resp, err := NewAssignmentService().UpdateReplicateConfiguration(context.Background(), &streamingpb.UpdateReplicateConfigurationRequest{
+	resp, err := newTestAssignmentService().UpdateReplicateConfiguration(context.Background(), &streamingpb.UpdateReplicateConfigurationRequest{
 		ForcePromote: true,
 	})
 

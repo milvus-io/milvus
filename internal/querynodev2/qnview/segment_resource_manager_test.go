@@ -1333,7 +1333,7 @@ func TestSegmentResourceRetriesWithCurrentManifestAfterArtifactRemoval(t *testin
 			req := f.request(1, 1, 1)
 			req.View.Partitions[0].SegmentManifestVersions = []int64{oldVersion}
 			unrecoverable := atomic.Bool{}
-			req.OnUnrecoverable = func() { unrecoverable.Store(true) }
+			req.OnUnrecoverable = func(...*viewpb.SegmentPerparingFailure) { unrecoverable.Store(true) }
 			f.manager.Acquire(req)
 			select {
 			case info := <-started:

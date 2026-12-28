@@ -652,7 +652,7 @@ func TestNoRawDataRootCoordRejectsAlterBuiltin(t *testing.T) {
 	require.NoError(t, err)
 }
 
-func TestNoRawDataRootCoordEnableMatchAlterGatedByFreeze(t *testing.T) {
+func TestNoRawDataRootCoordFieldAlterGatedByFreeze(t *testing.T) {
 	coll := &model.Collection{
 		Name:           "test",
 		ExternalSource: "s3://bucket/data",
@@ -683,21 +683,33 @@ func TestNoRawDataRootCoordEnableMatchAlterGatedByFreeze(t *testing.T) {
 			},
 		},
 	}
-	req := &milvuspb.AlterCollectionFieldRequest{
+	// Pre-freeze: mutable field property alters succeed while immutable enable_match is rejected.
+	descReq := &milvuspb.AlterCollectionFieldRequest{
+		CollectionName: coll.Name,
+		FieldName:      "caption",
+		Properties:     []*commonpb.KeyValuePair{{Key: common.FieldDescriptionKey, Value: "updated caption"}},
+	}
+	updated, err := buildAlterCollectionFieldSchema(coll, descReq)
+	require.NoError(t, err)
+	require.Equal(t, "updated caption", updated.GetFields()[1].GetDescription())
+
+	enableMatchReq := &milvuspb.AlterCollectionFieldRequest{
 		CollectionName: coll.Name,
 		FieldName:      "caption",
 		Properties:     []*commonpb.KeyValuePair{{Key: common.EnableMatchKey, Value: "true"}},
 	}
-	updated, err := buildAlterCollectionFieldSchema(coll, req)
-	require.NoError(t, err)
-	require.True(t, typeutil.IsTextMatchEnabled(updated.GetFields()[1]))
+	_, err = buildAlterCollectionFieldSchema(coll, enableMatchReq)
+	require.ErrorIs(t, err, merr.ErrParameterInvalid)
+	require.ErrorContains(t, err, common.EnableMatchKey)
 
-	// Once frozen, all field schema mutations (including enable_match) are rejected.
+	// Once frozen, all field schema mutations are rejected up front as read-only.
 	coll.Properties = append(coll.Properties, &commonpb.KeyValuePair{
 		Key:   common.ExternalCollectionNoRawDataFrozenKey,
 		Value: "true",
 	})
-	_, err = buildAlterCollectionFieldSchema(coll, req)
-	require.ErrorIs(t, err, merr.ErrParameterInvalid)
-	require.ErrorContains(t, err, "read-only")
+	for _, req := range []*milvuspb.AlterCollectionFieldRequest{descReq, enableMatchReq} {
+		_, err = buildAlterCollectionFieldSchema(coll, req)
+		require.ErrorIs(t, err, merr.ErrParameterInvalid)
+		require.ErrorContains(t, err, "read-only")
+	}
 }

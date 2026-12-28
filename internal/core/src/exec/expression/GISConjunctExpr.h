@@ -203,6 +203,7 @@ class PhyGISCoarseConjunctExpr : public SegmentExpr {
     UsesRawDataForNoRawDataCheck() const override {
         return false;
     }
+
  private:
     int64_t
     NextBatchSize() const {

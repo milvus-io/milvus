@@ -3107,8 +3107,18 @@ class SegmentExpr : public Expr {
                 ? index_path_detail::NormalizeJsonValueType(req.value_type)
                 : entry->value_type;
         const auto reader_caps = selected_reader_->Caps();
-        const bool needs_refine = index_path_detail::NeedsCandidateRefine(
-            req, entry->family, reader_caps);
+        const auto* ngram_candidate_reader =
+            reader_caps.ngram_candidates
+                ? dynamic_cast<const index::INgramReader*>(selected_reader_)
+                : nullptr;
+        const bool exact_ngram = req.reader == RequiredReader::PatternMatch &&
+                                 req.has_pattern &&
+                                 ngram_candidate_reader != nullptr &&
+                                 ngram_candidate_reader->CandidatesAreExact(
+                                     req.pattern, req.pattern_op);
+        const bool needs_refine =
+            !exact_ngram && index_path_detail::NeedsCandidateRefine(
+                                req, entry->family, reader_caps);
         selected_element_level_result_ =
             selected_reader_->CoordDomain() == index::Domain::Element;
         if (req.require_nested && !selected_element_level_result_) {
@@ -3150,8 +3160,7 @@ class SegmentExpr : public Expr {
                     selected_reader_);
             }
             if (reader_caps.ngram_candidates) {
-                ngram_reader_ =
-                    dynamic_cast<const index::INgramReader*>(selected_reader_);
+                ngram_reader_ = ngram_candidate_reader;
             }
             if (reader_caps.spatial) {
                 spatial_reader_ = dynamic_cast<const index::ISpatialReader*>(

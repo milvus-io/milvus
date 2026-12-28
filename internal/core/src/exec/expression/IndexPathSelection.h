@@ -330,6 +330,22 @@ NeedsCandidateRefine(const ExprIndexRequirement& req,
 inline bool
 NeedsCandidateRefine(const ExprIndexRequirement& req,
                      const segcore::IndexCapabilityEntry& entry) {
+    if (req.reader == RequiredReader::PatternMatch && req.has_pattern &&
+        entry.caps.ngram_candidates &&
+        entry.family == index::families::kNgram) {
+        // Complete InnerMatch grams skip Phase-2 raw-value refinement; legacy
+        // metadata without gram bounds (min_gram == 0) defers to post-pin
+        // INgramReader::CandidatesAreExact.
+        if (entry.params.ngram.min_gram == 0
+                ? req.pattern_op == index::PatternOp::InnerMatch
+                : index::IsExactNgramLiteral(req.pattern,
+                                             req.pattern_op,
+                                             entry.params.ngram.min_gram,
+                                             entry.params.ngram.max_gram)) {
+            return false;
+        }
+        return true;
+    }
     return NeedsCandidateRefine(req, entry.family, entry.caps);
 }
 

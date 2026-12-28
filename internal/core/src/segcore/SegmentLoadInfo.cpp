@@ -208,12 +208,11 @@ SegmentLoadInfo::BuildCache(const SealedFieldLayoutPtr& fields) {
         auto load_index_info = ConvertFieldIndexInfoToLoadIndexInfo(
             &index_info, info_.segmentid(), fields);
         if (fields->is_no_raw_data_mode()) {
-            const bool is_vector =
-                IsVectorDataType(load_index_info.field_type);
+            const bool is_vector = IsVectorDataType(load_index_info.field_type);
             if (is_vector ||
                 fields->logical_schema().get_ttl_field_id() == field_id) {
-                auto& required = is_vector ? required_ann_indexes_
-                                           : required_ttl_indexes_;
+                auto& required =
+                    is_vector ? required_ann_indexes_ : required_ttl_indexes_;
                 required[field_id].push_back(
                     {load_index_info.index_id,
                      load_index_info.index_build_id,

@@ -116,7 +116,7 @@ func TestSegmentResourcePermanentSegcoreErrorFailsView(t *testing.T) {
 			})
 			failed := make(chan struct{}, 1)
 			req := f.request(1, 1, 1)
-			req.OnUnrecoverable = func() { failed <- struct{}{} }
+			req.OnUnrecoverable = func(...*viewpb.SegmentPerparingFailure) { failed <- struct{}{} }
 			f.manager.Acquire(req)
 			select {
 			case <-failed:
@@ -239,7 +239,7 @@ func TestSegmentResourceNoRawDataRejectsInvalidIndexAndZeroRows(t *testing.T) {
 				failed := make(chan struct{}, 1)
 				req := f.request(1, 1, 1)
 				req.View.Partitions[0].SegmentManifestVersions = []int64{1}
-				req.OnUnrecoverable = func() { failed <- struct{}{} }
+				req.OnUnrecoverable = func(...*viewpb.SegmentPerparingFailure) { failed <- struct{}{} }
 				f.manager.Acquire(req)
 				select {
 				case <-failed:
@@ -298,7 +298,7 @@ func TestSegmentResourceNoRawDataRejectsInvalidIndexAndZeroRows(t *testing.T) {
 		failed := make(chan struct{}, 1)
 		req := f.request(1, 1, 1)
 		req.View.Partitions[0].SegmentManifestVersions = []int64{1}
-		req.OnUnrecoverable = func() { failed <- struct{}{} }
+		req.OnUnrecoverable = func(...*viewpb.SegmentPerparingFailure) { failed <- struct{}{} }
 		f.manager.Acquire(req)
 		select {
 		case <-failed:
@@ -348,7 +348,7 @@ func TestSegmentResourceNoRawDataRejectsInvalidIndexAndZeroRows(t *testing.T) {
 		failed := make(chan struct{}, 1)
 		req := f.request(1, 1, 1)
 		req.View.Partitions[0].SegmentManifestVersions = []int64{1}
-		req.OnUnrecoverable = func() { failed <- struct{}{} }
+		req.OnUnrecoverable = func(...*viewpb.SegmentPerparingFailure) { failed <- struct{}{} }
 		f.manager.Acquire(req)
 		select {
 		case <-failed:
@@ -408,7 +408,7 @@ func TestSegmentResourceNoRawDataRejectsInvalidIndexAndZeroRows(t *testing.T) {
 		failed := make(chan struct{}, 1)
 		req := f.request(1, 1, 1)
 		req.View.Partitions[0].SegmentManifestVersions = []int64{1}
-		req.OnUnrecoverable = func() { failed <- struct{}{} }
+		req.OnUnrecoverable = func(...*viewpb.SegmentPerparingFailure) { failed <- struct{}{} }
 		f.manager.Acquire(req)
 		select {
 		case <-failed:

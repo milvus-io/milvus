@@ -4132,99 +4132,107 @@ func TestProxy_BatchUpdateManifestDatabase(t *testing.T) {
 	_, err := initMetaCache(context.Background(), client)
 	require.NoError(t, err)
 
-	mockey.PatchConvey("TestProxy_BatchUpdateManifestDatabase", t, func() {
-		type dbCollection struct{ db, name string }
-		collectionIDs := map[dbCollection]UniqueID{{util.DefaultDBName, "col1"}: 100, {"db1", "col1"}: 200}
-		var aliasDBs, lookupDBs []string
-		metaCache := &MetaCache{}
-		mockey.Mock((*MetaCache).ResolveCollectionAlias).To(func(m *MetaCache, ctx context.Context, dbName, nameOrAlias string) (string, error) {
-			aliasDBs = append(aliasDBs, dbName)
-			return nameOrAlias, nil
-		}).Build()
-		mockey.Mock((*MetaCache).GetCollectionID).To(func(m *MetaCache, ctx context.Context, dbName, collectionName string) (UniqueID, error) {
-			lookupDBs = append(lookupDBs, dbName)
-			if dbName == "" {
-				// RootCoord resolves an empty database name to the default database.
-				dbName = util.DefaultDBName
-			}
-			id, ok := collectionIDs[dbCollection{dbName, collectionName}]
-			if !ok {
-				return 0, merr.WrapErrCollectionNotFound(collectionName)
-			}
-			return id, nil
-		}).Build()
-		mockey.Mock((*MetaCache).RemoveDatabase).To(func(m *MetaCache, ctx context.Context, dbName string) {}).Build()
-
-		mockey.Mock(paramtable.Init).Return().Build()
-		mockey.Mock((*paramtable.ComponentParam).Save).Return().Build()
-
-		node := createTestProxy()
-		node.setMetaCache(metaCache)
-		defer node.sched.Close()
-
-		var sentCollectionIDs []int64
-		node.mixCoord = &grpcmixcoordclient.Client{}
-		mockey.Mock((*grpcmixcoordclient.Client).BatchUpdateManifest).To(func(c *grpcmixcoordclient.Client, ctx context.Context, req *datapb.BatchUpdateManifestRequest, opts ...grpc.CallOption) (*commonpb.Status, error) {
-			sentCollectionIDs = append(sentCollectionIDs, req.GetCollectionId())
-			return merr.Success(), nil
-		}).Build()
-
-		databaseInterceptor := DatabaseInterceptor()
-		privilegeInterceptor := UnaryServerInterceptor(PrivilegeInterceptorWithMetaCache(func() Cache { return metaCache }))
-		info := &grpc.UnaryServerInfo{FullMethod: "/milvus.proto.milvus.MilvusService/BatchUpdateManifest"}
-		call := func(ctx context.Context, req *milvuspb.BatchUpdateManifestRequest) (any, error) {
-			return databaseInterceptor(ctx, req, info, func(ctx context.Context, req any) (any, error) {
-				return privilegeInterceptor(ctx, req, info, func(ctx context.Context, req any) (any, error) {
-					return node.BatchUpdateManifest(ctx, req.(*milvuspb.BatchUpdateManifestRequest))
-				})
-			})
+	type dbCollection struct{ db, name string }
+	collectionIDs := map[dbCollection]UniqueID{{util.DefaultDBName, "col1"}: 100, {"db1", "col1"}: 200}
+	var aliasDBs, lookupDBs []string
+	metaCache := &MetaCache{}
+	mResolve := mockey.Mock((*MetaCache).ResolveCollectionAlias).To(func(m *MetaCache, ctx context.Context, dbName, nameOrAlias string) (string, error) {
+		aliasDBs = append(aliasDBs, dbName)
+		return nameOrAlias, nil
+	}).Build()
+	defer mResolve.UnPatch()
+	mID := mockey.Mock((*MetaCache).GetCollectionID).To(func(m *MetaCache, ctx context.Context, dbName, collectionName string) (UniqueID, error) {
+		lookupDBs = append(lookupDBs, dbName)
+		if dbName == "" {
+			// RootCoord resolves an empty database name to the default database.
+			dbName = util.DefaultDBName
 		}
-
-		for _, tc := range []struct {
-			name, user, header, body string
-			// db is the database the request is authorized against and, when
-			// allowed, the database its collection is resolved in.
-			db      string
-			allowed bool
-		}{
-			{"db_from_header", "manifest_alice", "db1", "", "db1", true},
-			{"db_from_header_denied", "manifest_bob", "db1", "", "db1", false},
-			{"body_overrides_header", "manifest_bob", "db1", util.DefaultDBName, util.DefaultDBName, true},
-			{"body_overrides_header_denied", "manifest_alice", "db1", util.DefaultDBName, util.DefaultDBName, false},
-			{"body_overrides_default_header", "manifest_alice", util.DefaultDBName, "db1", "db1", true},
-			{"body_overrides_default_header_denied", "manifest_bob", util.DefaultDBName, "db1", "db1", false},
-			{"header_and_body_agree", "manifest_alice", "db1", "db1", "db1", true},
-			{"db_from_body", "manifest_alice", "", "db1", "db1", true},
-			{"db_from_body_denied", "manifest_bob", "", "db1", "db1", false},
-			{"no_database", "manifest_bob", "", "", util.DefaultDBName, true},
-			{"no_database_denied", "manifest_alice", "", "", util.DefaultDBName, false},
-		} {
-			aliasDBs, lookupDBs, sentCollectionIDs = nil, nil, nil
-			ctx := GetContext(context.Background(), tc.user+":pwd")
-			if tc.header != "" {
-				ctx = GetContextWithDB(context.Background(), tc.user+":pwd", tc.header)
-			}
-			resp, err := call(ctx, &milvuspb.BatchUpdateManifestRequest{
-				DbName:         tc.body,
-				CollectionName: "col1",
-				Items:          []*milvuspb.BatchUpdateManifestItem{{SegmentId: 1, ManifestVersion: 10}},
-			})
-
-			assert.Equal(t, []string{tc.db}, aliasDBs, tc.name)
-			if !tc.allowed {
-				assert.ErrorContains(t, err, fmt.Sprintf("PrivilegeInsert: permission deny to %s in the `%s` database", tc.user, tc.db), tc.name)
-				assert.Empty(t, lookupDBs, tc.name)
-				assert.Empty(t, sentCollectionIDs, tc.name)
-				continue
-			}
-			if !assert.NoError(t, err, tc.name) {
-				continue
-			}
-			assert.True(t, merr.Ok(resp.(*commonpb.Status)), tc.name)
-			assert.Equal(t, []string{tc.db}, lookupDBs, tc.name)
-			assert.Equal(t, []int64{collectionIDs[dbCollection{tc.db, "col1"}]}, sentCollectionIDs, tc.name)
+		id, ok := collectionIDs[dbCollection{dbName, collectionName}]
+		if !ok {
+			return 0, merr.WrapErrCollectionNotFound(collectionName)
 		}
-	})
+		return id, nil
+	}).Build()
+	defer mID.UnPatch()
+	mSchema := mockey.Mock((*MetaCache).GetCollectionSchema).To(func(m *MetaCache, ctx context.Context, dbName, collectionName string) (*schemaInfo, error) {
+		return &schemaInfo{CollectionSchema: &schemapb.CollectionSchema{Name: collectionName}}, nil
+	}).Build()
+	defer mSchema.UnPatch()
+	mRemoveDB := mockey.Mock((*MetaCache).RemoveDatabase).To(func(m *MetaCache, ctx context.Context, dbName string) {}).Build()
+	defer mRemoveDB.UnPatch()
+
+	mInit := mockey.Mock(paramtable.Init).Return().Build()
+	defer mInit.UnPatch()
+	mSave := mockey.Mock((*paramtable.ComponentParam).Save).Return().Build()
+	defer mSave.UnPatch()
+
+	node := createTestProxy()
+	node.setMetaCache(metaCache)
+	defer node.sched.Close()
+
+	var sentCollectionIDs []int64
+	node.mixCoord = &grpcmixcoordclient.Client{}
+	mBatch := mockey.Mock((*grpcmixcoordclient.Client).BatchUpdateManifest).To(func(c *grpcmixcoordclient.Client, ctx context.Context, req *datapb.BatchUpdateManifestRequest, opts ...grpc.CallOption) (*commonpb.Status, error) {
+		sentCollectionIDs = append(sentCollectionIDs, req.GetCollectionId())
+		return merr.Success(), nil
+	}).Build()
+	defer mBatch.UnPatch()
+
+	databaseInterceptor := DatabaseInterceptor()
+	privilegeInterceptor := UnaryServerInterceptor(PrivilegeInterceptorWithMetaCache(func() Cache { return metaCache }))
+	info := &grpc.UnaryServerInfo{FullMethod: "/milvus.proto.milvus.MilvusService/BatchUpdateManifest"}
+	call := func(ctx context.Context, req *milvuspb.BatchUpdateManifestRequest) (any, error) {
+		return databaseInterceptor(ctx, req, info, func(ctx context.Context, req any) (any, error) {
+			return privilegeInterceptor(ctx, req, info, func(ctx context.Context, req any) (any, error) {
+				return node.BatchUpdateManifest(ctx, req.(*milvuspb.BatchUpdateManifestRequest))
+			})
+		})
+	}
+
+	for _, tc := range []struct {
+		name, user, header, body string
+		// db is the database the request is authorized against and, when
+		// allowed, the database its collection is resolved in.
+		db      string
+		allowed bool
+	}{
+		{"db_from_header", "manifest_alice", "db1", "", "db1", true},
+		{"db_from_header_denied", "manifest_bob", "db1", "", "db1", false},
+		{"body_overrides_header", "manifest_bob", "db1", util.DefaultDBName, util.DefaultDBName, true},
+		{"body_overrides_header_denied", "manifest_alice", "db1", util.DefaultDBName, util.DefaultDBName, false},
+		{"body_overrides_default_header", "manifest_alice", util.DefaultDBName, "db1", "db1", true},
+		{"body_overrides_default_header_denied", "manifest_bob", util.DefaultDBName, "db1", "db1", false},
+		{"header_and_body_agree", "manifest_alice", "db1", "db1", "db1", true},
+		{"db_from_body", "manifest_alice", "", "db1", "db1", true},
+		{"db_from_body_denied", "manifest_bob", "", "db1", "db1", false},
+		{"no_database", "manifest_bob", "", "", util.DefaultDBName, true},
+		{"no_database_denied", "manifest_alice", "", "", util.DefaultDBName, false},
+	} {
+		aliasDBs, lookupDBs, sentCollectionIDs = nil, nil, nil
+		ctx := GetContext(context.Background(), tc.user+":pwd")
+		if tc.header != "" {
+			ctx = GetContextWithDB(context.Background(), tc.user+":pwd", tc.header)
+		}
+		resp, err := call(ctx, &milvuspb.BatchUpdateManifestRequest{
+			DbName:         tc.body,
+			CollectionName: "col1",
+			Items:          []*milvuspb.BatchUpdateManifestItem{{SegmentId: 1, ManifestVersion: 10}},
+		})
+
+		assert.Equal(t, []string{tc.db}, aliasDBs, tc.name)
+		if !tc.allowed {
+			assert.ErrorContains(t, err, fmt.Sprintf("PrivilegeInsert: permission deny to %s in the `%s` database", tc.user, tc.db), tc.name)
+			assert.Empty(t, lookupDBs, tc.name)
+			assert.Empty(t, sentCollectionIDs, tc.name)
+			continue
+		}
+		if !assert.NoError(t, err, tc.name) {
+			continue
+		}
+		assert.True(t, merr.Ok(resp.(*commonpb.Status)), tc.name)
+		assert.Equal(t, []string{tc.db}, lookupDBs, tc.name)
+		assert.Equal(t, []int64{collectionIDs[dbCollection{tc.db, "col1"}]}, sentCollectionIDs, tc.name)
+	}
 }
 
 func TestProxyAdmitsExternalStructSubField(t *testing.T) {
