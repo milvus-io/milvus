@@ -217,11 +217,6 @@ func buildAlterCollectionFieldSchema(coll *model.Collection, req *milvuspb.Alter
 		return nil, err
 	}
 	if targetField != nil {
-		if multiAnalyzerMutated {
-			if err := validateMultiAnalyzerAdmission(schema, targetField, false); err != nil {
-				return nil, err
-			}
-		}
 		if err := checkNestedArrayTypeSchemaCapacity(targetField); err != nil {
 			return nil, err
 		}
