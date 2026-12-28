@@ -12,6 +12,15 @@ initialization. A failed initialization leaves cleanup to the destructor.
 Callers must drain all tasks before destroying the executor off its event
 thread. The executor has no dependency on a file writer or a local I/O pool.
 
+## Request flow
+
+Each request carries a `LoadOrder` with its priority and sequence ID.
+The EventBase thread calls `GetLoadSchedulingWeights()` once per batch.
+In the example below, the High queue serves sequence 5 before 12 and leaves
+the unnumbered request (0) until last.
+
+![The EventBase thread schedules queued requests, submits a batch to Linux and releases slots before resuming callers.](../assets/graphs/io-uring-executor/io-uring-request.svg)
+
 ## Admission
 
 The event thread owns the queues and submits batches. A ring admits 64
