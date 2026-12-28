@@ -2184,9 +2184,9 @@ class TestMilvusClientSnapshotDataIntegrity(TestMilvusClientSnapshotBase):
         return None
 
     @classmethod
-    def _fetch_datacoord_json(cls, path, params=None, timeout=15):
-        """Send an authenticated management GET request to Proxy and return decoded JSON."""
-        url = f"{cls._management_base_url()}{path}"
+    def _fetch_datacoord_json(cls, path, params=None, timeout=15, base_url=None):
+        """Send an authenticated management GET request and return decoded JSON."""
+        url = f"{base_url or cls._management_base_url()}{path}"
         headers = {"X-Milvus-Admin-Request": "true"}
         resp = requests.get(
             url,
@@ -2228,7 +2228,7 @@ class TestMilvusClientSnapshotDataIntegrity(TestMilvusClientSnapshotBase):
             last_segments = flushed
             if sum(int(seg.get("num_of_rows", 0)) for seg in flushed) == expected_rows:
                 return flushed
-            time.sleep(1)
+            time.sleep(min(1, max(0, deadline - time.monotonic())))
         raise AssertionError(
             f"DataCoord flushed segments for collection_id={collection_id} did not reach "
             f"{expected_rows} rows within {timeout}s; last_segments={last_segments}"
@@ -2265,13 +2265,33 @@ class TestMilvusClientSnapshotDataIntegrity(TestMilvusClientSnapshotBase):
         ]
 
     @classmethod
-    def _assert_nullable_index_builds(cls, collection_id, index_id, field_id, segments, stats):
+    def _index_build_threshold(cls, client):
+        key = "indexCoord.segment.minSegmentNumRowsToEnableIndex"
+        mode = client.get_server_version(detail=True)["deploy_mode"]
+        if mode == "STANDALONE":
+            configs = cls._fetch_datacoord_json("/api/v1/_cluster/configs")
+            value = configs.get(key.lower().replace(".", ""), configs.get(key.lower()))
+            assert value is not None, f"Missing {key} in standalone configuration"
+            return int(str(value).split("[", 1)[0])
+
+        assert mode in ("DISTRIBUTED", "CLUSTER"), f"Unexpected deploy mode: {mode}"
+        endpoint = os.getenv("MILVUS_MIXCOORD_MANAGEMENT_URL", "").strip().rstrip("/")
+        if not endpoint:
+            # DataCoord runs inside MixCoord. Its advertised address uses the gRPC port.
+            nodes = cls._fetch_datacoord_json("/api/v1/_cluster/info")["nodes_info"]
+            coords = [node["infos"] for node in nodes if node["infos"]["type"] == "datacoord"]
+            assert len(coords) == 1, "Expected one DataCoord or MILVUS_MIXCOORD_MANAGEMENT_URL"
+            host = urlparse("//" + coords[0]["hardware_infos"]["ip"]).hostname
+            assert host, "Missing DataCoord host"
+            endpoint = f"http://[{host}]:9091" if ":" in host else f"http://{host}:9091"
+        response = cls._fetch_datacoord_json("/management/config/get", params={"keys": key}, base_url=endpoint)
+        (entry,) = response["configs"]
+        assert entry["key"] == key and "value" in entry and not entry.get("error"), entry
+        return int(entry["value"])
+
+    @classmethod
+    def _assert_nullable_index_builds(cls, collection_id, index_id, field_id, segments, stats, threshold):
         """Match real worker completions to the current segments with enough non-null vectors."""
-        configs = cls._fetch_datacoord_json("/api/v1/_cluster/configs")
-        key = "indexcoord.segment.minsegmentnumrowstoenableindex"
-        raw_threshold = configs.get(key.replace(".", ""), configs.get(key))
-        assert raw_threshold is not None, f"Missing {key} in cluster configuration"
-        threshold = int(str(raw_threshold).split("[", 1)[0])
         by_segment = {item["segment_id"]: item for item in stats}
         eligible = set()
         for segment in segments:
@@ -2738,7 +2758,12 @@ class TestMilvusClientSnapshotDataIntegrity(TestMilvusClientSnapshotBase):
                 )
                 assert sum(item["null_counts"][nullable_field_id] for item in restored_stats) == expected_null_count
             self._assert_nullable_index_builds(
-                restored_collection_id, nullable_index_id, nullable_field_id, current_segments, restored_stats
+                restored_collection_id,
+                nullable_index_id,
+                nullable_field_id,
+                current_segments,
+                restored_stats,
+                self._index_build_threshold(client),
             )
 
             self.load_collection(client, restored_collection_name)
