@@ -814,6 +814,31 @@ func (s *QueryIteratorSuite) TestQueryIteratorInit() {
 	})
 }
 
+func (s *QueryIteratorSuite) TestQueryIteratorPreservesCallerOutputFields() {
+	ctx := context.Background()
+	collectionName := "books"
+	s.setupCache(collectionName, s.schema)
+
+	fields := []string{"Name", "Vector"}
+	query := NewQueryOption(collectionName).WithFilter("ID > 0").WithOutputFields(fields...)
+	expectFields := func(want []string) {
+		s.mock.EXPECT().Query(mock.Anything, mock.Anything).RunAndReturn(func(_ context.Context, req *milvuspb.QueryRequest) (*milvuspb.QueryResults, error) {
+			s.Equal(want, req.GetOutputFields())
+			return &milvuspb.QueryResults{Status: merr.Success()}, nil
+		}).Once()
+	}
+
+	// The iterator needs the primary key, but the next slot belongs to the other query.
+	expectFields([]string{"Name", "ID"})
+	_, err := s.client.QueryIterator(ctx, NewQueryIteratorOption(collectionName).WithOutputFields(fields[:1]...))
+	s.Require().NoError(err)
+	s.Equal([]string{"Name", "Vector"}, fields)
+
+	expectFields([]string{"Name", "Vector"})
+	_, err = s.client.Query(ctx, query)
+	s.Require().NoError(err)
+}
+
 func (s *QueryIteratorSuite) TestQueryIteratorNext() {
 	ctx := context.Background()
 	collectionName := fmt.Sprintf("coll_%s", s.randString(6))

@@ -33,6 +33,7 @@ type QueryPlanClient interface {
 // with the resolver change channel captured before dispatch. This lets shard
 // orchestration retry other replicas and reconsider a racing session update.
 type ViewQueryServiceClient interface {
+	SearchHitClient[qviews.WorkNode]
 	PrewarmOnView(context.Context, qviews.WorkNode, *qviews.PrewarmPlan) error
 	StatisticsOnView(ctx context.Context, node qviews.WorkNode, req *viewpb.StatisticsOnViewRequest) (*viewpb.StatisticsOnViewResponse, error)
 

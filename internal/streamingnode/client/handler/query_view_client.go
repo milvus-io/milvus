@@ -24,10 +24,10 @@ import (
 
 // QueryViewClient is the QueryView domain client under HandlerClient.
 type QueryViewClient interface {
+	ReadHitsOnView(context.Context, types.PChannelInfo, *viewpb.ReadHitsOnViewRequest) (*viewpb.ReadHitsOnViewResponse, error)
 	GetPrewarmPlan(context.Context, qviews.ShardID, *viewpb.GetPrewarmPlanRequest) (*qviews.PrewarmPlan, error)
 	// PrewarmOnView dispatches once to the owner captured during planning.
 	PrewarmOnView(context.Context, types.PChannelInfoAssigned, *viewpb.PrewarmOnViewRequest) (*viewpb.PrewarmOnViewResponse, error)
-
 	// GetQueryPlan generates a shard-level query plan from the StreamingNode owning the shard pchannel.
 	GetQueryPlan(ctx context.Context, shardID qviews.ShardID, req *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error)
 
@@ -270,4 +270,14 @@ func (qvc *queryViewClient) GetPrewarmPlan(ctx context.Context, shard qviews.Sha
 		return nil, err
 	}
 	return &qviews.PrewarmPlan{Plan: resp.GetPlan(), StreamingNode: owner}, nil
+}
+
+func (qvc *queryViewClient) ReadHitsOnView(ctx context.Context, pchannel types.PChannelInfo, req *viewpb.ReadHitsOnViewRequest) (*viewpb.ReadHitsOnViewResponse, error) {
+	// Never resolve a fresh PChannel owner for offsets from an earlier Search.
+	if contextutil.QueryWALReplica(ctx) == nil {
+		return nil, viewerror.NewViewInvalidated("missing original WAL replica for Search hit read")
+	}
+	return executeViewQueryRPC(ctx, qvc, pchannel, viewpb.ViewQueryService_ReadHitsOnView_FullMethodName, func(ctx context.Context, client viewpb.ViewQueryServiceClient) (*viewpb.ReadHitsOnViewResponse, error) {
+		return client.ReadHitsOnView(ctx, req)
+	})
 }

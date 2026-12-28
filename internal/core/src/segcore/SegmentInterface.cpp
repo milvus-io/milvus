@@ -46,6 +46,7 @@
 #include "monitor/Monitor.h"
 #include "monitor/QueryMetrics.h"
 #include "pb/schema.pb.h"
+#include "pb/segcore.pb.h"
 #include "plan/PlanNode.h"
 #include "plan/PlanNodeIdGenerator.h"
 #include "prometheus/histogram.h"
@@ -108,6 +109,35 @@ FillEmptyRetrieveFields(const Schema& schema,
 }
 
 }  // namespace
+
+std::unique_ptr<proto::segcore::RetrieveResults>
+SegmentInterface::Retrieve(tracer::TraceContext* trace_ctx,
+                           const query::RetrievePlan* Plan,
+                           Timestamp timestamp,
+                           int64_t limit_size,
+                           bool ignore_non_pk) const {
+    return Retrieve(trace_ctx,
+                    Plan,
+                    timestamp,
+                    limit_size,
+                    ignore_non_pk,
+                    folly::CancellationToken(),
+                    0,
+                    0,
+                    0);
+}
+
+SegmentInternalInterface::SegmentInternalInterface()
+    : load_info_(std::make_unique<milvus::proto::segcore::SegmentLoadInfo>()) {
+}
+
+SegmentInternalInterface::~SegmentInternalInterface() = default;
+
+void
+SegmentInternalInterface::SetLoadInfo(
+    milvus::proto::segcore::SegmentLoadInfo load_info) {
+    *load_info_ = std::move(load_info);
+}
 
 std::shared_ptr<milvus::exec::SimpleGeometryCache>
 SegmentInternalInterface::GetGeometryCache(FieldId field_id) const {

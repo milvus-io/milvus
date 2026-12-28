@@ -4500,13 +4500,13 @@ SegmentGrowingImpl::Load(milvus::tracer::TraceContext& trace_ctx,
     LoadFieldDataInfo field_data_info;
 
     // Set storage version
-    field_data_info.storage_version = load_info_.storageversion();
+    field_data_info.storage_version = load_info_->storageversion();
 
     // Set load priority
-    field_data_info.load_priority = load_info_.priority();
-    field_data_info.shard = load_info_.insert_channel();
+    field_data_info.load_priority = load_info_->priority();
+    field_data_info.shard = load_info_->insert_channel();
 
-    auto manifest_path = load_info_.manifest_path();
+    auto manifest_path = load_info_->manifest_path();
     if (manifest_path != "") {
         LoadColumnsGroups(manifest_path, op_ctx);
         CheckCancellation(op_ctx, id_, "SegmentGrowingImpl::Load()");
@@ -4515,7 +4515,7 @@ SegmentGrowingImpl::Load(milvus::tracer::TraceContext& trace_ctx,
     }
 
     // Convert binlog_paths to field_infos
-    for (const auto& field_binlog : load_info_.binlog_paths()) {
+    for (const auto& field_binlog : load_info_->binlog_paths()) {
         FieldBinlogInfo binlog_info;
         binlog_info.field_id = field_binlog.fieldid();
 
@@ -4671,7 +4671,7 @@ SegmentGrowingImpl::LoadColumnsGroups(std::string manifest_path,
     LOG_INFO(
         "Loading segment {} field data with manifest {}", id_, manifest_path);
     // size_t num_rows = storage::GetNumRowsForLoadInfo(infos);
-    auto num_rows = load_info_.num_of_rows();
+    auto num_rows = load_info_->num_of_rows();
     auto schema = get_schema_snapshot();
     auto primary_field_id =
         schema->get_primary_field_id().value_or(FieldId(-1));
@@ -4718,7 +4718,7 @@ SegmentGrowingImpl::LoadColumnsGroups(std::string manifest_path,
     };
 
     const bool enable_async_load = storage::LoadAsyncReadEnabled();
-    const auto load_priority = load_info_.priority();
+    const auto load_priority = load_info_->priority();
     std::vector<folly::SemiFuture<
         std::unordered_map<FieldId, std::vector<FieldDataPtr>>>>
         load_group_futures;
@@ -4847,7 +4847,7 @@ SegmentGrowingImpl::LoadColumnsGroups(std::string manifest_path,
     }
 
     // Manifest bytes already include the durable prefix's validity buffers.
-    const auto& manifest_sizes = load_info_.field_uncompressed_sizes();
+    const auto& manifest_sizes = load_info_->field_uncompressed_sizes();
     // A protobuf map's Abseil hash seed can differ across shared libraries.
     const std::unordered_map<int64_t, uint64_t> sizes(manifest_sizes.begin(),
                                                       manifest_sizes.end());
@@ -5175,8 +5175,8 @@ SegmentGrowingImpl::fill_empty_field(const FieldMeta& field_meta,
         auto it = field_usage_.find(field_id);
         if (it == field_usage_.end()) {
             FieldLogicalUsage usage;
-            const auto manifest_rows = load_info_.num_of_rows();
-            if (manifest_rows > 0 && !load_info_.manifest_path().empty()) {
+            const auto manifest_rows = load_info_->num_of_rows();
+            if (manifest_rows > 0 && !load_info_->manifest_path().empty()) {
                 const bool synthesizable =
                     field_meta.is_nullable() || field_meta.default_value() ||
                     (field_meta.is_element_nullable() &&

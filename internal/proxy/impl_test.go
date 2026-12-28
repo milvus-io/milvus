@@ -2455,7 +2455,7 @@ func Test_GetCompactionPlansDatabaseHeaderRouting(t *testing.T) {
 	}
 }
 
-func Test_GetPersistentSegmentInfoFiltersChangedStates(t *testing.T) {
+func Test_GetPersistentSegmentInfoFallbackFiltersChangedStates(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
 		states []commonpb.SegmentState
@@ -2504,7 +2504,62 @@ func Test_GetPersistentSegmentInfoFiltersChangedStates(t *testing.T) {
 	}
 }
 
-func Test_GetPersistentSegmentInfoPreservesDroppedRaceError(t *testing.T) {
+func Test_GetPersistentSegmentInfoCollectionNotFound(t *testing.T) {
+	cache := NewMockCache(t)
+	cache.EXPECT().GetCollectionID(mock.Anything, "db", "collection").Return(int64(1), nil)
+	coord := mocks.NewMockMixCoordClient(t)
+	coord.EXPECT().GetSegmentsByStates(mock.Anything, mock.Anything).Return(
+		&datapb.GetSegmentsByStatesResponse{Status: merr.Status(merr.WrapErrCollectionNotFound(1))}, nil,
+	)
+	proxy := &Proxy{mixCoord: coord, metaCache: cache}
+	proxy.UpdateStateCode(commonpb.StateCode_Healthy)
+
+	resp, err := proxy.GetPersistentSegmentInfo(context.Background(), &milvuspb.GetPersistentSegmentInfoRequest{
+		DbName: "db", CollectionName: "collection",
+	})
+	require.NoError(t, err)
+	require.ErrorIs(t, merr.Error(resp.GetStatus()), merr.ErrCollectionNotFound)
+	require.Empty(t, resp.GetInfos())
+}
+
+func Test_GetPersistentSegmentInfoUsesInfosOfSelectedSegments(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		states []commonpb.SegmentState
+		infos  []*milvuspb.PersistentSegmentInfo
+		want   []int64
+	}{
+		{"default", nil, []*milvuspb.PersistentSegmentInfo{
+			{SegmentID: 1, State: commonpb.SegmentState_Flushed, NumRows: 10, CompactionFrom: []int64{7, 8}},
+			{SegmentID: 2, State: commonpb.SegmentState_Sealed, NumRows: 20},
+		}, []int64{1, 2}},
+		{"dropped_history", []commonpb.SegmentState{commonpb.SegmentState_Dropped}, []*milvuspb.PersistentSegmentInfo{
+			{SegmentID: 3, State: commonpb.SegmentState_Dropped, NumRows: 30},
+		}, []int64{3}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cache := NewMockCache(t)
+			cache.EXPECT().GetCollectionID(mock.Anything, "db", "collection").Return(int64(1), nil)
+			// No GetSegmentInfo expectation: a lookup by ID after the selection
+			// fails the test. That lookup is what a concurrent drop used to break.
+			coord := mocks.NewMockMixCoordClient(t)
+			coord.EXPECT().GetSegmentsByStates(mock.Anything, mock.Anything).Return(
+				&datapb.GetSegmentsByStatesResponse{Status: merr.Success(), Segments: tc.want, Infos: tc.infos}, nil,
+			)
+			proxy := &Proxy{mixCoord: coord, metaCache: cache}
+			proxy.UpdateStateCode(commonpb.StateCode_Healthy)
+			resp, err := proxy.GetPersistentSegmentInfo(context.Background(), &milvuspb.GetPersistentSegmentInfoRequest{
+				DbName: "db", CollectionName: "collection", States: tc.states,
+			})
+			require.NoError(t, merr.CheckRPCCall(resp, err))
+			require.Equal(t, tc.infos, resp.GetInfos())
+		})
+	}
+}
+
+// An older coordinator returns IDs only, so the proxy looks
+// the details up by ID. That lookup keeps its previous contract.
+func Test_GetPersistentSegmentInfoFallbackPreservesDroppedRaceError(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
 		states []commonpb.SegmentState
@@ -2855,6 +2910,37 @@ func searchByPKRequest(ids []int64) *milvuspb.SearchRequest {
 			},
 		},
 		SearchParams: []*commonpb.KeyValuePair{{Key: AnnsFieldKey, Value: "vec"}},
+	}
+}
+
+// A collection without vector fields must be rejected with the collection-level
+// error whether or not anns_field is given, not with field-not-found.
+func TestHandleIfSearchByPK_RejectsVectorlessCollection(t *testing.T) {
+	metacache.MockWriteSchemaForTest(t)
+	paramtable.Init()
+
+	schema := &schemapb.CollectionSchema{
+		Name: "test_collection",
+		Fields: []*schemapb.FieldSchema{
+			{FieldID: 100, Name: "id", IsPrimaryKey: true, DataType: schemapb.DataType_Int64},
+			{FieldID: 101, Name: "score", DataType: schemapb.DataType_Int32},
+		},
+	}
+
+	for _, annsField := range []string{"emb", ""} {
+		t.Run("anns_field="+annsField, func(t *testing.T) {
+			cache := NewMockCache(t)
+			cache.EXPECT().
+				GetCollectionInfo(mock.Anything, "default", "test_collection", int64(0)).
+				Return(&collectionInfo{Schema: mustNewSchemaInfo(schema)}, nil)
+			node := &Proxy{metaCache: cache}
+
+			req := searchByPKRequest([]int64{7})
+			req.SearchParams = []*commonpb.KeyValuePair{{Key: AnnsFieldKey, Value: annsField}}
+			_, _, err := handleIfSearchByPKForTest(context.Background(), node, req)
+			require.ErrorIs(t, err, merr.ErrParameterInvalid)
+			assert.ErrorContains(t, err, "collection test_collection has no vector field, search is not supported")
+		})
 	}
 }
 
