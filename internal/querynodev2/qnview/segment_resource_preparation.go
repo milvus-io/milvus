@@ -263,7 +263,10 @@ func (a *segmentPreparation) completeOnce(err error) {
 	var catchup *segmentBase
 	var invalidIndexes *invalidManifestIndexesError
 	unsupported := errors.Is(err, merr.ErrSegcoreUnsupported)
-	terminal := err != nil && (unsupported || merr.GetErrorType(err) == merr.InputError || errors.As(err, &invalidIndexes))
+	// Do not include CodeObjectNotExist (part of IsPermanentSegcoreErr) here:
+	// a newer manifest revision may have GC'd artifacts from the stale
+	// snapshot, and retry must refresh metadata before failing.
+	terminal := err != nil && (unsupported || merr.GetErrorType(err) == merr.InputError || errors.As(err, &invalidIndexes) || merr.IsSegcoreDataFormatBroken(err) || errors.Is(err, merr.ErrDataIntegrity))
 	type capacityReplan struct {
 		view     *viewResources
 		failures []*viewpb.SegmentPerparingFailure
@@ -328,7 +331,12 @@ func (a *segmentPreparation) completeOnce(err error) {
 				})
 				continue
 			}
-			b.refreshSnapshot = b.manifest != 0 && !typeutil.IsExternalCollection(b.view.collection.Schema())
+			// A no-raw-data segment cannot serve without persisted ANN indexes;
+			// refresh cached metadata on retry so transient/stale metadata snapshots
+			// converge once the complete segment load info is visible.
+			b.refreshSnapshot = b.manifest != 0 &&
+				(!typeutil.IsExternalCollection(b.view.collection.Schema()) ||
+					(!b.view.failed && typeutil.IsExternalCollectionNoRawDataMode(b.view.collection.Schema())))
 		}
 		if !terminal {
 			backoffBindingsLocked(consumers)

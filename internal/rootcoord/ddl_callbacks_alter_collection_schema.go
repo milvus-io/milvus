@@ -68,6 +68,9 @@ func (c *Core) broadcastAlterCollectionSchema(ctx context.Context, req *milvuspb
 	if err != nil {
 		return err
 	}
+	if err := common.ValidateNoRawDataPropsNotFrozen(coll.Properties, "alter collection schema"); err != nil {
+		return err
+	}
 
 	switch action.GetOp().(type) {
 	case *milvuspb.AlterCollectionSchemaRequest_Action_AddRequest:
@@ -328,6 +331,9 @@ func prepareAlterSchemaAddField(coll *model.Collection, plan *schemautil.AlterSc
 	}
 
 	fieldSchema := plan.Field
+	if err := common.ValidateNoRawDataFieldMutation(coll.Properties, fieldSchema.GetName()); err != nil {
+		return err
+	}
 	if err := checkFieldSchema([]*schemapb.FieldSchema{fieldSchema}); err != nil {
 		return merr.Wrap(err, "failed to check field schema")
 	}

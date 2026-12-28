@@ -742,6 +742,10 @@ ParseFunctionChainInputPlan(milvus::query::Plan* plan,
                    "function chain projection has empty logical name");
         FunctionChainInputProjection projection;
         projection.source_field_id = milvus::FieldId(input.source_field_id());
+        if (plan->schema_->IsSourceLocationField(projection.source_field_id)) {
+            ThrowInfo(milvus::InvalidParameter,
+                      "__source_location__ cannot be a function chain input");
+        }
         projection.target_data_type =
             static_cast<milvus::DataType>(input.target_data_type());
         projection.logical_name = input.logical_name();

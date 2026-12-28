@@ -42,6 +42,7 @@ func (s *Server) updateExternalSchemaViaWAL(ctx context.Context, collectionID in
 	resp, err := s.mixCoord.AlterCollection(ctx, &milvuspb.AlterCollectionRequest{
 		DbName:         coll.DatabaseName,
 		CollectionName: coll.Schema.GetName(),
+		CollectionID:   collectionID,
 		Properties: []*commonpb.KeyValuePair{
 			{Key: common.CollectionExternalSource, Value: externalSource},
 			{Key: common.CollectionExternalSpec, Value: externalSpec},

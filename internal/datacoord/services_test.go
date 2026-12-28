@@ -61,6 +61,7 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/broadcast"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/registry"
 	"github.com/milvus-io/milvus/internal/types"
+	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/kv"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -6998,6 +6999,52 @@ func TestServer_BatchUpdateManifest(t *testing.T) {
 	})
 }
 
+func TestServer_BatchUpdateManifest_NoRawDataFrozen(t *testing.T) {
+	const collectionID = 100
+	server := seedCollections(&Server{},
+		&meta.CollectionInfo{ID: collectionID, DatabaseName: "default", Schema: &schemapb.CollectionSchema{Name: "mutable"}},
+		&meta.CollectionInfo{ID: 200, DatabaseName: "default", Schema: &schemapb.CollectionSchema{
+			Name: "frozen",
+			Properties: []*commonpb.KeyValuePair{
+				{Key: common.ExternalCollectionNoRawDataModeKey, Value: "true"},
+				{Key: common.ExternalCollectionNoRawDataFrozenKey, Value: "true"},
+			},
+		}},
+	)
+	server.meta.Segments = meta.NewSegmentsInfo(server.meta.MetaStore)
+	for id, owner := range map[int64]int64{1: collectionID, 2: collectionID, 3: 200} {
+		server.meta.Segments.SetSegment(id, meta.NewSegmentInfo(&datapb.SegmentInfo{ID: id, CollectionID: owner}))
+	}
+	server.stateCode.Store(commonpb.StateCode_Healthy)
+
+	for _, tc := range []struct {
+		name          string
+		collectionID  int64
+		segments      []int64
+		wantErr       error
+		wantBroadcast int
+	}{
+		{name: "frozen collection rejected", collectionID: 200, segments: []int64{3}, wantErr: merr.ErrParameterInvalid},
+		{name: "foreign frozen segment rejected", collectionID: collectionID, segments: []int64{1, 3}, wantErr: merr.ErrSegmentNotFound},
+		{name: "mutable collection allowed", collectionID: collectionID, segments: []int64{1, 2}, wantBroadcast: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			api := &embeddedBroadcastAPI{}
+			defer mockey.Mock(broadcast.StartBroadcastWithResourceKeys).Return(api, nil).Build().UnPatch()
+			defer mockey.Mock((*embeddedBroadcastAPI).Close).Return().Build().UnPatch()
+			send := mockey.Mock((*embeddedBroadcastAPI).Broadcast).Return(&types2.BroadcastAppendResult{}, nil).Build()
+			defer send.UnPatch()
+			req := &datapb.BatchUpdateManifestRequest{CollectionId: tc.collectionID}
+			for _, id := range tc.segments {
+				req.Items = append(req.Items, &datapb.BatchUpdateManifestItem{SegmentId: id, ManifestVersion: 10})
+			}
+			status, err := server.BatchUpdateManifest(t.Context(), req)
+			require.ErrorIs(t, merr.CheckRPCCall(status, err), tc.wantErr)
+			require.Equal(t, tc.wantBroadcast, send.Times())
+		})
+	}
+}
+
 // newBatchUpdateManifestServer returns a healthy server whose meta holds
 // collections 100 and 200 and the given segments.
 func newBatchUpdateManifestServer(t *testing.T, b broker.Broker, segments ...*datapb.SegmentInfo) *Server {
@@ -7477,20 +7524,23 @@ func TestServer_RefreshExternalCollection(t *testing.T) {
 		mockRefreshMgr := &externalrefresh.Manager{}
 
 		server := &Server{
+			handler:                          &ServerHandler{},
 			allocator:                        mockAllocator,
 			externalCollectionRefreshManager: mockRefreshMgr,
 		}
 		server.stateCode.Store(commonpb.StateCode_Healthy)
 		server.ddl = newDDLCallbacks(server)
 
-		// Bypass startBroadcast (broker not wired in test) and the new
-		// duplicate-active-job pre-check (refreshMeta is nil here).
+		// Bypass startBroadcast (broker not wired in test), GetCollection, and
+		// the duplicate-active-job pre-check (refreshMeta is nil here).
 		mockStartBroadcast := mockey.Mock((*ddl.Callbacks).StartBroadcastWithCollectionID).Return(&embeddedBroadcastAPI{}, nil).Build()
 		defer mockStartBroadcast.UnPatch()
 		mockClose := mockey.Mock((*embeddedBroadcastAPI).Close).Return().Build()
 		defer mockClose.UnPatch()
 		mockGetActive := mockey.Mock((*externalrefresh.Manager).GetActiveJobByCollectionID).Return(nil).Build()
 		defer mockGetActive.UnPatch()
+		mockGetCollection := mockey.Mock((*ServerHandler).GetCollection).Return(&meta.CollectionInfo{VChannelNames: []string{"v1"}}, nil).Build()
+		defer mockGetCollection.UnPatch()
 
 		resp, err := server.RefreshExternalCollection(ctx, &datapb.RefreshExternalCollectionRequest{
 			CollectionId:   100,

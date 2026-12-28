@@ -41,6 +41,10 @@
 
 namespace milvus {
 
+namespace segcore {
+class SealedFieldLayout;
+}
+
 using ArrowSchemaPtr = std::shared_ptr<arrow::Schema>;
 static int64_t debug_id = START_USER_FIELDID;
 
@@ -49,6 +53,12 @@ ParseFieldIdColumnName(const std::string& column_name);
 
 bool
 IsMilvusTableExternalSpec(const std::string& external_spec);
+
+// Syntax and storage scheme shared by collection sources and object locators.
+bool
+IsNoRawDataExternalUri(const std::string& uri);
+
+inline constexpr int64_t SOURCE_LOCATION_MAX_LENGTH = 8192;
 
 // Physical column mapping for a schema field in external storage manifests.
 struct PhysicalColumnMapping {
@@ -480,6 +490,21 @@ class Schema {
         return !external_source_.empty();
     }
 
+    bool
+    is_no_raw_data_mode() const {
+        return source_location_field_id_.has_value();
+    }
+
+    std::optional<FieldId>
+    get_source_location_field_id() const {
+        return source_location_field_id_;
+    }
+
+    bool
+    IsSourceLocationField(FieldId id) const {
+        return source_location_field_id_ == id;
+    }
+
     const std::string&
     get_external_source() const {
         return external_source_;
@@ -593,6 +618,9 @@ class Schema {
 
     bool
     ShouldLoadRawField(FieldId field_id) const {
+        if (IsSourceLocationField(field_id)) {
+            return false;
+        }
         auto it = fields_.find(field_id);
         return it == fields_.end() || it->second.NeedLoad();
     }
@@ -741,6 +769,8 @@ class Schema {
     }
 
  private:
+    friend class segcore::SealedFieldLayout;
+
     // Keep Schema's copy constructor and assignment operator in sync with
     // these members. Runtime-only caches, such as loon_arrow_lob_schema_cache_,
     // are intentionally reset instead of copied.
@@ -804,9 +834,19 @@ class Schema {
 
     bool is_milvus_table_external_ = false;
     bool has_encryption_zone_ = false;
+    std::optional<FieldId> source_location_field_id_;
 
     mutable ArrowSchemaPtr loon_arrow_lob_schema_cache_;
 };
 
 using SchemaPtr = std::shared_ptr<Schema>;
+
+[[noreturn]] inline void
+ThrowNoRawDataUnsupported(const FieldMeta& field_meta) {
+    ThrowInfo(Unsupported,
+              "no_raw_data mode does not support accessing source data for "
+              "field '{}'; create an index before freezing and loading",
+              field_meta.get_name().get());
+}
+
 }  // namespace milvus

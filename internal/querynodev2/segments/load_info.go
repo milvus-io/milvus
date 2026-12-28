@@ -29,11 +29,13 @@ import (
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/internal/util/indexparamcheck"
 	"github.com/milvus-io/milvus/internal/util/vecindexmgr"
+	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/indexparams"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
@@ -51,7 +53,7 @@ func PrepareSegmentLoadInfo(info *querypb.SegmentLoadInfo, schema *schemapb.Coll
 		})
 	}
 	configureUseTakeForOutput(prepared, schema)
-	if err := prepareIndexLoadParams(prepared.GetIndexInfos()); err != nil {
+	if err := prepareIndexLoadParams(schema, prepared.GetIndexInfos()); err != nil {
 		return nil, err
 	}
 	return prepared, nil
@@ -73,10 +75,26 @@ func configureUseTakeForOutput(loadInfo *querypb.SegmentLoadInfo, schema *schema
 // derived from local QueryNode resources/config and are never persisted in the
 // index metadata, so they must be re-injected on every load path before the load
 // info reaches segcore, including QueryView read-state preparation (#51249).
-func prepareIndexLoadParams(indexInfos []*querypb.FieldIndexInfo) error {
+func prepareIndexLoadParams(schema *schemapb.CollectionSchema, indexInfos []*querypb.FieldIndexInfo) error {
+	requiredVectors := typeutil.NewSet[int64]()
+	if typeutil.IsExternalCollectionNoRawDataMode(schema) {
+		for _, field := range typeutil.GetAllFieldSchemas(schema) {
+			if indexparamcheck.RequiresNoRawDataANNIndex(schema, field) {
+				requiredVectors.Insert(field.GetFieldID())
+			}
+		}
+	}
 	for _, indexInfo := range indexInfos {
 		if indexInfo == nil {
 			continue
+		}
+		actualType := common.GetIndexType(indexInfo.GetIndexParams())
+		requiresANN := requiredVectors.Contain(indexInfo.GetFieldID())
+		if requiresANN {
+			_, conflict := indexparamcheck.ConflictingIndexType(actualType, indexInfo.GetIndexParams())
+			if conflict || !indexparamcheck.IsNoRawDataANNIndexType(actualType) {
+				return merr.WrapErrDataIntegrityMsg("invalid persisted ANN index type %q for no-raw-data field %d", actualType, indexInfo.GetFieldID())
+			}
 		}
 		indexParams := funcutil.KeyValuePair2Map(indexInfo.GetIndexParams())
 
@@ -96,6 +114,9 @@ func prepareIndexLoadParams(indexInfos []*querypb.FieldIndexInfo) error {
 			return err
 		}
 
+		if requiresANN && indexParams[common.IndexTypeKey] != actualType {
+			return merr.WrapErrDataIntegrityMsg("node-local load parameters change persisted ANN index type from %q to %q for field %d", actualType, indexParams[common.IndexTypeKey], indexInfo.GetFieldID())
+		}
 		indexInfo.IndexParams = funcutil.Map2KeyValuePair(indexParams)
 	}
 	return nil

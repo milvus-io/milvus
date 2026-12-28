@@ -160,6 +160,59 @@ func TestImportCheckerDispatchesCommittingJob(t *testing.T) {
 	require.Equal(t, 1, dispatch.Times())
 }
 
+func TestNoRawDataSnapshotImportSourceAdmission(t *testing.T) {
+	paramtable.Init()
+	cm := milvusstorage.NewLocalChunkManager()
+	instance := mockey.Mock(snapshotstorage.ValidateInstanceSnapshotImportURI).Return(nil).Build()
+	defer instance.UnPatch()
+	resolve := mockey.Mock(importutilv2.ResolveSnapshotImportStorage).Return(cm, nil, nil).Build()
+	defer resolve.UnPatch()
+	for _, tc := range []struct {
+		name     string
+		topLevel bool
+		nested   bool
+	}{
+		{name: "top_level", topLevel: true},
+		{name: "nested_schema", nested: true},
+		{name: "both", topLevel: true, nested: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			data := SnapshotImportTestData(datapb.SnapshotLayout_SnapshotLayoutReferenced)
+			property := &commonpb.KeyValuePair{Key: common.ExternalCollectionNoRawDataModeKey, Value: "true"}
+			if tc.topLevel {
+				data.Collection.Properties = append(data.Collection.Properties, property)
+			}
+			if tc.nested {
+				data.Collection.Schema.Properties = append(data.Collection.Schema.Properties, property)
+			}
+			metadata := &datapb.SnapshotMetadata{SnapshotInfo: data.SnapshotInfo, Collection: data.Collection, Layout: data.Layout}
+			read := mockey.Mock((*snapshotstorage.SnapshotReader).ReadMetadata).Return(metadata, nil).Build()
+			defer read.UnPatch()
+			readSegments := mockey.Mock((*snapshotstorage.SnapshotReader).ReadSnapshotFromMetadata).
+				Return(nil, merr.ErrIoFailed).Build()
+			defer readSegments.UnPatch()
+			files := []*internalpb.ImportFile{{Paths: []string{"s3://source/root/snapshots/1/metadata/2.json"}}}
+			_, _, err := PrepareSnapshotImportFiles(t.Context(), nil, cm, SnapshotImportTestSchema(), files, SnapshotImportTestOptions())
+			require.ErrorIs(t, err, merr.ErrParameterInvalid)
+			require.ErrorContains(t, err, "no-raw-data")
+			require.Zero(t, readSegments.Times())
+
+			_, _, _, err = expandSnapshotImportFiles(t.Context(), nil, cm, SnapshotImportTestSchema(), files[0].Paths[0], SnapshotImportTestOptions(), metadata)
+			require.ErrorIs(t, err, merr.ErrParameterInvalid)
+			require.ErrorContains(t, err, "no-raw-data")
+			require.Zero(t, readSegments.Times())
+		})
+	}
+}
+
+func TestNoRawDataSnapshotImportTargetAdmission(t *testing.T) {
+	target, source := SnapshotImportTestSchema(), SnapshotImportTestSchema()
+	target.Properties = append(target.Properties, &commonpb.KeyValuePair{Key: common.ExternalCollectionNoRawDataModeKey, Value: "true"})
+	_, err := prepareSnapshotImportOptions(target, source, SnapshotImportTestOptions())
+	require.ErrorIs(t, err, merr.ErrParameterInvalid)
+	require.ErrorContains(t, err, "no-raw-data target")
+}
+
 func TestPrepareSnapshotImportAdmissionErrors(t *testing.T) {
 	paramtable.Init()
 	type sourceCM struct{ milvusstorage.ChunkManager }

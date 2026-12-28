@@ -12,10 +12,12 @@ import (
 	"golang.org/x/time/rate"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/querynodev2/segmentload/scheduler"
 	"github.com/milvus-io/milvus/internal/querynodev2/segments"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
+	"github.com/milvus-io/milvus/internal/util/indexparamcheck"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -938,6 +940,75 @@ func (r *segmentResource) resolveLoadInfo(ctx context.Context, collection Collec
 		info.IndexInfos = slices.DeleteFunc(info.IndexInfos, func(index *querypb.FieldIndexInfo) bool {
 			return selected[index.GetIndexID()] == nil
 		})
+	}
+	if schema := collection.Schema(); typeutil.IsExternalCollectionNoRawDataMode(schema) {
+		if info.GetNumOfRows() <= 0 {
+			return nil, nil, merr.WrapErrDataIntegrityMsg("no-raw-data segment %d has non-positive row count %d", r.id, info.GetNumOfRows())
+		}
+		presentWithArtifact := make(map[int64]bool, len(info.IndexInfos))
+		for _, segIdx := range info.IndexInfos {
+			if len(segIdx.GetIndexFilePaths()) > 0 {
+				presentWithArtifact[segIdx.GetIndexID()] = true
+			}
+		}
+		indexByField := make(map[int64][]*indexpb.IndexInfo, len(collection.IndexInfos()))
+		for _, colIdx := range collection.IndexInfos() {
+			if colIdx != nil {
+				indexByField[colIdx.GetFieldID()] = append(indexByField[colIdx.GetFieldID()], colIdx)
+			}
+		}
+		required := indexparamcheck.ResolveNoRawDataRequiredArtifacts(schema)
+		for _, field := range required.ANNFields {
+			colIndexes := indexByField[field.GetFieldID()]
+			if len(colIndexes) == 0 {
+				return nil, nil, merr.WrapErrDataIntegrityMsg("no-raw-data segment %d missing ANN index definition for vector field %d (%s)", r.id, field.GetFieldID(), field.GetName())
+			}
+			for _, colIdx := range colIndexes {
+				if err := indexparamcheck.ValidateNoRawDataPersistedIndexDefinition(schema, field, colIdx.GetIndexParams(), colIdx.GetTypeParams()); err != nil {
+					return nil, nil, merr.WrapErrDataIntegrityMsg("unsupported no-raw-data ANN index for field %d index %d: %v", colIdx.GetFieldID(), colIdx.GetIndexID(), err)
+				}
+				if !presentWithArtifact[colIdx.GetIndexID()] {
+					return nil, nil, merr.WrapErrServiceNotReadyMsg("segment %d missing finished no-raw-data ANN index %d for field %d", r.id, colIdx.GetIndexID(), colIdx.GetFieldID())
+				}
+			}
+		}
+		if required.HasTTLField {
+			ttlField := required.TTLField
+			if ttlField.GetDataType() != schemapb.DataType_Timestamptz {
+				return nil, nil, merr.WrapErrDataIntegrityMsg("no-raw-data segment %d ttl_field %q does not reference a TIMESTAMPTZ field", r.id, required.TTLFieldName)
+			}
+			var eligible []*indexpb.IndexInfo
+			for _, colIdx := range indexByField[ttlField.GetFieldID()] {
+				if indexparamcheck.IsEligibleNoRawDataTTLIndex(colIdx.GetIndexParams(), colIdx.GetTypeParams()) {
+					eligible = append(eligible, colIdx)
+				}
+			}
+			if len(eligible) == 0 {
+				return nil, nil, merr.WrapErrDataIntegrityMsg("no-raw-data segment %d missing visible STL_SORT index definition for ttl_field %d (%s)", r.id, ttlField.GetFieldID(), ttlField.GetName())
+			}
+			hasArtifact := false
+			for _, colIdx := range eligible {
+				if presentWithArtifact[colIdx.GetIndexID()] {
+					hasArtifact = true
+					break
+				}
+			}
+			if !hasArtifact {
+				return nil, nil, merr.WrapErrServiceNotReadyMsg("segment %d missing finished STL_SORT index artifact for ttl_field %d (%s)", r.id, ttlField.GetFieldID(), ttlField.GetName())
+			}
+		}
+		// Legacy/V2 segments carry TextStatsLogs directly in SegmentLoadInfo;
+		// StorageV3 segments resolve _stats/text_index.<fieldID> from the
+		// manifest in segcore.convertToSegcoreSegmentLoadInfo and validate in
+		// ValidateRequiredServingArtifactMetadata.
+		if info.GetManifestPath() == "" {
+			for _, field := range required.TextMatchFields {
+				stats := info.GetTextStatsLogs()[field.GetFieldID()]
+				if stats == nil || len(stats.GetFiles()) == 0 {
+					return nil, nil, merr.WrapErrServiceNotReadyMsg("segment %d missing finished text index stats for enable_match field %d (%s)", r.id, field.GetFieldID(), field.GetName())
+				}
+			}
+		}
 	}
 	transferred = true
 	return info, ownedManifest, nil

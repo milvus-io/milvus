@@ -24,6 +24,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/bytedance/mockey"
 	"github.com/cockroachdb/errors"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
@@ -35,7 +36,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/distributed/streaming"
 	"github.com/milvus-io/milvus/internal/json"
-	"github.com/milvus-io/milvus/internal/mocks"
+	"github.com/milvus-io/milvus/internal/types"
 	"github.com/milvus-io/milvus/internal/util/indexparamcheck"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
@@ -96,6 +97,10 @@ func TestGetIndexStateTask_Execute(t *testing.T) {
 	assert.Error(t, gist.Execute(ctx))
 }
 
+type dropIndexTestCache struct{ Cache }
+
+type dropIndexTestMixCoord struct{ types.MixCoordClient }
+
 func TestDropIndexTask_PreExecute(t *testing.T) {
 	collectionName := "collection1"
 	collectionID := UniqueID(1)
@@ -106,60 +111,95 @@ func TestDropIndexTask_PreExecute(t *testing.T) {
 	qc := NewMixCoordMock()
 	ctx := context.Background()
 
-	mockCache := NewMockCache(t)
-	mockCache.On("GetCollectionID",
-		mock.Anything, // context.Context
-		mock.AnythingOfType("string"),
-		mock.AnythingOfType("string"),
-	).Return(collectionID, nil)
-	dit := DropIndexTask{
-		baseTask: baseTask{MetaCache: mockCache},
-		ctx:      ctx,
-		DropIndexRequest: &milvuspb.DropIndexRequest{
-			Base: &commonpb.MsgBase{
-				MsgType:   0,
-				MsgID:     0,
-				Timestamp: 0,
-				SourceID:  0,
-				TargetID:  0,
+	newDropTask := func(cache Cache, mixCoord types.MixCoordClient) DropIndexTask {
+		return DropIndexTask{
+			baseTask: baseTask{MetaCache: cache},
+			ctx:      ctx,
+			DropIndexRequest: &milvuspb.DropIndexRequest{
+				Base: &commonpb.MsgBase{
+					MsgType:   0,
+					MsgID:     0,
+					Timestamp: 0,
+					SourceID:  0,
+					TargetID:  0,
+				},
+				CollectionName: collectionName,
+				FieldName:      fieldName,
+				IndexName:      indexName,
 			},
-			CollectionName: collectionName,
-			FieldName:      fieldName,
-			IndexName:      indexName,
-		},
-		mixCoord:     qc,
-		result:       nil,
-		collectionID: collectionID,
+			mixCoord:     mixCoord,
+			result:       nil,
+			collectionID: collectionID,
+		}
 	}
 
 	t.Run("normal", func(t *testing.T) {
+		mID := mockey.Mock((*dropIndexTestCache).GetCollectionID).Return(collectionID, nil).Build()
+		defer mID.UnPatch()
+		mSchema := mockey.Mock((*dropIndexTestCache).GetCollectionSchema).Return(
+			mustNewSchemaInfo(&schemapb.CollectionSchema{Name: collectionName}), nil,
+		).Build()
+		defer mSchema.UnPatch()
+
+		dit := newDropTask(&dropIndexTestCache{}, qc)
 		err := dit.PreExecute(ctx)
 		assert.NoError(t, err)
 	})
 
+	t.Run("frozen no-raw-data collection rejected", func(t *testing.T) {
+		mID := mockey.Mock((*dropIndexTestCache).GetCollectionID).Return(collectionID, nil).Build()
+		defer mID.UnPatch()
+		mSchema := mockey.Mock((*dropIndexTestCache).GetCollectionSchema).Return(
+			mustNewSchemaInfo(&schemapb.CollectionSchema{
+				Name: collectionName,
+				Properties: []*commonpb.KeyValuePair{
+					{Key: common.ExternalCollectionNoRawDataModeKey, Value: "true"},
+					{Key: common.ExternalCollectionNoRawDataFrozenKey, Value: "true"},
+				},
+			}), nil,
+		).Build()
+		defer mSchema.UnPatch()
+
+		frozenCache := &dropIndexTestCache{}
+		frozenDrop := newDropTask(frozenCache, qc)
+		err := frozenDrop.PreExecute(ctx)
+		assert.ErrorIs(t, err, merr.ErrParameterInvalid)
+		assert.ErrorContains(t, err, "read-only")
+
+		frozenAlter := AlterIndexTask{
+			baseTask: baseTask{MetaCache: frozenCache},
+			ctx:      ctx,
+			req: &milvuspb.AlterIndexRequest{
+				CollectionName: collectionName,
+				IndexName:      indexName,
+				ExtraParams:    []*commonpb.KeyValuePair{{Key: common.MmapEnabledKey, Value: "true"}},
+			},
+			mixCoord: qc,
+		}
+		err = frozenAlter.PreExecute(ctx)
+		assert.ErrorIs(t, err, merr.ErrParameterInvalid)
+		assert.ErrorContains(t, err, "read-only")
+	})
+
 	t.Run("get collectionID error", func(t *testing.T) {
-		mockCache := NewMockCache(t)
-		mockCache.On("GetCollectionID",
-			mock.Anything, // context.Context
-			mock.AnythingOfType("string"),
-			mock.AnythingOfType("string"),
-		).Return(UniqueID(0), errors.New("error"))
-		dit.MetaCache = mockCache
+		mID := mockey.Mock((*dropIndexTestCache).GetCollectionID).Return(UniqueID(0), errors.New("error")).Build()
+		defer mID.UnPatch()
+
+		dit := newDropTask(&dropIndexTestCache{}, qc)
 		err := dit.PreExecute(ctx)
 		assert.Error(t, err)
 	})
 
-	dit.MetaCache = mockCache
-	mockCache.On("GetCollectionID",
-		mock.Anything, // context.Context
-		mock.AnythingOfType("string"),
-		mock.AnythingOfType("string"),
-	).Return(collectionID, nil)
 	t.Run("coll has been loaded", func(t *testing.T) {
-		qc := getMockQueryCoord()
-		qc.ExpectedCalls = nil
-		qc.EXPECT().LoadCollection(mock.Anything, mock.Anything).Return(merr.Success(), nil)
-		qc.EXPECT().GetShardLeaders(mock.Anything, mock.Anything).Return(&querypb.GetShardLeadersResponse{
+		mID := mockey.Mock((*dropIndexTestCache).GetCollectionID).Return(collectionID, nil).Build()
+		defer mID.UnPatch()
+		mSchema := mockey.Mock((*dropIndexTestCache).GetCollectionSchema).Return(
+			mustNewSchemaInfo(&schemapb.CollectionSchema{Name: collectionName}), nil,
+		).Build()
+		defer mSchema.UnPatch()
+		mLoad := mockey.Mock((*dropIndexTestMixCoord).LoadCollection).Return(merr.Success(), nil).Build()
+		defer mLoad.UnPatch()
+		mLeaders := mockey.Mock((*dropIndexTestMixCoord).GetShardLeaders).Return(&querypb.GetShardLeadersResponse{
 			Status: merr.Success(),
 			Shards: []*querypb.ShardLeadersList{
 				{
@@ -169,35 +209,18 @@ func TestDropIndexTask_PreExecute(t *testing.T) {
 					Serviceable: []bool{true, true, true},
 				},
 			},
-		}, nil)
-		qc.EXPECT().ShowLoadCollections(mock.Anything, mock.Anything).Return(&querypb.ShowCollectionsResponse{
+		}, nil).Build()
+		defer mLeaders.UnPatch()
+		mShow := mockey.Mock((*dropIndexTestMixCoord).ShowLoadCollections).Return(&querypb.ShowCollectionsResponse{
 			Status:        merr.Success(),
 			CollectionIDs: []int64{collectionID},
-		}, nil)
-		dit.mixCoord = qc
+		}, nil).Build()
+		defer mShow.UnPatch()
 
+		dit := newDropTask(&dropIndexTestCache{}, &dropIndexTestMixCoord{})
 		err := dit.PreExecute(ctx)
 		assert.NoError(t, err)
 	})
-}
-
-func getMockQueryCoord() *mocks.MockMixCoordClient {
-	qc := &mocks.MockMixCoordClient{}
-	successStatus := &commonpb.Status{ErrorCode: commonpb.ErrorCode_Success}
-	qc.EXPECT().LoadCollection(mock.Anything, mock.Anything).Return(successStatus, nil)
-	qc.EXPECT().GetShardLeaders(mock.Anything, mock.Anything).Return(&querypb.GetShardLeadersResponse{
-		Status: successStatus,
-		Shards: []*querypb.ShardLeadersList{
-			{
-				ChannelName: "channel-1",
-				NodeIds:     []int64{1, 2, 3},
-				NodeAddrs:   []string{"localhost:9000", "localhost:9001", "localhost:9002"},
-				Serviceable: []bool{true, true, true},
-			},
-		},
-	}, nil)
-	qc.EXPECT().ShowLoadCollections(mock.Anything, mock.Anything).Return(&querypb.ShowCollectionsResponse{}, nil).Maybe()
-	return qc
 }
 
 func TestCreateIndexTask_PreExecute(t *testing.T) {
@@ -244,6 +267,120 @@ func TestCreateIndexTask_PreExecute(t *testing.T) {
 		err := cit.PreExecute(ctx)
 		assert.NoError(t, err)
 	})
+}
+
+type noRawDataIndexCache struct{ Cache }
+
+func TestCreateIndexTaskNoRawDataEffectiveType(t *testing.T) {
+	params := paramtable.Get()
+	auto := &params.AutoIndexConfig
+	previous := auto.Enable.SwapTempValue("false")
+	defer auto.Enable.SwapTempValue(previous)
+	previousKnowhere := params.KnowhereConfig.Enable.SwapTempValue("true")
+	defer params.KnowhereConfig.Enable.SwapTempValue(previousKnowhere)
+
+	schema := &schemapb.CollectionSchema{
+		Name: "external_vectors",
+		Fields: []*schemapb.FieldSchema{
+			{
+				FieldID:       101,
+				Name:          "vec",
+				DataType:      schemapb.DataType_FloatVector,
+				ExternalField: "vec",
+				TypeParams:    []*commonpb.KeyValuePair{{Key: common.DimKey, Value: "8"}},
+			},
+			{
+				FieldID:       102,
+				Name:          "bin_vec",
+				DataType:      schemapb.DataType_BinaryVector,
+				ExternalField: "bin_vec",
+				TypeParams:    []*commonpb.KeyValuePair{{Key: common.DimKey, Value: "128"}},
+			},
+		},
+		Properties: []*commonpb.KeyValuePair{{Key: common.ExternalCollectionNoRawDataModeKey, Value: "true"}},
+	}
+	id := mockey.Mock((*noRawDataIndexCache).GetCollectionID).Return(int64(1), nil).Build()
+	defer id.UnPatch()
+	info := mockey.Mock((*noRawDataIndexCache).GetCollectionInfo).Return(&collectionInfo{}, nil).Build()
+	defer info.UnPatch()
+	cached := mockey.Mock((*noRawDataIndexCache).GetCollectionSchema).Return(mustNewSchemaInfo(schema), nil).Build()
+	defer cached.UnPatch()
+
+	// Proxy CreateIndexTask resolves effective index params; unsupported
+	// no-raw-data vector index definitions are rejected immediately at
+	// DataCoord CreateIndex and re-validated at Freeze admission.
+	for _, tc := range []struct {
+		name          string
+		fieldName     string
+		metric        string
+		request       string
+		autoConfig    string
+		forceAuto     bool
+		userOverride  string
+		localOverride string
+		extra         []*commonpb.KeyValuePair
+		wantType      string
+	}{
+		{name: "explicit-flat", fieldName: "vec", metric: "COSINE", request: "FLAT", wantType: "FLAT"},
+		{name: "auto-hnsw", fieldName: "vec", metric: "COSINE", request: AutoIndexName, autoConfig: `{"index_type":"HNSW","metric_type":"COSINE","M":16,"efConstruction":200}`, wantType: "HNSW"},
+		{name: "auto-flat", fieldName: "vec", metric: "COSINE", request: AutoIndexName, autoConfig: `{"index_type":"FLAT","metric_type":"COSINE"}`, wantType: "FLAT"},
+		{
+			name: "explicit-override", fieldName: "vec", metric: "COSINE", request: "HNSW", userOverride: "FLAT",
+			extra: []*commonpb.KeyValuePair{{Key: "M", Value: "16"}, {Key: "efConstruction", Value: "200"}}, wantType: "HNSW",
+		},
+		{
+			name: "configured-override", fieldName: "vec", metric: "COSINE", request: AutoIndexName,
+			autoConfig: `{"index_type":"HNSW","metric_type":"COSINE","M":16,"efConstruction":200}`, localOverride: "FLAT", wantType: "HNSW",
+		},
+		{
+			name: "forced-auto-explicit-flat", fieldName: "vec", metric: "COSINE", request: "FLAT", forceAuto: true,
+			autoConfig: `{"index_type":"HNSW","metric_type":"COSINE","M":16,"efConstruction":200}`, wantType: "HNSW",
+		},
+		{
+			name: "forced-auto-autoindex", fieldName: "vec", metric: "COSINE", request: AutoIndexName, forceAuto: true,
+			autoConfig: `{"index_type":"HNSW","metric_type":"COSINE","M":16,"efConstruction":200}`, wantType: "HNSW",
+		},
+		{
+			name: "explicit-bin-ivf-flat", fieldName: "bin_vec", metric: "HAMMING", request: "BIN_IVF_FLAT",
+			extra: []*commonpb.KeyValuePair{{Key: "nlist", Value: "16"}}, wantType: "BIN_IVF_FLAT",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.forceAuto {
+				previous := auto.Enable.SwapTempValue("true")
+				defer auto.Enable.SwapTempValue(previous)
+			}
+			if tc.autoConfig != "" {
+				require.NoError(t, params.Save(auto.IndexParams.Key, tc.autoConfig))
+				defer params.Reset(auto.IndexParams.Key)
+			}
+			if tc.localOverride != "" {
+				const key = "knowhere.HNSW.build.override_index_type"
+				require.NoError(t, params.Save(key, tc.localOverride))
+				defer params.Reset(key)
+			}
+			extraParams := []*commonpb.KeyValuePair{
+				{Key: common.IndexTypeKey, Value: tc.request},
+				{Key: common.MetricTypeKey, Value: tc.metric},
+			}
+			extraParams = append(extraParams, tc.extra...)
+			if tc.userOverride != "" {
+				extraParams = append(extraParams,
+					&commonpb.KeyValuePair{Key: paramtable.OverrideIndexTypeKey, Value: tc.userOverride})
+			}
+			task := &CreateIndexTask{
+				baseTask: baseTask{MetaCache: &noRawDataIndexCache{}},
+				req: &milvuspb.CreateIndexRequest{
+					CollectionName: schema.GetName(),
+					FieldName:      tc.fieldName,
+					ExtraParams:    extraParams,
+				},
+			}
+			err := task.PreExecute(t.Context())
+			require.NoError(t, err)
+			require.Equal(t, tc.wantType, common.GetIndexType(task.newIndexParams))
+		})
+	}
 }
 
 func Test_sparse_parseIndexParams(t *testing.T) {

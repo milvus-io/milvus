@@ -217,6 +217,7 @@ class SealedDataGetter : public DataGetter<OutputType> {
             getter_.emplace(op_ctx_, *column, GetterPinPolicy::Auto);
         } else {
             if (!InitValueReader(json_path, json_type, strict_cast)) {
+                segcore::ThrowIfNoRawDataExternalField(segment_, field_id_);
                 ThrowInfo(
                     UnexpectedError,
                     "The segment:{} used to init data getter has no effective "

@@ -32,6 +32,16 @@ class SegcoreConfig {
         return config;
     }
 
+    static int64_t
+    get_max_output_size() {
+        return max_output_size_.load(std::memory_order_relaxed);
+    }
+
+    static void
+    set_max_output_size(int64_t bytes) {
+        max_output_size_.store(bytes, std::memory_order_relaxed);
+    }
+
     int64_t
     get_chunk_rows() const {
         return chunk_rows_;
@@ -390,6 +400,7 @@ class SegcoreConfig {
     inline static int32_t interim_index_target_version_ = -1;
     inline static int64_t chunk_rows_ = 32 * 1024;
     inline static int64_t growing_text_commit_interval_ms_ = 200;
+    inline static std::atomic<int64_t> max_output_size_{100 * 1024 * 1024};
     inline static int64_t nlist_ = 100;
     inline static int64_t nprobe_ = 4;
     inline static int64_t sub_dim_ = 2;

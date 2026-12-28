@@ -45,6 +45,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+	"github.com/milvus-io/milvus/pkg/v3/util/requestutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/timerecord"
 	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
@@ -154,8 +155,8 @@ func (t *QueryTask) Result() *milvuspb.QueryResults {
 
 // MarkInternal flags a query the Proxy synthesizes to serve another request
 // (a search requery, an upsert read-back, the PK-search conversion). Its
-// request options and expressions are not the user's, so the query-side
-// feature counters must not see them.
+// request options and expressions are synthesized, including projection fields
+// added as internal execution dependencies.
 func (t *QueryTask) MarkInternal() {
 	t.internalTask = true
 }
@@ -276,6 +277,9 @@ func translateGroupByFieldIds(groupByFieldNames []string, schema *schemapb.Colle
 	if len(groupByFieldNames) == 0 {
 		return nil, nil
 	}
+	if typeutil.IsExternalCollectionNoRawDataMode(schema) {
+		return nil, merr.WrapErrParameterInvalidMsg("group by is not supported in no-raw-data mode")
+	}
 
 	fieldNameToSchema := make(map[string]*schemapb.FieldSchema, len(schema.Fields))
 	for _, field := range schema.Fields {
@@ -315,6 +319,9 @@ func translateOrderByFields(orderByFieldSpecs []string, groupByFieldIDs []int64,
 
 	result := make([]*planpb.OrderByField, len(parsed))
 	for i, f := range parsed {
+		if typeutil.IsSourceLocationField(schema, typeutil.GetFieldByID(schema, f.FieldID)) {
+			return nil, merr.WrapErrParameterInvalidMsg("cannot order by the output-only field %s", f.FieldName)
+		}
 		result[i] = &planpb.OrderByField{
 			FieldId:    f.FieldID,
 			Ascending:  f.Ascending,
@@ -643,6 +650,16 @@ func (t *QueryTask) createPlanArgs(ctx context.Context, visitorArgs *planparserv
 	t.GroupByFieldIds = groupByFieldsIDs
 
 	outputFields := t.request.GetOutputFields()
+	if !t.IsInternalTask() {
+		if len(outputFields) == 1 && outputFields[0] == "*" &&
+			requestutil.HasRESTDefaultOutputFields(ctx) &&
+			typeutil.IsExternalCollectionNoRawDataMode(schema.CollectionSchema) {
+			outputFields = nil
+		}
+		if err := validateNoRawDataOutputFields(outputFields, schema.CollectionSchema); err != nil {
+			return err
+		}
+	}
 	t.aggregateOrder, err = planGroupedAggregateOrder(t.queryParams.orderByFields, outputFields, t.queryParams.groupByFields, groupByFieldsIDs, schema)
 	if err != nil {
 		return err
