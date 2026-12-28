@@ -2,7 +2,9 @@ package idempotency
 
 import (
 	"context"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
@@ -114,7 +116,12 @@ func TestActivateSplitTargetCDCDeliveryAndRedelivery(t *testing.T) {
 		return message.MustNewReplicateMessage("primary-cluster", imm.IntoImmutableMessageProto())
 	}
 
-	// 1. Secondary target overtakes source replay -> retriable backoff error.
+	// 1. Secondary target overtakes source replay -> polls within bounded budget then returns retriable error.
+	origInitial, origMax, origBudget := splitSwitchWaitInitial, splitSwitchWaitMax, splitSwitchWaitBudget
+	splitSwitchWaitInitial, splitSwitchWaitMax, splitSwitchWaitBudget = time.Millisecond, 2*time.Millisecond, 5*time.Millisecond
+	t.Cleanup(func() {
+		splitSwitchWaitInitial, splitSwitchWaitMax, splitSwitchWaitBudget = origInitial, origMax, origBudget
+	})
 	_, err := impl.DoAppend(t.Context(), buildReplicatedTargetSwitch(500), func(context.Context, message.MutableMessage) (message.MessageID, error) {
 		t.Fatal("must not append before local source switch tick is persisted")
 		return nil, nil
@@ -159,4 +166,136 @@ func TestActivateSplitTargetCDCDeliveryAndRedelivery(t *testing.T) {
 		return newTestMessageID(13), nil
 	})
 	require.NoError(t, err)
+}
+
+func TestActivateSplitWaitsWithoutBlockingUnrelatedVChannelsAndDropCleansSplitAdmission(t *testing.T) {
+	const (
+		src   = "sec_p0_10v0"
+		t1    = "sec_p1_10v1"
+		t2    = "sec_p2_10v2"
+		other = "sec_p1_99v0"
+	)
+	origInitial, origMax, origBudget := splitSwitchWaitInitial, splitSwitchWaitMax, splitSwitchWaitBudget
+	splitSwitchWaitInitial, splitSwitchWaitMax, splitSwitchWaitBudget = time.Millisecond, 2*time.Millisecond, 200*time.Millisecond
+	t.Cleanup(func() {
+		splitSwitchWaitInitial, splitSwitchWaitMax, splitSwitchWaitBudget = origInitial, origMax, origBudget
+	})
+
+	catalog := mock_metastore.NewMockStreamingNodeCataLog(t)
+	resource.InitForTest(t, resource.OptStreamingNodeCatalog(catalog))
+	var calls atomic.Int32
+	inCatalog := make(chan struct{})
+	releaseCatalog := make(chan struct{})
+	catalog.EXPECT().GetVChannelBase(mock.Anything, "sec_p0", src).RunAndReturn(func(ctx context.Context, _, _ string) (*streamingpb.VChannelMeta, error) {
+		n := calls.Add(1)
+		if n == 1 {
+			close(inCatalog)
+			select {
+			case <-releaseCatalog:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+			return nil, nil
+		}
+		return &streamingpb.VChannelMeta{
+			Vchannel: src,
+			State:    streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_FENCED,
+			Split: &streamingpb.VChannelSplitState{
+				SplitTaskId:     77,
+				SourceVchannel:  src,
+				TargetVchannels: []string{t1, t2},
+				SwitchTimeTick:  1200,
+			},
+		}, nil
+	})
+
+	shardMgr := mock_shards.NewMockShardManager(t)
+	shardMgr.EXPECT().SplitState(mock.Anything).RunAndReturn(func(vc string) splitstate.State {
+		if vc == t1 {
+			return splitstate.State{
+				VChannelState: streamingpb.VChannelState_VCHANNEL_STATE_SPLIT_TARGET_PREPARING,
+				Split:         &streamingpb.VChannelSplitState{SplitTaskId: 77, SourceVchannel: src, TargetVchannels: []string{t1, t2}},
+			}
+		}
+		return splitstate.State{}
+	})
+
+	impl := newIdempotencyInterceptorWithParam(WindowConfig{}, &interceptors.InterceptorBuildParam{
+		ShardManager: shardMgr,
+	})
+	defer impl.Close()
+
+	raw := message.NewSwitchShardSplitMessageBuilderV2().
+		WithVChannel(t1).
+		WithHeader(&message.SwitchShardSplitMessageHeader{
+			CollectionId: 10, SplitTaskId: 77, SourceVchannel: src, TargetVchannels: []string{t1, t2},
+		}).
+		WithBody(&message.SwitchShardSplitMessageBody{}).
+		MustBuildMutable()
+	imm := raw.WithTimeTick(500).WithLastConfirmed(newTestMessageID(1)).IntoImmutableMessage(newTestMessageID(2))
+	replSwitch := message.MustNewReplicateMessage("primary", imm.IntoImmutableMessageProto())
+
+	switchDone := make(chan error, 1)
+	go func() {
+		_, err := impl.DoAppend(t.Context(), replSwitch, func(_ context.Context, m message.MutableMessage) (message.MessageID, error) {
+			require.EqualValues(t, 1200, message.MustAsMutableSwitchShardSplitMessageV2(m).Header().GetSwitchTimeTick())
+			return newTestMessageID(3), nil
+		})
+		switchDone <- err
+	}()
+
+	<-inCatalog
+	// Unrelated ManualFlush and replicated append on another VChannel must NOT block while activateSplit awaits etcd.
+	flushMsg := message.NewManualFlushMessageBuilderV2().
+		WithVChannel(other).
+		WithHeader(&message.ManualFlushMessageHeader{CollectionId: 99}).
+		WithBody(&message.ManualFlushMessageBody{}).
+		MustBuildMutable()
+	_, err := impl.DoAppend(t.Context(), flushMsg, func(context.Context, message.MutableMessage) (message.MessageID, error) {
+		return newTestMessageID(4), nil
+	})
+	require.NoError(t, err)
+
+	otherRaw := message.NewManualFlushMessageBuilderV2().
+		WithVChannel(other).
+		WithHeader(&message.ManualFlushMessageHeader{CollectionId: 99}).
+		WithBody(&message.ManualFlushMessageBody{}).
+		MustBuildMutable()
+	otherRepl := message.MustNewReplicateMessage("primary", otherRaw.WithTimeTick(600).WithLastConfirmed(newTestMessageID(4)).IntoImmutableMessage(newTestMessageID(5)).IntoImmutableMessageProto())
+	_, err = impl.DoAppend(t.Context(), otherRepl, func(context.Context, message.MutableMessage) (message.MessageID, error) {
+		return newTestMessageID(6), nil
+	})
+	require.NoError(t, err)
+
+	close(releaseCatalog)
+	require.NoError(t, <-switchDone)
+
+	// DropCollection must evict splitAdmission[t1].
+	impl.splitMu.RLock()
+	_, existsBefore := impl.splitAdmission[t1]
+	impl.splitMu.RUnlock()
+	require.True(t, existsBefore)
+
+	dropMsg := message.NewDropCollectionMessageBuilderV1().
+		WithVChannel(t1).
+		WithHeader(&message.DropCollectionMessageHeader{CollectionId: 10}).
+		WithBody(&message.DropCollectionRequest{}).
+		MustBuildMutable()
+	_, err = impl.DoAppend(t.Context(), dropMsg, func(context.Context, message.MutableMessage) (message.MessageID, error) {
+		return newTestMessageID(7), nil
+	})
+	require.NoError(t, err)
+
+	impl.splitMu.RLock()
+	_, existsAfter := impl.splitAdmission[t1]
+	impl.splitMu.RUnlock()
+	require.False(t, existsAfter)
+
+	// Context cancellation during waitLocalSourceSwitchTick exits promptly.
+	cancelCtx, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, err = waitLocalSourceSwitchTick(cancelCtx, catalog, &message.SwitchShardSplitMessageHeader{
+		CollectionId: 10, SplitTaskId: 999, SourceVchannel: src,
+	}, t1)
+	require.ErrorIs(t, err, context.Canceled)
 }

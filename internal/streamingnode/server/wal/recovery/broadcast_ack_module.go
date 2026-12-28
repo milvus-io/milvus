@@ -94,12 +94,16 @@ func (m *broadcastAckModule) Accept(
 			task.isForcePromote = h.ForcePromote && !h.Ignore
 		}
 	}
-	m.ackTaskMu.Lock()
-	m.ackTasks = append(m.ackTasks, task)
-	m.ackTaskMu.Unlock()
 	if isSourceSwitchShardSplit(msg) && !message.IsAckBarrier(msg) {
-		task.poisoned = owner.IsPoisoned()
-		if task.poisoned {
+		poisoned := owner.IsPoisoned()
+		m.ackTaskMu.Lock()
+		if poisoned {
+			task.poisoned = true
+			task.msg = nil
+		}
+		m.ackTasks = append(m.ackTasks, task)
+		m.ackTaskMu.Unlock()
+		if poisoned {
 			owner.Release()
 			return
 		}
@@ -110,6 +114,9 @@ func (m *broadcastAckModule) Accept(
 		m.wakeDispatcher()
 		return
 	}
+	m.ackTaskMu.Lock()
+	m.ackTasks = append(m.ackTasks, task)
+	m.ackTaskMu.Unlock()
 	owner.RegisterExclusiveCallback(func() {
 		if owner.IsPoisoned() {
 			m.ackTaskMu.Lock()

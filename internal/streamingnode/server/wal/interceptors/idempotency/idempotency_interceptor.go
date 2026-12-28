@@ -32,6 +32,7 @@ var (
 )
 
 type idempotencyInterceptor struct {
+	splitMu        sync.RWMutex
 	splitAdmission map[string]splitstate.State
 	param          *interceptors.InterceptorBuildParam
 	config         WindowConfig
@@ -169,12 +170,21 @@ func (impl *idempotencyInterceptor) restoreReplicatedTxnBuffers(txnBuffer *utili
 	}
 }
 
+func (impl *idempotencyInterceptor) splitState(vc string) (splitstate.State, bool) {
+	if impl.param != nil && impl.param.ShardManager != nil {
+		state := impl.param.ShardManager.SplitState(vc)
+		return state, state.Split != nil || state.VChannelState != 0
+	}
+	impl.splitMu.RLock()
+	state, ok := impl.splitAdmission[vc]
+	impl.splitMu.RUnlock()
+	return state, ok
+}
+
 func (impl *idempotencyInterceptor) DoAppend(ctx context.Context, msg message.MutableMessage, append interceptors.Append) (message.MessageID, error) {
 	if !funcutil.IsControlChannel(msg.VChannel()) {
 		switch msg.MessageType() {
 		case message.MessageTypePrepareShardSplit, message.MessageTypeSwitchShardSplit, message.MessageTypeRetireSplitSource:
-			impl.replicatedMu.Lock()
-			defer impl.replicatedMu.Unlock()
 			var id message.MessageID
 			var err error
 			if msg.MessageType() == message.MessageTypeSwitchShardSplit {
@@ -183,11 +193,18 @@ func (impl *idempotencyInterceptor) DoAppend(ctx context.Context, msg message.Mu
 				id, err = append(ctx, msg)
 			}
 			if err == nil {
-				impl.splitAdmission[msg.VChannel()] = impl.param.ShardManager.SplitState(msg.VChannel())
+				if impl.param != nil && impl.param.ShardManager != nil {
+					state := impl.param.ShardManager.SplitState(msg.VChannel())
+					impl.splitMu.Lock()
+					impl.splitAdmission[msg.VChannel()] = state
+					impl.splitMu.Unlock()
+				}
 				if msg.MessageType() == message.MessageTypeRetireSplitSource {
 					impl.cache.dropVChannel(msg.VChannel())
 				}
+				impl.replicatedMu.Lock()
 				impl.topologyGeneration++
+				impl.replicatedMu.Unlock()
 			}
 			return id, err
 		}
@@ -209,17 +226,20 @@ func (impl *idempotencyInterceptor) DoAppend(ctx context.Context, msg message.Mu
 	switch {
 	case replicated:
 		admission = &impl.replicatedMu
-	case idempotencyKeyOf(msg) != "" || isTxnMessage(msg) || msg.MessageType() == message.MessageTypeManualFlush ||
-		msg.MessageType() == message.MessageTypeInsert || msg.MessageType() == message.MessageTypeUpsert ||
-		msg.MessageType() == message.MessageTypeDelete || msg.MessageType() == message.MessageTypeCreateSegment:
+	case idempotencyKeyOf(msg) != "" || isTxnMessage(msg):
 		admission = impl.replicatedMu.RLocker()
 	default:
+		if state, ok := impl.splitState(msg.VChannel()); ok {
+			if err := validateSplitAdmission(msg, state); err != nil {
+				return nil, err
+			}
+		}
 		return impl.appendMessage(ctx, msg, append)
 	}
 	admission.Lock()
 	defer admission.Unlock()
 	for {
-		if state, ok := impl.splitAdmission[msg.VChannel()]; ok {
+		if state, ok := impl.splitState(msg.VChannel()); ok {
 			if err := validateSplitAdmission(msg, state); err != nil {
 				return nil, err
 			}
@@ -249,6 +269,9 @@ func (impl *idempotencyInterceptor) appendMessage(ctx context.Context, msg messa
 		id, err := append(ctx, msg)
 		if err == nil {
 			impl.cache.dropVChannel(msg.VChannel())
+			impl.splitMu.Lock()
+			delete(impl.splitAdmission, msg.VChannel())
+			impl.splitMu.Unlock()
 		}
 		return id, err
 	}
