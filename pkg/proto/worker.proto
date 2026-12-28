@@ -117,6 +117,13 @@ message CreateJobRequest {
   // Path format version for index files on object storage.
   // See milvus.proto.index.IndexStorePathVersion for value semantics.
   index.IndexStorePathVersion index_store_path_version = 36;
+  // Check decoded non-null rows when nullable vector statistics are unknown.
+  // Zero disables the worker-side check.
+  int64 min_effective_rows = 37;
+  // Decoded field bytes before the index build multiplier.
+  int64 read_basis_bytes = 38;
+  // Uncompressed size of the indexed field or its column group in bytes.
+  int64 field_size = 39;
 }
 
 message QueryJobsRequest {
@@ -210,6 +217,7 @@ message CreateStatsRequest {
   int64 json_stats_write_batch_size = 30;
   string manifest_path = 31;
   repeated internal.FileResourceInfo file_resources = 32;
+  int64 read_basis_bytes = 34;
 }
 
 message CreateJobV2Request {

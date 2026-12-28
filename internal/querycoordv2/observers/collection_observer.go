@@ -189,6 +189,7 @@ func (ob *CollectionObserver) observeTimeout(ctx context.Context) {
 				mlog.Info(ctx, "load collection timeout, cancel it",
 					mlog.FieldCollectionID(collection.GetCollectionID()),
 					mlog.Duration("loadTime", time.Since(collection.CreatedAt)))
+				meta.GlobalFailedLoadCache.RecordRelease(collection.GetCollectionID(), "load collection timeout")
 				ob.meta.CollectionManager.RemoveCollection(ctx, collection.GetCollectionID())
 				ob.meta.ReplicaManager.RemoveCollection(ctx, collection.GetCollectionID())
 				ob.targetObserver.ReleaseCollection(collection.GetCollectionID())
@@ -223,6 +224,7 @@ func (ob *CollectionObserver) observeTimeout(ctx context.Context) {
 				mlog.Info(ctx, "load partitions timeout, cancel it",
 					mlog.FieldCollectionID(task.CollectionID),
 					mlog.Int64s("partitionIDs", task.PartitionIDs))
+				meta.GlobalFailedLoadCache.RecordRelease(task.CollectionID, "load partitions timeout")
 				for _, partition := range partitions {
 					ob.meta.RemovePartition(ctx, partition.CollectionID, partition.GetPartitionID())
 					ob.targetObserver.ReleasePartition(partition.GetCollectionID(), partition.GetPartitionID())

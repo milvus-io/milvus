@@ -27,6 +27,7 @@
 #include "index/IndexFactory.h"
 #include "index/IndexInfo.h"
 #include "index/Meta.h"
+#include "index/TextMatchIndex.h"
 #include "index/Utils.h"
 #include "knowhere/dataset.h"
 #include "nlohmann/json.hpp"
@@ -218,6 +219,13 @@ ScalarIndexCreator::Build() {
         }
         throw;
     }
+}
+
+void
+ScalarIndexCreator::BuildText(arrow::RecordBatchReader& reader) {
+    auto* text = dynamic_cast<index::TextMatchIndex*>(index_.get());
+    AssertInfo(text != nullptr, "expected a text index");
+    text->BuildFromArrow(reader, config_.at(INDEX_NUM_ROWS_KEY).get<int64_t>());
 }
 
 milvus::BinarySet

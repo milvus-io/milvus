@@ -246,7 +246,7 @@ func validateDimension(field *schemapb.FieldSchema) error {
 			exist = true
 			tmp, err := strconv.ParseInt(param.Value, 10, 64)
 			if err != nil {
-				return err
+				return merr.WrapErrParameterInvalidErr(err, "the value for %s of field %s must be an integer", param.Key, field.GetName())
 			}
 			dim = tmp
 			break
@@ -294,7 +294,7 @@ func validateMaxLengthPerRow(collectionName string, fieldName string, dataType s
 
 		maxLengthPerRow, err := strconv.ParseInt(param.Value, 10, 64)
 		if err != nil {
-			return merr.WrapErrParameterInvalidMsg("the value for %s of field %s must be an integer", common.MaxLengthKey, fieldName)
+			return merr.WrapErrParameterInvalidErr(err, "the value for %s of field %s must be an integer", common.MaxLengthKey, fieldName)
 		}
 
 		var defaultMaxLength int64
@@ -329,7 +329,7 @@ func getMaxCapacityPerRow(collectionName string, fieldName string, typeParams []
 		var err error
 		maxCapacityPerRow, err = strconv.ParseInt(param.Value, 10, 64)
 		if err != nil {
-			return 0, merr.WrapErrParameterInvalidMsg("the value for %s of field %s must be an integer", common.MaxCapacityKey, fieldName)
+			return 0, merr.WrapErrParameterInvalidErr(err, "the value for %s of field %s must be an integer", common.MaxCapacityKey, fieldName)
 		}
 		if maxCapacityPerRow > maxArrayCapacity || maxCapacityPerRow <= 0 {
 			return 0, merr.WrapErrParameterInvalidMsg("the maximum capacity specified for a Array should be in (0, %d]", maxArrayCapacity)

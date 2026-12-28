@@ -3,9 +3,16 @@ package indexcgowrapper
 /*
 #cgo pkg-config: milvus_core
 
-#include <stdlib.h>	// free
+#include <stdlib.h>
 #include "indexbuilder/index_c.h"
 #include "common/type_c.h"
+#include "common/arrow_c_data_c.h"
+
+static inline void releaseTextIndexStream(struct ArrowArrayStream* stream) {
+    if (stream->release != NULL) {
+        stream->release(stream);
+    }
+}
 */
 import "C"
 
@@ -15,6 +22,9 @@ import (
 	"runtime"
 	"unsafe"
 
+	"github.com/apache/arrow/go/v17/arrow"
+	"github.com/apache/arrow/go/v17/arrow/array"
+	"github.com/apache/arrow/go/v17/arrow/cdata"
 	"google.golang.org/protobuf/encoding/prototext"
 	"google.golang.org/protobuf/proto"
 
@@ -121,6 +131,79 @@ func CreateIndex(ctx context.Context, buildIndexInfo *indexcgopb.BuildIndexInfo)
 		return nil, err
 	}
 	return index, nil
+}
+
+// CreateTextIndexFromArrow takes ownership of reader until the synchronous build completes.
+func CreateTextIndexFromArrow(ctx context.Context, info *indexcgopb.BuildIndexInfo, reader array.RecordReader) (CodecIndex, error) {
+	index, err := createIndex(ctx, info, false)
+	if err != nil {
+		reader.Release()
+		return nil, err
+	}
+	err = index.buildTextFromArrow(ctx, reader)
+	reader.Release()
+	if err == nil {
+		err = ctx.Err()
+	}
+	if err != nil {
+		_ = index.Delete()
+		return nil, err
+	}
+	return index, nil
+}
+
+type textIndexReader struct {
+	array.RecordReader
+	ctx     context.Context
+	err     error
+	buffers runtime.Pinner
+}
+
+func (r *textIndexReader) Next() bool {
+	if err := r.ctx.Err(); err != nil {
+		r.err = err
+		return false
+	}
+	if !r.RecordReader.Next() {
+		r.err = r.RecordReader.Err()
+		return false
+	}
+	// Arrow retains the array, but the C stream also needs stable pointers
+	// to its validity bitmap, offsets and values after get_next returns.
+	for _, buf := range r.Record().Column(0).Data().Buffers() {
+		if buf != nil && buf.Len() > 0 {
+			r.buffers.Pin(&buf.Bytes()[0])
+		}
+	}
+	return true
+}
+
+// Arrow treats a false Next with a nil Err as a complete stream.
+func (r *textIndexReader) Err() error {
+	return r.err
+}
+
+func (index *CgoIndex) buildTextFromArrow(ctx context.Context, reader array.RecordReader) error {
+	if schema := reader.Schema(); schema == nil || schema.NumFields() != 1 || schema.Field(0).Type.ID() != arrow.STRING {
+		return merr.WrapErrDataIntegrityMsg("sorted text index input requires one string column")
+	}
+	source := &textIndexReader{RecordReader: reader, ctx: ctx}
+	defer source.buffers.Unpin()
+	var stream cdata.CArrowArrayStream
+	cdata.ExportRecordReader(source, &stream)
+	input := (*C.struct_ArrowArrayStream)(unsafe.Pointer(&stream))
+	// ImportRecordBatchReader moves the stream on success.
+	defer C.releaseTextIndexStream(input)
+	status := C.BuildTextIndexFromArrow(index.indexPtr, input)
+	// Preserve the Go error that stopped the stream. A later cancellation
+	// must not mask a native failure such as a genuine row count mismatch.
+	if err := source.Err(); err != nil {
+		if status.error_code != 0 {
+			C.free(unsafe.Pointer(status.error_msg))
+		}
+		return err
+	}
+	return HandleCStatus(&status, "failed to build sorted text index")
 }
 
 func CreateIndexBuilder(ctx context.Context, buildIndexInfo *indexcgopb.BuildIndexInfo) (PreparedIndex, error) {

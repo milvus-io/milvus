@@ -20,7 +20,6 @@ import (
 	"context"
 	"fmt"
 	"os"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -1015,13 +1014,6 @@ func (node *Proxy) AlterCollectionSchema(ctx context.Context, request *milvuspb.
 	}
 
 	if typeutil.IsExternalCollection(dresp.GetSchema()) {
-		if !typeutil.NewStorageColumnResolver(dresp.GetSchema()).IsMilvusTable() {
-			// PyMilvus uses this status and reason to fall back to AddCollectionField.
-			return &milvuspb.AlterCollectionSchemaResponse{
-				AlterStatus: merr.Status(merr.WrapErrParameterInvalidMsg(
-					"alter collection schema operation is not supported for external collection %s", request.GetCollectionName())),
-			}, nil
-		}
 		action := request.GetAction()
 		if action == nil {
 			return &milvuspb.AlterCollectionSchemaResponse{AlterStatus: merr.Status(merr.WrapErrParameterInvalidMsg("action is nil"))}, nil
@@ -1035,6 +1027,14 @@ func (node *Proxy) AlterCollectionSchema(ctx context.Context, request *milvuspb.
 			}
 		case nil:
 			return &milvuspb.AlterCollectionSchemaResponse{AlterStatus: merr.Status(merr.WrapErrParameterInvalidMsg("unknown action type in alter collection schema request"))}, nil
+		}
+		if !typeutil.NewStorageColumnResolver(dresp.GetSchema()).IsMilvusTable() &&
+			(plan == nil || plan.Kind != schemautil.AlterSchemaAddStructSubField) {
+			// PyMilvus uses this status and reason to fall back to AddCollectionField.
+			return &milvuspb.AlterCollectionSchemaResponse{
+				AlterStatus: merr.Status(merr.WrapErrParameterInvalidMsg(
+					"alter collection schema operation is not supported for external collection %s", request.GetCollectionName())),
+			}, nil
 		}
 		if plan == nil || (plan.Kind != schemautil.AlterSchemaAddField && plan.Kind != schemautil.AlterSchemaAddStructSubField) {
 			return &milvuspb.AlterCollectionSchemaResponse{AlterStatus: merr.Status(merr.WrapErrOperationNotSupportedMsg("external collections support only mapped milvus-table field additions"))}, nil
@@ -2446,7 +2446,7 @@ func (node *Proxy) Delete(ctx context.Context, request *milvuspb.DeleteRequest) 
 		limiter, _ = node.GetRateLimiter()
 	}
 
-	dr := NewDeleteRunner(request, node.GetMetaCache(), node.rowIDAllocator, node.tsoAllocator, node.chMgr, node.sched.DmQueue, node.lbPolicy, limiter)
+	dr := NewDeleteRunner(request, node.GetMetaCache(), node.rowIDAllocator, node.tsoAllocator, node.chMgr, node.sched.DmQueue, node.lbPolicy, node.mixCoord, limiter)
 
 	mlog.Debug(context.TODO(), "init delete runner in Proxy")
 	if err := dr.Init(ctx); err != nil {
@@ -3148,55 +3148,6 @@ type searchByPKPreflight struct {
 	collectionInfo *collectionInfo
 }
 
-// copySearchRequestForAttempt isolates the fields mutated while preparing a
-// search attempt without copying immutable vector payloads.
-func copySearchRequestForAttempt(request *milvuspb.SearchRequest) *milvuspb.SearchRequest {
-	if request == nil {
-		return nil
-	}
-	copied := &milvuspb.SearchRequest{
-		Base:                  request.GetBase(),
-		DbName:                request.GetDbName(),
-		CollectionName:        request.GetCollectionName(),
-		PartitionNames:        request.GetPartitionNames(),
-		Dsl:                   request.GetDsl(),
-		SearchInput:           request.GetSearchInput(),
-		DslType:               request.GetDslType(),
-		OutputFields:          request.GetOutputFields(),
-		SearchParams:          slices.Clone(request.GetSearchParams()),
-		TravelTimestamp:       request.GetTravelTimestamp(),
-		GuaranteeTimestamp:    request.GetGuaranteeTimestamp(),
-		Nq:                    request.GetNq(),
-		NotReturnAllMeta:      request.GetNotReturnAllMeta(),
-		ConsistencyLevel:      request.GetConsistencyLevel(),
-		UseDefaultConsistency: request.GetUseDefaultConsistency(),
-		SearchByPrimaryKeys:   request.GetSearchByPrimaryKeys(),
-		ExprTemplateValues:    request.GetExprTemplateValues(),
-		FunctionScore:         request.GetFunctionScore(),
-		Namespace:             request.Namespace,
-		Highlighter:           request.GetHighlighter(),
-		SearchAggregation:     request.GetSearchAggregation(),
-		FunctionChains:        request.GetFunctionChains(),
-	}
-	for _, subRequest := range request.GetSubReqs() {
-		if subRequest == nil {
-			copied.SubReqs = append(copied.SubReqs, nil)
-			continue
-		}
-		copied.SubReqs = append(copied.SubReqs, &milvuspb.SubSearchRequest{
-			Dsl:                subRequest.GetDsl(),
-			PlaceholderGroup:   subRequest.GetPlaceholderGroup(),
-			DslType:            subRequest.GetDslType(),
-			SearchParams:       slices.Clone(subRequest.GetSearchParams()),
-			Nq:                 subRequest.GetNq(),
-			ExprTemplateValues: subRequest.GetExprTemplateValues(),
-			Namespace:          subRequest.Namespace,
-			FunctionChains:     subRequest.GetFunctionChains(),
-		})
-	}
-	return copied
-}
-
 func (node *Proxy) preflightSearchByPK(ctx context.Context, request *milvuspb.SearchRequest) (*searchByPKPreflight, error) {
 	ids := request.GetIds()
 	if ids == nil || typeutil.GetSizeOfIDs(ids) == 0 {
@@ -3233,7 +3184,7 @@ func (node *Proxy) prepareSearchByPKAttempt(ctx context.Context, request *milvus
 	if err != nil || preflight == nil {
 		return request, preflight, err
 	}
-	return copySearchRequestForAttempt(request), preflight, nil
+	return proto.CloneOf(request), preflight, nil
 }
 
 // transformSearchByPK rewrites an ID search after its non-mutating preflight.
@@ -3266,8 +3217,8 @@ func (node *Proxy) transformSearchByPK(ctx context.Context, request *milvuspb.Se
 	}
 
 	// Get anns_field from search params, or infer from schema if only one vector field exists
-	annsFieldName, err := funcutil.GetAttrByKeyFromRepeatedKV(AnnsFieldKey, request.SearchParams)
-	if err != nil || annsFieldName == "" {
+	annsFieldName, ok := funcutil.TryGetAttrByKeyFromRepeatedKV(AnnsFieldKey, request.SearchParams)
+	if !ok || annsFieldName == "" {
 		vecFields := typeutil.GetVectorFieldSchemas(collectionInfo.Schema.CollectionSchema)
 		if len(vecFields) == 0 {
 			return nil, merr.WrapErrParameterInvalid("valid anns_field in search_params", "missing",
@@ -3984,13 +3935,6 @@ func (node *Proxy) AlterAlias(ctx context.Context, request *milvuspb.AlterAliasR
 
 	metrics.ProxyReqLatency.WithLabelValues(strconv.FormatInt(paramtable.GetNodeID(), 10), method).Observe(float64(tr.ElapseSpan().Milliseconds()))
 	return aat.Result(), nil
-}
-
-// CalcDistance calculates the distances between vectors.
-func (node *Proxy) CalcDistance(ctx context.Context, request *milvuspb.CalcDistanceRequest) (*milvuspb.CalcDistanceResults, error) {
-	return &milvuspb.CalcDistanceResults{
-		Status: merr.Status(merr.WrapErrServiceUnavailable("CalcDistance deprecated")),
-	}, nil
 }
 
 // Flush notify data nodes to persist the data of collection.

@@ -993,7 +993,8 @@ class PhyUnaryRangeFilterExpr : public SegmentExpr {
         int64_t batch_size,
         int32_t consistency_level,
         const query::PlanOptions& plan_options = {},
-        bool enable_sub_expr_cache_write = true)
+        bool enable_sub_expr_cache_write = true,
+        const segcore::SegmentReadSnapshot* snapshot = nullptr)
         : SegmentExpr(std::move(input),
                       name,
                       op_ctx,
@@ -1006,7 +1007,8 @@ class PhyUnaryRangeFilterExpr : public SegmentExpr {
                       consistency_level,
                       false,
                       false,
-                      plan_options),
+                      plan_options,
+                      snapshot),
           expr_(expr),
           enable_sub_expr_cache_write_(enable_sub_expr_cache_write) {
         if (expr_->op_type_ == proto::plan::OpType::Match) {
@@ -1025,16 +1027,22 @@ class PhyUnaryRangeFilterExpr : public SegmentExpr {
              expr_->op_type_ == proto::plan::OpType::RegexMatch)) {
             // try to pin ngram index for json
             auto field_id = expr_->column_.field_id_;
-            auto schema = segment->get_schema_snapshot();
+            auto schema = snapshot ? snapshot->get_schema_snapshot()
+                                   : segment->get_schema_snapshot();
             const auto& field_meta = (*schema)[field_id];
 
             if (field_meta.is_json()) {
                 auto pointer =
                     milvus::Json::pointer(expr_->column_.nested_path_);
-                pinned_ngram_index_ =
-                    segment->GetNgramIndexForJson(op_ctx_, field_id, pointer);
+                pinned_ngram_index_ = snapshot
+                                          ? snapshot->GetNgramIndexForJson(
+                                                op_ctx_, field_id, pointer)
+                                          : segment->GetNgramIndexForJson(
+                                                op_ctx_, field_id, pointer);
             } else {
-                pinned_ngram_index_ = segment->GetNgramIndex(op_ctx_, field_id);
+                pinned_ngram_index_ =
+                    snapshot ? snapshot->GetNgramIndex(op_ctx_, field_id)
+                             : segment->GetNgramIndex(op_ctx_, field_id);
             }
         }
         // DetermineExecPath();

@@ -193,7 +193,11 @@ PhyBinaryRangeFilterExpr::Eval(EvalCtx& context, VectorPtr& result) {
                     break;
                 }
                 case proto::plan::GenericValue::ValCase::kFloatVal: {
-                    result = ExecRangeVisitorImplForArray<double>(context);
+                    if (expr_->column_.element_type_ == DataType::FLOAT) {
+                        result = ExecRangeVisitorImplForArray<float>(context);
+                    } else {
+                        result = ExecRangeVisitorImplForArray<double>(context);
+                    }
                     break;
                 }
                 case proto::plan::GenericValue::ValCase::kStringVal: {
@@ -273,17 +277,16 @@ PhyBinaryRangeFilterExpr::ExecRangeVisitorImplForJsonPreciseNumeric(
                 continue;
             }
 
-            auto number = data[offset].at_numeric(pointer);
-            if (number.error()) {
+            auto number = ExtractJsonNumberWithUint64DoubleFallback(
+                data[offset], pointer);
+            if (!number.has_value()) {
                 res[i] = valid_res[i] = false;
                 continue;
             }
             auto lower_comparison =
-                CompareJsonNumberToBoundWithUint64DoubleFallback(number.value(),
-                                                                 lower_bound);
+                CompareExtractedJsonNumberToBound(*number, lower_bound);
             auto upper_comparison =
-                CompareJsonNumberToBoundWithUint64DoubleFallback(number.value(),
-                                                                 upper_bound);
+                CompareExtractedJsonNumberToBound(*number, upper_bound);
             if (!lower_comparison.has_value() ||
                 !upper_comparison.has_value()) {
                 res[i] = false;
@@ -356,7 +359,7 @@ PhyBinaryRangeFilterExpr::PreCheckOverflow(HighPrecisionType& val1,
         if (expr_->column_.element_level_) {
             // A null element stays UNKNOWN. Without input this consumes the
             // batch.
-            valid_res = ProcessElementValidity(input, batch_size);
+            valid_res = ProcessElementRangeValidity<T>(input, batch_size);
         } else if (input != nullptr) {
             valid_res =
                 ProcessChunksForValidByOffsets<T>(UseIndexCursor(), *input);
@@ -1174,7 +1177,8 @@ PhyBinaryRangeFilterExpr::ExecRangeVisitorImplForPk(EvalCtx& context) {
                                   expr_->lower_inclusive_,
                                   upper_pk,
                                   expr_->upper_inclusive_,
-                                  cache_view);
+                                  cache_view,
+                                  snapshot_);
     }
 
     auto res = MoveOrSliceBitmap(
@@ -1324,7 +1328,7 @@ PhyBinaryRangeFilterExpr::PrefetchRawData() {
                            U>;
     H lower_val = GetValueWithCastNumber<H>(expr_->lower_val_);
     H upper_val = GetValueWithCastNumber<H>(expr_->upper_val_);
-    auto skip_index = segment_->GetSkipIndex();
+    auto skip_index = GetSkipIndex();
 
     std::vector<int64_t> chunks_may_hit;
     for (size_t i = RawDataPrefetchStartChunk(); i < num_data_chunk_; ++i) {
@@ -1339,7 +1343,7 @@ PhyBinaryRangeFilterExpr::PrefetchRawData() {
         }
     }
 
-    segment_->prefetch_chunks(op_ctx_, field_id_, chunks_may_hit);
+    PrefetchChunks(field_id_, chunks_may_hit);
 }
 }  // namespace exec
 }  // namespace milvus

@@ -66,6 +66,7 @@
 #include "query/PlanNode.h"
 #include "query/PlanProto.h"
 #include "segcore/Collection.h"
+#include "segcore/ChunkedSegmentSealedImpl.h"
 #include "segcore/SegmentGrowing.h"
 #include "segcore/SegmentGrowingImpl.h"
 #include "segcore/SegmentSealed.h"
@@ -74,6 +75,7 @@
 #include "segcore/storagev2translator/GroupCTMeta.h"
 #include "storage/FileManager.h"
 #include "test_utils/DataGen.h"
+#include "test_utils/prefetch_test_utils.h"
 #include "test_utils/cachinglayer_test_utils.h"
 #include "test_utils/storage_test_utils.h"
 #include "test_utils/ManifestTestUtil.h"
@@ -4190,6 +4192,99 @@ TEST(ElementFilter, GrowingMultiChunkElementSearch) {
             << "doc_id=" << doc_id << " elem_idx=" << elem_idx
             << " element_value=" << element_value << " should be < 400";
     }
+}
+
+// Driver prefetch (off by default) through the real search path: Search ->
+// ExecPlanNodeVisitor -> Task/Driver. With prefetch on,
+// PhyElementFilterBitsNode forwards prefetch to the element-level expression,
+// which prefetches the ARRAY column of the struct on the prefetch pool. The
+// element-level hits must be the same with and without driver prefetch.
+TEST(ElementFilter, DriverPrefetchElementSearchMatchesNoPrefetch) {
+    constexpr int dim = 4;
+    constexpr int array_len = 3;
+    constexpr int64_t N = 500;
+    constexpr int topK = 20;
+
+    auto schema = std::make_shared<Schema>();
+    schema->AddDebugVectorArrayField(
+        "structA[array_vec]", DataType::VECTOR_FLOAT, dim, "L2");
+    auto int_array_fid = schema->AddDebugArrayField(
+        "structA[price_array]", DataType::INT32, false);
+    auto int64_fid = schema->AddDebugField("id", DataType::INT64);
+    schema->set_primary_field_id(int64_fid);
+
+    // Row i holds the elements [i*3+1, i*3+2, i*3+3].
+    auto raw_data = DataGen(schema, N, 42, 0, 1, array_len);
+    for (int i = 0; i < raw_data.raw_->fields_data_size(); i++) {
+        auto* field_data = raw_data.raw_->mutable_fields_data(i);
+        if (field_data->field_id() != int_array_fid.get()) {
+            continue;
+        }
+        auto* rows =
+            field_data->mutable_scalars()->mutable_array_data()->mutable_data();
+        rows->Clear();
+        for (int64_t row = 0; row < N; row++) {
+            auto* array_data = rows->Add();
+            for (int elem = 0; elem < array_len; elem++) {
+                array_data->mutable_int_data()->mutable_data()->Add(
+                    row * array_len + elem + 1);
+            }
+        }
+    }
+    auto segment = CreateSealedWithFieldDataLoaded(schema, raw_data);
+
+    auto* sealed = dynamic_cast<ChunkedSegmentSealedImpl*>(segment.get());
+    ASSERT_NE(sealed, nullptr);
+    auto runtime = sealed->TestCloneMutableRuntimeResourceState();
+    ASSERT_EQ(runtime->fields.count(int_array_fid), 1);
+    auto prices = std::make_shared<PrefetchWorkerRecordingColumn>(
+        runtime->fields.at(int_array_fid));
+    runtime->fields[int_array_fid] = prices;
+    sealed->TestPublishRuntimeResourceState(std::move(runtime));
+
+    ScopedSchemaHandle handle(*schema);
+    auto plan_bytes = handle.ParseSearch(
+        "element_filter(structA, 400 > $[price_array] > 100)",
+        "structA[array_vec]",
+        topK,
+        "L2");
+    auto plan =
+        CreateSearchPlanByExpr(schema, plan_bytes.data(), plan_bytes.size());
+    auto ph_group_raw = CreatePlaceholderGroup(1, dim, 1024, true);
+    auto ph_group =
+        ParsePlaceholderGroup(plan.get(), ph_group_raw.SerializeAsString());
+
+    auto search = [&](bool driver_prefetch) {
+        milvus::test::DriverPrefetchGuard prefetch_guard(driver_prefetch);
+        return segment->Search(plan.get(), ph_group.get(), 1L << 63);
+    };
+    auto check_hits = [&](const SearchResult& result) {
+        ASSERT_TRUE(result.element_level_);
+        ASSERT_EQ(result.seg_offsets_.size(), topK);
+        ASSERT_EQ(result.element_indices_.size(), topK);
+        for (size_t i = 0; i < result.seg_offsets_.size(); i++) {
+            auto value = result.seg_offsets_[i] * array_len +
+                         result.element_indices_[i] + 1;
+            EXPECT_GT(value, 100);
+            EXPECT_LT(value, 400);
+        }
+    };
+
+    auto without_prefetch = search(false);
+    ASSERT_NE(without_prefetch, nullptr);
+    check_hits(*without_prefetch);
+    EXPECT_EQ(prices->WorkerRequests(), 0);
+
+    auto with_prefetch = search(true);
+    ASSERT_NE(with_prefetch, nullptr);
+    check_hits(*with_prefetch);
+    EXPECT_EQ(with_prefetch->seg_offsets_, without_prefetch->seg_offsets_);
+    EXPECT_EQ(with_prefetch->element_indices_,
+              without_prefetch->element_indices_);
+    EXPECT_EQ(with_prefetch->distances_, without_prefetch->distances_);
+    // The element-level expression prefetched the ARRAY column on the
+    // prefetch pool.
+    EXPECT_GE(prices->WorkerRequests(), 1);
 }
 
 namespace {

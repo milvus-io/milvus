@@ -957,6 +957,23 @@ TEST_F(DiskAnnFileManagerTest, GetRemoteIndexObjectPrefix_V1CollectionRooted) {
                 std::string::npos);
 }
 
+TEST_F(DiskAnnFileManagerTest, RejectTopLevelElementNullableScalarArray) {
+    FieldDataMeta field{1, 2, 3, 100};
+    field.field_schema.set_name("scores");
+    field.field_schema.set_data_type(proto::schema::DataType::Array);
+    field.field_schema.set_element_type(proto::schema::DataType::Int8);
+    field.field_schema.set_element_nullable(true);
+    IndexMeta index{3, 100, 1000, 1, "index"};
+    storage::FileManagerContext context(field, index, cm_, fs_);
+    storage::MemFileManagerImpl manager(context);
+    try {
+        manager.CacheRawDataToMemory({});
+        FAIL() << "expected unsupported ARRAY layout";
+    } catch (const SegcoreError& e) {
+        EXPECT_EQ(e.get_error_code(), ErrorCode::Unsupported);
+    }
+}
+
 TEST_F(DiskAnnFileManagerTest, V3PackedIndexPathMismatch) {
     FieldDataMeta filed_data_meta = {1, 2, 3, 100};
     IndexMeta index_meta = {3, 100, 1000, 1, "index"};
@@ -3203,6 +3220,58 @@ TEST_F(DiskAnnFileManagerTest,
     ASSERT_TRUE(writer->Close().ok());
 
     std::vector<std::vector<std::string>> remote_files{{file_path}};
+
+    // Only an absent column may be skipped. A present column must cover
+    // exactly the segment, including null and empty rows.
+    auto read_for_index = [&](int64_t field_id, int64_t expected_rows) {
+        milvus::proto::schema::FieldSchema schema;
+        schema.set_fieldid(field_id);
+        schema.set_name("reviews[body]");
+        schema.set_data_type(milvus::proto::schema::DataType::Array);
+        schema.set_element_type(milvus::proto::schema::DataType::VarChar);
+        schema.set_nullable(true);
+        schema.set_element_nullable(true);
+        auto cm = storage::CreateChunkManager(cfg);
+        FileManagerContext ctx(FieldDataMeta{1, 2, 3, field_id, schema},
+                               IndexMeta{3, field_id, 9510, 1},
+                               cm,
+                               fs);
+        auto manager = std::make_shared<MemFileManagerImpl>(ctx);
+        milvus::Config config;
+        config[STORAGE_VERSION_KEY] = STORAGE_V2;
+        config[SEGMENT_INSERT_FILES_KEY] = remote_files;
+        config[INDEX_NUM_ROWS_KEY] = expected_rows;
+        config[DATA_TYPE_KEY] = DataType::ARRAY;
+        config[ELEMENT_TYPE_KEY] = DataType::VARCHAR;
+        return CacheRawDataAndFillMissing(manager, config);
+    };
+    EXPECT_EQ(read_for_index(102, 4).size(), 1);
+    for (const auto [id, rows] :
+         {std::pair{103, 4}, std::pair{102, 3}, std::pair{102, 5}}) {
+        try {
+            read_for_index(id, rows);
+            FAIL() << "unexpected build input for field " << id;
+        } catch (const SegcoreError& e) {
+            EXPECT_EQ(e.get_error_code(),
+                      id == 103 ? DataIsEmpty : DataFormatBroken);
+        }
+    }
+
+    // A file with schema but no row groups is present, not a historical
+    // segment that predates the field.
+    std::vector<std::string> empty_paths{root + "/102/1"};
+    auto empty_writer = milvus_storage::PackedRecordBatchWriter::Make(
+        fs, empty_paths, arrow_schema, storage_config, column_groups);
+    ASSERT_TRUE(empty_writer.ok()) << empty_writer.status().ToString();
+    ASSERT_TRUE(empty_writer.ValueOrDie()->Close().ok());
+    remote_files = {empty_paths};
+    try {
+        read_for_index(102, 4);
+        FAIL() << "accepted present field with zero rows";
+    } catch (const SegcoreError& e) {
+        EXPECT_EQ(e.get_error_code(), DataFormatBroken) << e.what();
+    }
+    remote_files = {paths};
 
     // Without array_type, scalar index build still rejects element-nullable
     // arrays with NotImplemented.

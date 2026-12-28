@@ -138,6 +138,14 @@ struct CacheConfig {
     uint64_t disk_max_bytes{10ULL * 1024 * 1024 * 1024};
     uint64_t disk_max_file_size{256ULL * 1024 * 1024};
     int64_t disk_min_eval_duration_us{1000};
+
+    bool
+    PassesLatencyGate(std::optional<int64_t> duration_us) const {
+        const auto minimum = mode == CacheMode::Memory
+                                 ? mem_min_eval_duration_us
+                                 : disk_min_eval_duration_us;
+        return !duration_us || *duration_us >= minimum;
+    }
 };
 
 // Process-level expression result cache with mode dispatch.
@@ -208,8 +216,9 @@ class ExprResCacheManager {
         std::shared_ptr<TargetBitmap> valid_result;  // valid bits
         int64_t active_count{0};                     // active count when cached
         size_t bytes{0};  // approximate size in bytes
-        int64_t eval_duration_us{
-            0};  // eval duration in us, 0 = skip cost check
+        // An untimed evaluation skips the cost check. Measured sub-microsecond
+        // evaluations have duration zero and still participate in admission.
+        std::optional<int64_t> eval_duration_us;
     };
 
     // A forward-admission decision for batched evaluators that need to know
@@ -305,7 +314,10 @@ class ExprResCacheManager {
     // not once per batch. Validate segment eligibility under the same config
     // lock used to stamp the ticket's epoch.
     AdmissionTicket
-    ObserveMiss(const Key& key, int64_t active_count, SegmentType segment_type);
+    ObserveMiss(const Key& key,
+                int64_t active_count,
+                SegmentType segment_type,
+                std::optional<int64_t> eval_duration_us = std::nullopt);
 
     // Put a value using a ticket returned by ObserveMiss. This bypasses only
     // the duplicate frequency check; latency, backend eligibility, capacity,

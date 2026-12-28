@@ -27,6 +27,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/datanode/taskcost"
 	"github.com/milvus-io/milvus/internal/datanode/util"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/util/indexcgowrapper"
@@ -64,6 +65,7 @@ type indexBuildTask struct {
 	info           *IndexTaskInfo
 	resource       taskcommon.Resource
 
+	now           func() time.Time // Injectable clock; defaults to time.Now, tests override it.
 	pluginContext *indexcgopb.StoragePluginContext
 }
 
@@ -85,6 +87,7 @@ func NewIndexBuildTask(ctx context.Context,
 		tr:            timerecord.NewTimeRecorder(fmt.Sprintf("IndexBuildID: %d, ClusterID: %s", req.GetBuildID(), req.GetClusterID())),
 		manager:       manager,
 		info:          info,
+		now:           time.Now,
 		pluginContext: pluginContext,
 		resource:      resource,
 	}
@@ -164,7 +167,7 @@ func (it *indexBuildTask) IsVectorIndex() bool {
 }
 
 func (it *indexBuildTask) PreExecute(ctx context.Context) error {
-	started := time.Now()
+	started := it.now()
 	it.tr.RecordSpan()
 	mlog.Info(ctx, "Begin to prepare indexBuildTask", mlog.FieldBuildID(it.req.GetBuildID()),
 		mlog.Int64("Collection", it.req.GetCollectionID()), mlog.Int64("SegmentID", it.req.GetSegmentID()))
@@ -238,7 +241,7 @@ func (it *indexBuildTask) PreExecute(ctx context.Context) error {
 		mlog.Int32("currentIndexVersion", it.req.GetCurrentIndexVersion()),
 		mlog.Int32("currentScalarIndexVersion", it.req.GetCurrentScalarIndexVersion()),
 	)
-	it.prepareDur = time.Since(started)
+	it.prepareDur = it.now().Sub(started)
 	return nil
 }
 
@@ -262,7 +265,7 @@ func redactBuildIndexParamsForLog(params *indexcgopb.BuildIndexInfo) *indexcgopb
 }
 
 func (it *indexBuildTask) LoadData(ctx context.Context) error {
-	started := time.Now()
+	started := it.now()
 	if it.index == nil {
 		if err := it.createBuilder(ctx); err != nil {
 			return err
@@ -271,7 +274,7 @@ func (it *indexBuildTask) LoadData(ctx context.Context) error {
 	if err := it.index.LoadData(); err != nil {
 		return err
 	}
-	loadDuration := time.Since(started)
+	loadDuration := it.now().Sub(started)
 	it.prepareDur += loadDuration
 	mlog.Info(ctx, "Successfully load index data", mlog.FieldBuildID(it.req.GetBuildID()), mlog.Duration("duration", loadDuration))
 	it.tr.RecordSpan()
@@ -289,12 +292,14 @@ func (it *indexBuildTask) createBuilder(ctx context.Context) error {
 	indexType := it.newIndexParams[common.IndexTypeKey]
 	var fieldDataSize uint64
 
-	// Estimate field data size, only used for diskann and aisaq
+	// Dense vector sizes also determine the index read budget.
 	dim := uint64(it.req.GetDim())
 	numRows := uint64(it.req.GetNumRows())
 	switch it.req.GetField().GetDataType() {
 	case schemapb.DataType_BinaryVector:
 		fieldDataSize = dim / 8 * numRows
+	case schemapb.DataType_Int8Vector:
+		fieldDataSize = dim * numRows
 	case schemapb.DataType_FloatVector:
 		fieldDataSize = dim * numRows * 4
 	case schemapb.DataType_Float16Vector, schemapb.DataType_BFloat16Vector:
@@ -354,7 +359,16 @@ func (it *indexBuildTask) createBuilder(ctx context.Context) error {
 		})
 	}
 
+	var readBatchBytes int64
+	if basis := it.req.GetReadBasisBytes(); basis > 0 {
+		readBatchBytes = taskcost.NewBudget(basis).ReadBatchBytes(1)
+	} else if fieldDataSize > 0 {
+		readBatchBytes = taskcost.NewBudget(int64(fieldDataSize)).ReadBatchBytes(1)
+	} else {
+		readBatchBytes = taskcost.FieldReadBatchBytes(it.req.GetInsertLogs(), []*schemapb.FieldSchema{it.req.GetField()}, 0, 1)
+	}
 	buildIndexParams := &indexcgopb.BuildIndexInfo{
+		ReadBatchBytes:            readBatchBytes,
 		ClusterID:                 it.req.GetClusterID(),
 		BuildID:                   it.req.GetBuildID(),
 		CollectionID:              it.req.GetCollectionID(),
@@ -364,6 +378,8 @@ func (it *indexBuildTask) createBuilder(ctx context.Context) error {
 		CurrentIndexVersion:       it.req.GetCurrentIndexVersion(),
 		CurrentScalarIndexVersion: it.req.GetCurrentScalarIndexVersion(),
 		NumRows:                   it.req.GetNumRows(),
+		MinEffectiveRows:          it.req.GetMinEffectiveRows(),
+		FieldSize:                 it.req.GetFieldSize(),
 		Dim:                       it.req.GetDim(),
 		IndexFilePrefix:           it.req.GetIndexFilePrefix(),
 		InsertFiles:               it.req.GetDataPaths(),
@@ -409,11 +425,11 @@ func (it *indexBuildTask) Execute(ctx context.Context) error {
 	if it.index == nil {
 		return merr.WrapErrServiceInternalMsg("index input has not been prepared")
 	}
-	started := time.Now()
+	started := it.now()
 	if err := it.index.BuildPrepared(); err != nil {
 		return err
 	}
-	buildDuration := time.Since(started)
+	buildDuration := it.now().Sub(started)
 	buildIndexLatency := it.prepareDur + buildDuration
 	mlog.Info(ctx, "Successfully build index", mlog.FieldBuildID(it.req.GetBuildID()), mlog.Duration("duration", buildDuration))
 	metrics.DataNodeKnowhereBuildIndexLatency.WithLabelValues(strconv.FormatInt(paramtable.GetNodeID(), 10)).Observe(buildIndexLatency.Seconds())

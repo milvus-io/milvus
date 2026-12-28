@@ -42,6 +42,7 @@
 #include "storage/PluginLoader.h"
 #include "storage/RemoteInputStream.h"
 #include "storage/RemoteOutputStream.h"
+#include "storage/StatusToErrorCode.h"
 #include "pb/index_coord.pb.h"
 #include "storage/Types.h"
 
@@ -229,9 +230,11 @@ class FileManagerImpl : public milvus::FileManager {
                                               : GetRemoteTextLogPrefix();
         remote_file_path += "/" + local_file_name;
         auto remote_file = fs_->OpenInputFile(remote_file_path);
-        AssertInfo(remote_file.ok(),
-                   "failed to open remote file, reason: {}",
-                   remote_file.status().ToString());
+        if (!remote_file.ok()) {
+            ThrowInfo(ArrowStatusToErrorCode(remote_file.status()),
+                      "failed to open remote file, reason: {}",
+                      remote_file.status().ToString());
+        }
         return std::static_pointer_cast<milvus::InputStream>(
             std::make_shared<milvus::storage::RemoteInputStream>(
                 std::move(remote_file.ValueOrDie())));
@@ -270,24 +273,25 @@ class FileManagerImpl : public milvus::FileManager {
     std::unique_ptr<IndexEntryWriter>
     CreateIndexEntryWriterUnified(const std::string& filename,
                                   bool is_index_file = true) {
-        if (plugin_context_) {
-            auto cipher_plugin = PluginLoader::GetInstance().getCipherPlugin();
-            if (cipher_plugin) {
-                auto local_file_name = GetFileName(filename);
-                auto remote_path = is_index_file ? GetRemoteIndexObjectPrefix()
-                                                 : GetRemoteTextLogPrefix();
-                remote_path += "/" + local_file_name;
-                return std::make_unique<IndexEntryEncryptedLocalWriter>(
-                    remote_path,
-                    fs_,
-                    cipher_plugin,
-                    plugin_context_->ez_id,
-                    plugin_context_->collection_id,
-                    GetLocalTempDir());
-            }
+        if (!plugin_context_) {
+            return std::make_unique<IndexEntryDirectStreamWriter>(
+                OpenOutputStream(filename, is_index_file));
         }
-        return std::make_unique<IndexEntryDirectStreamWriter>(
-            OpenOutputStream(filename, is_index_file));
+        auto cipher_plugin = PluginLoader::GetInstance().getCipherPlugin();
+        if (!cipher_plugin) {
+            ThrowInfo(ErrorCode::ConfigInvalid,
+                      "Cipher plugin required to write an encrypted V3 index");
+        }
+        auto remote_path = is_index_file ? GetRemoteIndexObjectPrefix()
+                                         : GetRemoteTextLogPrefix();
+        remote_path += "/" + GetFileName(filename);
+        return std::make_unique<IndexEntryEncryptedLocalWriter>(
+            remote_path,
+            fs_,
+            cipher_plugin,
+            plugin_context_->ez_id,
+            plugin_context_->collection_id,
+            GetLocalTempDir());
     }
 
  public:

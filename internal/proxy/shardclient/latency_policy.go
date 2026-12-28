@@ -28,6 +28,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/grpcclient"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
+	"github.com/milvus-io/milvus/pkg/v3/util/contextutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -112,6 +113,45 @@ func isCandidateAvailable(balancer LBBalancer, lw *LatencyWeightedBalancer, node
 	if la, ok := balancer.(*LookAsideBalancer); ok {
 		m, exists := la.metricsMap.Get(nodeID)
 		return !exists || !m.unavailable.Load()
+	}
+	return true
+}
+
+// isSingleLiveReplica reports whether the channel's scoped leader list has at
+// most one live candidate before applying per-request exclusions. When excluded
+// is non-nil (e.g. a channel-level blacklist), excluded nodes are skipped only
+// if at least one non-excluded leader remains, matching selectNode's fallback
+// when every leader is blacklisted. Multi-replica channels stay false even on
+// the final retry attempt so overloaded replicas keep fast shedding and do not
+// attract traffic away from healthy peers.
+func isSingleLiveReplica(leaders []NodeInfo, excluded *typeutil.UniqueSet, balancer LBBalancer, lw *LatencyWeightedBalancer) bool {
+	if excluded != nil && excluded.Len() > 0 {
+		hasNonExcluded := false
+		for _, node := range leaders {
+			if !excluded.Contain(node.NodeID) {
+				hasNonExcluded = true
+				break
+			}
+		}
+		if !hasNonExcluded {
+			excluded = nil
+		}
+	}
+	serviceable := false
+	for _, node := range leaders {
+		if (excluded == nil || !excluded.Contain(node.NodeID)) && node.Serviceable {
+			serviceable = true
+			break
+		}
+	}
+	live := 0
+	for _, node := range leaders {
+		if (excluded == nil || !excluded.Contain(node.NodeID)) && (!serviceable || node.Serviceable) && isCandidateAvailable(balancer, lw, node.NodeID) {
+			live++
+			if live > 1 {
+				return false
+			}
+		}
 	}
 	return true
 }
@@ -340,6 +380,11 @@ func (lb *LBPolicyImpl) executeWeightedWithRetry(ctx context.Context, workload C
 			}
 		}
 		if err != nil {
+			// An input error from the coordinator is final, see the same
+			// check in ExecuteWithRetry.
+			if merr.GetErrorType(err) == merr.InputError {
+				return false, err
+			}
 			// Preserve the existing scoped retry contract when a group's last
 			// leader disappears after an execution error.
 			scopedFreshRefusal := workload.ResourceGroup != "" && errors.Is(err, merr.ErrCollectionNotFullyLoaded) && !merr.IsRetryableErr(lastErr)
@@ -351,9 +396,10 @@ func (lb *LBPolicyImpl) executeWeightedWithRetry(ctx context.Context, workload C
 		start := time.Now()
 		scopedLeaders := FilterByResourceGroup(leaders, workload.ResourceGroup)
 		multiReplica := len(scopedLeaders) > 1
+		execCtx := contextutil.WithSingleReplica(ctx, isSingleLiveReplica(scopedLeaders, nil, balancer, lw))
 		if workload.Hedgeable && !extraUsed && hasAlternativeLeader(scopedLeaders, node.NodeID, &excludeNodes, balancer, lw, workload.PreferredNodeID) {
 			if delay, enabled := lb.hedging.HedgeDelay(hedgeStatsKey(workload)); enabled {
-				again, hedged, err := lb.executeHedged(ctx, workload, balancer, lw, node, selected, start, delay, nil, &excludeNodes)
+				again, hedged, err := lb.executeHedged(execCtx, workload, balancer, lw, node, selected, start, delay, nil, &excludeNodes)
 				if hedged {
 					extraUsed = true
 				}
@@ -376,7 +422,7 @@ func (lb *LBPolicyImpl) executeWeightedWithRetry(ctx context.Context, workload C
 			return false, ctx.Err()
 		}
 		if err == nil {
-			err = workload.Exec(ctx, node.NodeID, client, workload.Channel)
+			err = workload.Exec(execCtx, node.NodeID, client, workload.Channel)
 		}
 		if errors.Is(err, merr.ErrServiceWriteOutcomeUnknown) {
 			// The write outcome says nothing about the read replica's health.
@@ -392,7 +438,10 @@ func (lb *LBPolicyImpl) executeWeightedWithRetry(ctx context.Context, workload C
 		if err != nil {
 			// Stop retrying on caller cancellation, undispatched local errors, or
 			// input errors without excluding the replica.
-			if errors.Is(ctx.Err(), context.Canceled) || grpcclient.IsRequestNotDispatched(err) || merr.GetErrorType(err) == merr.InputError {
+			if errors.Is(ctx.Err(), context.Canceled) {
+				return false, callerCanceledError(ctx, err)
+			}
+			if grpcclient.IsRequestNotDispatched(err) || merr.GetErrorType(err) == merr.InputError {
 				return false, err
 			}
 			excludeNodes.Insert(node.NodeID)

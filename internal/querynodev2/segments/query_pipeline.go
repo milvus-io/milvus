@@ -81,7 +81,17 @@ func RunQNQueryPipeline(
 	}
 
 	// Common: extract output + aggregate stats + fill empty fields
-	return extractSegcoreResult(finalMsg, segcoreResults, req, schema)
+	merged, err := extractSegcoreResult(finalMsg, segcoreResults, req, schema)
+	if err != nil {
+		return nil, err
+	}
+
+	// calc_distance: compute the per-row distance column on the reduced result
+	// and append it as a synthetic field. No-op unless the plan requests it.
+	if err := applyCalcDistanceToResult(merged, plan.GetQuery(), schema, req.GetReq().GetOutputFieldsId()); err != nil {
+		return nil, err
+	}
+	return merged, nil
 }
 
 // buildIgnoreNonPkPipeline builds the two-phase pipeline for IgnoreNonPk=true:

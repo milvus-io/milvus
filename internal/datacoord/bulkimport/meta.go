@@ -18,11 +18,12 @@ package bulkimport
 
 import (
 	"context"
+	"slices"
+	"sync"
 	"time"
 
 	"github.com/hashicorp/golang-lru/v2/expirable"
 	"github.com/samber/lo"
-	"golang.org/x/exp/maps"
 
 	"github.com/milvus-io/milvus/internal/datacoord/allocator"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
@@ -35,8 +36,35 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
 	"github.com/milvus-io/milvus/pkg/v3/util/lock"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
-	"github.com/milvus-io/milvus/pkg/v3/util/timerecord"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
+
+// ImportEvent describes a committed job or task mutation in ImportMeta.
+// Subscribers switch on the concrete event type (JobChangeEvent or
+// TaskChangeEvent) so ImportMeta stays purely a storage layer without
+// state-machine or scheduler rules.
+type ImportEvent interface {
+	isImportEvent()
+}
+
+// JobChangeEvent reports a committed job insert or update.
+// Before is nil on AddJob.
+type JobChangeEvent struct {
+	Before ImportJob
+	After  ImportJob
+}
+
+func (JobChangeEvent) isImportEvent() {}
+
+// TaskChangeEvent reports a committed task insert or update.
+// PrevState is None on AddTask; Job holds the owning job snapshot (nil if absent).
+type TaskChangeEvent struct {
+	PrevState datapb.ImportTaskStateV2
+	Task      ImportTask
+	Job       ImportJob
+}
+
+func (TaskChangeEvent) isImportEvent() {}
 
 type ImportMeta interface {
 	AddJob(ctx context.Context, job ImportJob) error
@@ -54,6 +82,8 @@ type ImportMeta interface {
 	GetTaskByJob(ctx context.Context, jobID int64, filters ...ImportTaskFilter) []ImportTask
 	RemoveTask(ctx context.Context, taskID int64) error
 	TaskStatsJSON(ctx context.Context) string
+
+	Subscribe(fn func(ImportEvent)) func()
 }
 
 type importTasks struct {
@@ -110,7 +140,7 @@ func (t *importTasks) removeFromJob(jobID, taskID int64) {
 }
 
 func (t *importTasks) ListTasks() []ImportTask {
-	return maps.Values(t.tasks)
+	return lo.Values(t.tasks)
 }
 
 func (t *importTasks) listTasksByJob(jobID int64) []ImportTask {
@@ -128,11 +158,104 @@ func (t *importTasks) listTaskStats() []ImportTask {
 	return t.taskStats.Values()
 }
 
+type jobIndexKey struct {
+	version internalpb.ImportVersion
+	state   internalpb.ImportJobState
+}
+
 type Meta struct {
-	Mu      lock.RWMutex // guards jobs and tasks
+	Mu      lock.RWMutex // guards in-memory Jobs, jobIndex, and tasks (never held across Catalog I/O)
 	Jobs    map[int64]ImportJob
 	tasks   *importTasks
 	Catalog metastore.DataCoordCatalog
+
+	// Composite pure-ID secondary index partitioned by (version, state) so
+	// GetJobBy and CountJobBy skip retained terminal jobs and other versions.
+	// Lookups always read the latest value from Jobs[id] so there is a single
+	// source of truth.
+	jobIndex map[jobIndexKey]typeutil.UniqueSet
+
+	jobMu  *lock.KeyLock[int64]
+	taskMu *lock.KeyLock[int64]
+
+	listenersMu sync.RWMutex
+	listeners   []*func(ImportEvent) // copy-on-write slice; pointer identity supports unsubscribe
+}
+
+func (m *Meta) Subscribe(fn func(ImportEvent)) func() {
+	l := &fn
+	m.listenersMu.Lock()
+	m.listeners = append(slices.Clone(m.listeners), l)
+	m.listenersMu.Unlock()
+
+	return func() {
+		m.listenersMu.Lock()
+		if i := slices.Index(m.listeners, l); i >= 0 {
+			m.listeners = slices.Delete(slices.Clone(m.listeners), i, i+1)
+		}
+		m.listenersMu.Unlock()
+	}
+}
+
+func (m *Meta) notify(evt ImportEvent) {
+	if evt == nil {
+		return
+	}
+	m.listenersMu.RLock()
+	listeners := m.listeners
+	m.listenersMu.RUnlock()
+	for _, l := range listeners {
+		(*l)(evt)
+	}
+}
+
+func (m *Meta) withJobLock(jobID int64, fn func() (ImportEvent, error)) error {
+	evt, err := func() (ImportEvent, error) {
+		m.jobMu.Lock(jobID)
+		defer m.jobMu.Unlock(jobID)
+		return fn()
+	}()
+	if evt != nil {
+		m.notify(evt)
+	}
+	return err
+}
+
+func (m *Meta) withTaskLock(taskID int64, fn func() (ImportEvent, error)) error {
+	evt, err := func() (ImportEvent, error) {
+		m.taskMu.Lock(taskID)
+		defer m.taskMu.Unlock(taskID)
+		return fn()
+	}()
+	if evt != nil {
+		m.notify(evt)
+	}
+	return err
+}
+
+func (m *Meta) indexJob(prev, curr ImportJob) {
+	if prev != nil {
+		oldKey := jobIndexKey{version: prev.GetVersion(), state: prev.GetState()}
+		if curr != nil && oldKey == (jobIndexKey{version: curr.GetVersion(), state: curr.GetState()}) {
+			return
+		}
+		if bucket := m.jobIndex[oldKey]; bucket != nil {
+			bucket.Remove(prev.GetJobID())
+			if bucket.Len() == 0 {
+				delete(m.jobIndex, oldKey)
+			}
+		}
+	}
+	if curr == nil {
+		return
+	}
+	newKey := jobIndexKey{version: curr.GetVersion(), state: curr.GetState()}
+	bucket := m.jobIndex[newKey]
+	if bucket == nil {
+		bucket = typeutil.NewUniqueSet()
+		m.jobIndex[newKey] = bucket
+	}
+	bucket.Insert(curr.GetJobID())
 }
 
 func normalizeImportVersion(jobVersion internalpb.ImportVersion) (internalpb.ImportVersion, error) {
@@ -242,59 +365,85 @@ func NewImportMeta(ctx context.Context, catalog metastore.DataCoordCatalog, allo
 		}
 		job.Version = jobVersion
 		normalizeImportJobAutoCommit(ctx, job)
-		jobs[job.GetJobID()] = &Job{
-			ImportJob: job,
-			Tr:        timerecord.NewTimeRecorder("import job"),
-		}
+		jobs[job.GetJobID()] = NewJob(job)
 	}
 
 	importMeta.Jobs = jobs
 	importMeta.tasks = tasks
 	importMeta.Catalog = catalog
+	importMeta.jobIndex = make(map[jobIndexKey]typeutil.UniqueSet)
+	importMeta.jobMu = lock.NewKeyLock[int64]()
+	importMeta.taskMu = lock.NewKeyLock[int64]()
+	for _, job := range jobs {
+		importMeta.indexJob(nil, job)
+	}
 	return importMeta, nil
 }
 
 func (m *Meta) AddJob(ctx context.Context, job ImportJob) error {
-	m.Mu.Lock()
-	defer m.Mu.Unlock()
 	jobVersion, err := normalizeImportVersion(job.GetVersion())
 	if err != nil {
 		return err
 	}
-	job.(*Job).Version = jobVersion
-	if originJob := m.Jobs[job.GetJobID()]; originJob != nil {
-		merged := originJob.Clone()
-		merged.(*Job).ReadyVchannels = lo.Union(originJob.GetReadyVchannels(), job.GetReadyVchannels())
-		job = merged
-	}
-	err = m.Catalog.SaveImportJob(ctx, job.(*Job).ImportJob)
-	if err != nil {
-		return err
-	}
-	m.Jobs[job.GetJobID()] = job
-	return nil
+	jobID := job.GetJobID()
+	return m.withJobLock(jobID, func() (ImportEvent, error) {
+		m.Mu.RLock()
+		originJob := m.Jobs[jobID]
+		m.Mu.RUnlock()
+
+		job.(*Job).Version = jobVersion
+		jobToSave := job
+		if originJob != nil {
+			merged := originJob.Clone()
+			merged.(*Job).ReadyVchannels = lo.Union(originJob.GetReadyVchannels(), job.GetReadyVchannels())
+			jobToSave = merged
+		} else if j := jobToSave.(*Job); j.createdAt.IsZero() {
+			now := time.Now()
+			j.createdAt = now
+			j.updatedAt = now
+		}
+		if err := m.Catalog.SaveImportJob(ctx, jobToSave.(*Job).ImportJob); err != nil {
+			return nil, err
+		}
+		m.Mu.Lock()
+		m.Jobs[jobID] = jobToSave
+		m.indexJob(originJob, jobToSave)
+		m.Mu.Unlock()
+		return JobChangeEvent{Before: originJob, After: jobToSave}, nil
+	})
 }
 
 func (m *Meta) UpdateJob(ctx context.Context, jobID int64, actions ...UpdateJobAction) error {
-	m.Mu.Lock()
-	defer m.Mu.Unlock()
-	if job, ok := m.Jobs[jobID]; ok {
-		if job.GetState() == internalpb.ImportJobState_Completed ||
-			job.GetState() == internalpb.ImportJobState_Failed {
-			// import job is already completed or failed, no need to update
-			return nil
+	return m.withJobLock(jobID, func() (ImportEvent, error) {
+		m.Mu.RLock()
+		job, ok := m.Jobs[jobID]
+		m.Mu.RUnlock()
+		if !ok {
+			return nil, nil
 		}
+		beforeState := job.GetState()
+		if beforeState == internalpb.ImportJobState_Completed ||
+			beforeState == internalpb.ImportJobState_Failed {
+			// import job is already completed or failed, no need to update
+			return nil, nil
+		}
+
 		updatedJob := job.Clone()
 		for _, action := range actions {
 			action(updatedJob)
 		}
-		err := m.Catalog.SaveImportJob(ctx, updatedJob.(*Job).ImportJob)
-		if err != nil {
-			return err
+		if err := m.Catalog.SaveImportJob(ctx, updatedJob.(*Job).ImportJob); err != nil {
+			return nil, err
 		}
-		m.Jobs[updatedJob.GetJobID()] = updatedJob
-	}
-	return nil
+		if updatedJob.GetState() != beforeState {
+			updatedJob.(*Job).updatedAt = time.Now()
+		}
+		m.Mu.Lock()
+		m.Jobs[jobID] = updatedJob
+		m.indexJob(job, updatedJob)
+		m.Mu.Unlock()
+		return JobChangeEvent{Before: job, After: updatedJob}, nil
+	})
 }
 
 func (m *Meta) GetJob(ctx context.Context, jobID int64) ImportJob {
@@ -304,121 +453,154 @@ func (m *Meta) GetJob(ctx context.Context, jobID int64) ImportJob {
 }
 
 func (m *Meta) GetJobBy(ctx context.Context, filters ...ImportJobFilter) []ImportJob {
+	q := buildJobQuery(filters)
 	m.Mu.RLock()
 	defer m.Mu.RUnlock()
-	return m.getJobBy(filters...)
-}
-
-func (m *Meta) getJobBy(filters ...ImportJobFilter) []ImportJob {
 	ret := make([]ImportJob, 0)
-OUTER:
-	for _, job := range m.Jobs {
-		for _, f := range filters {
-			if !f(job) {
-				continue OUTER
+	for key, ids := range m.jobIndex {
+		if !q.matchKey(key.version, key.state) {
+			continue
+		}
+		for jobID := range ids {
+			if job, ok := m.Jobs[jobID]; ok && q.matchPredicates(job) {
+				ret = append(ret, job)
 			}
 		}
-		ret = append(ret, job)
 	}
 	return ret
 }
 
 func (m *Meta) CountJobBy(ctx context.Context, filters ...ImportJobFilter) int {
+	q := buildJobQuery(filters)
 	m.Mu.RLock()
 	defer m.Mu.RUnlock()
-	return len(m.getJobBy(filters...))
+	count := 0
+	for key, ids := range m.jobIndex {
+		if !q.matchKey(key.version, key.state) {
+			continue
+		}
+		if len(q.predicates) == 0 {
+			count += len(ids)
+			continue
+		}
+		for jobID := range ids {
+			if job, ok := m.Jobs[jobID]; ok && q.matchPredicates(job) {
+				count++
+			}
+		}
+	}
+	return count
 }
 
 func (m *Meta) RemoveJob(ctx context.Context, jobID int64) error {
-	m.Mu.Lock()
-	defer m.Mu.Unlock()
-	if _, ok := m.Jobs[jobID]; ok {
-		err := m.Catalog.DropImportJob(ctx, jobID)
-		if err != nil {
-			return err
-		}
-		delete(m.Jobs, jobID)
+	m.jobMu.Lock(jobID)
+	defer m.jobMu.Unlock(jobID)
+
+	m.Mu.RLock()
+	job, ok := m.Jobs[jobID]
+	m.Mu.RUnlock()
+	if !ok {
+		return nil
 	}
+	if err := m.Catalog.DropImportJob(ctx, jobID); err != nil {
+		return err
+	}
+	m.Mu.Lock()
+	delete(m.Jobs, jobID)
+	m.indexJob(job, nil)
+	m.Mu.Unlock()
 	return nil
+}
+
+func (m *Meta) saveTask(ctx context.Context, task ImportTask) error {
+	switch task.GetType() {
+	case PreImportTaskType:
+		return m.Catalog.SavePreImportTask(ctx, task.(*PreImportTask).Task.Load())
+	case ImportTaskType:
+		return m.Catalog.SaveImportTask(ctx, task.(*Task).Task.Load())
+	case ReshardTaskType:
+		return m.Catalog.SaveReshardTask(ctx, task.(*reshardTask).task.Load())
+	case ImportTaskV3Type:
+		return m.Catalog.SaveImportTaskV3(ctx, task.(*importTaskV3).task.Load())
+	case PreImportTaskV3Type:
+		return m.Catalog.SavePreImportTaskV3(ctx, task.(*preImportV3Task).task.Load())
+	default:
+		return merr.WrapErrServiceInternalMsg("unsupported import task type: %s", task.GetType())
+	}
+}
+
+func (m *Meta) dropTask(ctx context.Context, task ImportTask) error {
+	taskID := task.GetTaskID()
+	switch task.GetType() {
+	case PreImportTaskType:
+		return m.Catalog.DropPreImportTask(ctx, taskID)
+	case ImportTaskType:
+		return m.Catalog.DropImportTask(ctx, taskID)
+	case ReshardTaskType:
+		return m.Catalog.DropReshardTask(ctx, taskID)
+	case ImportTaskV3Type:
+		return m.Catalog.DropImportTaskV3(ctx, taskID)
+	case PreImportTaskV3Type:
+		return m.Catalog.DropPreImportTaskV3(ctx, taskID)
+	default:
+		return merr.WrapErrServiceInternalMsg("unsupported import task type: %s", task.GetType())
+	}
+}
+
+func storeTask(dst, src ImportTask) {
+	switch src.GetType() {
+	case PreImportTaskType:
+		dst.(*PreImportTask).Task.Store(src.(*PreImportTask).Task.Load())
+	case ImportTaskType:
+		dst.(*Task).Task.Store(src.(*Task).Task.Load())
+	case ReshardTaskType:
+		dst.(*reshardTask).task.Store(src.(*reshardTask).task.Load())
+	case ImportTaskV3Type:
+		dst.(*importTaskV3).task.Store(src.(*importTaskV3).task.Load())
+	case PreImportTaskV3Type:
+		dst.(*preImportV3Task).task.Store(src.(*preImportV3Task).task.Load())
+	}
 }
 
 func (m *Meta) AddTask(ctx context.Context, task ImportTask) error {
-	m.Mu.Lock()
-	defer m.Mu.Unlock()
-	switch task.GetType() {
-	case PreImportTaskType:
-		err := m.Catalog.SavePreImportTask(ctx, task.(*PreImportTask).Task.Load())
-		if err != nil {
-			return err
+	taskID := task.GetTaskID()
+	jobID := task.GetJobID()
+	return m.withTaskLock(taskID, func() (ImportEvent, error) {
+		if err := m.saveTask(ctx, task); err != nil {
+			return nil, err
 		}
+		snapshot := task.Clone()
+		m.Mu.Lock()
 		m.tasks.Add(task)
-	case ImportTaskType:
-		err := m.Catalog.SaveImportTask(ctx, task.(*Task).Task.Load())
-		if err != nil {
-			return err
-		}
-		m.tasks.Add(task)
-	case ReshardTaskType:
-		if err := m.Catalog.SaveReshardTask(ctx, task.(*reshardTask).task.Load()); err != nil {
-			return err
-		}
-		m.tasks.Add(task)
-	case ImportTaskV3Type:
-		if err := m.Catalog.SaveImportTaskV3(ctx, task.(*importTaskV3).task.Load()); err != nil {
-			return err
-		}
-		m.tasks.Add(task)
-	case PreImportTaskV3Type:
-		if err := m.Catalog.SavePreImportTaskV3(ctx, task.(*preImportV3Task).task.Load()); err != nil {
-			return err
-		}
-		m.tasks.Add(task)
-	}
-	return nil
+		job := m.Jobs[jobID]
+		m.Mu.Unlock()
+		return TaskChangeEvent{Task: snapshot, Job: job}, nil
+	})
 }
 
 func (m *Meta) UpdateTask(ctx context.Context, taskID int64, actions ...UpdateAction) error {
-	m.Mu.Lock()
-	defer m.Mu.Unlock()
-	if task := m.tasks.Get(taskID); task != nil {
+	return m.withTaskLock(taskID, func() (ImportEvent, error) {
+		m.Mu.RLock()
+		task := m.tasks.Get(taskID)
+		m.Mu.RUnlock()
+		if task == nil {
+			return nil, nil
+		}
+		jobID := task.GetJobID()
+		prevState := task.GetState()
 		updatedTask := task.Clone()
 		for _, action := range actions {
 			action(updatedTask)
 		}
-		switch updatedTask.GetType() {
-		case PreImportTaskType:
-			err := m.Catalog.SavePreImportTask(ctx, updatedTask.(*PreImportTask).Task.Load())
-			if err != nil {
-				return err
-			}
-			// update memory task
-			task.(*PreImportTask).Task.Store(updatedTask.(*PreImportTask).Task.Load())
-		case ImportTaskType:
-			err := m.Catalog.SaveImportTask(ctx, updatedTask.(*Task).Task.Load())
-			if err != nil {
-				return err
-			}
-			// update memory task
-			task.(*Task).Task.Store(updatedTask.(*Task).Task.Load())
-		case ReshardTaskType:
-			if err := m.Catalog.SaveReshardTask(ctx, updatedTask.(*reshardTask).task.Load()); err != nil {
-				return err
-			}
-			task.(*reshardTask).task.Store(updatedTask.(*reshardTask).task.Load())
-		case ImportTaskV3Type:
-			if err := m.Catalog.SaveImportTaskV3(ctx, updatedTask.(*importTaskV3).task.Load()); err != nil {
-				return err
-			}
-			task.(*importTaskV3).task.Store(updatedTask.(*importTaskV3).task.Load())
-		case PreImportTaskV3Type:
-			if err := m.Catalog.SavePreImportTaskV3(ctx, updatedTask.(*preImportV3Task).task.Load()); err != nil {
-				return err
-			}
-			task.(*preImportV3Task).task.Store(updatedTask.(*preImportV3Task).task.Load())
+		if err := m.saveTask(ctx, updatedTask); err != nil {
+			return nil, err
 		}
-	}
-
-	return nil
+		m.Mu.Lock()
+		storeTask(task, updatedTask)
+		job := m.Jobs[jobID]
+		m.Mu.Unlock()
+		return TaskChangeEvent{PrevState: prevState, Task: updatedTask, Job: job}, nil
+	})
 }
 
 func (m *Meta) GetTask(ctx context.Context, taskID int64) ImportTask {
@@ -430,59 +612,56 @@ func (m *Meta) GetTask(ctx context.Context, taskID int64) ImportTask {
 func (m *Meta) GetTaskBy(ctx context.Context, filters ...ImportTaskFilter) []ImportTask {
 	m.Mu.RLock()
 	defer m.Mu.RUnlock()
-	return filterImportTasks(m.tasks.ListTasks(), filters...)
+	ret := make([]ImportTask, 0)
+	for _, task := range m.tasks.tasks {
+		if matchTask(task, filters) {
+			ret = append(ret, task)
+		}
+	}
+	return ret
 }
 
 func (m *Meta) GetTaskByJob(ctx context.Context, jobID int64, filters ...ImportTaskFilter) []ImportTask {
 	m.Mu.RLock()
 	defer m.Mu.RUnlock()
-	return filterImportTasks(m.tasks.listTasksByJob(jobID), filters...)
+	return filterTasks(m.tasks.listTasksByJob(jobID), filters...)
 }
 
-func filterImportTasks(tasks []ImportTask, filters ...ImportTaskFilter) []ImportTask {
-	ret := make([]ImportTask, 0)
-OUTER:
-	for _, task := range tasks {
-		for _, f := range filters {
-			if !f(task) {
-				continue OUTER
-			}
+func matchTask(task ImportTask, filters []ImportTaskFilter) bool {
+	for _, f := range filters {
+		if !f(task) {
+			return false
 		}
-		ret = append(ret, task)
+	}
+	return true
+}
+
+func filterTasks(tasks []ImportTask, filters ...ImportTaskFilter) []ImportTask {
+	ret := make([]ImportTask, 0)
+	for _, task := range tasks {
+		if matchTask(task, filters) {
+			ret = append(ret, task)
+		}
 	}
 	return ret
 }
 
 func (m *Meta) RemoveTask(ctx context.Context, taskID int64) error {
-	m.Mu.Lock()
-	defer m.Mu.Unlock()
-	if task := m.tasks.Get(taskID); task != nil {
-		switch task.GetType() {
-		case PreImportTaskType:
-			err := m.Catalog.DropPreImportTask(ctx, taskID)
-			if err != nil {
-				return err
-			}
-		case ImportTaskType:
-			err := m.Catalog.DropImportTask(ctx, taskID)
-			if err != nil {
-				return err
-			}
-		case ReshardTaskType:
-			if err := m.Catalog.DropReshardTask(ctx, taskID); err != nil {
-				return err
-			}
-		case ImportTaskV3Type:
-			if err := m.Catalog.DropImportTaskV3(ctx, taskID); err != nil {
-				return err
-			}
-		case PreImportTaskV3Type:
-			if err := m.Catalog.DropPreImportTaskV3(ctx, taskID); err != nil {
-				return err
-			}
-		}
-		m.tasks.Remove(taskID)
+	m.taskMu.Lock(taskID)
+	defer m.taskMu.Unlock(taskID)
+
+	m.Mu.RLock()
+	task := m.tasks.Get(taskID)
+	m.Mu.RUnlock()
+	if task == nil {
+		return nil
 	}
+	if err := m.dropTask(ctx, task); err != nil {
+		return err
+	}
+	m.Mu.Lock()
+	m.tasks.Remove(taskID)
+	m.Mu.Unlock()
 	return nil
 }
 
@@ -497,65 +676,72 @@ func (m *Meta) TaskStatsJSON(ctx context.Context) string {
 }
 
 func (m *Meta) HandleCommitVchannel(ctx context.Context, jobID int64, vchannel string, callback func() error) error {
-	m.Mu.Lock()
-	defer m.Mu.Unlock()
-
-	job := m.Jobs[jobID]
-	if job == nil {
-		return merr.WrapErrImportSysFailedMsg("job %d not found", jobID)
-	}
-	switch job.GetState() {
-	case internalpb.ImportJobState_Uncommitted, internalpb.ImportJobState_Committing:
-		// continue
-	case internalpb.ImportJobState_Completed, internalpb.ImportJobState_Failed:
-		return nil
-	default:
-		// Do not record committed_vchannels while the import task is still
-		// importing. The caller must retry after the job becomes Uncommitted;
-		// otherwise a later retry would treat this vchannel as committed even
-		// though the visibility callback has not run.
-		return merr.WrapErrImportSysFailedMsg("job %d is in state %s, waiting for Uncommitted", jobID, job.GetState())
-	}
-	// Idempotency: if vchannel already committed, skip.
-	for _, c := range job.GetCommittedVchannels() {
-		if c == vchannel {
-			return nil
+	return m.withJobLock(jobID, func() (ImportEvent, error) {
+		m.Mu.RLock()
+		job := m.Jobs[jobID]
+		m.Mu.RUnlock()
+		if job == nil {
+			return nil, merr.WrapErrImportSysFailedMsg("job %d not found", jobID)
 		}
-	}
-	if job.GetState() == internalpb.ImportJobState_Uncommitted {
+		beforeJob := job
+		switch job.GetState() {
+		case internalpb.ImportJobState_Uncommitted, internalpb.ImportJobState_Committing:
+			// continue
+		case internalpb.ImportJobState_Completed, internalpb.ImportJobState_Failed:
+			return nil, nil
+		default:
+			// Do not record committed_vchannels while the import task is still
+			// importing. The caller must retry after the job becomes Uncommitted;
+			// otherwise a later retry would treat this vchannel as committed even
+			// though the visibility callback has not run.
+			return nil, merr.WrapErrImportSysFailedMsg("job %d is in state %s, waiting for Uncommitted", jobID, job.GetState())
+		}
+		// Idempotency: if vchannel already committed, skip.
+		if slices.Contains(job.GetCommittedVchannels(), vchannel) {
+			return nil, nil
+		}
+		var evt ImportEvent
+		if job.GetState() == internalpb.ImportJobState_Uncommitted {
+			updatedJob := job.Clone()
+			updatedJob.(*Job).State = internalpb.ImportJobState_Committing
+			if err := m.Catalog.SaveImportJob(ctx, updatedJob.(*Job).ImportJob); err != nil {
+				return nil, err
+			}
+			updatedJob.(*Job).updatedAt = time.Now()
+			m.Mu.Lock()
+			m.Jobs[jobID] = updatedJob
+			m.indexJob(job, updatedJob)
+			m.Mu.Unlock()
+			job = updatedJob
+			evt = JobChangeEvent{Before: beforeJob, After: updatedJob}
+		}
+		// Move the job into commit phase before making any segment visible, then
+		// execute the callback before persisting the committed vchannel.
+		// If callback fails, we return error without persisting committed_vchannels;
+		// the caller retries and the callback will be invoked again. This avoids the
+		// scenario where committed_vchannels is persisted but callback fails, causing
+		// the idempotency check to skip the callback on retry (data stays invisible
+		// forever).
+		// The callback (setting is_importing=false) is idempotent, so re-execution on
+		// retry after a persist failure is safe.
+		//
+		// Visibility ordering note: the callback clears segment meta (is_importing=false)
+		// before this function persists job meta (committed_vchannels). Therefore a
+		// vchannel's imported data can become visible before the job-level transition
+		// to Completed (which happens later in checkCommittingJob once all vchannels
+		// have been recorded here). This is inherent to per-vchannel commit fences —
+		// 2PC for import is per-vchannel-atomic, not job-atomic.
+		if err := callback(); err != nil {
+			return evt, err
+		}
 		updatedJob := job.Clone()
-		updatedJob.(*Job).State = internalpb.ImportJobState_Committing
+		updatedJob.(*Job).CommittedVchannels = append(updatedJob.GetCommittedVchannels(), vchannel)
 		if err := m.Catalog.SaveImportJob(ctx, updatedJob.(*Job).ImportJob); err != nil {
-			return err
+			return evt, err
 		}
+		m.Mu.Lock()
 		m.Jobs[jobID] = updatedJob
-		job = updatedJob
-	}
-	// Move the job into commit phase before making any segment visible, then
-	// execute the callback before persisting the committed vchannel.
-	// If callback fails, we return error without persisting committed_vchannels;
-	// the caller retries and the callback will be invoked again. This avoids the
-	// scenario where committed_vchannels is persisted but callback fails, causing
-	// the idempotency check to skip the callback on retry (data stays invisible
-	// forever).
-	// The callback (setting is_importing=false) is idempotent, so re-execution on
-	// retry after a persist failure is safe.
-	//
-	// Visibility ordering note: the callback clears segment meta (is_importing=false)
-	// before this function persists job meta (committed_vchannels). Therefore a
-	// vchannel's imported data can become visible before the job-level transition
-	// to Completed (which happens later in checkCommittingJob once all vchannels
-	// have been recorded here). This is inherent to per-vchannel commit fences —
-	// 2PC for import is per-vchannel-atomic, not job-atomic. See MEP
-	// (milvus-io/milvus-design-docs#29) "Segment Visibility" section.
-	if err := callback(); err != nil {
-		return err
-	}
-	updatedJob := job.Clone()
-	updatedJob.(*Job).CommittedVchannels = append(updatedJob.GetCommittedVchannels(), vchannel)
-	if err := m.Catalog.SaveImportJob(ctx, updatedJob.(*Job).ImportJob); err != nil {
-		return err
-	}
-	m.Jobs[jobID] = updatedJob
-	return nil
+		m.Mu.Unlock()
+		return JobChangeEvent{Before: beforeJob, After: updatedJob}, nil
+	})
 }

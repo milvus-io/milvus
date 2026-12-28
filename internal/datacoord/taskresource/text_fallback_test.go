@@ -88,19 +88,27 @@ func TestTextFallbackStatsBypassesEncodedGroupCap(t *testing.T) {
 	}}
 	// TEXT contributes 6,553,600,000 bytes; VARCHAR contributes its 6,800,000-byte
 	// schema bound. The 8 MiB encoded group must not cap the TEXT bodies.
-	assert.EqualValues(t, 6_560_400_000, StatsInputSize(segment, schema, indexpb.StatsSubJob_TextIndexJob))
+	input, readBasis := StatsInputSizes(segment, schema, indexpb.StatsSubJob_TextIndexJob)
+	assert.EqualValues(t, 6_560_400_000, input)
+	assert.EqualValues(t, 8<<20, readBasis)
 	// A retained binlog view of the same group must not charge either field twice.
 	segment.Binlogs = []*datapb.FieldBinlog{{
 		FieldID: 0, ChildFields: []int64{100, 101},
 		Binlogs: []*datapb.Binlog{{MemorySize: 8 << 20}},
 	}}
-	assert.EqualValues(t, 6_560_400_000, StatsInputSize(segment, schema, indexpb.StatsSubJob_TextIndexJob))
+	input, readBasis = StatsInputSizes(segment, schema, indexpb.StatsSubJob_TextIndexJob)
+	assert.EqualValues(t, 6_560_400_000, input)
+	assert.EqualValues(t, 8<<20, readBasis)
 	// With no group metadata, the non-TEXT field retains its segment cap.
 	segment.Binlogs = nil
 	segment.Stats.LoadResource = nil
 	segment.Stats.InsertBinlogSize = 1_000
-	assert.EqualValues(t, 6_553_601_000, StatsInputSize(segment, schema, indexpb.StatsSubJob_TextIndexJob))
-	assert.EqualValues(t, 1_000, StatsInputSize(segment, schema, indexpb.StatsSubJob_Sort))
+	input, readBasis = StatsInputSizes(segment, schema, indexpb.StatsSubJob_TextIndexJob)
+	assert.EqualValues(t, 6_553_601_000, input)
+	assert.EqualValues(t, 2_000, readBasis)
+	input, readBasis = StatsInputSizes(segment, schema, indexpb.StatsSubJob_Sort)
+	assert.EqualValues(t, 1_000, input)
+	assert.EqualValues(t, 1_000, readBasis)
 }
 
 func TestTextFallbackMemorySaturates(t *testing.T) {
@@ -116,7 +124,9 @@ func TestTextFallbackMemorySaturates(t *testing.T) {
 		},
 	}}
 	segment := &meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{StorageVersion: storage.StorageV3, NumOfRows: math.MaxInt64}}
-	assert.EqualValues(t, math.MaxInt64, StatsInputSize(segment, schema, indexpb.StatsSubJob_TextIndexJob))
+	input, readBasis := StatsInputSizes(segment, schema, indexpb.StatsSubJob_TextIndexJob)
+	assert.EqualValues(t, math.MaxInt64, input)
+	assert.EqualValues(t, 0, readBasis)
 	assert.EqualValues(t, math.MaxInt64, Index(math.MaxInt64, false).Memory)
 	assert.EqualValues(t, math.MaxInt64, Stats(math.MaxInt64).Memory)
 }

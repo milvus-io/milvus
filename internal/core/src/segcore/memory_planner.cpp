@@ -23,10 +23,12 @@
 #include <memory>
 #include <numeric>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
 #include "arrow/api.h"
+#include "cachinglayer/LoadAdmissionController.h"
 #include "common/Channel.h"
 #include "common/Common.h"
 #include "common/EasyAssert.h"
@@ -41,10 +43,12 @@
 #include "segcore/Utils.h"
 #include "segcore/memory_planner.h"
 #include "storage/KeyRetriever.h"
+#include "storage/LoadSequence.h"
 #include "storage/StatusToErrorCode.h"
 #include "storage/EntryStreamUtils.h"
 #include "storage/ThreadPool.h"
 #include "storage/ThreadPools.h"
+#include "storage/Util.h"
 
 namespace milvus::segcore {
 
@@ -204,9 +208,11 @@ LoadWithStrategy(const std::vector<std::string>& remote_files,
                  const milvus_storage::ArrowFileSystemPtr& fs,
                  const std::shared_ptr<arrow::Schema> schema,
                  milvus::proto::common::LoadPriority priority,
-                 const PreparedParquetFiles& prepared_files) {
+                 const PreparedParquetFiles& prepared_files,
+                 milvus::OpContext* op_ctx) {
     auto close_channel = folly::makeGuard([&channel] { channel->close(); });
     try {
+        CheckCancellation(op_ctx, -1, "LoadWithStrategy");
         AssertInfo(remote_files.size() == row_group_lists.size(),
                    "[StorageV2] Number of remote files must match number of "
                    "row group lists");
@@ -217,6 +223,7 @@ LoadWithStrategy(const std::vector<std::string>& remote_files,
             ThreadPools::GetThreadPool(milvus::PriorityForLoad(priority));
 
         for (size_t file_idx = 0; file_idx < remote_files.size(); ++file_idx) {
+            CheckCancellation(op_ctx, -1, "LoadWithStrategy");
             const auto& file = remote_files[file_idx];
             const auto& row_groups = row_group_lists[file_idx];
 
@@ -254,17 +261,22 @@ LoadWithStrategy(const std::vector<std::string>& remote_files,
             std::vector<std::future<std::shared_ptr<milvus::ArrowDataWrapper>>>
                 futures;
             futures.reserve(blocks.size());
+            auto drain_futures = folly::makeGuard(
+                [&futures]() { milvus::storage::DrainFutures(futures); });
 
             auto reader_memory_limit = std::max<int64_t>(
                 memory_limit / blocks.size(), FILE_SLICE_SIZE.load());
 
             for (const auto& block : blocks) {
+                CheckCancellation(op_ctx, -1, "LoadWithStrategy");
                 futures.emplace_back(pool.Submit([block,
                                                   prepared,
                                                   file,
                                                   file_idx,
                                                   schema,
-                                                  reader_memory_limit]() {
+                                                  reader_memory_limit,
+                                                  op_ctx]() {
+                    CheckCancellation(op_ctx, -1, "LoadWithStrategy");
                     auto result = prepared->MakeReader(
                         schema,
                         reader_memory_limit,
@@ -293,6 +305,7 @@ LoadWithStrategy(const std::vector<std::string>& remote_files,
                     }
                     auto ret = std::make_shared<ArrowDataWrapper>();
                     for (int64_t i = 0; i < block.count; ++i) {
+                        CheckCancellation(op_ctx, -1, "LoadWithStrategy");
                         std::shared_ptr<arrow::Table> table;
                         auto status =
                             row_group_reader->ReadNextRowGroup(&table);
@@ -315,7 +328,9 @@ LoadWithStrategy(const std::vector<std::string>& remote_files,
             }
 
             for (auto& future : futures) {
+                CheckCancellation(op_ctx, -1, "LoadWithStrategy");
                 auto field_data = future.get();
+                CheckCancellation(op_ctx, -1, "LoadWithStrategy");
                 channel->push(field_data);
             }
         }
@@ -334,7 +349,6 @@ LoadCellBatchAsync(milvus::OpContext* op_ctx,
                    std::vector<CellSpec> cell_specs,
                    BatchReaderFactory reader_factory,
                    int64_t memory_limit,
-                   milvus::proto::common::LoadPriority priority,
                    CellFinalizeFunc finalize_cell) {
     if (cell_specs.empty()) {
         return {};
@@ -429,7 +443,10 @@ LoadCellBatchAsync(milvus::OpContext* op_ctx,
             20,
         FieldDataReadWindowBytes() >> 20);
 
+    const auto priority =
+        cachinglayer::LoadAdmissionController::ResolvePriority(op_ctx);
     auto& pool = ThreadPools::GetThreadPool(milvus::PriorityForLoad(priority));
+    storage::ScopedLoadSequence load_sequence(op_ctx, &pool);
     auto shared_factory =
         std::make_shared<BatchReaderFactory>(std::move(reader_factory));
     auto shared_finalizer =
@@ -439,6 +456,10 @@ LoadCellBatchAsync(milvus::OpContext* op_ctx,
 
     std::vector<CellLoadFuture> futures;
     futures.reserve(batches.size());
+    // Submitted tasks borrow op_ctx and the translator until the caller takes over.
+    SCOPE_FAIL {
+        storage::DrainFutures(futures);
+    };
 
     auto append_failed_future = [&](std::exception_ptr error) {
         std::promise<LoadedCellBatch> promise;
@@ -528,6 +549,41 @@ LoadCellBatchAsync(milvus::OpContext* op_ctx,
     }
 
     return futures;
+}
+
+std::vector<std::pair<int64_t, std::unique_ptr<GroupChunk>>>
+CollectCellBatches(OpContext* ctx,
+                   int64_t segment_id,
+                   const std::string& key,
+                   const std::string& operation,
+                   const std::vector<int64_t>& cids,
+                   std::vector<CellLoadFuture>& futures) {
+    std::unordered_map<int64_t, std::unique_ptr<GroupChunk>> completed;
+    completed.reserve(cids.size());
+    for (auto& future : futures) {
+        auto batch = future.get();
+        for (auto& cell : batch) {
+            CheckCancellation(ctx, segment_id, operation);
+            AssertInfo(cell.chunk != nullptr,
+                       "[StorageV2] translator {} cell {} is not finalized by "
+                       "batch task",
+                       key,
+                       cell.cid);
+            completed[cell.cid] = std::move(cell.chunk);
+        }
+    }
+
+    std::vector<std::pair<int64_t, std::unique_ptr<GroupChunk>>> cells;
+    cells.reserve(cids.size());
+    for (auto cid : cids) {
+        auto it = completed.find(cid);
+        AssertInfo(it != completed.end(),
+                   "[StorageV2] translator {} cell {} not loaded",
+                   key,
+                   cid);
+        cells.emplace_back(cid, std::move(it->second));
+    }
+    return cells;
 }
 
 BatchReaderFactory

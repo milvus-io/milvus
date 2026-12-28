@@ -22,13 +22,25 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus/internal/datacoord/allocator"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
+	"github.com/milvus-io/milvus/internal/datacoord/session"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
+
+type stubL0WorkerCluster struct {
+	session.Cluster
+	result *datapb.CompactionPlanResult
+}
+
+func (w stubL0WorkerCluster) QueryCompaction(int64, *datapb.CompactionStateRequest) (*datapb.CompactionPlanResult, error) {
+	return w.result, nil
+}
 
 // TestSelectFlushedSegment_RespectsCommitTimestamp verifies that import segments
 // with a commit_timestamp are excluded from L0 compaction when the trigger
@@ -102,4 +114,84 @@ func TestSelectFlushedSegment_RespectsCommitTimestamp(t *testing.T) {
 		assert.Len(t, selected, 1, "import segment with commit_ts=5000 must be selected at triggerTs=6000")
 		assert.Equal(t, int64(777), selected[0].GetID())
 	})
+}
+
+func TestBuildL0CompactionRequestDuringRestore(t *testing.T) {
+	mt := &meta.Meta{HasActiveCopySegmentJob: func(id int64) bool { return id == 100 }}
+	task := NewL0CompactionTask(&datapb.CompactionTask{CollectionID: 100, InputSegments: []int64{1}}, nil, mt, nil)
+	plan, err := task.BuildCompactionRequest()
+	assert.ErrorIs(t, err, merr.ErrServiceNotReady)
+	assert.Nil(t, plan)
+}
+
+func TestQueryTaskOnWorkerAbortsDuringRestore(t *testing.T) {
+	ctx := t.Context()
+	mt, dm, err := newMemoryMetaWithCompactionTask(t)
+	require.NoError(t, err)
+	mt.HasActiveCopySegmentJob = func(id int64) bool { return id == 100 }
+
+	require.NoError(t, mt.AddSegment(ctx, meta.NewSegmentInfo(&datapb.SegmentInfo{
+		ID: 1, CollectionID: 100, PartitionID: 10, InsertChannel: "ch1",
+		State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L0,
+		Deltalogs:   []*datapb.FieldBinlog{meta.GetFieldBinlogIDs(100, 1)},
+		DmlPosition: &msgpb.MsgPosition{Timestamp: 200},
+	})))
+	require.NoError(t, mt.AddSegment(ctx, meta.NewSegmentInfo(&datapb.SegmentInfo{
+		ID: 2, CollectionID: 100, PartitionID: 10, InsertChannel: "ch1",
+		State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L1, NumOfRows: 100,
+		StartPosition: &msgpb.MsgPosition{Timestamp: 100}, DmlPosition: &msgpb.MsgPosition{Timestamp: 150},
+	})))
+	require.NoError(t, mt.AddSegment(ctx, meta.NewSegmentInfo(&datapb.SegmentInfo{
+		ID: 3, CollectionID: 100, PartitionID: 10, InsertChannel: "ch1",
+		State: commonpb.SegmentState_Importing, Level: datapb.SegmentLevel_L1, IsImporting: true, NumOfRows: 100,
+		StartPosition: &msgpb.MsgPosition{Timestamp: 100}, DmlPosition: &msgpb.MsgPosition{Timestamp: 150},
+	})))
+
+	taskProto := &datapb.CompactionTask{
+		PlanID: 9001, TriggerID: 9000, CollectionID: 100, PartitionID: 10, Channel: "ch1",
+		Type: datapb.CompactionType_Level0DeleteCompaction, State: datapb.CompactionTaskState_executing,
+		NodeID: 1, InputSegments: []int64{1},
+	}
+	require.NoError(t, dm.compactionTaskMeta.SaveCompactionTask(ctx, taskProto))
+	l0Task := NewL0CompactionTask(taskProto, nil, mt, dm.compactionTaskMeta)
+
+	l0Task.QueryTaskOnWorker(stubL0WorkerCluster{result: &datapb.CompactionPlanResult{
+		PlanID:   9001,
+		State:    datapb.CompactionTaskState_completed,
+		Segments: []*datapb.CompactionSegment{{SegmentID: 2, Deltalogs: []*datapb.FieldBinlog{meta.GetFieldBinlogIDs(100, 10)}}},
+	}})
+	assert.Equal(t, commonpb.SegmentState_Flushed, mt.GetSegment(ctx, 1).GetState())
+	assert.Equal(t, datapb.CompactionTaskState_failed, l0Task.GetTaskProto().GetState())
+}
+
+func TestQueryTaskOnWorkerAbortsWhenRestoreCompletedAfterStart(t *testing.T) {
+	ctx := t.Context()
+	mt, dm, err := newMemoryMetaWithCompactionTask(t)
+	require.NoError(t, err)
+	mt.HasActiveCopySegmentJob = func(int64) bool { return false }
+	mt.HasRestoreCompletedAfter = func(id int64, startTimeSec int64) bool {
+		return id == 100 && startTimeSec <= 1000
+	}
+
+	require.NoError(t, mt.AddSegment(ctx, meta.NewSegmentInfo(&datapb.SegmentInfo{
+		ID: 1, CollectionID: 100, PartitionID: 10, InsertChannel: "ch1",
+		State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L0,
+		Deltalogs:   []*datapb.FieldBinlog{meta.GetFieldBinlogIDs(100, 1)},
+		DmlPosition: &msgpb.MsgPosition{Timestamp: 200},
+	})))
+
+	taskProto := &datapb.CompactionTask{
+		PlanID: 9002, TriggerID: 9000, CollectionID: 100, PartitionID: 10, Channel: "ch1",
+		Type: datapb.CompactionType_Level0DeleteCompaction, State: datapb.CompactionTaskState_executing,
+		NodeID: 1, StartTime: 900, InputSegments: []int64{1},
+	}
+	require.NoError(t, dm.compactionTaskMeta.SaveCompactionTask(ctx, taskProto))
+	l0Task := NewL0CompactionTask(taskProto, nil, mt, dm.compactionTaskMeta)
+
+	l0Task.QueryTaskOnWorker(stubL0WorkerCluster{result: &datapb.CompactionPlanResult{
+		PlanID: 9002,
+		State:  datapb.CompactionTaskState_completed,
+	}})
+	assert.Equal(t, commonpb.SegmentState_Flushed, mt.GetSegment(ctx, 1).GetState())
+	assert.Equal(t, datapb.CompactionTaskState_failed, l0Task.GetTaskProto().GetState())
 }

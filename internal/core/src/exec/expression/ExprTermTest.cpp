@@ -20,6 +20,7 @@
 #include <chrono>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <ratio>
 #include <string>
@@ -513,5 +514,222 @@ TEST_P(ExprTest, TestTermTimestamptz) {
             auto ref = ref_func(val);
             ASSERT_EQ(ans, ref) << expr_str << "@" << i << "!!" << val;
         }
+    }
+}
+
+TEST(ExprTermNaNTest, EndToEndTermExprWithNaNOnScalarArrayAndJson) {
+    auto schema = std::make_shared<Schema>();
+    auto id_fid = schema->AddDebugField("id", DataType::INT64);
+    auto f32_fid = schema->AddDebugField("f32", DataType::FLOAT, true);
+    auto f64_fid = schema->AddDebugField("f64", DataType::DOUBLE, true);
+    auto farr_fid =
+        schema->AddDebugField("farr", DataType::ARRAY, DataType::FLOAT, true);
+    auto json_fid = schema->AddDebugField("json", DataType::JSON, true);
+    schema->set_primary_field_id(id_fid);
+
+    // 6 rows covering finite match, finite non-match, legacy stored NaN,
+    // out-of-bounds/non-numeric, JSON null, and SQL NULL.
+    constexpr int N = 6;
+    const float f32_nan = std::numeric_limits<float>::quiet_NaN();
+    const double f64_nan = std::numeric_limits<double>::quiet_NaN();
+
+    auto seg = CreateGrowingSegment(schema, empty_index_meta);
+    auto raw_data = DataGen(schema, N, 7, 0, 1, 3);
+    for (int i = 0; i < raw_data.raw_->fields_data_size(); ++i) {
+        auto* fd = raw_data.raw_->mutable_fields_data(i);
+        if (fd->field_id() == f32_fid.get()) {
+            fd->clear_valid_data();
+            auto* data =
+                fd->mutable_scalars()->mutable_float_data()->mutable_data();
+            data->Clear();
+            // rows: 0=1.0f, 1=2.0f, 2=NaN, 3=3.0f, 4=4.0f, 5=NULL
+            data->Add(1.0f);
+            data->Add(2.0f);
+            data->Add(f32_nan);
+            data->Add(3.0f);
+            data->Add(4.0f);
+            data->Add(0.0f);
+            for (int r = 0; r < N; ++r) {
+                fd->add_valid_data(r != 5);
+            }
+        } else if (fd->field_id() == f64_fid.get()) {
+            fd->clear_valid_data();
+            auto* data =
+                fd->mutable_scalars()->mutable_double_data()->mutable_data();
+            data->Clear();
+            data->Add(1.0);
+            data->Add(2.0);
+            data->Add(f64_nan);
+            data->Add(3.0);
+            data->Add(4.0);
+            data->Add(0.0);
+            for (int r = 0; r < N; ++r) {
+                fd->add_valid_data(r != 5);
+            }
+        } else if (fd->field_id() == farr_fid.get()) {
+            fd->clear_valid_data();
+            auto* arrays =
+                fd->mutable_scalars()->mutable_array_data()->mutable_data();
+            arrays->Clear();
+            arrays->Add()->mutable_float_data()->add_data(1.0f);     // 0
+            arrays->Add()->mutable_float_data()->add_data(2.0f);     // 1
+            arrays->Add()->mutable_float_data()->add_data(f32_nan);  // 2
+            arrays->Add();                                           // 3: []
+            arrays->Add()->mutable_float_data()->add_data(4.0f);     // 4
+            arrays->Add();                                           // 5: NULL
+            for (int r = 0; r < N; ++r) {
+                fd->add_valid_data(r != 5);
+            }
+        } else if (fd->field_id() == json_fid.get()) {
+            fd->clear_valid_data();
+            auto* jdata = fd->mutable_scalars()->mutable_json_data();
+            jdata->clear_data();
+            jdata->add_data(R"({"a": 1.0})");    // 0
+            jdata->add_data(R"({"a": 2.0})");    // 1
+            jdata->add_data(R"({"a": "str"})");  // 2: non-numeric -> UNKNOWN
+            jdata->add_data(R"({})");            // 3: missing key -> UNKNOWN
+            jdata->add_data(R"({"a": null})");   // 4: json null -> UNKNOWN
+            jdata->add_data(R"({"a": 1.0})");    // 5: SQL NULL
+            for (int r = 0; r < N; ++r) {
+                fd->add_valid_data(r != 5);
+            }
+        }
+    }
+
+    seg->PreInsert(N);
+    seg->Insert(0,
+                N,
+                raw_data.row_ids_.data(),
+                raw_data.timestamps_.data(),
+                raw_data.raw_);
+
+    auto make_double = [](double v) {
+        proto::plan::GenericValue val;
+        val.set_float_val(v);
+        return val;
+    };
+    auto eval_expr = [&](const expr::TypedExprPtr& expr) {
+        auto plan =
+            std::make_shared<plan::FilterBitsNode>(DEFAULT_PLANNODE_ID, expr);
+        return ExecuteQueryExpr(plan, seg.get(), N, MAX_TIMESTAMP);
+    };
+
+    const std::vector<proto::plan::GenericValue> mixed_vals{
+        make_double(1.0), make_double(f64_nan)};
+    const std::vector<proto::plan::GenericValue> all_nan_vals{
+        make_double(f64_nan), make_double(f64_nan)};
+
+    for (const auto& col :
+         {expr::ColumnInfo(f32_fid, DataType::FLOAT, {}, true),
+          expr::ColumnInfo(f64_fid, DataType::DOUBLE, {}, true)}) {
+        auto mixed =
+            std::make_shared<expr::TermFilterExpr>(col, mixed_vals, false);
+        auto mixed_res = eval_expr(mixed);
+        EXPECT_TRUE(mixed_res[0]);
+        EXPECT_FALSE(mixed_res[1]);
+        EXPECT_FALSE(mixed_res[2]);
+        EXPECT_FALSE(mixed_res[3]);
+        EXPECT_FALSE(mixed_res[4]);
+        EXPECT_FALSE(mixed_res[5]);
+
+        auto not_mixed = std::make_shared<expr::LogicalUnaryExpr>(
+            expr::LogicalUnaryExpr::OpType::LogicalNot, mixed);
+        auto not_mixed_res = eval_expr(not_mixed);
+        EXPECT_FALSE(not_mixed_res[0]);
+        EXPECT_TRUE(not_mixed_res[1]);
+        EXPECT_TRUE(not_mixed_res[2]);
+        EXPECT_TRUE(not_mixed_res[3]);
+        EXPECT_TRUE(not_mixed_res[4]);
+        EXPECT_FALSE(not_mixed_res[5]);  // SQL NULL
+
+        auto all_nan =
+            std::make_shared<expr::TermFilterExpr>(col, all_nan_vals, false);
+        auto all_nan_res = eval_expr(all_nan);
+        for (int r = 0; r < N; ++r) {
+            EXPECT_FALSE(all_nan_res[r]) << "row " << r;
+        }
+
+        auto not_all_nan = std::make_shared<expr::LogicalUnaryExpr>(
+            expr::LogicalUnaryExpr::OpType::LogicalNot, all_nan);
+        auto not_all_nan_res = eval_expr(not_all_nan);
+        for (int r = 0; r < 5; ++r) {
+            EXPECT_TRUE(not_all_nan_res[r]) << "row " << r;
+        }
+        EXPECT_FALSE(not_all_nan_res[5]);  // SQL NULL
+    }
+
+    {
+        auto col = expr::ColumnInfo(
+            farr_fid, DataType::ARRAY, DataType::FLOAT, {"0"}, true);
+        auto mixed =
+            std::make_shared<expr::TermFilterExpr>(col, mixed_vals, false);
+        auto mixed_res = eval_expr(mixed);
+        EXPECT_TRUE(mixed_res[0]);
+        for (int r = 1; r < N; ++r) {
+            EXPECT_FALSE(mixed_res[r]) << "row " << r;
+        }
+
+        auto not_mixed = std::make_shared<expr::LogicalUnaryExpr>(
+            expr::LogicalUnaryExpr::OpType::LogicalNot, mixed);
+        auto not_mixed_res = eval_expr(not_mixed);
+        EXPECT_FALSE(not_mixed_res[0]);
+        EXPECT_TRUE(not_mixed_res[1]);
+        EXPECT_TRUE(not_mixed_res[2]);
+        EXPECT_FALSE(not_mixed_res[3]);  // out-of-bounds -> UNKNOWN
+        EXPECT_TRUE(not_mixed_res[4]);
+        EXPECT_FALSE(not_mixed_res[5]);  // SQL NULL
+
+        auto all_nan =
+            std::make_shared<expr::TermFilterExpr>(col, all_nan_vals, false);
+        auto not_all_nan = std::make_shared<expr::LogicalUnaryExpr>(
+            expr::LogicalUnaryExpr::OpType::LogicalNot, all_nan);
+        auto all_nan_res = eval_expr(all_nan);
+        auto not_all_nan_res = eval_expr(not_all_nan);
+        for (int r = 0; r < N; ++r) {
+            EXPECT_FALSE(all_nan_res[r]) << "row " << r;
+        }
+        EXPECT_TRUE(not_all_nan_res[0]);
+        EXPECT_TRUE(not_all_nan_res[1]);
+        EXPECT_TRUE(not_all_nan_res[2]);
+        EXPECT_FALSE(not_all_nan_res[3]);  // out-of-bounds -> UNKNOWN
+        EXPECT_TRUE(not_all_nan_res[4]);
+        EXPECT_FALSE(not_all_nan_res[5]);  // SQL NULL
+    }
+
+    {
+        auto col = expr::ColumnInfo(json_fid, DataType::JSON, {"a"}, true);
+        auto mixed =
+            std::make_shared<expr::TermFilterExpr>(col, mixed_vals, false);
+        auto mixed_res = eval_expr(mixed);
+        EXPECT_TRUE(mixed_res[0]);
+        for (int r = 1; r < N; ++r) {
+            EXPECT_FALSE(mixed_res[r]) << "row " << r;
+        }
+
+        auto not_mixed = std::make_shared<expr::LogicalUnaryExpr>(
+            expr::LogicalUnaryExpr::OpType::LogicalNot, mixed);
+        auto not_mixed_res = eval_expr(not_mixed);
+        EXPECT_FALSE(not_mixed_res[0]);
+        EXPECT_TRUE(not_mixed_res[1]);
+        EXPECT_FALSE(not_mixed_res[2]);
+        EXPECT_FALSE(not_mixed_res[3]);
+        EXPECT_FALSE(not_mixed_res[4]);
+        EXPECT_FALSE(not_mixed_res[5]);
+
+        auto all_nan =
+            std::make_shared<expr::TermFilterExpr>(col, all_nan_vals, false);
+        auto not_all_nan = std::make_shared<expr::LogicalUnaryExpr>(
+            expr::LogicalUnaryExpr::OpType::LogicalNot, all_nan);
+        auto all_nan_res = eval_expr(all_nan);
+        auto not_all_nan_res = eval_expr(not_all_nan);
+        for (int r = 0; r < N; ++r) {
+            EXPECT_FALSE(all_nan_res[r]) << "row " << r;
+        }
+        EXPECT_TRUE(not_all_nan_res[0]);
+        EXPECT_TRUE(not_all_nan_res[1]);
+        EXPECT_FALSE(not_all_nan_res[2]);
+        EXPECT_FALSE(not_all_nan_res[3]);
+        EXPECT_FALSE(not_all_nan_res[4]);
+        EXPECT_FALSE(not_all_nan_res[5]);
     }
 }

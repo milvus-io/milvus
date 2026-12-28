@@ -32,6 +32,7 @@ import (
 	"go.uber.org/atomic"
 	"golang.org/x/sync/errgroup"
 	"golang.org/x/time/rate"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
@@ -88,7 +89,9 @@ type ShardDelegator interface {
 	SyncPartitionStats(ctx context.Context, partVersions map[int64]int64)
 	GetPartitionStatsVersions(ctx context.Context) map[int64]int64
 	Search(ctx context.Context, req *querypb.SearchRequest) ([]*internalpb.SearchResults, error)
+	SearchReduceStream(ctx context.Context, req *querypb.SearchRequest, chunkBytes int32, send func(*internalpb.SearchResults) error) error
 	Query(ctx context.Context, req *querypb.QueryRequest) ([]*internalpb.RetrieveResults, error)
+	QueryReduceStream(ctx context.Context, req *querypb.QueryRequest, chunkBytes int32, send func(*internalpb.RetrieveResults) error) error
 	QueryStream(ctx context.Context, req *querypb.QueryRequest, srv streamrpc.QueryStreamServer) error
 	GetStatistics(ctx context.Context, req *querypb.GetStatisticsRequest) ([]*internalpb.GetStatisticsResponse, error)
 	UpdateSchema(ctx context.Context, sch *schemapb.CollectionSchema, schemaBarrierTs uint64) error
@@ -477,9 +480,62 @@ func (sd *shardDelegator) modifyQueryRequest(req *querypb.QueryRequest, scope qu
 
 // workerReadContext retries one transient RPC error on a pinned worker, but
 // returns immediately on a failed connection so Proxy can try another replica,
-// and on a worker that refuses the request as overloaded.
+// and on a worker that refuses the request as overloaded. It also forwards any
+// single-replica queue-wait marker onto outgoing gRPC metadata.
 func workerReadContext(ctx context.Context) context.Context {
-	return grpcclient.WithFailFastOnOverload(grpcclient.WithFailFastOnConnectionError(retry.WithMaxAttemptsContext(ctx, 2)))
+	return contextutil.PropagateSingleReplica(grpcclient.WithFailFastOnOverload(grpcclient.WithFailFastOnConnectionError(retry.WithMaxAttemptsContext(ctx, 2))))
+}
+
+// shouldProbeWorkerOffline reports whether err is a transport/timeout/missing-node
+// failure that warrants an asynchronous session check for the target worker.
+// Explicit remote transport/dial/missing-node failures always trigger a probe
+// even if the caller context was concurrently canceled (for example, by Proxy
+// hedged reads succeeding on another replica). Pure caller cancellations and
+// worker-returned Milvus application errors never trigger a session probe.
+func shouldProbeWorkerOffline(ctx context.Context, err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, grpcclient.ErrConnect) ||
+		errors.Is(err, merr.ErrNodeNotFound) ||
+		grpcclient.IsConnectionClosingErr(err) ||
+		funcutil.IsGrpcErr(err, codes.Unavailable) {
+		return true
+	}
+	if errors.Is(ctx.Err(), context.Canceled) {
+		return false
+	}
+	return errors.Is(err, context.DeadlineExceeded) ||
+		funcutil.IsGrpcErr(err, codes.DeadlineExceeded)
+}
+
+func (sd *shardDelegator) markNodeOffline(nodeID int64) {
+	sd.distribution.MarkOfflineNode(nodeID)
+}
+
+func (sd *shardDelegator) evictWorker(nodeID int64) {
+	sd.markNodeOffline(nodeID)
+	if notifier, ok := sd.workerManager.(cluster.WorkerOfflineNotifier); ok {
+		notifier.RemoveWorker(nodeID)
+	}
+}
+
+// handleWorkerReadError marks segments offline immediately on ServerID mismatch,
+// and triggers a non-blocking async session probe on transport/timeout errors so
+// dead workers do not remain cached and serviceable after their etcd lease expires.
+func (sd *shardDelegator) handleWorkerReadError(ctx context.Context, scope querypb.DataScope, targetID int64, err error) {
+	if err == nil || scope != querypb.DataScope_Historical || targetID == paramtable.GetNodeID() {
+		return
+	}
+	if grpcclient.IsServerIDMismatchErr(err) {
+		sd.evictWorker(targetID)
+		return
+	}
+	if shouldProbeWorkerOffline(ctx, err) {
+		if notifier, ok := sd.workerManager.(cluster.WorkerOfflineNotifier); ok {
+			notifier.ProbeWorkerOffline(targetID, sd, sd.markNodeOffline)
+		}
+	}
 }
 
 // executeSearchSubTasks is a helper that encapsulates the common pattern of
@@ -491,12 +547,17 @@ func (sd *shardDelegator) executeSearchSubTasks(
 	sealed []SnapshotItem,
 	growing []SegmentEntry,
 	sealedRowCount map[int64]int64,
+	chunkBytes int32,
+	send func(*internalpb.SearchResults) error,
 ) ([]*internalpb.SearchResults, error) {
 	log := sd.getLogger(ctx)
 	tasks, err := organizeSubTask(ctx, req, sealed, growing, sd, true, sd.modifySearchRequest)
 	if err != nil {
 		mlog.Warn(ctx, "Search organizeSubTask failed", mlog.Err(err))
 		return nil, err
+	}
+	if chunkBytes > 0 && !req.GetFilterOnly() {
+		return sd.reduceSearchStreams(ctx, req, chunkBytes, tasks, send)
 	}
 
 	// executeSubTasks only evaluates coverage after a task fails. Build the
@@ -518,9 +579,7 @@ func (sd *shardDelegator) executeSearchSubTasks(
 		func(ctx context.Context, req *querypb.SearchRequest, worker cluster.Worker) (*internalpb.SearchResults, error) {
 			ctx = workerReadContext(ctx)
 			resp, err := worker.SearchSegments(ctx, req)
-			if grpcclient.IsServerIDMismatchErr(err) && req.GetScope() == querypb.DataScope_Historical {
-				sd.distribution.MarkOfflineSegments(req.GetReq().GetBase().GetTargetID(), req.GetSegmentIDs())
-			}
+			sd.handleWorkerReadError(ctx, req.GetScope(), req.GetReq().GetBase().GetTargetID(), err)
 			return resp, err
 		}, "Search", log)
 	if err != nil {
@@ -533,7 +592,7 @@ func (sd *shardDelegator) executeSearchSubTasks(
 }
 
 // Search preforms search operation on shard.
-func (sd *shardDelegator) search(ctx context.Context, req *querypb.SearchRequest, sealed []SnapshotItem, growing []SegmentEntry, sealedRowCount map[int64]int64) ([]*internalpb.SearchResults, error) {
+func (sd *shardDelegator) search(ctx context.Context, req *querypb.SearchRequest, sealed []SnapshotItem, growing []SegmentEntry, sealedRowCount map[int64]int64, chunkBytes int32, send func(*internalpb.SearchResults) error) ([]*internalpb.SearchResults, error) {
 	log := sd.getLogger(ctx)
 	if req.Req.IgnoreGrowing {
 		growing = []SegmentEntry{}
@@ -585,7 +644,7 @@ func (sd *shardDelegator) search(ctx context.Context, req *querypb.SearchRequest
 	)
 
 	if optimizers.ShouldUseTwoStageSearch(req, effectiveSegmentNum) {
-		results, fallback, err := sd.twoStageSearch(ctx, req, sealed, growing, sealedRowCount)
+		results, fallback, err := sd.twoStageSearch(ctx, req, sealed, growing, sealedRowCount, chunkBytes, send)
 		if err != nil {
 			return nil, err
 		}
@@ -603,7 +662,7 @@ func (sd *shardDelegator) search(ctx context.Context, req *querypb.SearchRequest
 		mlog.Warn(ctx, "failed to optimize search params", mlog.Err(err))
 		return nil, err
 	}
-	return sd.executeSearchSubTasks(ctx, req, sealed, growing, sealedRowCount)
+	return sd.executeSearchSubTasks(ctx, req, sealed, growing, sealedRowCount, chunkBytes, send)
 }
 
 // getVectorFieldDim returns the dimension of the vector field with the given field ID.
@@ -622,6 +681,10 @@ func (sd *shardDelegator) getVectorFieldDim(fieldID int64) int64 {
 
 // Search preforms search operation on shard.
 func (sd *shardDelegator) Search(ctx context.Context, req *querypb.SearchRequest) ([]*internalpb.SearchResults, error) {
+	return sd.searchWithSnapshot(ctx, req, 0, nil)
+}
+
+func (sd *shardDelegator) searchWithSnapshot(ctx context.Context, req *querypb.SearchRequest, chunkBytes int32, send func(*internalpb.SearchResults) error) ([]*internalpb.SearchResults, error) {
 	log := sd.getLogger(ctx)
 	if err := sd.lifetime.Add(sd.IsWorking); err != nil {
 		return nil, err
@@ -643,7 +706,14 @@ func (sd *shardDelegator) Search(ctx context.Context, req *querypb.SearchRequest
 		req.Req.GetIsIterator(),
 	)
 
-	partialResultRequiredDataRatio := paramtable.Get().QueryNodeCfg.PartialResultRequiredDataRatio.GetAsFloat()
+	// Streaming entry (QueryNode.searchStream) already checked
+	// PartialResultRequiredDataRatio >= 1; keep the committed full-data mode
+	// across snapshot pinning, Hybrid cancellation, and worker dispatch even
+	// if the refreshable parameter changes mid-request.
+	partialResultRequiredDataRatio := 1.0
+	if send == nil {
+		partialResultRequiredDataRatio = paramtable.Get().QueryNodeCfg.PartialResultRequiredDataRatio.GetAsFloat()
+	}
 	// wait tsafe
 	waitTr := timerecord.NewTimeRecorder("wait tSafe")
 	var tSafe uint64
@@ -677,7 +747,30 @@ func (sd *shardDelegator) Search(ctx context.Context, req *querypb.SearchRequest
 	defer sd.distribution.Unpin(version)
 
 	if req.GetReq().GetIsAdvanced() {
+		var cancel context.CancelCauseFunc
+		if send != nil {
+			// The vchannel fails as a unit. Join sibling sub-searches before
+			// releasing their shared pinned snapshot.
+			ctx, cancel = context.WithCancelCause(ctx)
+			defer cancel(nil)
+		}
 		futures := make([]*conc.Future[*internalpb.SearchResults], len(req.GetReq().GetSubReqs()))
+		var sendHybrid func(*internalpb.SearchResults) error
+		if send != nil {
+			// Batch Hybrid Search never streams (send == nil); skip allocating the
+			// mutex and wrapper closure when not streaming. On the streaming path,
+			// all sub-searches share this pin and gRPC stream, so serialize only
+			// Send, never worker Recv: a blocked A must not delay a ready B's EOF.
+			var sendMu sync.Mutex
+			sendHybrid = func(chunk *internalpb.SearchResults) error {
+				sendMu.Lock()
+				defer sendMu.Unlock()
+				if err := context.Cause(ctx); err != nil {
+					return err
+				}
+				return send(chunk)
+			}
+		}
 		for index, subReq := range req.GetReq().GetSubReqs() {
 			newRequest := &internalpb.SearchRequest{
 				Base:                    req.GetReq().GetBase(),
@@ -711,7 +804,14 @@ func (sd *shardDelegator) Search(ctx context.Context, req *querypb.SearchRequest
 				PkFilter:                common.PkFilterNoPkFilter, // hybrid search sub-requests rarely have PK predicates, skip unmarshal
 				SearchType:              subReq.GetSearchType(),
 			}
-			future := conc.Go(func() (*internalpb.SearchResults, error) {
+			future := conc.Go(func() (_ *internalpb.SearchResults, err error) {
+				if cancel != nil {
+					defer func() {
+						if err != nil {
+							cancel(err)
+						}
+					}()
+				}
 				searchReq := &querypb.SearchRequest{
 					Req:             newRequest,
 					DmlChannels:     req.GetDmlChannels(),
@@ -724,7 +824,10 @@ func (sd *shardDelegator) Search(ctx context.Context, req *querypb.SearchRequest
 				}
 				searchReq.Req.CollectionTtlTimestamps = req.GetReq().GetCollectionTtlTimestamps()
 				subSealed, subGrowing := filterSegmentsByPartition(sealed, growing, subReq.GetPartitionIDs())
-				results, err := sd.search(ctx, searchReq, subSealed, subGrowing, sealedRowCount)
+				if sendHybrid != nil {
+					return sd.streamHybridSubSearch(ctx, index, searchReq, subSealed, subGrowing, sealedRowCount, chunkBytes, sendHybrid)
+				}
+				results, err := sd.search(ctx, searchReq, subSealed, subGrowing, sealedRowCount, chunkBytes, nil)
 				if err != nil {
 					return nil, err
 				}
@@ -738,8 +841,16 @@ func (sd *shardDelegator) Search(ctx context.Context, req *querypb.SearchRequest
 			futures[index] = future
 		}
 
-		err = conc.AwaitAll(futures...)
+		if cancel != nil {
+			// Wait for canceled workers too, before the deferred Unpin.
+			err = conc.BlockOnAll(futures...)
+		} else {
+			err = conc.AwaitAll(futures...)
+		}
 		if err != nil {
+			if cancel != nil {
+				return nil, context.Cause(ctx)
+			}
 			return nil, err
 		}
 		results := make([]*internalpb.SearchResults, len(futures))
@@ -752,10 +863,21 @@ func (sd *shardDelegator) Search(ctx context.Context, req *querypb.SearchRequest
 			}
 			results[i] = result
 		}
+		if send != nil {
+			// Only metadata remains here. Send it once after every sub-search
+			// finishes; waiting for it before the first Chunk would couple A to B.
+			summary, err := segments.ReduceAdvancedSearchResults(ctx, results)
+			if err != nil {
+				return nil, err
+			}
+			summary.SubResults = nil
+			summary.Status = merr.Success()
+			return nil, send(summary)
+		}
 		return results, nil
 	}
 
-	results, err := sd.search(ctx, req, sealed, growing, sealedRowCount)
+	results, err := sd.search(ctx, req, sealed, growing, sealedRowCount, chunkBytes, send)
 	if err != nil {
 		mlog.Warn(ctx, "delegator common search failed", mlog.Err(err))
 		return nil, err
@@ -835,9 +957,7 @@ func (sd *shardDelegator) QueryStream(ctx context.Context, req *querypb.QueryReq
 		// ClientBase only retries stream creation; it never replays received data.
 		ctx = workerReadContext(ctx)
 		err := worker.QueryStreamSegments(ctx, req, srv)
-		if grpcclient.IsServerIDMismatchErr(err) && req.GetScope() == querypb.DataScope_Historical {
-			sd.distribution.MarkOfflineSegments(req.GetReq().GetBase().GetTargetID(), req.GetSegmentIDs())
-		}
+		sd.handleWorkerReadError(ctx, req.GetScope(), req.GetReq().GetBase().GetTargetID(), err)
 		return nil, err
 	}, "QueryStream", log)
 	if err != nil {
@@ -852,6 +972,10 @@ func (sd *shardDelegator) QueryStream(ctx context.Context, req *querypb.QueryReq
 
 // Query performs query operation on shard.
 func (sd *shardDelegator) Query(ctx context.Context, req *querypb.QueryRequest) ([]*internalpb.RetrieveResults, error) {
+	return sd.queryWithSnapshot(ctx, req, 0, nil)
+}
+
+func (sd *shardDelegator) queryWithSnapshot(ctx context.Context, req *querypb.QueryRequest, chunkBytes int32, send func(*internalpb.RetrieveResults) error) ([]*internalpb.RetrieveResults, error) {
 	log := sd.getLogger(ctx)
 	if err := sd.lifetime.Add(sd.IsWorking); err != nil {
 		return nil, err
@@ -932,12 +1056,14 @@ func (sd *shardDelegator) Query(ctx context.Context, req *querypb.QueryRequest) 
 		return nil, err
 	}
 
+	if chunkBytes > 0 {
+		return sd.reduceQueryStreams(ctx, req, chunkBytes, tasks, send)
+	}
+
 	results, err := executeSubTasks(ctx, tasks, NewRowCountBasedEvaluator(sealedRowCount), func(ctx context.Context, req *querypb.QueryRequest, worker cluster.Worker) (*internalpb.RetrieveResults, error) {
 		ctx = workerReadContext(ctx)
 		resp, err := worker.QuerySegments(ctx, req)
-		if grpcclient.IsServerIDMismatchErr(err) && req.GetScope() == querypb.DataScope_Historical {
-			sd.distribution.MarkOfflineSegments(req.GetReq().GetBase().GetTargetID(), req.GetSegmentIDs())
-		}
+		sd.handleWorkerReadError(ctx, req.GetScope(), req.GetReq().GetBase().GetTargetID(), err)
 		return resp, err
 	}, "Query", log)
 	if err != nil {
@@ -1022,7 +1148,9 @@ func (sd *shardDelegator) GetStatistics(ctx context.Context, req *querypb.GetSta
 
 	results, err := executeSubTasks(ctx, tasks, NewRowCountBasedEvaluator(sealedRowCount), func(ctx context.Context, req *querypb.GetStatisticsRequest, worker cluster.Worker) (*internalpb.GetStatisticsResponse, error) {
 		ctx = retry.WithMaxAttemptsContext(ctx, 1)
-		return worker.GetStatistics(ctx, req)
+		resp, err := worker.GetStatistics(ctx, req)
+		sd.handleWorkerReadError(ctx, req.GetScope(), req.GetReq().GetBase().GetTargetID(), err)
+		return resp, err
 	}, "GetStatistics", log)
 	if err != nil {
 		mlog.Warn(ctx, "Delegator get statistics failed", mlog.Err(err))
@@ -1037,9 +1165,10 @@ func (sd *shardDelegator) GetDeleteBufferSize() (entryNum int64, memorySize int6
 }
 
 type subTask[T any] struct {
-	req      T
-	targetID int64
-	worker   cluster.Worker
+	req          T
+	targetID     int64
+	worker       cluster.Worker
+	nodeNotFound bool
 }
 
 func organizeSubTask[T any](ctx context.Context,
@@ -1066,6 +1195,7 @@ func organizeSubTask[T any](ctx context.Context,
 		// Unavailable-segment placeholders have no worker. Looking up node -1
 		// would unnecessarily query the session registry before failing.
 		var worker cluster.Worker
+		var nodeNotFound bool
 		if workerID != -1 {
 			var err error
 			worker, err = sd.workerManager.GetWorker(ctx, workerID)
@@ -1075,13 +1205,18 @@ func organizeSubTask[T any](ctx context.Context,
 					mlog.Int64s("segments", segmentIDs),
 					mlog.Err(err),
 				)
+				if scope == querypb.DataScope_Historical && workerID != paramtable.GetNodeID() && errors.Is(err, merr.ErrNodeNotFound) {
+					sd.markNodeOffline(workerID)
+					nodeNotFound = true
+				}
 			}
 		}
 
 		result = append(result, subTask[T]{
-			req:      req,
-			targetID: workerID,
-			worker:   worker,
+			req:          req,
+			targetID:     workerID,
+			worker:       worker,
+			nodeNotFound: nodeNotFound,
 		})
 		return nil
 	}
@@ -1407,7 +1542,7 @@ func (sd *shardDelegator) UpdateSchema(ctx context.Context, schema *schemapb.Col
 
 	// PinOnlineSegments can leave an empty group for an offline sealed worker.
 	// Keep the local streaming worker as a target even when it has no segments.
-	sealed = lo.Filter(sealed, func(item SnapshotItem, _ int) bool { return len(item.Segments) > 0 })
+	sealed = lo.Filter(sealed, func(item SnapshotItem, _ int) bool { return len(item.Segments) > 0 && item.NodeID > 0 })
 
 	mlog.Info(ctx, "update schema targets...",
 		mlog.Int("sealedNum", len(sealed)),
@@ -1436,14 +1571,64 @@ func (sd *shardDelegator) UpdateSchema(ctx context.Context, schema *schemapb.Col
 	if err != nil {
 		return err
 	}
+	// Skip gone historical workers that were just marked offline above; their
+	// segments will reload with the new schema on a live worker.
+	tasks = lo.Filter(tasks, func(task subTask[*querypb.UpdateSchemaRequest], _ int) bool {
+		return !task.nodeNotFound
+	})
 
 	_, err = executeSubTasks(ctx, tasks, nil, func(ctx context.Context, req *querypb.UpdateSchemaRequest, worker cluster.Worker) (*StatusWrapper, error) {
+		targetID := req.GetBase().GetTargetID()
 		var status *commonpb.Status
+		refreshWorker := false
 		err := retry.Do(ctx, func() error {
+			if refreshWorker && targetID != paramtable.GetNodeID() {
+				freshWorker, getErr := sd.workerManager.GetWorker(ctx, targetID)
+				if getErr != nil {
+					if errors.Is(getErr, merr.ErrNodeNotFound) {
+						sd.markNodeOffline(targetID)
+						status = merr.Success()
+						return nil
+					}
+					return getErr
+				}
+				worker = freshWorker
+				refreshWorker = false
+			}
 			rpcCtx := retry.WithMaxAttemptsContext(ctx, 1)
 			var err error
 			status, err = worker.UpdateSchema(rpcCtx, req)
-			return merr.CheckRPCCall(status, err)
+			err = merr.CheckRPCCall(status, err)
+			if err == nil || targetID == paramtable.GetNodeID() {
+				return err
+			}
+			if grpcclient.IsConnectionClosingErr(err) && ctx.Err() == nil {
+				freshWorker, getErr := sd.workerManager.GetWorker(ctx, targetID)
+				if getErr == nil {
+					worker = freshWorker
+					return err
+				}
+				err = getErr
+			}
+			switch {
+			case grpcclient.IsServerIDMismatchErr(err):
+				sd.evictWorker(targetID)
+			case errors.Is(err, merr.ErrNodeNotFound):
+				sd.markNodeOffline(targetID)
+			default:
+				if shouldProbeWorkerOffline(ctx, err) {
+					// Probe the worker session asynchronously and re-fetch on the next retry.
+					// Once etcd confirms the session is gone, GetWorker returns ErrNodeNotFound
+					// and this worker is marked offline and skipped; while its lease is still
+					// alive it cannot be distinguished from a live partitioned node and keeps
+					// retrying per existing contract.
+					sd.handleWorkerReadError(ctx, querypb.DataScope_Historical, targetID, err)
+					refreshWorker = true
+				}
+				return err
+			}
+			status = merr.Success()
+			return nil
 		},
 			retry.Attempts(updateSchemaWorkerRetryCount+1),
 			retry.Sleep(updateSchemaWorkerRetryInitialBackoff),
@@ -1538,6 +1723,10 @@ func (sd *shardDelegator) SyncIndexMeta(ctx context.Context, indexInfos []*index
 		group.Go(func() error {
 			worker, err := sd.workerManager.GetWorker(gctx, nodeID)
 			if err != nil {
+				if errors.Is(err, merr.ErrNodeNotFound) {
+					gone[i] = true
+					return nil
+				}
 				return err
 			}
 			nodeReq := typeutil.Clone(req)
@@ -1550,6 +1739,11 @@ func (sd *shardDelegator) SyncIndexMeta(ctx context.Context, indexInfos []*index
 				case errors.Is(err, merr.ErrNodeNotFound) || grpcclient.IsServerIDMismatchErr(err):
 					gone[i] = true
 					return nil
+				case grpcclient.IsConnectionClosingErr(err) && gctx.Err() == nil:
+					if _, getErr := sd.workerManager.GetWorker(gctx, nodeID); errors.Is(getErr, merr.ErrNodeNotFound) {
+						gone[i] = true
+						return nil
+					}
 				}
 				return merr.Wrapf(err, "failed to sync index meta to node %d", nodeID)
 			}

@@ -19,9 +19,11 @@ package copysegment
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
+	"github.com/cockroachdb/errors"
 	"github.com/samber/lo"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
@@ -32,8 +34,10 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/timerecord"
 	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 // CopySegmentChecker defines the interface for the copy segment job checker.
@@ -479,75 +483,125 @@ func (c *Checker) CheckCopyingJob(job CopySegmentJob) {
 	}
 
 	c.FinishJob(job, totalRows)
-	log.Info(c.ctx, "all copy segment tasks completed, job finished")
 }
 
-// finishJob completes the job by updating segments to Flushed and marking job as Completed.
-//
-// This is called when all tasks have completed successfully. It performs the final
-// steps to make the copied segments visible for querying.
-//
-// Process flow:
-//  1. Collect all target segment IDs from task ID mappings
-//  2. Update each target segment state to Flushed (makes them queryable)
-//  3. Update job state to Completed with completion timestamp and total rows
-//  4. Record job latency metrics
-//
-// Why update segments to Flushed:
-//   - Copied segments start in Growing state (not queryable)
-//   - Flushed state makes them available for query operations
-//   - This is the final step to complete the restore operation
-//
-// Parameters:
-//   - job: The job to finish
-//   - totalRows: Total row count across all copied segments
+// completedCopyTargets returns nil until every job target is covered by a completed task.
+func completedCopyTargets(job CopySegmentJob, tasks []CopySegmentTask) typeutil.UniqueSet {
+	ids := typeutil.NewUniqueSet()
+	for _, task := range tasks {
+		if task.GetState() != datapb.CopySegmentTaskState_CopySegmentTaskCompleted {
+			return nil
+		}
+		for _, mapping := range task.GetIdMappings() {
+			ids.Insert(mapping.GetTargetSegmentId())
+		}
+	}
+	for _, mapping := range job.GetIdMappings() {
+		if !ids.Contain(mapping.GetTargetSegmentId()) {
+			return nil
+		}
+	}
+	return ids
+}
+
+func publishRestoredSegment(id int64, publishedNonL0 *[]int64) meta.UpdateOperator {
+	return func(pack *meta.UpdateSegmentPack) bool {
+		// Inspect the current record under SegMu before staging a clone for persistence.
+		current := pack.Meta.Segments.GetSegment(id)
+		if current == nil {
+			return pack.Fail(merr.WrapErrSegmentNotFound(id, "copy segment target missing before publication"))
+		}
+		if current.GetState() == commonpb.SegmentState_Dropped {
+			if current.GetIsImporting() {
+				return pack.Fail(merr.WrapErrDataIntegrityMsg("copy segment target %d was dropped while still importing", id))
+			}
+			return false // Published by an earlier attempt and since retired.
+		}
+		if current.GetState() == commonpb.SegmentState_Flushed && !current.GetIsImporting() {
+			return false
+		}
+
+		segment := pack.Get(id)
+		if segment.GetState() != commonpb.SegmentState_Flushed {
+			meta.UpdateSegStateAndPrepareMetrics(segment, commonpb.SegmentState_Flushed, pack.MetricMutation)
+		}
+		segment.IsImporting = false
+		if segment.GetLevel() != datapb.SegmentLevel_L0 {
+			*publishedNonL0 = append(*publishedNonL0, id)
+		}
+		return true
+	}
+}
+
+func isFatalPublishError(err error) bool {
+	return errors.Is(err, merr.ErrSegmentNotFound) || errors.Is(err, merr.ErrDataIntegrity)
+}
+
+// FinishJob publishes copied segments one by one before persisting the terminal job state.
+// Non-L0 targets always finish persisting before any L0 target is published while the job
+// still holds IsCollectionRestoring. On fatal failure, marking the job Failed delegates
+// retirement of all targets (including any already-published ones) to CheckFailedJob and Inspector.
 func (c *Checker) FinishJob(job CopySegmentJob, totalRows int64) {
 	log := mlog.With(mlog.FieldJobID(job.GetJobId()))
-
-	// Step 1: Collect all target segment IDs from task ID mappings
-	tasks := c.copyMeta.GetTasksByJobID(c.ctx, job.GetJobId())
-	targetSegmentIDs := make([]int64, 0)
-	for _, task := range tasks {
-		for _, mapping := range task.GetIdMappings() {
-			targetSegmentIDs = append(targetSegmentIDs, mapping.GetTargetSegmentId())
-		}
-	}
-
-	// Step 2: Update segment states to Flushed (make them visible for query)
-	var flushFailures int
-	if len(targetSegmentIDs) > 0 {
-		for _, segID := range targetSegmentIDs {
-			segment := c.meta.GetSegment(c.ctx, segID)
-			if segment != nil && segment.GetState() != commonpb.SegmentState_Flushed {
-				op := meta.UpdateStatusOperator(segID, commonpb.SegmentState_Flushed)
-				if err := c.meta.UpdateSegmentsInfo(c.ctx, op); err != nil {
-					log.Error(c.ctx, "failed to update segment state to Flushed",
-						mlog.FieldSegmentID(segID),
-						mlog.Err(err))
-					flushFailures++
-				} else {
-					log.Info(c.ctx, "updated segment state to Flushed",
-						mlog.FieldSegmentID(segID))
-				}
-			}
-		}
-	}
-
-	// Step 3: Fail the job if any segment flush failed (prevents silent data availability issues)
-	if flushFailures > 0 {
-		reason := fmt.Sprintf("%d/%d segments failed to flush to Flushed state", flushFailures, len(targetSegmentIDs))
-		log.Error(c.ctx, "finishJob: failing job due to segment flush failures",
-			mlog.Int("flushFailures", flushFailures),
-			mlog.Int("totalSegments", len(targetSegmentIDs)))
-		if err := c.copyMeta.UpdateJobStateAndReleaseRef(c.ctx, job.GetJobId(),
-			UpdateCopyJobState(datapb.CopySegmentJobState_CopySegmentJobFailed),
-			UpdateCopyJobReason(reason)); err != nil {
-			log.Error(c.ctx, "failed to update job state to Failed after flush failures", mlog.Err(err))
-		}
+	targetSegmentIDs := completedCopyTargets(job, c.copyMeta.GetTasksByJobID(c.ctx, job.GetJobId()))
+	if targetSegmentIDs == nil {
 		return
 	}
+	failJob := func(err error) {
+		log.Error(c.ctx, "invalid copy target during publication", mlog.Err(err))
+		if updateErr := c.copyMeta.UpdateJobStateAndReleaseRef(c.ctx, job.GetJobId(),
+			UpdateCopyJobState(datapb.CopySegmentJobState_CopySegmentJobFailed), UpdateCopyJobReason(err.Error())); updateErr != nil {
+			log.Error(c.ctx, "failed to persist restore job failure", mlog.Err(updateErr))
+		}
+	}
 
-	// Step 4: Update job state to Completed
+	// Pre-validate every target before publishing any non-L0 segment so a missing or
+	// dropped-while-importing target aborts before exposing sibling segments.
+	var nonL0IDs, l0IDs []int64
+	for id := range targetSegmentIDs {
+		segment := c.meta.GetSegment(c.ctx, id)
+		if segment == nil {
+			failJob(merr.WrapErrSegmentNotFound(id, "copy segment target missing before publication"))
+			return
+		}
+		if segment.GetState() == commonpb.SegmentState_Dropped && segment.GetIsImporting() {
+			failJob(merr.WrapErrDataIntegrityMsg("copy segment target %d was dropped while still importing", id))
+			return
+		}
+		if segment.GetLevel() == datapb.SegmentLevel_L0 {
+			l0IDs = append(l0IDs, id)
+		} else {
+			nonL0IDs = append(nonL0IDs, id)
+		}
+	}
+	slices.Sort(nonL0IDs)
+	slices.Sort(l0IDs)
+
+	var publishedNonL0 []int64
+	publishInOrder := func(phase string, ids []int64) bool {
+		for _, id := range ids {
+			if err := c.meta.UpdateSegmentsInfo(c.ctx, publishRestoredSegment(id, &publishedNonL0)); err != nil {
+				if !isFatalPublishError(err) {
+					log.Warn(c.ctx, "failed to publish copy target, will retry",
+						mlog.String("phase", phase), mlog.FieldSegmentID(id), mlog.Err(err))
+					return false
+				}
+				failJob(err)
+				return false
+			}
+		}
+		return true
+	}
+	if !publishInOrder("non-L0", nonL0IDs) || !publishInOrder("L0", l0IDs) {
+		return
+	}
+	for _, id := range publishedNonL0 {
+		select {
+		case meta.GetBuildIndexChSingleton() <- id:
+		default:
+		}
+	}
+
 	completeTs := uint64(time.Now().UnixNano())
 	err := c.copyMeta.UpdateJobStateAndReleaseRef(c.ctx, job.GetJobId(),
 		UpdateCopyJobState(datapb.CopySegmentJobState_CopySegmentJobCompleted),
@@ -558,7 +612,6 @@ func (c *Checker) FinishJob(job CopySegmentJob, totalRows int64) {
 		return
 	}
 
-	// Step 4: Record metrics
 	totalDuration := job.GetTR().ElapseSpan()
 	// The in-memory recorder restarts when a persisted job is reloaded.
 	if startTs := job.GetStartTs(); startTs > 0 && startTs <= completeTs {
@@ -571,29 +624,16 @@ func (c *Checker) FinishJob(job CopySegmentJob, totalRows int64) {
 		mlog.Duration("totalDuration", totalDuration))
 }
 
-// checkFailedJob marks all pending/in-progress tasks as failed when job fails.
-//
-// This ensures that when a job fails (due to timeout or task failures),
-// all remaining tasks are also marked as failed. This prevents orphaned
-// tasks from continuing to execute.
-//
-// Process flow:
-//  1. Find all Pending/InProgress tasks for this job
-//  2. Mark each task as Failed with job's failure reason
-//  3. Inspector will trigger cleanup for failed tasks
-//
-// Why mark tasks as failed:
-//   - Prevents orphaned tasks from continuing execution
-//   - Enables inspector to trigger cleanup (DropCopySegment)
-//   - Maintains consistent state across job and tasks
+// CheckFailedJob marks even completed tasks for cleanup: their copied segments
+// may still be importing when a sibling fails.
 func (c *Checker) CheckFailedJob(job CopySegmentJob) {
 	log := mlog.With(mlog.FieldJobID(job.GetJobId()))
 
-	// Find all Pending/InProgress tasks
 	allTasks := c.copyMeta.GetTasksByJobID(c.ctx, job.GetJobId())
 	tasks := lo.Filter(allTasks, func(t CopySegmentTask, _ int) bool {
 		return t.GetState() == datapb.CopySegmentTaskState_CopySegmentTaskPending ||
-			t.GetState() == datapb.CopySegmentTaskState_CopySegmentTaskInProgress
+			t.GetState() == datapb.CopySegmentTaskState_CopySegmentTaskInProgress ||
+			t.GetState() == datapb.CopySegmentTaskState_CopySegmentTaskCompleted
 	})
 
 	if len(tasks) == 0 {
@@ -726,13 +766,13 @@ func (c *Checker) CheckGC(job CopySegmentJob) {
 		shouldRemoveJob := true
 
 		for _, task := range tasks {
-			// If job failed and task has target segments in meta, don't remove yet
-			// (wait for segments to be cleaned up first)
+			// Wait for the inspector to drop every target segment of a failed job;
+			// dropped targets are then owned by segment GC.
 			if job.GetState() == datapb.CopySegmentJobState_CopySegmentJobFailed {
 				hasSegments := false
 				for _, mapping := range task.GetIdMappings() {
 					segment := c.meta.GetSegment(c.ctx, mapping.GetTargetSegmentId())
-					if segment != nil {
+					if segment != nil && segment.GetState() != commonpb.SegmentState_Dropped {
 						hasSegments = true
 						break
 					}

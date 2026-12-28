@@ -12,6 +12,8 @@
 #include <fmt/core.h>
 #include <folly/CancellationToken.h>
 #include <folly/FBVector.h>
+#include <folly/ScopeGuard.h>
+#include <folly/system/ThreadName.h>
 #include <nlohmann/json.hpp>
 #include <stdlib.h>
 #include <time.h>
@@ -19,6 +21,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <exception>
 #include <functional>
@@ -27,11 +30,13 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <thread>
 #include <tuple>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -276,6 +281,39 @@ class WarmupTestReader : public milvus_storage::api::Reader {
     std::shared_ptr<milvus_storage::api::ColumnGroups> column_groups_;
     std::shared_ptr<std::atomic<int>> chunk_reader_calls_;
     std::shared_ptr<std::atomic<int>> estimate_calls_;
+};
+
+// Hold each group's first open until a different group starts on MIDDLE.
+class ConcurrentGroupReader : public WarmupTestReader {
+ public:
+    using WarmupTestReader::WarmupTestReader;
+
+    arrow::Result<std::unique_ptr<milvus_storage::api::ChunkReader>>
+    get_chunk_reader(int64_t index,
+                     const std::shared_ptr<std::vector<std::string>>& columns)
+        const override {
+        if (!folly::getCurrentThreadName().value_or("").starts_with(
+                "MIDD_SEGC_POOL")) {
+            return arrow::Status::Invalid("expected a MIDDLE worker");
+        }
+        {
+            std::unique_lock lock(mutex_);
+            opened_.insert(index);
+            cv_.notify_all();
+            if (!cv_.wait_for(lock, std::chrono::seconds(10), [&] {
+                    return opened_.size() == 2;
+                })) {
+                return arrow::Status::Invalid(
+                    "column groups did not open concurrently");
+            }
+        }
+        return WarmupTestReader::get_chunk_reader(index, columns);
+    }
+
+ private:
+    mutable std::mutex mutex_;
+    mutable std::condition_variable cv_;
+    mutable std::unordered_set<int64_t> opened_;
 };
 
 class CancellationObservingIndexTranslator
@@ -4290,6 +4328,101 @@ TEST(SealedSegmentReopen, SchemaAwareReopenDiscardsOlderSchema) {
     EXPECT_TRUE(sealed->HasFieldData(new_field));
 }
 
+TEST(SealedSegmentReopen, EntrySnapshotPinsReadinessAndOutput) {
+    auto schema = std::make_shared<Schema>();
+    auto pk = schema->AddDebugField("pk", DataType::INT64);
+    auto value = schema->AddDebugField("value", DataType::INT64);
+    schema->set_primary_field_id(pk);
+    schema->set_schema_version(100);
+    auto dataset = DataGen(schema, 4);
+    auto segment = CreateSealedWithFieldDataLoaded(schema, dataset);
+    auto* sealed = dynamic_cast<ChunkedSegmentSealedImpl*>(segment.get());
+    ASSERT_NE(sealed, nullptr);
+
+    Plan plan(schema);
+    plan.plan_node_ = std::make_unique<VectorPlanNode>();
+    plan.extra_info_opt_.emplace(schema->get_field_id_bitset_size());
+    plan.extra_info_opt_->add_involved_field(value);
+    auto search = [&](const SegmentReadSnapshotPtr& snapshot) {
+        return sealed->SearchWithSnapshot(snapshot,
+                                          &plan,
+                                          nullptr,
+                                          MAX_TIMESTAMP,
+                                          {},
+                                          0,
+                                          0,
+                                          0,
+                                          /*filter_only=*/true);
+    };
+
+    RetrievePlan projection(schema);
+    projection.field_ids_ = {value};
+    const int64_t offsets[] = {2, 1};
+    auto retrieve = [&](const SegmentReadSnapshotPtr& snapshot) {
+        return sealed->RetrieveWithSnapshot(
+            snapshot, nullptr, &projection, offsets, 2, {});
+    };
+
+    // Replay an admitted request without a lease so publication can proceed.
+    auto pinned = sealed->CaptureReadSnapshot();
+    ASSERT_TRUE(sealed->FieldAccessible(value, pinned));
+    auto expected = retrieve(pinned);
+    ASSERT_EQ(expected->fields_data_size(), 1);
+    sealed->DropFieldData(value);
+
+    auto current = sealed->CaptureReadSnapshot();
+    EXPECT_FALSE(sealed->FieldAccessible(value, current));
+    EXPECT_THROW(search(current), SegcoreError);
+    EXPECT_TRUE(sealed->FieldAccessible(value, pinned));
+    auto result = search(pinned);
+    EXPECT_EQ(result->read_snapshot_, pinned);
+    EXPECT_EQ(result->valid_count_, 4);
+    EXPECT_EQ(retrieve(pinned)->fields_data(0).SerializeAsString(),
+              expected->fields_data(0).SerializeAsString());
+}
+
+TEST(SealedSegmentReopen, PinnedOutputSurvivesFieldRemoval) {
+    auto schema = std::make_shared<Schema>();
+    auto pk = schema->AddDebugField("pk", DataType::INT64);
+    auto value = schema->AddDebugField("value", DataType::INT64, true);
+    auto json = schema->AddDebugField("json", DataType::JSON);
+    schema->set_primary_field_id(pk);
+    schema->set_schema_version(100);
+    auto dataset = DataGen(schema, 4);
+    auto segment = CreateSealedWithFieldDataLoaded(schema, dataset);
+    auto* sealed = dynamic_cast<ChunkedSegmentSealedImpl*>(segment.get());
+    ASSERT_NE(sealed, nullptr);
+
+    auto pinned = sealed->ToPublishedState(sealed->CaptureReadSnapshot());
+    const int64_t offsets[] = {2, 1, 0};
+    const std::vector<std::string> keys = {"int"};
+    auto read_value = [&](int64_t count) {
+        return sealed->bulk_subscript_from_state(
+            pinned, nullptr, value, offsets, count);
+    };
+    auto read_json = [&](int64_t count) {
+        return sealed->bulk_subscript_from_state(
+            pinned, nullptr, json, offsets, count, keys);
+    };
+    auto expected_value = read_value(3);
+    auto expected_json = read_json(3);
+
+    auto next_schema = std::make_shared<Schema>();
+    auto next_pk = next_schema->AddDebugField("pk", DataType::INT64);
+    next_schema->set_primary_field_id(next_pk);
+    next_schema->set_schema_version(200);
+    sealed->Reopen(next_schema);
+    ASSERT_FALSE(sealed->TestGetSchemaSnapshot()->has_field(value));
+    ASSERT_FALSE(sealed->TestGetSchemaSnapshot()->has_field(json));
+
+    EXPECT_EQ(read_value(3)->SerializeAsString(),
+              expected_value->SerializeAsString());
+    EXPECT_EQ(read_json(3)->SerializeAsString(),
+              expected_json->SerializeAsString());
+    EXPECT_EQ(read_value(0)->type(), proto::schema::DataType::Int64);
+    EXPECT_EQ(read_json(0)->type(), proto::schema::DataType::JSON);
+}
+
 TEST(SealedSegmentReopen, DropFieldReopenPublishesSchemaAndLoadInfoTogether) {
     auto old_schema = std::make_shared<Schema>();
     auto pk_id = old_schema->AddDebugField("pk", DataType::INT64);
@@ -4951,17 +5084,16 @@ TEST(SealedSegmentCowState,
 
     auto column_groups = MakeWarmupTestColumnGroups();
     auto reader = std::make_shared<WarmupTestReader>(column_groups);
-    auto column = sealed->TestStageLoadColumnGroupWithReader(
-        column_groups,
-        std::make_shared<milvus_storage::api::Properties>(),
-        /*index=*/0,
-        {vec},
-        segment_load_info,
-        schema,
-        std::move(reader),
-        /*eager_load=*/true);
+    auto columns =
+        sealed->TestStageLoadColumnGroupsWithReader(column_groups,
+                                                    {{0, {vec}}},
+                                                    segment_load_info,
+                                                    schema,
+                                                    std::move(reader),
+                                                    /*eager_load=*/true);
 
-    auto proxy_column = std::dynamic_pointer_cast<ProxyChunkColumn>(column);
+    auto proxy_column =
+        std::dynamic_pointer_cast<ProxyChunkColumn>(columns.front());
     ASSERT_NE(proxy_column, nullptr);
     EXPECT_EQ(proxy_column->TestCacheWarmupPolicy(),
               CacheWarmupPolicy::CacheWarmupPolicy_Disable);
@@ -4997,14 +5129,13 @@ TEST(SealedSegmentCowState,
     std::vector<std::pair<int, std::vector<FieldId>>> tasks = {
         {0, {vec}},
     };
-    auto columns = sealed->TestStageLoadColumnGroupsWithReader(
-        column_groups,
-        std::make_shared<milvus_storage::api::Properties>(),
-        std::move(tasks),
-        segment_load_info,
-        schema,
-        std::move(reader),
-        /*eager_load=*/true);
+    auto columns =
+        sealed->TestStageLoadColumnGroupsWithReader(column_groups,
+                                                    tasks,
+                                                    segment_load_info,
+                                                    schema,
+                                                    std::move(reader),
+                                                    /*eager_load=*/true);
     ASSERT_EQ(columns.size(), 1);
 
     EXPECT_EQ(chunk_reader_calls->load(std::memory_order_relaxed), 0);
@@ -5015,11 +5146,79 @@ TEST(SealedSegmentCowState,
     EXPECT_EQ(estimate_calls->load(std::memory_order_relaxed), 1);
 }
 
+TEST(SealedSegmentCowState, MixedManifestTasksSkipPreopenForOneRegularReader) {
+    LazyColumnGroupConfigGuard lazy_group_guard(true);
+    auto schema = std::make_shared<Schema>();
+    auto value = schema->AddDebugField("value", DataType::INT64);
+    schema->AddField(
+        FieldName("RowID"), RowFieldID, DataType::INT64, false, std::nullopt);
+    auto segment = CreateSealedSegment(
+        schema, nullptr, 1009, SegcoreConfig::default_config());
+    auto* sealed = dynamic_cast<ChunkedSegmentSealedImpl*>(segment.get());
+    ASSERT_NE(sealed, nullptr);
+
+    proto::segcore::SegmentLoadInfo load_proto;
+    load_proto.set_segmentid(1009);
+    load_proto.set_num_of_rows(1);
+    load_proto.set_storageversion(STORAGE_V3);
+    load_proto.set_manifest_path("test-manifest");
+    SegmentLoadInfo load_info(load_proto, schema);
+
+    auto groups = std::make_shared<milvus_storage::api::ColumnGroups>();
+    auto group = std::make_shared<milvus_storage::api::ColumnGroup>();
+    group->columns = {std::to_string(value.get()),
+                      std::to_string(RowFieldID.get())};
+    groups->push_back(std::move(group));
+    auto opens = std::make_shared<std::atomic<int>>(0);
+    auto estimates = std::make_shared<std::atomic<int>>(0);
+    auto reader = std::make_shared<WarmupTestReader>(groups, opens, estimates);
+
+    // A lazy sibling does not compete for the regular reader's footer.
+    // RowID always uses a regular reader, even with warmup disabled.
+    std::vector<std::shared_ptr<ChunkedColumnInterface>> columns;
+    {
+        int submitted = 0;
+        milvus::ThreadPool::SubmitHook hook =
+            [&](milvus::ThreadPool::SubmitPhase phase) {
+                if (phase == milvus::ThreadPool::SubmitPhase::kBeforeEnqueue) {
+                    ++submitted;
+                }
+            };
+        milvus::ThreadPool::SetSubmitHookForTest(&hook);
+        auto reset_hook = folly::makeGuard(
+            [] { milvus::ThreadPool::SetSubmitHookForTest(nullptr); });
+        columns = sealed->TestStageLoadColumnGroupsWithReader(
+            groups,
+            {{0, {value}}, {0, {RowFieldID}}},
+            load_info,
+            schema,
+            std::move(reader),
+            /*eager_load=*/false);
+        EXPECT_EQ(submitted, 2);
+    }
+    ASSERT_EQ(columns.size(), 2);
+    auto lazy = std::dynamic_pointer_cast<ProxyChunkColumn>(columns[0]);
+    auto regular = std::dynamic_pointer_cast<ProxyChunkColumn>(columns[1]);
+    ASSERT_NE(lazy, nullptr);
+    ASSERT_NE(regular, nullptr);
+    EXPECT_TRUE(lazy->IsLazy());
+    EXPECT_FALSE(lazy->IsMaterialized());
+    EXPECT_FALSE(regular->IsLazy());
+    EXPECT_TRUE(regular->IsMaterialized());
+    EXPECT_EQ(opens->load(), 1);
+    EXPECT_EQ(estimates->load(), 1);
+
+    EXPECT_EQ(lazy->DataByteSize(), 1);
+    EXPECT_EQ(opens->load(), 2);
+    EXPECT_EQ(estimates->load(), 1);
+}
+
 TEST(SealedSegmentCowState, StagedManifestTasksShareColumnGroupSizeEstimate) {
     LazyColumnGroupConfigGuard lazy_group_guard(false);
     auto schema = std::make_shared<Schema>();
     auto first = schema->AddDebugField("first", DataType::INT64);
     auto second = schema->AddDebugField("second", DataType::INT64);
+    auto single = schema->AddDebugField("single", DataType::INT64);
 
     auto segment = CreateSealedSegment(
         schema, nullptr, 1008, SegcoreConfig::default_config());
@@ -5038,27 +5237,50 @@ TEST(SealedSegmentCowState, StagedManifestTasksShareColumnGroupSizeEstimate) {
     column_group->columns = {std::to_string(first.get()),
                              std::to_string(second.get())};
     column_groups->push_back(std::move(column_group));
+    auto single_group = std::make_shared<milvus_storage::api::ColumnGroup>();
+    single_group->columns = {std::to_string(single.get())};
+    column_groups->push_back(std::move(single_group));
 
     auto chunk_reader_calls = std::make_shared<std::atomic<int>>(0);
     auto estimate_calls = std::make_shared<std::atomic<int>>(0);
-    auto reader = std::make_shared<WarmupTestReader>(
+    auto reader = std::make_shared<ConcurrentGroupReader>(
         column_groups, chunk_reader_calls, estimate_calls);
     std::vector<std::pair<int, std::vector<FieldId>>> tasks = {
         {0, {first}},
+        {1, {single}},
         {0, {second}},
     };
-    auto columns = sealed->TestStageLoadColumnGroupsWithReader(
-        column_groups,
-        std::make_shared<milvus_storage::api::Properties>(),
-        std::move(tasks),
-        segment_load_info,
-        schema,
-        std::move(reader),
-        /*eager_load=*/false);
-
-    ASSERT_EQ(columns.size(), 2);
-    EXPECT_EQ(chunk_reader_calls->load(std::memory_order_relaxed), 2);
-    EXPECT_EQ(estimate_calls->load(std::memory_order_relaxed), 1);
+    std::vector<std::shared_ptr<ChunkedColumnInterface>> columns;
+    {
+        // One reader per group must be ready when the first projection
+        // is submitted. Size estimation stays in the projection workers.
+        int submitted = 0;
+        milvus::ThreadPool::SubmitHook hook =
+            [&](milvus::ThreadPool::SubmitPhase phase) {
+                if (phase == milvus::ThreadPool::SubmitPhase::kBeforeEnqueue &&
+                    submitted++ == 2) {
+                    EXPECT_EQ(chunk_reader_calls->load(), 2);
+                    EXPECT_EQ(estimate_calls->load(), 0);
+                }
+            };
+        milvus::ThreadPool::SetSubmitHookForTest(&hook);
+        auto reset_hook = folly::makeGuard(
+            [] { milvus::ThreadPool::SetSubmitHookForTest(nullptr); });
+        columns =
+            sealed->TestStageLoadColumnGroupsWithReader(column_groups,
+                                                        tasks,
+                                                        segment_load_info,
+                                                        schema,
+                                                        std::move(reader),
+                                                        /*eager_load=*/false);
+        EXPECT_EQ(submitted, 5);
+    }
+    ASSERT_EQ(columns.size(), 3);
+    EXPECT_EQ(chunk_reader_calls->load(), 3);
+    EXPECT_EQ(estimate_calls->load(), 2);
+    EXPECT_EQ(columns[0]->DataByteSize(), 1);
+    EXPECT_EQ(columns[1]->DataByteSize(), 1);
+    EXPECT_EQ(columns[2]->DataByteSize(), 2);
 
     SegcoreConfig::default_config().set_lazy_column_group_enabled(true);
     for (bool concurrent : {false, true}) {
@@ -5070,7 +5292,6 @@ TEST(SealedSegmentCowState, StagedManifestTasksShareColumnGroupSizeEstimate) {
         std::weak_ptr<WarmupTestReader> captured_reader = lazy_reader;
         columns = sealed->TestStageLoadColumnGroupsWithReader(
             column_groups,
-            std::make_shared<milvus_storage::api::Properties>(),
             {{0, {first}}, {0, {second}}},
             segment_load_info,
             schema,
@@ -5308,9 +5529,9 @@ TEST(SealedSegmentCowState,
                 final_delta,
                 [&] {
                     auto published = sealed->TestGetPublishedStateSnapshot();
-                    ASSERT_EQ(
-                        published->runtime->vector_indexings.at(vec)->indexing_,
-                        published_cache_index);
+                    ASSERT_EQ(published->runtime->vector_indexings.at(vec)
+                                  ->indexing_.Peek(),
+                              published_cache_index);
                     EXPECT_FALSE(
                         published_warmup_token.isCancellationRequested());
                     if (fail_before_publish) {
@@ -5329,14 +5550,16 @@ TEST(SealedSegmentCowState,
     stage_replacement(true);
     EXPECT_FALSE(published_warmup_token.isCancellationRequested());
     auto after_rollback = sealed->TestGetPublishedStateSnapshot();
-    ASSERT_EQ(after_rollback->runtime->vector_indexings.at(vec)->indexing_,
-              published_cache_index);
+    ASSERT_EQ(
+        after_rollback->runtime->vector_indexings.at(vec)->indexing_.Peek(),
+        published_cache_index);
 
     stage_replacement(false);
     EXPECT_TRUE(published_warmup_token.isCancellationRequested());
     auto after_publish = sealed->TestGetPublishedStateSnapshot();
-    ASSERT_NE(after_publish->runtime->vector_indexings.at(vec)->indexing_,
-              published_cache_index);
+    ASSERT_NE(
+        after_publish->runtime->vector_indexings.at(vec)->indexing_.Peek(),
+        published_cache_index);
 }
 
 TEST(SealedSegmentCowState, ReplaceScalarIndexStagesRuntimeUntilFinalPublish) {
@@ -5368,12 +5591,12 @@ TEST(SealedSegmentCowState, ReplaceScalarIndexStagesRuntimeUntilFinalPublish) {
     ASSERT_NE(before->runtime, nullptr);
     ASSERT_TRUE(before->runtime->scalar_indexings.count(payload) > 0);
     auto published_before_replace =
-        before->runtime->scalar_indexings.at(payload);
+        before->runtime->scalar_indexings.at(payload).Peek();
     ASSERT_EQ(published_before_replace, first_cache_index);
 
     auto runtime = sealed->TestCloneMutableRuntimeResourceState();
     ASSERT_TRUE(runtime->scalar_indexings.count(payload) > 0);
-    auto stale_runtime_index = runtime->scalar_indexings.at(payload);
+    auto stale_runtime_index = runtime->scalar_indexings.at(payload).Peek();
     ASSERT_EQ(stale_runtime_index, first_cache_index);
 
     LoadIndexInfo replacement_index;
@@ -5391,7 +5614,7 @@ TEST(SealedSegmentCowState, ReplaceScalarIndexStagesRuntimeUntilFinalPublish) {
 
     ASSERT_TRUE(runtime->scalar_indexings.count(payload) > 0);
     EXPECT_EQ(runtime->scalar_indexings.size(), 1);
-    auto updated_runtime_index = runtime->scalar_indexings.at(payload);
+    auto updated_runtime_index = runtime->scalar_indexings.at(payload).Peek();
     EXPECT_EQ(updated_runtime_index, replacement_cache_index);
     EXPECT_NE(updated_runtime_index, stale_runtime_index);
 
@@ -5399,7 +5622,7 @@ TEST(SealedSegmentCowState, ReplaceScalarIndexStagesRuntimeUntilFinalPublish) {
     ASSERT_NE(staged_only, nullptr);
     ASSERT_NE(staged_only->runtime, nullptr);
     ASSERT_TRUE(staged_only->runtime->scalar_indexings.count(payload) > 0);
-    EXPECT_EQ(staged_only->runtime->scalar_indexings.at(payload),
+    EXPECT_EQ(staged_only->runtime->scalar_indexings.at(payload).Peek(),
               first_cache_index);
 
     ChunkedSegmentSealedImpl::StateDelta delta;
@@ -5413,7 +5636,8 @@ TEST(SealedSegmentCowState, ReplaceScalarIndexStagesRuntimeUntilFinalPublish) {
     ASSERT_NE(next->runtime, nullptr);
     EXPECT_EQ(next->runtime->scalar_indexings.size(), 1);
     ASSERT_TRUE(next->runtime->scalar_indexings.count(payload) > 0);
-    auto published_runtime_index = next->runtime->scalar_indexings.at(payload);
+    auto published_runtime_index =
+        next->runtime->scalar_indexings.at(payload).Peek();
     EXPECT_EQ(published_runtime_index, replacement_cache_index);
     EXPECT_NE(published_runtime_index, stale_runtime_index);
     EXPECT_EQ(next->runtime->ngram_fields.count(payload), 0);
@@ -5614,7 +5838,8 @@ TEST(SealedSegmentCowState, JsonIndexStagesAndFollowsSnapshotLifetime) {
 
     auto published = sealed->TestGetPublishedStateSnapshot();
     ASSERT_EQ(published->runtime->json_indices.size(), 1);
-    EXPECT_EQ(published->runtime->json_indices.front().index, loaded_index);
+    EXPECT_EQ(published->runtime->json_indices.front().index.Peek(),
+              loaded_index);
     EXPECT_TRUE(sealed->HasJsonIndex(json));
 }
 
@@ -5640,9 +5865,7 @@ TEST(SealedSegmentCowState, JsonIndexReplaceScalarWithNgramErasesScalarPath) {
              is_ngram ? index::NGRAM_INDEX_TYPE : index::INVERTED_INDEX_TYPE},
             {JSON_PATH, std::move(path)},
         };
-        if (!is_ngram) {
-            info.index_params[JSON_CAST_TYPE] = "DOUBLE";
-        }
+        info.index_params[JSON_CAST_TYPE] = is_ngram ? "VARCHAR" : "DOUBLE";
         auto indexing =
             GenScalarIndexing<int64_t>(values.size(), values.data());
         info.cache_index =
@@ -5688,10 +5911,11 @@ TEST(SealedSegmentCowState, JsonIndexReplaceScalarWithNgramErasesScalarPath) {
         [&] {
             ASSERT_EQ(runtime->json_indices.size(), 1);
             EXPECT_EQ(runtime->json_indices.front().nested_path, "b");
-            EXPECT_EQ(runtime->json_indices.front().index, sibling_index);
+            EXPECT_EQ(runtime->json_indices.front().index.Peek(),
+                      sibling_index);
             ASSERT_EQ(runtime->ngram_indexings.count(json), 1);
             ASSERT_EQ(runtime->ngram_indexings.at(json).count("a"), 1);
-            EXPECT_EQ(runtime->ngram_indexings.at(json).at("a"),
+            EXPECT_EQ(runtime->ngram_indexings.at(json).at("a").Peek(),
                       replacement_index);
             EXPECT_TRUE(GetFieldBit(staged->index_ready_bitset, json));
 
@@ -5702,9 +5926,10 @@ TEST(SealedSegmentCowState, JsonIndexReplaceScalarWithNgramErasesScalarPath) {
     auto published = sealed->TestGetPublishedStateSnapshot();
     ASSERT_EQ(published->runtime->json_indices.size(), 1);
     EXPECT_EQ(published->runtime->json_indices.front().nested_path, "b");
-    EXPECT_EQ(published->runtime->json_indices.front().index, sibling_index);
+    EXPECT_EQ(published->runtime->json_indices.front().index.Peek(),
+              sibling_index);
     ASSERT_EQ(published->runtime->ngram_indexings.count(json), 1);
-    EXPECT_EQ(published->runtime->ngram_indexings.at(json).at("a"),
+    EXPECT_EQ(published->runtime->ngram_indexings.at(json).at("a").Peek(),
               replacement_index);
     EXPECT_TRUE(GetFieldBit(published->index_ready_bitset, json));
 
@@ -5714,7 +5939,7 @@ TEST(SealedSegmentCowState, JsonIndexReplaceScalarWithNgramErasesScalarPath) {
         current->runtime->json_indices.end(),
         [](const auto& index) { return index.nested_path == "a"; });
     ASSERT_NE(old_path, current->runtime->json_indices.end());
-    EXPECT_EQ(old_path->index, original_index);
+    EXPECT_EQ(old_path->index.Peek(), original_index);
 }
 
 TEST(SealedSegmentCowState, JsonIndexReplaceNgramWithScalarErasesNgramPath) {
@@ -5739,9 +5964,7 @@ TEST(SealedSegmentCowState, JsonIndexReplaceNgramWithScalarErasesNgramPath) {
              is_ngram ? index::NGRAM_INDEX_TYPE : index::INVERTED_INDEX_TYPE},
             {JSON_PATH, std::move(path)},
         };
-        if (!is_ngram) {
-            info.index_params[JSON_CAST_TYPE] = "DOUBLE";
-        }
+        info.index_params[JSON_CAST_TYPE] = is_ngram ? "VARCHAR" : "DOUBLE";
         auto indexing =
             GenScalarIndexing<int64_t>(values.size(), values.data());
         info.cache_index =
@@ -5760,7 +5983,7 @@ TEST(SealedSegmentCowState, JsonIndexReplaceNgramWithScalarErasesNgramPath) {
     auto current = sealed->TestGetPublishedStateSnapshot();
     ASSERT_EQ(current->runtime->json_indices.size(), 1);
     ASSERT_EQ(current->runtime->ngram_indexings.count(json), 1);
-    EXPECT_EQ(current->runtime->ngram_indexings.at(json).at("a"),
+    EXPECT_EQ(current->runtime->ngram_indexings.at(json).at("a").Peek(),
               original_index);
     EXPECT_TRUE(GetFieldBit(current->index_ready_bitset, json));
 
@@ -5794,11 +6017,11 @@ TEST(SealedSegmentCowState, JsonIndexReplaceNgramWithScalarErasesNgramPath) {
                 runtime->json_indices.end(),
                 [](const auto& index) { return index.nested_path == "a"; });
             ASSERT_NE(replacement_path, runtime->json_indices.end());
-            EXPECT_EQ(replacement_path->index, replacement_index);
+            EXPECT_EQ(replacement_path->index.Peek(), replacement_index);
             EXPECT_FALSE(GetFieldBit(staged->index_ready_bitset, json));
 
             ASSERT_EQ(current->runtime->ngram_indexings.count(json), 1);
-            EXPECT_EQ(current->runtime->ngram_indexings.at(json).at("a"),
+            EXPECT_EQ(current->runtime->ngram_indexings.at(json).at("a").Peek(),
                       original_index);
         });
 
@@ -5810,17 +6033,17 @@ TEST(SealedSegmentCowState, JsonIndexReplaceNgramWithScalarErasesNgramPath) {
         published->runtime->json_indices.end(),
         [](const auto& index) { return index.nested_path == "b"; });
     ASSERT_NE(sibling_path, published->runtime->json_indices.end());
-    EXPECT_EQ(sibling_path->index, sibling_index);
+    EXPECT_EQ(sibling_path->index.Peek(), sibling_index);
     auto replacement_path = std::find_if(
         published->runtime->json_indices.begin(),
         published->runtime->json_indices.end(),
         [](const auto& index) { return index.nested_path == "a"; });
     ASSERT_NE(replacement_path, published->runtime->json_indices.end());
-    EXPECT_EQ(replacement_path->index, replacement_index);
+    EXPECT_EQ(replacement_path->index.Peek(), replacement_index);
     EXPECT_FALSE(GetFieldBit(published->index_ready_bitset, json));
 
     ASSERT_EQ(current->runtime->ngram_indexings.count(json), 1);
-    EXPECT_EQ(current->runtime->ngram_indexings.at(json).at("a"),
+    EXPECT_EQ(current->runtime->ngram_indexings.at(json).at("a").Peek(),
               original_index);
 }
 

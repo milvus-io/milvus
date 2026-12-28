@@ -132,7 +132,7 @@ SearchOnSealedIndex(const Schema& schema,
     }
 
     dataset->SetIsSparse(is_sparse);
-    auto accessor = SemiInlineGet(entry.indexing_->PinCells(op_context, {0}));
+    auto accessor = entry.indexing_.Pin(op_context);
     auto vec_index =
         dynamic_cast<index::VectorIndex*>(accessor->get_cell_of(0));
 

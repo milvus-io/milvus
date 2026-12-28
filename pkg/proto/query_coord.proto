@@ -142,9 +142,15 @@ service QueryNode {
     }
     rpc Search(SearchRequest) returns (internal.SearchResults) {
     }
+    rpc SearchStream(stream SearchStreamRequest) returns (stream internal.SearchResults) {
+    }
     rpc SearchSegments(SearchRequest) returns (internal.SearchResults) {
     }
+    rpc SearchSegmentsStream(stream SearchStreamRequest) returns (stream internal.SearchResults) {
+    }
     rpc Query(QueryRequest) returns (internal.RetrieveResults) {
+    }
+    rpc QueryReduceStream(stream QueryReduceStreamRequest) returns (stream internal.RetrieveResults) {
     }
     rpc QueryStream(QueryRequest) returns (stream internal.RetrieveResults) {
     }
@@ -545,12 +551,24 @@ message SearchRequest {
     bool enable_expr_cache = 8;
 }
 
+message SearchStreamRequest {
+    SearchRequest request = 1;
+    int32 chunk_bytes = 2;
+}
+
 message QueryRequest {
     internal.RetrieveRequest req = 1;
     repeated string dml_channels = 2;
     repeated int64 segmentIDs = 3;
     bool from_shard_leader = 4;
     DataScope scope = 5;  // All, Streaming, Historical
+}
+
+// Separate from QueryStream, which delivers unordered delete-scan results.
+message QueryReduceStreamRequest {
+    QueryRequest request = 1;
+    int32 chunk_bytes = 2;
+    bool worker = 3;
 }
 
 message SyncReplicaSegmentsRequest {

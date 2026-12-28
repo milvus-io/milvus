@@ -3,12 +3,14 @@ package storage
 import (
 	"bytes"
 	"context"
+	"slices"
 	"strconv"
 	"time"
 
 	"github.com/apache/arrow/go/v17/arrow"
 	"github.com/apache/arrow/go/v17/arrow/array"
 	"github.com/apache/arrow/go/v17/arrow/memory"
+	"github.com/apache/arrow/go/v17/arrow/memory/mallocator"
 	"github.com/apache/arrow/go/v17/parquet"
 	"github.com/apache/arrow/go/v17/parquet/file"
 	"github.com/apache/arrow/go/v17/parquet/pqarrow"
@@ -22,10 +24,11 @@ import (
 
 // PayloadReader reads data from payload
 type PayloadReader struct {
-	reader   *file.Reader
-	colType  schemapb.DataType
-	numRows  int64
-	nullable bool
+	reader        *file.Reader
+	deletePayload []byte
+	colType       schemapb.DataType
+	numRows       int64
+	nullable      bool
 	// For VectorArray type
 	elementType schemapb.DataType
 	// For VectorArray type
@@ -578,8 +581,64 @@ func (r *PayloadReader) GetByteArrayDataSet() (*DataSet[parquet.ByteArray, *file
 	return NewDataSet[parquet.ByteArray, *file.ByteArrayColumnChunkReader](r.reader, 0, r.numRows), nil
 }
 
+// A V1 JSON delete has one string column. Its decoder copies each value
+// into the Arrow batch before advancing to the next Parquet page. Keep the
+// scratch page local to this scan. Dictionary values can span many pages.
+type deletePageAllocator struct {
+	memory.GoAllocator
+	page []byte
+}
+
+func (a *deletePageAllocator) Allocate(size int) []byte {
+	page := a.page
+	a.page = nil
+	if cap(page) < size {
+		return a.GoAllocator.Allocate(size)
+	}
+	clear(page[:size])
+	return page[:size]
+}
+
+func (a *deletePageAllocator) Free(page []byte) {
+	a.page = page
+}
+
+func (r *PayloadReader) deleteRecordReader() (*file.Reader, error) {
+	meta := r.reader.MetaData()
+	for i := 0; i < r.reader.NumRowGroups(); i++ {
+		group := meta.RowGroup(i)
+		if group.NumColumns() != 1 {
+			return r.reader, nil
+		}
+		column, err := group.ColumnChunk(0)
+		if err != nil {
+			return nil, err
+		}
+		// The dictionary page offset is optional. A dictionary decoder can
+		// still reference that page while reading the following data pages.
+		encodings := column.Encodings()
+		if column.HasDictionaryPage() || slices.Contains(encodings, parquet.Encodings.RLEDict) ||
+			slices.Contains(encodings, parquet.Encodings.PlainDict) {
+			return r.reader, nil
+		}
+	}
+	return file.NewParquetReader(bytes.NewReader(r.deletePayload), file.WithMetadata(meta),
+		file.WithReadProps(parquet.NewReaderProperties(&deletePageAllocator{})))
+}
+
 func (r *PayloadReader) GetArrowRecordReader() (pqarrow.RecordReader, error) {
-	arrowReader, err := pqarrow.NewFileReader(r.reader, pqarrow.ArrowReadProperties{BatchSize: 1024}, memory.DefaultAllocator)
+	reader := r.reader
+	alloc := memory.DefaultAllocator
+	if r.deletePayload != nil {
+		var err error
+		reader, err = r.deleteRecordReader()
+		if err != nil {
+			return nil, err
+		}
+		// Arrow strings are owned by the batch and may outlive a page.
+		alloc = mallocator.NewMallocator()
+	}
+	arrowReader, err := pqarrow.NewFileReader(reader, pqarrow.ArrowReadProperties{BatchSize: 1024}, alloc)
 	if err != nil {
 		return nil, err
 	}

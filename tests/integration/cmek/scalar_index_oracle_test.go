@@ -18,6 +18,7 @@ package cmek
 
 import (
 	"fmt"
+	"time"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
@@ -79,6 +80,41 @@ func int64RangeCell(name, indexType string) scalarCell {
 		},
 		expr:  func(field string) string { return fmt.Sprintf("%s >= 4 && %s < 8", field, field) },
 		match: func(i int) bool { return i%16 >= 4 && i%16 < 8 },
+	}
+}
+
+func arrayBitmapCell() scalarCell {
+	return scalarCell{
+		name: "array_bitmap", indexType: "BITMAP", dataType: schemapb.DataType_Array,
+		data: func(field string, rows int) *schemapb.FieldData {
+			data := deterministicArrayField(field, schemapb.DataType_Int64, rows)
+			for i, row := range data.GetScalars().GetArrayData().GetData() {
+				row.GetLongData().Data = []int64{int64(i % 16), int64((i + 1) % 16)}
+			}
+			return data
+		},
+		expr:  func(field string) string { return fmt.Sprintf("array_contains(%s, 7)", field) },
+		match: func(i int) bool { return i%16 == 6 || i%16 == 7 },
+	}
+}
+
+func timestamptzCell() scalarCell {
+	return scalarCell{
+		name: "timestamptz", indexType: "STL_SORT", dataType: schemapb.DataType_Timestamptz,
+		data: func(field string, rows int) *schemapb.FieldData {
+			base := time.Date(2025, time.January, 1, 8, 0, 0, 0, time.FixedZone("UTC+8", 8*3600))
+			values := make([]string, rows)
+			for i := range values {
+				values[i] = base.Add(time.Duration(i%24) * time.Hour).Format(time.RFC3339)
+			}
+			data := stringFieldData(field, values)
+			data.Type = schemapb.DataType_Timestamptz
+			return data
+		},
+		expr: func(field string) string {
+			return fmt.Sprintf("%s >= ISO '2025-01-01T03:00:00Z' && %s < ISO '2025-01-01T07:00:00Z'", field, field)
+		},
+		match: func(i int) bool { return i%24 >= 3 && i%24 < 7 },
 	}
 }
 

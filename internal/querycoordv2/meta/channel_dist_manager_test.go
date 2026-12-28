@@ -535,3 +535,52 @@ func TestGetChannelDistJSON(t *testing.T) {
 	views = manager.GetLeaderView(300)
 	assert.Len(t, views, 0)
 }
+
+func TestChannelDistManager_ServiceableTransitions(t *testing.T) {
+	makeChannel := func(collID int64, name string, nodeID int64, serviceable bool) *DmChannel {
+		return &DmChannel{
+			VchannelInfo: &datapb.VchannelInfo{
+				CollectionID: collID,
+				ChannelName:  name,
+			},
+			Node: nodeID,
+			View: &LeaderView{
+				ID:           nodeID,
+				CollectionID: collID,
+				Channel:      name,
+				Status:       &querypb.LeaderViewStatus{Serviceable: serviceable},
+			},
+		}
+	}
+
+	manager := NewChannelDistManager(session.NewNodeManager())
+
+	// Initial insert of serviceable channels reports both.
+	changed := manager.Update(1,
+		makeChannel(100, "ch-1", 1, true),
+		makeChannel(200, "ch-2", 1, true),
+	)
+	assert.Len(t, changed, 2)
+
+	// Patch reporting true -> false returns the degraded channel.
+	changed = manager.Patch(1, []*DmChannel{
+		makeChannel(100, "ch-1", 1, false),
+	}, nil)
+	assert.Len(t, changed, 1)
+	assert.Equal(t, "ch-1", changed[0].GetChannelName())
+
+	// Patch reporting false -> true and true -> false both return changed channels.
+	changed = manager.Patch(1, []*DmChannel{
+		makeChannel(100, "ch-1", 1, true),
+		makeChannel(200, "ch-2", 1, false),
+	}, nil)
+	assert.Len(t, changed, 2)
+
+	// Full Update reporting true -> false also returns the degraded channel.
+	changed = manager.Update(1,
+		makeChannel(100, "ch-1", 1, false),
+		makeChannel(200, "ch-2", 1, false),
+	)
+	assert.Len(t, changed, 1)
+	assert.Equal(t, "ch-1", changed[0].GetChannelName())
+}

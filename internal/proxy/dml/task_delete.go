@@ -279,7 +279,10 @@ type DeleteRunner struct {
 	msgID int64
 	ts    uint64
 	lb    shardclient.LBPolicy
-	count atomic.Int64
+	// mixCoord confirms the load state of a partition that a delegator reported
+	// as not loaded, see shardclient.MarkPartitionNotLoaded. May be nil.
+	mixCoord types.MixCoordClient
+	count    atomic.Int64
 
 	// task queue
 	queue *scheduler.DmTaskQueue
@@ -292,7 +295,7 @@ type DeleteRunner struct {
 }
 
 // NewDeleteRunner constructs a delete runner with explicit dependencies.
-func NewDeleteRunner(request *milvuspb.DeleteRequest, metaCache Cache, idAllocator allocator.Interface, tsoAllocatorIns tsoAllocator, chMgr channelmgr.ChannelsMgr, queue *scheduler.DmTaskQueue, lb shardclient.LBPolicy, limiter types.Limiter) *DeleteRunner {
+func NewDeleteRunner(request *milvuspb.DeleteRequest, metaCache Cache, idAllocator allocator.Interface, tsoAllocatorIns tsoAllocator, chMgr channelmgr.ChannelsMgr, queue *scheduler.DmTaskQueue, lb shardclient.LBPolicy, mixCoord types.MixCoordClient, limiter types.Limiter) *DeleteRunner {
 	return &DeleteRunner{
 		req:             request,
 		metaCache:       metaCache,
@@ -301,6 +304,7 @@ func NewDeleteRunner(request *milvuspb.DeleteRequest, metaCache Cache, idAllocat
 		chMgr:           chMgr,
 		queue:           queue,
 		lb:              lb,
+		mixCoord:        mixCoord,
 		limiter:         limiter,
 	}
 }
@@ -374,7 +378,10 @@ func (dr *DeleteRunner) Init(ctx context.Context) error {
 	}
 
 	colTimezone := dql.GetColTimezone(colInfo)
-	visitorArgs := &planparserv2.ParserVisitorArgs{Timezone: colTimezone}
+	visitorArgs := &planparserv2.ParserVisitorArgs{
+		Timezone:                      colTimezone,
+		DisallowApproximateMembership: true,
+	}
 
 	parseDeletePlan := func(expr string) (*planpb.PlanNode, error) {
 		start := time.Now()
@@ -402,8 +409,7 @@ func (dr *DeleteRunner) Init(ctx context.Context) error {
 	// 20260707-bloom-filter-expression). Exact Roaring/MRB1 kinds are
 	// allowed; anything whose kind cannot be proven exact is rejected.
 	if planparserv2.PlanContainsMembershipFilterUnsafeForDelete(dr.plan) {
-		return merr.WrapErrAsInputError(merr.WrapErrParameterInvalidMsg(
-			"membership_match with an approximate bloom filter blob cannot be used in delete expressions"))
+		return merr.WrapErrAsInputError(planparserv2.ErrApproximateMembershipUnsafeForDelete())
 	}
 
 	dr.plan.Namespace = dql.NamespaceForPlan(dr.schema.CollectionSchema, dr.req.Namespace)
@@ -632,7 +638,7 @@ func (dr *DeleteRunner) receiveQueryResult(ctx, queryCtx context.Context, client
 		err = merr.Error(result.GetStatus())
 		if err != nil {
 			mlog.Warn(ctx, "query stream for delete get error status", mlog.Int64("msgID", dr.msgID), mlog.Err(err))
-			return err
+			return shardclient.MarkPartitionNotLoaded(ctx, dr.mixCoord, dr.collectionID, dr.partitionIDs, err)
 		}
 
 		if dr.limiter != nil {

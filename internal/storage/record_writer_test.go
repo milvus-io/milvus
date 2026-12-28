@@ -22,11 +22,13 @@ import (
 	"github.com/apache/arrow/go/v17/arrow"
 	"github.com/apache/arrow/go/v17/arrow/array"
 	"github.com/apache/arrow/go/v17/arrow/memory"
+	"github.com/apache/arrow/go/v17/parquet/file"
 	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
+	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
@@ -36,6 +38,28 @@ import (
 // appended field. toWriterRecord must narrow the record to the writer's column
 // set instead of passing the over-wide record straight to the FFI writer
 // (which crashed loon_writer_write on the column-count mismatch).
+func TestPackedDeltalogFieldNames(t *testing.T) {
+	cfg := &indexpb.StorageConfig{StorageType: "local", RootPath: t.TempDir()}
+	path := cfg.RootPath + "/delta.parquet"
+	writer, err := NewDeltalogWriter(t.Context(), 1, 2, 3, 4, schemapb.DataType_Int64, path,
+		WithVersion(StorageV2), WithStorageConfig(cfg))
+	require.NoError(t, err)
+	record, _, _, err := BuildDeleteRecord([]PrimaryKey{NewInt64PrimaryKey(42)}, []Timestamp{100})
+	require.NoError(t, err)
+	defer record.Release()
+	require.NoError(t, writer.Write(record))
+	require.NoError(t, writer.Close())
+
+	// Inspect the physical names directly. The packed reader also accepts older unnamed columns.
+	reader, err := file.OpenParquetFile(path, false)
+	require.NoError(t, err)
+	defer reader.Close()
+	schema := reader.MetaData().Schema
+	require.Equal(t, 2, schema.NumColumns())
+	require.Equal(t, "0", schema.Column(0).Name())
+	require.Equal(t, "1", schema.Column(1).Name())
+}
+
 func TestToWriterRecordProjectsOverWideRecord(t *testing.T) {
 	// Writer schema: only the appended field 103.
 	writerSchema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{

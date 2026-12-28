@@ -26,6 +26,7 @@
 #include "common/CGoCatch.h"
 #include "common/EasyAssert.h"
 #include "common/FieldMeta.h"
+#include "common/LoadSchedulingPriority.h"
 #include "common/SystemProperty.h"
 #include "common/Types.h"
 #include "common/Utils.h"
@@ -256,11 +257,14 @@ FillRetrieveFieldsOrdered(CSegmentInterface* segments,
 
             auto dynamic_field_id = plan->schema_->get_dynamic_field_id();
 
-            auto materialize_segment = [&](RetrieveSegmentFields&
+            auto materialize_segment = [&,
+                                        sequence =
+                                            milvus::OpContext{}.sequence_id](
+                                           RetrieveSegmentFields&
                                                materialized) {
-                milvus::OpContext op_ctx(cancel_token);
+                milvus::OpContext op_ctx(cancel_token, sequence);
                 op_ctx.runtime_load_priority =
-                    milvus::proto::common::LoadPriority::HIGH;
+                    milvus::LoadSchedulingPriority::Urgent;
                 auto read_lease =
                     AcquireSegmentReadLease(materialized.segment, cancel_token);
                 // Capture the request-scoped read snapshot once per segment so

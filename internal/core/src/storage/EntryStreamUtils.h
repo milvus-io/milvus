@@ -17,6 +17,8 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
+#include <map>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
@@ -31,6 +33,7 @@
 #include "common/Common.h"
 #include "common/EasyAssert.h"
 #include "folly/CancellationToken.h"
+#include "folly/ScopeGuard.h"
 #include "storage/LoadOverheadController.h"
 #include "storage/ThreadPools.h"
 
@@ -97,39 +100,53 @@ class TransientMemoryBudget {
     /// thread has no inflight tasks (no risk of deadlock with channel pop).
     void
     Acquire(size_t bytes) {
-        std::unique_lock<std::mutex> lock(mu_);
-        cv_.wait(lock, [this, bytes] { return CanAcquireLocked(bytes); });
-        inflight_bytes_ += bytes;
+        AcquireUntil(bytes, folly::CancellationToken{});
     }
 
-    /// Block until enough budget is available, or cancellation is requested.
-    /// Returning false means no budget was acquired and the caller should stop
-    /// its work.
     bool
-    AcquireUntil(size_t bytes,
-                 const folly::CancellationToken& cancellation_token) {
-        folly::CancellationCallback cancel_callback(
-            cancellation_token, [this]() noexcept {
-                // Pair with wait(lock, predicate) to avoid losing a cancel
-                // notification between predicate check and wait.
-                std::lock_guard<std::mutex> lock(mu_);
-                cv_.notify_all();
-            });
-
-        bool acquired = false;
+    AcquireUntil(size_t bytes, const folly::CancellationToken& token) {
         {
-            std::unique_lock<std::mutex> lock(mu_);
-            cv_.wait(lock, [this, bytes, &cancellation_token] {
-                return cancellation_token.isCancellationRequested() ||
-                       CanAcquireLocked(bytes);
-            });
-            if (!cancellation_token.isCancellationRequested()) {
+            std::lock_guard lock(mu_);
+            if (token.isCancellationRequested()) {
+                return false;
+            }
+            if (!HasWaiters() && CanAcquireLocked(bytes)) {
                 inflight_bytes_ += bytes;
-                acquired = true;
+                return true;
             }
         }
 
-        return acquired;
+        // A callback can run inline on registration and waits for completion
+        // on destruction. Both operations must happen outside mu_.
+        Waiter waiter{bytes};
+        folly::CancellationCallback callback(token, [&]() noexcept {
+            std::lock_guard guard(mu_);
+            waiter.cv.notify_one();
+        });
+        auto key = CurrentLoadSchedulingKey();
+        std::unique_lock wait_lock(mu_);
+        auto index = static_cast<size_t>(key.priority);
+        auto& queue = pending_[index];
+        auto it = queue.emplace(
+            key.sequence ? key.sequence : OpContext{}.sequence_id, &waiter);
+        auto cleanup = folly::makeGuard([&] {
+            queue.erase(it);
+            if (!HasWaiters()) {
+                round_ = {};
+            }
+            WakeNext();
+        });
+        waiter.cv.wait(wait_lock, [&] {
+            return token.isCancellationRequested() ||
+                   (it == queue.begin() && NextClass() == index &&
+                    CanAcquireLocked(bytes));
+        });
+        if (token.isCancellationRequested()) {
+            return false;
+        }
+        round_.Consume(index);
+        inflight_bytes_ += bytes;
+        return true;
     }
 
     /// Try to claim budget. Returns true if under budget.
@@ -137,7 +154,8 @@ class TransientMemoryBudget {
     bool
     TryAcquire(size_t bytes) {
         std::lock_guard<std::mutex> lock(mu_);
-        if (CanAcquireLocked(bytes)) {
+        // Refill must never block or bypass a queued reservation.
+        if (!HasWaiters() && CanAcquireLocked(bytes)) {
             inflight_bytes_ += bytes;
             return true;
         }
@@ -154,8 +172,8 @@ class TransientMemoryBudget {
                        bytes,
                        inflight_bytes_);
             inflight_bytes_ -= bytes;
+            WakeNext();
         }
-        cv_.notify_all();
     }
 
     size_t
@@ -177,19 +195,22 @@ class TransientMemoryBudget {
         {
             std::lock_guard<std::mutex> lock(mu_);
             capacity_bytes_ = bytes;
+            WakeNext();
         }
         if (!expanding) {
             overhead_controller.UpdateBudgetBytes(bytes);
         }
-        cv_.notify_all();
     }
 
     void
     NotifyCapacityUpdated() {
-        cv_.notify_all();
+        std::lock_guard lock(mu_);
+        WakeNext();
     }
 
  private:
+    friend struct TransientMemoryBudgetTestAccess;
+
     TransientMemoryBudget() = default;
 
     explicit TransientMemoryBudget(size_t capacity_bytes)
@@ -214,9 +235,39 @@ class TransientMemoryBudget {
                bytes <= capacity_bytes - inflight_bytes_;
     }
 
+    struct Waiter {
+        size_t bytes;
+        std::condition_variable cv{};
+    };
+
+    bool
+    HasWaiters() const noexcept {
+        return !pending_[0].empty() || !pending_[1].empty() ||
+               !pending_[2].empty();
+    }
+
+    size_t
+    NextClass() const noexcept {
+        return round_.Select([&](size_t i) { return !pending_[i].empty(); });
+    }
+
+    // Called with mu_ held. Leave space for the selected request even if
+    // smaller requests fit, so large and exclusive loads can make progress.
+    void
+    WakeNext() {
+        auto index = NextClass();
+        if (index != pending_.size()) {
+            auto* next = pending_[index].begin()->second;
+            if (CanAcquireLocked(next->bytes)) {
+                next->cv.notify_one();
+            }
+        }
+    }
+
     std::mutex capacity_update_mutex_;
     mutable std::mutex mu_;
-    std::condition_variable cv_;
+    LoadPriorityRound round_;
+    std::array<std::multimap<uint64_t, Waiter*>, 3> pending_;
     size_t inflight_bytes_{0};
     size_t capacity_bytes_{0};
 };

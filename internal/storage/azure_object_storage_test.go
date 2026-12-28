@@ -171,6 +171,36 @@ func TestStartOrResumeAzureCopySourceIdentityIgnoresQuery(t *testing.T) {
 	require.Equal(t, 1, *calls)
 }
 
+func TestWaitAzureCopyCompleteSourceURL(t *testing.T) {
+	const host = "src-account.blob.core.windows.net"
+	const path = "/src-container/srcobj"
+	for _, tc := range []struct {
+		name     string
+		scheme   string
+		echo     string
+		mismatch bool
+	}{
+		{name: "HTTPS default port", scheme: "https", echo: host + ":443" + path},
+		{name: "HTTP default port", scheme: "http", echo: host + ":80" + path},
+		{name: "host case", scheme: "https", echo: "SRC-ACCOUNT.BLOB.CORE.WINDOWS.NET" + path},
+		{name: "non-default port", scheme: "https", echo: host + ":80" + path, mismatch: true},
+		{name: "different account", scheme: "https", echo: "other-account.blob.core.windows.net:443" + path, mismatch: true},
+		{name: "different blob", scheme: "https", echo: host + ":443/src-container/SrcObj", mismatch: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const copyID = "copy-id"
+			client, _ := mockAzureCopyStatuses(t, []blob.CopyStatusType{blob.CopyStatusTypeSuccess}, tc.scheme+"://"+tc.echo, copyID, "")
+
+			_, err := waitAzureCopyComplete(context.Background(), client, "dst", tc.scheme+"://"+host+path+"?sig=abc", copyID, false)
+			if tc.mismatch {
+				require.ErrorContains(t, err, "azure copy source mismatch")
+				return
+			}
+			require.NoError(t, err)
+		})
+	}
+}
+
 func TestAzureObjectStorageCopyObjectCrossBucketSourceSAS(t *testing.T) {
 	newStorage := func(t *testing.T, sourceEndpoint, sourceSAS string, sourceUseSSL bool) *AzureObjectStorage {
 		t.Helper()
@@ -699,6 +729,92 @@ func mockAzureCopyStatuses(
 	return new(blockblob.Client), &calls
 }
 
+func TestAzureBoundedDownload(t *testing.T) {
+	reader, err := NewBlobReader(t.Context(), &blockblob.Client{}, 17, 23)
+	require.NoError(t, err)
+	stop := errors.New("stop at range request")
+	patch := mockey.Mock((*blockblob.Client).DownloadStream).To(func(_ *blockblob.Client, _ context.Context, opts *blob.DownloadStreamOptions) (blob.DownloadStreamResponse, error) {
+		require.Equal(t, blob.HTTPRange{Offset: 17, Count: 23}, opts.Range)
+		return blob.DownloadStreamResponse{}, stop
+	}).Build()
+	defer patch.UnPatch()
+	_, err = reader.Read(make([]byte, 4))
+	require.ErrorIs(t, err, stop)
+}
+
+func TestAzureBoundedSeek(t *testing.T) {
+	reader, err := NewBlobReader(t.Context(), &blockblob.Client{}, 17, 23)
+	require.NoError(t, err)
+	defer reader.Close()
+
+	body, writer := io.Pipe()
+	defer writer.Close()
+	var ranges []blob.HTTPRange
+	patch := mockey.Mock((*blockblob.Client).DownloadStream).To(func(_ *blockblob.Client, _ context.Context, opts *blob.DownloadStreamOptions) (blob.DownloadStreamResponse, error) {
+		ranges = append(ranges, opts.Range)
+		var response blob.DownloadStreamResponse
+		response.ContentLength = &opts.Range.Count
+		if len(ranges) == 1 {
+			response.Body = body
+		} else {
+			response.Body = io.NopCloser(strings.NewReader(strings.Repeat("x", int(opts.Range.Count))))
+		}
+		return response, nil
+	}).Build()
+	defer patch.UnPatch()
+
+	_, err = reader.Read(nil)
+	require.NoError(t, err)
+	_, err = reader.Seek(16, io.SeekStart)
+	require.Error(t, err)
+	pos, err := reader.Seek(3, io.SeekCurrent)
+	require.NoError(t, err)
+	require.EqualValues(t, 20, pos)
+	require.NoError(t, writer.Close())
+	_, err = body.Read(nil)
+	require.ErrorIs(t, err, io.ErrClosedPipe)
+
+	data, err := io.ReadAll(reader)
+	require.NoError(t, err)
+	require.Len(t, data, 20)
+	_, err = reader.Seek(40, io.SeekStart)
+	require.NoError(t, err)
+	_, err = reader.Read(make([]byte, 1))
+	require.ErrorIs(t, err, io.EOF)
+	_, err = reader.Seek(17, io.SeekStart)
+	require.NoError(t, err)
+	n, err := reader.ReadAt(make([]byte, 4), 38)
+	require.Error(t, err)
+	require.Equal(t, 2, n)
+	data, err = io.ReadAll(reader)
+	require.NoError(t, err)
+	require.Len(t, data, 23)
+	require.Equal(t, []blob.HTTPRange{
+		{Offset: 17, Count: 23},
+		{Offset: 20, Count: 20},
+		{Offset: 38, Count: 2},
+		{Offset: 17, Count: 23},
+	}, ranges)
+}
+
+func TestAzureEmptyBlob(t *testing.T) {
+	patch := mockey.Mock((*blockblob.Client).DownloadStream).To(func(_ *blockblob.Client, _ context.Context, opts *blob.DownloadStreamOptions) (blob.DownloadStreamResponse, error) {
+		require.Equal(t, blob.HTTPRange{}, opts.Range)
+		var response blob.DownloadStreamResponse
+		response.ContentLength = new(int64)
+		response.Body = http.NoBody
+		return response, nil
+	}).Build()
+	defer patch.UnPatch()
+	reader, err := NewBlobReader(t.Context(), &blockblob.Client{}, 0, -1)
+	require.NoError(t, err)
+	defer reader.Close()
+	_, err = reader.Read(nil)
+	require.NoError(t, err)
+	_, err = reader.Read(make([]byte, 1))
+	require.ErrorIs(t, err, io.EOF)
+}
+
 func TestAzureCopyReturnsSizeWithoutStat(t *testing.T) {
 	positive, zero, negative := int64(42), int64(0), int64(-1)
 	for _, tc := range []struct {
@@ -741,7 +857,7 @@ func TestAzureCopyReturnsSizeWithoutStat(t *testing.T) {
 func TestAzureObjectStorage(t *testing.T) {
 	t.Run("cancel a delayed streaming read", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
-		reader, err := NewBlobReader(ctx, &blockblob.Client{}, 0)
+		reader, err := NewBlobReader(ctx, &blockblob.Client{}, 0, 0)
 		require.NoError(t, err)
 		patch := mockey.Mock((*blockblob.Client).DownloadStream).To(func(_ *blockblob.Client, readCtx context.Context, _ *blob.DownloadStreamOptions) (blob.DownloadStreamResponse, error) {
 			require.ErrorIs(t, readCtx.Err(), context.Canceled)

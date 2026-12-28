@@ -43,6 +43,18 @@ type ColumnGroupFileEntry struct {
 	Properties map[string]string
 }
 
+// ColumnGroupEntries extracts the serializable descriptors of the column
+// groups this writer output holds. It reads the native LoonColumnGroups the
+// C writer produced without taking ownership: the caller must still Destroy
+// the ColumnGroups afterwards. Every property key/value is preserved so the
+// descriptor round-trips into an identical transaction add on DataCoord.
+func (f *ColumnGroups) ColumnGroupEntries() ([]ColumnGroupEntry, error) {
+	if f == nil || f.cColumnGroups == nil {
+		return nil, nil
+	}
+	return columnGroupEntriesFromC(f.cColumnGroups)
+}
+
 func columnGroupEntriesFromC(cColumnGroups *C.LoonColumnGroups) ([]ColumnGroupEntry, error) {
 	if cColumnGroups == nil {
 		return nil, nil

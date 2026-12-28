@@ -415,7 +415,7 @@ var (
 			Namespace: milvusNamespace,
 			Subsystem: typeutil.DataNodeRole,
 			Name:      "import_v3_reshard_bytes_count",
-			Help:      "import v3 reshard bytes by kind (logical/written/spill)",
+			Help:      "import v3 reshard bytes by kind (logical/written)",
 		}, []string{nodeIDLabelName, "type"})
 
 	// DataNodeImportV3ReshardRows counts the rows one reshard run hashes, so

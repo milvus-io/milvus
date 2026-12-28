@@ -250,9 +250,11 @@ class SealedDataGetter : public DataGetter<OutputType> {
           segment_(segment),
           snapshot_(snapshot),
           field_id_(field_id) {
-        from_data_ = segment_.HasFieldData(field_id_);
+        from_data_ = snapshot_ ? snapshot_->HasFieldData(field_id_)
+                               : segment_.HasFieldData(field_id_);
         if (!from_data_) {
-            auto index = segment_.PinIndex(op_ctx_, field_id_);
+            auto index = snapshot_ ? snapshot_->PinIndex(op_ctx_, field_id_)
+                                   : segment_.PinIndex(op_ctx_, field_id_);
             if (index.empty()) {
                 ThrowInfo(
                     UnexpectedError,

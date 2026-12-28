@@ -76,6 +76,28 @@ change them. Ordinary inner collections and numeric milvus-table mappings must
 retain their existing behavior. `StructArrayFieldSchema.external_field` is added
 in `milvus-proto` and plumbed through Go SDK and RESTful v2 APIs.
 
+`AlterSchemaAddStructSubField` adds an element-nullable child to an existing
+ordinary external Struct. An empty mapping, the child name, and its full
+physical path all resolve to `parent_external_field[child]`. RootCoord assigns
+the child ID and records this path in the schema before broadcasting ALTER.
+
+Each ordinary external segment with Struct children records their decimal
+field IDs and canonical paths in the metadata of the `external.struct_bindings`
+manifest stat, with an empty file list. This distinguishes children that share
+one physical parent column. Before explicit refresh, reads and index builds
+can still use original children. Accessing a newly added child requires a
+matching binding in the loaded revision. Legacy manifests expose the original
+children and use the schema's added-child marker to identify later additions.
+
+Refresh updates the bindings and any missing physical columns together. When a
+Struct child was added through `AlterSchemaAddStructSubField`, refresh checks
+each unique file's footer schema against the Struct projection before
+publishing segment revisions, while row-size sampling retains the baseline
+segment-sampling policy. Missing children or incompatible file schemas fail the
+refresh and leave the previous revision live. Value-level defects in
+non-sampled rows still surface on read through the shared normalization path.
+`RefreshLoad` makes the updated revision visible on a loaded collection.
+
 ## CDC boundary
 
 Creation carries the normalized schema in the existing CreateCollection WAL

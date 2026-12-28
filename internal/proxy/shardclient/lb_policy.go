@@ -34,6 +34,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/contextutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/retry"
@@ -100,6 +101,10 @@ type CollectionWorkLoad struct {
 	// read-only workload has failed, Execute cancels the others; a workload
 	// that writes keeps every channel running, see Execute.
 	ReadOnly bool
+
+	// CancelOnFailure stops sibling stream opens after a channel exhausts
+	// its retries. Successful opens must outlive Execute.
+	CancelOnFailure context.CancelCauseFunc
 }
 
 // ForChannel derives the ChannelWorkload for one shard of w, carrying every
@@ -453,6 +458,13 @@ func (lb *LBPolicyImpl) ExecuteWithRetry(ctx context.Context, workload ChannelWo
 				mlog.Int64s("excluded", excludeNodes.Collect()),
 				mlog.Err(err),
 			)
+			// An input error from the coordinator is final, for example a
+			// collection that the user released: a Proxy that still had the old
+			// shard leaders cached failed on them first, and must end with the
+			// same error as a Proxy that asked the coordinator at once.
+			if merr.GetErrorType(err) == merr.InputError {
+				return false, err
+			}
 			// The exec error from an earlier attempt is normally the more
 			// informative one to end on, and for an unscoped request it stays
 			// that way -- unchanged from before the scope existed.
@@ -485,10 +497,12 @@ func (lb *LBPolicyImpl) ExecuteWithRetry(ctx context.Context, workload ChannelWo
 			return true, err
 		}
 		start := time.Now()
+		blacklistSet := typeutil.NewUniqueSet(blacklist...)
+		execCtx := contextutil.WithSingleReplica(ctx, isSingleLiveReplica(attemptLeaders, &blacklistSet, balancer, nil))
 		canHedge := hasAlternativeLeader(attemptLeaders, targetNode.NodeID, &excludeNodes, balancer, nil, workload.PreferredNodeID)
 		if workload.Hedgeable && !extraUsed && canHedge {
 			if delay, enabled := lb.hedging.HedgeDelay(hedgeStatsKey(workload)); enabled {
-				again, hedged, err := lb.executeHedged(ctx, workload, balancer, nil, targetNode, selectedByBalancer, start, delay, &requestExcludedNodes, &excludeNodes)
+				again, hedged, err := lb.executeHedged(execCtx, workload, balancer, nil, targetNode, selectedByBalancer, start, delay, &requestExcludedNodes, &excludeNodes)
 				if hedged {
 					extraUsed = true
 				}
@@ -521,7 +535,7 @@ func (lb *LBPolicyImpl) ExecuteWithRetry(ctx context.Context, workload ChannelWo
 			return true, lastErr
 		}
 
-		err = workload.Exec(ctx, targetNode.NodeID, client, workload.Channel)
+		err = workload.Exec(execCtx, targetNode.NodeID, client, workload.Channel)
 		if err != nil {
 			log.Warn(ctx, "search/query channel failed",
 				mlog.Int64("nodeID", targetNode.NodeID),
@@ -534,7 +548,10 @@ func (lb *LBPolicyImpl) ExecuteWithRetry(ctx context.Context, workload ChannelWo
 			// Check the caller context: a gRPC cancellation error does not
 			// unwrap to context.Canceled. Internal cancellation and deadline
 			// expiry keep the existing blacklist policy.
-			if errors.Is(ctx.Err(), context.Canceled) || grpcclient.IsRequestNotDispatched(err) {
+			if errors.Is(ctx.Err(), context.Canceled) {
+				return false, callerCanceledError(ctx, err)
+			}
+			if grpcclient.IsRequestNotDispatched(err) {
 				return false, err
 			}
 			// An input error is the request's own fault: re-dispatching it to
@@ -629,7 +646,9 @@ func (lb *LBPolicyImpl) Execute(ctx context.Context, workload CollectionWorkLoad
 	// then retry like any failed attempt.
 	wg, gCtx := errgroup.WithContext(ctx)
 	channelCtx := ctx
-	if workload.ReadOnly {
+	// Stream opens outlive Execute and cancel sibling shards via CancelOnFailure;
+	// errgroup.WithContext cancels gCtx as soon as wg.Wait returns, even on success.
+	if workload.ReadOnly && workload.CancelOnFailure == nil {
 		channelCtx = gCtx
 	}
 	var unknownOnce sync.Once
@@ -639,6 +658,9 @@ func (lb *LBPolicyImpl) Execute(ctx context.Context, workload CollectionWorkLoad
 			err := lb.ExecuteWithRetry(channelCtx, workload.ForChannel(channel, preferredNodeID(workload, channel)))
 			if errors.Is(err, merr.ErrServiceWriteOutcomeUnknown) {
 				unknownOnce.Do(func() { unknownErr = err })
+			}
+			if err != nil && workload.CancelOnFailure != nil {
+				workload.CancelOnFailure(err)
 			}
 			return err
 		})

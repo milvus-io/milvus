@@ -17,6 +17,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strconv"
+	"strings"
 	"unsafe"
 
 	"github.com/cockroachdb/errors"
@@ -43,6 +44,24 @@ var (
 // for the StorageV3 manifest retry policy.
 var ErrLoonCommitRetryable = errors.New("loon transaction commit retryable")
 
+var loonErrCodeAwsNoSuchUpload = int32(C.loon_errcode_aws_no_such_upload)
+
+type noSuchUploadError struct {
+	err error
+}
+
+func (e noSuchUploadError) Error() string { return e.err.Error() }
+func (e noSuchUploadError) Unwrap() error { return e.err }
+
+// IsNoSuchUpload reports whether err wraps an AwsErrorNoSuchUpload (code 101)
+// failure where the remote multipart upload ID is already gone (completed,
+// aborted, or expired), so rebuilding under a fresh path cannot multiply
+// unfinished multipart uploads.
+func IsNoSuchUpload(err error) bool {
+	var target noSuchUploadError
+	return errors.As(err, &target)
+}
+
 // Property keys exported by milvus-storage/ffi_c.h.
 var (
 	PropertyFSAddress             = C.GoString(C.loon_properties_fs_address)
@@ -66,8 +85,11 @@ var (
 	PropertyFSTLSMinVersion       = C.GoString(C.loon_properties_fs_tls_min_version)
 	PropertyFSUseCRC32CChecksum   = C.GoString(C.loon_properties_fs_use_crc32c_checksum)
 
+	PropertyFSAzureForceFlatNamespace = C.GoString(C.loon_properties_fs_azure_force_flat_namespace)
+
 	PropertyWriterPolicy             = C.GoString(C.loon_properties_writer_policy)
 	PropertyWriterFormat             = "writer.format"
+	PropertyWriterBufferSize         = C.GoString(C.loon_properties_writer_buffer_size)
 	PropertyWriterSchemaBasedPattern = C.GoString(C.loon_properties_writer_schema_base_patterns)
 	PropertyWriterSchemaBasedFormats = "writer.split.schema_based.formats"
 
@@ -115,7 +137,8 @@ func ExtfsPrefixForCollection(collectionID int64) string {
 
 // Publish the server-owned policy for Go FFI readers.
 func initCredentialBrokerPolicy(params *paramtable.ComponentParam) error {
-	policyJSON, err := json.Marshal(params.CommonCfg.CredentialBrokerPolicy().Endpoints())
+	policy := params.CommonCfg.CredentialBrokerPolicy()
+	policyJSON, err := json.Marshal(policy.Endpoints())
 	if err != nil {
 		return merr.WrapErrServiceInternalErr(err, "encode credential broker policy")
 	}
@@ -125,6 +148,11 @@ func initCredentialBrokerPolicy(params *paramtable.ComponentParam) error {
 	if policyStatus.error_code != 0 {
 		defer C.free(unsafe.Pointer(policyStatus.error_msg))
 		return merr.WrapErrServiceInternalMsg("credential broker policy initialization failed")
+	}
+	identityStatus := C.InitExternalServerIdentityPolicy(C.bool(policy.AllowsServerIdentity()))
+	if identityStatus.error_code != 0 {
+		defer C.free(unsafe.Pointer(identityStatus.error_msg))
+		return merr.WrapErrServiceInternalMsg("external server identity policy initialization failed")
 	}
 	return nil
 }
@@ -238,6 +266,9 @@ func MakePropertiesFromStorageConfig(storageConfig *indexpb.StorageConfig, extra
 	} else {
 		values = append(values, "false")
 	}
+
+	keys = append(keys, PropertyFSAzureForceFlatNamespace)
+	values = append(values, strconv.FormatBool(paramtable.Get().MinioCfg.AzureForceFlatNamespace.GetAsBool()))
 
 	keys = append(keys, PropertyWriterFormat)
 	values = append(values, paramtable.Get().DataNodeCfg.StorageFormat.GetValue())
@@ -388,6 +419,7 @@ type ExternalSpecContext struct {
 	// value keeps the legacy real-PK behavior for direct storage helpers; callers
 	// with a collection schema should set this explicitly.
 	MilvusTablePKMode MilvusTablePrimaryKeyMode
+	StructBindings    map[string]string
 }
 
 // injectExternalSpecProperties appends External Table filesystem and
@@ -437,19 +469,26 @@ func HandleLoonFFIResult(ffiResult C.LoonFFIResult) error {
 		if errMsg != nil {
 			errStr = C.GoString(errMsg)
 		}
-		// Classify by the err_code the FFI already carries instead of
-		// flattening every failure to transient: the producer's own
-		// loon_ffi_is_retryable_errcode decides, so a 404/access-denied/
-		// corrupt-data failure stops retry loops instead of spinning them.
-		code := int32(ffiResult.err_code)
-		if C.loon_ffi_is_retryable_errcode(C.int(code)) != 0 {
-			return merr.Wrapf(ErrLoonTransient,
-				"FFI operation failed (code=%d): %s", code, errStr)
-		}
-		return merr.Wrapf(ErrLoonPermanent,
-			"FFI operation failed (code=%d): %s", code, errStr)
+		return classifyLoonFFIError(int32(ffiResult.err_code), errStr)
 	}
 	return nil
+}
+
+func classifyLoonFFIError(code int32, errStr string) error {
+	// Classify by the err_code the FFI already carries instead of
+	// flattening every failure to transient: the producer's own
+	// loon_ffi_is_retryable_errcode decides, so a 404/access-denied/
+	// corrupt-data failure stops retry loops instead of spinning them.
+	if C.loon_ffi_is_retryable_errcode(C.int(code)) != 0 {
+		err := merr.Wrapf(ErrLoonTransient,
+			"FFI operation failed (code=%d): %s", code, errStr)
+		if code == loonErrCodeAwsNoSuchUpload {
+			return noSuchUploadError{err: err}
+		}
+		return err
+	}
+	return merr.Wrapf(ErrLoonPermanent,
+		"FFI operation failed (code=%d): %s", code, errStr)
 }
 
 type ManifestJSON = sharedstoragev2.ManifestJSON
@@ -490,6 +529,28 @@ func CompareManifestPath(a, b string) (int, error) {
 	default:
 		return 0, nil
 	}
+}
+
+// ManifestPathKey normalizes a manifest JSON string to its canonical basePath +
+// version. Spellings of the same revision (JSON key order, optional fields)
+// share one key, so compare and index manifest paths by this key rather than
+// by their text. A value that is not a manifest path, such as an external
+// table file path, is returned unchanged.
+func ManifestPathKey(path string) string {
+	// UnmarshalManifestPath accepts leading whitespace too.
+	if !strings.HasPrefix(strings.TrimSpace(path), "{") {
+		return path
+	}
+	basePath, version, err := UnmarshalManifestPath(path)
+	if err != nil || basePath == "" {
+		return path
+	}
+	return MarshalManifestPath(basePath, version)
+}
+
+// SameManifestPath reports whether two manifest paths name the same revision.
+func SameManifestPath(a, b string) bool {
+	return a == b || ManifestPathKey(a) == ManifestPathKey(b)
 }
 
 // LobFileInfo represents metadata for a LOB (Large Object) file.

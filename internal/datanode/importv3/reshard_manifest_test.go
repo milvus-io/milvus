@@ -43,10 +43,13 @@ func TestPublishReshardManifestWritesResultPath(t *testing.T) {
 	cm := mocks.NewChunkManager(t)
 	cm.EXPECT().RootPath().Return("root").Maybe()
 
-	manifest := &importv3pb.ReshardManifest{Fragments: []*importv3pb.FragmentDescriptor{
-		{VchannelIndex: 0, PartitionId: 10, Seq: 0, Path: "fragments/0/10/3_0.parquet", Rows: 5},
-		{VchannelIndex: 0, PartitionId: 10, Seq: 1, Path: "fragments/0/10/3_1.parquet", Rows: 4},
-	}}
+	manifest := &importv3pb.ReshardManifest{
+		RunId: 9,
+		Fragments: []*importv3pb.FragmentDescriptor{
+			{VchannelIndex: 0, PartitionId: 10, Seq: 0, Path: "fragments/0/10/3_0.parquet", Rows: 5},
+			{VchannelIndex: 0, PartitionId: 10, Seq: 1, Path: "fragments/0/10/3_1.parquet", Rows: 4},
+		},
+	}
 	req := datapbReshardRequest(7, 8, 9)
 
 	var gotPath string
@@ -69,6 +72,29 @@ func TestPublishReshardManifestWritesResultPath(t *testing.T) {
 	roundTrip := &importv3pb.ReshardManifest{}
 	require.NoError(t, proto.Unmarshal(gotPayload, roundTrip))
 	require.True(t, proto.Equal(manifest, roundTrip))
+}
+
+// TestPublishReshardManifestEmptyIsNonEmpty pins that an empty reshard result
+// with run_id set still serializes to a non-empty object, avoiding 0-byte
+// objects on object stores whose listing or read path mishandles them.
+func TestPublishReshardManifestEmptyIsNonEmpty(t *testing.T) {
+	cm := mocks.NewChunkManager(t)
+	cm.EXPECT().RootPath().Return("root").Maybe()
+
+	var gotPayload []byte
+	cm.EXPECT().Write(mock.Anything, mock.Anything, mock.Anything).
+		RunAndReturn(func(_ context.Context, _ string, content []byte) error {
+			gotPayload = append([]byte(nil), content...)
+			return nil
+		})
+
+	require.NoError(t, publishReshardManifest(context.Background(), cm, datapbReshardRequest(7, 8, 9), &importv3pb.ReshardManifest{RunId: 9}))
+	require.NotEmpty(t, gotPayload)
+
+	roundTrip := &importv3pb.ReshardManifest{}
+	require.NoError(t, proto.Unmarshal(gotPayload, roundTrip))
+	require.Empty(t, roundTrip.GetFragments())
+	require.Equal(t, int64(9), roundTrip.GetRunId())
 }
 
 // TestPublishReshardManifestWriteFailurePropagates pins that a failed object

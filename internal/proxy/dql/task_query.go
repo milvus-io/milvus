@@ -24,6 +24,7 @@ import (
 	"github.com/milvus-io/milvus/internal/types"
 	"github.com/milvus-io/milvus/internal/util/exprutil"
 	"github.com/milvus-io/milvus/internal/util/grpcclient"
+	"github.com/milvus-io/milvus/internal/util/queryutil"
 	"github.com/milvus-io/milvus/internal/util/reduce"
 	"github.com/milvus-io/milvus/internal/util/reduce/orderby"
 	"github.com/milvus-io/milvus/internal/util/segcore"
@@ -201,6 +202,7 @@ type queryParams struct {
 	timezone            string
 	extractTimeFields   []string
 	queryIteratorCursor *planpb.QueryIteratorCursor
+	calcDistance        *calcDistanceSpec
 }
 
 func isSupportedGroupByFieldType(dt schemapb.DataType) bool {
@@ -435,9 +437,7 @@ func parseQueryParams(queryParamsPair []*commonpb.KeyValuePair, largeTopKEnabled
 		timezone          string
 		extractTimeFields []string
 	)
-	reduceStopForBestStr, err := funcutil.GetAttrByKeyFromRepeatedKV(ReduceStopForBestKey, queryParamsPair)
-	// if reduce_stop_for_best is provided
-	if err == nil {
+	if reduceStopForBestStr, ok := funcutil.TryGetAttrByKeyFromRepeatedKV(ReduceStopForBestKey, queryParamsPair); ok {
 		reduceStopForBest, err = strconv.ParseBool(reduceStopForBestStr)
 		if err != nil {
 			return nil, merr.WrapErrParameterInvalid("true or false", reduceStopForBestStr,
@@ -445,9 +445,7 @@ func parseQueryParams(queryParamsPair []*commonpb.KeyValuePair, largeTopKEnabled
 		}
 	}
 
-	isIteratorStr, err := funcutil.GetAttrByKeyFromRepeatedKV(IteratorField, queryParamsPair)
-	// if reduce_stop_for_best is provided
-	if err == nil {
+	if isIteratorStr, ok := funcutil.TryGetAttrByKeyFromRepeatedKV(IteratorField, queryParamsPair); ok {
 		isIterator, err = strconv.ParseBool(isIteratorStr)
 		if err != nil {
 			return nil, merr.WrapErrParameterInvalid("true or false", isIteratorStr,
@@ -455,8 +453,7 @@ func parseQueryParams(queryParamsPair []*commonpb.KeyValuePair, largeTopKEnabled
 		}
 	}
 
-	collectionIdStr, err := funcutil.GetAttrByKeyFromRepeatedKV(CollectionID, queryParamsPair)
-	if err == nil {
+	if collectionIdStr, ok := funcutil.TryGetAttrByKeyFromRepeatedKV(CollectionID, queryParamsPair); ok {
 		collectionID, err = strconv.ParseInt(collectionIdStr, 0, 64)
 		if err != nil {
 			return nil, merr.WrapErrParameterInvalid("int value for collection_id", CollectionID,
@@ -475,9 +472,7 @@ func parseQueryParams(queryParamsPair []*commonpb.KeyValuePair, largeTopKEnabled
 
 	limit = typeutil.Unlimited
 	isLimitProvided := false
-	limitStr, err := funcutil.GetAttrByKeyFromRepeatedKV(LimitKey, queryParamsPair)
-	// if limit is provided
-	if err == nil {
+	if limitStr, ok := funcutil.TryGetAttrByKeyFromRepeatedKV(LimitKey, queryParamsPair); ok {
 		isLimitProvided = true
 		limit, err = strconv.ParseInt(limitStr, 0, 64)
 		if err != nil {
@@ -485,9 +480,7 @@ func parseQueryParams(queryParamsPair []*commonpb.KeyValuePair, largeTopKEnabled
 		}
 	}
 	if isLimitProvided {
-		offsetStr, err := funcutil.GetAttrByKeyFromRepeatedKV(OffsetKey, queryParamsPair)
-		// if offset is provided
-		if err == nil {
+		if offsetStr, ok := funcutil.TryGetAttrByKeyFromRepeatedKV(OffsetKey, queryParamsPair); ok {
 			offset, err = strconv.ParseInt(offsetStr, 0, 64)
 			if err != nil {
 				return nil, merr.WrapErrParameterInvalidMsg("%s [%s] is invalid", OffsetKey, offsetStr)
@@ -504,17 +497,15 @@ func parseQueryParams(queryParamsPair []*commonpb.KeyValuePair, largeTopKEnabled
 		return nil, merr.WrapErrParameterInvalidMsg("unknown or invalid IANA Time Zone ID: %s", timezone)
 	}
 
-	extractTimeFieldsStr, err := funcutil.GetAttrByKeyFromRepeatedKV(TimefieldsKey, queryParamsPair)
-	if err == nil {
+	if extractTimeFieldsStr, ok := funcutil.TryGetAttrByKeyFromRepeatedKV(TimefieldsKey, queryParamsPair); ok {
 		extractTimeFields = strings.FieldsFunc(extractTimeFieldsStr, func(r rune) bool {
 			return r == ',' || r == ' '
 		})
 	}
 
 	// parse group by fields
-	groupByFieldsStr, err := funcutil.GetAttrByKeyFromRepeatedKV(GroupByFieldsKey, queryParamsPair)
 	var groupByFields []string
-	if err == nil {
+	if groupByFieldsStr, ok := funcutil.TryGetAttrByKeyFromRepeatedKV(GroupByFieldsKey, queryParamsPair); ok {
 		splitFields := strings.Split(groupByFieldsStr, ",")
 		for _, field := range splitFields {
 			trimmed := strings.TrimSpace(field)
@@ -525,9 +516,8 @@ func parseQueryParams(queryParamsPair []*commonpb.KeyValuePair, largeTopKEnabled
 	}
 
 	// parse order by fields (e.g., "price:desc,rating:asc"). Only colon-separated format is supported.
-	orderByFieldsStr, err := funcutil.GetAttrByKeyFromRepeatedKV(OrderByFieldsKey, queryParamsPair)
 	var orderByFields []string
-	if err == nil {
+	if orderByFieldsStr, ok := funcutil.TryGetAttrByKeyFromRepeatedKV(OrderByFieldsKey, queryParamsPair); ok {
 		splitFields := strings.Split(orderByFieldsStr, ",")
 		for _, field := range splitFields {
 			trimmed := strings.TrimSpace(field)
@@ -538,6 +528,11 @@ func parseQueryParams(queryParamsPair []*commonpb.KeyValuePair, largeTopKEnabled
 	}
 
 	queryIteratorCursor, err := parseQueryIteratorCursor(queryParamsPair, isIterator, pkDataType)
+	if err != nil {
+		return nil, err
+	}
+
+	calcDistance, err := parseCalcDistance(queryParamsPair)
 	if err != nil {
 		return nil, err
 	}
@@ -553,6 +548,7 @@ func parseQueryParams(queryParamsPair []*commonpb.KeyValuePair, largeTopKEnabled
 		queryIteratorCursor: queryIteratorCursor,
 		timezone:            timezone,
 		extractTimeFields:   extractTimeFields,
+		calcDistance:        calcDistance,
 	}, nil
 }
 
@@ -932,6 +928,13 @@ func (t *QueryTask) PreExecute(ctx context.Context) error {
 		}
 	}
 
+	// calc_distance: resolve the spec into the plan before the expr plan is
+	// serialized below. Runs after GetPartitionIDs so the internal
+	// reference-vector query reuses t.PartitionIDs.
+	if err := t.prepareCalcDistance(ctx); err != nil {
+		return err
+	}
+
 	// count(*) without GROUP BY is a single-value result, pagination is meaningless.
 	// But count(*) with GROUP BY + limit is valid (limits the number of groups returned).
 	if t.hasCountStar() && t.queryParams.limit != typeutil.Unlimited && len(t.GetGroupByFieldIds()) == 0 {
@@ -1023,9 +1026,6 @@ func (t *QueryTask) PreExecute(ctx context.Context) error {
 func (t *QueryTask) Execute(ctx context.Context) error {
 	tr := timerecord.NewTimeRecorder(fmt.Sprintf("proxy execute query %d", t.ID()))
 	defer tr.CtxElapse(ctx, "done")
-	log := mlog.With(mlog.Int64("collection", t.GetCollectionID()),
-		mlog.Int64s("partitionIDs", t.GetPartitionIDs()),
-		mlog.String("requestType", t.getQueryLabel()))
 
 	t.resultBuf = typeutil.NewConcurrentSet[*internalpb.RetrieveResults]()
 	// Built once, ahead of the namespace fast path below, so that the fast
@@ -1040,10 +1040,23 @@ func (t *QueryTask) Execute(ctx context.Context) error {
 		Exec:           t.queryShard,
 		SkipChannel:    t.skipRequeryChannel,
 		StatsClass:     "query/" + t.resolvedConsistencyLevel.String(),
-		Hedgeable:      true,
 		PreferredNodes: t.preferredNodes,
-		ReadOnly:       true,
 	}
+	cfg := &paramtable.Get().ProxyCfg
+	if cfg.EnableReduceStream.GetAsBool() && !t.reQuery && queryutil.SupportsQueryReduceStream(t.RetrieveRequest) {
+		return t.executeQueryStream(ctx, workload, cfg.ReduceStreamChunkBytes.GetAsInt64())
+	}
+	// Only the unary callback publishes through shardclient.CommitAttempt and
+	// completes before LBPolicyImpl.Execute's errgroup cancels its derived ctx.
+	workload.Hedgeable = true
+	workload.ReadOnly = true
+	return t.executeQuery(ctx, workload)
+}
+
+func (t *QueryTask) executeQuery(ctx context.Context, workload shardclient.CollectionWorkLoad) error {
+	log := mlog.With(mlog.Int64("collection", t.GetCollectionID()),
+		mlog.Int64s("partitionIDs", t.GetPartitionIDs()),
+		mlog.String("requestType", t.getQueryLabel()))
 	if NamespacePartitionKeyModeEnabled(t.schema.CollectionSchema) && t.request.Namespace != nil {
 		channelNames, err := t.chMgr.GetVChannels(t.CollectionID)
 		if err != nil {
@@ -1126,6 +1139,16 @@ func (t *QueryTask) PostExecute(ctx context.Context) error {
 		return err
 	}
 
+	// calc_distance: keep the synthetic distance column through the ORDER BY
+	// remap. The ORDER BY pipeline rebuilds FieldsData from this id list
+	// (FieldIDRemapOperator) and would otherwise drop the QueryNode's synthetic
+	// distance column (FieldId common.CalcDistanceFieldID) while PostExecute
+	// still advertises its name in output_fields. Appending it last keeps the
+	// column position aligned with the output_fields order.
+	outputFieldIDs := filterSystemFields(t.GetOutputFieldsId())
+	if t.queryParams.calcDistance != nil {
+		outputFieldIDs = append(outputFieldIDs, common.CalcDistanceFieldID)
+	}
 	pipeline, err := NewQueryPipeline(
 		t.schema.CollectionSchema,
 		t.queryParams.limit,
@@ -1135,7 +1158,7 @@ func (t *QueryTask) PostExecute(ctx context.Context) error {
 		t.GetGroupByFieldIds(),
 		t.GetAggregates(),
 		t.aggregationFieldMap,
-		filterSystemFields(t.GetOutputFieldsId()),
+		outputFieldIDs,
 	)
 	if err != nil {
 		log.Warn(ctx, "fail to create query pipeline", mlog.Err(err))
@@ -1159,6 +1182,32 @@ func (t *QueryTask) PostExecute(ctx context.Context) error {
 		}
 	}
 	t.result.OutputFields = t.userOutputFields
+	if t.queryParams.calcDistance != nil {
+		// Append the resolved distance column name only when the column actually
+		// survived the reduce. In a mixed-version cluster an old QueryNode drops
+		// the calc_distance plan field and produces no reserved-FieldId column;
+		// advertising the name without data would break SDK reconstruction, so
+		// the clean result is "no distance column" (design doc §Upgrade note).
+		// Zero-row results go through FillRetrieveResultIfEmpty, which classifies
+		// the reserved FieldId (a negative id) as a system field and fabricates a
+		// nameless Int64 column; rewrite it into the Float32 distance column with
+		// the resolved name, idempotently: on non-empty results the QueryNode
+		// already emits exactly this column, so the rewrite is a no-op there.
+		if rewriteCalcDistanceColumn(t.result, t.queryParams.calcDistance.distanceOutputName) {
+			t.result.OutputFields = append(t.result.OutputFields, t.queryParams.calcDistance.distanceOutputName)
+		} else {
+			// calc_distance was requested but no reserved-FieldId distance column
+			// survived the reduce. On a fully-new cluster this indicates a proxy
+			// or QueryNode injection bug; during a rolling upgrade it is the
+			// expected degradation against old QueryNodes (design doc §Upgrade).
+			// Log rather than fail so a silent empty distance column is
+			// diagnosable while keeping the upgrade behavior intact.
+			log.Warn(ctx, "calc_distance requested but the reserved distance column is absent; returning no distance column",
+				mlog.String("outputName", t.queryParams.calcDistance.distanceOutputName),
+				mlog.String("field", t.queryParams.calcDistance.fieldName),
+				mlog.String("metricType", t.queryParams.calcDistance.metricType))
+		}
+	}
 	if !t.reQuery {
 		reconstructStructFieldDataForQuery(t.result, t.schema.CollectionSchema)
 	}
@@ -1213,8 +1262,7 @@ func (t *QueryTask) skipRequeryChannel(channel string) bool {
 	return t.fastSkip && len(t.channelsMvcc) > 0 && !present
 }
 
-func (t *QueryTask) queryShard(ctx context.Context, nodeID int64, qn types.QueryNodeClient, channel string) error {
-	ctx = retry.WithMaxAttemptsContext(ctx, 1)
+func (t *QueryTask) shardQueryRequest(nodeID int64, channel string) *querypb.QueryRequest {
 	needOverrideMvcc := false
 	mvccTs := t.MvccTimestamp
 	if len(t.channelsMvcc) > 0 {
@@ -1231,10 +1279,18 @@ func (t *QueryTask) queryShard(ctx context.Context, nodeID int64, qn types.Query
 		retrieveReq.GuaranteeTimestamp = mvccTs
 	}
 	retrieveReq.ConsistencyLevel = t.ConsistencyLevel
-	req := &querypb.QueryRequest{
+	return &querypb.QueryRequest{
 		Req:         retrieveReq,
 		DmlChannels: []string{channel},
 		Scope:       querypb.DataScope_All,
+	}
+}
+
+func (t *QueryTask) queryShard(ctx context.Context, nodeID int64, qn types.QueryNodeClient, channel string) error {
+	ctx = retry.WithMaxAttemptsContext(ctx, 1)
+	req := t.shardQueryRequest(nodeID, channel)
+	if req == nil {
+		return nil
 	}
 
 	log := mlog.With(mlog.Int64("collection", t.GetCollectionID()),
@@ -1260,6 +1316,9 @@ func (t *QueryTask) queryShard(ctx context.Context, nodeID int64, qn types.Query
 		statusErr := merr.Error(result.GetStatus())
 		if errors.Is(statusErr, merr.ErrCollectionNotLoaded) {
 			t.shardclientMgr.InvalidateShardLeaderCache([]int64{t.GetCollectionID()})
+		}
+		if t.node != nil {
+			statusErr = shardclient.MarkPartitionNotLoaded(ctx, t.node.MixCoord(), t.GetCollectionID(), t.GetPartitionIDs(), statusErr)
 		}
 		return errors.Wrapf(statusErr, "fail to Query on QueryNode %d", nodeID)
 	}

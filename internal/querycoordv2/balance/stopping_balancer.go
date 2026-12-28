@@ -126,6 +126,22 @@ func (b *StoppingBalancer) genChannelPlan(ctx context.Context, br *balanceReport
 			meta.WithNodeID2Channel(nodeID),
 		)
 
+		// Skip redundant channels (appearing multiple times in this replica's
+		// distribution), matching ScoreBasedBalancer.genChannelPlan. This prevents
+		// a stuck or in-progress channel handoff from regenerating channel move
+		// plans indefinitely and starving stopping segment balance.
+		dmChannels = lo.Filter(dmChannels, func(ch *meta.DmChannel, _ int) bool {
+			times := len(b.dist.ChannelDistManager.GetByFilter(
+				meta.WithReplica2Channel(replica),
+				meta.WithChannelName2Channel(ch.GetChannelName()),
+			))
+			channelUnique := times == 1
+			if !channelUnique {
+				br.AddRecord(StrRecordf("abort balancing channel %s since it appear multiple times(%d) in distribution", ch.GetChannelName(), times))
+			}
+			return channelUnique
+		})
+
 		if len(dmChannels) == 0 {
 			br.AddDetailRecord(StrRecordf("no channels found on stopping node %d", nodeID))
 			continue

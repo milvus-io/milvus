@@ -75,7 +75,7 @@ func TestReshardSeparatesSourceAndTargetEncryption(t *testing.T) {
 				mockReshardBoundaries(t, map[int64]reshardReaderBuilder{
 					1: staticReshardReader(&scriptReader{batches: []*storage.InsertData{batch}}),
 				}, recorder)
-				require.NoError(t, executeReshardPlan(context.Background(), nil, fix.request(plan, 1), plan, source, target, NewMetrics(1), nil))
+				require.NoError(t, executeReshardPlan(context.Background(), nil, fix.request(plan, 1), plan, source, target, NewMetrics(1), nil, 0))
 				require.Equal(t, []*indexcgopb.StoragePluginContext{source}, recorder.readContexts)
 				require.Equal(t, []*indexcgopb.StoragePluginContext{target}, recorder.writeContexts)
 				require.Equal(t, []int64{2}, recorder.rows)

@@ -87,6 +87,16 @@ func fillExpressionValueWithBudgetAndSchema(
 	budget *MembershipPreflightBudget,
 	schema *typeutil.SchemaHelper,
 ) error {
+	return fillExpressionValueWithOptions(expr, templateValues, budget, schema, false)
+}
+
+func fillExpressionValueWithOptions(
+	expr *planpb.Expr,
+	templateValues map[string]*planpb.GenericValue,
+	budget *MembershipPreflightBudget,
+	schema *typeutil.SchemaHelper,
+	disallowApproximateMembership bool,
+) error {
 	if budget == nil {
 		budget = NewMembershipPreflightBudget()
 	}
@@ -95,12 +105,17 @@ func fillExpressionValueWithBudgetAndSchema(
 		return err
 	}
 	ctx.schema = schema
-	return fillExpressionValue(expr, templateValues, ctx)
+	ctx.disallowApproximateMembership = disallowApproximateMembership
+	if err := fillExpressionValue(expr, templateValues, ctx); err != nil {
+		return err
+	}
+	return validateNoNaNInExpr(expr)
 }
 
 type fillExpressionContext struct {
-	validatedRoaringBlobs map[string]validatedRoaringBitmapBlob
-	schema                *typeutil.SchemaHelper
+	validatedRoaringBlobs         map[string]validatedRoaringBitmapBlob
+	schema                        *typeutil.SchemaHelper
+	disallowApproximateMembership bool
 }
 
 type roaringTemplateBlob struct {

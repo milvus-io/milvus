@@ -38,6 +38,9 @@ CStatus
 InitS3CrtQueueSizes(uint32_t crt_queue_sizes);
 
 CStatus
+InitAzureForceFlatNamespace(bool enabled);
+
+CStatus
 InitMmapManager(CMmapConfig c_mmap_config);
 
 void
@@ -80,13 +83,13 @@ int32_t
 GetLoonReaderThreadPoolSize();
 
 CStatus
-InitIndexBuildReadWindow(int64_t window_bytes);
-
-CStatus
 InitExternalIopsConfig(uint32_t initial_rate, uint32_t max_rate);
 
 CStatus
 InitCredentialBrokerPolicy(const char* endpoints_json);
+
+CStatus
+InitExternalServerIdentityPolicy(bool allowed);
 
 // Plugin related APIs
 CStatus

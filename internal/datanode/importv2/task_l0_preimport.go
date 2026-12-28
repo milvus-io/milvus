@@ -26,6 +26,7 @@ import (
 	"github.com/samber/lo"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/datanode/taskcost"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/util/hookutil"
 	"github.com/milvus-io/milvus/internal/util/importutilv2"
@@ -35,7 +36,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
 	"github.com/milvus-io/milvus/pkg/v3/util/conc"
-	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
@@ -111,9 +111,8 @@ func (t *L0PreImportTask) GetResource() taskcommon.Resource {
 	return t.resource
 }
 
-// L0 preimport task buffer size is fixed
 func (t *L0PreImportTask) GetBufferSize() int64 {
-	return paramtable.Get().DataNodeCfg.ImportBaseBufferSize.GetAsInt64()
+	return taskcost.PreImportReadBatchBytes(t.req, t.resource.Memory)
 }
 
 func (t *L0PreImportTask) Cancel() {

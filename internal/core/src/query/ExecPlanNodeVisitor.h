@@ -89,14 +89,15 @@ class ExecPlanNodeVisitor : public PlanNodeVisitor {
           trace_span_(std::move(trace_span)) {
     }
 
-    // Only used for test
-    ExecPlanNodeVisitor(const segcore::SegmentInterface& segment,
-                        Timestamp timestamp,
-                        const folly::CancellationToken& cancel_token =
-                            folly::CancellationToken(),
-                        int32_t consistency_level = 0,
-                        Timestamp collection_ttl = 0,
-                        int64_t entity_ttl_physical_time_us = 0)
+    ExecPlanNodeVisitor(
+        const segcore::SegmentInterface& segment,
+        Timestamp timestamp,
+        const folly::CancellationToken& cancel_token =
+            folly::CancellationToken(),
+        int32_t consistency_level = 0,
+        Timestamp collection_ttl = 0,
+        int64_t entity_ttl_physical_time_us = 0,
+        std::optional<uint64_t> retrieve_sequence = std::nullopt)
         : segment_(segment),
           timestamp_(timestamp),
           entity_ttl_physical_time_us_(
@@ -107,7 +108,8 @@ class ExecPlanNodeVisitor : public PlanNodeVisitor {
                         1000),
           cancel_token_(cancel_token),
           consistency_level_(consistency_level),
-          collection_ttl_timestamp_(collection_ttl) {
+          collection_ttl_timestamp_(collection_ttl),
+          retrieve_sequence_(retrieve_sequence) {
         placeholder_group_ = nullptr;
     }
 
@@ -145,6 +147,11 @@ class ExecPlanNodeVisitor : public PlanNodeVisitor {
     }
 
     void
+    SetReadSnapshot(segcore::SegmentReadSnapshotPtr snapshot) {
+        read_snapshot_ = std::move(snapshot);
+    }
+
+    void
     SetFilterOnly(bool filter_only) {
         filter_only_ = filter_only;
     }
@@ -172,20 +179,29 @@ class ExecPlanNodeVisitor : public PlanNodeVisitor {
     void
     setupRetrieveResult(
         const RowVectorPtr& result,
-        const OpContext& op_context,
+        OpContext& op_context,
         const RetrievePlanNode& node,
         RetrieveResult& tmp_retrieve_result,
         const segcore::SegmentInternalInterface* segment,
         std::shared_ptr<milvus::exec::QueryContext> query_context);
 
  private:
+    // Direct visitor callers (tests) have no request entry to pin the state.
+    segcore::SegmentReadSnapshotPtr
+    ReadSnapshot(const segcore::SegmentInternalInterface& segment) const {
+        return read_snapshot_ ? *read_snapshot_ : segment.CaptureReadSnapshot();
+    }
+
     const segcore::SegmentInterface& segment_;
+    // A bound nullptr is the growing segment snapshot.
+    std::optional<segcore::SegmentReadSnapshotPtr> read_snapshot_;
     Timestamp timestamp_;
     int64_t entity_ttl_physical_time_us_;
     const PlaceholderGroup* placeholder_group_;
     folly::CancellationToken cancel_token_;
     int32_t consistency_level_ = 0;
     Timestamp collection_ttl_timestamp_;
+    std::optional<uint64_t> retrieve_sequence_;
 
     SearchResultOpt search_result_opt_;
     RetrieveResultOpt retrieve_result_opt_;

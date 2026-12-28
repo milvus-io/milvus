@@ -23,6 +23,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bytedance/mockey"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/suite"
 
@@ -277,8 +279,12 @@ func (suite *ChannelCheckerTestSuite) TestRepeatedChannels() {
 		},
 	})
 
+	// While a channel move task is still active, keep the non-serviceable
+	// target delegator so it can finish syncing.
+	checker.scheduler.(*task.MockScheduler).EXPECT().GetChannelTaskNum(mock.Anything).Return(1).Once()
 	tasks := checker.Check(context.TODO())
 	suite.Len(tasks, 0)
+	suite.NotContains(checker.versionCache, int64(1))
 
 	suite.setNodeAvailable(1, 2)
 
@@ -458,4 +464,196 @@ func (suite *ChannelCheckerTestSuite) TestLoadChannelsSpreadAcrossSQNodes() {
 	for node, cnt := range perNode {
 		suite.Equal(channelNum/len(sqNodes), cnt, "node %d got %d channels, distribution %v", node, cnt, perNode)
 	}
+}
+
+func TestChannelChecker_CleanStuckUnserviceableRedundantChannel(t *testing.T) {
+	paramtable.Init()
+
+	type fakeChannelScheduler struct{ task.Scheduler }
+
+	const (
+		collectionID = int64(1)
+		replicaID    = int64(101)
+		channelName  = "test-insert-channel"
+	)
+
+	makeChannel := func(node, version int64, serviceable bool) *meta.DmChannel {
+		return &meta.DmChannel{
+			VchannelInfo: &datapb.VchannelInfo{
+				CollectionID: collectionID,
+				ChannelName:  channelName,
+			},
+			Node:    node,
+			Version: version,
+			View: &meta.LeaderView{
+				ID:           node,
+				CollectionID: collectionID,
+				Channel:      channelName,
+				Version:      version,
+				Status:       &querypb.LeaderViewStatus{Serviceable: serviceable},
+			},
+		}
+	}
+
+	newCheckerFixture := func(sched task.Scheduler) (*ChannelChecker, *meta.Replica, func()) {
+		metaInstance := &meta.Meta{
+			CollectionManager: meta.NewCollectionManager(nil),
+			ReplicaManager:    meta.NewReplicaManager(nil, nil),
+		}
+		targetMgr := meta.NewTargetManager(nil, nil)
+		nodeMgr := session.NewNodeManager()
+		for _, nodeID := range []int64{1, 2} {
+			nodeMgr.Add(session.NewNodeInfo(session.ImmutableNodeInfo{
+				NodeID:   nodeID,
+				Address:  "localhost",
+				Hostname: "localhost",
+			}))
+		}
+		dist := meta.NewDistributionManager(nodeMgr)
+
+		assign.ResetGlobalAssignPolicyFactoryForTest()
+		assign.InitGlobalAssignPolicyFactory(sched, nodeMgr, dist, metaInstance, targetMgr)
+
+		checker := NewChannelChecker(metaInstance, dist, targetMgr, nodeMgr, sched)
+		replica := meta.NewReplica(&querypb.Replica{
+			ID:           replicaID,
+			CollectionID: collectionID,
+			Nodes:        []int64{1, 2},
+		})
+		targetChannels := map[string]*meta.DmChannel{
+			channelName: makeChannel(0, 0, true),
+		}
+
+		mockGetAll := mockey.Mock((*meta.CollectionManager).GetAll).Return([]int64{collectionID}).Build()
+		mockGetCollection := mockey.Mock((*meta.CollectionManager).GetCollection).Return(&meta.Collection{
+			CollectionLoadInfo: &querypb.CollectionLoadInfo{
+				CollectionID: collectionID,
+				Status:       querypb.LoadStatus_Loaded,
+			},
+		}).Build()
+		mockGetByCollection := mockey.Mock((*meta.ReplicaManager).GetByCollection).Return([]*meta.Replica{replica}).Build()
+		mockGetReplica := mockey.Mock((*meta.ReplicaManager).Get).Return(replica).Build()
+		mockGetByCollAndNode := mockey.Mock((*meta.ReplicaManager).GetByCollectionAndNode).Return(replica).Build()
+		mockNextTargetExist := mockey.Mock((*meta.TargetManager).IsNextTargetExist).Return(true).Build()
+		mockTargetVersion := mockey.Mock((*meta.TargetManager).GetCollectionTargetVersion).Return(int64(1)).Build()
+		mockGetDmChannels := mockey.Mock((*meta.TargetManager).GetDmChannelsByCollection).Return(targetChannels).Build()
+
+		cleanup := func() {
+			mockGetDmChannels.UnPatch()
+			mockTargetVersion.UnPatch()
+			mockNextTargetExist.UnPatch()
+			mockGetByCollAndNode.UnPatch()
+			mockGetReplica.UnPatch()
+			mockGetByCollection.UnPatch()
+			mockGetCollection.UnPatch()
+			mockGetAll.UnPatch()
+		}
+		return checker, replica, cleanup
+	}
+
+	t.Run("DeferredWhileTaskActiveThenCleanedAfterTaskExits", func(t *testing.T) {
+		ctx := context.Background()
+		sched := &fakeChannelScheduler{}
+		checker, replica, cleanup := newCheckerFixture(sched)
+		defer cleanup()
+
+		// Node 1 holds the healthy serviceable leader; node 2 holds a higher-version
+		// non-serviceable redundant delegator from a channel move.
+		checker.dist.ChannelDistManager.Update(1, makeChannel(1, 1, true))
+		checker.dist.ChannelDistManager.Update(2, makeChannel(2, 2, false))
+
+		matchingTask, err := task.NewChannelTask(
+			ctx, time.Minute, utils.BalanceChecker, collectionID, replica,
+			task.NewChannelAction(2, task.ActionTypeGrow, channelName),
+			task.NewChannelAction(1, task.ActionTypeReduce, channelName),
+		)
+		assert.NoError(t, err)
+		otherReplica := meta.NewReplica(&querypb.Replica{ID: replicaID + 1, CollectionID: collectionID, Nodes: []int64{1, 2}})
+		otherTask, err := task.NewChannelTask(
+			ctx, time.Minute, utils.BalanceChecker, collectionID, otherReplica,
+			task.NewChannelAction(2, task.ActionTypeGrow, channelName),
+		)
+		assert.NoError(t, err)
+
+		activeTasks := []task.Task{matchingTask, otherTask}
+		mockGetChannelTaskNum := mockey.Mock((*fakeChannelScheduler).GetChannelTaskNum).To(
+			func(_ *fakeChannelScheduler, filters ...task.TaskFilter) int {
+				count := 0
+				for _, tk := range activeTasks {
+					matched := true
+					for _, f := range filters {
+						if !f(tk) {
+							matched = false
+							break
+						}
+					}
+					if matched {
+						count++
+					}
+				}
+				return count
+			}).Build()
+		defer mockGetChannelTaskNum.UnPatch()
+
+		// Step 1: while the move task is active, do not clean node 2 and do not
+		// populate versionCache so subsequent ticks re-check after timeout.
+		tasks := checker.Check(ctx)
+		assert.Empty(t, tasks)
+		assert.NotContains(t, checker.versionCache, collectionID)
+
+		// Step 2: once the move task times out and exits the scheduler (leaving only
+		// an unrelated replica's task), the very next Check emits a high-priority
+		// Reduce task for node 2 even without any ChannelDistManager version change.
+		activeTasks = []task.Task{otherTask}
+		tasks = checker.Check(ctx)
+		assert.Len(t, tasks, 1)
+		assert.Equal(t, replicaID, tasks[0].ReplicaID())
+		assert.Equal(t, task.TaskPriorityHigh, tasks[0].Priority())
+		assert.Equal(t, "redundancies of channel", tasks[0].GetReason())
+		assert.Len(t, tasks[0].Actions(), 1)
+		action := tasks[0].Actions()[0].(*task.ChannelAction)
+		assert.Equal(t, task.ActionTypeReduce, action.Type())
+		assert.Equal(t, int64(2), action.Node())
+		assert.Equal(t, channelName, action.ChannelName())
+	})
+
+	t.Run("NeverReducesWhenNoServiceableLeaderExists", func(t *testing.T) {
+		ctx := context.Background()
+		sched := &fakeChannelScheduler{}
+		checker, _, cleanup := newCheckerFixture(sched)
+		defer cleanup()
+
+		// Both copies are non-serviceable: node 2 (v2) is selected as leader,
+		// so only older node 1 (v1 < v2) is reduced and node 2 is preserved.
+		checker.dist.ChannelDistManager.Update(1, makeChannel(1, 1, false))
+		checker.dist.ChannelDistManager.Update(2, makeChannel(2, 2, false))
+
+		getChannelTaskNumCalled := false
+		mockGetChannelTaskNum := mockey.Mock((*fakeChannelScheduler).GetChannelTaskNum).To(
+			func(_ *fakeChannelScheduler, _ ...task.TaskFilter) int {
+				getChannelTaskNumCalled = true
+				return 0
+			}).Build()
+		defer mockGetChannelTaskNum.UnPatch()
+
+		tasks := checker.Check(ctx)
+		assert.False(t, getChannelTaskNumCalled)
+		assert.Len(t, tasks, 1)
+		action := tasks[0].Actions()[0].(*task.ChannelAction)
+		assert.Equal(t, task.ActionTypeReduce, action.Type())
+		assert.Equal(t, int64(1), action.Node())
+	})
+
+	t.Run("NilSchedulerDefersCleanupSafely", func(t *testing.T) {
+		ctx := context.Background()
+		checker, _, cleanup := newCheckerFixture(nil)
+		defer cleanup()
+
+		checker.dist.ChannelDistManager.Update(1, makeChannel(1, 1, true))
+		checker.dist.ChannelDistManager.Update(2, makeChannel(2, 2, false))
+
+		tasks := checker.Check(ctx)
+		assert.Empty(t, tasks)
+		assert.NotContains(t, checker.versionCache, collectionID)
+	})
 }

@@ -19,9 +19,9 @@ package milvusclient
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"reflect"
 	"slices"
-	"sort"
 	"strings"
 
 	"github.com/cockroachdb/errors"
@@ -99,13 +99,10 @@ type columnBasedDataOption struct {
 	// writeCondition rather than silently dropping it.
 	writeCondition *WriteCondition
 
-	// deferredErr captures construction-time errors from builder helpers (e.g. WithStructArrayColumn)
-	// so they surface on InsertRequest/UpsertRequest rather than panicking in the chain.
-	deferredErr error
+	pendingStructColumns []pendingStructColumn
 
 	// partialOps carries per-field FieldPartialUpdateOp directives. Keyed by
-	// field name. Entries with REPLACE (or nil) are treated as no-ops and are
-	// not serialized onto the wire.
+	// field name. A sub-field REPLACE is retained for request validation.
 	partialOps map[string]*schemapb.FieldPartialUpdateOp
 }
 
@@ -117,6 +114,28 @@ func unsupportedDMLWriteConditionError(operation string) error {
 	return errors.Mark(
 		merr.WrapErrParameterInvalid("Upsert", operation, "write condition is only supported for Upsert"),
 		errWriteConditionUnsupportedForDML,
+	)
+}
+
+// errStructSubFieldReplaceUnsupported is a sentinel marking the rejection of
+// REPLACE on a struct sub-field so Upsert preserves ErrParameterInvalid.
+var errStructSubFieldReplaceUnsupported = errors.New("partial struct update is not supported for struct sub-field")
+
+func unsupportedStructSubFieldReplaceError(fieldName string) error {
+	return errors.Mark(
+		merr.WrapErrParameterInvalidMsg("partial struct update is not supported for struct sub-field %q; use the whole struct field instead", fieldName),
+		errStructSubFieldReplaceUnsupported,
+	)
+}
+
+// errMixedRowAndColumnOptions is a sentinel marking row/column option mixing
+// so Insert and Upsert preserve ErrParameterInvalid without schema retry.
+var errMixedRowAndColumnOptions = errors.New("column-based helpers cannot be combined with row-based write options")
+
+func mixedRowAndColumnOptionsError() error {
+	return errors.Mark(
+		merr.WrapErrParameterInvalidMsg("column-based helpers cannot be combined with row-based write options"),
+		errMixedRowAndColumnOptions,
 	)
 }
 
@@ -215,7 +234,11 @@ func (opt *columnBasedDataOption) processInsertColumns(colSchema *entity.Schema,
 	// }
 
 	fieldsData := make([]*schemapb.FieldData, 0, len(mNameColumn)+1)
-	for _, fixedColumn := range mNameColumn {
+	for _, field := range colSchema.Fields {
+		fixedColumn, ok := mNameColumn[field.Name]
+		if !ok {
+			continue
+		}
 		// make sure the field data in compact mode
 		fixedColumn.CompactNullableValues()
 		fieldsData = append(fieldsData, fixedColumn.FieldData())
@@ -339,6 +362,12 @@ func (opt *columnBasedDataOption) WithInt8VectorColumn(colName string, dim int, 
 	return opt.WithColumns(column)
 }
 
+type pendingStructColumn struct {
+	name   string
+	schema *entity.StructSchema
+	rows   []map[string]any
+}
+
 // WithStructArrayColumn appends a struct-array column built from a row-based representation,
 // inferring the per-sub-field array type from the corresponding field in `structSchema`.
 //
@@ -363,29 +392,111 @@ func (opt *columnBasedDataOption) WithInt8VectorColumn(colName string, dim int, 
 //	}
 //	opt.WithStructArrayColumn("clips", structSchema, rows)
 func (opt *columnBasedDataOption) WithStructArrayColumn(colName string, structSchema *entity.StructSchema, rows []map[string]any) *columnBasedDataOption {
-	col, err := buildStructArrayColumn(colName, structSchema, rows)
-	if err != nil {
-		// Defer error reporting to InsertRequest/UpsertRequest so the builder chain stays valid.
-		if opt.deferredErr == nil {
-			opt.deferredErr = errors.Wrapf(err, "WithStructArrayColumn(%q)", colName)
+	rows = slices.Clone(rows)
+	for i, row := range rows {
+		if row == nil {
+			continue
 		}
-		return opt
+		cloned := make(map[string]any, len(row))
+		for k, v := range row {
+			cloned[k] = snapshotStructValue(v)
+		}
+		rows[i] = cloned
 	}
-	return opt.WithColumns(col)
+	if structSchema != nil {
+		snapshot := *structSchema
+		snapshot.Fields = slices.Clone(structSchema.Fields)
+		for i, field := range snapshot.Fields {
+			if field != nil {
+				child := *field
+				child.TypeParams = maps.Clone(field.TypeParams)
+				snapshot.Fields[i] = &child
+			}
+		}
+		structSchema = &snapshot
+	}
+	opt.pendingStructColumns = append(opt.pendingStructColumns, pendingStructColumn{colName, structSchema, rows})
+	return opt
 }
 
-func buildStructArrayColumn(colName string, structSchema *entity.StructSchema, rows []map[string]any) (column.Column, error) {
-	structCol, err := column.NewColumnStructArrayFromSchema(colName, structSchema)
+const maxStructValueDepth = 3
+
+func snapshotStructValue(v any) any {
+	if v == nil {
+		return nil
+	}
+	cloned, changed := cloneStructValue(reflect.ValueOf(v), maxStructValueDepth)
+	if !changed {
+		return v
+	}
+	return cloned.Interface()
+}
+
+func cloneStructValue(v reflect.Value, depth int) (reflect.Value, bool) {
+	if depth <= 0 {
+		return v, false
+	}
+	switch v.Kind() {
+	case reflect.Slice:
+		if v.IsNil() {
+			return v, false
+		}
+		cp := reflect.MakeSlice(v.Type(), v.Len(), v.Len())
+		elemKind := v.Type().Elem().Kind()
+		if elemKind != reflect.Slice && elemKind != reflect.Ptr {
+			reflect.Copy(cp, v)
+			return cp, true
+		}
+		for i := range v.Len() {
+			elem, _ := cloneStructValue(v.Index(i), depth-1)
+			cp.Index(i).Set(elem)
+		}
+		return cp, true
+	case reflect.Ptr:
+		if v.IsNil() {
+			return v, false
+		}
+		cp := reflect.New(v.Type().Elem())
+		elem, _ := cloneStructValue(v.Elem(), depth-1)
+		cp.Elem().Set(elem)
+		return cp, true
+	default:
+		return v, false
+	}
+}
+
+func (p pendingStructColumn) build(field *entity.Field, pathReplaceOp *schemapb.FieldPartialUpdateOp) (column.Column, error) {
+	schema := p.schema
+	fallbackElementCount := 0
+	if pathReplaceOp != nil {
+		if schema == nil {
+			return nil, errors.New("struct schema is required")
+		}
+		var err error
+		schema, err = selectPathReplaceChildren(p.name, pathReplaceOp.GetPath(), schema, len(p.rows), func(i int) (map[string]any, error) {
+			return p.rows[i], nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		fallbackElementCount = 1
+	}
+	structCol, err := column.NewColumnStructArrayWithFallbackElementCount(p.name, schema, fallbackElementCount)
 	if err != nil {
 		return nil, err
 	}
-	for _, row := range rows {
+	if field != nil {
+		if err := column.ApplyStructSchema(structCol, field.StructSchema); err != nil {
+			return nil, err
+		}
+	}
+	for _, row := range p.rows {
 		if row == nil {
 			structCol.SetNullable(true)
 			break
 		}
 	}
-	for i, row := range rows {
+	for i, row := range p.rows {
 		if err := structCol.AppendValue(row); err != nil {
 			return nil, errors.Wrapf(err, "row %d", i)
 		}
@@ -489,11 +600,41 @@ func (opt *columnBasedDataOption) setFieldPartialUpdateOp(op *schemapb.FieldPart
 	// operations. Preserve the existing last-write-wins behavior here and let
 	// Proxy reject requests that actually contain duplicate field_ops entries.
 	fieldName := op.GetFieldName()
-	if op.GetOp() == schemapb.FieldPartialUpdateOp_REPLACE {
+	if op.GetOp() == schemapb.FieldPartialUpdateOp_REPLACE && !isStructSubFieldName(fieldName) {
 		delete(opt.partialOps, fieldName)
 		return
 	}
 	opt.partialOps[fieldName] = op
+}
+
+// Match the Proxy's typeutil.IsStructSubField convention.
+func isStructSubFieldName(name string) bool {
+	return strings.Contains(name, "[")
+}
+
+func (opt *columnBasedDataOption) validateInsertOptions() error {
+	if opt.writeCondition != nil {
+		return unsupportedDMLWriteConditionError("Insert")
+	}
+	return nil
+}
+
+func (opt *columnBasedDataOption) validateUpsertOptions() error {
+	for _, name := range slices.Sorted(maps.Keys(opt.partialOps)) {
+		if opt.partialOps[name].GetOp() == schemapb.FieldPartialUpdateOp_REPLACE && isStructSubFieldName(name) {
+			return unsupportedStructSubFieldReplaceError(name)
+		}
+	}
+	return nil
+}
+
+func (opt *columnBasedDataOption) hasNonReplaceOps() bool {
+	for _, op := range opt.partialOps {
+		if op.GetOp() != schemapb.FieldPartialUpdateOp_REPLACE {
+			return true
+		}
+	}
+	return false
 }
 
 // buildFieldOps materializes the recorded FieldPartialUpdateOp directives
@@ -509,7 +650,8 @@ func (opt *columnBasedDataOption) buildFieldOps() []*schemapb.FieldPartialUpdate
 		return nil
 	}
 	out := make([]*schemapb.FieldPartialUpdateOp, 0, len(opt.partialOps))
-	for _, op := range opt.partialOps {
+	for _, name := range slices.Sorted(maps.Keys(opt.partialOps)) {
+		op := opt.partialOps[name]
 		if op.GetOp() == schemapb.FieldPartialUpdateOp_REPLACE {
 			continue
 		}
@@ -525,17 +667,53 @@ func (opt *columnBasedDataOption) CollectionName() string {
 	return opt.collName
 }
 
+func (opt *columnBasedDataOption) materializeColumns(schema *entity.Schema, ops map[string]*schemapb.FieldPartialUpdateOp) ([]column.Column, error) {
+	if len(opt.pendingStructColumns) == 0 {
+		return opt.columns, nil
+	}
+	structFields := make(map[string]*entity.Field)
+	for _, field := range schema.Fields {
+		if field.DataType == entity.FieldTypeArray && field.ElementType == entity.FieldTypeStruct {
+			structFields[field.Name] = field
+		}
+	}
+	columns := slices.Clip(opt.columns)
+	for _, pending := range opt.pendingStructColumns {
+		field := structFields[pending.name]
+		var pathReplaceOp *schemapb.FieldPartialUpdateOp
+		if field != nil && isStructPathReplace(field, ops[pending.name]) {
+			pathReplaceOp = ops[pending.name]
+		}
+		col, err := pending.build(field, pathReplaceOp)
+		if err != nil {
+			return nil, errors.Wrapf(err, "WithStructArrayColumn(%q)", pending.name)
+		}
+		columns = append(columns, col)
+	}
+	return columns, nil
+}
+
+func isStructPathReplace(field *entity.Field, op *schemapb.FieldPartialUpdateOp) bool {
+	return op.GetOp() == schemapb.FieldPartialUpdateOp_PATH_REPLACE &&
+		field.DataType == entity.FieldTypeArray && field.ElementType == entity.FieldTypeStruct
+}
+
 func (opt *columnBasedDataOption) InsertRequest(coll *entity.Collection) (*milvuspb.InsertRequest, error) {
-	if opt.deferredErr != nil {
-		return nil, opt.deferredErr
+	if err := opt.validateInsertOptions(); err != nil {
+		return nil, err
 	}
-	if opt.writeCondition != nil {
-		return nil, unsupportedDMLWriteConditionError("Insert")
-	}
-	fieldsData, rowNum, err := opt.processInsertColumns(coll.Schema, opt.columns...)
+	columns, err := opt.materializeColumns(coll.Schema, nil)
 	if err != nil {
 		return nil, err
 	}
+	fieldsData, rowNum, err := opt.processInsertColumns(coll.Schema, columns...)
+	if err != nil {
+		return nil, err
+	}
+	return opt.buildInsertRequest(coll, fieldsData, rowNum), nil
+}
+
+func (opt *columnBasedDataOption) buildInsertRequest(coll *entity.Collection, fieldsData []*schemapb.FieldData, rowNum int) *milvuspb.InsertRequest {
 	return &milvuspb.InsertRequest{
 		CollectionName:  opt.collName,
 		PartitionName:   opt.partitionName,
@@ -545,17 +723,25 @@ func (opt *columnBasedDataOption) InsertRequest(coll *entity.Collection) (*milvu
 		FieldsData:      fieldsData,
 		NumRows:         uint32(rowNum),
 		SchemaTimestamp: coll.UpdateTimestamp,
-	}, nil
+	}
 }
 
 func (opt *columnBasedDataOption) UpsertRequest(coll *entity.Collection) (*milvuspb.UpsertRequest, error) {
-	if opt.deferredErr != nil {
-		return nil, opt.deferredErr
+	if err := opt.validateUpsertOptions(); err != nil {
+		return nil, err
 	}
-	fieldsData, rowNum, err := opt.processInsertColumns(coll.Schema, opt.columns...)
+	columns, err := opt.materializeColumns(coll.Schema, opt.partialOps)
 	if err != nil {
 		return nil, err
 	}
+	fieldsData, rowNum, err := opt.processInsertColumns(coll.Schema, columns...)
+	if err != nil {
+		return nil, err
+	}
+	return opt.buildUpsertRequest(coll, fieldsData, rowNum), nil
+}
+
+func (opt *columnBasedDataOption) buildUpsertRequest(coll *entity.Collection, fieldsData []*schemapb.FieldData, rowNum int) *milvuspb.UpsertRequest {
 	// Materialize any WithArrayAppend/WithArrayRemove/WithFieldPartialOp
 	// directives into UpsertRequest.field_ops. Auto-promote partial_update
 	// when any non-REPLACE op or write_condition is present.
@@ -577,7 +763,7 @@ func (opt *columnBasedDataOption) UpsertRequest(coll *entity.Collection) (*milvu
 		PartialUpdate:   partialUpdate,
 		FieldOps:        fieldOps,
 		WriteCondition:  writeCondition,
-	}, nil
+	}
 }
 
 func NewColumnBasedInsertOption(collName string, columns ...column.Column) *columnBasedDataOption {
@@ -659,172 +845,165 @@ func (opt *rowBasedDataOption) WithFieldPartialOp(fieldName string, op schemapb.
 	return opt
 }
 
+func (opt *rowBasedDataOption) validateNoMixedColumns() error {
+	if len(opt.columns) > 0 || len(opt.pendingStructColumns) > 0 {
+		return mixedRowAndColumnOptionsError()
+	}
+	return nil
+}
+
 func (opt *rowBasedDataOption) InsertRequest(coll *entity.Collection) (*milvuspb.InsertRequest, error) {
-	if opt.writeCondition != nil {
-		return nil, unsupportedDMLWriteConditionError("Insert")
+	if err := opt.validateInsertOptions(); err != nil {
+		return nil, err
 	}
-	columns, err := row.AnyToColumns(opt.rows, opt.keepAutoIDPk, coll.Schema)
+	if err := opt.validateNoMixedColumns(); err != nil {
+		return nil, err
+	}
+	columns, err := row.AnyToColumnsWithOptions(opt.rows, row.ConvertOptions{
+		KeepAutoIDPk: opt.keepAutoIDPk,
+		Schema:       coll.Schema,
+	})
 	if err != nil {
 		return nil, err
 	}
-	opt.columnBasedDataOption.columns = columns
-	fieldsData, rowNum, err := opt.processInsertColumns(coll.Schema, opt.columns...)
+	fieldsData, _, err := opt.processInsertColumns(coll.Schema, columns...)
 	if err != nil {
 		return nil, err
 	}
-	return &milvuspb.InsertRequest{
-		CollectionName: opt.collName,
-		PartitionName:  opt.partitionName,
-		Namespace:      opt.namespace,
-		RlsPrincipal:   opt.rlsPrincipal,
-		SkipRls:        opt.skipRLS,
-		FieldsData:     fieldsData,
-		NumRows:        uint32(rowNum),
-	}, nil
+	return opt.buildInsertRequest(coll, fieldsData, len(opt.rows)), nil
 }
 
 func (opt *rowBasedDataOption) UpsertRequest(coll *entity.Collection) (*milvuspb.UpsertRequest, error) {
-	if opt.deferredErr != nil {
-		return nil, opt.deferredErr
+	if err := opt.validateUpsertOptions(); err != nil {
+		return nil, err
 	}
-	conversionSchema, err := opt.pathReplaceRowSchema(coll.Schema)
+	if err := opt.validateNoMixedColumns(); err != nil {
+		return nil, err
+	}
+	opts, err := opt.upsertRowConvertOptions(coll.Schema)
 	if err != nil {
 		return nil, err
 	}
-	// An AutoID primary key is a lookup key for Upsert. Unlike Insert, Upsert
-	// must always send it so the server can distinguish an update from a
-	// generated insert-on-not-found row.
-	columns, err := row.AnyToColumns(opt.rows, true, conversionSchema)
+	// An AutoID primary key is a lookup key for Upsert: retain it when present,
+	// enforce batch consistency, and leave an all-omitted key to server validation.
+	columns, err := row.AnyToColumnsWithOptions(opt.rows, opts)
 	if err != nil {
 		return nil, err
 	}
-	opt.columnBasedDataOption.columns = columns
-	fieldsData, rowNum, err := opt.processInsertColumns(coll.Schema, opt.columns...)
+	fieldsData, _, err := opt.processInsertColumns(coll.Schema, columns...)
 	if err != nil {
 		return nil, err
 	}
-	fieldOps := opt.buildFieldOps()
-	writeCondition := opt.buildWriteCondition()
-	partialUpdate := opt.partialUpdate
-	if len(fieldOps) > 0 || writeCondition != nil {
-		partialUpdate = true
-	}
-	return &milvuspb.UpsertRequest{
-		CollectionName: opt.collName,
-		PartitionName:  opt.partitionName,
-		Namespace:      opt.namespace,
-		RlsPrincipal:   opt.rlsPrincipal,
-		SkipRls:        opt.skipRLS,
-		FieldsData:     fieldsData,
-		NumRows:        uint32(rowNum),
-		PartialUpdate:  partialUpdate,
-		FieldOps:       fieldOps,
-		WriteCondition: writeCondition,
-	}, nil
+	return opt.buildUpsertRequest(coll, fieldsData, len(opt.rows)), nil
 }
 
-func (opt *rowBasedDataOption) pathReplaceRowSchema(schema *entity.Schema) (*entity.Schema, error) {
-	conversionSchema := schema
+func (opt *rowBasedDataOption) upsertRowConvertOptions(schema *entity.Schema) (row.ConvertOptions, error) {
+	opts := row.ConvertOptions{
+		KeepAutoIDPk:  true,
+		PartialUpdate: opt.partialUpdate || opt.hasNonReplaceOps() || opt.writeCondition != nil,
+		Schema:        schema,
+	}
 	for fieldIndex, field := range schema.Fields {
 		op := opt.partialOps[field.Name]
 		// Unknown fields and non-Struct Array fields stay server-authoritative.
-		if op.GetOp() != schemapb.FieldPartialUpdateOp_PATH_REPLACE ||
-			field.DataType != entity.FieldTypeArray || field.ElementType != entity.FieldTypeStruct {
+		if !isStructPathReplace(field, op) {
 			continue
 		}
-		mask, err := pathReplaceStructFieldMask(opt.rows, field.Name)
+		structSchema, err := selectPathReplaceChildren(field.Name, op.GetPath(), field.StructSchema, len(opt.rows), func(i int) (map[string]any, error) {
+			return pathReplaceStructOperand(opt.rows[i], i, field.Name)
+		})
 		if err != nil {
-			return nil, errors.Wrapf(err, "PATH_REPLACE field %q", field.Name)
+			return opts, err
 		}
-		structSchema, err := selectPathReplaceStructSchema(field, mask)
-		if err != nil {
-			return nil, err
-		}
-		// The operand must match the object selected by the path, not narrow it.
-		// Canonical path grammar remains server-authoritative.
-		if strings.Count(op.GetPath(), "[") == 1 {
-			if len(mask) != len(field.StructSchema.Fields) {
-				return nil, errors.Newf("PATH_REPLACE field %q whole element requires all struct children", field.Name)
-			}
-		} else if len(mask) != 1 || !strings.HasSuffix(op.GetPath(), "["+mask[0]+"]") {
-			return nil, errors.Newf("PATH_REPLACE field %q path requires exactly the selected child", field.Name)
-		}
-		if conversionSchema == schema {
+		if opts.Schema == schema {
 			cloned := *schema
 			cloned.Fields = slices.Clone(schema.Fields)
-			conversionSchema = &cloned
+			opts.Schema = &cloned
+			opts.StructFallbackElementCounts = make(map[string]int)
 		}
 		clonedField := *field
 		clonedField.StructSchema = structSchema
-		conversionSchema.Fields[fieldIndex] = &clonedField
+		opts.Schema.Fields[fieldIndex] = &clonedField
+		opts.StructFallbackElementCounts[field.Name] = 1
 	}
-	return conversionSchema, nil
+	return opts, nil
 }
 
-func selectPathReplaceStructSchema(field *entity.Field, mask []string) (*entity.StructSchema, error) {
-	if field.StructSchema == nil {
-		return nil, errors.Newf("struct array field %q has no child schema", field.Name)
+func pathReplaceStructOperand(row any, rowIndex int, fieldName string) (map[string]any, error) {
+	fields, err := rowutil.ParseFields(reflect.ValueOf(row))
+	if err != nil {
+		return nil, err
 	}
-	selected := make(map[string]struct{}, len(mask))
-	for _, name := range mask {
-		selected[name] = struct{}{}
+	field, found := fields[fieldName]
+	if !found {
+		return nil, errors.Newf("row %d is missing struct array field %q", rowIndex, fieldName)
 	}
-	result := entity.NewStructSchema()
-	for _, child := range field.StructSchema.Fields {
-		if _, ok := selected[child.Name]; ok {
-			result.WithField(child)
-			delete(selected, child.Name)
+	value := field.Value
+	for value.Kind() == reflect.Interface || value.Kind() == reflect.Ptr {
+		value = value.Elem()
+	}
+	if !value.IsValid() {
+		return nil, nil
+	}
+	operand, ok := value.Interface().(map[string]any)
+	if !ok {
+		return nil, errors.Newf("row %d struct array field %q must be map[string]any, got %s", rowIndex, fieldName, value.Type())
+	}
+	return operand, nil
+}
+
+// selectPathReplaceChildren narrows schema to the union of struct children
+// present across the batch. Path grammar, whole-element requirements, and
+// single-child matching remain server-authoritative in Proxy; explicit child
+// paths reject empty row maps so omitted keys are not silently encoded as null.
+func selectPathReplaceChildren(name, path string, schema *entity.StructSchema, rowCount int, operandAt func(int) (map[string]any, error)) (*entity.StructSchema, error) {
+	if schema == nil {
+		return nil, errors.Newf("struct array field %q has no child schema", name)
+	}
+	allowEmptyRow := strings.Count(path, "[") == 1
+	children := make(map[string]*entity.Field, len(schema.Fields))
+	for _, child := range schema.Fields {
+		if child == nil {
+			return nil, errors.Newf("struct array field %q contains a nil child", name)
 		}
+		if children[child.Name] != nil {
+			return nil, errors.Newf("struct array field %q has duplicate child %q", name, child.Name)
+		}
+		children[child.Name] = child
 	}
-	for name := range selected {
-		return nil, errors.Newf("struct array field %q has no child %q", field.Name, name)
-	}
-	return result, nil
-}
-
-func pathReplaceStructFieldMask(rows []interface{}, fieldName string) ([]string, error) {
-	var expected []string
-	for rowIndex, inputRow := range rows {
-		fields, err := rowutil.ParseFields(reflect.ValueOf(inputRow))
+	present := make(map[string]bool)
+	for i := range rowCount {
+		operand, err := operandAt(i)
 		if err != nil {
 			return nil, err
 		}
-		field, found := fields[fieldName]
-		if !found {
-			return nil, errors.Newf("row %d is missing struct array field %q", rowIndex, fieldName)
+		if operand == nil {
+			return nil, errors.Newf("row %d struct array field %q must not be null for PATH_REPLACE", i, name)
 		}
-		value := field.Value
-		for value.IsValid() && (value.Kind() == reflect.Interface || value.Kind() == reflect.Ptr) {
-			if value.IsNil() {
-				return nil, errors.Newf(
-					"row %d struct array field %q must not be null for PATH_REPLACE", rowIndex, fieldName)
+		if !allowEmptyRow && len(operand) == 0 {
+			return nil, errors.Newf("row %d struct array field %q child mask must not be empty", i, name)
+		}
+		var unknown []string
+		for key := range operand {
+			if children[key] == nil {
+				unknown = append(unknown, key)
 			}
-			value = value.Elem()
+			present[key] = true
 		}
-		if !value.IsValid() || value.Kind() != reflect.Map || value.Type().Key().Kind() != reflect.String {
-			return nil, errors.Newf(
-				"row %d struct array field %q must be map[string]any, got %s", rowIndex, fieldName, value.Kind())
-		}
-		mask := make([]string, 0, value.Len())
-		iter := value.MapRange()
-		for iter.Next() {
-			mask = append(mask, iter.Key().String())
-		}
-		sort.Strings(mask)
-		if len(mask) == 0 {
-			return nil, errors.Newf("row %d struct array field %q child mask must not be empty", rowIndex, fieldName)
-		}
-		if rowIndex == 0 {
-			expected = mask
-			continue
-		}
-		if !slices.Equal(expected, mask) {
-			return nil, errors.Newf(
-				"row %d struct array field %q child mask %v does not match request mask %v",
-				rowIndex, fieldName, mask, expected)
+		if len(unknown) > 0 {
+			return nil, errors.Newf("struct array field %q has no child %q", name, slices.Min(unknown))
 		}
 	}
-	return expected, nil
+	if len(present) == 0 {
+		return nil, errors.Newf("PATH_REPLACE field %q child mask must not be empty", name)
+	}
+	selected := entity.NewStructSchema()
+	for _, child := range schema.Fields {
+		if present[child.Name] {
+			selected.WithField(child)
+		}
+	}
+	return selected, nil
 }
 
 func (opt *rowBasedDataOption) WriteBackPKs(sch *entity.Schema, pks column.Column) error {

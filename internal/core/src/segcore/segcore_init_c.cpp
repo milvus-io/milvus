@@ -133,6 +133,18 @@ SegcoreGetLazyColumnGroupEnabled() {
 }
 
 extern "C" void
+SegcoreSetLazyIndexSlotEnabled(const bool value) {
+    milvus::segcore::SegcoreConfig::default_config()
+        .set_lazy_index_slot_enabled(value);
+}
+
+extern "C" bool
+SegcoreGetLazyIndexSlotEnabled() {
+    return milvus::segcore::SegcoreConfig::default_config()
+        .get_lazy_index_slot_enabled();
+}
+
+extern "C" void
 SegcoreSetNlist(const int64_t value) {
     milvus::segcore::SegcoreConfig& config =
         milvus::segcore::SegcoreConfig::default_config();

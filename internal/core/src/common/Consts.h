@@ -115,7 +115,9 @@ const std::string JSON_CAST_TYPE = "json_cast_type";
 const std::string JSON_PATH = "json_path";
 const std::string JSON_CAST_FUNCTION = "json_cast_function";
 const bool DEFAULT_OPTIMIZE_EXPR_ENABLED = true;
-const bool DEFAULT_ENABLE_DRIVER_PREFETCH = true;
+// Same default as common.enableDriverPrefetch. QueryNode and StreamingNode set
+// the value from the config when they initialize segcore.
+const bool DEFAULT_ENABLE_DRIVER_PREFETCH = false;
 const bool DEFAULT_JSON_KEY_STATS_ENABLED = true;
 const bool DEFAULT_GROWING_JSON_KEY_STATS_ENABLED = false;
 const bool DEFAULT_CONFIG_PARAM_TYPE_CHECK_ENABLED = true;
@@ -133,6 +135,9 @@ const std::string STORAGE_VERSION_KEY = "storage_version";
 const std::string DIM_KEY = "dim";
 const std::string DATA_TYPE_KEY = "data_type";
 const std::string ELEMENT_TYPE_KEY = "element_type";
+const std::string MIN_EFFECTIVE_ROWS_KEY = "min_effective_rows";
+const std::string INDEX_FIELD_SIZE_KEY = "index_field_size";
+const std::string INDEX_READ_BATCH_BYTES_KEY = "index_read_batch_bytes";
 const std::string INDEX_NUM_ROWS_KEY = "index_num_rows";
 const std::string SEGMENT_MANIFEST_KEY = "segment_manifest";
 const std::string STATS_BASE_PATH_KEY = "stats_base_path";

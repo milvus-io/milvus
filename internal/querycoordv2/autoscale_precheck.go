@@ -241,9 +241,89 @@ func (s *Server) evaluateLoadResource(ctx context.Context, req *job.AlterLoadCon
 
 func recordLoadResourceDemand(requiredByRG map[string]autoscaleResourceUsage) {
 	for rgName, usage := range requiredByRG {
-		metrics.QueryCoordLoadDemandMemoryBytes.WithLabelValues(rgName).Add(float64(usage.memoryBytes))
-		metrics.QueryCoordLoadDemandDiskBytes.WithLabelValues(rgName).Add(float64(usage.diskBytes))
+		metrics.QueryCoordLoadDemandMemoryBytes.WithLabelValues(rgName, metrics.LoadDemandSourceLoad).Add(float64(usage.memoryBytes))
+		metrics.QueryCoordLoadDemandDiskBytes.WithLabelValues(rgName, metrics.LoadDemandSourceLoad).Add(float64(usage.diskBytes))
 	}
+}
+
+type importDemandTarget struct {
+	replicas int64
+	record   func(memory, disk int64)
+}
+
+// GetImportLoadDemandRecorder captures the loaded partitions, fields and
+// placement for a synchronous estimate in the import checker. Returning nil
+// lets the checker skip collecting the job's segment IDs.
+func (s *Server) GetImportLoadDemandRecorder(ctx context.Context, collectionID int64) func([]int64) {
+	if !paramtable.Get().QueryCoordCfg.AutoscalePrecheckEnabled.GetAsBool() || s.State() != commonpb.StateCode_Healthy {
+		return nil
+	}
+	config := s.getCurrentLoadConfig(ctx, collectionID)
+	if config.Collection == nil || len(config.Replicas) == 0 {
+		return nil
+	}
+	var loaded []int64
+	for id, partition := range config.Partitions {
+		if partition.GetStatus() == querypb.LoadStatus_Loaded {
+			loaded = append(loaded, id)
+		}
+	}
+	if len(loaded) == 0 {
+		return nil
+	}
+
+	var targets []importDemandTarget
+	for rg, count := range config.GetReplicaNumber() {
+		if record := s.meta.ImportDemandRecorder(rg); record != nil {
+			targets = append(targets, importDemandTarget{replicas: int64(count), record: record})
+		}
+	}
+	if len(targets) == 0 {
+		return nil
+	}
+	fields := config.GetLoadFields()
+	return func(ids []int64) {
+		ctx, cancel := context.WithTimeout(ctx, paramtable.Get().QueryCoordCfg.BrokerTimeout.GetAsDuration(time.Millisecond))
+		defer cancel()
+		usage, err := s.estimateImportLoadResource(ctx, collectionID, loaded, ids, fields)
+		if err != nil {
+			mlog.Warn(ctx, "failed to estimate import load demand", mlog.FieldCollectionID(collectionID), mlog.Err(err))
+			return
+		}
+		for _, target := range targets {
+			total := usage.multiply(target.replicas)
+			target.record(total.memoryBytes, total.diskBytes)
+		}
+	}
+}
+
+func (s *Server) estimateImportLoadResource(ctx context.Context, collectionID int64, partitionIDs, segmentIDs, loadFields []int64) (autoscaleResourceUsage, error) {
+	_, recoverySegments, err := s.broker.GetRecoveryInfoV2(ctx, collectionID, partitionIDs...)
+	if err != nil {
+		return autoscaleResourceUsage{}, err
+	}
+	// Recovery selects the visible side of a compaction. Restrict full segment
+	// and index lookups to this job's outputs on that side.
+	candidates := typeutil.NewUniqueSet(segmentIDs...)
+	var ids []int64
+	for _, segment := range recoverySegments {
+		if candidates.Contain(segment.GetID()) {
+			ids = append(ids, segment.GetID())
+		}
+	}
+	if len(ids) == 0 {
+		return autoscaleResourceUsage{}, nil
+	}
+
+	segments, indexes, err := s.getLoadResourceMetadata(ctx, collectionID, ids)
+	if err != nil {
+		return autoscaleResourceUsage{}, err
+	}
+	collection, err := s.broker.DescribeCollection(ctx, collectionID)
+	if err != nil {
+		return autoscaleResourceUsage{}, err
+	}
+	return estimateLoadResourceForLoadConfig(ctx, collection.GetSchema(), collection.GetProperties(), segments, indexes, loadFields)
 }
 
 func resourceUsageByRGToMB(usages map[string]autoscaleResourceUsage) map[string]map[string]float64 {
@@ -294,14 +374,7 @@ func (s *Server) requiredLoadResourceByRG(ctx context.Context, req *job.AlterLoa
 	segmentIDs := lo.Map(segments, func(segment *datapb.SegmentInfo, _ int) int64 {
 		return segment.GetID()
 	})
-	// Recovery info only carries compact segment metadata, while resource
-	// estimation needs the complete binlog and statistics payload.
-	segments, err = s.broker.GetSegmentInfo(ctx, segmentIDs...)
-	if err != nil {
-		return nil, err
-	}
-
-	indexes, err := getIndexInfoBySegments(ctx, s.broker, collectionID, segmentIDs)
+	segments, indexes, err := s.getLoadResourceMetadata(ctx, collectionID, segmentIDs)
 	if err != nil {
 		return nil, err
 	}
@@ -343,6 +416,20 @@ func (s *Server) requiredLoadResourceByRG(ctx context.Context, req *job.AlterLoa
 	}
 
 	return buildRequiredLoadResourceByRGForLoadConfig(expectedUsage, currentUsage, currentReplicasNumber, req.Expected.ExpectedReplicaNumber), nil
+}
+
+// Recovery info only carries compact segment metadata, while resource
+// estimation needs the complete binlog and statistics payload.
+func (s *Server) getLoadResourceMetadata(ctx context.Context, collectionID int64, segmentIDs []int64) ([]*datapb.SegmentInfo, map[int64][]*querypb.FieldIndexInfo, error) {
+	segments, err := s.broker.GetSegmentInfo(ctx, segmentIDs...)
+	if err != nil {
+		return nil, nil, err
+	}
+	indexes, err := getIndexInfoBySegments(ctx, s.broker, collectionID, segmentIDs)
+	if err != nil {
+		return nil, nil, err
+	}
+	return segments, indexes, nil
 }
 
 func currentSchema(req *job.AlterLoadConfigRequest) *schemapb.CollectionSchema {

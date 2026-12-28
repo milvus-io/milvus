@@ -12,6 +12,7 @@
 #include <gtest/gtest.h>
 #include <stdint.h>
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
@@ -27,10 +28,14 @@
 #include <unistd.h>
 #include <vector>
 
+#include "folly/ScopeGuard.h"
 #include "common/ChunkTarget.h"
+#include "common/OpContext.h"
 #include "common/EasyAssert.h"
 #include "gtest/gtest.h"
 #include "storage/FileWriter.h"
+#include "storage/LoadSequence.h"
+#include "storage/ThreadPool.h"
 #include "test_utils/Constants.h"
 
 using namespace milvus;
@@ -47,6 +52,14 @@ class FileWriterTestAccessor {
 
     static void
     SetSyncFileDataHook(FileWriter& writer, std::function<void()> hook) {
+        writer.sync_file_data_hook_for_test_ = [hook = std::move(hook)] {
+            hook();
+            return 0;
+        };
+    }
+
+    static void
+    SetSyncResultHook(FileWriter& writer, std::function<int()> hook) {
         writer.sync_file_data_hook_for_test_ = std::move(hook);
     }
 
@@ -95,6 +108,98 @@ ReadFile(const std::string& filename) {
 
 }  // namespace
 
+TEST_F(FileWriterTest, WriterDrainsPendingLoadsBySequenceWhenDisabled) {
+    using namespace std::chrono_literals;
+    OpContext older;
+    OpContext newer;
+    std::vector<int> order;
+    std::promise<void> entered;
+    std::promise<void> release;
+    auto gate = release.get_future().share();
+    FileWriteWorkerPool writer;
+    writer.SetWorker(1);
+    ASSERT_TRUE(writer.AddTask([&] {
+        entered.set_value();
+        gate.wait();
+    }));
+    auto unblock = folly::makeGuard([&] { release.set_value(); });
+    ASSERT_EQ(entered.get_future().wait_for(5s), std::future_status::ready);
+
+    // Bind the source pool's group and submit across a worker boundary.
+    ThreadPool source(1, "writer_source", /*order_loads_by_sequence=*/true);
+    auto submit = [&](const OpContext& ctx, int id) {
+        ScopedLoadSequence bind(&ctx, &source);
+        return source
+            .Submit([&, id] {
+                return writer.AddTask([&, id] { order.push_back(id); });
+            })
+            .get();
+    };
+    ASSERT_TRUE(submit(newer, 3));
+    ASSERT_TRUE(submit(older, 1));
+    ASSERT_TRUE(submit(older, 2));
+
+    auto disable = std::async(std::launch::async, [&] { writer.SetWorker(0); });
+    const auto deadline = std::chrono::steady_clock::now() + 5s;
+    while (writer.HasPool() && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::yield();
+    }
+    EXPECT_FALSE(writer.HasPool());
+    EXPECT_FALSE(writer.AddTask([] {}));
+    unblock.dismiss();
+    release.set_value();
+    disable.get();
+    EXPECT_EQ(order, (std::vector<int>{1, 2, 3}));
+}
+
+TEST_F(FileWriterTest, ResizePreservesPendingSequenceWrites) {
+    using namespace std::chrono_literals;
+    if (std::thread::hardware_concurrency() < 2) {
+        GTEST_SKIP();
+    }
+    std::promise<void> entered;
+    std::promise<void> release;
+    std::promise<void> pending;
+    auto gate = release.get_future().share();
+    FileWriteWorkerPool writer;
+    writer.SetWorker(1);
+    ASSERT_TRUE(writer.AddTask([&] {
+        entered.set_value();
+        gate.wait();
+    }));
+    auto unblock = folly::makeGuard([&] { release.set_value(); });
+    ASSERT_EQ(entered.get_future().wait_for(5s), std::future_status::ready);
+    ASSERT_TRUE(writer.AddTask([&] { pending.set_value(); }));
+
+    // A new worker must pick up work queued before the resize, without
+    // waiting for the blocked worker or moving submissions to a new pool.
+    auto resize = std::async(std::launch::async, [&] {
+        writer.SetWorker(1);
+        writer.SetWorker(2);
+    });
+    EXPECT_EQ(pending.get_future().wait_for(5s), std::future_status::ready);
+    unblock.dismiss();
+    release.set_value();
+    resize.get();
+    writer.SetWorker(1);
+    writer.SetWorker(0);
+    EXPECT_FALSE(writer.HasPool());
+}
+
+TEST_F(FileWriterTest, SequenceWriterFallsBackAfterPoolDisabled) {
+    auto& pool = FileWriteWorkerPool::GetInstance();
+    pool.SetWorker(1);
+    auto reset = folly::makeGuard([&] { pool.SetWorker(0); });
+    FileWriter::SetMode(FileWriter::WriteMode::BUFFERED);
+    const auto file = (test_dir_ / "fallback").string();
+    FileWriter writer(file);
+    pool.SetWorker(0);
+    std::string data(FileWriter::GetBufferSize() + 1, 'x');
+    writer.Write(data.data(), data.size());
+    EXPECT_EQ(writer.Finish(), data.size());
+    EXPECT_EQ(ReadFile(file), data);
+}
+
 // Test basic file writing functionality with buffered IO
 TEST_F(FileWriterTest, BasicWriteWithBufferedIO) {
     FileWriter::SetMode(FileWriter::WriteMode::BUFFERED);
@@ -111,6 +216,26 @@ TEST_F(FileWriterTest, BasicWriteWithBufferedIO) {
     std::string content((std::istreambuf_iterator<char>(file)),
                         std::istreambuf_iterator<char>());
     EXPECT_EQ(content, test_data);
+}
+
+TEST_F(FileWriterTest, FinishRetriesOnlyInterruptedSyncs) {
+    FileWriter::SetMode(FileWriter::WriteMode::BUFFERED);
+    for (int final_error : {0, EIO}) {
+        FileWriter writer((test_dir_ / "sync_retry").string());
+        writer.SetFdatasyncOnFinish();
+        writer.Write("x", 1);
+        int attempts = 0;
+        FileWriterTestAccessor::SetSyncResultHook(writer, [&] {
+            errno = ++attempts <= 2 ? EINTR : final_error;
+            return errno == 0 ? 0 : -1;
+        });
+        if (final_error == 0) {
+            EXPECT_EQ(writer.Finish(), 1);
+        } else {
+            EXPECT_THROW(writer.Finish(), std::exception);
+        }
+        EXPECT_EQ(attempts, 3);
+    }
 }
 
 TEST_F(FileWriterTest, FinishWithFdatasyncWriteback) {

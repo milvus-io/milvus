@@ -30,6 +30,7 @@
 #include "common/Tracer.h"
 #include "fmt/core.h"
 #include "glog/logging.h"
+#include "index/ArrayIndexElements.h"
 #include "index/BitmapIndex.h"
 #include "index/HybridScalarIndex.h"
 #include "index/IndexFactory.h"
@@ -143,22 +144,12 @@ ScalarIndexType
 HybridScalarIndex<T>::SelectBuildTypeForArrayType(
     const std::vector<FieldDataPtr>& field_datas) {
     std::set<T> distinct_vals;
-    for (const auto& data : field_datas) {
-        auto slice_row_num = data->get_num_rows();
-        for (size_t i = 0; i < slice_row_num; ++i) {
-            auto array =
-                reinterpret_cast<const milvus::Array*>(data->RawValue(i));
-            for (size_t j = 0; j < array->length(); ++j) {
-                auto val = array->template get_data_unchecked<T>(j);
-                distinct_vals.insert(val);
-
-                // Limit the bitmap index cardinality because of memory usage
-                if (distinct_vals.size() > bitmap_index_cardinality_limit_) {
-                    break;
-                }
-            }
+    VisitArrayElements<T>(field_datas, [&](int64_t, const T* value) {
+        if (value) {
+            distinct_vals.insert(*value);
         }
-    }
+        return distinct_vals.size() < bitmap_index_cardinality_limit_;
+    });
     // For array types, always use BITMAP for low cardinality. For high
     // cardinality, nested indexes index the flattened scalar elements, so the
     // sort index can serve them and STL_SORT replaces INVERTED once the whole

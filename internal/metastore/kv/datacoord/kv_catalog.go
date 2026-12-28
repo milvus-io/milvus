@@ -1316,6 +1316,22 @@ func (kc *Catalog) SaveSnapshot(ctx context.Context, snapshot *datapb.SnapshotIn
 	return kc.MetaKv.Save(ctx, key, string(value))
 }
 
+func (kc *Catalog) GetSnapshot(ctx context.Context, collectionID int64, snapshotID int64) (*datapb.SnapshotInfo, bool, error) {
+	key := buildSnapshotKey(collectionID, snapshotID)
+	value, err := kc.MetaKv.Load(ctx, key)
+	if err != nil {
+		if errors.Is(err, merr.ErrIoKeyNotFound) {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	snapshot := &datapb.SnapshotInfo{}
+	if err := proto.Unmarshal([]byte(value), snapshot); err != nil {
+		return nil, false, err
+	}
+	return snapshot, true, nil
+}
+
 func (kc *Catalog) DropSnapshot(ctx context.Context, collectionID int64, snapshotID int64) error {
 	key := buildSnapshotKey(collectionID, snapshotID)
 	return kc.MetaKv.Remove(ctx, key)

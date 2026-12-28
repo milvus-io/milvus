@@ -107,7 +107,6 @@ func newWriterContextImportMeta(t *testing.T, job *datapb.ImportJob) ImportMeta 
 	catalog.EXPECT().SaveReshardTask(mock.Anything, mock.Anything).Return(nil).Maybe()
 	require.NoError(t, im.AddJob(context.Background(), &Job{
 		ImportJob: job,
-		Tr:        timerecord.NewTimeRecorder("import key test"),
 	}))
 	return im
 }

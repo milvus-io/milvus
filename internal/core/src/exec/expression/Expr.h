@@ -63,6 +63,7 @@ enum class ExprExecPath {
 inline std::vector<PinWrapper<const index::IndexBase*>>
 PinIndex(milvus::OpContext* op_ctx,
          const segcore::SegmentInternalInterface* segment,
+         const segcore::SegmentReadSnapshot* snapshot,
          const FieldMeta& field_meta,
          const std::vector<std::string>& path = {},
          DataType data_type = DataType::NONE,
@@ -70,6 +71,14 @@ PinIndex(milvus::OpContext* op_ctx,
          bool is_array = false) {
     if (field_meta.get_data_type() == DataType::JSON) {
         auto pointer = milvus::Json::pointer(path);
+        if (snapshot) {
+            return snapshot->PinJsonIndex(op_ctx,
+                                          field_meta.get_id(),
+                                          pointer,
+                                          data_type,
+                                          any_type,
+                                          is_array);
+        }
         return segment->PinJsonIndex(op_ctx,
                                      field_meta.get_id(),
                                      pointer,
@@ -77,7 +86,8 @@ PinIndex(milvus::OpContext* op_ctx,
                                      any_type,
                                      is_array);
     } else {
-        return segment->PinIndex(op_ctx, field_meta.get_id());
+        return snapshot ? snapshot->PinIndex(op_ctx, field_meta.get_id())
+                        : segment->PinIndex(op_ctx, field_meta.get_id());
     }
 }
 
@@ -325,6 +335,15 @@ class Expr : public std::enable_shared_from_this<Expr> {
         return signature_;
     }
 
+    // Track boolean polarity before execution. AND/OR preserve polarity;
+    // NOT reverses it. Legacy EXISTS may omit matches only in positive contexts.
+    virtual void
+    SetFilterNegated(bool negated) {
+        for (auto& input : inputs_) {
+            input->SetFilterNegated(negated);
+        }
+    }
+
     // check if this expression can be executed all at once without batch iteration.
     virtual bool
     CanExecuteAllAtOnce() const {
@@ -351,7 +370,9 @@ class Expr : public std::enable_shared_from_this<Expr> {
     // whose operands keep that property (AND/OR) override this to accept the
     // mark and propagate it to their inputs; everywhere else (in particular
     // NOT, where FALSE and UNKNOWN produce different results) the default
-    // no-op stops the propagation.
+    // no-op stops the propagation. A marked expression need only preserve
+    // the set of TRUE rows. Its output may encode UNKNOWN as valid FALSE,
+    // so callers must not use validity to distinguish UNKNOWN from FALSE.
     virtual void
     MarkNullRejecting() {
     }
@@ -468,9 +489,11 @@ class SegmentExpr : public Expr {
                 int32_t consistency_level,
                 bool allow_any_json_cast_type = false,
                 bool is_json_contains = false,
-                const query::PlanOptions& plan_options = {})
+                const query::PlanOptions& plan_options = {},
+                const segcore::SegmentReadSnapshot* snapshot = nullptr)
         : Expr(DataType::BOOL, std::move(input), name, op_ctx),
           segment_(const_cast<segcore::SegmentInternalInterface*>(segment)),
+          snapshot_(snapshot),
           field_id_(field_id),
           nested_path_(nested_path),
           value_type_(value_type),
@@ -492,7 +515,8 @@ class SegmentExpr : public Expr {
 
     void
     InitSegmentExpr() {
-        auto schema = segment_->get_schema_snapshot();
+        auto schema = snapshot_ ? snapshot_->get_schema_snapshot()
+                                : segment_->get_schema_snapshot();
         auto& field_meta = (*schema)[field_id_];
         field_type_ = field_meta.get_data_type();
         is_native_list_array_ = field_meta.get_data_type() == DataType::ARRAY &&
@@ -521,7 +545,8 @@ class SegmentExpr : public Expr {
         // Snapshot field-data availability together with num_data_chunk_.
         // Execution-path selection may happen after a concurrent reopen/load;
         // both decisions must observe the same construction-time view.
-        has_field_data_at_init_ = segment_->HasFieldData(field_id_);
+        has_field_data_at_init_ = snapshot_ ? snapshot_->HasFieldData(field_id_)
+                                            : segment_->HasFieldData(field_id_);
         if (has_field_data_at_init_) {
             if (segment_->is_chunked()) {
                 num_data_chunk_ = NumChunkData(field_id_);
@@ -544,10 +569,12 @@ class SegmentExpr : public Expr {
             return;
         }
         pinned_index_initialized_ = true;
-        auto schema = segment_->get_schema_snapshot();
+        auto schema = snapshot_ ? snapshot_->get_schema_snapshot()
+                                : segment_->get_schema_snapshot();
         auto& field_meta = (*schema)[field_id_];
         pinned_index_ = PinIndex(op_ctx_,
                                  segment_,
+                                 snapshot_,
                                  field_meta,
                                  nested_path_,
                                  value_type_,
@@ -858,7 +885,8 @@ class SegmentExpr : public Expr {
             }
             if (UseIndexCursor()) {
                 MoveCursorForIndex();
-                if (segment_->HasFieldData(field_id_)) {
+                if (snapshot_ ? snapshot_->HasFieldData(field_id_)
+                              : segment_->HasFieldData(field_id_)) {
                     MoveCursorForData();
                 }
             } else if (exec_path_ == ExprExecPath::JsonStats) {
@@ -967,28 +995,29 @@ class SegmentExpr : public Expr {
         return *cached_index_valid_res_;
     }
 
+    // Segment row at which the next sequential batch starts.
     int64_t
-    GetNextBatchSize() {
+    GetCurrentPosition() {
         EnsureExecPathDetermined();
         if (exec_path_ == ExprExecPath::JsonStats) {
-            const auto remaining = active_count_ - current_data_global_pos_;
-            return remaining <= 0 ? 0 : std::min(batch_size_, remaining);
+            return current_data_global_pos_;
         }
         auto current_chunk =
             UseIndexCursor() ? current_index_chunk_ : current_data_chunk_;
         auto current_chunk_pos = UseIndexCursor() ? current_index_chunk_pos_
                                                   : current_data_chunk_pos_;
-        auto current_rows = 0;
         if (segment_->is_chunked()) {
-            current_rows =
-                UseIndexCursor() && segment_->type() == SegmentType::Sealed
-                    ? current_chunk_pos
-                    : NumRowsUntilChunk(field_id_, current_chunk) +
-                          current_chunk_pos;
-        } else {
-            current_rows = current_chunk * size_per_chunk_ + current_chunk_pos;
+            return UseIndexCursor() && segment_->type() == SegmentType::Sealed
+                       ? current_chunk_pos
+                       : NumRowsUntilChunk(field_id_, current_chunk) +
+                             current_chunk_pos;
         }
-        const auto remaining = active_count_ - current_rows;
+        return current_chunk * size_per_chunk_ + current_chunk_pos;
+    }
+
+    int64_t
+    GetNextBatchSize() {
+        const auto remaining = active_count_ - GetCurrentPosition();
         return remaining <= 0 ? 0 : std::min(batch_size_, remaining);
     }
 
@@ -1358,7 +1387,7 @@ class SegmentExpr : public Expr {
             }
         }
 
-        auto skip_index = segment_->GetSkipIndex();
+        auto skip_index = GetSkipIndex();
 
         // Read arbitrary offsets from non-owning view columns. Input order is
         // preserved, while adjacent candidates in the same chunk share one
@@ -1982,11 +2011,103 @@ class SegmentExpr : public Expr {
         return static_cast<bool>(skip_func) && !is_element_nullable_;
     }
 
+    const TargetBitmap&
+    GetCachedElementIndexValidBitmap() {
+        if (cached_index_valid_res_) {
+            return *cached_index_valid_res_;
+        }
+        AssertInfo(num_index_chunk_ == 1 && !pinned_index_.empty(),
+                   "scalar index should have exactly 1 chunk, got {}",
+                   num_index_chunk_);
+        auto get_typed = [this]<typename ElemT>() -> const TargetBitmap& {
+            using Index = index::ScalarIndex<ElemT>;
+            const auto* reader =
+                dynamic_cast<const Index*>(pinned_index_[0].get());
+            AssertInfo(reader != nullptr, "element index type mismatch");
+            return GetCachedIndexValidBitmap(const_cast<Index*>(reader));
+        };
+        auto schema = snapshot_ ? snapshot_->get_schema_snapshot()
+                                : segment_->get_schema_snapshot();
+        const auto element_type = (*schema)[field_id_].get_element_type();
+        switch (element_type) {
+            case DataType::BOOL:
+                return get_typed.template operator()<bool>();
+            case DataType::INT8:
+                return get_typed.template operator()<int8_t>();
+            case DataType::INT16:
+                return get_typed.template operator()<int16_t>();
+            case DataType::INT32:
+                return get_typed.template operator()<int32_t>();
+            case DataType::INT64:
+            case DataType::TIMESTAMPTZ:
+                return get_typed.template operator()<int64_t>();
+            case DataType::FLOAT:
+                return get_typed.template operator()<float>();
+            case DataType::DOUBLE:
+                return get_typed.template operator()<double>();
+            case DataType::STRING:
+            case DataType::VARCHAR:
+            case DataType::TEXT:
+                return get_typed.template operator()<std::string>();
+            default:
+                ThrowInfo(UnexpectedError,
+                          "unsupported element type: {}",
+                          element_type);
+        }
+    }
+
+    template <typename T>
+    TargetBitmap
+    ProcessElementRangeValidity(OffsetVector* input, int64_t elem_count) {
+        return ProcessElementValidity(input, elem_count);
+    }
+
     // Element validity (1 = the element is not null) of the next element
     // batch, or of the element ids in input. Without input it consumes the
     // batch like an evaluation. Fields without null elements are not read.
     TargetBitmap
     ProcessElementValidity(OffsetVector* input, int64_t elem_count) {
+        if (is_element_nullable_ && UseIndexCursor()) {
+            const auto& bitmap = GetCachedElementIndexValidBitmap();
+            if (input != nullptr) {
+                AssertInfo(
+                    static_cast<int64_t>(input->size()) == elem_count,
+                    "element offset input size {} does not match expected {}",
+                    input->size(),
+                    elem_count);
+                TargetBitmap valid(elem_count, true);
+                if (!cached_index_all_valid_) {
+                    for (int64_t i = 0; i < elem_count; ++i) {
+                        const auto elem_id = (*input)[i];
+                        AssertInfo(elem_id >= 0 && static_cast<size_t>(
+                                                       elem_id) < bitmap.size(),
+                                   "element offset {} is outside index "
+                                   "validity size {}",
+                                   elem_id,
+                                   bitmap.size());
+                        valid[i] = bitmap[elem_id];
+                    }
+                }
+                return valid;
+            }
+            // Index validity is in element coordinates, but the cursor counts rows.
+            const auto offsets = GetStructElementOffsets(field_id_);
+            AssertInfo(offsets != nullptr,
+                       "StructElementOffsets not found for field {}",
+                       field_id_.get());
+            const auto start =
+                offsets->ElementIDRangeOfRow(current_index_chunk_pos_).first;
+            AssertInfo(
+                start + elem_count <= static_cast<int64_t>(bitmap.size()),
+                "index validity covers {} elements, batch needs [{}, {})",
+                bitmap.size(),
+                start,
+                start + elem_count);
+            TargetBitmap valid;
+            valid.append(bitmap, start, elem_count);
+            MoveCursorForIndex();
+            return valid;
+        }
         TargetBitmap valid(elem_count, true);
         if (!is_element_nullable_) {
             if (input == nullptr) {
@@ -2057,7 +2178,7 @@ class SegmentExpr : public Expr {
                    "StructElementOffsets not found for field {}",
                    field_id_.get());
 
-        auto skip_index = segment_->GetSkipIndex();
+        auto skip_index = GetSkipIndex();
 
         // The element ids arriving here come from
         // RowOffsetsToElementOffsets, which emits each row's element ids
@@ -2235,7 +2356,7 @@ class SegmentExpr : public Expr {
                 return int64_t{end_range.first - start_range.first};
             };
 
-            auto skip_index = segment_->GetSkipIndex();
+            auto skip_index = GetSkipIndex();
             const bool chunk_active =
                 !use_skip || !skip_func(*skip_index, field_id_, i);
             if (!chunk_active) {
@@ -2312,7 +2433,7 @@ class SegmentExpr : public Expr {
             if (size == 0)
                 continue;  //do not go empty-loop at the bound of the chunk
 
-            auto skip_index = segment_->GetSkipIndex();
+            auto skip_index = GetSkipIndex();
             auto process_chunk = [&](const T* data, ValidityView valid_data) {
                 auto skipped =
                     skip_func && skip_func(*skip_index, field_id_, i);
@@ -2427,7 +2548,7 @@ class SegmentExpr : public Expr {
             for (size_t i = current_data_chunk_; i < num_data_chunk_; i++) {
                 pf_chunk_ids.push_back(i);
             }
-            segment_->prefetch_chunks(op_ctx_, field_id_, pf_chunk_ids);
+            PrefetchChunks(field_id_, pf_chunk_ids);
             prefetched_ = true;
         }
 
@@ -2446,7 +2567,7 @@ class SegmentExpr : public Expr {
                 int64_t offset = start_offset + j;
                 segment_offsets_array[j] = static_cast<int32_t>(offset);
             }
-            auto skip_index = segment_->GetSkipIndex();
+            auto skip_index = GetSkipIndex();
             if (!skip_func || !skip_func(*skip_index, field_id_, i)) {
                 if constexpr (std::is_same_v<T, std::string_view> ||
                               std::is_same_v<T, Json> ||
@@ -2639,7 +2760,7 @@ class SegmentExpr : public Expr {
     template <typename T, typename FUNC, typename... ValTypes>
     VectorPtr
     ProcessIndexChunks(FUNC func, const ValTypes&... values) {
-        return ProcessIndexChunksImpl<T>(func, false, values...);
+        return ProcessIndexChunksImpl<T>(func, false, nullptr, values...);
     }
 
     // ProcessIndexChunks with func_returns_row_level flag
@@ -2648,7 +2769,7 @@ class SegmentExpr : public Expr {
     template <typename T, typename FUNC, typename... ValTypes>
     VectorPtr
     ProcessIndexChunksWithRowLevel(FUNC func, const ValTypes&... values) {
-        return ProcessIndexChunksImpl<T>(func, true, values...);
+        return ProcessIndexChunksImpl<T>(func, true, nullptr, values...);
     }
 
     TargetBitmap
@@ -2698,9 +2819,13 @@ class SegmentExpr : public Expr {
 
     template <typename T, typename FUNC, typename... ValTypes>
     VectorPtr
-    ProcessIndexChunksImpl(FUNC func,
-                           bool func_returns_row_level,
-                           const ValTypes&... values) {
+    ProcessIndexChunksImpl(
+        FUNC func,
+        bool func_returns_row_level,
+        const std::conditional_t<std::is_same_v<T, std::string_view>,
+                                 std::string,
+                                 T>* point,
+        const ValTypes&... values) {
         typedef std::
             conditional_t<std::is_same_v<T, std::string_view>, std::string, T>
                 IndexInnerType;
@@ -2731,6 +2856,28 @@ class SegmentExpr : public Expr {
                 [this]() { return CacheSignature(); },
                 active_count_,
                 [&]() -> ExprCacheHelper::ComputeResult {
+                    if (execute_all_at_once_ && !cached_is_nested_index_ &&
+                        index_ptr->Count() == active_count_) {
+                        if (auto validity = index_ptr->SharedValidity()) {
+                            if (point) {
+                                if (auto posting =
+                                        index_ptr->SharedPosting(*point)) {
+                                    AssertInfo(posting->size() == active_count_,
+                                               "unexpected posting size");
+                                    return {TargetBitmap{},
+                                            TargetBitmap{},
+                                            std::move(validity),
+                                            std::move(posting)};
+                                }
+                            }
+                            auto data = func(index_ptr, values...);
+                            AssertInfo(data.size() == active_count_,
+                                       "unexpected index result size");
+                            return {std::move(data),
+                                    TargetBitmap{},
+                                    std::move(validity)};
+                        }
+                    }
                     TargetBitmap res = func(index_ptr, values...);
 
                     TargetBitmap valid_res;
@@ -2743,6 +2890,10 @@ class SegmentExpr : public Expr {
                 },
                 /*enable_cache_write=*/true,
                 flight_eligible ? &flight_options : nullptr);
+            if (cached.column) {
+                current_index_chunk_pos_ += active_count_;
+                return std::move(cached.column);
+            }
             cached_index_chunk_res_ = cached.result;
             cached_index_chunk_valid_res_ = cached.valid;
             cached_index_chunk_id_ = 0;
@@ -2863,7 +3014,8 @@ class SegmentExpr : public Expr {
                 // when T is ArrayView, the ScalarIndex<T> shall be ScalarIndex<ElementType>
                 // NOT ScalarIndex<ArrayView>
                 if constexpr (std::is_same_v<T, ArrayView>) {
-                    auto schema = segment_->get_schema_snapshot();
+                    auto schema = snapshot_ ? snapshot_->get_schema_snapshot()
+                                            : segment_->get_schema_snapshot();
                     auto element_type = (*schema)[field_id_].get_element_type();
                     switch (element_type) {
                         case DataType::BOOL: {
@@ -2937,7 +3089,8 @@ class SegmentExpr : public Expr {
                 // when T is ArrayView, the ScalarIndex<T> shall be ScalarIndex<ElementType>
                 // NOT ScalarIndex<ArrayView>
                 if constexpr (std::is_same_v<T, ArrayView>) {
-                    auto schema = segment_->get_schema_snapshot();
+                    auto schema = snapshot_ ? snapshot_->get_schema_snapshot()
+                                            : segment_->get_schema_snapshot();
                     auto element_type = (*schema)[field_id_].get_element_type();
                     switch (element_type) {
                         case DataType::BOOL: {
@@ -3110,8 +3263,10 @@ class SegmentExpr : public Expr {
         // field type to avoid widening HasIndex() semantics -- which
         // ReorderConjunctExpr and other callers rely on remaining narrow.
         bool has = (field_type_ == DataType::JSON)
-                       ? segment_->HasJsonIndex(field_id_)
-                       : segment_->HasIndex(field_id_);
+                       ? (snapshot_ ? snapshot_->HasJsonIndex(field_id_)
+                                    : segment_->HasJsonIndex(field_id_))
+                       : (snapshot_ ? snapshot_->HasIndex(field_id_)
+                                    : segment_->HasIndex(field_id_));
         return has && !CanUseNgramIndex();
     }
 
@@ -3302,6 +3457,8 @@ class SegmentExpr : public Expr {
             (pinned_index_[0].get() == nullptr ||
              !pinned_index_[0].get()->IsNestedIndex())) {
             exec_path_ = ExprExecPath::RawData;
+            pinned_index_.clear();
+            num_index_chunk_ = 0;
             return;
         }
         exec_path_ = ExprExecPath::ScalarIndex;
@@ -3493,10 +3650,27 @@ class SegmentExpr : public Expr {
         raw_data_prefetch_deferred_ = false;
     }
 
+    std::shared_ptr<const SkipIndex>
+    GetSkipIndex() const {
+        return snapshot_ ? snapshot_->GetSkipIndex() : segment_->GetSkipIndex();
+    }
+
+    void
+    PrefetchChunks(FieldId field_id,
+                   const std::vector<int64_t>& chunk_ids) const {
+        if (!snapshot_) {
+            segment_->prefetch_chunks(op_ctx_, field_id, chunk_ids);
+            return;
+        }
+        if (auto column = snapshot_->GetDataScanResources(field_id)) {
+            column->PrefetchChunks(op_ctx_, chunk_ids);
+        }
+    }
+
     void
     PrefetchRawData(FieldId field_id) {
         const auto first_chunk = RawDataPrefetchStartChunk();
-        if (first_chunk == 0) {
+        if (!snapshot_ && first_chunk == 0) {
             segment_->prefetch_chunks(op_ctx_, field_id);
             return;
         }
@@ -3506,7 +3680,7 @@ class SegmentExpr : public Expr {
         for (size_t i = first_chunk; i < num_data_chunk_; ++i) {
             chunk_ids.push_back(i);
         }
-        segment_->prefetch_chunks(op_ctx_, field_id, chunk_ids);
+        PrefetchChunks(field_id, chunk_ids);
     }
 
     void

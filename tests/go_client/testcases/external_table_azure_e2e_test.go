@@ -19,7 +19,8 @@ import (
 
 // TestExternalTableAzureWorkloadIdentityE2E exercises native Parquet reads on
 // 3.0. Iceberg uses a separate Rust backend on this branch. The Milvus server,
-// not the test process, must have Azure workload identity configured.
+// not the test process, must have Azure workload identity configured and
+// common.security.allowExternalTableServerIdentity=true.
 // See ../README_azure_workload_identity.md for the read-only fixture contract.
 func TestExternalTableAzureWorkloadIdentityE2E(t *testing.T) {
 	if os.Getenv("AZURE_WORKLOAD_IDENTITY_TEST_ENABLED") != "true" {

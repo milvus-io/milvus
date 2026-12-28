@@ -80,3 +80,28 @@ func TestAppendFieldDataAfterLegacyAllNullVector(t *testing.T) {
 		})
 	}
 }
+
+func TestAppendFieldDataBytesAndMolData(t *testing.T) {
+	src := []*schemapb.FieldData{
+		{
+			FieldId: 100, Type: schemapb.DataType_Mol,
+			Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
+				Data: &schemapb.ScalarField_MolData{MolData: &schemapb.MolArray{Data: [][]byte{{0x01, 0x02}, {0x03}}}},
+			}},
+		},
+		{
+			FieldId: 101, Type: schemapb.DataType_VarChar,
+			Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
+				Data: &schemapb.ScalarField_BytesData{BytesData: &schemapb.BytesArray{Data: [][]byte{{0xaa}, {0xbb, 0xcc}}}},
+			}},
+		},
+	}
+	for _, dst := range [][]*schemapb.FieldData{PrepareResultFieldData(src, 2), make([]*schemapb.FieldData, 2)} {
+		size0 := AppendFieldData(dst, src, 0)
+		size1 := AppendFieldData(dst, src, 1)
+		require.Positive(t, size0)
+		require.Positive(t, size1)
+		require.Equal(t, [][]byte{{0x01, 0x02}, {0x03}}, dst[0].GetScalars().GetMolData().GetData())
+		require.Equal(t, [][]byte{{0xaa}, {0xbb, 0xcc}}, dst[1].GetScalars().GetBytesData().GetData())
+	}
+}

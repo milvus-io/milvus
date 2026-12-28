@@ -405,7 +405,7 @@ func (sd *shardDelegator) applyDelete(ctx context.Context,
 						Timestamps:   delRecord.Timestamps,
 						Scope:        scope,
 					})
-					if errors.Is(err, merr.ErrNodeNotFound) {
+					if errors.Is(err, merr.ErrNodeNotFound) || grpcclient.IsConnectionClosingErr(err) {
 						log.Warn(ctx, "try to delete data on non-exist node")
 						// cancel other request
 						cancel()

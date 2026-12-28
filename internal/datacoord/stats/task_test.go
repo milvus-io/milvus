@@ -1862,7 +1862,9 @@ func (s *statsTaskSuite) TestPrepareJobRequest() {
 	s.Run("success case", func() {
 		// Create a handler with valid collection
 		collection := &meta.CollectionInfo{
-			Schema: meta.NewTestSchema(),
+			Schema: &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+				{FieldID: 101, DataType: schemapb.DataType_JSON},
+			}},
 			Properties: map[string]string{
 				common.CollectionTTLConfigKey: "3600",
 			},
@@ -1881,7 +1883,7 @@ func (s *statsTaskSuite) TestPrepareJobRequest() {
 
 		// Add binlogs and deltalogs to the segment
 		segment.Binlogs = []*datapb.FieldBinlog{
-			{FieldID: 1, Binlogs: []*datapb.Binlog{{LogPath: "binlog1"}}},
+			{FieldID: 101, Binlogs: []*datapb.Binlog{{LogPath: "binlog1", MemorySize: 384 << 20}}},
 		}
 		segment.Deltalogs = []*datapb.FieldBinlog{
 			{FieldID: 1, Binlogs: []*datapb.Binlog{{LogPath: "deltalog1"}}},
@@ -1899,6 +1901,8 @@ func (s *statsTaskSuite) TestPrepareJobRequest() {
 		s.Equal(startID, req.StartLogID)
 		s.Equal(endID, req.EndLogID)
 		s.Equal(int64(1000), req.NumRows)
+		// The dictionary floor applies only to admission.
+		s.EqualValues(384<<20, req.GetReadBasisBytes())
 	})
 }
 

@@ -29,14 +29,19 @@ import (
 	"github.com/bytedance/mockey"
 	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/mocks"
 	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/internal/storagev2/packed"
+	"github.com/milvus-io/milvus/internal/util/hookutil"
 	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 	objectstore "github.com/milvus-io/milvus/pkg/v3/objectstorage/store"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
+	snapshotformat "github.com/milvus-io/milvus/pkg/v3/snapshotio/format"
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
 	"github.com/milvus-io/milvus/pkg/v3/util/conc"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -1045,4 +1050,38 @@ func TestImportTaskGetResource(t *testing.T) {
 		assert.Equal(t, priced, NewPreImportTask(preimportReq, manager, nil, priced).Clone().GetResource())
 		assert.Equal(t, priced, NewL0PreImportTask(preimportReq, manager, nil, priced).Clone().GetResource())
 	}
+}
+
+func TestCopySegmentTaskStatsPluginContext(t *testing.T) {
+	req := &datapb.CopySegmentRequest{
+		TaskID: 1, Schema: &schemapb.CollectionSchema{},
+		Sources: []*datapb.CopySegmentSource{{
+			CollectionId:   1,
+			PartitionId:    2,
+			SegmentId:      3,
+			StorageVersion: storage.StorageV3,
+			RecomputeStats: true,
+			ManifestPath:   packed.MarshalManifestPath("files/insert_log/1/2/3", 1),
+		}},
+		Targets:       []*datapb.CopySegmentTarget{{CollectionId: 23, PartitionId: 4, SegmentId: 5}},
+		PluginContext: []*commonpb.KeyValuePair{{Key: hookutil.CipherConfigUnsafeEZK, Value: "17:a2V5"}},
+	}
+	plan := &segmentCopyPlan{manifest: &snapshotformat.NativeManifestFiles{}}
+	defer mockey.Mock(prepareSegmentCopy).Return(plan, nil).Build().UnPatch()
+	var input storage.ManifestStatsInput
+	defer mockey.Mock(storage.ComputeManifestSegmentStats).To(func(_ context.Context, in storage.ManifestStatsInput) (*datapb.Statistics, error) {
+		input = in
+		return &datapb.Statistics{InsertBinlogSize: 128}, nil
+	}).Build().UnPatch()
+
+	task, current := newRunningCopyTaskFixture(t, t.Context(), make(chan struct{}, 1), req, &copySegmentStoreTarget{})
+	require.NoError(t, conc.BlockOnAll(task.Execute()...))
+	require.EqualValues(t, 128, current().GetSegmentResults()[5].GetStats().GetInsertBinlogSize())
+	require.EqualValues(t, 23, input.PluginContext.GetCollectionId())
+	require.EqualValues(t, 17, input.PluginContext.GetEncryptionZoneId())
+	require.Equal(t, "a2V5", input.PluginContext.GetEncryptionKey())
+
+	req.PluginContext[0].Value = "invalid"
+	task, _ = newRunningCopyTaskFixture(t, t.Context(), make(chan struct{}, 1), req, &copySegmentStoreTarget{})
+	require.ErrorIs(t, conc.BlockOnAll(task.Execute()...), merr.ErrParameterInvalid)
 }

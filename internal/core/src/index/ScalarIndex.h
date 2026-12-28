@@ -21,6 +21,7 @@
 #include <memory>
 #include <string>
 
+#include "common/BitmapValidity.h"
 #include "common/Types.h"
 #include "common/EasyAssert.h"
 #include "index/Index.h"
@@ -128,11 +129,22 @@ class ScalarIndex : public IndexBase {
     virtual const TargetBitmap
     In(size_t n, const T* values) = 0;
 
+    virtual std::shared_ptr<const TargetBitmap>
+    SharedPosting(const T& value) const {
+        return nullptr;
+    }
+
     virtual const TargetBitmap
     IsNull() = 0;
 
     virtual TargetBitmap
     IsNotNull() = 0;
+
+    // Immutable full-domain validity. Other indexes retain IsNotNull().
+    virtual std::optional<BitmapValidity>
+    SharedValidity() const {
+        return std::nullopt;
+    }
 
     // Some indexes persist absolute null offsets independently of Count().
     // They may override this to project validity into a caller-owned row

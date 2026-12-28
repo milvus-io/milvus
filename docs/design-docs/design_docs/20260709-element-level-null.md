@@ -180,8 +180,11 @@ growing-source flush is enabled.
 
 In this stage, new-format fields with a nullable level other than the row
 return a clear `not supported yet` error on Array expressions
-(`element_filter`, `MATCH`, `array_contains*`, and others), scalar index
+(`element_filter`, `MATCH`, `array_contains*`, and others), top-level scalar index
 construction, element-level ANN, bulk import, and external tables.
+(Scalar indexes—`BITMAP`, `INVERTED`, `STL_SORT`, and `AUTOINDEX`/`HYBRID`—are
+supported on `element_nullable=true` StructArray scalar sub-fields starting from
+scalar index engine version 6.)
 Non-nullable nested scalar Arrays retain their existing expression and index
 behavior. For element-nullable vector Arrays, MAX_SIM-family metrics and
 emb-list indexes/placeholders are out of scope for this project and are

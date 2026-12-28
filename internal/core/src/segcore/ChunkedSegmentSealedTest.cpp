@@ -78,6 +78,7 @@
 #include "query/PlanImpl.h"
 #include "query/SearchOnSealed.h"
 #include "segcore/ChunkedSegmentSealedImpl.h"
+#include "segcore/OutputFields.h"
 #include "segcore/SegcoreConfig.h"
 #include "segcore/SegmentSealed.h"
 #include "segcore/Types.h"
@@ -409,6 +410,63 @@ TEST(test_chunk_segment, TestSearchOnSealed) {
     for (int i = 0; i < total_row_count; i++) {
         ASSERT_TRUE(offsets.find(i) != offsets.end());
     }
+}
+
+TEST(test_chunk_segment, OutputFieldsInheritSequenceWithSeparateUsage) {
+    folly::CancellationSource source;
+    OpContext parent(source.getToken());
+    parent.runtime_load_priority = LoadSchedulingPriority::Urgent;
+    auto fields = segcore::FetchOutputFields(
+        {FieldId(101), FieldId(102)},
+        42,
+        &parent,
+        [&](FieldId, OpContext* ctx) {
+            EXPECT_EQ(ctx->sequence_id, parent.sequence_id);
+            EXPECT_EQ(ctx->cancellation_token, parent.cancellation_token);
+            EXPECT_EQ(ctx->runtime_load_priority, parent.runtime_load_priority);
+            ctx->storage_usage.scanned_total_bytes += 8;
+            return std::make_unique<DataArray>();
+        });
+    ASSERT_EQ(fields.size(), 2);
+    EXPECT_EQ(fields[0].scanned_total_bytes, 8);
+    EXPECT_EQ(fields[1].scanned_total_bytes, 8);
+    EXPECT_EQ(parent.storage_usage.scanned_total_bytes.load(), 0);
+}
+
+TEST(test_chunk_segment, PrimaryKeyReadInheritsSequenceWithSeparateUsage) {
+    class ProbeSegment final : public segcore::ChunkedSegmentSealedImpl {
+     public:
+        using ChunkedSegmentSealedImpl::bulk_subscript;
+        using ChunkedSegmentSealedImpl::ChunkedSegmentSealedImpl;
+
+        std::unique_ptr<DataArray>
+        bulk_subscript(OpContext* ctx,
+                       FieldId,
+                       const int64_t*,
+                       int64_t count) const override {
+            EXPECT_EQ(count, 1);
+            observed_sequence = ctx->sequence_id;
+            ctx->storage_usage.scanned_total_bytes += 8;
+            auto data = std::make_unique<DataArray>();
+            data->set_type(proto::schema::DataType::Int64);
+            data->mutable_scalars()->mutable_long_data()->add_data(42);
+            return data;
+        }
+
+        mutable uint64_t observed_sequence = 0;
+    };
+    auto schema = std::make_shared<Schema>();
+    schema->set_primary_field_id(schema->AddDebugField("pk", DataType::INT64));
+    ProbeSegment segment(
+        schema, nullptr, segcore::SegcoreConfig::default_config(), 42);
+    query::Plan plan(schema);
+    auto result = MakeSearchResult({0});
+    OpContext parent;
+    parent.storage_usage.scanned_total_bytes = 100;
+    segment.FillPrimaryKeys(&plan, result, &parent);
+    EXPECT_EQ(segment.observed_sequence, parent.sequence_id);
+    EXPECT_EQ(parent.storage_usage.scanned_total_bytes.load(), 100);
+    EXPECT_EQ(result.search_storage_cost_.scanned_total_bytes, 8);
 }
 
 TEST(test_chunk_segment, RejectRemoteVectorOutputFailsWhenVectorCellsAreCold) {
@@ -1285,6 +1343,46 @@ TEST(test_chunk_segment,
     segment->ClearData();
     EXPECT_EQ(segment->GetStructElementOffsets(label), nullptr);
     EXPECT_EQ(read->GetStructElementOffsets(label), offsets);
+}
+
+TEST(test_chunk_segment, SealedReopenRebuildsAfterTextStatsAreRemoved) {
+    auto schema = std::make_shared<Schema>();
+    const auto pk = schema->AddDebugField("pk", DataType::INT64);
+    schema->set_primary_field_id(pk);
+    std::map<std::string, std::string> params{{WARMUP_KEY, "disable"}};
+    const auto text = schema->AddDebugVarcharField(FieldName("text"),
+                                                   DataType::VARCHAR,
+                                                   65536,
+                                                   /*nullable=*/false,
+                                                   /*enable_match=*/true,
+                                                   /*enable_analyzer=*/true,
+                                                   params,
+                                                   std::nullopt);
+    schema = Schema::ParseFrom(schema->ToProto());
+    auto data = segcore::DataGen(schema, 2);
+    auto segment = CreateSealedWithFieldDataLoaded(schema, data);
+    auto& sealed = static_cast<segcore::ChunkedSegmentSealedImpl&>(*segment);
+    proto::segcore::SegmentLoadInfo load_info;
+    load_info.set_segmentid(sealed.get_segment_id());
+    load_info.set_num_of_rows(2);
+    sealed.SetLoadInfo(load_info);
+    sealed.CreateTextIndex(text);
+    ASSERT_TRUE(sealed.TestGetLoadInfoSnapshot()->HasTextIndexCreated(text));
+
+    auto persisted = load_info;
+    auto& stats = (*persisted.mutable_textstatslogs())[text.get()];
+    stats.set_fieldid(text.get());
+    stats.set_buildid(5001);
+    // Cache warmup is disabled, so no index file is read during Reopen.
+    stats.add_files("unused-lazy-text-index");
+    sealed.Reopen(nullptr, persisted);
+    ASSERT_FALSE(sealed.TestGetLoadInfoSnapshot()->HasTextIndexCreated(text));
+
+    sealed.Reopen(nullptr, load_info);
+    EXPECT_TRUE(sealed.TestGetLoadInfoSnapshot()->HasTextIndexCreated(text));
+    const auto reader = sealed.GetTextIndex(nullptr, text);
+    ASSERT_NE(reader.get(), nullptr);
+    EXPECT_EQ(reader.get()->IsNotNull().count(), 2);
 }
 
 TEST(test_chunk_segment, StructOffsetsFromNullableVectorChunks) {

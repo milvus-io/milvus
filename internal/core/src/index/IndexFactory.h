@@ -16,6 +16,7 @@
 
 #pragma once
 
+#include <folly/CancellationToken.h>
 #include <stdint.h>
 #include <map>
 #include <optional>
@@ -61,8 +62,8 @@ class IndexFactory {
     ResolveHybridInternalIndexType(
         const std::vector<std::string>& index_files,
         const storage::FileManagerContext& file_manager_context,
-        std::optional<storage::EntryStreamLoadInfo>* stream_load_info =
-            nullptr);
+        std::optional<storage::EntryStreamLoadInfo>* stream_load_info = nullptr,
+        const folly::CancellationToken& token = {});
 
     LoadResourceRequest
     IndexLoadResource(DataType field_type,
@@ -88,7 +89,8 @@ class IndexFactory {
         const std::vector<std::string>& index_files,
         const storage::FileManagerContext& file_manager_context,
         std::optional<storage::EntryStreamLoadInfo>* stream_load_info = nullptr,
-        bool* use_shared_memory_overhead_group = nullptr);
+        bool* use_shared_memory_overhead_group = nullptr,
+        const folly::CancellationToken& token = {});
 
     LoadResourceRequest
     VecIndexLoadResource(DataType field_type,
@@ -121,7 +123,8 @@ class IndexFactory {
         const std::vector<std::string>& index_files,
         const storage::FileManagerContext& file_manager_context,
         std::optional<storage::EntryStreamLoadInfo>* stream_load_info = nullptr,
-        bool* use_shared_memory_overhead_group = nullptr);
+        bool* use_shared_memory_overhead_group = nullptr,
+        const folly::CancellationToken& token = {});
 
     IndexBasePtr
     CreateIndex(const CreateIndexInfo& create_index_info,

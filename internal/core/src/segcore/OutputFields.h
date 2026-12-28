@@ -27,6 +27,7 @@
 #include "futures/Executor.h"
 #include "futures/Future.h"
 #include "segcore/Utils.h"
+#include "storage/LoadContext.h"
 #include "storage/Util.h"
 
 namespace milvus::segcore {
@@ -93,20 +94,8 @@ FetchOutputFields(const std::vector<FieldId>& field_ids,
 
     auto fetch_one =
         [segment_id, op_ctx, fetch_field](FieldId field_id) mutable {
-            milvus::OpContext field_ctx;
-            field_ctx.runtime_load_priority =
-                milvus::proto::common::LoadPriority::HIGH;
-            if (op_ctx != nullptr) {
-                field_ctx.cancellation_token = op_ctx->cancellation_token;
-                field_ctx.runtime_load_priority =
-                    op_ctx->runtime_load_priority.value_or(
-                        milvus::proto::common::LoadPriority::HIGH);
-                field_ctx.coload_fields = op_ctx->coload_fields;
-                field_ctx.pinned_segment_state = op_ctx->pinned_segment_state;
-                field_ctx.pinned_state_owner = op_ctx->pinned_state_owner;
-                field_ctx.trace_context = op_ctx->trace_context;
-                field_ctx.trace_span = op_ctx->trace_span;
-            }
+            auto read = storage::LoadContext::ForFieldRead(op_ctx);
+            auto& field_ctx = read.ctx;
             CheckCancellation(
                 &field_ctx, segment_id, field_id.get(), "FillTargetEntry");
             auto field_data = fetch_field(field_id, &field_ctx);

@@ -98,7 +98,9 @@ using SetBitsetFn = void(*)(void*, const uint32_t*, uintptr_t);
 using RegexMatchFn = bool(*)(void*, const uint8_t*, uintptr_t);
 
 struct TantivyToken {
+  /// Borrowed until the token stream advances or is freed.
   const char *token;
+  uintptr_t token_len;
   int64_t start_offset;
   int64_t end_offset;
   int64_t position;
@@ -272,13 +274,19 @@ RustResult tantivy_ngram_term_posting_list(void *ptr,
 
 RustResult tantivy_match_query(void *ptr,
                                const char *query,
+                               uintptr_t query_len,
                                uintptr_t min_should_match,
                                void *bitset);
 
-RustResult tantivy_phrase_match_query(void *ptr, const char *query, uint32_t slop, void *bitset);
+RustResult tantivy_phrase_match_query(void *ptr,
+                                      const char *query,
+                                      uintptr_t query_len,
+                                      uint32_t slop,
+                                      void *bitset);
 
 RustResult tantivy_fuzzy_match_query(void *ptr,
                                      const char *query,
+                                     uintptr_t query_len,
                                      uint32_t max_edit_distance,
                                      void *bitset);
 
@@ -472,15 +480,13 @@ void tantivy_set_log_level(const char *level);
 
 void free_rust_string(const char *ptr);
 
-void *tantivy_create_token_stream(void *tokenizer, const char *text);
+RustResult tantivy_create_token_stream(void *tokenizer, const char *text, uintptr_t text_len);
 
 void tantivy_free_token_stream(void *token_stream);
 
 bool tantivy_token_stream_advance(void *token_stream);
 
-const char *tantivy_token_stream_get_token(void *token_stream);
-
-TantivyToken tantivy_token_stream_get_detailed_token(void *token_stream);
+TantivyToken tantivy_token_stream_get_token_view(void *token_stream);
 
 RustResult tantivy_create_analyzer(const char *analyzer_params, const char *extra_info);
 
@@ -496,7 +502,9 @@ bool tantivy_index_exist(const char *path);
 
 RustResult tantivy_compute_phrase_match_slop(const char *tokenizer_params,
                                              const char *query,
+                                             uintptr_t query_len,
                                              const char *data,
+                                             uintptr_t data_len,
                                              uint32_t *slop);
 
 }  // extern "C"

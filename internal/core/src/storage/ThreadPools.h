@@ -20,7 +20,7 @@
 #include <atomic>
 
 #include "common/Common.h"
-#include "common/OpContext.h"
+#include "storage/LoadPriority.h"
 #include "ThreadPool.h"
 namespace milvus {
 
@@ -32,11 +32,15 @@ enum ThreadPoolPriority {
     LOW = 2,
 };
 
-inline ThreadPoolPriority
-PriorityForLoad(milvus::proto::common::LoadPriority priority) {
-    return priority == milvus::proto::common::LoadPriority::HIGH
-               ? ThreadPoolPriority::HIGH
-               : ThreadPoolPriority::LOW;
+inline constexpr ThreadPoolPriority
+PriorityForLoad(LoadSchedulingPriority priority) noexcept {
+    return priority == LoadSchedulingPriority::Low ? ThreadPoolPriority::LOW
+                                                   : ThreadPoolPriority::HIGH;
+}
+
+inline constexpr ThreadPoolPriority
+PriorityForLoad(proto::common::LoadPriority priority) noexcept {
+    return PriorityForLoad(ToLoadSchedulingPriority(priority));
 }
 
 inline milvus::proto::common::LoadPriority
@@ -45,16 +49,6 @@ PriorityForLoad(const std::string& priority_str) {
         return milvus::proto::common::LoadPriority::LOW;
     }
     return milvus::proto::common::LoadPriority::HIGH;
-}
-
-// A query override applies only to this load; warmup retains its configured priority.
-inline milvus::proto::common::LoadPriority
-ResolveLoadPriority(const milvus::OpContext* ctx,
-                    milvus::proto::common::LoadPriority configured_priority) {
-    return ctx == nullptr
-               ? configured_priority
-               : static_cast<milvus::proto::common::LoadPriority>(
-                     ctx->runtime_load_priority.value_or(configured_priority));
 }
 
 class ThreadPools {

@@ -118,6 +118,10 @@ func (policy *L0CompactionPolicy) TriggerOneCollection(ctx context.Context, coll
 		log.Info(ctx, "skip trigger l0 compaction for external collection")
 		return nil, 0, nil
 	}
+	if policy.Meta.IsCollectionRestoring(collectionID) {
+		log.Info(ctx, "skip L0 compaction during snapshot restore")
+		return nil, 0, nil
+	}
 	allL0Segments := policy.Meta.SelectSegments(ctx, meta.WithCollection(collectionID), meta.SegmentFilterFunc(func(segment *meta.SegmentInfo) bool {
 		return meta.IsSegmentHealthy(segment) &&
 			meta.IsFlushed(segment) &&

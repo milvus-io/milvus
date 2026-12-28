@@ -138,6 +138,12 @@ bool
 SegcoreGetLazyColumnGroupEnabled();
 
 void
+SegcoreSetLazyIndexSlotEnabled(bool enabled);
+
+bool
+SegcoreGetLazyIndexSlotEnabled();
+
+void
 SegcoreCloseGlog();
 
 int32_t

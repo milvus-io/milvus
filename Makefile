@@ -27,6 +27,16 @@ PGO_PATH := $(PWD)/configs/pgo
 OS := $(shell uname -s)
 mode = Release
 
+# Optional compiler toolchain override for the whole build, e.g.
+#   make milvus WITH_COMPILER=gcc-15
+#   make milvus WITH_COMPILER=clang-19
+# scripts/select_compiler.sh resolves WITH_COMPILER into CC/CXX/CONAN_EXTRA and
+# exports them, so both the 3rdparty dependency graph (conan install) and the
+# C++ core build with the requested compiler instead of the system default.
+# It is a no-op when WITH_COMPILER is unset.
+WITH_COMPILER ?=
+export WITH_COMPILER
+
 # Optional persistent root for Cargo build artifacts. Individual Rust
 # workspaces select their own subdirectories below this root.
 MILVUS_CARGO_TARGET_ROOT ?=
@@ -69,6 +79,9 @@ endif
 ifneq ($(OS),Linux)
 $(error USE_TSAN currently requires Linux)
 endif
+ifneq ($(strip $(WITH_COMPILER)),)
+$(error WITH_COMPILER cannot be combined with USE_TSAN: TSan pins its own clang toolchain via MILVUS_LLVM_ROOT)
+endif
 ifeq ($(USE_ASAN), ON)
 $(error USE_ASAN and USE_TSAN are mutually exclusive)
 endif
@@ -87,6 +100,25 @@ endif
 	export CC CXX MILVUS_LLVM_ROOT
 	MILVUS_GO_BUILD_TAGS := dynamic,sonic,$(SONIC_PLUGIN_SYNC_TAG)
 	TSAN_GO_LDFLAGS := -linkmode=external
+endif
+
+# Instrument the server used by SDK/REST E2E tests; normal builds are unchanged.
+USE_SERVER_COVERAGE ?= OFF
+export USE_SERVER_COVERAGE
+ifneq ($(USE_SERVER_COVERAGE),ON)
+ifneq ($(USE_SERVER_COVERAGE),OFF)
+$(error USE_SERVER_COVERAGE must be ON or OFF)
+endif
+endif
+SERVER_COVERAGE_GO_FLAGS :=
+ifeq ($(USE_SERVER_COVERAGE),ON)
+ifneq ($(OS),Linux)
+$(error USE_SERVER_COVERAGE currently requires Linux)
+endif
+ifeq ($(USE_TSAN),ON)
+$(error USE_SERVER_COVERAGE and USE_TSAN are mutually exclusive)
+endif
+	SERVER_COVERAGE_GO_FLAGS := -cover -covermode=atomic -coverpkg=github.com/milvus-io/milvus/...,command-line-arguments
 endif
 
 use_dynamic_simd = ON
@@ -146,6 +178,9 @@ WITH_GPU ?= OFF
 unexport WITH_GPU
 
 ifneq ($(filter ON on TRUE True true 1,$(WITH_GPU)),)
+    ifeq ($(USE_SERVER_COVERAGE),ON)
+        $(error USE_SERVER_COVERAGE does not support GPU builds)
+    endif
     ifneq ($(index_engine),cardinal)
         cuda_go_tag := ,cuda
     endif
@@ -169,6 +204,13 @@ endif
 else
 	MILVUS_GO_BUILD_TAGS := $(MILVUS_GO_BUILD_TAGS)$(asan_go_tag)$(cuda_go_tag)
 endif
+ifeq ($(USE_SERVER_COVERAGE),ON)
+	empty :=
+	space := $(empty) $(empty)
+	comma := ,
+	server_coverage_tags := $(subst $(comma), ,$(MILVUS_GO_BUILD_TAGS))
+	override MILVUS_GO_BUILD_TAGS := $(subst $(space),$(comma),$(strip $(filter-out servercoverage,$(server_coverage_tags)) servercoverage))
+endif
 
 # Ensure git works inside containers where .git is owned by a different user.
 # Must use git config --global because git's ownership check runs before
@@ -191,9 +233,10 @@ print-fips-go-module:
 
 build-go:
 	@echo "Building Milvus ..."
-	@source $(PWD)/scripts/setenv.sh && \
+	@source $(PWD)/scripts/select_compiler.sh && \
+		source $(PWD)/scripts/setenv.sh --build && \
 		mkdir -p $(INSTALL_PATH) && go env -w CGO_ENABLED="1" && \
-		CGO_LDFLAGS="$(CGO_LDFLAGS)" CGO_CFLAGS="$(CGO_CFLAGS)" CGO_CXXFLAGS="$(CGO_CXXFLAGS)" GO111MODULE=on $(GO) build -pgo=$(PGO_PATH)/default.pgo -ldflags="$(TSAN_GO_LDFLAGS) $(SONIC_PLUGIN_SYNC_LDFLAG) -r $${RPATH} -X '$(OBJPREFIX).BuildTags=$(BUILD_TAGS)' -X '$(OBJPREFIX).BuildTime=$(BUILD_TIME)' -X '$(OBJPREFIX).GitCommit=$(GIT_COMMIT)' -X '$(OBJPREFIX).GoVersion=$(GO_VERSION)' -X '$(OBJPREFIX).MilvusVersion=$(MILVUS_VERSION)'" \
+		CGO_LDFLAGS="$(CGO_LDFLAGS)" CGO_CFLAGS="$(CGO_CFLAGS)" CGO_CXXFLAGS="$(CGO_CXXFLAGS)" GO111MODULE=on $(GO) build $(SERVER_COVERAGE_GO_FLAGS) -pgo=$(PGO_PATH)/default.pgo -ldflags="$(TSAN_GO_LDFLAGS) $(SONIC_PLUGIN_SYNC_LDFLAG) -r $${RPATH} -X '$(OBJPREFIX).BuildTags=$(BUILD_TAGS)' -X '$(OBJPREFIX).BuildTime=$(BUILD_TIME)' -X '$(OBJPREFIX).GitCommit=$(GIT_COMMIT)' -X '$(OBJPREFIX).GoVersion=$(GO_VERSION)' -X '$(OBJPREFIX).MilvusVersion=$(MILVUS_VERSION)'" \
 		-tags "$(MILVUS_GO_BUILD_TAGS)" -o $(INSTALL_PATH)/milvus $(PWD)/cmd/main.go 1>/dev/null
 
 get-build-deps:
@@ -304,6 +347,9 @@ static-check: getdeps
 	@source $(PWD)/scripts/setenv.sh && cd tests/go_client && GO111MODULE=on GOFLAGS=-buildvcs=false $(INSTALL_PATH)/golangci-lint run --build-tags L0,L1,L2,test --timeout=30m --config $(PWD)/tests/go_client/.golangci.yml
 
 verifiers: build-cpp getdeps cppcheck rustcheck fmt static-check
+	@echo "Vetting server coverage build tag and exporter protocol"
+	@source $(PWD)/scripts/setenv.sh && GO111MODULE=on GOFLAGS=-buildvcs=false $(GO) vet -tags dynamic,test,servercoverage ./cmd/coverage/... ./cmd/milvus/...
+	@bash $(PWD)/tests/scripts/test_server_coverage_export.sh
 
 # Build various components locally.
 binlog:
@@ -354,6 +400,7 @@ MILVUS_VERSION := $(shell tag=$$(git describe --exact-match --tags --match 'v*' 
 print-build-info:
 	@echo "Index Engine: $(index_engine)"
 	@echo "WITH_GPU: $(WITH_GPU)"
+	@echo "WITH_COMPILER: $(WITH_COMPILER)"
 	@echo "Build Tag: $(BUILD_TAGS)"
 	@echo "Build Time: $(BUILD_TIME)"
 	@echo "Git Commit: $(GIT_COMMIT)"
@@ -369,7 +416,7 @@ download-milvus-proto:
 
 build-3rdparty:
 	@echo "Build 3rdparty ..."
-	@(env bash $(PWD)/scripts/3rdparty_build.sh -t ${mode})
+	@(source $(PWD)/scripts/select_compiler.sh && env bash $(PWD)/scripts/3rdparty_build.sh -t ${mode})
 
 generated-proto-without-cpp: download-milvus-proto get-proto-deps
 	@echo "Generate proto ..."
@@ -381,15 +428,15 @@ generated-proto: download-milvus-proto build-3rdparty get-proto-deps
 
 build-cpp: generated-proto plan-parser-lib
 	@echo "Building Milvus cpp library ..."
-	@(env TANTIVY_ANALYZER_REMOTE_TLS=$(tantivy_analyzer_remote_tls) bash $(PWD)/scripts/core_build.sh -t ${mode} -a ${use_asan} -T ${use_tsan} -n ${use_disk_index} -y ${use_dynamic_simd} ${AZURE_OPTION} -x ${index_engine} -G ${WITH_GPU} -f $(tantivy_features) -S ${use_svs})
+	@(source $(PWD)/scripts/select_compiler.sh && env TANTIVY_ANALYZER_REMOTE_TLS=$(tantivy_analyzer_remote_tls) bash $(PWD)/scripts/core_build.sh -t ${mode} -a ${use_asan} -T ${use_tsan} -n ${use_disk_index} -y ${use_dynamic_simd} ${AZURE_OPTION} -x ${index_engine} -G ${WITH_GPU} -f $(tantivy_features) -S ${use_svs})
 
 build-cpp-with-unittest: generated-proto plan-parser-lib
 	@echo "Building Milvus cpp library with unittest ... "
-	@(env TANTIVY_ANALYZER_REMOTE_TLS=$(tantivy_analyzer_remote_tls) bash $(PWD)/scripts/core_build.sh -t ${mode} -a ${use_asan} -T ${use_tsan} -u -n ${use_disk_index} -y ${use_dynamic_simd} ${AZURE_OPTION} -x ${index_engine} -G ${WITH_GPU} -f $(tantivy_features) -S ${use_svs})
+	@(source $(PWD)/scripts/select_compiler.sh && env TANTIVY_ANALYZER_REMOTE_TLS=$(tantivy_analyzer_remote_tls) bash $(PWD)/scripts/core_build.sh -t ${mode} -a ${use_asan} -T ${use_tsan} -u -n ${use_disk_index} -y ${use_dynamic_simd} ${AZURE_OPTION} -x ${index_engine} -G ${WITH_GPU} -f $(tantivy_features) -S ${use_svs})
 
 build-cpp-with-coverage: generated-proto plan-parser-lib
 	@echo "Building Milvus cpp library with coverage and unittest ..."
-	@(env TANTIVY_ANALYZER_REMOTE_TLS=$(tantivy_analyzer_remote_tls) bash $(PWD)/scripts/core_build.sh -t ${mode} -a ${use_asan} -T ${use_tsan} -u -c -n ${use_disk_index} -y ${use_dynamic_simd} ${AZURE_OPTION} -x ${index_engine} -G ${WITH_GPU} -f $(tantivy_features) -S ${use_svs})
+	@(source $(PWD)/scripts/select_compiler.sh && env TANTIVY_ANALYZER_REMOTE_TLS=$(tantivy_analyzer_remote_tls) bash $(PWD)/scripts/core_build.sh -t ${mode} -a ${use_asan} -T ${use_tsan} -u -c -n ${use_disk_index} -y ${use_dynamic_simd} ${AZURE_OPTION} -x ${index_engine} -G ${WITH_GPU} -f $(tantivy_features) -S ${use_svs})
 
 check-proto-product: generated-proto
 	 @(env bash $(PWD)/scripts/check_proto_product.sh)

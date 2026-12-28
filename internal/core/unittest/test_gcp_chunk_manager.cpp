@@ -25,9 +25,12 @@
 #include <string>
 #include <utility>
 
+#include "milvus-storage/common/extend_status.h"
 #include "milvus-storage/filesystem/gcp/gcp_credential_provider.h"
 #include "milvus-storage/filesystem/gcp/gcp_filesystem_producer.h"
+#include "milvus-storage/filesystem/s3/s3_filesystem_producer.h"
 #include "milvus-storage/filesystem/s3/s3_options.h"
+#include "storage/Util.h"
 #include "storage/minio/MinioChunkManager.h"
 
 namespace milvus::storage {
@@ -63,10 +66,15 @@ class RecordingHttpClient final : public Aws::Http::HttpClient {
         auto response =
             std::make_shared<Aws::Http::Standard::StandardHttpResponse>(
                 request);
-        response->SetResponseCode(Aws::Http::HttpResponseCode::OK);
+        response->SetResponseCode(response_code);
+        if (!response_body.empty()) {
+            response->GetResponseBody() << response_body;
+        }
         return response;
     }
 
+    Aws::Http::HttpResponseCode response_code = Aws::Http::HttpResponseCode::OK;
+    std::string response_body;
     mutable Aws::String authorization;
     mutable int requests = 0;
 };
@@ -106,14 +114,11 @@ class TestBearer : public milvus_storage::GcpCredentialProvider {
     }
 };
 
-static void
-CheckGcpClients(bool legacy_first, bool use_iam) {
+static std::shared_ptr<RecordingHttpClient>
+InitRecordingHttpClient() {
     setenv("AWS_EC2_METADATA_DISABLED", "true", 1);
     setenv("AWS_CONFIG_FILE", "/dev/null", 1);
     setenv("AWS_SHARED_CREDENTIALS_FILE", "/dev/null", 1);
-    // Fail primary ADC locally so the test needs no cloud credential.
-    setenv("GOOGLE_APPLICATION_CREDENTIALS", "/dev/null", 1);
-    setenv("GCE_METADATA_ROOT", "127.0.0.1:1", 1);
 
     const auto http = std::make_shared<RecordingHttpClient>();
     Aws::SDKOptions sdk;
@@ -121,6 +126,15 @@ CheckGcpClients(bool legacy_first, bool use_iam) {
         return std::make_shared<RecordingHttpFactory>(http);
     };
     Aws::InitAPI(sdk);
+    return http;
+}
+
+static void
+CheckGcpClients(bool legacy_first, bool use_iam) {
+    // Fail primary ADC locally so the test needs no cloud credential.
+    setenv("GOOGLE_APPLICATION_CREDENTIALS", "/dev/null", 1);
+    setenv("GCE_METADATA_ROOT", "127.0.0.1:1", 1);
+    const auto http = InitRecordingHttpClient();
 
     StorageConfig primary;
     primary.cloud_provider = "gcp";
@@ -208,6 +222,81 @@ CheckGcpClients(bool legacy_first, bool use_iam) {
 
 // Each case execs a fresh process: neither AWS InitAPI nor storage's call_once
 // can be reset reliably inside a shared all_tests process.
+TEST(MinioChunkManagerDeathTest, PreCheckPreservesStorageThrottling) {
+    ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+    ASSERT_EXIT(
+        {
+            const auto http = InitRecordingHttpClient();
+            http->response_code =
+                Aws::Http::HttpResponseCode::TOO_MANY_REQUESTS;
+            http->response_body =
+                "<Error><Code>QpsLimitExceeded</Code>"
+                "<Message>rate limited</Message></Error>";
+
+            StorageConfig config;
+            config.address = "oss.aliyun.example";
+            config.cloud_provider = "aliyun";
+            config.region = "us-east-1";
+
+            // Feed the same OSS XML response to storage and both chunk manager
+            // entry points. The AWS SDK does not recognize this exception name.
+            milvus_storage::ArrowFileSystemConfig options;
+            options.cloud_provider = config.cloud_provider;
+            options.address = config.address;
+            options.region = config.region;
+            options.bucket_name = config.bucket_name;
+            options.access_key_id = config.access_key_id;
+            options.access_key_value = config.access_key_value;
+            options.s3_crt_async_read = false;
+            const auto fs =
+                milvus_storage::S3FileSystemProducer(options).Make();
+            ASSERT_TRUE(fs.ok()) << fs.status();
+            arrow::fs::FileSelector selector;
+            selector.base_dir = config.bucket_name + "/" + config.root_path;
+            const auto listing = (*fs)->GetFileInfo(selector);
+            ASSERT_FALSE(listing.ok());
+            const auto detail =
+                milvus_storage::ExtendStatusDetail::UnwrapStatus(
+                    listing.status());
+            ASSERT_NE(detail, nullptr) << listing.status();
+            EXPECT_EQ(
+                detail->code(),
+                milvus_storage::ExtendStatusCode::StorageTransientThrottling);
+            const auto expected =
+                milvus_storage::ToSegcoreError(listing.status());
+            EXPECT_EQ(expected.get_error_code(),
+                      ErrorCode::StorageTransientError)
+                << expected.what();
+
+            const auto check = [&](const char* storage_type) {
+                config.storage_type = storage_type;
+                try {
+                    CreateChunkManager(config);
+                    FAIL() << "PreCheck ignored OSS throttling";
+                } catch (const SegcoreError& e) {
+                    const auto status = FailureCStatus(&e);
+                    EXPECT_EQ(status.error_code, expected.get_error_code());
+                    const std::string message(status.error_msg);
+                    std::free(const_cast<char*>(status.error_msg));
+                    EXPECT_NE(message.find(detail->CodeAsString()),
+                              std::string::npos);
+                    EXPECT_NE(message.find("ListObjects"), std::string::npos);
+                    EXPECT_NE(message.find("QpsLimitExceeded"),
+                              std::string::npos);
+                    EXPECT_NE(message.find("rate limited"), std::string::npos);
+                    EXPECT_NE(
+                        message.find("prefix=files/justforconnectioncheck"),
+                        std::string::npos);
+                }
+            };
+            check("minio");
+            check("remote");
+            ExitWithTestResult();
+        },
+        ::testing::ExitedWithCode(0),
+        "");
+}
+
 TEST(GcpChunkManagerDeathTest, StorageFirstIAM) {
     ::testing::FLAGS_gtest_death_test_style = "threadsafe";
     ASSERT_EXIT(

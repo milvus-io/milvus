@@ -325,6 +325,28 @@ func (s *ResourceGroupSuite) TestDescribeReplica() {
 	})
 }
 
+func (s *ResourceGroupSuite) TestTransferNode() {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	s.Run("success", func() {
+		s.resetMock()
+		s.mock.EXPECT().TransferNode(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, req *milvuspb.TransferNodeRequest) (*commonpb.Status, error) {
+			s.Equal("rg1", req.GetSourceResourceGroup())
+			s.Equal("rg2", req.GetTargetResourceGroup())
+			s.EqualValues(2, req.GetNumNode())
+			return &commonpb.Status{ErrorCode: commonpb.ErrorCode_Success}, nil
+		})
+		s.NoError(s.client.TransferNode(ctx, NewTransferNodeOption("rg1", "rg2", 2)))
+	})
+
+	s.Run("failure", func() {
+		s.resetMock()
+		s.mock.EXPECT().TransferNode(mock.Anything, mock.Anything).Return(nil, merr.WrapErrServiceInternal("mocked")).Once()
+		s.Error(s.client.TransferNode(ctx, NewTransferNodeOption("rg1", "rg2", 2)))
+	})
+}
+
 func TestResourceGroup(t *testing.T) {
 	suite.Run(t, new(ResourceGroupSuite))
 }

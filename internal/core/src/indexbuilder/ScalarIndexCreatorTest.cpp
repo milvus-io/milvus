@@ -336,7 +336,7 @@ TEST(ScalarIndexCreatorTest, EmptyNestedIndexBuildSkipsPersistence) {
             auto log_root = fmt::format(
                 "{}/scalar_creator_empty_nested_{}", TestRemotePath, build_id);
             boost::filesystem::remove_all(log_root);
-            auto log_path = fmt::format("{}/insert_log", log_root);
+            auto log_path = fmt::format("{}/1", log_root);
             chunk_manager->Write(
                 log_path, serialized.data(), serialized.size());
 
@@ -442,4 +442,38 @@ TEST(ScalarIndexCreatorTest, FMIndexParamsMatchGoLeadingPlusValidation) {
             milvus::storage::FileManagerContext());
         EXPECT_NE(index, nullptr);
     });
+}
+
+TEST(ScalarIndexCreatorTest,
+     MissingHistoricalElementNullableStructFieldSkipsEmpty) {
+    auto storage_config = get_default_local_storage_config();
+    auto chunk_manager = milvus::storage::CreateChunkManager(storage_config);
+    auto fs = milvus::storage::InitArrowFileSystem(storage_config);
+
+    schemapb::FieldSchema field_schema;
+    field_schema.set_fieldid(105);
+    field_schema.set_name("items[scores]");
+    field_schema.set_data_type(schemapb::DataType::Array);
+    field_schema.set_element_type(schemapb::DataType::Int64);
+    field_schema.set_nullable(true);
+    field_schema.set_element_nullable(true);
+
+    milvus::storage::FieldDataMeta field_meta{1, 2, 3, 105, field_schema};
+    milvus::storage::IndexMeta index_meta{3, 105, 9500, 1};
+    milvus::storage::FileManagerContext ctx(
+        field_meta, index_meta, chunk_manager, fs);
+
+    milvus::Config config;
+    config[milvus::index::INDEX_TYPE] = milvus::index::BITMAP_INDEX_TYPE;
+    config[INSERT_FILES_KEY] = std::vector<std::string>{};
+    config[INDEX_NUM_ROWS_KEY] = int64_t{5};
+    config[milvus::index::SCALAR_INDEX_ENGINE_VERSION] = 6;
+
+    auto creator = milvus::indexbuilder::CreateScalarIndex(
+        milvus::DataType::ARRAY, config, ctx);
+    ASSERT_NO_THROW(creator->Build());
+    EXPECT_TRUE(creator->Serialize().binary_map_.empty());
+    auto stats = creator->Upload();
+    ASSERT_NE(stats, nullptr);
+    EXPECT_TRUE(stats->GetIndexFiles().empty());
 }

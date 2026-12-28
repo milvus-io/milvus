@@ -62,14 +62,17 @@ func loadReshardResultManifest(ctx context.Context, cm storage.ChunkManager, job
 	return manifest, nil
 }
 
-func validateReshardManifest(manifest *importv3pb.ReshardManifest) error {
+func validateReshardManifest(manifest *importv3pb.ReshardManifest, expectedRunID int64) error {
 	if manifest == nil {
 		return merr.WrapErrDataIntegrityMsg("reshard manifest is nil")
 	}
+	// Older manifests omit run_id (0); keep accepting them across upgrades.
+	if manifest.GetRunId() < 0 || (manifest.GetRunId() > 0 && manifest.GetRunId() != expectedRunID) {
+		return merr.WrapErrDataIntegrityMsg("reshard manifest run_id mismatch: got=%d want=%d", manifest.GetRunId(), expectedRunID)
+	}
 	seen := make(map[string]struct{}, len(manifest.GetFragments()))
 	for _, fragment := range manifest.GetFragments() {
-		// LogicalBytes is the fragment's normalized decoded bytes; it only sizes
-		// segment plans, so the check stays a non-negativity guard.
+		// Older manifests may omit logical bytes; preserve those tasks during recovery.
 		if fragment == nil || fragment.GetPath() == "" || fragment.GetRows() < 0 || fragment.GetLogicalBytes() < 0 || fragment.GetVchannelIndex() < 0 || fragment.GetPartitionId() <= 0 {
 			return merr.WrapErrDataIntegrityMsg("invalid reshard fragment descriptor")
 		}

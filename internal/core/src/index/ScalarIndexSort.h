@@ -32,6 +32,7 @@
 #include "common/Tracer.h"
 #include "common/Types.h"
 #include "common/protobuf_utils.h"
+#include "folly/CancellationToken.h"
 #include "index/IndexStats.h"
 #include "index/IndexStructure.h"
 #include "index/ScalarIndex.h"
@@ -118,6 +119,12 @@ class ScalarIndexSort : public ScalarIndex<T> {
     TargetBitmap
     IsNotNull() override;
 
+    std::optional<BitmapValidity>
+    SharedValidity() const override {
+        AssertInfo(is_built_, "index has not been built");
+        return BitmapValidity::Share(validity_kind_, valid_bitset_);
+    }
+
     const TargetBitmap
     Range(const T& value, OpType op) override;
 
@@ -156,7 +163,7 @@ class ScalarIndexSort : public ScalarIndex<T> {
         }
 
         // valid_bitset_: TargetBitmap
-        total += valid_bitset_.size_in_bytes();
+        total += valid_bitset_->size_in_bytes();
 
         if (is_mmap_) {
             // mmap mode: add mmap size and filepath
@@ -186,6 +193,20 @@ class ScalarIndexSort : public ScalarIndex<T> {
 
     bool
     ShouldSkip(const T lower_value, const T upper_value, const OpType op);
+
+    // The row -> sorted position map, or nullptr when it does not cover
+    // every row.
+    const int32_t*
+    RowPositions() const;
+
+    // IN (match) or NOT IN (!match) over `values`.
+    TargetBitmap
+    Membership(size_t n, const T* values, bool match) const;
+
+    // Rows holding the entries in [first, last).
+    TargetBitmap
+    SelectPositions(const IndexStructure<T>* first,
+                    const IndexStructure<T>* last) const;
 
  public:
     void
@@ -235,6 +256,27 @@ class ScalarIndexSort : public ScalarIndex<T> {
                       size_t size,
                       milvus::proto::common::LoadPriority priority);
 
+    // Map mmap_meta_filepath_ read-only as the published row -> position map.
+    // Removes the file if it cannot be mapped.
+    void
+    MapOffsetsFile();
+
+    // Check a persisted row -> position map in one pass and rebuild it and
+    // valid_bitset_ from the entries if a valid row is misplaced. `token` is
+    // the load's; the check, the rebuild, and the step between them that
+    // opens the map for writing check it.
+    void
+    RepairPersistedRowPositions(const folly::CancellationToken& token);
+
+    // Rebuild the map in `offsets` and valid_bitset_ from the entries.
+    void
+    RebuildRowPositions(int32_t* offsets,
+                        const folly::CancellationToken& token);
+
+    // Rebuild the mapped map in its local file and map it read-only again.
+    void
+    RebuildOffsetsFile(const folly::CancellationToken& token);
+
     void
     setup_data_pointers() const {
         if (is_mmap_) {
@@ -260,11 +302,20 @@ class ScalarIndexSort : public ScalarIndex<T> {
     const int32_t* idx_to_offsets_ptr_ =
         nullptr;  // read accessor (vec or mmap)
     size_t idx_to_offsets_size_ = 0;
+    // Whether idx_to_offsets_ holds -1 for every null row and a position in
+    // the entries for every valid row, as IDX_TO_OFFSETS_EXACT states: true
+    // once this index filled it from its entries, by a build, a load that
+    // computes it, or a rebuild on the heap; false for a map loaded as
+    // persisted. WriteEntries writes the key only when this holds and the
+    // entries it writes, data_, are those entries.
+    bool offsets_exact_ = false;
 
     std::shared_ptr<storage::DiskFileManagerImpl> disk_file_manager_;
     size_t total_num_rows_{0};
     // generate valid_bitset_ to speed up NotIn and IsNull and IsNotNull operate
-    TargetBitmap valid_bitset_;
+    std::shared_ptr<TargetBitmap> valid_bitset_{
+        std::make_shared<TargetBitmap>()};
+    ValidityKind validity_kind_{ValidityKind::AllValid};
 
     // for ram and also used for building index.
     // Note: it should not be used directly for accessing data. Use data_ptr_ instead.

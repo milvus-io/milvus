@@ -280,13 +280,15 @@ AppendIndexV2(CTraceContext c_trace, CLoadIndexInfo c_load_index_info) {
         milvus::tracer::CloseRootSpan();
 
         LOG_INFO(
-            "[collection={}][segment={}][field={}][enable_mmap={}] load index "
-            "{} done, mmap_dir_path={}",
+            "[collection={}][segment={}][field={}][enable_mmap={}] prepared "
+            "index "
+            "{}, use_lazy_slot={}, mmap_dir_path={}",
             load_index_info->collection_id,
             load_index_info->segment_id,
             load_index_info->field_id,
             load_index_info->enable_mmap,
             load_index_info->index_id,
+            load_index_info->use_lazy_slot,
             load_index_info->mmap_dir_path);
 
         auto status = CStatus();
@@ -305,6 +307,7 @@ CleanLoadedIndex(CLoadIndexInfo c_load_index_info) {
         auto load_index_info =
             (milvus::segcore::LoadIndexInfo*)c_load_index_info;
         load_index_info->cache_index.reset();
+        load_index_info->use_lazy_slot = false;
         load_index_info->index.reset();
         auto status = CStatus();
         status.error_code = milvus::Success;

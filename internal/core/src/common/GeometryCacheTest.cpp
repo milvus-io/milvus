@@ -193,12 +193,12 @@ TEST(GeometryCacheLifetime, CorruptWkbCachedAsInvalidPlaceholder) {
 // LineString / Polygon expose theirs read-only. A single-shape (POINT) test
 // therefore could not have covered the multi-part path at all.
 //
-// For the pinned GEOS 3.12.0 the lazy branch turns out to be unreachable for
-// parsed geometries -- the primary constructor initializes the envelope eagerly
-// (`envelope(computeEnvelopeInternal())`, GeometryCollection.cpp:65), so query
-// threads only ever read it -- which is why no writer-side warm-up is needed
-// here. These rows pin that: if a future GEOS release makes the getter lazy in
-// practice, a TSAN run of this test reports the write.
+// Although GeometryCollection's constructor initializes `envelope` eagerly
+// (`envelope(computeEnvelopeInternal())`, GeometryCollection.cpp:65),
+// `envelope.isNull()` stays true for empty collections (`MULTIPOLYGON EMPTY`
+// below), causing unpatched GEOS 3.12.0 to rewrite `envelope` on every const
+// read. The pinned `geos/3.12.0@milvus/dev` recipe patches that lazy-init
+// tracking (milvus-io/conanfiles#331); row 3 pins that fix under TSAN.
 TEST(GeometryCacheConcurrency, PredicatesUsePerThreadContext) {
     auto& mgr = SimpleGeometryCacheManager::Instance();
     const int64_t seg_id = 900000004;

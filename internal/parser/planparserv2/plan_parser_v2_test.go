@@ -1336,10 +1336,17 @@ func TestExpr_PhraseMatch(t *testing.T) {
 		`phrase_match(StringField, "phrase")`,
 		`phrase_match(StringField, "phrase", 1)`,
 		`phrase_match(VarCharField, "phrase", 11223)`,
+		`phrase_match(VarCharField, "phrase", 4294967295)`,
 		`phrase_match(StringField, "phrase", 0)`,
 	}
 	for _, exprStr := range exprStrs {
 		assertValidExpr(t, helper, exprStr)
+	}
+
+	for _, slop := range []string{`"1"`, "1.5", "true"} {
+		_, err := ParseExpr(helper, fmt.Sprintf(`phrase_match(VarCharField, "phrase", %s)`, slop), nil)
+		require.ErrorIs(t, err, merr.ErrParameterInvalid, slop)
+		require.ErrorContains(t, err, `"slop" should be a const integer expression`)
 	}
 
 	unsupported := []string{
@@ -3343,10 +3350,42 @@ func Test_convertHanToASCII(t *testing.T) {
 		{`A in ["中国"]`, `A in ["\u4e2d\u56fd"]`},
 		{`A in ["\中国"]`, `A in ["\中国"]`},
 		{`A in ["\\中国"]`, `A in ["\\\u4e2d\u56fd"]`},
+		{`A in ["中𠮷"]`, `A in ["\u4e2d𠮷"]`},
 	}
 
 	for _, c := range testcases {
 		assert.Equal(t, c.target, convertHanToASCII(c.source))
+	}
+}
+
+// Han characters above U+FFFF do not fit into \uXXXX. Cut to four digits,
+// 𤸭 (U+24E2D) turns into 中 (U+4E2D).
+func TestExpr_HanAboveFFFF(t *testing.T) {
+	schema := newTestSchema(true)
+	enableMatch(schema)
+	helper, err := typeutil.CreateSchemaHelper(schema)
+	require.NoError(t, err)
+
+	for _, c := range []struct {
+		expr  string
+		path  []string
+		value string
+	}{
+		{`VarCharField == "𤸭"`, nil, "𤸭"},
+		{`VarCharField == '中𤸭'`, nil, "中𤸭"},
+		{`VarCharField in ["𤸭"]`, nil, "𤸭"},
+		{`VarCharField like "𤸭%"`, nil, "𤸭"},
+		{`VarCharField =~ "𤸭"`, nil, "𤸭"},
+		{`text_match(VarCharField, "𤸭")`, nil, "𤸭"},
+		{`phrase_match(VarCharField, "𤸭")`, nil, "𤸭"},
+		{`JSONField["中𤸭"] == "𤸭"`, []string{"中𤸭"}, "𤸭"},
+		{`$meta["𤸭"] == "𤸭"`, []string{"𤸭"}, "𤸭"},
+	} {
+		expr, err := ParseExpr(helper, c.expr, nil)
+		require.NoError(t, err, c.expr)
+		got := expr.GetUnaryRangeExpr()
+		assert.Equal(t, c.value, got.GetValue().GetStringVal(), c.expr)
+		assert.Equal(t, c.path, got.GetColumnInfo().GetNestedPath(), c.expr)
 	}
 }
 
@@ -6096,7 +6135,7 @@ func TestStructTextMatchOperand(t *testing.T) {
 	require.NoError(t, err)
 	for _, filter := range []string{
 		`ELEMENT_FILTER(struct_array, TEXT_MATCH($[sub_str], "a b", minimum_should_match=2))`,
-		`ELEMENT_FILTER(struct_array, PHRASE_MATCH($[sub_str], "a b", 2))`,
+		`ELEMENT_FILTER(struct_array, PHRASE_MATCH($[sub_str], "a b", 1+1))`,
 		`MATCH_ANY(struct_array, TEXT_MATCH($[sub_str], "a b", minimum_should_match=2))`,
 		`MATCH_EXACT(struct_array, PHRASE_MATCH($[sub_str], "a b", 2), threshold=1)`,
 	} {
@@ -6133,6 +6172,7 @@ func TestStructTextMatchOperand(t *testing.T) {
 		`TEXT_MATCH($[sub_str], "x")`, `TEXT_MATCH(StringArrayField, "x")`,
 		`TEXT_MATCH_FUZZY($[sub_str], "x", max_edit_distance=1)`,
 		`MATCH_ANY(struct_array, PHRASE_MATCH($[sub_int], "x"))`,
+		`MATCH_ANY(struct_array, PHRASE_MATCH($[sub_str], "x", "1"))`,
 		`MATCH_ANY(struct_array, TEXT_MATCH_FUZZY($[sub_int], "x", max_edit_distance=1))`,
 		`element_filter(struct_array, PHRASE_MATCH($[sub_int], "x"))`,
 		`element_filter(struct_array, TEXT_MATCH($[missing], "x"))`,

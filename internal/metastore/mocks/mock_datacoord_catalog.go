@@ -1622,6 +1622,73 @@ func (_c *DataCoordCatalog_GetCurrentPartitionStatsVersion_Call) RunAndReturn(ru
 	return _c
 }
 
+// GetSnapshot provides a mock function with given fields: ctx, collectionID, snapshotID
+func (_m *DataCoordCatalog) GetSnapshot(ctx context.Context, collectionID int64, snapshotID int64) (*datapb.SnapshotInfo, bool, error) {
+	ret := _m.Called(ctx, collectionID, snapshotID)
+
+	if len(ret) == 0 {
+		panic("no return value specified for GetSnapshot")
+	}
+
+	var r0 *datapb.SnapshotInfo
+	var r1 bool
+	var r2 error
+	if rf, ok := ret.Get(0).(func(context.Context, int64, int64) (*datapb.SnapshotInfo, bool, error)); ok {
+		return rf(ctx, collectionID, snapshotID)
+	}
+	if rf, ok := ret.Get(0).(func(context.Context, int64, int64) *datapb.SnapshotInfo); ok {
+		r0 = rf(ctx, collectionID, snapshotID)
+	} else {
+		if ret.Get(0) != nil {
+			r0 = ret.Get(0).(*datapb.SnapshotInfo)
+		}
+	}
+
+	if rf, ok := ret.Get(1).(func(context.Context, int64, int64) bool); ok {
+		r1 = rf(ctx, collectionID, snapshotID)
+	} else {
+		r1 = ret.Get(1).(bool)
+	}
+
+	if rf, ok := ret.Get(2).(func(context.Context, int64, int64) error); ok {
+		r2 = rf(ctx, collectionID, snapshotID)
+	} else {
+		r2 = ret.Error(2)
+	}
+
+	return r0, r1, r2
+}
+
+// DataCoordCatalog_GetSnapshot_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'GetSnapshot'
+type DataCoordCatalog_GetSnapshot_Call struct {
+	*mock.Call
+}
+
+// GetSnapshot is a helper method to define mock.On call
+//   - ctx context.Context
+//   - collectionID int64
+//   - snapshotID int64
+func (_e *DataCoordCatalog_Expecter) GetSnapshot(ctx interface{}, collectionID interface{}, snapshotID interface{}) *DataCoordCatalog_GetSnapshot_Call {
+	return &DataCoordCatalog_GetSnapshot_Call{Call: _e.mock.On("GetSnapshot", ctx, collectionID, snapshotID)}
+}
+
+func (_c *DataCoordCatalog_GetSnapshot_Call) Run(run func(ctx context.Context, collectionID int64, snapshotID int64)) *DataCoordCatalog_GetSnapshot_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		run(args[0].(context.Context), args[1].(int64), args[2].(int64))
+	})
+	return _c
+}
+
+func (_c *DataCoordCatalog_GetSnapshot_Call) Return(_a0 *datapb.SnapshotInfo, _a1 bool, _a2 error) *DataCoordCatalog_GetSnapshot_Call {
+	_c.Call.Return(_a0, _a1, _a2)
+	return _c
+}
+
+func (_c *DataCoordCatalog_GetSnapshot_Call) RunAndReturn(run func(context.Context, int64, int64) (*datapb.SnapshotInfo, bool, error)) *DataCoordCatalog_GetSnapshot_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
 // ListAnalyzeTasks provides a mock function with given fields: ctx
 func (_m *DataCoordCatalog) ListAnalyzeTasks(ctx context.Context) ([]*indexpb.AnalyzeTask, error) {
 	ret := _m.Called(ctx)

@@ -17,6 +17,7 @@
 package storage
 
 import (
+	"slices"
 	"unsafe"
 
 	"github.com/samber/lo"
@@ -204,6 +205,14 @@ type BatchLocationsCache struct {
 	basicLocations [][]uint64
 }
 
+// Reset invalidates all hashes while keeping the scratch space for the next batch.
+func (lc *BatchLocationsCache) Reset(pks []PrimaryKey) {
+	lc.pks = pks
+	lc.k = 0
+	lc.basicLocations = nil
+	lc.blockLocations = lc.blockLocations[:0]
+}
+
 func (lc *BatchLocationsCache) PKs() []PrimaryKey {
 	return lc.pks
 }
@@ -226,9 +235,10 @@ func (lc *BatchLocationsCache) Locations(k uint, bfType bloomfilter.BFType) [][]
 	case bloomfilter.BlockedBF:
 		// for block bf, we only need cache the hash result, which is a uint and only compute once for any k value
 		if len(lc.blockLocations) != len(lc.pks) {
-			lc.blockLocations = lo.Map(lc.pks, func(pk PrimaryKey, _ int) []uint64 {
-				return Locations(pk, lc.k, bfType)
-			})
+			lc.blockLocations = slices.Grow(lc.blockLocations[:0], len(lc.pks))[:len(lc.pks)]
+			for i, pk := range lc.pks {
+				lc.blockLocations[i] = Locations(pk, lc.k, bfType)
+			}
 		}
 
 		return lc.blockLocations

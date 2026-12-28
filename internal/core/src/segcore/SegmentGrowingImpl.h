@@ -129,10 +129,12 @@ class SegmentGrowingImpl : public SegmentGrowing {
                     milvus::OpContext* op_ctx = nullptr) override;
 
     void
-    load_field_data_internal(const LoadFieldDataInfo& load_info);
+    load_field_data_internal(const LoadFieldDataInfo& load_info,
+                             milvus::OpContext* op_ctx = nullptr);
 
     void
-    load_column_group_data_internal(const LoadFieldDataInfo& load_info);
+    load_column_group_data_internal(const LoadFieldDataInfo& load_info,
+                                    milvus::OpContext* op_ctx = nullptr);
 
     void
     load_field_data_common(FieldId field_id,
@@ -178,7 +180,7 @@ class SegmentGrowingImpl : public SegmentGrowing {
     // Nullable vector fields get their validity bitmap filled so queries
     // observe all-null values instead of an uninitialized column.
     void
-    FillAbsentFields();
+    FillAbsentFields(milvus::OpContext* op_ctx = nullptr);
 
  private:
     // Build geometry cache for inserted data. reserved_offset is the batch's
@@ -505,7 +507,8 @@ class SegmentGrowingImpl : public SegmentGrowing {
     void
     search_ids(BitsetType& bitset,
                const IdArray& id_array,
-               milvus::OpContext* op_ctx = nullptr) const override;
+               milvus::OpContext* op_ctx = nullptr,
+               const SegmentReadSnapshot* = nullptr) const override;
 
     bool
     HasIndex(FieldId field_id) const override {
@@ -603,16 +606,18 @@ class SegmentGrowingImpl : public SegmentGrowing {
     }
 
     std::pair<std::vector<OffsetMap::OffsetType>, bool>
-    find_first_n(int64_t limit, const BitsetTypeView& bitset) const override {
+    find_first_n(int64_t limit,
+                 const BitsetTypeView& bitset,
+                 milvus::OpContext*) const override {
         return insert_record_.pk2offset_->find_first_n(limit, bitset);
     }
 
     std::tuple<std::vector<int64_t>, std::vector<std::vector<int32_t>>, bool>
-    find_first_n_element(
-        int64_t limit,
-        const BitsetTypeView& element_bitset,
-        const IStructElementOffsets* struct_element_offsets,
-        const std::optional<QueryIteratorCursor>& cursor) const override {
+    find_first_n_element(int64_t limit,
+                         const BitsetTypeView& element_bitset,
+                         const IStructElementOffsets* struct_element_offsets,
+                         const std::optional<QueryIteratorCursor>& cursor,
+                         milvus::OpContext*) const override {
         return insert_record_.pk2offset_->find_first_n_element(
             limit, element_bitset, struct_element_offsets, cursor);
     }
@@ -626,7 +631,8 @@ class SegmentGrowingImpl : public SegmentGrowing {
     pk_range(milvus::OpContext* op_ctx,
              proto::plan::OpType op,
              const PkType& pk,
-             BitsetTypeView& bitset) const override {
+             BitsetTypeView& bitset,
+             const SegmentReadSnapshot* = nullptr) const override {
         insert_record_.search_pk_range(pk, op, bitset);
     }
 
@@ -642,6 +648,7 @@ class SegmentGrowingImpl : public SegmentGrowing {
      */
     bool
     HasTextLobSpillover(FieldId field_id) const {
+        std::shared_lock lock(text_lob_mutex_);
         return text_lob_spillovers_.find(field_id) !=
                text_lob_spillovers_.end();
     }
@@ -652,6 +659,7 @@ class SegmentGrowingImpl : public SegmentGrowing {
      */
     TextLobSpillover*
     GetTextLobSpillover(FieldId field_id) const {
+        std::shared_lock lock(text_lob_mutex_);
         auto it = text_lob_spillovers_.find(field_id);
         if (it != text_lob_spillovers_.end()) {
             return it->second.get();
@@ -714,18 +722,22 @@ class SegmentGrowingImpl : public SegmentGrowing {
                         TargetBitmapView valid_result) const override;
 
     void
-    ApplyFieldValidDataByRange(milvus::OpContext* op_ctx,
-                               FieldId field_id,
-                               int64_t logical_offset,
-                               int64_t count,
-                               TargetBitmapView valid_result) const override;
+    ApplyFieldValidDataByRange(
+        milvus::OpContext* op_ctx,
+        FieldId field_id,
+        int64_t logical_offset,
+        int64_t count,
+        TargetBitmapView valid_result,
+        const SegmentReadSnapshot* = nullptr) const override;
 
     void
-    ApplyFieldValidDataByOffsets(milvus::OpContext* op_ctx,
-                                 FieldId field_id,
-                                 const int64_t* offsets,
-                                 int64_t count,
-                                 TargetBitmapView valid_result) const override;
+    ApplyFieldValidDataByOffsets(
+        milvus::OpContext* op_ctx,
+        FieldId field_id,
+        const int64_t* offsets,
+        int64_t count,
+        TargetBitmapView valid_result,
+        const SegmentReadSnapshot* = nullptr) const override;
 
  protected:
     int64_t
@@ -838,6 +850,11 @@ class SegmentGrowingImpl : public SegmentGrowing {
     std::unique_ptr<index::TextMatchIndex>
     BuildTextIndexForMeta(const FieldMeta& field_meta);
 
+    void
+    BackfillAbsentTextIndex(index::TextMatchIndex& index,
+                            const FieldMeta& field_meta,
+                            int64_t row_count);
+
     struct ArrayTextProgress {
         AckResponder ready_rows;
         int64_t next_row = 0;
@@ -852,6 +869,12 @@ class SegmentGrowingImpl : public SegmentGrowing {
                         int64_t begin,
                         int64_t count,
                         bool rebuilding = false);
+
+    /**
+     * @brief Ensure a TextLobSpillover exists for a TEXT field (idempotent)
+     */
+    void
+    EnsureTextLobSpillover(FieldId field_id);
 
     /**
      * @brief Initialize TEXT LOB spillover files for each TEXT field
@@ -886,9 +909,11 @@ class SegmentGrowingImpl : public SegmentGrowing {
      * and loads each column group into the growing segment.
      *
      * @param manifest_path JSON string containing base_path and version fields
+     * @param op_ctx Optional operation context for cooperative cancellation
      */
     void
-    LoadColumnsGroups(std::string manifest_path);
+    LoadColumnsGroups(std::string manifest_path,
+                      milvus::OpContext* op_ctx = nullptr);
 
     /**
      * @brief Load a single column group and return field data
@@ -899,6 +924,7 @@ class SegmentGrowingImpl : public SegmentGrowing {
      * @param column_groups Metadata about all available column groups
      * @param properties Storage properties for accessing the data
      * @param index Index of the column group to load
+     * @param op_ctx Optional operation context for cooperative cancellation
      * @return Map of field IDs to their corresponding field data vectors
      */
     std::unordered_map<FieldId, std::vector<FieldDataPtr>>
@@ -907,7 +933,8 @@ class SegmentGrowingImpl : public SegmentGrowing {
         const std::shared_ptr<const milvus_storage::api::Properties>&
             properties,
         int64_t index,
-        int64_t row_limit);
+        int64_t row_limit,
+        milvus::OpContext* op_ctx = nullptr);
 
     void
     InitializeStructElementOffsets();
@@ -979,6 +1006,7 @@ class SegmentGrowingImpl : public SegmentGrowing {
     // TEXT field spillover: field_id -> TextLobSpillover
     // TEXT data is written to temporary LOB files to reduce memory usage.
     // Memory stores only 16-byte references (offset, size, flags).
+    mutable std::shared_mutex text_lob_mutex_;
     std::unordered_map<FieldId, std::unique_ptr<TextLobSpillover>>
         text_lob_spillovers_;
 

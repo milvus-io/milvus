@@ -35,6 +35,9 @@ ConvertPredicateToFilteredBitset(TargetBitmapView data,
                                  TargetBitmapView valid,
                                  size_t size);
 
+void
+ConvertPredicateToFilteredBitset(ColumnVector& column);
+
 class PhyFilterBitsNode : public Operator {
  public:
     PhyFilterBitsNode(

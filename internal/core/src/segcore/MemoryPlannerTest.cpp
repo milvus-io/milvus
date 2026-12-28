@@ -36,10 +36,45 @@
 #include "milvus-storage/common/metadata.h"
 #include "segcore/memory_planner.h"
 #include "storage/EntryStreamUtils.h"
+#include "storage/LoadContext.h"
 #include "storage/LoadOverheadController.h"
 #include "storage/ThreadPools.h"
 
 using namespace milvus::segcore;
+
+TEST(ChannelProducer, ClosesOnceBeforeOrAfterEnqueueFailure) {
+    using Pool = milvus::ThreadPool;
+    using Phase = Pool::SubmitPhase;
+    struct Probe {
+        std::atomic<int> closes{0};
+        void
+        close() {
+            ++closes;
+        }
+    };
+    auto& pool =
+        milvus::ThreadPools::GetThreadPool(milvus::ThreadPoolPriority::MIDDLE);
+    for (auto failure : {Phase::kBeforeEnqueue, Phase::kAfterEnqueue}) {
+        auto channel = std::make_shared<Probe>();
+        const Pool::SubmitHook hook = [failure](Phase phase) {
+            if (phase == failure) {
+                throw std::bad_alloc();
+            }
+        };
+        Pool::SetSubmitHookForTest(&hook);
+        auto reset =
+            folly::makeGuard([] { Pool::SetSubmitHookForTest(nullptr); });
+        auto future = SubmitChannelProducer(
+            pool, channel, [channel] { channel->close(); });
+        if (failure == Phase::kBeforeEnqueue) {
+            EXPECT_EQ(channel->closes.load(), 1);
+            EXPECT_THROW(future.get(), std::future_error);
+        } else {
+            EXPECT_NO_THROW(future.get());
+        }
+        EXPECT_EQ(channel->closes.load(), 1);
+    }
+}
 
 TEST(ParallelDegreeSplitStrategy, Basic) {
     std::vector<int64_t> input = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9};
@@ -188,13 +223,54 @@ RunAndCountBatches(std::vector<CellSpec> cell_specs, int64_t memory_limit) {
                                       std::move(cell_specs),
                                       MakeMockReaderFactory(),
                                       memory_limit,
-                                      milvus::proto::common::LoadPriority::HIGH,
                                       MakeMockCellFinalizer());
     CollectLoadedCells(futures);
     return futures.size();
 }
 
 }  // namespace
+
+TEST(LoadCellBatchAsync, WorkersKeepResolvedPriorityAndSequence) {
+    using Priority = milvus::LoadSchedulingPriority;
+    using Configured = milvus::proto::common::LoadPriority;
+    milvus::OpContext parent;
+    for (auto expected : {Priority::Low, Priority::Urgent}) {
+        if (expected == Priority::Urgent) {
+            parent.runtime_load_priority = Priority::Urgent;
+        }
+        milvus::storage::LoadContext operation(&parent, Configured::LOW);
+        auto futures = LoadCellBatchAsync(
+            &operation.ctx,
+            {{0, 0, 0, 1, 1}},
+            MakeMockReaderFactory(),
+            1,
+            [expected, sequence = parent.sequence_id](
+                const std::vector<std::shared_ptr<arrow::Table>>&, int64_t) {
+                const auto key = milvus::storage::CurrentLoadSchedulingKey();
+                EXPECT_EQ(key.priority, expected);
+                EXPECT_EQ(key.sequence, sequence);
+                return std::make_unique<milvus::GroupChunk>();
+            });
+        EXPECT_EQ(CollectLoadedCells(futures).size(), 1);
+    }
+}
+
+TEST(LoadCellBatchAsync, CollectsCellsInRequestOrder) {
+    std::promise<LoadedCellBatch> promise;
+    std::vector<CellLoadFuture> futures;
+    futures.emplace_back(promise.get_future());
+    LoadedCellBatch batch;
+    batch.push_back({7, std::make_unique<milvus::GroupChunk>()});
+    batch.push_back({3, std::make_unique<milvus::GroupChunk>()});
+    auto* first = batch[1].chunk.get();
+    promise.set_value(std::move(batch));
+    auto cells =
+        CollectCellBatches(nullptr, 42, "test", "read", {3, 7}, futures);
+    ASSERT_EQ(cells.size(), 2);
+    EXPECT_EQ(cells[0].first, 3);
+    EXPECT_EQ(cells[0].second.get(), first);
+    EXPECT_EQ(cells[1].first, 7);
+}
 
 TEST(LoadCellBatchAsync, MemoryBasedSplit) {
     // 10 cells x 64MB each, limit=128MB -> 5 batches (2 cells each)
@@ -251,7 +327,6 @@ TEST(LoadCellBatchAsync, LoadingOverheadBasedSplitKeepsReaderMemoryLimit) {
                                       std::move(specs),
                                       std::move(factory),
                                       96 * MB,
-                                      milvus::proto::common::LoadPriority::HIGH,
                                       MakeMockCellFinalizer());
     CollectLoadedCells(futures);
 
@@ -327,7 +402,6 @@ TEST(LoadCellBatchAsync, ReaderMemoryLimitUsesReadWindowFloor) {
                                       std::move(specs),
                                       std::move(factory),
                                       1,
-                                      milvus::proto::common::LoadPriority::HIGH,
                                       MakeMockCellFinalizer());
     CollectLoadedCells(futures);
 
@@ -347,7 +421,6 @@ TEST(LoadCellBatchAsync, FinalizesCellsBeforeFutureCompletion) {
         std::move(specs),
         MakeMockReaderFactory(),
         32 * MB,
-        milvus::proto::common::LoadPriority::HIGH,
         [&finalized](const std::vector<std::shared_ptr<arrow::Table>>& tables,
                      int64_t /*cid*/) {
             EXPECT_EQ(tables.size(), 1);
@@ -383,7 +456,6 @@ TEST(LoadCellBatchAsync, ReleasesBatchBudgetBeforeFutureCompletion) {
         std::move(specs),
         MakeMockReaderFactory(),
         2,
-        milvus::proto::common::LoadPriority::HIGH,
         [&finalized](const std::vector<std::shared_ptr<arrow::Table>>&,
                      int64_t) {
             finalized.fetch_add(1);
@@ -469,7 +541,6 @@ TEST(LoadCellBatchAsync, KeepsBudgetWhileSharedBatchTablesRemain) {
         std::move(specs),
         std::move(shared_buffer_reader),
         2,
-        milvus::proto::common::LoadPriority::HIGH,
         [&](const std::vector<std::shared_ptr<arrow::Table>>&, int64_t cid) {
             if (cid == 1) {
                 std::unique_lock<std::mutex> lock(mutex);
@@ -513,7 +584,6 @@ TEST(LoadCellBatchAsync, CompletedBatchDoesNotRequireResultConsumer) {
                                       std::move(specs),
                                       MakeMockReaderFactory(),
                                       2,
-                                      milvus::proto::common::LoadPriority::HIGH,
                                       MakeMockCellFinalizer());
     ASSERT_EQ(futures.size(), 1);
 
@@ -560,7 +630,6 @@ TEST(LoadCellBatchAsync, EmptyCells) {
                                       {},
                                       MakeMockReaderFactory(),
                                       128 << 20,
-                                      milvus::proto::common::LoadPriority::HIGH,
                                       MakeMockCellFinalizer());
     EXPECT_EQ(futures.size(), 0);
 }
@@ -582,7 +651,6 @@ TEST(LoadCellBatchAsync, CancellationStopsMidBatchFinalize) {
         specs,
         MakeMockReaderFactory(),
         128 * MB,
-        milvus::proto::common::LoadPriority::HIGH,
         [&source, &finalized](const std::vector<std::shared_ptr<arrow::Table>>&,
                               int64_t) {
             if (finalized.fetch_add(1) == 0) {
@@ -645,7 +713,6 @@ TEST(LoadCellBatchAsync, CancellationWhileWaitingForBudgetSkipsRead) {
                 std::move(specs),
                 std::move(factory),
                 1,
-                milvus::proto::common::LoadPriority::HIGH,
                 [](const std::vector<std::shared_ptr<arrow::Table>>&, int64_t) {
                     return std::make_unique<milvus::GroupChunk>();
                 });
@@ -683,8 +750,7 @@ TEST(LoadCellBatchAsync, WaitingForBudgetDoesNotOccupyLoadPoolWorker) {
         budget.SetCapacityBytes(old_capacity);
     });
 
-    auto priority = milvus::proto::common::LoadPriority::LOW;
-    auto pool_priority = milvus::PriorityForLoad(priority);
+    const auto pool_priority = milvus::LOW;
     auto& pool = milvus::ThreadPools::GetThreadPool(pool_priority);
     auto old_max_threads = pool.GetMaxThreadNum();
     auto cpu_num = std::max(1, milvus::CPU_NUM);
@@ -719,6 +785,7 @@ TEST(LoadCellBatchAsync, WaitingForBudgetDoesNotOccupyLoadPoolWorker) {
 
     folly::CancellationSource source;
     milvus::OpContext op_ctx(source.getToken());
+    op_ctx.runtime_load_priority = milvus::LoadSchedulingPriority::Low;
     std::vector<CellSpec> specs = {{/*cid=*/0,
                                     /*file_idx=*/0,
                                     /*local_rg_offset=*/0,
@@ -728,14 +795,12 @@ TEST(LoadCellBatchAsync, WaitingForBudgetDoesNotOccupyLoadPoolWorker) {
         std::launch::async,
         [&op_ctx,
          specs = std::move(specs),
-         factory = std::move(factory),
-         priority]() mutable {
+         factory = std::move(factory)]() mutable {
             return LoadCellBatchAsync(
                 &op_ctx,
                 std::move(specs),
                 std::move(factory),
                 1,
-                priority,
                 [](const std::vector<std::shared_ptr<arrow::Table>>&, int64_t) {
                     return std::make_unique<milvus::GroupChunk>();
                 });

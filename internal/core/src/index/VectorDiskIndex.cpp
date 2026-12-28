@@ -394,6 +394,9 @@ VectorDiskAnnIndex<T>::Load(milvus::tracer::TraceContext ctx,
 template <typename T>
 IndexStatsPtr
 VectorDiskAnnIndex<T>::Upload(const Config& config) {
+    if (below_min_effective_rows_) {
+        return IndexStats::New(0, {});
+    }
     BinarySet ret;
     if (!IsAllNullNullable(index_) && !IsEmptyEmbListIndex()) {
         auto stat = index_.Serialize(ret);
@@ -419,8 +422,12 @@ VectorDiskAnnIndex<T>::Prepare(const Config& config) {
     auto local_chunk_manager =
         storage::LocalChunkManagerSingleton::GetInstance().GetChunkManager();
     build_input_ = std::make_unique<PreparedVectorInput>();
+    below_min_effective_rows_ = false;
     auto& build_config = build_input_->config;
     build_config.update(config);
+    build_config.erase(MIN_EFFECTIVE_ROWS_KEY);
+    build_config.erase(INDEX_FIELD_SIZE_KEY);
+    build_config.erase(INDEX_READ_BATCH_BYTES_KEY);
 
     auto is_embedding_list =
         elem_type_ != DataType::NONE &&
@@ -468,14 +475,15 @@ VectorDiskAnnIndex<T>::Prepare(const Config& config) {
             static_cast<DataType>(
                 build_context_.fieldDataMeta.field_schema.data_type()),
             dim);
+        knowhere::DataSet::TensorPtr tensor;
         auto read = storage::ReadFieldDataFromManifestInto(
             *manifest, build_context_, rows, [&] {
-                build_input_->data.reset(new uint8_t[rows * bytes]);
-                return build_input_->data.get();
+                tensor = knowhere::DataSet::AllocateTensor(rows * bytes);
+                return tensor.get();
             });
         if (read) {
             build_input_->dataset =
-                GenDataset(*read, dim, build_input_->data.get());
+                knowhere::GenDataSet(*read, dim, std::move(tensor));
             build_input_->requires_build = true;
             // File-backed adapters require a path even when they consume the tensor.
             // Keep only the legacy header on disk; the vector payload stays resident.
@@ -494,6 +502,11 @@ VectorDiskAnnIndex<T>::Prepare(const Config& config) {
     }
     auto cached_data =
         file_manager_->CacheRawDataToDisk<T>(config_with_emb_list);
+    if (config.contains(MIN_EFFECTIVE_ROWS_KEY) && cached_data.path.empty()) {
+        below_min_effective_rows_ = true;
+        file_manager_->RemoveRawDataFiles();
+        return;
+    }
     build_config[DISK_ANN_RAW_DATA_PATH] = std::move(cached_data.path);
     build_input_->rows = cached_data.rows;
     build_input_->dim = cached_data.dim;

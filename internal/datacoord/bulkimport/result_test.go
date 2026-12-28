@@ -27,6 +27,7 @@ import (
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	importv3pb "github.com/milvus-io/milvus/pkg/v3/proto/importv3pb"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
 func TestValidateImportResults(t *testing.T) {
@@ -191,12 +192,20 @@ func TestApplyImportResultsRejectsReplayConflict(t *testing.T) {
 }
 
 func TestValidateReshardManifest(t *testing.T) {
-	manifest := &importv3pb.ReshardManifest{Fragments: []*importv3pb.FragmentDescriptor{{
-		Path: "fragment.parquet", Rows: 10, LogicalBytes: 100, PartitionId: 3,
-	}}}
-	require.NoError(t, validateReshardManifest(manifest))
+	manifest := &importv3pb.ReshardManifest{
+		RunId: 3,
+		Fragments: []*importv3pb.FragmentDescriptor{{
+			Path: "fragment.parquet", Rows: 10, LogicalBytes: 100, PartitionId: 3,
+		}},
+	}
+	require.NoError(t, validateReshardManifest(manifest, 3))
+	// Older manifests omit run_id (0) and remain valid across upgrades, including empty ones.
+	require.NoError(t, validateReshardManifest(&importv3pb.ReshardManifest{}, 3))
+	require.NoError(t, validateReshardManifest(&importv3pb.ReshardManifest{RunId: 3}, 3))
+	require.ErrorIs(t, validateReshardManifest(&importv3pb.ReshardManifest{RunId: 4}, 3), merr.ErrDataIntegrity)
+	require.ErrorIs(t, validateReshardManifest(&importv3pb.ReshardManifest{RunId: -1}, 3), merr.ErrDataIntegrity)
 	manifest.Fragments = append(manifest.Fragments, manifest.Fragments[0])
-	require.Error(t, validateReshardManifest(manifest))
+	require.ErrorIs(t, validateReshardManifest(manifest, 3), merr.ErrDataIntegrity)
 }
 
 // TestApplyImportResultsRejectsStorageVersionMismatch pins the post-validation:

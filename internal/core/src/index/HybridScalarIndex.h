@@ -100,6 +100,11 @@ class HybridScalarIndex : public ScalarIndex<T> {
         return internal_index_->In(n, values);
     }
 
+    std::shared_ptr<const TargetBitmap>
+    SharedPosting(const T& value) const override {
+        return internal_index_->SharedPosting(value);
+    }
+
     const TargetBitmap
     NotIn(size_t n, const T* values) override {
         return internal_index_->NotIn(n, values);
@@ -118,6 +123,11 @@ class HybridScalarIndex : public ScalarIndex<T> {
     TargetBitmap
     IsNotNull() override {
         return internal_index_->IsNotNull();
+    }
+
+    std::optional<BitmapValidity>
+    SharedValidity() const override {
+        return internal_index_->SharedValidity();
     }
 
     const TargetBitmap

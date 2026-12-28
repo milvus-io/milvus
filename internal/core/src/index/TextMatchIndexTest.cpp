@@ -319,6 +319,18 @@ TEST(TextMatch, Index) {
     index->Reload();
 
     {
+        using namespace std::string_literals;
+        auto matches = index->MatchQuery("football\0swimming"s, 2);
+        ASSERT_EQ(matches.count(), 1);
+        EXPECT_TRUE(matches[2]);
+        EXPECT_EQ(index->PhraseMatchQuery("football\0swimming"s, 0).count(), 0);
+        auto fuzzy = index->FuzzyMatchQuery("\0footbal"s, 1);
+        ASSERT_EQ(fuzzy.count(), 2);
+        EXPECT_TRUE(fuzzy[0]);
+        EXPECT_TRUE(fuzzy[2]);
+    }
+
+    {
         auto res = index->MatchQuery("football", 1);
         ASSERT_EQ(res.size(), 3);
         ASSERT_TRUE(res[0]);
@@ -421,6 +433,28 @@ TEST(TextMatch, FuzzyIndex) {
         ASSERT_TRUE(hit[0]);
         ASSERT_FALSE(hit[1]);
         ASSERT_TRUE(hit[2]);
+    }
+}
+
+TEST(TextMatch, WhitespaceDistinguishesNulFromPrefixAndEscape) {
+    using namespace std::string_literals;
+    milvus::tantivy::TantivyIndexWrapper index(
+        "text",
+        true,
+        "",
+        milvus::index::TANTIVY_INDEX_LATEST_VERSION,
+        "milvus_tokenizer",
+        R"({"tokenizer":"whitespace"})");
+    const std::vector<std::string> docs = {
+        "alpha\0gamma"s, "alpha", R"(alpha\0gamma)"};
+    index.add_data(docs.data(), docs.size(), 0);
+    index.commit();
+    index.create_reader(milvus::index::SetBitsetSealed);
+    for (size_t i = 0; i < docs.size(); ++i) {
+        TargetBitmap hits(docs.size());
+        index.match_query(docs[i], 1, &hits);
+        ASSERT_EQ(hits.count(), 1);
+        EXPECT_TRUE(hits[i]);
     }
 }
 
@@ -1128,6 +1162,31 @@ TEST(TextMatch, V2LoadSlicedNullOffsets) {
         ASSERT_EQ(not_in.size(), kRows);
         EXPECT_EQ(not_in.count(), 0);
     }
+}
+
+TEST(TextMatch, TranslatorBudgetsStructArrayValidityByElementCount) {
+    auto ctx =
+        CreateTextMatchTestFileManagerContext(1005, proto::schema::Array);
+    auto& schema = ctx.fieldDataMeta.field_schema;
+    schema.set_name("reviews[body]");
+    schema.set_element_type(proto::schema::VarChar);
+    auto* capacity = schema.add_type_params();
+    capacity->set_key("max_capacity");
+    capacity->set_value("64");
+
+    const storagev1translator::TextMatchIndexLoadInfo load_info{
+        .enable_mmap = true,
+        .segment_id = 3,
+        .field_id = 101,
+        .analyzer_params = "{}",
+        .index_size = 1024,
+        .num_rows = 64,
+        .warmup_policy = "disable",
+    };
+    storagev1translator::TextMatchIndexTranslator translator(
+        load_info, ctx, {});
+    EXPECT_EQ(translator.estimated_loading_usage({0}).resident.memory_bytes,
+              64 * 64 / 8);
 }
 
 TEST(TextMatch, TranslatorResourceAccountsForValidityBitmap) {

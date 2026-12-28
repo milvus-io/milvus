@@ -90,9 +90,11 @@ type Meta struct {
 	ChannelCPs   *ChannelCPs // vChannel -> channel checkpoint/see position
 	ChunkManager storage.ChunkManager
 
-	IndexCatalog         SegmentIndexCatalog
-	CompactionProtection CompactionProtection
-	Broker               broker.Broker
+	IndexCatalog             SegmentIndexCatalog
+	HasActiveCopySegmentJob  func(collectionID int64) bool
+	HasRestoreCompletedAfter func(collectionID int64, startTimeSec int64) bool
+	CompactionProtection     CompactionProtection
+	Broker                   broker.Broker
 
 	// segmentChangeGroups is the in-memory table of SegmentChangeGroup, keyed by
 	// groupID and guarded by segMu (the group record composes into the same
@@ -617,6 +619,47 @@ func (m *Meta) GetQuotaInfo() *metricsinfo.DataCoordQuotaMetrics {
 	info.CollectionL0RowCount = collectionL0RowCounts
 
 	return info
+}
+
+// DiskQuotaUsage holds cluster-wide and single-collection quota binlog bytes
+// (excluding unhealthy and importing segments).
+type DiskQuotaUsage struct {
+	TotalBytes      int64
+	CollectionBytes int64
+}
+
+// GetDiskQuotaUsage returns cluster-wide and single-collection quota binlog
+// bytes (excluding unhealthy and importing segments) without allocating
+// per-collection maps or resetting Prometheus gauges.
+func (m *Meta) GetDiskQuotaUsage(collectionID int64) DiskQuotaUsage {
+	m.SegMu.RLock()
+	defer m.SegMu.RUnlock()
+	var usage DiskQuotaUsage
+	for _, segment := range m.Segments.Segments {
+		if IsSegmentHealthy(segment) && !segment.GetIsImporting() {
+			size := segment.GetSegmentSize()
+			usage.TotalBytes += size
+			if segment.GetCollectionID() == collectionID {
+				usage.CollectionBytes += size
+			}
+		}
+	}
+	return usage
+}
+
+// GetCollectionDiskQuotaUsage returns a single collection's quota binlog bytes
+// (excluding unhealthy and importing segments) by scanning only that
+// collection's secondary index.
+func (m *Meta) GetCollectionDiskQuotaUsage(collectionID int64) int64 {
+	m.SegMu.RLock()
+	defer m.SegMu.RUnlock()
+	var collectionBytes int64
+	for _, segment := range m.Segments.SecondaryIndexes.Coll2Segments[collectionID] {
+		if IsSegmentHealthy(segment) && !segment.GetIsImporting() {
+			collectionBytes += segment.GetSegmentSize()
+		}
+	}
+	return collectionBytes
 }
 
 func (m *Meta) GetAllCollectionNumRows() map[int64]int64 {
@@ -2961,6 +3004,24 @@ func (m *Meta) IsCollectionCompactionBlocked(collectionID int64) bool {
 	return m.CompactionProtection.IsCollectionCompactionBlocked(collectionID)
 }
 
+// IsCollectionRestoring reports whether a copy job still owns target segments.
+func (m *Meta) IsCollectionRestoring(collectionID int64) bool {
+	return m != nil && m.HasActiveCopySegmentJob != nil && m.HasActiveCopySegmentJob(collectionID)
+}
+
+// IsL0CompactionInvalidatedByRestore reports whether an L0 compaction task's
+// target set may be incomplete because a restore job on collectionID is active
+// or finished at or after startTimeSec (Unix seconds).
+func (m *Meta) IsL0CompactionInvalidatedByRestore(collectionID int64, startTimeSec int64) bool {
+	if m == nil {
+		return false
+	}
+	if m.IsCollectionRestoring(collectionID) {
+		return true
+	}
+	return m.HasRestoreCompletedAfter != nil && m.HasRestoreCompletedAfter(collectionID, startTimeSec)
+}
+
 // GetCompactableSegmentGroupByCollection returns eligible L0 segments grouped by collection.
 // Collections with eligible L1/L2 segments retain an empty entry for the L0
 // policy's active/idle bookkeeping, without collecting those segments.
@@ -2968,7 +3029,6 @@ func (m *Meta) IsCollectionCompactionBlocked(collectionID int64) bool {
 // L0 delete-log compaction, which would cause delta log accumulation and write stalls.
 func (m *Meta) GetCompactableSegmentGroupByCollection() map[int64][]*SegmentInfo {
 	m.SegMu.RLock()
-	defer m.SegMu.RUnlock()
 
 	ret := make(map[int64][]*SegmentInfo)
 	for _, segment := range m.Segments.Segments {
@@ -2983,6 +3043,13 @@ func (m *Meta) GetCompactableSegmentGroupByCollection() map[int64][]*SegmentInfo
 		}
 		if segment.GetLevel() == datapb.SegmentLevel_L0 {
 			ret[collectionID] = append(ret[collectionID], segment)
+		}
+	}
+	m.SegMu.RUnlock()
+	// The restore lookup takes the copy-job lock. Keep it outside SegMu.
+	for id, segments := range ret {
+		if len(segments) != 0 && m.IsCollectionRestoring(id) {
+			ret[id] = nil
 		}
 	}
 	return ret
@@ -3370,7 +3437,7 @@ func (m *Meta) CompleteBumpSchemaVersionCompactionMutation(
 	//
 	// runSchemaVersionBumpOnly ships nil, which preserves oldSegment.Stats.
 	if resultManifest != currentManifest {
-		if delta := resultSegment.GetStats(); delta != nil {
+		if delta := materializationDelta(resultSegment); delta != nil {
 			cloned.Stats = addStatsDelta(m.Ctx, segmentID, cloned.GetStats(), delta)
 			mlog.Info(m.Ctx, "meta update: applied schema bump stats increment",
 				mlog.Int64("segmentID", segmentID),

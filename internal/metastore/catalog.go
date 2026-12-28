@@ -280,6 +280,7 @@ type DataCoordCatalog interface {
 
 	// snapshot related
 	SaveSnapshot(ctx context.Context, snapshot *datapb.SnapshotInfo) error
+	GetSnapshot(ctx context.Context, collectionID int64, snapshotID int64) (*datapb.SnapshotInfo, bool, error)
 	DropSnapshot(ctx context.Context, collectionID int64, snapshotID int64) error
 	ListSnapshots(ctx context.Context) ([]*datapb.SnapshotInfo, error)
 	SaveExportSnapshotJob(ctx context.Context, job *datapb.ExportSnapshotJob) error

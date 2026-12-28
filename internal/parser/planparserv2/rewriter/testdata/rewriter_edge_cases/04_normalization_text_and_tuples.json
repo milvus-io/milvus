@@ -1,0 +1,392 @@
+{
+  "metadata": {
+    "group": "normalization_text_and_tuples",
+    "expected_case_count": 30,
+    "description": "Mandatory normalization invariants, TEXT_MATCH OR tokenization/NUL, direct AST internal invariants, and tuple/precedence cases (C04, C05, C10, C16)."
+  },
+  "cases": [
+    {
+      "id": "C04-01",
+      "category": "mandatory_normalization_invariants",
+      "expr": "MATCH_ANY(struct_arr, $[sub_int] in [30, 10, 20])",
+      "negated_probe": true,
+      "template_values": null,
+      "schema_notes": "struct_arr: Array<Struct{sub_int: Int64}>",
+      "critical_data_rows": [
+        "[{sub_int: 30}]",
+        "[{sub_int: 10}]"
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "Issue #4: TermExpr inside MatchExpr must be sorted [10,20,30] under both optimize=true and false."
+    },
+    {
+      "id": "C04-02",
+      "category": "mandatory_normalization_invariants",
+      "expr": "MATCH_ALL(struct_arr, $[sub_str] in [\"c\", \"a\", \"b\", \"a\"])",
+      "negated_probe": true,
+      "template_values": null,
+      "schema_notes": "struct_arr: Array<Struct{sub_str: VarChar}>",
+      "critical_data_rows": [
+        "[{sub_str: \"c\"}, {sub_str: \"a\"}]"
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "String TermExpr sorting & dedup inside MATCH_ALL."
+    },
+    {
+      "id": "C04-03",
+      "category": "mandatory_normalization_invariants",
+      "expr": "MATCH_LEAST(struct_arr, $[sub_int] in [3, 1, 2] && 1 == 1, threshold=2)",
+      "negated_probe": true,
+      "template_values": null,
+      "schema_notes": "struct_arr: Array<Struct{sub_int: Int64}>",
+      "critical_data_rows": [
+        "[{sub_int: 3}, {sub_int: 1}]"
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "MATCH_LEAST with unsorted TermExpr + boolean constant normalization."
+    },
+    {
+      "id": "C04-04",
+      "category": "mandatory_normalization_invariants",
+      "expr": "MATCH_ANY(struct_arr, not (1 == 2))",
+      "negated_probe": true,
+      "template_values": null,
+      "schema_notes": "struct_arr: Array<Struct{sub_int: Int64}>",
+      "critical_data_rows": [
+        "[{sub_int: 1}]",
+        "[]"
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "NOT(ValueExpr(false)) must normalize to AlwaysTrueExpr under both optimize settings."
+    },
+    {
+      "id": "C04-05",
+      "category": "mandatory_normalization_invariants",
+      "expr": "MATCH_ANY(struct_arr, not (1 == 1))",
+      "negated_probe": true,
+      "template_values": null,
+      "schema_notes": "struct_arr: Array<Struct{sub_int: Int64}>",
+      "critical_data_rows": [
+        "[{sub_int: 1}]"
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "NOT(ValueExpr(true)) must normalize to AlwaysFalseExpr."
+    },
+    {
+      "id": "C04-06",
+      "category": "mandatory_normalization_invariants",
+      "expr": "element_filter(struct_arr, $[sub_int] in [30, 10, 20] && not (1 == 2))",
+      "negated_probe": false,
+      "template_values": null,
+      "schema_notes": "struct_arr: Array<Struct{sub_int: Int64}>",
+      "critical_data_rows": [
+        "[{sub_int: 30}]"
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "ElementFilterExpr inner TermExpr sorting + NOT(ValueExpr(bool)) normalization."
+    },
+    {
+      "id": "C04-07",
+      "category": "mandatory_normalization_invariants",
+      "expr": "1 == 1",
+      "negated_probe": true,
+      "template_values": null,
+      "schema_notes": "any schema",
+      "critical_data_rows": [
+        "any"
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "Must normalize to AlwaysTrueExpr even with enabledOptimizeExpr=false."
+    },
+    {
+      "id": "C04-08",
+      "category": "mandatory_normalization_invariants",
+      "expr": "1 == 2",
+      "negated_probe": true,
+      "template_values": null,
+      "schema_notes": "any schema",
+      "critical_data_rows": [
+        "any"
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "Must normalize to AlwaysFalseExpr even with enabledOptimizeExpr=false."
+    },
+    {
+      "id": "C04-09",
+      "category": "mandatory_normalization_invariants",
+      "expr": "true",
+      "negated_probe": true,
+      "template_values": null,
+      "schema_notes": "any schema",
+      "critical_data_rows": [
+        "any"
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "Top-level bool literal normalizes to AlwaysTrueExpr."
+    },
+    {
+      "id": "C04-10",
+      "category": "mandatory_normalization_invariants",
+      "expr": "false",
+      "negated_probe": true,
+      "template_values": null,
+      "schema_notes": "any schema",
+      "critical_data_rows": [
+        "any"
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "Top-level bool literal normalizes to AlwaysFalseExpr."
+    },
+    {
+      "id": "C04-11",
+      "category": "mandatory_normalization_invariants",
+      "expr": "not (1 == 1)",
+      "negated_probe": true,
+      "template_values": null,
+      "schema_notes": "any schema",
+      "critical_data_rows": [
+        "any"
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "No residual ValueExpr(bool) under NOT with enabledOptimizeExpr=false."
+    },
+    {
+      "id": "C04-12",
+      "category": "mandatory_normalization_invariants",
+      "expr": "not (1 == 2)",
+      "negated_probe": true,
+      "template_values": null,
+      "schema_notes": "any schema",
+      "critical_data_rows": [
+        "any"
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "Normalizes to AlwaysTrueExpr under both switches."
+    },
+    {
+      "id": "C04-13",
+      "category": "mandatory_normalization_invariants",
+      "expr": "not true",
+      "negated_probe": true,
+      "template_values": null,
+      "schema_notes": "any schema",
+      "critical_data_rows": [
+        "any"
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "Normalizes to AlwaysFalseExpr."
+    },
+    {
+      "id": "C04-14",
+      "category": "mandatory_normalization_invariants",
+      "expr": "not false",
+      "negated_probe": true,
+      "template_values": null,
+      "schema_notes": "any schema",
+      "critical_data_rows": [
+        "any"
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "Normalizes to AlwaysTrueExpr."
+    },
+    {
+      "id": "C04-15",
+      "category": "mandatory_normalization_invariants",
+      "expr": "Int64Field > 10 && (1 == 1)",
+      "negated_probe": true,
+      "template_values": null,
+      "schema_notes": "Int64Field: Int64 non-null",
+      "critical_data_rows": [
+        "5",
+        "20"
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "Right branch normalizes to AlwaysTrueExpr under enabledOptimizeExpr=false."
+    },
+    {
+      "id": "C04-16",
+      "category": "mandatory_normalization_invariants",
+      "expr": "Int64Field > 10 || (1 == 2)",
+      "negated_probe": true,
+      "template_values": null,
+      "schema_notes": "Int64Field: Int64 non-null",
+      "critical_data_rows": [
+        "5",
+        "20"
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "Right branch normalizes to AlwaysFalseExpr under enabledOptimizeExpr=false."
+    },
+    {
+      "id": "C04-17",
+      "category": "mandatory_normalization_invariants",
+      "expr": "[AST] CallExpr(\"fn\", [ValueExpr(true)])",
+      "negated_probe": false,
+      "template_values": null,
+      "schema_notes": "AST-level direct RewriteExpr input",
+      "critical_data_rows": [],
+      "expected_kind": "ast_invariant",
+      "notes": "Boolean ValueExpr argument inside CallExpr must NOT be converted to AlwaysTrueExpr."
+    },
+    {
+      "id": "C05-01",
+      "category": "text_match_or_tokenization_and_nul",
+      "expr": "text_match(VarCharField, \"foo\") || text_match(VarCharField, \"bar\")",
+      "negated_probe": true,
+      "template_values": null,
+      "schema_notes": "VarCharField: enable_match=true, char_group delimiters=[\",\"]",
+      "critical_data_rows": [
+        "\"foo,baz\""
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "Issue #5: concatenating into \"foo bar\" creates single wrong token when space is not a delimiter."
+    },
+    {
+      "id": "C05-02",
+      "category": "text_match_or_tokenization_and_nul",
+      "expr": "text_match(VarCharField, \"running\") || text_match(VarCharField, \"東京\")",
+      "negated_probe": true,
+      "template_values": null,
+      "schema_notes": "VarCharField: enable_match=true, language_identifier analyzer",
+      "critical_data_rows": [
+        "\"run\"",
+        "\"東京\""
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "Concatenating changes single-shot language detection and stemming/tokenization."
+    },
+    {
+      "id": "C05-03",
+      "category": "text_match_or_tokenization_and_nul",
+      "expr": "text_match(VarCharField, \"new\") || text_match(VarCharField, \"york\")",
+      "negated_probe": true,
+      "template_values": null,
+      "schema_notes": "VarCharField: synonym [\"new york => nyc\"] or jieba/lindera/icu",
+      "critical_data_rows": [
+        "\"nyc\""
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "Concatenating triggers cross-boundary multi-word synonym matching \"nyc\"."
+    },
+    {
+      "id": "C05-04",
+      "category": "text_match_or_tokenization_and_nul",
+      "expr": "text_match(VarCharField, {q1}) || text_match(VarCharField, {q2})",
+      "negated_probe": true,
+      "template_values": {
+        "q1": "a\u0000x",
+        "q2": "b"
+      },
+      "schema_notes": "VarCharField: enable_match=true",
+      "critical_data_rows": [
+        "\"b\""
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "NUL byte in q1 truncates concatenated string at C FFI c_str(), silently losing \"b\"."
+    },
+    {
+      "id": "C05-05",
+      "category": "text_match_or_tokenization_and_nul",
+      "expr": "text_match(VarCharField, \"A\", minimum_should_match=1) || text_match(VarCharField, \"B\")",
+      "negated_probe": true,
+      "template_values": null,
+      "schema_notes": "VarCharField: enable_match=true",
+      "critical_data_rows": [
+        "\"B\""
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "ExtraValues (minimum_should_match) must not be merged."
+    },
+    {
+      "id": "C05-06",
+      "category": "text_match_or_tokenization_and_nul",
+      "expr": "text_match(VarCharField, \"A\") || (text_match(StringField, \"C\") || text_match(VarCharField, \"B\")) || text_match(StringField, \"D\")",
+      "negated_probe": true,
+      "template_values": null,
+      "schema_notes": "VarCharField & StringField: enable_match=true",
+      "critical_data_rows": [
+        "(\"B\", \"X\")",
+        "(\"X\", \"D\")"
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "Interleaved multi-field text_match OR must preserve field ownership."
+    },
+    {
+      "id": "C10-01",
+      "category": "direct_ast_internal_invariants",
+      "expr": "[AST] TermExpr{ColumnInfo: ArrayInt, Values: [42], IsInField: true}",
+      "negated_probe": false,
+      "template_values": null,
+      "schema_notes": "AST-level direct RewriteExpr input",
+      "critical_data_rows": [],
+      "expected_kind": "ast_invariant",
+      "notes": "Issue #10: IsInField=true (42 in field) with len==1 must NOT rewrite to UnaryRange(Equal)."
+    },
+    {
+      "id": "C10-02",
+      "category": "direct_ast_internal_invariants",
+      "expr": "[AST] UnaryExpr(Not, TermExpr{ColumnInfo: ArrayInt, Values: [42], IsInField: true})",
+      "negated_probe": false,
+      "template_values": null,
+      "schema_notes": "AST-level direct RewriteExpr input",
+      "critical_data_rows": [],
+      "expected_kind": "ast_invariant",
+      "notes": "Must NOT rewrite to UnaryRange(NotEqual)."
+    },
+    {
+      "id": "C10-03",
+      "category": "direct_ast_internal_invariants",
+      "expr": "[AST] BinaryExpr(And, TermExpr{ColumnInfo: ArrayInt, Values: [1], IsInField: true}, TermExpr{ColumnInfo: ArrayInt, Values: [2], IsInField: true})",
+      "negated_probe": false,
+      "template_values": null,
+      "schema_notes": "AST-level direct RewriteExpr input",
+      "critical_data_rows": [],
+      "expected_kind": "ast_invariant",
+      "notes": "Means field contains 1 AND field contains 2; must NOT intersect [1] & [2] to AlwaysFalse."
+    },
+    {
+      "id": "C10-04",
+      "category": "direct_ast_internal_invariants",
+      "expr": "[AST] TermExpr{ColumnInfo: Int64Field, Values: [Int64Val(0), nil, Int64Val(0), Int64Val(5)]}",
+      "negated_probe": false,
+      "template_values": null,
+      "schema_notes": "AST-level direct RewriteExpr input",
+      "critical_data_rows": [],
+      "expected_kind": "ast_invariant",
+      "notes": "nil GenericValue must not collide with protobuf zero value Int64Val(0) during dedup."
+    },
+    {
+      "id": "C10-05",
+      "category": "direct_ast_internal_invariants",
+      "expr": "[AST] TermExpr{ColumnInfo: BoolField, Values: [nil, BoolVal(false), BoolVal(true)]}",
+      "negated_probe": false,
+      "template_values": null,
+      "schema_notes": "AST-level direct RewriteExpr input",
+      "critical_data_rows": [],
+      "expected_kind": "ast_invariant",
+      "notes": "nil GenericValue must not swallow BoolVal(false)."
+    },
+    {
+      "id": "C10-06",
+      "category": "direct_ast_internal_invariants",
+      "expr": "[AST] TermExpr{ColumnInfo: VarCharField, Values: [nil, StringVal(\"\"), StringVal(\"a\")]}",
+      "negated_probe": false,
+      "template_values": null,
+      "schema_notes": "AST-level direct RewriteExpr input",
+      "critical_data_rows": [],
+      "expected_kind": "ast_invariant",
+      "notes": "nil GenericValue must not swallow empty StringVal(\"\")."
+    },
+    {
+      "id": "C16-09",
+      "category": "tuple_term_filter_lowering_and_precedence",
+      "expr": "not Int64Field in [1, 2]",
+      "negated_probe": false,
+      "template_values": null,
+      "schema_notes": "Int64Field",
+      "critical_data_rows": [],
+      "expected_kind": "parse_error",
+      "notes": "Precedence trap: not binds to Int64Field; must be rejected."
+    }
+  ]
+}

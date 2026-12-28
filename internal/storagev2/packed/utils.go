@@ -16,9 +16,11 @@ package packed
 
 import (
 	"context"
+	"strconv"
 	"time"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/util/schemautil"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
@@ -285,34 +287,26 @@ func FetchFragmentsFromExternalSourceWithRange(
 	return fragments, nil
 }
 
-func buildCurrentSegmentFragmentsForSegment(
+func readOrVirtualSegmentFragments(
 	ctx context.Context,
 	seg *datapb.SegmentInfo,
 	storageConfig *indexpb.StorageConfig,
-	columns []string,
-	expectedBindings map[string]string,
-) ([]Fragment, []string, error) {
+	readManifest func(manifestPath string) ([]Fragment, error),
+) ([]Fragment, bool, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, nil, err
+		return nil, false, err
 	}
 
-	var missing []string
 	if seg.GetManifestPath() != "" && storageConfig != nil {
-		var fragments []Fragment
-		var err error
-		if expectedBindings == nil {
-			fragments, err = ReadFragmentsFromManifest(seg.GetManifestPath(), storageConfig, columns)
-		} else {
-			fragments, missing, err = readMilvusTableRefreshFragments(seg.GetManifestPath(), storageConfig, columns, expectedBindings)
-		}
+		fragments, err := readManifest(seg.GetManifestPath())
 		if err != nil {
-			return nil, nil, merr.Wrapf(err, "failed to read manifest for segment %d at %s", seg.GetID(), seg.GetManifestPath())
+			return nil, false, merr.Wrapf(err, "failed to read manifest for segment %d at %s", seg.GetID(), seg.GetManifestPath())
 		}
 		if err := ctx.Err(); err != nil {
-			return nil, nil, err
+			return nil, false, err
 		}
 		if len(fragments) > 0 {
-			return fragments, missing, nil
+			return fragments, true, nil
 		}
 		mlog.Warn(ctx, "manifest returned 0 fragments, using virtual fragment",
 			mlog.FieldSegmentID(seg.GetID()),
@@ -327,7 +321,30 @@ func buildCurrentSegmentFragmentsForSegment(
 			EndRow:     seg.GetNumOfRows(),
 			RowCount:   seg.GetNumOfRows(),
 		},
-	}, missing, nil
+	}, false, nil
+}
+
+func buildCurrentSegmentFragmentsForSegment(
+	ctx context.Context,
+	seg *datapb.SegmentInfo,
+	storageConfig *indexpb.StorageConfig,
+	columns []string,
+	expectedBindings map[string]string,
+) ([]Fragment, []string, error) {
+	var missing []string
+	fragments, _, err := readOrVirtualSegmentFragments(ctx, seg, storageConfig, func(manifestPath string) ([]Fragment, error) {
+		if expectedBindings == nil {
+			return ReadFragmentsFromManifest(manifestPath, storageConfig, columns)
+		}
+		var err error
+		var frags []Fragment
+		frags, missing, err = readMilvusTableRefreshFragments(manifestPath, storageConfig, columns, expectedBindings)
+		return frags, err
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	return fragments, missing, nil
 }
 
 func buildCurrentSegmentFragments(
@@ -379,6 +396,52 @@ func BuildCurrentMilvusTableSegmentFragments(
 	expectedBindings map[string]string,
 ) (SegmentFragments, map[int64][]string, error) {
 	return buildCurrentSegmentFragments(ctx, segments, storageConfig, columns, expectedBindings)
+}
+
+// OrdinaryStructRefreshPrecheck captures missing physical columns and Struct
+// binding status extracted from the single manifest read per segment.
+type OrdinaryStructRefreshPrecheck struct {
+	MissingColumns  []string
+	MissingBindings bool
+}
+
+// BuildCurrentOrdinaryStructSegmentFragments reads each target manifest once to
+// identify its fragments, missing physical columns, and whether
+// external.struct_bindings needs patching.
+func BuildCurrentOrdinaryStructSegmentFragments(
+	ctx context.Context,
+	segments []*datapb.SegmentInfo,
+	storageConfig *indexpb.StorageConfig,
+	columns []string,
+	expectedBindings map[string]string,
+	hasAddedStructChild bool,
+) (SegmentFragments, map[int64]OrdinaryStructRefreshPrecheck, error) {
+	result := make(SegmentFragments, len(segments))
+	precheckBySegment := make(map[int64]OrdinaryStructRefreshPrecheck, len(segments))
+	for _, seg := range segments {
+		var precheck OrdinaryStructRefreshPrecheck
+		fragments, fromManifest, err := readOrVirtualSegmentFragments(ctx, seg, storageConfig, func(manifestPath string) ([]Fragment, error) {
+			frags, missingCols, missingBindings, err := readOrdinaryExternalRefreshFragments(
+				ctx, manifestPath, storageConfig, columns, expectedBindings, hasAddedStructChild,
+			)
+			if err != nil {
+				return nil, err
+			}
+			precheck = OrdinaryStructRefreshPrecheck{
+				MissingColumns:  missingCols,
+				MissingBindings: missingBindings,
+			}
+			return frags, nil
+		})
+		if err != nil {
+			return nil, nil, err
+		}
+		result[seg.GetID()] = fragments
+		if fromManifest {
+			precheckBySegment[seg.GetID()] = precheck
+		}
+	}
+	return result, precheckBySegment, nil
 }
 
 // BuildCurrentSegmentFragmentsConcurrently reads current segment manifests with
@@ -464,18 +527,41 @@ func CreateSegmentManifestWithBasePathAndExtfs(
 		return CreateMilvusTableManifestFromSegmentManifests(basePath, columns, fragments, storageConfig, extfs)
 	}
 
-	manifestPath, err := CreateManifestForSegment(
-		basePath,
-		columns,
-		format,
-		fragments,
-		storageConfig,
-	)
-	if err != nil {
-		return "", err
-	}
+	return createManifestForSegment(ctx, basePath, columns, format, fragments, storageConfig, extfs.StructBindings)
+}
 
-	return manifestPath, nil
+// BuildExternalStructBindings returns the logical children published with an
+// ordinary external segment. Milvus-table uses its own physical ID mapping.
+func BuildExternalStructBindings(schema *schemapb.CollectionSchema) map[string]string {
+	if !typeutil.IsExternalCollection(schema) || typeutil.NewStorageColumnResolver(schema).IsMilvusTable() {
+		return nil
+	}
+	var bindings map[string]string
+	for _, parent := range schema.GetStructArrayFields() {
+		for _, child := range parent.GetFields() {
+			if bindings == nil {
+				bindings = make(map[string]string)
+			}
+			bindings[strconv.FormatInt(child.GetFieldID(), 10)] = child.GetExternalField()
+		}
+	}
+	return bindings
+}
+
+// HasAddedExternalStructSubField reports whether an ordinary external schema
+// contains any Struct sub-field added via AlterCollectionSchema.
+func HasAddedExternalStructSubField(schema *schemapb.CollectionSchema) bool {
+	if !typeutil.IsExternalCollection(schema) || typeutil.NewStorageColumnResolver(schema).IsMilvusTable() {
+		return false
+	}
+	for _, parent := range schema.GetStructArrayFields() {
+		for _, child := range parent.GetFields() {
+			if schemautil.IsAddedStructSubField(child) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // GetColumnNamesFromSchema extracts physical source column names from schema.

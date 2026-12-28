@@ -485,9 +485,15 @@ func validateFieldSchemas(fieldSchemas []*schemapb.FieldSchema, fromSnapshot, ve
 				if dtype != schemapb.DataType_Float {
 					return errTypeMismatch(fieldSchema.GetName(), dtype.String(), "DataType_Float")
 				}
+				if err := typeutil.VerifyFloat(float64(fieldSchema.GetDefaultValue().GetFloatData())); err != nil {
+					return err
+				}
 			case *schemapb.ValueField_DoubleData:
 				if dtype != schemapb.DataType_Double {
 					return errTypeMismatch(fieldSchema.GetName(), dtype.String(), "DataType_Double")
+				}
+				if err := typeutil.VerifyFloat(fieldSchema.GetDefaultValue().GetDoubleData()); err != nil {
+					return err
 				}
 			case *schemapb.ValueField_TimestamptzData:
 				if dtype != schemapb.DataType_Timestamptz {

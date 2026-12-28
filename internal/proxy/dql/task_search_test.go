@@ -30,8 +30,11 @@ import (
 	"github.com/google/uuid"
 	"github.com/samber/lo"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
@@ -1758,7 +1761,10 @@ func getQueryNode() *mocks.MockQueryNode {
 
 func getQueryNodeClient() *mocks.MockQueryNodeClient {
 	qn := &mocks.MockQueryNodeClient{}
-
+	// Legacy unary-mock tests expect Search/Query directly; report Unimplemented
+	// on stream RPCs so ReduceStream exercises its transparent unary fallback.
+	qn.EXPECT().SearchStream(mock.Anything).Return(nil, status.Error(codes.Unimplemented, "unary mock")).Maybe()
+	qn.EXPECT().QueryReduceStream(mock.Anything).Return(nil, status.Error(codes.Unimplemented, "unary mock")).Maybe()
 	return qn
 }
 
@@ -6049,10 +6055,15 @@ func TestSearchTask_AddHighlightTask(t *testing.T) {
 			Name:       "analyzer",
 			DataType:   schemapb.DataType_VarChar,
 			TypeParams: []*commonpb.KeyValuePair{{Key: common.MaxLengthKey, Value: "256"}},
+		}, &schemapb.FieldSchema{
+			FieldID: 103, Name: "id", DataType: schemapb.DataType_Int64, IsPrimaryKey: true,
 		})
 
 		task := &SearchTask{
-			schema: mustNewSchemaInfo(multiAnalyzerSchema),
+			schema:                 mustNewSchemaInfo(multiAnalyzerSchema),
+			request:                &milvuspb.SearchRequest{},
+			SearchRequest:          &internalpb.SearchRequest{Base: &commonpb.MsgBase{}},
+			translatedOutputFields: []string{"id"},
 		}
 
 		highlighter := &commonpb.Highlighter{
@@ -6071,6 +6082,10 @@ func TestSearchTask_AddHighlightTask(t *testing.T) {
 		assert.Equal(t, []string{"extra query"}, h.tasks[100].Texts)
 		assert.Equal(t, []string{"default"}, h.tasks[100].AnalyzerNames)
 		assert.ElementsMatch(t, []int64{100, 102}, h.RequiredFieldIDs())
+		op, err := newRequeryOperator(task, nil)
+		require.NoError(t, err)
+		assert.ElementsMatch(t, []string{"id", "text_field", "analyzer"}, op.(*requeryOperator).outputFieldNames)
+		assert.Equal(t, []string{"id"}, task.translatedOutputFields)
 	})
 
 	t.Run("Lexical highlight with custom tags", func(t *testing.T) {
@@ -6556,14 +6571,45 @@ func TestSearchTask_InitSearchRequestWithHighlighter(t *testing.T) {
 		EnableDynamicField: true,
 		Fields: []*schemapb.FieldSchema{
 			{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
-			{FieldID: 101, Name: "title", DataType: schemapb.DataType_VarChar},
-			{FieldID: 102, Name: "content", DataType: schemapb.DataType_Text},
+			{FieldID: 101, Name: "title", DataType: schemapb.DataType_VarChar, TypeParams: []*commonpb.KeyValuePair{{Key: common.EnableAnalyzerKey, Value: "true"}}},
+			{FieldID: 102, Name: "content", DataType: schemapb.DataType_Text, TypeParams: []*commonpb.KeyValuePair{{Key: common.EnableAnalyzerKey, Value: "true"}}},
 			{FieldID: 103, Name: "$meta", DataType: schemapb.DataType_JSON, IsDynamic: true},
 			{FieldID: 104, Name: "embedding", DataType: schemapb.DataType_FloatVector, TypeParams: []*commonpb.KeyValuePair{{Key: common.DimKey, Value: "128"}}},
+			{FieldID: 107, Name: "plain", DataType: schemapb.DataType_VarChar},
 		},
+		StructArrayFields: []*schemapb.StructArrayFieldSchema{{
+			FieldID: 105, Name: "reviews",
+			Fields: []*schemapb.FieldSchema{
+				{FieldID: 106, Name: "reviews[body]", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_VarChar},
+			},
+		}},
 	}
 
 	schemaInfo := mustNewSchemaInfo(schema)
+
+	t.Run("validates lexical highlight fields before search", func(t *testing.T) {
+		planHighlight := func(field string) error {
+			task := &SearchTask{schema: schemaInfo}
+			highlighter := &commonpb.Highlighter{
+				Type: commonpb.HighlightType_Lexical,
+				Params: []*commonpb.KeyValuePair{
+					{Key: HighlightQueryKey, Value: fmt.Sprintf(`[{"type":"TextMatch","field":%q,"text":"harbor"}]`, field)},
+				},
+			}
+			return task.addHighlightTask(highlighter, metric.L2, 104, nil, "")
+		}
+		require.NoError(t, planHighlight("title"))
+		require.NoError(t, planHighlight("content"))
+		err := planHighlight("plain")
+		require.ErrorIs(t, err, merr.ErrParameterInvalid)
+		require.ErrorContains(t, err, "analyzer is not enabled for highlight field plain")
+		for _, field := range []string{"pk", "reviews[body]"} {
+			err := planHighlight(field)
+			require.Equal(t, int32(1100), merr.Status(err).GetCode(), field)
+			require.ErrorContains(t, err, "requires a VarChar or Text field")
+			require.ErrorContains(t, err, field)
+		}
+	})
 
 	t.Run("highlighter adds RequiredFieldIDs to OutputFieldsId", func(t *testing.T) {
 		task := &SearchTask{

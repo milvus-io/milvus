@@ -146,8 +146,9 @@ func (w *roWALAdaptorImpl) Close() {
 	// begin to close the wal.
 	w.Logger().Info(context.TODO(), "wal begin to close...")
 	w.lifetime.SetState(typeutil.LifetimeStateStopped)
-	w.forceCancelAfterGracefulTimeout()
+	cancelAvailable := w.forceCancelAfterGracefulTimeout()
 	w.lifetime.Wait()
+	cancelAvailable()
 
 	w.Logger().Info(context.TODO(), "wal begin to close scanners...")
 
@@ -172,13 +173,18 @@ func (w *roWALAdaptorImpl) Close() {
 	w.WALRateLimitComponent.Close()
 }
 
-// forceCancelAfterGracefulTimeout forces to cancel the context after the graceful timeout.
-func (w *roWALAdaptorImpl) forceCancelAfterGracefulTimeout() {
+// forceCancelAfterGracefulTimeout schedules availableCancel after the graceful timeout
+// and returns a cancel function that stops the timer and cancels immediately.
+func (w *roWALAdaptorImpl) forceCancelAfterGracefulTimeout() func() {
 	if w.availableCtx.Err() != nil {
-		return
+		return func() {}
 	}
-	time.AfterFunc(3*time.Second, func() {
+	timer := time.AfterFunc(3*time.Second, func() {
 		// perform a force cancel to avoid resource leak.
 		w.availableCancel()
 	})
+	return func() {
+		timer.Stop()
+		w.availableCancel()
+	}
 }

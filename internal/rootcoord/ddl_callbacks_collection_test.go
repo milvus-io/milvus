@@ -24,13 +24,71 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/metastore/model"
+	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
+
+func TestCreateCollectionExternalCMEK(t *testing.T) {
+	core := initStreamingSystemAndCore(t)
+	ctx := t.Context()
+	plain := model.NewDefaultDatabase(nil)
+	encrypted := model.NewDatabase(2, "encrypted", plain.State, []*commonpb.KeyValuePair{
+		{Key: common.EncryptionEzIDKey, Value: "7"},
+		{Key: common.EncryptionRootKeyKey, Value: "test-key"},
+	})
+	require.NoError(t, core.meta.CreateDatabase(ctx, plain, 1))
+	require.NoError(t, core.meta.CreateDatabase(ctx, encrypted, 2))
+
+	for _, tc := range []struct {
+		name       string
+		db         *model.Database
+		external   bool
+		withSource bool
+	}{
+		{"encrypted_deferred", encrypted, true, false},
+		{"encrypted_source", encrypted, true, true},
+		{"plain_deferred", plain, true, false},
+		{"plain_source", plain, true, true},
+		{"encrypted_internal", encrypted, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			schema := &schemapb.CollectionSchema{Name: tc.name, Fields: []*schemapb.FieldSchema{
+				{Name: "vec", DataType: schemapb.DataType_FloatVector, TypeParams: []*commonpb.KeyValuePair{{Key: common.DimKey, Value: "16"}}},
+			}}
+			if tc.external {
+				schema.Fields[0].ExternalField = "vec_col"
+			} else {
+				schema.Fields = append(schema.Fields, &schemapb.FieldSchema{Name: "id", DataType: schemapb.DataType_Int64, IsPrimaryKey: true})
+			}
+			if tc.withSource {
+				schema.ExternalSource = "s3://bucket/object"
+				schema.ExternalSpec = `{"format":"parquet","extfs":{"region":"us-west-2","anonymous":"true","cloud_provider":"aws"}}`
+			}
+			data, err := proto.Marshal(schema)
+			require.NoError(t, err)
+			status, err := core.CreateCollection(ctx, &milvuspb.CreateCollectionRequest{
+				DbName: tc.db.Name, CollectionName: tc.name, Schema: data,
+			})
+			createErr := merr.CheckRPCCall(status, err)
+			coll, lookupErr := core.meta.GetCollectionByName(ctx, tc.db.Name, tc.name, typeutil.MaxTimestamp, true)
+			if tc.external && tc.db == encrypted {
+				require.ErrorIs(t, createErr, merr.ErrParameterInvalid)
+				require.ErrorContains(t, createErr, "CMEK")
+				require.ErrorIs(t, lookupErr, merr.ErrCollectionNotFound)
+				return
+			}
+			require.NoError(t, createErr)
+			require.NoError(t, lookupErr)
+			require.Equal(t, tc.name, coll.Name)
+		})
+	}
+}
 
 func TestDDLCallbacksCollectionDDL(t *testing.T) {
 	core := initStreamingSystemAndCore(t)

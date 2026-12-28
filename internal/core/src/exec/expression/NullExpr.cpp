@@ -135,16 +135,16 @@ PhyNullExpr::Eval(EvalCtx& context, VectorPtr& result) {
 
 void
 PhyNullExpr::DetermineExecPath() {
-    // Element validity is read from raw data; a field without null elements
-    // is not read at all.
-    if (expr_->column_.element_level_ ||
+    // A field without null elements produces a constant result without
+    // touching raw data or pinning an index.
+    if ((expr_->column_.element_level_ && !is_element_nullable_) ||
         IsVectorDataType(expr_->column_.data_type_)) {
         exec_path_ = ExprExecPath::RawData;
         return;
     }
 
     SegmentExpr::DetermineExecPath();
-    if (PinnedIndexIsNested()) {
+    if (expr_->column_.element_level_ != PinnedIndexIsNested()) {
         exec_path_ = ExprExecPath::RawData;
         pinned_index_.clear();
         num_index_chunk_ = 0;
@@ -182,7 +182,7 @@ PhyNullExpr::CanExecuteAllAtOnce() const {
 void
 PhyNullExpr::PrefetchRawData() {
     if (expr_->column_.element_level_) {
-        if (is_element_nullable_) {
+        if (is_element_nullable_ && exec_path_ == ExprExecPath::RawData) {
             SegmentExpr::PrefetchRawData();
         }
         return;
@@ -230,7 +230,8 @@ PhyNullExpr::ExecVectorNull(OffsetVector* input) {
                                                field_id_,
                                                offsets.data(),
                                                offsets.size(),
-                                               TargetBitmapView(valid_res));
+                                               TargetBitmapView(valid_res),
+                                               snapshot_);
         return BuildNullResult(std::move(valid_res));
     }
 
@@ -241,7 +242,8 @@ PhyNullExpr::ExecVectorNull(OffsetVector* input) {
                                          field_id_,
                                          current_data_global_pos_,
                                          batch_size,
-                                         TargetBitmapView(valid_res));
+                                         TargetBitmapView(valid_res),
+                                         snapshot_);
     current_data_global_pos_ += batch_size;
     return BuildNullResult(std::move(valid_res));
 }

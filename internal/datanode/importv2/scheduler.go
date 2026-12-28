@@ -37,13 +37,18 @@ type Scheduler interface {
 	Close()
 }
 
+type taskExecution struct {
+	slots      int64
+	resource   taskcommon.Resource
+	submitting bool
+	futures    []*conc.Future[any]
+}
+
 type scheduler struct {
 	manager TaskManager
 
-	// futuresMu protects futures during submission and collection.
-	futuresMu sync.Mutex
-	// futures tracks submitted file work until completion or cancellation.
-	futures map[int64][]*conc.Future[any]
+	mu         sync.Mutex
+	executions map[int64]*taskExecution
 
 	// submitMu allows only one goroutine to submit tasks at a time.
 	submitMu sync.Mutex
@@ -58,9 +63,9 @@ func allDone(fs []*conc.Future[any]) bool {
 
 func NewScheduler(manager TaskManager) Scheduler {
 	return &scheduler{
-		manager:   manager,
-		futures:   make(map[int64][]*conc.Future[any]),
-		closeChan: make(chan struct{}),
+		manager:    manager,
+		executions: make(map[int64]*taskExecution),
+		closeChan:  make(chan struct{}),
 	}
 }
 
@@ -112,33 +117,44 @@ func (s *scheduler) scheduleTasks() {
 		defer s.submitMu.Unlock()
 
 		for _, task := range tasks {
+			// Execute can block submitting files. Keep the booking even if the
+			// manager removes the task while submission or cleanup is in flight.
+			id := task.GetTaskID()
+			s.mu.Lock()
+			if s.executions[id] != nil || s.manager.Get(id) != task {
+				s.mu.Unlock()
+				continue
+			}
+			run := &taskExecution{slots: task.GetSlots(), resource: task.GetResource(), submitting: true}
+			s.executions[id] = run
+			s.mu.Unlock()
+
 			fs := task.Execute()
-			s.futuresMu.Lock()
-			s.futures[task.GetTaskID()] = fs
-			s.futuresMu.Unlock()
+			s.mu.Lock()
+			run.futures = fs
+			run.submitting = false
+			s.mu.Unlock()
 		}
 	}()
 }
 
-// collectCompletedTasks marks successful tasks Completed and forgets canceled work.
 func (s *scheduler) collectCompletedTasks() {
-	s.futuresMu.Lock()
-	defer s.futuresMu.Unlock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
 
-	for taskID, fs := range s.futures {
+	for taskID, run := range s.executions {
+		if run.submitting || !allDone(run.futures) {
+			continue
+		}
+		delete(s.executions, taskID)
 		task := s.manager.Get(taskID)
 		if task == nil || task.GetState() == datapb.ImportTaskStateV2_Failed {
 			if task != nil {
 				mlog.Warn(context.TODO(), "preimport/import failed", WrapLogFields(task, mlog.String("reason", task.GetReason()))...)
 			}
-			delete(s.futures, taskID)
 			continue
 		}
-		if !allDone(fs) {
-			continue
-		}
-		delete(s.futures, taskID)
-		if err := conc.AwaitAll(fs...); err != nil {
+		if err := conc.AwaitAll(run.futures...); err != nil {
 			mlog.Warn(context.TODO(), "preimport/import failed", WrapLogFields(task, mlog.Err(err))...)
 			continue
 		}
@@ -147,22 +163,33 @@ func (s *scheduler) collectCompletedTasks() {
 	}
 }
 
-// Slots returns the used slots for import
-func (s *scheduler) Slots() int64 {
-	tasks := s.manager.GetBy(WithStates(datapb.ImportTaskStateV2_Pending, datapb.ImportTaskStateV2_InProgress))
-	used := lo.SumBy(tasks, func(t Task) int64 {
-		return t.GetSlots()
-	})
-	return used
+// Count each task once, from admission until its last future returns.
+func (s *scheduler) usage() (int64, taskcommon.Resource) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	var slots int64
+	var used taskcommon.Resource
+	for _, run := range s.executions {
+		slots += run.slots
+		used = used.Add(run.resource)
+	}
+	for _, task := range s.manager.GetBy(WithStates(datapb.ImportTaskStateV2_Pending, datapb.ImportTaskStateV2_InProgress)) {
+		if s.executions[task.GetTaskID()] == nil {
+			slots += task.GetSlots()
+			used = used.Add(task.GetResource())
+		}
+	}
+	return slots, used
 }
 
-// Resource reports accepted live tasks and the buffers retained by their readers.
-// Canceled readers release their allocator reservations when they exit.
+func (s *scheduler) Slots() int64 {
+	slots, _ := s.usage()
+	return slots
+}
+
 func (s *scheduler) Resource() taskcommon.Resource {
-	var used taskcommon.Resource
-	for _, task := range s.manager.GetBy(WithStates(datapb.ImportTaskStateV2_Pending, datapb.ImportTaskStateV2_InProgress)) {
-		used = used.Add(task.GetResource())
-	}
+	_, used := s.usage()
 	used.Memory = max(used.Memory, GetMemoryAllocator().Used())
 	return used
 }

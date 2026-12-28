@@ -154,10 +154,11 @@ type Server struct {
 
 	metricsCacheManager *metricsinfo.MetricsCacheManager
 
-	flushCh                 chan UniqueID
-	notifyIndexChan         chan UniqueID
-	indexDefinitionsChanged func(int64)
-	factory                 dependency.Factory
+	flushCh                     chan UniqueID
+	notifyIndexChan             chan UniqueID
+	indexDefinitionsChanged     func(int64)
+	getImportLoadDemandRecorder func(context.Context, int64) func([]int64)
+	factory                     dependency.Factory
 
 	session          sessionutil.SessionInterface
 	icSession        sessionutil.SessionInterface
@@ -209,6 +210,10 @@ type Option func(svr *Server)
 
 func WithIndexDefinitionsChanged(notify func(int64)) Option {
 	return func(s *Server) { s.indexDefinitionsChanged = notify }
+}
+
+func WithImportLoadDemandRecorder(get func(context.Context, int64) func([]int64)) Option {
+	return func(s *Server) { s.getImportLoadDemandRecorder = get }
 }
 
 func WithMixCoordCreator(creator mixCoordCreatorFunc) Option {
@@ -376,18 +381,15 @@ func (s *Server) initDataCoord() error {
 
 	s.initGarbageCollection(storageCli)
 
-	s.importChecker = bulkimport.NewImportChecker(s.ctx, s.meta, s.indexMeta, s.broker, s.allocator, s.importMeta, s.compactionInspector, s.handler, s.cluster2, s.globalScheduler, bulkimport.ImportCheckerHooks{
-		CommitImport:        s.broadcastCommitImportMessage,
-		RollbackImport:      s.broadcastRollbackImportMessage,
-		AssignImportIDRange: s.broadcastUpdateImportMessage,
-		GetReplicationRole:  ddl.GetReplicationRole,
-	})
-	s.importCheckerV3 = bulkimport.NewImportCheckerV3(s.ctx, s.meta, s.indexMeta, s.broker, s.allocator, s.importMeta, s.cluster2, bulkimport.ImportCheckerHooks{
-		CommitImport:        s.broadcastCommitImportMessage,
-		RollbackImport:      s.broadcastRollbackImportMessage,
-		AssignImportIDRange: s.broadcastUpdateImportMessage,
-		GetReplicationRole:  ddl.GetReplicationRole,
-	})
+	importHooks := bulkimport.ImportCheckerHooks{
+		GetLoadDemandRecorder: s.getImportLoadDemandRecorder,
+		CommitImport:          s.broadcastCommitImportMessage,
+		RollbackImport:        s.broadcastRollbackImportMessage,
+		AssignImportIDRange:   s.broadcastUpdateImportMessage,
+		GetReplicationRole:    ddl.GetReplicationRole,
+	}
+	s.importChecker = bulkimport.NewImportChecker(s.ctx, s.meta, s.indexMeta, s.broker, s.allocator, s.importMeta, s.compactionInspector, s.handler, s.cluster2, s.globalScheduler, importHooks)
+	s.importCheckerV3 = bulkimport.NewImportCheckerV3(s.ctx, s.meta, s.indexMeta, s.broker, s.allocator, s.importMeta, s.cluster2, importHooks)
 
 	// init file resource observer
 	if s.fileResourceObserver != nil {
@@ -404,6 +406,21 @@ func (s *Server) initDataCoord() error {
 		return err
 	}
 
+	s.meta.HasActiveCopySegmentJob = func(collectionID int64) bool {
+		return s.copySegmentMeta.CountJobBy(s.ctx, copysegment.WithCopyJobCollectionID(collectionID),
+			copysegment.WithoutCopyJobStates(datapb.CopySegmentJobState_CopySegmentJobCompleted, datapb.CopySegmentJobState_CopySegmentJobFailed)) > 0
+	}
+	s.meta.HasRestoreCompletedAfter = func(collectionID int64, startTimeSec int64) bool {
+		jobs := s.copySegmentMeta.GetJobBy(s.ctx,
+			copysegment.WithCopyJobCollectionID(collectionID),
+			copysegment.WithCopyJobStates(datapb.CopySegmentJobState_CopySegmentJobCompleted))
+		for _, job := range jobs {
+			if startTimeSec <= 0 || int64(job.GetCompleteTs()/uint64(time.Second)) >= startTimeSec {
+				return true
+			}
+		}
+		return false
+	}
 	s.importInspector = bulkimport.NewImportInspector(s.ctx, s.meta, s.importMeta, s.globalScheduler, s.copySegmentMeta)
 	s.copySegmentInspector = copysegment.NewCopySegmentInspector(
 		s.ctx,

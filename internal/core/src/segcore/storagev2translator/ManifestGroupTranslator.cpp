@@ -43,6 +43,7 @@
 #include "common/GroupChunk.h"
 #include "common/Schema.h"
 #include "common/Types.h"
+#include "folly/ScopeGuard.h"
 #include "fmt/core.h"
 #include "fmt/ranges.h"
 #include "glog/logging.h"
@@ -54,6 +55,7 @@
 #include "segcore/memory_planner.h"
 #include "segcore/storagev2translator/GroupCTMeta.h"
 #include "storage/EntryStreamUtils.h"
+#include "storage/LoadContext.h"
 #include "storage/LoadOverheadController.h"
 #include "storage/ThreadPools.h"
 #include "storage/Util.h"
@@ -643,14 +645,15 @@ std::vector<
 ManifestGroupTranslator::get_cells(
     milvus::OpContext* ctx,
     const std::vector<milvus::cachinglayer::cid_t>& cids) {
-    const auto priority = ResolveLoadPriority(ctx, load_priority_);
+    storage::LoadContext operation(ctx, load_priority_);
+    ctx = &operation.ctx;
+    const auto priority = ResolveLoadPriority(ctx);
     // Check for cancellation before loading group chunks
     CheckCancellation(ctx, segment_id_, "ManifestGroupTranslator::get_cells()");
 
-    std::vector<std::pair<milvus::cachinglayer::cid_t,
-                          std::unique_ptr<milvus::GroupChunk>>>
-        cells;
-    cells.reserve(cids.size());
+    if (cids.empty()) {
+        return {};
+    }
 
     auto max_cid = *std::max_element(cids.begin(), cids.end());
     if (max_cid >= meta_.chunk_memory_size_.size()) {
@@ -685,7 +688,6 @@ ManifestGroupTranslator::get_cells(
         std::move(cell_specs),
         std::move(factory),
         FieldDataLoadBatchSplitTargetBytes(),
-        priority,
         [this, priority](
             const std::vector<std::shared_ptr<arrow::Table>>& tables,
             int64_t cid) {
@@ -694,6 +696,9 @@ ManifestGroupTranslator::get_cells(
                 static_cast<milvus::cachinglayer::cid_t>(cid),
                 priority);
         });
+    SCOPE_FAIL {
+        milvus::storage::DrainFutures(load_futures);
+    };
 
     LOG_DEBUG(
         "[StorageV2] translator {} submits {} batch tasks for manifest "
@@ -702,55 +707,12 @@ ManifestGroupTranslator::get_cells(
         load_futures.size(),
         column_group_index_);
 
-    std::unordered_map<milvus::cachinglayer::cid_t,
-                       std::unique_ptr<milvus::GroupChunk>>
-        completed_cells;
-    completed_cells.reserve(cids.size());
-
-    std::exception_ptr first_error = nullptr;
-    for (auto& future : load_futures) {
-        try {
-            auto loaded_cells = future.get();
-            if (first_error) {
-                continue;
-            }
-            for (auto& loaded_cell : loaded_cells) {
-                try {
-                    CheckCancellation(ctx,
-                                      segment_id_,
-                                      "ManifestGroupTranslator::get_cells()");
-                    AssertInfo(loaded_cell.chunk != nullptr,
-                               "[StorageV2] translator {} cell {} is not "
-                               "finalized by batch task",
-                               key_,
-                               loaded_cell.cid);
-                    completed_cells[loaded_cell.cid] =
-                        std::move(loaded_cell.chunk);
-                } catch (...) {
-                    first_error = std::current_exception();
-                    break;
-                }
-            }
-        } catch (...) {
-            if (!first_error) {
-                first_error = std::current_exception();
-            }
-        }
-    }
-    if (first_error) {
-        std::rethrow_exception(first_error);
-    }
-
-    for (auto cid : cids) {
-        auto it = completed_cells.find(cid);
-        AssertInfo(
-            it != completed_cells.end(),
-            fmt::format(
-                "[StorageV2] translator {} cell {} not loaded", key_, cid));
-        cells.emplace_back(cid, std::move(it->second));
-    }
-
-    return cells;
+    return CollectCellBatches(ctx,
+                              segment_id_,
+                              key_,
+                              "ManifestGroupTranslator::get_cells()",
+                              cids,
+                              load_futures);
 }
 
 std::unique_ptr<milvus::GroupChunk>

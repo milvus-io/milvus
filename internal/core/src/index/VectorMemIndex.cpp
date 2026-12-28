@@ -85,6 +85,58 @@ namespace {
 
 constexpr const char* EMPTY_EMB_LIST_OFFSET_KEY = "empty_emb_list_offsets";
 
+// Reserve from the request once, before reading. A field estimate can
+// include nulls or omit bytes in older binlogs. Only an exact allocation
+// can be transferred to Knowhere without retaining unused capacity.
+class VectorBuildBuffer {
+ public:
+    explicit VectorBuildBuffer(size_t capacity) : capacity_(capacity) {
+        if (capacity > 0) {
+            data_ = knowhere::DataSet::AllocateTensor(capacity);
+        }
+    }
+
+    void
+    Append(const void* data, size_t bytes) {
+        if (bytes == 0) {
+            return;
+        }
+        AssertInfo(bytes <= SIZE_MAX - size_, "vector payload overflows");
+        if (size_ + bytes > capacity_) {
+            const auto next = capacity_ <= SIZE_MAX / 2
+                                  ? std::max(size_ + bytes, capacity_ * 2)
+                                  : size_ + bytes;
+            Resize(next);
+        }
+        milvus::fastmem::FastMemcpy(data_.get() + size_, data, bytes);
+        size_ += bytes;
+    }
+
+    knowhere::DataSet::TensorPtr
+    Take() {
+        if (size_ != capacity_) {
+            Resize(size_);
+        }
+        return std::move(data_);
+    }
+
+ private:
+    void
+    Resize(size_t capacity) {
+        auto next = capacity ? knowhere::DataSet::AllocateTensor(capacity)
+                             : knowhere::DataSet::TensorPtr{};
+        if (size_) {
+            milvus::fastmem::FastMemcpy(next.get(), data_.get(), size_);
+        }
+        data_ = std::move(next);
+        capacity_ = capacity;
+    }
+
+    knowhere::DataSet::TensorPtr data_;
+    size_t capacity_;
+    size_t size_ = 0;
+};
+
 struct EmptyEmbListState {
     int64_t dim;
     std::vector<size_t> offsets;
@@ -292,6 +344,9 @@ VectorMemIndex<T>::VectorIterators(const milvus::DatasetPtr dataset,
 template <typename T>
 IndexStatsPtr
 VectorMemIndex<T>::Upload(const Config& config) {
+    if (below_min_effective_rows_) {
+        return IndexStats::New(0, {});
+    }
     auto binary_set = Serialize(config);
     file_manager_->AddFile(binary_set);
 
@@ -530,8 +585,12 @@ VectorMemIndex<T>::Prepare(const Config& config) {
     LOG_INFO("start build memory index, build_id: {}",
              config.value("build_id", "unknown"));
     build_input_ = std::make_unique<PreparedVectorInput>();
+    below_min_effective_rows_ = false;
     auto& build_config = build_input_->config;
     build_config = config;
+    build_config.erase(MIN_EFFECTIVE_ROWS_KEY);
+    build_config.erase(INDEX_FIELD_SIZE_KEY);
+    build_config.erase(INDEX_READ_BATCH_BYTES_KEY);
     build_config.erase(INSERT_FILES_KEY);
     build_config.erase(VEC_OPT_FIELDS);
     auto manifest =
@@ -546,95 +605,175 @@ VectorMemIndex<T>::Prepare(const Config& config) {
             static_cast<DataType>(
                 build_context_.fieldDataMeta.field_schema.data_type()),
             dim);
+        knowhere::DataSet::TensorPtr tensor;
         auto read = storage::ReadFieldDataFromManifestInto(
             *manifest, build_context_, rows, [&] {
-                build_input_->data.reset(new uint8_t[rows * bytes]);
-                return build_input_->data.get();
+                tensor = knowhere::DataSet::AllocateTensor(rows * bytes);
+                return tensor.get();
             });
         if (read) {
             build_input_->dataset =
-                GenDataset(*read, dim, build_input_->data.get());
+                knowhere::GenDataSet(*read, dim, std::move(tensor));
             return;
         }
     }
-    auto field_datas = file_manager_->CacheRawDataToMemory(config);
-    LOG_INFO("CacheRawDataToMemory success, build_id: {}",
-             config.value("build_id", "unknown"));
-    auto opt_fields = GetValueFromConfig<OptFieldT>(config, VEC_OPT_FIELDS);
-    std::unordered_map<int64_t, std::vector<std::vector<uint32_t>>> scalar_info;
-    auto is_partition_key_isolation =
-        GetValueFromConfig<bool>(config, "partition_key_isolation");
-    if (opt_fields.has_value() &&
-        index_.IsAdditionalScalarSupported(
-            is_partition_key_isolation.value_or(false))) {
-        scalar_info = file_manager_->CacheOptFieldToMemory(config);
-    }
-
+    const auto& schema = build_context_.fieldDataMeta.field_schema;
+    const bool sparse = IndexIsSparse(GetIndexType());
     const bool vector_array = elem_type_ != DataType::NONE;
     const bool embedding_list =
         vector_array &&
         knowhere::get_el_metric_type(GetMetricType()).has_value();
-    const bool element_nullable =
-        vector_array &&
-        file_manager_->GetFieldDataMeta().field_schema.element_nullable();
+    const bool element_nullable = vector_array && schema.element_nullable();
     if (element_nullable && embedding_list) {
         ThrowInfo(ErrorCode::Unsupported,
                   "element-nullable VECTOR_ARRAY does not support "
                   "embedding-list metrics");
     }
+
+    const int64_t expected = config.value(INDEX_NUM_ROWS_KEY, int64_t{0});
+    int64_t dim = GetValueFromConfig<int64_t>(config, DIM_KEY).value_or(0);
+    const auto field_size = config.value(INDEX_FIELD_SIZE_KEY, int64_t{0});
+    AssertInfo(expected >= 0, "negative vector row count");
+    size_t capacity = sparse || field_size <= 0 ? 0 : size_t(field_size);
+    if (!sparse && !vector_array && dim > 0 && expected > 0) {
+        const auto width = vector_bytes_per_element(
+            static_cast<DataType>(schema.data_type()), dim);
+        AssertInfo(width > 0 && expected <= SIZE_MAX / width,
+                   "vector payload size overflows");
+        const size_t bytes = expected * width;
+        capacity = schema.nullable() ? std::min(capacity, bytes) : bytes;
+    }
+    VectorBuildBuffer buffer(capacity);
+    std::vector<FieldDataPtr> field_datas;
+    std::vector<bool> row_validity;
+    bool nullable = schema.nullable();
+    int64_t total_valid_rows = 0;
+    int64_t total_num_rows = 0;
+    size_t logical_elements = 0;
+    size_t physical_elements = 0;
+    auto& validity = build_input_->validity;
+    auto& offsets = build_input_->offsets;
+    if (embedding_list) {
+        offsets.push_back(0);
+    }
+    file_manager_->IterateRawData(config, [&](FieldDataPtr data) {
+        const auto count = data->get_num_rows();
+        AssertInfo(count <= INT64_MAX - total_num_rows &&
+                       data->get_valid_rows() <= count,
+                   "invalid vector row count");
+        nullable |= data->IsNullable();
+        if (nullable && (!vector_array || embedding_list)) {
+            row_validity.resize(total_num_rows, true);
+            for (size_t i = 0; i < count; ++i) {
+                row_validity.push_back(!data->IsNullable() ||
+                                       data->is_valid(i));
+            }
+        }
+        total_num_rows += count;
+        total_valid_rows += data->get_valid_rows();
+        if (sparse) {
+            field_datas.emplace_back(std::move(data));
+            return;
+        }
+        AssertInfo(dim == 0 || dim == data->get_dim(),
+                   "inconsistent vector dimensions");
+        dim = data->get_dim();
+        if (!vector_array) {
+            buffer.Append(data->Data(), data->DataSize());
+            return;
+        }
+        const auto* rows =
+            dynamic_cast<const FieldData<VectorArray>*>(data.get());
+        AssertInfo(rows != nullptr, "expected VECTOR_ARRAY field data");
+        for (size_t row = 0; row < data->get_valid_rows(); ++row) {
+            const auto* value = rows->value_at(row);
+            const auto logical = static_cast<size_t>(value->length());
+            AssertInfo(
+                value->length() >= value->physical_length(),
+                "VECTOR_ARRAY logical length is smaller than its payload");
+            AssertInfo(logical <= std::numeric_limits<size_t>::max() - 7 -
+                                      logical_elements,
+                       "VECTOR_ARRAY logical element count overflows");
+            const auto next = logical_elements + logical;
+            if (element_nullable) {
+                validity.resize((next + 7) / 8, 0);
+                const auto bits = value->element_validity_view();
+                size_t valid = 0;
+                for (size_t i = 0; i < logical; ++i) {
+                    if (!value->is_element_nullable() || bits[i]) {
+                        const auto bit = logical_elements + i;
+                        validity[bit >> 3] |= uint8_t{1} << (bit & 7);
+                        ++valid;
+                    }
+                }
+                AssertInfo(
+                    valid == static_cast<size_t>(value->physical_length()),
+                    "VECTOR_ARRAY element validity disagrees with payload");
+            } else {
+                AssertInfo(!value->is_element_nullable() &&
+                               value->length() == value->physical_length(),
+                           "non-element-nullable VECTOR_ARRAY contains "
+                           "null elements");
+            }
+            buffer.Append(value->data(), value->byte_size());
+            physical_elements += value->physical_length();
+            logical_elements = next;
+            if (embedding_list) {
+                offsets.push_back(physical_elements);
+            }
+        }
+    });
+
+    const bool use_scalar_info =
+        config.contains(VEC_OPT_FIELDS) &&
+        index_.IsAdditionalScalarSupported(
+            GetValueFromConfig<bool>(config, "partition_key_isolation")
+                .value_or(false));
+    const bool align_partition_keys =
+        use_scalar_info && !vector_array &&
+        (nullable || build_context_.fieldDataMeta.field_schema.nullable());
+    int64_t missing_prefix = 0;
+    if (config.contains(MIN_EFFECTIVE_ROWS_KEY) || align_partition_keys) {
+        const auto expected_rows =
+            GetValueFromConfig<int64_t>(config, INDEX_NUM_ROWS_KEY)
+                .value_or(total_num_rows);
+        if (total_num_rows > expected_rows) {
+            ThrowInfo(DataFormatBroken,
+                      "decoded more than {} vector rows",
+                      expected_rows);
+        }
+        if (total_valid_rows <
+            config.value(MIN_EFFECTIVE_ROWS_KEY, int64_t{0})) {
+            below_min_effective_rows_ = true;
+            return;
+        }
+        missing_prefix = expected_rows - total_num_rows;
+        // Partition keys cover the full segment, including the unwritten prefix.
+        nullable |= missing_prefix > 0 || align_partition_keys;
+        total_num_rows = expected_rows;
+    }
+    auto& valid_data = build_input_->valid_data;
+    if (nullable && (!vector_array || embedding_list)) {
+        valid_data.reset(new bool[total_num_rows]);
+        std::fill_n(valid_data.get(), missing_prefix, false);
+        row_validity.resize(total_num_rows - missing_prefix, true);
+        std::copy(row_validity.begin(),
+                  row_validity.end(),
+                  valid_data.get() + missing_prefix);
+    }
+    std::unordered_map<int64_t, std::vector<std::vector<uint32_t>>> scalar_info;
+    if (use_scalar_info) {
+        std::optional<std::span<const bool>> vector_validity;
+        if (align_partition_keys) {
+            vector_validity.emplace(valid_data.get(), total_num_rows);
+        }
+        scalar_info =
+            file_manager_->CacheOptFieldToMemory(config, vector_validity);
+    }
+
     if (vector_array && !embedding_list) {
         AssertInfo(scalar_info.empty(),
                    "VECTOR_ARRAY optional scalar input is unsupported");
-        int64_t dim = 0;
-        size_t logical_elements = 0;
-        size_t physical_elements = 0;
-        size_t bytes = 0;
-        auto& validity = build_input_->validity;
-        for (const auto& data : field_datas) {
-            AssertInfo(dim == 0 || dim == data->get_dim(),
-                       "inconsistent vector array dimensions");
-            dim = data->get_dim();
-            const auto* rows =
-                dynamic_cast<const FieldData<VectorArray>*>(data.get());
-            AssertInfo(rows != nullptr, "expected VECTOR_ARRAY field data");
-            for (size_t row = 0; row < data->get_valid_rows(); ++row) {
-                const auto* value = rows->value_at(row);
-                const auto logical = static_cast<size_t>(value->length());
-                AssertInfo(
-                    value->length() >= value->physical_length(),
-                    "VECTOR_ARRAY logical length is smaller than its payload");
-                AssertInfo(logical <= std::numeric_limits<size_t>::max() - 7 -
-                                          logical_elements,
-                           "VECTOR_ARRAY logical element count overflows");
-                const auto next = logical_elements + logical;
-                if (element_nullable) {
-                    validity.resize((next + 7) / 8, 0);
-                    const auto bits = value->element_validity_view();
-                    size_t valid = 0;
-                    for (size_t i = 0; i < logical; ++i) {
-                        if (!value->is_element_nullable() || bits[i]) {
-                            const auto bit = logical_elements + i;
-                            validity[bit >> 3] |= uint8_t{1} << (bit & 7);
-                            ++valid;
-                        }
-                    }
-                    AssertInfo(
-                        valid == static_cast<size_t>(value->physical_length()),
-                        "VECTOR_ARRAY element validity disagrees with payload");
-                } else {
-                    AssertInfo(!value->is_element_nullable() &&
-                                   value->length() == value->physical_length(),
-                               "non-element-nullable VECTOR_ARRAY contains "
-                               "null elements");
-                }
-                AssertInfo(static_cast<size_t>(value->byte_size()) <=
-                               std::numeric_limits<size_t>::max() - bytes,
-                           "VECTOR_ARRAY payload byte count overflows");
-                bytes += value->byte_size();
-                physical_elements += value->physical_length();
-                logical_elements = next;
-            }
-        }
         if (logical_elements == 0) {
             // Reuse the persisted empty-index marker, with no logical rows.
             empty_emb_list_offsets_ = {0};
@@ -647,31 +786,14 @@ VectorMemIndex<T>::Prepare(const Config& config) {
             SetDim(dim);
             return;
         }
-        auto& payload = build_input_->data;
-        payload.reset(bytes > 0 ? new uint8_t[bytes] : nullptr);
-        size_t offset = 0;
-        for (auto& data : field_datas) {
-            const auto* rows =
-                static_cast<const FieldData<VectorArray>*>(data.get());
-            for (size_t row = 0; row < data->get_valid_rows(); ++row) {
-                const auto* value = rows->value_at(row);
-                if (value->byte_size() > 0) {
-                    milvus::fastmem::FastMemcpy(payload.get() + offset,
-                                                value->data(),
-                                                value->byte_size());
-                    offset += value->byte_size();
-                }
-            }
-            data.reset();
-        }
-        field_datas.clear();
         AssertInfo(
             logical_elements <=
                     static_cast<size_t>(std::numeric_limits<int64_t>::max()) &&
                 physical_elements <=
                     static_cast<size_t>(std::numeric_limits<int64_t>::max()),
             "VECTOR_ARRAY element count exceeds int64");
-        auto dataset = GenDataset(physical_elements, dim, payload.get());
+        auto dataset =
+            knowhere::GenDataSet(physical_elements, dim, buffer.Take());
         if (element_nullable) {
             dataset->SetIdMapData(knowhere::IdMapData::FromValidBitmap(
                 validity.data(), logical_elements));
@@ -680,38 +802,7 @@ VectorMemIndex<T>::Prepare(const Config& config) {
         return;
     }
 
-    bool nullable = false;
-    int64_t total_valid_rows = 0;
-    int64_t total_num_rows = 0;
-    for (const auto& data : field_datas) {
-        auto num_rows = data->get_num_rows();
-        auto valid_rows = data->get_valid_rows();
-        total_valid_rows += valid_rows;
-        total_num_rows += num_rows;
-        if (data->IsNullable()) {
-            nullable = true;
-        }
-    }
-    auto& valid_data = build_input_->valid_data;
-    if (nullable) {
-        valid_data.reset(new bool[total_num_rows]);
-        int64_t chunk_offset = 0;
-        for (const auto& data : field_datas) {
-            auto rows = data->get_num_rows();
-            // Copy valid data from FieldData (bitmap format to bool array)
-            auto src_bitmap = data->ValidData();
-            for (int64_t i = 0; i < rows; ++i) {
-                valid_data[chunk_offset + i] =
-                    (src_bitmap[i >> 3] >> (i & 7)) & 1;
-            }
-            chunk_offset += rows;
-        }
-    }
-    auto make_dataset = [&](int64_t rows,
-                            int64_t dim,
-                            const void* tensor,
-                            bool is_sparse = false) {
-        auto dataset = GenDataset(rows, dim, tensor);
+    auto prepare_dataset = [&](DatasetPtr dataset, bool is_sparse = false) {
         if (is_sparse) {
             dataset->SetIsSparse(true);
         }
@@ -722,101 +813,19 @@ VectorMemIndex<T>::Prepare(const Config& config) {
         return dataset;
     };
 
-    if (!IndexIsSparse(GetIndexType())) {
-        int64_t dim = 0;
-        int64_t total_size = 0;
-        for (const auto& data : field_datas) {
-            AssertInfo(dim == 0 || dim == data->get_dim(),
-                       "inconsistent dim value between field datas!");
-            dim = data->get_dim();
-            if (elem_type_ == DataType::NONE) {
-                total_size += data->DataSize();
-            } else {
-                total_size += data->Size();
-            }
-        }
-        if (nullable && total_valid_rows == 0) {
-            auto dataset = make_dataset(0, dim, nullptr);
-            build_input_->dataset = dataset;
+    if (!sparse) {
+        AssertInfo(physical_elements <= INT64_MAX,
+                   "too many embedding vectors");
+        if (embedding_list && physical_elements == 0 && !nullable) {
+            empty_emb_list_offsets_ = std::move(offsets);
+            SetDim(dim);
             return;
         }
-        auto& buf = build_input_->data;
-        buf.reset(new uint8_t[total_size]);
-
-        size_t lim_offset = 0;
-        auto& offsets = build_input_->offsets;
-
-        int64_t offset = 0;
-        // For embedding list index, elem_type_ is not NONE
-        if (elem_type_ == DataType::NONE) {
-            // TODO: avoid copying
-            for (auto& data : field_datas) {
-                auto valid_size = data->DataSize();
-                milvus::fastmem::FastMemcpy(
-                    buf.get() + offset, data->Data(), valid_size);
-                offset += valid_size;
-                data.reset();
-            }
-        } else {
-            offsets.reserve((nullable ? total_valid_rows : total_num_rows) + 1);
-            offsets.push_back(lim_offset);
-            auto bytes_per_vec = vector_bytes_per_element(elem_type_, dim);
-            for (auto& data : field_datas) {
-                auto vec_array_data =
-                    dynamic_cast<FieldData<VectorArray>*>(data.get());
-                AssertInfo(vec_array_data != nullptr,
-                           "failed to cast field data to vector array");
-
-                auto rows = vec_array_data->get_num_rows();
-                auto data_offset_before = offset;
-                int64_t physical_row = 0;
-                for (auto i = 0; i < rows; ++i) {
-                    if (vec_array_data->IsNullable() &&
-                        !vec_array_data->is_valid(i)) {
-                        continue;
-                    }
-                    auto size = vec_array_data->DataSize(physical_row);
-                    assert(size % bytes_per_vec == 0);
-                    assert(bytes_per_vec != 0);
-
-                    auto vec_array = vec_array_data->value_at(physical_row);
-
-                    if (size > 0) {
-                        milvus::fastmem::FastMemcpy(
-                            buf.get() + offset, vec_array->data(), size);
-                    }
-                    offset += size;
-
-                    lim_offset += size / bytes_per_vec;
-                    offsets.push_back(lim_offset);
-                    physical_row++;
-                }
-
-                AssertInfo(data->DataSize() == offset - data_offset_before,
-                           "inconsistent vector array data size");
-
-                data.reset();
-            }
-
-            const auto total_vectors = static_cast<int64_t>(lim_offset);
-            if (total_vectors == 0) {
-                if (nullable) {
-                    auto dataset = make_dataset(0, dim, nullptr);
-                    build_input_->dataset = dataset;
-                } else {
-                    empty_emb_list_offsets_ = std::move(offsets);
-                    SetDim(dim);
-                }
-                return;
-            }
-        }
-
-        field_datas.clear();
-
-        auto rows = elem_type_ == DataType::NONE
-                        ? total_valid_rows
-                        : static_cast<int64_t>(lim_offset);
-        auto dataset = make_dataset(rows, dim, buf.get());
+        const auto rows = embedding_list
+                              ? static_cast<int64_t>(physical_elements)
+                              : total_valid_rows;
+        auto dataset =
+            prepare_dataset(knowhere::GenDataSet(rows, dim, buffer.Take()));
         if (!scalar_info.empty()) {
             dataset->Set(knowhere::meta::SCALAR_INFO, std::move(scalar_info));
         }
@@ -829,7 +838,7 @@ VectorMemIndex<T>::Prepare(const Config& config) {
         build_input_->dataset = dataset;
     } else {
         // sparse
-        int64_t dim = 0;
+        dim = 0;
         for (const auto& field_data : field_datas) {
             dim = std::max(
                 dim,
@@ -838,7 +847,7 @@ VectorMemIndex<T>::Prepare(const Config& config) {
                     ->Dim());
         }
         if (nullable && total_valid_rows == 0) {
-            auto dataset = make_dataset(0, dim, nullptr, true);
+            auto dataset = prepare_dataset(GenDataset(0, dim, nullptr), true);
             build_input_->dataset = dataset;
             return;
         }
@@ -859,7 +868,8 @@ VectorMemIndex<T>::Prepare(const Config& config) {
             }
             offset += field_data->get_valid_rows();
         }
-        auto dataset = make_dataset(total_valid_rows, dim, vec.data(), true);
+        auto dataset = prepare_dataset(
+            GenDataset(total_valid_rows, dim, vec.data()), true);
         if (!scalar_info.empty()) {
             dataset->Set(knowhere::meta::SCALAR_INFO, std::move(scalar_info));
         }

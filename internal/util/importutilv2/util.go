@@ -73,6 +73,22 @@ func isJSONLinesType(ft string) bool {
 	return ft == JSONLFileExt || ft == NDJSONFileExt
 }
 
+// PreImportV3Metadata identifies tasks that need no row scan and whether
+// their single metadata reader needs space for a Parquet footer.
+func PreImportV3Metadata(files []*internalpb.ImportFile, options Options) (metadataOnly, hasParquet bool) {
+	if IsBackup(options) {
+		return true, false
+	}
+	for _, file := range files {
+		kind, err := GetFileType(file)
+		if err != nil || (kind != FileTypeParquet && kind != FileTypeNumpy) {
+			return false, false
+		}
+		hasParquet = hasParquet || kind == FileTypeParquet
+	}
+	return len(files) > 0, hasParquet
+}
+
 func GetFileType(file *internalpb.ImportFile) (FileType, error) {
 	if len(file.GetPaths()) == 0 {
 		return FileTypeUnspecified, merr.WrapErrImportFailed("no file to import")

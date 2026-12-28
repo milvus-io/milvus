@@ -33,7 +33,6 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
-	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -160,9 +159,301 @@ type serdeEntry struct {
 	// 	nil is serialized to null without checking the type nullability.
 	//	elementType, schemaDim, and elementNullable are only used for ArrayOfVector
 	serialize func(b array.Builder, v any, elementType schemapb.DataType, schemaDim int, elementNullable bool) error
+	// serializeBatch serializes complete field data through Arrow batch APIs.
+	// If nil, BuildRecord falls back to serialize one row at a time.
+	serializeBatch func(b array.Builder, data FieldData, nullable bool) error
 }
 
 type TextLobRef []byte
+
+type batchValuesBuilder[T any] interface {
+	AppendValues([]T, []bool)
+}
+
+func validateBatchNullability(data FieldData, nullable bool) error {
+	if data.GetNullable() != nullable {
+		return merr.WrapErrServiceInternalMsg(
+			"field nullable mismatch, schema=%t, data=%t, fieldData=%T",
+			nullable,
+			data.GetNullable(),
+			data,
+		)
+	}
+	return nil
+}
+
+func batchValidity(data FieldData, nullable bool, rowCount int) ([]bool, error) {
+	if err := validateBatchNullability(data, nullable); err != nil {
+		return nil, err
+	}
+	if !nullable {
+		return nil, nil
+	}
+
+	validData := data.GetValidData()
+	if len(validData) != rowCount {
+		return nil, merr.WrapErrServiceInternalMsg(
+			"field validity length mismatch, rows=%d, validity=%d, fieldData=%T",
+			rowCount,
+			len(validData),
+			data,
+		)
+	}
+	return validData, nil
+}
+
+func serializePrimitiveFieldData[T any](
+	builder array.Builder,
+	data FieldData,
+	nullable bool,
+) error {
+	values, ok := data.GetDataRows().([]T)
+	if !ok {
+		return merr.WrapErrServiceInternalMsg(
+			"unexpected field rows type %T for field data %T",
+			data.GetDataRows(),
+			data,
+		)
+	}
+	validData, err := batchValidity(data, nullable, len(values))
+	if err != nil {
+		return err
+	}
+	batchBuilder, ok := builder.(batchValuesBuilder[T])
+	if !ok {
+		return merr.WrapErrServiceInternalMsg(
+			"builder %T does not support batch values for field data %T",
+			builder,
+			data,
+		)
+	}
+	// Reserve the first payload only. A reused builder must keep Arrow's
+	// amortized growth instead of copying the entire prefix on each append.
+	if strings, ok := builder.(*array.StringBuilder); ok && strings.Len() == 0 {
+		var size int
+		for _, v := range any(values).([]string) {
+			size += len(v)
+		}
+		strings.ReserveData(size)
+	}
+	batchBuilder.AppendValues(values, validData)
+	return nil
+}
+
+func serializeSparseFloatVectorFieldData(
+	builder array.Builder,
+	data FieldData,
+	nullable bool,
+) error {
+	sparseData, ok := data.(*SparseFloatVectorFieldData)
+	if !ok {
+		return merr.WrapErrServiceInternalMsg("expected sparse float vector field data, got %T", data)
+	}
+
+	logicalRows := len(sparseData.Contents)
+	if nullable {
+		logicalRows = len(sparseData.ValidData)
+	}
+	validData, err := batchValidity(sparseData, nullable, logicalRows)
+	if err != nil {
+		return err
+	}
+
+	values := sparseData.Contents
+	if nullable {
+		physicalRows := 0
+		values = make([][]byte, logicalRows)
+		for logicalIdx, valid := range validData {
+			if !valid {
+				continue
+			}
+			if physicalRows >= len(sparseData.Contents) {
+				return merr.WrapErrServiceInternalMsg(
+					"sparse float vector data length mismatch, valid rows exceed physical rows %d",
+					len(sparseData.Contents),
+				)
+			}
+			values[logicalIdx] = sparseData.Contents[physicalRows]
+			physicalRows++
+		}
+		if physicalRows != len(sparseData.Contents) {
+			return merr.WrapErrServiceInternalMsg(
+				"sparse float vector data length mismatch, valid rows=%d, physical rows=%d",
+				physicalRows,
+				len(sparseData.Contents),
+			)
+		}
+	}
+
+	binaryBuilder, ok := builder.(*array.BinaryBuilder)
+	if !ok {
+		return merr.WrapErrServiceInternalMsg("expected sparse float vector binary builder, got %T", builder)
+	}
+	binaryBuilder.AppendValues(values, validData)
+	return nil
+}
+
+func denseVectorBatchSerializer(dataType schemapb.DataType) func(
+	array.Builder,
+	FieldData,
+	bool,
+) error {
+	return func(builder array.Builder, data FieldData, nullable bool) error {
+		return serializeDenseVectorFieldData(builder, data, nullable, dataType, nil)
+	}
+}
+
+func serializeDenseVectorFieldData(
+	builder array.Builder,
+	data FieldData,
+	nullable bool,
+	dataType schemapb.DataType,
+	rows []int,
+) error {
+	var (
+		rawData   []byte
+		validData []bool
+		dim       int
+		byteWidth int
+	)
+
+	switch dataType {
+	case schemapb.DataType_BinaryVector:
+		vectorData, ok := data.(*BinaryVectorFieldData)
+		if !ok {
+			return merr.WrapErrServiceInternalMsg("expected binary vector field data, got %T", data)
+		}
+		rawData, validData, dim = vectorData.Data, vectorData.ValidData, vectorData.Dim
+		byteWidth = (dim + 7) / 8
+	case schemapb.DataType_FloatVector:
+		vectorData, ok := data.(*FloatVectorFieldData)
+		if !ok {
+			return merr.WrapErrServiceInternalMsg("expected float vector field data, got %T", data)
+		}
+		// Milvus' supported amd64 and arm64 targets are little-endian, matching
+		// the existing Arrow float-vector representation. This is zero-copy.
+		rawData = arrow.Float32Traits.CastToBytes(vectorData.Data)
+		validData, dim = vectorData.ValidData, vectorData.Dim
+		byteWidth = dim * arrow.Float32SizeBytes
+	case schemapb.DataType_Float16Vector:
+		vectorData, ok := data.(*Float16VectorFieldData)
+		if !ok {
+			return merr.WrapErrServiceInternalMsg("expected float16 vector field data, got %T", data)
+		}
+		rawData, validData, dim = vectorData.Data, vectorData.ValidData, vectorData.Dim
+		byteWidth = dim * 2
+	case schemapb.DataType_BFloat16Vector:
+		vectorData, ok := data.(*BFloat16VectorFieldData)
+		if !ok {
+			return merr.WrapErrServiceInternalMsg("expected bfloat16 vector field data, got %T", data)
+		}
+		rawData, validData, dim = vectorData.Data, vectorData.ValidData, vectorData.Dim
+		byteWidth = dim * 2
+	case schemapb.DataType_Int8Vector:
+		vectorData, ok := data.(*Int8VectorFieldData)
+		if !ok {
+			return merr.WrapErrServiceInternalMsg("expected int8 vector field data, got %T", data)
+		}
+		rawData = arrow.Int8Traits.CastToBytes(vectorData.Data)
+		validData, dim = vectorData.ValidData, vectorData.Dim
+		byteWidth = dim
+	default:
+		return merr.WrapErrServiceInternalMsg("unsupported dense vector data type %s", dataType.String())
+	}
+
+	if dim <= 0 || byteWidth <= 0 {
+		return merr.WrapErrServiceInternalMsg("invalid %s dimension %d", dataType.String(), dim)
+	}
+	if err := validateBatchNullability(data, nullable); err != nil {
+		return err
+	}
+
+	logicalRows := 0
+	physicalRows := 0
+	if nullable {
+		logicalRows = len(validData)
+		for _, valid := range validData {
+			if valid {
+				physicalRows++
+			}
+		}
+	} else {
+		if len(rawData)%byteWidth != 0 {
+			return merr.WrapErrServiceInternalMsg(
+				"%s data length %d is not divisible by row width %d",
+				dataType.String(),
+				len(rawData),
+				byteWidth,
+			)
+		}
+		logicalRows = len(rawData) / byteWidth
+		physicalRows = logicalRows
+		validData = nil
+	}
+
+	if len(rawData) != physicalRows*byteWidth {
+		return merr.WrapErrServiceInternalMsg(
+			"%s data length mismatch, dim=%d, rows=%d, data bytes=%d",
+			dataType.String(),
+			dim,
+			physicalRows,
+			len(rawData),
+		)
+	}
+
+	if rows != nil {
+		out, ok := builder.(*array.FixedSizeBinaryBuilder)
+		if !ok || out.Type().(*arrow.FixedSizeBinaryType).ByteWidth != byteWidth {
+			return merr.WrapErrServiceInternalMsg("invalid vector builder for %s", dataType)
+		}
+		// Selected records start with a fresh builder. Resize allocates the
+		// fixed-width payload once, while Reserve only grows the bitmap.
+		out.Resize(len(rows))
+		for _, row := range rows {
+			start := row * byteWidth
+			out.Append(rawData[start : start+byteWidth])
+		}
+		return nil
+	}
+
+	values := make([][]byte, logicalRows)
+	physicalIdx := 0
+	for logicalIdx := range values {
+		if nullable && !validData[logicalIdx] {
+			continue
+		}
+		start := physicalIdx * byteWidth
+		values[logicalIdx] = rawData[start : start+byteWidth]
+		physicalIdx++
+	}
+
+	switch typedBuilder := builder.(type) {
+	case *array.FixedSizeBinaryBuilder:
+		actualByteWidth := typedBuilder.Type().(*arrow.FixedSizeBinaryType).ByteWidth
+		if actualByteWidth != byteWidth {
+			return merr.WrapErrServiceInternalMsg(
+				"%s arrow byte width mismatch, expected=%d, actual=%d",
+				dataType.String(),
+				byteWidth,
+				actualByteWidth,
+			)
+		}
+		// Arrow Go v17 initializes the payload on the first Resize. Reserve
+		// alone grows only the validity bitmap for fixed-size binary.
+		if typedBuilder.Cap() == 0 && logicalRows > 0 {
+			typedBuilder.Resize(logicalRows)
+		}
+		typedBuilder.AppendValues(values, validData)
+	case *array.BinaryBuilder:
+		if typedBuilder.Len() == 0 {
+			typedBuilder.ReserveData(len(rawData))
+		}
+		typedBuilder.AppendValues(values, validData)
+	default:
+		return merr.WrapErrServiceInternalMsg("expected %s binary builder, got %T", dataType.String(), builder)
+	}
+	return nil
+}
 
 var serdeMap = func() map[schemapb.DataType]serdeEntry {
 	m := make(map[schemapb.DataType]serdeEntry)
@@ -193,6 +484,7 @@ var serdeMap = func() map[schemapb.DataType]serdeEntry {
 			}
 			return merr.WrapErrServiceInternalMsg("expected *array.BooleanBuilder, got %T", b)
 		},
+		serializeBatch: serializePrimitiveFieldData[bool],
 	}
 	m[schemapb.DataType_Int8] = serdeEntry{
 		legacyArrowType: func(_ int, _ schemapb.DataType, _ bool) arrow.DataType {
@@ -221,6 +513,7 @@ var serdeMap = func() map[schemapb.DataType]serdeEntry {
 			}
 			return merr.WrapErrServiceInternalMsg("expected *array.Int8Builder, got %T", b)
 		},
+		serializeBatch: serializePrimitiveFieldData[int8],
 	}
 	m[schemapb.DataType_Int16] = serdeEntry{
 		legacyArrowType: func(_ int, _ schemapb.DataType, _ bool) arrow.DataType {
@@ -249,6 +542,7 @@ var serdeMap = func() map[schemapb.DataType]serdeEntry {
 			}
 			return merr.WrapErrServiceInternalMsg("expected *array.Int16Builder, got %T", b)
 		},
+		serializeBatch: serializePrimitiveFieldData[int16],
 	}
 	m[schemapb.DataType_Int32] = serdeEntry{
 		legacyArrowType: func(_ int, _ schemapb.DataType, _ bool) arrow.DataType {
@@ -277,6 +571,7 @@ var serdeMap = func() map[schemapb.DataType]serdeEntry {
 			}
 			return merr.WrapErrServiceInternalMsg("expected *array.Int32Builder, got %T", b)
 		},
+		serializeBatch: serializePrimitiveFieldData[int32],
 	}
 	m[schemapb.DataType_Int64] = serdeEntry{
 		legacyArrowType: func(_ int, _ schemapb.DataType, _ bool) arrow.DataType {
@@ -305,6 +600,7 @@ var serdeMap = func() map[schemapb.DataType]serdeEntry {
 			}
 			return merr.WrapErrServiceInternalMsg("expected *array.Int64Builder, got %T", b)
 		},
+		serializeBatch: serializePrimitiveFieldData[int64],
 	}
 	m[schemapb.DataType_Float] = serdeEntry{
 		legacyArrowType: func(_ int, _ schemapb.DataType, _ bool) arrow.DataType {
@@ -333,6 +629,7 @@ var serdeMap = func() map[schemapb.DataType]serdeEntry {
 			}
 			return merr.WrapErrServiceInternalMsg("expected *array.Float32Builder, got %T", b)
 		},
+		serializeBatch: serializePrimitiveFieldData[float32],
 	}
 	m[schemapb.DataType_Double] = serdeEntry{
 		legacyArrowType: func(_ int, _ schemapb.DataType, _ bool) arrow.DataType {
@@ -361,6 +658,7 @@ var serdeMap = func() map[schemapb.DataType]serdeEntry {
 			}
 			return merr.WrapErrServiceInternalMsg("expected *array.Float64Builder, got %T", b)
 		},
+		serializeBatch: serializePrimitiveFieldData[float64],
 	}
 	m[schemapb.DataType_Timestamptz] = serdeEntry{
 		legacyArrowType: func(_ int, _ schemapb.DataType, _ bool) arrow.DataType {
@@ -389,6 +687,7 @@ var serdeMap = func() map[schemapb.DataType]serdeEntry {
 			}
 			return merr.WrapErrServiceInternalMsg("expected *array.Int64Builder, got %T", b)
 		},
+		serializeBatch: serializePrimitiveFieldData[int64],
 	}
 	stringEntry := serdeEntry{
 		legacyArrowType: func(_ int, _ schemapb.DataType, _ bool) arrow.DataType {
@@ -421,6 +720,7 @@ var serdeMap = func() map[schemapb.DataType]serdeEntry {
 			}
 			return merr.WrapErrServiceInternalMsg("expected *array.StringBuilder, got %T", b)
 		},
+		serializeBatch: serializePrimitiveFieldData[string],
 	}
 
 	m[schemapb.DataType_VarChar] = stringEntry
@@ -565,8 +865,12 @@ var serdeMap = func() map[schemapb.DataType]serdeEntry {
 	}
 
 	m[schemapb.DataType_Array] = eagerArrayEntry
-	m[schemapb.DataType_JSON] = byteEntry
-	m[schemapb.DataType_Geometry] = byteEntry
+	jsonEntry := byteEntry
+	jsonEntry.serializeBatch = serializePrimitiveFieldData[[]byte]
+	m[schemapb.DataType_JSON] = jsonEntry
+	geometryEntry := byteEntry
+	geometryEntry.serializeBatch = serializePrimitiveFieldData[[]byte]
+	m[schemapb.DataType_Geometry] = geometryEntry
 
 	// ArrayOfVector uses the element schema to select its Arrow child representation.
 	m[schemapb.DataType_ArrayOfVector] = serdeEntry{
@@ -628,6 +932,9 @@ var serdeMap = func() map[schemapb.DataType]serdeEntry {
 		},
 		deserialize: fixedSizeDeserializer,
 		serialize:   fixedSizeSerializer,
+		serializeBatch: denseVectorBatchSerializer(
+			schemapb.DataType_BinaryVector,
+		),
 	}
 	m[schemapb.DataType_Float16Vector] = serdeEntry{
 		legacyArrowType: func(dim int, _ schemapb.DataType, _ bool) arrow.DataType {
@@ -635,6 +942,9 @@ var serdeMap = func() map[schemapb.DataType]serdeEntry {
 		},
 		deserialize: fixedSizeDeserializer,
 		serialize:   fixedSizeSerializer,
+		serializeBatch: denseVectorBatchSerializer(
+			schemapb.DataType_Float16Vector,
+		),
 	}
 	m[schemapb.DataType_BFloat16Vector] = serdeEntry{
 		legacyArrowType: func(dim int, _ schemapb.DataType, _ bool) arrow.DataType {
@@ -642,6 +952,9 @@ var serdeMap = func() map[schemapb.DataType]serdeEntry {
 		},
 		deserialize: fixedSizeDeserializer,
 		serialize:   fixedSizeSerializer,
+		serializeBatch: denseVectorBatchSerializer(
+			schemapb.DataType_BFloat16Vector,
+		),
 	}
 	m[schemapb.DataType_Int8Vector] = serdeEntry{
 		legacyArrowType: func(dim int, _ schemapb.DataType, _ bool) arrow.DataType {
@@ -694,6 +1007,7 @@ var serdeMap = func() map[schemapb.DataType]serdeEntry {
 			}
 			return merr.WrapErrServiceInternalMsg("expected *array.FixedSizeBinaryBuilder, got %T", b)
 		},
+		serializeBatch: denseVectorBatchSerializer(schemapb.DataType_Int8Vector),
 	}
 	m[schemapb.DataType_FloatVector] = serdeEntry{
 		legacyArrowType: func(dim int, _ schemapb.DataType, _ bool) arrow.DataType {
@@ -730,46 +1044,44 @@ var serdeMap = func() map[schemapb.DataType]serdeEntry {
 				b.AppendNull()
 				return nil
 			}
-			if vv, ok := v.([]float32); ok {
-				dim := len(vv)
-				byteLength := dim * 4
-				bytesData := make([]byte, byteLength)
-				for i, vec := range vv {
-					bytes := math.Float32bits(vec)
-					common.Endian.PutUint32(bytesData[i*4:], bytes)
-				}
-				if builder, ok := b.(*array.FixedSizeBinaryBuilder); ok {
-					builder.Append(bytesData)
-					return nil
-				}
-				if builder, ok := b.(*array.BinaryBuilder); ok {
-					builder.Append(bytesData)
-					return nil
-				}
+			vv, ok := v.([]float32)
+			if !ok {
+				return merr.WrapErrServiceInternalMsg("expected []float32, got %T", v)
+			}
+			// Binlogs hold little-endian IEEE 754 floats, which is the in-memory
+			// layout on every supported target (deserialize casts the bytes back
+			// the same way), so the row's backing array is appended as is instead
+			// of being encoded into a new buffer per row.
+			bytesData := arrow.Float32Traits.CastToBytes(vv)
+			switch builder := b.(type) {
+			case *array.FixedSizeBinaryBuilder:
+				builder.Append(bytesData)
+			case *array.BinaryBuilder:
+				builder.Append(bytesData)
+			default:
 				return merr.WrapErrServiceInternalMsg("expected *array.FixedSizeBinaryBuilder or *array.BinaryBuilder, got %T", b)
 			}
-			return merr.WrapErrServiceInternalMsg("expected *array.FixedSizeBinaryBuilder, got %T", b)
+			return nil
 		},
+		serializeBatch: denseVectorBatchSerializer(schemapb.DataType_FloatVector),
 	}
-	m[schemapb.DataType_SparseFloatVector] = byteEntry
+	sparseFloatVectorEntry := byteEntry
+	sparseFloatVectorEntry.serializeBatch = serializeSparseFloatVectorFieldData
+	m[schemapb.DataType_SparseFloatVector] = sparseFloatVectorEntry
 	return m
 }()
 
 // Since parquet does not support custom fallback encoding for now,
 // we disable dict encoding for primary key.
 // It can be scale to all fields once parquet fallback encoding is available.
-func getFieldWriterProps(field *schemapb.FieldSchema) *parquet.WriterProperties {
+func getFieldWriterProps(field *schemapb.FieldSchema, opts ...parquet.WriterProperty) *parquet.WriterProperties {
 	if field.GetIsPrimaryKey() {
-		return parquet.NewWriterProperties(
-			parquet.WithCompression(compress.Codecs.Zstd),
-			parquet.WithCompressionLevel(3),
-			parquet.WithDictionaryDefault(false),
-		)
+		opts = append(opts, parquet.WithDictionaryDefault(false))
 	}
-	return parquet.NewWriterProperties(
+	return parquet.NewWriterProperties(append(opts,
 		parquet.WithCompression(compress.Codecs.Zstd),
 		parquet.WithCompressionLevel(3),
-	)
+	)...)
 }
 
 type DeserializeReader[T any] interface {
@@ -780,26 +1092,30 @@ type DeserializeReader[T any] interface {
 type DeserializeReaderImpl[T any] struct {
 	rr           RecordReader
 	deserializer Deserializer[T]
-	rec          Record
 	values       []T
 	pos          int
 }
 
-// Iterate to next value, return error or EOF if no more value.
+func (deser *DeserializeReaderImpl[T]) nextBatch() ([]T, error) {
+	r, err := deser.rr.Next()
+	if err != nil {
+		return nil, err
+	}
+	values := make([]T, r.Len())
+	if err := deser.deserializer(r, values); err != nil {
+		return nil, err
+	}
+	return values, nil
+}
+
 func (deser *DeserializeReaderImpl[T]) NextValue() (*T, error) {
-	if deser.pos == 0 || deser.pos >= len(deser.values) {
-		r, err := deser.rr.Next()
+	if deser.pos >= len(deser.values) {
+		values, err := deser.nextBatch()
 		if err != nil {
 			return nil, err
 		}
 		deser.pos = 0
-		deser.rec = r
-
-		deser.values = make([]T, deser.rec.Len())
-
-		if err := deser.deserializer(deser.rec, deser.values); err != nil {
-			return nil, err
-		}
+		deser.values = values
 	}
 	ret := &deser.values[deser.pos]
 	deser.pos++
@@ -1638,7 +1954,79 @@ func NewSimpleArrowRecord(r arrow.Record, field2Col map[FieldID]int) *simpleArro
 	}
 }
 
+func appendSelectedValues[T any](builder interface {
+	Append(T)
+	AppendNull()
+}, src FieldData, valid []bool, rows []int,
+) error {
+	values, ok := src.GetDataRows().([]T)
+	if !ok {
+		return merr.WrapErrParameterInvalidMsg("cannot append %T to %T", src, builder)
+	}
+	if strings, ok := any(builder).(*array.StringBuilder); ok {
+		var size int
+		data := any(values).([]string)
+		for _, row := range rows {
+			size += len(data[row])
+		}
+		strings.ReserveData(size)
+	}
+	for _, row := range rows {
+		if len(valid) > 0 && !valid[row] {
+			builder.AppendNull()
+		} else {
+			builder.Append(values[row])
+		}
+	}
+	return nil
+}
+
+// Gather directly for primitive and fixed-width columns. A compact nullable
+// vector needs the source's logical-to-physical mapping, so use its typed
+// CopyFrom implementation and discard that column before moving to the next.
+func serializeSelectedBatch(builder array.Builder, src FieldData, field *schemapb.FieldSchema, rows []int) error {
+	valid, err := batchValidity(src, field.GetNullable(), src.RowNum())
+	if err != nil {
+		return err
+	}
+	if _, fixed := builder.(*array.FixedSizeBinaryBuilder); fixed && !field.GetNullable() {
+		return serializeDenseVectorFieldData(builder, src, false, field.GetDataType(), rows)
+	}
+	builder.Reserve(len(rows))
+	switch b := builder.(type) {
+	case *array.BooleanBuilder:
+		return appendSelectedValues(b, src, valid, rows)
+	case *array.Int8Builder:
+		return appendSelectedValues(b, src, valid, rows)
+	case *array.Int16Builder:
+		return appendSelectedValues(b, src, valid, rows)
+	case *array.Int32Builder:
+		return appendSelectedValues(b, src, valid, rows)
+	case *array.Int64Builder:
+		return appendSelectedValues(b, src, valid, rows)
+	case *array.Float32Builder:
+		return appendSelectedValues(b, src, valid, rows)
+	case *array.Float64Builder:
+		return appendSelectedValues(b, src, valid, rows)
+	case *array.StringBuilder:
+		return appendSelectedValues(b, src, valid, rows)
+	default:
+		column, err := NewFieldDataBuilder(field.DataType, field).WithCapacity(len(rows)).Build()
+		if err != nil {
+			return err
+		}
+		if err := column.CopyFrom(src, rows); err != nil {
+			return err
+		}
+		return serdeMap[field.DataType].serializeBatch(builder, column, field.GetNullable())
+	}
+}
+
 func BuildRecord(b *array.RecordBuilder, data *InsertData, schema *schemapb.CollectionSchema) error {
+	return buildRecord(b, data, schema, nil)
+}
+
+func buildRecord(b *array.RecordBuilder, data *InsertData, schema *schemapb.CollectionSchema, rows []int) error {
 	if data == nil {
 		return nil
 	}
@@ -1674,7 +2062,17 @@ func BuildRecord(b *array.RecordBuilder, data *InsertData, schema *schemapb.Coll
 			}
 		}
 
-		// Get element type for ArrayOfVector, otherwise use None
+		if typeEntry.serializeBatch != nil {
+			if rows != nil {
+				return serializeSelectedBatch(fBuilder, fieldData, field, rows)
+			}
+			if err := typeEntry.serializeBatch(fBuilder, fieldData, field.GetNullable()); err != nil {
+				return merr.Wrapf(err, "serialize error on type %s", field.DataType.String())
+			}
+			return nil
+		}
+
+		// Get element type for ArrayOfVector, otherwise use None.
 		elementType := schemapb.DataType_None
 		dim := 0
 		if field.DataType == schemapb.DataType_ArrayOfVector {
@@ -1688,46 +2086,24 @@ func BuildRecord(b *array.RecordBuilder, data *InsertData, schema *schemapb.Coll
 			dim = int(fieldDim)
 		}
 
-		if field.GetNullable() && typeutil.IsSupportedNullableVectorType(field.DataType) {
-			var validData []bool
-			switch fd := fieldData.(type) {
-			case *FloatVectorFieldData:
-				validData = fd.ValidData
-			case *BinaryVectorFieldData:
-				validData = fd.ValidData
-			case *Float16VectorFieldData:
-				validData = fd.ValidData
-			case *BFloat16VectorFieldData:
-				validData = fd.ValidData
-			case *SparseFloatVectorFieldData:
-				validData = fd.ValidData
-			case *Int8VectorFieldData:
-				validData = fd.ValidData
+		count := fieldData.RowNum()
+		if rows != nil {
+			count = len(rows)
+		}
+		for i := 0; i < count; i++ {
+			row := i
+			if rows != nil {
+				row = rows[i]
 			}
-			// Use len(validData) as logical row count, GetRow takes logical index
-			for j := 0; j < len(validData); j++ {
-				if !validData[j] {
-					fBuilder.AppendNull()
-				} else {
-					rowData := fieldData.GetRow(j)
-					err := typeEntry.serialize(fBuilder, rowData, elementType, dim, field.GetElementNullable())
-					if err != nil {
-						return merr.Wrapf(err, "serialize error on type %s", field.DataType.String())
-					}
-				}
+			rowData := fieldData.GetRow(row)
+			var err error
+			if field.GetDataType() == schemapb.DataType_Array && typeutil.IsNativeListArrayField(field) {
+				err = SerializeNativeArrayRow(fBuilder, rowData, field)
+			} else {
+				err = typeEntry.serialize(fBuilder, rowData, elementType, dim, field.GetElementNullable())
 			}
-		} else {
-			for j := 0; j < fieldData.RowNum(); j++ {
-				rowData := fieldData.GetRow(j)
-				var err error
-				if field.GetDataType() == schemapb.DataType_Array && typeutil.IsNativeListArrayField(field) {
-					err = SerializeNativeArrayRow(fBuilder, rowData, field)
-				} else {
-					err = typeEntry.serialize(fBuilder, rowData, elementType, dim, field.GetElementNullable())
-				}
-				if err != nil {
-					return merr.Wrapf(err, "serialize error on type %s", field.DataType.String())
-				}
+			if err != nil {
+				return merr.Wrapf(err, "serialize error on type %s", field.DataType.String())
 			}
 		}
 		return nil

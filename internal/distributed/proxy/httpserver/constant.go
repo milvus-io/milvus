@@ -63,6 +63,7 @@ const (
 	InsertAction         = "insert"
 	UpsertAction         = "upsert"
 	SearchAction         = "search"
+	ExecuteDQLAction     = "execute_dql"
 	AdvancedSearchAction = "advanced_search"
 	HybridSearchAction   = "hybrid_search"
 

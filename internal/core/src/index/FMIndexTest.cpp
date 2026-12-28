@@ -49,6 +49,7 @@
 #include "segcore/SegmentSealed.h"
 #include "segcore/Types.h"
 #include "segcore/load_index_c.h"
+#include "storage/Event.h"
 #include "storage/FileManager.h"
 #include "storage/InsertData.h"
 #include "storage/PayloadReader.h"
@@ -974,6 +975,100 @@ TEST(FMIndex, NullVsEmptyStringDistinctAfterReload) {
               (std::vector<int64_t>{0, 1, 3}));
     EXPECT_EQ(SetBits(idx->PatternMatch("", proto::plan::OpType::PostfixMatch)),
               (std::vector<int64_t>{0, 1, 3}));
+}
+
+// A binlog whose descriptor declares the field non-nullable but whose payload
+// carries nulls decodes into non-nullable FieldData filled from an Arrow array
+// with nulls. That FieldData keeps no validity, so its null count is the only
+// sign of the nulls; the build must reject the input instead of indexing the
+// null rows as empty strings.
+TEST(FMIndex, NonNullableInputWithArrowNullsIsDataFormatBroken) {
+    int64_t collection_id = 1, partition_id = 2, segment_id = 4002;
+    int64_t index_build_id = 4002, index_version = 4002;
+
+    auto schema = std::make_shared<Schema>();
+    auto field_id = schema->AddDebugField("fm", DataType::VARCHAR, false);
+    auto field_meta = milvus::segcore::gen_field_meta(collection_id,
+                                                      partition_id,
+                                                      segment_id,
+                                                      field_id.get(),
+                                                      DataType::VARCHAR,
+                                                      DataType::NONE,
+                                                      false);
+    auto index_meta = gen_index_meta(
+        segment_id, field_id.get(), index_build_id, index_version);
+
+    auto storage_config = gen_local_storage_config(TestLocalPath);
+    auto cm = CreateChunkManager(storage_config);
+    auto fs = storage::InitArrowFileSystem(storage_config);
+
+    // Rows 1 and 3 are null in the payload.
+    std::vector<std::string> values{"apple", "", "banana", "", "grape"};
+    std::vector<uint8_t> valid_bitmap{0b00010101};
+    auto payload =
+        storage::CreateFieldData(DataType::VARCHAR, DataType::NONE, true);
+    payload->FillFieldData(
+        values.data(), valid_bitmap.data(), values.size(), 0);
+
+    // InsertData::Serialize takes the descriptor's nullable flag from the
+    // payload, so write the two events directly with the flag cleared.
+    storage::DescriptorEvent descriptor_event;
+    auto& descriptor = descriptor_event.event_data;
+    descriptor.fix_part.collection_id = collection_id;
+    descriptor.fix_part.partition_id = partition_id;
+    descriptor.fix_part.segment_id = segment_id;
+    descriptor.fix_part.field_id = field_id.get();
+    descriptor.fix_part.start_timestamp = 0;
+    descriptor.fix_part.end_timestamp = 100;
+    descriptor.fix_part.data_type = proto::schema::DataType::VarChar;
+    for (auto type = int8_t(storage::EventType::DescriptorEvent);
+         type < int8_t(storage::EventType::EventTypeEnd);
+         type++) {
+        descriptor.post_header_lengths.push_back(
+            storage::GetEventFixPartSize(storage::EventType(type)));
+    }
+    descriptor.extras[ORIGIN_SIZE_KEY] = std::to_string(payload->Size());
+    descriptor.extras[NULLABLE] = false;
+    descriptor_event.event_header.timestamp_ = 0;
+    auto binlog = descriptor_event.Serialize();
+
+    storage::InsertEvent insert_event;
+    insert_event.event_offset = binlog.size();
+    insert_event.event_data.start_timestamp = 0;
+    insert_event.event_data.end_timestamp = 100;
+    insert_event.event_data.payload_reader =
+        std::make_shared<storage::PayloadReader>(payload);
+    insert_event.event_header.timestamp_ = 0;
+    insert_event.event_header.event_type_ = storage::EventType::InsertEvent;
+    auto insert_bytes = insert_event.Serialize();
+    binlog.insert(binlog.end(), insert_bytes.begin(), insert_bytes.end());
+
+    auto log_path = fmt::format("{}{}/{}/{}/{}/{}",
+                                TestLocalPath,
+                                collection_id,
+                                partition_id,
+                                segment_id,
+                                field_id.get(),
+                                0);
+    auto cm_w = ChunkManagerWrapper(cm);
+    cm_w.Write(log_path, binlog.data(), binlog.size());
+
+    storage::FileManagerContext ctx(field_meta, index_meta, cm, fs);
+    Config config;
+    config[milvus::index::INDEX_TYPE] = milvus::index::FMINDEX_INDEX_TYPE;
+    config[INSERT_FILES_KEY] = std::vector<std::string>{log_path};
+    index::FMIndexParams params{.sa_sample_rate = 32};
+    index::FMIndex idx(ctx, params);
+    try {
+        idx.Build(config);
+        FAIL() << "expected the build to reject null rows of a non-nullable "
+                  "field";
+    } catch (const SegcoreError& e) {
+        EXPECT_EQ(e.get_error_code(), ErrorCode::DataFormatBroken) << e.what();
+        EXPECT_NE(std::string(e.what()).find("contains 2 null rows"),
+                  std::string::npos)
+            << e.what();
+    }
 }
 
 // ---- executor path: declined ops downgrade to the scan, accepted ops agree --
