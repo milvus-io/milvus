@@ -79,7 +79,7 @@ JsonProjectedIndexArtifact::SerializeImpl(Output& sink) const {
     inner_->Serialize(sink);
 
     if constexpr (std::is_same_v<Output, storage::IndexEntryWriter>) {
-        // Certify the null-offset semantics even when no rows were invalid.
+        // V1 certifies projection validity and, for arrays, On-Demand key lookup.
         if (validity_version_ == ValidityVersion::V1) {
             sink.PutMeta(JSON_PROJECTION_VALIDITY_VERSION, nlohmann::json(1));
         }

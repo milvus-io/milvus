@@ -116,7 +116,8 @@ class ScalarBuildSessionTest : public ::testing::Test {
 
     index::IIndexReaderBasePtr
     BuildAndLoad(PreparedBuild prepared,
-                 nlohmann::json* metadata = nullptr) const {
+                 nlohmann::json* metadata = nullptr,
+                 bool* has_valid_bitset = nullptr) const {
         const auto family = prepared.request.family;
         const auto params = prepared.request.params;
         const auto context = prepared.file_manager_context;
@@ -133,6 +134,10 @@ class ScalarBuildSessionTest : public ::testing::Test {
             {stats.Files()[0].file_name}, context);
         if (metadata) {
             *metadata = source.Metadata();
+        }
+        if (has_valid_bitset) {
+            *has_valid_bitset =
+                source.Directory().HasEntry(index::BITMAP_INDEX_VALID_BITSET);
         }
         const auto resolved_family =
             index::ResolvePackedLoadFamily(family, source.Metadata(), params);
@@ -718,15 +723,43 @@ TEST_F(ScalarBuildSessionTest, TypedJsonIndexOnFieldRoot) {
     }
 }
 
-// An all-array segment must identify the writer even without null offsets.
-TEST_F(ScalarBuildSessionTest, JsonInvertedArrayValidityVersion) {
+// Every array family must certify key lookup even when all projections are valid.
+TEST_F(ScalarBuildSessionTest, JsonArrayValidityVersion) {
     std::vector<Json> documents;
-    for (const std::string raw : {R"({"a":[true,2,"x"]})", R"({"a":[]})"}) {
+    // Five distinct numbers exceed the fixture's HYBRID bitmap limit of four.
+    for (const std::string raw :
+         {R"({"a":[true,1,2,3,4,5,"x"]})", R"({"a":[]})"}) {
         documents.emplace_back(simdjson::padded_string(raw));
     }
-    for (const auto* cast : {"ARRAY_BOOL", "ARRAY_DOUBLE", "ARRAY_VARCHAR"}) {
-        SCOPED_TRACE(cast);
-        auto info = Info(DataType::JSON, index::INVERTED_INDEX_TYPE);
+    using Type = index::ScalarIndexType;
+    struct Case {
+        const char* index_type;
+        const char* cast;
+        int version;
+        Type hybrid_target = Type::NONE;
+    };
+    for (const auto& [index_type, cast, version, hybrid_target] :
+         {Case{index::INVERTED_INDEX_TYPE, "ARRAY_BOOL", 3},
+          Case{index::INVERTED_INDEX_TYPE, "ARRAY_DOUBLE", 3},
+          Case{index::INVERTED_INDEX_TYPE, "ARRAY_VARCHAR", 3},
+          Case{index::ASCENDING_SORT,
+               "ARRAY_DOUBLE",
+               kArrayHybridStlSortMinVersion},
+          Case{index::HYBRID_INDEX_TYPE, "ARRAY_BOOL", 3, Type::BITMAP},
+          Case{index::HYBRID_INDEX_TYPE, "ARRAY_DOUBLE", 3, Type::INVERTED},
+          Case{index::HYBRID_INDEX_TYPE,
+               "ARRAY_DOUBLE",
+               kArrayHybridStlSortMinVersion,
+               Type::STLSORT}}) {
+        SCOPED_TRACE(::testing::Message()
+                     << index_type << "/" << cast << "/" << version);
+        auto info = Info(DataType::JSON, index_type);
+        info.set_current_scalar_index_version(version);
+        if (version >= kArrayHybridStlSortMinVersion) {
+            auto* enable = info.add_index_params();
+            enable->set_key(index::ENABLE_ARRAY_SORT_INDEX);
+            enable->set_value("true");
+        }
         info.set_num_rows(documents.size());
         auto* param = info.add_index_params();
         param->set_key(JSON_CAST_TYPE);
@@ -739,12 +772,22 @@ TEST_F(ScalarBuildSessionTest, JsonInvertedArrayValidityVersion) {
         data->add_json_data(documents);
         info.add_insert_files(WriteBinlog(prepared.file_manager_context, data));
         nlohmann::json metadata;
-        auto reader = BuildAndLoad(
-            AdaptBuildIndexInfo(info, BuildPurpose::ScalarIndex), &metadata);
+        bool has_valid_bitset = false;
+        auto reader =
+            BuildAndLoad(AdaptBuildIndexInfo(info, BuildPurpose::ScalarIndex),
+                         &metadata,
+                         &has_valid_bitset);
         ASSERT_NE(reader, nullptr);
-        const auto& version = metadata.at("json_projection_validity_version");
-        EXPECT_TRUE(version.is_number_integer());
-        EXPECT_EQ(version, 1);
+        const auto& marker = metadata.at("json_projection_validity_version");
+        EXPECT_TRUE(marker.is_number_integer());
+        EXPECT_EQ(marker, 1);
+        if (hybrid_target != Type::NONE) {
+            EXPECT_EQ(metadata.at(index::INDEX_TYPE).get<uint8_t>(),
+                      static_cast<uint8_t>(hybrid_target));
+        }
+        if (hybrid_target == Type::BITMAP) {
+            EXPECT_TRUE(has_valid_bitset);
+        }
     }
 }
 
@@ -777,7 +820,7 @@ TEST_F(ScalarBuildSessionTest, JsonArrayBitmapPreservesProjectionValidity) {
     auto reader = BuildAndLoad(
         AdaptBuildIndexInfo(info, BuildPurpose::ScalarIndex), &metadata);
     ASSERT_NE(reader, nullptr);
-    EXPECT_FALSE(metadata.contains("json_projection_validity_version"));
+    EXPECT_EQ(metadata.at("json_projection_validity_version"), 1);
     ASSERT_EQ(metadata.at(index::INDEX_TYPE).get<uint8_t>(),
               static_cast<uint8_t>(index::ScalarIndexType::BITMAP));
     const auto* json =

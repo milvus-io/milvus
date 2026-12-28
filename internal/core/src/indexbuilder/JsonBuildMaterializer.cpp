@@ -773,9 +773,7 @@ MakeJsonBuildMaterializer(DataType value_type,
     auto inner_params =
         MakeInnerParams(family, projection.cast_type, value_type, params);
     if (projection.cast_type.data_type() == JsonCastType::DataType::ARRAY) {
-        if (family == index::families::kInverted) {
-            projection.validity_version = ProjectionValidityVersion::V1;
-        }
+        projection.validity_version = ProjectionValidityVersion::V1;
         return std::make_unique<ArrayProjectedMaterializer>(
             CreateBuilder<ArrayView>(family, inner_params, value_type),
             std::move(projection),
