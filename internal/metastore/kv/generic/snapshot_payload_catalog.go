@@ -223,8 +223,12 @@ func (kc *Catalog) SaveSnapshotCAS(ctx context.Context, expected, updated *datap
 		return kc.SaveSnapshot(ctx, updated)
 	}
 	infoKey := buildSnapshotKey(updated.GetCollectionId(), updated.GetId())
+	w := ddlrequest.PendingWrite(ctx)
 	expectedBytes, err := kc.snapshotCompareBytes(ctx, expected)
 	if err != nil {
+		if w != nil && errors.Is(err, predicates.ErrNotMet) {
+			return w.Confirm(ctx, kc.MetaKv, err)
+		}
 		return err
 	}
 	updatedBytes, err := marshalSnapshotInfo(updated)
@@ -233,24 +237,7 @@ func (kc *Catalog) SaveSnapshotCAS(ctx context.Context, expected, updated *datap
 	}
 	saves := map[string]string{infoKey: string(updatedBytes)}
 	expectedInfo := predicates.ValueEqual(infoKey, string(expectedBytes))
-	if w := ddlrequest.PendingWrite(ctx); w != nil {
-		// Legacy catalog writes may encode map entries in any order. Use
-		// the original bytes for the predicate after comparing the model.
-		if expected.GetStorageMode() != datapb.SnapshotStorageMode_SnapshotStorageModeMetaKV {
-			raw, err := kc.MetaKv.Load(ctx, infoKey)
-			if err != nil {
-				return err
-			}
-			stored := &datapb.SnapshotInfo{}
-			if err := proto.Unmarshal([]byte(raw), stored); err != nil {
-				return merr.Wrap(err, "decode legacy snapshot for pin")
-			}
-			if !proto.Equal(stored, expected) {
-				err := errors.Mark(merr.WrapErrIoFailedReason("snapshot key %s changed concurrently", infoKey), predicates.ErrNotMet)
-				return w.Confirm(ctx, kc.MetaKv, err)
-			}
-			expectedInfo = predicates.ValueEqual(infoKey, raw)
-		}
+	if w != nil {
 		// A keyed write cannot fall back to two separate saves.
 		saves[w.Key] = w.Value
 		return w.Confirm(ctx, kc.MetaKv, kc.MetaKv.MultiSaveAndRemove(ctx, saves, nil, expectedInfo, w.Guard))

@@ -96,8 +96,12 @@ partition release must finish their post-ACK work before returning success.
 A successful no-op also needs a durable answer, or a repeated drop could
 delete a replacement. These answers and post-ACK results use conditional
 MetaKV receipts. Pin changes and export job creation commit the receipt in
-the same transaction as the business record. A restore or export reservation
-identifies a source pin only. A retry still needs the final job ID.
+the same transaction as the business record. An export reservation identifies
+a source pin only. A retry still needs the final job ID. For in-cluster
+restore, the broadcast supplies the job ID and snapshot generation. The ACK
+callback pins that generation locally on each cluster using the job ID.
+Request bindings and receipts stay local to the cluster that accepted the
+request. They do not deduplicate a resubmission after a CDC switchover.
 
 New write RPCs must be classified in `internal/util/ddlrequest` and
 `TestDDLRegistry`. Check caller fan-out, any pre-broadcast side effects,

@@ -160,7 +160,6 @@ func (s *mixCoordImpl) executeDDL(ctx context.Context, op *ddlrequest.Operation,
 	if err != nil {
 		return nil, err
 	}
-	// A completed restore broadcast supersedes its earlier source pin.
 	// A tombstone alone does not prove handoff, node synchronization
 	// or the materialization of the Flush segment list.
 	postACK := op.Method == datapb.DataCoord_Flush_FullMethodName ||

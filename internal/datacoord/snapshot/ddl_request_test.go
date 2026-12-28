@@ -81,6 +81,14 @@ func TestDDLAtomicSnapshotWrites(t *testing.T) {
 
 		// Simulate a stale writer that missed the receipt. A failed guard
 		// must not publish another pin, even to the in-process cache.
+		if test.mode == datapb.SnapshotStorageMode_SnapshotStorageModeObjectStorage {
+			// A stale multi-pin legacy record fails the catalog's byte
+			// comparison before the transaction can check its receipt.
+			old := cloneSnapshotInfo(persisted)
+			old.PinIds = append(old.PinIds, pin+1)
+			old.PinExpireAtMs[pin+1] = old.GetPinExpireAtMs()[pin]
+			meta.SnapshotID2Info.Insert(test.id, old)
+		}
 		stale := fresh(test.pinKey, pinOp.Method)
 		_, _, err = meta.PinSnapshot(ddlrequest.Attach(ctx, stale), 100, test.name, 300)
 		require.Error(t, err)
@@ -100,10 +108,28 @@ func TestDDLAtomicSnapshotWrites(t *testing.T) {
 		require.Empty(t, persisted.GetPinIds())
 	}
 
+	// The restore callback uses the WAL job ID on every cluster. A retry
+	// must not create a separate client reservation or a second pin.
+	restore := fresh("0", datapb.DataCoord_RestoreSnapshot_FullMethodName)
+	for range 2 {
+		pin, count, err := meta.PinSnapshotWithID(ddlrequest.Attach(ctx, restore), 100, 12, "legacy", 0, 77)
+		require.NoError(t, err)
+		require.EqualValues(t, 77, pin)
+		require.Equal(t, 1, count)
+	}
+	verify := fresh("0", restore.Method)
+	result, err := verify.Load(ctx, store)
+	require.NoError(t, err)
+	require.Nil(t, result)
+	require.Zero(t, verify.PinID)
+	_, _, remaining, err := meta.UnpinSnapshot(ctx, 77)
+	require.NoError(t, err)
+	require.Zero(t, remaining)
+
 	// The pin and receipt committed, but confirmation timed out. Reading
 	// the matching snapshot must repair the cache without allowing the
 	// caller to start a job using an unconfirmed reservation.
-	unknown := fresh("f", datapb.DataCoord_RestoreSnapshot_FullMethodName)
+	unknown := fresh("f", datapb.DataCoord_ExportSnapshot_FullMethodName)
 	func() {
 		defer mockey.Mock((*ddlrequest.Write).Confirm).To(func(_ *ddlrequest.Write, c context.Context, _ kv.MetaKv, commitErr error) error {
 			require.NoError(t, commitErr)

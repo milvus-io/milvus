@@ -209,8 +209,8 @@ func (sm *Manager) broadcastRestoreCollection(ctx context.Context, b broadcaster
 	// the caller stopped waiting. Its callback creates the asynchronous job.
 	owned = false
 	if ddlrequest.Current(ctx) != nil {
-		// Keep the pin and reservations, but wait for durable completion
-		// on the next attempt before returning the allocated job ID.
+		// Retry the registered broadcast before reporting its job ID.
+		// The callback acquires each cluster's source pin using that ID.
 		return jobID, err
 	}
 	return jobID, nil

@@ -153,7 +153,7 @@ func (op *Operation) Save(ctx context.Context, store kv.MetaKv, reply proto.Mess
 	return w.Confirm(ctx, store, err)
 }
 
-// WithPin commits the public Pin result or a restore/export reservation in
+// WithPin commits the public Pin result or an export reservation in
 // the very transaction that adds the pin to the snapshot.
 func WithPin(ctx context.Context, snapshotID, pinID int64) (context.Context, error) {
 	op := Current(ctx)
@@ -164,7 +164,7 @@ func WithPin(ctx context.Context, snapshotID, pinID int64) (context.Context, err
 	switch op.Method {
 	case datapb.DataCoord_PinSnapshotData_FullMethodName:
 		return op.withWrite(ctx, r, &datapb.PinSnapshotDataResponse{Status: merr.Success(), PinId: pinID})
-	case datapb.DataCoord_RestoreSnapshot_FullMethodName, datapb.DataCoord_ExportSnapshot_FullMethodName:
+	case datapb.DataCoord_ExportSnapshot_FullMethodName:
 		return op.withWrite(ctx, r, nil)
 	}
 	return ctx, nil
