@@ -27,6 +27,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string>
 #include <type_traits>
 #include <utility>
@@ -485,10 +486,41 @@ class PositionedFileWriter {
                 FileWriterConfig::ALIGNMENT_MASK) == 0;
     }
 
-    // Validate the range and keep any aligned tail buffer alive through I/O.
-    struct PreparedWrite;
-    PreparedWrite
-    PrepareWrite(size_t file_offset, const void* data, size_t size) const;
+    // One batch per serial write loop. Await each write before reusing it.
+    class WriteBatch {
+     public:
+        explicit WriteBatch(PositionedFileWriter& writer) : writer_(writer) {
+        }
+
+        // Reused for assembly and direct I/O padding until the next write.
+        std::span<uint8_t>
+        Buffer(size_t size);
+
+        // The caller must already be on the blocking file worker.
+        void
+        WriteAtInline(size_t offset,
+                      std::span<const uint8_t> data,
+                      const folly::CancellationToken& token);
+
+        [[nodiscard]] folly::coro::Task<void>
+        WriteAtAsync(size_t offset,
+                     std::span<const uint8_t> data,
+                     folly::CancellationToken token);
+
+     private:
+        friend class AsyncFileWriterTestAccessor;
+
+        std::span<const uint8_t>
+        PrepareWrite(size_t offset, std::span<const uint8_t> data);
+
+        PositionedFileWriter& writer_;
+        io::WriteRateLimiter::WaitState waits_;
+        std::unique_ptr<void, decltype(&std::free)> buffer_{nullptr, std::free};
+        size_t capacity_{0};
+    };
+
+    bool
+    UsingIoUring() const;
 
     detail::FileHandle file_;
     const size_t file_size_;

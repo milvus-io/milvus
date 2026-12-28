@@ -77,16 +77,14 @@ class AsyncFileWriterTestAccessor {
         return writer.FinishAndMapAsync(false);
     }
 
-    static void
-    WriteByte(PositionedFileWriter& writer,
-              size_t offset,
-              io::WriteRateLimiter::WaitState& waits) {
-        if (AsyncFileIO::GetInstance(Backend(writer)).UsingIoUring()) {
-            folly::coro::blockingWait(
-                writer.file_.WriteAllAsync(offset, "x", 1, {}, waits));
-        } else {
-            writer.file_.WriteInline(offset, "x", 1, {}, waits);
-        }
+    static auto
+    Batch(PositionedFileWriter& writer) {
+        return PositionedFileWriter::WriteBatch(writer);
+    }
+
+    static auto&
+    Waits(PositionedFileWriter::WriteBatch& batch) {
+        return batch.waits_;
     }
 
     static void
@@ -484,14 +482,22 @@ TEST_F(FileWriterAsyncTest, BlockWritesRetainWaitBudget) {
             Path(),
             2,
             {io::Priority::LOW, AsyncFileIO::GetBackend(), Mode::BUFFERED});
-        io::WriteRateLimiter::WaitState waits{
-            io::WriteRateLimiter::MAX_EMPTY_LOOPS, 0};
+        auto batch = AsyncFileWriterTestAccessor::Batch(*writer);
+        auto& waits = AsyncFileWriterTestAccessor::Waits(batch);
+        waits.empty_loops = io::WriteRateLimiter::MAX_EMPTY_LOOPS;
+        auto write = [&](size_t offset) {
+            const uint8_t byte[] = {'x'};
+            if (AsyncFileIO::GetInstance(backend).UsingIoUring())
+                blockingWait(batch.WriteAtAsync(offset, byte, {}));
+            else
+                batch.WriteAtInline(offset, byte, {});
+        };
         limiter.Configure(100000, 81920, 327680, -1, -1, -1);
-        AsyncFileWriterTestAccessor::WriteByte(*writer, 0, waits);
+        write(0);
         EXPECT_EQ(waits.empty_loops, io::WriteRateLimiter::MAX_EMPTY_LOOPS);
         // The next miss on an empty bucket must advance and reset the budget.
         limiter.Configure(1000000, 4096, 4096, 1, 1, 1);
-        AsyncFileWriterTestAccessor::WriteByte(*writer, 1, waits);
+        write(1);
         EXPECT_EQ(waits.empty_loops, 0);
         writer->Finish();
         EXPECT_EQ(Read(), "xx");

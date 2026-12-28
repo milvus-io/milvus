@@ -495,33 +495,40 @@ SequentialFileWriter::AppendBlockAsync(const void* data, size_t size) {
     buffered_ = 0;
 }
 
-// Owns a direct-I/O bounce buffer only when the caller's bytes need padding
-// or alignment. The owning value lives through the synchronous/async write.
-struct PositionedFileWriter::PreparedWrite {
-    const void* data;
-    size_t size;
-    AlignedBuffer buffer{nullptr, std::free};
-};
+bool
+PositionedFileWriter::UsingIoUring() const {
+    return AsyncFileIO::GetInstance(file_.async_backend_).UsingIoUring();
+}
 
-PositionedFileWriter::PreparedWrite
-PositionedFileWriter::PrepareWrite(size_t file_offset,
-                                   const void* data,
-                                   size_t size) const {
-    AssertInfo(!file_.finished_, "Cannot write after Finish() has been called");
-    AssertInfo(file_.fd_ != -1, "File is not open: {}", file_.filename_);
+std::span<uint8_t>
+PositionedFileWriter::WriteBatch::Buffer(size_t size) {
+    if (size > capacity_) {
+        const auto capacity = RoundUpToAlignment(size);
+        buffer_ = AllocateAlignedBuffer(capacity);
+        capacity_ = capacity;
+    }
+    return {static_cast<uint8_t*>(buffer_.get()), size};
+}
+
+std::span<const uint8_t>
+PositionedFileWriter::WriteBatch::PrepareWrite(size_t file_offset,
+                                               std::span<const uint8_t> data) {
+    const auto size = data.size();
+    const auto& file = writer_.file_;
+    const auto file_size = writer_.file_size_;
+    AssertInfo(!file.finished_, "Cannot write after Finish() has been called");
+    AssertInfo(file.fd_ != -1, "File is not open: {}", file.filename_);
     if (size == 0) {
-        return {data, 0};
+        return {};
     }
     AssertInfo(
-        data != nullptr, "Cannot write null data to file: {}", file_.filename_);
-    AssertInfo(
-        file_offset <= file_size_ && size <= file_size_ - file_offset,
+        file_offset <= file_size && size <= file_size - file_offset,
         "Positioned write exceeds file size: offset {}, size {}, file size {}",
         file_offset,
         size,
-        file_size_);
-    if (CanWriteWithoutCopy(file_offset, data, size)) {
-        return {data, size};
+        file_size);
+    if (writer_.CanWriteWithoutCopy(file_offset, data.data(), size)) {
+        return data;
     }
 
     AssertInfo((file_offset & FileWriterConfig::ALIGNMENT_MASK) == 0,
@@ -529,7 +536,7 @@ PositionedFileWriter::PrepareWrite(size_t file_offset,
                FileWriterConfig::ALIGNMENT_BYTES,
                file_offset);
 
-    const bool is_tail = file_offset + size == file_size_;
+    const bool is_tail = file_offset + size == file_size;
     const bool aligned_size = (size & FileWriterConfig::ALIGNMENT_MASK) == 0;
     AssertInfo(aligned_size || is_tail,
                "Direct positioned write size must be {}-byte aligned unless "
@@ -537,19 +544,38 @@ PositionedFileWriter::PrepareWrite(size_t file_offset,
                FileWriterConfig::ALIGNMENT_BYTES,
                file_offset,
                size,
-               file_size_);
+               file_size);
 
     const auto write_size = RoundUpToAlignment(size);
     AssertInfo(
         write_size <= static_cast<size_t>(std::numeric_limits<off_t>::max()) -
                           file_offset,
         "Aligned positioned write exceeds off_t range");
-    auto buffer = AllocateAlignedBuffer(write_size);
-    memcpy(buffer.get(), data, size);
-    if (write_size > size) {
-        memset(static_cast<char*>(buffer.get()) + size, 0, write_size - size);
-    }
-    return {buffer.get(), write_size, std::move(buffer)};
+    auto buffer = Buffer(write_size);
+    if (data.data() != buffer.data())
+        std::memcpy(buffer.data(), data.data(), size);
+    if (write_size > size)
+        std::memset(buffer.data() + size, 0, write_size - size);
+    return buffer;
+}
+
+void
+PositionedFileWriter::WriteBatch::WriteAtInline(
+    size_t offset,
+    std::span<const uint8_t> data,
+    const folly::CancellationToken& token) {
+    const auto write = PrepareWrite(offset, data);
+    writer_.file_.WriteInline(
+        offset, write.data(), write.size(), token, waits_);
+}
+
+folly::coro::Task<void>
+PositionedFileWriter::WriteBatch::WriteAtAsync(size_t offset,
+                                               std::span<const uint8_t> data,
+                                               folly::CancellationToken token) {
+    const auto write = PrepareWrite(offset, data);
+    return writer_.file_.WriteAllAsync(
+        offset, write.data(), write.size(), std::move(token), waits_);
 }
 
 // A blocking caller may already own the only local file worker.
@@ -589,10 +615,13 @@ PositionedFileWriter::WriteAtAsync(size_t file_offset,
         ThrowInfo(ErrorCode::FollyCancel,
                   "Write to file '{}' cancelled",
                   file_.filename_);
-    const auto write = PrepareWrite(file_offset, data, size);
-    io::WriteRateLimiter::WaitState waits;
-    co_await file_.WriteAllAsync(
-        file_offset, write.data, write.size, std::move(token), waits);
+    AssertInfo(data != nullptr || size == 0,
+               "Cannot write null data to file: {}",
+               file_.filename_);
+    WriteBatch batch(*this);
+    co_await batch.WriteAtAsync(file_offset,
+                                {static_cast<const uint8_t*>(data), size},
+                                std::move(token));
 }
 
 folly::coro::Task<void>
@@ -684,47 +713,29 @@ PositionedFileWriter::WriteChunkAsync(const ChunkWritePlan& plan) {
                "Aligned chunk write exceeds off_t range");
 
     const auto token = co_await folly::coro::co_current_cancellation_token;
-    const bool uring =
-        AsyncFileIO::GetInstance(file_.async_backend_).UsingIoUring();
-    const auto capacity =
-        RoundUpToAlignment(std::min(ChunkWritePlan::kBlockBytes, file_size_));
-    auto prepare_block =
-        [&](size_t offset,
-            size_t bytes,
-            AlignedBuffer& scratch) -> std::span<const uint8_t> {
-        const auto* data = plan.ContiguousData(offset, bytes);
-        if (data && CanWriteWithoutCopy(offset, data, bytes))
+    auto prepare_block = [&](size_t offset,
+                             WriteBatch& batch) -> std::span<const uint8_t> {
+        const auto bytes =
+            std::min(ChunkWritePlan::kBlockBytes, file_size_ - offset);
+        if (const auto* data = plan.ContiguousData(offset, bytes))
             return {data, bytes};
-        if (!scratch)
-            scratch = AllocateAlignedBuffer(capacity);
-        auto* block = static_cast<uint8_t*>(scratch.get());
-        plan.CopyTo(offset, {block, bytes});
-        // Only the last block can need padding. Reuse this worker's aligned block.
-        const auto size =
-            file_.use_direct_io_ ? RoundUpToAlignment(bytes) : bytes;
-        if (size > bytes)
-            std::memset(block + bytes, 0, size - bytes);
-        return {block, size};
+        auto block = batch.Buffer(bytes);
+        plan.CopyTo(offset, block);
+        return block;
     };
+    const bool uring = UsingIoUring();
     if (!uring || file_size_ <= ChunkWritePlan::kBlockBytes) {
-        AlignedBuffer scratch(nullptr, std::free);
-        io::WriteRateLimiter::WaitState waits;
+        WriteBatch batch(*this);
         for (size_t offset = 0; offset < file_size_;) {
             if (token.isCancellationRequested()) {
                 ThrowInfo(ErrorCode::FollyCancel, "Chunk plan write cancelled");
             }
-            const auto bytes =
-                std::min(ChunkWritePlan::kBlockBytes, file_size_ - offset);
-            const auto write = prepare_block(offset, bytes, scratch);
-            if (uring) {
-                co_await file_.WriteAllAsync(
-                    offset, write.data(), write.size(), token, waits);
-            } else {
-                // The finalizer may occupy the only local file worker.
-                file_.WriteInline(
-                    offset, write.data(), write.size(), token, waits);
-            }
-            offset += bytes;
+            const auto block = prepare_block(offset, batch);
+            if (uring)
+                co_await batch.WriteAtAsync(offset, block, token);
+            else
+                batch.WriteAtInline(offset, block, token);
+            offset += block.size();
         }
     } else {
         // A worker reuses its own buffer only after its previous write drains.
@@ -734,8 +745,7 @@ PositionedFileWriter::WriteChunkAsync(const ChunkWritePlan& plan) {
         const auto write_token =
             folly::cancellation_token_merge(token, failure.getToken());
         auto worker = [&]() -> folly::coro::Task<void> {
-            AlignedBuffer scratch(nullptr, std::free);
-            io::WriteRateLimiter::WaitState waits;
+            WriteBatch batch(*this);
             try {
                 while (!write_token.isCancellationRequested()) {
                     const auto offset = next.fetch_add(
@@ -743,11 +753,8 @@ PositionedFileWriter::WriteChunkAsync(const ChunkWritePlan& plan) {
                     if (offset >= file_size_) {
                         co_return;
                     }
-                    const auto bytes = std::min(ChunkWritePlan::kBlockBytes,
-                                                file_size_ - offset);
-                    const auto write = prepare_block(offset, bytes, scratch);
-                    co_await file_.WriteAllAsync(
-                        offset, write.data(), write.size(), write_token, waits);
+                    co_await batch.WriteAtAsync(
+                        offset, prepare_block(offset, batch), write_token);
                 }
             } catch (...) {
                 failure.requestCancellation();
