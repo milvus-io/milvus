@@ -357,17 +357,24 @@ TEST_F(SealedIndexLoaderTest, MarisaCreatesIndexBeforeLoadingRequestStorage) {
 // Only a persisted integer version of 1 proves compatibility, regardless of request parameters.
 TEST(JsonProjectionValidityTest, OnlyVersionOneIsCompatible) {
     using namespace index::families;
-    for (const auto* family : {kInverted, kNgram}) {
-        SCOPED_TRACE(family);
+    struct Case {
+        std::string_view requested;
+        std::string_view resolved;
+    };
+    for (const auto& [requested, resolved] : {Case{kInverted, kInverted},
+                                              Case{kSort, kSort},
+                                              Case{kHybrid, kInverted},
+                                              Case{kHybrid, kSort},
+                                              Case{kHybrid, kBitmap},
+                                              Case{kNgram, kNgram}}) {
+        SCOPED_TRACE(::testing::Message() << requested << "/" << resolved);
         const Config params{
             {"field_type", DataType::JSON},
-            {JSON_CAST_TYPE,
-             std::string_view(family) == kInverted ? "ARRAY_DOUBLE"
-                                                   : "VARCHAR"},
+            {JSON_CAST_TYPE, requested == kNgram ? "VARCHAR" : "ARRAY_DOUBLE"},
             {index::JSON_PROJECTION_VALIDITY_VERSION, 1}};
         auto is_incompatible = [&](const nlohmann::json* metadata) {
             return index::HasIncompatibleJsonProjectionValidity(
-                family, family, params, metadata, false);
+                requested, resolved, params, metadata, resolved == kBitmap);
         };
         EXPECT_TRUE(is_incompatible(nullptr));
         auto metadata = nlohmann::json::object();
@@ -389,25 +396,31 @@ TEST(JsonProjectionValidityTest, OnlyVersionOneIsCompatible) {
     }
 }
 
-// HYBRID array projections need a validity bitset for BITMAP but no version marker for INVERTED.
-TEST(JsonProjectionValidityTest, DistinguishRequestedAndResolvedFamilies) {
+// A missing BITMAP validity entry disqualifies even V1 and must not hide malformed metadata.
+TEST(JsonProjectionValidityTest, ArrayBitmapRequiresExplicitValidity) {
     using namespace index::families;
-    Config params{{"field_type", DataType::JSON},
-                  {JSON_CAST_TYPE, "ARRAY_DOUBLE"}};
-    const nlohmann::json metadata{{index::JSON_PROJECTION_VALIDITY_VERSION, 1}};
-    for (const auto* source :
-         {static_cast<const nlohmann::json*>(nullptr), &metadata}) {
-        for (bool present : {false, true}) {
-            EXPECT_EQ(index::HasIncompatibleJsonProjectionValidity(
-                          kHybrid, kBitmap, params, source, present),
-                      !present);
-        }
-    }
-    EXPECT_FALSE(index::HasIncompatibleJsonProjectionValidity(
-        kHybrid, kInverted, params, nullptr, false));
-    params[JSON_CAST_TYPE] = "DOUBLE";
+    const Config params{{"field_type", DataType::JSON},
+                        {JSON_CAST_TYPE, "ARRAY_DOUBLE"}};
+    nlohmann::json metadata{{index::JSON_PROJECTION_VALIDITY_VERSION, 1}};
+    EXPECT_TRUE(index::HasIncompatibleJsonProjectionValidity(
+        kHybrid, kBitmap, params, &metadata, false));
+    metadata[index::JSON_PROJECTION_VALIDITY_VERSION] = "1";
+    EXPECT_THROW(index::HasIncompatibleJsonProjectionValidity(
+                     kHybrid, kBitmap, params, &metadata, false),
+                 SegcoreError);
+}
+
+// Scalar JSON predicates and native fields do not require the array lookup marker.
+TEST(JsonProjectionValidityTest, UnaffectedProjectionsRemainEligible) {
+    using namespace index::families;
+    Config params{{"field_type", DataType::JSON}, {JSON_CAST_TYPE, "DOUBLE"}};
     EXPECT_FALSE(index::HasIncompatibleJsonProjectionValidity(
         kInverted, kInverted, params, nullptr, false));
+    EXPECT_FALSE(index::HasIncompatibleJsonProjectionValidity(
+        kSort, kSort, params, nullptr, false));
+    params[JSON_CAST_TYPE] = "VARCHAR";
+    EXPECT_FALSE(index::HasIncompatibleJsonProjectionValidity(
+        kHybrid, kBitmap, params, nullptr, false));
     params["field_type"] = DataType::ARRAY;
     EXPECT_FALSE(index::HasIncompatibleJsonProjectionValidity(
         kHybrid, kBitmap, params, nullptr, false));

@@ -522,13 +522,8 @@ HasIncompatibleJsonProjectionValidity(std::string_view requested_family,
         return false;
     }
     const bool array = IsJsonArrayProjection(params);
-    if (array && resolved_family == families::kBitmap) {
-        // Postings cannot distinguish empty arrays from invalid projections.
-        return !has_valid_bitset;
-    }
-    // HYBRID already required arrays when delegating to INVERTED.
-    if (!(array && requested_family == families::kInverted) &&
-        requested_family != families::kNgram) {
+    // Even a complete validity bitmap cannot prove which escaped key was indexed.
+    if (!array && requested_family != families::kNgram) {
         return false;
     }
     if (!packed_metadata ||
@@ -543,7 +538,9 @@ HasIncompatibleJsonProjectionValidity(std::string_view requested_family,
                   "invalid JSON projection validity version: {}",
                   version.dump());
     }
-    return version.get<uint64_t>() != 1;
+    // BITMAP postings alone cannot distinguish empty arrays from invalid rows.
+    return version.get<uint64_t>() != 1 ||
+           (array && resolved_family == families::kBitmap && !has_valid_bitset);
 }
 
 bool
