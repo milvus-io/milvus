@@ -291,10 +291,8 @@ PhyFilterBitsNode::GetOutput() {
     if (query_context_->offset_predicate != nullptr) {
         // Leave the visibility mask to the normal MVCC operator.
         num_processed_rows_ = need_process_rows_;
-        return std::make_shared<RowVector>(
-            std::vector<VectorPtr>{std::make_shared<ColumnVector>(
-                TargetBitmap(need_process_rows_),
-                TargetBitmap(need_process_rows_, true))});
+        return MakeLazyBitmapOutput(
+            LazyBitmap::MakeAllZero(need_process_rows_));
     }
     tracer::AutoSpan span(
         "PhyFilterBitsNode::Execute", tracer::GetRootSpan(), true);
@@ -403,8 +401,8 @@ PhyFilterBitsNode::GetOutput() {
                    "PhyFilterBitsNode result should be bitmap ColumnVector");
 
         auto col_vec_size = col_vec->size();
-        TargetBitmapView view(col_vec->GetRawData(), col_vec_size);
         ConvertPredicateToFilteredBitset(*col_vec);
+        auto* data = col_vec->MutableRawData();
         num_processed_rows_ = col_vec_size;
 
         AssertInfo(col_vec_size == need_process_rows_,
@@ -419,7 +417,8 @@ PhyFilterBitsNode::GetOutput() {
                     query_context_->get_read_snapshot().get(),
                     *expr_cache_key_);
                 ExprResCacheManager::Value v;
-                v.result = std::make_shared<TargetBitmap>(view);
+                v.result = std::make_shared<TargetBitmap>(
+                    TargetBitmapView(data, col_vec_size));
                 v.valid_result =
                     std::make_shared<TargetBitmap>(col_vec_size, true);
                 v.active_count = need_process_rows_;
@@ -430,7 +429,7 @@ PhyFilterBitsNode::GetOutput() {
         // The expression result now holds exclusion bits. Hand them on
         // without a copy; the LazyBitmap keeps the result vector alive.
         auto output = MakeLazyBitmapOutput(
-            LazyBitmap::Borrow(col_vec, col_vec->GetRawData(), col_vec_size));
+            LazyBitmap::Borrow(col_vec, data, col_vec_size));
         results_[0].reset();
 
         record_evaluation(output);
@@ -485,7 +484,7 @@ PhyFilterBitsNode::GetOutput() {
 
     // Cache write: clone bitset into ExprResCacheManager — Stage 1 of two-stage
     // search. Must clone before move since Stage 1 still owns the bitset for
-    // the ColumnVector return value below.
+    // the LazyBitmap return value below.
     if (can_use_cache) {
         RunExprCacheBestEffort([&]() {
             auto key = ExprCacheHelper::MakeKey(

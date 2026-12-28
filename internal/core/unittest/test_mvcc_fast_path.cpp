@@ -53,7 +53,8 @@ class MvccFastPathTest : public ::testing::Test {
 
     // Helper: create sealed segment with some rows deleted
     SegmentSealedSPtr
-    CreateSealedSegmentWithDeletes(int64_t num_deletes) {
+    CreateSealedSegmentWithDeletes(int64_t num_deletes,
+                                   Timestamp delete_timestamp = 10) {
         auto raw_data = DataGen(schema_, N_);
         auto segment = CreateSealedWithFieldDataLoaded(schema_, raw_data);
 
@@ -63,7 +64,7 @@ class MvccFastPathTest : public ::testing::Test {
         }
         auto ids = std::make_unique<IdArray>();
         ids->mutable_int_id()->mutable_data()->Add(pks.begin(), pks.end());
-        std::vector<Timestamp> timestamps(num_deletes, 10);
+        std::vector<Timestamp> timestamps(num_deletes, delete_timestamp);
 
         LoadDeletedRecordInfo info = {
             timestamps.data(), ids.get(), num_deletes};
@@ -165,6 +166,21 @@ TEST_F(MvccFastPathTest, Level2_SealedWithDeletes_DeleteMaskOnly) {
         << "Level 2: delete records exist, bitmap must be real";
     EXPECT_GT(col->bitmap().count(), 0)
         << "Level 2: bitmap should have deleted rows marked";
+}
+
+TEST_F(MvccFastPathTest, DeletesAfterQueryKeepAllRowsVisible) {
+    constexpr Timestamp query_ts = 10000;
+    auto segment = CreateSealedSegmentWithDeletes(5, query_ts + 1);
+    ASSERT_TRUE(segment->has_delete_records());
+    ASSERT_LE(segment->get_max_timestamp(), query_ts);
+
+    auto result = RunMvccPlan(segment.get(), /*collection_ttl=*/0, query_ts);
+    EXPECT_EQ(result.num_rows, N_);
+    EXPECT_TRUE(result.all_rows_visible);
+    auto col = TryGetLazyBitmapVector(result.output);
+    ASSERT_NE(col, nullptr);
+    EXPECT_TRUE(col->bitmap().IsMaterialized());
+    EXPECT_TRUE(col->bitmap().none());
 }
 
 // ---------------------------------------------------------------------------

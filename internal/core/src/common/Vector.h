@@ -657,6 +657,16 @@ class RowVector : public BaseVector {
         }
     }
 
+    RowVector(std::vector<VectorPtr> children, size_t length)
+        : BaseVector(DataType::ROW, length),
+          children_values_(std::move(children)) {
+        for (const auto& child : children_values_) {
+            AssertInfo(child && child->size() == length,
+                       "RowVector children must have {} rows",
+                       length);
+        }
+    }
+
     RowVector(const RowTypePtr& rowType,
               size_t size,
               std::optional<size_t> nullCount = std::nullopt)
@@ -693,9 +703,7 @@ class RowVector : public BaseVector {
         for (const auto& child : children_values_) {
             children.emplace_back(child->cloneEmpty(size));
         }
-        auto result = std::make_shared<RowVector>(std::move(children));
-        result->resize(size);
-        return result;
+        return std::make_shared<RowVector>(std::move(children), size);
     }
 
  private:

@@ -16,6 +16,7 @@
 
 #include <gtest/gtest.h>
 #include <memory>
+#include <type_traits>
 #include <utility>
 
 #include "common/LazyBitmap.h"
@@ -23,6 +24,9 @@
 #include "common/Vector.h"
 
 using namespace milvus;
+
+static_assert(!std::is_copy_constructible_v<LazyBitmap>);
+static_assert(!std::is_copy_assignable_v<LazyBitmap>);
 
 TEST(LazyBitmapTest, AllZeroAnswersWithoutStorage) {
     auto mask = LazyBitmap::MakeAllZero(1000);
@@ -69,21 +73,40 @@ TEST(LazyBitmapTest, OwnsBitmap) {
 
     // Storage follows the bitmap when it moves.
     LazyBitmap moved(std::move(mask));
+    EXPECT_EQ(mask.size(), 0);
+    EXPECT_FALSE(mask.IsMaterialized());
     EXPECT_EQ(moved.count(), 70);
+
+    mask = std::move(moved);
+    EXPECT_EQ(moved.size(), 0);
+    EXPECT_FALSE(moved.IsMaterialized());
+    EXPECT_EQ(mask.count(), 70);
 }
 
 TEST(LazyBitmapTest, BorrowKeepsOwnerAlive) {
     auto column =
         std::make_shared<ColumnVector>(TargetBitmap(64), TargetBitmap(64));
-    TargetBitmapView(column->GetRawData(), 64).set(3);
+    TargetBitmapView(column->MutableRawData(), 64).set(3);
     std::weak_ptr<ColumnVector> weak = column;
 
     auto mask =
-        LazyBitmap::Borrow(column, column->GetRawData(), column->size());
+        LazyBitmap::Borrow(column, column->MutableRawData(), column->size());
     column.reset();
     EXPECT_FALSE(weak.expired());
     EXPECT_EQ(mask.count(), 1);
     EXPECT_TRUE(mask.Materialize()[3]);
+
+    LazyBitmap destination(TargetBitmap(32, true));
+    destination = std::move(mask);
+    EXPECT_FALSE(mask.IsMaterialized());
+    EXPECT_EQ(mask.size(), 0);
+    EXPECT_FALSE(weak.expired());
+    EXPECT_TRUE(destination.Materialize()[3]);
+
+    destination = LazyBitmap::MakeAllZero(12);
+    EXPECT_TRUE(weak.expired());
+    EXPECT_EQ(destination.size(), 12);
+    EXPECT_FALSE(destination.IsMaterialized());
 }
 
 TEST(LazyBitmapTest, VectorCarriesMaskInRowVector) {
@@ -96,6 +119,17 @@ TEST(LazyBitmapTest, VectorCarriesMaskInRowVector) {
     auto column =
         std::make_shared<ColumnVector>(DataType::INT64, 4, std::nullopt);
     EXPECT_EQ(TryGetLazyBitmapVector(column), nullptr);
+}
+
+TEST(LazyBitmapTest, CloneEmptyRowWithFixedSizeMask) {
+    auto row = MakeLazyBitmapOutput(LazyBitmap(TargetBitmap(64, true)));
+    auto clone = row->cloneEmpty(8);
+    ASSERT_EQ(clone->size(), 8);
+    auto child = TryGetLazyBitmapVector(clone);
+    ASSERT_NE(child, nullptr);
+    EXPECT_EQ(child->bitmap().size(), 8);
+    EXPECT_FALSE(child->bitmap().IsMaterialized());
+    EXPECT_EQ(GetLazyBitmapVector(row)->bitmap().count(), 64);
 }
 
 TEST(LazyBitmapTest, RowResizeRejectsFixedSizeMask) {

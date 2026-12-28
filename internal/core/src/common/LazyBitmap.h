@@ -50,15 +50,35 @@ class LazyBitmap {
         return LazyBitmap(size);
     }
 
-    // Takes ownership of `bits`.
-    explicit LazyBitmap(TargetBitmap&& bits) : size_(bits.size()) {
-        auto owned = std::make_shared<TargetBitmap>(std::move(bits));
-        data_ = owned->data();
-        owner_ = std::move(owned);
+    LazyBitmap(const LazyBitmap&) = delete;
+    LazyBitmap&
+    operator=(const LazyBitmap&) = delete;
+
+    LazyBitmap(LazyBitmap&& other) noexcept
+        : size_(std::exchange(other.size_, 0)),
+          data_(std::exchange(other.data_, nullptr)),
+          owned_(std::move(other.owned_)),
+          owner_(std::move(other.owner_)) {
     }
 
-    // Wraps `size` bits at `data` that live inside `owner` (for example the
-    // bitmap of an expression result), without copying them.
+    LazyBitmap&
+    operator=(LazyBitmap&& other) noexcept {
+        if (this != &other) {
+            size_ = std::exchange(other.size_, 0);
+            data_ = std::exchange(other.data_, nullptr);
+            owned_ = std::move(other.owned_);
+            owner_ = std::move(other.owner_);
+        }
+        return *this;
+    }
+
+    // Takes ownership of the bitmap and its backing buffer.
+    explicit LazyBitmap(TargetBitmap&& bits)
+        : size_(bits.size()), data_(bits.data()), owned_(std::move(bits)) {
+    }
+
+    // The owner keeps data alive. The buffer must be exclusively writable
+    // for the lifetime of the mask. Never borrow a shared immutable posting.
     static LazyBitmap
     Borrow(std::shared_ptr<const void> owner, void* data, size_t size) {
         AssertInfo(data != nullptr || size == 0,
@@ -113,9 +133,8 @@ class LazyBitmap {
     TargetBitmapView
     Materialize() {
         if (data_ == nullptr && size_ > 0) {
-            auto owned = std::make_shared<TargetBitmap>(size_);
-            data_ = owned->data();
-            owner_ = std::move(owned);
+            owned_ = TargetBitmap(size_);
+            data_ = owned_.data();
         }
         return view();
     }
@@ -132,7 +151,8 @@ class LazyBitmap {
     size_t size_;
     // Null while the bitmap is all zero.
     void* data_{nullptr};
-    // Keeps the storage behind data_ alive.
+    TargetBitmap owned_;
+    // Only borrowed buffers need an external owner.
     std::shared_ptr<const void> owner_;
 };
 

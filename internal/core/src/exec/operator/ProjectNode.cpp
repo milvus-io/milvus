@@ -147,14 +147,13 @@ PhyProjectNode::GetOutput() {
     // segments (OffsetOrderedMap), which would undercount rows with duplicate
     // PKs.
     if (fields_to_project_.empty()) {
-        auto valid_count = static_cast<int64_t>(mask.size() - mask.count());
+        auto valid_count = mask.size() - mask.count();
         is_finished_ = true;
         if (valid_count == 0) {
             return nullptr;
         }
-        auto row_vector = std::make_shared<RowVector>(std::vector<VectorPtr>{});
-        row_vector->resize(valid_count);
-        return row_vector;
+        return std::make_shared<RowVector>(std::vector<VectorPtr>{},
+                                           valid_count);
     }
 
     TargetBitmapView raw_data_view = mask.Materialize();
