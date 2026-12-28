@@ -32,10 +32,8 @@ type QueryRuntime struct {
 	partitionScopes map[uint64][]int64 // immutable scopes retained for serving views
 	indexVersion    uint64             // load-info identity, not an ordered version
 
-	latestAdvance     qviews.DataVersion
-	hasAdvance        bool
-	pendingAdvance    qviews.DataVersion
-	hasPendingAdvance bool
+	latestAdvance qviews.DataVersion
+	hasAdvance    bool
 
 	prepareView func(context.Context, int64) error
 	closed      chan struct{}
@@ -191,6 +189,8 @@ func (r *QueryRuntime) Advance(oldestDataVersion qviews.DataVersion) {
 	if r == nil {
 		return
 	}
+	r.applyMu.Lock()
+	defer r.applyMu.Unlock()
 	r.mu.Lock()
 	if r.state == queryRuntimeClosed {
 		r.mu.Unlock()
@@ -202,14 +202,10 @@ func (r *QueryRuntime) Advance(oldestDataVersion qviews.DataVersion) {
 	}
 	r.latestAdvance = oldestDataVersion
 	r.hasAdvance = true
-	if r.state == queryRuntimeReady {
-		r.pendingAdvance = oldestDataVersion
-		r.hasPendingAdvance = true
-	}
-	drain := r.markDrainScheduledLocked()
+	ready := r.state == queryRuntimeReady
 	r.mu.Unlock()
-	if drain {
-		r.submitDrain()
+	if ready {
+		r.advanceModules(oldestDataVersion)
 	}
 }
 
@@ -313,9 +309,6 @@ func (r *QueryRuntime) BeforeRelease(ctx context.Context, version qviews.DataVer
 		}
 		return result == nil
 	})
-	if result != nil && r.ctx.Err() != nil {
-		return r.tryClose()
-	}
 	return result
 }
 
@@ -370,7 +363,6 @@ func (r *QueryRuntime) stop() []*viewResources {
 		close(r.closed)
 		r.cancel()
 		r.pending = nil
-		r.hasPendingAdvance = false
 		r.drainScheduled = false
 		r.cond.Broadcast()
 	}
@@ -426,7 +418,7 @@ func (r *QueryRuntime) takeInitialBatch() []walview.VChannelResourceEvent {
 }
 
 func (r *QueryRuntime) markDrainScheduledLocked() bool {
-	if r.state != queryRuntimeReady || (len(r.pending) == 0 && !r.hasPendingAdvance) || r.drainScheduled {
+	if r.state != queryRuntimeReady || len(r.pending) == 0 || r.drainScheduled {
 		return false
 	}
 	r.drainScheduled = true
@@ -442,70 +434,40 @@ func (r *QueryRuntime) submitDrain() {
 
 func (r *QueryRuntime) drainReady() {
 	for {
-		batch, advance, hasAdvance, ok := r.takeDrainBatch()
+		batch, ok := r.takeDrainBatch()
 		if !ok {
 			return
 		}
 		// Ready resources may already be visible to queries. Keep live application
-		// independent of preparation cancellation, cancel only when the runtime
-		// itself is closing, and fail critically on non-shutdown errors: an event
-		// may have partially mutated multiple modules.
-		if len(batch) > 0 {
-			if err := r.applyBatch(r.ctx, batch); err != nil {
-				if r.ctx.Err() != nil {
-					return
-				}
-				panic(merr.Wrap(err, "failed to apply live event to ready query runtime"))
-			}
-		}
-		if hasAdvance {
-			r.applyAdvance(advance)
+		// independent of preparation cancellation, and fail critically on error:
+		// an event may have partially mutated multiple modules.
+		if err := r.applyBatch(context.Background(), batch); err != nil {
+			panic(merr.Wrap(err, "failed to apply live event to ready query runtime"))
 		}
 	}
 }
 
-func (r *QueryRuntime) applyAdvance(oldestDataVersion qviews.DataVersion) {
-	r.applyMu.Lock()
-	defer r.applyMu.Unlock()
-	r.mu.Lock()
-	if r.state == queryRuntimeClosed {
-		r.mu.Unlock()
-		return
-	}
-	r.mu.Unlock()
-	r.advanceModules(oldestDataVersion)
-}
-
-func (r *QueryRuntime) takeDrainBatch() ([]walview.VChannelResourceEvent, qviews.DataVersion, bool, bool) {
+func (r *QueryRuntime) takeDrainBatch() ([]walview.VChannelResourceEvent, bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.state == queryRuntimeClosed || (len(r.pending) == 0 && !r.hasPendingAdvance) {
+	if r.state == queryRuntimeClosed || len(r.pending) == 0 {
 		r.drainScheduled = false
 		r.cond.Broadcast()
-		return nil, qviews.DataVersion{}, false, false
+		return nil, false
 	}
-	r.drainScheduled = true
 	batch := r.pending
 	r.pending = nil
-	advance, hasAdvance := r.pendingAdvance, r.hasPendingAdvance
-	r.hasPendingAdvance = false
 	r.cond.Broadcast()
-	return batch, advance, hasAdvance, true
+	return batch, true
 }
 
 func (r *QueryRuntime) applyBatch(ctx context.Context, batch []walview.VChannelResourceEvent) error {
 	r.applyMu.Lock()
 	defer r.applyMu.Unlock()
-	if err := ctx.Err(); err != nil {
-		return err
-	}
 	r.mu.Lock()
 	modules := append([]QueryRuntimeModule(nil), r.modules...)
 	r.mu.Unlock()
 	for _, event := range batch {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
 		if event.Barrier != nil {
 			event.Barrier()
 			continue

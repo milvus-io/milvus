@@ -49,10 +49,6 @@ type Manager struct {
 	chunkManager           storage.ChunkManager
 	partitionStats         map[partitionStatsKey]*partitionStatsResource
 	mu                     sync.Mutex
-	// Serializes Advance delivery outside Manager.mu so watermark delivery stays
-	// strictly ordered without blocking Release, Close, or ObserveEvent.
-	advanceMu      sync.Mutex
-	pendingAdvance []pendingRuntimeAdvance
 	// Detached builds must stop before their resources can be closed.
 	releasing sync.WaitGroup
 
@@ -61,19 +57,13 @@ type Manager struct {
 	dispatcher       *Dispatcher
 	loadInfoProvider LoadInfoProvider
 
-	refs     map[qviews.QueryViewKey]queryViewRef
-	runtime  *QueryRuntime
-	task     *scheduledBuild
-	err      error
-	stopping bool
-	closed   bool
+	refs    map[qviews.QueryViewKey]queryViewRef
+	runtime *QueryRuntime
+	task    *scheduledBuild
+	err     error
+	closed  bool
 	// Admission watermark, distinct from the minimum retained reclamation version.
 	latestDataVersion qviews.DataVersion
-}
-
-type pendingRuntimeAdvance struct {
-	runtime *QueryRuntime
-	version qviews.DataVersion
 }
 
 type queryViewRef struct {
@@ -187,26 +177,18 @@ func (m *Manager) TryBuildLocked(build ViewBuilder) {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.closed || m.stopping || m.err != nil || len(m.refs) == 0 || m.runtime != nil || m.task != nil {
+	if m.closed || m.err != nil || len(m.refs) == 0 || m.runtime != nil || m.task != nil {
 		return
 	}
 	m.startBuildLocked(m.oldestQueryViewLocked().meta, build)
 }
 
 func (m *Manager) Release(req snview.ReleaseResource) {
-	m.BeginRelease(req)()
-}
-
-// BeginRelease removes the view reference under Manager.mu and returns a
-// finalizer that flushes monotonic watermark advances and schedules cleanup
-// outside Manager.mu and any caller-held locks.
-func (m *Manager) BeginRelease(req snview.ReleaseResource) func() {
 	var runtime *QueryRuntime
 	var task *scheduledBuild
 	var advanceRuntime *QueryRuntime
 	var advance qviews.DataVersion
 	var hasAdvance bool
-	var queuedAdvance bool
 	var resources *viewResources
 
 	m.mu.Lock()
@@ -241,68 +223,38 @@ func (m *Manager) BeginRelease(req snview.ReleaseResource) func() {
 	if runtime != nil || task != nil {
 		m.releasing.Add(1)
 	}
-	// Keep reference removal and watermark ordering coupled under m.mu, while
-	// flushing Advance outside m.mu. BeforeRelease may read object storage and
-	// remains outside this lock as well.
-	if hasAdvance && advanceRuntime != nil && !m.stopping {
-		m.pendingAdvance = append(m.pendingAdvance, pendingRuntimeAdvance{
-			runtime: advanceRuntime,
-			version: advance,
-		})
-		queuedAdvance = true
+	// Keep reference removal and watermark delivery ordered across replicas.
+	// BeforeRelease may read object storage and remains outside this lock.
+	if hasAdvance && advanceRuntime != nil {
+		advanceRuntime.Advance(advance)
 	}
 	m.mu.Unlock()
-
-	return func() {
-		if queuedAdvance {
-			m.flushAdvances()
-		}
-		cancelTask(task)
-		if runtime != nil {
-			runtime.stop()
-		}
-		if task != nil {
-			// Release can run under the shard/owner lock. Neither that caller nor
-			// a scheduler worker may wait for a build that needs the same lock/worker.
-			go func() {
-				defer m.releasing.Done()
-				_, _ = task.Result()
-				runtime.Close()
-				m.submitCallback(req.OnDropped)
-			}()
-			return
-		}
-		if runtime != nil {
-			m.scheduler.Submit(resourceReleaseTask{runtime: runtime, resources: resources, closeRuntime: true, onDropped: func() {
-				defer m.releasing.Done()
-				if req.OnDropped != nil {
-					req.OnDropped()
-				}
-			}}, nodescheduler.WithPriority(5))
-		} else if hasAdvance && advanceRuntime != nil {
-			m.scheduler.Submit(resourceReleaseTask{runtime: advanceRuntime, resources: resources, version: advance, onDropped: req.OnDropped}, nodescheduler.WithPriority(5))
-		} else {
-			m.submitCallback(req.OnDropped)
-		}
+	cancelTask(task)
+	if runtime != nil {
+		runtime.stop()
 	}
-}
-
-func (m *Manager) flushAdvances() {
-	m.advanceMu.Lock()
-	defer m.advanceMu.Unlock()
-	for {
-		m.mu.Lock()
-		if len(m.pendingAdvance) == 0 {
-			m.mu.Unlock()
-			return
-		}
-		next := m.pendingAdvance[0]
-		m.pendingAdvance = m.pendingAdvance[1:]
-		if len(m.pendingAdvance) == 0 {
-			m.pendingAdvance = nil
-		}
-		m.mu.Unlock()
-		next.runtime.Advance(next.version)
+	if task != nil {
+		// Release can run under the shard/owner lock. Neither that caller nor
+		// a scheduler worker may wait for a build that needs the same lock/worker.
+		go func() {
+			defer m.releasing.Done()
+			_, _ = task.Result()
+			runtime.Close()
+			m.submitCallback(req.OnDropped)
+		}()
+		return
+	}
+	if runtime != nil {
+		m.scheduler.Submit(resourceReleaseTask{runtime: runtime, resources: resources, closeRuntime: true, onDropped: func() {
+			defer m.releasing.Done()
+			if req.OnDropped != nil {
+				req.OnDropped()
+			}
+		}}, nodescheduler.WithPriority(5))
+	} else if hasAdvance && advanceRuntime != nil {
+		m.scheduler.Submit(resourceReleaseTask{runtime: advanceRuntime, resources: resources, version: advance, onDropped: req.OnDropped}, nodescheduler.WithPriority(5))
+	} else {
+		m.submitCallback(req.OnDropped)
 	}
 }
 
@@ -363,31 +315,12 @@ func (m *Manager) OldestDataVersion() (qviews.DataVersion, bool) {
 	return minQueryViewDataVersion(m.refs)
 }
 
-// Stop cancels active runtime builds and live event application before
-// synchronous handoff view releases run, without waiting on runtime close.
-func (m *Manager) Stop() {
-	if m == nil {
-		return
-	}
-	m.mu.Lock()
-	m.stopping = true
-	runtime, task := m.runtime, m.task
-	m.pendingAdvance = nil
-	m.mu.Unlock()
-
-	cancelTask(task)
-	if runtime != nil {
-		runtime.stop()
-	}
-}
-
 func (m *Manager) Close() {
 	if m == nil {
 		return
 	}
 	m.mu.Lock()
 	m.closed = true
-	m.stopping = true
 	runtime, task := m.takeRuntimeLocked()
 	for _, ref := range m.refs {
 		m.releasePartitionStatsLocked(ref.statsResources)
@@ -448,7 +381,7 @@ func (m *Manager) startBuildLocked(meta *viewpb.QueryViewMeta, build ViewBuilder
 			install := func(captured walview.VChannelWALView) {
 				m.mu.Lock()
 				defer m.mu.Unlock()
-				if m.closed || m.stopping || m.task == nil || m.task.task != task || len(m.refs) == 0 {
+				if m.closed || m.task == nil || m.task.task != task || len(m.refs) == 0 {
 					captureErr = context.Canceled
 					return
 				}
@@ -578,7 +511,6 @@ func (m *Manager) finishBuild(task *scheduledBuild) {
 	runtime, err := task.task.Result()
 	var unrecoverable []func()
 	var failedRuntime *QueryRuntime
-	var stopRuntime *QueryRuntime
 	m.mu.Lock()
 	if m.task != task {
 		m.mu.Unlock()
@@ -602,9 +534,6 @@ func (m *Manager) finishBuild(task *scheduledBuild) {
 			m.refs[key] = ref
 			m.submitReadyLocked(key, ref)
 		}
-		if m.stopping {
-			stopRuntime = runtime
-		}
 	}
 	if len(m.refs) == 0 {
 		runtime, task = m.takeRuntimeLocked()
@@ -614,9 +543,6 @@ func (m *Manager) finishBuild(task *scheduledBuild) {
 	m.mu.Unlock()
 
 	cancelTask(task)
-	if stopRuntime != nil {
-		stopRuntime.stop()
-	}
 	runtime.Close()
 	failedRuntime.Close()
 	for _, callback := range unrecoverable {
@@ -793,7 +719,6 @@ func (m *Manager) takeRuntimeLocked() (*QueryRuntime, *scheduledBuild) {
 	m.runtime = nil
 	m.task = nil
 	m.err = nil
-	m.pendingAdvance = nil
 	return runtime, task
 }
 

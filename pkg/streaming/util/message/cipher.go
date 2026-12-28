@@ -258,21 +258,6 @@ func isKmsKeyInvalidError(err error) bool {
 	return errors.Is(err, ErrKmsKeyInvalid) || strings.Contains(err.Error(), "kms key invalid")
 }
 
-// retryableDecryptorError wraps any GetDecryptor failure returned by
-// TryDecryptPayload so callers (e.g. dispatchers) always treat GetDecryptor
-// failures as retryable instead of panicking.
-type retryableDecryptorError struct {
-	err error
-}
-
-func (e *retryableDecryptorError) Error() string {
-	return e.err.Error()
-}
-
-func (e *retryableDecryptorError) Unwrap() error {
-	return e.err
-}
-
 // CacheDecryptedPayload seeds the bounded globalBodyCache with plaintext for an
 // encrypted ImmutableMessage so local hot readers skip decryption while the
 // immutable message retains its original encrypted wire bytes and _ch property.
@@ -290,8 +275,7 @@ func CacheDecryptedPayload(msg ImmutableMessage, plaintext []byte) {
 }
 
 // TryDecryptPayload makes one decryption attempt, leaving retries to the caller.
-// GetDecryptor failures always return a retryable error rather than panicking;
-// terminal Decrypt failures (e.g. corrupt ciphertext) panic as in Payload.
+// Terminal cipher failures panic as in Payload.
 func TryDecryptPayload(msg BasicMessage) ([]byte, error) {
 	if err := ValidateMessageFrame(msg); err != nil {
 		return nil, err
@@ -318,20 +302,14 @@ func TryDecryptPayload(msg BasicMessage) ([]byte, error) {
 		panic(fmt.Sprintf("can not decode message payload: %s", err))
 	}
 	c, err := getCipher()
-	if err != nil {
-		if isRetryableCipherError(err) {
-			return nil, err
+	var payload []byte
+	if err == nil {
+		var decryptor hook.Decryptor
+		decryptor, err = c.GetDecryptor(ch.EzId, ch.CollectionId, ch.SafeKey)
+		if err == nil {
+			payload, err = decryptor.Decrypt(m.bodyBytes)
 		}
-		panic(fmt.Sprintf("can not decode message payload: %s", err))
 	}
-	decryptor, err := c.GetDecryptor(ch.EzId, ch.CollectionId, ch.SafeKey)
-	if err != nil {
-		if isKmsKeyInvalidError(err) {
-			err = errors.Mark(err, ErrKmsKeyInvalid)
-		}
-		return nil, &retryableDecryptorError{err: err}
-	}
-	payload, err := decryptor.Decrypt(m.bodyBytes)
 	if err != nil {
 		if isKmsKeyInvalidError(err) {
 			return nil, errors.Mark(err, ErrKmsKeyInvalid)
@@ -352,24 +330,10 @@ func IsRetryableCipherError(err error) bool {
 	return isRetryableCipherError(err)
 }
 
-// decryptPayloadWithRetry retries transient decryption failures with capped
-// exponential backoff (100ms..3s) until success or caller cancellation.
-//
-// When retryAllGetDecryptorErrors is true (committed WAL ImmutableMessage read
-// path), all GetDecryptor failures are retried until ctx.Done() because
-// KMS/IAM/etcd failures cross the Go plugin boundary with varied error strings
-// and may recover. When false (uncommitted MutableMessage Append path),
-// GetDecryptor only retries errors classified by isRetryableCipherError so
-// permanent errors fail fast without holding vchannel locks or TimeTick ackers.
-//
-// Decryptor instances are acquired per attempt and discarded immediately after
-// use. Non-retryable Decrypt failures (e.g. corrupt ciphertext) stop immediately.
-func decryptPayloadWithRetry(
-	ctx context.Context,
-	ezID, collectionID int64,
-	safeKey, payload []byte,
-	retryAllGetDecryptorErrors bool,
-) ([]byte, error) {
+// decryptPayloadWithRetry retries only recoverable cipher failures, before any
+// consumer applies the message. Reacquire the decryptor after each failure so a
+// refreshed key can replace the previous one. There is no per-message goroutine.
+func decryptPayloadWithRetry(ctx context.Context, ezID, collectionID int64, safeKey, payload []byte) ([]byte, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -387,20 +351,7 @@ func decryptPayloadWithRetry(
 			return nil, err
 		}
 		decryptor, err := cipher.GetDecryptor(ezID, collectionID, safeKey)
-		if err != nil {
-			if ctx.Err() != nil {
-				return nil, ctx.Err()
-			}
-			if !retryAllGetDecryptorErrors && !isRetryableCipherError(err) {
-				return nil, err
-			}
-			mlog.Warn(ctx, "failed to get decryptor, will retry",
-				mlog.Int64("ezID", ezID),
-				mlog.FieldCollectionID(collectionID),
-				mlog.Int("attempt", attempt),
-				mlog.Duration("backoff", backoff),
-				mlog.Err(err))
-		} else {
+		if err == nil {
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
@@ -409,19 +360,19 @@ func decryptPayloadWithRetry(
 			if err == nil {
 				return decoded, nil
 			}
-			if ctx.Err() != nil {
-				return nil, ctx.Err()
-			}
-			if !isRetryableCipherError(err) {
-				return nil, err
-			}
-			mlog.Warn(ctx, "message decryption failed, will retry",
-				mlog.Int64("ezID", ezID),
-				mlog.FieldCollectionID(collectionID),
-				mlog.Int("attempt", attempt),
-				mlog.Duration("backoff", backoff),
-				mlog.Err(err))
 		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if !isRetryableCipherError(err) {
+			return nil, err
+		}
+		mlog.Warn(ctx, "message decryption failed, will retry",
+			mlog.Int64("ezID", ezID),
+			mlog.FieldCollectionID(collectionID),
+			mlog.Int("attempt", attempt),
+			mlog.Duration("backoff", backoff),
+			mlog.Err(err))
 
 		timer := time.NewTimer(backoff)
 		select {
@@ -434,17 +385,11 @@ func decryptPayloadWithRetry(
 	}
 }
 
-// Unknown Decrypt errors stay terminal: retrying corrupt ciphertext forever
-// would hide the failure. GetDecryptor failures are wrapped in
-// retryableDecryptorError by TryDecryptPayload or retried unconditionally in
-// decryptPayloadWithRetry.
+// Unknown plugin errors stay terminal: retrying corrupt ciphertext forever
+// would hide the failure. Preserve the existing KMS key restoration contract.
 func isRetryableCipherError(err error) bool {
 	if err == nil {
 		return false
-	}
-	var decErr *retryableDecryptorError
-	if errors.As(err, &decErr) {
-		return true
 	}
 	if isKmsKeyInvalidError(err) {
 		return true

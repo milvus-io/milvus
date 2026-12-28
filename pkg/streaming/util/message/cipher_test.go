@@ -160,42 +160,16 @@ func TestDecodePayloadReturnsDecryptErrors(t *testing.T) {
 		assert.ErrorContains(t, err, "cipher not registered")
 	})
 
-	t.Run("mutable get decryptor permanent error fails fast", func(t *testing.T) {
+	t.Run("get decryptor", func(t *testing.T) {
 		resetCipher(t)
-		attempts := 0
 		expected := errors.New("decryptor unavailable")
 		RegisterCipher(&mockCipher{
 			getDecryptorFunc: func(int64, int64, []byte) (hook.Decryptor, error) {
-				attempts++
 				return nil, expected
 			},
 		})
 		_, err := msg.decodePayload(context.Background())
 		assert.ErrorIs(t, err, expected)
-		assert.Equal(t, 1, attempts)
-	})
-
-	t.Run("immutable get decryptor always retries until recovery or cancel", func(t *testing.T) {
-		isolatedProjectionCache(t)
-		resetCipher(t)
-		attempts := 0
-		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
-		RegisterCipher(&mockCipher{
-			getDecryptorFunc: func(int64, int64, []byte) (hook.Decryptor, error) {
-				attempts++
-				if attempts == 2 {
-					cancel()
-				}
-				return nil, errors.New("decryptor unavailable")
-			},
-		})
-		imm := NewImmutableMesasge(testMessageID("1"), []byte("ciphertext"), map[string]string{
-			messageCipherHeader: encodedHeader,
-		}).(*immutableMessageImpl)
-		_, err := imm.decodePayload(ctx)
-		assert.ErrorIs(t, err, context.Canceled)
-		assert.Equal(t, 2, attempts)
 	})
 
 	t.Run("decrypt", func(t *testing.T) {

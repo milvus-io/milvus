@@ -187,9 +187,6 @@ func (w *roWALAdaptorImpl) closeReader() {
 	w.stopFollowing()
 	w.lifetime.Wait()
 	cancelAvailable()
-	if w.readQueries != nil {
-		w.readQueries.Stop()
-	}
 	if w.readViews != nil {
 		w.readViews.CloseForHandoff()
 	}

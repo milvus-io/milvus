@@ -13,13 +13,17 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/hook"
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
+	"github.com/milvus-io/milvus/internal/distributed/streaming/internal/errs"
+	"github.com/milvus-io/milvus/internal/mocks/streamingnode/client/handler/mock_producer"
 	"github.com/milvus-io/milvus/internal/streamingnode/client/handler"
 	"github.com/milvus-io/milvus/internal/streamingnode/client/handler/producer"
+	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/mocks/proto/mock_streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
@@ -305,5 +309,19 @@ func TestResumableProducerFallbackCipherFailover(t *testing.T) {
 		require.Equal(t, []failoverCipherCall{{ezID: 88, collectionID: 55}}, fixture.snapshotCalls())
 		require.False(t, message.HasCipherHeader(msg))
 		require.Equal(t, cfg, message.FallbackCipherConfig(msg))
+	})
+
+	t.Run("uncertain_attempt_then_unrecoverable_cipher_error_marks_outcome_unknown", func(t *testing.T) {
+		fixture.reset()
+		cipherErr := status.MarkAppendNotSubmitted(status.NewUnrecoverableError("kms key invalid"))
+		p := mock_producer.NewMockProducer(t)
+		first := p.EXPECT().Append(mock.Anything, mock.Anything).Return(nil, io.ErrUnexpectedEOF).Once()
+		p.EXPECT().Append(mock.Anything, mock.Anything).Return(nil, cipherErr).Once().NotBefore(first)
+
+		msg := buildMsg(&message.CipherConfig{EzID: 88, CollectionID: 55})
+		_, err := casTestProducer(t, p).produceInternal(context.Background(), msg)
+		require.Error(t, err)
+		require.True(t, errors.Is(err, errs.ErrUnrecoverable))
+		require.True(t, status.IsAppendOutcomeUnknown(err), "uncertain prior attempt must not be reported as definite failure: %v", err)
 	})
 }

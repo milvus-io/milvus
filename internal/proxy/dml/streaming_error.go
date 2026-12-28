@@ -51,5 +51,5 @@ func wrapWriteOutcomeUnknown(msgs []message.MutableMessage, idx int) error {
 	if idx >= 0 && idx < len(msgs) {
 		return merr.Wrapf(merr.ErrServiceWriteOutcomeUnknown, "vchannel=%s", msgs[idx].VChannel())
 	}
-	return merr.ErrServiceWriteOutcomeUnknown
+	return merr.Wrapf(merr.ErrServiceWriteOutcomeUnknown, "shardIndex=%d", idx)
 }

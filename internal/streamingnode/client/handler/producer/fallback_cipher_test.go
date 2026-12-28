@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bytedance/mockey"
 	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
@@ -399,5 +400,26 @@ func TestProducerFallbackCipher(t *testing.T) {
 		ack(req.GetProduce().GetRequestId())
 		require.NoError(t, <-errCh)
 		require.Empty(t, fixture.snapshotCalls())
+	})
+
+	t.Run("legacy_sn_ctx_canceled_during_fallback_encrypt_returns_not_submitted", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		p, sendCh, _ := newTestProducerWithCapability(t, false)
+		cfg := &message.CipherConfig{EzID: 77, CollectionID: 42}
+		msg := buildFallbackTestInsertMsg(t, cfg, nil)
+
+		origGetCipher := mockey.Mock(message.EncryptMutableMessageForWAL).To(func(m message.MutableMessage, ezID, collID int64) (message.MutableMessage, error) {
+			cancel()
+			return m, nil
+		}).Build()
+		defer origGetCipher.UnPatch()
+
+		res, err := p.Append(ctx, msg)
+		require.Nil(t, res)
+		require.ErrorIs(t, err, context.Canceled)
+		require.True(t, status.IsAppendNotSubmitted(err))
+		require.Empty(t, sendCh, "canceled context after fallback encrypt must not enqueue into sendLoop")
 	})
 }

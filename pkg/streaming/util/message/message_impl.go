@@ -68,7 +68,7 @@ func (m *messageImpl) decodePayload(ctx context.Context) ([]byte, error) {
 		return nil, err
 	}
 	if ch != nil {
-		return decryptPayloadWithRetry(ctx, ch.EzId, ch.CollectionId, ch.SafeKey, m.bodyBytes, false)
+		return decryptPayloadWithRetry(ctx, ch.EzId, ch.CollectionId, ch.SafeKey, m.bodyBytes)
 	}
 	return m.bodyBytes, nil
 }
@@ -485,7 +485,7 @@ func (m *immutableMessageImpl) Payload() []byte {
 }
 
 func (m *immutableMessageImpl) decodePayload(ctx context.Context) ([]byte, error) {
-	if !m.properties.Exist(messageCipherHeader) {
+	if !m.properties.Exist(messageCipherHeader) || IsChunkedPayload(m) {
 		return m.messageImpl.decodePayload(ctx)
 	}
 	if ctx == nil {
@@ -505,7 +505,7 @@ func (m *immutableMessageImpl) decodePayload(ctx context.Context) ([]byte, error
 		return m.bodyBytes, nil
 	}
 	return globalBodyCache().getPayload(ctx, m.decryptedPayloadSlot(), func() ([]byte, error) {
-		return decryptPayloadWithRetry(ctx, ch.EzId, ch.CollectionId, ch.SafeKey, m.bodyBytes, true)
+		return decryptPayloadWithRetry(ctx, ch.EzId, ch.CollectionId, ch.SafeKey, m.bodyBytes)
 	})
 }
 

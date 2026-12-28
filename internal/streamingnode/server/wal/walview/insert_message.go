@@ -17,6 +17,49 @@ type SegmentInsertMessage struct {
 	Rows       []int64
 }
 
+// ForEachInsertAssignment expands Insert, Upsert, or Txn WAL messages and
+// visits each segment assignment using message headers only, without decoding
+// or decrypting message bodies.
+func ForEachInsertAssignment(
+	raw message.ImmutableMessage,
+	visit func(assignment *messagespb.PartitionSegmentAssignment, timeTick uint64) error,
+) error {
+	if raw == nil {
+		return merr.WrapErrServiceInternalMsg("nil insert WAL message")
+	}
+	switch raw.MessageType() {
+	case message.MessageTypeInsert, message.MessageTypeUpsert:
+		return forEachInsertAssignmentFromInsert(raw, raw.TimeTick(), visit)
+	case message.MessageTypeTxn:
+		txn := message.AsImmutableTxnMessage(raw)
+		if txn == nil {
+			return merr.WrapErrServiceInternalMsg("invalid txn WAL message")
+		}
+		return txn.RangeOver(func(inner message.ImmutableMessage) error {
+			return forEachInsertAssignmentFromInsert(inner, raw.TimeTick(), visit)
+		})
+	default:
+		return nil
+	}
+}
+
+func forEachInsertAssignmentFromInsert(
+	raw message.ImmutableMessage,
+	timeTick uint64,
+	visit func(assignment *messagespb.PartitionSegmentAssignment, timeTick uint64) error,
+) error {
+	_, assignments, ok := messageutil.AsInsertRowsReader(raw)
+	if !ok {
+		return nil
+	}
+	for _, assignment := range assignments {
+		if err := visit(assignment, timeTick); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // ForEachSegmentInsertMessage expands Insert, Upsert, or Txn WAL messages and visits
 // only the insert assignments that belong to segmentID.
 func ForEachSegmentInsertMessage(

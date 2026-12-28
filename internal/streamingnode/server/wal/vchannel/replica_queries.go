@@ -17,6 +17,7 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/vchannel/segment"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/walview"
 	"github.com/milvus-io/milvus/internal/views/qviews"
+	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
@@ -210,13 +211,12 @@ func (q *ReplicaQueries) Release(req snview.ReleaseResource) {
 			onDropped()
 		}
 	}
-	// Serialize unregister/register of the same key under q.mu, while running
-	// Advance and runtime stop/cleanup outside the PChannel-wide lock.
-	finishRelease := ch.resources.BeginRelease(req)
+	// Serialize unregister/register of the same key. Release schedules cleanup
+	// and the callback outside the manager lock.
+	ch.resources.Release(req)
 	q.notifySegmentCleanupLocked(req.Key.ShardID.VChannel)
 	q.retryAdmissionLocked(ch)
 	q.mu.Unlock()
-	finishRelease()
 }
 
 func (q *ReplicaQueries) notifySegmentCleanupLocked(vc string) {
@@ -227,21 +227,8 @@ func (q *ReplicaQueries) notifySegmentCleanupLocked(vc string) {
 	}
 }
 
-// Stop cancels live query resource event application and pending captures
-// before synchronous view handoff releases run.
-func (q *ReplicaQueries) Stop() {
-	if q == nil {
-		return
-	}
-	q.cancel()
-	q.active.Range(func(_ string, ch *queryChannel) bool {
-		ch.resources.Stop()
-		return true
-	})
-}
-
 func (q *ReplicaQueries) Close() {
-	q.Stop()
+	q.cancel()
 	q.growingCaptures.wait()
 	q.metadataCaptures.wait()
 	q.mu.Lock()
@@ -687,9 +674,9 @@ func buildReplicaView(ctx context.Context, meta *viewpb.QueryViewMeta, vc *VChan
 				continue
 			}
 			seen := make(map[int64]bool)
-			err := walview.ForEachSegmentInsertMessage(ctx, msg, 0, func(i walview.SegmentInsertMessage) error {
-				id := i.Assignment.GetSegmentAssignment().GetSegmentId()
-				if s := segments[id]; s != nil && i.TimeTick > s.CheckpointTimeTick && !seen[id] {
+			err := walview.ForEachInsertAssignment(msg, func(assignment *messagespb.PartitionSegmentAssignment, timeTick uint64) error {
+				id := assignment.GetSegmentAssignment().GetSegmentId()
+				if s := segments[id]; s != nil && timeTick > s.CheckpointTimeTick && !seen[id] {
 					inserts[id] = append(inserts[id], msg)
 					seen[id] = true
 				}

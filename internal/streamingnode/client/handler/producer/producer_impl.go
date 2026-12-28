@@ -148,6 +148,9 @@ func (p *producerImpl) Append(ctx context.Context, msg message.MutableMessage) (
 			if err != nil {
 				return nil, status.MarkAppendNotSubmitted(classifyFallbackCipherError(err))
 			}
+			if err := ctx.Err(); err != nil {
+				return nil, status.MarkAppendNotSubmitted(err)
+			}
 		}
 	}
 
