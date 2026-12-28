@@ -398,11 +398,12 @@ struct IoUringExecutor::Impl final : folly::EventHandler,
                 continue;
             if (result <= 0) {
                 cancelLoopCallback();
-                if (result == -EAGAIN) {
-                    // Let a completion free resources. With an idle ring,
-                    // retry after 1, 2, 4, 8, 16 and 32 ms without spinning.
-                    if (inflight ||
-                        (retries < 6 && scheduleTimeout(1u << retries++)))
+                if (result == -EAGAIN && retries < 6) {
+                    // A poll may never wake us. Give completions up to 32 ms
+                    // to free resources, or back off from 1 ms on an idle ring.
+                    const auto delay_ms = inflight ? 32u : (1u << retries);
+                    ++retries;
+                    if (scheduleTimeout(delay_ms))
                         return;
                 }
                 // shortcut: ring stays failed until restart; add recovery if needed.
@@ -445,6 +446,10 @@ struct IoUringExecutor::Impl final : folly::EventHandler,
         }
         io_uring_cq_advance(&ring, count);
         inflight -= count;
+        if (count && prepared && !failure) {
+            cancelTimeout();
+            retries = 0;
+        }
         if (count && !failure && (waiting || prepared) &&
             !isLoopCallbackScheduled())
             worker->getEventBase()->runInLoop(this);

@@ -495,6 +495,37 @@ TEST_F(IoUringExecutorTest, PartialSubmissionRetriesOnlyTheSuffix) {
     CheckPartialSubmission(-EAGAIN);
 }
 
+TEST_F(IoUringExecutorTest, RetriesWhileAnEarlierPollIsStillPending) {
+    const int gate = eventfd(0, EFD_CLOEXEC);
+    ASSERT_GE(gate, 0);
+    SCOPE_EXIT {
+        close(gate);
+    };
+    int calls = 0;
+    std::promise<void> started;
+    submit = [&](io_uring* r) {
+        if (++calls == 1)
+            started.set_value();
+        if (calls == 2)
+            return -EAGAIN;
+        return io_uring_submit(r);
+    };
+    io_uring_sqe poll{}, nop{};
+    io_uring_prep_poll_add(&poll, gate, POLLIN);
+    io_uring_prep_nop(&nop);
+    auto pending = std::async(std::launch::async, [&] {
+        return blockingWait(ring.Submit(poll, {}));
+    });
+    EXPECT_EQ(started.get_future().wait_for(3s), std::future_status::ready);
+    auto other = std::async(std::launch::async,
+                            [&] { return blockingWait(ring.Submit(nop, {})); });
+    EXPECT_EQ(other.wait_for(3s), std::future_status::ready);
+    EXPECT_EQ(eventfd_write(gate, 1), 0);
+    EXPECT_GT(pending.get().value, 0);
+    EXPECT_EQ(other.get().value, 0);
+    EXPECT_EQ(calls, 3);
+}
+
 TEST_F(IoUringExecutorTest, RetriesWithoutInflightCompletions) {
     int calls = 0;
     submit = [&](io_uring* r) {
