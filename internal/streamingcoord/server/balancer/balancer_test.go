@@ -37,6 +37,12 @@ func TestBalancer(t *testing.T) {
 	paramtable.Get().StreamingCfg.WALBalancerExpectedInitialStreamingNodeNum.SwapTempValue("3")
 	defer paramtable.Get().StreamingCfg.WALBalancerExpectedInitialStreamingNodeNum.SwapTempValue("")
 	etcdClient, _ := kvfactory.GetEtcdAndPath()
+	// Keep the legacy sessions out of other packages' service discovery.
+	// Get the shared client first so the factory doesn't cache the temporary root.
+	rootPath := &paramtable.Get().EtcdCfg.RootPath
+	oldRootPath := rootPath.SwapTempValue(fmt.Sprintf("test-balancer-%d", time.Now().UnixNano()))
+	defer rootPath.SwapTempValue(oldRootPath)
+
 	channel.ResetStaticPChannelStatsManager()
 	channel.RecoverPChannelStatsManager([]string{})
 
@@ -141,7 +147,6 @@ func TestBalancer(t *testing.T) {
 	r = sessionutil.SessionRaw{Version: "2.5.11", ServerID: 2}
 	data, _ = json.Marshal(r)
 	resource.Resource().ETCD().Put(context.Background(), proxyPath2, string(data))
-	metaRoot = paramtable.Get().EtcdCfg.MetaRootPath.GetValue()
 	dataNodePath := path.Join(metaRoot, sessionutil.DefaultServiceRoot, typeutil.DataNodeRole)
 	resource.Resource().ETCD().Put(context.Background(), dataNodePath, string(data))
 
