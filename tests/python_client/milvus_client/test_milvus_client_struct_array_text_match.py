@@ -127,7 +127,9 @@ class TestMilvusClientStructArrayTextMatch(TestMilvusClientV2Base):
         self.insert(client, coll_name, rows)
 
         def assert_queries(stage: str):
-            time.sleep(0.5)
+            sealed = stage == "sealed"
+            if not sealed:
+                time.sleep(0.5)
             checks = [
                 ('MATCH_ANY(reviews, TEXT_MATCH($[body], "york"))', {1, 2, 5, 6}),
                 ('MATCH_ANY(reviews, PHRASE_MATCH($[body], "new york"))', {1, 6}),
@@ -138,7 +140,13 @@ class TestMilvusClientStructArrayTextMatch(TestMilvusClientV2Base):
                 ("MATCH_ANY(reviews, $[body] IS NULL)", {5}),
             ]
             for expr, expected_pks in checks:
-                res = client.query(coll_name, filter=expr, output_fields=["pk"], consistency_level="Strong")
+                res = client.query(
+                    coll_name,
+                    filter=expr,
+                    output_fields=["pk"],
+                    consistency_level="Strong",
+                    ignore_growing=sealed,
+                )
                 got = {r["pk"] for r in res}
                 assert got == expected_pks, f"{stage} expr={expr} want={expected_pks} got={got}"
 
@@ -154,6 +162,7 @@ class TestMilvusClientStructArrayTextMatch(TestMilvusClientV2Base):
                     search_params=search_params,
                     output_fields=["pk"],
                     consistency_level="Strong",
+                    ignore_growing=sealed,
                 )
                 raw_hits = []
                 for h in sres[0]:
@@ -167,6 +176,8 @@ class TestMilvusClientStructArrayTextMatch(TestMilvusClientV2Base):
 
         assert_queries("growing")
         client.flush(coll_name)
+        client.release_collection(coll_name)
+        client.load_collection(coll_name)
         assert_queries("sealed")
 
     @pytest.mark.tags(CaseLabel.L1)
