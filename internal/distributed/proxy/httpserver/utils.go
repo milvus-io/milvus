@@ -707,7 +707,7 @@ func jsonDocumentForStorage(field string, document string) ([]byte, error) {
 		return nil, err
 	}
 
-	if hasLoneSurrogate(document) {
+	if typeutil.HasLoneSurrogate(document) {
 		// Decode with UseNumber so every number keeps its literal. Going through
 		// float64 would rewrite the ones that need more than 53 bits, and an
 		// earlier version tried to predict which those were: it asked whether the
@@ -733,57 +733,6 @@ func jsonDocumentForStorage(field string, document string) ([]byte, error) {
 	}
 
 	return []byte(document), nil
-}
-
-// hasLoneSurrogate reports whether raw contains a \uXXXX escape that is half of
-// a surrogate pair without its partner.
-//
-// Such an escape is accepted by the request binder, which silently replaces it
-// with U+FFFD, but simdjson refuses to decode the string it belongs to and
-// reports STRING_ERROR. Storing the document verbatim would therefore make that
-// value unreadable, so the callers fall back to the decoded form, which is what
-// was stored before the token was kept.
-//
-// The scan is skipped entirely for a document with no \u escape at all, which is
-// the overwhelmingly common case.
-func hasLoneSurrogate(raw string) bool {
-	if !strings.Contains(raw, `\u`) {
-		return false
-	}
-	for i := 0; i+5 < len(raw); i++ {
-		if raw[i] != '\\' || raw[i+1] != 'u' {
-			continue
-		}
-		// A backslash that is itself escaped does not start an escape.
-		backslashes := 0
-		for j := i - 1; j >= 0 && raw[j] == '\\'; j-- {
-			backslashes++
-		}
-		if backslashes%2 == 1 {
-			continue
-		}
-		code, err := strconv.ParseUint(raw[i+2:i+6], 16, 32)
-		if err != nil {
-			continue
-		}
-		if code < 0xD800 || code > 0xDFFF {
-			continue
-		}
-		if code >= 0xDC00 {
-			// a low surrogate can never come first
-			return true
-		}
-		// a high surrogate must be followed by a low one
-		if i+11 >= len(raw) || raw[i+6] != '\\' || raw[i+7] != 'u' {
-			return true
-		}
-		low, err := strconv.ParseUint(raw[i+8:i+12], 16, 32)
-		if err != nil || low < 0xDC00 || low > 0xDFFF {
-			return true
-		}
-		i += 11
-	}
-	return false
 }
 
 // jsonNumberLiteral keeps the original JSON number literal instead of decoding
@@ -1486,7 +1435,7 @@ func checkAndSetData(body []byte, collSchema *schemapb.CollectionSchema, partial
 			if !compatibilityMode {
 				var keyErr error
 				data.ForEach(func(key, _ gjson.Result) bool {
-					if hasLoneSurrogate(key.Raw) {
+					if typeutil.HasLoneSurrogate(key.Raw) {
 						keyErr = merr.WrapErrParameterInvalidMsg(
 							"field name %s contains an unpaired surrogate, which the JSON engine cannot read", key.Raw)
 						return false

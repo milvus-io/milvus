@@ -3923,10 +3923,15 @@ class TestFullTextSearchMultiAnalyzer(TestcaseBase):
         assert len(res["functions"]) == 1
         assert res["fields"][2]["name"] == "article_content"
         assert "multi_analyzer_params" in res["fields"][2]["params"]
-        assert (
-            json.loads(res["fields"][2]["params"]["multi_analyzer_params"])
-            == multi_analyzer_params
-        )
+        expected = {
+            **multi_analyzer_params,
+            "analyzers": {
+                **multi_analyzer_params["analyzers"],
+                "en": ct.expanded_english_analyzer,
+                "zh": ct.expanded_chinese_analyzer,
+            },
+        }
+        assert json.loads(res["fields"][2]["params"]["multi_analyzer_params"]) == expected
 
     @pytest.mark.tags(CaseLabel.L0)
     def test_insert_and_search_with_multi_analyzer(self):

@@ -146,6 +146,22 @@ requests additionally work before load and after release.
 
 ## Configuration validation and file resources
 
+For CREATE and ALTER, RootCoord expands user-supplied analyzer presets in Go
+before comparing schemas or validating the effective definitions. The schema
+stores the resulting tokenizer and ordered filters, including user stop words.
+CREATE and ALTER retries compare the effective paths and filters against a
+copy of the stored definition expanded with the original presets.
+Expansion visits named entries in `multi_analyzer_params.analyzers` even before
+BM25 activation and recurses through `language_identifier` tokenizer analyzers.
+Component `type` keys keep their original meaning. Inline RunAnalyzer uses the
+same presets. Both local and external snapshot restores preserve legacy presets
+because they reuse the source segments. External restores still apply the local
+file policy. Milvus-table projection and refresh compare stored type names using
+the frozen original preset definitions. The comparison leaves both schemas intact.
+During a rolling upgrade, an older DataNode can reject a refresh when the snapshot
+stores a preset name and the target stores its expansion. Retry the refresh after
+upgrading the DataNodes.
+
 RootCoord validates analyzer configuration through
 `streaming.WAL().AnalyzerClient().ValidateAnalyzer`, implemented by HandlerClient
 and `StreamingNodeHandlerService.ValidateAnalyzer`. The ready-connection picker

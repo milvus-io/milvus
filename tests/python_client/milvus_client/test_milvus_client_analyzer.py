@@ -469,6 +469,9 @@ class TestMilvusClientAnalyzer(TestMilvusClientV2Base):
                 )
             )
         self.create_collection(client, name, schema=schema, shards_num=2)
+        field = next(f for f in client.describe_collection(name)["fields"] if f["name"] == "text")
+        raw = field["params"]["analyzer_params"]
+        assert (json.loads(raw) if isinstance(raw, str) else raw) == {"tokenizer": "standard", "filter": ["lowercase"]}
 
         def analyze():
             if protocol == "python":

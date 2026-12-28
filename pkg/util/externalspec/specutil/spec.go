@@ -425,12 +425,10 @@ func NormalizeExternalSpec(specStr string) (string, error) {
 	}
 	normalized := make(map[string]any, len(fields))
 	for key, raw := range fields {
-		canonical, value := key, any(raw)
-		for name, parsed := range known {
-			if strings.EqualFold(key, name) {
-				canonical, value = name, parsed
-				break
-			}
+		canonical := CanonicalSpecKey(key)
+		value, ok := known[canonical]
+		if !ok {
+			value = raw
 		}
 		normalized[canonical] = value
 	}

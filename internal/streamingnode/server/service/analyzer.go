@@ -27,7 +27,11 @@ func (hs *handlerServiceImpl) RunAnalyzer(ctx context.Context, req *streamingpb.
 	switch source := req.GetSource().(type) {
 	case *streamingpb.StreamingNodeRunAnalyzerRequest_InlineAnalyzer:
 		return analyzer.RunOperation(ctx, req, func(use func(analyzer.BatchRun, []string) error) error {
-			resources, err := fileresource.Acquire(ctx, nil, source.InlineAnalyzer.GetAnalyzerParams())
+			params, err := typeutil.ExpandBuiltinAnalyzer(source.InlineAnalyzer.GetAnalyzerParams(), false)
+			if err != nil {
+				return err
+			}
+			resources, err := fileresource.Acquire(ctx, nil, params)
 			if err != nil {
 				return err
 			}
@@ -36,7 +40,7 @@ func (hs *handlerServiceImpl) RunAnalyzer(ctx context.Context, req *streamingpb.
 			if err != nil {
 				return err
 			}
-			tokenizer, err := analyzer.NewAnalyzer(source.InlineAnalyzer.GetAnalyzerParams(), extra)
+			tokenizer, err := analyzer.NewAnalyzer(params, extra)
 			if err != nil {
 				return err
 			}

@@ -882,6 +882,12 @@ func TestDDLCallbacksAlterCollectionSchemaActivatesDormantMultiAnalyzer(t *testi
 				return coll
 			}
 			before := getCollection()
+			original, _ := common.GetStringValue(getAlterCollectionField(before.ToCollectionSchemaPB(), input).GetTypeParams(), common.MultiAnalyzerParamKey)
+			if strings.Contains(tc.params, `{"type":"standard"}`) {
+				require.JSONEq(t, strings.ReplaceAll(tc.params, `{"type":"standard"}`, `{"tokenizer":"standard","filter":["lowercase"]}`), original)
+			} else {
+				require.Equal(t, tc.params, original)
+			}
 			refCount := meta.fileResourceRefCnt[resourceID]
 			req := buildAlterSchemaReq(dbName, collectionName, input, output, function)
 			// The mock has no Broadcast expectation. Any WAL broadcast fails the test.
@@ -896,7 +902,7 @@ func TestDDLCallbacksAlterCollectionSchemaActivatesDormantMultiAnalyzer(t *testi
 			assertFieldNotExists(t, ctx, core, dbName, collectionName, output)
 			stored, present := common.GetStringValue(getAlterCollectionField(after.ToCollectionSchemaPB(), input).GetTypeParams(), common.MultiAnalyzerParamKey)
 			require.True(t, present)
-			require.Equal(t, tc.params, stored)
+			require.Equal(t, original, stored)
 
 			alter := &milvuspb.AlterCollectionFieldRequest{
 				DbName: dbName, CollectionName: collectionName, FieldName: input,

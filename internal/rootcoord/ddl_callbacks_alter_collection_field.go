@@ -153,7 +153,7 @@ func buildAlterCollectionFieldSchema(coll *model.Collection, req *milvuspb.Alter
 			return nil, merr.WrapErrParameterInvalidMsg("%s is only supported on VARCHAR/TEXT fields, got %s", common.MultiAnalyzerParamKey, req.GetFieldName())
 		}
 	}
-	oldFieldPropertiesMap := common.CloneKeyValuePairs(oldFieldProperties).ToMap()
+	oldFieldPropertiesMap := common.KeyValuePairs(oldFieldProperties).ToMap()
 	var desc *commonpb.KeyValuePair = nil
 	for _, prop := range req.GetProperties() {
 		// field.description is a special property to change field's description, skip it here, apply it later.
@@ -161,7 +161,14 @@ func buildAlterCollectionFieldSchema(coll *model.Collection, req *milvuspb.Alter
 			desc = prop
 			continue
 		}
-		oldFieldPropertiesMap[prop.GetKey()] = prop.GetValue()
+		value := prop.GetValue()
+		if prop.GetKey() == common.AnalyzerParamKey || prop.GetKey() == common.MultiAnalyzerParamKey {
+			value, err = typeutil.ExpandBuiltinAnalyzer(value, prop.GetKey() == common.MultiAnalyzerParamKey)
+			if err != nil {
+				return nil, err
+			}
+		}
+		oldFieldPropertiesMap[prop.GetKey()] = value
 	}
 
 	for _, deleteKey := range req.GetDeleteKeys() {
@@ -169,6 +176,18 @@ func buildAlterCollectionFieldSchema(coll *model.Collection, req *milvuspb.Alter
 	}
 
 	newFieldProperties := common.NewKeyValuePairs(oldFieldPropertiesMap)
+	if multiAnalyzerMutated || slices.Contains(propertyKeys, common.AnalyzerParamKey) {
+		if old := getAlterCollectionField(schema, req.GetFieldName()); old != nil {
+			field := model.CloneField(old)
+			field.TypeParams = newFieldProperties
+			// An enablement change is never a retry. Admit the submitted definition as-is.
+			if typeutil.CreateFieldSchemaHelper(field).EnableAnalyzer() == typeutil.CreateFieldSchemaHelper(old).EnableAnalyzer() {
+				if err := resolveFieldAnalyzerParams(schema, field, schema, old, false); err != nil {
+					return nil, err
+				}
+			}
+		}
+	}
 	propertiesChanged := !newFieldProperties.Equal(oldFieldProperties)
 	if !propertiesChanged && desc == nil {
 		// if there's no change, return nil directly to promise idempotent.

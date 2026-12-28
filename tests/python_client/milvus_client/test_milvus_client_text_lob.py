@@ -2662,7 +2662,15 @@ class TestMilvusClientTextLOBEnvironmentGated(TestMilvusClientV2Base):
 
         desc, _ = self.describe_collection(client, collection_name)
         fields = {field["name"]: field for field in desc["fields"]}
-        assert json.loads(fields[CONTENT_FIELD]["params"]["multi_analyzer_params"]) == multi_analyzer_params
+        expected_params = {
+            **multi_analyzer_params,
+            "analyzers": {
+                **multi_analyzer_params["analyzers"],
+                "en": ct.expanded_english_analyzer,
+                "zh": ct.expanded_chinese_analyzer,
+            },
+        }
+        assert json.loads(fields[CONTENT_FIELD]["params"]["multi_analyzer_params"]) == expected_params
         rows_by_id = query_by_ids(self, client, collection_name, [row[ID_FIELD] for row in rows], [CONTENT_FIELD])
         assert_rows_payload(rows_by_id, expected, [CONTENT_FIELD])
         search_cases = [
