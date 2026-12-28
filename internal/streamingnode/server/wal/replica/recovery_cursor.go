@@ -34,25 +34,35 @@ func (c *RecoveryCursor) Window(ctx context.Context, through uint64, vchannel st
 		b.mu.Unlock()
 		return nil, io.ErrUnexpectedEOF
 	}
-	return c.readLocked(ctx, c.through, through, false, vchannel)
+	return c.readLocked(ctx, c.through, through, false, WindowFilter{VChannel: vchannel})
 }
 
 // WindowAfter copies only (after, through] within the pinned interval without
 // advancing the cursor.
 func (c *RecoveryCursor) WindowAfter(ctx context.Context, after, through uint64, vchannel string) ([]message.ImmutableMessage, error) {
+	return c.WindowAfterWithFilter(ctx, after, through, WindowFilter{VChannel: vchannel})
+}
+
+// WindowAfterWithFilter applies the requested channel and message classes to (after, through].
+func (c *RecoveryCursor) WindowAfterWithFilter(ctx context.Context, after, through uint64, filter WindowFilter) ([]message.ImmutableMessage, error) {
 	b := c.buffer
 	b.mu.Lock()
 	if _, ok := b.cursors[c]; !ok || after < c.through || through < after || through > b.through {
 		b.mu.Unlock()
 		return nil, io.ErrUnexpectedEOF
 	}
-	return c.readLocked(ctx, after, through, false, vchannel)
+	return c.readLocked(ctx, after, through, false, filter)
 }
 
 // TryWindowRangeL1 reads (after, through] strictly from in-memory L1 without
 // performing any L2 disk or L3 WAL I/O. It returns ok=false when any portion
 // of the requested range has already been spilled or evicted past l1From.
 func (c *RecoveryCursor) TryWindowRangeL1(after, through uint64, vchannel string) ([]message.ImmutableMessage, bool, error) {
+	return c.TryWindowRangeL1WithFilter(after, through, WindowFilter{VChannel: vchannel})
+}
+
+// TryWindowRangeL1WithFilter applies the requested channel and message classes to (after, through].
+func (c *RecoveryCursor) TryWindowRangeL1WithFilter(after, through uint64, filter WindowFilter) ([]message.ImmutableMessage, bool, error) {
 	b := c.buffer
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -64,16 +74,16 @@ func (c *RecoveryCursor) TryWindowRangeL1(after, through uint64, vchannel string
 	}
 	start := sort.Search(len(b.tail), func(i int) bool { return b.tail[i].TimeTick() > after })
 	end := sort.Search(len(b.tail), func(i int) bool { return b.tail[i].TimeTick() > through })
-	if vchannel == "" {
+	if filter.VChannel == "" && filter.Classes == 0 {
 		return slices.Clone(b.tail[start:end]), true, nil
 	}
-	return filterMessages(b.tail[start:end], after, through, vchannel), true, nil
+	return filterMessagesWithFilter(b.tail[start:end], after, through, filter), true, nil
 }
 
 // readLocked takes an immutable snapshot of the index and L1 references.
 // File reads and durable replay run without Buffer.mu. Only a successful
 // transfer advances the writer. A query can read its window repeatedly.
-func (c *RecoveryCursor) readLocked(ctx context.Context, after, through uint64, advance bool, vchannel string) ([]message.ImmutableMessage, error) {
+func (c *RecoveryCursor) readLocked(ctx context.Context, after, through uint64, advance bool, filter WindowFilter) ([]message.ImmutableMessage, error) {
 	b := c.buffer
 	if err := ctx.Err(); err != nil {
 		b.mu.Unlock()
@@ -83,10 +93,10 @@ func (c *RecoveryCursor) readLocked(ctx context.Context, after, through uint64, 
 	start := sort.Search(len(b.tail), func(i int) bool { return b.tail[i].TimeTick() > after })
 	end := sort.Search(len(b.tail), func(i int) bool { return b.tail[i].TimeTick() > through })
 	var hot []message.ImmutableMessage
-	if vchannel == "" {
+	if filter.VChannel == "" && filter.Classes == 0 {
 		hot = slices.Clone(b.tail[start:end])
 	} else {
-		hot = filterMessages(b.tail[start:end], after, through, vchannel)
+		hot = filterMessagesWithFilter(b.tail[start:end], after, through, filter)
 	}
 	if after >= coldEnd {
 		if advance {
@@ -96,8 +106,8 @@ func (c *RecoveryCursor) readLocked(ctx context.Context, after, through uint64, 
 		b.pruneAndUnlock()
 		return hot, nil
 	}
-	reads := snapshotSegments(nil, c.pinned, after, coldEnd, vchannel)
-	reads = snapshotSegments(reads, b.disk.segments, after, coldEnd, vchannel)
+	reads := snapshotSegments(nil, c.pinned, after, coldEnd, filter)
+	reads = snapshotSegments(reads, b.disk.segments, after, coldEnd, filter)
 	for _, batch := range b.disk.flushing {
 		if batch.through() > after && batch.after < coldEnd {
 			var confirmed message.MessageID
@@ -107,7 +117,7 @@ func (c *RecoveryCursor) readLocked(ctx context.Context, after, through uint64, 
 			reads = append(reads, diskRead{
 				blockIndex: blockIndex{after: max(batch.after, after), through: min(batch.through(), coldEnd), endConfirmed: confirmed},
 				held:       batch.messages,
-				vchannel:   vchannel,
+				filter:     filter,
 			})
 		}
 	}
@@ -119,7 +129,7 @@ func (c *RecoveryCursor) readLocked(ctx context.Context, after, through uint64, 
 			}
 		}
 	}()
-	result, err := b.readCold(ctx, reads, after, coldEnd, vchannel)
+	result, err := b.readCold(ctx, reads, after, coldEnd, filter)
 	if err != nil {
 		return nil, err
 	}
@@ -144,7 +154,7 @@ func (c *RecoveryCursor) readLocked(ctx context.Context, after, through uint64, 
 
 // readCold validates local blocks before issuing the only durable scan.
 // This lets a corrupt suffix and an earlier cache miss share one replay.
-func (b *Buffer) readCold(ctx context.Context, reads []diskRead, after, end uint64, vc string) ([]message.ImmutableMessage, error) {
+func (b *Buffer) readCold(ctx context.Context, reads []diskRead, after, end uint64, filter WindowFilter) ([]message.ImmutableMessage, error) {
 	// A pinned batch can be recorded while an older write is still pending.
 	sort.Slice(reads, func(i, j int) bool { return reads[i].after < reads[j].after })
 	pos, gaps := after, 0
@@ -195,14 +205,14 @@ func (b *Buffer) readCold(ctx context.Context, reads []diskRead, after, end uint
 	if gapEnd == 0 {
 		gapEnd = end
 	}
-	replay, err := b.replay(ctx, pos, gapEnd, anchor, vc)
+	replay, err := b.replay(ctx, pos, gapEnd, anchor, filter)
 	if err != nil {
 		return nil, err
 	}
 	return append(append(prefix, replay...), suffix...), nil
 }
 
-func (b *Buffer) replay(ctx context.Context, after, through uint64, anchor message.MessageID, vchannel string) ([]message.ImmutableMessage, error) {
+func (b *Buffer) replay(ctx context.Context, after, through uint64, anchor message.MessageID, filter WindowFilter) ([]message.ImmutableMessage, error) {
 	b.mu.Lock()
 	checkpoint, id := b.checkpoint, b.checkpointID
 	b.mu.Unlock()
@@ -219,7 +229,11 @@ func (b *Buffer) replay(ctx context.Context, after, through uint64, anchor messa
 	}
 	// ReadRange verifies the physical scan starts at startID before accepting any
 	// records, so a checkpoint advancing while ReadRange runs cannot hide a gap.
-	return b.reader.ReadRange(ctx, startID, after, through, vchannel)
+	msgs, err := b.reader.ReadRange(ctx, startID, after, through, filter.VChannel)
+	if err != nil {
+		return nil, err
+	}
+	return filterMessagesWithFilter(msgs, after, through, filter), nil
 }
 
 // Pin holds the buffered tail while a consumer reads its durable baseline.
@@ -287,7 +301,7 @@ func (c *RecoveryCursor) TakeAvailable(ctx context.Context) ([]message.Immutable
 		b.mu.Unlock()
 		return nil, ctx.Err()
 	}
-	return c.readLocked(ctx, c.through, b.through, true, "")
+	return c.readLocked(ctx, c.through, b.through, true, WindowFilter{})
 }
 
 func (c *RecoveryCursor) Next(ctx context.Context) ([]message.ImmutableMessage, error) {
@@ -299,7 +313,7 @@ func (c *RecoveryCursor) Next(ctx context.Context) ([]message.ImmutableMessage, 
 			return nil, io.EOF
 		}
 		if b.through > c.through {
-			return c.readLocked(ctx, c.through, b.through, true, "")
+			return c.readLocked(ctx, c.through, b.through, true, WindowFilter{})
 		}
 		changed := b.changed
 		b.mu.Unlock()

@@ -3,11 +3,14 @@ package vchannel
 import (
 	"context"
 	"io"
+	"os"
+	"path/filepath"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/bytedance/mockey"
+	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 
@@ -1089,4 +1092,82 @@ func TestReplicaCaptureColdReadDoesNotBlockObserve(t *testing.T) {
 	close(reader.release)
 	require.NoError(t, <-done)
 	require.EqualValues(t, 60, captured.BaseGrowingTimeTick)
+}
+
+// Each batch occupies its own file. Wait for the unfiltered control read
+// to fail, so an in-flight (held) batch cannot make a skip test pass.
+func corruptCaptureBlock(t *testing.T, b *replica.Buffer, dir string, batch ...message.ImmutableMessage) {
+	t.Helper()
+	files, err := filepath.Glob(filepath.Join(dir, "seg_*.wal"))
+	require.NoError(t, err)
+	through := batch[len(batch)-1].TimeTick()
+	b.Observe(batch, through)
+	var path string
+	require.Eventually(t, func() bool {
+		current, err := filepath.Glob(filepath.Join(dir, "seg_*.wal"))
+		if err != nil || len(current) != len(files)+1 {
+			return false
+		}
+		path = current[len(files)]
+		info, err := os.Stat(path)
+		return err == nil && info.Size() > 0
+	}, 5*time.Second, time.Millisecond)
+	require.NoError(t, os.Truncate(path, 0))
+	cursor, _, err := b.Pin(false)
+	require.NoError(t, err)
+	defer cursor.Close()
+	require.Eventually(t, func() bool {
+		_, err := cursor.WindowAfter(t.Context(), batch[0].TimeTick()-1, through, "v1")
+		return errors.Is(err, merr.ErrServiceUnavailable)
+	}, 5*time.Second, time.Millisecond)
+}
+
+func TestReplicaSchemaSkipsCheckpointAndDML(t *testing.T) {
+	catalog := sncatalog.NewCataLog(nil)
+	resource.InitForTest(t, resource.OptStreamingNodeCatalog(catalog))
+	defer resource.Release()
+	defer mockey.Mock(mockey.GetMethod(catalog, "GetVChannelWithSchemas")).Return(restoreSchemaTestMeta(), nil).Build().UnPatch()
+	dir := t.TempDir()
+	b := replica.NewBuffer(10, replica.WithL1MaxBytes(0), replica.WithL2Config(dir, 1, 1<<20))
+	defer b.Close()
+	ddl := message.NewDropCollectionMessageBuilderV1().WithVChannel("v1").
+		WithHeader(&message.DropCollectionMessageHeader{CollectionId: 1}).WithBody(&message.DropCollectionRequest{}).
+		MustBuildMutable().WithTimeTick(30).WithLastConfirmedUseMessageID().IntoImmutableMessage(walimplstest.NewTestMessageID(30))
+	corruptCaptureBlock(t, b, dir, ddl)
+	corruptCaptureBlock(t, b, dir, replicaInsert(40, 1))
+	q := NewReplicaQueries(t.Context(), "p", b, 40)
+	defer q.Close()
+	var view walview.VChannelWALView
+	require.NoError(t, q.captureReadSchema(t.Context(), replicaCaptureMeta("v1", 1), func(v walview.VChannelWALView) { view = v }))
+	require.EqualValues(t, 1, view.Schema.GetVersion())
+}
+
+func TestReplicaGrowingSkipsInsertBeforeSegmentCheckpoint(t *testing.T) {
+	dir := t.TempDir()
+	b := replica.NewBuffer(10, replica.WithL1MaxBytes(0), replica.WithL2Config(dir, 1, 1<<20))
+	defer b.Close()
+	corruptCaptureBlock(t, b, dir, replicaInsert(32, 2))
+	del := message.NewDeleteMessageBuilderV1().WithVChannel("v1").
+		WithHeader(&message.DeleteMessageHeader{CollectionId: 1, Rows: 1}).WithBody(&message.DeleteRequest{}).
+		MustBuildMutable().WithTimeTick(35).WithLastConfirmedUseMessageID().IntoImmutableMessage(walimplstest.NewTestMessageID(35))
+	b.Observe([]message.ImmutableMessage{del, replicaInsert(41, 2)}, 41)
+	cursor, floor, err := b.Pin(false)
+	require.NoError(t, err)
+	defer cursor.Close()
+	meta := replicaCaptureMeta("v1", 1)
+	meta.TransformStartAfterTimetick = 20
+	seg := replicaTestSegment(2, 10, 0)
+	seg.CheckpointTimeTick = 40
+	base := captureBaseline{meta: restoreSchemaTestMeta(), segments: []*streamingpb.SegmentAssignmentMeta{seg, replicaTestSegment(3, 10, 1)}}
+	tail, err := readCaptureTail(t.Context(), cursor, meta, captureGrowing, base, nil, floor, 41)
+	require.NoError(t, err)
+	require.Len(t, tail, 2)
+	require.Equal(t, message.MessageTypeDelete, tail[0].MessageType())
+	require.EqualValues(t, 35, tail[0].TimeTick())
+	require.EqualValues(t, 41, tail[1].TimeTick())
+	// Missing metadata or an older assignment needs the damaged insert.
+	for _, baseline := range []captureBaseline{{}, {meta: base.meta, segments: []*streamingpb.SegmentAssignmentMeta{replicaTestSegment(2, 10, 0)}}} {
+		_, err = readCaptureTail(t.Context(), cursor, meta, captureGrowing, baseline, nil, floor, 41)
+		require.ErrorIs(t, err, merr.ErrServiceUnavailable)
+	}
 }

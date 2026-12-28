@@ -351,12 +351,12 @@ func (q *ReplicaQueries) captureView(ctx context.Context, meta *viewpb.QueryView
 	q.events.Unlock()
 	// Run potentially slow L2 disk or L3 durable WAL reads outside q.events so
 	// concurrent Observe delivery for other VChannels on this PChannel never stalls.
-	tail, err := cursor.Window(ctx, target, meta.Vchannel)
+	tail, err := readCaptureTail(ctx, cursor, meta, scope, base, segments, floor, target)
 	if err != nil {
 		return err
 	}
 	q.events.Lock()
-	tail, err = q.catchUpDeltaLocked(ctx, cursor, target, meta.Vchannel, tail)
+	tail, err = q.catchUpDeltaLocked(ctx, cursor, target, scopeFilter(scope, meta.Vchannel), tail)
 	if err != nil {
 		return err
 	}
@@ -371,6 +371,86 @@ func (q *ReplicaQueries) captureView(ctx context.Context, meta *viewpb.QueryView
 	return q.installReplicaViewLocked(ctx, meta, scope, view, install)
 }
 
+func scopeFilter(scope captureScope, vc string) replica.WindowFilter {
+	classes := replica.MessageClassVChannelDDL
+	if scope != captureSchema {
+		classes |= replica.MessageClassCreateSegment | replica.MessageClassInsert
+	}
+	if scope == captureGrowing {
+		classes |= replica.MessageClassDelete
+	}
+	return replica.WindowFilter{VChannel: vc, ExactVChannel: true, Classes: classes}
+}
+
+// A VChannel checkpoint covers schema history, but not segment creation or
+// pending rows. Check the control prefix before excluding any inserts.
+func readCaptureTail(
+	ctx context.Context, cursor *replica.RecoveryCursor, meta *viewpb.QueryViewMeta,
+	scope captureScope, base captureBaseline, segments map[int64]*streamingpb.SegmentAssignmentMeta,
+	floor, target uint64,
+) ([]message.ImmutableMessage, error) {
+	filter := scopeFilter(scope, meta.Vchannel)
+	checkpoint := base.meta.GetCheckpointTimeTick()
+	if scope == captureSchema {
+		return cursor.WindowAfterWithFilter(ctx, min(max(floor, checkpoint), target), target, filter)
+	}
+	insertAfter := target
+	for _, s := range base.segments {
+		if s.State != streamingpb.SegmentAssignmentState_SEGMENT_ASSIGNMENT_STATE_TOMBSTONED {
+			insertAfter = min(insertAfter, max(floor, s.CheckpointTimeTick))
+		}
+	}
+	if base.meta == nil || insertAfter == floor {
+		return cursor.WindowAfterWithFilter(ctx, floor, target, filter)
+	}
+
+	control := filter
+	control.Classes = replica.MessageClassCreateSegment
+	if checkpoint < insertAfter {
+		control.Classes |= replica.MessageClassVChannelDDL
+	}
+	deleteAfter := insertAfter
+	if scope == captureGrowing {
+		deleteAfter = min(insertAfter, max(floor, base.summary.CoverageEndTimeTick(), meta.GetTransformStartAfterTimetick()))
+	}
+	var prefix []message.ImmutableMessage
+	if deleteAfter > floor {
+		var err error
+		prefix, err = cursor.WindowAfterWithFilter(ctx, floor, deleteAfter, control)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if deleteAfter < insertAfter {
+		control.Classes |= replica.MessageClassDelete
+		deletes, err := cursor.WindowAfterWithFilter(ctx, deleteAfter, insertAfter, control)
+		if err != nil {
+			return nil, err
+		}
+		prefix = append(prefix, deletes...)
+	}
+
+	// Cursor order makes the first missing assignment the earliest. Re-read
+	// its entire tick, including any other records sharing the same tick.
+	for _, msg := range prefix {
+		if msg.MessageType() == message.MessageTypeCreateSegment &&
+			segments[message.MustAsImmutableCreateSegmentMessageV2(msg).Header().GetSegmentId()] == nil {
+			insertAfter = max(floor, msg.TimeTick()-1)
+			n := sort.Search(len(prefix), func(i int) bool { return prefix[i].TimeTick() > insertAfter })
+			prefix = prefix[:n]
+			break
+		}
+	}
+	if insertAfter == target {
+		return prefix, nil
+	}
+	tail, err := cursor.WindowAfterWithFilter(ctx, insertAfter, target, filter)
+	if err != nil {
+		return nil, err
+	}
+	return append(prefix, tail...), nil
+}
+
 // catchUpDeltaLocked appends (target, q.through] to tail without holding
 // q.events across L2 disk or L3 durable WAL reads. The caller must hold
 // q.events on entry; on success it remains locked, and on error it is unlocked.
@@ -378,11 +458,11 @@ func (q *ReplicaQueries) catchUpDeltaLocked(
 	ctx context.Context,
 	cursor *replica.RecoveryCursor,
 	target uint64,
-	vchannel string,
+	filter replica.WindowFilter,
 	tail []message.ImmutableMessage,
 ) ([]message.ImmutableMessage, error) {
 	for q.through > target {
-		delta, ok, err := cursor.TryWindowRangeL1(target, q.through, vchannel)
+		delta, ok, err := cursor.TryWindowRangeL1WithFilter(target, q.through, filter)
 		if err != nil {
 			q.events.Unlock()
 			return nil, err
@@ -394,7 +474,7 @@ func (q *ReplicaQueries) catchUpDeltaLocked(
 		// across L2 disk I/O or L3 durable WAL replay.
 		next := q.through
 		q.events.Unlock()
-		delta, err = cursor.WindowAfter(ctx, target, next, vchannel)
+		delta, err = cursor.WindowAfterWithFilter(ctx, target, next, filter)
 		if err != nil {
 			return nil, err
 		}

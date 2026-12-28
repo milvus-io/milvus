@@ -25,13 +25,16 @@ type spillBatch struct {
 func (s spillBatch) through() uint64 { return s.messages[len(s.messages)-1].TimeTick() }
 
 type blockIndex struct {
-	after, through uint64
-	offset         int64
-	length, crc32c uint32
-	hasGlobal      bool
-	vcMask         uint64
-	extraVC        map[uint32]struct{}
-	endConfirmed   message.MessageID
+	after, through           uint64
+	offset                   int64
+	length, crc32c           uint32
+	hasGlobal                bool
+	classes                  MessageClass
+	ddlMask, createSegMask   uint64
+	extraDDL, extraCreateSeg map[uint32]struct{}
+	vcMask                   uint64
+	extraVC                  map[uint32]struct{}
+	endConfirmed             message.MessageID
 }
 
 type diskSegment struct {

@@ -271,3 +271,62 @@ func TestRecoveryCursorAdvanceToCheckpoint(t *testing.T) {
 		t.Fatal("Next did not return after b.through advanced past checkpoint")
 	}
 }
+
+func TestFilteredWindowTierParity(t *testing.T) {
+	log := replayLog{
+		typedRecord(11, "v1", message.MessageTypeInsert),
+		typedRecord(12, "v2", message.MessageTypeCreateSegment),
+		typedRecord(13, "", message.MessageTypeTimeTick),
+		typedRecord(14, "v1", message.MessageTypeCreateSegment),
+		typedRecord(15, "v1", message.MessageTypeDelete),
+	}
+	for _, tier := range []string{"L1", "held", "L2", "L3"} {
+		t.Run(tier, func(t *testing.T) {
+			opts := []BufferOption{WithCheckpointID(walimplstest.NewTestMessageID(10))}
+			if tier != "L1" {
+				opts = append(opts, WithL1MaxBytes(0))
+			}
+			if tier == "L2" {
+				opts = append(opts, WithL2Config(t.TempDir(), 1<<20, 2<<20))
+			}
+			if tier == "L3" {
+				opts = append(opts, WithRangeReader(log))
+			}
+			b := NewBuffer(10, opts...)
+			defer b.Close()
+			c, _, err := b.Pin(false)
+			require.NoError(t, err)
+			defer c.Close()
+			if tier == "held" {
+				b.TruncateWithID(15, log[4].MessageID())
+			}
+			flushBatch(b, log...)
+			for _, tc := range []struct {
+				filter WindowFilter
+				want   []uint64
+			}{
+				{WindowFilter{VChannel: "v1"}, []uint64{13, 14, 15}},
+				{WindowFilter{VChannel: "v1", ExactVChannel: true}, []uint64{14, 15}},
+				{WindowFilter{VChannel: "v1", ExactVChannel: true, Classes: MessageClassCreateSegment}, []uint64{14}},
+				{WindowFilter{VChannel: "v1", ExactVChannel: true, Classes: MessageClassInsert | MessageClassDelete}, []uint64{15}},
+				{WindowFilter{VChannel: "missing", ExactVChannel: true}, nil},
+				{WindowFilter{VChannel: "missing"}, []uint64{13}},
+				{WindowFilter{Classes: MessageClassCreateSegment}, []uint64{12, 14}},
+			} {
+				got, err := c.WindowAfterWithFilter(t.Context(), 11, 15, tc.filter)
+				require.NoError(t, err)
+				var ticks []uint64
+				for _, m := range got {
+					ticks = append(ticks, m.TimeTick())
+				}
+				require.Equal(t, tc.want, ticks)
+				hot, ok, err := c.TryWindowRangeL1WithFilter(11, 15, tc.filter)
+				require.NoError(t, err)
+				require.Equal(t, tier == "L1", ok)
+				if ok {
+					require.Equal(t, got, hot)
+				}
+			}
+		})
+	}
+}

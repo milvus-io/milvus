@@ -29,7 +29,67 @@ func appendRecord(dst []byte, msg message.ImmutableMessage) []byte {
 	return protowire.AppendBytes(dst, wire.Payload)
 }
 
-const prefixSize = 16
+// MessageClass describes the effects of one atomic record. An Upsert or
+// transaction can contribute to more than one class.
+type MessageClass uint8
+
+const (
+	MessageClassVChannelDDL MessageClass = 1 << iota
+	MessageClassCreateSegment
+	MessageClassInsert
+	MessageClassDelete
+	MessageClassOther
+)
+
+// Inspect headers only. Never materialize DML bodies for the spill index.
+func classifyMessage(msg message.ImmutableMessage) MessageClass {
+	switch msg.MessageType() {
+	case message.MessageTypeCreateCollection, message.MessageTypeRestoreSnapshot,
+		message.MessageTypeAlterCollection, message.MessageTypeSchemaChange,
+		message.MessageTypeDropCollection, message.MessageTypeCreatePartition, message.MessageTypeDropPartition:
+		return MessageClassVChannelDDL
+	case message.MessageTypeCreateSegment:
+		return MessageClassCreateSegment
+	case message.MessageTypeInsert:
+		return MessageClassInsert
+	case message.MessageTypeDelete:
+		return MessageClassDelete
+	case message.MessageTypeUpsert:
+		upsert, err := message.AsImmutableUpsertMessageV2(msg)
+		if err != nil || upsert.Header().GetDeleteRows() > 0 {
+			return MessageClassInsert | MessageClassDelete
+		}
+		return MessageClassInsert
+	case message.MessageTypeTxn:
+		if txn := message.AsImmutableTxnMessage(msg); txn != nil {
+			var classes MessageClass
+			_ = txn.RangeOver(func(body message.ImmutableMessage) error {
+				classes |= classifyMessage(body)
+				return nil
+			})
+			if classes != 0 {
+				return classes
+			}
+		}
+	}
+	return MessageClassOther
+}
+
+// Dictionary index zero is reserved for global messages.
+func vcSetAdd(mask *uint64, extra *map[uint32]struct{}, vc uint32) {
+	if vc <= 64 {
+		*mask |= 1 << (vc - 1)
+		return
+	}
+	if *extra == nil {
+		*extra = make(map[uint32]struct{})
+	}
+	(*extra)[vc] = struct{}{}
+}
+
+// Local spill records are discarded on restart. Prefix: tick, channel,
+// frame length, message classes.
+const prefixSize = 17
 
 func (s *diskSegment) encodeBlock(batch spillBatch, data []byte) ([]byte, blockIndex, error) {
 	idx := blockIndex{
@@ -49,21 +109,24 @@ func (s *diskSegment) encodeBlock(batch spillBatch, data []byte) ([]byte, blockI
 			s.dict[name] = vc
 			s.newVC = append(s.newVC, name)
 		}
-		switch {
-		case vc == 0:
+		class := classifyMessage(m)
+		idx.classes |= class
+		if vc == 0 {
 			idx.hasGlobal = true
-		case vc <= 64:
-			idx.vcMask |= 1 << (vc - 1)
-		default:
-			if idx.extraVC == nil {
-				idx.extraVC = make(map[uint32]struct{})
+		} else {
+			vcSetAdd(&idx.vcMask, &idx.extraVC, vc)
+			if class&MessageClassVChannelDDL != 0 {
+				vcSetAdd(&idx.ddlMask, &idx.extraDDL, vc)
 			}
-			idx.extraVC[vc] = struct{}{}
+			if class&MessageClassCreateSegment != 0 {
+				vcSetAdd(&idx.createSegMask, &idx.extraCreateSeg, vc)
+			}
 		}
 		start := len(data)
 		data = binary.LittleEndian.AppendUint64(data, m.TimeTick())
 		data = binary.LittleEndian.AppendUint32(data, vc)
 		data = binary.LittleEndian.AppendUint32(data, 0)
+		data = append(data, byte(class))
 		var err error
 		data, err = appendFrame(data, m)
 		if err != nil {
