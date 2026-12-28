@@ -29,6 +29,7 @@ import (
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
 type StorageFactory interface {
@@ -209,6 +210,11 @@ func cacheKey(config *indexpb.StorageConfig) string {
 		_, _ = h.Write(buf[:])
 		_, _ = h.Write([]byte(s))
 	}
+	writeBytes := func(b []byte) {
+		binary.LittleEndian.PutUint64(buf[:], uint64(len(b)))
+		_, _ = h.Write(buf[:])
+		_, _ = h.Write(b)
+	}
 	writeBool := func(b bool) {
 		if b {
 			_, _ = h.Write([]byte{1})
@@ -218,6 +224,10 @@ func cacheKey(config *indexpb.StorageConfig) string {
 	}
 	writeInt64 := func(v int64) {
 		binary.LittleEndian.PutUint64(buf[:], uint64(v))
+		_, _ = h.Write(buf[:])
+	}
+	writeUint64 := func(v uint64) {
+		binary.LittleEndian.PutUint64(buf[:], v)
 		_, _ = h.Write(buf[:])
 	}
 
@@ -237,6 +247,22 @@ func cacheKey(config *indexpb.StorageConfig) string {
 	writeString(config.GetRegion())
 	writeString(config.GetGcpCredentialJSON())
 	writeString(config.GetSslTlsMinVersion())
+
+	// Include refreshable read retry count consumed by objectstorage.NewDefaultConfig.
+	writeUint64(uint64(paramtable.Get().CommonCfg.StorageReadRetryAttempts.GetAsUint()))
+
+	// Include CA file contents when custom TLS CA is enabled so in-place cert
+	// rotations (e.g. Kubernetes Secret/ConfigMap symlink swaps) invalidate the cache.
+	if config.GetUseSSL() && config.GetSslCACert() != "" {
+		if caPEM, err := storage.ReadFile(config.GetSslCACert()); err == nil {
+			writeBool(true)
+			writeBytes(caPEM)
+		} else {
+			writeBool(false)
+		}
+	} else {
+		writeBool(false)
+	}
 
 	return hex.EncodeToString(h.Sum(nil))
 }

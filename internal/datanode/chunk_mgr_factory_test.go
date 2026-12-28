@@ -19,6 +19,8 @@ package datanode
 import (
 	"context"
 	"fmt"
+	"os"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -31,6 +33,7 @@ import (
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
 func testBaseStorageConfig() *indexpb.StorageConfig {
@@ -131,7 +134,7 @@ func TestChunkMgrFactoryCacheKeyAllFieldsDistinct(t *testing.T) {
 	require.Equal(t, int32(1), calls.Load())
 
 	seenKeys := map[string]string{baseKey: "base"}
-	for i, tc := range mutations {
+	for _, tc := range mutations {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := proto.Clone(base).(*indexpb.StorageConfig)
 			tc.mutate(cfg)
@@ -143,10 +146,11 @@ func TestChunkMgrFactoryCacheKeyAllFieldsDistinct(t *testing.T) {
 			}
 			seenKeys[k] = tc.name
 
+			before := calls.Load()
 			cm, err := factory.NewChunkManager(context.Background(), cfg)
 			require.NoError(t, err)
 			require.NotSame(t, baseCM, cm, "mutating %s must produce a distinct ChunkManager", tc.name)
-			require.Equal(t, int32(i+2), calls.Load())
+			require.Equal(t, before+1, calls.Load())
 		})
 	}
 
@@ -463,4 +467,106 @@ func TestChunkMgrFactoryDefaultLocalEndToEnd(t *testing.T) {
 	require.NoError(t, err)
 	require.NotSame(t, cm1a, cm2)
 	require.Equal(t, dir2, cm2.RootPath())
+}
+
+func TestChunkMgrFactoryCACertContentRotation(t *testing.T) {
+	caPath := filepath.Join(t.TempDir(), "ca.pem")
+	cfg := &indexpb.StorageConfig{
+		StorageType: "remote",
+		BucketName:  "tls-bucket",
+		UseSSL:      true,
+		SslCACert:   caPath,
+	}
+
+	var calls atomic.Int32
+	factory := newChunkMgrFactory(16, func(_ context.Context, c *indexpb.StorageConfig) (storage.ChunkManager, error) {
+		n := calls.Add(1)
+		return newStubChunkManager(fmt.Sprintf("%s-%d", c.GetBucketName(), n)), nil
+	})
+
+	// Missing CA file key must differ from a later-created CA file at the same path.
+	missingKey := cacheKey(cfg)
+
+	certV1 := []byte("-----BEGIN CERTIFICATE-----\nCERT_V1\n-----END CERTIFICATE-----\n")
+	require.NoError(t, os.WriteFile(caPath, certV1, 0o600))
+	require.NotEqual(t, missingKey, cacheKey(cfg))
+
+	cm1, err := factory.NewChunkManager(context.Background(), cfg)
+	require.NoError(t, err)
+	cm1Again, err := factory.NewChunkManager(context.Background(), cfg)
+	require.NoError(t, err)
+	require.Same(t, cm1, cm1Again)
+	require.Equal(t, int32(1), calls.Load())
+
+	// Same path, same file length, same-second overwrite must produce a new cache key and instance.
+	certV2 := []byte("-----BEGIN CERTIFICATE-----\nCERT_V2\n-----END CERTIFICATE-----\n")
+	require.Len(t, certV2, len(certV1))
+	require.NoError(t, os.WriteFile(caPath, certV2, 0o600))
+
+	cm2, err := factory.NewChunkManager(context.Background(), cfg)
+	require.NoError(t, err)
+	require.NotSame(t, cm1, cm2)
+	require.Equal(t, int32(2), calls.Load())
+
+	cm2Again, err := factory.NewChunkManager(context.Background(), cfg)
+	require.NoError(t, err)
+	require.Same(t, cm2, cm2Again)
+	require.Equal(t, int32(2), calls.Load())
+
+	// When UseSSL is false, SslCACert file edits do not affect cache key.
+	plainCfg := &indexpb.StorageConfig{
+		StorageType: "remote",
+		BucketName:  "tls-bucket",
+		UseSSL:      false,
+		SslCACert:   caPath,
+	}
+	plainCM1, err := factory.NewChunkManager(context.Background(), plainCfg)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(caPath, certV1, 0o600))
+	plainCM2, err := factory.NewChunkManager(context.Background(), plainCfg)
+	require.NoError(t, err)
+	require.Same(t, plainCM1, plainCM2)
+	require.Equal(t, int32(3), calls.Load())
+}
+
+func TestChunkMgrFactoryReadRetryAttemptsRefresh(t *testing.T) {
+	retryKey := paramtable.Get().CommonCfg.StorageReadRetryAttempts.Key
+	t.Cleanup(func() {
+		paramtable.Get().Reset(retryKey)
+	})
+	require.NoError(t, paramtable.Get().Save(retryKey, "10"))
+
+	var calls atomic.Int32
+	factory := newChunkMgrFactory(16, func(_ context.Context, c *indexpb.StorageConfig) (storage.ChunkManager, error) {
+		n := calls.Add(1)
+		return newStubChunkManager(fmt.Sprintf("%s-%d", c.GetBucketName(), n)), nil
+	})
+
+	cfg := testBaseStorageConfig()
+
+	cm1, err := factory.NewChunkManager(context.Background(), cfg)
+	require.NoError(t, err)
+	cm1Again, err := factory.NewChunkManager(context.Background(), cfg)
+	require.NoError(t, err)
+	require.Same(t, cm1, cm1Again)
+	require.Equal(t, int32(1), calls.Load())
+
+	require.NoError(t, paramtable.Get().Save(retryKey, "25"))
+
+	cm2, err := factory.NewChunkManager(context.Background(), cfg)
+	require.NoError(t, err)
+	require.NotSame(t, cm1, cm2)
+	require.Equal(t, int32(2), calls.Load())
+
+	cm2Again, err := factory.NewChunkManager(context.Background(), cfg)
+	require.NoError(t, err)
+	require.Same(t, cm2, cm2Again)
+	require.Equal(t, int32(2), calls.Load())
+
+	// Restoring the previous value hits the still-cached entry.
+	require.NoError(t, paramtable.Get().Save(retryKey, "10"))
+	cm1Restored, err := factory.NewChunkManager(context.Background(), cfg)
+	require.NoError(t, err)
+	require.Same(t, cm1, cm1Restored)
+	require.Equal(t, int32(2), calls.Load())
 }
