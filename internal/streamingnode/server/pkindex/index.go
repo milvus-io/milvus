@@ -84,10 +84,13 @@ type Index struct {
 	recoveredMu sync.Mutex
 	recovered   *ManifestView
 
+	// refreshMu guards refreshCancel and refreshCanceled without contending
+	// with sstStore.mu (which is held across Engine.InstallCommitted).
 	// refreshCancel cancels an in-flight periodic manifest refresh when Reset
-	// or an urgent handover preempts it. refreshCanceled catches a preemption
+	// or an urgent handover preempts it; refreshCanceled catches a preemption
 	// that arrives after scheduleRefresh is claimed and before refreshCancel is
-	// registered. Both are guarded by sstStore.mu.
+	// registered.
+	refreshMu       sync.Mutex
 	refreshCancel   context.CancelFunc
 	refreshCanceled bool
 

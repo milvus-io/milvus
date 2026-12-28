@@ -53,6 +53,10 @@ var manifestRefreshTimeout = 30 * time.Second
 // quiet vchannel with no waiting handover. Var so tests can override it.
 var manifestRefreshDownloadTimeout = 5 * time.Minute
 
+// manifestRefreshBatchSize caps the number of vchannels queried in one
+// GetCachedManifests RPC. Var so tests can exercise multi-batch short-circuiting.
+var manifestRefreshBatchSize = MaxRecoveryManifests
+
 // jitterRefreshInterval spreads periodic manifest refresh timers across
 // pchannels in [0.75 * interval, 1.25 * interval] to avoid thundering herds.
 func jitterRefreshInterval(interval time.Duration) time.Duration {
@@ -201,11 +205,12 @@ func (c *PChannelIndexManager) refreshManifests(taskCtx context.Context) {
 			Observe(time.Since(start).Seconds())
 	}()
 
-	for offset := 0; offset < len(candidates); offset += MaxRecoveryManifests {
+	batchSize := manifestRefreshBatchSize
+	for offset := 0; offset < len(candidates); offset += batchSize {
 		if parentCtx.Err() != nil {
 			return
 		}
-		end := min(offset+MaxRecoveryManifests, len(candidates))
+		end := min(offset+batchSize, len(candidates))
 		batch := candidates[offset:end]
 		refs := make([]VChannelRef, len(batch))
 		for i, cand := range batch {
@@ -273,11 +278,11 @@ func (c *PChannelIndexManager) refreshIndex(parentCtx context.Context, idx *Inde
 		return false
 	}
 	defer func() {
-		idx.sstStore.mu.Lock()
+		idx.refreshMu.Lock()
 		idx.refreshCancel = nil
 		idx.refreshCanceled = false
 		idx.schedule.running.Store(scheduleIdle)
-		idx.sstStore.mu.Unlock()
+		idx.refreshMu.Unlock()
 		// If writes or an urgent handover arrived while the refresh was running,
 		// wake the driver immediately so handover does not wait for the next TimeTick.
 		if idx.ctx.Err() == nil && idx.dirty() {
@@ -297,16 +302,22 @@ func (c *PChannelIndexManager) refreshIndex(parentCtx context.Context, idx *Inde
 	if idx.schedule.stopped.Load() || idx.hasPending() {
 		return false
 	}
-	idx.sstStore.mu.Lock()
-	epoch := idx.sstStore.resetEpoch
-	canceled := idx.refreshCanceled
-	idx.refreshCanceled = false
-	if canceled || idx.resetTT.Load() > idx.LastCommittedTimeTick() {
-		idx.sstStore.mu.Unlock()
+	epoch := idx.resetEpoch()
+	if idx.resetTT.Load() > idx.LastCommittedTimeTick() {
 		return false
 	}
+	idx.refreshMu.Lock()
+	canceled := idx.refreshCanceled
+	idx.refreshCanceled = false
+	if canceled {
+		idx.refreshMu.Unlock()
+		return true
+	}
 	idx.refreshCancel = cancel
-	idx.sstStore.mu.Unlock()
+	idx.refreshMu.Unlock()
+	if idx.resetTT.Load() > idx.LastCommittedTimeTick() {
+		return false
+	}
 	before := idx.sstStore.version()
 	if ans.Version <= before {
 		metrics.StreamingNodePKIndexManifestRefreshTotal.WithLabelValues(nodeID, refreshResultNoop).Inc()
@@ -319,7 +330,10 @@ func (c *PChannelIndexManager) refreshIndex(parentCtx context.Context, idx *Inde
 	readCancel()
 	if err != nil {
 		if idxCtx.Err() != nil {
-			return false
+			// If cancelRefresh preempted this index (as opposed to DropIndex
+			// closing idx.ctx), abort the rest of the pass so the shared
+			// scheduler worker is freed promptly for the waiting handover.
+			return idx.ctx.Err() == nil
 		}
 		// A missing body (ErrCorrupted) can happen when rapid compactions + GC
 		// reclaim an older manifest between pointer lookup and body read. Never
@@ -349,7 +363,10 @@ func (c *PChannelIndexManager) refreshIndex(parentCtx context.Context, idx *Inde
 		resetTT:         &idx.resetTT,
 		downloadTimeout: manifestRefreshDownloadTimeout,
 	}); err != nil {
-		if idxCtx.Err() != nil || errors.Is(err, errResetDuringCommit) {
+		if idxCtx.Err() != nil {
+			return idx.ctx.Err() == nil
+		}
+		if errors.Is(err, errResetDuringCommit) {
 			return false
 		}
 		metrics.StreamingNodePKIndexManifestRefreshTotal.WithLabelValues(nodeID, refreshResultError).Inc()
@@ -366,5 +383,5 @@ func (c *PChannelIndexManager) refreshIndex(parentCtx context.Context, idx *Inde
 	} else {
 		metrics.StreamingNodePKIndexManifestRefreshTotal.WithLabelValues(nodeID, refreshResultNoop).Inc()
 	}
-	return false
+	return idxCtx.Err() != nil && idx.ctx.Err() == nil
 }

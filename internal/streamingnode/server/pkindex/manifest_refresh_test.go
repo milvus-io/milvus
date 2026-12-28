@@ -1545,7 +1545,8 @@ func TestManifestRefreshDownloadTimeoutAbortsPass(t *testing.T) {
 		},
 	}
 
-	ch.refreshManifests(ctx)
+	ch.refreshRunning.Store(true)
+	require.NoError(t, (&manifestRefreshTask{c: ch}).Execute(ctx))
 
 	assert.EqualValues(t, 1, stalledCalls.Load(), "per-SST download timeout must abort the rest of the refresh pass")
 	assert.Equal(t, v0Original, listSSTFiles(t, idx0.sstStore.dir), "partial download must be cleaned up on timeout")
@@ -1721,9 +1722,9 @@ func TestUrgentSizePlusTailPreemptsRefreshOnCASLossAndPreservesRetryAt(t *testin
 
 	// Simulate refreshIndex winning CAS after evaluate and before submitHandoverPicks.
 	canceled := make(chan struct{})
-	idx.sstStore.mu.Lock()
+	idx.refreshMu.Lock()
 	idx.refreshCancel = func() { close(canceled) }
-	idx.sstStore.mu.Unlock()
+	idx.refreshMu.Unlock()
 	require.True(t, idx.schedule.running.CompareAndSwap(scheduleIdle, scheduleRefresh))
 
 	ch.submitHandoverPicks(picks, walUrgent)
@@ -1785,4 +1786,124 @@ func TestManifestRefreshUnavailableEntriesShortCircuitPass(t *testing.T) {
 	ch.refreshManifests(ctx)
 	afterMixed := testutil.ToFloat64(metrics.StreamingNodePKIndexManifestRefreshTotal.WithLabelValues(nodeID, refreshResultError))
 	assert.Equal(t, beforeMixed+2, afterMixed, "fatal entry must count individually while unavailable entry aggregates once")
+
+	// Multi-batch short-circuit: with batch size 1 and 2 candidates, an
+	// unavailable entry in batch 1 must skip batch 2 completely.
+	origBatchSize := manifestRefreshBatchSize
+	manifestRefreshBatchSize = 1
+	t.Cleanup(func() { manifestRefreshBatchSize = origBatchSize })
+
+	svc.lookupCalls = 0
+	svc.lookupResp = []*pkindexpb.ManifestPointerEntry{
+		{Status: unavailStatus},
+	}
+	beforeShortCircuit := testutil.ToFloat64(metrics.StreamingNodePKIndexManifestRefreshTotal.WithLabelValues(nodeID, refreshResultError))
+	ch.refreshManifests(ctx)
+	afterShortCircuit := testutil.ToFloat64(metrics.StreamingNodePKIndexManifestRefreshTotal.WithLabelValues(nodeID, refreshResultError))
+	assert.Equal(t, 1, svc.lookupCalls, "unavailable batch must short-circuit subsequent batches")
+	assert.Equal(t, beforeShortCircuit+1, afterShortCircuit)
+}
+
+func TestManifestRefreshPreemptionYieldsSchedulerWorker(t *testing.T) {
+	ctx := context.Background()
+	sched := nodescheduler.New(1)
+	t.Cleanup(sched.Close)
+
+	env := newTestEnv(t, sched)
+	env.setParams(func(p *Params) {
+		p.ActiveBytes = 1 << 30
+		p.TailBytes = 1 << 30
+		p.ManifestRefreshInterval = 0
+	})
+	ch := env.openChannel(0)
+	ch.start(true)
+	idx0 := env.add(ch, "v0")
+	idx1 := env.add(ch, "v1")
+
+	// Publish initial v1 manifests for both vchannels via explicit flush.
+	require.NoError(t, ch.Apply(ctx, "v0", Write{Puts: puts(10, 1), TimeTick: 1}))
+	require.NoError(t, ch.Apply(ctx, "v1", Write{Puts: puts(20, 1), TimeTick: 1}))
+	ch.RequestFlush("v0", 1)
+	ch.RequestFlush("v1", 1)
+	ch.ObserveTimeTick(1, WALTailSnapshot{})
+	require.Eventually(t, func() bool {
+		return idx0.sstStore.version() == 1 && idx1.sstStore.version() == 1
+	}, 10*time.Second, 20*time.Millisecond)
+
+	// Stage compacted v2 manifests on both vchannels so the refresh pass has two
+	// candidates to download.
+	sst0 := buildAndUploadCompactedSST(t, env.store, idx0.sstStore.sstBasePath, 980, []struct {
+		pk  int64
+		seg int64
+	}{{1, 10}})
+	sst1 := buildAndUploadCompactedSST(t, env.store, idx1.sstStore.sstBasePath, 981, []struct {
+		pk  int64
+		seg int64
+	}{{2, 20}})
+	env.client.SetManifest("v0", &FakeManifest{
+		View: ManifestView{
+			Version:            2,
+			SSTBasePath:        idx0.sstStore.sstBasePath,
+			CheckpointTimeTick: 1,
+			SSTs:               []sst.Info{sst0},
+		},
+		LastFlushTerm: ch.info.Term,
+	})
+	env.client.SetManifest("v1", &FakeManifest{
+		View: ManifestView{
+			Version:            2,
+			SSTBasePath:        idx1.sstStore.sstBasePath,
+			CheckpointTimeTick: 1,
+			SSTs:               []sst.Info{sst1},
+		},
+		LastFlushTerm: ch.info.Term,
+	})
+
+	// Whichever candidate starts downloading first is preempted; if the refresh
+	// pass moved on to the second candidate instead of yielding the 1-worker
+	// scheduler, the second download would stall and block the urgent handover.
+	firstEntered := make(chan *Index, 1)
+	var firstClaimed atomic.Bool
+	var secondEntered atomic.Bool
+	hookFor := func(idx *Index, targetKey string) *hookDownloadStore {
+		return &hookDownloadStore{
+			Store: env.store,
+			onDownloadCtx: func(dlCtx context.Context, key string) error {
+				if key != targetKey || idx.schedule.running.Load() != scheduleRefresh {
+					return nil
+				}
+				if firstClaimed.CompareAndSwap(false, true) {
+					firstEntered <- idx
+				} else {
+					secondEntered.Store(true)
+				}
+				<-dlCtx.Done()
+				return dlCtx.Err()
+			},
+		}
+	}
+	idx0.sstStore.remote = hookFor(idx0, pkroot.SSTKey(idx0.sstStore.sstBasePath, 980))
+	idx1.sstStore.remote = hookFor(idx1, pkroot.SSTKey(idx1.sstStore.sstBasePath, 981))
+
+	require.True(t, ch.refreshRunning.CompareAndSwap(false, true))
+	sched.Submit(&manifestRefreshTask{c: ch}, nodescheduler.WithPriority(manifestRefreshPriority))
+
+	var first *Index
+	select {
+	case first = <-firstEntered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for refresh pass to start downloading first candidate")
+	}
+
+	// Trigger an urgent explicit flush on the first candidate. Preemption must
+	// stop the entire refresh pass so the single worker immediately runs the
+	// queued handover instead of downloading the second candidate.
+	require.NoError(t, ch.Apply(ctx, first.vchannel, Write{Puts: puts(30, 2), TimeTick: 2}))
+	ch.RequestFlush(first.vchannel, 2)
+	ch.ObserveTimeTick(2, WALTailSnapshot{})
+
+	require.Eventually(t, func() bool {
+		return first.LastCommittedTimeTick() >= 2 && !ch.refreshRunning.Load()
+	}, 10*time.Second, 20*time.Millisecond, "preempted refresh must yield the single scheduler worker promptly for urgent handover")
+	assert.False(t, secondEntered.Load(), "refresh pass must not proceed to the second candidate after preemption")
 }

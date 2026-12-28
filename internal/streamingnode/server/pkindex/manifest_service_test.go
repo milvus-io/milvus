@@ -32,12 +32,13 @@ import (
 )
 
 type fakeManifestService struct {
-	flushReq   *pkindexpb.CommitFlushRequest
-	flushResp  *pkindexpb.Manifest
-	flushErr   error
-	lookupReq  *pkindexpb.GetRecoveryManifestsRequest
-	lookupResp []*pkindexpb.ManifestPointerEntry
-	lookupErr  error
+	flushReq    *pkindexpb.CommitFlushRequest
+	flushResp   *pkindexpb.Manifest
+	flushErr    error
+	lookupReq   *pkindexpb.GetRecoveryManifestsRequest
+	lookupCalls int
+	lookupResp  []*pkindexpb.ManifestPointerEntry
+	lookupErr   error
 }
 
 func (f *fakeManifestService) CommitFlush(_ context.Context, req *pkindexpb.CommitFlushRequest) (*pkindexpb.Manifest, error) {
@@ -47,6 +48,7 @@ func (f *fakeManifestService) CommitFlush(_ context.Context, req *pkindexpb.Comm
 
 func (f *fakeManifestService) GetRecoveryManifests(_ context.Context, req *pkindexpb.GetRecoveryManifestsRequest) ([]*pkindexpb.ManifestPointerEntry, error) {
 	f.lookupReq = req
+	f.lookupCalls++
 	return f.lookupResp, f.lookupErr
 }
 
