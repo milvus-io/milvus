@@ -38,6 +38,7 @@ import (
 	"github.com/milvus-io/milvus/internal/pkindex/sst"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/proto/pkindexpb"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/nodescheduler"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -1906,4 +1907,335 @@ func TestManifestRefreshPreemptionYieldsSchedulerWorker(t *testing.T) {
 		return first.LastCommittedTimeTick() >= 2 && !ch.refreshRunning.Load()
 	}, 10*time.Second, 20*time.Millisecond, "preempted refresh must yield the single scheduler worker promptly for urgent handover")
 	assert.False(t, secondEntered.Load(), "refresh pass must not proceed to the second candidate after preemption")
+}
+
+type notifySubmitScheduler struct {
+	nodescheduler.Scheduler
+	onSubmit func(task nodescheduler.Task)
+}
+
+func (s *notifySubmitScheduler) Submit(task nodescheduler.Task, opts ...nodescheduler.Option) nodescheduler.TaskHandle {
+	h := s.Scheduler.Submit(task, opts...)
+	if s.onSubmit != nil {
+		s.onSubmit(task)
+	}
+	return h
+}
+
+func TestManifestRefreshYieldsBetweenCandidatesForUrgentHandover(t *testing.T) {
+	t.Run("same pchannel different vchannel urgent flush cuts in before remaining candidates", func(t *testing.T) {
+		ctx := context.Background()
+		baseSched := nodescheduler.New(1)
+		t.Cleanup(baseSched.Close)
+
+		handoverQueued := make(chan struct{})
+		var handoverQueuedOnce sync.Once
+		var requeuedSubmits atomic.Int32
+		var watchingUrgent atomic.Bool
+		sched := &notifySubmitScheduler{
+			Scheduler: baseSched,
+			onSubmit: func(task nodescheduler.Task) {
+				switch tt := task.(type) {
+				case *handoverTask:
+					if watchingUrgent.Load() && tt.idx.vchannel == "v3" {
+						handoverQueuedOnce.Do(func() { close(handoverQueued) })
+					}
+				case *manifestRefreshTask:
+					if tt.probed {
+						requeuedSubmits.Add(1)
+					}
+				}
+			},
+		}
+
+		env := newTestEnv(t, sched)
+		env.setParams(func(p *Params) {
+			p.ActiveBytes = 1 << 30
+			p.TailBytes = 1 << 30
+			p.ManifestRefreshInterval = 0
+		})
+		ch := env.openChannel(0)
+		ch.start(true)
+
+		idx0 := env.add(ch, "v0")
+		idx1 := env.add(ch, "v1")
+		idx2 := env.add(ch, "v2")
+		idxUrgent := env.add(ch, "v3")
+
+		// Commit initial v1 manifests for all 4 vchannels.
+		for i, vc := range []string{"v0", "v1", "v2", "v3"} {
+			require.NoError(t, ch.Apply(ctx, vc, Write{Puts: puts(int64(10*(i+1)), int64(i+1)), TimeTick: 1}))
+			ch.RequestFlush(vc, 1)
+		}
+		ch.ObserveTimeTick(1, WALTailSnapshot{})
+		require.Eventually(t, func() bool {
+			return idx0.sstStore.version() == 1 &&
+				idx1.sstStore.version() == 1 &&
+				idx2.sstStore.version() == 1 &&
+				idxUrgent.sstStore.version() == 1
+		}, 10*time.Second, 20*time.Millisecond)
+
+		// Publish compacted v2 manifests for v0, v1, v2 (leaving v3 at v1).
+		candidates := []*Index{idx0, idx1, idx2}
+		targetKeys := make(map[*Index]string, len(candidates))
+		for i, idx := range candidates {
+			sstID := sst.ID(1010 + i)
+			info := buildAndUploadCompactedSST(t, env.store, idx.sstStore.sstBasePath, sstID, []struct {
+				pk  int64
+				seg int64
+			}{{int64(i + 1), int64(10 * (i + 1))}})
+			env.client.SetManifest(idx.vchannel, &FakeManifest{
+				View: ManifestView{
+					Version:            2,
+					SSTBasePath:        idx.sstStore.sstBasePath,
+					CheckpointTimeTick: 1,
+					SSTs:               []sst.Info{info},
+				},
+				LastFlushTerm: ch.info.Term,
+			})
+			targetKeys[idx] = pkroot.SSTKey(idx.sstStore.sstBasePath, int64(sstID))
+		}
+
+		firstStarted := make(chan struct{})
+		releaseFirst := make(chan struct{})
+		var firstClaimed atomic.Bool
+		var remainingEntered atomic.Int32
+		var urgentDoneBeforeRemaining atomic.Int32
+
+		for _, idx := range candidates {
+			idx := idx
+			targetKey := targetKeys[idx]
+			idx.sstStore.remote = &hookDownloadStore{
+				Store: env.store,
+				onDownloadCtx: func(dlCtx context.Context, key string) error {
+					if key != targetKey || idx.schedule.running.Load() != scheduleRefresh {
+						return nil
+					}
+					if firstClaimed.CompareAndSwap(false, true) {
+						close(firstStarted)
+						select {
+						case <-releaseFirst:
+							return nil
+						case <-dlCtx.Done():
+							return dlCtx.Err()
+						}
+					}
+					remainingEntered.Add(1)
+					if idxUrgent.LastCommittedTimeTick() >= 2 {
+						urgentDoneBeforeRemaining.Add(1)
+					}
+					return nil
+				},
+			}
+		}
+
+		require.True(t, ch.refreshRunning.CompareAndSwap(false, true))
+		sched.Submit(&manifestRefreshTask{c: ch}, nodescheduler.WithPriority(manifestRefreshPriority))
+
+		select {
+		case <-firstStarted:
+		case <-time.After(10 * time.Second):
+			t.Fatal("timed out waiting for first refresh candidate to start downloading")
+		}
+
+		// Queue an urgent explicit flush on v3 (different vchannel of the same
+		// pchannel) while candidate A is downloading.
+		watchingUrgent.Store(true)
+		require.NoError(t, ch.Apply(ctx, "v3", Write{Puts: puts(50, 100), TimeTick: 2}))
+		ch.RequestFlush("v3", 2)
+		ch.ObserveTimeTick(2, WALTailSnapshot{})
+
+		select {
+		case <-handoverQueued:
+		case <-time.After(10 * time.Second):
+			t.Fatal("timed out waiting for urgent v3 handover to enqueue on scheduler")
+		}
+
+		// Release candidate A; v3's higher-priority handover must cut in before
+		// requeued candidates B and C execute.
+		close(releaseFirst)
+
+		require.Eventually(t, func() bool {
+			return idx0.sstStore.version() == 2 &&
+				idx1.sstStore.version() == 2 &&
+				idx2.sstStore.version() == 2 &&
+				idxUrgent.LastCommittedTimeTick() >= 2 &&
+				!ch.refreshRunning.Load()
+		}, 10*time.Second, 20*time.Millisecond)
+
+		assert.EqualValues(t, 2, requeuedSubmits.Load(), "3 candidates must requeue twice after first item")
+		assert.EqualValues(t, 2, remainingEntered.Load(), "remaining candidates B and C must both refresh")
+		assert.EqualValues(t, 2, urgentDoneBeforeRemaining.Load(), "urgent v3 handover must finish before candidates B and C start")
+
+		env.client.mu.Lock()
+		cachedCalls := len(env.client.cachedLookups)
+		env.client.mu.Unlock()
+		assert.Equal(t, 1, cachedCalls, "requeued refresh tasks must reuse probed queue without re-polling")
+	})
+
+	t.Run("different pchannel urgent flush cuts in on shared scheduler", func(t *testing.T) {
+		ctx := context.Background()
+		baseSched := nodescheduler.New(1)
+		t.Cleanup(baseSched.Close)
+
+		handoverQueued := make(chan struct{})
+		var handoverQueuedOnce sync.Once
+		var requeuedSubmits atomic.Int32
+		var watchingUrgent atomic.Bool
+		sched := &notifySubmitScheduler{
+			Scheduler: baseSched,
+			onSubmit: func(task nodescheduler.Task) {
+				switch tt := task.(type) {
+				case *handoverTask:
+					if watchingUrgent.Load() && tt.idx.vchannel == "p1-v0" {
+						handoverQueuedOnce.Do(func() { close(handoverQueued) })
+					}
+				case *manifestRefreshTask:
+					if tt.probed {
+						requeuedSubmits.Add(1)
+					}
+				}
+			},
+		}
+
+		env := newTestEnv(t, sched)
+		env.setParams(func(p *Params) {
+			p.ActiveBytes = 1 << 30
+			p.TailBytes = 1 << 30
+			p.ManifestRefreshInterval = 0
+		})
+		ch0 := env.openChannel(0)
+		ch0.start(true)
+		ch1 := env.mgr.New(PChannelConfig{
+			PChannel: types.PChannelInfo{Name: "test-dml_1", Term: testTerm},
+			Seed:     0,
+			OnFatal:  env.onFatal,
+		})
+		ch1.start(true)
+
+		idx0 := env.add(ch0, "p0-v0")
+		idx1 := env.add(ch0, "p0-v1")
+		idxOther := env.add(ch1, "p1-v0")
+
+		require.NoError(t, ch0.Apply(ctx, "p0-v0", Write{Puts: puts(10, 1), TimeTick: 1}))
+		require.NoError(t, ch0.Apply(ctx, "p0-v1", Write{Puts: puts(20, 2), TimeTick: 1}))
+		ch0.RequestFlush("p0-v0", 1)
+		ch0.RequestFlush("p0-v1", 1)
+		ch0.ObserveTimeTick(1, WALTailSnapshot{})
+
+		require.NoError(t, ch1.Apply(ctx, "p1-v0", Write{Puts: puts(30, 3), TimeTick: 1}))
+		ch1.RequestFlush("p1-v0", 1)
+		ch1.ObserveTimeTick(1, WALTailSnapshot{})
+
+		require.Eventually(t, func() bool {
+			return idx0.sstStore.version() == 1 &&
+				idx1.sstStore.version() == 1 &&
+				idxOther.sstStore.version() == 1
+		}, 10*time.Second, 20*time.Millisecond)
+
+		candidates := []*Index{idx0, idx1}
+		targetKeys := make(map[*Index]string, len(candidates))
+		for i, idx := range candidates {
+			sstID := sst.ID(1020 + i)
+			info := buildAndUploadCompactedSST(t, env.store, idx.sstStore.sstBasePath, sstID, []struct {
+				pk  int64
+				seg int64
+			}{{int64(i + 1), int64(10 * (i + 1))}})
+			env.client.SetManifest(idx.vchannel, &FakeManifest{
+				View: ManifestView{
+					Version:            2,
+					SSTBasePath:        idx.sstStore.sstBasePath,
+					CheckpointTimeTick: 1,
+					SSTs:               []sst.Info{info},
+				},
+				LastFlushTerm: ch0.info.Term,
+			})
+			targetKeys[idx] = pkroot.SSTKey(idx.sstStore.sstBasePath, int64(sstID))
+		}
+
+		firstStarted := make(chan struct{})
+		releaseFirst := make(chan struct{})
+		var firstClaimed atomic.Bool
+		var secondEntered atomic.Int32
+		var otherCommittedBeforeSecond atomic.Bool
+
+		for _, idx := range candidates {
+			idx := idx
+			targetKey := targetKeys[idx]
+			idx.sstStore.remote = &hookDownloadStore{
+				Store: env.store,
+				onDownloadCtx: func(dlCtx context.Context, key string) error {
+					if key != targetKey || idx.schedule.running.Load() != scheduleRefresh {
+						return nil
+					}
+					if firstClaimed.CompareAndSwap(false, true) {
+						close(firstStarted)
+						select {
+						case <-releaseFirst:
+							return nil
+						case <-dlCtx.Done():
+							return dlCtx.Err()
+						}
+					}
+					secondEntered.Add(1)
+					if idxOther.LastCommittedTimeTick() >= 2 {
+						otherCommittedBeforeSecond.Store(true)
+					}
+					return nil
+				},
+			}
+		}
+
+		require.True(t, ch0.refreshRunning.CompareAndSwap(false, true))
+		sched.Submit(&manifestRefreshTask{c: ch0}, nodescheduler.WithPriority(manifestRefreshPriority))
+
+		select {
+		case <-firstStarted:
+		case <-time.After(10 * time.Second):
+			t.Fatal("timed out waiting for pchannel 0 first refresh candidate to start")
+		}
+
+		// Trigger an urgent explicit flush on pchannel 1 while pchannel 0 is
+		// refreshing its first candidate.
+		watchingUrgent.Store(true)
+		require.NoError(t, ch1.Apply(ctx, "p1-v0", Write{Puts: puts(40, 4), TimeTick: 2}))
+		ch1.RequestFlush("p1-v0", 2)
+		ch1.ObserveTimeTick(2, WALTailSnapshot{})
+
+		select {
+		case <-handoverQueued:
+		case <-time.After(10 * time.Second):
+			t.Fatal("timed out waiting for pchannel 1 urgent handover to enqueue on shared scheduler")
+		}
+
+		close(releaseFirst)
+
+		require.Eventually(t, func() bool {
+			return idx0.sstStore.version() == 2 &&
+				idx1.sstStore.version() == 2 &&
+				idxOther.LastCommittedTimeTick() >= 2 &&
+				!ch0.refreshRunning.Load()
+		}, 10*time.Second, 20*time.Millisecond)
+
+		assert.EqualValues(t, 1, requeuedSubmits.Load(), "pchannel 0 must requeue its second candidate")
+		assert.EqualValues(t, 1, secondEntered.Load(), "pchannel 0 second candidate must finish after yielding")
+		assert.True(t, otherCommittedBeforeSecond.Load(), "pchannel 1 urgent handover must cut in before pchannel 0 second candidate")
+	})
+
+	t.Run("requeued task releases refreshRunning when pchannel closes before execution", func(t *testing.T) {
+		ctx := context.Background()
+		env := newTestEnv(t, syncScheduler{})
+		ch := env.channel(0)
+		idx := env.add(ch, "v0")
+
+		ch.refreshRunning.Store(true)
+		ch.Close()
+
+		require.NoError(t, (&manifestRefreshTask{
+			c:      ch,
+			probed: true,
+			queue:  []refreshWork{{idx: idx}},
+		}).Execute(ctx))
+		assert.False(t, ch.refreshRunning.Load(), "requeued task must release refreshRunning even when lifetime.Add fails on Close")
+	})
 }

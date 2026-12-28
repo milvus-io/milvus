@@ -121,17 +121,83 @@ func (c *PChannelIndexManager) maybeScheduleRefresh(now time.Time) time.Time {
 	return c.nextRefreshAt
 }
 
-// manifestRefreshTask runs one best-effort periodic manifest refresh pass on
-// the node scheduler for a pchannel.
-type manifestRefreshTask struct {
-	c *PChannelIndexManager
+type refreshWork struct {
+	idx *Index
+	ans RecoveryManifest
 }
 
-// Execute runs the refresh pass. Errors are best-effort (never fatal to WAL)
-// and are retried on the next scheduled refresh interval.
+// manifestRefreshTask runs one bounded step of a best-effort periodic manifest
+// refresh pass on the node scheduler for a pchannel. Each Execute refreshes at
+// most one candidate vchannel, then yields the scheduler worker and requeues
+// any remaining candidates at manifestRefreshPriority so higher-priority work
+// (such as handovers on other vchannels or pchannels) is never blocked behind
+// a multi-vchannel refresh loop.
+type manifestRefreshTask struct {
+	c       *PChannelIndexManager
+	probed  bool
+	queue   []refreshWork
+	elapsed time.Duration
+}
+
+// Execute runs one step of the refresh pass. Errors are best-effort (never
+// fatal to WAL) and are retried on the next scheduled refresh interval.
 func (t *manifestRefreshTask) Execute(ctx context.Context) error {
-	defer t.c.refreshRunning.Store(false)
-	t.c.refreshManifests(ctx)
+	c := t.c
+	nodeID := paramtable.GetStringNodeID()
+	handoff := false
+	didWork := t.probed
+	defer func() {
+		if !handoff {
+			if didWork {
+				metrics.StreamingNodePKIndexManifestRefreshDurationSeconds.
+					WithLabelValues(nodeID).
+					Observe(t.elapsed.Seconds())
+			}
+			c.refreshRunning.Store(false)
+		}
+	}()
+
+	if !c.lifetime.Add(typeutil.LifetimeStateWorking) {
+		return nil
+	}
+	defer c.lifetime.Done()
+	parentCtx, parentCancel := context.WithCancel(c.ctx)
+	defer parentCancel()
+	stop := context.AfterFunc(ctx, parentCancel)
+	defer stop()
+
+	stepStart := time.Now()
+	queue := t.queue
+	if !t.probed {
+		var hadCandidates bool
+		queue, hadCandidates = c.probeRefreshQueue(parentCtx, nodeID)
+		if !hadCandidates {
+			return nil
+		}
+		didWork = true
+		if len(queue) == 0 || parentCtx.Err() != nil {
+			t.elapsed += time.Since(stepStart)
+			return nil
+		}
+	}
+	if len(queue) == 0 || parentCtx.Err() != nil {
+		return nil
+	}
+
+	item := queue[0]
+	rest := queue[1:]
+	stopPass := c.refreshIndex(parentCtx, item.idx, item.ans, nodeID)
+	t.elapsed += time.Since(stepStart)
+
+	if !stopPass && len(rest) > 0 && parentCtx.Err() == nil {
+		handoff = true
+		c.m.cfg.Sched.Submit(&manifestRefreshTask{
+			c:       c,
+			probed:  true,
+			queue:   rest,
+			elapsed: t.elapsed,
+		}, nodescheduler.WithPriority(manifestRefreshPriority))
+	}
 	return nil
 }
 
@@ -174,41 +240,31 @@ func (c *PChannelIndexManager) snapshotRefreshCandidates() []refreshCandidate {
 	return candidates
 }
 
-// refreshManifests polls the manifest service (via its pointer cache) for all
-// eligible Indexes on this pchannel and installs any newer manifest versions
-// (e.g. produced by DataNode compaction). All failures are best-effort and
-// never mark the WAL unavailable.
+// refreshManifests runs a periodic manifest refresh pass via manifestRefreshTask.
+// Used by tests that drive a refresh pass directly.
 func (c *PChannelIndexManager) refreshManifests(taskCtx context.Context) {
-	if !c.lifetime.Add(typeutil.LifetimeStateWorking) {
-		return
-	}
-	defer c.lifetime.Done()
-	parentCtx, parentCancel := context.WithCancel(c.ctx)
-	defer parentCancel()
-	stop := context.AfterFunc(taskCtx, parentCancel)
-	defer stop()
+	_ = (&manifestRefreshTask{c: c}).Execute(taskCtx)
+}
 
+// probeRefreshQueue polls the manifest service (via its pointer cache) in
+// batches of manifestRefreshBatchSize for all eligible Indexes on this pchannel
+// and returns the candidates whose remote manifest version is newer than their
+// installed version. All failures are best-effort and never mark the WAL
+// unavailable.
+func (c *PChannelIndexManager) probeRefreshQueue(parentCtx context.Context, nodeID string) (queue []refreshWork, hadCandidates bool) {
 	committer := c.m.cfg.Committer
 	if committer == nil {
-		return
+		return nil, false
 	}
 	candidates := c.snapshotRefreshCandidates()
 	if len(candidates) == 0 {
-		return
+		return nil, false
 	}
-
-	start := time.Now()
-	nodeID := paramtable.GetStringNodeID()
-	defer func() {
-		metrics.StreamingNodePKIndexManifestRefreshDurationSeconds.
-			WithLabelValues(nodeID).
-			Observe(time.Since(start).Seconds())
-	}()
 
 	batchSize := manifestRefreshBatchSize
 	for offset := 0; offset < len(candidates); offset += batchSize {
 		if parentCtx.Err() != nil {
-			return
+			return nil, true
 		}
 		end := min(offset+batchSize, len(candidates))
 		batch := candidates[offset:end]
@@ -221,23 +277,23 @@ func (c *PChannelIndexManager) refreshManifests(taskCtx context.Context) {
 		rpcCancel()
 		if err != nil {
 			if parentCtx.Err() != nil {
-				return
+				return nil, true
 			}
 			metrics.StreamingNodePKIndexManifestRefreshTotal.WithLabelValues(nodeID, refreshResultError).Inc()
 			c.logger.Warn(parentCtx, "periodic primary key index manifest lookup failed, will retry next interval", mlog.Err(err))
-			return
+			return queue, true
 		}
 		if len(answers) != len(batch) {
 			metrics.StreamingNodePKIndexManifestRefreshTotal.WithLabelValues(nodeID, refreshResultError).Inc()
 			c.logger.Warn(parentCtx, "periodic primary key index manifest lookup returned mismatched count",
 				mlog.Int("want", len(batch)), mlog.Int("got", len(answers)))
-			return
+			return queue, true
 		}
 		var batchUnavailableErr error
 		var batchUnavailableCount int
 		for i, ans := range answers {
 			if parentCtx.Err() != nil {
-				return
+				return nil, true
 			}
 			cand := batch[i]
 			if ans.Err != nil {
@@ -256,17 +312,16 @@ func (c *PChannelIndexManager) refreshManifests(taskCtx context.Context) {
 				metrics.StreamingNodePKIndexManifestRefreshTotal.WithLabelValues(nodeID, refreshResultNoop).Inc()
 				continue
 			}
-			if c.refreshIndex(parentCtx, cand.idx, ans, nodeID) {
-				return
-			}
+			queue = append(queue, refreshWork{idx: cand.idx, ans: ans})
 		}
 		if batchUnavailableCount > 0 {
 			metrics.StreamingNodePKIndexManifestRefreshTotal.WithLabelValues(nodeID, refreshResultError).Inc()
 			c.logger.Warn(parentCtx, "periodic primary key index manifest lookup entries unavailable, will retry next interval",
 				mlog.Int("failedCount", batchUnavailableCount), mlog.Err(batchUnavailableErr))
-			return
+			return queue, true
 		}
 	}
+	return queue, true
 }
 
 // refreshIndex installs a newer manifest version on idx under the per-Index
