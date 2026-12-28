@@ -1,4 +1,4 @@
-//go:build rbac || rg
+//go:build rg
 
 package advcases
 

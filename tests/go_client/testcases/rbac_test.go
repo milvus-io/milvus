@@ -1,6 +1,4 @@
-//go:build rbac
-
-package advcases
+package testcases
 
 import (
 	"context"
@@ -9,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/samber/lo"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus/client/v3/entity"
@@ -27,45 +25,85 @@ const (
 	AllObjectName        = "*"
 )
 
-func resetRbac(t *testing.T, ctx context.Context, mc *base.MilvusClient) {
-	t.Helper()
-	userNames, _ := mc.ListUsers(ctx, client.NewListUserOption())
-	for _, userName := range userNames {
-		if userName != common.RootUser {
-			err := mc.DropUser(ctx, client.NewDropUserOption(userName))
-			common.CheckErr(t, err, true)
-		}
-	}
-	roleNames, _ := mc.ListRoles(ctx, client.NewListRoleOption())
-	for _, roleName := range roleNames {
-		if lo.Contains([]string{common.AdminRole, common.PublicRole}, roleName) {
-			continue
-		}
-		role, err := mc.DescribeRole(ctx, client.NewDescribeRoleOption(roleName).WithDbName("*"))
-		common.CheckErr(t, err, true)
-		if role.Privileges != nil {
-			for _, grantItem := range role.Privileges {
-				err := mc.RevokePrivilegeV2(ctx, client.NewRevokePrivilegeV2Option(roleName, grantItem.Privilege, grantItem.ObjectName).WithDbName(grantItem.DbName))
-				common.CheckErr(t, err, true)
-			}
-		}
-		err = mc.DropRole(ctx, client.NewDropRoleOption(roleName))
-		common.CheckErr(t, err, true)
-	}
+// Keep these tests serial in the main test binary. User and role quotas are
+// global, and database tests clean up non-default databases in the same shard.
+type rbacClient struct {
+	*base.MilvusClient
+	users map[string]bool
+	roles map[string]bool
 }
 
-func setupTest(t *testing.T, ctx context.Context, mc *base.MilvusClient) {
-	resetRbac(t, ctx, mc)
+func newRBACClient(t *testing.T, ctx context.Context, dbName string) *rbacClient {
+	t.Helper()
+	cfg := hp.GetDefaultClientConfig()
+	cfg.DBName = dbName
+	mc := &rbacClient{
+		MilvusClient: hp.CreateMilvusClient(ctx, t, cfg),
+		users:        make(map[string]bool),
+		roles:        make(map[string]bool),
+	}
 	t.Cleanup(func() {
-		resetRbac(t, ctx, mc)
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		defer cancel()
+		for name := range mc.users {
+			assert.NoError(t, mc.MilvusClient.DropUser(cleanupCtx, client.NewDropUserOption(name)))
+		}
+		for name := range mc.roles {
+			// Only force-drop roles we created, including their remaining grants.
+			assert.NoError(t, mc.MilvusClient.DropRole(cleanupCtx, client.NewDropRoleOption(name).WithForce(true)))
+		}
 	})
+	return mc
+}
+
+func (mc *rbacClient) CreateUser(ctx context.Context, opt client.CreateUserOption) error {
+	err := mc.MilvusClient.CreateUser(ctx, opt)
+	if err == nil {
+		mc.users[opt.Request().GetUsername()] = true
+	}
+	return err
+}
+
+func (mc *rbacClient) DropUser(ctx context.Context, opt client.DropUserOption) error {
+	err := mc.MilvusClient.DropUser(ctx, opt)
+	if err == nil {
+		delete(mc.users, opt.Request().GetUsername())
+	}
+	return err
+}
+
+func (mc *rbacClient) CreateRole(ctx context.Context, opt client.CreateRoleOption) error {
+	err := mc.MilvusClient.CreateRole(ctx, opt)
+	if err == nil {
+		mc.roles[opt.Request().GetEntity().GetName()] = true
+	}
+	return err
+}
+
+func (mc *rbacClient) DropRole(ctx context.Context, opt client.DropRoleOption) error {
+	err := mc.MilvusClient.DropRole(ctx, opt)
+	if err == nil {
+		delete(mc.roles, opt.Request().GetRoleName())
+	}
+	return err
+}
+
+func createRBACDatabase(t *testing.T, ctx context.Context, mc *rbacClient) string {
+	t.Helper()
+	name := common.GenRandomString("db", 6)
+	require.NoError(t, mc.CreateDatabase(ctx, client.NewCreateDatabaseOption(name)))
+	t.Cleanup(func() {
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		assert.NoError(t, mc.DropDatabase(cleanupCtx, client.NewDropDatabaseOption(name)))
+	})
+	return name
 }
 
 func TestRbacDefault(t *testing.T) {
 	ctx := hp.CreateContext(t, time.Second*common.DefaultTimeout)
-	mc := hp.CreateMilvusClient(ctx, t, &client.ClientConfig{Address: hp.GetAddr(), Username: hp.GetUser(), Password: hp.GetPassword()})
-	_, schema := hp.CollPrepare.CreateCollection(ctx, t, mc, hp.NewCreateCollectionParams(hp.Int64Vec), hp.TNewFieldsOption(), hp.TNewSchemaOption())
-	setupTest(t, ctx, mc)
+	mc := newRBACClient(t, ctx, "")
+	_, schema := hp.CollPrepare.CreateCollection(ctx, t, mc.MilvusClient, hp.NewCreateCollectionParams(hp.Int64Vec), hp.TNewFieldsOption(), hp.TNewSchemaOption())
 
 	// create user & list user
 	userName := common.GenRandomString("user", 6)
@@ -81,7 +119,8 @@ func TestRbacDefault(t *testing.T) {
 	roleName := common.GenRandomString("role", 6)
 	errRole := mc.CreateRole(ctx, client.NewCreateRoleOption(roleName))
 	common.CheckErr(t, errRole, true)
-	roles, _ := mc.ListRoles(ctx, client.NewListRoleOption())
+	roles, err := mc.ListRoles(ctx, client.NewListRoleOption())
+	common.CheckErr(t, err, true)
 	require.Contains(t, roles, roleName)
 
 	// grant role to a user
@@ -100,7 +139,8 @@ func TestRbacDefault(t *testing.T) {
 	mlog.Info(ctx, "TestRbacDefault", mlog.Err(errGrant))
 
 	// describe role
-	role, _ := mc.DescribeRole(ctx, client.NewDescribeRoleOption(roleName))
+	role, err := mc.DescribeRole(ctx, client.NewDescribeRoleOption(roleName))
+	common.CheckErr(t, err, true)
 	require.Equal(t, roleName, role.RoleName)
 	expPrivilege := entity.GrantItem{
 		Object:     CollectionObjectType,
@@ -138,9 +178,8 @@ func TestRbacDefault(t *testing.T) {
 
 func TestRbacDefaultV2(t *testing.T) {
 	ctx := hp.CreateContext(t, time.Second*common.DefaultTimeout)
-	mc := hp.CreateMilvusClient(ctx, t, &client.ClientConfig{Address: hp.GetAddr(), Username: hp.GetUser(), Password: hp.GetPassword()})
-	_, schema := hp.CollPrepare.CreateCollection(ctx, t, mc, hp.NewCreateCollectionParams(hp.Int64Vec), hp.TNewFieldsOption(), hp.TNewSchemaOption())
-	setupTest(t, ctx, mc)
+	mc := newRBACClient(t, ctx, "")
+	_, schema := hp.CollPrepare.CreateCollection(ctx, t, mc.MilvusClient, hp.NewCreateCollectionParams(hp.Int64Vec), hp.TNewFieldsOption(), hp.TNewSchemaOption())
 
 	// create user & list user
 	userName := common.GenRandomString("user", 6)
@@ -155,7 +194,8 @@ func TestRbacDefaultV2(t *testing.T) {
 	roleName := common.GenRandomString("role", 6)
 	errRole := mc.CreateRole(ctx, client.NewCreateRoleOption(roleName))
 	common.CheckErr(t, errRole, true)
-	roles, _ := mc.ListRoles(ctx, client.NewListRoleOption())
+	roles, err := mc.ListRoles(ctx, client.NewListRoleOption())
+	common.CheckErr(t, err, true)
 	require.Contains(t, roles, roleName)
 
 	// grant role to a user
@@ -173,7 +213,8 @@ func TestRbacDefaultV2(t *testing.T) {
 	common.CheckErr(t, errGrant, true)
 
 	// describe role
-	role, _ := mc.DescribeRole(ctx, client.NewDescribeRoleOption(roleName))
+	role, err := mc.DescribeRole(ctx, client.NewDescribeRoleOption(roleName))
+	common.CheckErr(t, err, true)
 	require.Equal(t, roleName, role.RoleName)
 	expPrivilege := entity.GrantItem{
 		Object:     GlobalObjectType,
@@ -186,7 +227,7 @@ func TestRbacDefaultV2(t *testing.T) {
 	require.ElementsMatch(t, []entity.GrantItem{expPrivilege}, role.Privileges)
 
 	// describe user
-	user, _ := mc.DescribeUser(ctx, client.NewDescribeUserOption(userName))
+	user, err := mc.DescribeUser(ctx, client.NewDescribeUserOption(userName))
 	common.CheckErr(t, err, true)
 	require.Equal(t, userName, user.UserName)
 	require.ElementsMatch(t, []string{roleName}, user.Roles)
@@ -197,7 +238,7 @@ func TestRbacDefaultV2(t *testing.T) {
 		return errFlush == nil
 	}, time.Second*10, 2*time.Second, "Waiting for permission to take effect timed out")
 	errDb := mcUser.CreateDatabase(ctx, client.NewCreateDatabaseOption("db1"))
-	common.CheckErr(t, errDb, false, fmt.Sprintf("permission deny to %s in the `default` database", userName))
+	common.CheckErr(t, errDb, false, fmt.Sprintf("PrivilegeCreateDatabase: permission deny to %s in the `*` database", userName))
 
 	// drop user, role, privilege
 	errDrop := mc.DropUser(ctx, client.NewDropUserOption(userName))
@@ -211,8 +252,7 @@ func TestRbacDefaultV2(t *testing.T) {
 func TestCreateInvalidUser(t *testing.T) {
 	// root user & username must contain only numbers, letters and underscores
 	ctx := hp.CreateContext(t, time.Second*common.DefaultTimeout)
-	mc := hp.CreateMilvusClient(ctx, t, &client.ClientConfig{Address: hp.GetAddr(), Username: hp.GetUser(), Password: hp.GetPassword()})
-	setupTest(t, ctx, mc)
+	mc := newRBACClient(t, ctx, "")
 
 	invalidUserNames := common.GenInvalidNames()
 	invalidUserNames = append(invalidUserNames, common.RootUser)
@@ -221,41 +261,44 @@ func TestCreateInvalidUser(t *testing.T) {
 		mlog.Info(ctx, "name", mlog.String("name", invalidName))
 		err := mc.CreateUser(ctx, client.NewCreateUserOption(invalidName, "ccccccc"))
 		common.CheckErr(t, err, false,
-			"username must contain only numbers, letters and underscores",
+			"username must contain only numbers, letters, underscores, dots, and hyphens",
+			"username must not contain leading or trailing whitespace",
 			"username must be not empty", "user already exists",
 			"the first character must be a letter",
-			"the length of username must be less than %!d(string=32)")
+			"the length of username must be less than 32")
 	}
 
 	// user exists
-	err := mc.CreateUser(ctx, client.NewCreateUserOption("user1", common.GenRandomString("p", 6)))
+	userName := common.GenRandomString("user", 8)
+	err := mc.CreateUser(ctx, client.NewCreateUserOption(userName, common.GenRandomString("p", 6)))
 	common.CheckErr(t, err, true)
-	err = mc.CreateUser(ctx, client.NewCreateUserOption("user1", common.GenRandomString("p", 6)))
+	err = mc.CreateUser(ctx, client.NewCreateUserOption(userName, common.GenRandomString("p", 6)))
 	common.CheckErr(t, err, false, "user already exists")
 
-	// invalid password: range 6 <= value <= 256
+	// invalid password: range 6 <= value <= 72
 	for _, invalidPwd := range []string{
 		common.GenRandomString("p", 3),
 		common.GenRandomString("p", 72),
 	} {
-		err := mc.CreateUser(ctx, client.NewCreateUserOption("aaa", invalidPwd))
+		err := mc.CreateUser(ctx, client.NewCreateUserOption(common.GenRandomString("user", 8), invalidPwd))
 		common.CheckErr(t, err, false, "out of range 6 <= value <= 72")
 	}
 }
 
 func TestCreateUserLimit(t *testing.T) {
 	ctx := hp.CreateContext(t, time.Second*common.DefaultTimeout)
-	mc := hp.CreateMilvusClient(ctx, t, &client.ClientConfig{Address: hp.GetAddr(), Username: hp.GetUser(), Password: hp.GetPassword()})
-	setupTest(t, ctx, mc)
+	mc := newRBACClient(t, ctx, "")
 
-	// Limit to 100 users, including root
-	userNumLimit := 100
-	for i := 0; i < userNumLimit-1; i++ {
-		err := mc.CreateUser(ctx, client.NewCreateUserOption(common.GenRandomString("user", 4), common.GenRandomString("p", 6)))
+	const userNumLimit = 100
+	existing, err := mc.ListUsers(ctx, client.NewListUserOption())
+	require.NoError(t, err)
+	require.Less(t, len(existing), userNumLimit)
+	for i := len(existing); i < userNumLimit; i++ {
+		err = mc.CreateUser(ctx, client.NewCreateUserOption(common.GenRandomString("user", 10), common.GenRandomString("p", 6)))
 		common.CheckErr(t, err, true)
 	}
 
-	err := mc.CreateUser(ctx, client.NewCreateUserOption(common.GenRandomString("user", 4), common.GenRandomString("p", 6)))
+	err = mc.CreateUser(ctx, client.NewCreateUserOption(common.GenRandomString("user", 10), common.GenRandomString("p", 6)))
 	common.CheckErr(t, err, false, "unable to add user because the number of users has reached the limit")
 
 	users, errList := mc.ListUsers(ctx, client.NewListUserOption())
@@ -265,8 +308,7 @@ func TestCreateUserLimit(t *testing.T) {
 
 func TestUpdatePassword(t *testing.T) {
 	ctx := hp.CreateContext(t, time.Second*common.DefaultTimeout)
-	mc := hp.CreateMilvusClient(ctx, t, &client.ClientConfig{Address: hp.GetAddr(), Username: hp.GetUser(), Password: hp.GetPassword()})
-	setupTest(t, ctx, mc)
+	mc := newRBACClient(t, ctx, "")
 
 	userName := common.GenRandomString("user", 6)
 	pwd := common.GenRandomString("pwd", 6)
@@ -304,8 +346,7 @@ func TestUpdatePassword(t *testing.T) {
 
 func TestUpdatePasswordInvalid(t *testing.T) {
 	ctx := hp.CreateContext(t, time.Second*common.DefaultTimeout)
-	mc := hp.CreateMilvusClient(ctx, t, &client.ClientConfig{Address: hp.GetAddr(), Username: hp.GetUser(), Password: hp.GetPassword()})
-	setupTest(t, ctx, mc)
+	mc := newRBACClient(t, ctx, "")
 
 	userName := common.GenRandomString("user", 6)
 	pwd := common.GenRandomString("pwd", 6)
@@ -313,7 +354,10 @@ func TestUpdatePasswordInvalid(t *testing.T) {
 	err := mc.CreateUser(ctx, client.NewCreateUserOption(userName, pwd))
 	common.CheckErr(t, err, true)
 
-	for _, invalidPwd := range []string{"", "_", "(mn)", "1   ", "]]", "*&%@"} {
+	err = mc.UpdatePassword(ctx, client.NewUpdatePasswordOption(userName, pwd, ""))
+	common.CheckErr(t, err, false, "must update either password or description")
+
+	for _, invalidPwd := range []string{"_", "(mn)", "1   ", "]]", "*&%@"} {
 		err := mc.UpdatePassword(ctx, client.NewUpdatePasswordOption(userName, pwd, invalidPwd))
 		common.CheckErr(t, err, false,
 			"out of range 6 <= value <= 72")
@@ -333,8 +377,7 @@ func TestUpdatePasswordInvalid(t *testing.T) {
 
 func TestDropUser(t *testing.T) {
 	ctx := hp.CreateContext(t, time.Second*common.DefaultTimeout)
-	mc := hp.CreateMilvusClient(ctx, t, &client.ClientConfig{Address: hp.GetAddr(), Username: hp.GetUser(), Password: hp.GetPassword()})
-	setupTest(t, ctx, mc)
+	mc := newRBACClient(t, ctx, "")
 
 	userName := common.GenRandomString("user", 6)
 	pwd := common.GenRandomString("pwd", 6)
@@ -363,16 +406,17 @@ func TestDropUser(t *testing.T) {
 
 func TestCreateRoleLimit(t *testing.T) {
 	ctx := hp.CreateContext(t, time.Second*common.DefaultTimeout)
-	mc := hp.CreateMilvusClient(ctx, t, &client.ClientConfig{Address: hp.GetAddr(), Username: hp.GetUser(), Password: hp.GetPassword()})
-	setupTest(t, ctx, mc)
+	mc := newRBACClient(t, ctx, "")
 
-	// Limit to 10 roles, including admin & public
-	roleNumLimit := 10
-	for i := 0; i < roleNumLimit-2; i++ {
-		err := mc.CreateRole(ctx, client.NewCreateRoleOption(common.GenRandomString("role", 4)))
+	const roleNumLimit = 100
+	existing, err := mc.ListRoles(ctx, client.NewListRoleOption())
+	require.NoError(t, err)
+	require.Less(t, len(existing), roleNumLimit)
+	for i := len(existing); i < roleNumLimit; i++ {
+		err = mc.CreateRole(ctx, client.NewCreateRoleOption(common.GenRandomString("role", 10)))
 		common.CheckErr(t, err, true)
 	}
-	err := mc.CreateRole(ctx, client.NewCreateRoleOption(common.GenRandomString("role", 4)))
+	err = mc.CreateRole(ctx, client.NewCreateRoleOption(common.GenRandomString("role", 10)))
 	common.CheckErr(t, err, false, "unable to create role because the number of roles has reached the limit")
 
 	roles, errList := mc.ListRoles(ctx, client.NewListRoleOption())
@@ -382,8 +426,7 @@ func TestCreateRoleLimit(t *testing.T) {
 
 func TestCreateInvalidRole(t *testing.T) {
 	ctx := hp.CreateContext(t, time.Second*common.DefaultTimeout)
-	mc := hp.CreateMilvusClient(ctx, t, &client.ClientConfig{Address: hp.GetAddr(), Username: hp.GetUser(), Password: hp.GetPassword()})
-	setupTest(t, ctx, mc)
+	mc := newRBACClient(t, ctx, "")
 
 	invalidNames := common.GenInvalidNames()
 
@@ -392,7 +435,7 @@ func TestCreateInvalidRole(t *testing.T) {
 		mlog.Info(ctx, "name", mlog.String("name", invalidName))
 		err := mc.CreateRole(ctx, client.NewCreateRoleOption(invalidName))
 		common.CheckErr(t, err, false,
-			"role name can only contain numbers, letters, dollars and underscores",
+			"role name can only contain numbers, letters, underscores, and allowed characters ($)",
 			"role name should be not empty",
 			"the first character of role name must be an underscore or letter",
 			"the length of role name must be not greater than limit")
@@ -414,8 +457,7 @@ func TestCreateInvalidRole(t *testing.T) {
 
 func TestDropRoleBindUser(t *testing.T) {
 	ctx := hp.CreateContext(t, time.Second*common.DefaultTimeout)
-	mc := hp.CreateMilvusClient(ctx, t, &client.ClientConfig{Address: hp.GetAddr(), Username: hp.GetUser(), Password: hp.GetPassword()})
-	setupTest(t, ctx, mc)
+	mc := newRBACClient(t, ctx, "")
 
 	userName := common.GenRandomString("user", 6)
 	err := mc.CreateUser(ctx, client.NewCreateUserOption(userName, common.GenRandomString("pwd", 6)))
@@ -441,8 +483,7 @@ func TestDropRoleBindUser(t *testing.T) {
 
 func TestDropRoleBindPrivilege(t *testing.T) {
 	ctx := hp.CreateContext(t, time.Second*common.DefaultTimeout)
-	mc := hp.CreateMilvusClient(ctx, t, &client.ClientConfig{Address: hp.GetAddr(), Username: hp.GetUser(), Password: hp.GetPassword()})
-	setupTest(t, ctx, mc)
+	mc := newRBACClient(t, ctx, "")
 
 	roleName := common.GenRandomString("role", 6)
 	err := mc.CreateRole(ctx, client.NewCreateRoleOption(roleName))
@@ -464,8 +505,7 @@ func TestDropRoleBindPrivilege(t *testing.T) {
 
 func TestRoleDescription(t *testing.T) {
 	ctx := hp.CreateContext(t, time.Second*common.DefaultTimeout)
-	mc := hp.CreateMilvusClient(ctx, t, &client.ClientConfig{Address: hp.GetAddr(), Username: hp.GetUser(), Password: hp.GetPassword()})
-	setupTest(t, ctx, mc)
+	mc := newRBACClient(t, ctx, "")
 
 	// create role with description -> read back
 	roleName := common.GenRandomString("role", 6)
@@ -509,8 +549,7 @@ func TestRoleDescription(t *testing.T) {
 
 func TestDescribeRole(t *testing.T) {
 	ctx := hp.CreateContext(t, time.Second*common.DefaultTimeout)
-	mc := hp.CreateMilvusClient(ctx, t, &client.ClientConfig{Address: hp.GetAddr(), Username: hp.GetUser(), Password: hp.GetPassword()})
-	resetRbac(t, ctx, mc)
+	mc := newRBACClient(t, ctx, "")
 
 	// describe role that no grants
 	roleName := common.GenRandomString("role", 6)
@@ -553,16 +592,14 @@ func TestDescribeRole(t *testing.T) {
 	require.EqualValues(t, expRole, role)
 
 	// describe a not existed role
-	role, err = mc.DescribeRole(ctx, client.NewDescribeRoleOption(common.GenRandomString("role", 6)))
+	_, err = mc.DescribeRole(ctx, client.NewDescribeRoleOption(common.GenRandomString("role", 6)))
 	common.CheckErr(t, err, false, "role not found")
 }
 
 // grant v2 use connected db as default db
 func TestGrantV2PrivilegeConnectedDb(t *testing.T) {
-	t.Skip("https://github.com/milvus-io/milvus/issues/40340")
 	ctx := hp.CreateContext(t, time.Second*common.DefaultTimeout)
-	mc := hp.CreateMilvusClient(ctx, t, &client.ClientConfig{Address: hp.GetAddr(), Username: hp.GetUser(), Password: hp.GetPassword()})
-	resetRbac(t, ctx, mc)
+	mc := newRBACClient(t, ctx, "")
 
 	// create a user
 	userName := common.GenRandomString("user", 6)
@@ -571,12 +608,10 @@ func TestGrantV2PrivilegeConnectedDb(t *testing.T) {
 	common.CheckErr(t, err, true)
 
 	// create a database
-	dbName := common.GenRandomString("db", 6)
-	err = mc.CreateDatabase(ctx, client.NewCreateDatabaseOption(dbName))
-	common.CheckErr(t, err, true)
+	dbName := createRBACDatabase(t, ctx, mc)
 
 	// init client with new db
-	mcDb := hp.CreateMilvusClient(ctx, t, &client.ClientConfig{Address: hp.GetAddr(), Username: hp.GetUser(), Password: hp.GetPassword(), DBName: dbName})
+	mcDb := newRBACClient(t, ctx, dbName)
 
 	// create a role
 	roleName := common.GenRandomString("role", 6)
@@ -607,8 +642,7 @@ func TestGrantV2PrivilegeConnectedDb(t *testing.T) {
 // grant v2 use connected db as default db
 func TestGrantV2PrivilegeSpecifyDb(t *testing.T) {
 	ctx := hp.CreateContext(t, time.Second*common.DefaultTimeout)
-	mc := hp.CreateMilvusClient(ctx, t, &client.ClientConfig{Address: hp.GetAddr(), Username: hp.GetUser(), Password: hp.GetPassword()})
-	resetRbac(t, ctx, mc)
+	mc := newRBACClient(t, ctx, "")
 
 	// create a user
 	userName := common.GenRandomString("user", 6)
@@ -617,9 +651,7 @@ func TestGrantV2PrivilegeSpecifyDb(t *testing.T) {
 	common.CheckErr(t, err, true)
 
 	// create a database
-	dbName := common.GenRandomString("db", 6)
-	err = mc.CreateDatabase(ctx, client.NewCreateDatabaseOption(dbName))
-	common.CheckErr(t, err, true)
+	dbName := createRBACDatabase(t, ctx, mc)
 
 	// create a role
 	roleName := common.GenRandomString("role", 6)
@@ -654,8 +686,7 @@ func TestGrantV2PrivilegeSpecifyDb(t *testing.T) {
 // grant use connected db as default db
 func TestGrantPrivilegeConnectedDb(t *testing.T) {
 	ctx := hp.CreateContext(t, time.Second*common.DefaultTimeout)
-	mc := hp.CreateMilvusClient(ctx, t, &client.ClientConfig{Address: hp.GetAddr(), Username: hp.GetUser(), Password: hp.GetPassword()})
-	resetRbac(t, ctx, mc)
+	mc := newRBACClient(t, ctx, "")
 
 	// create a user
 	userName := common.GenRandomString("user", 6)
@@ -664,12 +695,10 @@ func TestGrantPrivilegeConnectedDb(t *testing.T) {
 	common.CheckErr(t, err, true)
 
 	// create a database
-	dbName := common.GenRandomString("db", 6)
-	err = mc.CreateDatabase(ctx, client.NewCreateDatabaseOption(dbName))
-	common.CheckErr(t, err, true)
+	dbName := createRBACDatabase(t, ctx, mc)
 
 	// init client with new db
-	mcDb := hp.CreateMilvusClient(ctx, t, &client.ClientConfig{Address: hp.GetAddr(), Username: hp.GetUser(), Password: hp.GetPassword(), DBName: dbName})
+	mcDb := newRBACClient(t, ctx, dbName)
 
 	// create a role
 	roleName := common.GenRandomString("role", 6)
@@ -700,8 +729,7 @@ func TestGrantPrivilegeConnectedDb(t *testing.T) {
 // grant v2 use connected db as default db
 func TestGrantPrivilegeSpecifyDb(t *testing.T) {
 	ctx := hp.CreateContext(t, time.Second*common.DefaultTimeout)
-	mc := hp.CreateMilvusClient(ctx, t, &client.ClientConfig{Address: hp.GetAddr(), Username: hp.GetUser(), Password: hp.GetPassword()})
-	resetRbac(t, ctx, mc)
+	mc := newRBACClient(t, ctx, "")
 
 	// create a user
 	userName := common.GenRandomString("user", 6)
@@ -710,9 +738,7 @@ func TestGrantPrivilegeSpecifyDb(t *testing.T) {
 	common.CheckErr(t, err, true)
 
 	// create a database
-	dbName := common.GenRandomString("db", 6)
-	err = mc.CreateDatabase(ctx, client.NewCreateDatabaseOption(dbName))
-	common.CheckErr(t, err, true)
+	dbName := createRBACDatabase(t, ctx, mc)
 
 	// create a role
 	roleName := common.GenRandomString("role", 6)
@@ -746,19 +772,19 @@ func TestGrantPrivilegeSpecifyDb(t *testing.T) {
 
 func TestGrantPrivilegeInvalid(t *testing.T) {
 	ctx := hp.CreateContext(t, time.Second*common.DefaultTimeout)
-	mc := hp.CreateMilvusClient(ctx, t, &client.ClientConfig{Address: hp.GetAddr(), Username: hp.GetUser(), Password: hp.GetPassword()})
-	// resetRbac(t, ctx, mc)
+	mc := newRBACClient(t, ctx, "")
 
 	// create a role
 	roleName := common.GenRandomString("role", 6)
 	err := mc.CreateRole(ctx, client.NewCreateRoleOption(roleName))
 	common.CheckErr(t, err, true)
 
-	// grant privilege to a not existed role
-	err = mc.GrantPrivilege(ctx, client.NewGrantPrivilegeOption(common.GenRandomString("role", 6), "Collection", "Insert", "*"))
-	common.CheckErr(t, err, false, "not found the role")
-	err = mc.GrantPrivilegeV2(ctx, client.NewGrantPrivilegeV2Option(common.GenRandomString("role", 6), "CollectionAdmin", "*"))
-	common.CheckErr(t, err, false, "not found the role")
+	// grant privilege to a missing role
+	missingRole := common.GenRandomString("missing_role", 6)
+	err = mc.GrantPrivilege(ctx, client.NewGrantPrivilegeOption(missingRole, "Collection", "Insert", "*"))
+	common.CheckErr(t, err, false, fmt.Sprintf("the role %q does not exist", missingRole))
+	err = mc.GrantPrivilegeV2(ctx, client.NewGrantPrivilegeV2Option(missingRole, "CollectionAdmin", "*"))
+	common.CheckErr(t, err, false, fmt.Sprintf("the role %q does not exist", missingRole))
 
 	// grant privilege to a not existed objectName
 	err = mc.GrantPrivilege(ctx, client.NewGrantPrivilegeOption(roleName, "Collection", "Insert", common.GenRandomString("collection", 6)))
@@ -785,18 +811,18 @@ func TestGrantPrivilegeInvalid(t *testing.T) {
 
 func TestRevokePrivilegeInvalid(t *testing.T) {
 	ctx := hp.CreateContext(t, time.Second*common.DefaultTimeout)
-	mc := hp.CreateMilvusClient(ctx, t, &client.ClientConfig{Address: hp.GetAddr(), Username: hp.GetUser(), Password: hp.GetPassword()})
-	resetRbac(t, ctx, mc)
+	mc := newRBACClient(t, ctx, "")
 
 	roleName := common.GenRandomString("role", 6)
 	err := mc.CreateRole(ctx, client.NewCreateRoleOption(roleName))
 	common.CheckErr(t, err, true)
 
-	// revoke privilege to a not existed role
-	err = mc.RevokePrivilege(ctx, client.NewRevokePrivilegeOption(common.GenRandomString("role", 6), "Collection", "Insert", "*"))
-	common.CheckErr(t, err, false, "not found the role")
-	err = mc.RevokePrivilegeV2(ctx, client.NewRevokePrivilegeV2Option(common.GenRandomString("role", 6), "CollectionAdmin", "*"))
-	common.CheckErr(t, err, false, "not found the role")
+	// revoke privilege to a missing role
+	missingRole := common.GenRandomString("missing_role", 6)
+	err = mc.RevokePrivilege(ctx, client.NewRevokePrivilegeOption(missingRole, "Collection", "Insert", "*"))
+	common.CheckErr(t, err, false, fmt.Sprintf("the role %q does not exist", missingRole))
+	err = mc.RevokePrivilegeV2(ctx, client.NewRevokePrivilegeV2Option(missingRole, "CollectionAdmin", "*"))
+	common.CheckErr(t, err, false, fmt.Sprintf("the role %q does not exist", missingRole))
 
 	// revoke privilege to a not existed objectName
 	err = mc.RevokePrivilege(ctx, client.NewRevokePrivilegeOption(roleName, "Collection", "Insert", "*"))

@@ -1,9 +1,6 @@
-//go:build rbac
-
-package advcases
+package testcases
 
 import (
-	"context"
 	"os"
 	"path"
 	"testing"
@@ -19,11 +16,7 @@ import (
 
 func TestFileResourceRBAC(t *testing.T) {
 	ctx := hp.CreateContext(t, 2*time.Minute)
-	rootClient := hp.CreateMilvusClient(ctx, t, &client.ClientConfig{
-		Address:  hp.GetAddr(),
-		Username: hp.GetUser(),
-		Password: hp.GetPassword(),
-	})
+	rootClient := newRBACClient(t, ctx, "")
 
 	userName := common.GenRandomString("file_resource_user", 6)
 	roleName := common.GenRandomString("file_resource_role", 6)
@@ -31,19 +24,6 @@ func TestFileResourceRBAC(t *testing.T) {
 	require.NoError(t, rootClient.CreateUser(ctx, client.NewCreateUserOption(userName, password)))
 	require.NoError(t, rootClient.CreateRole(ctx, client.NewCreateRoleOption(roleName)))
 	require.NoError(t, rootClient.GrantRole(ctx, client.NewGrantRoleOption(userName, roleName)))
-
-	grantedPrivileges := make([]string, 0, 3)
-	t.Cleanup(func() {
-		cleanupCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
-		for _, privilege := range grantedPrivileges {
-			_ = rootClient.RevokePrivilegeV2(cleanupCtx,
-				client.NewRevokePrivilegeV2Option(roleName, privilege, AllObjectName).WithDbName(AllObjectName))
-		}
-		_ = rootClient.RevokeRole(cleanupCtx, client.NewRevokeRoleOption(userName, roleName))
-		_ = rootClient.DropUser(cleanupCtx, client.NewDropUserOption(userName))
-		_ = rootClient.DropRole(cleanupCtx, client.NewDropRoleOption(roleName))
-	})
 
 	userClient := hp.CreateMilvusClient(ctx, t, &client.ClientConfig{
 		Address:  hp.GetAddr(),
@@ -73,7 +53,6 @@ func TestFileResourceRBAC(t *testing.T) {
 	for _, privilege := range []string{"ListFileResources", "AddFileResource", "RemoveFileResource"} {
 		require.NoError(t, rootClient.GrantPrivilegeV2(ctx,
 			client.NewGrantPrivilegeV2Option(roleName, privilege, AllObjectName).WithDbName(AllObjectName)))
-		grantedPrivileges = append(grantedPrivileges, privilege)
 	}
 
 	require.EventuallyWithT(t, func(collect *assert.CollectT) {
