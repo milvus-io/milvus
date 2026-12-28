@@ -24,10 +24,12 @@ import (
 	"sort"
 	"sync"
 
+	"github.com/cockroachdb/errors"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/moduleapi"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/walsummary"
+	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message/messageutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -71,6 +73,7 @@ type L0Materializer struct {
 	runtime               moduleapi.Runtime
 	onMaterialized        func(uint64)
 	task                  *materializeTask
+	terminalErr           error
 }
 
 func New(config Config) *L0Materializer {
@@ -157,6 +160,11 @@ func (m *L0Materializer) HasPendingMaterializeTask() bool {
 // L >= F proves all earlier L1 segments have completed final commit.
 func (m *L0Materializer) RequestFlush(owned message.RetainedImmutableMessage) {
 	m.mu.Lock()
+	if m.terminalErr != nil {
+		m.mu.Unlock()
+		owned.IntoPoisoned()
+		return
+	}
 	through := owned.Message().TimeTick()
 	if through <= m.materializedTimeTick {
 		m.mu.Unlock()
@@ -212,7 +220,7 @@ func (m *L0Materializer) limitToFlushLocked(target uint64) uint64 {
 
 func (m *L0Materializer) scheduleLocked() *materializeTask {
 	safe := min(m.requestedThrough, m.materializeUpperBound)
-	if m.runtime.Scheduler == nil || m.task != nil || safe <= m.materializedTimeTick {
+	if m.terminalErr != nil || m.runtime.Scheduler == nil || m.task != nil || safe <= m.materializedTimeTick {
 		return nil
 	}
 	target := safe
@@ -258,6 +266,31 @@ func (m *L0Materializer) submit(task *materializeTask) {
 	if task != nil {
 		task.priority.Submit(m.runtime.Scheduler, task)
 	}
+}
+
+func isTerminalMaterializeError(err error) bool {
+	return errors.Is(err, merr.ErrDataIntegrity) || errors.Is(err, walsummary.ErrStoreCorrupted)
+}
+
+// Stop admission and detach the queued handles atomically with RequestFlush.
+func (m *L0Materializer) markTerminal(err error) []message.RetainedImmutableMessage {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.terminalErr = err
+	m.task = nil
+	handles := m.pendingFlushes
+	m.pendingFlushes = nil
+	return handles
+}
+
+// Finalizers can re-enter the owner. Release outside both materializer locks.
+func poisonFlushHandles(ctx context.Context, vchannel string, handles []message.RetainedImmutableMessage, err error) {
+	for _, handle := range handles {
+		handle.PoisonedRelease()
+	}
+	clear(handles)
+	mlog.Error(ctx, "L0 materializer stopped on terminal error, poisoned pending flush handles",
+		mlog.FieldVChannel(vchannel), mlog.Err(err))
 }
 
 func (m *L0Materializer) materialize(ctx context.Context, target uint64, capacity bool) error {

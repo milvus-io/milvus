@@ -42,6 +42,17 @@ func (t *materializeTask) Execute(ctx context.Context) error {
 		return nil
 	}
 	if err := m.materialize(ctx, t.target, t.capacity); err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			m.materializeMu.Unlock()
+			return ctxErr
+		}
+		if isTerminalMaterializeError(err) {
+			t.done.Store(true)
+			flushes := m.markTerminal(err)
+			m.materializeMu.Unlock()
+			poisonFlushHandles(ctx, m.vchannel, flushes, err)
+			return err
+		}
 		m.materializeMu.Unlock()
 		return errors.Mark(err, nodescheduler.ErrDelay)
 	}

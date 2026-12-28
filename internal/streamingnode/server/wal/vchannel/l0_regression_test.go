@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/bytedance/mockey"
+	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
@@ -285,7 +286,7 @@ func TestDropRestartRetiresHistoryAndProtectsAgainstLostM(t *testing.T) {
 	deletes[0].MarkPersisted()
 	require.Nil(t, manager.Module("v1"))
 
-	// A legacy manifest may have retired a Delete beyond the recovered M.
+	// Retired history beyond recovered M must stop materialization.
 	// The initial coverage floor stays at 30 even after retiring the last chunk.
 	retired := open(3)
 	retired.InitLastAcked(50)
@@ -295,11 +296,25 @@ func TestDropRestartRetiresHistoryAndProtectsAgainstLostM(t *testing.T) {
 	stale, err := NewModule(ModuleConfig{PChannel: "p1", VChannel: "v1", VChannelMeta: restoreSchemaTestMeta(), SummaryManager: retired, Runtime: moduleapi.Runtime{Scheduler: scheduler}})
 	require.NoError(t, err)
 	flush := pkStateImmutable(message.NewManualFlushMessageBuilderV2().WithVChannel("v1").WithHeader(&message.ManualFlushMessageHeader{}).WithBody(&message.ManualFlushMessageBody{}).MustBuildMutable(), 60)
-	trackVChannelMessage(t, stale, tracker, flush)
+	owner := tracker.Track(flush)
+	dispatch := owner.Clone()
+	require.NoError(t, retired.ObserveForRecovery(ctx, flush))
+	observed, err := stale.ObserveMessage(ctx, dispatch)
+	dispatch.Release()
+	require.NoError(t, err)
+	require.True(t, observed)
 	require.Len(t, scheduler.tasks, 1)
-	require.ErrorIs(t, scheduler.tasks[0].Execute(ctx), merr.ErrDataIntegrity)
+	err = scheduler.tasks[0].Execute(ctx)
+	require.ErrorIs(t, err, merr.ErrDataIntegrity)
+	require.False(t, errors.Is(err, nodescheduler.ErrDelay))
+	require.True(t, owner.IsPoisoned())
+	owner.Release()
 	require.EqualValues(t, 30, stale.l0Materializer.MaterializedTimeTick())
+	require.EqualValues(t, 50, tracker.CompletedPoint().TimeTick)
 	require.Equal(t, 1, tracker.Pending())
+	stale.RequestL0BacklogThrough(60)
+	require.False(t, stale.l0Materializer.HasPendingMaterializeTask())
+	require.Len(t, scheduler.tasks, 1)
 }
 
 func TestVChannelExplicitRequestsSplitQueuedDeletes(t *testing.T) {
