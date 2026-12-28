@@ -96,6 +96,9 @@ func (s *Server) getQueryViewSegmentLoadInfo(ctx context.Context, collectionID, 
 	if segment.GetTransformStartAfterTimetick() == 0 {
 		return nil, nil, merr.WrapErrServiceNotReadyMsg("segment %d has no certified transform replay cursor", segmentID)
 	}
+	if err := segment.ValidateCopiedBinlogs(); err != nil {
+		return nil, nil, err
+	}
 	var manifestIndexes *querypb.QueryViewManifestIndexes
 	includeIndexFiles := indexMode != types.QueryViewIndexMetadataOnly
 	var err error
@@ -166,13 +169,13 @@ func (s *Server) packQueryViewSegmentLoadInfo(segment *datapb.SegmentInfo, index
 		StorageVersion:              segment.GetStorageVersion(),
 		IsSorted:                    segment.GetIsSorted(),
 		Priority:                    commonpb.LoadPriority_HIGH,
-		ManifestPath:                segment.GetManifestPath(),
+		ManifestPath:                segmentutil.NativeManifestPath(segment),
 		Stats:                       segment.GetStats(),
 		DataVersion:                 segment.GetDataVersion(),
 		CommitTimestamp:             segment.GetCommitTimestamp(),
 		TransformStartAfterTimetick: segment.GetTransformStartAfterTimetick(),
 	}
-	if segment.GetManifestPath() == "" {
+	if loadInfo.GetManifestPath() == "" {
 		loadInfo.Statslogs = segment.GetStatslogs()
 		loadInfo.TextStatsLogs = segment.GetTextStatsLogs()
 		loadInfo.Bm25Logs = segment.GetBm25Statslogs()

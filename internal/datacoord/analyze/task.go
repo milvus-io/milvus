@@ -239,8 +239,8 @@ func (at *analyzeTask) CreateTaskOnWorker(nodeID int64, cluster session.Cluster,
 			ID:      segID,
 			NumRows: info.GetNumOfRows(),
 		}
-		// StorageV3 segments are read via manifest; V1 via logIDs. Exactly one.
-		if manifest := info.GetManifestPath(); manifest != "" {
+		// Send the native manifest or explicit log IDs for legacy data.
+		if manifest := info.NativeManifestPath(); manifest != "" {
 			stats.ManifestPath = manifest
 		} else {
 			stats.LogIDs = meta.GetBinLogIDs(info, task.FieldID)

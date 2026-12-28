@@ -31,6 +31,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/segmentutil"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -78,6 +79,22 @@ type SegmentInfo struct {
 	// works on, to apply a per-segment row cap through the byte based packing,
 	// and is never set on a segment stored in meta.
 	minRowSize float64
+}
+
+// NativeManifestPath distinguishes a data manifest revision from an
+// auxiliary V2 object key retained for future snapshots.
+func (s *SegmentInfo) NativeManifestPath() string {
+	return segmentutil.NativeManifestPath(s.SegmentInfo)
+}
+
+// ValidateCopiedBinlogs rejects older copy targets whose primary record
+// survived but whose V2 binlog mappings were never written.
+func (s *SegmentInfo) ValidateCopiedBinlogs() error {
+	if s.GetLevel() != datapb.SegmentLevel_L0 && s.GetNumOfRows() > 0 && len(s.GetBinlogs()) == 0 &&
+		s.GetManifestPath() != "" && s.NativeManifestPath() == "" {
+		return merr.WrapErrDataIntegrityMsg("missing insert binlogs for StorageV2 segment %d with a legacy manifest key", s.GetID())
+	}
+	return nil
 }
 
 // EnsureStats returns a non-nil Statistics view for read-only aggregate
@@ -390,7 +407,7 @@ func (s *SegmentsInfo) DropSegment(segmentID UniqueID) {
 // be empty after recovery or contain only an incremental update, so an
 // array-derived count would be wrong.
 func normalizeSegmentRowCount(segProto *datapb.SegmentInfo) {
-	if segProto.GetStorageVersion() == storage.StorageV3 || segProto.GetManifestPath() != "" {
+	if segProto.GetStorageVersion() == storage.StorageV3 || segmentutil.NativeManifestPath(segProto) != "" {
 		return
 	}
 	segmentutil.ReCalcRowCount(segProto, segProto)
@@ -693,11 +710,11 @@ func (s *SegmentInfo) getDeltaCount() int64 {
 // SegmentInfoSelector is the function type to select SegmentInfo from meta
 type SegmentInfoSelector func(*SegmentInfo) bool
 
-// ValidateManifestSegment checks that segments with manifest_path have empty
+// ValidateManifestSegment checks that segments with a native manifest have empty
 // legacy stats fields. Returns a descriptive message if validation fails,
 // or empty string if the segment is valid.
 func ValidateManifestSegment(info *SegmentInfo) string {
-	if info.GetManifestPath() == "" {
+	if info.NativeManifestPath() == "" {
 		return ""
 	}
 

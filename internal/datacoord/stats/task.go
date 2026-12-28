@@ -694,7 +694,7 @@ func (st *StatsTask) prepareJobRequest(ctx context.Context, segment *meta.Segmen
 		JsonStatsMaxShreddingColumns:     Params.DataCoordCfg.JSONStatsMaxShreddingColumns.GetAsInt64(),
 		JsonStatsShreddingRatioThreshold: Params.DataCoordCfg.JSONStatsShreddingRatioThreshold.GetAsFloat(),
 		JsonStatsWriteBatchSize:          Params.DataCoordCfg.JSONStatsWriteBatchSize.GetAsInt64(),
-		ManifestPath:                     segment.GetManifestPath(),
+		ManifestPath:                     segment.NativeManifestPath(),
 		EnableManifestDelta:              true,
 	}
 	if err := meta.WrapPluginContext(segment.GetCollectionID(), collInfo.Schema.GetProperties(), req); err != nil {
@@ -725,7 +725,7 @@ func (st *StatsTask) SetJobInfo(ctx context.Context, result *workerpb.StatsResul
 		// For V2 segments (no manifest), persist statsLogs and bm25Logs.
 		// For V3 segments (manifest set), stats are already in manifest.
 		segment := st.Meta.GetHealthySegment(ctx, st.GetTargetSegmentID())
-		if segment != nil && segment.GetManifestPath() == "" {
+		if segment != nil && segment.NativeManifestPath() == "" {
 			var operators []meta.SegmentOperator
 			if len(result.GetStatsLogs()) > 0 {
 				operators = append(operators, meta.SetStatslogs(result.GetStatsLogs()))

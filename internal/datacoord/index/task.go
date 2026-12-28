@@ -38,6 +38,7 @@ import (
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/internal/util/indexparamcheck"
 	"github.com/milvus-io/milvus/internal/util/pklookupfixture"
+	"github.com/milvus-io/milvus/internal/util/segmentutil"
 	"github.com/milvus-io/milvus/internal/util/vecindexmgr"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -735,7 +736,7 @@ func estimateVectorArrayElementCountForIndexBuild(segment *datapb.SegmentInfo, s
 		// parent struct is non-nullable. It contributes zero indexed vectors.
 		return vectorArrayElementCountEstimate{emptyOnStaleSchema: true}, nil
 	}
-	if errors.Is(err, errVectorArrayFieldBinlogNotFound) && segment.GetManifestPath() != "" {
+	if errors.Is(err, errVectorArrayFieldBinlogNotFound) && segmentutil.NativeManifestPath(segment) != "" {
 		// A recovered StorageV3 segment reloads with empty in-memory binlog arrays
 		// (per-field KVs are not persisted), so the element count is unknowable
 		// here — but the manifest is authoritative and the worker build reads it.
@@ -981,7 +982,7 @@ func (it *indexBuildTask) prepareJobRequest(ctx context.Context, segment *meta.S
 		LackBinlogRows:            segIndex.NumRows - totalRows,
 		InsertLogs:                segment.GetBinlogs(),
 		ReadBasisBytes:            readBasis,
-		Manifest:                  segment.GetManifestPath(),
+		Manifest:                  segment.NativeManifestPath(),
 		ExternalSource:            schema.GetExternalSource(),
 		ExternalSpec:              schema.GetExternalSpec(),
 	}

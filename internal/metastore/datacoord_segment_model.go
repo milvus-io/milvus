@@ -33,7 +33,7 @@ import (
 
 // A segment is stored as one record without its binlogs, and, for a V2
 // segment, one record per field and binlog kind (insert, delta, stats,
-// BM25 stats). A V3 segment (one with a manifest) keeps its binlogs in the
+// BM25 stats). A V3 segment keeps its binlogs in the native
 // manifest and stores the record alone; the binlog types exist for V2
 // segments only.
 
@@ -80,7 +80,7 @@ var SegmentType = RegisterModelType(ModelType{
 })
 
 func isV3Segment(segment *datapb.SegmentInfo) bool {
-	return segment.GetManifestPath() != ""
+	return segmentutil.NativeManifestPath(segment) != ""
 }
 
 // SegmentBinlog is the binlogs of one field of a V2 segment, of one kind.

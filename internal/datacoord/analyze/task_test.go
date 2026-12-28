@@ -421,6 +421,13 @@ func (s *analyzeTaskSuite) TestCreateTaskOnWorker_ManifestPropagated() {
 	origMin := Params.DataCoordCfg.ClusteringCompactionMinCentroidsNum.SwapTempValue("1")
 	defer Params.DataCoordCfg.ClusteringCompactionMinCentroidsNum.SwapTempValue(origMin)
 
+	legacy := s.mt.GetSegment(s.T().Context(), 102)
+	defer s.mt.Segments.SetSegment(102, legacy)
+	copied := legacy.Clone()
+	copied.StorageVersion = storage.StorageV2
+	copied.ManifestPath = "files/insert_log/1/2/102/_metadata/manifest.json"
+	s.mt.Segments.SetSegment(102, copied)
+
 	// Segment 101 becomes a recovered StorageV3 segment: manifest set, no binlogs.
 	s.mt.Segments.SetSegment(101, &meta.SegmentInfo{
 		SegmentInfo: &datapb.SegmentInfo{
@@ -460,7 +467,7 @@ func (s *analyzeTaskSuite) TestCreateTaskOnWorker_ManifestPropagated() {
 		if stat101.ManifestPath == "" || len(stat101.LogIDs) != 0 {
 			return false
 		}
-		// V1: manifest empty, logIDs present.
+		// The copied V2 object key does not replace the log IDs.
 		if stat102.ManifestPath != "" || len(stat102.LogIDs) != 2 {
 			return false
 		}

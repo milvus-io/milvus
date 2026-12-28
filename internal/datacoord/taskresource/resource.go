@@ -627,12 +627,12 @@ func EstimateSegmentSize(segment *meta.SegmentInfo, schema *schemapb.CollectionS
 
 // decodesWholeColumnGroup reports whether a worker reading one field of the
 // segment decodes the field's whole column group. A storage v2 segment
-// without a manifest is read through its insert files, and that reader does
+// without a native manifest is read through its insert files, and that reader does
 // not project columns. A manifest reader (storage v2 with a manifest, and
 // storage v3) projects the one column, and storage v1 records each field in
 // its own binlog.
 func decodesWholeColumnGroup(segment *meta.SegmentInfo) bool {
-	return segment.GetStorageVersion() == storage.StorageV2 && segment.GetManifestPath() == ""
+	return segment.GetStorageVersion() == storage.StorageV2 && segment.NativeManifestPath() == ""
 }
 
 // logicalSizeBytes combines validated field totals before rounding validity

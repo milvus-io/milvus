@@ -660,6 +660,22 @@ func TestSetSegmentNormalizesRowCount(t *testing.T) {
 			want: 30,
 		},
 		{
+			name: "v2 plain manifest key still uses binlog counts",
+			segment: &datapb.SegmentInfo{
+				ID: 6, NumOfRows: 70, StorageVersion: storage.StorageV2, ManifestPath: "files/insert_log/1/2/6/_metadata/manifest.json",
+				Binlogs: []*datapb.FieldBinlog{{FieldID: 100, Binlogs: []*datapb.Binlog{{EntriesNum: 5}}}},
+			},
+			want: 5,
+		},
+		{
+			name: "v2 packed manifest descriptor retains its count",
+			segment: &datapb.SegmentInfo{
+				ID: 7, NumOfRows: 70, StorageVersion: storage.StorageV2, ManifestPath: ` {"ver":1,"base_path":"files/insert_log/1/2/7"}`,
+				Binlogs: []*datapb.FieldBinlog{{FieldID: 100, Binlogs: []*datapb.Binlog{{EntriesNum: 5}}}},
+			},
+			want: 70,
+		},
+		{
 			name: "v2 consistent row count is left alone",
 			segment: &datapb.SegmentInfo{
 				ID: 2, NumOfRows: 30, StorageVersion: storage.StorageV2,

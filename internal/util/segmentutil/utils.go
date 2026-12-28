@@ -2,6 +2,7 @@ package segmentutil
 
 import (
 	"context"
+	"strings"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
@@ -9,6 +10,18 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 )
+
+// NativeManifestPath returns the pointer used to read manifest-backed data.
+// As in snapshot import, a V2 path can be a plain object key alongside
+// explicit binlogs. Keep packed JSON descriptors and the path-based fallback
+// for records without an explicit storage version.
+func NativeManifestPath(seg *datapb.SegmentInfo) string {
+	path := seg.GetManifestPath()
+	if seg.GetStorageVersion() == storage.StorageV2 && !strings.HasPrefix(strings.TrimSpace(path), "{") {
+		return ""
+	}
+	return path
+}
 
 // ToPersistentSegmentInfo returns the public metadata for a selected segment.
 func ToPersistentSegmentInfo(info *datapb.SegmentInfo) *milvuspb.PersistentSegmentInfo {

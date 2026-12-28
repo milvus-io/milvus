@@ -1968,11 +1968,12 @@ func TestGetRecoveryInfoV2_ManifestOnlySegment(t *testing.T) {
 	defer indexMock.UnPatch()
 
 	for _, test := range []struct {
-		name          string
-		prepare       func(*datapb.SegmentInfo)
-		wantFlushed   bool
-		wantGrowing   bool
-		wantRecovered bool
+		name               string
+		prepare            func(*datapb.SegmentInfo)
+		wantFlushed        bool
+		wantGrowing        bool
+		wantRecovered      bool
+		wantIntegrityError bool
 	}{
 		{name: "manifest_only", wantFlushed: true, wantRecovered: true},
 		{name: "earliest_flushed", prepare: func(seg *datapb.SegmentInfo) {
@@ -2008,6 +2009,16 @@ func TestGetRecoveryInfoV2_ManifestOnlySegment(t *testing.T) {
 			seg.StorageVersion = storage.StorageV2
 		}},
 		{name: "empty", prepare: func(seg *datapb.SegmentInfo) { seg.ManifestPath = "" }},
+		{name: "copied_v2_with_binlogs", prepare: func(seg *datapb.SegmentInfo) {
+			seg.StorageVersion = storage.StorageV2
+			seg.ManifestPath = "files/insert_log/1/2/100/_metadata/manifest.json"
+			seg.Binlogs = []*datapb.FieldBinlog{{FieldID: 100, Binlogs: []*datapb.Binlog{{EntriesNum: 50}}}}
+		}, wantFlushed: true, wantRecovered: true},
+		{name: "copied_v2_missing_binlogs", prepare: func(seg *datapb.SegmentInfo) {
+			seg.StorageVersion = storage.StorageV2
+			seg.ManifestPath = "files/insert_log/1/2/100/_metadata/manifest.json"
+			seg.StartPosition = checkpoint
+		}, wantIntegrityError: true},
 		{name: "legacy_binlog", prepare: func(seg *datapb.SegmentInfo) {
 			seg.ManifestPath = ""
 			seg.StorageVersion = storage.StorageV2
@@ -2065,6 +2076,10 @@ func TestGetRecoveryInfoV2_ManifestOnlySegment(t *testing.T) {
 				PartitionIDs: []int64{partitionID},
 			})
 			require.NoError(t, err)
+			if test.wantIntegrityError {
+				require.ErrorIs(t, merr.Error(resp.GetStatus()), merr.ErrDataIntegrity)
+				return
+			}
 			require.NoError(t, merr.Error(resp.GetStatus()))
 			require.Len(t, resp.GetChannels(), 1)
 			assert.Equal(t, checkpoint, resp.GetChannels()[0].GetSeekPosition())
@@ -2082,7 +2097,11 @@ func TestGetRecoveryInfoV2_ManifestOnlySegment(t *testing.T) {
 				require.Len(t, resp.GetSegments(), 1)
 				assert.Equal(t, segmentID, resp.GetSegments()[0].GetID())
 				assert.Equal(t, int64(50), resp.GetSegments()[0].GetNumOfRows())
-				assert.Equal(t, seg.GetManifestPath(), resp.GetSegments()[0].GetManifestPath())
+				if seg.GetStorageVersion() == storage.StorageV2 {
+					assert.Empty(t, resp.GetSegments()[0].GetManifestPath())
+				} else {
+					assert.Equal(t, seg.GetManifestPath(), resp.GetSegments()[0].GetManifestPath())
+				}
 			} else {
 				assert.Empty(t, resp.GetSegments())
 			}
@@ -2821,6 +2840,8 @@ func TestGetSegmentInfo_WithCompaction(t *testing.T) {
 
 		require.NoError(t, svr.meta.AddSegment(context.Background(), meta.NewSegmentInfo(&datapb.SegmentInfo{
 			ID:             legacyChildID,
+			StorageVersion: storage.StorageV2,
+			ManifestPath:   "files/insert_log/102/12/1201/_metadata/manifest.json",
 			CollectionID:   collID,
 			PartitionID:    partID,
 			State:          commonpb.SegmentState_Dropped,

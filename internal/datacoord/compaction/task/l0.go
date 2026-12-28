@@ -402,7 +402,7 @@ func (t *L0CompactionTask) SelectFlushedSegment() ([]*meta.SegmentInfo, []*datap
 			CollectionID:        info.GetCollectionID(),
 			PartitionID:         info.GetPartitionID(),
 			IsSorted:            info.GetIsSorted(),
-			Manifest:            info.GetManifestPath(),
+			Manifest:            info.NativeManifestPath(),
 			CommitTimestamp:     info.GetCommitTimestamp(),
 		})
 	}
@@ -438,7 +438,7 @@ func (t *L0CompactionTask) BuildCompactionRequest() (*datapb.CompactionPlan, err
 			InsertChannel:   segInfo.GetInsertChannel(),
 			Deltalogs:       segInfo.GetDeltalogs(),
 			IsSorted:        segInfo.GetIsSorted(),
-			Manifest:        segInfo.GetManifestPath(),
+			Manifest:        segInfo.NativeManifestPath(),
 			CommitTimestamp: segInfo.GetCommitTimestamp(),
 		})
 		segments = append(segments, segInfo)

@@ -732,6 +732,11 @@ func (s *indexTaskSuite) TestEstimateVectorArrayElementCountForIndexBuild_Manife
 	s.NoError(err)
 	s.True(estimate.manifestBacked)
 	s.False(estimate.emptyOnStaleSchema)
+
+	segment.StorageVersion = storage.StorageV2
+	segment.ManifestPath = "files/insert_log/1/2/3/_metadata/manifest.json"
+	_, err = estimateVectorArrayElementCountForIndexBuild(segment, schema, field)
+	s.ErrorIs(err, errVectorArrayFieldBinlogNotFound)
 }
 
 func (s *indexTaskSuite) TestFieldSchemaForIndexBuildFollowsStructNullability() {

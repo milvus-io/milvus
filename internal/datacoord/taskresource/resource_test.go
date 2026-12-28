@@ -526,7 +526,7 @@ func TestEstimateFieldSize(t *testing.T) {
 		{FieldID: 101, ChildFields: []int64{101}, Binlogs: []*datapb.Binlog{{MemorySize: 4096}}},
 	}
 	v2 := &meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{
-		ID: 6, NumOfRows: rows, StorageVersion: 2, ManifestPath: "m", Binlogs: groups,
+		ID: 6, NumOfRows: rows, StorageVersion: 2, ManifestPath: packed.MarshalManifestPath("m", 1), Binlogs: groups,
 	}}
 	assert.Equal(t, rows*8, EstimateFieldSize(v2, schema, 100))
 	assert.Equal(t, varCharBound, EstimateFieldSize(v2, schema, 102))
@@ -542,6 +542,8 @@ func TestEstimateFieldSize(t *testing.T) {
 	}}
 	assert.Equal(t, 5*testMiB, EstimateFieldSize(v2Files, schema, 100))
 	assert.Equal(t, varCharBound, EstimateFieldSize(v2Files, schema, 102))
+	v2Files.ManifestPath = "files/insert_log/1/2/8/_metadata/manifest.json"
+	assert.Equal(t, 5*testMiB, EstimateFieldSize(v2Files, schema, 100))
 	assert.Equal(t, int64(4096), EstimateFieldSize(v2Files, schema, 101))
 	const wideRows = int64(1_000_000)
 	wide := &meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{
@@ -551,7 +553,7 @@ func TestEstimateFieldSize(t *testing.T) {
 		},
 	}}
 	assert.Equal(t, int64(2<<30), EstimateFieldSize(wide, schema, 100))
-	wide.ManifestPath = "m"
+	wide.ManifestPath = packed.MarshalManifestPath("m", 1)
 	assert.Equal(t, wideRows*8, EstimateFieldSize(wide, schema, 100))
 
 	// A binlog size that is not positive is "not in meta", not "free".

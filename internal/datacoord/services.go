@@ -577,8 +577,8 @@ func (s *Server) appendCompactToDeleteSources(ctx context.Context, clonedInfo *m
 	for _, child := range children {
 		// Keep each child delete source in its native representation. QueryNode
 		// merges both manifest-backed and legacy delete data during segment load.
-		if child.GetManifestPath() != "" {
-			clonedInfo.ChildManifestPaths = append(clonedInfo.ChildManifestPaths, child.GetManifestPath())
+		if manifest := child.NativeManifestPath(); manifest != "" {
+			clonedInfo.ChildManifestPaths = append(clonedInfo.ChildManifestPaths, manifest)
 		} else {
 			clonedChild := child.Clone()
 			if err := binlog.DecompressBinLog(storage.DeleteBinlog, clonedChild.GetCollectionID(), clonedChild.GetPartitionID(), clonedChild.GetID(), clonedChild.GetDeltalogs()); err != nil {
@@ -1115,8 +1115,12 @@ func (s *Server) GetRecoveryInfoV2(ctx context.Context, req *datapb.GetRecoveryI
 			continue
 		}
 
-		binlogs := seg.GetBinlogs()
-		if len(binlogs) == 0 && seg.GetLevel() != datapb.SegmentLevel_L0 && seg.GetManifestPath() == "" {
+		if err := seg.ValidateCopiedBinlogs(); err != nil {
+			resp.Status = merr.Status(err)
+			return resp, nil
+		}
+		manifest := seg.NativeManifestPath()
+		if len(seg.GetBinlogs()) == 0 && seg.GetLevel() != datapb.SegmentLevel_L0 && manifest == "" {
 			continue
 		}
 		rowCount := seg.NumOfRows
@@ -1138,7 +1142,7 @@ func (s *Server) GetRecoveryInfoV2(ctx context.Context, req *datapb.GetRecoveryI
 			NumOfRows:     rowCount,
 			Level:         seg.GetLevel(),
 			IsSorted:      seg.GetIsSorted(),
-			ManifestPath:  seg.GetManifestPath(),
+			ManifestPath:  manifest,
 			DataVersion:   seg.GetDataVersion(),
 		})
 	}

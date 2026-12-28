@@ -14,8 +14,10 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/datacoord/copysegment"
 	"github.com/milvus-io/milvus/internal/datacoord/index"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
+	kvdatacoord "github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
@@ -29,6 +31,65 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
+
+func TestQueryViewCopiedV2SegmentWithManifestAfterRestart(t *testing.T) {
+	setSegmentChangeTestParam(t, &Params.DataCoordCfg.SegmentChangeEnabled, "false")
+	ctx := t.Context()
+	catalog := kvdatacoord.NewCatalog(meta.NewMetaMemoryKV(), "")
+	mt, domains := index.BootMetaForRestart(t, catalog, 100)
+	require.NoError(t, mt.AddSegment(ctx, meta.NewSegmentInfo(&datapb.SegmentInfo{
+		ID: 2001, CollectionID: 100, PartitionID: 10, InsertChannel: "ch1",
+		State: commonpb.SegmentState_Importing, IsImporting: true, NumOfRows: 12,
+		StorageVersion: storage.StorageV2, Level: datapb.SegmentLevel_L1, TransformStartAfterTimetick: 1,
+	})))
+	task := copysegment.CreateTestCopyTask(100, 2001)
+	copies, err := copysegment.NewCopySegmentMeta(ctx, catalog, mt, domains.IndexMeta, nil, nil)
+	require.NoError(t, err)
+	require.NoError(t, copies.AddTask(ctx, task))
+	const manifest = "files/insert_log/100/10/2001/_metadata/manifest.json"
+	result := &datapb.QueryCopySegmentResponse{
+		TaskID: task.GetTaskId(), State: datapb.CopySegmentTaskState_CopySegmentTaskCompleted,
+		SegmentResults: []*datapb.CopySegmentResult{{
+			SegmentId: 2001, ImportedRows: 12, ManifestPath: manifest,
+			Binlogs:   []*datapb.FieldBinlog{{FieldID: 100, Binlogs: []*datapb.Binlog{{LogID: 11, EntriesNum: 12}}}},
+			Deltalogs: []*datapb.FieldBinlog{meta.GetFieldBinlogIDs(0, 12)},
+			Statslogs: []*datapb.FieldBinlog{meta.GetFieldBinlogIDs(100, 13)},
+			Bm25Logs:  []*datapb.FieldBinlog{meta.GetFieldBinlogIDs(101, 14)},
+		}},
+	}
+	require.NoError(t, copysegment.SyncCopySegmentTask(ctx, task, result, copies, mt, domains.IndexMeta))
+
+	// Rebuild DataCoord from the catalog, without any of the worker's in-memory binlogs.
+	restarted, _ := index.BootMetaForRestart(t, catalog, 100)
+	segment := restarted.GetSegment(ctx, 2001)
+	require.NotNil(t, segment)
+	require.Equal(t, manifest, segment.GetManifestPath())
+	require.Len(t, segment.GetBinlogs(), 1)
+	projection, err := restarted.LoadableProjection(ctx, 100, nil)
+	require.NoError(t, err)
+	require.Len(t, projection, 1)
+	require.Zero(t, projection[0].ManifestVersion)
+
+	server := &Server{meta: restarted}
+	info, _, err := server.getQueryViewSegmentLoadInfo(ctx, 100, 2001, segment, nil, nil, types.QueryViewIndexFull)
+	require.NoError(t, err)
+	require.Empty(t, info.GetManifestPath(), "the V2 object key is not a native manifest revision")
+	for id, logs := range map[int64][]*datapb.FieldBinlog{
+		11: info.GetBinlogPaths(), 12: info.GetDeltalogs(), 13: info.GetStatslogs(), 14: info.GetBm25Logs(),
+	} {
+		require.Len(t, logs, 1)
+		require.Len(t, logs[0].GetBinlogs(), 1)
+		log := logs[0].GetBinlogs()[0]
+		require.Equal(t, id, log.GetLogID())
+		require.NotEmpty(t, log.GetLogPath())
+	}
+
+	// A V2 object on its own cannot recover an already missing mapping.
+	incomplete := segment.Clone()
+	incomplete.Binlogs = nil
+	_, _, err = server.getQueryViewSegmentLoadInfo(ctx, 100, 2001, incomplete, nil, nil, types.QueryViewIndexFull)
+	require.ErrorIs(t, err, merr.ErrDataIntegrity)
+}
 
 func TestQueryViewSegmentLoadInfoPreservesV3ResourceStatistics(t *testing.T) {
 	manifest := packed.MarshalManifestPath("files/insert_log/1/2/10", 1)

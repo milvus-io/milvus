@@ -336,9 +336,12 @@ func (m *Meta) commitSegmentChangeGroupInternal(ctx context.Context, g *model.Se
 // segments). The caller supplies an immutable SegmentMeta snapshot. Group
 // publication additionally holds the member manifest lock through its commit.
 func loadableSegmentOf(seg *SegmentInfo) (dataview.LoadableSegment, error) {
+	if err := seg.ValidateCopiedBinlogs(); err != nil {
+		return dataview.LoadableSegment{}, err
+	}
 	manifestVersion := int64(0)
-	if seg.GetManifestPath() != "" {
-		_, mv, err := packed.UnmarshalManifestPath(seg.GetManifestPath())
+	if manifest := seg.NativeManifestPath(); manifest != "" {
+		_, mv, err := packed.UnmarshalManifestPath(manifest)
 		if err != nil {
 			return dataview.LoadableSegment{}, merr.WrapErrStorage(err, "failed to parse Manifest path for Segment %d", seg.GetID())
 		}

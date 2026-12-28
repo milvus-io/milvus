@@ -322,7 +322,7 @@ func (m *Meta) segmentLoadNormalizer() metacache.SegmentNormalizer {
 		}
 		// A segment persisted before the row-count reconciliation existed can
 		// carry a stale NumOfRows; correct it once, on the way in.
-		if segment.GetStorageVersion() != storage.StorageV3 && segment.GetManifestPath() == "" {
+		if segment.GetStorageVersion() != storage.StorageV3 && segmentutil.NativeManifestPath(segment) == "" {
 			if corrected := segmentutil.CalcRowCountFromBinLog(segment); corrected > 0 && corrected != segment.GetNumOfRows() {
 				clone()
 				normalized.NumOfRows = corrected
@@ -1251,7 +1251,7 @@ func (u *L0ManifestUpdate) prepare(modPack *UpdateSegmentPack) bool {
 		return modPack.Fail(merr.WrapErrServiceInternalMsg("StorageV3 L0 manifest publication must use CommitSegmentManifest, segmentID=%d", u.SegmentID))
 	}
 
-	if u.Segment.GetManifestPath() == "" {
+	if u.Segment.NativeManifestPath() == "" {
 		if err := binlog.CompressFieldBinlogs(u.deltalogs); err != nil {
 			return modPack.Fail(err)
 		}
@@ -1296,7 +1296,7 @@ func (u *L0ManifestUpdate) submitManifest(ctx context.Context, io *packed.Manife
 func CommitL0ManifestUpdates(ctx context.Context, executor *manifestCommitExecutor, updates []*L0ManifestUpdate) error {
 	groups := make(map[int64][]*L0ManifestUpdate)
 	for _, update := range updates {
-		if update.Segment.GetManifestPath() != "" {
+		if update.Segment.NativeManifestPath() != "" {
 			groups[update.SegmentID] = append(groups[update.SegmentID], update)
 		}
 	}
@@ -1353,7 +1353,7 @@ func CommitL0ManifestUpdates(ctx context.Context, executor *manifestCommitExecut
 }
 
 func (u *L0ManifestUpdate) apply(modPack *UpdateSegmentPack) bool {
-	if u.Segment.GetManifestPath() != "" {
+	if u.Segment.NativeManifestPath() != "" {
 		if err := updateManifestPathIfNewer(u.Segment, u.ManifestPath); err != nil {
 			return modPack.Fail(err)
 		}
@@ -1365,7 +1365,7 @@ func (u *L0ManifestUpdate) apply(modPack *UpdateSegmentPack) bool {
 // manifest writer and the segment-manifest commit adapter use it, so merging,
 // statistics accumulation, retry deduplication, and path elision are shared.
 func applyL0Deltalogs(modPack *UpdateSegmentPack, segmentID int64, segment *SegmentInfo, deltalogs []*datapb.FieldBinlog) bool {
-	if segment.GetManifestPath() != "" {
+	if segment.NativeManifestPath() != "" {
 		clearBinlogPaths(deltalogs)
 	}
 	return addDeltalogsToSegment(modPack, segmentID, segment, deltalogs)
