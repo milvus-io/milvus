@@ -205,7 +205,11 @@ class TestRestfulStructArrayTextMatch(TestBase):
         check_queries("growing")
         flush_rsp = self.collection_client.flush(name)
         assert flush_rsp["code"] == 0, flush_rsp
-        time.sleep(2.0)
+        rel_rsp = self.collection_client.collection_release(collection_name=name)
+        assert rel_rsp["code"] == 0, rel_rsp
+        load_rsp = self.collection_client.collection_load(collection_name=name)
+        assert load_rsp["code"] == 0, load_rsp
+        self.wait_load_completed(name)
         check_queries("sealed")
 
         # Negative REST DDL: enable_match=true without enable_analyzer=true rejected with code 1100
