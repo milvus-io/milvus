@@ -2,6 +2,8 @@ package queryclient
 
 import (
 	"context"
+	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -227,6 +229,131 @@ func TestLegacyShardSearchReductionPreservesEmptyWorkerFeatureBits(t *testing.T)
 	require.Equal(t, uint64((1<<1)|(1<<4)), result.GetFeatureBits())
 	require.EqualValues(t, 5, result.GetScannedRemoteBytes())
 	require.EqualValues(t, 30, result.GetScannedTotalBytes())
+}
+
+func TestLegacyShardSearchCollectorMaxOutputSizeWorkerSplitParity(t *testing.T) {
+	setupTestReplicaRouting(t)
+	paramtable.Init()
+	id := qviews.ShardID{VChannel: "p_1v0", ReplicaID: 1}
+	plan := ShardPlan{ShardID: id, Mvcc: &viewpb.QueryPlanMVCC{GrowingTimetick: 100}}
+
+	withLimit := func(t *testing.T, limit int64) {
+		t.Helper()
+		item := &paramtable.Get().QuotaConfig.MaxOutputSize
+		old := item.GetValue()
+		require.NoError(t, paramtable.Get().Save(item.Key, strconv.FormatInt(limit, 10)))
+		t.Cleanup(func() {
+			require.NoError(t, paramtable.Get().Save(item.Key, old))
+		})
+	}
+	makeSearchData := func(ids []int64, scores []float32, payloadLen int) *schemapb.SearchResultData {
+		vals := make([]string, len(ids))
+		for i := range vals {
+			vals[i] = strings.Repeat("x", payloadLen)
+		}
+		return &schemapb.SearchResultData{
+			NumQueries: 1,
+			TopK:       3,
+			Topks:      []int64{int64(len(ids))},
+			Ids:        shardTestIDs(ids...),
+			Scores:     scores,
+			FieldsData: []*schemapb.FieldData{{
+				FieldId:   101,
+				FieldName: "text",
+				Type:      schemapb.DataType_VarChar,
+				Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
+					Data: &schemapb.ScalarField_StringData{StringData: &schemapb.StringArray{Data: vals}},
+				}},
+			}},
+		}
+	}
+
+	// Simulate offset=2, limit=1 (shard TopK=3) with three 1,000-byte hits under a 2,500-byte cap.
+	// Both 1-worker and 2-worker shard layouts must enforce maxOutputSize identically.
+	for _, advanced := range []bool{false, true} {
+		mode := "plain"
+		if advanced {
+			mode = "hybrid"
+		}
+		t.Run(mode, func(t *testing.T) {
+			req := &internalpb.SearchRequest{Nq: 1, Topk: 3, MetricType: "IP", IsAdvanced: advanced}
+			if advanced {
+				req.SubReqs = []*internalpb.SubSearchRequest{{Nq: 1, Topk: 3, MetricType: "IP"}}
+			}
+			wrapWorker := func(data *schemapb.SearchResultData) *internalpb.SearchResults {
+				if advanced {
+					return &internalpb.SearchResults{
+						Status:     merr.Success(),
+						IsAdvanced: true,
+						SubResults: []*internalpb.SubSearchResults{{
+							ReqIndex:   0,
+							NumQueries: 1,
+							TopK:       3,
+							MetricType: "IP",
+							ResultData: data,
+						}},
+					}
+				}
+				return &internalpb.SearchResults{
+					Status:     merr.Success(),
+					NumQueries: 1,
+					TopK:       3,
+					MetricType: "IP",
+					ResultData: data,
+				}
+			}
+
+			layouts := []struct {
+				name    string
+				workers []*internalpb.SearchResults
+			}{
+				{
+					name: "1_worker",
+					workers: []*internalpb.SearchResults{
+						wrapWorker(makeSearchData([]int64{1, 2, 3}, []float32{0.9, 0.8, 0.7}, 1000)),
+					},
+				},
+				{
+					name: "2_workers",
+					workers: []*internalpb.SearchResults{
+						wrapWorker(makeSearchData([]int64{1, 2}, []float32{0.9, 0.8}, 1000)),
+						wrapWorker(makeSearchData([]int64{3}, []float32{0.7}, 1000)),
+					},
+				},
+			}
+
+			t.Run("exceeds_limit", func(t *testing.T) {
+				withLimit(t, 2500)
+				for _, tc := range layouts {
+					t.Run(tc.name, func(t *testing.T) {
+						collector := newLegacySearchCollector()
+						for _, w := range tc.workers {
+							require.NoError(t, collector.Add(id, &viewpb.SearchOnViewResponse{LegacyResults: w}))
+						}
+						_, err := collector.Reduce(t.Context(), req, []ShardPlan{plan})
+						require.Error(t, err)
+						require.ErrorIs(t, err, merr.ErrParameterInvalid)
+						require.ErrorContains(t, err, "maxOutputSize")
+					})
+				}
+			})
+
+			t.Run("within_limit", func(t *testing.T) {
+				withLimit(t, 3000)
+				for _, tc := range layouts {
+					t.Run(tc.name, func(t *testing.T) {
+						collector := newLegacySearchCollector()
+						for _, w := range tc.workers {
+							require.NoError(t, collector.Add(id, &viewpb.SearchOnViewResponse{LegacyResults: w}))
+						}
+						results, err := collector.Reduce(t.Context(), req, []ShardPlan{plan})
+						require.NoError(t, err)
+						require.Len(t, results, 1)
+					})
+				}
+			})
+		})
+	}
 }
 
 func TestIsEmptySuccessfulQueryResponsePreservesAccounting(t *testing.T) {

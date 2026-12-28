@@ -168,3 +168,119 @@ func TestAppendFinalSearchChunkMaxOutputSizeStopsMidChunk(t *testing.T) {
 	// Stopped on row 3 (3000 > 2500) instead of copying all 5 rows.
 	require.Len(t, output.GetScores(), 2)
 }
+
+func makeQueryStringChunk(ids []int64, values []string) *internalpb.RetrieveResults {
+	return &internalpb.RetrieveResults{
+		Status: merr.Success(),
+		Ids: &schemapb.IDs{
+			IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: ids}},
+		},
+		FieldsData: []*schemapb.FieldData{
+			{
+				FieldId:   101,
+				FieldName: "text",
+				Type:      schemapb.DataType_VarChar,
+				Field: &schemapb.FieldData_Scalars{
+					Scalars: &schemapb.ScalarField{
+						Data: &schemapb.ScalarField_StringData{
+							StringData: &schemapb.StringArray{Data: values},
+						},
+					},
+				},
+			},
+		},
+	}
+}
+
+func TestConsumeQueryResultStreamMaxOutputSizeChunkSplitParity(t *testing.T) {
+	wide := strings.Repeat("a", 1000)
+	small := "b"
+
+	type splitCase struct {
+		name   string
+		chunks []*internalpb.RetrieveResults
+	}
+	splits := []splitCase{
+		{
+			name:   "single_chunk_wide_first",
+			chunks: []*internalpb.RetrieveResults{makeQueryStringChunk([]int64{1, 2}, []string{wide, small})},
+		},
+		{
+			name: "two_chunks_wide_first",
+			chunks: []*internalpb.RetrieveResults{
+				makeQueryStringChunk([]int64{1}, []string{wide}),
+				makeQueryStringChunk([]int64{2}, []string{small}),
+			},
+		},
+		{
+			name: "two_chunks_small_first",
+			chunks: []*internalpb.RetrieveResults{
+				makeQueryStringChunk([]int64{1}, []string{small}),
+				makeQueryStringChunk([]int64{2}, []string{wide}),
+			},
+		},
+	}
+
+	t.Run("rejects_across_all_chunk_splits_above_limit", func(t *testing.T) {
+		withTempMaxOutputSize(t, 1000)
+		for _, tc := range splits {
+			t.Run(tc.name, func(t *testing.T) {
+				recv := make([]fakeLegacyQueryRecv, len(tc.chunks))
+				for i, c := range tc.chunks {
+					recv[i] = fakeLegacyQueryRecv{chunk: c}
+				}
+				task := &QueryTask{RetrieveRequest: &internalpb.RetrieveRequest{Limit: 4}}
+				_, err := task.consumeQueryResultStream(&fakeLegacyQueryStream{recv: recv})
+				require.Error(t, err)
+				require.ErrorIs(t, err, merr.ErrParameterInvalid)
+				require.ErrorContains(t, err, "maxOutputSize")
+			})
+		}
+	})
+
+	t.Run("accepts_across_all_chunk_splits_at_exact_limit", func(t *testing.T) {
+		withTempMaxOutputSize(t, 1001)
+		for _, tc := range splits {
+			t.Run(tc.name, func(t *testing.T) {
+				recv := make([]fakeLegacyQueryRecv, len(tc.chunks))
+				for i, c := range tc.chunks {
+					recv[i] = fakeLegacyQueryRecv{chunk: c}
+				}
+				task := &QueryTask{RetrieveRequest: &internalpb.RetrieveRequest{Limit: 4}}
+				res, err := task.consumeQueryResultStream(&fakeLegacyQueryStream{recv: recv})
+				require.NoError(t, err)
+				require.Len(t, res.GetFieldsData()[0].GetScalars().GetStringData().GetData(), 2)
+			})
+		}
+	})
+
+	t.Run("rejects_single_wide_first_chunk_exceeding_limit", func(t *testing.T) {
+		withTempMaxOutputSize(t, 500)
+		task := &QueryTask{RetrieveRequest: &internalpb.RetrieveRequest{Limit: 4}}
+		_, err := task.consumeQueryResultStream(&fakeLegacyQueryStream{
+			recv: []fakeLegacyQueryRecv{{chunk: makeQueryStringChunk([]int64{1}, []string{wide})}},
+		})
+		require.Error(t, err)
+		require.ErrorIs(t, err, merr.ErrParameterInvalid)
+		require.ErrorContains(t, err, "maxOutputSize")
+	})
+
+	t.Run("rejects_single_wide_vector_chunk_exceeding_limit", func(t *testing.T) {
+		withTempMaxOutputSize(t, 500)
+		// 256 float32s = 1024 bytes > 500 bytes (unsafe.Sizeof([]float32) was 24 bytes).
+		vecChunk := &internalpb.RetrieveResults{
+			Status: merr.Success(),
+			Ids: &schemapb.IDs{
+				IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{1}}},
+			},
+			FieldsData: []*schemapb.FieldData{testFloatVectorFieldData("v", make([]float32, 256), 256)},
+		}
+		task := &QueryTask{RetrieveRequest: &internalpb.RetrieveRequest{Limit: 4}}
+		_, err := task.consumeQueryResultStream(&fakeLegacyQueryStream{
+			recv: []fakeLegacyQueryRecv{{chunk: vecChunk}},
+		})
+		require.Error(t, err)
+		require.ErrorIs(t, err, merr.ErrParameterInvalid)
+		require.ErrorContains(t, err, "maxOutputSize")
+	})
+}
