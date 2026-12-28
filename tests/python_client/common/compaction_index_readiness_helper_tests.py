@@ -1520,11 +1520,21 @@ def test_snapshot_rejects_system_index_outside_packed_manifest(location):
         _snapshot_vector_definition(metadata, [segment], 101, "vec")
 
 
-@pytest.mark.parametrize("status, override", [(404, False), (403, False), (404, True)])
-def test_direct_helm_runner_mixcoord(monkeypatch, status, override):
+@pytest.mark.parametrize(
+    "host, status, override, expected_host",
+    [
+        ("release-milvus.ns.svc.cluster.local", 404, False, "release-milvus-mixcoord.ns.svc.cluster.local"),
+        ("release-milvus.jenkins-milvus-ci", 404, False, "release-milvus-mixcoord.jenkins-milvus-ci.svc.cluster.local"),
+        ("release-milvus.ns.svc.cluster.local", 403, False, None),
+        ("release-milvus.ns.svc.cluster.local", 404, True, None),
+        ("release-milvus.ns", 401, False, None),
+        ("release-milvus.ns", 404, True, None),
+        ("release-milvus.ns.example.com", 404, False, None),
+    ],
+)
+def test_direct_helm_runner_mixcoord(monkeypatch, host, status, override, expected_host):
     from common.common_func import param_info
 
-    host = "release-milvus.ns.svc.cluster.local"
     monkeypatch.setattr(param_info, "param_host", host)
     monkeypatch.setattr(param_info, "param_uri", "")
     monkeypatch.setattr(param_info, "param_secure", False)
@@ -1539,13 +1549,14 @@ def test_direct_helm_runner_mixcoord(monkeypatch, status, override):
     ok.json.return_value = {"configs": [{"key": "dataCoord.segmentPKReadyPolicy", "value": "pk_indexed"}]}
     get = Mock(side_effect=[failed, ok])
     monkeypatch.setattr(compaction_utils.requests, "get", get)
-    if status != 404 or override:
+    if expected_host is None:
         with pytest.raises(requests.HTTPError):
             compaction_utils.pk_ready_policy(3)
         get.assert_called_once()
     else:
         assert compaction_utils.pk_ready_policy(3) == "pk_indexed"
-        assert get.call_args.args == ("http://release-milvus-mixcoord.ns.svc.cluster.local:9091/management/config/get",)
+        assert get.call_count == 2
+        assert get.call_args.args == (f"http://{expected_host}:9091/management/config/get",)
         assert 0 < get.call_args.kwargs["timeout"] <= 3
 
 
