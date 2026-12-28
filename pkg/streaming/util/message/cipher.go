@@ -6,12 +6,12 @@ import (
 	"fmt"
 	"math"
 	"net"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
+	"unsafe"
 
 	"github.com/cockroachdb/errors"
 	"google.golang.org/grpc/codes"
@@ -68,39 +68,28 @@ func HasCipherHeader(msg BasicMessage) bool {
 	return msg != nil && msg.Properties().Exist(messageCipherHeader)
 }
 
-// HasCipherExpected reports whether msg carries a WAL-boundary cipher marker (_ce).
-func HasCipherExpected(msg BasicMessage) bool {
-	return msg != nil && msg.Properties().Exist(messageCipherExpected)
-}
-
-// CipherExpectedEzID parses the positive encryption zone ID from _ce if present.
-func CipherExpectedEzID(msg BasicMessage) (int64, bool, error) {
-	if msg == nil {
-		return 0, false, nil
-	}
-	raw, ok := msg.Properties().Get(messageCipherExpected)
-	if !ok {
-		return 0, false, nil
-	}
-	ezID, err := strconv.ParseInt(raw, 10, 64)
-	if err != nil || ezID <= 0 {
-		return 0, true, merr.WrapErrServiceInternalMsg("invalid cipher expected ezID %q", raw)
-	}
-	return ezID, true, nil
-}
-
 // IsKmsKeyInvalidError reports whether err represents a revoked or invalid KMS key.
 func IsKmsKeyInvalidError(err error) bool {
 	return isKmsKeyInvalidError(err)
 }
 
-// EncryptMutableMessageForWAL acquires a one-time encryptor for (ezID, collectionID),
-// encrypts the body of msg immediately, and returns an outbound message backed by a
-// single owned wire buffer carrying _ch without _ce. The encryptor and safeKey are
-// never cached or passed across layers. The original msg remains plaintext and
-// unmodified so the caller can seed globalBodyCache via CacheDecryptedPayload after
-// constructing the encrypted ImmutableMessage.
-func EncryptMutableMessageForWAL(msg MutableMessage, ezID int64, collectionID int64) (MutableMessage, error) {
+// PreEncryptedWALBody holds the opaque ciphertext, encoded cipher header (_ch),
+// and source body identity produced by EncryptBodyForWAL so WAL assembly can
+// pack the final message header after mutation without retaining any encryptor
+// or key material.
+type PreEncryptedWALBody struct {
+	ciphertext          []byte
+	encodedCipherHeader string
+	sourceBodyPtr       *byte
+	sourceBodyLen       int
+}
+
+// EncryptBodyForWAL acquires a one-time encryptor for (ezID, collectionID),
+// encrypts the body of msg immediately, encodes _ch, and discards the encryptor
+// and safeKey before returning. The returned PreEncryptedWALBody retains only
+// the opaque ciphertext, encoded _ch, and source bodyBytes identity guard for
+// AssembleEncryptedWALMessage. The original msg remains plaintext and unmodified.
+func EncryptBodyForWAL(msg MutableMessage, ezID, collectionID int64) (*PreEncryptedWALBody, error) {
 	if msg == nil {
 		return nil, merr.WrapErrServiceInternalMsg("nil message for WAL encryption")
 	}
@@ -145,23 +134,56 @@ func EncryptMutableMessageForWAL(msg MutableMessage, ezID int64, collectionID in
 		return nil, merr.Wrap(err, "failed to encode cipher header")
 	}
 
+	return &PreEncryptedWALBody{
+		ciphertext:          ciphertext,
+		encodedCipherHeader: ch,
+		sourceBodyPtr:       unsafe.SliceData(m.bodyBytes),
+		sourceBodyLen:       len(m.bodyBytes),
+	}, nil
+}
+
+// AssembleEncryptedWALMessage combines pre-encrypted ciphertext and _ch from
+// EncryptBodyForWAL with the final properties and header of msg into an outbound
+// MutableMessage backed by a single owned wire buffer with zero slice references
+// to msg. Fails closed if msg's bodyBytes was replaced or resized after
+// EncryptBodyForWAL.
+func AssembleEncryptedWALMessage(msg MutableMessage, pre *PreEncryptedWALBody) (MutableMessage, error) {
+	if msg == nil {
+		return nil, merr.WrapErrServiceInternalMsg("nil message for WAL encryption assembly")
+	}
+	if pre == nil || pre.encodedCipherHeader == "" {
+		return nil, merr.WrapErrServiceInternalMsg("nil or empty pre-encrypted WAL body")
+	}
+	if !msg.MessageType().CanEnableCipher() {
+		return nil, merr.WrapErrServiceInternalMsg("message type %s cannot enable cipher", msg.MessageType())
+	}
+	m := messageParts(msg)
+	if err := ValidateMessageFrame(m); err != nil {
+		return nil, err
+	}
+	if m.properties.Exist(messageCipherHeader) {
+		return nil, merr.WrapErrServiceInternalMsg("message already carries cipher header")
+	}
+	if unsafe.SliceData(m.bodyBytes) != pre.sourceBodyPtr || len(m.bodyBytes) != pre.sourceBodyLen {
+		return nil, merr.WrapErrServiceInternalMsg("message body mutated after WAL pre-encryption")
+	}
+
 	props := m.properties.Clone()
-	props.Delete(messageCipherExpected)
-	props.Set(messageCipherHeader, ch)
+	props.Set(messageCipherHeader, pre.encodedCipherHeader)
 
 	outbound := messageImpl{
 		properties: props,
 		sharedWire: true,
 	}
 	if m.framed {
-		bodyLen := len(ciphertext)
+		bodyLen := len(pre.ciphertext)
 		headerLen := len(m.headerBytes)
 		if uint64(headerLen) > math.MaxUint32 {
 			return nil, merr.WrapErrServiceInternalMsg("WAL header length %d exceeds uint32", headerLen)
 		}
 		headerEnd := bodyLen + headerLen
 		raw := make([]byte, headerEnd+frameTrailerSize)
-		copy(raw, ciphertext)
+		copy(raw, pre.ciphertext)
 		copy(raw[bodyLen:headerEnd], m.headerBytes)
 		binary.BigEndian.PutUint32(raw[headerEnd:], uint32(headerLen))
 
@@ -170,11 +192,39 @@ func EncryptMutableMessageForWAL(msg MutableMessage, ezID int64, collectionID in
 		outbound.headerBytes = raw[bodyLen:headerEnd:headerEnd]
 		outbound.framed = true
 	} else {
-		outbound.wirePayload = ciphertext
-		outbound.bodyBytes = ciphertext
+		raw := pre.ciphertext
+		if slicesOverlap(raw, m.bodyBytes) || slicesOverlap(raw, m.wirePayload) {
+			raw = append([]byte(nil), raw...)
+		}
+		raw = raw[:len(raw):len(raw)]
+		outbound.wirePayload = raw
+		outbound.bodyBytes = raw
 		outbound.headerBytes = nil
 	}
 	return &outbound, nil
+}
+
+func slicesOverlap(a, b []byte) bool {
+	if len(a) == 0 || len(b) == 0 {
+		return false
+	}
+	aStart := uintptr(unsafe.Pointer(unsafe.SliceData(a)))
+	bStart := uintptr(unsafe.Pointer(unsafe.SliceData(b)))
+	return aStart < bStart+uintptr(cap(b)) && bStart < aStart+uintptr(cap(a))
+}
+
+// EncryptMutableMessageForWAL acquires a one-time encryptor for (ezID, collectionID),
+// encrypts the body of msg immediately, and returns an outbound message backed by a
+// single owned wire buffer carrying _ch. The encryptor and safeKey are never cached
+// or passed across layers. The original msg remains plaintext and unmodified so the
+// caller can seed globalBodyCache via CacheDecryptedPayload after constructing the
+// encrypted ImmutableMessage.
+func EncryptMutableMessageForWAL(msg MutableMessage, ezID int64, collectionID int64) (MutableMessage, error) {
+	pre, err := EncryptBodyForWAL(msg, ezID, collectionID)
+	if err != nil {
+		return nil, err
+	}
+	return AssembleEncryptedWALMessage(msg, pre)
 }
 
 // ErrKmsKeyInvalid is the error returned when a KMS key is invalid or revoked.

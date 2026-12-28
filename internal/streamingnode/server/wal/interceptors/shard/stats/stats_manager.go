@@ -280,24 +280,13 @@ func (m *StatsManager) allocRowsLocked(segmentID int64, insert ModifiedMetrics, 
 
 // RecordDelete records local delete metrics on matching growing L1 segments.
 func (m *StatsManager) RecordDelete(pchannel string, vchannel string, timeTick uint64, rows uint64, bytes uint64) {
-	_ = m.RecordDeleteWithRollback(pchannel, vchannel, timeTick, rows, bytes)
-}
-
-type affectedDeleteSegment struct {
-	segmentID int64
-	stat      *SegmentStats
-}
-
-// RecordDeleteWithRollback records local delete metrics on matching growing L1
-// segments and returns an idempotent rollback function that reverts the exact
-// recorded delta on those segments if the delete fails before WAL persistence.
-func (m *StatsManager) RecordDeleteWithRollback(pchannel string, vchannel string, timeTick uint64, rows uint64, bytes uint64) func() {
 	if pchannel == "" || vchannel == "" || timeTick == 0 || (rows == 0 && bytes == 0) {
-		return func() {}
+		return
 	}
 
 	m.mu.Lock()
-	var affected []affectedDeleteSegment
+	defer m.mu.Unlock()
+
 	key := channelKey{pchannel: pchannel, vchannel: vchannel}
 	for segmentID := range m.growingL1SegmentsByChannel[key] {
 		stat := m.segmentStats[segmentID]
@@ -308,36 +297,6 @@ func (m *StatsManager) RecordDeleteWithRollback(pchannel string, vchannel string
 		pressure.rows += rows
 		pressure.bytes += bytes
 		m.segmentDeletePressures[segmentID] = pressure
-		affected = append(affected, affectedDeleteSegment{segmentID: segmentID, stat: stat})
-	}
-	m.mu.Unlock()
-
-	if len(affected) == 0 {
-		return func() {}
-	}
-
-	var once sync.Once
-	return func() {
-		once.Do(func() {
-			m.mu.Lock()
-			defer m.mu.Unlock()
-			for _, seg := range affected {
-				if current, ok := m.segmentStats[seg.segmentID]; !ok || current != seg.stat {
-					continue
-				}
-				pressure, ok := m.segmentDeletePressures[seg.segmentID]
-				if !ok {
-					continue
-				}
-				pressure.rows = utils.SaturatingSubUint64(pressure.rows, rows)
-				pressure.bytes = utils.SaturatingSubUint64(pressure.bytes, bytes)
-				if pressure.rows == 0 && pressure.bytes == 0 {
-					delete(m.segmentDeletePressures, seg.segmentID)
-				} else {
-					m.segmentDeletePressures[seg.segmentID] = pressure
-				}
-			}
-		})
 	}
 }
 
@@ -617,135 +576,34 @@ type Allocation struct {
 	RuntimeFlushSize uint64
 }
 
-type pendingAllocationEntry struct {
-	segmentID        int64
-	stat             *SegmentStats
-	modified         ModifiedMetrics
-	runtimeFlushSize uint64
-}
-
-// PendingRowsAllocation represents an accepted batch allocation whose capacity
-// and HWM seal notifications are deferred until Commit and whose accounting
-// can be reverted via Rollback if the write fails strictly before WAL
-// persistence.
-type PendingRowsAllocation struct {
-	manager *StatsManager
-	entries []pendingAllocationEntry
-	sealed  []int64
-	once    sync.Once
-}
-
-// Commit delivers any deferred capacity and HWM seal notifications (idempotent).
-func (p *PendingRowsAllocation) Commit() {
-	if p == nil {
-		return
-	}
-	p.once.Do(func() {
-		for _, id := range p.sealed {
-			p.manager.mu.Lock()
-			stat := p.manager.segmentStats[id]
-			shouldSeal := stat != nil && stat.ShouldBeSealed()
-			p.manager.mu.Unlock()
-			if shouldSeal {
-				p.manager.worker.NotifySealSegment(id, policy.PolicyCapacity())
-			}
-		}
-		p.manager.notifyIfTotalGrowingBytesOverHWM()
-	})
-}
-
-// Rollback reverts the batch's accounting without firing any capacity or HWM
-// seal notifications (idempotent). Segments already unregistered by a
-// concurrent seal/flush are skipped safely.
-func (p *PendingRowsAllocation) Rollback() {
-	if p == nil {
-		return
-	}
-	p.once.Do(func() {
-		m := p.manager
-		m.mu.Lock()
-		defer m.mu.Unlock()
-
-		for _, entry := range p.entries {
-			stat, ok := m.segmentStats[entry.segmentID]
-			if !ok || stat != entry.stat {
-				// Already unregistered by a concurrent seal/flush (which already
-				// subtracted this segment's stats from totals).
-				continue
-			}
-			info, ok := m.segmentIndex[entry.segmentID]
-			if !ok {
-				continue
-			}
-			stat.RollbackRows(entry.modified, entry.runtimeFlushSize)
-			m.totalFlushSize = utils.SaturatingSubUint64(m.totalFlushSize, entry.runtimeFlushSize)
-			m.metricHelper.ObserveFlushPressureBytesUpdate(m.totalFlushSize)
-			m.totalStats.Subtract(stat.Level, entry.modified)
-			if pStats, ok := m.pchannelStats[info.PChannel]; ok {
-				pStats.Subtract(stat.Level, entry.modified)
-				m.metricHelper.ObservePChannelBytesUpdate(info.PChannel, pStats)
-				if pStats.IsZero() {
-					delete(m.pchannelStats, info.PChannel)
-				}
-			}
-			if vStats, ok := m.vchannelStats[info.VChannel]; ok {
-				vStats.Subtract(stat.Level, entry.modified)
-				if vStats.IsZero() {
-					delete(m.vchannelStats, info.VChannel)
-				}
-			}
-		}
-	})
-}
-
-// AllocRowsBatchDeferred validates every segment before changing any accounting,
-// applies the batch under the mutex, and returns a PendingRowsAllocation whose
-// seal/HWM notifications are deferred until Commit (or reverted via Rollback).
-func (m *StatsManager) AllocRowsBatchDeferred(batch []Allocation) (*PendingRowsAllocation, error) {
+// AllocRowsBatch validates every segment before changing any accounting.
+func (m *StatsManager) AllocRowsBatch(batch []Allocation) error {
 	m.mu.Lock()
 	for _, allocation := range batch {
 		stat := m.segmentStats[allocation.SegmentID]
 		if stat == nil || stat.ShouldBeSealed() {
 			m.mu.Unlock()
-			return nil, ErrNotEnoughSpace
+			return ErrNotEnoughSpace
 		}
 		if allocation.Modified.Rows == 0 || allocation.Modified.BinarySize == 0 {
 			m.mu.Unlock()
-			return nil, ErrNotEnoughSpace
+			return ErrNotEnoughSpace
 		}
 	}
-	entries := make([]pendingAllocationEntry, 0, len(batch))
 	var sealed []int64
 	for _, allocation := range batch {
-		rtSize := normalizeRuntimeFlushSize(allocation.Modified, allocation.RuntimeFlushSize)
-		seal, err := m.allocRowsLocked(allocation.SegmentID, allocation.Modified, rtSize)
+		seal, err := m.allocRowsLocked(allocation.SegmentID, allocation.Modified, normalizeRuntimeFlushSize(allocation.Modified, allocation.RuntimeFlushSize))
 		if err != nil {
 			panic("validated batch allocation failed")
 		}
-		entries = append(entries, pendingAllocationEntry{
-			segmentID:        allocation.SegmentID,
-			stat:             m.segmentStats[allocation.SegmentID],
-			modified:         allocation.Modified,
-			runtimeFlushSize: rtSize,
-		})
 		if seal {
 			sealed = append(sealed, allocation.SegmentID)
 		}
 	}
 	m.mu.Unlock()
-	return &PendingRowsAllocation{
-		manager: m,
-		entries: entries,
-		sealed:  sealed,
-	}, nil
-}
-
-// AllocRowsBatch validates every segment before changing any accounting.
-func (m *StatsManager) AllocRowsBatch(batch []Allocation) error {
-	pending, err := m.AllocRowsBatchDeferred(batch)
-	if err != nil {
-		return err
+	for _, id := range sealed {
+		m.worker.NotifySealSegment(id, policy.PolicyCapacity())
 	}
-	pending.Commit()
+	m.notifyIfTotalGrowingBytesOverHWM()
 	return nil
 }

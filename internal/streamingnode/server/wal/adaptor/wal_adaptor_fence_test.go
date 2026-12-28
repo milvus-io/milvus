@@ -263,7 +263,7 @@ func newFenceTestWAL(
 		TxnManager:  txnManager,
 	}
 	lockInterceptor := lockinterceptor.NewInterceptorBuilder().Build(param)
-	allInterceptors := append(beforeLock, lockInterceptor)
+	allInterceptors := append(append([]interceptors.Interceptor(nil), beforeLock...), lockInterceptor, plaintextCipherDecisionTestInterceptor{})
 	chainedInterceptor := interceptors.NewChainedInterceptor(allInterceptors...)
 
 	availableCtx, availableCancel := context.WithCancel(context.Background())
@@ -300,6 +300,21 @@ func newFenceTestWAL(
 	})
 	return w
 }
+
+type plaintextCipherDecisionTestInterceptor struct{}
+
+func (plaintextCipherDecisionTestInterceptor) DoAppend(
+	ctx context.Context,
+	msg message.MutableMessage,
+	appendOp interceptors.Append,
+) (message.MessageID, error) {
+	if _, ok := utility.GetWALCipherDecision(ctx); !ok {
+		ctx = utility.WithWALCipherPlaintext(ctx)
+	}
+	return appendOp(ctx, msg)
+}
+
+func (plaintextCipherDecisionTestInterceptor) Close() {}
 
 func newFenceTestAlterWALMessage() message.MutableMessage {
 	return message.NewAlterWALMessageBuilderV2().

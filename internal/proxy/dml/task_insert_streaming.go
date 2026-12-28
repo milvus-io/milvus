@@ -5,9 +5,7 @@ import (
 
 	"go.opentelemetry.io/otel"
 
-	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/distributed/streaming"
-	"github.com/milvus-io/milvus/internal/util/hookutil"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
@@ -15,22 +13,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
-
-// resolveCollectionCipherConfig returns the WAL-boundary cipher config only when
-// cluster encryption is enabled and the collection properties specify a positive
-// cipher.ezID. Clusters without a cipher plugin (e.g. unencrypted CDC secondaries
-// or clusters restored from an encrypted backup) must treat historical cipher.ezID
-// properties as plaintext writes without _ce.
-func resolveCollectionCipherConfig(properties []*commonpb.KeyValuePair, collectionID int64) *message.CipherConfig {
-	if !hookutil.IsClusterEncryptionEnabled() {
-		return nil
-	}
-	ez := hookutil.GetEzByCollProperties(properties, collectionID).AsMessageConfig()
-	if ez == nil || ez.EzID <= 0 {
-		return nil
-	}
-	return ez
-}
 
 // we only overwrite the Execute function
 // TODO: InsertMessageHeader does not carry SchemaVersion, which means the consistency gate
@@ -75,12 +57,7 @@ func (it *InsertTask) Execute(ctx context.Context) error {
 			mlog.FieldTaskID(it.ID()),
 			mlog.Bool("is_parition_key", it.partitionKeys != nil))
 
-		var ez *message.CipherConfig
-		if it.schema != nil {
-			ez = resolveCollectionCipherConfig(it.schema.GetProperties(), it.collectionID)
-		}
-
-		msgs, err := packInsertOrUpsertMessages(ctx, it.GetMetaCache(), channelNames, it.insertMsg, it.result.GetIDs(), it.partitionKeys, it.schema, it.schemaVersion, ez, nil, message.IdempotencyKey(it.idempotencyKey), nil, 0, message.MessageTypeInsert, it.writeRoute, rows)
+		msgs, err := packInsertOrUpsertMessages(ctx, it.GetMetaCache(), channelNames, it.insertMsg, it.result.GetIDs(), it.partitionKeys, it.schema, it.schemaVersion, nil, message.IdempotencyKey(it.idempotencyKey), nil, 0, message.MessageTypeInsert, it.writeRoute, rows)
 		if err != nil {
 			mlog.Warn(ctx, "failed to pack Insert WAL messages", mlog.Err(err))
 			err = projectPartialCommitErr(err, false, "insert repack failed after partial shard commit")

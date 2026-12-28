@@ -284,10 +284,11 @@ func (w *walAdaptorImpl) Append(ctx context.Context, msg message.MutableMessage)
 				return notPersistHint.MessageID, nil
 			}
 
-			// Prepare the outbound message (WAL-boundary encryption + _ce backstop)
-			// BEFORE attempting any physical write. Cipher / _ce errors occur before
-			// storage is touched, so physical durability is not ambiguous and they
-			// must never call markUnavailable on the shared PChannel WAL.
+			// Prepare the outbound message (fail-closed WALCipherDecision check +
+			// encrypted frame assembly) BEFORE attempting any physical write.
+			// Assembly or missing-decision errors occur before storage is touched,
+			// so physical durability is not ambiguous and they must never call
+			// markUnavailable on the shared PChannel WAL.
 			outbound, plaintextPayload, err := prepareOutboundForWAL(ctx, msg)
 			if err != nil {
 				return nil, err
@@ -378,32 +379,28 @@ func (w *walAdaptorImpl) markFenced(ctx context.Context, err error) {
 	}
 }
 
-// prepareOutboundForWAL runs WAL-boundary encryption (when a WALCipherTarget is
-// attached to ctx) and enforces the fail-closed _ce backstop before any
-// physical WAL write. All errors returned here happen strictly before storage
-// persistence and are marked via utility.MarkPrePersistenceError so upstream
-// interceptors can roll back pre-allocated accounting.
-// When encryption runs, it returns the owned encrypted outbound message along
+// prepareOutboundForWAL enforces the fail-closed WALCipherDecision contract for
+// cipher-eligible messages and assembles the owned encrypted WAL frame from
+// shard_interceptor's pre-encrypted body before any physical WAL write.
+// When assembly runs, it returns the owned encrypted outbound message along
 // with the original plaintext body bytes so timetick can seed the plaintext
 // cache on the encrypted WAB immutable message.
 func prepareOutboundForWAL(ctx context.Context, msg message.MutableMessage) (message.MutableMessage, []byte, error) {
-	outbound := msg
-	var plaintextPayload []byte
-	if target, ok := utility.GetWALCipherTarget(ctx); ok {
-		var err error
-		outbound, err = message.EncryptMutableMessageForWAL(msg, target.EzID, target.CollectionID)
-		if err != nil {
-			return nil, nil, utility.MarkPrePersistenceError(classifyWALCipherAppendError(ctx, err))
-		}
-		plaintextPayload = msg.Payload()
+	if !msg.MessageType().CanEnableCipher() || message.HasCipherHeader(msg) {
+		return msg, nil, nil
 	}
-	// Safety backstop: never persist an unencrypted message marked cipher-expected.
-	if message.HasCipherExpected(outbound) {
-		return nil, nil, utility.MarkPrePersistenceError(
-			status.NewUnrecoverableError("refusing to persist unencrypted message carrying cipher expected marker"),
-		)
+	decision, ok := utility.GetWALCipherDecision(ctx)
+	if !ok {
+		return nil, nil, status.NewUnrecoverableError("missing WAL cipher decision for %s message", msg.MessageType())
 	}
-	return outbound, plaintextPayload, nil
+	if decision.Encrypted == nil {
+		return msg, nil, nil
+	}
+	outbound, err := message.AssembleEncryptedWALMessage(msg, decision.Encrypted)
+	if err != nil {
+		return nil, nil, status.NewUnrecoverableError("failed to assemble encrypted WAL message: %s", err.Error())
+	}
+	return outbound, msg.Payload(), nil
 }
 
 // appendWithOptionalChunking prepares and appends a logical message, splitting
@@ -468,19 +465,6 @@ func (w *walAdaptorImpl) appendOutboundWithOptionalChunking(ctx context.Context,
 	return firstID, nil
 }
 
-func classifyWALCipherAppendError(ctx context.Context, err error) error {
-	if ctx.Err() != nil {
-		return ctx.Err()
-	}
-	// Do not errors.Join the raw plugin error: a retriable merr (such as
-	// merr.ErrServiceUnavailable) would leak through errors.As to merr.Status
-	// on the local WAL path and mark a partial multi-shard write retriable.
-	if message.IsKmsKeyInvalidError(err) {
-		return status.NewUnrecoverableError("kms key invalid when encrypting message at WAL boundary: %s", err.Error())
-	}
-	return status.NewUnrecoverableError("failed to encrypt message at WAL boundary: %s", err.Error())
-}
-
 // chunkPayloadSizeRefresh bounds how stale the cached chunk-payload budget may
 // be. The underlying config items (pulsar.maxMessageSize,
 // pulsar.messageReserveSize) are refreshable; a live DOWNWARD refresh takes
@@ -527,9 +511,6 @@ func (w *walAdaptorImpl) computeChunkPayloadSize() int {
 // autowalimpls' internal retries. A successful append must remain successful so
 // the interceptors can complete their in-memory state transitions.
 func (w *walAdaptorImpl) appendOne(ctx context.Context, msg message.MutableMessage) (message.MessageID, error) {
-	if message.HasCipherExpected(msg) {
-		return nil, status.NewUnrecoverableError("refusing to persist unencrypted message carrying cipher expected marker")
-	}
 	ctx, span := message.StartSpanForMessage(ctx, msg, message.SpanNameWALAppendImpl)
 	defer span.End()
 	message.OverwriteTraceContext(ctx, msg)

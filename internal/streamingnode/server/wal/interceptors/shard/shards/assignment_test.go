@@ -80,14 +80,14 @@ func TestAssignmentSharedTimeTickOrder(t *testing.T) {
 func TestAssignmentAccountingFailureReleasesDistinctAcks(t *testing.T) {
 	manager, segments := newAssignmentTestManager(t)
 	calls := 0
-	patch := mockey.Mock((*stats.StatsManager).AllocRowsBatchDeferred).To(func(_ *stats.StatsManager, batch []stats.Allocation) (*stats.PendingRowsAllocation, error) {
+	patch := mockey.Mock((*stats.StatsManager).AllocRowsBatch).To(func(_ *stats.StatsManager, batch []stats.Allocation) error {
 		calls++
 		require.Len(t, batch, 2)
 		for _, segment := range segments {
 			require.EqualValues(t, 1, segment.AckSem(), "all references precede accounting")
 			require.Zero(t, segment.TxnSem())
 		}
-		return nil, stats.ErrNotEnoughSpace
+		return stats.ErrNotEnoughSpace
 	}).Build()
 	first, second := assignmentRequest(2), assignmentRequest(3)
 	first.TxnSession, second.TxnSession = &mockedSession{}, &mockedSession{}
@@ -105,71 +105,34 @@ func TestAssignmentAccountingFailureReleasesDistinctAcks(t *testing.T) {
 func TestAssignmentCapacitySealingWaitsForAllAcks(t *testing.T) {
 	observed := make(chan utils.SealSegmentSignal, 2)
 	manager, segments := newAssignmentTestManager(t, func(signal utils.SealSegmentSignal) { observed <- signal })
+	var original func(*stats.StatsManager, []stats.Allocation) error
+	patch := mockey.Mock((*stats.StatsManager).AllocRowsBatch).Origin(&original).To(func(m *stats.StatsManager, batch []stats.Allocation) error {
+		err := original(m, batch)
+		for range 2 {
+			select {
+			case signal := <-observed:
+				require.Equal(t, policy.PolicyNameCapacity, signal.SealPolicy.Policy)
+				segment := segments[int(signal.SegmentBelongs.SegmentID)-2]
+				require.EqualValues(t, 1, segment.AckSem())
+				worker := &segmentFlushWorker{segment: segment}
+				worker.SetLogger(mlog.With())
+				require.False(t, worker.checkIfReady(), "a capacity notification cannot flush before append Ack")
+			case <-time.After(5 * time.Second):
+				t.Fatal("capacity notification was not delivered")
+			}
+		}
+		return err
+	}).Build()
+	defer patch.UnPatch()
 	first, second := assignmentRequest(2), assignmentRequest(3)
 	first.ModifiedMetrics.Rows, second.ModifiedMetrics.Rows = 101, 101
 	results, err := manager.AssignSegments([]*AssignSegmentRequest{first, second})
 	require.NoError(t, err)
-
-	// Seal notifications are deferred until Commit/Ack so pre-persistence
-	// failures can roll back without triggering premature seals.
-	select {
-	case signal := <-observed:
-		t.Fatalf("unexpected capacity notification before Commit/Ack for segment %d", signal.SegmentBelongs.SegmentID)
-	case <-time.After(50 * time.Millisecond):
-	}
-
-	// Commit delivers both capacity notifications while every Ack is still held.
-	results[0].Commit()
-	for range 2 {
-		select {
-		case signal := <-observed:
-			require.Equal(t, policy.PolicyNameCapacity, signal.SealPolicy.Policy)
-			segment := segments[int(signal.SegmentBelongs.SegmentID)-2]
-			require.EqualValues(t, 1, segment.AckSem())
-			worker := &segmentFlushWorker{segment: segment}
-			worker.SetLogger(mlog.With())
-			require.False(t, worker.checkIfReady(), "a capacity notification cannot flush before append Ack")
-		case <-time.After(5 * time.Second):
-			t.Fatal("capacity notification was not delivered on Commit")
-		}
-	}
-
 	for index, result := range results {
 		result.Ack()
 		worker := &segmentFlushWorker{segment: segments[index]}
 		worker.SetLogger(mlog.With())
 		require.True(t, worker.checkIfReady())
-	}
-}
-
-func TestAssignmentRollbackPreventsCapacitySealAndClearsStats(t *testing.T) {
-	observed := make(chan utils.SealSegmentSignal, 2)
-	manager, segments := newAssignmentTestManager(t, func(signal utils.SealSegmentSignal) { observed <- signal })
-	first, second := assignmentRequest(2), assignmentRequest(3)
-	first.ModifiedMetrics.Rows, second.ModifiedMetrics.Rows = 101, 101
-	results, err := manager.AssignSegments([]*AssignSegmentRequest{first, second})
-	require.NoError(t, err)
-
-	for _, result := range results {
-		result.Rollback()
-	}
-	for _, result := range results {
-		result.Ack()
-	}
-
-	select {
-	case signal := <-observed:
-		t.Fatalf("rolled-back assignment unexpectedly triggered capacity seal for segment %d", signal.SegmentBelongs.SegmentID)
-	case <-time.After(50 * time.Millisecond):
-	}
-
-	for _, segment := range segments {
-		require.Zero(t, segment.AckSem())
-		stat := resource.Resource().SegmentStatsManager().GetStatsOfSegment(segment.GetSegmentID())
-		require.Zero(t, stat.Modified.Rows)
-		require.Zero(t, stat.Modified.BinarySize)
-		require.Zero(t, stat.RuntimeFlushSize)
-		require.False(t, stat.ShouldBeSealed())
 	}
 }
 
@@ -318,9 +281,9 @@ func TestAssignmentStartsAllMissingPartitionsBeforeRedo(t *testing.T) {
 		pm.wal = future
 	}
 	requests := []*AssignSegmentRequest{assignmentRequest(2), assignmentRequest(3)}
-	accounting := mockey.Mock((*stats.StatsManager).AllocRowsBatchDeferred).To(func(*stats.StatsManager, []stats.Allocation) (*stats.PendingRowsAllocation, error) {
+	accounting := mockey.Mock((*stats.StatsManager).AllocRowsBatch).To(func(*stats.StatsManager, []stats.Allocation) error {
 		t.Fatal("waiting batch must not charge any rows")
-		return nil, nil
+		return nil
 	}).Build()
 	defer accounting.UnPatch()
 	_, err := manager.AssignSegments(requests)

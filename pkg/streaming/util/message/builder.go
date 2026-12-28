@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"math"
 	"reflect"
-	"strconv"
 
 	"github.com/cockroachdb/errors"
 	"github.com/samber/lo"
@@ -135,13 +134,12 @@ type BodyEncoder[B proto.Message] interface {
 
 // mutableMesasgeBuilder is the builder for message.
 type mutableMesasgeBuilder[H proto.Message, B proto.Message] struct {
-	header         H
-	body           B
-	bodyEncoder    BodyEncoder[B]
-	properties     propertiesImpl
-	cipherConfig   *CipherConfig
-	cipherExpected *CipherConfig
-	allVChannel    bool
+	header       H
+	body         B
+	bodyEncoder  BodyEncoder[B]
+	properties   propertiesImpl
+	cipherConfig *CipherConfig
+	allVChannel  bool
 }
 
 // WithMessageHeader creates a new builder with determined message type.
@@ -362,13 +360,6 @@ func (b *mutableMesasgeBuilder[H, B]) WithCipher(cipherConfig *CipherConfig) *mu
 	return b
 }
 
-// WithCipherExpected marks the message for WAL-boundary encryption on
-// StreamingNode by setting the _ce property while leaving the body plaintext.
-func (b *mutableMesasgeBuilder[H, B]) WithCipherExpected(cipherConfig *CipherConfig) *mutableMesasgeBuilder[H, B] {
-	b.cipherExpected = cipherConfig
-	return b
-}
-
 // BuildMutable builds a mutable message.
 // Panic if not set payload and message type.
 // should only used at client side.
@@ -465,9 +456,6 @@ func (b *mutableMesasgeBuilder[H, B]) build() (*messageImpl, error) {
 	if err != nil {
 		return nil, err
 	}
-	if b.cipherConfig != nil && b.cipherExpected != nil {
-		panic("message builder cannot set both cipher and cipher expected")
-	}
 	if b.cipherConfig != nil {
 		messageType := MustGetMessageTypeWithVersion[H, B]()
 		if !messageType.MessageType.CanEnableCipher() {
@@ -493,15 +481,6 @@ func (b *mutableMesasgeBuilder[H, B]) build() (*messageImpl, error) {
 			return nil, errors.Wrap(err, "failed to encode cipher header")
 		}
 		b.properties.Set(messageCipherHeader, ch)
-	} else if b.cipherExpected != nil {
-		messageType := MustGetMessageTypeWithVersion[H, B]()
-		if !messageType.MessageType.CanEnableCipher() {
-			panic(fmt.Sprintf("the message type cannot enable cipher, %s", messageType))
-		}
-		if b.cipherExpected.EzID <= 0 {
-			return nil, merr.WrapErrServiceInternalMsg("invalid cipher expected ezID %d", b.cipherExpected.EzID)
-		}
-		b.properties.Set(messageCipherExpected, strconv.FormatInt(b.cipherExpected.EzID, 10))
 	}
 	bodyLen := len(payload)
 	if cap(payload)-bodyLen < headerSize+frameTrailerSize {

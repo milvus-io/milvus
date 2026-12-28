@@ -30,6 +30,7 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/lock"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/timetick"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/registry"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
@@ -62,7 +63,7 @@ func TestUpsertAppendAcceptsSupportedFormat(t *testing.T) {
 		if replicated {
 			msg.WithReplicateHeader(&message.ReplicateHeader{ClusterID: "source", MessageID: walimplstest.NewTestMessageID(1), LastConfirmedMessageID: walimplstest.NewTestMessageID(0), TimeTick: 10})
 		}
-		result, err := w.Append(ctx, msg)
+		result, err := w.Append(utility.WithWALCipherPlaintext(ctx), msg)
 		require.NoError(t, err)
 		require.NotNil(t, result)
 		require.True(t, msg.Properties().Exist("_tt"))
@@ -85,7 +86,7 @@ func TestUpsertAppendAsyncDeliversResult(t *testing.T) {
 	defer w.Close()
 	msg := message.NewUpsertMessageBuilderV2().WithVChannel("upsert-append-async_1v0").WithHeader(&message.UpsertMessageHeader{CollectionId: 1, SchemaVersion: proto.Int32(0), Partitions: []*message.PartitionSegmentAssignment{{PartitionId: 10, Rows: 1}}}).WithBody(&message.UpsertMessageBody{Rows: &messagespb.InsertRows{PrimaryKeys: &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{7}}}}, RowIdsEncoding: &messagespb.InsertRows_RowIds{RowIds: &schemapb.LongArray{Data: []int64{1}}}}}).MustBuildMutable()
 	done := make(chan struct{})
-	w.AppendAsync(ctx, msg, func(result *wal.AppendResult, err error) {
+	w.AppendAsync(utility.WithWALCipherPlaintext(ctx), msg, func(result *wal.AppendResult, err error) {
 		defer close(done)
 		assert.NoError(t, err)
 		assert.NotNil(t, result)

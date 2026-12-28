@@ -137,15 +137,6 @@ func (s *SegmentStats) AllocRuntimeFlushSize(size uint64) {
 	s.RuntimeFlushSize += size
 }
 
-// RollbackRows reverts a previously accepted AllocRows and AllocRuntimeFlushSize
-// when the write fails strictly before WAL persistence.
-func (s *SegmentStats) RollbackRows(m ModifiedMetrics, runtimeFlushSize uint64) {
-	s.Modified.Rows = SaturatingSubUint64(s.Modified.Rows, m.Rows)
-	s.Modified.BinarySize = SaturatingSubUint64(s.Modified.BinarySize, m.BinarySize)
-	s.RuntimeFlushSize = SaturatingSubUint64(s.RuntimeFlushSize, runtimeFlushSize)
-	s.ReachLimit = s.isOverAssignmentTarget()
-}
-
 // FlushSize returns the size used by runtime flush decisions.
 func (s *SegmentStats) FlushSize() uint64 {
 	if s.RuntimeFlushSize > 0 {

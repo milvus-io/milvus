@@ -257,7 +257,6 @@ func TestTimeTickAppendEncryptedOutboundSeedsPlaintextCache(t *testing.T) {
 		WithVChannel("v1").
 		WithHeader(&message.DeleteMessageHeader{CollectionId: 801, Rows: 2}).
 		WithBody(reqBody).
-		WithCipherExpected(&message.CipherConfig{EzID: 81, CollectionID: 801}).
 		BuildMutable()
 	require.NoError(t, err)
 	plainPayload := append([]byte(nil), plainMsg.Payload()...)
@@ -278,7 +277,6 @@ func TestTimeTickAppendEncryptedOutboundSeedsPlaintextCache(t *testing.T) {
 		for k, v := range props {
 			clonedProps[k] = v
 		}
-		delete(clonedProps, "_ce")
 		clonedProps["_ch"] = ch
 		// Replace body bytes in the framed wire payload with opaque ciphertext bytes
 		// while preserving the plaintext header trailer so ValidateMessageFrame passes.
@@ -307,12 +305,10 @@ func TestTimeTickAppendEncryptedOutboundSeedsPlaintextCache(t *testing.T) {
 	}
 	require.NotNil(t, ackedMsg)
 	require.True(t, message.HasCipherHeader(ackedMsg), "WAB message must carry _ch")
-	require.False(t, message.HasCipherExpected(ackedMsg), "WAB message must not carry _ce")
 
 	// Exported wire bytes stay encrypted.
 	wire := ackedMsg.IntoImmutableMessageProto()
 	require.Contains(t, wire.Properties, "_ch")
-	require.NotContains(t, wire.Properties, "_ce")
 	require.Contains(t, string(wire.Payload), "opaque-ciphertext-bytes")
 	require.NotContains(t, string(wire.Payload), string(plainPayload))
 

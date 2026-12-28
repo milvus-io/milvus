@@ -108,7 +108,7 @@ func TestAppendWithOptionalChunkingUsesSuccessfulHeadIDOnDurableAssembly(t *test
 		WithLastConfirmedUseMessageID()
 	require.Greater(t, len(msg.IntoMessageProto().GetPayload()), 1)
 
-	acknowledgedID, err := w.appendWithOptionalChunking(context.Background(), msg)
+	acknowledgedID, err := w.appendWithOptionalChunking(utility.WithWALCipherPlaintext(context.Background()), msg)
 	require.NoError(t, err)
 	require.Equal(t, 2, headAttempts)
 	require.Greater(t, len(persisted), 2)
@@ -162,7 +162,7 @@ func TestAppendWithOptionalChunkingAlwaysSplitsOversizedPayload(t *testing.T) {
 		WithLastConfirmedUseMessageID()
 	require.Greater(t, len(msg.IntoMessageProto().GetPayload()), chunkBudget)
 
-	_, err := w.appendWithOptionalChunking(context.Background(), msg)
+	_, err := w.appendWithOptionalChunking(utility.WithWALCipherPlaintext(context.Background()), msg)
 	require.NoError(t, err)
 	require.Greater(t, len(persisted), 1)
 	assert.True(t, message.IsChunkedPayload(persisted[0]))
@@ -182,7 +182,7 @@ func TestAppendWithOptionalChunkingDoesNotChunkWithoutRecordLimit(t *testing.T) 
 		WithTimeTick(100).
 		WithLastConfirmedUseMessageID()
 
-	_, err := w.appendWithOptionalChunking(context.Background(), msg)
+	_, err := w.appendWithOptionalChunking(utility.WithWALCipherPlaintext(context.Background()), msg)
 	require.NoError(t, err)
 	require.Len(t, persisted, 1)
 	assert.False(t, message.IsChunkedPayload(persisted[0]))
@@ -212,7 +212,7 @@ func TestAppendWithOptionalChunkingOverwritesTraceContextWithAppendImplSpan(t *t
 		}), nil),
 	}
 
-	_, err := w.appendWithOptionalChunking(sourceCtx, msg)
+	_, err := w.appendWithOptionalChunking(utility.WithWALCipherPlaintext(sourceCtx), msg)
 	require.NoError(t, err)
 
 	spans := exporter.GetSpans()
@@ -254,7 +254,6 @@ func TestAppendWithOptionalChunkingOverwritesTraceContextOnEncryptedOutbound(t *
 		WithVChannel("p1_700v0").
 		WithHeader(&message.DeleteMessageHeader{CollectionId: 700, Rows: 1}).
 		WithBody(&msgpb.DeleteRequest{CollectionID: 700, NumRows: 1}).
-		WithCipherExpected(&message.CipherConfig{EzID: 71, CollectionID: 700}).
 		BuildMutable()
 	require.NoError(t, err)
 	msg = msg.WithTimeTick(100).WithLastConfirmedUseMessageID()
@@ -268,8 +267,10 @@ func TestAppendWithOptionalChunkingOverwritesTraceContextOnEncryptedOutbound(t *
 		}), nil),
 	}
 
+	pre, err := message.EncryptBodyForWAL(msg, 71, 700)
+	require.NoError(t, err)
 	extra := &utility.ExtraAppendResult{}
-	ctx := utility.WithExtraAppendResult(utility.WithWALCipherTarget(sourceCtx, 71, 700), extra)
+	ctx := utility.WithExtraAppendResult(utility.WithWALCipherEncrypted(sourceCtx, pre), extra)
 	msgID, err := w.appendWithOptionalChunking(ctx, msg)
 	require.NoError(t, err)
 
@@ -285,7 +286,6 @@ func TestAppendWithOptionalChunkingOverwritesTraceContextOnEncryptedOutbound(t *
 	outbound := utility.TakeAppendResultMessage(ctx)
 	require.NotNil(t, outbound)
 	require.True(t, message.HasCipherHeader(outbound))
-	require.False(t, message.HasCipherExpected(outbound))
 
 	wabMsg := outbound.IntoImmutableMessage(msgID)
 	wabSC := trace.SpanContextFromContext(message.ExtractTraceContext(context.Background(), wabMsg))
@@ -303,7 +303,6 @@ func TestAppendWithOptionalChunkingOverwritesTraceContextOnEncryptedOutbound(t *
 		WithVChannel("p1_701v0").
 		WithHeader(&message.DeleteMessageHeader{CollectionId: 701, Rows: uint64(len(timestamps))}).
 		WithBody(&msgpb.DeleteRequest{CollectionID: 701, NumRows: int64(len(timestamps)), Timestamps: timestamps}).
-		WithCipherExpected(&message.CipherConfig{EzID: 71, CollectionID: 701}).
 		BuildMutable()
 	require.NoError(t, err)
 	chunkedMsg = chunkedMsg.WithTimeTick(101).WithLastConfirmedUseMessageID()
@@ -324,8 +323,10 @@ func TestAppendWithOptionalChunkingOverwritesTraceContextOnEncryptedOutbound(t *
 			return walimplstest.NewTestMessageID(int64(chunkCount)), nil
 		})}, nil),
 	}
+	preChunked, err := message.EncryptBodyForWAL(chunkedMsg, 71, 701)
+	require.NoError(t, err)
 	extraChunked := &utility.ExtraAppendResult{}
-	ctxChunked := utility.WithExtraAppendResult(utility.WithWALCipherTarget(sourceCtx, 71, 701), extraChunked)
+	ctxChunked := utility.WithExtraAppendResult(utility.WithWALCipherEncrypted(sourceCtx, preChunked), extraChunked)
 	chunkedID, err := wChunked.appendWithOptionalChunking(ctxChunked, chunkedMsg)
 	require.NoError(t, err)
 	require.Greater(t, chunkCount, 1)
@@ -369,7 +370,7 @@ func TestAppendWithOptionalChunkingSkipsTraceForTimeTickMessage(t *testing.T) {
 		}), nil),
 	}
 
-	_, err := w.appendWithOptionalChunking(sourceCtx, msg)
+	_, err := w.appendWithOptionalChunking(utility.WithWALCipherPlaintext(sourceCtx), msg)
 	require.NoError(t, err)
 
 	for _, s := range exporter.GetSpans() {

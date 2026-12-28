@@ -22,6 +22,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/util/hookutil"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
@@ -37,7 +38,7 @@ func (it *InsertTask) prepareIdempotencyKey(collectionProperties []*commonpb.Key
 	}
 	// Keep the existing encrypted-idempotent API restriction. Encryption protects
 	// the body, while the idempotency key remains a plaintext message property.
-	if resolveCollectionCipherConfig(collectionProperties, it.collectionID) != nil {
+	if ez := hookutil.GetEzByCollProperties(collectionProperties, it.collectionID); ez != nil && ez.EzID > 0 {
 		return merr.WrapErrParameterInvalidMsg(
 			"idempotent write is not supported for an encrypted collection: the duplicate result and the key would be stored unencrypted")
 	}

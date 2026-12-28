@@ -4,14 +4,11 @@ import (
 	"context"
 	"testing"
 
-	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/assert"
 	"google.golang.org/protobuf/types/known/anypb"
 
-	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/walimplstest"
-	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
 func TestWithNotPersisted(t *testing.T) {
@@ -144,42 +141,22 @@ func TestWithFlushFromOldArch(t *testing.T) {
 	assert.True(t, GetFlushFromOldArch(ctx))
 }
 
-func TestWithWALCipherTarget(t *testing.T) {
+func TestWithWALCipherDecision(t *testing.T) {
 	ctx := context.Background()
-	target, ok := GetWALCipherTarget(ctx)
+	decision, ok := GetWALCipherDecision(ctx)
 	assert.False(t, ok)
-	assert.Equal(t, WALCipherTarget{}, target)
+	assert.Nil(t, decision.Encrypted)
 
-	// Non-positive ezID is rejected.
-	target, ok = GetWALCipherTarget(WithWALCipherTarget(ctx, 0, 123))
-	assert.False(t, ok)
-	assert.Equal(t, WALCipherTarget{EzID: 0, CollectionID: 123}, target)
-
-	target, ok = GetWALCipherTarget(WithWALCipherTarget(ctx, -5, 123))
-	assert.False(t, ok)
-	assert.Equal(t, WALCipherTarget{EzID: -5, CollectionID: 123}, target)
-
-	// Valid positive ezID preserves both EzID and CollectionID.
-	target, ok = GetWALCipherTarget(WithWALCipherTarget(ctx, 42, 9001))
+	decision, ok = GetWALCipherDecision(WithWALCipherPlaintext(ctx))
 	assert.True(t, ok)
-	assert.Equal(t, WALCipherTarget{EzID: 42, CollectionID: 9001}, target)
-}
+	assert.Nil(t, decision.Encrypted)
 
-func TestPrePersistenceError(t *testing.T) {
-	assert.Nil(t, MarkPrePersistenceError(nil))
-	assert.False(t, IsPrePersistenceError(nil))
-	assert.False(t, IsPrePersistenceError(errors.New("plain")))
+	pre := &message.PreEncryptedWALBody{}
+	decision, ok = GetWALCipherDecision(WithWALCipherEncrypted(ctx, pre))
+	assert.True(t, ok)
+	assert.Same(t, pre, decision.Encrypted)
 
-	// Unrecoverable KMS invalid error preserves streaming, KMS, and non-retriable classifications.
-	kmsErr := MarkPrePersistenceError(status.NewUnrecoverableError("kms key invalid when encrypting message at WAL boundary: revoked"))
-	assert.True(t, IsPrePersistenceError(kmsErr))
-	assert.True(t, status.AsStreamingError(kmsErr).IsUnrecoverable())
-	assert.True(t, message.IsKmsKeyInvalidError(kmsErr))
-	assert.False(t, merr.IsRetryableErr(kmsErr))
-	assert.False(t, merr.Status(kmsErr).GetRetriable())
-
-	// Context cancellation remains discoverable via errors.Is.
-	cancelErr := MarkPrePersistenceError(context.Canceled)
-	assert.True(t, IsPrePersistenceError(cancelErr))
-	assert.ErrorIs(t, cancelErr, context.Canceled)
+	assert.Panics(t, func() {
+		WithWALCipherEncrypted(ctx, nil)
+	})
 }

@@ -40,18 +40,18 @@ import (
 )
 
 // repackInsertMessages encodes ordinary Insert rows without delete effects or CAS.
-func repackInsertMessages(ctx context.Context, cache Cache, channels []string, source *msgstream.InsertMsg, ids *schemapb.IDs, partitionKeys *schemapb.FieldData, schema *schemapb.CollectionSchema, version int32, cipher *message.CipherConfig, key message.IdempotencyKey) ([]message.MutableMessage, error) {
-	return packInsertOrUpsertMessages(ctx, cache, channels, source, ids, partitionKeys, schema, version, cipher, nil, key, nil, 0, message.MessageTypeInsert, nil, nil)
+func repackInsertMessages(ctx context.Context, cache Cache, channels []string, source *msgstream.InsertMsg, ids *schemapb.IDs, partitionKeys *schemapb.FieldData, schema *schemapb.CollectionSchema, version int32, key message.IdempotencyKey) ([]message.MutableMessage, error) {
+	return packInsertOrUpsertMessages(ctx, cache, channels, source, ids, partitionKeys, schema, version, nil, key, nil, 0, message.MessageTypeInsert, nil, nil)
 }
 
 // repackUpsertMessages encodes rows with explicit delete effects and optional CAS.
-func repackUpsertMessages(ctx context.Context, cache Cache, channels []string, source *msgstream.InsertMsg, ids *schemapb.IDs, partitionKeys *schemapb.FieldData, schema *schemapb.CollectionSchema, version int32, cipher *message.CipherConfig, cas map[string]*messagespb.PartialUpdateCAS, key message.IdempotencyKey, deletion *msgpb.DeleteRequest, deleteTimestamp uint64) ([]message.MutableMessage, error) {
-	return packInsertOrUpsertMessages(ctx, cache, channels, source, ids, partitionKeys, schema, version, cipher, cas, key, deletion, deleteTimestamp, message.MessageTypeUpsert, nil, nil)
+func repackUpsertMessages(ctx context.Context, cache Cache, channels []string, source *msgstream.InsertMsg, ids *schemapb.IDs, partitionKeys *schemapb.FieldData, schema *schemapb.CollectionSchema, version int32, cas map[string]*messagespb.PartialUpdateCAS, key message.IdempotencyKey, deletion *msgpb.DeleteRequest, deleteTimestamp uint64) ([]message.MutableMessage, error) {
+	return packInsertOrUpsertMessages(ctx, cache, channels, source, ids, partitionKeys, schema, version, cas, key, deletion, deleteTimestamp, message.MessageTypeUpsert, nil, nil)
 }
 
 // packInsertOrUpsertMessages builds one logical write per nonempty VChannel.
 // Partition placement is independent of the explicit Upsert deletion scope.
-func packInsertOrUpsertMessages(ctx context.Context, cache Cache, channels []string, source *msgstream.InsertMsg, ids *schemapb.IDs, partitionKeys *schemapb.FieldData, schema *schemapb.CollectionSchema, version int32, cipher *message.CipherConfig, cas map[string]*messagespb.PartialUpdateCAS, key message.IdempotencyKey, deletion *msgpb.DeleteRequest, deleteTimestamp uint64, typ message.MessageType, route *routing.WriteRoute, filter *splitWriteRows) ([]message.MutableMessage, error) {
+func packInsertOrUpsertMessages(ctx context.Context, cache Cache, channels []string, source *msgstream.InsertMsg, ids *schemapb.IDs, partitionKeys *schemapb.FieldData, schema *schemapb.CollectionSchema, version int32, cas map[string]*messagespb.PartialUpdateCAS, key message.IdempotencyKey, deletion *msgpb.DeleteRequest, deleteTimestamp uint64, typ message.MessageType, route *routing.WriteRoute, filter *splitWriteRows) ([]message.MutableMessage, error) {
 	channels = route.ChannelNames(channels)
 	hashes, err := route.HashIndexes(ids, channels)
 	if err != nil {
@@ -126,7 +126,7 @@ func packInsertOrUpsertMessages(ctx context.Context, cache Cache, channels []str
 				return nil, err
 			}
 			header := &message.InsertMessageHeaderV2{CollectionId: source.GetCollectionID(), Partitions: assignments, SchemaVersion: &version}
-			built, err = message.NewInsertMessageBuilderV2().WithVChannel(target.PhysicalWriteVChannel).WithHeader(header).WithBodyEncoder(encoder).WithCipherExpected(cipher).WithIdempotencyKey(key).WithSplitTarget(splitTarget).BuildMutable()
+			built, err = message.NewInsertMessageBuilderV2().WithVChannel(target.PhysicalWriteVChannel).WithHeader(header).WithBodyEncoder(encoder).WithIdempotencyKey(key).WithSplitTarget(splitTarget).BuildMutable()
 			if err != nil {
 				return nil, err
 			}
@@ -149,7 +149,7 @@ func packInsertOrUpsertMessages(ctx context.Context, cache Cache, channels []str
 				return nil, err
 			}
 			header := &message.UpsertMessageHeader{CollectionId: source.GetCollectionID(), Partitions: assignments, SchemaVersion: &version, DeleteRows: uint64(len(offsets))}
-			builder := message.NewUpsertMessageBuilderV2().WithVChannel(target.PhysicalWriteVChannel).WithHeader(header).WithBodyEncoder(encoder).WithCipherExpected(cipher).WithIdempotencyKey(key).WithSplitTarget(splitTarget)
+			builder := message.NewUpsertMessageBuilderV2().WithVChannel(target.PhysicalWriteVChannel).WithHeader(header).WithBodyEncoder(encoder).WithIdempotencyKey(key).WithSplitTarget(splitTarget)
 			if body.PartialUpdateCas != nil {
 				builder.WithProperty("_puc", "")
 			}

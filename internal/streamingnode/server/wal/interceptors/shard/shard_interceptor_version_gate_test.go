@@ -28,6 +28,7 @@ import (
 	"go.uber.org/atomic"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/mocks/streamingnode/server/wal/interceptors/shard/mock_shards"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/shard/shards"
@@ -51,7 +52,7 @@ func TestShardInterceptorWriteBeforeMaterializationGate(t *testing.T) {
 	b := NewInterceptorBuilder()
 	shardManager := mock_shards.NewMockShardManager(t)
 	shardManager.EXPECT().Logger().Return(mlog.With()).Maybe()
-	shardManager.EXPECT().GetCollectionSchemaSnapshot(mock.Anything).Return(nil).Maybe()
+	shardManager.EXPECT().GetCollectionSchemaSnapshot(mock.Anything).Return(&schemapb.CollectionSchema{}).Maybe()
 	// handleInsertMessage checks the collection schema version before the
 	// materialization gate; stub it to pass through so the tests exercise the
 	// gate itself.

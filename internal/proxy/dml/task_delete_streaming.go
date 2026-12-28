@@ -58,11 +58,6 @@ func (dt *DeleteTask) Execute(ctx context.Context) (err error) {
 			return err
 		}
 
-		var ez *message.CipherConfig
-		if dt.schema != nil && dt.schema.CollectionSchema != nil {
-			ez = resolveCollectionCipherConfig(dt.schema.CollectionSchema.GetProperties(), dt.collectionID)
-		}
-
 		items := make([]deleteWaveItem, 0, len(result))
 		for idx, deleteMsg := range result {
 			target := dt.writeRoute.Target(deleteMsg.GetShardName())
@@ -83,7 +78,6 @@ func (dt *DeleteTask) Execute(ctx context.Context) (err error) {
 				WithBody(deleteMsg.DeleteRequest).
 				WithVChannel(target.PhysicalWriteVChannel).
 				WithSplitTarget(splitTarget).
-				WithCipherExpected(ez).
 				BuildMutable()
 			if err != nil {
 				return err

@@ -2,7 +2,6 @@ package dml
 
 import (
 	"context"
-	stderrors "errors"
 	"fmt"
 	"io"
 	"testing"
@@ -31,7 +30,7 @@ func TestStreamingMutationErrorProjection(t *testing.T) {
 	schema := status.NewSchemaVersionMismatch("schema changed")
 	unknown := status.MarkAppendOutcomeUnknown(io.ErrUnexpectedEOF)
 	unavailable := merr.WrapErrServiceUnavailable("kms throttled")
-	joinedCipherErr := stderrors.Join(status.NewUnrecoverableError("failed to encrypt message at WAL boundary"), unavailable)
+	joinedCipherErr := errors.Join(status.NewUnrecoverableError("failed to encrypt message at WAL boundary"), unavailable)
 	unrecoverableCipherErr := status.NewUnrecoverableError("failed to encrypt message at WAL boundary")
 	for _, tc := range []struct {
 		name string
@@ -76,9 +75,10 @@ func TestStreamingMutationErrorProjection(t *testing.T) {
 			}
 			err := unwrapStreamingMutationError(resp, newStreamingErrorTestMessages(channels...))
 			require.ErrorIs(t, err, want)
-			if want == merr.ErrServiceWriteOutcomeUnknown {
+			switch want {
+			case merr.ErrServiceWriteOutcomeUnknown:
 				assertWriteOutcomeUnknownStatus(t, merr.Status(err))
-			} else if want == unrecoverableCipherErr {
+			case unrecoverableCipherErr:
 				require.False(t, merr.Status(err).GetRetriable())
 			}
 		})
@@ -212,7 +212,7 @@ func TestPartialMultiShardCommitWithRetriableErrorNotRetriable(t *testing.T) {
 		},
 		{
 			name: "joined_unrecoverable_and_service_unavailable",
-			err:  stderrors.Join(status.NewUnrecoverableError("failed to encrypt message at WAL boundary"), merr.WrapErrServiceUnavailable("kms throttled")),
+			err:  errors.Join(status.NewUnrecoverableError("failed to encrypt message at WAL boundary"), merr.WrapErrServiceUnavailable("kms throttled")),
 		},
 	}
 

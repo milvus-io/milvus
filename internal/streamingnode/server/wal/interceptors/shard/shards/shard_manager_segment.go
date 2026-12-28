@@ -1,8 +1,6 @@
 package shards
 
 import (
-	"sync"
-
 	"github.com/cockroachdb/errors"
 	"go.uber.org/atomic"
 
@@ -23,102 +21,17 @@ type AssignSegmentRequest struct {
 	TxnSession       TxnSession
 }
 
-type assignmentBatchFinalizer struct {
-	once       sync.Once
-	onCommit   func()
-	onRollback func()
-}
-
-func (f *assignmentBatchFinalizer) commit() {
-	if f == nil {
-		return
-	}
-	f.once.Do(func() {
-		if f.onCommit != nil {
-			f.onCommit()
-		}
-	})
-}
-
-func (f *assignmentBatchFinalizer) rollback() {
-	if f == nil {
-		return
-	}
-	f.once.Do(func() {
-		if f.onRollback != nil {
-			f.onRollback()
-		}
-	})
-}
-
 // AssignSegmentResult is a result of segment allocation.
 // The sum of Results.Row is equal to InserMetrics.NumRows.
 type AssignSegmentResult struct {
 	SegmentID   int64
 	Acknowledge *atomic.Int32 // used to ack the segment assign result has been consumed
-	finalizer   *assignmentBatchFinalizer
-}
-
-// Commit finalizes deferred stats notifications and insert metrics for this
-// assignment (idempotent across all results in the same AssignSegments batch).
-func (r *AssignSegmentResult) Commit() {
-	if r == nil {
-		return
-	}
-	r.finalizer.commit()
-}
-
-// Rollback reverts pre-allocated segment stats for this assignment when a write
-// fails strictly before WAL persistence (idempotent across all results in the
-// same AssignSegments batch). Must be called before Ack().
-func (r *AssignSegmentResult) Rollback() {
-	if r == nil {
-		return
-	}
-	r.finalizer.rollback()
 }
 
 // Ack acks the segment assign result has been consumed.
 // Must be only call once after the segment assign result has been consumed.
-// If neither Commit nor Rollback was called yet, Ack commits the deferred
-// accounting before releasing the ack semaphore.
 func (r *AssignSegmentResult) Ack() {
-	r.Commit()
 	r.Acknowledge.Dec()
-}
-
-// PendingDelete tracks delete pressure recorded before WAL append so it can be
-// committed (observing delete metrics) on append completion or rolled back if
-// the write fails strictly before WAL persistence.
-type PendingDelete struct {
-	once     sync.Once
-	commit   func()
-	rollback func()
-}
-
-// Commit finalizes deferred delete metrics (idempotent).
-func (p *PendingDelete) Commit() {
-	if p == nil {
-		return
-	}
-	p.once.Do(func() {
-		if p.commit != nil {
-			p.commit()
-		}
-	})
-}
-
-// Rollback reverts recorded delete pressure without observing delete metrics
-// (idempotent).
-func (p *PendingDelete) Rollback() {
-	if p == nil {
-		return
-	}
-	p.once.Do(func() {
-		if p.rollback != nil {
-			p.rollback()
-		}
-	})
 }
 
 // CheckIfSegmentCanBeCreated checks if a segment can be created for the specified collection and partition.
@@ -223,22 +136,10 @@ func (m *shardManagerImpl) AssignSegment(req *AssignSegmentRequest) (*AssignSegm
 
 // RecordDelete accounts only the delete portion of a logical write.
 func (m *shardManagerImpl) RecordDelete(vchannel string, timeTick, rows, binarySize uint64) {
-	m.RecordDeleteDeferred(vchannel, timeTick, rows, binarySize).Commit()
-}
-
-// RecordDeleteDeferred records delete pressure before WAL append and returns a
-// PendingDelete handle whose delete metrics are deferred until Commit and whose
-// delete pressure can be reverted via Rollback on pre-persistence failure.
-func (m *shardManagerImpl) RecordDeleteDeferred(vchannel string, timeTick, rows, binarySize uint64) *PendingDelete {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	rollbackStats := resource.Resource().SegmentStatsManager().RecordDeleteWithRollback(m.pchannel.Name, vchannel, timeTick, rows, binarySize)
-	return &PendingDelete{
-		commit: func() {
-			m.metrics.ObserveDelete(rows)
-		},
-		rollback: rollbackStats,
-	}
+	m.metrics.ObserveDelete(rows)
+	resource.Resource().SegmentStatsManager().RecordDelete(m.pchannel.Name, vchannel, timeTick, rows, binarySize)
 }
 
 // WaitUntilGrowingSegmentReady waits until the growing segment is ready.
@@ -356,37 +257,21 @@ func (m *shardManagerImpl) AssignSegments(requests []*AssignSegmentRequest) ([]*
 	if waiting {
 		return nil, ErrWaitForNewSegment
 	}
-	// Hold every Ack before accounting; failed accounting releases the entire set.
-	// Capacity/HWM seal notifications and insert metrics are deferred until
-	// Commit/Ack so pre-persistence failures (e.g. WAL-boundary encryption) can
-	// roll back without phantom stats or premature seals.
+	// A capacity crossing can trigger sealing inside accounting. Hold every
+	// Ack before that notification; failed accounting releases the entire set.
 	results := make([]*AssignSegmentResult, len(requests))
 	for index, segment := range selected {
 		results[index] = segment.acquireAck()
 	}
-	pending, err := resource.Resource().SegmentStatsManager().AllocRowsBatchDeferred(allocations)
-	if err != nil {
+	if err := resource.Resource().SegmentStatsManager().AllocRowsBatch(allocations); err != nil {
 		for _, result := range results {
 			result.Ack()
 		}
 		return nil, ErrWaitForNewSegment
 	}
-	observedMetrics := make([]stats.ModifiedMetrics, len(requests))
 	for index, req := range requests {
 		selected[index].registerTxnCleanup(req)
-		observedMetrics[index] = req.ModifiedMetrics
-	}
-	finalizer := &assignmentBatchFinalizer{
-		onCommit: func() {
-			for _, observed := range observedMetrics {
-				m.metrics.ObserveInsert(observed.Rows, observed.BinarySize)
-			}
-			pending.Commit()
-		},
-		onRollback: pending.Rollback,
-	}
-	for _, result := range results {
-		result.finalizer = finalizer
+		m.metrics.ObserveInsert(req.ModifiedMetrics.Rows, req.ModifiedMetrics.BinarySize)
 	}
 	return results, nil
 }

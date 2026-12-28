@@ -1061,10 +1061,8 @@ func TestDumpMessages_PreservesEncryptedCiphertextAndHeader(t *testing.T) {
 	dumpedStandalone := sent[0].GetMessage()
 	require.Equal(t, standaloneCiphertext, dumpedStandalone.GetPayload())
 	require.Equal(t, ch, dumpedStandalone.GetProperties()["_ch"])
-	require.NotContains(t, dumpedStandalone.GetProperties(), "_ce")
 
 	dumpedTxnBody := sent[2].GetMessage()
 	require.Equal(t, txnCiphertext, dumpedTxnBody.GetPayload())
 	require.Equal(t, ch, dumpedTxnBody.GetProperties()["_ch"])
-	require.NotContains(t, dumpedTxnBody.GetProperties(), "_ce")
 }

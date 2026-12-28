@@ -267,9 +267,6 @@ func (impl *shardInterceptor) handleLegacyInsert(ctx context.Context, msg messag
 	if header.SchemaVersion == nil {
 		schemaVersion = function.LatestFunctionRunnerVersion
 	}
-	if ctx, err = impl.resolveCipherTargetForAppend(ctx, msg, collectionID, nil); err != nil {
-		return nil, err
-	}
 	// Write-before function materialization is version-gated: it only runs once
 	// the whole cluster has confirmed version >= GateVersion (config default
 	// "auto"); before that the write path keeps the legacy format. The gate is
@@ -301,7 +298,9 @@ func (impl *shardInterceptor) handleLegacyInsert(ctx context.Context, msg messag
 			partition.BinarySize = uint64(msg.EstimateSize())
 		}
 	}
-	assignments := make([]*shards.AssignSegmentResult, 0, len(header.GetPartitions()))
+	if ctx, err = impl.prepareWALCipherForAppend(ctx, msg, collectionID, nil); err != nil {
+		return nil, err
+	}
 	for _, partition := range header.GetPartitions() {
 		req := &shards.AssignSegmentRequest{
 			CollectionID: header.GetCollectionId(),
@@ -336,8 +335,6 @@ func (impl *shardInterceptor) handleLegacyInsert(ctx context.Context, msg messag
 		// once the segment assignment is done, we need to ack the result,
 		// if other partitions failed to assign segment or wal write failure,
 		// the segment assignment will not rolled back for simple implementation.
-		// Pre-persistence failures explicitly roll back all assignments before Ack runs.
-		assignments = append(assignments, result)
 		defer result.Ack()
 
 		// Attach segment assignment to message.
@@ -347,14 +344,7 @@ func (impl *shardInterceptor) handleLegacyInsert(ctx context.Context, msg messag
 	}
 	// Update the insert message headers.
 	insertMsg.OverwriteHeader(header)
-	msgID, err := appendOp(ctx, msg)
-	if err != nil && utility.IsPrePersistenceError(err) {
-		for _, assignment := range assignments {
-			assignment.Rollback()
-		}
-		return nil, err
-	}
-	return msgID, err
+	return appendOp(ctx, msg)
 }
 
 // handleDeleteMessage handles the delete message.
@@ -365,10 +355,6 @@ func (impl *shardInterceptor) handleDeleteMessage(ctx context.Context, msg messa
 		// The collection can not be deleted at current shard, ignored
 		return nil, status.NewUnrecoverableError(err.Error())
 	}
-	var err error
-	if ctx, err = impl.resolveCipherTargetForAppend(ctx, msg, header.GetCollectionId(), nil); err != nil {
-		return nil, err
-	}
 
 	outMsg, skip, err := impl.pkIndex.filterDeleteMessage(ctx, msg)
 	if err != nil {
@@ -377,27 +363,22 @@ func (impl *shardInterceptor) handleDeleteMessage(ctx context.Context, msg messa
 	if skip {
 		return nil, status.NewIgnoreOperation("delete skipped: no primary keys match partition on vchannel %s", msg.VChannel())
 	}
+	targetMsg := msg
 	if outMsg != nil {
-		filteredHeader := message.MustAsMutableDeleteMessageV1(outMsg).Header()
-		pendingDelete := impl.recordDelete(outMsg.VChannel(), outMsg.TimeTick(), filteredHeader.GetRows(), uint64(outMsg.EstimateSize()))
-		defer pendingDelete.Commit()
-		utility.SetAppendResultMessage(ctx, outMsg)
-		msgID, err := appendOp(ctx, outMsg)
-		if err != nil && utility.IsPrePersistenceError(err) {
-			pendingDelete.Rollback()
-			return nil, err
-		}
-		return msgID, err
+		targetMsg = outMsg
 	}
-
-	pendingDelete := impl.recordDelete(msg.VChannel(), msg.TimeTick(), header.GetRows(), uint64(msg.EstimateSize()))
-	defer pendingDelete.Commit()
-	msgID, err := appendOp(ctx, msg)
-	if err != nil && utility.IsPrePersistenceError(err) {
-		pendingDelete.Rollback()
+	if ctx, err = impl.prepareWALCipherForAppend(ctx, targetMsg, header.GetCollectionId(), nil); err != nil {
 		return nil, err
 	}
-	return msgID, err
+	if outMsg != nil {
+		filteredHeader := message.MustAsMutableDeleteMessageV1(outMsg).Header()
+		impl.shardManager.RecordDelete(outMsg.VChannel(), outMsg.TimeTick(), filteredHeader.GetRows(), uint64(outMsg.EstimateSize()))
+		utility.SetAppendResultMessage(ctx, outMsg)
+		return appendOp(ctx, outMsg)
+	}
+
+	impl.shardManager.RecordDelete(msg.VChannel(), msg.TimeTick(), header.GetRows(), uint64(msg.EstimateSize()))
+	return appendOp(ctx, msg)
 }
 
 func (impl *shardInterceptor) handleUpdateMessage(ctx context.Context, msg message.MutableMessage, appendOp interceptors.Append) (message.MessageID, error) {
@@ -724,9 +705,6 @@ func (impl *shardInterceptor) handleInsertOrUpsert(ctx context.Context, msg mess
 		return nil, errors.Join(status.NewUnrecoverableError("row-write schema has no primary key"), err)
 	}
 	mutable.primary = primary
-	if ctx, err = impl.resolveCipherTargetForAppend(ctx, msg, collectionID, schema); err != nil {
-		return nil, err
-	}
 	materialized := false
 	if paramtable.Get().FunctionCfg.EnableWriteBeforeMaterialization.GetAsBool() {
 		materialized, err = function.GetManager().Materialize(function.WithDeferredPreparation(ctx), collectionID, WALFunctionRunnerKey(msg.VChannel()), version, mutable)
@@ -827,6 +805,9 @@ func (impl *shardInterceptor) handleInsertOrUpsert(ctx context.Context, msg mess
 		}
 		deleteBytes = uint64(proto.Size(&message.UpsertMessageBody{DeleteEffects: body.GetDeleteEffects()}))
 	}
+	if ctx, err = impl.prepareWALCipherForAppend(ctx, outMsg, collectionID, schema); err != nil {
+		return nil, err
+	}
 	session := txn.GetTxnSessionFromContext(ctx)
 	requests := make([]*shards.AssignSegmentRequest, len(header.GetPartitions()))
 	for index, partition := range header.GetPartitions() {
@@ -848,24 +829,14 @@ func (impl *shardInterceptor) handleInsertOrUpsert(ctx context.Context, msg mess
 		header.Partitions[index].SegmentAssignment = &message.SegmentAssignment{SegmentId: assignment.SegmentID}
 	}
 	mutable.overwriteHeader()
-	var pendingDelete *shards.PendingDelete
 	if header.GetDeleteRows() > 0 {
-		pendingDelete = impl.recordDelete(msg.VChannel(), msg.TimeTick(), header.GetDeleteRows(), deleteBytes)
-		defer pendingDelete.Commit()
+		impl.shardManager.RecordDelete(msg.VChannel(), msg.TimeTick(), header.GetDeleteRows(), deleteBytes)
 	}
 
 	if rewritten != nil {
 		utility.SetAppendResultMessage(ctx, outMsg)
 	}
-	msgID, err = appendOp(ctx, outMsg)
-	if err != nil && utility.IsPrePersistenceError(err) {
-		pendingDelete.Rollback()
-		for _, assignment := range assignments {
-			assignment.Rollback()
-		}
-		return nil, err
-	}
-	return msgID, err
+	return appendOp(ctx, outMsg)
 }
 
 // Match legacy Insert's terminal metadata classification. Other failures keep
@@ -887,66 +858,52 @@ func insertOrUpsertBodyDecodeError(ctx context.Context, err error) error {
 	return status.RowWriteDecodeError(ctx, err)
 }
 
-type deferredDeleteRecorder interface {
-	RecordDeleteDeferred(vchannel string, timeTick, rows, binarySize uint64) *shards.PendingDelete
-}
-
-func (impl *shardInterceptor) recordDelete(vchannel string, timeTick, rows, binarySize uint64) *shards.PendingDelete {
-	if recorder, ok := impl.shardManager.(deferredDeleteRecorder); ok {
-		return recorder.RecordDeleteDeferred(vchannel, timeTick, rows, binarySize)
-	}
-	impl.shardManager.RecordDelete(vchannel, timeTick, rows, binarySize)
-	return nil
-}
-
-// resolveCipherTargetForAppend validates _ce against collection metadata and
-// attaches only the resolved {ezID, collectionID} target (never an encryptor or
-// key material) to ctx so wal_adaptor can acquire a one-time encryptor right at
-// the WAL boundary.
-func (impl *shardInterceptor) resolveCipherTargetForAppend(
+// prepareWALCipherForAppend resolves the collection's WAL encryption policy
+// directly from the authoritative schema snapshot, encrypts the finalized
+// message body before segment/delete accounting runs, and attaches only a
+// WALCipherDecision (verified plaintext or opaque pre-encrypted body; never
+// keys or encryptors) to ctx for wal_adaptor frame assembly.
+func (impl *shardInterceptor) prepareWALCipherForAppend(
 	ctx context.Context,
 	msg message.MutableMessage,
 	collectionID int64,
 	schema *schemapb.CollectionSchema,
 ) (context.Context, error) {
 	if message.HasCipherHeader(msg) {
-		if message.HasCipherExpected(msg) {
-			return nil, status.NewUnrecoverableError("message cannot carry both cipher header and cipher expected marker")
-		}
-		return ctx, nil
-	}
-
-	expectedEzID, hasExpected, err := message.CipherExpectedEzID(msg)
-	if err != nil {
-		return nil, status.NewUnrecoverableError("invalid cipher expected marker: %s", err.Error())
-	}
-	if !hasExpected && !hookutil.IsClusterEncryptionEnabled() {
 		return ctx, nil
 	}
 
 	if schema == nil {
 		schema = impl.shardManager.GetCollectionSchemaSnapshot(collectionID)
-	}
-	var schemaEZ *hookutil.EZ
-	if schema != nil {
-		schemaEZ = hookutil.GetEzByCollProperties(schema.GetProperties(), collectionID)
-	}
-
-	var ezID int64
-	switch {
-	case hasExpected:
-		if schemaEZ != nil && schemaEZ.EzID != expectedEzID {
-			return nil, status.NewUnrecoverableError(
-				"cipher expected ezID %d mismatches collection %d schema ezID %d",
-				expectedEzID, collectionID, schemaEZ.EzID,
-			)
+		if schema == nil {
+			return nil, status.NewUnrecoverableError("missing collection schema for collection %d when resolving WAL cipher", collectionID)
 		}
-		ezID = expectedEzID
-	case schemaEZ != nil && schemaEZ.EzID > 0:
-		ezID = schemaEZ.EzID
-	default:
-		return ctx, nil
 	}
 
-	return utility.WithWALCipherTarget(ctx, ezID, collectionID), nil
+	schemaEZ := hookutil.GetEzByCollProperties(schema.GetProperties(), collectionID)
+	if schemaEZ == nil {
+		return utility.WithWALCipherPlaintext(ctx), nil
+	}
+	if schemaEZ.EzID <= 0 {
+		return nil, status.NewUnrecoverableError("invalid cipher ezID %d on collection %d", schemaEZ.EzID, collectionID)
+	}
+
+	pre, err := message.EncryptBodyForWAL(msg, schemaEZ.EzID, collectionID)
+	if err != nil {
+		return nil, classifyWALCipherAppendError(ctx, err)
+	}
+	return utility.WithWALCipherEncrypted(ctx, pre), nil
+}
+
+func classifyWALCipherAppendError(ctx context.Context, err error) error {
+	if ctx.Err() != nil {
+		return status.NewOnShutdownError("wal is on shutdown while encrypting message at WAL boundary: %s", err.Error())
+	}
+	// Do not errors.Join the raw plugin error: a retriable merr (such as
+	// merr.ErrServiceUnavailable) would leak through errors.As to merr.Status
+	// on the local WAL path and mark a partial multi-shard write retriable.
+	if message.IsKmsKeyInvalidError(err) {
+		return status.NewUnrecoverableError("kms key invalid when encrypting message at WAL boundary: %s", err.Error())
+	}
+	return status.NewUnrecoverableError("failed to encrypt message at WAL boundary: %s", err.Error())
 }

@@ -18,7 +18,7 @@ var (
 	notPersistedValue      walCtxKey = 2
 	metricsValue           walCtxKey = 3
 	flushFromOldArchValue  walCtxKey = 4
-	walCipherTargetValue   walCtxKey = 5
+	walCipherDecisionValue walCtxKey = 5
 )
 
 // ExtraAppendResult is the extra append result.
@@ -173,29 +173,39 @@ func GetFlushFromOldArch(ctx context.Context) bool {
 	return result != nil
 }
 
-// WALCipherTarget identifies the encryption zone and collection for
-// WAL-boundary encryption. Only metadata is passed through context —
-// never an encryptor or key material.
-type WALCipherTarget struct {
-	EzID         int64
-	CollectionID int64
+// WALCipherDecision carries the shard interceptor's WAL-boundary encryption
+// decision through context to wal_adaptor. A nil Encrypted pointer with
+// ok == true means the message was verified plaintext; a non-nil Encrypted
+// pointer carries the opaque pre-encrypted body ready for WAL framing. Neither
+// keys nor encryptors are ever stored in context.
+type WALCipherDecision struct {
+	Encrypted *message.PreEncryptedWALBody
 }
 
-// WithWALCipherTarget attaches the resolved encryption zone and collection ID
-// to ctx so wal_adaptor can acquire a one-time encryptor at the WAL storage boundary.
-func WithWALCipherTarget(ctx context.Context, ezID, collectionID int64) context.Context {
-	return context.WithValue(ctx, walCipherTargetValue, WALCipherTarget{
-		EzID:         ezID,
-		CollectionID: collectionID,
+// WithWALCipherPlaintext marks ctx as carrying a verified plaintext WAL cipher
+// decision.
+func WithWALCipherPlaintext(ctx context.Context) context.Context {
+	return context.WithValue(ctx, walCipherDecisionValue, WALCipherDecision{})
+}
+
+// WithWALCipherEncrypted attaches a pre-encrypted WAL body to ctx so
+// wal_adaptor can assemble the final encrypted WAL frame at the storage
+// boundary.
+func WithWALCipherEncrypted(ctx context.Context, pre *message.PreEncryptedWALBody) context.Context {
+	if pre == nil {
+		panic("WithWALCipherEncrypted requires non-nil pre-encrypted WAL body")
+	}
+	return context.WithValue(ctx, walCipherDecisionValue, WALCipherDecision{
+		Encrypted: pre,
 	})
 }
 
-// GetWALCipherTarget retrieves the resolved WAL cipher target from ctx.
-func GetWALCipherTarget(ctx context.Context) (WALCipherTarget, bool) {
-	val := ctx.Value(walCipherTargetValue)
+// GetWALCipherDecision retrieves the WAL cipher decision from ctx.
+func GetWALCipherDecision(ctx context.Context) (WALCipherDecision, bool) {
+	val := ctx.Value(walCipherDecisionValue)
 	if val == nil {
-		return WALCipherTarget{}, false
+		return WALCipherDecision{}, false
 	}
-	target, ok := val.(WALCipherTarget)
-	return target, ok && target.EzID > 0
+	decision, ok := val.(WALCipherDecision)
+	return decision, ok
 }

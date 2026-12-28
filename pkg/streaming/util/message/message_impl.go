@@ -270,14 +270,10 @@ func (m *messageImpl) OverwriteBroadcastHeader(id uint64, rks ...ResourceKey) Br
 // IntoImmutableMessage converts current message to immutable message.
 func (m *messageImpl) IntoImmutableMessage(id MessageID) ImmutableMessage {
 	m.sharedWire = true
-	parts := m.cloneParts()
-	// _ce is a transient pre-append marker; strip it if still present so
-	// immutable messages never carry _ce.
-	parts.properties.Delete(messageCipherExpected)
 	return &immutableMessageImpl{
 		id:          id,
 		bodyCache:   newBodyCacheSlot(),
-		messageImpl: parts,
+		messageImpl: m.cloneParts(),
 	}
 }
 

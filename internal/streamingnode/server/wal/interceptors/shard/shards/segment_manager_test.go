@@ -193,13 +193,6 @@ func TestSegmentAllocManagerAcceptsOversizedFirstAllocation(t *testing.T) {
 	assert.True(t, stat.ShouldBeSealed())
 
 	select {
-	case <-sealObserved:
-		t.Fatal("capacity seal must not trigger before Commit/Ack")
-	case <-time.After(50 * time.Millisecond):
-	}
-
-	result.Commit()
-	select {
 	case ackSem := <-sealObserved:
 		assert.Equal(t, int32(1), ackSem, "capacity seal must wait for the oversized insert acknowledgement")
 	case <-time.After(10 * time.Second):
