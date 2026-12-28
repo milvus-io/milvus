@@ -24,6 +24,7 @@ import (
 
 	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/metastore/kv/txn"
+	"github.com/milvus-io/milvus/internal/util/ddlrequest"
 	"github.com/milvus-io/milvus/pkg/v3/kv"
 	"github.com/milvus-io/milvus/pkg/v3/kv/predicates"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -58,6 +59,11 @@ func (kc *Catalog) update(ctx context.Context, atomic bool, actions []metastore.
 		}
 	}
 	store := kc.txnKV()
+	if w := ddlrequest.PendingWrite(ctx); w != nil {
+		b.Save(w.Key, w.Value)
+		b.Require(w.Guard)
+		return w.Confirm(ctx, kc.MetaKv, txn.CommitWithoutFallback(ctx, store, b))
+	}
 	if atomic {
 		return txn.CommitWithoutFallback(ctx, store, b)
 	}

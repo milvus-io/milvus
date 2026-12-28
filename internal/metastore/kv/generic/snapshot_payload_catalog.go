@@ -26,6 +26,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus/internal/metastore"
+	"github.com/milvus-io/milvus/internal/util/ddlrequest"
 	"github.com/milvus-io/milvus/pkg/v3/kv/predicates"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/util"
@@ -230,12 +231,31 @@ func (kc *Catalog) SaveSnapshotCAS(ctx context.Context, expected, updated *datap
 	if err != nil {
 		return err
 	}
-	err = kc.MetaKv.MultiSaveAndRemove(
-		ctx,
-		map[string]string{infoKey: string(updatedBytes)},
-		nil,
-		predicates.ValueEqual(infoKey, string(expectedBytes)),
-	)
+	saves := map[string]string{infoKey: string(updatedBytes)}
+	expectedInfo := predicates.ValueEqual(infoKey, string(expectedBytes))
+	if w := ddlrequest.PendingWrite(ctx); w != nil {
+		// Legacy catalog writes may encode map entries in any order. Use
+		// the original bytes for the predicate after comparing the model.
+		if expected.GetStorageMode() != datapb.SnapshotStorageMode_SnapshotStorageModeMetaKV {
+			raw, err := kc.MetaKv.Load(ctx, infoKey)
+			if err != nil {
+				return err
+			}
+			stored := &datapb.SnapshotInfo{}
+			if err := proto.Unmarshal([]byte(raw), stored); err != nil {
+				return merr.Wrap(err, "decode legacy snapshot for pin")
+			}
+			if !proto.Equal(stored, expected) {
+				err := errors.Mark(merr.WrapErrIoFailedReason("snapshot key %s changed concurrently", infoKey), predicates.ErrNotMet)
+				return w.Confirm(ctx, kc.MetaKv, err)
+			}
+			expectedInfo = predicates.ValueEqual(infoKey, raw)
+		}
+		// A keyed write cannot fall back to two separate saves.
+		saves[w.Key] = w.Value
+		return w.Confirm(ctx, kc.MetaKv, kc.MetaKv.MultiSaveAndRemove(ctx, saves, nil, expectedInfo, w.Guard))
+	}
+	err = kc.MetaKv.MultiSaveAndRemove(ctx, saves, nil, expectedInfo)
 	if isPredicatesUnsupported(err) {
 		current, exists, loadErr := kc.LoadSnapshot(ctx, expected.GetCollectionId(), expected.GetId())
 		if loadErr != nil {

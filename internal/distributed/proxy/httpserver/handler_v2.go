@@ -46,6 +46,7 @@ import (
 	"github.com/milvus-io/milvus/internal/proxy"
 	"github.com/milvus-io/milvus/internal/proxy/dql"
 	"github.com/milvus-io/milvus/internal/types"
+	"github.com/milvus-io/milvus/internal/util/ddlrequest"
 	"github.com/milvus-io/milvus/internal/util/hookutil"
 	"github.com/milvus-io/milvus/internal/util/importutilv2"
 	"github.com/milvus-io/milvus/internal/util/indexparamcheck"
@@ -541,9 +542,12 @@ func handleBoundRESTPost(gCtx *gin.Context, req any, v2 handlerFuncV2) {
 		// dbName remains the routing fallback for each child Search.
 		metricDBName = ""
 	}
+	methodTag, ok := routeToMethod[gCtx.FullPath()]
+	if ok {
+		ctx = ddlrequest.Ingress(ctx, gCtx.FullPath()+"/"+methodTag, req)
+	}
 	ctx, requestMetrics := proxy.WithRequestMetrics(ctx)
 	resp, err := v2(ctx, gCtx, req, dbName)
-	methodTag, ok := routeToMethod[gCtx.FullPath()]
 	if !ok {
 		return
 	}
@@ -3315,7 +3319,8 @@ func (h *HandlersV2) createCollection(ctx context.Context, c *gin.Context, anyRe
 			ExtraParams:    []*commonpb.KeyValuePair{{Key: common.MetricTypeKey, Value: httpReq.MetricType}},
 		}
 		statusResponse, err := h.wrapperProxyWithLimit(ctx, c, createIndexReq, h.checkAuth, false, "/milvus.proto.milvus.MilvusService/CreateIndex", false, h.proxy, func(reqCtx context.Context, req any) (interface{}, error) {
-			return h.proxy.CreateIndex(ctx, req.(*milvuspb.CreateIndexRequest))
+			index := req.(*milvuspb.CreateIndexRequest)
+			return h.proxy.CreateIndex(ddlrequest.WithStep(reqCtx, "0"), index)
 		})
 		if err != nil {
 			return statusResponse, err
@@ -3328,7 +3333,7 @@ func (h *HandlersV2) createCollection(ctx context.Context, c *gin.Context, anyRe
 			HTTPReturn(c, http.StatusOK, wrapperReturnDefault())
 			return nil, nil
 		}
-		for _, indexParam := range httpReq.IndexParams {
+		for position, indexParam := range httpReq.IndexParams {
 			if _, ok := fieldNames[indexParam.FieldName]; !ok {
 				HTTPAbortReturn(c, http.StatusOK, gin.H{
 					HTTPReturnCode:    merr.Code(merr.ErrMissingRequiredParameters),
@@ -3354,7 +3359,8 @@ func (h *HandlersV2) createCollection(ctx context.Context, c *gin.Context, anyRe
 				return resp, err
 			}
 			statusResponse, err := h.wrapperProxyWithLimit(ctx, c, createIndexReq, h.checkAuth, false, "/milvus.proto.milvus.MilvusService/CreateIndex", false, h.proxy, func(reqCtx context.Context, req any) (interface{}, error) {
-				return h.proxy.CreateIndex(ctx, req.(*milvuspb.CreateIndexRequest))
+				index := req.(*milvuspb.CreateIndexRequest)
+				return h.proxy.CreateIndex(ddlrequest.WithStep(reqCtx, strconv.Itoa(position)), index)
 			})
 			if err != nil {
 				return statusResponse, err
@@ -4066,7 +4072,7 @@ func (h *HandlersV2) describeIndex(ctx context.Context, c *gin.Context, anyReq a
 func (h *HandlersV2) createIndex(ctx context.Context, c *gin.Context, anyReq any, dbName string) (interface{}, error) {
 	httpReq := anyReq.(*IndexParamReq)
 	var indexHints []string
-	for _, indexParam := range httpReq.IndexParams {
+	for position, indexParam := range httpReq.IndexParams {
 		req := &milvuspb.CreateIndexRequest{
 			DbName:         dbName,
 			CollectionName: httpReq.CollectionName,
@@ -4090,7 +4096,8 @@ func (h *HandlersV2) createIndex(ctx context.Context, c *gin.Context, anyReq any
 			return nil, err
 		}
 		resp, err := h.wrapperProxyWithLimit(ctx, c, req, h.checkAuth, false, "/milvus.proto.milvus.MilvusService/CreateIndex", true, h.proxy, func(reqCtx context.Context, req any) (interface{}, error) {
-			return h.proxy.CreateIndex(reqCtx, req.(*milvuspb.CreateIndexRequest))
+			index := req.(*milvuspb.CreateIndexRequest)
+			return h.proxy.CreateIndex(ddlrequest.WithStep(reqCtx, strconv.Itoa(position)), index)
 		})
 		if err != nil {
 			return resp, err

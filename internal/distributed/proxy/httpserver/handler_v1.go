@@ -34,6 +34,7 @@ import (
 	"github.com/milvus-io/milvus/internal/json"
 	"github.com/milvus-io/milvus/internal/proxy"
 	"github.com/milvus-io/milvus/internal/types"
+	"github.com/milvus-io/milvus/internal/util/ddlrequest"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -305,7 +306,8 @@ func (h *HandlersV1) createCollection(c *gin.Context) {
 	}
 	req.Schema = schema
 	username, _ := c.Get(ContextUsername)
-	ctx := proxy.NewContextWithMetadata(c, username.(string), req.DbName)
+	ctx := proxy.NewContextWithMetadata(c.Request.Context(), username.(string), req.DbName)
+	ctx = ddlrequest.Ingress(ctx, "v1/CreateCollection", httpReq)
 	response, err := h.executeRestRequestInterceptor(ctx, c, req, func(reqCtx context.Context, req any) (any, error) {
 		return h.proxy.CreateCollection(reqCtx, req.(*milvuspb.CreateCollectionRequest))
 	})
@@ -459,7 +461,8 @@ func (h *HandlersV1) dropCollection(c *gin.Context) {
 	}
 	c.Set(ContextRequest, req)
 	username, _ := c.Get(ContextUsername)
-	ctx := proxy.NewContextWithMetadata(c, username.(string), req.DbName)
+	ctx := proxy.NewContextWithMetadata(c.Request.Context(), username.(string), req.DbName)
+	ctx = ddlrequest.Ingress(ctx, "v1/DropCollection", httpReq)
 	response, err := h.executeRestRequestInterceptor(ctx, c, req, func(reqCtx context.Context, req any) (any, error) {
 		has, err := h.hasCollection(ctx, c, httpReq.DbName, httpReq.CollectionName)
 		if err != nil {

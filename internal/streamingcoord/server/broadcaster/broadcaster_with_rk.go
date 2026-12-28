@@ -5,6 +5,7 @@ import (
 
 	"go.opentelemetry.io/otel/codes"
 
+	"github.com/milvus-io/milvus/internal/util/ddlrequest"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
@@ -53,16 +54,14 @@ func (b *broadcasterWithRK) Broadcast(ctx context.Context, msg message.Broadcast
 	if err != nil {
 		span.RecordError(err)
 		span.SetStatus(codes.Error, err.Error())
+		if op := ddlrequest.Current(ctx); op != nil && status.AsStreamingError(err).IsOnShutdown() {
+			// Never mark a registered task NotCreated. The dispatch layer
+			// requests rediscovery after the handler has transferred ownership.
+			op.Interrupted = true
+		}
 		if IsBroadcastTaskNotCreated(err) && status.AsStreamingError(err).IsOnShutdown() {
-			// On-shutdown classification boundaries across broadcast entry points:
-			// - StartUnreplicableBroadcastWithResourceKeys wraps pre-acquisition shutdown
-			//   from WithUnreplicableResourceKeys (StartBroadcastWithResourceKeys/WithResourceKeys
-			//   does not return ON_SHUTDOWN).
-			// - broadcasterWithRK.Broadcast wraps only pre-registration rejections
-			//   (IsBroadcastTaskNotCreated && IsOnShutdown), which are safe for any caller
-			//   to retry, while preserving the inner StreamingError and marker via Unwrap().
-			// - Post-registration shutdown stays unwrapped here; callers carrying an
-			//   idempotency key (e.g. datacoord broadcastManualFlush) opt into retry locally.
+			// The operation never reached the scheduler. Keep the marker so
+			// callers can also release any resources prepared for this attempt.
 			err = merr.WrapErrServiceUnavailableErr(err, "broadcast unavailable")
 		}
 		return nil, err

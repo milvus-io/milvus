@@ -97,22 +97,31 @@ func NewSnapshotExportMeta(ctx context.Context, catalog metastore.GenericCatalog
 		if _, exists := meta.jobs.Get(job.GetJobId()); exists {
 			return nil, merr.WrapErrDataIntegrityMsg("duplicate snapshot export job %d", job.GetJobId())
 		}
-		tasks, err := metastore.ListExportSnapshotTasks(ctx, catalog, job.GetJobId())
-		if err != nil {
-			return nil, merr.Wrap(err, "failed to load snapshot export tasks")
+		if err := meta.loadJob(ctx, job); err != nil {
+			return nil, err
 		}
-		records := make(map[int64]*datapb.SnapshotExportCopyTask, len(tasks))
-		for _, task := range tasks {
-			if task.GetTaskId() <= 0 || records[task.GetTaskId()] != nil {
-				return nil, merr.WrapErrDataIntegrityMsg("invalid or duplicate snapshot export task")
-			}
-			records[task.GetTaskId()] = proto.Clone(task).(*datapb.SnapshotExportCopyTask)
-		}
-		meta.tasks[job.GetJobId()] = records
-		meta.jobs.Insert(job.GetJobId(), exportJobRecord(job))
 	}
 	mlog.Info(ctx, "snapshot export jobs loaded", mlog.Int("jobCount", len(jobs)))
 	return meta, nil
+}
+
+func (m *snapshotExportMeta) loadJob(ctx context.Context, job *datapb.ExportSnapshotJob) error {
+	tasks, err := metastore.ListExportSnapshotTasks(ctx, m.catalog, job.GetJobId())
+	if err != nil {
+		return merr.Wrap(err, "failed to load snapshot export tasks")
+	}
+	records := make(map[int64]*datapb.SnapshotExportCopyTask, len(tasks))
+	for _, task := range tasks {
+		if task.GetTaskId() <= 0 || records[task.GetTaskId()] != nil {
+			return merr.WrapErrDataIntegrityMsg("invalid or duplicate snapshot export task")
+		}
+		records[task.GetTaskId()] = proto.Clone(task).(*datapb.SnapshotExportCopyTask)
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.tasks[job.GetJobId()] = records
+	m.jobs.Insert(job.GetJobId(), exportJobRecord(job))
+	return nil
 }
 
 func (m *snapshotExportMeta) CreateJob(ctx context.Context, job *snapshotExportJobView) error {

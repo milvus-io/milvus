@@ -1,15 +1,26 @@
 package broadcaster
 
 import (
+	"context"
 	"fmt"
 	"math/rand"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
+	streamingstatus "github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 )
+
+func (r *resourceKeyLocker) Lock(keys ...message.ResourceKey) *lockGuards {
+	guards, err := r.LockContext(context.Background(), keys...)
+	if err != nil {
+		panic(err)
+	}
+	return guards
+}
 
 func TestResourceKeyLocker(t *testing.T) {
 	t.Run("concurrent lock/unlock", func(t *testing.T) {
@@ -164,4 +175,55 @@ func TestUniqueSortResourceKeys(t *testing.T) {
 			message.NewSharedClusterResourceKey(),
 		})
 	}
+}
+
+func TestResourceAdmissionDrain(t *testing.T) {
+	admission, stop := context.WithCancel(t.Context())
+	defer stop()
+	locker := newResourceKeyLocker()
+	manager := &broadcastTaskManager{resourceKeyLocker: locker, admission: admission, stopAdmission: stop}
+	mockControlChannel(t)
+	cluster := message.NewSharedClusterResourceKey()
+	a := message.NewExclusiveCollectionNameResourceKey("db", "a")
+	b := message.NewExclusiveCollectionNameResourceKey("db", "b")
+	held := locker.Lock(cluster, b)
+	defer held.Unlock()
+	queued := make(chan error, 1)
+	go func() {
+		_, err := manager.WithResourceKeys(t.Context(), b, a)
+		queued <- err
+	}()
+	require.Eventually(t, func() bool {
+		locker.mu.Lock()
+		defer locker.mu.Unlock()
+		return locker.locks[newResourceLockKey(b)].refs == 2 && locker.locks[newResourceLockKey(a)] != nil
+	}, time.Second, time.Millisecond)
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	drained := make(chan error, 1)
+	go func() { drained <- manager.drain(ctx) }()
+	select {
+	case err := <-queued:
+		require.True(t, streamingstatus.AsStreamingError(err).IsOnShutdown())
+	case <-ctx.Done():
+		t.Fatal("admission did not release its partial lock set")
+	}
+	g, err := locker.FastLock(a)
+	require.NoError(t, err)
+	g.Unlock()
+	_, err = manager.WithSecondaryClusterResourceKey(t.Context())
+	require.True(t, streamingstatus.AsStreamingError(err).IsOnShutdown())
+	canceled, stopWait := context.WithCancel(t.Context())
+	stopWait()
+	_, err = manager.WithUnreplicableResourceKeys(canceled)
+	require.ErrorIs(t, err, context.Canceled)
+	require.ErrorIs(t, manager.drain(canceled), context.Canceled)
+	select {
+	case <-drained:
+		t.Fatal("drained while an admitted task still held the cluster key")
+	default:
+	}
+	held.Unlock()
+	require.NoError(t, <-drained)
+	require.Empty(t, locker.locks)
 }

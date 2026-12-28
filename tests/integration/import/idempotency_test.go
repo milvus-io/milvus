@@ -135,6 +135,19 @@ func (s *IdempotencySuite) TestImport_SameKeyImportsOnce() {
 	s.Equal(first.GetJobID(), second.GetJobID(),
 		"a retry carrying the same idempotency key must resolve to the original job")
 
+	// The internal Proxy endpoint must bind the input as well as the key.
+	// Legacy deduplication by collection ID and key alone would silently
+	// acknowledge a different, valid file with the first job's ID.
+	other, err := GenerateParquetFile(c, schema, rowCount)
+	s.Require().NoError(err)
+	s.Require().NotEqual(filePath, other)
+	conflicting, err := c.ProxyClient.ImportV2(keyedCtx, &internalpb.ImportRequest{
+		CollectionName: collectionName,
+		Files:          []*internalpb.ImportFile{{Paths: []string{other}}},
+	})
+	s.Require().ErrorIs(merr.CheckRPCCall(conflicting, err), merr.ErrParameterInvalid)
+	s.Empty(conflicting.GetJobID())
+
 	s.NoError(WaitForImportDone(ctx, c, first.GetJobID()))
 
 	// The assertion that actually rules out a duplicate import: one job's worth of rows.

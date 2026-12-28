@@ -100,6 +100,10 @@ func (s *Server) waitQueryViewsReleased(ctx context.Context, collectionID int64)
 }
 
 func (s *Server) waitForFinalShardRemoval(ctx context.Context, collectionID int64) error {
+	return s.waitForShardRemoval(ctx, collectionID, false)
+}
+
+func (s *Server) waitForShardRemoval(ctx context.Context, collectionID int64, allowReload bool) error {
 	runtime := s.qviewsRuntime
 	registry := runtime.shardViewRegistry
 	changed := make(chan struct{}, 1)
@@ -118,6 +122,11 @@ func (s *Server) waitForFinalShardRemoval(ctx context.Context, collectionID int6
 		// Dropping views can have neither Up nor segment stats. Only final
 		// registry removal proves node cleanup and durable deletion completed.
 		if !registry.HasCollectionShards(collectionID) {
+			return nil
+		}
+		// A replay that observed a withdrawn config holds no collection
+		// lock. A later load can publish only after the old shards are gone.
+		if allowReload && runtime.loadConfigStore.GetConfig(collectionID) != nil {
 			return nil
 		}
 		select {

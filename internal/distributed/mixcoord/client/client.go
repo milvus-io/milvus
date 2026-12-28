@@ -29,6 +29,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus/internal/distributed/utils"
 	"github.com/milvus-io/milvus/internal/types"
+	"github.com/milvus-io/milvus/internal/util/ddlrequest"
 	"github.com/milvus-io/milvus/internal/util/grpcclient"
 	"github.com/milvus-io/milvus/internal/util/sessionutil"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -61,6 +62,22 @@ type Client struct {
 	allocatorClient grpcclient.GrpcClient[MixCoordClient]
 	sess            *sessionutil.Session
 	ctx             context.Context
+	// Only the ordinary client's serialized dial reads and writes this flag.
+	// A retired connection keeps its own capability until its last RPC exits.
+	ddlReplay bool
+}
+
+type mixCoordConn struct {
+	grpc.ClientConnInterface
+	ddlReplay bool
+}
+
+func (cc mixCoordConn) Invoke(ctx context.Context, method string, req, reply any, opts ...grpc.CallOption) error {
+	ctx, err := ddlrequest.Outgoing(ctx, method, req, cc.ddlReplay)
+	if err != nil {
+		return err
+	}
+	return cc.ClientConnInterface.Invoke(ctx, method, req, reply, opts...)
 }
 
 // NewClient create root coordinator client with specified etcd info and timeout
@@ -93,12 +110,11 @@ func newClient(ctx context.Context, sess *sessionutil.Session) (types.MixCoordCl
 		base.SetGetAddrFunc(func() (string, error) {
 			return client.getMixCoordAddr(base)
 		})
-		base.SetNewGrpcClientFunc(func(cc *grpc.ClientConn) MixCoordClient {
-			c := client.newGrpcClient(cc)
-			c.serverID = base.GetNodeID()
-			return c
-		})
 	}
+	main.SetNewGrpcClientFunc(client.newGrpcClient)
+	alloc.SetNewGrpcClientFunc(func(cc *grpc.ClientConn) MixCoordClient {
+		return newMixCoordClient(cc, alloc.GetNodeID())
+	})
 
 	if Params.InternalTLSCfg.InternalTLSEnabled.GetAsBool() {
 		cp, err := utils.CreateCertPoolforClient(Params.InternalTLSCfg.InternalTLSCaPemPath.GetValue(), "RootCoord")
@@ -115,12 +131,17 @@ func newClient(ctx context.Context, sess *sessionutil.Session) (types.MixCoordCl
 	return client, nil
 }
 
-// Init initialize grpc parameters
 func (c *Client) newGrpcClient(cc *grpc.ClientConn) MixCoordClient {
+	conn := mixCoordConn{ClientConnInterface: cc, ddlReplay: c.ddlReplay}
+	return newMixCoordClient(conn, c.grpcClient.GetNodeID())
+}
+
+func newMixCoordClient(conn grpc.ClientConnInterface, serverID int64) MixCoordClient {
 	return MixCoordClient{
-		RootCoordClient:  rootcoordpb.NewRootCoordClient(cc),
-		DataCoordClient:  datapb.NewDataCoordClient(cc),
-		QueryCoordClient: querypb.NewQueryCoordClient(cc),
+		serverID:         serverID,
+		RootCoordClient:  rootcoordpb.NewRootCoordClient(conn),
+		DataCoordClient:  datapb.NewDataCoordClient(conn),
+		QueryCoordClient: querypb.NewQueryCoordClient(conn),
 	}
 }
 
@@ -146,7 +167,7 @@ func (c *Client) getMixCoordAddr(base grpcclient.GrpcClient[MixCoordClient]) (st
 		mlog.String("address", ms.Address),
 		mlog.Int64("serverID", ms.ServerID),
 		mlog.String("role", key))
-	base.SetNodeID(ms.ServerID)
+	c.bindSession(base, ms)
 	return ms.Address, nil
 }
 
@@ -163,8 +184,15 @@ func (c *Client) getCompatibleMixCoordAddr(base grpcclient.GrpcClient[MixCoordCl
 		return "", merr.WrapErrNodeNotFound(0, "find no available mixcoord, check mixcoord state")
 	}
 	mlog.Debug(context.TODO(), "MixCoordClient GetSessions use rootCoord", mlog.Any("key", typeutil.RootCoordRole))
-	base.SetNodeID(ms.ServerID)
+	c.bindSession(base, ms)
 	return ms.Address, nil
+}
+
+func (c *Client) bindSession(base grpcclient.GrpcClient[MixCoordClient], ms *sessionutil.Session) {
+	base.SetNodeID(ms.ServerID)
+	if base == c.grpcClient {
+		c.ddlReplay = ms.ServerLabels[ddlrequest.CapabilityLabel] == "1"
+	}
 }
 
 // Close both connections concurrently so neither waits for the other to drain.
@@ -172,7 +200,9 @@ func (c *Client) Close() error {
 	var wg sync.WaitGroup
 	var mainErr, allocErr error
 	wg.Go(func() { mainErr = c.grpcClient.Close() })
-	wg.Go(func() { allocErr = c.allocatorClient.Close() })
+	if c.allocatorClient != nil {
+		wg.Go(func() { allocErr = c.allocatorClient.Close() })
+	}
 	wg.Wait()
 	return errors.Join(mainErr, allocErr)
 }

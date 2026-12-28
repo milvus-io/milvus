@@ -60,6 +60,7 @@ import (
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/types"
 	"github.com/milvus-io/milvus/internal/util/componentutil"
+	"github.com/milvus-io/milvus/internal/util/ddlrequest"
 	"github.com/milvus-io/milvus/internal/util/dependency"
 	_ "github.com/milvus-io/milvus/internal/util/grpcclient"
 	"github.com/milvus-io/milvus/internal/util/hookutil"
@@ -476,6 +477,7 @@ func newExternalUnaryInterceptor(component types.ProxyComponent, getMetaCache fu
 		hook,
 		logFields,
 		rateLimit,
+		ddlrequest.ProxyInterceptor,
 		accesslog.UnaryUpdateAccessInfoInterceptor,
 		proxy.TraceLogInterceptor,
 		connection.KeepActiveInterceptor,
@@ -556,6 +558,8 @@ func (s *Server) startInternalGrpc(errChan chan error) {
 				}
 				return s.serverID.Load()
 			}),
+			// ImportV2 is also exposed through the internal Proxy service.
+			ddlrequest.ProxyInterceptor,
 		)),
 		grpc.StreamInterceptor(grpc_middleware.ChainStreamServer(
 			mlog.StreamServerInterceptor(typeutil.ProxyRole),

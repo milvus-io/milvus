@@ -19,12 +19,15 @@ package querycoordv2
 import (
 	"context"
 
+	"github.com/cockroachdb/errors"
+
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/querycoordv2/job"
 	"github.com/milvus-io/milvus/internal/views/coord/loadstatus"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
@@ -49,9 +52,7 @@ func (s *Server) broadcastAlterLoadConfigCollectionV2ForReleasePartitions(ctx co
 	waitHandoff := func() error {
 		// Keep the collection broadcast lock until the current configuration is
 		// serving on every expected shard/replica, including on a repeated release.
-		return loadstatus.Wait(ctx, s.qviewsRuntime.loadConfigStore,
-			s.qviewsRuntime.shardViewRegistry, s.qviewsRuntime.readyChanges,
-			req.GetCollectionID(), coll.VChannelNames, 0, qviews.DataVersion{})
+		return s.waitPartitionHandoff(ctx, req.GetCollectionID(), coll.VChannelNames)
 	}
 
 	// remove the partitions that should be released.
@@ -109,4 +110,40 @@ func (s *Server) broadcastAlterLoadConfigCollectionV2ForReleasePartitions(ctx co
 	}
 	// Full release already waits for final cleanup in the DropLoadConfig callback.
 	return collectionReleased, err
+}
+
+func (s *Server) waitPartitionHandoff(ctx context.Context, collectionID int64, channels []string) error {
+	return loadstatus.Wait(ctx, s.qviewsRuntime.loadConfigStore,
+		s.qviewsRuntime.shardViewRegistry, s.qviewsRuntime.readyChanges,
+		collectionID, channels, 0, qviews.DataVersion{})
+}
+
+// ReplayReleasePartitions resumes only the read-only visibility barrier. An
+// AlterLoadConfig ACK publishes desired state, before all replicas serve it.
+// Never send another release against partitions that might have been reloaded.
+func (s *Server) ReplayReleasePartitions(ctx context.Context, msg message.BroadcastMutableMessage) error {
+	if msg.MessageTypeWithVersion() == message.MessageTypeDropLoadConfigV2 {
+		// The full release callback waits for the last shard to disappear.
+		return nil
+	}
+	original, err := message.AsBroadcastAlterLoadConfigMessageV2(msg)
+	if err != nil {
+		return err
+	}
+	id := original.Header().GetCollectionId()
+	coll, err := s.meta.GetCollectionInfo(id)
+	if errors.Is(err, merr.ErrCollectionNotFound) {
+		// A later DropCollection superseded the partial release.
+		return s.waitForFinalShardRemoval(ctx, id)
+	}
+	if err != nil {
+		return err
+	}
+	err = s.waitPartitionHandoff(ctx, id, coll.VChannelNames)
+	if errors.Is(err, merr.ErrCollectionNotLoaded) {
+		// Full release withdraws the load config before removing its
+		// shards. Observe cleanup without requesting another release.
+		return s.waitForShardRemoval(ctx, id, true)
+	}
+	return err
 }

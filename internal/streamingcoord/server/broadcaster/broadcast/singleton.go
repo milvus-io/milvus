@@ -5,6 +5,7 @@ import (
 
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/balancer/balance"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster"
+	"github.com/milvus-io/milvus/internal/util/ddlrequest"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -43,7 +44,8 @@ func StartBroadcastWithResourceKeys(ctx context.Context, resourceKeys ...message
 	if err != nil {
 		return nil, err
 	}
-	return broadcaster.WithResourceKeys(ctx, resourceKeys...)
+	api, err := broadcaster.WithResourceKeys(ctx, resourceKeys...)
+	return api, admissionError(ctx, err)
 }
 
 // StartUnreplicableBroadcastWithResourceKeys starts a broadcast that stays in this cluster.
@@ -54,11 +56,18 @@ func StartUnreplicableBroadcastWithResourceKeys(ctx context.Context, resourceKey
 		return nil, err
 	}
 	api, err := broadcaster.WithUnreplicableResourceKeys(ctx, resourceKeys...)
-	// No task has been submitted yet, so even callers without an idempotency key can retry.
+	return api, admissionError(ctx, err)
+}
+
+// No task has been submitted yet, so even callers without a key can retry.
+func admissionError(ctx context.Context, err error) error {
 	if err != nil && status.AsStreamingError(err).IsOnShutdown() {
-		return nil, merr.WrapErrServiceUnavailableErr(err, "failed to start local broadcast")
+		if op := ddlrequest.Current(ctx); op != nil {
+			op.Interrupted = true
+		}
+		return merr.WrapErrServiceUnavailableErr(err, "failed to start broadcast")
 	}
-	return api, err
+	return err
 }
 
 // StartBroadcastWithSecondaryClusterResourceKey starts a broadcast with exclusive cluster resource key
@@ -69,7 +78,8 @@ func StartBroadcastWithSecondaryClusterResourceKey(ctx context.Context) (broadca
 	if err != nil {
 		return nil, err
 	}
-	return broadcaster.WithSecondaryClusterResourceKey(ctx)
+	api, err := broadcaster.WithSecondaryClusterResourceKey(ctx)
+	return api, admissionError(ctx, err)
 }
 
 // HasPendingBroadcast returns false before the broadcaster is registered.

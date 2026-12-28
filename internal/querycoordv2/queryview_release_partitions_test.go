@@ -121,3 +121,72 @@ func (releasePartitionsBroadcaster) Broadcast(context.Context, message.Broadcast
 	panic("unpatched")
 }
 func (releasePartitionsBroadcaster) Close() { panic("unpatched") }
+
+func TestDDLReplayPartitionHandoff(t *testing.T) {
+	s, up := newHandoffServer(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	full := message.NewDropLoadConfigMessageBuilderV2().WithHeader(&message.DropLoadConfigMessageHeader{CollectionId: 1}).WithBody(&message.DropLoadConfigMessageBody{}).WithControlChannelBroadcast().MustBuildBroadcast()
+	require.NoError(t, s.ReplayReleasePartitions(ctx, full))
+	partial := func(id int64) message.BroadcastMutableMessage {
+		return message.NewAlterLoadConfigMessageBuilderV2().WithHeader(&message.AlterLoadConfigMessageHeader{CollectionId: id}).WithBody(&message.AlterLoadConfigMessageBody{}).WithControlChannelBroadcast().MustBuildBroadcast()
+	}
+	invalid := message.NewDropCollectionMessageBuilderV1().WithHeader(&message.DropCollectionMessageHeader{}).WithBody(&message.DropCollectionRequest{}).WithBroadcast([]string{"v0"}).MustBuildBroadcast()
+	require.Error(t, s.ReplayReleasePartitions(ctx, invalid))
+	require.NoError(t, s.ReplayReleasePartitions(ctx, partial(2)), "dropped collection has no remaining shards")
+	// Publishing a new desired state makes the existing reports stale.
+	store := s.qviewsRuntime.loadConfigStore
+	cfg := store.GetConfig(1).Clone()
+	cfg.PartitionIDs = []int64{10, 20}
+	require.NoError(t, store.Put(ctx, cfg))
+	done := make(chan error, 1)
+	go func() { done <- s.ReplayReleasePartitions(ctx, partial(1)) }()
+	assertReadinessBlocked(t, done)
+	up("v0", 1)
+	assertReadinessBlocked(t, done)
+	up("v1", 1)
+	require.NoError(t, <-done)
+}
+
+func TestDDLReplayAfterFullRelease(t *testing.T) {
+	s, _ := newHandoffServer(t)
+	registry := newReleaseTestServer(t).qviewsRuntime.shardViewRegistry
+	s.qviewsRuntime.shardViewRegistry = registry
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	replay := func(id int64) chan error {
+		msg := message.NewAlterLoadConfigMessageBuilderV2().
+			WithHeader(&message.AlterLoadConfigMessageHeader{CollectionId: id}).
+			WithBody(&message.AlterLoadConfigMessageBody{}).WithControlChannelBroadcast().MustBuildBroadcast()
+		done := make(chan error, 1)
+		go func() { done <- s.ReplayReleasePartitions(ctx, msg) }()
+		return done
+	}
+
+	// A drop has removed metadata but not yet its last shard.
+	dropped := registry.Ensure(qviews.ShardID{ReplicaID: 12, VChannel: "p_2v0"})
+	done := replay(2)
+	assertReadinessBlocked(t, done)
+	require.NoError(t, dropped.RequestRelease(ctx))
+	require.NoError(t, <-done)
+
+	// A later load proves the full release finished. Its shards belong
+	// to the new config and must not be removed or waited on by a replay.
+	resident := registry.Ensure(qviews.ShardID{ReplicaID: 11, VChannel: "p_1v0"})
+	require.NoError(t, s.waitForShardRemoval(ctx, 1, true))
+	require.True(t, registry.HasCollectionShards(1))
+
+	// Advance the config beyond both reported shard versions. The
+	// in-flight handoff is then superseded by a full release.
+	store := s.qviewsRuntime.loadConfigStore
+	next := store.GetConfig(1).Clone()
+	next.PartitionIDs = []int64{10, 20}
+	require.NoError(t, store.Put(ctx, next))
+	done = replay(1)
+	assertReadinessBlocked(t, done)
+	store.StopPlanning(1)
+	assertReadinessBlocked(t, done)
+	require.True(t, registry.HasCollectionShards(1))
+	require.NoError(t, resident.RequestRelease(ctx))
+	require.NoError(t, <-done)
+}

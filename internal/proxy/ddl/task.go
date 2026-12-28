@@ -30,6 +30,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/proxy/taskmodel"
 	"github.com/milvus-io/milvus/internal/types"
+	"github.com/milvus-io/milvus/internal/util/ddlrequest"
 	"github.com/milvus-io/milvus/internal/util/function/validator"
 	"github.com/milvus-io/milvus/internal/util/indexparamcheck"
 	"github.com/milvus-io/milvus/internal/util/schemautil"
@@ -2896,6 +2897,14 @@ func (t *CreatePartitionTask) Execute(ctx context.Context) (err error) {
 	t.result = resp.Status
 	if err := merr.CheckRPCCall(t.result, err); err != nil {
 		return err
+	}
+	// The ACK callback already added the original (collection ID, partition
+	// ID) to QueryViews. Resolving the name again after failover could pair
+	// that partition with a different collection. Keep the legacy sync for
+	// coordinators that do not advertise this guarantee.
+	if t.result.GetExtraInfo()[ddlrequest.PartitionPublished] == "true" {
+		delete(t.result.ExtraInfo, ddlrequest.PartitionPublished)
+		return nil
 	}
 	collectionID, err := t.GetMetaCache().GetCollectionID(ctx, t.GetDbName(), t.GetCollectionName())
 	if err != nil {

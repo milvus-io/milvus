@@ -1,13 +1,15 @@
 package broadcaster
 
 import (
+	"context"
 	"sort"
+	"sync"
 
 	"github.com/cockroachdb/errors"
+	"golang.org/x/sync/semaphore"
 
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
-	"github.com/milvus-io/milvus/pkg/v3/util/lock"
 )
 
 // errFastLockFailed is the error for fast lock failed.
@@ -16,7 +18,7 @@ var errFastLockFailed = errors.New("fast lock failed")
 // newResourceKeyLocker creates a new resource key locker.
 func newResourceKeyLocker() *resourceKeyLocker {
 	return &resourceKeyLocker{
-		inner: lock.NewKeyLock[resourceLockKey](),
+		locks: make(map[resourceLockKey]*resourceLock),
 	}
 }
 
@@ -34,11 +36,27 @@ type resourceLockKey struct {
 	Key    string
 }
 
-// resourceKeyLocker is the locker for the resource keys.
-// It's a low performance implementation, but the broadcaster is only used at low frequency of ddl.
-// So it's acceptable to use this implementation.
+// The reference count includes blocked waiters. A canceled waiter must drop its
+// reference even when it never owned the semaphore.
 type resourceKeyLocker struct {
-	inner *lock.KeyLock[resourceLockKey]
+	mu    sync.Mutex
+	locks map[resourceLockKey]*resourceLock
+}
+
+type resourceLock struct {
+	sem  *semaphore.Weighted
+	refs int
+}
+
+// A queued writer prevents later readers from barging. Acquire can be
+// canceled without leaving a goroutine behind holding a resource key.
+const allReaders = 1 << 30
+
+func lockWeight(key message.ResourceKey) int64 {
+	if key.Shared {
+		return 1
+	}
+	return allReaders
 }
 
 // lockGuards is the guards for multiple resource keys.
@@ -69,66 +87,66 @@ func (l *lockGuards) Unlock() {
 	l.guards = nil
 }
 
-// lockGuard is the guard for the resource key.
 type lockGuard struct {
 	locker *resourceKeyLocker
 	key    message.ResourceKey
+	entry  *resourceLock
 }
 
-// Unlock unlocks the resource key.
 func (l *lockGuard) Unlock() {
-	l.locker.unlockWithKey(l.key)
+	l.entry.sem.Release(lockWeight(l.key))
+	l.unref()
 }
 
-// FastLock locks the resource keys without waiting.
-// return error if the resource key is already locked.
+func (l *lockGuard) unref() {
+	l.locker.mu.Lock()
+	defer l.locker.mu.Unlock()
+	l.entry.refs--
+	if l.entry.refs == 0 {
+		delete(l.locker.locks, newResourceLockKey(l.key))
+	}
+}
+
+func (r *resourceKeyLocker) ref(key message.ResourceKey) *lockGuard {
+	id := newResourceLockKey(key)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	entry := r.locks[id]
+	if entry == nil {
+		entry = &resourceLock{sem: semaphore.NewWeighted(allReaders)}
+		r.locks[id] = entry
+	}
+	entry.refs++
+	return &lockGuard{locker: r, key: key, entry: entry}
+}
+
+// FastLock never blocks the ACK scheduler behind a conflicting task.
 func (r *resourceKeyLocker) FastLock(keys ...message.ResourceKey) (*lockGuards, error) {
-	keys = uniqueSortResourceKeys(keys)
-
-	g := &lockGuards{}
-	for _, key := range keys {
-		var locked bool
-		if key.Shared {
-			locked = r.inner.TryRLock(newResourceLockKey(key))
-		} else {
-			locked = r.inner.TryLock(newResourceLockKey(key))
-		}
-		if locked {
-			g.append(&lockGuard{locker: r, key: key})
-			continue
-		}
-		g.Unlock()
-		// The ACK scheduler retries a blocked task on every pass, so fail without
-		// building an error.
-		return nil, errFastLockFailed
-	}
-	return g, nil
+	return r.acquire(context.Background(), false, keys)
 }
 
-// Lock locks the resource keys.
-func (r *resourceKeyLocker) Lock(keys ...message.ResourceKey) *lockGuards {
-	// lock the keys in order to avoid deadlock.
-	keys = uniqueSortResourceKeys(keys)
-
-	g := &lockGuards{}
-	for _, key := range keys {
-		if key.Shared {
-			r.inner.RLock(newResourceLockKey(key))
-		} else {
-			r.inner.Lock(newResourceLockKey(key))
-		}
-		g.append(&lockGuard{locker: r, key: key})
-	}
-	return g
+func (r *resourceKeyLocker) LockContext(ctx context.Context, keys ...message.ResourceKey) (*lockGuards, error) {
+	return r.acquire(ctx, true, keys)
 }
 
-// unlockWithKey unlocks the resource key.
-func (r *resourceKeyLocker) unlockWithKey(key message.ResourceKey) {
-	if key.Shared {
-		r.inner.RUnlock(newResourceLockKey(key))
-		return
+func (r *resourceKeyLocker) acquire(ctx context.Context, wait bool, keys []message.ResourceKey) (*lockGuards, error) {
+	guards := &lockGuards{}
+	for _, key := range uniqueSortResourceKeys(keys) {
+		guard := r.ref(key)
+		var err error
+		if wait {
+			err = guard.entry.sem.Acquire(ctx, lockWeight(key))
+		} else if !guard.entry.sem.TryAcquire(lockWeight(key)) {
+			err = errFastLockFailed
+		}
+		if err != nil {
+			guard.unref()
+			guards.Unlock()
+			return nil, err
+		}
+		guards.append(guard)
 	}
-	r.inner.Unlock(newResourceLockKey(key))
+	return guards, nil
 }
 
 // Lock identity excludes Shared. Take a mixed-mode key once, exclusively,

@@ -55,6 +55,7 @@ import (
 	"github.com/milvus-io/milvus/internal/proxy/replicate"
 	"github.com/milvus-io/milvus/internal/proxy/taskmodel"
 	"github.com/milvus-io/milvus/internal/types"
+	"github.com/milvus-io/milvus/internal/util/ddlrequest"
 	"github.com/milvus-io/milvus/internal/util/fileresource"
 	"github.com/milvus-io/milvus/internal/util/hookutil"
 	"github.com/milvus-io/milvus/internal/util/querymeter"
@@ -5556,12 +5557,15 @@ func (node *Proxy) OperatePrivilegeV2(ctx context.Context, req *milvuspb.Operate
 		mlog.Warn(context.TODO(), "fail to operate privilege", mlog.Err(err))
 		return merr.Status(err), nil
 	}
+	if !merr.Ok(result) {
+		return result, nil
+	}
 	relatedPrivileges := util.RelatedPrivileges[util.PrivilegeNameForMetastore(req.Grantor.Privilege.Name)]
 	if len(relatedPrivileges) != 0 {
 		for _, relatedPrivilege := range relatedPrivileges {
 			relatedReq := proto.Clone(request).(*milvuspb.OperatePrivilegeRequest)
 			relatedReq.Entity.Grantor.Privilege.Name = util.PrivilegeNameForAPI(relatedPrivilege)
-			result, err = node.mixCoord.OperatePrivilege(ctx, relatedReq)
+			result, err = node.mixCoord.OperatePrivilege(ddlrequest.WithStep(ctx, relatedPrivilege), relatedReq)
 			if err != nil {
 				mlog.Warn(context.TODO(), "fail to operate related privilege", mlog.String("related_privilege", relatedPrivilege), mlog.Err(err))
 				return merr.Status(err), nil
@@ -5616,12 +5620,15 @@ func (node *Proxy) OperatePrivilege(ctx context.Context, req *milvuspb.OperatePr
 		mlog.Warn(context.TODO(), "fail to operate privilege", mlog.Err(err))
 		return merr.Status(err), nil
 	}
+	if !merr.Ok(result) {
+		return result, nil
+	}
 	relatedPrivileges := util.RelatedPrivileges[util.PrivilegeNameForMetastore(req.Entity.Grantor.Privilege.Name)]
 	if len(relatedPrivileges) != 0 {
 		for _, relatedPrivilege := range relatedPrivileges {
 			relatedReq := proto.Clone(req).(*milvuspb.OperatePrivilegeRequest)
 			relatedReq.Entity.Grantor.Privilege.Name = util.PrivilegeNameForAPI(relatedPrivilege)
-			result, err = node.mixCoord.OperatePrivilege(ctx, relatedReq)
+			result, err = node.mixCoord.OperatePrivilege(ddlrequest.WithStep(ctx, relatedPrivilege), relatedReq)
 			if err != nil {
 				mlog.Warn(context.TODO(), "fail to operate related privilege", mlog.String("related_privilege", relatedPrivilege), mlog.Err(err))
 				return merr.Status(err), nil

@@ -52,6 +52,7 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/broadcast"
 	"github.com/milvus-io/milvus/internal/util/componentutil"
+	"github.com/milvus-io/milvus/internal/util/ddlrequest"
 	"github.com/milvus-io/milvus/internal/util/importutilv2"
 	"github.com/milvus-io/milvus/internal/util/importutilv2/importid"
 	"github.com/milvus-io/milvus/internal/util/segmentutil"
@@ -64,6 +65,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/interceptor"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -168,6 +170,12 @@ func (s *Server) flushCollection(ctx context.Context, req *datapb.FlushRequest, 
 	}
 
 	timeOfSeal := time.Now()
+	if err := ddlrequest.Prepare(ctx, &datapb.FlushResponse{
+		Status: merr.Success(), DbID: req.GetDbID(), CollectionID: collectionID,
+		TimeOfSeal: timeOfSeal.Unix(), ChannelCps: channelCPs,
+	}); err != nil {
+		return nil, err
+	}
 
 	// AckSyncUp proves completion directly. The response therefore carries no
 	// flush timestamp: zero tells GetFlushState that no independently reported
@@ -176,15 +184,7 @@ func (s *Server) flushCollection(ctx context.Context, req *datapb.FlushRequest, 
 		return nil, err
 	}
 
-	segments := s.meta.GetSegmentsOfCollection(ctx, collectionID)
-	flushSegmentIDs := make([]UniqueID, 0, len(segments))
-	for _, seg := range segments {
-		if seg != nil &&
-			meta.IsFlushState(seg.GetState()) &&
-			seg.GetLevel() != datapb.SegmentLevel_L0 { // SegmentLevel_Legacy, SegmentLevel_L1, SegmentLevel_L2
-			flushSegmentIDs = append(flushSegmentIDs, seg.GetID())
-		}
-	}
+	flushSegmentIDs := s.flushedSegments(ctx, collectionID)
 
 	mlog.Info(ctx, "flush response with segments",
 		mlog.Int64("collectionID", collectionID),
@@ -199,6 +199,20 @@ func (s *Server) flushCollection(ctx context.Context, req *datapb.FlushRequest, 
 		DbName:          coll.DatabaseName,
 		CollectionName:  coll.Schema.GetName(),
 	}, nil
+}
+
+func (s *Server) flushedSegments(ctx context.Context, collectionID int64) []int64 {
+	segments := s.meta.GetSegmentsOfCollection(ctx, collectionID)
+	flushSegmentIDs := make([]UniqueID, 0, len(segments))
+	for _, seg := range segments {
+		if seg != nil &&
+			meta.IsFlushState(seg.GetState()) &&
+			seg.GetLevel() != datapb.SegmentLevel_L0 { // SegmentLevel_Legacy, SegmentLevel_L1, SegmentLevel_L2
+			flushSegmentIDs = append(flushSegmentIDs, seg.GetID())
+		}
+	}
+
+	return flushSegmentIDs
 }
 
 func (s *Server) FlushAll(ctx context.Context, req *datapb.FlushAllRequest) (*datapb.FlushAllResponse, error) {
@@ -226,6 +240,14 @@ func (s *Server) FlushAll(ctx context.Context, req *datapb.FlushAllRequest) (*da
 		WithBody(&message.FlushAllMessageBody{}).
 		WithClusterLevelBroadcast(cc, message.OptBuildBroadcastAckSyncUp()).
 		MustBuildBroadcast()
+	cluster := &milvuspb.ClusterInfo{
+		ClusterId: Params.CommonCfg.ClusterID.GetValue(),
+		Cchannel:  cc.ControlChannel,
+		Pchannels: cc.Channels,
+	}
+	if err := ddlrequest.Prepare(ctx, cluster); err != nil {
+		return &datapb.FlushAllResponse{Status: merr.Status(err)}, nil
+	}
 	res, err := broadcaster.Broadcast(ctx, broadcastFlushAllMsg)
 	if err != nil {
 		mlog.Warn(ctx, "broadcast FlushAllMessage fail", mlog.Err(err))
@@ -234,6 +256,10 @@ func (s *Server) FlushAll(ctx context.Context, req *datapb.FlushAllRequest) (*da
 		}, nil
 	}
 
+	return flushAllResponse(ctx, broadcastFlushAllMsg, res, cluster), nil
+}
+
+func flushAllResponse(ctx context.Context, broadcastFlushAllMsg message.BroadcastMutableMessage, res *types.BroadcastAppendResult, cluster *milvuspb.ClusterInfo) *datapb.FlushAllResponse {
 	flushAllMsgs := make(map[string]*commonpb.ImmutableMessage, len(res.AppendResults))
 	msgs := broadcastFlushAllMsg.SplitIntoMutableMessage()
 	for _, msg := range msgs {
@@ -252,12 +278,8 @@ func (s *Server) FlushAll(ctx context.Context, req *datapb.FlushAllRequest) (*da
 	return &datapb.FlushAllResponse{
 		Status:       merr.Success(),
 		FlushAllMsgs: flushAllMsgs,
-		ClusterInfo: &milvuspb.ClusterInfo{
-			ClusterId: Params.CommonCfg.ClusterID.GetValue(),
-			Cchannel:  cc.ControlChannel,
-			Pchannels: cc.Channels,
-		},
-	}, nil
+		ClusterInfo:  cluster,
+	}
 }
 
 // AssignSegmentID was the row-quota allocation of the pre-streaming write

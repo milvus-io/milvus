@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/resource"
+	"github.com/milvus-io/milvus/internal/util/ddlrequest"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -142,6 +143,10 @@ func (s *tombstoneScheduler) triggerGCTombstone() {
 		task, ok := s.bm.getBroadcastTaskByID(tombstone.broadcastID)
 		if !ok {
 			toDrop[tombstone.broadcastID] = struct{}{}
+			continue
+		}
+		// Count pressure must not erase a registered request during ReCall.
+		if task.ddlBinding != "" && time.Since(tombstone.createTime) < ddlrequest.Retention {
 			continue
 		}
 		if !task.canDropTombstone(checkpoints) {

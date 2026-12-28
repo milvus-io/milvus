@@ -32,7 +32,6 @@ import (
 	"github.com/milvus-io/milvus/internal/util/streamingutil/cchannel"
 	streamingstatus "github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
-	"github.com/milvus-io/milvus/pkg/v3/mocks/streaming/util/mock_message"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
@@ -64,46 +63,39 @@ func TestBroadcaster(t *testing.T) {
 		paramtable.Get().StreamingCfg.WALBroadcasterTombstoneMaxLifetime.SwapTempValue(oldWALBroadcasterTombstoneMaxLifetime)
 	})
 
-	mb := mock_balancer.NewMockBalancer(t)
-	mb.EXPECT().ReplicateRole().Return(replicateutil.RolePrimary)
-	mb.EXPECT().WatchChannelAssignments(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, cb balancer.WatchChannelAssignmentsCallback) error {
-		<-ctx.Done()
-		return ctx.Err()
-	})
-	balance.Register(mb)
+	defer mockey.Mock((*broadcastTaskManager).checkClusterRole).Return(nil).Build().UnPatch()
 	registry.RegisterDropCollectionV1AckCallback(func(ctx context.Context, msg message.BroadcastResultDropCollectionMessageV1) error {
 		return nil
 	})
 
-	meta := mock_metastore.NewMockStreamingCoordCataLog(t)
-	meta.EXPECT().ListBroadcastTask(mock.Anything).
-		RunAndReturn(func(ctx context.Context) ([]*streamingpb.BroadcastTask, error) {
-			return []*streamingpb.BroadcastTask{
-				createNewBroadcastTask(8, []string{"v1"}, message.NewCollectionNameResourceKey("c1")),
-				createNewBroadcastTask(9, []string{"v1", "v2"}, message.NewCollectionNameResourceKey("c2")),
-				createNewBroadcastTask(3, []string{"v1", "v2", "v3"}),
-				createNewWaitAckBroadcastTaskFromMessage(
-					createNewBroadcastMsg([]string{"v1", "v2", "v3"}).WithBroadcastID(4),
-					streamingpb.BroadcastTaskState_BROADCAST_TASK_STATE_PENDING,
-					[]byte{0x00, 0x01, 0x00}),
-				createNewWaitAckBroadcastTaskFromMessage(
-					createNewBroadcastMsg([]string{"v1", "v2", "v3"}).WithBroadcastID(5),
-					streamingpb.BroadcastTaskState_BROADCAST_TASK_STATE_PENDING,
-					[]byte{0x01, 0x01, 0x00}),
-				createNewWaitAckBroadcastTaskFromMessage(
-					createNewBroadcastMsg([]string{"v1", "v2", "v3"}).WithBroadcastID(6), // will be done directly.
-					streamingpb.BroadcastTaskState_BROADCAST_TASK_STATE_PENDING,
-					[]byte{0x01, 0x01, 0x01}),
-				createNewWaitAckBroadcastTaskFromMessage(
-					createNewBroadcastMsg([]string{"v1", "v2", "v3"},
-						message.NewCollectionNameResourceKey("c3"),
-						message.NewCollectionNameResourceKey("c4")).WithBroadcastID(7),
-					streamingpb.BroadcastTaskState_BROADCAST_TASK_STATE_REPLICATED,
-					[]byte{0x00, 0x00, 0x00}),
-			}, nil
-		}).Times(1)
+	meta := coordcatalog.NewCataLog(nil)
+	defer mockey.Mock(mockey.GetMethod(meta, "ListBroadcastTask")).To(func(ctx context.Context) ([]*streamingpb.BroadcastTask, error) {
+		return []*streamingpb.BroadcastTask{
+			createNewBroadcastTask(8, []string{"v1"}, message.NewCollectionNameResourceKey("c1")),
+			createNewBroadcastTask(9, []string{"v1", "v2"}, message.NewCollectionNameResourceKey("c2")),
+			createNewBroadcastTask(3, []string{"v1", "v2", "v3"}),
+			createNewWaitAckBroadcastTaskFromMessage(
+				createNewBroadcastMsg([]string{"v1", "v2", "v3"}).WithBroadcastID(4),
+				streamingpb.BroadcastTaskState_BROADCAST_TASK_STATE_PENDING,
+				[]byte{0x00, 0x01, 0x00}),
+			createNewWaitAckBroadcastTaskFromMessage(
+				createNewBroadcastMsg([]string{"v1", "v2", "v3"}).WithBroadcastID(5),
+				streamingpb.BroadcastTaskState_BROADCAST_TASK_STATE_PENDING,
+				[]byte{0x01, 0x01, 0x00}),
+			createNewWaitAckBroadcastTaskFromMessage(
+				createNewBroadcastMsg([]string{"v1", "v2", "v3"}).WithBroadcastID(6), // will be done directly.
+				streamingpb.BroadcastTaskState_BROADCAST_TASK_STATE_PENDING,
+				[]byte{0x01, 0x01, 0x01}),
+			createNewWaitAckBroadcastTaskFromMessage(
+				createNewBroadcastMsg([]string{"v1", "v2", "v3"},
+					message.NewCollectionNameResourceKey("c3"),
+					message.NewCollectionNameResourceKey("c4")).WithBroadcastID(7),
+				streamingpb.BroadcastTaskState_BROADCAST_TASK_STATE_REPLICATED,
+				[]byte{0x00, 0x00, 0x00}),
+		}, nil
+	}).Build().UnPatch()
 	done := typeutil.NewConcurrentSet[uint64]()
-	meta.EXPECT().SaveBroadcastTask(mock.Anything, mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, broadcastID uint64, bt *streamingpb.BroadcastTask) error {
+	defer mockey.Mock(mockey.GetMethod(meta, "SaveBroadcastTask")).To(func(ctx context.Context, broadcastID uint64, bt *streamingpb.BroadcastTask) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
@@ -111,14 +103,16 @@ func TestBroadcaster(t *testing.T) {
 			done.Insert(broadcastID)
 		}
 		return nil
-	})
-	rc := idalloc.NewMockRootCoordClient(t)
+	}).Build().UnPatch()
 	f := syncutil.NewFuture[internaltypes.MixCoordClient]()
-	f.Set(rc)
 	resource.InitForTest(resource.OptStreamingCatalog(meta), resource.OptMixCoordClient(f))
+	ids := atomic.NewUint64(10)
+	defer mockey.Mock(mockey.GetMethod(resource.Resource().IDAllocator(), "Allocate")).To(func(ctx context.Context) (uint64, error) {
+		return ids.Inc(), nil
+	}).Build().UnPatch()
 
 	fbc := syncutil.NewFuture[Broadcaster]()
-	appended := createOpeartor(t, fbc)
+	appended := installTestAppends(t, fbc)
 	bc, err := RecoverBroadcaster(context.Background())
 	fbc.Set(bc)
 	assert.NoError(t, err)
@@ -167,12 +161,10 @@ func TestBroadcaster(t *testing.T) {
 	broadcastAPI.Close()
 
 	bc.Close()
-	broadcastAPI, err = bc.WithResourceKeys(context.Background())
-	assert.NoError(t, err)
-	_, err = broadcastAPI.Broadcast(context.Background(), createNewBroadcastMsg([]string{"v1"}))
-	assert.Error(t, err)
-	err = bc.Ack(context.Background(), mock_message.NewMockImmutableMessage(t), nil)
-	assert.Error(t, err)
+	broadcastAPI, err = bc.WithResourceKeys(t.Context())
+	require.Nil(t, broadcastAPI)
+	require.True(t, streamingstatus.AsStreamingError(err).IsOnShutdown())
+	require.Error(t, bc.Ack(t.Context(), nil, nil))
 }
 
 func ack(t *testing.T, broadcaster Broadcaster, broadcastID uint64, vchannel string) {
@@ -202,11 +194,11 @@ func ack(t *testing.T, broadcaster Broadcaster, broadcastID uint64, vchannel str
 	}
 }
 
-func createOpeartor(t *testing.T, broadcaster *syncutil.Future[Broadcaster]) *atomic.Int64 {
+func installTestAppends(t *testing.T, broadcaster *syncutil.Future[Broadcaster]) *atomic.Int64 {
 	testCtx := t.Context()
 	id := atomic.NewInt64(1)
 	appended := atomic.NewInt64(0)
-	operator := mock_streaming.NewMockWALAccesser(t)
+	streaming.SetupNoopWALForTest()
 	mockControlChannel(t)
 	f := func(ctx context.Context, msgs ...message.MutableMessage) types.AppendResponses {
 		resps := types.AppendResponses{
@@ -246,12 +238,8 @@ func createOpeartor(t *testing.T, broadcaster *syncutil.Future[Broadcaster]) *at
 		}
 		return resps
 	}
-	operator.EXPECT().AppendMessages(mock.Anything, mock.Anything).RunAndReturn(f)
-	operator.EXPECT().AppendMessages(mock.Anything, mock.Anything, mock.Anything).RunAndReturn(f)
-	operator.EXPECT().AppendMessages(mock.Anything, mock.Anything, mock.Anything, mock.Anything).RunAndReturn(f)
-	operator.EXPECT().AppendMessages(mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).RunAndReturn(f)
-
-	streaming.SetWALForTest(operator)
+	patch := mockey.Mock(mockey.GetMethod(streaming.WAL(), "AppendMessages")).To(f).Build()
+	t.Cleanup(func() { patch.UnPatch() })
 	return appended
 }
 
@@ -1407,7 +1395,7 @@ func TestBroadcastBeforeCChannelInitialization(t *testing.T) {
 	lookupErr := errors.New("control channel has not been initialized")
 	defer mockey.Mock(cchannel.Get).Return("", lookupErr).Build().UnPatch()
 
-	manager := &broadcastTaskManager{}
+	manager := &broadcastTaskManager{admission: t.Context()}
 	_, err := manager.WithResourceKeys(t.Context())
 	require.ErrorIs(t, err, lookupErr)
 	_, err = manager.WithSecondaryClusterResourceKey(t.Context())
