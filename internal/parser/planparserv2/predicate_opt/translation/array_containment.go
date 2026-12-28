@@ -70,15 +70,14 @@ func containmentFunction(op planpb.JSONContainsExpr_JSONOp) (fu.BuiltInFunctionN
 	}
 }
 
-// Converts candidates into a scalar or array literal while retaining template provenance.
+// Rejects the entire list if any candidate requires an unsupported conversion.
 func containmentLiteral(node *planpb.JSONContainsExpr, element *semantics.Type) (*expressions.LiteralExpression, bool) {
 	if node.Op == planpb.JSONContainsExpr_Contains {
 		assertions.True(len(node.Elements) == 1, "expected one scalar containment candidate")
 	}
-	candidateElement := containmentCandidateType(node.Elements, element)
 	values := make([]*semantics.Value, len(node.Elements))
 	for i, native := range node.Elements {
-		value, ok := containmentCandidate(native, candidateElement)
+		value, ok := containmentCandidate(native, element)
 		if !ok {
 			return nil, false
 		}
@@ -88,7 +87,7 @@ func containmentLiteral(node *planpb.JSONContainsExpr, element *semantics.Type) 
 	if node.Op == planpb.JSONContainsExpr_Contains {
 		value = values[0]
 	} else {
-		value = semantics.NewArray(semantics.NewArrayType(candidateElement, false), values)
+		value = semantics.NewArray(semantics.NewArrayType(element, false), values)
 	}
 	return expressions.NewTemplateLiteralExpression(value, node.TemplateVariableName), true
 }
@@ -107,19 +106,6 @@ func (t *Translator) containmentCall(name fu.BuiltInFunctionName, reference *exp
 		return nil, err
 	}
 	return expressions.NewCallExpression(t.functions, handle, []expressions.Expression{reference, literal})
-}
-
-// Keeps homogeneous floating candidates visible so import can refuse them for integer arrays.
-func containmentCandidateType(values []*planpb.GenericValue, element *semantics.Type) *semantics.Type {
-	if _, integer := element.IntegerWidth(); !integer || len(values) == 0 {
-		return element
-	}
-	for _, value := range values {
-		if _, floating := value.GetVal().(*planpb.GenericValue_FloatVal); !floating {
-			return element
-		}
-	}
-	return semantics.Float64Type
 }
 
 // Resolves a whole-array operand without extending general named-call admission.

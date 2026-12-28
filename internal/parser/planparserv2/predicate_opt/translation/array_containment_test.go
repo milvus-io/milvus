@@ -118,11 +118,6 @@ func TestContainmentCandidateConversion(t *testing.T) {
 		translator, source := containmentFixture(t, tc.kind, false)
 		source.GetJsonContainsExpr().Elements = []*planpb.GenericValue{tc.value}
 		result, err := translator.FromExpr(source, nil)
-		if _, floating := tc.value.GetVal().(*planpb.GenericValue_FloatVal); floating && (tc.kind == schemapb.DataType_Int8 || tc.kind == schemapb.DataType_Int64) {
-			require.Nil(t, result)
-			require.ErrorContains(t, err, "predicate translation")
-			continue
-		}
 		require.NoError(t, err)
 		if !tc.accepted {
 			require.Equal(t, expressions.OpaqueKind, result.Kind())
@@ -136,6 +131,28 @@ func TestContainmentCandidateConversion(t *testing.T) {
 		require.NoError(t, err)
 		converted := exported.GetJsonContainsExpr().Elements[0]
 		require.Equal(t, float64(tc.value.GetInt64Val()), converted.GetFloatVal())
+	}
+}
+
+// Even 1.0 must remain a float when testing an integer array.
+func TestIntegerArrayFloatingCandidatesStayOpaque(t *testing.T) {
+	integer := semantics.NewInteger(semantics.Int64Type, 1).GetGenericValue()
+	real := semantics.NewFloat(semantics.Float64Type, 1.5).GetGenericValue()
+	whole := semantics.NewFloat(semantics.Float64Type, 1.0).GetGenericValue()
+	for _, op := range []planpb.JSONContainsExpr_JSONOp{planpb.JSONContainsExpr_ContainsAny, planpb.JSONContainsExpr_ContainsAll} {
+		for _, values := range [][]*planpb.GenericValue{{real}, {whole}, {integer, real}} {
+			translator, source := containmentFixture(t, schemapb.DataType_Int64, false)
+			node := source.GetJsonContainsExpr()
+			node.Op, node.Elements, node.ElementsSameType = op, values, len(values) == 1
+			before := proto.Clone(source)
+			result, err := translator.FromExpr(source, nil)
+			require.NoError(t, err, "%s %v", op, values)
+			require.Equal(t, expressions.OpaqueKind, result.Kind())
+			exported, err := result.ToExpr()
+			require.NoError(t, err)
+			require.Same(t, source, exported)
+			require.True(t, proto.Equal(before, exported))
+		}
 	}
 }
 
