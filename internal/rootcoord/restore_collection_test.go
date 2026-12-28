@@ -263,3 +263,42 @@ func TestRestoreCompletionInvalidatesQuotaMetadata(t *testing.T) {
 	require.Contains(t, changed.Collections, int64(10))
 	require.NotNil(t, changed.Collections[10].Collection)
 }
+
+func TestCheckRestoreTargetAbsent(t *testing.T) {
+	const msg = "target collection target already exists in database default"
+	cases := []struct {
+		name, db string
+		hasColl  bool
+		state    etcdpb.CollectionState
+		wantErr  error
+		wantMsg  string
+	}{
+		{"absent", "default", false, 0, merr.ErrCollectionNotFound, ""},
+		{"dropping", "default", true, etcdpb.CollectionState_CollectionDropping, merr.ErrCollectionNotFound, ""},
+		{"dropped", "default", true, etcdpb.CollectionState_CollectionDropped, merr.ErrCollectionNotFound, ""},
+		{"created", "default", true, etcdpb.CollectionState_CollectionCreated, merr.ErrParameterInvalid, msg},
+		{"creating", "default", true, etcdpb.CollectionState_CollectionCreating, merr.ErrParameterInvalid, msg},
+		{"restoring", "default", true, etcdpb.CollectionState_CollectionRestoring, merr.ErrParameterInvalid, msg},
+		{"missing db", "missing_db", false, 0, merr.ErrDatabaseNotFound, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			mt := &MetaTable{
+				dbName2Meta: map[string]*model.Database{"default": {ID: 1, Name: "default", State: etcdpb.DatabaseState_DatabaseCreated}},
+				collID2Meta: map[typeutil.UniqueID]*model.Collection{},
+				names:       newNameDb(), aliases: newNameDb(),
+			}
+			mt.names.createDbIfNotExist("default")
+			mt.aliases.createDbIfNotExist("default")
+			if tc.hasColl {
+				mt.collID2Meta[10] = &model.Collection{CollectionID: 10, DBID: 1, DBName: "default", Name: "target", State: tc.state}
+				mt.names.insert("default", "target", 10)
+			}
+			err := (&Core{meta: mt}).CheckRestoreTargetAbsent(t.Context(), tc.db, "target")
+			require.ErrorIs(t, err, tc.wantErr)
+			if tc.wantMsg != "" {
+				require.ErrorContains(t, err, tc.wantMsg)
+			}
+		})
+	}
+}
