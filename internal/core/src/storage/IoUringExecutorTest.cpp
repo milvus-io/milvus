@@ -34,6 +34,7 @@
 #include "folly/ScopeGuard.h"
 #include "folly/coro/BlockingWait.h"
 #include "folly/coro/Collect.h"
+#include "folly/coro/WithCancellation.h"
 #include "folly/executors/InlineExecutor.h"
 #include "folly/executors/ManualExecutor.h"
 #include "folly/io/async/EventBaseManager.h"
@@ -193,9 +194,20 @@ TEST_F(IoUringExecutorTest, CancellationBeforeSubmission) {
     source.requestCancellation();
     io_uring_sqe sqe{};
     io_uring_prep_nop(&sqe);
-    const auto result = blockingWait(ring.Submit(sqe, source.getToken()));
-    EXPECT_EQ(result.value, -ECANCELED);
-    EXPECT_FALSE(result.received_cqe);
+    auto check = [](Request request) {
+        const auto result = blockingWait(std::move(request));
+        EXPECT_EQ(result.value, -ECANCELED);
+        EXPECT_FALSE(result.received_cqe);
+    };
+    check(ring.Submit(sqe, source.getToken()));
+    using folly::coro::co_withCancellation;
+    folly::CancellationSource other;
+    check(co_withCancellation(source.getToken(),
+                              ring.Submit(sqe, source.getToken())));
+    check(co_withCancellation(source.getToken(),
+                              ring.Submit(sqe, other.getToken())));
+    check(co_withCancellation(other.getToken(),
+                              ring.Submit(sqe, source.getToken())));
 }
 
 TEST_F(IoUringExecutorTest, ConcurrentCallers) {

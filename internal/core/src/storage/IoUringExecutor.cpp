@@ -583,7 +583,7 @@ IoUringExecutor::Submit(io_uring_sqe sqe,
                         folly::CancellationToken token,
                         LoadOrder order) {
     token = folly::cancellation_token_merge(
-        token, co_await folly::coro::co_current_cancellation_token);
+        std::move(token), co_await folly::coro::co_current_cancellation_token);
     if (token.isCancellationRequested())
         co_return Result{-ECANCELED, false};
     if (!SupportsEntry(sqe))
