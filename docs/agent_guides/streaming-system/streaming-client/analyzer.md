@@ -161,6 +161,14 @@ a batch of requested `FileResourceInfo` records by IDs or names; it replaces thi
 Metadata is cloned under Coord's metadata lock. Fetching a deleted ID reports a
 system error and cannot silently select a replacement with the same name.
 
+Only BM25 functions support `multi_analyzer_params`. A top-level `VARCHAR` or
+`TEXT` field can declare this parameter before a BM25 function is added.
+Even if the value is empty, the same field cannot enable text match or serve
+as a MinHash input, including for character shingles. Omit `enable_match` or
+set it to a value that Go's `strconv.ParseBool` parses as `false`. RootCoord
+checks these rules when creating a collection, adding a field, setting
+`multi_analyzer_params`, or adding a function that reads the field.
+
 When schema DDL recalculates analyzer bindings, RootCoord forwards all effective
 analyzer definitions to StreamingNode.
 An enabled field can run its scalar analyzer directly. Named analyzers become active
