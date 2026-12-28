@@ -1702,6 +1702,9 @@ func (t *SearchTask) searchShard(ctx context.Context, nodeID int64, qn types.Que
 		if errors.Is(statusErr, merr.ErrCollectionNotLoaded) {
 			t.shardClientMgr.InvalidateShardLeaderCache([]int64{t.GetCollectionID()})
 		}
+		if t.node != nil {
+			statusErr = shardclient.MarkPartitionNotLoaded(ctx, t.node.MixCoord(), t.GetCollectionID(), t.GetPartitionIDs(), statusErr)
+		}
 		return errors.Wrapf(statusErr, "fail to search on QueryNode %d", nodeID)
 	}
 	if !shardclient.CommitAttempt(ctx) {

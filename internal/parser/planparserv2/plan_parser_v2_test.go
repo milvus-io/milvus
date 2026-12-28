@@ -3350,10 +3350,42 @@ func Test_convertHanToASCII(t *testing.T) {
 		{`A in ["中国"]`, `A in ["\u4e2d\u56fd"]`},
 		{`A in ["\中国"]`, `A in ["\中国"]`},
 		{`A in ["\\中国"]`, `A in ["\\\u4e2d\u56fd"]`},
+		{`A in ["中𠮷"]`, `A in ["\u4e2d𠮷"]`},
 	}
 
 	for _, c := range testcases {
 		assert.Equal(t, c.target, convertHanToASCII(c.source))
+	}
+}
+
+// Han characters above U+FFFF do not fit into \uXXXX. Cut to four digits,
+// 𤸭 (U+24E2D) turns into 中 (U+4E2D).
+func TestExpr_HanAboveFFFF(t *testing.T) {
+	schema := newTestSchema(true)
+	enableMatch(schema)
+	helper, err := typeutil.CreateSchemaHelper(schema)
+	require.NoError(t, err)
+
+	for _, c := range []struct {
+		expr  string
+		path  []string
+		value string
+	}{
+		{`VarCharField == "𤸭"`, nil, "𤸭"},
+		{`VarCharField == '中𤸭'`, nil, "中𤸭"},
+		{`VarCharField in ["𤸭"]`, nil, "𤸭"},
+		{`VarCharField like "𤸭%"`, nil, "𤸭"},
+		{`VarCharField =~ "𤸭"`, nil, "𤸭"},
+		{`text_match(VarCharField, "𤸭")`, nil, "𤸭"},
+		{`phrase_match(VarCharField, "𤸭")`, nil, "𤸭"},
+		{`JSONField["中𤸭"] == "𤸭"`, []string{"中𤸭"}, "𤸭"},
+		{`$meta["𤸭"] == "𤸭"`, []string{"𤸭"}, "𤸭"},
+	} {
+		expr, err := ParseExpr(helper, c.expr, nil)
+		require.NoError(t, err, c.expr)
+		got := expr.GetUnaryRangeExpr()
+		assert.Equal(t, c.value, got.GetValue().GetStringVal(), c.expr)
+		assert.Equal(t, c.path, got.GetColumnInfo().GetNestedPath(), c.expr)
 	}
 }
 

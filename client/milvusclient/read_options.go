@@ -19,6 +19,7 @@ package milvusclient
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"reflect"
 	"strconv"
 	"strings"
@@ -920,6 +921,7 @@ type queryOption struct {
 	ignoreGrowingSet           bool
 	groupByFields              []string
 	timeFields                 string
+	calcDistanceParams         map[string]any
 }
 
 // The returned request is NOT a snapshot of slice-valued template parameters:
@@ -949,6 +951,20 @@ func (opt *queryOption) Request() (*milvuspb.QueryRequest, error) {
 			opt.queryParams = make(map[string]string)
 		}
 		opt.queryParams[spTimeFields] = opt.timeFields
+	}
+	// calc_distance is marshaled here (not in WithCalcDistance) so a bad vector
+	// (NaN/Inf) surfaces only on the Request() that actually uses it, without
+	// poisoning the builder for later option changes; a fixed params map makes
+	// the next Request() succeed.
+	if opt.calcDistanceParams != nil {
+		s, err := json.Marshal(opt.calcDistanceParams)
+		if err != nil {
+			return nil, fmt.Errorf("calc_distance: marshal query param: %w", err)
+		}
+		if opt.queryParams == nil {
+			opt.queryParams = make(map[string]string)
+		}
+		opt.queryParams["calc_distance"] = string(s)
 	}
 	req := &milvuspb.QueryRequest{
 		CollectionName: opt.collectionName,
@@ -1080,6 +1096,43 @@ func (opt *queryOption) WithRLSPrincipal(principal string) *queryOption {
 
 func (opt *queryOption) WithSkipRLS(skip bool) *queryOption {
 	opt.skipRLS = skip
+	return opt
+}
+
+// WithCalcDistance requests a per-row distance/similarity column for the query.
+// The params map mirrors the server's calc_distance query param:
+//
+//	metric_type, field, vector, output_name
+//
+// The map is JSON-marshaled into the request's calc_distance query param
+// verbatim. The vector value may be a []float32 (dense), a []byte or []int
+// (binary), a map (sparse), or a string (single-row expression). A []byte
+// binary reference is rewritten to a numeric slice before encoding, because
+// json would otherwise base64-mangle it into a string the server misreads as
+// the expression form.
+//
+// Error handling: the params are marshaled when Request() builds the request,
+// not here. A vector that cannot be JSON-encoded (e.g. NaN/Inf, which the
+// server would reject anyway) makes the Request() that uses these params
+// return an error — and the previous calc_distance value in queryParams, if
+// any, is left untouched. Because no error is cached on the option, other
+// option setters are never blocked by a failed marshal: fix the params map
+// (either mutate it in place or call WithCalcDistance again with a corrected
+// map) and the next Request() succeeds.
+func (opt *queryOption) WithCalcDistance(params map[string]any) *queryOption {
+	// json.Marshal encodes []byte as a base64 string, which the server's
+	// parseCalcDistance would read as the expression form; rewrite it to the
+	// numeric-slice wire contract for BinaryVector references before encoding.
+	// A shallow copy keeps the caller's map unmodified.
+	if raw, ok := params["vector"].([]byte); ok {
+		vec := make([]int, len(raw))
+		for i, b := range raw {
+			vec[i] = int(b)
+		}
+		params = maps.Clone(params)
+		params["vector"] = vec
+	}
+	opt.calcDistanceParams = params
 	return opt
 }
 
