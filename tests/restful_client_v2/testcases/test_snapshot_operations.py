@@ -1135,13 +1135,13 @@ class TestSnapshotOperations(TestBase):
             )
             target_bucket, dst_path = self._parse_snapshot_object_uri(dst_raw, default_bucket=export_bucket)
             path_match = re.match(r"^(?:(.*?)/)?insert_log/(\d+)/", dst_path.lstrip("/"))
-            if path_match:
-                target_root = (path_match.group(1) or "").strip("/")
-                copy_id = path_match.group(2)
-                assert target_coll_id is None or target_coll_id == copy_id, (
-                    f"Restore target ID mismatch: describe={target_coll_id}, copy={copy_id}"
-                )
-                target_coll_id = copy_id
+            assert path_match, f"Unexpected copy destination: {dst_path!r}"
+            target_root = path_match.group(1) or ""
+            copy_id = path_match.group(2)
+            assert target_coll_id is None or target_coll_id == copy_id, (
+                f"Restore target ID mismatch: describe={target_coll_id}, copy={copy_id}"
+            )
+            target_coll_id = copy_id
         else:
             # A storage error without a copy clause must still identify this exact missing key.
             missing_markers = ("not found", "nosuchkey", "no such key", "does not exist")
@@ -1154,12 +1154,8 @@ class TestSnapshotOperations(TestBase):
 
         # Validate the storage root prefix against known live source objects before trusting an empty listing
         # (REST fixture defaults to 'file' while Milvus defaults to 'files').
-        candidate_roots = []
-        if target_root is not None:
-            candidate_roots.append(target_root)
-        for fallback_root in (storage.root_path.strip("/"), "files", ""):
-            if fallback_root not in candidate_roots:
-                candidate_roots.append(fallback_root)
+        # A same-instance copy must use the live source root. Never fall back from an explicit destination.
+        candidate_roots = [target_root] if target_root is not None else [storage.root_path.strip("/"), "files", ""]
 
         root_prefix = None
         for cand in candidate_roots:
