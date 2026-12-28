@@ -7,6 +7,7 @@ import (
 	"runtime"
 	"slices"
 	"sort"
+	"strings"
 	"testing"
 
 	"github.com/samber/lo"
@@ -55,8 +56,8 @@ func testSummary(samples []int64, buckets int) []int64 {
 	return words
 }
 
-func testRescan(fields []*schemapb.FieldData, samples []int64) AggregateRescan {
-	return func(_ context.Context, scans []*planpb.Aggregate) (*FinalAggregationResult, error) {
+func testRescan(fields []*schemapb.FieldData, samples []int64) *AggregateRescan {
+	return &AggregateRescan{Run: func(_ context.Context, scans []*planpb.Aggregate) (*FinalAggregationResult, error) {
 		target := scans[0].Percentile.Targets[0]
 		words := []int64{int64(len(target.Edges))}
 		for i, edge := range target.Edges {
@@ -77,7 +78,7 @@ func testRescan(fields []*schemapb.FieldData, samples []int64) AggregateRescan {
 			words = append(words, values...)
 		}
 		return &FinalAggregationResult{fieldDatas: fields, stateInputs: map[int]retainedColumn{0: percentileColumn{{words}}}}, nil
-	}
+	}}
 }
 
 func mergedOrder(_ context.Context, _ []*schemapb.FieldData, rows int64) ([]int, error) {
@@ -85,7 +86,7 @@ func mergedOrder(_ context.Context, _ []*schemapb.FieldData, rows int64) ([]int,
 }
 
 // finalizeAll returns every group, as a query without ORDER BY and limit does.
-func finalizeAll(ctx context.Context, m *AggregationFieldMap, r *FinalAggregationResult, rescan AggregateRescan) ([]*schemapb.FieldData, error) {
+func finalizeAll(ctx context.Context, m *AggregationFieldMap, r *FinalAggregationResult, rescan *AggregateRescan) ([]*schemapb.FieldData, error) {
 	return m.FinalizeOrdered(ctx, r, nil, typeutil.Unlimited, 0, rescan, mergedOrder)
 }
 
@@ -612,7 +613,7 @@ func TestPercentileRanksAgainstSortedObservations(t *testing.T) {
 		if scan == nil {
 			continue
 		}
-		result, err := testRescan(nil, all)(t.Context(), []*planpb.Aggregate{{Percentile: &planpb.PercentileScan{Targets: []*planpb.PercentileTarget{scan}}}})
+		result, err := testRescan(nil, all).Run(t.Context(), []*planpb.Aggregate{{Percentile: &planpb.PercentileScan{Targets: []*planpb.PercentileTarget{scan}}}})
 		require.NoError(t, err)
 		candidateSources := result.stateInputs[0].(percentileColumn)[0]
 		edges, err := readCandidates(scan, candidateSources)
@@ -699,6 +700,58 @@ func TestPercentileRescanEmptyPartials(t *testing.T) {
 	}
 }
 
+func TestPercentileTargetSize(t *testing.T) {
+	key := percentileResult([]string{"ignored", "世界", strings.Repeat("x", 120), strings.Repeat("y", 16384)}).fieldDatas[0]
+	typeutil.SetFieldDataValidData(key, []bool{false, true, true, true})
+	number, err := genEmptyFieldDataByType(schemapb.DataType_Int64)
+	require.NoError(t, err)
+	number.GetScalars().GetLongData().Data = []int64{7, 8, 9, 10}
+	typeutil.SetFieldDataValidData(number, []bool{true, false, true, true})
+	for _, fields := range [][]*schemapb.FieldData{nil, {key}, {key, number}} {
+		encoded, err := groupKeys(fields, []int{0, 1, 2, 3})
+		require.NoError(t, err)
+		for row, key := range encoded {
+			target := scanTarget([]rankTarget{{lo: math.MinInt64, hi: -1}, {lo: 1, hi: math.MaxInt64}})
+			size := percentileTargetSize(target, fields, row)
+			target.GroupKey = key
+			require.Equal(t, proto.Size(&planpb.PercentileScan{Targets: []*planpb.PercentileTarget{target}}), size)
+		}
+	}
+}
+
+func TestPercentileCandidateBudgetBeforeCopyingKeys(t *testing.T) {
+	first := percentileFunctions(t)[0]
+	second, err := NewPercentileAggregate("percentile_cont", 3, "percentile_cont(other, 0.5)", schemapb.DataType_Int64, 0.5)
+	require.NoError(t, err)
+	m, err := NewAggregationFieldMap([]string{first.OriginalName(), second.OriginalName()}, []string{"category"}, []LogicalAggregate{first, second})
+	require.NoError(t, err)
+	long := strings.Repeat("x", 1<<20)
+	column := percentileColumn{{testSummary([]int64{1, 2, 3}, 1)}}
+	final := &FinalAggregationResult{
+		fieldDatas:  percentileResult([]string{long}, nil).fieldDatas[:1],
+		stateInputs: map[int]retainedColumn{0: column, 1: column},
+	}
+	rescan := &AggregateRescan{
+		CheckSize: func(sizes []int) error {
+			require.Len(t, sizes, 2)
+			for _, size := range sizes {
+				require.Greater(t, size, len(long))
+			}
+			return merr.ErrServiceQuotaExceeded
+		},
+		Run: func(context.Context, []*planpb.Aggregate) (*FinalAggregationResult, error) {
+			t.Fatal("oversized targets reached the rescan")
+			return nil, nil
+		},
+	}
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	_, err = finalizeAll(t.Context(), m, final, rescan)
+	runtime.ReadMemStats(&after)
+	require.ErrorIs(t, err, merr.ErrServiceQuotaExceeded)
+	require.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(len(long)), "even the first field's key must not be copied")
+}
+
 // Summaries settle the groups with one row, so only group b needs a key.
 func TestPercentileEncodesKeysOnlyForRescans(t *testing.T) {
 	functions := percentileFunctions(t)
@@ -712,11 +765,20 @@ func TestPercentileEncodesKeysOnlyForRescans(t *testing.T) {
 	require.NoError(t, err)
 
 	var keys []string
-	rescan := func(ctx context.Context, scans []*planpb.Aggregate) (*FinalAggregationResult, error) {
-		for _, target := range scans[0].GetPercentile().GetTargets() {
-			keys = append(keys, string(target.GetGroupKey()))
-		}
-		return testRescan(percentileResult([]string{"b"}, nil).GetFieldDatas()[:1], []int64{2, 3})(ctx, scans)
+	var sizes []int
+	rescan := &AggregateRescan{
+		CheckSize: func(projected []int) error {
+			sizes = projected
+			return nil
+		},
+		Run: func(ctx context.Context, scans []*planpb.Aggregate) (*FinalAggregationResult, error) {
+			require.Len(t, scans, 1)
+			require.Equal(t, []int{proto.Size(scans[0])}, sizes)
+			for _, target := range scans[0].GetPercentile().GetTargets() {
+				keys = append(keys, string(target.GetGroupKey()))
+			}
+			return testRescan(percentileResult([]string{"b"}, nil).GetFieldDatas()[:1], []int64{2, 3}).Run(ctx, scans)
+		},
 	}
 	var before, after runtime.MemStats
 	runtime.ReadMemStats(&before)
@@ -739,10 +801,10 @@ func TestPercentilePageWithEveryGroupScansOnce(t *testing.T) {
 	scans := 0
 	rescan := func(ctx context.Context, plans []*planpb.Aggregate) (*FinalAggregationResult, error) {
 		scans++
-		return testRescan(percentileResult([]string{"a"}, nil).GetFieldDatas()[:1], []int64{1, 2})(ctx, plans)
+		return testRescan(percentileResult([]string{"a"}, nil).GetFieldDatas()[:1], []int64{1, 2}).Run(ctx, plans)
 	}
 	// Both percentiles need candidates, but only the first one is a sort key.
-	fields, err := m.FinalizeOrdered(t.Context(), final, []int{1}, 1, 0, rescan, mergedOrder)
+	fields, err := m.FinalizeOrdered(t.Context(), final, []int{1}, 1, 0, &AggregateRescan{Run: rescan}, mergedOrder)
 	require.NoError(t, err)
 	require.Equal(t, 1, scans)
 	require.Equal(t, []float64{1.5}, fields[0].GetScalars().GetDoubleData().GetData())

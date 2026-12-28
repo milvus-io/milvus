@@ -9,6 +9,8 @@ import (
 	"sort"
 
 	"github.com/samber/lo"
+	"google.golang.org/protobuf/encoding/protowire"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
@@ -313,6 +315,27 @@ func interpolateWord(t schemapb.DataType, lo, hi int64, fraction float64) int64 
 	return floatWord(result)
 }
 
+// percentileTargetSize counts one entry of PercentileScan.targets before
+// groupKeys copies any strings. Let protobuf size the packed edges and flags.
+func percentileTargetSize(target *planpb.PercentileTarget, fields []*schemapb.FieldData, row int) int {
+	keySize := 0
+	for _, f := range fields {
+		keySize++ // validity byte, also present for nulls
+		if valid := typeutil.GetFieldDataValidData(f); len(valid) > 0 && !valid[row] {
+			continue
+		}
+		keySize += 8 // numeric word or string length
+		if s := f.GetScalars().GetStringData(); s != nil {
+			keySize += len(s.Data[row])
+		}
+	}
+	size := proto.Size(target)
+	if keySize > 0 {
+		size += protowire.SizeTag(1) + protowire.SizeBytes(keySize) // PercentileTarget.group_key
+	}
+	return protowire.SizeTag(2) + protowire.SizeBytes(size) // PercentileScan.targets
+}
+
 // groupKeys encodes the group keys of the given rows. Segcore's
 // EncodePercentileGroupKey must build the same bytes.
 func groupKeys(fields []*schemapb.FieldData, rows []int) ([][]byte, error) {
@@ -398,7 +421,7 @@ func checkPercentileCells(groups, sortKeys, pageRows, projections int) error {
 // FinalizeBatch computes the requested percentiles for every row of r. Both
 // requested and the returned columns are indexed like m.percentiles. Columns
 // that were not requested are nil.
-func (m *percentileFinalizer) FinalizeBatch(ctx context.Context, r *FinalAggregationResult, keyCount, rows int, rescanPercentile AggregateRescan, requested []int) ([]*schemapb.FieldData, error) {
+func (m *percentileFinalizer) FinalizeBatch(ctx context.Context, r *FinalAggregationResult, keyCount, rows int, rescanPercentile *AggregateRescan, requested []int) ([]*schemapb.FieldData, error) {
 	values := make([]*schemapb.FieldData, len(m.percentiles))
 	writers := make([]func(int, int64), len(m.percentiles))
 	type rowTargets struct {
@@ -438,6 +461,8 @@ func (m *percentileFinalizer) FinalizeBatch(ctx context.Context, r *FinalAggrega
 	}
 	var err error
 	var scans []*planpb.Aggregate
+	var rowsByScan [][]int
+	var scanSizes []int
 	merger := newPercentileMerger()
 	for slot, f := range bySlot {
 		if len(f.exact) > 0 {
@@ -445,6 +470,7 @@ func (m *percentileFinalizer) FinalizeBatch(ctx context.Context, r *FinalAggrega
 		}
 		scan := &planpb.PercentileScan{}
 		var scanRows []int
+		var targetBytes int
 		column, ok := r.stateInputs[slot].(percentileColumn)
 		if !ok || len(column) != rows {
 			return nil, merr.WrapErrDataIntegrityMsg("missing percentile state")
@@ -477,33 +503,44 @@ func (m *percentileFinalizer) FinalizeBatch(ctx context.Context, r *FinalAggrega
 			}
 			target.scan = scanTarget(target.ranks)
 			if target.scan != nil {
+				targetBytes += percentileTargetSize(target.scan, r.fieldDatas[:keyCount], row)
 				scan.Targets = append(scan.Targets, target.scan)
 				scanRows = append(scanRows, row)
 			}
 		}
 		if len(scan.Targets) > 0 {
-			// Keys can be long. Encode only those of the groups in this scan.
-			keys, err := groupKeys(r.fieldDatas[:keyCount], scanRows)
-			if err != nil {
-				return nil, err
-			}
-			for i, key := range keys {
-				scan.Targets[i].GroupKey = key
-			}
 			a := m.percentiles[f.exact[0]].ToPB()
-			a.Percentile = scan
 			a.MergeRule = independentMerge(planpb.AggregateMergeRule_PERCENTILE, uint32(len(scans)))
+			// Aggregate.percentile contains only the repeated targets on a rescan.
+			scanSizes = append(scanSizes, proto.Size(a)+protowire.SizeTag(5)+protowire.SizeBytes(targetBytes))
+			a.Percentile = scan
 			f.candidateSlot = len(scans)
 			scans = append(scans, a)
+			rowsByScan = append(rowsByScan, scanRows)
 		}
 	}
 	var candidates *FinalAggregationResult
 	indices := map[string]int{}
 	if len(scans) > 0 {
-		if rescanPercentile == nil {
+		if rescanPercentile == nil || rescanPercentile.Run == nil {
 			return nil, merr.WrapErrServiceInternalMsg("missing QueryView percentile rescan")
 		}
-		candidates, err = rescanPercentile(ctx, scans)
+		if rescanPercentile.CheckSize != nil {
+			if err := rescanPercentile.CheckSize(scanSizes); err != nil {
+				return nil, err
+			}
+		}
+		// Only copy keys after all fields in this request fit the budget.
+		for i, scan := range scans {
+			keys, err := groupKeys(r.fieldDatas[:keyCount], rowsByScan[i])
+			if err != nil {
+				return nil, err
+			}
+			for j, key := range keys {
+				scan.Percentile.Targets[j].GroupKey = key
+			}
+		}
+		candidates, err = rescanPercentile.Run(ctx, scans)
 		if err != nil {
 			return nil, err
 		}

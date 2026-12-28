@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"golang.org/x/sync/errgroup"
+	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
@@ -20,6 +21,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
 // Client exposes QueryView query client domains.
@@ -542,10 +544,9 @@ func (c *legacyClient) queryRetainedPlans(ctx context.Context, req *LegacyQueryR
 			group.Go(func() error {
 				request := proto.Clone(base).(*internalpb.RetrieveRequest)
 				request.MvccTimestamp = legacyMVCCForNode(plan.Mvcc, node)
-				response, err := c.shardClient.queryServiceClient.QueryOnView(executionCtx, node, &viewpb.QueryOnViewRequest{
-					SegmentSelection: qviews.WorkNodeSelection(&viewpb.QueryPlan{WorkNodes: plan.Selections}, node).GetSegmentSelection(),
-					LegacyReq:        request, ShardId: plan.ShardID.IntoProto(), Version: plan.Version, Mvcc: plan.Mvcc,
-				})
+				worker := plan.retainedWorkerRequest(node)
+				worker.LegacyReq = request
+				response, err := c.shardClient.queryServiceClient.QueryOnView(executionCtx, node, worker)
 				if err != nil {
 					return err
 				}
@@ -566,31 +567,96 @@ func (c *legacyClient) queryRetainedPlans(ctx context.Context, req *LegacyQueryR
 	return &LegacyQueryResult{Results: results, Plans: req.Plans}, nil
 }
 
+func (plan ShardPlan) retainedWorkerRequest(node qviews.WorkNode) *viewpb.QueryOnViewRequest {
+	return &viewpb.QueryOnViewRequest{
+		SegmentSelection: qviews.WorkNodeSelection(&viewpb.QueryPlan{WorkNodes: plan.Selections}, node).GetSegmentSelection(),
+		ShardId:          plan.ShardID.IntoProto(), Version: plan.Version, Mvcc: plan.Mvcc,
+	}
+}
+
+// percentileRequest prepares the retained predicate and TTL with the fields
+// supplied by the candidate scan and individual workers left out.
+func (plan ShardPlan) percentileRequest() (*internalpb.RetrieveRequest, *planpb.PlanNode, error) {
+	if plan.plannedRetrieve == nil {
+		return nil, nil, merr.WrapErrServiceInternalMsg("missing planned percentile request")
+	}
+	base := proto.Clone(plan.plannedRetrieve).(*internalpb.RetrieveRequest)
+	expr := &planpb.PlanNode{}
+	if err := proto.Unmarshal(base.SerializedExprPlan, expr); err != nil {
+		return nil, nil, merr.Wrap(err, "decode retained percentile plan")
+	}
+	query := expr.GetQuery()
+	if query == nil {
+		return nil, nil, merr.WrapErrServiceInternalMsg("missing retained percentile query")
+	}
+	query.Aggregates = nil
+	query.OrderByFields = nil
+	query.Limit = -1
+	base.Aggregates = nil
+	base.OrderByFields = nil
+	base.Limit = -1
+	base.SerializedExprPlan = nil
+	base.MvccTimestamp = 0
+	return base, expr, nil
+}
+
+// CheckPercentileRequestSize checks the full QueryOnViewRequest for every
+// retained worker before the finalizer copies group keys. Segcore reads the
+// serialized plan and the worker's partial reducer reads RetrieveRequest. Both
+// carry the same aggregates, with different protobuf field numbers.
+func CheckPercentileRequestSize(plans []ShardPlan, aggregateSizes []int) error {
+	var aggregates int
+	for _, size := range aggregateSizes {
+		aggregates += protowire.SizeBytes(size)
+	}
+	queryBytes := aggregates + len(aggregateSizes)*protowire.SizeTag(5)    // QueryPlanNode.aggregates
+	requestBytes := aggregates + len(aggregateSizes)*protowire.SizeTag(22) // RetrieveRequest.aggregates
+	cfg := paramtable.Get()
+	queryLimit := min(cfg.QueryNodeGrpcClientCfg.ClientMaxSendSize.GetAsInt(), cfg.QueryNodeGrpcServerCfg.ServerMaxRecvSize.GetAsInt())
+	streamingLimit := min(cfg.StreamingNodeGrpcClientCfg.ClientMaxSendSize.GetAsInt(), cfg.StreamingNodeGrpcServerCfg.ServerMaxRecvSize.GetAsInt())
+	for _, plan := range plans {
+		if len(plan.WorkNodes) == 0 {
+			continue
+		}
+		base, expr, err := plan.percentileRequest()
+		if err != nil {
+			return err
+		}
+		// Adding the aggregates can also grow the length prefix on PlanNode.query.
+		querySize := proto.Size(expr.GetQuery())
+		planSize := proto.Size(expr) - protowire.SizeBytes(querySize) + protowire.SizeBytes(querySize+queryBytes)
+		size := proto.Size(base) + requestBytes + protowire.SizeTag(6) + protowire.SizeBytes(planSize) // serialized_expr_plan
+		for _, node := range plan.WorkNodes {
+			limit := queryLimit
+			if node.NodeType() == qviews.NodeTypeStreamingNode {
+				limit = streamingLimit
+			}
+			mvcc := proto.Size(&internalpb.RetrieveRequest{MvccTimestamp: legacyMVCCForNode(plan.Mvcc, node)})
+			total := proto.Size(plan.retainedWorkerRequest(node)) + protowire.SizeTag(1) + protowire.SizeBytes(size+mvcc) // legacy_req
+			if total > limit {
+				return merr.WrapErrServiceQuotaExceededMsg("percentile candidate scan request (%d bytes) exceeds the limit of %d bytes", total, limit)
+			}
+		}
+	}
+	return nil
+}
+
 // Prepare the worker payload before dispatch so a failed decode cannot leave
 // workers from another shard running. Search refills already contain a PK plan.
 func (req *LegacyQueryRequest) retainedRequest(plan ShardPlan) (*internalpb.RetrieveRequest, error) {
 	if !req.PercentileCandidates {
 		return req.Req, nil
 	}
-	if plan.plannedRetrieve == nil {
-		return nil, merr.WrapErrServiceInternalMsg("missing planned percentile request")
+	base, expr, err := plan.percentileRequest()
+	if err != nil {
+		return nil, err
 	}
-	base := proto.Clone(plan.plannedRetrieve).(*internalpb.RetrieveRequest)
-	expr := &planpb.PlanNode{}
-	if err := proto.Unmarshal(base.SerializedExprPlan, expr); err != nil {
-		return nil, merr.Wrap(err, "decode retained percentile plan")
-	}
-	query := expr.GetQuery()
-	query.Aggregates = req.Req.Aggregates
-	query.OrderByFields = nil
-	query.Limit = -1
+	expr.GetQuery().Aggregates = req.Req.Aggregates
 	payload, err := proto.Marshal(expr)
 	if err != nil {
 		return nil, err
 	}
 	base.SerializedExprPlan = payload
-	base.Aggregates = query.Aggregates
-	base.OrderByFields = nil
-	base.Limit = -1
+	base.Aggregates = req.Req.Aggregates
 	return base, nil
 }

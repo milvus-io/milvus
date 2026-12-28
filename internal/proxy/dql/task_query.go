@@ -1291,8 +1291,13 @@ func (t *QueryTask) PostExecute(ctx context.Context) error {
 	if t.queryParams.calcDistance != nil {
 		outputFieldIDs = append(outputFieldIDs, common.CalcDistanceFieldID)
 	}
-	rescan := func(ctx context.Context, scans []*planpb.Aggregate) (*agg.FinalAggregationResult, error) {
-		return t.readPercentileCandidates(ctx, scans, readUsage)
+	rescan := &agg.AggregateRescan{
+		CheckSize: func(sizes []int) error {
+			return queryclient.CheckPercentileRequestSize(t.queryViewPlans, sizes)
+		},
+		Run: func(ctx context.Context, scans []*planpb.Aggregate) (*agg.FinalAggregationResult, error) {
+			return t.readPercentileCandidates(ctx, scans, readUsage)
+		},
 	}
 	var pipeline *QueryPipeline
 	if t.aggregateOrder != nil {

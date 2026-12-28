@@ -91,7 +91,7 @@ func NewQueryPipeline(
 	aggregates []*planpb.Aggregate,
 	outputMap *agg.AggregationFieldMap,
 	outputFieldIDs []int64,
-	rescan agg.AggregateRescan,
+	rescan *agg.AggregateRescan,
 	postProcessPlan *chain.QueryPostProcessPlan,
 ) (*QueryPipeline, error) {
 	hasAggregation := len(groupByFieldIDs) > 0 || len(aggregates) > 0
