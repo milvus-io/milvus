@@ -488,7 +488,8 @@ class TestSnapshotOperations(TestBase):
         fields = {field["name"]: int(field.get("fieldID", 0)) for field in metadata["collection"]["schema"]["fields"]}
         definitions = {idx["index_name"]: int(idx["indexID"]) for idx in metadata["indexes"]}
         manifests = {
-            int(item["segment_id"]): json.loads(item["manifest"]) for item in metadata["storagev2_manifest_list"]
+            int(item["segment_id"]): json.loads(item["manifest"])
+            for item in metadata.get("storagev2_manifest_list") or []
         }
         expected = {"idx_vec": "vector", "idx_bm25": "sparse_bm25", "idx_meta_cat": "meta", "idx_meta_score": "meta"}
         verified = set()
@@ -498,19 +499,36 @@ class TestSnapshotOperations(TestBase):
             if segment["segment_level"] == 1 or segment["num_of_rows"] <= 0:
                 continue
             seg_id = segment["segment_id"]
-            ref = manifests[seg_id]
-            base = ref["base_path"]
             part_id = segment["partition_id"]
-            assert base == f"{files_root}/insert_log/{collection_id}/{part_id}/{seg_id}" and ref["ver"] > 0, ref
-            packed = read_manifest(f"{base}/_metadata/manifest-{ref['ver']}.avro")
-            paths = packed.get("stats", {}).get(text_key, {}).get("paths")
-            assert paths, f"Missing prebuilt {text_key} for exported segment {seg_id}"
-            stats_root = f"{base}/_stats/"
-            for raw in paths:
-                assert raw and "://" not in raw and not raw.startswith("/"), raw
-                key = raw if raw.startswith(stats_root) else stats_root + raw
-                assert key.startswith(stats_root + text_key + "/"), key
-                object_key(key)
+            storage_version = segment["storage_version"]
+            assert storage_version in (2, 3), segment
+            base = f"{files_root}/insert_log/{collection_id}/{part_id}/{seg_id}"
+            if storage_version == 2:
+                names = {entry["index_name"] for entry in segment.get("index_files") or []}
+                assert set(expected) <= names, f"Missing explicit indexes on segment {seg_id}: {names}"
+                field_id = fields["doc_text"]
+                text_stats = {item["field_id"]: item["stats"] for item in segment.get("text_index_files") or []}
+                stats = text_stats.get(field_id)
+                assert stats and stats["field_id"] == field_id and stats["files"], (seg_id, field_id)
+                assert stats["build_id"] > 0 and stats["version"] >= 0, stats
+                build = f"{stats['build_id']}/{stats['version']}"
+                directory = f"{files_root}/text_log/{build}/{collection_id}/{part_id}/{seg_id}/{field_id}"
+                for raw in stats["files"]:
+                    key = object_key(raw)
+                    assert key.rsplit("/", 1)[0] == directory, key
+            else:
+                assert seg_id in manifests, f"Missing pinned manifest for segment {seg_id}"
+                ref = manifests[seg_id]
+                assert ref["base_path"] == base and ref["ver"] > 0, ref
+                packed = read_manifest(f"{base}/_metadata/manifest-{ref['ver']}.avro")
+                paths = packed.get("stats", {}).get(text_key, {}).get("paths")
+                assert paths, f"Missing prebuilt {text_key} for exported segment {seg_id}"
+                stats_root = f"{base}/_stats/"
+                for raw in paths:
+                    assert raw and "://" not in raw and not raw.startswith("/"), raw
+                    key = raw if raw.startswith(stats_root) else stats_root + raw
+                    assert key.startswith(stats_root + text_key + "/"), key
+                    object_key(key)
 
             # Export writes resolved artifacts into the segment OCF, even for manifest-backed source indexes.
             for entry in segment["index_files"]:
@@ -524,6 +542,7 @@ class TestSnapshotOperations(TestBase):
                 assert entry["index_file_paths"] and entry["serialized_size"] > 0, entry
                 assert entry["build_id"] > 0 and entry["index_version"] >= 0, entry
                 build = f"{entry['build_id']}/{entry['index_version']}"
+                assert storage_version == 3 or entry["index_store_path_version"] in (0, 1), entry
                 directory = {
                     0: f"{files_root}/index_files/{build}/{part_id}/{seg_id}",
                     1: f"{files_root}/index_v1/{collection_id}/{part_id}/{seg_id}/{build}",

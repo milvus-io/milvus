@@ -154,17 +154,20 @@ class TestMilvusClientSnapshotBase(TestMilvusClientV2Base):
         for seg in data_segments:
             seg_id = int(seg["segment_id"])
             part_id = int(seg["partition_id"])
-            assert seg_id in packed_manifests, f"Segment {seg_id} missing from storagev2_manifest_list"
-            base_path, ver = packed_manifests[seg_id]
-            expected_base = posixpath.join(root, f"insert_log/{restored_collection_id}/{part_id}/{seg_id}")
-            assert base_path == expected_base, (
-                f"Segment {seg_id} manifest base_path {base_path!r} != expected {expected_base!r}"
-            )
-            manifest_key = f"{base_path}/_metadata/manifest-{ver}.avro"
-            assert store.stat_object(bucket, manifest_key).size > 0, f"Empty packed manifest {manifest_key}"
-            manifest_records = list(fastavro.reader(io.BytesIO(cls._read_minio_bytes(store, bucket, manifest_key))))
-            assert len(manifest_records) == 1, f"Expected 1 record in {manifest_key}, got {len(manifest_records)}"
-            packed_manifest = manifest_records[0]
+            storage_version = int(seg["storage_version"])
+            assert storage_version in (2, 3), seg
+            if storage_version == 3:
+                assert seg_id in packed_manifests, f"Segment {seg_id} missing from storagev2_manifest_list"
+                base_path, ver = packed_manifests[seg_id]
+                expected_base = posixpath.join(root, f"insert_log/{restored_collection_id}/{part_id}/{seg_id}")
+                assert base_path == expected_base, (
+                    f"Segment {seg_id} manifest base_path {base_path!r} != expected {expected_base!r}"
+                )
+                manifest_key = f"{base_path}/_metadata/manifest-{ver}.avro"
+                assert store.stat_object(bucket, manifest_key).size > 0, f"Empty packed manifest {manifest_key}"
+                manifest_records = list(fastavro.reader(io.BytesIO(cls._read_minio_bytes(store, bucket, manifest_key))))
+                assert len(manifest_records) == 1, f"Expected 1 record in {manifest_key}, got {len(manifest_records)}"
+                packed_manifest = manifest_records[0]
 
             entries = []
             seen_indexes = set()
@@ -176,7 +179,7 @@ class TestMilvusClientSnapshotBase(TestMilvusClientV2Base):
                 ]
                 entries.append((entry, direct_paths))
 
-            if pending and seg.get("manifest_has_index") and int(seg["storage_version"]) == 3:
+            if storage_version == 3 and pending and seg.get("manifest_has_index"):
                 for entry in packed_manifest.get("indexes") or []:
                     build = int(entry["build_id"])
                     if build not in pending:
@@ -217,6 +220,7 @@ class TestMilvusClientSnapshotBase(TestMilvusClientV2Base):
                     names = [posixpath.basename(path) for path in files]
                 path_version = int(entry["index_store_path_version"])
                 if path_version == 2:
+                    assert storage_version == 3, entry
                     expected_dir = posixpath.join(base_path, "_index", str(build), str(version))
                 elif path_version == 1:
                     expected_dir = posixpath.join(
@@ -237,6 +241,27 @@ class TestMilvusClientSnapshotBase(TestMilvusClientV2Base):
                         )
                     assert store.stat_object(bucket, key).size > 0, f"Index object {key!r} is empty"
                 verified_indexes.setdefault(idx_name, set()).update(files)
+
+            if storage_version == 2:
+                names = {entry["index_name"] for entry in seg.get("index_files") or []}
+                assert set(expected_physical_indexes) <= names, f"Missing explicit indexes on segment {seg_id}: {names}"
+                # V2 stores complete text_log keys in the segment OCF, without a native manifest.
+                text_stats = {int(item["field_id"]): item["stats"] for item in seg.get("text_index_files") or []}
+                for field_id in expected_text_index_field_ids:
+                    stats = text_stats.get(int(field_id))
+                    assert stats and int(stats["field_id"]) == int(field_id) and stats["files"], (seg_id, field_id)
+                    build, version = int(stats["build_id"]), int(stats["version"])
+                    assert build > 0 and version >= 0, stats
+                    directory = posixpath.join(
+                        root, f"text_log/{build}/{version}/{restored_collection_id}/{part_id}/{seg_id}/{field_id}"
+                    )
+                    for path in stats["files"]:
+                        key = cls._snapshot_uri_object_key(path, bucket)
+                        assert posixpath.dirname(key) == directory, key
+                        assert posixpath.basename(key) not in ("", ".", ".."), key
+                        assert store.stat_object(bucket, key).size > 0, f"Empty text index object {key}"
+                        verified_text_indexes.setdefault(f"text_index.{field_id}", set()).add(key)
+                continue
 
             stats_map = packed_manifest.get("stats") or {}
             stats_root = f"{base_path}/_stats/"
@@ -2841,6 +2866,10 @@ class TestMilvusClientSnapshotDataIntegrity(TestMilvusClientSnapshotBase):
         expected: restored manifests reference only target-owned existing LOB objects, every inline and >64 KiB LOB
                   payload matches byte-for-byte after source drop, and text_match plus BM25 search match oracle
         """
+        version = os.getenv("MILVUS_STORAGE_VERSION")
+        assert version in (None, "2", "3"), f"Invalid MILVUS_STORAGE_VERSION: {version!r}"
+        if version == "2":
+            pytest.skip("DataType.TEXT requires Storage V3")
         client = self._client()
         collection_name = cf.gen_collection_name_by_testcase_name()
         snapshot_name = cf.gen_unique_str(prefix)
@@ -2864,7 +2893,23 @@ class TestMilvusClientSnapshotDataIntegrity(TestMilvusClientSnapshotBase):
         index_params, _ = self.prepare_index_params(client)
         index_params.add_index("vector", index_type="FLAT", metric_type="L2")
         index_params.add_index("content_bm25", index_type="SPARSE_INVERTED_INDEX", metric_type="BM25")
-        self.create_collection(client, collection_name, schema=schema, index_params=index_params, num_shards=1)
+        # Jobs without an explicit storage version can detect V2 from the server's TEXT validation.
+        response, created = self.create_collection(
+            client,
+            collection_name,
+            schema=schema,
+            index_params=index_params,
+            num_shards=1,
+            check_task=CheckTasks.check_nothing,
+        )
+        if (
+            not created
+            and version is None
+            and response.code == 1100
+            and "TEXT field requires StorageV3" in response.message
+        ):
+            pytest.skip("Server rejected DataType.TEXT because Storage V3 is disabled")
+        assert created, response
 
         snapshot_created = False
         verify_snapshot_created = False
