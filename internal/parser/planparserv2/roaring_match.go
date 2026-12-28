@@ -25,6 +25,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+	"github.com/milvus-io/milvus/pkg/v3/util/planutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/roaringfilter"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -45,7 +46,7 @@ func checkRoaringMatchField(columnInfo *planpb.ColumnInfo, argText, functionName
 			"the first argument of %s must be a scalar field name, got: %s", functionName, argText)
 	}
 	dataType := columnInfo.GetDataType()
-	if typeutil.IsJSONType(dataType) || len(columnInfo.GetNestedPath()) != 0 {
+	if typeutil.IsJSONType(dataType) || planutil.HasNestedAccess(columnInfo) {
 		return merr.WrapErrParameterInvalidMsg(
 			"%s is not supported on JSON or dynamic fields, got: %s", functionName, argText)
 	}

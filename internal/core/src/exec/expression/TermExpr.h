@@ -62,7 +62,7 @@ class PhyTermFilterExpr : public SegmentExpr {
                       op_ctx,
                       segment,
                       expr->column_.field_id_,
-                      expr->column_.nested_path_,
+                      expr->column_.GetJsonPath(),
                       expr->vals_.size() == 0
                           ? DataType::NONE
                           : FromValCase(expr->vals_[0].val_case()),

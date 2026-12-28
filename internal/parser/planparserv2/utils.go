@@ -16,6 +16,7 @@ import (
 	"github.com/milvus-io/milvus/internal/parser/planparserv2/rewriter"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/planutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
@@ -498,7 +499,7 @@ func handleCompareRightValue(op planpb.OpType, left *ExprWithType, right *planpb
 	// 1. Array with nested path (e.g., arr[0])
 	// 2. Array with element level flag (e.g., $[intField] in MATCH_ALL/ElementFilter)
 	if typeutil.IsArrayType(dataType) && columnInfo != nil &&
-		(len(columnInfo.GetNestedPath()) != 0 || columnInfo.GetIsElementLevel()) {
+		(planutil.HasNestedAccess(columnInfo) || columnInfo.GetIsElementLevel()) {
 		dataType = columnInfo.GetElementType()
 	}
 

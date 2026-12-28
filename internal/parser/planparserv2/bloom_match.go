@@ -30,6 +30,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+	"github.com/milvus-io/milvus/pkg/v3/util/planutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
@@ -69,6 +70,9 @@ func checkBloomMatchField(columnInfo *planpb.ColumnInfo, argText, functionName s
 		return merr.WrapErrParameterInvalidMsg(
 			"the first argument of %s must be a scalar field name, got: %s", functionName, argText)
 	}
+	if columnInfo.GetAccessPath() != nil {
+		return merr.WrapErrParameterInvalidMsg("%s does not support typed JSON paths yet", functionName)
+	}
 	dataType := columnInfo.GetDataType()
 	// JSON (including dynamic-field paths): the probe is STRICTLY TYPED —
 	// only values stored as int64 can match int64 members, only strings can
@@ -79,7 +83,7 @@ func checkBloomMatchField(columnInfo *planpb.ColumnInfo, argText, functionName s
 	if typeutil.IsJSONType(dataType) {
 		return nil
 	}
-	if len(columnInfo.GetNestedPath()) != 0 {
+	if planutil.HasNestedAccess(columnInfo) {
 		return merr.WrapErrParameterInvalidMsg(
 			"%s does not support nested paths on non-JSON fields, got: %s", functionName, argText)
 	}

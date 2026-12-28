@@ -293,10 +293,10 @@ struct ExtractedJsonNumber {
 // Extract a JSON numeric value in a single parse when possible, preserving
 // int64 precision while falling back to double for uint64, floating-point, and
 // unquoted integers exceeding uint64_t/int64_t range (BIGINT_ERROR).
-template <typename JsonDoc>
+template <typename JsonDoc, typename Path>
 inline std::optional<ExtractedJsonNumber>
 ExtractJsonNumberWithUint64DoubleFallback(const JsonDoc& json,
-                                          std::string_view pointer) {
+                                          const Path& pointer) {
     auto number = json.at_numeric(pointer);
     if (!number.error()) {
         auto n = number.value();

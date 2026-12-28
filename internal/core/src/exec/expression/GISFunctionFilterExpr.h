@@ -169,7 +169,7 @@ class PhyGISFunctionFilterExpr : public SegmentExpr {
                       op_ctx,
                       segment,
                       expr->column_.field_id_,
-                      expr->column_.nested_path_,
+                      expr->column_.GetJsonPath(),
                       DataType::GEOMETRY,
                       active_count,
                       batch_size,

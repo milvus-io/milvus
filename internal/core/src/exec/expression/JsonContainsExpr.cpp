@@ -531,7 +531,7 @@ PhyJsonContainsFilterExpr::ExecJsonContains(EvalCtx& context) {
     TargetBitmapView res(res_vec->GetRawData(), real_batch_size);
     TargetBitmapView valid_res(res_vec->GetValidRawData(), real_batch_size);
 
-    auto pointer = milvus::Json::pointer(expr_->column_.nested_path_);
+    auto pointer = json_path_;
     if (!arg_inited_) {
         arg_set_ = std::make_shared<SetElement<GetType>>(expr_->vals_);
         arg_inited_ = true;
@@ -547,7 +547,7 @@ PhyJsonContainsFilterExpr::ExecJsonContains(EvalCtx& context) {
             const int size,
             TargetBitmapView res,
             TargetBitmapView valid_res,
-            const std::string& pointer,
+            const milvus::JsonPath& pointer,
             const std::shared_ptr<MultiElement>& elements) {
         // If data is nullptr, this chunk was skipped by SkipIndex.
         // We only need to update processed_cursor for bitmap_input indexing.
@@ -557,7 +557,7 @@ PhyJsonContainsFilterExpr::ExecJsonContains(EvalCtx& context) {
         }
         auto executor = [&](size_t i) {
             auto doc = data[i].doc();
-            auto array = doc.at_pointer(pointer).get_array();
+            auto array = milvus::Json::at_path(doc, pointer).get_array();
             if (array.error()) {
                 return std::make_pair(false, false);
             }
@@ -638,7 +638,7 @@ PhyJsonContainsFilterExpr::ExecJsonContainsByStats() {
     if (real_batch_size == 0) {
         return nullptr;
     }
-    auto pointer = milvus::Json::pointer(expr_->column_.nested_path_);
+    auto pointer = json_path_.StoragePointer();
     if (!arg_inited_) {
         arg_set_ = std::make_shared<SetElement<GetType>>(expr_->vals_);
         arg_inited_ = true;
@@ -774,7 +774,7 @@ PhyJsonContainsFilterExpr::ExecJsonContainsArray(EvalCtx& context) {
     TargetBitmapView res(res_vec->GetRawData(), real_batch_size);
     TargetBitmapView valid_res(res_vec->GetValidRawData(), real_batch_size);
 
-    auto pointer = milvus::Json::pointer(expr_->column_.nested_path_);
+    auto pointer = json_path_;
     if (!arg_inited_) {
         auto elements = std::make_shared<std::vector<proto::plan::Array>>();
         for (auto const& element : expr_->vals_) {
@@ -797,7 +797,7 @@ PhyJsonContainsFilterExpr::ExecJsonContainsArray(EvalCtx& context) {
             const int size,
             TargetBitmapView res,
             TargetBitmapView valid_res,
-            const std::string& pointer,
+            const milvus::JsonPath& pointer,
             const std::vector<proto::plan::Array>& elements) {
         // If data is nullptr, this chunk was skipped by SkipIndex.
         // We only need to update processed_cursor for bitmap_input indexing.
@@ -807,7 +807,7 @@ PhyJsonContainsFilterExpr::ExecJsonContainsArray(EvalCtx& context) {
         }
         auto executor = [&](size_t i) {
             auto doc = data[i].doc();
-            auto array = doc.at_pointer(pointer).get_array();
+            auto array = milvus::Json::at_path(doc, pointer).get_array();
             if (array.error()) {
                 return std::make_pair(false, false);
             }
@@ -883,7 +883,7 @@ PhyJsonContainsFilterExpr::ExecJsonContainsArrayByStats() {
     }
     std::vector<proto::plan::Array> elements;
     elements.reserve(expr_->vals_.size());
-    auto pointer = milvus::Json::pointer(expr_->column_.nested_path_);
+    auto pointer = json_path_.StoragePointer();
     for (auto const& element : expr_->vals_) {
         elements.emplace_back(GetValueFromProto<proto::plan::Array>(element));
     }
@@ -1202,7 +1202,7 @@ PhyJsonContainsFilterExpr::ExecJsonContainsAll(EvalCtx& context) {
     TargetBitmapView res(res_vec->GetRawData(), real_batch_size);
     TargetBitmapView valid_res(res_vec->GetValidRawData(), real_batch_size);
 
-    auto pointer = milvus::Json::pointer(expr_->column_.nested_path_);
+    auto pointer = json_path_;
     if (!arg_inited_) {
         auto elements = std::make_shared<std::set<GetType>>();
         for (auto const& element : expr_->vals_) {
@@ -1227,7 +1227,7 @@ PhyJsonContainsFilterExpr::ExecJsonContainsAll(EvalCtx& context) {
             const int size,
             TargetBitmapView res,
             TargetBitmapView valid_res,
-            const std::string& pointer,
+            const milvus::JsonPath& pointer,
             const std::set<GetType>& elements) {
         // If data is nullptr, this chunk was skipped by SkipIndex.
         // We only need to update processed_cursor for bitmap_input indexing.
@@ -1237,7 +1237,7 @@ PhyJsonContainsFilterExpr::ExecJsonContainsAll(EvalCtx& context) {
         }
         auto executor = [&](const size_t i) {
             auto doc = data[i].doc();
-            auto array = doc.at_pointer(pointer).get_array();
+            auto array = milvus::Json::at_path(doc, pointer).get_array();
             if (array.error()) {
                 return std::make_pair(false, false);
             }
@@ -1351,7 +1351,7 @@ PhyJsonContainsFilterExpr::ExecJsonContainsAllByStats() {
     if (real_batch_size == 0) {
         return nullptr;
     }
-    auto pointer = milvus::Json::pointer(expr_->column_.nested_path_);
+    auto pointer = json_path_.StoragePointer();
     if (!arg_inited_) {
         auto elements = std::make_shared<std::set<GetType>>();
         for (auto const& element : expr_->vals_) {
@@ -1529,7 +1529,7 @@ PhyJsonContainsFilterExpr::ExecJsonContainsAllWithDiffType(EvalCtx& context) {
     TargetBitmapView res(res_vec->GetRawData(), real_batch_size);
     TargetBitmapView valid_res(res_vec->GetValidRawData(), real_batch_size);
 
-    auto pointer = milvus::Json::pointer(expr_->column_.nested_path_);
+    auto pointer = json_path_;
 
     const auto& elements = expr_->vals_;
     std::unordered_set<int> elements_index;
@@ -1547,7 +1547,7 @@ PhyJsonContainsFilterExpr::ExecJsonContainsAllWithDiffType(EvalCtx& context) {
             const int size,
             TargetBitmapView res,
             TargetBitmapView valid_res,
-            const std::string& pointer,
+            const milvus::JsonPath& pointer,
             const std::vector<proto::plan::GenericValue>& elements,
             const std::unordered_set<int>& elements_index) {
         // If data is nullptr, this chunk was skipped by SkipIndex.
@@ -1558,8 +1558,7 @@ PhyJsonContainsFilterExpr::ExecJsonContainsAllWithDiffType(EvalCtx& context) {
         }
         auto executor = [&](size_t i) {
             const auto& json = data[i];
-            auto doc = json.dom_doc();
-            auto array = doc.at_pointer(pointer).get_array();
+            auto array = json.array_at(pointer);
             if (array.error()) {
                 return std::make_pair(false, false);
             }
@@ -1692,7 +1691,7 @@ PhyJsonContainsFilterExpr::ExecJsonContainsAllWithDiffTypeByStats() {
     if (real_batch_size == 0) {
         return nullptr;
     }
-    auto pointer = milvus::Json::pointer(expr_->column_.nested_path_);
+    auto pointer = json_path_.StoragePointer();
     const auto& elements = expr_->vals_;
     std::set<int> elements_index;
     for (int i = 0; i < static_cast<int>(elements.size()); i++) {
@@ -1883,7 +1882,7 @@ PhyJsonContainsFilterExpr::ExecJsonContainsAllArray(EvalCtx& context) {
     TargetBitmapView res(res_vec->GetRawData(), real_batch_size);
     TargetBitmapView valid_res(res_vec->GetValidRawData(), real_batch_size);
 
-    auto pointer = milvus::Json::pointer(expr_->column_.nested_path_);
+    auto pointer = json_path_;
 
     std::vector<proto::plan::Array> elements;
     elements.reserve(expr_->vals_.size());
@@ -1901,7 +1900,7 @@ PhyJsonContainsFilterExpr::ExecJsonContainsAllArray(EvalCtx& context) {
             const int size,
             TargetBitmapView res,
             TargetBitmapView valid_res,
-            const std::string& pointer,
+            const milvus::JsonPath& pointer,
             const std::vector<proto::plan::Array>& elements) {
         // If data is nullptr, this chunk was skipped by SkipIndex.
         // We only need to update processed_cursor for bitmap_input indexing.
@@ -1911,7 +1910,7 @@ PhyJsonContainsFilterExpr::ExecJsonContainsAllArray(EvalCtx& context) {
         }
         auto executor = [&](const size_t i) {
             auto doc = data[i].doc();
-            auto array = doc.at_pointer(pointer).get_array();
+            auto array = milvus::Json::at_path(doc, pointer).get_array();
             if (array.error()) {
                 return std::make_pair(false, false);
             }
@@ -1991,7 +1990,7 @@ PhyJsonContainsFilterExpr::ExecJsonContainsAllArrayByStats() {
     if (real_batch_size == 0) {
         return nullptr;
     }
-    auto pointer = milvus::Json::pointer(expr_->column_.nested_path_);
+    auto pointer = json_path_.StoragePointer();
     std::vector<proto::plan::Array> elements;
     elements.reserve(expr_->vals_.size());
     for (auto const& element : expr_->vals_) {
@@ -2126,7 +2125,7 @@ PhyJsonContainsFilterExpr::ExecJsonContainsWithDiffType(EvalCtx& context) {
     TargetBitmapView res(res_vec->GetRawData(), real_batch_size);
     TargetBitmapView valid_res(res_vec->GetValidRawData(), real_batch_size);
 
-    auto pointer = milvus::Json::pointer(expr_->column_.nested_path_);
+    auto pointer = json_path_;
 
     const auto& elements = expr_->vals_;
 
@@ -2140,7 +2139,7 @@ PhyJsonContainsFilterExpr::ExecJsonContainsWithDiffType(EvalCtx& context) {
             const int size,
             TargetBitmapView res,
             TargetBitmapView valid_res,
-            const std::string& pointer,
+            const milvus::JsonPath& pointer,
             const std::vector<proto::plan::GenericValue>& elements) {
         // If data is nullptr, this chunk was skipped by SkipIndex.
         // We only need to update processed_cursor for bitmap_input indexing.
@@ -2150,8 +2149,7 @@ PhyJsonContainsFilterExpr::ExecJsonContainsWithDiffType(EvalCtx& context) {
         }
         auto executor = [&](const size_t i) {
             auto& json = data[i];
-            auto doc = json.dom_doc();
-            auto array = doc.at_pointer(pointer).get_array();
+            auto array = json.array_at(pointer);
             if (array.error()) {
                 return std::make_pair(false, false);
             }
@@ -2274,7 +2272,7 @@ PhyJsonContainsFilterExpr::ExecJsonContainsWithDiffTypeByStats() {
     if (real_batch_size == 0) {
         return nullptr;
     }
-    auto pointer = milvus::Json::pointer(expr_->column_.nested_path_);
+    auto pointer = json_path_.StoragePointer();
     const auto& elements = expr_->vals_;
     if (elements.empty()) {
         MoveCursor();

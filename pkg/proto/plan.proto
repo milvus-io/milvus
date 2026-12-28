@@ -128,6 +128,8 @@ message ColumnInfo {
   bool is_clustering_key = 8;
   bool nullable = 9;
   bool is_element_level = 10;
+  // JSON filters only. Mutually exclusive with a nonempty nested_path.
+  AccessPath access_path = 11;
 }
 
 message ColumnExpr {
@@ -515,4 +517,17 @@ message AggregateMergeRule {
   Function function = 1;
   repeated uint32 read_refs = 2;
   repeated uint32 write_refs = 3;
+}
+
+// A typed filter path distinguishes object member names from array offsets.
+message PathStep {
+  oneof selector {
+    string object_key = 1;
+    int64 array_index = 2;
+  }
+}
+
+// Presence selects typed semantics. V1 requires at least one step.
+message AccessPath {
+  repeated PathStep steps = 1;
 }

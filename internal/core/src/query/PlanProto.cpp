@@ -1789,9 +1789,80 @@ ProtoParser::CreateAlwaysTrueExprs() {
     return std::make_shared<expr::AlwaysTrueExpr>();
 }
 
+namespace {
+
+// Fail closed for column-bearing operators that have not adopted typed paths.
+// Child Expr messages are checked by their own ParseExprs call. Reflection also
+// covers a future column field added to an existing operator without letting it
+// silently read the empty legacy nested_path.
+void
+ValidateTypedColumns(const google::protobuf::Message& message, bool supported) {
+    const auto* descriptor = message.GetDescriptor();
+    const auto* reflection = message.GetReflection();
+    for (int i = 0; i < descriptor->field_count(); ++i) {
+        const auto* field = descriptor->field(i);
+        if (field->cpp_type() !=
+                google::protobuf::FieldDescriptor::CPPTYPE_MESSAGE ||
+            field->message_type() == proto::plan::Expr::descriptor() ||
+            field->message_type() == proto::plan::GenericValue::descriptor()) {
+            continue;
+        }
+        const int count = field->is_repeated()
+                              ? reflection->FieldSize(message, field)
+                              : reflection->HasField(message, field);
+        for (int n = 0; n < count; ++n) {
+            const auto& child =
+                field->is_repeated()
+                    ? reflection->GetRepeatedMessage(message, field, n)
+                    : reflection->GetMessage(message, field);
+            if (field->message_type() ==
+                proto::plan::ColumnInfo::descriptor()) {
+                const auto& column =
+                    static_cast<const proto::plan::ColumnInfo&>(child);
+                if (column.has_access_path()) {
+                    // Validate the protocol even when the operator is unsupported.
+                    (void)expr::ColumnInfo(column);
+                    if (!supported) {
+                        ThrowInfo(
+                            NotImplemented,
+                            "operator {} does not support typed JSON paths",
+                            descriptor->name());
+                    }
+                }
+            } else {
+                ValidateTypedColumns(child, supported);
+            }
+        }
+    }
+}
+
+bool
+SupportsTypedJSONPath(const proto::plan::Expr& expression) {
+    using E = proto::plan::Expr;
+    switch (expression.expr_case()) {
+        case E::kUnaryRangeExpr: {
+            using O = proto::plan::OpType;
+            const auto op = expression.unary_range_expr().op();
+            return (op >= O::GreaterThan && op <= O::Match) ||
+                   op == O::InnerMatch || op == O::RegexMatch;
+        }
+        case E::kTermExpr:
+        case E::kBinaryRangeExpr:
+        case E::kBinaryArithOpEvalRangeExpr:
+        case E::kExistsExpr:
+        case E::kJsonContainsExpr:
+            return true;
+        default:
+            return false;
+    }
+}
+
+}  // namespace
+
 expr::TypedExprPtr
 ProtoParser::ParseExprs(const proto::plan::Expr& expr_pb,
                         TypeCheckFunction type_check) {
+    ValidateTypedColumns(expr_pb, SupportsTypedJSONPath(expr_pb));
     using ppe = proto::plan::Expr;
     expr::TypedExprPtr result;
     switch (expr_pb.expr_case()) {

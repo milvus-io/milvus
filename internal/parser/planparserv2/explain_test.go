@@ -1740,12 +1740,15 @@ func TestExplainPlan_FunctionChains(t *testing.T) {
 // version bump) fails here, and adding one is a visible edit to this list.
 func TestExplainPlan_ContractKeys(t *testing.T) {
 	want := strings.Fields(`
+AccessStepRef.array_index,omitempty
+AccessStepRef.object_key,omitempty
 AggregateExplanation.field
 AggregateExplanation.op
 ArrayValue.element_type,omitempty
 ArrayValue.elements
 ArrayValue.same_type
 BlobSummary.bytes
+FieldRef.access_path,omitempty
 FieldRef.auto_id,omitempty
 FieldRef.candidate_indexes,omitempty
 FieldRef.clustering_key,omitempty

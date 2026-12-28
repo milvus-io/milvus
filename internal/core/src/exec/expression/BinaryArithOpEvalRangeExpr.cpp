@@ -324,7 +324,7 @@ PhyBinaryArithOpEvalRangeExpr::ExecRangeVisitorImplForJson(
         arg_inited_ = true;
     }
 
-    auto pointer = milvus::Json::pointer(expr_->column_.nested_path_);
+    auto pointer = json_path_;
     auto op_type = expr_->op_type_;
     auto arith_type = expr_->arith_op_type_;
     auto value = value_arg_.GetValue<ValueType>();
@@ -428,29 +428,29 @@ PhyBinaryArithOpEvalRangeExpr::ExecRangeVisitorImplForJson(
         }                                                                  \
     } while (false)
 
-#define BinaryArithRangeJONCompareArrayLength(cmp)             \
-    do {                                                       \
-        for (size_t i = 0; i < size; ++i) {                    \
-            auto offset = i;                                   \
-            if constexpr (filter_type == FilterType::random) { \
-                offset = (offsets) ? offsets[i] : i;           \
-            }                                                  \
-            if (valid_data && !valid_data[offset]) {           \
-                res[i] = false;                                \
-                valid_res[i] = false;                          \
-                continue;                                      \
-            }                                                  \
-            int array_length = 0;                              \
-            auto doc = data[offset].doc();                     \
-            auto array = doc.at_pointer(pointer).get_array();  \
-            if (array.error()) {                               \
-                res[i] = false;                                \
-                valid_res[i] = false;                          \
-                continue;                                      \
-            }                                                  \
-            array_length = array.count_elements();             \
-            res[i] = (cmp);                                    \
-        }                                                      \
+#define BinaryArithRangeJONCompareArrayLength(cmp)                        \
+    do {                                                                  \
+        for (size_t i = 0; i < size; ++i) {                               \
+            auto offset = i;                                              \
+            if constexpr (filter_type == FilterType::random) {            \
+                offset = (offsets) ? offsets[i] : i;                      \
+            }                                                             \
+            if (valid_data && !valid_data[offset]) {                      \
+                res[i] = false;                                           \
+                valid_res[i] = false;                                     \
+                continue;                                                 \
+            }                                                             \
+            int array_length = 0;                                         \
+            auto doc = data[offset].doc();                                \
+            auto array = milvus::Json::at_path(doc, pointer).get_array(); \
+            if (array.error()) {                                          \
+                res[i] = false;                                           \
+                valid_res[i] = false;                                     \
+                continue;                                                 \
+            }                                                             \
+            array_length = array.count_elements();                        \
+            res[i] = (cmp);                                               \
+        }                                                                 \
     } while (false)
 
     auto execute_sub_batch =
@@ -464,7 +464,7 @@ PhyBinaryArithOpEvalRangeExpr::ExecRangeVisitorImplForJson(
             TargetBitmapView valid_res,
             ValueType val,
             ValueType right_operand,
-            const std::string& pointer) {
+            const milvus::JsonPath& pointer) {
         // If data is nullptr, this chunk was skipped by SkipIndex.
         // Nothing to do here since the caller has already handled valid_res.
         if (data == nullptr) {

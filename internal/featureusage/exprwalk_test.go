@@ -152,3 +152,20 @@ func TestCollectExprFeatures_HandBuiltNodes(t *testing.T) {
 	CollectExprFeatures(&planpb.Expr{Expr: &planpb.Expr_NullExpr{NullExpr: &planpb.NullExpr{Op: planpb.NullExpr_Invalid}}}, &set)
 	assert.Empty(t, set.Features())
 }
+
+func TestCollectExprFeatures_TypedJSONPath(t *testing.T) {
+	column := &planpb.ColumnInfo{
+		DataType: schemapb.DataType_JSON,
+		AccessPath: &planpb.AccessPath{Steps: []*planpb.PathStep{
+			{Selector: &planpb.PathStep_ObjectKey{ObjectKey: "a"}},
+			{Selector: &planpb.PathStep_ArrayIndex{ArrayIndex: 0}},
+		}},
+	}
+	var set FeatureSet
+	markColumn(column, &set)
+	require.Contains(t, set.Features(), FeatureJSONIdentifier)
+	column.AccessPath = nil
+	var wholeField FeatureSet
+	markColumn(column, &wholeField)
+	require.Empty(t, wholeField.Features())
+}

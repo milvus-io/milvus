@@ -19,6 +19,7 @@ package featureusage
 import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/planutil"
 )
 
 // FeatureSet is a fixed-size bitmap over the counter id set. It lives on the
@@ -165,7 +166,7 @@ func markColumn(col *planpb.ColumnInfo, set *FeatureSet) {
 	if col == nil {
 		return
 	}
-	if col.GetDataType() == schemapb.DataType_JSON && len(col.GetNestedPath()) > 0 {
+	if col.GetDataType() == schemapb.DataType_JSON && planutil.HasNestedAccess(col) {
 		set.Set(FeatureJSONIdentifier)
 	}
 }

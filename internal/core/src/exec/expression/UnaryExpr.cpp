@@ -365,7 +365,7 @@ PhyUnaryRangeFilterExpr::ExecRangeVisitorImplJsonPreciseNumeric(
                                        TargetBitmap(real_batch_size, true));
     TargetBitmapView res(res_vec->GetRawData(), real_batch_size);
     TargetBitmapView valid_res(res_vec->GetValidRawData(), real_batch_size);
-    auto pointer = milvus::Json::pointer(expr_->column_.nested_path_);
+    auto pointer = json_path_;
     auto bound = expr_->val_;
     const auto op_type = expr_->op_type_;
 
@@ -864,7 +864,7 @@ PhyUnaryRangeFilterExpr::ExecRangeVisitorImplJson(EvalCtx& context) {
 
     const ExprValueType& val = value_arg_.GetValue<ExprValueType>();
     auto op_type = expr_->op_type_;
-    auto pointer = milvus::Json::pointer(expr_->column_.nested_path_);
+    auto pointer = json_path_;
 
 // For int64_t GetType, uses at_numeric() (get_number()) to extract any JSON
 // number in a single parse.  Branches on actual type to preserve int64
@@ -972,7 +972,8 @@ PhyUnaryRangeFilterExpr::ExecRangeVisitorImplJson(EvalCtx& context) {
                 for_each_valid_row([&](int i, int offset) {
                     if constexpr (std::is_same_v<GetType, proto::plan::Array>) {
                         auto doc = data[offset].doc();
-                        auto array = doc.at_pointer(pointer).get_array();
+                        auto array =
+                            milvus::Json::at_path(doc, pointer).get_array();
                         if (array.error()) {
                             res[i] = valid_res[i] = false;
                             return;
@@ -988,7 +989,8 @@ PhyUnaryRangeFilterExpr::ExecRangeVisitorImplJson(EvalCtx& context) {
                 for_each_valid_row([&](int i, int offset) {
                     if constexpr (std::is_same_v<GetType, proto::plan::Array>) {
                         auto doc = data[offset].doc();
-                        auto array = doc.at_pointer(pointer).get_array();
+                        auto array =
+                            milvus::Json::at_path(doc, pointer).get_array();
                         if (array.error()) {
                             res[i] = valid_res[i] = false;
                             return;
@@ -1082,7 +1084,7 @@ PhyUnaryRangeFilterExpr::ExecRangeVisitorImplJsonByStats() {
         // Integer path components are excluded by CanUseJsonStatsAtInit.
         // Digit-leading object keys are strings, not array offsets; preserve
         // the complete escaped JSON pointer for the stats lookup.
-        const auto pointer = milvus::Json::pointer(expr_->column_.nested_path_);
+        const auto pointer = json_path_.StoragePointer();
         const size_t array_index = INVALID_ARRAY_INDEX;
 
         ExprValueType val = GetValueFromProto<ExprValueType>(expr_->val_);
@@ -2421,7 +2423,7 @@ PhyUnaryRangeFilterExpr::ExecuteNgramPhase2(TargetBitmap& candidates,
     }
 
     if (field_type_ == DataType::JSON) {
-        auto pointer = milvus::Json::pointer(nested_path_);
+        auto pointer = json_path_;
         apply_json_predicate(
             [pointer = std::move(pointer), &matches](const milvus::Json& data) {
                 auto value = data.template at<std::string_view>(pointer);

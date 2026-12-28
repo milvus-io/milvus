@@ -3,6 +3,7 @@ package rewriter
 import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/planutil"
 )
 
 var jsonTermKindOrder = []string{"bool", "int64", "float", "string", "array"}
@@ -58,7 +59,7 @@ func normalizeTermExpr(original *planpb.Expr, term *planpb.TermExpr) *planpb.Exp
 
 	columnInfo := term.GetColumnInfo()
 	if columnInfo.GetDataType() == schemapb.DataType_Array &&
-		len(columnInfo.GetNestedPath()) == 0 && !columnInfo.GetIsElementLevel() {
+		!planutil.HasNestedAccess(columnInfo) && !columnInfo.GetIsElementLevel() {
 		parts := make([]*planpb.Expr, 0, len(term.GetValues()))
 		for _, value := range term.GetValues() {
 			if valueCaseWithNil(value) != "array" {

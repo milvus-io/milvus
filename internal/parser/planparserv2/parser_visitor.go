@@ -14,12 +14,16 @@ import (
 	"github.com/milvus-io/milvus/internal/parser/planparserv2/rewriter"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/planutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/timestamptz"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 type ParserVisitorArgs struct {
-	Timezone string
+	// Test-only injection. Production callers cannot enable typed plans until
+	// QueryNode capability negotiation and upgrade gating are implemented.
+	typedJSONPaths bool
+	Timezone       string
 	// MembershipBudget is request-scoped when set: the main predicate, every
 	// hybrid sub-request and every scorer filter share one preflight budget and
 	// one validation cache. Nil means single-expression scope.
@@ -118,6 +122,11 @@ func (v *ParserVisitor) translateIdentifierWithText(identifier string, allowText
 		nestedPath = append(nestedPath, identifier)
 	}
 
+	var accessPath *planpb.AccessPath
+	if len(nestedPath) > 0 && v.args != nil && v.args.typedJSONPaths {
+		accessPath = &planpb.AccessPath{Steps: []*planpb.PathStep{objectKeyStep(identifier)}}
+		nestedPath = nil
+	}
 	if field.DataType == schemapb.DataType_Text && !allowText {
 		return nil, merr.WrapErrParameterInvalidMsg("filter on text field (%s) is not supported yet", field.Name)
 	}
@@ -132,6 +141,7 @@ func (v *ParserVisitor) translateIdentifierWithText(identifier string, allowText
 						IsPrimaryKey:    field.IsPrimaryKey,
 						IsAutoID:        field.AutoID,
 						NestedPath:      nestedPath,
+						AccessPath:      accessPath,
 						IsPartitionKey:  field.IsPartitionKey,
 						IsClusteringKey: field.IsClusteringKey,
 						ElementType:     field.GetElementType(),
@@ -319,7 +329,7 @@ func (v *ParserVisitor) parseRegexPatternOrTemplate(ctx parser.IExprContext, arg
 }
 
 func checkDirectComparisonBinaryField(columnInfo *planpb.ColumnInfo) error {
-	if typeutil.IsArrayType(columnInfo.GetDataType()) && len(columnInfo.GetNestedPath()) == 0 && !columnInfo.GetIsElementLevel() {
+	if typeutil.IsArrayType(columnInfo.GetDataType()) && !planutil.HasNestedAccess(columnInfo) && !columnInfo.GetIsElementLevel() {
 		return merr.WrapErrQueryPlanMsg("can not comparisons array fields directly")
 	}
 	if isNestedArrayElement(columnInfo) {
@@ -334,7 +344,7 @@ func checkDirectComparisonBinaryField(columnInfo *planpb.ColumnInfo) error {
 func isNestedArrayElement(columnInfo *planpb.ColumnInfo) bool {
 	return typeutil.IsArrayType(columnInfo.GetDataType()) &&
 		columnInfo.GetElementType() == schemapb.DataType_Array &&
-		(len(columnInfo.GetNestedPath()) != 0 || columnInfo.GetIsElementLevel())
+		(planutil.HasNestedAccess(columnInfo) || columnInfo.GetIsElementLevel())
 }
 
 func errScalarOpOnNestedArrayElement() error {
@@ -348,7 +358,7 @@ func errScalarOpOnNestedArrayElement() error {
 func isScalarArrayElement(columnInfo *planpb.ColumnInfo) bool {
 	return typeutil.IsArrayType(columnInfo.GetDataType()) &&
 		columnInfo.GetElementType() != schemapb.DataType_Array &&
-		len(columnInfo.GetNestedPath()) != 0 && !columnInfo.GetIsElementLevel()
+		planutil.HasNestedAccess(columnInfo) && !columnInfo.GetIsElementLevel()
 }
 
 func errArrayFuncOnScalarArrayElement(funcName, operand string) error {
@@ -376,7 +386,7 @@ func contextualizeEmptyArrayLiteral(literal, field *ExprWithType) {
 	}
 	columnInfo := toColumnInfo(field)
 	if columnInfo == nil || columnInfo.GetDataType() != schemapb.DataType_Array ||
-		len(columnInfo.GetNestedPath()) != 0 || columnInfo.GetIsElementLevel() {
+		planutil.HasNestedAccess(columnInfo) || columnInfo.GetIsElementLevel() {
 		return
 	}
 	array.ElementType = columnInfo.GetElementType()
@@ -629,7 +639,7 @@ func (v *ParserVisitor) visitNestedArrayEquality(ctx *parser.EqualityContext, le
 		columnInfo.GetElementType() != schemapb.DataType_Array || columnInfo.GetIsElementLevel() {
 		return nil, false
 	}
-	if len(columnInfo.GetNestedPath()) == 0 {
+	if !planutil.HasNestedAccess(columnInfo) {
 		return merr.WrapErrQueryPlanMsg(
 			"== and != are not supported on nested array field, only single-level array fields can be compared with an array literal: %s",
 			ctx.GetText()), true
@@ -1316,7 +1326,7 @@ func (v *ParserVisitor) VisitTerm(ctx *parser.TermContext) interface{} {
 	// Use element type for IN operation in two cases:
 	// 1. Array with nested path (e.g., arr[0] IN [1, 2, 3])
 	// 2. Array with element level flag (e.g., $[intField] IN [1, 2] in MATCH_ALL/ElementFilter)
-	if typeutil.IsArrayType(dataType) && (len(columnInfo.GetNestedPath()) != 0 || columnInfo.GetIsElementLevel()) {
+	if typeutil.IsArrayType(dataType) && (planutil.HasNestedAccess(columnInfo) || columnInfo.GetIsElementLevel()) {
 		dataType = columnInfo.GetElementType()
 	}
 	if !isTermExprTargetSupported(dataType) {
@@ -2593,6 +2603,23 @@ func (v *ParserVisitor) getColumnInfoFromJSONIdentifier(identifier string) (*pla
 		nestedPath = append(nestedPath, fieldName)
 	}
 	jsonKeyStr := identifier[len(rawFieldName):]
+	if field.GetDataType() == schemapb.DataType_JSON && v.args != nil && v.args.typedJSONPaths {
+		path, err := parseTypedJSONPath(jsonKeyStr)
+		if err != nil {
+			return nil, err
+		}
+		if fieldName != field.Name {
+			path.Steps = append([]*planpb.PathStep{objectKeyStep(fieldName)}, path.Steps...)
+		}
+		return &planpb.ColumnInfo{
+			FieldId:     field.FieldID,
+			DataType:    field.DataType,
+			AccessPath:  path,
+			ElementType: field.GetElementType(),
+			Nullable:    field.GetNullable(),
+		}, nil
+	}
+
 	ss := strings.Split(jsonKeyStr, "][")
 	for i := 0; i < len(ss); i++ {
 		path := strings.Trim(ss[i], "[]")
@@ -2644,13 +2671,7 @@ func (v *ParserVisitor) VisitJSONIdentifier(ctx *parser.JSONIdentifierContext) i
 		expr: &planpb.Expr{
 			Expr: &planpb.Expr_ColumnExpr{
 				ColumnExpr: &planpb.ColumnExpr{
-					Info: &planpb.ColumnInfo{
-						FieldId:     field.GetFieldId(),
-						DataType:    field.GetDataType(),
-						NestedPath:  field.GetNestedPath(),
-						ElementType: field.GetElementType(),
-						Nullable:    field.GetNullable(),
-					},
+					Info: planutil.CloneColumnInfo(field),
 				},
 			},
 		},
@@ -2730,7 +2751,7 @@ func (v *ParserVisitor) VisitExists(ctx *parser.ExistsContext) interface{} {
 			"exists operations are only supportted on json field, got:%s", columnInfo.GetDataType())
 	}
 
-	if len(columnInfo.GetNestedPath()) == 0 {
+	if !planutil.HasNestedAccess(columnInfo) {
 		return merr.WrapErrParameterInvalidMsg(
 			"exists operations are only supportted on json key")
 	}
@@ -2739,11 +2760,7 @@ func (v *ParserVisitor) VisitExists(ctx *parser.ExistsContext) interface{} {
 		expr: &planpb.Expr{
 			Expr: &planpb.Expr_ExistsExpr{
 				ExistsExpr: &planpb.ExistsExpr{
-					Info: &planpb.ColumnInfo{
-						FieldId:    columnInfo.GetFieldId(),
-						DataType:   columnInfo.GetDataType(),
-						NestedPath: columnInfo.GetNestedPath(),
-					},
+					Info: planutil.CloneColumnInfo(columnInfo),
 				},
 			},
 		},
@@ -2884,7 +2901,7 @@ func (v *ParserVisitor) VisitIsNotNull(ctx *parser.IsNotNullContext) interface{}
 		return err
 	}
 
-	if len(column.NestedPath) != 0 {
+	if planutil.HasNestedAccess(column) {
 		if typeutil.IsArrayType(column.GetDataType()) {
 			return merr.WrapErrParameterInvalidMsg("IsNull/IsNotNull operations are not supported on array element access, got: %s", ctx.GetText())
 		}
@@ -2892,11 +2909,7 @@ func (v *ParserVisitor) VisitIsNotNull(ctx *parser.IsNotNullContext) interface{}
 		expr := &planpb.Expr{
 			Expr: &planpb.Expr_ExistsExpr{
 				ExistsExpr: &planpb.ExistsExpr{
-					Info: &planpb.ColumnInfo{
-						FieldId:    column.FieldId,
-						DataType:   column.DataType,
-						NestedPath: column.NestedPath,
-					},
+					Info: planutil.CloneColumnInfo(column),
 				},
 			},
 		}
@@ -2933,7 +2946,7 @@ func (v *ParserVisitor) VisitIsNull(ctx *parser.IsNullContext) interface{} {
 		return err
 	}
 
-	if len(column.NestedPath) != 0 {
+	if planutil.HasNestedAccess(column) {
 		if typeutil.IsArrayType(column.GetDataType()) {
 			return merr.WrapErrParameterInvalidMsg("IsNull/IsNotNull operations are not supported on array element access, got: %s", ctx.GetText())
 		}
@@ -2941,11 +2954,7 @@ func (v *ParserVisitor) VisitIsNull(ctx *parser.IsNullContext) interface{} {
 		expr := &planpb.Expr{
 			Expr: &planpb.Expr_ExistsExpr{
 				ExistsExpr: &planpb.ExistsExpr{
-					Info: &planpb.ColumnInfo{
-						FieldId:    column.FieldId,
-						DataType:   column.DataType,
-						NestedPath: column.NestedPath,
-					},
+					Info: planutil.CloneColumnInfo(column),
 				},
 			},
 		}
@@ -3003,7 +3012,7 @@ func (v *ParserVisitor) resolveContainsField(
 			return nil, err
 		}
 		if typeutil.IsNestedArrayTypeSchema(fieldSchema.GetTypeSchema()) {
-			if structName, subField, isSub := strings.Cut(fieldSchema.GetName(), "["); isSub && len(columnInfo.GetNestedPath()) == 0 {
+			if structName, subField, isSub := strings.Cut(fieldSchema.GetName(), "["); isSub && !planutil.HasNestedAccess(columnInfo) {
 				subField = strings.TrimSuffix(subField, "]")
 				return nil, merr.WrapErrQueryPlanMsg(
 					"%s is not supported on the whole nested array struct sub-field %s; rewrite it as MATCH_ANY(%s, %s($[%s], ...))",

@@ -5,6 +5,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/planutil"
 )
 
 // Only a complete element predicate may treat UNKNOWN as a miss.
@@ -97,7 +98,7 @@ func conflictingElementEqualities(parts []*planpb.Expr) bool {
 
 func isElementScalarComparison(u *planpb.UnaryRangeExpr) bool {
 	col := u.GetColumnInfo()
-	if !col.GetIsElementLevel() || len(col.GetNestedPath()) != 0 || col.GetDataType() == schemapb.DataType_JSON {
+	if !col.GetIsElementLevel() || planutil.HasNestedAccess(col) || col.GetDataType() == schemapb.DataType_JSON {
 		return false
 	}
 	switch u.GetOp() {

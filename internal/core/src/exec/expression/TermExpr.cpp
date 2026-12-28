@@ -492,7 +492,7 @@ PhyTermFilterExpr::ExecTermJsonVariableInField(EvalCtx& context) {
     }
     auto val = arg_val_.GetValue<ValueType>();
 
-    auto pointer = milvus::Json::pointer(expr_->column_.nested_path_);
+    auto pointer = json_path_;
 
     int processed_cursor = 0;
     auto execute_sub_batch =
@@ -504,7 +504,7 @@ PhyTermFilterExpr::ExecTermJsonVariableInField(EvalCtx& context) {
             const int size,
             TargetBitmapView res,
             TargetBitmapView valid_res,
-            const std::string& pointer,
+            const milvus::JsonPath& pointer,
             const ValueType& target_val) {
         // If data is nullptr, this chunk was skipped by SkipIndex.
         // We only need to update processed_cursor for bitmap_input indexing.
@@ -514,7 +514,7 @@ PhyTermFilterExpr::ExecTermJsonVariableInField(EvalCtx& context) {
         }
         auto executor = [&](size_t i) {
             auto doc = data[i].doc();
-            auto array = doc.at_pointer(pointer).get_array();
+            auto array = milvus::Json::at_path(doc, pointer).get_array();
             if (array.error()) {
                 return std::make_pair(false, false);
             }
@@ -771,7 +771,7 @@ PhyTermFilterExpr::ExecTermJsonFieldInVariable(EvalCtx& context) {
     TargetBitmapView res(res_vec->GetRawData(), real_batch_size);
     TargetBitmapView valid_res(res_vec->GetValidRawData(), real_batch_size);
 
-    auto pointer = milvus::Json::pointer(expr_->column_.nested_path_);
+    auto pointer = json_path_;
     if (!arg_inited_) {
         arg_set_ = std::make_shared<SetElement<ValueType>>(expr_->vals_);
         arg_inited_ = true;
@@ -793,7 +793,7 @@ PhyTermFilterExpr::ExecTermJsonFieldInVariable(EvalCtx& context) {
             const int size,
             TargetBitmapView res,
             TargetBitmapView valid_res,
-            const std::string& pointer,
+            const milvus::JsonPath& pointer,
             const std::shared_ptr<MultiElement>& terms) {
         // If data is nullptr, this chunk was skipped by SkipIndex.
         // We only need to update processed_cursor for bitmap_input indexing.

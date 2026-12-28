@@ -1,15 +1,14 @@
 package rewriter
 
 import (
-	"fmt"
 	"math"
 	"sort"
-	"strings"
 
 	"github.com/samber/lo"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/planutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
@@ -22,19 +21,11 @@ func supportsSetAndPointRangeRewrite(col *planpb.ColumnInfo) bool {
 	// Partition-key isolation validates the rewritten predicate. Keep these
 	// predicates visible so a constant or simpler predicate cannot hide them.
 	return (typeutil.IsIntegerType(dt) || dt == schemapb.DataType_VarChar) &&
-		!col.GetIsPartitionKey() && !col.GetIsElementLevel() && len(col.GetNestedPath()) == 0
+		!col.GetIsPartitionKey() && !col.GetIsElementLevel() && !planutil.HasNestedAccess(col)
 }
 
 func columnKey(c *planpb.ColumnInfo) string {
-	var b strings.Builder
-	fmt.Fprintf(&b, "%d|%t|%d|",
-		c.GetFieldId(),
-		c.GetIsElementLevel(),
-		len(c.GetNestedPath()))
-	for _, p := range c.GetNestedPath() {
-		fmt.Fprintf(&b, "%d:%s|", len(p), p)
-	}
-	return b.String()
+	return planutil.ColumnPathKey(c)
 }
 
 // effectiveDataType returns the real scalar type to be used for comparisons.
@@ -240,7 +231,7 @@ func hasNullableFieldSemantics(col *planpb.ColumnInfo) bool {
 }
 
 func hasMissingPathSemantics(col *planpb.ColumnInfo) bool {
-	return col != nil && len(col.GetNestedPath()) > 0
+	return col != nil && planutil.HasNestedAccess(col)
 }
 
 // only non-nullable fields that don't need the true/false/null semantics can be folded to a bool constant.
