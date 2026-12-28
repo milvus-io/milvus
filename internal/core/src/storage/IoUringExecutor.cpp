@@ -21,6 +21,7 @@
 #include <array>
 #include <atomic>
 #include <cerrno>
+#include <coroutine>
 #include <cstring>
 #include <system_error>
 #include <utility>
@@ -28,7 +29,6 @@
 #include <unistd.h>
 #include "common/EasyAssert.h"
 #include <boost/intrusive/set.hpp>
-#include "folly/coro/Baton.h"
 #include "folly/io/async/EventHandler.h"
 #include "folly/io/async/ScopedEventBaseThread.h"
 
@@ -76,7 +76,31 @@ struct IoUringExecutor::Impl final : folly::EventHandler,
             return order.sequence - 1 < other.order.sequence - 1;
         }
         Result result{};
-        folly::coro::Baton completed{false};
+        std::coroutine_handle<> continuation{};
+    };
+
+    // Folly constructs the continuation before await_suspend. Only then may
+    // the event thread borrow the request from the suspended coroutine.
+    struct Submission {
+        Impl& executor;
+        Request& request;
+
+        bool
+        await_ready() const noexcept {
+            return false;
+        }
+
+        void
+        await_suspend(std::coroutine_handle<> continuation) const noexcept {
+            request.continuation = continuation;
+            executor.worker->getEventBase()->runInEventBaseThread(
+                [&owner = executor, &req = request] { owner.Enqueue(&req); });
+        }
+
+        Result
+        await_resume() const noexcept {
+            return request.result;
+        }
     };
     io_uring ring{};
     bool initialized{false};
@@ -185,11 +209,11 @@ struct IoUringExecutor::Impl final : folly::EventHandler,
         return 0;
     }
 
-    // Posting may immediately release the coroutine frame; never touch it afterward.
+    // Resuming may immediately release the coroutine frame; never touch it afterward.
     static void
     Complete(Request* request, int value, bool received_cqe = false) noexcept {
         request->result = {value, received_cqe};
-        request->completed.post();
+        request->continuation.resume();
     }
 
     // Called only on the EventBase. Coalesce arrivals into one loop callback.
@@ -397,11 +421,7 @@ IoUringExecutor::Submit(io_uring_sqe sqe,
     Impl::Request request{sqe, token, order};
     folly::CancellationCallback on_cancel(token,
                                           [this] { impl_->CancelWaiters(); });
-    impl_->worker->getEventBase()->runInEventBaseThread(
-        [this, &request] { impl_->Enqueue(&request); });
-    // Non-cancellable: data and fd remain borrowed until the kernel completes.
-    co_await request.completed;
-    co_return request.result;
+    co_return co_await Impl::Submission{*impl_, request};
 }
 }  // namespace milvus::storage
 #endif
