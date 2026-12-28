@@ -37,6 +37,8 @@ import (
 	"github.com/milvus-io/milvus/internal/pkindex/engine"
 	"github.com/milvus-io/milvus/internal/pkindex/sst"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
+	"github.com/milvus-io/milvus/pkg/v3/proto/pkindexpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/nodescheduler"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
@@ -1753,14 +1755,34 @@ func TestManifestRefreshUnavailableEntriesShortCircuitPass(t *testing.T) {
 	require.EqualValues(t, 1, idx0.sstStore.version())
 	require.EqualValues(t, 1, idx1.sstStore.version())
 
-	env.client.set(func(c *FakeCommitter) {
-		c.itemErrs["v0"] = []error{errors.Mark(errors.New("etcd unavailable"), pkroot.ErrUnavailable)}
-		c.itemErrs["v1"] = []error{errors.Mark(errors.New("etcd unavailable"), pkroot.ErrUnavailable)}
-	})
+	// Exercise the real DataCoord ToMerr -> merr.Status -> manifestServiceCommitter
+	// decode path (where cockroachdb/errors marks do not survive protobuf Status).
+	unavailStatus := merr.Status(pkroot.ToMerr(errors.Mark(errors.New("etcd unavailable"), pkroot.ErrUnavailable)))
+	corruptStatus := merr.Status(pkroot.ToMerr(errors.Mark(errors.New("corrupt pointer"), pkroot.ErrCorrupted)))
+
+	svc := &fakeManifestService{
+		lookupResp: []*pkindexpb.ManifestPointerEntry{
+			{Status: unavailStatus},
+			{Status: unavailStatus},
+		},
+	}
+	ch.m.cfg.Committer = NewManifestServiceCommitter(svc, &fakeObjectReader{})
 
 	nodeID := paramtable.GetStringNodeID()
 	beforeErr := testutil.ToFloat64(metrics.StreamingNodePKIndexManifestRefreshTotal.WithLabelValues(nodeID, refreshResultError))
 	ch.refreshManifests(ctx)
 	afterErr := testutil.ToFloat64(metrics.StreamingNodePKIndexManifestRefreshTotal.WithLabelValues(nodeID, refreshResultError))
-	assert.Equal(t, beforeErr+1, afterErr, "unavailable per-entry lookup failures in a batch must count once instead of fanning out per index")
+	assert.Equal(t, beforeErr+1, afterErr, "retryable per-entry wire errors in a batch must aggregate to one error count")
+	assert.True(t, svc.lookupReq.GetAllowCache())
+
+	// Mixed fatal (corrupt pointer) + retryable (unavailable) entries: the fatal
+	// entry is counted individually and the unavailable entry aggregates once.
+	svc.lookupResp = []*pkindexpb.ManifestPointerEntry{
+		{Status: corruptStatus},
+		{Status: unavailStatus},
+	}
+	beforeMixed := testutil.ToFloat64(metrics.StreamingNodePKIndexManifestRefreshTotal.WithLabelValues(nodeID, refreshResultError))
+	ch.refreshManifests(ctx)
+	afterMixed := testutil.ToFloat64(metrics.StreamingNodePKIndexManifestRefreshTotal.WithLabelValues(nodeID, refreshResultError))
+	assert.Equal(t, beforeMixed+2, afterMixed, "fatal entry must count individually while unavailable entry aggregates once")
 }

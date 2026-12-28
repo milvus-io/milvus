@@ -23,7 +23,6 @@ import (
 
 	"github.com/cockroachdb/errors"
 
-	pkroot "github.com/milvus-io/milvus/internal/pkindex"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/util/nodescheduler"
@@ -237,7 +236,7 @@ func (c *PChannelIndexManager) refreshManifests(taskCtx context.Context) {
 			}
 			cand := batch[i]
 			if ans.Err != nil {
-				if errors.Is(ans.Err, pkroot.ErrUnavailable) {
+				if !IsFatal(ans.Err) {
 					if batchUnavailableErr == nil {
 						batchUnavailableErr = ans.Err
 					}
