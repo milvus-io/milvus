@@ -9,12 +9,12 @@ All broadcast messages implicitly carry **SharedCluster** via the Broadcaster.
 | CreateCollection | Broadcast: VChannels + CChannel | Yes (VChannel) | SharedDBName + ExclusiveCollectionName |
 | DropCollection | Broadcast: VChannels + CChannel | Yes (VChannel) | SharedDBName + ExclusiveCollectionName |
 | AlterCollection | Broadcast: VChannels + CChannel (AckSyncUp) | Yes (VChannel) | SharedDBName + ExclusiveCollectionName |
-| TruncateCollection | Broadcast: VChannels + CChannel (AckSyncUp) | Yes (VChannel) | SharedDBName + ExclusiveCollectionName |
+| TruncateCollection | Broadcast: VChannels + CChannel (SYNC_UP) | Yes (VChannel) | SharedDBName + ExclusiveCollectionName |
 | CreatePartition | Broadcast: VChannels + CChannel | Yes (VChannel) | SharedDBName + ExclusiveCollectionName |
-| DropPartition | Broadcast: VChannels + CChannel | Yes (VChannel) | SharedDBName + ExclusiveCollectionName |
-| CreateIndex | Broadcast: CChannel | No | SharedDBName + ExclusiveCollectionName |
+| DropPartition | Broadcast: VChannels + CChannel (SYNC_UP) | Yes (VChannel) | SharedDBName + ExclusiveCollectionName |
+| CreateIndex | Broadcast: CChannel. `KV` (primary key): VChannels + CChannel (AckSyncUp) | Yes (data VChannels only, so only `KV`) | SharedDBName + ExclusiveCollectionName |
 | AlterIndex | Broadcast: CChannel | No | SharedDBName + ExclusiveCollectionName |
-| DropIndex | Broadcast: CChannel | No | SharedDBName + ExclusiveCollectionName |
+| DropIndex | Broadcast: CChannel. Header `index_type=KV`: VChannels + CChannel | Yes (data VChannels only, so only `KV`) | SharedDBName + ExclusiveCollectionName |
 | CreateSnapshot | Broadcast: All Collection VChannels + CChannel (AckSyncUp) | Yes | SharedDBName + ExclusiveCollectionName + ExclusiveSnapshotName |
 | DropSnapshot | Broadcast: CChannel | No | ExclusiveSnapshotName |
 | RestoreSnapshot | Broadcast: target VChannels + CChannel (AckSyncUp); legacy messages CChannel-only | Yes (VChannel) | SharedDBName + ExclusiveCollectionName |
@@ -38,14 +38,18 @@ All broadcast messages implicitly carry **SharedCluster** via the Broadcaster.
 - **CreateCollection**: Creates a new collection with its partitions and VChannels.
 - **DropCollection**: Drops a collection and all its data, indexes, and load config. Implicitly flushes all growing segments.
 - **AlterCollection**: Alters collection properties, description, consistency level, or schema. Schema changes implicitly flush growing segments. Producers use AckSyncUp so recovery schema updates complete before the coordinator callback invalidates Proxy metadata caches; checkpoint publication is independent. When used for **RenameCollection**, the ResourceKey changes to `ExclusiveDBName(srcDB) + ExclusiveDBName(dstDB)` (deduplicated if same DB), blocking all collection DDL in both databases.
-- **TruncateCollection**: Logically truncates by sealing and dropping all segments before the truncation timestamp. Implicitly flushes all growing segments. Uses AckSyncUp.
-- **CreatePartition** / **DropPartition**: Creates or drops a partition. DropPartition seals and flushes all earlier growing segments of the collection on each VChannel, but logically drops only the requested partition.
-- **CreateIndex** / **AlterIndex** / **DropIndex**: Manages indexes on a collection's field. CChannel-only.
+- **TruncateCollection**: Flushes earlier growing segments. Compaction checks the broadcaster for active truncates. There is no AckOnce callback. AckAll retires the prefix through each business VChannel's saved local WAL timestamp, waits for QueryView handoff and records each shard's boundary. Sets `ever_written` of each VChannel meta back to NEVER, and resets an enabled primary key index in place at the truncate position.
+- **CreatePartition** / **DropPartition**: Creates or drops a partition. DropPartition seals and flushes all earlier growing segments of the collection on each VChannel. AckAll retires only the requested partition on each business shard and marks the partition Dropping.
+- **CreateIndex** / **AlterIndex** / **DropIndex**: Manages indexes on a collection's field. CChannel-only, except for the primary key index. The CreateIndex and DropIndex headers carry `index_type`.
+  - A CreateIndex of type `KV` (`unique=true`) goes to every VChannel of the collection with AckSyncUp. Each StreamingNode decides at the CreateIndex position whether the VChannel is empty (`ever_written` in the VChannel meta), sets `pk_index` when it is, and acks with a `CreateIndexAckResult` in the ack `extra`. The DataCoord callback writes the index state Finished or Failed from these results. The index inspector of the primary cluster broadcasts a DropIndex for a Failed index.
+  - A DropIndex whose `index_ids` hold the primary key index, or that drops all indexes of a collection that has one, carries `index_type=KV` and goes to every VChannel. The StreamingNode clears `pk_index` and closes the index.
+  - `AlterIndex` on a `KV` index is rejected (`ParameterInvalid`).
+  - The control-channel copy of both messages takes the shared lock. See [primary key index DDL](../../../design-docs/design_docs/primary-key-index/ddl.md).
 - **CreateSnapshot**: Broadcasts to all collection VChannels plus CChannel with AckSyncUp. Flushes earlier L1/L0 data and uses each business channel's message position as the snapshot cut.
 - **DropSnapshot** / **DropSnapshotsByCollection**: Deletes collection snapshots. CChannel-only.
 - **RestoreSnapshot**: Restores a collection through target VChannels plus CChannel with AckSyncUp. Legacy messages remain CChannel-only.
 - **Import**: Initiates a bulk import job for a collection through its broadcast callback; CChannel is excluded from the job's data-channel list.
-- **CommitImport**: The DataCoord callback persists Committing, publishes imported segment visibility at each business VChannel's own append TimeTick, then persists Completed. The broadcast task retries failures. New jobs carry `commit_by_coordinator=true` and do not require a StreamingNode Flush or per-channel commit RPC. Legacy messages keep the per-channel RPC before BroadcastAckModule Ack and the counter-based checker completion.
+- **CommitImport** uses durable broadcast checkpoints for per-channel Transform fences before AckAll. AckAll persists those fences on the ImportJob with Committing. For coordinator-owned jobs it publishes imported segment visibility at each business VChannel's own append TimeTick, then persists Completed. The broadcast task retries failures. New jobs carry `commit_by_coordinator=true` and do not require a StreamingNode Flush or per-channel commit RPC. Legacy messages keep the per-channel RPC before BroadcastAckModule Ack and the counter-based checker completion.
 - **RollbackImport**: The DataCoord callback marks an uncommitted job Failed; committed jobs are unchanged.
 - **UpdateImport**: Assigns the per-file ID ranges to an in-progress import job once preimport reports exact row counts; replicated so both clusters derive identical PK/RowID. DataCoord ack callback only (no local recovery data work).
 - **Insert** / **Delete**: DML on a single VChannel. CipherEnabled.

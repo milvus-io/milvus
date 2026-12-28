@@ -47,7 +47,7 @@ func NewExecuteDQLTestProxy(t *testing.T, queueCapacity, workers int) *Proxy {
 	return p
 }
 
-// Batch task IDs use the cache allocator; ordinary DQL tasks still use TSO.
+// Batch tasks and DQL reads that skip TSO share the cache ID allocator.
 type executeDQLTestCache struct {
 	Cache
 	id atomic.Int64

@@ -116,7 +116,7 @@ func (m *SnapshotExportManager) prepareExportCopyPlan(ctx context.Context, job *
 			if latest.record.GetCopyPlanComplete() || latest.record.GetCopySegmentsPerTask() != 0 {
 				return true, nil
 			}
-			latest.record.CopySegmentCount = int64(len(snapshot.ManifestPaths))
+			latest.record.CopySegmentCount = snapshotstorage.ExportSegmentCount(snapshot)
 			latest.record.CopySegmentsPerTask = int64(limit)
 			return false, nil
 		})

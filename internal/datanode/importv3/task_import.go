@@ -42,5 +42,5 @@ func NewImportTask(req *datapb.ImportTaskV3Request, cm storage.ChunkManager, plu
 func (t *importTask) Kind() string { return "import" }
 
 func (t *importTask) Execute(ctx context.Context) (any, error) {
-	return executeImportPlan(ctx, t.cm, t.req, t.req.GetPlan(), t.pluginContext)
+	return executeImportPlan(ctx, t.cm, t.req, t.req.GetPlan(), t.pluginContext, t.resource.Memory)
 }

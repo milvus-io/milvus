@@ -104,7 +104,8 @@ struct TableStatsInfo {
 arrow::Status
 AppendJsonStatsValueToBuilder(
     const std::string& value,
-    const std::shared_ptr<arrow::ArrayBuilder>& builder);
+    const std::shared_ptr<arrow::ArrayBuilder>& builder,
+    bool is_null = false);
 
 // Arrow string and binary builders use 32-bit offsets, so one batch of such a
 // column must hold less than 2 GiB of value bytes. Writers close a batch after
@@ -213,7 +214,9 @@ class JsonStatsParquetWriter {
     Init(ParquetWriteContext context);
 
     void
-    AppendValue(const std::string& key, const std::string& value);
+    AppendValue(const std::string& key,
+                const std::string& value,
+                bool is_null = false);
 
     void
     AppendRow(const std::map<std::string, std::string>& row_data);

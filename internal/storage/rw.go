@@ -18,7 +18,6 @@ package storage
 
 import (
 	"context"
-	"encoding/base64"
 	"fmt"
 	"io"
 	"sort"
@@ -59,19 +58,19 @@ const (
 )
 
 type rwOptions struct {
-	version             int64
-	op                  rwOp
-	bufferSize          int64
-	parallelChunkRead   ParallelChunkRead
-	downloader          downloaderFn
-	uploader            uploaderFn
-	multiPartUploadSize int64
-	columnGroups        []storagecommon.ColumnGroup
-	collectionID        int64
-	storageConfig       *indexpb.StorageConfig
-	neededFields        typeutil.Set[int64]
-	useLoonFFI          bool
-	pluginContext       *indexcgopb.StoragePluginContext
+	version              int64
+	op                   rwOp
+	bufferSize           int64
+	chunkReadConcurrency int
+	downloader           downloaderFn
+	uploader             uploaderFn
+	multiPartUploadSize  int64
+	columnGroups         []storagecommon.ColumnGroup
+	collectionID         int64
+	storageConfig        *indexpb.StorageConfig
+	neededFields         typeutil.Set[int64]
+	useLoonFFI           bool
+	pluginContext        *indexcgopb.StoragePluginContext
 	// pluginContextSet distinguishes an explicit plaintext source from
 	// destination-schema fallback.
 	pluginContextSet  bool
@@ -140,35 +139,13 @@ func WithBufferSize(bufferSize int64) RwOption {
 	}
 }
 
-// ParallelChunkRead configures WithParallelChunkRead.
-type ParallelChunkRead struct {
-	// Concurrency is how many chunks are read at once. <= 1 keeps the serial
-	// reader, with the buffer size of WithBufferSize, exactly as without this
-	// option.
-	Concurrency int
-	// BufferSize is the size of one read round of a chunk. It applies only to
-	// the parallel reader. <= 0 means packed.DefaultReadBufferSize: the packed
-	// reader treats a non-positive size as unlimited, which would make one
-	// round the whole chunk.
-	BufferSize int64
-}
-
-// WithParallelChunkRead makes a StorageV2/V3 binlog reader read up to
-// Concurrency chunks at once, still delivering records in order.
-//
-// Memory, on top of what the caller keeps:
-//   - Decoded records: the reader does not wait for the caller, so up to the
-//     whole input may be decoded before the first record is consumed. Use this
-//     option only when the caller materializes its input anyway, such as a sort.
-//   - Raw file bytes: each in-flight chunk holds one read round, at most
-//     BufferSize, until the round is replaced or the chunk is closed. The total
-//     is up to Concurrency * BufferSize, and never more than the raw input.
-//
-// Only the binlog reader of NewBinlogRecordReader uses this option. Readers of
-// StorageV1 data and manifest readers ignore it, including its BufferSize.
-func WithParallelChunkRead(p ParallelChunkRead) RwOption {
+// WithParallelChunkRead reads packed chunks concurrently in source order.
+// Workers share WithBufferSize and hand off one whole chunk each. Only
+// materializing callers such as Sort can retain an indivisible chunk.
+// Manifest and V1 readers ignore this option.
+func WithParallelChunkRead(concurrency int) RwOption {
 	return func(options *rwOptions) {
-		options.parallelChunkRead = p
+		options.chunkReadConcurrency = concurrency
 	}
 }
 
@@ -376,9 +353,9 @@ func NewBinlogRecordReader(ctx context.Context, binlogs []*datapb.FieldBinlog, s
 		return nil, err
 	}
 
-	binlogReaderOpts, pluginContext := binlogReaderEncryption(schema, rwOptions)
 	switch rwOptions.version {
 	case StorageV1:
+		binlogReaderOpts := v1BinlogReaderOptions(schema, rwOptions)
 		var blobsReader ChunkedBlobsReader
 		blobsReader, err = makeBlobsReader(ctx, binlogs, rwOptions.downloader)
 		if err != nil {
@@ -398,6 +375,10 @@ func NewBinlogRecordReader(ctx context.Context, binlogs []*datapb.FieldBinlog, s
 	case StorageV2, StorageV3:
 		if len(binlogs) <= 0 {
 			return nil, io.EOF
+		}
+		pluginContext, err := packedReaderPluginContext(schema, rwOptions)
+		if err != nil {
+			return nil, err
 		}
 		sort.Slice(binlogs, func(i, j int) bool {
 			return binlogs[i].GetFieldID() < binlogs[j].GetFieldID()
@@ -481,26 +462,10 @@ func NewManifestRecordReader(ctx context.Context, manifestPath string, neededSch
 	}
 
 	var pluginContext *indexcgopb.StoragePluginContext
-	// In snapshot-source import, neededSchema describes the destination
-	// collection. WithPluginContext marks that the source context has already
-	// been resolved, including an explicit nil for a plaintext source, so target
-	// CMEK properties are never reused to read the source. Destination encryption
-	// is applied independently by the import write path.
-	if !rwOptions.resolveTextLob && (rwOptions.pluginContextSet || hookutil.IsClusterEncryptionEnabled()) {
-		if rwOptions.pluginContextSet {
-			pluginContext = rwOptions.pluginContext
-		} else {
-			ez := hookutil.GetEzByCollProperties(neededSchema.GetProperties(), rwOptions.collectionID)
-			if ez != nil {
-				unsafe := hookutil.GetCipher().GetUnsafeKey(ez.EzID, ez.CollectionID)
-				if len(unsafe) > 0 {
-					pluginContext = &indexcgopb.StoragePluginContext{
-						EncryptionZoneId: ez.EzID,
-						CollectionId:     ez.CollectionID,
-						EncryptionKey:    base64.StdEncoding.EncodeToString(unsafe),
-					}
-				}
-			}
+	if !rwOptions.resolveTextLob {
+		pluginContext, err = packedReaderPluginContext(neededSchema, rwOptions)
+		if err != nil {
+			return nil, err
 		}
 	}
 	// External-source reads (e.g. parquet) are not milvus manifests carrying
@@ -605,29 +570,25 @@ func filterSchemaToPresentFields(schema *schemapb.CollectionSchema, present map[
 	return out, nil
 }
 
-// binlogReaderEncryption returns the decryption options of a binlog reader:
-// the V1 blob reader options and the plugin context of the packed readers.
-func binlogReaderEncryption(schema *schemapb.CollectionSchema, rwOptions *rwOptions) ([]BinlogReaderOption, *indexcgopb.StoragePluginContext) {
-	if rwOptions.pluginContextSet {
-		return nil, rwOptions.pluginContext
+// V1 decrypts each blob using its stored EDEK and does not need a packed keyset.
+func v1BinlogReaderOptions(schema *schemapb.CollectionSchema, options *rwOptions) []BinlogReaderOption {
+	if options.pluginContextSet || !hookutil.IsClusterEncryptionEnabled() {
+		return nil
 	}
-	if !hookutil.IsClusterEncryptionEnabled() {
-		return nil, nil
-	}
-	ez := hookutil.GetEzByCollProperties(schema.GetProperties(), rwOptions.collectionID)
+	ez := hookutil.GetEzByCollProperties(schema.GetProperties(), options.collectionID)
 	if ez == nil {
-		return nil, nil
+		return nil
 	}
-	blobOptions := []BinlogReaderOption{WithReaderDecryptionContext(ez.EzID, ez.CollectionID)}
-	key := hookutil.GetCipher().GetUnsafeKey(ez.EzID, ez.CollectionID)
-	if len(key) == 0 {
-		return blobOptions, nil
+	return []BinlogReaderOption{WithReaderDecryptionContext(ez.EzID, ez.CollectionID)}
+}
+
+// Snapshot import passes the source context explicitly, including nil for a
+// plaintext source. Only ordinary reads may resolve a key from the schema.
+func packedReaderPluginContext(schema *schemapb.CollectionSchema, options *rwOptions) (*indexcgopb.StoragePluginContext, error) {
+	if options.pluginContextSet {
+		return options.pluginContext, nil
 	}
-	return blobOptions, &indexcgopb.StoragePluginContext{
-		EncryptionZoneId: ez.EzID,
-		CollectionId:     ez.CollectionID,
-		EncryptionKey:    base64.StdEncoding.EncodeToString(key),
-	}
+	return hookutil.GetCollectionPluginContext(schema.GetProperties(), options.collectionID)
 }
 
 // PackedBinlogPresentFields returns the field IDs physically stored in the
@@ -638,7 +599,10 @@ func PackedBinlogPresentFields(ctx context.Context, binlogs []*datapb.FieldBinlo
 	for _, opt := range option {
 		opt(rwOptions)
 	}
-	_, pluginContext := binlogReaderEncryption(schema, rwOptions)
+	pluginContext, err := packedReaderPluginContext(schema, rwOptions)
+	if err != nil {
+		return nil, err
+	}
 	return packedBinlogPresentFields(ctx, binlogs, schema, rwOptions, pluginContext)
 }
 
@@ -875,10 +839,10 @@ func NewDeltalogWriter(
 			},
 		}
 		bucketName := rwOptions.storageConfig.BucketName
-		return NewPackedRecordWriter(bucketName, []string{path}, schema,
+		return NewPackedRecordWriterWithFieldIDNames(bucketName, []string{path}, schema,
 			rwOptions.bufferSize, rwOptions.multiPartUploadSize,
 			[]storagecommon.ColumnGroup{{GroupID: 0, Columns: []int{0, 1}, Fields: []int64{0, common.TimeStampField}}},
-			rwOptions.storageConfig, nil)
+			rwOptions.storageConfig, rwOptions.pluginContext)
 	default:
 		return nil, merr.WrapErrServiceInternalMsg("unsupported storage version %d", rwOptions.version)
 	}
@@ -1005,7 +969,7 @@ func NewDeltalogReaderFromBinlogs(
 			schema,
 			rwOptions.bufferSize,
 			rwOptions.storageConfig,
-			nil,
+			rwOptions.pluginContext,
 			rwOptions.externalReader,
 		)
 	default:
@@ -1015,7 +979,6 @@ func NewDeltalogReaderFromBinlogs(
 
 func buildDeltalogFragmentsFromBinlogs(binlogs []*datapb.Binlog) ([]packed.Fragment, error) {
 	fragments := make([]packed.Fragment, 0, len(binlogs))
-	var offset int64
 	for _, binlog := range binlogs {
 		if binlog == nil {
 			continue
@@ -1028,14 +991,12 @@ func buildDeltalogFragmentsFromBinlogs(binlogs []*datapb.Binlog) ([]packed.Fragm
 		if entriesNum <= 0 {
 			return nil, merr.WrapErrServiceInternal(fmt.Sprintf("deltalog %s has non-positive entries num %d", path, entriesNum))
 		}
-		end := offset + entriesNum
 		fragments = append(fragments, packed.Fragment{
 			FilePath: path,
-			StartRow: offset,
-			EndRow:   end,
+			StartRow: 0,
+			EndRow:   entriesNum,
 			RowCount: entriesNum,
 		})
-		offset = end
 	}
 	return fragments, nil
 }

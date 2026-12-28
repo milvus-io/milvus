@@ -61,7 +61,7 @@ func BenchmarkShardOrderByBatchAndStream(b *testing.B) {
 					require.NoError(b, err)
 				} else {
 					children := []ReduceStream{&queryTestStream{recv: []queryTestRecv{{chunk: inputs[0]}}}, &queryTestStream{recv: []queryTestRecv{{chunk: inputs[1]}}}}
-					stream, err := NewShardReduceStream(&internalpb.RetrieveRequest{Limit: rows, OrderByFields: []*planpb.OrderByField{{FieldId: 101, Ascending: true}}}, nil, children, 1<<20)
+					stream, err := NewShardReduceStream(b.Context(), &internalpb.RetrieveRequest{Limit: rows, OrderByFields: []*planpb.OrderByField{{FieldId: 101, Ascending: true}}}, nil, children, 1<<20)
 					require.NoError(b, err)
 					for {
 						_, err = stream.Recv()
@@ -134,7 +134,7 @@ func TestShardOrderByStreamMatchesBatch(t *testing.T) {
 							}
 							children = append(children, child)
 						}
-						stream, err := NewShardReduceStream(&internalpb.RetrieveRequest{Limit: 3, OrderByFields: fields}, nil, children, chunkBytes)
+						stream, err := NewShardReduceStream(t.Context(), &internalpb.RetrieveRequest{Limit: 3, OrderByFields: fields}, nil, children, chunkBytes)
 						require.NoError(t, err)
 						t.Cleanup(func() { require.NoError(t, stream.Close()) })
 						var got []queryReduceUnit
@@ -178,7 +178,7 @@ func TestShardOrderByStreamLateVersionChangesTopK(t *testing.T) {
 		last.MvccTimestamp = 200
 		last.HasMoreResult = true
 		child := &queryTestStream{recv: []queryTestRecv{{chunk: first}, {chunk: last}}}
-		stream, err := NewShardReduceStream(&internalpb.RetrieveRequest{
+		stream, err := NewShardReduceStream(t.Context(), &internalpb.RetrieveRequest{
 			Limit: 2, OrderByFields: []*planpb.OrderByField{{FieldId: 101, Ascending: true}},
 		}, nil, []ReduceStream{child}, 1)
 		require.NoError(t, err)
@@ -205,11 +205,11 @@ func TestOrderByStreamRejectsNonAdjacentCrossVChannelDuplicates(t *testing.T) {
 		newQueryTestChunk([]int64{1, 2}, []int64{10, 20}),
 		newQueryTestChunk([]int64{3, 1}, []int64{25, 30}),
 	} {
-		shard, err := NewShardReduceStream(req, nil, []ReduceStream{&queryTestStream{recv: []queryTestRecv{{chunk: chunk}}}}, 1)
+		shard, err := NewShardReduceStream(t.Context(), req, nil, []ReduceStream{&queryTestStream{recv: []queryTestRecv{{chunk: chunk}}}}, 1)
 		require.NoError(t, err)
 		shards = append(shards, shard)
 	}
-	stream, err := NewReduceStream(req, nil, shards, 1)
+	stream, err := NewReduceStream(t.Context(), req, nil, shards, 1)
 	require.NoError(t, err)
 	for _, id := range []int64{1, 2, 3} {
 		chunk, err := stream.Recv()
@@ -227,7 +227,7 @@ func TestShardOrderByStreamFailureBeforeOutput(t *testing.T) {
 		{chunk: newQueryTestChunk([]int64{1}, []int64{10})},
 		{err: io.ErrUnexpectedEOF},
 	}}
-	stream, err := NewShardReduceStream(&internalpb.RetrieveRequest{
+	stream, err := NewShardReduceStream(t.Context(), &internalpb.RetrieveRequest{
 		Limit: 1, OrderByFields: []*planpb.OrderByField{{FieldId: 101, Ascending: true}},
 	}, nil, []ReduceStream{child}, 1)
 	require.NoError(t, err)
@@ -239,7 +239,7 @@ func TestShardOrderByStreamFailureBeforeOutput(t *testing.T) {
 }
 
 func TestShardOrderByStreamEmptyMetadata(t *testing.T) {
-	stream, err := NewShardReduceStream(&internalpb.RetrieveRequest{
+	stream, err := NewShardReduceStream(t.Context(), &internalpb.RetrieveRequest{
 		Limit: 1, OrderByFields: []*planpb.OrderByField{{FieldId: 101, Ascending: true}},
 	}, nil, []ReduceStream{&queryTestStream{recv: []queryTestRecv{{chunk: &internalpb.RetrieveResults{
 		Status: merr.Success(), AllRetrieveCount: 7, MvccTimestamp: 10,
@@ -282,7 +282,7 @@ func TestShardOrderByStreamEnforcesOutputQuotaBeforeTopK(t *testing.T) {
 		t.Run(fmt.Sprint(quota), func(t *testing.T) {
 			require.NoError(t, params.Save(key, fmt.Sprint(quota)))
 			_, batchErr := queryutil.NewDeduplicatePKOperator(quota, nil).Run(t.Context(), nil, []*internalpb.RetrieveResults{result})
-			stream, err := NewShardReduceStream(&internalpb.RetrieveRequest{
+			stream, err := NewShardReduceStream(t.Context(), &internalpb.RetrieveRequest{
 				Limit: 1, OrderByFields: []*planpb.OrderByField{{FieldId: 101, Ascending: true}},
 			}, nil, []ReduceStream{&queryTestStream{recv: []queryTestRecv{{chunk: result}}}}, 1)
 			require.NoError(t, err)

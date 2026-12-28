@@ -21,6 +21,7 @@ import (
 	"github.com/milvus-io/milvus/internal/types"
 	"github.com/milvus-io/milvus/internal/util/exprutil"
 	"github.com/milvus-io/milvus/internal/util/querymeter"
+	"github.com/milvus-io/milvus/internal/util/routing"
 	"github.com/milvus-io/milvus/internal/views/queryclient"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
@@ -38,6 +39,8 @@ import (
 type BaseDeleteTask = msgstream.DeleteMsg
 
 type DeleteTask struct {
+	writeRoute    *routing.WriteRoute
+	routeUpdateTS uint64
 	baseTask
 	Condition
 	ctx context.Context
@@ -48,7 +51,8 @@ type DeleteTask struct {
 	// channel
 	vChannels []vChan
 
-	idAllocator allocator.Interface
+	idAllocator  allocator.Interface
+	tsoAllocator tsoAllocator
 
 	// delete info
 	primaryKeys  *schemapb.IDs
@@ -119,6 +123,8 @@ func (dt *DeleteTask) PostExecute(ctx context.Context) error {
 }
 
 type DeleteRunner struct {
+	writeRoute      *routing.WriteRoute
+	routeUpdateTS   uint64
 	initRequestOnce sync.Once
 	req             *milvuspb.DeleteRequest
 	result          *milvuspb.MutationResult
@@ -263,6 +269,8 @@ func (dr *DeleteRunner) Init(ctx context.Context) error {
 		return ErrWithLog(log, "Failed to get collection info", err)
 	}
 
+	dr.writeRoute = colInfo.WriteRoute
+	dr.routeUpdateTS = colInfo.UpdateTimestamp
 	dr.schema = colInfo.Schema
 	if err := common.CheckNamespaceUnsupported(dr.req.Namespace); err != nil {
 		return err
@@ -277,7 +285,11 @@ func (dr *DeleteRunner) Init(ctx context.Context) error {
 	colTimezone := dql.GetColTimezone(colInfo)
 	// Count the user's filter before the rewriter changes it.
 	var exprFeatures featureusage.FeatureSet
-	visitorArgs := &planparserv2.ParserVisitorArgs{Timezone: colTimezone, OnParsedExpr: dql.ExprFeatureObserver(&exprFeatures)}
+	visitorArgs := &planparserv2.ParserVisitorArgs{
+		Timezone:                      colTimezone,
+		OnParsedExpr:                  dql.ExprFeatureObserver(&exprFeatures),
+		DisallowApproximateMembership: true,
+	}
 
 	parseDeletePlan := func(expr string) (*planpb.PlanNode, error) {
 		start := time.Now()
@@ -311,8 +323,7 @@ func (dr *DeleteRunner) Init(ctx context.Context) error {
 	// 20260707-bloom-filter-expression). Exact Roaring/MRB1 kinds are
 	// allowed; anything whose kind cannot be proven exact is rejected.
 	if planparserv2.PlanContainsMembershipFilterUnsafeForDelete(dr.plan) {
-		return merr.WrapErrAsInputError(merr.WrapErrParameterInvalidMsg(
-			"membership_match with an approximate bloom filter blob cannot be used in delete expressions"))
+		return merr.WrapErrAsInputError(planparserv2.ErrApproximateMembershipUnsafeForDelete())
 	}
 
 	// Set partitionIDs, could be empty if no partition name specified and no partition key
@@ -350,7 +361,7 @@ func (dr *DeleteRunner) Init(ctx context.Context) error {
 	}
 
 	// set vchannels from the collection info pinned above
-	dr.vChannels = colInfo.VChannels
+	dr.vChannels = dr.writeRoute.ChannelNames(colInfo.VChannels)
 
 	dr.result = &milvuspb.MutationResult{
 		Status: merr.Success(),
@@ -393,17 +404,20 @@ func (dr *DeleteRunner) produce(ctx context.Context, primaryKeys *schemapb.IDs, 
 	})
 
 	dt := &DeleteTask{
-		baseTask:     baseTask{MetaCache: dr.GetMetaCache()},
-		ctx:          ctx,
-		Condition:    NewTaskCondition(ctx),
-		req:          dr.req,
-		idAllocator:  dr.idAllocator,
-		schema:       dr.schema,
-		collectionID: dr.collectionID,
-		partitionID:  partitionID,
-		vChannels:    dr.vChannels,
-		primaryKeys:  primaryKeys,
-		dbID:         dr.dbID,
+		baseTask:      baseTask{MetaCache: dr.GetMetaCache()},
+		ctx:           ctx,
+		Condition:     NewTaskCondition(ctx),
+		req:           dr.req,
+		idAllocator:   dr.idAllocator,
+		tsoAllocator:  dr.tsoAllocatorIns,
+		schema:        dr.schema,
+		collectionID:  dr.collectionID,
+		partitionID:   partitionID,
+		vChannels:     dr.vChannels,
+		writeRoute:    dr.writeRoute,
+		routeUpdateTS: dr.routeUpdateTS,
+		primaryKeys:   primaryKeys,
+		dbID:          dr.dbID,
 	}
 	if err := dr.queue.Enqueue(dt); err != nil {
 		mlog.Error(ctx, "Failed to enqueue delete task: "+err.Error())

@@ -2,6 +2,9 @@ package snview
 
 import (
 	"math/rand/v2"
+	"slices"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -59,7 +62,7 @@ func TestHandoffRetrySelectsTargetWithinEligibility(t *testing.T) {
 	patch := mockey.Mock(rand.Float64).Return(.99).Build()
 	defer patch.UnPatch()
 	for _, bypass := range []bool{false, true, false} {
-		lease, err := h.AcquireUpViewForPlanning(t.Context(), shard.shardID, &schema, bypass)
+		lease, err := h.AcquireUpViewForPlanning(t.Context(), shard.shardID, &schema, PlanningOptions{BypassHandoff: bypass})
 		require.NoError(t, err)
 		want := old.View.QueryViewKey().QueryViewVersion
 		if bypass {
@@ -70,12 +73,12 @@ func TestHandoffRetrySelectsTargetWithinEligibility(t *testing.T) {
 		require.NotNil(t, target.handoff, "retry must not change the policy for other requests")
 	}
 	addHandoffView(t, h, 3, schema+1, load)
-	lease, err := h.AcquireUpViewForPlanning(t.Context(), shard.shardID, &schema, true)
+	lease, err := h.AcquireUpViewForPlanning(t.Context(), shard.shardID, &schema, PlanningOptions{BypassHandoff: true})
 	require.NoError(t, err)
 	require.EqualValues(t, 2, lease.Version.QueryVersion, "retry preserves exact schema")
 	lease.Release()
 	addHandoffView(t, h, 4, schema, load+1)
-	lease, err = h.AcquireUpViewForPlanning(t.Context(), shard.shardID, &schema, true)
+	lease, err = h.AcquireUpViewForPlanning(t.Context(), shard.shardID, &schema, PlanningOptions{BypassHandoff: true})
 	require.NoError(t, err)
 	require.EqualValues(t, 4, lease.Version.QueryVersion, "retry respects the greatest Up LoadInfoVersion")
 	lease.Release()
@@ -166,7 +169,7 @@ func TestHandoffTermination(t *testing.T) {
 			case "source down":
 				old.sm.OnCoordStateDelivered(qviews.QueryViewStateDown)
 			}
-			version, selected := shard.selectHandoffLocked(target.View.QueryViewKey().QueryViewVersion, target)
+			version, selected, _, _ := shard.selectHandoffLocked(target.View.QueryViewKey().QueryViewVersion, target, PlanningOptions{})
 			require.Same(t, target, selected)
 			require.Equal(t, int64(2), version.QueryVersion)
 			require.Nil(t, target.handoff)
@@ -240,14 +243,14 @@ func TestHandoffRecoveryNeverFallsBackToOlderLoadInfo(t *testing.T) {
 	old, ok := resources.getAcquired(qviews.NewQueryViewAtWorkNodeFromProto(views[0]).QueryViewKey())
 	require.True(t, ok)
 	old.OnReady()
-	lease, changed, err := shard.tryAcquireUpViewForSchema(t.Context(), nil, false)
+	lease, changed, err := shard.tryAcquireUpViewForSchema(t.Context(), nil, PlanningOptions{})
 	require.NoError(t, err)
 	require.Nil(t, lease)
 	require.NotNil(t, changed, "newer load config recovery must block older admission")
 	newest, ok := resources.getAcquired(qviews.NewQueryViewAtWorkNodeFromProto(views[1]).QueryViewKey())
 	require.True(t, ok)
 	newest.OnUnrecoverable()
-	lease, changed, err = shard.tryAcquireUpViewForSchema(t.Context(), nil, false)
+	lease, changed, err = shard.tryAcquireUpViewForSchema(t.Context(), nil, PlanningOptions{})
 	require.Error(t, err)
 	require.Nil(t, lease)
 	require.Nil(t, changed, "failed recovery cannot roll back the load boundary")
@@ -430,7 +433,17 @@ func TestHandoffPolicyHotUpdate(t *testing.T) {
 }
 
 func TestHandoffDataVisibility(t *testing.T) {
-	useLinearHandoff(t)
+	for _, policy := range []paramtable.HandoffPolicy{paramtable.HandoffPolicyLinear, paramtable.HandoffPolicyMirroringLinear} {
+		t.Run(string(policy), func(t *testing.T) {
+			useLinearHandoff(t)
+			require.NoError(t, paramtable.Get().Save(paramtable.Get().QueryViewCfg.HandoffPolicy.Key, string(policy)))
+			checkHandoffDataVisibility(t)
+		})
+	}
+}
+
+func checkHandoffDataVisibility(t *testing.T) {
+	t.Helper()
 	a := qviews.DataVersion{StreamingVersion: 7}
 	flush := qviews.DataVersion{StreamingVersion: 8}
 	imported := qviews.DataVersion{StreamingVersion: 7, CompactVersion: 1}
@@ -465,7 +478,7 @@ func TestHandoffDataVisibility(t *testing.T) {
 			patch := mockey.Mock(rand.Float64).Return(.99).Build()
 			defer patch.UnPatch()
 			for _, bypass := range []bool{false, true} {
-				lease, err := h.AcquireUpViewForPlanning(t.Context(), shard, nil, bypass)
+				lease, err := h.AcquireUpViewForPlanning(t.Context(), shard, nil, PlanningOptions{BypassHandoff: bypass})
 				require.NoError(t, err)
 				want := current
 				if tc.eligible && !bypass {
@@ -510,7 +523,7 @@ func TestHandoffRecoveryDataVisibility(t *testing.T) {
 			require.True(t, ok)
 			oldResource.OnReady()
 			for _, bypass := range []bool{false, true} {
-				lease, wait, err := shard.tryAcquireUpViewForSchema(t.Context(), nil, bypass)
+				lease, wait, err := shard.tryAcquireUpViewForSchema(t.Context(), nil, PlanningOptions{BypassHandoff: bypass})
 				require.NoError(t, err)
 				if tc.allowOld {
 					require.Nil(t, wait)
@@ -528,6 +541,205 @@ func TestHandoffRecoveryDataVisibility(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, qviews.FromProtoQueryViewVersion(newest.Version), lease.Version)
 			lease.Release()
+		})
+	}
+}
+
+func TestMirroringLinearRoundRobin(t *testing.T) {
+	for _, tc := range []struct {
+		ratio  float64
+		period int
+		hits   []int
+	}{
+		{.3, 10, []int{1, 5, 8}},
+		{.75, 4, []int{1, 3, 4}},
+		{1, 1, []int{1}},
+	} {
+		w := linearHandoff{mirrorRatio: tc.ratio}
+		for n := range 10000 {
+			if w.nextMirror() != slices.Contains(tc.hits, n%tc.period+1) {
+				t.Fatalf("unexpected mirror decision at plan %d for ratio %g", n+1, tc.ratio)
+			}
+		}
+	}
+}
+
+func TestMirroringLinearConcurrentPlanning(t *testing.T) {
+	useLinearHandoff(t)
+	require.NoError(t, paramtable.Get().Save(paramtable.Get().QueryViewCfg.HandoffPolicy.Key, "mirroringLinear"))
+	h, shard, old, _, _ := leasedUpView(t, time.Minute)
+	schema := old.sm.meta.GetSchemaVersion()
+	addHandoffView(t, h, 2, schema, old.sm.meta.GetLoadInfoVersion())
+	var wg sync.WaitGroup
+	var hits atomic.Int32
+	for range 201 {
+		wg.Go(func() {
+			lease, err := h.AcquireUpViewAtSchema(t.Context(), shard.shardID, schema)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			if lease.Mirror != nil {
+				hits.Add(1)
+			}
+			lease.Release()
+		})
+	}
+	wg.Wait()
+	require.EqualValues(t, 3, hits.Load())
+}
+
+func TestMirroringLinearPlanning(t *testing.T) {
+	useLinearHandoff(t)
+	cfg := &paramtable.Get().QueryViewCfg
+	require.NoError(t, paramtable.Get().Save(cfg.HandoffPolicy.Key, string(paramtable.HandoffPolicyMirroringLinear)))
+	h, shard, old, _, _ := leasedUpView(t, time.Minute)
+	schema, load := old.sm.meta.GetSchemaVersion(), old.sm.meta.GetLoadInfoVersion()
+	target := addHandoffView(t, h, 2, schema, load)
+	var sample float64
+	patch := mockey.Mock(rand.Float64).IncludeCurrentGoRoutine().To(func() float64 { return sample }).Build()
+	defer patch.UnPatch()
+	acquire := func(opts PlanningOptions) *QueryViewLease {
+		t.Helper()
+		lease, err := h.AcquireUpViewForPlanning(t.Context(), shard.shardID, &schema, opts)
+		require.NoError(t, err)
+		return lease
+	}
+	t.Run("primary only", func(t *testing.T) {
+		lease, err := h.AcquireUpViewForPlanning(t.Context(), shard.shardID, &schema, PlanningOptions{PrimaryOnly: true})
+		require.NoError(t, err)
+		defer lease.Release()
+		require.EqualValues(t, 1, lease.Version.QueryVersion)
+		require.Nil(t, lease.Mirror)
+		require.EqualValues(t, 1, old.queryRefs)
+		require.Zero(t, target.queryRefs)
+		require.True(t, target.leaseExpireAt.IsZero())
+	})
+	bypass := PlanningOptions{BypassHandoff: true}
+	lease := acquire(bypass)
+	require.EqualValues(t, 2, lease.Version.QueryVersion)
+	require.Nil(t, lease.Mirror)
+	lease.Release()
+	explicit, err := h.AcquireUpView(t.Context(), shard.shardID, target.View.QueryViewKey().QueryViewVersion)
+	require.NoError(t, err)
+	explicit.Release()
+	lease = acquire(PlanningOptions{})
+	require.EqualValues(t, 1, lease.Version.QueryVersion)
+	require.NotNil(t, lease.Mirror)
+	require.EqualValues(t, 2, lease.Mirror.Version.QueryVersion)
+	require.EqualValues(t, 1, old.queryRefs)
+	require.EqualValues(t, 1, target.queryRefs)
+	lease.Release()
+	lease.Release()
+	lease.Mirror.Release()
+	require.Zero(t, old.queryRefs)
+	require.Zero(t, target.queryRefs)
+	for i := 2; i <= 201; i++ {
+		if i == 101 {
+			lease = acquire(PlanningOptions{PrimaryOnly: true})
+			require.EqualValues(t, 1, lease.Version.QueryVersion)
+			require.Nil(t, lease.Mirror)
+			lease.Release()
+			acquire(bypass).Release()
+		}
+		lease = acquire(PlanningOptions{})
+		require.EqualValues(t, 1, lease.Version.QueryVersion)
+		require.Equal(t, i == 101 || i == 201, lease.Mirror != nil, "plan %d", i)
+		lease.Release()
+	}
+	for _, elapsed := range []time.Duration{time.Second, 45 * time.Second} {
+		started := time.Now().Add(-elapsed)
+		target.handoff.started = started
+		previous := target
+		duration := previous.handoff.totalDuration()
+		target = addHandoffView(t, h, previous.View.QueryViewKey().QueryViewVersion.QueryVersion+1, schema, load)
+		require.Nil(t, previous.handoff)
+		require.Equal(t, started, target.handoff.started)
+		require.Equal(t, duration, target.handoff.totalDuration())
+		require.Equal(t, old.View.QueryViewKey().QueryViewVersion, target.handoff.source)
+		if elapsed < target.handoff.mirrorDuration {
+			lease = acquire(PlanningOptions{})
+			require.NotNil(t, lease.Mirror)
+			require.Equal(t, target.View.QueryViewKey().QueryViewVersion, lease.Mirror.Version)
+			lease.Release()
+		}
+	}
+	require.Zero(t, patch.MockTimes(), "mirroring must not sample rand.Float64")
+	require.InDelta(t, .55, target.handoff.targetWeight(target.handoff.started.Add(45*time.Second)), 1e-12)
+	for _, opts := range []PlanningOptions{{}, {PrimaryOnly: true}} {
+		for _, v := range []float64{.5, .6} {
+			sample = v
+			lease = acquire(opts)
+			require.Nil(t, lease.Mirror)
+			require.Equal(t, sample < .55, lease.Version == target.View.QueryViewKey().QueryViewVersion)
+			lease.Release()
+		}
+	}
+	require.Equal(t, 4, patch.MockTimes())
+	previous := target
+	previous.handoff.started = time.Now().Add(-time.Minute)
+	target = addHandoffView(t, h, 5, schema, load)
+	require.Nil(t, previous.handoff)
+	require.Equal(t, previous.View.QueryViewKey().QueryViewVersion, target.handoff.source)
+	target.handoff.started = time.Now().Add(-time.Minute)
+	lease = acquire(PlanningOptions{})
+	require.Nil(t, lease.Mirror)
+	require.EqualValues(t, 5, lease.Version.QueryVersion)
+	require.Nil(t, target.handoff)
+	lease.Release()
+}
+
+func TestMirroringLinearConfigTransitions(t *testing.T) {
+	for _, tc := range []struct {
+		name, mirrorDuration, ratio, linearDuration, hot string
+		window, dual                                     bool
+	}{
+		{"mirror only", "30s", "1", "-1s", "", true, true},
+		{"negative mirror duration", "-1s", "1", "30s", "", true, false},
+		{"zero ratio", "30s", "0", "30s", "", true, false},
+		{"both disabled", "30s", "0", "0s", "", false, false},
+		{"bad ratio", "30s", "0.1x", "30s", "", false, false},
+		{"switch to linear", "30s", "1", "30s", "linear", true, false},
+		{"switch to immediate", "30s", "1", "30s", "immediate", false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			useLinearHandoff(t)
+			cfg := &paramtable.Get().QueryViewCfg
+			for key, value := range map[string]string{
+				cfg.HandoffPolicy.Key:                     "mirroringLinear",
+				cfg.MirroringLinearMirrorDuration.Key:     tc.mirrorDuration,
+				cfg.MirroringLinearMirrorRatio.Key:        tc.ratio,
+				cfg.MirroringLinearLinearDuration.Key:     tc.linearDuration,
+				cfg.MirroringLinearLinearInitialRatio.Key: "0.25",
+				// Changing linear.* must not affect mirroringLinear.
+				cfg.LinearHandoffDuration.Key:     "0s",
+				cfg.LinearHandoffInitialRatio.Key: "0.9",
+			} {
+				require.NoError(t, paramtable.Get().Save(key, value))
+				t.Cleanup(func() { paramtable.Get().Reset(key) })
+			}
+			h, shard, a, _, _ := leasedUpView(t, time.Minute)
+			target := addHandoffView(t, h, 2, a.sm.meta.GetSchemaVersion(), a.sm.meta.GetLoadInfoVersion())
+			if tc.window {
+				require.NotNil(t, target.handoff)
+				require.InDelta(t, .25, target.handoff.initial, 1e-12)
+			}
+			if tc.hot != "" {
+				require.NoError(t, paramtable.Get().Save(cfg.HandoffPolicy.Key, tc.hot))
+			}
+			lease, err := h.AcquireLatestUpView(t.Context(), shard.shardID)
+			require.NoError(t, err)
+			require.Equal(t, tc.window, target.handoff != nil)
+			require.Equal(t, tc.dual, lease.Mirror != nil)
+			lease.Release()
+			if tc.hot == "linear" {
+				require.Zero(t, target.handoff.mirrorDuration)
+				require.NoError(t, paramtable.Get().Save(cfg.HandoffPolicy.Key, "mirroringLinear"))
+				lease, err = h.AcquireLatestUpView(t.Context(), shard.shardID)
+				require.NoError(t, err)
+				require.Nil(t, lease.Mirror)
+				lease.Release()
+			}
 		})
 	}
 }

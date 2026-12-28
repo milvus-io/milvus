@@ -3,6 +3,7 @@ package growingruntime
 import (
 	"math"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/apache/arrow/go/v17/arrow"
@@ -281,4 +282,113 @@ func TestGrowingRecoveryMetersManifestAndUncheckpointedWAL(t *testing.T) {
 			require.Zero(t, usage.GetValidityBits()[103])
 		})
 	}
+}
+
+func TestGrowingRecoveryMetersTextLobTotalBytes(t *testing.T) {
+	initSegcoreForRuntimeTest(t)
+	dir := t.TempDir()
+	params := paramtable.Get()
+	oldType := params.CommonCfg.StorageType.SwapTempValue("local")
+	defer params.CommonCfg.StorageType.SwapTempValue(oldType)
+	oldPath := params.LocalStorageCfg.Path.SwapTempValue(dir)
+	defer params.LocalStorageCfg.Path.SwapTempValue(oldPath)
+	require.NoError(t, initcore.InitLocalArrowFileSystem(dir))
+
+	partitionBase := filepath.Join(dir, "insert_log/1/10")
+	base := filepath.Join(partitionBase, "2000")
+	config := &indexpb.StorageConfig{StorageType: "local", RootPath: dir}
+	arrowSchema := arrow.NewSchema([]arrow.Field{
+		{Name: "100", Type: arrow.PrimitiveTypes.Int64, Metadata: arrow.MetadataFrom(map[string]string{packed.ArrowFieldIdMetadataKey: "100"})},
+		{Name: "101", Type: arrow.BinaryTypes.String, Nullable: true, Metadata: arrow.MetadataFrom(map[string]string{packed.ArrowFieldIdMetadataKey: "101"})},
+	}, nil)
+	writer, err := packed.NewFFISegmentWriter(arrowSchema, &packed.SegmentWriterConfig{
+		SegmentPath: base,
+		TextColumns: []packed.TextColumnConfig{{
+			FieldID:         101,
+			LobBasePath:     filepath.Join(partitionBase, "lobs", "101"),
+			InlineThreshold: 24,
+		}},
+		ColumnGroups: []storagecommon.ColumnGroup{{Columns: []int{0, 1}, GroupID: storagecommon.DefaultShortColumnGroupID}},
+	}, config, nil)
+	require.NoError(t, err)
+	builder := array.NewRecordBuilder(memory.DefaultAllocator, arrowSchema)
+	defer builder.Release()
+	builder.Field(0).(*array.Int64Builder).AppendValues([]int64{1, 2}, nil)
+	builder.Field(1).(*array.StringBuilder).AppendValues([]string{"inline", strings.Repeat("x", 1024)}, []bool{true, true})
+	record := builder.NewRecord()
+	defer record.Release()
+	require.NoError(t, writer.Write(record))
+	out, err := writer.Close()
+	require.NoError(t, err)
+	defer out.Destroy()
+
+	manifestPath, err := packed.CommitManifestUpdates(packed.MarshalManifestPath(base, packed.ManifestEarliest), config,
+		&packed.ManifestUpdates{NewFiles: out})
+	require.NoError(t, err)
+
+	lobs, err := packed.GetManifestLobFiles(manifestPath, config)
+	require.NoError(t, err)
+	require.Len(t, lobs, 1)
+	require.Greater(t, lobs[0].TotalBytes, int64(0))
+
+	schema := &schemapb.CollectionSchema{Name: "growing_text_lob_read_bytes", Fields: []*schemapb.FieldSchema{
+		{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+		{FieldID: 101, Name: "text", DataType: schemapb.DataType_Text, Nullable: true},
+	}}
+	loadManifest, err := packed.OpenLoadManifest(t.Context(), manifestPath, config)
+	require.NoError(t, err)
+	expectedSizes, complete := loadManifest.FieldUncompressedSizes(schema, 2)
+	loadManifest.Close()
+	require.True(t, complete)
+	require.Greater(t, expectedSizes[101], uint64(lobs[0].TotalBytes))
+
+	legacyPath, err := packed.AddLobFilesToTransaction(manifestPath, config, []packed.LobFileInfo{{
+		Path:          filepath.Join(partitionBase, "lobs", "101", "_data", "legacy.vortex"),
+		FieldID:       101,
+		TotalRows:     1,
+		ValidRows:     1,
+		FileSizeBytes: 256,
+		TotalBytes:    0,
+	}})
+	require.NoError(t, err)
+
+	collection, err := segcore.CreateCCollection(&segcore.CreateCCollectionRequest{CollectionID: 1, Schema: schema})
+	require.NoError(t, err)
+	defer collection.Release()
+
+	const checkpoint = 10
+	recoverView := func(t *testing.T, path string) segments.Segment {
+		t.Helper()
+		visible := walview.VisibleSegment{
+			SegmentID: 2000, PartitionID: 10, Schema: schema,
+			Assignment: &streamingpb.SegmentAssignmentMeta{
+				CollectionId: 1, CheckpointTimeTick: checkpoint,
+				Stat: &streamingpb.SegmentAssignmentStat{ModifiedRows: 2},
+			},
+			Data: walview.SegmentSnapshotData{
+				PersistedStorage: &streamingpb.L1SegmentPersistedStorage{ManifestPath: path},
+				InsertMessages:   []message.ImmutableMessage{newTestAssignedInsertMessage(t, "v1", 2000, checkpoint)},
+			},
+		}
+		restored, err := newGrowingSegmentFromVisible(t.Context(), collection, visible)
+		require.NoError(t, err)
+		t.Cleanup(restored.release)
+		read, ok := restored.csegment()
+		require.True(t, ok)
+		return segments.NewGrowingSegmentForViewQuery(segments.ViewQueryGrowingSegmentInfo{
+			CollectionID: 1, PartitionID: 10, VChannel: "v1",
+		}, read)
+	}
+
+	view := recoverView(t, manifestPath)
+	usage, err := segments.CollectPlannedReadUsage(t.Context(), []segments.Segment{view}, []int64{101})
+	require.NoError(t, err)
+	require.Equal(t, expectedSizes[101], usage.GetDataBytes())
+
+	legacyView := recoverView(t, legacyPath)
+	_, err = segments.CollectPlannedReadUsage(t.Context(), []segments.Segment{legacyView}, []int64{101})
+	require.ErrorIs(t, err, merr.ErrServiceInternal)
+	usage, err = segments.CollectPlannedReadUsage(t.Context(), []segments.Segment{legacyView}, []int64{100})
+	require.NoError(t, err)
+	require.Equal(t, expectedSizes[100], usage.GetDataBytes())
 }

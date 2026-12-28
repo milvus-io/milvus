@@ -41,14 +41,14 @@ func TestOrderedReduceStreamElementIteratorBoundary(t *testing.T) {
 		last.Status = merr.Success()
 		sibling := makeElementLevelResult([]int64{2, 100}, []int64{10, 10}, [][]int32{{0}, {0}})
 		sibling.Status = merr.Success()
-		shard, err := NewShardReduceStream(request, nil, []ReduceStream{
+		shard, err := NewShardReduceStream(t.Context(), request, nil, []ReduceStream{
 			&queryTestStream{recv: []queryTestRecv{{chunk: first}, {chunk: last}}},
 			&queryTestStream{recv: []queryTestRecv{{chunk: sibling}}},
 		}, 1)
 		require.NoError(t, err)
 		other := makeElementLevelResult([]int64{4}, []int64{10}, [][]int32{{0}})
 		other.Status = merr.Success()
-		stream, err := NewReduceStream(request, nil, []ReduceStream{
+		stream, err := NewReduceStream(t.Context(), request, nil, []ReduceStream{
 			shard, &queryTestStream{recv: []queryTestRecv{{chunk: other}}},
 		}, 1)
 		require.NoError(t, err)
@@ -108,9 +108,9 @@ func TestOrderedReduceStreamIteratorDrainParity(t *testing.T) {
 						request := &internalpb.RetrieveRequest{IsIterator: mode != reduce.IReduceNoOrder, ReduceType: int32(mode), Limit: tc.limit}
 						var stream ReduceStream
 						if shardLocal {
-							stream, err = NewShardReduceStream(request, nil, children, chunkBytes)
+							stream, err = NewShardReduceStream(t.Context(), request, nil, children, chunkBytes)
 						} else {
-							stream, err = NewReduceStream(request, nil, children, chunkBytes)
+							stream, err = NewReduceStream(t.Context(), request, nil, children, chunkBytes)
 						}
 						require.NoError(t, err)
 						defer stream.Close()
@@ -169,7 +169,7 @@ func TestShardReduceStreamTimestampTieAtIteratorBoundary(t *testing.T) {
 								}
 								children[i] = child
 							}
-							stream, err := NewShardReduceStream(&internalpb.RetrieveRequest{IsIterator: mode != reduce.IReduceNoOrder, ReduceType: int32(mode), Limit: 10}, nil, children, chunkBytes)
+							stream, err := NewShardReduceStream(t.Context(), &internalpb.RetrieveRequest{IsIterator: mode != reduce.IReduceNoOrder, ReduceType: int32(mode), Limit: 10}, nil, children, chunkBytes)
 							require.NoError(t, err)
 							defer stream.Close()
 							var ids, gotTimestamps, values []int64
@@ -209,7 +209,7 @@ func TestShardReduceStreamTimestampTieStringPK(t *testing.T) {
 	batch, err := queryutil.NewReduceByPKWithTimestampOperator(reduce.IReduceInOrder, 0, 10, nil).Run(t.Context(), nil, inputs)
 	require.NoError(t, err)
 	children := []ReduceStream{&queryTestStream{recv: []queryTestRecv{{chunk: older}}}, &queryTestStream{recv: []queryTestRecv{{chunk: newer}}}}
-	stream, err := NewShardReduceStream(&internalpb.RetrieveRequest{IsIterator: true, ReduceType: int32(reduce.IReduceInOrder), Limit: 10}, nil, children, 1<<20)
+	stream, err := NewShardReduceStream(t.Context(), &internalpb.RetrieveRequest{IsIterator: true, ReduceType: int32(reduce.IReduceInOrder), Limit: 10}, nil, children, 1<<20)
 	require.NoError(t, err)
 	defer stream.Close()
 	chunk, err := stream.Recv()
@@ -233,7 +233,7 @@ func TestShardReduceStreamTimestampTieThreeChildren(t *testing.T) {
 			}
 			batch, err := queryutil.NewReduceByPKWithTimestampOperator(mode, 0, 10, nil).Run(t.Context(), nil, inputs)
 			require.NoError(t, err)
-			stream, err := NewShardReduceStream(&internalpb.RetrieveRequest{IsIterator: mode != reduce.IReduceNoOrder, ReduceType: int32(mode), Limit: 10}, nil, children, 1<<20)
+			stream, err := NewShardReduceStream(t.Context(), &internalpb.RetrieveRequest{IsIterator: mode != reduce.IReduceNoOrder, ReduceType: int32(mode), Limit: 10}, nil, children, 1<<20)
 			require.NoError(t, err)
 			defer stream.Close()
 			chunk, err := stream.Recv()
@@ -251,7 +251,7 @@ func TestOrderedReduceStreamPropagatesIteratorBoundaryBeforeEOF(t *testing.T) {
 				first := newQueryTestChunk([]int64{1}, []int64{10})
 				first.HasMoreResult = true
 				request := &internalpb.RetrieveRequest{IsIterator: true, ReduceType: int32(mode), Limit: 10}
-				shard, err := NewShardReduceStream(request, nil, []ReduceStream{
+				shard, err := NewShardReduceStream(t.Context(), request, nil, []ReduceStream{
 					&queryTestStream{recv: []queryTestRecv{
 						{chunk: first},
 						{chunk: newQueryTestChunk([]int64{3}, []int64{30})},
@@ -259,11 +259,11 @@ func TestOrderedReduceStreamPropagatesIteratorBoundaryBeforeEOF(t *testing.T) {
 					&queryTestStream{recv: []queryTestRecv{{chunk: newQueryTestChunk([]int64{2, 100}, []int64{20, 1000})}}},
 				}, 1)
 				require.NoError(t, err)
-				otherShard, err := NewShardReduceStream(request, nil, []ReduceStream{
+				otherShard, err := NewShardReduceStream(t.Context(), request, nil, []ReduceStream{
 					&queryTestStream{recv: []queryTestRecv{{chunk: newQueryTestChunk([]int64{4, 200}, []int64{40, 2000})}}},
 				}, 1)
 				require.NoError(t, err)
-				stream, err := NewReduceStream(request, nil, []ReduceStream{shard, otherShard}, chunkBytes)
+				stream, err := NewReduceStream(t.Context(), request, nil, []ReduceStream{shard, otherShard}, chunkBytes)
 				require.NoError(t, err)
 				defer stream.Close()
 				chunk, err := stream.Recv()
@@ -287,7 +287,7 @@ func TestOrderedReduceStreamPropagatesIteratorBoundaryBeforeEOF(t *testing.T) {
 }
 
 func TestOrderedReduceStreamStopsOnMetadataOnlyIncompleteChild(t *testing.T) {
-	stream, err := NewReduceStream(&internalpb.RetrieveRequest{
+	stream, err := NewReduceStream(t.Context(), &internalpb.RetrieveRequest{
 		IsIterator: true, ReduceType: int32(reduce.IReduceInOrder), Limit: 10,
 	}, nil, []ReduceStream{
 		&queryTestStream{recv: []queryTestRecv{{chunk: &internalpb.RetrieveResults{HasMoreResult: true}}}},

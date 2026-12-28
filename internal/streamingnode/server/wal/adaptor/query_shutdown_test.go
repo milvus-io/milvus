@@ -14,6 +14,7 @@ import (
 	"github.com/milvus-io/milvus/internal/metastore/kv/streamingnode"
 	"github.com/milvus-io/milvus/internal/mocks/streamingnode/server/wal/interceptors/shard/mock_shards"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/resource"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/replica"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/snview"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
@@ -126,6 +127,7 @@ func newQueryShutdownTestWAL(
 	owner := roWAL
 	if replicated {
 		w.readSide = adaptImplsToROWAL(newFirstTimeTickWALImpls(nil), func() {})
+		w.readSide.replicaBuffer = replica.NewBuffer(0, replica.WithCacheEnabled(false))
 		owner = w.readSide
 	}
 	w.queryViewHandler = snview.RecoverPChannelSNQueryViewHandler(
@@ -159,11 +161,11 @@ func testWALCloseWakesRecoveryWaiters(t *testing.T, replicated bool) {
 
 		entered := make(chan struct{})
 		var enterOnce sync.Once
-		var orig func(*snview.SNQueryViewHandler, context.Context, qviews.ShardID, *int32, bool) (*snview.QueryViewLease, error)
+		var orig func(*snview.SNQueryViewHandler, context.Context, qviews.ShardID, *int32, snview.PlanningOptions) (*snview.QueryViewLease, error)
 		mockey.Mock((*snview.SNQueryViewHandler).AcquireUpViewForPlanning).Origin(&orig).To(
-			func(h *snview.SNQueryViewHandler, ctx context.Context, shardID qviews.ShardID, schema *int32, bypassHandoff bool) (*snview.QueryViewLease, error) {
+			func(h *snview.SNQueryViewHandler, ctx context.Context, shardID qviews.ShardID, schema *int32, opts snview.PlanningOptions) (*snview.QueryViewLease, error) {
 				enterOnce.Do(func() { close(entered) })
-				lease, err := orig(h, ctx, shardID, schema, bypassHandoff)
+				lease, err := orig(h, ctx, shardID, schema, opts)
 				acquireExited.Store(true)
 				return lease, err
 			},
@@ -254,11 +256,11 @@ func TestWALCloseArmsForceCancelBeforeWaitingForShardLocks(t *testing.T) {
 
 		entered := make(chan struct{})
 		var enterOnce sync.Once
-		var orig func(*snview.SNQueryViewHandler, context.Context, qviews.ShardID, *int32, bool) (*snview.QueryViewLease, error)
+		var orig func(*snview.SNQueryViewHandler, context.Context, qviews.ShardID, *int32, snview.PlanningOptions) (*snview.QueryViewLease, error)
 		mockey.Mock((*snview.SNQueryViewHandler).AcquireUpViewForPlanning).Origin(&orig).To(
-			func(h *snview.SNQueryViewHandler, ctx context.Context, shardID qviews.ShardID, schema *int32, bypassHandoff bool) (*snview.QueryViewLease, error) {
+			func(h *snview.SNQueryViewHandler, ctx context.Context, shardID qviews.ShardID, schema *int32, opts snview.PlanningOptions) (*snview.QueryViewLease, error) {
 				enterOnce.Do(func() { close(entered) })
-				return orig(h, ctx, shardID, schema, bypassHandoff)
+				return orig(h, ctx, shardID, schema, opts)
 			},
 		).Build()
 

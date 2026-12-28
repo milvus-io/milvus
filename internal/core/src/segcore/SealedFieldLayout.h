@@ -135,6 +135,12 @@ class SealedFieldLayout {
                                      schema_->ShouldLoadRawField(id));
     }
     bool
+    NeedsManifestKeyRetriever() const {
+        // A milvus-table snapshot can reference another collection's files.
+        return schema_->has_encryption_zone() ||
+               schema_->is_milvus_table_external_collection();
+    }
+    bool
     is_external_collection() const {
         return schema_->is_external_collection();
     }
@@ -157,6 +163,18 @@ class SealedFieldLayout {
         }
         return has_field(id) ? schema_->WarmupPolicy(id, vector, index)
                              : schema_->CollectionWarmupPolicy(vector, index);
+    }
+    bool
+    SameVortexLoadPolicy(FieldId id, const SealedFieldLayout& other) const {
+        // A physical Vortex group can fall back to Raw. Until the loader
+        // resolves usable indexes, either vector warmup policy may apply.
+        const bool vector = has_field(id) && (*schema_)[id].is_vector();
+        return MmapEnabled(id) == other.MmapEnabled(id) &&
+               WarmupPolicy(id, vector, false) ==
+                   other.WarmupPolicy(id, vector, false) &&
+               (!vector || (ShouldPreload(id) == other.ShouldPreload(id) &&
+                            CollectionWarmupPolicy(true, true) ==
+                                other.CollectionWarmupPolicy(true, true)));
     }
     bool
     HasManifestBinding(FieldId id) const {
@@ -333,6 +351,7 @@ class SealedFieldLayout {
         }
         schema->UpdateLoadFields(fields);
         schema->set_schema_version(get_schema_version());
+        schema->set_has_encryption_zone(schema_->has_encryption_zone());
         schema->set_external_source(get_external_source());
         schema->set_external_spec(get_external_spec());
         return schema;

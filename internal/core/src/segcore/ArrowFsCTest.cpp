@@ -71,14 +71,14 @@ TEST(ArrowFileSystem,
     auto restore =
         folly::makeGuard([previous] { InitS3CrtQueueSizes(previous); });
     const auto filesystem_properties = singleton.GetProperties();
-    auto status = InitS3CrtQueueSizes(250);
+    auto status = InitS3CrtQueueSizes(180);
     ASSERT_EQ(status.error_code, 0);
     EXPECT_EQ(singleton.GetProperties(), filesystem_properties);
     CStorageConfig job = {};
     auto properties = MakeInternalPropertiesFromStorageConfig(job);
     EXPECT_EQ(milvus_storage::api::GetValueNoError<uint32_t>(
                   properties, PROPERTY_FS_S3_CRT_QUEUE_SIZES),
-              250);
+              180);
     job.crt_queue_sizes = 125;
     properties = MakeInternalPropertiesFromStorageConfig(job);
     EXPECT_EQ(milvus_storage::api::GetValueNoError<uint32_t>(

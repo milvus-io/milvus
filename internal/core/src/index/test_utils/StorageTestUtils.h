@@ -22,12 +22,15 @@
 
 namespace milvus::index::test {
 
-// Use the real packed load transaction to inspect the cell's resource charge.
-template <typename Loader, typename... Types>
+// Run the real packed load transaction of `Loader`, finishing it with `finish`.
+// Mmap files go to `mmap_dir`, or to the system temporary directory.
+template <typename Loader, typename Finish>
 auto
-OpenV3Storage(const ReaderBackend& backend,
-              const TestArtifactData& artifact,
-              const BackendCaseMetadata& metadata = {}) {
+OpenV3StorageWith(const ReaderBackend& backend,
+                  const TestArtifactData& artifact,
+                  const BackendCaseMetadata& metadata,
+                  const std::string& mmap_dir,
+                  Finish finish) {
     auto input = std::make_shared<storage::RemoteInputStream>(
         std::make_shared<arrow::io::BufferReader>(
             MakePackedArtifactBuffer(artifact)));
@@ -36,14 +39,31 @@ OpenV3Storage(const ReaderBackend& backend,
     storage::LoadOptions options;
     options.enable_mmap = backend.MmapRequested();
     if (options.enable_mmap) {
-        options.mmap_dir_path = std::filesystem::temp_directory_path().string();
+        options.mmap_dir_path =
+            mmap_dir.empty() ? std::filesystem::temp_directory_path().string()
+                             : mmap_dir;
     }
     options.params = backend.LoadParams(metadata);
-    const auto finish = LoaderTestAccess::StorageFinisher<Loader, Types...>();
     using Result = decltype(folly::coro::blockingWait(
         finish(std::declval<IndexLoadPlan&>(), options, false)));
     return folly::coro::blockingWait(RunPackedIndexLoad<Result>(
         source, options, &LoaderTestAccess::Plan<Loader>, finish, nullptr));
+}
+
+// Use the real packed load transaction to inspect the cell's resource charge.
+// Mmap files go to `mmap_dir`, or to the system temporary directory.
+template <typename Loader, typename... Types>
+auto
+OpenV3Storage(const ReaderBackend& backend,
+              const TestArtifactData& artifact,
+              const BackendCaseMetadata& metadata = {},
+              const std::string& mmap_dir = {}) {
+    return OpenV3StorageWith<Loader>(
+        backend,
+        artifact,
+        metadata,
+        mmap_dir,
+        LoaderTestAccess::StorageFinisher<Loader, Types...>());
 }
 
 }  // namespace milvus::index::test

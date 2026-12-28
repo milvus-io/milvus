@@ -36,8 +36,8 @@
 //
 // The handover cycle, which the caller drives:
 //
-//	gen := RotateIncrement()               // freeze the active generation
-//	flushed := StageFrozen(gen)          // write it out, staged by sst.ID
+//	gen := RotateGeneration()              // freeze the active generation
+//	flushed := StageFrozen(gen)            // write it out, staged by sst.ID
 //	... upload, commit the manifest ...
 //	InstallCommitted(tables, retire: gen)  // swap in, retire the frozen one
 //
@@ -96,7 +96,7 @@ type Mutation struct {
 //
 // One generation from freeze to retirement:
 //
-//	         RotateIncrement
+//	         RotateGeneration
 //	active ─────────────────▶ frozen        still in the read path
 //	                            │
 //	                            │ StageFrozen
@@ -115,10 +115,10 @@ type Mutation struct {
 // A frozen generation leaves the read path only when it retires, and by then
 // the committed set covers its data, so a read never loses a key.
 type Lifecycle interface {
-	// RotateIncrement freezes the active generation and starts a new one. The
+	// RotateGeneration freezes the active generation and starts a new one. The
 	// frozen one stays in the read path, so nothing becomes unreachable and
 	// writes are never paused. It returns the frozen generation.
-	RotateIncrement(ctx context.Context) (Generation, error)
+	RotateGeneration(ctx context.Context) (Generation, error)
 
 	// StageFrozen merges a frozen generation into SSTs and stages them
 	// outside it, named by sst.ID. Each key keeps only its newest value, and
@@ -168,6 +168,17 @@ type Lifecycle interface {
 	// as frozen and the caller drops it again.
 	DropFrozen(ctx context.Context, gens ...Generation) error
 
+	// Reset empties the engine: it starts a new empty active generation,
+	// retires the old active generation and every frozen generation, and
+	// clears the committed set, in one step under the structural lock. A
+	// lookup before it sees the old state, a lookup after it sees an empty
+	// engine. A StageFrozen, InstallCommitted or DropFrozen that names a
+	// generation that Reset retired returns ErrNotFrozen. Reset does no
+	// network IO; it waits for a running structural operation (local disk IO).
+	// A generation that fails to retire is out of the read path either way,
+	// and the next Open removes what is left of it.
+	Reset(ctx context.Context) error
+
 	// Stats snapshots the engine's shape, for triggering policies and metrics.
 	Stats() Stats
 
@@ -181,7 +192,7 @@ type Lifecycle interface {
 // TODO: the handover driver belongs to the snapshot component, not to this
 // package. One handover of a vchannel is:
 //
-//  1. RotateIncrement freezes the active generation.
+//  1. RotateGeneration freezes the active generation.
 //  2. StageFrozen writes each frozen generation out and stages its tables,
 //     newest generation first. This includes generations that an earlier
 //     failed or interrupted handover left behind.

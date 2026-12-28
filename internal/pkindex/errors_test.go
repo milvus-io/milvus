@@ -38,7 +38,7 @@ func TestToMerrPassesMerrThrough(t *testing.T) {
 func TestToMerrCategories(t *testing.T) {
 	// the context each call site adds must survive the translation, because at
 	// a gRPC boundary the message is all the caller gets
-	const context = "increment-7/000123.sst"
+	const context = "gen-7/000123.sst"
 
 	for _, tc := range []struct {
 		name     string

@@ -890,8 +890,8 @@ Unbounded channel-wide maps are not acceptable. Reuse the single existing
 `dataNode.import.readDeleteBufferSizeInMB` parameter as the accounted delete-map
 budget for the new typed snapshot reader, increasing its default from 16 to
 128 MiB. Do not add a snapshot-specific capacity parameter. The existing legacy
-L0 slot estimate also consumes this parameter; legacy L0 readers continue to
-use `readBufferSizeInMB` for their row/delete batches.
+L0 slot estimate also consumes this parameter; legacy L0 readers share
+the [task I/O basis](20261209-datanode-io-optimization.md) across files.
 Account unique PK storage, owned VarChar bytes, timestamps, and a conservative
 map overhead before admitting a new key. Replacing an existing timestamp does
 not charge another key. Version 5-8 tasks flush a full batch before inserting

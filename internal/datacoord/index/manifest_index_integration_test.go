@@ -30,6 +30,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/metacache"
+	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/internal/storage"
@@ -175,12 +176,12 @@ func TestSegmentIndexPersistedToEtcdWhenManifestWritesOff(t *testing.T) {
 	store := meta.NewFakeManifestStore(t)
 	ctx := context.TODO()
 
-	catalog := datacoord.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+	catalog := datacoord.NewCatalog(meta.NewMetaMemoryKV(), "")
 	m, mDomains := BootMetaForRestart(t, catalog, meta.RestartCollID)
 	SeedRestartFixture(t, m, mDomains.IndexMeta)
 	assert.Empty(t, store.Revisions, "the index task must not publish a manifest revision while the switch is off")
 
-	persisted, err := catalog.ListSegmentIndexes(ctx, meta.RestartCollID)
+	persisted, err := metastore.ListSegmentIndexes(ctx, catalog, meta.RestartCollID)
 	require.NoError(t, err)
 	require.Len(t, persisted, 1)
 	assert.EqualValues(t, meta.RestartBuildID, persisted[0].BuildID)
@@ -210,7 +211,7 @@ func TestCommitSegmentManifestTakesKeyLockBeforeSegmentLock(t *testing.T) {
 	meta.NewFakeManifestStore(t)
 	ctx := context.TODO()
 
-	catalog := datacoord.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+	catalog := datacoord.NewCatalog(meta.NewMetaMemoryKV(), "")
 	m, mDomains := BootMetaForRestart(t, catalog, meta.RestartCollID)
 	SeedRestartTask(t, m, mDomains.IndexMeta)
 
@@ -359,7 +360,7 @@ func TestPublishIndexToManifestDeclinesDroppedIndexDefinition(t *testing.T) {
 	store := meta.NewFakeManifestStore(t)
 	ctx := context.TODO()
 
-	catalog := datacoord.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+	catalog := datacoord.NewCatalog(meta.NewMetaMemoryKV(), "")
 	m, mDomains := BootMetaForRestart(t, catalog, meta.RestartCollID)
 	seedUnpublishedBuild(t, m, mDomains.IndexMeta, "vec_idx")
 
@@ -401,7 +402,7 @@ func TestPublishIndexToManifestRejectsUnusableEntry(t *testing.T) {
 	meta.WithSegmentIndexManifestWrites(t, true)
 	store := meta.NewFakeManifestStore(t)
 
-	catalog := datacoord.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+	catalog := datacoord.NewCatalog(meta.NewMetaMemoryKV(), "")
 	m, mDomains := BootMetaForRestart(t, catalog, meta.RestartCollID)
 	// A definition with an empty name: IsIndexExist passes, but the entry
 	// built from it is one every manifest reader rejects.
@@ -431,7 +432,7 @@ func TestPublishIndexToManifestDeclinedForOffModeTask(t *testing.T) {
 	store := meta.NewFakeManifestStore(t)
 	ctx := context.TODO()
 
-	catalog := datacoord.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+	catalog := datacoord.NewCatalog(meta.NewMetaMemoryKV(), "")
 	m, mDomains := BootMetaForRestart(t, catalog, meta.RestartCollID)
 	seedUnpublishedBuild(t, m, mDomains.IndexMeta, "vec_idx")
 
@@ -452,7 +453,7 @@ func TestPublishIndexToManifestDeclinedForOffModeTask(t *testing.T) {
 	require.NoError(t, it.SetJobInfo(result))
 
 	assert.Empty(t, store.Revisions, "off means no manifest revision, not a declined-then-retried one")
-	persisted, err := catalog.ListSegmentIndexes(ctx, meta.RestartCollID)
+	persisted, err := metastore.ListSegmentIndexes(ctx, catalog, meta.RestartCollID)
 	require.NoError(t, err)
 	require.Len(t, persisted, 1, "the record must take the legacy etcd path")
 	assert.Equal(t, commonpb.IndexState_Finished, persisted[0].IndexState)
@@ -503,7 +504,7 @@ func TestIndexPublicationModeSurvivesSwitchAndRestart(t *testing.T) {
 				meta.WithSegmentIndexManifestWrites(t, manifestMode)
 				store := meta.NewFakeManifestStore(t)
 				ctx := context.TODO()
-				catalog := datacoord.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+				catalog := datacoord.NewCatalog(meta.NewMetaMemoryKV(), "")
 				m, mDomains := BootMetaForRestart(t, catalog, meta.RestartCollID)
 				SeedRestartTask(t, m, mDomains.IndexMeta)
 				segIdx, ok := mDomains.IndexMeta.GetIndexJob(meta.RestartBuildID)
@@ -518,7 +519,7 @@ func TestIndexPublicationModeSurvivesSwitchAndRestart(t *testing.T) {
 					m, mDomains = BootMetaForRestart(t, catalog, meta.RestartCollID)
 				}
 				PublishRestartTask(t, m, mDomains.IndexMeta)
-				persisted, err := catalog.ListSegmentIndexes(ctx, meta.RestartCollID)
+				persisted, err := metastore.ListSegmentIndexes(ctx, catalog, meta.RestartCollID)
 				require.NoError(t, err)
 				segment := m.GetSegment(ctx, meta.RestartSegID)
 				if manifestMode {
@@ -564,7 +565,7 @@ func TestIndexPublicationModeRejectsWorkerLayoutChange(t *testing.T) {
 			meta.WithSegmentIndexManifestWrites(t, manifestMode)
 			store := meta.NewFakeManifestStore(t)
 			ctx := context.TODO()
-			catalog := datacoord.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+			catalog := datacoord.NewCatalog(meta.NewMetaMemoryKV(), "")
 			m, mDomains := BootMetaForRestart(t, catalog, meta.RestartCollID)
 			SeedRestartTask(t, m, mDomains.IndexMeta)
 			segIdx, ok := mDomains.IndexMeta.GetIndexJob(meta.RestartBuildID)
@@ -582,7 +583,7 @@ func TestIndexPublicationModeRejectsWorkerLayoutChange(t *testing.T) {
 			}))
 			require.Empty(t, store.Revisions)
 			require.Equal(t, originalManifest, m.GetSegment(ctx, meta.RestartSegID).GetManifestPath())
-			persisted, err := catalog.ListSegmentIndexes(ctx, meta.RestartCollID)
+			persisted, err := metastore.ListSegmentIndexes(ctx, catalog, meta.RestartCollID)
 			require.NoError(t, err)
 			require.Len(t, persisted, 1)
 			require.Equal(t, commonpb.IndexState_InProgress, persisted[0].IndexState)

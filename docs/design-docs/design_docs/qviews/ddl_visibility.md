@@ -94,6 +94,12 @@ GrowingRuntime does not implement their time-based visibility effects. The
 local Summary-backed adaptor supports SN Delete bootstrap; remote QN delivery
 is still outside this extraction.
 
+Both operations request [SYNC_UP](../wal/broadcast_ack_module.md#truncate-and-partition-drop).
+Business ACKs record the per-shard cuts after prefix flush. Truncate has no
+AckOnce callback. Compaction checks the broadcaster for active truncates.
+Both operations retire data in CChannel-ordered AckAll without a pre-cut
+DataView pin.
+
 Truncate's callback calls `resource.Resource().Refresh` directly. The package-level
 accessor in `internal/views/coord/resource` exposes the Coordinator's shared
 QueryView infrastructure without forwarding through QueryCoord RPCs. DataCoord
@@ -153,8 +159,9 @@ After the marker, retries must not reapply Segment results or invalidate indexes
 
 The worker then publishes the external source/spec through RootCoord, reconciles
 the committed DataView, and uses Coordinator's shared QueryView readiness fence.
-Readiness also checks each Segment's required Manifest version; Reopen must
-load refreshed deltalogs before acknowledging that version.
+Readiness also checks each Segment's required Manifest version. A changed
+external Manifest requires a fresh physical base that loads the refreshed
+source deltalogs before acknowledging that version.
 Only after current serving views cover that publication (and optional index
 waiting completes) may the job report Finished/100%. Transient publication
 failures remain pending; remote waits happen outside the job lock. An unloaded
@@ -181,8 +188,17 @@ CommitImport completes the storage publication, not the query-node load.
 Coordinator-owned jobs use AckSyncUp: query MVCC publication precedes consumer
 ACK, so the callback cannot publish imported segments ahead of their Transform
 query frontier. Legacy consumer-owned jobs retain FastAck because their consumer
-commit depends on the callback first entering Committing. The full ACK callback
-persists Committing, applies each business channel's commit TimeTick
+commit depends on the callback first entering Committing.
+
+Production DDLs, including CommitImport and TruncateCollection, have no
+business AckOnce callbacks. Before AckAll the broadcaster supplies the
+per-channel Transform fences from durable `BroadcastTask.AckedCheckpoints`.
+AckAll saves `ImportJob.TransformCommitTimeticks` and Committing together,
+including on retry and before any legacy consumer-owned return. While both
+sources exist, each channel uses the earliest nonzero fence across the job
+and its pending broadcasts. This excludes the control channel.
+
+For coordinator-owned jobs AckAll then applies each business channel's commit TimeTick
 to the imported segments, synchronously publishes their DataView, then persists
 Completed. The existing collection broadcast resource lock serializes these
 publications. Persistence failures retry in Committing; no QueryView Up wait is

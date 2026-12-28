@@ -75,6 +75,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util"
+	"github.com/milvus-io/milvus/pkg/v3/util/conc"
 	"github.com/milvus-io/milvus/pkg/v3/util/lock"
 	"github.com/milvus-io/milvus/pkg/v3/util/logutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -131,7 +132,7 @@ type Server struct {
 	meta                                *meta.Meta
 	dataViewManager                     DataViewManager
 	metaStore                           metacache.MetaStore
-	catalog                             metastore.DataCoordCatalog
+	catalog                             metastore.GenericCatalog
 	dataViewCollectionRecoveryValidator dataview.CollectionRecoveryValidator
 	collectionDropped                   func(context.Context, int64) (bool, error)
 	segmentManager                      segment.Manager
@@ -153,6 +154,8 @@ type Server struct {
 	importJobLock     *lock.KeyLock[int64]
 	pkindexCompaction *pkcompaction.Inspector
 
+	indexInfo indexInfoCache
+
 	domainMetas
 
 	copySegmentMeta          copysegment.CopySegmentMeta
@@ -169,10 +172,11 @@ type Server struct {
 
 	metricsCacheManager *metricsinfo.MetricsCacheManager
 
-	flushCh         chan UniqueID
-	notifyIndexChan chan UniqueID
-	notifyStatsChan chan UniqueID
-	factory         dependency.Factory
+	flushCh             chan UniqueID
+	notifyIndexChan     chan UniqueID
+	notifyStatsChan     chan UniqueID
+	pkIndexCompensateCh chan UniqueID
+	factory             dependency.Factory
 
 	session          sessionutil.SessionInterface
 	icSession        sessionutil.SessionInterface
@@ -209,6 +213,8 @@ type Server struct {
 
 	// file resource
 	fileResourceObserver FileResourceObserver
+
+	metaPrefetch atomic.Pointer[metaPrefetch]
 }
 
 type FileResourceObserver interface {
@@ -253,9 +259,9 @@ func WithMetaStore(store metacache.MetaStore) Option {
 	}
 }
 
-// WithCatalog returns an Option to set the DataCoordCatalog for sub-meta
+// WithCatalog returns an Option to set the GenericCatalog for sub-meta
 // initialization (indexMeta, analyzeMeta, importMeta, etc.).
-func WithCatalog(catalog metastore.DataCoordCatalog) Option {
+func WithCatalog(catalog metastore.GenericCatalog) Option {
 	return func(svr *Server) {
 		svr.catalog = catalog
 	}
@@ -287,6 +293,7 @@ func CreateServer(ctx context.Context, factory dependency.Factory, opts ...Optio
 		flushCh:             make(chan UniqueID, 1024),
 		notifyIndexChan:     make(chan UniqueID, 1024),
 		notifyStatsChan:     make(chan UniqueID, 1024),
+		pkIndexCompensateCh: make(chan UniqueID, 1024),
 		dataNodeCreator:     defaultDataNodeCreatorFunc,
 		importJobLock:       lock.NewKeyLock[int64](),
 		metricsCacheManager: metricsinfo.NewMetricsCacheManager(),
@@ -791,13 +798,17 @@ type domainMetas struct {
 }
 
 // loadDomainMetas returns a DomainMetaLoader that builds every domain meta in parallel into out and returns the index catalog and the compaction protection.
-func loadDomainMetas(catalog metastore.DataCoordCatalog, chunkManager storage.ChunkManager, out *domainMetas) meta.DomainMetaLoader {
+func loadDomainMetas(catalog metastore.GenericCatalog, chunkManager storage.ChunkManager, out *domainMetas, prefetched ...*conc.Future[*index.IndexMeta]) meta.DomainMetaLoader {
 	return func(ctx context.Context, collectionIDs []int64) (meta.SegmentIndexCatalog, meta.CompactionProtection, error) {
 		g, _ := errgroup.WithContext(ctx)
 
 		g.Go(func() error {
 			var err error
-			out.indexMeta, err = index.NewIndexMeta(ctx, catalog, collectionIDs)
+			if len(prefetched) == 1 && prefetched[0] != nil {
+				out.indexMeta, err = prefetched[0].Await()
+			} else {
+				out.indexMeta, err = index.NewIndexMeta(ctx, catalog, collectionIDs)
+			}
 			return err
 		})
 
@@ -866,19 +877,13 @@ func (s *Server) initMeta(chunkManager storage.ChunkManager) error {
 	// MixCoord injects the shared catalog and MetaStore. A standalone
 	// DataCoord (e.g. in tests) builds its own over the local KV.
 	if s.catalog == nil {
-		s.catalog = datacoord.NewCatalog(s.kv, chunkManager.RootPath(), s.metaRootPath)
+		s.catalog = datacoord.NewCatalog(s.kv, s.metaRootPath)
 	}
 	if s.metaStore == nil {
-		s.metaStore = metacache.NewMetaStore(s.catalog)
+		s.metaStore = metacache.NewMetaStore(s.catalog, metacache.WithChunkManagerRootPath(chunkManager.RootPath()))
 	}
 	if s.meta != nil {
 		return nil
-	}
-	// DataView persistence lives on the concrete KV catalog, not on the
-	// DataCoordCatalog interface.
-	catalog, ok := s.catalog.(dataview.Catalog)
-	if !ok {
-		return merr.WrapErrServiceInternalMsg("datacoord catalog does not support DataView persistence")
 	}
 	// List the persisted DataViews while the phases below recover SegmentMeta
 	// and Collections. No DataView key can change before RecoverManager: every
@@ -894,7 +899,7 @@ func (s *Server) initMeta(chunkManager storage.ChunkManager) error {
 	)
 	go func() {
 		defer close(listed)
-		listedViews, listedErr = catalog.ListAllDataViews(listCtx)
+		listedViews, listedErr = metastore.ListDataViews(listCtx, s.catalog)
 	}()
 	defer func() {
 		cancelList()
@@ -904,12 +909,27 @@ func (s *Server) initMeta(chunkManager storage.ChunkManager) error {
 		recoveredMeta        *meta.Meta
 		recoveredDomainMetas domainMetas
 	)
+	prefetched := s.metaPrefetch.Swap(nil)
+	defer func() { prefetched.close() }()
+	if prefetched != nil && !prefetched.matches(s.metaStore.GetCollectionIDs()) {
+		prefetched.close()
+		prefetched = nil
+	}
 	reloadEtcdFn := func() error {
 		var (
 			err error
 			dm  domainMetas
 		)
-		recoveredMeta, err = meta.NewMeta(s.ctx, s.catalog, chunkManager, s.metaStore, s.broker, loadDomainMetas(s.catalog, chunkManager, &dm))
+		var reads *metacache.RecoveryRead
+		var indexRead *conc.Future[*index.IndexMeta]
+		if prefetched != nil {
+			defer prefetched.close()
+			reads = prefetched.segments
+			indexRead = prefetched.index
+			prefetched = nil
+		}
+		recoveredMeta, err = meta.NewMetaWithPrefetch(s.ctx, s.catalog, chunkManager, s.metaStore, s.broker,
+			loadDomainMetas(s.catalog, chunkManager, &dm, indexRead), reads)
 		recoveredDomainMetas = dm
 		if err == nil {
 			recoveredMeta.PreparationSchema = coordinatorPreparationSchema
@@ -982,7 +1002,7 @@ func (s *Server) initMeta(chunkManager storage.ChunkManager) error {
 		}()
 		manager, err = dataview.RecoverManager(
 			recoveryCtx,
-			catalog,
+			s.catalog,
 			s.dataViewCollectionRecoveryValidator,
 			recoveredMeta.LoadableProjection,
 			collectionIDs,
@@ -1007,6 +1027,7 @@ func (s *Server) initMeta(chunkManager storage.ChunkManager) error {
 	// make a subsequent initMeta call return early with partial state.
 	recoveredMeta.DataViewManager = manager
 	recoveredDomainMetas.snapshotMeta.SetManifestIndexReader(recoveredMeta.ReadManifestIndexesWithIO)
+	recoveredDomainMetas.snapshotMeta.SetManifestSnapshotMetaReader(recoveredMeta.ReadManifestSnapshotMetaWithIO)
 	s.meta = recoveredMeta
 	s.domainMetas = recoveredDomainMetas
 	s.importMeta = recoveredImports
@@ -1081,6 +1102,7 @@ func (s *Server) initAnalyzeInspector() {
 func (s *Server) initIndexInspector(storageCli storage.ChunkManager) {
 	if s.indexInspector == nil {
 		s.indexInspector = index.NewIndexInspector(s.ctx, s.notifyIndexChan, s.meta, s.indexMeta, s.globalScheduler, s.allocator, s.handler, storageCli, s.indexEngineVersionManager)
+		s.indexInspector.SetPKIndexCompensation(s.pkIndexCompensateCh, s.dropFailedPKIndex)
 	}
 }
 
@@ -1395,10 +1417,7 @@ func (s *Server) startFlushLoop(ctx context.Context) {
 	}()
 }
 
-// post function after flush is done
-// 1. check segment id is valid
-// 2. notify RootCoord segment is flushed
-// 3. change segment state to `Flushed` in meta
+// postFlush schedules work for a flushed segment and records file counts.
 func (s *Server) postFlush(ctx context.Context, segmentID UniqueID) error {
 	seg := s.meta.GetHealthySegment(ctx, segmentID)
 	if seg == nil {
@@ -1406,13 +1425,18 @@ func (s *Server) postFlush(ctx context.Context, segmentID UniqueID) error {
 	}
 
 	collection := s.meta.GetCollection(seg.GetCollectionID())
-	if meta.EnableSortCompaction() && (collection == nil || !collection.IsExternal()) {
+	buildPK := meta.NewPKLookupPolicy(collection).Builds(seg)
+	if meta.EnableSortCompaction() && !collection.IsExternal() && !buildPK {
 		select {
 		case meta.GetStatsTaskChSingleton() <- segmentID:
 		default:
 		}
 	} else {
 		meta.NotifySegmentIndexBuild(segmentID)
+		if buildPK {
+			// No sort output will trigger text and JSON stats for this segment.
+			meta.NotifySegmentStatsBuild(segmentID)
+		}
 	}
 
 	// Insert / delta counts come from Statistics. Stats array is iterated
@@ -1455,7 +1479,7 @@ func (s *Server) flushFlushingSegment(ctx context.Context, segmentID UniqueID) e
 	return retry.Do(ctx, func() error {
 		// set segment to SegmentState_Flushed
 		var operators []meta.UpdateOperator
-		if meta.EnableSortCompaction() {
+		if seg := s.meta.GetSegment(ctx, segmentID); seg != nil && meta.NeedsFlushSort(s.meta.GetCollection(seg.GetCollectionID()), seg.GetLevel()) {
 			operators = append(operators, meta.SetSegmentIsInvisible(segmentID, true))
 		}
 		operators = append(operators, meta.UpdateStatusOperator(segmentID, commonpb.SegmentState_Flushed))

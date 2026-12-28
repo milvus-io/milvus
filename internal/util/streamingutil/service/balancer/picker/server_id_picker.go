@@ -12,6 +12,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/milvus-io/milvus/internal/util/streamingutil/service/contextutil"
+	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/interceptor"
 )
 
@@ -77,16 +78,12 @@ func (p *serverIDPicker) Pick(pickInfo balancer.PickInfo) (balancer.PickResult, 
 	}
 
 	contextutil.SetPickedServerID(pickInfo.Ctx, conn.serverID)
-	return balancer.PickResult{
-		SubConn: conn.subConn,
-		Done:    nil, // TODO: add a done function to handle the rpc finished.
-		// Add the server id to the metadata.
-		// See interceptor.ServerIDValidationUnaryServerInterceptor
-		Metadata: metadata.Pairs(
-			interceptor.ServerIDKey,
-			strconv.FormatInt(conn.serverID, 10),
-		),
-	}, nil
+	md := metadata.Pairs(interceptor.ServerIDKey, strconv.FormatInt(conn.serverID, 10))
+	switch pickInfo.FullMethodName {
+	case viewpb.ViewQueryService_SearchOnView_FullMethodName, viewpb.ViewQueryService_QueryOnView_FullMethodName:
+		contextutil.SetQueryQueueTimeout(pickInfo.Ctx, md)
+	}
+	return balancer.PickResult{SubConn: conn.subConn, Metadata: md}, nil
 }
 
 // roundRobin returns the next subConn in round robin.

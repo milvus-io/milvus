@@ -59,7 +59,7 @@
 #include "segcore/storagev2translator/AsyncLoadPipeline.h"
 #include "segcore/storagev2translator/GroupCTMeta.h"
 #include "storage/LoadConfig.h"
-#include "storage/LoadOverheadController.h"
+#include "cachinglayer/LoadOverheadController.h"
 #include "storage/LocalFileIOPool.h"
 #include "storage/Util.h"
 #include "storage/ThreadPools.h"
@@ -617,8 +617,11 @@ ManifestGroupTranslator::ManifestGroupTranslator(
             enable_async_load_ ? loading_overhead_bytes(max_file_runtime_unit)
                                : std::max(FieldDataLoadBatchTargetBytes(),
                                           loading_overhead_bytes(max_cell_sz));
+        const auto executor_slots =
+            milvus::storage::InitialLoadOverheadExecutorSlots();
         auto memory_group =
-            storage::LoadMemoryOverheadController::GetInstance().GetOrCreate();
+            cachinglayer::LoadMemoryOverheadController::GetInstance()
+                .GetOrCreate(executor_slots);
         meta_.loading_overhead_config =
             milvus::cachinglayer::LoadingOverheadConfig{
                 milvus::cachinglayer::LoadingOverheadGroupBinding{
@@ -626,8 +629,9 @@ ManifestGroupTranslator::ManifestGroupTranslator(
                 use_mmap_
                     ? std::make_optional(
                           milvus::cachinglayer::LoadingOverheadGroupBinding{
-                              storage::LoadFileOverheadController::GetInstance()
-                                  .GetOrCreate(),
+                              cachinglayer::LoadFileOverheadController::
+                                  GetInstance()
+                                      .GetOrCreate(executor_slots),
                               max_file_runtime_unit})
                     : std::nullopt};
     }
@@ -736,7 +740,7 @@ ManifestGroupTranslator::get_cells_legacy(
         std::move(cell_specs),
         std::move(factory),
         FieldDataLoadBatchSplitTargetBytes(),
-        priority,
+        load_priority_,
         [this, priority](
             const std::vector<std::shared_ptr<arrow::Table>>& tables,
             const int64_t cid) {
@@ -797,7 +801,7 @@ ManifestGroupTranslator::get_cells_via_async_pipeline(
         segment_id_);
     AsyncLoadPipelineOptions options{
         .read_window_bytes = static_cast<size_t>(async_read_window_bytes_),
-        .load_priority = priority};
+        .load_priority = load_priority_};
     if (use_mmap_) {
         options.finalization_executor_provider = []() {
             return storage::LocalFileIOPool::GetInstance().GetExecutor();

@@ -155,6 +155,51 @@ func TestSalvageCheckpointCaptureOnForcePromote(t *testing.T) {
 	assert.Equal(t, uint64(1000), salvageCP.TimeTick)
 }
 
+func TestOnPromoteCallbackOnSecondaryToPrimaryTransition(t *testing.T) {
+	txnBuffer := utility.NewTxnBuffer(mlog.With(), metricsutil.NewScanMetrics(types.PChannelInfo{}).NewScannerMetrics())
+	var promotedTTs []uint64
+	rm, err := RecoverReplicateManager(&ReplicateManagerRecoverParam{
+		ChannelInfo:      types.PChannelInfo{Name: "test1-rootcoord-dml_0", Term: 1},
+		CurrentClusterID: "test1",
+		InitialRecoverSnapshot: newReplicateRecoverySnapshot(
+			newReplicateConfiguration("test2", "test1"),
+			&utility.ReplicateCheckpoint{
+				ClusterID: "test2",
+				PChannel:  "test2-rootcoord-dml_0",
+				MessageID: walimplstest.NewTestMessageID(100),
+				TimeTick:  1000,
+			},
+			txnBuffer,
+		),
+		OnPromote: func(tt uint64) { promotedTTs = append(promotedTTs, tt) },
+	})
+	assert.NoError(t, err)
+	assert.Equal(t, replicateutil.RoleSecondary, rm.Role())
+
+	// Secondary -> Primary invokes OnPromote with the promotion TimeTick.
+	promoteMsg := newAlterReplicateConfigMessage("test1", "test2").WithTimeTick(1500)
+	assert.NoError(t, appendConfig(context.Background(), rm, promoteMsg))
+	assert.Equal(t, replicateutil.RolePrimary, rm.Role())
+	assert.Equal(t, []uint64{1500}, promotedTTs)
+
+	// Primary -> Primary does not invoke OnPromote again.
+	stayPrimaryMsg := newAlterReplicateConfigMessage("test1", "test2").WithTimeTick(1600)
+	assert.NoError(t, appendConfig(context.Background(), rm, stayPrimaryMsg))
+	assert.Equal(t, []uint64{1500}, promotedTTs)
+
+	// Primary -> Secondary does not invoke OnPromote.
+	demoteMsg := newAlterReplicateConfigMessage("test2", "test1").WithTimeTick(1700)
+	assert.NoError(t, appendConfig(context.Background(), rm, demoteMsg))
+	assert.Equal(t, replicateutil.RoleSecondary, rm.Role())
+	assert.Equal(t, []uint64{1500}, promotedTTs)
+
+	// Force promote Secondary -> Primary invokes OnPromote with the new TimeTick.
+	forcePromoteMsg := newAlterReplicateConfigMessageWithForcePromote("test1", true, "test2").WithTimeTick(1800)
+	assert.NoError(t, appendConfig(context.Background(), rm, forcePromoteMsg))
+	assert.Equal(t, replicateutil.RolePrimary, rm.Role())
+	assert.Equal(t, []uint64{1500, 1800}, promotedTTs)
+}
+
 func TestSalvageCheckpointNotCapturedOnNormalPromote(t *testing.T) {
 	// Setup: cluster starts as secondary
 	txnBuffer := utility.NewTxnBuffer(mlog.With(), metricsutil.NewScanMetrics(types.PChannelInfo{}).NewScannerMetrics())

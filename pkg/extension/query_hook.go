@@ -16,6 +16,8 @@
 
 package extension
 
+import "github.com/milvus-io/milvus/pkg/v3/proto/planpb"
+
 // QueryHook is the search-parameter tuning hook the QueryNode consults before
 // every search: the same method set a queryNode.soPath plug-in exports as its
 // QueryNodePlugin symbol, spelled here so that a distribution can compile one
@@ -28,6 +30,35 @@ type QueryHook interface {
 	InitTuningConfig(map[string]string) error
 	DeleteTuningConfig(string) error
 	CalculateEffectiveSegmentNum(rowCounts []int64, topk int64) int
+}
+
+// FilterStrategyInput carries query, plan, and index metadata for evaluating
+// whether a filtered vector search should skip Two-Stage pre-filtering and use
+// segment-level in-index deferred evaluation.
+type FilterStrategyInput struct {
+	AutoFilterEnabled bool
+	IndexType         string
+	ExplicitHint      string
+	IsRangeSearch     bool
+	ScalarIndexTypes  func(fieldID int64) []string
+	Anns              *planpb.VectorANNS
+}
+
+// SegmentInFilterInput carries segment-level runtime context for evaluating
+// filter-ratio thresholds during in-filter admission.
+type SegmentInFilterInput struct {
+	SampledFilterRatio float64
+	SegmentRows        int64
+	TopK               int64
+	IsDiskIndex        bool
+}
+
+// InFilterQueryHook is an optional extension implemented by QueryHook
+// implementations that manage automatic in-filter whitelist eligibility and
+// segment-level filter-ratio threshold admission.
+type InFilterQueryHook interface {
+	ShouldUseInFilter(input FilterStrategyInput) (useInFilter bool, sampleRows int32)
+	DecideSegmentInFilter(input SegmentInFilterInput) bool
 }
 
 // SetQueryHook installs a compiled-in query hook. The QueryNode uses it and

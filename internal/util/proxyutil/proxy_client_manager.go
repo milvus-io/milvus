@@ -89,7 +89,6 @@ type ProxyClientManagerInterface interface {
 	GetProxyCount() int
 
 	InvalidateCollectionMetaCache(ctx context.Context, request *proxypb.InvalidateCollMetaCacheRequest, opts ...ExpireCacheOpt) error
-	InvalidateShardLeaderCache(ctx context.Context, request *proxypb.InvalidateShardLeaderCacheRequest) error
 	InvalidateCredentialCache(ctx context.Context, request *proxypb.InvalidateCredCacheRequest) error
 	UpdateCredentialCache(ctx context.Context, request *proxypb.UpdateCredCacheRequest) error
 	RefreshPolicyInfoCache(ctx context.Context, req *proxypb.RefreshPolicyInfoCacheRequest) error
@@ -627,32 +626,4 @@ func (p *ProxyClientManager) GetComponentStates(ctx context.Context) (map[int64]
 	}
 
 	return states, nil
-}
-
-func (p *ProxyClientManager) InvalidateShardLeaderCache(ctx context.Context, request *proxypb.InvalidateShardLeaderCacheRequest) error {
-	if p.proxyClient.Len() == 0 {
-		mlog.Warn(ctx, "proxy client is empty, InvalidateShardLeaderCache will not send to any client")
-		return nil
-	}
-
-	group := &errgroup.Group{}
-	p.proxyClient.Range(func(key int64, value types.ProxyClient) bool {
-		k, v := key, value
-		group.Go(func() error {
-			sta, err := v.InvalidateShardLeaderCache(ctx, request)
-			if err != nil {
-				if errors.Is(err, merr.ErrNodeNotFound) {
-					mlog.Warn(ctx, "InvalidateShardLeaderCache failed due to proxy service not found", mlog.Err(err))
-					return nil
-				}
-				return merr.Wrapf(err, "InvalidateShardLeaderCache failed, proxyID = %d", k)
-			}
-			if sta.ErrorCode != commonpb.ErrorCode_Success {
-				return merr.Wrapf(merr.Error(sta), "InvalidateShardLeaderCache failed, proxyID = %d", k)
-			}
-			return nil
-		})
-		return true
-	})
-	return group.Wait()
 }

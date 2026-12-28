@@ -1,0 +1,923 @@
+{
+  "metadata": {
+    "group": "json_and_array_containers",
+    "expected_case_count": 62,
+    "description": "JSON large-int/dynamic typing, whole-array empty comparison/IN expansion, and array_contains vs json_contains boundaries (C06, C07, C12, C13)."
+  },
+  "cases": [
+    {
+      "id": "C06-01",
+      "category": "json_large_int_overflow_and_bigint",
+      "expr": "JSONField[\"a\"] > 9007199254740992.0 && JSONField[\"a\"] < 9007199254741000.0",
+      "negated_probe": true,
+      "template_values": null,
+      "schema_notes": "JSONField: JSON (growing + sealed DOUBLE index + JsonStats)",
+      "critical_data_rows": [
+        "{\"a\": 9007199254740992}",
+        "{\"a\": 9007199254740993}"
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "Issues #6/#7: 2^53+1 -> TRUE (must not cast int64 to double)."
+    },
+    {
+      "id": "C06-02",
+      "category": "json_large_int_overflow_and_bigint",
+      "expr": "JSONField[\"a\"] == 9007199254740992.0",
+      "negated_probe": true,
+      "template_values": null,
+      "schema_notes": "JSONField: JSON (sealed DOUBLE path index + JsonStats)",
+      "critical_data_rows": [
+        "{\"a\": 9007199254740991}",
+        "{\"a\": 9007199254740992}",
+        "{\"a\": 9007199254740993}"
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "Only 2^53 matches; 2^53+1 must be FALSE across growing, sealed index bypass, and JsonStats."
+    },
+    {
+      "id": "C06-03",
+      "category": "json_large_int_overflow_and_bigint",
+      "expr": "JSONField[\"a\"] != 9007199254740992.0",
+      "negated_probe": true,
+      "template_values": null,
+      "schema_notes": "JSONField: JSON",
+      "critical_data_rows": [
+        "{\"a\": 9007199254740992}",
+        "{\"a\": 9007199254740993}",
+        "{}"
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "2^53+1 -> TRUE, 2^53 -> FALSE, {} -> UNKNOWN."
+    },
+    {
+      "id": "C06-04",
+      "category": "json_large_int_overflow_and_bigint",
+      "expr": "JSONField[\"a\"] > 9007199254740992.0",
+      "negated_probe": true,
+      "template_values": null,
+      "schema_notes": "JSONField: JSON (sealed DOUBLE index)",
+      "critical_data_rows": [
+        "{\"a\": 9007199254740992}",
+        "{\"a\": 9007199254740993}"
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "2^53+1 -> TRUE."
+    },
+    {
+      "id": "C06-05",
+      "category": "json_large_int_overflow_and_bigint",
+      "expr": "JSONField[\"a\"] > 9007199254740992 && JSONField[\"a\"] > 9007199254740992.0",
+      "negated_probe": true,
+      "template_values": null,
+      "schema_notes": "JSONField: JSON",
+      "critical_data_rows": [
+        "{\"a\": 9007199254740992}",
+        "{\"a\": 9007199254740993}"
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "Mixed Int64Val and FloatVal same-direction range merge."
+    },
+    {
+      "id": "C06-06",
+      "category": "json_large_int_overflow_and_bigint",
+      "expr": "JSONField[\"a\"] > 9007199254740992.0 || JSONField[\"a\"] > 9007199254740992",
+      "negated_probe": true,
+      "template_values": null,
+      "schema_notes": "JSONField: JSON",
+      "critical_data_rows": [
+        "{\"a\": 9007199254740992}",
+        "{\"a\": 9007199254740993}"
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "Mixed Int64Val and FloatVal OR merge."
+    },
+    {
+      "id": "C06-07",
+      "category": "json_large_int_overflow_and_bigint",
+      "expr": "JSONField[\"a\"] >= 9007199254740992 && JSONField[\"a\"] >= 9007199254740993",
+      "negated_probe": true,
+      "template_values": null,
+      "schema_notes": "JSONField: JSON",
+      "critical_data_rows": [
+        "{\"a\": 9007199254740992}",
+        "{\"a\": 9007199254740993}"
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "cmpGeneric must compare int64 exactly (not float64); 2^53 must be FALSE."
+    },
+    {
+      "id": "C06-08",
+      "category": "json_large_int_overflow_and_bigint",
+      "expr": "JSONField[\"a\"] >= 9007199254740993 && JSONField[\"a\"] >= 9007199254740992",
+      "negated_probe": true,
+      "template_values": null,
+      "schema_notes": "JSONField: JSON",
+      "critical_data_rows": [
+        "{\"a\": 9007199254740992}",
+        "{\"a\": 9007199254740993}"
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "Commuted operand order check."
+    },
+    {
+      "id": "C06-09",
+      "category": "json_large_int_overflow_and_bigint",
+      "expr": "JSONField[\"a\"] in [9007199254740992, 9007199254740993] && JSONField[\"a\"] >= 9007199254740993",
+      "negated_probe": true,
+      "template_values": null,
+      "schema_notes": "JSONField: JSON",
+      "critical_data_rows": [
+        "{\"a\": 9007199254740992}",
+        "{\"a\": 9007199254740993}"
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "IN + Range filtering must retain only 9007199254740993."
+    },
+    {
+      "id": "C06-10",
+      "category": "json_large_int_overflow_and_bigint",
+      "expr": "JSONField[\"a\"] in [1.5, 9007199254740992.0]",
+      "negated_probe": true,
+      "template_values": null,
+      "schema_notes": "JSONField: JSON",
+      "critical_data_rows": [
+        "{\"a\": 9007199254740992}",
+        "{\"a\": 9007199254740993}",
+        "{\"a\": 1.5}"
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "2^53+1 -> FALSE, 2^53 -> TRUE."
+    },
+    {
+      "id": "C06-11",
+      "category": "json_large_int_overflow_and_bigint",
+      "expr": "not (JSONField[\"a\"] in [1.5, 9007199254740992.0])",
+      "negated_probe": false,
+      "template_values": null,
+      "schema_notes": "JSONField: JSON",
+      "critical_data_rows": [
+        "{\"a\": 9007199254740993}",
+        "{}"
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "2^53+1 -> TRUE, {} -> UNKNOWN -> FALSE."
+    },
+    {
+      "id": "C06-12",
+      "category": "json_large_int_overflow_and_bigint",
+      "expr": "JSONField[\"a\"] in [9007199254740993, 1.5]",
+      "negated_probe": true,
+      "template_values": null,
+      "schema_notes": "JSONField: JSON",
+      "critical_data_rows": [
+        "{\"a\": 9007199254740992}",
+        "{\"a\": 9007199254740993}",
+        "{\"a\": 1.5}"
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "Mixed large int + float IN list must not convert 9007199254740993 to float64."
+    },
+    {
+      "id": "C06-13",
+      "category": "json_large_int_overflow_and_bigint",
+      "expr": "JSONField[\"a\"] == -9223372036854775808 || JSONField[\"a\"] == 1",
+      "negated_probe": true,
+      "template_values": null,
+      "schema_notes": "JSONField: JSON",
+      "critical_data_rows": [
+        "{\"a\": 1e300}",
+        "{\"a\": 9223372036854775808.0}",
+        "{\"a\": -9223372036854775808}"
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "Guards against x86 UB int64_t(1e300) == INT64_MIN false positive."
+    },
+    {
+      "id": "C06-14",
+      "category": "json_large_int_overflow_and_bigint",
+      "expr": "JSONField[\"a\"] == 9223372036854775807 || JSONField[\"a\"] == 1",
+      "negated_probe": true,
+      "template_values": null,
+      "schema_notes": "JSONField: JSON",
+      "critical_data_rows": [
+        "{\"a\": 1e300}",
+        "{\"a\": 9223372036854775808.0}",
+        "{\"a\": 9223372036854775807}"
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "Guards against ARM64 fcvtzs saturation to INT64_MAX false positive."
+    },
+    {
+      "id": "C06-15",
+      "category": "json_large_int_overflow_and_bigint",
+      "expr": "JSONField[\"a\"] in [1e20, 2.5]",
+      "negated_probe": true,
+      "template_values": null,
+      "schema_notes": "JSONField: JSON",
+      "critical_data_rows": [
+        "{\"a\": 100000000000000000000}",
+        "{\"a\": -100000000000000000000}"
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "Unquoted >UINT64_MAX integer triggers simdjson BIGINT_ERROR -> double fallback; 10^20 -> TRUE."
+    },
+    {
+      "id": "C06-16",
+      "category": "json_large_int_overflow_and_bigint",
+      "expr": "not (JSONField[\"a\"] in [2.5, 3.5])",
+      "negated_probe": false,
+      "template_values": null,
+      "schema_notes": "JSONField: JSON",
+      "critical_data_rows": [
+        "{\"a\": 100000000000000000000}",
+        "{}"
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "BIGINT_ERROR row under NOT IN float list -> TRUE; {} -> FALSE."
+    },
+    {
+      "id": "C06-17",
+      "category": "json_large_int_overflow_and_bigint",
+      "expr": "not (JSONField[\"a\"] in [1, 2])",
+      "negated_probe": false,
+      "template_values": null,
+      "schema_notes": "JSONField: JSON",
+      "critical_data_rows": [
+        "{\"a\": 100000000000000000000}",
+        "{}"
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "BIGINT_ERROR row under NOT IN int list -> TRUE; {} -> FALSE."
+    },
+    {
+      "id": "C06-18",
+      "category": "json_large_int_overflow_and_bigint",
+      "expr": "JSONField[\"a\"] == 1e20",
+      "negated_probe": true,
+      "template_values": null,
+      "schema_notes": "JSONField: JSON",
+      "critical_data_rows": [
+        "{\"a\": 100000000000000000000}"
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "UnaryRange equality on BIGINT_ERROR row -> TRUE."
+    },
+    {
+      "id": "C06-19",
+      "category": "json_large_int_overflow_and_bigint",
+      "expr": "JSONField[\"a\"] > 1",
+      "negated_probe": true,
+      "template_values": null,
+      "schema_notes": "JSONField: JSON",
+      "critical_data_rows": [
+        "{\"a\": 100000000000000000000}",
+        "{\"a\": -100000000000000000000}"
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "Positive BIGINT_ERROR -> TRUE, negative -> FALSE."
+    },
+    {
+      "id": "C06-20",
+      "category": "json_large_int_overflow_and_bigint",
+      "expr": "JSONField[\"a\"] < 1",
+      "negated_probe": true,
+      "template_values": null,
+      "schema_notes": "JSONField: JSON",
+      "critical_data_rows": [
+        "{\"a\": 100000000000000000000}",
+        "{\"a\": -100000000000000000000}"
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "Negative BIGINT_ERROR -> TRUE, positive -> FALSE."
+    },
+    {
+      "id": "C06-21",
+      "category": "json_large_int_overflow_and_bigint",
+      "expr": "0 < JSONField[\"a\"] <= 1e20",
+      "negated_probe": true,
+      "template_values": null,
+      "schema_notes": "JSONField: JSON",
+      "critical_data_rows": [
+        "{\"a\": 100000000000000000000}"
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "BinaryRange on BIGINT_ERROR row -> TRUE."
+    },
+    {
+      "id": "C06-22",
+      "category": "json_large_int_overflow_and_bigint",
+      "expr": "not (0 < JSONField[\"a\"] < 10)",
+      "negated_probe": false,
+      "template_values": null,
+      "schema_notes": "JSONField: JSON",
+      "critical_data_rows": [
+        "{\"a\": 100000000000000000000}",
+        "{}"
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "BIGINT_ERROR -> TRUE, {} -> FALSE."
+    },
+    {
+      "id": "C07-01",
+      "category": "json_dynamic_typing_and_heterogeneous_splitting",
+      "expr": "JSONField[\"v\"] in [1, 2, \"3\", \"4\", true, 2.5]",
+      "negated_probe": true,
+      "template_values": null,
+      "schema_notes": "JSONField: JSON",
+      "critical_data_rows": [
+        "{\"v\": 1}",
+        "{\"v\": \"3\"}",
+        "{\"v\": true}",
+        "{\"v\": 2.5}",
+        "{}"
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "Heterogeneous IN splits into per-type OR clauses; {} -> UNKNOWN."
+    },
+    {
+      "id": "C07-02",
+      "category": "json_dynamic_typing_and_heterogeneous_splitting",
+      "expr": "JSONField[\"v\"] not in [1, 2, \"3\"]",
+      "negated_probe": true,
+      "template_values": null,
+      "schema_notes": "JSONField: JSON",
+      "critical_data_rows": [
+        "{\"v\": \"4\"}",
+        "{\"v\": 3}",
+        "{\"v\": \"3\"}",
+        "{}",
+        "{\"v\": null}"
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "Heterogeneous NOT IN 3VL across mismatched types, missing key, and JSON null."
+    },
+    {
+      "id": "C07-03",
+      "category": "json_dynamic_typing_and_heterogeneous_splitting",
+      "expr": "JSONField[\"v\"] == 1 || JSONField[\"v\"] == \"1\" || JSONField[\"v\"] == 2 || JSONField[\"v\"] == \"2\"",
+      "negated_probe": true,
+      "template_values": null,
+      "schema_notes": "JSONField: JSON",
+      "critical_data_rows": [
+        "{\"v\": 1}",
+        "{\"v\": \"1\"}",
+        "{\"v\": 3}"
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "Must not mix int and string literals into one TermExpr."
+    },
+    {
+      "id": "C07-04",
+      "category": "json_dynamic_typing_and_heterogeneous_splitting",
+      "expr": "JSONField[\"v\"] != 1 && JSONField[\"v\"] != 2 && JSONField[\"v\"] != \"3\" && JSONField[\"v\"] != \"4\"",
+      "negated_probe": true,
+      "template_values": null,
+      "schema_notes": "JSONField: JSON",
+      "critical_data_rows": [
+        "{\"v\": 5}",
+        "{\"v\": \"5\"}",
+        "{}"
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "Merge != into NOT IN only within same literal type."
+    },
+    {
+      "id": "C07-05",
+      "category": "json_dynamic_typing_and_heterogeneous_splitting",
+      "expr": "JSONField[\"v\"] in [1, 2] && JSONField[\"v\"] != \"3\"",
+      "negated_probe": true,
+      "template_values": null,
+      "schema_notes": "JSONField: JSON",
+      "critical_data_rows": [
+        "{\"v\": 1}",
+        "{\"v\": \"3\"}",
+        "{}"
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "Cross-type IN and != must not eliminate != \"3\"."
+    },
+    {
+      "id": "C07-06",
+      "category": "json_dynamic_typing_and_heterogeneous_splitting",
+      "expr": "JSONField[\"v\"] in [1, 2] || JSONField[\"v\"] != \"3\"",
+      "negated_probe": true,
+      "template_values": null,
+      "schema_notes": "JSONField: JSON",
+      "critical_data_rows": [
+        "{\"v\": 1}",
+        "{\"v\": \"3\"}",
+        "{}"
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "Cross-type OR IN and != must not simplify."
+    },
+    {
+      "id": "C07-07",
+      "category": "json_dynamic_typing_and_heterogeneous_splitting",
+      "expr": "JSONField[\"v\"] in [1, 2] && JSONField[\"v\"] >= \"2\"",
+      "negated_probe": true,
+      "template_values": null,
+      "schema_notes": "JSONField: JSON",
+      "critical_data_rows": [
+        "{\"v\": 2}",
+        "{\"v\": \"2\"}"
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "Cross-type IN and Range must not filter."
+    },
+    {
+      "id": "C07-08",
+      "category": "json_dynamic_typing_and_heterogeneous_splitting",
+      "expr": "JSONField[\"age\"] in [1, 2] || JSONField[\"age\"] != 1",
+      "negated_probe": true,
+      "template_values": null,
+      "schema_notes": "JSONField: JSON",
+      "critical_data_rows": [
+        "{\"age\": 1}",
+        "{\"age\": 9}",
+        "{}",
+        "{\"age\": \"str\"}"
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "Must NOT fold to AlwaysTrue: missing key / non-numeric yields UNKNOWN."
+    },
+    {
+      "id": "C07-09",
+      "category": "json_dynamic_typing_and_heterogeneous_splitting",
+      "expr": "NullableJSONField[\"age\"] in [1, 2] || NullableJSONField[\"age\"] != 1",
+      "negated_probe": true,
+      "template_values": null,
+      "schema_notes": "NullableJSONField: JSON nullable",
+      "critical_data_rows": [
+        "NULL",
+        "{}",
+        "{\"age\": 1}"
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "Nullable JSON must not fold to AlwaysTrue."
+    },
+    {
+      "id": "C07-10",
+      "category": "json_dynamic_typing_and_heterogeneous_splitting",
+      "expr": "JSONField[\"age\"] in [1] && JSONField[\"age\"] == 2",
+      "negated_probe": true,
+      "template_values": null,
+      "schema_notes": "JSONField: JSON",
+      "critical_data_rows": [
+        "{\"age\": 1}",
+        "{}"
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "Must not fold to AlwaysFalse on JSON."
+    },
+    {
+      "id": "C07-11",
+      "category": "json_dynamic_typing_and_heterogeneous_splitting",
+      "expr": "not (JSONField[\"age\"] in [1] && JSONField[\"age\"] == 2)",
+      "negated_probe": false,
+      "template_values": null,
+      "schema_notes": "JSONField: JSON",
+      "critical_data_rows": [
+        "{\"age\": 1}",
+        "{}",
+        "{\"age\": \"x\"}"
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "{\"age\": 1} -> TRUE; {} and {\"age\": \"x\"} -> UNKNOWN -> FALSE."
+    },
+    {
+      "id": "C07-12",
+      "category": "json_dynamic_typing_and_heterogeneous_splitting",
+      "expr": "JSONField[\"age\"] > 100 && JSONField[\"age\"] < 50",
+      "negated_probe": true,
+      "template_values": null,
+      "schema_notes": "JSONField: JSON",
+      "critical_data_rows": [
+        "{\"age\": 75}",
+        "{}"
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "Empty range on JSON must not fold to AlwaysFalse."
+    },
+    {
+      "id": "C07-13",
+      "category": "json_dynamic_typing_and_heterogeneous_splitting",
+      "expr": "not (JSONField[\"age\"] > 100 && JSONField[\"age\"] < 50)",
+      "negated_probe": false,
+      "template_values": null,
+      "schema_notes": "JSONField: JSON",
+      "critical_data_rows": [
+        "{\"age\": 75}",
+        "{}",
+        "{\"age\": \"x\"}"
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "{\"age\": 75} -> TRUE; {} -> UNKNOWN -> FALSE."
+    },
+    {
+      "id": "C07-14",
+      "category": "json_dynamic_typing_and_heterogeneous_splitting",
+      "expr": "JSONField in [1, 2] || JSONField != 1",
+      "negated_probe": true,
+      "template_values": null,
+      "schema_notes": "JSONField: root JSON (empty NestedPath)",
+      "critical_data_rows": [
+        "1",
+        "3",
+        "{\"a\": 1}",
+        "\"str\""
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "Root JSON without NestedPath also has dynamic UNKNOWN; must not fold to AlwaysTrue."
+    },
+    {
+      "id": "C07-15",
+      "category": "json_dynamic_typing_and_heterogeneous_splitting",
+      "expr": "JSONField > 100 && JSONField < 50",
+      "negated_probe": true,
+      "template_values": null,
+      "schema_notes": "JSONField: root JSON",
+      "critical_data_rows": [
+        "75",
+        "{\"a\": 1}"
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "Root JSON contradiction must not fold to AlwaysFalse."
+    },
+    {
+      "id": "C07-16",
+      "category": "json_dynamic_typing_and_heterogeneous_splitting",
+      "expr": "not (JSONField > 100 && JSONField < 50)",
+      "negated_probe": false,
+      "template_values": null,
+      "schema_notes": "JSONField: root JSON",
+      "critical_data_rows": [
+        "75",
+        "{\"a\": 1}"
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "75 -> TRUE; {\"a\": 1} -> UNKNOWN -> FALSE."
+    },
+    {
+      "id": "C07-17",
+      "category": "json_dynamic_typing_and_heterogeneous_splitting",
+      "expr": "JSONField[\"arr\"] in [[1, 2], [3, 4]]",
+      "negated_probe": true,
+      "template_values": null,
+      "schema_notes": "JSONField: JSON",
+      "critical_data_rows": [
+        "{\"arr\": [1, 2]}",
+        "{\"arr\": []}",
+        "{}"
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "JSON nested array IN."
+    },
+    {
+      "id": "C07-18",
+      "category": "json_dynamic_typing_and_heterogeneous_splitting",
+      "expr": "JSONField[\"arr\"] not in [[1, 2]]",
+      "negated_probe": true,
+      "template_values": null,
+      "schema_notes": "JSONField: JSON",
+      "critical_data_rows": [
+        "{\"arr\": [3, 4]}",
+        "{\"arr\": [1, 2]}",
+        "{}"
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "JSON nested array NOT IN."
+    },
+    {
+      "id": "C07-19",
+      "category": "json_dynamic_typing_and_heterogeneous_splitting",
+      "expr": "not (JSONField[\"arr\"] == [1, 2])",
+      "negated_probe": false,
+      "template_values": null,
+      "schema_notes": "JSONField: JSON",
+      "critical_data_rows": [
+        "{\"arr\": [3, 4]}",
+        "{}"
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "JSON array equality under NOT."
+    },
+    {
+      "id": "C07-20",
+      "category": "json_dynamic_typing_and_heterogeneous_splitting",
+      "expr": "JSONField[\"arr\"] != [1, 2] && JSONField[\"arr\"] != [3, 4]",
+      "negated_probe": true,
+      "template_values": null,
+      "schema_notes": "JSONField: JSON",
+      "critical_data_rows": [
+        "{\"arr\": [5]}",
+        "{\"arr\": [1, 2]}",
+        "{}"
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "Conjunction of JSON array inequalities."
+    },
+    {
+      "id": "C12-01",
+      "category": "whole_array_comparison_and_in_expansion",
+      "expr": "ArrayInt == []",
+      "negated_probe": true,
+      "template_values": null,
+      "schema_notes": "ArrayInt & NullableArrayInt: Array<Int64>",
+      "critical_data_rows": [
+        "[]",
+        "[1]",
+        "NULL"
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "Mandatory rewrite to array_length(ArrayInt) == 0 even with optimize=false; NULL -> UNKNOWN."
+    },
+    {
+      "id": "C12-02",
+      "category": "whole_array_comparison_and_in_expansion",
+      "expr": "ArrayInt != []",
+      "negated_probe": true,
+      "template_values": null,
+      "schema_notes": "ArrayInt & NullableArrayInt: Array<Int64>",
+      "critical_data_rows": [
+        "[]",
+        "[1]",
+        "NULL"
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "Mandatory rewrite to array_length(ArrayInt) != 0 even with optimize=false; NULL -> UNKNOWN."
+    },
+    {
+      "id": "C12-03",
+      "category": "whole_array_comparison_and_in_expansion",
+      "expr": "not (NullableArrayInt == [])",
+      "negated_probe": false,
+      "template_values": null,
+      "schema_notes": "NullableArrayInt: Array<Int64> nullable",
+      "critical_data_rows": [
+        "[]",
+        "[1]",
+        "NULL"
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "[1] -> TRUE, [] -> FALSE, NULL -> UNKNOWN -> FALSE."
+    },
+    {
+      "id": "C12-04",
+      "category": "whole_array_comparison_and_in_expansion",
+      "expr": "not (NullableArrayInt != [])",
+      "negated_probe": false,
+      "template_values": null,
+      "schema_notes": "NullableArrayInt: Array<Int64> nullable",
+      "critical_data_rows": [
+        "[]",
+        "[1]",
+        "NULL"
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "[] -> TRUE, [1] -> FALSE, NULL -> UNKNOWN -> FALSE."
+    },
+    {
+      "id": "C12-05",
+      "category": "whole_array_comparison_and_in_expansion",
+      "expr": "ArrayInt in [[], [1, 2]]",
+      "negated_probe": true,
+      "template_values": null,
+      "schema_notes": "ArrayInt: Array<Int64>",
+      "critical_data_rows": [
+        "[]",
+        "[1, 2]",
+        "[3]"
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "Expands to array_length(ArrayInt) == 0 || ArrayInt == [1, 2]."
+    },
+    {
+      "id": "C12-06",
+      "category": "whole_array_comparison_and_in_expansion",
+      "expr": "ArrayInt not in [[1, 2], [3, 4]]",
+      "negated_probe": true,
+      "template_values": null,
+      "schema_notes": "ArrayInt / NullableArrayInt (including ElementNullable [1, null])",
+      "critical_data_rows": [
+        "[1, 2]",
+        "[5]",
+        "[1, null]",
+        "NULL"
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "Expands to not (ArrayInt == [1, 2] || ArrayInt == [3, 4]), preserving outer NOT for NULL and ElementNullable."
+    },
+    {
+      "id": "C12-07",
+      "category": "whole_array_comparison_and_in_expansion",
+      "expr": "NullableArrayInt not in [[], [1, 2]]",
+      "negated_probe": true,
+      "template_values": null,
+      "schema_notes": "NullableArrayInt: Array<Int64> nullable",
+      "critical_data_rows": [
+        "[]",
+        "[1, 2]",
+        "[3]",
+        "NULL"
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "NOT IN with empty array member + NULL 3VL."
+    },
+    {
+      "id": "C12-08",
+      "category": "whole_array_comparison_and_in_expansion",
+      "expr": "JSONField[\"array\"] == []",
+      "negated_probe": true,
+      "template_values": null,
+      "schema_notes": "JSONField: JSON",
+      "critical_data_rows": [
+        "{\"array\": []}",
+        "{\"array\": [1]}",
+        "{}"
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "Negative control: JSON array must NOT trigger array_length rewrite."
+    },
+    {
+      "id": "C12-09",
+      "category": "whole_array_comparison_and_in_expansion",
+      "expr": "ArrayNested[0] == []",
+      "negated_probe": false,
+      "template_values": null,
+      "schema_notes": "ArrayNested: Array<Array<Int64>> with NestedPath [\"0\"]",
+      "critical_data_rows": [
+        "[[], [1]]",
+        "[[1, 2]]",
+        "[]",
+        "[null]"
+      ],
+      "expected_kind": "ast_invariant",
+      "notes": "Negative control: subscripted path must NOT trigger whole-array array_length rewrite."
+    },
+    {
+      "id": "C12-10",
+      "category": "whole_array_comparison_and_in_expansion",
+      "expr": "MATCH_ANY(struct_arr, $[sub_arr] == [])",
+      "negated_probe": false,
+      "template_values": null,
+      "schema_notes": "struct_arr: Array<Struct{sub_arr: Array<Int64>}>",
+      "critical_data_rows": [
+        "[{sub_arr: []}]",
+        "[{sub_arr: [1, 2]}]",
+        "NULL"
+      ],
+      "expected_kind": "ast_invariant",
+      "notes": "Negative control: element-level struct array subfield must NOT trigger top-level whole-array rewrite."
+    },
+    {
+      "id": "C13-01",
+      "category": "array_contains_vs_json_contains_boundaries",
+      "expr": "array_contains(ArrayInt, 1) || array_contains(ArrayInt, 2)",
+      "negated_probe": true,
+      "template_values": null,
+      "schema_notes": "ArrayInt: Array<Int64>",
+      "critical_data_rows": [
+        "[1]",
+        "[2]",
+        "[3]",
+        "[]"
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "Merges to array_contains_any(ArrayInt, [1, 2])."
+    },
+    {
+      "id": "C13-02",
+      "category": "array_contains_vs_json_contains_boundaries",
+      "expr": "array_contains(ArrayInt, 3) || (array_contains_any(ArrayInt, [1, 2]) || array_contains(ArrayInt, 4))",
+      "negated_probe": true,
+      "template_values": null,
+      "schema_notes": "ArrayInt: Array<Int64>",
+      "critical_data_rows": [
+        "[4]",
+        "[2]",
+        "[5]"
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "Recursive merge to array_contains_any(ArrayInt, [1, 2, 3, 4])."
+    },
+    {
+      "id": "C13-03",
+      "category": "array_contains_vs_json_contains_boundaries",
+      "expr": "array_contains(ArrayInt, 3) && (array_contains_all(ArrayInt, [1, 2]) && array_contains(ArrayInt, 4))",
+      "negated_probe": true,
+      "template_values": null,
+      "schema_notes": "ArrayInt: Array<Int64>",
+      "critical_data_rows": [
+        "[1, 2, 3, 4]",
+        "[1, 2, 3]"
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "Recursive merge to array_contains_all(ArrayInt, [1, 2, 3, 4])."
+    },
+    {
+      "id": "C13-04",
+      "category": "array_contains_vs_json_contains_boundaries",
+      "expr": "json_contains(ArrayInt, 5) || array_contains(ArrayInt, 6)",
+      "negated_probe": true,
+      "template_values": null,
+      "schema_notes": "ArrayInt: Array<Int64>",
+      "critical_data_rows": [
+        "[5]",
+        "[6]",
+        "[7]"
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "Alias json_contains on Array column merges with array_contains."
+    },
+    {
+      "id": "C13-05",
+      "category": "array_contains_vs_json_contains_boundaries",
+      "expr": "json_contains(JSONField[\"items\"], 1) || json_contains(JSONField[\"items\"], 2)",
+      "negated_probe": true,
+      "template_values": null,
+      "schema_notes": "JSONField: JSON",
+      "critical_data_rows": [
+        "{\"items\": [1]}",
+        "{\"items\": [2]}",
+        "{\"items\": 1}",
+        "{}"
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "Negative control: JSON column must NOT be merged by combineArrayContains."
+    },
+    {
+      "id": "C13-06",
+      "category": "array_contains_vs_json_contains_boundaries",
+      "expr": "json_contains(JSONField[\"items\"], 1) && json_contains(JSONField[\"items\"], 2)",
+      "negated_probe": true,
+      "template_values": null,
+      "schema_notes": "JSONField: JSON",
+      "critical_data_rows": [
+        "{\"items\": [1, 2]}",
+        "{\"items\": [1]}",
+        "{}"
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "Negative control: JSON column AND must NOT be merged."
+    },
+    {
+      "id": "C13-07",
+      "category": "array_contains_vs_json_contains_boundaries",
+      "expr": "array_contains(ArrayFloat32, 16777216.0) || array_contains(ArrayFloat32, 16777217.0)",
+      "negated_probe": true,
+      "template_values": null,
+      "schema_notes": "ArrayFloat32: Array<Float>",
+      "critical_data_rows": [
+        "[16777216.0f]",
+        "[100.0f]"
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "Float32 narrowing dedup in array_contains merge."
+    },
+    {
+      "id": "C13-08",
+      "category": "array_contains_vs_json_contains_boundaries",
+      "expr": "array_contains(NullableArrayInt, 1) && array_contains_all(NullableArrayInt, [2, 3])",
+      "negated_probe": true,
+      "template_values": null,
+      "schema_notes": "NullableArrayInt: Array<Int64> nullable",
+      "critical_data_rows": [
+        "[1, 2, 3]",
+        "[1]",
+        "NULL"
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "Preserves UNKNOWN on NULL row."
+    },
+    {
+      "id": "C13-09",
+      "category": "array_contains_vs_json_contains_boundaries",
+      "expr": "not (array_contains(NullableArrayInt, 1) && array_contains_all(NullableArrayInt, [2, 3]))",
+      "negated_probe": false,
+      "template_values": null,
+      "schema_notes": "NullableArrayInt: Array<Int64> nullable",
+      "critical_data_rows": [
+        "[1, 2, 3]",
+        "[1]",
+        "NULL"
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "[1] -> TRUE, NULL -> UNKNOWN -> FALSE."
+    },
+    {
+      "id": "C13-10",
+      "category": "array_contains_vs_json_contains_boundaries",
+      "expr": "array_contains(struct_arr[sub_int], 4) && array_contains(struct_arr[sub_int], 5)",
+      "negated_probe": true,
+      "template_values": null,
+      "schema_notes": "struct_arr: Array<Struct{sub_int: Int64}>",
+      "critical_data_rows": [
+        "[{sub_int: 4}, {sub_int: 5}]",
+        "[{sub_int: 4}]"
+      ],
+      "expected_kind": "ok_equiv",
+      "notes": "Struct subfield array_contains merge."
+    }
+  ]
+}

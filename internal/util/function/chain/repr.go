@@ -49,9 +49,11 @@ type OperatorRepr struct {
 
 // FunctionRepr is the internal representation of a FunctionExpr.
 type FunctionRepr struct {
-	Name   string
-	Params map[string]*schemapb.FunctionParamValue
-	Args   []*schemapb.FunctionChainExprArg
+	// Prepared is populated before execution, then shared read-only by segment builds.
+	Prepared any
+	Name     string
+	Params   map[string]*schemapb.FunctionParamValue
+	Args     []*schemapb.FunctionChainExprArg
 }
 
 // ChainReprInfo contains context-independent structural information derived from a ChainRepr.
@@ -59,8 +61,12 @@ type FunctionRepr struct {
 // whether those names are schema fields, request payload fields, or runtime/system values.
 type ChainReprInfo struct {
 	RequiredInputs []string
-	WrittenNames   []string
-	Ops            []OperatorReprInfo
+	// InputHints records explicit type hints on external PostProcess inputs.
+	InputHints map[string]schemapb.DataType
+	// ParsedJSONPaths holds nested paths resolved during Query PostProcess preparation.
+	ParsedJSONPaths map[string][]string
+	WrittenNames    []string
+	Ops             []OperatorReprInfo
 }
 
 // OperatorReprInfo contains normalized input/output information for one operator.
@@ -87,8 +93,9 @@ func ProtoChainToRepr(pb *schemapb.FunctionChain) (*ChainRepr, error) {
 		return nil, merr.WrapErrParameterInvalidMsg("function chain proto is nil")
 	}
 
-	if pb.GetStage() != schemapb.FunctionChainStage_FunctionChainStageQueryScan && len(pb.GetOutputColumns()) != 0 {
-		return nil, merr.WrapErrParameterInvalidMsg("output_columns is currently supported only by QueryScan chains")
+	if pb.GetStage() != schemapb.FunctionChainStage_FunctionChainStageQueryScan &&
+		pb.GetStage() != schemapb.FunctionChainStage_FunctionChainStagePostProcess && len(pb.GetOutputColumns()) != 0 {
+		return nil, merr.WrapErrParameterInvalidMsg("output_columns is supported only by QueryScan and PostProcess chains")
 	}
 
 	stage, err := ProtoStageToReprStage(pb.GetStage())
@@ -107,6 +114,9 @@ func ProtoChainToRepr(pb *schemapb.FunctionChain) (*ChainRepr, error) {
 		opRepr, err := ProtoOpToRepr(opPB)
 		if err != nil {
 			return nil, merr.WrapErrParameterInvalidMsg("op[%d]: %v", i, err)
+		}
+		if stage == types.StagePostProcess && opRepr.Type != types.OpTypeMap && opRepr.Type != types.OpTypeSort {
+			return nil, merr.WrapErrParameterInvalidMsg("PostProcess supports only map and sort operators")
 		}
 		if opRepr.Type == types.OpTypeGrep && stage != types.StageQueryScan {
 			return nil, merr.WrapErrParameterInvalidMsg("grep supports only QueryScan")
@@ -332,9 +342,22 @@ func (repr *ChainRepr) RefreshInfo() error {
 			WriteNames: append([]string(nil), outputs...),
 		})
 
-		for _, input := range inputs {
+		for j, input := range inputs {
 			if _, ok := produced[input]; ok {
 				continue
+			}
+			if repr.Stage == types.StagePostProcess {
+				hint := repr.Operators[i].InputDataTypes[j]
+				if hint != schemapb.DataType_None {
+					if info.InputHints == nil {
+						info.InputHints = make(map[string]schemapb.DataType)
+					}
+					merged, err := mergeInputHints(info.InputHints[input], hint)
+					if err != nil {
+						return merr.Wrapf(err, "input %q", input)
+					}
+					info.InputHints[input] = merged
+				}
 			}
 			if _, ok := seenRequiredInputs[input]; !ok {
 				seenRequiredInputs[input] = struct{}{}
@@ -380,6 +403,9 @@ func funcChainFromRepr(repr *ChainRepr, alloc memory.Allocator, buildCtx types.F
 	}
 
 	for _, op := range repr.Operators {
+		if repr.Stage == types.StagePostProcess && op.Type != types.OpTypeMap && op.Type != types.OpTypeSort {
+			return nil, merr.WrapErrParameterInvalidMsg("PostProcess supports only map and sort operators")
+		}
 		if op.Type == types.OpTypeGrep && repr.Stage != types.StageQueryScan {
 			return nil, merr.WrapErrParameterInvalidMsg("grep supports only QueryScan")
 		}
@@ -387,6 +413,7 @@ func funcChainFromRepr(repr *ChainRepr, alloc memory.Allocator, buildCtx types.F
 	if repr.Stage == types.StageQueryScan && (len(repr.Operators) != 1 || repr.Operators[0].Type != types.OpTypeGrep) {
 		return nil, merr.WrapErrParameterInvalidMsg("QueryScan requires exactly one grep operator")
 	}
+	buildCtx.Stage = repr.Stage
 	chain := NewFuncChainWithAllocator(alloc)
 	if repr.Name != "" {
 		chain.SetName(repr.Name)
@@ -439,9 +466,10 @@ func FunctionFromReprWithContext(repr *FunctionRepr, buildCtx types.FunctionBuil
 	}
 
 	fn, err := types.CreateFunction(buildCtx, types.FunctionConfig{
-		Name:   repr.Name,
-		Params: repr.Params,
-		Args:   repr.Args,
+		Prepared: repr.Prepared,
+		Name:     repr.Name,
+		Params:   repr.Params,
+		Args:     repr.Args,
 	})
 	if err != nil {
 		return nil, err
@@ -524,4 +552,27 @@ func parseInputDataTypes(params map[string]*schemapb.FunctionParamValue, inputCo
 // inputs, not system columns, despite using the '$' prefix.
 func IsFunctionChainSystemName(name string) bool {
 	return strings.HasPrefix(name, "$") && !isExplicitMetaInput(name)
+}
+
+// PrepareFunctionFromRepr prepares optional immutable data before concurrent
+// segment execution. Callers invoke this for parameter-based requests, once before
+// building segment exprs. Legacy adapters supply prepared data directly instead.
+// It does not construct an expr or replace argument validation.
+func PrepareFunctionFromRepr(repr *FunctionRepr, ctx types.FunctionBuildContext) error {
+	if repr == nil {
+		return merr.WrapErrParameterInvalidMsg("function repr is nil")
+	}
+	definition, ok := types.GetFunctionDefinition(repr.Name)
+	if !ok {
+		return merr.WrapErrParameterInvalidMsg("unknown function: %s", repr.Name)
+	}
+	if definition.Prepare == nil {
+		return nil
+	}
+	prepared, err := definition.Prepare(ctx, types.FunctionConfig{Name: repr.Name, Params: repr.Params, Args: repr.Args})
+	if err != nil {
+		return err
+	}
+	repr.Prepared = prepared
+	return nil
 }

@@ -103,11 +103,11 @@ JsonKeyStats::ShreddingReader::ShreddingReader(
     : column_(std::move(column)), reader_([&]() -> Readers {
           switch (type) {
               case JSONType::STRING:
-                  return column_->OpenGetter<std::string_view>(ctx);
+                  return ColumnGetter<std::string_view>(ctx, *column_);
               case JSONType::BOOL:
-                  return column_->OpenGetter<bool>(ctx);
+                  return ColumnGetter<bool>(ctx, *column_);
               case JSONType::INT64:
-                  return column_->OpenGetter<int64_t>(ctx);
+                  return ColumnGetter<int64_t>(ctx, *column_);
               default:
                   ThrowInfo(ErrorCode::UnexpectedError,
                             "unsupported JSON stats scalar reader type");
@@ -187,8 +187,10 @@ PrefetchCanceled(OpContext* ctx) {
 void
 PrefetchStatsColumn(OpContext* ctx,
                     const std::shared_ptr<ColumnInterface>& column) {
-    if (!PrefetchCanceled(ctx)) {
-        column->PrefetchFrom(ctx, 0, nullptr);
+    if (!PrefetchCanceled(ctx) && column->NumRows() != 0) {
+        auto options = ScanOptions::ForData(0, TargetType::None);
+        options.prefetch = true;
+        column->Scan(ctx, options);
     }
 }
 
@@ -387,7 +389,7 @@ ReadJsonStatsParquetMetadata(
     token = folly::cancellation_token_merge(
         token, co_await folly::coro::co_current_cancellation_token);
     storage::ThrowIfCancelled(token, "prepare JSON stats footer");
-    storage::LoadAdmissionLease metadata_lease;
+    cachinglayer::LoadAdmissionLease metadata_lease;
     if (use_async) {
         metadata_lease =
             co_await storage::AcquireMetadataLoadSlotAsync(priority, token);
@@ -1143,9 +1145,9 @@ JsonKeyStats::ParseJsonForBuildStats(
 
 void
 JsonKeyStats::BuildKeyStatsForNullRow() {
-    // add empty value for column keys that not hit
+    // Missing values are null; an empty string is a valid string value.
     for (const auto& key : column_keys_) {
-        parquet_writer_->AppendValue(key.ToColumnName(), "");
+        parquet_writer_->AppendValue(key.ToColumnName(), "", true);
     }
 
     // add an empty BSON document to the shared column
@@ -1190,10 +1192,10 @@ JsonKeyStats::BuildKeyStatsForRow(std::string_view json_str, uint32_t row_id) {
         }
         hit_keys.insert(key);
     }
-    // add empty value for column keys that not hit
+    // Append null for column keys that were not present in this row.
     for (const auto& key : column_keys_) {
         if (hit_keys.find(key) == hit_keys.end()) {
-            parquet_writer_->AppendValue(key.ToColumnName(), "");
+            parquet_writer_->AppendValue(key.ToColumnName(), "", true);
         }
     }
 
@@ -1726,6 +1728,7 @@ JsonKeyStats::GetMetaFilePath() {
 
 void
 JsonKeyStats::WriteMetaFile() {
+    json_stats_meta_.SetInt64(META_KEY_PRESERVES_EMPTY_STRINGS, 1);
     json_stats_meta_.SetLayoutTypeMap(key_types_);
     json_stats_meta_.SetInt64(META_KEY_NUM_ROWS, num_rows_);
     json_stats_meta_.SetInt64(META_KEY_NUM_SHREDDING_COLUMNS,
@@ -1774,14 +1777,15 @@ JsonKeyStats::LoadMetaFile(const std::string& remote_path, OpContext* ctx) {
                 ctx->cancellation_token);
         };
         folly::coro::blockingWait(folly::coro::co_withExecutor(
-            storage::ResolveLoadExecutor({}, ctx, priority), read()));
+            storage::ResolveLoadExecutor({}, ctx), read()));
     } else {
         content.resize(rcm_->Size(remote_path));
         rcm_->Read(remote_path, content.data(), content.size());
     }
     storage::ThrowIfCancelled(ctx->cancellation_token,
                               "load JSON stats metadata");
-    key_field_map_ = JsonStatsMeta::DeserializeToKeyFieldMap(content);
+    key_field_map_ = JsonStatsMeta::DeserializeToKeyFieldMap(
+        content, &preserves_empty_strings_);
 }
 
 BinarySet
@@ -2047,7 +2051,7 @@ JsonKeyStats::LoadShreddingMeta(
             co_return std::move(result).value();
         };
         metadata = folly::coro::blockingWait(folly::coro::co_withExecutor(
-            storage::ResolveLoadExecutor({}, ctx, priority), inspect()));
+            storage::ResolveLoadExecutor({}, ctx), inspect()));
     } else {
         auto& pool = ThreadPools::GetExecutor(milvus::ThreadPoolPriority::HIGH);
         metadata.resize(files.size());
@@ -2118,8 +2122,7 @@ JsonKeyStats::LoadShreddingMeta(
         };
         if (*file_manager_context_.use_async_load) {
             folly::coro::blockingWait(folly::coro::co_withExecutor(
-                storage::ResolveLoadExecutor({}, ctx, priority),
-                read_layout()));
+                storage::ResolveLoadExecutor({}, ctx), read_layout()));
         } else {
             folly::coro::blockingWait(read_layout());
         }

@@ -89,7 +89,11 @@ func ComputeManifestSegmentStats(ctx context.Context, input ManifestStatsInput) 
 
 	pluginContext := input.PluginContext
 	if pluginContext == nil {
-		_, pluginContext = binlogReaderEncryption(input.Schema, &rwOptions{collectionID: input.CollectionID})
+		var err error
+		pluginContext, err = packedReaderPluginContext(input.Schema, &rwOptions{collectionID: input.CollectionID})
+		if err != nil {
+			return nil, err
+		}
 	}
 	stats := &datapb.Statistics{}
 

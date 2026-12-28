@@ -44,6 +44,39 @@ func TestRegisterMixCoordObjectCounts(t *testing.T) {
 	require.Equal(t, 2, count)
 }
 
+func TestCleanupRootCoordCollectionMetrics(t *testing.T) {
+	mode := CollectionLevelMetricsMode()
+	SetCollectionLevelMetricsMode(CollectionLevelMetricsModeFull)
+	t.Cleanup(func() { SetCollectionLevelMetricsMode(mode) })
+	t.Cleanup(RootCoordNumEntities.Reset)
+	t.Cleanup(RootCoordIndexedNumEntities.Reset)
+
+	RootCoordNumEntities.WithLabelValues("db", "target", LoadedLabel).Set(5)
+	RootCoordNumEntities.WithLabelValues("db", "target", TotalLabel).Set(10)
+	RootCoordIndexedNumEntities.WithLabelValues("db", "target", "scalar", "false").Set(10)
+	RootCoordIndexedNumEntities.WithLabelValues("db", "target", "vector", "true").Set(10)
+
+	RootCoordNumEntities.WithLabelValues("db", "other", TotalLabel).Set(20)
+	RootCoordIndexedNumEntities.WithLabelValues("db", "other", "vector", "true").Set(20)
+	RootCoordNumEntities.WithLabelValues("other_db", "target", TotalLabel).Set(30)
+	RootCoordIndexedNumEntities.WithLabelValues("other_db", "target", "vector", "true").Set(30)
+
+	registry := prometheus.NewRegistry()
+	registry.MustRegister(RootCoordNumEntities, RootCoordIndexedNumEntities)
+
+	CleanupRootCoordCollectionMetrics("db", "target")
+
+	require.NoError(t, testutil.GatherAndCompare(registry, strings.NewReader(`# HELP milvus_rootcoord_entity_num number of entities, clustered by collection and their status(loaded/total)
+# TYPE milvus_rootcoord_entity_num gauge
+milvus_rootcoord_entity_num{collection_name="other",db_name="db",status="total"} 20
+milvus_rootcoord_entity_num{collection_name="target",db_name="other_db",status="total"} 30
+# HELP milvus_rootcoord_indexed_entity_num indexed number of entities, clustered by collection, index name and whether it's a vector index
+# TYPE milvus_rootcoord_indexed_entity_num gauge
+milvus_rootcoord_indexed_entity_num{collection_name="other",db_name="db",index_name="vector",is_vector_index="true"} 20
+milvus_rootcoord_indexed_entity_num{collection_name="target",db_name="other_db",index_name="vector",is_vector_index="true"} 30
+`)))
+}
+
 func TestRegisterMetrics(t *testing.T) {
 	assert.NotPanics(t, func() {
 		r := prometheus.NewRegistry()
@@ -675,4 +708,38 @@ func TestRegisterStreamingNodeHandoffMetrics(t *testing.T) {
 	}
 	require.Contains(t, names, "milvus_qv_handoff_plans_total")
 	require.Contains(t, names, "milvus_qv_handoff_windows_total")
+}
+
+func TestRegisterProxyMetaCacheMetrics(t *testing.T) {
+	ProxyMetaCacheEntries.WithLabelValues("1", MetaCacheTypeCollection).Set(10)
+	ProxyMetaCacheEvictionsTotal.WithLabelValues("1", MetaCacheTypeCollection, MetaCacheEvictReasonCap).Add(0)
+	t.Cleanup(func() {
+		ProxyMetaCacheEntries.Reset()
+		ProxyMetaCacheEvictionsTotal.Reset()
+	})
+
+	registry := prometheus.NewRegistry()
+	RegisterProxy(registry)
+	families, err := registry.Gather()
+	require.NoError(t, err)
+
+	expected := map[string][]string{
+		"milvus_proxy_metacache_entries":         {cacheTypeLabelName, nodeIDLabelName},
+		"milvus_proxy_metacache_evictions_total": {cacheTypeLabelName, nodeIDLabelName, reasonLabelName},
+	}
+	found := make(map[string]bool, len(expected))
+	for _, family := range families {
+		wantLabels, ok := expected[family.GetName()]
+		if !ok {
+			continue
+		}
+		found[family.GetName()] = true
+		require.NotEmpty(t, family.GetMetric())
+		gotLabels := make([]string, 0, len(family.GetMetric()[0].GetLabel()))
+		for _, lp := range family.GetMetric()[0].GetLabel() {
+			gotLabels = append(gotLabels, lp.GetName())
+		}
+		require.Equal(t, wantLabels, gotLabels, "unexpected labels for %s", family.GetName())
+	}
+	require.Len(t, found, len(expected))
 }

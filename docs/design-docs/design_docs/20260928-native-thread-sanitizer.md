@@ -184,7 +184,7 @@ codes, missing symbolized access functions, and a missing Archer startup banner.
 not installed among ordinary UT executables. Only reports originating in
 `libomp` are suppressed by default. `bash scripts/sanitizer_env_test.sh` checks allocator handling, parser
 and image command propagation, and configuration conflicts without compiling
-Milvus. `python -m unittest scripts.tests.test_tsan_dependencies` (with Conan 2.25.1 installed
+Milvus. `python -m unittest scripts.tests.test_tsan_dependencies` (with Conan 2.33.0 installed
 in the development virtual environment) checks distinct host package IDs and
 unchanged build-tool IDs offline, without compiling dependencies or modifying
 the user's Conan cache.

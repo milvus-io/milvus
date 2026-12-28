@@ -74,7 +74,6 @@
 #include "milvus-storage/reader.h"
 #include "pb/plan.pb.h"
 #include "pb/schema.pb.h"
-#include "pb/segcore.pb.h"
 #include "query/PlanImpl.h"
 #include "segcore/SegcoreConfig.h"
 #include "segcore/SegmentInterface.h"
@@ -99,7 +98,8 @@ class SegmentGrowingImpl : public SegmentGrowing {
            std::shared_ptr<InsertRecordProto> insert_record_proto) override;
 
     bool
-    Contain(const PkType& pk) const override {
+    Contain(const PkType& pk,
+            milvus::OpContext* op_ctx = nullptr) const override {
         return insert_record_.contain(pk);
     }
 
@@ -489,7 +489,8 @@ class SegmentGrowingImpl : public SegmentGrowing {
     void
     search_ids(BitsetType& bitset,
                const IdArray& id_array,
-               milvus::OpContext* op_ctx = nullptr) const override;
+               milvus::OpContext* op_ctx = nullptr,
+               const SegmentReadSnapshot* = nullptr) const override;
 
     bool
     HasIndex(FieldId field_id) const override {
@@ -502,7 +503,8 @@ class SegmentGrowingImpl : public SegmentGrowing {
 
     FieldIndexCapability
     ResolveIndexCapability(milvus::OpContext*,
-                           FieldId field_id) const override {
+                           FieldId field_id,
+                           CapabilityResolveOption = {}) const override {
         return growing_indexes_.Capability(field_id);
     }
 
@@ -515,6 +517,25 @@ class SegmentGrowingImpl : public SegmentGrowing {
             registrations.push_back(RegistrationFromCapability(entry));
         }
         return registrations;
+    }
+
+    std::vector<
+        std::pair<IndexRegistration, std::optional<StaticIndexCapability>>>
+    PeekIndexCapabilities(FieldId field_id) const override {
+        std::vector<
+            std::pair<IndexRegistration, std::optional<StaticIndexCapability>>>
+            result;
+        const auto capability = growing_indexes_.Capability(field_id);
+        result.reserve(capability.entries().size());
+        for (const auto& entry : capability.entries()) {
+            result.emplace_back(RegistrationFromCapability(entry),
+                                StaticIndexCapability{
+                                    .family = entry.family,
+                                    .value_type = entry.value_type,
+                                    .caps = entry.caps,
+                                });
+        }
+        return result;
     }
 
     index::IIndexReaderBasePtr
@@ -619,7 +640,17 @@ class SegmentGrowingImpl : public SegmentGrowing {
 
     std::pair<std::vector<OffsetMap::OffsetType>, bool>
     find_first_n(int64_t limit, const BitsetTypeView& bitset) const override {
-        return insert_record_.pk2offset_->find_first_n(limit, bitset);
+        auto result = insert_record_.pk2offset_->find_first_n(limit, bitset);
+        if (tracer::IsTraceEnabled()) {
+            auto span = tracer::GetRootSpan();
+            if (span && span->IsRecording()) {
+                span->SetAttribute("segment_id", get_segment_id());
+                span->SetAttribute("pk_lookup.path", "growing_pk2offset");
+                span->SetAttribute("pk_lookup.returned",
+                                   static_cast<int64_t>(result.first.size()));
+            }
+        }
+        return result;
     }
 
     std::tuple<std::vector<int64_t>, std::vector<std::vector<int32_t>>, bool>
@@ -641,7 +672,8 @@ class SegmentGrowingImpl : public SegmentGrowing {
     pk_range(milvus::OpContext* op_ctx,
              proto::plan::OpType op,
              const PkType& pk,
-             BitsetTypeView& bitset) const override {
+             BitsetTypeView& bitset,
+             const SegmentReadSnapshot* = nullptr) const override {
         insert_record_.search_pk_range(pk, op, bitset);
     }
 
@@ -721,18 +753,22 @@ class SegmentGrowingImpl : public SegmentGrowing {
                         TargetBitmapView valid_result) const override;
 
     void
-    ApplyFieldValidDataByRange(milvus::OpContext* op_ctx,
-                               FieldId field_id,
-                               int64_t logical_offset,
-                               int64_t count,
-                               TargetBitmapView valid_result) const override;
+    ApplyFieldValidDataByRange(
+        milvus::OpContext* op_ctx,
+        FieldId field_id,
+        int64_t logical_offset,
+        int64_t count,
+        TargetBitmapView valid_result,
+        const SegmentReadSnapshot* = nullptr) const override;
 
     void
-    ApplyFieldValidDataByOffsets(milvus::OpContext* op_ctx,
-                                 FieldId field_id,
-                                 const int64_t* offsets,
-                                 int64_t count,
-                                 TargetBitmapView valid_result) const override;
+    ApplyFieldValidDataByOffsets(
+        milvus::OpContext* op_ctx,
+        FieldId field_id,
+        const int64_t* offsets,
+        int64_t count,
+        TargetBitmapView valid_result,
+        const SegmentReadSnapshot* = nullptr) const override;
 
  protected:
     int64_t
@@ -810,7 +846,8 @@ class SegmentGrowingImpl : public SegmentGrowing {
                         int64_t begin,
                         int64_t end,
                         int64_t backfill_end,
-                        bool record_size);
+                        bool record_size,
+                        bool record_stats);
 
     void
     EnsureStructElementOffsetsForField(const FieldMeta& field_meta,
@@ -929,6 +966,7 @@ class SegmentGrowingImpl : public SegmentGrowing {
      * @param enable_async_load Use coroutine windows instead of HIGH-pool reads
      * @param load_priority Resolved operation priority for async reads and admission
      * @param load_executor Bound executor for async reads
+     * @param op_ctx Optional operation context for cooperative cancellation
      * @note Borrows the segment and arguments until the task completes.
      * @return Map of field IDs to their corresponding field data vectors
      */
@@ -941,7 +979,8 @@ class SegmentGrowingImpl : public SegmentGrowing {
         int64_t row_limit,
         bool enable_async_load,
         proto::common::LoadPriority load_priority,
-        folly::Executor::KeepAlive<> load_executor);
+        folly::Executor::KeepAlive<> load_executor,
+        milvus::OpContext* op_ctx = nullptr);
 
     void
     InitializeStructElementOffsets();

@@ -27,8 +27,13 @@ package initcore
 #include <stdbool.h>
 #include "common/init_c.h"
 #include "segcore/arrow_fs_c.h"
+#include "storage/storage_c.h"
 */
 import "C"
+
+func nativeS3CRTQueueSizes() uint32 {
+	return uint32(C.GetS3CrtQueueSizes())
+}
 
 // CleanArrowFileSystem cleans the filesystem cache
 func CleanArrowFileSystem() {

@@ -48,6 +48,8 @@ type Store struct {
 	cm storage.ChunkManager
 }
 
+var _ pkindex.Store = (*Store)(nil)
+
 // New returns a Store that uses cm.
 func New(cm storage.ChunkManager) *Store {
 	return &Store{cm: cm}
@@ -147,6 +149,19 @@ func (s *Store) DownloadFile(ctx context.Context, key, path string) error {
 		return pkindex.MarkIO(err, "rename to %s", path)
 	}
 	return syncDir(dir)
+}
+
+// ReadObject returns the bytes of the object at key. A missing object
+// returns an error marked pkindex.ErrCorrupted; any other failure of the chunk
+// manager or the object storage returns one marked pkindex.ErrUnavailable.
+// It is for small objects such as a manifest body; use DownloadFile for a
+// table.
+func (s *Store) ReadObject(ctx context.Context, key string) ([]byte, error) {
+	data, err := s.cm.Read(ctx, key)
+	if err != nil {
+		return nil, markRead(err, "read object %s", key)
+	}
+	return data, nil
 }
 
 // contextReader checks between reads even when the underlying reader ignores

@@ -17,10 +17,10 @@ $ ./etcd -advertise-client-urls=http://127.0.0.1:2379 -listen-client-urls http:/
 
 ## Start MinIO service
 
-#### Refer: https://min.io/download#/linux
+#### Refer: https://www.min.io/download
 
 ```shell
-$ wget https://dl.min.io/server/minio/release/linux-amd64/minio
+# Download the MinIO server binary for your platform from https://www.min.io/download
 $ chmod +x minio
 $ ./minio server /minio
 ```
@@ -30,7 +30,7 @@ $ ./minio server /minio
 To start Milvus standalone, you need a Milvus binary file. Currently you can get the latest version of Milvus binary file through the Milvus docker image. (We will upload Milvus binary files in the future)
 
 ```shell
-$ docker run -d --name milvus milvusdb/milvus:v3.0.7 /bin/bash
+$ docker run -d --name milvus milvusdb/milvus:v3.0.8 /bin/bash
 $ docker cp milvus:/milvus .
 ```
 

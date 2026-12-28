@@ -79,3 +79,14 @@ func TestManifestSegmentRootedIndexRoundTrip(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, indexes, 2)
 }
+
+func TestManifestIndexInfoFilePathsRejectsEmptyPath(t *testing.T) {
+	entry := ManifestIndexInfo{
+		Path:                  "",
+		IndexStorePathVersion: indexpb.IndexStorePathVersion_INDEX_STORE_PATH_VERSION_SEGMENT_ROOTED,
+		IndexFileKeys:         []string{"index_file"},
+	}
+	paths, ok := entry.FilePaths()
+	require.False(t, ok, "empty Path must be rejected instead of producing a root-relative path")
+	require.Nil(t, paths)
+}

@@ -23,8 +23,9 @@ func TestQueryPipelineNullableAvg(t *testing.T) {
 				schema.Fields[1].DataType = typ
 				schema.Fields[1].Nullable = true
 				schema.Fields = append(schema.Fields, &schemapb.FieldSchema{FieldID: 102, Name: "g", DataType: schemapb.DataType_Int64})
-				operators, err := agg.NewAggregate("avg", 101, "avg(val)", typ)
+				operator, err := agg.NewAggregate("avg", 101, "avg(val)", typ)
 				require.NoError(t, err)
+				operators := []agg.LogicalAggregate{operator}
 				var groupIDs []int64
 				var groupNames []string
 				names := []string{"avg(val)"}
@@ -49,7 +50,9 @@ func TestQueryPipelineNullableAvg(t *testing.T) {
 				if mode == "grouped-ordered" {
 					order = []*orderby.OrderByField{orderby.NewOrderByField(102, "g", schemapb.DataType_Int64)}
 				}
-				pipeline, err := NewQueryPipeline(schema, 10, 0, reduce.IReduceNoOrder, order, groupIDs, agg.AggregatesToPB(operators), outputMap, nil, nil)
+				compiled, err := agg.CompileAggregationPlan(operators)
+				require.NoError(t, err)
+				pipeline, err := NewQueryPipeline(schema, 10, 0, reduce.IReduceNoOrder, order, groupIDs, compiled.Physical, outputMap, nil, nil, nil)
 				require.NoError(t, err)
 				result, err := pipeline.Execute(t.Context(), inputs)
 				require.NoError(t, err)

@@ -70,19 +70,24 @@ func OptimizeSearchParams(ctx context.Context, req *querypb.SearchRequest, query
 			return nil, merr.WrapErrParameterInvalidMsg("missing search query info")
 		}
 		var params map[string]any
+		autoInFilter, autoSampleRows, explicitInFilter := inspectInFilterSearchParams(queryInfo, isSecondStageSearch)
+		if explicitInFilter && queryInfo.GetHints() == "" {
+			queryInfo.Hints = inFilterHint
+		}
 		if useQueryHook {
 			// use shardNum * segments num in shard to estimate total segment number
 			estSegmentNum := numSegments * int(channelNum)
 			metrics.QueryNodeSearchHitSegmentNum.WithLabelValues(paramtable.GetStringNodeID(), fmt.Sprint(collectionId), metrics.SearchLabel).Observe(float64(estSegmentNum))
 
 			withFilter := (plan.GetVectorAnns().GetPredicates() != nil)
+			hasGroupBy := queryInfo.GetGroupByFieldId() >= 0 || len(queryInfo.GetGroupByFieldIds()) > 0
 			params = map[string]any{
 				common.TopKKey:         queryInfo.GetTopk(),
 				common.SearchParamKey:  queryInfo.GetSearchParams(),
 				common.SegmentNumKey:   estSegmentNum,
 				common.WithFilterKey:   withFilter && !isSecondStageSearch,
 				common.DataTypeKey:     int32(plan.GetVectorAnns().GetVectorType()),
-				common.WithOptimizeKey: paramtable.Get().AutoIndexConfig.EnableOptimize.GetAsBool() && req.GetReq().GetIsTopkReduce() && queryInfo.GetGroupByFieldId() < 0,
+				common.WithOptimizeKey: paramtable.Get().AutoIndexConfig.EnableOptimize.GetAsBool() && req.GetReq().GetIsTopkReduce() && !hasGroupBy,
 				common.CollectionKey:   req.GetReq().GetCollectionID(),
 				common.RecallEvalKey:   req.GetReq().GetIsRecallEvaluation(),
 			}
@@ -95,7 +100,7 @@ func OptimizeSearchParams(ctx context.Context, req *querypb.SearchRequest, query
 				isFloatVector := plan.GetVectorAnns().GetVectorType() <= planpb.VectorType_BFloat16Vector && plan.GetVectorAnns().GetVectorType() >= planpb.VectorType_FloatVector
 				minDimThreshold := paramtable.Get().AutoIndexConfig.GlobalRefineMinDimThreshold.GetAsInt64()
 				// Disable global refine for group_by, non-float vector queries, and low-dimension vectors
-				if queryInfo.GetGroupByFieldId() < 0 && isFloatVector && dimFunc(plan.GetVectorAnns().GetFieldId()) >= minDimThreshold {
+				if !hasGroupBy && isFloatVector && dimFunc(plan.GetVectorAnns().GetFieldId()) >= minDimThreshold {
 					params[common.SearchTopkRatioKey] = float32(paramtable.Get().AutoIndexConfig.GlobalRefineSearchTopkRatio.GetAsFloat())
 					params[common.RefineTopkRatioKey] = float32(paramtable.Get().AutoIndexConfig.GlobalRefineRefineTopkRatio.GetAsFloat())
 				}
@@ -119,7 +124,7 @@ func OptimizeSearchParams(ctx context.Context, req *querypb.SearchRequest, query
 			}
 			req.Req.IsTopkReduce = isTopkReduce
 			if isRecallEvaluation, ok := params[common.RecallEvalKey]; ok {
-				req.Req.IsRecallEvaluation = isRecallEvaluation.(bool) && queryInfo.GetGroupByFieldId() < 0
+				req.Req.IsRecallEvaluation = isRecallEvaluation.(bool) && !hasGroupBy
 			} else {
 				req.Req.IsRecallEvaluation = false
 			}
@@ -136,12 +141,19 @@ func OptimizeSearchParams(ctx context.Context, req *querypb.SearchRequest, query
 		if params != nil {
 			queryInfo.SearchParams = params[common.SearchParamKey].(string)
 		}
+		if autoInFilter {
+			updatedSearchParams, err := setAutoInFilterFlag(queryInfo.GetSearchParams(), true, autoSampleRows)
+			if err != nil {
+				return nil, err
+			}
+			queryInfo.SearchParams = updatedSearchParams
+		}
 
 		changed, err := applyStrictGroupSettings(ctx, queryInfo)
 		if err != nil {
 			return nil, err
 		}
-		if useQueryHook || useKnowhereDefaults || changed {
+		if useQueryHook || useKnowhereDefaults || changed || autoInFilter || explicitInFilter {
 			serializedExprPlan, err := proto.Marshal(&plan)
 			if err != nil {
 				log.Warn(ctx, "failed to marshal optimized plan", mlog.Err(err))

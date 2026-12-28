@@ -31,7 +31,7 @@ import (
 
 func TestManifestIndexMigrationRetainsLayoutAliases(t *testing.T) {
 	meta.NewFakeManifestStore(t)
-	catalog := metastorekv.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+	catalog := metastorekv.NewCatalog(meta.NewMetaMemoryKV(), "")
 	m := index.BootMigrationMeta(t, catalog, meta.RestartCollID)
 	index.SeedLegacyBackfillRecord(t, m, meta.RestartSegID, meta.RestartBuildID)
 	ctx := context.Background()

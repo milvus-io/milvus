@@ -23,6 +23,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/hook"
 	"github.com/milvus-io/milvus/internal/util/hookutil"
 	"github.com/milvus-io/milvus/internal/util/querymeter"
+	"github.com/milvus-io/milvus/pkg/v3/extension"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -33,18 +34,37 @@ const (
 	readUsageReturn = "return"
 )
 
-func reportReadUsage(ctx context.Context, status *commonpb.Status, reporter hook.Extension, op, db string, usage querymeter.ReadBytes) {
-	user := GetCurUserFromContextOrDefault(ctx)
-	value := reporter.Report(map[string]any{
-		hookutil.OpTypeKey:   op,
-		hookutil.DatabaseKey: db,
-		hookutil.UsernameKey: user,
-		hookutil.BytesKey:    usage.Total(),
-	})
-	SetReportValue(status, value)
+// Capture both decisions once per RPC. A dedicated reporter implies metering,
+// while enabling counters alone leaves the ordinary hook in charge of cost.
+type requestUsage struct {
+	reporter     hook.Extension
+	collectRead  bool
+	collectWrite bool
+}
 
+func (node *Proxy) requestUsage() requestUsage {
+	reporter := extension.RequestUsageReporter()
+	enabled := reporter != nil || Params.ProxyCfg.EnableByteUsageMetrics.GetAsBool()
+	return requestUsage{
+		reporter:     reporter,
+		collectRead:  enabled && node.viewQueryClient != nil,
+		collectWrite: enabled,
+	}
+}
+
+func reportReadUsage(ctx context.Context, status *commonpb.Status, reporter hook.Extension, op, db string, usage querymeter.ReadBytes) {
 	nodeID := paramtable.GetStringNodeID()
-	metrics.ProxyReportValue.WithLabelValues(nodeID, op, db, user).Add(float64(value))
+	if reporter != nil {
+		user := GetCurUserFromContextOrDefault(ctx)
+		value := reporter.Report(map[string]any{
+			hookutil.OpTypeKey:   op,
+			hookutil.DatabaseKey: db,
+			hookutil.UsernameKey: user,
+			hookutil.BytesKey:    usage.Total(),
+		})
+		SetReportValue(status, value)
+		metrics.ProxyReportValue.WithLabelValues(nodeID, op, db, user).Add(float64(value))
+	}
 	metrics.ProxyReadUsageBytes.WithLabelValues(nodeID, op, db, readUsageQuery).Add(float64(usage.Queried))
 	metrics.ProxyReadUsageBytes.WithLabelValues(nodeID, op, db, readUsageReturn).Add(float64(usage.Returned))
 }
@@ -55,11 +75,12 @@ type mutationUsage struct {
 	hasQuery   bool
 }
 
-func reportMutationUsage(ctx context.Context, status *commonpb.Status, reporter hook.Extension, op, db string, report map[string]any, usage mutationUsage) {
+func (u requestUsage) reportMutation(ctx context.Context, status *commonpb.Status, op, db string, report map[string]any, usage mutationUsage) {
 	success := merr.Ok(status)
-	metered := reporter != nil
-	if metered {
-		if !success || ctx.Err() != nil {
+	publish := u.collectWrite && success && ctx.Err() == nil
+	reporter := u.reporter
+	if reporter != nil {
+		if !publish {
 			return
 		}
 		report[hookutil.WriteBytesKey] = usage.writeBytes
@@ -81,7 +102,7 @@ func reportMutationUsage(ctx context.Context, status *commonpb.Status, reporter 
 
 	nodeID := paramtable.GetStringNodeID()
 	metrics.ProxyReportValue.WithLabelValues(nodeID, op, db, user).Add(float64(value))
-	if metered {
+	if publish {
 		metrics.ProxyWriteUsageBytes.WithLabelValues(nodeID, op, db).Add(float64(usage.writeBytes))
 		if usage.hasQuery {
 			metrics.ProxyReadUsageBytes.WithLabelValues(nodeID, op, db, readUsageQuery).Add(float64(usage.queryBytes))

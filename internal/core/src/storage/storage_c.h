@@ -37,6 +37,9 @@ InitRemoteChunkManagerSingleton(CStorageConfig c_storage_config);
 CStatus
 InitS3CrtQueueSizes(uint32_t crt_queue_sizes);
 
+uint32_t
+GetS3CrtQueueSizes();
+
 CStatus
 InitAzureForceFlatNamespace(bool enabled);
 
@@ -83,13 +86,13 @@ int32_t
 GetLoonReaderThreadPoolSize();
 
 CStatus
-InitIndexBuildReadWindow(int64_t window_bytes);
-
-CStatus
 InitExternalIopsConfig(uint32_t initial_rate, uint32_t max_rate);
 
 CStatus
 InitCredentialBrokerPolicy(const char* endpoints_json);
+
+CStatus
+InitExternalServerIdentityPolicy(bool allowed);
 
 // Plugin related APIs
 CStatus

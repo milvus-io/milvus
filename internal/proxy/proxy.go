@@ -34,6 +34,7 @@ import (
 	"github.com/milvus-io/milvus/internal/parser/planparserv2"
 	"github.com/milvus-io/milvus/internal/proxy/channelmgr"
 	"github.com/milvus-io/milvus/internal/proxy/connection"
+	"github.com/milvus-io/milvus/internal/proxy/metacache"
 	"github.com/milvus-io/milvus/internal/proxy/reqregistry"
 	"github.com/milvus-io/milvus/internal/proxy/scheduler"
 	"github.com/milvus-io/milvus/internal/proxy/taskmodel"
@@ -122,7 +123,7 @@ type Proxy struct {
 	// delete rate limiter
 	enableComplexDeleteLimit bool
 
-	slowQueries *expirable.LRU[Timestamp, *metricsinfo.SlowQuery]
+	slowQueries *expirable.LRU[UniqueID, *metricsinfo.SlowQuery]
 
 	// requests holds the DQL requests this proxy is currently serving, for
 	// ListRunningRequests / CancelRequests.
@@ -147,7 +148,7 @@ func NewProxy(ctx context.Context, factory dependency.Factory) (*Proxy, error) {
 		factory:         factory,
 		simpleLimiter:   NewSimpleLimiter(Params.QuotaConfig.AllocWaitInterval.GetAsDuration(time.Millisecond), Params.QuotaConfig.AllocRetryTimes.GetAsUint()),
 		resourceManager: resourceManager,
-		slowQueries:     expirable.NewLRU[Timestamp, *metricsinfo.SlowQuery](20, nil, time.Minute*15),
+		slowQueries:     expirable.NewLRU[UniqueID, *metricsinfo.SlowQuery](20, nil, time.Minute*15),
 		requests:        reqregistry.New(),
 	}
 	node.UpdateStateCode(commonpb.StateCode_Abnormal)
@@ -240,7 +241,7 @@ func (node *Proxy) Register() error {
 
 // initSession initialize the session of Proxy.
 func (node *Proxy) initSession() error {
-	node.session = sessionutil.NewSession(node.ctx)
+	node.session = sessionutil.NewSession(node.ctx, sessionutil.WithShardSplitCapable())
 	if node.session == nil {
 		return merr.WrapErrServiceNotReadyMsg("new session failed, maybe etcd cannot be connected")
 	}
@@ -511,6 +512,24 @@ func (node *Proxy) GetCollectionVChannels(ctx context.Context, collectionID int6
 	collInfo, err := metaCache.GetCollectionInfo(ctx, "", "", collectionID)
 	if err != nil {
 		return nil, err
+	}
+	if collInfo.ReadVChannels != nil {
+		return append([]string(nil), collInfo.ReadVChannels...), nil
+	}
+	return append([]string(nil), collInfo.VChannels...), nil
+}
+
+func (node *Proxy) RefreshCollectionVChannels(ctx context.Context, collectionID int64) ([]string, error) {
+	metaCache := node.getMetaCache()
+	if metaCache == nil {
+		return nil, merr.WrapErrServiceInternalMsg("meta cache is not initialized")
+	}
+	collInfo, err := metacache.RefreshCollectionOnce(ctx, metaCache, "", collectionID, 0)
+	if err != nil {
+		return nil, err
+	}
+	if collInfo.ReadVChannels != nil {
+		return append([]string(nil), collInfo.ReadVChannels...), nil
 	}
 	return append([]string(nil), collInfo.VChannels...), nil
 }

@@ -84,7 +84,8 @@ type SyncTask struct {
 	// here) the handler falls back to computing from FieldBinlog arrays.
 	stats *datapb.Statistics
 
-	writeRetryOpts []retry.Option
+	writeBufferSize int64
+	writeRetryOpts  []retry.Option
 
 	failureCallback func(err error)
 
@@ -157,8 +158,8 @@ func (t *SyncTask) Run(ctx context.Context) (err error) {
 	var flushedSize int64
 	switch segmentInfo.GetStorageVersion() {
 	case storage.StorageV2:
-		// New sync task means needs to flush data immediately, so do not need to buffer data in writer again.
-		writer := NewBulkPackWriterV2(t.metacache, t.schema, t.chunkManager, t.allocator, 0,
+		// Non-import syncs leave the buffer size at zero for immediate flush.
+		writer := NewBulkPackWriterV2(t.metacache, t.schema, t.chunkManager, t.allocator, t.writeBufferSize,
 			packed.DefaultMultiPartUploadSize, t.storageConfig, columnGroups, t.writeRetryOpts...)
 		t.insertBinlogs, t.deltaBinlog, t.statsBinlogs, t.bm25Binlogs, t.manifestPath, flushedSize, t.stats, err = writer.Write(ctx, t.pack)
 		statsWriter = writer
@@ -168,7 +169,7 @@ func (t *SyncTask) Run(ctx context.Context) (err error) {
 			// Write/Close may consume the native writer even on failure. Rebuild
 			// the writer and its accounting for every attempt; only a complete
 			// attempt may publish the batch in the manifest.
-			writer = NewBulkPackWriterV3(t.metacache, t.schema, t.chunkManager, t.allocator, 0,
+			writer = NewBulkPackWriterV3(t.metacache, t.schema, t.chunkManager, t.allocator, t.writeBufferSize,
 				packed.DefaultMultiPartUploadSize, t.storageConfig, columnGroups, segmentInfo.ManifestPath(), t.writeRetryOpts...)
 			t.insertBinlogs, t.deltaBinlog, t.statsBinlogs, t.bm25Binlogs, t.manifestPath, flushedSize, t.stats, err = writer.Write(ctx, t.pack)
 			return err
@@ -315,6 +316,21 @@ func resolveColumnGroups(segmentInfo *metacache.SegmentInfo, schema *schemapb.Co
 
 func (t *SyncTask) calcColumnStats() map[int64]storagecommon.ColumnStats {
 	result := make(map[int64]storagecommon.ColumnStats)
+	if !t.pack.hasInserts() {
+		return result
+	}
+
+	if len(t.pack.insertRecords) > 0 {
+		for _, field := range typeutil.GetAllFieldSchemas(t.schema) {
+			id := field.GetFieldID()
+			var size int64
+			for _, rec := range t.pack.insertRecords {
+				size += int64(storage.ActualSizeInBytes(rec.Column(id).Data()))
+			}
+			result[id] = storagecommon.ColumnStats{AvgSize: size / t.pack.batchRows}
+		}
+		return result
+	}
 
 	memorySizes := make(map[int64]int64)
 	rowNums := make(map[int64]int64)
@@ -372,6 +388,8 @@ func (t *SyncTask) MarshalJSON() ([]byte, error) {
 	deltaRowCount := int64(0)
 	if t.pack != nil && t.pack.deltaData != nil {
 		deltaRowCount = t.pack.deltaData.RowCount
+	} else if t.pack != nil {
+		deltaRowCount = t.pack.deltaBatch.Rows
 	}
 	flushedSize, execTime := t.flushedSize, t.execTime
 	t.statsMu.Unlock()

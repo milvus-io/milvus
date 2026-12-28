@@ -1467,6 +1467,7 @@ func TestImportNewReader(t *testing.T) {
 	req = &internalpb.ImportFile{
 		Paths: []string{"1.parquet"},
 	}
+	cm.EXPECT().Size(ctx, "1.parquet").Return(0, merr.WrapErrImportFailed("io error")).Once()
 	checkFunc("io error", req, options)
 
 	// accepts only one csv file

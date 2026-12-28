@@ -22,7 +22,6 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/json"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -491,58 +490,6 @@ func Test_binaryVector2Bytes(t *testing.T) {
 	assert.NotEmpty(t, ret)
 }
 
-func TestVectorsArray_AsPbVectorArray(t *testing.T) {
-	dim := int64(1)
-	t.Run("vector_ok", func(t *testing.T) {
-		vector := []float32{1, 2}
-		v := VectorsArray{
-			Dim:     dim,
-			Vectors: vector,
-		}
-		ret := v.AsPbVectorArray()
-		da, ok := ret.Array.(*milvuspb.VectorsArray_DataArray)
-		assert.True(t, ok)
-		assert.Equal(t, dim, da.DataArray.Dim)
-		assert.Equal(t, vector, da.DataArray.GetFloatVector().Data)
-	})
-	t.Run("binary_vector_ok", func(t *testing.T) {
-		bv := []byte("somebytes")
-		v := VectorsArray{
-			// IDs: ,
-			Dim:           dim,
-			BinaryVectors: bv,
-		}
-		ret := v.AsPbVectorArray()
-		da, ok := ret.Array.(*milvuspb.VectorsArray_DataArray)
-		assert.True(t, ok)
-		assert.Equal(t, dim, da.DataArray.Dim)
-		assert.Equal(t, bv, da.DataArray.GetBinaryVector())
-	})
-	t.Run("ids_ok", func(t *testing.T) {
-		ids := []int64{1, 2, 3}
-		cn := "collection"
-		paritions := []string{"p1", "p2"}
-		field := "field"
-		v := VectorsArray{
-			IDs: &VectorIDs{
-				CollectionName: cn,
-				PartitionNames: paritions,
-				FieldName:      field,
-				IDArray:        ids,
-			},
-		}
-		ret := v.AsPbVectorArray()
-		ia, ok := ret.Array.(*milvuspb.VectorsArray_IdArray)
-		assert.True(t, ok)
-		assert.Equal(t, cn, ia.IdArray.CollectionName)
-		assert.Equal(t, paritions, ia.IdArray.PartitionNames)
-		assert.Equal(t, field, ia.IdArray.FieldName)
-		ints, ok := ia.IdArray.IdArray.IdField.(*schemapb.IDs_IntId)
-		assert.True(t, ok)
-		assert.Equal(t, ids, ints.IntId.Data)
-	})
-}
-
 // The low-level /api/v1 API decoded straight into []bool, []float32 and
 // friends, so a null element silently became the zero value -- false, 0, an
 // empty string -- and was stored, searched or measured as a value the caller
@@ -648,16 +595,6 @@ func TestLowLevelAPIRejectsNull(t *testing.T) {
 		require.NotNil(t, ids)
 	})
 
-	t.Run("distance ids", func(t *testing.T) {
-		var v VectorsArray
-		err := json.Unmarshal([]byte(`{"ids": {"collection_name": "c", "field_name": "f", "id_array": [1, null, 3]}}`), &v)
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "null")
-
-		require.NoError(t, json.Unmarshal(
-			[]byte(`{"ids": {"collection_name": "c", "field_name": "f", "id_array": [1, 3]}}`), &v))
-	})
-
 	t.Run("binary search vectors", func(t *testing.T) {
 		var req SearchRequest
 		err := json.Unmarshal([]byte(`{"binary_vectors": [null]}`), &req)
@@ -665,14 +602,5 @@ func TestLowLevelAPIRejectsNull(t *testing.T) {
 		assert.Contains(t, err.Error(), "null")
 
 		require.NoError(t, json.Unmarshal([]byte(`{"binary_vectors": ["AQI="]}`), &req))
-	})
-
-	t.Run("distance vectors", func(t *testing.T) {
-		var v VectorsArray
-		err := json.Unmarshal([]byte(`{"dim": 2, "vectors": [0.1, null]}`), &v)
-		assert.Error(t, err)
-		assert.Contains(t, err.Error(), "null")
-
-		assert.NoError(t, json.Unmarshal([]byte(`{"dim": 2, "vectors": [0.1, 0.2]}`), &v))
 	})
 }

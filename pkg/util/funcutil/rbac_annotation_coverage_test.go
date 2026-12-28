@@ -42,8 +42,6 @@ const (
 var rbacAnnotationAllowlist = map[protoreflect.Name]string{
 	// AllocTimestamp only allocates a logical timestamp and does not access user data.
 	"AllocTimestamp": "logical timestamp allocation without object access",
-	// CalcDistance is a deprecated endpoint that returns service-unavailable before object access.
-	"CalcDistance": "deprecated endpoint rejected before object access",
 	// CheckHealth is the unauthenticated readiness probe used by clients and orchestration.
 	"CheckHealth": "health probe",
 	// ComputePhraseMatchSlop runs text analysis from request literals without object lookup.

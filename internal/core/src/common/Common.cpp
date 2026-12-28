@@ -22,7 +22,7 @@
 #include "gflags/gflags.h"
 #include "glog/logging.h"
 #include "log/Log.h"
-#include "storage/LoadAdmissionController.h"
+#include "cachinglayer/LoadAdmissionController.h"
 #include "tantivy-binding.h"
 
 namespace milvus {
@@ -57,7 +57,7 @@ SetLoadTransientBudgetBytes(int64_t bytes) {
         LOG_WARN("ignore invalid load transient budget bytes: {}", bytes);
         return;
     }
-    storage::LoadAdmissionController::SetLoadTransientBudgetBytes(
+    cachinglayer::LoadAdmissionController::SetLoadTransientBudgetBytes(
         static_cast<size_t>(bytes));
     LOG_INFO("set load transient budget bytes: {}", bytes);
 }
@@ -68,7 +68,7 @@ SetLoadAdmissionSlots(int64_t slots) {
         LOG_WARN("ignore invalid load admission slots: {}", slots);
         return;
     }
-    storage::LoadAdmissionController::GetInstance().SetCapacitySlots(
+    cachinglayer::LoadAdmissionController::GetInstance().SetCapacitySlots(
         static_cast<size_t>(slots));
     LOG_INFO("set load admission slots: {}", slots);
 }

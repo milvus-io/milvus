@@ -101,29 +101,50 @@ type ManifestIndexInfo struct {
 	Properties                map[string]string
 }
 
-// ManifestIndexFilePathInfo projects one manifest index entry into the load
-// metadata QueryNode consumes. It returns false for an entry that cannot
-// produce a safe file list, which the caller treats as "no manifest artifact".
-func ManifestIndexFilePathInfo(segmentID int64, manifestIndex ManifestIndexInfo) (*indexpb.IndexFilePathInfo, bool) {
-	if manifestIndex.Path == "" || manifestIndex.IndexName == "" || manifestIndex.IndexType == "" ||
-		manifestIndex.IndexStorePathVersion < indexpb.IndexStorePathVersion_INDEX_STORE_PATH_VERSION_BUILD_ROOTED ||
-		manifestIndex.NumRows < 0 || manifestIndex.SerializedSize < 0 || manifestIndex.MemSize < 0 ||
-		len(manifestIndex.IndexFileKeys) == 0 {
+// MatchesSegmentPath verifies the resolved artifact root of a pinned index.
+func (i ManifestIndexInfo) MatchesSegmentPath(rootPath string, collectionID, partitionID, segmentID int64, manifestPath string) bool {
+	builder := metautil.NewIndexPathBuilder(rootPath, i.IndexStorePathVersion,
+		collectionID, partitionID, segmentID, i.BuildID, i.IndexVersion).WithManifestPath(manifestPath)
+	if metautil.IsSegmentRooted(i.IndexStorePathVersion) {
+		return i.Path == builder.BuildPrefix()
+	}
+	return path.Clean(i.Path) == builder.BuildPrefix()
+}
+
+// FilePaths resolves plain file keys without letting one escape its artifact root.
+func (i ManifestIndexInfo) FilePaths() ([]string, bool) {
+	if i.Path == "" || len(i.IndexFileKeys) == 0 {
 		return nil, false
 	}
-
-	filePaths := make([]string, 0, len(manifestIndex.IndexFileKeys))
-	for _, fileKey := range manifestIndex.IndexFileKeys {
+	filePaths := make([]string, 0, len(i.IndexFileKeys))
+	for _, fileKey := range i.IndexFileKeys {
 		// Index file keys are plain file names under Path. Reject anything that
 		// could escape the artifact directory of a manifest we did not write.
 		if fileKey == "" || path.IsAbs(fileKey) || path.Base(fileKey) != fileKey || fileKey == "." || fileKey == ".." {
 			return nil, false
 		}
-		if metautil.IsSegmentRooted(manifestIndex.IndexStorePathVersion) {
-			filePaths = append(filePaths, strings.TrimRight(manifestIndex.Path, "/")+"/"+fileKey)
+		if metautil.IsSegmentRooted(i.IndexStorePathVersion) {
+			filePaths = append(filePaths, strings.TrimRight(i.Path, "/")+"/"+fileKey)
 		} else {
-			filePaths = append(filePaths, path.Join(manifestIndex.Path, fileKey))
+			filePaths = append(filePaths, path.Join(i.Path, fileKey))
 		}
+	}
+	return filePaths, true
+}
+
+// ManifestIndexFilePathInfo projects one manifest index entry into the load
+// metadata QueryNode consumes. It returns false for an entry that cannot
+// produce a safe file list, which the caller treats as "no manifest artifact".
+func ManifestIndexFilePathInfo(segmentID int64, manifestIndex ManifestIndexInfo) (*indexpb.IndexFilePathInfo, bool) {
+	if manifestIndex.IndexName == "" || manifestIndex.IndexType == "" ||
+		manifestIndex.IndexStorePathVersion < indexpb.IndexStorePathVersion_INDEX_STORE_PATH_VERSION_BUILD_ROOTED ||
+		manifestIndex.NumRows < 0 || manifestIndex.SerializedSize < 0 || manifestIndex.MemSize < 0 {
+		return nil, false
+	}
+
+	filePaths, ok := manifestIndex.FilePaths()
+	if !ok {
+		return nil, false
 	}
 
 	return &indexpb.IndexFilePathInfo{
@@ -176,14 +197,7 @@ func (i ManifestIndexInfo) EncryptionState() indexpb.IndexEncryptionState {
 func ManifestIndexFilePathInfoForSegment(rootPath string, manifestPath string, collectionID, partitionID, segmentID int64,
 	entry ManifestIndexInfo,
 ) (*indexpb.IndexFilePathInfo, bool) {
-	expected := metautil.NewIndexPathBuilder(rootPath, entry.IndexStorePathVersion,
-		collectionID, partitionID, segmentID,
-		entry.BuildID, entry.IndexVersion).WithManifestPath(manifestPath).BuildPrefix()
-	if metautil.IsSegmentRooted(entry.IndexStorePathVersion) {
-		if entry.Path != expected {
-			return nil, false
-		}
-	} else if path.Clean(entry.Path) != expected {
+	if !entry.MatchesSegmentPath(rootPath, collectionID, partitionID, segmentID, manifestPath) {
 		return nil, false
 	}
 	return ManifestIndexFilePathInfo(segmentID, entry)

@@ -57,58 +57,6 @@ func ReleaseRecords(results []RetrieveSegmentResult) {
 	}
 }
 
-// RetrieveOption adjusts one Retrieve.
-type RetrieveOption func(*retrieveOptions)
-
-type retrieveOptions struct {
-	forceArrow bool
-}
-
-// WithArrowTransport makes the retrieve take the Arrow path whatever
-// common.interface.zeroCopy says: a Materialize retrieve, whose reply is
-// Arrow (shouldUseArrowTransport).
-func WithArrowTransport() RetrieveOption {
-	return func(o *retrieveOptions) { o.forceArrow = true }
-}
-
-// retrieveOnSegments performs retrieve on listed segments
-// all segment ids are validated before calling this function
-func retrieveOnSegments(ctx context.Context, mgr *Manager, segments []Segment, segType SegmentType, plan *RetrievePlan, req *querypb.QueryRequest, opts ...RetrieveOption) ([]RetrieveSegmentResult, error) {
-	resultCh := make(chan RetrieveSegmentResult, len(segments))
-	var o retrieveOptions
-	for _, opt := range opts {
-		opt(&o)
-	}
-
-	read := NewSegmentRetriever(req, plan, len(segments), segType, o.forceArrow)
-	retriever := func(ctx context.Context, seg Segment) error {
-		result, err := read(ctx, seg)
-		if err == nil {
-			resultCh <- result
-		}
-		return err
-	}
-
-	err := doOnSegments(ctx, mgr, segments, retriever)
-	close(resultCh)
-
-	results := make([]RetrieveSegmentResult, 0, len(segments))
-	for r := range resultCh {
-		results = append(results, r)
-	}
-	if err != nil {
-		// Drain first, then release. The segments that DID succeed have
-		// already pushed their results, and on the Arrow path each one holds a
-		// cdata-imported record whose C memory is freed by a release callback,
-		// not by the GC -- so returning without draining leaks the entire
-		// payload of every surviving segment. A canceled context or a segment
-		// released mid-query is routine, so this accumulates.
-		ReleaseRecords(results)
-		return nil, err
-	}
-	return results, nil
-}
-
 // NewSegmentRetriever prepares the shared plan against the entire selection.
 func NewSegmentRetriever(req *querypb.QueryRequest, plan *RetrievePlan, count int, segType SegmentType, forceArrow bool) func(context.Context, Segment) (RetrieveSegmentResult, error) {
 	plan.SetIgnoreNonPk(shouldEnableIgnoreNonPk(req, count, plan.ShouldIgnoreNonPk()))
@@ -260,5 +208,13 @@ func shouldUseArrowTransport(req *querypb.QueryRequest, plan *RetrievePlan, forc
 	// selection's row refs and copy nothing. Unmeasured -- the claim is from
 	// reading the two pipelines, not from a benchmark.
 	hasOrderBy := len(req.GetReq().GetOrderByFields()) > 0
-	return !hasAggregation && !hasOrderBy && !plan.IsIgnoreNonPk()
+	// calc_distance is excluded because the internally-injected target vector
+	// field is not a user output column, so it is not present in the Arrow
+	// record and cannot be materialized for the distance computation. The
+	// protobuf path carries it in segcorepb.RetrieveResults.FieldsData. The
+	// flag is recorded on the RetrievePlan by the QueryNode (from its already
+	// parsed plan), so this stays a field read rather than a re-unmarshal of
+	// the serialized expr plan.
+	hasCalcDistance := plan.GetReturnDistance()
+	return !hasAggregation && !hasOrderBy && !hasCalcDistance && !plan.IsIgnoreNonPk()
 }

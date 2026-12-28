@@ -49,10 +49,18 @@ func TestServerBuilderWiresChannelViewCatalog(t *testing.T) {
 	writer, err := streamingnode.NewCataLog(store).ClaimRecoveryWriter(t.Context(), "p", 1)
 	require.NoError(t, err)
 	require.NoError(t, writer.SaveQueryViews(t.Context(), "p", []*viewpb.QueryViewOfShard{view}))
-	NewServerBuilder().WithETCD(client).WithMetaKV(store).
+	s := NewServerBuilder().WithETCD(client).WithMetaKV(store).
 		WithChunkManager(storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))).
 		WithMixCoordClient(syncutil.NewFuture[types.MixCoordClient]()).Build()
-	defer resource.Release()
+	defer func() {
+		if s.pkindexManager != nil {
+			s.pkindexManager.Close()
+		}
+		if s.pkindexManifestClient != nil {
+			s.pkindexManifestClient.Close()
+		}
+		resource.Release()
+	}()
 	recovered, err := resource.Resource().StreamingNodeCatalog().ListQueryViews(t.Context(), "p")
 	require.NoError(t, err)
 	require.Len(t, recovered, 1)

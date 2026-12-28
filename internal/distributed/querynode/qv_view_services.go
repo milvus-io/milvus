@@ -5,6 +5,7 @@ import (
 	"github.com/milvus-io/milvus/internal/querynodev2/qnview"
 	"github.com/milvus-io/milvus/internal/views/sqscheduler"
 	"github.com/milvus-io/milvus/internal/views/viewquery"
+	"github.com/milvus-io/milvus/internal/views/worknode/handler"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/nodescheduler"
@@ -13,7 +14,7 @@ import (
 
 func (s *Server) registerQueryViewServers() {
 	node, _ := s.querynode.(*qn.QueryNode)
-	handler := qnview.NewQNQueryViewHandler(&lazyQNSegmentManager{
+	queryViewHandler := qnview.NewQNQueryViewHandler(&lazyQNSegmentManager{
 		scheduler: nodescheduler.Get(),
 		build: func() qnview.SegmentManager {
 			if node == nil {
@@ -29,10 +30,12 @@ func (s *Server) registerQueryViewServers() {
 		},
 	})
 	var scheduler *sqscheduler.SQScheduler
+	var options []handler.SyncServerOption
 	if node != nil {
 		scheduler = sqscheduler.NewSQScheduler(paramtable.GetNodeID(), metrics.QueryNodeSQScheduler)
-		node.SetQueryViewServices(handler, scheduler)
+		node.SetQueryViewServices(queryViewHandler, scheduler)
+		options = append(options, handler.WithResourceWatermarks(node.QueryViewResourceWatermarks))
 	}
-	registerQueryViewSyncHandler(s.grpcServer, handler)
-	viewpb.RegisterViewQueryServiceServer(s.grpcServer, viewquery.NewFramework(handler, handler.LocalOptimizer(), scheduler))
+	registerQueryViewSyncHandler(s.grpcServer, queryViewHandler, options...)
+	viewpb.RegisterViewQueryServiceServer(s.grpcServer, viewquery.NewFramework(queryViewHandler, queryViewHandler.LocalOptimizer(), scheduler))
 }

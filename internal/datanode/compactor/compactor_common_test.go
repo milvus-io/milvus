@@ -1,15 +1,24 @@
 package compactor
 
 import (
+	"context"
+	"sync"
 	"testing"
 
+	"github.com/apache/arrow/go/v17/arrow"
+	"github.com/bytedance/mockey"
 	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/datanode/taskcost"
+	binlogio "github.com/milvus-io/milvus/internal/flushcommon/io"
+	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/indexcgopb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
@@ -272,4 +281,94 @@ func fieldBinlogEntriesForTest(fieldBinlogs []*datapb.FieldBinlog, fieldID int64
 		}
 	}
 	return entries
+}
+
+func TestCompactionReadBasis(t *testing.T) {
+	plan := &datapb.CompactionPlan{MaxSize: 1024}
+	segment := func(n int64) *datapb.CompactionSegmentBinlogs {
+		return &datapb.CompactionSegmentBinlogs{FieldBinlogs: []*datapb.FieldBinlog{
+			{Binlogs: []*datapb.Binlog{{MemorySize: n}}},
+		}}
+	}
+	plan.SegmentBinlogs = []*datapb.CompactionSegmentBinlogs{segment(100), segment(200)}
+	require.EqualValues(t, 300, compactionReadBasis(plan))
+	plan.SegmentBinlogs = []*datapb.CompactionSegmentBinlogs{segment(800), segment(800)}
+	require.EqualValues(t, 1024, compactionReadBasis(plan))
+	plan.SegmentBinlogs = []*datapb.CompactionSegmentBinlogs{segment(100), segment(0)}
+	require.EqualValues(t, 1024, compactionReadBasis(plan))
+	plan.SegmentBinlogs = nil
+	require.EqualValues(t, 1024, compactionReadBasis(plan))
+	plan.ReadBasisBytes = 41
+	plan.SegmentBinlogs = []*datapb.CompactionSegmentBinlogs{segment(500)}
+	require.EqualValues(t, 41, compactionReadBasis(plan))
+}
+
+// Manifest inserts use the FFI reader. The packed reader below is opened only
+// for delete logs, so its argument checks the full option chain to storage.
+func TestCompactionDeleteReadBuffer(t *testing.T) {
+	setupBumpUTEnv(t)
+	fix := buildBumpFixture(t, withTargetDroppedField(bumpFxTextField),
+		withDeletedPKs(map[any]uint64{int64(1): bumpFxTS(1) + 1}))
+	cm := fix.task.chunkManager
+	for _, name := range []string{"bump", "sort", "cluster", "mergeSplit", "mergeSort"} {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			plan := proto.Clone(fix.task.plan).(*datapb.CompactionPlan)
+			plan.ReadBasisBytes = 64 << 20
+			params := fix.task.compactionParams
+			keys := []int64{bumpFxPKField}
+			var task Compactor
+			switch name {
+			case "bump":
+				task = NewBumpSchemaVersionCompactionTask(ctx, cm, plan, params)
+			case "sort":
+				plan.Type = datapb.CompactionType_SortCompaction
+				task = NewSortCompactionTask(ctx, cm, plan, params, keys)
+			case "cluster":
+				plan.Type = datapb.CompactionType_ClusteringCompaction
+				plan.ClusteringKeyField = bumpFxPKField
+				plan.MaxSegmentRows = plan.TotalRows
+				task = NewClusteringCompactionTask(ctx, binlogio.NewBinlogIO(cm), plan, params)
+			case "mergeSplit", "mergeSort":
+				plan.Type = datapb.CompactionType_MixCompaction
+				params.UseMergeSort = name == "mergeSort"
+				if params.UseMergeSort {
+					params.MaxSegmentMergeSort = 2
+					plan.SegmentBinlogs[0].IsSorted = true
+					second := proto.Clone(plan.SegmentBinlogs[0]).(*datapb.CompactionSegmentBinlogs)
+					second.SegmentID++
+					plan.SegmentBinlogs = append(plan.SegmentBinlogs, second)
+					plan.TotalRows *= 2
+				}
+				task = NewMixCompactionTask(ctx, binlogio.NewBinlogIO(cm), cm, plan, params, keys)
+			}
+
+			var mu sync.Mutex
+			var buffers []int64
+			stop := errors.New("stop at delete reader")
+			patch := mockey.Mock(packed.NewPackedReaderWithExtfs).To(func(_ []string, _ *arrow.Schema, size int64,
+				_ *indexpb.StorageConfig, _ *indexcgopb.StoragePluginContext, _ packed.ExternalReaderContext, _ ...packed.ReaderOption,
+			) (*packed.PackedReader, error) {
+				mu.Lock()
+				buffers = append(buffers, size)
+				mu.Unlock()
+				return nil, stop
+			}).Build()
+			defer patch.UnPatch()
+
+			result, err := task.Compact()
+			if name == "sort" {
+				require.NoError(t, err)
+				require.Equal(t, datapb.CompactionTaskState_failed, result.GetState())
+			} else {
+				require.ErrorIs(t, err, stop)
+			}
+			readers := len(plan.SegmentBinlogs)
+			require.Len(t, buffers, readers)
+			for _, size := range buffers {
+				require.Equal(t, taskcost.NewBudget(plan.ReadBasisBytes).ReadBatchBytes(readers), size)
+			}
+		})
+	}
 }

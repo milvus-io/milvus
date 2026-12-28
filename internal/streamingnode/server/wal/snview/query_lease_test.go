@@ -9,8 +9,8 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus/internal/views/qviews"
+	"github.com/milvus-io/milvus/internal/views/viewquery"
 	"github.com/milvus-io/milvus/internal/views/worknode/handler"
-	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
@@ -200,34 +200,25 @@ func TestServingLeaseConfigurationIsCaptured(t *testing.T) {
 }
 
 func TestServingLeaseCancellationReleasesMVCCWait(t *testing.T) {
-	for _, search := range []bool{false, true} {
-		t.Run(map[bool]string{false: "query", true: "search"}[search], func(t *testing.T) {
-			h, shard, entry, _, reports := leasedUpView(t, time.Minute)
-			h.resMgr.(*mockResourceManager).runtime = &mockQueryRuntime{}
-			ctx, cancel := context.WithCancel(context.Background())
-			defer cancel()
-			patch := mockey.Mock((*mockQueryRuntime).WaitMVCCVisible).To(func(_ *mockQueryRuntime, ctx context.Context, _, _ uint64) error {
-				shard.mu.Lock()
-				entry.leaseExpireAt = time.Now().Add(-time.Second)
-				shard.mu.Unlock()
-				pushLeaseDown(h, reports)
-				require.Equal(t, qviews.QueryViewStateUp, entry.sm.State())
-				cancel()
-				return ctx.Err()
-			}).Build()
-			defer patch.UnPatch()
-			version := newPreparingSNView(1).QueryViewKey().QueryViewVersion
-			var err error
-			if search {
-				_, err = h.AcquireSearchSegmentTasks(ctx, shard.shardID, version, &viewpb.QueryPlanMVCC{}, &internalpb.SearchRequest{}, nil)
-			} else {
-				_, err = h.AcquireQuerySegmentTasks(ctx, shard.shardID, version, &viewpb.QueryPlanMVCC{}, &internalpb.RetrieveRequest{}, nil)
-			}
-			require.ErrorIs(t, err, context.Canceled)
-			require.Zero(t, entry.queryRefs)
-			require.Equal(t, qviews.QueryViewStateDown, reports.last().State())
-		})
-	}
+	h, shard, entry, _, reports := leasedUpView(t, time.Minute)
+	h.resMgr.(*mockResourceManager).runtime = &mockQueryRuntime{}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	patch := mockey.Mock((*mockQueryRuntime).WaitMVCCVisible).To(func(_ *mockQueryRuntime, ctx context.Context, _, _ uint64) error {
+		shard.mu.Lock()
+		entry.leaseExpireAt = time.Now().Add(-time.Second)
+		shard.mu.Unlock()
+		pushLeaseDown(h, reports)
+		require.Equal(t, qviews.QueryViewStateUp, entry.sm.State())
+		cancel()
+		return ctx.Err()
+	}).Build()
+	defer patch.UnPatch()
+	version := newPreparingSNView(1).QueryViewKey().QueryViewVersion
+	_, err := h.OpenScope(ctx, viewquery.ReadScope{ShardID: shard.shardID, Version: version, MVCC: &viewpb.QueryPlanMVCC{}})
+	require.ErrorIs(t, err, context.Canceled)
+	require.Zero(t, entry.queryRefs)
+	require.Equal(t, qviews.QueryViewStateDown, reports.last().State())
 }
 
 func TestServingLeaseLatestViewAndOldVersionAccess(t *testing.T) {

@@ -49,6 +49,7 @@ func (c *run) executeWithError(args []string, flags *flag.FlagSet) error {
 	c.printBanner(flags.Output())
 	c.injectVariablesToEnv()
 	c.printHardwareInfo(flags.Output())
+	startServerCoverage()
 	lock, err := createPidFile(flags.Output(), filename, runtimeDir)
 	if err != nil {
 		panic(err)

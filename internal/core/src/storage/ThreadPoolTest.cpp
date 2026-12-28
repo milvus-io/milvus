@@ -14,6 +14,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include "storage/LoadConfig.h"
 #include <atomic>
 #include <chrono>
 #include <concepts>
@@ -35,30 +36,31 @@
 #include <folly/futures/Future.h>
 #include "common/EasyAssert.h"
 #include "gtest/gtest.h"
-#include "storage/LoadOverheadController.h"
-#include "storage/LoadAdmissionController.h"
+#include "cachinglayer/LoadOverheadController.h"
+#include "cachinglayer/LoadAdmissionController.h"
 #include "storage/ThreadPools.h"
 #include "storage/Util.h"
 
 namespace milvus {
 
 static_assert(
-    std::same_as<storage::LoadMemoryOverheadController,
-                 storage::LoadOverheadController<
+    std::same_as<cachinglayer::LoadMemoryOverheadController,
+                 cachinglayer::LoadOverheadController<
                      cachinglayer::LoadingOverheadDimension::kMemory>>);
-static_assert(std::same_as<storage::LoadFileOverheadController,
-                           storage::LoadOverheadController<
+static_assert(std::same_as<cachinglayer::LoadFileOverheadController,
+                           cachinglayer::LoadOverheadController<
                                cachinglayer::LoadingOverheadDimension::kFile>>);
 
 template <typename T>
 concept SupportsBudgetUpdate =
     requires(T& owner) { owner.UpdateBudgetBytes(size_t{0}); };
 
-static_assert(SupportsBudgetUpdate<storage::LoadMemoryOverheadController>);
-static_assert(!SupportsBudgetUpdate<storage::LoadFileOverheadController>);
+static_assert(SupportsBudgetUpdate<cachinglayer::LoadMemoryOverheadController>);
+static_assert(!SupportsBudgetUpdate<cachinglayer::LoadFileOverheadController>);
 
 TEST(LoadOverheadControllerTest, RejectsBudgetBeyondPolicyRange) {
-    auto& controller = storage::LoadMemoryOverheadController::GetInstance();
+    auto& controller =
+        cachinglayer::LoadMemoryOverheadController::GetInstance();
     EXPECT_ANY_THROW(
         controller.UpdateBudgetBytes(std::numeric_limits<size_t>::max()));
 }
@@ -110,17 +112,21 @@ TEST_F(ThreadPoolTest, ClampRespectsConfiguredBounds) {
 }
 
 TEST_F(ThreadPoolTest, LoadFileOverheadControllerIsLazyAndStable) {
-    auto& file_owner = storage::LoadFileOverheadController::GetInstance();
-    auto& memory_owner = storage::LoadMemoryOverheadController::GetInstance();
-    auto& admission = storage::LoadAdmissionController::GetInstance();
+    auto& file_owner = cachinglayer::LoadFileOverheadController::GetInstance();
+    auto& memory_owner =
+        cachinglayer::LoadMemoryOverheadController::GetInstance();
+    auto& admission = cachinglayer::LoadAdmissionController::GetInstance();
     const auto slots = admission.CapacitySlots();
     auto cleanup = folly::makeGuard(
         [&admission, slots]() { admission.SetCapacitySlots(slots); });
 
     admission.SetCapacitySlots(4);
-    auto file_group = file_owner.GetOrCreate();
-    auto same_file_group = file_owner.GetOrCreate();
-    auto memory_group = memory_owner.GetOrCreate();
+    auto file_group = file_owner.GetOrCreate(
+        milvus::storage::InitialLoadOverheadExecutorSlots());
+    auto same_file_group = file_owner.GetOrCreate(
+        milvus::storage::InitialLoadOverheadExecutorSlots());
+    auto memory_group = memory_owner.GetOrCreate(
+        milvus::storage::InitialLoadOverheadExecutorSlots());
 
     ASSERT_NE(file_group, nullptr);
     EXPECT_EQ(file_group, same_file_group);
@@ -128,7 +134,9 @@ TEST_F(ThreadPoolTest, LoadFileOverheadControllerIsLazyAndStable) {
     EXPECT_NE(file_group, memory_group);
 
     admission.SetCapacitySlots(8);
-    EXPECT_EQ(file_group, file_owner.GetOrCreate());
+    EXPECT_EQ(file_group,
+              file_owner.GetOrCreate(
+                  milvus::storage::InitialLoadOverheadExecutorSlots()));
 }
 
 TEST_F(ThreadPoolTest, WorkerSpawnFailureDoesNotFailQueuedTask) {

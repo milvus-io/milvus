@@ -261,8 +261,8 @@ func (m *Meta) PublishGroup(ctx context.Context, g *model.SegmentChangeGroup, al
 		}
 	}
 
-	// Phase 4: the composite write (SegmentMeta operators + DataView snapshot,
-	// then the terminal group in a second Update). It owns ordering (members
+	// Phase 4: the composite write (SegmentMeta operators, then the DataView
+	// snapshot, then the terminal group, each in its own Update). It owns ordering (members
 	// before superseded, the terminal group last) and the C3 checks (every
 	// member flipped visible, every superseded retired).
 	if err := m.commitSegmentChangeGroup(ctx, g, commitTs, view, extraOperators...); err != nil {

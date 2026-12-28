@@ -335,17 +335,7 @@ func expandSnapshotImportFiles(
 		return nil, nil, nil, err
 	}
 
-	// Preserve the Avro association before filtering L0 or sorting data segments.
-	if len(snapshot.Segments) != len(snapshot.ManifestPaths) {
-		return nil, nil, nil, merr.WrapErrDataIntegrityMsg("snapshot segment and Avro manifest counts differ")
-	}
-	manifestBySegment := make(map[int64]string, len(snapshot.Segments))
-	for i, segment := range snapshot.Segments {
-		if segment.GetStorageVersion() != milvusstorage.StorageV2 || segment.GetSegmentLevel() == datapb.SegmentLevel_L0 {
-			continue
-		}
-		manifestBySegment[segment.GetSegmentId()] = snapshot.ManifestPaths[i]
-	}
+	manifestBySegment := snapshot.SegmentManifestPaths
 
 	// The snapshot defines the source scope. Import all data partitions while
 	// retaining their original IDs/channels for L0 matching; target placement
@@ -382,9 +372,13 @@ func expandSnapshotImportFiles(
 	for _, segment := range segments {
 		if segment.GetStorageVersion() == milvusstorage.StorageV2 {
 			hasV2 = true
+			manifestPath := manifestBySegment[segment.GetSegmentId()]
+			if manifestPath == "" {
+				return nil, nil, nil, merr.WrapErrDataIntegrityMsg("missing Avro manifest for StorageV2 segment %d", segment.GetSegmentId())
+			}
 			ref := &internalpb.SnapshotImportV2Reference{
 				SegmentId:             segment.GetSegmentId(),
-				SnapshotManifestPath:  manifestBySegment[segment.GetSegmentId()],
+				SnapshotManifestPath:  manifestPath,
 				SnapshotFormatVersion: metadata.GetFormatVersion(),
 			}
 			if snapshot.Layout == datapb.SnapshotLayout_SnapshotLayoutSelfContained {

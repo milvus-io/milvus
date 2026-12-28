@@ -46,7 +46,7 @@
 #include "storage/KeyRetriever.h"
 #include "storage/StatusToErrorCode.h"
 #include "storage/ThreadPools.h"
-#include "storage/LoadAdmissionController.h"
+#include "cachinglayer/LoadAdmissionController.h"
 #include "storage/Util.h"
 
 namespace milvus::segcore {
@@ -75,7 +75,8 @@ int64_t
 FieldDataLoadBatchSplitTargetBytes() {
     auto target = FieldDataLoadBatchTargetBytes();
     auto budget_capacity =
-        milvus::storage::LoadAdmissionController::GetInstance().CapacityBytes();
+        milvus::cachinglayer::LoadAdmissionController::GetInstance()
+            .CapacityBytes();
     if (budget_capacity == 0) {
         return target;
     }
@@ -201,9 +202,11 @@ LoadWithStrategy(const std::vector<std::string>& remote_files,
                  const milvus_storage::ArrowFileSystemPtr& fs,
                  const std::shared_ptr<arrow::Schema> schema,
                  milvus::proto::common::LoadPriority priority,
-                 const PreparedParquetFiles& prepared_files) {
+                 const PreparedParquetFiles& prepared_files,
+                 milvus::OpContext* op_ctx) {
     auto close_channel = folly::makeGuard([&channel] { channel->close(); });
     try {
+        CheckCancellation(op_ctx, -1, "LoadWithStrategy");
         AssertInfo(remote_files.size() == row_group_lists.size(),
                    "[StorageV2] Number of remote files must match number of "
                    "row group lists");
@@ -214,6 +217,7 @@ LoadWithStrategy(const std::vector<std::string>& remote_files,
             ThreadPools::GetExecutor(milvus::PriorityForLoad(priority));
 
         for (size_t file_idx = 0; file_idx < remote_files.size(); ++file_idx) {
+            CheckCancellation(op_ctx, -1, "LoadWithStrategy");
             const auto& file = remote_files[file_idx];
             const auto& row_groups = row_group_lists[file_idx];
 
@@ -261,6 +265,7 @@ LoadWithStrategy(const std::vector<std::string>& remote_files,
                 memory_limit / blocks.size(), FILE_SLICE_SIZE.load());
 
             for (const auto& block : blocks) {
+                CheckCancellation(op_ctx, -1, "LoadWithStrategy");
                 futures.emplace_back(
                     folly::via(
                         &pool,
@@ -269,7 +274,9 @@ LoadWithStrategy(const std::vector<std::string>& remote_files,
                          file,
                          file_idx,
                          schema,
-                         reader_memory_limit]() {
+                         reader_memory_limit,
+                         op_ctx]() {
+                            CheckCancellation(op_ctx, -1, "LoadWithStrategy");
                             auto result = prepared->MakeReader(
                                 schema,
                                 reader_memory_limit,
@@ -303,6 +310,8 @@ LoadWithStrategy(const std::vector<std::string>& remote_files,
                             }
                             auto ret = std::make_shared<ArrowDataWrapper>();
                             for (int64_t i = 0; i < block.count; ++i) {
+                                CheckCancellation(
+                                    op_ctx, -1, "LoadWithStrategy");
                                 std::shared_ptr<arrow::Table> table;
                                 auto status =
                                     row_group_reader->ReadNextRowGroup(&table);
@@ -327,7 +336,9 @@ LoadWithStrategy(const std::vector<std::string>& remote_files,
             }
 
             for (auto& future : futures) {
+                CheckCancellation(op_ctx, -1, "LoadWithStrategy");
                 auto field_data = std::move(future).get();
+                CheckCancellation(op_ctx, -1, "LoadWithStrategy");
                 channel->push(field_data);
             }
         }
@@ -475,7 +486,8 @@ LoadCellBatchesAsync(OpContext* op_ctx,
         cell_count,
         batches.size(),
         memory_limit >> 20,
-        storage::LoadAdmissionController::GetInstance().CapacityBytes() >> 20,
+        cachinglayer::LoadAdmissionController::GetInstance().CapacityBytes() >>
+            20,
         FieldDataReadWindowBytes() >> 20);
 
     AssertInfo(static_cast<bool>(finalize_cell),
@@ -485,11 +497,14 @@ LoadCellBatchesAsync(OpContext* op_ctx,
     const auto token = folly::cancellation_token_merge(
         op_ctx ? op_ctx->cancellation_token : folly::CancellationToken{},
         caller_token);
-    const auto pool_priority = milvus::PriorityForLoad(priority);
-    auto& pool = ThreadPools::GetExecutor(pool_priority);
-    auto& budget = storage::LoadAdmissionController::GetInstance();
+    auto& budget = cachinglayer::LoadAdmissionController::GetInstance();
     const auto budget_priority =
-        storage::LoadAdmissionPriorityForThreadPool(pool_priority);
+        cachinglayer::LoadAdmissionController::ResolvePriority(
+            op_ctx, ToLoadSchedulingPriority(priority));
+    const auto sequence_id = op_ctx ? op_ctx->sequence_id : 0;
+    // Only the worker pool is limited to two classes.
+    auto& pool =
+        ThreadPools::GetExecutor(milvus::PriorityForLoad(budget_priority));
     std::vector<folly::SemiFuture<LoadedCellBatch>> futures;
     std::vector<LoadedCellBatch> results;
     futures.reserve(batches.size());
@@ -502,7 +517,8 @@ LoadCellBatchesAsync(OpContext* op_ctx,
             auto lease = co_await budget.AcquireAsync(
                 {batch.batch_loading_overhead_bytes, 1},
                 budget_priority,
-                token);
+                token,
+                sequence_id);
             budget_timer.End();
             const auto reader_memory_limit = BatchReaderMemoryLimit(
                 batch.batch_loaded_memory_bytes, memory_limit);

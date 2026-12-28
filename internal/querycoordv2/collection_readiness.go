@@ -25,6 +25,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
+	"github.com/milvus-io/milvus/internal/util/indexparamcheck"
 	"github.com/milvus-io/milvus/internal/views/coord/coordview"
 	"github.com/milvus-io/milvus/internal/views/coord/loadmgr"
 	"github.com/milvus-io/milvus/internal/views/coord/loadstatus"
@@ -165,9 +166,19 @@ func (s *Server) prepareAutoLoadRequest(ctx context.Context, coll *milvuspb.Desc
 		}
 		indexes = &indexpb.DescribeIndexResponse{}
 	}
+	// TODO: remove once LoadCollectionRequest.FieldIndexID is replaced by multi-index LoadConfig.
 	fieldIndexes := make(map[int64]int64)
 	for _, index := range indexes.GetIndexInfos() {
-		fieldIndexes[index.GetFieldID()] = index.GetIndexID()
+		if !indexparamcheck.IsSegmentLevelIndex(common.GetIndexType(index.GetIndexParams())) {
+			continue
+		}
+		if visible, _ := common.IsIndexVisible(index.GetIndexParams()...); !visible {
+			continue
+		}
+		fid := index.GetFieldID()
+		if cur, ok := fieldIndexes[fid]; !ok || index.GetIndexID() < cur {
+			fieldIndexes[fid] = index.GetIndexID()
+		}
 	}
 	// QueryView load configs carry explicit field IDs, including the default
 	// all-fields case; do not use the empty-list shorthand for all fields.

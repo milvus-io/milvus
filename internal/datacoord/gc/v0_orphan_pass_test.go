@@ -31,6 +31,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/index"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/metacache"
+	"github.com/milvus-io/milvus/internal/metastore"
 	metastorekv "github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/internal/storage"
@@ -101,7 +102,7 @@ func TestV0RecyclerBoundsOwnerScansDuringMigration(t *testing.T) {
 			root := t.TempDir()
 			cm := meta.MetadataOnlyCopyManager{ChunkManager: storage.NewLocalChunkManager(objectstorage.RootPath(root))}
 			meta.NewFakeManifestStore(t)
-			catalog := metastorekv.NewCatalog(meta.NewMetaMemoryKV(), root, "")
+			catalog := metastorekv.NewCatalog(meta.NewMetaMemoryKV(), "")
 			store := &countedV0Segments{MetaStore: meta.NewMetaStoreWithCollections(catalog, meta.RestartCollID)}
 			dm := &index.IndexTestMetas{}
 			mt, err := meta.NewMeta(ctx, catalog, cm, store, broker.NewMockBroker(t), index.LoadIndexTestMetas(catalog, dm))
@@ -109,11 +110,11 @@ func TestV0RecyclerBoundsOwnerScansDuringMigration(t *testing.T) {
 			t.Cleanup(mt.CloseManifestCommitExecutor)
 
 			for id := 0; id < retainedTaskCount; id++ {
-				require.NoError(t, catalog.SaveCopySegmentTask(ctx, &datapb.CopySegmentTask{
+				require.NoError(t, catalog.Update(ctx, metastore.SaveCopySegmentTask(&datapb.CopySegmentTask{
 					TaskId: int64(id + 1), CollectionId: meta.RestartCollID,
 					State:           datapb.CopySegmentTaskState_CopySegmentTaskCompleted,
 					CleanupPrefixes: []string{fmt.Sprintf("%s/index_files/%d/1/10/2001/", root, orphanBase+id)},
-				}))
+				})))
 			}
 			copies, err := copysegment.NewCopySegmentMeta(ctx, catalog, mt, dm.IndexMeta, nil, nil)
 			require.NoError(t, err)
@@ -317,7 +318,7 @@ func TestV0RecyclerCancellationDiscardsFrozenOrphans(t *testing.T) {
 	cm := storage.NewLocalChunkManager(objectstorage.RootPath(root))
 	file := path.Join(root, "index_files/5/1/10/2001/orphan")
 	require.NoError(t, cm.Write(ctx, file, []byte("index bytes")))
-	catalog := metastorekv.NewCatalog(meta.NewMetaMemoryKV(), root, "")
+	catalog := metastorekv.NewCatalog(meta.NewMetaMemoryKV(), "")
 	store := &countedV0Segments{MetaStore: meta.NewMetaStoreWithCollections(catalog, meta.RestartCollID)}
 	dm := &index.IndexTestMetas{}
 	mt, err := meta.NewMeta(ctx, catalog, cm, store, broker.NewMockBroker(t), index.LoadIndexTestMetas(catalog, dm))

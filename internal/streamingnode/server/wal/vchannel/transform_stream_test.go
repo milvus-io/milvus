@@ -12,7 +12,9 @@ import (
 )
 
 func TestTransformStreamsHaveIndependentLifetimes(t *testing.T) {
-	manager := &PChannelRecoveryManager{pchannel: "p0", closeCh: make(chan struct{}), config: PChannelManagerConfig{SummaryManager: walsummary.NewManager(walsummary.ManagerConfig{})}}
+	manager, err := NewPChannelRecoveryManager(PChannelManagerConfig{PChannel: "p0", SummaryManager: walsummary.NewManager(walsummary.ManagerConfig{})})
+	require.NoError(t, err)
+	t.Cleanup(manager.Close)
 	first, err := manager.AcquireStream(context.Background(), "p0")
 	require.NoError(t, err)
 	second, err := manager.AcquireStream(context.Background(), "p0")
@@ -26,7 +28,7 @@ func TestTransformStreamsHaveIndependentLifetimes(t *testing.T) {
 	}
 	_, err = manager.AcquireStream(context.Background(), "other")
 	require.ErrorIs(t, err, wal.ErrTransformLogVChannelUnavailable)
-	close(manager.closeCh)
+	manager.Close()
 	select {
 	case <-second.Done():
 	case <-time.After(time.Second):
@@ -37,7 +39,9 @@ func TestTransformStreamsHaveIndependentLifetimes(t *testing.T) {
 }
 
 func TestTransformStreamFollowsCallerCancellation(t *testing.T) {
-	manager := &PChannelRecoveryManager{pchannel: "p0", closeCh: make(chan struct{}), config: PChannelManagerConfig{SummaryManager: walsummary.NewManager(walsummary.ManagerConfig{})}}
+	manager, err := NewPChannelRecoveryManager(PChannelManagerConfig{PChannel: "p0", SummaryManager: walsummary.NewManager(walsummary.ManagerConfig{})})
+	require.NoError(t, err)
+	t.Cleanup(manager.Close)
 	ctx, cancel := context.WithCancel(context.Background())
 	stream, err := manager.AcquireStream(ctx, "p0")
 	require.NoError(t, err)

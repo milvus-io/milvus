@@ -28,6 +28,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/dataview"
+	"github.com/milvus-io/milvus/internal/metastore"
 	kvstreamingnode "github.com/milvus-io/milvus/internal/metastore/kv/streamingnode"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
@@ -100,7 +101,7 @@ func TestL0CompactionCursorPublicationIsAtomic(t *testing.T) {
 	defer read.UnPatch()
 	require.NoError(t, metadata.AddSegment(ctx, meta.NewSegmentInfo(&datapb.SegmentInfo{ID: 10, CollectionID: 100, PartitionID: 1, InsertChannel: "p1_100v0", State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L0, DmlPosition: &msgpb.MsgPosition{Timestamp: 200}})))
 	require.NoError(t, metadata.AddSegment(ctx, meta.NewSegmentInfo(&datapb.SegmentInfo{ID: 20, CollectionID: 100, PartitionID: 1, InsertChannel: "p1_100v0", State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L1, TransformStartAfterTimetick: 50, NumOfRows: 1, Binlogs: []*datapb.FieldBinlog{{FieldID: 100, Binlogs: []*datapb.Binlog{{EntriesNum: 1, MemorySize: 8, LogID: 1}}}}})))
-	catalog := metadata.Catalog.(dataview.Catalog)
+	catalog := metadata.Catalog
 	metadata.DataViewManager, err = dataview.RecoverManager(ctx, catalog, func(context.Context, int64) (bool, error) { return true, nil }, nil, nil, nil)
 	require.NoError(t, err)
 	_, err = metadata.DataViewManager.OnCreateCollection(ctx, dataview.CreateCollectionDataViewEvent{CollectionID: 100, VChannels: []string{"p1_100v0"}, TransformStarts: map[string]uint64{"p1_100v0": 50}})
@@ -110,7 +111,7 @@ func TestL0CompactionCursorPublicationIsAtomic(t *testing.T) {
 	task := &L0CompactionTask{meta: metadata}
 	task.taskProto.Store(&datapb.CompactionTask{CollectionID: 100, Channel: "p1_100v0", InputSegments: []int64{10}})
 	failure := merr.WrapErrServiceUnavailableMsg("injected metadata commit failure")
-	commit := mockey.Mock(mockey.GetMethod(metadata.Catalog, "AlterSegments")).Return(failure).Build()
+	commit := mockey.Mock(mockey.GetMethod(metadata.Catalog, "Update")).Return(failure).Build()
 	defer commit.UnPatch()
 	err = task.SaveSegmentMeta([]*datapb.CompactionSegment{{SegmentID: 20}})
 	require.ErrorIs(t, err, failure)
@@ -127,7 +128,7 @@ func TestL0CompactionCursorPublicationIsAtomic(t *testing.T) {
 	shard := ref.DataView().GetShards()[0]
 	require.EqualValues(t, 50, shard.GetGrowingTransformStartAfterTimetick(), "L0 must not advance W")
 	require.EqualValues(t, 200, shard.GetCompactedTransformStartAfterTimetick())
-	segments, err := metadata.Catalog.ListSegments(ctx, 100)
+	segments, err := metastore.ListSegments(ctx, metadata.Catalog, 100, "")
 	require.NoError(t, err)
 	for _, segment := range segments {
 		if segment.GetID() == 20 {
@@ -174,7 +175,7 @@ func TestL0CompactionCursorCommitsWithV3Manifest(t *testing.T) {
 	task := &L0CompactionTask{meta: metadata}
 	task.taskProto.Store(&datapb.CompactionTask{CollectionID: 100, Channel: "p1_100v0", InputSegments: []int64{10}})
 	failure := merr.WrapErrServiceUnavailableMsg("injected metadata commit failure")
-	commit := mockey.Mock(mockey.GetMethod(metadata.Catalog, "AlterSegments")).Return(failure).Build()
+	commit := mockey.Mock(mockey.GetMethod(metadata.Catalog, "Update")).Return(failure).Build()
 	defer commit.UnPatch()
 	require.ErrorIs(t, task.SaveSegmentMeta([]*datapb.CompactionSegment{l0DeltaOutput(20, basePath)}), failure)
 	unchanged := metadata.GetSegment(ctx, 20)

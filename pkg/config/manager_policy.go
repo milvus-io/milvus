@@ -167,6 +167,7 @@ func (m *Manager) RegisterConfigKey(key string) {
 	formattedKey := formatKey(key)
 	if formattedKey != "" {
 		m.declaredKeys.Insert(formattedKey, lowerKey(strings.ReplaceAll(key, "/", ".")))
+		m.EvictCachedValue(key)
 	}
 }
 
@@ -186,6 +187,7 @@ func (m *Manager) RegisterConfigKey(key string) {
 func (m *Manager) RegisterConfigPrefix(prefix string) {
 	canonicalPrefix := strings.ToLower(prefix)
 	m.registeredKeyPrefixes.Insert(canonicalPrefix, formatKeyUncached(canonicalPrefix))
+	m.EvictCachedValue(prefix)
 }
 
 // RegisterSensitiveKey marks a declared configuration key as sensitive.

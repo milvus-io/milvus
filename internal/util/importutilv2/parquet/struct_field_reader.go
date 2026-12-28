@@ -36,11 +36,12 @@ import (
 
 // StructFieldReader reads a specific field from a list<struct> column
 type StructFieldReader struct {
-	columnReader *pqarrow.ColumnReader
-	structName   string
-	field        *schemapb.FieldSchema
-	fieldIndex   int
-	dim          int
+	includedLeaves map[int]bool
+	columnReader   *pqarrow.ColumnReader
+	structName     string
+	field          *schemapb.FieldSchema
+	fieldIndex     int
+	dim            int
 	// shape is set on a reader for a sub-field the file does not carry in a
 	// struct column none of whose children is a current sub-field. Such a
 	// reader takes one leaf of the column from shape only for the list shape
@@ -169,8 +170,9 @@ func NewStructNullElementsReaders(ctx context.Context, fileReader *pqarrow.FileR
 	}
 	readers := make([]*FieldReader, 0, len(fields))
 	for _, field := range fields {
-		reader, err := wrapStructFieldReader(columnIndex, columnReader, structName, field, shape)
+		reader, err := wrapStructFieldReader(columnIndex, columnReader, includedLeaves, structName, field, shape)
 		if err != nil {
+			columnReader.Release()
 			return nil, err
 		}
 		readers = append(readers, reader)
@@ -212,6 +214,8 @@ func (s *structShapeReader) batch(index, count int64) (*arrow.Chunked, error) {
 		b.remaining--
 		if b.remaining == 0 {
 			delete(s.pending, index)
+		} else {
+			b.chunked.Retain()
 		}
 		return b.chunked, nil
 	}
@@ -225,6 +229,7 @@ func (s *structShapeReader) batch(index, count int64) (*arrow.Chunked, error) {
 	}
 	s.nextBatch++
 	if s.consumers > 1 {
+		chunked.Retain()
 		s.pending[index] = &structShapeBatch{chunked: chunked, count: count, remaining: s.consumers - 1}
 	}
 	return chunked, nil
@@ -237,7 +242,11 @@ func newStructFieldReader(ctx context.Context, fileReader *pqarrow.FileReader, c
 	if err != nil {
 		return nil, err
 	}
-	return wrapStructFieldReader(columnIndex, columnReader, structName, field, nil)
+	reader, err := wrapStructFieldReader(columnIndex, columnReader, includedLeaves, structName, field, nil)
+	if err != nil {
+		columnReader.Release()
+	}
+	return reader, err
 }
 
 // newStructColumnReader creates a reader of the given leaves of the struct
@@ -264,7 +273,7 @@ func newStructColumnReader(ctx context.Context, fileReader *pqarrow.FileReader, 
 // wrapStructFieldReader wraps a column reader of a struct column into the
 // reader of one sub-field. A non-nil shape makes it a null-elements reader
 // that takes its batches from the shared shape reader.
-func wrapStructFieldReader(columnIndex int, columnReader *pqarrow.ColumnReader, structName string,
+func wrapStructFieldReader(columnIndex int, columnReader *pqarrow.ColumnReader, includedLeaves map[int]bool, structName string,
 	field *schemapb.FieldSchema, shape *structShapeReader,
 ) (*FieldReader, error) {
 	dim := 0
@@ -284,9 +293,10 @@ func wrapStructFieldReader(columnIndex int, columnReader *pqarrow.ColumnReader, 
 	}
 
 	sfr := &StructFieldReader{
-		columnReader: columnReader,
-		structName:   structName,
-		field:        field,
+		includedLeaves: includedLeaves,
+		columnReader:   columnReader,
+		structName:     structName,
+		field:          field,
 		// Leaf pruning leaves exactly one surviving child under the struct, so
 		// the sub-field always sits at position 0 in the arrow struct this
 		// reader produces.
@@ -319,6 +329,8 @@ func (r *StructFieldReader) Next(count int64) (any, any, error) {
 	if err != nil {
 		return nil, nil, err
 	}
+
+	defer chunked.Release()
 
 	// If no more data, return nil to signal EOF
 	if chunked.Len() == 0 {

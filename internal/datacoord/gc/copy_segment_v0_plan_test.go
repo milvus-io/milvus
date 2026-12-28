@@ -33,6 +33,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/datacoord/session"
 	"github.com/milvus-io/milvus/internal/datanode/importv2"
+	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	snapshotstorage "github.com/milvus-io/milvus/internal/snapshotio/storage"
 	"github.com/milvus-io/milvus/internal/storage"
@@ -225,14 +226,14 @@ func (f *v0CopyPlanFixture) createPending(jobID, taskID, firstSegment int64) *co
 		require.NoError(f.t, f.mt.AddSegment(f.ctx, segment))
 		mappings = append(mappings, &datapb.CopySegmentIDMapping{SourceSegmentId: 20 + i, TargetSegmentId: segment.GetID(), PartitionId: segment.GetPartitionID()})
 	}
-	require.NoError(f.t, f.mt.Catalog.SaveCopySegmentJob(f.ctx, &datapb.CopySegmentJob{
+	require.NoError(f.t, f.mt.Catalog.Update(f.ctx, metastore.SaveCopySegmentJob(&datapb.CopySegmentJob{
 		JobId: jobID, CollectionId: 100, SourceCollectionId: 2, TotalSegments: 2, IdMappings: mappings,
 		State: datapb.CopySegmentJobState_CopySegmentJobExecuting, StartTs: uint64(time.Now().UnixNano()),
-	}))
-	require.NoError(f.t, f.mt.Catalog.SaveCopySegmentTask(f.ctx, &datapb.CopySegmentTask{
+	})))
+	require.NoError(f.t, f.mt.Catalog.Update(f.ctx, metastore.SaveCopySegmentTask(&datapb.CopySegmentTask{
 		TaskId: taskID, JobId: jobID, CollectionId: 100, NodeId: meta.NullNodeID, IdMappings: mappings,
 		State: datapb.CopySegmentTaskState_CopySegmentTaskPending,
-	}))
+	})))
 	f.copies = f.recover()
 	return f.copies.GetTask(f.ctx, taskID).(*copysegment.Task)
 }
@@ -295,10 +296,10 @@ func (f *v0CopyPlanFixture) assertRejected(task *copysegment.Task, reason string
 	job := reloaded.GetJob(f.ctx, task.GetJobId())
 	require.Equal(f.t, datapb.CopySegmentJobState_CopySegmentJobFailed, job.GetState())
 	require.Contains(f.t, job.GetReason(), reason)
-	rows, err := f.mt.Catalog.ListSegmentIndexes(f.ctx, 100)
+	rows, err := metastore.ListSegmentIndexes(f.ctx, f.mt.Catalog, 100)
 	require.NoError(f.t, err)
 	require.Empty(f.t, rows)
-	segments, err := f.mt.Catalog.ListSegments(f.ctx, 100)
+	segments, err := metastore.ListSegments(f.ctx, f.mt.Catalog, 100, "")
 	require.NoError(f.t, err)
 	require.Len(f.t, segments, 2)
 	for _, segment := range segments {
@@ -313,7 +314,7 @@ func (f *v0CopyPlanFixture) assertPublished(task *copysegment.Task, firstBuild i
 	reloaded := f.recover().GetTask(f.ctx, task.GetTaskId())
 	require.Equal(f.t, datapb.CopySegmentTaskState_CopySegmentTaskCompleted, reloaded.GetState())
 	require.False(f.t, reloaded.GetCleanupRequired())
-	rows, err := f.mt.Catalog.ListSegmentIndexes(f.ctx, 100)
+	rows, err := metastore.ListSegmentIndexes(f.ctx, f.mt.Catalog, 100)
 	require.NoError(f.t, err)
 	require.Len(f.t, rows, 2)
 	for _, row := range rows {

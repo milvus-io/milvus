@@ -38,7 +38,7 @@ func TestMemoryPlanRollbackAndLazyMaterialization(t *testing.T) {
 				if mandatory || id == ids[0] {
 					return nil
 				}
-				return &allocationResult{assignments: maps.Clone(currentSegmentNodes(p, id)), rowsByNode: map[int64]int64{1: 100}}
+				return &allocationResult{collectionID: p.ConfigForShard(id).CollectionID, assignments: maps.Clone(currentSegmentNodes(p, id)), rowsByNode: map[int64]int64{1: 100}}
 			}).Build()
 			defer patch.UnPatch()
 			materialize := mockey.Mock((*allocationResult).materialize).To(func(*allocationResult, *planningContext, qviews.ShardID) *qviews.QueryViewAtCoordBuilder {
@@ -87,11 +87,16 @@ func TestMemoryNativeBuilderMatchesProto(t *testing.T) {
 	builder := result.materialize(p, id)
 	expectedData := syntheticDataView(data, shard)
 	expectedData.SchemaVersion = data.SchemaVersion
-	expected := qviews.NewQueryViewAtCoordBuilder(10, expectedData, id.VChannel).SetLoadInfoVersion(7).SetAssignments(builder.Assignments()).SetPreparationPriority(p.preparationPriority(id)).Build()
+	rows := make(map[int64]int64)
+	for _, segment := range shard.SegmentsBySize {
+		rows[segment.SegmentID] = segment.RowNum
+	}
+	expected := qviews.NewQueryViewAtCoordBuilder(10, expectedData, id.VChannel).SetSegmentRowCounts(rows).SetLoadInfoVersion(7).SetAssignments(builder.Assignments()).SetPreparationPriority(p.preparationPriority(id)).Build()
 	require.True(t, proto.Equal(expected, builder.Build()))
 	// Metadata maps never alias the protobuf emitted by Build.
 	built := builder.Build()
 	built.QueryNode[0].Partitions[0].SegmentManifestVersions[0] = 999
+	built.QueryNode[0].Partitions[0].SegmentRowCounts[0] = 999
 	built.StreamingNode.PartitionStats[0].Version = 999
 	require.True(t, proto.Equal(expected, builder.Build()))
 }

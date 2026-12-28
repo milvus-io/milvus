@@ -26,6 +26,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
@@ -146,7 +147,7 @@ func TestFieldLogicalSizesDowngradeRecovery(t *testing.T) {
 			// carrying the optional statistics and stamp through as unknown fields.
 			record := proto.CloneOf(original)
 			record.ManifestPath, record.FieldLogicalSizesManifest, record.NumOfRows = tc.path, tc.stamp, tc.rows
-			require.NoError(t, mt.Catalog.AlterSegments(ctx, []*datapb.SegmentInfo{record}))
+			require.NoError(t, metastore.AlterSegments(ctx, mt.Catalog, []*datapb.SegmentInfo{record}))
 			loaded := BootMetaWithLoader(t, mt.Catalog, 2, withoutDomainMetas).GetSegment(ctx, 4)
 			require.Empty(t, loaded.GetBinlogs())
 			require.EqualValues(t, 100, loaded.GetStats().GetInsertBinlogSize())

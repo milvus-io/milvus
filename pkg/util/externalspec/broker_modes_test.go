@@ -96,11 +96,14 @@ func TestAzureBrokerIAMRequiredFieldsAndConflicts(t *testing.T) {
 		require.ErrorContains(t, err, "extfs."+ExtfsKeyAccessKeyID)
 	})
 	// Without an endpoint the same flag selects the node's workload identity,
-	// not the Broker's: the spec is admitted and needs no Broker policy.
+	// not the Broker's: the spec is admitted only when the server allows its
+	// own identity.
 	t.Run("without endpoint is node identity", func(t *testing.T) {
 		source, values := brokerModeSpec(CloudProviderAzure, "true")
 		delete(values, ExtfsKeyCredentialEndpoint)
-		require.NoError(t, ValidateSourceAndSpec(source, marshalBrokerSpec(t, FormatParquet, values), nil))
+		spec := marshalBrokerSpec(t, FormatParquet, values)
+		require.NoError(t, ValidateSourceAndSpec(source, spec, serverIdentityPolicy(t)))
+		require.ErrorContains(t, ValidateSourceAndSpec(source, spec, allowed), "allowExternalTableServerIdentity")
 	})
 	_, withoutRegion := brokerModeSpec(CloudProviderAzure, "true")
 	delete(withoutRegion, ExtfsKeyRegion)

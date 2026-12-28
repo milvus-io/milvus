@@ -200,6 +200,7 @@ type OrderedReduceStream struct {
 
 // NewReduceStream creates the Query ReduceStream selected by request semantics.
 func NewReduceStream(
+	ctx context.Context,
 	request *internalpb.RetrieveRequest,
 	schema *schemapb.CollectionSchema,
 	childStreams []ReduceStream,
@@ -212,7 +213,7 @@ func NewReduceStream(
 		if schema == nil {
 			return nil, merr.WrapErrServiceInternalMsg("Query aggregation ReduceStream requires a collection schema")
 		}
-		return newUnOrderedReduceStream(request, schema, childStreams, chunkBytes)
+		return newUnOrderedReduceStream(ctx, request, schema, childStreams, chunkBytes)
 	}
 	if request.GetIsCount() {
 		return nil, merr.WrapErrServiceUnimplemented(status.Error(codes.Unimplemented, "Query ReduceStream requires an aggregate plan for count"))
@@ -245,8 +246,8 @@ func NewReduceStream(
 
 // NewShardReduceStream resolves worker duplicate PKs by timestamp.
 // ORDER BY drains workers before sorting because a later version can change rank.
-func NewShardReduceStream(request *internalpb.RetrieveRequest, schema *schemapb.CollectionSchema, childStreams []ReduceStream, chunkBytes int) (ReduceStream, error) {
-	stream, err := NewReduceStream(request, schema, childStreams, chunkBytes)
+func NewShardReduceStream(ctx context.Context, request *internalpb.RetrieveRequest, schema *schemapb.CollectionSchema, childStreams []ReduceStream, chunkBytes int) (ReduceStream, error) {
+	stream, err := NewReduceStream(ctx, request, schema, childStreams, chunkBytes)
 	if err != nil {
 		return nil, err
 	}
@@ -524,6 +525,8 @@ func buildRetrieveChunk(units []queryReduceUnit) (*internalpb.RetrieveResults, e
 
 // UnOrderedReduceStream merges Query groups and aggregates without depending on child arrival order.
 type UnOrderedReduceStream struct {
+	ctx          context.Context
+	cancel       context.CancelFunc
 	recvMu       sync.Mutex                                        // Serializes Recv and cleanup after cancellation.
 	childStreams *reduce.ChildStreams[*internalpb.RetrieveResults] // Receives and closes child streams.
 	childBuffers []*internalpb.RetrieveResults                     // Holds available partial results, one Chunk per child.
@@ -540,6 +543,7 @@ type UnOrderedReduceStream struct {
 }
 
 func newUnOrderedReduceStream(
+	ctx context.Context,
 	request *internalpb.RetrieveRequest,
 	schema *schemapb.CollectionSchema,
 	childStreams []ReduceStream,
@@ -558,7 +562,9 @@ func newUnOrderedReduceStream(
 	if len(request.GetGroupByFieldIds()) > 0 {
 		outputBuffer = reducer.NewBuffer()
 	}
+	ctx, cancel := context.WithCancel(ctx)
 	return &UnOrderedReduceStream{
+		ctx: ctx, cancel: cancel,
 		childStreams: reduce.NewChildStreams[*internalpb.RetrieveResults](childStreams),
 		childBuffers: make([]*internalpb.RetrieveResults, len(childStreams)),
 		reducer:      reducer,
@@ -600,12 +606,12 @@ func (s *UnOrderedReduceStream) Recv() (*internalpb.RetrieveResults, error) {
 			}
 			if s.outputBuffer != nil {
 				// Group By retains earlier contributions in outputBuffer's group map.
-				err = s.outputBuffer.Merge(partialResults)
+				err = s.outputBuffer.Merge(s.ctx, partialResults)
 			} else {
 				// Global aggregation has no group map. Merge is stateless, so include
 				// the partial accumulated from earlier Chunks.
 				partialResults = append(partialResults, reduced)
-				reduced, err = s.reducer.Merge(context.Background(), partialResults)
+				reduced, err = s.reducer.Merge(s.ctx, partialResults)
 			}
 			if err != nil {
 				return nil, s.fail(err)
@@ -617,7 +623,7 @@ func (s *UnOrderedReduceStream) Recv() (*internalpb.RetrieveResults, error) {
 
 		if s.outputBuffer != nil {
 			var err error
-			reduced, err = s.outputBuffer.Result()
+			reduced, err = s.outputBuffer.Drain()
 			if err != nil {
 				return nil, s.fail(err)
 			}
@@ -727,6 +733,7 @@ func (s *UnOrderedReduceStream) fail(err error) error {
 }
 
 func (s *UnOrderedReduceStream) Close() error {
+	s.cancel()
 	s.childStreams.Cancel()
 	s.recvMu.Lock()
 	defer s.recvMu.Unlock()
@@ -735,6 +742,7 @@ func (s *UnOrderedReduceStream) Close() error {
 
 // closeChildren runs with recvMu held, including on the Recv error path.
 func (s *UnOrderedReduceStream) closeChildren() error {
+	s.cancel()
 	if s.closed {
 		return s.closeErr
 	}

@@ -28,6 +28,7 @@ import (
 	"github.com/milvus-io/milvus/internal/allocator"
 	"github.com/milvus-io/milvus/internal/storagecommon"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
+	"github.com/milvus-io/milvus/internal/util/bloomfilter"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexcgopb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
@@ -35,6 +36,23 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
 )
+
+func TestPackedBinlogRecordWriter_CloseWithoutWrite(t *testing.T) {
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+		{FieldID: common.RowIDField, DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+		{FieldID: common.TimeStampField, DataType: schemapb.DataType_Int64},
+	}}
+	config := DefaultPkStatsConfig(100)
+	config.UseDeferredBloomFilter = true
+	config.BloomFilterType = bloomfilter.BlockBFName
+	w, err := newPackedBinlogRecordWriter(1, 2, 3, schema, nil, allocator.NewLocalAllocator(1, 100),
+		100, 0, 0, nil, &indexpb.StorageConfig{StorageType: "local", RootPath: t.TempDir()}, nil, "", &config)
+	require.NoError(t, err)
+	require.NoError(t, w.Close())
+	fields, stats, _, _, _ := w.GetLogs()
+	assert.Empty(t, fields)
+	assert.Nil(t, stats)
+}
 
 // TestPackedManifestRecordWriter_CloseWithoutWrite verifies the no-data
 // short-circuit: Close on a freshly-constructed PackedManifestRecordWriter

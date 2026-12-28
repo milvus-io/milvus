@@ -1,6 +1,7 @@
 package sqscheduler
 
 import (
+	"container/list"
 	"time"
 
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
@@ -17,88 +18,138 @@ type stageTask struct {
 	running *physicalTask
 }
 
-// Each stage is admitted atomically. Its entries share a rank and resource
-// class, so the ready heap only needs its first pending entry.
-type queuePosition struct {
-	rank, sequence   uint64
-	first, heapIndex int
+// One heap entry per handle with unclaimed work of this resource class.
+// The owner's submission rank and width class are immutable.
+type handleLane struct {
+	stages list.List
+	index  int
+	owner  *SQHandle
 }
 
-func earlierStage(a, b *stageRequest) bool {
-	return a.rank < b.rank || (a.rank == b.rank && a.sequence < b.sequence)
+func (l *handleLane) head() *stageTask {
+	r := l.stages.Front().Value.(*stageRequest)
+	return r.entries[r.first]
+}
+
+// The worker already owns this handle. Its unclaimed work remains visible to
+// the dispatcher until either path removes it under scheduler.mu.
+func (h *SQHandle) pendingLocked() *stageTask {
+	if h.cpu.stages.Len() > 0 && h.scheduler.slots.available(false) {
+		return h.cpu.head()
+	}
+	if h.gpu.stages.Len() > 0 && h.scheduler.slots.available(true) {
+		return h.gpu.head()
+	}
+	return nil
+}
+
+type queuePosition struct {
+	first   int
+	element *list.Element
 }
 
 type pendingQueue interface {
 	push(*stageRequest)
-	refresh(*stageRequest)
-	peek(gpuAvailable bool) *stageTask
+	peek(gpuAvailable, allowCPUNarrowYield, allowGPUNarrowYield bool) *stageTask
+	passedStartedWide(gpu bool, rank uint64) bool
 	remove(*stageTask) bool
 	visitMatches(*stageTask, int, func(*stageTask) bool) int
 	len() int
 }
 
 type handlePendingQueue struct {
-	cpu, gpu typeutil.IndexedHeap[*stageRequest]
+	narrowCPU, narrowGPU typeutil.IndexedHeap[*handleLane]
+	wideCPU, wideGPU     typeutil.IndexedHeap[*handleLane]
 	nqMergeIndex
-	depth int // logical tasks still waiting for dispatch
+	depth int
 }
 
 func newHandlePendingQueue() *handlePendingQueue {
-	setIndex := func(r *stageRequest, i int) { r.heapIndex = i }
+	less := func(a, b *handleLane) bool { return a.owner.rank < b.owner.rank }
+	setIndex := func(l *handleLane, i int) { l.index = i }
 	return &handlePendingQueue{
-		cpu:          typeutil.NewIndexedHeap(earlierStage, setIndex),
-		gpu:          typeutil.NewIndexedHeap(earlierStage, setIndex),
+		narrowCPU:    typeutil.NewIndexedHeap(less, setIndex),
+		narrowGPU:    typeutil.NewIndexedHeap(less, setIndex),
+		wideCPU:      typeutil.NewIndexedHeap(less, setIndex),
+		wideGPU:      typeutil.NewIndexedHeap(less, setIndex),
 		nqMergeIndex: make(nqMergeIndex),
 	}
 }
 
-func (q *handlePendingQueue) heap(r *stageRequest) typeutil.IndexedHeap[*stageRequest] {
-	if r.gpu {
-		return q.gpu
+func (q *handlePendingQueue) lane(r *stageRequest) (*handleLane, typeutil.IndexedHeap[*handleLane]) {
+	cpu, gpu := q.wideCPU, q.wideGPU
+	if r.owner.narrow {
+		cpu, gpu = q.narrowCPU, q.narrowGPU
 	}
-	return q.cpu
+	if r.gpu {
+		return &r.owner.gpu, gpu
+	}
+	return &r.owner.cpu, cpu
 }
 
 func (q *handlePendingQueue) len() int { return q.depth }
 
 func (q *handlePendingQueue) push(r *stageRequest) {
-	r.heapIndex = -1
-	q.depth += len(r.entries)
-	for _, task := range r.entries {
-		task.queued = true
+	if r.first == len(r.entries) {
+		return
 	}
+	l, heap := q.lane(r)
+	l.owner = r.owner
+	r.element = l.stages.PushBack(r)
+	if l.stages.Len() == 1 {
+		heap.Push(l)
+	}
+	q.depth += len(r.entries) - r.first
 	q.add(r)
-	q.refresh(r)
 }
 
-// Reconcile one stage after admission, a priority change or drain.
-func (q *handlePendingQueue) refresh(r *stageRequest) {
-	h := q.heap(r)
-	ready := r.first < len(r.entries)
-	switch {
-	case ready && r.heapIndex < 0:
-		h.Push(r)
-	case ready:
-		h.Fix(r.heapIndex)
-	case r.heapIndex >= 0:
-		h.Remove(r.heapIndex)
-	}
-}
-
-func (q *handlePendingQueue) peek(gpuAvailable bool) *stageTask {
-	var r *stageRequest
-	if q.cpu.Len() > 0 {
-		r = q.cpu.Peek()
-	}
-	if gpuAvailable && q.gpu.Len() > 0 {
-		if gpu := q.gpu.Peek(); r == nil || earlierStage(gpu, r) {
-			r = gpu
-		}
-	}
-	if r == nil {
+func firstLane(heap typeutil.IndexedHeap[*handleLane]) *handleLane {
+	if heap.Len() == 0 {
 		return nil
 	}
-	return r.entries[r.first]
+	return heap.Peek()
+}
+
+// Keep the first lane on ties so a handle's CPU work precedes its GPU work.
+func olderLane(a, b *handleLane) *handleLane {
+	if a == nil || (b != nil && b.owner.rank < a.owner.rank) {
+		return b
+	}
+	return a
+}
+
+func peekResource(oldest, narrow *handleLane, allowYield bool) *stageTask {
+	if oldest == nil {
+		return nil
+	}
+	if allowYield && narrow != nil && !oldest.owner.narrow && oldest.owner.started {
+		return narrow.head()
+	}
+	return oldest.head()
+}
+
+func (q *handlePendingQueue) peek(gpuAvailable, allowCPUNarrowYield, allowGPUNarrowYield bool) *stageTask {
+	// Choose the resource by its oldest rank before a yield can replace the
+	// wide head with a younger narrow handle and lower its priority.
+	narrowCPU := firstLane(q.narrowCPU)
+	cpu := olderLane(narrowCPU, firstLane(q.wideCPU))
+	if gpuAvailable {
+		narrowGPU := firstLane(q.narrowGPU)
+		gpu := olderLane(narrowGPU, firstLane(q.wideGPU))
+		if gpu != nil && olderLane(cpu, gpu) == gpu {
+			return peekResource(gpu, narrowGPU, allowGPUNarrowYield)
+		}
+	}
+	return peekResource(cpu, narrowCPU, allowCPUNarrowYield)
+}
+
+func (q *handlePendingQueue) passedStartedWide(gpu bool, rank uint64) bool {
+	wide := q.wideCPU
+	if gpu {
+		wide = q.wideGPU
+	}
+	w := firstLane(wide)
+	return w != nil && w.owner.started && w.owner.rank < rank
 }
 
 func (q *handlePendingQueue) remove(task *stageTask) bool {
@@ -113,7 +164,12 @@ func (q *handlePendingQueue) remove(task *stageTask) bool {
 			r.first++
 		}
 		if r.first == len(r.entries) {
-			q.refresh(r)
+			l, heap := q.lane(r)
+			l.stages.Remove(r.element)
+			r.element = nil
+			if l.stages.Len() == 0 {
+				heap.Remove(l.index)
+			}
 		}
 	}
 	if s := r.search; s != nil && s.bucket != nil && s.reads.Segments[task.index].ReadIdentity != nil {

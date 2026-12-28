@@ -20,13 +20,28 @@ import (
 	"strings"
 
 	milvusstorage "github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	snapshotio "github.com/milvus-io/milvus/pkg/v3/snapshotio/format"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
 type bucketChunkManager interface {
 	BucketName() string
+}
+
+// SnapshotManifestReadPath converts a foreign manifest URI to the complete key
+// expected by the native filesystem for the already validated source bucket.
+func SnapshotManifestReadPath(manifest string, foreignConfig *indexpb.StorageConfig) (string, error) {
+	if foreignConfig == nil || foreignConfig.GetStorageType() == "local" {
+		return manifest, nil
+	}
+	revision, err := packed.ParseManifestPath(manifest)
+	if err != nil {
+		return "", merr.WrapErrDataIntegrityMsg("invalid pinned snapshot manifest path")
+	}
+	return packed.CommittedManifestPath(NormalizeSnapshotObjectPath(revision.BasePath), revision.ManifestVersion, revision.Size, foreignConfig.GetStorageType()), nil
 }
 
 // NormalizeSnapshotObjectPath converts snapshot URIs to chunk-manager object

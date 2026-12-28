@@ -38,6 +38,8 @@ class VectorMemArtifact final : public storage::Artifact {
 
     ~VectorMemArtifact() override = default;
 
+    using storage::Artifact::Serialize;
+
     // Emit logical entries to the sink. The build service orchestrates upload;
     // FileSink::Finish returns publication statistics.
     void

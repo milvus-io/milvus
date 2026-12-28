@@ -72,40 +72,59 @@ func (s *sealedReadState) RowNum() int64 {
 	return s.native.RowNum()
 }
 
-// PrepareReadState builds a private successor, sharing unchanged native resources.
-// Neither the source read state nor the Collection Schema is modified.
-// The caller pins reuse and collection until this operation completes, including
-// waiting for native execution to finish after cancellation.
-func (s *LocalSegment) PrepareReadState(ctx context.Context, reuse ReadState, info *querypb.SegmentLoadInfo, collection *Collection) (ReadState, error) {
-	info = withoutJSONFlatIndexes(info, collection.Schema())
+func (s *sealedReadState) MemSize() int64 {
+	return s.native.MemSize()
+}
+
+// PinInitialReadState forks a freshly loaded base with the same schema and load scope.
+func (s *LocalSegment) PinInitialReadState(ctx context.Context, info *querypb.SegmentLoadInfo, collection *Collection) (ReadState, error) {
+	read, err := s.pinReadState(nil)
+	if err != nil {
+		return nil, err
+	}
+	transferred := false
+	defer func() {
+		if !transferred {
+			read.ReleaseReadState()
+		}
+	}()
+	if err := read.validateLoad(ctx, info, collection); err != nil {
+		return nil, err
+	}
+	transferred = true
+	return read, nil
+}
+
+func (s *LocalSegment) pinReadState(reuse ReadState) (*sealedReadState, error) {
 	if err := s.PinIfNotReleased(); err != nil {
 		return nil, err
 	}
+	transferred := false
+	defer func() {
+		if !transferred {
+			s.Unpin()
+		}
+	}()
 	source := s.csegment
 	if reuse != nil {
-		read := reuse.(*sealedReadState)
-		if read.parent != s {
-			s.Unpin()
+		read, ok := reuse.(*sealedReadState)
+		if !ok || read.parent != s {
 			return nil, merr.WrapErrServiceInternalMsg("read state belongs to another physical segment")
 		}
 		source = read.native
 	}
 	native, err := segcore.PinSealedReadState(source)
 	if err != nil {
-		s.Unpin()
 		return nil, err
 	}
 	read := &sealedReadState{Segment: s, parent: s, native: native}
 	read.refs.Store(1)
-	if err := prepareIndexLoadParams(info.GetIndexInfos()); err != nil {
-		read.ReleaseReadState()
-		return nil, err
-	}
-	if err := native.Reopen(ctx, &segcore.ReopenRequest{LoadInfo: info, Collection: collection.GetCCollection(), LoadFields: collection.loadFields.Collect(), FieldHints: collection.fieldHints}); err != nil {
-		read.ReleaseReadState()
-		return nil, err
-	}
-	err = s.validateQueryViewFields(collection, native.HasFieldData, func(id int64) bool {
+	transferred = true
+	return read, nil
+}
+
+func (read *sealedReadState) validateLoad(ctx context.Context, info *querypb.SegmentLoadInfo, collection *Collection) error {
+	err := read.parent.validateQueryViewFields(collection, read.native.HasFieldData, func(id int64) bool {
 		for _, index := range info.GetIndexInfos() {
 			if queryViewHasIndexFiles(index, id) {
 				return true
@@ -114,12 +133,11 @@ func (s *LocalSegment) PrepareReadState(ctx context.Context, reuse ReadState, in
 		return false
 	})
 	if err != nil {
-		read.ReleaseReadState()
-		return nil, err
+		return err
 	}
 	manifest := packed.LoadManifestFromContext(ctx, info.GetManifestPath())
 	read.fieldSizes, _ = manifest.FieldUncompressedSizes(collection.Schema(), info.GetNumOfRows())
-	return read, nil
+	return nil
 }
 
 func (s *sealedReadState) HasFieldData(fieldID int64) bool {

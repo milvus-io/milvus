@@ -78,7 +78,7 @@ func TestApplyL1RerankSortLimitRealignsSources(t *testing.T) {
 	mockL1FieldReader(t, pool, []int32{0, 1, 0, 1}, []int64{10, 20, 30, 40}, []int64{1, 50, 100, 2})
 
 	task := &Search{ctx: t.Context()}
-	reranked, err := task.applyL1Rerank(reduced, []*segments.SearchResult{{}, {}}, &segcore.SearchPlan{}, &preparedL1FunctionChain{
+	reranked, err := rerankTestSources(task, reduced, []*segments.SearchResult{{}, {}}, &segcore.SearchPlan{}, &preparedL1FunctionChain{
 		chain:     repr,
 		inputPlan: inputPlanForScalarFieldForTest(101, "ts", schemapb.DataType_Int64),
 	})
@@ -203,7 +203,7 @@ func TestApplyL1RerankSortLimitWithOffsetRealignsSources(t *testing.T) {
 	)
 
 	task := &Search{ctx: t.Context()}
-	reranked, err := task.applyL1Rerank(reduced, []*segments.SearchResult{{}, {}, {}, {}}, &segcore.SearchPlan{}, &preparedL1FunctionChain{
+	reranked, err := rerankTestSources(task, reduced, []*segments.SearchResult{{}, {}, {}, {}}, &segcore.SearchPlan{}, &preparedL1FunctionChain{
 		chain:     repr,
 		inputPlan: inputPlanForScalarFieldForTest(101, "ts", schemapb.DataType_Int64),
 	})
@@ -292,7 +292,7 @@ func TestApplyL1RerankLimitIsWorkerLocal(t *testing.T) {
 				reduced, err := task.executeGoReduce(inputs, 4, nil, 0, 1)
 				require.NoError(t, err)
 				defer reduced.DF.Release()
-				reranked, err := task.applyL1Rerank(reduced, nil, nil, &preparedL1FunctionChain{chain: repr})
+				reranked, err := rerankTestSources(task, reduced, nil, nil, &preparedL1FunctionChain{chain: repr})
 				require.NoError(t, err)
 				defer reranked.DF.Release()
 				assertL1ChunkInt64Values(t, reranked.DF, chaintypes.IDFieldName, [][]int64{tc.wantIDs[worker]})
@@ -336,7 +336,7 @@ func TestApplyL1RerankAfterGroupByCandidateSelection(t *testing.T) {
 		executiontest.ColumnArg(chaintypes.IDFieldName),
 	)))
 	require.NoError(t, err)
-	reranked, err := task.applyL1Rerank(reduced, []*segments.SearchResult{{}, {}}, &segcore.SearchPlan{}, &preparedL1FunctionChain{
+	reranked, err := rerankTestSources(task, reduced, []*segments.SearchResult{{}, {}}, &segcore.SearchPlan{}, &preparedL1FunctionChain{
 		chain:     repr,
 		inputPlan: inputPlanForScalarFieldForTest(101, "ts", schemapb.DataType_Int64),
 	})
@@ -394,7 +394,7 @@ func TestApplyL1RerankReadsFieldsFromReducedSources(t *testing.T) {
 	mockL1FieldReader(t, pool, []int32{0}, []int64{20}, []int64{5})
 
 	task := &Search{ctx: t.Context()}
-	reranked, err := task.applyL1Rerank(reduced, []*segments.SearchResult{{}}, &segcore.SearchPlan{}, &preparedL1FunctionChain{
+	reranked, err := rerankTestSources(task, reduced, []*segments.SearchResult{{}}, &segcore.SearchPlan{}, &preparedL1FunctionChain{
 		chain:     repr,
 		inputPlan: inputPlanForScalarFieldForTest(101, "ts", schemapb.DataType_Int64),
 	})
@@ -430,7 +430,7 @@ func TestApplyL1RerankMapNormalizesScoreAndPreservesSource(t *testing.T) {
 
 	mockL1FieldReader(t, pool, []int32{0, 0}, []int64{10, 20}, []int64{1, 5})
 	task := &Search{ctx: t.Context()}
-	reranked, err := task.applyL1Rerank(reduced, []*segments.SearchResult{{}}, &segcore.SearchPlan{}, &preparedL1FunctionChain{
+	reranked, err := rerankTestSources(task, reduced, []*segments.SearchResult{{}}, &segcore.SearchPlan{}, &preparedL1FunctionChain{
 		chain:     repr,
 		inputPlan: inputPlanForScalarFieldForTest(101, "ts", schemapb.DataType_Int64),
 	})
@@ -498,7 +498,7 @@ func TestApplyL1RerankPreservesContextErrors(t *testing.T) {
 			ctx, cancel := test.newCtx()
 			defer cancel()
 			task := &Search{ctx: ctx}
-			_, err = task.applyL1Rerank(reduced, nil, &segcore.SearchPlan{}, &preparedL1FunctionChain{chain: repr})
+			_, err = rerankTestSources(task, reduced, nil, &segcore.SearchPlan{}, &preparedL1FunctionChain{chain: repr})
 			require.ErrorIs(t, err, test.wantErr)
 			assert.Equal(t, test.wantCode, merr.Code(err))
 		})
@@ -570,7 +570,7 @@ func TestApplyL1RerankKeepsProvenanceChunkScoped(t *testing.T) {
 	require.NoError(t, err)
 
 	task := &Search{ctx: t.Context()}
-	reranked, err := task.applyL1Rerank(reduced, nil, &segcore.SearchPlan{}, &preparedL1FunctionChain{chain: repr})
+	reranked, err := rerankTestSources(task, reduced, nil, &segcore.SearchPlan{}, &preparedL1FunctionChain{chain: repr})
 	require.NoError(t, err)
 	defer reranked.DF.Release()
 
@@ -611,7 +611,7 @@ func TestApplyL1RerankMetrics(t *testing.T) {
 		require.NoError(t, err)
 		defer reduced.DF.Release()
 
-		reranked, err := task.applyL1Rerank(reduced, nil, &segcore.SearchPlan{}, &preparedL1FunctionChain{chain: repr})
+		reranked, err := rerankTestSources(task, reduced, nil, &segcore.SearchPlan{}, &preparedL1FunctionChain{chain: repr})
 		require.NoError(t, err)
 		defer reranked.DF.Release()
 		require.Equal(t, before+1, executiontest.HistogramSampleCount(t, successObserver))
@@ -619,7 +619,7 @@ func TestApplyL1RerankMetrics(t *testing.T) {
 
 	t.Run("failure", func(t *testing.T) {
 		before := executiontest.HistogramSampleCount(t, failObserver)
-		_, err := task.applyL1Rerank(nil, nil, nil, &preparedL1FunctionChain{chain: repr})
+		_, err := rerankTestSources(task, nil, nil, nil, &preparedL1FunctionChain{chain: repr})
 		require.Error(t, err)
 		require.Equal(t, before+1, executiontest.HistogramSampleCount(t, failObserver))
 	})
@@ -911,5 +911,53 @@ func mockL1FieldReader(t *testing.T, pool memory.Allocator, expectedSegIndices [
 	}
 	t.Cleanup(func() {
 		fillL1FieldsOrdered = oldReader
+	})
+}
+
+func buildL1InputDataFrame(
+	ctx context.Context,
+	pool memory.Allocator,
+	reduced *mergeResult,
+	results []*segments.SearchResult,
+	plan *segcore.SearchPlan,
+	inputPlan *chain.DataFrameInputPlan,
+) (*chain.DataFrame, error) {
+	return assembleL1Input(pool, reduced, inputPlan, func() (arrow.Record, error) {
+		inputPlanBlob, err := segcore.MarshalFunctionChainInputPlan(inputPlan)
+		if err != nil {
+			return nil, merr.Wrap(err, "l1_rerank: encode input plan")
+		}
+		segIndices, segOffsets := flattenL1Sources(reduced.Sources)
+		return fillL1FieldsOrdered(
+			ctx,
+			results,
+			plan,
+			inputPlanBlob,
+			segIndices,
+			segOffsets,
+		)
+	})
+}
+
+func flattenL1Sources(sources [][]segmentSource) ([]int32, []int64) {
+	totalRows := 0
+	for _, chunk := range sources {
+		totalRows += len(chunk)
+	}
+	segIndices := make([]int32, 0, totalRows)
+	segOffsets := make([]int64, 0, totalRows)
+	for _, chunk := range sources {
+		for _, source := range chunk {
+			segIndices = append(segIndices, int32(source.InputIdx))
+			segOffsets = append(segOffsets, source.SegOffset)
+		}
+	}
+	return segIndices, segOffsets
+}
+
+// Supply the retained source rows to the same L1 evaluator used by ViewSearch.
+func rerankTestSources(t *Search, reduced *mergeResult, results []*segments.SearchResult, plan *segcore.SearchPlan, prepared *preparedL1FunctionChain) (*mergeResult, error) {
+	return t.runL1Rerank(reduced, prepared, func() (*chain.DataFrame, error) {
+		return buildL1InputDataFrame(t.ctx, defaultAllocator, reduced, results, plan, prepared.inputPlan)
 	})
 }

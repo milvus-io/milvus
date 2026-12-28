@@ -61,7 +61,7 @@ func (m *SegmentResourceManager) SegmentMetrics(collectionID, nodeID int64) []*m
 			info := index.IndexInfo
 			found := false
 			for _, existing := range item.IndexedFields {
-				if existing.IndexFieldID == info.FieldID && existing.BuildID == info.BuildID {
+				if existing.IndexFieldID == info.FieldID && existing.IndexID == info.IndexID && existing.BuildID == info.BuildID {
 					existing.IsLoaded = existing.IsLoaded || index.IsLoaded
 					existing.HasRawData = existing.HasRawData || s.HasRawData(info.FieldID)
 					found = true

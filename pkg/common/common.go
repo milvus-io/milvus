@@ -53,6 +53,13 @@ const (
 	// TimeStampField is the ID of the Timestamp field reserved by the system
 	TimeStampField = 1
 
+	// CalcDistanceFieldID is the reserved FieldId of the synthetic per-row
+	// distance column that query() returns via the calc_distance query param.
+	// It is chosen to never collide with schema field ids (user ids start at
+	// StartOfUserFieldID). Both the proxy (ORDER BY remap target) and the
+	// QueryNode (column producer) reference this single constant.
+	CalcDistanceFieldID = int64(-10000)
+
 	// RowIDFieldName defines the name of the RowID field
 	RowIDFieldName = "RowID"
 
@@ -128,9 +135,18 @@ const (
 	//   An older QueryNode does not recognize FMINDEX and would fail to load
 	//   such a segment, so creation is gated on the whole cluster reporting >= 5
 	//   (see MinScalarIndexVersionForFMINDEX).
+	// Scalar index engine version 6:
+	// - Scalar indexes (BITMAP, INVERTED, STL_SORT, HYBRID) on
+	//   element_nullable=true StructArray scalar sub-fields.
+	//   Creation, restore and build dispatch require a resolved scalar version
+	//   >= 6. An older build worker rejects element-nullable ARRAY input with
+	//   NotImplemented so the task is retried until an upgraded worker runs it.
+	// Version 7 enables partial loading of globally sorted STL_SORT.
+	// Keep new builds at version 6 by default until cold-query and synchronous
+	// warmup costs are evaluated.
 	MinimalScalarIndexEngineVersion = int32(0)
-	CurrentScalarIndexEngineVersion = int32(5)
-	MaximumScalarIndexEngineVersion = int32(5)
+	CurrentScalarIndexEngineVersion = int32(6)
+	MaximumScalarIndexEngineVersion = int32(7)
 
 	// MinScalarIndexVersionForJsonPathMultiType is the minimum scalar index
 	// engine version that supports STL_SORT / BITMAP / HYBRID on JSON fields.
@@ -149,6 +165,10 @@ const (
 	// that recognizes FMINDEX. Creating an FMINDEX while any node still reports a
 	// lower version would break rolling upgrade (old QueryNodes cannot load it).
 	MinScalarIndexVersionForFMINDEX = int32(5)
+	// MinScalarIndexVersionForElementNullable is the minimum scalar index engine
+	// version that supports element-level validity on element_nullable StructArray
+	// scalar sub-fields.
+	MinScalarIndexVersionForElementNullable = int32(6)
 )
 
 // ClampScalarIndexVersion clamps the given scalar index version to MaximumScalarIndexEngineVersion.
@@ -358,6 +378,11 @@ func ParseTalonEnabledStages(value string) (uint32, bool) {
 	return mask, true
 }
 
+// KVIndexType is the index type of the KV index. With unique=true on the
+// primary key field, it deduplicates writes by primary key and has no
+// per-segment build.
+const KVIndexType = "KV"
+
 // Search, Index parameter keys
 const (
 	TopKKey                             = "topk"
@@ -377,8 +402,12 @@ const (
 	SearchTopkRatioKey = "search_topk_ratio"
 	RefineTopkRatioKey = "refine_topk_ratio"
 
+	AutoInFilterKey           = "__auto_in_filter"
+	AutoInFilterSampleRowsKey = "__auto_in_filter_sample_rows"
+
 	ParamsKey      = "params"
 	IndexTypeKey   = "index_type"
+	IndexUniqueKey = "unique"
 	MetricTypeKey  = "metric_type"
 	DimKey         = "dim"
 	MaxLengthKey   = "max_length"
@@ -394,6 +423,14 @@ const (
 	IgnoreGrowing                     = "ignore_growing"
 	ConsistencyLevel                  = "consistency_level"
 	HintsKey                          = "hints"
+
+	// PKIndexTypeKey is a system-reserved index-param key carrying the PK lookup
+	// index type (design 20261119). Only DataCoord-set pk_indexed segments carry
+	// it; user scalar indexes on the PK field never do, so segcore can
+	// distinguish the explicit pk_indexed fact from a user INVERTED/Trie/STL_SORT
+	// index.
+	PKIndexTypeKey     = "pk_index_type"
+	PKIndexTypeSTLSort = "STL_SORT"
 
 	JSONCastTypeKey     = "json_cast_type"
 	JSONPathKey         = "json_path"
@@ -413,9 +450,10 @@ const (
 
 // Doc-in-doc-out
 const (
-	EnableAnalyzerKey = `enable_analyzer`
-	AnalyzerParamKey  = `analyzer_params`
-	EnableMatchKey    = `enable_match`
+	EnableAnalyzerKey     = `enable_analyzer`
+	AnalyzerParamKey      = `analyzer_params`
+	MultiAnalyzerParamKey = `multi_analyzer_params`
+	EnableMatchKey        = `enable_match`
 )
 
 //  Collection properties key
@@ -611,6 +649,21 @@ func IsIndexVisible(kvs ...*commonpb.KeyValuePair) (bool, bool) {
 		}
 	}
 	return true, false
+}
+
+// IsIndexUnique returns whether "unique" is true and whether it was
+// explicitly set to a valid boolean. Returns (false, false) when unset or invalid.
+func IsIndexUnique(kvs ...*commonpb.KeyValuePair) (bool, bool) {
+	for _, kv := range kvs {
+		if kv.GetKey() == IndexUniqueKey {
+			unique, err := strconv.ParseBool(kv.GetValue())
+			if err != nil {
+				return false, false
+			}
+			return unique, true
+		}
+	}
+	return false, false
 }
 
 // GetWarmupPolicy returns the warmup policy value and whether it exists from key-value pairs

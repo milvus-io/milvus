@@ -122,7 +122,18 @@ func ExecuteSnapshotExport(
 		Permits:              permits,
 		Progress:             progress,
 		ReadManifest: func(ctx context.Context, descriptor string) (*snapshotformat.NativeManifestFiles, error) {
-			return packed.ReadManifestFiles(ctx, descriptor, req.GetSourceStorageConfig())
+			readPath, err := SnapshotManifestReadPath(descriptor, req.GetSourceStorageConfig())
+			if err != nil {
+				return nil, err
+			}
+			return packed.ReadManifestFiles(ctx, readPath, req.GetSourceStorageConfig())
+		},
+		ReadManifestWithStats: func(ctx context.Context, descriptor string) (*snapshotformat.NativeManifestFiles, error) {
+			readPath, err := SnapshotManifestReadPath(descriptor, req.GetSourceStorageConfig())
+			if err != nil {
+				return nil, err
+			}
+			return packed.ReadManifestFilesWithStats(ctx, readPath, req.GetSourceStorageConfig())
 		},
 	})
 	if err != nil {

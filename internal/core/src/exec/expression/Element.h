@@ -17,6 +17,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <memory>
 #include <string>
@@ -202,26 +203,48 @@ class SetElement : public MultiElement {
     explicit SetElement(const std::vector<proto::plan::GenericValue>& values) {
         values_.max_load_factor(0.5f);
         for (auto& value : values) {
-            values_.insert(GetValueWithCastNumber<T>(value));
+            auto v = GetValueWithCastNumber<T>(value);
+            if constexpr (std::is_floating_point_v<T>) {
+                if (std::isnan(v)) {
+                    has_nan_ = true;
+                    continue;
+                }
+            }
+            values_.insert(v);
         }
     }
 
     explicit SetElement(const std::vector<T>& values) {
         values_.max_load_factor(0.5f);
         for (const auto& value : values) {
+            if constexpr (std::is_floating_point_v<T>) {
+                if (std::isnan(value)) {
+                    has_nan_ = true;
+                    continue;
+                }
+            }
             values_.insert(value);
         }
     }
 
     bool
     Empty() const override {
-        return values_.empty();
+        return values_.empty() && !has_nan_;
     }
 
     bool
     In(const ValueType& value) const override {
         if (std::holds_alternative<T>(value)) {
-            return values_.find(std::get<T>(value)) != values_.end();
+            if (values_.empty()) {
+                return false;
+            }
+            const auto& v = std::get<T>(value);
+            if constexpr (std::is_floating_point_v<T>) {
+                if (std::isnan(v)) {
+                    return false;
+                }
+            }
+            return values_.find(v) != values_.end();
         }
         // Handle string_view -> string comparison when T is std::string
         if constexpr (std::is_same_v<T, std::string>) {
@@ -234,6 +257,12 @@ class SetElement : public MultiElement {
 
     void
     AddElement(const T& value) {
+        if constexpr (std::is_floating_point_v<T>) {
+            if (std::isnan(value)) {
+                has_nan_ = true;
+                return;
+            }
+        }
         values_.insert(value);
     }
 
@@ -247,6 +276,9 @@ class SetElement : public MultiElement {
     // via transparent hash).
     void
     FilterChunk(const T* data, const int size, TargetBitmapView res) const {
+        if (values_.empty()) {
+            return;
+        }
         for (int i = 0; i < size; ++i) {
             if constexpr (std::is_same_v<T, std::string>) {
                 // Use string_view to avoid copying into the hash function
@@ -254,6 +286,11 @@ class SetElement : public MultiElement {
                     res[i] = true;
                 }
             } else {
+                if constexpr (std::is_floating_point_v<T>) {
+                    if (std::isnan(data[i])) {
+                        continue;
+                    }
+                }
                 if (values_.find(data[i]) != values_.end()) {
                     res[i] = true;
                 }
@@ -282,6 +319,7 @@ class SetElement : public MultiElement {
 
  public:
     SetType values_;
+    bool has_nan_ = false;
 };
 
 // SetElement<bool> specialization: avoids ankerl::unordered_dense::set<bool>
@@ -385,11 +423,26 @@ class SimdBatchElement : public MultiElement {
         const std::vector<proto::plan::GenericValue>& values) {
         vals_.reserve(values.size());
         for (auto& value : values) {
-            vals_.push_back(GetValueWithCastNumber<T>(value));
+            auto v = GetValueWithCastNumber<T>(value);
+            if constexpr (std::is_floating_point_v<T>) {
+                if (std::isnan(v)) {
+                    continue;
+                }
+            }
+            vals_.push_back(v);
         }
     }
 
-    explicit SimdBatchElement(const std::vector<T>& values) : vals_(values) {
+    explicit SimdBatchElement(const std::vector<T>& values) {
+        vals_.reserve(values.size());
+        for (const auto& v : values) {
+            if constexpr (std::is_floating_point_v<T>) {
+                if (std::isnan(v)) {
+                    continue;
+                }
+            }
+            vals_.push_back(v);
+        }
     }
 
     bool
@@ -407,7 +460,15 @@ class SimdBatchElement : public MultiElement {
     // to avoid implicit integer promotion (e.g. int8_t -> int32_t).
     bool
     In(const ValueType& value) const override {
+        if (vals_.empty()) {
+            return false;
+        }
         T v = std::get<T>(value);
+        if constexpr (std::is_floating_point_v<T>) {
+            if (std::isnan(v)) {
+                return false;
+            }
+        }
         return std::binary_search(vals_.begin(), vals_.end(), v);
     }
 
@@ -426,6 +487,11 @@ class SimdBatchElement : public MultiElement {
         if (bit_offset != 0) {
             int head = std::min(size, 8 - bit_offset);
             for (int i = 0; i < head; ++i) {
+                if constexpr (std::is_floating_point_v<T>) {
+                    if (std::isnan(data[i])) {
+                        continue;
+                    }
+                }
                 if (std::binary_search(vals_.begin(), vals_.end(), data[i])) {
                     res[i] = true;
                 }

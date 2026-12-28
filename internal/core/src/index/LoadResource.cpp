@@ -39,7 +39,7 @@
 #include "log/Log.h"
 #include "nlohmann/json.hpp"
 #include "storage/EntryStreamUtils.h"
-#include "storage/LoadAdmissionController.h"
+#include "cachinglayer/LoadAdmissionController.h"
 #include "storage/ThreadPools.h"
 #include "storage/artifact/FileSource.h"
 #include "storage/LoadScheduling.h"
@@ -52,7 +52,7 @@
 #include "index/IndexTypeAdapter.h"
 #include "storage/LoadConfig.h"
 #include "storage/AsyncIndexEntryReader.h"
-#include "storage/LoadOverheadController.h"
+#include "cachinglayer/LoadOverheadController.h"
 #include "storage/FileWriter.h"
 #include "roaring/roaring.hh"
 
@@ -118,8 +118,9 @@ ScalarIndexStreamMemoryOverhead(
         // ciphertext task bound. When the runtime budget is disabled, keep
         // the conservative whole-stream fallback instead of applying the
         // executor bound.
-        if (encrypted && milvus::storage::LoadAdmissionController::GetInstance()
-                                 .CapacityBytes() == 0) {
+        if (encrypted &&
+            milvus::cachinglayer::LoadAdmissionController::GetInstance()
+                    .CapacityBytes() == 0) {
             return total_transient_bytes;
         }
     }
@@ -267,7 +268,6 @@ ResolveLegacyHybridIndexType(const std::vector<std::string>& index_files,
         return {};
     }
     try {
-        const auto priority = milvus::ResolveLoadPriority(op_ctx);
         auto read_type = [&]() -> folly::coro::Task<std::vector<uint8_t>> {
             storage::LoadOptions options;
             options.op_ctx = op_ctx;
@@ -282,8 +282,7 @@ ResolveLegacyHybridIndexType(const std::vector<std::string>& index_files,
         };
         const auto type =
             folly::coro::blockingWait(folly::coro::co_withExecutor(
-                storage::ResolveLoadExecutor({}, op_ctx, priority),
-                read_type()));
+                storage::ResolveLoadExecutor({}, op_ctx), read_type()));
         storage::ThrowIfCancelled(token, "inspect legacy hybrid metadata");
         if (type.size() != sizeof(uint8_t)) {
             LOG_WARN(
@@ -646,8 +645,8 @@ LegacyScalarIndexLoadResourceAsync(
                 resident,
                 SaturatingMultiply(ValidityBitmapBytes(rows), cardinality));
         }
-        if (GetValueFromConfig<bool>(config, ENABLE_OFFSET_CACHE)
-                .value_or(false)) {
+        const auto cache = params.find(ENABLE_OFFSET_CACHE);
+        if (cache != params.end() && IsGoBoolTrue(cache->second)) {
             resident = SaturatingAdd(
                 resident,
                 SaturatingMultiply(
@@ -792,6 +791,48 @@ ScalarIndexFileLoadResource(
                                          use_async_load);
 }
 
+void
+PackedReadEstimate::AddEntry(const storage::EntryMeta& entry,
+                             bool async,
+                             bool may_write_files) {
+    if (const auto* encrypted =
+            std::get_if<storage::EncryptedEntrySource>(&entry.source)) {
+        for (const auto& slice : encrypted->slices) {
+            storage_bytes = SaturatingAdd(storage_bytes, slice.remote_bytes);
+            auto bytes = SaturatingAdd(
+                SaturatingMultiply(slice.remote_bytes, uint64_t{2}),
+                slice.plaintext_bytes);
+            if (may_write_files) {
+                bytes = SaturatingAdd(
+                    bytes,
+                    SaturatingAdd(
+                        slice.plaintext_bytes,
+                        uint64_t{2 * storage::FileWriter::ALIGNMENT_MASK}));
+            }
+            scratch_bytes = SaturatingAdd(scratch_bytes, bytes);
+            largest_task = std::max(largest_task, bytes);
+        }
+    } else {
+        const auto slice_size = storage::DefaultStreamSliceSize();
+        auto bytes = entry.plaintext_size;
+        storage_bytes = SaturatingAdd(storage_bytes, bytes);
+        auto task_bytes = std::min<uint64_t>(
+            bytes, async ? slice_size : storage::MaxEntryStreamTaskBytes());
+        if (may_write_files && bytes != 0) {
+            const auto slices = 1 + (bytes - 1) / slice_size;
+            bytes = SaturatingAdd(
+                SaturatingMultiply(bytes, uint64_t{2}),
+                SaturatingMultiply(
+                    slices, uint64_t{2 * storage::FileWriter::ALIGNMENT_MASK}));
+            task_bytes = SaturatingAdd(
+                SaturatingMultiply(task_bytes, uint64_t{2}),
+                uint64_t{2 * storage::FileWriter::ALIGNMENT_MASK});
+        }
+        scratch_bytes = SaturatingAdd(scratch_bytes, bytes);
+        largest_task = std::max(largest_task, task_bytes);
+    }
+}
+
 ScalarIndexLoadResources
 PackedScalarIndexLoadResource(
     DataType field_type,
@@ -843,62 +884,29 @@ PackedScalarIndexLoadResource(
         (use_async_load && (mmap_enable || file_stream || type == MARISA_TRIE ||
                             type == MARISA_TRIE_UPPER));
     EntryStreamLoadInfo legacy_stream;
-    uint64_t total_transient = 0;
-    uint64_t max_task = 0;
+    PackedReadEstimate reads;
     for (const auto& entry : directory.Entries()) {
-        if (const auto* encrypted =
-                std::get_if<storage::EncryptedEntrySource>(&entry.source)) {
+        if (bounded_load) {
+            reads.AddEntry(entry, use_async_load, may_write_files);
+        } else if (const auto* encrypted =
+                       std::get_if<storage::EncryptedEntrySource>(
+                           &entry.source)) {
             legacy_stream.encrypted = true;
             for (const auto& slice : encrypted->slices) {
-                if (!bounded_load) {
-                    const auto bytes = SaturatingAdd(
-                        slice.remote_bytes,
-                        SaturatingMultiply(slice.plaintext_bytes, uint64_t{2}));
-                    legacy_stream.total_transient_bytes = SaturatingAdd(
-                        legacy_stream.total_transient_bytes, bytes);
-                    legacy_stream.max_task_transient_bytes =
-                        std::max(legacy_stream.max_task_transient_bytes, bytes);
-                    continue;
-                }
-                auto bytes = SaturatingAdd(
-                    SaturatingMultiply(slice.remote_bytes, uint64_t{2}),
-                    slice.plaintext_bytes);
-                if (may_write_files) {
-                    bytes = SaturatingAdd(
-                        bytes,
-                        SaturatingAdd(
-                            slice.plaintext_bytes,
-                            uint64_t{2 * storage::FileWriter::ALIGNMENT_MASK}));
-                }
-                total_transient = SaturatingAdd(total_transient, bytes);
-                max_task = std::max(max_task, bytes);
+                const auto bytes = SaturatingAdd(
+                    slice.remote_bytes,
+                    SaturatingMultiply(slice.plaintext_bytes, uint64_t{2}));
+                legacy_stream.total_transient_bytes =
+                    SaturatingAdd(legacy_stream.total_transient_bytes, bytes);
+                legacy_stream.max_task_transient_bytes =
+                    std::max(legacy_stream.max_task_transient_bytes, bytes);
             }
-        } else if (bounded_load) {
-            const auto slice_size = storage::DefaultStreamSliceSize();
-            auto bytes = entry.plaintext_size;
-            auto task_bytes = std::min<uint64_t>(
-                bytes,
-                use_async_load ? slice_size
-                               : storage::MaxEntryStreamTaskBytes());
-            if (may_write_files && bytes != 0) {
-                const auto slices = 1 + (bytes - 1) / slice_size;
-                bytes = SaturatingAdd(
-                    SaturatingMultiply(bytes, uint64_t{2}),
-                    SaturatingMultiply(
-                        slices,
-                        uint64_t{2 * storage::FileWriter::ALIGNMENT_MASK}));
-                task_bytes = SaturatingAdd(
-                    SaturatingMultiply(task_bytes, uint64_t{2}),
-                    uint64_t{2 * storage::FileWriter::ALIGNMENT_MASK});
-            }
-            total_transient = SaturatingAdd(total_transient, bytes);
-            max_task = std::max(max_task, task_bytes);
         }
     }
     // Estimates survive admission refreshes, including removal of all limits.
     // The shared overhead group applies the live global bound where eligible.
     const auto read_peak =
-        bounded_load ? total_transient
+        bounded_load ? reads.scratch_bytes
                      : ScalarIndexStreamMemoryOverhead(index_size,
                                                        std::max(version, 3),
                                                        legacy_stream.encrypted,
@@ -990,14 +998,18 @@ PackedScalarIndexLoadResource(
     std::optional<cachinglayer::LoadingOverheadConfig> overhead;
     // Shared reservations require the selected route to lease all scratch.
     if (can_share) {
-        auto& controller = storage::LoadMemoryOverheadController::GetInstance();
-        auto memory_group = controller.GetOrCreate();
-        AssertInfo(max_task <= static_cast<uint64_t>(
-                                   std::numeric_limits<int64_t>::max()),
-                   "Async scalar task estimate exceeds resource policy range");
+        auto& controller =
+            cachinglayer::LoadMemoryOverheadController::GetInstance();
+        auto memory_group = controller.GetOrCreate(
+            milvus::storage::InitialLoadOverheadExecutorSlots());
+        AssertInfo(
+            reads.largest_task <=
+                static_cast<uint64_t>(std::numeric_limits<int64_t>::max()),
+            "Async scalar task estimate exceeds resource policy range");
         overhead = cachinglayer::LoadingOverheadConfig{
             cachinglayer::LoadingOverheadGroupBinding{
-                std::move(memory_group), static_cast<int64_t>(max_task)},
+                std::move(memory_group),
+                static_cast<int64_t>(reads.largest_task)},
             std::nullopt};
     }
     return {request,

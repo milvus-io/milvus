@@ -6803,6 +6803,13 @@ func TestAlterCollectionField(t *testing.T) {
 				DataType:         schemapb.DataType_SparseFloatVector,
 				IsFunctionOutput: true,
 			},
+			{FieldID: 105, Name: "minhash_input_field", DataType: schemapb.DataType_VarChar},
+		},
+		StructArrayFields: []*schemapb.StructArrayFieldSchema{
+			{
+				FieldID: 106, Name: "items",
+				Fields: []*schemapb.FieldSchema{{FieldID: 107, Name: "items[body]", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_VarChar}},
+			},
 		},
 		Functions: []*schemapb.FunctionSchema{
 			{
@@ -6812,6 +6819,10 @@ func TestAlterCollectionField(t *testing.T) {
 				InputFieldNames:  []string{"bm25_input_field"},
 				OutputFieldIds:   []int64{104},
 				OutputFieldNames: []string{"bm25_output_field"},
+			},
+			{
+				Name: "minhash_func", Type: schemapb.FunctionType_MinHash,
+				InputFieldIds: []int64{105}, InputFieldNames: []string{"minhash_input_field"},
 			},
 		},
 	}
@@ -7111,6 +7122,60 @@ func TestAlterCollectionField(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("dormant multi analyzer corrections on a loaded collection", func(t *testing.T) {
+		ctx := context.Background()
+		id, err := cache.GetCollectionID(ctx, dbName, collectionName)
+		require.NoError(t, err)
+		qc.ShowLoadCollectionsFunc = func(context.Context, *querypb.ShowCollectionsRequest, ...grpc.CallOption) (*querypb.ShowCollectionsResponse, error) {
+			return &querypb.ShowCollectionsResponse{
+				Status: merr.Success(), CollectionIDs: []int64{id}, InMemoryPercentages: []int64{100},
+			}, nil
+		}
+		for _, tc := range []struct {
+			field string
+			want  string
+		}{
+			{field: "string_field"},
+			{field: "text_match_field", want: "after text match"},
+			{field: "bm25_input_field", want: "BM25/MinHash"},
+			{field: "minhash_input_field", want: "BM25/MinHash"},
+			{field: "array_field", want: "non-string field"},
+			{field: "items", want: "struct field"},
+			{field: "items[body]", want: "struct sub-field"},
+		} {
+			for _, key := range []string{common.MultiAnalyzerParamKey, common.EnableMatchKey} {
+				for _, drop := range []bool{false, true} {
+					action := "set"
+					if drop {
+						action = "delete"
+					}
+					t.Run(tc.field+"/"+action+"/"+key, func(t *testing.T) {
+						req := &milvuspb.AlterCollectionFieldRequest{CollectionName: collectionName, FieldName: tc.field}
+						if drop {
+							req.DeleteKeys = []string{key}
+						} else {
+							req.Properties = []*commonpb.KeyValuePair{{Key: key, Value: "{invalid"}}
+						}
+						task := &AlterCollectionFieldTask{
+							baseTask: baseTask{MetaCache: cache}, AlterCollectionFieldRequest: req, mixCoord: qc,
+						}
+						err := task.PreExecute(ctx)
+						want := tc.want
+						if key == common.EnableMatchKey {
+							want = key
+						}
+						if want == "" {
+							require.NoError(t, err)
+						} else {
+							require.ErrorIs(t, err, merr.ErrParameterInvalid)
+							require.ErrorContains(t, err, want)
+						}
+					})
+				}
+			}
+		}
+	})
 
 	t.Run("update array field max_capacity with custom limit", func(t *testing.T) {
 		err := paramtable.Get().Save(paramtable.Get().ProxyCfg.MaxArrayCapacity.Key, "5000")

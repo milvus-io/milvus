@@ -990,6 +990,23 @@ func TestSplitSearchResultPreservesQueryBoundaries(t *testing.T) {
 	assertSearchChunk(t, chunks[2], []int64{11}, []float32{0.85}, []int64{0, 1})
 }
 
+func TestSplitSearchResultSlicesHitLocations(t *testing.T) {
+	result := newSearchChunk(2, 2, []testHit{{id: 3, score: 1}, {id: 5, score: 0}}, []testHit{{id: 7, score: 2}})
+	result.HitLocations = &internalpb.SearchHitLocations{
+		SegmentIds: []int64{8, 6, 8}, SegmentOffsets: []int64{2, 90, 17},
+	}
+	chunks, err := SplitSearchResult(result, 1)
+	require.NoError(t, err)
+	require.Len(t, chunks, 3)
+	for i, chunk := range chunks {
+		require.Equal(t, result.HitLocations.SegmentIds[i:i+1], chunk.HitLocations.SegmentIds)
+		require.Equal(t, result.HitLocations.SegmentOffsets[i:i+1], chunk.HitLocations.SegmentOffsets)
+	}
+	result.HitLocations.SegmentOffsets = nil
+	_, err = SplitSearchResult(result, 1)
+	require.Error(t, err)
+}
+
 func TestSplitSearchResultAcceptsUnitThatCrossesThreshold(t *testing.T) {
 	result := newSearchChunk(1, 3, []testHit{
 		{id: 1, score: 0.9},
@@ -1406,5 +1423,32 @@ func newSearchChunk(nq, topK int64, hitsByQuery ...[]testHit) *internalpb.Search
 				},
 			},
 		},
+	}
+}
+
+func TestOrderedReduceKeepsWinningPhysicalRows(t *testing.T) {
+	a := newSearchChunk(1, 3, []testHit{{id: 1, score: 1}, {id: 3, score: 0.6}})
+	b := newSearchChunk(1, 3, []testHit{{id: 1, score: 0.9}, {id: 2, score: 0.7}})
+	a.HitLocations = &internalpb.SearchHitLocations{SourceIndices: []uint32{0, 0}, SegmentIds: []int64{111, 111}, SegmentOffsets: []int64{10, 11}}
+	b.HitLocations = &internalpb.SearchHitLocations{SourceIndices: []uint32{1, 1}, SegmentIds: []int64{222, 222}, SegmentOffsets: []int64{20, 21}}
+	stream, err := NewShardReduceStream(&internalpb.SearchRequest{Nq: 1, Topk: 3, MetricType: "IP"}, []ReduceStream{
+		&fakeReduceStream{recv: []fakeStreamRecv{{chunk: a}}}, &fakeReduceStream{recv: []fakeStreamRecv{{chunk: b}}},
+	}, 1<<20)
+	require.NoError(t, err)
+	defer stream.Close()
+	got := recvChunk(t, stream)
+	require.Equal(t, []int64{1, 2, 3}, got.ResultData.Ids.GetIntId().Data)
+	loc := got.HitLocations
+	require.Equal(t, []int64{10, 21, 11}, loc.SegmentOffsets)
+	require.Equal(t, []int64{111, 222, 111}, loc.SegmentIds)
+
+	require.Equal(t, []uint32{0, 1, 0}, loc.SourceIndices)
+	chunks, err := SplitSearchResult(got, 1)
+	require.NoError(t, err)
+	require.Len(t, chunks, 3)
+	for i := range chunks {
+		require.Equal(t, loc.SegmentIds[i:i+1], chunks[i].HitLocations.SegmentIds)
+		require.Equal(t, loc.SegmentOffsets[i:i+1], chunks[i].HitLocations.SegmentOffsets)
+		require.Equal(t, loc.SourceIndices[i:i+1], chunks[i].HitLocations.SourceIndices)
 	}
 }

@@ -19,7 +19,9 @@ package syncmgr
 import (
 	"context"
 	"strconv"
+	"strings"
 
+	"github.com/apache/arrow/go/v17/arrow/array"
 	"github.com/samber/lo"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
@@ -59,14 +61,24 @@ func NewStorageSerializer(metacache metacache.MetaCache, schema *schemapb.Collec
 }
 
 func (s *storageV1Serializer) serializeBinlog(ctx context.Context, pack *SyncPack) (map[int64]*storage.Blob, error) {
-	if len(pack.insertData) == 0 {
+	if !pack.hasInserts() {
 		return make(map[int64]*storage.Blob), nil
 	}
 	if err := storage.ValidateStorageV1InsertWritableSchema(s.schema); err != nil {
 		return nil, err
 	}
 
-	blobs, err := s.inCodec.Serialize(pack.partitionID, pack.segmentID, pack.insertData...)
+	// Only the legacy codec needs Go fields. Packed writers consume the
+	// selected Arrow records directly, including records from local replay.
+	chunks := pack.insertData
+	for _, record := range pack.insertRecords {
+		data, err := storage.RecordToInsertData(record, s.schema, nil)
+		if err != nil {
+			return nil, err
+		}
+		chunks = append(chunks, data)
+	}
+	blobs, err := s.inCodec.Serialize(pack.partitionID, pack.segmentID, chunks...)
 	if err != nil {
 		return nil, err
 	}
@@ -105,23 +117,35 @@ func (s *storageV1Serializer) serializeBM25Stats(pack *SyncPack) (map[int64]*sto
 }
 
 func (s *storageV1Serializer) serializeStatslog(pack *SyncPack) (*storage.PrimaryKeyStats, *storage.Blob, error) {
-	if len(pack.insertData) == 0 {
+	if !pack.hasInserts() {
 		return nil, nil, nil
 	}
-	var rowNum int64
-	var pkFieldData []storage.FieldData
+	id := s.pkField.GetFieldID()
+	var rows int64
 	for _, chunk := range pack.insertData {
-		chunkPKData := chunk.Data[s.pkField.GetFieldID()]
-		pkFieldData = append(pkFieldData, chunkPKData)
-		rowNum += int64(chunkPKData.RowNum())
+		rows += int64(chunk.Data[id].RowNum())
 	}
-
-	stats, err := storage.NewPrimaryKeyStats(s.pkField.GetFieldID(), int64(s.pkField.GetDataType()), rowNum)
+	for _, rec := range pack.insertRecords {
+		rows += int64(rec.Len())
+	}
+	stats, err := storage.NewPrimaryKeyStats(id, int64(s.pkField.GetDataType()), rows)
 	if err != nil {
 		return nil, nil, err
 	}
-	for _, chunkPkData := range pkFieldData {
-		stats.UpdateByMsgs(chunkPkData)
+	for _, rec := range pack.insertRecords {
+		switch col := rec.Column(id).(type) {
+		case *array.Int64:
+			stats.UpdateByMsgs(&storage.Int64FieldData{Data: col.Int64Values()})
+		case *array.String:
+			for i := 0; i < col.Len(); i++ {
+				stats.Update(storage.NewVarCharPrimaryKey(strings.Clone(col.Value(i))))
+			}
+		default:
+			return nil, nil, merr.WrapErrDataIntegrityMsg("unexpected primary key column %T", col)
+		}
+	}
+	for _, chunk := range pack.insertData {
+		stats.UpdateByMsgs(chunk.Data[id])
 	}
 
 	blob, err := s.inCodec.SerializePkStats(stats, pack.batchRows)

@@ -319,6 +319,27 @@ func (r *borrowingRecordReader) Close() error {
 	return nil
 }
 
+func TestRecordIteratorKeepsOnePendingRead(t *testing.T) {
+	first := &countedRecord{Record: &compositeRecord{}, live: 1}
+	second := &countedRecord{Record: &compositeRecord{}, live: 1}
+	reader := &borrowingRecordReader{recs: []Record{first, second}}
+	it := NewRecordIterator(reader)
+	rec, err := it.Next()
+	require.NoError(t, err)
+	require.Same(t, first, rec)
+
+	// Even after the second read completes, the decoder must not advance
+	// to EOF and release the second record until the consumer advances.
+	<-it.pending.Inner()
+	require.Equal(t, 1, first.live)
+	require.Same(t, second, reader.held)
+	it.Release()
+	require.Zero(t, first.live)
+	require.Equal(t, 1, second.live)
+	require.NoError(t, reader.Close())
+	require.Zero(t, second.live)
+}
+
 // TestAbsentFieldFillReaderBaseRefcountBalanced drives the wrapper across TWO
 // borrowed base records + EOF + Close with a CheckedAllocator behind base and an
 // inner that releases each base when advanced (the borrowed contract). The wrapper

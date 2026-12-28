@@ -115,6 +115,9 @@ type ensureGrowingSegmentTask struct {
 func (t *ensureGrowingSegmentTask) timeTick() uint64 { return t.timetick }
 
 func (t *ensureGrowingSegmentTask) Execute(ctx context.Context) error {
+	if !t.segment.runtime.FlushBarrier.Allows(t.segment.vchannel, t.timetick) {
+		return nodescheduler.ErrDelay
+	}
 	return t.execute(ctx, func(ctx context.Context) error {
 		segment := t.segment
 		meta := segment.AssignmentMeta()

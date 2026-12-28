@@ -30,6 +30,7 @@ import (
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
 
+	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 )
 
@@ -60,6 +61,15 @@ func (c *recoveryTestCatalog) DropDataViews(ctx context.Context, collectionID in
 		return err
 	}
 	return c.fakeDataViewCatalog.DropDataViews(ctx, collectionID)
+}
+
+// Update routes the manager's writes through the overrides above.
+func (c *recoveryTestCatalog) Update(ctx context.Context, actions ...metastore.UpdateAction) error {
+	return applyDataViewActions(ctx, c, actions)
+}
+
+func (c *recoveryTestCatalog) UpdateAtomic(ctx context.Context, actions ...metastore.UpdateAction) error {
+	return c.Update(ctx, actions...)
 }
 
 // contents returns the persisted snapshots keyed by Collection and version.
@@ -543,7 +553,7 @@ func TestDataViewMembershipEqualMatchesCanonicalClones(t *testing.T) {
 	for message, want := range map[proto.Message][]protoreflect.Name{
 		&viewpb.DataViewOfCollection{}: {"collection_id", "shards", "data_version", "schema_version", "minimum_handoff_data_version"},
 		&viewpb.DataViewOfShard{}: {
-			"vchannel", "partitions", "growing_transform_start_after_timetick", "compacted_transform_start_after_timetick", "required_streaming_version",
+			"vchannel", "partitions", "growing_transform_start_after_timetick", "compacted_transform_start_after_timetick", "required_streaming_version", "split_source",
 		},
 		&viewpb.DataViewOfPartition{}: {
 			"partition_id", "segment_ids", "segment_manifest_versions", "segment_transform_start_after_timeticks", "partition_stats_version",
@@ -575,8 +585,11 @@ func TestDataViewMembershipEqualMatchesCanonicalClones(t *testing.T) {
 		"schema":          func(v *viewpb.DataViewOfCollection) { v.SchemaVersion++ },
 		"growing":         func(v *viewpb.DataViewOfCollection) { v.Shards[0].GrowingTransformStartAfterTimetick++ },
 		"compacted":       func(v *viewpb.DataViewOfCollection) { v.Shards[0].CompactedTransformStartAfterTimetick++ },
-		"stats":           func(v *viewpb.DataViewOfCollection) { partition(v).PartitionStatsVersion++ },
-		"manifest":        func(v *viewpb.DataViewOfCollection) { partition(v).SegmentManifestVersions[1]++ },
+		"split-source": func(v *viewpb.DataViewOfCollection) {
+			v.Shards[0].SplitSource = &viewpb.SplitSource{ParentVchannel: "s0", GrowingStartAfterTimetick: 10}
+		},
+		"stats":    func(v *viewpb.DataViewOfCollection) { partition(v).PartitionStatsVersion++ },
+		"manifest": func(v *viewpb.DataViewOfCollection) { partition(v).SegmentManifestVersions[1]++ },
 		"required-streaming-version": func(v *viewpb.DataViewOfCollection) {
 			v.Shards[0].RequiredStreamingVersion++
 		},

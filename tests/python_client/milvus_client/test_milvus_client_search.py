@@ -516,49 +516,56 @@ class TestSearchInvalidShared(TestMilvusClientV2Base):
     @pytest.mark.tags(CaseLabel.L1)
     @pytest.mark.parametrize("invalid_metric", ct.get_invalid_metric_type)
     def test_search_param_invalid_metric_type(self, invalid_metric):
-        """
-        target: test search with invalid parameter values
-        method: search with invalid metric type
-        expected: raise exception and report the error
+        """Reject an invalid metric on the shared COSINE collection.
+        1. Search with each unsupported metric value.
+        2. Check error 1100 and the expected and actual metrics, including JSON-encoded mappings.
         """
         client = self._client(alias=self.shared_alias)
         log.info("test_search_param_invalid_metric_type: searching with invalid metric_type")
+        expected_metric = (
+            {str(k): v for k, v in invalid_metric.items()} if isinstance(invalid_metric, dict) else str(invalid_metric)
+        )
         search_params = {"metric_type": invalid_metric, "params": {"nprobe": 10}}
-        if isinstance(invalid_metric, dict):
-            self.search(client, self.collection_name,
-                        data=vectors[:default_nq], anns_field=default_search_field,
-                        search_params=search_params, limit=default_limit,
-                        filter=v2_invalid_search_exp,
-                        check_task=CheckTasks.err_res,
-                        check_items={"err_code": 1,
-                                     "err_msg": "Dict key must be str"})
+        error, _ = self.search(
+            client, self.collection_name,
+            data=vectors[:default_nq], anns_field=default_search_field,
+            search_params=search_params, limit=default_limit,
+            filter=v2_invalid_search_exp,
+            check_task=CheckTasks.err_res,
+            check_items={"err_code": 1100, "err_msg": "metric type not match"},
+        )
+        assert error.code == 1100, error.message
+        _, separator, actual = error.message.partition("[expected=COSINE][actual=")
+        assert separator and actual.endswith("]"), error.message
+        if isinstance(expected_metric, dict):
+            # JSON object keys are strings and whitespace can vary by serializer.
+            try:
+                actual_metric = json.loads(actual[:-1])
+            except json.JSONDecodeError:
+                pytest.fail(f"Expected a JSON metric for {invalid_metric!r}, got {error.message}")
+            assert json.dumps(actual_metric, sort_keys=True) == json.dumps(expected_metric, sort_keys=True)
         else:
-            self.search(client, self.collection_name,
-                        data=vectors[:default_nq], anns_field=default_search_field,
-                        search_params=search_params, limit=default_limit,
-                        filter=v2_invalid_search_exp,
-                        check_task=CheckTasks.err_res,
-                        check_items={"err_code": 65535,
-                                     "err_msg": "metric type not match"})
+            assert actual[:-1] == expected_metric, error.message
 
     @pytest.mark.tags(CaseLabel.L1)
     def test_search_param_metric_type_not_match(self):
-        """
-        target: test search with invalid parameter values
-        method: search with invalid metric type
-        expected: raise exception and report the error
+        """Report a valid metric that conflicts with the index.
+        1. Request L2 on the shared COSINE collection.
+        2. Expect error 1100 identifying COSINE as expected and L2 as actual.
         """
         client = self._client(alias=self.shared_alias)
         log.info("test_search_param_metric_type_not_match: searching with not matched metric_type")
         search_params = {"metric_type": "L2", "params": {"nprobe": 10}}
-        self.search(client, self.collection_name,
-                    data=vectors[:default_nq], anns_field=default_search_field,
-                    search_params=search_params, limit=default_limit,
-                    filter=v2_invalid_search_exp,
-                    check_task=CheckTasks.err_res,
-                    check_items={"err_code": 65535,
-                                 "err_msg": "metric type not match: invalid parameter"
-                                            "[expected=COSINE][actual=L2]"})
+        error, _ = self.search(
+            client, self.collection_name,
+            data=vectors[:default_nq], anns_field=default_search_field,
+            search_params=search_params, limit=default_limit,
+            filter=v2_invalid_search_exp,
+            check_task=CheckTasks.err_res,
+            check_items={"err_code": 1100,
+                         "err_msg": "metric type not match: invalid parameter[expected=COSINE][actual=L2]"},
+        )
+        assert error.code == 1100, error.message
 
     @pytest.mark.tags(CaseLabel.L2)
     @pytest.mark.parametrize("invalid_limit", [p for p in ct.get_invalid_ints

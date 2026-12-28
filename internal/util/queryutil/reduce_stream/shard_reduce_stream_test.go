@@ -48,7 +48,7 @@ func TestShardReduceStreamElementCountReplacement(t *testing.T) {
 					input.Status = merr.Success()
 					child.recv = append(child.recv, queryTestRecv{chunk: input})
 				}
-				stream, err := NewShardReduceStream(&internalpb.RetrieveRequest{Limit: 2}, nil, []ReduceStream{child}, chunkBytes)
+				stream, err := NewShardReduceStream(t.Context(), &internalpb.RetrieveRequest{Limit: 2}, nil, []ReduceStream{child}, chunkBytes)
 				require.NoError(t, err)
 				var ids []int64
 				var indices []*internalpb.ElementIndices
@@ -90,7 +90,7 @@ func TestShardReduceStreamResolvesTimestampsAcrossChunks(t *testing.T) {
 				rightChunk := newQueryTestChunk([]int64{1, 2, 3}, []int64{99, 2222, 333})
 				rightChunk.FieldsData = append(rightChunk.FieldsData, makeTimestampField([]int64{20, 20, 20}))
 				right := &queryTestStream{recv: []queryTestRecv{{chunk: rightChunk}}}
-				stream, err := NewShardReduceStream(&internalpb.RetrieveRequest{Limit: limit}, nil, []ReduceStream{left, &queryTestStream{}, right}, chunkBytes)
+				stream, err := NewShardReduceStream(t.Context(), &internalpb.RetrieveRequest{Limit: limit}, nil, []ReduceStream{left, &queryTestStream{}, right}, chunkBytes)
 				require.NoError(t, err)
 				defer stream.Close()
 				var ids, values, timestamps []int64
@@ -124,7 +124,7 @@ func TestShardReduceStreamRetainsFirstRowForEqualOrMissingTimestamp(t *testing.T
 				first.FieldsData = append(first.FieldsData, makeTimestampField([]int64{10}))
 				second.FieldsData = append(second.FieldsData, makeTimestampField([]int64{10}))
 			}
-			stream, err := NewShardReduceStream(&internalpb.RetrieveRequest{Limit: 1}, nil, []ReduceStream{
+			stream, err := NewShardReduceStream(t.Context(), &internalpb.RetrieveRequest{Limit: 1}, nil, []ReduceStream{
 				&queryTestStream{recv: []queryTestRecv{{chunk: first}, {chunk: second}}},
 			}, 1)
 			require.NoError(t, err)
@@ -162,7 +162,7 @@ func TestShardReduceStreamAccountsForReplacementBytes(t *testing.T) {
 			if !grows {
 				threshold = queryChunkBytes(t, first, 1)*2 + 1
 			}
-			stream, err := NewShardReduceStream(&internalpb.RetrieveRequest{Limit: 3}, nil, []ReduceStream{
+			stream, err := NewShardReduceStream(t.Context(), &internalpb.RetrieveRequest{Limit: 3}, nil, []ReduceStream{
 				&queryTestStream{recv: []queryTestRecv{{chunk: first}, {chunk: second}, {chunk: last}}},
 			}, threshold)
 			require.NoError(t, err)
@@ -190,13 +190,13 @@ func TestOrderedReduceStreamRejectsCrossVChannelDuplicatesAfterShardReduction(t 
 	request := &internalpb.RetrieveRequest{Limit: 2}
 	children := make([]ReduceStream, 0, 2)
 	for _, value := range []int64{11, 22} {
-		child, err := NewShardReduceStream(request, nil, []ReduceStream{
+		child, err := NewShardReduceStream(t.Context(), request, nil, []ReduceStream{
 			&queryTestStream{recv: []queryTestRecv{{chunk: newQueryTestChunk([]int64{1}, []int64{value})}}},
 		}, 1)
 		require.NoError(t, err)
 		children = append(children, child)
 	}
-	stream, err := NewReduceStream(request, nil, children, 1<<20)
+	stream, err := NewReduceStream(t.Context(), request, nil, children, 1<<20)
 	require.NoError(t, err)
 	defer stream.Close()
 	_, err = stream.Recv()
@@ -204,7 +204,7 @@ func TestOrderedReduceStreamRejectsCrossVChannelDuplicatesAfterShardReduction(t 
 }
 
 func TestShardReduceStreamOrderByRetainsFirstRowForMissingTimestamp(t *testing.T) {
-	stream, err := NewShardReduceStream(&internalpb.RetrieveRequest{
+	stream, err := NewShardReduceStream(t.Context(), &internalpb.RetrieveRequest{
 		Limit:         2,
 		OrderByFields: []*planpb.OrderByField{{FieldId: 101, Ascending: true}},
 	}, nil, []ReduceStream{

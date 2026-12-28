@@ -337,6 +337,7 @@ func TestL1RerankLateMaterializationKeepsOutputFieldsAligned(t *testing.T) {
 	defer ts.Cleanup()
 
 	reduced, segDFs := runGoReducePipeline(t, ts)
+	defer reduced.DF.Release()
 	defer func() {
 		for _, df := range segDFs {
 			df.Release()
@@ -423,7 +424,7 @@ func TestL1RerankLateMaterializationKeepsOutputFieldsAligned(t *testing.T) {
 	t.Cleanup(func() { fillL1FieldsOrdered = oldReader })
 
 	task := &Search{ctx: t.Context()}
-	reranked, err := task.applyL1RerankResult(reduced, ts.SearchResults, ts.SearchReq.Plan(), &preparedL1FunctionChain{
+	reranked, err := rerankTestSources(task, reduced, ts.SearchResults, ts.SearchReq.Plan(), &preparedL1FunctionChain{
 		chain:     repr,
 		inputPlan: inputPlanForScalarFieldForTest(int32FieldID, "int32Field", schemapb.DataType_Int32),
 	})
@@ -707,131 +708,6 @@ func TestHeapMergeReduceRangeGroupByMixedTopKMatchesPerSliceReduce(t *testing.T)
 		"row truncating a max-topK group reduce is not equivalent to per-slice group reduce")
 }
 
-func TestRequiresPerRequestReduce(t *testing.T) {
-	require.False(t, requiresPerRequestReduce(nil, []int64{10, 20}, false))
-	require.True(t, requiresPerRequestReduce(nil, []int64{10, 20}, true))
-	require.True(t, requiresPerRequestReduce(&groupByOptions{GroupSize: 2}, []int64{10, 20}, false))
-	require.True(t, requiresPerRequestReduce(&groupByOptions{GroupSize: 2}, []int64{10, 20}, true))
-	require.False(t, requiresPerRequestReduce(&groupByOptions{GroupSize: 1}, []int64{10, 20}, false))
-	require.False(t, requiresPerRequestReduce(&groupByOptions{GroupSize: 2}, []int64{10, 10}, true))
-}
-
-func TestHasMixedTopK(t *testing.T) {
-	require.False(t, hasMixedTopK(nil))
-	require.False(t, hasMixedTopK([]int64{10}))
-	require.False(t, hasMixedTopK([]int64{10, 10}))
-	require.True(t, hasMixedTopK([]int64{10, 20}))
-}
-
-type reduceLayoutTestCase struct {
-	name        string
-	groupByOpts *groupByOptions
-	hasL1       bool
-	wantPerReq  bool
-}
-
-func TestBuildReduceLayoutPerRequestL1(t *testing.T) {
-	for _, tc := range []reduceLayoutTestCase{
-		{name: "ordinary mixed topk without l1", hasL1: false, wantPerReq: false},
-		{name: "ordinary mixed topk with l1", hasL1: true, wantPerReq: true},
-		{name: "group mixed topk without l1", groupByOpts: &groupByOptions{GroupSize: 2}, hasL1: false, wantPerReq: true},
-		{name: "group size one mixed topk without l1", groupByOpts: &groupByOptions{GroupSize: 1}, hasL1: false, wantPerReq: false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			task := &Search{
-				nq:          3,
-				topk:        20,
-				originNqs:   []int64{1, 2},
-				originTopks: []int64{10, 20},
-			}
-			layout, err := task.buildReduceLayout(tc.groupByOpts, tc.hasL1)
-			require.NoError(t, err)
-			require.Equal(t, tc.wantPerReq, layout.PerRequestReduce)
-		})
-	}
-}
-
-// TestBuildReduceLayout retains detailed range assertions for the group-by
-// mixed TopK path.
-func TestBuildReduceLayout(t *testing.T) {
-	t.Run("shared standard reduce keeps merged candidate topk", func(t *testing.T) {
-		task := &Search{
-			nq:          3,
-			topk:        20,
-			originNqs:   []int64{1, 2},
-			originTopks: []int64{10, 20},
-		}
-
-		layout, err := task.buildReduceLayout(nil, false)
-		require.NoError(t, err)
-		require.False(t, layout.PerRequestReduce)
-		require.Equal(t, 3, layout.NQ)
-		require.Equal(t, int64(1), layout.GroupSize)
-		require.Equal(t, []reduceRange{
-			{NQOffset: 0, NQCount: 1, ReduceTopK: 20, OutputTopK: 10},
-			{NQOffset: 1, NQCount: 2, ReduceTopK: 20, OutputTopK: 20},
-		}, layout.Ranges)
-	})
-
-	t.Run("mixed group topk reduces each request range independently", func(t *testing.T) {
-		task := &Search{
-			nq:          5,
-			topk:        20,
-			originNqs:   []int64{2, 3},
-			originTopks: []int64{10, 20},
-		}
-
-		layout, err := task.buildReduceLayout(&groupByOptions{GroupSize: 2, Columns: []string{"$group_by_100"}}, false)
-		require.NoError(t, err)
-		require.True(t, layout.PerRequestReduce)
-		require.Equal(t, int64(2), layout.GroupSize)
-		require.Equal(t, []reduceRange{
-			{NQOffset: 0, NQCount: 2, ReduceTopK: 10, OutputTopK: 10},
-			{NQOffset: 2, NQCount: 3, ReduceTopK: 20, OutputTopK: 20},
-		}, layout.Ranges)
-	})
-
-	t.Run("equal group topk shares reduce", func(t *testing.T) {
-		task := &Search{
-			nq:          2,
-			topk:        10,
-			originNqs:   []int64{1, 1},
-			originTopks: []int64{10, 10},
-		}
-
-		layout, err := task.buildReduceLayout(&groupByOptions{GroupSize: 3}, false)
-		require.NoError(t, err)
-		require.False(t, layout.PerRequestReduce)
-		require.Equal(t, int64(3), layout.GroupSize)
-	})
-
-	t.Run("rejects inconsistent task metadata", func(t *testing.T) {
-		_, err := (&Search{
-			nq:          2,
-			topk:        10,
-			originNqs:   []int64{1, 1},
-			originTopks: []int64{10},
-		}).buildReduceLayout(nil, false)
-		require.Error(t, err)
-
-		_, err = (&Search{
-			nq:          3,
-			topk:        10,
-			originNqs:   []int64{1, 1},
-			originTopks: []int64{10, 10},
-		}).buildReduceLayout(nil, false)
-		require.Error(t, err)
-
-		_, err = (&Search{
-			nq:          1,
-			topk:        10,
-			originNqs:   []int64{1},
-			originTopks: []int64{-1},
-		}).buildReduceLayout(nil, false)
-		require.Error(t, err)
-	})
-}
-
 func TestAttributeStorageCostZeroNQAndEmptyResults(t *testing.T) {
 	task := &Search{
 		originNqs: []int64{0, 0},
@@ -1092,10 +968,7 @@ func TestExecuteFilterOnly(t *testing.T) {
 	queryReq.Req.SerializedExprPlan, err = proto.Marshal(plan)
 	require.NoError(t, err)
 
-	task := NewSearch(ctx, ts.Collection, queryReq, 1)
-	require.NoError(t, task.Execute(ts.Manager, ts.Segments))
-
-	result := task.SearchResult()
+	result := runViewSearchStages(t, ctx, ts.Collection, queryReq, ts.Segments, 1, false)
 	require.NotNil(t, result)
 
 	assert.Len(t, result.FilterValidCounts, numSegments)
@@ -1138,20 +1011,26 @@ func TestExecuteValidatesFunctionChainsBeforeANN(t *testing.T) {
 		op      *schemapb.FunctionChainOp
 		message string
 	}{
-		{"unknown function", mapOpForTest(chaintypes.ScoreFieldName, "unknown_function", executiontest.ColumnArg(chaintypes.ScoreFieldName)), "unknown function"},
 		{"invalid parameter", executiontest.MapOpWithParams(chaintypes.ScoreFieldName, chainexpr.NumCombineFuncName,
 			map[string]*schemapb.FunctionParamValue{"mode": executiontest.StringParam("invalid")}, executiontest.ColumnArg(chaintypes.ScoreFieldName)), "invalid mode"},
-		{"missing field", mapOpForTest(chaintypes.ScoreFieldName, chainexpr.NumCombineFuncName, executiontest.ColumnArg("missing_field")), "field missing_field not exist"},
-		{"unsupported field", mapOpForTest(chaintypes.ScoreFieldName, chainexpr.NumCombineFuncName, executiontest.ColumnArg(vectorField)), "unsupported field type"},
 		{"invalid arguments", executiontest.MapOpWithParams(chaintypes.ScoreFieldName, chainexpr.XGBoostFuncName,
 			map[string]*schemapb.FunctionParamValue{"model_resource": executiontest.StringParam("model.json")}), "expected at least one feature column"},
+		{
+			"round_decimal extra input", executiontest.MapOpWithParams(chaintypes.ScoreFieldName, chainexpr.RoundDecimalFuncName,
+				map[string]*schemapb.FunctionParamValue{"decimal": {Value: &schemapb.FunctionParamValue_Int64Value{Int64Value: 2}}},
+				executiontest.ColumnArg(chaintypes.ScoreFieldName), executiontest.ColumnArg(chaintypes.ScoreFieldName)),
+			"round_decimal: expected 1 input column, got 2",
+		},
 		{"missing inputs", mapOpForTest(chaintypes.ScoreFieldName, chainexpr.NumCombineFuncName), "requires inputs"},
-		{"missing outputs", &schemapb.FunctionChainOp{Op: chaintypes.OpTypeMap, Expr: &schemapb.FunctionChainExpr{
-			Name: chainexpr.NumCombineFuncName, Args: []*schemapb.FunctionChainExprArg{executiontest.ColumnArg(chaintypes.ScoreFieldName)},
-		}}, "requires outputs"},
 		{"output count", &schemapb.FunctionChainOp{Op: chaintypes.OpTypeMap, Outputs: []string{chaintypes.ScoreFieldName, "extra"}, Expr: &schemapb.FunctionChainExpr{
 			Name: chainexpr.NumCombineFuncName, Args: []*schemapb.FunctionChainExprArg{executiontest.ColumnArg(chaintypes.ScoreFieldName)},
 		}}, "does not match function output count"},
+		{"unknown function", mapOpForTest(chaintypes.ScoreFieldName, "unknown_function", executiontest.ColumnArg(chaintypes.ScoreFieldName)), "unknown function"},
+		{"missing field", mapOpForTest(chaintypes.ScoreFieldName, chainexpr.NumCombineFuncName, executiontest.ColumnArg("missing_field")), "field missing_field not exist"},
+		{"unsupported field", mapOpForTest(chaintypes.ScoreFieldName, chainexpr.NumCombineFuncName, executiontest.ColumnArg(vectorField)), "unsupported field type"},
+		{"missing outputs", &schemapb.FunctionChainOp{Op: chaintypes.OpTypeMap, Expr: &schemapb.FunctionChainExpr{
+			Name: chainexpr.NumCombineFuncName, Args: []*schemapb.FunctionChainExprArg{executiontest.ColumnArg(chaintypes.ScoreFieldName)},
+		}}, "requires outputs"},
 	}
 	for _, scope := range []querypb.DataScope{querypb.DataScope_Historical, querypb.DataScope_Streaming} {
 		for _, stage := range []schemapb.FunctionChainStage{schemapb.FunctionChainStage_FunctionChainStageL0Rerank, schemapb.FunctionChainStage_FunctionChainStageL1Rerank} {
@@ -1168,19 +1047,17 @@ func TestExecuteValidatesFunctionChainsBeforeANN(t *testing.T) {
 
 					searchSelected := mockey.Mock(segments.SearchSelectedSegments).Return([]*segments.SearchResult(nil), nil).Build()
 					defer searchSelected.UnPatch()
-					task := NewSearch(context.Background(), collection, queryReq, 1)
-					err = task.Execute(manager, nil)
+					_, err = PrepareViewSearch(t.Context(), collection, queryReq, nil, 1)
 					require.ErrorIs(t, err, merr.ErrParameterInvalid)
 					assert.Contains(t, err.Error(), tc.message)
 					assert.Zero(t, searchSelected.Times())
-					assert.Nil(t, task.SearchResult())
 				})
 			}
 		}
 	}
 }
 
-func TestExecuteEmptySearchReturnsNQEmptyResultAfterFunctionChainValidation(t *testing.T) {
+func TestPrepareViewSearchValidatesChainWithoutLoadingModel(t *testing.T) {
 	const (
 		nq   int64 = 2
 		topK int64 = 10
@@ -1196,12 +1073,12 @@ func TestExecuteEmptySearchReturnsNQEmptyResultAfterFunctionChainValidation(t *t
 	defer manager.Collection.Unref(collection.ID(), 1)
 
 	for _, scope := range []querypb.DataScope{querypb.DataScope_Historical, querypb.DataScope_Streaming} {
-		for _, withChain := range []bool{false, true} {
-			t.Run(fmt.Sprintf("%s/chain=%t", scope.String(), withChain), func(t *testing.T) {
+		for _, chainKind := range []string{"none", "xgboost", "boost"} {
+			t.Run(fmt.Sprintf("%s/chain=%s", scope.String(), chainKind), func(t *testing.T) {
 				queryReq, err := mock_segcore.GenQueryRequest(collection.GetCCollection(), nil, nq, topK, executiontest.CollectionID)
 				require.NoError(t, err)
 				queryReq.Scope = scope
-				if withChain {
+				if chainKind != "none" {
 					plan := &planpb.PlanNode{}
 					require.NoError(t, proto.Unmarshal(queryReq.GetReq().GetSerializedExprPlan(), plan))
 					// A valid XGBoost configuration needs no model on the empty path:
@@ -1211,28 +1088,21 @@ func TestExecuteEmptySearchReturnsNQEmptyResultAfterFunctionChainValidation(t *t
 							map[string]*schemapb.FunctionParamValue{"model_resource": executiontest.StringParam("not-loaded-empty-search-model.json")},
 							executiontest.ColumnArg(chaintypes.ScoreFieldName))
 					}
-					plan.QuerynodeFunctionChains = []*schemapb.FunctionChain{executiontest.L0FunctionChain(newOp()), executiontest.L1FunctionChain(newOp())}
+					if chainKind == "boost" {
+						// Boost preparation and validation need no segment; execution is skipped.
+						plan.QuerynodeFunctionChains = []*schemapb.FunctionChain{executiontest.L0FunctionChain(
+							executiontest.MapOpWithParams(chaintypes.ScoreFieldName, chainexpr.BoostScoreFuncName,
+								map[string]*schemapb.FunctionParamValue{"weight": {Value: &schemapb.FunctionParamValue_DoubleValue{DoubleValue: 2}}}),
+						)}
+					} else {
+						plan.QuerynodeFunctionChains = []*schemapb.FunctionChain{executiontest.L0FunctionChain(newOp()), executiontest.L1FunctionChain(newOp())}
+					}
 					queryReq.Req.SerializedExprPlan, err = proto.Marshal(plan)
 					require.NoError(t, err)
 				}
-				task := NewSearch(context.Background(), collection, queryReq, 1)
-				require.NoError(t, task.Execute(manager, nil))
-				result := task.SearchResult()
-				require.NotNil(t, result)
-				assert.Equal(t, nq, result.NumQueries)
-				assert.Equal(t, topK, result.TopK)
-				resultData := result.ResultData
-				if resultData == nil {
-					require.NotEmpty(t, result.SlicedBlob)
-					resultData = &schemapb.SearchResultData{}
-					require.NoError(t, proto.Unmarshal(result.SlicedBlob, resultData))
-				}
-				assert.Equal(t, nq, resultData.NumQueries)
-				assert.Equal(t, topK, resultData.TopK)
-				assert.Equal(t, []int64{0, 0}, resultData.Topks)
-				assert.Empty(t, resultData.Scores)
-				assert.Zero(t, typeutil.GetSizeOfIDs(resultData.GetIds()))
-				assert.Empty(t, resultData.FieldsData)
+				prepared, err := PrepareViewSearch(t.Context(), collection, queryReq, nil, 1)
+				require.NoError(t, err)
+				prepared.Release()
 			})
 		}
 	}
@@ -1275,12 +1145,14 @@ func TestExecuteMergedSubTasks_MixedTopK(t *testing.T) {
 	receiverReq, err := mock_segcore.GenQueryRequest(
 		ts.Collection.GetCCollection(), ts.SegmentIDs, totalNq, maxTopK, executiontest.CollectionID)
 	require.NoError(t, err)
+	receiverReq.Req.IsTopkReduce = true
 	receiver := NewSearch(ctx, ts.Collection, receiverReq, 1)
 
 	// Second sub-task exists only so subTaskAt(1) can write its result.
 	otherReq, err := mock_segcore.GenQueryRequest(
 		ts.Collection.GetCCollection(), ts.SegmentIDs, subTaskNqs[1], subTaskTopks[1], executiontest.CollectionID)
 	require.NoError(t, err)
+	otherReq.Req.IsRecallEvaluation = true
 	other := NewSearch(ctx, ts.Collection, otherReq, 1)
 
 	// Post-merge state with mixed topKs.
@@ -1329,6 +1201,8 @@ func TestExecuteMergedSubTasks_MixedTopK(t *testing.T) {
 		sub := receiver.subTaskAt(i)
 		res := sub.SearchResult()
 		require.NotNil(t, res, "sub %d: result must be populated", i)
+		assert.Equal(t, i == 0, res.GetIsTopkReduce())
+		assert.Equal(t, i == 1, res.GetIsRecallEvaluation())
 		// The shared plan's feature bits reach every merged request whole.
 		assert.Equal(t, uint64(0b101), res.GetFeatureBits()&0b111, "sub %d feature bits", i)
 

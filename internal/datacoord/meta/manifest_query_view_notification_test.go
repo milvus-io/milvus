@@ -67,7 +67,7 @@ func TestManifestPublicationNotifiesQueryViews(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			store := metacache.NewMetaStore(nil)
-			m := &Meta{MetaStore: store, Ctx: context.Background(), Catalog: catalogkv.NewCatalog(NewMetaMemoryKV(), "", ""), Segments: NewSegmentsInfo(store), ManifestCommitExecutor: NewManifestCommitExecutor(1)}
+			m := &Meta{MetaStore: store, Ctx: context.Background(), Catalog: catalogkv.NewCatalog(NewMetaMemoryKV(), ""), Segments: NewSegmentsInfo(store), ManifestCommitExecutor: NewManifestCommitExecutor(1)}
 			t.Cleanup(m.ManifestCommitExecutor.Close)
 			segment := NewSegmentInfo(&datapb.SegmentInfo{
 				ID: 10, CollectionID: 1, PartitionID: 2, State: commonpb.SegmentState_Flushed,
@@ -92,15 +92,12 @@ func TestManifestPublicationNotifiesQueryViews(t *testing.T) {
 			// unchanged. A canceled context also stops the atomic-flush retry loop.
 			update := mockey.Mock((*catalogkv.Catalog).Update).Return(merr.ErrServiceUnavailable).Build()
 			defer update.UnPatch()
-			alter := mockey.Mock((*catalogkv.Catalog).AlterSegments).Return(merr.ErrServiceUnavailable).Build()
-			defer alter.UnPatch()
 			ctx, cancel := context.WithCancel(context.Background())
 			cancel()
 			require.Error(t, tc.apply(ctx, m))
 			require.Zero(t, recomputes)
 			require.Equal(t, oldManifest, m.GetSegment(context.Background(), 10).GetManifestPath())
 			update.UnPatch()
-			alter.UnPatch()
 
 			require.NoError(t, tc.apply(context.Background(), m))
 			require.Positive(t, recomputes, "committed Manifest must also update DataView requirements")
@@ -114,7 +111,7 @@ func TestManifestPublicationNotifiesQueryViews(t *testing.T) {
 
 func TestManifestPublicationGroupsNotifications(t *testing.T) {
 	store := metacache.NewMetaStore(nil)
-	m := &Meta{MetaStore: store, Ctx: context.Background(), Catalog: catalogkv.NewCatalog(NewMetaMemoryKV(), "", ""), Segments: NewSegmentsInfo(store), ManifestCommitExecutor: NewManifestCommitExecutor(1)}
+	m := &Meta{MetaStore: store, Ctx: context.Background(), Catalog: catalogkv.NewCatalog(NewMetaMemoryKV(), ""), Segments: NewSegmentsInfo(store), ManifestCommitExecutor: NewManifestCommitExecutor(1)}
 	t.Cleanup(m.ManifestCommitExecutor.Close)
 	for _, id := range []int64{10, 11, 20} {
 		m.Segments.SetSegment(id, NewSegmentInfo(&datapb.SegmentInfo{

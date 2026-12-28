@@ -377,10 +377,36 @@ func (s *ElementNullableSuite) TestNestedArray() {
 
 	plain := NewColumnInt64ArrayArray("ints", nil)
 	s.Error(plain.AppendValue([][]*int64{{nil}}), "nil leaf needs a leaf-nullable column")
-	s.NoError(plain.AppendValue([][]int64{nil, {1}}))
+	s.ErrorContains(plain.AppendValue([][]int64{nil, {1}}), "not element nullable")
+	s.ErrorContains(plain.AppendValue([][]*int64{nil}), "not element nullable")
+	s.Require().Zero(plain.Len())
+	s.Require().NoError(plain.AppendValue([][]int64{{}, {1}}))
 	got, err = plain.Get(0)
-	s.NoError(err)
-	s.Equal([][]int64{{}, {1}}, got, "a nil inner array is empty when inner arrays are not nullable")
+	s.Require().NoError(err)
+	s.Equal([][]int64{{}, {1}}, got)
+}
+
+func (s *ElementNullableSuite) TestStructArrayRejectsNilInnerArray() {
+	schema := entity.NewStructSchema().
+		WithField(entity.NewField().WithName("score").WithDataType(entity.FieldTypeInt64)).
+		WithField(entity.NewField().WithName("tags").WithDataType(entity.FieldTypeArray).WithElementType(entity.FieldTypeVarChar))
+	col, err := NewColumnStructArrayFromSchema("clips", schema)
+	s.Require().NoError(err)
+	first := map[string]any{"score": []int64{1}, "tags": [][]string{{"first"}}}
+	s.Require().NoError(col.AppendValue(first))
+
+	err = col.AppendValue(map[string]any{"score": []int64{2}, "tags": [][]string{nil}})
+	s.Require().ErrorContains(err, `sub-field "tags"`)
+	for _, field := range col.(StructArrayColumn).Fields() {
+		s.Equal(1, field.Len(), field.Name())
+	}
+	next := map[string]any{"score": []int64{3}, "tags": [][]string{{}}}
+	s.Require().NoError(col.AppendValue(next))
+	for i, want := range []map[string]any{first, next} {
+		got, err := col.Get(i)
+		s.Require().NoError(err)
+		s.Equal(want, got)
+	}
 }
 
 func (s *ElementNullableSuite) TestParseNestedArray() {

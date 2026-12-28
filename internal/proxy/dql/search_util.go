@@ -218,8 +218,8 @@ func (s *SearchInfo) DetermineSearchType(hasFilter bool) internalpb.SearchType {
 // Supports dynamic fields: age:desc (maps to $meta["age"])
 // Validates that fields exist in schema and are sortable types.
 func parseOrderByFields(searchParamsPair []*commonpb.KeyValuePair, schema *schemapb.CollectionSchema) ([]OrderByField, error) {
-	orderByStr, err := funcutil.GetAttrByKeyFromRepeatedKV(OrderByFieldsKey, searchParamsPair)
-	if err != nil || orderByStr == "" {
+	orderByStr, ok := funcutil.TryGetAttrByKeyFromRepeatedKV(OrderByFieldsKey, searchParamsPair)
+	if !ok || orderByStr == "" {
 		return nil, nil
 	}
 
@@ -492,8 +492,14 @@ func decodeSearchIterCursor(cursor string) (bound float32, pkType schemapb.DataT
 		return 0, 0, false, nil, nil, false
 	}
 	bound = math.Float32frombits(binary.LittleEndian.Uint32(raw[:4]))
+	if math.IsNaN(float64(bound)) {
+		return 0, 0, false, nil, nil, false
+	}
 	flags := raw[4]
 	if flags&^(cursorFlagHasPK|cursorFlagHasElemIdx) != 0 {
+		return 0, 0, false, nil, nil, false
+	}
+	if flags&cursorFlagHasElemIdx != 0 && flags&cursorFlagHasPK == 0 {
 		return 0, 0, false, nil, nil, false
 	}
 	pkType = schemapb.DataType(raw[5])
@@ -509,6 +515,16 @@ func decodeSearchIterCursor(cursor string) (bound float32, pkType schemapb.DataT
 	if flags&cursorFlagHasPK != 0 {
 		hasPK = true
 		pkBytes = raw[pos:]
+		switch pkType {
+		case schemapb.DataType_Int64:
+			if len(pkBytes) != 8 {
+				return 0, 0, false, nil, nil, false
+			}
+		case schemapb.DataType_VarChar, schemapb.DataType_String:
+			// Empty string primary keys are valid.
+		default:
+			return 0, 0, false, nil, nil, false
+		}
 	} else if pos != len(raw) {
 		return 0, 0, false, nil, nil, false
 	}
@@ -568,7 +584,7 @@ func lastPageCursorState(results *schemapb.SearchResultData) (hasPK bool, pkByte
 }
 
 func parseSearchIteratorV2Info(searchParamsPair []*commonpb.KeyValuePair, groupByFieldId int64, isIterator bool, offset int64, queryTopK *int64, largeTopKEnabled bool) (*planpb.SearchIteratorV2Info, error) {
-	isIteratorV2Str, _ := funcutil.GetAttrByKeyFromRepeatedKV(SearchIterV2Key, searchParamsPair)
+	isIteratorV2Str, _ := funcutil.TryGetAttrByKeyFromRepeatedKV(SearchIterV2Key, searchParamsPair)
 	isIteratorV2, _ := strconv.ParseBool(isIteratorV2Str)
 	if !isIteratorV2 {
 		return nil, nil
@@ -593,7 +609,7 @@ func parseSearchIteratorV2Info(searchParamsPair []*commonpb.KeyValuePair, groupB
 	}
 
 	// parse token, generate if not exist
-	token, _ := funcutil.GetAttrByKeyFromRepeatedKV(SearchIterIdKey, searchParamsPair)
+	token, _ := funcutil.TryGetAttrByKeyFromRepeatedKV(SearchIterIdKey, searchParamsPair)
 	if token == "" {
 		generatedToken, err := uuid.NewRandom()
 		if err != nil {
@@ -605,7 +621,7 @@ func parseSearchIteratorV2Info(searchParamsPair []*commonpb.KeyValuePair, groupB
 	}
 
 	// parse batch size, required non-zero value
-	batchSizeStr, _ := funcutil.GetAttrByKeyFromRepeatedKV(SearchIterBatchSizeKey, searchParamsPair)
+	batchSizeStr, _ := funcutil.TryGetAttrByKeyFromRepeatedKV(SearchIterBatchSizeKey, searchParamsPair)
 	if batchSizeStr == "" {
 		return nil, merr.WrapErrParameterMissingMsg("batch size is required")
 	}
@@ -626,11 +642,14 @@ func parseSearchIteratorV2Info(searchParamsPair []*commonpb.KeyValuePair, groupB
 	}
 
 	// append optional last bound if applicable
-	lastBoundStr, _ := funcutil.GetAttrByKeyFromRepeatedKV(SearchIterLastBoundKey, searchParamsPair)
+	lastBoundStr, _ := funcutil.TryGetAttrByKeyFromRepeatedKV(SearchIterLastBoundKey, searchParamsPair)
 	if lastBoundStr != "" {
 		lastBound, err := strconv.ParseFloat(lastBoundStr, 32)
 		if err != nil {
 			return nil, merr.WrapErrParameterInvalidMsg("failed to parse input last bound, %v", err)
+		}
+		if math.IsNaN(lastBound) {
+			return nil, merr.WrapErrParameterInvalidMsg("failed to parse input last bound: NaN is not allowed")
 		}
 		lastBoundFloat32 := float32(lastBound)
 		planIteratorV2Info.LastBound = &lastBoundFloat32 // escape pointer
@@ -640,7 +659,7 @@ func parseSearchIteratorV2Info(searchParamsPair []*commonpb.KeyValuePair, groupB
 	// Unlike search_iter_id (which many SDKs cache once on page 1 and keep
 	// constant), search_iter_cursor is updated per page and carries exact
 	// (last_bound, last_primary_key[, last_element_index]) tie state.
-	cursor, _ := funcutil.GetAttrByKeyFromRepeatedKV(SearchIterCursorKey, searchParamsPair)
+	cursor, _ := funcutil.TryGetAttrByKeyFromRepeatedKV(SearchIterCursorKey, searchParamsPair)
 	if cursor != "" {
 		bound, pkType, hasPK, pkBytes, elemIdx, ok := decodeSearchIterCursor(cursor)
 		if !ok {
@@ -665,8 +684,8 @@ func parseSearchInfo(searchParamsPair []*commonpb.KeyValuePair, schema *schemapb
 	var topK int64
 	isAdvanced := rankParams != nil
 	externalLimit := rankParams.GetLimit() + rankParams.GetOffset()
-	topKStr, err := funcutil.GetAttrByKeyFromRepeatedKV(TopKKey, searchParamsPair)
-	if err != nil {
+	topKStr, ok := funcutil.TryGetAttrByKeyFromRepeatedKV(TopKKey, searchParamsPair)
+	if !ok {
 		if externalLimit <= 0 {
 			return nil, merr.WrapErrParameterMissingMsg("%s is required", TopKKey)
 		}
@@ -685,10 +704,10 @@ func parseSearchInfo(searchParamsPair []*commonpb.KeyValuePair, schema *schemapb
 
 	requestedLimit := topK
 
-	isIteratorStr, _ := funcutil.GetAttrByKeyFromRepeatedKV(IteratorField, searchParamsPair)
+	isIteratorStr, _ := funcutil.TryGetAttrByKeyFromRepeatedKV(IteratorField, searchParamsPair)
 	isIterator := (isIteratorStr == "True") || (isIteratorStr == "true")
 
-	collectionIDStr, _ := funcutil.GetAttrByKeyFromRepeatedKV(CollectionID, searchParamsPair)
+	collectionIDStr, _ := funcutil.TryGetAttrByKeyFromRepeatedKV(CollectionID, searchParamsPair)
 	collectionId, _ := strconv.ParseInt(collectionIDStr, 0, 64)
 
 	if err := validateLimit(topK, largeTopKEnabled); err != nil {
@@ -708,8 +727,9 @@ func parseSearchInfo(searchParamsPair []*commonpb.KeyValuePair, schema *schemapb
 	var offset int64
 	// ignore offset if isAdvanced
 	if !isAdvanced {
-		offsetStr, err := funcutil.GetAttrByKeyFromRepeatedKV(OffsetKey, searchParamsPair)
-		if err == nil {
+		offsetStr, ok := funcutil.TryGetAttrByKeyFromRepeatedKV(OffsetKey, searchParamsPair)
+		if ok {
+			var err error
 			offset, err = strconv.ParseInt(offsetStr, 0, 64)
 			if err != nil {
 				return nil, merr.WrapErrParameterInvalidMsg("%s [%s] is invalid", OffsetKey, offsetStr)
@@ -729,21 +749,15 @@ func parseSearchInfo(searchParamsPair []*commonpb.KeyValuePair, schema *schemapb
 	}
 
 	// 2. parse metrics type
-	metricType, err := funcutil.GetAttrByKeyFromRepeatedKV(common.MetricTypeKey, searchParamsPair)
-	if err != nil {
-		metricType = ""
-	}
+	metricType, _ := funcutil.TryGetAttrByKeyFromRepeatedKV(common.MetricTypeKey, searchParamsPair)
 
 	// 3. parse round decimal
-	roundDecimalStr, err := funcutil.GetAttrByKeyFromRepeatedKV(RoundDecimalKey, searchParamsPair)
-	if err != nil {
+	roundDecimalStr, ok := funcutil.TryGetAttrByKeyFromRepeatedKV(RoundDecimalKey, searchParamsPair)
+	if !ok {
 		roundDecimalStr = "-1"
 	}
 
-	hints, err := funcutil.GetAttrByKeyFromRepeatedKV(common.HintsKey, searchParamsPair)
-	if err != nil {
-		hints = ""
-	}
+	hints, _ := funcutil.TryGetAttrByKeyFromRepeatedKV(common.HintsKey, searchParamsPair)
 
 	roundDecimal, err := strconv.ParseInt(roundDecimalStr, 0, 64)
 	if err != nil {
@@ -755,10 +769,7 @@ func parseSearchInfo(searchParamsPair []*commonpb.KeyValuePair, schema *schemapb
 	}
 
 	// 4. parse search param str
-	searchParamStr, err := funcutil.GetAttrByKeyFromRepeatedKV(ParamsKey, searchParamsPair)
-	if err != nil {
-		searchParamStr = ""
-	}
+	searchParamStr, _ := funcutil.TryGetAttrByKeyFromRepeatedKV(ParamsKey, searchParamsPair)
 
 	// 5. parse group by field and group by size
 	var groupByFieldId, groupSize, maxGroupSize int64
@@ -1195,13 +1206,13 @@ func parseGroupByInfo(searchParamsPair []*commonpb.KeyValuePair, schema *schemap
 	// `group_by_field` (singular, legacy SDK) wins over `group_by_fields` (plural, new SDK).
 	// When both are set the plural list is silently ignored to preserve old-client behavior.
 	var groupByFieldNames []string
-	if legacy, err := funcutil.GetAttrByKeyFromRepeatedKV(GroupByFieldKey, searchParamsPair); err == nil {
+	if legacy, ok := funcutil.TryGetAttrByKeyFromRepeatedKV(GroupByFieldKey, searchParamsPair); ok {
 		if trimmed := strings.TrimSpace(legacy); trimmed != "" {
 			groupByFieldNames = []string{trimmed}
 		}
 	}
 	if len(groupByFieldNames) == 0 {
-		if plural, err := funcutil.GetAttrByKeyFromRepeatedKV(GroupByFieldsKey, searchParamsPair); err == nil {
+		if plural, ok := funcutil.TryGetAttrByKeyFromRepeatedKV(GroupByFieldsKey, searchParamsPair); ok {
 			for _, f := range strings.Split(plural, ",") {
 				if trimmed := strings.TrimSpace(f); trimmed != "" {
 					groupByFieldNames = append(groupByFieldNames, trimmed)
@@ -1242,10 +1253,11 @@ func parseGroupByInfo(searchParamsPair []*commonpb.KeyValuePair, schema *schemap
 
 	// 2. parse group size
 	var groupSize int64
-	groupSizeStr, err := funcutil.GetAttrByKeyFromRepeatedKV(GroupSizeKey, searchParamsPair)
-	if err != nil {
+	groupSizeStr, ok := funcutil.TryGetAttrByKeyFromRepeatedKV(GroupSizeKey, searchParamsPair)
+	if !ok {
 		groupSize = 1
 	} else {
+		var err error
 		groupSize, err = strconv.ParseInt(groupSizeStr, 0, 64)
 		if err != nil {
 			return nil, merr.WrapErrParameterInvalidMsg(
@@ -1264,10 +1276,11 @@ func parseGroupByInfo(searchParamsPair []*commonpb.KeyValuePair, schema *schemap
 
 	// 3.  parse group strict size
 	var strictGroupSize bool
-	strictGroupSizeStr, err := funcutil.GetAttrByKeyFromRepeatedKV(StrictGroupSize, searchParamsPair)
-	if err != nil {
+	strictGroupSizeStr, ok := funcutil.TryGetAttrByKeyFromRepeatedKV(StrictGroupSize, searchParamsPair)
+	if !ok {
 		strictGroupSize = false
 	} else {
+		var err error
 		strictGroupSize, err = strconv.ParseBool(strictGroupSizeStr)
 		if err != nil {
 			strictGroupSize = false
@@ -1277,14 +1290,12 @@ func parseGroupByInfo(searchParamsPair []*commonpb.KeyValuePair, schema *schemap
 
 	// 4. parse json path
 	// If jsonPath was already set from groupByFieldName parsing, it will be overridden if explicitly provided
-	explicitJSONPath, err := funcutil.GetAttrByKeyFromRepeatedKV(JSONPath, searchParamsPair)
-	if err == nil {
+	if explicitJSONPath, ok := funcutil.TryGetAttrByKeyFromRepeatedKV(JSONPath, searchParamsPair); ok {
 		ret.jsonPath = explicitJSONPath
 	}
 
 	// 5. parse json type
-	jsonTypeStr, err := funcutil.GetAttrByKeyFromRepeatedKV(JSONType, searchParamsPair)
-	if err == nil {
+	if jsonTypeStr, ok := funcutil.TryGetAttrByKeyFromRepeatedKV(JSONType, searchParamsPair); ok {
 		dataTypeVal, ok := schemapb.DataType_value[jsonTypeStr]
 		if ok {
 			ret.jsonType = schemapb.DataType(dataTypeVal)
@@ -1292,8 +1303,7 @@ func parseGroupByInfo(searchParamsPair []*commonpb.KeyValuePair, schema *schemap
 	}
 
 	// 6. parse strict cast
-	strictCastStr, err := funcutil.GetAttrByKeyFromRepeatedKV(StrictCastKey, searchParamsPair)
-	if err == nil {
+	if strictCastStr, ok := funcutil.TryGetAttrByKeyFromRepeatedKV(StrictCastKey, searchParamsPair); ok {
 		strictCast, err := strconv.ParseBool(strictCastStr)
 		if err != nil {
 			strictCast = false
@@ -1313,8 +1323,8 @@ func parseRankParams(rankParamsPair []*commonpb.KeyValuePair, schema *schemapb.C
 		err          error
 	)
 
-	limitStr, err := funcutil.GetAttrByKeyFromRepeatedKV(LimitKey, rankParamsPair)
-	if err != nil {
+	limitStr, ok := funcutil.TryGetAttrByKeyFromRepeatedKV(LimitKey, rankParamsPair)
+	if !ok {
 		return nil, merr.WrapErrParameterInvalidMsg(LimitKey + " not found in rank_params")
 	}
 	limit, err = strconv.ParseInt(limitStr, 0, 64)
@@ -1322,8 +1332,7 @@ func parseRankParams(rankParamsPair []*commonpb.KeyValuePair, schema *schemapb.C
 		return nil, merr.WrapErrParameterInvalidMsg("%s [%s] is invalid", LimitKey, limitStr)
 	}
 
-	offsetStr, err := funcutil.GetAttrByKeyFromRepeatedKV(OffsetKey, rankParamsPair)
-	if err == nil {
+	if offsetStr, ok := funcutil.TryGetAttrByKeyFromRepeatedKV(OffsetKey, rankParamsPair); ok {
 		offset, err = strconv.ParseInt(offsetStr, 0, 64)
 		if err != nil {
 			return nil, merr.WrapErrParameterInvalidMsg("%s [%s] is invalid", OffsetKey, offsetStr)
@@ -1335,8 +1344,8 @@ func parseRankParams(rankParamsPair []*commonpb.KeyValuePair, schema *schemapb.C
 		return nil, merr.WrapErrParameterInvalidMsg("invalid max query result window, %v", err)
 	}
 
-	roundDecimalStr, err := funcutil.GetAttrByKeyFromRepeatedKV(RoundDecimalKey, rankParamsPair)
-	if err != nil {
+	roundDecimalStr, ok := funcutil.TryGetAttrByKeyFromRepeatedKV(RoundDecimalKey, rankParamsPair)
+	if !ok {
 		roundDecimalStr = "-1"
 	}
 
@@ -1379,8 +1388,8 @@ func parseRankParams(rankParamsPair []*commonpb.KeyValuePair, schema *schemapb.C
 }
 
 func parseTimeFields(params []*commonpb.KeyValuePair) []string {
-	timeFields, err := funcutil.GetAttrByKeyFromRepeatedKV(TimefieldsKey, params)
-	if err != nil {
+	timeFields, ok := funcutil.TryGetAttrByKeyFromRepeatedKV(TimefieldsKey, params)
+	if !ok {
 		return nil
 	}
 	return strings.FieldsFunc(timeFields, func(r rune) bool {
@@ -1389,8 +1398,8 @@ func parseTimeFields(params []*commonpb.KeyValuePair) []string {
 }
 
 func getGroupScorerStr(params []*commonpb.KeyValuePair) string {
-	groupScorerStr, err := funcutil.GetAttrByKeyFromRepeatedKV(RankGroupScorer, params)
-	if err != nil {
+	groupScorerStr, ok := funcutil.TryGetAttrByKeyFromRepeatedKV(RankGroupScorer, params)
+	if !ok {
 		groupScorerStr = MaxScorer
 	}
 	return groupScorerStr

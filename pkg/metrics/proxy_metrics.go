@@ -66,6 +66,14 @@ var (
 			Help:      "counter of vectors successfully upserted",
 		}, []string{nodeIDLabelName, databaseLabelName, collectionName})
 
+	ProxyUpdateKeys = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: milvusNamespace,
+			Subsystem: typeutil.ProxyRole,
+			Name:      "update_keys_count",
+			Help:      "Number of primary keys submitted in successful Update requests, including duplicates.",
+		}, []string{nodeIDLabelName})
+
 	ProxyDeleteVectors = newCollectionCounterVec(
 		prometheus.CounterOpts{
 			Namespace: milvusNamespace,
@@ -168,6 +176,24 @@ var (
 			Help:      "latency that proxy update cache when cache miss",
 			Buckets:   buckets, // unit: ms
 		}, []string{nodeIDLabelName, cacheNameLabelName})
+
+	// ProxyMetaCacheEntries records the current number of entries cached in Proxy MetaCache.
+	ProxyMetaCacheEntries = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Namespace: milvusNamespace,
+			Subsystem: typeutil.ProxyRole,
+			Name:      "metacache_entries",
+			Help:      "current number of entries cached in Proxy MetaCache",
+		}, []string{nodeIDLabelName, cacheTypeLabelName})
+
+	// ProxyMetaCacheEvictionsTotal records the total number of Proxy MetaCache evictions by cache type and reason.
+	ProxyMetaCacheEvictionsTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: milvusNamespace,
+			Subsystem: typeutil.ProxyRole,
+			Name:      "metacache_evictions_total",
+			Help:      "total number of Proxy MetaCache evictions",
+		}, []string{nodeIDLabelName, cacheTypeLabelName, reasonLabelName})
 
 	// ProxySyncTimeTickLag record Proxy synchronization timestamp statistics, differentiated by Channel.
 	ProxySyncTimeTickLag = prometheus.NewGaugeVec(
@@ -573,6 +599,7 @@ func RegisterProxy(registry *prometheus.Registry) {
 	registry.MustRegister(ProxyInsertVectors)
 	registry.MustRegister(ProxyUpsertVectors)
 	registry.MustRegister(ProxyUpsertWriteConditionRows)
+	registry.MustRegister(ProxyUpdateKeys)
 	registry.MustRegister(ProxyDeleteVectors)
 	registry.MustRegister(ProxyPathReplaceParentOperations)
 	registry.MustRegister(ProxyPathReplaceMergeLatency)
@@ -588,6 +615,8 @@ func RegisterProxy(registry *prometheus.Registry) {
 
 	registry.MustRegister(ProxyCacheStatsCounter)
 	registry.MustRegister(ProxyUpdateCacheLatency)
+	registry.MustRegister(ProxyMetaCacheEntries)
+	registry.MustRegister(ProxyMetaCacheEvictionsTotal)
 
 	registry.MustRegister(ProxySyncTimeTickLag)
 	registry.MustRegister(ProxyApplyPrimaryKeyLatency)

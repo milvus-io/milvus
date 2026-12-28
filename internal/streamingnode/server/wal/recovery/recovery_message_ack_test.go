@@ -11,6 +11,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/anypb"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus/internal/metastore"
@@ -113,7 +114,7 @@ func TestBroadcastDataMessageCompletesAfterConsumersAndCoordinatorAck(t *testing
 	t.Cleanup(storage.broadcastAck.Close)
 	events := make(chan uint64, 1)
 	release := make(chan struct{})
-	storage.broadcastAck.ack = func(ctx context.Context, msg message.ImmutableMessage) error {
+	storage.broadcastAck.ack = func(ctx context.Context, msg message.ImmutableMessage, _ *anypb.Any) error {
 		events <- msg.TimeTick()
 		select {
 		case <-release:
@@ -533,7 +534,7 @@ func TestBroadcastFlushWaitsForL0AndCloseDoesNotCompleteIt(t *testing.T) {
 			storage.vchannelManager = manager
 			storage.summaryManager = summary
 			acked := make(chan struct{})
-			storage.broadcastAck.ack = func(context.Context, message.ImmutableMessage) error { close(acked); return nil }
+			storage.broadcastAck.ack = func(context.Context, message.ImmutableMessage, *anypb.Any) error { close(acked); return nil }
 			raw := newBroadcastAckMessageWith(t, message.NewManualFlushMessageBuilderV2().WithBroadcast([]string{"v1"}).
 				WithHeader(&message.ManualFlushMessageHeader{}).WithBody(&message.ManualFlushMessageBody{}), 1, 20)
 			storage.observeMessage(ctx, raw)
@@ -588,7 +589,7 @@ func TestBroadcastFlushAllWaitsForEveryVChannel(t *testing.T) {
 	storage.vchannelManager = manager
 	storage.summaryManager = summary
 	acked := make(chan struct{})
-	storage.broadcastAck.ack = func(context.Context, message.ImmutableMessage) error {
+	storage.broadcastAck.ack = func(context.Context, message.ImmutableMessage, *anypb.Any) error {
 		close(acked)
 		return nil
 	}
@@ -779,7 +780,7 @@ func TestObservedBroadcastBarrierScopes(t *testing.T) {
 			t.Cleanup(storage.broadcastAck.Close)
 			module := &retainingRecoveryModule{}
 			installRetainingManager(t, storage, module)
-			storage.broadcastAck.ack = func(context.Context, message.ImmutableMessage) error { return nil }
+			storage.broadcastAck.ack = func(context.Context, message.ImmutableMessage, *anypb.Any) error { return nil }
 			var msg message.ImmutableMessage
 			if tc.global {
 				msg = newBroadcastAckMessageWith(t, message.NewFlushAllMessageBuilderV2().
@@ -799,4 +800,11 @@ func TestObservedBroadcastBarrierScopes(t *testing.T) {
 			require.True(t, b.Allows("p_2v0", 21))
 		})
 	}
+}
+
+func TestReplicaObservationIncludesIdleConfirmations(t *testing.T) {
+	storage := newTestRecoveryStorage(t, &utility.WALCheckpoint{MessageID: walimplstest.NewTestMessageID(1), TimeTick: 10})
+	t.Cleanup(storage.metrics.Close)
+	require.NoError(t, storage.observeMessage(t.Context(), newAckTestTimeTickMessage(t, 20, 2)))
+	require.EqualValues(t, 20, storage.vchannelManager.ObservedTimeTick())
 }

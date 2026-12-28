@@ -75,7 +75,9 @@ func requireGroupedPercentileTopK(t *testing.T, fields []*schemapb.FieldData) {
 func TestPercentileGroupedArrayMergeWithExplicitGroupKeyTopK(t *testing.T) {
 	function, err := agg.NewPercentileAggregate("percentile_cont", 101, "p", schemapb.DataType_Int64, 0.5)
 	require.NoError(t, err)
-	plans := agg.AggregatesToPB([]agg.AggregateBase{function})
+	compiled, err := agg.CompileAggregationPlan([]agg.LogicalAggregate{function})
+	require.NoError(t, err)
+	plans := compiled.Physical
 	req := buildQueryReqForDelegator(2, nil,
 		[]*planpb.OrderByField{{FieldId: 100, Ascending: true, NullsFirst: true}},
 		[]int64{100}, plans)
@@ -107,7 +109,9 @@ func TestPercentileGroupedArrayMergeWithExplicitGroupKeyTopK(t *testing.T) {
 func TestPercentileQNEmptyResults(t *testing.T) {
 	function, err := agg.NewPercentileAggregate("percentile_cont", 101, "p", schemapb.DataType_Int64, 0.5)
 	require.NoError(t, err)
-	plans := agg.AggregatesToPB([]agg.AggregateBase{function})
+	compiled, err := agg.CompileAggregationPlan([]agg.LogicalAggregate{function})
+	require.NoError(t, err)
+	plans := compiled.Physical
 	req := buildQueryReqForDelegator(-1, nil, nil, nil, plans)
 	for _, result := range []*segcorepb.RetrieveResults{nil, {}} {
 		empty, _, err := RunQNQueryPipeline(context.Background(), req, testQueryPipelineSchema(), nil,

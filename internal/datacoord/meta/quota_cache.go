@@ -240,6 +240,31 @@ func (s *SegmentsInfo) ReadQuotaSnapshot(full bool) *metricsinfo.QuotaSnapshot {
 	return &metricsinfo.QuotaSnapshot{Full: full, BaselineGeneration: s.quota.baseline, Revision: s.quota.revision, TotalBytes: s.quota.total, Collections: changes, ScannedSegments: scanned}
 }
 
+// DiskQuotaUsage holds cluster-wide and single-collection quota binlog bytes
+// (excluding unhealthy and importing segments).
+type DiskQuotaUsage struct {
+	TotalBytes      int64
+	CollectionBytes int64
+}
+
+// readCollectionQuotaUsage refreshes invalidated collections and returns the
+// cluster-wide total binlog bytes and the target collection's binlog bytes
+// without copying the full collection snapshot map.
+func (s *SegmentsInfo) readCollectionQuotaUsage(collectionID int64, keepPending bool) DiskQuotaUsage {
+	s.quota.watchCollections.Do(s.watchCollectionQuotaChanges)
+	s.quota.mu.Lock()
+	defer s.quota.mu.Unlock()
+	s.refreshQuota()
+	usage := DiskQuotaUsage{TotalBytes: s.quota.total}
+	if val := s.quota.values[collectionID]; val != nil && val.HasQuota {
+		usage.CollectionBytes = val.Bytes
+	}
+	if !keepPending {
+		s.discardQuotaPendingLocked()
+	}
+	return usage
+}
+
 // AcknowledgeQuotaSnapshot clears only values actually incorporated by the
 // consumer. It cannot clear a newer publication or metadata awaiting refresh.
 func (s *SegmentsInfo) AcknowledgeQuotaSnapshot(snapshot *metricsinfo.QuotaSnapshot) {
@@ -289,13 +314,20 @@ func (s *SegmentsInfo) resetQuotaCache() {
 	metrics.DataCoordQuotaCachePending.WithLabelValues("consumer").Set(0)
 }
 
+func (s *SegmentsInfo) discardQuotaPendingLocked() {
+	if len(s.quota.pending) == 0 && s.quota.consumerNeedsFull {
+		return
+	}
+	s.quota.pending = make(map[int64]*metricsinfo.CollectionQuotaSnapshot)
+	s.quota.baseline++
+	s.quota.consumerNeedsFull = true
+	metrics.DataCoordQuotaCachePending.WithLabelValues("consumer").Set(0)
+}
+
 func (s *SegmentsInfo) discardQuotaPendingWithoutConsumer() {
 	s.quota.mu.Lock()
 	defer s.quota.mu.Unlock()
 	if !Params.QuotaConfig.LocalQuotaCalculationEnabled.GetAsBool() {
-		s.quota.pending = make(map[int64]*metricsinfo.CollectionQuotaSnapshot)
-		s.quota.baseline++
-		s.quota.consumerNeedsFull = true
-		metrics.DataCoordQuotaCachePending.WithLabelValues("consumer").Set(0)
+		s.discardQuotaPendingLocked()
 	}
 }

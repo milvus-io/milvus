@@ -190,6 +190,7 @@ Driver::Run(std::shared_ptr<Driver> self) {
             return;
         case StopReason::kYield:
             Enqueue(self);
+            return;
         case StopReason::kPause:
         case StopReason::kTerminate:
         case StopReason::kAlreadyTerminated:

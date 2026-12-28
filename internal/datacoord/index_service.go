@@ -156,6 +156,17 @@ func (s *Server) CreateIndex(ctx context.Context, req *indexpb.CreateIndexReques
 		}
 	}
 
+	isPKIndexType := common.GetIndexType(req.GetIndexParams()) == common.KVIndexType
+	if isPKIndexType {
+		if err := s.checkPKIndexCreateRequest(coll, req); err != nil {
+			mlog.Warn(ctx, "primary key index request is invalid", mlog.FieldCollectionID(req.GetCollectionID()), mlog.Err(err))
+			metrics.IndexRequestCounter.WithLabelValues(metrics.FailLabel).Inc()
+			return merr.Status(err), nil
+		}
+		// Canonicalize valid boolean spellings (e.g. "TRUE", "1") to "true".
+		setIndexParam(req.GetIndexParams(), common.IndexUniqueKey, "true")
+	}
+
 	if err := index.CheckOrdinaryArraySortIndex(field, common.GetIndexType(req.GetIndexParams()), s.indexEngineVersionManager); err != nil {
 		if !req.GetIsAutoIndex() {
 			return merr.Status(err), nil
@@ -240,6 +251,15 @@ func (s *Server) CreateIndex(ctx context.Context, req *indexpb.CreateIndexReques
 		}
 	}
 
+	if field.GetDataType() == schemapb.DataType_Array && typeutil.IsNativeListArrayField(field) {
+		resolved := s.indexEngineVersionManager.ResolveScalarIndexVersion()
+		if err := index.CheckArrayIndexSupport(field, resolved); err != nil {
+			mlog.Warn(ctx, "unsupported ARRAY index",
+				mlog.String("fieldName", field.GetName()), mlog.Err(err))
+			return merr.Status(err), nil
+		}
+	}
+
 	if req.GetPreserveIndexId() && req.GetIndexId() <= 0 {
 		mlog.Warn(ctx, "invalid index ID provided for preserve",
 			mlog.Int64("indexID", req.GetIndexId()))
@@ -297,6 +317,17 @@ func (s *Server) CreateIndex(ctx context.Context, req *indexpb.CreateIndexReques
 	req.IndexName = resolvedName
 	idx.IndexName = resolvedName
 
+	// Run creation preconditions (switch, streaming node versions, empty
+	// collection) AFTER PlanCreateIndex so idempotent re-sends of an already
+	// existing KV index succeed even after data has been written.
+	if isPKIndexType {
+		if err := s.checkPKIndexCreatePreconditions(ctx, req); err != nil {
+			mlog.Warn(ctx, "primary key index can not be created", mlog.FieldCollectionID(req.GetCollectionID()), mlog.Err(err))
+			metrics.IndexRequestCounter.WithLabelValues(metrics.FailLabel).Inc()
+			return merr.Status(err), nil
+		}
+	}
+
 	// Allocate or use provided index ID
 	var indexID int64
 	if req.GetPreserveIndexId() {
@@ -313,23 +344,42 @@ func (s *Server) CreateIndex(ctx context.Context, req *indexpb.CreateIndexReques
 	}
 	idx.IndexID = indexID
 
-	if _, err = broadcaster.Broadcast(ctx, message.NewCreateIndexMessageBuilderV2().
+	builder := message.NewCreateIndexMessageBuilderV2().
 		WithHeader(&message.CreateIndexMessageHeader{
 			DbId:         coll.DatabaseID,
 			CollectionId: req.GetCollectionID(),
 			FieldId:      req.GetFieldID(),
 			IndexId:      indexID,
 			IndexName:    req.GetIndexName(),
+			IndexType:    common.GetIndexType(idx.IndexParams),
 		}).
 		WithBody(&message.CreateIndexMessageBody{
 			FieldIndex: model.MarshalIndexModel(idx),
-		}).
-		WithControlChannelBroadcast().
-		MustBuildBroadcast(),
-	); err != nil {
+		})
+	var msg message.BroadcastMutableMessage
+	if isPKIndexType {
+		// Each streaming node decides at the position of the CreateIndex on
+		// its vchannel whether the vchannel is empty, and acks the decision
+		// after its observe applied the message.
+		msg = builder.WithBroadcast(coll.VChannelNames, message.OptBuildBroadcastAckSyncUp()).MustBuildBroadcast()
+	} else {
+		msg = builder.WithControlChannelBroadcast().MustBuildBroadcast()
+	}
+	broadcastRes, err := broadcaster.Broadcast(ctx, msg)
+	if err != nil {
 		mlog.Error(ctx, "CreateIndex fail", mlog.Err(err))
 		metrics.IndexRequestCounter.WithLabelValues(metrics.FailLabel).Inc()
 		return merr.Status(err), nil
+	}
+	if isPKIndexType {
+		// Derive the RPC result directly from the broadcast acks (same rule as
+		// the callback) so fast compensating DropIndex + physical GC cannot hide
+		// a Failed state.
+		if err := s.pkIndexCreateResult(req.GetCollectionID(), indexID, broadcastRes); err != nil {
+			mlog.Warn(ctx, "primary key index creation failed", mlog.FieldCollectionID(req.GetCollectionID()), mlog.Err(err))
+			metrics.IndexRequestCounter.WithLabelValues(metrics.FailLabel).Inc()
+			return merr.Status(err), nil
+		}
 	}
 	mlog.Info(ctx, "CreateIndex successfully",
 		mlog.String("IndexName", idx.IndexName), mlog.Int64("fieldID", idx.FieldID),
@@ -340,30 +390,6 @@ func (s *Server) CreateIndex(ctx context.Context, req *indexpb.CreateIndexReques
 		status.Reason = indexparams.JSONFlatIndexDeprecationReason
 	}
 	return status, nil
-}
-
-func UpdateParams(idx *model.Index, from []*commonpb.KeyValuePair, updates []*commonpb.KeyValuePair) []*commonpb.KeyValuePair {
-	updateKeys := make([]string, 0, len(updates))
-	for _, param := range updates {
-		updateKeys = append(updateKeys, param.GetKey())
-	}
-	cleaned := index.DeleteParams(from, updateKeys)
-	params := make(map[string]string, len(cleaned)+len(updates))
-	for _, param := range cleaned {
-		params[param.GetKey()] = param.GetValue()
-	}
-
-	// update the params
-	for _, param := range updates {
-		params[param.GetKey()] = param.GetValue()
-	}
-
-	return lo.MapToSlice(params, func(k string, v string) *commonpb.KeyValuePair {
-		return &commonpb.KeyValuePair{
-			Key:   k,
-			Value: v,
-		}
-	})
 }
 
 // sortParamsByKey sorts each of lists by key in place. AlterIndex rebuilds
@@ -403,9 +429,25 @@ func (s *Server) AlterIndex(ctx context.Context, req *indexpb.AlterIndexRequest)
 		err := merr.WrapErrIndexNotFound(req.GetIndexName())
 		return merr.Status(err), nil
 	}
+	for _, idx := range indexes {
+		if index.IsPKIndex(idx) {
+			return merr.Status(merr.WrapErrParameterInvalidMsg("altering %s index %s is not supported", common.KVIndexType, idx.IndexName)), nil
+		}
+	}
 
 	if len(req.GetDeleteKeys()) > 0 && len(req.GetParams()) > 0 {
 		return merr.Status(merr.WrapErrParameterInvalidMsg("cannot provide both DeleteKeys and ExtraParams")), nil
+	}
+
+	if s.mixCoord != nil && !indexparams.OnlyHotReloadableIndexParams(req.GetParams(), req.GetDeleteKeys()) {
+		loaded, err := isCollectionLoaded(ctx, s.mixCoord, req.GetCollectionID())
+		if err != nil {
+			mlog.Warn(ctx, "fail to check if collection is loaded", mlog.String("indexName", req.GetIndexName()), mlog.FieldCollectionID(req.GetCollectionID()), mlog.Err(err))
+			return merr.Status(err), nil
+		}
+		if loaded {
+			return merr.Status(merr.WrapErrCollectionLoaded(fmt.Sprintf("%d", req.GetCollectionID()), "can't alter index on loaded collection, please release the collection first")), nil
+		}
 	}
 
 	collInfo, err := s.handler.GetCollection(ctx, req.GetCollectionID())
@@ -441,7 +483,7 @@ func (s *Server) AlterIndex(ctx context.Context, req *indexpb.AlterIndexRequest)
 			}
 
 			// update user index params
-			newUserIndexParams := UpdateParams(idx, idx.UserIndexParams, req.GetParams())
+			newUserIndexParams := index.UpdateParams(idx.UserIndexParams, req.GetParams())
 			mlog.Info(context.TODO(), "alter index user index params",
 				mlog.String("indexName", idx.IndexName),
 				mlog.Any("params", newUserIndexParams),
@@ -449,7 +491,7 @@ func (s *Server) AlterIndex(ctx context.Context, req *indexpb.AlterIndexRequest)
 			idx.UserIndexParams = newUserIndexParams
 
 			// update index params
-			newIndexParams := UpdateParams(idx, idx.IndexParams, req.GetParams())
+			newIndexParams := index.UpdateParams(idx.IndexParams, req.GetParams())
 			mlog.Info(context.TODO(), "alter index index params",
 				mlog.String("indexName", idx.IndexName),
 				mlog.Any("params", newIndexParams),
@@ -898,6 +940,22 @@ func newIndexCoverageChecker(indexID int64, segments map[int64]*indexStats) func
 // ancestry is served by the query frontier with finished indexes for this index.
 // Row counts retain their current collection-wide perspective.
 func (s *Server) completeIndexInfo(indexInfo *indexpb.IndexInfo, idx *model.Index, segments map[int64]*indexStats, realTime bool, ts Timestamp) {
+	if !index.IsSegmentLevelIndex(idx) {
+		// No segment builds the index. Its state is persisted with the index,
+		// and it covers every row.
+		var totalRows int64
+		for _, segment := range segments {
+			if segment.state == commonpb.SegmentState_Flushed || segment.state == commonpb.SegmentState_Flushing {
+				totalRows += segment.numRows
+			}
+		}
+		indexInfo.TotalRows = totalRows
+		indexInfo.IndexedRows = totalRows
+		indexInfo.PendingIndexRows = 0
+		indexInfo.State = idx.State
+		indexInfo.IndexStateFailReason = idx.FailReason
+		return
+	}
 	if indexparams.IsJSONFlatIndex(schemapb.DataType_JSON, idx.IndexParams) && s.meta != nil && s.indexMeta != nil && s.indexMeta.JSONFlatIndexFilter(idx.CollectionID)(idx) {
 		var totalRows int64
 		for _, segment := range segments {
@@ -1202,8 +1260,11 @@ func isCollectionLoaded(ctx context.Context, mc types.MixCoord, collID int64) (b
 	resp, err := mc.ShowLoadCollections(ctx, &querypb.ShowCollectionsRequest{
 		CollectionIDs: []int64{collID},
 	})
-	if merr.CheckRPCCall(resp, err) != nil {
-		return false, err
+	if respErr := merr.CheckRPCCall(resp, err); respErr != nil {
+		if errors.Is(respErr, merr.ErrCollectionNotLoaded) {
+			return false, nil
+		}
+		return false, respErr
 	}
 
 	for _, loadedCollID := range resp.GetCollectionIDs() {
@@ -1281,19 +1342,18 @@ func (s *Server) DropIndex(ctx context.Context, req *indexpb.DropIndexRequest) (
 			}
 		}
 	}
-	indexIDs := make([]UniqueID, 0)
+	indexIDs := make([]UniqueID, 0, len(indexes))
+	hasPKIndex := false
 	for _, idx := range indexes {
 		indexIDs = append(indexIDs, idx.IndexID)
+		hasPKIndex = hasPKIndex || index.IsPKIndex(idx)
 	}
 
-	msg := message.NewDropIndexMessageBuilderV2().
-		WithHeader(&message.DropIndexMessageHeader{
-			CollectionId: req.GetCollectionID(),
-			IndexIds:     indexIDs,
-		}).
-		WithBody(&message.DropIndexMessageBody{}).
-		WithControlChannelBroadcast().
-		MustBuildBroadcast()
+	msg, err := s.buildDropIndexMessage(ctx, req.GetCollectionID(), indexIDs, hasPKIndex)
+	if err != nil {
+		mlog.Warn(ctx, "failed to build drop index message", mlog.Err(err))
+		return merr.Status(err), nil
+	}
 
 	if _, err := broadcaster.Broadcast(ctx, msg); err != nil {
 		mlog.Warn(context.TODO(), "failed to broadcast drop index message", mlog.Err(err))
@@ -1409,6 +1469,11 @@ func projectIndexResourceInfo(collectionID int64, segments []*datapb.SegmentInfo
 }
 
 func indexFilePathInfo(segmentID int64, record *model.SegmentIndex, definition *indexpb.IndexInfo, params []*commonpb.KeyValuePair) *indexpb.IndexFilePathInfo {
+	// Derive the reserved load marker from the artifact, including for legacy loaders.
+	params = slices.DeleteFunc(params, func(p *commonpb.KeyValuePair) bool { return p.GetKey() == common.PKIndexTypeKey })
+	if indexparams.IsPKLookupArtifact(record.IndexID, definition.GetFieldID(), record.IndexType) {
+		params = append(params, &commonpb.KeyValuePair{Key: common.PKIndexTypeKey, Value: common.PKIndexTypeSTLSort})
+	}
 	// params may hold pairs shared with IndexMeta; replace, never write.
 	for i, param := range params {
 		if param.GetKey() == common.IndexTypeKey && record.IndexType != "" && record.IndexType != param.GetValue() {

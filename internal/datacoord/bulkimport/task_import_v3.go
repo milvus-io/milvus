@@ -35,6 +35,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	importv3pb "github.com/milvus-io/milvus/pkg/v3/proto/importv3pb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -44,23 +45,25 @@ import (
 )
 
 type importTaskV3 struct {
-	task       atomic.Pointer[datapb.ImportTaskV3]
-	importMeta ImportMeta
-	meta       *meta.Meta
-	alloc      allocator.Allocator
-	tr         *timerecord.TimeRecorder
-	times      *taskcommon.Times
-	metrics    importTaskMetrics
+	task        atomic.Pointer[datapb.ImportTaskV3]
+	sourceBytes int64 // Fragment membership is immutable across dispatch retries.
+	importMeta  ImportMeta
+	meta        *meta.Meta
+	alloc       allocator.Allocator
+	tr          *timerecord.TimeRecorder
+	times       *taskcommon.Times
+	metrics     importTaskMetrics
 }
 
 func NewImportTaskV3(p *datapb.ImportTaskV3, importMeta ImportMeta, mt *meta.Meta, alloc allocator.Allocator) *importTaskV3 {
 	t := &importTaskV3{
-		importMeta: importMeta,
-		meta:       mt,
-		alloc:      alloc,
-		tr:         newTaskRecorder("import v3 task", p.GetCreatedTime()),
-		times:      taskcommon.NewTimes(),
-		metrics:    newImportTaskMetrics(ImportTaskV3Type),
+		sourceBytes: sumDecodedBytes(p.GetFragments(), (*importv3pb.FragmentRef).GetLogicalBytes),
+		importMeta:  importMeta,
+		meta:        mt,
+		alloc:       alloc,
+		tr:          newTaskRecorder("import v3 task", p.GetCreatedTime()),
+		times:       taskcommon.NewTimes(),
+		metrics:     newImportTaskMetrics(ImportTaskV3Type),
 	}
 	t.task.Store(p)
 	return t
@@ -85,24 +88,18 @@ func (t *importTaskV3) GetTaskState() taskcommon.State {
 }
 func (t *importTaskV3) GetTaskNodeID() int64 { return t.GetNodeID() }
 func (t *importTaskV3) GetTaskSlot() int64 {
-	if job := t.importMeta.GetJob(context.TODO(), t.GetJobID()); job != nil {
-		return importSlot(len(t.task.Load().GetFragments()), getImportV3Config(), job.GetSchema())
-	}
-	return 1
+	p := t.task.Load()
+	return taskresource.MemorySlots(taskresource.ImportV3(t.sourceBytes, p.GetSegmentTargetBytes()).Memory)
 }
 
 func (t *importTaskV3) GetTaskVersion() int64 { return t.task.Load().GetRunId() }
 
-// GetTaskResource prices the final merge on the same reshardmem working set
-// the slot charge is derived from (importV3WorkingSet), so the two never
-// disagree. A job that is gone is priced at the floor so the task can be
-// retired.
 func (t *importTaskV3) GetTaskResource() taskcommon.Resource {
-	job := t.importMeta.GetJob(context.TODO(), t.GetJobID())
-	if job == nil {
+	if job := t.importMeta.GetJob(context.TODO(), t.GetJobID()); job == nil {
 		return taskresource.Default()
 	}
-	return taskresource.ImportV3(importV3WorkingSet(len(t.task.Load().GetFragments()), getImportV3Config(), job.GetSchema()))
+	p := t.task.Load()
+	return taskresource.ImportV3(t.sourceBytes, p.GetSegmentTargetBytes())
 }
 
 func (t *importTaskV3) SetTaskTime(tt taskcommon.TimeType, tm time.Time) { t.times.SetTaskTime(tt, tm) }
@@ -159,7 +156,7 @@ func (t *importTaskV3) CreateTaskOnWorker(nodeID int64, cluster session.Cluster,
 		t.Fail(fmt.Sprintf("import v3 task cannot start: job %d is in state %s", p.GetJobId(), job.GetState()))
 		return
 	}
-	plan, slot, err := importPlan(job, p, getImportV3Config())
+	plan, err := importPlan(job, p, getImportV3Config())
 	if err != nil {
 		t.Fail(err.Error())
 		return
@@ -168,8 +165,9 @@ func (t *importTaskV3) CreateTaskOnWorker(nodeID int64, cluster session.Cluster,
 	// creating the new segment record so dispatch retries never mutate segment
 	// metadata.
 	req := &datapb.ImportTaskV3Request{
-		JobId: p.GetJobId(), TaskId: p.GetTaskId(), RunId: p.GetRunId(), SegmentId: p.GetSegmentId(),
-		LogRange: p.GetLogRange(), Slot: slot,
+		ReadBasisBytes: taskresource.BoundedSegmentBasis(t.sourceBytes, p.GetSegmentTargetBytes()),
+		JobId:          p.GetJobId(), TaskId: p.GetTaskId(), RunId: p.GetRunId(), SegmentId: p.GetSegmentId(),
+		LogRange: p.GetLogRange(), Slot: t.GetTaskSlot(),
 		StorageConfig: meta.CreateStorageConfig(),
 		Plan:          plan,
 	}

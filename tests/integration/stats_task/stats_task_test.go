@@ -23,6 +23,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/suite"
 	"google.golang.org/protobuf/proto"
@@ -56,6 +57,12 @@ type StatsTaskCheckerSuite struct {
 
 func TestStatsTask(t *testing.T) {
 	suite.Run(t, new(StatsTaskCheckerSuite))
+}
+
+func (s *StatsTaskCheckerSuite) SetupSuite() {
+	// The suite reads PK binlogs to verify physical row order.
+	s.WithMilvusConfig(paramtable.Get().DataCoordCfg.SegmentPKReadyPolicy.Key, "sorted")
+	s.MiniClusterSuite.SetupSuite()
 }
 
 func (s *StatsTaskCheckerSuite) initParams() {
@@ -273,7 +280,9 @@ func (s *StatsTaskCheckerSuite) run() {
 	s.Equal(commonpb.ErrorCode_Success, loadStatus.GetErrorCode())
 	s.WaitForLoad(ctx, collectionName)
 
-	s.WaitForSortedSegmentLoaded(ctx, s.dbName, collectionName)
+	sortCtx, cancelSort := context.WithTimeout(ctx, 3*time.Minute)
+	defer cancelSort()
+	s.WaitForSortedSegmentLoaded(sortCtx, s.dbName, collectionName)
 
 	segments, err := c.ShowSegments(collectionName)
 	s.NoError(err)
