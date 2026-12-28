@@ -560,6 +560,7 @@ func InitDiskFileWriterConfig(ctx context.Context, params *paramtable.ComponentP
 	}
 	diskWriteConfig := C.CDiskWriteConfig{
 		backend:                            cBackend,
+		io_uring_max_inflight:              C.uint64_t(cfg.IOUringMaxInflight),
 		disable_io_uring_low_priority_idle: C.bool(!cfg.LowPriorityIdle),
 		mode:                               cMode,
 		buffer_size_kb:                     C.uint64_t(cfg.BufferSizeKb),
@@ -572,6 +573,7 @@ func InitDiskFileWriterConfig(ctx context.Context, params *paramtable.ComponentP
 	}
 	mlog.Info(ctx, "QueryNode applied file writer configuration",
 		mlog.String("mode", cfg.Mode),
+		mlog.Uint64("requestedIOUringMaxInflight", cfg.IOUringMaxInflight),
 		mlog.Uint64("requestedBufferSizeKiB", cfg.BufferSizeKb),
 		mlog.Int("requestedWorkers", cfg.Workers),
 		mlog.Int64("refillPeriodUs", cfg.RefillPeriodUs),

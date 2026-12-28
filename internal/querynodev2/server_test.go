@@ -499,9 +499,12 @@ func TestRegisterSegcoreConfigWatcher(t *testing.T) {
 	assert.Equal(t, before, updateDiskWriter.Times())
 
 	defer pt.Reset(pt.QueryNodeCfg.DiskWriteBackend.Key)
+	defer pt.Reset(pt.QueryNodeCfg.IOUringMaxInflight.Key)
 	defer pt.Reset(pt.QueryNodeCfg.DiskWriteLowPriorityIdle.Key)
 	assert.NoError(t, pt.Save(pt.QueryNodeCfg.DiskWriteBackend.Key, "io_uring"))
 	assert.Equal(t, "io_uring", settings.Backend)
+	assert.NoError(t, pt.Save(pt.QueryNodeCfg.IOUringMaxInflight.Key, "32"))
+	assert.EqualValues(t, 32, settings.IOUringMaxInflight)
 	assert.NoError(t, pt.Save(pt.QueryNodeCfg.DiskWriteLowPriorityIdle.Key, "false"))
 	assert.False(t, settings.LowPriorityIdle)
 	assert.NoError(t, pt.Save(pt.QueryNodeCfg.DiskWriteBackend.Key, "pool"))

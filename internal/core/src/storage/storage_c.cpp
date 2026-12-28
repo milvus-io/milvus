@@ -28,6 +28,7 @@
 #include "common/init_c.h"
 #include "monitor/scope_metric.h"
 #include "storage/FileWriter.h"
+#include "storage/IoUringExecutor.h"
 #include "storage/LocalFileIOPool.h"
 #include "storage/LocalChunkManager.h"
 #include "storage/LocalChunkManagerSingleton.h"
@@ -189,6 +190,10 @@ InitDiskFileWriterConfig(CDiskWriteConfig c_disk_write_config) {
             c_disk_write_config.rate_limiter_config.high_priority_ratio,
             c_disk_write_config.rate_limiter_config.middle_priority_ratio,
             c_disk_write_config.rate_limiter_config.low_priority_ratio);
+#ifdef __linux__
+        milvus::storage::IoUringExecutor::SetMaxInflight(
+            c_disk_write_config.io_uring_max_inflight);
+#endif
         milvus::storage::AsyncFileIO::SetLowPriorityIdle(
             !c_disk_write_config.disable_io_uring_low_priority_idle);
         milvus::storage::AsyncFileIO::SetBackend(backend);

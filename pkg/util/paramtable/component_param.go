@@ -4966,6 +4966,7 @@ type queryNodeConfig struct {
 
 	DiskWriteMode                   ParamItem `refreshable:"true"`
 	DiskWriteBackend                ParamItem `refreshable:"true"`
+	IOUringMaxInflight              ParamItem `refreshable:"true"`
 	DiskWriteLowPriorityIdle        ParamItem `refreshable:"true"`
 	DiskWriteBufferSizeKb           ParamItem `refreshable:"true"`
 	LocalFileIOThreadPoolSizeFactor ParamItem `refreshable:"true"`
@@ -5077,6 +5078,7 @@ func formatDurationWithMillisecondFallback(v string) string {
 // DiskWriterSettings holds the values passed to one native configuration update.
 type DiskWriterSettings struct {
 	Backend             string
+	IOUringMaxInflight  uint64
 	LowPriorityIdle     bool
 	Mode                string
 	BufferSizeKb        uint64
@@ -5094,6 +5096,7 @@ type DiskWriterSettings struct {
 func (p *queryNodeConfig) ResolveDiskWriterSettings() DiskWriterSettings {
 	return DiskWriterSettings{
 		Backend:             p.DiskWriteBackend.GetValue(),
+		IOUringMaxInflight:  getAsUint64(p.IOUringMaxInflight.GetValue()),
 		LowPriorityIdle:     getAsBool(p.DiskWriteLowPriorityIdle.GetValue()),
 		Mode:                p.DiskWriteMode.GetValue(),
 		BufferSizeKb:        getAsUint64(p.DiskWriteBufferSizeKb.GetValue()),
@@ -6522,6 +6525,8 @@ user-task-polling:
 	initWriter(&p.DiskWriteMode, "writeMode", "Mode", "buffered", "Local file write mode (buffered or direct).")
 	initWriter(&p.DiskWriteBackend, "writeBackend", "", "pool",
 		"Local writes use pool or io_uring. Changes apply to subsequent loads. Unsupported kernels use pool.")
+	initWriter(&p.IOUringMaxInflight, "ioUringMaxInflight", "", "64",
+		"Process-wide limit on outstanding io_uring requests. Accepts 1 to 128 and defaults to 64 for invalid values. Changes apply to the next submission batch.")
 	initWriter(&p.DiskWriteLowPriorityIdle, "writeLowPriorityIdle", "", "true",
 		"Use IDLE for LOW io_uring writes. Disable to leave request priority at zero.")
 	initWriter(&p.DiskWriteBufferSizeKb, "writeBufferSizeKb", "BufferSizeKb", "64",

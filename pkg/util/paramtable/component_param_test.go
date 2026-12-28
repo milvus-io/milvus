@@ -977,6 +977,7 @@ func TestLocalFileIOCustomYAML(t *testing.T) {
         threadPoolSizeFactor: 0
         writeMode: direct
         writeBackend: io_uring
+        ioUringMaxInflight: 128
         writeLowPriorityIdle: false
         writeBufferSizeKb: 128
         rateLimiter:
@@ -993,7 +994,8 @@ func TestLocalFileIOCustomYAML(t *testing.T) {
 	params := &ComponentParam{}
 	params.Init(base)
 	require.Equal(t, DiskWriterSettings{
-		Workers: 0, Mode: "direct", Backend: "io_uring", LowPriorityIdle: false, BufferSizeKb: 128,
+		Workers: 0, Mode: "direct", Backend: "io_uring", IOUringMaxInflight: 128,
+		LowPriorityIdle: false, BufferSizeKb: 128,
 		RefillPeriodUs: 50000, AvgKBps: 4096, MaxBurstKBps: 8192,
 		HighPriorityRatio: 4, MiddlePriorityRatio: 2, LowPriorityRatio: 1,
 	}, params.QueryNodeCfg.ResolveDiskWriterSettings())
@@ -1007,6 +1009,8 @@ func TestQueryNodeDiskWriteFallback(t *testing.T) {
 	cfg := &params.QueryNodeCfg
 	settings := cfg.ResolveDiskWriterSettings()
 	require.Equal(t, "pool", settings.Backend)
+	require.False(t, cfg.IOUringMaxInflight.Export)
+	require.EqualValues(t, 64, settings.IOUringMaxInflight)
 	require.True(t, settings.LowPriorityIdle)
 	require.NoError(t, params.Save("common.diskWriteBackend", "io_uring"))
 	require.NoError(t, params.Save("common.diskWriteLowPriorityIdle", "false"))

@@ -8,9 +8,9 @@ handling across both backends.
 
 ## Configuration
 
-The first four keys are internal QueryNode settings under
-`queryNode.segcore.load.localFileIO`. They are omitted from the shipped YAML
-templates. Set the backend and LOW write priority only under this prefix.
+Except for `queryNode.mmap.writeback`, the settings below are internal to
+`queryNode.segcore.load.localFileIO` and omitted from shipped YAML templates.
+Set the backend, io_uring request limit and LOW write priority under this prefix.
 Write mode, buffer size and rate limits still accept the legacy
 `common.diskWrite*` settings when the new key is absent or has its default
 value. Remove the corresponding legacy setting when migrating.
@@ -18,6 +18,7 @@ value. Remove the corresponding legacy setting when migrating.
 | Setting | Effect |
 | --- | --- |
 | `writeBackend` | Defaults to `pool`. Select `io_uring` on Linux to submit open, write, optional data sync and close through liburing. Configuration changes apply to subsequent loads. |
+| `ioUringMaxInflight` | Limits outstanding requests across the process. Accepts 1 to 128. Missing or invalid values use 64. The pool ignores this setting. |
 | `writeLowPriorityIdle` | Defaults to true. Only a LOW write with effective LOW scheduling priority sets `IOPRIO_CLASS_IDLE`. All other SQEs keep priority zero. Disabling the option also leaves LOW at zero. Changes apply to the next SQE on open files. |
 | `writeMode` | Selects buffered or direct writes. An explicit per-file mode takes precedence. Otherwise HIGH uses buffered I/O. |
 | `threadPoolSizeFactor` | Sets dedicated local workers per effective CPU, default 1, capped at 1024 workers. Zero selects the shared async executor. The ring has its own request limit. |
@@ -111,13 +112,18 @@ block. Arrow input and range metadata are additional to the staging limit.
 
 ## Ring scheduling and failure handling
 
-`IoUringExecutor` owns a 128-entry ring on a Folly EventBase thread. A loop
-callback submits batches with at most 64 requests outstanding. It applies
-the configured URGENT, HIGH and LOW weights, then sequence order within
-each class. Unnumbered loads follow numbered ones. Up to 16 of the 64 slots
-can run data syncs. When these slots are busy, other requests can still
-proceed. If every pending request is blocked, the scheduler keeps the
-current priority and its remaining quota until a request can run.
+`IoUringExecutor` owns a 128-entry ring on a Folly EventBase thread. Each
+submission batch reads the current limit. Raising it takes effect on the
+next arrival or completion. Lowering it lets outstanding operations finish
+before admitting more work below the new limit. Neither change recreates the ring.
+
+The scheduler applies the configured URGENT, HIGH and LOW weights, then
+sequence order within each class. Unnumbered loads follow numbered ones.
+At most 16 requests can run data syncs. When the limit is 2 to 16, the
+scheduler reserves one slot for other operations. A limit of 1 serializes
+all operations, including syncs. If every pending request is blocked,
+the scheduler keeps the current priority and its remaining quota until
+a request can run.
 On equal sequences, an eligible sync takes precedence to release
 the file and its admission lease sooner. Each queue preserves FIFO order
 for ties.

@@ -129,6 +129,8 @@ typedef struct CDiskWriteConfig {
     const char* backend;
     // Zero-initialized callers get IDLE for LOW io_uring writes.
     bool disable_io_uring_low_priority_idle;
+    // Zero retains the default of 64 outstanding requests.
+    uint64_t io_uring_max_inflight;
 } CDiskWriteConfig;
 
 typedef struct CArrowReaderConfig {
