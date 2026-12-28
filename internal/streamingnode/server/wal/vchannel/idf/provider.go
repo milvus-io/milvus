@@ -104,16 +104,19 @@ func (p *Provider) NewRuntime() (queryresource.QueryRuntimeModule, error) {
 }
 
 type Runtime struct {
-	mu             sync.RWMutex
-	provider       *Provider
-	future         *FutureProvider
-	prepareMu      sync.Mutex
-	cond           *sync.Cond
-	refresh        *schemaRefresh
-	fields         map[fieldKey]*fieldResource
-	minDataVersion qviews.DataVersion
-	view           walview.VChannelWALView
-	closed         bool
+	mu                          sync.RWMutex
+	provider                    *Provider
+	future                      *FutureProvider
+	prepareMu                   sync.Mutex
+	cond                        *sync.Cond
+	refresh                     *schemaRefresh
+	fields                      map[fieldKey]*fieldResource
+	minDataVersion              qviews.DataVersion
+	minRequiredStreamingVersion int64
+	sealCoverageKnown           bool
+	appliedSealedVersion        int64
+	view                        walview.VChannelWALView
+	closed                      bool
 }
 
 // Bootstrap only installs the WAL capture/ordering context. All schema-dependent
@@ -138,6 +141,9 @@ func (r *Runtime) Prepare(ctx context.Context, view walview.VChannelWALView) err
 		r.view.CaptureQueryViewWithContext = view.CaptureQueryMetadata
 	}
 	r.minDataVersion = view.SegmentSnapshot.DataVersion
+	r.minRequiredStreamingVersion = view.RequiredStreamingVersion
+	r.sealCoverageKnown = view.SyncShardAssignments != nil
+	r.appliedSealedVersion = view.RequiredStreamingVersion
 	r.fields = make(map[fieldKey]*fieldResource)
 	return nil
 }
@@ -192,7 +198,7 @@ func loadFieldIDs(fields []*viewpb.LoadFieldConfig) []int64 {
 
 // BeforeRelease advances every still-owned field before old DataView files can
 // be collected. Unowned fields have already canceled/drained in binding.Release.
-func (r *Runtime) BeforeRelease(ctx context.Context, target qviews.DataVersion) error {
+func (r *Runtime) BeforeRelease(ctx context.Context, target qviews.DataVersion, requiredStreamingVersion int64) error {
 	if !r.prepareMu.TryLock() {
 		return merr.WrapErrServiceNotReadyMsg("BM25 field preparation is in progress")
 	}
@@ -202,10 +208,12 @@ func (r *Runtime) BeforeRelease(ctx context.Context, target qviews.DataVersion) 
 		r.mu.Unlock()
 		return nil
 	}
-	if target.GT(r.minDataVersion) {
+	if target.GTE(r.minDataVersion) {
 		r.minDataVersion = target
+		r.minRequiredStreamingVersion = max(r.minRequiredStreamingVersion, requiredStreamingVersion)
 	}
 	target = r.minDataVersion
+	required := r.minRequiredStreamingVersion
 	fields := make([]*fieldResource, 0, len(r.fields))
 	for _, field := range r.fields {
 		fields = append(fields, field)
@@ -213,7 +221,7 @@ func (r *Runtime) BeforeRelease(ctx context.Context, target qviews.DataVersion) 
 	r.mu.Unlock()
 	for _, field := range fields {
 		if field.oracle != nil {
-			if err := field.oracle.PrepareDataVersion(ctx, target); err != nil {
+			if err := field.oracle.prepareDataVersion(ctx, target, required); err != nil {
 				return err
 			}
 			// Advancing a lazy target cancels its old materialization, but the
@@ -241,6 +249,10 @@ func (r *Runtime) ApplyLiveEvent(ctx context.Context, event walview.VChannelReso
 	}
 	if r.closed {
 		return nil
+	}
+	if covered := event.SealedVersionCovered; covered != nil {
+		r.sealCoverageKnown = true
+		r.appliedSealedVersion = max(r.appliedSealedVersion, covered.StreamingVersion)
 	}
 	if stage := r.refresh; stage != nil && stage.err == nil && stage.includes(event) {
 		stage.pending = append(stage.pending, event)

@@ -20,17 +20,19 @@ import (
 )
 
 type schemaRefresh struct {
-	timeTick uint64
-	version  qviews.DataVersion
-	pending  []walview.VChannelResourceEvent
-	err      error
+	sealCoverageKnown    bool
+	appliedSealedVersion int64
+	timeTick             uint64
+	version              qviews.DataVersion
+	pending              []walview.VChannelResourceEvent
+	err                  error
 }
 
 func (s *schemaRefresh) includes(event walview.VChannelResourceEvent) bool {
 	if event.Message != nil {
 		return event.Message.TimeTick() > s.timeTick
 	}
-	return event.SegmentSealed != nil && event.SegmentSealed.SealedAtDataVersion.GT(s.version)
+	return event.SealedVersionCovered != nil || (event.SegmentSealed != nil && event.SegmentSealed.SealedAtDataVersion.GT(s.version))
 }
 
 // VChannel is implicit in the owning Runtime. Schema/load versions identify
@@ -75,20 +77,30 @@ func (b *viewBinding) Prepare(ctx context.Context, loadInfo queryresource.LoadIn
 	defer r.prepareMu.Unlock()
 	r.mu.RLock()
 	base, closed, floor := r.view, r.closed, r.minDataVersion
+	floorRequired, sealCoverageKnown, appliedSealedVersion := r.minRequiredStreamingVersion, r.sealCoverageKnown, r.appliedSealedVersion
 	r.mu.RUnlock()
 	if closed {
 		return context.Canceled
 	}
+	targetVersion := qviews.FromProtoDataVersion(b.meta.GetVersion().GetDataVersion())
+	targetRequired := b.meta.GetRequiredStreamingVersion()
+	if floor.GTE(targetVersion) {
+		targetVersion = floor
+		targetRequired = max(targetRequired, floorRequired)
+	}
 	if b.resolved {
-		return b.advance(ctx, qviews.FromProtoDataVersion(b.meta.GetVersion().GetDataVersion()))
+		return b.advance(ctx, targetVersion, targetRequired)
+	}
+	// Release can raise the floor before the remaining View has synced its seals.
+	if sealCoverageKnown && appliedSealedVersion < targetRequired {
+		return nodescheduler.ErrDelay
 	}
 	if base.CaptureQueryView == nil && base.CaptureQueryViewWithContext == nil {
 		return merr.WrapErrServiceInternalMsg("BM25 preparation has no WAL snapshot provider")
 	}
 	target := proto.Clone(b.meta).(*viewpb.QueryViewMeta)
-	if floor.GT(qviews.FromProtoDataVersion(target.GetVersion().GetDataVersion())) {
-		target.Version.DataVersion = floor.IntoProto()
-	}
+	target.Version.DataVersion = targetVersion.IntoProto()
+	target.RequiredStreamingVersion = targetRequired
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	if base.RuntimeContext != nil {
@@ -105,6 +117,8 @@ func (b *viewBinding) Prepare(ctx context.Context, loadInfo queryresource.LoadIn
 		r.mu.Lock()
 		stage.timeTick = v.BaseGrowingTimeTick
 		stage.version = v.SegmentSnapshot.DataVersion
+		stage.sealCoverageKnown = r.sealCoverageKnown
+		stage.appliedSealedVersion = r.appliedSealedVersion
 		r.refresh = stage
 		r.mu.Unlock()
 	}) {
@@ -180,11 +194,14 @@ func (b *viewBinding) Prepare(ctx context.Context, loadInfo queryresource.LoadIn
 			return err
 		}
 		fieldView := view
+		fieldView.RequiredStreamingVersion = targetRequired
 		fieldView.RequiredFields = []*viewpb.LoadFieldConfig{{FieldId: field.key.fieldID}}
 		oracle, err := provider.buildOracle(ctx, fieldView, paramtable.Get().QueryViewCfg.IDFLazyLoadSealedStats.GetAsBool())
 		if err != nil {
 			return err
 		}
+		oracle.sealCoverageKnown = stage.sealCoverageKnown
+		oracle.appliedSealedVersion = stage.appliedSealedVersion
 		next[field] = oracle
 	}
 	for {
@@ -222,24 +239,26 @@ func (b *viewBinding) Prepare(ctx context.Context, loadInfo queryresource.LoadIn
 			return err
 		}
 	}
-	if err := b.advance(ctx, stage.version); err != nil {
+	if err := b.advance(ctx, stage.version, targetRequired); err != nil {
 		return err
 	}
 	b.resolved = true
 	return nil
 }
 
-func (b *viewBinding) advance(ctx context.Context, target qviews.DataVersion) error {
+func (b *viewBinding) advance(ctx context.Context, target qviews.DataVersion, requiredStreamingVersion int64) error {
 	for _, field := range b.fields {
 		field.oracle.mu.RLock()
-		version := field.oracle.currentVersion
+		version, required := field.oracle.currentVersion, field.oracle.currentRequiredStreamingVersion
 		field.oracle.mu.RUnlock()
 		if version.GT(target) {
-			target = version
+			target, requiredStreamingVersion = version, required
+		} else if version.EQ(target) {
+			requiredStreamingVersion = max(requiredStreamingVersion, required)
 		}
 	}
 	for _, field := range b.fields {
-		if err := field.oracle.PrepareDataVersion(ctx, target); err != nil {
+		if err := field.oracle.prepareDataVersion(ctx, target, requiredStreamingVersion); err != nil {
 			return err
 		}
 	}
@@ -286,7 +305,7 @@ func (b *viewBinding) BuildIDFBatch(ctx context.Context, requests []queryresourc
 		}
 	}
 	if !aligned {
-		if err := b.advance(ctx, qviews.DataVersion{}); err != nil {
+		if err := b.advance(ctx, qviews.DataVersion{}, 0); err != nil {
 			if errors.Is(err, nodescheduler.ErrDelay) {
 				return nil, merr.WrapErrServiceNotReadyMsg("BM25 fields are advancing to a common DataVersion")
 			}
