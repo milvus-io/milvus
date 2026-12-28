@@ -7354,7 +7354,7 @@ func TestServer_BatchUpdateManifest_Callback(t *testing.T) {
 
 		server := &Server{
 			ctx:  ctx,
-			meta: &meta.Meta{Segments: meta.NewSegmentsInfo(ms)},
+			meta: &meta.Meta{MetaStore: ms, Segments: meta.NewSegmentsInfo(ms)},
 		}
 		server.stateCode.Store(commonpb.StateCode_Healthy)
 		RegisterDDLCallbacks(server)
