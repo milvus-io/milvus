@@ -49,7 +49,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
-	"github.com/milvus-io/milvus/pkg/v3/storagev2"
 	"github.com/milvus-io/milvus/pkg/v3/util/conc"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/hardware"
@@ -2871,10 +2870,6 @@ func (gc *GarbageCollector) RecycleUnusedAnalyzeFiles(ctx context.Context, signa
 	}
 }
 
-func isV3ManifestSegment(info *meta.SegmentInfo) bool {
-	return info.GetStorageVersion() == storage.StorageV3 && storagev2.HasCommittedManifestPath(info.GetManifestPath())
-}
-
 // The three stats families have different layouts but share the same
 // retention rule. Deleting a lower task version is safe once every reader
 // has advanced to the current manifest revision.
@@ -2897,9 +2892,9 @@ func (gc *GarbageCollector) recycleStatsFiles(ctx context.Context, signal <-chan
 	root := gc.Option.Cli.RootPath()
 	segments := gc.Meta.SelectSegments(ctx, meta.SegmentFilterFunc(func(info *meta.SegmentInfo) bool {
 		if family == common.TextIndexPath {
-			return len(info.GetTextStatsLogs()) != 0 && !isV3ManifestSegment(info)
+			return len(info.GetTextStatsLogs()) != 0
 		}
-		return len(info.GetJsonKeyStats()) != 0 && (family == common.JSONStatsPath || !isV3ManifestSegment(info))
+		return len(info.GetJsonKeyStats()) != 0
 	}))
 	maxFormat := int64(1)
 	for _, seg := range segments {
@@ -2923,16 +2918,10 @@ func (gc *GarbageCollector) recycleStatsFiles(ctx context.Context, signal <-chan
 			}
 			continue
 		}
-		v3Manifest := isV3ManifestSegment(seg)
 		for _, stats := range seg.GetJsonKeyStats() {
 			format := stats.GetJsonKeyStatsDataFormat()
 			if family == common.JSONStatsPath {
 				maxFormat = max(maxFormat, format)
-			}
-			// V3 files use the manifest stats layout. Their format still
-			// advances the legacy JSON format sweep.
-			if v3Manifest {
-				continue
 			}
 			for v := int64(1); v < stats.GetVersion(); v++ {
 				prefix := metautil.BuildJSONKeyStatsPrefix(root, format, stats.GetBuildID(), v, seg.GetCollectionID(), seg.GetPartitionID(), seg.GetID(), stats.GetFieldID())

@@ -5263,7 +5263,7 @@ func TestGarbageCollector_PendingSnapshotTrailingSlashPreservesNeighbor(t *testi
 	assert.FileExists(t, neighborMetadataPath)
 }
 
-func TestGarbageCollector_V2OrphanStatsSkipsV3Segments(t *testing.T) {
+func TestGarbageCollector_LegacyStatsGCLeavesManifestStats(t *testing.T) {
 	ctx := t.Context()
 	m, err := meta.NewMemoryMeta(t)
 	require.NoError(t, err)
@@ -5271,20 +5271,23 @@ func TestGarbageCollector_V2OrphanStatsSkipsV3Segments(t *testing.T) {
 	gc := NewGarbageCollector(m, nil, GcOption{Cli: cm})
 	defer gc.Close()
 
-	// Seed one V3 segment and one V2 segment, both with Version == 2 so that
-	// version-1 orphan prefixes would be scanned unless the segment is skipped.
+	// A V3 manifest can coexist with objects left in the legacy stats layout.
+	// Only the legacy prefixes belong to these sweeps.
+	manifestBase := path.Join(cm.RootPath(), common.SegmentInsertLogPath, "10/20/1001")
+	manifestText := path.Join(manifestBase, "_stats/text_index.100/index")
+	manifestJSON := path.Join(manifestBase, "_stats/json_stats.101/meta.json")
 	v3Seg := meta.NewSegmentInfo(&datapb.SegmentInfo{
 		ID:             1001,
 		CollectionID:   10,
 		PartitionID:    20,
 		State:          commonpb.SegmentState_Flushed,
 		StorageVersion: storage.StorageV3,
-		ManifestPath:   `{"ver":1,"base_path":"files/insert_log/10/20/1001"}`,
+		ManifestPath:   packed.MarshalManifestPath(manifestBase, 1),
 		TextStatsLogs: map[int64]*datapb.TextIndexStats{
-			100: {FieldID: 100, BuildID: 500, Version: 2},
+			100: {FieldID: 100, BuildID: 500, Version: 2, Files: []string{manifestText}},
 		},
 		JsonKeyStats: map[int64]*datapb.JsonKeyStats{
-			101: {FieldID: 101, BuildID: 600, Version: 2, JsonKeyStatsDataFormat: 2},
+			101: {FieldID: 101, BuildID: 600, Version: 2, JsonKeyStatsDataFormat: 2, Files: []string{manifestJSON}},
 		},
 	})
 	v2Seg := meta.NewSegmentInfo(&datapb.SegmentInfo{
@@ -5310,7 +5313,7 @@ func TestGarbageCollector_V2OrphanStatsSkipsV3Segments(t *testing.T) {
 	v2JSONStatsOrphan := metautil.BuildJSONKeyStatsPrefix(cm.RootPath(), 2, 601, 1, 10, 20, 1002, 101) + "/old.bin"
 	v3JSONIndexOrphan := fmt.Sprintf("%s/%s/%d/%d/%d/%d/%d/%d/old.bin", cm.RootPath(), common.JSONIndexPath, 600, 1, 10, 20, 1001, 101)
 	v2JSONIndexOrphan := fmt.Sprintf("%s/%s/%d/%d/%d/%d/%d/%d/old.bin", cm.RootPath(), common.JSONIndexPath, 601, 1, 10, 20, 1002, 101)
-	for _, f := range []string{v3TextOrphan, v2TextOrphan, v3JSONStatsOrphan, v2JSONStatsOrphan, v3JSONIndexOrphan, v2JSONIndexOrphan} {
+	for _, f := range []string{v3TextOrphan, v2TextOrphan, v3JSONStatsOrphan, v2JSONStatsOrphan, v3JSONIndexOrphan, v2JSONIndexOrphan, manifestText, manifestJSON} {
 		require.NoError(t, cm.Write(ctx, f, []byte("orphan")))
 	}
 
@@ -5318,18 +5321,18 @@ func TestGarbageCollector_V2OrphanStatsSkipsV3Segments(t *testing.T) {
 	gc.RecycleUnusedJSONStatsFiles(ctx, nil)
 	gc.RecycleUnusedJSONIndexFiles(ctx, nil)
 
-	// V2 orphan files are cleaned up; V3 segment was skipped by all three V2 orphan passes.
+	// Both segments' superseded legacy objects are reclaimed.
 	assert.NoFileExists(t, v2TextOrphan)
 	assert.NoFileExists(t, v2JSONStatsOrphan)
 	assert.NoFileExists(t, v2JSONIndexOrphan)
-	assert.FileExists(t, v3TextOrphan)
-	assert.FileExists(t, v3JSONStatsOrphan)
-	assert.FileExists(t, v3JSONIndexOrphan)
+	assert.NoFileExists(t, v3TextOrphan)
+	assert.NoFileExists(t, v3JSONStatsOrphan)
+	assert.NoFileExists(t, v3JSONIndexOrphan)
+	assert.FileExists(t, manifestText)
+	assert.FileExists(t, manifestJSON)
 
-	// Path/version mismatch ownership check: a StorageV2 segment with a stray
-	// ManifestPath and a StorageV3 segment with an empty ManifestPath are NOT
-	// manifest-owned (isV3ManifestSegment == false), so V2 orphan GC still cleans
-	// their external prefixes, and historical lower-dataFormat V2 files are swept.
+	// The legacy sweeps also cover a V2 segment with a stray descriptor and
+	// V3 segments without a committed descriptor.
 	v2WithManifest := meta.NewSegmentInfo(&datapb.SegmentInfo{
 		ID:             1003,
 		CollectionID:   10,
@@ -5415,11 +5418,11 @@ func TestGarbageCollector_RecycleUnusedJSONStatsFiles_V3OnlyStillSweepsHistorica
 
 	gc.RecycleUnusedJSONStatsFiles(ctx, nil)
 
-	// Historical V2 format-1 and format-2 prefixes are still swept using the V3 segment's format ceiling,
-	// while the V3 segment's own per-segment V2 version-1 walk remains skipped.
+	// The V3 stats format advances the shared sweep, and its superseded
+	// legacy version remains eligible for cleanup.
 	assert.NoFileExists(t, historicalFormat1)
 	assert.NoFileExists(t, historicalFormat2)
-	assert.FileExists(t, v3Version1Orphan)
+	assert.NoFileExists(t, v3Version1Orphan)
 	assert.FileExists(t, unknownOwner)
 }
 
