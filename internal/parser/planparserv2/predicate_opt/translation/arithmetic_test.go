@@ -180,6 +180,14 @@ func TestTranslateArithmeticComparison(t *testing.T) {
 			require.NoError(t, err)
 			require.True(t, handle.Equal(comparison.Handle()))
 			exported, err := result.ToExpr()
+			if fieldType == semantics.Float32Type {
+				// A promoted DOUBLE call cannot be lowered to single-precision arithmetic.
+				var failure *expressions.ExpressionError
+				require.ErrorAs(t, err, &failure)
+				require.Equal(t, expressions.UnsupportedExpression, failure.Category())
+				require.Nil(t, exported)
+				continue
+			}
 			require.NoError(t, err)
 			require.True(t, proto.Equal(source, exported))
 		}

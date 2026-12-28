@@ -179,6 +179,30 @@ func (e *CallExpression) exportArithmetic(operator functionutils.OperatorType) (
 	return &planpb.Expr{Expr: &planpb.Expr_BinaryArithExpr{BinaryArithExpr: &planpb.BinaryArithExpr{Op: op, Left: left, Right: right}}}, nil
 }
 
+// Only specialized comparisons execute these operations at single precision.
+func (e *CallExpression) nativeFloat32Arithmetic(name functionutils.BuiltInFunctionName, bound *LiteralExpression) (planpb.ArithOpType, error) {
+	op, ok := map[functionutils.BuiltInFunctionName]planpb.ArithOpType{
+		functionutils.BuiltInFloat32Add:      planpb.ArithOpType_Add,
+		functionutils.BuiltInFloat32Subtract: planpb.ArithOpType_Sub,
+		functionutils.BuiltInFloat32Multiply: planpb.ArithOpType_Mul,
+		functionutils.BuiltInFloat32Divide:   planpb.ArithOpType_Div,
+	}[name]
+	if !ok || len(e.arguments) != 2 || e.typ.Kind() != schemapb.DataType_Float {
+		return 0, unsupportedCall("computed comparison has no supported built-in mapping")
+	}
+	field, isField := e.arguments[0].(*ReferenceExpression)
+	operand, isLiteral := e.arguments[1].(*LiteralExpression)
+	if !isField || !isLiteral || field.ColumnInfo().DataType != schemapb.DataType_Float ||
+		operand.Type().Kind() != schemapb.DataType_Float || bound.Type().Kind() != schemapb.DataType_Float {
+		return 0, unsupportedCall("native FLOAT arithmetic requires FLOAT operands and bound")
+	}
+	value := operand.Value().Float()
+	if math.IsNaN(value) || op == planpb.ArithOpType_Div && value == 0 {
+		return 0, unsupportedCall("unsupported FLOAT arithmetic operand")
+	}
+	return op, nil
+}
+
 // Specializes field arithmetic comparisons directly from semantic operands and inline values.
 func (e *CallExpression) exportArithmeticComparison(comparison planpb.OpType, literal *LiteralExpression) (*planpb.Expr, error) {
 	metadata, err := e.context.Metadata(e.handle)
@@ -186,11 +210,8 @@ func (e *CallExpression) exportArithmeticComparison(comparison planpb.OpType, li
 		return nil, err
 	}
 	operator, hasOperator := metadata.Operator().Get()
-	if !hasOperator {
-		name, _ := metadata.BuiltInName().Get()
-		if name != functionutils.BuiltInArrayLength {
-			return nil, unsupportedCall("computed comparison has no supported built-in mapping")
-		}
+	name, _ := metadata.BuiltInName().Get()
+	if !hasOperator && name == functionutils.BuiltInArrayLength {
 		column, err := e.arrayLengthColumn()
 		if err != nil {
 			return nil, err
@@ -200,7 +221,12 @@ func (e *CallExpression) exportArithmeticComparison(comparison planpb.OpType, li
 			ValueTemplateVariableName: literal.TemplateVariableName(),
 		}}}, nil
 	}
-	op, err := e.nativeArithmetic(operator)
+	var op planpb.ArithOpType
+	if hasOperator {
+		op, err = e.nativeArithmetic(operator)
+	} else {
+		op, err = e.nativeFloat32Arithmetic(name, literal)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -216,6 +242,9 @@ func (e *CallExpression) exportArithmeticComparison(comparison planpb.OpType, li
 	column := reference.ColumnInfo()
 	if len(column.NestedPath) != 0 || column.IsElementLevel {
 		return nil, unsupportedCall("scoped arithmetic comparison is unsupported")
+	}
+	if column.DataType == schemapb.DataType_Float && hasOperator {
+		return nil, unsupportedCall("promoted arithmetic cannot execute at FLOAT precision")
 	}
 	value := operand.Value().GetGenericValue()
 	if _, integer := operand.Type().IntegerWidth(); integer && e.typ.Kind() == schemapb.DataType_Double {

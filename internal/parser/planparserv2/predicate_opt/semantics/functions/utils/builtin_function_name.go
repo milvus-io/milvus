@@ -27,6 +27,10 @@ const (
 	BuiltInInt64GreaterThan        BuiltInFunctionName = "int64.greater_than"
 	BuiltInInt64GreaterThanOrEqual BuiltInFunctionName = "int64.greater_than_or_equal"
 	BuiltInVarCharEqual            BuiltInFunctionName = "varchar.equal"
+	BuiltInFloat32Add              BuiltInFunctionName = "float32.add"
+	BuiltInFloat32Subtract         BuiltInFunctionName = "float32.subtract"
+	BuiltInFloat32Multiply         BuiltInFunctionName = "float32.multiply"
+	BuiltInFloat32Divide           BuiltInFunctionName = "float32.divide"
 	BuiltInFloat32Equal            BuiltInFunctionName = "float32.equal"
 	BuiltInFloat64Equal            BuiltInFunctionName = "float64.equal"
 )

@@ -7,6 +7,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/parser/planparserv2/predicate_opt/runtime"
 	"github.com/milvus-io/milvus/internal/parser/planparserv2/predicate_opt/semantics"
 	"github.com/milvus-io/milvus/internal/parser/planparserv2/predicate_opt/semantics/functions"
 	"github.com/milvus-io/milvus/internal/parser/planparserv2/predicate_opt/semantics/functions/context"
@@ -88,7 +89,7 @@ func TestArithmeticCallExport(t *testing.T) {
 		}
 	}
 	// Mixed arithmetic promotes the inline operand without changing its semantic integer Value.
-	realField := NewReferenceExpression(&planpb.ColumnInfo{FieldId: 101, DataType: schemapb.DataType_Float}, semantics.Float32Type, "real")
+	realField := NewReferenceExpression(&planpb.ColumnInfo{FieldId: 101, DataType: schemapb.DataType_Double}, semantics.Float64Type, "real")
 	arithmetic := loweringCall(t, functionutils.Subtract, "", semantics.Float64Type, realField, value)
 	realValue := NewLiteralExpression(semantics.NewFloat(semantics.Float64Type, 1.5))
 	comparison := loweringCall(t, functionutils.Equal, "", semantics.BoolType, arithmetic, realValue)
@@ -96,6 +97,70 @@ func TestArithmeticCallExport(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, float64(2), native.GetBinaryArithOpEvalRangeExpr().RightOperand.GetFloatVal())
 	require.Equal(t, int64(2), value.Value().Integer())
+}
+
+// Only dedicated calls retain single precision in a native field comparison.
+func TestFloat32ArithmeticComparisonExport(t *testing.T) {
+	ctx := runtime.SharedFunctionContext()
+	column := &planpb.ColumnInfo{FieldId: 101, DataType: schemapb.DataType_Float, Nullable: true}
+	field := NewReferenceExpression(column, semantics.Float32TypeNullable, "f")
+	operand := NewTemplateLiteralExpression(semantics.NewFloat(semantics.Float32Type, 2), "operand")
+	bound := NewTemplateLiteralExpression(semantics.NewFloat(semantics.Float32Type, 16777216), "bound")
+	args := []*semantics.Type{field.Type(), operand.Type()}
+	for _, tc := range []struct {
+		name     functionutils.BuiltInFunctionName
+		operator functionutils.OperatorType
+		op       planpb.ArithOpType
+	}{
+		{functionutils.BuiltInFloat32Add, functionutils.Add, planpb.ArithOpType_Add},
+		{functionutils.BuiltInFloat32Subtract, functionutils.Subtract, planpb.ArithOpType_Sub},
+		{functionutils.BuiltInFloat32Multiply, functionutils.Multiply, planpb.ArithOpType_Mul},
+		{functionutils.BuiltInFloat32Divide, functionutils.Divide, planpb.ArithOpType_Div},
+	} {
+		t.Run(string(tc.name), func(t *testing.T) {
+			handle, err := ctx.LookupBuiltInFunction(tc.name, args)
+			require.NoError(t, err)
+			call, err := NewCallExpression(ctx, handle, []Expression{field, operand})
+			require.NoError(t, err)
+			require.True(t, call.Type().Equal(semantics.Float32TypeNullable))
+			comparison := loweringCall(t, functionutils.GreaterThan, "", semantics.BoolType, call, bound)
+			native, err := comparison.ToExpr()
+			require.NoError(t, err)
+			require.True(t, proto.Equal(&planpb.BinaryArithOpEvalRangeExpr{
+				ColumnInfo: column, ArithOp: tc.op, RightOperand: operand.Value().GetGenericValue(),
+				Op: planpb.OpType_GreaterThan, Value: bound.Value().GetGenericValue(),
+				OperandTemplateVariableName: "operand", ValueTemplateVariableName: "bound",
+			}, native.GetBinaryArithOpEvalRangeExpr()))
+
+			promoted, err := ctx.ArithmeticFunction(tc.operator, args)
+			require.NoError(t, err)
+			require.True(t, promoted.Signature().ResultType().Equal(semantics.Float64Type))
+			generic, err := NewCallExpression(ctx, promoted, []Expression{field, operand})
+			require.NoError(t, err)
+			double := NewLiteralExpression(semantics.NewFloat(semantics.Float64Type, 16777217))
+			_, err = loweringCall(t, functionutils.Equal, "", semantics.BoolType, generic, double).ToExpr()
+			var failure *ExpressionError
+			require.ErrorAs(t, err, &failure)
+			require.Equal(t, UnsupportedExpression, failure.Category())
+		})
+	}
+}
+
+// Reject invalid divisors and shapes that would change operand order or precision.
+func TestFloat32ArithmeticExportRefusals(t *testing.T) {
+	field := NewReferenceExpression(&planpb.ColumnInfo{FieldId: 101, DataType: schemapb.DataType_Float}, semantics.Float32Type, "f")
+	value := NewLiteralExpression(semantics.NewFloat(semantics.Float32Type, 2))
+	zero := NewLiteralExpression(semantics.NewFloat(semantics.Float32Type, 0))
+	for _, call := range []*CallExpression{
+		loweringCall(t, 0, functionutils.BuiltInFloat32Divide, semantics.Float32Type, field, zero),
+		loweringCall(t, 0, functionutils.BuiltInFloat32Subtract, semantics.Float32Type, value, field),
+		loweringCall(t, 0, functionutils.BuiltInFloat32Add, semantics.Float32Type, field, NewLiteralExpression(semantics.NewFloat(semantics.Float64Type, 2))),
+	} {
+		_, err := loweringCall(t, functionutils.Equal, "", semantics.BoolType, call, value).ToExpr()
+		var failure *ExpressionError
+		require.ErrorAs(t, err, &failure)
+		require.Equal(t, UnsupportedExpression, failure.Category())
+	}
 }
 
 // Distinguish scalar carrier construction from unsupported specialized predicate shapes.

@@ -7,9 +7,7 @@ import (
 	"github.com/milvus-io/milvus/internal/parser/planparserv2/predicate_opt/utils"
 )
 
-// ScalarArithmeticDeclarations returns independent native arithmetic registrations over every numeric
-// domain pair with integer/float promotion and null propagation, matching translation's promoted
-// result Type. Modulus is integer-only; no evaluators are attached.
+// Registers promoted operators and distinct single-precision built-ins without evaluators.
 func ScalarArithmeticDeclarations() []functiondeclarations.FunctionDeclaration {
 	operators := []struct {
 		name string
@@ -35,7 +33,7 @@ func ScalarArithmeticDeclarations() []functiondeclarations.FunctionDeclaration {
 	}
 	integerResult := functiondeclarations.NewConcreteTypeSignature(semantics.Int64Type)
 	realResult := functiondeclarations.NewConcreteTypeSignature(semantics.Float64Type)
-	result := make([]functiondeclarations.FunctionDeclaration, 0, 4*len(domains)*len(domains)+4*4)
+	result := make([]functiondeclarations.FunctionDeclaration, 0, 4*len(domains)*len(domains)+4*4+4)
 	for _, operator := range operators {
 		for _, left := range domains {
 			for _, right := range domains {
@@ -57,6 +55,19 @@ func ScalarArithmeticDeclarations() []functiondeclarations.FunctionDeclaration {
 				))
 			}
 		}
+	}
+	// Separate identities keep ordinary FLOAT + FLOAT lookup unambiguously DOUBLE.
+	f32 := functiondeclarations.NewConcreteTypeSignature(semantics.Float32Type)
+	for _, name := range []functionutils.BuiltInFunctionName{
+		functionutils.BuiltInFloat32Add, functionutils.BuiltInFloat32Subtract,
+		functionutils.BuiltInFloat32Multiply, functionutils.BuiltInFloat32Divide,
+	} {
+		result = append(result, functiondeclarations.NewFunctionDeclaration(
+			functionutils.NewFunctionName("milvus.scalar.v1", string(name)),
+			functiondeclarations.NewDeclarationSignature([]*functiondeclarations.TypeSignature{f32, f32}, f32),
+			string(name), utils.Some(name), utils.Optional[functionutils.OperatorType]{},
+			[]functionutils.NullPolicy{functionutils.PropagateNull, functionutils.PropagateNull},
+		))
 	}
 	return result
 }
