@@ -189,6 +189,9 @@ func (c *consumerImpl) recvLoop() (err error) {
 				resp.Consume.GetMessage().GetPayload(),
 				resp.Consume.GetMessage().GetProperties(),
 			)
+			if err := message.ValidateMessageFrame(newImmutableMsg); err != nil {
+				return err
+			}
 			if newImmutableMsg.TxnContext() != nil {
 				if err := c.handleTxnMessage(newImmutableMsg); err != nil {
 					return err
@@ -251,7 +254,10 @@ func (c *consumerImpl) handleTxnMessage(msg message.ImmutableMessage) error {
 		}
 		beginMsg, err := message.AsImmutableBeginTxnMessageV2(msg)
 		if err != nil {
-			c.logger.Warn(c.ctx, "failed to convert message to begin txn message", mlog.Any("messageID", beginMsg.MessageID()), mlog.Err(err))
+			c.logger.Warn(c.ctx, "failed to convert message to begin txn message", mlog.Any("messageID", msg.MessageID()), mlog.Err(err))
+			if errors.Is(err, message.ErrCorruptedFrame) {
+				return err
+			}
 			return nil
 		}
 		c.txnBuilder = message.NewImmutableTxnMessageBuilder(beginMsg)
@@ -261,8 +267,11 @@ func (c *consumerImpl) handleTxnMessage(msg message.ImmutableMessage) error {
 		}
 		commitMsg, err := message.AsImmutableCommitTxnMessageV2(msg)
 		if err != nil {
-			c.logger.Warn(c.ctx, "failed to convert message to commit txn message", mlog.Any("messageID", commitMsg.MessageID()), mlog.Err(err))
+			c.logger.Warn(c.ctx, "failed to convert message to commit txn message", mlog.Any("messageID", msg.MessageID()), mlog.Err(err))
 			c.txnBuilder = nil
+			if errors.Is(err, message.ErrCorruptedFrame) {
+				return err
+			}
 			return nil
 		}
 		msg, err := c.txnBuilder.Build(commitMsg)

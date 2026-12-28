@@ -37,7 +37,7 @@ func asSpecializedMutableMessage[H proto.Message, B proto.Message](msg BasicMess
 
 	var header H
 	msgType := MustGetMessageTypeWithVersion[H, B]()
-	if underlying.MessageType() != msgType.MessageType {
+	if underlying.MessageType() != msgType.MessageType || !specializedVersionMatches(underlying.Version(), msgType.Version) {
 		// The message type do not match the specialized header.
 		return nil, merr.WrapErrParameterInvalidMsg("message type do not match specialized header")
 	}

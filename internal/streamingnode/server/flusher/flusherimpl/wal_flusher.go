@@ -308,6 +308,11 @@ func (impl *WALFlusherImpl) dispatch(msg message.ImmutableMessage) (err error) {
 			drop := message.MustAsImmutableDropCollectionMessageV1(msg)
 			metrics.CleanupDataNodeWriteMetrics(paramtable.GetNodeID(), drop.Header().GetCollectionId())
 		}()
+	case message.MessageTypeCreateSnapshot, message.MessageTypeRestoreSnapshot,
+		message.MessageTypeRefreshExternalCollection, message.MessageTypeDropIndex:
+		// Coordinator broadcasts on business VChannels only need the deferred
+		// recovery observation and acknowledgement on 3.0.
+		return nil
 	case message.MessageTypeRollbackImport:
 		// No-op: DataCoord DDL ack callback handles all state changes.
 		impl.logger.Info(context.TODO(), "RollbackImportMessage consumed (no-op in flusher)",

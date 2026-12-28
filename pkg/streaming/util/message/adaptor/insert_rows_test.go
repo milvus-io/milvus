@@ -33,6 +33,23 @@ func rowWriteFixture(t *testing.T, upsert bool) message.ImmutableMessage {
 	return mutable.WithTimeTick(20).WithLastConfirmed(rmq.NewRmqID(1)).IntoImmutableMessage(rmq.NewRmqID(2))
 }
 
+func TestRowWriteRejectsMalformedWireBeforeSelection(t *testing.T) {
+	for _, upsert := range []bool{false, true} {
+		msg := rowWriteFixture(t, upsert)
+		wire := msg.IntoImmutableMessageProto()
+		for _, bad := range []message.ImmutableMessage{
+			message.NewImmutableMesasge(msg.MessageID(), []byte{0xff}, wire.Properties),
+			message.NewImmutableMesasge(msg.MessageID(), wire.Payload, map[string]string{
+				"_t": wire.Properties["_t"], "_v": "2", "_h": "!",
+			}),
+		} {
+			effects, err := readRowWrite(bad)
+			require.Error(t, err)
+			require.Empty(t, effects)
+		}
+	}
+}
+
 func TestRowWriteConsumerSelections(t *testing.T) {
 	for _, upsert := range []bool{false, true} {
 		t.Run(map[bool]string{false: "InsertV2", true: "Upsert"}[upsert], func(t *testing.T) {
@@ -169,4 +186,39 @@ func TestRowWriteNestedAndNullableDenseSelections(t *testing.T) {
 	require.Equal(t, []*schemapb.VectorField{vectorValue(10), vectorValue(30)}, first.FieldsData[1].GetVectors().GetVectorArray().Data)
 	require.Equal(t, []*schemapb.ScalarField{arrayValue(10), arrayValue(30)}, first.FieldsData[2].GetStructArrays().Fields[0].GetScalars().GetArrayData().Data)
 	require.True(t, proto.Equal(before, body))
+}
+
+func TestNullableVectorAllocationUsesPhysicalRows(t *testing.T) {
+	const count, dim = 16384, 128
+	valid := make([]bool, count)
+	valid[1], valid[count-1] = true, true
+	values := make([]float32, 2*dim)
+	for i := range values {
+		values[i] = float32(i + 1)
+	}
+	column := &schemapb.FieldData{
+		FieldId: 101, Type: schemapb.DataType_FloatVector, ValidData: valid,
+		Field: &schemapb.FieldData_Vectors{Vectors: &schemapb.VectorField{
+			Dim: dim, Data: &schemapb.VectorField_FloatVector{FloatVector: &schemapb.FloatArray{Data: values}},
+		}},
+	}
+	rows := &messagespb.InsertRows{
+		PrimaryKeys:    &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: make([]int64, count)}}},
+		RowIdsEncoding: &messagespb.InsertRows_RowIds{RowIds: &schemapb.LongArray{Data: make([]int64, count)}},
+		Columns:        []*schemapb.FieldData{column},
+	}
+	msg := message.NewInsertMessageBuilderV2().WithVChannel("p_1v0").
+		WithHeader(&messagespb.InsertMessageHeaderV2{CollectionId: 1, Partitions: []*messagespb.PartitionSegmentAssignment{
+			{PartitionId: 10, Rows: count, SegmentAssignment: &messagespb.SegmentAssignment{SegmentId: 100}},
+		}}).WithBody(&messagespb.InsertMessageBody{Rows: rows}).MustBuildMutable().
+		WithTimeTick(20).WithLastConfirmed(rmq.NewRmqID(1)).IntoImmutableMessage(rmq.NewRmqID(2))
+	pack, err := NewMsgPackFromMessage(msg)
+	require.NoError(t, err)
+	require.Len(t, pack.Msgs, 1)
+	field := pack.Msgs[0].(*msgstream.InsertMsg).FieldsData[0]
+	data := field.GetVectors().GetFloatVector().GetData()
+	require.Equal(t, valid, typeutil.GetFieldDataValidData(field))
+	require.Len(t, data, 2*dim)
+	require.LessOrEqual(t, cap(data), 2*dim)
+	require.Equal(t, values, data)
 }

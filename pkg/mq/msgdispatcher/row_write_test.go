@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 
@@ -206,4 +207,47 @@ func TestRowWriteDispatcherFailureAllowsManagerRemoval(t *testing.T) {
 			require.False(t, open)
 		})
 	}
+}
+
+func TestCompoundDecodeFailureDuringManagerPullback(t *testing.T) {
+	const early, late = "pchannel_0_1v0", "pchannel_0_1v1"
+	failed, attempts := newFailedRowWritePack(t)
+	input := make(chan *msgstream.ConsumeMsgPack, 2)
+	input <- failed
+	input <- consumeReplayMessage(t, newRowWriteReplayMessage(t, late, 300))
+	d := newRowWriteDispatcher(t, input)
+	d.pullbackEndTs = 200
+	defer mockey.Mock(NewDispatcher).Return(d, nil).Build().UnPatch()
+	manager := NewDispatcherManager(d.pchannel, typeutil.QueryNodeRole, 1, newMockFactory(), false).(*dispatcherManager)
+	for channel, tick := range map[string]uint64{early: 10, late: 200} {
+		_, err := manager.Add(t.Context(), NewStreamConfig(channel, &Pos{ChannelName: channel, Timestamp: tick}, common.SubscriptionPositionEarliest))
+		require.NoError(t, err)
+	}
+	exited := make(chan struct{})
+	go func() {
+		defer close(exited)
+		manager.Run()
+	}()
+
+	// The first failure must wake tryBuildDispatcher. Its resume must retry
+	// the same pack even though the latest target has not been reached.
+	awaitRowWriteDecodeFailure(t, attempts)
+	awaitRowWriteDecodeFailure(t, attempts)
+	require.Equal(t, 1, manager.NumConsumer())
+	require.Equal(t, 2, d.TargetNum())
+	require.EqualValues(t, 10, d.CurTs())
+	require.Len(t, input, 1)
+	awaitDispatcherOperation(t, func() { manager.Remove(late) })
+	awaitRowWriteDecodeFailure(t, attempts)
+	awaitDispatcherOperation(t, func() { manager.Remove(early) })
+	awaitDispatcherOperation(t, func() {
+		manager.Close()
+		<-exited
+	})
+	require.Zero(t, manager.NumConsumer())
+	require.Zero(t, manager.NumTarget())
+	require.False(t, d.pullbackDone)
+	require.Same(t, failed, d.pendingPack)
+	require.EqualValues(t, 10, d.CurTs())
+	require.Len(t, input, 1)
 }

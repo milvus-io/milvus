@@ -219,8 +219,18 @@ func (p *ProduceServer) validateMessage(msg message.MutableMessage) error {
 	if err := message.ValidateMessageFrame(msg); err != nil {
 		return status.NewInvalidArgument("invalid WAL message body frame")
 	}
-	if !msg.MessageType().Valid() {
+	typ := msg.MessageType()
+	if !typ.Valid() {
 		return status.NewInvalidArgument("unsupported message type")
+	}
+	// 3.0 can replay these records but has no corresponding append handlers.
+	switch typ {
+	case message.MessageTypeUpsert, message.MessageTypeRecoveryBarrier, message.MessageTypeMVCCBarrier:
+		return status.NewInvalidArgument("cannot append %s on 3.0", typ)
+	case message.MessageTypeInsert:
+		if msg.Version() > message.VersionV1 {
+			return status.NewInvalidArgument("unsupported insert version %d", msg.Version())
+		}
 	}
 	return nil
 }

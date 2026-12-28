@@ -29,6 +29,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/options"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/walimplstest"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -128,6 +129,33 @@ func TestRemoteConsumerCatchesUpOldWALBeforeLiveRetry(t *testing.T) {
 			watcher.EXPECT().Get(mock.Anything, "p").Return(assignment)
 			watcher.EXPECT().Watch(mock.Anything, "p", assignment).Return(nil).Once()
 			hc := &handlerClientImpl{lifetime: typeutil.NewLifetime(), service: service, watcher: watcher, newConsumer: consumer.CreateConsumer}
+			t.Run("corruption stops handler creation", func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+				defer cancel()
+				for _, cause := range []error{message.ErrCorruptedChunk, message.ErrCorruptedFrame} {
+					calls := 0
+					h := &walSwitchCatchUpMessageHandler{messages: make(chan message.ImmutableMessage, 1)}
+					prefix := message.NewTimeTickMessageBuilderV1().WithHeader(&message.TimeTickMessageHeader{}).
+						WithBody(&msgpb.TimeTickMsg{}).WithAllVChannel().MustBuildMutable().WithTimeTick(10).
+						WithLastConfirmedUseMessageID().IntoImmutableMessage(walimplstest.NewTestMessageID(2))
+					patch := mockey.Mock(utility.CatchUpWALAfterSwitch).To(func(ctx context.Context, opts utility.WALSwitchCatchUpOptions) (uint64, error) {
+						calls++
+						opts.MessageHandler.Handle(message.HandleParam{Ctx: ctx, Message: prefix})
+						return 0, merr.Combine(cause, status.NewUnrecoverableError("corrupt historical WAL record"))
+					}).Build()
+					c, err := hc.CreateConsumer(ctx, &ConsumerOptions{
+						PChannel: "p", VChannel: "v1", DeliverPolicy: initialPolicy, MessageHandler: h,
+					})
+					patch.UnPatch()
+					require.Nil(t, c)
+					require.ErrorIs(t, err, cause)
+					require.Equal(t, 1, calls)
+					require.Len(t, h.messages, 1)
+					require.Same(t, prefix, <-h.messages)
+					require.Len(t, server.subscriptionRequests, 1)
+					require.True(t, proto.Equal(initialPolicy, (<-server.subscriptionRequests).GetDeliverPolicy()))
+				}
+			})
 			// Stub the old-WAL replay here; reader tests verify actual message delivery.
 			catchUpCalls := 0
 			catchUpPatch := mockey.Mock(utility.CatchUpWALAfterSwitch).To(func(_ context.Context, catchUpOpts utility.WALSwitchCatchUpOptions) (uint64, error) {

@@ -97,7 +97,7 @@ func readRowWrite(msg message.ImmutableMessage) ([]msgstream.TsMsg, error) {
 			request.RowIDs[target] = rows.GetRowIds().GetData()[row]
 			request.Timestamps[target] = msg.TimeTick()
 		}
-		request.FieldsData = typeutil.PrepareResultFieldData(rows.GetColumns(), int64(len(selection)))
+		request.FieldsData = make([]*schemapb.FieldData, len(rows.GetColumns()))
 		for columnIndex, column := range rows.GetColumns() {
 			physical := selection
 			if mapping := mappings[columnIndex]; mapping != nil {
@@ -108,8 +108,11 @@ func readRowWrite(msg message.ImmutableMessage) ([]msgstream.TsMsg, error) {
 					}
 				}
 			}
-			typeutil.AppendFieldDataByColumn(request.FieldsData[columnIndex], column, physical, selection)
-			preserveSparseDimensions(request.FieldsData[columnIndex], column)
+			// Only physical rows occupy vector storage. Validity still covers every logical row.
+			field := typeutil.PrepareResultFieldData([]*schemapb.FieldData{column}, int64(len(physical)))[0]
+			typeutil.AppendFieldDataByColumn(field, column, physical, selection)
+			preserveSparseDimensions(field, column)
+			request.FieldsData[columnIndex] = field
 		}
 		keys, err := selectPrimaryKeys(rows.GetPrimaryKeys(), selection)
 		if err != nil {

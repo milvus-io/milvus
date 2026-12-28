@@ -600,6 +600,20 @@ func TestWALSwitchCatchUpLegacyTickDiscardsPartialFrame(t *testing.T) {
 }
 
 func TestWALSwitchCatchUpFramedBoundaries(t *testing.T) {
+	t.Run("corruption opening scanner before first delivery", func(t *testing.T) {
+		closed := 0
+		opener := catchUpTestOpener{open: func(*walimpls.OpenOption) (walimpls.WALImpls, error) {
+			return catchUpTestWAL{close: func() { closed++ }, read: func(walimpls.ReadOption) (walimpls.ScannerImpls, error) {
+				return nil, message.ErrCorruptedFrame
+			}}, nil
+		}}
+		stats := &walSwitchCatchUpStats{}
+		_, err := catchUpWALWithRetry(t.Context(), WALSwitchCatchUpOptions{PChannel: "p"}, nil, opener, stats)
+		require.ErrorIs(t, err, message.ErrCorruptedFrame)
+		require.True(t, status.AsStreamingError(err).IsUnrecoverable())
+		require.Equal(t, 1, stats.attempts)
+		require.Equal(t, 1, closed)
+	})
 	t.Run("canceled before reading", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		cancel()
@@ -654,4 +668,51 @@ func TestWALSwitchCatchUpFramedBoundaries(t *testing.T) {
 		require.Zero(t, end)
 		require.Equal(t, []message.ImmutableMessage{barrier}, h.messages)
 	})
+}
+
+func TestCatchUpWALAfterSwitchCorruptionIsUnrecoverable(t *testing.T) {
+	paramtable.Init()
+	for _, tc := range []struct {
+		key  string
+		want error
+	}{
+		{"_bf", message.ErrCorruptedFrame},
+		{"_ci", message.ErrCorruptedChunk},
+	} {
+		t.Run(tc.key, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			channel := types.PChannelInfo{Name: t.Name(), Term: 1, AccessMode: types.AccessModeRW}
+			opener, err := registry.MustGetBuilder(message.WALNameTest).Build()
+			require.NoError(t, err)
+			defer opener.Close()
+			w, err := opener.Open(ctx, &walimpls.OpenOption{Channel: channel})
+			require.NoError(t, err)
+			defer w.Close()
+			tick := func(ts uint64) message.MutableMessage {
+				return message.NewTimeTickMessageBuilderV1().WithAllVChannel().WithHeader(&message.TimeTickMessageHeader{}).
+					WithBody(&msgpb.TimeTickMsg{}).MustBuildMutable().WithTimeTick(ts).WithLastConfirmedUseMessageID()
+			}
+			start, err := w.Append(ctx, tick(10))
+			require.NoError(t, err)
+			bad := tick(20)
+			bad.IntoMessageProto().Properties[tc.key] = "1"
+			_, err = w.Append(ctx, bad)
+			require.NoError(t, err)
+			_, err = w.Append(ctx, tick(30))
+			require.NoError(t, err)
+
+			h := &catchUpTestHandler{}
+			end, err := CatchUpWALAfterSwitch(ctx, WALSwitchCatchUpOptions{
+				PChannel: channel.Name, DeliverPolicy: options.DeliverPolicyStartFrom(start), MessageHandler: h,
+			})
+			require.Zero(t, end)
+			require.ErrorIs(t, err, tc.want)
+			require.True(t, errors.Is(err, tc.want))
+			require.True(t, status.AsStreamingError(err).IsUnrecoverable())
+			require.Len(t, h.messages, 1)
+			require.EqualValues(t, 10, h.messages[0].TimeTick())
+			require.False(t, h.closed)
+		})
+	}
 }

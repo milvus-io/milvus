@@ -279,7 +279,9 @@ func (d *Dispatcher) work() {
 					TryUnmarshalMessages() ([]msgstream.TsMsg, error)
 				}); compound {
 					log.Error(d.ctx, "failed to decode compound WAL record; stop dispatch before advancing progress", mlog.Err(err))
-					// Retain the failed pack while participating in the manager's pause/terminate lifecycle.
+					// Wake the manager even during initial pullback, before it can
+					// register this dispatcher. Keep the pack until pause/terminate.
+					d.cancel()
 					<-d.done
 					return
 				}

@@ -150,7 +150,13 @@ func catchUpWALWithRetry(ctx context.Context, opts WALSwitchCatchUpOptions, star
 		if ctx.Err() != nil {
 			return 0, ctx.Err()
 		}
-		if errors.IsAny(err, context.Canceled, message.ErrCorruptedChunk, message.ErrCorruptedFrame) || progress.lastHandledMessage == nil {
+		if errors.IsAny(err, message.ErrCorruptedChunk, message.ErrCorruptedFrame) {
+			// Secondary errors are diagnostic only. Keep the sentinel visible to
+			// the resumable consumer and the status visible to handler creation.
+			fatal := status.NewUnrecoverableError("corrupt historical WAL record")
+			return 0, merr.Combine(err, errors.WithSecondaryError(fatal, err))
+		}
+		if errors.Is(err, context.Canceled) || progress.lastHandledMessage == nil {
 			return 0, err
 		}
 		if lastConfirmedMessageID := progress.lastHandledMessage.LastConfirmedMessageID(); lastConfirmedMessageID != nil {

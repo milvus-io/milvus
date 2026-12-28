@@ -1036,3 +1036,40 @@ func TestProduceServerExecute(t *testing.T) {
 	// Should have sent at least 2 messages: produce response + close response
 	assert.GreaterOrEqual(t, sendCallCount.Load(), int32(2))
 }
+
+func TestValidateProduceReaderOnlyMessages(t *testing.T) {
+	server := &ProduceServer{}
+	for _, tc := range []struct {
+		typ      message.MessageType
+		version  message.Version
+		writable bool
+	}{
+		{message.MessageTypeInsert, message.VersionOld, true},
+		{message.MessageTypeInsert, message.VersionV1, true},
+		{message.MessageTypeInsert, message.VersionV2, false},
+		{message.MessageTypeInsert, message.Version(3), false},
+		{message.MessageTypeUpsert, message.VersionV2, false},
+		{message.MessageTypeRecoveryBarrier, message.VersionV2, false},
+		{message.MessageTypeMVCCBarrier, message.VersionV2, false},
+		{message.MessageTypeCreateSnapshot, message.VersionV2, true},
+	} {
+		t.Run(tc.typ.String()+tc.version.String(), func(t *testing.T) {
+			for _, framed := range []bool{false, true} {
+				props := map[string]string{"_t": strconv.Itoa(int(tc.typ)), "_v": tc.version.String()}
+				var payload []byte
+				if framed {
+					props["_bf"] = "1"
+					payload = make([]byte, 4)
+				} else {
+					props["_h"] = ""
+				}
+				err := server.validateMessage(message.NewMutableMessageBeforeAppend(payload, props))
+				if tc.writable {
+					assert.NoError(t, err)
+				} else if assert.Error(t, err) {
+					assert.True(t, status.AsStreamingError(err).IsInvalidArgument())
+				}
+			}
+		})
+	}
+}

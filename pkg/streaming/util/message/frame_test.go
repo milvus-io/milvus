@@ -370,3 +370,32 @@ func TestLogFramedHeaders(t *testing.T) {
 	require.Contains(t, sink.String(), "collectionID")
 	require.NotContains(t, sink.String(), "headerDecodeError")
 }
+
+func TestMutableInsertVersionCompatibility(t *testing.T) {
+	for _, version := range []Version{VersionOld, VersionV1, VersionV2} {
+		t.Run(version.String(), func(t *testing.T) {
+			legacy := NewInsertMessageBuilderV1().WithVChannel("v1").
+				WithHeader(&InsertMessageHeader{CollectionId: 42}).WithBody(&InsertRequest{}).MustBuildMutable().IntoMessageProto()
+			framed := frameFixture(t, "insert_v1")
+			if version == VersionV2 {
+				legacy = NewInsertMessageBuilderV2().WithVChannel("v1").
+					WithHeader(&InsertMessageHeaderV2{CollectionId: 42}).WithBody(&InsertMessageBody{}).MustBuildMutable().IntoMessageProto()
+				framed = frameFixture(t, "insert_v2")
+			}
+			for _, wire := range []*messagespb.Message{legacy, framed} {
+				wire.Properties[messageVersion] = version.String()
+				msg := NewMutableMessageBeforeAppend(wire.Payload, wire.Properties)
+				insert, err := AsMutableInsertMessageV1(msg)
+				if version == VersionV2 {
+					require.Error(t, err)
+					require.Nil(t, insert)
+					_, err = AsMutableInsertMessageV2(msg)
+					require.NoError(t, err)
+					continue
+				}
+				require.NoError(t, err)
+				require.EqualValues(t, 42, insert.Header().GetCollectionId())
+			}
+		})
+	}
+}

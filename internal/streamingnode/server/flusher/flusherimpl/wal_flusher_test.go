@@ -6,10 +6,13 @@ package flusherimpl
 import (
 	"context"
 	"os"
+	"strconv"
 	"testing"
 	"time"
 
+	"github.com/bytedance/mockey"
 	"github.com/cockroachdb/errors"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
@@ -36,10 +39,12 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/mq/msgstream"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/rmq"
+	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/syncutil"
@@ -679,4 +684,62 @@ func TestWALFlusherRowWriteDecodeFailureDoesNotObserve(t *testing.T) {
 	require.Equal(t, uint64(10), flusher.lastDispatchTimeTick)
 	require.Empty(t, input)
 	rs.AssertNotCalled(t, "ObserveMessage", mock.Anything, mock.Anything)
+}
+
+type broadcastObservation struct {
+	recovery.RecoveryStorage
+	count int
+	id    message.MessageID
+}
+
+func (o *broadcastObservation) ObserveMessage(_ context.Context, msg message.ImmutableMessage) error {
+	o.count++
+	o.id = msg.MessageID()
+	return nil
+}
+
+func TestDispatchFramedCoordinatorBroadcast(t *testing.T) {
+	const channel = "p_1v0"
+	header, err := message.EncodeProto(&messagespb.BroadcastHeader{BroadcastId: 42, Vchannels: []string{channel}})
+	require.NoError(t, err)
+	forward := mockey.Mock((*flusherComponents).HandleMessage).Return(nil).Build()
+	defer forward.UnPatch()
+	for _, typ := range []message.MessageType{
+		message.MessageTypeCreateSnapshot, message.MessageTypeRestoreSnapshot,
+		message.MessageTypeRefreshExternalCollection, message.MessageTypeDropIndex,
+		message.MessageTypeUpdateImport,
+	} {
+		t.Run(typ.String(), func(t *testing.T) {
+			rs := &broadcastObservation{}
+			flusher := newTestWALFlusher(rs)
+			msg := message.NewMutableMessageBeforeAppend(make([]byte, 4), map[string]string{
+				"_t": strconv.Itoa(int(typ)), "_v": "2", "_bf": "1", "_bh": header, "_vc": channel,
+			}).WithTimeTick(100).WithLastConfirmedUseMessageID().IntoImmutableMessage(rmq.NewRmqID(10))
+			require.NoError(t, message.ValidateMessageFrame(msg))
+			require.NotNil(t, msg.BroadcastHeader())
+			require.Equal(t, channel, msg.VChannel())
+			require.NoError(t, flusher.dispatch(msg))
+			require.Zero(t, forward.Times())
+			require.Equal(t, 1, rs.count)
+			require.True(t, rs.id.EQ(msg.MessageID()))
+			require.EqualValues(t, 100, flusher.lastDispatchTimeTick)
+		})
+	}
+}
+
+func TestDispatchControlBroadcastFiltersFollowingEmptyTick(t *testing.T) {
+	rs := &broadcastObservation{}
+	flusher := newTestWALFlusher(rs)
+	flusher.emptyTimeTickCounter = prometheus.NewCounter(prometheus.CounterOpts{Name: "filtered_ticks"})
+	channel := funcutil.GetControlChannel("p")
+	msg := newAckSyncUpDropCollectionMessage(t, channel)
+	require.NoError(t, flusher.dispatch(msg))
+	require.Equal(t, 1, rs.count)
+	require.True(t, rs.id.EQ(msg.MessageID()))
+	tick := message.NewTimeTickMessageBuilderV1().WithAllVChannel().WithNotPersisted().
+		WithHeader(&message.TimeTickMessageHeader{}).WithBody(&msgpb.TimeTickMsg{}).MustBuildMutable().
+		WithTimeTick(msg.TimeTick() + 1).WithLastConfirmedUseMessageID().IntoImmutableMessage(rmq.NewRmqID(11))
+	require.NoError(t, flusher.dispatch(tick))
+	require.Equal(t, 1, rs.count)
+	require.Equal(t, msg.TimeTick(), flusher.lastDispatchTimeTick)
 }

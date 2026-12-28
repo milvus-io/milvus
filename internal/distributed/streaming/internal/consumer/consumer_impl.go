@@ -151,7 +151,7 @@ func (rc *resumableConsumerImpl) createNewConsumer(opts *handler.ConsumerOptions
 		// a underlying stream consumer life time should be equal to the resumable producer.
 		// so ctx of resumable consumer is passed to underlying stream producer creation.
 		consumer, err := rc.factory(rc.ctx, opts)
-		if errors.IsAny(err, context.Canceled, handler.ErrClientClosed) {
+		if errors.IsAny(err, context.Canceled, handler.ErrClientClosed, message.ErrCorruptedChunk, message.ErrCorruptedFrame) {
 			return nil, err
 		}
 		if err != nil {
@@ -181,8 +181,12 @@ func (rc *resumableConsumerImpl) waitUntilUnavailable(consumer handler.Consumer)
 	case <-rc.ctx.Done():
 		return rc.ctx.Err()
 	case <-consumer.Done():
+		err := consumer.Error()
+		if errors.IsAny(err, message.ErrCorruptedChunk, message.ErrCorruptedFrame) {
+			return err
+		}
 		rc.logger.Warn(rc.ctx, "consumer is done or encounter error, try to resume...",
-			mlog.Err(consumer.Error()),
+			mlog.Err(err),
 			mlog.Any("lastConfirmedMessageID", rc.mh.lastConfirmedMessageID),
 			mlog.Uint64("lastTimeTick", rc.mh.lastTimeTick),
 		)
