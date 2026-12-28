@@ -39,8 +39,8 @@ type QueryRuntime struct {
 	prepareView      func(context.Context, int64) error
 	prepareSplitView func(context.Context, qviews.DataVersion, int64) error
 	closed           chan struct{}
-	ctx         context.Context
-	cancel      context.CancelFunc
+	ctx              context.Context
+	cancel           context.CancelFunc
 }
 
 type queryRuntimeState int

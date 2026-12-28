@@ -162,7 +162,20 @@ func (s *LocalSegment) LoadReadState(state ReadState) error {
 	if err != nil {
 		return err
 	}
-	err = segcore.AdoptSealedReadState(s.csegment, state.(*sealedReadState).native)
+	read := state.(*sealedReadState)
+	err = segcore.AdoptSealedReadState(s.csegment, read.native)
+	if err == nil {
+		if read.parent != nil {
+			read.parent.fieldIndexes.Range(func(indexID int64, info *IndexedFieldInfo) bool {
+				if info != nil && info.IsLoaded {
+					copied := *info
+					s.fieldIndexes.Insert(indexID, &copied)
+				}
+				return true
+			})
+		}
+		recordLoadedSegmentSize(s)
+	}
 	guard.Done(err)
 	return err
 }

@@ -6282,6 +6282,7 @@ ChunkedSegmentSealedImpl::AdoptReadState(const ChunkedSegmentSealedImpl& read) {
                    "only a fresh segment may import another delete domain");
         deleted_record_->set_sealed_row_count(state->runtime->row_count);
         commit_ts_ = state->commit_ts;
+        is_sorted_by_pk_ = read.is_sorted_by_pk_;
         reader_mutex_ = read.reader_mutex_;
     }
     PublishStateOnline(std::move(state));

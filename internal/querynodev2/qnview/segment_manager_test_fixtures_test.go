@@ -72,7 +72,7 @@ type fakeTransformRegistration struct {
 	appliedTimeTick atomic.Uint64
 	waitCh          chan struct{}
 	waitErr         error
-	unregistered    bool
+	unregistered    atomic.Bool
 	onFailure       func(error)
 }
 
@@ -92,7 +92,7 @@ func (r *fakeTransformRegistration) WaitCatchup(ctx context.Context) error {
 func (r *fakeTransformRegistration) AppliedTimeTick() uint64 { return r.appliedTimeTick.Load() }
 
 func (r *fakeTransformRegistration) Unregister() {
-	r.unregistered = true
+	r.unregistered.Store(true)
 }
 
 type fakeTransformLogBuffer struct {

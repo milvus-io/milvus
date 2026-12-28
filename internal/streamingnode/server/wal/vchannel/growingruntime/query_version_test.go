@@ -106,5 +106,24 @@ func TestSealedCutoverPreservesAlreadyAcquiredHandles(t *testing.T) {
 	require.Equal(t, int32(1), released.Load())
 }
 
+func TestPendingSealBufferedAcrossPartitionScopedLoad(t *testing.T) {
+	runtime := newRuntime()
+	defer runtime.Close()
+	// Partition-scoped load: partition 0 is NOT loaded; partition 100 IS loaded.
+	runtime.loadedPartitions = map[int64]struct{}{100: {}}
+
+	sealedAt := qviews.DataVersion{StreamingVersion: 3}
+	// Early seal notification arrives before CreateSegment(segID=77, partID=100).
+	runtime.markSegmentSealed(77, sealedAt)
+	require.Empty(t, runtime.SegmentIDs(), "must not fabricate placeholder segment with partitionID 0")
+
+	// When CreateSegment(77, 100) arrives, the buffered seal must be applied immediately.
+	seg := runtime.getOrCreateSegment(77, 100)
+	require.NotNil(t, seg)
+	require.True(t, seg.isFlushed())
+	require.True(t, seg.hasSealedAtDataVersion)
+	require.Equal(t, sealedAt, seg.sealedAtDataVersion)
+}
+
 func (r *Runtime) markGrowingTimeTick(tick uint64)   { r.markTimeTicks(tick, 0) }
 func (r *Runtime) markTransformTimeTick(tick uint64) { r.markTimeTicks(0, tick) }

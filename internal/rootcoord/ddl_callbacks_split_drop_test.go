@@ -22,6 +22,7 @@ import (
 
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/types/known/fieldmaskpb"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus/internal/mocks/streamingcoord/server/mock_broadcaster"
@@ -87,4 +88,49 @@ func TestDropSplitUsesEachLocalWALResult(t *testing.T) {
 	require.NoError(t, callback.dropCollectionV1AckCallback(t.Context(), result))
 	require.Equal(t, 3, split.beginCalls)
 	require.Equal(t, 2, split.completeCalls)
+}
+
+type splitOpChecker struct {
+	SplitCoordinator
+	checkedColl int64
+	checkedOp   string
+	err         error
+}
+
+func (c *splitOpChecker) CheckShardSplitOperation(_ context.Context, collection int64, op string) error {
+	c.checkedColl = collection
+	c.checkedOp = op
+	return c.err
+}
+
+func TestSplitAdmissionBroadcastRejectsNonSchemaAlterCollection(t *testing.T) {
+	checker := &splitOpChecker{err: merr.WrapErrServiceNotReadyMsg("splitting")}
+	transport := mock_broadcaster.NewMockBroadcastAPI(t)
+	api := &splitAdmissionBroadcast{BroadcastAPI: transport, coord: checker}
+
+	// Non-schema property change (e.g., collection properties / load config) must be rejected.
+	alterProp := message.NewAlterCollectionMessageBuilderV2().
+		WithHeader(&message.AlterCollectionMessageHeader{
+			CollectionId: 42,
+			UpdateMask:   &fieldmaskpb.FieldMask{Paths: []string{message.FieldMaskCollectionProperties}},
+		}).
+		WithBody(&message.AlterCollectionMessageBody{}).
+		WithBroadcast([]string{"p_42v0"}).MustBuildBroadcast()
+	_, err := api.Broadcast(t.Context(), alterProp)
+	require.ErrorIs(t, err, merr.ErrServiceNotReady)
+	require.EqualValues(t, 42, checker.checkedColl)
+	require.Equal(t, "AlterCollection", checker.checkedOp)
+
+	// RenameCollection via AlterCollection message is also rejected.
+	renameMsg := message.NewAlterCollectionMessageBuilderV2().
+		WithHeader(&message.AlterCollectionMessageHeader{
+			CollectionId: 43,
+			UpdateMask:   &fieldmaskpb.FieldMask{Paths: []string{message.FieldMaskCollectionName}},
+		}).
+		WithBody(&message.AlterCollectionMessageBody{}).
+		WithBroadcast([]string{"p_43v0"}).MustBuildBroadcast()
+	_, err = api.Broadcast(t.Context(), renameMsg)
+	require.ErrorIs(t, err, merr.ErrServiceNotReady)
+	require.EqualValues(t, 43, checker.checkedColl)
+	require.Equal(t, "AlterCollection", checker.checkedOp)
 }

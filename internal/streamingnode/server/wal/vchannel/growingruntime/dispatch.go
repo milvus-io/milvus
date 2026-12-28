@@ -33,6 +33,11 @@ func (r *Runtime) addSegment(segment *growingSegment) bool {
 }
 
 func (r *Runtime) attachSegmentLocked(segment *growingSegment) {
+	if dv, ok := r.pendingSeals[segment.id()]; ok {
+		delete(r.pendingSeals, segment.id())
+		segment.markFlushed(0)
+		segment.markSealed(dv)
+	}
 	r.segments[segment.id()] = segment
 	r.segmentIDs = append(r.segmentIDs, segment.id())
 	if r.hasTruncateDataVersion {
@@ -61,13 +66,18 @@ func (r *Runtime) getOrCreateSegment(segmentID int64, partitionID int64) *growin
 	if segment := r.segments[segmentID]; segment != nil {
 		return segment
 	}
-	// Seal notifications identify an existing segment without a partition ID.
-	// Only new allocations need to validate the message's partition scope.
+	// Only new allocations validate the message's partition scope; early seal
+	// notifications are buffered in pendingSeals until CreateSegment arrives.
 	if !r.partitionLoaded(partitionID) {
 		return nil
 	}
 	segment := newGrowingSegment(r.collection, segmentID, partitionID)
 	segment.encodingSchema = r.writeSchema
+	if dv, ok := r.pendingSeals[segmentID]; ok {
+		delete(r.pendingSeals, segmentID)
+		segment.markFlushed(0)
+		segment.markSealed(dv)
+	}
 	r.segments[segmentID] = segment
 	r.segmentIDs = append(r.segmentIDs, segmentID)
 	return segment
@@ -269,10 +279,30 @@ func (r *Runtime) deleteFromSegments(ctx context.Context, partitionID int64, pri
 }
 
 func (r *Runtime) markSegmentSealed(segmentID int64, sealedAt qviews.DataVersion) {
-	segment := r.getOrCreateSegment(segmentID, 0)
-	if segment == nil {
+	if r == nil || segmentID == 0 {
 		return
 	}
+	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		return
+	}
+	segment := r.segments[segmentID]
+	if segment == nil {
+		// Buffer early seal notifications by segmentID instead of fabricating a
+		// placeholder segment with partitionID 0 (which fails partitionLoaded(0)
+		// when partition-scoped loads are active).
+		if r.pendingSeals == nil {
+			r.pendingSeals = make(map[int64]qviews.DataVersion)
+		}
+		if prev, ok := r.pendingSeals[segmentID]; !ok || prev.GT(sealedAt) {
+			r.pendingSeals[segmentID] = sealedAt
+		}
+		r.mu.Unlock()
+		return
+	}
+	r.mu.Unlock()
+
 	segment.markFlushed(0)
 	segment.markSealed(sealedAt)
 

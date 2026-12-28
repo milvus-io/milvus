@@ -296,45 +296,71 @@ func TestSplitShardReleaseOnlyRetiresRequestedChannel(t *testing.T) {
 }
 
 func TestSplitShardReleaseWaitsForLastSourceReplica(t *testing.T) {
-	server := newReleaseTestServer(t)
-	registry := server.qviewsRuntime.shardViewRegistry
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
 	source := qviews.ShardID{ReplicaID: 1, VChannel: "p_100v0"}
 	source2 := qviews.ShardID{ReplicaID: 2, VChannel: source.VChannel}
 	other := qviews.ShardID{ReplicaID: 1, VChannel: "p_200v1"}
-	first, second := registry.Ensure(source), registry.Ensure(source2)
-	registry.Ensure(other)
+	views := []*viewpb.QueryViewOfShard{
+		testPersistedQueryView(100, source),
+		testPersistedQueryView(100, source2),
+		testPersistedQueryView(200, other),
+	}
+	for _, v := range views {
+		v.QueryNode = []*viewpb.QueryViewOfQueryNode{{NodeId: 7}}
+		v.StreamingNode = &viewpb.QueryViewOfStreamingNode{}
+	}
+	pending := make(releaseWorkerSync, 16)
+	registry, err := coordview.RecoverShardViewRegistry(ctx, &fakeQueryViewCatalog{views: views}, pending)
+	require.NoError(t, err)
+	defer registry.Close()
+	server := &Server{qviewsRuntime: &qviewsRuntime{shardViewRegistry: registry}}
+	second := registry.Get(source2)
+	require.NotNil(t, second)
 
-	// Hold the source workers' teardown acknowledgments until each reader drains.
-	requested := make(chan *coordview.ShardViewManager, 4)
-	var release func(*coordview.ShardViewManager, context.Context) error
-	patch := mockey.Mock((*coordview.ShardViewManager).RequestRelease).Origin(&release).To(func(manager *coordview.ShardViewManager, ctx context.Context) error {
-		if manager == first || manager == second {
-			requested <- manager
-			return nil
-		}
-		return release(manager, ctx)
-	}).Build()
-	defer patch.UnPatch()
-
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
+	// Hold the source replicas' QN teardown ACKs until each reader drains.
 	done := make(chan error, 1)
 	go func() { done <- server.ReleaseSplitShard(ctx, 100, source.VChannel) }()
-	seen := make(map[*coordview.ShardViewManager]bool)
-	for len(seen) < 2 {
+	qnByShard := make(map[qviews.ShardID]syncer.SyncView)
+	for len(qnByShard) < 2 {
 		select {
-		case mgr := <-requested:
-			seen[mgr] = true
+		case op := <-pending:
+			if op.View.State() == qviews.QueryViewStateDown {
+				op.OnSyncResponse(op.View)
+				continue
+			}
+			if _, ok := op.View.(*qviews.QueryViewAtQueryNode); ok {
+				qnByShard[op.View.ShardID()] = op
+			} else {
+				op.OnSyncResponse(op.View)
+			}
 		case <-ctx.Done():
 			t.Fatal("release was not requested on both source replicas")
 		}
 	}
-	require.NoError(t, server.ReleaseSplitShard(ctx, 200, other.VChannel))
+
+	// Releasing an unrelated collection completes independently while source replicas remain held.
+	otherDone := make(chan error, 1)
+	go func() { otherDone <- server.ReleaseSplitShard(ctx, 200, other.VChannel) }()
+	for {
+		select {
+		case op := <-pending:
+			op.OnSyncResponse(op.View)
+		case err := <-otherDone:
+			require.NoError(t, err)
+			goto otherReleased
+		case <-ctx.Done():
+			t.Fatal("other collection release did not finish")
+		}
+	}
+otherReleased:
 	require.Nil(t, registry.Get(other))
-	require.NoError(t, release(first, ctx))
+
+	qnByShard[source].OnSyncResponse(qnByShard[source].View)
 	assertReadinessBlocked(t, done)
 	require.Same(t, second, registry.Get(source2))
-	require.NoError(t, release(second, ctx))
+
+	qnByShard[source2].OnSyncResponse(qnByShard[source2].View)
 	require.NoError(t, <-done)
 	require.Nil(t, registry.Get(source))
 	require.Nil(t, registry.Get(source2))

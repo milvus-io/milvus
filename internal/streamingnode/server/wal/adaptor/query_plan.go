@@ -149,6 +149,9 @@ func (w *walAdaptorImpl) GetQueryPlan(ctx context.Context, req *viewpb.GetQueryP
 	}
 
 	shardID := qviews.FromProtoShardID(req.GetShardId())
+	if w.param != nil && w.param.MVCCManager != nil && w.param.MVCCManager.QueryMVCC().ReadsFenced(shardID.VChannel) {
+		return nil, viewerror.NewSplitReadFenced(shardID.VChannel)
+	}
 	var schemaVersion int32
 	switch request := req.GetRequest().(type) {
 	case *viewpb.GetQueryPlanRequest_LegacySearchRequest:

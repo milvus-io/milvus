@@ -47,7 +47,7 @@ func TestSegmentResourceWaitsForManifestAndCatchup(t *testing.T) {
 		f.await(t, 1)
 		require.NoError(t, f.manager.WaitTransformVisible(t.Context(), req.Key, 100))
 		f.drop(t, req)
-		require.True(t, reg.unregistered)
+		require.True(t, reg.unregistered.Load())
 	})
 }
 
@@ -635,14 +635,14 @@ func TestSegmentResourceSplitPrewarmAndCatchup(t *testing.T) {
 				if sameNode {
 					dropped := f.beginDrop(old)
 					requireDropPending(t, dropped)
-					require.False(t, oldReg.unregistered)
+					require.False(t, oldReg.unregistered.Load())
 					handles[0].Release()
 					awaitShutdown(t, dropped)
-					require.Eventually(t, func() bool { return oldReg.unregistered }, 5*time.Second, time.Millisecond)
+					require.Eventually(t, func() bool { return oldReg.unregistered.Load() }, 5*time.Second, time.Millisecond)
 				}
-				require.False(t, warmGot.reg.unregistered)
+				require.False(t, warmGot.reg.unregistered.Load())
 				f.drop(t, drained)
-				require.True(t, warmGot.reg.unregistered)
+				require.True(t, warmGot.reg.unregistered.Load())
 			})
 		})
 	}

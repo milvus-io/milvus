@@ -469,7 +469,7 @@ func (suite *SegmentSuite) TestSplitLoadReadStateIsolatesOldRowDelete() {
 	target, err := NewSegment(ctx, suite.collection, suite.manager.Segment, SegmentTypeSealed, 0, info)
 	suite.Require().NoError(err)
 	defer target.Release(ctx)
-	moved := target.(*LocalSegment)
+	moved := target
 	suite.Require().NoError(moved.LoadReadState(old))
 	next, err := suite.prepareReadState(moved)
 	suite.Require().NoError(err)

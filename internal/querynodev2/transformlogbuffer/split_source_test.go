@@ -19,6 +19,7 @@
 package transformlogbuffer
 
 import (
+	"context"
 	"testing"
 	"time"
 
@@ -198,4 +199,69 @@ func TestBufferSplitSourceFreshRestartMidDraining(t *testing.T) {
 
 	reg.Unregister()
 	g.Release()
+}
+
+func TestBufferSplitSourcePrewarmClockIsolationAndLateSourceCloseIgnored(t *testing.T) {
+	ctx := t.Context()
+	mgr := newFakeStreamManager()
+	buf := New(mgr, 2)
+	defer buf.Close()
+
+	srcVC := "p0_3v0"
+	tgtVC := "p1_3v1"
+
+	// 1. Prewarm receives P_source SyncUp(1000) far ahead of future T_switch=50.
+	// visibleTimeTick / reg.drainedTo must stay isolated from raw P_source SyncUp.
+	prewarmGuard, err := buf.Bind(splitQueryView(tgtVC, 10, &viewpb.SplitSource{
+		ParentVchannel:            srcVC,
+		GrowingStartAfterTimetick: 10,
+		SwitchTimetick:            0,
+	}))
+	require.NoError(t, err)
+	_, err = prewarmGuard.Prepare(ctx)
+	require.NoError(t, err)
+
+	srcStream := mgr.stream("p0")
+	srcStream.mu.Lock()
+	srcHandler := srcStream.subscriptions[0].Handler
+	srcStream.mu.Unlock()
+
+	seg := &fakeSegment{id: 301, vchannel: tgtVC, partitionID: 1, startAfter: 10}
+	reg, err := buf.RegisterSegment(ctx, tgtVC, seg)
+	require.NoError(t, err)
+
+	srcHandler.Handle(wal.TransformLogStreamEvent{Entry: &streamingpb.TransformLogEntry{TimeTick: 20}})
+	srcHandler.Handle(wal.TransformLogStreamEvent{SyncUp: &wal.TransformLogSyncUp{TimeTick: 1000}})
+	require.NoError(t, reg.WaitCatchup(ctx))
+	require.Equal(t, []uint64{20}, seg.appliedTicks())
+
+	// 2. Cutover arrives with SwitchTimetick = 50 (< 1000). Post-switch T1 delete at 65 MUST apply.
+	cutoverGuard, err := buf.Bind(splitQueryView(tgtVC, 10, &viewpb.SplitSource{
+		ParentVchannel:            srcVC,
+		GrowingStartAfterTimetick: 10,
+		SwitchTimetick:            50,
+	}))
+	require.NoError(t, err)
+	_, err = cutoverGuard.Prepare(ctx)
+	require.NoError(t, err)
+
+	// Simulate a late source stream error on Close() after sourceDone == true:
+	// it must NOT poison the healthy target buffer.
+	srcStream.failStream(context.DeadlineExceeded)
+	srcHandler.Close()
+
+	tgtStream := mgr.stream("p1")
+	require.NotNil(t, tgtStream)
+	tgtStream.mu.Lock()
+	tgtHandler := tgtStream.subscriptions[0].Handler
+	tgtStream.mu.Unlock()
+
+	tgtHandler.Handle(wal.TransformLogStreamEvent{Entry: &streamingpb.TransformLogEntry{TimeTick: 65}})
+	tgtHandler.Handle(wal.TransformLogStreamEvent{SyncUp: &wal.TransformLogSyncUp{TimeTick: 70}})
+	require.NoError(t, cutoverGuard.WaitTransformVisible(ctx, 70))
+	require.Equal(t, []uint64{20, 65}, seg.appliedTicks())
+
+	reg.Unregister()
+	prewarmGuard.Release()
+	cutoverGuard.Release()
 }

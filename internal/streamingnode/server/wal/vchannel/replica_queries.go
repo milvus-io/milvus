@@ -399,10 +399,17 @@ func (q *ReplicaQueries) captureView(ctx context.Context, meta *viewpb.QueryView
 	if err != nil {
 		return err
 	}
+	var parentTailThrough uint64
 	if scope == captureGrowing {
+		if splitParentSummary != nil {
+			if err := splitParentSummary.applyParentTailToView(ctx, &view); err != nil {
+				return err
+			}
+			parentTailThrough = splitParentSummary.parentTailThrough
+		}
 		view.TransformLogStream = splitParentSummary.wrapStream(ctx, base.summary.NewStream(ctx, tail, q.through))
 	}
-	return q.installReplicaViewLocked(ctx, meta, scope, view, install)
+	return q.installReplicaViewWithParentTailLocked(ctx, meta, scope, view, parentTailThrough, install)
 }
 
 func scopeFilter(scope captureScope, vc string) replica.WindowFilter {
@@ -520,6 +527,10 @@ func (q *ReplicaQueries) catchUpDeltaLocked(
 }
 
 func (q *ReplicaQueries) installReplicaViewLocked(ctx context.Context, meta *viewpb.QueryViewMeta, scope captureScope, view walview.VChannelWALView, install func(walview.VChannelWALView)) error {
+	return q.installReplicaViewWithParentTailLocked(ctx, meta, scope, view, 0, install)
+}
+
+func (q *ReplicaQueries) installReplicaViewWithParentTailLocked(ctx context.Context, meta *viewpb.QueryViewMeta, scope captureScope, view walview.VChannelWALView, parentTailThrough uint64, install func(walview.VChannelWALView)) error {
 	view.PChannel = q.channel
 	if err := ctx.Err(); err != nil {
 		return err
@@ -560,6 +571,11 @@ func (q *ReplicaQueries) installReplicaViewLocked(ctx context.Context, meta *vie
 	if parentVC := meta.GetSplitSource().GetParentVchannel(); parentVC != "" {
 		var splitSyncMu sync.Mutex
 		emitted := make(map[int64]qviews.DataVersion)
+		for _, seg := range view.SegmentSnapshot.Segments {
+			if seg.FromSplitSource && seg.SealedAtDataVersion != nil {
+				emitted[seg.SegmentID] = qviews.FromProtoDataVersion(seg.SealedAtDataVersion)
+			}
+		}
 		for _, seg := range view.SegmentSnapshot.FlushedSegments {
 			if seg.FromSplitSource {
 				emitted[seg.SegmentID] = seg.SealedAtDataVersion
@@ -587,7 +603,7 @@ func (q *ReplicaQueries) installReplicaViewLocked(ctx context.Context, meta *vie
 	}
 	install(view)
 	if scope == captureGrowing {
-		q.startSplitSourceFollower(meta)
+		q.startSplitSourceFollowerFrom(meta, parentTailThrough)
 	}
 	return nil
 }

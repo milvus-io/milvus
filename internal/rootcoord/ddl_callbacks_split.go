@@ -12,7 +12,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
-	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message/messageutil"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/util/contextutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -45,9 +44,7 @@ func (b *splitAdmissionBroadcast) Broadcast(ctx context.Context, msg message.Bro
 	switch msg.MessageType() {
 	case message.MessageTypeAlterCollection:
 		h := message.MustAsBroadcastAlterCollectionMessageV2(msg).Header()
-		if messageutil.IsSchemaChange(h) {
-			collectionID, operation = h.GetCollectionId(), "AlterCollection"
-		}
+		collectionID, operation = h.GetCollectionId(), "AlterCollection"
 	case message.MessageTypeDropPartition:
 		collectionID, operation = message.MustAsBroadcastDropPartitionMessageV1(msg).Header().GetCollectionId(), "DropPartition"
 	case message.MessageTypeTruncateCollection:

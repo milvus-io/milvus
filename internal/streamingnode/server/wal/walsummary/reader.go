@@ -103,7 +103,11 @@ func (m *Manager) ReadTransform(ctx context.Context, vchannel string, after, thr
 	if m.readableChanged == nil {
 		m.readableChanged = make(chan struct{})
 	}
-	batch := TransformBatch{CoveredThrough: after, ReadableThrough: max(m.readableThrough, m.queryBarriers[vchannel]), Changed: m.readableChanged}
+	readableThrough := max(m.readableThrough, m.queryBarriers[vchannel])
+	if capTick := m.splitSwitchCap[vchannel]; capTick > 0 && readableThrough > capTick {
+		readableThrough = capTick
+	}
+	batch := TransformBatch{CoveredThrough: after, ReadableThrough: readableThrough, Changed: m.readableChanged}
 	if notifier := m.transformNotifiers[vchannel]; notifier != nil {
 		if notifier.changed == nil {
 			notifier.changed = make(chan struct{})

@@ -120,7 +120,8 @@ type segmentBase struct {
 	ctx            context.Context
 	cancel         context.CancelFunc
 	anchor         *preparedSegmentRead
-	operationRefs  int // Query handles and metrics pins that prevent base pruning.
+	storageOwner   *segmentBase // non-nil when columns/indexes are zero-copy shared from another base
+	operationRefs  int          // Query handles and metrics pins that prevent base pruning.
 	segment        TransformSegment
 	snapshot       SegmentLoadInfoSnapshot
 	registration   TransformRegistration
@@ -970,8 +971,8 @@ func (r *segmentResource) resolveLoadInfo(ctx context.Context, collection Collec
 // matches, it returns (nil, sharedColumns) if another vchannel's base can donate
 // immutable columns. The caller holds manager.mu and must establish any needed
 // operation/read references before unlocking.
-func (r *segmentResource) findCompatibleBaseLocked(vchannel string, info *querypb.SegmentLoadInfo, collection CollectionRuntime, viewCursor uint64) (*segmentBase, segments.ReadState) {
-	var base *segmentBase
+func (r *segmentResource) findCompatibleBaseLocked(vchannel string, info *querypb.SegmentLoadInfo, collection CollectionRuntime, viewCursor uint64) (*segmentBase, segments.ReadState, *segmentBase) {
+	var base, sharedOwner *segmentBase
 	var reuse, sharedColumns segments.ReadState
 	external := typeutil.IsExternalCollection(collection.Schema())
 	for _, candidate := range r.bases {
@@ -983,6 +984,11 @@ func (r *segmentResource) findCompatibleBaseLocked(vchannel string, info *queryp
 			for _, read := range r.reads {
 				if read.base == candidate {
 					sharedColumns = read.read
+					if candidate.storageOwner != nil {
+						sharedOwner = candidate.storageOwner
+					} else {
+						sharedOwner = candidate
+					}
 				}
 			}
 		}
@@ -993,9 +999,9 @@ func (r *segmentResource) findCompatibleBaseLocked(vchannel string, info *queryp
 				reuse = read.read
 			}
 		}
-		return base, reuse
+		return base, reuse, nil
 	}
-	return nil, sharedColumns
+	return nil, sharedColumns, sharedOwner
 }
 
 func (r *segmentResource) catchup(base *segmentBase, replay *typeutil.SharedReference[replayRange]) {

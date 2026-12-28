@@ -421,7 +421,7 @@ func TestSegmentResourceBaseReuseCoverage(t *testing.T) {
 				handles[0].Release()
 				require.Equal(t, wantCursor, gotCursor)
 				f.drop(t, next)
-				require.True(t, first.unregistered)
+				require.True(t, first.unregistered.Load())
 				require.EqualValues(t, wantLoads, f.releases.Load())
 			})
 		})

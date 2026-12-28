@@ -38,6 +38,11 @@ func (m *SegmentResourceManager) SegmentMetrics(collectionID, nodeID int64) []*m
 		}
 	}()
 	byID := make(map[int64]*metricsinfo.Segment)
+	type storageGroupKey struct {
+		segmentID int64
+		owner     *segmentBase
+	}
+	groupMem := make(map[storageGroupKey]int64)
 	for _, pinned := range bases {
 		// The physical adapter exposes metadata without borrowing a View schema.
 		readable, ok := UnwrapTransformSegment(pinned.base.segment).(interface{ QuerySegment() segments.Segment })
@@ -53,9 +58,21 @@ func (m *SegmentResourceManager) SegmentMetrics(collectionID, nodeID int64) []*m
 			item = &metricsinfo.Segment{SegmentID: s.ID(), CollectionID: s.Collection(), PartitionID: s.Partition(), State: s.Type().String(), ResourceGroup: s.ResourceGroup(), NodeID: nodeID}
 			byID[s.ID()] = item
 		}
-		// Distinct bases own distinct physical storage. Compatible View ReadStates
-		// share a base and must not multiply its memory or logical row count.
-		item.MemSize += s.MemSize()
+		// Distinct physical bases add their memory, while zero-copy split bases
+		// sharing the same native storage owner deduplicate native MemSize.
+		owner := pinned.base.storageOwner
+		if owner == nil {
+			owner = pinned.base
+		}
+		gkey := storageGroupKey{segmentID: s.ID(), owner: owner}
+		mem := s.MemSize()
+		if prev, seen := groupMem[gkey]; !seen {
+			groupMem[gkey] = mem
+			item.MemSize += mem
+		} else if mem > prev {
+			groupMem[gkey] = mem
+			item.MemSize += mem - prev
+		}
 		item.LoadedInsertRowCount = max(item.LoadedInsertRowCount, s.InsertCount())
 		for _, index := range s.Indexes() {
 			info := index.IndexInfo

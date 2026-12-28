@@ -171,6 +171,13 @@ func deleteReplayStartAfter(snapshot walview.VisibleSegmentSnapshot) uint64 {
 	}
 	minCreateTimeTick := uint64(0)
 	for _, segment := range snapshot.Segments {
+		if segment.FromSplitSource {
+			// Inherited split-source segments carry P_source creation timestamps
+			// and may require every post-switch P_target delete; clamp to 0 here
+			// so chainedTransformLogStream starts P_target replay at switchTick
+			// (or meta.TransformStartAfterTimetick when newer).
+			return 0
+		}
 		createTimeTick := segment.Assignment.GetStat().GetCreateSegmentTimeTick()
 		if createTimeTick == 0 {
 			// Legacy metadata may not carry a creation timestamp. No later

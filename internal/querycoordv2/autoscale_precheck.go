@@ -265,7 +265,7 @@ func (s *Server) GetImportLoadDemandRecorder(ctx context.Context, collectionID i
 		mlog.Warn(ctx, "failed to check collection load state for import demand", mlog.FieldCollectionID(collectionID), mlog.Err(err))
 		return nil
 	}
-	progress := loadstatus.Get(store, s.qviewsRuntime.shardViewRegistry, collectionID, collection.VChannelNames)
+	progress := loadstatus.Get(store, s.qviewsRuntime.shardViewRegistry, collectionID, collection.PublishedReadVChannels())
 	if !progress.Ready() {
 		return nil
 	}

@@ -88,6 +88,30 @@ func TestSegmentResourceMetricsRetainsPhysicalBases(t *testing.T) {
 	})
 }
 
+func TestSegmentResourceMetricsDeduplicatesSharedSplitStorageBase(t *testing.T) {
+	mockey.PatchConvey("zero-copy split bases sharing storageOwner deduplicate native MemSize", t, func() {
+		mockey.Mock((*metricsTestSegment).ID).Return(int64(20)).Build()
+		mockey.Mock((*metricsTestSegment).Collection).Return(int64(1)).Build()
+		mockey.Mock((*metricsTestSegment).Partition).Return(int64(2)).Build()
+		mockey.Mock((*metricsTestSegment).Type).Return(segments.SegmentTypeSealed).Build()
+		mockey.Mock((*metricsTestSegment).ResourceGroup).Return("rg").Build()
+		mockey.Mock((*metricsTestSegment).InsertCount).Return(int64(100)).Build()
+		mockey.Mock((*metricsTestSegment).Indexes).Return([]*segments.IndexedFieldInfo(nil)).Build()
+		mockey.Mock((*metricsTestSegment).MemSize).Return(int64(50)).Build()
+
+		m := &SegmentResourceManager{resources: make(map[int64]*segmentResource)}
+		r := &segmentResource{manager: m, id: 20, collectionID: 1, scheduled: true}
+		srcBase := &segmentBase{vchannel: "s", segment: &transformStartSegment{TransformSegment: &metricsTransformSegment{physical: &metricsTestSegment{}}}}
+		tgtBase := &segmentBase{vchannel: "t1", storageOwner: srcBase, segment: &transformStartSegment{TransformSegment: &metricsTransformSegment{physical: &metricsTestSegment{}}}}
+		r.bases = []*segmentBase{srcBase, tgtBase}
+		m.resources[20] = r
+
+		got := m.SegmentMetrics(1, 5)
+		require.Len(t, got, 1)
+		require.EqualValues(t, 50, got[0].MemSize)
+	})
+}
+
 func TestSegmentResourceDroppedWaitsForMetricsAndPhysicalRelease(t *testing.T) {
 	mockey.PatchConvey("metrics pins delay destruction but cannot bypass the last binding's Dropped promise", t, func() {
 		f := setupResourceTest(t, nil)

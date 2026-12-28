@@ -46,6 +46,7 @@ type Runtime struct {
 	writeSchema                  *schemapb.CollectionSchema
 	loadedPartitions             map[int64]struct{} // nil: unrestricted; empty: none
 	segments                     map[int64]*growingSegment
+	pendingSeals                 map[int64]qviews.DataVersion
 	segmentIDs                   []int64
 	truncateDataVersion          qviews.DataVersion
 	hasTruncateDataVersion       bool
@@ -60,7 +61,8 @@ type Runtime struct {
 
 func newRuntime() *Runtime {
 	runtime := &Runtime{
-		segments: make(map[int64]*growingSegment),
+		segments:     make(map[int64]*growingSegment),
+		pendingSeals: make(map[int64]qviews.DataVersion),
 	}
 	runtime.eventCond = sync.NewCond(&runtime.eventMu)
 	return runtime

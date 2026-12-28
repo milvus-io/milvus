@@ -21,16 +21,17 @@ import (
 // manager.mu protects its demand, handle and source references. Only the task
 // writes result, and only completion reads it after task cleanup.
 type segmentPreparation struct {
-	resource   *segmentResource
-	binding    *segmentBinding // nil after a queued load takes its own collection pin.
-	collection CollectionRuntimeGuard
-	replay     *typeutil.SharedReference[replayRange]
-	target     preparedSegmentRead
-	permit     *scheduler.Permit
-	handle     *scheduler.Handle
-	manifest   *packed.LoadManifest
-	result     LoadResult
-	finishOnce sync.Once
+	resource           *segmentResource
+	binding            *segmentBinding // nil after a queued load takes its own collection pin.
+	collection         CollectionRuntimeGuard
+	replay             *typeutil.SharedReference[replayRange]
+	target             preparedSegmentRead
+	sharedStorageOwner *segmentBase
+	permit             *scheduler.Permit
+	handle             *scheduler.Handle
+	manifest           *packed.LoadManifest
+	result             LoadResult
+	finishOnce         sync.Once
 }
 
 func (r *segmentResource) beginPreparationLocked(b *segmentBinding, snapshot *SegmentLoadInfoSnapshot, permit *scheduler.Permit) *segmentPreparation {
@@ -185,7 +186,7 @@ func (a *segmentPreparation) prepare(schedulerCtx context.Context) {
 	m.mu.Lock()
 	_, viewCursor := a.updateDemandLocked()
 	if err = ctx.Err(); err == nil {
-		a.target.base, req.Reuse = r.findCompatibleBaseLocked(a.target.vchannel, req.LoadInfo, a.collection, viewCursor)
+		a.target.base, req.Reuse, a.sharedStorageOwner = r.findCompatibleBaseLocked(a.target.vchannel, req.LoadInfo, a.collection, viewCursor)
 		if a.target.base != nil {
 			a.target.base.operationRefs++
 			req.Base = a.target.base.segment
@@ -296,7 +297,7 @@ func (a *segmentPreparation) completeOnce(err error) {
 			// TODO: Drop this wrapper once the loader contract guarantees the certified transform cursor.
 			segment := &transformStartSegment{TransformSegment: a.result.Base, startAfter: a.target.snapshot.LoadInfo.GetTransformStartAfterTimetick()}
 			ctx, cancel := context.WithCancel(r.ctx) // #nosec G118 -- The base owns cancellation until retirement or resource shutdown.
-			catchup = &segmentBase{vchannel: a.target.vchannel, segment: segment, snapshot: *a.target.snapshot, ctx: ctx, cancel: cancel, catchupRunning: true}
+			catchup = &segmentBase{vchannel: a.target.vchannel, segment: segment, snapshot: *a.target.snapshot, storageOwner: a.sharedStorageOwner, ctx: ctx, cancel: cancel, catchupRunning: true}
 			r.bases = append(r.bases, catchup)
 			r.operations.Add(1)
 			a.result.Base = nil

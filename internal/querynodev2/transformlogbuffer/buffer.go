@@ -332,6 +332,16 @@ func (h bufEventHandler) Handle(event wal.TransformLogStreamEvent) {
 }
 
 func (h bufEventHandler) Close() {
+	// Once stage-1 split source replay finishes cleanly, tearing down the source
+	// subscription/stream must not poison the healthy target buffer.
+	if h.source {
+		h.buffer.mu.Lock()
+		done := h.buffer.sourceDone
+		h.buffer.mu.Unlock()
+		if done {
+			return
+		}
+	}
 	// Logical termination publishes its error before closing handlers. Physical
 	// reconnects preserve this handler; canceling one subscription does not set
 	// a stream error.
@@ -378,44 +388,61 @@ func (g *guard) Prepare(ctx context.Context) (bool, error) {
 		if err != nil {
 			return true, err
 		}
-		if err := sourceStream.stream.Error(); err != nil {
-			buf.fail(err)
-			return false, err
-		}
-		err = buf.ensureSourceSubscribed(ctx, sourceStream.stream)
-		if terminalErr := sourceStream.stream.Error(); terminalErr != nil {
-			buf.fail(terminalErr)
-		}
+		// Re-check sourceDone after acquiring sourceStream: if another goroutine
+		// already finished stage 1 while we dialed sourcePC, detach immediately.
 		buf.mu.Lock()
-		if buf.err != nil {
-			err = buf.err
-		}
-		retryable := buf.err == nil
-		// Re-check current switch mode in case cutover arrived during subscribe.
-		switchTick := buf.switchTimeTick
-		sourceDone = buf.sourceDone
-		sourceDoneCh := buf.sourceDoneCh
+		alreadyDone := buf.sourceDone
+		samePC := sourcePC == buf.pchannel
 		buf.mu.Unlock()
-		if err != nil {
-			return retryable, err
-		}
-		// Standby prewarm (switchTick == 0): stay live on source S until cutover.
-		if switchTick == 0 {
-			return true, nil
-		}
-		// Post-cutover draining: wait for source S to reach switchTick before
-		// transitioning the tail subscription to target T_i.
-		if !sourceDone {
-			select {
-			case <-sourceDoneCh:
-			case <-ctx.Done():
-				return true, ctx.Err()
+		if alreadyDone {
+			if !samePC && sourcePC != "" {
+				buf.owner.mu.Lock()
+				toClose := buf.owner.detachStreamRefLocked(sourcePC, buf)
+				buf.owner.mu.Unlock()
+				if toClose != nil {
+					_ = toClose.Close()
+				}
+			}
+		} else {
+			if err := sourceStream.stream.Error(); err != nil {
+				buf.fail(err)
+				return false, err
+			}
+			err = buf.ensureSourceSubscribed(ctx, sourceStream.stream)
+			if terminalErr := sourceStream.stream.Error(); terminalErr != nil {
+				buf.fail(terminalErr)
 			}
 			buf.mu.Lock()
-			bufErr = buf.err
+			if buf.err != nil {
+				err = buf.err
+			}
+			retryable := buf.err == nil
+			// Re-check current switch mode in case cutover arrived during subscribe.
+			switchTick := buf.switchTimeTick
+			sourceDone = buf.sourceDone
+			sourceDoneCh := buf.sourceDoneCh
 			buf.mu.Unlock()
-			if bufErr != nil {
-				return false, bufErr
+			if err != nil {
+				return retryable, err
+			}
+			// Standby prewarm (switchTick == 0): stay live on source S until cutover.
+			if switchTick == 0 {
+				return true, nil
+			}
+			// Post-cutover draining: wait for source S to reach switchTick before
+			// transitioning the tail subscription to target T_i.
+			if !sourceDone {
+				select {
+				case <-sourceDoneCh:
+				case <-ctx.Done():
+					return true, ctx.Err()
+				}
+				buf.mu.Lock()
+				bufErr = buf.err
+				buf.mu.Unlock()
+				if bufErr != nil {
+					return false, bufErr
+				}
 			}
 		}
 	}
@@ -524,6 +551,11 @@ func (b *vchannelBuffer) configureSplitSourceLocked(parentVC string, switchTick 
 	}
 	if parentVC == "" {
 		if !b.sourceDone {
+			// Do not drop stage 1 early if a still-retained guard range starts
+			// before switchTimeTick and stage 1 has not yet reached switchTimeTick.
+			if b.switchTimeTick > 0 && b.retentionStart.Load() < b.switchTimeTick && b.sourceReached < b.switchTimeTick {
+				return nil
+			}
 			if b.sub == nil {
 				b.syncUp.Store(false)
 			}
@@ -537,6 +569,10 @@ func (b *vchannelBuffer) configureSplitSourceLocked(parentVC string, switchTick 
 			b.syncUp.Store(false)
 		}
 		if b.sourceReached >= switchTick || b.retentionStart.Load() >= switchTick {
+			if switchTick > b.visibleTimeTick.Load() {
+				b.visibleTimeTick.Store(switchTick)
+			}
+			b.visibility.Advance(switchTick)
 			return b.finishSourceLocked()
 		}
 	}
@@ -694,8 +730,27 @@ func (b *vchannelBuffer) onSourceSyncUp(timeTick uint64) {
 	}
 	switchTick := b.switchTimeTick
 	if switchTick == 0 {
+		// During Prewarming (switchTimeTick == 0), keep P_source's SyncUp tick
+		// isolated in sourceReached instead of writing it into visibleTimeTick /
+		// reg.drainedTo (which live in P_target's post-switch clock domain).
+		// Only advance progress to the latest actual buffered entry tick so
+		// prewarm WaitCatchup completes without ever advancing past a future
+		// T_switch and silently dropping post-switch T_i deletes.
+		frontier := b.retentionStart.Load()
+		if len(b.entries) > 0 {
+			frontier = max(frontier, b.entries[len(b.entries)-1].GetTimeTick())
+		}
+		if frontier > b.visibleTimeTick.Load() {
+			b.visibleTimeTick.Store(frontier)
+		}
+		b.syncUp.Store(true)
+		for _, reg := range b.live {
+			reg.publishProgress(frontier)
+		}
+		for _, reg := range b.pending {
+			b.scheduleDrainLocked(reg)
+		}
 		b.mu.Unlock()
-		b.onSyncUp(timeTick)
 		return
 	}
 	capped := min(timeTick, switchTick)
