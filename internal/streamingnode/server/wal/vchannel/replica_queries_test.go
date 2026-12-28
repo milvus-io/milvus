@@ -116,6 +116,92 @@ func TestReplicaViewReplaysUpsertRowsAfterSegmentCheckpoint(t *testing.T) {
 	require.Equal(t, tail[1:], view.SegmentSnapshot.Segments[0].Data.InsertMessages)
 }
 
+func TestReplicaViewRoutesInsertsFromHeaders(t *testing.T) {
+	// An illegal protobuf tag at the start of the body leaves the framed
+	// header and its trailing length intact. Rebuild to avoid cached bodies.
+	corrupt := func(m message.ImmutableMessage) message.ImmutableMessage {
+		wire := m.IntoImmutableMessageProto()
+		raw := message.NewImmutableMesasge(m.MessageID(), append([]byte{0}, wire.Payload...), wire.Properties)
+		require.NoError(t, message.ValidateMessageFrame(raw))
+		return raw
+	}
+	assignments := func(ids ...int64) []*message.PartitionSegmentAssignment {
+		var result []*message.PartitionSegmentAssignment
+		for _, id := range ids {
+			result = append(result, &message.PartitionSegmentAssignment{
+				PartitionId: 10, Rows: 1, SegmentAssignment: &message.SegmentAssignment{SegmentId: id},
+			})
+		}
+		return result
+	}
+	insert := func(tick uint64, ids ...int64) message.ImmutableMessage {
+		return corrupt(message.NewInsertMessageBuilderV2().WithVChannel("v1").
+			WithHeader(&message.InsertMessageHeaderV2{CollectionId: 1, Partitions: assignments(ids...)}).
+			WithBody(&message.InsertMessageBody{}).MustBuildMutable().WithTimeTick(tick).
+			WithLastConfirmedUseMessageID().IntoImmutableMessage(walimplstest.NewTestMessageID(int64(tick))))
+	}
+	upsert := func(tick uint64, ids ...int64) message.ImmutableMessage {
+		return corrupt(message.NewUpsertMessageBuilderV2().WithVChannel("v1").
+			WithHeader(&message.UpsertMessageHeader{CollectionId: 1, Partitions: assignments(ids...)}).
+			WithBody(&message.UpsertMessageBody{}).MustBuildMutable().WithTimeTick(tick).
+			WithLastConfirmedUseMessageID().IntoImmutableMessage(walimplstest.NewTestMessageID(int64(tick))))
+	}
+	v1 := corrupt(replicaInsert(31, 101))
+	v2 := insert(32, 102, 102, 103)
+	up := upsert(33, 101, 102, 999)
+	del := corrupt(message.NewDeleteMessageBuilderV1().WithVChannel("v1").
+		WithHeader(&message.DeleteMessageHeader{CollectionId: 1}).WithBody(&message.DeleteRequest{}).
+		MustBuildMutable().WithTimeTick(36).WithLastConfirmedUseMessageID().IntoImmutableMessage(walimplstest.NewTestMessageID(36)))
+
+	// Commit at 38 makes the insert at 35 visible after checkpoint 37.
+	sample := message.AsImmutableTxnMessage(replicaTxn(t))
+	txn, err := message.NewImmutableTxnMessageBuilder(message.MustAsImmutableBeginTxnMessageV2(sample.Begin())).
+		Add(insert(35, 101, 103, 104)).Add(del).Add(upsert(37, 101, 102, 105)).
+		Build(message.MustAsImmutableCommitTxnMessageV2(sample.Commit()))
+	require.NoError(t, err)
+	require.EqualValues(t, 38, txn.TimeTick())
+	segments := make(map[int64]*streamingpb.SegmentAssignmentMeta)
+	for id, checkpoint := range map[int64]uint64{101: 30, 102: 30, 103: 37, 104: 38, 105: 39, 106: 30} {
+		segments[id] = replicaTestSegment(id, 10, 0)
+		segments[id].CheckpointTimeTick = checkpoint
+	}
+	build := func(tail ...message.ImmutableMessage) (walview.VChannelWALView, error) {
+		return buildReplicaView(t.Context(), replicaCaptureMeta("v1", 1), NewVChannelViewFromMeta(restoreSchemaTestMeta()), segments, tail, 40)
+	}
+	view, err := build(v1, v2, up, txn)
+	require.NoError(t, err)
+	want := map[int64][]message.ImmutableMessage{
+		101: {v1, up, txn}, 102: {v2, up, txn}, 103: {txn},
+		104: nil, 105: nil, 106: nil,
+	}
+	require.Len(t, view.SegmentSnapshot.Segments, len(want))
+	for _, seg := range view.SegmentSnapshot.Segments {
+		expected := want[seg.SegmentID]
+		require.Len(t, seg.Data.InsertMessages, len(expected), "segment %d", seg.SegmentID)
+		for i, msg := range expected {
+			require.Same(t, msg, seg.Data.InsertMessages[i])
+		}
+		delete(want, seg.SegmentID)
+	}
+	require.Empty(t, want)
+
+	// Verify that row consumers would actually fail on the supplied bodies.
+	_, err = message.MustAsImmutableInsertMessageV1(v1).Body(t.Context())
+	require.ErrorIs(t, err, message.ErrMalformedBody)
+	_, err = message.MustAsImmutableInsertMessageV2(v2).Body(t.Context())
+	require.ErrorIs(t, err, message.ErrMalformedBody)
+	_, err = message.MustAsImmutableUpsertMessageV2(up).Body(t.Context())
+	require.ErrorIs(t, err, message.ErrMalformedBody)
+	_, err = message.MustAsImmutableDeleteMessageV1(del).Body(t.Context())
+	require.ErrorIs(t, err, message.ErrMalformedBody)
+
+	// The same type tag without the assembled transaction is invalid.
+	wire := txn.IntoImmutableMessageProto()
+	_, err = build(message.NewImmutableMesasge(txn.MessageID(), wire.Payload, wire.Properties))
+	require.ErrorIs(t, err, merr.ErrServiceInternal)
+	require.ErrorContains(t, err, "invalid txn WAL message")
+}
+
 func TestReplicaQueryPrefixIsMonotonic(t *testing.T) {
 	q := NewReplicaQueries(t.Context(), "p", replica.NewBuffer(10), 10)
 	defer q.Close()

@@ -697,9 +697,32 @@ func (q *ReplicaQueries) WaitForAssignments(ctx context.Context, vc string, requ
 	return nil
 }
 
+// Route by header while holding the event lock. Growing and IDF readers
+// select rows from the retained outer message when they consume the snapshot.
+func forEachInsertAssignment(msg message.ImmutableMessage, visit func(segmentID int64)) error {
+	visitMessage := func(inner message.ImmutableMessage) error {
+		_, assignments, ok := messageutil.AsInsertRowsReader(inner)
+		if !ok {
+			return nil
+		}
+		for _, assignment := range assignments {
+			visit(assignment.GetSegmentAssignment().GetSegmentId())
+		}
+		return nil
+	}
+	if msg.MessageType() != message.MessageTypeTxn {
+		return visitMessage(msg)
+	}
+	txn := message.AsImmutableTxnMessage(msg)
+	if txn == nil {
+		return merr.WrapErrServiceInternalMsg("invalid txn WAL message")
+	}
+	return txn.RangeOver(visitMessage)
+}
+
 // A nil segment map requests only schema history. Replay the same lifecycle
 // and schema DDL and enforce the same admission floor as a full capture.
-func buildReplicaView(ctx context.Context, meta *viewpb.QueryViewMeta, vc *VChannelView, segments map[int64]*streamingpb.SegmentAssignmentMeta, tail []message.ImmutableMessage, through uint64) (walview.VChannelWALView, error) {
+func buildReplicaView(_ context.Context, meta *viewpb.QueryViewMeta, vc *VChannelView, segments map[int64]*streamingpb.SegmentAssignmentMeta, tail []message.ImmutableMessage, through uint64) (walview.VChannelWALView, error) {
 	var empty walview.VChannelWALView
 	version := qviews.FromProtoDataVersion(meta.Version.DataVersion)
 	inserts := make(map[int64][]message.ImmutableMessage)
@@ -753,14 +776,13 @@ func buildReplicaView(ctx context.Context, meta *viewpb.QueryViewMeta, vc *VChan
 			if segments == nil {
 				continue
 			}
+			tick := msg.TimeTick() // All transaction bodies become visible at commit.
 			seen := make(map[int64]bool)
-			err := walview.ForEachSegmentInsertMessage(ctx, msg, 0, func(i walview.SegmentInsertMessage) error {
-				id := i.Assignment.GetSegmentAssignment().GetSegmentId()
-				if s := segments[id]; s != nil && i.TimeTick > s.CheckpointTimeTick && !seen[id] {
+			err := forEachInsertAssignment(msg, func(id int64) {
+				if s := segments[id]; s != nil && tick > s.CheckpointTimeTick && !seen[id] {
 					inserts[id] = append(inserts[id], msg)
 					seen[id] = true
 				}
-				return nil
 			})
 			if err != nil {
 				return empty, err
