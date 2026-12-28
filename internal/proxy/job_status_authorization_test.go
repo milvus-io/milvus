@@ -388,6 +388,40 @@ func TestRestoreSnapshotStateAuthorization(t *testing.T) {
 		}
 	})
 
+	t.Run("cluster_scoped_legacy_grants", func(t *testing.T) {
+		// A legacy All or Admin grant at database "*" starts a restore into
+		// another database, so it must also reach the job.
+		for _, legacy := range []commonpb.ObjectPrivilege{commonpb.ObjectPrivilege_PrivilegeAll, commonpb.ObjectPrivilege_PrivilegeGroupAdmin} {
+			coord.grant(t, statusAuthzGrant{"", "", legacy})
+			_, err := PrivilegeInterceptor(userContext("reader"), &milvuspb.RestoreSnapshotRequest{
+				DbName: "tenant_b", CollectionName: "records", TargetDbName: "tenant_d", TargetCollectionName: "copy", Name: "nightly",
+			})
+			require.NoError(t, err, legacy.String())
+			for _, jobID := range []int64{7, 8, 9, 10} {
+				resp := get("reader", jobID)
+				require.NoError(t, merr.Error(resp.GetStatus()), "%s: job %d", legacy, jobID)
+				assert.Equal(t, jobID, resp.GetInfo().GetJobId())
+			}
+			assert.Equal(t, "restored", get("reader", 7).GetInfo().GetCollectionName(), legacy.String())
+		}
+		// Grants that do not start such a restore do not reach the job either:
+		// All on another database, and every cluster-level privilege.
+		for _, g := range []struct{ db, privilege string }{
+			{"tenant_a", commonpb.ObjectPrivilege_PrivilegeAll.String()},
+			{util.AnyWord, util.AnyWord},
+		} {
+			coord.policies = []string{funcutil.PolicyForPrivilege("metadata_reader", commonpb.ObjectType_Global.String(), util.AnyWord, g.privilege, g.db)}
+			require.NoError(t, privilege.InitPrivilegeCache(context.Background(), coord))
+			_, err := PrivilegeInterceptor(userContext("reader"), &milvuspb.RestoreSnapshotRequest{
+				DbName: "tenant_b", CollectionName: "records", TargetDbName: "tenant_d", TargetCollectionName: "copy", Name: "nightly",
+			})
+			require.Error(t, err, "%v", g)
+			for _, jobID := range []int64{7, 9, 10} {
+				assert.ErrorIs(t, merr.Error(get("reader", jobID).GetStatus()), merr.ErrPrivilegeNotPermitted, "%v: job %d", g, jobID)
+			}
+		}
+	})
+
 	t.Run("target_renamed", func(t *testing.T) {
 		// The metadata cache still names the target as it was before a
 		// rename; the caller is authorized on the new name only.
@@ -490,7 +524,9 @@ func TestRefreshExternalCollectionJobAuthorization(t *testing.T) {
 		assert.Equal(t, []int64{11}, jobIDs(named))
 		// The same name in another database does not authorize this one.
 		coord.grant(t, statusAuthzGrant{"tenant_a", "records", refresh})
-		assert.Empty(t, list("reader", "tenant_a", "").GetJobs())
+		others := list("reader", "tenant_a", "")
+		require.NoError(t, merr.Error(others.GetStatus()))
+		assert.Empty(t, others.GetJobs())
 		assert.ErrorIs(t, merr.Error(progress("reader", 11).GetStatus()), merr.ErrPrivilegeNotPermitted)
 		assert.ErrorIs(t, merr.Error(list("reader", "tenant_b", "records").GetStatus()), merr.ErrPrivilegeNotPermitted)
 	})
@@ -507,13 +543,15 @@ func TestRefreshExternalCollectionJobAuthorization(t *testing.T) {
 			{"all_collections", []statusAuthzGrant{{"*", "*", refresh}}, []int64{11, 12, 13}},
 			// A legacy All grant is not the instance-wide grant, as for
 			// import jobs.
-			{"all_collections_legacy_all", []statusAuthzGrant{{"*", "*", commonpb.ObjectPrivilege_PrivilegeAll}}, nil},
+			{"cluster_legacy_all", []statusAuthzGrant{{"", "", commonpb.ObjectPrivilege_PrivilegeAll}}, nil},
 			{"database_wide", []statusAuthzGrant{{"tenant_b", "*", refresh}}, []int64{11}},
 			{"all_collections_other_privilege", []statusAuthzGrant{{"*", "*", commonpb.ObjectPrivilege_PrivilegeQuery}}, nil},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				coord.grant(t, tc.grants...)
-				assert.Equal(t, tc.visible, jobIDs(list("reader", "tenant_a", "")))
+				listed := list("reader", "tenant_a", "")
+				require.NoError(t, merr.Error(listed.GetStatus()))
+				assert.Equal(t, tc.visible, jobIDs(listed))
 				for _, jobID := range []int64{11, 12, 13} {
 					got := progress("reader", jobID)
 					if slices.Contains(tc.visible, jobID) {
@@ -593,7 +631,10 @@ func TestCompactionStateAuthorization(t *testing.T) {
 			coord.grant(t, tc.grants...)
 			unknownState := state(tc.user, 404)
 			unknownPlans := plans(tc.user, &milvuspb.GetCompactionPlansRequest{CompactionID: 404})
-			require.NoError(t, merr.Error(unknownState.GetStatus()))
+			// An error, so that a client waiting for the compaction to complete
+			// stops: UndefiedState would keep it polling.
+			assert.ErrorIs(t, merr.Error(unknownState.GetStatus()), merr.ErrPrivilegeNotPermitted)
+			assert.ErrorIs(t, merr.Error(unknownPlans.GetStatus()), merr.ErrPrivilegeNotPermitted)
 			for _, id := range tc.hidden {
 				assert.True(t, proto.Equal(state(tc.user, id), unknownState), "%s: compaction %d", tc.user, id)
 				assert.True(t, proto.Equal(plans(tc.user, &milvuspb.GetCompactionPlansRequest{CompactionID: id}), unknownPlans), "%s: compaction %d", tc.user, id)
@@ -608,6 +649,23 @@ func TestCompactionStateAuthorization(t *testing.T) {
 		assert.Equal(t, int64(1), resp.GetExecutingPlanNo())
 		withPlans := plans("reader", &milvuspb.GetCompactionPlansRequest{CompactionID: 5})
 		assert.Len(t, withPlans.GetMergeInfos(), 2)
+	})
+
+	t.Run("by_id_lost_while_waiting", func(t *testing.T) {
+		// The caller that started compaction 5 polls it, and its collection is
+		// dropped, or renamed without its grants, before it completes.
+		defer func() { coord.collections[41] = statusAuthzCollection{db: "tenant_b", name: "records"} }()
+		coord.grant(t, statusAuthzGrant{"tenant_b", "records", compact})
+		for _, change := range []func(){
+			func() { delete(coord.collections, 41) },
+			func() { coord.collections[41] = statusAuthzCollection{db: "tenant_b", name: "renamed"} },
+		} {
+			coord.collections[41] = statusAuthzCollection{db: "tenant_b", name: "records"}
+			require.NoError(t, merr.Error(state("reader", 5).GetStatus()))
+			change()
+			assert.ErrorIs(t, merr.Error(state("reader", 5).GetStatus()), merr.ErrPrivilegeNotPermitted)
+			assert.ErrorIs(t, merr.Error(plans("reader", &milvuspb.GetCompactionPlansRequest{CompactionID: 5}).GetStatus()), merr.ErrPrivilegeNotPermitted)
+		}
 	})
 
 	t.Run("by_id_without_tasks", func(t *testing.T) {
@@ -636,6 +694,13 @@ func TestCompactionStateAuthorization(t *testing.T) {
 		resp, err := node.GetCompactionStateWithPlans(ctx, &milvuspb.GetCompactionPlansRequest{CollectionName: "records"})
 		require.NoError(t, err)
 		assert.Len(t, resp.GetMergeInfos(), 2)
+
+		// A collection without compactions is an empty answer, not a denial.
+		coord.grant(t, statusAuthzGrant{"tenant_b", "restored", compact})
+		none := plans("reader", &milvuspb.GetCompactionPlansRequest{DbName: "tenant_b", CollectionName: "restored"})
+		require.NoError(t, merr.Error(none.GetStatus()))
+		assert.Equal(t, commonpb.CompactionState_UndefiedState, none.GetState())
+		assert.Empty(t, none.GetMergeInfos())
 	})
 
 	t.Run("unrestricted_callers", func(t *testing.T) {
@@ -654,6 +719,11 @@ func TestCompactionStateAuthorization(t *testing.T) {
 				assert.Equal(t, want[id], counts(state(user, id)), "%s: compaction %d", user, id)
 				assert.Equal(t, before, coord.planLookups, "%s: compaction %d", user, id)
 			}
+			// Such a caller learns nothing from absence and keeps DataCoord's answer.
+			require.NoError(t, merr.Error(state(user, 404).GetStatus()), user)
+			unknown := plans(user, &milvuspb.GetCompactionPlansRequest{CompactionID: 404})
+			require.NoError(t, merr.Error(unknown.GetStatus()), user)
+			assert.Equal(t, commonpb.CompactionState_UndefiedState, unknown.GetState(), user)
 		}
 		coord.grant(t)
 		check(util.UserRoot)
@@ -758,11 +828,39 @@ func TestCompactionStateAuthorization(t *testing.T) {
 		})
 
 		coord.grant(t, statusAuthzGrant{"tenant_b", "records", compact})
-		for _, user := range []string{"no_roles", "reader"} {
-			unknown := state(user, 404)
-			for _, id := range []int64{12, 13, 14, 15, 16} {
-				install()
-				assert.True(t, proto.Equal(state(user, id), unknown), "%s: compaction %d: %v", user, id, state(user, id))
+		noState := &milvuspb.GetCompactionStateResponse{Status: merr.Success(), State: commonpb.CompactionState_UndefiedState}
+		for _, tc := range []struct {
+			user    string
+			id      int64
+			err     error
+			settled bool // whether the next poll reports the tasks that remain
+		}{
+			{"no_roles", 12, merr.ErrPrivilegeNotPermitted, false},
+			{"no_roles", 13, merr.ErrPrivilegeNotPermitted, false},
+			{"no_roles", 14, merr.ErrPrivilegeNotPermitted, false},
+			{"no_roles", 15, merr.ErrPrivilegeNotPermitted, false},
+			{"no_roles", 16, merr.ErrServiceUnavailable, false},
+			{"reader", 12, merr.ErrPrivilegeNotPermitted, false},
+			{"reader", 14, merr.ErrPrivilegeNotPermitted, false},
+			{"reader", 16, merr.ErrServiceUnavailable, false},
+			// The caller may see what remains, so a client that waits for the
+			// compaction must go on rather than fail.
+			{"reader", 13, nil, true},
+			{"reader", 15, nil, true},
+		} {
+			install()
+			got := state(tc.user, tc.id)
+			if tc.err != nil {
+				assert.ErrorIs(t, merr.Error(got.GetStatus()), tc.err, "%s: compaction %d", tc.user, tc.id)
+				assert.Zero(t, got.GetCompletedPlanNo()+got.GetFailedPlanNo()+got.GetTimeoutPlanNo(), "%s: compaction %d", tc.user, tc.id)
+				continue
+			}
+			assert.True(t, proto.Equal(got, noState), "%s: compaction %d: %v", tc.user, tc.id, got)
+			if tc.settled {
+				next := state(tc.user, tc.id)
+				require.NoError(t, merr.Error(next.GetStatus()))
+				assert.Equal(t, commonpb.CompactionState_Completed, next.GetState())
+				assert.Equal(t, int64(1), next.GetCompletedPlanNo())
 			}
 		}
 	})

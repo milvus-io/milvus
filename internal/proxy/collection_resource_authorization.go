@@ -107,14 +107,15 @@ func (r *collectionResource) permits(subject rbacSubject, privilege string) (boo
 	return false, nil
 }
 
-// permitsCluster reports whether subject holds a cluster-level privilege,
-// evaluated the way PrivilegeInterceptor evaluates cluster-level annotations.
-func (s rbacSubject) permitsCluster(privilege string) (bool, error) {
+// permitsCluster reports whether subject holds privilege on every object of
+// objectType at database "*", where PrivilegeInterceptor evaluates cluster-level
+// privileges and operations that span databases.
+func (s rbacSubject) permitsCluster(objectType commonpb.ObjectType, privilege string) (bool, error) {
 	if s.bypass {
 		return true, nil
 	}
 	for _, role := range s.roleNames {
-		allowed, err := isRolePermitted(role, util.AnyWord, commonpb.ObjectType_Global.String(), util.AnyWord, privilege)
+		allowed, err := isRolePermitted(role, util.AnyWord, objectType.String(), util.AnyWord, privilege)
 		if err != nil {
 			return false, err
 		}

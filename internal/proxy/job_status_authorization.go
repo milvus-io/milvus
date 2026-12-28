@@ -60,10 +60,12 @@ func restoreJobDenied() error {
 // authorizeRestoreSnapshotJob lets the caller see a restore job when they may
 // do any of what starts or completes one: RestoreSnapshot on the target
 // collection, RestoreSnapshot on the source collection (what RestoreSnapshot
-// itself is authorized on; the target is created by the job), or, for a job
-// restored from an external snapshot, the global RestoreExternalSnapshot.
+// itself is authorized on; the target is created by the job), RestoreSnapshot
+// at database "*" (what a restore into another database is authorized on), or,
+// for a job restored from an external snapshot, the global
+// RestoreExternalSnapshot.
 // targetVisible reports whether the caller may also see which collection the
-// job restores into: only a caller authorized on the target may. target is
+// job restores into: only a caller authorized on the target or at database "*" may. target is
 // that collection as resolved for the check, nil for a caller that is not
 // checked per object.
 func (node *Proxy) authorizeRestoreSnapshotJob(ctx context.Context, info *datapb.RestoreSnapshotInfo) (targetVisible bool, target *collectionResource, err error) {
@@ -78,6 +80,12 @@ func (node *Proxy) authorizeRestoreSnapshotJob(ctx context.Context, info *datapb
 	if info == nil {
 		return false, nil, restoreJobDenied()
 	}
+	// A restore into another database is authorized at database "*", where the
+	// legacy cluster-wide All and Admin grants count too. They match no
+	// collection of a named database, so the checks below would miss them.
+	if allowed, err := subject.permitsCluster(commonpb.ObjectType_Collection, restore); err != nil || allowed {
+		return allowed, nil, err
+	}
 	if targetID := info.GetCollectionId(); targetID > 0 {
 		resource, allowed, err := node.authorizeCollectionID(ctx, targetID, subject, restore, "restore snapshot job")
 		if err != nil || allowed {
@@ -85,7 +93,7 @@ func (node *Proxy) authorizeRestoreSnapshotJob(ctx context.Context, info *datapb
 		}
 	}
 	if info.GetExternal() {
-		allowed, err := subject.permitsCluster(commonpb.ObjectPrivilege_PrivilegeRestoreExternalSnapshot.String())
+		allowed, err := subject.permitsCluster(commonpb.ObjectType_Global, commonpb.ObjectPrivilege_PrivilegeRestoreExternalSnapshot.String())
 		if err != nil || allowed {
 			return false, nil, err
 		}
@@ -140,13 +148,11 @@ func (a *refreshJobAuthorizer) permits(ctx context.Context, job *datapb.External
 	return allowed, nil
 }
 
-// compactionNotVisible is what DataCoord reports for a compaction ID it has no
-// tasks or target for.
-func compactionNotVisible() *milvuspb.GetCompactionPlansResponse {
-	return &milvuspb.GetCompactionPlansResponse{
-		Status: merr.Success(),
-		State:  commonpb.CompactionState_UndefiedState,
-	}
+func compactionDenied() error {
+	// Do not reveal whether a compaction exists or the database/collection that owns it.
+	// It reaches the owner of a compaction too, once its collection was dropped
+	// or its tasks were cleaned up.
+	return merr.WrapErrPrivilegeNotPermitted("compaction does not exist or is not accessible")
 }
 
 // compactionSubject is the caller to authorize for compaction status. A
@@ -155,19 +161,26 @@ func compactionSubject(ctx context.Context) (rbacSubject, error) {
 	return resourceSubject(ctx, commonpb.ObjectPrivilege_PrivilegeCompaction.String())
 }
 
-// compactionPlansVisible reports whether subject may see the tasks a
-// compaction ID selected: the caller needs Compaction, the privilege that
-// starts a manual compaction, on every collection the tasks belong to. A
-// compaction the caller may not see is presented as an unknown compaction ID,
-// the answer DataCoord gives for an ID it has nothing for, so that a caller
-// cannot tell the two apart. This is a filter rather than an error because
-// DataCoord does not reject unknown IDs: -1 (a manual compaction that planned
-// nothing) and a manual rewrite target, before its tasks are generated or
-// after they are cleaned up, are polled through IDs with no tasks. Such an
-// answer carries a state and no task, and is returned as is.
-func (node *Proxy) compactionPlansVisible(ctx context.Context, subject rbacSubject, plans *milvuspb.GetCompactionPlansResponse) (bool, error) {
+// authorizeCompactionID lets subject see what a compaction ID selected. An ID
+// DataCoord has nothing for is denied like a compaction outside the caller's
+// grants. The denial is an error, not the UndefiedState DataCoord reports for
+// an unknown ID: clients wait for a compaction by polling until it completes,
+// so a caller that lost access to it, for one because its collection was
+// dropped, would never stop waiting. An ID that has a state but no tasks is
+// returned as is: -1 (a manual compaction that planned nothing), or a manual
+// rewrite target before its tasks are generated or after they are cleaned up.
+func (node *Proxy) authorizeCompactionID(ctx context.Context, subject rbacSubject, plans *milvuspb.GetCompactionPlansResponse) error {
+	if !subject.bypass && len(plans.GetMergeInfos()) == 0 && plans.GetState() == commonpb.CompactionState_UndefiedState {
+		return compactionDenied()
+	}
+	return node.authorizeCompactionPlans(ctx, subject, plans)
+}
+
+// authorizeCompactionPlans requires Compaction, the privilege that starts a
+// manual compaction, on every collection the tasks belong to.
+func (node *Proxy) authorizeCompactionPlans(ctx context.Context, subject rbacSubject, plans *milvuspb.GetCompactionPlansResponse) error {
 	if subject.bypass {
-		return true, nil
+		return nil
 	}
 	checked := make(map[int64]struct{})
 	for _, info := range plans.GetMergeInfos() {
@@ -178,9 +191,12 @@ func (node *Proxy) compactionPlansVisible(ctx context.Context, subject rbacSubje
 		checked[collectionID] = struct{}{}
 		_, allowed, err := node.authorizeCollectionID(ctx, collectionID, subject,
 			commonpb.ObjectPrivilege_PrivilegeCompaction.String(), "compaction")
-		if err != nil || !allowed {
-			return false, err
+		if err != nil {
+			return err
+		}
+		if !allowed {
+			return compactionDenied()
 		}
 	}
-	return true, nil
+	return nil
 }
