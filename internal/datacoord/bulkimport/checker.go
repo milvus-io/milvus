@@ -751,9 +751,9 @@ func unusedImportSegments(ctx context.Context, mt *meta.Meta, tasks []ImportTask
 				continue
 			}
 			if rows := segment.GetNumOfRows(); rows > 0 {
-				return nil, merr.WrapErrImportFailed(fmt.Sprintf(
+				return nil, merr.WrapErrImportSysFailedMsg(
 					"segment %d of completed import task %d reported %d rows but its result was not accepted",
-					id, task.GetTaskID(), rows))
+					id, task.GetTaskID(), rows)
 			}
 			unused = append(unused, id)
 		}

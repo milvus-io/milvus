@@ -28,6 +28,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/importutilv2"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
 // segmentWriteFailingCatalog fails the writes of segment records on demand.
@@ -147,6 +148,11 @@ func TestCheckImportingJobDropsUnusedSegments(t *testing.T) {
 		mt.Segments.SetSegment(unused, segment(unused, commonpb.SegmentState_Importing, 0, datapb.SegmentLevel_L1))
 		mt.Segments.SetSegment(other, segment(other, commonpb.SegmentState_Importing, 3, datapb.SegmentLevel_L1))
 		addTask(t, imports, 1, datapb.ImportTaskStateV2_Completed, datapb.ImportTaskSourceV2_Request, written, unused, other)
+
+		// A server-side inconsistency, not a problem with the imported data.
+		_, err := unusedImportSegments(t.Context(), mt, imports.GetTaskByJob(t.Context(), 1))
+		require.ErrorIs(t, err, merr.ErrImportSysFailed)
+		require.NotErrorIs(t, err, merr.ErrImportFailed)
 
 		tick()
 		got := imports.GetJob(t.Context(), 1)
