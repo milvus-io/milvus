@@ -38,6 +38,31 @@ namespace {
 constexpr size_t kRingEntries = 128;
 constexpr size_t kDefaultMaxInflight = 64;
 std::atomic<size_t> max_inflight{kDefaultMaxInflight};
+
+// Each suspended frame owns exactly one completion. Restrict the interface
+// to ordinary descriptors and independent, single-shot operations.
+bool
+SupportsEntry(const io_uring_sqe& sqe) noexcept {
+    if (sqe.flags || sqe.file_index || sqe.personality)
+        return false;
+    switch (sqe.opcode) {
+        case IORING_OP_OPENAT:
+        case IORING_OP_READ:
+        case IORING_OP_WRITE:
+        case IORING_OP_FSYNC:
+            return true;
+        case IORING_OP_CLOSE:
+            return !sqe.off && !sqe.addr && !sqe.len && !sqe.rw_flags &&
+                   !sqe.buf_index && !sqe.ioprio && !sqe.addr3 &&
+                   !sqe.attr_type_mask;
+        case IORING_OP_POLL_ADD:
+            return sqe.len == 0;
+        case IORING_OP_NOP:
+            return sqe.nop_flags == 0;
+        default:
+            return false;
+    }
+}
 }  // namespace
 
 void
@@ -418,6 +443,8 @@ IoUringExecutor::Submit(io_uring_sqe sqe,
         token, co_await folly::coro::co_current_cancellation_token);
     if (token.isCancellationRequested())
         co_return Result{-ECANCELED, false};
+    if (!SupportsEntry(sqe))
+        co_return Result{-EINVAL, false};
     Impl::Request request{sqe, token, order};
     folly::CancellationCallback on_cancel(token,
                                           [this] { impl_->CancelWaiters(); });

@@ -48,14 +48,15 @@ class IoUringExecutor {
 
     struct Result {
         int value;
-        // A close completion consumes the fd even on error. Rejection does not.
+        // True for a kernel completion, including errors. This alone cannot
+        // establish whether a close removed the descriptor.
         bool received_cqe;
     };
 
     /** @brief Submit one operation and return its result, including negative errno.
-     * The SQE is copied; user_data is reserved for completion tracking. Only
-     * independent, single-completion operations are supported (no linking,
-     * multishot or CQE suppression). Referenced buffers/fds remain caller-owned
+     * Start with a zero-initialized SQE. Leave flags clear and user_data to
+     * the executor. Unsupported entries return {-EINVAL, false} before
+     * enqueueing. Referenced buffers and fds remain caller-owned
      * and must survive until completion. Cancellation before submission returns
      * {-ECANCELED, false}. Submitted requests return the kernel result.
      */

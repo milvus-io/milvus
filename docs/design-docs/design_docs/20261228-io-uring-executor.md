@@ -4,8 +4,10 @@
 thread. Callers provide one independent operation per request and keep its
 buffers and descriptor alive until the task completes. The executor uses
 `user_data` to match completions to suspended tasks. Each operation must
-produce exactly one completion. Linked, multishot and completion-suppressed
-operations are unsupported.
+produce exactly one completion. Start with a zero-initialized submission
+entry and leave its SQE flags clear. The executor accepts openat, read,
+write, fsync, close, single-shot poll and nop. It rejects unsupported
+entries before enqueueing.
 
 The executor checks kernel support for open, write, sync and close during
 initialization. A failed initialization leaves cleanup to the destructor.
@@ -51,5 +53,7 @@ submits only the remaining entries. A terminal submission error stops new
 work, drains accepted operations and tears down the ring before releasing
 the unaccepted entries. Future requests on that executor fail with the same
 error. An error in an individual completion affects only that operation.
-The result distinguishes a kernel completion from a rejection because even
-a failed close completion can consume a file descriptor.
+The `received_cqe` flag identifies a kernel completion. A malformed close
+can fail before removing the descriptor, while a flush error can occur
+after removal. The executor rejects malformed close entries locally so
+the caller retains the descriptor in that case.

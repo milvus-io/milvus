@@ -22,6 +22,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cstdio>
+#include <fcntl.h>
 #include <functional>
 #include <future>
 #include <poll.h>
@@ -88,6 +89,44 @@ TEST_F(IoUringExecutorTest, CompletionErrorsDoNotStopTheRing) {
     io_uring_prep_read(&sqe, fd, read.data(), read.size(), 0);
     EXPECT_EQ(blockingWait(ring.Submit(sqe, {})).value, read.size());
     EXPECT_EQ(read, bytes);
+}
+
+TEST_F(IoUringExecutorTest, RejectsUnsupportedEntriesBeforeSubmission) {
+    submit = [](io_uring*) {
+        ADD_FAILURE() << "invalid request reached the kernel submission path";
+        return -EIO;
+    };
+    auto rejected = [&](io_uring_sqe sqe) {
+        const auto result = blockingWait(ring.Submit(sqe, {}));
+        EXPECT_EQ(result.value, -EINVAL);
+        EXPECT_FALSE(result.received_cqe);
+    };
+    io_uring_sqe sqe{};
+    io_uring_prep_nop(&sqe);
+    sqe.flags = IOSQE_CQE_SKIP_SUCCESS;
+    rejected(sqe);
+    sqe.flags = IOSQE_IO_LINK;
+    rejected(sqe);
+    sqe = {};
+    io_uring_prep_poll_multishot(&sqe, 0, POLLIN);
+    rejected(sqe);
+    sqe = {};
+    sqe.opcode = IORING_OP_READ_MULTISHOT;
+    rejected(sqe);
+
+    auto* file = std::tmpfile();
+    ASSERT_NE(file, nullptr);
+    SCOPE_EXIT {
+        std::fclose(file);
+    };
+    sqe = {};
+    io_uring_prep_close(&sqe, fileno(file));
+    sqe.len = 1;
+    rejected(sqe);
+    sqe.len = 0;
+    sqe.file_index = 1;
+    rejected(sqe);
+    EXPECT_NE(fcntl(fileno(file), F_GETFD), -1);
 }
 
 TEST_F(IoUringExecutorTest, CancellationBeforeSubmission) {
