@@ -53,6 +53,7 @@ type ModuleConfig struct {
 	L0MaterializeBytes uint64
 	OnCleanup          func(*VChannelRecoveryModule)
 	OnL0Materialized   func(uint64)
+	OnFatal            func(error)
 }
 
 // VChannelRecoveryModule owns all recovery_storage state for one vchannel.
@@ -200,6 +201,7 @@ func newModule(config ModuleConfig, adoptVChannelMeta bool) (*VChannelRecoveryMo
 		Materializer:         config.L0Materializer,
 		Runtime:              config.Runtime,
 		OnMaterialized:       module.markL0Materialized,
+		OnFatal:              config.OnFatal,
 	})
 	module.l0Materializer.SyncMaterializeUpperBound(module.nextL0UpperBoundLocked())
 	module.initializeDataViewRetentionLocked()

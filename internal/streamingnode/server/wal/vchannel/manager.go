@@ -55,6 +55,7 @@ type PChannelManagerConfig struct {
 	L0Materializer     l0materializer.Materializer
 	L0MaterializeRows  uint64
 	L0MaterializeBytes uint64
+	OnFatal            func(error)
 }
 
 // PChannelRecoveryManager owns all vchannel recovery modules on one pchannel.
@@ -394,6 +395,7 @@ func (m *PChannelRecoveryManager) newModule(vchannel string, createdAt uint64) (
 		L0Materializer:             m.config.L0Materializer,
 		L0MaterializeRows:          m.config.L0MaterializeRows,
 		L0MaterializeBytes:         m.config.L0MaterializeBytes,
+		OnFatal:                    m.config.OnFatal,
 		OnCleanup:                  m.removeModule,
 		OnL0Materialized: func(through uint64) {
 			if m.config.SummaryManager != nil {

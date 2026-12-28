@@ -18,6 +18,7 @@ package l0materializer
 
 import (
 	"context"
+	"io"
 	"math"
 	"testing"
 	"time"
@@ -520,19 +521,33 @@ func TestTerminalMaterializationStopsScheduler(t *testing.T) {
 		batch   walsummary.TransformBatch
 		readErr error
 		want    error
+		probe   bool
 	}{
-		{"retired history", walsummary.TransformBatch{FastForwardTimeTick: 50, CoveredThrough: 100}, nil, merr.ErrDataIntegrity},
-		{"corrupt chunk", walsummary.TransformBatch{}, merr.Wrap(walsummary.ErrStoreCorrupted, "read chunk"), walsummary.ErrStoreCorrupted},
+		{name: "retired history", batch: walsummary.TransformBatch{FastForwardTimeTick: 50, CoveredThrough: 100}, want: merr.ErrDataIntegrity},
+		{name: "corrupt chunk", readErr: merr.Wrap(walsummary.ErrStoreCorrupted, "read chunk"), want: walsummary.ErrStoreCorrupted},
+		{name: "missing chunk", readErr: merr.Wrap(merr.ErrIoKeyNotFound, "read chunk"), want: merr.ErrIoKeyNotFound},
+		{name: "missing chunk during probe", readErr: merr.ErrIoKeyNotFound, want: merr.ErrIoKeyNotFound, probe: true},
+		{name: "truncated chunk", readErr: io.ErrUnexpectedEOF, want: io.ErrUnexpectedEOF},
+		{name: "truncated chunk during probe", readErr: io.ErrUnexpectedEOF, want: io.ErrUnexpectedEOF, probe: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			read := mockey.Mock((*walsummary.Manager).ReadTransform).Return(tc.batch, tc.readErr).Build()
 			defer read.UnPatch()
 			scheduler := nodescheduler.New(1)
 			defer scheduler.Close()
-			m := New(Config{VChannel: "v1", Reader: walsummary.NewManager(walsummary.ManagerConfig{}), Runtime: moduleapi.Runtime{Scheduler: scheduler}})
 			tracker := messageack.NewTracker(utility.WALCheckpoint{TimeTick: 10}, nil, nil)
 			first := tracker.Track(flushMessage(100))
 			second := tracker.Track(flushMessage(120))
+			var reported []error
+			var poisonedBeforeReport bool
+			m := New(Config{
+				VChannel: "v1", Reader: walsummary.NewManager(walsummary.ManagerConfig{}),
+				Runtime: moduleapi.Runtime{Scheduler: scheduler},
+				OnFatal: func(err error) {
+					poisonedBeforeReport = first.IsPoisoned() && second.IsPoisoned()
+					reported = append(reported, err)
+				},
+			})
 			for _, owner := range []message.OwnedImmutableMessage{first, second} {
 				handle := owner.Clone()
 				m.RequestFlush(handle)
@@ -549,11 +564,19 @@ func TestTerminalMaterializationStopsScheduler(t *testing.T) {
 					}
 				}
 			})
+			if tc.probe {
+				// Probe an uncertain prefix while both Flush requests wait on L1.
+				m.SetMaterializeUpperBound(90)
+				defer mockey.Mock((*walsummary.Manager).TransformStats).Return(walsummary.TransformStats{
+					UpperBytes: m.materializeMaxBytes, LastTimeTick: 80,
+				}).Build().UnPatch()
+			}
 			m.mu.Lock()
 			m.requestedThrough = 120
 			task := m.scheduleLocked()
 			m.mu.Unlock()
 			require.NotNil(t, task)
+			require.Equal(t, tc.probe, task.capacity)
 			observed := &observedMaterializeTask{materializeTask: task}
 			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 			defer cancel()
@@ -563,10 +586,14 @@ func TestTerminalMaterializationStopsScheduler(t *testing.T) {
 			require.Equal(t, 1, observed.attempts)
 			require.Equal(t, 1, read.Times())
 			require.ErrorIs(t, observed.err, tc.want)
+			require.True(t, errors.Is(observed.err, tc.want))
 			require.ErrorIs(t, m.terminalErr, tc.want)
 			require.False(t, errors.Is(observed.err, nodescheduler.ErrDelay))
 			require.True(t, task.done.Load())
 			require.True(t, releasedOutsideLocks)
+			require.True(t, poisonedBeforeReport)
+			require.Len(t, reported, 1)
+			require.ErrorIs(t, reported[0], tc.want)
 			require.True(t, first.IsPoisoned())
 			require.True(t, second.IsPoisoned())
 			first.Release()
@@ -587,6 +614,7 @@ func TestTerminalMaterializationStopsScheduler(t *testing.T) {
 			require.Empty(t, m.pendingFlushes)
 			require.False(t, m.HasPendingMaterializeTask())
 			require.NoError(t, task.Execute(ctx))
+			require.Len(t, reported, 1)
 			require.Equal(t, 1, read.Times())
 			require.EqualValues(t, 10, tracker.CompletedPoint().TimeTick)
 		})
@@ -595,6 +623,7 @@ func TestTerminalMaterializationStopsScheduler(t *testing.T) {
 
 func TestCanceledMaterializationPreservesFlush(t *testing.T) {
 	m, tasks, batches := testMaterializer(t, 0)
+	m.onFatal = func(err error) { t.Fatalf("unexpected fatal error on cancellation: %v", err) }
 	m.materializeMaxBytes = 4096
 	observeDelete(t, m, 100)
 	tracker := messageack.NewTracker(utility.WALCheckpoint{}, nil, nil)
@@ -627,4 +656,79 @@ func TestCanceledMaterializationPreservesFlush(t *testing.T) {
 	require.Len(t, *batches, 1)
 	require.EqualValues(t, 120, tracker.CompletedPoint().TimeTick)
 	require.False(t, m.HasPendingMaterializeTask())
+}
+
+func TestTerminalMaterializationWithoutFlush(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		err     error
+		backlog bool
+	}{
+		{"capacity", merr.ErrDataIntegrity, false},
+		{"backlog", walsummary.ErrStoreCorrupted, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m, tasks, _ := testMaterializer(t, 0)
+			if tc.backlog {
+				m.materializeMaxBytes = 4096
+			}
+			var calls int
+			m.onFatal = func(err error) {
+				calls++
+				require.ErrorIs(t, err, tc.err)
+				require.True(t, m.materializeMu.TryLock())
+				m.materializeMu.Unlock()
+				require.True(t, m.mu.TryLock())
+				m.mu.Unlock()
+				require.Zero(t, m.MaterializedTimeTick())
+				require.False(t, m.HasPendingMaterializeTask())
+				owner := message.NewOwnedImmutableMessage(flushMessage(120), nil)
+				defer owner.Release()
+				handle := owner.Clone()
+				defer handle.Release()
+				m.RequestFlush(handle)
+				require.True(t, handle.IsPoisoned())
+			}
+			observeDelete(t, m, 100)
+			if tc.backlog {
+				require.Empty(t, *tasks)
+				m.RequestBacklogThrough(100)
+			}
+			require.Len(t, *tasks, 1)
+			require.Empty(t, m.pendingFlushes)
+			defer mockey.Mock((*walsummary.Manager).ReadTransform).Return(walsummary.TransformBatch{}, tc.err).Build().UnPatch()
+			err := (*tasks)[0].Execute(t.Context())
+			require.ErrorIs(t, err, tc.err)
+			require.False(t, errors.Is(err, nodescheduler.ErrDelay))
+			require.Equal(t, 1, calls)
+			observeDelete(t, m, 130)
+			m.RequestBacklogThrough(130)
+			require.Len(t, *tasks, 1)
+			require.NoError(t, (*tasks)[0].Execute(t.Context()))
+			require.Equal(t, 1, calls)
+			_, first := m.markTerminal(merr.ErrIoKeyNotFound)
+			require.False(t, first)
+			require.ErrorIs(t, m.terminalErr, tc.err)
+		})
+	}
+}
+
+func TestOutputUnexpectedEOFRetries(t *testing.T) {
+	outputErr := io.ErrUnexpectedEOF
+	m, tasks, batches := testMaterializer(t, 0, &outputErr)
+	m.onFatal = func(err error) { t.Fatalf("unexpected fatal write error: %v", err) }
+	m.materializeMaxBytes = 4096
+	observeDelete(t, m, 100)
+	tracker := messageack.NewTracker(utility.WALCheckpoint{}, nil, nil)
+	trackFlush(t, m, tracker, 120)
+	require.Len(t, *tasks, 1)
+	err := (*tasks)[0].Execute(t.Context())
+	require.True(t, errors.Is(err, nodescheduler.ErrDelay))
+	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+	require.NoError(t, m.terminalErr)
+	require.Zero(t, tracker.CompletedPoint().TimeTick)
+	outputErr = nil
+	require.NoError(t, (*tasks)[0].Execute(t.Context()))
+	require.Len(t, *batches, 2)
+	require.EqualValues(t, 120, tracker.CompletedPoint().TimeTick)
 }

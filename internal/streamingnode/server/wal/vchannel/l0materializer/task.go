@@ -48,9 +48,12 @@ func (t *materializeTask) Execute(ctx context.Context) error {
 		}
 		if isTerminalMaterializeError(err) {
 			t.done.Store(true)
-			flushes := m.markTerminal(err)
+			flushes, first := m.markTerminal(err)
 			m.materializeMu.Unlock()
 			poisonFlushHandles(ctx, m.vchannel, flushes, err)
+			if first && m.onFatal != nil {
+				m.onFatal(err)
+			}
 			return err
 		}
 		m.materializeMu.Unlock()

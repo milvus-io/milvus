@@ -20,6 +20,7 @@ package l0materializer
 
 import (
 	"context"
+	"io"
 	"math"
 	"sort"
 	"sync"
@@ -48,6 +49,8 @@ type Config struct {
 	// Invoked after successful output, outside the window lock and before the
 	// next batch. The owner mirrors this frontier into its dirty VChannelMeta.
 	OnMaterialized func(uint64)
+	// Report the first terminal failure even when no explicit Flush is waiting.
+	OnFatal func(error)
 }
 
 // L0Materializer keeps a constant-sized window (M,W] subject to L1 bound L.
@@ -72,6 +75,7 @@ type L0Materializer struct {
 	materializer          Materializer
 	runtime               moduleapi.Runtime
 	onMaterialized        func(uint64)
+	onFatal               func(error)
 	task                  *materializeTask
 	terminalErr           error
 }
@@ -88,7 +92,7 @@ func New(config Config) *L0Materializer {
 		requestedThrough: config.MaterializedTimeTick, materializeUpperBound: math.MaxUint64,
 		reader: config.Reader, materializer: config.Materializer,
 		materializeMaxRows: config.MaterializeMaxRows, materializeMaxBytes: config.MaterializeMaxBytes,
-		runtime: config.Runtime, onMaterialized: config.OnMaterialized,
+		runtime: config.Runtime, onMaterialized: config.OnMaterialized, onFatal: config.OnFatal,
 	}
 }
 
@@ -268,19 +272,38 @@ func (m *L0Materializer) submit(task *materializeTask) {
 	}
 }
 
+type terminalMaterializeError struct{ err error }
+
+func (e terminalMaterializeError) Error() string { return e.err.Error() }
+func (e terminalMaterializeError) Unwrap() error { return e.err }
+
+// Match Summary chunk reads. Unexpected EOF during output registration may
+// instead be a transient network failure, so only mark it at the reader.
+func classifySummaryReadError(err error) error {
+	if !merr.IsCanceledOrTimeout(err) && (errors.Is(err, io.ErrUnexpectedEOF) || isTerminalMaterializeError(err)) {
+		return terminalMaterializeError{err: err}
+	}
+	return err
+}
+
 func isTerminalMaterializeError(err error) bool {
-	return errors.Is(err, merr.ErrDataIntegrity) || errors.Is(err, walsummary.ErrStoreCorrupted)
+	var terminal terminalMaterializeError
+	return errors.As(err, &terminal) || errors.IsAny(err, merr.ErrDataIntegrity, walsummary.ErrStoreCorrupted) ||
+		merr.IsNonRetryableErr(err)
 }
 
 // Stop admission and detach the queued handles atomically with RequestFlush.
-func (m *L0Materializer) markTerminal(err error) []message.RetainedImmutableMessage {
+func (m *L0Materializer) markTerminal(err error) (handles []message.RetainedImmutableMessage, first bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.terminalErr = err
+	if m.terminalErr == nil {
+		m.terminalErr = err
+		first = true
+	}
 	m.task = nil
-	handles := m.pendingFlushes
+	handles = m.pendingFlushes
 	m.pendingFlushes = nil
-	return handles
+	return handles, first
 }
 
 // Finalizers can re-enter the owner. Release outside both materializer locks.
@@ -328,7 +351,7 @@ func (m *L0Materializer) materialize(ctx context.Context, target uint64, capacit
 	}
 	batch, err := m.reader.ReadTransform(ctx, m.vchannel, after, target, walsummary.ReadLimits{MaxRows: m.materializeMaxRows, MaxBytes: m.materializeMaxBytes})
 	if err != nil {
-		return err
+		return classifySummaryReadError(err)
 	}
 	if batch.FastForwardTimeTick > after {
 		return merr.WrapErrDataIntegrityMsg("L0 materialized position %d precedes summary fast-forward %d", after, batch.FastForwardTimeTick)
@@ -388,7 +411,7 @@ func (m *L0Materializer) checkCapacity(ctx context.Context, after, target uint64
 	}
 	batch, err := m.reader.ReadTransform(ctx, m.vchannel, after, target, walsummary.ReadLimits{MaxBytes: m.materializeMaxBytes})
 	if err != nil {
-		return false, err
+		return false, classifySummaryReadError(err)
 	}
 	if batch.FastForwardTimeTick > after {
 		return false, merr.WrapErrDataIntegrityMsg("L0 materialized position %d precedes summary fast-forward %d", after, batch.FastForwardTimeTick)

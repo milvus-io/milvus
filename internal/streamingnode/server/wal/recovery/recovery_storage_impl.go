@@ -405,6 +405,7 @@ func (r *recoveryStorageImpl) initRecoveryModules(
 		),
 		SummaryManager:     summaryManager,
 		L0Materializer:     l0Writer,
+		OnFatal:            r.fatalHandler("L0 materialization stopped"),
 		L0MaterializeRows:  uint64(paramtable.Get().StreamingCfg.FlushL0MaxRowNum.GetAsInt()),
 		L0MaterializeBytes: uint64(paramtable.Get().StreamingCfg.FlushL0MaxSize.GetAsSize()),
 	}
