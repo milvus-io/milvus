@@ -36,6 +36,8 @@
 #include "folly/coro/Collect.h"
 #include "folly/executors/InlineExecutor.h"
 #include "folly/executors/ManualExecutor.h"
+#include "folly/io/async/EventBaseManager.h"
+#include "folly/system/ThreadName.h"
 #include "gtest/gtest.h"
 
 namespace milvus::storage {
@@ -109,6 +111,20 @@ class IoUringExecutorTest : public ::testing::Test {
     inline static std::function<int(io_uring*)> submit;
     IoUringExecutor ring{[](io_uring* r) { return submit(r); }};
 };
+
+TEST_F(IoUringExecutorTest, SubmitsOnNamedEventBaseThread) {
+    const auto caller = std::this_thread::get_id();
+    submit = [&](io_uring* r) {
+        EXPECT_NE(std::this_thread::get_id(), caller);
+        EXPECT_EQ(folly::getCurrentThreadName().value_or(""), "MILVUS_URING");
+        auto* base = folly::EventBaseManager::get()->getExistingEventBase();
+        EXPECT_TRUE(base && base->isInEventBaseThread());
+        return io_uring_submit(r);
+    };
+    io_uring_sqe nop{};
+    io_uring_prep_nop(&nop);
+    EXPECT_EQ(blockingWait(ring.Submit(nop, {})).value, 0);
+}
 
 TEST_F(IoUringExecutorTest, CompletionErrorsDoNotStopTheRing) {
     io_uring_sqe sqe{};

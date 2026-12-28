@@ -26,7 +26,7 @@
 
 namespace milvus::storage {
 
-/** @brief Owns a native ring driven by a ScopedEventBaseThread.
+/** @brief Owns a native ring driven by a dedicated EventBase thread.
  * Callers must finish all Submit tasks before destroying the executor
  * outside the event thread.
  */

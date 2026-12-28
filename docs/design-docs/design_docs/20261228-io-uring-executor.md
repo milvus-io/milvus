@@ -1,7 +1,10 @@
 # Scheduling local file I/O with io_uring
 
 `IoUringExecutor` runs a 128-entry Linux ring on a dedicated Folly EventBase
-thread. Callers provide one independent operation per request and keep its
+thread named `MILVUS_URING`. The worker creates its EventBase after the
+thread starts and destroys it on that same thread during shutdown.
+
+Callers provide one independent operation per request and keep its
 buffers and descriptor alive until the task completes. The executor uses
 `user_data` to match completions to suspended tasks. Each operation must
 produce exactly one completion. Start with a zero-initialized submission

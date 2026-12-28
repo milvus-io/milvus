@@ -24,14 +24,20 @@
 #include <chrono>
 #include <coroutine>
 #include <cstring>
+#include <exception>
+#include <future>
+#include <latch>
 #include <system_error>
+#include <thread>
+#include <utility>
 #include <sys/eventfd.h>
 #include <unistd.h>
 #include "common/EasyAssert.h"
 #include <boost/intrusive/set.hpp>
 #include "folly/io/async/AsyncTimeout.h"
+#include "folly/io/async/EventBaseManager.h"
 #include "folly/io/async/EventHandler.h"
-#include "folly/io/async/ScopedEventBaseThread.h"
+#include "folly/system/ThreadName.h"
 
 namespace milvus::storage {
 
@@ -125,7 +131,7 @@ struct IoUringExecutor::Impl final : folly::EventHandler,
         void
         await_suspend(std::coroutine_handle<> continuation) const noexcept {
             request.continuation = continuation;
-            executor.worker->getEventBase()->runInEventBaseThread(
+            executor.event_base->runInEventBaseThread(
                 [&owner = executor, &req = request] { owner.Enqueue(&req); });
         }
 
@@ -137,7 +143,9 @@ struct IoUringExecutor::Impl final : folly::EventHandler,
     io_uring ring{};
     bool initialized{false};
     int completion_fd{-1};
-    std::unique_ptr<folly::ScopedEventBaseThread> worker;
+    std::thread worker;
+    folly::EventBase* event_base{nullptr};
+    std::latch stop_requested{1};
     // Waiters live in the suspended frames. Only the ring thread grants slots.
     using Queue = boost::intrusive::multiset<
         Request,
@@ -177,19 +185,20 @@ struct IoUringExecutor::Impl final : folly::EventHandler,
 
     // All tasks have finished; detach callbacks before stopping their EventBase.
     ~Impl() override {
-        if (worker) {
-            worker->getEventBase()->runInEventBaseThreadAndWait([this] {
+        if (event_base) {
+            event_base->runInEventBaseThreadAndWait([this] {
                 cancelLoopCallback();
                 unregisterHandler();
                 folly::EventHandler::detachEventBase();
                 cancelTimeout();
                 detachTimeoutManager();
-                CloseRing();
             });
-            worker.reset();
-        } else {
-            CloseRing();
+            event_base->terminateLoopSoon();
+            stop_requested.count_down();
         }
+        if (worker.joinable())
+            worker.join();
+        CloseRing();
         if (completion_fd >= 0)
             close(completion_fd);
     }
@@ -226,6 +235,22 @@ struct IoUringExecutor::Impl final : folly::EventHandler,
         return 0;
     }
 
+    void
+    Run(std::promise<void> ready) {
+        try {
+            folly::setThreadName("MILVUS_URING");
+            event_base = folly::EventBaseManager::get()->getEventBase();
+        } catch (...) {
+            ready.set_exception(std::current_exception());
+            return;
+        }
+        ready.set_value();
+        event_base->loopForever();
+        // The loop can exit before terminateLoopSoon() finishes using the base.
+        stop_requested.wait();
+        folly::EventBaseManager::get()->clearEventBase();
+    }
+
     int
     Init(int (*register_fn)(io_uring*, int)) {
         const int rc = OpenRing();
@@ -243,17 +268,19 @@ struct IoUringExecutor::Impl final : folly::EventHandler,
         if (registered < 0)
             return registered;
         try {
-            worker =
-                std::make_unique<folly::ScopedEventBaseThread>("MILVUS_URING");
+            std::promise<void> ready;
+            auto started = ready.get_future();
+            worker = std::thread(&Impl::Run, this, std::move(ready));
+            started.get();
         } catch (const std::system_error& error) {
             ThrowInfo(ErrorCode::FileWriteFailed,
                       "Cannot start io_uring EventBase: {}",
                       error.what());
         }
         bool attached = false;
-        worker->getEventBase()->runInEventBaseThreadAndWait([&] {
-            attachTimeoutManager(worker->getEventBase());
-            initHandler(worker->getEventBase(),
+        event_base->runInEventBaseThreadAndWait([&] {
+            attachTimeoutManager(event_base);
+            initHandler(event_base,
                         folly::NetworkSocket::fromFd(completion_fd));
             attached = registerHandler(READ | PERSIST);
         });
@@ -318,7 +345,7 @@ struct IoUringExecutor::Impl final : folly::EventHandler,
         if (!prepared &&
             inflight < max_inflight.load(std::memory_order_relaxed) &&
             !isLoopCallbackScheduled())
-            worker->getEventBase()->runInLoop(this);
+            event_base->runInLoop(this);
     }
 
     // A cancellation callback may race a CQE. Only the ring thread touches
@@ -327,7 +354,7 @@ struct IoUringExecutor::Impl final : folly::EventHandler,
     CancelWaiters() {
         if (cancellation_pending.exchange(true))
             return;
-        worker->getEventBase()->runInEventBaseThreadAlwaysEnqueue([this] {
+        event_base->runInEventBaseThreadAlwaysEnqueue([this] {
             cancellation_pending.store(false);
             for (auto* queues : {&pending, &sync_pending}) {
                 for (auto& queue : *queues) {
@@ -499,7 +526,7 @@ struct IoUringExecutor::Impl final : folly::EventHandler,
         retry_deadline = {};
         // Arrivals during a retry could not start their own batch.
         if (retrying && waiting && !isLoopCallbackScheduled())
-            worker->getEventBase()->runInLoop(this);
+            event_base->runInLoop(this);
     }
 
     void
@@ -529,7 +556,7 @@ struct IoUringExecutor::Impl final : folly::EventHandler,
             cancelTimeout();
         if (count && !failure && (waiting || prepared) &&
             !isLoopCallbackScheduled())
-            worker->getEventBase()->runInLoop(this);
+            event_base->runInLoop(this);
         for (size_t i = 0; i < count; ++i) {
             const auto [request, result] = completed[i];
             if (request->IsSync())
