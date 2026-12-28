@@ -275,10 +275,18 @@ func (s *mixCoordImpl) enableExternalAccess() {
 	rootcoord.RegisterDDLCallbacks(s.rootcoordServer)
 	RegisterWALCallbacks(s)
 
-	// Publish Healthy only after every callback is registered. The distributed
-	// server waits on the barrier below before it starts serving external RPCs.
+	// Only allocation RPCs can run until every callback is registered.
 	s.startAndUpdateHealthy()
 	s.recoveryBarrier.Ready()
+}
+
+func (s *mixCoordImpl) AllocatorsReady() <-chan struct{} {
+	return s.rootcoordServer.AllocatorsReady()
+}
+
+// RecoveryDone is closed when all coordinator services can accept RPCs.
+func (s *mixCoordImpl) RecoveryDone() <-chan struct{} {
+	return s.recoveryBarrier.ready
 }
 
 func (s *mixCoordImpl) WaitForRecovery(ctx context.Context) error {
