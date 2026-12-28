@@ -7,6 +7,7 @@ import time
 
 import pytest
 from common.common_type import CaseLabel
+from common.struct_array_text_match import has_array_text_match_markers
 from pymilvus import AnnSearchRequest, DataType, RRFRanker
 
 from .base import TestCDCSyncBase, logger
@@ -896,12 +897,7 @@ class TestCDCSyncFTSAndText(TestCDCSyncBase):
                 if not downstream_client.has_collection(collection_name):
                     return False
                 desc = downstream_client.describe_collection(collection_name)
-                found = {}
-                for sf in desc.get("struct_array_fields", []):
-                    if sf.get("name") == "reviews":
-                        for f in sf.get("fields", []):
-                            found[f.get("name")] = f.get("params", {}).get("__array_text_match__")
-                return found.get("body") == "true" and found.get("summary") == "true"
+                return has_array_text_match_markers(desc, "reviews", "body", "summary")
 
             assert self.wait_for_sync(
                 check_markers_replicated,
@@ -909,7 +905,7 @@ class TestCDCSyncFTSAndText(TestCDCSyncBase):
                 f"StructArray __array_text_match__ markers for '{collection_name}'",
             ), f"StructArray __array_text_match__ markers did not replicate on '{collection_name}'"
 
-            checks = [
+            pk_checks = [
                 ("all_active", "pk > 0", [1, 3, 4, 5, 6, 7, 8]),
                 ("deleted_absent", "pk == 2", []),
                 ("text_match", 'MATCH_ANY(reviews, TEXT_MATCH($[body], "york"))', [1, 3, 4]),
@@ -920,18 +916,15 @@ class TestCDCSyncFTSAndText(TestCDCSyncBase):
                     'MATCH_ANY(reviews, TEXT_MATCH_FUZZY($[body], "mlivus", max_edit_distance=1))',
                     [5],
                 ),
-                (
-                    "elem_filter",
-                    'ELEMENT_FILTER(reviews, PHRASE_MATCH($[body], "new york", 1) && $[lang] == "en")',
-                    [1, 4],
-                ),
                 ("evolved_phrase", 'MATCH_ANY(reviews, PHRASE_MATCH($[summary], "san francisco"))', [8]),
                 ("evolved_null", "MATCH_ANY(reviews, $[summary] IS NULL)", [1, 3, 4, 5, 8]),
             ]
+            elem_expr = 'ELEMENT_FILTER(reviews, PHRASE_MATCH($[body], "new york", 1) && $[lang] == "en")'
+            expected_elem_hits = [(1, 0), (4, 1)]
 
             def check_all_queries_synced():
                 try:
-                    for label, expr, expected_pks in checks:
+                    for label, expr, expected_pks in pk_checks:
                         ds_rows = downstream_client.query(
                             collection_name,
                             filter=expr,
@@ -942,6 +935,21 @@ class TestCDCSyncFTSAndText(TestCDCSyncBase):
                         if got_pks != expected_pks:
                             logger.info(f"[VERIFY] {label} mismatch: downstream={got_pks}, expected={expected_pks}")
                             return False
+                    elem_rows = downstream_client.query(
+                        collection_name,
+                        filter=elem_expr,
+                        output_fields=["pk"],
+                        limit=100,
+                    )
+                    if any("offset" not in r or r["offset"] is None for r in elem_rows):
+                        logger.info(f"[VERIFY] elem_filter missing element offset: downstream={elem_rows}")
+                        return False
+                    got_hits = sorted((r["pk"], r["offset"]) for r in elem_rows)
+                    if got_hits != expected_elem_hits:
+                        logger.info(
+                            f"[VERIFY] elem_filter mismatch: downstream={got_hits}, expected={expected_elem_hits}"
+                        )
+                        return False
                     return True
                 except Exception as e:
                     logger.warning(f"StructArray text match CDC verify failed: {e}")

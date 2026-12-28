@@ -23,6 +23,7 @@ import pytest
 from base.client_v2_base import TestMilvusClientV2Base
 from common import common_func as cf
 from common.common_type import CaseLabel, CheckTasks
+from common.struct_array_text_match import has_array_text_match_markers
 from pymilvus import DataType
 
 DIM = 8
@@ -85,13 +86,7 @@ class TestMilvusClientStructArrayTextMatch(TestMilvusClientV2Base):
         )
 
         desc = client.describe_collection(coll_name)
-        struct_parent = next(
-            (f for f in desc.get("fields", []) if f.get("name") == "reviews"),
-            None,
-        )
-        assert struct_parent is not None, desc
-        body_meta = next(f for f in struct_parent.get("struct_fields", []) if f["name"] == "body")
-        assert body_meta.get("params", {}).get("__array_text_match__") == "true", body_meta
+        assert has_array_text_match_markers(desc, "reviews", "body"), desc
 
         rows = [
             {
