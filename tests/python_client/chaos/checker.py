@@ -23,6 +23,7 @@ from chaos import constants
 from common import common_func as cf
 from common import common_type as ct
 from common.common_type import CheckTasks
+from common.struct_array_text_match import has_array_text_match_markers
 from faker import Faker
 from minio import Minio
 from prettytable import PrettyTable
@@ -4795,8 +4796,8 @@ class EntityTTLChecker(Checker):
 class StructArrayTextMatchChecker(Checker):
     """Check StructArray VarChar TEXT_MATCH / PHRASE_MATCH / FUZZY / ELEMENT_FILTER operations.
 
-    Gracefully disables itself (supported=False) on pre-feature clusters (e.g. v2.6 or
-    pre-#55993 rolling-upgrade baselines) so cross-version upgrade jobs stay compatible.
+    Only skip missing markers on known pre-feature releases. Initialization errors
+    must fail the workload, even if the error mentions an unsupported option.
     """
 
     DIM = 16
@@ -4835,40 +4836,27 @@ class StructArrayTextMatchChecker(Checker):
             nullable=True,
         )
 
-        try:
-            super().__init__(
-                collection_name=collection_name,
-                shards_num=shards_num,
-                replica_number=replica_number,
-                schema=schema,
-                insert_data=False,
-                dim=self.DIM,
-                **kwargs,
-            )
-        except Exception as e:
-            msg = str(e).lower()
-            if "not supported" in msg or "enable_match" in msg or "enable_analyzer" in msg:
-                log.warning(f"StructArrayTextMatchChecker disabled on pre-feature server ({collection_name}): {e}")
-                return
-            raise
+        super().__init__(
+            collection_name=collection_name,
+            shards_num=shards_num,
+            replica_number=replica_number,
+            schema=schema,
+            insert_data=False,
+            dim=self.DIM,
+            **kwargs,
+        )
 
-        # Verify __array_text_match__ marker is active (absent on real 2.6 legacy servers)
-        desc = self.milvus_client.describe_collection(self.c_name)
-        marker_active = False
-        for sf in desc.get("struct_array_fields", []):
-            if sf.get("name") == "reviews":
-                for f in sf.get("fields", []):
-                    if f.get("name") == "body" and f.get("params", {}).get("__array_text_match__") == "true":
-                        marker_active = True
-        if not marker_active:
-            log.warning(
-                f"StructArrayTextMatchChecker disabled: __array_text_match__ absent on {self.c_name} (legacy server)"
+        desc = self.milvus_client.describe_collection(self.c_name, timeout=timeout)
+        if not has_array_text_match_markers(desc, "reviews", "body"):
+            version = self.milvus_client.get_server_version(timeout=timeout)
+            self.milvus_client.drop_collection(self.c_name, timeout=timeout)
+            # 3.0.8 already has the marker. Keep unknown versions and development builds strict.
+            if re.fullmatch(r"v?(?:2\.6\.(?:[0-9]|1[0-9]|2[0-8])|3\.0\.[0-7])", version or ""):
+                log.warning(f"StructArrayTextMatchChecker disabled on legacy release {version!r}")
+                return
+            raise RuntimeError(
+                f"StructArrayTextMatchChecker: __array_text_match__ absent on {self.c_name} (version={version!r})"
             )
-            try:
-                self.milvus_client.drop_collection(self.c_name)
-            except Exception:
-                pass
-            return
 
         seed_rows = [
             {
@@ -4917,13 +4905,17 @@ class StructArrayTextMatchChecker(Checker):
             ("query", 'MATCH_ANY(reviews, PHRASE_MATCH($[body], "new york"))', {1}),
             ("query", 'MATCH_ANY(reviews, PHRASE_MATCH($[body], "new york", 1))', {1, 3}),
             ("query", 'MATCH_ANY(reviews, TEXT_MATCH_FUZZY($[body], "mlivus", max_edit_distance=1))', {4}),
-            ("query", 'ELEMENT_FILTER(reviews, PHRASE_MATCH($[body], "new york", 1) && $[lang] == "en")', {1, 3}),
+            (
+                "elem_query",
+                'ELEMENT_FILTER(reviews, PHRASE_MATCH($[body], "new york", 1) && $[lang] == "en")',
+                [(1, 0), (3, 1)],
+            ),
             ("search", 'MATCH_ANY(reviews, PHRASE_MATCH($[body], "new york", 1))', {1, 3}),
         ]
-        kind, expr, expected_pks = cases[self._op_idx % len(cases)]
+        kind, expr, expected = cases[self._op_idx % len(cases)]
         self._op_idx += 1
         try:
-            if kind == "query":
+            if kind in ("query", "elem_query"):
                 res = self.milvus_client.query(
                     collection_name=self.c_name,
                     filter=expr,
@@ -4931,9 +4923,12 @@ class StructArrayTextMatchChecker(Checker):
                     limit=20,
                     timeout=query_timeout,
                 )
-                got_pks = {r["pk"] for r in res}
-                if got_pks != expected_pks:
-                    return f"expr={expr} mismatch: got={sorted(got_pks)} expected={sorted(expected_pks)}", False
+                if kind == "elem_query":
+                    got = sorted((r["pk"], r["offset"]) for r in res)
+                else:
+                    got = {r["pk"] for r in res}
+                if got != expected:
+                    return f"expr={expr} mismatch: got={got} expected={expected}", False
                 return res, True
             res = self.milvus_client.search(
                 collection_name=self.c_name,
@@ -4946,8 +4941,8 @@ class StructArrayTextMatchChecker(Checker):
                 timeout=search_timeout,
             )
             got_pks = {hit["entity"]["pk"] for hit in res[0]} if res and res[0] else set()
-            if got_pks != expected_pks:
-                return f"filtered search {expr} mismatch: got={sorted(got_pks)} expected={sorted(expected_pks)}", False
+            if got_pks != expected:
+                return f"filtered search {expr} mismatch: got={sorted(got_pks)} expected={sorted(expected)}", False
             return res, True
         except Exception as e:
             return str(e), False
