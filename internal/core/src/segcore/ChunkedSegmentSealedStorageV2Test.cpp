@@ -8240,13 +8240,15 @@ TEST_F(SourceLocationOutputTest,
     tracer::TraceContext trace;
     ASSERT_NO_THROW(segment.Load(trace, nullptr));
     const auto initial = segment.TestGetPublishedStateSnapshot();
-    ASSERT_FALSE(initial->runtime->scalar_indexings.at(ttl)->IsCached(0));
+    ASSERT_FALSE(
+        initial->runtime->scalar_indexings.at(ttl).Peek()->IsCached(0));
 
     auto hinted = Schema::ParseFrom(wire);
     hinted->set_schema_version(schema->get_schema_version() + 1);
     ASSERT_NO_THROW(segment.Reopen(hinted));
     EXPECT_TRUE(segment.TestGetPublishedStateSnapshot()
                     ->runtime->scalar_indexings.at(ttl)
+                    .Peek()
                     ->IsCached(0));
 }
 
@@ -8411,7 +8413,8 @@ TEST_F(SourceLocationOutputTest, WarmupPolicyRespectedOnLoadAndLazyValidation) {
         ASSERT_NO_THROW(all_null_seg.Load(trace, nullptr));
         const auto all_null_snap = all_null_seg.TestGetPublishedStateSnapshot();
         EXPECT_FALSE(all_null_snap->runtime->vector_indexings.at(ann)
-                         ->indexing_->IsCached(0));
+                         ->indexing_.Peek()
+                         ->IsCached(0));
         SearchInfo search;
         search.field_id_ = ann;
         search.topk_ = 2;
