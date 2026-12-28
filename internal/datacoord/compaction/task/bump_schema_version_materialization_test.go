@@ -18,6 +18,7 @@ package task
 
 import (
 	"context"
+	"path"
 	"testing"
 
 	"github.com/bytedance/mockey"
@@ -32,6 +33,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
 const (
@@ -342,4 +344,97 @@ func TestUpdateBumpSchemaVersionMaterializationConflictRejectedAfterV3Normalizat
 	))
 	require.Error(t, err)
 	assert.ErrorIs(t, err, merr.ErrServiceInternal)
+}
+
+func TestCommitBumpSchemaDrop(t *testing.T) {
+	paramtable.Init()
+	pt := paramtable.Get()
+	dir := t.TempDir()
+	pt.Save(pt.CommonCfg.StorageType.Key, "local")
+	pt.Save(pt.LocalStorageCfg.Path.Key, dir)
+	t.Cleanup(func() { pt.Reset(pt.CommonCfg.StorageType.Key); pt.Reset(pt.LocalStorageCfg.Path.Key) })
+	cfg := &indexpb.StorageConfig{StorageType: "local", RootPath: dir}
+	for _, mode := range []string{"metadata", "rewrite"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := context.Background()
+			mt, dm, err := newMemoryMetaWithCompactionTask(t)
+			require.NoError(t, err)
+			base := path.Join(dir, mode, "insert_log/1/10/500")
+			group := func(file string, cols ...string) packed.ColumnGroupEntry {
+				return packed.ColumnGroupEntry{Columns: cols, Format: "parquet", Files: []packed.ColumnGroupFileEntry{{Path: path.Join(base, file), EndIndex: 3}}}
+			}
+			source, err := packed.CommitManifestUpdates(packed.MarshalManifestPath(base, packed.ManifestEarliest), cfg, &packed.ManifestUpdates{
+				ColumnGroups: []packed.ColumnGroupEntry{group("pk", "100"), group("shared", "101", "102"), group("retired", "103")},
+			})
+			require.NoError(t, err)
+			// Index completion advances the manifest after the worker took its
+			// snapshot. The drop must carry forward the new survivor index.
+			manifest, err := packed.CommitManifestUpdates(source, cfg, &packed.ManifestUpdates{
+				Indexes: []packed.ManifestIndexInfo{
+					{ColumnName: "101", IndexName: "keep", IndexType: "INVERTED", FieldID: 101, IndexID: 10, BuildID: 501, IndexVersion: 1, Path: "501/1", NumRows: 3, IndexFileKeys: []string{"0"}},
+					{ColumnName: "102", IndexName: "drop", IndexType: "INVERTED", FieldID: 102, IndexID: 11, BuildID: 502, IndexVersion: 1, Path: "502/1", NumRows: 3, IndexFileKeys: []string{"0"}},
+				},
+			})
+			require.NoError(t, err)
+			original, err := packed.GetManifestIndexInfos(manifest, cfg)
+			require.NoError(t, err)
+			require.Len(t, original, 2)
+			addMaterializationSegment(t, mt, manifest, 3, func(info *datapb.SegmentInfo) {
+				info.NumOfRows = 3
+				info.DataVersion = 4
+				info.Level = datapb.SegmentLevel_L1
+				info.Stats = &datapb.Statistics{
+					InsertBinlogSize: 90, InsertBinlogCount: 3, DeltaBinlogSize: 13, DeleteNumRows: 1,
+					NullCounts: map[int64]int64{101: 1, 102: 2, 103: 3},
+					LoadResource: &datapb.LoadResourceStatistics{ColumnGroups: []*datapb.ColumnGroupStatistics{
+						{GroupId: 0, FieldIds: []int64{100}, MemorySize: 20},
+						{GroupId: 1, FieldIds: []int64{101, 102}, MemorySize: 40},
+						{GroupId: 2, FieldIds: []int64{103}, MemorySize: 30},
+					}},
+				}
+			})
+			task := newMaterializationTask(mt, dm.compactionTaskMeta, 7)
+			task.GetTaskProto().Schema.Fields = []*schemapb.FieldSchema{{FieldID: 100, IsPrimaryKey: true}, {FieldID: 101}}
+			delta := &datapb.SegmentManifestDelta{DroppedFieldIds: []int64{102, 103}}
+			seg := &datapb.CompactionSegment{SegmentID: materializationSegmentID, NumOfRows: 3, BaseManifest: source, ManifestDelta: delta}
+			wantSize := int64(60)
+			if mode == "rewrite" {
+				delta.ColumnGroups = packed.ColumnGroupEntriesToProto([]packed.ColumnGroupEntry{group("rewritten", "101")})
+				seg.Stats = &datapb.Statistics{
+					// A worker from before the upgrade may still report logical sizes.
+					FieldLogicalSizes: &datapb.FieldLogicalSizes{Version: 1, RowCount: 3}, //nolint:staticcheck
+					InsertBinlogCount: 1, InsertBinlogSize: 15, NullCounts: map[int64]int64{101: 1},
+					LoadResource: &datapb.LoadResourceStatistics{ColumnGroups: []*datapb.ColumnGroupStatistics{{GroupId: 101, FieldIds: []int64{101}, MemorySize: 15}}},
+				}
+				wantSize = 35
+			}
+			result := &datapb.CompactionPlanResult{Segments: []*datapb.CompactionSegment{seg}}
+			for range 2 {
+				ids, err := task.commitBumpV3Materialization(ctx, result)
+				require.NoError(t, err)
+				require.Equal(t, []int64{materializationSegmentID}, ids)
+			}
+			current := mt.GetSegment(ctx, materializationSegmentID)
+			require.EqualValues(t, 7, current.GetSchemaVersion())
+			require.EqualValues(t, 5, current.GetDataVersion())
+			stats := current.GetStats()
+			require.Equal(t, wantSize, stats.GetInsertBinlogSize())
+			require.Nil(t, stats.GetFieldLogicalSizes())             //nolint:staticcheck // deprecated statistics stay cleared
+			require.Empty(t, current.GetFieldLogicalSizesManifest()) //nolint:staticcheck
+			require.EqualValues(t, 2, stats.GetInsertBinlogCount())
+			require.EqualValues(t, 13, stats.GetDeltaBinlogSize())
+			require.EqualValues(t, 1, stats.GetDeleteNumRows())
+			require.Equal(t, map[int64]int64{101: 1}, stats.GetNullCounts())
+			require.Len(t, stats.GetLoadResource().GetColumnGroups(), 2)
+			require.Equal(t, []int64{101}, stats.GetLoadResource().GetColumnGroups()[1].GetFieldIds())
+			indexes, err := packed.GetManifestIndexInfos(current.GetManifestPath(), cfg)
+			require.NoError(t, err)
+			require.Len(t, indexes, 1)
+			require.EqualValues(t, 501, indexes[0].BuildID)
+			require.Contains(t, original, indexes[0])
+			ids, err := packed.GetManifestFieldIDs(current.GetManifestPath(), cfg)
+			require.NoError(t, err)
+			require.Equal(t, map[int64]struct{}{100: {}, 101: {}}, ids)
+		})
+	}
 }

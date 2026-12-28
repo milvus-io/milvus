@@ -20,6 +20,7 @@ import "C"
 
 import (
 	"context"
+	"slices"
 	"unsafe"
 
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
@@ -81,6 +82,10 @@ type ManifestUpdates struct {
 	// the drop and the re-add travel in one transaction, and drops are staged
 	// before column-group adds to match milvus-storage's apply order.
 	DropColumns []string
+	// RewrittenColumns are removed and re-added with identical values and row
+	// offsets. The caller must re-register their indexes in Indexes in the same
+	// transaction. Catalog invalidation applies only to DropColumns.
+	RewrittenColumns []string
 	// Indexes registers completed index artifacts. milvus-storage replaces
 	// any existing entry carrying the same index_id, so republishing a
 	// rebuilt index supersedes its predecessor instead of duplicating it.
@@ -180,7 +185,7 @@ func applyManifestUpdates(handle C.LoonTransactionHandle, updates *ManifestUpdat
 	// dropped columns before add-column-group validation (a re-add of a column
 	// that still exists would be rejected). Staging them first keeps the Go
 	// layer aligned with that contract regardless of the C++ apply order.
-	for _, column := range updates.DropColumns {
+	for _, column := range slices.Concat(updates.DropColumns, updates.RewrittenColumns) {
 		cPath := C.CString(column)
 		err := HandleLoonFFIResult(C.loon_transaction_drop_column(handle, cPath))
 		C.free(unsafe.Pointer(cPath))

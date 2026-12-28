@@ -7067,6 +7067,7 @@ type dataCoordConfig struct {
 	L0CompactionTriggerInterval                ParamItem `refreshable:"false"`
 	GlobalCompactionInterval                   ParamItem `refreshable:"false"`
 	CompactionExpiryTolerance                  ParamItem `refreshable:"true"`
+	BumpSchemaVersionRewriteDroppedFieldGroups ParamItem `refreshable:"true"`
 	BumpSchemaVersionCompactionEnabled         ParamItem `refreshable:"true"`
 	BumpSchemaVersionCompactionTriggerInterval ParamItem `refreshable:"true"`
 
@@ -7868,6 +7869,15 @@ segments while automatic compaction is disabled. 0 or a negative value means unl
 		Export:       true,
 	}
 	p.BumpSchemaVersionCompactionEnabled.Init(base.mgr)
+
+	p.BumpSchemaVersionRewriteDroppedFieldGroups = ParamItem{
+		Key:          "dataCoord.compaction.bumpSchemaVersion.rewriteDroppedFieldGroups",
+		Version:      "3.0.0",
+		DefaultValue: "false",
+		Doc:          "Rewrite surviving columns of StorageV3 groups containing dropped fields. By default only the manifest is changed for a drop.",
+		Export:       true,
+	}
+	p.BumpSchemaVersionRewriteDroppedFieldGroups.Init(base.mgr)
 
 	p.BumpSchemaVersionCompactionTriggerInterval = ParamItem{
 		Key:          "dataCoord.compaction.bumpSchemaVersion.triggerInterval",

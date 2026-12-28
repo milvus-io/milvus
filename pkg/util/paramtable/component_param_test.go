@@ -500,6 +500,13 @@ func TestProxyQueryViewStreamingConfigFileRefresh(t *testing.T) {
 func TestComponentParam_DataCoordBumpSchemaVersionCompactionParams(t *testing.T) {
 	Init()
 	params := Get()
+	rewrite := &params.DataCoordCfg.BumpSchemaVersionRewriteDroppedFieldGroups
+	params.Reset(rewrite.Key)
+	t.Cleanup(func() { params.Reset(rewrite.Key) })
+	assert.False(t, rewrite.GetAsBool())
+	params.Save(rewrite.Key, "true")
+	assert.True(t, rewrite.GetAsBool())
+
 	params.Reset(params.DataCoordCfg.BumpSchemaVersionCompactionEnabled.Key)
 	params.Reset(params.DataCoordCfg.BumpSchemaVersionCompactionTriggerInterval.Key)
 	params.Reset(params.DataCoordCfg.BumpSchemaVersionCompactionSlotUsage.Key)

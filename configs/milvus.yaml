@@ -1055,6 +1055,7 @@ dataCoord:
       tolerance: -1 # tolerant duration in hours for expiry data, negative value means no toleration and equivalent to zero
     bumpSchemaVersion:
       enabled: false # Enable schema version bump compaction
+      rewriteDroppedFieldGroups: false # Rewrite surviving columns of StorageV3 groups containing dropped fields. By default only the manifest is changed for a drop.
       triggerInterval: 20 # The time interval in seconds for trigger schema bump compaction
     single:
       ratio:

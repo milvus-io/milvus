@@ -26,6 +26,7 @@ import (
 	"go.uber.org/atomic"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/compaction"
 	"github.com/milvus-io/milvus/internal/datacoord/allocator"
 	"github.com/milvus-io/milvus/internal/datacoord/index"
@@ -37,6 +38,7 @@ import (
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -136,6 +138,7 @@ func (t *BumpSchemaVersionTask) BuildCompactionRequest() (*datapb.CompactionPlan
 		JsonParams:                compactionParams,
 		CurrentScalarIndexVersion: t.ievm.ResolveScalarIndexVersion(),
 		EnableManifestDelta:       true,
+		RewriteDroppedFieldGroups: proto.Bool(paramtable.Get().DataCoordCfg.BumpSchemaVersionRewriteDroppedFieldGroups.GetAsBool()),
 	}
 	segments := make([]*meta.SegmentInfo, 0, len(taskProto.GetInputSegments()))
 	for _, segID := range taskProto.GetInputSegments() {
@@ -468,8 +471,8 @@ func (t *BumpSchemaVersionTask) SaveSegmentMeta(result *datapb.CompactionPlanRes
 	return nil
 }
 
-// isMaterializationResult reports whether a bump result is an in-place function
-// materialization, which ships a serializable manifest delta for DataCoord to
+// isMaterializationResult reports whether a bump result is an in-place schema
+// reconciliation, which ships a serializable manifest delta for DataCoord to
 // commit, rather than a version-bump-only or full-rewrite result adopted through
 // CompleteCompactionMutation.
 func isMaterializationResult(result *datapb.CompactionPlanResult) bool {
@@ -547,6 +550,18 @@ func (t *BumpSchemaVersionTask) commitBumpV3Materialization(ctx context.Context,
 	}
 
 	delta := resultSegment.GetManifestDelta()
+	if len(delta.GetDroppedFieldIds()) > 0 {
+		committer, ok := t.meta.(interface {
+			CommitSchemaDrop(context.Context, *meta.SegmentInfo, *schemapb.CollectionSchema, *datapb.CompactionSegment, *indexpb.StorageConfig) error
+		})
+		if !ok {
+			return nil, merr.WrapErrServiceInternalMsg("schema drop requires DataCoord manifest commit support")
+		}
+		if err := committer.CommitSchemaDrop(ctx, current, t.GetTaskProto().GetSchema(), resultSegment, compaction.CreateStorageConfig()); err != nil {
+			return nil, err
+		}
+		return []UniqueID{segmentID}, nil
+	}
 	if delta == nil || len(delta.GetColumnGroups()) == 0 {
 		return nil, merr.WrapErrIllegalCompactionPlan("schema bump materialization result missing manifest delta")
 	}
