@@ -1,7 +1,11 @@
 """Standard CI coverage for viewing and canceling running requests."""
 
 import asyncio
+import json
+import logging
+import re
 import sys
+import traceback
 from base64 import b64encode
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import AsyncExitStack, ExitStack, contextmanager, nullcontext
@@ -9,10 +13,10 @@ from contextvars import copy_context
 from fcntl import LOCK_EX, LOCK_NB, flock
 from functools import cache
 from math import isclose, log1p
-from threading import Barrier, Event
+from threading import Barrier, Event, get_ident
 from time import monotonic, sleep
 from unittest.mock import Mock
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 from uuid import uuid4
 
 import grpc
@@ -106,7 +110,7 @@ def running_requests_token(request):
     return connection_arguments(request.config)[1]
 
 
-LIFECYCLE_ROWS = 30_000
+LIFECYCLE_ROWS = 10_000
 CANCEL_SEARCH_NQ = 4096
 AUTHENTICATED_USER = object()
 
@@ -1881,15 +1885,17 @@ class TestRunningRequestsDQL:
     ):
         app, operator = management_clients
         fields = ("vector", "vector_b") if request_type == "HybridSearch" else ("vector",)
-        query_limit = 12_000
+        if request_type == "HybridSearch":
+            query_limit = 12_000
+            target_nq, control_nq = 512, 256
+        elif index_type == "IVF_FLAT":
+            query_limit = 5_000
+            target_nq, control_nq = 4096, 2048
+        else:
+            query_limit = LIFECYCLE_ROWS // 2
+            target_nq, control_nq = (2048, 1024) if request_type == "Search" else (4096, 2048)
         reason = f"dql-{uuid4().hex}"
         target_expr, control_expr = (f"id < {2 * query_limit} and id % 2 == {parity}" for parity in (0, 1))
-        if request_type == "HybridSearch":
-            target_nq, control_nq = 512, 256
-        elif request_type == "Search" and index_type == "FLAT":
-            target_nq, control_nq = 2048, 1024
-        else:
-            target_nq, control_nq = 4096, 2048
 
         if index_type == "FLAT" and request_type != "HybridSearch":
             collection, shared_vectors, _, expected_vectors = request.getfixturevalue("shared_flat_dataset")
@@ -1913,14 +1919,16 @@ class TestRunningRequestsDQL:
                 collection,
                 fields=fields,
                 index_type=index_type,
-                rows=2 * query_limit if request_type == "HybridSearch" else 30_000,
+                rows=2 * query_limit,
                 on_insert=capture_branches if request_type == "HybridSearch" else None,
             )
 
         with dataset as vectors:
             nlist = 128 if index_type == "IVF_FLAT" else None
             if nlist:
-                assert_indexed_segments(app, collection, index_type, row_count=30_000, metric_type="L2", nlist=nlist)
+                assert_indexed_segments(
+                    app, collection, index_type, row_count=2 * query_limit, metric_type="L2", nlist=nlist
+                )
 
             def execute(client, expr, data, *, trace_id=None):
                 options = {"client_request_id": trace_id} if trace_id is not None else {}
@@ -2139,8 +2147,121 @@ def dataset_owner(request):
 
 @pytest.fixture(scope="class")
 def external_dataset(request, dataset_owner, minio_env):
-    def build(setup, kind):
+    def prepare(setup, kind):
         return prepare_running_request_external_collection(setup, dataset_owner, minio_env, kind)
+
+    def sensitive(detail):
+        values = tuple(minio_env[1].get(key) for key in ("access_key", "secret_key"))
+        # Check the original text and up to two layers of URL escaping.
+        for depth in range(3):
+            if depth:
+                if "%" not in detail:
+                    break
+                detail = unquote(detail)
+            for value in values:
+                if not value:
+                    continue
+                if value in detail or json.dumps(value)[1:-1] in detail:
+                    return True
+                # Match standard and URL-safe Base64, including omitted padding.
+                encoded = b64encode(value.encode("utf-8")).decode("ascii")
+                if len(encoded) >= 8:
+                    encoded = encoded.rstrip("=")
+                if encoded in detail or encoded.replace("+", "-").replace("/", "_") in detail:
+                    return True
+                if len(value) >= 12 and (value[:8] in detail or value[-8:] in detail):
+                    return True
+                # Require an explicit truncation marker for short fragments.
+                if "..." not in detail and "…" not in detail:
+                    continue
+                marked = detail.replace("…", "...")
+                for size in range(4, min(12, len(value))):
+                    if re.search(r"(?<!\w)" + re.escape(value[:size]) + r"\.\.\.", marked) or re.search(
+                        r"\.\.\." + re.escape(value[-size:]) + r"(?!\w)", marked
+                    ):
+                        return True
+        return False
+
+    @contextmanager
+    def protect_logs():
+        # The SDK logs before reraising. Limit filtering to this synchronous operation.
+        thread = get_ident()
+
+        def redact(record):
+            if record.thread == thread and sensitive(logging.Formatter().format(record)):
+                record.msg = "External storage diagnostic redacted"
+                record.args = ()
+                record.exc_info = record.exc_text = record.stack_info = None
+            return True
+
+        with ExitStack() as stack:
+            for name in ("pymilvus.decorators", "ci_test"):
+                logger = logging.getLogger(name)
+                logger.addFilter(redact)
+                stack.callback(logger.removeFilter, redact)
+            yield
+
+    def redact_exception(error):
+        pending = [error]
+        seen = set()
+        while pending:
+            current = pending.pop()
+            if current is None or id(current) in seen:
+                continue
+            seen.add(id(current))
+            # SDK frames can include the full external schema in pytest --showlocals.
+            traceback.clear_frames(current.__traceback__)
+            pending.extend((current.__cause__, current.__context__))
+            # Keep the SDK exception, status, retry flags and chain for the resource ledger.
+            if hasattr(current, "__notes__"):
+                current.__notes__ = [
+                    "<redacted>" if isinstance(note, str) and sensitive(note) else note for note in current.__notes__
+                ]
+            # format_exception_only tolerates exceptions with a broken __str__.
+            if not sensitive("".join(traceback.format_exception_only(current))):
+                continue
+            summary = f"{rpc_error_summary(current)}: <redacted>"
+            if isinstance(getattr(current, "_message", None), str):
+                current._message = summary
+            if current.args:
+                current.args = tuple(arg if isinstance(arg, (int, float)) else summary for arg in current.args)
+            if isinstance(current, OSError):
+                if current.strerror:
+                    current.strerror = summary
+                for field in ("filename", "filename2"):
+                    name = getattr(current, field, None)
+                    if name and sensitive(str(name)):
+                        setattr(current, field, "<redacted>")
+
+    def guard_cleanup(setup):
+        cleanup = setup.cleanup
+        if cleanup is None:
+            return
+
+        def run():
+            try:
+                with protect_logs():
+                    cleanup()
+            except Exception as error:
+                # Keep the resource ledger and classification from the original callback.
+                redact_exception(error)
+                raise
+            finally:
+                # A reconciled Drop may leave only the Parquet cleanup armed.
+                if setup.cleanup is not None and setup.cleanup is not run:
+                    guard_cleanup(setup)
+
+        setup.cleanup = run
+
+    def build(setup, kind):
+        try:
+            with protect_logs():
+                return prepare(setup, kind)
+        except Exception as error:
+            redact_exception(error)
+            raise
+        finally:
+            guard_cleanup(setup)
 
     return cached_dataset(request.addfinalizer, build, request=request)
 

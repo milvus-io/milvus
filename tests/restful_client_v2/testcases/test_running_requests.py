@@ -6,6 +6,7 @@ import logging
 import os
 import re
 import traceback
+from base64 import b64encode
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
@@ -14,7 +15,7 @@ from math import isfinite
 from pathlib import Path
 from ssl import SSLCertVerificationError
 from time import monotonic, sleep, time
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 from uuid import uuid4
 
 import numpy as np
@@ -112,6 +113,20 @@ def _post_with_status(url, **kwargs):
         raise
 
 
+def binding_failure(message):
+    # Body read failures and JSON syntax errors can also return 1801 before field binding.
+    return any(
+        marker in message.lower()
+        for marker in (
+            "request body should be nil",
+            "i/o timeout",
+            "unexpected eof",
+            "invalid character",
+            "unexpected end of json",
+        )
+    )
+
+
 def running_requests_rest_client(endpoint, token):
     # Keep ownership across List and Cancel responses for this client's private workload.
     endpoint = _PrivateArgument(endpoint)
@@ -120,6 +135,70 @@ def running_requests_rest_client(endpoint, token):
     request_traces = {}
     task_owners = {}
     headers = {"Authorization": _Authorization(f"Bearer {token}", "utf-8")} if token else {}
+
+    def echoes_credentials(message):
+        password = token.partition(":")[2]
+        values = (token, password if len(password) >= 8 else "")
+        detail = message
+        # Check the original text and up to two layers of URL escaping.
+        for depth in range(3):
+            if depth:
+                if "%" not in detail:
+                    break
+                detail = unquote(detail)
+            for value in values:
+                if not value:
+                    continue
+                if value in detail or json.dumps(value)[1:-1] in detail:
+                    return True
+                # Match standard and URL-safe Base64, including omitted padding.
+                encoded = b64encode(value.encode("utf-8")).decode("ascii")
+                if len(encoded) >= 8:
+                    encoded = encoded.rstrip("=")
+                if encoded in detail or encoded.replace("+", "-").replace("/", "_") in detail:
+                    return True
+                if password and value == token:
+                    # A permission error may name the caller without exposing a password.
+                    if len(token) >= 12 and (token[-12:] in detail or (":" in token[:11] and token[:12] in detail)):
+                        return True
+                    continue
+                if len(value) >= 12 and (value[:12] in detail or value[-12:] in detail):
+                    return True
+                # Require an explicit truncation marker for short fragments.
+                if "..." not in detail and "…" not in detail:
+                    continue
+                marked = detail.replace("…", "...")
+                for size in range(4, min(12, len(value))):
+                    if re.search(r"(?<!\w)" + re.escape(value[:size]) + r"\.\.\.", marked) or re.search(
+                        r"\.\.\." + re.escape(value[-size:]) + r"(?!\w)", marked
+                    ):
+                        return True
+        return False
+
+    def sanitize_reply(reply, path, payload):
+        if not token or not isinstance(reply, dict) or reply.get("code") == 0:
+            return reply
+        message = reply.get("message")
+        if not isinstance(message, str) or not echoes_credentials(message):
+            return reply
+        # Keep only the original decisions, never a second copy of the raw message.
+        reply = _RedactedReply(reply)
+        if type(reply.get("code")) is int:
+            if path in ("collections/describe", "collections/drop"):
+                reply.transient = is_transient_cleanup_error(MilvusException(reply["code"], message))
+            elif path == "collections/create":
+                reply.phase = create_rejection_phase(reply, payload.get("description", ""))
+            if reply["code"] == 1801:
+                reply.binding_failure = binding_failure(message)
+        # Preserve adjacent cancellation reasons even when no whitespace separates them.
+        safe = message.replace(token, "<redacted>")
+        password = token.partition(":")[2]
+        if len(password) >= 8:
+            safe = safe.replace(password, "<redacted>")
+        if echoes_credentials(safe):
+            safe = re.sub(r"[^\s,;]+", lambda m: "<redacted>" if echoes_credentials(m[0]) else m[0], safe)
+        reply["message"] = "<redacted>" if echoes_credentials(safe) else safe
+        return reply
 
     def post(path, payload, timeout=10, *, allow_int64=False, trace_id=None, initial_list=False):
         trace_headers = {"traceparent": f"00-{trace_id}-{uuid4().hex[:16]}-00"} if trace_id else {}
@@ -177,9 +256,13 @@ def running_requests_rest_client(endpoint, token):
                             message,
                         )
                     ):
-                        raise CollectionCreateRejected(denial)
-            assert response.status_code == 200, (path, response.status_code, response.text)
-            body = response.json()
+                        del message
+                        raise CollectionCreateRejected(sanitize_reply(denial, path, payload), "auth_denied")
+                    del message
+                del denial
+            # A gateway error page can echo the request's Authorization header.
+            assert response.status_code == 200, (path, response.status_code)
+            body = sanitize_reply(response.json(), path, payload)
         except requests.RequestException as error:
             # HTTP frames can expose raw Authorization bytes in pytest and JUnit.
             raise error.with_traceback(None) from None
@@ -188,17 +271,8 @@ def running_requests_rest_client(endpoint, token):
             message = body.get("message")
             assert isinstance(message, str) and message.strip(), (path, body)
             if body["code"] == 1801:
-                # Body read failures and JSON syntax errors can also return 1801 before field binding.
-                assert not any(
-                    marker in message.lower()
-                    for marker in (
-                        "request body should be nil",
-                        "i/o timeout",
-                        "unexpected eof",
-                        "invalid character",
-                        "unexpected end of json",
-                    )
-                ), (path, body)
+                invalid = body.binding_failure if isinstance(body, _RedactedReply) else binding_failure(message)
+                assert not invalid, (path, body)
         arrays = {
             "requests/running/list": ("requests", "nodeResults"),
             "requests/running/cancel": ("canceled", "notFound", "undetermined", "nodeResults"),
@@ -475,23 +549,41 @@ def rest_workload_slot(directory):
 class CollectionCreateRejected(AssertionError):
     """Create was rejected before execution or reached a capacity limit; teardown still checks Describe."""
 
-    def __init__(self, reply):
+    def __init__(self, reply, phase):
         super().__init__(reply)
-        if reply["code"] in (1800, 65535):
-            self.phase = "auth_denied"
-        elif reply["code"] == 102:
-            self.phase = "quota_exceeded"
-        elif reply["code"] == 250:
-            self.phase = "capacity_exceeded"
-        elif reply["code"] == 1100:
-            if reply["message"].startswith("the length of a collection description "):
-                self.phase = "description_limit"
-            else:
-                self.phase = "field_limit" if reply["message"].startswith("maximum ") else "dimension_rejected"
-        elif reply["message"].startswith("request is rejected by limiter, error: quota exceeded[reason="):
-            self.phase = "force_denied"
-        else:
-            self.phase = "limiter_rejected"
+        self.phase = phase
+
+
+def create_rejection_phase(reply, owner):
+    # HTTP Create also builds the index. These schema checks precede both operations.
+    if reply["code"] == 1100:
+        match = re.fullmatch(
+            r"invalid dimension: 128 of field vector\. float vector dimension should be in range 2 ~ "
+            r"([0-9]{1,3}): invalid parameter",
+            reply["message"],
+        )
+        description_limit = re.fullmatch(
+            r"the length of a collection description must not exceed ([-+]?[0-9]{1,18}) bytes: invalid parameter",
+            reply["message"],
+        )
+        if description_limit and len(owner.encode("utf-8")) > int(description_limit[1]):
+            return "description_limit"
+        # The REST schema has two fields and a single vector.
+        if match and int(match[1]) < 128:
+            return "dimension_rejected"
+        if re.fullmatch(r"maximum field's number should be limited to [01]: invalid parameter", reply["message"]):
+            return "field_limit"
+    # The HTTP limiter runs before dispatch. Both capacity checks precede broadcast
+    # but can follow a coordinator replay, so teardown still verifies ownership.
+    if reply["code"] == 102:
+        return "quota_exceeded"
+    if reply["code"] == 250:
+        return "capacity_exceeded"
+    if reply["code"] == 1807 and reply["message"].startswith("request is rejected by limiter, error: "):
+        if reply["message"].startswith("request is rejected by limiter, error: quota exceeded[reason="):
+            return "force_denied"
+        return "limiter_rejected"
+    return None
 
 
 def connection_failed_before_send(error):
@@ -616,10 +708,20 @@ def include_recovery_failures(error, state):
                 error.add_note(f"Earlier recovery failure: {status}")
 
 
+class _RedactedReply(dict):
+    """Keep validation and recovery decisions separate from printable diagnostics."""
+
+    transient = None
+    phase = None
+    binding_failure = False
+
+
 def is_transient_cleanup_error(error):
     if isinstance(error, requests.HTTPError):
         return error.response is not None and error.response.status_code in (502, 503, 504)
     if isinstance(error, MilvusException):
+        if hasattr(error, "_cleanup_transient"):
+            return error._cleanup_transient
         code = error.code
         # HTTP 1807 covers both transient admission failures and permanent quota denials.
         if code == 1807:
@@ -1409,7 +1511,10 @@ def drop_rest_collection(
     def collection_call(action, timeout):
         reply = rest(f"collections/{action}", filters, timeout=timeout)
         if reply["code"] not in (0, 100):
-            raise MilvusException(reply["code"], reply["message"])
+            error = MilvusException(reply["code"], reply["message"])
+            if isinstance(reply, _RedactedReply) and reply.transient is not None:
+                error._cleanup_transient = reply.transient
+            raise error
         return reply
 
     def owned_collection_exists(timeout):
@@ -1483,30 +1588,9 @@ def load_rest_collection(rest, filters, owner, inserted_vectors, batch_size, *, 
             },
             timeout=120,
         )
-        # HTTP Create also builds the index. These schema checks precede both operations.
-        if reply["code"] == 1100:
-            match = re.fullmatch(
-                r"invalid dimension: 128 of field vector\. float vector dimension should be in range 2 ~ "
-                r"([0-9]{1,3}): invalid parameter",
-                reply["message"],
-            )
-            description_limit = re.fullmatch(
-                r"the length of a collection description must not exceed ([-+]?[0-9]{1,18}) bytes: invalid parameter",
-                reply["message"],
-            )
-            if description_limit and len(owner.encode("utf-8")) > int(description_limit[1]):
-                raise CollectionCreateRejected(reply)
-            # The REST schema has two fields and a single vector.
-            if (match and int(match[1]) < 128) or re.fullmatch(
-                r"maximum field's number should be limited to [01]: invalid parameter", reply["message"]
-            ):
-                raise CollectionCreateRejected(reply)
-        # The HTTP limiter runs before dispatch. Both capacity checks precede broadcast
-        # but can follow a coordinator replay, so teardown still verifies ownership.
-        if reply["code"] in (102, 250) or (
-            reply["code"] == 1807 and reply["message"].startswith("request is rejected by limiter, error: ")
-        ):
-            raise CollectionCreateRejected(reply)
+        phase = reply.phase if isinstance(reply, _RedactedReply) else create_rejection_phase(reply, owner)
+        if phase is not None:
+            raise CollectionCreateRejected(reply, phase)
         assert reply["code"] == 0, reply
         # A failed Insert or a worker exit must not turn an acknowledged Create into an unknown one.
         on_created()

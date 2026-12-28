@@ -261,7 +261,7 @@ func dropRunningRequestCollection(t *testing.T, ctx context.Context, app *base.M
 	if err == nil {
 		return attempted, false
 	}
-	t.Errorf("Clean up collection %q: %v", name, err)
+	t.Errorf("Clean up collection %q: %v", name, runningStorageError(err))
 	if !transientRunningCleanup(err) {
 		return attempted, !attempted && runningLookupDenied(err)
 	}
@@ -293,7 +293,7 @@ func dropRunningRequestCollection(t *testing.T, ctx context.Context, app *base.M
 		if err == nil {
 			break
 		}
-		t.Errorf("Recheck cleanup of %q: %v", name, err)
+		t.Errorf("Recheck cleanup of %q: %v", name, runningStorageError(err))
 		if !transientRunningCleanup(err) {
 			return attempted, !failedDrop && runningLookupDenied(err)
 		}
@@ -1668,6 +1668,25 @@ func requireRunningCount(t *testing.T, result client.ResultSet, expected int64) 
 
 const runningExternalRows = 40_000
 
+// Redact only at the reporting boundary. Cleanup decisions need the original error.
+func runningStorageError(err error) error {
+	if err == nil {
+		return nil
+	}
+	// Service messages can contain partial or escaped credentials.
+	var coded interface{ Code() int32 }
+	if errors.As(err, &coded) {
+		return fmt.Errorf("Milvus code %d", coded.Code())
+	}
+	if resp := miniogo.ToErrorResponse(err); resp.StatusCode != 0 {
+		return fmt.Errorf("external storage: HTTP %d", resp.StatusCode)
+	}
+	if st, ok := status.FromError(err); ok {
+		return fmt.Errorf("gRPC %s", st.Code())
+	}
+	return fmt.Errorf("external storage error (%T)", err)
+}
+
 func TestCancelGoExternalSearchAndQuery(t *testing.T) {
 	const dim, nq, files = 512, 16384, 10
 	const rowsPerFile = runningExternalRows / files
@@ -1677,7 +1696,12 @@ func TestCancelGoExternalSearchAndQuery(t *testing.T) {
 	creates := &runningRequestSearchWireCounter{methods: []string{"/CreateCollection"}}
 	cfg.DialOptions = append(cfg.DialOptions, grpc.WithStatsHandler(calls), grpc.WithStatsHandler(creates),
 		grpc.WithChainUnaryInterceptor(checkRunningSearchTarget("embedding", "L2"), checkRunningDQLResponse))
-	app := hp.CreateMilvusClient(ctx, t, cfg)
+	// External collection responses may contain storage credentials. Avoid the
+	// shared request/response logger while preserving the wire checks above.
+	sdk, err := client.New(ctx, cfg)
+	require.NoError(t, err)
+	app := &base.MilvusClient{Client: sdk}
+	t.Cleanup(func() { app.Close(ctx) })
 	operator := hp.CreateDefaultMilvusClient(ctx, t)
 	storeConfig := getMinIOConfig()
 	// MinIO can upload even if URL delimiters invalidate the external source used by Proxy.
@@ -1710,7 +1734,7 @@ func TestCancelGoExternalSearchAndQuery(t *testing.T) {
 	if !configured && (err != nil || !exists) {
 		t.Skipf("Optional local MinIO bucket %q is unavailable", storeConfig.bucket)
 	}
-	require.NoError(t, err, "Cannot access MinIO bucket %q", storeConfig.bucket)
+	require.NoError(t, runningStorageError(err), "Cannot access MinIO bucket %q", storeConfig.bucket)
 	require.True(t, exists, "MinIO bucket %q does not exist", storeConfig.bucket)
 
 	name := common.GenRandomString("rr_external", 10)
@@ -1748,11 +1772,11 @@ func TestCancelGoExternalSearchAndQuery(t *testing.T) {
 				firstErr := err
 				exists, err = hasCollection()
 				if err != nil {
-					t.Errorf("Verify absence of %q (first attempt): %v", name, firstErr)
+					t.Errorf("Verify absence of %q (first attempt): %v", name, runningStorageError(firstErr))
 				}
 			}
 			if err != nil {
-				t.Errorf("Verify absence of %q: %v; retained Parquet objects: %v", name, err, objects)
+				t.Errorf("Verify absence of %q: %v; retained Parquet objects: %v", name, runningStorageError(err), objects)
 				return
 			}
 			if exists {
@@ -1792,7 +1816,7 @@ func TestCancelGoExternalSearchAndQuery(t *testing.T) {
 							// Recheck ownership once within the remaining cleanup budget.
 							info, err = store.StatObject(cleanup, storeConfig.bucket, key, opts)
 							if err != nil {
-								t.Errorf("recheck pending Parquet upload %q: %v", key, err)
+								t.Errorf("recheck pending Parquet upload %q: %v", key, runningStorageError(err))
 								return
 							}
 						}
@@ -1804,7 +1828,7 @@ func TestCancelGoExternalSearchAndQuery(t *testing.T) {
 							version = info.VersionID
 							break
 						}
-						t.Errorf("verify Parquet upload %q (delete marker: %t): %v", key, info.IsDeleteMarker, err)
+						t.Errorf("verify Parquet upload %q (delete marker: %t): %v", key, info.IsDeleteMarker, runningStorageError(err))
 						return
 					}
 				}
@@ -1813,9 +1837,9 @@ func TestCancelGoExternalSearchAndQuery(t *testing.T) {
 					return
 				}
 				if errors.Is(err, errRunningParquetReplay) {
-					t.Logf("rechecking external test object %q: %v", key, err)
+					t.Logf("rechecking external test object %q: %v", key, runningStorageError(err))
 				} else {
-					t.Errorf("remove external test object %q: %v", key, err)
+					t.Errorf("remove external test object %q: %v", key, runningStorageError(err))
 					if !interruptedRunningParquetDelete(err) {
 						return
 					}
@@ -1826,7 +1850,7 @@ func TestCancelGoExternalSearchAndQuery(t *testing.T) {
 				info, err := store.StatObject(check, storeConfig.bucket, key, miniogo.StatObjectOptions{VersionID: version})
 				if err != nil {
 					if !runningParquetMissing(info, err) {
-						t.Errorf("verify failed deletion of %q (delete marker: %t): %v", key, info.IsDeleteMarker, err)
+						t.Errorf("verify failed deletion of %q (delete marker: %t): %v", key, info.IsDeleteMarker, runningStorageError(err))
 					}
 					return
 				}
@@ -1835,7 +1859,7 @@ func TestCancelGoExternalSearchAndQuery(t *testing.T) {
 					return
 				}
 				if err := removeRunningParquet(check, store, storeConfig.bucket, key, info.VersionID); err != nil {
-					t.Errorf("retry removal of %q: %v", key, err)
+					t.Errorf("retry removal of %q: %v", key, runningStorageError(err))
 				}
 			})
 		}
@@ -1865,7 +1889,7 @@ func TestCancelGoExternalSearchAndQuery(t *testing.T) {
 		if err != nil && statusCode != 0 && transport.putErr != nil && !errors.Is(err, transport.putErr) {
 			err = fmt.Errorf("%v: %w", transport.putErr, err)
 		}
-		require.NoError(t, err, "upload Parquet file to MinIO: %s", key)
+		require.NoError(t, runningStorageError(err), "upload Parquet file to MinIO: %s", key)
 		versions[key] = info.VersionID
 		uploadPending = false
 	}
@@ -1882,17 +1906,17 @@ func TestCancelGoExternalSearchAndQuery(t *testing.T) {
 	} else if creates.sent.Load() == 0 {
 		creation = runningCreateRejected
 	}
-	require.NoError(t, err)
+	require.NoError(t, runningStorageError(err))
 	// A retry after the first job completes would allocate a new job ID.
 	refresh, err := app.RefreshExternalCollection(ctx, client.NewRefreshExternalCollectionOption(name), client.WithRetryTransportDisabled())
-	require.NoError(t, err)
+	require.NoError(t, runningStorageError(err))
 	jobID := refresh.JobID
 	require.Positive(t, jobID)
 	// Validate each observation, including the first completion and its confirmation.
 	checkRefresh := func(pollCtx context.Context) entity.RefreshExternalCollectionState {
 		t.Helper()
 		progress, err := app.GetRefreshExternalCollectionProgress(pollCtx, client.NewGetRefreshExternalCollectionProgressOption(jobID))
-		require.NoError(t, err)
+		require.NoError(t, runningStorageError(err))
 		require.NotNil(t, progress)
 		require.Equal(t, jobID, progress.JobID)
 		require.Equal(t, name, progress.CollectionName)
@@ -1902,7 +1926,7 @@ func TestCancelGoExternalSearchAndQuery(t *testing.T) {
 		case entity.RefreshStateCompleted:
 			require.EqualValues(t, 100, progress.Progress)
 		case entity.RefreshStateFailed:
-			t.Fatalf("Refresh job %d failed: %s", jobID, progress.Reason)
+			t.Fatalf("Refresh job %d failed", jobID)
 		case entity.RefreshStatePending, entity.RefreshStateInProgress:
 		default:
 			t.Fatalf("Unexpected refresh state %d for job %d", progress.State, jobID)
