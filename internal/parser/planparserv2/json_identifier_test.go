@@ -46,6 +46,8 @@ func TestJSONIdentifierKeyContainingBracketPair(t *testing.T) {
 		{`JSONField[r"a][b"] == 1`, []string{"a][b"}},
 		{`JSONField["plain"] == 1`, []string{"plain"}},
 		{`JSONField["a"]["b"] == 1`, []string{"a", "b"}},
+		{`JSONField["a\"][b"] == 1`, []string{`a\"][b`}},
+		{`ArrayField[0] == 1`, []string{"0"}},
 	}
 
 	for _, tc := range cases {
@@ -55,4 +57,57 @@ func TestJSONIdentifierKeyContainingBracketPair(t *testing.T) {
 			require.Equal(t, tc.want, nestedPathFromExpr(t, expr), tc.expr)
 		})
 	}
+}
+
+func TestSplitJSONIdentifierKeys(t *testing.T) {
+	field, segments, err := splitJSONIdentifierKeys(`JSONField["a][b"]["c"]`)
+	require.NoError(t, err)
+	require.Equal(t, "JSONField", field)
+	require.Equal(t, []string{`"a][b"`, `"c"`}, segments)
+
+	field, segments, err = splitJSONIdentifierKeys(`JSONField[r"a][b"]`)
+	require.NoError(t, err)
+	require.Equal(t, "JSONField", field)
+	require.Equal(t, []string{`r"a][b"`}, segments)
+
+	field, segments, err = splitJSONIdentifierKeys(`ArrayField[0]`)
+	require.NoError(t, err)
+	require.Equal(t, "ArrayField", field)
+	require.Equal(t, []string{"0"}, segments)
+
+	invalid := []string{
+		`JSONField`,
+		`["a"]`,
+		`JSONField[`,
+		`JSONField["unterminated]`,
+		`JSONField["a][b"`,
+		`JSONField[]`,
+		`JSONField["a"]x`,
+		`JSONField["a"`,
+		`JSONField["a\"]`,
+		"JSONField[\"abc\\",
+	}
+	for _, identifier := range invalid {
+		t.Run(identifier, func(t *testing.T) {
+			_, _, err := splitJSONIdentifierKeys(identifier)
+			require.Error(t, err, identifier)
+		})
+	}
+}
+
+func TestGetColumnInfoFromJSONIdentifierRejectsInvalidKeys(t *testing.T) {
+	visitor := NewParserVisitor(newTestSchemaHelper(t), nil)
+
+	_, err := visitor.getColumnInfoFromJSONIdentifier(`JSONField`)
+	require.Error(t, err)
+
+	_, err = visitor.getColumnInfoFromJSONIdentifier(`JSONField[foo]`)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "json key must be enclosed")
+
+	_, err = visitor.getColumnInfoFromJSONIdentifier(`JSONField[""]`)
+	require.Error(t, err)
+
+	_, err = visitor.getColumnInfoFromJSONIdentifier(`ArrayField["a][b"]`)
+	require.Error(t, err)
 }
