@@ -768,6 +768,7 @@ func (s *CopySegmentTaskSuite) TestQueryTaskOnWorker_TaskNotFoundOnWorkerResetsT
 	taskNotFoundErr := merr.Error(merr.Status(
 		merr.WrapErrImportSysFailedMsg("cannot find import task with id %d", 1001)))
 	cluster.EXPECT().QueryCopySegment(mock.Anything, mock.Anything).Return(nil, taskNotFoundErr)
+	defer mockey.Mock((*session.MockCluster).DropCopySegmentAttempt).Return(nil).Build().UnPatch()
 
 	task := CreateTestCopyTask(100, 2001).(*Task)
 	task.Task.Load().NodeId = 10
@@ -1944,7 +1945,7 @@ func TestDeriveSnapshotSourceRootURI_ByLayout(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := deriveSnapshotSourceRootURI(tt.location, tt.layout)
+			got, err := DeriveSnapshotSourceRootURI(tt.location, tt.layout)
 			require.NoError(t, err)
 			assert.Equal(t, tt.want, got)
 		})
@@ -2773,7 +2774,7 @@ func (s *CopySegmentTaskSuite) TestSyncCopySegmentTask_ForeignManifestIndexEntry
 
 	err := SyncCopySegmentTask(context.TODO(), task, resp, copyMeta, m, testCopyIndexMeta(m))
 	s.Require().Error(err)
-	s.ErrorIs(err, merr.ErrServiceInternal)
+	s.ErrorIs(err, merr.ErrDataIntegrity)
 	s.Contains(err.Error(), "2001", "the error must name the segment")
 	s.Contains(err.Error(), "5001", "the error must name the foreign index ID")
 
@@ -3108,6 +3109,61 @@ func testCopyIndexMeta(m *meta.Meta) *index.IndexMeta {
 }
 
 type snapshotReadTarget struct{ SnapshotSource }
+
+func TestLoadCopySnapshotKeepsPinnedGeneration(t *testing.T) {
+	ctx := t.Context()
+	source := &snapshotReadTarget{}
+	byName := mockey.Mock((*snapshotReadTarget).ReadSnapshotData).Return(&snapshotstorage.SnapshotData{
+		SnapshotInfo: &datapb.SnapshotInfo{Id: 11},
+	}, nil).Build()
+	defer byName.UnPatch()
+	byPin := mockey.Mock((*snapshotReadTarget).ReadSnapshotDataByPin).To(func(_ *snapshotReadTarget, _ context.Context, collectionID int64, name string, includeSegments bool, pinID int64) (*snapshotstorage.SnapshotData, error) {
+		require.EqualValues(t, 1, collectionID)
+		require.Equal(t, "cut", name)
+		require.True(t, includeSegments)
+		if pinID != 900 {
+			return nil, merr.ErrSnapshotNotFound
+		}
+		return &snapshotstorage.SnapshotData{SnapshotInfo: &datapb.SnapshotInfo{Id: 10}}, nil
+	}).Build()
+	defer byPin.UnPatch()
+	generation := int64(10)
+	byID := mockey.Mock((*snapshotReadTarget).ReadSnapshotDataByID).To(func(_ *snapshotReadTarget, _ context.Context, collectionID int64, name string, segments bool, id int64) (*snapshotstorage.SnapshotData, error) {
+		require.EqualValues(t, 1, collectionID)
+		require.Equal(t, "cut", name)
+		require.True(t, segments)
+		require.EqualValues(t, 10, id)
+		return &snapshotstorage.SnapshotData{SnapshotInfo: &datapb.SnapshotInfo{Id: generation}}, nil
+	}).Build()
+	defer byID.UnPatch()
+	exact := &Job{CopySegmentJob: &datapb.CopySegmentJob{JobId: 12, SourceCollectionId: 1, SnapshotName: "cut", PinId: 901, SnapshotId: 10}, SnapshotCache: &CopySegmentSnapshotCache{}}
+	data, err := loadCopySnapshot(ctx, exact, source, nil, nil)
+	require.NoError(t, err)
+	require.EqualValues(t, 10, data.SnapshotInfo.GetId())
+	generation = 11
+	exact.SnapshotCache = &CopySegmentSnapshotCache{}
+	_, err = loadCopySnapshot(ctx, exact, source, nil, nil)
+	require.ErrorIs(t, err, merr.ErrDataIntegrity)
+	require.Zero(t, byPin.Times())
+	require.Zero(t, byName.Times())
+	load := func(pinID int64) (*snapshotstorage.SnapshotData, error) {
+		job := &Job{
+			CopySegmentJob: &datapb.CopySegmentJob{JobId: 12, SourceCollectionId: 1, SnapshotName: "cut", PinId: pinID},
+			SnapshotCache:  &CopySegmentSnapshotCache{},
+		}
+		return loadCopySnapshot(ctx, job, source, nil, nil)
+	}
+	old, err := load(900)
+	require.NoError(t, err)
+	require.EqualValues(t, 10, old.SnapshotInfo.GetId())
+	_, err = load(901)
+	require.ErrorIs(t, err, merr.ErrSnapshotNotFound)
+	require.Zero(t, byName.Times(), "an expired pin must not resolve a namesake")
+	current, err := load(0)
+	require.NoError(t, err)
+	require.EqualValues(t, 11, current.SnapshotInfo.GetId())
+	require.Equal(t, 1, byName.Times())
+}
 
 func (s *CopySegmentTaskSuite) TestSyncCopySegmentTask_NewCollectionRemainsImporting() {
 	ctx := context.Background()

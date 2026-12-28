@@ -42,6 +42,8 @@ import (
 func TestRestoreCollectionVisibilityAfterDurableCompletion(t *testing.T) {
 	collection := &model.Collection{CollectionID: 10, DBID: 1, DBName: "default", Name: "restored", State: etcdpb.CollectionState_CollectionRestoring}
 	mt := &MetaTable{catalog: &kvrootcoord.Catalog{}, collID2Meta: map[int64]*model.Collection{10: collection}}
+	mt.rebuildAvailableCollectionCountLocked()
+	require.Equal(t, 1, mt.availableCollectionCount)
 	_, err := mt.GetCollectionByID(t.Context(), "default", 10, typeutil.MaxTimestamp, false)
 	require.ErrorIs(t, err, merr.ErrCollectionNotFound)
 	internal, err := mt.GetCollectionByID(t.Context(), "default", 10, typeutil.MaxTimestamp, true)

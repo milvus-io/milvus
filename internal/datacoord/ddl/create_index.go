@@ -27,6 +27,9 @@ import (
 )
 
 func (c *Callbacks) createIndexV2AckCallback(ctx context.Context, result message.BroadcastResultCreateIndexMessageV2) error {
+	if skip, err := c.checkRestoreDDL(ctx, result.Message.Header().GetCollectionId(), result.Message.MessageType()); skip || err != nil {
+		return err
+	}
 	fieldIndex := result.Message.MustBody().FieldIndex
 	idx := model.UnmarshalIndexModel(fieldIndex)
 	if index.IsPKIndex(idx) {

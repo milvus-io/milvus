@@ -231,7 +231,7 @@ func (c *Core) IsCollectionDropped(ctx context.Context, collectionID int64) (boo
 	switch collection.State {
 	case pb.CollectionState_CollectionDropping, pb.CollectionState_CollectionDropped:
 		return true, nil
-	case pb.CollectionState_CollectionCreating, pb.CollectionState_CollectionCreated, pb.CollectionState_CollectionRestoring:
+	case pb.CollectionState_CollectionCreating, pb.CollectionState_CollectionCreated, pb.CollectionState_CollectionRestoring, pb.CollectionState_CollectionRestoreFailed:
 		return false, nil
 	default:
 		return false, merr.WrapErrDataIntegrityMsg("collection %d has unknown state %d", collectionID, collection.State)
@@ -247,7 +247,7 @@ func (c *Core) ValidateDataViewCollectionForRecovery(ctx context.Context, collec
 		return false, err
 	}
 	switch collection.State {
-	case pb.CollectionState_CollectionCreated, pb.CollectionState_CollectionRestoring:
+	case pb.CollectionState_CollectionCreated, pb.CollectionState_CollectionRestoring, pb.CollectionState_CollectionRestoreFailed:
 		return true, nil
 	case pb.CollectionState_CollectionCreating,
 		pb.CollectionState_CollectionDropping,
