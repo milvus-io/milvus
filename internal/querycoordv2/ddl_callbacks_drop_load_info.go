@@ -44,6 +44,12 @@ func (s *Server) broadcastDropLoadConfigCollectionV2ForReleaseCollection(ctx con
 	}
 
 	if !s.meta.Exist(ctx, req.GetCollectionID()) {
+		// QueryCoord may have dropped the load meta itself, for example on a
+		// load timeout, and recorded why. The user now releases the collection:
+		// from here on it is not loaded because the user said so. The record is
+		// removed under the collection lock, so a concurrent load cannot lose a
+		// failure that it records later.
+		meta.GlobalFailedLoadCache.Remove(req.GetCollectionID())
 		return errReleaseCollectionNotLoaded
 	}
 	msg := message.NewDropLoadConfigMessageBuilderV2().

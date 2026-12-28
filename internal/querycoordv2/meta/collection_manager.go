@@ -145,12 +145,14 @@ func (m *CollectionManager) Recover(ctx context.Context, broker Broker) error {
 			mlog.Info(ctx, "skip recovery and release collection due to invalid replica number",
 				mlog.FieldCollectionID(collection.GetCollectionID()),
 				mlog.Int32("replicaNumber", collection.GetReplicaNumber()))
+			GlobalFailedLoadCache.RecordRelease(collection.GetCollectionID(), "invalid replica number in the load meta")
 			m.catalog.ReleaseCollection(ctx, collection.GetCollectionID())
 			continue
 		}
 
 		if collection.GetStatus() != querypb.LoadStatus_Loaded {
 			if collection.RecoverTimes >= paramtable.Get().QueryCoordCfg.CollectionRecoverTimesLimit.GetAsInt32() {
+				GlobalFailedLoadCache.RecordRelease(collection.GetCollectionID(), "load not finished after repeated coordinator recoveries")
 				m.catalog.ReleaseCollection(ctx, collection.CollectionID)
 				mlog.Info(ctx, "recover loading collection times reach limit, release collection",
 					mlog.FieldCollectionID(collection.CollectionID),
@@ -188,6 +190,7 @@ func (m *CollectionManager) Recover(ctx context.Context, broker Broker) error {
 			// Partitions not loaded done should be deprecated
 			if partition.GetStatus() != querypb.LoadStatus_Loaded {
 				if partition.RecoverTimes >= paramtable.Get().QueryCoordCfg.CollectionRecoverTimesLimit.GetAsInt32() {
+					GlobalFailedLoadCache.RecordRelease(collection, "load not finished after repeated coordinator recoveries")
 					m.catalog.ReleaseCollection(ctx, collection)
 					mlog.Info(ctx, "recover loading partition times reach limit, release collection",
 						mlog.FieldCollectionID(collection),
