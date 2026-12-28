@@ -20,6 +20,7 @@ import (
 	"context"
 	"encoding/json"
 	"slices"
+	"strconv"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -641,7 +642,7 @@ func TestEnsureSplitPrewarmPinsTargetsWithoutChasingMovingDataVersion(t *testing
 	prewarming.State = datapb.ShardSplitTaskState_ShardSplitPrewarming
 	require.NoError(t, s.meta.SaveShardSplitTask(ctx, nil, prewarming))
 
-	// First ensureSplitPrewarm publishes targets once and passes zero DataVersion to SplitViewsReady.
+	// First ensureSplitPrewarm publishes targets once and passes the pinned DataVersion v1 to SplitViewsReady.
 	ready, err := s.ensureSplitPrewarm(ctx, prewarming)
 	require.NoError(t, err)
 	require.False(t, ready)
@@ -684,11 +685,182 @@ func TestEnsureSplitPrewarmPinsTargetsWithoutChasingMovingDataVersion(t *testing
 	require.NotEqual(t, v1, qviews.FromProtoDataVersion(flushed.GetDataVersion()))
 	require.Equal(t, qviews.FromProtoDataVersion(flushed.GetDataVersion()), v2, "must not re-publish prewarm view on source flush or under Switching guard")
 	for _, ver := range views.versions {
-		require.Equal(t, qviews.DataVersion{}, ver)
+		require.Equal(t, v1, ver)
 	}
 	cur, err := s.meta.ActiveShardSplit(ctx, prewarming.CollectionId)
 	require.NoError(t, err)
 	require.Equal(t, datapb.ShardSplitTaskState_ShardSplitSwitching, cur.GetState())
+}
+
+type minVersionSplitViews struct {
+	loaded    bool
+	upVersion qviews.DataVersion
+	checked   []qviews.DataVersion
+}
+
+func (v *minVersionSplitViews) SplitCollectionLoaded(int64) bool { return v.loaded }
+func (v *minVersionSplitViews) SplitViewsReady(_ int64, _ []string, required qviews.DataVersion, _ bool) bool {
+	v.checked = append(v.checked, required)
+	return v.upVersion != (qviews.DataVersion{}) && v.upVersion.GTE(required)
+}
+func (v *minVersionSplitViews) ReleaseSplitShard(context.Context, int64, string) error { return nil }
+
+func TestSplitPrewarmRepublishesAndPinsNewVersionAfterCompactingBounceBack(t *testing.T) {
+	ctx := t.Context()
+	s, task, _, _ := splitFixture(t)
+	views := &minVersionSplitViews{loaded: true}
+	s.SetSplitQueryViews(views)
+	lock := mockey.Mock((*ddl.Callbacks).StartBroadcastWithCollectionID).Return(&noopBroadcastAPI{}, nil).Build()
+	defer lock.UnPatch()
+
+	// Seed an initial pure segment 10 on source S and publish it to S's DataView.
+	require.NoError(t, s.meta.AddSegment(ctx, meta.NewSegmentInfo(&datapb.SegmentInfo{
+		ID: 10, CollectionID: task.CollectionId, PartitionID: 12,
+		InsertChannel: task.SourceVchannel, SplitTargetVchannel: task.TargetVchannels[0],
+		State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L1, TransformStartAfterTimetick: 10,
+	})))
+	initView, commit, abort, err := s.meta.DataViewManager.PrepareFlush(ctx, dataview.FlushDataViewEvent{
+		CollectionID:           task.CollectionId,
+		GrowingTransformStarts: map[string]uint64{task.SourceVchannel: 12},
+		Segments: []dataview.LoadableSegment{{
+			SegmentID: 10, PartitionID: 12, VChannel: task.SourceVchannel,
+			SplitTargetVchannel: task.TargetVchannels[0], ManifestVersion: 1, TransformStartAfterTimetick: 10,
+		}},
+	})
+	require.NoError(t, err)
+	require.NoError(t, s.meta.Catalog.Update(ctx, metastore.SaveDataView(initView)))
+	commit()
+	abort()
+
+	// Hold an active import so Epoch 1 Prewarming stays parked even after replicas reach ver1.
+	holdJob := bulkimport.NewJob(&datapb.ImportJob{
+		JobID:        901,
+		CollectionID: task.CollectionId,
+		Vchannels:    []string{task.SourceVchannel},
+		State:        internalpb.ImportJobState_Importing,
+	})
+	require.NoError(t, s.importMeta.AddJob(ctx, holdJob))
+
+	prewarming := proto.CloneOf(task)
+	prewarming.State = datapb.ShardSplitTaskState_ShardSplitPrewarming
+	require.NoError(t, s.meta.SaveShardSplitTask(ctx, nil, prewarming))
+
+	// Epoch 1: ensureSplitPrewarm publishes ver1 once and waits for replicas to reach ver1.
+	require.NoError(t, s.stepShardSplit(ctx, prewarming, true, false))
+	ver1, ok := s.getSplitPrewarmVersion(prewarming.TaskId)
+	require.True(t, ok)
+	require.NotEqual(t, qviews.DataVersion{}, ver1)
+	ready, err := s.splitTargetsReady(ctx, prewarming)
+	require.NoError(t, err)
+	require.False(t, ready)
+
+	views.upVersion = ver1
+	ready, err = s.splitTargetsReady(ctx, prewarming)
+	require.NoError(t, err)
+	require.True(t, ready)
+	require.NoError(t, s.stepShardSplit(ctx, prewarming, true, false))
+
+	// Pre-Prepare import completes and publishes a mixed segment 20 (SplitTargetVchannel == "") on S!
+	require.NoError(t, s.importMeta.RemoveJob(ctx, holdJob.GetJobID()))
+	require.NoError(t, s.meta.AddSegment(ctx, meta.NewSegmentInfo(&datapb.SegmentInfo{
+		ID: 20, CollectionID: task.CollectionId, PartitionID: 12,
+		InsertChannel: task.SourceVchannel, SplitTargetVchannel: "",
+		State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L1, TransformStartAfterTimetick: 10,
+	})))
+	mixedView, commit, abort, err := s.meta.DataViewManager.PrepareFlush(ctx, dataview.FlushDataViewEvent{
+		CollectionID:           task.CollectionId,
+		GrowingTransformStarts: map[string]uint64{task.SourceVchannel: 14},
+		Segments: []dataview.LoadableSegment{{
+			SegmentID: 20, PartitionID: 12, VChannel: task.SourceVchannel,
+			ManifestVersion: 1, TransformStartAfterTimetick: 10,
+		}},
+	})
+	require.NoError(t, err)
+	require.NoError(t, s.meta.Catalog.Update(ctx, metastore.SaveDataView(mixedView)))
+	commit()
+	abort()
+
+	// Prewarming bounces back to Compacting and clears the Epoch 1 pinned prewarm version.
+	require.NoError(t, s.stepShardSplit(ctx, prewarming, true, false))
+	compacting, err := s.meta.ActiveShardSplit(ctx, task.CollectionId)
+	require.NoError(t, err)
+	require.Equal(t, datapb.ShardSplitTaskState_ShardSplitCompacting, compacting.GetState())
+	_, ok = s.getSplitPrewarmVersion(task.TaskId)
+	require.False(t, ok, "bounce-back to Compacting must clear stale prewarmVersion")
+	ready, err = s.splitTargetsReady(ctx, prewarming)
+	require.NoError(t, err)
+	require.False(t, ready, "secondary precondition must not report ready against Epoch 1 views before Epoch 2 re-publishes")
+
+	// Simulate HashSplitCompaction replacing mixed segment 20 with pure segments 21 (T0) and 22 (T1) on S.
+	s.meta.Segments.DropSegment(20)
+	for i, id := range []int64{21, 22} {
+		require.NoError(t, s.meta.AddSegment(ctx, meta.NewSegmentInfo(&datapb.SegmentInfo{
+			ID: id, CollectionID: task.CollectionId, PartitionID: 12,
+			InsertChannel: task.SourceVchannel, SplitTargetVchannel: task.TargetVchannels[i],
+			State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L1, TransformStartAfterTimetick: 10,
+		})))
+	}
+	_, nextView, commitSplit, abortSplit, _, err := s.meta.DataViewManager.BeginSplitViewUpdate(ctx, task.CollectionId)
+	require.NoError(t, err)
+	for _, sh := range nextView.GetShards() {
+		if sh.GetVchannel() == task.SourceVchannel {
+			sh.Partitions = []*viewpb.DataViewOfPartition{{
+				PartitionId:                         12,
+				SegmentIds:                          []int64{10, 21, 22},
+				SegmentManifestVersions:             []int64{1, 1, 1},
+				SegmentTransformStartAfterTimeticks: []uint64{10, 10, 10},
+			}}
+		}
+	}
+	require.NoError(t, s.meta.Catalog.Update(ctx, metastore.SaveDataView(nextView)))
+	require.NoError(t, commitSplit())
+	abortSplit()
+
+	// Step Compacting -> enters Epoch 2 Prewarming.
+	require.NoError(t, s.stepShardSplit(ctx, compacting, true, false))
+	prewarming2, err := s.meta.ActiveShardSplit(ctx, task.CollectionId)
+	require.NoError(t, err)
+	require.Equal(t, datapb.ShardSplitTaskState_ShardSplitPrewarming, prewarming2.GetState())
+
+	// Epoch 2 Prewarming re-publishes DataView (ver2 > ver1) and blocks Switching while
+	// replicas are still at Epoch 1's ver1!
+	views.checked = nil
+	require.NoError(t, s.stepShardSplit(ctx, prewarming2, true, false))
+	ver2, ok := s.getSplitPrewarmVersion(task.TaskId)
+	require.True(t, ok)
+	require.True(t, ver2.GT(ver1), "Epoch 2 must pin updated prewarmVersion %v > Epoch 1 %v", ver2, ver1)
+	require.Equal(t, []qviews.DataVersion{ver2}, views.checked)
+	stillPrewarming, err := s.meta.ActiveShardSplit(ctx, task.CollectionId)
+	require.NoError(t, err)
+	require.Equal(t, datapb.ShardSplitTaskState_ShardSplitPrewarming, stillPrewarming.GetState(), "must wait for replicas to reach ver2 before Switching")
+
+	// Verify T0 and T1 in latest DataView now include pure segments 21 and 22.
+	latestRef, err := s.meta.DataViewManager.Latest(ctx, task.CollectionId)
+	require.NoError(t, err)
+	for _, sh := range latestRef.DataView().GetShards() {
+		switch sh.GetVchannel() {
+		case task.TargetVchannels[0]:
+			require.Equal(t, []int64{10, 21}, sh.GetPartitions()[0].GetSegmentIds())
+		case task.TargetVchannels[1]:
+			require.Equal(t, []int64{22}, sh.GetPartitions()[0].GetSegmentIds())
+		}
+	}
+	latestRef.Deref()
+
+	// Simulated DataCoord restart (in-memory pin cleared) re-pins ver2 without bumping CompactVersion again.
+	s.clearSplitPrewarmVersion(task.TaskId)
+	_, err = s.ensureSplitPrewarm(ctx, prewarming2)
+	require.NoError(t, err)
+	repinned, ok := s.getSplitPrewarmVersion(task.TaskId)
+	require.True(t, ok)
+	require.Equal(t, ver2, repinned)
+
+	// Once replicas catch up to ver2, Prewarming transitions cleanly to Switching.
+	views.upVersion = ver2
+	require.NoError(t, s.stepShardSplit(ctx, prewarming2, true, false))
+	switchedState, err := s.meta.ActiveShardSplit(ctx, task.CollectionId)
+	require.NoError(t, err)
+	require.Equal(t, datapb.ShardSplitTaskState_ShardSplitSwitching, switchedState.GetState())
 }
 
 func TestSplitGatesPKUpdateMaxShardNumHotShardAutoCapsAndDeferredClassification(t *testing.T) {
@@ -841,14 +1013,20 @@ func TestHashSplitSegmentChangeSourceStagingTimeoutExemptionAndIsSortedByNamespa
 	require.NoError(t, (&model.SegmentChangeGroup{GroupID: 1, CollectionID: 1, Source: model.SegmentChangeSourceHashSplit}).Validate())
 	require.Error(t, (&model.SegmentChangeGroup{GroupID: 1, CollectionID: 1, Source: model.SegmentChangeSourceHashSplit, AwaitCommitFence: true}).Validate())
 
-	// [L4] IsSortedByNamespace segments (IsSorted == false, IsSortedByNamespace == true)
-	// batch 1-by-1 in compactMixedSourceSegments so DataNode preserves IsSortedByNamespace.
-	for _, id := range []int64{601, 602} {
+	// [L4 & NEW-L1] IsSortedByNamespace segments batch 1-by-1 in compactMixedSourceSegments
+	// even when BOTH IsSorted == true and IsSortedByNamespace == true under UseMergeSort=true,
+	// so DataNode never merge-sorts namespace-sorted segments via PK-only hashSplitMergeSort.
+	splitConfig(t, &Params.DataNodeCfg.UseMergeSort, "true")
+	splitConfig(t, &Params.DataNodeCfg.MaxSegmentMergeSort, "8")
+	for _, tc := range []struct {
+		id     int64
+		sorted bool
+	}{{601, false}, {602, false}, {603, true}, {604, true}} {
 		require.NoError(t, s.meta.AddSegment(ctx, meta.NewSegmentInfo(&datapb.SegmentInfo{
-			ID: id, CollectionID: task.CollectionId, PartitionID: 12,
+			ID: tc.id, CollectionID: task.CollectionId, PartitionID: 12,
 			InsertChannel: task.SourceVchannel, State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L1,
-			IsSorted: false, IsSortedByNamespace: true, NumOfRows: 20, TransformStartAfterTimetick: 10,
-			Binlogs: []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{LogID: id, MemorySize: 1024}}}},
+			IsSorted: tc.sorted, IsSortedByNamespace: true, NumOfRows: 20, TransformStartAfterTimetick: 10,
+			Binlogs: []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{LogID: tc.id, MemorySize: 1024}}}},
 		})))
 	}
 	var nextID int64 = 7000
@@ -860,9 +1038,11 @@ func TestHashSplitSegmentChangeSourceStagingTimeoutExemptionAndIsSortedByNamespa
 	done, err := s.compactMixedSourceSegments(ctx, compacting)
 	require.NoError(t, err)
 	require.False(t, done)
-	require.Len(t, queue.jobs, 2)
+	require.Len(t, queue.jobs, 4)
 	require.Equal(t, []int64{601}, queue.jobs[0].GetInputSegments())
 	require.Equal(t, []int64{602}, queue.jobs[1].GetInputSegments())
+	require.Equal(t, []int64{603}, queue.jobs[2].GetInputSegments())
+	require.Equal(t, []int64{604}, queue.jobs[3].GetInputSegments())
 
 	// MixCompactionTask.BuildCompactionRequest propagates IsSortedByNamespace into CompactionSegmentBinlogs.
 	mixTask := ctask.NewMixCompactionTask(queue.jobs[0], s.allocator, s.meta, nil, index.NewTestVersionManager())
@@ -946,10 +1126,8 @@ func TestCreateSnapshotPostLockRoutingImportAckFilteringAndManifestRestoreGates(
 	})
 	require.NoError(t, err)
 	require.ErrorIs(t, merr.Error(status), merr.ErrServiceNotReady)
-	require.NoError(t, s.CompleteDroppedShardSplit(ctx, cWithDB.ID))
-
-	// 3. [H8] CreateSnapshot uses post-lock s.meta.GetCollection DDLChannels() (including split targets added before lock)
-	// and rejects concurrent rename after lock acquisition.
+	// 2b. [NEW-L3.2] CreateSnapshot rejected by CheckShardSplitOperation returns ErrServiceNotReady
+	// and sets recordDuration = false (does not observe DataCoordSnapshotCreateDuration).
 	s.snapshotManager = snapshot.NewSnapshotManager(nil, nil, nil, nil, nil, nil, nil, nil)
 	snapGetPatch := mockey.Mock((*snapshot.Manager).GetSnapshot).Return(nil, merr.WrapErrSnapshotNotFound("s1", "not found")).Build()
 	defer snapGetPatch.UnPatch()
@@ -958,6 +1136,20 @@ func TestCreateSnapshotPostLockRoutingImportAckFilteringAndManifestRestoreGates(
 	preLockColl.VChannelNames = []string{"p0_31v0", "p1_31v1"}
 	handlerPatch := mockey.Mock((*embeddedHandler).GetCollection).Return(&preLockColl, nil).Build()
 	defer handlerPatch.UnPatch()
+
+	collLabel := strconv.FormatInt(cWithDB.ID, 10)
+	metrics.DataCoordSnapshotCreateDuration.DeleteLabelValues(collLabel, metrics.FailLabel)
+	metrics.DataCoordSnapshotCreateDuration.DeleteLabelValues(collLabel, metrics.SuccessLabel)
+	beforeSeries := testutil.CollectAndCount(metrics.DataCoordSnapshotCreateDuration)
+	rejResp, err := s.CreateSnapshot(ctx, &datapb.CreateSnapshotRequest{CollectionId: cWithDB.ID, Name: "s_blocked_by_split"})
+	require.NoError(t, err)
+	require.ErrorIs(t, merr.Error(rejResp), merr.ErrServiceNotReady)
+	require.Equal(t, beforeSeries, testutil.CollectAndCount(metrics.DataCoordSnapshotCreateDuration),
+		"CheckShardSplitOperation rejection must not record DataCoordSnapshotCreateDuration")
+	require.NoError(t, s.CompleteDroppedShardSplit(ctx, cWithDB.ID))
+
+	// 3. [H8] CreateSnapshot uses post-lock s.meta.GetCollection DDLChannels() (including split targets added before lock)
+	// and rejects concurrent rename after lock acquisition.
 	s.allocator.(*allocator.MockAllocator).EXPECT().AllocID(mock.Anything).Return(int64(901), nil).Once()
 
 	// Post-lock s.meta has prepared split targets p2_31v2, p3_31v3!

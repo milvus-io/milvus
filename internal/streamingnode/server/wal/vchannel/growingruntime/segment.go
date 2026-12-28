@@ -3,6 +3,7 @@ package growingruntime
 import (
 	"context"
 	"fmt"
+	"math"
 	"sync"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
@@ -54,6 +55,15 @@ func newGrowingSegment(collection *segcore.CCollection, segmentID int64, partiti
 }
 
 func newGrowingSegmentFromVisible(ctx context.Context, collection *segcore.CCollection, visible walview.VisibleSegment) (*growingSegment, error) {
+	return newGrowingSegmentFromVisibleWithSplitBase(ctx, collection, visible, 0)
+}
+
+func newGrowingSegmentFromVisibleWithSplitBase(
+	ctx context.Context,
+	collection *segcore.CCollection,
+	visible walview.VisibleSegment,
+	baseSplitSourceTimeTick uint64,
+) (*growingSegment, error) {
 	segment := newGrowingSegment(collection, visible.SegmentID, visible.PartitionID)
 	segment.fromSplitSource = visible.FromSplitSource
 	if visible.Schema != nil {
@@ -71,6 +81,9 @@ func newGrowingSegmentFromVisible(ctx context.Context, collection *segcore.CColl
 			segment.release()
 			return nil, err
 		}
+	}
+	if visible.FromSplitSource && baseSplitSourceTimeTick > segment.replaySkipThrough && baseSplitSourceTimeTick < math.MaxUint64-1 {
+		segment.replaySkipThrough = baseSplitSourceTimeTick
 	}
 	if visible.SealedAtDataVersion != nil {
 		segment.markFlushed(visible.Assignment.GetCheckpointTimeTick())
@@ -403,7 +416,7 @@ func (s *growingSegment) releaseAt(truncateTo qviews.DataVersion, growing uint64
 }
 
 func (s *growingSegment) shouldSkipFlushedReplayLocked(timetick uint64) bool {
-	return s.flushed && s.flushTimeTick > 0 && timetick <= s.flushTimeTick
+	return s.flushed && ((s.flushTimeTick > 0 && timetick <= s.flushTimeTick) || (s.hasSealedAtDataVersion && s.fromSplitSource))
 }
 
 func (s *growingSegment) safeToReleaseForReplayLocked(appliedGrowingTimeTick uint64) bool {

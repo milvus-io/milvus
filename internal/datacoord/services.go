@@ -2465,6 +2465,7 @@ func (s *Server) CreateSnapshot(ctx context.Context, req *datapb.CreateSnapshotR
 	}
 	defer broadcaster.Close()
 	if err := s.CheckShardSplitOperation(ctx, req.GetCollectionId(), "CreateSnapshot"); err != nil {
+		recordDuration = false
 		return merr.Status(err), nil
 	}
 

@@ -367,7 +367,10 @@ func TestShardSplitPlannerAndDrainingDeleteCertificate(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, done)
 	require.Len(t, queue.jobs, 3, "must not dispatch empty DataNode L0 job when len(l0)==0")
-	require.NoError(t, s.meta.AdvanceSplitSourceTransformStart(ctx, task))
+	for _, id := range []int64{2, 4, 6} {
+		require.EqualValues(t, 10, s.meta.GetSegment(ctx, id).GetTransformStartAfterTimetick())
+	}
+	require.NoError(t, s.meta.FinishShardSplitDrain(ctx, task))
 	for _, id := range []int64{2, 4, 6} {
 		require.EqualValues(t, 20, s.meta.GetSegment(ctx, id).GetTransformStartAfterTimetick())
 	}

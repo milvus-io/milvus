@@ -197,10 +197,10 @@ func (s *Server) compactMixedSourceSegments(ctx context.Context, t *datapb.Shard
 			sortedByNamespace: seg.GetIsSortedByNamespace(),
 		}
 		capSegs := maxUnsortedSegs
-		if k.sorted {
-			capSegs = maxSortedSegs
-		} else if k.sortedByNamespace {
+		if k.sortedByNamespace {
 			capSegs = 1
+		} else if k.sorted {
+			capSegs = maxSortedSegs
 		}
 		segBytes := seg.GetSegmentSize()
 		segRows := seg.GetNumOfRows()
@@ -279,8 +279,8 @@ func (s *Server) compactMixedSourceSegments(ctx context.Context, t *datapb.Shard
 //  2. If live L0 segments exist on S, dispatch Level0DeleteCompaction to bake
 //     them into S's target-pure base segments through T_switch.
 //  3. If zero live L0 segments exist on S and TransformMaterializedTimeTick >=
-//     T_switch, advance TransformStartAfterTimetick locally in DataCoord
-//     without dispatching an empty DataNode L0 compaction job.
+//     T_switch, return ready immediately without dispatching an empty DataNode
+//     L0 compaction job (TryFinishShardSplitDrain advances segment cursors).
 func (s *Server) drainSplitSource(ctx context.Context, t *datapb.ShardSplitTaskInfo) (bool, error) {
 	tick := t.GetSwitchTimeTick()
 	ready, err := s.meta.ShardSplitSwitchReady(ctx, t)

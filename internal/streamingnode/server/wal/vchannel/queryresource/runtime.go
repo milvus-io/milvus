@@ -111,6 +111,7 @@ func (r *QueryRuntime) Initialize(ctx context.Context, view walview.VChannelWALV
 		return r.resourceEventBarrier(ctx, withLock, prepare, covered)
 	}
 	r.prepareSplitView = func(ctx context.Context, target qviews.DataVersion, required int64) error {
+		var covered *walview.SealedVersionCoveredEvent
 		observe := func(e walview.VChannelResourceEvent) bool { return r.ObserveEvent(ctx, e) }
 		if syncSplitSource != nil {
 			if err := syncSplitSource(ctx, target, observe); err != nil {
@@ -121,8 +122,9 @@ func (r *QueryRuntime) Initialize(ctx context.Context, view walview.VChannelWALV
 			if err := syncAssignments(ctx, required, observe); err != nil {
 				return err
 			}
+			covered = &walview.SealedVersionCoveredEvent{StreamingVersion: required}
 		}
-		return r.resourceEventBarrier(ctx, withLock, prepare)
+		return r.resourceEventBarrier(ctx, withLock, prepare, covered)
 	}
 	r.mu.Unlock()
 	for _, module := range r.modules {

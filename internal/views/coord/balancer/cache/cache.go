@@ -39,6 +39,7 @@ type CollectionEntry struct {
 	// Preserve Up history while a desired replica temporarily has no shard manager.
 	releasedUpShards   immutableIndex[bool]
 	targetLoads        immutableIndex[targetLoad]
+	targetSegs         immutableIndex[targetSegGroup]
 	loadedPartitions   map[int64]struct{}
 	loadsAllPartitions bool
 	loadedRows         int64
@@ -121,6 +122,7 @@ type ShardEntry struct {
 	rows                                   ShardSizeStats
 	target                                 *coordview.ViewPlacement
 	targetRows                             map[int64]int64
+	targetSegments                         map[int64]TargetSegment
 	upNodes, preparingNodes, residentNodes []int64
 }
 

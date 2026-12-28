@@ -39,13 +39,25 @@ func (s *schemaRefresh) includes(event walview.VChannelResourceEvent) bool {
 	if event.SplitSourceDrained != nil {
 		return true
 	}
+	if event.QueryBarrier != nil {
+		if event.FromSplitSource {
+			return event.QueryBarrier.TimeTick > s.splitSourceTimeTick
+		}
+		return false
+	}
 	if event.Message != nil {
 		if event.FromSplitSource {
 			return event.Message.TimeTick() > s.splitSourceTimeTick
 		}
 		return event.Message.TimeTick() > s.timeTick
 	}
-	return event.SealedVersionCovered != nil || (event.SegmentSealed != nil && event.SegmentSealed.SealedAtDataVersion.GT(s.version))
+	if event.SealedVersionCovered != nil {
+		return true
+	}
+	if event.SegmentSealed != nil {
+		return event.FromSplitSource || event.SegmentSealed.FromSplitSource || event.SegmentSealed.SealedAtDataVersion.GT(s.version)
+	}
+	return false
 }
 
 // VChannel is implicit in the owning Runtime. Schema/load versions identify
@@ -202,12 +214,18 @@ func (b *viewBinding) prepareSnapshot(ctx context.Context, base walview.VChannel
 	stop := context.AfterFunc(ctx, func() { r.mu.Lock(); stage.err = ctx.Err(); r.cond.Broadcast(); r.mu.Unlock() })
 	defer stop()
 	var view walview.VChannelWALView
+	var initialSplit oracleInitialSplitState
 	if !base.Capture(ctx, target, func(v walview.VChannelWALView) {
 		view = v
 		r.mu.Lock()
 		stage.timeTick = v.BaseGrowingTimeTick
 		stage.splitSourceTimeTick = v.BaseSplitSourceTimeTick
 		stage.version = v.SegmentSnapshot.DataVersion
+		initialSplit = oracleInitialSplitState{
+			hasDrained:     r.hasSplitSourceDrained,
+			drainedVersion: r.splitSourceDrainedVersion,
+			growingTick:    r.splitSourceGrowingTimeTick,
+		}
 		stage.capturing = false
 		r.mu.Unlock()
 	}) {
@@ -287,7 +305,7 @@ func (b *viewBinding) prepareSnapshot(ctx context.Context, base walview.VChannel
 		fieldView := view
 		fieldView.RequiredStreamingVersion = targetRequired
 		fieldView.RequiredFields = []*viewpb.LoadFieldConfig{{FieldId: field.key.fieldID}}
-		oracle, err := provider.buildOracle(ctx, fieldView, paramtable.Get().QueryViewCfg.IDFLazyLoadSealedStats.GetAsBool())
+		oracle, err := provider.buildOracleWithSplitState(ctx, fieldView, paramtable.Get().QueryViewCfg.IDFLazyLoadSealedStats.GetAsBool(), initialSplit)
 		if err != nil {
 			return err
 		}
@@ -306,6 +324,12 @@ func (b *viewBinding) prepareSnapshot(ctx context.Context, base walview.VChannel
 		r.cond.Broadcast()
 		if len(batch) == 0 {
 			for field, oracle := range next {
+				if r.hasSplitSourceDrained {
+					oracle.applySplitSourceDrained(r.splitSourceDrainedVersion)
+				}
+				if r.splitSourceGrowingTimeTick > 0 {
+					oracle.advanceSplitSourceTimeTick(r.splitSourceGrowingTimeTick)
+				}
 				field.oracle = oracle
 				field.coverage = schemaRefresh{
 					timeTick:            stage.timeTick,

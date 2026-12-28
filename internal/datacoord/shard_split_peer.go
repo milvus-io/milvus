@@ -19,6 +19,7 @@ package datacoord
 import (
 	"context"
 	"encoding/json"
+	"sync"
 	"time"
 
 	"github.com/cockroachdb/errors"
@@ -54,58 +55,105 @@ func newSplitPeerClientKey(member *commonpb.MilvusCluster) splitPeerClientKey {
 	}
 }
 
-func (s *Server) getSplitPeerClient(ctx context.Context, member *commonpb.MilvusCluster) (*milvusclient.Client, splitPeerClientKey, error) {
+type splitPeerClientEntry struct {
+	cli     *milvusclient.Client
+	key     splitPeerClientKey
+	refs    int
+	retired bool
+}
+
+func closeSplitPeerClient(cli *milvusclient.Client) {
+	if cli == nil {
+		return
+	}
+	closeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	_ = cli.Close(closeCtx)
+	cancel()
+}
+
+func closeSplitPeerClientList(clients []*milvusclient.Client) {
+	for _, cli := range clients {
+		closeSplitPeerClient(cli)
+	}
+}
+
+func (s *Server) newSplitPeerClientRelease(entry *splitPeerClientEntry) func() {
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			var toClose *milvusclient.Client
+			s.splitPeerClientsMu.Lock()
+			entry.refs--
+			if entry.retired && entry.refs == 0 {
+				toClose = entry.cli
+			}
+			s.splitPeerClientsMu.Unlock()
+			closeSplitPeerClient(toClose)
+		})
+	}
+}
+
+func (s *Server) retireSplitPeerEntryLocked(entry *splitPeerClientEntry) *milvusclient.Client {
+	delete(s.splitPeerClients, entry.key)
+	entry.retired = true
+	if entry.refs == 0 {
+		return entry.cli
+	}
+	return nil
+}
+
+func (s *Server) acquireSplitPeerClient(ctx context.Context, member *commonpb.MilvusCluster) (*splitPeerClientEntry, func(), error) {
 	key := newSplitPeerClientKey(member)
 	s.splitPeerClientsMu.Lock()
 	if s.splitPeerClientsClosed {
 		s.splitPeerClientsMu.Unlock()
-		return nil, key, merr.WrapErrServiceNotReadyMsg("split peer client pool is closed")
+		return nil, nil, merr.WrapErrServiceNotReadyMsg("split peer client pool is closed")
 	}
-	if cli := s.splitPeerClients[key]; cli != nil {
+	if entry := s.splitPeerClients[key]; entry != nil {
+		entry.refs++
 		s.splitPeerClientsMu.Unlock()
-		return cli, key, nil
+		return entry, s.newSplitPeerClientRelease(entry), nil
 	}
 	s.splitPeerClientsMu.Unlock()
 
 	cli, err := cluster.NewPeerClient(ctx, member)
 	if err != nil {
-		return nil, key, err
+		return nil, nil, err
 	}
 
 	var stale []*milvusclient.Client
 	s.splitPeerClientsMu.Lock()
 	if s.splitPeerClientsClosed {
 		s.splitPeerClientsMu.Unlock()
-		closeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		_ = cli.Close(closeCtx)
-		cancel()
-		return nil, key, merr.WrapErrServiceNotReadyMsg("split peer client pool is closed")
+		closeSplitPeerClient(cli)
+		return nil, nil, merr.WrapErrServiceNotReadyMsg("split peer client pool is closed")
 	}
 	if s.splitPeerClients == nil {
-		s.splitPeerClients = make(map[splitPeerClientKey]*milvusclient.Client)
+		s.splitPeerClients = make(map[splitPeerClientKey]*splitPeerClientEntry)
 	}
 	if existing := s.splitPeerClients[key]; existing != nil {
+		existing.refs++
 		s.splitPeerClientsMu.Unlock()
-		closeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		_ = cli.Close(closeCtx)
-		cancel()
-		return existing, key, nil
+		closeSplitPeerClient(cli)
+		return existing, s.newSplitPeerClientRelease(existing), nil
 	}
 	for k, old := range s.splitPeerClients {
 		if k.clusterID == key.clusterID {
-			stale = append(stale, old)
-			delete(s.splitPeerClients, k)
+			if c := s.retireSplitPeerEntryLocked(old); c != nil {
+				stale = append(stale, c)
+			}
 		}
 	}
-	s.splitPeerClients[key] = cli
+	entry := &splitPeerClientEntry{
+		cli:  cli,
+		key:  key,
+		refs: 1,
+	}
+	s.splitPeerClients[key] = entry
 	s.splitPeerClientsMu.Unlock()
 
-	for _, old := range stale {
-		closeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		_ = old.Close(closeCtx)
-		cancel()
-	}
-	return cli, key, nil
+	closeSplitPeerClientList(stale)
+	return entry, s.newSplitPeerClientRelease(entry), nil
 }
 
 func shouldEvictSplitPeerClient(ctx context.Context, rpcErr, err error) bool {
@@ -124,49 +172,39 @@ func (s *Server) pruneSplitPeerClients(cfg *commonpb.ReplicateConfiguration, loc
 	}
 	var detached []*milvusclient.Client
 	s.splitPeerClientsMu.Lock()
-	for k, cli := range s.splitPeerClients {
+	for k, entry := range s.splitPeerClients {
 		if _, ok := active[k.clusterID]; !ok {
-			detached = append(detached, cli)
-			delete(s.splitPeerClients, k)
+			if c := s.retireSplitPeerEntryLocked(entry); c != nil {
+				detached = append(detached, c)
+			}
 		}
 	}
 	s.splitPeerClientsMu.Unlock()
-	for _, cli := range detached {
-		closeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		_ = cli.Close(closeCtx)
-		cancel()
-	}
+	closeSplitPeerClientList(detached)
 }
 
-func (s *Server) evictSplitPeerClient(key splitPeerClientKey, cli *milvusclient.Client) {
-	if cli == nil {
-		return
-	}
-	evicted := false
+func (s *Server) evictSplitPeerClient(entry *splitPeerClientEntry) {
+	var toClose *milvusclient.Client
 	s.splitPeerClientsMu.Lock()
-	if s.splitPeerClients[key] == cli {
-		delete(s.splitPeerClients, key)
-		evicted = true
+	if s.splitPeerClients[entry.key] == entry {
+		toClose = s.retireSplitPeerEntryLocked(entry)
 	}
 	s.splitPeerClientsMu.Unlock()
-	if evicted {
-		closeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		_ = cli.Close(closeCtx)
-		cancel()
-	}
+	closeSplitPeerClient(toClose)
 }
 
 func (s *Server) closeSplitPeerClients() {
+	var toClose []*milvusclient.Client
 	s.splitPeerClientsMu.Lock()
 	s.splitPeerClientsClosed = true
-	clients := s.splitPeerClients
+	for _, entry := range s.splitPeerClients {
+		if c := s.retireSplitPeerEntryLocked(entry); c != nil {
+			toClose = append(toClose, c)
+		}
+	}
 	s.splitPeerClients = nil
 	s.splitPeerClientsMu.Unlock()
-	for _, cli := range clients {
-		closeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		_ = cli.Close(closeCtx)
-		cancel()
-	}
+	closeSplitPeerClientList(toClose)
 }
 
 // Peer versions exclude connection credentials and keep channel order, since
@@ -311,10 +349,11 @@ func (s *Server) CheckShardSplitSecondaries(ctx context.Context, task *datapb.Sh
 				PrewarmReady: true,
 				Ready:        true,
 			}
-			client, key, err := s.getSplitPeerClient(ctx, member)
+			entry, release, err := s.acquireSplitPeerClient(ctx, member)
 			if err != nil {
 				return err
 			}
+			defer release()
 			req, err := metricsinfo.ConstructGetMetricsRequest(map[string]any{
 				metricsinfo.MetricTypeKey:                 metricsinfo.ShardSplitPrecondition,
 				metricsinfo.MetricRequestProcessInRoleKey: typeutil.DataCoordRole,
@@ -326,10 +365,10 @@ func (s *Server) CheckShardSplitSecondaries(ctx context.Context, task *datapb.Sh
 			if err != nil {
 				return err
 			}
-			res, rpcErr := client.GetService().GetMetrics(ctx, req)
+			res, rpcErr := entry.cli.GetService().GetMetrics(ctx, req)
 			if err = merr.CheckRPCCall(res, rpcErr); err != nil {
 				if shouldEvictSplitPeerClient(ctx, rpcErr, err) {
-					s.evictSplitPeerClient(key, client)
+					s.evictSplitPeerClient(entry)
 				}
 				return err
 			}
@@ -384,10 +423,11 @@ func (s *Server) CheckShardSplitPeersReachable(ctx context.Context, expectedVers
 		}
 		g.Go(func() error {
 			want := shardSplitPeerProof{Cluster: member.GetClusterId(), Topology: version, Ready: true}
-			client, key, err := s.getSplitPeerClient(ctx, member)
+			entry, release, err := s.acquireSplitPeerClient(ctx, member)
 			if err != nil {
 				return merr.Wrapf(err, "standby %s is unreachable for split admission", want.Cluster)
 			}
+			defer release()
 			req, err := metricsinfo.ConstructGetMetricsRequest(map[string]any{
 				metricsinfo.MetricTypeKey:                 metricsinfo.ShardSplitPrecondition,
 				metricsinfo.MetricRequestProcessInRoleKey: typeutil.DataCoordRole,
@@ -396,10 +436,10 @@ func (s *Server) CheckShardSplitPeersReachable(ctx context.Context, expectedVers
 			if err != nil {
 				return err
 			}
-			res, rpcErr := client.GetService().GetMetrics(ctx, req)
+			res, rpcErr := entry.cli.GetService().GetMetrics(ctx, req)
 			if err = merr.CheckRPCCall(res, rpcErr); err != nil {
 				if shouldEvictSplitPeerClient(ctx, rpcErr, err) {
-					s.evictSplitPeerClient(key, client)
+					s.evictSplitPeerClient(entry)
 				}
 				return merr.Wrapf(err, "standby %s rejected split admission probe", want.Cluster)
 			}

@@ -138,6 +138,8 @@ type SegmentSealedEvent struct {
 	SegmentID           int64
 	VChannel            string
 	SealedAtDataVersion qviews.DataVersion
+	FlushTimeTick       uint64
+	FromSplitSource     bool
 }
 
 // SealedVersionCoveredEvent proves that all catalog-confirmed SegmentSealed

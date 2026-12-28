@@ -203,25 +203,37 @@ func (q *ReplicaQueries) Acquire(req snview.AcquireResource) {
 		}
 		q.active.Insert(vc, ch)
 	}
-	postUnlock = q.updateSplitSourceDeferred(ch, &req)
-	admittedOrQueued := q.admitLocked(ch, &req)
-	if admittedOrQueued && req.Meta.GetSplitSource() != nil {
-		ch.splitMu.Lock()
-		if ch.splitRefs == nil {
-			ch.splitRefs = make(map[qviews.QueryViewKey]struct{})
+	admittedOrQueued := q.admitWithHookLocked(ch, &req, func() {
+		postUnlock = q.updateSplitSourceDeferred(ch, &req)
+		if req.Meta.GetSplitSource() != nil {
+			ch.splitMu.Lock()
+			if ch.splitRefs == nil {
+				ch.splitRefs = make(map[qviews.QueryViewKey]struct{})
+			}
+			ch.splitRefs[req.Key] = struct{}{}
+			ch.splitMu.Unlock()
 		}
-		ch.splitRefs[req.Key] = struct{}{}
-		ch.splitMu.Unlock()
-	}
+	})
+	_ = admittedOrQueued
 	closeDrained = q.takeDrainedSplitFollowerLocked(ch)
 }
 
 func (q *ReplicaQueries) admitLocked(ch *queryChannel, req *snview.AcquireResource) bool {
-	if !q.tryAcquireLocked(ch, req) {
+	return q.admitWithHookLocked(ch, req, nil)
+}
+
+func (q *ReplicaQueries) admitWithHookLocked(ch *queryChannel, req *snview.AcquireResource, onAdmit func()) bool {
+	if !q.tryAcquireWithHookLocked(ch, req, onAdmit) {
 		if !q.writer.Load() {
 			ch.refs[req.Key] = req
+			if onAdmit != nil {
+				onAdmit()
+			}
 			return true
 		}
+		ch.splitMu.Lock()
+		delete(ch.splitRefs, req.Key)
+		ch.splitMu.Unlock()
 		ch.resources.Reject(*req)
 		ch.refs[req.Key] = nil
 		return false
@@ -233,6 +245,10 @@ func (q *ReplicaQueries) admitLocked(ch *queryChannel, req *snview.AcquireResour
 // Both a new reference and a cleanup decision are made under module.mu. The
 // writer checks the in-memory floor, including a pending catalog write.
 func (q *ReplicaQueries) tryAcquireLocked(ch *queryChannel, req *snview.AcquireResource) bool {
+	return q.tryAcquireWithHookLocked(ch, req, nil)
+}
+
+func (q *ReplicaQueries) tryAcquireWithHookLocked(ch *queryChannel, req *snview.AcquireResource, onAdmit func()) bool {
 	if q.recovery != nil {
 		module := q.recovery.Module(req.Key.ShardID.VChannel)
 		if module == nil {
@@ -244,7 +260,7 @@ func (q *ReplicaQueries) tryAcquireLocked(ch *queryChannel, req *snview.AcquireR
 			return false
 		}
 	}
-	return ch.resources.TryAcquireLocked(*req, nil)
+	return ch.resources.TryAcquireWithHookLocked(*req, nil, onAdmit)
 }
 
 func (q *ReplicaQueries) retryAdmissionLocked(ch *queryChannel) {
@@ -556,7 +572,10 @@ func (q *ReplicaQueries) captureViewWithMode(ctx context.Context, meta *viewpb.Q
 			if splitParentSummary != nil && splitParentSummary.switchTick > switchTick {
 				switchTick = splitParentSummary.switchTick
 			}
-			if switchTick > 0 && (parentTailThrough >= switchTick || ss.GetGrowingStartAfterTimetick() >= switchTick) {
+			if !startFollower && scope == captureGrowing &&
+				((splitParentSummary != nil && splitParentSummary.needLiveParentTail) || (liveSplitThrough > 0 && liveSplitThrough <= switchTick)) {
+				view.BaseSplitSourceTimeTick = liveSplitThrough
+			} else if switchTick > 0 && (parentTailThrough >= switchTick || ss.GetGrowingStartAfterTimetick() >= switchTick) {
 				view.BaseSplitSourceTimeTick = switchTick + 1
 			} else if !startFollower {
 				view.BaseSplitSourceTimeTick = liveSplitThrough
@@ -788,7 +807,12 @@ func (q *ReplicaQueries) syncAssignments(ctx context.Context, vc string, covered
 	for _, s := range assignments {
 		version := s.GetSealedAtDataVersion().GetStreamingVersion()
 		if s.Vchannel == vc && version > after && version <= required {
-			if !enqueue(walview.VChannelResourceEvent{SegmentSealed: &walview.SegmentSealedEvent{SegmentID: s.SegmentId, VChannel: s.Vchannel, SealedAtDataVersion: qviews.FromProtoDataVersion(s.SealedAtDataVersion)}}) {
+			if !enqueue(walview.VChannelResourceEvent{SegmentSealed: &walview.SegmentSealedEvent{
+				SegmentID:           s.SegmentId,
+				VChannel:            s.Vchannel,
+				SealedAtDataVersion: qviews.FromProtoDataVersion(s.SealedAtDataVersion),
+				FlushTimeTick:       s.GetCheckpointTimeTick(),
+			}}) {
 				return context.Canceled
 			}
 		}

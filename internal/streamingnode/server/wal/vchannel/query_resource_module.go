@@ -220,7 +220,12 @@ func (m *VChannelRecoveryModule) publishSegmentSealedLocked(id int64) {
 		return
 	}
 	m.querySealed[id] = true
-	m.observeQueryResourceEvent(context.TODO(), walview.VChannelResourceEvent{SegmentSealed: &walview.SegmentSealedEvent{SegmentID: id, VChannel: m.vchannel, SealedAtDataVersion: qviews.FromProtoDataVersion(meta.GetSealedAtDataVersion())}})
+	m.observeQueryResourceEvent(context.TODO(), walview.VChannelResourceEvent{SegmentSealed: &walview.SegmentSealedEvent{
+		SegmentID:           id,
+		VChannel:            m.vchannel,
+		SealedAtDataVersion: qviews.FromProtoDataVersion(meta.GetSealedAtDataVersion()),
+		FlushTimeTick:       meta.GetCheckpointTimeTick(),
+	}})
 }
 
 // ObserveQueryBarrier publishes scoped progress behind the ordered WAL prefix.

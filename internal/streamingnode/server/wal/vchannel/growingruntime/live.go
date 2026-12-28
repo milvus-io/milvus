@@ -47,7 +47,12 @@ func (r *Runtime) applyEvent(ctx context.Context, event walview.VChannelResource
 		return r.applyMessage(ctx, event.Message, event.FromSplitSource)
 	}
 	if event.SegmentSealed != nil {
-		r.markSegmentSealed(event.SegmentSealed.SegmentID, event.SegmentSealed.SealedAtDataVersion)
+		r.markSegmentSealedWithMeta(
+			event.SegmentSealed.SegmentID,
+			event.SegmentSealed.SealedAtDataVersion,
+			event.SegmentSealed.FlushTimeTick,
+			event.SegmentSealed.FromSplitSource || event.FromSplitSource,
+		)
 	}
 	return nil
 }

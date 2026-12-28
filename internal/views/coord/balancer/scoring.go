@@ -121,12 +121,9 @@ func newAllocationContext(p *planningContext, id qviews.ShardID, base map[int64]
 	if len(nodes) > 0 {
 		ctx.collectionLimit = (1 + cfg.ConcentrationRelativeTolerance) * math.Max(float64(cfg.TargetLogicalSizePerNode), collectionRows/float64(len(nodes)))
 	}
-	var old map[int64]int64
-	if entry := c.GetShard(id); entry != nil {
-		old = entry.TargetSize()
-	}
+	old := p.collectionCurrentSizeFor(c, id)
 	for _, n := range nodes {
-		ctx.collectionBase[n] = c.ReplicaSize(id.ReplicaID, n) + p.replicaDelta[id.ReplicaID][n] - old[n]
+		ctx.collectionBase[n] = max(0, c.ReplicaSize(id.ReplicaID, n)+p.replicaDelta[id.ReplicaID][n]-old[n])
 	}
 
 	// Deduplicate shared physical segment footprint across live split counterparts
@@ -139,38 +136,28 @@ func newAllocationContext(p *planningContext, id qviews.ShardID, base map[int64]
 	} else if data != nil {
 		shard = data.Shard(id.VChannel)
 	}
-	familyRoot := id.VChannel
-	isSplitChild := shard != nil && shard.SplitSource != nil && shard.SplitSource.GetParentVchannel() != ""
-	if isSplitChild {
-		familyRoot = shard.SplitSource.GetParentVchannel()
-	}
 	var counterpartAssigns []map[int64]int64
-	seenCounterparts := map[string]bool{id.VChannel: true}
-	addCounterpart := func(vc string) {
-		if vc == "" || seenCounterparts[vc] {
-			return
+	seenCounterparts := map[qviews.ShardID]bool{id: true}
+	for otherID := range c.RangeReplicaShards(id.ReplicaID) {
+		if seenCounterparts[otherID] {
+			continue
 		}
-		seenCounterparts[vc] = true
-		otherID := qviews.ShardID{ReplicaID: id.ReplicaID, VChannel: vc}
-		if planned := p.plannedAssignments[otherID]; planned != nil {
+		seenCounterparts[otherID] = true
+		if planned, ok := p.plannedAssignments[otherID]; ok {
 			counterpartAssigns = append(counterpartAssigns, planned)
-			return
+			continue
 		}
 		if otherEntry := c.GetShard(otherID); otherEntry != nil && otherEntry.Target() != nil {
 			counterpartAssigns = append(counterpartAssigns, otherEntry.Target().Assignments)
 		}
 	}
-	if isSplitChild {
-		addCounterpart(familyRoot)
-	}
-	if data != nil {
-		for _, other := range data.Shards {
-			if other == nil || other.VChannel == id.VChannel {
-				continue
-			}
-			if other.VChannel == familyRoot || (other.SplitSource != nil && other.SplitSource.GetParentVchannel() == familyRoot) {
-				addCounterpart(other.VChannel)
-			}
+	for otherID, planned := range p.plannedAssignments {
+		if seenCounterparts[otherID] || otherID.ReplicaID != id.ReplicaID {
+			continue
+		}
+		seenCounterparts[otherID] = true
+		if planned != nil {
+			counterpartAssigns = append(counterpartAssigns, planned)
 		}
 	}
 	if len(counterpartAssigns) > 0 {
@@ -183,29 +170,20 @@ func newAllocationContext(p *planningContext, id qviews.ShardID, base map[int64]
 			if !retained && !c.LoadsAllPartitions() && !c.LoadsPartition(segment.PartitionID) {
 				continue
 			}
-			var counts map[int64]int
+			var shared map[int64]bool
 			for _, assigns := range counterpartAssigns {
 				if node, ok := assigns[segment.SegmentID]; ok && eligibleSet[node] {
-					if counts == nil {
-						counts = make(map[int64]int)
+					if shared == nil {
+						shared = make(map[int64]bool)
 					}
-					counts[node]++
+					shared[node] = true
 				}
 			}
-			if len(counts) == 0 {
+			if len(shared) == 0 {
 				continue
 			}
 			if ctx.sharedOnNode == nil {
 				ctx.sharedOnNode = make(map[int64]map[int64]bool)
-			}
-			shared := make(map[int64]bool, len(counts))
-			for node, k := range counts {
-				shared[node] = true
-				if k > 1 {
-					dup := int64(k-1) * segment.LogicalSize
-					ctx.base[node] = max(0, ctx.base[node]-dup)
-					ctx.collectionBase[node] = max(0, ctx.collectionBase[node]-dup)
-				}
 			}
 			ctx.sharedOnNode[segment.SegmentID] = shared
 		}
@@ -282,6 +260,7 @@ func (ctx *allocationContext) evaluate(segments []*SegmentDataView, destination 
 	if ctx.sharedOnNode != nil {
 		sharedDelta = make(map[int64]int64)
 	}
+	var dupDestRows int64
 	counts := make(map[int64]int)
 	var cost float64
 	for _, segment := range segments {
@@ -298,8 +277,15 @@ func (ctx *allocationContext) evaluate(segments []*SegmentDataView, destination 
 			cost += ctx.config.MoveCostPerUnit * float64(segment.LogicalSize)
 		}
 		rows[destination] += segment.LogicalSize
-		if sharedDelta != nil && ctx.sharedOnNode[segment.SegmentID][destination] {
-			sharedDelta[destination] += segment.LogicalSize
+		if sharedDelta != nil {
+			if ctx.sharedOnNode[segment.SegmentID][destination] {
+				sharedDelta[destination] += segment.LogicalSize
+			} else if len(ctx.sharedOnNode[segment.SegmentID]) > 0 {
+				// Fabricating a duplicate physical copy on destination while a
+				// live split counterpart pins the segment elsewhere must never be
+				// rewarded by underload bandPenalty reduction.
+				dupDestRows += segment.LogicalSize
+			}
 		}
 		counts[destination]++
 		if !ctx.reusable[segment.SegmentID][destination] {
@@ -315,7 +301,12 @@ func (ctx *allocationContext) evaluate(segments []*SegmentDataView, destination 
 		}
 		before := ctx.nodeScoreWithShared(node, ctx.rows[node], curShared)
 		after := ctx.nodeScoreWithShared(node, ctx.rows[node]+delta, curShared+dShared)
-		global += before.global - after.global
+		afterGlobal := after.global
+		if node == destination && dupDestRows > 0 {
+			nonDupAfter := ctx.nodeScoreWithShared(node, ctx.rows[node]+delta, curShared+dShared+dupDestRows)
+			afterGlobal = max(afterGlobal, nonDupAfter.global)
+		}
+		global += before.global - afterGlobal
 		local += before.local - after.local
 	}
 	afterOpened := ctx.opened
@@ -358,30 +349,54 @@ func (ctx *allocationContext) assign(segments []*SegmentDataView, node int64) {
 	}
 }
 
+func (ctx *allocationContext) pinnedToSharedNode(segmentID, node int64) bool {
+	if !ctx.sharedOnNode[segmentID][node] {
+		return false
+	}
+	if ctx.capacity != nil {
+		if blocked, selfFailed, _, _ := ctx.capacity.state(segmentID, node); blocked || selfFailed {
+			return false
+		}
+	}
+	return true
+}
+
 // optimize considers compound moves before individual segments. Entries are
 // in publication order (largest first), including after partition filtering.
 func (ctx *allocationContext) optimize(entries []*SegmentDataView) {
 	if len(entries) == 0 || len(ctx.nodes) < 2 {
 		return
 	}
+	movable := entries
+	if len(ctx.sharedOnNode) > 0 {
+		movable = make([]*SegmentDataView, 0, len(entries))
+		for _, segment := range entries {
+			if !ctx.pinnedToSharedNode(segment.SegmentID, ctx.assignments[segment.SegmentID]) {
+				movable = append(movable, segment)
+			}
+		}
+		if len(movable) == 0 {
+			return
+		}
+	}
 	byNode := make(map[int64][]*SegmentDataView)
-	for _, segment := range entries {
+	for _, segment := range movable {
 		node := ctx.assignments[segment.SegmentID]
 		byNode[node] = append(byNode[node], segment)
 	}
 
-	ctx.tryMoves(entries)
+	ctx.tryMoves(movable)
 	for _, node := range ctx.nodes {
 		if group := byNode[node]; len(group) > 0 {
 			ctx.tryMoves(group)
 		}
 	}
-	for i, segment := range entries {
-		if (i == 0 || segment.LogicalSize != entries[i-1].LogicalSize) &&
+	for i, segment := range movable {
+		if (i == 0 || segment.LogicalSize != movable[i-1].LogicalSize) &&
 			ctx.singleMoveGainBound(segment.LogicalSize) <= ctx.config.MinScoreGain {
 			break
 		}
-		ctx.tryMoves(entries[i : i+1])
+		ctx.tryMoves(movable[i : i+1])
 	}
 }
 

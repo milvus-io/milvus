@@ -514,41 +514,6 @@ func (m *Meta) ShardSplitSwitchReady(ctx context.Context, t *datapb.ShardSplitTa
 		base.GetTransformMaterializedTimeTick() >= tick, nil
 }
 
-// AdvanceSplitSourceTransformStart locally advances TransformStartAfterTimetick
-// to switchTick on source segments when TransformMaterializedTimeTick >= switchTick
-// and zero live L0 segments remain on source S, avoiding an empty DataNode L0 job.
-func (m *Meta) AdvanceSplitSourceTransformStart(ctx context.Context, t *datapb.ShardSplitTaskInfo) error {
-	tick := t.GetSwitchTimeTick()
-	if tick == 0 {
-		return nil
-	}
-	_, ids := m.sourceSplitSegments(t)
-	if len(ids) == 0 {
-		return nil
-	}
-	unlock := m.LockSegments(ids...)
-	defer unlock()
-	var actions []metastore.UpdateAction
-	var updatedSegs []*SegmentInfo
-	for _, id := range ids {
-		s := m.Segments.GetSegment(id)
-		if IsSegmentHealthy(s) && s.GetLevel() != datapb.SegmentLevel_L0 && IsFlushState(s.GetState()) && s.GetTransformStartAfterTimetick() < tick {
-			updated := s.Clone()
-			updated.TransformStartAfterTimetick = tick
-			actions = append(actions, metastore.UpdateSegment(updated.SegmentInfo))
-			updatedSegs = append(updatedSegs, updated)
-		}
-	}
-	if len(actions) == 0 {
-		return nil
-	}
-	if err := m.Catalog.Update(ctx, actions...); err != nil {
-		return err
-	}
-	m.Segments.PublishSegments(updatedSegs)
-	return nil
-}
-
 // FinishShardSplitDrain rewrites remaining source segment ownership
 // (InsertChannel: S -> T_i, SplitTargetVchannel: ""), clears SplitSource on
 // T1/T2 in DataView with CompactedTransformStartAfterTimetick >= SwitchTimeTick,

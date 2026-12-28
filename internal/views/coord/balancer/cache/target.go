@@ -3,17 +3,104 @@ package cache
 import (
 	"encoding/binary"
 	"maps"
+	"slices"
 
 	"github.com/milvus-io/milvus/internal/views/coord/coordview"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 )
+
+// TargetSegment records one segment's selected target QueryNode and physical size contribution.
+type TargetSegment struct {
+	Node int64
+	Size int64
+}
 
 type targetContribution struct{ rows int64 }
 
 type (
 	targetLoad   struct{ rows int64 }
 	demandBucket struct{ replicas, rows int64 }
+
+	shardSegContribution struct {
+		vchannel string
+		size     int64
+	}
+
+	targetSegGroup struct {
+		first shardSegContribution
+		extra []shardSegContribution
+	}
 )
+
+func (g targetSegGroup) overlap() int64 {
+	if len(g.extra) == 0 {
+		return 0
+	}
+	total := g.first.size
+	maxSize := g.first.size
+	for _, item := range g.extra {
+		total += item.size
+		if item.size > maxSize {
+			maxSize = item.size
+		}
+	}
+	return total - maxSize
+}
+
+func (g targetSegGroup) withUpsert(vchannel string, size int64) targetSegGroup {
+	if g.first.vchannel == "" || g.first.vchannel == vchannel {
+		g.first = shardSegContribution{vchannel: vchannel, size: size}
+		return g
+	}
+	extra := make([]shardSegContribution, len(g.extra), len(g.extra)+1)
+	copy(extra, g.extra)
+	for i := range extra {
+		if extra[i].vchannel == vchannel {
+			extra[i].size = size
+			g.extra = extra
+			return g
+		}
+	}
+	g.extra = append(extra, shardSegContribution{vchannel: vchannel, size: size})
+	return g
+}
+
+func (g targetSegGroup) without(vchannel string) (targetSegGroup, bool) {
+	if g.first.vchannel == vchannel {
+		if n := len(g.extra); n > 0 {
+			g.first = g.extra[n-1]
+			if n == 1 {
+				g.extra = nil
+			} else {
+				g.extra = slices.Clone(g.extra[:n-1])
+			}
+			return g, false
+		}
+		return targetSegGroup{}, true
+	}
+	for i := range g.extra {
+		if g.extra[i].vchannel == vchannel {
+			if len(g.extra) == 1 {
+				g.extra = nil
+				return g, false
+			}
+			extra := make([]shardSegContribution, len(g.extra)-1)
+			copy(extra, g.extra[:i])
+			copy(extra[i:], g.extra[i+1:])
+			g.extra = extra
+			return g, false
+		}
+	}
+	return g, g.first.vchannel == ""
+}
+
+func targetSegKey(replica, segment, node int64) [24]byte {
+	var key [24]byte
+	binary.BigEndian.PutUint64(key[:8], uint64(replica))
+	binary.BigEndian.PutUint64(key[8:16], uint64(segment))
+	binary.BigEndian.PutUint64(key[16:], uint64(node))
+	return key
+}
 
 func (n *NodeEntry) TargetSize() int64 { return n.info.TargetLogicalSize }
 func (n *NodeEntry) TargetContribution(id qviews.ShardID) int64 {
@@ -116,7 +203,7 @@ func (c *Cache) PublishReplicaActivity(planned *CollectionEntry, active map[int6
 	return true
 }
 
-func (c *Cache) selectTarget(entry *CollectionEntry, id qviews.ShardID, stats *coordview.ShardStats, fallback, rows map[int64]int64) *coordview.ViewPlacement {
+func (c *Cache) selectTarget(entry *CollectionEntry, id qviews.ShardID, stats *coordview.ShardStats, fallback, rows map[int64]int64, segs map[int64]TargetSegment) *coordview.ViewPlacement {
 	if stats == nil || entry.config == nil {
 		return nil
 	}
@@ -172,7 +259,92 @@ func (c *Cache) selectTarget(entry *CollectionEntry, id qviews.ShardID, stats *c
 			delete(rows, node)
 		}
 	}
+	populateTargetSegments(entry, stats, target, fallback, rows, segs)
 	return target
+}
+
+func lookupTargetSegment(entry *CollectionEntry, stats *coordview.ShardStats, segID int64) (int64, int64, bool) {
+	if seg := stats.Segments[segID]; seg != nil && !seg.LostStats {
+		return seg.PartitionID, seg.LogicalSize, true
+	}
+	if entry.data != nil {
+		if seg, ok := entry.data.Segment(segID); ok {
+			return seg.PartitionID, seg.LogicalSize, true
+		}
+	}
+	return 0, 0, false
+}
+
+func populateTargetSegments(entry *CollectionEntry, stats *coordview.ShardStats, target *coordview.ViewPlacement, fallback, rows map[int64]int64, segs map[int64]TargetSegment) {
+	if segs == nil || len(target.Assignments) == 0 || len(rows) == 0 {
+		return
+	}
+	var lost map[int64]struct{}
+	for _, segID := range target.LostStats {
+		if lost == nil {
+			lost = make(map[int64]struct{}, len(target.LostStats))
+		}
+		lost[segID] = struct{}{}
+		node := target.Assignments[segID]
+		if _, ok := rows[node]; !ok {
+			continue
+		}
+		segStats := stats.Segments[segID]
+		if segStats == nil || !entry.LoadsPartition(segStats.PartitionID) {
+			continue
+		}
+		if sz := fallback[segID]; sz > 0 {
+			segs[segID] = TargetSegment{Node: node, Size: sz}
+		}
+	}
+	type partNode struct{ part, node int64 }
+	var sumByPN map[partNode]int64
+	for segID, node := range target.Assignments {
+		if _, isLost := lost[segID]; isLost {
+			continue
+		}
+		if _, ok := rows[node]; !ok {
+			continue
+		}
+		partID, sz, ok := lookupTargetSegment(entry, stats, segID)
+		if !ok || !entry.LoadsPartition(partID) {
+			continue
+		}
+		if sz > 0 && target.PartitionSizes[partID][node] > 0 {
+			segs[segID] = TargetSegment{Node: node, Size: sz}
+			if sumByPN == nil {
+				sumByPN = make(map[partNode]int64)
+			}
+			sumByPN[partNode{partID, node}] += sz
+		}
+	}
+	for pn, total := range sumByPN {
+		budget := target.PartitionSizes[pn.part][pn.node]
+		if total <= budget {
+			continue
+		}
+		var ids []int64
+		for segID, ts := range segs {
+			if _, isLost := lost[segID]; isLost || ts.Node != pn.node {
+				continue
+			}
+			if partID, _, ok := lookupTargetSegment(entry, stats, segID); ok && partID == pn.part {
+				ids = append(ids, segID)
+			}
+		}
+		slices.Sort(ids)
+		rem := max(int64(0), budget)
+		for _, segID := range ids {
+			ts := segs[segID]
+			capped := min(ts.Size, rem)
+			rem -= capped
+			if capped <= 0 {
+				delete(segs, segID)
+			} else {
+				segs[segID] = TargetSegment{Node: ts.Node, Size: capped}
+			}
+		}
+	}
 }
 
 func (c *Cache) refreshTargets(entry *CollectionEntry, fallback map[int64]int64) {
@@ -191,52 +363,110 @@ func (c *Cache) refreshTargets(entry *CollectionEntry, fallback map[int64]int64)
 }
 
 func (c *Cache) refreshShardTarget(entry *CollectionEntry, old *ShardEntry, fallback, rows map[int64]int64) bool {
-	target := c.selectTarget(entry, old.id, old.stats, fallback, rows)
-	if target == old.target && maps.Equal(rows, old.targetRows) {
+	segs := make(map[int64]TargetSegment)
+	target := c.selectTarget(entry, old.id, old.stats, fallback, rows, segs)
+	if target == old.target && maps.Equal(rows, old.targetRows) && maps.Equal(segs, old.targetSegments) {
 		return false
 	}
 	next := *old
-	next.target, next.targetRows = target, maps.Clone(rows)
-	c.replaceTargetRows(entry, old.id, old.targetRows, next.targetRows)
+	if len(segs) == 0 {
+		segs = nil
+	}
+	next.target, next.targetRows, next.targetSegments = target, maps.Clone(rows), segs
+	c.replaceTargetRows(entry, old.id, old.targetRows, next.targetRows, old.targetSegments, next.targetSegments)
 	entry.shards = entry.shards.set(shardKey(old.id), &next)
 	return true
 }
 
 func (c *Cache) replaceTarget(entry *CollectionEntry, id qviews.ShardID, old, next *ShardEntry, fallback map[int64]int64) {
 	var previous, rows map[int64]int64
+	var oldSegs, newSegs map[int64]TargetSegment
 	if old != nil {
 		previous = old.targetRows
+		oldSegs = old.targetSegments
 	}
 	if next != nil {
 		rows = make(map[int64]int64)
-		next.target = c.selectTarget(entry, id, next.stats, fallback, rows)
+		newSegs = make(map[int64]TargetSegment)
+		next.target = c.selectTarget(entry, id, next.stats, fallback, rows, newSegs)
 		if maps.Equal(previous, rows) {
 			rows = previous
 		}
+		if len(newSegs) == 0 {
+			newSegs = nil
+		} else if maps.Equal(oldSegs, newSegs) {
+			newSegs = oldSegs
+		}
 		next.targetRows = rows
+		next.targetSegments = newSegs
 	}
-	c.replaceTargetRows(entry, id, previous, rows)
+	c.replaceTargetRows(entry, id, previous, rows, oldSegs, newSegs)
 }
 
-func (c *Cache) replaceTargetRows(entry *CollectionEntry, id qviews.ShardID, previous, rows map[int64]int64) {
+func (c *Cache) replaceTargetRows(entry *CollectionEntry, id qviews.ShardID, previous, rows map[int64]int64, oldSegs, newSegs map[int64]TargetSegment) {
+	var overlapDelta map[int64]int64
+	addOverlapDelta := func(node, delta int64) {
+		if delta == 0 {
+			return
+		}
+		if overlapDelta == nil {
+			overlapDelta = make(map[int64]int64)
+		}
+		overlapDelta[node] += delta
+	}
+	for segID, oldTS := range oldSegs {
+		if newTS, ok := newSegs[segID]; ok && newTS == oldTS {
+			continue
+		}
+		key := targetSegKey(id.ReplicaID, segID, oldTS.Node)
+		group, ok := entry.targetSegs.get(key[:])
+		if !ok {
+			continue
+		}
+		before := group.overlap()
+		updated, empty := group.without(id.VChannel)
+		if empty {
+			entry.targetSegs = entry.targetSegs.remove(key[:])
+			addOverlapDelta(oldTS.Node, -before)
+		} else {
+			entry.targetSegs = entry.targetSegs.set(key[:], updated)
+			addOverlapDelta(oldTS.Node, updated.overlap()-before)
+		}
+	}
+	for segID, newTS := range newSegs {
+		if oldTS, ok := oldSegs[segID]; ok && oldTS == newTS {
+			continue
+		}
+		key := targetSegKey(id.ReplicaID, segID, newTS.Node)
+		group, _ := entry.targetSegs.get(key[:])
+		before := group.overlap()
+		updated := group.withUpsert(id.VChannel, newTS.Size)
+		entry.targetSegs = entry.targetSegs.set(key[:], updated)
+		addOverlapDelta(newTS.Node, updated.overlap()-before)
+	}
 	for node, count := range previous {
 		if _, exists := rows[node]; !exists {
-			c.replaceTargetContribution(entry, id, node, count, 0)
+			c.replaceTargetContribution(entry, id, node, count, 0, overlapDelta[node])
+			delete(overlapDelta, node)
 		}
 	}
 	for node, count := range rows {
-		c.replaceTargetContribution(entry, id, node, previous[node], count)
+		c.replaceTargetContribution(entry, id, node, previous[node], count, overlapDelta[node])
+		delete(overlapDelta, node)
+	}
+	for node, oDelta := range overlapDelta {
+		c.replaceTargetContribution(entry, id, node, 0, 0, oDelta)
 	}
 }
 
-func (c *Cache) replaceTargetContribution(entry *CollectionEntry, id qviews.ShardID, node, previous, rows int64) {
-	if previous == rows {
+func (c *Cache) replaceTargetContribution(entry *CollectionEntry, id qviews.ShardID, node, previous, rows, overlapDelta int64) {
+	if previous == rows && overlapDelta == 0 {
 		return
 	}
 	slot := c.lockNode(node)
 	n := *slot.value.Load()
 	oldContribution := n.TargetContribution(id)
-	n.info.TargetLogicalSize += rows - oldContribution
+	n.info.TargetLogicalSize += rows - oldContribution - overlapDelta
 	if rows == 0 {
 		n.targets = n.targets.remove(shardKey(id))
 	} else {
@@ -246,7 +476,7 @@ func (c *Cache) replaceTargetContribution(entry *CollectionEntry, id qviews.Shar
 	c.finishNode(node, slot)
 	key := replicaNodeKey(id.ReplicaID, node)
 	load, _ := entry.targetLoads.get(key[:])
-	load.rows += rows - previous
+	load.rows += rows - previous - overlapDelta
 	if load.rows == 0 {
 		entry.targetLoads = entry.targetLoads.remove(key[:])
 	} else {
@@ -256,3 +486,6 @@ func (c *Cache) replaceTargetContribution(entry *CollectionEntry, id qviews.Shar
 
 // TargetSize shares this immutable shard publication's selected contribution.
 func (s *ShardEntry) TargetSize() map[int64]int64 { return s.targetRows }
+
+// TargetSegments shares this immutable shard publication's per-segment target placement.
+func (s *ShardEntry) TargetSegments() map[int64]TargetSegment { return s.targetSegments }

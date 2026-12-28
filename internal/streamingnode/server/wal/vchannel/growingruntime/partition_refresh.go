@@ -2,6 +2,7 @@ package growingruntime
 
 import (
 	"context"
+	"math"
 
 	"google.golang.org/protobuf/proto"
 
@@ -119,6 +120,11 @@ func (r *Runtime) PreparePartitions(ctx context.Context, meta *viewpb.QueryViewM
 	// and has no transform entry. Do not wait for a nonexistent transform at T.
 	if err := r.WaitMVCCVisible(ctx, view.BaseGrowingTimeTick, 0); err != nil {
 		return err
+	}
+	if view.BaseSplitSourceTimeTick > 0 && view.BaseSplitSourceTimeTick < math.MaxUint64-1 {
+		if err := r.WaitSplitSourceVisible(ctx, view.BaseSplitSourceTimeTick); err != nil {
+			return err
+		}
 	}
 	for {
 		r.eventMu.Lock()

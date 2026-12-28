@@ -34,16 +34,19 @@ func (r *Runtime) addSegment(segment *growingSegment) bool {
 }
 
 func (r *Runtime) attachSegmentLocked(segment *growingSegment) {
+	if ps, ok := r.pendingSeals[segment.id()]; ok {
+		delete(r.pendingSeals, segment.id())
+		if ps.fromSplitSource {
+			segment.markFromSplitSource()
+		}
+		segment.markFlushed(ps.flushTimeTick)
+		segment.markSealed(ps.sealedAt)
+	}
 	if segment.isFromSplitSource() {
 		r.hasSplitSource.Store(true)
 		if r.hasSplitSourceDrained {
 			segment.markSplitSourceDrained(r.splitSourceDrainedVersion)
 		}
-	}
-	if dv, ok := r.pendingSeals[segment.id()]; ok {
-		delete(r.pendingSeals, segment.id())
-		segment.markFlushed(0)
-		segment.markSealed(dv)
 	}
 	r.segments[segment.id()] = segment
 	r.segmentIDs = append(r.segmentIDs, segment.id())
@@ -80,13 +83,30 @@ func (r *Runtime) getOrCreateSegment(segmentID int64, partitionID int64) *growin
 	}
 	segment := newGrowingSegment(r.collection, segmentID, partitionID)
 	segment.encodingSchema = r.writeSchema
-	if dv, ok := r.pendingSeals[segmentID]; ok {
+	if ps, ok := r.pendingSeals[segmentID]; ok {
 		delete(r.pendingSeals, segmentID)
-		segment.markFlushed(0)
-		segment.markSealed(dv)
+		if ps.fromSplitSource {
+			segment.markFromSplitSource()
+			r.hasSplitSource.Store(true)
+			if r.hasSplitSourceDrained {
+				segment.markSplitSourceDrained(r.splitSourceDrainedVersion)
+			}
+		}
+		segment.markFlushed(ps.flushTimeTick)
+		segment.markSealed(ps.sealedAt)
 	}
 	r.segments[segmentID] = segment
 	r.segmentIDs = append(r.segmentIDs, segmentID)
+	if r.hasTruncateDataVersion {
+		frontier := r.growingWatermark.Current()
+		if segment.isFromSplitSource() {
+			frontier = r.splitSourceGrowingTimeTick.Load()
+		}
+		ready, pending := segment.releaseAt(r.truncateDataVersion, frontier)
+		if ready || pending {
+			r.hasPendingRelease.Store(true)
+		}
+	}
 	return segment
 }
 
@@ -286,8 +306,15 @@ func (r *Runtime) deleteFromSegments(ctx context.Context, partitionID int64, pri
 }
 
 func (r *Runtime) markSegmentSealed(segmentID int64, sealedAt qviews.DataVersion) {
+	r.markSegmentSealedWithMeta(segmentID, sealedAt, 0, false)
+}
+
+func (r *Runtime) markSegmentSealedWithMeta(segmentID int64, sealedAt qviews.DataVersion, flushTimeTick uint64, fromSplitSource bool) {
 	if r == nil || segmentID == 0 {
 		return
+	}
+	if fromSplitSource {
+		r.hasSplitSource.Store(true)
 	}
 	r.mu.Lock()
 	if r.closed {
@@ -306,12 +333,24 @@ func (r *Runtime) markSegmentSealed(segmentID int64, sealedAt qviews.DataVersion
 			return
 		}
 		if r.pendingSeals == nil {
-			r.pendingSeals = make(map[int64]qviews.DataVersion)
+			r.pendingSeals = make(map[int64]pendingSeal)
 		}
-		if prev, ok := r.pendingSeals[segmentID]; !ok || prev.GT(sealedAt) {
-			r.pendingSeals[segmentID] = sealedAt
+		entry, ok := r.pendingSeals[segmentID]
+		if !ok {
+			entry = pendingSeal{sealedAt: sealedAt, flushTimeTick: flushTimeTick, fromSplitSource: fromSplitSource}
+		} else {
+			if entry.sealedAt.GT(sealedAt) {
+				entry.sealedAt = sealedAt
+			}
+			if flushTimeTick > entry.flushTimeTick {
+				entry.flushTimeTick = flushTimeTick
+			}
+			if fromSplitSource {
+				entry.fromSplitSource = true
+			}
 		}
-		if r.hasTruncateDataVersion && !r.pendingSeals[segmentID].GT(r.truncateDataVersion) {
+		r.pendingSeals[segmentID] = entry
+		if r.hasTruncateDataVersion && !entry.sealedAt.GT(r.truncateDataVersion) {
 			r.hasPendingRelease.Store(true)
 		}
 		r.mu.Unlock()
@@ -319,7 +358,10 @@ func (r *Runtime) markSegmentSealed(segmentID int64, sealedAt qviews.DataVersion
 	}
 	r.mu.Unlock()
 
-	segment.markFlushed(0)
+	if fromSplitSource {
+		segment.markFromSplitSource()
+	}
+	segment.markFlushed(flushTimeTick)
 	segment.markSealed(sealedAt)
 
 	r.mu.Lock()
@@ -351,6 +393,7 @@ func (r *Runtime) markSplitSourceDrained(drainedAt qviews.DataVersion) {
 	r.hasSplitSource.Store(true)
 	advanceAtomicMax(&r.splitSourceTransformTimeTick, math.MaxUint64-1)
 	advanceAtomicMax(&r.splitSourceGrowingTimeTick, math.MaxUint64-1)
+	r.splitSourceGrowingWatermark.Advance(math.MaxUint64 - 1)
 
 	r.mu.Lock()
 	if r.closed {

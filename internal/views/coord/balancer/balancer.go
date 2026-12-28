@@ -169,19 +169,52 @@ func (b *DefaultBalancer) submitShards(ids []qviews.ShardID) {
 	revision := b.scoreRevision.Add(1)
 	reader := b.scoringContext()
 	scored := make([]scoredShard, 0, len(ids))
-	seen := make(map[qviews.ShardID]struct{}, len(ids))
+	seen := make(map[qviews.ShardID]int, len(ids))
+	hasSplitChild := false
 	for _, id := range ids {
 		if _, ok := seen[id]; ok {
 			continue
 		}
-		seen[id] = struct{}{}
-		if collection := reader.collectionForShard(id); collection == nil || collection.LoadConfig() == nil {
+		collection := reader.collectionForShard(id)
+		if collection == nil || collection.LoadConfig() == nil {
+			seen[id] = -1
 			continue
 		}
+		if shard := reader.DataViewForShard(id); shard != nil && shard.SplitSource.GetParentVchannel() != "" {
+			hasSplitChild = true
+		}
+		seen[id] = len(scored)
 		scored = append(scored, scoredShard{id: id, priority: reader.preparationPriority(id)})
 	}
 	if len(scored) == 0 {
 		return
+	}
+	if hasSplitChild {
+		orderedIDs := make([]qviews.ShardID, len(scored))
+		for i, s := range scored {
+			orderedIDs[i] = s.id
+		}
+		orderedIDs = orderShardsParentFirst(reader, orderedIDs)
+		priorityByID := make(map[qviews.ShardID]int32, len(scored))
+		for _, s := range scored {
+			priorityByID[s.id] = s.priority
+		}
+		// Traverse reverse topological order so a parent submitted alongside its
+		// split child never queues behind the child at a lower priority.
+		for i := len(orderedIDs) - 1; i >= 0; i-- {
+			id := orderedIDs[i]
+			if shard := reader.DataViewForShard(id); shard != nil {
+				if parentVC := shard.SplitSource.GetParentVchannel(); parentVC != "" {
+					parentID := qviews.ShardID{ReplicaID: id.ReplicaID, VChannel: parentVC}
+					if pScore, ok := priorityByID[parentID]; ok && pScore < priorityByID[id] {
+						priorityByID[parentID] = priorityByID[id]
+					}
+				}
+			}
+		}
+		for i, id := range orderedIDs {
+			scored[i] = scoredShard{id: id, priority: priorityByID[id]}
+		}
 	}
 	b.submitMu.Lock()
 	if len(b.ready.heap) == 0 {
@@ -303,6 +336,7 @@ func (b *DefaultBalancer) Reconcile(ctx context.Context) (retErr error) {
 	reader.deferOptimization = updating
 	reader.boundedBatch = true
 	reconcileSnapshot.Observe(time.Since(snapshotStartedAt), stage.Success)
+	dirty = orderShardsParentFirst(reader, dirty)
 	dirty, err := b.readSchemaVersions(ctx, reader, dirty)
 	planStartedAt := time.Now()
 	plan := b.policy.Plan(reader, dirty)

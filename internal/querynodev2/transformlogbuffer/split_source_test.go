@@ -780,3 +780,202 @@ func TestBufferSplitSourceDrainingFailuresAndSubscribeErrors(t *testing.T) {
 		require.ErrorIs(t, reg.WaitCatchup(ctx), wal.ErrTransformLogStartPointTruncated)
 	})
 }
+
+func TestBufferSplitSourceMultiReplicaPostDrainThenCutoverGapResubscribe(t *testing.T) {
+	ctx := t.Context()
+	mgr := newFakeStreamManager()
+	buf := New(mgr, 2)
+	defer buf.Close()
+
+	srcVC := "p0_13v0"
+	tgtVC := "p1_13v1"
+
+	// 1. Replica 1 binds and prepares V1 prewarm view (startFrom = 10, switchTick = 0).
+	v1Guard, err := buf.Bind(splitQueryView(tgtVC, 10, &viewpb.SplitSource{
+		ParentVchannel:            srcVC,
+		GrowingStartAfterTimetick: 10,
+		SwitchTimetick:            0,
+	}))
+	require.NoError(t, err)
+	_, err = v1Guard.Prepare(ctx)
+	require.NoError(t, err)
+
+	srcStream := mgr.stream("p0")
+	srcStream.mu.Lock()
+	srcHandler := srcStream.subscriptions[0].Handler
+	srcStream.mu.Unlock()
+
+	seg1 := &fakeSegment{id: 1301, vchannel: tgtVC, partitionID: 1, startAfter: 10}
+	reg1, err := buf.RegisterSegment(ctx, tgtVC, seg1)
+	require.NoError(t, err)
+	srcHandler.Handle(wal.TransformLogStreamEvent{Entry: &streamingpb.TransformLogEntry{TimeTick: 30}})
+	srcHandler.Handle(wal.TransformLogStreamEvent{SyncUp: &wal.TransformLogSyncUp{TimeTick: 40}})
+	require.NoError(t, reg1.WaitCatchup(ctx))
+	require.Equal(t, []uint64{30}, seg1.appliedTicks())
+
+	// 2. Replica 2 binds and prepares post-drain V3 (parentVC = "", postDrainStart = 200),
+	// opening Stage-2 subscription #1 on p1 at StartAfterTimeTick = 200.
+	v3Guard, err := buf.Bind(splitQueryView(tgtVC, 200, nil))
+	require.NoError(t, err)
+	_, err = v3Guard.Prepare(ctx)
+	require.NoError(t, err)
+
+	tgtStream := mgr.stream("p1")
+	require.NotNil(t, tgtStream)
+	tgtStream.mu.Lock()
+	require.Len(t, tgtStream.subscriptions, 1)
+	require.EqualValues(t, 200, tgtStream.subscriptions[0].StartAfterTimeTick)
+	oldTgtHandler := tgtStream.subscriptions[0].Handler
+	tgtStream.mu.Unlock()
+
+	seg3 := &fakeSegment{id: 1303, vchannel: tgtVC, partitionID: 1, startAfter: 200}
+	reg3, err := buf.RegisterSegment(ctx, tgtVC, seg3)
+	require.NoError(t, err)
+
+	oldTgtHandler.Handle(wal.TransformLogStreamEvent{Entry: &streamingpb.TransformLogEntry{TimeTick: 210}})
+	oldTgtHandler.Handle(wal.TransformLogStreamEvent{Entry: &streamingpb.TransformLogEntry{TimeTick: 220}})
+	oldTgtHandler.Handle(wal.TransformLogStreamEvent{SyncUp: &wal.TransformLogSyncUp{TimeTick: 230}})
+	require.NoError(t, reg3.WaitCatchup(ctx))
+	require.Equal(t, []uint64{210, 220}, seg3.appliedTicks())
+	require.NoError(t, v3Guard.WaitTransformVisible(ctx, 230))
+
+	// 3. Replica 1 binds V2 cutover view (parentVC = srcVC, switchTick = 100, startFrom = 10).
+	// Because Stage-2 was opened at 200 > 100, Bind(V2) must invalidate the partial subscription
+	// so Prepare(V2) re-subscribes from switchTick = 100 and delivers (100, 200] target deletes!
+	v2Guard, err := buf.Bind(splitQueryView(tgtVC, 10, &viewpb.SplitSource{
+		ParentVchannel:            srcVC,
+		GrowingStartAfterTimetick: 10,
+		SwitchTimetick:            100,
+	}))
+	require.NoError(t, err)
+
+	// Stale events / SyncUp from the superseded Stage-2 handler must be ignored.
+	oldTgtHandler.Handle(wal.TransformLogStreamEvent{Entry: &streamingpb.TransformLogEntry{TimeTick: 225}})
+	oldTgtHandler.Handle(wal.TransformLogStreamEvent{SyncUp: &wal.TransformLogSyncUp{TimeTick: 240}})
+
+	// V3 remains completely unaffected at 230, while V2 visibility at 150 must wait for (100, 200] replay!
+	require.NoError(t, v3Guard.WaitTransformVisible(ctx, 230))
+	shortVisCtx, cancelShort := context.WithTimeout(ctx, 25*time.Millisecond)
+	defer cancelShort()
+	require.ErrorIs(t, v2Guard.WaitTransformVisible(shortVisCtx, 150), context.DeadlineExceeded)
+
+	prepDone := make(chan error, 1)
+	go func() {
+		_, err := v2Guard.Prepare(ctx)
+		prepDone <- err
+	}()
+
+	// Complete Stage-1 source S up to switchTick = 100.
+	srcHandler.Handle(wal.TransformLogStreamEvent{Entry: &streamingpb.TransformLogEntry{TimeTick: 80}})
+	srcHandler.Handle(wal.TransformLogStreamEvent{SyncUp: &wal.TransformLogSyncUp{TimeTick: 100}})
+	require.NoError(t, <-prepDone)
+
+	// Verify Stage-2 re-subscribed on p1 from StartAfterTimeTick = 100!
+	tgtStream.mu.Lock()
+	require.Len(t, tgtStream.subscriptions, 2)
+	require.EqualValues(t, 100, tgtStream.subscriptions[1].StartAfterTimeTick)
+	newTgtHandler := tgtStream.subscriptions[1].Handler
+	tgtStream.mu.Unlock()
+
+	// Also register a fresh V2 segment (startAfter = 10) during the replay to verify pending catchup order.
+	seg2 := &fakeSegment{id: 1302, vchannel: tgtVC, partitionID: 1, startAfter: 10}
+	reg2, err := buf.RegisterSegment(ctx, tgtVC, seg2)
+	require.NoError(t, err)
+
+	// Deliver (100, 200] deletes (120, 180), re-deliver (210, 220) from WAL replay, then new delete 240 + SyncUp(250).
+	newTgtHandler.Handle(wal.TransformLogStreamEvent{Entry: &streamingpb.TransformLogEntry{TimeTick: 120}})
+	newTgtHandler.Handle(wal.TransformLogStreamEvent{Entry: &streamingpb.TransformLogEntry{TimeTick: 180}})
+	require.NoError(t, v2Guard.WaitTransformVisible(ctx, 180))
+	newTgtHandler.Handle(wal.TransformLogStreamEvent{Entry: &streamingpb.TransformLogEntry{TimeTick: 210}})
+	newTgtHandler.Handle(wal.TransformLogStreamEvent{Entry: &streamingpb.TransformLogEntry{TimeTick: 220}})
+	newTgtHandler.Handle(wal.TransformLogStreamEvent{Entry: &streamingpb.TransformLogEntry{TimeTick: 240}})
+	newTgtHandler.Handle(wal.TransformLogStreamEvent{SyncUp: &wal.TransformLogSyncUp{TimeTick: 250}})
+
+	require.NoError(t, reg2.WaitCatchup(ctx))
+	require.NoError(t, v2Guard.WaitTransformVisible(ctx, 250))
+	require.NoError(t, v3Guard.WaitTransformVisible(ctx, 250))
+	require.NoError(t, reg1.WaitTransformVisible(ctx, 250))
+
+	// Both V1/V2 segments received every Stage-1 and Stage-2 delete in strictly ascending order without duplicates.
+	require.Equal(t, []uint64{30, 80, 120, 180, 210, 220, 240}, seg1.appliedTicks())
+	require.Equal(t, []uint64{30, 80, 120, 180, 210, 220, 240}, seg2.appliedTicks())
+	// Replica 2's post-drain V3 segment ignored <= 200 and never re-applied 210/220.
+	require.Equal(t, []uint64{210, 220, 240}, seg3.appliedTicks())
+
+	// Verify b.entries remained strictly sorted without duplicates.
+	vb := buf.channels[tgtVC]
+	vb.mu.Lock()
+	gotTicks := make([]uint64, len(vb.entries))
+	for i, e := range vb.entries {
+		gotTicks[i] = e.GetTimeTick()
+	}
+	vb.mu.Unlock()
+	require.Equal(t, []uint64{120, 180, 210, 220, 240}, gotTicks)
+
+	reg1.Unregister()
+	reg2.Unregister()
+	reg3.Unregister()
+	v1Guard.Release()
+	v2Guard.Release()
+	v3Guard.Release()
+}
+
+func TestBufferSplitSourceInFlightPostDrainSubscribeSupersededByCutover(t *testing.T) {
+	ctx := t.Context()
+	mgr := newFakeStreamManager()
+	p1 := newFakeStream()
+	p1.subscribeStarted = make(chan struct{}, 1)
+	p1.subscribeRelease = make(chan struct{})
+	mgr.streams["p1"] = p1
+
+	buf := New(mgr, 2)
+	defer buf.Close()
+
+	srcVC := "p0_14v0"
+	tgtVC := "p1_14v1"
+
+	v1Guard, err := buf.Bind(splitQueryView(tgtVC, 10, &viewpb.SplitSource{
+		ParentVchannel: srcVC,
+		SwitchTimetick: 0,
+	}))
+	require.NoError(t, err)
+	defer v1Guard.Release()
+	_, err = v1Guard.Prepare(ctx)
+	require.NoError(t, err)
+	srcStream := mgr.stream("p0")
+	srcStream.mu.Lock()
+	srcHandler := srcStream.subscriptions[0].Handler
+	srcStream.mu.Unlock()
+	srcHandler.Handle(wal.TransformLogStreamEvent{SyncUp: &wal.TransformLogSyncUp{TimeTick: 120}})
+
+	v3Guard, err := buf.Bind(splitQueryView(tgtVC, 200, nil))
+	require.NoError(t, err)
+	defer v3Guard.Release()
+
+	v3Done := make(chan error, 1)
+	go func() {
+		_, prepErr := v3Guard.Prepare(ctx)
+		v3Done <- prepErr
+	}()
+	<-p1.subscribeStarted
+
+	// While V3's Subscribe(startAfter=200) is in-flight, V2 binds with switchTick=100 < 200.
+	v2Guard, err := buf.Bind(splitQueryView(tgtVC, 10, &viewpb.SplitSource{
+		ParentVchannel: srcVC,
+		SwitchTimetick: 100,
+	}))
+	require.NoError(t, err)
+	defer v2Guard.Release()
+
+	// Unblock p1.Subscribe: V3.Prepare must transparently retry at startAfter=100 without failing!
+	close(p1.subscribeRelease)
+	require.NoError(t, <-v3Done)
+	_, err = v2Guard.Prepare(ctx)
+	require.NoError(t, err)
+
+	p1.mu.Lock()
+	require.Len(t, p1.subscriptions, 2)
+	require.EqualValues(t, 200, p1.subscriptions[0].StartAfterTimeTick)
+	require.EqualValues(t, 100, p1.subscriptions[1].StartAfterTimeTick)
+	p1.mu.Unlock()
+}

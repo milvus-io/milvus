@@ -180,7 +180,12 @@ func (q *ReplicaQueries) trySyncAssignmentsFromWriter(ctx context.Context, vc st
 		if seal.SealedAtDataVersion.StreamingVersion <= after {
 			continue
 		}
-		event := &walview.SegmentSealedEvent{SegmentID: seal.SegmentID, VChannel: vc, SealedAtDataVersion: seal.SealedAtDataVersion}
+		event := &walview.SegmentSealedEvent{
+			SegmentID:           seal.SegmentID,
+			VChannel:            vc,
+			SealedAtDataVersion: seal.SealedAtDataVersion,
+			FlushTimeTick:       seal.FlushTimeTick,
+		}
 		if !enqueue(walview.VChannelResourceEvent{SegmentSealed: event}) {
 			return true, context.Canceled
 		}

@@ -24,6 +24,19 @@ func (r *Runtime) WaitMVCCVisible(ctx context.Context, growingTimetick uint64, t
 	return ctx.Err()
 }
 
+func (r *Runtime) WaitSplitSourceVisible(ctx context.Context, growingTimetick uint64) error {
+	if r == nil {
+		return merr.WrapErrServiceInternalMsg("growing runtime is nil")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if _, err := r.splitSourceGrowingWatermark.Wait(ctx, growingTimetick); err != nil {
+		return err
+	}
+	return ctx.Err()
+}
+
 func (r *Runtime) MayHaveVisibleGrowingSegments(dataVersion qviews.DataVersion, growingTimetick uint64, transformTimetick uint64, partitionIDs []int64) bool {
 	if r == nil {
 		return true
@@ -72,7 +85,9 @@ func (r *Runtime) markTimeTicks(growing, transform uint64) {
 
 func (r *Runtime) markSplitSourceTimeTicks(growing, transform uint64) {
 	advanceAtomicMax(&r.splitSourceTransformTimeTick, transform)
-	if !advanceAtomicMax(&r.splitSourceGrowingTimeTick, growing) || !r.hasPendingRelease.Load() {
+	advanced := advanceAtomicMax(&r.splitSourceGrowingTimeTick, growing)
+	r.splitSourceGrowingWatermark.Advance(growing)
+	if !advanced || !r.hasPendingRelease.Load() {
 		return
 	}
 	r.mu.Lock()

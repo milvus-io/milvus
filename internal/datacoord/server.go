@@ -33,7 +33,6 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
-	"github.com/milvus-io/milvus/client/v3/milvusclient"
 	globalIDAllocator "github.com/milvus-io/milvus/internal/allocator"
 	"github.com/milvus-io/milvus/internal/datacoord/allocator"
 	"github.com/milvus-io/milvus/internal/datacoord/analyze"
@@ -69,6 +68,7 @@ import (
 	"github.com/milvus-io/milvus/internal/types"
 	"github.com/milvus-io/milvus/internal/util/dependency"
 	"github.com/milvus-io/milvus/internal/util/sessionutil"
+	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/pkg/v3/kv"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -211,8 +211,10 @@ type Server struct {
 	splitRetirePublisher   func(context.Context, *datapb.ShardSplitTaskInfo) error
 	splitSecondaries       SplitSecondaries
 	splitPeerClientsMu     sync.Mutex
-	splitPeerClients       map[splitPeerClientKey]*milvusclient.Client
+	splitPeerClients       map[splitPeerClientKey]*splitPeerClientEntry
 	splitPeerClientsClosed bool
+	splitPrewarmVersionsMu sync.Mutex
+	splitPrewarmVersions   map[int64]qviews.DataVersion
 	splitWALAppendCooldown sync.Map
 	splitDeferredLog       sync.Map
 	splitMetrics           shardSplitMetrics

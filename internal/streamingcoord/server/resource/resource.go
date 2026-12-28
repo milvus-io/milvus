@@ -87,6 +87,7 @@ func Init(opts ...optResourceInit) {
 	assertNotNil(newR.IDAllocator())
 	assertNotNil(newR.MixCoordClient())
 	assertNotNil(newR.ETCD())
+	assertNotNil(newR.MetaKV())
 	assertNotNil(newR.StreamingCatalog())
 	assertNotNil(newR.StreamingNodeCatalog())
 	newR.replicaClient = manager.NewWALReplicaClient(newR.etcdClient)
@@ -149,7 +150,7 @@ func (r *resourceImpl) ETCD() *clientv3.Client {
 	return r.etcdClient
 }
 
-// MetaKV returns the meta kv store, or nil if not configured.
+// MetaKV returns the meta kv store.
 func (r *resourceImpl) MetaKV() kv.MetaKv {
 	return r.metaKV
 }

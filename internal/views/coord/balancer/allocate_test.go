@@ -65,9 +65,26 @@ func TestMustDestinationEpsilonBand(t *testing.T) {
 	}
 	// The lightest node is close to the runner-up but outside the maximum's band.
 	gains := []float64{0, -0.75e-9, -1.5e-9}
-	require.EqualValues(t, 2, ctx.mustDestination(gains, 0, 1, 10, 0))
+	require.EqualValues(t, 2, ctx.mustDestination(nil, gains, 0, 1, 10, 0))
 	ctx.nodes = []int64{3, 2, 1}
-	require.EqualValues(t, 2, ctx.mustDestination([]float64{-1.5e-9, -0.75e-9, 0}, 2, 1, 10, 0))
+	require.EqualValues(t, 2, ctx.mustDestination(nil, []float64{-1.5e-9, -0.75e-9, 0}, 2, 1, 10, 0))
+
+	// Within tolerance, post-placement marginal physical load prefers the co-located
+	// split counterpart node (0 marginal physical rows) over an empty node (+80k rows).
+	seg := &SegmentDataView{SegmentID: 101, PartitionID: 1, LogicalSize: 80_000}
+	for _, weight := range []float64{1, 0} {
+		cfg := DefaultBalanceConfig()
+		cfg.ResourceGroupWeight = weight
+		sharedCtx := &allocationContext{
+			config:       cfg,
+			nodes:        []int64{1, 2},
+			base:         map[int64]int64{1: 80_000, 2: 0},
+			rows:         map[int64]int64{},
+			sharedOnNode: map[int64]map[int64]bool{101: {1: true}},
+		}
+		require.EqualValues(t, 1, sharedCtx.mustDestination(seg, []float64{0, 0}, 1, 1, 10, 0))
+		require.EqualValues(t, 1, sharedCtx.mustDestination(seg, []float64{0, 0}, 0, 1, 10, 0))
+	}
 }
 
 func TestMustPlacementResourceGroupWeight(t *testing.T) {

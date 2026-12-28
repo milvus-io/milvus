@@ -75,26 +75,6 @@ func uploadSplitImportNamed(t *testing.T, c *cluster, fileName string, rows []ob
 	return key
 }
 
-func waitForPreparedSplit(t *testing.T, c *cluster) *datapb.ShardSplitTaskInfo {
-	t.Helper()
-	ctx := t.Context()
-	var prepared *datapb.ShardSplitTaskInfo
-	require.Eventually(t, func() bool {
-		tasks, err := c.tasks(ctx)
-		if err != nil {
-			return false
-		}
-		for _, task := range tasks {
-			if task.State == datapb.ShardSplitTaskState_ShardSplitCompacting || task.State == datapb.ShardSplitTaskState_ShardSplitPrewarming {
-				prepared = task
-				return true
-			}
-		}
-		return false
-	}, 2*time.Minute, 10*time.Millisecond)
-	return prepared
-}
-
 func waitForPrewarmingSplit(t *testing.T, c *cluster) *datapb.ShardSplitTaskInfo {
 	t.Helper()
 	ctx := t.Context()
@@ -261,6 +241,18 @@ func TestLivePreparingImportCommitsOnBothSplitTargets(t *testing.T) {
 	require.NoError(t, err)
 	_, err = c.do(ctx, "collections/load", object{}, "")
 	require.NoError(t, err)
+	// Park the upcoming split in ShardSplitPrewarming with an uncommitted 0-row
+	// hold import so the post-PrepareShardSplit 2-row import below is guaranteed
+	// to be admitted and reach Uncommitted before SwitchShardSplit can fire.
+	holdKey := uploadSplitImportNamed(t, c, "hold.json", []object{})
+	holdResult, err := c.do(ctx, "jobs/import/create", object{"files": [][]string{{holdKey}}, "options": object{"auto_commit": "false"}}, "")
+	require.NoError(t, err)
+	var holdJob struct {
+		ID string `json:"jobId"`
+	}
+	require.NoError(t, json.Unmarshal(holdResult, &holdJob))
+	require.NotEmpty(t, holdJob.ID)
+
 	// A one-shard collection's first split owns residues 0 and 1.
 	keys := make(map[uint32]int, 2)
 	for pk := c.threshold * 8; len(keys) < 2; pk++ {
@@ -277,7 +269,8 @@ func TestLivePreparingImportCommitsOnBothSplitTargets(t *testing.T) {
 	_, err = c.do(ctx, "entities/insert", object{"data": preexisting}, "")
 	require.NoError(t, err)
 	c.flush(t)
-	split := waitForPreparedSplit(t, c)
+	split := waitForPrewarmingSplit(t, c)
+	require.Zero(t, split.GetSwitchTimeTick())
 	modulus, _ := c.collectionRouting(t)
 	require.EqualValues(t, 2, modulus)
 	response, err := c.do(ctx, "jobs/import/create", object{"files": [][]string{{key}}, "options": object{"auto_commit": "false"}}, "")
@@ -303,6 +296,19 @@ func TestLivePreparingImportCommitsOnBothSplitTargets(t *testing.T) {
 		}, 2*time.Minute, 150*time.Millisecond)
 	}
 	awaitState("Uncommitted")
+	// Release the 0-row hold import now that the 2-row post-Prepare import is
+	// Uncommitted (and holding Prewarming itself until committed below).
+	_, err = c.do(ctx, "jobs/import/abort", object{"jobId": holdJob.ID}, "")
+	require.NoError(t, err)
+	require.EventuallyWithT(t, func(check *assert.CollectT) {
+		raw, descErr := c.do(ctx, "jobs/import/describe", object{"jobId": holdJob.ID}, "")
+		require.NoError(check, descErr)
+		var progress struct {
+			State string `json:"state"`
+		}
+		require.NoError(check, json.Unmarshal(raw, &progress))
+		require.Equal(check, "Failed", progress.State)
+	}, 30*time.Second, 100*time.Millisecond)
 	record, err := c.etcd.Get(ctx, path.Join(c.root, "datacoord-meta/import-job", job.ID))
 	require.NoError(t, err)
 	require.Len(t, record.Kvs, 1)

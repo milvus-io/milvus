@@ -158,14 +158,12 @@ func TestShardSplitPrewarmSwitchDrainAndRetention(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, ready, "dropped channel checkpoint must reject readiness")
 
-	// Empty-L0 fast local cursor advancement moves all source segments to 60.
-	require.NoError(t, m.AdvanceSplitSourceTransformStart(ctx, draining))
+	// FinishShardSplitDrain rewrites InsertChannel, advances TransformStartAfterTimetick to 60,
+	// clears SplitSource, and advances to RetiringSource.
+	require.NoError(t, m.FinishShardSplitDrain(ctx, draining))
 	for _, id := range []int64{31, 32, 33} {
 		require.EqualValues(t, 60, m.Segments.GetSegment(id).GetTransformStartAfterTimetick())
 	}
-
-	// FinishShardSplitDrain rewrites InsertChannel, clears SplitSource, and advances to RetiringSource.
-	require.NoError(t, m.FinishShardSplitDrain(ctx, draining))
 	retiring, err := m.ActiveShardSplit(ctx, 19)
 	require.NoError(t, err)
 	require.Equal(t, datapb.ShardSplitTaskState_ShardSplitRetiringSource, retiring.State)
@@ -273,9 +271,6 @@ func TestShardSplitManifestVersionRefreshAndPartitionStatsZero(t *testing.T) {
 	}
 	ref.Deref()
 
-	// AdvanceSplitSourceTransformStart with SwitchTimeTick == 0 is a no-op.
-	require.NoError(t, m.AdvanceSplitSourceTransformStart(ctx, task))
-
 	// Switch to Draining, then simulate L0 delete compaction bumping Segment 31's manifest to v9
 	// in SegmentMeta before async RecomputeDataView drains, and verify FinishShardSplitDrain
 	// publishes v9 immediately alongside SplitSource=nil!
@@ -327,10 +322,6 @@ func TestShardSplitManifestVersionRefreshAndPartitionStatsZero(t *testing.T) {
 	require.NoError(t, m.Catalog.Update(ctx, metastore.UpdateSegment(s31v9.SegmentInfo)))
 	m.Segments.PublishSegments([]*SegmentInfo{s31v9})
 
-	// AdvanceSplitSourceTransformStart advances segments once, and second call is a no-op (len(actions) == 0).
-	require.NoError(t, m.AdvanceSplitSourceTransformStart(ctx, draining))
-	require.NoError(t, m.AdvanceSplitSourceTransformStart(ctx, draining))
-
 	changed, err := m.TryFinishShardSplitDrain(ctx, draining)
 	require.NoError(t, err)
 	require.True(t, changed)
@@ -340,8 +331,6 @@ func TestShardSplitManifestVersionRefreshAndPartitionStatsZero(t *testing.T) {
 	changedAgain, err := m.TryFinishShardSplitDrain(ctx, draining)
 	require.NoError(t, err)
 	require.False(t, changedAgain)
-	// After drain rewrote InsertChannel to targets, AdvanceSplitSourceTransformStart sees len(ids) == 0.
-	require.NoError(t, m.AdvanceSplitSourceTransformStart(ctx, draining))
 
 	ref, err = m.DataViewManager.Latest(ctx, 19)
 	require.NoError(t, err)

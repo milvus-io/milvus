@@ -39,6 +39,7 @@ func (s *Server) dropUnbroadcastPreparingTask(ctx context.Context, t *datapb.Sha
 	if err != nil {
 		return err
 	}
+	s.clearSplitPrewarmVersion(t.GetTaskId())
 	if dropped {
 		s.splitMetrics.recordTaskDropped(t.GetTaskId())
 	}
@@ -223,6 +224,7 @@ func (s *Server) ObserveShardSplitAck(ctx context.Context, msg message.BasicMess
 			if err != nil {
 				return err
 			}
+			s.clearSplitPrewarmVersion(n.GetTaskId())
 			if changed {
 				s.splitMetrics.recordTaskStarted(n.GetTaskId(), n.GetState())
 			}
@@ -248,6 +250,7 @@ func (s *Server) ObserveShardSplitAck(ctx context.Context, msg message.BasicMess
 			if err != nil {
 				return err
 			}
+			s.clearSplitPrewarmVersion(t.GetTaskId())
 			if dropped {
 				s.splitMetrics.recordTaskDropped(t.GetTaskId())
 			}
@@ -262,6 +265,7 @@ func (s *Server) ObserveShardSplitAck(ctx context.Context, msg message.BasicMess
 			if err != nil {
 				return err
 			}
+			s.clearSplitPrewarmVersion(n.GetTaskId())
 			if changed {
 				s.splitMetrics.recordTaskStarted(n.GetTaskId(), n.GetState())
 			}
@@ -278,6 +282,7 @@ func (s *Server) ObserveShardSplitAck(ctx context.Context, msg message.BasicMess
 		if err != nil {
 			return err
 		}
+		s.clearSplitPrewarmVersion(t.GetTaskId())
 		if changed {
 			s.splitMetrics.recordStateTransition(t.GetTaskId(), t.GetState(), n.GetState())
 		}
@@ -319,6 +324,7 @@ func (s *Server) ObserveShardSplitAck(ctx context.Context, msg message.BasicMess
 		if err != nil {
 			return err
 		}
+		s.clearSplitPrewarmVersion(t.GetTaskId())
 		if changed {
 			s.splitMetrics.recordTaskWriteSwitchWindow(t.GetTaskId(), switchTick, tick)
 			s.splitMetrics.recordStateTransition(t.GetTaskId(), t.GetState(), datapb.ShardSplitTaskState_ShardSplitDraining)
