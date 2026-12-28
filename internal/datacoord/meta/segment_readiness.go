@@ -17,6 +17,10 @@
 package meta
 
 import (
+	"slices"
+
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/internal/util/indexparamcheck"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
@@ -105,11 +109,6 @@ func (m *Meta) PrepareReadiness(collection *CollectionInfo) *segmentReadiness {
 		minRowsToEnableIndex: Params.DataCoordCfg.MinSegmentNumRowsToEnableIndex.GetAsInt64(),
 	}
 
-	vectorFields := typeutil.GetVectorFieldSchemas(collection.Schema)
-	vectorFieldIDs := make([]UniqueID, 0, len(vectorFields))
-	for _, field := range vectorFields {
-		vectorFieldIDs = append(vectorFieldIDs, field.GetFieldID())
-	}
 	// Include match-enabled VarChar struct sub-fields in text readiness.
 	for _, field := range typeutil.GetAllFieldSchemas(collection.Schema) {
 		if typeutil.IsTextMatchEnabled(field) {
@@ -122,27 +121,41 @@ func (m *Meta) PrepareReadiness(collection *CollectionInfo) *segmentReadiness {
 	r.RequireTextStats = len(r.textStatsFieldIDs) > 0
 	r.RequireJSONKeyStats = len(r.jsonKeyStatsFieldIDs) > 0
 
-	// Index term: all vector fields, struct vector sub-fields included, must be
-	// indexed; when DVForceAllIndexReady every scalar-indexed field must be too
-	// (the same target set as FilterInIndexedSegments). A pure-scalar
-	// collection, with no top-level or sub-field vector, leaves the vector set
-	// empty: the term would otherwise be vacuously satisfied, so degrade to
-	// "every scalar index on the collection is Finished" (design §5.3, O3).
 	if m.IndexCatalog != nil && m.IndexCatalog.HasIndex(collection.ID) {
 		r.HasIndex = true
-		r.TargetFieldIDs = append(r.TargetFieldIDs, vectorFieldIDs...)
-		if len(vectorFieldIDs) == 0 || Params.DataCoordCfg.DVForceAllIndexReady.GetAsBool() {
-			// Keep unresolved definitions in this prepared target set. Their
-			// classification may become physical after the schema cache warms.
-			for _, index := range m.IndexCatalog.GetIndexesForCollection(collection.ID, "") {
-				if !indexparamcheck.IsSegmentLevelIndex(common.GetIndexType(index.IndexParams)) {
-					continue
-				}
-				r.TargetFieldIDs = append(r.TargetFieldIDs, index.FieldID)
-			}
-		}
+		vectors := typeutil.GetVectorFieldSchemas(collection.Schema)
+		// Staged outputs of scalar-only collections wait for every scalar index.
+		includeScalars := len(vectors) == 0 || Params.DataCoordCfg.DVForceAllIndexReady.GetAsBool()
+		r.TargetFieldIDs = SegmentIndexFieldIDs(vectors, m.IndexCatalog.GetIndexesForCollection(collection.ID, ""), includeScalars)
 	}
 	return r
+}
+
+// SegmentIndexFieldIDs selects the indexes to wait for when compacting or
+// publishing segments. A loaded collection can gain a nullable vector before
+// its index is defined. Keep the original gate if no vector has an index.
+func SegmentIndexFieldIDs(vectors []*schemapb.FieldSchema, indexes []*model.Index, includeScalars bool) []int64 {
+	defined := typeutil.NewUniqueSet()
+	for _, index := range indexes {
+		if indexparamcheck.IsSegmentLevelIndex(common.GetIndexType(index.IndexParams)) {
+			defined.Insert(index.FieldID)
+		}
+	}
+	hasVectorIndex := slices.ContainsFunc(vectors, func(field *schemapb.FieldSchema) bool {
+		return defined.Contain(field.GetFieldID())
+	})
+	targets := typeutil.NewUniqueSet()
+	for _, field := range vectors {
+		if hasVectorIndex && !defined.Contain(field.GetFieldID()) && field.GetNullable() &&
+			!field.GetIsFunctionOutput() && !typeutil.IsArrayOfVectorType(field.GetDataType()) {
+			continue
+		}
+		targets.Insert(field.GetFieldID())
+	}
+	if includeScalars {
+		targets.Insert(defined.Collect()...)
+	}
+	return targets.Collect()
 }
 
 // Ready reports whether the segment satisfies every readiness term. A nil

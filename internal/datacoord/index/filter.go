@@ -65,25 +65,15 @@ func FilterInIndexedSegments(ctx context.Context, handler meta.Handler, indexMet
 			continue
 		}
 
-		// get vector field id
-		var targetFieldIds []int64
-		// wait all vector datatype fields only, struct vector sub-fields included
-		for _, field := range typeutil.GetVectorFieldSchemas(coll.Schema) {
-			targetFieldIds = append(targetFieldIds, field.GetFieldID())
-		}
-
-		// include all scalar fields with index
-		if paramtable.Get().DataCoordCfg.DVForceAllIndexReady.GetAsBool() {
-			indices := indexMeta.GetSegmentLevelIndexes(collection)
-			for _, index := range indices {
-				targetFieldIds = append(targetFieldIds, index.FieldID)
-			}
-		}
+		// Select targets and check builds against the same live definitions.
+		indexes := indexMeta.GetIndexesForCollection(collection, "")
+		vectors := typeutil.GetVectorFieldSchemas(coll.Schema)
+		targetFieldIDs := meta.SegmentIndexFieldIDs(vectors, indexes, paramtable.Get().DataCoordCfg.DVForceAllIndexReady.GetAsBool())
 		// A collection without a vector field has no index to wait for here.
 		// Without this branch its segments were returned only when they had a
 		// segment index record, so with no index defined the automatic
 		// compaction of such a collection got no input.
-		if len(targetFieldIds) == 0 {
+		if len(targetFieldIDs) == 0 {
 			for _, segment := range segmentList {
 				if meta.IsFlushState(segment.GetState()) || segment.GetState() == commonpb.SegmentState_Dropped {
 					ret = append(ret, segment)
@@ -96,8 +86,7 @@ func FilterInIndexedSegments(ctx context.Context, handler meta.Handler, indexMet
 			return seg.GetID()
 		})
 
-		// get indexed segments which finish build index on all vector field
-		indexed := indexMeta.GetIndexedSegments(collection, segmentIDs, targetFieldIds)
+		indexed := indexMeta.getIndexedSegments(collection, segmentIDs, targetFieldIDs, indexes)
 		if len(indexed) > 0 {
 			indexedSet := typeutil.NewUniqueSet(indexed...)
 			for _, segment := range segmentList {

@@ -687,7 +687,6 @@ func (m *IndexMeta) GetSegmentIndexState(collID, segmentID UniqueID, indexID Uni
 }
 
 func (m *IndexMeta) GetIndexedSegments(collectionID int64, segmentIDs, fieldIDs []UniqueID) []int64 {
-	classify := m.indexClassifier(collectionID)
 	m.fieldIndexLock.RLock()
 	indexes, exists := m.Indexes[collectionID]
 	fieldIndexes := make([]*model.Index, 0, len(indexes))
@@ -700,6 +699,11 @@ func (m *IndexMeta) GetIndexedSegments(collectionID int64, segmentIDs, fieldIDs 
 	if !exists {
 		return nil
 	}
+	return m.getIndexedSegments(collectionID, segmentIDs, fieldIDs, fieldIndexes)
+}
+
+func (m *IndexMeta) getIndexedSegments(collectionID int64, segmentIDs, fieldIDs []UniqueID, fieldIndexes []*model.Index) []int64 {
+	classify := m.indexClassifier(collectionID)
 	fieldIDSet := typeutil.NewUniqueSet(fieldIDs...)
 	matchedFields := typeutil.NewUniqueSet()
 	var targetIndices []*model.Index
