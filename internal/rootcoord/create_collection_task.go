@@ -1044,7 +1044,7 @@ func collectAnalyzerInfos(collSchema *schemapb.CollectionSchema, fromSnapshot bo
 		if err := validateMultiAnalyzerAdmission(collSchema, field, fromSnapshot); err != nil {
 			return nil, err
 		}
-		if err := resolveFieldAnalyzerParams(collSchema, field, nil, nil, false); err != nil {
+		if err := resolveFieldAnalyzerParams(collSchema, field, nil, nil, analyzerAdmission); err != nil {
 			return nil, err
 		}
 		if err := validateAnalyzer(collSchema, field, &analyzerInfos); err != nil {

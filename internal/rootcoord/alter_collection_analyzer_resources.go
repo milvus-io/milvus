@@ -125,17 +125,24 @@ func expandFieldAnalyzers(fields ...*schemapb.FieldSchema) error {
 func resolveSchemaAnalyzerParams(schema, previous *schemapb.CollectionSchema) error {
 	oldFields := lo.KeyBy(typeutil.GetAllFieldSchemas(previous), (*schemapb.FieldSchema).GetName)
 	for _, field := range typeutil.GetAllFieldSchemas(schema) {
-		if err := resolveFieldAnalyzerParams(schema, field, previous, oldFields[field.GetName()], true); err != nil {
+		if err := resolveFieldAnalyzerParams(schema, field, previous, oldFields[field.GetName()], analyzerCreateRetry); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// Duplicate CREATE compares dormant definitions too. ALTER preserves their original bytes.
-func resolveFieldAnalyzerParams(schema *schemapb.CollectionSchema, field *schemapb.FieldSchema, previous *schemapb.CollectionSchema, old *schemapb.FieldSchema, compareDormant bool) error {
+type analyzerParamMode int
+
+const (
+	analyzerAdmission   analyzerParamMode = iota // Only resolve active definitions.
+	analyzerCreateRetry                          // Compare all submitted definitions.
+	analyzerAlterRetry                           // Keep dormant edits unless they repeat a legacy preset.
+)
+
+func resolveFieldAnalyzerParams(schema *schemapb.CollectionSchema, field *schemapb.FieldSchema, previous *schemapb.CollectionSchema, old *schemapb.FieldSchema, mode analyzerParamMode) error {
 	active := typeutil.CreateFieldSchemaHelper(field).EnableAnalyzer() || typeutil.IsMinHashFunctionInputField(schema, field)
-	if !active && old == nil {
+	if !active && (old == nil || mode == analyzerAdmission) {
 		return nil
 	}
 	cfg := paramtable.Get()
@@ -158,6 +165,10 @@ func resolveFieldAnalyzerParams(schema *schemapb.CollectionSchema, field *schema
 		if !isMulti && kv.GetKey() != common.AnalyzerParamKey {
 			continue
 		}
+		inUse := active && isMulti == named
+		if !inUse && mode == analyzerAdmission {
+			continue
+		}
 		stored, had := oldParams[kv.Key]
 		if had && kv.Value == stored {
 			continue
@@ -167,12 +178,14 @@ func resolveFieldAnalyzerParams(schema *schemapb.CollectionSchema, field *schema
 		if err != nil {
 			return err
 		}
-		inUse := active && isMulti == named
+		if !inUse && mode == analyzerAlterRetry && before == stored {
+			continue
+		}
 		equal := sameJSONParams
 		if isMulti {
 			equal = typeutil.EqualMultiAnalyzerParams
 		}
-		if had && (inUse || compareDormant || before != stored) && equal(kv.Value, before) {
+		if had && equal(kv.Value, before) {
 			kv.Value = stored
 			continue
 		}
@@ -248,7 +261,7 @@ func (c *Core) rebuildSchemaAnalyzers(ctx context.Context, coll *model.Collectio
 				before, oldInfos = nil, nil
 			}
 		}
-		if err := resolveFieldAnalyzerParams(schema, field, previous, before, false); err != nil {
+		if err := resolveFieldAnalyzerParams(schema, field, previous, before, analyzerAdmission); err != nil {
 			return nil, err
 		}
 		if err := validateAnalyzer(schema, field, &infos); err != nil {

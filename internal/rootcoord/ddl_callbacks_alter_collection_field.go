@@ -182,7 +182,7 @@ func buildAlterCollectionFieldSchema(coll *model.Collection, req *milvuspb.Alter
 			field.TypeParams = newFieldProperties
 			// An enablement change is never a retry. Admit the submitted definition as-is.
 			if typeutil.CreateFieldSchemaHelper(field).EnableAnalyzer() == typeutil.CreateFieldSchemaHelper(old).EnableAnalyzer() {
-				if err := resolveFieldAnalyzerParams(schema, field, schema, old, false); err != nil {
+				if err := resolveFieldAnalyzerParams(schema, field, schema, old, analyzerAlterRetry); err != nil {
 					return nil, err
 				}
 			}

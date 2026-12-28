@@ -283,6 +283,11 @@ func TestDormantMultiAnalyzerDuplicateCreateComparison(t *testing.T) {
 				require.True(t, present)
 				require.Equal(t, tc.compared, got)
 			}
+			_, err := buildAlterCollectionFieldSchema(coll, &milvuspb.AlterCollectionFieldRequest{
+				FieldName: field.Name, Properties: []*commonpb.KeyValuePair{{Key: common.MultiAnalyzerParamKey, Value: equivalent}},
+			})
+			require.ErrorIs(t, err, errIgnoredAlterCollection)
+
 			setDefinition(schema, equivalent)
 			ids, err := (&Core{}).rebuildSchemaAnalyzers(context.Background(), coll, schema)
 			require.NoError(t, err)
@@ -591,7 +596,7 @@ func TestDuplicateCreateAnalyzerPresetWithRelativePath(t *testing.T) {
 				schema.Functions = []*schemapb.FunctionSchema{{Type: schemapb.FunctionType_BM25, InputFieldNames: []string{"body"}}}
 			}
 			stored := proto.Clone(schema).(*schemapb.CollectionSchema)
-			require.NoError(t, resolveFieldAnalyzerParams(stored, stored.Fields[0], nil, nil, false))
+			require.NoError(t, resolveFieldAnalyzerParams(stored, stored.Fields[0], nil, nil, analyzerAdmission))
 			require.Contains(t, stored.Fields[0].TypeParams[1].Value, "/words.txt")
 			for _, legacy := range []bool{true, false} {
 				if !legacy {
