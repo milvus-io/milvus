@@ -20,6 +20,7 @@ import (
 	"strings"
 
 	"github.com/apache/arrow/go/v17/arrow"
+	"github.com/cockroachdb/errors"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
@@ -65,21 +66,14 @@ func PrepareQueryChain(chains []*schemapb.FunctionChain, schema *schemapb.Collec
 	if len(pb.GetOutputColumns()) > 0 && strings.TrimSpace(pb.GetName()) == "" {
 		return nil, merr.WrapErrParameterInvalidMsg("Query chain with output_columns requires a name")
 	}
-	schema = userVisibleSchema(schema)
-	fields := make(map[string]*schemapb.FieldSchema)
-	for _, field := range typeutil.GetAllFieldSchemas(schema) {
-		fields[field.GetName()] = field
-	}
-	// Parent struct names are collection fields too, even though
-	// GetAllFieldSchemas returns only their children.
-	for _, field := range schema.GetStructArrayFields() {
-		fields[field.Name] = &schemapb.FieldSchema{Name: field.Name, FieldID: field.FieldID, DataType: schemapb.DataType_ArrayOfStruct}
+	schemaHelper, err := NewSchemaHelper(schema)
+	if err != nil {
+		return nil, merr.WrapErrServiceInternalErr(err, "create schema helper for Query chain")
 	}
 	produced := make(map[string]arrow.Field)
-	fetched := make(map[int64]struct{})
 	inputs := &DataFrameInputPlan{}
 	for index, op := range pb.GetOps() {
-		if err := prepareQueryOp(op, fields, produced, fetched, inputs); err != nil {
+		if err := prepareQueryOp(op, schemaHelper, produced, inputs); err != nil {
 			return nil, merr.Wrapf(err, "Query chain op[%d]", index)
 		}
 	}
@@ -98,8 +92,8 @@ func PrepareQueryChain(chains []*schemapb.FunctionChain, schema *schemapb.Collec
 	return &QueryChainPlan{Chain: proto.Clone(pb).(*schemapb.FunctionChain), InputPlan: inputs, OutputSchema: arrow.NewSchema(outputFields, nil)}, nil
 }
 
-func prepareQueryOp(op *schemapb.FunctionChainOp, fields map[string]*schemapb.FieldSchema,
-	produced map[string]arrow.Field, fetched map[int64]struct{}, inputs *DataFrameInputPlan,
+func prepareQueryOp(op *schemapb.FunctionChainOp,
+	schemaHelper *typeutil.SchemaHelper, produced map[string]arrow.Field, inputs *DataFrameInputPlan,
 ) error {
 	if op == nil || op.GetExpr() != nil {
 		return merr.WrapErrParameterInvalidMsg("QueryScan requires an independent grep operator without an expression")
@@ -109,22 +103,20 @@ func prepareQueryOp(op *schemapb.FunctionChainOp, fields map[string]*schemapb.Fi
 		return err
 	}
 	input, output := repr.Inputs[0], repr.Outputs[0]
-	if _, ok := fields[output]; ok || output == common.RowIDFieldName || output == common.TimeStampFieldName {
+	if _, err := schemaHelper.GetFieldFromName(output); err == nil ||
+		schemaHelper.GetStructArrayFieldFromName(output) != nil ||
+		output == common.RowIDFieldName || output == common.TimeStampFieldName {
 		return merr.WrapErrParameterInvalidMsg("grep output %q conflicts with a schema field", output)
 	}
-	field, ok := fields[input]
-	if !ok || field.GetIsDynamic() || (field.GetDataType() != schemapb.DataType_VarChar && field.GetDataType() != schemapb.DataType_Text) {
-		return merr.WrapErrParameterInvalidMsg("grep input %q must be a schema VarChar or Text field", input)
+	if err := validateChainOutputName(schemaHelper, output); err != nil {
+		return err
 	}
-	// This is a native field dependency, not a request to materialize text in
-	// the candidate DataFrame. GrepOp's runtime Inputs contains only offsets.
-	if _, ok := fetched[field.GetFieldID()]; !ok {
-		inputs.Inputs = append(inputs.Inputs, ResolvedChainInput{
-			LogicalName: input, SourceFieldID: field.GetFieldID(), FieldName: input,
-			DataType: field.GetDataType(), Nullable: field.GetNullable(),
-		})
-		fetched[field.GetFieldID()] = struct{}{}
+	resolved, err := resolveQueryGrepInput(input, schemaHelper)
+	if err != nil {
+		return err
 	}
+	// Grep reads the source natively. Only offsets enter the candidate DataFrame.
+	inputs.Inputs = append(inputs.Inputs, resolved)
 	declared, err := grepOutputFields(repr)
 	if err != nil {
 		return err
@@ -149,4 +141,38 @@ func PrepareQueryPlanChainExecution(plan *planpb.PlanNode, schema *schemapb.Coll
 		return nil, merr.WrapErrParameterInvalidMsg("Query chains do not support count, aggregation, group-by, order-by or iterator")
 	}
 	return PrepareQueryChain(plan.GetQuerynodeFunctionChains(), schema)
+}
+
+func resolveQueryGrepInput(input string, schemaHelper *typeutil.SchemaHelper) (ResolvedChainInput, error) {
+	resolved, err := resolveSchemaField(schemaHelper, input, true)
+	if err != nil {
+		if errors.Is(err, merr.ErrServiceInternal) {
+			return ResolvedChainInput{}, err
+		}
+		return ResolvedChainInput{}, merr.WrapErrParameterInvalidErr(err, "invalid grep input %q", input)
+	}
+	field, nestedPath := resolved.field, resolved.nestedPath
+	if field.GetIsDynamic() {
+		return ResolvedChainInput{}, merr.WrapErrParameterInvalidMsg("invalid dynamic grep input %q", input)
+	}
+	if resolved.bare {
+		if field.GetDataType() != schemapb.DataType_JSON &&
+			field.GetDataType() != schemapb.DataType_VarChar && field.GetDataType() != schemapb.DataType_Text {
+			return ResolvedChainInput{}, merr.WrapErrParameterInvalidMsg("grep input %q must be a VarChar, Text or JSON field", input)
+		}
+	} else {
+		if field.GetDataType() != schemapb.DataType_JSON || len(nestedPath) == 0 {
+			return ResolvedChainInput{}, merr.WrapErrParameterInvalidMsg("grep input %q must be a JSON path", input)
+		}
+		for _, token := range nestedPath {
+			if strings.IndexByte(token, 0) >= 0 {
+				return ResolvedChainInput{}, merr.WrapErrParameterInvalidMsg("invalid grep input %q", input)
+			}
+		}
+	}
+	return ResolvedChainInput{
+		LogicalName: input, SourceFieldID: field.GetFieldID(), FieldName: field.GetName(),
+		DataType: field.GetDataType(), Nullable: field.GetNullable(),
+		NestedPath: append([]string(nil), nestedPath...),
+	}, nil
 }
