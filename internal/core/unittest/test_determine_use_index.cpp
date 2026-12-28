@@ -77,6 +77,7 @@ TEST(IndexPathSelectionTest, IncompatibleJsonProjectionValidity) {
     const FieldId field(101);
     for (const auto* family : {milvus::index::families::kInverted,
                                milvus::index::families::kBitmap,
+                               milvus::index::families::kSort,
                                milvus::index::families::kNgram}) {
         SCOPED_TRACE(family);
         const bool ngram =

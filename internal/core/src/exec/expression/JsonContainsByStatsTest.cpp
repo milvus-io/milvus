@@ -2581,19 +2581,34 @@ TEST(JsonStatsExecPathTest, TypedArrayIndexWinsOverJsonStatsForContains) {
 
 namespace {
 
-// Legacy files lack correct validity data, while unmarked files lack only the version marker.
-enum class ProjectionFile { Legacy, Unmarked, Future, Malformed, Current };
+// Unmarked arrays model DOM lookup independently of missing validity data.
+enum class ProjectionFile {
+    Legacy,
+    MissingBitset,
+    Unmarked,
+    Future,
+    Malformed,
+    Current
+};
+
+struct ProjectionCase {
+    std::string type;
+    std::string family;
+    int version = 3;
+};
 
 // Repack builder output to test how the sealed loader infers compatibility.
 segcore::LoadIndexInfo
 LoadProjectionFile(const ExecPathFixture& f,
-                   const std::string& type,
+                   const ProjectionCase& route,
+                   const std::shared_ptr<FieldData<Json>>& dom_field,
                    ProjectionFile variant,
                    int version,
                    bool mmap,
                    std::vector<std::string>& files) {
+    const auto& type = route.type;
     const bool ngram = type == index::NGRAM_INDEX_TYPE;
-    const bool bitmap = type == index::HYBRID_INDEX_TYPE;
+    const bool bitmap = route.family == index::families::kBitmap;
     segcore::LoadIndexInfo info{};
     info.field_id = f.json_fid.get();
     info.field_type = DataType::JSON;
@@ -2616,8 +2631,12 @@ LoadProjectionFile(const ExecPathFixture& f,
         info.index_params[index::MIN_GRAM] = "2";
         info.index_params[index::MAX_GRAM] = "4";
     }
-    if (bitmap) {
-        info.index_params[index::BITMAP_INDEX_CARDINALITY_LIMIT] = "16";
+    if (type == index::HYBRID_INDEX_TYPE) {
+        info.index_params[index::BITMAP_INDEX_CARDINALITY_LIMIT] =
+            bitmap ? "16" : "1";
+    }
+    if (route.family == index::families::kSort) {
+        info.index_params[index::ENABLE_ARRAY_SORT_INDEX] = "true";
     }
     auto params = index::ParseConfigFromIndexParams(info.index_params);
     params[index::FIELD_ID] = info.field_id;
@@ -2631,11 +2650,16 @@ LoadProjectionFile(const ExecPathFixture& f,
                                                        f.n,
                                                        adapted.family,
                                                        adapted.params);
-    builder->Add(f.json_field);
+    builder->Add(variant == ProjectionFile::Unmarked && !ngram ? dom_field
+                                                               : f.json_field);
     auto artifact = std::move(*builder).Build();
     auto data = version >= 3 ? index::test::SerializeV3(*artifact)
                              : index::test::SerializeV1V2(*artifact);
-    if (variant == ProjectionFile::Legacy) {
+    if (bitmap && variant == ProjectionFile::Unmarked) {
+        EXPECT_EQ(data.entries.count(index::BITMAP_INDEX_VALID_BITSET), 1);
+    }
+    if (variant == ProjectionFile::Legacy ||
+        variant == ProjectionFile::MissingBitset) {
         // No document is field NULL: buggy writers emitted no null offsets.
         if (bitmap) {
             EXPECT_EQ(data.entries.erase(index::BITMAP_INDEX_VALID_BITSET), 1);
@@ -2699,7 +2723,13 @@ TEST(JsonStatsExecPathTest, ProjectionValidityAcrossRebuild) {
                                         R"({"tags":1,"s":1})",
                                         R"({"tags":null,"s":null})",
                                         R"({"tags":{},"s":["hello"]})",
-                                        R"({})"};
+                                        R"({})",
+                                        R"({"ta\u0067s":[1]})",
+                                        R"({"ta\u0067s":[1],"tags":[2]})"};
+    // DOM selected the first decoded "tags" in both rows; keep the segment bytes untouched.
+    auto dom_rows = rows;
+    dom_rows[rows.size() - 2] = dom_rows.back() = R"({"tags":[1]})";
+    auto dom_field = milvus::test::expr_index::JsonField(dom_rows);
     std::vector<std::string> files;
     auto cleanup = folly::makeGuard([&] {
         auto cm = storage::RemoteChunkManagerSingleton::GetInstance()
@@ -2718,7 +2748,8 @@ TEST(JsonStatsExecPathTest, ProjectionValidityAcrossRebuild) {
         literal);
     auto either = std::make_shared<expr::LogicalBinaryExpr>(
         expr::LogicalBinaryExpr::OpType::Or, contains, like);
-    std::vector<expr::TypedExprPtr> probes{contains, like, either};
+    std::vector<expr::TypedExprPtr> probes{
+        contains, ContainsInt(raw, 2), like, either};
     for (auto op : {proto::plan::JSONContainsExpr_JSONOp_ContainsAny,
                     proto::plan::JSONContainsExpr_JSONOp_ContainsAll}) {
         for (auto terms :
@@ -2732,13 +2763,18 @@ TEST(JsonStatsExecPathTest, ProjectionValidityAcrossRebuild) {
         probes.push_back(std::make_shared<expr::LogicalUnaryExpr>(
             expr::LogicalUnaryExpr::OpType::LogicalNot, probes[i]));
     }
-    std::vector<ColumnVectorPtr> reference;
-    for (const auto& probe : probes) {
-        reference.push_back(
-            milvus::test::EvalExprInBatches(probe, raw.segment.get(), raw.n)
-                .result);
-    }
-    auto check = [&](const ExecPathFixture& f) {
+    auto evaluate = [&](const ExecPathFixture& f) {
+        std::vector<ColumnVectorPtr> results;
+        for (const auto& probe : probes) {
+            results.push_back(
+                milvus::test::EvalExprInBatches(probe, f.segment.get(), f.n)
+                    .result);
+        }
+        return results;
+    };
+    const auto raw_results = evaluate(raw);
+    auto check = [&](const ExecPathFixture& f,
+                     const std::vector<ColumnVectorPtr>& reference) {
         for (size_t p = 0; p < probes.size(); ++p) {
             const auto& probe = probes[p];
             SCOPED_TRACE(probe->ToString());
@@ -2757,10 +2793,18 @@ TEST(JsonStatsExecPathTest, ProjectionValidityAcrossRebuild) {
         }
     };
     int id = 573650;
-    for (const std::string type : {index::INVERTED_INDEX_TYPE,
-                                   index::HYBRID_INDEX_TYPE,
-                                   index::NGRAM_INDEX_TYPE}) {
-        SCOPED_TRACE(type);
+    using namespace index::families;
+    for (const auto& route :
+         {ProjectionCase{index::INVERTED_INDEX_TYPE, kInverted},
+          ProjectionCase{index::HYBRID_INDEX_TYPE, kBitmap},
+          ProjectionCase{index::HYBRID_INDEX_TYPE, kInverted},
+          ProjectionCase{
+              index::HYBRID_INDEX_TYPE, kSort, kArrayHybridStlSortMinVersion},
+          ProjectionCase{
+              index::ASCENDING_SORT, kSort, kArrayHybridStlSortMinVersion},
+          ProjectionCase{index::NGRAM_INDEX_TYPE, kNgram}}) {
+        const auto& type = route.type;
+        SCOPED_TRACE(type + "/" + route.family);
         std::optional<ExecPathFixture> rebuilt;
         for (bool stats : {false, true}) {
             SCOPED_TRACE(stats);
@@ -2779,21 +2823,17 @@ TEST(JsonStatsExecPathTest, ProjectionValidityAcrossRebuild) {
             EXPECT_EQ(baseline,
                       stats ? exec::ExprExecPath::JsonStats
                             : exec::ExprExecPath::RawData);
-            check(f);
+            // Stats can resolve escaped keys differently from raw containment.
+            const auto control = stats ? evaluate(f) : raw_results;
             auto opens = std::make_shared<std::atomic<int>>(0);
             auto install = [&](ProjectionFile variant, int version) {
                 SCOPED_TRACE(static_cast<int>(variant));
                 SCOPED_TRACE(version);
-                auto info =
-                    LoadProjectionFile(f, type, variant, version, stats, files);
+                auto info = LoadProjectionFile(
+                    f, route, dom_field, variant, version, stats, files);
                 const bool current = variant == ProjectionFile::Current;
                 EXPECT_EQ(info.incompatible_json_projection_validity, !current);
-                EXPECT_EQ(info.index_family,
-                          type == index::HYBRID_INDEX_TYPE
-                              ? index::families::kBitmap
-                          : type == index::NGRAM_INDEX_TYPE
-                              ? index::families::kNgram
-                              : index::families::kInverted);
+                EXPECT_EQ(info.index_family, route.family);
                 info.index = std::make_shared<
                     milvus::test::expr_index::ReaderDecoratingIndex>(
                     std::move(info.index),
@@ -2812,30 +2852,43 @@ TEST(JsonStatsExecPathTest, ProjectionValidityAcrossRebuild) {
                     sealed->CaptureReadSnapshot()->GetExprCacheGeneration());
                 EXPECT_EQ(path(),
                           current ? exec::ExprExecPath::ScalarIndex : baseline);
-                check(f);
+                check(f,
+                      current && type != index::NGRAM_INDEX_TYPE ? raw_results
+                                                                 : control);
                 if (current) {
                     EXPECT_GT(opens->load(), 0);
                 } else {
                     EXPECT_EQ(opens->load(), 0);
                 }
             };
-            if (type != index::HYBRID_INDEX_TYPE) {
-                EXPECT_THROW(
-                    LoadProjectionFile(
-                        f, type, ProjectionFile::Malformed, 3, stats, files),
-                    SegcoreError);
-                install(ProjectionFile::Unmarked, 3);
+            if (type == index::INVERTED_INDEX_TYPE ||
+                type == index::NGRAM_INDEX_TYPE) {
+                EXPECT_THROW(LoadProjectionFile(f,
+                                                route,
+                                                dom_field,
+                                                ProjectionFile::Malformed,
+                                                3,
+                                                stats,
+                                                files),
+                             SegcoreError);
                 install(ProjectionFile::Future, 3);
             }
-            install(ProjectionFile::Legacy, stats ? 2 : 1);
-            install(ProjectionFile::Legacy, 3);
+            if (route.family == kBitmap) {
+                install(ProjectionFile::MissingBitset, 3);
+            }
+            if (route.family == kBitmap || type == index::INVERTED_INDEX_TYPE ||
+                type == index::NGRAM_INDEX_TYPE) {
+                install(ProjectionFile::Legacy, stats ? 2 : 1);
+                install(ProjectionFile::Legacy, 3);
+            }
+            install(ProjectionFile::Unmarked, route.version);
             if (rebuilt) {
                 // Reuse the same predicates across segments at different rebuild stages.
-                check(*rebuilt);
-                check(f);
+                check(*rebuilt, raw_results);
+                check(f, control);
                 EXPECT_EQ(opens->load(), 0);
             }
-            install(ProjectionFile::Current, 3);
+            install(ProjectionFile::Current, route.version);
             rebuilt.emplace(std::move(f));
         }
     }
