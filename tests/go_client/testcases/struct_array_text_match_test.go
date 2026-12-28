@@ -4173,25 +4173,22 @@ func TestStructArrayTextMatchProbe_StrictDownstreamNoTieOrdering(t *testing.T) {
 	}
 	assertCandSeqEqual("search_iterator_row", expRowCands[:25], gotIter)
 
-	// 6. SearchIterator on element-level search (record exact support / ordering!)
-	sElemIter, elemIterErr := mc.SearchIterator(ctx, client.NewSearchIteratorOption(collName, qVec).
+	// 6. SearchIterator on element-level search (strict error check, exact ordered 21 hits!)
+	sElemIter, err := mc.SearchIterator(ctx, client.NewSearchIteratorOption(collName, qVec).
 		WithANNSField("reviews[vec]").WithBatchSize(7).WithIteratorLimit(21).
 		WithFilter(elemFilter).WithConsistencyLevel(entity.ClStrong))
-	if elemIterErr != nil {
-		t.Logf("Element-level SearchIterator returned error (checking if explicitly unsupported): %v", elemIterErr)
-	} else {
-		var gotElemIter []cand
-		for {
-			page, ierr := sElemIter.Next(ctx)
-			if ierr == io.EOF {
-				break
-			}
-			require.NoError(t, ierr)
-			gotElemIter = append(gotElemIter, extractOrdered(page)...)
+	require.NoError(t, err, "element-level SearchIterator creation must succeed")
+	var gotElemIter []cand
+	for {
+		page, ierr := sElemIter.Next(ctx)
+		if ierr == io.EOF {
+			break
 		}
-		assertCandSeqEqual("search_iterator_elem", expElemCands[:21], gotElemIter)
-		t.Logf("Element-level SearchIterator exact ordered 21 hits PASS!")
+		require.NoError(t, ierr)
+		gotElemIter = append(gotElemIter, extractOrdered(page)...)
 	}
+	assertCandSeqEqual("search_iterator_elem", expElemCands[:21], gotElemIter)
+	t.Logf("Element-level SearchIterator exact ordered 21 hits PASS!")
 
 	// 7. HybridSearch (RRF) on two struct-text-filtered AnnRequests: verify ALL 10 returned PKs are exact union!
 	req1 := client.NewAnnRequest("embedding", 10, qVec).WithFilter(`MATCH_ANY(reviews, PHRASE_MATCH($[body], "alpha target"))`)
