@@ -1134,6 +1134,77 @@ func TestNewMinioClient_TencentOIDC403RebuildRefreshesSingleton(t *testing.T) {
 	assert.EqualValues(t, 2, cosCalls.Load())
 }
 
+func TestNewMinioClient_TencentOIDC403RebuildRespectsSTSCooldown(t *testing.T) {
+	origMaxRetry := minio.MaxRetry
+	minio.MaxRetry = 1
+	t.Cleanup(func() { minio.MaxRetry = origMaxRetry })
+
+	origCheckAttempts := CheckBucketRetryAttempts
+	CheckBucketRetryAttempts = 5
+	t.Cleanup(func() { CheckBucketRetryAttempts = origCheckAttempts })
+
+	tokenFile := filepath.Join(t.TempDir(), "tke-oidc-token")
+	require.NoError(t, os.WriteFile(tokenFile, []byte("mock-tke-jwt"), 0o600))
+
+	var stsCalls atomic.Int32
+	stsServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := stsCalls.Add(1)
+		w.WriteHeader(http.StatusOK)
+		if n == 1 {
+			exp := time.Now().UTC().Add(2 * time.Hour)
+			_, _ = fmt.Fprintf(w,
+				`{"Response":{"Credentials":{"TmpSecretId":"STS.CDKEY1","TmpSecretKey":"SK1","Token":"TOK1"},"ExpiredTime":%d,"Expiration":%q,"RequestId":"req-cd-1"}}`,
+				exp.Unix(), exp.Format(time.RFC3339))
+			return
+		}
+		_, _ = fmt.Fprintf(w, `{"Response":{"Error":{"Code":"RequestLimitExceeded","Message":"throttled"},"RequestId":"req-cd-%d"}}`, n)
+	}))
+	defer stsServer.Close()
+
+	var cosCalls atomic.Int32
+	cosServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cosCalls.Add(1)
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = w.Write([]byte(`<Error><Code>AccessDenied</Code><Message>Access Denied</Message></Error>`))
+	}))
+	defer cosServer.Close()
+
+	origTransport := minio.DefaultTransport
+	minio.DefaultTransport = func(secure bool) (*http.Transport, error) {
+		tr, err := origTransport(secure)
+		if err != nil {
+			return nil, err
+		}
+		var d net.Dialer
+		tr.DialContext = func(ctx context.Context, network, _ string) (net.Conn, error) {
+			return d.DialContext(ctx, network, cosServer.Listener.Addr().String())
+		}
+		return tr, nil
+	}
+	t.Cleanup(func() { minio.DefaultTransport = origTransport })
+
+	t.Setenv("TKE_REGION", "ap-beijing")
+	t.Setenv("TKE_ROLE_ARN", "qcs::cam::uin/123456:roleName/test-403-cooldown")
+	t.Setenv("TKE_PROVIDER_ID", "cls-provider-403-cooldown")
+	t.Setenv("TKE_WEB_IDENTITY_TOKEN_FILE", tokenFile)
+	t.Setenv("TKE_STS_ENDPOINT", stsServer.URL)
+
+	cfg := &Config{
+		Address:       "cos.ap-beijing.myqcloud.com",
+		BucketName:    "bucket",
+		Region:        "ap-beijing",
+		CloudProvider: CloudProviderTencent,
+		UseIAM:        true,
+		UseSSL:        false,
+	}
+
+	client, err := NewMinioClient(context.Background(), cfg)
+	require.Error(t, err)
+	assert.Nil(t, client)
+	assert.EqualValues(t, 5, cosCalls.Load(), "all 5 bucket check attempts should reach COS")
+	assert.EqualValues(t, 2, stsCalls.Load(), "repeated 403 rebuilds during STS cooldown must not hammer STS (1 initial + 1 throttled)")
+}
+
 func TestToMilvusIoError_TencentSTSEndToEnd(t *testing.T) {
 	tokenFile := filepath.Join(t.TempDir(), "tke-oidc-token")
 	require.NoError(t, os.WriteFile(tokenFile, []byte("mock-tke-jwt"), 0o600))

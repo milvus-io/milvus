@@ -117,6 +117,15 @@ func newTestProvider(endpoint, tokenFile string, nowFn func() time.Time, randFn 
 	return p
 }
 
+func waitForInflight(p *CredentialProvider) {
+	p.refreshMu.Lock()
+	call := p.inflight
+	p.refreshMu.Unlock()
+	if call != nil {
+		<-call.done
+	}
+}
+
 func Test_NewMinioClient(t *testing.T) {
 	resetGlobalOIDCProviders()
 	t.Cleanup(resetGlobalOIDCProviders)
@@ -556,7 +565,8 @@ func TestCredentialProvider_ThreeZoneLifecycleAndSkewBoundary(t *testing.T) {
 
 	v3, err := c1.Get()
 	require.NoError(t, err)
-	assert.Equal(t, "AKID_V1", v3.AccessKeyID, "Zone 2 failure must fall back to still-usable cached cred")
+	assert.Equal(t, "AKID_V1", v3.AccessKeyID, "Zone 2 must return still-usable cached cred immediately")
+	waitForInflight(p)
 	assert.EqualValues(t, 2, calls.Load())
 
 	// Normal cooldown (30s): repeated calls return cached cred with 0 STS calls.
@@ -574,6 +584,7 @@ func TestCredentialProvider_ThreeZoneLifecycleAndSkewBoundary(t *testing.T) {
 	v4, err := c1.Get()
 	require.NoError(t, err)
 	assert.Equal(t, "AKID_V1", v4.AccessKeyID, "exp - 31s is strictly before hardExpirationSkew (30s)")
+	waitForInflight(p)
 	assert.EqualValues(t, 3, calls.Load())
 
 	// Zone 3: cross hardExpirationSkew boundary to exp - 30s (exact boundary, 1s after failure -> inside 5s urgent cooldown!).
@@ -691,11 +702,60 @@ func TestCredentialProvider_ClockAdvancesAcrossHardExpiryDuringInflightFailure(t
 	require.NoError(t, err)
 	assert.Equal(t, "AKID_OLD", v.AccessKeyID)
 
-	// Move to 5s before hardExpiration (exp - 35s); STS call takes 10s (ending at exp - 25s) and fails.
+	// Move to 5s before hardExpiration (exp - 35s) and force a synchronous refresh;
+	// STS call takes 10s (ending at exp - 25s) and fails -> must clear cache & return error.
 	advance(2*time.Hour - 35*time.Second)
+	p.Invalidate()
 	v2, err := p.Retrieve()
 	require.Error(t, err)
 	assert.Empty(t, v2.AccessKeyID, "must never return cred that crossed hardExpiration during in-flight failure")
+	assert.ErrorIs(t, err, merr.ErrIoTooManyRequests)
+	assert.True(t, merr.IsRetryableErr(err))
+}
+
+func TestCredentialProvider_Zone2AsyncClearsCacheWhenClockCrossesHardExpiry(t *testing.T) {
+	now := time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC)
+	var mu sync.Mutex
+	nowFn := func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return now
+	}
+	advance := func(d time.Duration) {
+		mu.Lock()
+		now = now.Add(d)
+		mu.Unlock()
+	}
+
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) == 1 {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(makeTencentSTSJSON("AKID_OLD", "SK_OLD", "TOK_OLD", nowFn().Add(2*time.Hour), "req-init"))
+			return
+		}
+		advance(10 * time.Second)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(makeTencentSTSErrorJSON("RequestLimitExceeded", "throttled", "req-slow-fail"))
+	}))
+	defer srv.Close()
+
+	p := newTestProvider(srv.URL, writeTempTokenFile(t, "jwt"), nowFn, func() float64 { return 0.5 }, srv.Client())
+	v, err := p.Retrieve()
+	require.NoError(t, err)
+	assert.Equal(t, "AKID_OLD", v.AccessKeyID)
+
+	// Enter Zone 2 at exp - 35s: caller receives still-usable AKID_OLD immediately while
+	// background refresh runs; when background refresh fails at exp - 25s it clears cache.
+	advance(2*time.Hour - 35*time.Second)
+	vSoft, err := p.Retrieve()
+	require.NoError(t, err)
+	assert.Equal(t, "AKID_OLD", vSoft.AccessKeyID)
+	waitForInflight(p)
+
+	vAfter, err := p.Retrieve()
+	require.Error(t, err)
+	assert.Empty(t, vAfter.AccessKeyID)
 	assert.ErrorIs(t, err, merr.ErrIoTooManyRequests)
 	assert.True(t, merr.IsRetryableErr(err))
 }
@@ -751,8 +811,14 @@ func TestCredentialProvider_OIDCTokenRotationAndTransientErrors(t *testing.T) {
 	assert.Equal(t, "AK_jwt-v1", v1.AccessKeyID)
 
 	// Rotate token file to jwt-v2 and advance into soft refresh window.
+	// Zone 2 returns cached cred immediately and refreshes asynchronously with jwt-v2.
 	require.NoError(t, os.WriteFile(tokenFile, []byte("jwt-v2\n"), 0o600))
 	advance(1*time.Hour + 55*time.Minute)
+	v2Trigger, err := p.Retrieve()
+	require.NoError(t, err)
+	assert.Equal(t, "AK_jwt-v1", v2Trigger.AccessKeyID)
+	waitForInflight(p)
+
 	v2, err := p.Retrieve()
 	require.NoError(t, err)
 	assert.Equal(t, "AK_jwt-v2", v2.AccessKeyID)
@@ -862,30 +928,42 @@ func TestCredentialProvider_ConcurrentRaceAndNonBlockingSoftRefresh(t *testing.T
 	wg.Wait()
 	assert.EqualValues(t, 1, calls.Load(), "cold-start concurrent Retrieve must coalesce into 1 STS call")
 
-	// 2. Soft-refresh non-blocking: leader blocks in STS, peer returns cached cred immediately.
+	// 2. Zone 2 async refresh through ONE shared minio-go *credentials.Credentials:
+	// block STS behind a 150ms+ gate, launch concurrent Get() callers on the same
+	// Credentials instance, verify none stall on minio-go's Credentials.Get mutex,
+	// then unblock STS and verify the refreshed credentials are observed with 1 STS call.
 	currentTime.Store(baseNow.Add(1*time.Hour + 55*time.Minute).UnixNano())
 	blockRefresh.Store(true)
 
-	leaderDone := make(chan credentials.Value, 1)
-	go func() {
-		v, err := p.Retrieve()
-		assert.NoError(t, err)
-		leaderDone <- v
-	}()
+	sharedCreds := credentials.New(p)
+	const softWorkers = 16
+	softStart := time.Now()
+	var softWg sync.WaitGroup
+	softWg.Add(softWorkers)
+	for range softWorkers {
+		go func() {
+			defer softWg.Done()
+			v, getErr := sharedCreds.Get()
+			assert.NoError(t, getErr)
+			assert.Equal(t, "AK-1", v.AccessKeyID)
+			verifyTupleConsistent(t, v)
+		}()
+	}
+	softWg.Wait()
+	assert.Less(t, time.Since(softStart), 100*time.Millisecond,
+		"Zone 2 async refresh must not stall concurrent callers under shared minio-go Credentials.Get mutex")
+
+	// Wait until the background STS request has actually entered the blocked handler,
+	// keep it blocked briefly to prove callers already finished, then release.
 	<-refreshStarted
-
-	peerStart := time.Now()
-	peerVal, err := p.Retrieve()
-	require.NoError(t, err)
-	assert.Less(t, time.Since(peerStart), 500*time.Millisecond, "soft-window peer must not block on in-flight STS refresh")
-	assert.Equal(t, "AK-1", peerVal.AccessKeyID)
-	verifyTupleConsistent(t, peerVal)
-
 	close(releaseRefresh)
-	leaderVal := <-leaderDone
-	assert.Equal(t, "AK-2", leaderVal.AccessKeyID)
-	verifyTupleConsistent(t, leaderVal)
-	assert.EqualValues(t, 2, calls.Load())
+	waitForInflight(p)
+
+	refreshedVal, err := sharedCreds.Get()
+	require.NoError(t, err)
+	assert.Equal(t, "AK-2", refreshedVal.AccessKeyID)
+	verifyTupleConsistent(t, refreshedVal)
+	assert.EqualValues(t, 2, calls.Load(), "Zone 2 concurrent callers must trigger only 1 background STS call")
 
 	// 3. Hard-expired concurrent storm: 64 goroutines coalesce into 1 STS call, zero torn tuples.
 	blockRefresh.Store(false)
@@ -1013,5 +1091,158 @@ func TestCredentialProvider_MidFlightInvalidateTriggersFreshFetch(t *testing.T) 
 	v2 := <-secondDone
 	assert.Equal(t, "AKID_MID_1", v1.AccessKeyID)
 	assert.Equal(t, "AKID_MID_2", v2.AccessKeyID, "Retrieve after mid-flight Invalidate must obtain post-invalidation credentials")
+	assert.EqualValues(t, 2, calls.Load())
+}
+
+func TestCredentialProvider_InvalidateRespectsCooldown(t *testing.T) {
+	baseNow := time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC)
+	var currentTime atomic.Int64
+	currentTime.Store(baseNow.UnixNano())
+	nowFn := func() time.Time { return time.Unix(0, currentTime.Load()).UTC() }
+	advance := func(d time.Duration) { currentTime.Store(nowFn().Add(d).UnixNano()) }
+
+	var calls atomic.Int32
+	var throttle atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := calls.Add(1)
+		w.WriteHeader(http.StatusOK)
+		if throttle.Load() {
+			_, _ = w.Write(makeTencentSTSErrorJSON("RequestLimitExceeded", "throttled", fmt.Sprintf("req-rl-%d", n)))
+			return
+		}
+		_, _ = w.Write(makeTencentSTSJSON(
+			fmt.Sprintf("AKID_CD_%d", n),
+			fmt.Sprintf("SK_%d", n),
+			fmt.Sprintf("TOK_%d", n),
+			nowFn().Add(2*time.Hour),
+			fmt.Sprintf("req-ok-%d", n),
+		))
+	}))
+	defer srv.Close()
+
+	p := newTestProvider(srv.URL, writeTempTokenFile(t, "jwt"), nowFn, func() float64 { return 0.5 }, srv.Client())
+
+	// 1. Initial fetch succeeds (AKID_CD_1).
+	v1, err := p.Retrieve()
+	require.NoError(t, err)
+	assert.Equal(t, "AKID_CD_1", v1.AccessKeyID)
+	assert.EqualValues(t, 1, calls.Load())
+
+	// 2. First Invalidate when not in cooldown hits STS immediately; STS throttles -> enters 30s normal cooldown.
+	throttle.Store(true)
+	p.Invalidate()
+	v2, err := p.Retrieve()
+	require.NoError(t, err, "still-usable cached cred is returned as fallback during normal cooldown")
+	assert.Equal(t, "AKID_CD_1", v2.AccessKeyID)
+	assert.EqualValues(t, 2, calls.Load())
+
+	// 3. Repeated Invalidate() + Retrieve() during 30s cooldown must NOT bypass cooldown or hammer STS.
+	advance(10 * time.Second)
+	for range 5 {
+		p.Invalidate()
+		v, retrieveErr := p.Retrieve()
+		require.NoError(t, retrieveErr)
+		assert.Equal(t, "AKID_CD_1", v.AccessKeyID)
+	}
+	assert.EqualValues(t, 2, calls.Load(), "Invalidate() must respect active failure cooldown")
+
+	// 4. Once 30s cooldown elapses, forceRefresh is still set and refreshes immediately.
+	advance(21 * time.Second)
+	throttle.Store(false)
+	v3, err := p.Retrieve()
+	require.NoError(t, err)
+	assert.Equal(t, "AKID_CD_3", v3.AccessKeyID)
+	assert.EqualValues(t, 3, calls.Load())
+}
+
+func TestCredentialProvider_CoalescedWaiterRechecksHardExpiration(t *testing.T) {
+	baseNow := time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC)
+	hardExp := baseNow.Add(2*time.Hour - 30*time.Second)
+
+	var mu sync.Mutex
+	curNow := baseNow
+	returnPreHardExpOnce := false
+	var waiterObservedOnce sync.Once
+	waiterObserved := make(chan struct{})
+	watchWaiter := false
+
+	nowFn := func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		if returnPreHardExpOnce {
+			returnPreHardExpOnce = false
+			// Leader observes 1s before hardExpiration and chooses fallback AKID_V1.
+			return hardExp.Add(-1 * time.Second)
+		}
+		if watchWaiter {
+			waiterObservedOnce.Do(func() { close(waiterObserved) })
+		}
+		return curNow
+	}
+
+	var calls atomic.Int32
+	stsEntered := make(chan struct{})
+	releaseSTS := make(chan struct{})
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) == 1 {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(makeTencentSTSJSON("AKID_V1", "SK_V1", "TOK_V1", baseNow.Add(2*time.Hour), "req-1"))
+			return
+		}
+		close(stsEntered)
+		<-releaseSTS
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(makeTencentSTSErrorJSON("RequestLimitExceeded", "throttled", "req-2"))
+	}))
+	defer srv.Close()
+
+	p := newTestProvider(srv.URL, writeTempTokenFile(t, "jwt"), nowFn, func() float64 { return 0.5 }, srv.Client())
+
+	// 1. Seed cache at baseNow (expiration = baseNow + 2h, hardExpiration = baseNow + 2h - 30s).
+	v1, err := p.Retrieve()
+	require.NoError(t, err)
+	assert.Equal(t, "AKID_V1", v1.AccessKeyID)
+
+	// 2. Enter Zone 2 at hardExp - 5s: triggers async background refresh and blocks inside mock STS.
+	mu.Lock()
+	curNow = hardExp.Add(-5 * time.Second)
+	mu.Unlock()
+	vSoft, err := p.Retrieve()
+	require.NoError(t, err)
+	assert.Equal(t, "AKID_V1", vSoft.AccessKeyID)
+	<-stsEntered
+
+	// 3. Advance clock past hardExpiration (hardExp + 1s) and launch a Zone 3 waiter that
+	// coalesces on the in-flight background refresh.
+	mu.Lock()
+	curNow = hardExp.Add(1 * time.Second)
+	watchWaiter = true
+	mu.Unlock()
+
+	type result struct {
+		val credentials.Value
+		err error
+	}
+	waiterResCh := make(chan result, 1)
+	go func() {
+		v, retrieveErr := p.Retrieve()
+		waiterResCh <- result{val: v, err: retrieveErr}
+	}()
+	<-waiterObserved
+
+	// 4. Let the leader complete while observing hardExp - 1s (so leader populates fallback AKID_V1
+	// with credsHardExp = hardExp), while the waiter wakes up at hardExp + 1s.
+	mu.Lock()
+	watchWaiter = false
+	returnPreHardExpOnce = true
+	mu.Unlock()
+	close(releaseSTS)
+
+	res := <-waiterResCh
+	require.Error(t, res.err, "coalesced Zone 3 waiter must reject fallback credentials at/past hardExpiration")
+	assert.Empty(t, res.val.AccessKeyID, "expired/skew-unsafe credentials must NEVER be returned to waiter")
+	assert.ErrorIs(t, res.err, merr.ErrIoTooManyRequests)
+	assert.True(t, merr.IsRetryableErr(res.err))
 	assert.EqualValues(t, 2, calls.Load())
 }

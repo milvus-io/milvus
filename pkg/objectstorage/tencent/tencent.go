@@ -129,10 +129,11 @@ func (e *stsAPIError) Error() string {
 }
 
 type inflightRefresh struct {
-	done     chan struct{}
-	startGen uint64
-	creds    minioCred.Value
-	err      error
+	done         chan struct{}
+	startGen     uint64
+	creds        minioCred.Value
+	credsHardExp time.Time
+	err          error
 }
 
 var (
@@ -314,12 +315,12 @@ func InvalidateCachedCredentials() {
 	}
 }
 
-// Invalidate forces the next Retrieve call to refresh credentials from STS.
+// Invalidate forces the next Retrieve call to refresh credentials from STS
+// once any active failure cooldown has elapsed.
 func (c *CredentialProvider) Invalidate() {
 	c.refreshMu.Lock()
 	defer c.refreshMu.Unlock()
 	c.forceRefresh = true
-	c.lastReloadFailed = false
 	c.generation++
 }
 
@@ -431,12 +432,14 @@ func (c *CredentialProvider) computeLifecycleTimes(issuedAt, expiration time.Tim
 
 // Retrieve returns current credentials, refreshing from Tencent STS when needed.
 //   - Zone 1 (now < softRefreshAt): returns cached credentials under lock.
-//   - Zone 2 (softRefreshAt <= now < hardExpiration): single-flight refresh;
-//     concurrent peers serve still-usable cached credentials without blocking,
-//     and refresh failures fall back to cached credentials with 30s±20% cooldown.
-//   - Zone 3 (now >= hardExpiration or empty cache): never returns expired
-//     credentials; coalesces concurrent callers onto a single STS request and
-//     enforces 5s±20% urgent cooldown on failure.
+//   - Zone 2 (softRefreshAt <= now < hardExpiration): triggers a single-flight
+//     asynchronous background refresh and returns still-usable cached credentials
+//     immediately so callers (including minio-go's Credentials.Get mutex) never
+//     stall on STS I/O; refresh failures preserve cached credentials with a
+//     30s±20% cooldown.
+//   - Zone 3 (now >= hardExpiration or empty cache) or forced invalidation:
+//     never returns expired credentials; coalesces concurrent callers onto a
+//     single synchronous STS request and enforces 5s±20% urgent cooldown on failure.
 func (c *CredentialProvider) Retrieve() (minioCred.Value, error) {
 	for {
 		c.refreshMu.Lock()
@@ -466,6 +469,17 @@ func (c *CredentialProvider) Retrieve() (minioCred.Value, error) {
 			if call.startGen != obsGen {
 				// Invalidate() occurred while that refresh was already in flight; re-check.
 				continue
+			}
+			if call.err == nil {
+				c.refreshMu.Lock()
+				usable := !call.credsHardExp.IsZero() && c.now().Before(call.credsHardExp)
+				c.refreshMu.Unlock()
+				if !usable {
+					// Credentials returned by the coalesced refresh (e.g. a Zone 2
+					// fallback chosen just before hardExpiration) are now at or past
+					// hardExpiration; loop to re-evaluate Zone 3.
+					continue
+				}
 			}
 			return call.creds, call.err
 		}
@@ -511,6 +525,17 @@ func (c *CredentialProvider) Retrieve() (minioCred.Value, error) {
 		}
 		c.inflight = call
 		hasSucceededBefore := c.stsSuccessCount.Load() > 0
+		if !c.forceRefresh && c.hasUsableCachedCredentials(now) {
+			// Zone 2: run the refresh asynchronously so the caller (and minio-go's
+			// Credentials.Get mutex) does not block on STS network I/O while valid
+			// credentials are still cached.
+			cachedCreds := c.credentials
+			c.refreshMu.Unlock()
+			go func() {
+				_, _ = c.executeRefreshLeader(now, hasSucceededBefore, startGen, call)
+			}()
+			return cachedCreds, nil
+		}
 		c.refreshMu.Unlock()
 
 		return c.executeRefreshLeader(now, hasSucceededBefore, startGen, call)
@@ -524,9 +549,11 @@ func (c *CredentialProvider) executeRefreshLeader(
 	call *inflightRefresh,
 ) (minioCred.Value, error) {
 	resCreds := minioCred.Value{}
+	resHardExp := time.Time{}
 	resErr := merr.WrapErrServiceUnavailableMsg("tencent STS refresh aborted")
 	defer func() {
 		call.creds = resCreds
+		call.credsHardExp = resHardExp
 		call.err = resErr
 		c.refreshMu.Lock()
 		if c.inflight == call {
@@ -558,6 +585,9 @@ func (c *CredentialProvider) executeRefreshLeader(
 			fallbackCreds := c.credentials
 			cachedExp := c.expiration
 			cachedHardExp := c.hardExpiration
+			if cachedHardExp.IsZero() {
+				cachedHardExp = cachedExp.Add(-hardExpirationSkew)
+			}
 			c.refreshMu.Unlock()
 
 			mlog.Warn(context.TODO(), "Tencent credential provider: STS refresh failed, falling back to cached credentials",
@@ -572,6 +602,7 @@ func (c *CredentialProvider) executeRefreshLeader(
 				mlog.Int64("sts_failure", c.stsFailureCount.Load()),
 				mlog.Err(err))
 			resCreds = fallbackCreds
+			resHardExp = cachedHardExp
 			resErr = nil
 			return resCreds, resErr
 		}
@@ -593,6 +624,7 @@ func (c *CredentialProvider) executeRefreshLeader(
 			mlog.Int64("sts_failure", c.stsFailureCount.Load()),
 			mlog.Err(err))
 		resCreds = minioCred.Value{}
+		resHardExp = time.Time{}
 		resErr = err
 		return resCreds, resErr
 	}
@@ -628,6 +660,7 @@ func (c *CredentialProvider) executeRefreshLeader(
 		mlog.Int64("sts_failure", c.stsFailureCount.Load()))
 
 	resCreds = creds
+	resHardExp = hardExp
 	resErr = nil
 	return resCreds, resErr
 }
