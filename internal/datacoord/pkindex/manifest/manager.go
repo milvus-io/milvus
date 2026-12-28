@@ -491,7 +491,10 @@ func (m *Manager) Current(ctx context.Context, t Target, observedVersion int64) 
 	}
 	defer m.locks.Unlock(key)
 	m.mu.Lock()
-	if cur := m.manifests[key]; cur != nil && cur.pb.GetVersion() < observedVersion {
+	cur := m.manifests[key]
+	ptr := m.pointers[key]
+	if (cur != nil && cur.pb.GetVersion() < observedVersion) ||
+		(ptr != nil && ptr.GetVersion() < observedVersion) {
 		delete(m.manifests, key)
 		delete(m.pointers, key)
 		m.dropEpoch++
@@ -518,6 +521,12 @@ func (m *Manager) load(ctx context.Context, key string) (*vchannelManifest, erro
 		return nil, pkindex.MarkRemote(err, "load manifest pointer %s", key)
 	}
 	if !found {
+		m.mu.Lock()
+		if _, ok := m.pointers[key]; ok {
+			delete(m.pointers, key)
+			m.dropEpoch++
+		}
+		m.mu.Unlock()
 		return nil, nil
 	}
 	p, err := decodePointer(key, ptr)

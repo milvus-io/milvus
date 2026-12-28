@@ -89,7 +89,7 @@ func pickFlushes(state flushPolicyState, params Params, now time.Time) (out []fl
 	for i := range state.candidates {
 		c := &state.candidates[i]
 		runnable := c.runnable
-		if runnable && now.Before(c.retryAt) {
+		if (runnable || c.refreshing) && now.Before(c.retryAt) {
 			if next.IsZero() || c.retryAt.Before(next) {
 				next = c.retryAt
 			}
@@ -160,8 +160,11 @@ func shouldFlushForStall(stalledFor time.Duration, params Params) bool {
 // pickPreemptedRefreshes returns indexes currently running a periodic manifest
 // refresh that block an urgent handover (explicit flush, or WAL-bound tail /
 // stall trigger on the oldest dirty index) and are not in retry backoff.
-func pickPreemptedRefreshes(state flushPolicyState, params Params, now time.Time) []*Index {
-	var out []*Index
+// It also returns the oldest dirty index when a WAL-bound urgent trigger
+// applies (even if it is currently idle), so submitHandoverPicks can still
+// preempt a concurrent refresh if a size-triggered pick for that index loses
+// the schedule CAS.
+func pickPreemptedRefreshes(state flushPolicyState, params Params, now time.Time) (preempt []*Index, walUrgent *Index) {
 	var oldest *flushCandidate
 	for i := range state.candidates {
 		c := &state.candidates[i]
@@ -169,14 +172,16 @@ func pickPreemptedRefreshes(state flushPolicyState, params Params, now time.Time
 			oldest = c
 		}
 		if c.refreshing && !now.Before(c.retryAt) && shouldFlushExplicit(*c, state.lastObserved) {
-			out = append(out, c.idx)
+			preempt = append(preempt, c.idx)
 		}
 	}
-	if oldest != nil && oldest.refreshing && !now.Before(oldest.retryAt) &&
+	if oldest != nil && !now.Before(oldest.retryAt) &&
 		state.holdsCheckpointBack &&
-		(shouldFlushForWALTail(state.tail, params) || shouldFlushForStall(state.stalledFor, params)) &&
-		!slices.Contains(out, oldest.idx) {
-		out = append(out, oldest.idx)
+		(shouldFlushForWALTail(state.tail, params) || shouldFlushForStall(state.stalledFor, params)) {
+		walUrgent = oldest.idx
+		if oldest.refreshing && !slices.Contains(preempt, oldest.idx) {
+			preempt = append(preempt, oldest.idx)
+		}
 	}
-	return out
+	return preempt, walUrgent
 }

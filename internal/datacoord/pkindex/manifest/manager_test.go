@@ -1619,4 +1619,41 @@ func TestLoadPointersCached(t *testing.T) {
 	res = cold.LoadPointersCached(ctx, []Target{target})
 	require.NoError(t, res[0].Err)
 	assert.Nil(t, res[0].Pointer)
+
+	// Cold-start failover overlap:
+	// 1. Current(observedVersion) evicts stale m.pointers[key] even when
+	//    m.manifests[key] is nil and store.Read fails transiently.
+	// 2. load clears ghost m.pointers[key] when meta.Load observes !found.
+	m3 := New(meta, store, "files")
+	_, err = m3.CommitFlush(ctx, flush(1, 30, 30))
+	require.NoError(t, err)
+	standby := New(meta, store, "files")
+	// Warm standby.pointers[key] via LoadPointersCached while standby.manifests[key] stays nil.
+	res = standby.LoadPointersCached(ctx, []Target{target})
+	require.NoError(t, res[0].Err)
+	require.NotNil(t, res[0].Pointer)
+	assert.EqualValues(t, 1, res[0].Pointer.GetVersion())
+	// Another coordinator advances the manifest to v2, then store.Read fails transiently.
+	_, err = m3.CommitFlush(ctx, flush(2, 40, 40))
+	require.NoError(t, err)
+	store.ReadErr = errors.New("transient object store read error")
+	_, err = standby.Current(ctx, target, 2)
+	require.Error(t, err)
+	standby.mu.Lock()
+	_, stillCached := standby.pointers[PointerKey(1, testIndexID, vch)]
+	standby.mu.Unlock()
+	assert.False(t, stillCached, "Current(observedVersion) must evict stale pointer cache even when manifests map is empty")
+
+	// Re-warm standby.pointers[key], then drop via m3 (simulating outgoing coordinator drop).
+	res = standby.LoadPointersCached(ctx, []Target{target})
+	require.NoError(t, res[0].Err)
+	require.NotNil(t, res[0].Pointer)
+	require.NoError(t, m3.DropIndex(ctx, 1, testIndexID, []string{vch}))
+	cur, err := standby.Current(ctx, target, 0)
+	require.NoError(t, err)
+	assert.Nil(t, cur)
+	standby.mu.Lock()
+	_, ghostExists := standby.pointers[PointerKey(1, testIndexID, vch)]
+	standby.mu.Unlock()
+	assert.False(t, ghostExists, "load(!found) must evict ghost entry from pointer cache")
 }

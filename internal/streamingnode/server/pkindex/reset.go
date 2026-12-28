@@ -76,7 +76,7 @@ func (idx *Index) Reset(ctx context.Context, tt uint64) (dirtied bool, err error
 	if refreshCancel != nil {
 		refreshCancel()
 	}
-	idx.sstStore.removeLinks(ctx, oldInstalled)
+	idx.sstStore.removeObsolete(ctx, oldInstalled)
 	idx.sstStore.removeObsolete(ctx, oldRetained)
 	if oldPending != nil {
 		idx.sstStore.removeLinks(ctx, oldPending.local)

@@ -10811,7 +10811,7 @@ Existing primary key indexes keep recovering and deduplicating on streaming node
 		Version:      "3.0.0",
 		Doc:          "Interval between periodic streaming node checks for compacted primary key index manifests. Set to 0 to disable.",
 		DefaultValue: "60s",
-		Export:       true,
+		Export:       false,
 	}
 	p.PKIndexManifestRefreshInterval.Init(base.mgr)
 

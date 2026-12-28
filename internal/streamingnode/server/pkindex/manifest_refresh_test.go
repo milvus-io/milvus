@@ -1067,7 +1067,7 @@ func TestInstallIfNewerRecoveryKeepsDownloadsAndCleansUnsyncedFile(t *testing.T)
 				if key == pkroot.SSTKey(basePath, 961) {
 					_, err := idx.Reset(ctx, 3)
 					require.NoError(t, err)
-					return errors.New("injected download error after concurrent reset")
+					return errors.Mark(errors.New("injected fatal download error after concurrent reset"), pkroot.ErrCorrupted)
 				}
 				return nil
 			},
@@ -1076,7 +1076,7 @@ func TestInstallIfNewerRecoveryKeepsDownloadsAndCleansUnsyncedFile(t *testing.T)
 		require.NoError(t, ch.Apply(ctx, "v0", Write{Puts: puts(20, 2), TimeTick: 2}))
 		ch.ObserveTimeTick(2, WALTailSnapshot{})
 		committed, err := idx.Handover(ctx)
-		require.Error(t, err)
+		require.NoError(t, err, "concurrent Reset must discard download error instead of failing or triggering fatal")
 		assert.False(t, committed)
 		assert.Empty(t, listSSTFiles(t, idx.sstStore.dir),
 			"download completed before concurrent Reset must be deleted immediately on error")
@@ -1581,11 +1581,186 @@ func TestStepDoesNotClearStallSinceWhenSubmitHandoverLosesCAS(t *testing.T) {
 	// Simulate refreshIndex winning the CAS into scheduleRefresh AFTER pickHandovers
 	// and BEFORE submitHandover runs.
 	require.True(t, idx.schedule.running.CompareAndSwap(scheduleIdle, scheduleRefresh))
-	ch.submitHandoverPicks(picks)
+	ch.submitHandoverPicks(picks, idx)
 	assert.Equal(t, t1, ch.stallSince.Load(), "stallSince must remain set when submitHandover loses CAS")
 
 	// Once refresh finishes and releases the slot, submitting the stall pick succeeds and clears stallSince.
 	idx.schedule.running.Store(scheduleIdle)
-	ch.submitHandoverPicks(picks)
+	ch.submitHandoverPicks(picks, idx)
 	assert.Zero(t, ch.stallSince.Load(), "stallSince must clear once stall handover is actually submitted")
+}
+
+func TestInstallIfNewerDownloadTimeoutPreservesErrorMarks(t *testing.T) {
+	ctx := context.Background()
+	env := newTestEnv(t, syncScheduler{})
+	ch := env.channel(0)
+	idx := env.add(ch, "v0")
+	basePath := idx.sstStore.sstBasePath
+
+	sst1 := buildAndUploadCompactedSST(t, env.store, basePath, 970, []struct {
+		pk  int64
+		seg int64
+	}{{1, 10}})
+
+	idx.sstStore.remote = &hookDownloadStore{
+		Store: env.store,
+		onDownloadCtx: func(dlCtx context.Context, _ string) error {
+			<-dlCtx.Done()
+			return errors.Mark(errors.New("object corrupt right at deadline"), pkroot.ErrCorrupted)
+		},
+	}
+
+	err := idx.sstStore.installIfNewer(ctx, idx.eng, ManifestView{
+		Version:            2,
+		SSTBasePath:        basePath,
+		CheckpointTimeTick: 1,
+		SSTs:               []sst.Info{sst1},
+	}, nil, installGuard{
+		downloadTimeout: 10 * time.Millisecond,
+	})
+	require.Error(t, err)
+	assert.True(t, errors.Is(err, context.DeadlineExceeded), "must be marked DeadlineExceeded")
+	assert.True(t, errors.Is(err, pkroot.ErrCorrupted), "must preserve original pkroot error mark")
+}
+
+func TestRecoveryInstallCleansPreRestartSSTsOnReset(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("reset before install cleans pre-restart sst dir", func(t *testing.T) {
+		env := newTestEnv(t, syncScheduler{})
+		ch := env.recoveredChannel(0, "v0")
+		idx := ch.get("v0")
+		basePath := idx.sstStore.sstBasePath
+
+		sst1 := buildAndUploadCompactedSST(t, env.store, basePath, 971, []struct {
+			pk  int64
+			seg int64
+		}{{1, 10}})
+		require.NoError(t, os.MkdirAll(idx.sstStore.dir, 0o755))
+		require.NoError(t, env.store.DownloadFile(ctx, pkroot.SSTKey(basePath, int64(sst1.ID)), sstPath(idx.sstStore.dir, sst1.ID)))
+		require.NotEmpty(t, listSSTFiles(t, idx.sstStore.dir))
+
+		idx.setCommitted(ManifestView{
+			Version:            1,
+			SSTBasePath:        basePath,
+			CheckpointTimeTick: 5,
+			SSTs:               []sst.Info{sst1},
+		})
+		_, err := idx.Reset(ctx, 10)
+		require.NoError(t, err)
+
+		require.NoError(t, idx.install(ctx))
+		assert.True(t, idx.Ready())
+		assert.Empty(t, listSSTFiles(t, idx.sstStore.dir), "pre-restart SSTs must be cleaned before MarkReady after Reset")
+	})
+
+	t.Run("reset during recovery install cleans reused pre-restart sst and discards download error", func(t *testing.T) {
+		env := newTestEnv(t, syncScheduler{})
+		ch := env.recoveredChannel(0, "v0")
+		idx := ch.get("v0")
+		basePath := idx.sstStore.sstBasePath
+
+		sst1 := buildAndUploadCompactedSST(t, env.store, basePath, 972, []struct {
+			pk  int64
+			seg int64
+		}{{1, 10}})
+		sst2 := buildAndUploadCompactedSST(t, env.store, basePath, 973, []struct {
+			pk  int64
+			seg int64
+		}{{2, 20}})
+		// Pre-populate sst1 locally (simulating warm restart reuse with didDownload=false).
+		require.NoError(t, os.MkdirAll(idx.sstStore.dir, 0o755))
+		require.NoError(t, env.store.DownloadFile(ctx, pkroot.SSTKey(basePath, int64(sst1.ID)), sstPath(idx.sstStore.dir, sst1.ID)))
+
+		idx.setCommitted(ManifestView{
+			Version:            1,
+			SSTBasePath:        basePath,
+			CheckpointTimeTick: 5,
+			SSTs:               []sst.Info{sst1, sst2},
+		})
+		idx.sstStore.remote = &hookDownloadStore{
+			Store: env.store,
+			onDownload: func(key string) error {
+				if key == pkroot.SSTKey(basePath, int64(sst2.ID)) {
+					_, err := idx.Reset(ctx, 10)
+					require.NoError(t, err)
+					return errors.Mark(errors.New("gc removed pre-reset sst"), pkroot.ErrCorrupted)
+				}
+				return nil
+			},
+		}
+
+		require.NoError(t, idx.install(ctx), "concurrent Reset during recovery install must discard download error")
+		assert.True(t, idx.Ready())
+		assert.Empty(t, listSSTFiles(t, idx.sstStore.dir), "reused pre-restart SSTs must be cleaned when Reset supersedes recovery install")
+	})
+}
+
+func TestUrgentSizePlusTailPreemptsRefreshOnCASLossAndPreservesRetryAt(t *testing.T) {
+	ctx := context.Background()
+	env := newTestEnv(t, syncScheduler{})
+	env.setParams(func(p *Params) {
+		p.ActiveBytes = 1 // tiny threshold so size trigger fires simultaneously with tail
+		p.TailBytes = 100
+		p.ManifestRefreshInterval = 0
+	})
+	ch := env.channel(0)
+	idx := env.add(ch, "v0")
+
+	require.NoError(t, ch.Apply(ctx, "v0", Write{Puts: puts(10, 1), TimeTick: 1}))
+	ch.ObserveTimeTick(1, WALTailSnapshot{Bytes: 200, CompletedTimeTick: 1})
+
+	// Evaluate while idle: pickFlushes selects flushTriggerSize, and walUrgent is idx.
+	picks, preempt, walUrgent, _ := ch.evaluate(time.Now())
+	require.Len(t, picks, 1)
+	require.Equal(t, flushTriggerSize, picks[0].trigger)
+	assert.Empty(t, preempt)
+	require.Equal(t, idx, walUrgent)
+
+	// Simulate refreshIndex winning CAS after evaluate and before submitHandoverPicks.
+	canceled := make(chan struct{})
+	idx.sstStore.mu.Lock()
+	idx.refreshCancel = func() { close(canceled) }
+	idx.sstStore.mu.Unlock()
+	require.True(t, idx.schedule.running.CompareAndSwap(scheduleIdle, scheduleRefresh))
+
+	ch.submitHandoverPicks(picks, walUrgent)
+	select {
+	case <-canceled:
+	default:
+		t.Fatal("expected size+tail urgent pick losing CAS to cancel concurrent refresh")
+	}
+
+	// While in scheduleRefresh with future retryAt, pickFlushes must still return retryAt
+	// so the driver wakes when backoff expires to preempt the refresh.
+	futureRetry := time.Now().Add(5 * time.Second)
+	idx.schedule.retryAt.Store(futureRetry.UnixNano())
+	_, _, _, next := ch.evaluate(time.Now())
+	assert.Equal(t, futureRetry.UnixNano(), next.UnixNano(), "driver must retain retryAt timer while refreshing")
+}
+
+func TestManifestRefreshUnavailableEntriesShortCircuitPass(t *testing.T) {
+	ctx := context.Background()
+	env := newTestEnv(t, syncScheduler{})
+	ch := env.channel(0)
+	idx0 := env.add(ch, "v0")
+	idx1 := env.add(ch, "v1")
+
+	require.NoError(t, ch.Apply(ctx, "v0", Write{Puts: puts(10, 1), TimeTick: 1}))
+	require.NoError(t, ch.Apply(ctx, "v1", Write{Puts: puts(20, 2), TimeTick: 2}))
+	ch.ObserveTimeTick(2, WALTailSnapshot{})
+	ch.step(farFuture)
+	require.EqualValues(t, 1, idx0.sstStore.version())
+	require.EqualValues(t, 1, idx1.sstStore.version())
+
+	env.client.set(func(c *FakeCommitter) {
+		c.itemErrs["v0"] = []error{errors.Mark(errors.New("etcd unavailable"), pkroot.ErrUnavailable)}
+		c.itemErrs["v1"] = []error{errors.Mark(errors.New("etcd unavailable"), pkroot.ErrUnavailable)}
+	})
+
+	nodeID := paramtable.GetStringNodeID()
+	beforeErr := testutil.ToFloat64(metrics.StreamingNodePKIndexManifestRefreshTotal.WithLabelValues(nodeID, refreshResultError))
+	ch.refreshManifests(ctx)
+	afterErr := testutil.ToFloat64(metrics.StreamingNodePKIndexManifestRefreshTotal.WithLabelValues(nodeID, refreshResultError))
+	assert.Equal(t, beforeErr+1, afterErr, "unavailable per-entry lookup failures in a batch must count once instead of fanning out per index")
 }

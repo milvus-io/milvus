@@ -72,12 +72,10 @@ func (idx *Index) install(ctx context.Context) error {
 	idx.recoveredMu.Unlock()
 	resetTT := idx.resetTT.Load()
 	if view == nil || view.CheckpointTimeTick < resetTT {
-		// Clean any orphan SST links left in sst/ before marking ready, unless
-		// a truncate reset has already occurred on this Index.
-		if resetTT == 0 {
-			if err := idx.sstStore.reconcileDir(ctx, &ManifestView{}); err != nil {
-				return idx.closedOr(err)
-			}
+		// Clean any pre-restart SST files left in sst/ before marking ready.
+		// No handover or refresh can run while !idx.Ready().
+		if err := idx.sstStore.reconcileDir(ctx, &ManifestView{}); err != nil {
+			return idx.closedOr(err)
 		}
 		idx.MarkReady(ctx)
 		return nil
@@ -90,6 +88,13 @@ func (idx *Index) install(ctx context.Context) error {
 		keepDownloadsOnError: true,
 	}); err != nil {
 		return idx.closedOr(err)
+	}
+	if view.CheckpointTimeTick < idx.resetTT.Load() {
+		// A concurrent Reset superseded view while installIfNewer was running;
+		// wipe any pre-restart files that reconcileDir(ctx, view) had kept.
+		if err := idx.sstStore.reconcileDir(ctx, &ManifestView{}); err != nil {
+			return idx.closedOr(err)
+		}
 	}
 	idx.recoveredMu.Lock()
 	idx.recovered = nil

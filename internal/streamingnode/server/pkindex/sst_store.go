@@ -206,12 +206,20 @@ func (s *sstStore) installIfNewer(ctx context.Context, eng *engine.Engine, m Man
 		}
 		if err != nil {
 			if dlTimedOut && !errors.Is(err, context.DeadlineExceeded) {
-				err = errors.Wrap(context.DeadlineExceeded, err.Error())
+				err = errors.Mark(err, context.DeadlineExceeded)
 			}
 			s.mu.Lock()
 			orphans := s.settleInstallErrorLocked(m, downloaded, guard, err)
+			resetDuringCommit := guard.checkEpoch && s.resetEpoch != guard.epoch
+			supersededByReset := !resetDuringCommit && guard.resetTT != nil && m.CheckpointTimeTick < guard.resetTT.Load()
 			s.mu.Unlock()
 			s.removeObsolete(ctx, orphans)
+			if resetDuringCommit {
+				return errResetDuringCommit
+			}
+			if supersededByReset {
+				return nil
+			}
 			return err
 		}
 		if didDownload {
@@ -400,11 +408,9 @@ func (s *sstStore) resolveLocal(ctx context.Context, basePath string, ref sst.In
 	if err := s.remote.DownloadFile(ctx, pkroot.SSTKey(basePath, int64(id)), path); err != nil {
 		// DownloadFile renames the temp file into place before calling syncDir.
 		// If syncDir fails, remove the unsynced file so it is never left untracked.
-		if _, statErr := os.Stat(path); statErr == nil {
-			if rmErr := os.Remove(path); rmErr != nil && !os.IsNotExist(rmErr) {
-				s.logger.Warn(ctx, "failed to remove unsynced primary key index sst after download error",
-					mlog.String("path", path), mlog.Err(rmErr))
-			}
+		if rmErr := os.Remove(path); rmErr != nil && !os.IsNotExist(rmErr) {
+			s.logger.Warn(ctx, "failed to remove unsynced primary key index sst after download error",
+				mlog.String("path", path), mlog.Err(rmErr))
 		}
 		return "", false, err
 	}

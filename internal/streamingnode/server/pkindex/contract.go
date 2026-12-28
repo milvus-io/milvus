@@ -112,6 +112,7 @@ type ManifestReader interface {
 	// GetCachedManifests returns the manifest pointer of every vchannel in
 	// refs, allowing the coordinator to serve from its in-memory pointer cache.
 	// Periodic manifest refresh uses it to avoid steady-state etcd read load.
+	// The caller sends at most MaxRecoveryManifests refs in one call.
 	GetCachedManifests(ctx context.Context, refs []VChannelRef) ([]RecoveryManifest, error)
 	// ReadManifest reads the manifest body at bodyKey, the BodyKey of a
 	// RecoveryManifest. A body that does not exist or does not decode returns

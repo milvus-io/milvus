@@ -23,6 +23,7 @@ import (
 
 	"github.com/cockroachdb/errors"
 
+	pkroot "github.com/milvus-io/milvus/internal/pkindex"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/util/nodescheduler"
@@ -228,12 +229,21 @@ func (c *PChannelIndexManager) refreshManifests(taskCtx context.Context) {
 				mlog.Int("want", len(batch)), mlog.Int("got", len(answers)))
 			return
 		}
+		var batchUnavailableErr error
+		var batchUnavailableCount int
 		for i, ans := range answers {
 			if parentCtx.Err() != nil {
 				return
 			}
 			cand := batch[i]
 			if ans.Err != nil {
+				if errors.Is(ans.Err, pkroot.ErrUnavailable) {
+					if batchUnavailableErr == nil {
+						batchUnavailableErr = ans.Err
+					}
+					batchUnavailableCount++
+					continue
+				}
 				metrics.StreamingNodePKIndexManifestRefreshTotal.WithLabelValues(nodeID, refreshResultError).Inc()
 				cand.idx.logger.Warn(parentCtx, "periodic primary key index manifest lookup entry failed", mlog.Err(ans.Err))
 				continue
@@ -245,6 +255,12 @@ func (c *PChannelIndexManager) refreshManifests(taskCtx context.Context) {
 			if c.refreshIndex(parentCtx, cand.idx, ans, nodeID) {
 				return
 			}
+		}
+		if batchUnavailableCount > 0 {
+			metrics.StreamingNodePKIndexManifestRefreshTotal.WithLabelValues(nodeID, refreshResultError).Inc()
+			c.logger.Warn(parentCtx, "periodic primary key index manifest lookup entries unavailable, will retry next interval",
+				mlog.Int("failedCount", batchUnavailableCount), mlog.Err(batchUnavailableErr))
+			return
 		}
 	}
 }
@@ -321,10 +337,6 @@ func (c *PChannelIndexManager) refreshIndex(parentCtx context.Context, idx *Inde
 			mlog.String("bodyKey", ans.BodyKey))
 		return false
 	}
-	if m.Version <= before {
-		metrics.StreamingNodePKIndexManifestRefreshTotal.WithLabelValues(nodeID, refreshResultNoop).Inc()
-		return false
-	}
 	if m.SSTBasePath != idx.sstStore.sstBasePath {
 		metrics.StreamingNodePKIndexManifestRefreshTotal.WithLabelValues(nodeID, refreshResultError).Inc()
 		idx.logger.Warn(parentCtx, "periodic primary key index manifest sst base path mismatch, skipping refresh",
@@ -347,10 +359,10 @@ func (c *PChannelIndexManager) refreshIndex(parentCtx context.Context, idx *Inde
 		return errors.Is(err, context.DeadlineExceeded)
 	}
 
-	if idx.sstStore.version() > before {
+	if after := idx.sstStore.version(); after > before {
 		metrics.StreamingNodePKIndexManifestRefreshTotal.WithLabelValues(nodeID, refreshResultUpdated).Inc()
 		idx.logger.Info(idxCtx, "installed newer primary key index manifest via periodic refresh",
-			mlog.Int64("fromVersion", before), mlog.Int64("toVersion", idx.sstStore.version()),
+			mlog.Int64("fromVersion", before), mlog.Int64("toVersion", after),
 			mlog.Int("ssts", len(m.SSTs)))
 	} else {
 		metrics.StreamingNodePKIndexManifestRefreshTotal.WithLabelValues(nodeID, refreshResultNoop).Inc()
