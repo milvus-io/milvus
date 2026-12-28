@@ -292,6 +292,33 @@ SegmentLoadInfo::HasManifestColumn(const std::string& column_name) const {
     return false;
 }
 
+bool
+SegmentLoadInfo::HasPinnedExternalSnapshot() const {
+    const auto& groups = manifest_metadata_.groups;
+    if (!groups) {
+        return false;
+    }
+    bool pinned = false;
+    for (const auto& group : *groups) {
+        if (!group || group->files.empty()) {
+            continue;
+        }
+        if (group->format == LOON_FORMAT_DELTALAKE_TABLE) {
+            // Every Delta file descriptor includes a snapshot version, even 0.
+            pinned = true;
+        } else if (group->format == LOON_FORMAT_LANCE_TABLE) {
+            // Legacy Lance files without a positive version need the selector.
+            for (const auto& file : group->files) {
+                if (file.Get<uint64_t>("dataset_version") == 0) {
+                    return false;
+                }
+            }
+            pinned = true;
+        }
+    }
+    return pinned;
+}
+
 LoadIndexInfo
 SegmentLoadInfo::ConvertFieldIndexInfoToLoadIndexInfo(
     const proto::segcore::FieldIndexInfo* field_index_info,

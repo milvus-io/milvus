@@ -656,6 +656,51 @@ TEST_F(SegmentLoadInfoTest, ComputeDiffComparesManifestRevision) {
     EXPECT_EQ(diff.new_manifest_path, next_proto.manifest_path());
 }
 
+TEST_F(SegmentLoadInfoTest, LanceSnapshotRequiresEveryFileToPinAVersion) {
+    SegmentLoadInfo info(proto_, schema_);
+    auto groups = std::make_shared<milvus_storage::api::ColumnGroups>();
+    info.SetColumnGroupsForTesting(groups);
+    auto lance = std::make_shared<milvus_storage::api::ColumnGroup>();
+    lance->format = "lance-table";
+    groups->push_back(lance);
+    EXPECT_FALSE(info.HasPinnedExternalSnapshot());
+
+    lance->files.resize(2);
+    lance->files[0].Set("dataset_version", 3);
+    EXPECT_FALSE(info.HasPinnedExternalSnapshot());
+    lance->files[1].Set("dataset_version", 0);
+    EXPECT_FALSE(info.HasPinnedExternalSnapshot());
+    lance->files[1].Set("dataset_version", 3);
+    EXPECT_TRUE(info.HasPinnedExternalSnapshot());
+
+    // The selector applies to the whole reader, including legacy groups.
+    auto legacy = std::make_shared<milvus_storage::api::ColumnGroup>();
+    legacy->format = "lance-table";
+    legacy->files.resize(1);
+    groups->insert(groups->begin(), legacy);
+    EXPECT_FALSE(info.HasPinnedExternalSnapshot());
+}
+
+TEST_F(SegmentLoadInfoTest, DeltaSnapshotWithLocalFunctionOutputs) {
+    SegmentLoadInfo info(proto_, schema_);
+    auto groups = std::make_shared<milvus_storage::api::ColumnGroups>();
+    info.SetColumnGroupsForTesting(groups);
+    auto outputs = std::make_shared<milvus_storage::api::ColumnGroup>();
+    outputs->format = "parquet";
+    outputs->files.resize(1);
+    groups->push_back(outputs);
+    EXPECT_FALSE(info.HasPinnedExternalSnapshot());
+
+    auto delta = std::make_shared<milvus_storage::api::ColumnGroup>();
+    delta->format = "deltalake-table";
+    delta->files.resize(1);
+    delta->files[0].Set(
+        milvus_storage::api::kPropertyMetadata,
+        R"({"version":1,"table_uri":"s3://bucket/t/","snapshot_version":0})");
+    groups->push_back(delta);
+    EXPECT_TRUE(info.HasPinnedExternalSnapshot());
+}
+
 TEST_F(SegmentLoadInfoTest, InheritCachedColumnGroupsBySameManifestRevision) {
     proto::segcore::SegmentLoadInfo source_proto;
     source_proto.set_manifest_path(

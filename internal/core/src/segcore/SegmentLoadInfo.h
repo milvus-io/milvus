@@ -999,6 +999,11 @@ class SegmentLoadInfo {
     [[nodiscard]] bool
     HasManifestColumn(const std::string& column_name) const;
 
+    // Whether the prepared manifest pins the version for every external
+    // file that would otherwise honor a collection snapshot override.
+    [[nodiscard]] bool
+    HasPinnedExternalSnapshot() const;
+
     // Reuses manifest column groups when another load info points at the same
     // manifest revision.
     void

@@ -168,6 +168,8 @@ func (s *RefreshExternalCollectionTaskSuite) TestTaskLifecycle() {
 	s.NoError(err)
 	s.NotNil(task.parsedSpec)
 	s.Equal("parquet", task.parsedSpec.Format)
+	s.Equal(req.GetExternalSource(), task.req.GetSchema().GetExternalSource())
+	s.Equal(req.GetExternalSpec(), task.req.GetSchema().GetExternalSpec())
 	s.Equal([]string{"id"}, task.columns)
 
 	// Test PostExecute (Execute skipped as it requires CGO FFI calls)
@@ -226,11 +228,15 @@ func (s *RefreshExternalCollectionTaskSuite) TestPreExecuteResolvesMilvusTableSo
 	s.Equal(1, reads)
 }
 
-func (s *RefreshExternalCollectionTaskSuite) TestPreExecuteClonesSchemaBeforeFillingExternalMetadata() {
+func (s *RefreshExternalCollectionTaskSuite) TestPreExecuteUsesRefreshSourceAndSpec() {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
+	const previousSource = "s3://bucket/old.lance"
+	const previousSpec = `{"format":"lance-table","snapshot_id":"2"}`
 	sourceSchema := &schemapb.CollectionSchema{
+		ExternalSource: previousSource,
+		ExternalSpec:   previousSpec,
 		Fields: []*schemapb.FieldSchema{
 			{Name: "id", ExternalField: "id"},
 		},
@@ -238,8 +244,8 @@ func (s *RefreshExternalCollectionTaskSuite) TestPreExecuteClonesSchemaBeforeFil
 	req := &datapb.RefreshExternalCollectionTaskRequest{
 		CollectionID:   s.collectionID,
 		TaskID:         s.taskID,
-		ExternalSource: "s3://bucket/data/",
-		ExternalSpec:   `{"format":"parquet"}`,
+		ExternalSource: "s3://bucket/new.lance",
+		ExternalSpec:   `{"format":"lance-table","snapshot_id":"3"}`,
 		Schema:         sourceSchema,
 		StorageConfig: &indexpb.StorageConfig{
 			StorageType: "local",
@@ -249,9 +255,9 @@ func (s *RefreshExternalCollectionTaskSuite) TestPreExecuteClonesSchemaBeforeFil
 	task := s.newTask(ctx, req)
 	err := task.PreExecute(ctx)
 
-	s.NoError(err)
-	s.Empty(sourceSchema.GetExternalSource())
-	s.Empty(sourceSchema.GetExternalSpec())
+	s.Require().NoError(err)
+	s.Equal(previousSource, sourceSchema.GetExternalSource())
+	s.Equal(previousSpec, sourceSchema.GetExternalSpec())
 	s.NotSame(sourceSchema, task.req.GetSchema())
 	s.Equal(req.GetExternalSource(), task.req.GetSchema().GetExternalSource())
 	s.Equal(req.GetExternalSpec(), task.req.GetSchema().GetExternalSpec())

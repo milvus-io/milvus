@@ -2160,6 +2160,8 @@ func mapToEnvSlice(m map[string]string) []string {
 //  5. Query count(*) and verify row count
 //  6. Query with filter
 //  7. Search with vector
+//  8. Search with filter
+//  9. Refresh the loaded collection to v2 and verify its only row
 func TestExternalCollectionLanceFormat(t *testing.T) {
 	// Heavy case (large data volume + minute-scale index/refresh/restore
 	// waits): intentionally NOT run in parallel. Under t.Parallel() it competes
@@ -2375,6 +2377,25 @@ func TestExternalCollectionLanceFormat(t *testing.T) {
 		require.Less(t, val, int64(60000))
 	}
 	t.Logf("Hybrid search (id in [50000,60000)) returned %d results with correct values", hybridRes[0].ResultCount)
+
+	// Step 9: Keep the collection loaded while switching from v1 to v2.
+	spec["snapshot_id"] = "2"
+	specJSON, err = json.Marshal(spec)
+	require.NoError(t, err)
+	refresh, err := mc.RefreshExternalCollection(ctx, client.NewRefreshExternalCollectionOption(collName).
+		WithExternalSource(schema.ExternalSource).WithExternalSpec(string(specJSON)))
+	require.NoError(t, err)
+	waitForRefreshComplete(ctx, t, mc, refresh.JobID, 2*time.Minute)
+
+	// Read the actual column: count(*) alone can come from the new manifest
+	// even if the reader still opens v1. Ask for two rows to catch stale rows.
+	rows, err := mc.Query(ctx, client.NewQueryOption(collName).
+		WithConsistencyLevel(entity.ClStrong).WithOutputFields("id").WithLimit(2))
+	require.NoError(t, err)
+	require.Equal(t, 1, rows.ResultCount)
+	id, err := rows.GetColumn("id").GetAsInt64(0)
+	require.NoError(t, err)
+	require.Equal(t, int64(totalRows), id)
 
 	t.Log("Lance format external collection test passed!")
 }

@@ -3256,6 +3256,13 @@ ChunkedSegmentSealedImpl::LoadColumnGroups(
                                      segment_load_info.GetCollectionID(),
                                      schema_snapshot->get_external_source(),
                                      schema_snapshot->get_external_spec());
+        // A refresh can replace segments while the loaded collection still
+        // carries the previous snapshot. Let the reader use each file's pin.
+        if (external_properties->contains(
+                PROPERTY_READER_EXTTABLE_SNAPSHOT_ID) &&
+            segment_load_info.HasPinnedExternalSnapshot()) {
+            external_properties->erase(PROPERTY_READER_EXTTABLE_SNAPSHOT_ID);
+        }
         properties = std::move(external_properties);
     }
 
