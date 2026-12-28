@@ -1652,12 +1652,14 @@ func (t *SearchTask) executeByQueryView(ctx context.Context) error {
 	t.preAllocFactor = paramtable.Get().ProxyCfg.ReduceStreamPreAllocFactor.GetAsFloat()
 	returnHitLocations := t.aggCtx == nil && (t.needRequery || t.usesOrderByPipeline())
 	applyBatchResult := func(batch *queryclient.LegacySearchResult) {
+		t.physicalHits = batch.Hits
 		for _, searchResult := range batch.Results {
 			t.resultBuf.Insert(searchResult)
 		}
 		t.queryViewPlans = append([]queryclient.ShardPlan{}, batch.Plans...)
 	}
 	executeBatch := func() error {
+		t.physicalHits = nil
 		batchResult, batchErr := legacy.Search(ctx, &queryclient.LegacySearchRequest{
 			Req:                    t.SearchRequest,
 			BarrierMVCC:            t.MvccTimestamp,
@@ -1680,7 +1682,6 @@ func (t *SearchTask) executeByQueryView(ctx context.Context) error {
 	if !enableReduceStream {
 		return executeBatch()
 	}
-
 	searchRequest := t.SearchRequest
 	if len(t.orderByFields) > 0 &&
 		(t.GetGroupByFieldId() > 0 || len(t.GetGroupByFieldIds()) > 0) {

@@ -48,6 +48,24 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
+func splitSearchChunksDQLTest(result *internalpb.SearchResults, chunkBytes int) ([]*internalpb.SearchResults, error) {
+	var chunks []*internalpb.SearchResults
+	err := searchreducestream.SplitSearchResult(result, chunkBytes, func(chunk *internalpb.SearchResults) error {
+		chunks = append(chunks, chunk)
+		return nil
+	})
+	return chunks, err
+}
+
+func splitRetrieveChunksDQLTest(result *internalpb.RetrieveResults, chunkBytes int) ([]*internalpb.RetrieveResults, error) {
+	var chunks []*internalpb.RetrieveResults
+	err := queryreducestream.SplitRetrieveResult(result, chunkBytes, func(chunk *internalpb.RetrieveResults) error {
+		chunks = append(chunks, chunk)
+		return nil
+	})
+	return chunks, err
+}
+
 func readUsageTestSchema() *schemapb.CollectionSchema {
 	return &schemapb.CollectionSchema{
 		Name: "read_usage_stream",
@@ -212,11 +230,7 @@ func TestQueryTaskReadUsageStreamingMatchesBatch(t *testing.T) {
 					}
 					var children []queryreducestream.ReduceStream
 					for _, sr := range shardResults {
-						var chunks []*internalpb.RetrieveResults
-						err := queryreducestream.SplitRetrieveResult(proto.CloneOf(sr), 1, func(chunk *internalpb.RetrieveResults) error {
-							chunks = append(chunks, chunk)
-							return nil
-						})
+						chunks, err := splitRetrieveChunksDQLTest(proto.CloneOf(sr), 1)
 						require.NoError(t, err)
 						w := &fakeLegacyQueryStream{}
 						for _, c := range chunks {
@@ -375,11 +389,7 @@ func TestSearchTaskReadUsageStreamingMatchesBatch(t *testing.T) {
 						}
 						subStreams := make([]searchreducestream.ReduceStream, 2)
 						for i, sr := range []*internalpb.SearchResults{s0, s1} {
-							var chunks []*internalpb.SearchResults
-							err := searchreducestream.SplitSearchResult(proto.CloneOf(sr), 1, func(chunk *internalpb.SearchResults) error {
-								chunks = append(chunks, chunk)
-								return nil
-							})
+							chunks, err := splitSearchChunksDQLTest(proto.CloneOf(sr), 1)
 							require.NoError(t, err)
 							w := &fakeLegacySearchStream{}
 							for _, c := range chunks {
@@ -397,11 +407,7 @@ func TestSearchTaskReadUsageStreamingMatchesBatch(t *testing.T) {
 					}
 					var children []searchreducestream.ReduceStream
 					for _, sr := range []*internalpb.SearchResults{s0, s1} {
-						var chunks []*internalpb.SearchResults
-						err := searchreducestream.SplitSearchResult(proto.CloneOf(sr), 1, func(chunk *internalpb.SearchResults) error {
-							chunks = append(chunks, chunk)
-							return nil
-						})
+						chunks, err := splitSearchChunksDQLTest(proto.CloneOf(sr), 1)
 						require.NoError(t, err)
 						w := &fakeLegacySearchStream{}
 						for _, c := range chunks {
@@ -754,11 +760,7 @@ func (s *barrierLegacySearchStream) Interrupt() (*internalpb.SearchResults, erro
 // multi-chunk splits drop SearchReadUsage on chunk 0.
 func legacyOldWorkerSplitSearch(t *testing.T, result *internalpb.SearchResults, chunkBytes int) []*internalpb.SearchResults {
 	t.Helper()
-	var chunks []*internalpb.SearchResults
-	err := searchreducestream.SplitSearchResult(proto.CloneOf(result), chunkBytes, func(chunk *internalpb.SearchResults) error {
-		chunks = append(chunks, chunk)
-		return nil
-	})
+	chunks, err := splitSearchChunksDQLTest(proto.CloneOf(result), chunkBytes)
 	require.NoError(t, err)
 	if len(chunks) > 1 {
 		chunks[0].SearchReadUsage = nil
@@ -790,11 +792,7 @@ func TestSearchRollingUpgradeMissingReadUsageFallback(t *testing.T) {
 		legacy.search = func(_ int) (*queryclient.LegacySearchResult, error) {
 			if legacy.lastSearchRequest.AllowStreaming {
 				streamCalls++
-				var chunksNew []*internalpb.SearchResults
-				err := searchreducestream.SplitSearchResult(proto.CloneOf(newWorker), 1, func(chunk *internalpb.SearchResults) error {
-					chunksNew = append(chunksNew, chunk)
-					return nil
-				})
+				chunksNew, err := splitSearchChunksDQLTest(proto.CloneOf(newWorker), 1)
 				require.NoError(t, err)
 				chunksOld := legacyOldWorkerSplitSearch(t, oldWorker, 1)
 				require.Greater(t, len(chunksOld), 1)
@@ -858,11 +856,7 @@ func TestSearchRollingUpgradeMissingReadUsageFallback(t *testing.T) {
 			if legacy.lastSearchRequest.AllowStreaming {
 				streamCalls++
 				// Sub 0 uses new worker; Sub 1 uses old worker (multi-chunk drops usage).
-				var cNew []*internalpb.SearchResults
-				err := searchreducestream.SplitSearchResult(proto.CloneOf(s0), 1, func(chunk *internalpb.SearchResults) error {
-					cNew = append(cNew, chunk)
-					return nil
-				})
+				cNew, err := splitSearchChunksDQLTest(proto.CloneOf(s0), 1)
 				require.NoError(t, err)
 				cOld := legacyOldWorkerSplitSearch(t, s1, 1)
 				w0, w1 := &fakeLegacySearchStream{}, &fakeLegacySearchStream{}

@@ -1398,6 +1398,29 @@ func TestQueryTaskReceiveQueryResults(t *testing.T) {
 			wide.FieldsData = append(wide.FieldsData, wide.FieldsData[0])
 			_, err = task.receiveQueryResults(&fakeLegacyQueryStream{recv: []fakeLegacyQueryRecv{{chunk: newFinalQueryChunk([]int64{2}, 1)}, {chunk: wide}}})
 			require.ErrorIs(t, err, merr.ErrServiceInternal)
+
+			// Metered multi-chunk streams carry QueryReadUsage on Chunk 0 only,
+			// merge continuation metadata, and fail closed on empty/missing usage.
+			task.CollectQueryReadUsage = true
+			firstMetered := newFinalQueryChunk([]int64{2}, 1)
+			firstMetered.CostAggregation = &internalpb.CostAggregation{
+				TotalRelatedDataSize: 10,
+				QueryReadUsage:       &internalpb.QueryReadUsage{DataBytes: 42},
+			}
+			laterMetered := newFinalQueryChunk([]int64{1}, 1)
+			laterMetered.AllRetrieveCount = 5
+			laterMetered.CostAggregation = &internalpb.CostAggregation{TotalRelatedDataSize: 7}
+			out, err = task.receiveQueryResults(&fakeLegacyQueryStream{recv: []fakeLegacyQueryRecv{{chunk: firstMetered}, {chunk: laterMetered}}})
+			require.NoError(t, err)
+			require.Len(t, out, 1)
+			require.EqualValues(t, 42, out[0].GetCostAggregation().GetQueryReadUsage().GetDataBytes())
+			require.EqualValues(t, 17, out[0].GetCostAggregation().GetTotalRelatedDataSize())
+			require.EqualValues(t, 5, out[0].GetAllRetrieveCount())
+
+			_, err = receive(fakeLegacyQueryRecv{err: io.EOF})
+			require.ErrorIs(t, err, merr.ErrServiceInternal)
+			_, err = receive(fakeLegacyQueryRecv{chunk: newFinalQueryChunk([]int64{2}, 1)})
+			require.ErrorIs(t, err, merr.ErrServiceInternal)
 		})
 	}
 }
@@ -1525,7 +1548,7 @@ func TestGroupedAggregateOrderJoinsStreamChunks(t *testing.T) {
 	}{
 		{"batch", 0, 2, 2},
 		{"one chunk", 1 << 20, 1, 1},
-		{"one chunk per group", 1, 5, 1},
+		{"one chunk per group", 1, 1, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			legacy := &fakeLegacyQueryClient{queryResult: &queryclient.LegacyQueryResult{}}
@@ -1681,26 +1704,16 @@ func TestGroupedAggregateOrderRejects(t *testing.T) {
 }
 
 func TestGroupedAggregateOrderReadUsage(t *testing.T) {
-	for _, tc := range []struct {
-		name      string
-		metered   bool
-		streaming bool
-	}{
-		{name: "unmetered_streaming", streaming: true},
-		{name: "metered_batch", metered: true},
-		{name: "metered_streaming", metered: true, streaming: true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
+	for _, metered := range []bool{false, true} {
+		t.Run(fmt.Sprintf("metered=%t", metered), func(t *testing.T) {
 			result := &queryclient.LegacyQueryResult{}
 			legacy := &fakeLegacyQueryClient{queryResult: result}
 			task := newQueryViewQueryTask(t, legacy, typeutil.Unlimited)
-			param := &paramtable.Get().ProxyCfg.EnableReduceStream
-			require.NoError(t, paramtable.Get().Save(param.Key, fmt.Sprintf("%t", tc.streaming)))
 			task.ctx = t.Context()
 			schema := testSchema()
 			schema.Fields = append(schema.Fields, &schemapb.FieldSchema{FieldID: 202, Name: "price", DataType: schemapb.DataType_Double})
 			task.schema = mustNewSchemaInfo(schema)
-			task.CollectQueryReadUsage = tc.metered
+			task.CollectQueryReadUsage = metered
 			task.request.OutputFields = []string{"val"}
 			task.queryParams = &queryParams{groupByFields: []string{"val"}, orderByFields: []string{"sum(price):desc"}, limit: 1}
 			require.NoError(t, task.createPlan(t.Context()))
@@ -1713,7 +1726,7 @@ func TestGroupedAggregateOrderReadUsage(t *testing.T) {
 				partial := &internalpb.RetrieveResults{Status: merr.Success(), FieldsData: []*schemapb.FieldData{
 					makeTestInt64Field(101, "val", []int64{10, int64(20 + i)}), sums,
 				}}
-				if tc.metered {
+				if metered {
 					partial.CostAggregation = &internalpb.CostAggregation{QueryReadUsage: &internalpb.QueryReadUsage{
 						DataBytes: uint64(10 + i), ValidityBits: map[int64]uint64{202: 3},
 					}}
@@ -1721,24 +1734,22 @@ func TestGroupedAggregateOrderReadUsage(t *testing.T) {
 				result.Results = append(result.Results, partial)
 			}
 
-			if tc.streaming {
-				children := make([]queryreducestream.ReduceStream, 0, len(result.Results))
-				for _, partial := range result.Results {
-					children = append(children, &fakeLegacyQueryStream{recv: []fakeLegacyQueryRecv{{chunk: partial}}})
-				}
-				stream, err := queryreducestream.NewReduceStream(t.Context(), task.RetrieveRequest, schema, children, 1)
-				require.NoError(t, err)
-				result.Stream, result.Results = stream, nil
+			children := make([]queryreducestream.ReduceStream, 0, len(result.Results))
+			for _, partial := range result.Results {
+				children = append(children, &fakeLegacyQueryStream{recv: []fakeLegacyQueryRecv{{chunk: partial}}})
 			}
+			stream, err := queryreducestream.NewReduceStream(t.Context(), task.RetrieveRequest, schema, children, 1)
+			require.NoError(t, err)
+			result.Stream, result.Results = stream, nil
 
 			require.NoError(t, task.Execute(t.Context()))
-			require.Equal(t, tc.streaming, legacy.lastQuery.AllowStreaming)
+			require.True(t, legacy.lastQuery.AllowStreaming)
 			require.NoError(t, task.PostExecute(t.Context()))
 			fields := task.Result().GetFieldsData()
 			require.Len(t, fields, 1)
 			require.Equal(t, "val", fields[0].GetFieldName())
 			require.Equal(t, []int64{10}, fields[0].GetScalars().GetLongData().GetData())
-			if tc.metered {
+			if metered {
 				require.EqualValues(t, 21, task.ReadUsage().GetDataBytes())
 				require.EqualValues(t, 6, task.ReadUsage().GetValidityBits()[202])
 				// 21 input bytes + 1 byte for the combined validity bits + one returned INT64.

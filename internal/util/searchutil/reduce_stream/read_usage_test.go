@@ -30,14 +30,19 @@ import (
 )
 
 func TestSplitSearchResultPreservesReadUsage(t *testing.T) {
-	t.Run("empty", func(t *testing.T) {
-		result := newSearchChunk(1, 3, nil)
-		result.SearchReadUsage = &internalpb.QueryReadUsage{DataBytes: 0}
+	collect := func(result *internalpb.SearchResults, chunkBytes int) ([]*internalpb.SearchResults, error) {
 		var chunks []*internalpb.SearchResults
-		err := SplitSearchResult(result, 1, func(chunk *internalpb.SearchResults) error {
+		err := SplitSearchResult(result, chunkBytes, func(chunk *internalpb.SearchResults) error {
 			chunks = append(chunks, chunk)
 			return nil
 		})
+		return chunks, err
+	}
+
+	t.Run("empty", func(t *testing.T) {
+		result := newSearchChunk(1, 3, nil)
+		result.SearchReadUsage = &internalpb.QueryReadUsage{DataBytes: 0}
+		chunks, err := collect(result, 1)
 		require.NoError(t, err)
 		require.Len(t, chunks, 1)
 		require.NotNil(t, chunks[0].GetSearchReadUsage())
@@ -50,11 +55,7 @@ func TestSplitSearchResultPreservesReadUsage(t *testing.T) {
 			DataBytes:    128,
 			ValidityBits: map[int64]uint64{101: 7},
 		}
-		var chunks []*internalpb.SearchResults
-		err := SplitSearchResult(result, 1<<20, func(chunk *internalpb.SearchResults) error {
-			chunks = append(chunks, chunk)
-			return nil
-		})
+		chunks, err := collect(result, 1<<20)
 		require.NoError(t, err)
 		require.Len(t, chunks, 1)
 		require.True(t, proto.Equal(result.SearchReadUsage, chunks[0].GetSearchReadUsage()))
@@ -66,11 +67,7 @@ func TestSplitSearchResultPreservesReadUsage(t *testing.T) {
 			DataBytes:    256,
 			ValidityBits: map[int64]uint64{101: 5, 102: 9},
 		}
-		var chunks []*internalpb.SearchResults
-		err := SplitSearchResult(result, 1, func(chunk *internalpb.SearchResults) error {
-			chunks = append(chunks, chunk)
-			return nil
-		})
+		chunks, err := collect(result, 1)
 		require.NoError(t, err)
 		require.Len(t, chunks, 3)
 		require.True(t, proto.Equal(result.SearchReadUsage, chunks[0].GetSearchReadUsage()))

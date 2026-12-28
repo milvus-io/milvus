@@ -40,6 +40,24 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
+func splitSearchChunksForTest(result *internalpb.SearchResults, chunkBytes int) ([]*internalpb.SearchResults, error) {
+	var chunks []*internalpb.SearchResults
+	err := searchreducestream.SplitSearchResult(result, chunkBytes, func(chunk *internalpb.SearchResults) error {
+		chunks = append(chunks, chunk)
+		return nil
+	})
+	return chunks, err
+}
+
+func splitRetrieveChunksForTest(result *internalpb.RetrieveResults, chunkBytes int) ([]*internalpb.RetrieveResults, error) {
+	var chunks []*internalpb.RetrieveResults
+	err := queryreducestream.SplitRetrieveResult(result, chunkBytes, func(chunk *internalpb.RetrieveResults) error {
+		chunks = append(chunks, chunk)
+		return nil
+	})
+	return chunks, err
+}
+
 func TestLegacySearchStreamAndBatchReadUsageParity(t *testing.T) {
 	setupTestReplicaRouting(t)
 	shardA := qviews.ShardID{ReplicaID: 1, VChannel: "usage-search-a"}
@@ -70,11 +88,7 @@ func TestLegacySearchStreamAndBatchReadUsageParity(t *testing.T) {
 			return &viewpb.SearchOnViewResponse{LegacyResults: proto.CloneOf(workerResult(req.GetShardId().GetVchannel(), node))}, nil
 		},
 		searchOnViewStream: func(ctx context.Context, node qviews.WorkNode, req *viewpb.SearchOnViewRequest) (searchreducestream.ReduceStream, error) {
-			var chunks []*internalpb.SearchResults
-			err := searchreducestream.SplitSearchResult(proto.CloneOf(workerResult(req.GetShardId().GetVchannel(), node)), int(req.GetStreamChunkBytes()), func(chunk *internalpb.SearchResults) error {
-				chunks = append(chunks, chunk)
-				return nil
-			})
+			chunks, err := splitSearchChunksForTest(proto.CloneOf(workerResult(req.GetShardId().GetVchannel(), node)), int(req.GetStreamChunkBytes()))
 			if err != nil {
 				return nil, err
 			}
@@ -143,11 +157,7 @@ func TestLegacyHybridSearchStreamSkippedSubReqsReadUsage(t *testing.T) {
 					r := newTestSearchChunk(req.GetLegacyReq().GetTopk(), []int64{1, 2}, []float32{0.9, 0.8})
 					r.MetricType = req.GetLegacyReq().GetMetricType()
 					r.SearchReadUsage = &internalpb.QueryReadUsage{DataBytes: 42, ValidityBits: map[int64]uint64{102: 4}}
-					var chunks []*internalpb.SearchResults
-					err := searchreducestream.SplitSearchResult(r, int(req.GetStreamChunkBytes()), func(chunk *internalpb.SearchResults) error {
-						chunks = append(chunks, chunk)
-						return nil
-					})
+					chunks, err := splitSearchChunksForTest(r, int(req.GetStreamChunkBytes()))
 					if err != nil {
 						return nil, err
 					}
@@ -232,11 +242,7 @@ func TestLegacyQueryStreamAndBatchReadUsageParity(t *testing.T) {
 			return &viewpb.QueryOnViewResponse{LegacyResults: proto.CloneOf(workerResult(req.GetShardId().GetVchannel(), node))}, nil
 		},
 		queryOnViewStream: func(ctx context.Context, node qviews.WorkNode, req *viewpb.QueryOnViewRequest) (queryreducestream.ReduceStream, error) {
-			var chunks []*internalpb.RetrieveResults
-			err := queryreducestream.SplitRetrieveResult(proto.CloneOf(workerResult(req.GetShardId().GetVchannel(), node)), int(req.GetStreamChunkBytes()), func(chunk *internalpb.RetrieveResults) error {
-				chunks = append(chunks, chunk)
-				return nil
-			})
+			chunks, err := splitRetrieveChunksForTest(proto.CloneOf(workerResult(req.GetShardId().GetVchannel(), node)), int(req.GetStreamChunkBytes()))
 			if err != nil {
 				return nil, err
 			}
@@ -547,11 +553,7 @@ func TestMergeFeaturesPreservesZeroExecutionTopkFlag(t *testing.T) {
 							searchOnViewStream: func(ctx context.Context, _ qviews.WorkNode, r *viewpb.SearchOnViewRequest) (searchreducestream.ReduceStream, error) {
 								res, err := prunedWorker(r)
 								require.NoError(t, err)
-								var chunks []*internalpb.SearchResults
-								err = searchreducestream.SplitSearchResult(res, 1, func(chunk *internalpb.SearchResults) error {
-									chunks = append(chunks, chunk)
-									return nil
-								})
+								chunks, err := splitSearchChunksForTest(res, 1)
 								require.NoError(t, err)
 								recv := make([]fakeSearchStreamRecv, len(chunks))
 								for i, c := range chunks {
