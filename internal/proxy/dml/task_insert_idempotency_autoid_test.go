@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/cockroachdb/errors"
+	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
@@ -13,6 +14,9 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/proxy/channelmgr"
+	"github.com/milvus-io/milvus/internal/proxy/metacache"
+	"github.com/milvus-io/milvus/internal/util/routing"
+	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -339,4 +343,225 @@ func firstInt64IDRoutingToChannel(t *testing.T, channels []string, targetChannel
 	}
 	t.Fatalf("failed to find an id that routes to %s", targetChannel)
 	return 0
+}
+
+func TestInsertTaskIdempotencyAutoIDSplitTopologyAndSnapshotConsistency(t *testing.T) {
+	paramtable.Init()
+	resetProxyIdempotencyParams(t)
+	ctx := context.Background()
+
+	routeTargetsForIDs := func(t *testing.T, ids *schemapb.IDs, route *routing.WriteRoute, legacy []string) []string {
+		t.Helper()
+		names := route.ChannelNames(legacy)
+		indexes, err := route.HashIndexes(ids, legacy)
+		require.NoError(t, err)
+		out := make([]string, len(indexes))
+		for i, idx := range indexes {
+			out[i] = names[idx]
+		}
+		return out
+	}
+
+	t.Run("1-to-2 preparing stabilizes by ShardModulus and reuses PreExecute snapshot without chMgr skew", func(t *testing.T) {
+		metacache.MockWriteSchemaForTest(t)
+		schema, err := newSchemaInfo(&schemapb.CollectionSchema{
+			Name: "coll",
+			Fields: []*schemapb.FieldSchema{
+				{Name: "pk", FieldID: 101, DataType: schemapb.DataType_Int64, IsPrimaryKey: true, AutoID: true},
+				{Name: "value", FieldID: 102, DataType: schemapb.DataType_Int64},
+			},
+		})
+		require.NoError(t, err)
+		table, err := routing.Compile(
+			[]string{"s", "t1", "t2"},
+			[]*etcdpb.CollectionShardInfo{
+				{State: etcdpb.ShardState_ShardSplitSourcePreparing},
+				{State: etcdpb.ShardState_ShardSplitTargetPreparing, Residues: []uint32{0}},
+				{State: etcdpb.ShardState_ShardSplitTargetPreparing, Residues: []uint32{1}},
+			},
+			2,
+		)
+		require.NoError(t, err)
+		prepRoute := routing.NewWriteRoute(table)
+
+		cache := NewMockCache(t)
+		cache.EXPECT().GetCollectionID(mock.Anything, mock.Anything, mock.Anything).Return(UniqueID(100), nil)
+		cache.EXPECT().GetCollectionInfo(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(&collectionInfo{
+			CollID:     100,
+			DBName:     "db",
+			Schema:     schema,
+			VChannels:  []string{"s"},
+			WriteRoute: prepRoute,
+		}, nil)
+		cache.EXPECT().GetCollectionSchema(mock.Anything, mock.Anything, mock.Anything).Return(schema, nil).Maybe()
+
+		idAllocator := newInsertTaskIdempotencyIDAllocator(t, ctx)
+		// chMgr has NO expectations: PreExecute must reuse the pinned colInfo snapshot.
+		chMgr := channelmgr.NewMockChannelsMgr(t)
+
+		var firstIDs []int64
+		var firstTargets []string
+		for attempt := 0; attempt < 2; attempt++ {
+			task := newInsertTaskForIdempotencyAutoIDTest(cache, idAllocator, chMgr)
+			require.NoError(t, task.PreExecute(ctx))
+			require.Equal(t, []string{"s"}, task.vChannels)
+			require.Same(t, prepRoute, task.writeRoute)
+			targets := routeTargetsForIDs(t, task.result.GetIDs(), prepRoute, task.vChannels)
+			for offset, target := range targets {
+				want := "t1"
+				if offset%2 == 1 {
+					want = "t2"
+				}
+				require.Equal(t, want, target, "offset=%d", offset)
+			}
+			if attempt == 0 {
+				firstIDs = slices.Clone(task.result.GetIDs().GetIntId().GetData())
+				firstTargets = targets
+			} else {
+				require.NotEqual(t, firstIDs, task.result.GetIDs().GetIntId().GetData())
+				require.Equal(t, firstTargets, targets)
+			}
+		}
+	})
+
+	t.Run("skewed split ShardModulus=4 with 3 active shards routes every offset identically across retries", func(t *testing.T) {
+		active, err := routing.Compile(
+			[]string{"u", "t1", "t2"},
+			[]*etcdpb.CollectionShardInfo{
+				{Residues: []uint32{1, 3}},
+				{Residues: []uint32{0}},
+				{Residues: []uint32{2}},
+			},
+			4,
+		)
+		require.NoError(t, err)
+		route := routing.NewWriteRoute(active)
+
+		for _, pkType := range []schemapb.DataType{schemapb.DataType_Int64, schemapb.DataType_VarChar} {
+			metacache.MockWriteSchemaForTest(t)
+			schema, err := newSchemaInfo(&schemapb.CollectionSchema{
+				Name: "coll",
+				Fields: []*schemapb.FieldSchema{
+					{Name: "pk", FieldID: 101, DataType: pkType, IsPrimaryKey: true, AutoID: true, TypeParams: []*commonpb.KeyValuePair{{Key: "max_length", Value: "64"}}},
+					{Name: "value", FieldID: 102, DataType: schemapb.DataType_Int64},
+				},
+			})
+			require.NoError(t, err)
+			cache := NewMockCache(t)
+			cache.EXPECT().GetCollectionID(mock.Anything, mock.Anything, mock.Anything).Return(UniqueID(100), nil)
+			cache.EXPECT().GetCollectionInfo(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(&collectionInfo{
+				CollID:     100,
+				DBName:     "db",
+				Schema:     schema,
+				VChannels:  []string{"u", "t1", "t2"},
+				WriteRoute: route,
+			}, nil)
+			cache.EXPECT().GetCollectionSchema(mock.Anything, mock.Anything, mock.Anything).Return(schema, nil).Maybe()
+			idAllocator := newInsertTaskIdempotencyIDAllocator(t, ctx)
+
+			task1 := newInsertTaskForIdempotencyAutoIDTest(cache, idAllocator, nil)
+			require.NoError(t, task1.PreExecute(ctx))
+			task2 := newInsertTaskForIdempotencyAutoIDTest(cache, idAllocator, nil)
+			require.NoError(t, task2.PreExecute(ctx))
+
+			targets1 := routeTargetsForIDs(t, task1.result.GetIDs(), route, task1.vChannels)
+			targets2 := routeTargetsForIDs(t, task2.result.GetIDs(), route, task2.vChannels)
+			require.Equal(t, targets1, targets2)
+		}
+	})
+
+	t.Run("client retry across live 3-to-4 split preserves exact offset sets on untouched siblings", func(t *testing.T) {
+		unsplitChannels := []string{"s", "u1", "u2"}
+		unsplitTable, err := routing.Compile(unsplitChannels, nil, 0)
+		require.NoError(t, err)
+		mod, residues, err := unsplitTable.SplitResidues("s", [2]string{"t1", "t2"})
+		require.NoError(t, err)
+		require.EqualValues(t, 6, mod)
+		splitNames := []string{"u1", "u2", "t1", "t2"}
+		splitTable, err := routing.Compile(splitNames, []*etcdpb.CollectionShardInfo{
+			{Residues: residues["u1"]},
+			{Residues: residues["u2"]},
+			{Residues: residues["t1"]},
+			{Residues: residues["t2"]},
+		}, mod)
+		require.NoError(t, err)
+		splitRoute := routing.NewWriteRoute(splitTable)
+
+		nextID := int64(10000)
+		alloc := func(count uint32) (int64, int64, error) {
+			begin := nextID
+			nextID += int64(count)
+			return begin, nextID, nil
+		}
+		preSplitIDs := make([]int64, 12)
+		for i := range preSplitIDs {
+			preSplitIDs[i] = int64(100 + i)
+		}
+		postSplitIDs := make([]int64, 12)
+		for i := range postSplitIDs {
+			postSplitIDs[i] = int64(9000 + i)
+		}
+		require.NoError(t, reassignAutoIDByOffsetRoute(preSplitIDs, schemapb.DataType_Int64, nil, unsplitChannels, 0, alloc))
+		require.NoError(t, reassignAutoIDByOffsetRoute(postSplitIDs, schemapb.DataType_Int64, splitRoute, splitNames, 0, alloc))
+
+		preTargets := rowChannelsByPK(&schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: preSplitIDs}}}, unsplitChannels)
+		postTargets := routeTargetsForIDs(t, &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: postSplitIDs}}}, splitRoute, splitNames)
+		for offset := range preTargets {
+			switch preTargets[offset] {
+			case "u1", "u2":
+				require.Equal(t, preTargets[offset], postTargets[offset], "untouched sibling offset %d moved across split", offset)
+			case "s":
+				require.Contains(t, []string{"t1", "t2"}, postTargets[offset])
+			}
+		}
+	})
+
+	t.Run("deeply skewed ShardModulus=32768 tree bounds top-up allocation by residue weight", func(t *testing.T) {
+		// Build a 16-leaf linear split ladder where shard 0 owns 16384/32768 (1/2),
+		// shard 1 owns 8192/32768 (1/4), ..., shard 14 owns 1/32768, shard 15 owns 1/32768.
+		const numShards = 16
+		names := make([]string, numShards)
+		infos := make([]*etcdpb.CollectionShardInfo, numShards)
+		nextBucket := uint32(0)
+		for i := 0; i < numShards; i++ {
+			names[i] = "leaf_" + string(rune('a'+i))
+			width := uint32(routing.MaxShardModulus) >> (i + 1)
+			if i == numShards-1 {
+				width = 1
+			}
+			residues := make([]uint32, width)
+			for j := uint32(0); j < width; j++ {
+				residues[j] = nextBucket
+				nextBucket++
+			}
+			infos[i] = &etcdpb.CollectionShardInfo{Residues: residues}
+		}
+		require.EqualValues(t, routing.MaxShardModulus, nextBucket)
+		skewedTable, err := routing.Compile(names, infos, routing.MaxShardModulus)
+		require.NoError(t, err)
+		skewedRoute := routing.NewWriteRoute(skewedTable)
+
+		// Shortages only on the 1/2 shard (target 0, short=10) allocate ceil(10*32768/16384)=20 IDs,
+		// NOT 10 * 32768 = 327,680 IDs.
+		shortLargeOnly := make([]int, numShards)
+		shortLargeOnly[0] = 10
+		require.EqualValues(t, 20, skewedRoute.TopUpAllocationCount(shortLargeOnly))
+
+		// Stabilizing 16 rows (offsets 0..15, whose residues 0..15 all fall inside shard 0's [0,16384) range)
+		// converges with tiny total allocation instead of multiplying by 32768.
+		rowIDs := make([]int64, 16)
+		for i := range rowIDs {
+			rowIDs[i] = int64(50 + i)
+		}
+		nextID := int64(10000)
+		var totalAllocated uint64
+		alloc := func(count uint32) (int64, int64, error) {
+			totalAllocated += uint64(count)
+			begin := nextID
+			nextID += int64(count)
+			return begin, nextID, nil
+		}
+		require.NoError(t, reassignAutoIDByOffsetRoute(rowIDs, schemapb.DataType_Int64, skewedRoute, names, 0, alloc))
+		require.Less(t, totalAllocated, uint64(512))
+	})
 }

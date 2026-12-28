@@ -48,6 +48,7 @@ import (
 	"github.com/milvus-io/milvus/internal/mocks/distributed/mock_streaming"
 	"github.com/milvus-io/milvus/internal/proxy/channelmgr"
 	"github.com/milvus-io/milvus/internal/proxy/metacache"
+	"github.com/milvus-io/milvus/internal/proxy/privilege"
 	"github.com/milvus-io/milvus/internal/proxy/scheduler"
 	"github.com/milvus-io/milvus/internal/proxy/taskmodel"
 	"github.com/milvus-io/milvus/internal/util/dependency"
@@ -2455,7 +2456,7 @@ func Test_GetCompactionPlansDatabaseHeaderRouting(t *testing.T) {
 	}
 }
 
-func Test_GetPersistentSegmentInfoFiltersChangedStates(t *testing.T) {
+func Test_GetPersistentSegmentInfoFallbackFiltersChangedStates(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
 		states []commonpb.SegmentState
@@ -2504,7 +2505,62 @@ func Test_GetPersistentSegmentInfoFiltersChangedStates(t *testing.T) {
 	}
 }
 
-func Test_GetPersistentSegmentInfoPreservesDroppedRaceError(t *testing.T) {
+func Test_GetPersistentSegmentInfoCollectionNotFound(t *testing.T) {
+	cache := NewMockCache(t)
+	cache.EXPECT().GetCollectionID(mock.Anything, "db", "collection").Return(int64(1), nil)
+	coord := mocks.NewMockMixCoordClient(t)
+	coord.EXPECT().GetSegmentsByStates(mock.Anything, mock.Anything).Return(
+		&datapb.GetSegmentsByStatesResponse{Status: merr.Status(merr.WrapErrCollectionNotFound(1))}, nil,
+	)
+	proxy := &Proxy{mixCoord: coord, metaCache: cache}
+	proxy.UpdateStateCode(commonpb.StateCode_Healthy)
+
+	resp, err := proxy.GetPersistentSegmentInfo(context.Background(), &milvuspb.GetPersistentSegmentInfoRequest{
+		DbName: "db", CollectionName: "collection",
+	})
+	require.NoError(t, err)
+	require.ErrorIs(t, merr.Error(resp.GetStatus()), merr.ErrCollectionNotFound)
+	require.Empty(t, resp.GetInfos())
+}
+
+func Test_GetPersistentSegmentInfoUsesInfosOfSelectedSegments(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		states []commonpb.SegmentState
+		infos  []*milvuspb.PersistentSegmentInfo
+		want   []int64
+	}{
+		{"default", nil, []*milvuspb.PersistentSegmentInfo{
+			{SegmentID: 1, State: commonpb.SegmentState_Flushed, NumRows: 10, CompactionFrom: []int64{7, 8}},
+			{SegmentID: 2, State: commonpb.SegmentState_Sealed, NumRows: 20},
+		}, []int64{1, 2}},
+		{"dropped_history", []commonpb.SegmentState{commonpb.SegmentState_Dropped}, []*milvuspb.PersistentSegmentInfo{
+			{SegmentID: 3, State: commonpb.SegmentState_Dropped, NumRows: 30},
+		}, []int64{3}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cache := NewMockCache(t)
+			cache.EXPECT().GetCollectionID(mock.Anything, "db", "collection").Return(int64(1), nil)
+			// No GetSegmentInfo expectation: a lookup by ID after the selection
+			// fails the test. That lookup is what a concurrent drop used to break.
+			coord := mocks.NewMockMixCoordClient(t)
+			coord.EXPECT().GetSegmentsByStates(mock.Anything, mock.Anything).Return(
+				&datapb.GetSegmentsByStatesResponse{Status: merr.Success(), Segments: tc.want, Infos: tc.infos}, nil,
+			)
+			proxy := &Proxy{mixCoord: coord, metaCache: cache}
+			proxy.UpdateStateCode(commonpb.StateCode_Healthy)
+			resp, err := proxy.GetPersistentSegmentInfo(context.Background(), &milvuspb.GetPersistentSegmentInfoRequest{
+				DbName: "db", CollectionName: "collection", States: tc.states,
+			})
+			require.NoError(t, merr.CheckRPCCall(resp, err))
+			require.Equal(t, tc.infos, resp.GetInfos())
+		})
+	}
+}
+
+// An older coordinator returns IDs only, so the proxy looks
+// the details up by ID. That lookup keeps its previous contract.
+func Test_GetPersistentSegmentInfoFallbackPreservesDroppedRaceError(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
 		states []commonpb.SegmentState
@@ -2887,6 +2943,32 @@ func TestHandleIfSearchByPK_RejectsVectorlessCollection(t *testing.T) {
 			assert.ErrorContains(t, err, "collection test_collection has no vector field, search is not supported")
 		})
 	}
+}
+
+func TestHandleIfSearchByPK_InvalidIDLookupCounts(t *testing.T) {
+	metacache.MockWriteSchemaForTest(t)
+	mockey.PatchConvey("PK preflight versus lookup", t, func() {
+		paramtable.Init()
+		cache := NewMockCache(t)
+		cache.EXPECT().GetCollectionInfo(mock.Anything, "default", "test_collection", int64(0)).
+			Return(&collectionInfo{Schema: mustNewSchemaInfo(searchByPKTestSchema(false))}, nil)
+		node := &Proxy{metaCache: cache}
+		reads := 0
+		mockey.Mock((*Proxy).query).To(func(_ *Proxy, _ context.Context, _ *queryTask, _ trace.Span) (*milvuspb.QueryResults, segcore.StorageCost, error) {
+			reads++
+			return searchByPKQueryResult([]int64{1}, []float32{1, 1}, nil), segcore.StorageCost{}, nil
+		}).Build()
+		// Duplicate IDs can be rejected before reading the vector column.
+		_, _, err := handleIfSearchByPKForTest(t.Context(), node, searchByPKRequest([]int64{1, 1}))
+		require.ErrorIs(t, err, merr.ErrParameterInvalid)
+		require.ErrorContains(t, err, "duplicate IDs")
+		require.Zero(t, reads)
+
+		_, _, err = handleIfSearchByPKForTest(t.Context(), node, searchByPKRequest([]int64{1, 999999}))
+		require.ErrorIs(t, err, merr.ErrParameterInvalid)
+		require.ErrorContains(t, err, "missing IDs = [999999]")
+		require.Equal(t, 1, reads)
+	})
 }
 
 // The query pipeline returns rows sorted by primary key ascending, but search
@@ -3959,6 +4041,142 @@ func TestProxy_BatchUpdateManifest(t *testing.T) {
 			assert.NoError(t, err)
 			assert.True(t, merr.Ok(resp))
 		})
+	})
+}
+
+// The privilege check and the collection lookup must use the same database:
+// the request's db_name, or the connection's database when db_name is empty.
+// The request goes through DatabaseInterceptor and the privilege interceptor
+// in production order before it reaches the proxy.
+func TestProxy_BatchUpdateManifestDatabase(t *testing.T) {
+	paramtable.Init()
+	// With alias resolution on, the privilege check resolves the collection
+	// name once, in the database it authorizes against.
+	for key, value := range map[string]string{
+		Params.CommonCfg.AuthorizationEnabled.Key:    "true",
+		Params.ProxyCfg.ResolveAliasForPrivilege.Key: "true",
+	} {
+		previous, err := paramtable.GetBaseTable().Load(key)
+		require.NoError(t, err)
+		require.NoError(t, Params.Save(key, value))
+		t.Cleanup(func() { Params.Save(key, previous) })
+	}
+	// initMetaCache below installs process-wide roles and policies. Drop them
+	// and the cached privilege results when the test ends.
+	privilege.CleanPrivilegeCache()
+	t.Cleanup(privilege.ResetPrivilegeCacheForTest)
+	t.Cleanup(privilege.CleanPrivilegeCache)
+
+	// manifest_alice may insert into db1.col1 only, manifest_bob into default.col1 only.
+	client := &MockMixCoordClientInterface{}
+	client.listPolicy = func(ctx context.Context, in *internalpb.ListPolicyRequest) (*internalpb.ListPolicyResponse, error) {
+		return &internalpb.ListPolicyResponse{
+			Status: merr.Success(),
+			PolicyInfos: []string{
+				funcutil.PolicyForPrivilege("manifest_role_db1", commonpb.ObjectType_Collection.String(), "col1", commonpb.ObjectPrivilege_PrivilegeInsert.String(), "db1"),
+				funcutil.PolicyForPrivilege("manifest_role_default", commonpb.ObjectType_Collection.String(), "col1", commonpb.ObjectPrivilege_PrivilegeInsert.String(), util.DefaultDBName),
+			},
+			UserRoles: []string{
+				funcutil.EncodeUserRoleCache("manifest_alice", "manifest_role_db1"),
+				funcutil.EncodeUserRoleCache("manifest_bob", "manifest_role_default"),
+			},
+		}, nil
+	}
+	_, err := initMetaCache(context.Background(), client)
+	require.NoError(t, err)
+
+	mockey.PatchConvey("TestProxy_BatchUpdateManifestDatabase", t, func() {
+		type dbCollection struct{ db, name string }
+		collectionIDs := map[dbCollection]UniqueID{{util.DefaultDBName, "col1"}: 100, {"db1", "col1"}: 200}
+		var aliasDBs, lookupDBs []string
+		metaCache := &MetaCache{}
+		mockey.Mock((*MetaCache).ResolveCollectionAlias).To(func(m *MetaCache, ctx context.Context, dbName, nameOrAlias string) (string, error) {
+			aliasDBs = append(aliasDBs, dbName)
+			return nameOrAlias, nil
+		}).Build()
+		mockey.Mock((*MetaCache).GetCollectionID).To(func(m *MetaCache, ctx context.Context, dbName, collectionName string) (UniqueID, error) {
+			lookupDBs = append(lookupDBs, dbName)
+			if dbName == "" {
+				// RootCoord resolves an empty database name to the default database.
+				dbName = util.DefaultDBName
+			}
+			id, ok := collectionIDs[dbCollection{dbName, collectionName}]
+			if !ok {
+				return 0, merr.WrapErrCollectionNotFound(collectionName)
+			}
+			return id, nil
+		}).Build()
+		mockey.Mock((*MetaCache).RemoveDatabase).To(func(m *MetaCache, ctx context.Context, dbName string) {}).Build()
+
+		mockey.Mock(paramtable.Init).Return().Build()
+		mockey.Mock((*paramtable.ComponentParam).Save).Return().Build()
+
+		node := createTestProxy()
+		node.setMetaCache(metaCache)
+		defer node.sched.Close()
+
+		var sentCollectionIDs []int64
+		node.mixCoord = &grpcmixcoordclient.Client{}
+		mockey.Mock((*grpcmixcoordclient.Client).BatchUpdateManifest).To(func(c *grpcmixcoordclient.Client, ctx context.Context, req *datapb.BatchUpdateManifestRequest, opts ...grpc.CallOption) (*commonpb.Status, error) {
+			sentCollectionIDs = append(sentCollectionIDs, req.GetCollectionId())
+			return merr.Success(), nil
+		}).Build()
+
+		databaseInterceptor := DatabaseInterceptor()
+		privilegeInterceptor := UnaryServerInterceptor(PrivilegeInterceptorWithMetaCache(func() Cache { return metaCache }))
+		info := &grpc.UnaryServerInfo{FullMethod: "/milvus.proto.milvus.MilvusService/BatchUpdateManifest"}
+		call := func(ctx context.Context, req *milvuspb.BatchUpdateManifestRequest) (any, error) {
+			return databaseInterceptor(ctx, req, info, func(ctx context.Context, req any) (any, error) {
+				return privilegeInterceptor(ctx, req, info, func(ctx context.Context, req any) (any, error) {
+					return node.BatchUpdateManifest(ctx, req.(*milvuspb.BatchUpdateManifestRequest))
+				})
+			})
+		}
+
+		for _, tc := range []struct {
+			name, user, header, body string
+			// db is the database the request is authorized against and, when
+			// allowed, the database its collection is resolved in.
+			db      string
+			allowed bool
+		}{
+			{"db_from_header", "manifest_alice", "db1", "", "db1", true},
+			{"db_from_header_denied", "manifest_bob", "db1", "", "db1", false},
+			{"body_overrides_header", "manifest_bob", "db1", util.DefaultDBName, util.DefaultDBName, true},
+			{"body_overrides_header_denied", "manifest_alice", "db1", util.DefaultDBName, util.DefaultDBName, false},
+			{"body_overrides_default_header", "manifest_alice", util.DefaultDBName, "db1", "db1", true},
+			{"body_overrides_default_header_denied", "manifest_bob", util.DefaultDBName, "db1", "db1", false},
+			{"header_and_body_agree", "manifest_alice", "db1", "db1", "db1", true},
+			{"db_from_body", "manifest_alice", "", "db1", "db1", true},
+			{"db_from_body_denied", "manifest_bob", "", "db1", "db1", false},
+			{"no_database", "manifest_bob", "", "", util.DefaultDBName, true},
+			{"no_database_denied", "manifest_alice", "", "", util.DefaultDBName, false},
+		} {
+			aliasDBs, lookupDBs, sentCollectionIDs = nil, nil, nil
+			ctx := GetContext(context.Background(), tc.user+":pwd")
+			if tc.header != "" {
+				ctx = GetContextWithDB(context.Background(), tc.user+":pwd", tc.header)
+			}
+			resp, err := call(ctx, &milvuspb.BatchUpdateManifestRequest{
+				DbName:         tc.body,
+				CollectionName: "col1",
+				Items:          []*milvuspb.BatchUpdateManifestItem{{SegmentId: 1, ManifestVersion: 10}},
+			})
+
+			assert.Equal(t, []string{tc.db}, aliasDBs, tc.name)
+			if !tc.allowed {
+				assert.ErrorContains(t, err, fmt.Sprintf("PrivilegeInsert: permission deny to %s in the `%s` database", tc.user, tc.db), tc.name)
+				assert.Empty(t, lookupDBs, tc.name)
+				assert.Empty(t, sentCollectionIDs, tc.name)
+				continue
+			}
+			if !assert.NoError(t, err, tc.name) {
+				continue
+			}
+			assert.True(t, merr.Ok(resp.(*commonpb.Status)), tc.name)
+			assert.Equal(t, []string{tc.db}, lookupDBs, tc.name)
+			assert.Equal(t, []int64{collectionIDs[dbCollection{tc.db, "col1"}]}, sentCollectionIDs, tc.name)
+		}
 	})
 }
 

@@ -299,6 +299,9 @@ class PhyBinaryRangeFilterExpr : public SegmentExpr {
                exec_path_ == ExprExecPath::RawData && SupportOffsetInput();
     }
 
+    std::optional<ExprIndexRequirement>
+    GetIndexRequirement() const override;
+
     void
     DetermineExecPath() override;
 

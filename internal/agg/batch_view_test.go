@@ -203,6 +203,6 @@ func TestAggregationProjectionQuota(t *testing.T) {
 	require.NoError(t, err)
 	m.maxOutputSize = 19
 	retained := &FinalAggregationResult{stateInputs: map[int]retainedColumn{0: percentileColumn{nil}}}
-	_, err = m.FinalizeBatch(t.Context(), retained, nil)
+	_, err = finalizeAll(t.Context(), m, retained, nil)
 	require.ErrorContains(t, err, "maxOutputSize")
 }

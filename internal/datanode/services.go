@@ -25,6 +25,7 @@ import (
 	"net/url"
 	"strings"
 
+	"github.com/pingcap/failpoint"
 	"golang.org/x/time/rate"
 	"google.golang.org/protobuf/proto"
 
@@ -43,6 +44,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/fileresource"
 	"github.com/milvus-io/milvus/internal/util/hookutil"
 	"github.com/milvus-io/milvus/internal/util/importutilv2"
+	"github.com/milvus-io/milvus/internal/util/pklookupfixture"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -1145,6 +1147,12 @@ func (node *DataNode) QueryTask(ctx context.Context, request *workerpb.QueryTask
 			}
 			return wrapQueryTaskResult(resp, resProperties)
 		}
+		failpoint.Inject("holdPKLookupResult", func() {
+			// Mask both the envelope and the payload, leaving the real result intact.
+			if info.State == commonpb.IndexState_Finished && len(info.FileKeys) > 0 && pklookupfixture.Worker.Hold(clusterID, taskID) {
+				info = &index.IndexTaskInfo{State: commonpb.IndexState_InProgress}
+			}
+		})
 		resProperties.AppendTaskState(taskcommon.State(info.State))
 		resProperties.AppendReason(info.FailReason)
 		resProperties.AppendCostTime(info.CostTimeMs)

@@ -322,6 +322,14 @@ TEST_F(TypedJsonExpressionTest, NumericStepsBypassLegacyIndexes) {
               is_index ? std::vector<int>{0} : std::vector<int>{1},
               is_index ? std::vector<int>{0, 2} : std::vector<int>{1},
               indexed.get());
+        auto exists =
+            Parse("exists_expr { info { " + Column("a", is_index) + " } }");
+        EXPECT_FALSE(
+            test::CanExprExecuteAllAtOnce(exists, indexed.get(), rows_.size()));
+        Check(exists,
+              is_index ? std::vector<int>{0, 2} : std::vector<int>{1},
+              {0, 1, 2, 3, 4, 5, 6, 7, 8},
+              indexed.get());
     }
 }
 
@@ -354,6 +362,23 @@ TEST_F(TypedJsonExpressionTest, NonNumericKeysRetainLegacyIndex) {
     EXPECT_FALSE(bits[1]);
     EXPECT_TRUE(valid[0]);
     EXPECT_TRUE(valid[1]);
+
+    auto exists = Parse(
+        "exists_expr { info { field_id: " + std::to_string(field_id_.get()) +
+        " data_type: JSON access_path { steps { object_key: \"safe\" } steps { "
+        "object_key: \"value\" } } } }");
+    EXPECT_TRUE(
+        test::CanExprExecuteAllAtOnce(exists, indexed.get(), rows.size()));
+    auto exists_result =
+        test::EvalExprInBatches(exists, indexed.get(), rows.size());
+    TargetBitmapView exists_bits(exists_result.result->GetRawData(),
+                                 rows.size());
+    TargetBitmapView exists_valid(exists_result.result->GetValidRawData(),
+                                  rows.size());
+    for (size_t i = 0; i < rows.size(); ++i) {
+        EXPECT_TRUE(exists_bits[i]);
+        EXPECT_TRUE(exists_valid[i]);
+    }
 }
 
 TEST_F(TypedJsonExpressionTest, RejectUnsupportedTypedOperators) {

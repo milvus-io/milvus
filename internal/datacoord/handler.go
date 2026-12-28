@@ -278,13 +278,10 @@ func (h *ServerHandler) GetCurrentSegmentsView(ctx context.Context, channel meta
 		levelZeroIDs = make(typeutil.UniqueSet)
 	)
 
-	// cannot use GetSegmentsByChannel since dropped segments are needed here
-	segments := h.s.meta.GetRealSegmentsForChannel(channel.GetName())
-
-	// R10: staged (invisible) members of uncommitted groups are excluded from the
-	// segments view — they are unpublished by construction and must not leak
-	// into growingIDs.
-	unpublished := h.s.meta.UnpublishedSegmentMembers(ctx, channel.GetCollectionID())
+	// Dropped segments are needed here. R10: staged (invisible) members of
+	// uncommitted groups are left out — they are unpublished by construction
+	// and must not leak into growingIDs.
+	segments := h.s.meta.PublishedSegmentsForChannel(channel.GetCollectionID(), channel.GetName())
 
 	validSegmentInfos := make(map[int64]*meta.SegmentInfo)
 	for _, s := range segments {
@@ -305,10 +302,6 @@ func (h *ServerHandler) GetCurrentSegmentsView(ctx context.Context, channel meta
 		if !committed && s.GetStartPosition() == nil && s.GetDmlPosition() == nil && len(s.GetBinlogs()) == 0 {
 			continue
 		}
-		if unpublished.Contain(s.GetID()) {
-			continue
-		}
-
 		validSegmentInfos[s.GetID()] = s
 		switch {
 		case s.GetState() == commonpb.SegmentState_Dropped:
@@ -343,6 +336,7 @@ func (h *ServerHandler) GetCurrentSegmentsView(ctx context.Context, channel meta
 		DroppedSegmentIDs:   droppedIDs.Collect(),
 		L0SegmentIDs:        levelZeroIDs.Collect(),
 		ImportingSegmentIDs: importingIDs.Collect(),
+		Segments:            validSegmentInfos,
 	}
 }
 

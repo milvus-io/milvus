@@ -261,15 +261,20 @@ func AssignSegments(job ImportJob, task ImportTask, alloc allocator.Allocator, m
 		return nil, err
 	}
 
-	// merge hashed sizes
+	// merge hashed sizes and rows
 	hashedDataSize := make(map[string]map[int64]int64) // vchannel->(partitionID->size)
+	hashedRows := make(map[string]map[int64]int64)     // vchannel->(partitionID->rows)
 	for _, fileStats := range task.GetFileStats() {
 		for vchannel, partStats := range fileStats.GetHashedStats() {
 			if hashedDataSize[vchannel] == nil {
 				hashedDataSize[vchannel] = make(map[int64]int64)
+				hashedRows[vchannel] = make(map[int64]int64)
 			}
 			for partitionID, size := range partStats.GetPartitionDataSize() {
 				hashedDataSize[vchannel][partitionID] += size
+			}
+			for partitionID, rows := range partStats.GetPartitionRows() {
+				hashedRows[vchannel][partitionID] += rows
 			}
 		}
 	}
@@ -282,12 +287,19 @@ func AssignSegments(job ImportJob, task ImportTask, alloc allocator.Allocator, m
 
 	storageVersion := importStorageVersion(isL0Import)
 
+	// The row cap does not apply to L0 segments.
+	maxRows := int64(0)
+	if !isL0Import {
+		maxRows = policy.GetSegmentMaxRows()
+	}
+
 	// alloc new segments
 	segments := make([]int64, 0)
 	addSegment := func(vchannel string, partitionID int64, size int64) error {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		for size > 0 {
+		count := importSegmentCount(size, hashedRows[vchannel][partitionID], segmentMaxSize, maxRows)
+		for ; count > 0; count-- {
 			segmentInfo, err := AllocImportSegment(ctx, alloc, mt,
 				task.GetJobID(), task.GetTaskID(), task.GetCollectionID(),
 				partitionID, vchannel, job.GetDataTs(), segmentLevel, storageVersion, job.GetSchema().GetVersion())
@@ -295,7 +307,6 @@ func AssignSegments(job ImportJob, task ImportTask, alloc allocator.Allocator, m
 				return err
 			}
 			segments = append(segments, segmentInfo.GetID())
-			size -= segmentMaxSize
 		}
 		return nil
 	}
@@ -327,6 +338,30 @@ func AssignSegments(job ImportJob, task ImportTask, alloc allocator.Allocator, m
 		}
 	}
 	return segments, nil
+}
+
+// importSegmentCount returns how many segments an import task preallocates for
+// the data it writes to one partition of one vchannel: enough to hold size
+// bytes at segmentMaxSize bytes each, and enough to hold rows rows at maxRows
+// rows each when a row cap applies (maxRows > 0).
+//
+// The two counts are taken separately because segmentMaxSize and size are
+// different measurements. CapSegmentMaxSizeByRows derives segmentMaxSize from
+// the memory size of the decoded columns, which includes the validity bitmap
+// and the offset mapping of nullable columns, while size sums the row sizes,
+// which do not. The same rows therefore count for fewer bytes in size, and the
+// byte count alone can preallocate too few segments to keep each of them
+// within the row cap. The DataNode spreads the rows evenly over the
+// preallocated segments, so their number decides how many rows each one gets.
+func importSegmentCount(size, rows, segmentMaxSize, maxRows int64) int64 {
+	count := int64(0)
+	if size > 0 {
+		count = (size-1)/max(segmentMaxSize, 1) + 1
+	}
+	if maxRows > 0 && rows > 0 {
+		count = max(count, (rows-1)/maxRows+1)
+	}
+	return count
 }
 
 func AllocImportSegment(ctx context.Context,

@@ -28,7 +28,6 @@
 #include "common/type_c.h"
 #include "index/contracts/query/IIndexReaderBase.h"
 #include "index/contracts/query/ReaderCaps.h"
-#include "pb/index_coord.pb.h"
 #include "segcore/indexing/IndexInventory.h"
 #include "storage/Types.h"
 
@@ -48,9 +47,9 @@ struct LoadIndexInfo {
     int64_t index_id;
     int64_t index_build_id;
     int64_t index_version;
+    // 0 == INDEX_STORE_PATH_VERSION_BUILD_ROOTED (checked via static_assert in DiskFileManagerImpl.cpp)
     proto::index::IndexStorePathVersion index_store_path_version{
-        proto::index::IndexStorePathVersion::
-            INDEX_STORE_PATH_VERSION_BUILD_ROOTED};
+        static_cast<proto::index::IndexStorePathVersion>(0)};
     std::map<std::string, std::string> index_params;
     std::vector<std::string> index_files;
     index::IndexPtr index;

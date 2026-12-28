@@ -30,7 +30,9 @@ func (s *Server) ReadQuotaSnapshot(ctx context.Context, full bool) (*metricsinfo
 	if err := merr.CheckHealthy(s.GetStateCode()); err != nil {
 		return nil, err
 	}
-	return s.meta.ReadQuotaSnapshot(full), nil
+	snapshot := s.meta.ReadQuotaSnapshot(full)
+	snapshot.IndexInfo = s.getIndexInfo()
+	return snapshot, nil
 }
 
 func (s *Server) AcknowledgeQuotaSnapshot(snapshot *metricsinfo.QuotaSnapshot) {

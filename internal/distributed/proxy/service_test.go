@@ -38,6 +38,7 @@ import (
 	"github.com/cockroachdb/errors"
 	"github.com/gin-gonic/gin"
 	"github.com/klauspost/compress/zstd"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
@@ -48,6 +49,7 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/stats"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/federpb"
@@ -64,9 +66,11 @@ import (
 	"github.com/milvus-io/milvus/internal/types"
 	"github.com/milvus-io/milvus/internal/util/hookutil"
 	milvusmock "github.com/milvus-io/milvus/internal/util/mock"
+	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/util"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metricsinfo"
 	"github.com/milvus-io/milvus/pkg/v3/util/netutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -77,6 +81,31 @@ func TestMain(m *testing.M) {
 	paramtable.Init()
 	code := m.Run()
 	os.Exit(code)
+}
+
+func TestPublicUpdateBlockedUntilConsumersReady(t *testing.T) {
+	gate := &paramtable.Get().ProxyCfg.PKUpdateEnabled
+	const method = milvuspb.MilvusService_Update_FullMethodName
+	handler := metrics.NewGRPCSizeStatsHandler().WithInboundRecord(method)
+	inbound := metrics.ProxyReceiveBytes.WithLabelValues(paramtable.GetStringNodeID(), metrics.UpdateLabel, "", "")
+	// A server without a Proxy backend also verifies that the RPC never dispatches.
+	server := &Server{}
+	for _, enabled := range []string{"false", "true"} {
+		t.Run(enabled, func(t *testing.T) {
+			old := gate.SwapTempValue(enabled)
+			defer gate.SwapTempValue(old)
+			before := testutil.ToFloat64(inbound)
+			ctx := handler.TagRPC(t.Context(), &stats.RPCTagInfo{FullMethodName: method})
+			handler.HandleRPC(ctx, &stats.InPayload{Length: 42})
+			result, err := server.Update(ctx, &milvuspb.UpdateRequest{DbName: "db", CollectionName: "users"})
+			handler.HandleRPC(ctx, &stats.OutPayload{})
+			require.Equal(t, before+42, testutil.ToFloat64(inbound))
+			require.NoError(t, err)
+			require.ErrorIs(t, merr.Error(result.GetStatus()), merr.ErrServiceUnimplemented)
+			require.False(t, result.GetAcknowledged())
+			require.Zero(t, result.GetUpdateCnt())
+		})
+	}
 }
 
 // /////////////////////////////////////////////////////////////////////////////////////////////////////////////////////

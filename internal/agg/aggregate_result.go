@@ -2,7 +2,9 @@ package agg
 
 import (
 	"context"
+	"slices"
 
+	"github.com/samber/lo"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
@@ -14,12 +16,17 @@ import (
 // AggregateRescan runs operator-provided follow-up physical plans on retained views.
 type AggregateRescan func(context.Context, []*planpb.Aggregate) (*FinalAggregationResult, error)
 
+// RowSelector ranks rows by their sort keys and returns the indices of the first
+// topK rows in rank order. Without keys, it keeps the order of the rows.
+type RowSelector func(ctx context.Context, keys []*schemapb.FieldData, topK int64) ([]int, error)
+
 type retainedColumn interface {
 	size() int
 	selectRows([]int) retainedColumn
 }
 
 type deferredAggregate interface {
+	resultKey() any
 	bindDeferred([]aggregateOutputBinding) (batchFinalizer, error)
 }
 
@@ -31,7 +38,7 @@ func bindBatchFinalizer(b []aggregateOutputBinding) (batchFinalizer, error) {
 }
 
 type batchFinalizer interface {
-	FinalizeBatch(context.Context, *FinalAggregationResult, int, int, AggregateRescan) ([]*schemapb.FieldData, error)
+	FinalizeBatch(ctx context.Context, r *FinalAggregationResult, keyCount, rows int, rescan AggregateRescan, requested []int) ([]*schemapb.FieldData, error)
 }
 
 // Reject definite overflows before expansion. Proxy checks the exact response
@@ -43,23 +50,174 @@ func (m *AggregationFieldMap) checkOutputSize(rows int) error {
 	return nil
 }
 
-func (m *AggregationFieldMap) FinalizeBatch(ctx context.Context, result *FinalAggregationResult, rescan AggregateRescan) ([]*schemapb.FieldData, error) {
-	if m.batchFinalizer == nil {
-		return result.fieldDatas, nil
-	}
-	rows, err := result.rowCount()
+// FinalizeOrdered ranks the merged groups of r and returns the output columns of
+// one page, in three stages: evaluateSortKeys, selectPage and finalizeOutputs.
+// order lists the positions of the sort keys.
+//
+// r has the physical layout: [group keys, scalar states], with the batch states
+// kept apart. Between the stages, columns have the logical layout: [group keys,
+// scalar results, batch results]. Batch results are the percentiles. Columns that
+// are not computed yet are nil. Row i of these columns is row i of r.
+//
+// Every column position here is logical. Only logicalColumns uses physical ones.
+func (m *AggregationFieldMap) FinalizeOrdered(ctx context.Context, r *FinalAggregationResult, order []int,
+	limit, offset int64, rescan AggregateRescan, selectRows RowSelector,
+) ([]*schemapb.FieldData, error) {
+	rows, err := r.rowCount()
 	if err != nil {
 		return nil, err
 	}
-	if err = m.checkOutputSize(rows); err != nil {
+	if offset >= int64(rows) {
+		// No group is on the page. An empty result still has typed columns.
+		if r, err = r.SelectRows(nil); err != nil {
+			return nil, err
+		}
+		rows, offset = 0, 0
+	}
+	end := int64(rows)
+	if limit > 0 {
+		end = min(end, offset+limit)
+	}
+	pageRows := int(end - offset)
+	if err := m.checkOutputSize(pageRows); err != nil {
 		return nil, err
 	}
-	return m.batchFinalizer.FinalizeBatch(ctx, result, m.keyCount, rows, rescan)
+
+	evaluated, err := m.evaluateSortKeys(ctx, r, order, rows, pageRows, rescan)
+	if err != nil {
+		return nil, err
+	}
+	indices, err := selectPage(ctx, evaluated, order, offset, end, selectRows)
+	if err != nil {
+		return nil, err
+	}
+	return m.finalizeOutputs(ctx, r, evaluated, indices, rescan)
+}
+
+// evaluateSortKeys returns the logical columns that rank the groups, with one row
+// per group of r. Other batch results wait for the page. If the page returns every
+// group, they are computed here too, so that one candidate scan serves them all.
+// The percentile limit is checked here once for all percentiles, before any scan.
+func (m *AggregationFieldMap) evaluateSortKeys(ctx context.Context, r *FinalAggregationResult, order []int,
+	rows, pageRows int, rescan AggregateRescan,
+) ([]*schemapb.FieldData, error) {
+	var batch []int
+	for i := range m.batchWidth {
+		pos := m.batchStart() + i
+		if pageRows == rows || slices.Contains(order, pos) {
+			batch = append(batch, pos)
+		}
+	}
+	if err := checkPercentileCells(rows, len(batch), pageRows, m.batchWidth-len(batch)); err != nil {
+		return nil, err
+	}
+	return m.logicalColumns(ctx, r, order, batch, rescan)
+}
+
+// selectPage ranks the groups by the sort keys among their logical columns. It
+// returns the row indices of the page [offset, end) in rank order.
+func selectPage(ctx context.Context, evaluated []*schemapb.FieldData, order []int, offset, end int64, selectRows RowSelector) ([]int, error) {
+	keys := make([]*schemapb.FieldData, len(order))
+	for i, pos := range order {
+		keys[i] = evaluated[pos]
+	}
+	indices, err := selectRows(ctx, keys, end)
+	if err != nil {
+		return nil, err
+	}
+	return indices[offset:], nil
+}
+
+// finalizeOutputs returns the output columns for the given rows of r. It computes
+// them from the keys and states of these rows. Batch results that are already
+// evaluated are copied instead, because computing them again could need another
+// candidate scan.
+func (m *AggregationFieldMap) finalizeOutputs(ctx context.Context, r *FinalAggregationResult, evaluated []*schemapb.FieldData,
+	indices []int, rescan AggregateRescan,
+) ([]*schemapb.FieldData, error) {
+	page, err := r.SelectRows(indices)
+	if err != nil {
+		return nil, err
+	}
+	var batch []int
+	for i := range m.batchWidth {
+		pos := m.batchStart() + i
+		if evaluated[pos] == nil {
+			batch = append(batch, pos)
+		}
+	}
+	columns, err := m.logicalColumns(ctx, page, m.resultPositions, batch, rescan)
+	if err != nil {
+		return nil, err
+	}
+	rowIDs := make([]int64, len(indices))
+	for i, row := range indices {
+		rowIDs[i] = int64(row)
+	}
+	for _, pos := range m.resultPositions {
+		if columns[pos] == nil {
+			columns[pos] = typeutil.PrepareFieldData(evaluated[pos], int64(len(indices)), -1)
+			typeutil.AppendFieldDataByColumn(columns[pos], evaluated[pos], rowIDs)
+		}
+	}
+	return m.remap(columns)
+}
+
+// batchStart is the logical position of the first batch result.
+func (m *AggregationFieldMap) batchStart() int { return m.keyCount + len(m.core.outputs) }
+
+// logicalColumns maps the physical columns of r to the logical layout. It returns
+// the group keys, the scalar results listed in positions and the batch results
+// listed in batch. Both lists hold logical positions. The other columns are nil.
+func (m *AggregationFieldMap) logicalColumns(ctx context.Context, r *FinalAggregationResult, positions, batch []int, rescan AggregateRescan) ([]*schemapb.FieldData, error) {
+	batchStart := m.batchStart()
+	columns := make([]*schemapb.FieldData, batchStart+m.batchWidth)
+	copy(columns, r.fieldDatas[:m.keyCount])
+	if len(batch) > 0 {
+		rows, err := r.rowCount()
+		if err != nil {
+			return nil, err
+		}
+		requested := lo.Map(batch, func(pos, _ int) int { return pos - batchStart })
+		results, err := m.batchFinalizer.FinalizeBatch(ctx, r, m.keyCount, rows, rescan, requested)
+		if err != nil {
+			return nil, err
+		}
+		copy(columns[batchStart:], results)
+	}
+	states := BatchView{columns: r.fieldDatas[m.keyCount:]}
+	for _, pos := range positions {
+		if columns[pos] != nil || pos >= batchStart {
+			continue
+		}
+		b := m.core.outputs[pos-m.keyCount]
+		result, err := b.operator.Finalize(states.project(b.columns))
+		if err != nil {
+			return nil, err
+		}
+		columns[pos] = result
+	}
+	return columns, nil
 }
 
 // ReduceForFinal retains opaque batch states alongside ordinary state columns.
 // The same grouping and merge loop is used at intermediate and final stages.
 func (reducer *GroupAggReducer) ReduceForFinal(ctx context.Context, results []*PartialAggregationResult) (*FinalAggregationResult, error) {
+	layout, err := reducer.layout()
+	if err != nil {
+		return nil, err
+	}
+	if !layout.retainAll {
+		// Merge returns a single partial as it is instead of grouping it again.
+		// An empty result continues below, which builds the typed columns.
+		merged, err := reducer.Merge(ctx, results)
+		if err != nil {
+			return nil, err
+		}
+		if !merged.IsEmpty() {
+			return &FinalAggregationResult{fieldDatas: merged.fieldDatas, allRetrieveCount: merged.allRetrieveCount}, nil
+		}
+	}
 	buffer := reducer.NewBuffer()
 	if err := buffer.Merge(ctx, results); err != nil {
 		return nil, err
@@ -144,10 +302,6 @@ func (result *FinalAggregationResult) rowCount() (int, error) {
 	return rowCount, nil
 }
 
-func (result *FinalAggregationResult) GetRowCount() (int, error) {
-	return result.rowCount()
-}
-
 func (result *FinalAggregationResult) SelectRows(indices []int) (*FinalAggregationResult, error) {
 	rowCount, err := result.rowCount()
 	if err != nil {
@@ -227,21 +381,20 @@ func (reducer *GroupAggReducer) ReduceAndFinalize(ctx context.Context, results [
 	return m.Finalize(result.fieldDatas)
 }
 
-// Finalize consumes already grouped columns after sorting, slicing or batch
-// finalization. Only scalar partials are projected into the logical Core.
+// Finalize maps the physical columns of grouped rows, after any sorting or
+// slicing, to the visible outputs. Batch results need FinalizeOrdered.
 func (m *AggregationFieldMap) Finalize(cols []*schemapb.FieldData) ([]*schemapb.FieldData, error) {
 	if m == nil || m.core == nil {
 		return nil, merr.WrapErrServiceInternalMsg("missing aggregate output plan")
 	}
-	end := m.keyCount + m.core.width
-	if end+m.batchWidth != len(cols) {
-		return nil, merr.WrapErrServiceInternalMsg("unexpected aggregate state column count %d, expected %d", len(cols), end+m.batchWidth)
+	if want := m.keyCount + m.core.width; want != len(cols) {
+		return nil, merr.WrapErrServiceInternalMsg("unexpected aggregate state column count %d, expected %d", len(cols), want)
 	}
 	if m.core.width == 0 {
 		return m.remap(cols)
 	}
 	rows := -1
-	for i, field := range cols[m.keyCount:end] {
+	for i, field := range cols[m.keyCount:] {
 		n, err := fieldDataRowCount(field)
 		if err != nil {
 			return nil, err
@@ -255,22 +408,21 @@ func (m *AggregationFieldMap) Finalize(cols []*schemapb.FieldData) ([]*schemapb.
 	if err := m.checkOutputSize(rows); err != nil {
 		return nil, err
 	}
-	results, err := m.core.finalize(cols[m.keyCount:end])
+	results, err := m.core.finalize(cols[m.keyCount:])
 	if err != nil {
 		return nil, err
 	}
-	fields := make([]*schemapb.FieldData, 0, m.keyCount+len(results)+m.batchWidth)
+	fields := make([]*schemapb.FieldData, 0, m.keyCount+len(results))
 	fields = append(fields, cols[:m.keyCount]...)
-	fields = append(fields, results...)
-	fields = append(fields, cols[end:]...)
-	return m.remap(fields)
+	return m.remap(append(fields, results...))
 }
 
+// remap picks the visible outputs from the logical columns and names them.
 func (m *AggregationFieldMap) remap(fields []*schemapb.FieldData) ([]*schemapb.FieldData, error) {
 	out := make([]*schemapb.FieldData, m.Count())
 	for i, idx := range m.resultPositions {
 		if idx < 0 || idx >= len(fields) || fields[idx] == nil {
-			return nil, merr.WrapErrServiceInternalMsg("output field %s has invalid state column %d", m.NameAt(i), idx)
+			return nil, merr.WrapErrServiceInternalMsg("output field %s has no result at logical position %d", m.NameAt(i), idx)
 		}
 		out[i] = fieldEnvelope(fields[idx], m.NameAt(i))
 	}
