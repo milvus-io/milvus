@@ -1634,7 +1634,7 @@ func TestLoadPointersCached(t *testing.T) {
 	require.NotNil(t, res[0].Pointer)
 	assert.EqualValues(t, 1, res[0].Pointer.GetVersion())
 	// Another coordinator advances the manifest to v2, then store.Read fails transiently.
-	_, err = m3.CommitFlush(ctx, flush(2, 40, 40))
+	_, err = m3.CommitFlush(ctx, flush(1, 40, 40))
 	require.NoError(t, err)
 	store.ReadErr = errors.New("transient object store read error")
 	_, err = standby.Current(ctx, target, 2)
