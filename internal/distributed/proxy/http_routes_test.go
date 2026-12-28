@@ -47,7 +47,7 @@ func TestMetricsPortV1Registration(t *testing.T) {
 	legacyEngine := gin.New()
 	httpserver.NewHandlers(&proxy.Proxy{}).RegisterRoutesTo(legacyEngine.Group(apiPathPrefix))
 	legacyRoutes := legacyEngine.Routes()
-	require.Len(t, legacyRoutes, 47)
+	require.Len(t, legacyRoutes, 46)
 	var consoleRoutes gin.RoutesInfo
 	for _, setting := range []string{"default", "true", "false"} {
 		t.Run(setting, func(t *testing.T) {

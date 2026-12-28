@@ -98,11 +98,11 @@ func TestProxy_Upsert_ReportValue(t *testing.T) {
 			cache.EXPECT().GetCollectionSchema(mock.Anything, dbName, "collection").Return(nil, nil).Twice()
 			node := &Proxy{
 				metaCache: cache,
-				sched:     &scheduler.TaskScheduler{DmQueue: &scheduler.DmTaskQueue{}},
+				sched:     &scheduler.TaskScheduler{DmQueue: &scheduler.DmTaskQueue{BaseTaskQueue: &scheduler.BaseTaskQueue{}}},
 			}
 			node.UpdateStateCode(commonpb.StateCode_Healthy)
 
-			enqueue := mockey.Mock((*scheduler.DmTaskQueue).Enqueue).To(func(_ *scheduler.DmTaskQueue, queued taskmodel.Task) error {
+			enqueue := mockey.Mock((*scheduler.BaseTaskQueue).Enqueue).To(func(_ *scheduler.BaseTaskQueue, queued taskmodel.Task) error {
 				if tc.enqueueErr != nil {
 					return tc.enqueueErr
 				}
@@ -123,6 +123,9 @@ func TestProxy_Upsert_ReportValue(t *testing.T) {
 			labels := []string{paramtable.GetStringNodeID(), hookutil.OpTypeUpsert, dbName, GetCurUserFromContextOrDefault(ctx)}
 			counter := metrics.ProxyReportValue.WithLabelValues(labels...)
 			t.Cleanup(func() { metrics.ProxyReportValue.DeleteLabelValues(labels...) })
+			writeLabels := labels[:3]
+			writeCounter := metrics.ProxyWriteUsageBytes.WithLabelValues(writeLabels...)
+			t.Cleanup(func() { metrics.ProxyWriteUsageBytes.DeleteLabelValues(writeLabels...) })
 			before := testutil.ToFloat64(counter)
 			for i := 0; i < 2; i++ {
 				previous := testutil.ToFloat64(counter)
@@ -144,8 +147,70 @@ func TestProxy_Upsert_ReportValue(t *testing.T) {
 				info := reporter.last.(map[string]any)
 				require.EqualValues(t, 24, info[hookutil.WriteBytesKey])
 				require.NotContains(t, info, hookutil.BytesKey)
+				require.EqualValues(t, 48, testutil.ToFloat64(writeCounter))
+			} else {
+				require.Zero(t, testutil.ToFloat64(writeCounter))
 			}
 			require.Equal(t, tc.wantIncrease, testutil.ToFloat64(counter)-before)
 		})
 	}
+}
+
+func TestProxyUpsertCancelWhileExecuteBlockedNoDataRace(t *testing.T) {
+	paramtable.Init()
+	dbName := t.Name()
+	cache := NewMockCache(t)
+	cache.EXPECT().GetCollectionSchema(mock.Anything, dbName, "collection").Return(nil, nil).Once()
+	node := &Proxy{
+		metaCache: cache,
+		sched:     &scheduler.TaskScheduler{DmQueue: &scheduler.DmTaskQueue{BaseTaskQueue: &scheduler.BaseTaskQueue{}}},
+	}
+	node.UpdateStateCode(commonpb.StateCode_Healthy)
+
+	workerStarted := make(chan struct{})
+	releaseWorker := make(chan struct{})
+	workerDone := make(chan struct{})
+
+	enqueue := mockey.Mock((*scheduler.BaseTaskQueue).Enqueue).To(func(_ *scheduler.BaseTaskQueue, queued taskmodel.Task) error {
+		go func() {
+			defer close(workerDone)
+			execErr := queued.Execute(context.Background())
+			queued.Notify(execErr)
+		}()
+		return nil
+	}).Build()
+	t.Cleanup(func() { enqueue.UnPatch() })
+
+	upsertMsg := mockey.Mock((*upsertTask).UpsertMsg).Return(&msgstream.UpsertMsg{
+		InsertMsg: &msgstream.InsertMsg{},
+		DeleteMsg: &msgstream.DeleteMsg{},
+	}).Build()
+	t.Cleanup(func() { upsertMsg.UnPatch() })
+
+	execPatch := mockey.Mock(hookutil.IsClusterEncryptionEnabled).To(func() bool {
+		close(workerStarted)
+		<-releaseWorker
+		return false
+	}).Build()
+	t.Cleanup(func() { execPatch.UnPatch() })
+
+	ctx, cancel := context.WithCancel(context.Background())
+	rpcDone := make(chan *milvuspb.MutationResult, 1)
+	go func() {
+		res, err := node.Upsert(ctx, &milvuspb.UpsertRequest{
+			DbName: dbName, CollectionName: "collection", NumRows: 2, PartialUpdate: true,
+		})
+		require.NoError(t, err)
+		rpcDone <- res
+	}()
+
+	<-workerStarted
+	cancel()
+	res := <-rpcDone
+	require.False(t, merr.Ok(res.GetStatus()))
+	require.Contains(t, res.GetStatus().GetReason(), context.Canceled.Error())
+	require.Equal(t, []uint32{0, 1}, res.GetErrIndex())
+
+	close(releaseWorker)
+	<-workerDone
 }

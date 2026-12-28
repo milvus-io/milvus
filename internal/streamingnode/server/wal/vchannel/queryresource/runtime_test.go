@@ -232,16 +232,48 @@ func TestPrepareQueryViewStreamingVersion(t *testing.T) {
 	defer runtime.Close()
 	require.NoError(t, (*QueryRuntime)(nil).PrepareQueryView(t.Context()))
 	require.ErrorIs(t, runtime.PrepareQueryViewForVersion(t.Context(), 42), context.Canceled)
-	var versions []int64
+	var events []walview.VChannelResourceEvent
+	var observe func(*QueryRuntime, context.Context, walview.VChannelResourceEvent) bool
+	locked := false
+	patch := mockey.Mock((*QueryRuntime).ObserveEvent).Origin(&observe).To(func(r *QueryRuntime, ctx context.Context, e walview.VChannelResourceEvent) bool {
+		if e.SealedVersionCovered != nil || e.Barrier != nil {
+			require.True(t, locked)
+		}
+		events = append(events, e)
+		return observe(r, ctx, e)
+	}).Build()
+	defer patch.UnPatch()
 	view := testWALView(1, "ch", qviews.DataVersion{})
-	view.SyncShardAssignments = func(_ context.Context, version int64, _ func(walview.VChannelResourceEvent) bool) error {
-		versions = append(versions, version)
+	view.WithResourceEventLock = func(fn func()) {
+		locked = true
+		fn()
+		locked = false
+	}
+	view.SyncShardAssignments = func(_ context.Context, version int64, enqueue func(walview.VChannelResourceEvent) bool) error {
+		switch version {
+		case 43:
+			return context.DeadlineExceeded
+		case 44:
+			return nil // Already synced, but cancellation will reject the coverage event.
+		}
+		require.True(t, enqueue(walview.VChannelResourceEvent{SegmentSealed: &walview.SegmentSealedEvent{SegmentID: version + 1}}))
 		return nil
 	}
 	require.NoError(t, runtime.Initialize(t.Context(), view))
 	require.NoError(t, runtime.PrepareQueryView(t.Context()))
 	require.NoError(t, runtime.PrepareQueryViewForVersion(t.Context(), 42))
-	require.Equal(t, []int64{0, 42}, versions)
+	require.ErrorIs(t, runtime.PrepareQueryViewForVersion(t.Context(), 43), context.DeadlineExceeded)
+	require.Len(t, events, 6)
+	for i, version := range []int64{0, 42} {
+		require.Equal(t, version+1, events[3*i].SegmentSealed.SegmentID)
+		require.Equal(t, version, events[3*i+1].SealedVersionCovered.StreamingVersion)
+		require.NotNil(t, events[3*i+2].Barrier)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	require.ErrorIs(t, runtime.PrepareQueryViewForVersion(ctx, 44), context.Canceled)
+	require.Len(t, events, 7, "a rejected coverage event must not be followed by a barrier")
+	require.EqualValues(t, 44, events[6].SealedVersionCovered.StreamingVersion)
 }
 
 func TestQueryRuntimeCancelBlockedObserver(t *testing.T) {

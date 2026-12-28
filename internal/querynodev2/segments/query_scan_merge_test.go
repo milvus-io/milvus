@@ -28,7 +28,6 @@ import (
 	"github.com/apache/arrow/go/v17/arrow"
 	"github.com/apache/arrow/go/v17/arrow/array"
 	"github.com/apache/arrow/go/v17/arrow/memory"
-	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 
@@ -38,8 +37,8 @@ import (
 	"github.com/milvus-io/milvus/internal/util/function/chain/types"
 	"github.com/milvus-io/milvus/internal/util/queryutil"
 	"github.com/milvus-io/milvus/internal/util/reduce"
-	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/segcorepb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -469,27 +468,17 @@ func TestQueryScanOutputEstimateBeforeMaterialization(t *testing.T) {
 	check := func(t *testing.T, selected *queryScanMergeResult, limit, expectedBudget int64) {
 		t.Helper()
 		require.NoError(t, params.Save(params.QuotaConfig.MaxOutputSize.Key, strconv.FormatInt(limit, 10)))
-		calls := 0
-		patch := mockey.Mock(fetchFieldsAsRecord).To(func(_ context.Context, _ []Segment, _ *segcore.RetrievePlan, merged *MergedResultWithOffsets, budget int64) (arrow.Record, error) {
-			calls++
-			require.Equal(t, selected.Selections, merged.Selections)
-			require.Equal(t, expectedBudget, budget)
-			return nil, context.Canceled
-		}).Build()
-		defer patch.UnPatch()
-		result, err := materializeQueryFrame(context.Background(), nil, nil, selected, nil)
-		require.Nil(t, result)
+		budget, err := queryFrameBudget(selected)
 		if expectedBudget < 0 {
 			require.ErrorIs(t, err, merr.ErrParameterInvalid)
 			require.Equal(t, merr.InputError, merr.GetErrorType(err))
-			require.Zero(t, calls)
 		} else {
-			require.ErrorIs(t, err, context.Canceled)
-			require.Equal(t, 1, calls)
+			require.NoError(t, err)
+			require.Equal(t, expectedBudget, budget)
 		}
 	}
 	computedSize := int64(selected.Frame.Column("matches").Chunk(0).Data().SizeInBytes())
-	t.Run("remaining budget and merged selections reach native reader", func(t *testing.T) {
+	t.Run("remaining budget for ordinary fields", func(t *testing.T) {
 		check(t, selected, computedSize+123, 123)
 	})
 	t.Run("exact computed budget leaves zero for ordinary fields", func(t *testing.T) {
@@ -801,4 +790,43 @@ func TestQueryScanElementModeValidation(t *testing.T) {
 		}
 		base.Release()
 	}
+}
+
+func TestQueryScanReduceOutputBoundaries(t *testing.T) {
+	pool := memory.NewCheckedAllocator(memory.DefaultAllocator)
+	defer pool.AssertSize(t, 0)
+	record := scanIdentityRecord(pool, []int64{0}, []int64{1}, []int64{1}, false)
+	frame := scanFrameFromRecord(t, record)
+	record.Release()
+	defer frame.Release()
+	req := &internalpb.RetrieveRequest{}
+	scan := &QueryScan{
+		req:      &querypb.QueryRequest{Req: req},
+		results:  []RetrieveSegmentResult{{}},
+		scanned:  []*chain.DataFrame{frame},
+		schema:   &schemapb.CollectionSchema{},
+		prepared: &chain.QueryChainPlan{OutputSchema: arrow.NewSchema(nil, nil)},
+	}
+	t.Run("unknown output field", func(t *testing.T) {
+		req.OutputFieldsId = []int64{100}
+		defer func() { req.OutputFieldsId = nil }()
+		_, err := scan.Reduce(t.Context())
+		require.ErrorContains(t, err, "missing retrieve output field")
+	})
+	t.Run("zero limit still requires the primary key schema", func(t *testing.T) {
+		out, err := scan.Reduce(t.Context())
+		require.NoError(t, err)
+		defer out.Release()
+		_, err = out.Finish(t.Context())
+		require.ErrorContains(t, err, "missing QueryScan primary field schema")
+	})
+	t.Run("invalid budget before fetching fields", func(t *testing.T) {
+		req.Limit = 1
+		paramtable.Init()
+		limit := &paramtable.Get().QuotaConfig.MaxOutputSize
+		old := limit.SwapTempValue("-1")
+		defer limit.SwapTempValue(old)
+		_, err := scan.Reduce(t.Context())
+		require.ErrorIs(t, err, merr.ErrServiceInternal)
+	})
 }

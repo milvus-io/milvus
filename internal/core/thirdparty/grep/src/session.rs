@@ -125,18 +125,6 @@ impl Session {
         budget.charge(overhead.batch)?;
         budget.charge_items::<TextResult>(inputs.len())?;
         budget.charge_product(overhead.text, inputs.len())?;
-        let mut validated = Vec::new();
-        validated.try_reserve_exact(inputs.len())?;
-        for (index, input) in inputs.iter().enumerate() {
-            control.check()?;
-            let text = std::str::from_utf8(input).map_err(|source| Error::InvalidUtf8 {
-                kind: InputKind::Text,
-                index,
-                source,
-            })?;
-            control.check()?;
-            validated.push(text);
-        }
         let mut texts = Vec::new();
         texts.try_reserve_exact(inputs.len())?;
         let matcher = CheckedMatcher {
@@ -144,7 +132,7 @@ impl Session {
             control: &control,
             failure: Cell::new(None),
         };
-        for text in validated {
+        for (input_index, &text) in inputs.iter().enumerate() {
             control.check()?;
             if self._plan.result_mode() != ResultMode::Details {
                 let mut summary = TextResult {
@@ -158,7 +146,7 @@ impl Session {
                 };
                 matcher.search(
                     &mut self.searcher,
-                    text.as_bytes(),
+                    text,
                     SummarySink {
                         control: &control,
                         result: &mut summary,
@@ -171,8 +159,9 @@ impl Session {
             let mut lines = Vec::new();
             matcher.search(
                 &mut self.searcher,
-                text.as_bytes(),
+                text,
                 ResultSink {
+                    input_index,
                     matcher: &matcher,
                     lines: &mut lines,
                     budget: &mut budget,
@@ -287,6 +276,7 @@ impl Control<'_> {
 // Searcher owns line traversal, context windows, deduplication, -m and offsets.
 // This Sink only builds the Milvus result and accounts for its allocations.
 struct ResultSink<'a, 'b, 'c> {
+    input_index: usize,
     matcher: &'a CheckedMatcher<'b, 'c>,
     lines: &'a mut Vec<Line>,
     budget: &'a mut ResultBudget,
@@ -303,11 +293,12 @@ impl ResultSink<'_, '_, '_> {
         is_match: bool,
     ) -> Result<bool, Error> {
         self.matcher.control.check()?;
-        // The full input was already validated; BOM sniffing/transcoding is off.
-        // Preserve the original terminator in output. Span enumeration in
-        // matched() still excludes LF, so anchors and empty matches are unchanged.
-        let content = std::str::from_utf8(bytes)
-            .map_err(|_| Error::Internal("searcher returned an invalid UTF-8 line"))?;
+        // Only lines retained for JSON details need to be valid UTF-8.
+        let content = std::str::from_utf8(bytes).map_err(|source| Error::InvalidUtf8 {
+            kind: InputKind::Text,
+            index: self.input_index,
+            source,
+        })?;
         let line_number = line_number.ok_or(Error::Internal("searcher omitted line number"))?;
         push_line(
             self.lines,
@@ -622,6 +613,7 @@ mod tests {
             remaining: 1_000_000,
         };
         let sink = ResultSink {
+            input_index: 0,
             matcher: &matcher,
             lines: &mut lines,
             budget: &mut budget,
@@ -869,14 +861,6 @@ mod tests {
                         (a, b) => panic!("{pattern:?}, {max_count:?}, {budget}: {a:?} != {b:?}"),
                     }
                 }
-                assert!(matches!(
-                    reused.execute_accounted(
-                        &[b"a", b"\xff"],
-                        1_000_000,
-                        ResultOverhead::default()
-                    ),
-                    Err(Error::InvalidUtf8 { .. })
-                ));
                 reused.cancellation_token().cancel();
                 assert!(matches!(
                     reused.execute_accounted(&inputs, 1_000_000, ResultOverhead::default()),

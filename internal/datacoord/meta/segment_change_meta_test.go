@@ -313,8 +313,7 @@ func TestMeta_UpdateSegmentsInfoAndChangeGroupsAndDataView_Publish(t *testing.T)
 	require.NoError(t, err)
 	ctx := context.Background()
 
-	dataViewCatalog, ok := m.Catalog.(dataview.Catalog)
-	require.True(t, ok, "kv catalog must implement the DataView Catalog interface")
+	dataViewCatalog := m.Catalog
 	dv := dataview.NewManager(dataViewCatalog, nil)
 	m.DataViewManager = dv
 	_, err = dv.OnCreateCollection(ctx, dataview.CreateCollectionDataViewEvent{CollectionID: 10, VChannels: []string{"ch-1"}})
@@ -395,7 +394,7 @@ func TestMeta_UpdateSegmentsInfoAndChangeGroupsAndDataView_Publish(t *testing.T)
 
 	// The snapshot is durably persisted: reload lists both the skeleton (1,0)
 	// and the published (1,1) version.
-	views, err := dataViewCatalog.ListAllDataViews(ctx)
+	views, err := metastore.ListDataViews(ctx, dataViewCatalog)
 	require.NoError(t, err)
 	require.Len(t, views, 2)
 	require.NotNil(t, abortView)
@@ -416,8 +415,7 @@ func TestMeta_UpdateSegmentsInfoAndChangeGroupsAndDataView_DataViewOnly(t *testi
 	require.NoError(t, err)
 	ctx := context.Background()
 
-	dataViewCatalog, ok := m.Catalog.(dataview.Catalog)
-	require.True(t, ok)
+	dataViewCatalog := m.Catalog
 	view := &viewpb.DataViewOfCollection{
 		CollectionId: 10,
 		DataVersion:  &viewpb.DataVersion{StreamingVersion: 1, CompactVersion: 1},
@@ -433,7 +431,7 @@ func TestMeta_UpdateSegmentsInfoAndChangeGroupsAndDataView_DataViewOnly(t *testi
 	err = m.UpdateSegmentsInfoAndChangeGroupsAndDataView(ctx, view, nil)
 	require.NoError(t, err)
 
-	views, err := dataViewCatalog.ListAllDataViews(ctx)
+	views, err := metastore.ListDataViews(ctx, dataViewCatalog)
 	require.NoError(t, err)
 	require.Len(t, views, 1)
 	require.Equal(t, int64(10), views[0].GetCollectionId())
@@ -446,7 +444,7 @@ func TestMeta_UpdateSegmentsInfoAndChangeGroups_RejectsForeignActions(t *testing
 	ctx := context.Background()
 
 	err = m.UpdateSegmentsInfoAndChangeGroups(ctx,
-		[]metastore.UpdateAction{metastore.AddSegment(&datapb.SegmentInfo{ID: 1})},
+		[]metastore.UpdateAction{metastore.UpdateSegment(&datapb.SegmentInfo{ID: 1})},
 	)
 	require.Error(t, err)
 }
@@ -807,15 +805,24 @@ func TestMeta_UpdateSegmentsInfoAndChangeGroups_SaveBinlogStale(t *testing.T) {
 
 		// A stale save-binlog-paths on an already-flushed segment returns
 		// errIgnoredSegmentMetaOperation; the composite must drop the stale
-		// segment and still persist the group action, returning nil.
+		// segment, its binlogs included, and still persist the group action,
+		// returning nil.
 		ready := group.Clone()
 		ready.State = model.SegmentChangeStateReady
+		stale := []*datapb.FieldBinlog{{FieldID: 100, Binlogs: []*datapb.Binlog{{LogID: 1, EntriesNum: 1}}}}
 		err := m.UpdateSegmentsInfoAndChangeGroups(ctx,
 			[]metastore.UpdateAction{metastore.SaveSegmentChangeGroup(ready)},
-			UpdateBinlogsFromSaveBinlogPathsOperator(1004, nil, nil, nil, nil),
+			UpdateBinlogsFromSaveBinlogPathsOperator(1004, stale, nil, nil, nil),
 		)
 		require.NoError(t, err)
 		require.Equal(t, model.SegmentChangeStateReady, m.GetSegmentChangeGroup(ctx, 10, 2).State)
+		stored, err := metastore.ListSegments(ctx, m.Catalog, 10, "")
+		require.NoError(t, err)
+		for _, segment := range stored {
+			if segment.GetID() == 1004 {
+				require.Empty(t, segment.GetBinlogs(), "the stale binlogs are not written")
+			}
+		}
 	})
 }
 

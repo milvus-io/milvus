@@ -106,18 +106,70 @@ func (m *Manager) RestoreSnapshot(snapshot *Snapshot) {
 	m.scheduleManifest()
 }
 
-// NewQuerySnapshot returns a bounded reader for one View build. Durable chunks
-// are read lazily, and the WAL tail supplies records newer than the manifest.
-func NewQuerySnapshot(store *Store, snapshot *Snapshot, suffix []message.ImmutableMessage, through uint64) *Stream {
-	reader := NewManager(ManagerConfig{Store: store})
-	reader.installSnapshot(snapshot)
+// QuerySnapshot holds the immutable inputs for bounded Delete replay on one
+// VChannel. It cannot be installed as a writer's recovery snapshot.
+type QuerySnapshot struct {
+	store       *Store
+	vchannel    string
+	coverage    *streamingpb.SummaryCoverage
+	fastForward uint64
+	chunks      []*streamingpb.PChannelSummaryChunkIndexEntry
+}
+
+// QuerySnapshots projects a validated read-only snapshot in one pass. Keep
+// whole immutable index entries for footer validation, even for mixed chunks.
+func (s *Snapshot) QuerySnapshots(store *Store, vchannels []string) map[string]*QuerySnapshot {
+	views := make(map[string]*QuerySnapshot, len(vchannels))
+	for _, vc := range vchannels {
+		if views[vc] != nil {
+			continue
+		}
+		views[vc] = &QuerySnapshot{
+			store:       store,
+			vchannel:    vc,
+			coverage:    s.manifest.GetCoverage(),
+			fastForward: s.manifest.GetTransformFastForwardTimeTick()[vc],
+		}
+	}
+	for _, chunk := range s.manifest.GetChunks() {
+		for _, index := range chunk.GetVchannels() {
+			view := views[index.GetVchannel()]
+			if view == nil || index.GetTransform() == nil {
+				continue
+			}
+			if n := len(view.chunks); n == 0 || view.chunks[n-1] != chunk {
+				view.chunks = append(view.chunks, chunk)
+			}
+		}
+	}
+	return views
+}
+
+// NewStream gives each capture its own manifest, cache and pending records.
+// Coverage bounds every durable section, including chunks omitted above.
+func (s *QuerySnapshot) NewStream(ctx context.Context, suffix []message.ImmutableMessage, through uint64) *Stream {
+	reader := NewManager(ManagerConfig{Store: s.store})
+	reader.manifest.Coverage = proto.CloneOf(s.coverage)
+	reader.manifest.TransformFastForwardTimeTick = map[string]uint64{s.vchannel: s.fastForward}
+	reader.restoredTimeTick = s.coverage.GetEndTimeTick()
+	reader.readableThrough = reader.restoredTimeTick
+	reader.chunkIndex.chunks = make([]*indexedChunk, 0, len(s.chunks))
+	for _, chunk := range s.chunks {
+		reader.chunkIndex.chunks = append(reader.chunkIndex.chunks, reader.chunkIndex.newChunk(chunk, nil))
+	}
+	// Physical control messages carry no Delete records. The scanner's
+	// complete prefix below covers them even on an idle VChannel.
 	for _, msg := range suffix {
-		reader.ObserveMessage(context.Background(), msg)
+		if msg.VChannel() == s.vchannel {
+			reader.ObserveMessage(ctx, msg)
+		}
 	}
 	reader.mu.Lock()
 	reader.advanceReadableLocked(through)
 	reader.mu.Unlock()
-	return NewStream(reader)
+	stream := NewStream(reader)
+	stream.projected, stream.projectedVChannel = true, s.vchannel
+	return stream
 }
 
 func (m *Manager) installSnapshot(snapshot *Snapshot) {

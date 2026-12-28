@@ -680,6 +680,16 @@ func (c *CompositeBinlogRecordWriter) resetWriters() {
 	c.tsTo = 0
 }
 
+// Abort releases local encoders without flushing another binlog or writing stats.
+func (c *CompositeBinlogRecordWriter) Abort() {
+	for _, stream := range c.fieldWriters {
+		if stream.rw != nil {
+			_ = stream.rw.Close()
+		}
+	}
+	c.resetWriters()
+}
+
 func (c *CompositeBinlogRecordWriter) Close() error {
 	if c.rw != nil {
 		// if rw is not nil, it means there is data to be flushed

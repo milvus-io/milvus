@@ -20,6 +20,7 @@ import (
 	"context"
 	"testing"
 
+	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
@@ -29,6 +30,7 @@ import (
 	"github.com/milvus-io/milvus/internal/metacache"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
+	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/broadcast"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
@@ -107,7 +109,7 @@ func TestTransformBoundsRequireEveryImportCommitFence(t *testing.T) {
 		JobID: 1, CollectionID: 100, Vchannels: []string{"v1", "v2"}, State: internalpb.ImportJobState_Committing,
 		TransformCommitTimeticks: map[string]uint64{"v1": 100},
 	}}
-	imports := &bulkimport.Meta{Jobs: map[int64]bulkimport.ImportJob{1: job}}
+	imports := bulkimport.NewMetaForTest(nil, job)
 	_, err := transformFrontierBounds(ctx, metadata, imports, 100)
 	require.ErrorIs(t, err, merr.ErrServiceNotReady, "one shard's ack cannot establish another shard's coverage")
 	job.TransformCommitTimeticks["v2"] = 200
@@ -122,6 +124,7 @@ func TestTransformBoundsRequireEveryImportCommitFence(t *testing.T) {
 		TransformStartAfterTimetick: 100,
 	}))
 	job.State = internalpb.ImportJobState_Completed
+	imports.SetJobForTest(job)
 	bounds, err = transformFrontierBounds(ctx, metadata, imports, 100)
 	require.NoError(t, err)
 	require.Equal(t, map[string]uint64{"v1": 100, "v2": 400}, bounds)
@@ -192,7 +195,7 @@ func TestPendingTransformBoundsWithoutCollectionCacheOrCheckpoint(t *testing.T) 
 	require.NoError(t, err)
 	require.Equal(t, map[string]uint64{"v1": 50}, bounds)
 	job := &bulkimport.Job{ImportJob: &datapb.ImportJob{JobID: 1, CollectionID: 100, Vchannels: []string{"v1", "v2"}, State: internalpb.ImportJobState_Committing, TransformCommitTimeticks: map[string]uint64{"v1": 40}}}
-	imports := &bulkimport.Meta{Jobs: map[int64]bulkimport.ImportJob{1: job}}
+	imports := bulkimport.NewMetaForTest(nil, job)
 	_, err = pendingTransformBounds(t.Context(), metadata, imports, view)
 	require.ErrorIs(t, err, merr.ErrServiceNotReady)
 	job.TransformCommitTimeticks["v2"] = 60
@@ -211,7 +214,7 @@ func TestPendingImportFreezesWWithoutBlockingPublication(t *testing.T) {
 	job := &bulkimport.Job{ImportJob: &datapb.ImportJob{
 		JobID: 1, CollectionID: 100, Vchannels: []string{"v1", "v2"}, State: internalpb.ImportJobState_Importing,
 	}}
-	imports := &bulkimport.Meta{Jobs: map[int64]bulkimport.ImportJob{1: job}}
+	imports := bulkimport.NewMetaForTest(nil, job)
 	view := &viewpb.DataViewOfCollection{CollectionId: 100, Shards: []*viewpb.DataViewOfShard{
 		{Vchannel: "v1", GrowingTransformStartAfterTimetick: 100, CompactedTransformStartAfterTimetick: 50},
 		{Vchannel: "v2", GrowingTransformStartAfterTimetick: 200, CompactedTransformStartAfterTimetick: 200},
@@ -232,4 +235,40 @@ func TestPendingImportFreezesWWithoutBlockingPublication(t *testing.T) {
 	bounds, err = pendingTransformBounds(ctx, metadata, imports, view)
 	require.NoError(t, err)
 	require.Equal(t, map[string]uint64{"v1": 300, "v2": 400}, bounds)
+}
+
+func TestImportTransformBoundsAcrossAckAll(t *testing.T) {
+	ctx := t.Context()
+	metadata := meta.NewEmptyTestMeta()
+	metadata.Ctx = ctx
+	metadata.MetaStore.PutCollection(&meta.CollectionInfo{ID: 100, VChannelNames: []string{"v1", "v2"}})
+	metadata.MetaStore.LoadChannelCheckpoints(map[string]*msgpb.MsgPosition{"v1": {Timestamp: 500}, "v2": {Timestamp: 600}})
+	job := &bulkimport.Job{ImportJob: &datapb.ImportJob{
+		JobID: 10, CollectionID: 100, Vchannels: []string{"v1", "v2"}, State: internalpb.ImportJobState_Uncommitted,
+	}}
+	imports := bulkimport.NewMetaForTest(nil, job)
+	view := &viewpb.DataViewOfCollection{CollectionId: 100}
+	acks := map[string]uint64{"v1": 200, "v2": 300}
+	defer mockey.Mock(broadcast.PendingCommitImportAckTimeTick).To(func(collectionID, jobID int64, channel string) uint64 {
+		require.EqualValues(t, 100, collectionID)
+		require.EqualValues(t, 10, jobID)
+		return acks[channel]
+	}).Build().UnPatch()
+	check := func(want map[string]uint64) {
+		t.Helper()
+		pending, err := pendingTransformBounds(ctx, metadata, imports, view)
+		require.NoError(t, err)
+		require.Equal(t, want, pending)
+		frontier, err := transformFrontierBounds(ctx, metadata, imports, 100)
+		require.NoError(t, err)
+		require.Equal(t, want, frontier)
+	}
+	check(map[string]uint64{"v1": 200, "v2": 300})
+	job.State = internalpb.ImportJobState_Committing
+	job.TransformCommitTimeticks = map[string]uint64{"v1": 180, "v2": 310}
+	imports.SetJobForTest(job)
+	check(map[string]uint64{"v1": 180, "v2": 300})
+	job.TransformCommitTimeticks["v2"] = 300
+	acks = nil
+	check(map[string]uint64{"v1": 180, "v2": 300})
 }

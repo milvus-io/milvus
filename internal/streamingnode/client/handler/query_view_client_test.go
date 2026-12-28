@@ -27,7 +27,7 @@ func TestHandlerClientGetQueryPlanRoutesByShardPChannel(t *testing.T) {
 		VChannel:  funcutil.GetVirtualChannel("p0", 100, 0),
 	}
 	planReq := &viewpb.GetQueryPlanRequest{ShardId: shardID.IntoProto()}
-	planResp := &viewpb.GetQueryPlanResponse{Plan: &viewpb.QueryPlan{ShardId: shardID.IntoProto()}}
+	planResp := &viewpb.GetQueryPlanResponse{Primary: &viewpb.PlannedQuery{Plan: &viewpb.QueryPlan{ShardId: shardID.IntoProto()}}}
 	queryPlanService := &fakeQueryPlanServiceClient{
 		getQueryPlan: func(ctx context.Context, req *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
 			serverID, ok := contextutil.GetPickServerID(ctx)
@@ -92,6 +92,30 @@ func TestQueryPlanExecutionKeepsMVCCSourceAcrossAssignmentChange(t *testing.T) {
 	source.Channel.WALReplicaID = 6
 	_, err = client.QueryViewClient().SearchOnView(ctx, types.PChannelInfo{Name: "p0"}, &viewpb.SearchOnViewRequest{})
 	require.Equal(t, "WAL writer changed after query planning", viewerror.AsViewError(err).Cause)
+}
+
+func TestReadHitsOnViewRequiresOriginalWorker(t *testing.T) {
+	original := types.PChannelInfoAssigned{
+		Channel: types.PChannelInfo{Name: "p0", WALReplicaID: 5},
+		Node:    types.StreamingNodeInfo{ServerID: 101},
+	}
+	current := original
+	client := newTestHandlerClient(nil, &fakeViewQueryServiceClient{}, nil)
+	client.watcher = fakeAssignmentWatcher{assignment: &current}
+	checkInvalid := func(ctx context.Context) {
+		t.Helper()
+		result, err := client.QueryViewClient().ReadHitsOnView(ctx, original.Channel, &viewpb.ReadHitsOnViewRequest{})
+		require.Nil(t, result)
+		require.Error(t, err)
+		require.True(t, viewerror.AsViewError(err).IsViewInvalidated())
+	}
+	checkInvalid(t.Context())
+	ctx := contextutil.WithQueryWALReplica(t.Context(), &original)
+	current.Node.ServerID++
+	checkInvalid(ctx)
+	current = original
+	current.Channel.WALReplicaID++
+	checkInvalid(ctx)
 }
 
 func TestHandlerClientViewQueryRoutesByStreamingWorkNode(t *testing.T) {

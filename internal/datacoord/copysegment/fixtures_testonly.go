@@ -79,7 +79,7 @@ func NewTestCopyJob(jobID int64, state datapb.CopySegmentJobState) CopySegmentJo
 
 func NewCopySegmentTaskTestMeta(t *testing.T, task *Task) (CopySegmentMeta, *meta.Meta) {
 	ctx := context.Background()
-	catalog := kvdatacoord.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+	catalog := kvdatacoord.NewCatalog(meta.NewMetaMemoryKV(), "")
 	store := metacache.NewMetaStore(catalog)
 	m := &meta.Meta{
 		Catalog:   catalog,

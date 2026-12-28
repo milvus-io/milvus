@@ -19,6 +19,7 @@
 package fips
 
 import (
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -43,32 +44,76 @@ func TestRequireGoFIPS(t *testing.T) {
 	require.NoError(t, requireGoFIPS(info, true))
 }
 
-// Runtime images install the provider and its integrity configuration together.
+// The provider set and default properties belong to the process-wide OpenSSL context.
+// Each negative case must run before any other OpenSSL initialization in its process.
 func TestOpenSSLFIPSWithInstalledConfig(t *testing.T) {
 	const testConfigEnv = "MILVUS_TEST_OPENSSL_POLICY_CONFIG"
 	if configPath := os.Getenv(testConfigEnv); configPath != "" {
-		require.Equal(t, opensslPolicyDisabled, enableOpenSSLFIPS(configPath))
+		code, _ := enableOpenSSLFIPS(configPath)
+		fmt.Printf("OpenSSL startup result=%d\n", code)
 		return
 	}
 
-	_, err := os.Stat(opensslConfigPath)
-	if os.IsNotExist(err) {
-		t.Skip("Milvus OpenSSL configuration is not installed")
+	name := t.Name()
+	check := func(t *testing.T, configPath string, expected int, env ...string) {
+		t.Helper()
+		cmd := exec.Command(os.Args[0], "-test.run=^"+name+"$") // #nosec G204 G702 -- Re-exec this test in a fresh process.
+		cmd.Env = append(os.Environ(), testConfigEnv+"="+configPath)
+		cmd.Env = append(cmd.Env, env...)
+		out, err := cmd.CombinedOutput()
+		require.NoError(t, err, "%s", out)
+		require.Contains(t, string(out), fmt.Sprintf("OpenSSL startup result=%d\n", expected))
 	}
-	require.NoError(t, err)
-	require.True(t, MaybeEnableOpenSSLFIPS())
-	require.Contains(t, Status(), "OpenSSL FIPS provider 3.1.2")
 
-	// Each child loads the same installed module into a fresh global OpenSSL context.
-	for _, setting := range []string{"security-checks", "tls1-prf-ems-check", "drbg-no-trunc-md"} {
-		t.Run(setting, func(t *testing.T) {
-			configPath := filepath.Join(t.TempDir(), "openssl.cnf")
-			config := ".include " + opensslConfigPath + "\n[fips_sect]\n" + setting + " = 0\n"
-			require.NoError(t, os.WriteFile(configPath, []byte(config), 0o600))
-			cmd := exec.Command(os.Args[0], "-test.run=^TestOpenSSLFIPSWithInstalledConfig$") // #nosec G204 G702 -- Re-exec this test binary with a fixed filter.
-			cmd.Env = append(os.Environ(), testConfigEnv+"="+configPath)
-			out, err := cmd.CombinedOutput()
-			require.NoError(t, err, "%s", out)
+	if requiredProviderVersion == "" {
+		t.Run("system configuration", func(t *testing.T) {
+			// Exercise rejection before the Milvus TLS file or any provider is installed.
+			systemConfig := filepath.Join(t.TempDir(), "openssl.cnf")
+			env := "OPENSSL_CONF=" + systemConfig
+			check(t, opensslConfigPath, opensslConfigError, env)
+			require.NoError(t, os.WriteFile(systemConfig, []byte("# No FIPS properties\n"), 0o600))
+			check(t, opensslConfigPath, 0, env)
 		})
 	}
+
+	t.Run("installed provider", func(t *testing.T) {
+		_, err := os.Stat(opensslConfigPath)
+		if os.IsNotExist(err) {
+			t.Skip("Milvus OpenSSL configuration is not installed")
+		}
+		require.NoError(t, err)
+		require.True(t, MaybeEnableOpenSSLFIPS())
+		require.NotEmpty(t, opensslFIPSVersion())
+		for _, override := range []string{"CipherString = DEFAULT:@SECLEVEL=2", "Groups = X25519", "Curves = X25519:P-256"} {
+			t.Run(override, func(t *testing.T) {
+				path := filepath.Join(t.TempDir(), "tls.cnf")
+				config := ".include " + opensslConfigPath + "\n[system_default_sect]\n" + override + "\n"
+				require.NoError(t, os.WriteFile(path, []byte(config), 0o600))
+				check(t, path, opensslTLSError)
+			})
+		}
+		if requiredProviderVersion == "" {
+			// Vendor configuration section names are distribution-specific.
+			policy := filepath.Join(t.TempDir(), "openssl-tls.cnf")
+			check(t, policy, opensslTLSError)
+			require.NoError(t, os.WriteFile(policy, nil, 0o600))
+			check(t, policy, opensslTLSError)
+			return
+		}
+		require.Equal(t, requiredProviderVersion, opensslFIPSVersion())
+		for _, setting := range []string{"security-checks", "tls1-prf-ems-check", "drbg-no-trunc-md"} {
+			t.Run(setting, func(t *testing.T) {
+				configPath := filepath.Join(t.TempDir(), "openssl.cnf")
+				config := ".include " + opensslConfigPath + "\n[fips_sect]\n" + setting + " = 0\n"
+				require.NoError(t, os.WriteFile(configPath, []byte(config), 0o600))
+				check(t, configPath, opensslPolicyDisabled)
+			})
+		}
+		t.Run("extra provider", func(t *testing.T) {
+			configPath := filepath.Join(t.TempDir(), "openssl.cnf")
+			config := ".include " + opensslConfigPath + "\n[provider_sect]\ndefault = default_sect\n[default_sect]\nactivate = 1\n"
+			require.NoError(t, os.WriteFile(configPath, []byte(config), 0o600))
+			check(t, configPath, opensslProviderError)
+		})
+	})
 }

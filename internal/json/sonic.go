@@ -28,6 +28,8 @@ var (
 	Marshal = json.Marshal
 	// Unmarshal is exported from bytedance/sonic package.
 	Unmarshal = json.Unmarshal
+	// UnmarshalUseNumber decodes one complete document while preserving numeric literals.
+	UnmarshalUseNumber = sonic.Config{UseNumber: true, CopyString: true, ValidateString: true}.Froze().Unmarshal
 	// UnmarshalFromString decodes JSON text without an intermediate byte slice.
 	UnmarshalFromString = json.UnmarshalFromString
 	// MarshalIndent is exported from bytedance/sonic package.

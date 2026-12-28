@@ -67,7 +67,7 @@ type prefixWatcher interface {
 	WatchWithPrefixFromRevision(ctx context.Context, prefix string, revision int64) clientv3.WatchChan
 }
 
-var _ metastore.DataCoordCatalog = (*Catalog)(nil)
+var _ metastore.GenericCatalog = (*Catalog)(nil)
 
 // rootPrefix returns the prefix MetaKv puts before every key under root, ""
 // for no root. Like util.GetPath and the etcd KV's trimRootPath, it only

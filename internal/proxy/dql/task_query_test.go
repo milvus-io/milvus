@@ -19,30 +19,27 @@ import (
 	"context"
 	"fmt"
 	"math"
-	"sync"
 	"testing"
 	"time"
 
 	"github.com/bytedance/mockey"
 	"github.com/cockroachdb/errors"
+	"github.com/prometheus/client_golang/prometheus"
+	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
-	"google.golang.org/grpc"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
-	"github.com/milvus-io/milvus/internal/mocks"
 	"github.com/milvus-io/milvus/internal/proxy/metacache"
-	"github.com/milvus-io/milvus/internal/proxy/shardclient"
-	"github.com/milvus-io/milvus/internal/types"
 	"github.com/milvus-io/milvus/internal/util/reduce"
 	"github.com/milvus-io/milvus/internal/views/queryclient"
 	"github.com/milvus-io/milvus/pkg/v3/common"
+	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
-	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -50,6 +47,216 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
+
+func TestGroupedAggregateOrderProjectsOnlySelectedRows(t *testing.T) {
+	// AVG and VAR_SAMP share COUNT(val). COUNT(*) is a separate sort key
+	// because it includes rows with a null value.
+	for _, tc := range []struct {
+		order     string
+		offset    int64
+		wantPK    int64
+		wantAvg   float64
+		wantValid bool
+	}{
+		{"count(*):desc", 1, 20, 6, true},
+		{"count(*):desc", 2, 30, 0, false},
+		{"avg(val):desc:nulls_last", 0, 20, 6, true},
+		{"avg(val):desc:nulls_last", 2, 30, 0, false},
+	} {
+		t.Run(fmt.Sprintf("%s/offset=%d", tc.order, tc.offset), func(t *testing.T) {
+			result := &queryclient.LegacyQueryResult{}
+			task := newQueryViewQueryTask(t, &fakeLegacyQueryClient{queryResult: result}, tc.offset+1)
+			task.ctx = t.Context()
+			task.schema = mustNewSchemaInfo(testSchema())
+			task.request.OutputFields = []string{"avg(val)", "pk", "var_samp(val)", "avg(val)", "var_samp(val)"}
+			task.queryParams = &queryParams{groupByFields: []string{"pk"}, orderByFields: []string{tc.order}, limit: 1, offset: tc.offset}
+			require.NoError(t, task.createPlan(t.Context()))
+			fields := []*schemapb.FieldData{
+				makeTestInt64Field(100, "pk", []int64{30, 20, 10}),
+				makeTestInt64Field(101, "sum", []int64{0, 12, 9}),
+				testutils.NewDoubleFieldDataWithValue("mean", []float64{0, 6, 3}),
+				makeTestInt64Field(101, "count", []int64{0, 2, 3}),
+				testutils.NewDoubleFieldDataWithValue("m2", []float64{0, 8, 2}),
+			}
+			if tc.order == "count(*):desc" {
+				fields = append(fields, makeTestInt64Field(0, "count(*)", []int64{1, 2, 3}))
+			}
+			physical := task.GetAggregates()
+			require.Len(t, physical, len(fields)-1)
+			require.Equal(t, planpb.AggregateMergeRule_VARIANCE, physical[1].GetMergeRule().GetFunction())
+			require.Equal(t, []uint32{1, 2, 3}, physical[1].GetMergeRule().GetReadRefs())
+			require.Equal(t, planpb.AggregateOp_count, physical[2].GetOp())
+			require.EqualValues(t, 101, physical[2].GetFieldId())
+			result.Results = []*internalpb.RetrieveResults{{Status: merr.Success(), FieldsData: fields}}
+			require.NoError(t, task.Execute(t.Context()))
+			require.NoError(t, task.PostExecute(t.Context()))
+			out := task.Result().GetFieldsData()
+			require.Len(t, out, len(task.request.OutputFields))
+			require.Equal(t, task.request.OutputFields, task.Result().GetOutputFields())
+			for i, field := range out {
+				require.Equal(t, task.Result().GetOutputFields()[i], field.GetFieldName())
+			}
+			require.Same(t, out[0].GetScalars().GetDoubleData(), out[3].GetScalars().GetDoubleData())
+			require.Same(t, out[2].GetScalars().GetDoubleData(), out[4].GetScalars().GetDoubleData())
+			require.Equal(t, []int64{tc.wantPK}, out[1].GetScalars().GetLongData().GetData())
+			require.Equal(t, []float64{tc.wantAvg}, out[0].GetScalars().GetDoubleData().GetData())
+			require.Equal(t, []bool{tc.wantValid}, typeutil.GetFieldDataValidData(out[0]))
+			require.Equal(t, []bool{tc.wantValid}, typeutil.GetFieldDataValidData(out[2]))
+			if tc.wantValid {
+				require.Equal(t, []float64{8}, out[2].GetScalars().GetDoubleData().GetData())
+			}
+		})
+	}
+}
+
+func TestQueryTaskEquivalentAggregateProjections(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		grouped bool
+		order   string
+		wantAvg float64
+		wantMax int64
+	}{
+		{"hidden count", true, "count(*):desc", 3, 5},
+		{"projected average", true, "Avg( val ):desc", 6, 7},
+		{"group key", true, "pk:asc", 3, 5},
+		{"unordered", true, "", 6, 7},
+		{"global", false, "", 6, 7},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			result := &queryclient.LegacyQueryResult{}
+			task := newQueryViewQueryTask(t, &fakeLegacyQueryClient{queryResult: result}, 1)
+			task.ctx = t.Context()
+			task.schema = mustNewSchemaInfo(testSchema())
+			names := []string{"avg(val)", "max(val)", "AVG(val)", "MAX( val )", "avg( val )", "AVG(val)"}
+			task.request.OutputFields = append([]string(nil), names...)
+			task.request.OutputFields[0] = " avg(val) "
+			task.queryParams = &queryParams{limit: 1}
+			n := 1
+			if tc.order != "" {
+				task.queryParams.orderByFields = []string{tc.order}
+				n = 2
+			}
+			var fields []*schemapb.FieldData
+			if tc.grouped {
+				task.queryParams.groupByFields = []string{"pk"}
+				fields = append(fields, makeTestInt64Field(100, "pk", []int64{20, 10}[:n]))
+			}
+			// Every spelling shares the same SUM/COUNT pair and the same MAX.
+			fields = append(fields,
+				makeTestInt64Field(101, "sum", []int64{12, 9}[:n]),
+				makeTestInt64Field(101, "count", []int64{2, 3}[:n]),
+				makeTestInt64Field(101, "max", []int64{7, 5}[:n]))
+			if tc.order == "count(*):desc" {
+				fields = append(fields, makeTestInt64Field(0, "count(*)", []int64{2, 3}))
+			}
+			require.NoError(t, task.createPlan(t.Context()))
+			require.Len(t, task.GetAggregates(), len(fields)-len(task.queryParams.groupByFields))
+			result.Results = []*internalpb.RetrieveResults{{Status: merr.Success(), FieldsData: fields}}
+			require.NoError(t, task.Execute(t.Context()))
+			require.NoError(t, task.PostExecute(t.Context()))
+			out := task.Result().GetFieldsData()
+			require.Len(t, out, len(names))
+			require.Equal(t, names, task.Result().GetOutputFields())
+			require.Equal(t, " avg(val) ", task.request.OutputFields[0])
+			require.Same(t, out[2].GetScalars().GetDoubleData(), out[5].GetScalars().GetDoubleData())
+			require.Same(t, out[0].GetScalars().GetDoubleData(), out[2].GetScalars().GetDoubleData())
+			require.Same(t, out[0].GetScalars().GetDoubleData(), out[4].GetScalars().GetDoubleData())
+			require.Same(t, out[1].GetScalars().GetLongData(), out[3].GetScalars().GetLongData())
+			for i, name := range names {
+				require.Equal(t, name, out[i].GetFieldName())
+				if i == 1 || i == 3 {
+					require.Equal(t, []int64{tc.wantMax}, out[i].GetScalars().GetLongData().GetData())
+				} else {
+					require.Equal(t, []float64{tc.wantAvg}, out[i].GetScalars().GetDoubleData().GetData())
+				}
+			}
+		})
+	}
+}
+
+func TestQueryTaskGroupKeyProjection(t *testing.T) {
+	// A query that only groups must also return names that match its columns.
+	result := &queryclient.LegacyQueryResult{Results: []*internalpb.RetrieveResults{{FieldsData: []*schemapb.FieldData{
+		makeTestInt64Field(100, "pk", []int64{1, 2}),
+		makeTestInt64Field(101, "val", []int64{7, 8}),
+	}}}}
+	task := newQueryViewQueryTask(t, &fakeLegacyQueryClient{queryResult: result}, 2)
+	task.ctx = t.Context()
+	task.schema = mustNewSchemaInfo(testSchema())
+	task.request.OutputFields = []string{" val ", "pk", "val"}
+	task.queryParams = &queryParams{groupByFields: []string{"pk", "val"}, limit: 2}
+	require.NoError(t, task.createPlan(t.Context()))
+	require.Empty(t, task.GetAggregates())
+	require.NoError(t, task.Execute(t.Context()))
+	require.NoError(t, task.PostExecute(t.Context()))
+	require.Equal(t, []string{"val", "pk", "val"}, task.Result().GetOutputFields())
+	require.Equal(t, " val ", task.request.OutputFields[0])
+	out := task.Result().GetFieldsData()
+	require.Len(t, out, 3)
+	for i, want := range [][]int64{{7, 8}, {1, 2}, {7, 8}} {
+		require.Equal(t, task.Result().GetOutputFields()[i], out[i].GetFieldName())
+		require.Equal(t, want, out[i].GetScalars().GetLongData().GetData())
+	}
+}
+
+func TestGroupedAggregateOrderDeduplicatesKeys(t *testing.T) {
+	schema := testSchema()
+	schema.Fields = append(schema.Fields, &schemapb.FieldSchema{
+		FieldID: 202, Name: "ts", DataType: schemapb.DataType_Timestamptz,
+	})
+	info := mustNewSchemaInfo(schema)
+	planOrder := func(specs ...string) (*groupedAggregateOrder, error) {
+		task := newQueryViewQueryTask(t, &fakeLegacyQueryClient{}, 1)
+		task.ctx, task.schema = t.Context(), info
+		task.request.OutputFields = []string{"val", "AVG(val)"}
+		task.queryParams = &queryParams{groupByFields: []string{"pk", "val"}, orderByFields: specs, limit: 1}
+		err := task.createPlan(t.Context())
+		return task.aggregateOrder, err
+	}
+	sortColumns := func(plan *groupedAggregateOrder) []string {
+		var names []string
+		for _, key := range plan.order {
+			names = append(names, key.FieldName)
+		}
+		return names
+	}
+
+	plan, err := planOrder("avg(val):desc:nulls_last", "val:desc", "AVG( val ):asc:nulls_first",
+		"max(ts):asc", "val:asc", "MAX(ts):desc", "min(ts):desc")
+	require.NoError(t, err)
+	require.Equal(t, []string{"avg(val)", "val", "max(ts)", "min(ts)", "pk"}, sortColumns(plan))
+	require.Equal(t, []int{2, 1, 3, 4, 0}, plan.positions)
+	require.Len(t, plan.order, 5)
+	require.False(t, plan.order[0].Ascending)
+	require.False(t, plan.order[0].NullsFirst)
+	require.False(t, plan.order[1].Ascending)
+	require.True(t, plan.order[2].Ascending)
+	require.Equal(t, "pk", plan.order[4].FieldName)
+	require.True(t, plan.order[4].Ascending)
+
+	plan, err = planOrder("approx_percentile(val, 0.50, 512):desc", "APPROX_PERCENTILE(val, 5e-1):asc", "percentile_cont(val, 0.5)")
+	require.NoError(t, err)
+	require.Equal(t, []string{"approx_percentile(val, 0.50, 512)", "percentile_cont(val, 0.5)", "pk", "val"}, sortColumns(plan))
+	require.False(t, plan.order[0].Ascending)
+
+	plan, err = planOrder("percentile_cont(val, 0)", "percentile_cont(val, -0.0)", "approx_percentile(val, 0.5, 512,)", "approx_percentile(val, 0.50, 512)")
+	require.NoError(t, err)
+	require.Len(t, plan.order, 4) // Two distinct percentiles plus the two group keys.
+
+	for _, spec := range []string{"bogus(val)", "sum(*)", "sum(ts)", "percentile_disc(val, 2)"} {
+		_, err = planOrder(spec)
+		require.Error(t, err, spec)
+	}
+	_, err = planOrder("avg(val)", "AVG(val):invalid")
+	require.ErrorContains(t, err, "invalid order direction")
+	_, err = planOrder("max(ts)", "val", "val:asc:invalid")
+	require.ErrorContains(t, err, "invalid null ordering")
+	_, err = planOrder("avg(val):desc:nulls_first:nulls_last")
+	require.ErrorIs(t, err, merr.ErrParameterInvalid)
+	_, err = planOrder("count(*)", "VAL")
+	require.ErrorContains(t, err, "ORDER BY field 'VAL' is not valid")
+}
 
 // Exercise real preprocessing: Strong and ordinary queries honor schema fences,
 // while iterator continuations and Search requery retain their own snapshots.
@@ -89,175 +296,11 @@ func TestQueryTaskPreExecuteSnapshotFences(t *testing.T) {
 			if scenario.iterator {
 				task.request.QueryParams = []*commonpb.KeyValuePair{{Key: IteratorField, Value: "true"}}
 			}
-			if scenario.requery {
-				task.channelsMvcc = map[string]Timestamp{"ch0": 80}
-			}
 			require.NoError(t, task.PreExecute(ctx))
 			require.Equal(t, scenario.wantMvcc, task.GetMvccTimestamp())
 			require.Equal(t, scenario.wantGuarantee, task.GetGuaranteeTimestamp())
-			if scenario.requery {
-				require.EqualValues(t, 80, task.channelsMvcc["ch0"])
-			}
 		})
 	}
-}
-
-// TestQueryShardCanceledContextKeepsShardLeaderCache: a QueryNode error
-// observed after the request's own ctx is done is a consequence of the
-// cancellation, so the shard leader cache must stay intact. The mock manager
-// has no expectation for InvalidateShardLeaderCache; a call would fail the test.
-func TestQueryShardCanceledContextKeepsShardLeaderCache(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	qn := mocks.NewMockQueryNodeClient(t)
-	qn.EXPECT().Query(mock.Anything, mock.Anything).RunAndReturn(
-		func(ctx context.Context, req *querypb.QueryRequest, opts ...grpc.CallOption) (*internalpb.RetrieveResults, error) {
-			cancel()
-			return nil, context.Canceled
-		})
-
-	task := &QueryTask{
-		shardclientMgr:     shardclient.NewMockShardClientManager(t),
-		RetrieveRequest:    &internalpb.RetrieveRequest{Base: &commonpb.MsgBase{}, ConsistencyLevel: commonpb.ConsistencyLevel_Strong},
-		resultBuf:          typeutil.NewConcurrentSet[*internalpb.RetrieveResults](),
-		actualChannelsMvcc: typeutil.NewConcurrentMap[string, uint64](),
-	}
-
-	err := task.queryShard(ctx, 1, qn, "ch-canceled")
-	require.ErrorIs(t, err, context.Canceled)
-}
-
-// TestQueryShardTimedOutContextInvalidatesShardLeaderCache pins the boundary
-// of the test above: a deadline is not a cancellation, and the cache is
-// invalidated as before.
-func TestQueryShardTimedOutContextInvalidatesShardLeaderCache(t *testing.T) {
-	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(20*time.Millisecond))
-	defer cancel()
-	qn := mocks.NewMockQueryNodeClient(t)
-	qn.EXPECT().Query(mock.Anything, mock.Anything).RunAndReturn(
-		func(ctx context.Context, req *querypb.QueryRequest, opts ...grpc.CallOption) (*internalpb.RetrieveResults, error) {
-			<-ctx.Done()
-			return nil, ctx.Err()
-		})
-	mgr := shardclient.NewMockShardClientManager(t)
-	mgr.EXPECT().InvalidateShardLeaderCache([]int64{7}).Return().Once()
-
-	task := &QueryTask{
-		shardclientMgr:     mgr,
-		RetrieveRequest:    &internalpb.RetrieveRequest{Base: &commonpb.MsgBase{}, CollectionID: 7, ConsistencyLevel: commonpb.ConsistencyLevel_Strong},
-		resultBuf:          typeutil.NewConcurrentSet[*internalpb.RetrieveResults](),
-		actualChannelsMvcc: typeutil.NewConcurrentMap[string, uint64](),
-	}
-
-	err := task.queryShard(ctx, 1, qn, "ch-timed-out")
-	require.ErrorIs(t, err, context.DeadlineExceeded)
-}
-
-// TestShardReplyErrorInvalidatesCacheUnlessCanceled pins the rule on the
-// helper that Query and Materialize share: a failed call made under a
-// canceled ctx leaves the shard leader cache alone, while one made under an
-// expired deadline, or a live ctx, invalidates it as before.
-func TestShardReplyErrorInvalidatesCacheUnlessCanceled(t *testing.T) {
-	canceled, cancel := context.WithCancel(context.Background())
-	cancel()
-	expired, cancelExpired := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
-	defer cancelExpired()
-
-	for _, tc := range []struct {
-		name       string
-		ctx        context.Context
-		err        error
-		invalidate bool
-	}{
-		{"canceled", canceled, context.Canceled, false},
-		{"deadline expired", expired, context.DeadlineExceeded, true},
-		{"live ctx, node error", context.Background(), merr.WrapErrServiceUnavailable("down"), true},
-	} {
-		for _, rpc := range []string{"Query", "Materialize"} {
-			t.Run(tc.name+"/"+rpc, func(t *testing.T) {
-				mgr := shardclient.NewMockShardClientManager(t)
-				if tc.invalidate {
-					mgr.EXPECT().InvalidateShardLeaderCache([]int64{7}).Return().Once()
-				}
-				task := &QueryTask{
-					shardclientMgr:  mgr,
-					RetrieveRequest: &internalpb.RetrieveRequest{Base: &commonpb.MsgBase{}, CollectionID: 7},
-				}
-				err := task.shardReplyError(tc.ctx, mlog.With(), rpc, 1, nil, tc.err)
-				require.ErrorIs(t, err, tc.err)
-			})
-		}
-	}
-}
-
-func TestQueryShardCollectsOnlySuccessfulSnapshots(t *testing.T) {
-	type queryClientTarget struct{ types.QueryNodeClient }
-	qn := &queryClientTarget{}
-	patch := mockey.Mock((*queryClientTarget).Query).To(
-		func(_ *queryClientTarget, ctx context.Context, req *querypb.QueryRequest, _ ...grpc.CallOption) (*internalpb.RetrieveResults, error) {
-			channel := req.GetDmlChannels()[0]
-			if channel == "not_leader" {
-				return &internalpb.RetrieveResults{Status: &commonpb.Status{ErrorCode: commonpb.ErrorCode_NotShardLeader}, MvccTimestamp: 999}, nil
-			}
-			if channel == "rpc_error" {
-				return nil, merr.WrapErrServiceUnavailable("rpc unavailable")
-			}
-			if channel == "overridden" {
-				require.EqualValues(t, 50, req.Req.MvccTimestamp)
-				require.EqualValues(t, 50, req.Req.GuaranteeTimestamp)
-			}
-			if channel == "failed" {
-				return &internalpb.RetrieveResults{Status: merr.Status(merr.WrapErrServiceUnavailableMsg("not ready")), MvccTimestamp: 999}, nil
-			}
-			return &internalpb.RetrieveResults{Status: merr.Success(), MvccTimestamp: uint64(len(channel) + 70)}, nil
-		}).Build()
-	defer patch.UnPatch()
-	type lbTarget struct{ shardclient.LBPolicy }
-	lb := &lbTarget{}
-	patchCost := mockTest(t, (*lbTarget).UpdateCostMetrics)
-	defer patchCost.UnPatch()
-	type managerTarget struct{ shardclient.ShardClientMgr }
-	manager := &managerTarget{}
-	patchInvalidate := mockTest(t, (*managerTarget).InvalidateShardLeaderCache)
-	defer patchInvalidate.UnPatch()
-	task := &QueryTask{
-		shardclientMgr:     manager,
-		RetrieveRequest:    &internalpb.RetrieveRequest{Base: &commonpb.MsgBase{}, ConsistencyLevel: commonpb.ConsistencyLevel_Strong},
-		resultBuf:          typeutil.NewConcurrentSet[*internalpb.RetrieveResults](),
-		actualChannelsMvcc: typeutil.NewConcurrentMap[string, uint64](),
-		lb:                 lb,
-	}
-	var wg sync.WaitGroup
-	errCh := make(chan error, 32)
-	for i := 0; i < 32; i++ {
-		wg.Add(1)
-		go func(i int) {
-			defer wg.Done()
-			errCh <- task.queryShard(context.Background(), 1, qn, fmt.Sprintf("ch%d", i))
-		}(i)
-	}
-	wg.Wait()
-	close(errCh)
-	for err := range errCh {
-		require.NoError(t, err)
-	}
-	for i := 0; i < 32; i++ {
-		channel := fmt.Sprintf("ch%d", i)
-		ts, ok := task.actualChannelsMvcc.Get(channel)
-		require.True(t, ok)
-		require.EqualValues(t, len(channel)+70, ts)
-	}
-
-	for _, channel := range []string{"failed", "not_leader", "rpc_error"} {
-		require.Error(t, task.queryShard(context.Background(), 1, qn, channel))
-		_, ok := task.actualChannelsMvcc.Get(channel)
-		require.False(t, ok)
-	}
-	task.channelsMvcc = map[string]Timestamp{"overridden": 50}
-	require.NoError(t, task.queryShard(context.Background(), 1, qn, "overridden"))
-	task.fastSkip = true
-	require.NoError(t, task.queryShard(context.Background(), 1, qn, "skipped"))
-	_, ok := task.actualChannelsMvcc.Get("skipped")
-	require.False(t, ok)
 }
 
 func TestQueryTaskPreExecuteUsesStrongVisibility(t *testing.T) {
@@ -333,8 +376,8 @@ func TestQueryTaskPreExecuteUsesStrongVisibility(t *testing.T) {
 			require.NoError(t, task.PreExecute(ctx))
 			require.Equal(t, commonpb.ConsistencyLevel_Strong, task.GetConsistencyLevel())
 			require.Equal(t, tsoutil.ComposeTSByTime(tc.guaranteeTime), task.GetGuaranteeTimestamp())
-			// Strong Query uses its own timestamp plus the metadata fence, leaving
-			// MVCC selection to QueryNode. TTL clocks follow normal preprocessing.
+			// StreamingNode selects Strong MVCC. TTL uses the cluster clock
+			// and the schema fence during preprocessing.
 			require.Zero(t, task.GetMvccTimestamp())
 			require.Equal(t, uint64(tc.guaranteeTime.UnixMilli()*1000), task.GetEntityTtlPhysicalTime())
 			require.Equal(t, tsoutil.ComposeTSByTime(schedulerTime.Add(-collectionTTL)), task.GetCollectionTtlTimestamps())
@@ -477,24 +520,14 @@ func TestQueryTask_all(t *testing.T) {
 	var (
 		ctx = context.TODO()
 
-		qn = getQueryNodeClient()
-
 		collectionName = t.Name() + funcutil.GenRandomStr()
 
 		expr   = fmt.Sprintf("%s > 0", testInt64Field)
 		hitNum = 10
 	)
 
-	qn.EXPECT().GetComponentStates(mock.Anything, mock.Anything, mock.Anything).Return(nil, nil).Maybe()
-
-	mgr := shardclient.NewMockShardClientManager(t)
-	mgr.EXPECT().GetClient(mock.Anything, mock.Anything).Return(qn, nil).Maybe()
-	mgr.EXPECT().GetShardLeaderList(mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return([]string{"mock_qn"}, nil).Maybe()
-	mgr.EXPECT().GetShard(mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return([]shardclient.NodeInfo{
-		{NodeID: 1, Address: "mock_qn", Serviceable: true},
-	}, nil).Maybe()
-	mgr.EXPECT().InvalidateShardLeaderCache(mock.Anything).Return().Maybe()
-	lb := shardclient.NewLBPolicyImpl(mgr)
+	legacy := &fakeLegacyQueryClient{}
+	client := &fakeLegacyViewQueryClient{legacy: legacy}
 
 	cache := newTestCache()
 
@@ -555,8 +588,7 @@ func TestQueryTask_all(t *testing.T) {
 				},
 			},
 
-			lb:             lb,
-			shardclientMgr: mgr,
+			viewQueryClient: client,
 		}
 
 		assert.NoError(t, task.OnEnqueue())
@@ -632,46 +664,29 @@ func TestQueryTask_all(t *testing.T) {
 		result1.FieldsData = append(result1.FieldsData, generateFieldData(schemapb.DataType_Int64, common.TimeStampFieldName, hitNum))
 		task.OutputFieldsId = append(task.OutputFieldsId, common.TimeStampField)
 		task.ctx = ctx
-		qn.ExpectedCalls = nil
-		qn.EXPECT().GetComponentStates(mock.Anything, mock.Anything).Return(nil, nil).Maybe()
-		qn.EXPECT().Query(mock.Anything, mock.Anything).Return(nil, errors.New("mock error"))
-		assert.Error(t, task.Execute(ctx))
+		legacy.err = context.Canceled
+		cancelErr := task.Execute(ctx)
+		require.True(t, errors.Is(cancelErr, context.Canceled))
+		require.Equal(t, merr.CanceledCode, merr.Code(cancelErr))
 
-		qn.ExpectedCalls = nil
-		qn.EXPECT().GetComponentStates(mock.Anything, mock.Anything).Return(nil, nil).Maybe()
-		qn.EXPECT().Query(mock.Anything, mock.Anything).Return(&internalpb.RetrieveResults{
-			Status: merr.Status(merr.ErrChannelNotAvailable),
-		}, nil)
-		err = task.Execute(ctx)
-		assert.ErrorIs(t, err, merr.ErrChannelNotAvailable)
-
-		qn.ExpectedCalls = nil
-		qn.EXPECT().GetComponentStates(mock.Anything, mock.Anything).Return(nil, nil).Maybe()
-		qn.EXPECT().Query(mock.Anything, mock.Anything).Return(&internalpb.RetrieveResults{
-			Status: &commonpb.Status{
-				ErrorCode: commonpb.ErrorCode_UnexpectedError,
-			},
-		}, nil)
-		assert.Error(t, task.Execute(ctx))
-
-		// A failed Execute records no path, so PostExecute observes nothing.
-		assert.Empty(t, task.executePath)
-
-		qn.ExpectedCalls = nil
-		qn.EXPECT().GetComponentStates(mock.Anything, mock.Anything).Return(nil, nil).Maybe()
-		qn.EXPECT().Query(mock.Anything, mock.Anything).Return(result1, nil)
-		executed := executeLatencyCount(t, task.getQueryLabel(), executePathQuery)
+		for _, cause := range []error{merr.ErrChannelNotAvailable, merr.ErrServiceInternal} {
+			legacy.err = cause
+			require.ErrorIs(t, task.Execute(ctx), cause)
+		}
+		require.True(t, task.executeStart.IsZero())
+		legacy.err = nil
+		legacy.queryResult = &queryclient.LegacyQueryResult{Results: []*internalpb.RetrieveResults{result1}}
+		executed := executeLatencyCount(t, task.getQueryLabel(), "query")
 		assert.NoError(t, task.Execute(ctx))
-		assert.Equal(t, executePathQuery, task.executePath)
 		// Observed after the reduce, in PostExecute.
-		assert.Equal(t, executed, executeLatencyCount(t, task.getQueryLabel(), executePathQuery))
+		assert.Equal(t, executed, executeLatencyCount(t, task.getQueryLabel(), "query"))
 
 		task.queryParams = &queryParams{
 			limit:  100,
 			offset: 100,
 		}
 		assert.NoError(t, task.PostExecute(ctx))
-		assert.Equal(t, executed+1, executeLatencyCount(t, task.getQueryLabel(), executePathQuery))
+		assert.Equal(t, executed+1, executeLatencyCount(t, task.getQueryLabel(), "query"))
 
 		for i := 0; i < len(task.result.FieldsData); i++ {
 			assert.NotEqual(t, task.result.FieldsData[i].FieldId, common.TimeStampField)
@@ -715,9 +730,8 @@ func TestQueryTask_all(t *testing.T) {
 				},
 			},
 
-			lb:             lb,
-			shardclientMgr: mgr,
-			resultBuf:      &typeutil.ConcurrentSet[*internalpb.RetrieveResults]{},
+			viewQueryClient: client,
+			resultBuf:       &typeutil.ConcurrentSet[*internalpb.RetrieveResults]{},
 		}
 		// simulate scheduler enqueue task
 		enqueTs := uint64(10000)
@@ -728,8 +742,8 @@ func TestQueryTask_all(t *testing.T) {
 		qt.resultBuf.Insert(&internalpb.RetrieveResults{})
 		qtErr = qt.PostExecute(context.TODO())
 		assert.Nil(t, qtErr)
-		// after first page, sessionTs is set
-		assert.True(t, qt.result.GetSessionTs() > 0)
+		// The next page must reuse the original scalar barrier.
+		assert.Equal(t, enqueTs, qt.result.GetSessionTs())
 
 		// next page query task
 		qt = &QueryTask{
@@ -769,9 +783,8 @@ func TestQueryTask_all(t *testing.T) {
 				GuaranteeTimestamp: enqueTs,
 			},
 
-			lb:             lb,
-			shardclientMgr: mgr,
-			resultBuf:      &typeutil.ConcurrentSet[*internalpb.RetrieveResults]{},
+			viewQueryClient: client,
+			resultBuf:       &typeutil.ConcurrentSet[*internalpb.RetrieveResults]{},
 		}
 		qtErr = qt.PreExecute(context.TODO())
 		assert.Nil(t, qtErr)
@@ -829,8 +842,7 @@ func TestQueryTask_all(t *testing.T) {
 					QueryParams:    queryParams,
 				},
 
-				lb:             lb,
-				shardclientMgr: mgr,
+				viewQueryClient: client,
 			}
 			task.OnEnqueue()
 			return task
@@ -897,6 +909,64 @@ func TestQueryTask_all(t *testing.T) {
 			assert.Error(t, err, "non-aggregation with empty expr and no limit should fail")
 			assert.Contains(t, err.Error(), "empty expression should be used with limit")
 		}
+
+		t.Run("global count winner is second on both workers", func(t *testing.T) {
+			task := makeTask(expr, []string{testInt64Field, "count(*)"}, 1, testInt64Field)
+			task.request.QueryParams = append(task.request.QueryParams, &commonpb.KeyValuePair{
+				Key: OrderByFieldsKey, Value: "count(*):desc",
+			})
+			require.NoError(t, task.PreExecute(ctx))
+			require.EqualValues(t, typeutil.Unlimited, task.GetLimit())
+			require.EqualValues(t, typeutil.Unlimited, task.plan.GetQuery().GetLimit())
+			require.Empty(t, task.GetOrderByFields())
+			require.Empty(t, task.plan.GetQuery().GetOrderByFields())
+
+			groupID := task.GetGroupByFieldIds()[0]
+			countID := task.GetAggregates()[0].GetFieldId()
+			task.resultBuf = typeutil.NewConcurrentSet[*internalpb.RetrieveResults]()
+			for _, localWinner := range []int64{10, 20} {
+				task.resultBuf.Insert(&internalpb.RetrieveResults{FieldsData: []*schemapb.FieldData{
+					makeTestInt64Field(groupID, testInt64Field, []int64{localWinner, 30}),
+					makeTestInt64Field(countID, "count(*)", []int64{6, 5}),
+				}})
+			}
+			require.NoError(t, task.PostExecute(ctx))
+			require.Len(t, task.result.GetFieldsData(), 2)
+			require.Equal(t, []int64{30}, task.result.GetFieldsData()[0].GetScalars().GetLongData().GetData())
+			require.Equal(t, []int64{10}, task.result.GetFieldsData()[1].GetScalars().GetLongData().GetData())
+		})
+
+		t.Run("order by finalized average across workers", func(t *testing.T) {
+			metric := "avg(" + testInt64Field + ")"
+			task := makeTask(expr, []string{testInt32Field, " " + metric + " "}, 1, testInt32Field)
+			task.request.QueryParams = append(task.request.QueryParams, &commonpb.KeyValuePair{
+				Key: OrderByFieldsKey, Value: metric + ":desc",
+			})
+			require.NoError(t, task.PreExecute(ctx))
+			require.Len(t, task.GetAggregates(), 2) // whitespace must not duplicate SUM and COUNT
+			// Group 1 has keys 6..14 on one worker and 100 on the other.
+			// Its sum (190) and its mean of worker averages (55) both exceed
+			// group 2's values, but its global average is only 19.
+			groupID := task.GetGroupByFieldIds()[0]
+			valueID := task.GetAggregates()[0].GetFieldId()
+			task.resultBuf = typeutil.NewConcurrentSet[*internalpb.RetrieveResults]()
+			for _, partial := range []struct{ sum, count []int64 }{
+				{[]int64{90, 19}, []int64{9, 1}},
+				{[]int64{100, 21}, []int64{1, 1}},
+			} {
+				groups := testutils.NewInt32FieldDataWithValue(testInt32Field, []int32{1, 2})
+				groups.FieldId = groupID
+				task.resultBuf.Insert(&internalpb.RetrieveResults{FieldsData: []*schemapb.FieldData{
+					groups,
+					makeTestInt64Field(valueID, "sum", partial.sum),
+					makeTestInt64Field(valueID, "count", partial.count),
+				}})
+			}
+			require.NoError(t, task.PostExecute(ctx))
+			require.Len(t, task.result.GetFieldsData(), 2)
+			require.Equal(t, []int32{2}, task.result.GetFieldsData()[0].GetScalars().GetIntData().GetData())
+			require.Equal(t, []float64{20}, task.result.GetFieldsData()[1].GetScalars().GetDoubleData().GetData())
+		})
 	})
 
 	t.Run("test order by without limit", func(t *testing.T) {
@@ -933,8 +1003,7 @@ func TestQueryTask_all(t *testing.T) {
 				},
 			},
 
-			lb:             lb,
-			shardclientMgr: mgr,
+			viewQueryClient: client,
 		}
 		assert.NoError(t, task.OnEnqueue())
 		err := task.PreExecute(ctx)
@@ -979,8 +1048,7 @@ func TestQueryTask_all(t *testing.T) {
 				},
 			},
 
-			lb:             lb,
-			shardclientMgr: mgr,
+			viewQueryClient: client,
 		}
 		assert.NoError(t, task.OnEnqueue())
 		err := task.PreExecute(ctx)
@@ -1003,6 +1071,18 @@ func TestTranslateOrderByFieldsCompletesGroupOrder(t *testing.T) {
 	assert.Equal(t, int64(202), fields[1].GetFieldId())
 	assert.True(t, fields[1].GetAscending())
 	assert.False(t, fields[1].GetNullsFirst())
+
+	// Keep explicit specs in order and append each missing group key only once.
+	fields, err = translateOrderByFields(
+		[]string{"region:desc", "region:asc"}, []int64{202, 201, 202, 201}, schema)
+	require.NoError(t, err)
+	require.Len(t, fields, 3)
+	require.EqualValues(t, 201, fields[0].GetFieldId())
+	require.False(t, fields[0].GetAscending())
+	require.EqualValues(t, 201, fields[1].GetFieldId())
+	require.True(t, fields[1].GetAscending())
+	require.EqualValues(t, 202, fields[2].GetFieldId())
+	require.True(t, fields[2].GetAscending())
 
 	fields, err = translateOrderByFields(nil, []int64{201, 202}, schema)
 	require.NoError(t, err)
@@ -1148,6 +1228,39 @@ func Test_translateToOutputFieldIDs(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestParseQueryOrderByFields(t *testing.T) {
+	for _, tc := range []struct {
+		wire string
+		want []string
+	}{
+		{" , , ", nil},
+		{" val:asc, , count(*):desc, pk, ", []string{"val:asc", "count(*):desc", "pk"}},
+		{
+			"percentile_cont(val, 0.95),approx_percentile(val, 0.95, 512):desc:nulls_last,count(*):desc",
+			[]string{"percentile_cont(val, 0.95)", "approx_percentile(val, 0.95, 512):desc:nulls_last", "count(*):desc"},
+		},
+		{"pk, percentile_disc(val,0.5):asc", []string{"pk", "percentile_disc(val,0.5):asc"}},
+		// Leave invalid arguments intact for expression validation.
+		{"approx_percentile(val,,512):desc,pk", []string{"approx_percentile(val,,512):desc", "pk"}},
+	} {
+		params, err := parseQueryParams([]*commonpb.KeyValuePair{
+			{Key: OrderByFieldsKey, Value: tc.wire},
+		}, false, schemapb.DataType_Int64)
+		require.NoError(t, err)
+		require.Equal(t, tc.want, params.orderByFields, tc.wire)
+	}
+
+	for _, wire := range []string{
+		"avg(val):desc:nulls_first:(,sum(val):asc",
+		"avg(val)):desc,pk",
+	} {
+		_, err := parseQueryParams([]*commonpb.KeyValuePair{
+			{Key: OrderByFieldsKey, Value: wire},
+		}, false, schemapb.DataType_Int64)
+		require.ErrorIs(t, err, merr.ErrParameterInvalid, wire)
 	}
 }
 
@@ -2128,46 +2241,22 @@ func Test_createCntPlan(t *testing.T) {
 }
 
 func Test_queryTask_createPlan(t *testing.T) {
-	collSchema := newTestSchema()
-	t.Run("query without expression", func(t *testing.T) {
-		schema := mustNewSchemaInfo(collSchema)
-		tsk := &QueryTask{
-			request: &milvuspb.QueryRequest{
-				OutputFields: []string{"Int64"},
-			},
-			schema: schema,
-		}
-		err := tsk.createPlan(context.TODO())
-		assert.Error(t, err)
-	})
-
-	t.Run("invalid expression", func(t *testing.T) {
-		schema := mustNewSchemaInfo(collSchema)
-
-		tsk := &QueryTask{
-			schema: schema,
-			request: &milvuspb.QueryRequest{
-				OutputFields: []string{"a"},
-				Expr:         "b > 2",
-			},
-		}
-		err := tsk.createPlan(context.TODO())
-		assert.Error(t, err)
-	})
-
-	t.Run("invalid output fields", func(t *testing.T) {
-		schema := mustNewSchemaInfo(collSchema)
-
-		tsk := &QueryTask{
-			schema: schema,
-			request: &milvuspb.QueryRequest{
-				OutputFields: []string{"b"},
-				Expr:         "a > 2",
-			},
-		}
-		err := tsk.createPlan(context.TODO())
-		assert.Error(t, err)
-	})
+	schema := mustNewSchemaInfo(newTestSchema())
+	for _, tc := range []struct{ name, expr, output string }{
+		{"query without expression", "", "Int64"},
+		{"invalid expression", "b > 2", "a"},
+		{"invalid output fields", "a > 2", "b"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			task := &QueryTask{
+				schema:          schema,
+				RetrieveRequest: &internalpb.RetrieveRequest{},
+				queryParams:     &queryParams{},
+				request:         &milvuspb.QueryRequest{Expr: tc.expr, OutputFields: []string{tc.output}},
+			}
+			require.Error(t, task.createPlan(t.Context()))
+		})
+	}
 }
 
 func TestQueryTask_IDs2Expr(t *testing.T) {
@@ -2195,149 +2284,250 @@ func TestQueryTask_IDs2Expr(t *testing.T) {
 	assert.Equal(t, expectStrExpr, strExpr)
 }
 
+func testDQLTimestampWithTTL(t *testing.T, canSkip func(Cache, commonpb.ConsistencyLevel, bool, uint64) bool) {
+	t.Helper()
+	const (
+		strong  = commonpb.ConsistencyLevel_Strong
+		bounded = commonpb.ConsistencyLevel_Bounded
+	)
+	for _, tc := range []struct {
+		name                string
+		level, defaultLevel commonpb.ConsistencyLevel
+		useDefault          bool
+		ttl, guarantee      uint64
+		key, value          string
+		infoErr             error
+		skip, noLookup      bool
+	}{
+		{name: "strong without TTL", level: strong, skip: true},
+		{name: "strong collection TTL", level: strong, ttl: 1},
+		{name: "strong schema TTL", level: strong, key: common.CollectionTTLConfigKey, value: "3600"},
+		{name: "strong entity TTL", level: strong, key: common.CollectionTTLFieldKey, value: "expires_at"},
+		{name: "empty entity TTL", level: strong, key: common.CollectionTTLFieldKey, skip: true},
+		{name: "explicit timestamp", level: strong, ttl: 1, guarantee: 123, skip: true, noLookup: true},
+		{name: "bounded with TTL", level: bounded, ttl: 1, skip: true, noLookup: true},
+		{name: "eventually with TTL", level: commonpb.ConsistencyLevel_Eventually, ttl: 1, skip: true, noLookup: true},
+		{name: "default strong with TTL", useDefault: true, level: bounded, defaultLevel: strong, ttl: 1},
+		{name: "default strong with TTL and nonzero guarantee", useDefault: true, level: bounded, defaultLevel: strong, ttl: 1, guarantee: 1},
+		{name: "default bounded with TTL", useDefault: true, level: strong, defaultLevel: bounded, ttl: 1, skip: true},
+		{name: "default bounded with TTL and nonzero guarantee", useDefault: true, level: strong, defaultLevel: bounded, ttl: 1, guarantee: 1, skip: true},
+		{name: "missing collection info", infoErr: merr.ErrCollectionNotFound, ttl: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			schema := createTestSchema()
+			if tc.key != "" {
+				schema.Properties = []*commonpb.KeyValuePair{{Key: tc.key, Value: tc.value}}
+			}
+			info := &collectionInfo{Schema: schema, CollectionTTL: tc.ttl, ConsistencyLevel: tc.defaultLevel}
+			infoLookup := mockTest(t, (*metacache.MetaCache).GetCollectionInfo, info, tc.infoErr)
+			require.Equal(t, tc.skip, canSkip(newTestCache(), tc.level, tc.useDefault, tc.guarantee))
+			if tc.noLookup {
+				require.Zero(t, infoLookup.Times())
+			}
+		})
+	}
+}
+
+func TestQueryTaskRequerySkipsTimestampWithTTL(t *testing.T) {
+	infoLookup := mockTest(t, (*metacache.MetaCache).GetCollectionInfo, &collectionInfo{CollectionTTL: 1}, nil)
+	task := &QueryTask{
+		baseTask: baseTask{MetaCache: newTestCache()},
+		request:  &milvuspb.QueryRequest{ConsistencyLevel: commonpb.ConsistencyLevel_Strong},
+		reQuery:  true,
+	}
+	require.True(t, task.CanSkipAllocTimestamp())
+	require.Zero(t, infoLookup.Times())
+}
+
 func TestQueryTask_CanSkipAllocTimestamp(t *testing.T) {
-	dbName := "test_query"
-	collName := "test_skip_alloc_timestamp"
-	collID := UniqueID(111)
-	mockMetaCache := newTestCache()
-
-	t.Run("default consistency level", func(t *testing.T) {
-		qt := &QueryTask{
-			baseTask: baseTask{MetaCache: mockMetaCache},
+	testDQLTimestampWithTTL(t, func(cache Cache, level commonpb.ConsistencyLevel, useDefault bool, guarantee uint64) bool {
+		task := &QueryTask{
+			baseTask: baseTask{MetaCache: cache},
 			request: &milvuspb.QueryRequest{
-				Base:                  nil,
-				DbName:                dbName,
-				CollectionName:        collName,
-				UseDefaultConsistency: true,
+				DbName:                "db",
+				CollectionName:        "collection",
+				ConsistencyLevel:      level,
+				UseDefaultConsistency: useDefault,
+				GuaranteeTimestamp:    guarantee,
 			},
 		}
-		mockTest(t, (*metacache.MetaCache).GetCollectionID, collID, nil)
-		// Sequential consistency-level responses: Eventually, Bounded, Strong.
-		levels := []commonpb.ConsistencyLevel{
-			commonpb.ConsistencyLevel_Eventually,
-			commonpb.ConsistencyLevel_Bounded,
-			commonpb.ConsistencyLevel_Strong,
-		}
-		idx := 0
-		mockTestTo(t, (*metacache.MetaCache).GetCollectionInfo, func(_ *metacache.MetaCache, _ context.Context, _, _ string, _ int64) (*collectionInfo, error) {
-			level := levels[idx]
-			idx++
-			return &collectionInfo{CollID: collID, ConsistencyLevel: level}, nil
+		return task.CanSkipAllocTimestamp()
+	})
+
+	task := &QueryTask{}
+	require.True(t, task.CanSkipAllocTimestamp(), "nil request")
+
+	for _, level := range []commonpb.ConsistencyLevel{
+		commonpb.ConsistencyLevel_Strong,
+		commonpb.ConsistencyLevel_Bounded,
+		commonpb.ConsistencyLevel_Session,
+		commonpb.ConsistencyLevel_Eventually,
+		commonpb.ConsistencyLevel_Customized,
+	} {
+		t.Run(level.String(), func(t *testing.T) {
+			req := &milvuspb.QueryRequest{ConsistencyLevel: level}
+			task := &QueryTask{request: req}
+			require.True(t, task.CanSkipAllocTimestamp())
+
+			req.GuaranteeTimestamp = 123
+			require.True(t, task.CanSkipAllocTimestamp())
+
+			req.QueryParams = []*commonpb.KeyValuePair{{Key: IteratorField, Value: "true"}}
+			require.True(t, task.CanSkipAllocTimestamp(), "iterator continuation")
+			req.GuaranteeTimestamp = 0
+			require.False(t, task.CanSkipAllocTimestamp(), "first iterator page")
 		})
+	}
 
-		skip := qt.CanSkipAllocTimestamp()
-		assert.True(t, skip)
+	// A missing cache cannot establish that the collection needs a TTL cutoff.
+	req := &milvuspb.QueryRequest{UseDefaultConsistency: true}
+	task.request = req
+	require.True(t, task.CanSkipAllocTimestamp())
+	for _, value := range []string{"1", "t", "TRUE", "True"} {
+		req.QueryParams = []*commonpb.KeyValuePair{{Key: IteratorField, Value: value}}
+		require.False(t, task.CanSkipAllocTimestamp(), value)
+	}
+	for _, value := range []string{"false", "invalid"} {
+		req.QueryParams = []*commonpb.KeyValuePair{{Key: IteratorField, Value: value}}
+		require.True(t, task.CanSkipAllocTimestamp(), value)
+	}
+}
 
-		skip = qt.CanSkipAllocTimestamp()
-		assert.True(t, skip)
+// executeLatencyCount is the number of ProxyQueryExecuteLatency
+// observations for label and path.
+func executeLatencyCount(t *testing.T, label, path string) uint64 {
+	m := &dto.Metric{}
+	require.NoError(t, metrics.ProxyQueryExecuteLatency.WithLabelValues(paramtable.GetStringNodeID(), label, path).(prometheus.Metric).Write(m))
+	return m.GetHistogram().GetSampleCount()
+}
 
-		skip = qt.CanSkipAllocTimestamp()
-		assert.False(t, skip)
+func TestQueryTaskPartitionKeyRead(t *testing.T) {
+	ctx := context.Background()
+	schema := createTestSchema().CollectionSchema
+	schema.Fields[2].IsPartitionKey = true
+	info := &collectionInfo{Schema: mustNewSchemaInfo(schema)}
+	mockTest(t, (*metacache.MetaCache).GetCollectionID, int64(100), nil)
+	mockTest(t, (*metacache.MetaCache).GetCollectionInfo, info, nil)
+	mockTest(t, (*metacache.MetaCache).GetPartitions, map[string]int64{"p0": 17}, nil)
+	task := &QueryTask{
+		ctx: ctx, baseTask: baseTask{MetaCache: newTestCache()},
+		RetrieveRequest: &internalpb.RetrieveRequest{Base: &commonpb.MsgBase{}},
+		request:         &milvuspb.QueryRequest{CollectionName: schema.Name, OutputFields: []string{"id"}, Expr: "name == 'alice'"},
+	}
+	t.Run("explicit partition", func(t *testing.T) {
+		task.request.PartitionNames = []string{"p0"}
+		require.ErrorIs(t, task.PreExecute(ctx), merr.ErrParameterInvalid)
+		task.request.PartitionNames = nil
 	})
+	t.Run("partition index unavailable", func(t *testing.T) {
+		mockTest(t, (*metacache.MetaCache).GetPartitionsIndex, nil, merr.ErrServiceUnavailable)
+		require.ErrorIs(t, task.PreExecute(ctx), merr.ErrServiceUnavailable)
+	})
+	t.Run("resolve partition", func(t *testing.T) {
+		mockTest(t, (*metacache.MetaCache).GetPartitionsIndex, []string{"p0"}, nil)
+		require.NoError(t, task.PreExecute(ctx))
+		require.Equal(t, []int64{17}, task.GetPartitionIDs())
+	})
+}
 
-	t.Run("request consistency level", func(t *testing.T) {
-		mockTest(t, (*metacache.MetaCache).GetCollectionInfo,
-			&collectionInfo{
-				CollID:           collID,
-				ConsistencyLevel: commonpb.ConsistencyLevel_Eventually,
-			}, nil)
-
-		qt := &QueryTask{
-			baseTask: baseTask{MetaCache: mockMetaCache},
-			request: &milvuspb.QueryRequest{
-				Base:                  nil,
-				DbName:                dbName,
-				CollectionName:        collName,
-				UseDefaultConsistency: false,
-				ConsistencyLevel:      commonpb.ConsistencyLevel_Eventually,
-			},
+func TestQueryTaskPostExecuteReadErrors(t *testing.T) {
+	ctx := context.Background()
+	newTask := func() *QueryTask {
+		return &QueryTask{
+			ctx:             ctx,
+			schema:          createTestSchema(),
+			queryParams:     &queryParams{},
+			request:         &milvuspb.QueryRequest{},
+			resultBuf:       typeutil.NewConcurrentSet[*internalpb.RetrieveResults](),
+			RetrieveRequest: &internalpb.RetrieveRequest{Base: &commonpb.MsgBase{}},
 		}
-
-		skip := qt.CanSkipAllocTimestamp()
-		assert.True(t, skip)
-
-		qt.request.ConsistencyLevel = commonpb.ConsistencyLevel_Bounded
-		skip = qt.CanSkipAllocTimestamp()
-		assert.True(t, skip)
-
-		qt.request.ConsistencyLevel = commonpb.ConsistencyLevel_Strong
-		skip = qt.CanSkipAllocTimestamp()
-		assert.False(t, skip)
+	}
+	t.Run("canceled before reduce", func(t *testing.T) {
+		task := newTask()
+		canceledCtx, cancel := context.WithCancel(ctx)
+		cancel()
+		task.ctx = canceledCtx
+		require.ErrorIs(t, task.PostExecute(ctx), context.Canceled)
 	})
-
-	t.Run("legacy_guarantee_ts", func(t *testing.T) {
-		qt := &QueryTask{
-			baseTask: baseTask{MetaCache: mockMetaCache},
-			request: &milvuspb.QueryRequest{
-				Base:                  nil,
-				DbName:                dbName,
-				CollectionName:        collName,
-				UseDefaultConsistency: false,
-				ConsistencyLevel:      commonpb.ConsistencyLevel_Strong,
-			},
-		}
-
-		skip := qt.CanSkipAllocTimestamp()
-		assert.False(t, skip)
-
-		qt.request.GuaranteeTimestamp = 1 // eventually
-		skip = qt.CanSkipAllocTimestamp()
-		assert.True(t, skip)
-
-		qt.request.GuaranteeTimestamp = 2 // bounded
-		skip = qt.CanSkipAllocTimestamp()
-		assert.True(t, skip)
+	t.Run("unknown order by column", func(t *testing.T) {
+		task := newTask()
+		task.OrderByFields = []*planpb.OrderByField{{FieldId: -1}}
+		require.ErrorIs(t, task.PostExecute(ctx), merr.ErrParameterInvalid)
 	})
+	t.Run("missing primary key", func(t *testing.T) {
+		task := newTask()
+		task.schema.PkField = nil
+		require.ErrorIs(t, task.PostExecute(ctx), merr.ErrFieldNotFound)
+	})
+	t.Run("unknown output column", func(t *testing.T) {
+		task := newTask()
+		task.OutputFieldsId = []int64{987654}
+		require.Error(t, task.PostExecute(ctx))
+	})
+}
 
-	t.Run("failed", func(t *testing.T) {
-		// GetCollectionInfo returns an error on the first call, then succeeds;
-		// GetCollectionID errors on the second call.
-		infoCalls := 0
-		idCalls := 0
-		mockTestTo(t, (*metacache.MetaCache).GetCollectionID, func(_ *metacache.MetaCache, _ context.Context, _, _ string) (int64, error) {
-			idCalls++
-			if idCalls >= 2 {
-				return 0, errors.New("mock error")
+func TestReadTasksRejectInvalidScope(t *testing.T) {
+	namespace := "ns"
+	for _, tc := range []struct {
+		name                          string
+		idErr, infoErr, partitionsErr error
+		params                        []*commonpb.KeyValuePair
+		namespace                     *string
+		partitions                    []string
+		want                          error
+	}{
+		{name: "collection resolution failed", idErr: merr.ErrServiceUnavailable, want: merr.ErrServiceUnavailable},
+		{name: "collection metadata unavailable", infoErr: merr.ErrServiceUnavailable, want: merr.ErrServiceUnavailable},
+		{name: "partition metadata unavailable", partitions: []string{"p0"}, partitionsErr: merr.ErrServiceUnavailable, want: merr.ErrServiceUnavailable},
+		{name: "invalid partition", partitions: []string{""}, want: merr.ErrParameterInvalid},
+		{name: "unexpected namespace", namespace: &namespace, want: merr.ErrParameterInvalid},
+		{name: "invalid timezone", params: []*commonpb.KeyValuePair{{Key: common.TimezoneKey, Value: "Invalid/Timezone"}}, want: merr.ErrParameterInvalid},
+		{name: "invalid ignore growing", params: []*commonpb.KeyValuePair{{Key: IgnoreGrowingKey, Value: "maybe"}}, want: merr.ErrParameterInvalid},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			schema := createTestSchema()
+			mockTest(t, (*metacache.MetaCache).GetCollectionID, int64(100), tc.idErr)
+			mockTest(t, (*metacache.MetaCache).GetCollectionInfo, &collectionInfo{Schema: schema}, tc.infoErr)
+			mockTest(t, (*metacache.MetaCache).GetPartitions, nil, tc.partitionsErr)
+			query := &QueryTask{
+				ctx: ctx, baseTask: baseTask{MetaCache: newTestCache()},
+				RetrieveRequest: &internalpb.RetrieveRequest{Base: &commonpb.MsgBase{}},
+				request:         &milvuspb.QueryRequest{CollectionName: schema.Name, Expr: "id > 0", QueryParams: tc.params, PartitionNames: tc.partitions, Namespace: tc.namespace},
 			}
-			return collID, nil
-		})
-		mockTestTo(t, (*metacache.MetaCache).GetCollectionInfo, func(_ *metacache.MetaCache, _ context.Context, _, _ string, _ int64) (*collectionInfo, error) {
-			infoCalls++
-			if infoCalls == 1 {
-				return nil, errors.New("mock error")
+			search := &SearchTask{
+				ctx: ctx, baseTask: baseTask{MetaCache: newTestCache()},
+				SearchRequest: &internalpb.SearchRequest{Base: &commonpb.MsgBase{}},
+				request:       &milvuspb.SearchRequest{CollectionName: schema.Name, Nq: 1, SearchParams: tc.params, PartitionNames: tc.partitions, Namespace: tc.namespace},
 			}
-			return &collectionInfo{CollID: collID, ConsistencyLevel: commonpb.ConsistencyLevel_Eventually}, nil
+			require.ErrorIs(t, query.PreExecute(ctx), tc.want)
+			require.ErrorIs(t, search.PreExecute(ctx), tc.want)
 		})
+	}
+}
 
-		qt := &QueryTask{
-			baseTask: baseTask{MetaCache: mockMetaCache},
-			request: &milvuspb.QueryRequest{
-				Base:                  nil,
-				DbName:                dbName,
-				CollectionName:        collName,
-				UseDefaultConsistency: true,
-				ConsistencyLevel:      commonpb.ConsistencyLevel_Eventually,
-			},
-		}
-
-		skip := qt.CanSkipAllocTimestamp()
-		assert.False(t, skip)
-
-		skip = qt.CanSkipAllocTimestamp()
-		assert.False(t, skip)
-
-		qt2 := &QueryTask{
-			baseTask: baseTask{MetaCache: mockMetaCache},
-			request: &milvuspb.QueryRequest{
-				Base:                  nil,
-				DbName:                dbName,
-				CollectionName:        collName,
-				UseDefaultConsistency: false,
-				ConsistencyLevel:      commonpb.ConsistencyLevel_Eventually,
-			},
-		}
-
-		skip = qt2.CanSkipAllocTimestamp()
-		assert.True(t, skip)
-	})
+func TestQueryTaskIteratorByPrimaryKey(t *testing.T) {
+	ctx := context.Background()
+	schema := createTestSchema()
+	schema.Properties = []*commonpb.KeyValuePair{{Key: common.CollectionTTLConfigKey, Value: "60"}}
+	mockTest(t, (*metacache.MetaCache).GetCollectionID, int64(42), nil)
+	mockTest(t, (*metacache.MetaCache).GetCollectionInfo, &collectionInfo{Schema: schema}, nil)
+	mockTest(t, (*metacache.MetaCache).GetPartitions, map[string]int64{"p0": 17}, nil)
+	snapshot := time.Unix(1700000000, 0)
+	task := &QueryTask{
+		ctx: ctx, baseTask: baseTask{MetaCache: newTestCache()},
+		RetrieveRequest: &internalpb.RetrieveRequest{Base: &commonpb.MsgBase{}},
+		ids:             &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{7}}}},
+		request: &milvuspb.QueryRequest{
+			CollectionName: schema.Name, OutputFields: []string{"id"},
+			GuaranteeTimestamp: tsoutil.ComposeTSByTime(snapshot),
+			QueryParams:        []*commonpb.KeyValuePair{{Key: IteratorField, Value: "true"}, {Key: ReduceStopForBestKey, Value: "true"}},
+		},
+	}
+	task.SetTs(tsoutil.ComposeTSByTime(snapshot.Add(time.Hour)))
+	require.NoError(t, task.PreExecute(ctx))
+	require.Equal(t, "id in [ 7 ]", task.request.GetExpr())
+	require.Equal(t, task.request.GuaranteeTimestamp, task.GetMvccTimestamp())
+	require.Equal(t, tsoutil.ComposeTSByTime(snapshot.Add(-time.Minute)), task.GetCollectionTtlTimestamps())
+	require.True(t, task.GetReduceStopForBest())
 }

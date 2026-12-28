@@ -16,6 +16,7 @@ PWD 	  := $(shell pwd)
 GOPATH	:= $(shell $(GO) env GOPATH)
 SHELL 	:= /bin/bash
 OBJPREFIX := "github.com/milvus-io/milvus/cmd/milvus"
+VERSION_PREFIX := "github.com/milvus-io/milvus/cmd/internal/version"
 # Temporary synchronization workaround for the race between Go plugin loading
 # and github.com/bytedance/sonic/loader registering JIT moduledata. All Go
 # plugins loaded by Milvus must use the same tag and linker flag.
@@ -28,6 +29,16 @@ LIBRARY_PATH := $(PWD)/lib
 PGO_PATH := $(PWD)/configs/pgo
 OS := $(shell uname -s)
 mode = Release
+
+# Optional compiler toolchain override for the whole build, e.g.
+#   make milvus WITH_COMPILER=gcc-15
+#   make milvus WITH_COMPILER=clang-19
+# scripts/select_compiler.sh resolves WITH_COMPILER into CC/CXX/CONAN_EXTRA and
+# exports them, so both the 3rdparty dependency graph (conan install) and the
+# C++ core build with the requested compiler instead of the system default.
+# It is a no-op when WITH_COMPILER is unset.
+WITH_COMPILER ?=
+export WITH_COMPILER
 
 # Optional persistent root for Cargo build artifacts. Individual Rust
 # workspaces select their own subdirectories below this root.
@@ -68,6 +79,9 @@ ifeq ($(USE_TSAN), ON)
 ifneq ($(OS),Linux)
 $(error USE_TSAN currently requires Linux)
 endif
+ifneq ($(strip $(WITH_COMPILER)),)
+$(error WITH_COMPILER cannot be combined with USE_TSAN: TSan pins its own clang toolchain via MILVUS_LLVM_ROOT)
+endif
 ifeq ($(USE_ASAN), ON)
 $(error USE_ASAN and USE_TSAN are mutually exclusive)
 endif
@@ -86,6 +100,25 @@ endif
 	export CC CXX MILVUS_LLVM_ROOT
 	MILVUS_GO_BUILD_TAGS := dynamic,sonic,$(SONIC_PLUGIN_SYNC_TAG)
 	TSAN_GO_LDFLAGS := -linkmode=external
+endif
+
+# Instrument the server used by SDK/REST E2E tests; normal builds are unchanged.
+USE_SERVER_COVERAGE ?= OFF
+export USE_SERVER_COVERAGE
+ifneq ($(USE_SERVER_COVERAGE),ON)
+ifneq ($(USE_SERVER_COVERAGE),OFF)
+$(error USE_SERVER_COVERAGE must be ON or OFF)
+endif
+endif
+SERVER_COVERAGE_GO_FLAGS :=
+ifeq ($(USE_SERVER_COVERAGE),ON)
+ifneq ($(OS),Linux)
+$(error USE_SERVER_COVERAGE currently requires Linux)
+endif
+ifeq ($(USE_TSAN),ON)
+$(error USE_SERVER_COVERAGE and USE_TSAN are mutually exclusive)
+endif
+	SERVER_COVERAGE_GO_FLAGS := -cover -covermode=atomic -coverpkg=github.com/milvus-io/milvus/...,command-line-arguments
 endif
 
 use_dynamic_simd = ON
@@ -152,31 +185,55 @@ ifneq ($(filter ON on TRUE True true 1,$(WITH_GPU)),)
     ifeq ($(USE_TSAN),ON)
         $(error USE_TSAN does not support GPU builds)
     endif
+    ifeq ($(USE_SERVER_COVERAGE),ON)
+        $(error USE_SERVER_COVERAGE does not support GPU builds)
+    endif
     ifneq ($(index_engine),cardinal)
         cuda_go_tag := ,cuda
     endif
 endif
 
+ifneq ($(WITH_SSL),)
+ifneq ($(WITH_SSL)/$(OS),system/Linux)
+$(error WITH_SSL accepts system on Linux or can be left unset)
+endif
+# cgo uses the same OpenSSL prefix as the native dependency graph.
+system_openssl_dir := $(PWD)/cmake_build/conan/system-openssl
+override CGO_CPPFLAGS := -DMILVUS_SYSTEM_OPENSSL -I$(system_openssl_dir)/include $(CGO_CPPFLAGS)
+override CGO_LDFLAGS := -L$(system_openssl_dir)/lib $(CGO_LDFLAGS)
+export CGO_CPPFLAGS CGO_LDFLAGS
+endif
+
 # All Go artifacts loaded into the same process must use the same snapshot.
 # Go 1.26.10 resolves v1.0.0 to the certified v1.0.0-c2097c7c (CMVP #5247).
 override GO_FIPS_SNAPSHOT := v1.0.0
+override fips_build_tag := $(if $(filter ON,$(MILVUS_FIPS_ENABLED)),milvus_fips)
 ifeq ($(MILVUS_FIPS_ENABLED),ON)
 ifneq ($(filter rpm,$(MAKECMDGOALS)),)
 $(error MILVUS_FIPS_ENABLED=ON requires the Milvus container layout and is not supported by make rpm)
 endif
-ifneq ($(findstring ',$(MILVUS_GO_BUILD_TAGS))$(findstring ",$(MILVUS_GO_BUILD_TAGS)),)
-$(error FIPS build tags must not contain literal quote characters)
-endif
 	override GOFIPS140 := $(GO_FIPS_SNAPSHOT)
 	export GOFIPS140
-	# Normalize custom tags and use Conan's librdkafka in FIPS builds.
+endif
+ifneq ($(strip $(fips_build_tag) $(WITH_SSL)),)
+ifneq ($(findstring ',$(MILVUS_GO_BUILD_TAGS))$(findstring ",$(MILVUS_GO_BUILD_TAGS)),)
+$(error Go build tags must not contain literal quote characters)
+endif
+	# The static Kafka client embeds its own OpenSSL. Use the shared librdkafka.
 	empty :=
 	space := $(empty) $(empty)
 	comma := ,
-	fips_go_tags := $(subst $(comma), ,$(MILVUS_GO_BUILD_TAGS)$(asan_go_tag)$(cuda_go_tag))
-	override MILVUS_GO_BUILD_TAGS := $(subst $(space),$(comma),$(strip dynamic $(filter-out dynamic milvus_fips,$(fips_go_tags)) milvus_fips))
+	native_go_tags := $(subst $(comma), ,$(MILVUS_GO_BUILD_TAGS)$(asan_go_tag)$(cuda_go_tag))
+	override MILVUS_GO_BUILD_TAGS := $(subst $(space),$(comma),$(strip dynamic $(filter-out dynamic $(fips_build_tag),$(native_go_tags)) $(fips_build_tag)))
 else
 	MILVUS_GO_BUILD_TAGS := $(MILVUS_GO_BUILD_TAGS)$(asan_go_tag)$(cuda_go_tag)
+endif
+ifeq ($(USE_SERVER_COVERAGE),ON)
+	empty :=
+	space := $(empty) $(empty)
+	comma := ,
+	server_coverage_tags := $(subst $(comma), ,$(MILVUS_GO_BUILD_TAGS))
+	override MILVUS_GO_BUILD_TAGS := $(subst $(space),$(comma),$(strip $(filter-out servercoverage,$(server_coverage_tags)) servercoverage))
 endif
 
 # Ensure git works inside containers where .git is owned by a different user.
@@ -198,7 +255,10 @@ ifeq (${ENABLE_AZURE}, false)
 endif
 
 milvus: build-cpp print-build-info build-go build-pyudf-runtime-wheel
-ifeq ($(MILVUS_FIPS_ENABLED),ON)
+ifneq ($(MAKECMDGOALS),build-go)
+build-go: | $(if $(WITH_SSL),build-cpp)
+endif
+ifeq ($(MILVUS_FIPS_ENABLED)/$(WITH_SSL),ON/)
 milvus: build-fips-provider
 
 .PHONY: build-fips-provider
@@ -212,10 +272,15 @@ print-fips-go-module:
 	@printf '%s\n' "$$GOFIPS140"
 
 build-go:
+ifeq ($(WITH_SSL),system)
+	@test -f "$(system_openssl_dir)/lib/libssl.so" && test -f "$(system_openssl_dir)/lib/libcrypto.so" || \
+		{ echo "Run make build-cpp WITH_SSL=system with the OpenSSL 3 development package installed" >&2; exit 1; }
+endif
 	@echo "Building Milvus ..."
-	@source $(PWD)/scripts/setenv.sh && \
+	@source $(PWD)/scripts/select_compiler.sh && \
+		source $(PWD)/scripts/setenv.sh --build && \
 		mkdir -p $(INSTALL_PATH) && go env -w CGO_ENABLED="1" && \
-		CGO_LDFLAGS="$(CGO_LDFLAGS)" CGO_CFLAGS="$(CGO_CFLAGS)" CGO_CXXFLAGS="$(CGO_CXXFLAGS)" GO111MODULE=on $(GO) build -pgo=$(PGO_PATH)/default.pgo -ldflags="$(TSAN_GO_LDFLAGS) $(SONIC_PLUGIN_SYNC_LDFLAG) -r $${RPATH} -X '$(OBJPREFIX).BuildTags=$(BUILD_TAGS)' -X '$(OBJPREFIX).BuildTime=$(BUILD_TIME)' -X '$(OBJPREFIX).GitCommit=$(GIT_COMMIT)' -X '$(OBJPREFIX).GoVersion=$(GO_VERSION)' -X '$(OBJPREFIX).MilvusVersion=$(MILVUS_VERSION)'" \
+		CGO_LDFLAGS="$(CGO_LDFLAGS)" CGO_CFLAGS="$(CGO_CFLAGS)" CGO_CXXFLAGS="$(CGO_CXXFLAGS)" GO111MODULE=on $(GO) build $(SERVER_COVERAGE_GO_FLAGS) -pgo=$(PGO_PATH)/default.pgo -ldflags="$(TSAN_GO_LDFLAGS) $(SONIC_PLUGIN_SYNC_LDFLAG) -r $${RPATH} $(BUILD_INFO_LDFLAGS)" \
 		-tags "$(MILVUS_GO_BUILD_TAGS)" -o $(INSTALL_PATH)/milvus $(PWD)/cmd/main.go 1>/dev/null
 
 get-build-deps:
@@ -328,9 +393,17 @@ static-check: getdeps
 	@$(PWD)/scripts/check_segcore_error_boundaries.sh
 
 verifiers: build-cpp getdeps cppcheck rustcheck fmt static-check
+	@echo "Vetting server coverage build tag and exporter protocol"
+	@source $(PWD)/scripts/setenv.sh && GO111MODULE=on GOFLAGS=-buildvcs=false $(GO) vet -tags dynamic,test,servercoverage ./cmd/coverage/... ./cmd/milvus/...
+	@bash $(PWD)/tests/scripts/test_server_coverage_export.sh
 ifeq ($(OS),Linux)
 	@echo "Compiling and linking the FIPS package tests"
 	@cd pkg && CGO_ENABLED=1 GOFIPS140=$(GO_FIPS_SNAPSHOT) $(GO) test -tags=milvus_fips -c -o /dev/null ./util/fips
+	@if pkg-config --exists 'libssl >= 3' 'libssl < 4'; then \
+		bash "$(PWD)/scripts/test_system_openssl_build.sh" && \
+		cd pkg && CGO_ENABLED=1 CGO_CPPFLAGS="-DMILVUS_SYSTEM_OPENSSL $(CGO_CPPFLAGS)" GOFIPS140=$(GO_FIPS_SNAPSHOT) \
+			$(GO) test -tags=milvus_fips -count=1 ./util/fips; \
+	else echo "Skipping system OpenSSL test: Linux OpenSSL 3 development package unavailable"; fi
 endif
 
 # Build various components locally.
@@ -345,7 +418,7 @@ meta-migration:
 	@echo "Building migration tool ..."
 	@source $(PWD)/scripts/setenv.sh && \
     		mkdir -p $(INSTALL_PATH) && go env -w CGO_ENABLED="1" && \
-    		GO111MODULE=on $(GO) build -pgo=$(PGO_PATH)/default.pgo -ldflags="-r $${RPATH} -X '$(OBJPREFIX).BuildTags=$(BUILD_TAGS)' -X '$(OBJPREFIX).BuildTime=$(BUILD_TIME)' -X '$(OBJPREFIX).GitCommit=$(GIT_COMMIT)' -X '$(OBJPREFIX).GoVersion=$(GO_VERSION)' -X '$(OBJPREFIX).MilvusVersion=$(MILVUS_VERSION)'" \
+		GO111MODULE=on $(GO) build -pgo=$(PGO_PATH)/default.pgo -ldflags="-r $${RPATH} $(BUILD_INFO_LDFLAGS)" \
     		-tags dynamic -o $(INSTALL_PATH)/meta-migration $(MIGRATION_PATH)/main.go 1>/dev/null
 
 INTERATION_PATH = $(PWD)/tests/integration
@@ -359,8 +432,10 @@ FAILPOINT_FIXTURE_PATH ?= $(PWD)/cmake_build/failpoint-fixture
 build-failpoint-fixture:
 	@bash $(PWD)/scripts/build_failpoint_fixture.sh "$(FAILPOINT_FIXTURE_PATH)"
 
+# Both packages share one coverage file. Only the first invocation may reset it.
 integration-test-failpoint: getdeps build-failpoint-fixture
 	@env MILVUS_FAILPOINT_WORK_DIR="$(FAILPOINT_FIXTURE_PATH)" MILVUS_INTEGRATION_COVERAGE_APPEND="$(MILVUS_INTEGRATION_COVERAGE_APPEND)" bash $(PWD)/scripts/run_intergration_test.sh --package ./idempotency "$(INSTALL_PATH)/gotestsum --"
+	@env MILVUS_FAILPOINT_WORK_DIR="$(FAILPOINT_FIXTURE_PATH)" MILVUS_INTEGRATION_COVERAGE_APPEND="true" bash $(PWD)/scripts/run_intergration_test.sh --package ./pklookup "$(INSTALL_PATH)/gotestsum --"
 
 build-cmek-fixtures:
 	@echo "Building CMEK fixture plugins ..."
@@ -371,11 +446,11 @@ integration-test: integration-test-base integration-test-cmek integration-test-f
 
 integration-test-base: getdeps
 	@echo "Running integration tests excluding CMEK and failpoint fixtures ..."
-	@(bash $(PWD)/scripts/run_intergration_test.sh --exclude-package ./cmek --exclude-package ./idempotency "$(INSTALL_PATH)/gotestsum --")
+	@(bash $(PWD)/scripts/run_intergration_test.sh --exclude-package ./cmek/... --exclude-package ./idempotency --exclude-package ./pklookup "$(INSTALL_PATH)/gotestsum --")
 
 integration-test-cmek: getdeps build-cmek-fixtures
 	@echo "Running CMEK integration tests ..."
-	@(env MILVUS_CMEK_FIXTURE_DIR="$(CMEK_FIXTURE_PATH)" MILVUS_INTEGRATION_COVERAGE_APPEND="$(MILVUS_INTEGRATION_COVERAGE_APPEND)" bash $(PWD)/scripts/run_intergration_test.sh --package ./cmek "$(INSTALL_PATH)/gotestsum --")
+	@(env MILVUS_CMEK_FIXTURE_DIR="$(CMEK_FIXTURE_PATH)" MILVUS_INTEGRATION_COVERAGE_APPEND="$(MILVUS_INTEGRATION_COVERAGE_APPEND)" bash $(PWD)/scripts/run_intergration_test.sh --package ./cmek/... "$(INSTALL_PATH)/gotestsum --")
 
 BUILD_TAGS = $(shell git describe --tags --always --dirty="-dev")
 ifneq ($(filter ON on TRUE True true 1,$(WITH_GPU)),)
@@ -386,10 +461,16 @@ GIT_COMMIT = $(shell git rev-parse --short HEAD)
 GO_VERSION = $(shell go version)
 BUILD_DATE = $(shell date -u +%Y%m%d)
 MILVUS_VERSION := $(shell tag=$$(git describe --exact-match --tags --match 'v*' 2>/dev/null) && echo "$$tag" | sed 's/^v//' || echo "$(GIT_BRANCH_SAFE)-$(BUILD_DATE)-$(GIT_COMMIT)")
+BUILD_INFO_LDFLAGS = -X '$(OBJPREFIX).BuildTags=$(BUILD_TAGS)' \
+                     -X '$(OBJPREFIX).BuildTime=$(BUILD_TIME)' \
+                     -X '$(OBJPREFIX).GitCommit=$(GIT_COMMIT)' \
+                     -X '$(OBJPREFIX).GoVersion=$(GO_VERSION)' \
+                     -X '$(VERSION_PREFIX).BuildVersion=$(MILVUS_VERSION)'
 
 print-build-info:
 	@echo "Index Engine: $(index_engine)"
 	@echo "WITH_GPU: $(WITH_GPU)"
+	@echo "WITH_COMPILER: $(WITH_COMPILER)"
 	@echo "Build Tag: $(BUILD_TAGS)"
 	@echo "Build Time: $(BUILD_TIME)"
 	@echo "Git Commit: $(GIT_COMMIT)"
@@ -405,7 +486,7 @@ download-milvus-proto:
 
 build-3rdparty:
 	@echo "Build 3rdparty ..."
-	@(env bash $(PWD)/scripts/3rdparty_build.sh -t ${mode})
+	@(source $(PWD)/scripts/select_compiler.sh && env bash $(PWD)/scripts/3rdparty_build.sh -t ${mode})
 
 generated-proto-without-cpp: download-milvus-proto get-proto-deps
 	@echo "Generate proto ..."
@@ -429,15 +510,15 @@ check-segcore-codes-product: generate-segcore-codes
 
 build-cpp: generated-proto plan-parser-lib
 	@echo "Building Milvus cpp library ..."
-	@(env TANTIVY_ANALYZER_REMOTE_TLS=$(tantivy_analyzer_remote_tls) bash $(PWD)/scripts/core_build.sh -t ${mode} -a ${use_asan} -T ${use_tsan} -n ${use_disk_index} -y ${use_dynamic_simd} ${AZURE_OPTION} -x ${index_engine} -G ${WITH_GPU} -f $(tantivy_features) -S ${use_svs} -R ${with_crt})
+	@(source $(PWD)/scripts/select_compiler.sh && env TANTIVY_ANALYZER_REMOTE_TLS=$(tantivy_analyzer_remote_tls) bash $(PWD)/scripts/core_build.sh -t ${mode} -a ${use_asan} -T ${use_tsan} -n ${use_disk_index} -y ${use_dynamic_simd} ${AZURE_OPTION} -x ${index_engine} -G ${WITH_GPU} -f $(tantivy_features) -S ${use_svs} -R ${with_crt})
 
 build-cpp-with-unittest: generated-proto plan-parser-lib
 	@echo "Building Milvus cpp library with unittest ... "
-	@(env TANTIVY_ANALYZER_REMOTE_TLS=$(tantivy_analyzer_remote_tls) bash $(PWD)/scripts/core_build.sh -t ${mode} -a ${use_asan} -T ${use_tsan} -u -n ${use_disk_index} -y ${use_dynamic_simd} ${AZURE_OPTION} -x ${index_engine} -G ${WITH_GPU} -f $(tantivy_features) -S ${use_svs} -R ${with_crt})
+	@(source $(PWD)/scripts/select_compiler.sh && env TANTIVY_ANALYZER_REMOTE_TLS=$(tantivy_analyzer_remote_tls) bash $(PWD)/scripts/core_build.sh -t ${mode} -a ${use_asan} -T ${use_tsan} -u -n ${use_disk_index} -y ${use_dynamic_simd} ${AZURE_OPTION} -x ${index_engine} -G ${WITH_GPU} -f $(tantivy_features) -S ${use_svs} -R ${with_crt})
 
 build-cpp-with-coverage: generated-proto plan-parser-lib
 	@echo "Building Milvus cpp library with coverage and unittest ..."
-	@(env TANTIVY_ANALYZER_REMOTE_TLS=$(tantivy_analyzer_remote_tls) bash $(PWD)/scripts/core_build.sh -t ${mode} -a ${use_asan} -T ${use_tsan} -u -c -n ${use_disk_index} -y ${use_dynamic_simd} ${AZURE_OPTION} -x ${index_engine} -G ${WITH_GPU} -f $(tantivy_features) -S ${use_svs} -R ${with_crt})
+	@(source $(PWD)/scripts/select_compiler.sh && env TANTIVY_ANALYZER_REMOTE_TLS=$(tantivy_analyzer_remote_tls) bash $(PWD)/scripts/core_build.sh -t ${mode} -a ${use_asan} -T ${use_tsan} -u -c -n ${use_disk_index} -y ${use_dynamic_simd} ${AZURE_OPTION} -x ${index_engine} -G ${WITH_GPU} -f $(tantivy_features) -S ${use_svs} -R ${with_crt})
 
 check-proto-product: generated-proto
 	 @(env bash $(PWD)/scripts/check_proto_product.sh)
@@ -637,6 +718,9 @@ install: export MILVUS_AUDIT_AWS_RUNTIME ?= ON
 install: milvus build-pyudf-runtime-wheel
 	@echo "Installing binary to './bin'"
 	@(env GOPATH=$(GOPATH) LIBRARY_PATH=$(LIBRARY_PATH) MILVUS_FIPS_ENABLED="$(MILVUS_FIPS_ENABLED)" bash $(PWD)/scripts/install_milvus.sh)
+ifeq ($(MILVUS_FIPS_ENABLED),ON)
+	@python3 scripts/check_fips_s2n.py "$(LIBRARY_PATH)"
+endif
 	@echo "Installation successful."
 
 clean:
@@ -672,7 +756,7 @@ rpm: install
 	@cp -r lib ~/rpmbuild/BUILD/
 	@cp -r configs ~/rpmbuild/BUILD/
 	@cp -r build/rpm/services ~/rpmbuild/BUILD/
-	@QA_RPATHS="$$[ 0x001|0x0002|0x0020 ]" rpmbuild $(if $(wildcard $(LIBRARY_PATH)/libsvs_runtime.so),--with,--without) svs -ba ./build/rpm/milvus.spec
+	@QA_RPATHS="$$[ 0x001|0x0002|0x0020 ]" rpmbuild $(if $(filter system,$(WITH_SSL)),--with system_openssl) $(if $(wildcard $(LIBRARY_PATH)/libsvs_runtime.so),--with,--without) svs -ba ./build/rpm/milvus.spec
 
 generate-mockery-types: getdeps
 	# MixCoord
@@ -733,7 +817,7 @@ generate-mockery-flushcommon: getdeps
 
 generate-mockery-metastore: getdeps
 	$(INSTALL_PATH)/mockery --name=RootCoordCatalog --dir=$(PWD)/internal/metastore --output=$(PWD)/internal/metastore/mocks --filename=mock_rootcoord_catalog.go --with-expecter --structname=RootCoordCatalog --outpkg=mocks
-	$(INSTALL_PATH)/mockery --name=DataCoordCatalog --dir=$(PWD)/internal/metastore --output=$(PWD)/internal/metastore/mocks --filename=mock_datacoord_catalog.go --with-expecter --structname=DataCoordCatalog --outpkg=mocks
+	$(INSTALL_PATH)/mockery --name=GenericCatalog --dir=$(PWD)/internal/metastore --output=$(PWD)/internal/metastore/mocks --filename=mock_generic_catalog.go --with-expecter --structname=GenericCatalog --outpkg=mocks
 	$(INSTALL_PATH)/mockery --name=QueryCoordCatalog --dir=$(PWD)/internal/metastore --output=$(PWD)/internal/metastore/mocks --filename=mock_querycoord_catalog.go --with-expecter --structname=QueryCoordCatalog --outpkg=mocks
 
 generate-mockery-utils: getdeps
@@ -783,7 +867,7 @@ mmap-migration:
 	@echo "Building migration tool ..."
 	@source $(PWD)/scripts/setenv.sh && \
     		mkdir -p $(INSTALL_PATH) && go env -w CGO_ENABLED="1" && \
-    		GO111MODULE=on $(GO) build -pgo=$(PGO_PATH)/default.pgo -ldflags="-r $${RPATH} -X '$(OBJPREFIX).BuildTags=$(BUILD_TAGS)' -X '$(OBJPREFIX).BuildTime=$(BUILD_TIME)' -X '$(OBJPREFIX).GitCommit=$(GIT_COMMIT)' -X '$(OBJPREFIX).GoVersion=$(GO_VERSION)' -X '$(OBJPREFIX).MilvusVersion=$(MILVUS_VERSION)'" \
+		GO111MODULE=on $(GO) build -pgo=$(PGO_PATH)/default.pgo -ldflags="-r $${RPATH} $(BUILD_INFO_LDFLAGS)" \
     		-tags dynamic -o $(INSTALL_PATH)/mmap-migration $(MMAP_MIGRATION_PATH)/main.go 1>/dev/null
 
 # Wire-format limits that segcore and Go both enforce are one contract with two

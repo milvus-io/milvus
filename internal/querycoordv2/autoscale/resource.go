@@ -40,6 +40,7 @@ type ResourceUsage struct {
 type EstimateOptions struct {
 	MmapVectorField                    bool
 	MmapScalarField                    bool
+	EnabledJSONKeyStats                bool
 	MmapJSONStats                      bool
 	TieredEvictionEnabled              bool
 	TieredMemoryCacheRatio             float64
@@ -55,6 +56,7 @@ func DefaultEstimateOptions() EstimateOptions {
 	return EstimateOptions{
 		MmapVectorField:                    queryNodeCfg.MmapVectorField.GetAsBool(),
 		MmapScalarField:                    queryNodeCfg.MmapScalarField.GetAsBool(),
+		EnabledJSONKeyStats:                paramtable.Get().CommonCfg.EnabledJSONKeyStats.GetAsBool(),
 		MmapJSONStats:                      queryNodeCfg.MmapJSONStats.GetAsBool(),
 		TieredEvictionEnabled:              queryNodeCfg.TieredEvictionEnabled.GetAsBool(),
 		TieredMemoryCacheRatio:             queryNodeCfg.TieredEvictableMemoryCacheRatio.GetAsFloat(),
@@ -214,6 +216,7 @@ func (options EstimateOptions) segmentFinalEstimateOptions() loadresource.Segmen
 	return loadresource.SegmentFinalEstimateOptions{
 		MmapVectorField:                    options.MmapVectorField,
 		MmapScalarField:                    options.MmapScalarField,
+		EnabledJSONKeyStats:                options.EnabledJSONKeyStats,
 		MmapJSONStats:                      options.MmapJSONStats,
 		DeltaDataExpansionFactor:           options.DeltaDataExpansionFactor,
 		JSONKeyStatsExpansionFactor:        options.JSONKeyStatsExpansionFactor,

@@ -35,6 +35,16 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
+func testPKStats(t *testing.T, pks []storage.PrimaryKey) *storage.PkStatistics {
+	t.Helper()
+	stats, err := storage.NewPrimaryKeyStats(100, int64(pks[0].Type()), int64(len(pks)))
+	require.NoError(t, err)
+	for _, pk := range pks {
+		stats.Update(pk)
+	}
+	return &storage.PkStatistics{PkFilter: stats.BF, MinPK: stats.MinPk, MaxPK: stats.MaxPk}
+}
+
 func TestInt64Pk(t *testing.T) {
 	paramtable.Init()
 	batchSize := 100
@@ -46,11 +56,11 @@ func TestInt64Pk(t *testing.T) {
 	}
 
 	bfs := NewBloomFilterSet(1, 1, commonpb.SegmentState_Sealed)
-	bfs.UpdatePkCandidate(pks)
+	bfs.currentStat = testPKStats(t, pks)
 
 	for i := 0; i < batchSize; i++ {
-		lc := storage.NewLocationsCache(pks[i])
-		ret := bfs.MayPkExist(lc)
+		lc := storage.NewBatchLocationsCache(pks[i : i+1])
+		ret := bfs.BatchPkExist(lc)[0]
 		assert.True(t, ret)
 	}
 
@@ -70,11 +80,11 @@ func TestVarCharPk(t *testing.T) {
 	}
 
 	bfs := NewBloomFilterSet(1, 1, commonpb.SegmentState_Sealed)
-	bfs.UpdatePkCandidate(pks)
+	bfs.currentStat = testPKStats(t, pks)
 
 	for i := 0; i < batchSize; i++ {
-		lc := storage.NewLocationsCache(pks[i])
-		ret := bfs.MayPkExist(lc)
+		lc := storage.NewBatchLocationsCache(pks[i : i+1])
+		ret := bfs.BatchPkExist(lc)[0]
 		assert.True(t, ret)
 	}
 }
@@ -89,7 +99,7 @@ func TestHistoricalStat(t *testing.T) {
 	}
 
 	bfs := NewBloomFilterSet(1, 1, commonpb.SegmentState_Sealed)
-	bfs.UpdatePkCandidate(pks)
+	bfs.currentStat = testPKStats(t, pks)
 
 	// mock historical bf
 	bfs.AddHistoricalStats(bfs.currentStat)
@@ -97,8 +107,8 @@ func TestHistoricalStat(t *testing.T) {
 	bfs.currentStat = nil
 
 	for i := 0; i < batchSize; i++ {
-		lc := storage.NewLocationsCache(pks[i])
-		ret := bfs.MayPkExist(lc)
+		lc := storage.NewBatchLocationsCache(pks[i : i+1])
+		ret := bfs.BatchPkExist(lc)[0]
 		assert.True(t, ret)
 	}
 
@@ -127,7 +137,7 @@ func TestMemSize(t *testing.T) {
 		}
 
 		bfs := NewBloomFilterSet(1, 1, commonpb.SegmentState_Sealed)
-		bfs.UpdatePkCandidate(pks)
+		bfs.currentStat = testPKStats(t, pks)
 
 		size := bfs.MemSize()
 		assert.Greater(t, size, int64(0))
@@ -146,7 +156,7 @@ func TestMemSize(t *testing.T) {
 		}
 
 		bfs := NewBloomFilterSet(1, 1, commonpb.SegmentState_Sealed)
-		bfs.UpdatePkCandidate(pks)
+		bfs.currentStat = testPKStats(t, pks)
 
 		currentSize := bfs.MemSize()
 
@@ -169,7 +179,7 @@ func TestMemSize(t *testing.T) {
 		}
 
 		bfs := NewBloomFilterSet(1, 1, commonpb.SegmentState_Sealed)
-		bfs.UpdatePkCandidate(pks)
+		bfs.currentStat = testPKStats(t, pks)
 
 		singleSize := bfs.MemSize()
 
@@ -190,7 +200,7 @@ func TestMemSize(t *testing.T) {
 		}
 
 		bfs := NewBloomFilterSet(1, 1, commonpb.SegmentState_Sealed)
-		bfs.UpdatePkCandidate(pks)
+		bfs.currentStat = testPKStats(t, pks)
 
 		size := bfs.MemSize()
 		assert.Greater(t, size, int64(0))
@@ -203,7 +213,7 @@ func TestLazyBloomFilterSetLoadsOnce(t *testing.T) {
 	pk := storage.NewInt64PrimaryKey(42)
 	other := storage.NewInt64PrimaryKey(43)
 	stats := NewBloomFilterSet(1, 2, commonpb.SegmentState_Sealed)
-	stats.UpdatePkCandidate([]storage.PrimaryKey{pk})
+	stats.currentStat = testPKStats(t, []storage.PrimaryKey{pk})
 
 	prepareCtx, cancelPrep := context.WithCancel(t.Context())
 	defer cancelPrep()
@@ -225,7 +235,7 @@ func TestLazyBloomFilterSetLoadsOnce(t *testing.T) {
 	cancelPrep()
 
 	bfs.Charge()
-	require.False(t, bfs.IsResourceCharged())
+	require.False(t, bfs.resourceCharged)
 	require.Zero(t, bfs.MemSize())
 	require.Zero(t, loads.Load())
 
@@ -239,7 +249,7 @@ func TestLazyBloomFilterSetLoadsOnce(t *testing.T) {
 	for range 16 {
 		readers.Go(func() {
 			assert.False(t, bfs.PkCandidateExist())
-			assert.True(t, bfs.MayPkExist(storage.NewLocationsCache(other)))
+			assert.True(t, bfs.BatchPkExist(storage.NewBatchLocationsCache([]storage.PrimaryKey{other}))[0])
 		})
 	}
 	readers.Wait()
@@ -252,12 +262,12 @@ func TestLazyBloomFilterSetLoadsOnce(t *testing.T) {
 	require.True(t, bfs.PkCandidateExist())
 	require.Equal(t, []bool{true, false}, bfs.BatchPkExist(storage.NewBatchLocationsCache(pks)))
 	require.Equal(t, stats.MemSize(), bfs.MemSize())
-	require.True(t, bfs.IsResourceCharged())
+	require.True(t, bfs.resourceCharged)
 	require.EqualValues(t, 1, loads.Load())
 
 	bfs.Refund()
 	bfs.Charge()
-	require.False(t, bfs.IsResourceCharged())
+	require.False(t, bfs.resourceCharged)
 }
 
 func TestLazyBloomFilterSetRetriesWithoutDroppingPKs(t *testing.T) {
@@ -266,7 +276,7 @@ func TestLazyBloomFilterSetRetriesWithoutDroppingPKs(t *testing.T) {
 	pk := storage.NewInt64PrimaryKey(42)
 	other := storage.NewInt64PrimaryKey(43)
 	stats := NewBloomFilterSet(1, 2, commonpb.SegmentState_Sealed)
-	stats.UpdatePkCandidate([]storage.PrimaryKey{pk})
+	stats.currentStat = testPKStats(t, []storage.PrimaryKey{pk})
 	var loads atomic.Int32
 	bfs := NewLazyBloomFilterSet(t.Context(), 1, 2, func(_ context.Context, publish func([]*storage.PkStatistics)) error {
 		if loads.Add(1) <= 2 {
@@ -288,11 +298,11 @@ func TestLazyBloomFilterSetRetriesWithoutDroppingPKs(t *testing.T) {
 		bfs.lazy.mu.Unlock()
 		require.Equal(t, wantDelay, delay)
 		require.False(t, retryAt.IsZero())
-		require.True(t, bfs.MayPkExist(storage.NewLocationsCache(other)))
+		require.True(t, bfs.BatchPkExist(storage.NewBatchLocationsCache([]storage.PrimaryKey{other}))[0])
 		require.Equal(t, []bool{true, true}, bfs.BatchPkExist(storage.NewBatchLocationsCache(pks)))
 		require.Nil(t, bfs.GetMinPk())
 		require.Zero(t, bfs.MemSize())
-		require.False(t, bfs.IsResourceCharged())
+		require.False(t, bfs.resourceCharged)
 		require.EqualValues(t, i+1, loads.Load())
 
 		bfs.lazy.mu.Lock()
@@ -304,7 +314,7 @@ func TestLazyBloomFilterSetRetriesWithoutDroppingPKs(t *testing.T) {
 	waitForLazyBloomLoad(t, bfs)
 	require.Equal(t, []bool{true, false}, bfs.BatchPkExist(storage.NewBatchLocationsCache(pks)))
 	require.EqualValues(t, 3, loads.Load())
-	require.True(t, bfs.IsResourceCharged())
+	require.True(t, bfs.resourceCharged)
 }
 
 func TestLazyBloomFilterSetRefundDuringLoad(t *testing.T) {
@@ -326,7 +336,7 @@ func TestLazyBloomFilterSetRefundDuringLoad(t *testing.T) {
 	bfs.Refund()
 	waitForLazyBloomLoad(t, bfs)
 	require.False(t, bfs.PkCandidateExist())
-	require.False(t, bfs.IsResourceCharged())
+	require.False(t, bfs.resourceCharged)
 	require.Empty(t, bfs.historyStats)
 }
 

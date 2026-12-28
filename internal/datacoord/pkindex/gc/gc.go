@@ -58,14 +58,21 @@ type Config struct {
 	// version and outside the RetainVersions newest versions before it is
 	// deleted.
 	RetainDuration time.Duration
+	// DropTolerance is the minimum age of the objects of an index that
+	// datacoord deleted, or of an index of a collection that does not exist,
+	// before the GC by index ID removes them. See runIndexes.
+	DropTolerance time.Duration
+	// MissingTolerance is the minimum age of the objects of an index ID that
+	// datacoord meta does not have before the GC by index ID removes them.
+	MissingTolerance time.Duration
 }
 
-// Reclaimer raises the reclaimed SST ID of the pointer of a vchannel, on the
-// predicate that the stored pointer is still pointer, the value the GC read.
-// After a nil return, no flush can add an SST at or below id. It is
-// implemented by manifest.Manager.
+// Reclaimer raises the reclaimed SST ID of the pointer of an index on a
+// vchannel, on the predicate that the stored pointer is still pointer, the
+// value the GC read. After a nil return, no flush can add an SST at or below
+// id. It is implemented by manifest.Manager.
 type Reclaimer interface {
-	AdvanceMaxReclaimedSSTID(ctx context.Context, collectionID int64, vchannel string, pointer string, id int64) error
+	AdvanceMaxReclaimedSSTID(ctx context.Context, collectionID, indexID int64, vchannel string, pointer string, id int64) error
 }
 
 // Paused reports whether garbage collection of a collection is paused, for
@@ -73,15 +80,23 @@ type Reclaimer interface {
 // the GC is never paused.
 type Paused func(collectionID int64) bool
 
-// InFlightOutputs returns the SST IDs that running compactions of a vchannel
-// may still commit. It must list an output from before its upload until its
-// commit takes effect or its task is abandoned for good. A nil function means
-// that no compaction runs.
-type InFlightOutputs func(ctx context.Context, collectionID int64, vchannel string) ([]int64, error)
+// OutputRange is a half-open range of reserved SST IDs. Its zero value is empty.
+// Each index on a vchannel has at most one in-flight compaction attempt.
+type OutputRange struct {
+	Begin int64
+	End   int64
+}
 
-// GC deletes, for each vchannel that has a manifest pointer, the manifest
-// bodies outside the retention and the SSTs that no retained body references.
-// It reads the current version from the meta store, never from a cache.
+// InFlightOutputs snapshots the ID range of the current compaction attempt of
+// an index on a vchannel. An empty range or nil function means no registered
+// outputs. GC reads it before the pointer; the reclaimed-ID fence protects
+// against a commit of outputs missed by this snapshot, including a later
+// registration.
+type InFlightOutputs func(ctx context.Context, collectionID, indexID int64, vchannel string) (OutputRange, error)
+
+// GC deletes, for each index on a vchannel that has a manifest pointer, the
+// manifest bodies outside the retention and the SSTs that no retained body
+// references. It reads the current version from the meta store, never from a cache.
 type GC struct {
 	meta      manifest.MetaStore
 	store     manifest.ObjectStore
@@ -91,10 +106,20 @@ type GC struct {
 	inFlight  InFlightOutputs
 	paused    Paused
 	now       func() time.Time
+	observer  manifest.Observer
+
+	// indexDeps and dropper are set by EnableDroppedIndexGC; nil disables the
+	// GC by index ID.
+	indexDeps *IndexDeps
+	dropper   IndexDropper
 
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
 }
+
+// SetObserver sets the observer told of every current manifest a round reads.
+// Call it before Start.
+func (g *GC) SetObserver(o manifest.Observer) { g.observer = o }
 
 // New returns a GC over the pointers in meta and the objects in store, under
 // rootPath of the object storage. Before it deletes SSTs of a vchannel, it
@@ -105,7 +130,8 @@ type GC struct {
 func New(meta manifest.MetaStore, store manifest.ObjectStore, rootPath string,
 	cfg Config, reclaimer Reclaimer, inFlight InFlightOutputs, paused Paused,
 ) (*GC, error) {
-	if cfg.Interval <= 0 || cfg.Grace < MinGrace || cfg.RetainVersions < 0 || cfg.RetainDuration < 0 {
+	if cfg.Interval <= 0 || cfg.Grace < MinGrace || cfg.RetainVersions < 0 || cfg.RetainDuration < 0 ||
+		cfg.DropTolerance < 0 || cfg.MissingTolerance < 0 {
 		return nil, errors.Wrapf(ErrInvalidConfig, "%+v", cfg)
 	}
 	return &GC{meta: meta, store: store, rootPath: rootPath, cfg: cfg, reclaimer: reclaimer, inFlight: inFlight, paused: paused, now: time.Now}, nil
@@ -158,16 +184,19 @@ func (g *GC) RunOnce(ctx context.Context) error {
 		if ctx.Err() != nil {
 			return nil
 		}
-		collectionID, vchannel, ok := manifest.ParsePointerKey(key)
+		collectionID, indexID, vchannel, ok := manifest.ParsePointerKey(key)
 		if !ok || g.isPaused(collectionID) {
 			continue
 		}
-		if err := g.runVChannel(ctx, collectionID, vchannel); err != nil {
+		if err := g.runVChannel(ctx, collectionID, indexID, vchannel); err != nil {
 			mlog.Warn(ctx, "pkindex gc of vchannel failed",
-				mlog.FieldCollectionID(collectionID), mlog.FieldVChannel(vchannel), mlog.Err(err))
+				mlog.FieldCollectionID(collectionID), mlog.Int64("indexID", indexID), mlog.FieldVChannel(vchannel), mlog.Err(err))
 		}
 	}
-	return nil
+	if g.indexDeps == nil || ctx.Err() != nil {
+		return nil
+	}
+	return g.runIndexes(ctx, keys)
 }
 
 // runVChannel collects one vchannel. It reads the in-flight compaction
@@ -182,27 +211,32 @@ func (g *GC) RunOnce(ctx context.Context) error {
 // body nor an in-flight output, raises the reclaimed SST ID of the pointer it
 // read to the highest selected ID, and deletes the selected SSTs only when
 // that succeeds.
-func (g *GC) runVChannel(ctx context.Context, collectionID int64, vchannel string) error {
+func (g *GC) runVChannel(ctx context.Context, collectionID, indexID int64, vchannel string) error {
 	live := map[int64]struct{}{}
+	var outputs OutputRange
 	if g.inFlight != nil {
-		outputs, err := g.inFlight(ctx, collectionID, vchannel)
+		var err error
+		outputs, err = g.inFlight(ctx, collectionID, indexID, vchannel)
 		if err != nil {
 			return markUnavailable(err, "read in-flight compaction outputs of %s", vchannel)
 		}
-		for _, id := range outputs {
-			live[id] = struct{}{}
-		}
 	}
-	cur, curKey, pointer, err := g.current(ctx, collectionID, vchannel)
+	cur, curKey, pointer, err := g.current(ctx, collectionID, indexID, vchannel)
 	if err != nil || cur == nil {
 		return err
 	}
-	dir := pkindex.ManifestDir(g.rootPath, collectionID, vchannel)
-	if _, ok := pkindex.ParseManifestBodyKey(dir, curKey); !ok || cur.GetSstBasePath() != pkindex.SSTBasePath(g.rootPath, collectionID, vchannel) {
+	dir := pkindex.ManifestDir(g.rootPath, collectionID, indexID, vchannel)
+	if _, ok := pkindex.ParseManifestBodyKey(dir, curKey); !ok || cur.GetSstBasePath() != pkindex.SSTBasePath(g.rootPath, collectionID, indexID, vchannel) {
 		mlog.Warn(ctx, "pkindex gc skips vchannel whose manifest does not match the layout",
-			mlog.FieldCollectionID(collectionID), mlog.FieldVChannel(vchannel),
+			mlog.FieldCollectionID(collectionID), mlog.Int64("indexID", indexID), mlog.FieldVChannel(vchannel),
 			mlog.String("bodyKey", curKey), mlog.String("sstBasePath", cur.GetSstBasePath()))
 		return nil
+	}
+	// Seed quiet vchannels after a DataCoord restart, even without new flushes.
+	// Notify before the object-store walk so a later scan or deletion failure
+	// cannot prevent compaction from being triggered.
+	if g.observer != nil {
+		g.observer.ManifestChanged(ctx, cur)
 	}
 	now := g.now()
 
@@ -224,7 +258,7 @@ func (g *GC) runVChannel(ctx context.Context, collectionID int64, vchannel strin
 		return markUnavailable(err, "walk manifest bodies of %s", vchannel)
 	}
 
-	ssts, err := g.selectSSTs(ctx, collectionID, vchannel, cur, pointer, kept, live, now)
+	ssts, err := g.selectSSTs(ctx, collectionID, indexID, vchannel, cur, pointer, kept, live, outputs, now)
 	if err != nil {
 		return err
 	}
@@ -237,14 +271,14 @@ func (g *GC) runVChannel(ctx context.Context, collectionID int64, vchannel strin
 		// a pause came during the scan; the raised reclaimed sst ID only
 		// makes a flush use new IDs, and the next round deletes
 		mlog.Info(ctx, "pkindex gc skips the deletes of vchannel, gc is paused",
-			mlog.FieldCollectionID(collectionID), mlog.FieldVChannel(vchannel))
+			mlog.FieldCollectionID(collectionID), mlog.Int64("indexID", indexID), mlog.FieldVChannel(vchannel))
 		return nil
 	}
 	if err := g.store.MultiRemove(ctx, drop); err != nil {
 		return markUnavailable(err, "remove %d objects of %s", len(drop), vchannel)
 	}
 	mlog.Info(ctx, "pkindex gc removed objects",
-		mlog.FieldCollectionID(collectionID), mlog.FieldVChannel(vchannel),
+		mlog.FieldCollectionID(collectionID), mlog.Int64("indexID", indexID), mlog.FieldVChannel(vchannel),
 		mlog.Int64("currentVersion", cur.GetVersion()),
 		mlog.Int("bodies", len(bodies)), mlog.Int("ssts", len(ssts)))
 	return nil
@@ -252,17 +286,17 @@ func (g *GC) runVChannel(ctx context.Context, collectionID int64, vchannel strin
 
 // selectSSTs returns the keys of the SSTs of a vchannel that GC can delete:
 // SSTs older than Grace that no retained body references and that are not in
-// live. Before it returns them, it raises the reclaimed SST ID of pointer to
-// the highest of their IDs. It returns no key when a retained body cannot be
-// read or the raise fails; the next round tries again.
-func (g *GC) selectSSTs(ctx context.Context, collectionID int64, vchannel string, cur *pkindexpb.Manifest,
-	pointer string, kept []string, live map[int64]struct{}, now time.Time,
+// live or the snapshotted output range. Before it returns them, it raises the
+// reclaimed SST ID of pointer to the highest of their IDs. It returns no key
+// when a retained body cannot be read or the raise fails; the next round tries again.
+func (g *GC) selectSSTs(ctx context.Context, collectionID, indexID int64, vchannel string, cur *pkindexpb.Manifest,
+	pointer string, kept []string, live map[int64]struct{}, outputs OutputRange, now time.Time,
 ) ([]string, error) {
 	addSSTs(live, cur)
 	if err := g.addRetainedSSTs(ctx, live, kept); err != nil {
 		// the live set is incomplete: delete no SST of this vchannel
 		mlog.Warn(ctx, "pkindex gc skips the sst sweep of vchannel",
-			mlog.FieldCollectionID(collectionID), mlog.FieldVChannel(vchannel), mlog.Err(err))
+			mlog.FieldCollectionID(collectionID), mlog.Int64("indexID", indexID), mlog.FieldVChannel(vchannel), mlog.Err(err))
 		return nil, nil
 	}
 	base := cur.GetSstBasePath()
@@ -271,6 +305,11 @@ func (g *GC) selectSSTs(ctx context.Context, collectionID int64, vchannel string
 	err := g.store.Walk(ctx, base+"/", func(key string, mod time.Time) bool {
 		id, ok := pkindex.ParseSSTKey(base, key)
 		if !ok {
+			return true
+		}
+		// Check only IDs of objects that exist; enumerating the reserved range
+		// can allocate far more memory than the actual output metadata needs.
+		if outputs.Begin <= id && id < outputs.End {
 			return true
 		}
 		if _, ok := live[id]; !ok && now.Sub(mod) > g.cfg.Grace {
@@ -285,11 +324,11 @@ func (g *GC) selectSSTs(ctx context.Context, collectionID int64, vchannel string
 	if len(keys) == 0 {
 		return nil, nil
 	}
-	if err := g.reclaimer.AdvanceMaxReclaimedSSTID(ctx, collectionID, vchannel, pointer, maxID); err != nil {
+	if err := g.reclaimer.AdvanceMaxReclaimedSSTID(ctx, collectionID, indexID, vchannel, pointer, maxID); err != nil {
 		// a commit changed the pointer after the read, or the write failed:
 		// delete no SST of this vchannel in this round
 		mlog.Info(ctx, "pkindex gc skips the sst sweep of vchannel, the reclaimed sst ID is not raised",
-			mlog.FieldCollectionID(collectionID), mlog.FieldVChannel(vchannel),
+			mlog.FieldCollectionID(collectionID), mlog.Int64("indexID", indexID), mlog.FieldVChannel(vchannel),
 			mlog.Int64("reclaimedSSTID", maxID), mlog.Err(err))
 		return nil, nil
 	}
@@ -299,8 +338,8 @@ func (g *GC) selectSSTs(ctx context.Context, collectionID int64, vchannel string
 // current reads the pointer of a vchannel and the body it names. It returns
 // the body, the body key and the stored pointer value, or a nil body when the
 // vchannel has no pointer.
-func (g *GC) current(ctx context.Context, collectionID int64, vchannel string) (*pkindexpb.Manifest, string, string, error) {
-	key := manifest.PointerKey(collectionID, vchannel)
+func (g *GC) current(ctx context.Context, collectionID, indexID int64, vchannel string) (*pkindexpb.Manifest, string, string, error) {
+	key := manifest.PointerKey(collectionID, indexID, vchannel)
 	value, found, err := g.meta.Load(ctx, key)
 	if err != nil {
 		return nil, "", "", markUnavailable(err, "load manifest pointer %s", key)

@@ -158,10 +158,11 @@ func (s *FrozenSnapshot) Prepare(ctx context.Context, target types.PChannelInfo,
 	if s.Checkpoint.GetRecoveryMagic() != utility.RecoveryMagicRecoveryStorageV2 {
 		return nil
 	}
-	r := newRecoveryStorage(target, utility.NewWALCheckpointFromProto(s.Checkpoint), WithQueryRetention(retention))
+	cp := utility.NewWALCheckpointFromProto(s.Checkpoint)
+	r := newRecoveryStorage(target, cp, WithQueryRetention(retention))
 	s.staged = r
 	r.SetLogger(resource.Resource().Logger().With(mlog.String("channel", target.String())))
-	r.taskScheduler.staging.Store(true)
+	r.setStaging(true)
 	if err := validateRecoveredViewMeta(s.vchannels, s.segments, true); err != nil {
 		return err
 	}
@@ -173,7 +174,10 @@ func (s *FrozenSnapshot) Prepare(ctx context.Context, target types.PChannelInfo,
 	if err := r.initRecoveryModules(ctx, s.vchannels, s.segments, summary); err != nil {
 		return err
 	}
-	batch, err := cursor.TakeAvailable()
+	// Align the replica buffer and writer cursor with the authoritative catalog
+	// checkpoint before TakeAvailable, in case Follow lagged behind a WAL truncation.
+	cursor.AdvanceToCheckpoint(cp.TimeTick, cp.MessageID)
+	batch, err := cursor.TakeAvailable(ctx)
 	if err != nil {
 		return err
 	}
@@ -207,7 +211,7 @@ func (s *FrozenSnapshot) Recover(ctx context.Context, builder RecoveryStreamBuil
 	for _, opt := range opts {
 		opt(r)
 	}
-	r.taskScheduler.admission = r.persistence
+	r.setPersistenceAdmission(r.persistence)
 	r.tailController = newRecoveryTailController(r.cfg, r.recoveryTailRateLimiter, r.metrics)
 	r.refreshRecoveryTail()
 	s.staged = nil

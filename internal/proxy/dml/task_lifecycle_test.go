@@ -80,9 +80,8 @@ func TestTask_Int64PrimaryKey(t *testing.T) {
 	assert.NoError(t, err)
 
 	chMgr := channelmgr.NewMockChannelsMgr(t)
-	chMgr.EXPECT().GetChannels(mock.Anything).Return([]string{"test-channel"}, nil).Maybe()
 	chMgr.EXPECT().GetVChannels(mock.Anything).Return([]string{"test-channel"}, nil).Maybe()
-	_, err = chMgr.GetChannels(collectionID)
+	_, err = chMgr.GetVChannels(collectionID)
 	assert.NoError(t, err)
 
 	idAllocator, err := allocator.NewIDAllocator(ctx, qc, paramtable.GetNodeID())
@@ -128,7 +127,6 @@ func TestTask_Int64PrimaryKey(t *testing.T) {
 			idAllocator: idAllocator,
 			chMgr:       chMgr,
 			vChannels:   nil,
-			pChannels:   nil,
 			schema:      nil,
 		}
 
@@ -233,9 +231,8 @@ func TestTask_VarCharPrimaryKey(t *testing.T) {
 	assert.NoError(t, err)
 
 	chMgr := channelmgr.NewMockChannelsMgr(t)
-	chMgr.EXPECT().GetChannels(mock.Anything).Return([]string{"test-channel"}, nil).Maybe()
 	chMgr.EXPECT().GetVChannels(mock.Anything).Return([]string{"test-channel"}, nil).Maybe()
-	_, err = chMgr.GetChannels(collectionID)
+	_, err = chMgr.GetVChannels(collectionID)
 	assert.NoError(t, err)
 
 	idAllocator, err := allocator.NewIDAllocator(ctx, mixc, paramtable.GetNodeID())
@@ -281,7 +278,6 @@ func TestTask_VarCharPrimaryKey(t *testing.T) {
 			idAllocator: idAllocator,
 			chMgr:       chMgr,
 			vChannels:   nil,
-			pChannels:   nil,
 			schema:      nil,
 		}
 
@@ -365,7 +361,6 @@ func TestTask_VarCharPrimaryKey(t *testing.T) {
 			idAllocator: idAllocator,
 			chMgr:       chMgr,
 			vChannels:   nil,
-			pChannels:   nil,
 			schema:      nil,
 		}
 

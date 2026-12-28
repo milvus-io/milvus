@@ -167,8 +167,8 @@ func TestBroadcast(t *testing.T) {
 	assert.Equal(t, uint64(1), msgs[1].BroadcastHeader().BroadcastID)
 	assert.Len(t, msgs[0].BroadcastHeader().ResourceKeys, 2)
 	assert.ElementsMatch(t, []string{"v1", "v2"}, []string{msgs[0].VChannel(), msgs[1].VChannel()})
-	assert.True(t, msgs[0].BroadcastHeader().AckSyncUp)
-	assert.True(t, msgs[1].BroadcastHeader().AckSyncUp)
+	assert.Equal(t, BroadcastAckModeSyncUp, msgs[0].BroadcastHeader().AckMode)
+	assert.Equal(t, BroadcastAckModeSyncUp, msgs[1].BroadcastHeader().AckMode)
 
 	MustAsBroadcastCreateCollectionMessageV1(msg)
 }
@@ -251,7 +251,7 @@ func TestBroadcastControlChannelOnly(t *testing.T) {
 		BuildBroadcast()
 	assert.NoError(t, err)
 	assert.Empty(t, msg.BroadcastHeader().VChannels)
-	assert.True(t, msg.BroadcastHeader().AckSyncUp)
+	assert.Equal(t, BroadcastAckModeSyncUp, msg.BroadcastHeader().AckMode)
 
 	// A message that skipped the broadcaster must not be split.
 	msg.WithBroadcastID(1)
@@ -301,7 +301,7 @@ func TestWithBroadcastControlChannel(t *testing.T) {
 	msg := WithBroadcastControlChannel(build([]string{"v1", "v2"}).OverwriteBroadcastHeader(7, NewExclusiveClusterResourceKey()), cchannel)
 	assert.Equal(t, []string{"v1", "v2", cchannel}, sortedExceptLast(msg.BroadcastHeader().VChannels))
 	assert.Equal(t, uint64(7), msg.BroadcastHeader().BroadcastID)
-	assert.True(t, msg.BroadcastHeader().AckSyncUp)
+	assert.Equal(t, BroadcastAckModeSyncUp, msg.BroadcastHeader().AckMode)
 	assert.Len(t, msg.BroadcastHeader().ResourceKeys, 1)
 	assert.Len(t, msg.SplitIntoMutableMessage(), 3)
 

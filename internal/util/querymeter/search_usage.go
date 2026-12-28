@@ -61,8 +61,8 @@ func (u *SearchUsage) ResultSchema() *schemapb.CollectionSchema {
 	return u.schema
 }
 
-func (u *SearchUsage) Bytes(returned uint64) (int64, error) {
+func (u *SearchUsage) Bytes(returned uint64) (ReadBytes, error) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	return BillableBytes(&u.read, returned)
+	return SplitReadBytes(&u.read, returned)
 }

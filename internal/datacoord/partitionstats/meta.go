@@ -15,7 +15,7 @@ const EmptyPartitionStatsVersion = int64(0)
 type PartitionStatsMeta struct {
 	sync.RWMutex
 	ctx                 context.Context
-	catalog             metastore.DataCoordCatalog
+	catalog             metastore.GenericCatalog
 	PartitionStatsInfos map[string]map[int64]*PartitionStatsInfo // channel -> partition -> PartitionStatsInfo
 }
 
@@ -24,7 +24,7 @@ type PartitionStatsInfo struct {
 	Infos          map[int64]*datapb.PartitionStatsInfo
 }
 
-func NewPartitionStatsMeta(ctx context.Context, catalog metastore.DataCoordCatalog) (*PartitionStatsMeta, error) {
+func NewPartitionStatsMeta(ctx context.Context, catalog metastore.GenericCatalog) (*PartitionStatsMeta, error) {
 	psm := &PartitionStatsMeta{
 		RWMutex:             sync.RWMutex{},
 		ctx:                 ctx,
@@ -40,7 +40,7 @@ func NewPartitionStatsMeta(ctx context.Context, catalog metastore.DataCoordCatal
 func (psm *PartitionStatsMeta) reloadFromKV() error {
 	record := timerecord.NewTimeRecorder("partitionStatsMeta-reloadFromKV")
 
-	partitionStatsInfos, err := psm.catalog.ListPartitionStatsInfos(psm.ctx)
+	partitionStatsInfos, err := metastore.ListValues[*datapb.PartitionStatsInfo](psm.ctx, psm.catalog, metastore.PartitionStatsInfoType, nil)
 	if err != nil {
 		return err
 	}
@@ -49,7 +49,7 @@ func (psm *PartitionStatsMeta) reloadFromKV() error {
 			psm.PartitionStatsInfos[info.GetVChannel()] = make(map[int64]*PartitionStatsInfo)
 		}
 		if _, ok := psm.PartitionStatsInfos[info.GetVChannel()][info.GetPartitionID()]; !ok {
-			currentPartitionStatsVersion, err := psm.catalog.GetCurrentPartitionStatsVersion(psm.ctx, info.GetCollectionID(), info.GetPartitionID(), info.GetVChannel())
+			currentPartitionStatsVersion, err := metastore.GetCurrentPartitionStatsVersion(psm.ctx, psm.catalog, info.GetCollectionID(), info.GetPartitionID(), info.GetVChannel())
 			if err != nil {
 				return err
 			}
@@ -104,7 +104,7 @@ func (psm *PartitionStatsMeta) ListPartitionStatsInfos(collectionID int64, parti
 // together with the current-version pointer bump as a single composite catalog
 // write, then applies the in-memory bookkeeping of both. It replaces the two
 // sequential catalog writes a clustering-compaction completion used to do
-// (SavePartitionStatsInfo followed by SaveCurrentPartitionStatsVersion), which
+// (save the stats info, then save the current version), which
 // left the current-version pointer disagreeing with the persisted stats set on
 // a crash between them.
 //
@@ -117,7 +117,7 @@ func (psm *PartitionStatsMeta) SavePartitionStatsAndVersion(info *datapb.Partiti
 	psm.Lock()
 	defer psm.Unlock()
 
-	if err := psm.catalog.Update(psm.ctx,
+	if err := psm.catalog.UpdateAtomic(psm.ctx,
 		metastore.AddPartitionStats(info),
 		metastore.SavePartitionStatsVersion(info.GetCollectionID(), info.GetPartitionID(), info.GetVChannel(), currentVersion),
 	); err != nil {
@@ -130,8 +130,8 @@ func (psm *PartitionStatsMeta) SavePartitionStatsAndVersion(info *datapb.Partiti
 		return err
 	}
 
-	// Apply SavePartitionStatsInfo's in-memory bookkeeping (insert info),
-	// then innerSaveCurrentPartitionStatsVersion's (set currentVersion). The
+	// Apply the in-memory bookkeeping of the info save (insert info), then
+	// innerSaveCurrentPartitionStatsVersion's (set currentVersion). The
 	// insert runs first so the (vchannel, partition) entry exists when the
 	// version is set - mirroring the original two-call ordering.
 	psm.ApplySavedPartitionStatsLocked(info, currentVersion)

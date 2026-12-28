@@ -10,6 +10,13 @@ import (
 // Only a complete element predicate may treat UNKNOWN as a miss.
 // A NOT within the element expression still needs all three truth values.
 func (v *visitor) rewriteMatchPredicate(e *planpb.Expr, foldZeroHits bool) *planpb.Expr {
+	if ve := e.GetValueExpr(); ve != nil {
+		return v.visitValueExpr(ve, e).(*planpb.Expr)
+	}
+	if te := e.GetTermExpr(); te != nil && !te.GetIsInField() {
+		sortTermValues(te)
+		return e
+	}
 	if u := e.GetUnaryExpr(); u != nil && u.GetOp() == planpb.UnaryExpr_Not {
 		u.Child = v.rewriteMatchPredicate(u.GetChild(), false)
 		return e
@@ -24,6 +31,25 @@ func (v *visitor) rewriteMatchPredicate(e *planpb.Expr, foldZeroHits bool) *plan
 		parts[i] = v.rewriteMatchPredicate(p, false)
 	}
 	return v.mergeElementComparisons(b.GetOp(), parts, foldZeroHits)
+}
+
+func (v *visitor) normalizeMatchPredicateValueExprs(e *planpb.Expr) *planpb.Expr {
+	if e == nil {
+		return nil
+	}
+	if ve := e.GetValueExpr(); ve != nil {
+		return v.visitValueExpr(ve, e).(*planpb.Expr)
+	}
+	if u := e.GetUnaryExpr(); u != nil && u.GetOp() == planpb.UnaryExpr_Not {
+		u.Child = v.normalizeMatchPredicateValueExprs(u.GetChild())
+		return e
+	}
+	if b := e.GetBinaryExpr(); b != nil && (b.GetOp() == planpb.BinaryExpr_LogicalAnd || b.GetOp() == planpb.BinaryExpr_LogicalOr) {
+		b.Left = v.normalizeMatchPredicateValueExprs(b.GetLeft())
+		b.Right = v.normalizeMatchPredicateValueExprs(b.GetRight())
+		return e
+	}
+	return e
 }
 
 func (v *visitor) mergeElementComparisons(op planpb.BinaryExpr_BinaryOp, parts []*planpb.Expr, foldZeroHits bool) *planpb.Expr {

@@ -67,7 +67,14 @@ func TestQuotaCacheMatchesFullScan(t *testing.T) {
 		if step%5 == 0 {
 			m.Segments.DropSegment(id)
 		}
-		require.Equal(t, m.getQuotaInfoByScan(), m.GetQuotaInfo(), "step %d", step)
+		expected := m.getQuotaInfoByScan()
+		for colID := int64(1); colID <= 6; colID++ {
+			usage := m.GetDiskQuotaUsage(colID)
+			require.Equal(t, expected.TotalBinlogSize, usage.TotalBytes, "step %d col %d", step, colID)
+			require.Equal(t, expected.CollectionBinlogSize[colID], usage.CollectionBytes, "step %d col %d", step, colID)
+			require.Equal(t, expected.CollectionBinlogSize[colID], m.GetCollectionDiskQuotaUsage(colID), "step %d col %d", step, colID)
+		}
+		require.Equal(t, expected, m.GetQuotaInfo(), "step %d", step)
 		require.Equal(t, m.getAllCollectionNumRowsByScan(), m.GetAllCollectionNumRows(), "step %d", step)
 	}
 }
@@ -111,11 +118,11 @@ func TestQuotaCacheFollowsMetaWrites(t *testing.T) {
 }
 
 type quotaFailureCatalog struct {
-	metastore.DataCoordCatalog
+	metastore.GenericCatalog
 	err error
 }
 
-func (c *quotaFailureCatalog) AlterSegments(context.Context, []*datapb.SegmentInfo, ...metastore.BinlogsIncrement) error {
+func (c *quotaFailureCatalog) Update(context.Context, ...metastore.UpdateAction) error {
 	return c.err
 }
 
@@ -128,7 +135,7 @@ func TestQuotaCacheFailedWriteAndDrop(t *testing.T) {
 	m.Segments.AcknowledgeQuotaSnapshot(baseline)
 	catalog := m.Catalog
 	failure := errors.New("catalog write failed")
-	m.Catalog = &quotaFailureCatalog{DataCoordCatalog: catalog, err: failure}
+	m.Catalog = &quotaFailureCatalog{GenericCatalog: catalog, err: failure}
 	require.ErrorIs(t, m.UpdateSegmentsInfo(ctx, UpdateImportedRows(1, 999)), failure)
 	snapshot := m.Segments.ReadQuotaSnapshot(false)
 	require.Empty(t, snapshot.Collections)
@@ -142,11 +149,11 @@ func TestQuotaCacheFailedWriteAndDrop(t *testing.T) {
 }
 
 func TestQuotaCacheReleasesFailedRecovery(t *testing.T) {
-	catalog := metamocks.NewDataCoordCatalog(t)
+	catalog := metamocks.NewGenericCatalog(t)
 	segment := BuildSegment(1, 1, 1, "channel")
-	catalog.EXPECT().ListSegments(mock.Anything, int64(1)).
-		Return([]*datapb.SegmentInfo{segment.SegmentInfo}, nil).Twice()
-	catalog.EXPECT().ListChannelCheckpoint(mock.Anything).Return(nil, nil).Twice()
+	metamocks.ExpectListSegments(catalog, int64(1), []*datapb.SegmentInfo{segment.SegmentInfo}, nil).Twice()
+	catalog.EXPECT().List(mock.Anything, metastore.ChannelCheckpointType, mock.Anything, mock.Anything).
+		Return(metamocks.ChannelCheckpointsResult(nil), nil).Twice()
 	catalog.EXPECT().List(mock.Anything, metastore.SegmentGroupType, mock.Anything, mock.Anything).
 		Return(metastore.ListResult{}, merr.ErrServiceUnavailable).Once()
 	catalog.EXPECT().List(mock.Anything, metastore.SegmentGroupType, mock.Anything, mock.Anything).
@@ -309,6 +316,83 @@ func TestQuotaCacheRollbackRequiresNewBaseline(t *testing.T) {
 	s.AcknowledgeQuotaSnapshot(after)
 	require.False(t, s.ReadQuotaSnapshot(false).Full)
 	require.Empty(t, s.ReadQuotaSnapshot(false).Collections)
+}
+
+func TestGetDiskQuotaUsagePointLookup(t *testing.T) {
+	paramtable.Init()
+	setQuotaTestParam(t, &Params.QuotaConfig.CollectionStatsCacheEnabled, "true")
+	setQuotaTestParam(t, &Params.QuotaConfig.LocalQuotaCalculationEnabled, "true")
+	store := metacache.NewMetaStore(nil)
+	m := &Meta{MetaStore: store, Segments: NewSegmentsInfo(store)}
+
+	for i := int64(1); i <= 10; i++ {
+		seg := BuildSegment(i, 1, i, "channel")
+		seg.Stats = &datapb.Statistics{InsertBinlogSize: 100 * i}
+		m.Segments.SetSegment(i, seg)
+	}
+	importingSeg := BuildSegment(3, 1, 99, "channel")
+	importingSeg.IsImporting = true
+	importingSeg.Stats = &datapb.Statistics{InsertBinlogSize: 99999}
+	m.Segments.SetSegment(99, importingSeg)
+	droppedSeg := BuildSegment(3, 1, 98, "channel")
+	droppedSeg.State = commonpb.SegmentState_Dropped
+	droppedSeg.Stats = &datapb.Statistics{InsertBinlogSize: 88888}
+	m.Segments.SetSegment(98, droppedSeg)
+
+	baseline := m.Segments.ReadQuotaSnapshot(true)
+	m.Segments.AcknowledgeQuotaSnapshot(baseline)
+
+	// Point lookup must preserve pending updates for QuotaCenter when a segment mutates.
+	updated := BuildSegment(3, 1, 100, "channel")
+	updated.Stats = &datapb.Statistics{InsertBinlogSize: 50}
+	m.Segments.SetSegment(100, updated)
+
+	usage := m.GetDiskQuotaUsage(3)
+	require.EqualValues(t, 5550, usage.TotalBytes)
+	require.EqualValues(t, 350, usage.CollectionBytes)
+	require.EqualValues(t, 350, m.GetCollectionDiskQuotaUsage(3))
+	require.Zero(t, m.GetDiskQuotaUsage(999).CollectionBytes)
+	require.Zero(t, m.GetCollectionDiskQuotaUsage(999))
+
+	incremental := m.Segments.ReadQuotaSnapshot(false)
+	require.Contains(t, incremental.Collections, int64(3))
+	m.Segments.AcknowledgeQuotaSnapshot(incremental)
+
+	// Steady-state point lookup must allocate zero heap objects with or without a local consumer.
+	for _, localEnabled := range []string{"true", "false"} {
+		setQuotaTestParam(t, &Params.QuotaConfig.LocalQuotaCalculationEnabled, localEnabled)
+		// Warm once after toggling LocalQuotaCalculationEnabled so consumerNeedsFull settles.
+		got := m.GetDiskQuotaUsage(3)
+		require.Equal(t, usage, got)
+		allocs := testing.AllocsPerRun(100, func() {
+			u := m.GetDiskQuotaUsage(3)
+			if u != usage {
+				t.Fatal("unexpected quota usage")
+			}
+		})
+		require.Zero(t, allocs, "localQuotaCalculationEnabled=%s", localEnabled)
+	}
+
+	// Without a local consumer, dirty updates refreshed by point lookup must not accumulate pending.
+	extra := BuildSegment(3, 1, 101, "channel")
+	extra.Stats = &datapb.Statistics{InsertBinlogSize: 25}
+	m.Segments.SetSegment(101, extra)
+	usage = m.GetDiskQuotaUsage(3)
+	require.EqualValues(t, 5575, usage.TotalBytes)
+	require.EqualValues(t, 375, usage.CollectionBytes)
+	require.Empty(t, m.Segments.quota.pending)
+
+	// Fallback path when CollectionStatsCacheEnabled is disabled must reset cache and match identically.
+	setQuotaTestParam(t, &Params.QuotaConfig.CollectionStatsCacheEnabled, "false")
+	usageFallback := m.GetDiskQuotaUsage(3)
+	require.Equal(t, usage, usageFallback)
+	require.Equal(t, usage.CollectionBytes, m.GetCollectionDiskQuotaUsage(3))
+	require.False(t, m.Segments.quota.tracking.Load())
+	require.Nil(t, m.quotaDisplay)
+
+	// Re-enabling cache after reset must rebuild accurately.
+	setQuotaTestParam(t, &Params.QuotaConfig.CollectionStatsCacheEnabled, "true")
+	require.Equal(t, usage, m.GetDiskQuotaUsage(3))
 }
 
 func BenchmarkQuotaCacheIdle(b *testing.B) {

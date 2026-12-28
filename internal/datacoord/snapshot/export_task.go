@@ -18,7 +18,6 @@ package snapshot
 
 import (
 	"context"
-	"slices"
 	"sync"
 	"time"
 
@@ -52,7 +51,7 @@ type snapshotExportProgress struct {
 	total  int64
 }
 
-// Freeze only the pinned metadata identity; no object-store I/O belongs here.
+// Materialize the pinned source within the job deadline before freezing its worker request.
 func (m *SnapshotExportManager) prepareWorkerRequest(ctx context.Context, job *snapshotExportJobView) (*snapshotExportJobView, error) {
 	if err := ensureSnapshotExportCanAdvance(ctx, job); err != nil {
 		return nil, err
@@ -60,17 +59,18 @@ func (m *SnapshotExportManager) prepareWorkerRequest(ctx context.Context, job *s
 	if job.record.GetCopyRequest() != nil {
 		return job, nil
 	}
-	info, err := m.snapshotManager.snapshotMeta.GetSnapshot(ctx, job.record.GetCollectionId(), job.record.GetSnapshotName())
+	info, err := m.snapshotManager.snapshotMeta.snapshotForPin(ctx, job.record.GetCollectionId(), job.record.GetSnapshotName(), job.record.GetPinId())
 	if err != nil {
 		return nil, err
 	}
-	if info.GetId() <= 0 || info.GetS3Location() == "" || info.GetCollectionId() != job.record.GetCollectionId() {
+	if info.GetId() <= 0 || info.GetCollectionId() != job.record.GetCollectionId() {
 		return nil, merr.WrapErrDataIntegrityMsg("snapshot export source identity is incomplete")
 	}
-	if pinID := job.record.GetPinId(); pinID != 0 && !snapshotHasActivePin(info, pinID, time.Now().UnixMilli()) {
-		return nil, merr.WrapErrServiceInternalMsg("snapshot export pin %d is no longer active", pinID)
+	location, err := m.snapshotManager.MaterializeSnapshot(ctx, info)
+	if err != nil {
+		return nil, err
 	}
-	req := &datapb.SnapshotExportCopyRequest{TaskSlot: Params.DataCoordCfg.SnapshotTaskSlotUsage.GetAsInt64(), ClusterId: Params.CommonCfg.ClusterPrefix.GetValue(), JobId: job.record.GetJobId(), DeadlineTime: job.record.GetDeadlineTime(), TargetUri: job.record.GetTargetS3Path(), ExternalSpec: job.record.GetExternalSpec(), SourceStorageConfig: snapshotstorage.StorageConfigFromInstance(Params), SnapshotMetadataPath: info.GetS3Location(), SnapshotId: info.GetId(), CollectionId: info.GetCollectionId()}
+	req := &datapb.SnapshotExportCopyRequest{TaskSlot: Params.DataCoordCfg.SnapshotTaskSlotUsage.GetAsInt64(), ClusterId: Params.CommonCfg.ClusterPrefix.GetValue(), JobId: job.record.GetJobId(), DeadlineTime: job.record.GetDeadlineTime(), TargetUri: job.record.GetTargetS3Path(), ExternalSpec: job.record.GetExternalSpec(), SourceStorageConfig: snapshotstorage.StorageConfigFromInstance(Params), SnapshotMetadataPath: location, SnapshotId: info.GetId(), CollectionId: info.GetCollectionId()}
 	if proto.Size(req)+32 > snapshotstorage.SnapshotExportMaxRequestBytes {
 		return nil, merr.WrapErrServiceInternalMsg("snapshot export request exceeds size limit")
 	}
@@ -94,16 +94,6 @@ func (m *SnapshotExportManager) prepareWorkerRequest(ctx context.Context, job *s
 		return false, nil
 	})
 	return updated, err
-}
-
-func snapshotHasActivePin(info *datapb.SnapshotInfo, pinID int64, nowMs int64) bool {
-	if info == nil || pinID == 0 || !slices.Contains(info.GetPinIds(), pinID) {
-		return false
-	}
-	if expireAt, ok := info.GetPinExpireAtMs()[pinID]; ok && expireAt > 0 && expireAt < nowMs {
-		return false
-	}
-	return true
 }
 
 // Hydrate only an execution copy; never persist it. Retain old requests with

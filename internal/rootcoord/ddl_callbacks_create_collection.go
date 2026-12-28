@@ -113,6 +113,9 @@ func (c *Core) broadcastCreateCollectionV1(ctx context.Context, req *milvuspb.Cr
 }
 
 func (c *DDLCallback) createCollectionV1AckCallback(ctx context.Context, result message.BroadcastResultCreateCollectionMessageV1) error {
+	if skip, err := c.checkRestoreDDL(ctx, result.Message.Header().GetCollectionId(), result.Message.MessageType()); skip || err != nil {
+		return err
+	}
 	return c.applyCollectionCreation(ctx, result, etcdpb.CollectionState_CollectionCreated)
 }
 

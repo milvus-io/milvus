@@ -2,7 +2,6 @@ package canalyzer
 
 /*
 #cgo pkg-config: milvus_core
-#include <stdlib.h>	// free
 #include "segcore/token_stream_c.h"
 */
 import "C"
@@ -31,16 +30,17 @@ func (impl *CTokenStream) Advance() bool {
 }
 
 func (impl *CTokenStream) Token() string {
-	token := C.token_stream_get_token(impl.ptr)
-	defer C.free_token(unsafe.Pointer(token))
-	return C.GoString(token)
+	return tokenText(C.token_stream_get_token_view(impl.ptr))
+}
+
+func tokenText(token C.CToken) string {
+	return string(unsafe.Slice((*byte)(unsafe.Pointer(token.token)), token.token_len))
 }
 
 func (impl *CTokenStream) DetailedToken() *milvuspb.AnalyzerToken {
-	token := C.token_stream_get_detailed_token(impl.ptr)
-	defer C.free_token(unsafe.Pointer(token.token))
+	token := C.token_stream_get_token_view(impl.ptr)
 	return &milvuspb.AnalyzerToken{
-		Token:          C.GoString(token.token),
+		Token:          tokenText(token),
 		StartOffset:    int64(token.start_offset),
 		EndOffset:      int64(token.end_offset),
 		Position:       int64(token.position),

@@ -1,5 +1,66 @@
+import errno
+
 import pytest
 import yaml
+
+
+def _running_request_record_exists(record):
+    # Retry a single local I/O fault without replaying any cleanup RPC.
+    for attempt in range(2):
+        try:
+            record.stat()
+            return True
+        except FileNotFoundError:
+            return False
+        except OSError as error:
+            if error.errno != errno.EIO or attempt:
+                raise
+
+
+def pytest_runtest_logreport(report):
+    # xdist can stop consuming worker reports after the first failure.
+    collection = getattr(report, "running_request_cleanup", None)
+    if collection and report.failed and report.when == "setup" and getattr(report, "node", None) is not None:
+        report.node.config._running_request_cleanup = collection
+
+
+def pytest_sessionfinish(session):
+    # Run after xdist shuts down workers but before pytest removes the
+    # controller's basetemp under tmp_path_retention_policy=failed.
+    config = session.config
+    if not config.pluginmanager.hasplugin("dsession"):
+        return
+    try:
+        directory = config._tmp_path_factory._basetemp
+        if directory is None or not any(
+            _running_request_record_exists(directory / name)
+            for name in ("running-requests.json", "running-requests.failed", "running-requests.users")
+        ):
+            return
+        from testcases.test_running_requests import reconcile_rest_workload
+
+        failures = reconcile_rest_workload(directory, config)
+    except Exception as error:
+        failures = [type(error).__name__]
+    if not failures:
+        return
+    if session.exitstatus == pytest.ExitCode.OK:
+        session.exitstatus = pytest.ExitCode.TESTS_FAILED
+    config.hook.pytest_collectreport(
+        report=pytest.CollectReport(
+            nodeid="REST running-request controller cleanup",
+            outcome="failed",
+            result=None,
+            longrepr="\n".join(failures),
+        )
+    )
+    # xdist teardown can finish after pytest has already serialized JUnit.
+    if config.getoption("xmlpath", default=None):
+        from _pytest.junitxml import xml_key
+
+        xml = config.stash.get(xml_key, None)
+        if xml is not None:
+            xml.pytest_sessionfinish()
 
 
 def pytest_addoption(parser):
@@ -47,6 +108,29 @@ def endpoint(request):
 @pytest.fixture(scope="class")
 def token(request):
     return request.config.getoption("--token")
+
+
+@pytest.fixture(scope="session")
+def ensure_pymilvus_connection():
+    """Reuse the default ORM connection within this pytest worker only."""
+    from pymilvus import connections
+
+    active = None
+
+    def ensure(endpoint, token):
+        nonlocal active
+        if active == (endpoint, token) and connections.has_connection("default"):
+            return
+        if active is not None:
+            connections.remove_connection("default")
+            active = None
+        connections.connect(alias="default", uri=endpoint, token=token)
+        active = (endpoint, token)
+
+    yield ensure
+
+    if active is not None:
+        connections.remove_connection("default")
 
 
 @pytest.fixture

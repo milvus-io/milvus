@@ -19,6 +19,7 @@
 #include <cmath>
 #include <cstdint>
 #include <optional>
+#include <string_view>
 #include <type_traits>
 
 #include <simdjson.h>
@@ -281,6 +282,47 @@ CompareJsonNumberToBoundWithUint64DoubleFallback(
             static_cast<double>(number.get_uint64()), bound);
     }
     return CompareJsonNumberToBound(number, bound);
+}
+
+struct ExtractedJsonNumber {
+    bool is_int64{false};
+    int64_t int64_val{0};
+    double double_val{0.0};
+};
+
+// Extract a JSON numeric value in a single parse when possible, preserving
+// int64 precision while falling back to double for uint64, floating-point, and
+// unquoted integers exceeding uint64_t/int64_t range (BIGINT_ERROR).
+template <typename JsonDoc>
+inline std::optional<ExtractedJsonNumber>
+ExtractJsonNumberWithUint64DoubleFallback(const JsonDoc& json,
+                                          std::string_view pointer) {
+    auto number = json.at_numeric(pointer);
+    if (!number.error()) {
+        auto n = number.value();
+        if (n.is_int64()) {
+            return ExtractedJsonNumber{true, n.get_int64(), 0.0};
+        }
+        const double dval = n.is_uint64() ? static_cast<double>(n.get_uint64())
+                                          : n.get_double();
+        return ExtractedJsonNumber{false, 0, dval};
+    }
+    if (number.error() == simdjson::BIGINT_ERROR) {
+        auto dval = json.template at<double>(pointer);
+        if (!dval.error()) {
+            return ExtractedJsonNumber{false, 0, dval.value()};
+        }
+    }
+    return std::nullopt;
+}
+
+inline std::optional<int>
+CompareExtractedJsonNumberToBound(const ExtractedJsonNumber& number,
+                                  const proto::plan::GenericValue& bound) {
+    if (number.is_int64) {
+        return CompareJsonNumberToBound(number.int64_val, bound);
+    }
+    return CompareJsonNumberToBound(number.double_val, bound);
 }
 
 inline bool

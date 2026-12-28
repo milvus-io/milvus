@@ -101,12 +101,7 @@ func TestMetaCacheFillTimeoutReleasesBlockedInvalidation(t *testing.T) {
 						fillDone <- err
 					}()
 				case "partition":
-					schema, err := NewSchemaInfo(&schemapb.CollectionSchema{
-						Name: "c", Fields: []*schemapb.FieldSchema{{FieldID: 100, Name: "id", DataType: schemapb.DataType_Int64, IsPrimaryKey: true}},
-					})
-					require.NoError(t, err)
-					cache.collections[1] = &CollectionInfo{CollID: 1, DBName: "db", Schema: schema}
-					cache.nameIdx["db"] = map[string]int64{"c": 1}
+					cache.SeedCollectionForTest("db", "c", 1)
 					root.EXPECT().ShowPartitions(mock.Anything, mock.Anything).RunAndReturn(
 						func(ctx context.Context, _ *milvuspb.ShowPartitionsRequest, _ ...grpc.CallOption) (*milvuspb.ShowPartitionsResponse, error) {
 							return nil, park(ctx)
@@ -204,6 +199,6 @@ func TestMetaCacheSchemaFillJoinerSharesDeadline(t *testing.T) {
 			require.ErrorIs(t, <-results, merr.ErrServiceUnavailable)
 			require.Equal(t, time.Minute, time.Since(started))
 		}
-		require.Empty(t, cache.collections)
+		require.Zero(t, cache.CollectionCountForTest())
 	})
 }

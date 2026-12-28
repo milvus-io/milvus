@@ -80,7 +80,7 @@ func syncDir(dir string) error {
 }
 
 func generationDir(dir string, gen Generation) string {
-	return filepath.Join(dir, fmt.Sprintf("%s%d", incrementDirPrefix, gen))
+	return filepath.Join(dir, fmt.Sprintf("%s%d", generationDirPrefix, gen))
 }
 
 func retiredDir(dir string, gen Generation) string {

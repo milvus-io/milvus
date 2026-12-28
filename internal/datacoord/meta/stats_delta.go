@@ -17,6 +17,7 @@
 package meta
 
 import (
+	"cmp"
 	"context"
 	"slices"
 
@@ -33,7 +34,7 @@ import (
 // the known size of a rewritten column is an absolute replacement. Unmentioned
 // IDs remain accurate because this operation preserves the segment's row set.
 func addStatsDelta(ctx context.Context, segment *SegmentInfo, result *datapb.CompactionSegment, schema *schemapb.CollectionSchema) *datapb.Statistics {
-	out := addFileStatsDelta(ctx, segment.GetID(), segment.GetStats(), result.GetStats())
+	out := addFileStatsDelta(ctx, segment.GetID(), segment.GetStats(), materializationDelta(result))
 	if out == nil {
 		return nil
 	}
@@ -116,7 +117,7 @@ func legacyMaterializedFieldIDs(result *datapb.CompactionSegment) []int64 {
 //
 // Only the additive fields participate: insert_binlog_size,
 // insert_binlog_count, stats_binlog_size, and a union over null_counts and
-// valid_element_counts.
+// valid_element_counts. Materialized groups extend the load layout and formats.
 // Everything else — delta_*, timestamp_from/to, delta_timestamp_from/to,
 // timestamp_quantiles — is carried over from base untouched, so a malformed
 // increment cannot overwrite aggregates it has no business changing.
@@ -147,6 +148,13 @@ func addFileStatsDelta(ctx context.Context, segmentID int64, base, delta *datapb
 	out.StatsBinlogSize = clampStatsField(ctx, segmentID, "stats_binlog_size",
 		out.StatsBinlogSize+delta.GetStatsBinlogSize())
 
+	out.Formats = append(out.Formats, delta.GetFormats()...)
+	slices.Sort(out.Formats)
+	out.Formats = slices.Compact(out.Formats)
+	if delta.GetInsertBinlogCount() > 0 {
+		out.LoadResource = appendMaterializedGroups(out.GetLoadResource(), delta.GetLoadResource())
+	}
+
 	// valid_element_counts: an increment's columns are new to the segment, so
 	// its count is the whole count. A field that already has data but no
 	// count stays unknown; adding the increment would publish a partial sum.
@@ -174,6 +182,60 @@ func addFileStatsDelta(ctx context.Context, segmentID int64, base, delta *datapb
 	}
 
 	return out
+}
+
+// Older compactors report per-group sizes and formats through InsertLogs.
+func materializationDelta(result *datapb.CompactionSegment) *datapb.Statistics {
+	delta := result.GetStats()
+	if delta == nil || delta.GetLoadResource() != nil || len(result.GetInsertLogs()) == 0 {
+		return delta
+	}
+	out := copyStatistics(delta)
+	fromLogs := storage.BuildStatsFromFieldBinlogs(result.GetInsertLogs(), nil, nil, nil)
+	out.LoadResource = fromLogs.GetLoadResource()
+	if len(out.Formats) == 0 {
+		out.Formats = fromLogs.GetFormats()
+	}
+	return out
+}
+
+// A materialization adds whole groups to an existing segment. A partial
+// layout would cause field-specific load estimates to omit stored columns.
+func appendMaterializedGroups(base, delta *datapb.LoadResourceStatistics) *datapb.LoadResourceStatistics {
+	if len(base.GetColumnGroups()) == 0 || len(delta.GetColumnGroups()) == 0 {
+		return nil
+	}
+	used := make(map[int64]bool)
+	fields := make(map[int64]bool)
+	for _, group := range base.ColumnGroups {
+		used[group.GetGroupId()] = true
+		for _, id := range group.GetFieldIds() {
+			fields[id] = true
+		}
+	}
+	var nextID int64
+	for _, group := range delta.ColumnGroups {
+		if len(group.GetFieldIds()) == 0 {
+			return nil
+		}
+		for _, id := range group.FieldIds {
+			if fields[id] {
+				return nil
+			}
+			fields[id] = true
+		}
+		added := proto.CloneOf(group)
+		if used[added.GroupId] {
+			for used[nextID] {
+				nextID++
+			}
+			added.GroupId = nextID
+		}
+		used[added.GroupId] = true
+		base.ColumnGroups = append(base.ColumnGroups, added)
+	}
+	slices.SortFunc(base.ColumnGroups, func(a, b *datapb.ColumnGroupStatistics) int { return cmp.Compare(a.GroupId, b.GroupId) })
+	return base
 }
 
 // copyStatistics returns an independent copy of base — nil in, nil out —

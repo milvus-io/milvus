@@ -3,6 +3,7 @@ package optimizers
 import (
 	"context"
 	"strings"
+	"sync/atomic"
 
 	"github.com/milvus-io/milvus/internal/util/hookutil"
 	"github.com/milvus-io/milvus/pkg/v3/config"
@@ -11,6 +12,30 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
+
+type inFilterHookHolder struct {
+	hook extension.InFilterQueryHook
+}
+
+var activeInFilterHook atomic.Pointer[inFilterHookHolder]
+
+// ActiveInFilterHook returns the active in-filter policy hook initialized via
+// InitQueryHook.
+func ActiveInFilterHook() extension.InFilterQueryHook {
+	if h := activeInFilterHook.Load(); h != nil && h.hook != nil {
+		return h.hook
+	}
+	return nil
+}
+
+// SetActiveInFilterHookForTest overrides the active in-filter policy hook in tests.
+func SetActiveInFilterHookForTest(hook extension.InFilterQueryHook) {
+	if hook == nil {
+		activeInFilterHook.Store(nil)
+		return
+	}
+	activeInFilterHook.Store(&inFilterHookHolder{hook: hook})
+}
 
 // LoadQueryHook shares the same plugin/compiled-hook policy between the legacy
 // QueryNode delegator and Proxy's QueryViewClient.
@@ -29,11 +54,28 @@ func LoadQueryHook() (QueryHook, error) {
 }
 
 func InitQueryHook(hook QueryHook) error {
+	inFilterHook, isInFilter := hook.(extension.InFilterQueryHook)
+	autoIndexEnabled := paramtable.Get().AutoIndexConfig.Enable.GetAsBool()
 	if err := hook.Init(paramtable.Get().AutoIndexConfig.AutoIndexSearchConfig.GetValue()); err != nil {
+		if isInFilter && !autoIndexEnabled {
+			activeInFilterHook.Store(&inFilterHookHolder{hook: inFilterHook})
+		} else {
+			activeInFilterHook.Store(nil)
+		}
 		return merr.Wrap(err, "fail to init configs for the hook")
 	}
 	if err := hook.InitTuningConfig(paramtable.Get().AutoIndexConfig.AutoIndexTuningConfig.GetValue()); err != nil {
+		if isInFilter && !autoIndexEnabled {
+			activeInFilterHook.Store(&inFilterHookHolder{hook: inFilterHook})
+		} else {
+			activeInFilterHook.Store(nil)
+		}
 		return merr.Wrap(err, "fail to init tuning configs for the hook")
+	}
+	if isInFilter {
+		activeInFilterHook.Store(&inFilterHookHolder{hook: inFilterHook})
+	} else {
+		activeInFilterHook.Store(nil)
 	}
 	return nil
 }
@@ -48,6 +90,8 @@ func WatchQueryHook(ctx context.Context, hook QueryHook, name string) func() {
 		if hook != nil {
 			if err := hook.Init(event.Value); err != nil {
 				mlog.Error(ctx, "failed to refresh hook config", mlog.Err(err))
+			} else if inFilterHook, ok := hook.(extension.InFilterQueryHook); ok {
+				activeInFilterHook.Store(&inFilterHookHolder{hook: inFilterHook})
 			}
 		}
 	})
@@ -69,5 +113,8 @@ func WatchQueryHook(ctx context.Context, hook QueryHook, name string) func() {
 	})
 	params.Watch(searchKey, search)
 	params.WatchKeyPrefix(tuningPrefix, tuning)
-	return func() { params.Unwatch(searchKey, search); params.Unwatch(tuningPrefix, tuning) }
+	return func() {
+		params.Unwatch(searchKey, search)
+		params.Unwatch(tuningPrefix, tuning)
+	}
 }

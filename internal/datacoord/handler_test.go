@@ -23,6 +23,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/datacoord/partitionstats"
 	"github.com/milvus-io/milvus/internal/datacoord/snapshot"
+	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/metastore/kv/binlog"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	mocks2 "github.com/milvus-io/milvus/internal/mocks"
@@ -2658,9 +2659,9 @@ func TestGenSnapshot_CapturesV3StatsAndMergesCompactToDeltalogs(t *testing.T) {
 	// 3002: nonempty non-L0 V3 with all-zero stats emits nil Stats.
 	assert.Nil(t, snap.Segments[1].GetStats())
 
-	// 3003: nil Stats with full-coverage Binlogs recovers insert size from Binlogs.
-	require.NotNil(t, snap.Segments[2].GetStats())
-	assert.Equal(t, int64(4096), snap.Segments[2].GetStats().GetInsertBinlogSize())
+	// 3003: nil Stats on a live V3 segment stays nil rather than deriving from potentially stale PB Binlogs
+	// (restore recomputes exact stats directly from the copied manifest data).
+	assert.Nil(t, snap.Segments[2].GetStats())
 
 	// 3004: empty Stats with partial V3 Binlogs stays nil (not frozen as authoritative Stats).
 	assert.Nil(t, snap.Segments[3].GetStats())
@@ -3171,7 +3172,7 @@ func TestCreateSnapshotKeepsRetiredV0IndexFiles(t *testing.T) {
 				}},
 			}))
 			require.False(t, dm.IndexMeta.HasBuildInfo(buildID))
-			rows, err := mt.Catalog.ListSegmentIndexes(ctx, collectionID)
+			rows, err := metastore.ListSegmentIndexes(ctx, mt.Catalog, collectionID)
 			require.NoError(t, err)
 			require.Empty(t, rows)
 			require.False(t, sm.IsBuildIDGCBlocked(-1, buildID), "the build is not pinned until SaveSnapshot")

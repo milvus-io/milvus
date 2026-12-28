@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/cockroachdb/errors"
+	"google.golang.org/protobuf/types/known/anypb"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
@@ -222,10 +223,6 @@ type WALAccesser interface {
 }
 
 type Local interface {
-	// GetLatestMVCCTimestampIfLocal gets the latest mvcc timestamp of the vchannel.
-	// If the wal is located at remote, it will return 0, error.
-	GetLatestMVCCTimestampIfLocal(ctx context.Context, vchannel string) (uint64, error)
-
 	// GetMetricsIfLocal gets the metrics of the local wal.
 	// It will only return the metrics of the local wal but not the remote wal.
 	GetMetricsIfLocal(ctx context.Context) (*types.StreamingNodeMetrics, error)
@@ -237,5 +234,9 @@ type Broadcast interface {
 	// It must be called after the message is consumed by the unique-consumer.
 	// It uses the caller's context and does not retry internally.
 	// The consumer controls timeouts and retries after errors.
-	Ack(ctx context.Context, msg message.ImmutableMessage) error
+	// extra is the result that the consumer attaches to the ack; nil if none.
+	Ack(ctx context.Context, msg message.ImmutableMessage, extra *anypb.Any) error
+
+	// Observe records replicated WAL copies before ForcePromote without acknowledging consumption.
+	Observe(ctx context.Context, msgs ...message.ImmutableMessage) error
 }

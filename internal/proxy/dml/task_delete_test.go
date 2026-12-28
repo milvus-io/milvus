@@ -11,7 +11,6 @@ import (
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
-	"google.golang.org/grpc"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
@@ -24,12 +23,10 @@ import (
 	"github.com/milvus-io/milvus/internal/mocks/distributed/mock_streaming"
 	"github.com/milvus-io/milvus/internal/parser/planparserv2"
 	"github.com/milvus-io/milvus/internal/proxy/scheduler"
-	"github.com/milvus-io/milvus/internal/proxy/shardclient"
-	"github.com/milvus-io/milvus/internal/util/streamrpc"
+	"github.com/milvus-io/milvus/internal/views/queryclient"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
-	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/rootcoordpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	streamingtypes "github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
@@ -122,13 +119,6 @@ func Test_getPrimaryKeysFromPlan(t *testing.T) {
 		assert.Equal(t, isSimple, isSimpleDeletePlan(plan), "the shape check must agree with the extraction")
 		assert.False(t, isSimple)
 	})
-}
-
-func TestDeleteTask_GetChannels(t *testing.T) {
-	// No meta cache or request: any channel lookup would panic.
-	dt := DeleteTask{}
-	assert.NoError(t, dt.SetChannels())
-	assert.Nil(t, dt.GetChannels())
 }
 
 func TestDeleteTask_Execute(t *testing.T) {
@@ -237,21 +227,21 @@ func TestDeleteTaskExecuteSplitsBeforeAppend(t *testing.T) {
 			wal := mock_streaming.NewMockWALAccesser(t)
 			streaming.SetWALForTest(wal)
 			if !oversized {
-				wal.EXPECT().AppendMessages(mock.Anything, mock.Anything, mock.Anything, mock.Anything).RunAndReturn(
+				waveIdx := 0
+				wal.EXPECT().AppendMessages(mock.Anything, mock.Anything).RunAndReturn(
 					func(ctx context.Context, messages ...message.MutableMessage) streaming.AppendResponses {
-						require.Len(t, messages, 3)
-						responses := streamingtypes.NewAppendResponseN(len(messages))
-						for index, msg := range messages {
-							typed := message.MustAsMutableDeleteMessageV1(msg)
-							body, err := typed.Body(ctx)
-							require.NoError(t, err)
-							require.LessOrEqual(t, proto.Size(body), limit)
-							require.Equal(t, uint64(1), typed.Header().Rows)
-							require.Equal(t, []string{input.GetStrId().Data[index]}, body.PrimaryKeys.GetStrId().Data)
-							responses.FillResponseAtIdx(streamingtypes.AppendResponse{AppendResult: &streamingtypes.AppendResult{TimeTick: uint64(100 + index)}}, index)
-						}
+						require.Len(t, messages, 1)
+						typed := message.MustAsMutableDeleteMessageV1(messages[0])
+						body, err := typed.Body(ctx)
+						require.NoError(t, err)
+						require.LessOrEqual(t, proto.Size(body), limit)
+						require.Equal(t, uint64(1), typed.Header().Rows)
+						require.Equal(t, []string{input.GetStrId().Data[waveIdx]}, body.PrimaryKeys.GetStrId().Data)
+						responses := streamingtypes.NewAppendResponseN(1)
+						responses.FillResponseAtIdx(streamingtypes.AppendResponse{AppendResult: &streamingtypes.AppendResult{TimeTick: uint64(100 + waveIdx)}}, 0)
+						waveIdx++
 						return responses
-					}).Once()
+					}).Times(3)
 			}
 			task := DeleteTask{
 				collectionID: 1,
@@ -599,6 +589,75 @@ func (s *DeleteRunnerSuite) TestInitFailure() {
 		s.ErrorContains(err, "cannot be used in delete expressions")
 	})
 
+	s.Run("delete with bloom_match under contradiction still rejected", func() {
+		builder, err := sbbf.NewBuilder(3, 0.001)
+		s.Require().NoError(err)
+		builder.AddInt64(1)
+		builder.AddInt64(2)
+		builder.AddInt64(3)
+		blob := builder.Marshal()
+
+		for _, exprStr := range []string{
+			"(pk > 10 && pk < 5) && membership_match(pk, {bf}, type=bloom)",
+			"(1 == 2) && membership_match(pk, {bf}, type=bloom)",
+			"(1 == 1) || membership_match(pk, {bf})",
+			"not ((1 == 2) && membership_match(pk, {bf}))",
+		} {
+			dr := DeleteRunner{
+				req: &milvuspb.DeleteRequest{
+					CollectionName: s.collectionName,
+					Expr:           exprStr,
+					ExprTemplateValues: map[string]*schemapb.TemplateValue{
+						"bf": {Val: &schemapb.TemplateValue_BytesVal{BytesVal: blob}},
+					},
+				},
+			}
+			s.mockCache.EXPECT().GetDatabaseInfo(mock.Anything, mock.Anything).Return(&databaseInfo{DBID: 0}, nil).Once()
+			s.mockCache.EXPECT().GetCollectionID(mock.Anything, mock.Anything, mock.Anything).Return(s.collectionID, nil).Once()
+			s.mockCache.EXPECT().GetCollectionInfo(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(&collectionInfo{Schema: s.schema}, nil).Once()
+
+			dr.metaCache = s.mockCache
+			err = dr.Init(context.Background())
+			s.Error(err, exprStr)
+			s.ErrorContains(err, "approximate bloom filter blob", exprStr)
+			s.ErrorContains(err, "cannot be used in delete expressions", exprStr)
+		}
+	})
+
+	s.Run("delete with negated partition-key contradiction folds to always true and is rejected", func() {
+		pkSchema := mustNewSchemaInfo(&schemapb.CollectionSchema{
+			Name: s.collectionName,
+			Fields: []*schemapb.FieldSchema{
+				{
+					FieldID:      common.StartOfUserFieldID,
+					Name:         "pk",
+					IsPrimaryKey: true,
+					DataType:     schemapb.DataType_Int64,
+				},
+				{
+					FieldID:        common.StartOfUserFieldID + 1,
+					Name:           "key_field",
+					IsPartitionKey: true,
+					DataType:       schemapb.DataType_Int64,
+				},
+			},
+		})
+		dr := DeleteRunner{
+			req: &milvuspb.DeleteRequest{
+				CollectionName: s.collectionName,
+				Expr:           "not (key_field == 10 && false)",
+			},
+		}
+		s.mockCache.EXPECT().GetDatabaseInfo(mock.Anything, mock.Anything).Return(&databaseInfo{DBID: 0}, nil).Once()
+		s.mockCache.EXPECT().GetCollectionID(mock.Anything, mock.Anything, mock.Anything).Return(s.collectionID, nil).Once()
+		s.mockCache.EXPECT().GetCollectionInfo(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(&collectionInfo{Schema: pkSchema}, nil).Once()
+
+		dr.metaCache = s.mockCache
+		err := dr.Init(context.Background())
+		s.Error(err)
+		s.ErrorContains(err, "delete plan can't be empty or always true")
+	})
+
 	s.Run("partition key mode but delete with partition name", func() {
 		dr := DeleteRunner{req: &milvuspb.DeleteRequest{
 			CollectionName: s.collectionName,
@@ -729,8 +788,6 @@ func TestDeleteRunner_Run(t *testing.T) {
 	metaCache := NewMockCache(t)
 
 	t.Run("simple delete meters keys only on success", func(t *testing.T) {
-		lb := shardclient.NewMockLBPolicy(t)
-
 		expr := "pk in [1,2,3]"
 		plan, err := planparserv2.CreateRetrievePlan(schema.SchemaHelper, expr, nil)
 		require.NoError(t, err)
@@ -744,7 +801,6 @@ func TestDeleteRunner_Run(t *testing.T) {
 			tsoAllocatorIns: tsoAllocator,
 			idAllocator:     idAllocator,
 			queue:           queue.DmQueue,
-			lb:              lb,
 			result: &milvuspb.MutationResult{
 				Status: merr.Success(),
 				IDs: &schemapb.IDs{
@@ -772,13 +828,12 @@ func TestDeleteRunner_Run(t *testing.T) {
 	})
 
 	t.Run("complex delete query rpc failed", func(t *testing.T) {
-		qn := mocks.NewMockQueryNodeClient(t)
-		lb := shardclient.NewMockLBPolicy(t)
 		expr := "pk < 3"
 		plan, err := planparserv2.CreateRetrievePlan(schema.SchemaHelper, expr, nil)
 		require.NoError(t, err)
 
 		dr := DeleteRunner{
+			node:            &mockUpsertNode{},
 			idAllocator:     idAllocator,
 			tsoAllocatorIns: tsoAllocator,
 			metaCache:       metaCache,
@@ -787,7 +842,6 @@ func TestDeleteRunner_Run(t *testing.T) {
 			collectionID:    collectionID,
 			partitionIDs:    []int64{partitionID},
 			vChannels:       channels,
-			lb:              lb,
 			result: &milvuspb.MutationResult{
 				Status: merr.Success(),
 				IDs:    &schemapb.IDs{},
@@ -800,11 +854,9 @@ func TestDeleteRunner_Run(t *testing.T) {
 			},
 			plan: plan,
 		}
-		lb.EXPECT().Execute(mock.Anything, mock.Anything).Call.Return(func(ctx context.Context, workload shardclient.CollectionWorkLoad) error {
-			return workload.Exec(ctx, 1, qn, "")
-		})
-
-		qn.EXPECT().QueryStream(mock.Anything, mock.Anything).Return(nil, errors.New("mock error"))
+		dr.viewQueryClient = &testViewQueryClient{query: func(_ context.Context, req *queryclient.LegacyQueryRequest) (*queryclient.LegacyQueryResult, error) {
+			return nil, merr.ErrServiceInternal
+		}}
 		assert.Error(t, dr.Run(context.Background()))
 		assert.Equal(t, int64(0), dr.result.DeleteCnt)
 	})
@@ -824,10 +876,11 @@ func TestDeleteRunner_Run(t *testing.T) {
 		pt.Save(pt.ProxyCfg.MaxMembershipFilterPlanSize.Key, "1")
 		defer pt.Reset(pt.ProxyCfg.MaxMembershipFilterPlanSize.Key)
 		dr := DeleteRunner{
-			schema:       schema,
-			plan:         plan,
-			collectionID: collectionID,
-			lb:           shardclient.NewMockLBPolicy(t),
+			node:            &mockUpsertNode{},
+			viewQueryClient: &testViewQueryClient{},
+			schema:          schema,
+			plan:            plan,
+			collectionID:    collectionID,
 			req: &milvuspb.DeleteRequest{
 				CollectionName: collectionName,
 				DbName:         dbName,
@@ -842,14 +895,12 @@ func TestDeleteRunner_Run(t *testing.T) {
 	t.Run("complex delete query failed", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
-
-		qn := mocks.NewMockQueryNodeClient(t)
-		lb := shardclient.NewMockLBPolicy(t)
 		expr := "pk < 3"
 		plan, err := planparserv2.CreateRetrievePlan(schema.SchemaHelper, expr, nil)
 		require.NoError(t, err)
 
 		dr := DeleteRunner{
+			node:            &mockUpsertNode{},
 			queue:           queue.DmQueue,
 			metaCache:       metaCache,
 			schema:          schema,
@@ -858,7 +909,6 @@ func TestDeleteRunner_Run(t *testing.T) {
 			vChannels:       channels,
 			tsoAllocatorIns: tsoAllocator,
 			idAllocator:     idAllocator,
-			lb:              lb,
 			result: &milvuspb.MutationResult{
 				Status: merr.Success(),
 				IDs: &schemapb.IDs{
@@ -874,31 +924,9 @@ func TestDeleteRunner_Run(t *testing.T) {
 			plan: plan,
 		}
 
-		lb.EXPECT().Execute(mock.Anything, mock.Anything).Call.Return(func(ctx context.Context, workload shardclient.CollectionWorkLoad) error {
-			return workload.Exec(ctx, 1, qn, "")
-		})
-
-		qn.EXPECT().QueryStream(mock.Anything, mock.Anything).Call.Return(
-			func(ctx context.Context, in *querypb.QueryRequest, opts ...grpc.CallOption) querypb.QueryNode_QueryStreamClient {
-				client := streamrpc.NewLocalQueryClient(ctx)
-				server := client.CreateServer()
-
-				server.Send(&internalpb.RetrieveResults{
-					Status: merr.Success(),
-					Ids: &schemapb.IDs{
-						IdField: &schemapb.IDs_IntId{
-							IntId: &schemapb.LongArray{
-								Data: []int64{0, 1, 2},
-							},
-						},
-					},
-				})
-
-				server.Send(&internalpb.RetrieveResults{
-					Status: merr.Status(errors.New("mock error")),
-				})
-				return client
-			}, nil)
+		dr.viewQueryClient = &testViewQueryClient{query: func(_ context.Context, req *queryclient.LegacyQueryRequest) (*queryclient.LegacyQueryResult, error) {
+			return &queryclient.LegacyQueryResult{Results: []*internalpb.RetrieveResults{{HasMoreResult: true}}}, nil
+		}}
 
 		assert.Error(t, dr.Run(ctx))
 	})
@@ -906,14 +934,12 @@ func TestDeleteRunner_Run(t *testing.T) {
 	t.Run("complex delete rate limit check failed", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
-
-		qn := mocks.NewMockQueryNodeClient(t)
-		lb := shardclient.NewMockLBPolicy(t)
 		expr := "pk < 3"
 		plan, err := planparserv2.CreateRetrievePlan(schema.SchemaHelper, expr, nil)
 		require.NoError(t, err)
 
 		dr := DeleteRunner{
+			node:            &mockUpsertNode{},
 			queue:           queue.DmQueue,
 			metaCache:       metaCache,
 			schema:          schema,
@@ -922,7 +948,6 @@ func TestDeleteRunner_Run(t *testing.T) {
 			vChannels:       channels,
 			idAllocator:     idAllocator,
 			tsoAllocatorIns: tsoAllocator,
-			lb:              lb,
 			limiter:         &limiterMock{},
 			result: &milvuspb.MutationResult{
 				Status: merr.Success(),
@@ -938,28 +963,9 @@ func TestDeleteRunner_Run(t *testing.T) {
 			},
 			plan: plan,
 		}
-		lb.EXPECT().Execute(mock.Anything, mock.Anything).Call.Return(func(ctx context.Context, workload shardclient.CollectionWorkLoad) error {
-			return workload.Exec(ctx, 1, qn, "")
-		})
-
-		qn.EXPECT().QueryStream(mock.Anything, mock.Anything).Call.Return(
-			func(ctx context.Context, in *querypb.QueryRequest, opts ...grpc.CallOption) querypb.QueryNode_QueryStreamClient {
-				client := streamrpc.NewLocalQueryClient(ctx)
-				server := client.CreateServer()
-
-				server.Send(&internalpb.RetrieveResults{
-					Status: merr.Success(),
-					Ids: &schemapb.IDs{
-						IdField: &schemapb.IDs_IntId{
-							IntId: &schemapb.LongArray{
-								Data: []int64{0, 1, 2},
-							},
-						},
-					},
-				})
-				server.FinishSend(nil)
-				return client
-			}, nil)
+		dr.viewQueryClient = &testViewQueryClient{query: func(_ context.Context, req *queryclient.LegacyQueryRequest) (*queryclient.LegacyQueryResult, error) {
+			return &queryclient.LegacyQueryResult{Results: []*internalpb.RetrieveResults{{Ids: partialUpdateCASIDs([]int64{0, 1, 2})}}}, nil
+		}}
 
 		assert.Error(t, dr.Run(ctx))
 		assert.Equal(t, int64(0), dr.result.DeleteCnt)
@@ -968,14 +974,12 @@ func TestDeleteRunner_Run(t *testing.T) {
 	t.Run("complex delete produce failed", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
-
-		qn := mocks.NewMockQueryNodeClient(t)
-		lb := shardclient.NewMockLBPolicy(t)
 		expr := "pk < 3"
 		plan, err := planparserv2.CreateRetrievePlan(schema.SchemaHelper, expr, nil)
 		require.NoError(t, err)
 
 		dr := DeleteRunner{
+			node:            &mockUpsertNode{},
 			queue:           queue.DmQueue,
 			metaCache:       metaCache,
 			schema:          schema,
@@ -984,7 +988,6 @@ func TestDeleteRunner_Run(t *testing.T) {
 			vChannels:       channels,
 			idAllocator:     idAllocator,
 			tsoAllocatorIns: tsoAllocator,
-			lb:              lb,
 			result: &milvuspb.MutationResult{
 				Status: merr.Success(),
 				IDs: &schemapb.IDs{
@@ -999,28 +1002,9 @@ func TestDeleteRunner_Run(t *testing.T) {
 			},
 			plan: plan,
 		}
-		lb.EXPECT().Execute(mock.Anything, mock.Anything).Call.Return(func(ctx context.Context, workload shardclient.CollectionWorkLoad) error {
-			return workload.Exec(ctx, 1, qn, "")
-		})
-
-		qn.EXPECT().QueryStream(mock.Anything, mock.Anything).Call.Return(
-			func(ctx context.Context, in *querypb.QueryRequest, opts ...grpc.CallOption) querypb.QueryNode_QueryStreamClient {
-				client := streamrpc.NewLocalQueryClient(ctx)
-				server := client.CreateServer()
-
-				server.Send(&internalpb.RetrieveResults{
-					Status: merr.Success(),
-					Ids: &schemapb.IDs{
-						IdField: &schemapb.IDs_IntId{
-							IntId: &schemapb.LongArray{
-								Data: []int64{0, 1, 2},
-							},
-						},
-					},
-				})
-				server.FinishSend(nil)
-				return client
-			}, nil)
+		dr.viewQueryClient = &testViewQueryClient{query: func(_ context.Context, req *queryclient.LegacyQueryRequest) (*queryclient.LegacyQueryResult, error) {
+			return &queryclient.LegacyQueryResult{Results: []*internalpb.RetrieveResults{{Ids: partialUpdateCASIDs([]int64{0, 1, 2})}}}, nil
+		}}
 
 		streaming.ExpectErrorOnce(errors.New("mock error"))
 		assert.Error(t, dr.Run(ctx))
@@ -1030,14 +1014,12 @@ func TestDeleteRunner_Run(t *testing.T) {
 	t.Run("complex delete meters only the completed stream", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
-
-		qn := mocks.NewMockQueryNodeClient(t)
-		lb := shardclient.NewMockLBPolicy(t)
 		expr := "pk < 3"
 		plan, err := planparserv2.CreateRetrievePlan(schema.SchemaHelper, expr, nil)
 		require.NoError(t, err)
 
 		dr := DeleteRunner{
+			node:            &mockUpsertNode{},
 			queue:           queue.DmQueue,
 			metaCache:       metaCache,
 			schema:          schema,
@@ -1046,7 +1028,6 @@ func TestDeleteRunner_Run(t *testing.T) {
 			vChannels:       channels,
 			idAllocator:     idAllocator,
 			tsoAllocatorIns: tsoAllocator,
-			lb:              lb,
 			result: &milvuspb.MutationResult{
 				Status: merr.Success(),
 				IDs: &schemapb.IDs{
@@ -1062,36 +1043,11 @@ func TestDeleteRunner_Run(t *testing.T) {
 			plan: plan,
 		}
 		dr.EnableWriteUsage()
-		lb.EXPECT().Execute(mock.Anything, mock.Anything).Call.Return(func(ctx context.Context, workload shardclient.CollectionWorkLoad) error {
-			require.Error(t, workload.Exec(ctx, 1, qn, ""))
-			return workload.Exec(ctx, 1, qn, "")
-		})
-
-		attempts := 0
-		qn.EXPECT().QueryStream(mock.Anything, mock.Anything).Call.Return(
-			func(ctx context.Context, in *querypb.QueryRequest, opts ...grpc.CallOption) querypb.QueryNode_QueryStreamClient {
-				attempts++
-				client := streamrpc.NewLocalQueryClient(ctx)
-				server := client.CreateServer()
-
-				server.Send(&internalpb.RetrieveResults{
-					Status: merr.Success(),
-					Ids: &schemapb.IDs{
-						IdField: &schemapb.IDs_IntId{
-							IntId: &schemapb.LongArray{
-								Data: []int64{0, 1, 2},
-							},
-						},
-					},
-				})
-				if attempts == 1 {
-					server.FinishSend(merr.ErrServiceUnavailable)
-					return client
-				}
-				server.FinishSend(nil)
-				return client
-			}, nil).Twice()
+		dr.viewQueryClient = &testViewQueryClient{query: func(_ context.Context, req *queryclient.LegacyQueryRequest) (*queryclient.LegacyQueryResult, error) {
+			return &queryclient.LegacyQueryResult{Results: []*internalpb.RetrieveResults{{Ids: partialUpdateCASIDs([]int64{0, 1, 2})}}}, nil
+		}}
 		require.NoError(t, dr.Run(ctx))
+		assert.Equal(t, int64(3), dr.result.DeleteCnt)
 		require.EqualValues(t, 24, dr.WriteBytes())
 		readBytes, present := dr.QueryReadBytes()
 		require.False(t, present)
@@ -1108,9 +1064,6 @@ func TestDeleteRunner_Run(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 
-		qn := mocks.NewMockQueryNodeClient(t)
-		lb := shardclient.NewMockLBPolicy(t)
-
 		mockCache := NewMockCache(t)
 		mockCache.EXPECT().GetCollectionID(mock.Anything, dbName, collectionName).Return(collectionID, nil).Maybe()
 		expr := "non_pk in [2, 3]"
@@ -1118,6 +1071,7 @@ func TestDeleteRunner_Run(t *testing.T) {
 		require.NoError(t, err)
 
 		dr := DeleteRunner{
+			node:            &mockUpsertNode{},
 			metaCache:       mockCache,
 			queue:           queue.DmQueue,
 			schema:          schema,
@@ -1126,7 +1080,6 @@ func TestDeleteRunner_Run(t *testing.T) {
 			vChannels:       channels,
 			idAllocator:     idAllocator,
 			tsoAllocatorIns: tsoAllocator,
-			lb:              lb,
 			result: &milvuspb.MutationResult{
 				Status: merr.Success(),
 				IDs: &schemapb.IDs{
@@ -1140,28 +1093,10 @@ func TestDeleteRunner_Run(t *testing.T) {
 			},
 			plan: plan,
 		}
-		lb.EXPECT().Execute(mock.Anything, mock.Anything).Call.Return(func(ctx context.Context, workload shardclient.CollectionWorkLoad) error {
-			return workload.Exec(ctx, 1, qn, "")
-		})
-
-		qn.EXPECT().QueryStream(mock.Anything, mock.Anything).Call.Return(
-			func(ctx context.Context, in *querypb.QueryRequest, opts ...grpc.CallOption) querypb.QueryNode_QueryStreamClient {
-				client := streamrpc.NewLocalQueryClient(ctx)
-				server := client.CreateServer()
-				assert.Greater(t, len(in.Req.PartitionIDs), 0)
-				server.Send(&internalpb.RetrieveResults{
-					Status: merr.Success(),
-					Ids: &schemapb.IDs{
-						IdField: &schemapb.IDs_IntId{
-							IntId: &schemapb.LongArray{
-								Data: []int64{0, 1, 2},
-							},
-						},
-					},
-				})
-				server.FinishSend(nil)
-				return client
-			}, nil)
+		dr.viewQueryClient = &testViewQueryClient{query: func(_ context.Context, req *queryclient.LegacyQueryRequest) (*queryclient.LegacyQueryResult, error) {
+			require.NotEmpty(t, req.Req.GetPartitionIDs())
+			return &queryclient.LegacyQueryResult{Results: []*internalpb.RetrieveResults{{Ids: partialUpdateCASIDs([]int64{0, 1, 2})}}}, nil
+		}}
 
 		assert.NoError(t, dr.Run(ctx))
 		assert.Equal(t, int64(3), dr.result.DeleteCnt)

@@ -227,6 +227,15 @@ func serializePrimitiveFieldData[T any](
 			data,
 		)
 	}
+	// Reserve the first payload only. A reused builder must keep Arrow's
+	// amortized growth instead of copying the entire prefix on each append.
+	if strings, ok := builder.(*array.StringBuilder); ok && strings.Len() == 0 {
+		var size int
+		for _, v := range any(values).([]string) {
+			size += len(v)
+		}
+		strings.ReserveData(size)
+	}
 	batchBuilder.AppendValues(values, validData)
 	return nil
 }
@@ -290,7 +299,7 @@ func denseVectorBatchSerializer(dataType schemapb.DataType) func(
 	bool,
 ) error {
 	return func(builder array.Builder, data FieldData, nullable bool) error {
-		return serializeDenseVectorFieldData(builder, data, nullable, dataType)
+		return serializeDenseVectorFieldData(builder, data, nullable, dataType, nil)
 	}
 }
 
@@ -299,6 +308,7 @@ func serializeDenseVectorFieldData(
 	data FieldData,
 	nullable bool,
 	dataType schemapb.DataType,
+	rows []int,
 ) error {
 	var (
 		rawData   []byte
@@ -391,6 +401,21 @@ func serializeDenseVectorFieldData(
 		)
 	}
 
+	if rows != nil {
+		out, ok := builder.(*array.FixedSizeBinaryBuilder)
+		if !ok || out.Type().(*arrow.FixedSizeBinaryType).ByteWidth != byteWidth {
+			return merr.WrapErrServiceInternalMsg("invalid vector builder for %s", dataType)
+		}
+		// Selected records start with a fresh builder. Resize allocates the
+		// fixed-width payload once, while Reserve only grows the bitmap.
+		out.Resize(len(rows))
+		for _, row := range rows {
+			start := row * byteWidth
+			out.Append(rawData[start : start+byteWidth])
+		}
+		return nil
+	}
+
 	values := make([][]byte, logicalRows)
 	physicalIdx := 0
 	for logicalIdx := range values {
@@ -413,8 +438,16 @@ func serializeDenseVectorFieldData(
 				actualByteWidth,
 			)
 		}
+		// Arrow Go v17 initializes the payload on the first Resize. Reserve
+		// alone grows only the validity bitmap for fixed-size binary.
+		if typedBuilder.Cap() == 0 && logicalRows > 0 {
+			typedBuilder.Resize(logicalRows)
+		}
 		typedBuilder.AppendValues(values, validData)
 	case *array.BinaryBuilder:
+		if typedBuilder.Len() == 0 {
+			typedBuilder.ReserveData(len(rawData))
+		}
 		typedBuilder.AppendValues(values, validData)
 	default:
 		return merr.WrapErrServiceInternalMsg("expected %s binary builder, got %T", dataType.String(), builder)
@@ -1041,18 +1074,14 @@ var serdeMap = func() map[schemapb.DataType]serdeEntry {
 // Since parquet does not support custom fallback encoding for now,
 // we disable dict encoding for primary key.
 // It can be scale to all fields once parquet fallback encoding is available.
-func getFieldWriterProps(field *schemapb.FieldSchema) *parquet.WriterProperties {
+func getFieldWriterProps(field *schemapb.FieldSchema, opts ...parquet.WriterProperty) *parquet.WriterProperties {
 	if field.GetIsPrimaryKey() {
-		return parquet.NewWriterProperties(
-			parquet.WithCompression(compress.Codecs.Zstd),
-			parquet.WithCompressionLevel(3),
-			parquet.WithDictionaryDefault(false),
-		)
+		opts = append(opts, parquet.WithDictionaryDefault(false))
 	}
-	return parquet.NewWriterProperties(
+	return parquet.NewWriterProperties(append(opts,
 		parquet.WithCompression(compress.Codecs.Zstd),
 		parquet.WithCompressionLevel(3),
-	)
+	)...)
 }
 
 type DeserializeReader[T any] interface {
@@ -1063,26 +1092,30 @@ type DeserializeReader[T any] interface {
 type DeserializeReaderImpl[T any] struct {
 	rr           RecordReader
 	deserializer Deserializer[T]
-	rec          Record
 	values       []T
 	pos          int
 }
 
-// Iterate to next value, return error or EOF if no more value.
+func (deser *DeserializeReaderImpl[T]) nextBatch() ([]T, error) {
+	r, err := deser.rr.Next()
+	if err != nil {
+		return nil, err
+	}
+	values := make([]T, r.Len())
+	if err := deser.deserializer(r, values); err != nil {
+		return nil, err
+	}
+	return values, nil
+}
+
 func (deser *DeserializeReaderImpl[T]) NextValue() (*T, error) {
-	if deser.pos == 0 || deser.pos >= len(deser.values) {
-		r, err := deser.rr.Next()
+	if deser.pos >= len(deser.values) {
+		values, err := deser.nextBatch()
 		if err != nil {
 			return nil, err
 		}
 		deser.pos = 0
-		deser.rec = r
-
-		deser.values = make([]T, deser.rec.Len())
-
-		if err := deser.deserializer(deser.rec, deser.values); err != nil {
-			return nil, err
-		}
+		deser.values = values
 	}
 	ret := &deser.values[deser.pos]
 	deser.pos++
@@ -1921,7 +1954,79 @@ func NewSimpleArrowRecord(r arrow.Record, field2Col map[FieldID]int) *simpleArro
 	}
 }
 
+func appendSelectedValues[T any](builder interface {
+	Append(T)
+	AppendNull()
+}, src FieldData, valid []bool, rows []int,
+) error {
+	values, ok := src.GetDataRows().([]T)
+	if !ok {
+		return merr.WrapErrParameterInvalidMsg("cannot append %T to %T", src, builder)
+	}
+	if strings, ok := any(builder).(*array.StringBuilder); ok {
+		var size int
+		data := any(values).([]string)
+		for _, row := range rows {
+			size += len(data[row])
+		}
+		strings.ReserveData(size)
+	}
+	for _, row := range rows {
+		if len(valid) > 0 && !valid[row] {
+			builder.AppendNull()
+		} else {
+			builder.Append(values[row])
+		}
+	}
+	return nil
+}
+
+// Gather directly for primitive and fixed-width columns. A compact nullable
+// vector needs the source's logical-to-physical mapping, so use its typed
+// CopyFrom implementation and discard that column before moving to the next.
+func serializeSelectedBatch(builder array.Builder, src FieldData, field *schemapb.FieldSchema, rows []int) error {
+	valid, err := batchValidity(src, field.GetNullable(), src.RowNum())
+	if err != nil {
+		return err
+	}
+	if _, fixed := builder.(*array.FixedSizeBinaryBuilder); fixed && !field.GetNullable() {
+		return serializeDenseVectorFieldData(builder, src, false, field.GetDataType(), rows)
+	}
+	builder.Reserve(len(rows))
+	switch b := builder.(type) {
+	case *array.BooleanBuilder:
+		return appendSelectedValues(b, src, valid, rows)
+	case *array.Int8Builder:
+		return appendSelectedValues(b, src, valid, rows)
+	case *array.Int16Builder:
+		return appendSelectedValues(b, src, valid, rows)
+	case *array.Int32Builder:
+		return appendSelectedValues(b, src, valid, rows)
+	case *array.Int64Builder:
+		return appendSelectedValues(b, src, valid, rows)
+	case *array.Float32Builder:
+		return appendSelectedValues(b, src, valid, rows)
+	case *array.Float64Builder:
+		return appendSelectedValues(b, src, valid, rows)
+	case *array.StringBuilder:
+		return appendSelectedValues(b, src, valid, rows)
+	default:
+		column, err := NewFieldDataBuilder(field.DataType, field).WithCapacity(len(rows)).Build()
+		if err != nil {
+			return err
+		}
+		if err := column.CopyFrom(src, rows); err != nil {
+			return err
+		}
+		return serdeMap[field.DataType].serializeBatch(builder, column, field.GetNullable())
+	}
+}
+
 func BuildRecord(b *array.RecordBuilder, data *InsertData, schema *schemapb.CollectionSchema) error {
+	return buildRecord(b, data, schema, nil)
+}
+
+func buildRecord(b *array.RecordBuilder, data *InsertData, schema *schemapb.CollectionSchema, rows []int) error {
 	if data == nil {
 		return nil
 	}
@@ -1958,6 +2063,9 @@ func BuildRecord(b *array.RecordBuilder, data *InsertData, schema *schemapb.Coll
 		}
 
 		if typeEntry.serializeBatch != nil {
+			if rows != nil {
+				return serializeSelectedBatch(fBuilder, fieldData, field, rows)
+			}
 			if err := typeEntry.serializeBatch(fBuilder, fieldData, field.GetNullable()); err != nil {
 				return merr.Wrapf(err, "serialize error on type %s", field.DataType.String())
 			}
@@ -1978,8 +2086,16 @@ func BuildRecord(b *array.RecordBuilder, data *InsertData, schema *schemapb.Coll
 			dim = int(fieldDim)
 		}
 
-		for j := 0; j < fieldData.RowNum(); j++ {
-			rowData := fieldData.GetRow(j)
+		count := fieldData.RowNum()
+		if rows != nil {
+			count = len(rows)
+		}
+		for i := 0; i < count; i++ {
+			row := i
+			if rows != nil {
+				row = rows[i]
+			}
+			rowData := fieldData.GetRow(row)
 			var err error
 			if field.GetDataType() == schemapb.DataType_Array && typeutil.IsNativeListArrayField(field) {
 				err = SerializeNativeArrayRow(fBuilder, rowData, field)
@@ -2014,6 +2130,31 @@ func calculateActualDataSize(a arrow.Array) uint64 {
 	}
 
 	return ActualSizeInBytes(data)
+}
+
+// RecordRangeSize returns the uncompressed size of rows [start, end) of r over
+// the fields of schema, counted the way the record writers count the bytes
+// they have written (GetWrittenUncompressed). Fields absent from r count as 0.
+// The rows are measured on slice views, no data is copied.
+func RecordRangeSize(schema *schemapb.CollectionSchema, r Record, start, end int) uint64 {
+	if start >= end {
+		return 0
+	}
+	var size uint64
+	for _, field := range typeutil.GetAllFieldSchemas(schema) {
+		col, ok := TryRecordColumn(r, field.GetFieldID())
+		if !ok || col == nil {
+			continue
+		}
+		if start == 0 && end == col.Len() {
+			size += calculateActualDataSize(col)
+			continue
+		}
+		slice := array.NewSlice(col, int64(start), int64(end))
+		size += calculateActualDataSize(slice)
+		slice.Release()
+	}
+	return size
 }
 
 // calculate preciese data size of sliced ArrayData

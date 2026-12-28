@@ -116,6 +116,9 @@ func (policy *SingleCompactionPolicy) TriggerSegmentSortCompaction(
 		log.Warn(ctx, "fail to apply triggerSegmentSortCompaction, segment not healthy")
 		return nil
 	}
+	if !segment.GetIsInvisible() && !segment.GetIsImporting() && HasPendingSnapshot(segment.GetCollectionID()) {
+		return nil
+	}
 	if policy.Meta.SegmentChangeCompactionExclusions(segment.GetCollectionID()).Contain(segmentID) && !policy.Meta.GroupSortCandidates(segment.GetCollectionID())[segmentID] {
 		return nil
 	}
@@ -132,6 +135,9 @@ func (policy *SingleCompactionPolicy) TriggerSegmentSortCompaction(
 	}
 	if collection.IsExternal() {
 		log.Info(ctx, "skip sort compaction for external collection", mlog.FieldCollectionID(collection.ID))
+		return nil
+	}
+	if !meta.NewPKLookupPolicy(collection).AllowsSort(segment, policy.Meta.IndexCatalog) {
 		return nil
 	}
 	if !canTriggerSortCompaction(segment) {
@@ -206,9 +212,10 @@ func (policy *SingleCompactionPolicy) triggerSortCompaction(
 	}
 	excluded := policy.Meta.SegmentChangeCompactionExclusions(collectionID)
 	groupSort := policy.Meta.GroupSortCandidates(collectionID)
+	pk := meta.NewPKLookupPolicy(collection)
 	triggerableSegments := policy.Meta.SelectSegments(ctx, meta.WithCollection(collectionID),
 		meta.SegmentFilterFunc(func(seg *meta.SegmentInfo) bool {
-			return (!excluded.Contain(seg.GetID()) || groupSort[seg.GetID()]) && canTriggerSortCompaction(seg) &&
+			return (!excluded.Contain(seg.GetID()) || groupSort[seg.GetID()]) && canTriggerSortCompaction(seg) && pk.AllowsSort(seg, policy.Meta.IndexCatalog) &&
 				!policy.Meta.IsSegmentCompactionProtected(seg.GetID())
 		}))
 	if len(triggerableSegments) == 0 {
@@ -258,6 +265,9 @@ func (policy *SingleCompactionPolicy) triggerSortCompaction(
 // triggerOneCollection returns the collection's single compaction views, the
 // sort views of its invisible and of its visible segments, and the trigger ID.
 func (policy *SingleCompactionPolicy) TriggerOneCollection(ctx context.Context, collectionID int64, manual bool) ([]view.CompactionView, []view.CompactionView, []view.CompactionView, int64, error) {
+	if HasPendingTruncate(collectionID) {
+		return nil, nil, nil, 0, nil
+	}
 	collection, err := policy.handler.GetCollection(ctx, collectionID)
 	if err != nil {
 		mlog.Warn(ctx, "fail to apply singleCompactionPolicy, unable to get collection from handler", mlog.FieldCollectionID(collectionID),
@@ -289,6 +299,10 @@ func (policy *SingleCompactionPolicy) TriggerOneCollection(ctx context.Context, 
 	if err != nil {
 		mlog.Warn(ctx, "failed to apply singleCompactionPolicy, trigger sort compaction failed", mlog.FieldCollectionID(collectionID), mlog.Err(err))
 		return nil, nil, nil, 0, err
+	}
+	// Earlier imports and staged change groups can depend on private sorts.
+	if HasPendingSnapshot(collectionID) {
+		return nil, invisibleSortViews, nil, 0, nil
 	}
 	if !IsCollectionAutoCompactionEnabled(collection) {
 		mlog.RatedInfo(ctx, rate.Limit(20), "collection auto compaction disabled", mlog.FieldCollectionID(collectionID))

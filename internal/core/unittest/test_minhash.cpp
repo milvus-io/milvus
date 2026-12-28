@@ -235,11 +235,40 @@ TEST_F(MinHashTest, HashNGramWindowWordLevelTest) {
     }
 }
 
+TEST_F(MinHashTest, WordLevelEmbeddedNul) {
+    milvus::tantivy::Tokenizer tokenizer(
+        std::string(R"({"tokenizer":"whitespace"})"));
+    const char* texts[] = {"a\0b c", "a\0bc"};
+    const int32_t lengths[] = {5, 4};
+    std::vector<uint64_t> expected;
+    std::vector<uint64_t> hashes;
+    std::vector<int32_t> counts;
+    // Each row produces the same single shingle as the four raw bytes.
+    HashNGramWindow(texts + 1,
+                    lengths + 1,
+                    1,
+                    nullptr,
+                    4,
+                    HashFunction::XXHASH64,
+                    expected,
+                    counts);
+    ASSERT_EQ(expected.size(), 1);
+    HashNGramWindow(texts,
+                    lengths,
+                    2,
+                    &tokenizer,
+                    2,
+                    HashFunction::XXHASH64,
+                    hashes,
+                    counts);
+    EXPECT_EQ(counts, (std::vector<int32_t>{1, 1}));
+    EXPECT_EQ(hashes, (std::vector<uint64_t>{expected[0], expected[0]}));
+}
+
 TEST_F(MinHashTest, WordLevelTokenLifetimes) {
     milvus::tantivy::Tokenizer tokenizer(
         std::string(R"({"tokenizer":"standard","filter":["lowercase"]})"));
-    // Exceed the initial token vector capacity, then reuse the tokenizer. Leak
-    // sanitizers must see every Rust token string released after each call.
+    // Exceed the initial token vector capacity, then reuse the tokenizer.
     std::string text;
     for (int i = 0; i < 256; ++i) {
         text += "Milvus ";

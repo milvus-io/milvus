@@ -50,7 +50,7 @@ type fakeProviderWAL struct {
 func (w *fakeProviderWAL) Channel() types.PChannelInfo { return w.channel }
 
 func (w *fakeProviderWAL) GetQueryPlan(context.Context, *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
-	return &viewpb.GetQueryPlanResponse{Plan: w.plan, GrowingInlineResponse: w.inlineResponse}, w.err
+	return &viewpb.GetQueryPlanResponse{Primary: &viewpb.PlannedQuery{Plan: w.plan, GrowingInlineResponse: w.inlineResponse}}, w.err
 }
 
 func (w *fakeProviderWAL) GetMVCCTimestamp(context.Context, *viewpb.GetMVCCTimestampRequest) (*viewpb.GetMVCCTimestampResponse, error) {
@@ -78,8 +78,8 @@ func TestServerGetQueryPlanDelegatesToLocalWALProvider(t *testing.T) {
 	})
 
 	require.NoError(t, err)
-	assert.Equal(t, uint64(100), resp.GetPlan().GetMvcc().GetGrowingTimetick())
-	assert.Equal(t, uint64(99), resp.GetPlan().GetMvcc().GetTransformingTimetick())
+	assert.Equal(t, uint64(100), resp.GetPrimary().GetPlan().GetMvcc().GetGrowingTimetick())
+	assert.Equal(t, uint64(99), resp.GetPrimary().GetPlan().GetMvcc().GetTransformingTimetick())
 	assert.Equal(t, types.PChannelInfo{Name: "by-dev-rootcoord-dml_0", Term: 7, AccessMode: types.AccessModeRW}, manager.channel)
 }
 
@@ -98,10 +98,10 @@ func TestServerGetQueryPlanDelegatesToWrappedLocalWALProvider(t *testing.T) {
 	})
 
 	require.NoError(t, err)
-	require.Same(t, raw.inlineResponse, resp.GetGrowingInlineResponse())
-	require.NotNil(t, resp.GetGrowingInlineResponse().GetStatisticsResponse())
-	assert.Equal(t, uint64(100), resp.GetPlan().GetMvcc().GetGrowingTimetick())
-	assert.Equal(t, uint64(99), resp.GetPlan().GetMvcc().GetTransformingTimetick())
+	require.Same(t, raw.inlineResponse, resp.GetPrimary().GetGrowingInlineResponse())
+	require.NotNil(t, resp.GetPrimary().GetGrowingInlineResponse().GetStatisticsResponse())
+	assert.Equal(t, uint64(100), resp.GetPrimary().GetPlan().GetMvcc().GetGrowingTimetick())
+	assert.Equal(t, uint64(99), resp.GetPrimary().GetPlan().GetMvcc().GetTransformingTimetick())
 	assert.Equal(t, types.PChannelInfo{Name: "by-dev-rootcoord-dml_0", Term: 7, AccessMode: types.AccessModeRW}, manager.channel)
 }
 

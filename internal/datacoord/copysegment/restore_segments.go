@@ -35,7 +35,7 @@ import (
 // registerRestoreSegments resumes registration from the durable Job, before
 // dispatching any copy tasks. AddSegment preserves already-registered records.
 func (c *Checker) registerRestoreSegments(job CopySegmentJob) error {
-	snapshot, err := loadCopySnapshot(c.Ctx, job, c.SnapshotSource, c.Meta.ReadManifestIndexesWithIO)
+	snapshot, err := loadCopySnapshot(c.Ctx, job, c.SnapshotSource, c.Meta.ReadManifestIndexesWithIO, c.Meta.ReadManifestSnapshotMetaWithIO)
 	if err != nil {
 		return err
 	}
@@ -105,6 +105,27 @@ func clonePortableStats(stats *datapb.Statistics) *datapb.Statistics {
 // insert-byte statistics preserved or reconstructed beyond FieldBinlog arrays.
 func requiresRestoreInsertStats(storageVersion int64, level datapb.SegmentLevel, numOfRows int64) bool {
 	return storageVersion >= storage.StorageV3 && level != datapb.SegmentLevel_L0 && numOfRows > 0
+}
+
+// isIncompleteInsertStats reports whether stats lacks full insert statistics
+// for a non-empty non-L0 V3 segment — either because InsertBinlogSize <= 0 or
+// because an in-place schema materialization applied an additive delta onto an
+// empty legacy baseline (leaving NullCounts populated only for the new column
+// without the primary key, and with empty timestamps and LoadResource).
+func isIncompleteInsertStats(stats *datapb.Statistics, schema *schemapb.CollectionSchema) bool {
+	if stats.GetInsertBinlogSize() <= 0 {
+		return true
+	}
+	if schema != nil && len(stats.GetNullCounts()) > 0 &&
+		len(stats.GetLoadResource().GetColumnGroups()) == 0 &&
+		stats.GetTimestampFrom() == 0 && stats.GetTimestampTo() == 0 {
+		if pkField, err := typeutil.GetPrimaryFieldSchema(schema); err == nil && pkField != nil {
+			if _, hasPK := stats.GetNullCounts()[pkField.GetFieldID()]; !hasPK {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // ResolveRestoreSegmentStats returns portable authoritative Statistics from

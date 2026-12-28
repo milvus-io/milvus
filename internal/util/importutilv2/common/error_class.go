@@ -51,12 +51,8 @@ func IsTypedIOErr(err error) bool {
 
 // WrapDecodeErr classifies a failure raised while decoding an import file.
 //
-// A reader in front of the decoder retries transient object-store faults, but
-// every such layer gives up after a bounded number of attempts -- and the parquet
-// footer is read through ReadAt/Seek, which retryableReader does not even override.
-// So a persistent outage does reach the decoder. Keep a typed IO cause and its
-// System classification; report anything else -- a real decode failure, which
-// carries no merr code -- as input.
+// A failed range read can reach the decoder after retries are exhausted.
+// Preserve the IO cause and cancellation so neither is reported as bad input.
 //
 // UPGRADE CHECK -- this classification depends on the decoder preserving the
 // cause. IsTypedIOErr walks the chain with errors.Is, so a decoder that
@@ -67,7 +63,7 @@ func IsTypedIOErr(err error) bool {
 // Re-verify both when either dependency is bumped; TestWrapDecodeErr covers the
 // wrapping semantics but cannot detect a dependency that stops wrapping.
 func WrapDecodeErr(err error, what string) error {
-	if IsTypedIOErr(err) {
+	if IsTypedIOErr(err) || errors.Is(err, merr.ErrServiceUnavailable) || merr.IsCanceledOrTimeout(err) {
 		return merr.Wrap(err, what)
 	}
 	return merr.WrapErrImportFailedMsg("%s, err=%v", what, err)

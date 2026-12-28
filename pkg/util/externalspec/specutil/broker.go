@@ -127,9 +127,16 @@ func ResolveBrokerEndpoint(extfs map[string]string) (string, error) {
 	return endpoint, nil
 }
 
-// BrokerPolicy is an immutable server-owned allowlist. A nil policy denies brokers.
-type BrokerPolicy struct{ endpoints map[string]struct{} }
+// BrokerPolicy is the immutable server-owned policy for External Table
+// credentials: the allowed Broker endpoints, and whether a spec may read with
+// the server's own identity. A nil policy denies both.
+type BrokerPolicy struct {
+	endpoints           map[string]struct{}
+	allowServerIdentity bool
+}
 
+// NewBrokerPolicy returns a policy that allows the given Broker endpoints and
+// denies the server's own identity.
 func NewBrokerPolicy(endpoints []string) (*BrokerPolicy, error) {
 	p := &BrokerPolicy{endpoints: make(map[string]struct{}, len(endpoints))}
 	for _, endpoint := range endpoints {
@@ -140,6 +147,22 @@ func NewBrokerPolicy(endpoints []string) (*BrokerPolicy, error) {
 		p.endpoints[normalized] = struct{}{}
 	}
 	return p, nil
+}
+
+// WithServerIdentity returns a copy of p that allows or denies the server's
+// own identity, as common.security.allowExternalTableServerIdentity sets it.
+func (p *BrokerPolicy) WithServerIdentity(allowed bool) *BrokerPolicy {
+	copied := BrokerPolicy{allowServerIdentity: allowed}
+	if p != nil {
+		copied.endpoints = p.endpoints
+	}
+	return &copied
+}
+
+// AllowsServerIdentity reports whether specs may read with the server's own
+// identity. It is published to native readers with Endpoints.
+func (p *BrokerPolicy) AllowsServerIdentity() bool {
+	return p != nil && p.allowServerIdentity
 }
 
 // Endpoints returns a copy for publishing the same startup policy to native readers.
@@ -155,10 +178,28 @@ func (p *BrokerPolicy) Endpoints() []string {
 	return endpoints
 }
 
+// Validate checks extfs against the policy. Without a Broker endpoint,
+// use_iam=true, role_arn and gcp_target_service_account read with the identity
+// of the process that opens the files: its node or workload identity, an STS
+// role assumed with it, or a GCP service account impersonated with it. With a
+// Broker endpoint they select the Broker's identity or target instead. Keep in
+// sync with InjectExternalSpecProperties in
+// internal/core/src/storage/loon_ffi/util.cpp.
 func (p *BrokerPolicy) Validate(extfs map[string]string) error {
 	endpoint, err := ResolveBrokerEndpoint(extfs)
-	if err != nil || endpoint == "" {
+	if err != nil {
 		return err
+	}
+	if endpoint == "" {
+		serverIdentity := extfs[ExtfsKeyUseIAM] == "true" ||
+			extfs[ExtfsKeyRoleARN] != "" ||
+			extfs[ExtfsKeyGCPTargetServiceAccount] != ""
+		if serverIdentity && !p.AllowsServerIdentity() {
+			return merr.WrapErrParameterInvalidMsg("extfs.use_iam=true, extfs.role_arn and extfs.gcp_target_service_account " +
+				"require a credential broker unless common.security.allowExternalTableServerIdentity is true; " +
+				"use access keys or a credential broker instead")
+		}
+		return nil
 	}
 	if p != nil {
 		if _, ok := p.endpoints[endpoint]; ok {

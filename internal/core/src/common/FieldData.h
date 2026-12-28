@@ -142,6 +142,33 @@ class FieldData<Array> : public FieldDataArrayImpl {
                        const std::optional<Array>& default_value)
         : FieldDataArrayImpl(data_type, nullable, num_rows, default_value) {
     }
+
+    // The runtime ColumnVector tracks validity separately.
+    explicit FieldData(int64_t num_rows, DataType element_type)
+        : FieldDataArrayImpl(DataType::ARRAY, false, num_rows),
+          element_type_(element_type) {
+        length_ = num_rows;
+    }
+
+    DataType
+    get_element_type() const {
+        return element_type_;
+    }
+
+    void
+    resize_array_data(int64_t num_rows) {
+        AssertInfo(num_rows >= 0,
+                   "ARRAY FieldData size must be non-negative, got {}",
+                   num_rows);
+        std::lock_guard tell_lock(tell_mutex_);
+        std::lock_guard rows_lock(num_rows_mutex_);
+        data_.resize(num_rows);
+        num_rows_ = num_rows;
+        length_ = num_rows;
+    }
+
+ private:
+    DataType element_type_{DataType::NONE};
 };
 
 template <>
@@ -306,6 +333,7 @@ class FieldDataVectorImpl : public FieldDataImpl<Type, is_type_entire_row> {
         }
     };
 
+    // Callers hold tell_mutex_.
     void
     resize_field_data(int64_t num_rows, int64_t valid_count) {
         Assert(this->nullable_);
@@ -314,7 +342,7 @@ class FieldDataVectorImpl : public FieldDataImpl<Type, is_type_entire_row> {
             this->num_rows_ = num_rows;
             this->valid_data_.resize((num_rows + 7) / 8, 0x00);
         }
-        if (valid_count > this->valid_count_) {
+        if (valid_count > this->StoredVectorRowsLocked()) {
             this->data_.resize(valid_count * this->dim_);
         }
     }
@@ -333,6 +361,7 @@ class FieldDataVectorImpl : public FieldDataImpl<Type, is_type_entire_row> {
 
  public:
     using FieldDataImpl<Type, is_type_entire_row>::FieldDataImpl;
+    using FieldDataImpl<Type, is_type_entire_row>::FillFieldData;
     using FieldDataImpl<Type, is_type_entire_row>::resize_field_data;
 
     void
@@ -352,11 +381,7 @@ class FieldDataVectorImpl : public FieldDataImpl<Type, is_type_entire_row> {
 
     int64_t
     DataSize() const override {
-        auto dim = this->dim_;
-        if (this->nullable_) {
-            return sizeof(Type) * this->valid_count_ * dim;
-        }
-        return sizeof(Type) * this->length_ * dim;
+        return sizeof(Type) * get_valid_rows() * this->dim_;
     }
 
     int64_t
@@ -369,10 +394,8 @@ class FieldDataVectorImpl : public FieldDataImpl<Type, is_type_entire_row> {
 
     int64_t
     get_valid_rows() const override {
-        if (this->nullable_) {
-            return this->valid_count_;
-        }
-        return this->get_num_rows();
+        std::shared_lock lck(this->tell_mutex_);
+        return this->StoredVectorRowsLocked();
     }
 };
 
@@ -398,9 +421,10 @@ class FieldDataSparseVectorImpl
 
     int64_t
     DataSize() const override {
+        std::shared_lock lck(tell_mutex_);
+        const auto count = StoredVectorRowsLocked();
         int64_t data_size = 0;
-        size_t count = nullable_ ? valid_count_ : length_;
-        for (size_t i = 0; i < count; ++i) {
+        for (int64_t i = 0; i < count; ++i) {
             data_size += data_[i].data_byte_size();
         }
         return data_size;
@@ -410,7 +434,7 @@ class FieldDataSparseVectorImpl
     DataSize(ssize_t offset) const override {
         AssertInfo(offset < get_num_rows(),
                    "field data subscript out of range");
-        size_t count = nullable_ ? valid_count_ : length_;
+        const auto count = get_valid_rows();
         AssertInfo(
             offset < count,
             "subscript position don't has valid value offset={}, count={}",

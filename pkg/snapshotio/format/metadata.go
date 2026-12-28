@@ -19,7 +19,6 @@ package format
 import (
 	"fmt"
 	"path"
-	"strings"
 
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -76,38 +75,6 @@ func ValidateStagedSnapshotMetadata(data []byte, metadataURI string) error {
 	}
 	if err := ValidateSelfContainedSnapshotMetadata(metadataURI, metadata, nil); err != nil {
 		return merr.Wrap(err, "invalid staged self-contained snapshot metadata")
-	}
-	return nil
-}
-
-// ApplyStorageManifestPaths binds top-level StorageV2/V3 manifest descriptors
-// onto the matching segment descriptions, rejecting nil, empty, duplicate, or unknown entries.
-func ApplyStorageManifestPaths(
-	manifestMappings []*datapb.StorageV2SegmentManifest,
-	segments []*datapb.SegmentDescription,
-) error {
-	segmentsByID := make(map[int64]*datapb.SegmentDescription, len(segments))
-	for _, segment := range segments {
-		segmentsByID[segment.GetSegmentId()] = segment
-	}
-	seen := make(map[int64]struct{}, len(manifestMappings))
-	for index, mapping := range manifestMappings {
-		if mapping == nil {
-			return merr.WrapErrDataIntegrityMsg("storage manifest mapping at index %d cannot be nil", index)
-		}
-		segmentID := mapping.GetSegmentId()
-		if strings.TrimSpace(mapping.GetManifest()) == "" {
-			return merr.WrapErrDataIntegrityMsg("storage manifest mapping for segment %d cannot be empty", segmentID)
-		}
-		if _, ok := seen[segmentID]; ok {
-			return merr.WrapErrDataIntegrityMsg("duplicate storage manifest mapping for segment %d", segmentID)
-		}
-		segment, ok := segmentsByID[segmentID]
-		if !ok {
-			return merr.WrapErrDataIntegrityMsg("storage manifest mapping references unknown segment %d", segmentID)
-		}
-		seen[segmentID] = struct{}{}
-		segment.ManifestPath = mapping.GetManifest()
 	}
 	return nil
 }

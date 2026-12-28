@@ -167,8 +167,7 @@ func applySnapshotExternalSpecToConfig(
 	if value := strings.TrimSpace(extfs[externalspec.ExtfsKeyIAMEndpoint]); value != "" {
 		cfg.IAMEndpoint = value
 	}
-	// Keep the instance CA because the MinIO client applies SslCACert through
-	// the process-wide SSL_CERT_FILE environment variable.
+	// Keep the instance CA; extfs does not expose a custom CA override.
 
 	if value, set := extfs[externalspec.ExtfsKeyUseIAM]; set {
 		cfg.UseIAM = value == "true"
@@ -202,8 +201,7 @@ func applySnapshotExternalSpecToConfig(
 	if uriIdentity.azureAccount != "" && accessKeyID != "" &&
 		!strings.EqualFold(uriIdentity.azureAccount, accessKeyID) {
 		return false, "", merr.WrapErrParameterInvalidMsg(
-			"external_spec Azure account %q does not match snapshot URI account %q",
-			accessKeyID,
+			"external_spec Azure account does not match snapshot URI account %q",
 			uriIdentity.azureAccount,
 		)
 	}

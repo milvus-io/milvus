@@ -21,6 +21,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/cockroachdb/errors"
+
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/datacoord/allocator"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
@@ -56,6 +58,11 @@ type IndexInspector struct {
 	Handler                   meta.Handler
 	storageCli                storage.ChunkManager
 	indexEngineVersionManager IndexEngineVersionManager
+
+	// pkIndexCompensateCh and dropFailedPKIndex run the compensation of a
+	// failed primary key index, see SetPKIndexCompensation.
+	pkIndexCompensateCh <-chan int64
+	dropFailedPKIndex   func(ctx context.Context, index *model.Index) error
 }
 
 func NewIndexInspector(
@@ -129,6 +136,14 @@ func (i *IndexInspector) popIndexSegments(withPending bool) []UniqueID {
 	return pending.Collect()
 }
 
+// SetPKIndexCompensation makes the inspector drop every primary key index
+// whose CreateIndex failed: on each tick, and when ch receives a collection
+// ID. dropFailed broadcasts the DropIndex of one index. Call it before Start.
+func (i *IndexInspector) SetPKIndexCompensation(ch <-chan int64, dropFailed func(ctx context.Context, index *model.Index) error) {
+	i.pkIndexCompensateCh = ch
+	i.dropFailedPKIndex = dropFailed
+}
+
 func (i *IndexInspector) Start() {
 	// Become the buildIndexCh consumer before any producer starts.
 	meta.SetBuildIndexConsumer(i.ctx.Done())
@@ -136,6 +151,53 @@ func (i *IndexInspector) Start() {
 	go i.forwardBuildIndexCh(i.ctx)
 	i.wg.Add(1)
 	go i.createIndexForSegmentLoop(i.ctx)
+	if i.dropFailedPKIndex != nil {
+		i.wg.Add(1)
+		go i.pkIndexCompensationLoop(i.ctx)
+	}
+}
+
+// pkIndexCompensationLoop drops the failed primary key indexes on every tick
+// and on every notification, until ctx is done.
+func (i *IndexInspector) pkIndexCompensationLoop(ctx context.Context) {
+	defer i.wg.Done()
+	ticker := time.NewTicker(Params.DataCoordCfg.TaskCheckInterval.GetAsDuration(time.Second))
+	defer ticker.Stop()
+	// skipped holds the indexes that a secondary cluster does not drop, so
+	// that each one is logged once.
+	skipped := typeutil.NewUniqueSet()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		case <-i.pkIndexCompensateCh:
+		}
+		i.dropFailedPKIndexes(ctx, skipped)
+	}
+}
+
+func (i *IndexInspector) dropFailedPKIndexes(ctx context.Context, skipped typeutil.UniqueSet) {
+	for _, idx := range i.indexMeta.ListAllIndexes() {
+		if ctx.Err() != nil {
+			return
+		}
+		if !IsPKIndex(idx) || idx.State != commonpb.IndexState_Failed {
+			continue
+		}
+		if err := i.dropFailedPKIndex(ctx, idx); err != nil {
+			if errors.Is(err, ErrNotPrimaryCluster) {
+				if !skipped.Contain(idx.IndexID) {
+					skipped.Insert(idx.IndexID)
+					mlog.Info(ctx, "secondary cluster waits for the primary to drop the failed primary key index",
+						mlog.FieldCollectionID(idx.CollectionID), mlog.FieldIndexID(idx.IndexID))
+				}
+				continue
+			}
+			mlog.Warn(ctx, "failed to drop the failed primary key index, retry later",
+				mlog.FieldCollectionID(idx.CollectionID), mlog.FieldIndexID(idx.IndexID), mlog.Err(err))
+		}
+	}
 }
 
 func (i *IndexInspector) Stop() {
@@ -213,36 +275,52 @@ func getIndexReconcileInterval() time.Duration {
 // getUnIndexTaskSegments returns the IDs of the segments that can build index
 // now but still miss an index task.
 func (i *IndexInspector) getUnIndexTaskSegments(ctx context.Context, filters ...meta.SegmentFilter) []UniqueID {
-	sortCompactionEnabled := meta.EnableSortCompaction()
-	externalCollections := make(map[UniqueID]bool)
-	segmentFilters := append([]meta.SegmentFilter{}, filters...)
-	segmentFilters = append(segmentFilters, meta.SegmentFilterFunc(func(segment *meta.SegmentInfo) bool {
-		if !meta.IsFlush(segment) {
-			return false
+	segmentsByCollection := make(map[UniqueID][]*meta.SegmentInfo)
+	for _, segment := range i.meta.SelectSegments(ctx, filters...) {
+		if meta.IsFlush(segment) && segment.GetLevel() != datapb.SegmentLevel_L0 {
+			segmentsByCollection[segment.CollectionID] = append(segmentsByCollection[segment.CollectionID], segment)
 		}
-		if segment.GetLevel() == datapb.SegmentLevel_L0 {
-			return false
-		}
-		if sortCompactionEnabled && !segment.GetIsSorted() {
-			isExternal, ok := externalCollections[segment.CollectionID]
-			if !ok {
-				isExternal = i.isExternalCollection(segment.CollectionID)
-				externalCollections[segment.CollectionID] = isExternal
-			}
-			return isExternal
-		}
-		return true
-	}))
-	segmentIDsByCollection := make(map[UniqueID][]UniqueID)
-	for _, segment := range i.meta.SelectSegments(ctx, segmentFilters...) {
-		segmentIDsByCollection[segment.CollectionID] = append(segmentIDsByCollection[segment.CollectionID], segment.GetID())
 	}
-
 	var unindexedIDs []UniqueID
-	for collectionID, segIDs := range segmentIDsByCollection {
-		unindexedIDs = append(unindexedIDs, i.indexMeta.GetUnIndexedSegmentIDsForIndexTask(collectionID, segIDs).Collect()...)
+	for collectionID, segments := range segmentsByCollection {
+		unindexedIDs = append(unindexedIDs, i.missingIndexTasks(collectionID, segments).Collect()...)
 	}
 	return unindexedIDs
+}
+
+// Resolve the write policy once per collection. With no local collection
+// cache the inspector can still process already sorted user-index tasks.
+func (i *IndexInspector) segmentIndexPolicy(collectionID int64) (meta.PKLookupPolicy, bool) {
+	var collection *meta.CollectionInfo
+	if i.meta != nil && i.meta.MetaStore != nil {
+		collection = i.meta.GetCollection(collectionID)
+	}
+	return meta.NewPKLookupPolicy(collection), meta.EnableSortCompaction() && !collection.IsExternal()
+}
+
+// missingIndexTasks also covers collections without user indexes. Retained
+// builds and retired manifest summaries both suppress duplicate scheduling.
+func (i *IndexInspector) missingIndexTasks(collectionID UniqueID, segments []*meta.SegmentInfo) typeutil.UniqueSet {
+	pk, requireSort := i.segmentIndexPolicy(collectionID)
+	ids := make([]UniqueID, 0, len(segments))
+	missing := typeutil.NewUniqueSet()
+	for _, segment := range segments {
+		if pk.Builds(segment) {
+			i.indexMeta.readSegmentIndexRecords(segment.GetID(), func(records segmentIndexRecords) {
+				task, summary := records.lookup(-pk.FieldID)
+				if (task == nil || task.IsDeleted) && summary == nil {
+					missing.Insert(segment.GetID())
+				}
+			})
+		} else if requireSort && !segment.GetIsSorted() {
+			continue
+		}
+		ids = append(ids, segment.GetID())
+	}
+	for id := range i.indexMeta.GetUnIndexedSegmentIDsForIndexTask(collectionID, ids) {
+		missing.Insert(id)
+	}
+	return missing
 }
 
 func (i *IndexInspector) processIndexSegments(ctx context.Context, withPending bool) {
@@ -258,7 +336,7 @@ func (i *IndexInspector) processIndexSegments(ctx context.Context, withPending b
 			mlog.Warn(ctx, "segment is not exist, no need to build index", mlog.FieldSegmentID(segID))
 			continue
 		}
-		if !i.canCreateIndexForSegmentNow(segment) {
+		if !meta.IsFlush(segment) || segment.GetLevel() == datapb.SegmentLevel_L0 {
 			continue
 		}
 		segmentsByCollection[segment.CollectionID] = append(segmentsByCollection[segment.CollectionID], segment)
@@ -270,16 +348,12 @@ func (i *IndexInspector) processIndexSegments(ctx context.Context, withPending b
 }
 
 func (i *IndexInspector) processIndexSegmentsForCollection(ctx context.Context, collectionID UniqueID, segments []*meta.SegmentInfo) {
-	segIDs := make([]UniqueID, 0, len(segments))
-	for _, segment := range segments {
-		segIDs = append(segIDs, segment.GetID())
-	}
-	unindexedIDs := i.indexMeta.GetUnIndexedSegmentIDsForIndexTask(collectionID, segIDs)
+	unindexedIDs := i.missingIndexTasks(collectionID, segments)
 	if unindexedIDs.Len() == 0 {
 		return
 	}
 
-	processedIDs := make([]UniqueID, 0, unindexedIDs.Len())
+	processed := make([]*meta.SegmentInfo, 0, unindexedIDs.Len())
 	for _, segment := range segments {
 		segID := segment.GetID()
 		if !unindexedIDs.Contain(segID) {
@@ -292,28 +366,16 @@ func (i *IndexInspector) processIndexSegmentsForCollection(ctx context.Context, 
 			i.requeuePendingIndexSegments(segID)
 			continue
 		}
-		processedIDs = append(processedIDs, segID)
+		processed = append(processed, segment)
 	}
 
-	stillUnindexedIDs := i.indexMeta.GetUnIndexedSegmentIDsForIndexTask(collectionID, processedIDs)
+	stillUnindexedIDs := i.missingIndexTasks(collectionID, processed)
 	i.requeuePendingIndexSegments(stillUnindexedIDs.Collect()...)
 }
 
-func (i *IndexInspector) canCreateIndexForSegmentNow(segment *meta.SegmentInfo) bool {
-	if !meta.IsFlush(segment) {
-		return false
-	}
-	if segment.GetLevel() == datapb.SegmentLevel_L0 {
-		return false
-	}
-	if meta.EnableSortCompaction() && !segment.GetIsSorted() && !i.isExternalCollection(segment.CollectionID) {
-		return false
-	}
-	return true
-}
-
 func (i *IndexInspector) createIndexesForSegment(ctx context.Context, segment *meta.SegmentInfo) error {
-	if meta.EnableSortCompaction() && !segment.GetIsSorted() && !i.isExternalCollection(segment.CollectionID) {
+	pk, requireSort := i.segmentIndexPolicy(segment.CollectionID)
+	if requireSort && !segment.GetIsSorted() && !pk.Builds(segment) {
 		mlog.Debug(ctx, "segment is not sorted by pk, skip create indexes", mlog.FieldSegmentID(segment.GetID()))
 		return nil
 	}
@@ -324,11 +386,15 @@ func (i *IndexInspector) createIndexesForSegment(ctx context.Context, segment *m
 
 	classify := i.indexMeta.indexClassifier(segment.CollectionID)
 	indexes := i.indexMeta.GetIndexesForCollection(segment.CollectionID, "")
+	if pk.Builds(segment) {
+		indexes = append([]*model.Index{pkLookupDefinition(segment.CollectionID, pk.FieldID)}, indexes...)
+	}
 	// Keep cold-schema and retired builds visible while deduplicating; the
 	// physical projection must not hide a current task or completed summary.
 	indexSummaries := i.indexMeta.segmentIndexSummaries(segment.ID)
 	for _, index := range indexes {
-		if classify(index) == indexLogicalOnlyJSONFlat {
+		kind := classify(index)
+		if kind == indexLogicalOnlyJSONFlat || kind == indexChannelLevel {
 			continue
 		}
 		if summary := indexSummaries[index.IndexID]; summary != nil && !summary.IsDeleted {
@@ -449,11 +515,6 @@ func (i *IndexInspector) createIndexForSegment(ctx context.Context, collection *
 	return nil
 }
 
-func (i *IndexInspector) isExternalCollection(collectionID int64) bool {
-	coll := i.meta.GetCollection(collectionID)
-	return coll != nil && coll.IsExternal()
-}
-
 // estimateIndexFieldSize returns the amount of data the index build task reads
 // for fieldID, which drives the task slot estimation.
 //
@@ -507,6 +568,13 @@ func (i *IndexInspector) estimateIndexFieldSize(ctx context.Context, coll *meta.
 // segments in meta. Builds for dropped field indexes also need to reach the
 // scheduler so it can cancel them and let GC reclaim their artifacts.
 func (i *IndexInspector) reloadFromMeta() {
+	// The scheduler is already running. An Unissued build can be visited
+	// before the InProgress builds that occupy all available slots.
+	if gate, ok := i.scheduler.(task.IndexRecoveryGate); ok {
+		finish := gate.BeginIndexRecovery()
+		defer finish()
+	}
+
 	// Historical JSON flat tasks also reach the scheduler so it can retire
 	// pending work without admitting new physical builds.
 	i.indexMeta.rangeSegmentIndexesBySegment(func(segIndex *model.SegmentIndex) bool {

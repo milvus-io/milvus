@@ -40,6 +40,9 @@ func (policy *ForceMergeCompactionPolicy) TriggerOneCollection(
 	collectionID int64,
 	targetSize int64,
 ) ([]view.CompactionView, int64, error) {
+	if HasPendingTruncateOrSnapshot(collectionID) {
+		return nil, 0, nil
+	}
 	log := mlog.With(
 		mlog.FieldCollectionID(collectionID),
 		mlog.Int64("targetSize", targetSize))

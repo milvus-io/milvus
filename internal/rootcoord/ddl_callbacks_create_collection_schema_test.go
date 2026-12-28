@@ -43,6 +43,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message/adaptor"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/rmq"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -145,7 +146,7 @@ func TestCollectionCreationPreservesSchemaVersionOnReplay(t *testing.T) {
 				defer shards.UnPatch()
 				caches := mockey.Mock((*DDLCallback).ExpireCaches).Return(nil).Build()
 				defer caches.UnPatch()
-				manager, err := dataview.RecoverManager(ctx, datacoordkv.NewCatalog(store, "", ""), func(context.Context, int64) (bool, error) {
+				manager, err := dataview.RecoverManager(ctx, datacoordkv.NewCatalog(store, ""), func(context.Context, int64) (bool, error) {
 					return true, nil
 				}, nil, nil, nil)
 				require.NoError(t, err)
@@ -207,7 +208,17 @@ func TestCollectionCreationPreservesSchemaVersionOnReplay(t *testing.T) {
 					require.Equal(t, info.GetSchema().GetVersion(), coll.SchemaVersion)
 					return coll
 				}
-				require.Equal(t, version, readPersisted().SchemaVersion)
+				persisted := readPersisted()
+				require.Equal(t, version, persisted.SchemaVersion)
+				localPositions := make(map[string][]byte)
+				for _, pos := range persisted.StartPositions {
+					localPositions[pos.Key] = pos.Data
+				}
+				require.Len(t, localPositions, len(result.Message.MustBody().VirtualChannelNames))
+				for _, vchannel := range result.Message.MustBody().VirtualChannelNames {
+					localID := adaptor.MustGetMQWrapperIDFromMessage(result.Results[vchannel].MessageID)
+					require.Equal(t, localID.Serialize(), localPositions[funcutil.ToPhysicalChannel(vchannel)])
+				}
 				require.Equal(t, state, mt.collID2Meta[100].State)
 				require.NoError(t, apply(), "same-message replay is idempotent")
 				require.Equal(t, version, readPersisted().SchemaVersion)
@@ -231,7 +242,7 @@ func TestCollectionCreationPreservesSchemaVersionOnReplay(t *testing.T) {
 				require.NoError(t, err)
 				require.NoError(t, apply())
 				require.Equal(t, version+1, mt.collID2Meta[100].SchemaVersion)
-				persisted := readPersisted()
+				persisted = readPersisted()
 				require.Equal(t, version+1, persisted.SchemaVersion, "old callback must not regress ETCD metadata")
 				require.Equal(t, uint64(200), persisted.UpdateTimestamp)
 				require.Len(t, persisted.Fields, 2)

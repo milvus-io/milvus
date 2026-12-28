@@ -39,6 +39,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/index"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/metacache"
+	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/metastore/mocks"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/internal/storage"
@@ -106,8 +107,8 @@ func (h *spyCompactionInspector) Stop() {}
 var _ CompactionInspector = (*spyCompactionInspector)(nil)
 
 func Test_compactionTrigger_force_without_index(t *testing.T) {
-	catalog := mocks.NewDataCoordCatalog(t)
-	catalog.EXPECT().AlterSegments(mock.Anything, mock.Anything).Return(nil).Maybe()
+	catalog := mocks.NewGenericCatalog(t)
+	mocks.ExpectSegmentWrites(catalog, nil)
 
 	collectionID := int64(11)
 	binlogs := []*datapb.FieldBinlog{
@@ -214,8 +215,8 @@ func Test_compactionTrigger_force(t *testing.T) {
 		globalTrigger *time.Ticker
 	}
 
-	catalog := mocks.NewDataCoordCatalog(t)
-	catalog.EXPECT().AlterSegments(mock.Anything, mock.Anything).Return(nil).Maybe()
+	catalog := mocks.NewGenericCatalog(t)
+	mocks.ExpectSegmentWrites(catalog, nil)
 
 	vecFieldID := int64(201)
 	indexID := int64(1001)
@@ -2133,8 +2134,8 @@ func (s *CompactionTriggerSuite) SetupTest() {
 	s.indexID = 300
 	s.vecFieldID = 400
 	s.channel = "dml_0_100v0"
-	catalog := mocks.NewDataCoordCatalog(s.T())
-	catalog.EXPECT().SaveChannelCheckpoint(mock.Anything, s.channel, mock.Anything).Return(nil)
+	catalog := mocks.NewGenericCatalog(s.T())
+	catalog.EXPECT().Update(mock.Anything, mocks.SaveOf(metastore.ChannelCheckpointType)).Return(nil)
 
 	seg1 := &meta.SegmentInfo{
 		SegmentInfo:   s.genSeg(1, 60),
@@ -2747,8 +2748,8 @@ func TestCompactionTriggerSuite(t *testing.T) {
 }
 
 func Test_compactionTrigger_generatePlans(t *testing.T) {
-	catalog := mocks.NewDataCoordCatalog(t)
-	catalog.EXPECT().AlterSegments(mock.Anything, mock.Anything).Return(nil).Maybe()
+	catalog := mocks.NewGenericCatalog(t)
+	mocks.ExpectSegmentWrites(catalog, nil)
 
 	vecFieldID := int64(201)
 	indexID := int64(1001)
@@ -3203,8 +3204,8 @@ func Test_compactionTrigger_generatePlansByTime(t *testing.T) {
 	Params.Save(Params.DataCoordCfg.TwoTierCompaction.Key, "true")
 	defer Params.Save(Params.DataCoordCfg.TwoTierCompaction.Key, "false")
 
-	catalog := mocks.NewDataCoordCatalog(t)
-	catalog.EXPECT().AlterSegments(mock.Anything, mock.Anything).Return(nil).Maybe()
+	catalog := mocks.NewGenericCatalog(t)
+	mocks.ExpectSegmentWrites(catalog, nil)
 
 	vecFieldID := int64(201)
 	indexID := int64(1001)

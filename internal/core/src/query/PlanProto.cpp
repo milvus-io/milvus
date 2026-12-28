@@ -127,8 +127,40 @@ ProtoParser::ParseSearchInfo(const planpb::VectorANNS& anns_proto) {
     ParseStrictGroupSettings(search_info);
     search_info.materialized_view_involved =
         query_info_proto.materialized_view_involved();
-    // currently, iterative filter does not support range search
-    if (!search_info.search_params_.contains(RADIUS)) {
+    auto& params = search_info.search_params_;
+    bool auto_in_filter = false;
+    int32_t configured_sample_rows = 24;
+    if (params.contains("__auto_in_filter")) {
+        if (params["__auto_in_filter"].is_boolean()) {
+            auto_in_filter = params["__auto_in_filter"].get<bool>();
+        }
+        params.erase("__auto_in_filter");
+    }
+    if (params.contains("__auto_in_filter_sample_rows")) {
+        if (params["__auto_in_filter_sample_rows"].is_number_integer()) {
+            const auto sample_rows =
+                params["__auto_in_filter_sample_rows"].get<int64_t>();
+            if (sample_rows > 0) {
+                configured_sample_rows =
+                    static_cast<int32_t>(std::min<int64_t>(sample_rows, 4096));
+            }
+        }
+        params.erase("__auto_in_filter_sample_rows");
+    }
+    auto hint = query_info_proto.hints();
+    if (hint.empty() && params.contains(HINTS) && params[HINTS].is_string()) {
+        hint = params[HINTS].get<std::string>();
+    }
+    if (hint == IN_FILTER) {
+        if (params.contains(RADIUS)) {
+            ThrowInfo(ConfigInvalid,
+                      "in_filter does not support range searches");
+        }
+        search_info.in_filter_execution = true;
+    } else if (hint.empty() && auto_in_filter && !params.contains(RADIUS)) {
+        search_info.in_filter_execution = true;
+        search_info.auto_in_filter_sample_rows = configured_sample_rows;
+    } else if (!params.contains(RADIUS)) {
         if (query_info_proto.hints() != "") {
             if (query_info_proto.hints() == "disable") {
                 search_info.iterative_filter_execution = false;
@@ -282,6 +314,8 @@ getAggregateOpName(planpb::AggregateOp op) {
             return "m2";
         case planpb::mean:
             return "mean";
+        case planpb::percentile:
+            return "percentile";
         default:
             ThrowInfo(OpTypeInvalid, "Unknown op type for aggregation");
     }
@@ -455,6 +489,11 @@ ProcessAggregates(const proto::plan::QueryPlanNode& query,
         auto agg_name = getAggregateOpName(aggregate.op());
         agg_names.emplace_back(agg_name);
         auto input_agg_field_id = aggregate.field_id();
+        if (aggregate.op() == planpb::percentile && input_agg_field_id <= 0) {
+            ThrowInfo(DataFormatBroken,
+                      "Invalid percentile field ID {}",
+                      input_agg_field_id);
+        }
         if (input_agg_field_id == 0) {
             // count(*) do not need input project columns
             auto call = std::make_shared<const expr::CallExpr>(
@@ -472,12 +511,38 @@ ProcessAggregates(const proto::plan::QueryPlanNode& query,
             auto field_name = schema->GetFieldName(field_id);
             auto agg_input = std::make_shared<const expr::FieldAccessTypeExpr>(
                 field_type, field_name, field_id);
+            std::vector<expr::TypedExprPtr> inputs{agg_input};
+            if (aggregate.has_percentile() &&
+                aggregate.percentile().targets_size() > 0) {
+                for (auto id : query.group_by_field_ids()) {
+                    FieldId key(id);
+                    inputs.emplace_back(
+                        std::make_shared<const expr::FieldAccessTypeExpr>(
+                            schema->GetFieldType(key),
+                            schema->GetFieldName(key),
+                            key));
+                }
+            }
             auto call = std::make_shared<const expr::CallExpr>(
-                agg_name, std::vector<expr::TypedExprPtr>{agg_input}, nullptr);
+                agg_name, std::move(inputs), nullptr);
             aggregates.emplace_back(plan::AggregationNode::Aggregate(call));
             aggregates.back().rawInputTypes_.emplace_back(field_type);
-            aggregates.back().resultType_ =
-                GetAggResultType(agg_name, field_type);
+            if (aggregate.op() == planpb::percentile) {
+                if (aggregate.input_type() !=
+                    static_cast<proto::schema::DataType>(field_type)) {
+                    ThrowInfo(DataFormatBroken,
+                              "Invalid percentile plan for field {}",
+                              input_agg_field_id);
+                }
+                aggregates.back().percentile_ =
+                    std::make_shared<proto::plan::PercentileScan>(
+                        aggregate.percentile());
+                aggregates.back().resultElementType_ = DataType::INT64;
+                aggregates.back().resultType_ = DataType::ARRAY;
+            } else {
+                aggregates.back().resultType_ =
+                    GetAggResultType(agg_name, field_type);
+            }
             insert_project_field_if_not_exist(field_id, field_name, field_type);
         }
     }
@@ -636,7 +701,7 @@ BuildOrderByNode(const proto::plan::QueryPlanNode& query,
     std::vector<expr::FieldAccessTypeExprPtr> sorting_keys;
     std::vector<plan::SortOrder> sorting_orders;
     sorting_keys.reserve(order_by_field_count);
-    sorting_orders.reserve(order_by_field_count);
+    sorting_orders.reserve(sorting_keys.capacity());
 
     for (int i = 0; i < order_by_field_count; i++) {
         auto& order_by_field = query.order_by_fields(i);
@@ -805,6 +870,7 @@ ProtoParser::PlanNodeFromProto(const planpb::PlanNode& plan_node_proto) {
         // an IterativeFilterNode for row-by-row post-filtering, which doesn't
         // apply here (TTL uses bitmap pre-filtering via FilterBitsNode).
         plan_node->search_info_.iterative_filter_execution = false;
+        plan_node->search_info_.in_filter_execution = false;
 
         // When entity-level TTL is enabled, add an AlwaysTrueExpr so that
         // CompileExpressions injects the TTL bitmap filter at runtime.
@@ -943,6 +1009,12 @@ ProtoParser::RetrievePlanNodeFromProto(
         // 4. Build ProjectNode and AggregationNode if needed
         auto group_by_field_count = query.group_by_field_ids_size();
         auto agg_functions_count = query.aggregates_size();
+        plan_node->has_percentile_ =
+            std::any_of(query.aggregates().begin(),
+                        query.aggregates().end(),
+                        [](const auto& aggregate) {
+                            return aggregate.op() == planpb::percentile;
+                        });
         if (group_by_field_count > 0 || agg_functions_count > 0) {
             std::vector<FieldId> project_id_list;
             std::vector<std::string> project_name_list;

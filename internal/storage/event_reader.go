@@ -107,6 +107,9 @@ func newEventReader(datatype schemapb.DataType, buffer *bytes.Buffer, nullable b
 	if err != nil {
 		return nil, err
 	}
+	if reader.TypeCode == DeleteEventType && datatype == schemapb.DataType_String {
+		payloadReader.deletePayload = payloadBuffer
+	}
 	reader.PayloadReaderInterface = payloadReader
 	return reader, nil
 }

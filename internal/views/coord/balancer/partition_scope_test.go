@@ -19,8 +19,8 @@ func TestBalancePartitionScope(t *testing.T) {
 		cfg := cfgFor(1, 10, partitions, nil)
 		c := newTestCache(cfg)
 		publishTestData(c, 1, dv, map[int64]*SegmentDataView{
-			101: {SegmentID: 101, PartitionID: 1, LogicalSize: 100, ManifestVersion: 8},
-			201: {SegmentID: 201, PartitionID: 2, LogicalSize: 900, ManifestVersion: 9},
+			101: {SegmentID: 101, PartitionID: 1, LogicalSize: 100, RowNum: 84, ManifestVersion: 8},
+			201: {SegmentID: 201, PartitionID: 2, LogicalSize: 900, MissingRowCount: true, ManifestVersion: 9},
 		}, &viewpb.DataViewOfShard{Vchannel: id.VChannel, Partitions: []*viewpb.DataViewOfPartition{
 			{PartitionId: 1, SegmentIds: []int64{101}}, {PartitionId: 2, SegmentIds: []int64{201}},
 		}})
@@ -35,6 +35,15 @@ func TestBalancePartitionScope(t *testing.T) {
 		}
 		require.Equal(t, want, assignmentsFromBuilder(plan.Prepares[id]))
 		require.Equal(t, int64(1000), c.GetCollection(1).DataView().LogicalSize)
+		for _, node := range plan.Prepares[id].Build().QueryNode {
+			for _, part := range node.Partitions {
+				if part.PartitionId == 1 {
+					require.Equal(t, []int64{84}, part.SegmentRowCounts)
+				} else {
+					require.Nil(t, part.SegmentRowCounts)
+				}
+			}
+		}
 
 		// A serving all-partition view must be replaced after a partial release.
 		c.PublishShard(id, upStats(dv, placement(101, 1, 1, coordview.SegmentStateUp), placement(201, 2, 1, coordview.SegmentStateUp)))

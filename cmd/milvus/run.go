@@ -9,7 +9,7 @@ import (
 	"os/signal"
 	"syscall"
 
-	"github.com/milvus-io/milvus/pkg/v3/common"
+	"github.com/milvus-io/milvus/cmd/internal/version"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/util/fips"
@@ -49,6 +49,7 @@ func (c *run) executeWithError(args []string, flags *flag.FlagSet) error {
 	c.printBanner(flags.Output())
 	c.injectVariablesToEnv()
 	c.printHardwareInfo(flags.Output())
+	startServerCoverage()
 	lock, err := createPidFile(flags.Output(), filename, runtimeDir)
 	if err != nil {
 		panic(err)
@@ -83,10 +84,7 @@ func (c *run) printHardwareInfo(w io.Writer) {
 }
 
 func getEffectiveVersion() string {
-	if MilvusVersion != "" && MilvusVersion != "unknown" {
-		return MilvusVersion
-	}
-	return common.Version.String()
+	return version.Effective(MilvusVersion)
 }
 
 func (c *run) injectVariablesToEnv() {

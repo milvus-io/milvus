@@ -145,14 +145,21 @@ DecodeMetadata(const nlohmann::json& metadata) {
     }
     const auto kind = ReadUnsignedMeta(metadata, bsi_format::kValueKindMeta);
     const auto bits = ReadUnsignedMeta(metadata, bsi_format::kValueBitsMeta);
-    constexpr uint64_t kValueBits = sizeof(T) * 8;
-    if (kind != bsi_format::kSignedInteger || bits != kValueBits) {
+    if (kind != bsi_format::kSignedInteger ||
+        (bits != 8 && bits != 16 && bits != 32 && bits != 64)) {
         ThrowInfo(Unsupported,
-                  "bit-sliced index holds values of kind {} with {} bits, "
-                  "expected kind {} with {} bits",
+                  "unsupported bit-sliced index value kind {} with {} bits",
                   kind,
+                  bits);
+    }
+    // A width this build holds, but not the field's: the file was built for
+    // a field of another type.
+    constexpr uint64_t kValueBits = sizeof(T) * 8;
+    if (bits != kValueBits) {
+        ThrowInfo(DataFormatBroken,
+                  "bit-sliced index holds {}-bit values, the field holds "
+                  "{}-bit values",
                   bits,
-                  bsi_format::kSignedInteger,
                   kValueBits);
     }
 
@@ -204,7 +211,9 @@ DecodeMetadata(const nlohmann::json& metadata) {
     }
     // The slice count is a function of the bounds; a disagreement means the
     // metadata does not describe one index. This also caps it at kMaxSlices.
-    const auto span = static_cast<uint64_t>(max - min);
+    // Subtracted as uint64_t: max - min overflows int64_t for a 64-bit column
+    // whose bounds are more than INT64_MAX apart.
+    const auto span = static_cast<uint64_t>(max) - static_cast<uint64_t>(min);
     const auto expected_slices = static_cast<uint64_t>(std::bit_width(span));
     if (slice_count != expected_slices) {
         ThrowInfo(DataFormatBroken,
@@ -351,6 +360,16 @@ LoadBitSlicedIndex(PackedIndexSource& source,
         context);
 }
 
+template <BitSlicedIndexValue T>
+size_t
+ValidateBitSlicedIndexSource(const PackedIndexSource& source) {
+    const auto shape = DecodeMetadata<T>(source.Metadata());
+    ValidateEntries(source.Directory(),
+                    DeclaredEntries(shape.slice_count),
+                    WordsFor(shape.num_rows) * kWordBytes);
+    return shape.num_rows;
+}
+
 // ---------------------------------------------------------------------------
 // Serialize
 // ---------------------------------------------------------------------------
@@ -402,10 +421,34 @@ BitSlicedIndexArtifact<T>::Serialize(storage::IndexEntryWriter& writer) const {
     }
 }
 
+// The widths the kernel supports.
+template class BitSlicedIndexArtifact<int8_t>;
+template folly::coro::Task<std::unique_ptr<BitSlicedIndex<int8_t>>>
+LoadBitSlicedIndex<int8_t>(PackedIndexSource& source,
+                           storage::LoadOptions options,
+                           milvus::OpContext* context);
+template size_t
+ValidateBitSlicedIndexSource<int8_t>(const PackedIndexSource& source);
+template class BitSlicedIndexArtifact<int16_t>;
+template folly::coro::Task<std::unique_ptr<BitSlicedIndex<int16_t>>>
+LoadBitSlicedIndex<int16_t>(PackedIndexSource& source,
+                            storage::LoadOptions options,
+                            milvus::OpContext* context);
+template size_t
+ValidateBitSlicedIndexSource<int16_t>(const PackedIndexSource& source);
 template class BitSlicedIndexArtifact<int32_t>;
 template folly::coro::Task<std::unique_ptr<BitSlicedIndex<int32_t>>>
 LoadBitSlicedIndex<int32_t>(PackedIndexSource& source,
                             storage::LoadOptions options,
                             milvus::OpContext* context);
+template size_t
+ValidateBitSlicedIndexSource<int32_t>(const PackedIndexSource& source);
+template class BitSlicedIndexArtifact<int64_t>;
+template folly::coro::Task<std::unique_ptr<BitSlicedIndex<int64_t>>>
+LoadBitSlicedIndex<int64_t>(PackedIndexSource& source,
+                            storage::LoadOptions options,
+                            milvus::OpContext* context);
+template size_t
+ValidateBitSlicedIndexSource<int64_t>(const PackedIndexSource& source);
 
 }  // namespace milvus::index

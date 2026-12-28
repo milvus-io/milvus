@@ -211,6 +211,15 @@ that becomes visible therefore implies its SegmentMeta is already committed; the
 previous behavior of reporting a DataView catalog failure to StreamingNode
 after SegmentMeta committed is gone.
 
+Each snapshot carries `minimum_handoff_data_version`, the oldest DataVersion
+that can serve equivalent query results during handoff. Create, bootstrap,
+schema changes and membership-changing Recompute set the bound to the new
+DataVersion. Flush inherits the previous bound. Atomic segment-group publication
+inherits it for sort, mix, clustering, force-merge and storage-version compaction.
+Other sources start a new bound. An absent or zero bound on a legacy snapshot
+means its own DataVersion. Placement copies the bound to QueryViewMeta, including
+when rebuilding from a retained published View.
+
 ## Segment Flush publication binding
 
 Each DataView shard records the collection StreamingVersion of the most recent
@@ -300,10 +309,12 @@ version.
 
 A compaction result joins DataView only after sorting has completed when sort
 compaction is enabled (external collections remain exempt), and every configured
-IndexID is Finished. Scalar indexes and multiple JSON-path indexes on one field
-all participate. Small/no-training indexes use the scheduler's explicit Finished
-state; this does not require an index file when the builder intentionally skips
-training. A collection without indexes has no index prerequisite.
+segment-level IndexID is Finished. Scalar indexes and multiple JSON-path indexes
+on one field all participate; collection-/vchannel-level indexes without
+per-segment builds (such as the `KV` primary key index) are excluded. Small/no-training
+indexes use the scheduler's explicit Finished state; this does not require an
+index file when the builder intentionally skips training. A collection without
+segment-level indexes has no index prerequisite.
 
 The producer flattens the legacy query-recovery lineage selection before
 publishing a snapshot. It selects a complete, non-overlapping frontier, retaining
@@ -409,7 +420,12 @@ and GC serialization contract is unchanged.
 
 ### View consumer interfaces
 
-The current implementation exposes two consumer contracts:
+The current implementation exposes the following consumer contracts:
+
+- [Broadcaster BARRIER ACK](../wal/broadcast_ack_module.md#coordinator-dataview-pins)
+  uses `RecomputeNowWithRef` for each business VChannel and restores the
+  checkpointed version through exact `Get` before version GC. The task owns
+  the pin until its TOMBSTONE is durable or the coordinator shuts down.
 
 - `qviews.DataViewRefProvider.Get` supplies exact-version references to
   `ShardViewRegistry` through `RecoverShardViewRegistryWithDataViews`. Each

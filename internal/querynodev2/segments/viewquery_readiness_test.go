@@ -11,6 +11,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/querynodev2/segments/state"
 	"github.com/milvus-io/milvus/internal/util/segcore"
+	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
@@ -27,7 +28,7 @@ func TestQueryViewRequiresMaterializedFunctionOutputs(t *testing.T) {
 			collection.loadFields = typeutil.NewSet[int64](100, 101, 102)
 			native := &readinessNativeSegment{}
 			physical := &LocalSegment{
-				baseSegment:  baseSegment{loadInfo: atomic.NewPointer(&querypb.SegmentLoadInfo{SegmentID: 10})},
+				baseSegment:  baseSegment{segmentType: SegmentTypeSealed, loadInfo: atomic.NewPointer(&querypb.SegmentLoadInfo{SegmentID: 10})},
 				fieldIndexes: typeutil.NewConcurrentMap[int64, *IndexedFieldInfo](),
 				ptrLock:      state.NewLoadStateLock(state.LoadStateDataLoaded),
 				csegment:     native,
@@ -41,7 +42,12 @@ func TestQueryViewRequiresMaterializedFunctionOutputs(t *testing.T) {
 					info.IndexInfos = append(info.IndexInfos, index.IndexInfo)
 				}
 				require.ErrorIs(t, physical.ValidateQueryViewFields(collection), want)
-				read, err := physical.PrepareReadState(t.Context(), nil, info, collection)
+				initial, err := physical.PinInitialReadState(t.Context(), info, collection)
+				require.ErrorIs(t, err, want)
+				if initial != nil {
+					initial.ReleaseReadState()
+				}
+				read, err := prepareReadStateForTest(t.Context(), physical, nil, info, collection)
 				require.ErrorIs(t, err, want)
 				if read != nil {
 					read.ReleaseReadState()
@@ -54,7 +60,7 @@ func TestQueryViewRequiresMaterializedFunctionOutputs(t *testing.T) {
 
 			// Legacy catalog-backed empty completions still enter the Go index map.
 			index := &querypb.FieldIndexInfo{IndexID: 5, BuildID: 30, FieldID: 101, EnableIndex: true}
-			physical.syncFieldIndexes([]*querypb.FieldIndexInfo{index})
+			physical.fieldIndexes.Insert(index.IndexID, &IndexedFieldInfo{IndexInfo: index, IsLoaded: true, FieldBinlog: &datapb.FieldBinlog{FieldID: index.FieldID}})
 			check(merr.ErrServiceNotReady)
 			index.IndexFilePaths = []string{"index.bin"}
 			check(nil)
@@ -69,6 +75,7 @@ func TestQueryViewRequiresMaterializedFunctionOutputs(t *testing.T) {
 type readinessNativeSegment struct {
 	segcore.CSegment
 	hasFieldData bool
+	onRelease    func()
 }
 
 func (s *readinessNativeSegment) HasFieldData(fieldID int64) bool {
@@ -76,4 +83,8 @@ func (s *readinessNativeSegment) HasFieldData(fieldID int64) bool {
 }
 
 func (*readinessNativeSegment) Reopen(context.Context, *segcore.ReopenRequest) error { return nil }
-func (*readinessNativeSegment) Release()                                             {}
+func (s *readinessNativeSegment) Release() {
+	if s.onRelease != nil {
+		s.onRelease()
+	}
+}

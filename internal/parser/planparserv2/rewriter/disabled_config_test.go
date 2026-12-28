@@ -154,7 +154,7 @@ func TestRewrite_Disabled_KeepsBoolInAsTermExpr(t *testing.T) {
 	require.False(t, rewriter.IsAlwaysTrueExpr(result), "optimize=false should not fold bool IN to AlwaysTrueExpr")
 }
 
-func TestRewrite_Disabled_KeepsValueExprInsideLogicalBinary(t *testing.T) {
+func TestRewrite_Disabled_NormalizesValueExprInsideLogicalBinary(t *testing.T) {
 	input := &planpb.Expr{
 		Expr: &planpb.Expr_BinaryExpr{
 			BinaryExpr: &planpb.BinaryExpr{
@@ -187,6 +187,7 @@ func TestRewrite_Disabled_KeepsValueExprInsideLogicalBinary(t *testing.T) {
 	result := rewriter.RewriteExprWithConfig(input, false)
 	binary := result.GetBinaryExpr()
 	require.NotNil(t, binary, "optimize=false should keep logical binary shape")
-	require.NotNil(t, binary.GetRight().GetValueExpr(), "optimize=false should keep ValueExpr child unchanged")
+	require.Nil(t, binary.GetRight().GetValueExpr(), "non-executable ValueExpr(bool) must be normalized even when optimize=false")
+	require.True(t, rewriter.IsAlwaysTrueExpr(binary.GetRight()), "ValueExpr(true) should normalize to AlwaysTrueExpr")
 	require.False(t, rewriter.IsAlwaysTrueExpr(result), "optimize=false should not short-circuit logical binary")
 }

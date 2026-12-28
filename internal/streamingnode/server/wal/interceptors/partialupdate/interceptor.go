@@ -3,6 +3,7 @@ package partialupdate
 import (
 	"context"
 
+	"github.com/cockroachdb/errors"
 	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors"
@@ -11,6 +12,7 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility/primarykey"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
+	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
@@ -53,9 +55,7 @@ func (b *interceptorBuilder) Build(param *interceptors.InterceptorBuildParam) in
 		pkDescriptorGetter: pkDescriptorGetter,
 	}
 	if !interceptor.enableCAS {
-		// CAS is disabled: no write-set recovery and no row-lock hook. The lock
-		// interceptor keeps only its shard lifecycle locks, and this
-		// interceptor passes writes through.
+		// Skip write-set recovery and row locks. UPDATE body validation still runs.
 		return interceptor
 	}
 	interceptor.recoverTransactions(param)
@@ -81,6 +81,12 @@ func (i *appendInterceptor) DoAppend(
 	appendOp interceptors.Append,
 ) (message.MessageID, error) {
 	if !i.enableCAS {
+		// With CAS enabled, write-set extraction already validates the same body.
+		if msg.MessageType() == message.MessageTypeUpdate {
+			if _, err := extractUpdatePKs(ctx, msg); err != nil {
+				return nil, err
+			}
+		}
 		return appendOp(ctx, msg)
 	}
 	switch msg.MessageType() {
@@ -134,7 +140,7 @@ func (i *appendInterceptor) appendWrite(
 ) (message.MessageID, error) {
 	markedCAS := message.HasPartialUpdateCAS(msg)
 	if markedCAS && msg.TxnContext() == nil {
-		return nil, status.NewUnrecoverableError("partial update CAS message must be transactional")
+		return i.appendCASAutocommit(ctx, msg, appendOp)
 	}
 
 	var pks primarykey.Keys
@@ -182,7 +188,7 @@ func (i *appendInterceptor) appendWrite(
 	}
 
 	if msg.TxnContext() != nil {
-		// Transaction bodies are Insert and Delete, whose PKs are exact.
+		// Transaction write bodies are Insert, Update and Delete, whose PKs are exact.
 		// Collection fences and drops come from exclusive DDL, which is not
 		// transactional and fails every transaction on its vchannel.
 		txnID := msg.TxnContext().TxnID
@@ -204,6 +210,87 @@ func (i *appendInterceptor) appendWrite(
 	if droppedCollectionID != 0 {
 		i.state.removeDroppedVChannel(msg.VChannel(), droppedCollectionID)
 	}
+	return msgID, nil
+}
+
+// casWrite is owned by one inner append attempt. Redo releases its row locks
+// and extracts a fresh write set before allocating another TimeTick.
+type casWrite struct {
+	pks   primarykey.Keys
+	scope casInsertScope
+	proof *messagespb.PartialUpdateCAS
+}
+
+// casWriteAttempt is owned by one inner append attempt. Redo releases its row
+// locks and extracts a fresh write set before allocating another TimeTick.
+type casWriteAttempt struct {
+	write     casWrite
+	validated bool
+}
+
+type casWriteContextKey struct{}
+
+func (i *appendInterceptor) extractCASAutocommit(ctx context.Context, msg message.MutableMessage) (casWrite, error) {
+	if msg.MessageType() != message.MessageTypeUpsert {
+		return casWrite{}, status.NewUnrecoverableError("partial update CAS requires a transaction unless carried by Upsert")
+	}
+	return extractCASUpsert(ctx, msg, i.pkDescriptorGetter)
+}
+
+func extractCASUpsert(ctx context.Context, msg message.BasicMessage, descriptorGetter primaryKeyDescriptorGetter) (casWrite, error) {
+	header, err := message.ReadInsertOrUpsertHeader(msg)
+	if err != nil {
+		return casWrite{}, status.RowWriteDecodeError(ctx, err)
+	}
+	if header.SchemaVersion == nil {
+		return casWrite{}, status.NewUnrecoverableError("partial update CAS upsert schema version is missing")
+	}
+	body, err := message.ReadInsertOrUpsertProjection(ctx, msg)
+	if err != nil {
+		return casWrite{}, status.RowWriteDecodeError(ctx, err)
+	}
+	pks, err := extractPKsFromInsertOrUpsertProjection(header, body, descriptorGetter)
+	if err != nil {
+		return casWrite{}, err
+	}
+	proof := body.GetPartialUpdateCas()
+	if proof == nil {
+		return casWrite{}, status.NewUnrecoverableError("partial update CAS proof is missing")
+	}
+	if err := message.ValidatePartialUpdateCAS(proof); err != nil {
+		return casWrite{}, errors.Join(status.NewUnrecoverableError("partial update CAS proof is malformed"), err)
+	}
+	return casWrite{
+		pks:   pks,
+		scope: casInsertScope{collectionID: header.GetCollectionId(), schemaVersion: header.GetSchemaVersion()},
+		proof: proof,
+	}, nil
+}
+
+func (i *appendInterceptor) appendCASAutocommit(ctx context.Context, msg message.MutableMessage, appendOp interceptors.Append) (message.MessageID, error) {
+	attempt, cached := ctx.Value(casWriteContextKey{}).(*casWriteAttempt)
+	var write casWrite
+	if cached {
+		write = attempt.write
+	} else {
+		// Replicated messages bypass local row-lock admission. The primary has
+		// already decided their effects, but they still publish local versions.
+		var err error
+		write, err = i.extractCASAutocommit(ctx, msg)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if msg.ReplicateHeader() == nil && (!cached || !attempt.validated) {
+		if err := i.state.validateLocalCAS(msg, write.scope.collectionID, write.pks, write.proof); err != nil {
+			return nil, err
+		}
+	}
+	msgID, err := appendOp(ctx, msg)
+	if err != nil {
+		return msgID, err
+	}
+	i.state.pkVersions.UpdateAllTyped(msg.VChannel(), write.pks, msg.TimeTick())
 	return msgID, nil
 }
 

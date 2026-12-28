@@ -25,7 +25,6 @@ import (
 
 	"google.golang.org/protobuf/proto"
 
-	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/snapshotio/format"
 	"github.com/milvus-io/milvus/pkg/v3/storagev2"
@@ -48,6 +47,7 @@ func planSnapshotExportFiles(
 	targetPath string,
 	permits chan struct{},
 	readManifest ManifestReader,
+	readManifestWithStats ManifestReader,
 ) ([]FileCopy, []int64, []int64, error) {
 	if snapshot == nil || snapshot.SnapshotInfo == nil {
 		return nil, nil, nil, merr.WrapErrServiceInternalMsg("snapshot cannot be nil")
@@ -97,11 +97,12 @@ func planSnapshotExportFiles(
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	refs, resolvedBuildIDs, retiredBuildIDs, err := listSnapshotExportFiles(ctx, snapshot, sourceRoot, targetRoot, sourceIO.bucket, permits, readManifest)
+	refs, resolvedBuildIDs, retiredBuildIDs, err := listSnapshotExportFiles(ctx, snapshot, sourceRoot, targetRoot, sourceIO.bucket, permits, readManifest, readManifestWithStats)
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	if len(snapshot.ManifestPaths) != len(snapshot.Segments) {
+	inlineSegments := format.InlineV3Segments(snapshot.StorageManifests)
+	if len(snapshot.ManifestPaths)+len(inlineSegments) != len(snapshot.Segments) {
 		return nil, nil, nil, merr.WrapErrDataIntegrityMsg("snapshot manifest count does not match segment count")
 	}
 	sourceIdentity, completeSourceURI, err := format.ParseSnapshotURIIdentity(snapshot.MetadataPath)
@@ -109,7 +110,7 @@ func planSnapshotExportFiles(
 		return nil, nil, nil, err
 	}
 	sameBucket := strings.TrimSpace(sourceIO.bucket) == strings.TrimSpace(targetIO.bucket)
-	items := make([]FileCopy, 0, len(refs)+len(snapshot.ManifestPaths))
+	items := make([]FileCopy, 0, len(refs)+len(snapshot.Segments))
 	for _, ref := range refs {
 		if ref.Type != SnapshotFileTypeStorageV3ManifestRoot {
 			items = append(items, FileCopy{
@@ -124,7 +125,18 @@ func planSnapshotExportFiles(
 		}
 	}
 	manifestDir, _ := format.GetSnapshotPaths(targetRoot, snapshot.SnapshotInfo.GetCollectionId(), snapshot.SnapshotInfo.GetId())
-	for i, src := range snapshot.ManifestPaths {
+	avroIdx := 0
+	for _, segment := range snapshot.Segments {
+		dst := format.GetSegmentManifestPath(manifestDir, segment.GetSegmentId())
+		if inlineSegments[segment.GetSegmentId()] != nil {
+			items = append(items, FileCopy{DestinationPath: dst, IsMetadata: true})
+			continue
+		}
+		if avroIdx >= len(snapshot.ManifestPaths) {
+			return nil, nil, nil, merr.WrapErrDataIntegrityMsg("snapshot manifest count does not match segment count")
+		}
+		src := snapshot.ManifestPaths[avroIdx]
+		avroIdx++
 		if completeSourceURI {
 			if err := format.ValidateSnapshotURIIdentity(sourceIdentity, src); err != nil {
 				return nil, nil, nil, err
@@ -133,7 +145,6 @@ func planSnapshotExportFiles(
 		if err := format.ValidateSnapshotObjectPathForBucket("snapshot manifest", src, sourceIO.bucket); err != nil {
 			return nil, nil, nil, err
 		}
-		dst := format.GetSegmentManifestPath(manifestDir, snapshot.Segments[i].GetSegmentId())
 		items = append(items, FileCopy{SourcePath: format.NormalizeSnapshotObjectPath(src), DestinationPath: dst, IsMetadata: true})
 	}
 	// Include the Avro manifests as well as data/index files in the shared
@@ -189,33 +200,9 @@ func copySnapshotExportSegment(
 		return err
 	}
 	// Encode under the same task permit; do not reread source Avro or mutate it.
-	if segment.GetStorageVersion() >= storageV3 &&
-		segment.GetStats().GetInsertBinlogSize() <= 0 &&
-		len(segment.GetBinlogs()) > 0 {
-		var schema *schemapb.CollectionSchema
-		if snapshot.Collection != nil {
-			schema = snapshot.Collection.GetSchema()
-		}
-		derived, _ := format.DeriveSegmentStatsFromBinlogs(
-			segment.GetBinlogs(),
-			segment.GetStatslogs(),
-			segment.GetBm25Statslogs(),
-			segment.GetDeltalogs(),
-			schema,
-			segment.GetNumOfRows(),
-		)
-		if format.HasNonEmptySegmentStats(derived) {
-			segment = proto.Clone(segment).(*datapb.SegmentDescription)
-			if format.HasNonEmptySegmentStats(segment.GetStats()) {
-				format.MergeMissingSegmentStats(segment.Stats, derived)
-				if segment.Stats.GetInsertBinlogSize() <= 0 && derived.GetInsertBinlogSize() > 0 {
-					segment.Stats.InsertBinlogSize = format.CapInsertBinlogSize(segment.Stats, derived.GetInsertBinlogSize())
-				}
-			} else {
-				segment.Stats = derived
-			}
-		}
-	}
+	// Legacy pre-Stats V3 snapshots are exported with Stats unset rather than
+	// guessing from potentially stale protobuf Binlogs; restore recomputes exact
+	// statistics directly from the copied manifest data.
 	if err := CopyFiles(ctx, []FileCopy{manifest}, permits, func(writeCtx context.Context, file FileCopy) error {
 		data, err := marshalSnapshotExportManifest(segment, sourceRoot, targetRoot)
 		if err != nil {
@@ -241,7 +228,7 @@ func snapshotExportManifestSegmentID(manifest string) (int64, error) {
 	return id, nil
 }
 
-func buildSnapshotExportMetadataPlan(snapshot *snapshotData, sourceRoot, target string) (*snapshotExportPlan, error) {
+func buildSnapshotExportMetadataPlan(snapshot *snapshotData, sourceRoot, target, targetBucket string) (*snapshotExportPlan, error) {
 	targetRoot := strings.TrimSuffix(format.NormalizeSnapshotObjectPath(target), "/")
 	manifestDir, metadata := format.GetSnapshotPaths(targetRoot, snapshot.SnapshotInfo.GetCollectionId(), snapshot.SnapshotInfo.GetId())
 	uri, err := format.SnapshotTargetObjectURI(target, metadata)
@@ -262,24 +249,35 @@ func buildSnapshotExportMetadataPlan(snapshot *snapshotData, sourceRoot, target 
 		segments = append(segments, &datapb.SegmentDescription{SegmentId: id})
 		plan.ManifestPaths = append(plan.ManifestPaths, format.GetSegmentManifestPath(manifestDir, id))
 	}
+	segments, err = format.ApplyStorageManifestEntries(snapshot.StorageManifests, snapshot.Collection.GetVirtualChannelNames(), segments)
+	if err != nil {
+		return nil, err
+	}
 	if err := format.ValidateSnapshotSegmentIDs(snapshot.SegmentIDs, segments); err != nil {
 		return nil, err
 	}
-	if err := format.ApplyStorageManifestPaths(snapshot.StorageManifests, segments); err != nil {
-		return nil, err
+	storageType := "local"
+	if strings.TrimSpace(targetBucket) != "" {
+		storageType = "remote"
 	}
 	for _, entry := range snapshot.StorageManifests {
 		manifest := entry.GetManifest()
 		if strings.HasPrefix(strings.TrimSpace(manifest), "{") {
-			base, version, err := unmarshalManifestPath(manifest)
+			revision, err := storagev2.ParseManifestPath(manifest)
 			if err != nil {
 				return nil, merr.WrapErrDataIntegrity(err, "invalid storage manifest descriptor")
 			}
-			manifest = storagev2.MarshalManifestPath(format.ExportedSnapshotPath(sourceRoot, format.NormalizeSnapshotObjectPath(base), targetRoot), version)
+			manifest = storagev2.CommittedManifestPath(format.ExportedSnapshotPath(sourceRoot, format.NormalizeSnapshotObjectPath(revision.BasePath), targetRoot), revision.ManifestVersion, revision.Size, storageType)
 		} else {
 			manifest = format.ExportedSnapshotPath(sourceRoot, format.NormalizeSnapshotObjectPath(manifest), targetRoot)
 		}
-		plan.StorageManifests = append(plan.StorageManifests, &datapb.StorageV2SegmentManifest{SegmentId: entry.GetSegmentId(), Manifest: manifest})
+		rewritten := proto.Clone(entry).(*datapb.StorageV2SegmentManifest)
+		rewritten.Manifest = manifest
+		if entry.GetSegmentMeta() != nil {
+			plan.ManifestPaths = append(plan.ManifestPaths, format.GetSegmentManifestPath(manifestDir, entry.GetSegmentId()))
+			rewritten.SegmentMeta = nil
+		}
+		plan.StorageManifests = append(plan.StorageManifests, rewritten)
 	}
 	return plan, nil
 }
@@ -416,6 +414,31 @@ func marshalSnapshotExportManifest(source *datapb.SegmentDescription, sourceRoot
 		return format.ExportedSnapshotPath(sourceRoot, normalized, targetRoot), nil
 	}); err != nil {
 		return nil, err
+	}
+	if !includeManifestOwned {
+		// StorageV3 JSON key stats store manifest-relative filenames and stay
+		// as-is, whereas V3 text index stats typically store full object paths
+		// under the source root (<base>/_stats/text_index.<fieldID>/...).
+		// Rewrite source-rooted paths to the exported bundle root while leaving
+		// manifest-relative paths untouched.
+		normalizedSourceRoot := strings.TrimRight(format.NormalizeSnapshotObjectPath(sourceRoot), "/")
+		if err := format.RewriteTextIndexPaths(segment, func(src, _ string) (string, error) {
+			if src == "" {
+				return "", nil
+			}
+			normalized, err := format.NormalizeSnapshotPathReference(src)
+			if err != nil {
+				return "", err
+			}
+			isSourceRooted := (normalizedSourceRoot != "" && strings.HasPrefix(normalized, normalizedSourceRoot+"/")) ||
+				(normalizedSourceRoot == "" && strings.Contains(normalized, "/_stats/text_index."))
+			if !isSourceRooted {
+				return src, nil
+			}
+			return format.ExportedSnapshotPath(sourceRoot, normalized, targetRoot), nil
+		}); err != nil {
+			return nil, err
+		}
 	}
 	data, err := format.MarshalSegmentManifest(segment)
 	if err != nil {

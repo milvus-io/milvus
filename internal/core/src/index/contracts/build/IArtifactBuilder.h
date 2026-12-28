@@ -46,6 +46,12 @@ struct BuildInputShape {
     int64_t embedding_list_count = 0;
 };
 
+// A materialized input can opt into consumption alongside its definition.
+template <typename Input>
+struct BuildArgument {
+    using type = const Input&;
+};
+
 template <typename Input>
 class IArtifactBuilder {
  public:
@@ -66,13 +72,11 @@ class IArtifactBuilder {
         return true;
     }
 
-    // The builder borrows the complete input and everything referenced by its
-    // views for this synchronous call. It may traverse the input more than once,
-    // but neither the builder nor the returned Artifact may retain borrowed input
-    // storage. Invoking Build consumes the one-shot builder and returns a complete
-    // Artifact. Direct conversion is an optional capability of that artifact.
+    // Build consumes the one-shot builder. Only explicitly owned input may
+    // transfer to the engine. All borrowed views are valid for this synchronous
+    // call only and must not be retained by the builder or returned Artifact.
     virtual storage::ArtifactPtr
-    Build(const Input& input) && = 0;
+    Build(typename BuildArgument<Input>::type input) && = 0;
 };
 
 }  // namespace milvus::index

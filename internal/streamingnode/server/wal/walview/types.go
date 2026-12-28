@@ -19,7 +19,13 @@ type VChannelWALView struct {
 	CaptureQueryView func(*viewpb.QueryViewMeta, func(VChannelWALView)) bool
 	// CaptureQueryViewWithContext lets replica snapshots observe caller cancellation.
 	CaptureQueryViewWithContext func(context.Context, *viewpb.QueryViewMeta, func(VChannelWALView)) bool
-	RuntimeContext              context.Context
+	// CaptureQueryMetadata takes the same ordered snapshot without a Delete
+	// replay stream for IDF bindings.
+	CaptureQueryMetadata func(context.Context, *viewpb.QueryViewMeta, func(VChannelWALView)) bool
+	// CaptureReadSchema resolves only the requested historical schema. It
+	// makes no guarantee about segment or transform coverage.
+	CaptureReadSchema func(context.Context, *viewpb.QueryViewMeta, func(VChannelWALView)) bool
+	RuntimeContext    context.Context
 
 	// WithResourceEventLock orders a barrier after all already observed WAL events.
 	WithResourceEventLock func(func())
@@ -27,6 +33,8 @@ type VChannelWALView struct {
 	// PrepareQueryView checks final commits and publishes sealed notifications.
 	// QueryRuntime calls it under WithResourceEventLock before its ready barrier.
 	PrepareQueryView func() bool
+	// RequiredStreamingVersion is the shard's required streaming version covered by this snapshot.
+	RequiredStreamingVersion int64
 	// SyncShardAssignments enqueues catalog-confirmed first seals after local WAL catch-up.
 	SyncShardAssignments func(context.Context, int64, func(VChannelResourceEvent) bool) error
 
@@ -103,10 +111,11 @@ type FlushedSegment struct {
 // VChannelResourceEvent is the ordered live input delivered after a
 // VChannelWALView capture.
 type VChannelResourceEvent struct {
-	Barrier       func()
-	Message       message.ImmutableMessage
-	SegmentSealed *SegmentSealedEvent
-	QueryBarrier  *QueryBarrierEvent
+	Barrier              func()
+	Message              message.ImmutableMessage
+	SegmentSealed        *SegmentSealedEvent
+	SealedVersionCovered *SealedVersionCoveredEvent
+	QueryBarrier         *QueryBarrierEvent
 }
 
 // SegmentSealedEvent reports the DataVersion assigned when a flushed growing
@@ -115,6 +124,12 @@ type SegmentSealedEvent struct {
 	SegmentID           int64
 	VChannel            string
 	SealedAtDataVersion qviews.DataVersion
+}
+
+// SealedVersionCoveredEvent proves that all catalog-confirmed SegmentSealed
+// events for this shard through StreamingVersion have been enqueued before it.
+type SealedVersionCoveredEvent struct {
+	StreamingVersion int64
 }
 
 // QueryBarrierEvent proves complete ordered application through TimeTick for

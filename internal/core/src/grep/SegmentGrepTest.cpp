@@ -7,6 +7,10 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 
 #include <gtest/gtest.h>
+#include <future>
+#include <array>
+#include <atomic>
+#include <chrono>
 #include <folly/ScopeGuard.h>
 #include <numeric>
 #include <limits>
@@ -15,6 +19,16 @@
 #include <arrow/filesystem/localfs.h>
 #include <arrow/c/bridge.h>
 #include <arrow/c/abi.h>
+#include "common/ChunkWriter.h"
+#include "mmap/ChunkedColumn.h"
+#include "mmap/VortexColumn.h"
+#include "mmap/VortexColumnGroup.h"
+#include "milvus-storage/format/vortex/vortex_writer.h"
+#include "milvus-storage/properties.h"
+#include "segcore/SegmentGrowingImpl.h"
+#include "test_utils/cachinglayer_test_utils.h"
+#include "grep/GrepBatchReader.h"
+#include "grep/GrepJson.h"
 #include "grep/segment_grep_c.h"
 #include "grep/SegmentGrepTestHooks.h"
 #include "index/contracts/query/INgramReader.h"
@@ -24,9 +38,12 @@
 #include "segcore/retrieve_result_export_c.h"
 #include "segcore/test_utils/TextMatchTestUtils.h"
 #include "segcore/arrow_field_utils.h"
+#include "segcore/default_fs.h"
+#include "segcore/TextColumnCache.h"
 #include "milvus-storage/lob_column/lob_column_manager.h"
 #include "milvus-storage/lob_column/lob_column_writer.h"
 #include "milvus-storage/lob_column/lob_reference.h"
+#include "milvus-storage/packed/writer.h"
 
 // Test fixtures export their offsets through the same RecordBatch ABI.
 static CStatus
@@ -41,7 +58,8 @@ ScanGrepByOffsets(void* segment,
                   ArrowSchema* out_schema,
                   ArrowArray* out_array,
                   void* cancellation_source,
-                  const std::vector<int32_t>& element_counts = {}) {
+                  const std::vector<int32_t>& element_counts = {},
+                  std::string_view json_pointer = {}) {
     arrow::Int64Builder builder;
     auto status = builder.AppendValues(offsets, size);
     EXPECT_TRUE(status.ok());
@@ -71,7 +89,13 @@ ScanGrepByOffsets(void* segment,
     ArrowArray array{};
     EXPECT_TRUE(arrow::ExportRecordBatch(*batch, &array, &schema).ok());
     const CGrepScanRequest request{
-        *options, patterns, pattern_bytes, lengths, pattern_count};
+        *options,
+        patterns,
+        pattern_bytes,
+        lengths,
+        pattern_count,
+        reinterpret_cast<const uint8_t*>(json_pointer.data()),
+        json_pointer.size()};
     auto result = ScanGrep(segment,
                            &schema,
                            &array,
@@ -88,6 +112,92 @@ ScanGrepByOffsets(void* segment,
 
 namespace milvus::segcore {
 namespace {
+// Hold the first result until the sixth read completes. A synchronous caller
+// cannot finish without the test releasing the gate after its timeout.
+class LookaheadLobReader final
+    : public milvus_storage::lob_column::LobColumnReader {
+ public:
+    using Ref = milvus_storage::lob_column::EncodedRef;
+    using Result = arrow::Result<std::vector<std::string>>;
+
+    explicit LookaheadLobReader(std::shared_ptr<LobColumnReader> reader)
+        : reader_(std::move(reader)) {
+    }
+
+    folly::SemiFuture<Result>
+    ReadBatchAsync(const std::vector<Ref>& refs) override {
+        const auto call = calls++;
+        for (const auto& ref : refs) {
+            rows.push_back(
+                milvus_storage::lob_column::DecodeLOBReference(ref.data)
+                    .row_offset);
+        }
+        return reader_->ReadBatchAsync(refs).deferValue(
+            [this, call](Result result) -> folly::SemiFuture<Result> {
+                if (call == release_on_call) {
+                    sixth_completed = true;
+                    if (cancel)
+                        cancel->requestCancellation();
+                    Release();
+                }
+                if (call == 0) {
+                    return gate_.getSemiFuture().deferValue(
+                        [result = std::move(result)](folly::Unit) mutable {
+                            return std::move(result);
+                        });
+                }
+                return folly::makeSemiFuture(std::move(result));
+            });
+    }
+
+    void
+    Release() {
+        if (!released_.exchange(true))
+            gate_.setValue(folly::unit);
+    }
+
+    arrow::Result<std::vector<uint8_t>>
+    ReadData(const uint8_t* ref, size_t size) override {
+        return reader_->ReadData(ref, size);
+    }
+    arrow::Result<std::vector<std::vector<uint8_t>>>
+    ReadBatchData(const std::vector<Ref>& refs) override {
+        return reader_->ReadBatchData(refs);
+    }
+    arrow::Result<std::shared_ptr<arrow::BinaryArray>>
+    ReadArrowArray(const std::shared_ptr<arrow::BinaryArray>& refs) override {
+        return reader_->ReadArrowArray(refs);
+    }
+    arrow::Result<std::vector<std::vector<uint8_t>>>
+    TakeData(const std::string& file,
+             const std::vector<int32_t>& offsets) override {
+        return reader_->TakeData(file, offsets);
+    }
+    arrow::Status
+    Close() override {
+        return reader_->Close();
+    }
+    bool
+    IsClosed() const override {
+        return reader_->IsClosed();
+    }
+    void
+    ClearCache() override {
+        reader_->ClearCache();
+    }
+
+    size_t calls = 0;
+    size_t release_on_call = 5;
+    std::vector<int32_t> rows;
+    std::atomic<bool> sixth_completed{false};
+    folly::CancellationSource* cancel = nullptr;
+
+ private:
+    std::shared_ptr<LobColumnReader> reader_;
+    folly::Promise<folly::Unit> gate_;
+    std::atomic<bool> released_{false};
+};
+
 struct NgramProbe {
     int queries = 0;
     std::vector<int64_t> input_rows;
@@ -177,8 +287,7 @@ class ObservedNgramReader final : public index::IIndexReaderBase,
     std::shared_ptr<NgramProbe> probe_;
 };
 
-class GrepScanTest
-    : public ::testing::TestWithParam<std::tuple<bool, DataType>> {
+class GrepScanFixture {
  protected:
     SchemaPtr schema;
     SegcoreConfig config;
@@ -187,6 +296,96 @@ class GrepScanTest
     std::unique_ptr<SegmentInternalInterface> segment;
     CGrepScanOptions options{};
     std::vector<int32_t> element_counts;
+    void
+    LoadLegacySegment(const SchemaPtr& old_schema,
+                      std::unique_ptr<SegmentSealed> legacy = nullptr) {
+        auto directory = storage::LocalDirectory::CreateOwned(
+            TestLocalPath, "grep-legacy-v2-XXXXXX", "Grep legacy V2 test");
+        const auto path = directory->Path() + "/0/0";
+        auto fs = GetDefaultArrowFileSystem();
+        ASSERT_TRUE(fs->CreateDir(directory->Path() + "/0").ok());
+        auto arrow_schema = old_schema->ConvertToArrowSchema();
+        std::vector<std::shared_ptr<arrow::Array>> arrays;
+        std::vector<int> group;
+        for (int i = 0; i < arrow_schema->num_fields(); ++i) {
+            arrow::Int64Builder builder;
+            ASSERT_TRUE(builder.AppendValues({0, 1, 2, 3}).ok());
+            arrays.push_back(builder.Finish().ValueOrDie());
+            group.push_back(i);
+        }
+        std::vector<std::string> paths{path};
+        std::vector<std::vector<int>> groups{group};
+        milvus_storage::StorageConfig storage_config;
+        auto writer = milvus_storage::PackedRecordBatchWriter::Make(
+            fs,
+            paths,
+            arrow_schema,
+            storage_config,
+            groups,
+            16 * 1024 * 1024,
+            ::parquet::default_writer_properties());
+        ASSERT_TRUE(writer.ok()) << writer.status();
+        ASSERT_TRUE(
+            writer.ValueOrDie()
+                ->Write(arrow::RecordBatch::Make(arrow_schema, 4, arrays))
+                .ok());
+        ASSERT_TRUE(writer.ValueOrDie()->Close().ok());
+        LoadFieldDataInfo info;
+        info.storage_version = 2;
+        info.field_infos.emplace(
+            0, FieldBinlogInfo{0, 4, {4}, {96}, false, "", {path}});
+        segment.reset();
+        binlogs = std::move(directory);
+        segment = legacy ? std::move(legacy)
+                         : CreateSealedSegment(old_schema, empty_index_meta);
+        segment->LoadFieldData(info);
+    }
+    std::shared_ptr<arrow::RecordBatch>
+    Scan(const std::vector<int64_t>& offsets,
+         const std::string& pattern = "timeout",
+         int expected = Success,
+         folly::CancellationSource* cancel = nullptr,
+         const std::vector<std::string>& expected_messages = {},
+         std::string_view json_pointer = {}) {
+        ArrowSchema schema{};
+        ArrowArray array{};
+        uint64_t length = pattern.size();
+        auto status =
+            ScanGrepByOffsets(segment.get(),
+                              offsets.data(),
+                              offsets.size(),
+                              &options,
+                              reinterpret_cast<const uint8_t*>(pattern.data()),
+                              pattern.size(),
+                              &length,
+                              1,
+                              &schema,
+                              &array,
+                              cancel,
+                              element_counts,
+                              json_pointer);
+        EXPECT_EQ(status.error_code, expected) << status.error_msg;
+        if (status.error_code != Success) {
+            for (const auto& message : expected_messages) {
+                EXPECT_NE(std::string(status.error_msg).find(message),
+                          std::string::npos)
+                    << status.error_msg;
+            }
+            free(const_cast<char*>(status.error_msg));
+            EXPECT_EQ(schema.release, nullptr);
+            EXPECT_EQ(array.release, nullptr);
+            return nullptr;
+        }
+        auto imported = arrow::ImportRecordBatch(&array, &schema);
+        EXPECT_TRUE(imported.ok()) << imported.status();
+        return imported.ok() ? imported.ValueOrDie() : nullptr;
+    }
+};
+
+class GrepScanTest
+    : public ::testing::TestWithParam<std::tuple<bool, DataType>>,
+      public GrepScanFixture {
+ protected:
     void
     SetUp() override {
         schema = std::make_shared<Schema>();
@@ -361,44 +560,6 @@ class GrepScanTest
             std::move(opened));
         return probe;
     }
-    std::shared_ptr<arrow::RecordBatch>
-    Scan(const std::vector<int64_t>& offsets,
-         const std::string& pattern = "timeout",
-         int expected = Success,
-         folly::CancellationSource* cancel = nullptr,
-         const std::vector<std::string>& expected_messages = {}) {
-        ArrowSchema schema{};
-        ArrowArray array{};
-        uint64_t length = pattern.size();
-        auto status =
-            ScanGrepByOffsets(segment.get(),
-                              offsets.data(),
-                              offsets.size(),
-                              &options,
-                              reinterpret_cast<const uint8_t*>(pattern.data()),
-                              pattern.size(),
-                              &length,
-                              1,
-                              &schema,
-                              &array,
-                              cancel,
-                              element_counts);
-        EXPECT_EQ(status.error_code, expected) << status.error_msg;
-        if (status.error_code != Success) {
-            for (const auto& message : expected_messages) {
-                EXPECT_NE(std::string(status.error_msg).find(message),
-                          std::string::npos)
-                    << status.error_msg;
-            }
-            free(const_cast<char*>(status.error_msg));
-            EXPECT_EQ(schema.release, nullptr);
-            EXPECT_EQ(array.release, nullptr);
-            return nullptr;
-        }
-        auto imported = arrow::ImportRecordBatch(&array, &schema);
-        EXPECT_TRUE(imported.ok()) << imported.status();
-        return imported.ok() ? imported.ValueOrDie() : nullptr;
-    }
 };
 INSTANTIATE_TEST_SUITE_P(SealedAndGrowing,
                          GrepScanTest,
@@ -407,6 +568,8 @@ INSTANTIATE_TEST_SUITE_P(SealedAndGrowing,
                                                               DataType::TEXT)));
 
 // The threshold counts matcher inputs, not candidate rows or selected elements.
+// A large match quota keeps the first three rows in one matching group, which
+// may overshoot the soft threshold before it is checked again.
 TEST_P(GrepScanTest, SoftScanThresholdAllowsBatchOvershoot) {
     Load({"miss", "miss", "timeout", "timeout", "timeout"},
          {true, true, true, true, true});
@@ -473,7 +636,9 @@ TEST_P(GrepScanTest, SoftScanThresholdCountsAfterNgramAndAcrossProbe) {
     Load(texts, valid);
     auto probe = AttachNgram(texts, valid);
     options.limit = 2;
-    options.batch_size = 16;
+    // Both VARCHAR (after Probe) and TEXT pack materialized NGRAM candidates
+    // across input windows, so batch_size=1 isolates {1500} and {1800}.
+    options.batch_size = 1;
     // VARCHAR probes 32 rows before indexing. TEXT indexes immediately.
     options.max_scan_rows =
         std::get<1>(GetParam()) == DataType::VARCHAR ? 33 : 1;
@@ -483,6 +648,33 @@ TEST_P(GrepScanTest, SoftScanThresholdCountsAfterNgramAndAcrossProbe) {
     EXPECT_EQ(std::static_pointer_cast<arrow::Int64Array>(result->column(0))
                   ->Value(0),
               1500);
+    EXPECT_EQ(probe->queries, 1);
+}
+
+TEST_P(GrepScanTest, SoftScanThresholdAllowsPackedTextNgramGroupToOvershoot) {
+    if (std::get<0>(GetParam()) || std::get<1>(GetParam()) != DataType::TEXT)
+        GTEST_SKIP()
+            << "sealed TEXT packs NGRAM candidates across input windows";
+    std::vector<std::string> texts(2048, "ordinary");
+    texts[1500] = "timeout";
+    texts[1800] = "timeout";
+    std::vector<bool> valid(texts.size(), true);
+    std::vector<int64_t> offsets(texts.size());
+    std::iota(offsets.begin(), offsets.end(), 0);
+    Load(texts, valid);
+    auto probe = AttachNgram(texts, valid);
+    options.limit = 100;
+    options.batch_size = 16;
+    options.max_scan_rows = 1;
+    // NGRAM packs both candidates into one matching group. The soft threshold
+    // is checked between groups, so both matches survive even with a budget of 1.
+    auto result = Scan(offsets);
+    ASSERT_NE(result, nullptr);
+    ASSERT_EQ(result->num_rows(), 2);
+    auto matches =
+        std::static_pointer_cast<arrow::Int64Array>(result->column(0));
+    EXPECT_EQ(matches->Value(0), 1500);
+    EXPECT_EQ(matches->Value(1), 1800);
     EXPECT_EQ(probe->queries, 1);
 }
 
@@ -632,9 +824,10 @@ TEST_P(GrepScanTest, ContextAndLineLocalAnchorSpans) {
     auto details =
         std::static_pointer_cast<arrow::BinaryArray>(result->column(1));
     EXPECT_EQ(
-        nlohmann::json::parse(details->GetString(0)),
+        details->GetString(0),
         nlohmann::json::parse(
-            R"({"items":[{"type":"context","line_number":1,"text":"starting\n","absolute_offset":0,"starts":[],"ends":[]},{"type":"match","line_number":2,"starts":[0,6],"ends":[5,11],"text":"error error\n","absolute_offset":9},{"type":"context","line_number":3,"text":"working\n","absolute_offset":21,"starts":[],"ends":[]},{"type":"match","line_number":4,"starts":[0],"ends":[5],"text":"error again\n","absolute_offset":29},{"type":"context","line_number":5,"text":"finished","absolute_offset":41,"starts":[],"ends":[]}]})"));
+            R"({"items":[{"type":"context","line_number":1,"text":"starting\n","absolute_offset":0,"starts":[],"ends":[]},{"type":"match","line_number":2,"starts":[0,6],"ends":[5,11],"text":"error error\n","absolute_offset":9},{"type":"context","line_number":3,"text":"working\n","absolute_offset":21,"starts":[],"ends":[]},{"type":"match","line_number":4,"starts":[0],"ends":[5],"text":"error again\n","absolute_offset":29},{"type":"context","line_number":5,"text":"finished","absolute_offset":41,"starts":[],"ends":[]}]})")
+            .dump());
 
     // Absolute anchors use the selected line, independently of reader buffers.
     result = Scan({1}, R"(\Aerror)");
@@ -751,12 +944,11 @@ TEST_P(GrepScanTest, ElementQuotaProbeSwitchesToIndex) {
 }
 
 TEST_P(GrepScanTest, ElementQuotaAvoidsMatchingUnreadSuffix) {
-    Load({"ordinary", "timeout", std::string(1, static_cast<char>(0xff))},
+    Load({"ordinary", "timeout", std::string("timeout\xff")},
          {true, true, true});
     element_counts = {20, 4, 1};
     options.limit = 4;
-    // All texts fit the read batch. Sending the suffix to Rust would fail UTF-8
-    // validation, proving that early exit bounds matching, not just output.
+    // Returning the final match would fail UTF-8 validation.
     auto result = Scan({0, 1, 2});
     ASSERT_EQ(result->num_rows(), 1);
     // With one more element requested, the same suffix must reach the matcher.
@@ -935,10 +1127,12 @@ TEST_P(GrepScanTest, NgramPreservesOffsetValidationAndRefinementLimits) {
                   ->Value(0),
               2);
     options.batch_size = 2;
-    if (std::get<1>(GetParam()) == DataType::VARCHAR) {
-        ASSERT_NE(Scan({2, -1}, "error.*timeout"), nullptr);
-    } else {
+    // VARCHAR Probe can stop before the invalid suffix. TEXT validates the
+    // entire read batch before matching, regardless of the result limit.
+    if (std::get<1>(GetParam()) == DataType::TEXT) {
         Scan({2, -1}, "error.*timeout", UnexpectedError);
+    } else {
+        ASSERT_NE(Scan({2, -1}, "error.*timeout"), nullptr);
     }
     Scan({99}, "absent_phrase", UnexpectedError);
     Scan({-1}, "absent_phrase", UnexpectedError);
@@ -1552,7 +1746,7 @@ TEST_P(GrepScanTest, ConfiguredReadBatchIsIndependentOfLimit) {
 }
 
 TEST_P(GrepScanTest, StopsMatchingInsidePrefetchedBatch) {
-    Load({"timeout", std::string("\xff", 1)}, {true, true});
+    Load({"timeout", "timeout\xff"}, {true, true});
     options.batch_size = 128;
     options.limit = 1;
     auto result = Scan({0, 1});
@@ -1561,6 +1755,19 @@ TEST_P(GrepScanTest, StopsMatchingInsidePrefetchedBatch) {
     // The later prefetched text must not reach the regex engine after limit.
     options.limit = 2;
     Scan({0, 1}, "timeout", DataFormatBroken);
+}
+
+TEST_P(GrepScanTest, PrefetchPreservesEarlyStop) {
+    options.batch_size = 1;
+    options.limit = 1;
+    // Invalid next batch must not fail an already satisfied match limit.
+    auto result = Scan({2, -1});
+    ASSERT_NE(result, nullptr);
+    EXPECT_EQ(result->num_rows(), 1);
+    options.limit = 2;
+    Scan({2, -1}, "timeout", UnexpectedError);
+    options.max_scan_rows = 1;
+    EXPECT_NE(Scan({2, -1}), nullptr);
 }
 
 TEST_P(GrepScanTest, EmptyNullAndMultipleBatches) {
@@ -1651,6 +1858,254 @@ TEST_P(GrepScanTest, SparseAndRepeatedOffsetsAcrossChunkBoundaries) {
     }
 }
 
+TEST_P(GrepScanTest, MixedTextReadWindowResumesAtFirstUnreadRow) {
+    if (std::get<0>(GetParam()) || std::get<1>(GetParam()) != DataType::TEXT)
+        GTEST_SKIP() << "sealed TEXT only";
+
+    const std::string lob = std::string(256, 'x') + "\ntimeout";
+    const std::vector<std::string> texts = {
+        "timeout 0", lob, "", lob, "timeout 4", lob, "timeout 6", lob};
+    ASSERT_NO_FATAL_FAILURE(
+        LoadLobText(texts, {true, true, false, true, true, true, true, true}));
+    auto* sealed = dynamic_cast<ChunkedSegmentSealedImpl*>(segment.get());
+    const auto state = sealed->ToPublishedState(sealed->CaptureReadSnapshot());
+    std::vector<int64_t> offsets(texts.size());
+    std::iota(offsets.begin(), offsets.end(), 0);
+
+    ChunkedSegmentSealedImpl::TextReadWindow window{2};
+    auto pending = sealed->bulk_subscript_text_views_async_from_state(
+        state, nullptr, FieldId(101), offsets.data(), offsets.size(), &window);
+    EXPECT_EQ(window.rows_read, 5);
+    EXPECT_EQ(window.lob_rows_read, 2);
+    EXPECT_EQ(window.NextReadSize(1024), 5);
+    auto first = std::move(pending).get();
+    ASSERT_EQ(first.payload.values.size(), 5);
+    EXPECT_FALSE(first.validity[2]);
+    EXPECT_EQ(first.payload.values[4], texts[4]);
+
+    options.batch_size = 2;
+    options.limit = texts.size();
+    auto result = Scan(offsets);
+    ASSERT_NE(result, nullptr);
+    options.batch_size = 128;
+    auto reference = Scan(offsets);
+    ASSERT_NE(reference, nullptr);
+    ASSERT_EQ(result->num_rows(), 7);
+    EXPECT_TRUE(result->Equals(*reference));
+}
+
+TEST_P(GrepScanTest, WidensUnorderedDistinctTextOffsets) {
+    if (std::get<0>(GetParam()) || std::get<1>(GetParam()) != DataType::TEXT)
+        GTEST_SKIP() << "sealed TEXT only";
+
+    std::vector<std::string> texts(16, "quiet");
+    for (auto i : {1, 5, 9, 13}) texts[i] = std::string(64, 'x') + "\ntimeout";
+    ASSERT_NO_FATAL_FAILURE(LoadLobText(texts, std::vector<bool>(16, true)));
+    auto cached = GetGlobalTextColumnCache().GetOrCreateReader(
+        lob_files->Path() + "/lobs",
+        std::make_shared<arrow::fs::LocalFileSystem>(),
+        std::make_shared<const milvus_storage::api::Properties>());
+    auto original = cached->reader;
+    auto observed = std::make_shared<LookaheadLobReader>(original);
+    observed->Release();
+    cached->reader = observed;
+    auto restore = folly::makeGuard([&] { cached->reader = original; });
+
+    options.batch_size = 2;
+    options.limit = 16;
+    std::vector<int64_t> offsets(16);
+    std::iota(offsets.begin(), offsets.end(), 0);
+    std::swap(offsets[0], offsets[1]);
+    auto result = Scan(offsets);
+    ASSERT_NE(result, nullptr);
+    ASSERT_EQ(result->num_rows(), 4);
+    // Begin with two rows, then widen only after seeing sparse LOBs.
+    EXPECT_EQ(observed->calls, 3);
+    auto positions =
+        std::static_pointer_cast<arrow::Int64Array>(result->column(0));
+    EXPECT_EQ(positions->Value(0), 0);
+    EXPECT_EQ(positions->Value(3), 13);
+}
+
+TEST_P(GrepScanTest, WidensMixedTextWithLimitElementsThresholdAndNgram) {
+    if (std::get<0>(GetParam()) || std::get<1>(GetParam()) != DataType::TEXT)
+        GTEST_SKIP() << "sealed TEXT only";
+
+    std::vector<std::string> texts(32, "quiet");
+    for (int i = 1; i < 32; i += 4)
+        texts[i] = std::string(64, 'x') + "\ntimeout";
+    ASSERT_NO_FATAL_FAILURE(LoadLobText(texts, std::vector<bool>(32, true)));
+    auto cached = GetGlobalTextColumnCache().GetOrCreateReader(
+        lob_files->Path() + "/lobs",
+        std::make_shared<arrow::fs::LocalFileSystem>(),
+        std::make_shared<const milvus_storage::api::Properties>());
+    auto original = cached->reader;
+    auto observed = std::make_shared<LookaheadLobReader>(original);
+    observed->Release();
+    cached->reader = observed;
+    auto restore = folly::makeGuard([&] { cached->reader = original; });
+
+    std::vector<int64_t> offsets(32);
+    std::iota(offsets.begin(), offsets.end(), 0);
+
+    // 1. Limited scan (limit < size) still widens sparse LOB reads.
+    options.batch_size = 2;
+    options.limit = 6;
+    auto limited = Scan(offsets);
+    ASSERT_NE(limited, nullptr);
+    EXPECT_EQ(observed->calls, 5);
+    options.batch_size = 128;
+    auto limited_ref = Scan(offsets);
+    ASSERT_NE(limited_ref, nullptr);
+    EXPECT_TRUE(limited->Equals(*limited_ref));
+
+    // 2. Element-level scan (elements != nullptr) widens and honors element quota.
+    element_counts.assign(32, 1);
+    element_counts[5] = 2;
+    element_counts[9] = 2;
+    auto calls_before = observed->calls;
+    options.batch_size = 2;
+    options.limit = 5;
+    auto elem_result = Scan(offsets);
+    ASSERT_NE(elem_result, nullptr);
+    EXPECT_EQ(observed->calls - calls_before, 5);
+    options.batch_size = 128;
+    auto elem_ref = Scan(offsets);
+    ASSERT_NE(elem_ref, nullptr);
+    EXPECT_TRUE(elem_result->Equals(*elem_ref));
+    element_counts.clear();
+
+    // 3. Soft max_scan_rows stops within opt.batch_size inside a widened batch.
+    options.batch_size = 2;
+    options.limit = 32;
+    options.max_scan_rows = 7;
+    auto threshold_result = Scan(offsets);
+    ASSERT_NE(threshold_result, nullptr);
+    ASSERT_EQ(threshold_result->num_rows(), 2);
+    auto threshold_pos = std::static_pointer_cast<arrow::Int64Array>(
+        threshold_result->column(0));
+    EXPECT_EQ(threshold_pos->Value(0), 1);
+    EXPECT_EQ(threshold_pos->Value(1), 5);
+    options.max_scan_rows = 0;
+
+    // 4. NGRAM-filtered scan packs candidates and widens across sparse mixed
+    //    candidates, including duplicate offsets, limit < size, and max_scan_rows > 0.
+    AttachNgram(texts, std::vector<bool>(32, true));
+    calls_before = observed->calls;
+    options.batch_size = 2;
+    options.limit = 6;
+    auto ngram_limited = Scan(offsets);
+    ASSERT_NE(ngram_limited, nullptr);
+    EXPECT_EQ(observed->calls - calls_before, 4);
+    EXPECT_TRUE(ngram_limited->Equals(*limited_ref));
+
+    options.batch_size = 2;
+    options.limit = 32;
+    options.max_scan_rows = 3;
+    auto ngram_threshold = Scan(offsets);
+    ASSERT_NE(ngram_threshold, nullptr);
+    EXPECT_GE(ngram_threshold->num_rows(), 3);
+    EXPECT_LT(ngram_threshold->num_rows(), 3 + options.batch_size);
+    options.max_scan_rows = 0;
+
+    std::vector<int64_t> dup_offsets = {5, 1, 5};
+    dup_offsets.insert(dup_offsets.end(), offsets.begin(), offsets.end());
+    options.batch_size = 2;
+    options.limit = 32;
+    auto dup_result = Scan(dup_offsets);
+    ASSERT_NE(dup_result, nullptr);
+    options.batch_size = 128;
+    auto dup_ref = Scan(dup_offsets);
+    ASSERT_NE(dup_ref, nullptr);
+    EXPECT_TRUE(dup_result->Equals(*dup_ref));
+
+    // 5. TextReadWindow::NextReadSize overflow protection and all-NULL view read.
+    ChunkedSegmentSealedImpl::TextReadWindow large_window{512};
+    large_window.rows_read = std::numeric_limits<int64_t>::max() / 4;
+    large_window.lob_rows_read = 1;
+    EXPECT_EQ(large_window.NextReadSize(8192), 8192);
+
+    std::vector<std::string> null_texts(4, "timeout");
+    Load(null_texts, std::vector<bool>(4, false));
+    auto* sealed_null = dynamic_cast<ChunkedSegmentSealedImpl*>(segment.get());
+    const auto null_state =
+        sealed_null->ToPublishedState(sealed_null->CaptureReadSnapshot());
+    const int64_t null_offsets[] = {0, 1, 2, 3};
+    auto null_views =
+        sealed_null
+            ->bulk_subscript_text_views_async_from_state(
+                null_state, nullptr, FieldId(101), null_offsets, 4)
+            .get();
+    ASSERT_EQ(null_views.payload.values.size(), 4);
+    ASSERT_EQ(null_views.validity.size(), 4);
+    for (size_t i = 0; i < 4; ++i) EXPECT_FALSE(null_views.validity[i]);
+}
+
+TEST_P(GrepScanTest, PacksAndWidensMixedInlineAndLobNgramCandidates) {
+    if (std::get<0>(GetParam()) || std::get<1>(GetParam()) != DataType::TEXT)
+        GTEST_SKIP() << "sealed TEXT only";
+
+    // Mix NGRAM-passing inline false-positives/matches with sparse LOBs.
+    std::vector<std::string> texts(40, "quiet");
+    for (int i : {2, 4, 6, 10, 12, 14, 18, 20, 22, 26, 28, 30})
+        texts[i] = "timebox";  // triggers "tim" trigram in NGRAM, not regex
+    for (int i : {8, 16, 24, 32}) texts[i] = std::string(64, 'x') + "\ntimeout";
+    ASSERT_NO_FATAL_FAILURE(LoadLobText(texts, std::vector<bool>(40, true)));
+    AttachNgram(texts, std::vector<bool>(40, true));
+    auto cached = GetGlobalTextColumnCache().GetOrCreateReader(
+        lob_files->Path() + "/lobs",
+        std::make_shared<arrow::fs::LocalFileSystem>(),
+        std::make_shared<const milvus_storage::api::Properties>());
+    auto original = cached->reader;
+    auto observed = std::make_shared<LookaheadLobReader>(original);
+    observed->Release();
+    cached->reader = observed;
+    auto restore = folly::makeGuard([&] { cached->reader = original; });
+
+    std::vector<int64_t> offsets(40);
+    std::iota(offsets.begin(), offsets.end(), 0);
+    options.batch_size = 2;
+    options.limit = 40;
+    auto result = Scan(offsets);
+    ASSERT_NE(result, nullptr);
+    EXPECT_LT(observed->calls, 4u);
+    options.batch_size = 128;
+    auto ref = Scan(offsets);
+    ASSERT_NE(ref, nullptr);
+    EXPECT_TRUE(result->Equals(*ref));
+}
+
+TEST_P(GrepScanTest, TextReadWindowBoundsInlineBytes) {
+    if (std::get<0>(GetParam()) || std::get<1>(GetParam()) != DataType::TEXT)
+        GTEST_SKIP() << "sealed TEXT only";
+
+    // Each encoded inline value occupies exactly 64 KiB including its tag.
+    std::vector<std::string> texts(130, std::string(65535, 'x'));
+    texts.back() = "timeout";
+    Load(texts, std::vector<bool>(texts.size(), true));
+    auto* sealed = dynamic_cast<ChunkedSegmentSealedImpl*>(segment.get());
+    const auto state = sealed->ToPublishedState(sealed->CaptureReadSnapshot());
+    std::vector<int64_t> offsets(texts.size());
+    std::iota(offsets.begin(), offsets.end(), 0);
+
+    ChunkedSegmentSealedImpl::TextReadWindow window{2};
+    auto pending = sealed->bulk_subscript_text_views_async_from_state(
+        state, nullptr, FieldId(101), offsets.data(), offsets.size(), &window);
+    EXPECT_EQ(window.rows_read, 128);
+    EXPECT_EQ(window.lob_rows_read, 0);
+    EXPECT_EQ(window.NextReadSize(1024), 2);
+    EXPECT_EQ(std::move(pending).get().payload.values.size(), 128);
+
+    options.batch_size = 2;
+    options.limit = texts.size();
+    auto result = Scan(offsets);
+    ASSERT_NE(result, nullptr);
+    ASSERT_EQ(result->num_rows(), 1);
+    EXPECT_EQ(std::static_pointer_cast<arrow::Int64Array>(result->column(0))
+                  ->Value(0),
+              129);
+}
+
 TEST_P(GrepScanTest, MixedInlineAndFileTextPreservesOrder) {
     if (std::get<0>(GetParam()) || std::get<1>(GetParam()) != DataType::TEXT) {
         GTEST_SKIP() << "sealed internal TEXT only";
@@ -1692,6 +2147,17 @@ TEST_P(GrepScanTest, MixedInlineAndFileTextPreservesOrder) {
         ->SetTextLobPathForTesting(FieldId(101), lob.lob_base_path);
     options.limit = 100;
     auto raw = Scan({4, 1, 0, 3, 2, 4});
+    for (auto batch_size : {1, 2, 128}) {
+        options.batch_size = batch_size;
+        auto pipelined = Scan({4, 1, 0, 3, 2, 4});
+        ASSERT_NE(pipelined, nullptr);
+        EXPECT_TRUE(pipelined->Equals(*raw));
+        options.limit = 1;
+        auto limited = Scan({1, 1, 0, 4});
+        ASSERT_NE(limited, nullptr);
+        EXPECT_EQ(limited->num_rows(), 1);
+        options.limit = 100;
+    }
     auto probe = AttachNgram(texts, {true, true, true, false, true});
     for (auto batch_size : {1, 2, 128}) {
         options.batch_size = batch_size;
@@ -1734,16 +2200,18 @@ TEST_P(GrepScanTest, NgramSkipsRejectedLobReadsAndEmptyCandidates) {
          false);
     auto probe = AttachNgram({"timeout", "ordinary"}, {true, true});
     options.limit = 100;
-    options.batch_size = 128;
-    auto hit = Scan({1, 0, 1, 0}, "timeout");
-    ASSERT_NE(hit, nullptr);
-    ASSERT_EQ(hit->num_rows(), 2);
-    auto positions =
-        std::static_pointer_cast<arrow::Int64Array>(hit->column(0));
-    EXPECT_EQ(positions->Value(0), 1);
-    EXPECT_EQ(positions->Value(1), 3);
-    ASSERT_EQ(Scan({1, 0, 1}, "absent_phrase")->num_rows(), 0);
-    EXPECT_EQ(probe->queries, 2);
+    for (auto batch_size : {1, 2, 128}) {
+        options.batch_size = batch_size;
+        auto hit = Scan({1, 0, 1, 0}, "timeout");
+        ASSERT_NE(hit, nullptr);
+        ASSERT_EQ(hit->num_rows(), 2);
+        auto positions =
+            std::static_pointer_cast<arrow::Int64Array>(hit->column(0));
+        EXPECT_EQ(positions->Value(0), 1);
+        EXPECT_EQ(positions->Value(1), 3);
+        ASSERT_EQ(Scan({1, 0, 1}, "absent_phrase")->num_rows(), 0);
+    }
+    EXPECT_EQ(probe->queries, 6);
     // A true condition cannot prune the missing file and must propagate its read failure.
     ArrowSchema schema{};
     ArrowArray array{};
@@ -1766,6 +2234,956 @@ TEST_P(GrepScanTest, NgramSkipsRejectedLobReadsAndEmptyCandidates) {
     EXPECT_EQ(schema.release, nullptr);
     EXPECT_EQ(array.release, nullptr);
     free(const_cast<char*>(status.error_msg));
+}
+
+TEST_P(GrepScanTest, TextLookaheadRunsBeforeFirstBatchWithLimitOrThreshold) {
+    if (std::get<0>(GetParam()) || std::get<1>(GetParam()) != DataType::TEXT)
+        GTEST_SKIP() << "sealed TEXT async reads";
+    std::vector<std::string> texts;
+    for (int i = 0; i < 21; ++i) {
+        texts.push_back(std::string(4096, 'x') +
+                        (i % 3 == 0 ? "\ntimeout" : "\nquiet"));
+    }
+    std::vector<int64_t> offsets(texts.size());
+    std::iota(offsets.begin(), offsets.end(), 0);
+    for (bool indexed : {false, true}) {
+        SCOPED_TRACE(indexed);
+        LoadLobText(texts, std::vector<bool>(texts.size(), true));
+        if (indexed)
+            AttachNgram(texts, std::vector<bool>(texts.size(), true));
+        for (int stop : {0, 1, 2}) {
+            SCOPED_TRACE(stop);  // match limit, scan threshold, cancellation
+            options.batch_size = 1;
+            options.limit = stop == 0 ? 1 : 100;
+            options.max_scan_rows = stop == 1 ? 1 : 0;
+            folly::CancellationSource cancel;
+            auto cached = GetGlobalTextColumnCache().GetOrCreateReader(
+                lob_files->Path() + "/lobs",
+                std::make_shared<arrow::fs::LocalFileSystem>(),
+                std::make_shared<const milvus_storage::api::Properties>());
+            auto original = cached->reader;
+            auto observed = std::make_shared<LookaheadLobReader>(original);
+            observed->release_on_call = stop == 0 ? 1 : stop == 1 ? 0 : 5;
+            observed->cancel = stop == 2 ? &cancel : nullptr;
+            cached->reader = observed;
+            auto restore =
+                folly::makeGuard([&] { cached->reader = std::move(original); });
+            auto task = std::async(std::launch::async, [&] {
+                return Scan(offsets,
+                            "timeout",
+                            stop == 2 ? FollyCancel : Success,
+                            observed->cancel);
+            });
+            const auto status = task.wait_for(std::chrono::seconds(10));
+            // Always unblock a broken/synchronous implementation before join.
+            observed->Release();
+            auto result = task.get();
+            EXPECT_EQ(status, std::future_status::ready);
+            EXPECT_TRUE(observed->sixth_completed.load());
+            if (stop == 0) {
+                // Small limit (<= batch_size) issues at most 1 lookahead batch.
+                EXPECT_EQ(observed->calls, 2);
+                const std::vector<int32_t> expected =
+                    indexed ? std::vector<int32_t>{0, 3}
+                            : std::vector<int32_t>{0, 1};
+                EXPECT_EQ(observed->rows, expected);
+            } else if (stop == 1) {
+                // Batch 0 already covers max_scan_rows=1; no lookahead is sent.
+                EXPECT_EQ(observed->calls, 1);
+                EXPECT_EQ(observed->rows, (std::vector<int32_t>{0}));
+            } else {
+                EXPECT_EQ(observed->calls, 6);
+                const std::vector<int32_t> expected =
+                    indexed ? std::vector<int32_t>{0, 3, 6, 9, 12, 15}
+                            : std::vector<int32_t>{0, 1, 2, 3, 4, 5};
+                EXPECT_EQ(observed->rows, expected);
+            }
+            if (stop == 2) {
+                EXPECT_EQ(result, nullptr);
+            } else {
+                ASSERT_NE(result, nullptr);
+                ASSERT_EQ(result->num_rows(), 1);
+                EXPECT_EQ(std::static_pointer_cast<arrow::Int64Array>(
+                              result->column(0))
+                              ->Value(0),
+                          0);
+            }
+        }
+    }
+}
+
+// Force the production bulk_subscript path even with populated growing fields.
+class OwnedJsonSegment : public SegmentGrowingImpl {
+ public:
+    using SegmentGrowingImpl::SegmentGrowingImpl;
+    std::shared_ptr<ColumnInterface>
+    GetColumn(FieldId) const override {
+        return nullptr;
+    }
+};
+
+class JsonGrepTest : public testing::Test, public GrepScanFixture {
+ protected:
+    using Rows = std::vector<std::string>;
+    static constexpr auto reference =
+        R"({"error_code":500,"message":"ok\nerror"})";
+    // Same decoded keys. Escape the first 'e' to avoid a raw key match.
+    static constexpr auto other = R"({"\u0065rror_code":200,"message":"ok"})";
+    SchemaPtr original = std::make_shared<Schema>();
+
+    void
+    SetUp() override {
+        original->AddField(FieldMeta(FieldName("pk"),
+                                     FieldId(100),
+                                     DataType::INT64,
+                                     false,
+                                     std::nullopt));
+        original->set_primary_field_id(FieldId(100));
+        schema = std::make_shared<Schema>();
+        schema->AddField(FieldMeta((*original)[FieldId(100)]));
+        schema->set_primary_field_id(FieldId(100));
+        schema->AddField(FieldMeta(FieldName("payload"),
+                                   FieldId(101),
+                                   DataType::JSON,
+                                   true,
+                                   std::nullopt));
+        DefaultValueType value;
+        value.set_bytes_data("{}");
+        schema->AddField(FieldMeta(FieldName("secondary"),
+                                   FieldId(102),
+                                   DataType::JSON,
+                                   false,
+                                   value));
+        options.field_id = 101;
+        options.limit = 100;
+        options.batch_size = 128;
+        options.max_regex_bytes = options.max_dfa_cache_bytes =
+            options.max_result_bytes = 1048576;
+    }
+
+    void
+    Growing(const Rows& rows,
+            int null_row = -1,
+            bool owned = false,
+            const Rows& secondary = {}) {
+        auto data = text_test::DataGen(original, rows.size());
+        for (int id : {101, 102}) {
+            auto* field = data.raw_->add_fields_data();
+            field->set_field_id(id);
+            field->set_type(
+                static_cast<proto::schema::DataType>(DataType::JSON));
+            auto* scalars = field->mutable_scalars();
+            for (int i = 0; i < rows.size(); ++i) {
+                scalars->mutable_json_data()->add_data(id == 101 ? rows[i]
+                                                       : secondary.empty()
+                                                           ? "{}"
+                                                           : secondary[i]);
+                if (id == 101)
+                    scalars->add_valid_data(i != null_row);
+            }
+        }
+        auto config = SegcoreConfig::default_config();
+        config.set_chunk_rows(64);
+        std::unique_ptr<SegmentGrowing> growing;
+        if (owned)
+            growing = std::make_unique<OwnedJsonSegment>(
+                schema, empty_index_meta, config, 0);
+        else
+            growing = CreateGrowingSegment(schema, empty_index_meta, 0, config);
+        auto start = growing->PreInsert(rows.size());
+        growing->Insert(start,
+                        rows.size(),
+                        data.row_ids_.data(),
+                        data.timestamps_.data(),
+                        data.owner);
+        segment = std::move(growing);
+    }
+
+    std::vector<int64_t>
+    Match(const std::vector<int64_t>& offsets,
+          std::string_view pointer,
+          const std::string& pattern = "hit",
+          int expected = Success,
+          folly::CancellationSource* cancel = nullptr) {
+        auto result = Scan(offsets, pattern, expected, cancel, {}, pointer);
+        details.clear();
+        std::vector<int64_t> positions;
+        if (result) {
+            auto indices =
+                std::static_pointer_cast<arrow::Int64Array>(result->column(0));
+            auto json =
+                std::static_pointer_cast<arrow::BinaryArray>(result->column(1));
+            for (int i = 0; i < result->num_rows(); ++i) {
+                positions.push_back(indices->Value(i));
+                details.push_back(nlohmann::json::parse(json->GetString(i)));
+            }
+        }
+        return positions;
+    }
+
+    std::vector<nlohmann::json> details;
+
+    void
+    CheckReference() {
+        for (int id : {101, 102}) {
+            options.field_id = id;
+            std::vector<int64_t> expected{id - 101};
+            ASSERT_EQ(Match({0, 1}, "", "error"), expected);
+            EXPECT_EQ(
+                details.at(0),
+                nlohmann::json::parse(
+                    R"({"items":[{"type":"match","line_number":1,"absolute_offset":0,"starts":[2,33],"ends":[7,38],"text":"{\"error_code\":500,\"message\":\"ok\\nerror\"}"}]})"));
+            options.result_mode = 1;
+            ASSERT_EQ(Match({0, 1}, "", "error"), expected);
+            EXPECT_EQ(details.at(0), nlohmann::json::parse(R"({"count":1})"));
+            options.result_mode = 0;
+            ASSERT_EQ(Match({0, 1}, "/message", "error"), expected);
+            EXPECT_EQ(
+                details.at(0),
+                nlohmann::json::parse(
+                    R"({"items":[{"type":"match","line_number":2,"absolute_offset":3,"starts":[0],"ends":[5],"text":"error"}]})"));
+            EXPECT_TRUE(Match({0, 1}, "/message", "error_code").empty());
+        }
+        options.field_id = 101;
+    }
+
+    void
+    Sealed(bool vortex) {
+        binlogs = storage::LocalDirectory::CreateOwned(
+            TestLocalPath, "grep-json-XXXXXX", "Grep JSON test");
+        auto sealed = std::make_unique<ChunkedSegmentSealedImpl>(
+            schema, nullptr, SegcoreConfig::default_config(), 710202);
+        for (int id : {101, 102}) {
+            FieldId field(id);
+            const auto& meta = (*schema)[field];
+            auto name = std::to_string(id);
+            auto props = std::make_shared<milvus_storage::api::Properties>();
+            (*props)[PROPERTY_FS_STORAGE_TYPE] = std::string("local");
+            (*props)[PROPERTY_FS_ROOT_PATH] = std::string("/");
+            auto arrow_schema = arrow::schema(
+                {arrow::field(name, arrow::binary(), meta.is_nullable())});
+            std::vector<std::unique_ptr<Chunk>> chunks;
+            std::vector<VortexColumn::FileInfo> files;
+            for (int start : {0, 2}) {
+                arrow::BinaryBuilder builder;
+                ASSERT_TRUE(builder.Append(id == 101 ? reference : other).ok());
+                ASSERT_TRUE(
+                    (start && id == 101
+                         ? builder.AppendNull()
+                         : builder.Append(id == 101 ? other : reference))
+                        .ok());
+                auto array = builder.Finish().ValueOrDie();
+                if (!vortex) {
+                    chunks.push_back(create_chunk(meta, {array}, false));
+                    continue;
+                }
+                const auto path = binlogs->Path() + "/" + name + "_" +
+                                  std::to_string(start) + ".vx";
+                auto writer =
+                    milvus_storage::vortex::VortexFileWriter::Open(
+                        std::make_shared<arrow::fs::LocalFileSystem>(),
+                        arrow_schema,
+                        path,
+                        props)
+                        .ValueOrDie();
+                ASSERT_TRUE(writer
+                                ->Write(arrow::RecordBatch::Make(
+                                    arrow_schema, 2, {array}))
+                                .ok());
+                ASSERT_TRUE(writer->Flush().ok());
+                files.push_back(writer->Close().ValueOrDie());
+            }
+            std::shared_ptr<ChunkStorage> column;
+            if (vortex) {
+                auto group = std::make_shared<VortexColumnGroup>(
+                    files,
+                    props,
+                    Rows{name},
+                    1,
+                    CacheWarmupPolicy::CacheWarmupPolicy_Disable,
+                    nullptr);
+                column = std::make_shared<VortexColumn>(
+                    field, meta, name, std::move(group));
+            } else {
+                auto slot =
+                    cachinglayer::Manager::GetInstance().CreateCacheSlot<Chunk>(
+                        std::make_unique<TestChunkTranslator>(
+                            std::vector<int64_t>{2, 2},
+                            "grep_json_" + name,
+                            std::move(chunks)),
+                        nullptr);
+                column = std::make_shared<ChunkedVariableColumn<Json>>(
+                    std::move(slot), meta);
+            }
+            auto current = sealed->TestGetPublishedStateSnapshot();
+            auto runtime = sealed->TestCloneMutableRuntimeResourceState();
+            ChunkedSegmentSealedImpl::StateDelta initial;
+            initial.runtime = sealed->TestFreezeRuntimeResourceState(runtime);
+            auto staged = sealed->TestBuildNextPublishedState(current, initial);
+            ChunkedSegmentSealedImpl::StateDelta delta;
+            sealed->TestStageLoadFieldDataThenPublish(field,
+                                                      column,
+                                                      4,
+                                                      DataType::JSON,
+                                                      schema,
+                                                      runtime,
+                                                      staged.get(),
+                                                      current,
+                                                      delta,
+                                                      [] {});
+        }
+        segment = std::move(sealed);
+    }
+};
+
+TEST_F(JsonGrepTest, InputContract) {
+    std::map<std::string, std::string> params;
+    schema->AddField(FieldMeta(FieldName("text"),
+                               FieldId(103),
+                               DataType::VARCHAR,
+                               65536,
+                               true,
+                               false,
+                               false,
+                               params,
+                               std::nullopt));
+    segment = CreateGrowingSegment(schema, empty_index_meta);
+    CGrepScanRequest request{};
+    request.options = options;
+    request.json_pointer_bytes = 1;
+    ArrowSchema out_schema{};
+    ArrowArray out_array{};
+    auto status = ScanGrep(segment.get(),
+                           nullptr,
+                           nullptr,
+                           &request,
+                           &out_schema,
+                           &out_array,
+                           nullptr);
+    ASSERT_EQ(status.error_code, UnexpectedError);
+    EXPECT_NE(std::string_view(status.error_msg).find("non-null json_pointer"),
+              std::string_view::npos);
+    free(const_cast<char*>(status.error_msg));
+
+    for (bool zero : {false, true}) {
+        options.has_max_count = zero;
+        options.max_count = 0;
+        options.field_id = 100;
+        Match({0}, "", "hit", UnexpectedError);
+        Match({0}, "/a", "hit", UnexpectedError);
+        options.field_id = 103;
+        Match({0}, "/message", "hit", UnexpectedError);
+        options.field_id = 101;
+        for (auto pointer : std::initializer_list<std::string_view>{
+                 "message", "/a~2b", "/a~", std::string_view("/a\0b", 4)}) {
+            Match({0}, pointer, "hit", UnexpectedError);
+        }
+    }
+}
+
+TEST(JsonPathProjectorTest, RawKeyEscapes) {
+    struct Case {
+        std::string_view json;
+        std::string_view pointer;
+        std::optional<std::string_view> expected;
+    };
+    const Case cases[] = {
+        {R"({"a":"hit"})", R"(/a":)", std::nullopt},
+        {R"({"a":"wrong","a\":":"right"})", R"(/a":)", "right"},
+        {R"({"a\"b":"quoted"})", R"(/a"b)", "quoted"},
+        {R"({"a\"b":"quoted"})", R"(/a\)", std::nullopt},
+        {R"({"a\\":"backslash"})", R"(/a\)", "backslash"},
+        {R"({"a\"b":"quoted","a\\\"b":"different"})", R"(/a\"b)", "different"},
+        {R"({"items":[{"a~/\"":"ok"}]})", R"(/items/0/a~0~1")", "ok"},
+        {R"({"m":"ok","a\"b":"quoted","x":184467440737095516160})",
+         R"(/a"b)",
+         "quoted"},
+    };
+    for (const auto& tc : cases) {
+        SCOPED_TRACE(std::string(tc.json));
+        milvus::grep::JsonPathProjector projector(tc.pointer);
+        ASSERT_EQ(projector.Append(tc.json, false), tc.expected.has_value());
+        std::vector<std::string_view> texts;
+        projector.Finish(texts);
+        if (tc.expected) {
+            ASSERT_EQ(texts.size(), 1);
+            EXPECT_EQ(texts.front(), *tc.expected);
+        } else {
+            EXPECT_TRUE(texts.empty());
+        }
+    }
+}
+
+TEST_F(JsonGrepTest, GrowingAndOwned) {
+    for (bool owned : {false, true}) {
+        Growing(
+            {reference, other, reference}, 2, owned, {other, reference, other});
+        CheckReference();
+        EXPECT_TRUE(Match({2}, "", "error").empty());
+        EXPECT_TRUE(Match({2}, "/message", "error").empty());
+    }
+}
+
+TEST_F(JsonGrepTest, ChunkedAndVortex) {
+    for (bool vortex : {false, true}) {
+        Sealed(vortex);
+        CheckReference();
+        for (auto pointer : {"", "/message"}) {
+            EXPECT_EQ(Match({3, 0, 2, 1, 0}, pointer, "error"),
+                      (std::vector<int64_t>{1, 2, 4}));
+        }
+        segment.reset();
+    }
+}
+
+TEST_F(JsonGrepTest, ScanIgnoresJsonNgram) {
+    Sealed(false);
+    uint8_t valid = 7;
+    auto opened = test::expr_index::BuildIndex(
+        FieldId(101),
+        DataType::JSON,
+        "NGRAM",
+        {test::expr_index::JsonField(
+            {reference, other, reference, "{}"}, true, &valid)},
+        Config{{"min_gram", 3},
+               {"max_gram", 4},
+               {"json_path", "/message"},
+               {"json_cast_type", "VARCHAR"}});
+    int opens = 0;
+    test::expr_index::DecorateIndex(opened,
+                                    [&](index::IIndexReaderBasePtr reader) {
+                                        ++opens;
+                                        return reader;
+                                    });
+    test::expr_index::InstallIndex(
+        *dynamic_cast<ChunkedSegmentSealedImpl*>(segment.get()),
+        FieldId(101),
+        DataType::JSON,
+        std::move(opened));
+    opens = 0;
+    CheckReference();
+    EXPECT_EQ(opens, 0);
+}
+
+TEST_F(JsonGrepTest, PointerTokensAndObjectKeys) {
+    Growing({R"({"events":[{"msg":"hit"}]})",
+             R"({"0":"hit","01":"hit","-":"hit"})",
+             R"(["hit","hit"])",
+             R"({"a/b":{"~events":[{"msg":"hit"}]}})",
+             R"({"~1":"hit","/":"miss"})",
+             R"({"\u0061":"hit"})",
+             R"({"m":"first","m":"second"})",
+             R"({"":{"":"hit"}})",
+             R"({"a\/b":{"~events":[{"msg":"hit"}]}})"});
+    EXPECT_EQ(Match({0}, "/events/0/msg"), std::vector<int64_t>{0});
+    EXPECT_EQ(Match({1, 2}, "/0"), (std::vector<int64_t>{0, 1}));
+    for (auto pointer : {"/01", "/-"})
+        EXPECT_EQ(Match({1, 2}, pointer), std::vector<int64_t>{0});
+    for (auto pointer :
+         {"/+0", "/-1", "/0x", "/18446744073709551616", "/2", "/"})
+        EXPECT_TRUE(Match({2}, pointer).empty());
+    // Json::at() uses raw find_field() matching (aligned with Raw Filter),
+    // so escaped keys such as \/ or \u0061 are not unescaped during lookup.
+    EXPECT_EQ(Match({3, 8}, "/a~1b/~0events/0/msg"), std::vector<int64_t>{0});
+    EXPECT_EQ(Match({4}, "/~01"), std::vector<int64_t>{0});
+    EXPECT_TRUE(Match({5}, "/a").empty());
+    EXPECT_EQ(Match({6}, "/m", "first"), std::vector<int64_t>{0});
+    EXPECT_TRUE(Match({6}, "/m", "second").empty());
+    EXPECT_EQ(Match({7}, "//"), std::vector<int64_t>{0});
+}
+
+TEST_F(JsonGrepTest, NullEmptyAndWrongTypes) {
+    Growing({"null",
+             "",
+             R"({"m":""})",
+             R"({"m":null})",
+             R"({"m":123})",
+             R"({"m":true})",
+             R"({"m":{}})",
+             R"({"m":[]})",
+             "{}",
+             R"({"m":"hit"})",
+             R"("hit")",
+             "123",
+             "false"},
+            9);
+    EXPECT_EQ(Match({0, 1, 9}, "", "null"), std::vector<int64_t>{0});
+    EXPECT_TRUE(Match({0, 1, 9}, "", "^$").empty());
+    for (auto pattern : {"^$", "", "^.*$"})
+        EXPECT_TRUE(
+            Match({0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}, "/m", pattern)
+                .empty());
+    EXPECT_TRUE(Match({2, 3, 4, 5, 6, 7}, "/m/x", ".*").empty());
+
+    // Like empty VARCHAR, empty input has no lines but consumes one scan row.
+    Growing({"", R"({"m":""})", R"({"m":"hit"})"});
+    options.batch_size = 1;
+    options.max_scan_rows = 1;
+    EXPECT_TRUE(Match({0, 2}, "").empty());
+    EXPECT_TRUE(Match({1, 2}, "/m").empty());
+    EXPECT_EQ(Match({0, 2}, "/m"), std::vector<int64_t>{1});
+}
+
+TEST_F(JsonGrepTest, DecodedByteCoordinates) {
+    Growing({"{\r\n  \"m\": \"\\u4e2d文\\u0000hit\\r\\nhit\"\r\n}"});
+    ASSERT_EQ(Match({0}, "/m"), std::vector<int64_t>{0});
+    EXPECT_EQ(
+        details.at(0),
+        nlohmann::json::parse(
+            R"({"items":[{"type":"match","line_number":1,"absolute_offset":0,"starts":[7],"ends":[10],"text":"中文\u0000hit\r\n"},{"type":"match","line_number":2,"absolute_offset":12,"starts":[0],"ends":[3],"text":"hit"}]})"));
+    ASSERT_EQ(Match({0}, ""), std::vector<int64_t>{0});
+    EXPECT_EQ(details.at(0)["items"][0]["line_number"], 2);
+    EXPECT_EQ(details.at(0)["items"][0]["absolute_offset"], 3);
+}
+
+TEST_F(JsonGrepTest, SelectionAndScanThreshold) {
+    Growing({"{}",
+             R"({"m":"hit"})",
+             R"({"m":"hit"})",
+             R"({"m":"hit"})",
+             R"({"m":123})"},
+            2);
+    EXPECT_EQ(Match({3, 0, 3, 1}, "/m"), (std::vector<int64_t>{0, 2, 3}));
+    element_counts = {1, 10, 3, 1};
+    options.limit = 4;
+    EXPECT_EQ(Match({3, 0, 3, 1}, "/m"), (std::vector<int64_t>{0, 2}));
+    element_counts.clear();
+    options.batch_size = 1;
+    options.max_scan_rows = 1;
+    EXPECT_EQ(Match({2, 0, 4, 1, 3}, "/m"), std::vector<int64_t>{3});
+}
+
+TEST_F(JsonGrepTest, GrowingStopsAtBlockAndChecksLookahead) {
+    Growing(Rows(128, reference));
+    options.max_scan_rows = 1;
+    for (auto pointer : {"", "/message"}) {
+        EXPECT_EQ(Match({63, 64, 0}, pointer, "error"),
+                  std::vector<int64_t>{0});
+        Match({63, 128}, pointer, "error", UnexpectedError);
+        EXPECT_EQ(Match({63, 64, 128}, pointer, "error"),
+                  std::vector<int64_t>{0});
+    }
+}
+
+TEST_F(JsonGrepTest, ArenaGrowthAndOversizedRow) {
+    const auto large =
+        R"({"m":")" + std::string(4 * 1024 * 1024, 'x') + R"(hit"})";
+    Growing({R"({"m":"hit"})", large, R"({"m":"hit again"})"});
+    options.result_mode = 1;
+    options.max_scan_rows = 1;
+    EXPECT_EQ(Match({1, 0}, "/m"), std::vector<int64_t>{0});
+    EXPECT_EQ(Match({0, 1, 2}, "/m"), (std::vector<int64_t>{0, 1}));
+    options.max_scan_rows = 0;
+    EXPECT_EQ(Match({1, 0, 1, 2}, "/m"), (std::vector<int64_t>{0, 1, 2, 3}));
+}
+
+TEST_F(JsonGrepTest, TraversalErrorsAndUnvisitedSiblings) {
+    Growing({R"({"message":"\z"})",
+             R"({"message":"\uD800"})",
+             R"({"message":"a)",
+             R"({"message":"hit","bad":tru})",
+             R"({"\uD800":"hit"})",
+             R"({"\z":"hit"})",
+             R"({"message":[1 2]})",
+             std::string("{\"message\":\"") + char(0xff) + "\"}"});
+    options.batch_size = 1;
+    for (auto row : {0, 1, 2, 7})
+        Match({3, row}, "/message", "hit", DataFormatBroken);
+    Match({6}, "/message/1", "hit", DataFormatBroken);
+    // Skipped keys are compared raw by find_field(), so their escapes stay unparsed.
+    EXPECT_TRUE(Match({4, 5}, "/message", "hit").empty());
+    EXPECT_EQ(Match({3}, "/message"), std::vector<int64_t>{0});
+    EXPECT_EQ(Match({0}, "", "message"), std::vector<int64_t>{0});
+}
+
+TEST_F(JsonGrepTest, EscapedOutputBudget) {
+    Growing({R"({"m":"hit"})",
+             nlohmann::json{{"m", std::string(1024, '\\') + "hit"}}.dump()});
+    options.batch_size = 1;
+    options.max_result_bytes = 1800;
+    Match({0, 1}, "/m", "hit", InvalidParameter);
+}
+
+TEST_F(JsonGrepTest, SparseCancellation) {
+    Growing({"{}"});
+    folly::CancellationSource source;
+    options.batch_size = 65536;
+    int batches = 0;
+    auto previous = grep::SetSegmentGrepBatchObserverForTesting([&] {
+        if (++batches == 2)
+            source.requestCancellation();
+    });
+    auto restore = folly::makeGuard([&] {
+        grep::SetSegmentGrepBatchObserverForTesting(std::move(previous));
+    });
+    Match(std::vector<int64_t>(200000, 0),
+          "/missing",
+          "hit",
+          FollyCancel,
+          &source);
+    EXPECT_EQ(batches, 2);
+}
+
+// Expose an evolved read schema while the physical snapshot still contains
+// only the original PK. Reopen itself installs default-filled columns.
+class LegacyJsonSegment : public ChunkedSegmentSealedImpl {
+ public:
+    using ChunkedSegmentSealedImpl::ChunkedSegmentSealedImpl;
+    SchemaPtr read_schema;
+    SchemaPtr
+    get_schema_snapshot() const override {
+        return read_schema ? read_schema
+                           : ChunkedSegmentSealedImpl::get_schema_snapshot();
+    }
+};
+
+TEST_F(JsonGrepTest, SchemaEvolution) {
+    auto legacy = std::make_unique<LegacyJsonSegment>(
+        original, empty_index_meta, SegcoreConfig::default_config(), 710203);
+    auto* sealed = legacy.get();
+    ASSERT_NO_FATAL_FAILURE(LoadLegacySegment(original, std::move(legacy)));
+    sealed->read_schema = schema;
+    for (bool reopened : {false, true}) {
+        if (reopened) {
+            sealed->read_schema.reset();
+            sealed->Reopen(schema);
+        }
+        for (int id : {101, 102}) {
+            options.field_id = id;
+            EXPECT_EQ(sealed->CaptureReadSnapshot()->GetColumn(FieldId(id)) !=
+                          nullptr,
+                      reopened);
+            EXPECT_TRUE(Match({0, 1}, "/message", ".*").empty());
+            if (id == 101)
+                EXPECT_TRUE(Match({0, 1}, "", ".*").empty());
+            else
+                EXPECT_EQ(Match({0, 1}, "", R"(\{\})"),
+                          (std::vector<int64_t>{0, 1}));
+        }
+    }
+}
+
+TEST_P(GrepScanTest, DefaultFilledTextWithoutLobPath) {
+    if (std::get<0>(GetParam()) || std::get<1>(GetParam()) != DataType::TEXT)
+        GTEST_SKIP() << "sealed TEXT only";
+
+    // A pre-TEXT segment has no manifest or TEXT binlog. Schema evolution
+    // must fill the new column with NULLs without requiring a LOB directory.
+    auto old_schema = std::make_shared<Schema>();
+    old_schema->AddField(FieldMeta((*schema)[FieldId(100)]));
+    old_schema->set_primary_field_id(FieldId(100));
+    ASSERT_NO_FATAL_FAILURE(LoadLegacySegment(old_schema));
+    auto* sealed = dynamic_cast<ChunkedSegmentSealedImpl*>(segment.get());
+    sealed->Reopen(schema);
+    const auto state = sealed->ToPublishedState(sealed->CaptureReadSnapshot());
+    ASSERT_FALSE(state->load_info->HasManifestPath());
+    ASSERT_EQ(state->runtime->text_lob_paths.count(FieldId(101)), 0);
+    ASSERT_TRUE(sealed->HasFieldData(FieldId(101)));
+
+    const int64_t offsets[] = {0, 1, 2, 3};
+    ChunkedSegmentSealedImpl::TextReadWindow window{4};
+    auto batch = sealed
+                     ->bulk_subscript_text_views_async_from_state(
+                         state, nullptr, FieldId(101), offsets, 4, &window)
+                     .get();
+    EXPECT_EQ(batch.validity, (std::vector<uint8_t>{0, 0, 0, 0}));
+    EXPECT_EQ(batch.payload.values.size(), 4);
+    EXPECT_EQ(window.rows_read, 4);
+    EXPECT_EQ(window.lob_rows_read, 0);
+
+    options.batch_size = 2;
+    auto result = Scan({0, 1, 2, 3}, ".*");
+    ASSERT_NE(result, nullptr);
+    EXPECT_EQ(result->num_rows(), 0);
+}
+
+TEST_P(GrepScanTest, LobReferenceWithoutLobPathStillFails) {
+    if (std::get<0>(GetParam()) || std::get<1>(GetParam()) != DataType::TEXT)
+        GTEST_SKIP() << "sealed TEXT only";
+
+    const uint8_t uuid[16] = {};
+    const auto ref = milvus_storage::lob_column::EncodeLOBReference(uuid, 0);
+    auto data = text_test::DataGen(schema, 1);
+    data.raw_->mutable_fields_data(1)
+        ->mutable_scalars()
+        ->mutable_string_data()
+        ->set_data(
+            0,
+            std::string(reinterpret_cast<const char*>(ref.data()), ref.size()));
+    segment.reset();
+    binlogs = data.binlogs;
+    segment = text_test::CreateSealedWithFieldDataLoaded(schema, data);
+    const auto state = ChunkedSegmentSealedImpl::ToPublishedState(
+        segment->CaptureReadSnapshot());
+    ASSERT_EQ(state->runtime->text_lob_paths.count(FieldId(101)), 0);
+    Scan({0},
+         "timeout",
+         ErrorCode::UnexpectedError,
+         nullptr,
+         {"TEXT field 101 has no LOB path"});
+}
+
+TEST_P(GrepScanTest, AllInlineTextViewsAreZeroCopyAndOutliveOffsets) {
+    if (std::get<0>(GetParam()) || std::get<1>(GetParam()) != DataType::TEXT)
+        GTEST_SKIP() << "sealed TEXT only";
+
+    const std::vector<std::string> texts = {
+        "inline row 0 timeout",
+        "",
+        "inline row 2 quiet",
+        "inline row 3 timeout",
+    };
+    const std::vector<bool> validity = {true, true, false, true};
+    ASSERT_NO_FATAL_FAILURE(LoadLobText(texts, validity));
+
+    auto cached = GetGlobalTextColumnCache().GetOrCreateReader(
+        lob_files->Path() + "/lobs",
+        std::make_shared<arrow::fs::LocalFileSystem>(),
+        std::make_shared<const milvus_storage::api::Properties>());
+    auto original = cached->reader;
+    auto observed = std::make_shared<LookaheadLobReader>(original);
+    observed->Release();
+    cached->reader = observed;
+    auto restore =
+        folly::makeGuard([&] { cached->reader = std::move(original); });
+
+    auto* sealed = dynamic_cast<ChunkedSegmentSealedImpl*>(segment.get());
+    const auto state = sealed->ToPublishedState(sealed->CaptureReadSnapshot());
+    TextReadBatch views;
+    ChunkedSegmentSealedImpl::TextReadWindow window{4};
+    {
+        auto offsets = std::make_unique<std::vector<int64_t>>(
+            std::initializer_list<int64_t>{3, 1, 2, 0});
+        views = sealed
+                    ->bulk_subscript_text_views_async_from_state(
+                        state,
+                        nullptr,
+                        FieldId(101),
+                        offsets->data(),
+                        static_cast<int64_t>(offsets->size()),
+                        &window)
+                    .get();
+    }
+    EXPECT_EQ(observed->calls, 0);
+    EXPECT_EQ(window.rows_read, 4);
+    EXPECT_EQ(window.lob_rows_read, 0);
+    ASSERT_EQ(views.payload.values.size(), 4);
+    EXPECT_EQ(views.payload.owners.size(), 1);
+    EXPECT_EQ(views.payload.values[0], texts[3]);
+    EXPECT_EQ(views.payload.values[1], texts[1]);
+    EXPECT_FALSE(views.validity[2]);
+    EXPECT_EQ(views.payload.values[3], texts[0]);
+
+    options.batch_size = 1;
+    options.limit = 1;
+    auto limited = Scan({0, 1, 2, 3});
+    ASSERT_NE(limited, nullptr);
+    ASSERT_EQ(limited->num_rows(), 1);
+    EXPECT_EQ(observed->calls, 0);
+}
+
+TEST_P(GrepScanTest, NgramMaterializationPreservesPositionsAcrossGaps) {
+    if (std::get<0>(GetParam()) || std::get<1>(GetParam()) != DataType::TEXT)
+        GTEST_SKIP() << "sealed TEXT only";
+
+    std::vector<std::string> texts(96, std::string(80, 'x') + " quiet");
+    // False positives precede matches separated by rejected input ranges.
+    for (int i = 0; i < 16; ++i)
+        texts[i] = "end " + std::string(80, 'x') + " timeout";
+    for (auto i : {0, 32, 64})
+        texts[i] = "timeout " + std::string(80, 'x') + " end";
+    const std::vector<bool> valid(texts.size(), true);
+    LoadLobText(texts, valid);
+    auto probe = AttachNgram(texts, valid);
+    options.batch_size = 16;
+    options.limit = 3;
+    std::vector<int64_t> offsets(texts.size());
+    std::iota(offsets.begin(), offsets.end(), 0);
+    auto result = Scan(offsets, "timeout.*end");
+    ASSERT_NE(result, nullptr);
+    ASSERT_EQ(result->num_rows(), 3);
+    EXPECT_EQ(probe->queries, 1);
+    auto positions =
+        std::static_pointer_cast<arrow::Int64Array>(result->column(0));
+    EXPECT_EQ(positions->Value(0), 0);
+    EXPECT_EQ(positions->Value(1), 32);
+    EXPECT_EQ(positions->Value(2), 64);
+}
+
+TEST_P(GrepScanTest, SmallNgramLimitUsesRegularReadBatches) {
+    if (std::get<0>(GetParam()) || std::get<1>(GetParam()) != DataType::TEXT)
+        GTEST_SKIP() << "sealed TEXT only";
+
+    for (int mode : {0, 1, 2}) {
+        SCOPED_TRACE(mode);  // dense LOB, sparse NGRAM, inline prefix
+        std::vector<std::string> texts(96, std::string(80, 'x') + " timeout");
+        if (mode == 1) {
+            for (int i = 0; i < 96; ++i)
+                if (i % 4 != 0)
+                    texts[i] = std::string(80, 'x') + " quiet";
+        } else if (mode == 2) {
+            for (int i = 0; i < 3; ++i) texts[i] = "timeout";
+        }
+        const std::vector<bool> valid(texts.size(), true);
+        LoadLobText(texts, valid);
+        auto probe = AttachNgram(texts, valid);
+        auto cached = GetGlobalTextColumnCache().GetOrCreateReader(
+            lob_files->Path() + "/lobs",
+            std::make_shared<arrow::fs::LocalFileSystem>(),
+            std::make_shared<const milvus_storage::api::Properties>());
+        auto original = cached->reader;
+        auto observed = std::make_shared<LookaheadLobReader>(original);
+        observed->Release();
+        cached->reader = observed;
+        auto restore =
+            folly::makeGuard([&] { cached->reader = std::move(original); });
+        options.batch_size = 16;
+        options.limit = 3;
+        std::vector<int64_t> offsets(texts.size());
+        std::iota(offsets.begin(), offsets.end(), 0);
+        auto result = Scan(offsets);
+        ASSERT_NE(result, nullptr);
+        ASSERT_EQ(result->num_rows(), 3);
+        EXPECT_EQ(probe->queries, 1);
+        EXPECT_EQ(observed->calls, 2);
+        // Dense: two full batches. Sparse: all 24 candidates. Inline prefix:
+        // 13 LOBs in the first batch and 16 in the adaptive lookahead batch.
+        EXPECT_EQ(observed->rows.size(), mode == 0 ? 32 : mode == 1 ? 24 : 29);
+        auto positions =
+            std::static_pointer_cast<arrow::Int64Array>(result->column(0));
+        for (int i = 0; i < 3; ++i)
+            EXPECT_EQ(positions->Value(i), mode == 1 ? 4 * i : i);
+    }
+}
+
+TEST_P(GrepScanTest, SmallNgramLimitPipelinesPartialOrZeroHitBatches) {
+    if (std::get<0>(GetParam()) || std::get<1>(GetParam()) != DataType::TEXT)
+        GTEST_SKIP() << "sealed TEXT only";
+
+    for (bool partial_hit : {true, false}) {
+        SCOPED_TRACE(partial_hit);
+        std::vector<std::string> texts(
+            128, "timeout " + std::string(80, 'x') + " end");
+        // NGRAM admits these wrong-order literals; exact matching proves they miss.
+        if (partial_hit) {
+            for (int i : {2, 3})
+                texts[i] = "end " + std::string(80, 'x') + " timeout";
+        } else {
+            for (int i = 0; i < 16; ++i)
+                texts[i] = "end " + std::string(80, 'x') + " timeout";
+        }
+        const std::vector<bool> valid(texts.size(), true);
+        LoadLobText(texts, valid);
+        auto probe = AttachNgram(texts, valid);
+        auto cached = GetGlobalTextColumnCache().GetOrCreateReader(
+            lob_files->Path() + "/lobs",
+            std::make_shared<arrow::fs::LocalFileSystem>(),
+            std::make_shared<const milvus_storage::api::Properties>());
+        auto original = cached->reader;
+        auto observed = std::make_shared<LookaheadLobReader>(original);
+        observed->Release();
+        cached->reader = observed;
+        auto restore =
+            folly::makeGuard([&] { cached->reader = std::move(original); });
+        options.batch_size = 16;
+        options.limit = 4;
+        options.max_scan_rows = 0;
+        std::vector<int64_t> offsets(texts.size());
+        std::iota(offsets.begin(), offsets.end(), 0);
+        auto result = Scan(offsets, "timeout.*end");
+        ASSERT_NE(result, nullptr);
+        ASSERT_EQ(result->num_rows(), 4);
+        EXPECT_EQ(probe->queries, 1);
+        // A partial-hit first batch fills the quota; its lookahead is drained.
+        // A zero-hit first batch expands lookahead to five batches.
+        EXPECT_EQ(observed->calls, partial_hit ? 2 : 7);
+        EXPECT_EQ(observed->rows.size(), partial_hit ? 2 * 16 : 7 * 16);
+        auto positions =
+            std::static_pointer_cast<arrow::Int64Array>(result->column(0));
+        if (partial_hit) {
+            EXPECT_EQ(positions->Value(0), 0);
+            EXPECT_EQ(positions->Value(1), 1);
+            EXPECT_EQ(positions->Value(2), 4);
+            EXPECT_EQ(positions->Value(3), 5);
+        } else {
+            for (int i = 0; i < 4; ++i) EXPECT_EQ(positions->Value(i), 16 + i);
+            const auto calls_before = observed->calls;
+            const auto rows_before = observed->rows.size();
+            options.max_scan_rows = 1;
+            auto stopped = Scan(offsets, "timeout.*end");
+            ASSERT_NE(stopped, nullptr);
+            EXPECT_EQ(stopped->num_rows(), 0);
+            EXPECT_EQ(observed->calls - calls_before, 1);
+            EXPECT_EQ(observed->rows.size() - rows_before, 16);
+        }
+    }
+}
+
+TEST_P(GrepScanTest, TextReadPipelineAcrossRoutesAndLimits) {
+    if (std::get<0>(GetParam()) || std::get<1>(GetParam()) != DataType::TEXT)
+        GTEST_SKIP() << "sealed TEXT only";
+
+    for (int mode : {0, 1, 2, 3, 4}) {
+        // No index; non-prunable pattern; limit == batch_size; limit > batch_size.
+        // The last mode uses NGRAM with limit < batch_size.
+        SCOPED_TRACE(mode);
+        std::vector<std::string> texts(96, std::string(80, 'x') + " timeout");
+        const std::vector<bool> valid(texts.size(), true);
+        LoadLobText(texts, valid);
+        std::shared_ptr<NgramProbe> probe;
+        if (mode != 0)
+            probe = AttachNgram(texts, valid);
+        auto cached = GetGlobalTextColumnCache().GetOrCreateReader(
+            lob_files->Path() + "/lobs",
+            std::make_shared<arrow::fs::LocalFileSystem>(),
+            std::make_shared<const milvus_storage::api::Properties>());
+        auto original = cached->reader;
+        auto observed = std::make_shared<LookaheadLobReader>(original);
+        observed->Release();
+        cached->reader = observed;
+        auto restore =
+            folly::makeGuard([&] { cached->reader = std::move(original); });
+        options.batch_size = 16;
+        options.limit = mode == 2 ? 16 : mode == 3 ? 17 : 3;
+        std::vector<int64_t> offsets(texts.size());
+        std::iota(offsets.begin(), offsets.end(), 0);
+        auto result = Scan(offsets, mode == 1 ? "^" : "timeout");
+        ASSERT_NE(result, nullptr);
+        EXPECT_EQ(result->num_rows(), options.limit);
+        EXPECT_EQ(observed->calls, mode == 3 ? 6 : 2);
+        EXPECT_EQ(observed->rows.size(), mode == 3 ? 96 : 32);
+        if (probe)
+            EXPECT_EQ(probe->queries, mode >= 2 ? 1 : 0);
+    }
+}
+
+TEST_P(GrepScanTest, SmallLimitExpandsLookaheadOnZeroMatch) {
+    if (std::get<0>(GetParam()) || std::get<1>(GetParam()) != DataType::TEXT)
+        GTEST_SKIP() << "sealed TEXT async reads";
+
+    std::vector<std::string> texts;
+    for (int i = 0; i < 12; ++i) {
+        texts.push_back(std::string(4096, 'x') +
+                        (i >= 6 ? "\ntimeout" : "\nquiet"));
+    }
+    std::vector<int64_t> offsets(texts.size());
+    std::iota(offsets.begin(), offsets.end(), 0);
+    for (bool indexed : {false, true}) {
+        SCOPED_TRACE(indexed);
+        LoadLobText(texts, std::vector<bool>(texts.size(), true));
+        if (indexed)
+            AttachNgram(texts, std::vector<bool>(texts.size(), true));
+
+        options.batch_size = 2;
+        options.limit = 2;
+        auto result = Scan(offsets);
+        ASSERT_NE(result, nullptr);
+        ASSERT_EQ(result->num_rows(), 2);
+        auto positions =
+            std::static_pointer_cast<arrow::Int64Array>(result->column(0));
+        EXPECT_EQ(positions->Value(0), 6);
+        EXPECT_EQ(positions->Value(1), 7);
+    }
 }
 
 TEST_P(GrepScanTest, FileTextFailureStillOccursDuringPrefetch) {
@@ -1803,6 +3221,20 @@ TEST_P(GrepScanTest, FileTextFailureStillOccursDuringPrefetch) {
     Scan({0, 1}, "timeout", expected_error);
     options.batch_size = 1;
     ASSERT_NE(Scan({0, 1}), nullptr);
+    AttachNgram({"timeout", "timeout"}, {true, true});
+    // The failed speculative candidate is ignored after either stopping rule,
+    // but propagates with the same code when its batch is actually needed.
+    ASSERT_NE(Scan({0, 1}), nullptr);
+    options.limit = 100;
+    options.max_scan_rows = 1;
+    ASSERT_NE(Scan({0, 1}), nullptr);
+    options.max_scan_rows = 0;
+    Scan({0, 1}, "timeout", expected_error);
+    options.batch_size = 2;
+    options.limit = 1;
+    // A bad LOB in the consumed batch fails even if an earlier inline row
+    // would satisfy the result limit. Only unconsumed batches are ignored.
+    Scan({0, 1}, "timeout", expected_error);
     // Null LOB references must not cause file reads.
     Load(stored, {true, false}, {}, false);
     options.batch_size = 2;
@@ -1933,9 +3365,175 @@ TEST_P(GrepScanTest, CancellationDuringExecution) {
     EXPECT_EQ(batches, 2);
 }
 
-TEST_P(GrepScanTest, PersistedInvalidUtf8IsSystemError) {
-    Load({std::string("\xff", 1)}, {true});
+TEST_P(GrepScanTest, OnlyReturnedDetailsRequireValidUtf8) {
+    Load({"bad\xff\ntimeout", "bad\xff timeout"}, {true, true});
+    auto normal = Scan({0});
+    ASSERT_NE(normal, nullptr);
+    ASSERT_EQ(normal->num_rows(), 1);
+    auto lines = nlohmann::json::parse(
+        std::static_pointer_cast<arrow::BinaryArray>(normal->column(1))
+            ->GetString(0))["items"];
+    ASSERT_EQ(lines.size(), 1);
+    EXPECT_EQ(lines[0]["text"], "timeout");
+    EXPECT_EQ(lines[0]["absolute_offset"], 5);
+    auto miss = Scan({0, 1}, "absent");
+    ASSERT_NE(miss, nullptr);
+    EXPECT_EQ(miss->num_rows(), 0);
+    Scan({0, 1}, "timeout", DataFormatBroken);
+    options.before_context = 1;
     Scan({0}, "timeout", DataFormatBroken);
+    for (uint32_t mode : {1u, 2u}) {
+        options.result_mode = mode;
+        auto summary = Scan({0, 1});
+        ASSERT_NE(summary, nullptr);
+        ASSERT_EQ(summary->num_rows(), 2);
+        auto values =
+            std::static_pointer_cast<arrow::BinaryArray>(summary->column(1));
+        EXPECT_EQ(values->GetString(1), mode == 1 ? R"({"count":1})" : "{}");
+    }
 }
 }  // namespace
 }  // namespace milvus::segcore
+
+namespace milvus::grep {
+TEST(GrepBatchReader, StartsCurrentAndFiveReadAheadBatchesInOrder) {
+    std::array<folly::Promise<int>, 6> promises;
+    std::promise<void> started;
+    size_t submissions = 0;
+    GrepBatchReader<int> reader(
+        [&]() -> std::optional<GrepBatchReader<int>::SubmittedBatch> {
+            if (submissions == promises.size())
+                return std::nullopt;
+            const auto index = submissions++;
+            return GrepBatchReader<int>::SubmittedBatch{
+                folly::makeSemiFuture().deferValue([&, index](folly::Unit) {
+                    auto future = promises[index].getSemiFuture();
+                    if (index == 5)
+                        started.set_value();
+                    return future;
+                }),
+                true};
+        });
+    auto next = std::async(std::launch::async, [&] { return reader.Next(); });
+    const auto status = started.get_future().wait_for(std::chrono::seconds(5));
+    for (int i = 5; i >= 0; --i) promises[i].setValue(i);
+    EXPECT_EQ(status, std::future_status::ready);
+    EXPECT_EQ(next.get(), 0);
+    for (int i = 1; i < 6; ++i) EXPECT_EQ(reader.Next(), i);
+    EXPECT_FALSE(reader.Next());
+}
+
+TEST(GrepBatchReader, CapsLookaheadAtFiveBatches) {
+    for (size_t budget : {size_t{6}, std::numeric_limits<size_t>::max()}) {
+        SCOPED_TRACE(budget);
+        int submissions = 0;
+        GrepBatchReader<int> reader(
+            [&]() -> std::optional<GrepBatchReader<int>::SubmittedBatch> {
+                if (submissions == 10)
+                    return std::nullopt;
+                return GrepBatchReader<int>::SubmittedBatch{
+                    folly::makeSemiFuture(submissions++), true};
+            });
+        EXPECT_EQ(reader.Next(budget), 0);
+        EXPECT_EQ(submissions, 6);
+        EXPECT_EQ(reader.Next(budget), 1);
+        EXPECT_EQ(submissions, 7);
+    }
+}
+
+TEST(GrepBatchReader, DefersSpeculativeFailureAndPreservesTypedErrors) {
+    for (bool consume : {false, true}) {
+        int submissions = 0;
+        GrepBatchReader<int> reader(
+            [&]() -> std::optional<GrepBatchReader<int>::SubmittedBatch> {
+                if (++submissions == 1)
+                    return GrepBatchReader<int>::SubmittedBatch{
+                        folly::makeSemiFuture(1), true};
+                throw SegcoreError(ErrorCode::StorageTransientError,
+                                   "injected timeout");
+            });
+        EXPECT_EQ(reader.Next(), 1);
+        if (consume) {
+            try {
+                reader.Next();
+                FAIL() << "expected storage failure";
+            } catch (const SegcoreError& e) {
+                EXPECT_EQ(e.get_error_code(), ErrorCode::StorageTransientError);
+            }
+        }
+        EXPECT_NO_THROW(reader.Close());
+        EXPECT_FALSE(reader.Next());
+    }
+}
+
+TEST(GrepBatchReader, CloseDrainsOutstandingRead) {
+    folly::Promise<int> pending;
+    int submissions = 0;
+    GrepBatchReader<int> reader(
+        [&]() -> std::optional<GrepBatchReader<int>::SubmittedBatch> {
+            if (submissions == 2)
+                return std::nullopt;
+            if (++submissions == 1)
+                return GrepBatchReader<int>::SubmittedBatch{
+                    folly::makeSemiFuture(1), true};
+            return GrepBatchReader<int>::SubmittedBatch{pending.getSemiFuture(),
+                                                        true};
+        });
+    EXPECT_EQ(reader.Next(), 1);
+    std::promise<void> entering;
+    auto close = std::async(std::launch::async, [&] {
+        entering.set_value();
+        reader.Close();
+    });
+    entering.get_future().wait();
+    EXPECT_EQ(close.wait_for(std::chrono::milliseconds(20)),
+              std::future_status::timeout);
+    pending.setException(
+        SegcoreError(ErrorCode::FollyCancel, "injected cancel"));
+    close.get();
+    EXPECT_FALSE(reader.Next());
+    EXPECT_EQ(submissions, 2);
+}
+
+TEST(GrepBatchReader, StopsLookaheadWhenBatchDisallowsMore) {
+    int submissions = 0;
+    GrepBatchReader<int> reader(
+        [&]() -> std::optional<GrepBatchReader<int>::SubmittedBatch> {
+            if (submissions == 3)
+                return std::nullopt;
+            const int value = submissions++;
+            return GrepBatchReader<int>::SubmittedBatch{
+                folly::makeSemiFuture(value), false};
+        });
+    EXPECT_EQ(reader.Next(), 0);
+    EXPECT_EQ(submissions, 1);
+    EXPECT_EQ(reader.Next(), 1);
+    EXPECT_EQ(submissions, 2);
+    EXPECT_EQ(reader.Next(), 2);
+    EXPECT_EQ(submissions, 3);
+    EXPECT_FALSE(reader.Next());
+}
+
+TEST(GrepBatchReader, RespectsDynamicPrefetchBudget) {
+    int submissions = 0;
+    GrepBatchReader<int> reader(
+        [&]() -> std::optional<GrepBatchReader<int>::SubmittedBatch> {
+            if (submissions == 6)
+                return std::nullopt;
+            const int value = submissions++;
+            return GrepBatchReader<int>::SubmittedBatch{
+                folly::makeSemiFuture(value), true};
+        });
+    EXPECT_EQ(reader.Next(1), 0);
+    EXPECT_EQ(submissions, 2);
+    EXPECT_EQ(reader.Next(0), 1);
+    EXPECT_EQ(submissions, 2);
+    EXPECT_EQ(reader.Next(0), 2);
+    EXPECT_EQ(submissions, 3);
+    EXPECT_EQ(reader.Next(5), 3);
+    EXPECT_EQ(submissions, 6);
+    EXPECT_EQ(reader.Next(), 4);
+    EXPECT_EQ(reader.Next(), 5);
+    EXPECT_FALSE(reader.Next());
+}
+}  // namespace milvus::grep

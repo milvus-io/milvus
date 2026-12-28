@@ -61,7 +61,7 @@ func newMinioObjectStorageWithConfig(ctx context.Context, c *objectstorage.Confi
 
 func (minioObjectStorage *MinioObjectStorage) GetObject(ctx context.Context, bucketName, objectName string, offset int64, size int64) (FileReader, error) {
 	opts := minio.GetObjectOptions{}
-	if offset > 0 {
+	if offset > 0 || size > 0 {
 		end := int64(0)
 		if size > 0 {
 			end = offset + size - 1

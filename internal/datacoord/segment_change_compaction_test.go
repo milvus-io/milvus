@@ -74,7 +74,7 @@ func seedMixProducerWithTransformStarts(t *testing.T, starts map[string]uint64) 
 		})))
 	}
 	m.SetSegmentsCompacting(t.Context(), []int64{2001, 2002}, true)
-	manager := dataview.NewManager(m.Catalog.(dataview.Catalog), nil)
+	manager := dataview.NewManager(m.Catalog, nil)
 	m.DataViewManager = manager
 	_, err = manager.OnCreateCollection(t.Context(), dataview.CreateCollectionDataViewEvent{CollectionID: 10, VChannels: []string{"ch-1"}, TransformStarts: starts})
 	require.NoError(t, err)
@@ -254,24 +254,28 @@ func TestSegmentChangeMixTaskRecoveryAndFlagOff(t *testing.T) {
 }
 
 type segmentChangeProducerCatalog struct {
-	metastore.DataCoordCatalog
+	metastore.GenericCatalog
 	beforeRetry func()
 	writes      int
 }
 
 func (c *segmentChangeProducerCatalog) Update(ctx context.Context, actions ...metastore.UpdateAction) error {
+	if metastore.Writes(actions, metastore.CompactionTaskType) {
+		// compaction task saves are not the composite writes under test
+		return c.GenericCatalog.Update(ctx, actions...)
+	}
 	c.writes++
 	if c.writes == 1 {
 		c.beforeRetry()
 		return merr.WrapErrServiceUnavailableMsg("injected producer catalog failure")
 	}
-	return c.DataCoordCatalog.Update(ctx, actions...)
+	return c.GenericCatalog.Update(ctx, actions...)
 }
 
 func TestSegmentChangeMixProducerFailureAndReadiness(t *testing.T) {
 	setSegmentChangeTestParam(t, &Params.DataCoordCfg.SegmentChangeEnabled, "true")
 	m, task, result := seedMixProducer(t)
-	catalog := &segmentChangeProducerCatalog{DataCoordCatalog: m.Catalog, beforeRetry: func() {
+	catalog := &segmentChangeProducerCatalog{GenericCatalog: m.Catalog, beforeRetry: func() {
 		// The composite retry holds segMu; inspect the in-memory store directly.
 		require.Nil(t, m.Segments.GetSegment(1001))
 		require.Nil(t, m.SegmentChangeGroupLockedForTest(5000))

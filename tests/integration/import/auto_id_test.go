@@ -32,7 +32,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
-	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/tests/integration"
 )
 
@@ -172,12 +171,6 @@ func (s *importTestBase) runTestAutoID() {
 }
 
 func (s *BulkInsertSuite) TestAutoID() {
-	// make buffer size small to trigger multiple sync
-	revertGuard := s.Cluster.MustModifyMilvusConfig(map[string]string{
-		paramtable.Get().DataNodeCfg.ImportBaseBufferSize.Key: "0.000001",
-	})
-	defer revertGuard()
-
 	s.pkType = schemapb.DataType_Int64
 	s.runTestAutoID()
 

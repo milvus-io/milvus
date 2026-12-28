@@ -6,6 +6,7 @@ import (
 	balancercache "github.com/milvus-io/milvus/internal/views/coord/balancer/cache"
 	"github.com/milvus-io/milvus/internal/views/coord/coordview"
 	"github.com/milvus-io/milvus/internal/views/coord/loadmgr"
+	"github.com/milvus-io/milvus/internal/views/coord/resourcewatermark"
 	"github.com/milvus-io/milvus/internal/views/coord/viewfeedback"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 )
@@ -33,6 +34,8 @@ type planningContext struct {
 	deferOptimization   bool // Target loads are still converging after a topology change.
 	changedLayouts      []int64
 	boundedBatch        bool // Controller routes layout-discovered siblings through the same priority queue.
+	resourceWatermarks  resourcewatermark.Reader
+	resourceSamples     map[int64]resourcewatermark.Sample
 	feedback            ViewFeedbackReader
 	preparationFeedback *viewfeedback.PlanningSnapshot
 	priorityNow         time.Time
@@ -154,6 +157,17 @@ func (p *planningContext) DataVersionForCollection(id int64) (qviews.DataVersion
 		return collection.DataView().DataVersion, true
 	}
 	return qviews.DataVersion{}, false
+}
+
+func (p *planningContext) MinimumHandoffDataVersionForCollection(id int64) qviews.DataVersion {
+	if p.recovery != nil && p.recovery.collectionID == id {
+		return p.recovery.minimumHandoffDataVersion
+	}
+	if collection := p.GetCollection(id); collection != nil && collection.DataView() != nil {
+		data := collection.DataView()
+		return qviews.EffectiveHandoffMinimum(data.DataVersion, data.MinimumHandoffDataVersion)
+	}
+	return qviews.DataVersion{}
 }
 
 func (p *planningContext) GetShardStats(id qviews.ShardID) *coordview.ShardStats {

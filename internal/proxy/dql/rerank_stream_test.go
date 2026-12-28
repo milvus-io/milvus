@@ -176,7 +176,7 @@ func TestRerankStreamingMatchesBatch(t *testing.T) {
 							}}}
 						}
 						// Worker results below are already reranked. Native worker execution is
-						// covered by TestWorkerRerankStreamingMatchesBatch in querynodev2/tasks.
+						// covered by TestWorkerRerankStreamingMatchesBatch in views/execution.
 						for _, stage := range tc.workerStages {
 							task.request.FunctionChains = append(task.request.FunctionChains, &schemapb.FunctionChain{
 								Stage: stage, Ops: []*schemapb.FunctionChainOp{mapOp("$score", "num_combine", columnArg("$score"), columnArg("rank"))},
@@ -236,7 +236,11 @@ func TestRerankStreamingMatchesBatch(t *testing.T) {
 							for worker := 0; worker < 2; worker++ {
 								result := &internalpb.SearchResults{Status: merr.Success(), MetricType: metric, NumQueries: 2, TopK: 4, ResultData: proto.Clone(data).(*schemapb.SearchResultData)}
 								batchWorkers = append(batchWorkers, proto.Clone(result).(*internalpb.SearchResults))
-								chunks, err := searchreducestream.SplitSearchResult(result, chunkBytes)
+								var chunks []*internalpb.SearchResults
+								err := searchreducestream.SplitSearchResult(result, chunkBytes, func(chunk *internalpb.SearchResults) error {
+									chunks = append(chunks, chunk)
+									return nil
+								})
 								require.NoError(t, err)
 								leaf := &fakeLegacySearchStream{}
 								for _, chunk := range chunks {

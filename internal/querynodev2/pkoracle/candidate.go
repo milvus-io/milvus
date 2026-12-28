@@ -25,15 +25,13 @@ import (
 //
 // Core methods (all implementers must provide meaningful logic):
 //
-//	MayPkExist, BatchPkExist, ID, Partition, Type, PkCandidateExist
+//	BatchPkExist, ID, Partition, Type, PkCandidateExist
 //
 // Resource lifecycle methods (no-op is a valid implementation for candidates
 // that don't track resources, e.g. ExternalSegmentCandidate, candidateKey):
 //
-//	UpdatePkCandidate, Stats, Charge, Refund
+//	Stats, Charge, Refund
 type Candidate interface {
-	// MayPkExist checks whether primary key could exists in this candidate.
-	MayPkExist(lc *storage.LocationsCache) bool
 	BatchPkExist(lc *storage.BatchLocationsCache) []bool
 
 	ID() int64
@@ -41,15 +39,10 @@ type Candidate interface {
 	Type() commonpb.SegmentState
 
 	// PkCandidateExist reports whether the candidate has been initialized with PK data.
-	// This is a precondition for MayPkExist / BatchPkExist calls.
+	// This is a precondition for BatchPkExist calls.
 	// BloomFilterSet: true when bloom filter data has been loaded.
 	// ExternalSegmentCandidate: always true (deterministic PK-to-segment mapping).
 	PkCandidateExist() bool
-
-	// UpdatePkCandidate feeds new primary keys into the candidate.
-	// BloomFilterSet: updates the bloom filter with the provided keys.
-	// ExternalSegmentCandidate: no-op (virtual PKs are deterministic).
-	UpdatePkCandidate(pks []storage.PrimaryKey)
 
 	// Stats returns PK statistics (min/max PK) if available, nil otherwise.
 	Stats() *storage.PkStatistics

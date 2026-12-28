@@ -1,11 +1,11 @@
 #pragma once
 
-#include <assert.h>
-#include <memory>
 #include <string>
+#include <utility>
 
 #include "tantivy-binding.h"
-#include "rust-binding.h"
+#include "rust-array.h"
+#include "tantivy-error.h"
 
 namespace milvus::tantivy {
 
@@ -14,15 +14,16 @@ struct TokenStream {
  public:
     NO_COPY_OR_ASSIGN(TokenStream);
 
-    TokenStream(void* ptr, std::shared_ptr<std::string> text)
-        : ptr_(ptr), text_(text) {
-        assert(ptr != nullptr);
+    TokenStream(void* tokenizer, std::string&& text) : text_(std::move(text)) {
+        auto res = RustResultWrapper(
+            tantivy_create_token_stream(tokenizer, text_.data(), text_.size()));
+        AssertTantivyOk(
+            res, "Token stream creation failed: {}", res.result_->error);
+        ptr_ = res.result_->value.ptr._0;
     }
 
     ~TokenStream() {
-        if (ptr_ != nullptr) {
-            tantivy_free_token_stream(ptr_);
-        }
+        tantivy_free_token_stream(ptr_);
     }
 
  public:
@@ -33,25 +34,18 @@ struct TokenStream {
 
     std::string
     get_token() {
-        auto token = tantivy_token_stream_get_token(ptr_);
-        std::string s(token);
-        free_rust_string(token);
-        return s;
+        const auto token = get_token_view();
+        return std::string(token.token, token.token_len);
     }
 
     TantivyToken
-    get_detailed_token() {
-        return tantivy_token_stream_get_detailed_token(ptr_);
+    get_token_view() {
+        return tantivy_token_stream_get_token_view(ptr_);
     }
 
-    // Note: the returned token must be freed by calling `free_rust_string`.
-    const char*
-    get_token_no_copy() {
-        return tantivy_token_stream_get_token(ptr_);
-    }
-
- public:
+ private:
+    // The Rust stream borrows these bytes until its destructor runs.
+    const std::string text_;
     void* ptr_;
-    std::shared_ptr<std::string> text_;
 };
 }  // namespace milvus::tantivy

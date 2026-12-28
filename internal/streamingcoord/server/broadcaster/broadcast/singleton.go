@@ -5,6 +5,7 @@ import (
 
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/balancer/balance"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster"
+	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/syncutil"
@@ -52,7 +53,12 @@ func StartUnreplicableBroadcastWithResourceKeys(ctx context.Context, resourceKey
 	if err != nil {
 		return nil, err
 	}
-	return broadcaster.WithUnreplicableResourceKeys(ctx, resourceKeys...)
+	api, err := broadcaster.WithUnreplicableResourceKeys(ctx, resourceKeys...)
+	// No task has been submitted yet, so even callers without an idempotency key can retry.
+	if err != nil && status.AsStreamingError(err).IsOnShutdown() {
+		return nil, merr.WrapErrServiceUnavailableErr(err, "failed to start local broadcast")
+	}
+	return api, err
 }
 
 // StartBroadcastWithSecondaryClusterResourceKey starts a broadcast with exclusive cluster resource key
@@ -64,6 +70,19 @@ func StartBroadcastWithSecondaryClusterResourceKey(ctx context.Context) (broadca
 		return nil, err
 	}
 	return broadcaster.WithSecondaryClusterResourceKey(ctx)
+}
+
+// HasPendingBroadcast returns false before the broadcaster is registered.
+func HasPendingBroadcast(collectionID int64, msgTypes ...message.MessageType) bool {
+	return singleton.Ready() && singleton.Get().HasPendingBroadcast(collectionID, msgTypes...)
+}
+
+// PendingCommitImportAckTimeTick returns zero until the broadcaster is registered.
+func PendingCommitImportAckTimeTick(collectionID, jobID int64, vchannel string) uint64 {
+	if !singleton.Ready() {
+		return 0
+	}
+	return singleton.Get().PendingCommitImportAckTimeTick(collectionID, jobID, vchannel)
 }
 
 // GetPendingSchemaFileResources returns pending schema file resource IDs
@@ -90,4 +109,13 @@ func Release() {
 		return
 	}
 	singleton.Get().Close()
+}
+
+// AttachDataViews restores broadcast references before DataCoord starts GC.
+func AttachDataViews(ctx context.Context, source broadcaster.DataViewSource) error {
+	b, err := GetWithContext(ctx)
+	if err != nil {
+		return err
+	}
+	return b.AttachDataViews(ctx, source)
 }

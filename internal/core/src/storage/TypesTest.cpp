@@ -16,6 +16,7 @@
 
 #include <gtest/gtest.h>
 
+#include "pb/index_coord.pb.h"
 #include "storage/Types.h"
 
 namespace milvus::storage {

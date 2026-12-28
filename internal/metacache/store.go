@@ -61,8 +61,8 @@ import (
 type CollectionInfo struct {
 	ID     int64
 	Schema *schemapb.CollectionSchema
-	// State is Created or Dropping. A Dropping collection stays visible
-	// until RootCoord removes it.
+	// State distinguishes live collections, both unavailable restore states
+	// and tombstones awaiting removal.
 	State etcdpb.CollectionState
 	// Partitions lists Created partitions only; DroppingPartitions lists
 	// the ones dropped but not yet removed.
@@ -74,6 +74,8 @@ type CollectionInfo struct {
 	// partition may share it with a Dropping one; the live one wins.
 	PartitionIDsByName map[string]int64
 	VChannelNames      []string
+	// LastTruncateTimeTicks holds the most recent completed local cut per shard.
+	LastTruncateTimeTicks map[string]uint64
 	// Properties holds the collection properties in RootCoord's order,
 	// as describe reports them.
 	Properties     []*commonpb.KeyValuePair
@@ -95,9 +97,23 @@ type DatabaseInfo struct {
 	Properties []*commonpb.KeyValuePair
 }
 
-// IsCreated reports whether the collection is live, i.e. not being dropped.
+// IsCreated reports whether the collection is publicly visible.
 func (c *CollectionInfo) IsCreated() bool {
 	return c != nil && c.State == etcdpb.CollectionState_CollectionCreated
+}
+
+func (c *CollectionInfo) IsRestoring() bool {
+	return c != nil && c.State == etcdpb.CollectionState_CollectionRestoring
+}
+
+func (c *CollectionInfo) IsRestoreFailed() bool {
+	return c != nil && c.State == etcdpb.CollectionState_CollectionRestoreFailed
+}
+
+// IsDropped is the GC predicate for an authoritative collection view.
+// An unpublished restore still owns its checkpoints and local data.
+func (c *CollectionInfo) IsDropped() bool {
+	return c == nil || c.State == etcdpb.CollectionState_CollectionDropping || c.State == etcdpb.CollectionState_CollectionDropped
 }
 
 // LivePartitionID returns the ID of the Created partition named name. It
@@ -125,6 +141,7 @@ type MetaView interface {
 	GetSegment(segmentID int64) (*datapb.SegmentInfo, bool)
 	GetSegmentsByIDs(segmentIDs []int64) map[int64]*datapb.SegmentInfo
 	GetAllSegments() map[int64]*datapb.SegmentInfo
+	RangeAllSegments(fn func(*datapb.SegmentInfo) bool)
 	GetSegments(collectionID int64) map[int64]*datapb.SegmentInfo
 	GetSegmentsByChannel(channel string) map[int64]*datapb.SegmentInfo
 
@@ -197,13 +214,15 @@ type MetaStore interface {
 	GcConfirm(ctx context.Context, collectionID, partitionID typeutil.UniqueID) bool
 
 	// Loading
+	StartRecoveryRead(ctx context.Context, collectionIDs []int64) *RecoveryRead
 	LoadFromCatalog(ctx context.Context, collectionIDs []int64, normalize SegmentNormalizer) error
+	LoadFromRecovery(ctx context.Context, normalize SegmentNormalizer, read *RecoveryRead) error
 }
 
 type metaStore struct {
 	// mu guards collections and checkpoints; segments has its own locking.
 	mu      sync.RWMutex
-	catalog metastore.DataCoordCatalog
+	catalog metastore.GenericCatalog
 
 	segments atomic.Pointer[segmentTable]
 
@@ -215,6 +234,10 @@ type metaStore struct {
 	// Channel checkpoints
 	checkpoints map[string]*msgpb.MsgPosition
 
+	// chunkManagerRootPath is the root that loaded segments' text index log
+	// paths are rebuilt under.
+	chunkManagerRootPath string
+
 	// prunable caches the prunable null-count fields per collection (see
 	// prunableNullCountFields).
 	prunable typeutil.ConcurrentMap[int64, *prunableEntry]
@@ -224,10 +247,23 @@ type metaStore struct {
 // given catalog.
 // Its collections come from a Collections until
 // SetCollectionSource replaces it.
-func NewMetaStore(catalog metastore.DataCoordCatalog) MetaStore {
+// MetaStoreOption configures a MetaStore.
+type MetaStoreOption func(*metaStore)
+
+// WithChunkManagerRootPath sets the root of the persistent chunk manager,
+// which the text index log paths of loaded segments are rebuilt under. It
+// must be the root the chunk manager is built with.
+func WithChunkManagerRootPath(rootPath string) MetaStoreOption {
+	return func(s *metaStore) { s.chunkManagerRootPath = rootPath }
+}
+
+func NewMetaStore(catalog metastore.GenericCatalog, opts ...MetaStoreOption) MetaStore {
 	s := &metaStore{
 		catalog:     catalog,
 		checkpoints: make(map[string]*msgpb.MsgPosition),
+	}
+	for _, opt := range opts {
+		opt(s)
 	}
 	s.segments.Store(newSegmentTable())
 	s.OnCollectionRemoved(func(collectionID int64) {
@@ -246,7 +282,7 @@ type collectionSourceBox struct {
 // This is NOT part of the MetaStore interface — only available on the
 // concrete type. Sub-metas (indexMeta, analyzeMeta, etc.) need direct
 // catalog access for their own specialized operations.
-func (s *metaStore) InternalCatalog() metastore.DataCoordCatalog {
+func (s *metaStore) InternalCatalog() metastore.GenericCatalog {
 	return s.catalog
 }
 
@@ -262,6 +298,10 @@ func (s *metaStore) GetSegmentsByIDs(segmentIDs []int64) map[int64]*datapb.Segme
 
 func (s *metaStore) GetAllSegments() map[int64]*datapb.SegmentInfo {
 	return s.segments.Load().all()
+}
+
+func (s *metaStore) RangeAllSegments(fn func(*datapb.SegmentInfo) bool) {
+	s.segments.Load().rangeAll(fn)
 }
 
 func (s *metaStore) GetSegments(collectionID int64) map[int64]*datapb.SegmentInfo {
@@ -496,7 +536,7 @@ func (s *metaStore) UpdateChannelCheckpoint(ctx context.Context, vChannel string
 	}
 	s.mu.RUnlock()
 
-	if err := s.catalog.SaveChannelCheckpoint(ctx, vChannel, pos); err != nil {
+	if err := s.catalog.Update(ctx, metastore.SaveChannelCheckpoint(vChannel, pos)); err != nil {
 		return err
 	}
 	s.mu.Lock()
@@ -516,15 +556,24 @@ func (s *metaStore) UpdateChannelCheckpoint(ctx context.Context, vChannel string
 
 func (s *metaStore) UpdateChannelCheckpoints(ctx context.Context, positions []*msgpb.MsgPosition) error {
 	s.mu.RLock()
+	// One position per channel, the last accepted, so the write saves each
+	// checkpoint key once.
 	var toUpdates []*msgpb.MsgPosition
+	indexOf := make(map[string]int)
 	for _, pos := range positions {
 		if !validChannelCheckpoint(pos) {
 			mlog.Warn(ctx, "illegal channel cp", mlog.Any("pos", pos))
 			continue
 		}
-		if checkpointAdvances(s.checkpoints[pos.GetChannelName()], pos) {
-			toUpdates = append(toUpdates, pos)
+		if !checkpointAdvances(s.checkpoints[pos.GetChannelName()], pos) {
+			continue
 		}
+		if i, ok := indexOf[pos.GetChannelName()]; ok {
+			toUpdates[i] = pos
+			continue
+		}
+		indexOf[pos.GetChannelName()] = len(toUpdates)
+		toUpdates = append(toUpdates, pos)
 	}
 	s.mu.RUnlock()
 
@@ -532,7 +581,7 @@ func (s *metaStore) UpdateChannelCheckpoints(ctx context.Context, positions []*m
 		return nil
 	}
 
-	if err := s.catalog.SaveChannelCheckpoints(ctx, toUpdates); err != nil {
+	if err := s.catalog.Update(ctx, saveChannelCheckpoints(toUpdates)...); err != nil {
 		return err
 	}
 
@@ -561,7 +610,7 @@ func (s *metaStore) MarkChannelCheckpointDropped(ctx context.Context, channel st
 		Timestamp:   funcutil.DroppedChannelCheckpointTimestamp,
 	}
 
-	if err := s.catalog.SaveChannelCheckpoints(ctx, []*msgpb.MsgPosition{cp}); err != nil {
+	if err := s.catalog.Update(ctx, metastore.SaveChannelCheckpoint(channel, cp)); err != nil {
 		return err
 	}
 
@@ -574,7 +623,7 @@ func (s *metaStore) MarkChannelCheckpointDropped(ctx context.Context, channel st
 }
 
 func (s *metaStore) DropChannelCheckpoint(ctx context.Context, vChannel string) error {
-	if err := s.catalog.DropChannelCheckpoint(ctx, vChannel); err != nil {
+	if err := s.catalog.Update(ctx, metastore.DropChannelCheckpoint(vChannel)); err != nil {
 		return err
 	}
 	s.mu.Lock()
@@ -617,23 +666,34 @@ func (s *metaStore) LoadChannelCheckpoints(checkpoints map[string]*msgpb.MsgPosi
 // --- Channel lifecycle methods ---
 
 func (s *metaStore) MarkChannelAdded(ctx context.Context, channel string) error {
-	return s.catalog.MarkChannelAdded(ctx, channel)
+	if err := s.catalog.Update(ctx, metastore.MarkChannelAdded(channel)); err != nil {
+		mlog.Error(ctx, "failed to mark channel added", mlog.String("channel", channel), mlog.Err(err))
+		return err
+	}
+	mlog.Info(ctx, "NON remove flag tombstone added", mlog.String("channel", channel))
+	return nil
 }
 
 func (s *metaStore) ChannelExists(ctx context.Context, channel string) (bool, error) {
-	return s.catalog.ChannelExists(ctx, channel)
+	return metastore.ChannelExists(ctx, s.catalog, channel)
 }
 
 func (s *metaStore) RemoveDroppedChannelFlags(ctx context.Context) (int, error) {
-	return s.catalog.RemoveDroppedChannelFlags(ctx)
+	return metastore.RemoveDroppedChannelFlags(ctx, s.catalog)
 }
 
 // --- File resource methods ---
 
 // --- GC ---
 
-func (s *metaStore) GcConfirm(ctx context.Context, collectionID, partitionID typeutil.UniqueID) bool {
-	return s.catalog.GcConfirm(ctx, collectionID, partitionID)
+// GcConfirm reports whether GC removed every segment of the collection, or
+// of the partition unless partitionID is common.AllPartitionsID. It reads
+// the store, not the catalog: DataCoord is the only writer of segments and
+// removes one from the catalog before the store, and the store loads every
+// segment of a collection RootCoord has not removed yet, Dropping ones
+// included.
+func (s *metaStore) GcConfirm(_ context.Context, collectionID, partitionID typeutil.UniqueID) bool {
+	return !s.segments.Load().has(collectionID, partitionID)
 }
 
 // --- Loading ---
@@ -646,96 +706,230 @@ func (s *metaStore) GcConfirm(ctx context.Context, collectionID, partitionID typ
 // use.
 type SegmentNormalizer func(segment *datapb.SegmentInfo) (*datapb.SegmentInfo, error)
 
+// StartRecoveryRead starts a bounded recovery read using this store's catalog
+// and chunk manager root path.
+func (s *metaStore) StartRecoveryRead(ctx context.Context, collectionIDs []int64) *RecoveryRead {
+	return StartRecoveryRead(ctx, s.catalog, s.chunkManagerRootPath, collectionIDs)
+}
+
 // LoadFromCatalog loads segments and channel checkpoints. A non-nil normalize
 // runs on every segment first; if it fails, no segment is installed.
 func (s *metaStore) LoadFromCatalog(ctx context.Context, collectionIDs []int64, normalize SegmentNormalizer) error {
-	record := timerecord.NewTimeRecorder("metaStore")
+	return s.loadFromCatalog(ctx, collectionIDs, normalize, nil)
+}
 
-	// Recovery retries (newMeta is wrapped in retry.Do) reuse this store,
-	// because it is injected rather than rebuilt per attempt. Loading is
-	// otherwise purely additive, so a failed attempt would leave its segments
-	// behind -- and if the catalog's collection set shrank in between, those
-	// orphans stay resolvable to QueryCoord forever. Start from empty so each
-	// attempt reflects exactly what the catalog holds now.
+// LoadFromRecovery installs a single startup read after validation succeeds.
+func (s *metaStore) LoadFromRecovery(ctx context.Context, normalize SegmentNormalizer, read *RecoveryRead) error {
+	return s.loadFromCatalog(ctx, nil, normalize, read)
+}
+
+func (s *metaStore) loadFromCatalog(ctx context.Context, collectionIDs []int64, normalize SegmentNormalizer, read *RecoveryRead) error {
+	record := timerecord.NewTimeRecorder("metaStore")
+	if read != nil {
+		defer read.abort()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	// A failed startup attempt can be retried on this same MetaStore.
 	s.segments.Store(newSegmentTable())
 	s.mu.Lock()
 	s.checkpoints = make(map[string]*msgpb.MsgPosition)
 	s.mu.Unlock()
 
-	pool := conc.NewPool[any](paramtable.Get().MetaStoreCfg.ReadConcurrency.GetAsInt())
-	defer pool.Release()
-	collectionSegments := make([][]*datapb.SegmentInfo, len(collectionIDs))
-	futures := make([]*conc.Future[any], 0, len(collectionIDs))
-	for i, collID := range collectionIDs {
-		i := i
-		collID := collID
-		futures = append(futures, pool.Submit(func() (any, error) {
-			segments, err := s.catalog.ListSegments(ctx, collID)
-			if err != nil {
-				return nil, err
-			}
-			if normalize != nil {
-				for j, segment := range segments {
-					if segments[j], err = normalize(segment); err != nil {
-						return nil, err
-					}
-				}
-			}
-			// Normalize here, in parallel and in place: the catalog
-			// decodes fresh protos for this load, and normalize must not
-			// return shared ones, so no one else sees these segments or
-			// their nested messages yet. The collection is looked up once,
-			// and its prunable fields on its first segment with null
-			// counts.
-			coll, _ := s.GetCollection(collID)
-			vchannels := vchannelsOf(coll)
-			var prunable map[int64]struct{}
-			prunableLoaded := false
-			for _, segment := range segments {
-				if !prunableLoaded && len(segment.GetStats().GetNullCounts()) > 0 {
-					prunable, prunableLoaded = s.prunableFieldsOf(collID, coll), true
-				}
-				normalizeWith(segment, vchannels, prunable, false)
-			}
-			collectionSegments[i] = segments
-			return nil, nil
-		}))
+	var (
+		normalizedSegments [][]*datapb.SegmentInfo
+		err                error
+	)
+	if read == nil {
+		normalizedSegments, err = s.loadCatalogSegments(ctx, collectionIDs, normalize)
+	} else {
+		normalizedSegments, err = s.consumeRecoverySegments(ctx, normalize, read)
 	}
-	if err := conc.AwaitAll(futures...); err != nil {
-		return err
-	}
-	// Install without LoadSegments: the segments are normalized already.
-	for _, segments := range collectionSegments {
-		s.segments.Load().apply(segments, nil, nil, false)
-	}
-
-	s.emitSegmentMetrics()
-
-	channelCPs, err := s.catalog.ListChannelCheckpoint(ctx)
 	if err != nil {
 		return err
 	}
+
+	var channelCPs map[string]*msgpb.MsgPosition
+	if read == nil {
+		channelCPs, err = metastore.ListChannelCheckpoints(ctx, s.catalog)
+	} else {
+		channelCPs, err = read.awaitCheckpoints(ctx)
+	}
+	if err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	for _, segments := range normalizedSegments {
+		if len(segments) > 0 {
+			s.segments.Load().apply(segments, nil, nil, false)
+		}
+	}
+	s.emitSegmentMetrics()
+
 	s.mu.Lock()
 	for vChannel, pos := range channelCPs {
 		pos.ChannelName = vChannel
 		s.checkpoints[vChannel] = pos
 	}
 	s.mu.Unlock()
-
 	s.emitCheckpointMetrics()
 
-	numSegments := s.segments.Load().len()
-
 	mlog.Info(ctx, "metaStore LoadFromCatalog done",
-		mlog.Int("numSegments", numSegments),
+		mlog.Int("numSegments", s.segments.Load().len()),
 		mlog.Int("numCheckpoints", len(channelCPs)),
 		mlog.Duration("duration", record.ElapseSpan()))
 	return nil
 }
 
+func (s *metaStore) loadCatalogSegments(ctx context.Context, collectionIDs []int64, normalize SegmentNormalizer) ([][]*datapb.SegmentInfo, error) {
+	normalizedSegments := make([][]*datapb.SegmentInfo, len(collectionIDs))
+	if len(collectionIDs) == 0 {
+		return normalizedSegments, nil
+	}
+
+	pool := conc.NewPool[any](max(1, paramtable.Get().MetaStoreCfg.ReadConcurrency.GetAsInt()))
+	defer pool.Release()
+	futures := make([]*conc.Future[any], 0, len(collectionIDs))
+	for i, id := range collectionIDs {
+		if ctx.Err() != nil {
+			break
+		}
+		futures = append(futures, pool.Submit(func() (any, error) {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			segments, err := metastore.ListSegments(ctx, s.catalog, id, s.chunkManagerRootPath)
+			if err != nil {
+				return nil, err
+			}
+			normalized, err := s.normalizeCollectionSegments(ctx, id, segments, normalize)
+			if err != nil {
+				return nil, err
+			}
+			normalizedSegments[i] = normalized
+			return nil, nil
+		}))
+	}
+	if err := conc.BlockOnAll(futures...); err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return normalizedSegments, nil
+}
+
+func (s *metaStore) consumeRecoverySegments(ctx context.Context, normalize SegmentNormalizer, read *RecoveryRead) ([][]*datapb.SegmentInfo, error) {
+	normalizedSegments := make([][]*datapb.SegmentInfo, read.numCollections)
+	if read.numCollections > 0 {
+		consumeCtx, cancelConsume := context.WithCancel(ctx)
+		defer cancelConsume()
+
+		var (
+			errOnce     sync.Once
+			consumerErr error
+			wg          sync.WaitGroup
+		)
+		setErr := func(err error) {
+			if err == nil {
+				return
+			}
+			errOnce.Do(func() {
+				consumerErr = err
+				cancelConsume()
+				read.abort()
+			})
+		}
+
+		workers := min(max(1, paramtable.Get().MetaStoreCfg.ReadConcurrency.GetAsInt()), read.numCollections)
+		wg.Add(workers)
+		for range workers {
+			go func() {
+				defer wg.Done()
+				for {
+					var (
+						entry collectionSegmentRecords
+						ok    bool
+					)
+					select {
+					case entry, ok = <-read.records:
+						if !ok {
+							return
+						}
+					case <-consumeCtx.Done():
+						read.abort()
+						return
+					case <-read.done():
+						return
+					}
+
+					normalized, err := s.normalizeCollectionSegments(consumeCtx, entry.id, entry.segments, normalize)
+					if err != nil {
+						setErr(err)
+						return
+					}
+					if consumeCtx.Err() != nil {
+						read.abort()
+						return
+					}
+					normalizedSegments[entry.index] = normalized
+					read.releasePermit()
+				}
+			}()
+		}
+		wg.Wait()
+
+		if consumerErr != nil {
+			return nil, consumerErr
+		}
+		if err := ctx.Err(); err != nil {
+			read.abort()
+			return nil, err
+		}
+	}
+
+	if err := read.awaitSegmentsErr(ctx); err != nil {
+		return nil, err
+	}
+	if err := read.err(); err != nil {
+		return nil, err
+	}
+	return normalizedSegments, nil
+}
+
+func (s *metaStore) normalizeCollectionSegments(ctx context.Context, collectionID int64, segments []*datapb.SegmentInfo, normalize SegmentNormalizer) ([]*datapb.SegmentInfo, error) {
+	coll, _ := s.GetCollection(collectionID)
+	vchannels := vchannelsOf(coll)
+	var prunable map[int64]struct{}
+	prunableLoaded := false
+	for j, segment := range segments {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if normalize != nil {
+			normalized, err := normalize(segment)
+			if err != nil {
+				return nil, err
+			}
+			segment = normalized
+			segments[j] = normalized
+		}
+		if !prunableLoaded && len(segment.GetStats().GetNullCounts()) > 0 {
+			prunable, prunableLoaded = s.prunableFieldsOf(collectionID, coll), true
+		}
+		normalizeWith(segment, vchannels, prunable, false)
+	}
+	return segments, nil
+}
+
 func (s *metaStore) emitSegmentMetrics() {
 	metrics.DataCoordNumSegments.Reset()
-	s.segments.Load().rangeAll(func(segment *datapb.SegmentInfo) {
+	s.segments.Load().rangeAllUnlocked(func(segment *datapb.SegmentInfo) {
 		labels := segMetricLabels(segment)
 		metrics.DataCoordNumSegments.WithLabelValues(labels[:]...).Inc()
 
@@ -766,4 +960,14 @@ func (s *metaStore) emitCheckpointMetrics() {
 				Set(float64(ts.Unix()))
 		}
 	}
+}
+
+// saveChannelCheckpoints returns the actions that save positions, each
+// under its own channel.
+func saveChannelCheckpoints(positions []*msgpb.MsgPosition) []metastore.UpdateAction {
+	actions := make([]metastore.UpdateAction, 0, len(positions))
+	for _, pos := range positions {
+		actions = append(actions, metastore.SaveChannelCheckpoint(pos.GetChannelName(), pos))
+	}
+	return actions
 }

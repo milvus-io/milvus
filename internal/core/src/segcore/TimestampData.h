@@ -127,6 +127,11 @@ class TimestampData {
         return total_size_ == 0;
     }
 
+    size_t
+    OwnedByteSize() const {
+        return owned_.size() * sizeof(Timestamp);
+    }
+
     // Chunk-level access for callers that need raw data pointers
     int64_t
     num_chunks() const {

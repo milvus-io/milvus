@@ -41,12 +41,24 @@ import (
 type Catalog struct {
 	Txn kv.TxnKV
 
-	pool *conc.Pool[any]
+	pool                         *conc.Pool[any]
+	reportRecoveredCollectionIDs func([]int64)
 }
 
-func NewCatalog(metaKV kv.TxnKV) metastore.RootCoordCatalog {
+type CatalogOption func(*Catalog)
+
+// WithRecoveredCollectionIDs reports the collection IDs before child metadata is read.
+func WithRecoveredCollectionIDs(report func([]int64)) CatalogOption {
+	return func(c *Catalog) { c.reportRecoveredCollectionIDs = report }
+}
+
+func NewCatalog(metaKV kv.TxnKV, options ...CatalogOption) metastore.RootCoordCatalog {
 	ioPool := conc.NewPool[any](paramtable.Get().MetaStoreCfg.ReadConcurrency.GetAsInt())
-	return &Catalog{Txn: metaKV, pool: ioPool}
+	catalog := &Catalog{Txn: metaKV, pool: ioPool}
+	for _, option := range options {
+		option(catalog)
+	}
+	return catalog
 }
 
 func BuildCollectionKey(dbID typeutil.UniqueID, collectionID typeutil.UniqueID) string {
@@ -174,8 +186,8 @@ func (kc *Catalog) ListDatabases(ctx context.Context, ts typeutil.Timestamp) ([]
 }
 
 func (kc *Catalog) CreateCollection(ctx context.Context, coll *model.Collection, ts typeutil.Timestamp) error {
-	if coll.State != pb.CollectionState_CollectionCreated && coll.State != pb.CollectionState_CollectionRestoring {
-		return merr.WrapErrServiceInternalMsg("collection state should be created or restoring, collection name: %s, collection id: %d, state: %s", coll.Name, coll.CollectionID, coll.State)
+	if !coll.ReservesName() {
+		return merr.WrapErrServiceInternalMsg("collection state should be created, restoring or restore failed, collection name: %s, collection id: %d, state: %s", coll.Name, coll.CollectionID, coll.State)
 	}
 
 	// Delegate to the composite Update, which owns the atomic-or-ordered
@@ -684,6 +696,7 @@ func (kc *Catalog) alterModifyCollection(ctx context.Context, oldColl *model.Col
 	oldCollClone.EnableDynamicField = newColl.EnableDynamicField
 	oldCollClone.SchemaVersion = newColl.SchemaVersion
 	oldCollClone.ShardInfos = newColl.ShardInfos
+	oldCollClone.ShardModulus = newColl.ShardModulus
 	oldCollClone.ExternalSource = newColl.ExternalSource
 	oldCollClone.ExternalSpec = newColl.ExternalSpec
 

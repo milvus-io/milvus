@@ -31,7 +31,9 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/dataview"
 	"github.com/milvus-io/milvus/internal/metacache"
+	"github.com/milvus-io/milvus/internal/metastore"
 	datacoordkv "github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
+	catalogmocks "github.com/milvus-io/milvus/internal/metastore/mocks"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/internal/views/coord/balancer/api"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
@@ -43,7 +45,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
-	"github.com/milvus-io/milvus/pkg/v3/util/timerecord"
 )
 
 func newImportCommitCallbackTest(t *testing.T) (*Server, *datacoordkv.Catalog, message.BroadcastResultCommitImportMessageV2) {
@@ -54,7 +55,6 @@ func newImportCommitCallbackTest(t *testing.T) (*Server, *datacoordkv.Catalog, m
 	require.NoError(t, err)
 	require.NoError(t, imports.AddJob(ctx, &bulkimport.Job{
 		ImportJob: &datapb.ImportJob{JobID: 1, CollectionID: 100, Vchannels: []string{"v1", "v2"}, State: internalpb.ImportJobState_Uncommitted, CommitByCoordinator: true},
-		Tr:        timerecord.NewTimeRecorder("import-commit"),
 	}))
 	task := &bulkimport.Task{}
 	task.Task.Store(&datapb.ImportTaskV2{
@@ -85,7 +85,7 @@ func newImportCommitCallbackTest(t *testing.T) (*Server, *datacoordkv.Catalog, m
 	server.dataViewManager = manager
 	server.meta.DataViewManager = manager
 	server.UpdateStateCode(commonpb.StateCode_Healthy)
-	server.ddl = newDDLCallbacks(server)
+	server.ddl = newDDLCallbacks(seedCollections(server))
 	result := buildCommitImportBroadcastResult(1)
 	result.Results = map[string]*message.AppendResult{
 		"v1": {TimeTick: 200}, "v2": {TimeTick: 300}, funcutil.GetControlChannel("test"): {TimeTick: 900},
@@ -116,10 +116,11 @@ func TestImportCommitCallbackPublishesPerChannelVisibility(t *testing.T) {
 	require.Equal(t, internalpb.ImportJobState_Completed, job.GetState())
 	require.NotEmpty(t, job.GetCompleteTime())
 	require.Empty(t, job.GetCommittedVchannels())
+	require.Equal(t, map[string]uint64{"v1": 200, "v2": 300}, job.(*bulkimport.Job).GetTransformCommitTimeticks())
 	patch := mockey.Mock((*meta.Meta).UpdateSegmentsInfo).Return(context.DeadlineExceeded).Build()
 	defer patch.UnPatch()
 	server.importMeta = restored
-	server.ddl = newDDLCallbacks(server)
+	server.ddl = newDDLCallbacks(seedCollections(server))
 	require.NoError(t, server.ddl.CommitImportV2AckCallback(ctx, result), "completed replay must not publish again")
 }
 
@@ -218,10 +219,10 @@ func TestImportCommitCallbackRecordsPublishedFallbackLoadDemandOnce(t *testing.T
 			recorded = append(recorded, segmentIDs)
 		}
 	})(server)
-	server.ddl = newDDLCallbacks(server)
+	server.ddl = newDDLCallbacks(seedCollections(server))
 
 	err := func() error {
-		failure := mockey.Mock((*datacoordkv.Catalog).SaveDataView).Return(context.DeadlineExceeded).Build()
+		failure := mockey.Mock((*datacoordkv.Catalog).Update).When(writesDataView).Return(context.DeadlineExceeded).Build()
 		defer failure.UnPatch()
 		return server.ddl.CommitImportV2AckCallback(ctx, result)
 	}()
@@ -287,7 +288,7 @@ func TestImportCommitCallbackRecordsTaskOutputsAfterStagingEnabledOnRetry(t *tes
 		return func(ids []int64) { recorded = append(recorded, ids) }
 	}
 
-	failure := mockey.Mock((*datacoordkv.Catalog).SaveDataView).Return(context.DeadlineExceeded).Build()
+	failure := mockey.Mock((*datacoordkv.Catalog).Update).When(writesDataView).Return(context.DeadlineExceeded).Build()
 	err := server.ddl.CommitImportV2AckCallback(ctx, result)
 	failure.UnPatch()
 	require.ErrorIs(t, err, context.DeadlineExceeded)
@@ -480,7 +481,7 @@ func TestImportCommitCallbackAfterCollectionDrop(t *testing.T) {
 				require.NoError(t, err)
 				if recovered {
 					server.importMeta, err = bulkimport.NewImportMeta(ctx, catalog, nil, nil)
-					server.ddl = newDDLCallbacks(server)
+					server.ddl = newDDLCallbacks(seedCollections(server))
 					require.NoError(t, err)
 					// No snapshots or in-memory drop markers survive this restart.
 					// Production requires Create/Bootstrap before ordinary recompute.
@@ -508,7 +509,7 @@ func TestImportCommitCallbackAfterCollectionDrop(t *testing.T) {
 				imports, err := bulkimport.NewImportMeta(ctx, catalog, nil, nil)
 				require.NoError(t, err)
 				require.Equal(t, internalpb.ImportJobState_Completed, imports.GetJob(ctx, 1).GetState())
-				views, err := catalog.ListAllDataViews(ctx)
+				views, err := metastore.ListDataViews(ctx, catalog)
 				require.NoError(t, err)
 				require.Empty(t, views, "commit must not resurrect the deleted collection")
 			})
@@ -528,8 +529,15 @@ func TestImportCommitCallbackPublishesBeforeCompleted(t *testing.T) {
 		ID: 30, CollectionID: 100, PartitionID: 1, InsertChannel: "v1", State: commonpb.SegmentState_Flushed, IsImporting: true,
 		Binlogs: []*datapb.FieldBinlog{{FieldID: 100}},
 	}))
-	failure := mockey.Mock((*datacoordkv.Catalog).SaveDataView).Return(context.DeadlineExceeded).Build()
-	defer failure.UnPatch()
+	// Fail the DataView manager's save of the published snapshot.
+	var update func(*datacoordkv.Catalog, context.Context, ...metastore.UpdateAction) error
+	failure := mockey.Mock((*datacoordkv.Catalog).Update).Origin(&update).To(
+		func(c *datacoordkv.Catalog, ctx context.Context, actions ...metastore.UpdateAction) error {
+			if metastore.Writes(actions, metastore.DataViewType) {
+				return context.DeadlineExceeded
+			}
+			return update(c, ctx, actions...)
+		}).Build()
 	require.ErrorIs(t, server.ddl.CommitImportV2AckCallback(ctx, result), context.DeadlineExceeded)
 	failure.UnPatch()
 	require.Equal(t, internalpb.ImportJobState_Committing, server.importMeta.GetJob(ctx, 1).GetState())
@@ -542,7 +550,7 @@ func TestImportCommitCallbackPublishesBeforeCompleted(t *testing.T) {
 	// The durable callback can resume after a coordinator restart. No QueryView
 	// infrastructure is installed: import completion does not wait for QNs.
 	server.importMeta, err = bulkimport.NewImportMeta(ctx, catalog, nil, nil)
-	server.ddl = newDDLCallbacks(server)
+	server.ddl = newDDLCallbacks(seedCollections(server))
 	require.NoError(t, err)
 	require.NoError(t, server.ddl.CommitImportV2AckCallback(ctx, result))
 	require.Equal(t, internalpb.ImportJobState_Completed, server.importMeta.GetJob(ctx, 1).GetState())
@@ -568,20 +576,23 @@ func TestImportCommitCallbackPublishesBeforeCompleted(t *testing.T) {
 func TestImportCommitCallbackRetriesCompletionAfterRestart(t *testing.T) {
 	server, catalog, result := newLegacyImportCommitCallbackTest(t)
 	ctx := context.Background()
+	// The input was metered before publication. These segments have no logical sizes.
+	require.NoError(t, server.importMeta.UpdateJob(ctx, 1, func(job bulkimport.ImportJob) {
+		job.(*bulkimport.Job).LogicalWriteBytes = 1234
+	}))
 	// All segment metadata succeeds, but the final job write fails.
-	patch := mockey.Mock((*datacoordkv.Catalog).SaveImportJob).
-		When(func(_ *datacoordkv.Catalog, _ context.Context, job *datapb.ImportJob) bool {
-			return job.GetState() == internalpb.ImportJobState_Completed
-		}).
-		Return(context.DeadlineExceeded).Build()
+	patch := failImportJobSave(func(job *datapb.ImportJob) bool {
+		return job.GetState() == internalpb.ImportJobState_Completed
+	})
 	require.ErrorIs(t, server.ddl.CommitImportV2AckCallback(ctx, result), context.DeadlineExceeded)
 	patch.UnPatch()
 	require.False(t, server.meta.GetSegment(ctx, 10).GetIsImporting())
 	restored, err := bulkimport.NewImportMeta(ctx, catalog, nil, nil)
 	require.NoError(t, err)
 	require.Equal(t, internalpb.ImportJobState_Committing, restored.GetJob(ctx, 1).GetState())
+	require.Equal(t, int64(1234), restored.GetJob(ctx, 1).GetLogicalWriteBytes())
 	server.importMeta = restored
-	server.ddl = newDDLCallbacks(server)
+	server.ddl = newDDLCallbacks(seedCollections(server))
 	// A stale timeout snapshot must not fail a partially published commit.
 	checker := &bulkimport.Checker{Ctx: ctx, ImportMeta: restored}
 	stale := &bulkimport.Job{ImportJob: &datapb.ImportJob{JobID: 1, State: internalpb.ImportJobState_Uncommitted, TimeoutTs: 1}}
@@ -589,6 +600,7 @@ func TestImportCommitCallbackRetriesCompletionAfterRestart(t *testing.T) {
 	require.Equal(t, internalpb.ImportJobState_Committing, restored.GetJob(ctx, 1).GetState())
 	require.NoError(t, server.ddl.CommitImportV2AckCallback(ctx, result))
 	require.Equal(t, internalpb.ImportJobState_Completed, restored.GetJob(ctx, 1).GetState())
+	require.Equal(t, int64(1234), restored.GetJob(ctx, 1).GetLogicalWriteBytes())
 	require.Equal(t, uint64(200), server.meta.GetSegment(ctx, 10).GetCommitTimestamp())
 }
 
@@ -615,7 +627,7 @@ func TestImportCommitCallbackRejectsTimestampBeforeRows(t *testing.T) {
 func TestImportCommitCallbackRetriesCommitPhasePersistence(t *testing.T) {
 	server, _, result := newLegacyImportCommitCallbackTest(t)
 	ctx := context.Background()
-	patch := mockey.Mock((*datacoordkv.Catalog).SaveImportJob).Return(context.DeadlineExceeded).Build()
+	patch := failImportJobSave(func(*datapb.ImportJob) bool { return true })
 	defer patch.UnPatch()
 	require.ErrorIs(t, server.ddl.CommitImportV2AckCallback(ctx, result), context.DeadlineExceeded)
 	require.Equal(t, internalpb.ImportJobState_Uncommitted, server.importMeta.GetJob(ctx, 1).GetState())
@@ -642,7 +654,7 @@ func TestImportCallbackExcludesControlFromJobChannels(t *testing.T) {
 		allocator: &ackAllocator{}, handler: &ackHandler{}, importMeta: imports,
 	}
 	server.stateCode.Store(commonpb.StateCode_Healthy)
-	server.ddl = newDDLCallbacks(server)
+	server.ddl = newDDLCallbacks(seedCollections(server))
 
 	control := funcutil.GetControlChannel("test")
 	msg := message.NewImportMessageBuilderV1().WithHeader(&message.ImportMessageHeader{}).
@@ -681,8 +693,9 @@ func TestLegacyImportCommitSurvivesRetiredBroadcast(t *testing.T) {
 	// original per-channel WAL message, not its broadcast task.
 	restored, err := bulkimport.NewImportMeta(ctx, catalog, nil, nil)
 	require.NoError(t, err)
+	require.Equal(t, map[string]uint64{"v1": 200, "v2": 300}, restored.GetJob(ctx, 1).(*bulkimport.Job).GetTransformCommitTimeticks())
 	server.importMeta = restored
-	server.ddl = newDDLCallbacks(server)
+	server.ddl = newDDLCallbacks(seedCollections(server))
 	checker := &bulkimport.Checker{Ctx: ctx, ImportMeta: restored}
 	request := &datapb.HandleCommitVchannelRequest{JobId: 1, Vchannel: "v1", CommitTimestamp: 200}
 	failure := mockey.Mock((*meta.Meta).UpdateSegmentsInfo).Return(context.DeadlineExceeded).Build()
@@ -715,7 +728,7 @@ func TestCoordinatorImportIgnoresLegacyCompletion(t *testing.T) {
 		restored, err := bulkimport.NewImportMeta(ctx, catalog, nil, nil)
 		require.NoError(t, err)
 		server.importMeta = restored
-		server.ddl = newDDLCallbacks(server)
+		server.ddl = newDDLCallbacks(seedCollections(server))
 		require.True(t, restored.GetJob(ctx, 1).GetCommitByCoordinator())
 		status, err := server.HandleCommitVchannel(ctx, &datapb.HandleCommitVchannelRequest{JobId: 1, Vchannel: "v1", CommitTimestamp: 200})
 		require.NoError(t, merr.CheckRPCCall(status, err))
@@ -744,7 +757,6 @@ func TestImportCommitCallbackV3JobPublishesVisibility(t *testing.T) {
 			State: internalpb.ImportJobState_Uncommitted, CommitByCoordinator: true,
 			Version: internalpb.ImportVersion_ImportVersionV3,
 		},
-		Tr: timerecord.NewTimeRecorder("import-commit"),
 	}))
 	metaStore := metacache.NewMetaStore(nil)
 	metaStore.PutCollection(&meta.CollectionInfo{ID: 100})
@@ -775,7 +787,7 @@ func TestImportCommitCallbackV3JobPublishesVisibility(t *testing.T) {
 	server.dataViewManager = manager
 	server.meta.DataViewManager = manager
 	server.UpdateStateCode(commonpb.StateCode_Healthy)
-	server.ddl = newDDLCallbacks(server)
+	server.ddl = newDDLCallbacks(seedCollections(server))
 	result := buildCommitImportBroadcastResult(1)
 	result.Results = map[string]*message.AppendResult{"v1": {TimeTick: 200}}
 
@@ -788,9 +800,10 @@ func TestImportCommitCallbackV3JobPublishesVisibility(t *testing.T) {
 		}
 	}
 	err = func() error {
-		failure := mockey.Mock((*datacoordkv.Catalog).SaveImportJob).
-			When(func(_ *datacoordkv.Catalog, _ context.Context, job *datapb.ImportJob) bool {
-				return job.GetState() == internalpb.ImportJobState_Completed
+		failure := mockey.Mock((*datacoordkv.Catalog).Update).
+			When(func(_ *datacoordkv.Catalog, _ context.Context, actions ...metastore.UpdateAction) bool {
+				job, ok := catalogmocks.SavedValue[*datapb.ImportJob](actions)
+				return ok && job.GetState() == internalpb.ImportJobState_Completed
 			}).
 			Return(context.DeadlineExceeded).Build()
 		defer failure.UnPatch()
@@ -810,23 +823,33 @@ func TestImportCommitCallbackV3JobPublishesVisibility(t *testing.T) {
 }
 
 func TestImportCommitTransformFenceSurvivesRecovery(t *testing.T) {
-	server, catalog, _ := newImportCommitCallbackTest(t)
-	ctx := context.Background()
-	raw := message.NewCommitImportMessageBuilderV2().WithVChannel("v1").
-		WithHeader(&message.CommitImportMessageHeader{CollectionId: 100, JobId: 1, CommitByCoordinator: true}).
-		WithBody(&message.CommitImportMessageBody{}).MustBuildMutable().WithTimeTick(200).
-		IntoImmutableMessage(walimplstest.NewTestMessageID(1))
-	result := message.AckResultCommitImportMessageV2{Message: message.MustAsImmutableCommitImportMessageV2(raw)}
-	failure := mockey.Mock((*datacoordkv.Catalog).SaveImportJob).Return(context.DeadlineExceeded).Build()
-	require.ErrorIs(t, server.ddl.CommitImportV2AckOnceCallback(ctx, result), context.DeadlineExceeded)
-	failure.UnPatch()
-	require.Empty(t, server.importMeta.GetJob(ctx, 1).(*bulkimport.Job).GetTransformCommitTimeticks())
-	require.NoError(t, server.ddl.CommitImportV2AckOnceCallback(ctx, result))
-	require.NoError(t, server.ddl.CommitImportV2AckOnceCallback(ctx, result), "ack retry is idempotent")
-	recovered, err := bulkimport.NewImportMeta(ctx, catalog, nil, nil)
-	require.NoError(t, err)
-	require.Equal(t, map[string]uint64{"v1": 200}, recovered.GetJob(ctx, 1).(*bulkimport.Job).GetTransformCommitTimeticks())
-	require.Equal(t, internalpb.ImportJobState_Uncommitted, recovered.GetJob(ctx, 1).GetState(), "registration alone must not publish imported rows")
+	server, catalog, result := newLegacyImportCommitCallbackTest(t)
+	ctx := t.Context()
+	// The handoff must complete before segment updates can start. A retry
+	// may carry a later position for one channel and an earlier one for another.
+	failure := mockey.Mock((*meta.Meta).UpdateSegmentsInfo).Return(context.Canceled).Build()
+	defer failure.UnPatch()
+	require.ErrorIs(t, server.ddl.CommitImportV2AckCallback(ctx, result), context.Canceled)
+	recoverJob := func(want map[string]uint64) {
+		t.Helper()
+		recovered, err := bulkimport.NewImportMeta(ctx, catalog, nil, nil)
+		require.NoError(t, err)
+		job := recovered.GetJob(ctx, 1).(*bulkimport.Job)
+		require.Equal(t, internalpb.ImportJobState_Committing, job.GetState())
+		require.Equal(t, want, job.GetTransformCommitTimeticks())
+		server.importMeta = recovered
+		server.ddl = newDDLCallbacks(seedCollections(server))
+	}
+	recoverJob(map[string]uint64{"v1": 200, "v2": 300})
+	result.Results["v1"].TimeTick = 250
+	result.Results["v2"].TimeTick = 270
+	saveFailure := failImportJobSave(func(*datapb.ImportJob) bool { return true })
+	defer saveFailure.UnPatch()
+	require.ErrorIs(t, server.ddl.CommitImportV2AckCallback(ctx, result), context.DeadlineExceeded)
+	saveFailure.UnPatch()
+	recoverJob(map[string]uint64{"v1": 200, "v2": 300})
+	require.ErrorIs(t, server.ddl.CommitImportV2AckCallback(ctx, result), context.Canceled)
+	recoverJob(map[string]uint64{"v1": 200, "v2": 270})
 }
 
 func TestImportPendingJobCapsFlushCertificate(t *testing.T) {
@@ -851,4 +874,24 @@ func TestImportPendingJobCapsFlushCertificate(t *testing.T) {
 		job.(*bulkimport.Job).TransformCommitTimeticks = map[string]uint64{"v1": 200, "v2": 300}
 	}))
 	check(map[string]uint64{"v1": 200, "v2": 300})
+}
+
+// failImportJobSave fails, with context.DeadlineExceeded, every catalog
+// Update that saves an import job matching fail; other Updates run.
+func failImportJobSave(fail func(job *datapb.ImportJob) bool) *mockey.Mocker {
+	var origin func(*datacoordkv.Catalog, context.Context, ...metastore.UpdateAction) error
+	return mockey.Mock((*datacoordkv.Catalog).Update).Origin(&origin).
+		To(func(kc *datacoordkv.Catalog, ctx context.Context, actions ...metastore.UpdateAction) error {
+			for _, action := range actions {
+				if job, ok := action.Entry.(*datapb.ImportJob); ok && fail(job) {
+					return context.DeadlineExceeded
+				}
+			}
+			return origin(kc, ctx, actions...)
+		}).Build()
+}
+
+// writesDataView matches a kv catalog Update that saves a DataView.
+func writesDataView(_ context.Context, actions ...metastore.UpdateAction) bool {
+	return metastore.Writes(actions, metastore.DataViewType)
 }

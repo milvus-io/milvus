@@ -9,7 +9,13 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 )
 
-var ErrFenced = errors.New("fenced")
+var (
+	ErrFenced = errors.New("fenced")
+	// ErrReplayStartTruncated is returned when a verified replay scan observes a
+	// first physical record past its requested start position without exact
+	// inclusive truncation at that start position.
+	ErrReplayStartTruncated = errors.New("replica replay start position was truncated")
+)
 
 // ROWALImpls is the underlying implementation for a read-only wal.
 type ROWALImpls interface {
@@ -44,4 +50,41 @@ type WALImpls interface {
 
 	// Truncate truncates the wal to the given id (inclusive).
 	Truncate(ctx context.Context, id message.MessageID) error
+}
+
+// TruncationInspector is optionally implemented by WAL backends whose
+// Truncate(id) inclusively removes id itself (such as Woodpecker).
+// TruncatedMessageID returns the latest inclusively truncated MessageID for
+// walName, or nil if the log has not been truncated.
+type TruncationInspector interface {
+	TruncatedMessageID(ctx context.Context, walName message.WALName) (message.MessageID, error)
+}
+
+// VerifyStartPosition checks that actual is either expected itself or the first
+// record immediately following an exact inclusive truncation at expected.
+func VerifyStartPosition(ctx context.Context, wal ROWALImpls, expected, actual message.MessageID) error {
+	if actual.WALName() == expected.WALName() && actual.EQ(expected) {
+		return nil
+	}
+	inspector, ok := wal.(TruncationInspector)
+	if !ok {
+		return ErrReplayStartTruncated
+	}
+	truncated, err := inspector.TruncatedMessageID(ctx, expected.WALName())
+	if err != nil {
+		if errors.IsAny(err, context.Canceled, context.DeadlineExceeded) {
+			return err
+		}
+		return ErrReplayStartTruncated
+	}
+	// Backends such as Woodpecker truncate inclusively through checkpoint.MessageID
+	// and start the reader at checkpoint.MessageID+1. Accept only when the reported
+	// truncation point equals expected (never when truncated past expected or before it).
+	if truncated == nil || truncated.WALName() != expected.WALName() || !truncated.EQ(expected) {
+		return ErrReplayStartTruncated
+	}
+	if actual.WALName() != expected.WALName() || actual.LT(expected) {
+		return ErrReplayStartTruncated
+	}
+	return nil
 }

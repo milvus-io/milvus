@@ -39,15 +39,28 @@ const (
 )
 
 // SnapshotFingerprint returns a versioned content fingerprint for the snapshot
-// state consumed by restore, including SegmentDescription.Stats. Top-level sets
-// are sorted before hashing so the value does not depend on manifest or
-// in-memory iteration order.
+// state consumed by restore. Snapshots carrying non-empty SegmentDescription.Stats
+// emit "v2:"-prefixed digests covering Stats; snapshots without Stats emit the
+// bare v1 digest so DataCoord rollbacks keep verifying in-flight legacy restores
+// while still stripping any unverified Stats on reload.
 func SnapshotFingerprint(snapshot *SnapshotData) (string, error) {
+	if snapshot != nil && !snapshotHasSegmentStats(snapshot) {
+		return LegacySnapshotFingerprint(snapshot)
+	}
 	digest, err := computeSnapshotFingerprint(snapshot, snapshotFingerprintVersionV2, true)
 	if err != nil {
 		return "", err
 	}
 	return snapshotFingerprintV2Prefix + digest, nil
+}
+
+func snapshotHasSegmentStats(snapshot *SnapshotData) bool {
+	for _, seg := range snapshot.Segments {
+		if HasNonEmptySegmentStats(seg.GetStats()) {
+			return true
+		}
+	}
+	return false
 }
 
 // LegacySnapshotFingerprint returns the pre-Stats v1 fingerprint format (bare
@@ -103,11 +116,11 @@ func VerifySnapshotFingerprint(snapshot *SnapshotData, expected string) (bool, e
 		return true, nil
 	}
 	if strings.HasPrefix(expected, snapshotFingerprintV2Prefix) {
-		actual, err := SnapshotFingerprint(snapshot)
+		actual, err := computeSnapshotFingerprint(snapshot, snapshotFingerprintVersionV2, true)
 		if err != nil {
 			return false, err
 		}
-		return actual == expected, nil
+		return snapshotFingerprintV2Prefix+actual == expected, nil
 	}
 	actual, err := LegacySnapshotFingerprint(snapshot)
 	if err != nil {
@@ -135,6 +148,7 @@ func computeSnapshotFingerprint(snapshot *SnapshotData, version string, includeS
 	// snapshot content consumed by restore and may change while an export runs.
 	fingerprintInfo.PinIds = nil
 	fingerprintInfo.PinExpireAtMs = nil
+	clearSnapshotCatalogFields(fingerprintInfo)
 	if err := writeFingerprintProto(hasher, fingerprintInfo); err != nil {
 		return "", merr.Wrap(err, "failed to fingerprint snapshot info")
 	}
@@ -174,6 +188,13 @@ func computeSnapshotFingerprint(snapshot *SnapshotData, version string, includeS
 		return "", merr.Wrap(err, "failed to fingerprint snapshot indexes")
 	}
 	return hex.EncodeToString(hasher.Sum(nil)), nil
+}
+
+// Catalog transitions do not change the immutable content read by restore.
+func clearSnapshotCatalogFields(info *datapb.SnapshotInfo) {
+	info.StorageMode = datapb.SnapshotStorageMode_SnapshotStorageModeObjectStorage
+	info.MetakvPayloadBytes = 0
+	info.S3Materialized = false
 }
 
 func writeFingerprintProtoSet[T proto.Message](hasher hash.Hash, messages []T) error {

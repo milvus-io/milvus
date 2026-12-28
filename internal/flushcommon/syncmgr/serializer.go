@@ -41,9 +41,11 @@ type SyncPack struct {
 	metacache     metacache.MetaCache
 	metawriter    MetaWriter
 	// data
-	insertData []*storage.InsertData
-	deltaData  *storage.DeleteData
-	bm25Stats  map[int64]*storage.BM25Stats
+	insertData    []*storage.InsertData
+	insertRecords insertRecords
+	deltaBatch    storage.OutputBatch
+	deltaData     *storage.DeleteData
+	bm25Stats     map[int64]*storage.BM25Stats
 
 	// statistics
 	tsFrom        typeutil.Timestamp
@@ -66,6 +68,29 @@ type SyncPack struct {
 
 func (p *SyncPack) WithPluginContext(context *indexcgopb.StoragePluginContext) *SyncPack {
 	p.pluginContext = context
+	return p
+}
+
+func (p *SyncPack) hasInserts() bool {
+	if len(p.insertRecords) > 0 {
+		return p.batchRows > 0
+	}
+	return len(p.insertData) != 0
+}
+
+// Import owns these records until the sync future resolves, including retries.
+func (p *SyncPack) WithInsertRecords(records []storage.Record) *SyncPack {
+	p.insertRecords = records
+	p.batchRows = 0
+	for _, record := range records {
+		p.batchRows += int64(record.Len())
+	}
+	return p
+}
+
+// L0 imports use the legacy deltalog writer even for packed collections.
+func (p *SyncPack) WithDeleteBatch(batch storage.OutputBatch) *SyncPack {
+	p.deltaBatch = batch
 	return p
 }
 
@@ -160,6 +185,8 @@ func (p *SyncPack) WithDataSource(source string) *SyncPack {
 
 func (p *SyncPack) ReleaseData() {
 	p.insertData = nil
+	p.insertRecords = nil
+	p.deltaBatch = storage.OutputBatch{}
 	p.deltaData = nil
 	p.bm25Stats = nil
 }

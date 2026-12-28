@@ -17,6 +17,7 @@
 package storage
 
 import (
+	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -25,10 +26,15 @@ import (
 
 // LogicalQueryResultBytes counts the values present in the final result.
 // It uses the logical scalar widths, including for packed protobuf integers.
-func LogicalQueryResultBytes(fields []*schemapb.FieldData, schema *schemapb.CollectionSchema) (uint64, error) {
+func LogicalQueryResultBytes(result *milvuspb.QueryResults, schema *schemapb.CollectionSchema) (uint64, error) {
 	var total uint64
-	if err := addResultFields(&total, fields, resultFieldSchemas(schema)); err != nil {
+	if err := addResultFields(&total, result.GetFieldsData(), resultFieldSchemas(schema)); err != nil {
 		return 0, err
+	}
+	for _, indices := range result.GetElementIndices() {
+		if !addLogicalProduct(&total, uint64(len(indices.GetIndices().GetData())), 8) {
+			return 0, merr.WrapErrServiceInternalMsg("query response exceeds the byte counter")
+		}
 	}
 	return total, nil
 }

@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"math/rand"
 	"os"
+	"slices"
 	"strconv"
 	"sync"
 	"testing"
@@ -46,11 +47,14 @@ import (
 	"github.com/milvus-io/milvus/internal/querycoordv2/mocks"
 	"github.com/milvus-io/milvus/internal/querycoordv2/params"
 	"github.com/milvus-io/milvus/internal/querycoordv2/session"
+	qnmanager "github.com/milvus-io/milvus/internal/querynodev2/client/manager"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/balancer/channel"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/broadcast"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/registry"
 	kvfactory "github.com/milvus-io/milvus/internal/util/dependency/kv"
 	"github.com/milvus-io/milvus/internal/util/sessionutil"
+	"github.com/milvus-io/milvus/internal/views/coord/balancer/api"
+	"github.com/milvus-io/milvus/internal/views/coord/nodeview"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
@@ -1222,6 +1226,117 @@ func TestSessionAddEventReplacesNodeInResourceGroup(t *testing.T) {
 	})
 	assert.Equal(t, 0, downCalls)
 	assert.Equal(t, "rg1", rm.GetResourceGroupByNodeID(20))
+}
+
+func TestQueryViewPublishesWorkerDownBeforeResourceGroupRemoval(t *testing.T) {
+	const address = "10.0.0.1:21123"
+	oldSession := createTestSession(10, address, false)
+	newSession := createTestSession(20, address, false)
+	for _, tc := range []struct {
+		name      string
+		coldStart bool
+		depart    func(*Server) error
+	}{
+		{
+			name: "session deletion",
+			depart: func(s *Server) error {
+				s.handleSessionEvent(&sessionutil.SessionEvent{EventType: sessionutil.SessionDelEvent, Session: oldSession})
+				return nil
+			},
+		},
+		{
+			name: "relist misses the old session before a buffered add",
+			depart: func(s *Server) error {
+				if err := s.rewatchNodes(map[string]*sessionutil.Session{}); err != nil {
+					return err
+				}
+				s.handleSessionEvent(&sessionutil.SessionEvent{EventType: sessionutil.SessionAddEvent, Session: oldSession})
+				return nil
+			},
+		},
+		{
+			name: "new session replaces the old address",
+			depart: func(s *Server) error {
+				s.handleSessionEvent(&sessionutil.SessionEvent{EventType: sessionutil.SessionAddEvent, Session: newSession})
+				return nil
+			},
+		},
+		{
+			name:      "cold relist deduplicates the old address",
+			coldStart: true,
+			depart: func(s *Server) error {
+				return s.rewatchNodes(map[string]*sessionutil.Session{"querynode-10": oldSession, "querynode-20": newSession})
+			},
+		},
+		{
+			name:      "cold relist only finds the old node in resource group metadata",
+			coldStart: true,
+			depart: func(s *Server) error {
+				return s.rewatchNodes(map[string]*sessionutil.Session{"querynode-20": newSession})
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			catalog := metastoreMocks.NewQueryCoordCatalog(t)
+			catalog.EXPECT().SaveResourceGroup(mock.Anything, mock.Anything).Return(nil).Maybe()
+			server := createSimpleTestServer()
+			server.metricsCacheManager = metricsinfo.NewMetricsCacheManager()
+			rm := meta.NewResourceManager(catalog, server.nodeMgr)
+			server.meta = &meta.Meta{ResourceManager: rm}
+			if tc.coldStart {
+				catalog.EXPECT().GetResourceGroups(mock.Anything).Return([]*querypb.ResourceGroup{{
+					Name:   meta.DefaultResourceGroupName,
+					Nodes:  []int64{10},
+					Config: rm.GetResourceGroup(ctx, meta.DefaultResourceGroupName).GetConfig(),
+				}}, nil)
+				require.NoError(t, rm.Recover(ctx))
+			}
+			var onNode func(int64, *qnmanager.NodeInfo)
+			replay := mockey.Mock((*fakeRuntimeQueryNodeClient).RegisterQueryNodeListener).To(
+				func(_ *fakeRuntimeQueryNodeClient, _ context.Context, listener func(int64, *qnmanager.NodeInfo)) (func(), error) {
+					onNode = listener
+					listener(10, &qnmanager.NodeInfo{ServerID: 10})
+					return func() {}, nil
+				},
+			).Build()
+			t.Cleanup(func() { replay.UnPatch() })
+			publisher, err := nodeview.NewQueryNodePublisher(ctx, &fakeRuntimeQueryNodeClient{}, rm)
+			require.NoError(t, err)
+			t.Cleanup(publisher.Close)
+			server.qviewsRuntime = &qviewsRuntime{nodePublisher: publisher}
+			live := make(map[int64]*api.NodeInfo)
+			t.Cleanup(publisher.RegisterNodeListener(func(id int64, info *api.NodeInfo) { live[id] = info }))
+			if !tc.coldStart {
+				server.handleSessionEvent(&sessionutil.SessionEvent{EventType: sessionutil.SessionAddEvent, Session: oldSession})
+			}
+			require.Equal(t, meta.DefaultResourceGroupName, rm.GetResourceGroupByNodeID(10))
+			require.True(t, live[10].Alive)
+			var hadOld bool
+			observedRemoval := false
+			t.Cleanup(rm.RegisterResourceGroupListener(func(group string, nodes []int64) {
+				if group != meta.DefaultResourceGroupName {
+					return
+				}
+				containsOld := slices.Contains(nodes, int64(10))
+				if hadOld && !containsOld {
+					require.Nil(t, live[10])
+					observedRemoval = true
+				}
+				hadOld = containsOld
+			}))
+			require.NoError(t, tc.depart(server))
+			require.Nil(t, live[10])
+			require.Nil(t, live[20], "placement must wait for resolver discovery")
+			require.True(t, observedRemoval)
+			onNode(10, &qnmanager.NodeInfo{ServerID: 10, ServerLabels: map[string]string{sessionutil.LabelResourceGroup: meta.DefaultResourceGroupName}})
+			require.Nil(t, live[10], "an older resolver update must not reactivate the old node")
+			onNode(20, &qnmanager.NodeInfo{ServerID: 20})
+			require.True(t, live[20].Alive)
+			onNode(10, nil)
+			require.Nil(t, live[10])
+		})
+	}
 }
 
 func TestRewatchNodesColdStartWithNodeFilter(t *testing.T) {

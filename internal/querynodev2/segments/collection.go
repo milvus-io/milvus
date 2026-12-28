@@ -18,7 +18,6 @@ package segments
 
 import (
 	"context"
-	"encoding/base64"
 	"sync"
 
 	"github.com/samber/lo"
@@ -27,8 +26,8 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
-	"github.com/milvus-io/milvus/internal/util/hookutil"
 	"github.com/milvus-io/milvus/internal/util/segcore"
+	"github.com/milvus-io/milvus/internal/util/segcore/loadresource"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -50,11 +49,6 @@ type CollectionManager interface {
 	// returns true if the collection ref count goes 0, or the collection not exists,
 	// return false otherwise
 	Unref(collectionID int64, count uint32) bool
-	// UpdateSchema updates the underlying collection schema of the provided collection.
-	// schemaBarrierTs is the DDL/update barrier timestamp, not the logical schema
-	// version. The manager derives the logical schema version from schema.Version
-	// when a schema payload is present.
-	UpdateSchema(collectionID int64, schema *schemapb.CollectionSchema, schemaBarrierTs uint64) error
 }
 
 type collectionManager struct {
@@ -152,7 +146,8 @@ func (m *collectionManager) PutOrRef(collectionID int64, schema *schemapb.Collec
 	}
 	mlog.Debug(context.TODO(), "new collection created", mlog.Int64("collectionID", collectionID))
 
-	collection.Ref(1)
+	// newCollection already refreshed the cipher context for this binding.
+	collection.refCount.Inc()
 	m.collections[collectionID] = collection
 	m.updateMetric()
 	return nil
@@ -179,36 +174,6 @@ func (m *collectionManager) putOrRefExisting(collectionID int64, collection *Col
 	return nil
 }
 
-func (m *collectionManager) UpdateSchema(collectionID int64, schema *schemapb.CollectionSchema, schemaBarrierTs uint64) error {
-	collection, ok := m.acquireCollectionLease(collectionID)
-	if !ok {
-		return merr.WrapErrCollectionNotFound(collectionID, "collection not found in querynode collection manager")
-	}
-	defer m.Unref(collectionID, 1)
-
-	logicalSchemaVersion := getUpdateSchemaVersion(schema, schemaBarrierTs)
-	// A schema update carries two ordering domains:
-	// - schema.Version is the logical collection schema version and prevents
-	//   older schema payloads from overwriting newer fields/functions.
-	// - schemaBarrierTs is the DDL barrier timestamp and advances for
-	//   properties-only schema snapshots such as ttl_field changes.
-	_, _, err := collection.applySchemaUpdate(schema, logicalSchemaVersion, schemaBarrierTs)
-	return err
-}
-
-// ShouldUpdateCollectionSchema reports whether an UpdateSchema payload would
-// change the collection snapshot. Callers that have side effects outside the
-// collection manager use this to skip stale/no-op schema messages before those
-// side effects run.
-func ShouldUpdateCollectionSchema(collection *Collection, schema *schemapb.CollectionSchema, schemaBarrierTs uint64) bool {
-	if collection == nil {
-		return false
-	}
-	logicalSchemaVersion := getUpdateSchemaVersion(schema, schemaBarrierTs)
-	_, shouldUpdate := prepareCollectionSchemaUpdate(collection, logicalSchemaVersion, schemaBarrierTs)
-	return shouldUpdate
-}
-
 func prepareCollectionSchemaUpdate(collection *Collection, logicalSchemaVersion uint64, schemaBarrierTs uint64) (collectionSchemaUpdatePlan, bool) {
 	_, currentVersion, currentBarrierTs, currentSegcoreSchemaVersion := collection.schemaSnapshotWithSegcoreSchemaVersion()
 	// Never allow logical schema version rollback, even if the incoming message
@@ -233,19 +198,6 @@ func prepareCollectionSchemaUpdate(collection *Collection, logicalSchemaVersion 
 		schemaBarrierTs:      appliedBarrierTs,
 		segcoreSchemaVersion: currentSegcoreSchemaVersion + 1,
 	}, true
-}
-
-func getUpdateSchemaVersion(schema *schemapb.CollectionSchema, schemaBarrierTs uint64) uint64 {
-	// QueryNode orders schema freshness by the logical collection schema version
-	// when the schema payload is present. Version 0 is a valid initial schema
-	// version, so presence of schema, not non-zero value, selects this path.
-	if schema != nil {
-		return uint64(schema.GetVersion())
-	}
-	// Compatibility fallback for old or malformed call paths without schema:
-	// the only available ordering value is the barrier timestamp that used to be
-	// consumed as this method's version argument.
-	return schemaBarrierTs
 }
 
 // getLoadMetaSchemaVersion seeds a loaded collection's schema freshness version.
@@ -328,7 +280,7 @@ type collectionSchemaSnapshot struct {
 // In a query node, `Collection` is a replica info of a collection in these query node.
 type Collection struct {
 	mu                 sync.RWMutex // protects colllectionPtr
-	schemaTransitionMu sync.RWMutex // serializes schema transitions with insert payload conversion and growing writes
+	schemaTransitionMu sync.RWMutex // serializes schema and index metadata updates
 	ccollection        *segcore.CCollection
 	schemaOwner        *Collection // non-nil only for borrowed immutable load scopes
 	id                 int64
@@ -521,13 +473,6 @@ func (c *Collection) updateSchema(schema *schemapb.CollectionSchema, version uin
 	return c.ccollection.UpdateSchema(schema, version)
 }
 
-func (c *Collection) applySchemaUpdate(schema *schemapb.CollectionSchema, logicalSchemaVersion uint64, schemaBarrierTs uint64) (collectionSchemaUpdatePlan, bool, error) {
-	c.lockSchemaTransitionForUpdate()
-	defer c.unlockSchemaTransitionForUpdate()
-
-	return c.applySchemaUpdateLocked(schema, logicalSchemaVersion, schemaBarrierTs)
-}
-
 func (c *Collection) applyLoadUpdate(schema *schemapb.CollectionSchema, meta *segcorepb.CollectionIndexMeta, logicalSchemaVersion uint64, schemaBarrierTs uint64) (collectionSchemaUpdatePlan, bool, error) {
 	c.lockSchemaTransitionForUpdate()
 	defer c.unlockSchemaTransitionForUpdate()
@@ -566,16 +511,6 @@ func (c *Collection) lockSchemaTransitionForUpdate() {
 
 func (c *Collection) unlockSchemaTransitionForUpdate() {
 	c.schemaTransitionMu.Unlock()
-}
-
-// WithInsertSchemaTransition keeps payload conversion and growing writes in
-// one schema epoch. A schema update cannot change the native collection until
-// fn returns.
-func (c *Collection) WithInsertSchemaTransition(fn func(schema *schemapb.CollectionSchema)) {
-	c.schemaTransitionMu.RLock()
-	defer c.schemaTransitionMu.RUnlock()
-
-	fn(c.Schema())
 }
 
 func (c *Collection) setSchema(schema *schemapb.CollectionSchema, logicalSchemaVersion uint64, schemaBarrierTs uint64, segcoreSchemaVersion uint64) {
@@ -659,9 +594,12 @@ func (c *Collection) GetLoadType() querypb.LoadType {
 }
 
 func (c *Collection) Ref(count uint32) uint32 {
-	refCount := c.refCount.Add(count)
-	putOrUpdateStorageContext(c.Schema().GetProperties(), c.ID())
-	return refCount
+	refs := c.refCount.Add(count)
+	if err := segcore.RefreshCollectionCipherContext(c.Schema().GetProperties(), c.ID()); err != nil {
+		mlog.Error(context.TODO(), "failed to refresh collection cipher context",
+			mlog.FieldCollectionID(c.ID()), mlog.Err(err))
+	}
+	return refs
 }
 
 func (c *Collection) Unref(count uint32) uint32 {
@@ -707,7 +645,7 @@ func newCollection(collectionID int64, schema *schemapb.CollectionSchema, indexM
 	if indexMeta != nil && len(indexMeta.GetIndexMetas()) > 0 && indexMeta.GetMaxIndexRowCount() > 0 {
 		req.IndexMeta = indexMeta
 		for _, indexMeta := range indexMeta.GetIndexMetas() {
-			isGpuIndex = gpuIndexRequiresGpu(indexMeta.GetIndexParams())
+			isGpuIndex = loadresource.IndexRequiresGPU(indexMeta.GetIndexParams())
 			if isGpuIndex {
 				break
 			}
@@ -804,33 +742,11 @@ func DeleteCollection(collection *Collection) {
 	collection.mu.Lock()
 	defer collection.mu.Unlock()
 
-	if hookutil.IsClusterEncryptionEnabled() {
-		ez := hookutil.GetEzByCollProperties(collection.Schema().GetProperties(), collection.ID())
-		if ez != nil {
-			if err := segcore.UnRefPluginContext(ez); err != nil {
-				mlog.Error(context.TODO(), "failed to unref plugin context", mlog.Int64("collectionID", collection.ID()), mlog.Err(err))
-			}
-		}
-	}
-
 	if collection.ccollection == nil {
 		return
 	}
 	collection.ccollection.Release()
 	collection.ccollection = nil
-}
-
-func putOrUpdateStorageContext(properties []*commonpb.KeyValuePair, collectionID int64) {
-	if hookutil.IsClusterEncryptionEnabled() {
-		ez := hookutil.GetEzByCollProperties(properties, collectionID)
-		if ez != nil {
-			key := hookutil.GetCipher().GetUnsafeKey(ez.EzID, ez.CollectionID)
-			err := segcore.PutOrRefPluginContext(ez, base64.StdEncoding.EncodeToString(key))
-			if err != nil {
-				mlog.Error(context.TODO(), "failed to put or update plugin context", mlog.Int64("collectionID", collectionID), mlog.Err(err))
-			}
-		}
-	}
 }
 
 var (

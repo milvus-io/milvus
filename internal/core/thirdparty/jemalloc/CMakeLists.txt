@@ -67,7 +67,18 @@ ExternalProject_Add(
         jemalloc_ep
         PREFIX ${CMAKE_BINARY_DIR}/3rdparty_download/jemalloc-subbuild
         URL ${JEMALLOC_SOURCE_URL}
-        PATCH_COMMAND touch doc/jemalloc.3 doc/jemalloc.html
+        # std::__throw_bad_alloc() is a libstdc++ private symbol that gcc-16
+        # removed from its public headers, so jemalloc 5.2.1 fails to build on
+        # gcc-16. Replace it with the standard throw std::bad_alloc() (what
+        # upstream jemalloc 5.4.0 does); handleOOM already compiles with
+        # exceptions enabled, so the semantics are unchanged. The guard is
+        # idempotent: an already-patched source tree (patch step re-run) skips
+        # the substitution, and an unpatched tree fails the build at the patch
+        # step if the pattern is absent (e.g. MILVUS_JEMALLOC_URL points at a
+        # version with a different layout), instead of surfacing the same
+        # obscure gcc-16 error later.
+        PATCH_COMMAND sh -c "grep -q 'throw std::bad_alloc()' src/jemalloc_cpp.cpp || (grep -q 'std::__throw_bad_alloc()' src/jemalloc_cpp.cpp && sed -i 's/std::__throw_bad_alloc()/throw std::bad_alloc()/g' src/jemalloc_cpp.cpp)"
+        COMMAND touch doc/jemalloc.3 doc/jemalloc.html
         CONFIGURE_COMMAND ${JEMALLOC_CONFIGURE_COMMAND}
         BUILD_IN_SOURCE 1
         BUILD_COMMAND ${JEMALLOC_BUILD_COMMAND}

@@ -204,7 +204,7 @@ func parseExprTemplateInner(schema *typeutil.SchemaHelper, exprStr string, visit
 		}
 	}
 
-	return predicate.expr, nil
+	return normalizeLogicalOperand(predicate.expr), nil
 }
 
 func ParseExprTemplate(schema *typeutil.SchemaHelper, exprStr string, visitorArgs *ParserVisitorArgs) (*planpb.Expr, error) {
@@ -239,10 +239,15 @@ func parseExprInner(schema *typeutil.SchemaHelper, exprStr string, exprTemplateV
 	}
 
 	var membershipBudget *MembershipPreflightBudget
+	var disallowApproximateMembership bool
 	if visitorArgs != nil {
 		membershipBudget = visitorArgs.MembershipBudget
+		disallowApproximateMembership = visitorArgs.DisallowApproximateMembership
 	}
-	if err := fillExpressionValueWithBudgetAndSchema(expr, valueMap, membershipBudget, schema); err != nil {
+	if err := fillExpressionValueWithOptions(expr, valueMap, membershipBudget, schema, disallowApproximateMembership); err != nil {
+		return nil, err
+	}
+	if err := validateNoNaNInExpr(expr); err != nil {
 		return nil, err
 	}
 	if visitorArgs != nil && visitorArgs.OnParsedExpr != nil {
@@ -483,6 +488,13 @@ func CreateSearchScorer(schema *typeutil.SchemaHelper, function *schemapb.Functi
 				// code, so an over-limit scorer filter surfaced as 2201 while the
 				// identical main predicate surfaced as 1102.
 				return nil, merr.Wrap(err, "parse scorer filter failed")
+			}
+			// Scorers evaluate predicates directly and cannot run plan-level operators.
+			if expr.GetElementFilterExpr() != nil {
+				return nil, merr.WrapErrParameterInvalidMsg("element_filter is not supported in boost filter")
+			}
+			if walkExpr(expr, func(node *planpb.Expr) bool { return node.GetRandomSampleExpr() != nil }) {
+				return nil, merr.WrapErrParameterInvalidMsg("random_sample is not supported in boost filter")
 			}
 			scorer.Filter = expr
 		}

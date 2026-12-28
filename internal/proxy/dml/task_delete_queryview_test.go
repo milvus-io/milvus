@@ -293,7 +293,11 @@ func TestComplexDeleteQueryViewReplansEachAttempt(t *testing.T) {
 
 func TestComplexDeleteQueryViewRequiresQueryRunner(t *testing.T) {
 	runner := &DeleteRunner{node: &mockTaskNode{}}
-	require.ErrorIs(t, runner.complexDeleteByQueryView(context.Background()), merr.ErrServiceInternal)
+	err := runner.complexDelete(t.Context())
+	require.ErrorIs(t, err, merr.ErrServiceInternal)
+	require.ErrorContains(t, err, "view query client is not initialized")
+	runner.SetViewQueryClient(&testViewQueryClient{})
+	require.ErrorIs(t, runner.complexDelete(context.Background()), merr.ErrServiceInternal)
 }
 
 // A drop and recreate, or an alias reassignment, must not redirect the delete.
@@ -304,9 +308,9 @@ func TestComplexDeleteRetryRejectsReplacementCollection(t *testing.T) {
 	runner := &DeleteRunner{
 		node: &mockUpsertNode{}, metaCache: cache,
 		req:          &milvuspb.DeleteRequest{DbName: "db", CollectionName: "tenant", Expr: "value < 3"},
-		collectionID: 10, readAttempted: true,
+		collectionID: 10, readAttempted: true, viewQueryClient: &testViewQueryClient{},
 	}
 
-	require.ErrorIs(t, runner.complexDeleteByQueryView(t.Context()), merr.ErrCollectionNotFound)
+	require.ErrorIs(t, runner.complexDelete(t.Context()), merr.ErrCollectionNotFound)
 	require.EqualValues(t, 10, runner.collectionID)
 }

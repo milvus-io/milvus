@@ -15,12 +15,13 @@ import (
 // publishedRecoveryBase reuses ordinary placement policy with a retained read
 // obligation instead of the target schema's newer materialized membership.
 type publishedRecoveryBase struct {
-	collectionID    int64
-	shardID         qviews.ShardID
-	dataVersion     qviews.DataVersion
-	schemaVersion   int32
-	loadInfoVersion uint64
-	shard           *ShardDataView
+	collectionID              int64
+	shardID                   qviews.ShardID
+	dataVersion               qviews.DataVersion
+	minimumHandoffDataVersion qviews.DataVersion
+	schemaVersion             int32
+	loadInfoVersion           uint64
+	shard                     *ShardDataView
 }
 
 func newPublishedRecoveryBase(id qviews.ShardID, recovery *coordview.PublishedRecovery) *publishedRecoveryBase {
@@ -42,6 +43,11 @@ func newPublishedRecoveryBase(id qviews.ShardID, recovery *coordview.PublishedRe
 			}
 			for i, segmentID := range part.GetSegmentIds() {
 				segment := &SegmentDataView{SegmentID: segmentID, LogicalSize: recovery.Sizes[segmentID]}
+				if len(part.SegmentRowCounts) == len(part.SegmentIds) {
+					segment.RowNum = part.SegmentRowCounts[i]
+				} else {
+					segment.MissingRowCount = true
+				}
 				if i < len(part.GetSegmentManifestVersions()) {
 					segment.ManifestVersion = part.GetSegmentManifestVersions()[i]
 				}
@@ -55,10 +61,12 @@ func newPublishedRecoveryBase(id qviews.ShardID, recovery *coordview.PublishedRe
 		}
 	}
 	api.PrepareCollectionDataView(&CollectionDataView{Shards: []*ShardDataView{shard}})
+	dataVersion := qviews.FromProtoDataVersion(meta.GetVersion().GetDataVersion())
 	return &publishedRecoveryBase{
 		collectionID: meta.GetCollectionId(), shardID: id,
-		dataVersion:   qviews.FromProtoDataVersion(meta.GetVersion().GetDataVersion()),
-		schemaVersion: meta.GetSchemaVersion(), loadInfoVersion: meta.GetLoadInfoVersion(), shard: shard,
+		dataVersion:               dataVersion,
+		minimumHandoffDataVersion: qviews.EffectiveHandoffMinimum(dataVersion, qviews.FromProtoDataVersion(meta.GetMinimumHandoffDataVersion())),
+		schemaVersion:             meta.GetSchemaVersion(), loadInfoVersion: meta.GetLoadInfoVersion(), shard: shard,
 	}
 }
 

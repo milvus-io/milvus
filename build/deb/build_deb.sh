@@ -1,6 +1,6 @@
 #!/bin/bash
 
-if [[ -e /milvus/configs/ssl/fipsmodule-validated.cnf ]]; then
+if [[ -e /milvus/configs/ssl/fipsmodule-validated.cnf || -e /milvus/lib/milvus-system-fips ]]; then
     echo "FIPS requires the Milvus container layout and is unavailable for Debian packages" >&2
     exit 1
 fi

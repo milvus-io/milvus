@@ -105,11 +105,12 @@ var _ nodescheduler.Task = resourceReadyTask{}
 
 // Retaining the callback retains the old DataView's files until subtraction finishes.
 type resourceReleaseTask struct {
-	resources    *viewResources
-	closeRuntime bool
-	runtime      *QueryRuntime
-	version      qviews.DataVersion
-	onDropped    func()
+	resources                *viewResources
+	closeRuntime             bool
+	runtime                  *QueryRuntime
+	version                  qviews.DataVersion
+	requiredStreamingVersion int64
+	onDropped                func()
 }
 
 func (t resourceReleaseTask) Execute(ctx context.Context) error {
@@ -120,7 +121,7 @@ func (t resourceReleaseTask) Execute(ctx context.Context) error {
 	if t.closeRuntime {
 		err = t.runtime.tryClose()
 	} else {
-		err = t.runtime.BeforeRelease(ctx, t.version)
+		err = t.runtime.BeforeRelease(ctx, t.version, t.requiredStreamingVersion)
 	}
 	if err != nil {
 		return errors.Mark(err, nodescheduler.ErrDelay)

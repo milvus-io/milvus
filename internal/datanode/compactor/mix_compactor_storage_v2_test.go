@@ -23,6 +23,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -130,7 +131,7 @@ func (s *MixCompactionTaskStorageV2Suite) TestCompactDupPK_MixToV2Format() {
 	s.task.plan.SegmentBinlogs = make([]*datapb.CompactionSegmentBinlogs, 0)
 	for _, segID := range segments {
 		s.initSegBuffer(1, segID)
-		kvs, fBinlogs, err := serializeWrite(context.TODO(), alloc, s.segWriter)
+		kvs, fBinlogs, err := s.segWriter.Serialize(alloc)
 		s.Require().NoError(err)
 		s.mockBinlogIO.EXPECT().Download(mock.Anything, mock.MatchedBy(func(keys []string) bool {
 			left, right := lo.Difference(keys, lo.Keys(kvs))
@@ -210,26 +211,31 @@ func (s *MixCompactionTaskStorageV2Suite) TestCompactDupPK_V2ToV2Format() {
 	s.Empty(segment.Deltalogs)
 }
 
-// TestCompactKeepsInputSizedBloomFilterForSingleOutput deletes most input rows, so the output segment has far fewer rows than
-// the input. A single-output estimate must retain the existing BF sizing even when deferred sizing is enabled.
-func (s *MixCompactionTaskStorageV2Suite) TestCompactKeepsInputSizedBloomFilterForSingleOutput() {
-	s.testCompactSingleOutputBloomFilter(storage.StorageV2, false)
+// After high deletes, a single blocked Bloom filter is sized to the surviving rows.
+func (s *MixCompactionTaskStorageV2Suite) TestCompactSizesBloomFilterForSingleOutput() {
+	s.testCompactSingleOutputBloomFilter(storage.StorageV2, false, bloomfilter.BlockedBF)
 }
 
-func (s *MixCompactionTaskStorageV2Suite) TestCompactKeepsInputSizedBloomFilterForSingleOutputV3() {
-	s.testCompactSingleOutputBloomFilter(storage.StorageV3, false)
+func (s *MixCompactionTaskStorageV2Suite) TestCompactSizesBloomFilterForSingleOutputV3() {
+	s.testCompactSingleOutputBloomFilter(storage.StorageV3, false, bloomfilter.BlockedBF)
+}
+
+func (s *MixCompactionTaskStorageV2Suite) TestCompactKeepsInputSizedBasicBloomFilter() {
+	s.testCompactSingleOutputBloomFilter(storage.StorageV2, false, bloomfilter.BasicBF)
 }
 
 func (s *MixCompactionTaskStorageV2Suite) TestCompactOverestimatedBloomFilterOutputs() {
-	s.testCompactSingleOutputBloomFilter(storage.StorageV2, true)
+	s.testCompactSingleOutputBloomFilter(storage.StorageV2, true, bloomfilter.BlockedBF)
 }
 
 func (s *MixCompactionTaskStorageV2Suite) TestCompactOverestimatedBloomFilterOutputsV3() {
-	s.testCompactSingleOutputBloomFilter(storage.StorageV3, true)
+	s.testCompactSingleOutputBloomFilter(storage.StorageV3, true, bloomfilter.BlockedBF)
 }
 
-func (s *MixCompactionTaskStorageV2Suite) testCompactSingleOutputBloomFilter(version int64, overestimate bool) {
+func (s *MixCompactionTaskStorageV2Suite) testCompactSingleOutputBloomFilter(version int64, overestimate bool, bfType bloomfilter.BFType) {
 	pt := paramtable.Get()
+	s.Require().NoError(pt.Save(pt.CommonCfg.BloomFilterType.Key, bfType.String()))
+	defer pt.Reset(pt.CommonCfg.BloomFilterType.Key)
 	// Deliberately disagree with the plan to verify the local setting is ignored.
 	s.Require().NoError(pt.Save(pt.DataNodeCfg.EnableDeferredBloomFilter.Key, "false"))
 	defer pt.Reset(pt.DataNodeCfg.EnableDeferredBloomFilter.Key)
@@ -239,11 +245,14 @@ func (s *MixCompactionTaskStorageV2Suite) testCompactSingleOutputBloomFilter(ver
 	const rowsPerSegment, deletedPerSegment = 100, 90
 	segments := []int64{1001, 1002, 1003}
 	statsBlobs := make(map[string][]byte)
+	var statsMu sync.Mutex
 	if version == storage.StorageV2 {
 		s.mockBinlogIO.EXPECT().Upload(mock.Anything, mock.Anything).RunAndReturn(func(_ context.Context, kvs map[string][]byte) error {
 			for k, v := range kvs {
 				if strings.Contains(k, common.SegmentStatslogPath) {
+					statsMu.Lock()
 					statsBlobs[k] = v
+					statsMu.Unlock()
 				}
 			}
 			return nil
@@ -254,7 +263,7 @@ func (s *MixCompactionTaskStorageV2Suite) testCompactSingleOutputBloomFilter(ver
 	s.task.plan.SegmentBinlogs = make([]*datapb.CompactionSegmentBinlogs, 0)
 	for _, segID := range segments {
 		s.initMultiRowsSegBuffer(segID, rowsPerSegment, 3)
-		kvs, fBinlogs, err := serializeWrite(context.TODO(), alloc, s.segWriter)
+		kvs, fBinlogs, err := s.segWriter.Serialize(alloc)
 		s.Require().NoError(err)
 		s.mockBinlogIO.EXPECT().Download(mock.Anything, mock.MatchedBy(func(keys []string) bool {
 			left, right := lo.Difference(keys, lo.Keys(kvs))
@@ -308,15 +317,17 @@ func (s *MixCompactionTaskStorageV2Suite) testCompactSingleOutputBloomFilter(ver
 	}
 	stats := s.readOutputPkStats(result.GetSegments()[0], statsBlobs, version)
 	fp := paramtable.Get().CommonCfg.MaxBloomFalsePositive.GetAsFloat()
-	inputRows := int64(len(segments) * rowsPerSegment)
-	expectedRows := inputRows
 	if overestimate {
 		s.Greater(s.task.estimatedOutputSegmentCount, int64(1))
-		expectedRows = outputRows
 	} else {
 		s.LessOrEqual(s.task.estimatedOutputSegmentCount, int64(1))
 	}
-	s.Equal(bloomfilter.NewBloomFilterWithType(uint(expectedRows), fp, bloomfilter.BlockBFName).Cap(), stats.BF.Cap())
+	expectedRows := uint(outputRows)
+	if bfType == bloomfilter.BasicBF {
+		expectedRows = uint(len(segments) * rowsPerSegment)
+	}
+	s.Equal(bfType, stats.BFType)
+	s.Equal(bloomfilter.NewBloomFilterWithType(expectedRows, fp, bfType.String()).Cap(), stats.BF.Cap())
 	for _, segID := range segments {
 		for i := int64(deletedPerSegment); i < rowsPerSegment; i++ {
 			var key [8]byte
@@ -358,18 +369,20 @@ func (s *MixCompactionTaskStorageV2Suite) testCompactSizesBloomFilterPerOutputSe
 	s.task.compactionParams.EnableDeferredBloomFilter = enabled
 	s.task.compactionParams.StorageVersion = version
 	s.task.compactionParams.UseLoonFFI = version == storage.StorageV3
-	// Each input fits in one record. A one-byte target forces rotation before
-	// the next record, producing differently sized output segments.
+	// The target is two fifths of the input, so the writer cuts the input into
+	// full output segments and a smaller last one.
 	rows := []int64{100, 200, 30}
 	const inputRows = 330
-	s.task.plan.MaxSize = 1
 	s.task.plan.SegmentBinlogs = nil
 	statsBlobs := make(map[string][]byte)
+	var statsMu sync.Mutex
 	if version == storage.StorageV2 {
 		s.mockBinlogIO.EXPECT().Upload(mock.Anything, mock.Anything).RunAndReturn(func(_ context.Context, kvs map[string][]byte) error {
 			for k, v := range kvs {
 				if strings.Contains(k, common.SegmentStatslogPath) {
+					statsMu.Lock()
 					statsBlobs[k] = v
+					statsMu.Unlock()
 				}
 			}
 			return nil
@@ -379,7 +392,7 @@ func (s *MixCompactionTaskStorageV2Suite) testCompactSizesBloomFilterPerOutputSe
 	for i, n := range rows {
 		seed := int64(1000 * (i + 1))
 		s.initMultiRowsSegBuffer(seed, n, 1)
-		kvs, fBinlogs, err := serializeWrite(context.TODO(), alloc, s.segWriter)
+		kvs, fBinlogs, err := s.segWriter.Serialize(alloc)
 		s.Require().NoError(err)
 		s.mockBinlogIO.EXPECT().Download(mock.Anything, mock.MatchedBy(func(keys []string) bool {
 			left, right := lo.Difference(keys, lo.Keys(kvs))
@@ -390,6 +403,24 @@ func (s *MixCompactionTaskStorageV2Suite) testCompactSizesBloomFilterPerOutputSe
 			SegmentID:    seed,
 			FieldBinlogs: lo.Values(fBinlogs),
 		})
+	}
+
+	var inputSize int64
+	for _, seg := range s.task.plan.SegmentBinlogs {
+		for _, field := range seg.FieldBinlogs {
+			for _, binlog := range field.Binlogs {
+				inputSize += binlog.GetMemorySize()
+			}
+		}
+	}
+	s.Require().Positive(inputSize)
+	s.task.plan.MaxSize = inputSize * 2 / 5
+	// The primary keys in input order. Each output holds a consecutive run.
+	pks := make([]int64, 0, inputRows)
+	for i, n := range rows {
+		for pk := int64(1000 * (i + 1)); pk < int64(1000*(i+1))+n; pk++ {
+			pks = append(pks, pk)
+		}
 	}
 
 	if underestimate {
@@ -406,9 +437,9 @@ func (s *MixCompactionTaskStorageV2Suite) testCompactSizesBloomFilterPerOutputSe
 
 	result, err := s.task.Compact()
 	s.Require().NoError(err)
-	s.Require().Len(result.GetSegments(), len(rows))
+	s.Require().Greater(len(result.GetSegments()), 1)
 	if version == storage.StorageV2 {
-		s.Require().Len(statsBlobs, len(rows))
+		s.Require().Len(statsBlobs, len(result.GetSegments()))
 	}
 	if underestimate {
 		s.Equal(int64(1), s.task.estimatedOutputSegmentCount)
@@ -417,25 +448,33 @@ func (s *MixCompactionTaskStorageV2Suite) testCompactSizesBloomFilterPerOutputSe
 	}
 	fp := paramtable.Get().CommonCfg.MaxBloomFalsePositive.GetAsFloat()
 	var totalRows int64
-	for i, segment := range result.GetSegments() {
-		s.Require().Equal(rows[i], segment.GetNumOfRows())
-		totalRows += segment.GetNumOfRows()
+	outputRows := make([]int64, 0, len(result.GetSegments()))
+	for _, segment := range result.GetSegments() {
+		n := segment.GetNumOfRows()
+		s.Require().Positive(n)
+		s.Require().LessOrEqual(totalRows+n, int64(inputRows))
+		outputPKs := pks[totalRows : totalRows+n]
+		totalRows += n
+		outputRows = append(outputRows, n)
 		stats := s.readOutputPkStats(segment, statsBlobs, version)
+		s.Equal(bloomfilter.BlockedBF, stats.BFType)
 		expectedRows := uint(inputRows)
-		if enabled && !underestimate {
-			expectedRows = uint(rows[i])
+		if enabled {
+			expectedRows = uint(n)
 			s.Less(stats.BF.Cap(), bloomfilter.NewBloomFilterWithType(inputRows, fp, bloomfilter.BlockBFName).Cap())
 		}
 		s.Equal(bloomfilter.NewBloomFilterWithType(expectedRows, fp, bloomfilter.BlockBFName).Cap(), stats.BF.Cap())
-		seed := int64(1000 * (i + 1))
-		s.Equal(seed, stats.MinPk.GetValue())
-		s.Equal(seed+rows[i]-1, stats.MaxPk.GetValue())
-		for pk := seed; pk < seed+rows[i]; pk++ {
+		s.Equal(outputPKs[0], stats.MinPk.GetValue())
+		s.Equal(outputPKs[len(outputPKs)-1], stats.MaxPk.GetValue())
+		for _, pk := range outputPKs {
 			var key [8]byte
 			common.Endian.PutUint64(key[:], uint64(pk))
 			s.True(stats.BF.Test(key[:]), "segment %d missing PK %d", segment.GetSegmentID(), pk)
 		}
 	}
+	// The outputs are differently sized, so a filter sized for one output
+	// does not fit the others by accident.
+	s.Greater(len(lo.Uniq(outputRows)), 1, "output rows %v", outputRows)
 	s.EqualValues(inputRows, totalRows)
 }
 
@@ -476,7 +515,6 @@ func (s *MixCompactionTaskStorageV2Suite) readOutputPkStats(
 	stats, err := storage.DeserializeStats([]*storage.Blob{{Value: blob}})
 	s.Require().NoError(err)
 	s.Require().Len(stats, 1)
-	s.Equal(bloomfilter.BlockedBF, stats[0].BFType)
 	return stats[0]
 }
 
@@ -526,6 +564,19 @@ func (s *MixCompactionTaskStorageV2Suite) TestCompactSortedSegment() {
 	s.EqualValues(7, len(segment.InsertLogs))
 	s.EqualValues(1, len(segment.Field2StatslogPaths))
 	s.Empty(segment.Deltalogs)
+}
+
+func (s *MixCompactionTaskStorageV2Suite) TestCompactSortedInputsForPKLookup() {
+	s.prepareCompactSortedSegment()
+	// The coordinator disables merge sort in the plan even for sorted inputs.
+	s.task.compactionParams.UseMergeSort = false
+	result, err := s.task.Compact()
+	s.Require().NoError(err)
+	s.Require().Len(result.GetSegments(), 1)
+	segment := result.GetSegments()[0]
+	s.False(segment.GetIsSorted())
+	s.EqualValues(291, segment.GetNumOfRows()) // Three inputs of 100 rows, each with three deletes.
+	s.Empty(segment.GetDeltalogs())
 }
 
 func (s *MixCompactionTaskStorageV2Suite) TestMergeNoExpiration_V1ToV2Format() {

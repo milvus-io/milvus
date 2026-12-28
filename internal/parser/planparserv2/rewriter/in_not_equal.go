@@ -149,8 +149,7 @@ func collectInNotEqualGroups(parts []*planpb.Expr, op planpb.BinaryExpr_BinaryOp
 
 func canCombineInNotEqual(group *inNotEqualGroup, included []*planpb.GenericValue) bool {
 	col := group.col
-	if col.GetDataType() == schemapb.DataType_Float ||
-		(col.GetIsElementLevel() && effectiveDataType(col) == schemapb.DataType_Float) {
+	if effectiveDataType(col) == schemapb.DataType_Float {
 		// Segcore narrows these literals to float32. Comparing their original
 		// float64 values here could remove the wrong values or predicates.
 		return false
@@ -190,7 +189,7 @@ func combineOrWithNotIn(group *inNotEqualGroup) *planpb.Expr {
 		lists = append(lists, group.exclusionValues[start:operand.valueEnd])
 		start = operand.valueEnd
 	}
-	excluded, ok := intersectSortedTermValues(lists)
+	excluded, ok := intersectSortedTermValuesForColumn(group.col, lists)
 	if !ok {
 		return nil
 	}

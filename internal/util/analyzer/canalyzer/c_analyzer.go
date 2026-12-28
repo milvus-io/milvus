@@ -31,7 +31,7 @@ func (impl *CAnalyzer) NewTokenStream(text string) (interfaces.TokenStream, erro
 	cText := C.CString(text)
 	defer C.free(unsafe.Pointer(cText))
 	var ptr C.CTokenStream
-	status := C.create_token_stream(impl.ptr, cText, (C.uint32_t)(len(text)), &ptr)
+	status := C.create_token_stream(impl.ptr, cText, C.size_t(len(text)), &ptr)
 	if err := HandleCStatus(&status, "failed to create token stream"); err != nil {
 		return nil, err
 	}

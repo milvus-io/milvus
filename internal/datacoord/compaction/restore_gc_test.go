@@ -32,7 +32,7 @@ import (
 func TestRestoreCompactionProofSurvivesTaskGC(t *testing.T) {
 	paramtable.Init()
 	ctx := t.Context()
-	catalog := kvdatacoord.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+	catalog := kvdatacoord.NewCatalog(meta.NewMetaMemoryKV(), "")
 	tasks, err := ctask.NewCompactionTaskMeta(ctx, catalog)
 	require.NoError(t, err)
 	plan := &datapb.CompactionTask{PlanID: 77, TriggerID: 100, Type: datapb.CompactionType_RestoreLevel0DeleteCompaction, TerminalState: datapb.CompactionTaskState_completed, State: datapb.CompactionTaskState_cleaned, EndTime: 1}

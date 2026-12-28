@@ -40,11 +40,14 @@ func TestCollectionBarrierFlushesAllEarlierSegmentsBeforeL0Completion(t *testing
 		name           string
 		emptyPartition bool
 		snapshot       bool
+		generic        bool
 	}{
 		{name: "drop_nonempty"},
 		{name: "drop_empty", emptyPartition: true},
 		{name: "snapshot_nonempty", snapshot: true},
 		{name: "snapshot_empty", emptyPartition: true, snapshot: true},
+		{name: "generic_index_barrier", generic: true},
+		{name: "generic_empty_barrier", generic: true, emptyPartition: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -95,6 +98,10 @@ func TestCollectionBarrierFlushesAllEarlierSegmentsBeforeL0Completion(t *testing
 					WithBody(&message.CreateSnapshotMessageBody{}).MustBuildMutable().WithTimeTick(100).
 					WithLastConfirmed(walimplstest.NewTestMessageID(100)).IntoImmutableMessage(walimplstest.NewTestMessageID(101))
 			}
+			if tc.generic {
+				b := message.NewCreateIndexMessageBuilderV2().WithHeader(&message.CreateIndexMessageHeader{CollectionId: 1}).WithBody(&message.CreateIndexMessageBody{}).WithBroadcast([]string{"v1"}, message.OptBuildBroadcastAckBarrier()).MustBuildBroadcast().WithBroadcastID(42)
+				raw = b.SplitIntoMutableMessage()[0].WithTimeTick(100).WithLastConfirmed(walimplstest.NewTestMessageID(100)).IntoImmutableMessage(walimplstest.NewTestMessageID(101))
+			}
 			tracker := messageack.NewTracker(utility.WALCheckpoint{}, nil, nil)
 			owner := tracker.Track(raw)
 			retained := owner.Clone()
@@ -104,6 +111,16 @@ func TestCollectionBarrierFlushesAllEarlierSegmentsBeforeL0Completion(t *testing
 			require.True(t, observed)
 			retained.Release()
 			owner.Release()
+			if tc.generic {
+				require.Empty(t, scheduler.tasks, "ACK mode must not introduce L1/L0 Flush")
+				require.Empty(t, committed)
+				for _, view := range module.segments {
+					require.Equal(t, streamingpb.SegmentAssignmentState_SEGMENT_ASSIGNMENT_STATE_GROWING, view.AssignmentMeta().GetState())
+				}
+				require.Zero(t, module.l0Materializer.MaterializedTimeTick())
+				require.EqualValues(t, 100, tracker.CompletedPoint().TimeTick)
+				return
+			}
 			expectedState := streamingpb.PartitionState_PARTITION_STATE_NORMAL
 			if tc.snapshot {
 				expectedState = streamingpb.PartitionState_PARTITION_STATE_NORMAL

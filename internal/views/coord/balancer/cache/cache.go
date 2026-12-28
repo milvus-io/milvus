@@ -439,7 +439,7 @@ func (c *Cache) PublishLoadConfig(id int64, cfg *loadmgr.LoadConfig, version uin
 	if next.config == cfg && next.configVersion == version {
 		return
 	}
-	key := idKey(id)
+	key := groupCollectionKey(id)
 	c.mu.Lock()
 	if next.config != nil {
 		for _, replica := range next.config.Replicas {
@@ -742,7 +742,7 @@ func (c *Cache) PublishNode(id int64, info *api.NodeInfo) {
 	oldGroup.nodes = oldGroup.nodes.remove(key[:])
 	c.storeGroupLocked(old.ResourceGroup, oldGroup)
 	group := c.groupLocked(next.info.ResourceGroup)
-	if next.info.Alive && !next.info.Stopping {
+	if next.info.Alive && !next.info.Stopping && next.info.ResourceGroup != "" {
 		group.nodes = group.nodes.set(key[:], id)
 	}
 	c.storeGroupLocked(next.info.ResourceGroup, group)

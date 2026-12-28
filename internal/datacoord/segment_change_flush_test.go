@@ -61,7 +61,7 @@ func newStreamingFlushTestWithRows(t *testing.T, rows int64) (*Server, *datapb.S
 	m.AddCollection(collection)
 	m.IndexCatalog = s.indexMeta
 	require.NoError(t, m.AddSegment(t.Context(), meta.NewSegmentInfo(parent)))
-	manager := dataview.NewManager(m.Catalog.(dataview.Catalog), nil)
+	manager := dataview.NewManager(m.Catalog, nil)
 	m.DataViewManager = manager
 	_, err = manager.OnCreateCollection(t.Context(), dataview.CreateCollectionDataViewEvent{CollectionID: 1, VChannels: collection.VChannelNames})
 	require.NoError(t, err)

@@ -36,6 +36,7 @@ import (
 	"github.com/milvus-io/milvus/internal/mocks"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/pkindexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/workerpb"
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -1611,6 +1612,151 @@ func TestQuerySlotResourceWireTags(t *testing.T) {
 	}
 }
 
+func TestCluster_PKIndexCompaction(t *testing.T) {
+	clusterID := paramtable.Get().CommonCfg.ClusterPrefix.GetValue()
+
+	t.Run("create", func(t *testing.T) {
+		mockNodeManager := NewMockNodeManager(t)
+		cluster := NewCluster(mockNodeManager)
+		mockClient := mocks.NewMockDataNodeClient(t)
+		mockNodeManager.EXPECT().GetClient(int64(1)).Return(mockClient, nil)
+		mockClient.EXPECT().CreateTask(mock.Anything, mock.MatchedBy(func(req *workerpb.CreateTaskRequest) bool {
+			props := taskcommon.NewProperties(req.GetProperties())
+			taskID, err := props.GetTaskID()
+			if err != nil {
+				return false
+			}
+			slot, err := props.GetTaskSlot()
+			if err != nil {
+				return false
+			}
+			return req.GetProperties()[taskcommon.ClusterIDKey] == clusterID &&
+				taskID == 77 && slot == 4 &&
+				req.GetProperties()[taskcommon.TypeKey] == taskcommon.PKIndexCompaction
+		})).Return(merr.Success(), nil)
+
+		err := cluster.CreatePKIndexCompaction(1, &pkindexpb.CompactionRequest{TaskId: 77}, 4, taskcommon.Resource{CPU: 3, Memory: 99 << 20})
+		assert.NoError(t, err)
+	})
+
+	t.Run("create rpc failed", func(t *testing.T) {
+		mockNodeManager := NewMockNodeManager(t)
+		cluster := NewCluster(mockNodeManager)
+		mockClient := mocks.NewMockDataNodeClient(t)
+		mockNodeManager.EXPECT().GetClient(mock.Anything).Return(mockClient, nil)
+		mockClient.EXPECT().CreateTask(mock.Anything, mock.Anything).Return(nil, errors.New("mock err"))
+
+		err := cluster.CreatePKIndexCompaction(1, &pkindexpb.CompactionRequest{TaskId: 77}, 4, taskcommon.Resource{CPU: 3, Memory: 99 << 20})
+		assert.Error(t, err)
+	})
+
+	t.Run("query", func(t *testing.T) {
+		mockNodeManager := NewMockNodeManager(t)
+		cluster := NewCluster(mockNodeManager)
+		mockClient := mocks.NewMockDataNodeClient(t)
+		mockNodeManager.EXPECT().GetClient(int64(1)).Return(mockClient, nil)
+
+		expected := &pkindexpb.CompactionResult{EntriesProcessed: 1234}
+		payload, err := proto.Marshal(expected)
+		assert.NoError(t, err)
+		properties := taskcommon.NewProperties(nil)
+		properties.AppendTaskState(taskcommon.Failed)
+		properties.AppendReason("disk full")
+		mockClient.EXPECT().QueryTask(mock.Anything, mock.MatchedBy(func(req *workerpb.QueryTaskRequest) bool {
+			props := taskcommon.NewProperties(req.GetProperties())
+			taskID, err := props.GetTaskID()
+			return err == nil && taskID == 77 &&
+				req.GetProperties()[taskcommon.ClusterIDKey] == clusterID &&
+				req.GetProperties()[taskcommon.TypeKey] == taskcommon.PKIndexCompaction
+		})).Return(&workerpb.QueryTaskResponse{
+			Status:     merr.Success(),
+			Payload:    payload,
+			Properties: properties,
+		}, nil)
+
+		result, state, reason, err := cluster.QueryPKIndexCompaction(1, 77)
+		assert.NoError(t, err)
+		assert.Equal(t, taskcommon.Failed, state)
+		assert.Equal(t, "disk full", reason)
+		assert.Equal(t, int64(1234), result.GetEntriesProcessed())
+	})
+
+	t.Run("query without payload", func(t *testing.T) {
+		query := func(state taskcommon.State, withState bool) (*pkindexpb.CompactionResult, taskcommon.State, error) {
+			mockNodeManager := NewMockNodeManager(t)
+			cluster := NewCluster(mockNodeManager)
+			mockClient := mocks.NewMockDataNodeClient(t)
+			mockNodeManager.EXPECT().GetClient(mock.Anything).Return(mockClient, nil)
+			properties := taskcommon.NewProperties(nil)
+			if withState {
+				properties.AppendTaskState(state)
+			}
+			mockClient.EXPECT().QueryTask(mock.Anything, mock.Anything).Return(&workerpb.QueryTaskResponse{
+				Status:     merr.Success(),
+				Properties: properties,
+			}, nil)
+			result, got, _, err := cluster.QueryPKIndexCompaction(1, 77)
+			return result, got, err
+		}
+
+		for _, state := range []taskcommon.State{taskcommon.Finished, taskcommon.Failed} {
+			result, got, err := query(state, true)
+			assert.Error(t, err)
+			assert.Contains(t, err.Error(), "state without payload")
+			assert.Nil(t, result)
+			assert.Equal(t, taskcommon.None, got)
+		}
+
+		result, got, err := query(taskcommon.InProgress, true)
+		assert.NoError(t, err)
+		assert.NotNil(t, result)
+		assert.Equal(t, taskcommon.InProgress, got)
+
+		result, _, err = query(taskcommon.None, false)
+		assert.Error(t, err)
+		assert.Nil(t, result)
+	})
+
+	t.Run("query rpc failed", func(t *testing.T) {
+		mockNodeManager := NewMockNodeManager(t)
+		cluster := NewCluster(mockNodeManager)
+		mockClient := mocks.NewMockDataNodeClient(t)
+		mockNodeManager.EXPECT().GetClient(mock.Anything).Return(mockClient, nil)
+		mockClient.EXPECT().QueryTask(mock.Anything, mock.Anything).Return(nil, errors.New("mock err"))
+
+		result, state, _, err := cluster.QueryPKIndexCompaction(1, 77)
+		assert.Error(t, err)
+		assert.Nil(t, result)
+		assert.Equal(t, taskcommon.None, state)
+	})
+
+	t.Run("drop", func(t *testing.T) {
+		mockNodeManager := NewMockNodeManager(t)
+		cluster := NewCluster(mockNodeManager)
+		mockClient := mocks.NewMockDataNodeClient(t)
+		mockNodeManager.EXPECT().GetClient(int64(1)).Return(mockClient, nil)
+		mockClient.EXPECT().DropTask(mock.Anything, mock.MatchedBy(func(req *workerpb.DropTaskRequest) bool {
+			props := taskcommon.NewProperties(req.GetProperties())
+			taskID, err := props.GetTaskID()
+			return err == nil && taskID == 77 &&
+				req.GetProperties()[taskcommon.ClusterIDKey] == clusterID &&
+				req.GetProperties()[taskcommon.TypeKey] == taskcommon.PKIndexCompaction
+		})).Return(merr.Success(), nil)
+
+		assert.NoError(t, cluster.DropPKIndexCompaction(1, 77))
+	})
+
+	t.Run("drop rpc failed", func(t *testing.T) {
+		mockNodeManager := NewMockNodeManager(t)
+		cluster := NewCluster(mockNodeManager)
+		mockClient := mocks.NewMockDataNodeClient(t)
+		mockNodeManager.EXPECT().GetClient(mock.Anything).Return(mockClient, nil)
+		mockClient.EXPECT().DropTask(mock.Anything, mock.Anything).Return(nil, errors.New("mock err"))
+
+		assert.Error(t, cluster.DropPKIndexCompaction(1, 77))
+	})
+}
+
 func TestClusterDispatchSegmentRootedIndexes(t *testing.T) {
 	const version = indexpb.IndexStorePathVersion_INDEX_STORE_PATH_VERSION_SEGMENT_ROOTED
 	manager := NewMockNodeManager(t)
@@ -1663,6 +1809,9 @@ func TestCluster_TaskResourcePropagation(t *testing.T) {
 		resource taskcommon.Resource
 		call     func(Cluster, taskcommon.Resource) error
 	}{
+		{"CreatePKIndexCompaction", taskcommon.Resource{CPU: 3, Memory: 99 << 20}, func(c Cluster, r taskcommon.Resource) error {
+			return c.CreatePKIndexCompaction(1, &pkindexpb.CompactionRequest{TaskId: 1, CollectionId: 100}, 4, r)
+		}},
 		{"CreateCompaction", taskcommon.Resource{CPU: 2, Memory: 1 << 30}, func(c Cluster, r taskcommon.Resource) error {
 			return c.CreateCompaction(1, &datapb.CompactionPlan{PlanID: 1, SlotUsage: 1}, 100, r)
 		}},
@@ -1825,4 +1974,91 @@ func TestCluster_SnapshotExportCopy(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestCopyAttemptTransport(t *testing.T) {
+	mockey.PatchConvey("generic task RPCs carry the copy attempt, including a payload-free query", t, func() {
+		cli := &cluster{}
+		verify := func(node int64, properties taskcommon.Properties) {
+			require.EqualValues(t, 42, node)
+			id, err := properties.GetTaskID()
+			require.NoError(t, err)
+			require.EqualValues(t, 101, id)
+			require.EqualValues(t, 7, properties.GetTaskVersion())
+		}
+		mockey.Mock((*cluster).queryTask).To(func(_ *cluster, node int64, p taskcommon.Properties) (*workerpb.QueryTaskResponse, error) {
+			verify(node, p)
+			p.AppendTaskState(taskcommon.InProgress)
+			return &workerpb.QueryTaskResponse{Status: merr.Success(), Properties: p}, nil
+		}).Build()
+		drop := mockey.Mock((*cluster).dropTask).To(func(_ *cluster, node int64, p taskcommon.Properties) error {
+			verify(node, p)
+			return merr.ErrServiceUnavailable
+		}).Build()
+		response, err := cli.QueryCopySegment(42, &datapb.QueryCopySegmentRequest{TaskID: 101, TaskVersion: 7})
+		require.NoError(t, err)
+		require.EqualValues(t, 7, response.GetTaskVersion())
+		require.Equal(t, datapb.CopySegmentTaskState_CopySegmentTaskInProgress, response.GetState())
+		require.ErrorIs(t, cli.DropCopySegmentAttempt(42, &datapb.DropCopySegmentRequest{TaskID: 101, TaskVersion: 7}), merr.ErrServiceUnavailable)
+		require.Equal(t, 1, drop.Times())
+	})
+}
+
+func TestCopyAttemptQueryPayload(t *testing.T) {
+	mockey.PatchConvey("typed results preserve the worker version and never invent a failure on a malformed reply", t, func() {
+		cli := &cluster{}
+		req := &datapb.QueryCopySegmentRequest{TaskID: 101, TaskVersion: 7}
+		props := taskcommon.NewProperties(nil)
+		props.AppendTaskVersion(6)
+		response := &workerpb.QueryTaskResponse{Status: merr.Success(), Properties: props}
+		query := mockey.Mock((*cluster).queryTask).Return(response, nil).Build()
+		_, err := cli.QueryCopySegment(42, req)
+		require.Error(t, err)
+		props.AppendTaskState(taskcommon.Init)
+		result, err := cli.QueryCopySegment(42, req)
+		require.NoError(t, err)
+		require.EqualValues(t, 6, result.GetTaskVersion())
+		props.AppendTaskState(taskcommon.InProgress)
+		response.Payload = []byte{0xff}
+		_, err = cli.QueryCopySegment(42, req)
+		require.Error(t, err)
+		payload := &datapb.QueryCopySegmentResponse{TaskVersion: 5, State: datapb.CopySegmentTaskState_CopySegmentTaskInProgress}
+		response.Payload, err = proto.Marshal(payload)
+		require.NoError(t, err)
+		_, err = cli.QueryCopySegment(42, req)
+		require.ErrorIs(t, err, merr.ErrServiceInternal)
+		props.AppendTaskVersion(5)
+		result, err = cli.QueryCopySegment(42, req)
+		require.NoError(t, err)
+		require.True(t, proto.Equal(payload, result))
+		payload.TaskVersion = 0
+		response.Payload, err = proto.Marshal(payload)
+		require.NoError(t, err)
+		result, err = cli.QueryCopySegment(42, req)
+		require.NoError(t, err)
+		require.EqualValues(t, 5, result.GetTaskVersion())
+		payload.TaskVersion = 5
+		props.AppendTaskState(taskcommon.Failed)
+		payload.State = datapb.CopySegmentTaskState_CopySegmentTaskFailed
+		payload.FailureStatus = merr.Status(merr.ErrDataIntegrity)
+		response.Payload, err = proto.Marshal(payload)
+		require.NoError(t, err)
+		result, err = cli.QueryCopySegment(42, req)
+		require.NoError(t, err)
+		require.EqualValues(t, 5, result.GetTaskVersion())
+		require.ErrorIs(t, merr.Error(result.GetFailureStatus()), merr.ErrDataIntegrity)
+		response.Payload = nil
+		props.AppendReason("legacy copy failure")
+		result, err = cli.QueryCopySegment(42, req)
+		require.NoError(t, err)
+		require.Nil(t, result.GetFailureStatus())
+		require.Equal(t, "legacy copy failure", result.GetReason())
+		require.Equal(t, datapb.CopySegmentTaskState_CopySegmentTaskFailed, result.GetState())
+		props.AppendTaskState(taskcommon.Finished)
+		_, err = cli.QueryCopySegment(42, req)
+		require.ErrorIs(t, err, merr.ErrServiceInternal)
+		query.Return(nil, merr.ErrNodeNotFound)
+		_, err = cli.QueryCopySegment(42, req)
+		require.ErrorIs(t, err, merr.ErrNodeNotFound)
+	})
 }

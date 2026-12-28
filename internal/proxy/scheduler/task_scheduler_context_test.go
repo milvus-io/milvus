@@ -18,6 +18,7 @@ package scheduler
 
 import (
 	"context"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -26,6 +27,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/proxy/taskmodel"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -308,5 +310,170 @@ func TestTaskScheduler_QueryLoopContextDoneBeforeExecution(t *testing.T) {
 				})
 			}
 		})
+	}
+}
+
+func TestTaskScheduler_ExecuteDQLWakesAllWorkers(t *testing.T) {
+	const workers, capacity = 3, 4
+	sched, err := NewTaskScheduler(t.Context(), newMockTsoAllocator(), WithExecuteDQLQueue(capacity, workers))
+	require.NoError(t, err)
+	t.Cleanup(sched.Close)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	release := make(chan struct{})
+	releaseWorkers := sync.OnceFunc(func() { close(release) })
+	defer releaseWorkers()
+	started := make(chan struct{}, workers)
+	var tasks []taskmodel.Task
+	// Enqueue the burst before Start so the notifier has coalesced to one token.
+	for range workers {
+		task := &queryLoopTestTask{
+			mockDqlTask: newMockDqlTask(ctx),
+			notified:    make(chan error, 1),
+			preExecute: func() {
+				started <- struct{}{}
+				select {
+				case <-release:
+				case <-ctx.Done():
+				}
+			},
+		}
+		require.NoError(t, sched.ExecuteDQLQueue.Enqueue(task))
+		tasks = append(tasks, task)
+	}
+	require.NoError(t, sched.Start())
+	for range workers {
+		select {
+		case <-started:
+		case <-ctx.Done():
+			t.Fatal("coalesced notifications did not wake every available batch worker")
+		}
+	}
+	for range capacity {
+		task := newMockDqlTask(ctx)
+		require.NoError(t, sched.ExecuteDQLQueue.Enqueue(task))
+		tasks = append(tasks, task)
+	}
+	require.ErrorIs(t, sched.ExecuteDQLQueue.Enqueue(newMockDqlTask(ctx)), merr.ErrServiceTooManyRequests)
+	queueMetrics := sched.GetMetrics()
+	require.Len(t, queueMetrics, 5)
+	var batchMetrics metricsinfo.TaskQueueMetrics
+	for _, metric := range queueMetrics {
+		if metric.Type == "execute_dql" {
+			batchMetrics = metric
+		}
+	}
+	require.Equal(t, "execute_dql", batchMetrics.Type)
+	require.EqualValues(t, capacity, batchMetrics.PendingCount)
+	require.EqualValues(t, workers, batchMetrics.ExecutingCount)
+	releaseWorkers()
+	for _, task := range tasks {
+		require.NoError(t, task.WaitToFinish())
+	}
+}
+
+func TestTaskScheduler_ExecuteDQLQueueConfig(t *testing.T) {
+	params := paramtable.Get()
+	key := params.ProxyCfg.ExecuteDQLMaxTaskNum.Key
+	previous := params.ProxyCfg.ExecuteDQLMaxTaskNum.GetValue()
+	t.Cleanup(func() { require.NoError(t, params.Save(key, previous)) })
+	for _, tc := range []struct {
+		value string
+		want  int
+	}{
+		{"64", 64}, {"3", 3}, {"0", 64}, {"-1", 64}, {"invalid", 64}, {"9223372036854775808", 64},
+	} {
+		t.Run(tc.value, func(t *testing.T) {
+			require.NoError(t, params.Save(key, tc.value))
+			sched, err := NewTaskScheduler(t.Context(), newMockTsoAllocator())
+			require.NoError(t, err)
+			t.Cleanup(sched.Close)
+			require.Equal(t, tc.want, sched.ExecuteDQLQueue.workers)
+			require.EqualValues(t, tc.want, sched.ExecuteDQLQueue.GetMaxTaskNum())
+			for range tc.want {
+				require.NoError(t, sched.ExecuteDQLQueue.Enqueue(newMockDqlTask(t.Context())))
+			}
+			require.ErrorIs(t, sched.ExecuteDQLQueue.Enqueue(newMockDqlTask(t.Context())), merr.ErrServiceTooManyRequests)
+		})
+	}
+	require.NoError(t, params.Save(key, "3"))
+	sched, err := NewTaskScheduler(t.Context(), newMockTsoAllocator(), WithExecuteDQLQueue(2, 1))
+	require.NoError(t, err)
+	t.Cleanup(sched.Close)
+	require.Equal(t, 1, sched.ExecuteDQLQueue.workers)
+	require.EqualValues(t, 2, sched.ExecuteDQLQueue.GetMaxTaskNum())
+}
+
+func TestTaskScheduler_ExecuteDQLDispatchWithSaturatedDQL(t *testing.T) {
+	params := paramtable.Get()
+	key, previous := params.ProxyCfg.MaxTaskNum.Key, params.ProxyCfg.MaxTaskNum.GetValue()
+	require.NoError(t, params.Save(key, "1"))
+	t.Cleanup(func() { require.NoError(t, params.Save(key, previous)) })
+	sched, err := NewTaskScheduler(t.Context(), newMockTsoAllocator(), WithExecuteDQLQueue(1, 1))
+	require.NoError(t, err)
+	t.Cleanup(sched.Close)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	release := make(chan struct{})
+	releaseWorker := sync.OnceFunc(func() { close(release) })
+	defer releaseWorker()
+	started := make(chan struct{})
+	search := &queryLoopTestTask{
+		mockDqlTask: newMockDqlTask(ctx), notified: make(chan error, 1),
+		preExecute: func() {
+			close(started)
+			select {
+			case <-release:
+			case <-ctx.Done():
+			}
+		},
+	}
+	require.NoError(t, sched.Start())
+	require.NoError(t, sched.DqQueue.Enqueue(search))
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatal("Search did not occupy the DQL worker")
+	}
+	// The dispatcher pops this task and waits on the occupied main pool.
+	waiting := newMockDqlTask(ctx)
+	require.NoError(t, sched.DqQueue.Enqueue(waiting))
+	require.Eventually(t, sched.DqQueue.utEmpty, time.Second, time.Millisecond)
+	queued := newMockDqlTask(ctx)
+	require.NoError(t, sched.DqQueue.Enqueue(queued))
+	require.True(t, sched.DqQueue.IsFull())
+	batch := &queryLoopTestTask{mockDqlTask: newMockDqlTask(ctx), notified: make(chan error, 1)}
+	batch.name = "ExecuteDQLTask"
+	require.NoError(t, sched.ExecuteDQLQueue.Enqueue(batch))
+	require.NoError(t, batch.WaitToFinish(), "batch dispatch must not need the saturated DQL worker")
+	require.EqualValues(t, 1, batch.executeCalls.Load())
+	require.True(t, sched.DqQueue.IsFull(), "ordinary Search must still be blocked")
+	releaseWorker()
+	for _, task := range []taskmodel.Task{search, waiting, queued} {
+		require.NoError(t, task.WaitToFinish())
+	}
+}
+
+func TestTaskScheduler_DQLAdmissionTracking(t *testing.T) {
+	sched, err := NewTaskScheduler(t.Context(), newMockTsoAllocator())
+	require.NoError(t, err)
+	t.Cleanup(sched.Close)
+	// Fill both lanes without starting dispatchers so every task is rejected
+	// by its actual admission queue, independently of worker timing.
+	sched.DqQueue.SetMaxTaskNum(0)
+	sched.DqQueue.subTasks.SetMaxTaskNum(0)
+	ctx := t.Context()
+	for _, msgType := range []commonpb.MsgType{commonpb.MsgType_Search, commonpb.MsgType_Retrieve, commonpb.MsgType_Undefined} {
+		for _, subTask := range []bool{false, true} {
+			t.Run(msgType.String()+"/subtask="+strconv.FormatBool(subTask), func(t *testing.T) {
+				attemptCtx, rejected := WithDQLAdmissionTracking(ctx)
+				task := &queryLoopTestTask{mockDqlTask: newMockDqlTask(attemptCtx), subTask: subTask, notified: make(chan error, 1)}
+				task.tType = msgType
+				err := sched.DqQueue.Enqueue(task)
+				require.ErrorIs(t, err, merr.ErrServiceTooManyRequests)
+				require.True(t, IsAdmissionQueueFull(err))
+				require.Equal(t, !subTask && msgType != commonpb.MsgType_Undefined, rejected.Load())
+			})
+		}
 	}
 }

@@ -72,6 +72,9 @@ func NewReplicateMessage(clustrID string, im *commonpb.ImmutableMessage) (Replic
 	m.properties.Delete(messageTimeTick)
 	m.properties.Delete(messageLastConfirmed)
 	m.properties.Delete(messageWALTerm)
+	// A primary-cluster TSO barrier is meaningless in a secondary cluster's
+	// independent TSO allocator and must never leak across replication.
+	m.properties.Delete(messageBarrierTimeTick)
 	m.WithReplicateHeader(&ReplicateHeader{
 		ClusterID:              clustrID,
 		MessageID:              msg.MessageID(),
@@ -110,6 +113,10 @@ func newMutableMessageBuilder[H proto.Message, B proto.Message]() *mutableMesasg
 	properties := make(propertiesImpl)
 	properties.Set(messageTypeKey, messageType.MessageType.marshal())
 	properties.Set(messageVersion, messageType.Version.String())
+	if messageType.MessageType == MessageTypeRetireSplitSource {
+		// Each cluster retires the source after its own readers drain.
+		properties.Set(messageUnreplicable, "")
+	}
 	return &mutableMesasgeBuilder[H, B]{
 		properties: properties,
 	}
@@ -182,14 +189,28 @@ func (b *mutableMesasgeBuilder[H, B]) WithVChannel(vchannel string) *mutableMesa
 // OptBuildBroadcast is the option for building broadcast message.
 type OptBuildBroadcast func(*messagespb.BroadcastHeader)
 
-// OptBuildBroadcastAckSyncUp disables FastAck and waits for consuming-side Ack.
-// RecoveryStorage acknowledges only after all retained consumers have completed
-// their work and installed dirty recovery metadata. Ack does not wait for global
-// checkpoint publication; unfinished publication is recovered through WAL replay.
-func OptBuildBroadcastAckSyncUp() OptBuildBroadcast {
+// OptBuildBroadcastAckMode selects consuming-side ordering. Sync modes also
+// set the deprecated bool for older readers; they cannot enforce two-way
+// isolation on a consumer that does not support AckBarrier.
+func OptBuildBroadcastAckMode(mode BroadcastAckMode) OptBuildBroadcast {
+	effectiveMode := decodeBroadcastAckMode(&messagespb.BroadcastHeader{AckMode: mode})
 	return func(bh *messagespb.BroadcastHeader) {
-		bh.AckSyncUp = true
+		bh.AckMode = effectiveMode
+		bh.AckSyncUp = effectiveMode != BroadcastAckModeNone //nolint:staticcheck // Compatibility write for older consumers.
 	}
+}
+
+// OptBuildBroadcastAckSyncUp waits for consuming-side dependencies, without
+// waiting for global checkpoint publication.
+// This compatibility alias writes BroadcastAckModeSyncUp, which supersedes
+// the deprecated ack_sync_up wire field.
+func OptBuildBroadcastAckSyncUp() OptBuildBroadcast {
+	return OptBuildBroadcastAckMode(BroadcastAckModeSyncUp)
+}
+
+// OptBuildBroadcastAckBarrier also fences following Flush until durable ACK.
+func OptBuildBroadcastAckBarrier() OptBuildBroadcast {
+	return OptBuildBroadcastAckMode(BroadcastAckModeBarrier)
 }
 
 // WithBroadcast creates a new builder with broadcast property.
@@ -221,6 +242,7 @@ func (b *mutableMesasgeBuilder[H, B]) withBroadcastHeader(vchannels []string, op
 	deduplicated := typeutil.NewSet(vchannels...)
 	bhpb := &messagespb.BroadcastHeader{
 		Vchannels: deduplicated.Collect(),
+		AckMode:   BroadcastAckModeNone,
 	}
 	for _, opt := range opts {
 		opt(bhpb)
@@ -315,6 +337,19 @@ func (b *mutableMesasgeBuilder[H, B]) WithProperties(kvs map[string]string) *mut
 func (b *mutableMesasgeBuilder[H, B]) WithIdempotencyKey(key IdempotencyKey) *mutableMesasgeBuilder[H, B] {
 	if key != "" {
 		b.properties.Set(messageIdempotencyKey, string(key))
+	}
+	return b
+}
+
+// WithSplitTarget attaches a split target routing header in the WAL envelope
+// property `_st`. Ordinary writes omit this property.
+func (b *mutableMesasgeBuilder[H, B]) WithSplitTarget(target *SplitTarget) *mutableMesasgeBuilder[H, B] {
+	if target != nil {
+		encoded, err := EncodeProto(target)
+		if err != nil {
+			panic("should not happen on split target header proto")
+		}
+		b.properties.Set(messageSplitTarget, encoded)
 	}
 	return b
 }

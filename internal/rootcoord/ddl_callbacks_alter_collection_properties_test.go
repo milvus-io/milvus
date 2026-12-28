@@ -35,6 +35,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/distributed/streaming"
+	"github.com/milvus-io/milvus/internal/metastore/model"
 	imocks "github.com/milvus-io/milvus/internal/mocks"
 	"github.com/milvus-io/milvus/internal/mocks/streamingcoord/server/mock_balancer"
 	"github.com/milvus-io/milvus/internal/mocks/streamingcoord/server/mock_broadcaster"
@@ -310,6 +311,7 @@ func TestAlterCollectionRejectsReservedMaxFieldIDProperty(t *testing.T) {
 }
 
 func TestDDLCallbacksAlterCollectionV2AckCallback_ApplyLoadConfigError(t *testing.T) {
+	patchCreatedCollectionForDDL(t)
 	ctx := context.Background()
 
 	meta := mockrootcoord.NewIMetaTable(t)
@@ -348,6 +350,7 @@ func TestDDLCallbacksAlterCollectionV2AckCallback_ApplyLoadConfigError(t *testin
 }
 
 func TestDDLCallbacksAlterCollectionV2AckCallback_UpdateLoadConfigNonRGNotFoundError(t *testing.T) {
+	patchCreatedCollectionForDDL(t)
 	ctx := context.Background()
 
 	meta := mockrootcoord.NewIMetaTable(t)
@@ -387,6 +390,7 @@ func TestDDLCallbacksAlterCollectionV2AckCallback_UpdateLoadConfigNonRGNotFoundE
 }
 
 func TestDDLCallbacksAlterCollectionV2AckCallback_StopRetryOnResourceGroupNotFound(t *testing.T) {
+	patchCreatedCollectionForDDL(t)
 	ctx := context.Background()
 
 	meta := mockrootcoord.NewIMetaTable(t)
@@ -1040,4 +1044,10 @@ func assertDynamicSchema(t *testing.T, ctx context.Context, core *Core, dbName s
 	}
 	require.True(t, coll.Fields[len(coll.Fields)-1].IsDynamic)
 	require.Equal(t, coll.Fields[len(coll.Fields)-1].DataType, schemapb.DataType_JSON)
+}
+
+func patchCreatedCollectionForDDL(t *testing.T) {
+	t.Helper()
+	patch := mockey.Mock((*mockrootcoord.IMetaTable).GetCollectionByID).Return(&model.Collection{}, nil).Build()
+	t.Cleanup(func() { patch.UnPatch() })
 }

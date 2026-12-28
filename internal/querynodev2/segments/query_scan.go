@@ -18,13 +18,10 @@ package segments
 
 import (
 	"context"
-	"runtime"
-	"time"
 
 	"github.com/apache/arrow/go/v17/arrow"
 	"github.com/apache/arrow/go/v17/arrow/array"
 	"github.com/apache/arrow/go/v17/arrow/memory"
-	"golang.org/x/sync/errgroup"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
@@ -34,8 +31,8 @@ import (
 	"github.com/milvus-io/milvus/internal/util/function/grep/native"
 	"github.com/milvus-io/milvus/internal/util/reduce"
 	"github.com/milvus-io/milvus/internal/util/segcore"
+	internaltypeutil "github.com/milvus-io/milvus/internal/util/typeutil"
 	"github.com/milvus-io/milvus/pkg/v3/common"
-	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/segcorepb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -43,52 +40,16 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
-// RunQueryScanPipeline executes independent segment chains, merges matching
-// identities, then materializes only final output rows. Caller owns segment pins.
-func RunQueryScanPipeline(ctx context.Context, req *querypb.QueryRequest, schema *schemapb.CollectionSchema,
-	prepared *chain.QueryChainPlan, results []RetrieveSegmentResult, plan *segcore.RetrievePlan,
-) (*segcorepb.RetrieveResults, error) {
-	work, err := PrepareQueryScan(req, schema, prepared, results, plan)
-	if err != nil {
-		return nil, err
-	}
-	defer work.Release()
-	// One observation for all segment chains, matching L0 rerank's task-level
-	// wall time. Includes segment preparation, pool waits and read-gate retries;
-	// excludes the subsequent cross-segment merge and output materialization.
-	start := time.Now()
-	group, runCtx := errgroup.WithContext(ctx)
-	group.SetLimit(runtime.GOMAXPROCS(0))
-	for i := range results {
-		group.Go(func() error { return work.Scan(runCtx, i) })
-	}
-	err = group.Wait()
-	status := metrics.SuccessLabel
-	if err != nil {
-		status = metrics.FailLabel
-	}
-	metrics.QueryNodeFunctionChainLatency.WithLabelValues(
-		paramtable.GetStringNodeID(), metrics.FunctionChainLevelQueryScan, status,
-	).Observe(float64(time.Since(start).Microseconds()) / 1000.0)
-	if err != nil {
-		return nil, err
-	}
-	output, err := work.reduce(ctx, false)
-	if err != nil {
-		return nil, err
-	}
-	defer output.Release()
-	return output.Finish(ctx)
-}
-
 type QueryScan struct {
-	req      *querypb.QueryRequest
-	schema   *schemapb.CollectionSchema
-	prepared *chain.QueryChainPlan
-	results  []RetrieveSegmentResult
-	plan     *segcore.RetrievePlan
-	repr     *chain.ChainRepr
-	scanned  []*chain.DataFrame
+	req         *querypb.QueryRequest
+	schema      *schemapb.CollectionSchema
+	prepared    *chain.QueryChainPlan
+	results     []RetrieveSegmentResult
+	plan        *segcore.RetrievePlan
+	repr        *chain.ChainRepr
+	fieldID     int64
+	jsonPointer string
+	scanned     []*chain.DataFrame
 }
 
 func PrepareQueryScan(req *querypb.QueryRequest, schema *schemapb.CollectionSchema, prepared *chain.QueryChainPlan, results []RetrieveSegmentResult, plan *segcore.RetrievePlan) (*QueryScan, error) {
@@ -99,11 +60,22 @@ func PrepareQueryScan(req *querypb.QueryRequest, schema *schemapb.CollectionSche
 	if err != nil {
 		return nil, err
 	}
-	return &QueryScan{req: req, schema: schema, prepared: prepared, results: results, plan: plan, repr: repr, scanned: make([]*chain.DataFrame, len(results))}, nil
+	resolved := prepared.InputPlan.Inputs[0]
+	return &QueryScan{
+		req:         req,
+		schema:      schema,
+		prepared:    prepared,
+		results:     results,
+		plan:        plan,
+		repr:        repr,
+		fieldID:     resolved.SourceFieldID,
+		jsonPointer: internaltypeutil.EncodeJSONPointer(resolved.NestedPath),
+		scanned:     make([]*chain.DataFrame, len(results)),
+	}, nil
 }
 
 func (q *QueryScan) Scan(ctx context.Context, i int) error {
-	frame, err := runQueryScanSegment(ctx, q.prepared.InputPlan.Inputs[0].SourceFieldID, q.req.GetReq().GetLimit(), q.repr, q.results[i], q.plan)
+	frame, err := runQueryScanSegment(ctx, q.fieldID, q.jsonPointer, q.req.GetReq().GetLimit(), q.repr, q.results[i], q.plan)
 	q.scanned[i] = frame
 	return err
 }
@@ -118,10 +90,6 @@ func (q *QueryScan) Release() {
 }
 
 func (q *QueryScan) Reduce(ctx context.Context) (*QueryOutputPlan, error) {
-	return q.reduce(ctx, true)
-}
-
-func (q *QueryScan) reduce(ctx context.Context, split bool) (*QueryOutputPlan, error) {
 	req, schema, results, scanned := q.req, q.schema, q.results, q.scanned
 	segs := make([]Segment, 0, len(results))
 	valid := make([]*chain.DataFrame, 0, len(results))
@@ -166,16 +134,6 @@ func (q *QueryScan) reduce(ctx context.Context, split bool) (*QueryOutputPlan, e
 	if selected.Frame.NumRows() == 0 {
 		selected.Frame.Release()
 		return empty, nil
-	}
-	if !split {
-		return &QueryOutputPlan{release: selected.Frame.Release, Finish: func(ctx context.Context) (*segcorepb.RetrieveResults, error) {
-			frame, err := materializeQueryFrame(ctx, segs, q.plan, selected, outputFields)
-			if err != nil {
-				return nil, err
-			}
-			defer frame.Release()
-			return finishQueryScan(frame, results)
-		}}, nil
 	}
 	limit, err := queryFrameBudget(selected)
 	if err != nil {
@@ -363,7 +321,7 @@ func importQueryScanCandidates(input RetrieveSegmentResult) (*chain.DataFrame, e
 	return builder.Build(), nil
 }
 
-func runQueryScanSegment(ctx context.Context, fieldID, queryLimit int64, repr *chain.ChainRepr,
+func runQueryScanSegment(ctx context.Context, fieldID int64, jsonPointer string, queryLimit int64, repr *chain.ChainRepr,
 	input RetrieveSegmentResult, plan *segcore.RetrievePlan,
 ) (*chain.DataFrame, error) {
 	if err := ctx.Err(); err != nil {
@@ -374,7 +332,8 @@ func runQueryScanSegment(ctx context.Context, fieldID, queryLimit int64, repr *c
 		return nil, err
 	}
 	binding := types.FunctionBuildContext{QueryScan: &types.QueryScanBuildContext{
-		FieldID: fieldID, QueryLimit: queryLimit, Segment: &queryScanGrepSegment{
+		FieldID: fieldID, JSONPointer: jsonPointer,
+		QueryLimit: queryLimit, Segment: &queryScanGrepSegment{
 			Segment: segcore.NewGrepSegment(csegment), segmentType: segmentType,
 		},
 	}}
@@ -466,22 +425,6 @@ func withQueryIdentities(output *chain.DataFrame, identities arrow.Record) (*cha
 	}
 	builder.CopyAllMetadata(output)
 	return builder.Build(), nil
-}
-
-// materializeQueryFrame attaches the late-read ordinary fields without copying
-// their Arrow buffers. Source segment indices and offsets are reducer metadata.
-// The caller handles empty results before materialization.
-func materializeQueryFrame(ctx context.Context, segments []Segment, plan *segcore.RetrievePlan, selected *queryScanMergeResult, outputFields []*schemapb.FieldSchema) (*chain.DataFrame, error) {
-	limit, err := queryFrameBudget(selected)
-	if err != nil {
-		return nil, err
-	}
-	record, err := fetchFieldsAsRecord(ctx, segments, plan, &MergedResultWithOffsets{Selections: selected.Selections}, limit)
-	if err != nil {
-		return nil, err
-	}
-	defer record.Release()
-	return assembleQueryFrame(selected, outputFields, record)
 }
 
 func queryFrameBudget(selected *queryScanMergeResult) (int64, error) {

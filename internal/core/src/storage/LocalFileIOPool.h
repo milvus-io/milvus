@@ -58,6 +58,10 @@ class LocalFileIOPool {
     [[nodiscard]] folly::Executor::KeepAlive<>
     GetExecutor() const;
 
+    // Snapshot of executor workers; zero when the dedicated pool is disabled.
+    [[nodiscard]] size_t
+    GetWorkerCount() const;
+
     LocalFileIOPool(const LocalFileIOPool&) = delete;
     LocalFileIOPool&
     operator=(const LocalFileIOPool&) = delete;

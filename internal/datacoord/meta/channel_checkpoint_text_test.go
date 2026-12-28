@@ -27,6 +27,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 )
 
@@ -106,7 +107,7 @@ func testIdleGrowingSegmentCheckpoint(t *testing.T, batch bool, fieldType schema
 		pos := position(ts)
 		update(pos)
 		require.True(t, proto.Equal(pos, m.GetChannelCheckpoint(channel)))
-		persisted, err := m.Catalog.ListChannelCheckpoint(ctx)
+		persisted, err := metastore.ListChannelCheckpoints(ctx, m.Catalog)
 		require.NoError(t, err)
 		require.True(t, proto.Equal(pos, persisted[channel]), "persist the entire reported position")
 	}

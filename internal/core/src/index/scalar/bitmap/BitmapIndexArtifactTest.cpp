@@ -451,5 +451,96 @@ TEST(BitmapIndexArtifactTest, MalformedPostingsWithValidPackedCrcAreRejected) {
     }
 }
 
+TEST(BitmapIndexArtifactTest, NestedElementNullableRoundTripAndAllNull) {
+    auto run_case = [](const bool parent_nullable,
+                       const bool all_null,
+                       const bool enable_mmap) {
+        SCOPED_TRACE(::testing::Message()
+                     << "parent_nullable=" << parent_nullable
+                     << " all_null=" << all_null << " mmap=" << enable_mmap);
+        const auto& backend =
+            ScalarReaderBackends().Get<int64_t>("BitmapInt64Nested");
+        auto build_params = backend.BuildParams();
+        build_params["nullable"] = parent_nullable;
+        build_params[ELEMENT_NULLABLE] = true;
+
+        ScalarTestData<int64_t> data =
+            all_null ? ScalarTestData<int64_t>({0, 0, 0, 0})
+                     : ScalarTestData<int64_t>({10, 0, 20, 0});
+        data.domain = Domain::Element;
+        data.validity_present = true;
+        if (all_null) {
+            data.validity.reset();
+        } else {
+            data.validity.reset(1);
+            data.validity.reset(3);
+        }
+
+        const ScalarTestInput<int64_t> input(data);
+        auto builder =
+            BuilderRegistry<ScalarBuildInput<int64_t>>::Instance().Create(
+                families::kBitmap, build_params);
+        ASSERT_NE(builder, nullptr);
+        auto artifact = std::move(*builder).Build(input.View());
+        ASSERT_NE(artifact, nullptr);
+        const auto persisted = SerializeV3(*artifact);
+        EXPECT_EQ(persisted.metadata.at("is_nested"), true);
+        EXPECT_TRUE(persisted.entries.contains(BITMAP_INDEX_VALID_BITSET));
+
+        auto stream = std::make_shared<storage::RemoteInputStream>(
+            std::make_shared<arrow::io::BufferReader>(
+                MakePackedArtifactBuffer(persisted)));
+        auto source = storage::IndexEntryReader::Open(stream, stream->Size());
+        storage::LoadOptions options;
+        options.enable_mmap = enable_mmap;
+        options.mmap_dir_path = "/tmp";
+        options.params = backend.LoadParams({.row_count = 4});
+        options.params["nullable"] = parent_nullable;
+        options.params[ELEMENT_NULLABLE] = true;
+
+        auto index = LoaderRegistry::Instance()
+                         .Lookup(families::kBitmap)
+                         .Load({OpenedIndexSource{PackedIndexSource{
+                                    std::shared_ptr<storage::IndexEntryReader>(
+                                        std::move(source))}},
+                                options,
+                                TestIndexCacheConfig()});
+        ASSERT_NE(index, nullptr);
+        auto reader = index->CreateReader(nullptr);
+        ASSERT_NE(reader, nullptr);
+        EXPECT_EQ(reader->CoordDomain(), Domain::Element);
+        EXPECT_EQ(reader->Count(), 4);
+
+        const auto* null_reader =
+            dynamic_cast<const INullReader*>(reader.get());
+        const auto* pred_reader =
+            dynamic_cast<const IScalarPredicateReader<int64_t>*>(reader.get());
+        ASSERT_NE(null_reader, nullptr);
+        ASSERT_NE(pred_reader, nullptr);
+
+        const auto is_null = null_reader->IsNull();
+        const auto is_not_null = null_reader->IsNotNull();
+        const int64_t key = 10;
+        const auto eq = pred_reader->In(1, &key);
+        const auto neq = pred_reader->NotIn(1, &key);
+        ASSERT_EQ(is_null.size(), 4);
+        for (size_t i = 0; i < 4; ++i) {
+            const bool expected_valid = !all_null && (i == 0 || i == 2);
+            EXPECT_EQ(is_not_null[i], expected_valid) << i;
+            EXPECT_EQ(is_null[i], !expected_valid) << i;
+            EXPECT_EQ(eq[i], !all_null && i == 0) << i;
+            EXPECT_EQ(neq[i], !all_null && i == 2) << i;
+        }
+    };
+
+    for (const bool parent_nullable : {false, true}) {
+        for (const bool all_null : {false, true}) {
+            for (const bool mmap : {false, true}) {
+                run_case(parent_nullable, all_null, mmap);
+            }
+        }
+    }
+}
+
 }  // namespace
 }  // namespace milvus::index::test

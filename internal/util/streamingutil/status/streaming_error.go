@@ -64,6 +64,7 @@ func (e *StreamingError) IsUnrecoverable() bool {
 		e.IsInvalidArgument() ||
 		e.IsReplicateViolation() ||
 		e.IsTxnNotFound() ||
+		e.IsRoutingStale() || e.IsShardFenced() ||
 		e.IsTxnUnavilable() || e.IsSchemaVersionMismatch()
 }
 
@@ -91,6 +92,16 @@ func (e *StreamingError) IsTxnExpired() bool {
 // IsTxnNotFound reports missing history, not a definite expiration.
 func (e *StreamingError) IsTxnNotFound() bool {
 	return e.Code == streamingpb.StreamingCode_STREAMING_CODE_TRANSACTION_NOT_FOUND
+}
+
+// IsRoutingStale reports a write batch that must be rebuilt with current shard routing.
+func (e *StreamingError) IsRoutingStale() bool {
+	return e.Code == streamingpb.StreamingCode_STREAMING_CODE_ROUTING_STALE
+}
+
+// IsShardFenced reports a VChannel whose split state currently forbids writes.
+func (e *StreamingError) IsShardFenced() bool {
+	return e.Code == streamingpb.StreamingCode_STREAMING_CODE_SHARD_FENCED
 }
 
 // IsResourceAcquired returns true if the resource is acquired.
@@ -167,6 +178,16 @@ func NewInner(format string, args ...interface{}) *StreamingError {
 // (The proto enum still carries the historical typo INVAILD; only the Go factory uses the correct spelling.)
 func NewInvalidArgument(format string, args ...interface{}) *StreamingError {
 	return New(streamingpb.StreamingCode_STREAMING_CODE_INVAILD_ARGUMENT, format, args...)
+}
+
+// NewRoutingStale rejects a batch that the proxy must route again.
+func NewRoutingStale(format string, args ...interface{}) *StreamingError {
+	return New(streamingpb.StreamingCode_STREAMING_CODE_ROUTING_STALE, format, args...)
+}
+
+// NewShardFenced rejects DML for a preparing target or a fenced or retired source.
+func NewShardFenced(format string, args ...interface{}) *StreamingError {
+	return New(streamingpb.StreamingCode_STREAMING_CODE_SHARD_FENCED, format, args...)
 }
 
 // NewSchemaVersionMismatch creates a new StreamingError with code STREAMING_CODE_SCHEMA_VERSION_MISMATCH.

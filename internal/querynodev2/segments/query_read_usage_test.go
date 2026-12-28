@@ -85,7 +85,7 @@ func TestCollectSealedPredicateReadUsage(t *testing.T) {
 	}
 	prepare := func(manifest *packed.LoadManifest, reuse ReadState, info *querypb.SegmentLoadInfo) ReadState {
 		t.Helper()
-		read, err := physical.PrepareReadState(packed.WithLoadManifest(t.Context(), manifest), reuse, info, collection)
+		read, err := prepareReadStateForTest(packed.WithLoadManifest(t.Context(), manifest), physical, reuse, info, collection)
 		require.NoError(t, err)
 		t.Cleanup(read.ReleaseReadState)
 		return read
@@ -122,4 +122,94 @@ func TestCollectSealedPredicateReadUsage(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, usage)
 	require.Zero(t, usage.GetDataBytes())
+}
+
+func TestCollectSealedTextLobReadUsage(t *testing.T) {
+	root := t.TempDir()
+	config := &indexpb.StorageConfig{StorageType: "local", RootPath: root}
+	partitionBase := filepath.Join(root, "insert_log/1/2")
+	base := filepath.Join(partitionBase, "9")
+	inlinePath, err := packed.CommitManifestUpdates(packed.MarshalManifestPath(base, packed.ManifestEarliest), config, &packed.ManifestUpdates{
+		ColumnGroups: []packed.ColumnGroupEntry{{
+			Columns: []string{"100", "101"}, Format: "parquet",
+			Files: []packed.ColumnGroupFileEntry{{
+				Path: "data.parquet", EndIndex: 4,
+				Properties: map[string]string{"column_uncompressed_sizes": `{"100":32,"101":120}`},
+			}},
+		}},
+	})
+	require.NoError(t, err)
+
+	// External LOB files (including a REUSE_ALL file with valid_rows < total_rows) contribute full total_bytes.
+	lobPath, err := packed.AddLobFilesToTransaction(inlinePath, config, []packed.LobFileInfo{
+		{Path: filepath.Join(partitionBase, "lobs/101/_data/f1.vortex"), FieldID: 101, TotalRows: 4, ValidRows: 1, FileSizeBytes: 8000, TotalBytes: 100000},
+		{Path: filepath.Join(partitionBase, "lobs/101/_data/f2.vortex"), FieldID: 101, TotalRows: 2, ValidRows: 2, FileSizeBytes: 4000, TotalBytes: 50000},
+	})
+	require.NoError(t, err)
+
+	// Legacy manifest entry (total_rows > 0 && total_bytes == 0) fails closed for the TEXT field only.
+	legacyBase := filepath.Join(partitionBase, "10")
+	legacyPath, err := packed.CommitManifestUpdates(packed.MarshalManifestPath(legacyBase, packed.ManifestEarliest), config, &packed.ManifestUpdates{
+		ColumnGroups: []packed.ColumnGroupEntry{{
+			Columns: []string{"100", "101"}, Format: "parquet",
+			Files: []packed.ColumnGroupFileEntry{{
+				Path: "data.parquet", EndIndex: 4,
+				Properties: map[string]string{"column_uncompressed_sizes": `{"100":32,"101":120}`},
+			}},
+		}},
+	})
+	require.NoError(t, err)
+	legacyPath, err = packed.AddLobFilesToTransaction(legacyPath, config, []packed.LobFileInfo{
+		{Path: filepath.Join(partitionBase, "lobs/101/_data/legacy.vortex"), FieldID: 101, TotalRows: 4, ValidRows: 4, FileSizeBytes: 8000, TotalBytes: 0},
+	})
+	require.NoError(t, err)
+
+	collection := NewCollectionWithoutSegcoreForTest(1, &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+		{FieldID: 100, DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+		{FieldID: 101, DataType: schemapb.DataType_Text},
+	}})
+	native := &readinessNativeSegment{}
+	defer mockey.Mock(segcore.PinSealedReadState).Return(segcore.CSegment(native), nil).Build().UnPatch()
+
+	prepare := func(segID int64, manifestPath string) ReadState {
+		t.Helper()
+		manifest, err := packed.OpenLoadManifest(t.Context(), manifestPath, config)
+		require.NoError(t, err)
+		defer manifest.Close()
+		info := &querypb.SegmentLoadInfo{
+			SegmentID: segID, ManifestPath: manifestPath, NumOfRows: 4, StorageVersion: storage.StorageV3,
+		}
+		physical := &LocalSegment{
+			baseSegment: baseSegment{loadInfo: atomic.NewPointer(info)},
+			ptrLock:     state.NewLoadStateLock(state.LoadStateDataLoaded),
+			csegment:    native,
+		}
+		read, err := prepareReadStateForTest(packed.WithLoadManifest(t.Context(), manifest), physical, nil, info, collection)
+		require.NoError(t, err)
+		t.Cleanup(read.ReleaseReadState)
+		return read
+	}
+
+	inlineRead := prepare(9, inlinePath)
+	usage, err := CollectPlannedReadUsage(t.Context(), []Segment{inlineRead}, []int64{101})
+	require.NoError(t, err)
+	bytes, err := querymeter.BillableBytes(usage, 0)
+	require.NoError(t, err)
+	require.EqualValues(t, 120, bytes)
+
+	lobRead := prepare(9, lobPath)
+	usage, err = CollectPlannedReadUsage(t.Context(), []Segment{lobRead}, []int64{100, 101})
+	require.NoError(t, err)
+	bytes, err = querymeter.BillableBytes(usage, 0)
+	require.NoError(t, err)
+	require.EqualValues(t, 32+120+100000+50000, bytes)
+
+	legacyRead := prepare(10, legacyPath)
+	_, err = CollectPlannedReadUsage(t.Context(), []Segment{legacyRead}, []int64{101})
+	require.ErrorIs(t, err, merr.ErrServiceInternal)
+	usage, err = CollectPlannedReadUsage(t.Context(), []Segment{legacyRead}, []int64{100})
+	require.NoError(t, err)
+	bytes, err = querymeter.BillableBytes(usage, 0)
+	require.NoError(t, err)
+	require.EqualValues(t, 32, bytes)
 }

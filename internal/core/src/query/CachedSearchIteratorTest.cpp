@@ -10,6 +10,7 @@
 // or implied. See the License for the specific language governing permissions and limitations under the License
 
 #include <gtest/gtest.h>
+#include <limits>
 #include <memory>
 #include <random>
 #include <unordered_set>
@@ -1239,6 +1240,44 @@ TEST(CachedSearchIteratorTieBreakTest, RowLevelInt64AndVarCharTieContinuation) {
         run_page(str_accessor, 6, std::nullopt, std::nullopt, std::nullopt)
             .seg_offsets_,
         (std::vector<int64_t>{3, 1, 2, 0, 4, INVALID_SEG_OFFSET}));
+}
+
+TEST(CachedSearchIteratorTieBreakTest, NanLastBoundRejectsAllCandidates) {
+    constexpr int64_t kTestDim = 4;
+    auto vec_col =
+        std::make_unique<ConcurrentVector<milvus::FloatVector>>(kTestDim, 16);
+    const std::vector<float> vecs = {1.f, 0.f, 0.f, 0.f, 0.f, 1.f, 0.f, 0.f};
+    vec_col->set_data_raw(0, vecs.data(), 2);
+
+    const std::vector<float> query_vec(kTestDim, 0.f);
+    dataset::SearchDataset search_ds{
+        knowhere::metric::L2, 1, 2, -1, kTestDim, query_vec.data()};
+    TargetBitmap bitset_data(2, false);
+    BitsetView bitset(bitset_data);
+
+    SearchInfo info;
+    info.topk_ = 2;
+    info.round_decimal_ = -1;
+    info.metric_type_ = knowhere::metric::L2;
+    SearchIteratorV2Info v2;
+    v2.batch_size = 2;
+    v2.last_bound = std::numeric_limits<float>::quiet_NaN();
+    info.iterator_v2_info_ = v2;
+
+    auto chunks = vec_col->acquire_chunks();
+    CachedSearchIterator iter(search_ds,
+                              vec_col.get(),
+                              chunks,
+                              2,
+                              info,
+                              std::map<std::string, std::string>{},
+                              bitset,
+                              DataType::VECTOR_FLOAT,
+                              false);
+    SearchResult sr;
+    iter.NextBatch(info, sr);
+    EXPECT_EQ(sr.seg_offsets_,
+              (std::vector<int64_t>{INVALID_SEG_OFFSET, INVALID_SEG_OFFSET}));
 }
 
 /********* Testcases End **********/

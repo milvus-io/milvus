@@ -37,6 +37,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
+	"github.com/milvus-io/milvus/pkg/v3/util"
 	"github.com/milvus-io/milvus/pkg/v3/util/commonpbutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/externalspec"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
@@ -97,6 +98,36 @@ const (
 func validateTextStorageV3Enabled(schema *schemapb.CollectionSchema) error {
 	if err := typeutil.ValidateTextRequiresStorageV3(schema, paramtable.Get().CommonCfg.UseLoonFFI.GetAsBool()); err != nil {
 		return merr.WrapErrParameterInvalidMsg("%s", err.Error())
+	}
+	return nil
+}
+
+// validateNoBlobField rejects requests on a collection with a BLOB field.
+// Storage and segcore cannot write or load BLOB yet (#53859), so writes,
+// loads, searches, queries and deletes fail here instead of further down.
+func validateNoBlobField(schema *schemapb.CollectionSchema) error {
+	if typeutil.HasBlobField(schema) {
+		return merr.WrapErrParameterInvalidMsg("collection %s has a BLOB field; BLOB is experimental and collections with it cannot be written, loaded, searched, queried or deleted from yet", schema.GetName())
+	}
+	return nil
+}
+
+// rejectBlobFieldOnLoadedCollection rejects adding a BLOB field to a loaded
+// collection, because query nodes cannot load BLOB yet (#53859).
+func rejectBlobFieldOnLoadedCollection(ctx context.Context, metaCache Cache, mc types.MixCoordClient, dbName string, collectionName string, field *schemapb.FieldSchema) error {
+	if !typeutil.IsBlobType(field.GetDataType()) {
+		return nil
+	}
+	collID, err := metaCache.GetCollectionID(ctx, dbName, collectionName)
+	if err != nil {
+		return err
+	}
+	loaded, err := isCollectionLoaded(ctx, mc, collID)
+	if err != nil {
+		return err
+	}
+	if loaded {
+		return merr.WrapErrCollectionLoaded(collectionName, "cannot add BLOB field %s to a loaded collection", field.GetName())
 	}
 	return nil
 }
@@ -627,6 +658,9 @@ func (t *AddCollectionFieldTask) PreExecute(ctx context.Context) error {
 	if err := ValidateField(t.fieldSchema, t.oldSchema); err != nil {
 		return err
 	}
+	if err := rejectBlobFieldOnLoadedCollection(ctx, t.GetMetaCache(), t.mixCoord, t.GetDbName(), t.GetCollectionName(), t.fieldSchema); err != nil {
+		return err
+	}
 	mlog.Info(context.TODO(), "PreExecute addField task done", mlog.Any("field schema", t.fieldSchema))
 	return nil
 }
@@ -1059,7 +1093,7 @@ func (t *AlterCollectionSchemaTask) preExecuteAdd(ctx context.Context) error {
 			if !plan.Field.GetNullable() {
 				return merr.WrapErrParameterInvalidMsg(fmt.Sprintf("added field must be nullable, please check it, field name = %s", plan.Field.GetName()))
 			}
-			return nil
+			return rejectBlobFieldOnLoadedCollection(ctx, t.GetMetaCache(), t.mixCoord, t.GetDbName(), t.GetCollectionName(), plan.Field)
 		}
 	}
 	if plan.HasFunction() {
@@ -1522,8 +1556,8 @@ func (t *DropCollectionTask) PreExecute(ctx context.Context) error {
 	_, err := t.GetMetaCache().GetCollectionID(ctx, t.GetDbName(), t.GetCollectionName())
 	if err != nil {
 		if errors.Is(err, merr.ErrCollectionNotFound) || errors.Is(err, merr.ErrDatabaseNotFound) {
-			// make dropping collection idempotent.
-			mlog.Warn(ctx, "drop non-existent collection", mlog.String("collection", t.GetCollectionName()), mlog.String("database", t.GetDbName()))
+			// Restore targets are hidden from the cache. Execute must still
+			// forward the drop to MixCoord for authoritative lookup by name.
 			return nil
 		}
 		return err
@@ -1884,7 +1918,43 @@ func (t *ShowCollectionsTask) PreExecute(ctx context.Context) error {
 
 func (t *ShowCollectionsTask) Execute(ctx context.Context) error {
 	ctx = AppendUserInfoForRPC(ctx)
-	respFromRootCoord, err := t.mixCoord.ShowCollections(ctx, t.ShowCollectionsRequest)
+	request := t.ShowCollectionsRequest
+	var requestedIDs []UniqueID
+	if t.GetType() == milvuspb.ShowType_InMemory && len(t.CollectionNames) > 0 {
+		// Resolve names, which may be aliases, through the shared cache with
+		// the cluster identity, so that an absent collection fails the same
+		// way however the cache is warmed. Whether the caller may see the
+		// collection is decided below, by RootCoord, never by the cache.
+		metadataCtx := describeCollectionMetadataContext(ctx)
+		// 0 marks a name that resolves to no collection. It is reported below,
+		// in request order, exactly like a collection RootCoord does not list,
+		// so the first name that cannot be returned is the same whether a
+		// name is absent or only hidden from the caller. RootCoord is asked
+		// in both cases, so a failed listing fails both the same way.
+		requestedIDs = make([]UniqueID, len(t.CollectionNames))
+		collectionNames := make([]string, 0, len(t.CollectionNames))
+		for offset, collectionName := range t.CollectionNames {
+			collectionInfo, err := t.GetMetaCache().GetCollectionInfo(metadataCtx, t.GetDbName(), collectionName, 0)
+			if errors.Is(err, merr.ErrCollectionNotFound) {
+				// Select the name as given, so that the selection is never
+				// empty: an empty one lists every collection. A collection
+				// listed under it still matches no requested ID.
+				collectionNames = append(collectionNames, collectionName)
+				continue
+			}
+			if err != nil {
+				mlog.Debug(ctx, "Failed to get collection id.", mlog.String("collectionName", collectionName),
+					mlog.Int64("requestID", t.Base.MsgID), mlog.String("requestType", "showCollections"))
+				return err
+			}
+			requestedIDs[offset] = collectionInfo.CollID
+			collectionNames = append(collectionNames, collectionInfo.Schema.GetName())
+		}
+		// RootCoord selects by collection name, not by alias.
+		request = proto.Clone(request).(*milvuspb.ShowCollectionsRequest)
+		request.CollectionNames = collectionNames
+	}
+	respFromRootCoord, err := t.mixCoord.ShowCollections(ctx, request)
 	if err = merr.CheckRPCCall(respFromRootCoord, err); err != nil {
 		return err
 	}
@@ -1896,12 +1966,14 @@ func (t *ShowCollectionsTask) Execute(ctx context.Context) error {
 			IDs2Names[collectionID] = collectionName
 		}
 		collectionIDs := make([]UniqueID, 0)
-		for _, collectionName := range t.CollectionNames {
-			collectionID, err := t.GetMetaCache().GetCollectionID(ctx, t.GetDbName(), collectionName)
-			if err != nil {
-				mlog.Debug(ctx, "Failed to get collection id.", mlog.String("collectionName", collectionName),
+		for offset, collectionName := range t.CollectionNames {
+			collectionID := requestedIDs[offset]
+			// RootCoord lists only the collections the caller may see. Report
+			// any other one exactly as a collection that does not exist.
+			if _, ok := IDs2Names[collectionID]; collectionID == 0 || !ok {
+				mlog.Debug(ctx, "Collection is not listed for the caller.", mlog.String("collectionName", collectionName),
 					mlog.Int64("requestID", t.Base.MsgID), mlog.String("requestType", "showCollections"))
-				return err
+				return collectionNotFoundByName(t.GetDbName(), collectionName)
 			}
 			collectionIDs = append(collectionIDs, collectionID)
 			IDs2Names[collectionID] = collectionName
@@ -1977,6 +2049,17 @@ func (t *ShowCollectionsTask) Execute(ctx context.Context) error {
 
 func (t *ShowCollectionsTask) PostExecute(ctx context.Context) error {
 	return nil
+}
+
+// collectionNotFoundByName is the error the metadata cache returns for a name
+// that resolves to no collection: RootCoord's not-found error, marked as an
+// input error by the cache.
+func collectionNotFoundByName(dbName, collectionName string) error {
+	if dbName == "" {
+		dbName = util.DefaultDBName
+	}
+	return merr.WrapErrAsInputErrorWhen(merr.WrapErrCollectionNotFoundWithDB(dbName, collectionName),
+		merr.ErrCollectionNotFound)
 }
 
 type AlterCollectionTask struct {
@@ -2456,6 +2539,7 @@ var allowedAlterProps = []string{
 	common.FieldDescriptionKey,
 	common.EnableAnalyzerKey,
 	common.AnalyzerParamKey,
+	common.MultiAnalyzerParamKey,
 	common.WarmupKey,
 	common.WarmupScalarFieldKey,
 	common.WarmupScalarIndexKey,
@@ -2467,6 +2551,7 @@ var allowedDropProps = []string{
 	common.MmapEnabledKey,
 	common.EnableAnalyzerKey,
 	common.AnalyzerParamKey,
+	common.MultiAnalyzerParamKey,
 	common.WarmupKey,
 	common.WarmupScalarFieldKey,
 	common.WarmupScalarIndexKey,
@@ -2521,7 +2606,7 @@ func updatePropertiesKeys(oldProps []*commonpb.KeyValuePair) []*commonpb.KeyValu
 }
 
 func isAnalyzerFieldParam(key string) bool {
-	return key == common.EnableAnalyzerKey || key == common.AnalyzerParamKey
+	return key == common.EnableAnalyzerKey || key == common.AnalyzerParamKey || key == common.MultiAnalyzerParamKey
 }
 
 func getAlterCollectionFieldTarget(schema *schemapb.CollectionSchema, fieldName string) *schemapb.FieldSchema {
@@ -2533,7 +2618,7 @@ func getAlterCollectionFieldTarget(schema *schemapb.CollectionSchema, fieldName 
 	return nil
 }
 
-func validateAlterAnalyzerFieldParam(collSchema *schemapb.CollectionSchema, fieldName string) error {
+func validateAlterAnalyzerFieldParam(collSchema *schemapb.CollectionSchema, fieldName, key string) error {
 	field := getAlterCollectionFieldTarget(collSchema, fieldName)
 	if field == nil {
 		return merr.WrapErrParameterInvalidMsg("field not found: %s", fieldName)
@@ -2543,6 +2628,9 @@ func validateAlterAnalyzerFieldParam(collSchema *schemapb.CollectionSchema, fiel
 		return merr.WrapErrParameterInvalidMsg("can not alter analyzer params for non-string field %s", fieldName)
 	}
 
+	if key == common.MultiAnalyzerParamKey && field.GetDataType() != schemapb.DataType_VarChar && field.GetDataType() != schemapb.DataType_Text {
+		return merr.WrapErrParameterInvalidMsg("%s is only supported on VARCHAR/TEXT fields, got %s", key, fieldName)
+	}
 	if typeutil.IsTextMatchEnabled(field) ||
 		typeutil.IsBm25FunctionInputField(collSchema, field) ||
 		typeutil.IsMinHashFunctionInputField(collSchema, field) {
@@ -2594,8 +2682,8 @@ func (t *AlterCollectionFieldTask) PreExecute(ctx context.Context) error {
 		}
 		// Check the value type based on the key
 		switch prop.Key {
-		case common.EnableAnalyzerKey, common.AnalyzerParamKey:
-			if err := validateAlterAnalyzerFieldParam(collSchema.CollectionSchema, t.FieldName); err != nil {
+		case common.EnableAnalyzerKey, common.AnalyzerParamKey, common.MultiAnalyzerParamKey:
+			if err := validateAlterAnalyzerFieldParam(collSchema.CollectionSchema, t.FieldName, prop.Key); err != nil {
 				return err
 			}
 			if prop.Key == common.EnableAnalyzerKey {
@@ -2675,7 +2763,7 @@ func (t *AlterCollectionFieldTask) PreExecute(ctx context.Context) error {
 			return merr.WrapErrParameterInvalidMsg("%s is not allowed to drop in collection field param", key)
 		}
 		if isAnalyzerFieldParam(updatedKey) {
-			if err := validateAlterAnalyzerFieldParam(collSchema.CollectionSchema, t.FieldName); err != nil {
+			if err := validateAlterAnalyzerFieldParam(collSchema.CollectionSchema, t.FieldName, updatedKey); err != nil {
 				return err
 			}
 		}
@@ -3220,6 +3308,9 @@ func fieldIndexIDByField(infos []*indexpb.IndexInfo) map[int64]int64 {
 		if visible, _ := common.IsIndexVisible(index.GetIndexParams()...); !visible {
 			continue
 		}
+		if !indexparamcheck.IsSegmentLevelIndex(common.GetIndexType(index.GetIndexParams())) {
+			continue
+		}
 		fid := index.GetFieldID()
 		if cur, ok := fieldIndexIDs[fid]; !ok || index.GetIndexID() < cur {
 			fieldIndexIDs[fid] = index.GetIndexID()
@@ -3246,6 +3337,9 @@ func (t *LoadCollectionTask) Execute(ctx context.Context) (err error) {
 		return err
 	}
 	if err := validateTextStorageV3Enabled(collSchema.CollectionSchema); err != nil {
+		return err
+	}
+	if err := validateNoBlobField(collSchema.CollectionSchema); err != nil {
 		return err
 	}
 	// prepare load field list
@@ -3514,6 +3608,9 @@ func (t *LoadPartitionsTask) Execute(ctx context.Context) error {
 		return err
 	}
 	if err := validateTextStorageV3Enabled(collSchema.CollectionSchema); err != nil {
+		return err
+	}
+	if err := validateNoBlobField(collSchema.CollectionSchema); err != nil {
 		return err
 	}
 	// prepare load field list

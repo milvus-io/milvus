@@ -19,6 +19,7 @@ package dql
 import (
 	"context"
 	"fmt"
+	"math"
 	"strings"
 	"time"
 
@@ -29,6 +30,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/agg"
 	"github.com/milvus-io/milvus/internal/parser/planparserv2"
+	"github.com/milvus-io/milvus/internal/proxy/metacache"
 	typeutil2 "github.com/milvus-io/milvus/internal/util/typeutil"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -48,6 +50,58 @@ const (
 	strongTS  = 0
 	boundedTS = 2
 )
+
+// The requested page is an upper bound, not an estimate of how many rows match.
+func initialStreamResultRows(rows int64, factor float64) int64 {
+	if factor == 1 { // Keep the exact limit rather than rounding it through float64.
+		return rows
+	}
+	return int64(math.Ceil(float64(rows) * factor))
+}
+
+func growStreamSlice[T any](src []T, stride, rows, limit int64) []T {
+	if stride <= 0 {
+		return src
+	}
+	capRows := int64(cap(src)) / stride
+	needed := int64(len(src))/stride + rows
+	if needed <= capRows {
+		return src
+	}
+	targetRows := min(limit, max(needed, 2*capRows))
+	if targetRows <= capRows {
+		return src
+	}
+	data := make([]T, len(src), targetRows*stride)
+	copy(data, src)
+	return data
+}
+
+// Reserve once per chunk: Go's smaller growth steps repeatedly copy wide
+// vectors on dense pages. Compact nullable payloads do not have one vector per row.
+func growStreamDenseVectors(output, chunk []*schemapb.FieldData, rows, limit int64) {
+	for i := 0; i < len(output) && i < len(chunk); i++ {
+		vectors := output[i].GetVectors()
+		dim := vectors.GetDim()
+		if vectors == nil || dim <= 0 || typeutil.IsCompactNullableVectorFieldData(chunk[i]) {
+			continue
+		}
+		switch dst := vectors.GetData().(type) {
+		case *schemapb.VectorField_FloatVector:
+			if dst.FloatVector != nil {
+				dst.FloatVector.Data = growStreamSlice(dst.FloatVector.Data, dim, rows, limit)
+			}
+		case *schemapb.VectorField_Float16Vector:
+			dst.Float16Vector = growStreamSlice(dst.Float16Vector, dim*2, rows, limit)
+		case *schemapb.VectorField_Bfloat16Vector:
+			dst.Bfloat16Vector = growStreamSlice(dst.Bfloat16Vector, dim*2, rows, limit)
+		case *schemapb.VectorField_Int8Vector:
+			dst.Int8Vector = growStreamSlice(dst.Int8Vector, dim, rows, limit)
+		case *schemapb.VectorField_BinaryVector:
+			dst.BinaryVector = growStreamSlice(dst.BinaryVector, dim/8, rows, limit)
+		}
+	}
+}
 
 // isAlpha returns true if the byte is an ASCII letter.
 func isAlpha(c uint8) bool {
@@ -156,7 +210,7 @@ func ValidateCollectionName(collName string) error {
 }
 
 // return value.
-func translateOutputFields(outputFields []string, schema *schemaInfo, removePkField bool) ([]string, []string, []string, []agg.AggregateBase, bool, error) {
+func translateOutputFields(outputFields []string, schema *schemaInfo, removePkField bool) ([]string, []string, []string, []agg.LogicalAggregate, bool, error) {
 	var primaryFieldName string
 	allFieldNameMap := make(map[string]*schemapb.FieldSchema)
 	resultFieldNameMap := make(map[string]bool)
@@ -166,7 +220,8 @@ func translateOutputFields(outputFields []string, schema *schemaInfo, removePkFi
 	userDynamicFieldsMap := make(map[string]bool)
 	userDynamicFields := make([]string, 0)
 	useAllDyncamicFields := false
-	aggregates := make([]agg.AggregateBase, 0)
+	aggregates := make([]agg.LogicalAggregate, 0)
+	seenAggregates := make(map[[2]string]bool)
 	for _, field := range schema.Fields {
 		if field.IsPrimaryKey {
 			primaryFieldName = field.Name
@@ -203,34 +258,54 @@ func translateOutputFields(outputFields []string, schema *schemaInfo, removePkFi
 			}
 			useAllDyncamicFields = true
 		} else {
+			// A visible column can also appear in ORDER BY.
+			if userOutputFieldsMap[outputFieldName] {
+				continue
+			}
+			percentile, err := planparserv2.ParsePercentileExpression(outputFieldName)
+			if err != nil {
+				return nil, nil, nil, nil, false, err
+			}
+			if percentile != nil {
+				field, ok := allFieldNameMap[percentile.Field]
+				if !ok {
+					return nil, nil, nil, nil, false, merr.WrapErrParameterInvalidMsg("percentile field %s does not exist", percentile.Field)
+				}
+				if !lo.Contains(schema.Fields, field) {
+					return nil, nil, nil, nil, false, merr.WrapErrParameterInvalidMsg("percentile requires a direct schema field")
+				}
+				function, err := agg.NewPercentileAggregate(percentile.Name, field.GetFieldID(), outputFieldName, field.GetDataType(), percentile.Percentile)
+				if err != nil {
+					return nil, nil, nil, nil, false, err
+				}
+				function.Buckets = percentile.Buckets
+				aggregates = append(aggregates, function)
+				userOutputFieldsMap[outputFieldName] = true
+				continue
+			}
 			if isAgg, aggregateName, aggFieldName := agg.MatchAggregationExpression(outputFieldName); isAgg {
-				if userOutputFieldsMap[outputFieldName] {
-					// A repeated expression reuses the aggregates planned for its first occurrence.
+				// Keep each output spelling, but plan one set of states per
+				// normalized function and case-sensitive field name.
+				userOutputFieldsMap[outputFieldName] = true
+				key := [2]string{aggregateName, aggFieldName}
+				if seenAggregates[key] {
 					continue
 				}
-				if aggField, ok := allFieldNameMap[aggFieldName]; ok {
-					aggFuncs, aggErr := agg.NewAggregate(aggregateName, aggField.GetFieldID(), outputFieldName, aggField.GetDataType())
-					if aggErr != nil {
-						return nil, nil, nil, nil, false, aggErr
-					}
-					aggregates = append(aggregates, aggFuncs...)
-				} else if aggFieldName == "*" {
-					// only count(*) is allowed
+				seenAggregates[key] = true
+				field := allFieldNameMap[aggFieldName]
+				if aggFieldName == "*" {
 					if aggregateName != "count" {
 						return nil, nil, nil, nil, false, merr.WrapErrParameterInvalidMsg("%s(*) is not supported, only count(*) is allowed", aggregateName)
 					}
-					if err := agg.ValidateAggFieldType(aggregateName, schemapb.DataType_None); err != nil {
-						return nil, nil, nil, nil, false, err
-					}
-					aggFuncs, aggErr := agg.NewAggregate(aggregateName, 0, outputFieldName, schemapb.DataType_None)
-					if aggErr != nil {
-						return nil, nil, nil, nil, false, aggErr
-					}
-					aggregates = append(aggregates, aggFuncs...)
-				} else {
+					field = &schemapb.FieldSchema{}
+				} else if field == nil {
 					return nil, nil, nil, nil, false, merr.WrapErrParameterInvalidMsg("target field %s for aggregation:%s does not exist", aggFieldName, aggregateName)
 				}
-				userOutputFieldsMap[outputFieldName] = true
+				function, err := agg.NewAggregate(aggregateName, field.GetFieldID(), outputFieldName, field.GetDataType())
+				if err != nil {
+					return nil, nil, nil, nil, false, err
+				}
+				aggregates = append(aggregates, function)
 				continue
 			}
 
@@ -346,6 +421,16 @@ func ValidateTextStorageV3Enabled(schema *schemapb.CollectionSchema) error {
 	return nil
 }
 
+// ValidateNoBlobField rejects requests on a collection with a BLOB field.
+// Storage and segcore cannot write or load BLOB yet (#53859), so writes,
+// loads, searches, queries and deletes fail here instead of further down.
+func ValidateNoBlobField(schema *schemapb.CollectionSchema) error {
+	if typeutil.HasBlobField(schema) {
+		return merr.WrapErrParameterInvalidMsg("collection %s has a BLOB field; BLOB is experimental and collections with it cannot be written, loaded, searched, queried or deleted from yet", schema.GetName())
+	}
+	return nil
+}
+
 func AssignPartitionKeys(ctx context.Context, metaCache Cache, dbName string, collName string, schema *schemapb.CollectionSchema, keys []*planpb.GenericValue) ([]string, error) {
 	partitionNames, err := metaCache.GetPartitionsIndex(ctx, dbName, collName)
 	if err != nil {
@@ -363,6 +448,52 @@ func AssignPartitionKeys(ctx context.Context, metaCache Cache, dbName string, co
 
 func GetCurUserFromContext(ctx context.Context) (string, error) {
 	return contextutil.GetCurUserFromContext(ctx)
+}
+
+type dqlReadRequest interface {
+	GetDbName() string
+	GetCollectionName() string
+	GetConsistencyLevel() commonpb.ConsistencyLevel
+	GetUseDefaultConsistency() bool
+}
+
+// The WAL selects the Strong snapshot, but TTL cutoffs still use the physical
+// time of BeginTs. Use the cluster clock for Strong reads with either TTL mode.
+func canSkipTimestampForTTL(ctx context.Context, cache Cache, req dqlReadRequest) bool {
+	level := req.GetConsistencyLevel()
+	useDefault := req.GetUseDefaultConsistency()
+	if !useDefault && level != commonpb.ConsistencyLevel_Strong {
+		return true
+	}
+	if cache == nil {
+		return true
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	// Fall back to TSO if metadata lookup fails transiently at enqueue time.
+	db, collection := req.GetDbName(), req.GetCollectionName()
+	info, err := cache.GetCollectionInfo(ctx, db, collection, 0)
+	if err != nil || info == nil {
+		mlog.Warn(ctx, "dql task get collection info failed, can't skip alloc timestamp",
+			mlog.String("collectionName", collection), mlog.Err(err))
+		return false
+	}
+	if useDefault {
+		level = info.ConsistencyLevel
+	}
+	if level != commonpb.ConsistencyLevel_Strong {
+		return true
+	}
+	if info.CollectionTTL != 0 {
+		return false
+	}
+	if info.Schema == nil {
+		return true
+	}
+	props := info.Schema.GetProperties()
+	field, _ := funcutil.TryGetAttrByKeyFromRepeatedKV(common.CollectionTTLFieldKey, props)
+	return field == "" && metacache.GetCollectionTTL(props) == 0
 }
 
 func ParseGuaranteeTsFromConsistency(ts, tMax typeutil.Timestamp, consistency commonpb.ConsistencyLevel) typeutil.Timestamp {
@@ -389,41 +520,55 @@ func parseGuaranteeTs(ts, tMax typeutil.Timestamp) typeutil.Timestamp {
 	return ts
 }
 
-func preferredNodeForChannel(preferredNodes map[string]int64, channel string) int64 {
-	if preferredNodes == nil {
-		return 0
-	}
-	preferredNodeID, ok := preferredNodes[channel]
-	if !ok {
-		return 0
-	}
-	return preferredNodeID
-}
-
 func reconstructStructFieldDataForQuery(results *milvuspb.QueryResults, schema *schemapb.CollectionSchema) {
 	fieldsData, outputFields := reconstructStructFieldData(
 		results.FieldsData,
 		results.OutputFields,
 		schema,
 	)
+	// QueryScan and PostProcess exports have no schema ID. Struct reconstruction
+	// may already include them, and aggregates can also have a zero field ID.
+	var seen typeutil.Set[string]
+	for _, field := range fieldsData {
+		if field.GetFieldId() != 0 {
+			continue
+		}
+		if seen == nil {
+			seen = typeutil.NewSet(outputFields...)
+		}
+		name := field.GetFieldName()
+		if !seen.Contain(name) {
+			outputFields = append(outputFields, name)
+			seen.Insert(name)
+		}
+	}
 	results.FieldsData = fieldsData
 	results.OutputFields = outputFields
 }
 
-func getMaxMvccTsFromChannels(channelsTs map[string]uint64, beginTs typeutil.Timestamp) typeutil.Timestamp {
-	maxTs := typeutil.Timestamp(0)
-	for _, ts := range channelsTs {
-		if ts > maxTs {
-			maxTs = ts
+// timestampAliases maps repeated projections to the first field that will
+// convert their payload. Only indices survive into the conversion loop.
+func timestampAliases(results []*schemapb.FieldData) map[int]int {
+	var aliases map[int]int
+	first := make(map[*schemapb.TimestamptzArray]int)
+	for i, field := range results {
+		if field.GetType() != schemapb.DataType_Timestamptz {
+			continue
+		}
+		source := field.GetScalars().GetTimestamptzData()
+		if source == nil {
+			continue
+		}
+		if index, ok := first[source]; ok {
+			if aliases == nil {
+				aliases = make(map[int]int)
+			}
+			aliases[i] = index
+		} else {
+			first[source] = i
 		}
 	}
-
-	if maxTs == 0 {
-		mlog.Warn(context.TODO(), "no channel ts found, use beginTs instead")
-		return beginTs
-	}
-
-	return maxTs
+	return aliases
 }
 
 func extractFieldsFromResults(results []*schemapb.FieldData, timezone string, fieldList []string) error {
@@ -433,8 +578,14 @@ func extractFieldsFromResults(results []*schemapb.FieldData, timezone string, fi
 		return merr.WrapErrParameterInvalidMsg("got invalid timezone: %s", timezone)
 	}
 
-	for _, fieldData := range results {
+	aliases := timestampAliases(results)
+	for i, fieldData := range results {
 		if fieldData.GetType() != schemapb.DataType_Timestamptz {
+			continue
+		}
+		if first, ok := aliases[i]; ok {
+			fieldData.GetScalars().Data = results[first].GetScalars().Data
+			fieldData.Type = schemapb.DataType_Array
 			continue
 		}
 
@@ -448,7 +599,7 @@ func extractFieldsFromResults(results []*schemapb.FieldData, timezone string, fi
 		}
 
 		utcTimestamps := scalarField.GetTimestamptzData().GetData()
-		extractedResults := make([]*schemapb.ScalarField, 0, len(fieldList))
+		extractedResults := make([]*schemapb.ScalarField, 0, len(utcTimestamps))
 
 		for _, ts := range utcTimestamps {
 			t := time.UnixMicro(ts).UTC()
@@ -468,7 +619,7 @@ func extractFieldsFromResults(results []*schemapb.FieldData, timezone string, fi
 			})
 		}
 
-		fieldData.GetScalars().Data = &schemapb.ScalarField_ArrayData{
+		scalarField.Data = &schemapb.ScalarField_ArrayData{
 			ArrayData: &schemapb.ArrayArray{
 				Data:        extractedResults,
 				ElementType: schemapb.DataType_Int64,
@@ -486,8 +637,13 @@ func timestamptzUTC2IsoStr(results []*schemapb.FieldData, colTimezone string) er
 		return merr.WrapErrParameterInvalidMsg("got invalid default timezone: %s", colTimezone)
 	}
 
-	for _, fieldData := range results {
+	aliases := timestampAliases(results)
+	for i, fieldData := range results {
 		if fieldData.GetType() != schemapb.DataType_Timestamptz {
+			continue
+		}
+		if first, ok := aliases[i]; ok {
+			fieldData.GetScalars().Data = results[first].GetScalars().Data
 			continue
 		}
 
@@ -519,7 +675,7 @@ func timestamptzUTC2IsoStr(results []*schemapb.FieldData, colTimezone string) er
 		}
 
 		// Replace the TimestamptzData with the new StringData in place.
-		fieldData.GetScalars().Data = &schemapb.ScalarField_StringData{
+		scalarField.Data = &schemapb.ScalarField_StringData{
 			StringData: &schemapb.StringArray{
 				Data: isoStrings,
 			},
@@ -680,17 +836,6 @@ func extractOriginalFieldName(transformedName string) (string, error) {
 	}
 
 	return fieldName, nil
-}
-
-func preferredNodeFromConcurrentMap(preferredNodes *typeutil.ConcurrentMap[string, int64], channel string) int64 {
-	if preferredNodes == nil {
-		return 0
-	}
-	preferredNodeID, ok := preferredNodes.Get(channel)
-	if !ok {
-		return 0
-	}
-	return preferredNodeID
 }
 
 func reconstructStructFieldDataForSearch(results *milvuspb.SearchResults, schema *schemapb.CollectionSchema) {

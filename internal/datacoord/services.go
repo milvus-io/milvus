@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 	"strconv"
 	"time"
@@ -38,6 +39,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/compaction"
 	"github.com/milvus-io/milvus/internal/datacoord/compaction/policy"
 	"github.com/milvus-io/milvus/internal/datacoord/ddl"
+	"github.com/milvus-io/milvus/internal/datacoord/index"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/datacoord/segment"
 	"github.com/milvus-io/milvus/internal/dataview"
@@ -53,6 +55,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/importutilv2"
 	"github.com/milvus-io/milvus/internal/util/importutilv2/importid"
 	"github.com/milvus-io/milvus/internal/util/segmentutil"
+	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -66,7 +69,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metricsinfo"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
-	"github.com/milvus-io/milvus/pkg/v3/util/timerecord"
 	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -107,7 +109,7 @@ func (s *Server) Flush(ctx context.Context, req *datapb.FlushRequest) (*datapb.F
 	}
 	defer bc.Close()
 
-	flushResult, err := s.flushCollection(ctx, req.GetCollectionID(), bc)
+	flushResult, err := s.flushCollection(ctx, req, bc)
 	if err != nil {
 		return &datapb.FlushResponse{Status: merr.Status(err)}, nil
 	}
@@ -125,18 +127,31 @@ func (s *Server) Flush(ctx context.Context, req *datapb.FlushRequest) (*datapb.F
 }
 
 // broadcastManualFlush waits for L1 and L0 completion on every collection VChannel.
-func (s *Server) broadcastManualFlush(ctx context.Context, bc broadcaster.BroadcastAPI, coll *meta.CollectionInfo) error {
+func (s *Server) broadcastManualFlush(ctx context.Context, bc broadcaster.BroadcastAPI, coll *meta.CollectionInfo, msgID int64) error {
+	// Proxy assigns one ID per Flush task. Direct calls without an ID must
+	// remain independent even when they target the same collection.
+	var key message.IdempotencyKey
+	if msgID != 0 {
+		key = message.NewCollectionScopedIdempotencyKey(coll.ID, strconv.FormatInt(msgID, 10))
+	}
 	msg := message.NewManualFlushMessageBuilderV2().
 		WithUnreplicable().
+		WithIdempotencyKey(key).
 		WithHeader(&message.ManualFlushMessageHeader{CollectionId: coll.ID}).
 		WithBody(&message.ManualFlushMessageBody{}).
 		WithBroadcast(coll.VChannelNames, message.OptBuildBroadcastAckSyncUp()).
 		MustBuildBroadcast()
 	_, err := bc.Broadcast(ctx, msg)
+	// Without a key, retry only if the broadcaster never registered the task.
+	// Skip re-wrapping if Broadcast already classified a pre-registration shutdown.
+	if err != nil && !errors.Is(err, merr.ErrServiceUnavailable) && status.AsStreamingError(err).IsOnShutdown() && (key != "" || broadcaster.IsBroadcastTaskNotCreated(err)) {
+		return merr.WrapErrServiceUnavailableErr(err, "manual flush interrupted by broadcaster shutdown")
+	}
 	return err
 }
 
-func (s *Server) flushCollection(ctx context.Context, collectionID UniqueID, bc broadcaster.BroadcastAPI) (*datapb.FlushResult, error) {
+func (s *Server) flushCollection(ctx context.Context, req *datapb.FlushRequest, bc broadcaster.BroadcastAPI) (*datapb.FlushResult, error) {
+	collectionID := req.GetCollectionID()
 	channelCPs := make(map[string]*msgpb.MsgPosition, 0)
 	coll, err := s.handler.GetCollection(ctx, collectionID)
 	if err != nil {
@@ -157,7 +172,7 @@ func (s *Server) flushCollection(ctx context.Context, collectionID UniqueID, bc 
 	// AckSyncUp proves completion directly. The response therefore carries no
 	// flush timestamp: zero tells GetFlushState that no independently reported
 	// channel checkpoint needs to be checked.
-	if err := s.broadcastManualFlush(ctx, bc, coll); err != nil {
+	if err := s.broadcastManualFlush(ctx, bc, coll, req.GetBase().GetMsgID()); err != nil {
 		return nil, err
 	}
 
@@ -418,7 +433,43 @@ func (s *Server) GetCollectionStatistics(ctx context.Context, req *datapb.GetCol
 					consistentCount++
 				}
 			}
-			mlog.Info(context.TODO(), "calculated schema version consistency",
+			// Backfilled compaction outputs stay behind their retired parents in
+			// DataView until required indexes finish building and the new view is
+			// published. Keep the gate below total while DataView still serves any
+			// pre-backfill segment so loaders and snapshots observe the new schema.
+			if consistentCount == len(segments) && s.meta.DataViewManager != nil {
+				ref, dvErr := s.meta.DataViewManager.Latest(ctx, req.CollectionID)
+				if dvErr != nil {
+					consistentCount = 0
+				} else if ref != nil {
+					// Pre-seed with segments already verified consistent so steady state
+					// avoids per-segment Meta lookups and serves as the dedup set.
+					checked := make(map[int64]struct{}, len(segments))
+					for _, seg := range segments {
+						checked[seg.GetID()] = struct{}{}
+					}
+					outdated := 0
+					for _, shard := range ref.DataView().GetShards() {
+						for _, part := range shard.GetPartitions() {
+							if slices.Contains(collection.DroppingPartitions, part.GetPartitionId()) {
+								continue
+							}
+							for _, segID := range part.GetSegmentIds() {
+								if _, ok := checked[segID]; ok {
+									continue
+								}
+								checked[segID] = struct{}{}
+								if seg := s.meta.GetSegment(ctx, segID); seg != nil && seg.GetSchemaVersion() != collectionSchemaVersion {
+									outdated++
+								}
+							}
+						}
+					}
+					ref.Deref()
+					consistentCount = max(0, consistentCount-outdated)
+				}
+			}
+			mlog.Info(ctx, "calculated schema version consistency",
 				mlog.Int32("collectionSchemaVersion", collectionSchemaVersion),
 				mlog.Int("totalSegments", len(segments)),
 				mlog.Int("consistentSegments", consistentCount))
@@ -676,10 +727,9 @@ func (s *Server) SaveBinlogPaths(ctx context.Context, req *datapb.SaveBinlogPath
 		if req.GetDropped() {
 			operators = append(operators, meta.UpdateStatusOperator(req.GetSegmentID(), commonpb.SegmentState_Dropped))
 		} else if req.GetFlushed() {
-			// keep the original SegmentMeta persistence semantics: when sort
-			// compaction is enabled, a flushed non-L0 Segment stays invisible
-			// until its sorted output replaces it (see data_view.md TODO).
-			if meta.EnableSortCompaction() && req.GetSegLevel() != datapb.SegmentLevel_L0 {
+			// An indexed flush keeps its original row order and segment ID.
+			// Only the physical sort path waits for a replacement segment.
+			if meta.NeedsFlushSort(s.meta.GetCollection(req.GetCollectionID()), req.GetSegLevel()) {
 				operators = append(operators, meta.SetSegmentIsInvisible(req.GetSegmentID(), true))
 			}
 			// set segment to SegmentState_Flushed
@@ -1251,29 +1301,29 @@ func (s *Server) GetSegmentsByStates(ctx context.Context, req *datapb.GetSegment
 		statesDict[state] = true
 	}
 
-	var segmentIDs []UniqueID
 	channels, err := s.getChannelsByCollectionID(ctx, collectionID)
 	if err != nil {
 		return &datapb.GetSegmentsByStatesResponse{
 			Status: merr.Status(err),
 		}, nil
 	}
+	var ret []UniqueID
+	var infos []*milvuspb.PersistentSegmentInfo
 	for _, channel := range channels {
-		channelSegmentsView := s.handler.GetCurrentSegmentsView(ctx, channel, partitionID)
-		if channelSegmentsView == nil {
+		view := s.handler.GetCurrentSegmentsView(ctx, channel, partitionID)
+		if view == nil {
 			continue
 		}
-		segmentIDs = append(segmentIDs, channelSegmentsView.FlushedSegmentIDs...)
-		segmentIDs = append(segmentIDs, channelSegmentsView.GrowingSegmentIDs...)
-		segmentIDs = append(segmentIDs, channelSegmentsView.L0SegmentIDs...)
-		segmentIDs = append(segmentIDs, channelSegmentsView.ImportingSegmentIDs...)
-	}
-
-	ret := make([]UniqueID, 0, len(segmentIDs))
-	for _, id := range segmentIDs {
-		seg := s.meta.GetHealthySegment(ctx, id)
-		if seg != nil && statesDict[seg.GetState()] {
-			ret = append(ret, id)
+		for _, ids := range [][]UniqueID{view.FlushedSegmentIDs, view.GrowingSegmentIDs, view.L0SegmentIDs, view.ImportingSegmentIDs} {
+			for _, id := range ids {
+				// Read from the view, not from meta: a compaction committed after
+				// the view was taken would hide this segment and its output.
+				seg := view.Segments[id]
+				if seg != nil && meta.IsSegmentHealthy(seg) && statesDict[seg.GetState()] {
+					ret = append(ret, id)
+					infos = append(infos, segmentutil.ToPersistentSegmentInfo(seg.SegmentInfo))
+				}
+			}
 		}
 	}
 
@@ -1286,12 +1336,19 @@ func (s *Server) GetSegmentsByStates(ctx context.Context, req *datapb.GetSegment
 					(partitionID < 0 || seg.GetPartitionID() == partitionID)
 			}),
 		)
+		selected := typeutil.NewUniqueSet(ret...)
 		for _, seg := range droppedSegments {
+			// A segment dropped after the view was taken is already listed.
+			if selected.Contain(seg.GetID()) {
+				continue
+			}
 			ret = append(ret, seg.GetID())
+			infos = append(infos, segmentutil.ToPersistentSegmentInfo(seg.SegmentInfo))
 		}
 	}
 
 	resp.Segments = ret
+	resp.Infos = infos
 	return resp, nil
 }
 
@@ -1976,21 +2033,18 @@ func (s *Server) createImportJobFromAck(ctx context.Context, result message.Broa
 		// branch run instead of logging "waiting for channels" every 2s tick; the
 		// channels have by definition all just signaled. UpdateJobState(Failed)
 		// below sets the real cleanup ts (now + retention).
-		job := &bulkimport.Job{
-			ImportJob: &datapb.ImportJob{
-				JobID:          body.GetJobID(),
-				CollectionID:   body.GetCollectionID(),
-				CollectionName: body.GetCollectionName(),
-				Vchannels:      vchannels,
-				ReadyVchannels: vchannels,
-				TimeoutTs:      math.MaxUint64,
-				State:          internalpb.ImportJobState_Pending,
-				CreateTime:     time.Now().Format(time.RFC3339),
-				AutoCommit:     importutilv2.IsAutoCommit(options),
-				Version:        internalpb.ImportVersion_ImportVersionV2,
-			},
-			Tr: timerecord.NewTimeRecorder("import job"),
-		}
+		job := bulkimport.NewJob(&datapb.ImportJob{
+			JobID:          body.GetJobID(),
+			CollectionID:   body.GetCollectionID(),
+			CollectionName: body.GetCollectionName(),
+			Vchannels:      vchannels,
+			ReadyVchannels: vchannels,
+			TimeoutTs:      math.MaxUint64,
+			State:          internalpb.ImportJobState_Pending,
+			CreateTime:     time.Now().Format(time.RFC3339),
+			AutoCommit:     importutilv2.IsAutoCommit(options),
+			Version:        internalpb.ImportVersion_ImportVersionV2,
+		})
 		bulkimport.UpdateJobState(internalpb.ImportJobState_Failed)(job)
 		bulkimport.UpdateJobReason(merr.WrapErrServiceInternalMsg("unsupported import task version %d", msgVersion).Error())(job)
 		if err := s.importMeta.AddJob(ctx, job); err != nil {
@@ -2077,28 +2131,25 @@ func (s *Server) createImportJobFromAck(ctx context.Context, result message.Broa
 		jobID = idStart
 	}
 	createTime := time.Now()
-	job := &bulkimport.Job{
-		ImportJob: &datapb.ImportJob{
-			JobID:               jobID,
-			CollectionID:        body.GetCollectionID(),
-			CollectionName:      body.GetCollectionName(),
-			PartitionIDs:        body.GetPartitionIDs(),
-			Vchannels:           importCollectionInfo.VChannelNames,
-			Schema:              body.GetSchema(),
-			TimeoutTs:           timeoutTs,
-			CleanupTs:           math.MaxUint64,
-			State:               internalpb.ImportJobState_Pending,
-			Files:               files,
-			Options:             options,
-			CreateTime:          createTime.Format(time.RFC3339),
-			ReadyVchannels:      vchannels,
-			DataTs:              result.GetMaxTimeTick(), // TODO: use per-vchannel TimeTick in future, must be supported for CDC.
-			AutoCommit:          importutilv2.IsAutoCommit(options),
-			CommitByCoordinator: result.Message.Header().GetCommitByCoordinator(),
-			Version:             jobVersion,
-		},
-		Tr: timerecord.NewTimeRecorder("import job"),
-	}
+	job := bulkimport.NewJob(&datapb.ImportJob{
+		JobID:               jobID,
+		CollectionID:        body.GetCollectionID(),
+		CollectionName:      body.GetCollectionName(),
+		PartitionIDs:        body.GetPartitionIDs(),
+		Vchannels:           importCollectionInfo.VChannelNames,
+		Schema:              body.GetSchema(),
+		TimeoutTs:           timeoutTs,
+		CleanupTs:           math.MaxUint64,
+		State:               internalpb.ImportJobState_Pending,
+		Files:               files,
+		Options:             options,
+		CreateTime:          createTime.Format(time.RFC3339),
+		ReadyVchannels:      vchannels,
+		DataTs:              result.GetMaxTimeTick(), // TODO: use per-vchannel TimeTick in future, must be supported for CDC.
+		AutoCommit:          importutilv2.IsAutoCommit(options),
+		CommitByCoordinator: result.Message.Header().GetCommitByCoordinator(),
+		Version:             jobVersion,
+	})
 	if l0ImportDisabled {
 		mlog.Warn(ctx, "l0 import is disabled, creating the job in Failed state",
 			mlog.Int64("jobID", jobID), mlog.Int64("collectionID", body.GetCollectionID()))
@@ -2165,7 +2216,7 @@ func (s *Server) GetImportProgress(ctx context.Context, in *internalpb.GetImport
 		resp.Status = merr.Status(merr.WrapErrImportSysFailedMsg("import job does not exist, jobID=%d", jobID))
 		return resp, nil
 	}
-	progress, state, importedRows, totalRows, reason := bulkimport.GetJobProgress(ctx, jobID, s.importMeta, s.meta, s.indexMeta)
+	progress, state, importedRows, totalRows, reason := bulkimport.GetJobProgress(ctx, job, s.importMeta, s.meta, s.indexMeta)
 	resp.State = state
 	resp.Reason = reason
 	resp.Progress = progress
@@ -2175,7 +2226,10 @@ func (s *Server) GetImportProgress(ctx context.Context, in *internalpb.GetImport
 	resp.CompleteTime = job.GetCompleteTime()
 	resp.ImportedRows = importedRows
 	resp.TotalRows = totalRows
-	resp.TaskProgresses = bulkimport.GetTaskProgresses(ctx, jobID, s.importMeta, s.meta)
+	if job.GetState() == internalpb.ImportJobState_Completed {
+		resp.LogicalWriteBytes = job.GetLogicalWriteBytes()
+	}
+	resp.TaskProgresses = bulkimport.GetTaskProgresses(ctx, job, s.importMeta, s.meta)
 	mlog.Info(context.TODO(), "GetImportProgress done", mlog.String("jobState", job.GetState().String()), mlog.Any("resp", resp))
 	return resp, nil
 }
@@ -2203,7 +2257,7 @@ func (s *Server) ListImports(ctx context.Context, req *internalpb.ListImportsReq
 	}
 
 	for _, job := range jobs {
-		progress, state, _, _, reason := bulkimport.GetJobProgress(ctx, job.GetJobID(), s.importMeta, s.meta, s.indexMeta)
+		progress, state, _, _, reason := bulkimport.GetJobProgress(ctx, job, s.importMeta, s.meta, s.indexMeta)
 		resp.JobIDs = append(resp.JobIDs, fmt.Sprintf("%d", job.GetJobID()))
 		resp.States = append(resp.States, state)
 		resp.Reasons = append(resp.Reasons, reason)
@@ -2223,8 +2277,7 @@ func (s *Server) NotifyDropPartition(ctx context.Context, channel string, collec
 		mlog.String("channelname", channel),
 		mlog.FieldCollectionID(collectionID),
 		mlog.Any("partitionID", partitionIDs))
-	// release all segments of the partition.
-	if err := s.meta.DropSegmentsOfPartition(ctx, partitionIDs); err != nil {
+	if err := s.meta.DropPartitionSegmentsInChannel(ctx, channel, partitionIDs); err != nil {
 		return err
 	}
 	// The SegmentMeta mutation is committed (segments Dropped); reconcile the
@@ -2263,7 +2316,7 @@ func (s *Server) CreateSnapshot(ctx context.Context, req *datapb.CreateSnapshotR
 		return merr.Status(err), nil
 	}
 
-	mlog.Info(context.TODO(), "receive CreateSnapshot request", mlog.String("name", req.GetName()),
+	mlog.Info(ctx, "receive CreateSnapshot request", mlog.String("name", req.GetName()),
 		mlog.String("description", req.GetDescription()),
 		mlog.Int64("compactionProtectionSeconds", req.GetCompactionProtectionSeconds()))
 
@@ -2284,10 +2337,10 @@ func (s *Server) CreateSnapshot(ctx context.Context, req *datapb.CreateSnapshotR
 	// other error (etcd timeout, decode failure, ctx cancel) — those must surface
 	// rather than be silently swallowed by falling through to the broadcast path.
 	if _, err := s.snapshotManager.GetSnapshot(ctx, req.GetCollectionId(), req.GetName()); err == nil {
-		mlog.Warn(context.TODO(), "CreateSnapshot failed: snapshot name already exists in collection")
+		mlog.Warn(ctx, "CreateSnapshot failed: snapshot name already exists in collection")
 		return merr.Status(merr.WrapErrParameterInvalidMsg("snapshot name %s already exists in collection %d", req.GetName(), req.GetCollectionId())), nil
 	} else if !errors.Is(err, merr.ErrSnapshotNotFound) {
-		mlog.Warn(context.TODO(), "CreateSnapshot: failed to check snapshot existence", mlog.Err(err))
+		mlog.Warn(ctx, "CreateSnapshot: failed to check snapshot existence", mlog.Err(err))
 		return merr.Status(err), nil
 	}
 
@@ -2296,11 +2349,11 @@ func (s *Server) CreateSnapshot(ctx context.Context, req *datapb.CreateSnapshotR
 	// handler.GetCollection, which retries a miss for a bounded time.
 	coll, err := s.handler.GetCollection(ctx, req.GetCollectionId())
 	if err != nil {
-		mlog.Warn(context.TODO(), "CreateSnapshot failed to resolve collection", mlog.Err(err))
+		mlog.Warn(ctx, "CreateSnapshot failed to resolve collection", mlog.Err(err))
 		return merr.Status(err), nil
 	}
 	if coll == nil {
-		mlog.Warn(context.TODO(), "CreateSnapshot: collection not found")
+		mlog.Warn(ctx, "CreateSnapshot: collection not found")
 		return merr.Status(merr.WrapErrCollectionNotFound(req.GetCollectionId())), nil
 	}
 	dbName := coll.DatabaseName
@@ -2337,7 +2390,7 @@ func (s *Server) CreateSnapshot(ctx context.Context, req *datapb.CreateSnapshotR
 		if !collectionCreated() {
 			recordDuration = false
 		}
-		mlog.Warn(context.TODO(), "CreateSnapshot failed to start broadcast", mlog.Err(err))
+		mlog.Warn(ctx, "CreateSnapshot failed to start broadcast", mlog.Err(err))
 		return merr.Status(err), nil
 	}
 	defer broadcaster.Close()
@@ -2347,10 +2400,22 @@ func (s *Server) CreateSnapshot(ctx context.Context, req *datapb.CreateSnapshotR
 	// resolution above and lock acquisition; in that case this request must
 	// terminate before broadcasting a CreateSnapshot message whose ack callback
 	// can no longer generate a valid snapshot.
-	if !s.meta.GetCollection(req.GetCollectionId()).IsCreated() {
+	current := s.meta.GetCollection(req.GetCollectionId())
+	if !current.IsCreated() {
 		recordDuration = false
-		mlog.Warn(context.TODO(), "CreateSnapshot: collection not found after lock")
+		mlog.Warn(ctx, "CreateSnapshot: collection not found after lock")
 		return merr.Status(merr.WrapErrCollectionNotFound(req.GetCollectionId())), nil
+	}
+	// A restore of the snapshot would copy the rows without the writes of the
+	// WAL, so a collection with a primary key index has no snapshot.
+	if index.HasLivePKIndex(s.indexMeta, req.GetCollectionId()) {
+		recordDuration = false
+		return merr.Status(index.ErrPKIndexRejects("snapshot", req.GetCollectionId())), nil
+	}
+
+	if current.DatabaseName != dbName || current.Schema.GetName() != collectionName {
+		recordDuration = false
+		return merr.Status(merr.WrapErrServiceNotReadyMsg("collection %d renamed or moved during snapshot admission", req.GetCollectionId())), nil
 	}
 
 	// Double-check after acquiring lock — another goroutine may have created it.
@@ -2358,33 +2423,39 @@ func (s *Server) CreateSnapshot(ctx context.Context, req *datapb.CreateSnapshotR
 	// ErrSnapshotNotFound as "good to proceed"; surface every other error.
 	if _, err := s.snapshotManager.GetSnapshot(ctx, req.GetCollectionId(), req.GetName()); err == nil {
 		recordDuration = false
-		mlog.Warn(context.TODO(), "CreateSnapshot failed: snapshot name already exists in collection")
+		mlog.Warn(ctx, "CreateSnapshot failed: snapshot name already exists in collection")
 		return merr.Status(merr.WrapErrParameterInvalidMsg("snapshot name %s already exists in collection %d", req.GetName(), req.GetCollectionId())), nil
 	} else if !errors.Is(err, merr.ErrSnapshotNotFound) {
-		mlog.Warn(context.TODO(), "CreateSnapshot: failed to re-check snapshot existence after lock", mlog.Err(err))
+		mlog.Warn(ctx, "CreateSnapshot: failed to re-check snapshot existence after lock", mlog.Err(err))
 		return merr.Status(err), nil
 	}
 
-	// Business-channel Acks prove L1/L0 persistence through each snapshot fence.
-	// Broadcast CreateSnapshot message via DDL framework
-	// Snapshot ID is allocated in the callback
+	if err := s.validateSnapshotBases(ctx, req.GetCollectionId()); err != nil {
+		return merr.Status(err), nil
+	}
+	snapshotID, err := s.allocator.AllocID(ctx)
+	if err != nil {
+		return merr.Status(err), nil
+	}
+
+	// Replicas use the primary's generation ID and their own shard-local cuts.
 	if _, err := broadcaster.Broadcast(ctx, message.NewCreateSnapshotMessageBuilderV2().
 		WithHeader(&message.CreateSnapshotMessageHeader{
 			CollectionId:                req.GetCollectionId(),
 			Name:                        req.GetName(),
 			Description:                 req.GetDescription(),
 			CompactionProtectionSeconds: req.GetCompactionProtectionSeconds(),
+			SnapshotId:                  snapshotID,
 		}).
 		WithBody(&message.CreateSnapshotMessageBody{}).
-		WithBroadcast(coll.VChannelNames, message.OptBuildBroadcastAckSyncUp()).
-		WithUnreplicable().
+		WithBroadcast(coll.VChannelNames, message.OptBuildBroadcastAckBarrier()).
 		MustBuildBroadcast(),
 	); err != nil {
-		mlog.Error(context.TODO(), "CreateSnapshot broadcast failed", mlog.Err(err))
+		mlog.Error(ctx, "CreateSnapshot broadcast failed", mlog.Err(err))
 		return merr.Status(err), nil
 	}
 
-	mlog.Info(context.TODO(), "CreateSnapshot completed successfully")
+	mlog.Info(ctx, "CreateSnapshot completed successfully")
 	status = metrics.SuccessLabel
 	return merr.Success(), nil
 }
@@ -2413,6 +2484,18 @@ func (s *Server) BatchUpdateManifest(ctx context.Context, req *datapb.BatchUpdat
 	}
 	defer broadcaster.Close()
 
+	// Every item must name a segment of req.CollectionId, the collection the
+	// proxy resolved and authorized this request for. DataCoord cannot check
+	// which database or collection name the caller was authorized against; it
+	// only checks that each segment belongs to this collection ID. Reject the
+	// whole batch otherwise; the error is the same whether the segment is missing
+	// or belongs to another collection. The check runs under the shared
+	// collection lock taken above.
+	if err := checkBatchUpdateManifestSegments(ctx, s.meta, req); err != nil {
+		mlog.Warn(ctx, "BatchUpdateManifest rejected", mlog.FieldCollectionID(req.GetCollectionId()), mlog.Err(err))
+		return merr.Status(err), nil
+	}
+
 	items := make([]*messagespb.BatchUpdateManifestItem, 0, len(req.GetItems()))
 	for _, item := range req.GetItems() {
 		items = append(items, &messagespb.BatchUpdateManifestItem{
@@ -2440,21 +2523,37 @@ func (s *Server) BatchUpdateManifest(ctx context.Context, req *datapb.BatchUpdat
 	return merr.Success(), nil
 }
 
+// checkBatchUpdateManifestSegments returns an input error for the first item
+// whose segment is not a segment of req.CollectionId in DataCoord meta.
+// A segment missing from meta is an input error too: the request itself names
+// it. Even if it was compacted and garbage collected after the caller read its
+// ID, segment IDs are not reused, so retrying the same request cannot succeed.
+func checkBatchUpdateManifestSegments(ctx context.Context, m *meta.Meta, req *datapb.BatchUpdateManifestRequest) error {
+	for _, item := range req.GetItems() {
+		segment := m.GetSegment(ctx, item.GetSegmentId())
+		if segment == nil || segment.GetCollectionID() != req.GetCollectionId() {
+			return merr.WrapErrAsInputError(merr.WrapErrSegmentNotFound(item.GetSegmentId(),
+				fmt.Sprintf("segment is not in collection %d", req.GetCollectionId())))
+		}
+	}
+	return nil
+}
+
 func (s *Server) DropSnapshot(ctx context.Context, req *datapb.DropSnapshotRequest) (*commonpb.Status, error) {
 	if err := merr.CheckHealthy(s.GetStateCode()); err != nil {
 		return merr.Status(err), nil
 	}
-	mlog.Info(context.TODO(), "receive DropSnapshot request")
+	mlog.Info(ctx, "receive DropSnapshot request")
 
 	// Check if snapshot exists - if not, return success (idempotent).
 	// Only treat ErrSnapshotNotFound as idempotent success; other errors (etcd timeout,
 	// decode failure, ctx cancel) must surface so they can be retried or reported.
 	if _, err := s.snapshotManager.GetSnapshot(ctx, req.GetCollectionId(), req.GetName()); err != nil {
 		if errors.Is(err, merr.ErrSnapshotNotFound) {
-			mlog.Info(context.TODO(), "DropSnapshot: snapshot not found, returning success (idempotent)")
+			mlog.Info(ctx, "DropSnapshot: snapshot not found, returning success (idempotent)")
 			return merr.Success(), nil
 		}
-		mlog.Warn(context.TODO(), "DropSnapshot: failed to check snapshot existence", mlog.Err(err))
+		mlog.Warn(ctx, "DropSnapshot: failed to check snapshot existence", mlog.Err(err))
 		return merr.Status(err), nil
 	}
 
@@ -2467,11 +2566,11 @@ func (s *Server) DropSnapshot(ctx context.Context, req *datapb.DropSnapshotReque
 	// retries a miss briefly in case RootCoord has not applied the collection.
 	coll, err := s.handler.GetCollection(ctx, req.GetCollectionId())
 	if err != nil {
-		mlog.Warn(context.TODO(), "DropSnapshot failed to resolve collection", mlog.Err(err))
+		mlog.Warn(ctx, "DropSnapshot failed to resolve collection", mlog.Err(err))
 		return merr.Status(err), nil
 	}
 	if coll == nil {
-		mlog.Warn(context.TODO(), "DropSnapshot: collection not found")
+		mlog.Warn(ctx, "DropSnapshot: collection not found")
 		return merr.Status(merr.WrapErrCollectionNotFound(req.GetCollectionId())), nil
 	}
 	dbName := coll.DatabaseName
@@ -2486,41 +2585,31 @@ func (s *Server) DropSnapshot(ctx context.Context, req *datapb.DropSnapshotReque
 		message.NewExclusiveSnapshotNameResourceKey(req.GetCollectionId(), req.GetName()),
 	)
 	if err != nil {
-		mlog.Error(context.TODO(), "DropSnapshot failed to start broadcast", mlog.Err(err))
+		mlog.Error(ctx, "DropSnapshot failed to start broadcast", mlog.Err(err))
 		return merr.Status(err), nil
 	}
 	defer broadcaster.Close()
 
 	// Double-check after acquiring lock - another goroutine may have dropped it.
-	if _, err := s.snapshotManager.GetSnapshot(ctx, req.GetCollectionId(), req.GetName()); err != nil {
+	info, err := s.snapshotManager.GetSnapshot(ctx, req.GetCollectionId(), req.GetName())
+	if err != nil {
 		if errors.Is(err, merr.ErrSnapshotNotFound) {
-			mlog.Info(context.TODO(), "DropSnapshot: snapshot not found after lock, returning success (idempotent)")
+			mlog.Info(ctx, "DropSnapshot: snapshot not found after lock, returning success (idempotent)")
 			return merr.Success(), nil
 		}
-		mlog.Warn(context.TODO(), "DropSnapshot: failed to re-check snapshot existence after lock", mlog.Err(err))
+		mlog.Warn(ctx, "DropSnapshot: failed to re-check snapshot existence after lock", mlog.Err(err))
 		return merr.Status(err), nil
 	}
 
-	// Pre-flight pin check UNDER the broadcast lock.
-	//
-	// Why it must be under the lock: PinSnapshotData acquires the same
-	// (collectionID, snapshotName) resource key in shared mode. Because we
-	// hold the key in EXCLUSIVE mode here, no concurrent Pin can add new pins
-	// between this check and the ack callback execution — the pin count we
-	// observe now is authoritative for the rest of this broadcast. This closes
-	// the race that would otherwise let a Pin slip in, cause the ack callback
-	// to observe ErrSnapshotPinned, and trigger retry-forever (holding this
-	// very lock → throughput deadlock on the snapshot control plane).
-	//
-	// Rejecting here (instead of in the ack callback) means clients get a
-	// synchronous, non-retrying error and the broadcast is never initiated.
+	// Primary admission holds the same name key as PinSnapshotData.
+	// Replicas can still have their own active readers when the drop arrives.
 	pinned, err := s.snapshotManager.HasActivePins(ctx, req.GetCollectionId(), req.GetName())
 	if err != nil {
-		mlog.Warn(context.TODO(), "DropSnapshot: failed to check active pins", mlog.Err(err))
+		mlog.Warn(ctx, "DropSnapshot: failed to check active pins", mlog.Err(err))
 		return merr.Status(err), nil
 	}
 	if pinned {
-		mlog.Warn(context.TODO(), "DropSnapshot rejected: snapshot has active pins")
+		mlog.Warn(ctx, "DropSnapshot rejected: snapshot has active pins")
 		return merr.Status(merr.WrapErrSnapshotPinned(req.GetName(), "active pins exist, unpin before dropping")), nil
 	}
 
@@ -2528,18 +2617,18 @@ func (s *Server) DropSnapshot(ctx context.Context, req *datapb.DropSnapshotReque
 	if _, err := broadcaster.Broadcast(ctx, message.NewDropSnapshotMessageBuilderV2().
 		WithHeader(&message.DropSnapshotMessageHeader{
 			Name:         req.GetName(),
+			SnapshotId:   info.GetId(),
 			CollectionId: req.GetCollectionId(),
 		}).
 		WithBody(&message.DropSnapshotMessageBody{}).
-		WithUnreplicable().
 		WithControlChannelBroadcast().
 		MustBuildBroadcast(),
 	); err != nil {
-		mlog.Error(context.TODO(), "DropSnapshot broadcast failed", mlog.Err(err))
+		mlog.Error(ctx, "DropSnapshot broadcast failed", mlog.Err(err))
 		return merr.Status(err), nil
 	}
 
-	mlog.Info(context.TODO(), "DropSnapshot completed successfully")
+	mlog.Info(ctx, "DropSnapshot completed successfully")
 	return merr.Success(), nil
 }
 
@@ -2549,27 +2638,48 @@ func (s *Server) DescribeSnapshot(ctx context.Context, req *datapb.DescribeSnaps
 			Status: merr.Status(err),
 		}, nil
 	}
-	mlog.Info(context.TODO(), "receive DescribeSnapshot request")
+	mlog.Info(ctx, "receive DescribeSnapshot request",
+		mlog.Int64("collectionID", req.GetCollectionId()),
+		mlog.String("snapshotName", req.GetName()))
 
-	// Delegate to SnapshotManager
-	snapshotData, err := s.snapshotManager.DescribeSnapshot(ctx, req.GetCollectionId(), req.GetName())
-	if err != nil {
-		mlog.Error(context.TODO(), "failed to describe snapshot", mlog.Err(err))
-		return &datapb.DescribeSnapshotResponse{
-			Status: merr.Status(err),
-		}, nil
-	}
-	if snapshotData == nil || snapshotData.SnapshotInfo == nil {
-		err := merr.WrapErrDataIntegrityMsg("snapshot info cannot be nil")
-		return &datapb.DescribeSnapshotResponse{Status: merr.Status(err)}, nil
-	}
-	snapshotInfo := proto.Clone(snapshotData.SnapshotInfo).(*datapb.SnapshotInfo)
-	snapshotInfo.S3Location, err = snapshotstorage.BuildInstanceSnapshotURI(
-		snapshotstorage.InstanceConfigFromParamtable(Params),
-		snapshotInfo.GetS3Location(),
-	)
+	info, err := s.snapshotManager.GetSnapshot(ctx, req.GetCollectionId(), req.GetName())
 	if err != nil {
 		return &datapb.DescribeSnapshotResponse{Status: merr.Status(err)}, nil
+	}
+	if info == nil {
+		return &datapb.DescribeSnapshotResponse{Status: merr.Status(merr.WrapErrDataIntegrityMsg("snapshot info cannot be nil"))}, nil
+	}
+	// Public routing comes from catalog metadata, never from the frozen JSON's
+	// future object path. Clone it before projecting a provider-specific URI.
+	snapshotInfo := proto.Clone(info).(*datapb.SnapshotInfo)
+	var snapshotData *snapshotstorage.SnapshotData
+	if req.GetIncludeCollectionInfo() {
+		snapshotData, err = s.snapshotManager.DescribeSnapshot(ctx, req.GetCollectionId(), req.GetName())
+		if err != nil {
+			return &datapb.DescribeSnapshotResponse{Status: merr.Status(err)}, nil
+		}
+		if snapshotData == nil || snapshotData.SnapshotInfo == nil {
+			return &datapb.DescribeSnapshotResponse{Status: merr.Status(merr.WrapErrDataIntegrityMsg("snapshot content has no identity"))}, nil
+		}
+		if snapshotData.SnapshotInfo.GetId() != info.GetId() {
+			return &datapb.DescribeSnapshotResponse{Status: merr.Status(merr.WrapErrServiceUnavailableMsg("snapshot changed while describing it"))}, nil
+		}
+	}
+	if snapshotInfo.GetStorageMode() == datapb.SnapshotStorageMode_SnapshotStorageModeMetaKV {
+		snapshotInfo.S3Location = ""
+		if Params.DataCoordCfg.SnapshotMaterializeOnDescribe.GetAsBool() {
+			snapshotInfo.S3Location, err = s.snapshotManager.MaterializeSnapshot(ctx, info)
+			if err != nil {
+				return &datapb.DescribeSnapshotResponse{Status: merr.Status(err)}, nil
+			}
+			snapshotInfo.S3Materialized = true
+		}
+	}
+	if snapshotInfo.GetS3Location() != "" {
+		snapshotInfo.S3Location, err = snapshotstorage.BuildInstanceSnapshotURI(snapshotstorage.InstanceConfigFromParamtable(Params), snapshotInfo.GetS3Location())
+		if err != nil {
+			return &datapb.DescribeSnapshotResponse{Status: merr.Status(err)}, nil
+		}
 	}
 
 	resp := &datapb.DescribeSnapshotResponse{
@@ -3133,13 +3243,25 @@ func (s *Server) broadcastCommitImportMessage(ctx context.Context, job bulkimpor
 	// that may already be durable goes on: a job with the commit fence, or one
 	// already Committing or Completed. Any other job is rejected, and the
 	// import checker fails it.
-	if !s.meta.GetCollection(job.GetCollectionID()).IsCreated() {
+	mayBeDurable := func() bool {
+		if s.importMeta == nil {
+			return false
+		}
 		current := s.importMeta.GetJob(ctx, job.GetJobID())
-		mayBeDurable := current != nil &&
+		return current != nil &&
 			(current.GetCommitBroadcastStarted() || bulkimport.UnfailableJobStates.Contain(current.GetState()))
-		if !mayBeDurable {
+	}
+	if !s.meta.GetCollection(job.GetCollectionID()).IsCreated() {
+		if !mayBeDurable() {
 			return merr.WrapErrCollectionNotFound(job.GetCollectionID(), "collection dropped before import commit")
 		}
+	}
+	// Reject committing an import into a collection that now has a live
+	// KV primary key index (for example after a TruncateCollection raced with an
+	// already-created Pending/PreImporting import job), unless the commit
+	// broadcast may already be durable.
+	if index.HasLivePKIndex(s.indexMeta, job.GetCollectionID()) && !mayBeDurable() {
+		return index.ErrPKIndexRejects("import commit", job.GetCollectionID())
 	}
 	if err := s.prepareImportPublication(ctx, job); err != nil {
 		return err

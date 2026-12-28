@@ -41,12 +41,8 @@ import (
 // and output manifests belong to different partition namespaces.
 type FFISegmentReader struct {
 	handle       C.LoonSegmentReaderHandle
-	recordReader arrayRecordReader
+	recordReader *arrowStreamReader
 	schema       *arrow.Schema
-}
-
-type arrayRecordReader interface {
-	Read() (arrow.Record, error)
 }
 
 func NewFFISegmentReader(
@@ -105,7 +101,7 @@ func NewFFISegmentReader(
 		C.loon_segment_reader_destroy(handle)
 		return nil, err
 	}
-	recordReader, err := cdata.ImportCRecordReader(&stream, schema)
+	recordReader, err := newArrowStreamReader(&stream)
 	if err != nil {
 		C.loon_segment_reader_destroy(handle)
 		return nil, merr.WrapErrStorage(err, "failed to import TEXT-decoding segment reader")
@@ -155,6 +151,7 @@ func buildCSegmentReaderColumns(columns []string) (**C.char, C.int64_t, func()) 
 	return (**C.char)(unsafe.Pointer(&cColumns[0])), C.int64_t(len(cColumns)), cleanup
 }
 
+// ReadNext lends a batch until the next ReadNext or Close. Retain it to keep it longer.
 func (r *FFISegmentReader) ReadNext() (arrow.Record, error) {
 	if r.recordReader == nil {
 		return nil, io.EOF
@@ -173,6 +170,7 @@ func (r *FFISegmentReader) Close() error {
 	if r.handle == 0 {
 		return nil
 	}
+	r.recordReader.close()
 	r.recordReader = nil
 	C.loon_segment_reader_destroy(r.handle)
 	r.handle = 0

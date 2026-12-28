@@ -33,14 +33,18 @@ typedef struct {
     uint64_t before_context, after_context;
     uint32_t result_mode;  // 0: details, 1: count matching lines, 2: existence
 } CGrepScanOptions;
-// Borrowed only for ScanGrep. Go callers pin the pattern and length buffers
-// while this request (which contains pointers to them) is passed through cgo.
+// Borrowed only for ScanGrep. Go callers pin patterns, lengths and
+// json_pointer for the duration of the synchronous cgo call.
 typedef struct {
     CGrepScanOptions options;
     const uint8_t* patterns;
     uint64_t pattern_bytes;
     const uint64_t* lengths;
     uint32_t pattern_count;
+    // Empty selects ordinary VARCHAR/TEXT or the whole JSON document.
+    // A nonempty RFC 6901 pointer selects a path on a JSON field only.
+    const uint8_t* json_pointer;
+    uint64_t json_pointer_bytes;
 } CGrepScanRequest;
 // Input is a RecordBatch with $seg_offset:Int64; other columns are retained
 // for this synchronous call and ignored unless consumed by the operator.
@@ -54,8 +58,9 @@ typedef struct {
 // Details mode returns matching/context items:
 // {"items":[{"type":"match","text":"...","line_number":1,"absolute_offset":0,
 //   "starts":[...],"ends":[...]}]}. Text retains its original line terminator.
-// Line numbers are one-based; absolute offsets are zero-based UTF-8 bytes within
-// the original field. Paired starts/ends are byte ranges relative to text.
+// Invalid UTF-8 in a retained detail line returns DataFormatBroken. Summary
+// modes do not validate field content for UTF-8. Line numbers are one-based;
+// absolute offsets count bytes from the start of the original field. Paired starts/ends are byte ranges relative to text.
 // Context items have type="context" and empty starts/ends arrays. Matching
 // spans are enumerated without terminal LF, including empty EOF matches.
 CStatus

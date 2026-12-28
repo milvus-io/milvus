@@ -117,7 +117,10 @@ set(INDEX_TEST_FILES
         ${CMAKE_HOME_DIRECTORY}/src/index/scalar/bitmap/BitmapIndexArtifactTest.cpp
         ${CMAKE_HOME_DIRECTORY}/src/index/scalar/bitmap/BitmapIndexReaderTest.cpp
         ${CMAKE_HOME_DIRECTORY}/src/index/scalar/bsi/BitSlicedIndexArtifactTest.cpp
+        ${CMAKE_HOME_DIRECTORY}/src/index/scalar/bsi/BitSlicedIndexFamilyTest.cpp
         ${CMAKE_HOME_DIRECTORY}/src/index/scalar/bsi/BitSlicedIndexInt32Test.cpp
+        ${CMAKE_HOME_DIRECTORY}/src/index/scalar/bsi/BitSlicedIndexReaderTest.cpp
+        ${CMAKE_HOME_DIRECTORY}/src/index/scalar/bsi/BitSlicedIndexWidthsTest.cpp
         ${CMAKE_HOME_DIRECTORY}/src/index/scalar/fmindex/FmIndexArtifactTest.cpp
         ${CMAKE_HOME_DIRECTORY}/src/index/scalar/fmindex/FmIndexBuilderTest.cpp
         ${CMAKE_HOME_DIRECTORY}/src/index/scalar/fmindex/FmIndexLibraryTest.cpp
@@ -185,6 +188,12 @@ if (LINUX)
     # duplicate. Applies to every test target declared below (and subdirs).
     add_link_options("LINKER:--allow-multiple-definition")
 endif()
+
+add_executable(storage_trace_test EXCLUDE_FROM_ALL
+        ${CMAKE_HOME_DIRECTORY}/src/common/StorageTrace.cpp
+        ${CMAKE_HOME_DIRECTORY}/src/common/StorageTraceTest.cpp)
+target_link_libraries(storage_trace_test PRIVATE
+        GTest::gtest_main milvus_conan_deps milvus-storage)
 
 add_executable(all_tests
         ${MILVUS_TEST_FILES}

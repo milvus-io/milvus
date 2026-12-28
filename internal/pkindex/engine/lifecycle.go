@@ -25,7 +25,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 )
 
-func (e *Engine) RotateIncrement(ctx context.Context) (Generation, error) {
+func (e *Engine) RotateGeneration(ctx context.Context) (Generation, error) {
 	e.cycleMu.Lock()
 	defer e.cycleMu.Unlock()
 	if e.closed {
@@ -52,10 +52,9 @@ func (e *Engine) RotateIncrement(ctx context.Context) (Generation, error) {
 
 // StageFrozen writes a frozen generation out and stages the result.
 //
-// Staging is what makes a retry safe. Pebble numbers files per DB, so two
-// generations produce the same file names, and the generation's own directory
-// is deleted when it retires. The engine therefore hard-links each output into
-// a directory of its own under the table's allocated ID, and records the order
+// Staging is what makes a retry safe. The generation's own directory is
+// deleted when it retires, so the engine merges the generation into tables in
+// a directory of its own, each under its allocated ID, and records their order
 // in a manifest written last. A second call for the same generation finds that
 // manifest and returns exactly the same tables under exactly the same IDs, so
 // an upload that already put some of them in object storage is idempotent. A
@@ -207,6 +206,48 @@ func (e *Engine) DropFrozen(ctx context.Context, gens ...Generation) error {
 		return retireErr
 	}
 	e.logger.Info(ctx, "pkindex generations dropped", mlog.Int("dropped", len(retiring)))
+	return nil
+}
+
+// Reset empties the engine in one step, see Lifecycle.Reset.
+func (e *Engine) Reset(ctx context.Context) error {
+	e.cycleMu.Lock()
+	defer e.cycleMu.Unlock()
+	if e.closed {
+		return errClosed
+	}
+	// Only structural operations replace e.active, and cycleMu excludes them.
+	old := e.active
+	g, err := openGeneration(e.cfg, old.gen+1)
+	if err != nil {
+		return err
+	}
+	// One critical section: a reader holds both locks for its whole call, so
+	// it sees either the whole old state or the empty one.
+	e.mu.Lock()
+	e.commitMu.Lock()
+	retiring := append([]*generation{old}, e.frozen...)
+	committed := e.committed
+	e.active = g
+	e.frozen = nil
+	e.committed = nil
+	e.commitMu.Unlock()
+	e.mu.Unlock()
+
+	for _, cr := range committed {
+		cr.reader.Close()
+	}
+	for _, r := range retiring {
+		if err := r.retire(); err != nil {
+			// Out of the read path either way, see InstallCommitted.
+			e.logger.Warn(ctx, "pkindex failed to remove a generation at reset",
+				mlog.Int64("gen", int64(r.gen)), mlog.Err(err))
+		}
+	}
+	e.logger.Info(ctx, "pkindex engine reset",
+		mlog.Int64("activeGen", int64(g.gen)),
+		mlog.Int("retired", len(retiring)),
+		mlog.Int("committedTables", len(committed)))
 	return nil
 }
 

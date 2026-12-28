@@ -348,8 +348,10 @@ including sub-fields added to an existing struct.
 
 ### Not supported
 
-- Scalar indexes on element-nullable or nested scalar Array fields;
-  CreateIndex rejects them.
+- Scalar indexes on top-level element-nullable or recursive `Array<Array<T>>` fields;
+  CreateIndex rejects them. (Scalar indexes—`BITMAP`, `INVERTED`, `STL_SORT`,
+  and `AUTOINDEX`/`HYBRID`—are supported on `element_nullable=true` StructArray
+  scalar sub-fields starting from scalar index engine version 6.)
 - MAX_SIM-family metrics, emb-list indexes and EmbeddingList search on
   element-nullable vector Arrays; these are out of scope for this project.
 - NumPy import into a collection with any struct field; see

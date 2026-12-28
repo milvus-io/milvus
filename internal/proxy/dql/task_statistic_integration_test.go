@@ -28,22 +28,28 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/mocks"
 	"github.com/milvus-io/milvus/internal/proxy/metacache"
-	"github.com/milvus-io/milvus/internal/proxy/shardclient"
 	"github.com/milvus-io/milvus/internal/types"
-	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
+	"github.com/milvus-io/milvus/internal/views/queryclient"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
+type statsClient struct {
+	queryclient.LegacyClient
+	err error
+}
+
+func (c *statsClient) Statistics(context.Context, int64, *viewpb.StatisticsRequest, uint64) (int64, error) {
+	return 17, c.err
+}
+
 type StatisticTaskSuite struct {
 	suite.Suite
-	mixc types.MixCoordClient
-	qn   *mocks.MockQueryNodeClient
-
-	lb        shardclient.LBPolicy
-	mgr       shardclient.ShardClientMgr
+	mixc      types.MixCoordClient
+	legacy    *statsClient
 	metaCache *metacache.MetaCache
 
 	collectionName string
@@ -58,18 +64,6 @@ func (s *StatisticTaskSuite) SetupTest() {
 	successStatus := commonpb.Status{ErrorCode: commonpb.ErrorCode_Success}
 	mixc := mocks.NewMockMixCoordClient(s.T())
 
-	mixc.EXPECT().GetShardLeaders(mock.Anything, mock.Anything, mock.Anything).Return(&querypb.GetShardLeadersResponse{
-		Status: &successStatus,
-		Shards: []*querypb.ShardLeadersList{
-			{
-				ChannelName: "channel-1",
-				NodeIds:     []int64{1, 2, 3},
-				NodeAddrs:   []string{"localhost:9000", "localhost:9001", "localhost:9002"},
-				Serviceable: []bool{true, true, true},
-			},
-		},
-	}, nil).Maybe()
-
 	mixc.EXPECT().ShowLoadPartitions(mock.Anything, mock.Anything, mock.Anything).Return(&querypb.ShowPartitionsResponse{
 		Status:       &successStatus,
 		PartitionIDs: []int64{1, 2, 3},
@@ -77,25 +71,7 @@ func (s *StatisticTaskSuite) SetupTest() {
 
 	s.mixc = mixc
 	mixc.EXPECT().Close().Return(nil).Maybe()
-	s.qn = mocks.NewMockQueryNodeClient(s.T())
-
-	s.qn.EXPECT().GetComponentStates(mock.Anything, mock.Anything).Return(nil, nil).Maybe()
-	mgr := shardclient.NewMockShardClientManager(s.T())
-	mgr.EXPECT().GetClient(mock.Anything, mock.Anything).Return(s.qn, nil).Maybe()
-	mgr.EXPECT().GetShardLeaderList(mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return([]string{"mock_qn"}, nil).Maybe()
-	mgr.EXPECT().GetShard(mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return([]shardclient.NodeInfo{
-		{NodeID: 1, Address: "mock_qn", Serviceable: true},
-	}, nil).Maybe()
-	mgr.EXPECT().InvalidateShardLeaderCache(mock.Anything).Return().Maybe()
-	s.mgr = mgr
-	// Stub shard dispatch: Execute runs the workload directly against the mock
-	// query node, bypassing shard-leader resolution against the coordinator.
-	lb := shardclient.NewMockLBPolicy(s.T())
-	lb.EXPECT().Execute(mock.Anything, mock.Anything).RunAndReturn(
-		func(_ context.Context, workload shardclient.CollectionWorkLoad) error {
-			return workload.Exec(context.Background(), 1, s.qn, "mock_qn")
-		}).Maybe()
-	s.lb = lb
+	s.legacy = &statsClient{}
 
 	cache := newTestCache()
 	s.metaCache = cache
@@ -165,28 +141,9 @@ func (s *StatisticTaskSuite) GetStatisticsTask(ctx context.Context) *GetStatisti
 			},
 			CollectionName: s.collectionName,
 		},
-		mixc:           s.mixc,
-		lb:             s.lb,
-		shardclientMgr: s.mgr,
+		mixc:            s.mixc,
+		viewQueryClient: &fakeLegacyViewQueryClient{legacy: s.legacy},
 	}
-}
-
-func (s *StatisticTaskSuite) TestStatisticTask_NotShardLeader() {
-	ctx := context.Background()
-	task := s.GetStatisticsTask(ctx)
-
-	s.NoError(task.OnEnqueue())
-
-	task.fromQueryNode = true
-	s.qn.EXPECT().GetStatistics(mock.Anything, mock.Anything).Return(&internalpb.GetStatisticsResponse{
-		Status: &commonpb.Status{
-			ErrorCode: commonpb.ErrorCode_NotShardLeader,
-			Reason:    "error",
-		},
-	}, nil)
-	s.NoError(task.PreExecute(ctx))
-	s.Error(task.Execute(ctx))
-	s.NoError(task.PostExecute(ctx))
 }
 
 func (s *StatisticTaskSuite) TestStatisticTask_UnexpectedError() {
@@ -195,12 +152,7 @@ func (s *StatisticTaskSuite) TestStatisticTask_UnexpectedError() {
 	s.NoError(task.OnEnqueue())
 
 	task.fromQueryNode = true
-	s.qn.EXPECT().GetStatistics(mock.Anything, mock.Anything).Return(&internalpb.GetStatisticsResponse{
-		Status: &commonpb.Status{
-			ErrorCode: commonpb.ErrorCode_UnexpectedError,
-			Reason:    "error",
-		},
-	}, nil)
+	s.legacy.err = merr.ErrServiceInternal
 	s.NoError(task.PreExecute(ctx))
 	s.Error(task.Execute(ctx))
 	s.NoError(task.PostExecute(ctx))
@@ -211,12 +163,12 @@ func (s *StatisticTaskSuite) TestStatisticTask_Success() {
 	task := s.GetStatisticsTask(ctx)
 
 	s.NoError(task.OnEnqueue())
-	s.qn.EXPECT().GetStatistics(mock.Anything, mock.Anything).Return(nil, nil)
 	s.NoError(task.PreExecute(ctx))
 	task.fromQueryNode = true
 	task.fromDataCoord = false
 	s.NoError(task.Execute(ctx))
 	s.NoError(task.PostExecute(ctx))
+	s.Equal("17", task.Result().GetStats()[0].GetValue())
 }
 
 func TestStatisticTaskSuite(t *testing.T) {

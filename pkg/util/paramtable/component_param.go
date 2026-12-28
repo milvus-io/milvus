@@ -56,7 +56,7 @@ const (
 	// Load admission defaults apply only when async loading is enabled and the
 	// corresponding parameter is absent. Explicit values, including 0, win.
 	DefaultLoadTransientBudgetBytes       = 2 * 1024 * 1024 * 1024
-	DefaultLoadAdmissionSlotsPerCPU       = 10
+	DefaultLoadAdmissionSlotsPerCPU       = 20
 	DefaultJSONStatsBuildMaxInflightBytes = 512 * 1024 * 1024
 	// DefaultLoadFieldDataReadWindowSizeBytes is the default threshold
 	// for a Storage V3 field-data async read window.
@@ -71,7 +71,6 @@ const (
 	DefaultThreadPoolMaxThreadsSize            = 16
 	DefaultStorageIopsInitialRate              = uint32(2000)
 	DefaultStorageIopsMaxRate                  = uint32(5000)
-	DefaultSearchFanoutPoolSizeRatio           = 2
 
 	DefaultSessionTTL        = 15 // s
 	DefaultSessionRetryTimes = 30
@@ -157,6 +156,15 @@ func (p *ComponentParam) Init(bt *BaseTable) {
 	})
 }
 
+// NewComponentParamForConfigGeneration collects parameter definitions without
+// creating the server's storage directory or measuring the build host's disk.
+func NewComponentParamForConfigGeneration(bt *BaseTable) *ComponentParam {
+	p := &ComponentParam{}
+	p.QueryNodeCfg.skipDiskCapacityProbe = true
+	p.Init(bt)
+	return p
+}
+
 // init initialize the global param table
 
 func (p *ComponentParam) init(bt *BaseTable) {
@@ -184,6 +192,7 @@ func (p *ComponentParam) init(bt *BaseTable) {
 		Version:      "2.6.7",
 		DefaultValue: "true",
 		Export:       true,
+		Doc:          `Whether to use Storage V3 for new writes and compaction output. This parameter is refreshable.`,
 	}
 	p.CommonCfg.UseLoonFFI.Init(bt.mgr)
 	p.DataNodeCfg.init(bt)
@@ -230,7 +239,6 @@ func (p *ComponentParam) versionGateItems() []*ParamItem {
 		&p.DataCoordCfg.EnableImportV3,
 		&p.DataCoordCfg.ImportEnableIDRangeMsg,
 		&p.DataCoordCfg.EnableArraySortIndex,
-		&p.DataCoordCfg.MultiScalarIndexEnable,
 	}
 }
 
@@ -365,15 +373,7 @@ type commonConfig struct {
 	MiddlePriorityThreadCoreCoefficient ParamItem `refreshable:"true"`
 	LowPriorityThreadCoreCoefficient    ParamItem `refreshable:"true"`
 	ThreadPoolMaxThreadsSize            ParamItem `refreshable:"true"`
-	ArrowCPUThreadPoolCoefficient       ParamItem `refreshable:"false"`
-	ArrowCPUThreadPoolMaxCapacity       ParamItem `refreshable:"false"`
 	CGOFutureReadyNotifierEnabled       ParamItem `refreshable:"true"`
-	ArrowIOThreadPoolCoefficient        ParamItem `refreshable:"false"`
-	ArrowIOThreadPoolMaxCapacity        ParamItem `refreshable:"false"`
-	ArrowReaderHoleSizeLimitBytes       ParamItem `refreshable:"true"`
-	ArrowReaderRangeSizeLimitBytes      ParamItem `refreshable:"true"`
-	StorageReaderThreadPoolSize         ParamItem `refreshable:"true"`
-	IndexBuildReadWindowBytes           ParamItem `refreshable:"true"`
 	EnableMaterializedView              ParamItem `refreshable:"false"`
 	BuildIndexThreadPoolRatio           ParamItem `refreshable:"false"`
 	MaxDegree                           ParamItem `refreshable:"true"`
@@ -390,21 +390,23 @@ type commonConfig struct {
 	// cell layout diverge from what in-flight queries cached. Requires restart.
 	ParquetStatsSkipIndex ParamItem `refreshable:"false"`
 
-	StorageType                   ParamItem `refreshable:"false"`
-	ManifestTransactionRetryLimit ParamItem `refreshable:"true"`
-	ManifestFFIConcurrency        ParamItem `refreshable:"false"`
-	SimdType                      ParamItem `refreshable:"false"`
+	StorageType ParamItem `refreshable:"false"`
 
-	DiskWriteMode         ParamItem `refreshable:"true"`
-	DiskWriteBufferSizeKb ParamItem `refreshable:"true"`
-	DiskWriteNumThreads   ParamItem `refreshable:"true"`
-
-	DiskWriteRateLimiterRefillPeriodUs      ParamItem `refreshable:"true"`
-	DiskWriteRateLimiterAvgKBps             ParamItem `refreshable:"true"`
-	DiskWriteRateLimiterMaxBurstKBps        ParamItem `refreshable:"true"`
-	DiskWriteRateLimiterHighPriorityRatio   ParamItem `refreshable:"true"`
-	DiskWriteRateLimiterMiddlePriorityRatio ParamItem `refreshable:"true"`
-	DiskWriteRateLimiterLowPriorityRatio    ParamItem `refreshable:"true"`
+	ArrowCPUThreadPoolCoefficient       ParamItem `refreshable:"false"`
+	ArrowCPUThreadPoolMaxCapacity       ParamItem `refreshable:"false"`
+	ArrowIOThreadPoolCoefficient        ParamItem `refreshable:"false"`
+	DataNodeIOThreadPoolCoefficient     ParamItem `refreshable:"false"`
+	ArrowIOThreadPoolMaxCapacity        ParamItem `refreshable:"false"`
+	ArrowReaderHoleSizeLimitBytes       ParamItem `refreshable:"true"`
+	ArrowReaderRangeSizeLimitBytes      ParamItem `refreshable:"true"`
+	StorageReaderThreadPoolSize         ParamItem `refreshable:"true"`
+	DataNodeReaderThreadPoolCoefficient ParamItem `refreshable:"false"`
+	ReadBatchCount                      ParamItem `refreshable:"false"`
+	WriteBufferCoefficient              ParamItem `refreshable:"false"`
+	WriterMemorySizeInMB                ParamItem `refreshable:"false"`
+	ManifestTransactionRetryLimit       ParamItem `refreshable:"true"`
+	ManifestFFIConcurrency              ParamItem `refreshable:"false"`
+	SimdType                            ParamItem `refreshable:"false"`
 
 	AuthorizationEnabled        ParamItem `refreshable:"false"`
 	AdminAuthEnabled            ParamItem `refreshable:"true"`
@@ -447,6 +449,7 @@ type commonConfig struct {
 	EnableCollectionWithoutVector        ParamItem `refreshable:"true"`
 
 	CredentialBrokerAllowedEndpoints    ParamItem `refreshable:"false"`
+	AllowExternalTableServerIdentity    ParamItem `refreshable:"false"`
 	credentialBrokerPolicy              *specutil.BrokerPolicy
 	StoragePathPrefix                   ParamItem `refreshable:"false"`
 	StorageZstdConcurrency              ParamItem `refreshable:"false"`
@@ -521,7 +524,9 @@ type commonConfig struct {
 	FileResourceCacheTTL        ParamItem `refreshable:"false"`
 
 	// group by
-	GroupByMaxGroups ParamItem `refreshable:"false"`
+	PercentileBuckets  ParamItem `refreshable:"true"`
+	PercentileMaxCells ParamItem `refreshable:"true"`
+	GroupByMaxGroups   ParamItem `refreshable:"false"`
 }
 
 // TalonNamespace returns the cloud namespace shared by Talon reads and prewarming.
@@ -919,10 +924,10 @@ This configuration is only used by querynode and indexnode, it selects CPU instr
 	p.HighPriorityThreadCoreCoefficient.Init(base.mgr)
 
 	p.MiddlePriorityThreadCoreCoefficient = ParamItem{
-		Key:          "common.threadCoreCoefficient.middlePriority",
+		Key:          middlePriorityKey,
 		Version:      "2.0.0",
 		DefaultValue: strconv.Itoa(DefaultMiddlePriorityThreadCoreCoefficient),
-		Doc:          "Thread-to-core ratio for the middle priority pool; follows maxThreadsSize.",
+		Doc:          "CPU multiplier for the native middle-priority pool, capped by maxThreadsSize.",
 		Export:       true,
 	}
 	p.MiddlePriorityThreadCoreCoefficient.Init(base.mgr)
@@ -986,15 +991,26 @@ This configuration is only used by querynode and indexnode, it selects CPU instr
 	p.ArrowIOThreadPoolCoefficient = ParamItem{
 		Key:          "common.arrow.ioThreadPoolCoefficient",
 		Version:      "3.0.0",
-		DefaultValue: "1",
+		DefaultValue: "-1",
 		Doc: `Coefficient for the process-wide Arrow IO pool and shared storage Tokio blocking-thread limit. ` +
+			`-1 uses common.arrow.dataNodeIOThreadPoolCoefficient on a dedicated DataNode and 1 elsewhere. ` +
 			`Threads = max(1, CPU cores x coefficient), truncated to an integer and capped by ` +
 			`common.arrow.ioThreadPoolMaxCapacity when > 0. 0 uses 8 threads and ignores the cap. ` +
-			`Must be finite and nonnegative. Takes effect only at startup; requires a restart.`,
+			`Explicit coefficients must be finite and nonnegative. Requires restart.`,
 		Forbidden: true,
-		Export:    false,
+		Export:    true,
 	}
 	p.ArrowIOThreadPoolCoefficient.Init(base.mgr)
+
+	p.DataNodeIOThreadPoolCoefficient = ParamItem{
+		Key:          "common.arrow.dataNodeIOThreadPoolCoefficient",
+		Version:      "3.0.7",
+		DefaultValue: "4",
+		Doc:          "IO threads per CPU on a dedicated DataNode when common.arrow.ioThreadPoolCoefficient is -1. The common IO thread cap still applies. Requires restart.",
+		Forbidden:    true,
+		Export:       true,
+	}
+	p.DataNodeIOThreadPoolCoefficient.Init(base.mgr)
 
 	p.ArrowIOThreadPoolMaxCapacity = ParamItem{
 		Key:          "common.arrow.ioThreadPoolMaxCapacity",
@@ -1007,6 +1023,51 @@ This configuration is only used by querynode and indexnode, it selects CPU instr
 		Export:    false,
 	}
 	p.ArrowIOThreadPoolMaxCapacity.Init(base.mgr)
+
+	p.ReadBatchCount = ParamItem{
+		Key:          "common.storage.readBatchCount",
+		Version:      "3.0.0",
+		DefaultValue: "4",
+		Formatter: func(v string) string {
+			if getAsInt64(v) <= 0 {
+				return p.ReadBatchCount.DefaultValue
+			}
+			return v
+		},
+		Doc:    "Divisor of the task read basis for each round, shared across concurrent readers.",
+		Export: true,
+	}
+	p.ReadBatchCount.Init(base.mgr)
+
+	p.WriteBufferCoefficient = ParamItem{
+		Key:          "common.storage.writeBufferCoefficient",
+		Version:      "3.0.0",
+		DefaultValue: "4",
+		Formatter: func(v string) string {
+			if getAsInt64(v) <= 0 {
+				return p.WriteBufferCoefficient.DefaultValue
+			}
+			return v
+		},
+		Doc:    "Divide the task's base memory budget by this positive integer and the number of output buffers. The default of 4 assigns a quarter to writes.",
+		Export: true,
+	}
+	p.WriteBufferCoefficient.Init(base.mgr)
+
+	p.WriterMemorySizeInMB = ParamItem{
+		Key:          "common.storage.writerMemorySizeInMB",
+		Version:      "3.0.0",
+		DefaultValue: "32",
+		Formatter: func(v string) string {
+			if n := getAsInt64(v); n <= 0 || n > (1<<63-1)>>20 {
+				return p.WriterMemorySizeInMB.DefaultValue
+			}
+			return v
+		},
+		Doc:    "Estimated memory per open writer in MiB. Smaller output buffers and sorted outputs use local staging before parallel upload.",
+		Export: true,
+	}
+	p.WriterMemorySizeInMB.Init(base.mgr)
 
 	p.ArrowReaderHoleSizeLimitBytes = ParamItem{
 		Key:          "common.arrow.reader.holeSizeLimitBytes",
@@ -1034,178 +1095,21 @@ This configuration is only used by querynode and indexnode, it selects CPU instr
 		Key:          "common.storage.readerThreadPoolSize",
 		Version:      "3.0.0",
 		DefaultValue: "-1",
-		Doc: `Size of milvus-storage's global reader thread pool. When > 0, chunk ` +
-			`(row-group) reads issued by one storage-v3/external reader may be ` +
-			`fanned out across this pool. -1 (auto, the default) uses one ` +
-			`thread per CPU core on a dedicated DataNode and 0 in any other ` +
-			`process (standalone, mixed roles). 0 keeps the pre-existing ` +
-			`sequential behavior. ` +
-			`Only DataNode's segcore init creates the pool, but the pool itself ` +
-			`is a process-wide singleton in milvus-storage. In a cluster ` +
-			`deployment QueryNode runs in its own process, never creates one, ` +
-			`and keeps parallelism 1 no matter what this is set to. In ` +
-			`standalone all roles share one process, so QueryNode readers ` +
-			`opened after DataNode's segcore init pick up this pool too and ` +
-			`fan out on it — size it with the co-located search traffic in ` +
-			`mind. On a DataNode every storage-v3/external reader in the process ` +
-			`uses the pool once it exists, not only index build: compaction, ` +
-			`import and sort reads keep the 32MB window but can fan out on it ` +
-			`when a round holds more chunks than the pool (e.g. small row groups ` +
-			`across several column groups); the effect on those paths has not ` +
-			`been measured. ` +
-			`IMPORTANT: milvus-storage splits a round's chunks into contiguous ` +
-			`blocks and merges them without limit when the chunk count does not ` +
-			`exceed the pool size, so a round whose chunks are contiguous and ` +
-			`fewer than or equal to this value is submitted as a SINGLE task, ` +
-			`exactly as a disabled pool reads it. Only rounds holding more ` +
-			`chunks than this value fan out, which is expected, not measured, ` +
-			`to be no slower than 0 — see ` +
-			`common.storage.indexBuildReadWindowBytes. Range-level parallelism ` +
-			`from arrow's parquet prebuffer (common.arrow.ioThreadPoolCoefficient) ` +
-			`is independent of this pool. ` +
-			`Values > 0 resize the pool in both directions at runtime. Setting ` +
-			`0 after the pool exists is a no-op — the pool cannot be destroyed, ` +
-			`so disabling it entirely requires a restart. A reader latches the ` +
-			`parallelism it observed at open only as an on/off gate: opened ` +
-			`with <= 1 it stays sequential for its lifetime, while opened ` +
-			`with > 1 it follows the pool's current size on each subsequent ` +
-			`round — so a runtime resize also affects the later rounds of ` +
-			`already-open readers. Max 1024.`,
-		Export: false,
+		Doc: "Process-wide storage reader threads. -1 uses common.storage.dataNodeReaderThreadPoolCoefficient on a dedicated DataNode and zero elsewhere. " +
+			"Positive values up to 1024 also affect co-located readers. Zero cannot destroy an existing pool without a restart.",
+		Export: true,
 	}
 	p.StorageReaderThreadPoolSize.Init(base.mgr)
 
-	p.IndexBuildReadWindowBytes = ParamItem{
-		Key:          "common.storage.indexBuildReadWindowBytes",
-		Version:      "3.0.0",
-		DefaultValue: "-1",
-		Doc: `Per-round read window in bytes (milvus-storage reader.record_batch_max_size) ` +
-			`for index-build manifest reads. -1 (auto, the default) sizes it on a ` +
-			`dedicated DataNode so every arrow IO thread has two coalesced read ` +
-			`ranges in flight per round: 2 x arrow IO threads ` +
-			`(common.arrow.ioThreadPoolCoefficient) x read range size ` +
-			`(common.arrow.reader.rangeSizeLimitBytes, arrow's 32MB when 0), capped ` +
-			`at 4GB — e.g. 768MB with 12 IO threads. The IO pool is the ceiling on ` +
-			`concurrent object-storage reads, so a larger window buys no extra ` +
-			`concurrency. In any other process (standalone, mixed roles) -1 means 0. ` +
-			`0 keeps milvus-storage's 32MB, which admits a single 64MB-class parquet ` +
-			`row group per prefetch round and serializes the raw-data download to ` +
-			`one object-storage range read at a time. A value > 0 is used as is. ` +
-			`If you also want per-chunk fan-out on the milvus-storage reader pool, ` +
-			`the window must span strictly more row groups than ` +
-			`common.storage.readerThreadPoolSize: at or below the pool size, ` +
-			`contiguous chunks are merged into one task (e.g. a 1GB window over ` +
-			`64MB row groups is 16 chunks, which a 16-thread pool executes as a ` +
-			`single task). With both settings automatic and the default arrow IO ` +
-			`pool (common.arrow.ioThreadPoolCoefficient=1, ` +
-			`common.arrow.ioThreadPoolMaxCapacity=0) that holds for row groups ` +
-			`under 64MB (2 x 32MB ranges per IO thread, one IO and one reader ` +
-			`thread per core); a capped IO pool shrinks the window and with it ` +
-			`that row-group bound. Memory cost: up to this many bytes buffered ` +
-			`per CONCURRENT build task, on top of the decode window, so K tasks ` +
-			`running at once may buffer K windows (the IO pool, and so read ` +
-			`concurrency, is shared by all of them). The automatic window grows ` +
-			`with the core count (512MB on 8 cores, 2GB on 32, the 4GB cap from ` +
-			`64) and is not part of DataCoord's task slot estimate; set an ` +
-			`explicit value on memory-tight DataNodes. Max 4GB. ` +
-			`Only affects index build; query-node loads keep the default window. ` +
-			`Batch decode for these reads runs on the segcore LOW-priority pool ` +
-			`(common.threadCoreCoefficient.lowPriority), deliberately not the ` +
-			`MIDDLE pool used by batch field and index loading.`,
-		Export: false,
-	}
-	p.IndexBuildReadWindowBytes.Init(base.mgr)
-
-	p.DiskWriteMode = ParamItem{
-		Key:          "common.diskWriteMode",
-		Version:      "2.6.0",
-		DefaultValue: "buffered",
-		Doc: `This parameter controls the write mode of the local disk, which is used to write temporary data downloaded from remote storage.
-Currently, only QueryNode uses 'common.diskWrite*' parameters. Support for other components will be added in the future.
-The options include 'direct' and 'buffered'. The default value is 'buffered'.`,
-		Export: true,
-	}
-	p.DiskWriteMode.Init(base.mgr)
-
-	p.DiskWriteBufferSizeKb = ParamItem{
-		Key:          "common.diskWriteBufferSizeKb",
-		Version:      "2.6.0",
-		DefaultValue: "64",
-		Doc: `Disk write buffer size in KB, used for both 'direct' and 'buffered' modes, default is 64KB.
-Current valid range is [4, 65536]. If the value is not aligned to 4KB, it will be rounded up to the nearest multiple of 4KB.`,
-		Export: true,
-	}
-	p.DiskWriteBufferSizeKb.Init(base.mgr)
-
-	p.DiskWriteNumThreads = ParamItem{
-		Key:          "common.diskWriteNumThreads",
-		Version:      "2.6.0",
-		DefaultValue: strconv.Itoa(hardware.GetCPUNum()),
-		Doc: `This parameter controls the number of dedicated local file I/O worker threads. The valid range is [0, hardware_concurrency].
-Storage V3 async mmap load uses this pool for Arrow-to-local chunk materialization, file writes, and mmap finalization.
-Synchronous FileWriter callers execute on their own threads and are not limited by this parameter.
-For example, set this parameter to 1 to serialize tasks in the dedicated local file I/O pool.
-When unset, defaults to the CPU count reported by Milvus at initialization.
-Explicit 0 disables the dedicated pool; async local file work falls back to the async load executor.`,
-		Export: false,
-	}
-	p.DiskWriteNumThreads.Init(base.mgr)
-
-	p.DiskWriteRateLimiterRefillPeriodUs = ParamItem{
-		Key:          "common.diskWriteRateLimiter.refillPeriodUs",
-		Version:      "2.6.0",
-		DefaultValue: "100000",
-		Doc:          "refill period in microseconds if disk rate limiter is enabled, default is 100000us (100ms)",
+	p.DataNodeReaderThreadPoolCoefficient = ParamItem{
+		Key:          "common.storage.dataNodeReaderThreadPoolCoefficient",
+		Version:      "3.0.7",
+		DefaultValue: "4",
+		Doc:          "Reader threads per CPU on a dedicated DataNode when common.storage.readerThreadPoolSize is -1. Capped at 1024 threads. Requires restart.",
+		Forbidden:    true,
 		Export:       true,
 	}
-	p.DiskWriteRateLimiterRefillPeriodUs.Init(base.mgr)
-
-	p.DiskWriteRateLimiterAvgKBps = ParamItem{
-		Key:          "common.diskWriteRateLimiter.avgKBps",
-		Version:      "2.6.0",
-		DefaultValue: "262144",
-		Doc:          "average kilobytes per second if disk rate limiter is enabled, default is 262144KB/s (256MB/s)",
-		Export:       true,
-	}
-	p.DiskWriteRateLimiterAvgKBps.Init(base.mgr)
-
-	p.DiskWriteRateLimiterMaxBurstKBps = ParamItem{
-		Key:          "common.diskWriteRateLimiter.maxBurstKBps",
-		Version:      "2.6.0",
-		DefaultValue: "524288",
-		Doc:          "max burst kilobytes per second if disk rate limiter is enabled, default is 524288KB/s (512MB/s)",
-		Export:       true,
-	}
-	p.DiskWriteRateLimiterMaxBurstKBps.Init(base.mgr)
-
-	p.DiskWriteRateLimiterHighPriorityRatio = ParamItem{
-		Key:          "common.diskWriteRateLimiter.highPriorityRatio",
-		Version:      "2.6.0",
-		DefaultValue: "-1",
-		Doc: `amplification ratio for high priority tasks if disk rate limiter is enabled, value <= 0 means ratio limit is disabled.
-The ratio is the multiplication factor of the configured bandwidth.
-For example, if the rate limit is 100KB/s, and the high priority ratio is 2, then the high priority tasks will be limited to 200KB/s.`,
-		Export: true,
-	}
-	p.DiskWriteRateLimiterHighPriorityRatio.Init(base.mgr)
-
-	p.DiskWriteRateLimiterMiddlePriorityRatio = ParamItem{
-		Key:          "common.diskWriteRateLimiter.middlePriorityRatio",
-		Version:      "2.6.0",
-		DefaultValue: "-1",
-		Doc:          "amplification ratio for middle priority tasks if disk rate limiter is enabled, value <= 0 means ratio limit is disabled",
-		Export:       true,
-	}
-	p.DiskWriteRateLimiterMiddlePriorityRatio.Init(base.mgr)
-
-	p.DiskWriteRateLimiterLowPriorityRatio = ParamItem{
-		Key:          "common.diskWriteRateLimiter.lowPriorityRatio",
-		Version:      "2.6.0",
-		DefaultValue: "-1",
-		Doc:          "amplification ratio for low priority tasks if disk rate limiter is enabled, value <= 0 means ratio limit is disabled",
-		Export:       true,
-	}
-	p.DiskWriteRateLimiterLowPriorityRatio.Init(base.mgr)
+	p.DataNodeReaderThreadPoolCoefficient.Init(base.mgr)
 
 	p.BuildIndexThreadPoolRatio = ParamItem{
 		Key:          "common.buildIndexThreadPoolRatio",
@@ -1226,6 +1130,7 @@ For example, if the rate limit is 100KB/s, and the high priority ratio is 2, the
 			"Redirects follow storage SDK defaults; redirect targets are not checked.\n" +
 			"JSON array string, not a YAML list or comma-separated URLs.\n" +
 			"Example: '[\"https://broker.example.com/token?scope=a,b\"]'\n" +
+			"Credential broker requests whose endpoint is not on this allow-list are rejected.\n" +
 			"Empty or [] denies all Brokers. Restart all components after changing this value.",
 	}
 	p.CredentialBrokerAllowedEndpoints.Init(base.mgr)
@@ -1235,17 +1140,29 @@ For example, if the rate limit is 100KB/s, and the high priority ratio is 2, the
 			panic("common.security.credentialBrokerAllowedEndpoints must be a JSON array of URL strings")
 		}
 	}
-	var brokerErr error
-	p.credentialBrokerPolicy, brokerErr = specutil.NewBrokerPolicy(brokerEndpoints)
+	p.AllowExternalTableServerIdentity = ParamItem{
+		Key:          "common.security.allowExternalTableServerIdentity",
+		Version:      "3.0.8",
+		DefaultValue: "false",
+		Export:       true,
+		Doc: "Whether External Tables may read with the cloud identity of the Milvus components that open their files:\n" +
+			"extfs.use_iam=true, extfs.role_arn or extfs.gcp_target_service_account without a credential Broker.\n" +
+			"When false, an External Table uses access keys or a Broker listed in credentialBrokerAllowedEndpoints.\n" +
+			"Restart all components after changing this value. It cannot be changed through the management API.",
+	}
+	p.AllowExternalTableServerIdentity.Init(base.mgr)
+	brokerPolicy, brokerErr := specutil.NewBrokerPolicy(brokerEndpoints)
 	if brokerErr != nil {
 		panic(brokerErr)
 	}
+	p.credentialBrokerPolicy = brokerPolicy.WithServerIdentity(p.AllowExternalTableServerIdentity.GetAsBool())
 
 	p.AuthorizationEnabled = ParamItem{
 		Key:          "common.security.authorizationEnabled",
 		Version:      "2.0.0",
 		DefaultValue: "false",
 		Export:       true,
+		Doc:          `Whether to enable authorization. When true, requests are authenticated and checked against role-based access control (RBAC) privileges.`,
 	}
 	p.AuthorizationEnabled.Init(base.mgr)
 
@@ -2114,8 +2031,8 @@ If enabled, IPv6 ULA/global addresses will be prioritized ahead of IPv4.`,
 	p.FileResourceMaxFileSize = ParamItem{
 		Key:          "common.fileResource.maxFileSize",
 		Version:      "3.0",
-		DefaultValue: "64m",
-		Doc:          "Maximum bytes accepted by a new AddFileResource registration, including actual reads. Existing registrations are not rechecked; must be positive.",
+		DefaultValue: "256m",
+		Doc:          "Maximum bytes accepted per new file resource, checked against both the reported size and actual reads. Set to 0 for unlimited size.",
 		Export:       true,
 		Formatter: func(v string) string {
 			value := strings.ToLower(v)
@@ -2141,8 +2058,8 @@ If enabled, IPv6 ULA/global addresses will be prioritized ahead of IPv4.`,
 				multiplier = 1024
 			}
 			size, err := strconv.ParseInt(value, 10, 64)
-			if err != nil || size <= 0 || size > math.MaxInt64/multiplier {
-				return "64m"
+			if err != nil || size < 0 || size > math.MaxInt64/multiplier {
+				return p.FileResourceMaxFileSize.DefaultValue
 			}
 			return v
 		},
@@ -2195,6 +2112,22 @@ If enabled, IPv6 ULA/global addresses will be prioritized ahead of IPv4.`,
 		},
 	}
 	p.GroupByMaxGroups.Init(base.mgr)
+	p.PercentileBuckets = ParamItem{Key: "common.percentile.defaultBuckets", Version: "3.1.0", DefaultValue: "1024", Doc: "Equal-depth summary buckets per segment, group and input field.", Export: true}
+	p.PercentileBuckets.Init(base.mgr)
+	p.PercentileMaxCells = ParamItem{
+		Key:          "common.percentile.maxCells",
+		Version:      "3.1.0",
+		DefaultValue: "1000000",
+		Doc:          "Maximum percentile values finalized per query. Each distinct percentile used for sorting counts once per group. Other distinct percentiles count once per returned row. Invalid or non-positive values use the default.",
+		Export:       true,
+		Formatter: func(v string) string {
+			if getAsInt64(v) <= 0 {
+				return p.PercentileMaxCells.DefaultValue
+			}
+			return v
+		},
+	}
+	p.PercentileMaxCells.Init(base.mgr)
 }
 
 type gpuConfig struct {
@@ -2619,6 +2552,9 @@ func (p *mixCoordConfig) init(base *BaseTable) {
 		DefaultValue: "false",
 		Export:       true,
 		FallbackKeys: []string{"rootCoord.enableActiveStandby"},
+		Doc: `Whether to enable active-standby mode for mixCoord. When enabled, a standby mixCoord
+keeps its progress synchronized with the active one and takes over if the active instance fails.
+If this key is not set, the value of rootCoord.enableActiveStandby applies.`,
 	}
 	p.EnableActiveStandby.Init(base.mgr)
 }
@@ -2684,6 +2620,10 @@ Segments with smaller size than this parameter will not be indexed, and will be 
 		Version:      "2.2.0",
 		DefaultValue: "false",
 		Export:       true,
+		Doc: `Whether to enable active-standby mode for rootCoord. When enabled, a standby rootCoord
+keeps its progress synchronized with the active one and takes over if the active instance fails.
+In mixed-coordination deployments, mixCoord.enableActiveStandby takes precedence and falls
+back to this key when unset.`,
 	}
 	p.EnableActiveStandby.Init(base.mgr)
 
@@ -2874,8 +2814,13 @@ type proxyConfig struct {
 	RoleNameValidationAllowedChars    ParamItem `refreshable:"true"`
 	MaxTaskNum                        ParamItem `refreshable:"false"`
 	EnableAutoLoad                    ParamItem `refreshable:"true"`
+	EnableByteUsageMetrics            ParamItem `refreshable:"true"`
+	PKUpdateEnabled                   ParamItem `refreshable:"false"`
+	PKUpdateMaxPKCount                ParamItem `refreshable:"true"`
 	DDLConcurrency                    ParamItem `refreshable:"true"`
 	DCLConcurrency                    ParamItem `refreshable:"true"`
+	ExecuteDQLMaxTaskNum              ParamItem `refreshable:"false"`
+	ExecuteDQLMaxConcurrencyPerTask   ParamItem `refreshable:"true"`
 	ShardLeaderCacheInterval          ParamItem `refreshable:"false"`
 	ReplicaSelectionPolicy            ParamItem `refreshable:"true"`
 	LatencyWeightedDecay              ParamItem `refreshable:"true"`
@@ -2898,6 +2843,8 @@ type proxyConfig struct {
 	ResolveAliasForPrivilege          ParamItem `refreshable:"true"`
 	MaxVarCharLength                  ParamItem `refreshable:"false"`
 	MaxTextLength                     ParamItem `refreshable:"false"`
+	EnableBlobType                    ParamItem `refreshable:"false"`
+	MaxBlobLength                     ParamItem `refreshable:"false"`
 	MaxArrayCapacity                  ParamItem `refreshable:"true"`
 	MaxIndexParamsSize                ParamItem `refreshable:"true"`
 	MaxResultEntries                  ParamItem `refreshable:"true"`
@@ -2905,6 +2852,8 @@ type proxyConfig struct {
 	EnableCachedServiceProvider       ParamItem `refreshable:"true"`
 	EnableLocalCollectionVisibility   ParamItem `refreshable:"true"`
 	MetaCacheFillTimeout              ParamItem `refreshable:"true"`
+	MetaCacheEvictionEnabled          ParamItem `refreshable:"true"`
+	MetaCacheMaxCollections           ParamItem `refreshable:"true"`
 	MaxSearchAggregationResultEntries ParamItem `refreshable:"true"`
 	MaterializeEnabled                ParamItem `refreshable:"true"`
 
@@ -2917,10 +2866,11 @@ type proxyConfig struct {
 
 	GracefulStopTimeout ParamItem `refreshable:"true"`
 
-	SlowQuerySpanInSeconds ParamItem `refreshable:"true"`
-	QueryNodePoolingSize   ParamItem `refreshable:"false"`
-	EnableReduceStream     ParamItem `refreshable:"true"`
-	ReduceStreamChunkBytes ParamItem `refreshable:"true"`
+	SlowQuerySpanInSeconds     ParamItem `refreshable:"true"`
+	QueryNodePoolingSize       ParamItem `refreshable:"false"`
+	EnableReduceStream         ParamItem `refreshable:"true"`
+	ReduceStreamChunkBytes     ParamItem `refreshable:"true"`
+	ReduceStreamPreAllocFactor ParamItem `refreshable:"true"`
 
 	HybridSearchRequeryPolicy     ParamItem `refreshable:"true"`
 	SearchPlaceholderLogRateLimit ParamItem `refreshable:"true"`
@@ -2933,6 +2883,16 @@ func positiveProxyLimitFormatter(defaultValue string) func(string) string {
 			return defaultValue
 		}
 		return v
+	}
+}
+
+func nonNegativeProxyLimitFormatter(defaultValue string) func(string) string {
+	return func(v string) string {
+		val, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
+		if err != nil || val < 0 {
+			return defaultValue
+		}
+		return strconv.FormatInt(val, 10)
 	}
 }
 
@@ -3198,6 +3158,35 @@ func (p *proxyConfig) init(base *BaseTable) {
 	}
 	p.EnableAutoLoad.Init(base.mgr)
 
+	p.EnableByteUsageMetrics = ParamItem{
+		Key:          "proxy.enableByteUsageMetrics",
+		Version:      "3.1.0",
+		DefaultValue: "false",
+		Doc:          "Publish logical read and write byte counters without a request usage reporter. Metered reads use batch reduction and require column size statistics.",
+		Export:       true,
+	}
+	p.EnableByteUsageMetrics.Init(base.mgr)
+
+	p.PKUpdateEnabled = ParamItem{
+		Key:          "proxy.pkUpdate.enabled",
+		Version:      "3.0.0",
+		DefaultValue: "false",
+		Doc:          "Admit new literal PK-update requests. Disabling admission does not disable replay, materialization, CDC or reads of accepted updates. Requires compatible consumers and a restart to take effect.",
+		Forbidden:    true,
+		Export:       false,
+	}
+	p.PKUpdateEnabled.Init(base.mgr)
+
+	p.PKUpdateMaxPKCount = ParamItem{
+		Key:          "proxy.pkUpdate.maxPkCount",
+		Version:      "3.0.0",
+		DefaultValue: "10000",
+		Doc:          "Maximum submitted PK count per update request, including duplicates and all VChannels. Must be positive; invalid values fall back to 10000. Message byte limits apply independently.",
+		Export:       false,
+		Formatter:    positiveProxyLimitFormatter("10000"),
+	}
+	p.PKUpdateMaxPKCount.Init(base.mgr)
+
 	p.DDLConcurrency = ParamItem{
 		Key:          "proxy.ddlConcurrency",
 		Version:      "2.5.0",
@@ -3215,6 +3204,25 @@ func (p *proxyConfig) init(base *BaseTable) {
 		Export:       true,
 	}
 	p.DCLConcurrency.Init(base.mgr)
+
+	p.ExecuteDQLMaxTaskNum = ParamItem{
+		Key:          "proxy.executeDQL.maxTaskNum",
+		Version:      "3.1.0",
+		DefaultValue: "64",
+		Formatter:    positiveProxyLimitFormatter("64"),
+		Doc:          "The maximum number of concurrent workers and waiting batches in the ExecuteDQL scheduler queue.",
+		Export:       true,
+	}
+	p.ExecuteDQLMaxTaskNum.Init(base.mgr)
+
+	p.ExecuteDQLMaxConcurrencyPerTask = ParamItem{
+		Key:          "proxy.executeDQL.maxConcurrencyPerTask",
+		Version:      "3.1.0",
+		DefaultValue: "16",
+		Doc:          "Maximum number of active Search items per ExecuteDQL batch, capped by proxy.executeDQL.maxTaskNum. Values below 1 use 1.",
+		Export:       true,
+	}
+	p.ExecuteDQLMaxConcurrencyPerTask.Init(base.mgr)
 
 	p.GinLogging = ParamItem{
 		Key:          "proxy.ginLogging",
@@ -3562,6 +3570,24 @@ please adjust in embedded Milvus: false`,
 	}
 	p.MaxTextLength.Init(base.mgr)
 
+	p.EnableBlobType = ParamItem{
+		Key:          "proxy.enableBlobType",
+		Version:      "3.1.0",
+		DefaultValue: "false",
+		Doc:          "Experimental: allow BLOB fields in collection schemas",
+		Export:       false,
+	}
+	p.EnableBlobType.Init(base.mgr)
+
+	p.MaxBlobLength = ParamItem{
+		Key:          "proxy.maxBlobLength",
+		Version:      "3.1.0",
+		DefaultValue: strconv.Itoa(65535), // 64K
+		Doc:          "Experimental: upper bound in bytes for the max_length of a BLOB field",
+		Export:       false,
+	}
+	p.MaxBlobLength.Init(base.mgr)
+
 	p.MaxArrayCapacity = ParamItem{
 		Key:          "proxy.maxArrayCapacity",
 		Version:      "2.6.19",
@@ -3666,6 +3692,23 @@ Disabled if the value is less or equal to 0.`,
 		Export: false,
 	}
 	p.MetaCacheFillTimeout.Init(base.mgr)
+	p.MetaCacheEvictionEnabled = ParamItem{
+		Key:          "proxy.metaCache.evictionEnabled",
+		Version:      "3.1.0",
+		DefaultValue: "false",
+		Doc:          "Enable bounded S3-FIFO eviction for Proxy MetaCache. Set to false to roll back immediately to unbounded caching.",
+		Export:       false,
+	}
+	p.MetaCacheEvictionEnabled.Init(base.mgr)
+	p.MetaCacheMaxCollections = ParamItem{
+		Key:          "proxy.metaCache.maxCollections",
+		Version:      "3.1.0",
+		DefaultValue: "100000",
+		Doc:          "Maximum number of collection entries cached in Proxy MetaCache when evictionEnabled is true. Set to 0 to disable the collection count limit.",
+		Formatter:    nonNegativeProxyLimitFormatter("100000"),
+		Export:       false,
+	}
+	p.MetaCacheMaxCollections.Init(base.mgr)
 	p.GracefulStopTimeout = ParamItem{
 		Key:          "proxy.gracefulStopTimeout",
 		Version:      "2.3.7",
@@ -3754,17 +3797,19 @@ Disabled if the value is less or equal to 0.`,
 	p.SearchPlaceholderLogMaxBytes.Init(base.mgr)
 
 	p.EnableReduceStream = ParamItem{
-		Key:          "proxy.queryView.enableReduceStream",
+		Key:          "proxy.reduceStream.enabled",
+		FallbackKeys: []string{"proxy.queryView.enableReduceStream"},
 		Version:      "3.1.0",
 		DefaultValue: "true",
-		Doc:          "Refreshable. Route supported new requests through Streaming Reduce. Streaming Search and Query stay on SearchOnViewStream/QueryOnViewStream without latency-weighted selection or hedging; batch requests (enableReduceStream=false) use adaptive replica selection and hedging.",
+		Doc:          "Refreshable. Route supported new requests through Streaming Reduce. Streaming Search and Query stay on SearchOnViewStream/QueryOnViewStream without latency-weighted selection or hedging; batch requests (enabled=false) use adaptive replica selection and hedging.",
 		Export:       true,
 	}
 	p.EnableReduceStream.Init(base.mgr)
 
 	const defaultReduceStreamChunkBytes = "262144"
 	p.ReduceStreamChunkBytes = ParamItem{
-		Key:          "proxy.queryView.reduceStreamChunkBytes",
+		Key:          "proxy.reduceStream.chunkBytes",
+		FallbackKeys: []string{"proxy.queryView.reduceStreamChunkBytes"},
 		Version:      "3.1.0",
 		DefaultValue: defaultReduceStreamChunkBytes,
 		Doc:          "Refreshable. Reducible-payload byte threshold captured once per request. Invalid or non-positive values use the default of 262144 bytes.",
@@ -3778,6 +3823,22 @@ Disabled if the value is less or equal to 0.`,
 		},
 	}
 	p.ReduceStreamChunkBytes.Init(base.mgr)
+
+	p.ReduceStreamPreAllocFactor = ParamItem{
+		Key:          "proxy.reduceStream.preAllocFactor",
+		Version:      "3.1.0",
+		DefaultValue: "1",
+		Doc:          "Fraction of the requested rows to reserve initially, rounded up. Use 0 for no initial reservation or 1 for the full page. Invalid values use 1.",
+		Export:       true,
+		Formatter: func(value string) string {
+			factor, err := strconv.ParseFloat(value, 64)
+			if err != nil || math.IsNaN(factor) || factor < 0 || factor > 1 {
+				return "1"
+			}
+			return value
+		},
+	}
+	p.ReduceStreamPreAllocFactor.Init(base.mgr)
 }
 
 // /////////////////////////////////////////////////////////////////////////////
@@ -4773,6 +4834,8 @@ Set to 0 to disable the penalty period.`,
 // /////////////////////////////////////////////////////////////////////////////
 // --- querynode ---
 type queryNodeConfig struct {
+	skipDiskCapacityProbe bool
+
 	MaterializeCodec           ParamItem `refreshable:"true"`
 	MaterializeZstdMinBodySize ParamItem `refreshable:"true"`
 
@@ -4787,9 +4850,9 @@ type queryNodeConfig struct {
 	StatsPublishInterval ParamItem `refreshable:"true"`
 
 	// segcore
+	KnowhereFetchThreadPoolMaxSize     ParamItem `refreshable:"true"`
 	KnowhereFetchThreadPoolSize        ParamItem `refreshable:"true"`
 	KnowhereThreadPoolSize             ParamItem `refreshable:"true"`
-	SearchFanoutPoolSizeRatio          ParamItem `refreshable:"true"`
 	ChunkRows                          ParamItem `refreshable:"false"`
 	FmindexCostRatio                   ParamItem `refreshable:"false"`
 	EnableInterminSegmentIndex         ParamItem `refreshable:"false"`
@@ -4874,18 +4937,18 @@ type queryNodeConfig struct {
 	ReadAheadPolicy     ParamItem `refreshable:"false"`
 	ChunkCacheWarmingUp ParamItem `refreshable:"true"`
 
-	MaxUnsolvedQueueSize  ParamItem `refreshable:"true"`
-	MaxQueueWaitRatio     ParamItem `refreshable:"true"`
-	MaxQueueWait          ParamItem `refreshable:"true"`
-	MaxReadConcurrency    ParamItem `refreshable:"true"`
-	MaxGpuReadConcurrency ParamItem `refreshable:"false"`
-	MaxGroupNQ            ParamItem `refreshable:"true"`
-	NQMergeRatio          ParamItem `refreshable:"true"`
-	MaxDeadlineMergeGap   ParamItem `refreshable:"true"`
-	TopKMergeRatio        ParamItem `refreshable:"true"`
-	CPURatio              ParamItem `refreshable:"true"`
-	GracefulStopTimeout   ParamItem `refreshable:"false"`
-	MigrateDataTimeout    ParamItem `refreshable:"false"`
+	MaxUnsolvedQueueSize   ParamItem `refreshable:"true"`
+	MaxQueueWaitRatio      ParamItem `refreshable:"true"`
+	MaxQueueWait           ParamItem `refreshable:"true"`
+	QueueWaitSustainWindow ParamItem `refreshable:"true"`
+	MaxGpuReadConcurrency  ParamItem `refreshable:"false"`
+	MaxGroupNQ             ParamItem `refreshable:"true"`
+	NQMergeRatio           ParamItem `refreshable:"true"`
+	MaxDeadlineMergeGap    ParamItem `refreshable:"true"`
+	TopKMergeRatio         ParamItem `refreshable:"true"`
+	CPURatio               ParamItem `refreshable:"true"`
+	GracefulStopTimeout    ParamItem `refreshable:"false"`
+	MigrateDataTimeout     ParamItem `refreshable:"false"`
 
 	EnableResultZeroCopy ParamItem `refreshable:"true"`
 
@@ -4915,11 +4978,16 @@ type queryNodeConfig struct {
 	SchedulePolicyName                    ParamItem `refreshable:"false"`
 	SchedulePolicyTaskQueueExpire         ParamItem `refreshable:"true"`
 	SchedulePolicyTaskDeadlineAdvance     ParamItem `refreshable:"true"`
+	SchedulePolicyTaskCleanupInterval     ParamItem `refreshable:"true"`
 	SchedulePolicyEnableCrossUserGrouping ParamItem `refreshable:"true"`
 	SchedulePolicyMaxPendingTaskPerUser   ParamItem `refreshable:"true"`
 
-	// CGOPoolSize ratio to MaxReadConcurrency
-	CGOPoolSizeRatio ParamItem `refreshable:"true"`
+	// These items resolve CPU factors to worker counts before callers read them.
+	SearchPoolSize         ParamItem `refreshable:"true"`
+	SearchFanoutPoolSize   ParamItem `refreshable:"true"`
+	SearchPrefetchPoolSize ParamItem `refreshable:"true"`
+	LoadPoolSize           ParamItem `refreshable:"true"`
+	AsyncLoadExecutorSize  ParamItem `refreshable:"true"`
 
 	// ChainPoolSizeFactor bounds native chain execution independently of SQPool.
 	ChainPoolSizeFactor ParamItem `refreshable:"true"`
@@ -4937,9 +5005,24 @@ type queryNodeConfig struct {
 	// as CPUNum * factor.
 	DeletePoolSizeFactor ParamItem `refreshable:"true"`
 
+	DiskWriteMode                   ParamItem `refreshable:"true"`
+	DiskWriteBufferSizeKb           ParamItem `refreshable:"true"`
+	LocalFileIOThreadPoolSizeFactor ParamItem `refreshable:"true"`
+
+	DiskWriteRateLimiterRefillPeriodUs      ParamItem `refreshable:"true"`
+	DiskWriteRateLimiterAvgKBps             ParamItem `refreshable:"true"`
+	DiskWriteRateLimiterMaxBurstKBps        ParamItem `refreshable:"true"`
+	DiskWriteRateLimiterHighPriorityRatio   ParamItem `refreshable:"true"`
+	DiskWriteRateLimiterMiddlePriorityRatio ParamItem `refreshable:"true"`
+	DiskWriteRateLimiterLowPriorityRatio    ParamItem `refreshable:"true"`
+
+	LoadMaxInflightRatio ParamItem `refreshable:"true"`
+
+	// LoadMaxPendingPlans bounds Go physical preparation until execution starts.
+	LoadMaxPendingPlans ParamItem `refreshable:"true"`
+
 	// Load settings are internal and independent of the persisted storage format.
 	LoadAsyncReadEnabled             ParamItem `refreshable:"true"`
-	LoadExecutorThreads              ParamItem `refreshable:"true"`
 	LoadTransientBudgetBytes         ParamItem `refreshable:"true"`
 	LoadAdmissionSlots               ParamItem `refreshable:"true"`
 	LoadFieldDataCellTargetSizeBytes ParamItem `refreshable:"true"`
@@ -5010,6 +5093,7 @@ type queryNodeConfig struct {
 	TakeForOutputResultCountLimit      ParamItem `refreshable:"true"`
 	ExternalCollectionSamplePerSegment ParamItem `refreshable:"true"`
 	ExternalCollectionSampleRows       ParamItem `refreshable:"true"`
+	StringJSONMemoryFactor             ParamItem `refreshable:"true"`
 	ExternalCollectionRawDataFactor    ParamItem `refreshable:"true"`
 
 	// query view recovery
@@ -5027,6 +5111,35 @@ func formatDurationWithMillisecondFallback(v string) string {
 		return v + "ms"
 	}
 	return v
+}
+
+// DiskWriterSettings holds the values passed to one native configuration update.
+type DiskWriterSettings struct {
+	Mode                string
+	BufferSizeKb        uint64
+	Workers             int
+	RefillPeriodUs      int64
+	MaxBurstKBps        int64
+	AvgKBps             int64
+	HighPriorityRatio   int
+	MiddlePriorityRatio int
+	LowPriorityRatio    int
+}
+
+// ResolveDiskWriterSettings bypasses the numeric cache. A legacy key can
+// change while the primary key used to validate cached values stays unchanged.
+func (p *queryNodeConfig) ResolveDiskWriterSettings() DiskWriterSettings {
+	return DiskWriterSettings{
+		Mode:                p.DiskWriteMode.GetValue(),
+		BufferSizeKb:        getAsUint64(p.DiskWriteBufferSizeKb.GetValue()),
+		Workers:             p.LocalFileIOWorkers(),
+		RefillPeriodUs:      getAsInt64(p.DiskWriteRateLimiterRefillPeriodUs.GetValue()),
+		MaxBurstKBps:        getAsInt64(p.DiskWriteRateLimiterMaxBurstKBps.GetValue()),
+		AvgKBps:             getAsInt64(p.DiskWriteRateLimiterAvgKBps.GetValue()),
+		HighPriorityRatio:   getAsInt(p.DiskWriteRateLimiterHighPriorityRatio.GetValue()),
+		MiddlePriorityRatio: getAsInt(p.DiskWriteRateLimiterMiddlePriorityRatio.GetValue()),
+		LowPriorityRatio:    getAsInt(p.DiskWriteRateLimiterLowPriorityRatio.GetValue()),
+	}
 }
 
 // ResolveLoadAdmissionLimits returns QueryNode's effective byte and slot limits.
@@ -5482,66 +5595,6 @@ If set to 0, time based eviction is disabled.`,
 	}
 	p.EnableDisk.Init(base.mgr)
 
-	p.KnowhereThreadPoolSize = ParamItem{
-		Key:          "queryNode.segcore.knowhereThreadPoolNumRatio",
-		Version:      "2.0.0",
-		DefaultValue: "4",
-		Formatter: func(v string) string {
-			factor := getAsFloat(v)
-			if factor <= 0 || !p.EnableDisk.GetAsBool() {
-				factor = 1
-			} else if factor > 32 {
-				factor = 32
-			}
-			knowhereThreadPoolSize := uint32(float64(hardware.GetCPUNum()) * factor)
-			return strconv.FormatUint(uint64(knowhereThreadPoolSize), 10)
-		},
-		Doc:    "The number of threads in knowhere's thread pool. If disk is enabled, the pool size will multiply with knowhereThreadPoolNumRatio([1, 32]).",
-		Export: true,
-	}
-	p.KnowhereThreadPoolSize.Init(base.mgr)
-
-	p.SearchFanoutPoolSizeRatio = ParamItem{
-		Key:          "queryNode.segcore.searchFanoutPoolSizeRatio",
-		Version:      "3.0.0",
-		DefaultValue: strconv.Itoa(DefaultSearchFanoutPoolSizeRatio),
-		Formatter: func(value string) string {
-			ratio, err := strconv.ParseFloat(value, 64)
-			// C++ multiplies the core count and ratio as floats before rounding to int.
-			threads := math.Round(float64(float32(hardware.GetCPUNum()) * float32(ratio)))
-			if err != nil || math.IsNaN(threads) || math.IsInf(threads, 0) || float32(ratio) <= 0 || threads > math.MaxInt32 {
-				return strconv.Itoa(DefaultSearchFanoutPoolSizeRatio)
-			}
-			return value
-		},
-		Doc:    "Thread-to-core ratio for the search fanout pool; independent of the search executor and not limited by common.threadCoreCoefficient.maxThreadsSize. Invalid, non-positive, non-finite or overflowing values use the default ratio of 2.",
-		Export: true,
-	}
-	p.SearchFanoutPoolSizeRatio.Init(base.mgr)
-
-	p.KnowhereFetchThreadPoolSize = ParamItem{
-		Key:          "queryNode.segcore.knowhereFetchThreadPoolNumRatio",
-		Version:      "2.6.0",
-		DefaultValue: "16",
-		Formatter: func(v string) string {
-			factor := getAsFloat(v)
-			if factor <= 0 {
-				factor = 1
-			} else if factor > 32 {
-				factor = 32
-			}
-			knowhereFetchThreadPoolSize := uint32(float64(hardware.GetCPUNum()) * factor)
-			// avoid too many threads
-			if knowhereFetchThreadPoolSize > 100 {
-				knowhereFetchThreadPoolSize = 100
-			}
-			return strconv.FormatUint(uint64(knowhereFetchThreadPoolSize), 10)
-		},
-		Doc:    "The number of threads in knowhere's fetch thread pool for object storage. The pool size will multiply with knowhereThreadPoolNumRatio([1, 32])",
-		Export: false,
-	}
-	p.KnowhereFetchThreadPoolSize.Init(base.mgr)
-
 	p.ChunkRows = ParamItem{
 		Key:          "queryNode.segcore.chunkRows",
 		Version:      "2.0.0",
@@ -5667,15 +5720,6 @@ This defaults to true, indicating that Milvus creates temporary index for growin
 		Export:       true,
 	}
 	p.InterimIndexMemExpandRate.Init(base.mgr)
-
-	p.InterimIndexBuildParallelRate = ParamItem{
-		Key:          "queryNode.segcore.interimIndex.buildParallelRate",
-		Version:      "2.0.0",
-		DefaultValue: "0.5",
-		Doc:          "the ratio of building interim index parallel matched with cpu num",
-		Export:       true,
-	}
-	p.InterimIndexBuildParallelRate.Init(base.mgr)
 
 	p.InterimIndexGrowingBuildThreadRate = ParamItem{
 		Key:          "queryNode.segcore.interimIndex.growingBuildThreadRate",
@@ -6017,26 +6061,6 @@ However, this optimization may come at the cost of a slight decrease in query la
 	}
 	p.ChunkCacheWarmingUp.Init(base.mgr)
 
-	p.MaxReadConcurrency = ParamItem{
-		Key:          "queryNode.scheduler.maxReadConcurrentRatio",
-		Version:      "2.0.0",
-		DefaultValue: "1.0",
-		Formatter: func(v string) string {
-			ratio := getAsFloat(v)
-			cpuNum := int64(hardware.GetCPUNum())
-			concurrency := int64(float64(cpuNum) * ratio)
-			if concurrency < 1 {
-				return "1" // MaxReadConcurrency must >= 1
-			} else if concurrency > cpuNum*100 {
-				return strconv.FormatInt(cpuNum*100, 10) // MaxReadConcurrency must <= 100*cpuNum
-			}
-			return strconv.FormatInt(concurrency, 10)
-		},
-		Doc:    "Deprecated as a separate QueryView concurrency limit. This ratio still sets the legacy read concurrency used to size the search execution pools.",
-		Export: true,
-	}
-	p.MaxReadConcurrency.Init(base.mgr)
-
 	p.MaxGpuReadConcurrency = ParamItem{
 		Key:          "queryNode.scheduler.maxGpuReadConcurrency",
 		Version:      "2.0.0",
@@ -6057,11 +6081,9 @@ However, this optimization may come at the cost of a slight decrease in query la
 		Key:          "queryNode.scheduler.maxQueueWaitRatio",
 		Version:      "3.0.0",
 		DefaultValue: "0.15",
-		Doc: `The share of the time a read task has left when it is queued that it may wait in the queue.
-A task that would wait longer is refused as too many requests when it is queued, so that the Proxy can turn to another replica.
-Once let in, a task runs even if it waits past this limit; it is dropped only after waiting four times the limit.
-Without another eligible replica, the refusal reaches the caller. Tasks labeled DeleteQueryLabel are exempt from this wait limit; queue capacity and deadlines still apply.
-0 disables the limit: a task waits until it is executed or its deadline passes.`,
+		Doc: `Share of the remaining RPC deadline allocated to initial QueryView queueing.
+A sustained wait above half this budget rejects new submissions. The first primary claim ends the budget.
+A nonpositive ratio disables both queue wait checks. RPC deadlines and capacity limits still apply.`,
 		Export: true,
 	}
 	p.MaxQueueWaitRatio.Init(base.mgr)
@@ -6075,6 +6097,16 @@ Without another eligible replica, the refusal reaches the caller. Tasks labeled 
 		Export:       true,
 	}
 	p.MaxQueueWait.Init(base.mgr)
+
+	p.QueueWaitSustainWindow = ParamItem{
+		Key:          "queryNode.scheduler.queueWaitSustainWindow",
+		Version:      "3.1.0",
+		DefaultValue: "100ms",
+		Doc:          "Window for the minimum time to first dispatch per resource class. Zero checks only the current queue head. Bare numbers are milliseconds.",
+		Formatter:    formatDurationWithMillisecondFallback,
+		Export:       true,
+	}
+	p.QueueWaitSustainWindow.Init(base.mgr)
 
 	p.MaxGroupNQ = ParamItem{
 		Key:          "queryNode.grouping.maxNQ",
@@ -6155,6 +6187,9 @@ Without another eligible replica, the refusal reaches the caller. Tasks labeled 
 		Version: "2.2.0",
 		Formatter: func(v string) string {
 			if len(v) == 0 {
+				if p.skipDiskCapacityProbe {
+					return ""
+				}
 				// use local storage path to check correct device
 				localStoragePath := storage.startupPath()
 				if _, err := os.Stat(localStoragePath); os.IsNotExist(err) {
@@ -6374,6 +6409,15 @@ user-task-polling:
 		Export:       true,
 	}
 	p.SchedulePolicyTaskDeadlineAdvance.Init(base.mgr)
+	p.SchedulePolicyTaskCleanupInterval = ParamItem{
+		Key:          "queryNode.scheduler.scheduleReadPolicy.taskCleanupInterval",
+		Version:      "3.1.0",
+		DefaultValue: "1ms",
+		Doc:          "Minimum interval between two scans for expired queued query node read tasks when the queue is full. It supports duration strings such as 1ms and 500us. A bare number is interpreted as milliseconds for compatibility. Set 0 to scan on every incoming request.",
+		Formatter:    formatDurationWithMillisecondFallback,
+		Export:       true,
+	}
+	p.SchedulePolicyTaskCleanupInterval.Init(base.mgr)
 	p.SchedulePolicyEnableCrossUserGrouping = ParamItem{
 		Key:          "queryNode.scheduler.scheduleReadPolicy.enableCrossUserGrouping",
 		Version:      "2.3.0",
@@ -6390,49 +6434,40 @@ user-task-polling:
 		Export:       true,
 	}
 	p.SchedulePolicyMaxPendingTaskPerUser.Init(base.mgr)
-	p.CGOPoolSizeRatio = ParamItem{
-		Key:          "queryNode.segcore.cgoPoolSizeRatio",
-		Version:      "2.3.0",
-		DefaultValue: "2.0",
-		Doc:          "cgo pool size ratio to max read concurrency",
-	}
-	p.CGOPoolSizeRatio.Init(base.mgr)
 
-	p.ChainPoolSizeFactor = ParamItem{
-		Key:          "queryNode.segcore.chainPoolSizeFactor",
+	// TODO: Check the combined Go and native worker counts against the node's thread budget.
+	p.initPoolParams(base)
+
+	p.LoadMaxInflightRatio = ParamItem{
+		Key:          "queryNode.load.scheduler.maxInflightRatio",
 		Version:      "3.1.0",
-		DefaultValue: "1",
-		Doc:          "size factor (CPUNum * factor) of the native function-chain pool; isolated from ordinary query field retrieval; values below 1 use 1",
+		DefaultValue: "0",
 		Export:       true,
+		Doc:          "Maximum added loading volume across pending cache reservations and executing loads, as a ratio of QueryNode memory capacity (0.2 for 20%, 2.0 for 200%). Includes mmap disk volume but excludes temporary overhead. The default of 0 disables the byte limit while retaining accounting and resource checks. With a positive limit, an oversized request can run only when idle. Changes do not cancel executing tasks. Invalid values use 0.",
+		Formatter: func(value string) string {
+			if ratio, err := strconv.ParseFloat(value, 64); err != nil || ratio < 0 || math.IsNaN(ratio) || math.IsInf(ratio, 0) {
+				return p.LoadMaxInflightRatio.DefaultValue
+			}
+			return value
+		},
 	}
-	p.ChainPoolSizeFactor.Init(base.mgr)
+	p.LoadMaxInflightRatio.Init(base.mgr)
 
-	p.MutatePoolSizeFactor = ParamItem{
-		Key:          "queryNode.segcore.mutatePoolSizeFactor",
-		Version:      "3.0.0",
-		DefaultValue: "2",
-		Doc:          "size factor (CPUNum * factor) of the online-write cgo pool for segment insert/delete; isolated from the load/management pool so segment loading cannot starve online writes",
+	p.LoadMaxPendingPlans = ParamItem{
+		Key:          "queryNode.load.scheduler.maxPendingPlans",
+		Version:      "3.1.0",
+		DefaultValue: "-1",
 		Export:       true,
+		Doc:          "Maximum pending physical load plans per QueryNode (-1 for unlimited, or 1 to 65536). Counts metadata fetch, preparation, queued plans and admission until execution starts or cancellation cleanup finishes. Changes apply to new requests without canceling existing plans. Invalid values use -1.",
+		Formatter: func(value string) string {
+			count, err := strconv.Atoi(value)
+			if err != nil || count < -1 || count == 0 || count > 65536 {
+				return "-1"
+			}
+			return value
+		},
 	}
-	p.MutatePoolSizeFactor.Init(base.mgr)
-
-	p.DynamicPoolSizeFactor = ParamItem{
-		Key:          "queryNode.segcore.dynamicPoolSizeFactor",
-		Version:      "3.0.0",
-		DefaultValue: "1",
-		Doc:          "size factor (CPUNum * factor) of the dynamic cgo pool for segment create/release/statistics/index-info",
-		Export:       true,
-	}
-	p.DynamicPoolSizeFactor.Init(base.mgr)
-
-	p.DeletePoolSizeFactor = ParamItem{
-		Key:          "queryNode.segcore.deletePoolSizeFactor",
-		Version:      "3.0.0",
-		DefaultValue: "1",
-		Doc:          "size factor (CPUNum * factor) of the DeleteBatch dispatch pool",
-		Export:       true,
-	}
-	p.DeletePoolSizeFactor.Init(base.mgr)
+	p.LoadMaxPendingPlans.Init(base.mgr)
 
 	p.LoadTransientBudgetBytes = ParamItem{
 		Key:          "queryNode.segcore.load.admission.transientBudgetBytes",
@@ -6467,7 +6502,7 @@ user-task-polling:
 			`field-data and index loaders. Each ` +
 			`window, batch, or stream slice reserves one slot together with its ` +
 			`transient bytes until its temporary data is released after consumption ` +
-			`or finalization. When unset, defaults to ten times the CPU count reported ` +
+			`or finalization. When unset, defaults to 20 times the CPU count reported ` +
 			`by Milvus at initialization with queryNode.segcore.load.asyncReadEnabled ` +
 			`enabled, otherwise 0. Explicit values apply regardless of that switch; ` +
 			`0 disables the slot limit. Async metadata operations also reserve one slot.`,
@@ -6505,6 +6540,32 @@ user-task-polling:
 	}
 	p.LoadFieldDataCellTargetSizeBytes.Init(base.mgr)
 
+	// Preserve the existing disk writer keys as fallbacks during migration.
+	initWriter := func(item *ParamItem, key, legacy, value, doc string) {
+		*item = ParamItem{
+			Key:          localFileIOPrefix + key,
+			FallbackKeys: []string{"common.diskWrite" + legacy},
+			Version:      "2.6.0",
+			DefaultValue: value,
+			Doc:          doc,
+			Export:       false,
+		}
+		item.Init(base.mgr)
+	}
+	initWriter(&p.DiskWriteMode, "writeMode", "Mode", "buffered", "Local file write mode (buffered or direct).")
+	initWriter(&p.DiskWriteBufferSizeKb, "writeBufferSizeKb", "BufferSizeKb", "64",
+		"Per-writer buffer in KiB for buffered and direct writes at all priorities. Clamped to [4, 65536] and rounded up to a multiple of 4 KiB.")
+	initLimit := func(item *ParamItem, key, value, doc string) {
+		initWriter(item, "rateLimiter."+key, "RateLimiter."+key, value, doc)
+	}
+	initLimit(&p.DiskWriteRateLimiterRefillPeriodUs, "refillPeriodUs", "100000", "Refill period in microseconds.")
+	initLimit(&p.DiskWriteRateLimiterAvgKBps, "avgKBps", "262144", "Average write rate in KiB/s.")
+	initLimit(&p.DiskWriteRateLimiterMaxBurstKBps, "maxBurstKBps", "524288", "Burst write rate in KiB/s.")
+	const ratioDoc = "Integer bandwidth multiplier for this priority. Non-positive values disable limiting."
+	initLimit(&p.DiskWriteRateLimiterHighPriorityRatio, "highPriorityRatio", "-1", ratioDoc)
+	initLimit(&p.DiskWriteRateLimiterMiddlePriorityRatio, "middlePriorityRatio", "-1", ratioDoc)
+	initLimit(&p.DiskWriteRateLimiterLowPriorityRatio, "lowPriorityRatio", "-1", ratioDoc)
+
 	p.LoadAsyncReadEnabled = ParamItem{
 		Key:          "queryNode.segcore.load.asyncReadEnabled",
 		Version:      "3.1.0",
@@ -6513,27 +6574,6 @@ user-task-polling:
 		Export:       false,
 	}
 	p.LoadAsyncReadEnabled.Init(base.mgr)
-
-	p.LoadExecutorThreads = ParamItem{
-		Key:          "queryNode.segcore.load.executorThreads",
-		Version:      "3.1.0",
-		DefaultValue: strconv.Itoa(max(1, min(hardware.GetCPUNum(), DefaultThreadPoolMaxThreadsSize))),
-		Doc: `Worker count for the shared QueryNode async-load executor. ` +
-			`Must be a positive integer; defaults to min(CPUNUM, 16). ` +
-			`Independent of admission slots and the legacy load-pool thread coefficients. ` +
-			`The executor is created on first use; updates resize the existing executor.`,
-		Export: false,
-		Formatter: func(v string) string {
-			parsed, err := strconv.ParseInt(v, 10, 32)
-			if err != nil || parsed <= 0 {
-				mlog.Warn(context.TODO(), "queryNode.segcore.load.executorThreads must be a positive int32, using default",
-					mlog.String("configured", v))
-				return p.LoadExecutorThreads.DefaultValue
-			}
-			return v
-		},
-	}
-	p.LoadExecutorThreads.Init(base.mgr)
 
 	p.LoadSequenceQueueEnabled = ParamItem{
 		Key:          "queryNode.segcore.load.useSequenceQueue",
@@ -6629,9 +6669,8 @@ user-task-polling:
 		Key:          "queryNode.exprCache.enabled",
 		FallbackKeys: []string{"enable_expr_cache"},
 		Version:      "3.0.0",
-		DefaultValue: "false",
+		DefaultValue: "true",
 		Doc:          "enable expression result cache",
-		Export:       true,
 	}
 	p.ExprResCacheEnabled.Init(base.mgr)
 
@@ -6680,7 +6719,7 @@ user-task-polling:
 		Key:          "queryNode.exprCache.materialization.maxBytes",
 		Version:      "3.0.0",
 		DefaultValue: "268435456",
-		Doc:          "max transient heap memory for full expression-cache bitmap materializations in memory and disk modes (default 256MB)",
+		Doc:          "max transient heap memory for full expression-cache bitmap materializations in memory and disk modes (default 256MB). When the budget is exhausted, queries still run: the affected results are computed without a materialized (cached) bitmap.",
 		Export:       true,
 	}
 	p.ExprResCacheMaterializationMaxBytes.Init(base.mgr)
@@ -6819,21 +6858,21 @@ user-task-polling:
 	}
 	p.SkipGrowingSegmentBF.Init(base.mgr)
 
-	p.WorkerPoolingSize = ParamItem{
-		Key:          "queryNode.workerPooling.size",
-		Version:      "2.4.7",
-		Doc:          "the size for worker querynode client pool",
-		DefaultValue: "10",
-		Export:       true,
-	}
-	p.WorkerPoolingSize.Init(base.mgr)
-
 	p.PartialResultRequiredDataRatio = ParamItem{
 		Key:          "proxy.partialResultRequiredDataRatio",
 		Version:      "2.6.0",
 		DefaultValue: "1",
-		Doc:          `partial result required data ratio, default to 1 which means disable partial result, otherwise, it will be used as the minimum data ratio for partial result`,
-		Export:       true,
+		Doc: `The minimum data ratio required to return a partial search result instead of failing. The default of
+1 disables partial results: a search fails when the shard distribution is not fully serviceable.
+Any value below 1, including 0, enables partial results. When this value is below 1, searches do not wait
+for the latest streaming data to become visible and read at the current timestamp instead. Coverage is
+checked against the loaded sealed-segment row count in two stages: shard admission requires the channel-wide
+loaded ratio to reach this value, and when segment search subtasks fail or required sealed segments are
+offline or still loading, a partial result is returned if the required segments, after partition filtering
+and pruning, meet the ratio (evaluated per sub-request in hybrid search). A search over growing segments
+only still fails even at 0. Despite the proxy. prefix, this parameter is defined in the QueryNode
+configuration and read by QueryNodes; it is hot-updatable.`,
+		Export: true,
 	}
 	p.PartialResultRequiredDataRatio.Init(base.mgr)
 
@@ -6892,6 +6931,15 @@ user-task-polling:
 	}
 	p.ExternalCollectionSampleRows.Init(base.mgr)
 
+	p.StringJSONMemoryFactor = ParamItem{
+		Key:          "queryNode.stringJSONMemoryFactor",
+		Version:      "3.1.0",
+		DefaultValue: "1",
+		Doc:          "Memory multiplier for non-mmap column groups containing String, VarChar or JSON in regular collections. Applies to QueryCoord autoscaling and QueryNode loading. Set to 2 for the legacy estimate.",
+		Export:       false,
+	}
+	p.StringJSONMemoryFactor.Init(base.mgr)
+
 	p.ExternalCollectionRawDataFactor = ParamItem{
 		Key:          "queryNode.externalCollection.rawDataFactor",
 		Version:      "3.0.0",
@@ -6900,18 +6948,6 @@ user-task-polling:
 		Export:       false,
 	}
 	p.ExternalCollectionRawDataFactor.Init(base.mgr)
-
-	p.QueryViewTransformLogDrainConcurrency = ParamItem{
-		Key:          "queryNode.queryView.transformLogDrainConcurrencyRatio",
-		Version:      "3.1.0",
-		DefaultValue: "0.25",
-		Doc:          "QueryNode-wide TransformLog backlog drain worker count is max(1, floor(CPU count * ratio)). Updates existing worker pools dynamically.",
-		Export:       true,
-		Formatter: func(v string) string {
-			return strconv.Itoa(max(1, int(float64(hardware.GetCPUNum())*getAsFloat(v))))
-		},
-	}
-	p.QueryViewTransformLogDrainConcurrency.Init(base.mgr)
 }
 
 // /////////////////////////////////////////////////////////////////////////////
@@ -7038,17 +7074,31 @@ type dataCoordConfig struct {
 	LevelZeroCompactionForceSelectAll        ParamItem `refreshable:"true"`
 
 	// Garbage Collection
-	EnableGarbageCollection                ParamItem `refreshable:"false"`
-	GCInterval                             ParamItem `refreshable:"false"`
-	PKIndexGCInterval                      ParamItem `refreshable:"false"`
-	PKIndexGCGrace                         ParamItem `refreshable:"false"`
-	PKIndexManifestRetainVersions          ParamItem `refreshable:"false"`
-	PKIndexManifestRetainDuration          ParamItem `refreshable:"false"`
+	EnableGarbageCollection       ParamItem `refreshable:"false"`
+	GCInterval                    ParamItem `refreshable:"false"`
+	PKIndexGCInterval             ParamItem `refreshable:"false"`
+	PKIndexGCGrace                ParamItem `refreshable:"false"`
+	PKIndexManifestRetainVersions ParamItem `refreshable:"false"`
+	PKIndexManifestRetainDuration ParamItem `refreshable:"false"`
+
+	PKIndexCompactionL0Trigger             ParamItem `refreshable:"true"`
+	PKIndexCompactionMinMergeRuns          ParamItem `refreshable:"true"`
+	PKIndexCompactionSizeRatio             ParamItem `refreshable:"true"`
+	PKIndexCompactionSpaceAmpRatio         ParamItem `refreshable:"true"`
+	PKIndexCompactionMaxInputBytes         ParamItem `refreshable:"true"`
+	PKIndexCompactionMaxInputTables        ParamItem `refreshable:"true"`
+	PKIndexCompactionMaxConcurrent         ParamItem `refreshable:"true"`
+	PKIndexCompactionTargetFileSize        ParamItem `refreshable:"true"`
 	GCMissingTolerance                     ParamItem `refreshable:"false"`
 	GCDropTolerance                        ParamItem `refreshable:"false"`
 	GCRemoveConcurrent                     ParamItem `refreshable:"false"`
 	GCScanIntervalInHour                   ParamItem `refreshable:"false"`
 	GCSlowDownCPUUsageThreshold            ParamItem `refreshable:"false"`
+	SnapshotInlineV3MetadataEnabled        ParamItem `refreshable:"true"`
+	SnapshotEnableSmallSnapshotOptimize    ParamItem `refreshable:"true"`
+	SnapshotSmallSnapshotMaxBytes          ParamItem `refreshable:"true"`
+	SnapshotSmallSnapshotMaxTotalBytes     ParamItem `refreshable:"true"`
+	SnapshotMaterializeOnDescribe          ParamItem `refreshable:"true"`
 	SnapshotPendingTimeout                 ParamItem `refreshable:"true"`
 	SnapshotRefIndexLoadInterval           ParamItem `refreshable:"true"`
 	SnapshotRefIndexLoadTimeout            ParamItem `refreshable:"true"`
@@ -7072,6 +7122,7 @@ type dataCoordConfig struct {
 	WithCredential              ParamItem `refreshable:"false"`
 	IndexNodeID                 ParamItem `refreshable:"false"`
 	TaskScheduleInterval        ParamItem `refreshable:"false"`
+	MaxInProgressIndexTasks     ParamItem `refreshable:"true"`
 	TaskRetryBackoffInterval    ParamItem `refreshable:"true"`
 	TaskRetryBackoffMaxInterval ParamItem `refreshable:"true"`
 	TaskSlowThreshold           ParamItem `refreshable:"true"`
@@ -7109,9 +7160,6 @@ type dataCoordConfig struct {
 	ImportMemoryLimitPerSlot        ParamItem `refreshable:"true"`
 	ImportFragmentSizeInMB          ParamItem `refreshable:"true"`
 	FragmentMergeFanIn              ParamItem `refreshable:"true"`
-	ReshardResidentBucketCap        ParamItem `refreshable:"true"`
-	ReshardFlushConcurrency         ParamItem `refreshable:"true"`
-	ReshardMemoryExpansionFactor    ParamItem `refreshable:"true"`
 	MaxSegmentsPerCopyTask          ParamItem `refreshable:"true"`
 	CopySegmentCheckInterval        ParamItem `refreshable:"true"`
 	CopySegmentTaskRetention        ParamItem `refreshable:"true"`
@@ -7129,6 +7177,7 @@ type dataCoordConfig struct {
 
 	ClusteringCompactionSlotUsage        ParamItem `refreshable:"true"`
 	MixCompactionSlotUsage               ParamItem `refreshable:"true"`
+	PKIndexCompactionSlotUsage           ParamItem `refreshable:"false"`
 	L0DeleteCompactionSlotUsage          ParamItem `refreshable:"true"`
 	BumpSchemaVersionCompactionSlotUsage ParamItem `refreshable:"true"`
 	IndexTaskSlotUsage                   ParamItem `refreshable:"true"`
@@ -7138,20 +7187,52 @@ type dataCoordConfig struct {
 
 	// Two-dimensional task pricing (dataCoord.taskResource.*). CPU in cores,
 	// memory as a multiplier of the input size or an absolute size.
-	TaskResourceVectorIndexCPU           ParamItem `refreshable:"true"`
-	TaskResourceAnalyzeCPU               ParamItem `refreshable:"true"`
-	TaskResourceClusteringCompactionCPU  ParamItem `refreshable:"true"`
-	TaskResourceDefaultCPU               ParamItem `refreshable:"true"`
-	TaskResourceIndexMemoryFactor        ParamItem `refreshable:"true"`
-	TaskResourceStatsMemoryFactor        ParamItem `refreshable:"true"`
-	TaskResourceL0CompactionMemoryFactor ParamItem `refreshable:"true"`
-	TaskResourceAnalyzeMemoryFactor      ParamItem `refreshable:"true"`
-	TaskResourceImportMemoryFactor       ParamItem `refreshable:"true"`
-	TaskResourceMinTaskMemory            ParamItem `refreshable:"true"`
-	TaskResourceCopySegmentMemory        ParamItem `refreshable:"true"`
-	TaskResourceExternalRefreshMemory    ParamItem `refreshable:"true"`
+	TaskResourceVectorIndexCPU                  ParamItem `refreshable:"true"`
+	TaskResourceScalarIndexCPU                  ParamItem `refreshable:"true"`
+	TaskResourceAnalyzeCPU                      ParamItem `refreshable:"true"`
+	TaskResourceClusteringCompactionCPU         ParamItem `refreshable:"true"`
+	TaskResourceMixCompactionCPU                ParamItem `refreshable:"true"`
+	TaskResourceL0CompactionCPU                 ParamItem `refreshable:"true"`
+	TaskResourceStatsCPU                        ParamItem `refreshable:"true"`
+	TaskResourceTextStatsCPU                    ParamItem `refreshable:"true"`
+	TaskResourceJSONKeyStatsCPU                 ParamItem `refreshable:"true"`
+	TaskResourceSortCPU                         ParamItem `refreshable:"true"`
+	TaskResourcePreImportV2CPU                  ParamItem `refreshable:"true"`
+	TaskResourceImportV2CPU                     ParamItem `refreshable:"true"`
+	TaskResourcePreImportV3CPU                  ParamItem `refreshable:"true"`
+	TaskResourcePreImportV3MetadataCPU          ParamItem `refreshable:"true"`
+	TaskResourceReshardCPU                      ParamItem `refreshable:"true"`
+	TaskResourceImportV3CPU                     ParamItem `refreshable:"true"`
+	TaskResourceExternalRefreshCPU              ParamItem `refreshable:"true"`
+	TaskResourceDefaultCPU                      ParamItem `refreshable:"true"`
+	TaskResourceIndexMemoryFactor               ParamItem `refreshable:"true"`
+	TaskResourceScalarIndexMemoryFactor         ParamItem `refreshable:"true"`
+	TaskResourceFMIndexMemoryFactor             ParamItem `refreshable:"true"`
+	TaskResourceStatsMemoryFactor               ParamItem `refreshable:"true"`
+	TaskResourceTextStatsMemoryFactor           ParamItem `refreshable:"true"`
+	TaskResourceJSONKeyStatsMemoryFactor        ParamItem `refreshable:"true"`
+	TaskResourceSortMemoryFactor                ParamItem `refreshable:"true"`
+	TaskResourceMergeSortMemoryFactor           ParamItem `refreshable:"true"`
+	TaskResourceMergeSplitMemoryFactor          ParamItem `refreshable:"true"`
+	TaskResourceBumpSchemaVersionMemoryFactor   ParamItem `refreshable:"true"`
+	TaskResourceL0CompactionMemoryFactor        ParamItem `refreshable:"true"`
+	TaskResourceScalarClusteringMemoryFactor    ParamItem `refreshable:"true"`
+	TaskResourceVectorClusteringMemoryFactor    ParamItem `refreshable:"true"`
+	TaskResourceAnalyzeMemoryFactor             ParamItem `refreshable:"true"`
+	TaskResourcePreImportV2MemoryFactor         ParamItem `refreshable:"true"`
+	TaskResourceImportV2MemoryFactor            ParamItem `refreshable:"true"`
+	TaskResourcePreImportV3MemoryFactor         ParamItem `refreshable:"true"`
+	TaskResourcePreImportV3MetadataMemoryFactor ParamItem `refreshable:"true"`
+	TaskResourceReshardMemoryFactor             ParamItem `refreshable:"true"`
+	TaskResourceImportV3MemoryFactor            ParamItem `refreshable:"true"`
+	TaskResourceCopySegmentMemoryFactor         ParamItem `refreshable:"true"`
+	TaskResourceExternalRefreshMemoryFactor     ParamItem `refreshable:"true"`
+	TaskResourceMinTaskMemory                   ParamItem `refreshable:"true"`
+	TaskResourceCopySegmentMemory               ParamItem `refreshable:"true"`
+	TaskResourceExternalRefreshMemory           ParamItem `refreshable:"true"`
 
-	EnableSortCompaction       ParamItem `refreshable:"true"`
+	EnableSortCompaction       ParamItem `refreshable:"true"` // deprecated: PK-lookup readiness is governed by SegmentPKReadyPolicy
+	SegmentPKReadyPolicy       ParamItem `refreshable:"true"`
 	TaskCheckInterval          ParamItem `refreshable:"true"`
 	SortCompactionTriggerCount ParamItem `refreshable:"true"`
 	StatsTaskPendingLimit      ParamItem `refreshable:"true"`
@@ -7351,8 +7432,14 @@ exceeds this threshold, the earliest growing segments will be sealed.`,
 		Key:          "dataCoord.dataview.forceAllIndexReady",
 		Version:      "2.6.2",
 		DefaultValue: "true",
-		Doc:          `If set to true, Milvus will wait all indices ready before the segment appears in indexed dataview.`,
-		Export:       false,
+		Doc: `Whether to wait for all indexes on a segment to be ready before the segment appears in the indexed data view.
+When true, both the vector and the scalar indexes of a segment must finish building before it enters the
+indexed data view. When false, only the indexes on vector fields are required. Even when true, a segment
+whose row count is below indexCoord.segment.minSegmentNumRowsToEnableIndex (default 1024) is exempt: it may
+enter the indexed data view and serve queries without its indexes finished. A collection without vector
+fields falls back to requiring every scalar index on the collection to be finished. This parameter is not
+exported to the default configuration file.`,
+		Export: false,
 	}
 	p.DVForceAllIndexReady.Init(base.mgr)
 
@@ -7645,7 +7732,7 @@ segments while automatic compaction is disabled. 0 or a negative value means unl
 		Key:          "dataCoord.compaction.storageVersion.enabled",
 		Version:      "2.6.10",
 		DefaultValue: "true",
-		Doc:          "Enable storage version compaction",
+		Doc:          `Whether compaction can rewrite eligible existing data to the current storage version. This parameter is refreshable.`,
 		Export:       false,
 	}
 	p.StorageVersionCompactionEnabled.Init(base.mgr)
@@ -7934,20 +8021,10 @@ Migrated indexes remain readable when backfill is disabled. Historical local art
 	p.MultiScalarIndexEnable = ParamItem{
 		Key:          "dataCoord.index.multiScalarIndex.enable",
 		Version:      "3.1.0",
-		DefaultValue: "auto",
+		DefaultValue: "false",
 		Export:       true,
 		PanicIfEmpty: false,
-		Doc: "Whether one scalar field may carry several indexes. " +
-			"auto: enable once all registered online components reach 3.1.0 and the stability window elapses; " +
-			"false: disable outright; " +
-			"true: force enable and bypass the software-version gate (a QueryNode without multi-scalar load support asserts while loading a segment whose load config carries two indexes on one field).",
-		VersionGateSwitcher: &VersionGateSwitcher{
-			EnableAutoSwitchValue: "auto",
-			PreSwitchValue:        "false",
-			GateVersion:           "3.1.0",
-			TargetValue:           "true",
-			SwitchDelay:           time.Minute,
-		},
+		Doc:          "Whether one scalar field may carry several indexes.",
 	}
 	p.MultiScalarIndexEnable.Init(base.mgr)
 
@@ -8153,6 +8230,78 @@ Migrated indexes remain readable when backfill is disabled. Historical local art
 	}
 	p.PKIndexManifestRetainDuration.Init(base.mgr)
 
+	p.PKIndexCompactionL0Trigger = ParamItem{
+		Key:          "dataCoord.pkindex.compaction.l0Trigger",
+		Version:      "3.1.0-beta",
+		DefaultValue: "4",
+		Doc:          "Number of flushed (L0) tables of a vchannel that triggers their merge into a run.",
+		Export:       true,
+	}
+	p.PKIndexCompactionL0Trigger.Init(base.mgr)
+
+	p.PKIndexCompactionMinMergeRuns = ParamItem{
+		Key:          "dataCoord.pkindex.compaction.minMergeRuns",
+		Version:      "3.1.0-beta",
+		DefaultValue: "4",
+		Doc:          "Minimum number of consecutive runs of similar size that merge into one run.",
+		Export:       true,
+	}
+	p.PKIndexCompactionMinMergeRuns.Init(base.mgr)
+
+	p.PKIndexCompactionSizeRatio = ParamItem{
+		Key:          "dataCoord.pkindex.compaction.sizeRatio",
+		Version:      "3.1.0-beta",
+		DefaultValue: "4.0",
+		Doc:          "Runs merge together only when the largest is at most this many times the smallest.",
+		Export:       true,
+	}
+	p.PKIndexCompactionSizeRatio.Init(base.mgr)
+
+	p.PKIndexCompactionSpaceAmpRatio = ParamItem{
+		Key:          "dataCoord.pkindex.compaction.spaceAmpRatio",
+		Version:      "3.1.0-beta",
+		DefaultValue: "1.0",
+		Doc:          "All tables merge into one run when the bytes outside the oldest run reach this many times the oldest run.",
+		Export:       true,
+	}
+	p.PKIndexCompactionSpaceAmpRatio.Init(base.mgr)
+
+	p.PKIndexCompactionMaxInputBytes = ParamItem{
+		Key:          "dataCoord.pkindex.compaction.maxInputBytes",
+		Version:      "3.1.0-beta",
+		DefaultValue: "8589934592",
+		Doc:          "Maximum input bytes of one compaction of a flushed-table merge or a size-tiered merge, unit: byte.",
+		Export:       true,
+	}
+	p.PKIndexCompactionMaxInputBytes.Init(base.mgr)
+
+	p.PKIndexCompactionMaxInputTables = ParamItem{
+		Key:          "dataCoord.pkindex.compaction.maxInputTables",
+		Version:      "3.1.0-beta",
+		DefaultValue: "64",
+		Doc:          "Maximum number of flushed tables in one compaction.",
+		Export:       true,
+	}
+	p.PKIndexCompactionMaxInputTables.Init(base.mgr)
+
+	p.PKIndexCompactionMaxConcurrent = ParamItem{
+		Key:          "dataCoord.pkindex.compaction.maxConcurrent",
+		Version:      "3.1.0-beta",
+		DefaultValue: "16",
+		Doc:          "Maximum number of compaction tasks in flight across all vchannels.",
+		Export:       true,
+	}
+	p.PKIndexCompactionMaxConcurrent.Init(base.mgr)
+
+	p.PKIndexCompactionTargetFileSize = ParamItem{
+		Key:          "dataCoord.pkindex.compaction.targetFileSize",
+		Version:      "3.1.0-beta",
+		DefaultValue: "134217728",
+		Doc:          "An output table is closed when its entries reach this many bytes, unit: byte. Positive values below 1 MiB are raised to 1 MiB.",
+		Export:       true,
+	}
+	p.PKIndexCompactionTargetFileSize.Init(base.mgr)
+
 	p.GCScanIntervalInHour = ParamItem{
 		Key:          "dataCoord.gc.scanInterval",
 		Version:      "2.4.0",
@@ -8205,6 +8354,65 @@ Migrated indexes remain readable when backfill is disabled. Historical local art
 		Export: false,
 	}
 	p.GCRemoveConcurrent.Init(base.mgr)
+
+	p.SnapshotInlineV3MetadataEnabled = ParamItem{
+		Key:          "dataCoord.snapshot.inlineV3MetadataEnabled",
+		Version:      "3.1.0",
+		DefaultValue: "false",
+		Doc:          "Inline eligible StorageV3 segment metadata in snapshot metadata.json when dataCoord.index.writeSegmentIndexToManifest is enabled. Enable only after upgrading all snapshot readers.",
+		Export:       true,
+	}
+	p.SnapshotInlineV3MetadataEnabled.Init(base.mgr)
+
+	p.SnapshotEnableSmallSnapshotOptimize = ParamItem{
+		Key:          "dataCoord.snapshot.enableSmallSnapshotOptimize",
+		Version:      "3.1.0",
+		DefaultValue: "false",
+		Doc:          "Store eligible small snapshot metadata payloads in MetaKV instead of object storage. Enable only after all DataCoord nodes support MetaKV snapshot reads.",
+		Export:       true,
+	}
+	p.SnapshotEnableSmallSnapshotOptimize.Init(base.mgr)
+
+	p.SnapshotSmallSnapshotMaxBytes = ParamItem{
+		Key:          "dataCoord.snapshot.smallSnapshotMaxBytes",
+		Version:      "3.1.0",
+		DefaultValue: "524288",
+		Doc:          "Maximum serialized snapshot payload size, in bytes, eligible for MetaKV storage. Defaults to 512 KiB.",
+		Formatter: func(value string) string {
+			parsed, err := strconv.ParseInt(value, 10, 64)
+			if err != nil || parsed < 0 {
+				return "524288"
+			}
+			return strconv.FormatInt(parsed, 10)
+		},
+		Export: true,
+	}
+	p.SnapshotSmallSnapshotMaxBytes.Init(base.mgr)
+
+	p.SnapshotSmallSnapshotMaxTotalBytes = ParamItem{
+		Key:          "dataCoord.snapshot.smallSnapshotMaxTotalBytes",
+		Version:      "3.1.0",
+		DefaultValue: "0",
+		Doc:          "Logical byte budget for MetaKV snapshot payloads. Zero means unlimited; negative, invalid, or overflowing values are treated as zero.",
+		Formatter: func(value string) string {
+			parsed, err := strconv.ParseInt(value, 10, 64)
+			if err != nil || parsed < 0 {
+				return "0"
+			}
+			return strconv.FormatInt(parsed, 10)
+		},
+		Export: true,
+	}
+	p.SnapshotSmallSnapshotMaxTotalBytes.Init(base.mgr)
+
+	p.SnapshotMaterializeOnDescribe = ParamItem{
+		Key:          "dataCoord.snapshot.materializeOnDescribe",
+		Version:      "3.1.0",
+		DefaultValue: "false",
+		Doc:          "Publish a read-only object-storage copy when DescribeSnapshot requests a materialized location while keeping MetaKV authoritative.",
+		Export:       true,
+	}
+	p.SnapshotMaterializeOnDescribe.Init(base.mgr)
 
 	p.SnapshotPendingTimeout = ParamItem{
 		Key:          "dataCoord.snapshot.pendingTimeout",
@@ -8450,6 +8658,7 @@ Migrated indexes remain readable when backfill is disabled. Historical local art
 		Version:      "2.0.0",
 		DefaultValue: "false",
 		Export:       true,
+		Doc:          `Whether the coordinator binds directly to a fixed worker node by address and server ID instead of discovering workers through session registration. When true, worker session events are ignored.`,
 	}
 	p.BindIndexNodeMode.Init(base.mgr)
 
@@ -8459,6 +8668,7 @@ Migrated indexes remain readable when backfill is disabled. Historical local art
 		DefaultValue: "localhost:22930",
 		Export:       true,
 		Sensitivity:  Sensitive,
+		Doc:          `Address of the worker node to bind to when indexCoord.bindIndexNodeMode.enable is true.`,
 	}
 	p.IndexNodeAddress.Init(base.mgr)
 
@@ -8468,6 +8678,7 @@ Migrated indexes remain readable when backfill is disabled. Historical local art
 		DefaultValue: "false",
 		Export:       true,
 		Sensitivity:  Sensitive,
+		Doc:          `Whether the client created for the bound worker node uses credentials when indexCoord.bindIndexNodeMode.enable is true.`,
 	}
 	p.WithCredential.Init(base.mgr)
 
@@ -8476,6 +8687,7 @@ Migrated indexes remain readable when backfill is disabled. Historical local art
 		Version:      "2.0.0",
 		DefaultValue: "0",
 		Export:       true,
+		Doc:          `Server ID of the worker node to bind to when indexCoord.bindIndexNodeMode.enable is true.`,
 	}
 	p.IndexNodeID.Init(base.mgr)
 	p.TaskScheduleInterval = ParamItem{
@@ -8484,6 +8696,15 @@ Migrated indexes remain readable when backfill is disabled. Historical local art
 		DefaultValue: "100",
 	}
 	p.TaskScheduleInterval.Init(base.mgr)
+
+	p.MaxInProgressIndexTasks = ParamItem{
+		Key:          "dataCoord.scheduler.maxInProgressIndexTasks",
+		Version:      "3.1.0",
+		DefaultValue: "0",
+		Doc:          "Maximum number of InProgress index builds and in-flight dispatch reservations tracked by MixCoord. Non-positive values disable the limit. Lowering it does not cancel running builds.",
+		Export:       true,
+	}
+	p.MaxInProgressIndexTasks.Init(base.mgr)
 
 	p.TaskRetryBackoffInterval = ParamItem{
 		Key:          "dataCoord.taskRetryBackoffInterval",
@@ -8843,7 +9064,7 @@ raise this for files written with small row groups, many columns, or untruncated
 	p.ImportMemoryLimitPerSlot = ParamItem{
 		Key:          "dataCoord.import.memoryLimitPerSlot",
 		Version:      "2.5.15",
-		Doc:          "The memory limit (in MB) of buffer size per slot for pre-import/import task.",
+		Doc:          "Memory per legacy slot in MiB for snapshot and L0 pre-import/import tasks.",
 		DefaultValue: "160",
 		PanicIfEmpty: false,
 		Export:       true,
@@ -8857,7 +9078,7 @@ raise this for files written with small row groups, many columns, or untruncated
 	p.ImportFragmentSizeInMB = ParamItem{
 		Key:          "dataCoord.import.fragmentSizeInMB",
 		Version:      "3.0.0",
-		Doc:          "Target logical size in MiB for one sorted ImportTaskV3 fragment.",
+		Doc:          "Target size in MiB for sorted Import V3 fragments.",
 		DefaultValue: "128",
 		PanicIfEmpty: false,
 		Export:       true,
@@ -8880,58 +9101,10 @@ raise this for files written with small row groups, many columns, or untruncated
 		panic("dataCoord.import.fragmentMergeFanIn must be in [2, 1024]")
 	}
 
-	p.ReshardResidentBucketCap = ParamItem{
-		Key:          "dataCoord.import.reshardResidentBucketCap",
-		Version:      "3.0.0",
-		Doc:          "Number of (vchannel, partition) buckets whose full in-flight working set (cap x fragmentSizeInMB) the ImportTaskV3 reshard slot estimate keeps memory-resident as a ceiling, so a job with at most this many buckets can reshard without local spill on an idle node. Beyond the cap the task keeps the SAME whole-task resident budget (cap x fragmentSizeInMB) and, when the total in-memory bytes exceed it, spills the largest bucket first into the DataNode's shared spill log, so a skewed partition hash spends the spill on the hot buckets while cold buckets stay resident. The DataNode's dynamic memory probe may still spill below this ceiling when the real process memory is tight. The cap also bounds per-task slot demand so the task stays schedulable on small nodes.",
-		DefaultValue: "16",
-		PanicIfEmpty: false,
-		Export:       true,
-	}
-	p.ReshardResidentBucketCap.Init(base.mgr)
-	if cap := p.ReshardResidentBucketCap.GetAsInt64(); cap < 1 {
-		panic("dataCoord.import.reshardResidentBucketCap must be at least 1")
-	}
-
-	p.ReshardFlushConcurrency = ParamItem{
-		Key:     "dataCoord.import.reshardFlushConcurrency",
-		Version: "3.0.0",
-		Doc: "Number of fragment writes one ImportTaskV3 reshard task keeps detached and in flight. " +
-			"A full bucket's sort/encode/upload runs on its own goroutine so it overlaps reading and hashing " +
-			"the next batches instead of stalling them. Every detached write holds its fragment input plus one " +
-			"sort copy, so the reshard slot estimate charges this many of them: raising it trades node task " +
-			"concurrency for per-task latency.",
-		DefaultValue: "2",
-		PanicIfEmpty: false,
-		Export:       true,
-	}
-	p.ReshardFlushConcurrency.Init(base.mgr)
-	if concurrency := p.ReshardFlushConcurrency.GetAsInt64(); concurrency < 1 {
-		panic("dataCoord.import.reshardFlushConcurrency must be at least 1")
-	}
-
-	p.ReshardMemoryExpansionFactor = ParamItem{
-		Key:     "dataCoord.import.reshardMemoryExpansionFactor",
-		Version: "3.0.0",
-		Doc: "Expansion factor applied to an ImportTaskV3 reshard task's whole per-task heap " +
-			"footprint when estimating its memory charge: WorkingSet charges factor x (fixed IO + " +
-			"pipeline + resident buckets + detached fragment inputs + their structural overhead + one " +
-			"sort copy per detached write). It covers the Go runtime headroom and the other growth " +
-			"between the source/flush boundaries the run returns memory at. Must be at least 1.",
-		DefaultValue: "1.65",
-		PanicIfEmpty: false,
-		Export:       true,
-	}
-	p.ReshardMemoryExpansionFactor.Init(base.mgr)
-	if factor := p.ReshardMemoryExpansionFactor.GetAsFloat(); factor < 1 {
-		panic("dataCoord.import.reshardMemoryExpansionFactor must be at least 1")
-	}
-
 	p.MaxSegmentsPerCopyTask = ParamItem{
 		Key:          "dataCoord.import.maxSegmentsPerCopyTask",
 		Version:      "2.5.0",
 		Doc:          "Maximum segments per snapshot export or restore copy task, including TEXT snapshots; must be positive.",
-		DefaultValue: "100",
 		PanicIfEmpty: false,
 		Export:       true,
 	}
@@ -9094,6 +9267,15 @@ re-ingesting. A job that timed out before applying carries 0 and left the collec
 	}
 	p.MixCompactionSlotUsage.Init(base.mgr)
 
+	p.PKIndexCompactionSlotUsage = ParamItem{
+		Key:          "dataCoord.slot.pkindexCompactionUsage",
+		Version:      "3.1.0-beta",
+		DefaultValue: "4",
+		Doc:          "The slot usage of a primary key index compaction task.",
+		Export:       true,
+	}
+	p.PKIndexCompactionSlotUsage.Init(base.mgr)
+
 	p.L0DeleteCompactionSlotUsage = ParamItem{
 		Key:          "dataCoord.slot.l0DeleteCompactionUsage",
 		Version:      "2.4.6",
@@ -9168,92 +9350,82 @@ re-ingesting. A job that timed out before applying carries 0 and left the collec
 	}
 	p.AnalyzeTaskSlotUsage.Init(base.mgr)
 
-	p.TaskResourceVectorIndexCPU = ParamItem{
-		Key:          "dataCoord.taskResource.vectorIndexCPU",
-		Version:      "3.0.1",
-		DefaultValue: "8",
-		Doc:          "cpu cores a vector index build task is expected to use; used by DataCoord to place tasks across DataNodes",
-		Export:       false,
+	initCPU := func(item *ParamItem, key, cores, task string) {
+		*item = ParamItem{
+			Key:          "dataCoord.taskResource." + key,
+			Version:      "3.0.1",
+			DefaultValue: cores,
+			Doc:          task + " CPU request in cores for DataCoord placement.",
+			Export:       false,
+		}
+		item.Init(base.mgr)
 	}
-	p.TaskResourceVectorIndexCPU.Init(base.mgr)
+	initCPU(&p.TaskResourceVectorIndexCPU, "vectorIndexCPU", "8", "Vector index build")
+	initCPU(&p.TaskResourceScalarIndexCPU, "scalarIndexCPU", "4", "Scalar or FM index build")
+	initCPU(&p.TaskResourceAnalyzeCPU, "analyzeCPU", "8", "Analyze")
+	initCPU(&p.TaskResourceClusteringCompactionCPU, "clusteringCompactionCPU", "8", "Clustering compaction")
+	initCPU(&p.TaskResourceMixCompactionCPU, "mixCompactionCPU", "4", "Mix compaction or schema version bump")
+	initCPU(&p.TaskResourceL0CompactionCPU, "l0CompactionCPU", "2", "L0 compaction")
+	initCPU(&p.TaskResourceStatsCPU, "statsCPU", "8", "BM25 statistics")
+	initCPU(&p.TaskResourceTextStatsCPU, "textStatsCPU", "2", "Standalone text statistics")
+	initCPU(&p.TaskResourceJSONKeyStatsCPU, "jsonKeyStatsCPU", "8", "Standalone JSON key statistics")
+	initCPU(&p.TaskResourceSortCPU, "sortCPU", "4", "Segment sort, including inline dictionaries")
+	initCPU(&p.TaskResourcePreImportV2CPU, "preImportV2CPU", "4", "PreImport V2 scan")
+	initCPU(&p.TaskResourceImportV2CPU, "importV2CPU", "8", "Import V2")
+	initCPU(&p.TaskResourcePreImportV3CPU, "preImportV3CPU", "2", "PreImport V3 scan")
+	initCPU(&p.TaskResourcePreImportV3MetadataCPU, "preImportV3MetadataCPU", "1", "PreImport V3 metadata read")
+	initCPU(&p.TaskResourceReshardCPU, "reshardCPU", "8", "Reshard")
+	initCPU(&p.TaskResourceImportV3CPU, "importV3CPU", "1", "Import V3 fragment merge")
+	initCPU(&p.TaskResourceExternalRefreshCPU, "externalRefreshCPU", "1", "External collection refresh")
+	initCPU(&p.TaskResourceDefaultCPU, "defaultCPU", "1", "Segment copy and fallback tasks")
 
-	p.TaskResourceAnalyzeCPU = ParamItem{
-		Key:          "dataCoord.taskResource.analyzeCPU",
-		Version:      "3.0.1",
-		DefaultValue: "8",
-		Doc:          "cpu cores an analyze task is expected to use",
-		Export:       false,
+	// These multipliers price admission only. DataNode sizes I/O from the
+	// unscaled basis carried in the request, even when the factor changes.
+	initMemoryFactor := func(item *ParamItem, key, fallback, doc string) {
+		*item = ParamItem{
+			Key:          "dataCoord.taskResource." + key,
+			Version:      "3.0.1",
+			DefaultValue: fallback,
+			Doc:          doc + " memory multiplier for task admission.",
+			Export:       true,
+			Formatter: func(value string) string {
+				factor, err := strconv.ParseFloat(value, 64)
+				if err != nil || factor <= 0 || math.IsNaN(factor) || math.IsInf(factor, 0) {
+					return fallback
+				}
+				return value
+			},
+		}
+		item.Init(base.mgr)
 	}
-	p.TaskResourceAnalyzeCPU.Init(base.mgr)
-
-	p.TaskResourceClusteringCompactionCPU = ParamItem{
-		Key:          "dataCoord.taskResource.clusteringCompactionCPU",
-		Version:      "3.0.1",
-		DefaultValue: "8",
-		Doc:          "cpu cores a clustering compaction task is expected to use",
-		Export:       false,
-	}
-	p.TaskResourceClusteringCompactionCPU.Init(base.mgr)
-
-	p.TaskResourceDefaultCPU = ParamItem{
-		Key:          "dataCoord.taskResource.defaultCPU",
-		Version:      "3.0.1",
-		DefaultValue: "1",
-		Doc:          "cpu cores every other task type (scalar index, stats, mix/l0/sort compaction, import, copy segment, external refresh) is expected to use",
-		Export:       false,
-	}
-	p.TaskResourceDefaultCPU.Init(base.mgr)
-
-	p.TaskResourceIndexMemoryFactor = ParamItem{
-		Key:          "dataCoord.taskResource.indexMemoryFactor",
-		Version:      "3.0.1",
-		DefaultValue: "2",
-		Doc:          "memory of an index build task = indexed field size * this factor",
-		Export:       false,
-	}
-	p.TaskResourceIndexMemoryFactor.Init(base.mgr)
-
-	p.TaskResourceStatsMemoryFactor = ParamItem{
-		Key:          "dataCoord.taskResource.statsMemoryFactor",
-		Version:      "3.0.1",
-		DefaultValue: "2",
-		Doc:          "memory of a stats task (text match, bm25, json key index) = size of the fields it indexes * this factor; of a sort compaction = segment size * this factor",
-		Export:       false,
-	}
-	p.TaskResourceStatsMemoryFactor.Init(base.mgr)
-
-	p.TaskResourceL0CompactionMemoryFactor = ParamItem{
-		Key:          "dataCoord.taskResource.l0CompactionMemoryFactor",
-		Version:      "3.0.1",
-		DefaultValue: "2",
-		Doc:          "memory of an l0 compaction task = total delta log size of its input segments * this factor + the stats log size of the target segments the deletes are applied to",
-		Export:       false,
-	}
-	p.TaskResourceL0CompactionMemoryFactor.Init(base.mgr)
-
-	p.TaskResourceAnalyzeMemoryFactor = ParamItem{
-		Key:          "dataCoord.taskResource.analyzeMemoryFactor",
-		Version:      "3.0.1",
-		DefaultValue: "2",
-		Doc:          "memory of an analyze task = size of the clustering-key field in its input segments * this factor",
-		Export:       false,
-	}
-	p.TaskResourceAnalyzeMemoryFactor.Init(base.mgr)
-
-	p.TaskResourceImportMemoryFactor = ParamItem{
-		Key:          "dataCoord.taskResource.importMemoryFactor",
-		Version:      "3.0.1",
-		DefaultValue: "2",
-		Doc:          "memory of an import task = files * per-file read buffer * this factor; the factor covers the batch that is being serialized and uploaded while the next one is read",
-		Export:       false,
-	}
-	p.TaskResourceImportMemoryFactor.Init(base.mgr)
+	initMemoryFactor(&p.TaskResourceIndexMemoryFactor, "indexMemoryFactor", "2", "Vector index field size")
+	initMemoryFactor(&p.TaskResourceScalarIndexMemoryFactor, "scalarIndexMemoryFactor", "2", "Scalar index field size")
+	initMemoryFactor(&p.TaskResourceFMIndexMemoryFactor, "fmIndexMemoryFactor", "1", "FM index modeled peak")
+	initMemoryFactor(&p.TaskResourceStatsMemoryFactor, "statsMemoryFactor", "2", "BM25 statistics input")
+	initMemoryFactor(&p.TaskResourceTextStatsMemoryFactor, "textStatsMemoryFactor", "2", "Standalone text statistics input (512 MiB minimum before scaling)")
+	initMemoryFactor(&p.TaskResourceJSONKeyStatsMemoryFactor, "jsonKeyStatsMemoryFactor", "2", "Standalone JSON key statistics input (512 MiB minimum before scaling)")
+	initMemoryFactor(&p.TaskResourceSortMemoryFactor, "sortMemoryFactor", "2", "Whole-segment sorting, including inline dictionaries")
+	initMemoryFactor(&p.TaskResourceMergeSortMemoryFactor, "mergeSortMemoryFactor", "2", "Sorted merge")
+	initMemoryFactor(&p.TaskResourceMergeSplitMemoryFactor, "mergeSplitMemoryFactor", "2", "Merge split")
+	initMemoryFactor(&p.TaskResourceBumpSchemaVersionMemoryFactor, "bumpSchemaVersionMemoryFactor", "2", "Schema append or rewrite")
+	initMemoryFactor(&p.TaskResourceL0CompactionMemoryFactor, "l0CompactionMemoryFactor", "2", "L0 deltas and target filters")
+	initMemoryFactor(&p.TaskResourceScalarClusteringMemoryFactor, "scalarClusteringMemoryFactor", "2", "Scalar clustering over the full input")
+	initMemoryFactor(&p.TaskResourceVectorClusteringMemoryFactor, "vectorClusteringMemoryFactor", "2", "Vector clustering")
+	initMemoryFactor(&p.TaskResourceAnalyzeMemoryFactor, "analyzeMemoryFactor", "2", "Analyze training input")
+	initMemoryFactor(&p.TaskResourcePreImportV2MemoryFactor, "preImportV2MemoryFactor", "2", "PreImport V2 scan")
+	initMemoryFactor(&p.TaskResourceImportV2MemoryFactor, "importV2MemoryFactor", "3", "Import V2")
+	initMemoryFactor(&p.TaskResourcePreImportV3MemoryFactor, "preImportV3MemoryFactor", "2", "PreImport V3 scan")
+	initMemoryFactor(&p.TaskResourcePreImportV3MetadataMemoryFactor, "preImportV3MetadataMemoryFactor", "2", "PreImport V3 Parquet footer")
+	initMemoryFactor(&p.TaskResourceReshardMemoryFactor, "reshardMemoryFactor", "3", "Reshard")
+	initMemoryFactor(&p.TaskResourceImportV3MemoryFactor, "importV3MemoryFactor", "2", "Import V3 fragment merge")
+	initMemoryFactor(&p.TaskResourceCopySegmentMemoryFactor, "copySegmentMemoryFactor", "1", "Segment copy reservation")
+	initMemoryFactor(&p.TaskResourceExternalRefreshMemoryFactor, "externalRefreshMemoryFactor", "1", "External refresh reservation")
 
 	p.TaskResourceMinTaskMemory = ParamItem{
 		Key:          "dataCoord.taskResource.minTaskMemory",
 		Version:      "3.0.1",
 		DefaultValue: "64m",
-		Doc:          "lower bound of the memory estimate of any task, so that no task is ever placed as if it were free",
+		Doc:          "Minimum working set before admission multipliers and before splitting reads across rounds and streams. Fixed estimates use this as a task minimum. Write buffers use the original task size.",
 		Export:       false,
 	}
 	p.TaskResourceMinTaskMemory.Init(base.mgr)
@@ -9279,7 +9451,7 @@ re-ingesting. A job that timed out before applying carries 0 and left the collec
 	p.EnableSortCompaction = ParamItem{
 		Key:          "dataCoord.sortCompaction.enable",
 		Version:      "2.5.0",
-		Doc:          "enable sort compaction",
+		Doc:          "enable sort compaction (deprecated: PK-lookup readiness is governed by dataCoord.segmentPKReadyPolicy; this switch now only feeds the auto fallback and sort-compaction scheduling)",
 		FallbackKeys: []string{"dataCoord.statsTask.enable"},
 		DefaultValue: "true",
 		PanicIfEmpty: false,
@@ -9287,6 +9459,22 @@ re-ingesting. A job that timed out before applying carries 0 and left the collec
 		Forbidden:    true,
 	}
 	p.EnableSortCompaction.Init(base.mgr)
+
+	p.SegmentPKReadyPolicy = ParamItem{
+		Key:     "dataCoord.segmentPKReadyPolicy",
+		Version: "3.1.0",
+		Doc: `PK lookup scheduling and readiness for sealed segments.
+auto (default) uses either when sort compaction is enabled and none otherwise.
+either builds STL_SORT for eligible unsorted L1 segments and accepts existing sorted segments.
+pk_indexed requires a persisted lookup even on eligible sorted segments.
+Both lookup policies use physical ordering for unsupported schemas such as namespace collections.
+sorted requires physical ordering and uses the existing sort scheduler.
+none disables the PK readiness gate and keeps existing sort scheduling.`,
+		DefaultValue: "auto",
+		PanicIfEmpty: false,
+		Export:       true,
+	}
+	p.SegmentPKReadyPolicy.Init(base.mgr)
 
 	p.TaskCheckInterval = ParamItem{
 		Key:          "dataCoord.taskCheckInterval",
@@ -9400,6 +9588,10 @@ re-ingesting. A job that timed out before applying carries 0 and left the collec
 // /////////////////////////////////////////////////////////////////////////////
 // --- datanode ---
 type dataNodeConfig struct {
+	PKIndexCompactionTerminalTaskTTL ParamItem `refreshable:"false"`
+	PKIndexCompactionParallelism     ParamItem `refreshable:"false"`
+	PKIndexCompactionDiskMargin      ParamItem `refreshable:"false"`
+
 	FlowGraphMaxQueueLength           ParamItem `refreshable:"false"`
 	FlowGraphMaxParallelism           ParamItem `refreshable:"false"`
 	MaxParallelSyncTaskNum            ParamItem `refreshable:"false"`
@@ -9443,9 +9635,7 @@ type dataNodeConfig struct {
 	// import
 	ImportConcurrencyPerCPUCore       ParamItem `refreshable:"true"`
 	MaxImportFileSizeInGB             ParamItem `refreshable:"true"`
-	ImportBaseBufferSize              ParamItem `refreshable:"true"`
 	ImportDeleteBufferSize            ParamItem `refreshable:"true"`
-	ReshardSpillMaxStreams            ParamItem `refreshable:"false"`
 	ImportMemoryLimitPercentage       ParamItem `refreshable:"true"`
 	ImportMaxWriteRetryAttempts       ParamItem `refreshable:"true"`
 	ImportWriteRetryInitialInterval   ParamItem `refreshable:"true"`
@@ -9454,13 +9644,10 @@ type dataNodeConfig struct {
 	SnapshotCopyConcurrencyPerCPUCore ParamItem `refreshable:"false"`
 
 	// Compaction
-	L0BatchMemoryRatio        ParamItem `refreshable:"true"`
-	L0CompactionMaxBatchSize  ParamItem `refreshable:"true"`
 	UseMergeSort              ParamItem `refreshable:"true"`
 	MaxSegmentMergeSort       ParamItem `refreshable:"true"`
 	MaxCompactionConcurrency  ParamItem `refreshable:"true"`
 	SortReadConcurrency       ParamItem `refreshable:"true"`
-	SortReadBufferSize        ParamItem `refreshable:"true"`
 	LOBHoleRatioThreshold     ParamItem `refreshable:"true"`
 	EnableDeferredBloomFilter ParamItem `refreshable:"true"`
 
@@ -9475,8 +9662,7 @@ type dataNodeConfig struct {
 	SlotCap ParamItem `refreshable:"true"`
 
 	// clustering compaction
-	ClusteringCompactionMemoryBufferRatio ParamItem `refreshable:"true"`
-	ClusteringCompactionWorkerPoolSize    ParamItem `refreshable:"true"`
+	ClusteringCompactionWorkerPoolSize ParamItem `refreshable:"true"`
 
 	BloomFilterApplyParallelFactor ParamItem `refreshable:"true"`
 
@@ -9498,6 +9684,33 @@ type dataNodeConfig struct {
 }
 
 func (p *dataNodeConfig) init(base *BaseTable) {
+	p.PKIndexCompactionTerminalTaskTTL = ParamItem{
+		Key:          "dataNode.pkindex.compaction.terminalTaskTTL",
+		Version:      "3.1.0-beta",
+		DefaultValue: "600",
+		Doc:          "A finished or failed compaction task that no coordinator queried for this time is deleted, unit: second.",
+		Export:       true,
+	}
+	p.PKIndexCompactionTerminalTaskTTL.Init(base.mgr)
+
+	p.PKIndexCompactionParallelism = ParamItem{
+		Key:          "dataNode.pkindex.compaction.parallelism",
+		Version:      "3.1.0-beta",
+		DefaultValue: "4",
+		Doc:          "Maximum number of compaction tasks that run at once on one node.",
+		Export:       true,
+	}
+	p.PKIndexCompactionParallelism.Init(base.mgr)
+
+	p.PKIndexCompactionDiskMargin = ParamItem{
+		Key:          "dataNode.pkindex.compaction.diskMargin",
+		Version:      "3.1.0-beta",
+		DefaultValue: "1073741824",
+		Doc:          "A task is accepted only when the free local disk covers twice its input bytes plus this margin, unit: byte.",
+		Export:       true,
+	}
+	p.PKIndexCompactionDiskMargin.Init(base.mgr)
+
 	p.FlowGraphMaxQueueLength = ParamItem{
 		Key:          "dataNode.dataSync.flowGraph.maxQueueLength",
 		Version:      "2.0.0",
@@ -9730,20 +9943,6 @@ suggest to set it bigger on large collection numbers to avoid blocking`,
 	}
 	p.MaxImportFileSizeInGB.Init(base.mgr)
 
-	p.ImportBaseBufferSize = ParamItem{
-		Key:          "dataNode.import.readBufferSizeInMB",
-		Version:      "2.4.0",
-		Doc:          "The base insert buffer size (in MB) during import. The actual buffer size will be dynamically calculated based on the number of shards.",
-		DefaultValue: "16",
-		Formatter: func(v string) string {
-			bufferSize := getAsFloat(v)
-			return fmt.Sprintf("%d", int(megaBytes2Bytes(bufferSize)))
-		},
-		PanicIfEmpty: false,
-		Export:       true,
-	}
-	p.ImportBaseBufferSize.Init(base.mgr)
-
 	p.ImportDeleteBufferSize = ParamItem{
 		Key:          "dataNode.import.readDeleteBufferSizeInMB",
 		Version:      "2.5.14",
@@ -9758,23 +9957,10 @@ suggest to set it bigger on large collection numbers to avoid blocking`,
 	}
 	p.ImportDeleteBufferSize.Init(base.mgr)
 
-	p.ReshardSpillMaxStreams = ParamItem{
-		Key:          "dataNode.import.reshardSpillMaxStreams",
-		Version:      "3.0.0",
-		Doc:          "Maximum number of spill files (Arrow IPC streams) one ImportTaskV3 reshard run keeps open. Buckets are mapped to streams by a fixed hash, so every range of one bucket lives in exactly one file and a run with more buckets than streams never opens more files than this cap. A stream file is removed as soon as all of its ranges are consumed; the actual stream count is min(buckets, this value). Must be at least 1.",
-		DefaultValue: "128",
-		PanicIfEmpty: false,
-		Export:       true,
-	}
-	p.ReshardSpillMaxStreams.Init(base.mgr)
-	if streams := p.ReshardSpillMaxStreams.GetAsInt(); streams < 1 {
-		panic("dataNode.import.reshardSpillMaxStreams must be at least 1")
-	}
-
 	p.ImportMemoryLimitPercentage = ParamItem{
 		Key:          "dataNode.import.memoryLimitPercentage",
 		Version:      "2.5.15",
-		Doc:          "The percentage of memory limit for import/pre-import tasks.",
+		Doc:          "Memory allowance for snapshot readers and their resident delete maps, as a percentage of node memory.",
 		DefaultValue: "10",
 		PanicIfEmpty: false,
 		Export:       true,
@@ -9866,24 +10052,6 @@ writeRetryInitialInterval, otherwise the effective cap is raised to twice the in
 	}
 	p.SnapshotCopyConcurrencyPerCPUCore.Init(base.mgr)
 
-	p.L0BatchMemoryRatio = ParamItem{
-		Key:          "dataNode.compaction.levelZeroBatchMemoryRatio",
-		Version:      "2.4.0",
-		Doc:          "The minimal memory ratio of free memory for level zero compaction executing in batch mode",
-		DefaultValue: "0.5",
-		Export:       true,
-	}
-	p.L0BatchMemoryRatio.Init(base.mgr)
-
-	p.L0CompactionMaxBatchSize = ParamItem{
-		Key:          "dataNode.compaction.levelZeroMaxBatchSize",
-		Version:      "2.4.5",
-		Doc:          "Max batch size refers to the max number of L1/L2 segments in a batch when executing L0 compaction. Default to -1, any value that is less than 1 means no limit. Valid range: >= 1.",
-		DefaultValue: "-1",
-		Export:       true,
-	}
-	p.L0CompactionMaxBatchSize.Init(base.mgr)
-
 	p.UseMergeSort = ParamItem{
 		Key:          "dataNode.compaction.useMergeSort",
 		Version:      "2.5.0",
@@ -9915,9 +10083,8 @@ writeRetryInitialInterval, otherwise the effective cap is raised to twice the in
 	p.EnableDeferredBloomFilter = ParamItem{
 		Key:          "dataNode.compaction.enableDeferredBloomFilter",
 		Version:      "3.0.0",
-		DefaultValue: "false",
-		Doc:          "Enable deferred Bloom filter sizing for mix compactions estimated to produce multiple output segments. Read by DataCoord and passed to DataNode in the compaction plan. Single-output estimates use the existing path.",
-		Export:       true,
+		DefaultValue: "true",
+		Doc:          "DataCoord reads this flag and passes it to DataNode via plan.JsonParams to size blocked Bloom filters from the rows written by Mix, Sort, and BumpSchemaVersion compactions.",
 	}
 	p.EnableDeferredBloomFilter.Init(base.mgr)
 
@@ -9960,22 +10127,8 @@ writeRetryInitialInterval, otherwise the effective cap is raised to twice the in
 	p.SortReadConcurrency = ParamItem{
 		Key:     "dataNode.compaction.sortReadConcurrency",
 		Version: "3.0.2",
-		Doc: "How much of its input a sort compaction reads at the same time. The value drives two levels at once. " +
-			"Across chunks (one chunk is the set of binlog files written by one sync): that many chunks are opened, read to " +
-			"their end and closed on their own, so neither opening a chunk nor any of its reads waits for the chunks before it; " +
-			"records are still delivered in order. A chunk being read also fetches all byte ranges of its current round at once " +
-			"rather than one at a time; how far adjacent ranges are coalesced is left as configured (common.arrow.reader.*), so " +
-			"a sort issues the requests every other reader issues, only together. The requests actually in flight are capped by " +
-			"arrow's IO thread pool (common.arrow.ioThreadPoolCoefficient, one thread per CPU core by default). " +
-			"Memory: a sort holds its whole decoded input regardless, so decoding chunks ahead adds nothing to its peak. Each " +
-			"chunk being read additionally holds the raw bytes of its current round, released when the round is replaced or the " +
-			"chunk is closed, so the read phase of one sort task adds up to this value times " +
-			"dataNode.compaction.sortReadBufferSize, and never more than the raw size of its input. A DataNode runs several " +
-			"sort tasks at once, as many as its slots admit, so the figure for a node is that amount times the number of " +
-			"concurrent sort tasks. " +
-			"1 reads the chunks strictly one after another, exactly as before this option existed, and is the way to switch it off. " +
-			"Values <= 0 mean the number of CPU cores, capped at 8 so that the default does not grow with the machine. " +
-			"Only binlog-based StorageV2/V3 segments are read this way; segments read through a manifest are not.",
+		Doc: "Concurrent packed chunks for binlog-based sort. Readers share one read batch. " +
+			"1 reads serially. Non-positive values use the CPU count capped at 8. Manifest readers use storage concurrency.",
 		DefaultValue: "0",
 		Formatter: func(v string) string {
 			n, err := strconv.Atoi(v)
@@ -9987,22 +10140,6 @@ writeRetryInitialInterval, otherwise the effective cap is raised to twice the in
 		Export: false,
 	}
 	p.SortReadConcurrency.Init(base.mgr)
-
-	p.SortReadBufferSize = ParamItem{
-		Key:     "dataNode.compaction.sortReadBufferSize",
-		Version: "3.0.2",
-		Doc: "Size of one read round of a chunk when a sort compaction reads with sortReadConcurrency > 1; it has no effect " +
-			"otherwise. A chunk larger than this is read in several rounds, one after another, each waiting for its slowest " +
-			"request, so the default is above the chunks a flush or an import usually writes and a chunk is normally read in " +
-			"one round. It also bounds what a chunk being read holds besides the decoded input the sort keeps anyway: one " +
-			"round of raw bytes, never more than the chunk itself, released when the chunk is closed. A sort task therefore " +
-			"adds at most sortReadConcurrency * min(this value, chunk size). Lower it to bound that memory more tightly. " +
-			"Values that are not positive mean 32m, because the packed reader reads such a value as no limit. " +
-			"Accepts a byte count or a size such as 512m.",
-		DefaultValue: "512m",
-		Export:       false,
-	}
-	p.SortReadBufferSize.Init(base.mgr)
 
 	p.GracefulStopTimeout = ParamItem{
 		Key:          "dataNode.gracefulStopTimeout",
@@ -10021,16 +10158,6 @@ writeRetryInitialInterval, otherwise the effective cap is raised to twice the in
 		Export:       true,
 	}
 	p.SlotCap.Init(base.mgr)
-
-	p.ClusteringCompactionMemoryBufferRatio = ParamItem{
-		Key:          "dataNode.clusteringCompaction.memoryBufferRatio",
-		Version:      "2.4.6",
-		Doc:          "The ratio of memory buffer of clustering compaction. Data larger than threshold will be flushed to storage.",
-		DefaultValue: "0.3",
-		PanicIfEmpty: false,
-		Export:       true,
-	}
-	p.ClusteringCompactionMemoryBufferRatio.Init(base.mgr)
 
 	p.ClusteringCompactionWorkerPoolSize = ParamItem{
 		Key:          "dataNode.clusteringCompaction.workPoolSize",
@@ -10075,6 +10202,9 @@ writeRetryInitialInterval, otherwise the effective cap is raised to twice the in
 		Version:      "2.0.0",
 		DefaultValue: "1",
 		Export:       true,
+		Doc: `Parallel factor for index build tasks on the worker node. A node's slot capacity reported
+to the coordinator is multiplied by this value, so it determines how many index build tasks
+the coordinator assigns to the node in parallel. Values below 1 are treated as 1.`,
 	}
 	p.BuildParallel.Init(base.mgr)
 
@@ -10214,6 +10344,15 @@ type streamingConfig struct {
 	PartialUpdateVersionIndexMaxBytes  ParamItem `refreshable:"false"`
 	PartialUpdateRecoveryDecodeTimeout ParamItem `refreshable:"true"`
 
+	// primary key index
+	PKIndexEnabled             ParamItem `refreshable:"false"`
+	PKIndexBlockCacheSize      ParamItem `refreshable:"false"`
+	PKIndexMaxOpenFiles        ParamItem `refreshable:"false"`
+	PKIndexMemTableSize        ParamItem `refreshable:"false"`
+	PKIndexHandoverActiveBytes ParamItem `refreshable:"true"`
+	PKIndexHandoverTailBytes   ParamItem `refreshable:"true"`
+	PKIndexHandoverMaxBackoff  ParamItem `refreshable:"true"`
+
 	// memory usage control
 	FlushMemoryThreshold                 ParamItem `refreshable:"true"`
 	FlushGrowingSegmentBytesHwmThreshold ParamItem `refreshable:"true"`
@@ -10232,6 +10371,10 @@ type streamingConfig struct {
 	SummaryCacheBytesPerPChannel    ParamItem `refreshable:"false"`
 
 	// recovery configuration.
+	WALReplicaReadAheadBufferMemoryCapacity  ParamItem `refreshable:"false"`
+	WALReplicaReadAheadBufferDiskCapacity    ParamItem `refreshable:"false"`
+	WALReplicaReadAheadBufferDiskSegmentSize ParamItem `refreshable:"false"`
+
 	WALRecoveryPersistInterval           ParamItem `refreshable:"true"`
 	WALRecoveryMaxDirtyMessage           ParamItem `refreshable:"true"`
 	WALRecoveryGracefulCloseTimeout      ParamItem `refreshable:"true"`
@@ -10640,6 +10783,73 @@ If the wal implementation is woodpecker, the minimum threshold is 3s`,
 	}
 	p.PartialUpdateRecoveryDecodeTimeout.Init(base.mgr)
 
+	p.PKIndexEnabled = ParamItem{
+		Key:       "streaming.pkindex.enabled",
+		Version:   "3.0.0",
+		Forbidden: true,
+		Doc: `Experimental. Whether creating new primary key indexes (index_type="KV", unique=true) is allowed.
+Existing primary key indexes keep recovering and deduplicating on streaming nodes regardless of this switch. Off by default.`,
+		DefaultValue: "false",
+		Export:       false,
+	}
+	p.PKIndexEnabled.Init(base.mgr)
+
+	p.PKIndexBlockCacheSize = ParamItem{
+		Key:          "streaming.pkindex.blockCacheSize",
+		Version:      "3.0.0",
+		Forbidden:    true,
+		Doc:          "The size of the block cache that all primary key indexes on one streaming node share.",
+		DefaultValue: "512m",
+		Export:       true,
+	}
+	p.PKIndexBlockCacheSize.Init(base.mgr)
+
+	p.PKIndexMaxOpenFiles = ParamItem{
+		Key:          "streaming.pkindex.maxOpenFiles",
+		Version:      "3.0.0",
+		Forbidden:    true,
+		Doc:          "The maximum number of open files in the table cache that all primary key indexes on one streaming node share.",
+		DefaultValue: "4096",
+		Export:       true,
+	}
+	p.PKIndexMaxOpenFiles.Init(base.mgr)
+
+	p.PKIndexMemTableSize = ParamItem{
+		Key:          "streaming.pkindex.memTableSize",
+		Version:      "3.0.0",
+		Doc:          "The memtable size of the primary key index of one vchannel.",
+		DefaultValue: "4m",
+		Export:       true,
+	}
+	p.PKIndexMemTableSize.Init(base.mgr)
+
+	p.PKIndexHandoverActiveBytes = ParamItem{
+		Key:          "streaming.pkindex.handover.activeBytes",
+		Version:      "3.0.0",
+		Doc:          "A vchannel hands over its primary key index writes to object storage after this many bytes of writes.",
+		DefaultValue: "64m",
+		Export:       true,
+	}
+	p.PKIndexHandoverActiveBytes.Init(base.mgr)
+
+	p.PKIndexHandoverTailBytes = ParamItem{
+		Key:          "streaming.pkindex.handover.tailBytes",
+		Version:      "3.0.0",
+		Doc:          "When the unpublished WAL tail reaches this size, the vchannel with the oldest committed primary key index hands over. Keep it below streaming.walRecovery.tail.lowWatermark.",
+		DefaultValue: "2g",
+		Export:       true,
+	}
+	p.PKIndexHandoverTailBytes.Init(base.mgr)
+
+	p.PKIndexHandoverMaxBackoff = ParamItem{
+		Key:          "streaming.pkindex.handover.maxBackoff",
+		Version:      "3.0.0",
+		Doc:          "The maximum wait between two attempts of a failed primary key index handover.",
+		DefaultValue: "60s",
+		Export:       true,
+	}
+	p.PKIndexHandoverMaxBackoff.Init(base.mgr)
+
 	p.FlushMemoryThreshold = ParamItem{
 		Key:     "streaming.flush.memoryThreshold",
 		Version: "2.6.0",
@@ -10744,6 +10954,27 @@ If the binary size of l0 segment is greater than this size, it will be flushed.`
 		Export:       true,
 	}
 	p.SummaryCacheBytesPerPChannel.Init(base.mgr)
+
+	p.WALReplicaReadAheadBufferMemoryCapacity = ParamItem{
+		Key:     "streaming.walReplica.readAheadBuffer.memoryCapacity",
+		Version: "3.1.0", DefaultValue: "64MB", Export: true,
+		Doc: "Memory budget per read-only WAL replica for assembled messages.",
+	}
+	p.WALReplicaReadAheadBufferMemoryCapacity.Init(base.mgr)
+
+	p.WALReplicaReadAheadBufferDiskCapacity = ParamItem{
+		Key:     "streaming.walReplica.readAheadBuffer.diskCapacity",
+		Version: "3.1.0", DefaultValue: "16GB", Export: true,
+		Doc: "Local spill budget shared by all read-only WAL replicas on this node. Zero disables disk spill.",
+	}
+	p.WALReplicaReadAheadBufferDiskCapacity.Init(base.mgr)
+
+	p.WALReplicaReadAheadBufferDiskSegmentSize = ParamItem{
+		Key:     "streaming.walReplica.readAheadBuffer.diskSegmentSize",
+		Version: "3.1.0", DefaultValue: "64MB", Export: true,
+		Doc: "Target size of each local WAL replica spill file.",
+	}
+	p.WALReplicaReadAheadBufferDiskSegmentSize.Init(base.mgr)
 
 	p.WALRecoveryPersistInterval = ParamItem{
 		Key:     "streaming.walRecovery.persistInterval",

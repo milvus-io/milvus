@@ -46,10 +46,6 @@ using namespace milvus::cachinglayer;
 // Physical access retained for the sealed segment compatibility paths and backends.
 class ChunkStorage : public ColumnInterface, public FieldChunkMetricsProvider {
  public:
-    // Used to account for the loaded sealed representation, not the logical rows.
-    virtual size_t
-    DataByteSize() const = 0;
-
     bool
     CanSkipAll(OpContext* ctx,
                const detail::ColumnFilterPtr& filter) const override;
@@ -414,10 +410,11 @@ class ChunkStorage : public ColumnInterface, public FieldChunkMetricsProvider {
     }
 
  protected:
-    void
-    InitGetter(OpContext* ctx,
-               GetterPinPolicy policy,
-               AnyGetter getter) const override;
+    ChunkReadMode
+    GetChunkReadMode(TargetType target) const override;
+
+    RowRange
+    GetChunkRowRange(OpContext* ctx, int64_t row) const override;
 
     virtual std::optional<DataType>
     GetDefaultScanDataType() const {
@@ -501,11 +498,6 @@ class ChunkStorage : public ColumnInterface, public FieldChunkMetricsProvider {
         }
         return std::make_pair(std::move(cids), std::move(offsets_in_chunk));
     }
-
- private:
-    template <typename T>
-    Getter<T>
-    MakeGetter(OpContext* ctx, GetterPinPolicy policy) const;
 };
 
 }  // namespace milvus

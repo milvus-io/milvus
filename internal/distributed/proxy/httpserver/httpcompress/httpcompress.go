@@ -179,10 +179,24 @@ func Handler(next http.Handler) http.Handler {
 // The body is decoded in full before the route handlers run, so an oversized
 // or corrupt body is answered with 413 or 400 instead of a generic parse
 // error, and Content-Length reports the decoded size that the payload metrics
-// read. DQL admission runs before this middleware; the route's Request-Timeout
-// clock starts after it. The decoded bytes are also cached under
+// read. DQL admission runs before this middleware. ExecuteDQL also arms its
+// request read deadline before decompression. The decoded bytes are cached under
 // gin.BodyBytesKey, where ShouldBindBodyWith and the v2 insert binder look
 // first, so they do not read the body out of the request a second time.
+type requestBodyReadHookKey struct{}
+
+type requestBodyReadHook struct {
+	ctx   context.Context
+	after func(c *gin.Context, rejected bool) bool
+}
+
+// WithRequestBodyReadHook supplies a decode context and post-decode callback
+// to RequestBodyMiddleware without replacing c.Request.Context() for downstream
+// handlers. Returning true from after indicates the response has been handled.
+func WithRequestBodyReadHook(ctx, readCtx context.Context, after func(c *gin.Context, rejected bool) bool) context.Context {
+	return context.WithValue(ctx, requestBodyReadHookKey{}, &requestBodyReadHook{ctx: readCtx, after: after})
+}
+
 func RequestBodyMiddleware(abortResponse gin.HandlerFunc) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		if c.FullPath() == "" {
@@ -194,7 +208,17 @@ func RequestBodyMiddleware(abortResponse gin.HandlerFunc) gin.HandlerFunc {
 		// the protobuf of the same rows, and a plain body has no bound beyond the
 		// bytes the client sends.
 		limit := paramtable.Get().ProxyGrpcServerCfg.ServerMaxRecvSize.GetAsInt64()
-		decoded, rejected := decodeRequestBody(c.Request, limit)
+		decodeCtx := c.Request.Context()
+		hook, _ := decodeCtx.Value(requestBodyReadHookKey{}).(*requestBodyReadHook)
+		if hook != nil && hook.ctx != nil {
+			decodeCtx = hook.ctx
+		}
+		decoded, rejected := decodeRequestBody(decodeCtx, c.Request, limit)
+		if (decoded != nil || rejected != nil) && hook != nil && hook.after != nil {
+			if hook.after(c, rejected != nil) {
+				return
+			}
+		}
 		if rejected != nil {
 			// Where the access log reads a RESTful request's result.
 			c.Set(info.ContextReturnCode, merr.Code(rejected.err))
@@ -251,7 +275,7 @@ func requestContentCoding(values []string) (string, *requestDecodeError) {
 
 // decodeRequestBody replaces a compressed request body with its decoded bytes
 // and returns them. It returns nil bytes when the body is not compressed.
-func decodeRequestBody(r *http.Request, limit int64) ([]byte, *requestDecodeError) {
+func decodeRequestBody(ctx context.Context, r *http.Request, limit int64) ([]byte, *requestDecodeError) {
 	coding, rejected := requestContentCoding(r.Header.Values(headerContentEncoding))
 	if coding == "" {
 		return nil, rejected
@@ -267,7 +291,7 @@ func decodeRequestBody(r *http.Request, limit int64) ([]byte, *requestDecodeErro
 				fmt.Sprintf("the %s body expands past %d bytes (proxy.grpc.serverMaxRecvSize)", coding, limit)),
 		}
 	}
-	readErr, ctxErr := upload.err, r.Context().Err()
+	readErr, ctxErr := upload.err, ctx.Err()
 	if readErr != nil || ctxErr != nil {
 		var netErr net.Error
 		isNetErr := errors.As(readErr, &netErr)
@@ -509,6 +533,7 @@ type compressResponseWriter struct {
 	status   int
 	pending  []byte
 	decided  bool
+	finished bool
 	slotHeld bool
 	enc      streamEncoder
 }
@@ -587,7 +612,11 @@ func (w *compressResponseWriter) decide(wantCompression bool, next []byte) error
 	if w.enc != nil {
 		_, err = w.enc.Write(pending)
 	} else {
-		_, err = w.ResponseWriter.Write(pending)
+		var n int
+		n, err = w.ResponseWriter.Write(pending)
+		if err == nil && n != len(pending) {
+			err = io.ErrShortWrite
+		}
 	}
 	return err
 }
@@ -596,19 +625,24 @@ func (w *compressResponseWriter) decide(wantCompression bool, next []byte) error
 // written still compresses: the handler asked for the bytes to go out now, and
 // the rest of the body is likely to follow.
 func (w *compressResponseWriter) Flush() {
+	_ = w.FlushError()
+}
+
+// FlushError flushes held-back and compressed bytes and reports any encoding or
+// underlying transport flush error so http.ResponseController.Flush does not
+// swallow failures behind the void http.Flusher.Flush method.
+func (w *compressResponseWriter) FlushError() error {
 	if !w.decided {
 		if err := w.decide(true, nil); err != nil {
-			return
+			return err
 		}
 	}
 	if w.enc != nil {
 		if err := w.enc.Flush(); err != nil {
-			return
+			return err
 		}
 	}
-	if flusher, ok := w.ResponseWriter.(http.Flusher); ok {
-		flusher.Flush()
-	}
+	return http.NewResponseController(w.ResponseWriter).Flush()
 }
 
 // CloseNotify forwards to the writer underneath. gin's ResponseWriter asserts
@@ -628,8 +662,23 @@ func (w *compressResponseWriter) Unwrap() http.ResponseWriter {
 	return w.ResponseWriter
 }
 
+// FinishResponse writes any held-back bytes, closes the active compression
+// encoder once, and flushes the underlying transport. Callers enforcing a
+// write deadline invoke it before disarming the deadline so the compression
+// trailer is covered by the same transport bound.
+func (w *compressResponseWriter) FinishResponse() error {
+	if err := w.finish(); err != nil {
+		return err
+	}
+	return http.NewResponseController(w.ResponseWriter).Flush()
+}
+
 // finish completes a response whose handler returned normally.
 func (w *compressResponseWriter) finish() error {
+	if w.finished {
+		return nil
+	}
+	w.finished = true
 	if !w.decided {
 		if w.status == 0 && !w.slotHeld {
 			// Nothing was written; let net/http send its implicit 200.

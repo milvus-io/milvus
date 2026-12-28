@@ -17,6 +17,9 @@ import (
 func TestPhraseMatchNativeParity(t *testing.T) {
 	cases := [][2]string{
 		{"hello world", "hello world"},
+		{"alpha\x00beta", "alpha middle beta"},
+		{"beta", "alpha\x00beta"},
+		{"alpha\x00beta", "alpha"},
 		{"hello world", "world hello"},
 		{"hello world", "hello there"},
 		{"A B", "A C D E B F G A B"},

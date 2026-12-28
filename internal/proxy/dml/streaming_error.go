@@ -7,8 +7,9 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
-// unwrapStreamingMutationError projects missing transaction history to a public
-// error. An unknown outcome on any shard must take precedence over a rejection
+// unwrapStreamingMutationError projects missing transaction history and
+// ambiguous autocommit CAS outcomes to a public error. An unknown outcome on
+// any shard must take precedence over a rejection
 // on another shard, especially a CAS rejection that could trigger replay.
 // Responses must be in the original message order, as guaranteed by AppendMessages.
 func unwrapStreamingMutationError(resp streaming.AppendResponses, msgs []message.MutableMessage) error {
@@ -18,7 +19,7 @@ func unwrapStreamingMutationError(resp streaming.AppendResponses, msgs []message
 			continue
 		}
 		se := status.AsStreamingError(response.Error)
-		if se.IsTxnNotFound() {
+		if status.IsAppendOutcomeUnknown(response.Error) || se.IsTxnNotFound() {
 			return merr.Wrapf(merr.ErrServiceWriteOutcomeUnknown, "vchannel=%s", msgs[i].VChannel())
 		}
 		if isPartialUpdateCASRetry(response.Error) {

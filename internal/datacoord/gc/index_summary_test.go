@@ -52,7 +52,7 @@ func TestSummaryGCKeepsPublishedArtifactAcrossRestart(t *testing.T) {
 	cfgMock := mockey.Mock(meta.CreateStorageConfig).Return(cfg).Build()
 	defer cfgMock.UnPatch()
 	cm := storage.NewLocalChunkManager(objectstorage.RootPath(root))
-	catalog := kvdatacoord.NewCatalog(meta.NewMetaMemoryKV(), root, "")
+	catalog := kvdatacoord.NewCatalog(meta.NewMetaMemoryKV(), "")
 	boot := func() (*meta.Meta, *index.IndexMeta) {
 		dm := &index.IndexTestMetas{}
 		store := meta.NewMetaStoreWithCollections(catalog, 1)
@@ -255,10 +255,10 @@ func TestSummaryGCLoadsFileDetailsExplicitly(t *testing.T) {
 			}).Build()
 			defer read.UnPatch()
 			removed := 0
-			remove := mockey.Mock((*GarbageCollector).RemoveObjectFiles).To(func(_ *GarbageCollector, _ context.Context, files map[string]struct{}) error {
+			remove := mockey.Mock((*GarbageCollector).RemoveObjectFiles).To(func(_ *GarbageCollector, _ context.Context, files map[string]struct{}, _ func() bool) error {
 				removed++
 				if hasArtifact {
-					require.Equal(t, map[string]struct{}{path.Join(entry.Path, "index"): {}}, files)
+					require.Contains(t, files, path.Join(entry.Path, "index"))
 				} else {
 					require.Empty(t, files)
 				}
@@ -289,7 +289,12 @@ func TestSummaryGCLoadsFileDetailsExplicitly(t *testing.T) {
 			} else {
 				require.Len(t, dm.IndexMeta.GetAllSegmentIndexSummaries(3), 1, "unresolved or undeleted files must retain inventory for retry")
 			}
-			require.False(t, dm.IndexMeta.HasBuildInfo(5))
+			require.Equal(t, scenario == "remove failure", dm.IndexMeta.HasBuildInfo(5))
+			if scenario == "remove failure" {
+				tombstone, _ := dm.IndexMeta.GetIndexJob(5)
+				require.True(t, tombstone.IsDeleted)
+				require.Empty(t, mt.GetSegment(t.Context(), 3).GetIndexSummaries())
+			}
 		})
 	}
 }
@@ -345,7 +350,7 @@ func TestSummaryGCRetiresDroppedIndexReadinessBeforeFileRemoval(t *testing.T) {
 		}).Build()
 	defer discover.UnPatch()
 	remove := mockey.Mock((*GarbageCollector).RemoveDroppedSegmentFiles).To(
-		func(_ *GarbageCollector, _ context.Context, _ *meta.SegmentInfo, files map[string]struct{}) error {
+		func(_ *GarbageCollector, _ context.Context, _ *meta.SegmentInfo, files map[string]struct{}, _ func() bool) error {
 			require.Contains(t, files, "index")
 			require.Empty(t, im.GetIndexedSegments(1, []int64{3}, []int64{100, 101}))
 			return merr.ErrServiceUnavailable
@@ -364,7 +369,7 @@ func TestSummaryGCRetiresDroppedIndexReadinessBeforeFileRemoval(t *testing.T) {
 
 	gc.RecycleDroppedSegment(ctx, io, 3)
 	require.Empty(t, mt.GetSegment(ctx, 3).GetIndexSummaries())
-	persisted, err := mt.Catalog.ListSegments(ctx, 1)
+	persisted, err := metastore.ListSegments(ctx, mt.Catalog, 1, "")
 	require.NoError(t, err)
 	require.Len(t, persisted, 1)
 	require.Empty(t, persisted[0].GetIndexSummaries())

@@ -240,6 +240,7 @@ func TestDatabaseInterceptor(t *testing.T) {
 			&milvuspb.ExportSnapshotRequest{},
 			&milvuspb.RefreshExternalCollectionRequest{},
 			&milvuspb.ListRefreshExternalCollectionJobsRequest{},
+			&milvuspb.BatchUpdateManifestRequest{},
 		}
 
 		md := metadata.Pairs(util.HeaderDBName, "db")
@@ -260,7 +261,6 @@ func TestDatabaseInterceptor(t *testing.T) {
 		unavailableReqs := []proto.Message{
 			&milvuspb.GetMetricsRequest{},
 			&milvuspb.DummyRequest{},
-			&milvuspb.CalcDistanceRequest{},
 			&milvuspb.FlushAllRequest{},
 			&milvuspb.GetCompactionStateRequest{},
 			&milvuspb.GetFlushAllStateRequest{},

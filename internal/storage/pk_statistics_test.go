@@ -68,3 +68,17 @@ func TestPkStatisticsPartialBounds(t *testing.T) {
 		})
 	}
 }
+
+func TestBatchLocationsCacheReset(t *testing.T) {
+	var cache BatchLocationsCache
+	for _, keys := range [][]PrimaryKey{
+		{NewInt64PrimaryKey(1), NewInt64PrimaryKey(2)},
+		{NewInt64PrimaryKey(3), NewInt64PrimaryKey(4)},
+		{NewVarCharPrimaryKey("key")},
+	} {
+		cache.Reset(keys)
+		for _, kind := range []bloomfilter.BFType{bloomfilter.BasicBF, bloomfilter.BlockedBF} {
+			assert.Equal(t, NewBatchLocationsCache(keys).Locations(3, kind), cache.Locations(3, kind))
+		}
+	}
+}

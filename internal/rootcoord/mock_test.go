@@ -421,6 +421,7 @@ func newTestCore(opts ...Opt) *Core {
 	tombstoneSweeper.EXPECT().Close().Return()
 
 	c := &Core{
+		ctx:              context.Background(),
 		metricsRequest:   metricsinfo.NewMetricsRequest(),
 		session:          &sessionutil.Session{SessionRaw: sessionutil.SessionRaw{ServerID: TestRootCoordID}},
 		tombstoneSweeper: tombstoneSweeper,

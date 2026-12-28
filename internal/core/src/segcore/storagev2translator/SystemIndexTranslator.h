@@ -148,9 +148,13 @@ class TimestampIndexTranslator
 class PkIndexTranslator : public milvus::cachinglayer::Translator<PkIndexCell> {
  public:
     PkIndexTranslator(int64_t segment_id,
-                      std::shared_ptr<ChunkStorage> column,
+                      std::shared_ptr<ColumnInterface> column,
                       DataType data_type,
-                      bool is_sorted_by_pk);
+                      bool is_sorted_by_pk,
+                      const std::string& warmup_policy = "");
+
+    static int64_t
+    EstimateBytes(DataType data_type, int64_t num_rows, bool is_sorted_by_pk);
 
     ~PkIndexTranslator() override = default;
 
@@ -183,7 +187,7 @@ class PkIndexTranslator : public milvus::cachinglayer::Translator<PkIndexCell> {
 
  private:
     int64_t segment_id_;
-    std::shared_ptr<ChunkStorage> column_;
+    std::shared_ptr<ColumnInterface> column_;
     DataType data_type_;
     bool is_sorted_by_pk_;
     std::string key_;

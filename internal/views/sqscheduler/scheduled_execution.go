@@ -13,7 +13,7 @@ import (
 type scheduledSearch struct {
 	nqMembership
 	reads       *PinnedSegments
-	candidate   SearchCandidates
+	state       *searchState
 	deferRefine bool
 	req         *querypb.SearchRequest
 	compat      *nqSignature
@@ -22,7 +22,7 @@ type scheduledSearch struct {
 func newStageRequest(ctx context.Context, op string, count int) *stageRequest {
 	r := &stageRequest{ctx: ctx, op: op, entries: make([]*stageTask, count)}
 	for i := range r.entries {
-		r.entries[i] = &stageTask{request: r, index: i}
+		r.entries[i] = &stageTask{request: r, index: i, queued: true}
 	}
 	return r
 }

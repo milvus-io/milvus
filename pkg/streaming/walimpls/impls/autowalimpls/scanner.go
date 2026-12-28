@@ -21,6 +21,7 @@ func (w *WAL) Read(ctx context.Context, opt walimpls.ReadOption) (walimpls.Scann
 	}
 	name := w.WALName()
 	var exclude message.MessageID
+	var verifyAnchor message.MessageID
 	switch p := opt.DeliverPolicy.GetPolicy().(type) {
 	case *streamingpb.DeliverPolicy_StartFrom:
 		id, err := message.UnmarshalMessageID(p.StartFrom)
@@ -28,6 +29,9 @@ func (w *WAL) Read(ctx context.Context, opt walimpls.ReadOption) (walimpls.Scann
 			return nil, err
 		}
 		name = id.WALName()
+		if opt.VerifyStartPosition {
+			verifyAnchor = id
+		}
 	case *streamingpb.DeliverPolicy_StartAfter:
 		id, err := message.UnmarshalMessageID(p.StartAfter)
 		if err != nil {
@@ -37,6 +41,9 @@ func (w *WAL) Read(ctx context.Context, opt walimpls.ReadOption) (walimpls.Scann
 		// Inspect an excluded AlterWAL as routing metadata before filtering it.
 		exclude = id
 		opt.DeliverPolicy = options.DeliverPolicyStartFrom(id)
+		if opt.VerifyStartPosition {
+			verifyAnchor = id
+		}
 	}
 	b, err := w.backend(ctx, name, false)
 	if err != nil {
@@ -47,7 +54,7 @@ func (w *WAL) Read(ctx context.Context, opt walimpls.ReadOption) (walimpls.Scann
 		return nil, err
 	}
 	s := &scanner{ScannerHelper: helper.NewScannerHelper(opt.Name), ch: make(chan message.ImmutableMessage, 1)}
-	go func() { defer close(s.ch); s.Finish(s.run(w, inner, opt, exclude)) }()
+	go func() { defer close(s.ch); s.Finish(s.run(w, inner, opt, exclude, verifyAnchor)) }()
 	return s, nil
 }
 
@@ -58,7 +65,7 @@ type scanner struct {
 
 func (s *scanner) Chan() <-chan message.ImmutableMessage { return s.ch }
 
-func (s *scanner) run(w *WAL, inner walimpls.ScannerImpls, opt walimpls.ReadOption, exclude message.MessageID) error {
+func (s *scanner) run(w *WAL, inner walimpls.ScannerImpls, opt walimpls.ReadOption, exclude, verifyAnchor message.MessageID) error {
 	defer func() { inner.Close() }()
 	var boundary uint64
 	for {
@@ -68,6 +75,15 @@ func (s *scanner) run(w *WAL, inner walimpls.ScannerImpls, opt walimpls.ReadOpti
 		case msg, ok := <-inner.Chan():
 			if !ok {
 				return inner.Error()
+			}
+			if verifyAnchor != nil {
+				if err := walimpls.VerifyStartPosition(s.Context(), w, verifyAnchor, msg.MessageID()); err != nil {
+					if s.Context().Err() != nil {
+						return nil
+					}
+					return err
+				}
+				verifyAnchor = nil
 			}
 			var start message.MessageID
 			var switchTimeTick uint64
@@ -87,7 +103,7 @@ func (s *scanner) run(w *WAL, inner walimpls.ScannerImpls, opt walimpls.ReadOpti
 					switchTimeTick = msg.TimeTick()
 				}
 			}
-			skip := exclude != nil && msg.MessageID().EQ(exclude)
+			skip := exclude != nil && msg.MessageID().WALName() == exclude.WALName() && msg.MessageID().EQ(exclude)
 			exclude = nil
 			if !skip {
 				select {
@@ -109,6 +125,10 @@ func (s *scanner) run(w *WAL, inner walimpls.ScannerImpls, opt walimpls.ReadOpti
 			}
 			inner.Close()
 			inner = next
+			if opt.VerifyStartPosition {
+				exclude = start
+				verifyAnchor = start
+			}
 		}
 	}
 }
@@ -118,7 +138,13 @@ func (s *scanner) run(w *WAL, inner walimpls.ScannerImpls, opt walimpls.ReadOpti
 // A nil result means the scanner was canceled.
 func (s *scanner) readNext(w *WAL, opt walimpls.ReadOption, start message.MessageID) walimpls.ScannerImpls {
 	ctx := s.Context()
-	opt.DeliverPolicy = options.DeliverPolicyStartAfter(start)
+	if opt.VerifyStartPosition {
+		// Start from the switch anchor so run can verify it was not GC'd before
+		// excluding it from delivery.
+		opt.DeliverPolicy = options.DeliverPolicyStartFrom(start)
+	} else {
+		opt.DeliverPolicy = options.DeliverPolicyStartAfter(start)
+	}
 	b := backoff.NewExponentialBackOff()
 	b.InitialInterval = 10 * time.Millisecond
 	b.MaxInterval = 5 * time.Second

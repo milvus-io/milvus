@@ -25,6 +25,7 @@ import (
 	"net/url"
 	"strings"
 
+	"github.com/pingcap/failpoint"
 	"golang.org/x/time/rate"
 	"google.golang.org/protobuf/proto"
 
@@ -43,6 +44,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/fileresource"
 	"github.com/milvus-io/milvus/internal/util/hookutil"
 	"github.com/milvus-io/milvus/internal/util/importutilv2"
+	"github.com/milvus-io/milvus/internal/util/pklookupfixture"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -50,6 +52,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/pkindexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/workerpb"
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
 	"github.com/milvus-io/milvus/pkg/v3/tracer"
@@ -244,6 +247,7 @@ func (node *DataNode) compactionV2(ctx context.Context, req *datapb.CompactionPl
 	if err != nil {
 		return merr.Status(err), err
 	}
+	compactionParams.TaskMemoryBytes = resource.Memory
 	cm, err := node.storageFactory.NewChunkManager(node.ctx, compactionParams.StorageConfig)
 	if err != nil {
 		mlog.Error(context.TODO(), "create chunk manager failed",
@@ -674,9 +678,16 @@ func (node *DataNode) copySegment(ctx context.Context, req *datapb.CopySegmentRe
 		targetBucket,
 		resource,
 	)
-	node.importTaskMgr.Add(task)
+	if err := ctx.Err(); err != nil {
+		task.Cancel()
+		return merr.Status(err), nil
+	}
+	if err := node.importTaskMgr.AddCopySegment(task, req.GetTaskVersion()); err != nil {
+		task.Cancel()
+		return merr.Status(err), nil
+	}
 
-	mlog.Info(context.TODO(), "datanode added copy segment task")
+	mlog.Info(ctx, "datanode added copy segment task", mlog.FieldTaskID(req.GetTaskID()), mlog.Int64("taskVersion", req.GetTaskVersion()))
 	return merr.Success(), nil
 }
 
@@ -685,8 +696,8 @@ func (node *DataNode) QueryCopySegment(ctx context.Context, req *datapb.QueryCop
 		return &datapb.QueryCopySegmentResponse{Status: merr.Status(err)}, nil
 	}
 
-	task := node.importTaskMgr.Get(req.GetTaskID())
-	if task == nil {
+	task, ok := node.importTaskMgr.Get(req.GetTaskID()).(*importv2.CopySegmentTask)
+	if !ok || (req.GetTaskVersion() > 0 && req.GetTaskVersion() != task.GetTaskVersion()) {
 		return &datapb.QueryCopySegmentResponse{
 			Status: merr.Status(importv2.WrapTaskNotFoundError(req.GetTaskID())),
 		}, nil
@@ -701,22 +712,22 @@ func (node *DataNode) QueryCopySegment(ctx context.Context, req *datapb.QueryCop
 	}
 
 	if task.GetState() == datapb.ImportTaskStateV2_InProgress {
-		mlog.RatedInfo(context.TODO(), rate.Limit(30), "datanode query copy segment", logFields...)
+		mlog.RatedInfo(ctx, rate.Limit(30), "datanode query copy segment", logFields...)
 	} else {
-		mlog.Info(context.TODO(), "datanode query copy segment", logFields...)
+		mlog.Info(ctx, "datanode query copy segment", logFields...)
 	}
 
 	// Collect segment results from CopySegmentTask
 	var segmentResults []*datapb.CopySegmentResult
-	if copyTask, ok := task.(*importv2.CopySegmentTask); ok {
-		for _, result := range copyTask.GetSegmentResults() {
-			segmentResults = append(segmentResults, result)
-		}
+	for _, result := range task.GetSegmentResults() {
+		segmentResults = append(segmentResults, result)
 	}
 
 	return &datapb.QueryCopySegmentResponse{
 		Status:         merr.Success(),
 		TaskID:         task.GetTaskID(),
+		TaskVersion:    task.GetTaskVersion(),
+		FailureStatus:  task.GetFailureStatus(),
 		State:          importStateV2ToCopySegmentTaskState(task.GetState()),
 		Reason:         task.GetReason(),
 		SegmentResults: segmentResults,
@@ -729,28 +740,10 @@ func (node *DataNode) DropCopySegment(ctx context.Context, req *datapb.DropCopyS
 		return merr.Status(err), nil
 	}
 
-	// Check task state before removal
-	task := node.importTaskMgr.Get(req.GetTaskID())
-	if task != nil {
-		// If the task is a failed CopySegmentTask, cleanup copied files
-		if copyTask, ok := task.(*importv2.CopySegmentTask); ok {
-			taskState := copyTask.GetState()
-			if taskState == datapb.ImportTaskStateV2_Failed {
-				mlog.Info(context.TODO(), "task failed, triggering cleanup of copied files",
-					mlog.String("state", taskState.String()),
-					mlog.String("reason", copyTask.GetReason()))
-
-				// Call task's cleanup method
-				copyTask.CleanupCopiedFiles()
-			}
-		}
+	if err := node.importTaskMgr.DropCopySegment(req.GetTaskID(), req.GetTaskVersion()); err != nil {
+		return merr.Status(err), nil
 	}
-
-	// Remove task from manager
-	node.importTaskMgr.Remove(req.GetTaskID())
-
-	mlog.Info(context.TODO(), "datanode drop copy segment done")
-
+	mlog.Info(ctx, "datanode drop copy segment done", mlog.FieldTaskID(req.GetTaskID()), mlog.Int64("taskVersion", req.GetTaskVersion()))
 	return merr.Success(), nil
 }
 
@@ -769,6 +762,7 @@ func (node *DataNode) QuerySlot(ctx context.Context, req *datapb.QuerySlotReques
 		importV2Used                     = node.importScheduler.Slots()
 		importV3Used                     = node.importV3Scheduler.Slots()
 		queueUsed                        = node.importV3Scheduler.QueuedSlots()
+		pkindexCompactUsed               = node.pkindexCompactionSlots()
 	)
 	importUsed := importV2Used + importV3Used
 
@@ -776,7 +770,7 @@ func (node *DataNode) QuerySlot(ctx context.Context, req *datapb.QuerySlotReques
 	if node.snapshotExportExecutor != nil {
 		exportUsed = node.snapshotExportExecutor.slots()
 	}
-	availableSlots := totalSlots - indexStatsUsed - compactionUsed - importUsed - queueUsed - exportUsed
+	availableSlots := totalSlots - indexStatsUsed - compactionUsed - importUsed - queueUsed - pkindexCompactUsed - exportUsed
 	// Queue capacity limits new intake; it does not reserve execution resources
 	// or gate tasks that have already been dispatched.
 	availableSlots = min(availableSlots, totalSlots-indexStatsQueued)
@@ -789,7 +783,8 @@ func (node *DataNode) QuerySlot(ctx context.Context, req *datapb.QuerySlotReques
 		Add(node.compactionExecutor.Resource()).
 		Add(node.importScheduler.Resource()).
 		Add(node.importV3Scheduler.Resource()).
-		Add(node.externalCollectionManager.Resource())
+		Add(node.externalCollectionManager.Resource()).
+		Add(node.pkindexCompactionResource())
 	if node.snapshotExportExecutor != nil {
 		used = used.Add(node.snapshotExportExecutor.resource())
 	}
@@ -804,6 +799,7 @@ func (node *DataNode) QuerySlot(ctx context.Context, req *datapb.QuerySlotReques
 		mlog.Int64("importUsed", importUsed),
 		mlog.Int64("importV3Used", importV3Used),
 		mlog.Int64("importV3QueuedSlots", queueUsed),
+		mlog.Int64("pkindexCompactionUsed", pkindexCompactUsed),
 		mlog.Stringer("totalResource", total),
 		mlog.Stringer("usedResource", used),
 		mlog.Stringer("availableResource", available),
@@ -817,6 +813,7 @@ func (node *DataNode) QuerySlot(ctx context.Context, req *datapb.QuerySlotReques
 	metrics.DataNodeSlot.WithLabelValues(nodeID, "indexStatsQueued").Set(float64(indexStatsQueued))
 	metrics.DataNodeSlot.WithLabelValues(nodeID, "compactionUsed").Set(float64(compactionUsed))
 	metrics.DataNodeSlot.WithLabelValues(nodeID, "importUsed").Set(float64(importUsed))
+	metrics.DataNodeSlot.WithLabelValues(nodeID, "pkindexCompactionUsed").Set(float64(pkindexCompactUsed))
 	metrics.DataNodeTaskResource.WithLabelValues(nodeID, "cpu", "total").Set(float64(total.CPU))
 	metrics.DataNodeTaskResource.WithLabelValues(nodeID, "cpu", "available").Set(float64(available.CPU))
 	metrics.DataNodeTaskResource.WithLabelValues(nodeID, "memory", "total").Set(float64(total.Memory))
@@ -1009,12 +1006,34 @@ func (node *DataNode) CreateTask(ctx context.Context, request *workerpb.CreateTa
 		if err := proto.Unmarshal(request.GetPayload(), req); err != nil {
 			return invalidTaskPayload("copy segment", err), nil
 		}
+		if len(req.GetPluginContext()) > 0 {
+			if err := hookutil.RegisterEZsFromPluginContext(req.GetPluginContext()); err != nil {
+				return merr.Status(err), nil
+			}
+		}
 		// ExternalCopySegment is authoritative for new coordinators. The payload
 		// fallback preserves old DataCoord -> new DataNode rolling upgrades, where
 		// external restores still use the legacy CopySegment task type.
 		external := taskType == taskcommon.ExternalCopySegment ||
 			req.GetExternalSpec() != "" || hasExternalSourceRoot(req.GetSources())
 		return node.copySegment(ctx, req, external, resource)
+	case taskcommon.PKIndexCompaction:
+		req := &pkindexpb.CompactionRequest{}
+		if err := proto.Unmarshal(request.GetPayload(), req); err != nil {
+			return merr.Status(merr.WrapErrServiceInternalErr(err, "decode pkindex compaction request")), nil
+		}
+		clusterID, err := properties.GetClusterID()
+		if err != nil {
+			return merr.Status(merr.Wrap(err, "read pkindex compaction cluster ID")), nil
+		}
+		var slot int64
+		if parsed, slotErr := properties.GetTaskSlot(); slotErr == nil {
+			slot = parsed
+		} else if _, hasSlot := properties[taskcommon.SlotKey]; hasSlot {
+			return merr.Status(merr.WrapErrServiceInternalErr(slotErr, "invalid pkindex compaction task slot")), nil
+		}
+		return node.createPKIndexCompaction(ctx, clusterID, req, slot, resource)
+
 	default:
 		err := merr.Wrapf(merr.ErrServiceUnimplemented,
 			"unrecognized task type '%s', properties=%v", taskType, request.GetProperties())
@@ -1117,6 +1136,12 @@ func (node *DataNode) QueryTask(ctx context.Context, request *workerpb.QueryTask
 			}
 			return wrapQueryTaskResult(resp, resProperties)
 		}
+		failpoint.Inject("holdPKLookupResult", func() {
+			// Mask both the envelope and the payload, leaving the real result intact.
+			if info.State == commonpb.IndexState_Finished && len(info.FileKeys) > 0 && pklookupfixture.Worker.Hold(clusterID, taskID) {
+				info = &index.IndexTaskInfo{State: commonpb.IndexState_InProgress}
+			}
+		})
 		resProperties.AppendTaskState(taskcommon.State(info.State))
 		resProperties.AppendReason(info.FailReason)
 		resProperties.AppendCostTime(info.CostTimeMs)
@@ -1188,16 +1213,20 @@ func (node *DataNode) QueryTask(ctx context.Context, request *workerpb.QueryTask
 		return wrapQueryTaskResult(resp, resProperties)
 	case taskcommon.CopySegment, taskcommon.ExternalCopySegment:
 		resp, err := node.QueryCopySegment(ctx, &datapb.QueryCopySegmentRequest{
-			ClusterID: clusterID,
-			TaskID:    taskID,
+			TaskVersion: reqProperties.GetTaskVersion(),
+			ClusterID:   clusterID,
+			TaskID:      taskID,
 		})
 		if err != nil {
 			return nil, err
 		}
 		resProperties := taskcommon.NewProperties(nil)
+		resProperties.AppendTaskVersion(resp.GetTaskVersion())
 		resProperties.AppendTaskState(taskcommon.FromCopySegmentState(resp.GetState()))
 		resProperties.AppendReason(resp.GetReason())
 		return wrapQueryTaskResult(resp, resProperties)
+	case taskcommon.PKIndexCompaction:
+		return node.queryPKIndexCompaction(ctx, clusterID, taskID)
 	default:
 		err := merr.Wrapf(merr.ErrServiceUnimplemented,
 			"unrecognized task type '%s', properties=%v", taskType, request.GetProperties())
@@ -1250,7 +1279,7 @@ func (node *DataNode) DropTask(ctx context.Context, request *workerpb.DropTaskRe
 		}
 		return node.dropSnapshotExportCopy(ctx, clusterID, taskID)
 	case taskcommon.CopySegment, taskcommon.ExternalCopySegment:
-		return node.DropCopySegment(ctx, &datapb.DropCopySegmentRequest{TaskID: taskID})
+		return node.DropCopySegment(ctx, &datapb.DropCopySegmentRequest{TaskID: taskID, TaskVersion: properties.GetTaskVersion()})
 	case taskcommon.Compaction:
 		return node.DropCompactionPlan(ctx, &datapb.DropCompactionPlanRequest{PlanID: taskID})
 	case taskcommon.Index, taskcommon.Stats, taskcommon.Analyze:
@@ -1282,6 +1311,12 @@ func (node *DataNode) DropTask(ctx context.Context, request *workerpb.DropTaskRe
 			mlog.Int64("taskID", taskID),
 			mlog.String("clusterID", clusterID))
 		return merr.Success(), nil
+	case taskcommon.PKIndexCompaction:
+		clusterID, err := properties.GetClusterID()
+		if err != nil {
+			return merr.Status(merr.Wrap(err, "read pkindex compaction cluster ID")), nil
+		}
+		return node.dropPKIndexCompaction(ctx, clusterID, taskID)
 	default:
 		err := merr.Wrapf(merr.ErrServiceUnimplemented,
 			"unrecognized task type '%s', properties=%v", taskType, request.GetProperties())

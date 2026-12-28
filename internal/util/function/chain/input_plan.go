@@ -17,6 +17,7 @@
 package chain
 
 import (
+	"slices"
 	"strings"
 
 	"github.com/apache/arrow/go/v17/arrow"
@@ -24,6 +25,8 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/parser/planparserv2"
 	"github.com/milvus-io/milvus/internal/util/function/chain/types"
+	"github.com/milvus-io/milvus/internal/util/schemautil"
+	internaltypeutil "github.com/milvus-io/milvus/internal/util/typeutil"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -98,19 +101,40 @@ func (p *DataFrameInputPlan) PhysicalFieldNames() []string {
 	return names
 }
 
+// userVisibleSchema hides storage system columns from Search and QueryScan.
+// Proxy normally supplies an already filtered schema. Never mutate the original
+// schema or its field slice, which may be shared by concurrent requests.
+func userVisibleSchema(schema *schemapb.CollectionSchema) *schemapb.CollectionSchema {
+	isSystem := func(field *schemapb.FieldSchema) bool {
+		return common.IsSystemField(field.GetFieldID())
+	}
+	if !slices.ContainsFunc(schema.GetFields(), isSystem) {
+		return schema
+	}
+	visible := schemautil.ShallowSchema(schema)
+	visible.Fields = slices.DeleteFunc(slices.Clone(schema.Fields), isSystem)
+	return visible
+}
+
+// NewSchemaHelper builds the field lookup shared by input planning and
+// expression preparation. Runtime columns such as $score are bound separately.
+func NewSchemaHelper(schema *schemapb.CollectionSchema) (*typeutil.SchemaHelper, error) {
+	return typeutil.CreateSchemaHelper(userVisibleSchema(schema))
+}
+
 // CompileDataFrameInputPlan resolves schema-backed chain inputs and builds their physical fetch plan.
 func CompileDataFrameInputPlan(repr *ChainRepr, schema *schemapb.CollectionSchema) (*DataFrameInputPlan, error) {
 	if repr == nil {
 		return nil, merr.WrapErrParameterInvalidMsg("function chain repr is nil")
 	}
-	schemaHelper, err := typeutil.CreateSchemaHelper(schema)
+	schemaHelper, err := NewSchemaHelper(schema)
 	if err != nil {
 		return nil, merr.Wrap(err, "function chain input plan: create schema helper")
 	}
 	return CompileDataFrameInputPlanWithSchemaHelper(repr, schemaHelper)
 }
 
-// CompileDataFrameInputPlanWithSchemaHelper resolves inputs using an existing schema helper.
+// CompileDataFrameInputPlanWithSchemaHelper resolves inputs using a helper from NewSchemaHelper.
 func CompileDataFrameInputPlanWithSchemaHelper(
 	repr *ChainRepr,
 	schemaHelper *typeutil.SchemaHelper,
@@ -230,6 +254,42 @@ func isRuntimeFunctionChainInput(name string) bool {
 	}
 }
 
+type resolvedSchemaField struct {
+	field      *schemapb.FieldSchema
+	nestedPath []string
+	bare       bool
+}
+
+func resolveSchemaField(
+	schemaHelper *typeutil.SchemaHelper,
+	name string,
+	requireSubscriptForPath bool,
+) (resolvedSchemaField, error) {
+	// Schema field names may also be expression keywords (for example,
+	// "threshold"). Resolve exact names before parsing nested path expressions.
+	if field, err := schemaHelper.GetFieldFromName(name); err == nil {
+		return resolvedSchemaField{field: field, bare: true}, nil
+	}
+	if requireSubscriptForPath && !internaltypeutil.IsSubscriptFieldExpr(name) {
+		return resolvedSchemaField{}, merr.WrapErrParameterInvalidMsg("invalid field input %q", name)
+	}
+	var columnInfo *planpb.ColumnInfo
+	if err := planparserv2.ParseIdentifier(schemaHelper, name, func(expr *planpb.Expr) error {
+		columnInfo = expr.GetColumnExpr().GetInfo()
+		return nil
+	}); err != nil {
+		return resolvedSchemaField{}, err
+	}
+	if columnInfo == nil {
+		return resolvedSchemaField{}, merr.WrapErrParameterInvalidMsg("input %q did not resolve to a column", name)
+	}
+	field, err := schemaHelper.GetFieldFromID(columnInfo.GetFieldId())
+	if err != nil {
+		return resolvedSchemaField{}, merr.WrapErrServiceInternalErr(err, "resolve input field %d", columnInfo.GetFieldId())
+	}
+	return resolvedSchemaField{field: field, nestedPath: columnInfo.GetNestedPath()}, nil
+}
+
 func resolveSchemaChainInput(
 	schemaHelper *typeutil.SchemaHelper,
 	name string,
@@ -239,27 +299,11 @@ func resolveSchemaChainInput(
 		return nil, merr.WrapErrParameterInvalidMsg("unsupported function chain system input %q", name)
 	}
 
-	// Schema field names may also be expression keywords (for example,
-	// "threshold"). Resolve exact names before parsing nested path expressions.
-	var nestedPath []string
-	field, err := schemaHelper.GetFieldFromName(name)
+	resolved, err := resolveSchemaField(schemaHelper, name, false)
 	if err != nil {
-		var columnInfo *planpb.ColumnInfo
-		if err := planparserv2.ParseIdentifier(schemaHelper, name, func(expr *planpb.Expr) error {
-			columnInfo = expr.GetColumnExpr().GetInfo()
-			return nil
-		}); err != nil {
-			return nil, merr.Wrap(err, "resolve function chain input")
-		}
-		if columnInfo == nil {
-			return nil, merr.WrapErrParameterInvalidMsg("function chain input %q did not resolve to a column", name)
-		}
-		field, err = schemaHelper.GetFieldFromID(columnInfo.GetFieldId())
-		if err != nil {
-			return nil, merr.Wrap(err, "resolve function chain input field")
-		}
-		nestedPath = columnInfo.GetNestedPath()
+		return nil, merr.Wrap(err, "resolve function chain input")
 	}
+	field, nestedPath := resolved.field, resolved.nestedPath
 	if field.GetIsDynamic() && !isExplicitMetaInput(name) {
 		return nil, merr.WrapErrParameterInvalidMsg(
 			"dynamic field input %q must use explicit %s[...] syntax", name, common.MetaFieldName)

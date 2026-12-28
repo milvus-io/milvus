@@ -200,7 +200,7 @@ func TestSnapshotExporter_V3StatsPreservedInExportedOCF(t *testing.T) {
 		InsertBinlogCount: 4,
 		DeleteNumRows:     7,
 		DeltaBinlogSize:   1024,
-		NullCounts:        map[int64]int64{101: 12},
+		NullCounts:        map[int64]int64{100: 0, 101: 12},
 	}
 	withFieldSizes := proto.Clone(expectedStats1).(*datapb.Statistics)
 	withFieldSizes.FieldLogicalSizes = &datapb.FieldLogicalSizes{
@@ -224,8 +224,15 @@ func TestSnapshotExporter_V3StatsPreservedInExportedOCF(t *testing.T) {
 	}}
 	seg1.Stats = withFieldSizes
 
-	// Legacy referenced V3 segment without persisted Stats but with complete insert binlogs
-	// including a populated nullable vector field.
+	// Legacy referenced V3 segment without persisted Stats, carrying full-row PB
+	// insert binlogs for a nullable vector field (Avro omits FieldNullCounts; #56808)
+	// plus a partial post-restart PB deltalog C=10 while the pinned manifest holds
+	// 1010 cumulative deletes (#56807). Export must leave Stats nil rather than
+	// baking DeleteNumRows=10 or fabricated NullCounts[101]=0.
+	deltaFile2C := path.Join(cm.RootPath(), "insert_log", "1", "10", "1002", "_delta", "delta-c.parquet")
+	require.NoError(t, cm.Write(ctx, deltaFile2C, []byte("delta-c")))
+	manifestFiles["1002"].DeltaFiles = []string{deltaFile2C}
+	manifestFiles["1002"].DeltaNumRows = 1010
 	seg2 := &datapb.SegmentDescription{
 		SegmentId:      1002,
 		PartitionId:    seg1.PartitionId,
@@ -237,6 +244,9 @@ func TestSnapshotExporter_V3StatsPreservedInExportedOCF(t *testing.T) {
 		Binlogs: []*datapb.FieldBinlog{
 			{FieldID: 100, Binlogs: []*datapb.Binlog{{LogID: 2, LogPath: dataFile2, EntriesNum: 2000, TimestampFrom: 100, TimestampTo: 200, MemorySize: 16_000}}},
 			{FieldID: 101, Binlogs: []*datapb.Binlog{{LogID: 3, LogPath: dataFile2, EntriesNum: 2000, TimestampFrom: 100, TimestampTo: 200, MemorySize: 2_000_000}}},
+		},
+		Deltalogs: []*datapb.FieldBinlog{
+			{FieldID: 0, Binlogs: []*datapb.Binlog{{LogID: 30, LogPath: deltaFile2C, EntriesNum: 10, MemorySize: 256}}},
 		},
 	}
 
@@ -251,8 +261,8 @@ func TestSnapshotExporter_V3StatsPreservedInExportedOCF(t *testing.T) {
 		ManifestPath:   manifest3,
 	}
 
-	// Partial delete-only Stats with complete insert binlogs: export fills insert size
-	// and nullable vector NullCounts while retaining cumulative delete counters.
+	// Partial delete-only Stats with PB insert binlogs: export preserves the existing
+	// delete counters verbatim without deriving insert stats from PB Binlogs.
 	seg4 := &datapb.SegmentDescription{
 		SegmentId:      1004,
 		PartitionId:    seg1.PartitionId,
@@ -272,8 +282,8 @@ func TestSnapshotExporter_V3StatsPreservedInExportedOCF(t *testing.T) {
 		},
 	}
 
-	// Single backfilled column group covering all rows (missing pk 100): preserves full-row
-	// NullCounts[101] without leaking partial InsertBinlogSize, InsertBinlogCount, or LoadResource.
+	// Legacy V3 segment with a single backfilled column group in PB Binlogs (missing pk 100):
+	// export leaves Stats nil so restore recomputes exact stats from the pinned manifest.
 	seg5 := &datapb.SegmentDescription{
 		SegmentId:      1005,
 		PartitionId:    seg1.PartitionId,
@@ -345,35 +355,25 @@ func TestSnapshotExporter_V3StatsPreservedInExportedOCF(t *testing.T) {
 	assert.Empty(t, byID[1001].GetBinlogs(), "exported V3 snapshot strips Binlogs")
 	assert.True(t, proto.Equal(expectedStats1, byID[1001].GetStats()), "exported V3 snapshot preserves Stats without FieldLogicalSizes")
 
+	// Legacy pre-Stats V3 snapshots (including segments whose PB Binlogs may be stale after
+	// Spark backfill) must NOT bake PB-derived Stats into exported manifests; restore recomputes
+	// exact statistics directly from the copied manifest data.
 	assert.Empty(t, byID[1002].GetBinlogs(), "exported legacy V3 snapshot strips Binlogs")
-	require.NotNil(t, byID[1002].GetStats())
-	assert.Equal(t, int64(2_016_000), byID[1002].GetStats().GetInsertBinlogSize())
-	assert.Equal(t, int64(2), byID[1002].GetStats().GetInsertBinlogCount())
-	assert.Equal(t, uint64(100), byID[1002].GetStats().GetTimestampFrom())
-	assert.Equal(t, uint64(200), byID[1002].GetStats().GetTimestampTo())
-	nullCount, hasVecNullCount := byID[1002].GetStats().GetNullCounts()[101]
-	assert.True(t, hasVecNullCount, "nullable vector field presence is preserved in derived NullCounts")
-	assert.Zero(t, nullCount)
+	assert.Nil(t, byID[1002].GetStats(), "legacy V3 snapshot without Stats exports with nil Stats")
 
 	assert.Empty(t, byID[1003].GetBinlogs())
-	assert.Nil(t, byID[1003].GetStats(), "manifest-only V3 segment without stats does not bake schema estimates into export")
+	assert.Nil(t, byID[1003].GetStats(), "manifest-only V3 segment without stats stays nil in export")
 
+	// Partial delete-only Stats retains its delete counters verbatim without baking PB Binlogs.
 	assert.Empty(t, byID[1004].GetBinlogs())
 	require.NotNil(t, byID[1004].GetStats())
-	assert.Equal(t, int64(2_016_000), byID[1004].GetStats().GetInsertBinlogSize())
+	assert.Zero(t, byID[1004].GetStats().GetInsertBinlogSize())
 	assert.Equal(t, int64(50), byID[1004].GetStats().GetDeleteNumRows())
 	assert.Equal(t, int64(1024), byID[1004].GetStats().GetDeltaBinlogSize())
-	_, hasSeg4VecNulls := byID[1004].GetStats().GetNullCounts()[101]
-	assert.True(t, hasSeg4VecNulls, "delete-only Stats with complete Binlogs must preserve nullable vector NullCounts on export")
+	assert.Equal(t, int64(2), byID[1004].GetStats().GetDeltaBinlogCount())
 
 	assert.Empty(t, byID[1005].GetBinlogs())
-	require.NotNil(t, byID[1005].GetStats())
-	assert.Zero(t, byID[1005].GetStats().GetInsertBinlogSize())
-	assert.Zero(t, byID[1005].GetStats().GetInsertBinlogCount())
-	assert.Nil(t, byID[1005].GetStats().GetLoadResource(), "partial column group must not leak partial LoadResource into export")
-	assert.Empty(t, byID[1005].GetStats().GetFormats())
-	_, hasSeg5VecNulls := byID[1005].GetStats().GetNullCounts()[101]
-	assert.True(t, hasSeg5VecNulls, "full-row backfilled column group keeps NullCounts entry")
+	assert.Nil(t, byID[1005].GetStats(), "legacy V3 segment without Stats exports with nil Stats")
 
 	assert.Empty(t, byID[1006].GetBinlogs())
 	assert.Nil(t, byID[1006].GetStats(), "partial-row binlog slice must not pollute exported Stats")

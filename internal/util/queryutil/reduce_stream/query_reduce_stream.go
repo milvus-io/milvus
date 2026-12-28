@@ -182,6 +182,8 @@ type OrderedReduceStream struct {
 	deduplicatePKs bool                          // Per-vchannel Query: resolve duplicate PK versions by timestamp.
 	outputBuffer   []queryReduceUnit             // Holds an oversize Unit deferred to the next Chunk.
 	seenPKs        map[any]struct{}              // Query ORDER BY: detect duplicate PKs across vchannels.
+	hasLimit       bool                          // Enforces remaining on Proxy plain non-ORDER BY Query.
+	remaining      int64                         // Positive candidate window (rows or elements) when hasLimit is true.
 	orderByLimit   int64                         // Per-vchannel Query ORDER BY: candidate limit after deduplication.
 	outputChunks   []*internalpb.RetrieveResults // Query ORDER BY: sorted Chunks prepared after draining workers.
 	outputIndex    int                           // Index of the next prepared ORDER BY Chunk.
@@ -200,6 +202,7 @@ type OrderedReduceStream struct {
 
 // NewReduceStream creates the Query ReduceStream selected by request semantics.
 func NewReduceStream(
+	ctx context.Context,
 	request *internalpb.RetrieveRequest,
 	schema *schemapb.CollectionSchema,
 	childStreams []ReduceStream,
@@ -212,7 +215,7 @@ func NewReduceStream(
 		if schema == nil {
 			return nil, merr.WrapErrServiceInternalMsg("Query aggregation ReduceStream requires a collection schema")
 		}
-		return newUnOrderedReduceStream(request, schema, childStreams, chunkBytes)
+		return newUnOrderedReduceStream(ctx, request, schema, childStreams, chunkBytes)
 	}
 	if request.GetIsCount() {
 		return nil, merr.WrapErrServiceUnimplemented(status.Error(codes.Unimplemented, "Query ReduceStream requires an aggregate plan for count"))
@@ -239,18 +242,22 @@ func NewReduceStream(
 	}
 	if len(stream.orderByFields) > 0 {
 		stream.seenPKs = make(map[any]struct{})
+	} else if request.GetLimit() > 0 {
+		stream.hasLimit = true
+		stream.remaining = request.GetLimit()
 	}
 	return stream, nil
 }
 
 // NewShardReduceStream resolves worker duplicate PKs by timestamp.
 // ORDER BY drains workers before sorting because a later version can change rank.
-func NewShardReduceStream(request *internalpb.RetrieveRequest, schema *schemapb.CollectionSchema, childStreams []ReduceStream, chunkBytes int) (ReduceStream, error) {
-	stream, err := NewReduceStream(request, schema, childStreams, chunkBytes)
+func NewShardReduceStream(ctx context.Context, request *internalpb.RetrieveRequest, schema *schemapb.CollectionSchema, childStreams []ReduceStream, chunkBytes int) (ReduceStream, error) {
+	stream, err := NewReduceStream(ctx, request, schema, childStreams, chunkBytes)
 	if err != nil {
 		return nil, err
 	}
 	if ordered, ok := stream.(*OrderedReduceStream); ok {
+		ordered.hasLimit = false
 		if len(ordered.orderByFields) == 0 {
 			ordered.deduplicatePKs = true
 		} else {
@@ -281,7 +288,7 @@ func (s *OrderedReduceStream) Recv() (*internalpb.RetrieveResults, error) {
 	for _, unit := range outputBuffer {
 		outputBytes += unit.byteSize
 	}
-	for s.deduplicatePKs || outputBytes < s.chunkBytes {
+	for s.deduplicatePKs || (outputBytes < s.chunkBytes && (!s.hasLimit || s.remaining > 0)) {
 		readyBuffers, err := s.getReadyBuffers()
 		if err != nil {
 			return nil, s.fail(err)
@@ -335,14 +342,24 @@ func (s *OrderedReduceStream) Recv() (*internalpb.RetrieveResults, error) {
 // It returns the updated buffer, its byte size, and whether the Chunk is ready.
 func (s *OrderedReduceStream) produceNextUnit(readyBuffers []*orderedChildBuffer, outputBuffer []queryReduceUnit, outputBytes int) ([]queryReduceUnit, int, bool, error) {
 	winner := readyBuffers[0]
+	duplicateWinnerPK := false
 	for _, candidate := range readyBuffers[1:] {
 		comparison, err := compareRetrieveUnits(candidate.front(), winner.front(), s.orderByFields)
 		if err != nil {
 			return outputBuffer, outputBytes, false, err
 		}
 		// Match Batch: select the newest available version before a child drains.
-		if comparison < 0 || (comparison == 0 && s.deduplicatePKs && candidate.front().timestamp() > winner.front().timestamp()) {
+		if comparison < 0 {
 			winner = candidate
+			duplicateWinnerPK = false
+		} else if comparison == 0 {
+			if s.deduplicatePKs {
+				if candidate.front().timestamp() > winner.front().timestamp() {
+					winner = candidate
+				}
+			} else if s.seenPKs == nil {
+				duplicateWinnerPK = true
+			}
 		}
 	}
 
@@ -391,8 +408,23 @@ func (s *OrderedReduceStream) produceNextUnit(readyBuffers []*orderedChildBuffer
 			return outputBuffer, outputBytes, false, merr.WrapErrServiceInternalMsg("Query child streams are not ordered by primary key")
 		}
 	}
+	if duplicateWinnerPK {
+		// Plain cross-vchannel Query: a sibling vchannel head carried the same PK
+		// during winner selection, so reject even if this row fills the LIMIT window.
+		return outputBuffer, outputBytes, false, merr.WrapErrDataIntegrityMsg("duplicate PK %v found across Query child streams", unit.pk())
+	}
 	s.lastPK = unit.pk()
 	s.hasLastPK = true
+	if s.hasLimit {
+		n := int64(1)
+		if s.elementLevel {
+			n = int64(len(unit.result.GetElementIndices()[unit.rowIndex].GetIndices()))
+		}
+		s.remaining -= n
+		if s.remaining <= 0 {
+			return append(outputBuffer, unit), outputBytes + unitBytes, true, nil
+		}
+	}
 	return append(outputBuffer, unit), outputBytes + unitBytes, false, nil
 }
 
@@ -524,6 +556,8 @@ func buildRetrieveChunk(units []queryReduceUnit) (*internalpb.RetrieveResults, e
 
 // UnOrderedReduceStream merges Query groups and aggregates without depending on child arrival order.
 type UnOrderedReduceStream struct {
+	ctx          context.Context
+	cancel       context.CancelFunc
 	recvMu       sync.Mutex                                        // Serializes Recv and cleanup after cancellation.
 	childStreams *reduce.ChildStreams[*internalpb.RetrieveResults] // Receives and closes child streams.
 	childBuffers []*internalpb.RetrieveResults                     // Holds available partial results, one Chunk per child.
@@ -540,6 +574,7 @@ type UnOrderedReduceStream struct {
 }
 
 func newUnOrderedReduceStream(
+	ctx context.Context,
 	request *internalpb.RetrieveRequest,
 	schema *schemapb.CollectionSchema,
 	childStreams []ReduceStream,
@@ -558,7 +593,9 @@ func newUnOrderedReduceStream(
 	if len(request.GetGroupByFieldIds()) > 0 {
 		outputBuffer = reducer.NewBuffer()
 	}
+	ctx, cancel := context.WithCancel(ctx)
 	return &UnOrderedReduceStream{
+		ctx: ctx, cancel: cancel,
 		childStreams: reduce.NewChildStreams[*internalpb.RetrieveResults](childStreams),
 		childBuffers: make([]*internalpb.RetrieveResults, len(childStreams)),
 		reducer:      reducer,
@@ -600,12 +637,12 @@ func (s *UnOrderedReduceStream) Recv() (*internalpb.RetrieveResults, error) {
 			}
 			if s.outputBuffer != nil {
 				// Group By retains earlier contributions in outputBuffer's group map.
-				err = s.outputBuffer.Merge(partialResults)
+				err = s.outputBuffer.Merge(s.ctx, partialResults)
 			} else {
 				// Global aggregation has no group map. Merge is stateless, so include
 				// the partial accumulated from earlier Chunks.
 				partialResults = append(partialResults, reduced)
-				reduced, err = s.reducer.Merge(context.Background(), partialResults)
+				reduced, err = s.reducer.Merge(s.ctx, partialResults)
 			}
 			if err != nil {
 				return nil, s.fail(err)
@@ -617,7 +654,7 @@ func (s *UnOrderedReduceStream) Recv() (*internalpb.RetrieveResults, error) {
 
 		if s.outputBuffer != nil {
 			var err error
-			reduced, err = s.outputBuffer.Result()
+			reduced, err = s.outputBuffer.Drain()
 			if err != nil {
 				return nil, s.fail(err)
 			}
@@ -628,7 +665,11 @@ func (s *UnOrderedReduceStream) Recv() (*internalpb.RetrieveResults, error) {
 		}
 		result.Status = merr.Success()
 		s.attachMetadata(result)
-		s.outputChunks, err = SplitRetrieveResult(result, s.chunkBytes)
+		s.outputChunks = nil
+		err = splitRetrieveResult(result, s.chunkBytes, true, func(chunk *internalpb.RetrieveResults) error {
+			s.outputChunks = append(s.outputChunks, chunk)
+			return nil
+		})
 		if err != nil {
 			return nil, s.fail(err)
 		}
@@ -727,6 +768,7 @@ func (s *UnOrderedReduceStream) fail(err error) error {
 }
 
 func (s *UnOrderedReduceStream) Close() error {
+	s.cancel()
 	s.childStreams.Cancel()
 	s.recvMu.Lock()
 	defer s.recvMu.Unlock()
@@ -735,6 +777,7 @@ func (s *UnOrderedReduceStream) Close() error {
 
 // closeChildren runs with recvMu held, including on the Recv error path.
 func (s *UnOrderedReduceStream) closeChildren() error {
+	s.cancel()
 	if s.closed {
 		return s.closeErr
 	}
@@ -756,78 +799,115 @@ func (s *UnOrderedReduceStream) Interrupt() (*internalpb.RetrieveResults, error)
 	return nil, merr.WrapErrServiceUnimplemented(status.Error(codes.Unimplemented, "Query ReduceStream Interrupt is not implemented"))
 }
 
-// SplitRetrieveResult splits one materialized Query result into byte-threshold Chunks.
-func SplitRetrieveResult(result *internalpb.RetrieveResults, chunkBytes int) ([]*internalpb.RetrieveResults, error) {
+// SplitRetrieveResult emits one materialized Query result as byte-threshold Chunks.
+// A result that fits in one Chunk is forwarded unchanged, not copied.
+// Multi-Chunk output uses zero-copy bounded sub-slicing suitable for immediate
+// gRPC serialization; in-process streams that retain outputChunks call
+// splitRetrieveResult(..., copyChunks=true) so consumed Chunks do not pin the
+// full backing array.
+func SplitRetrieveResult(result *internalpb.RetrieveResults, chunkBytes int, send func(*internalpb.RetrieveResults) error) error {
+	return splitRetrieveResult(result, chunkBytes, false, send)
+}
+
+func splitRetrieveResult(result *internalpb.RetrieveResults, chunkBytes int, copyChunks bool, send func(*internalpb.RetrieveResults) error) error {
 	if result == nil {
-		return nil, merr.WrapErrServiceInternalMsg("cannot split a nil Query result")
+		return merr.WrapErrServiceInternalMsg("cannot split a nil Query result")
+	}
+	if !merr.Ok(result.GetStatus()) {
+		return merr.Error(result.GetStatus())
 	}
 	if chunkBytes <= 0 {
-		return nil, merr.WrapErrServiceInternalMsg("Query Chunk bytes must be positive, got %d", chunkBytes)
+		return merr.WrapErrServiceInternalMsg("Query Chunk bytes must be positive, got %d", chunkBytes)
+	}
+	if send == nil {
+		return merr.WrapErrServiceInternalMsg("SplitRetrieveResult requires a send callback")
 	}
 	if _, err := queryutil.PrepareComputedResults([]*internalpb.RetrieveResults{result}); err != nil {
-		return nil, err
+		return err
+	}
+	if err := queryutil.ValidateElementLevelConsistency([]*internalpb.RetrieveResults{result}, nil); err != nil {
+		return err
 	}
 	rowCount := queryutil.GetRowCount(result)
 	if rowCount == 0 {
-		return []*internalpb.RetrieveResults{proto.Clone(result).(*internalpb.RetrieveResults)}, nil
+		return send(result)
+	}
+	compactOffsets, err := queryutil.ValidateRetrieveResultBounds(result, rowCount)
+	if err != nil {
+		return err
 	}
 
-	chunks := make([]*internalpb.RetrieveResults, 0)
-	units := make([]queryReduceUnit, 0)
+	first := true
+	emit := func(start, end int) error {
+		var chunk *internalpb.RetrieveResults
+		var err error
+		if copyChunks {
+			rows := make([]queryutil.RowRef, end-start)
+			for i := start; i < end; i++ {
+				rows[i-start] = queryutil.NewRowRef(0, int64(i))
+			}
+			chunk, err = queryutil.BuildMergedRetrieveResults([]*internalpb.RetrieveResults{result}, rows, nil)
+		} else {
+			chunk, err = queryutil.RangeSliceRetrieveResults(result, start, end, compactOffsets)
+		}
+		if err != nil {
+			return err
+		}
+		chunk.Status = merr.Success()
+		if first {
+			// Workers materialize the result before splitting it, so HasMoreResult is
+			// already known. Carry it in the first Chunk, including an empty result.
+			chunk.Base = result.GetBase()
+			chunk.ReqID = result.GetReqID()
+			chunk.SealedSegmentIDsRetrieved = append([]int64(nil), result.GetSealedSegmentIDsRetrieved()...)
+			chunk.ChannelIDsRetrieved = append([]string(nil), result.GetChannelIDsRetrieved()...)
+			chunk.GlobalSealedSegmentIDs = append([]int64(nil), result.GetGlobalSealedSegmentIDs()...)
+			chunk.CostAggregation = result.GetCostAggregation()
+			chunk.AllRetrieveCount = result.GetAllRetrieveCount()
+			chunk.HasMoreResult = result.GetHasMoreResult()
+			chunk.ScannedRemoteBytes = result.GetScannedRemoteBytes()
+			chunk.ScannedTotalBytes = result.GetScannedTotalBytes()
+			chunk.FeatureBits = result.GetFeatureBits()
+			chunk.MvccTimestamp = result.GetMvccTimestamp()
+			first = false
+		}
+		return send(chunk)
+	}
+
+	start := 0
 	accumulatedBytes := 0
 	buffer := orderedChildBuffer{sizeRow: queryutil.NewOrderedRowSizeCalculator(result.GetFieldsData(), result.GetComputedResults(), nil).RowSize}
 	for row := 0; row < rowCount; row++ {
-		unit := queryReduceUnit{result: result, rowIndex: int64(row)}
-		unitBytes, err := buffer.reducibleByteSize(unit)
+		unitBytes, err := buffer.reducibleByteSize(queryReduceUnit{result: result, rowIndex: int64(row)})
 		if err != nil {
-			return nil, err
+			return err
 		}
-		if unitBytes > chunkBytes && len(units) > 0 {
-			chunk, err := buildRetrieveChunk(units)
-			if err != nil {
-				return nil, err
+		if unitBytes > chunkBytes && row > start {
+			if err := emit(start, row); err != nil {
+				return err
 			}
-			chunks = append(chunks, chunk)
-			units = nil
+			start = row
 			accumulatedBytes = 0
 		}
-		units = append(units, unit)
 		accumulatedBytes += unitBytes
+		if first && row == rowCount-1 && (result.GetIds() == nil || result.GetIds().GetIdField() != nil) {
+			// All Units fit one Chunk under the existing sizing rules. Forward
+			// the original result unchanged instead of slicing.
+			return send(result)
+		}
 		if accumulatedBytes < chunkBytes {
 			continue
 		}
-		chunk, err := buildRetrieveChunk(units)
-		if err != nil {
-			return nil, err
+		if err := emit(start, row+1); err != nil {
+			return err
 		}
-		chunks = append(chunks, chunk)
-		units = nil
+		start = row + 1
 		accumulatedBytes = 0
 	}
-	if len(units) > 0 {
-		chunk, err := buildRetrieveChunk(units)
-		if err != nil {
-			return nil, err
-		}
-		chunks = append(chunks, chunk)
+	if start < rowCount {
+		return emit(start, rowCount)
 	}
-
-	// Workers materialize the result before splitting it, so HasMoreResult is
-	// already known. Carry it in the first Chunk, including an empty result.
-	first := chunks[0]
-	first.Base = result.GetBase()
-	first.ReqID = result.GetReqID()
-	first.SealedSegmentIDsRetrieved = append([]int64(nil), result.GetSealedSegmentIDsRetrieved()...)
-	first.ChannelIDsRetrieved = append([]string(nil), result.GetChannelIDsRetrieved()...)
-	first.GlobalSealedSegmentIDs = append([]int64(nil), result.GetGlobalSealedSegmentIDs()...)
-	first.CostAggregation = result.GetCostAggregation()
-	first.AllRetrieveCount = result.GetAllRetrieveCount()
-	first.HasMoreResult = result.GetHasMoreResult()
-	first.ScannedRemoteBytes = result.GetScannedRemoteBytes()
-	first.ScannedTotalBytes = result.GetScannedTotalBytes()
-	first.FeatureBits = result.GetFeatureBits()
-	first.MvccTimestamp = result.GetMvccTimestamp()
-	return chunks, nil
+	return nil
 }
 
 func mergeQueryCost(current, incoming *internalpb.CostAggregation) *internalpb.CostAggregation {

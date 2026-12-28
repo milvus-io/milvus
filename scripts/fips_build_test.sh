@@ -19,7 +19,7 @@
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
-unset GOFIPS140 MILVUS_FIPS_ENABLED USE_ASAN USE_TSAN WITH_GPU
+unset GOFIPS140 MILVUS_FIPS_ENABLED USE_ASAN USE_TSAN WITH_GPU WITH_SSL
 
 # Read the environment of a Make recipe, as seen by the Go toolchain.
 build_settings() {
@@ -47,6 +47,14 @@ check_settings "v1.0.0|dynamic,custom,use_asan,cuda,milvus_fips" \
 
 check_settings "v1.0.0|dynamic,custom,milvus_fips" \
     MILVUS_FIPS_ENABLED=ON 'MILVUS_GO_BUILD_TAGS=custom   milvus_fips'
+
+check_settings "|dynamic,custom" OS=Linux WITH_SSL=system MILVUS_GO_BUILD_TAGS=custom
+check_settings "v1.0.0|dynamic,custom,milvus_fips" OS=Linux WITH_SSL=system \
+    MILVUS_FIPS_ENABLED=ON MILVUS_GO_BUILD_TAGS=custom
+if build_settings WITH_SSL=unknown >/dev/null 2>&1; then
+    echo "Unsupported WITH_SSL value was accepted" >&2
+    exit 1
+fi
 
 # Embedded quotes change how Go parses the entire list, including the required tag.
 for tags in "'dynamic' 'custom'" '"dynamic" "custom"'; do

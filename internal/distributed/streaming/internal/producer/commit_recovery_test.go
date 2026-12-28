@@ -123,7 +123,7 @@ func TestLostCommitResponseDoesNotReplayTransaction(t *testing.T) {
 				defer rp.Close()
 				msgs := []message.MutableMessage{createRealInsertMessage(t, "test-v"), createRealInsertMessage(t, "test-v")}
 				if cas {
-					msgs = []message.MutableMessage{createRealPartialUpdateInsertMessage(t, "test-v")}
+					msgs = []message.MutableMessage{createRealInsertMessage(t, "test-v"), createRealPartialUpdateUpsertMessage(t, "test-v")}
 				}
 				guard, err := rp.BeginProduce(context.Background(), msgs...)
 				require.NoError(t, err)
@@ -258,7 +258,7 @@ func TestTransactionRetryUsesServerOutcome(t *testing.T) {
 						defer p.Close()
 						msgs := []message.MutableMessage{createRealInsertMessage(t, "test-v"), createRealInsertMessage(t, "test-v")}
 						if cas {
-							msgs = []message.MutableMessage{createRealPartialUpdateInsertMessage(t, "test-v")}
+							msgs = []message.MutableMessage{createRealInsertMessage(t, "test-v"), createRealPartialUpdateUpsertMessage(t, "test-v")}
 						}
 						ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 						defer cancel()
@@ -297,9 +297,9 @@ func createRealInsertMessage(t *testing.T, vchannel string) message.MutableMessa
 	return message.NewInsertMessageBuilderV1().WithHeader(&message.InsertMessageHeader{CollectionId: 1}).WithBody(&msgpb.InsertRequest{CollectionID: 1}).WithVChannel(vchannel).MustBuildMutable()
 }
 
-func createRealPartialUpdateInsertMessage(t *testing.T, vchannel string) message.MutableMessage {
+func createRealPartialUpdateUpsertMessage(t *testing.T, vchannel string) message.MutableMessage {
 	t.Helper()
-	builder := message.NewInsertMessageBuilderV1().WithHeader(&message.InsertMessageHeader{CollectionId: 1}).WithBody(&msgpb.InsertRequest{CollectionID: 1}).WithVChannel(vchannel)
+	builder := message.NewUpsertMessageBuilderV2().WithHeader(&message.UpsertMessageHeader{CollectionId: 1}).WithBody(&message.UpsertMessageBody{}).WithVChannel(vchannel)
 	require.NoError(t, builder.AddPartialUpdateCAS(&messagespb.PartialUpdateCAS{ReadTs: 100, ObservedPchannelTerm: 2}))
 	return builder.MustBuildMutable()
 }

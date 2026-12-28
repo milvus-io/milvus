@@ -454,6 +454,52 @@ func (suite *QueryHookSuite) TestOptimizeSearchParam() {
 	})
 }
 
+type groupByHook struct {
+	QueryHook
+	params map[string]any
+}
+
+func (h *groupByHook) Run(params map[string]any) error {
+	h.params = params
+	params[common.RecallEvalKey] = true
+	params[common.GlobalRefineKey] = params[common.SearchTopkRatioKey] != nil
+	return nil
+}
+
+func (suite *QueryHookSuite) TestPluralGroupByDisablesANNOptimizations() {
+	paramtable.Init()
+	cfg := &paramtable.Get().AutoIndexConfig
+	for item, value := range map[*paramtable.ParamItem]string{
+		&cfg.Enable: "true", &cfg.EnableOptimize: "true",
+		&cfg.GlobalRefineEnable: "true", &cfg.GlobalRefineMinDimThreshold: "256",
+		&cfg.GlobalRefineSearchTopkRatio: "4", &cfg.GlobalRefineRefineTopkRatio: "2",
+	} {
+		old := item.SwapTempValue(value)
+		suite.T().Cleanup(func() { item.SwapTempValue(old) })
+	}
+
+	data, err := proto.Marshal(&planpb.PlanNode{Node: &planpb.PlanNode_VectorAnns{VectorAnns: &planpb.VectorANNS{
+		FieldId: 100, VectorType: planpb.VectorType_FloatVector,
+		QueryInfo: &planpb.QueryInfo{
+			Topk: 100, SearchParams: "{}", GroupByFieldId: -1, GroupByFieldIds: []int64{101, 102},
+			SearchTopkRatio: 4, RefineTopkRatio: 2,
+		},
+	}}})
+	suite.Require().NoError(err)
+	req := &querypb.SearchRequest{Req: &internalpb.SearchRequest{
+		SerializedExprPlan: data, SearchType: internalpb.SearchType_PURE_ANN_SEARCH_NO_FILTER,
+		IsTopkReduce: true, IsRecallEvaluation: true,
+	}}
+	hook := &groupByHook{}
+	optimized, err := OptimizeSearchParams(suite.T().Context(), req, hook, 2, false, func(int64) int64 { return 512 }, "")
+	suite.Require().NoError(err)
+	suite.Equal(false, hook.params[common.WithOptimizeKey])
+	suite.NotContains(hook.params, common.SearchTopkRatioKey)
+	suite.NotContains(hook.params, common.RefineTopkRatioKey)
+	suite.verifyGlobalRefineRatios(optimized, 0, 0)
+	suite.False(optimized.GetReq().GetIsRecallEvaluation())
+}
+
 func TestShouldUseTwoStageSearch(t *testing.T) {
 	paramtable.Init()
 	paramtable.Get().Save(paramtable.Get().AutoIndexConfig.TwoStageSearchEnabled.Key, "true")

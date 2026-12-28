@@ -186,7 +186,7 @@ func validateUpsert(header *UpsertMessageHeader, body *UpsertMessageBody, primar
 		}
 	}
 	if cas := body.GetPartialUpdateCas(); cas != nil {
-		if err := validatePartialUpdateCAS(cas); err != nil {
+		if err := ValidatePartialUpdateCAS(cas); err != nil {
 			return nil, err
 		}
 	}

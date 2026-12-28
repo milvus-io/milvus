@@ -1,6 +1,6 @@
 # Grep NGRAM Index Acceleration
 
-Created: 2026-11-03. Updated: 2026-11-30.
+Created: 2026-11-03. Updated: 2026-12-10.
 
 This document describes the current implementation and is the single maintained reference for Grep/NGRAM index design. Grep arguments, matching results, and the overall QueryScan protocol are covered by the [Grep integration design](20261008-segcore-grep-ripgrep-integration.md). Historical proposals and development logs are excluded; measured performance and its verification limits are summarized in Section 7.
 
@@ -9,7 +9,7 @@ This document describes the current implementation and is the single maintained 
 - TEXT supports explicitly created NGRAM indexes through the existing scalar index build, persistence, and load paths.
 - Grep extracts necessary literal conditions from Rust regex HIR and transfers them to C++ through Protobuf.
 - Sealed VARCHAR/TEXT segments can filter candidates through the dedicated `INgramReader` condition-tree interface, then read original values and perform exact matching in Rust.
-- Eligible VARCHAR queries scan a prefix bounded by input rows and UTF-8 bytes, returning when the limit is satisfied or querying the unread suffix through NGRAM when the budget is exhausted. TEXT remains index-first.
+- Eligible VARCHAR queries scan a prefix bounded by input rows and original field bytes, returning when the limit is satisfied or querying the unread suffix through NGRAM when the budget is exhausted. TEXT remains index-first.
 - This design does not introduce TEXT AUTOINDEX/HYBRID, integrate FM-index, add an index file format, or enable ordinary LIKE, `=~`, and `!~` filters on TEXT.
 
 Long, mostly distinct documents are a target workload, not a data prerequisite. Short texts, duplicate values, NULLs, empty strings, Unicode, embedded NULs, and newlines must remain correct. Distinct documents may share many grams, so full-value cardinality does not establish substring selectivity.
@@ -155,7 +155,7 @@ The prefix has two independent internal budgets:
 | Budget | Bound |
 |---|---|
 | Input positions | `min(input_count, clamp(2 * limit, 32, 256))`, saturating before multiplication |
-| Logical text bytes | 256 KiB of complete UTF-8 field values passed to prefix matching |
+| Logical text bytes | 256 KiB of original field bytes passed to prefix matching |
 | Batch size | Existing read window, remaining row budget, remaining result quota, and bounded batch growth |
 
 The first batch has at most 32 positions; subsequent batches grow up to twice the largest accepted batch. Borrowed views expose value lengths before matching. Only the longest contiguous prefix fitting both budgets is accepted. A value that exceeds the remaining byte budget is left in the unread suffix, including when it is the first value; it is never skipped or split. NULLs and empty strings consume a row position but no bytes. Duplicate input positions consume budget independently.
@@ -182,9 +182,10 @@ These budgets are C++ implementation constants, not paramtable settings or RPC/C
 - Execution follows the original offsets array rather than sorting by row offset. Returned positions refer to the original input, preserving duplicate-record semantics.
 - Sealed and Growing VARCHAR both pass absolute segment offsets to a bounded Column Take. Grep consumes each borrowed batch before advancing by the returned count; storage block lookup, batch boundaries, and any pins stay inside the column.
 - Offsets are bounds-checked before indexing the segment-row candidate bitmap. Column Take validates data accesses; sealed VARCHAR no longer reproduces the old Cell-boundary-dependent read-ahead validation of unused offsets. Probe may therefore finish before inspecting an invalid unread suffix. Whole-batch owned/TEXT reads retain their batch validation.
-- The Index path collects candidate offsets per window rather than materializing every candidate offset at once. Ordinary Scan/Index raw reads still use window-sized batches and are not uniformly capped by the remaining limit; Rust matching stops according to the remaining quota.
+- The Index path materializes all selected offsets and their original input positions once, then releases the candidate bitmap. Scan borrows the original offsets. Both paths share the subsequent read and matching loops. For a VARCHAR Probe-to-Index transition, only the unread suffix is materialized; its position map still refers to the original input. Duplicate offsets remain duplicate input positions, even when TEXT reads deduplicate physical values within a batch.
+- Loaded sealed internal TEXT uses the same adaptive read windows for Scan and NGRAM, independently of the result limit. Small remaining quotas use one lookahead batch, expanding to five after a zero-hit batch; `maxScanRows` can further bound lookahead.
 - Inline TEXT uses Batch Take to retain the requested source Cells through the whole logical read batch. If any non-null value references a LOB, source views are released and the whole batch goes through the existing bulk reader before matching, preserving LOB read failures even when an earlier inline value would satisfy limit. Owned TEXT reads deduplicate repeated physical offsets within a batch, then map the fetched values back to all input positions.
-- After candidate generation, `index.reset()` releases the reader pin while the candidate bitmap remains independently owned. RAII releases resources on early return or exceptions; the sealed read lease continues to cover raw reads.
+- After candidate generation, `index.reset()` releases the reader pin. The bitmap is discarded after offsets and positions have been materialized. Invalid offsets are retained for validation by the consuming read path rather than silently pruned. RAII releases resources on early return or exceptions; the sealed read lease continues to cover raw reads.
 - `-m` caps matching lines that open context windows per record, not index candidate count or the Query limit. Matches in pending after-context retain rg JSON submatches without extending the window. A final `-m 0` returns a typed empty result after argument/request validation but before regex compilation, index lookup or raw reads; invalid regex syntax and literal LF are skipped in this case. Cancellation checks remain active. Positive values retain the routing described above.
 - `-A/-B/-C` only expand the returned lines within matching documents. They do not change necessary conditions, NGRAM candidate selection or Probe eligibility. Context is read from each candidate's original text and charged to the existing output budget. See [Grep context lines](20261008-segcore-grep-ripgrep-integration.md#context-lines--a---b---c).
 

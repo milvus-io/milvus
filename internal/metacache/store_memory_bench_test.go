@@ -186,16 +186,20 @@ func decodeSegMemSegments(c segMemCase, templates [][]byte, n int) []*datapb.Seg
 
 // segMemCatalog serves decoded segments to LoadFromCatalog.
 type segMemCatalog struct {
-	metastore.DataCoordCatalog
+	metastore.GenericCatalog
 	list func() []*datapb.SegmentInfo
 }
 
-func (c *segMemCatalog) ListSegments(context.Context, int64) ([]*datapb.SegmentInfo, error) {
-	return c.list(), nil
-}
-
-func (c *segMemCatalog) ListChannelCheckpoint(context.Context) (map[string]*msgpb.MsgPosition, error) {
-	return map[string]*msgpb.MsgPosition{}, nil
+// List lists the segments, with their binlogs on the records; every other
+// type, binlogs and channel checkpoints included, is empty.
+func (c *segMemCatalog) List(_ context.Context, t *metastore.ModelType, _ []string, _ metastore.ListOptions) (metastore.ListResult, error) {
+	var res metastore.ListResult
+	if t == metastore.SegmentType {
+		for _, segment := range c.list() {
+			res.Values = append(res.Values, segment)
+		}
+	}
+	return res, nil
 }
 
 func heapAllocAfterGC() uint64 {

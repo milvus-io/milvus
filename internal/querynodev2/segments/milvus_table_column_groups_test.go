@@ -26,18 +26,14 @@ import (
 	"github.com/bytedance/mockey"
 	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
-	"go.uber.org/atomic"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/mocks/util/mock_segcore"
-	"github.com/milvus-io/milvus/internal/querynodev2/segments/state"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
-	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 // A target imported before the import checked source paths may record column
@@ -122,7 +118,7 @@ func commitMilvusTableTargetFile(t *testing.T, format, path string, own bool) st
 	}
 	manifest, err := packed.CommitManifestUpdates(
 		packed.MarshalManifestPath(basePath, packed.ManifestEarliest),
-		createStorageConfig(),
+		packed.CreateStorageConfig(),
 		&packed.ManifestUpdates{ColumnGroups: []packed.ColumnGroupEntry{
 			{Columns: []string{"100"}, Format: "parquet", Files: []packed.ColumnGroupFileEntry{
 				{Path: valid + "1.parquet", EndIndex: 2, Properties: properties},
@@ -190,54 +186,29 @@ func TestNewSegmentChecksColumnGroupsOnlyForMilvusTable(t *testing.T) {
 	}
 }
 
-func TestLocalSegmentReopenChecksMilvusTableColumnGroups(t *testing.T) {
+// An incremental read of a loaded segment brings its own load info, so the
+// check runs again before the segment is pinned.
+func TestPrepareReadLoadChecksMilvusTableColumnGroups(t *testing.T) {
 	paramtable.Init()
+	pinned := errors.New("segment pinned")
 	for _, tc := range milvusTableColumnGroupCases {
 		t.Run(tc.name, func(t *testing.T) {
 			manifest := commitMilvusTableTargetFile(t, tc.format, tc.path, tc.own)
-			csegment := mock_segcore.NewMockCSegment(t)
-			if !tc.rejected {
-				csegment.EXPECT().Reopen(mock.Anything, mock.Anything).Return(nil)
-			}
-			oldInfo := &querypb.SegmentLoadInfo{CollectionID: 1000, SegmentID: 3000}
-			segment := &LocalSegment{
-				baseSegment: baseSegment{
-					collection:         NewCollectionWithoutSegcoreForTest(1000, milvusTableColumnGroupTestSchema("")),
-					loadInfo:           atomic.NewPointer(oldInfo),
-					version:            atomic.NewInt64(0),
-					resourceUsageCache: atomic.NewPointer[ResourceUsage](nil),
-					needUpdatedVersion: atomic.NewInt64(0),
-				},
-				ptrLock:        state.NewLoadStateLock(state.LoadStateDataLoaded),
-				csegment:       csegment,
-				fieldIndexes:   typeutil.NewConcurrentMap[int64, *IndexedFieldInfo](),
-				fieldJSONStats: make(map[int64]*querypb.JsonStatsInfo),
-			}
+			pin := mockey.Mock((*LocalSegment).PinIfNotReleased).Return(pinned).Build()
+			defer pin.UnPatch()
 
-			err := segment.Reopen(context.Background(), milvusTableTargetLoadInfo(manifest))
+			collection := NewCollectionWithoutSegcoreForTest(1000, milvusTableColumnGroupTestSchema(""))
+			segment := &LocalSegment{baseSegment: baseSegment{collection: collection, segmentType: SegmentTypeSealed}}
+			load, err := segment.PrepareReadLoad(context.Background(), nil, milvusTableTargetLoadInfo(manifest), collection)
 
+			assert.Nil(t, load)
 			if tc.rejected {
 				assert.ErrorIs(t, err, merr.ErrParameterInvalid)
-				assert.Same(t, oldInfo, segment.LoadInfo())
+				assert.Zero(t, pin.Times())
 			} else {
-				assert.NoError(t, err)
+				assert.ErrorIs(t, err, pinned)
+				assert.EqualValues(t, 1, pin.Times())
 			}
 		})
 	}
-}
-
-func TestPrepareReadStateChecksMilvusTableColumnGroups(t *testing.T) {
-	paramtable.Init()
-	manifest := commitMilvusTableTarget(t, "parquet", "/files/insert_log/1/2/3/0.parquet")
-	pinned := errors.New("segment pinned")
-	pin := mockey.Mock((*LocalSegment).PinIfNotReleased).Return(pinned).Build()
-	defer pin.UnPatch()
-
-	collection := NewCollectionWithoutSegcoreForTest(1000, milvusTableColumnGroupTestSchema(""))
-	segment := &LocalSegment{baseSegment: baseSegment{collection: collection}}
-	read, err := segment.PrepareReadState(context.Background(), nil, milvusTableTargetLoadInfo(manifest), collection)
-
-	assert.ErrorIs(t, err, merr.ErrParameterInvalid)
-	assert.Nil(t, read)
-	assert.Zero(t, pin.Times())
 }

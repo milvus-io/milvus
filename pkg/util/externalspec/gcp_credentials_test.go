@@ -30,8 +30,9 @@ import (
 func TestGCPCredentialAdmission(t *testing.T) {
 	const target = "reader@project.iam.gserviceaccount.com"
 	const broker = "https://broker.example/token?scope=a,b"
-	policy, err := specutil.NewBrokerPolicy([]string{broker})
+	brokers, err := specutil.NewBrokerPolicy([]string{broker})
 	require.NoError(t, err)
+	policy := brokers.WithServerIdentity(true)
 	cases := []struct {
 		name   string
 		source string
@@ -95,7 +96,13 @@ func TestGCPCredentialAdmission(t *testing.T) {
 			source = "s3://bucket/key"
 		}
 		spec := `{"format":"parquet","extfs":{` + extfs + `}}`
-		require.NoError(t, ValidateSourceAndSpec(source, spec))
+		// Without a Broker these read with the server's own identity.
+		require.NoError(t, ValidateSourceAndSpec(source, spec, policy))
+		for _, denied := range []*specutil.BrokerPolicy{nil, brokers} {
+			err := ValidateSourceAndSpec(source, spec, denied)
+			require.ErrorContains(t, err, "allowExternalTableServerIdentity")
+			require.Equal(t, merr.InputError, merr.GetErrorType(err))
+		}
 	}
 }
 
@@ -117,7 +124,7 @@ func TestGCPNodeIAMAdmissionCompatibility(t *testing.T) {
 			}
 			spec, err := json.Marshal(ExternalSpec{Format: FormatParquet, Extfs: values})
 			require.NoError(t, err)
-			require.NoError(t, ValidateSourceAndSpec(tc.source, string(spec)))
+			require.NoError(t, ValidateSourceAndSpec(tc.source, string(spec), serverIdentityPolicy(t)))
 		})
 	}
 }

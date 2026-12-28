@@ -36,6 +36,7 @@ import (
 	"github.com/milvus-io/milvus/internal/proxy/taskmodel"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/util/querymeter"
+	"github.com/milvus-io/milvus/internal/util/routing"
 	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
@@ -52,6 +53,11 @@ import (
 )
 
 type UpsertTask struct {
+	splitRows      *splitWriteRows
+	routeRetry     *splitRouteRetry
+	writeRoute     *routing.WriteRoute
+	readShardEpoch uint64
+	routeUpdateTS  uint64
 	baseTask
 	Condition
 
@@ -70,7 +76,6 @@ type UpsertTask struct {
 	chMgr          channelmgr.ChannelsMgr
 
 	vChannels        []vChan
-	pChannels        []pChan
 	schema           *schemaInfo
 	partitionKeyMode bool
 	partitionKeys    *schemapb.FieldData
@@ -245,23 +250,6 @@ func (it *UpsertTask) refreshMutationResultCounts() {
 	it.result.UpsertCnt = it.result.InsertCnt
 }
 
-func (it *UpsertTask) SetChannels() error {
-	collID, err := it.GetMetaCache().GetCollectionID(it.ctx, it.req.GetDbName(), it.req.CollectionName)
-	if err != nil {
-		return err
-	}
-	channels, err := it.chMgr.GetChannels(collID)
-	if err != nil {
-		return err
-	}
-	it.pChannels = channels
-	return nil
-}
-
-func (it *UpsertTask) GetChannels() []pChan {
-	return it.pChannels
-}
-
 func (it *UpsertTask) OnEnqueue() error {
 	if it.req.Base == nil {
 		it.req.Base = commonpbutil.NewMsgBase()
@@ -385,7 +373,7 @@ func retrieveByPKsOnce(ctx context.Context, queryRunner taskmodel.QueryRunner, t
 		var returnedBytes uint64
 		if t.req.GetPartialUpdate() {
 			// Count the old values in the completed lookup before the merge modifies them.
-			returnedBytes, err = storage.LogicalQueryResultBytes(queryResult.GetFieldsData(), readSchema.CollectionSchema)
+			returnedBytes, err = storage.LogicalQueryResultBytes(queryResult, readSchema.CollectionSchema)
 			if err != nil {
 				return nil, storageCost, err
 			}
@@ -396,7 +384,7 @@ func retrieveByPKsOnce(ctx context.Context, queryRunner taskmodel.QueryRunner, t
 	}
 	if t.req.GetPartialUpdate() {
 		if err := t.bindPartialUpdateReadTimestamps(channelReadTs); err != nil {
-			return nil, storageCost, err
+			return nil, storageCost, t.reconcilePartialReadTopology(ctx, channelReadTs, err)
 		}
 	}
 	return queryResult, storageCost, err
@@ -2152,7 +2140,7 @@ func (it *UpsertTask) PreExecute(ctx context.Context) error {
 	}
 
 	// check collection exists
-	collID, err := it.GetMetaCache().GetCollectionID(context.Background(), it.req.GetDbName(), collectionName)
+	collID, err := it.GetMetaCache().GetCollectionID(ctx, it.req.GetDbName(), collectionName)
 	if err != nil {
 		log.Warn(ctx, "fail to get collection id", mlog.Err(err))
 		return err
@@ -2164,6 +2152,7 @@ func (it *UpsertTask) PreExecute(ctx context.Context) error {
 		log.Warn(ctx, "fail to get collection info", mlog.Err(err))
 		return err
 	}
+	it.useCollectionRoute(colInfo)
 	it.collectionName = colInfo.Schema.GetName()
 	canonicalDBName := colInfo.DBName
 	if canonicalDBName == "" {
@@ -2181,16 +2170,20 @@ func (it *UpsertTask) PreExecute(ctx context.Context) error {
 		}
 	}
 
-	schema, err := colInfo.GetWriteSchema(ctx)
+	colInfo, schema, err := resolveWriteSchemaWithSplitRefresh(ctx, it.GetMetaCache(), canonicalDBName, collID, colInfo)
 	if err != nil {
 		return err
 	}
+	it.useCollectionRoute(colInfo)
 	it.schema = schema
 	it.schemaVersion = schema.Version
 	if err := common.CheckNamespaceUnsupported(it.req.Namespace); err != nil {
 		return err
 	}
 	if err := dql.ValidateTextStorageV3Enabled(schema.CollectionSchema); err != nil {
+		return err
+	}
+	if err := dql.ValidateNoBlobField(schema.CollectionSchema); err != nil {
 		return err
 	}
 	// Validate any FieldPartialUpdateOp directives attached to FieldData.
