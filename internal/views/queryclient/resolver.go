@@ -3,7 +3,6 @@ package queryclient
 import (
 	"context"
 
-	"github.com/milvus-io/milvus/internal/streamingnode/server/wal"
 	queryreducestream "github.com/milvus-io/milvus/internal/util/queryutil/reduce_stream"
 	searchreducestream "github.com/milvus-io/milvus/internal/util/searchutil/reduce_stream"
 	"github.com/milvus-io/milvus/internal/views/qviews"
@@ -12,12 +11,10 @@ import (
 
 // QueryPlanClient provides Phase 1 operations against StreamingNode.
 // Implementation handles StreamingNode resolution and gRPC connection management internally.
-// ShardID is used as the routing key to locate the owning StreamingNode.
+// VChannel is used as the planning routing key to locate the owning StreamingNode.
 type QueryPlanClient interface {
-	SubscribeReplicas(vchannel string, handler wal.ReplicaWatchHandler) (wal.ReplicaWatchSubscription, error)
-
 	// GetQueryPlan generates a shard-level query plan from the StreamingNode owning the given shard.
-	GetQueryPlan(ctx context.Context, shardID qviews.ShardID, req *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error)
+	GetQueryPlan(ctx context.Context, vchannel string, req *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error)
 
 	// GetMVCCTimestamp returns the MVCC frontiers from the primary replica's WAL.
 	// Used for cross-replica strong consistency.
@@ -29,9 +26,12 @@ type QueryPlanClient interface {
 // WorkNode is used as the routing key to locate the target node.
 // QN implementations must return connection failures promptly, without hidden
 // same-node retries. Missing sessions carry viewerror.NodeSessionUnavailable
-// with the resolver change channel captured before dispatch. This lets shard
-// orchestration retry other replicas and reconsider a racing session update.
+// with the picker change channel captured before dispatch. This lets shard
+// orchestration retry other replicas and reconsider a racing connectivity update.
 type ViewQueryServiceClient interface {
+	// UnavailableQueryNodes snapshots the QN picker used by these RPCs. The
+	// channel closes when its membership or connection readiness changes.
+	UnavailableQueryNodes() ([]int64, <-chan struct{})
 	SearchHitClient[qviews.WorkNode]
 	StatisticsOnView(ctx context.Context, node qviews.WorkNode, req *viewpb.StatisticsOnViewRequest) (*viewpb.StatisticsOnViewResponse, error)
 

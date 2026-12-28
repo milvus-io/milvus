@@ -27,9 +27,9 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
-type replicaFloorManager struct{ walmanager.Manager }
+type replicaManager struct{ walmanager.Manager }
 
-func (*replicaFloorManager) GetAvailableWAL(types.PChannelInfo) (wal.WAL, error) { panic("mockey") }
+func (*replicaManager) GetAvailableWAL(types.PChannelInfo) (wal.WAL, error) { panic("mockey") }
 
 type gcWriterWAL struct {
 	wal.WAL
@@ -48,12 +48,12 @@ func TestWatchReportsFloorAcrossWriterReconnect(t *testing.T) {
 	p := replica.NewPublisher(&streamingpb.WALCheckpoint{TimeTick: 130})
 	defer p.Close()
 	p.SetMembers(&streamingpb.WALReplicaTopology{Revision: 7, WriterTerm: 4, WriterReplicaId: 1, Members: []*streamingpb.WALReplicaPlacement{{WalReplicaId: 1}, {WalReplicaId: 2}}}, true)
-	lookup := mockey.Mock((*replicaFloorManager).GetAvailableWAL).Return(&gcWriterWAL{publisher: p}, nil).Build()
+	lookup := mockey.Mock((*replicaManager).GetAvailableWAL).Return(&gcWriterWAL{publisher: p}, nil).Build()
 	defer lookup.UnPatch()
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	srv := grpc.NewServer()
-	streamingpb.RegisterStreamingNodeWALReplicaServiceServer(srv, NewWALReplicaService(&replicaFloorManager{}, nil))
+	streamingpb.RegisterStreamingNodeWALReplicaServiceServer(srv, NewWALReplicaService(&replicaManager{}, nil))
 	go func() { _ = srv.Serve(listener) }()
 	defer srv.Stop()
 	client := manager.NewWALReplicaClient(etcd)
@@ -193,14 +193,14 @@ func TestWatchWALReplicaHeartbeats(t *testing.T) {
 		topology := &streamingpb.WALReplicaTopology{WriterReplicaId: 1, Members: []*streamingpb.WALReplicaPlacement{{WalReplicaId: 2}}}
 		p.SetMembers(topology, true)
 		p.SetPersistedTimeTick(func() uint64 { return 123 })
-		defer mockey.Mock((*replicaFloorManager).GetAvailableWAL).Return(&gcWriterWAL{publisher: p}, nil).Build().UnPatch()
+		defer mockey.Mock((*replicaManager).GetAvailableWAL).Return(&gcWriterWAL{publisher: p}, nil).Build().UnPatch()
 		var triggers []types.PChannelInfo
 		defer mockey.Mock(mockey.GetMethod(resource.Resource().TimeTickInspector(), "TriggerRecoveryBarrier")).To(func(ch types.PChannelInfo) {
 			triggers = append(triggers, ch)
 		}).Build().UnPatch()
 		w := &heartbeatWatch{ctx: ctx, sent: make(chan *streamingpb.WatchWALReplicaStateResponse, 16), open: &streamingpb.OpenWALReplicaWatch{Pchannel: "p", WriterTerm: 4, WriterReplicaId: 1, SubscriberReplicaId: 2}}
 		result := make(chan error, 1)
-		go func() { result <- NewWALReplicaService(&replicaFloorManager{}, nil).WatchWALReplicaState(w) }()
+		go func() { result <- NewWALReplicaService(&replicaManager{}, nil).WatchWALReplicaState(w) }()
 		synctest.Wait()
 		require.Equal(t, []types.PChannelInfo{{Name: "p", Term: 4, WALReplicaID: 1, AccessMode: types.AccessModeRW}}, triggers)
 		require.Len(t, w.sent, 2)

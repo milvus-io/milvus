@@ -2,7 +2,9 @@ package dql
 
 import (
 	"context"
+	"math/rand/v2"
 	"slices"
+	"time"
 
 	"github.com/cockroachdb/errors"
 
@@ -17,14 +19,12 @@ import (
 // current configuration only on failure; never turn a loaded collection's
 // transient view error into a terminal not-loaded error.
 func QueryViewLoadError(ctx context.Context, node taskmodel.TaskNode, collectionID int64, partitions []int64, queryErr error) error {
-	// Recv errors bypass the client's return-time conversion. Retry decisions must
-	// use the original error; only this terminal boundary maps it to public codes.
-	queryErr = queryclient.ToMilvusError(queryErr)
 	// A streaming node answers PartitionNotLoaded from the partition set of the
 	// view it leased, so it returns the same error for a partition that nobody
 	// loaded and for one whose load has not reached the view yet. Only the first
 	// is a mistake in the request, and only the Coordinator can tell.
-	if !errors.IsAny(queryErr, merr.ErrQueryViewNotReady, merr.ErrServiceUnavailable, merr.ErrPartitionNotLoaded) {
+	if queryclient.IsAllCandidatesExcluded(queryErr) || merr.GetErrorType(queryErr) == merr.InputError ||
+		!errors.IsAny(queryErr, merr.ErrQueryViewNotReady, merr.ErrServiceUnavailable, merr.ErrPartitionNotLoaded) {
 		return queryErr
 	}
 	info, err := node.MixCoord().GetQueryViewLoadInfo(ctx, &querypb.GetQueryViewLoadInfoRequest{CollectionID: collectionID})
@@ -47,4 +47,24 @@ func QueryViewLoadError(ctx context.Context, node taskmodel.TaskNode, collection
 		}
 	}
 	return queryErr
+}
+
+// retryStreamReceive runs after all streams have closed and before Proxy
+// publishes any results. The task has no resolver output, so check every
+// tracked shard of this collection, including shards that already succeeded.
+func retryStreamReceive(ctx context.Context, collectionID int64, err error) bool {
+	r := queryclient.QueryRetryContextFromContext(ctx)
+	if ctx.Err() != nil || !errors.IsAny(err, merr.ErrServiceUnavailable, merr.ErrQueryViewNotReady) ||
+		merr.GetErrorType(err) == merr.InputError || merr.IsCanceledOrTimeout(err) ||
+		queryclient.IsAllCandidatesExcluded(err) || !r.WorkerAttributedFailure() ||
+		!r.TryBeginWholeRetry(collectionID, nil) {
+		return false
+	}
+	delay := time.Duration(50+rand.IntN(101)) * time.Millisecond
+	select {
+	case <-ctx.Done():
+		return false
+	case <-time.After(delay):
+		return ctx.Err() == nil
+	}
 }

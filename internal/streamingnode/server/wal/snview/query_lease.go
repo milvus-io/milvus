@@ -42,6 +42,32 @@ func (h *SNQueryViewHandler) queryShard(ctx context.Context, id qviews.ShardID) 
 	return h.shards[id], nil
 }
 
+// PinView takes a planning reference without waiting for recovery. A retired
+// snapshot must be re-evaluated across replicas before any wait or renewal.
+func (h *SNQueryViewHandler) PinView(ctx context.Context, id qviews.ShardID, version qviews.QueryViewVersion, renewOnAcquire bool) (*QueryViewLease, error) {
+	shard, err := h.queryShard(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if shard == nil {
+		return nil, viewerror.NewViewNotFound("query view %s is not found", id.String())
+	}
+	shard.mu.Lock()
+	defer shard.mu.Unlock()
+	if shard.queriesStopped {
+		return nil, viewerror.NewOnShutdownError("query view %s is shutting down", id.String())
+	}
+	entry := shard.views[version]
+	if entry == nil {
+		return nil, viewerror.NewViewNotFound("query view %s is not found", version.String())
+	}
+	shard.advancePendingDownLocked(version, entry)
+	if entry.servingView == nil || entry.leaseDisabled {
+		return nil, viewerror.NewViewInvalidated("query view %s is not serving", version.String())
+	}
+	return shard.newQueryViewLeaseLocked(version, entry, true, renewOnAcquire), nil
+}
+
 // StopQueryAcquisition wakes recovery waiters without releasing resources used
 // by in-flight queries. WAL shutdown must call this before waiting for queries
 // to finish; CloseForHandoff performs resource cleanup after that wait.
@@ -94,7 +120,7 @@ func (s *snShardView) acquireView(ctx, waitCtx context.Context, version qviews.Q
 			s.mu.Unlock()
 			return nil, viewerror.NewViewInvalidated("query view %s is not serving", version.String())
 		}
-		lease := s.newQueryViewLeaseLocked(version, entry, !forScope, !ready)
+		lease := s.newQueryViewLeaseLocked(version, entry, !forScope, !ready && ctx.Value(inlineStatisticsKey{}) == nil)
 		s.mu.Unlock()
 		return lease, nil
 	}

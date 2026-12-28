@@ -143,7 +143,7 @@ func TestROPhase2ScopeErrors(t *testing.T) {
 		ready()
 		scope.SchemaVersion = proto.Int32(2)
 		_, err = r.OpenScope(ctx, scope)
-		require.True(t, viewerror.AsViewError(err).IsNotPrimary())
+		require.True(t, viewerror.AsViewError(err).IsSchemaMismatch())
 		scope.Version.QueryVersion++
 		_, err = r.OpenScope(ctx, scope)
 		require.True(t, viewerror.AsViewError(err).IsNotPrimary())

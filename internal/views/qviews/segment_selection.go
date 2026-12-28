@@ -81,8 +81,8 @@ func FilterSelectedSegments(view *viewpb.QueryViewOfQueryNode, selection *viewpb
 	return result
 }
 
-func WorkNodeSelection(plan *viewpb.QueryPlan, node WorkNode) *viewpb.QueryPlanWorkNode {
-	for _, worker := range plan.GetWorkNodes() {
+func WorkNodeSelection(workers []*viewpb.QueryPlanWorkNode, node WorkNode) *viewpb.QueryPlanWorkNode {
+	for _, worker := range workers {
 		if qn, ok := node.(QueryNode); ok && worker.GetQueryNode() != nil && worker.GetQueryNode().GetNodeId() == qn.ID {
 			return worker
 		}

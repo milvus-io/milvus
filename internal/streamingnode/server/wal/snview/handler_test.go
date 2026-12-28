@@ -517,12 +517,10 @@ func TestSNHandler_FencedTransitionOnCoordRepush(t *testing.T) {
 				require.Error(t, err)
 			}
 
-			watch := h.replicas.Watch()
-			defer watch.Close()
-			watch.Subscribe(shard.VChannel)
-			replicas := watch.Pop().GetReplicas()
-			require.Len(t, replicas, 1)
-			require.Equal(t, expected.QueryViewVersion, qviews.FromProtoQueryViewVersion(replicas[0].GetMaxUpViewVersion()))
+			routed, err := h.AcquireUpViewForRouting(ctx, shard.VChannel, nil, PlanningOptions{}, nil, nil)
+			require.NoError(t, err)
+			require.Equal(t, expected.QueryViewVersion, routed.Version)
+			routed.Release()
 
 			latest, err := h.AcquireLatestUpView(ctx, shard)
 			require.NoError(t, err)
@@ -551,7 +549,10 @@ func TestSNHandler_FencedTransitionOnCoordRepush(t *testing.T) {
 				h.ApplyViews([]handler.ApplyView{{View: view, OnReport: reports.onReport}})
 				_, err = h.AcquireUpView(ctx, shard, v2.QueryViewVersion)
 				require.Error(t, err)
-				require.Equal(t, serving.QueryViewVersion, qviews.FromProtoQueryViewVersion(watch.Pop().GetReplicas()[0].GetMaxUpViewVersion()))
+				remaining, err := h.AcquireUpViewForRouting(ctx, shard.VChannel, nil, PlanningOptions{}, nil, nil)
+				require.NoError(t, err)
+				require.Equal(t, serving.QueryViewVersion, remaining.Version)
+				remaining.Release()
 				require.Equal(t, before, reports.count())
 			}
 			lease, err := h.AcquireUpView(ctx, serving.ShardID, serving.QueryViewVersion)

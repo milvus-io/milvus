@@ -94,7 +94,7 @@ func TestPinnedGrowingSegmentsReleaseOnFailure(t *testing.T) {
 		version := int32(1)
 		scope = viewquery.ReadScope{SchemaVersion: &version}
 		_, err = pin(scope)
-		require.True(t, viewerror.AsViewError(err).IsViewInvalidated())
+		require.True(t, viewerror.AsViewError(err).IsSchemaMismatch())
 		require.Equal(t, 1, released)
 
 		scope.SchemaVersion = nil

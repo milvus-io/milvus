@@ -111,8 +111,6 @@ type HandlerClient interface {
 	// AcquireTransformLogStream creates a PChannel-level transform event stream.
 	AcquireTransformLogStream(ctx context.Context, pchannel string) (wal.TransformLogStream, error)
 
-	AcquireReplicaWatchStream(ctx context.Context, pchannel string) (wal.ReplicaWatchStream, error)
-
 	// QueryViewSyncClient returns the QueryView sync domain client.
 	QueryViewSyncClient() QueryViewSyncClient
 	// QueryViewClient returns the QueryView domain client.

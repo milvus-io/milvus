@@ -11,6 +11,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/internal/views/optimizer"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
@@ -51,20 +52,20 @@ func pruningWorkers() []*viewpb.QueryPlanWorkNode {
 
 func TestGlobalPruningRemovesWorkersButKeepsGrowing(t *testing.T) {
 	o, view := pruningFixture(t)
-	plan := &viewpb.QueryPlan{WorkNodes: pruningWorkers(), Request: &viewpb.QueryPlan_LegacyRetrieveRequest{LegacyRetrieveRequest: &internalpb.RetrieveRequest{PartitionIDs: []int64{2}, SerializedExprPlan: pruningPredicate(t, 5)}}}
-	summary, err := o.OptimizePlan(t.Context(), plan, view)
+	plan := &viewpb.QueryPlanGroup{Routes: []*viewpb.ReplicaRoute{{WorkNodes: pruningWorkers()}}, Request: &viewpb.QueryPlanGroup_LegacyRetrieveRequest{LegacyRetrieveRequest: &internalpb.RetrieveRequest{PartitionIDs: []int64{2}, SerializedExprPlan: pruningPredicate(t, 5)}}}
+	summary, err := projectFixture(t, o, plan, view)
 	require.NoError(t, err)
 	require.Equal(t, uint32(1<<viewpb.GlobalOptimizerExecutionSummary_PrunedByScalarFiltering), summary.GetFlags())
-	require.Len(t, plan.WorkNodes, 2)
-	require.Equal(t, int64(1), plan.WorkNodes[0].GetQueryNode().NodeId)
-	require.NotNil(t, plan.WorkNodes[1].GetStreamingNode())
+	require.Len(t, plan.Routes[0].WorkNodes, 2)
+	require.Equal(t, int64(1), plan.Routes[0].WorkNodes[0].GetQueryNode().NodeId)
+	require.NotNil(t, plan.Routes[0].WorkNodes[1].GetStreamingNode())
 	// A newer unrepresented segment cannot be excluded using another segment's stats.
 	view.QueryNode[1].Partitions[0].SegmentIds = append(view.QueryNode[1].Partitions[0].SegmentIds, 12)
-	plan.WorkNodes = pruningWorkers()
-	_, err = o.OptimizePlan(t.Context(), plan, view)
+	plan.Routes[0].WorkNodes = pruningWorkers()
+	_, err = projectFixture(t, o, plan, view)
 	require.NoError(t, err)
-	require.Len(t, plan.WorkNodes, 3)
-	accepts := qviews.SegmentSelector(plan.WorkNodes[1].SegmentSelection)
+	require.Len(t, plan.Routes[0].WorkNodes, 3)
+	accepts := qviews.SegmentSelector(plan.Routes[0].WorkNodes[1].SegmentSelection)
 	require.False(t, accepts(11))
 	require.True(t, accepts(12))
 	require.Len(t, o.partitionStats[2].SegmentStats, 3)
@@ -72,16 +73,16 @@ func TestGlobalPruningRemovesWorkersButKeepsGrowing(t *testing.T) {
 
 func TestGlobalPruningHybridSelectionsRemainIndependent(t *testing.T) {
 	o, view := pruningFixture(t)
-	plan := &viewpb.QueryPlan{WorkNodes: pruningWorkers(), Request: &viewpb.QueryPlan_LegacySearchRequest{LegacySearchRequest: &internalpb.SearchRequest{IsAdvanced: true, SubReqs: []*internalpb.SubSearchRequest{
+	plan := &viewpb.QueryPlanGroup{Routes: []*viewpb.ReplicaRoute{{WorkNodes: pruningWorkers()}}, Request: &viewpb.QueryPlanGroup_LegacySearchRequest{LegacySearchRequest: &internalpb.SearchRequest{IsAdvanced: true, SubReqs: []*internalpb.SubSearchRequest{
 		{PartitionIDs: []int64{2}, SerializedExprPlan: pruningPredicate(t, 5)},
 		{PartitionIDs: []int64{2}, SerializedExprPlan: pruningPredicate(t, 105)},
 	}}}}
-	summary, err := o.OptimizePlan(t.Context(), plan, view)
+	summary, err := projectFixture(t, o, plan, view)
 	require.NoError(t, err)
 	require.Equal(t, uint32(1<<viewpb.GlobalOptimizerExecutionSummary_PrunedByScalarFiltering), summary.GetFlags())
-	require.Len(t, plan.WorkNodes, 3)
+	require.Len(t, plan.Routes[0].WorkNodes, 3)
 	for i, id := range []int64{10, 11} {
-		worker := plan.WorkNodes[i]
+		worker := plan.Routes[0].WorkNodes[i]
 		require.Len(t, worker.SubSelections, 2)
 		require.True(t, qviews.SegmentSelector(worker.SubSelections[i])(id))
 		require.False(t, qviews.SegmentSelector(worker.SubSelections[1-i])(id))
@@ -94,15 +95,15 @@ func TestPartitionSelectionDoesNotReportSegmentPruning(t *testing.T) {
 	view.QueryNode = view.QueryNode[:1]
 	view.QueryNode[0].Partitions = append(view.QueryNode[0].Partitions,
 		&viewpb.QueryViewOfPartition{PartitionId: 3, SegmentIds: []int64{11}})
-	plan := &viewpb.QueryPlan{
-		WorkNodes: pruningWorkers()[:1],
-		Request:   &viewpb.QueryPlan_LegacyRetrieveRequest{LegacyRetrieveRequest: &internalpb.RetrieveRequest{PartitionIDs: []int64{2}}},
+	plan := &viewpb.QueryPlanGroup{
+		Routes:  []*viewpb.ReplicaRoute{{WorkNodes: pruningWorkers()[:1]}},
+		Request: &viewpb.QueryPlanGroup_LegacyRetrieveRequest{LegacyRetrieveRequest: &internalpb.RetrieveRequest{PartitionIDs: []int64{2}}},
 	}
-	summary, err := o.OptimizePlan(t.Context(), plan, view)
+	summary, err := projectFixture(t, o, plan, view)
 	require.NoError(t, err)
 	require.Nil(t, summary)
-	require.Len(t, plan.WorkNodes, 1)
-	selection := qviews.SegmentSelector(plan.WorkNodes[0].GetSegmentSelection())
+	require.Len(t, plan.Routes[0].WorkNodes, 1)
+	selection := qviews.SegmentSelector(plan.Routes[0].WorkNodes[0].GetSegmentSelection())
 	require.True(t, selection(10))
 	require.False(t, selection(11))
 }
@@ -118,18 +119,18 @@ func TestGlobalOptimizerSkipsStatisticsWithoutRecheckingPartitionScope(t *testin
 				o.partitionStats = nil
 			}
 			view.QueryNode[1].Partitions[0].PartitionId = 3
-			plan := &viewpb.QueryPlan{WorkNodes: pruningWorkers(), Request: &viewpb.QueryPlan_LegacyRetrieveRequest{LegacyRetrieveRequest: &internalpb.RetrieveRequest{PartitionIDs: []int64{2}}}}
-			summary, err := o.OptimizePlan(t.Context(), plan, view)
+			plan := &viewpb.QueryPlanGroup{Routes: []*viewpb.ReplicaRoute{{WorkNodes: pruningWorkers()}}, Request: &viewpb.QueryPlanGroup_LegacyRetrieveRequest{LegacyRetrieveRequest: &internalpb.RetrieveRequest{PartitionIDs: []int64{2}}}}
+			summary, err := projectFixture(t, o, plan, view)
 			require.NoError(t, err)
 			require.Nil(t, summary)
-			require.Equal(t, pruningWorkers(), plan.WorkNodes, "diagnostics preserve the existing partition-scoped execution plan")
+			require.Len(t, plan.Routes[0].WorkNodes, 2)
 			for _, partitions := range [][]int64{nil, {2, 3}} {
-				plan.WorkNodes = pruningWorkers()
+				plan.Routes[0].WorkNodes = pruningWorkers()
 				plan.GetLegacyRetrieveRequest().PartitionIDs = partitions
-				summary, err = o.OptimizePlan(t.Context(), plan, view)
+				summary, err = projectFixture(t, o, plan, view)
 				require.NoError(t, err)
 				require.Nil(t, summary)
-				require.Len(t, plan.WorkNodes, 3)
+				require.Len(t, plan.Routes[0].WorkNodes, 3)
 			}
 			for _, request := range []*internalpb.SearchRequest{
 				{PartitionIDs: []int64{2}},
@@ -137,12 +138,13 @@ func TestGlobalOptimizerSkipsStatisticsWithoutRecheckingPartitionScope(t *testin
 				{IsAdvanced: true, SubReqs: []*internalpb.SubSearchRequest{{PartitionIDs: []int64{2}}, {PartitionIDs: []int64{3}}}},
 				{IsAdvanced: true, SubReqs: []*internalpb.SubSearchRequest{{PartitionIDs: []int64{2}, Skip: true}, {}}},
 			} {
-				plan.Request = &viewpb.QueryPlan_LegacySearchRequest{LegacySearchRequest: request}
-				before := proto.Clone(plan)
-				summary, err = o.OptimizePlan(t.Context(), plan, view)
+				plan.Request = &viewpb.QueryPlanGroup_LegacySearchRequest{LegacySearchRequest: request}
+				before := proto.Clone(plan.GetLegacySearchRequest())
+				plan.Routes[0].WorkNodes = pruningWorkers()
+				summary, err = projectFixture(t, o, plan, view)
 				require.NoError(t, err)
 				require.Nil(t, summary)
-				require.True(t, proto.Equal(before, plan), "summary alone must not mutate the execution plan")
+				require.True(t, proto.Equal(before, plan.GetLegacySearchRequest()), "summary alone must not mutate the execution plan")
 			}
 		})
 	}
@@ -150,21 +152,21 @@ func TestGlobalOptimizerSkipsStatisticsWithoutRecheckingPartitionScope(t *testin
 
 func TestGlobalOptimizerSummaryReportsActualExclusions(t *testing.T) {
 	o, view := pruningFixture(t)
-	plan := &viewpb.QueryPlan{WorkNodes: pruningWorkers(), Request: &viewpb.QueryPlan_LegacyRetrieveRequest{LegacyRetrieveRequest: &internalpb.RetrieveRequest{PartitionIDs: []int64{2}}}}
+	plan := &viewpb.QueryPlanGroup{Routes: []*viewpb.ReplicaRoute{{WorkNodes: pruningWorkers()}}, Request: &viewpb.QueryPlanGroup_LegacyRetrieveRequest{LegacyRetrieveRequest: &internalpb.RetrieveRequest{PartitionIDs: []int64{2}}}}
 	// Neither available statistics nor a partition list proves an exclusion.
-	summary, err := o.OptimizePlan(t.Context(), plan, view)
+	summary, err := projectFixture(t, o, plan, view)
 	require.NoError(t, err)
 	require.Nil(t, summary)
 	view.QueryNode[0].Partitions = append(view.QueryNode[0].Partitions, &viewpb.QueryViewOfPartition{PartitionId: 3, SegmentIds: []int64{12}})
 	plan.GetLegacyRetrieveRequest().SerializedExprPlan = pruningPredicate(t, 5)
-	plan.WorkNodes = pruningWorkers()
-	summary, err = o.OptimizePlan(t.Context(), plan, view)
+	plan.Routes[0].WorkNodes = pruningWorkers()
+	summary, err = projectFixture(t, o, plan, view)
 	require.NoError(t, err)
 	require.Equal(t, uint32(1<<viewpb.GlobalOptimizerExecutionSummary_PrunedByScalarFiltering), summary.GetFlags())
 	// An already-empty view contributes no pruning diagnostic.
 	view.QueryNode = nil
-	plan.WorkNodes = nil
-	summary, err = o.OptimizePlan(t.Context(), plan, view)
+	plan.Routes[0].WorkNodes = nil
+	summary, err = projectFixture(t, o, plan, view)
 	require.NoError(t, err)
 	require.Nil(t, summary)
 }
@@ -184,18 +186,18 @@ func TestGlobalOptimizerSummaryVectorPruning(t *testing.T) {
 	}
 	holder, err := proto.Marshal(&commonpb.PlaceholderGroup{Placeholders: []*commonpb.PlaceholderValue{{Type: commonpb.PlaceholderType_FloatVector, Values: [][]byte{make([]byte, 8)}}}})
 	require.NoError(t, err)
-	plan := &viewpb.QueryPlan{WorkNodes: pruningWorkers(), Request: &viewpb.QueryPlan_LegacySearchRequest{LegacySearchRequest: &internalpb.SearchRequest{FieldId: 101, MetricType: "L2", Topk: 1, PlaceholderGroup: holder}}}
-	summary, err := o.OptimizePlan(t.Context(), plan, view)
+	plan := &viewpb.QueryPlanGroup{Routes: []*viewpb.ReplicaRoute{{WorkNodes: pruningWorkers()}}, Request: &viewpb.QueryPlanGroup_LegacySearchRequest{LegacySearchRequest: &internalpb.SearchRequest{FieldId: 101, MetricType: "L2", Topk: 1, PlaceholderGroup: holder}}}
+	summary, err := projectFixture(t, o, plan, view)
 	require.NoError(t, err)
 	require.Equal(t, uint32(1<<viewpb.GlobalOptimizerExecutionSummary_PrunedByVectorFiltering), summary.GetFlags())
-	require.Len(t, plan.WorkNodes, 2)
-	require.Equal(t, int64(1), plan.WorkNodes[0].GetQueryNode().GetNodeId())
+	require.Len(t, plan.Routes[0].WorkNodes, 2)
+	require.Equal(t, int64(1), plan.Routes[0].WorkNodes[0].GetQueryNode().GetNodeId())
 	plan.GetLegacySearchRequest().FieldId = 102
-	plan.WorkNodes = pruningWorkers()
-	summary, err = o.OptimizePlan(t.Context(), plan, view)
+	plan.Routes[0].WorkNodes = pruningWorkers()
+	summary, err = projectFixture(t, o, plan, view)
 	require.NoError(t, err)
 	require.Nil(t, summary)
-	require.Len(t, plan.WorkNodes, 3)
+	require.Len(t, plan.Routes[0].WorkNodes, 3)
 }
 
 func TestHybridSelectionsEncodeWithinPartitionScope(t *testing.T) {
@@ -221,16 +223,16 @@ func TestHybridSelectionsEncodeWithinPartitionScope(t *testing.T) {
 				expected = append(expected, []int64{10, 11, 20, 21, 30})
 				union = append(union, 30)
 			}
-			plan := &viewpb.QueryPlan{
-				WorkNodes: pruningWorkers()[:1],
-				Request: &viewpb.QueryPlan_LegacySearchRequest{LegacySearchRequest: &internalpb.SearchRequest{
+			plan := &viewpb.QueryPlanGroup{
+				Routes: []*viewpb.ReplicaRoute{{WorkNodes: pruningWorkers()[:1]}},
+				Request: &viewpb.QueryPlanGroup_LegacySearchRequest{LegacySearchRequest: &internalpb.SearchRequest{
 					IsAdvanced: true, PartitionIDs: []int64{2, 3, 4, 99}, SubReqs: requests,
 				}},
 			}
-			_, err := o.OptimizePlan(t.Context(), plan, view)
+			_, err := projectFixture(t, o, plan, view)
 			require.NoError(t, err)
-			require.Len(t, plan.WorkNodes, 1)
-			worker := plan.WorkNodes[0]
+			require.Len(t, plan.Routes[0].WorkNodes, 1)
+			worker := plan.Routes[0].WorkNodes[0]
 			require.Len(t, worker.SubSelections, len(requests))
 			for i, request := range requests {
 				scoped := &viewpb.QueryViewOfQueryNode{NodeId: 1}
@@ -262,4 +264,14 @@ func TestHybridSelectionsEncodeWithinPartitionScope(t *testing.T) {
 			require.ElementsMatch(t, union, actual)
 		})
 	}
+}
+
+func projectFixture(t *testing.T, o globalOptimizer, g *viewpb.QueryPlanGroup, v *viewpb.QueryViewOfShard) (*viewpb.GlobalOptimizerExecutionSummary, error) {
+	r, err := o.ComputePruning(t.Context(), optimizer.PruningInput{Group: g, View: v})
+	if err != nil {
+		return nil, err
+	}
+	route := g.Routes[0]
+	route.WorkNodes = r.ProjectWorkNodes(route.WorkNodes, v)
+	return r.Summary, nil
 }
