@@ -76,7 +76,7 @@ func TestRejectedCopyCleanupIncludesLegacySibling(t *testing.T) {
 			require.NoError(t, m.ChunkManager.Write(ctx, path.Join(root, "insert_log/100/10/2001/_data/data.parquet"), []byte("V3 output")))
 			artifact := path.Join(root, "index_v1/100/10/2002/6/1/index.bin")
 			require.NoError(t, m.ChunkManager.Write(ctx, artifact, []byte("completed V2 copy artifact")))
-			patch := mockey.Mock(packed.GetManifestIndexInfosAsync).Return(nil, merr.ErrServiceUnavailable).Build()
+			patch := mockey.Mock(packed.GetManifestIndexInfosAsync).Return(nil, merr.ErrDataIntegrity).Build()
 			defer patch.UnPatch()
 			err = copysegment.SyncCopySegmentTask(context.TODO(), task, &datapb.QueryCopySegmentResponse{
 				State: datapb.CopySegmentTaskState_CopySegmentTaskCompleted,
@@ -85,7 +85,7 @@ func TestRejectedCopyCleanupIncludesLegacySibling(t *testing.T) {
 					{SegmentId: 2001, ManifestPath: packed.MarshalManifestPath(path.Join(root, "insert_log/100/10/2001"), 3)},
 				},
 			}, copies, m, dm.IndexMeta)
-			require.ErrorIs(t, err, merr.ErrServiceUnavailable)
+			require.ErrorIs(t, err, merr.ErrDataIntegrity)
 			require.Equal(t, 1, patch.Times(), "legacy worker results must read back the native manifest")
 			require.Empty(t, dm.IndexMeta.GetAllSegmentIndexSummaries(2002))
 			persisted, err := metastore.ListSegmentIndexes(ctx, catalog, 100)

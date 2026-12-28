@@ -78,7 +78,7 @@ func TestRejectedCopyCleanupLateCompletion(t *testing.T) {
 			for _, prefix := range task.GetCleanupPrefixes() {
 				require.NoError(t, m.ChunkManager.Write(ctx, prefix+"artifact", []byte("completed worker output")))
 			}
-			checker := &copysegment.Checker{Ctx: ctx, Meta: m, CopyMeta: copies}
+			checker := &copysegment.Checker{Ctx: ctx, Meta: m, CopyMeta: copies, CollectionRestorer: stubCollectionRestorer{}}
 			checker.CheckFailedJob(copies.GetJob(ctx, 100))
 			require.Equal(t, datapb.CopySegmentTaskState_CopySegmentTaskFailed, task.GetState())
 			require.False(t, task.GetCleanupRequired())
@@ -302,7 +302,7 @@ func TestRejectedCopyCleanupSkipsActivePublication(t *testing.T) {
 		t.Fatal("verification did not start")
 	}
 	require.True(t, task.GetCleanupRequired())
-	checker := &copysegment.Checker{Ctx: ctx, Meta: m, CopyMeta: copies}
+	checker := &copysegment.Checker{Ctx: ctx, Meta: m, CopyMeta: copies, CollectionRestorer: stubCollectionRestorer{}}
 	checker.CheckFailedJob(copysegment.NewTestCopyJob(100, datapb.CopySegmentJobState_CopySegmentJobFailed))
 	inspector := &copysegment.Inspector{Ctx: ctx, Meta: m, CopyMeta: copies}
 	inspector.ProcessFailed(task)

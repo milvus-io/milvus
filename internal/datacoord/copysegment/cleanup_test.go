@@ -87,7 +87,7 @@ func TestRejectedCopyCleanupSkipsActivePublication(t *testing.T) {
 		t.Fatal("verification did not start")
 	}
 	require.True(t, task.GetCleanupRequired())
-	checker := &Checker{Ctx: ctx, Meta: m, CopyMeta: copies}
+	checker := &Checker{Ctx: ctx, Meta: m, CopyMeta: copies, CollectionRestorer: noopCollectionRestorer{}}
 	checker.CheckFailedJob(NewTestCopyJob(100, datapb.CopySegmentJobState_CopySegmentJobFailed))
 	inspector := &Inspector{Ctx: ctx, Meta: m, CopyMeta: copies}
 	inspector.ProcessFailed(task)

@@ -178,14 +178,30 @@ rows for retry.
 V0 orphan GC freezes its listed directories before reading Copy ownership once.
 It then checks installed rows and scans published summaries once. A live
 summary retains the published V0 version and leaves older attempts eligible
-for exact-key cleanup. A recovered
-v3.0.7 Copy task has only its destination partition and segment IDs. While
-that task can still publish, GC keeps directories containing matching or
-unrecognized objects. GC classifies each remaining directory and rechecks
-installed ownership and snapshot protection before deleting its listed keys.
-When a persisted dispatch plan exists, Copy checks every returned V0 index
-artifact against its exact planned directory before publishing any target.
-A result outside the plan fails the task and job so the restore can be retried.
+for exact-key cleanup. Copy tasks protect V0 orphan directories along two
+ownership paths:
+- Tasks with persisted `CleanupPrefixes` exclude their planned build
+  directories while `Pending`, `InProgress`, `CleanupRequired`, or `Failed`
+  with a worker assignment (`NodeId != NullNodeID`). Once worker release clears
+  `NodeId` and rejected-copy cleanup clears `CleanupRequired`, those
+  directories become eligible for V0 orphan GC.
+- Legacy tasks without persisted `CleanupPrefixes` (such as recovered
+  v3.0.7/v3.0.8 Copy tasks carrying only `IdMappings` with destination
+  partition and segment IDs) protect directories containing matching or
+  unrecognized objects while `InProgress`, `CleanupRequired`, or `Failed` with
+  a worker assignment (`NodeId != NullNodeID`). Mappings with
+  `PartitionId == common.AllPartitionsID` (`-1`) and positive `TargetSegmentId`
+  are skipped as an all-partitions L0 exception so L0 restore mappings do not
+  stall cluster-wide V0 orphan GC; empty `IdMappings` or any non-positive
+  `TargetSegmentId` / non-`AllPartitionsID` `PartitionId` aborts reclamation
+  conservatively. Once worker release clears `NodeId` and `CleanupRequired` is
+  false, those legacy tasks no longer block V0 orphan GC.
+
+GC classifies each remaining directory and rechecks installed ownership and
+snapshot protection before deleting its listed keys. When a persisted dispatch
+plan exists, Copy checks every returned V0 index artifact against its exact
+planned directory before publishing any target. A result outside the plan fails
+the task and job so the restore can be retried.
 
 Referenced snapshots retain explicit catalog-backed index files and the
 selected revision and BuildID of each manifest-backed artifact. Restore and

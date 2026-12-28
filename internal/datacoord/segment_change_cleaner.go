@@ -149,7 +149,16 @@ func (c *segmentChangeCleaner) producerFinished(ctx context.Context, g *model.Se
 			return false
 		}
 		job := c.copyMeta.GetJob(ctx, task.GetJobId())
-		return job == nil || job.GetState() == datapb.CopySegmentJobState_CopySegmentJobCompleted || job.GetState() == datapb.CopySegmentJobState_CopySegmentJobFailed
+		if job == nil || job.GetState() == datapb.CopySegmentJobState_CopySegmentJobCompleted {
+			return true
+		}
+		if job.GetState() == datapb.CopySegmentJobState_CopySegmentJobFailed {
+			// Retain a COMMITTED copy group while its task still exists in copyMeta
+			// so copy inspection keeps observing committed membership until task GC
+			// removes the task.
+			return g.State != model.SegmentChangeStateCommitted
+		}
+		return false
 	case model.SegmentChangeSourceExternalRefresh:
 		if c.refreshMeta == nil {
 			return false
