@@ -632,14 +632,14 @@ class ArrayProjectedMaterializer final : public ProjectedBase<ArrayView> {
             std::vector<size_t> non_exist;
             for (size_t i = 0; i < count; ++i) {
                 const auto row = begin + i;
-                value_result<simdjson::dom::element> root;
-                const auto presence = Locate(source, row, Params(), root);
+                const auto presence = Locate(source, row, Params());
                 batch->validity[i] = presence != RowPresence::FieldNull;
                 if (presence != RowPresence::Present)
                     non_exist.push_back(i);
                 if (presence == RowPresence::Present ||
                     (require_array_ && presence != RowPresence::FieldNull)) {
-                    const bool is_array = ExtractArray(root, batch->rows[i]);
+                    const bool is_array =
+                        ExtractArray(source.Document(row), batch->rows[i]);
                     if (require_array_) {
                         // CONTAINS is unknown for missing, null and non-array
                         // paths, but valid for empty/all-uncastable arrays.
@@ -668,12 +668,13 @@ class ArrayProjectedMaterializer final : public ProjectedBase<ArrayView> {
 
  private:
     bool
-    ExtractArray(const value_result<simdjson::dom::element>& root,
-                 Row& row) const {
-        auto array = root.at_pointer(Params().json_path).get_array();
+    ExtractArray(const Json& document, Row& row) const {
+        // Match raw CONTAINS: DOM lookup decodes escaped keys, On-Demand does not.
+        auto doc = document.doc();
+        auto array = doc.at_pointer(Params().json_path).get_array();
         if (array.error() != simdjson::SUCCESS)
             return false;
-        for (const auto element : array.value()) {
+        for (auto&& element : array.value()) {
             if (element_type_ == DataType::BOOL) {
                 auto value = element.get<bool>();
                 if (value.error() == simdjson::SUCCESS)

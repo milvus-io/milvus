@@ -218,7 +218,10 @@ TEST(JsonProjectedExpressionTest, TypedArraysMatchRawContainsAnyAndAll) {
         auto schema = std::make_shared<Schema>();
         const auto field = schema->AddDebugField("json", DataType::JSON, true);
         rows.push_back(R"({"a":[null,{},[]]})");
-        const std::vector<uint8_t> validity{0x7f, 0x03};
+        // Raw lookup skips the escaped key even when it precedes a literal key.
+        rows.push_back(R"({"\u0061":[false,1,"a"]})");
+        rows.push_back(R"({"\u0061":[false,1,"a"],"a":[]})");
+        const std::vector<uint8_t> validity{0x7f, 0x0f};
         auto data = test::expr_index::JsonField(rows, true, validity.data());
         test::expr_index::RawFieldFiles raw_files;
         auto raw = segcore::CreateSealedSegment(schema);
@@ -289,11 +292,16 @@ TEST(JsonProjectedExpressionTest, TypedArraysMatchRawContainsAnyAndAll) {
                         }
                     };
                     for (const auto op :
-                         {proto::plan::JSONContainsExpr_JSONOp_ContainsAny,
+                         {proto::plan::JSONContainsExpr_JSONOp_Contains,
+                          proto::plan::JSONContainsExpr_JSONOp_ContainsAny,
                           proto::plan::JSONContainsExpr_JSONOp_ContainsAll}) {
-                        for (const auto& terms : std::vector<
-                                 std::vector<proto::plan::GenericValue>>{
-                                 {first, second, first}, {}}) {
+                        std::vector<std::vector<proto::plan::GenericValue>>
+                            queries{{first, second, first}, {}};
+                        if (op ==
+                            proto::plan::JSONContainsExpr_JSONOp_Contains) {
+                            queries = {{first}};
+                        }
+                        for (const auto& terms : queries) {
                             SCOPED_TRACE("query terms=" +
                                          std::to_string(terms.size()));
                             const auto expression =
@@ -339,13 +347,16 @@ TEST(JsonProjectedExpressionTest, TypedArraysMatchRawContainsAnyAndAll) {
                                 EXPECT_TRUE(indexed_not_bits[2]);
                                 EXPECT_TRUE(indexed_not_bits[9]);
                                 EXPECT_FALSE(actual_valid[7]);
+                                EXPECT_FALSE(actual_valid[10]);
+                                EXPECT_TRUE(actual_valid[11]);
+                                EXPECT_TRUE(indexed_not_bits[11]);
                                 EXPECT_TRUE(actual_bits[0]);
                                 EXPECT_TRUE(actual_bits[8]);
                                 EXPECT_EQ(
                                     actual_bits[6],
-                                    op ==
+                                    op !=
                                         proto::plan::
-                                            JSONContainsExpr_JSONOp_ContainsAny);
+                                            JSONContainsExpr_JSONOp_ContainsAll);
                             }
                         }
                     }
