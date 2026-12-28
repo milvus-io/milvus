@@ -878,6 +878,12 @@ func TestCredentialProvider_ConcurrentRaceAndNonBlockingSoftRefresh(t *testing.T
 	var blockRefresh atomic.Bool
 	refreshStarted := make(chan struct{}, 1)
 	releaseRefresh := make(chan struct{})
+	var releaseOnce sync.Once
+	closeRelease := func() {
+		releaseOnce.Do(func() {
+			close(releaseRefresh)
+		})
+	}
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
@@ -901,6 +907,8 @@ func TestCredentialProvider_ConcurrentRaceAndNonBlockingSoftRefresh(t *testing.T
 		))
 	}))
 	defer srv.Close()
+	// Registered after srv.Close() so LIFO unblocks any gated handler before Close() waits.
+	defer closeRelease()
 
 	p := newTestProvider(srv.URL, writeTempTokenFile(t, "jwt"), nowFn, func() float64 { return 0.5 }, srv.Client())
 
@@ -949,14 +957,23 @@ func TestCredentialProvider_ConcurrentRaceAndNonBlockingSoftRefresh(t *testing.T
 			verifyTupleConsistent(t, v)
 		}()
 	}
-	softWg.Wait()
+	doneCh := make(chan struct{})
+	go func() {
+		softWg.Wait()
+		close(doneCh)
+	}()
+	select {
+	case <-doneCh:
+	case <-time.After(2 * time.Second):
+		require.FailNow(t, "timed out waiting for Zone 2 concurrent callers; Zone 2 refresh may have blocked synchronously")
+	}
 	assert.Less(t, time.Since(softStart), 100*time.Millisecond,
 		"Zone 2 async refresh must not stall concurrent callers under shared minio-go Credentials.Get mutex")
 
 	// Wait until the background STS request has actually entered the blocked handler,
 	// keep it blocked briefly to prove callers already finished, then release.
 	<-refreshStarted
-	close(releaseRefresh)
+	closeRelease()
 	waitForInflight(p)
 
 	refreshedVal, err := sharedCreds.Get()
