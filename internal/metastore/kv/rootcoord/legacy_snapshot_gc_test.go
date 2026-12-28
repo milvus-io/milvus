@@ -224,23 +224,8 @@ func Test_runLegacySnapshotGC_SelfTerminate(t *testing.T) {
 	}
 }
 
-func Test_LegacySnapshotUtils(t *testing.T) {
-	t.Run("IsTombstone", func(t *testing.T) {
-		assert.True(t, IsTombstone(string(SuffixSnapshotTombstone)))
-		assert.False(t, IsTombstone("normal-value"))
-		assert.False(t, IsTombstone(""))
-	})
-
-	t.Run("ConstructTombstone", func(t *testing.T) {
-		tomb := ConstructTombstone()
-		assert.Equal(t, SuffixSnapshotTombstone, tomb)
-		tomb[0] = 0x00
-		assert.NotEqual(t, SuffixSnapshotTombstone, tomb)
-	})
-
-	t.Run("ComposeSnapshotKey", func(t *testing.T) {
-		key := ComposeSnapshotKey("snapshots/", "root-coord/fields/100/0", "_ts", 12345)
-		assert.Contains(t, key, "snapshots/")
-		assert.Contains(t, key, "root-coord/fields/100/0_ts12345")
-	})
+func TestIsTombstone(t *testing.T) {
+	assert.True(t, IsTombstone(string(SuffixSnapshotTombstone)))
+	assert.False(t, IsTombstone("normal-value"))
+	assert.False(t, IsTombstone(""))
 }

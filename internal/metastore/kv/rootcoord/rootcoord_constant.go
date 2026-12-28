@@ -5,7 +5,6 @@ import (
 	"fmt"
 
 	"github.com/milvus-io/milvus/pkg/v3/util"
-	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 const (
@@ -15,22 +14,17 @@ const (
 	DatabaseMetaPrefix       = ComponentPrefix + "/database"
 	DBInfoMetaPrefix         = DatabaseMetaPrefix + "/db-info"
 	CollectionInfoMetaPrefix = DatabaseMetaPrefix + "/collection-info"
+	DatabaseAliasMetaPrefix  = DatabaseMetaPrefix + "/aliases"
 
 	// CollectionMetaPrefix prefix for collection meta
 	CollectionMetaPrefix = ComponentPrefix + "/collection"
 
 	PartitionMetaPrefix        = ComponentPrefix + "/partitions"
-	AliasMetaPrefix            = ComponentPrefix + "/aliases"
 	FieldMetaPrefix            = ComponentPrefix + "/fields"
 	StructArrayFieldMetaPrefix = ComponentPrefix + "/struct-array-fields"
 	FunctionMetaPrefix         = ComponentPrefix + "/functions"
 
-	// CollectionAliasMetaPrefix210 prefix for collection alias meta
-	CollectionAliasMetaPrefix210 = ComponentPrefix + "/collection-alias"
-
-	SnapshotsSep   = "_ts"
 	SnapshotPrefix = "snapshots"
-	Aliases        = "aliases"
 
 	// CommonCredentialPrefix subpath for common credential
 	/* #nosec G101 */
@@ -85,22 +79,10 @@ func BuildPrivilegeGroupkey(groupName string) string {
 	return fmt.Sprintf("%s/%s", PrivilegeGroupPrefix, groupName)
 }
 
-// Legacy snapshot utilities — kept for migration tool compatibility only.
-
 // SuffixSnapshotTombstone is the tombstone marker used in legacy snapshot keys.
 var SuffixSnapshotTombstone = []byte{0xE2, 0x9B, 0xBC}
 
 // IsTombstone checks whether the value is a legacy tombstone marker.
 func IsTombstone(value string) bool {
 	return bytes.Equal([]byte(value), SuffixSnapshotTombstone)
-}
-
-// ConstructTombstone returns a copy of the tombstone marker.
-func ConstructTombstone() []byte {
-	return append([]byte{}, SuffixSnapshotTombstone...)
-}
-
-// ComposeSnapshotKey builds a legacy snapshot key from prefix, key, separator, and timestamp.
-func ComposeSnapshotKey(snapshotPrefix string, key string, separator string, ts typeutil.Timestamp) string {
-	return util.GetPath(snapshotPrefix, fmt.Sprintf("%s%s%d", key, separator, ts))
 }

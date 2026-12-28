@@ -64,8 +64,6 @@ backup_generated_files() {
     done < <(find \
         "${ROOT_DIR}/pkg/proto" \
         "${ROOT_DIR}/pkg/eventlog" \
-        "${ROOT_DIR}/cmd/tools/migration/backend" \
-        "${ROOT_DIR}/cmd/tools/migration/legacy/legacypb" \
         "${CPP_SRC_DIR}/src/pb" \
         -type f \( -name "*.pb.go" -o -name "*_grpc.pb.go" -o -name "*.pb.cc" -o -name "*.pb.h" \) -print0)
 }
@@ -107,7 +105,6 @@ mkdir -p ./messagespb
 mkdir -p ./streamingpb
 mkdir -p ./pkindexpb
 mkdir -p ./viewpb
-mkdir -p $ROOT_DIR/cmd/tools/migration/legacy/legacypb
 
 protoc_opt="${PROTOC_BIN} --proto_path=${API_PROTO_DIR} --proto_path=."
 
@@ -136,10 +133,6 @@ ${protoc_opt} --go_out=paths=source_relative:./workerpb --go-grpc_out=require_un
 ${protoc_opt} --go_out=paths=source_relative:./pyudfpb --go-grpc_out=require_unimplemented_servers=false,paths=source_relative:./pyudfpb pyudf.proto || { echo 'generate pyudf.proto failed'; exit 1; }
 
 ${protoc_opt} --proto_path=$ROOT_DIR/pkg/eventlog/ --go_out=paths=source_relative:../../pkg/eventlog/ --go-grpc_out=require_unimplemented_servers=false,paths=source_relative:../../pkg/eventlog/ event_log.proto || { echo 'generate event_log.proto failed'; exit 1; }
-${protoc_opt} --proto_path=$ROOT_DIR/cmd/tools/migration/backend --go_out=paths=source_relative:../../cmd/tools/migration/backend/ --go-grpc_out=require_unimplemented_servers=false,paths=source_relative:../../cmd/tools/migration/backend backup_header.proto || { echo 'generate backup_header.proto failed'; exit 1; }
-
-${protoc_opt} --proto_path=$ROOT_DIR/cmd/tools/migration/legacy/ \
-  --go_out=paths=source_relative:../../cmd/tools/migration/legacy/legacypb legacy.proto || { echo 'generate legacy.proto failed'; exit 1; }
 
 ${protoc_opt} --cpp_out=$CPP_SRC_DIR/src/pb schema.proto|| { echo 'generate schema.proto failed'; exit 1; }
 ${protoc_opt} --cpp_out=$CPP_SRC_DIR/src/pb common.proto|| { echo 'generate common.proto failed'; exit 1; }

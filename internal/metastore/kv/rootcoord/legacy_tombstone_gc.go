@@ -36,8 +36,6 @@ var tombstoneGCPrefixes = []string{
 	FieldMetaPrefix + "/",
 	StructArrayFieldMetaPrefix + "/",
 	FunctionMetaPrefix + "/",
-	AliasMetaPrefix + "/",
-	CollectionAliasMetaPrefix210 + "/",
 	DBInfoMetaPrefix + "/",
 }
 

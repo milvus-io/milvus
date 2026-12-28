@@ -34,7 +34,7 @@ import (
 
 // prefix/collection/collection_id 					-> CollectionInfo
 // prefix/partitions/collection_id/partition_id		-> PartitionInfo
-// prefix/aliases/alias_name						-> AliasInfo
+// prefix/database/aliases/db_id/alias_name      -> AliasInfo
 // prefix/fields/collection_id/field_id				-> FieldSchema
 // prefix/file_resource/resource_id             -> Resource
 
@@ -100,27 +100,12 @@ func BuildStructArrayFieldKey(collectionId typeutil.UniqueID, fieldId int64) str
 	return fmt.Sprintf("%s/%d/%d", StructArrayFieldMetaPrefix, collectionId, fieldId)
 }
 
-func BuildAliasKey210(alias string) string {
-	return fmt.Sprintf("%s/%s", CollectionAliasMetaPrefix210, alias)
-}
-
-func BuildAliasKey(aliasName string) string {
-	return fmt.Sprintf("%s/%s", AliasMetaPrefix, aliasName)
-}
-
 func BuildAliasKeyWithDB(dbID int64, aliasName string) string {
-	k := BuildAliasKey(aliasName)
-	if dbID == util.NonDBID {
-		return k
-	}
-	return fmt.Sprintf("%s/%s/%d/%s", DatabaseMetaPrefix, Aliases, dbID, aliasName)
+	return BuildAliasPrefixWithDB(dbID) + aliasName
 }
 
 func BuildAliasPrefixWithDB(dbID int64) string {
-	if dbID == util.NonDBID {
-		return AliasMetaPrefix + "/"
-	}
-	return fmt.Sprintf("%s/%s/%d/", DatabaseMetaPrefix, Aliases, dbID)
+	return fmt.Sprintf("%s/%d/", DatabaseAliasMetaPrefix, dbID)
 }
 
 func batchMultiSaveAndRemove(ctx context.Context, txn kv.TxnKV, limit int, saves map[string]string, removals []string) error {
@@ -384,16 +369,11 @@ func (kc *Catalog) CreatePartition(ctx context.Context, dbID int64, partition *m
 }
 
 func (kc *Catalog) CreateAlias(ctx context.Context, alias *model.Alias, ts typeutil.Timestamp) error {
-	oldKBefore210 := BuildAliasKey210(alias.Name)
-	oldKeyWithoutDb := BuildAliasKey(alias.Name)
-	k := BuildAliasKeyWithDB(alias.DbID, alias.Name)
-	aliasInfo := model.MarshalAliasModel(alias)
-	v, err := proto.Marshal(aliasInfo)
+	value, err := proto.Marshal(model.MarshalAliasModel(alias))
 	if err != nil {
 		return err
 	}
-	kvs := map[string]string{k: string(v)}
-	return kc.Txn.MultiSaveAndRemove(ctx, kvs, []string{oldKBefore210, oldKeyWithoutDb})
+	return kc.Txn.Save(ctx, BuildAliasKeyWithDB(alias.DbID, alias.Name), string(value))
 }
 
 func (kc *Catalog) AlterCredential(ctx context.Context, credential *model.Credential) error {
@@ -643,11 +623,7 @@ func buildDropCollectionKeys(collectionInfo *model.Collection) (string, []string
 
 	var delMetakeysSnap []string
 	for _, alias := range collectionInfo.Aliases {
-		delMetakeysSnap = append(delMetakeysSnap,
-			BuildAliasKey210(alias),
-			BuildAliasKey(alias),
-			BuildAliasKeyWithDB(collectionInfo.DBID, alias),
-		)
+		delMetakeysSnap = append(delMetakeysSnap, BuildAliasKeyWithDB(collectionInfo.DBID, alias))
 	}
 	// Snapshot will list all (k, v) pairs and then use Txn.MultiSave to save tombstone for these keys when it prepares
 	// to remove a prefix, so though we have very few prefixes, the final operations may exceed the max txn number.
@@ -895,10 +871,7 @@ func (kc *Catalog) DropCredential(ctx context.Context, username string) error {
 }
 
 func (kc *Catalog) DropAlias(ctx context.Context, dbID int64, alias string, ts typeutil.Timestamp) error {
-	oldKBefore210 := BuildAliasKey210(alias)
-	oldKeyWithoutDb := BuildAliasKey(alias)
-	k := BuildAliasKeyWithDB(dbID, alias)
-	return kc.Txn.MultiSaveAndRemove(ctx, nil, []string{k, oldKeyWithoutDb, oldKBefore210})
+	return kc.Txn.Remove(ctx, BuildAliasKeyWithDB(dbID, alias))
 }
 
 func (kc *Catalog) GetCollectionByName(ctx context.Context, dbID int64, dbName string, collectionName string, ts typeutil.Timestamp) (*model.Collection, error) {
@@ -999,82 +972,16 @@ func (kc *Catalog) fixDefaultDBIDConsistency(ctx context.Context, collMeta *pb.C
 	return nil
 }
 
-func (kc *Catalog) listAliasesBefore210(ctx context.Context, ts typeutil.Timestamp) ([]*model.Alias, error) {
-	_, values, err := kc.Txn.LoadWithPrefix(ctx, CollectionAliasMetaPrefix210+"/")
-	if err != nil {
-		return nil, err
-	}
-	// aliases before 210 stored by CollectionInfo.
-	aliases := make([]*model.Alias, 0, len(values))
-	for _, value := range values {
-		if IsTombstone(value) {
-			continue
-		}
-		coll := &pb.CollectionInfo{}
-		err := proto.Unmarshal([]byte(value), coll)
-		if err != nil {
-			return nil, err
-		}
-		aliases = append(aliases, &model.Alias{
-			Name:         coll.GetSchema().GetName(),
-			CollectionID: coll.GetID(),
-			CreatedTime:  0, // not accurate.
-			DbID:         coll.DbId,
-		})
-	}
-	return aliases, nil
-}
-
-func (kc *Catalog) listAliasesAfter210WithDb(ctx context.Context, dbID int64, ts typeutil.Timestamp) ([]*model.Alias, error) {
-	prefix := BuildAliasPrefixWithDB(dbID)
-	_, values, err := kc.Txn.LoadWithPrefix(ctx, prefix)
-	if err != nil {
-		return nil, err
-	}
-	// aliases after 210 stored by AliasInfo.
-	aliases := make([]*model.Alias, 0, len(values))
-	for _, value := range values {
-		if IsTombstone(value) {
-			continue
-		}
-		info := &pb.AliasInfo{}
-		err := proto.Unmarshal([]byte(value), info)
-		if err != nil {
-			return nil, err
-		}
-		aliases = append(aliases, &model.Alias{
-			Name:         info.GetAliasName(),
-			CollectionID: info.GetCollectionId(),
-			CreatedTime:  info.GetCreatedTime(),
-			DbID:         dbID,
-		})
-	}
-	return aliases, nil
-}
-
-func (kc *Catalog) listAliasesInDefaultDb(ctx context.Context, ts typeutil.Timestamp) ([]*model.Alias, error) {
-	aliases1, err := kc.listAliasesBefore210(ctx, ts)
-	if err != nil {
-		return nil, err
-	}
-	aliases2, err := kc.listAliasesAfter210WithDb(ctx, util.DefaultDBID, ts)
-	if err != nil {
-		return nil, err
-	}
-	aliases3, err := kc.listAliasesAfter210WithDb(ctx, util.NonDBID, ts)
-	if err != nil {
-		return nil, err
-	}
-	aliases := append(aliases1, aliases2...)
-	aliases = append(aliases, aliases3...)
-	return aliases, nil
-}
-
 func (kc *Catalog) ListAliases(ctx context.Context, dbID int64, ts typeutil.Timestamp) ([]*model.Alias, error) {
-	if !isDefaultDB(dbID) {
-		return kc.listAliasesAfter210WithDb(ctx, dbID, ts)
-	}
-	return kc.listAliasesInDefaultDb(ctx, ts)
+	return listChildMetadata(ctx, kc.Txn, BuildAliasPrefixWithDB(dbID), func(value []byte) (*model.Alias, error) {
+		info := &pb.AliasInfo{}
+		if err := proto.Unmarshal(value, info); err != nil {
+			return nil, err
+		}
+		alias := model.UnmarshalAliasModel(info)
+		alias.DbID = dbID
+		return alias, nil
+	})
 }
 
 func (kc *Catalog) ListCredentials(ctx context.Context) ([]string, error) {
