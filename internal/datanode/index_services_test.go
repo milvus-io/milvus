@@ -444,7 +444,7 @@ func (s *IndexServiceSuite) SetupTest() {
 	}
 }
 
-func (s *IndexServiceSuite) TearDownSuite() {
+func (s *IndexServiceSuite) TearDownTest() {
 	err := s.cm.RemoveWithPrefix(context.Background(), "index-service-ut")
 	s.NoError(err)
 	paramtable.Get().MinioCfg.RootPath.SwapTempValue("files")

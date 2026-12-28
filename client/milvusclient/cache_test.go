@@ -161,32 +161,21 @@ func TestCollectionCacheWriteTs(t *testing.T) {
 		cache := newCollectionCache(nil)
 		cache.UpdateWriteTs(keyA, 10)
 		aliasKey := newCollectionCacheKey("default", "alias_b")
-		// concurrent updates on either key during the copy must not be lost:
-		// hammer CopyWriteTs against a concurrent monotonic updater
+		// Each writer copies after updating, so the maximum timestamp must
+		// reach the alias regardless of how the writers are scheduled.
+		const writers, maxTS = 4, 1999
 		var wg sync.WaitGroup
-		stop := make(chan struct{})
-		for i := 0; i < 4; i++ {
-			wg.Add(1)
-			go func(n uint64) {
-				defer wg.Done()
-				for {
-					select {
-					case <-stop:
-						return
-					default:
-						cache.UpdateWriteTs(keyA, n)
-					}
+		for i := range writers {
+			wg.Go(func() {
+				for ts := uint64(1000 + i); ts <= maxTS; ts += writers {
+					cache.UpdateWriteTs(keyA, ts)
+					cache.CopyWriteTs(keyA, aliasKey)
 				}
-			}(uint64(1000 + i))
+			})
 		}
-		for i := 0; i < 1000; i++ {
-			cache.CopyWriteTs(keyA, aliasKey)
-		}
-		close(stop)
 		wg.Wait()
-		// the alias must have observed at least one of the concurrent updates
-		if got := cache.GetWriteTs(aliasKey); got < 1000 {
-			t.Fatalf("expected alias timestamp >= 1000 from a concurrent update, got %d", got)
+		if got := cache.GetWriteTs(aliasKey); got != maxTS {
+			t.Fatalf("expected alias timestamp %d, got %d", maxTS, got)
 		}
 	})
 

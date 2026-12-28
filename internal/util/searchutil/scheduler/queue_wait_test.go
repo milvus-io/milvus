@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -221,7 +222,6 @@ func TestSchedulerRunsTaskThatArrivesAfterIdleTime(t *testing.T) {
 // finished. The worker becomes available after the task passed its dequeue
 // check, so this exercises the check made when a worker picks the task up.
 func runAfterWorkerWait(t *testing.T, hold time.Duration) (bool, error) {
-	setQueueWait(t, "0.1", "20ms")
 	s := newScheduler(newFIFOPolicy()).(*scheduler)
 	s.pool.Release()
 	s.pool = conc.NewPool[any](1)
@@ -259,17 +259,23 @@ func runAfterWorkerWait(t *testing.T, hold time.Duration) (bool, error) {
 // tasks are queued, and dropping one that was let in would throw away its
 // wait and the work of the other shards of its request.
 func TestAdmittedTaskRunsAfterWaitingPastLimit(t *testing.T) {
-	executed, err := runAfterWorkerWait(t, 30*time.Millisecond)
-	require.NoError(t, err)
-	require.True(t, executed)
+	setQueueWait(t, "0.1", "20ms")
+	synctest.Test(t, func(t *testing.T) {
+		executed, err := runAfterWorkerWait(t, 30*time.Millisecond)
+		require.NoError(t, err)
+		require.True(t, executed)
+	})
 }
 
 // An admitted task is still dropped once it has waited admittedWaitFactor
 // times its limit, which bounds the queue when the node becomes much slower.
 func TestAdmittedTaskDroppedPastBackstop(t *testing.T) {
-	executed, err := runAfterWorkerWait(t, admittedWaitLimit(20*time.Millisecond)+50*time.Millisecond)
-	require.ErrorIs(t, err, merr.ErrServiceTooManyRequests)
-	require.False(t, executed)
+	setQueueWait(t, "0.1", "20ms")
+	synctest.Test(t, func(t *testing.T) {
+		executed, err := runAfterWorkerWait(t, admittedWaitLimit(20*time.Millisecond)+50*time.Millisecond)
+		require.ErrorIs(t, err, merr.ErrServiceTooManyRequests)
+		require.False(t, executed)
+	})
 }
 
 func TestMergeAllowsDifferentQueueBudgets(t *testing.T) {
@@ -529,75 +535,77 @@ func TestSchedulerSustainedOverloadAndRecovery(t *testing.T) {
 // sustained overload and must admit the incoming task.
 func TestSchedulerAdmitsTaskDuringTransientDamBurst(t *testing.T) {
 	setQueueWait(t, "0.15", "1s")
-	s := newScheduler(newFIFOPolicy()).(*scheduler)
-	s.pool.Release()
-	s.pool = conc.NewPool[any](1)
-	s.Start()
-	defer s.Stop()
+	synctest.Test(t, func(t *testing.T) {
+		s := newScheduler(newFIFOPolicy()).(*scheduler)
+		s.pool.Release()
+		s.pool = conc.NewPool[any](1)
+		s.Start()
+		defer s.Stop()
 
-	// Occupy the single worker so a burst of tasks queues up together at t=0.
-	workerBusy := make(chan struct{})
-	releaseFirst := make(chan struct{})
-	first := newMockTask(mockTaskConfig{
-		ctx:         t.Context(),
-		executeCost: time.Nanosecond,
-		execution: func(context.Context) error {
-			close(workerBusy)
-			<-releaseFirst
-			return nil
-		},
-	})
-	require.NoError(t, s.Add(first))
-	<-workerBusy
-
-	// Enqueue a transient burst of 7 tasks: tasks 0..3 drain every 20ms, task 4
-	// holds the single worker, task 5 blocks in exec() waiting for the pool, so
-	// task 6 is guaranteed to sit at s.head while its age exceeds 91ms (and
-	// tasks 2..4 remain inside the trailing 100ms window).
-	const burstSize = 7
-	const stepCost = 20 * time.Millisecond
-	fifthStarted := make(chan struct{})
-	releaseFifth := make(chan struct{})
-	burstStart := time.Now()
-	burstTasks := make([]Task, burstSize)
-	for i := 0; i < burstSize; i++ {
-		idx := i
-		burstTasks[i] = newMockTask(mockTaskConfig{
+		// Occupy the single worker so a burst of tasks queues up together at t=0.
+		workerBusy := make(chan struct{})
+		releaseFirst := make(chan struct{})
+		first := newMockTask(mockTaskConfig{
 			ctx:         t.Context(),
 			executeCost: time.Nanosecond,
 			execution: func(context.Context) error {
-				if idx == 4 {
-					close(fifthStarted)
-					<-releaseFifth
-					return nil
-				}
-				time.Sleep(stepCost)
+				close(workerBusy)
+				<-releaseFirst
 				return nil
 			},
 		})
-		require.NoError(t, s.Add(burstTasks[i]))
-	}
-	// Release the worker so the burst starts draining (task 0 at ~0ms, task 1
-	// at ~20ms, task 2 at ~40ms, task 3 at ~60ms, task 4 at ~80ms).
-	close(releaseFirst)
-	<-fifthStarted
-	// Wait until burstTasks[6] at s.head has waited >=115ms (>91ms) while
-	// tasks 2..4 (wait ~40-80ms) are still inside the trailing 100ms window.
-	if rem := 115*time.Millisecond - time.Since(burstStart); rem > 0 {
-		time.Sleep(rem)
-	}
+		require.NoError(t, s.Add(first))
+		<-workerBusy
 
-	// Incoming task with 1213ms remaining -> maxWait=182ms -> 0.5*maxWait=91ms.
-	// Head age is >=115ms (>91ms), but wait has not been >91ms for 100ms.
-	incoming := taskWithTimeout(t, time.Now(), 1213*time.Millisecond)
-	addErr := s.Add(incoming)
-	close(releaseFifth)
-	require.NoError(t, addErr)
-	require.NoError(t, incoming.Wait())
-	for _, bt := range burstTasks {
-		require.NoError(t, bt.Wait())
-	}
-	require.NoError(t, first.Wait())
+		// Enqueue a transient burst of 7 tasks: tasks 0..3 drain every 20ms, task 4
+		// holds the single worker, task 5 blocks in exec() waiting for the pool, so
+		// task 6 is guaranteed to sit at s.head while its age exceeds 91ms (and
+		// tasks 2..4 remain inside the trailing 100ms window).
+		const burstSize = 7
+		const stepCost = 20 * time.Millisecond
+		fifthStarted := make(chan struct{})
+		releaseFifth := make(chan struct{})
+		burstStart := time.Now()
+		burstTasks := make([]Task, burstSize)
+		for i := 0; i < burstSize; i++ {
+			idx := i
+			burstTasks[i] = newMockTask(mockTaskConfig{
+				ctx:         t.Context(),
+				executeCost: time.Nanosecond,
+				execution: func(context.Context) error {
+					if idx == 4 {
+						close(fifthStarted)
+						<-releaseFifth
+						return nil
+					}
+					time.Sleep(stepCost)
+					return nil
+				},
+			})
+			require.NoError(t, s.Add(burstTasks[i]))
+		}
+		// Release the worker so the burst starts draining (task 0 at ~0ms, task 1
+		// at ~20ms, task 2 at ~40ms, task 3 at ~60ms, task 4 at ~80ms).
+		close(releaseFirst)
+		<-fifthStarted
+		// Wait until burstTasks[6] at s.head has waited >=115ms (>91ms) while
+		// tasks 2..4 (wait ~40-80ms) are still inside the trailing 100ms window.
+		if rem := 115*time.Millisecond - time.Since(burstStart); rem > 0 {
+			time.Sleep(rem)
+		}
+
+		// Incoming task with 1213ms remaining -> maxWait=182ms -> 0.5*maxWait=91ms.
+		// Head age is >=115ms (>91ms), but wait has not been >91ms for 100ms.
+		incoming := taskWithTimeout(t, time.Now(), 1213*time.Millisecond)
+		addErr := s.Add(incoming)
+		close(releaseFifth)
+		require.NoError(t, addErr)
+		require.NoError(t, incoming.Wait())
+		for _, bt := range burstTasks {
+			require.NoError(t, bt.Wait())
+		}
+		require.NoError(t, first.Wait())
+	})
 }
 
 func TestQueueWaitSustainWindowConfig(t *testing.T) {
