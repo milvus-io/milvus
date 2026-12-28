@@ -1832,10 +1832,9 @@ class JsonStatsAsyncFileSystem : public arrow::fs::SubTreeFileSystem {
     arrow::Future<std::shared_ptr<arrow::io::RandomAccessFile>> held_open;
 };
 
-class JsonStatsPreparationTest
-    : public JsonKeyStatsUploadLoadTest,
-      public ::testing::WithParamInterface<
-          std::tuple<bool, bool, std::string>> {
+class JsonStatsPreparationTest : public JsonKeyStatsUploadLoadTest,
+                                 public ::testing::WithParamInterface<
+                                     std::tuple<bool, bool, std::string>> {
  protected:
     void
     SetUp() override {
