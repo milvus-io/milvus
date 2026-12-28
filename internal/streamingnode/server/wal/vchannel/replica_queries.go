@@ -549,7 +549,6 @@ func (q *ReplicaQueries) captureViewWithMode(ctx context.Context, meta *viewpb.Q
 		var tapped []message.ImmutableMessage
 		if splitTap != nil {
 			tapped, liveSplitThrough = q.drainSplitTapLocked(meta.Vchannel, splitTap)
-			splitTap = nil
 		}
 		if err := splitParentSummary.finalizeLiveParentTail(meta, segments, boundedParentTail, tapped, snapSplitThrough, liveSplitThrough); err != nil {
 			return err

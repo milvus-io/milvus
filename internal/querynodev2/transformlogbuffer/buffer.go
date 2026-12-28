@@ -204,6 +204,7 @@ func (b *Buffer) drainWorker() {
 		b.drainTasks = b.drainTasks[1:]
 		b.drainMu.Unlock()
 		more, done, err := reg.buffer.drainRegistration(reg.ctx, reg)
+		var finishCleanup func()
 		reg.buffer.mu.Lock()
 		// A parked pass already cleared its bit under the producer lock. An
 		// arrival may now have scheduled a successor; do not clear that bit.
@@ -213,10 +214,16 @@ func (b *Buffer) drainWorker() {
 		if err != nil {
 			delete(reg.buffer.pending, reg)
 			reg.buffer.trimLocked()
+			finishCleanup = reg.buffer.maybeFinishAndClearSplitSourceLocked()
 		} else if more {
 			reg.buffer.scheduleDrainLocked(reg)
+		} else if done {
+			finishCleanup = reg.buffer.maybeFinishAndClearSplitSourceLocked()
 		}
 		reg.buffer.mu.Unlock()
+		if finishCleanup != nil {
+			finishCleanup()
+		}
 		if err != nil || done {
 			reg.finish(err)
 		}
@@ -616,6 +623,107 @@ func (b *vchannelBuffer) initSplitSource(sourceVChannel string, switchTimeTick u
 	}
 }
 
+func chainCleanups(first, second func()) func() {
+	if first == nil {
+		return second
+	}
+	if second == nil {
+		return first
+	}
+	return func() {
+		first()
+		second()
+	}
+}
+
+func (b *vchannelBuffer) resubscribeStage2IfAheadLocked(neededStart, capped uint64) func() {
+	var oldSub wal.TransformLogSubscription
+	var oldAttempt *subscribeAttempt
+	var gapEnd uint64
+	if b.sub != nil && b.subStartAfter > neededStart {
+		gapEnd = b.subStartAfter
+		oldSub = b.sub
+		b.sub = nil
+		b.subStartAfter = 0
+	}
+	if b.subscribeAttempt != nil && b.subscribeAttempt.startAfter > neededStart {
+		if b.subscribeAttempt.startAfter > gapEnd {
+			gapEnd = b.subscribeAttempt.startAfter
+		}
+		oldAttempt = b.subscribeAttempt
+		oldAttempt.superseded = true
+		b.subscribeAttempt = nil
+	}
+	if oldSub != nil || oldAttempt != nil {
+		b.subGen++
+		b.syncUp.Store(false)
+		if gapEnd > b.stage2GapUntil {
+			b.stage2GapUntil = gapEnd
+		}
+		if gapVis := b.gapVisibility.Load(); gapVis == nil {
+			b.gapVisibility.Store(syncutil.NewWatermarkNotifier(capped))
+		} else {
+			gapVis.Advance(capped)
+		}
+		return func() {
+			if oldAttempt != nil {
+				oldAttempt.cancel()
+			}
+			if oldSub != nil {
+				_ = oldSub.Close()
+			}
+		}
+	}
+	if gapVis := b.gapVisibility.Load(); gapVis != nil {
+		gapVis.Advance(capped)
+	}
+	return nil
+}
+
+func (b *vchannelBuffer) hasSourcePendingLocked() bool {
+	for _, reg := range b.pending {
+		if reg.inSource {
+			return true
+		}
+	}
+	return false
+}
+
+func (b *vchannelBuffer) maybeClearSplitSourceLocked() {
+	if b.sourceVChannel == "" || !b.sourceDone || b.stage2GapUntil > 0 || len(b.sourceLive) > 0 || b.hasSourcePendingLocked() {
+		return
+	}
+	cutoff := b.switchTimeTick
+	if cutoff == 0 {
+		cutoff = b.postDrainStart
+	}
+	if cutoff == 0 || b.retentionStart.Load() < cutoff {
+		return
+	}
+	b.sourceVChannel = ""
+	b.setSwitchTimeTickLocked(0)
+	b.setPostDrainStartLocked(0)
+	b.sourceEntries = nil
+	b.sourceReached = 0
+	b.sourceSyncUp = false
+	b.sourceErr = nil
+}
+
+func (b *vchannelBuffer) maybeFinishAndClearSplitSourceLocked() func() {
+	var cleanup func()
+	if !b.sourceDone {
+		if b.switchTimeTick > 0 {
+			if b.retentionStart.Load() >= b.switchTimeTick || b.sourceReached >= b.switchTimeTick {
+				cleanup = b.finishSourceLocked()
+			}
+		} else if b.postDrainStart > 0 && b.retentionStart.Load() >= b.postDrainStart {
+			cleanup = b.finishSourceLocked()
+		}
+	}
+	b.maybeClearSplitSourceLocked()
+	return cleanup
+}
+
 // configureSplitSourceLocked updates stage-1 split-source cutover state when a
 // newer QueryView binds to the same vchannelBuffer. Caller holds b.owner.mu;
 // any returned cleanup closure must run after releasing locks.
@@ -626,27 +734,19 @@ func (b *vchannelBuffer) configureSplitSourceLocked(parentVC string, switchTick,
 		return nil
 	}
 	if parentVC == "" {
-		if viewStart > b.postDrainStart {
+		var stage2Cleanup func()
+		// Pin postDrainStart to the earliest cursor still needed by any retained
+		// post-drain view; later views (V4+) must never raise it above V3.start.
+		if b.postDrainStart == 0 || viewStart < b.postDrainStart {
 			b.setPostDrainStartLocked(viewStart)
 			if b.switchTimeTick == 0 {
 				b.trimSourceAfterLocked(b.postDrainStart)
+				neededStart := max(b.retentionStart.Load(), b.postDrainStart)
+				stage2Cleanup = b.resubscribeStage2IfAheadLocked(neededStart, b.visibleTimeTick.Load())
 			}
 		}
-		if !b.sourceDone {
-			// Never drop stage 1 without a known switchTimeTick that sourceReached
-			// has covered while pre-drain guards (< postDrainStart / < switchTimeTick)
-			// remain retained; otherwise V1 -> V3 skipping V2 would terminate S
-			// replay early and reuse an incomplete segment base.
-			if b.switchTimeTick == 0 {
-				if b.postDrainStart == 0 || b.retentionStart.Load() < b.postDrainStart {
-					return nil
-				}
-			} else if b.retentionStart.Load() < b.switchTimeTick && b.sourceReached < b.switchTimeTick {
-				return nil
-			}
-			return b.finishSourceLocked()
-		}
-		return nil
+		sourceCleanup := b.maybeFinishAndClearSplitSourceLocked()
+		return chainCleanups(stage2Cleanup, sourceCleanup)
 	}
 	if switchTick > 0 && b.switchTimeTick == 0 {
 		b.setSwitchTimeTickLocked(switchTick)
@@ -660,62 +760,10 @@ func (b *vchannelBuffer) configureSplitSourceLocked(parentVC string, switchTick,
 		}
 		b.visibility.Advance(capped)
 
-		var stage2Cleanup func()
 		neededStart := max(b.retentionStart.Load(), switchTick)
-		var oldSub wal.TransformLogSubscription
-		var oldAttempt *subscribeAttempt
-		var gapEnd uint64
-		if b.sub != nil && b.subStartAfter > neededStart {
-			gapEnd = b.subStartAfter
-			oldSub = b.sub
-			b.sub = nil
-			b.subStartAfter = 0
-		}
-		if b.subscribeAttempt != nil && b.subscribeAttempt.startAfter > neededStart {
-			if b.subscribeAttempt.startAfter > gapEnd {
-				gapEnd = b.subscribeAttempt.startAfter
-			}
-			oldAttempt = b.subscribeAttempt
-			oldAttempt.superseded = true
-			b.subscribeAttempt = nil
-		}
-		if oldSub != nil || oldAttempt != nil {
-			b.subGen++
-			b.syncUp.Store(false)
-			if gapEnd > b.stage2GapUntil {
-				b.stage2GapUntil = gapEnd
-			}
-			if gapVis := b.gapVisibility.Load(); gapVis == nil {
-				b.gapVisibility.Store(syncutil.NewWatermarkNotifier(capped))
-			} else {
-				gapVis.Advance(capped)
-			}
-			stage2Cleanup = func() {
-				if oldAttempt != nil {
-					oldAttempt.cancel()
-				}
-				if oldSub != nil {
-					_ = oldSub.Close()
-				}
-			}
-		} else if gapVis := b.gapVisibility.Load(); gapVis != nil {
-			gapVis.Advance(capped)
-		}
-
-		var sourceCleanup func()
-		if b.sourceReached >= switchTick || b.retentionStart.Load() >= switchTick {
-			sourceCleanup = b.finishSourceLocked()
-		}
-		if stage2Cleanup == nil {
-			return sourceCleanup
-		}
-		if sourceCleanup == nil {
-			return stage2Cleanup
-		}
-		return func() {
-			stage2Cleanup()
-			sourceCleanup()
-		}
+		stage2Cleanup := b.resubscribeStage2IfAheadLocked(neededStart, capped)
+		sourceCleanup := b.maybeFinishAndClearSplitSourceLocked()
+		return chainCleanups(stage2Cleanup, sourceCleanup)
 	}
 	return nil
 }
@@ -761,6 +809,7 @@ func (b *vchannelBuffer) finishSourceLocked() func() {
 	attempt := b.sourceAttempt
 	sourcePC := b.sourcePChannel
 	samePC := sourcePC == b.pchannel
+	b.maybeClearSplitSourceLocked()
 	return func() {
 		if attempt != nil {
 			attempt.cancel()
@@ -1176,6 +1225,9 @@ func (b *vchannelBuffer) shouldStartInSourceLocked(startFrom uint64) bool {
 	if b.switchTimeTick > 0 {
 		return startFrom < b.switchTimeTick
 	}
+	if b.sourceDone && b.sourceErr == nil {
+		return false
+	}
 	return b.postDrainStart == 0 || startFrom < b.postDrainStart
 }
 
@@ -1375,7 +1427,6 @@ func (b *vchannelBuffer) unregister(reg *registration) {
 
 func (b *vchannelBuffer) removeRegistration(reg *registration) {
 	b.mu.Lock()
-	defer b.mu.Unlock()
 	delete(b.pending, reg)
 	if b.sourceLive[reg] == reg {
 		delete(b.sourceLive, reg)
@@ -1384,6 +1435,11 @@ func (b *vchannelBuffer) removeRegistration(reg *registration) {
 		delete(b.live, reg)
 	}
 	b.trimLocked()
+	finishCleanup := b.maybeFinishAndClearSplitSourceLocked()
+	b.mu.Unlock()
+	if finishCleanup != nil {
+		finishCleanup()
+	}
 }
 
 func (b *vchannelBuffer) releaseGuard(startFrom uint64) {
@@ -1427,10 +1483,7 @@ func (b *vchannelBuffer) releaseGuard(startFrom uint64) {
 		return
 	}
 	b.trimLocked()
-	var finishCleanup func()
-	if !b.sourceDone && ((b.switchTimeTick > 0 && b.retentionStart.Load() >= b.switchTimeTick) || (b.postDrainStart > 0 && b.retentionStart.Load() >= b.postDrainStart)) {
-		finishCleanup = b.finishSourceLocked()
-	}
+	finishCleanup := b.maybeFinishAndClearSplitSourceLocked()
 	b.mu.Unlock()
 	b.owner.mu.Unlock()
 	if finishCleanup != nil {
@@ -1578,6 +1631,7 @@ func (b *vchannelBuffer) onStreamEntry(gen uint64, entry *streamingpb.TransformL
 			b.scheduleDrainLocked(reg)
 		}
 	}
+	b.maybeClearSplitSourceLocked()
 	b.mu.Unlock()
 }
 
@@ -1613,6 +1667,7 @@ func (b *vchannelBuffer) onStreamSyncUp(gen uint64, timeTick uint64) {
 	if gapVis := b.gapVisibility.Load(); gapVis != nil {
 		gapVis.Advance(max(timeTick, b.visibleTimeTick.Load()))
 	}
+	b.maybeClearSplitSourceLocked()
 	b.mu.Unlock()
 }
 

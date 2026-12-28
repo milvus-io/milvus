@@ -1167,9 +1167,9 @@ func TestNewC1C2L34ReplicaSplitTapOrderingSealFlushTickAndSplitRefsLocking(t *te
 	// 2. [NEW-C1]: recordSplitFollowerEventLocked MUST NOT advance ch.splitThrough or append to splitTaps when rawObserve returns false!
 	_, tap := q.installSplitTapLocked(ch)
 	barrier95 := walview.VChannelResourceEvent{QueryBarrier: &walview.QueryBarrierEvent{TimeTick: 95}, FromSplitSource: true}
-	q.recordSplitFollowerEventLocked(ch, nil, func(context.Context, walview.VChannelResourceEvent) bool { return false }, ctx, barrier95)
+	q.recordSplitFollowerEventLocked(ctx, ch, nil, func(context.Context, walview.VChannelResourceEvent) bool { return false }, barrier95)
 	require.Zero(t, q.currentSplitThroughLocked(ch), "dropped observe event must never advance ch.splitThrough")
-	q.recordSplitFollowerEventLocked(ch, nil, func(context.Context, walview.VChannelResourceEvent) bool { return true }, ctx, barrier95)
+	q.recordSplitFollowerEventLocked(ctx, ch, nil, func(context.Context, walview.VChannelResourceEvent) bool { return true }, barrier95)
 	_, splitThrough := q.drainSplitTapLocked(t1, tap)
 	require.EqualValues(t, 95, splitThrough)
 

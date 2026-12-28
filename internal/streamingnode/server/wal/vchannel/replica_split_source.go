@@ -786,10 +786,10 @@ func collectSplitSourceSegmentsFromView(view walview.VChannelWALView) map[int64]
 }
 
 func (q *ReplicaQueries) recordSplitFollowerEventLocked(
+	ctx context.Context,
 	ch *queryChannel,
 	follower *splitSourceFollower,
 	rawObserve func(context.Context, walview.VChannelResourceEvent) bool,
-	ctx context.Context,
 	ev walview.VChannelResourceEvent,
 ) {
 	ch.splitMu.Lock()
@@ -831,7 +831,7 @@ func (q *ReplicaQueries) newManagedSplitFollowerLocked(
 			}
 			defer q.events.Unlock()
 		}
-		q.recordSplitFollowerEventLocked(ch, f, rawObserve, ctx, ev)
+		q.recordSplitFollowerEventLocked(ctx, ch, f, rawObserve, ev)
 	}
 	f = newSplitSourceFollowerInactive(
 		q.ctx,
