@@ -1119,6 +1119,71 @@ TEST_F(FileWriterAsyncTest, SyncLimitPreservesProgressAndWeights) {
     EXPECT_EQ(native_submit_calls.load(), 2 * depth);
 }
 
+TEST_F(FileWriterAsyncTest, LiveInflightLimitPreservesPendingRequests) {
+    if (!AsyncFileIO::GetInstance(AsyncFileIO::Backend::IoUring).UsingIoUring())
+        GTEST_SKIP() << "io_uring unavailable";
+    const int gate = eventfd(0, EFD_CLOEXEC);
+    ASSERT_GE(gate, 0);
+    SCOPE_EXIT {
+        IoUringExecutor::SetMaxInflight(0);
+        close(gate);
+    };
+    std::promise<void> submitted;
+    native_submitted = &submitted;
+    native_submit_calls = 0;
+    IoUringExecutor ring([](io_uring* r) {
+        for (auto i = r->sq.sqe_head; i != r->sq.sqe_tail; ++i) {
+            auto& sqe = r->sq.sqes[i & r->sq.ring_mask];
+            if (sqe.opcode == IORING_OP_FSYNC) {
+                // Hold the sync in the kernel until the test opens the gate.
+                const auto data = sqe.user_data;
+                io_uring_prep_poll_add(&sqe, sqe.fd, POLLIN);
+                sqe.user_data = data;
+                if (++native_submit_calls == 1)
+                    native_submitted->set_value();
+            }
+        }
+        return io_uring_submit(r);
+    });
+    ASSERT_EQ(ring.Init(), 0);
+    IoUringExecutor::SetMaxInflight(2);
+    io_uring_sqe sqe{};
+    io_uring_prep_fsync(&sqe, gate, IORING_FSYNC_DATASYNC);
+    folly::ManualExecutor worker;
+    auto syncs =
+        folly::coro::co_withExecutor(
+            &worker,
+            folly::coro::collectAll(ring.Submit(sqe, {}), ring.Submit(sqe, {})))
+            .start();
+    worker.drain();
+    EXPECT_EQ(submitted.get_future().wait_for(std::chrono::seconds(3)),
+              std::future_status::ready);
+
+    // A serial window must wait for the first sync. Raising it to two
+    // admits ordinary work while the second sync remains queued.
+    IoUringExecutor::SetMaxInflight(1);
+    sqe = {};
+    io_uring_prep_nop(&sqe);
+    auto nop = [&] { return blockingWait(ring.Submit(sqe, {})); };
+    auto queued = std::async(std::launch::async, nop);
+    EXPECT_EQ(queued.wait_for(std::chrono::milliseconds(50)),
+              std::future_status::timeout);
+    IoUringExecutor::SetMaxInflight(2);
+    auto next = std::async(std::launch::async, nop);
+    EXPECT_EQ(queued.wait_for(std::chrono::seconds(3)),
+              std::future_status::ready);
+    EXPECT_EQ(next.wait_for(std::chrono::seconds(3)),
+              std::future_status::ready);
+    EXPECT_EQ(native_submit_calls.load(), 1);
+    EXPECT_EQ(eventfd_write(gate, 1), 0);
+    while (!syncs.isReady()) worker.drive();
+    auto [first, second] = std::move(syncs).get();
+    EXPECT_GT(first, 0);
+    EXPECT_GT(second, 0);
+    EXPECT_EQ(queued.get(), 0);
+    EXPECT_EQ(next.get(), 0);
+}
+
 TEST_F(FileWriterAsyncTest, RingProgressDoesNotRequireCallerResumption) {
     std::promise<void> release;
     native_release = release.get_future().share();

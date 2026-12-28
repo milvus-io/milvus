@@ -17,6 +17,7 @@
 #include "storage/IoUringExecutor.h"
 
 #ifdef __linux__
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cerrno>
@@ -34,13 +35,24 @@
 
 namespace milvus::storage {
 
+namespace {
+constexpr size_t kRingEntries = 128;
+constexpr size_t kDefaultMaxInflight = 64;
+std::atomic<size_t> max_inflight{kDefaultMaxInflight};
+}  // namespace
+
+void
+IoUringExecutor::SetMaxInflight(uint64_t limit) noexcept {
+    max_inflight.store(
+        limit > 0 && limit <= kRingEntries ? limit : kDefaultMaxInflight,
+        std::memory_order_relaxed);
+}
+
 /** @brief All queue state belongs to the EventBase thread; requests borrow
  * suspended coroutine frames until their completion is posted.
  */
 struct IoUringExecutor::Impl final : folly::EventHandler,
                                      folly::EventBase::LoopCallback {
-    static constexpr size_t kMaxRequests = 64;
-
     // Weights are ordered Urgent, High, Low. The enum follows the wire values.
     static constexpr size_t
     PriorityIndex(LoadSchedulingPriority priority) noexcept {
@@ -78,7 +90,7 @@ struct IoUringExecutor::Impl final : folly::EventHandler,
         boost::intrusive::
             member_hook<Request, decltype(Request::hook), &Request::hook>>;
     // Keep sync waiters separate so a full writeback window cannot block
-    // writes or closes. Both queues share the 64-request ring and weights.
+    // writes or closes. Both queues share the request limit and weights.
     static constexpr size_t kMaxSyncs = 16;
     size_t syncing{0};
     std::array<Queue, 3> pending;
@@ -88,7 +100,7 @@ struct IoUringExecutor::Impl final : folly::EventHandler,
     size_t next_class{2};
     size_t remaining{0};
     std::atomic<bool> cancellation_pending{false};
-    std::array<Request*, kMaxRequests> rejected{};
+    std::array<Request*, kRingEntries> rejected{};
     size_t rejected_count{0};
     size_t inflight{0};
     int failure{0};
@@ -121,7 +133,7 @@ struct IoUringExecutor::Impl final : folly::EventHandler,
     // Ordinary submission counts identify accepted SQEs; no SQPOLL/deferred work.
     int
     Init(int (*register_eventfd)(io_uring*, int)) {
-        const int result = io_uring_queue_init(2 * kMaxRequests, &ring, 0);
+        const int result = io_uring_queue_init(kRingEntries, &ring, 0);
         if (result < 0)
             return result;
         initialized = true;
@@ -193,7 +205,8 @@ struct IoUringExecutor::Impl final : folly::EventHandler,
         auto& queues = request->IsSync() ? sync_pending : pending;
         queues[PriorityIndex(request->order.priority)].insert(*request);
         ++waiting;
-        if (inflight < kMaxRequests && !isLoopCallbackScheduled())
+        if (inflight < max_inflight.load(std::memory_order_relaxed) &&
+            !isLoopCallbackScheduled())
             worker->getEventBase()->runInLoop(this);
     }
 
@@ -221,7 +234,7 @@ struct IoUringExecutor::Impl final : folly::EventHandler,
     }
 
     Request*
-    Pop() noexcept {
+    Pop(size_t sync_limit) noexcept {
         // A full sync window must not reset the round on each completion.
         auto priority = next_class;
         auto quota = remaining;
@@ -232,7 +245,7 @@ struct IoUringExecutor::Impl final : folly::EventHandler,
             }
             auto& io = pending[priority];
             auto& sync = sync_pending[priority];
-            const bool can_sync = syncing < kMaxSyncs && !sync.empty();
+            const bool can_sync = syncing < sync_limit && !sync.empty();
             if (io.empty() && !can_sync) {
                 quota = 0;
                 continue;
@@ -271,10 +284,13 @@ struct IoUringExecutor::Impl final : folly::EventHandler,
             next_class = pending.size() - 1;
             remaining = 0;
         }
-        std::array<Request*, kMaxRequests> batch;
+        const auto limit = max_inflight.load(std::memory_order_relaxed);
+        // Leave room for a non-sync request unless all I/O is serial.
+        const auto sync_limit = limit == 1 ? 1 : std::min(kMaxSyncs, limit - 1);
+        std::array<Request*, kRingEntries> batch;
         size_t prepared = 0;
-        while (waiting && inflight + prepared < kMaxRequests) {
-            auto* request = Pop();
+        while (waiting && inflight + prepared < limit) {
+            auto* request = Pop(sync_limit);
             if (!request)
                 break;
             if (request->token.isCancellationRequested()) {
@@ -320,7 +336,11 @@ struct IoUringExecutor::Impl final : folly::EventHandler,
         }
         unsigned head;
         io_uring_cqe* cqe;
-        std::array<std::pair<Request*, int>, kMaxRequests> completed{};
+        struct Completion {
+            Request* request;
+            int result;
+        };
+        std::array<Completion, kRingEntries> completed;
         size_t count = 0;
         io_uring_for_each_cqe(&ring, head, cqe) {
             completed[count++] = {
@@ -331,10 +351,11 @@ struct IoUringExecutor::Impl final : folly::EventHandler,
         if (waiting && !isLoopCallbackScheduled())
             worker->getEventBase()->runInLoop(this);
         for (size_t i = 0; i < count; ++i) {
-            if (completed[i].first->IsSync())
+            const auto [request, result] = completed[i];
+            if (request->IsSync())
                 --syncing;
-            completed[i].first->received_cqe = true;
-            Complete(completed[i].first, completed[i].second);
+            request->received_cqe = true;
+            Complete(request, result);
         }
         FinishFailure();
     }

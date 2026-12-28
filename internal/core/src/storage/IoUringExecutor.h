@@ -17,6 +17,7 @@
 #pragma once
 
 #ifdef __linux__
+#include <cstdint>
 #include <memory>
 #include "storage/LoadPriority.h"
 #include <liburing.h>
@@ -26,13 +27,18 @@
 namespace milvus::storage {
 
 /** @brief Owns a native ring driven by a ScopedEventBaseThread.
- * At most 64 requests are in flight. Callers must finish all Submit tasks before
- * destruction, which must happen outside the event thread.
+ * Callers must finish all Submit tasks before destroying the executor
+ * outside the event thread.
  */
 class IoUringExecutor {
  public:
     explicit IoUringExecutor(int (*submit)(io_uring*) = nullptr);
     ~IoUringExecutor();
+
+    // The next batch uses the new process-wide limit. Existing requests drain
+    // normally. Values outside [1, 128] restore the default of 64.
+    static void
+    SetMaxInflight(uint64_t limit) noexcept;
 
     // Initialize once before Submit; returns negative errno from ring setup, opcode probe or eventfd registration.
     // Other initialization failures throw typed errors and are cleaned up by RAII.
