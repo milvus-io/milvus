@@ -23,7 +23,6 @@ import (
 	"math"
 	"math/rand"
 	"reflect"
-	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -6491,47 +6490,6 @@ func TestExternalCollectionResolvedSchemaSupportsStructFields(t *testing.T) {
 	schema.Fields[0].ExternalField = ""
 	schema.StructArrayFields[0].ExternalField = ""
 	require.NoError(t, ValidateExternalCollectionResolvedSchema(schema))
-}
-
-func TestMilvusTableBuiltinAnalyzerIdentity(t *testing.T) {
-	const legacy = `{"type":"standard"}`
-	const pinned = `{ "tokenizer":"standard", "filter":["lowercase"] }`
-	for _, tc := range []struct{ key, raw, expanded string }{
-		{common.AnalyzerParamKey, legacy, pinned},
-		{common.MultiAnalyzerParamKey, `{"by_field":"lang","analyzers":{"default":` + legacy + `}}`, `{"by_field":"lang","analyzers":{"default":` + pinned + `}}`},
-		{common.MultiAnalyzerParamKey, `{"by_field":"lang","alias":{"x":"\ud800","en":"default"},"analyzers":{"default":` + legacy + `}}`,
-			`{"analyzers":{"\u0064efault":{"filter":["lowercase"],"tokenizer":"standard"}},"alias":{"\u0065n":"d\u0065fault","x":"\ud800"},"by_field":"lang"}`},
-	} {
-		t.Run(tc.key, func(t *testing.T) {
-			source := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{{
-				Name: "body", DataType: schemapb.DataType_VarChar,
-				TypeParams: []*commonpb.KeyValuePair{{Key: tc.key, Value: tc.raw}},
-			}}}
-			target := proto.Clone(source).(*schemapb.CollectionSchema)
-			target.Fields[0].ExternalField = "body"
-			target.Fields[0].TypeParams[0].Value = tc.expanded
-			require.NoError(t, ValidateMilvusTableSchemaIdentity(target, source))
-			require.Equal(t, tc.raw, source.Fields[0].TypeParams[0].Value)
-			require.Equal(t, tc.expanded, target.Fields[0].TypeParams[0].Value)
-			target.Fields[0].TypeParams[0].Value = strings.Replace(tc.expanded, "lowercase", "uppercase", 1)
-			require.Error(t, ValidateMilvusTableSchemaIdentity(target, source))
-		})
-	}
-}
-
-func TestMilvusTableMultiAnalyzerDuplicateNames(t *testing.T) {
-	// Both aliases decode to the same name. Reversing them changes the selected analyzer.
-	require.False(t, EqualMultiAnalyzerParams(
-		`{"alias":{"\ud800\u0061":"en","\ud800a":"zh"}}`,
-		`{"alias":{"\ud800a":"zh","\ud800\u0061":"en"}}`))
-	const prefix = `{"alias":{"en":"\ud800"},"analyzers":{`
-	a := prefix + `"default":{"type":"standard"},"default":{"type":"thai"}}}`
-	b := prefix + `"default":{"type":"thai"},"default":{"type":"standard"}}}`
-	source := &schemapb.FieldSchema{Name: "body", DataType: schemapb.DataType_VarChar,
-		TypeParams: []*commonpb.KeyValuePair{{Key: common.MultiAnalyzerParamKey, Value: a}}}
-	target := proto.Clone(source).(*schemapb.FieldSchema)
-	target.TypeParams[0].Value = b
-	require.Error(t, validateMilvusTableFieldIdentity(target, source, false, false))
 }
 
 func TestValidateMilvusTableSchemaIdentity(t *testing.T) {

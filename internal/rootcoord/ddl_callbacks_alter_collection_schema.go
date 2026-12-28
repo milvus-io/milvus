@@ -87,12 +87,10 @@ func (c *Core) broadcastAlterCollectionSchemaAdd(ctx context.Context, broadcaste
 		return err
 	}
 	if plan.HasField() {
-		// Keep the request reusable if admission or broadcast fails.
-		plan.Field = proto.Clone(plan.Field).(*schemapb.FieldSchema)
-		if err := expandFieldAnalyzers(plan.Field); err != nil {
-			return err
-		}
 		if plan.Kind == schemautil.AlterSchemaAddStructSubField {
+			// Admission markers belong to the prepared WAL schema. Keep the
+			// request reusable when later validation or broadcasting fails.
+			plan.Field = proto.Clone(plan.Field).(*schemapb.FieldSchema)
 			if err := prepareAlterSchemaAddStructSubField(coll, plan); err != nil {
 				return err
 			}

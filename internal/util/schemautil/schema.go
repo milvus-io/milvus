@@ -4,8 +4,10 @@ import (
 	"encoding/json"
 
 	"github.com/samber/lo"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/util/analyzer"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
@@ -239,4 +241,21 @@ func ShallowSchema(s *schemapb.CollectionSchema) *schemapb.CollectionSchema {
 	}
 	copy.ProtoReflect().SetUnknown(s.ProtoReflect().GetUnknown())
 	return copy
+}
+
+// ValidateMilvusTableSchemaIdentity compares legacy snapshot presets with the
+// target's pinned definitions without changing either stored schema.
+func ValidateMilvusTableSchemaIdentity(target, source *schemapb.CollectionSchema) error {
+	if typeutil.ValidateMilvusTableSchemaIdentity(target, source) == nil {
+		return nil
+	}
+	target, source = proto.CloneOf(target), proto.CloneOf(source)
+	for _, schema := range []*schemapb.CollectionSchema{target, source} {
+		for _, field := range typeutil.GetAllFieldSchemas(schema) {
+			if err := analyzer.ExpandForComparison(field.GetTypeParams()); err != nil {
+				return err
+			}
+		}
+	}
+	return typeutil.ValidateMilvusTableSchemaIdentity(target, source)
 }

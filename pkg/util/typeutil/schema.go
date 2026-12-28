@@ -3976,23 +3976,6 @@ func validateMilvusTableFieldIdentity(target, source *schemapb.FieldSchema, targ
 	sourcePKAsDataField := targetUsesVirtualPK && source.GetIsPrimaryKey() && !target.GetIsPrimaryKey()
 	targetComparable := comparableMilvusTableField(target, sourcePKAsDataField, false)
 	sourceComparable := comparableMilvusTableField(source, sourcePKAsDataField, sourceFunctionOutputAsDataField)
-	if proto.Equal(targetComparable, sourceComparable) {
-		return nil
-	}
-	// Refresh can compare a pinned target with a snapshot that predates preset expansion.
-	// Only interpret stored type names using the original definitions.
-	for _, field := range []*schemapb.FieldSchema{targetComparable, sourceComparable} {
-		for _, kv := range field.GetTypeParams() {
-			if kv.Key != common.AnalyzerParamKey && kv.Key != common.MultiAnalyzerParamKey {
-				continue
-			}
-			params, err := expandBuiltinAnalyzerV1(kv.Value, kv.Key == common.MultiAnalyzerParamKey, true)
-			if err != nil {
-				return err
-			}
-			kv.Value = params
-		}
-	}
 	if !proto.Equal(targetComparable, sourceComparable) {
 		return merr.WrapErrParameterInvalidMsg("definition mismatch between target and source snapshot schema")
 	}

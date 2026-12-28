@@ -183,6 +183,25 @@ func mockStreamingAnalyzerClient() {
 	mockey.Mock((*analyzerTestWAL).AnalyzerClient).Return(&analyzerTestClient{}).Build()
 }
 
+func TestInlineAnalyzerExpansion(t *testing.T) {
+	paramtable.Init()
+	mockey.PatchConvey("both inline operations forward expanded parameters", t, func() {
+		node := &Proxy{}
+		node.UpdateStateCode(commonpb.StateCode_Healthy)
+		mockStreamingAnalyzerClient()
+		call := mockey.Mock((*analyzerTestClient).RunAnalyzer).To(func(_ *analyzerTestClient, _ context.Context, req *streamingpb.StreamingNodeRunAnalyzerRequest) (*streamingpb.StreamingNodeRunAnalyzerResponse, error) {
+			require.JSONEq(t, `{"tokenizer":"standard","filter":["lowercase"]}`, req.GetInlineAnalyzer().GetAnalyzerParams())
+			return &streamingpb.StreamingNodeRunAnalyzerResponse{Status: merr.Success()}, nil
+		}).Build()
+		const raw = `{"type":"standard"}`
+		_, err := node.RunAnalyzer(t.Context(), &milvuspb.RunAnalyzerRequest{AnalyzerParams: raw, Placeholder: [][]byte{[]byte("a")}})
+		require.NoError(t, err)
+		_, err = node.ComputePhraseMatchSlop(t.Context(), &milvuspb.ComputePhraseMatchSlopRequest{AnalyzerParams: raw, QueryText: "a", DataTexts: []string{"a"}})
+		require.NoError(t, err)
+		require.Equal(t, 2, call.Times())
+	})
+}
+
 func TestComputePhraseMatchSlopStreaming(t *testing.T) {
 	paramtable.Init()
 	for _, scenario := range []string{"success", "business", "transport", "canceled", "unimplemented"} {

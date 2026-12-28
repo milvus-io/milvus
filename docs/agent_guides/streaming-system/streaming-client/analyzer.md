@@ -146,15 +146,17 @@ requests additionally work before load and after release.
 
 ## Configuration validation and file resources
 
-For CREATE and ALTER, RootCoord expands user-supplied analyzer presets in Go
-before comparing schemas or validating the effective definitions. The schema
+For CREATE and ALTER, Proxy expands user-supplied analyzer presets before
+forwarding the request. RootCoord validates the expanded definitions. The schema
 stores the resulting tokenizer and ordered filters, including user stop words.
 CREATE and ALTER retries compare the effective paths and filters against a
 copy of the stored definition expanded with the original presets.
 Expansion visits named entries in `multi_analyzer_params.analyzers` even before
 BM25 activation and recurses through `language_identifier` tokenizer analyzers.
-Component `type` keys keep their original meaning. Inline RunAnalyzer uses the
-same presets. Both local and external snapshot restores preserve legacy presets
+Component `type` keys keep their original meaning. Proxy uses the same presets
+for inline RunAnalyzer and ComputePhraseMatchSlop. The primary broadcasts the
+expanded schema, so CDC replay does not reinterpret presets on the secondary.
+Both local and external snapshot restores preserve legacy presets
 because they reuse the source segments. External restores still apply the local
 file policy. Milvus-table projection and refresh compare stored type names using
 the frozen original preset definitions. The comparison leaves both schemas intact.

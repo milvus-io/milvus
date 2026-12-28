@@ -39,6 +39,7 @@ import (
 	"github.com/milvus-io/milvus/internal/mocks"
 	mockrootcoord "github.com/milvus-io/milvus/internal/rootcoord/mocks"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
+	"github.com/milvus-io/milvus/internal/util/analyzer"
 	"github.com/milvus-io/milvus/internal/util/schemautil"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
@@ -1858,11 +1859,37 @@ func TestPrepareSchemaPreservesMilvusTableDynamicDefinition(t *testing.T) {
 				require.Equal(t, 1, dynamicFields)
 				require.True(t, proto.Equal(expectedMeta, typeutil.GetDynamicField(schema)), "source dynamic definition must survive schema preparation (replay=%t)", replay)
 				// Exercise the same strict identity boundary used by refresh.
-				require.NoError(t, typeutil.ValidateMilvusTableSchemaIdentity(schema, source))
+				require.NoError(t, schemautil.ValidateMilvusTableSchemaIdentity(schema, source))
 				schema = proto.Clone(schema).(*schemapb.CollectionSchema)
 			}
 			require.Equal(t, 1, metadataReads, "replay must not reopen the source snapshot")
 			require.True(t, proto.Equal(originalSource, source), "preparation must not mutate the source snapshot schema")
+		})
+	}
+}
+
+func TestMilvusTableBuiltinAnalyzerIdentity(t *testing.T) {
+	const legacy = `{"type":"standard"}`
+	const pinned = `{ "tokenizer":"standard", "filter":["lowercase"] }`
+	for _, tc := range []struct{ key, raw, expanded string }{
+		{common.AnalyzerParamKey, legacy, pinned},
+		{common.MultiAnalyzerParamKey, `{"by_field":"lang","analyzers":{"default":` + legacy + `}}`, `{"by_field":"lang","analyzers":{"default":` + pinned + `}}`},
+		{common.MultiAnalyzerParamKey, `{"by_field":"lang","alias":{"x":"\ud800","en":"default"},"analyzers":{"default":` + legacy + `}}`,
+			`{"analyzers":{"\u0064efault":{"filter":["lowercase"],"tokenizer":"standard"}},"alias":{"\u0065n":"d\u0065fault","x":"\ud800"},"by_field":"lang"}`},
+	} {
+		t.Run(tc.key, func(t *testing.T) {
+			source := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{{
+				Name: "body", DataType: schemapb.DataType_VarChar,
+				TypeParams: []*commonpb.KeyValuePair{{Key: tc.key, Value: tc.raw}},
+			}}}
+			target := proto.Clone(source).(*schemapb.CollectionSchema)
+			target.Fields[0].ExternalField = "body"
+			target.Fields[0].TypeParams[0].Value = tc.expanded
+			require.NoError(t, schemautil.ValidateMilvusTableSchemaIdentity(target, source))
+			require.Equal(t, tc.raw, source.Fields[0].TypeParams[0].Value)
+			require.Equal(t, tc.expanded, target.Fields[0].TypeParams[0].Value)
+			target.Fields[0].TypeParams[0].Value = strings.Replace(tc.expanded, "lowercase", "uppercase", 1)
+			require.Error(t, schemautil.ValidateMilvusTableSchemaIdentity(target, source))
 		})
 	}
 }
@@ -1897,6 +1924,7 @@ func TestPrepareSchemaMilvusTableStruct(t *testing.T) {
 				// ID alignment must use names rather than child positions.
 				target := proto.Clone(source).(*schemapb.CollectionSchema)
 				if elementType == schemapb.DataType_VarChar {
+					require.NoError(t, analyzer.ExpandFields(typeutil.GetAllFieldSchemas(target)...))
 					// The old source stores an absolute path and an unexpanded preset.
 					path := filepath.Join(paramtable.Get().FunctionCfg.LocalResourcePath.GetValue(), "words.txt")
 					params[3].Value = strings.Replace(params[3].Value, "words.txt", path, 1)
@@ -1941,7 +1969,7 @@ func TestPrepareSchemaMilvusTableStruct(t *testing.T) {
 						require.Contains(t, infos[0].Params, `"tokenizer":"standard"`)
 						require.Contains(t, infos[0].Params, "/words.txt")
 					}
-					require.NoError(t, typeutil.ValidateMilvusTableSchemaIdentity(target, source))
+					require.NoError(t, schemautil.ValidateMilvusTableSchemaIdentity(target, source))
 				}
 				require.True(t, proto.Equal(original, source))
 			})
@@ -2007,13 +2035,13 @@ func TestPrepareMilvusTableSnapshotSchemaKeepsTargetAllocation(t *testing.T) {
 		candidate := proto.Clone(schema).(*schemapb.CollectionSchema)
 		field := candidate.Fields[4]
 		field.TypeParams = common.CloneKeyValuePairs(sourceText.TypeParams)
-		require.NoError(t, expandFieldAnalyzers(field))
+		require.NoError(t, analyzer.ExpandFields(field))
 		projection := &createCollectionTask{body: &message.CreateCollectionRequest{CollectionSchema: candidate}}
 		require.NoError(t, projection.prepareMilvusTableSnapshotSchema(t.Context()))
 		require.ErrorContains(t, projection.admitCollectionAnalyzers(t.Context(), candidate), "must match source snapshot schema")
 		previous := proto.Clone(candidate).(*schemapb.CollectionSchema)
 		previous.Fields[4].TypeParams = common.CloneKeyValuePairs(sourceText.TypeParams)
-		require.NoError(t, resolveSchemaAnalyzerParams(candidate, previous))
+		require.NoError(t, resolveSchemaAnalyzerPaths(candidate, previous))
 		require.True(t, proto.Equal(previous, candidate))
 		require.Equal(t, raw, sourceText.TypeParams[1].Value)
 		require.Contains(t, field.TypeParams[1].Value, `"path":"words.txt"`)

@@ -36,6 +36,7 @@ import (
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
+	"github.com/milvus-io/milvus/internal/util/schemautil"
 	"github.com/milvus-io/milvus/internal/views/coord/resource"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -1347,7 +1348,7 @@ func validateMilvusTableRefreshSchema(job *datapb.ExternalCollectionRefreshJob, 
 	if typeutil.IsExternalCollection(sourceSchema) {
 		return merr.Wrap(errMilvusTableRefreshSchemaInvalid, "source snapshot is an external collection")
 	}
-	if err := typeutil.ValidateMilvusTableSchemaIdentity(targetSchema, sourceSchema); err != nil {
+	if err := schemautil.ValidateMilvusTableSchemaIdentity(targetSchema, sourceSchema); err != nil {
 		return merr.Wrap(errMilvusTableRefreshSchemaInvalid,
 			"source schema does not match target collection schema: "+err.Error())
 	}

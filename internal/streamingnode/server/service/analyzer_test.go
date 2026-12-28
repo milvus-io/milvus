@@ -97,10 +97,6 @@ func TestAnalyzerNativeTransport(t *testing.T) {
 	require.Equal(t, int64(0), resp.GetTokenize().Results[0].Tokens[0].StartOffset)
 	require.NotZero(t, resp.GetTokenize().Results[0].Tokens[0].Hash)
 	require.Empty(t, resp.GetTokenize().Results[1].Tokens)
-	resp, err = client.RunAnalyzer(ctx, inlineAnalyzerRequest(`{"tokenizer":{"type":"language_identifier","analyzers":{"default":{"type":"standard"}}}}`))
-	require.NoError(t, err)
-	require.NoError(t, merr.Error(resp.GetStatus()))
-	require.Equal(t, "hello", resp.GetTokenize().Results[0].Tokens[0].Token)
 	phrase := inlineAnalyzerRequest(`{"tokenizer":"standard"}`)
 	phrase.Placeholder = [][]byte{[]byte("hello world"), []byte("world hello"), []byte("hello there")}
 	phrase.Operation = &streamingpb.StreamingNodeRunAnalyzerRequest_PhraseMatch{PhraseMatch: &streamingpb.PhraseMatchOptions{QueryText: "hello world"}}

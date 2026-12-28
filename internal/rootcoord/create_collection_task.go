@@ -529,15 +529,15 @@ func (t *createCollectionTask) prepareMilvusTableSnapshotSchema(ctx context.Cont
 	// Preview the same text admission and paths as validateSchema and collectAnalyzerInfos.
 	target := proto.Clone(schema).(*schemapb.CollectionSchema)
 	schemautil.MarkStructSubFieldsTextMatch(target.GetStructArrayFields())
-	err = resolveSchemaAnalyzerParams(target, nil)
+	err = resolveSchemaAnalyzerPaths(target, nil)
 	if err == nil {
-		if mismatch := typeutil.ValidateMilvusTableSchemaIdentity(target, sourceSchema); mismatch != nil {
+		if mismatch := schemautil.ValidateMilvusTableSchemaIdentity(target, sourceSchema); mismatch != nil {
 			err = merr.Wrap(mismatch, "milvus-table target schema must match source snapshot schema")
 		}
 	}
 	if err != nil {
 		// Only an identical duplicate can bypass fresh admission in Prepare.
-		if typeutil.ValidateMilvusTableSchemaIdentity(schema, sourceSchema) != nil {
+		if schemautil.ValidateMilvusTableSchemaIdentity(schema, sourceSchema) != nil {
 			return err
 		}
 		t.newMilvusTablePathErr = err
@@ -598,12 +598,6 @@ func createMilvusTableSnapshotStorageConfig() *indexpb.StorageConfig {
 }
 
 func (t *createCollectionTask) prepareSchema(ctx context.Context) error {
-	// Snapshot restores reuse the source segments and their original tokenization.
-	if !t.fromSnapshot {
-		if err := expandFieldAnalyzers(typeutil.GetAllFieldSchemas(t.body.CollectionSchema)...); err != nil {
-			return err
-		}
-	}
 	if err := t.prepareMilvusTableSnapshotSchema(ctx); err != nil {
 		return err
 	}
@@ -891,7 +885,7 @@ func (t *createCollectionTask) validateIfCollectionExists(ctx context.Context) e
 		if !maps.Equal(analyzerFunctionInputs(previous), analyzerFunctionInputs(t.body.CollectionSchema)) {
 			return merr.WrapErrParameterInvalidMsg("create duplicate collection with different analyzer function inputs, collection: %s", t.Req.GetCollectionName())
 		}
-		if err := resolveSchemaAnalyzerParams(t.body.CollectionSchema, previous); err != nil {
+		if err := resolveSchemaAnalyzerPaths(t.body.CollectionSchema, previous); err != nil {
 			return err
 		}
 		newCollInfo := newCollectionModel(t.header, t.body, 0)
@@ -1052,7 +1046,7 @@ func collectAnalyzerInfos(collSchema *schemapb.CollectionSchema, fromSnapshot bo
 		if err := validateMultiAnalyzerAdmission(collSchema, field, fromSnapshot); err != nil {
 			return nil, err
 		}
-		if err := resolveFieldAnalyzerParams(collSchema, field, nil, nil, analyzerAdmission); err != nil {
+		if err := resolveFieldAnalyzerPaths(collSchema, field, nil, nil); err != nil {
 			return nil, err
 		}
 		if err := validateAnalyzer(collSchema, field, &analyzerInfos); err != nil {

@@ -11,6 +11,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/metastore/model"
+	"github.com/milvus-io/milvus/internal/util/analyzer"
 	"github.com/milvus-io/milvus/internal/util/schemautil"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
@@ -161,14 +162,7 @@ func buildAlterCollectionFieldSchema(coll *model.Collection, req *milvuspb.Alter
 			desc = prop
 			continue
 		}
-		value := prop.GetValue()
-		if prop.GetKey() == common.AnalyzerParamKey || prop.GetKey() == common.MultiAnalyzerParamKey {
-			value, err = typeutil.ExpandBuiltinAnalyzer(value, prop.GetKey() == common.MultiAnalyzerParamKey)
-			if err != nil {
-				return nil, err
-			}
-		}
-		oldFieldPropertiesMap[prop.GetKey()] = value
+		oldFieldPropertiesMap[prop.GetKey()] = prop.GetValue()
 	}
 
 	for _, deleteKey := range req.GetDeleteKeys() {
@@ -182,7 +176,10 @@ func buildAlterCollectionFieldSchema(coll *model.Collection, req *milvuspb.Alter
 			field.TypeParams = newFieldProperties
 			// An enablement change is never a retry. Admit the submitted definition as-is.
 			if typeutil.CreateFieldSchemaHelper(field).EnableAnalyzer() == typeutil.CreateFieldSchemaHelper(old).EnableAnalyzer() {
-				if err := resolveFieldAnalyzerParams(schema, field, schema, old, analyzerAlterRetry); err != nil {
+				if err := analyzer.MatchLegacy(newFieldProperties, oldFieldProperties); err != nil {
+					return nil, err
+				}
+				if err := resolveFieldAnalyzerPaths(schema, field, schema, old); err != nil {
 					return nil, err
 				}
 			}

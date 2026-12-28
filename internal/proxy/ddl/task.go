@@ -30,6 +30,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/proxy/taskmodel"
 	"github.com/milvus-io/milvus/internal/types"
+	"github.com/milvus-io/milvus/internal/util/analyzer"
 	"github.com/milvus-io/milvus/internal/util/function/validator"
 	"github.com/milvus-io/milvus/internal/util/indexparamcheck"
 	"github.com/milvus-io/milvus/internal/util/schemautil"
@@ -353,6 +354,9 @@ func (t *CreateCollectionTask) PreExecute(ctx context.Context) error {
 	if err != nil {
 		return merr.WrapErrParameterInvalidErr(err, "failed to parse schema for collection %s", t.GetCollectionName())
 	}
+	if err := analyzer.ExpandFields(typeutil.GetAllFieldSchemas(t.schema)...); err != nil {
+		return err
+	}
 	t.schema.AutoID = false
 	t.schema.DbName = t.GetDbName()
 
@@ -647,6 +651,14 @@ func (t *AddCollectionFieldTask) PreExecute(ctx context.Context) error {
 	if err := proto.Unmarshal(t.GetSchema(), t.fieldSchema); err != nil {
 		return merr.WrapErrParameterInvalidErr(err, "failed to parse field schema for collection %s", t.GetCollectionName())
 	}
+	if err := analyzer.ExpandFields(t.fieldSchema); err != nil {
+		return err
+	}
+	schema, err := proto.Marshal(t.fieldSchema)
+	if err != nil {
+		return merr.WrapErrServiceInternalErr(err, "cannot serialize field schema")
+	}
+	t.Schema = schema
 	if err := validateAddFieldRequest(t.oldSchema, t.fieldSchema); err != nil {
 		return err
 	}
@@ -736,6 +748,9 @@ func (t *AddCollectionStructFieldTask) PreExecute(ctx context.Context) error {
 	}
 
 	t.structFieldSchema = proto.Clone(t.GetStructArrayFieldSchema()).(*schemapb.StructArrayFieldSchema)
+	if err := analyzer.ExpandFields(t.structFieldSchema.GetFields()...); err != nil {
+		return err
+	}
 	if err := validateAddStructFieldRequest(t.oldSchema, t.structFieldSchema); err != nil {
 		return err
 	}
@@ -1076,6 +1091,9 @@ func (t *AlterCollectionSchemaTask) preExecuteAdd(ctx context.Context) error {
 	}
 
 	if plan.HasField() {
+		if err := analyzer.ExpandFields(plan.Field); err != nil {
+			return err
+		}
 		if plan.Kind == schemautil.AlterSchemaAddStructSubField {
 			if err := validateAddStructSubFieldRequest(t.oldSchema, plan); err != nil {
 				return err
@@ -2661,6 +2679,9 @@ func (t *AlterCollectionFieldTask) PreExecute(ctx context.Context) error {
 	}
 
 	t.Properties = updatePropertiesKeys(t.Properties)
+	if err := analyzer.ExpandParams(t.Properties); err != nil {
+		return err
+	}
 	keys := make([]string, 0, len(t.Properties)+len(t.DeleteKeys))
 	for _, prop := range t.Properties {
 		keys = append(keys, prop.GetKey())

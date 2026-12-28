@@ -63,9 +63,6 @@ func (c *Core) broadcastAlterCollectionForAddStructField(ctx context.Context, re
 		return merr.WrapErrParameterInvalidMsg("struct array field schema is nil")
 	}
 	structArrayField := proto.Clone(req.GetStructArrayFieldSchema()).(*schemapb.StructArrayFieldSchema)
-	if err := expandFieldAnalyzers(structArrayField.GetFields()...); err != nil {
-		return err
-	}
 	if isMilvusTable {
 		if structArrayField.GetExternalField() == "" {
 			return merr.WrapErrParameterInvalidMsg("struct field '%s' in external collection %s must have external_field mapping", structArrayField.GetName(), coll.Name)
