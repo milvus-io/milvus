@@ -11,6 +11,7 @@ from common import common_func as cf
 from common.common_type import CaseLabel
 from pymilvus import DataType
 from pymilvus.exceptions import MilvusException
+from pymilvus.grpc_gen import common_pb2, milvus_pb2
 
 COUNT = "count(*)"
 AVG = "avg(latency)"
@@ -53,6 +54,8 @@ def _dataset():
         for kind, values in (
             ("normal", normal),
             ("percentile", percentiles),
+            ("extrema", _samples({"X": [1, 100], "Y": [40, 50]})),
+            ("tied", _samples({"A": [30, 30, 100, 100], "B": [10, 10, 100, 100], "C": [20, 20, 100, 100]})),
             ("median", _samples({"Q": [0, 100], "R": [40, 41]})),
         ):
             for service, value in values[part::2]:
@@ -81,7 +84,7 @@ def _dataset():
 @pytest.mark.xdist_group("grouped_query_order")
 class TestGroupedQueryOrder(TestMilvusClientV2Base):
     @pytest.fixture(scope="class")
-    def ordered(self):
+    def ordered_collection(self):
         client = self._client()
         name = cf.gen_unique_str("grouped_order")
         schema = client.create_schema(auto_id=False, enable_dynamic_field=False)
@@ -102,43 +105,52 @@ class TestGroupedQueryOrder(TestMilvusClientV2Base):
             client.flush(name)
             client.insert(name, last)
 
-            def query(*order, kind="normal", output=("service",), group=("service",), **kwargs):
-                return [
-                    dict(r)
-                    for r in client.query(
-                        name,
-                        filter=kwargs.pop("filter", f'kind == "{kind}"'),
-                        group_by_fields=list(group),
-                        output_fields=list(output),
-                        order_by_fields=list(order),
-                        timeout=30,
-                        **kwargs,
-                    )
-                ]
-
-            yield query
+            yield client, name
         finally:
-            client.drop_collection(name)
-            client.close()
+            try:
+                client.drop_collection(name)
+            finally:
+                client.close()
 
-    @pytest.mark.tags(CaseLabel.L0)
+    @pytest.fixture(scope="class")
+    def ordered(self, ordered_collection):
+        client, name = ordered_collection
+
+        def query(*order, kind="normal", output=("service",), group=("service",), **kwargs):
+            return [
+                dict(r)
+                for r in client.query(
+                    name,
+                    filter=kwargs.pop("filter", f'kind == "{kind}"'),
+                    group_by_fields=list(group),
+                    output_fields=list(output),
+                    order_by_fields=list(order),
+                    timeout=30,
+                    **kwargs,
+                )
+            ]
+
+        return query
+
     @pytest.mark.parametrize(
         ("order", "expected"),
         [
-            ("count(*):desc", "AEBCD"),
-            ("count(*)", "DBCEA"),
-            ("count(latency):asc", "DCBEA"),
-            ("sum(latency):desc:nulls_last", "BEACD"),
-            ("avg(latency):desc", "DBEAC"),
-            ("AVG(latency):desc:nulls_last", "BEACD"),
-            ("min(latency):asc", "CAEBD"),
-            ("max(latency):asc:nulls_first", "DCAEB"),
-            ("stddev_samp(latency):desc:nulls_last", "BAECD"),
-            ("var_samp(latency):desc:nulls_last", "BAECD"),
-            ("var_pop(latency):desc:nulls_last", "BACED"),
-            ("stddev_pop(latency):desc:nulls_last", "BACED"),
-            (P95 + ":desc:nulls_last", "BEACD"),
-            ("approx_percentile(latency, 0.5):desc:nulls_last", "BEACD"),
+            pytest.param("count(*):desc", "AEBCD", marks=pytest.mark.tags(CaseLabel.L0)),
+            pytest.param("count(*)", "DBCEA", marks=pytest.mark.tags(CaseLabel.L1)),
+            pytest.param("count(latency):asc", "DCBEA", marks=pytest.mark.tags(CaseLabel.L0)),
+            pytest.param("sum(latency):desc:nulls_last", "BEACD", marks=pytest.mark.tags(CaseLabel.L1)),
+            pytest.param("avg(latency):desc", "DBEAC", marks=pytest.mark.tags(CaseLabel.L0)),
+            pytest.param("AVG(latency):desc:nulls_last", "BEACD", marks=pytest.mark.tags(CaseLabel.L0)),
+            pytest.param("min(latency):asc", "CAEBD", marks=pytest.mark.tags(CaseLabel.L1)),
+            pytest.param("max(latency):asc:nulls_first", "DCAEB", marks=pytest.mark.tags(CaseLabel.L1)),
+            pytest.param("stddev_samp(latency):desc:nulls_last", "BAECD", marks=pytest.mark.tags(CaseLabel.L1)),
+            pytest.param("var_samp(latency):desc:nulls_last", "BAECD", marks=pytest.mark.tags(CaseLabel.L1)),
+            pytest.param("var_pop(latency):desc:nulls_last", "BACED", marks=pytest.mark.tags(CaseLabel.L1)),
+            pytest.param("stddev_pop(latency):desc:nulls_last", "BACED", marks=pytest.mark.tags(CaseLabel.L1)),
+            pytest.param(P95 + ":desc:nulls_last", "BEACD", marks=pytest.mark.tags(CaseLabel.L0)),
+            pytest.param(
+                "approx_percentile(latency, 0.5):desc:nulls_last", "BEACD", marks=pytest.mark.tags(CaseLabel.L1)
+            ),
         ],
     )
     def test_hidden_order(self, ordered, order, expected):
@@ -179,6 +191,59 @@ class TestGroupedQueryOrder(TestMilvusClientV2Base):
         assert ordered(*keys) == full
         for offset in (0, 1, 3, 5, 9):
             assert ordered(*keys, offset=offset, limit=2) == full[offset : offset + 2]
+
+    @pytest.mark.tags(CaseLabel.L1)
+    def test_hidden_extrema_reverse_order(self, ordered):
+        """Minimum and maximum must select opposite winners on overlapping ranges."""
+        for expr, keys in [("min", "XY"), ("max", "YX")]:
+            assert ordered(f"{expr}(latency)", kind="extrema") == [{"service": k} for k in keys]
+
+    @pytest.mark.tags(CaseLabel.L1)
+    def test_secondary_percentile_breaks_ties(self, ordered):
+        """Every P95 is 100. The exact-rank small groups have medians 10, 20, 30."""
+        for direction, keys in [("asc", "BCA"), ("desc", "ACB")]:
+            order = [P95 + ":desc", f"approx_percentile(latency, 0.5, 1024):{direction}"]
+            expected = [{"service": k} for k in keys]
+            assert ordered(*order, kind="tied") == expected
+            for offset in range(4):
+                assert ordered(*order, kind="tied", offset=offset, limit=1) == expected[offset : offset + 1]
+
+    @pytest.mark.tags(CaseLabel.L1)
+    def test_repeated_projection_on_wire(self, ordered_collection):
+        """A row dictionary loses repeated columns. Inspect the populated and empty gRPC pages."""
+        client, name = ordered_collection
+        fields = [" avg(latency) ", "service", AVG, "AVG(latency)"]
+        names = [field.strip() for field in fields]
+        stub = client._get_connection()._stub
+        for offset in (0, 5):
+            params = dict(
+                group_by_fields="service",
+                order_by_fields="AVG( latency ):desc:nulls_last",
+                limit="2",
+                offset=str(offset),
+            )
+            request = milvus_pb2.QueryRequest(
+                collection_name=name,
+                expr='kind == "normal"',
+                output_fields=fields,
+                consistency_level=common_pb2.Strong,
+                query_params=[common_pb2.KeyValuePair(key=k, value=v) for k, v in params.items()],
+            )
+            response = stub.Query(request, timeout=30)
+            assert response.status.code == 0 and response.status.error_code == 0, response.status
+            assert list(response.output_fields) == names
+            columns = response.fields_data
+            assert [col.field_name for col in columns] == names
+            assert [col.type for col in columns] == [
+                DataType.DOUBLE,
+                DataType.VARCHAR,
+                DataType.DOUBLE,
+                DataType.DOUBLE,
+            ]
+            for index, col in enumerate(columns):
+                values = col.scalars.string_data.data if index == 1 else col.scalars.double_data.data
+                expected = ["B", "E"] if index == 1 else [200.0, 60.0]
+                assert list(values) == ([] if offset else expected)
 
     @pytest.mark.tags(CaseLabel.L1)
     def test_nullable_group_keys(self, ordered):
