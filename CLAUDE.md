@@ -54,6 +54,28 @@ go test -tags dynamic,test -gcflags="all=-N -l" -count=1 ./internal/proxy/... -r
 
 Per-module shortcuts: `make test-querycoord`, `make test-proxy`, etc.
 
+### Shared test configuration
+
+When developing or reviewing a feature, a parameter rename or a default change,
+check whether to add, update or remove an entry in [configs/_test.yaml](configs/_test.yaml).
+Consider an override once a future default is ready for broad regression testing.
+It can stay across multiple releases. Remove it in the same PR that makes it
+the default on this branch, or when the feature is dropped or will stay opt-in.
+Use the comment template in `configs/_test.yaml` as a guide. When adding or
+reviewing an override, check that its purpose and removal condition are clear.
+Link a tracking issue if available. Keep workload tuning, fault injection and
+test acceleration in individual jobs.
+
+- **Development.** Include a behavior test in the same PR as the override.
+  For each new setting, extend [`matchesReleaseDefault`](pkg/util/paramtable/test_config_test.go)
+  in that PR to validate the value and compare it with the release default.
+- **Review.** Verify both startup modes with the same image. With
+  `MILVUS_ENABLE_TEST_CONFIG=true`, confirm the override takes effect. With the
+  variable unset, confirm the release default still applies.
+
+See [the contributor guide](DEVELOPMENT.md#run-with-shared-test-configuration)
+for validation commands and review guidance.
+
 ## Verification gate (MANDATORY before claiming "done" or pushing for review)
 
 The reading procedure above tells you how to *enter* the code. This tells you how to *prove a change works*. A change is NOT verified by "it compiles + unit tests pass + success-path e2e is green." When the goal of a change is a **behavior** (retry / classification / routing / error-code propagation / fallback / cache invalidation / concurrency), execute these IN ORDER. Skipping them is the most expensive failure mode — it ships changes that are self-consistent but miss their purpose.

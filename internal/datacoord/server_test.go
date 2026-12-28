@@ -950,6 +950,59 @@ func TestGetFlushedSegments(t *testing.T) {
 	})
 }
 
+// compactAfterViewHandler commits a compaction right after the segments view is taken.
+type compactAfterViewHandler struct {
+	meta.Handler
+	compact func()
+}
+
+func (h *compactAfterViewHandler) GetCurrentSegmentsView(ctx context.Context, channel meta.RWChannel, partitionIDs ...UniqueID) *meta.SegmentsView {
+	view := h.Handler.GetCurrentSegmentsView(ctx, channel, partitionIDs...)
+	h.compact()
+	return view
+}
+
+func TestGetSegmentsByStatesCompactionAfterView(t *testing.T) {
+	newSegment := func(id int64, state commonpb.SegmentState, compactionFrom ...int64) *meta.SegmentInfo {
+		return meta.NewSegmentInfo(&datapb.SegmentInfo{
+			ID: id, CollectionID: 1, PartitionID: 1, InsertChannel: "ch1",
+			State: state, NumOfRows: 1000, CompactionFrom: compactionFrom,
+			StartPosition: &msgpb.MsgPosition{ChannelName: "ch1", MsgID: []byte{1}},
+			DmlPosition:   &msgpb.MsgPosition{ChannelName: "ch1", MsgID: []byte{2}, Timestamp: 2},
+		})
+	}
+	for _, states := range [][]commonpb.SegmentState{
+		{commonpb.SegmentState_Flushed},
+		{commonpb.SegmentState_Flushed, commonpb.SegmentState_Dropped},
+	} {
+		t.Run(fmt.Sprint(states), func(t *testing.T) {
+			svr := newTestServer(t)
+			defer closeTestServer(t, svr)
+			svr.meta.AddCollection(&meta.CollectionInfo{ID: 1, Partitions: []int64{1}, VChannelNames: []string{"ch1"}})
+			require.NoError(t, svr.meta.AddSegment(context.TODO(), newSegment(1, commonpb.SegmentState_Flushed)))
+			require.NoError(t, svr.meta.AddSegment(context.TODO(), newSegment(2, commonpb.SegmentState_Flushed)))
+			svr.handler = &compactAfterViewHandler{Handler: svr.handler, compact: func() {
+				svr.meta.Segments.PublishSegments([]*meta.SegmentInfo{
+					newSegment(1, commonpb.SegmentState_Dropped),
+					newSegment(3, commonpb.SegmentState_Flushed, 1),
+				})
+			}}
+
+			resp, err := svr.GetSegmentsByStates(context.TODO(), &datapb.GetSegmentsByStatesRequest{
+				CollectionID: 1, PartitionID: -1, States: states,
+			})
+			require.NoError(t, merr.CheckRPCCall(resp, err))
+			// The listing is the one from before the compaction, each segment once.
+			require.ElementsMatch(t, []int64{1, 2}, resp.GetSegments())
+			require.Len(t, resp.GetInfos(), len(resp.GetSegments()))
+			for i, info := range resp.GetInfos() {
+				require.Equal(t, resp.GetSegments()[i], info.GetSegmentID())
+				require.Equal(t, commonpb.SegmentState_Flushed, info.GetState())
+			}
+		})
+	}
+}
+
 func TestGetSegmentsByStates(t *testing.T) {
 	t.Run("normal case", func(t *testing.T) {
 		svr := newTestServer(t)
@@ -1099,12 +1152,16 @@ func TestGetSegmentsByStates(t *testing.T) {
 			}
 			for _, ds := range tc.droppedSegments {
 				segInfo := &datapb.SegmentInfo{
-					ID:            ds,
-					CollectionID:  tc.collID,
-					PartitionID:   tc.partID,
-					InsertChannel: channelName + fmt.Sprint(tc.collID),
-					State:         commonpb.SegmentState_Dropped,
-					NumOfRows:     1024,
+					ID:             ds,
+					CollectionID:   tc.collID,
+					PartitionID:    tc.partID,
+					InsertChannel:  channelName + fmt.Sprint(tc.collID),
+					State:          commonpb.SegmentState_Dropped,
+					NumOfRows:      1024,
+					Level:          datapb.SegmentLevel_L1,
+					IsSorted:       true,
+					StorageVersion: 2,
+					CompactionFrom: []int64{20, 21},
 				}
 				assert.Nil(t, svr.meta.AddSegment(context.TODO(), meta.NewSegmentInfo(segInfo)))
 			}
@@ -1157,6 +1214,39 @@ func TestGetSegmentsByStates(t *testing.T) {
 		assert.NoError(t, err)
 		assert.Equal(t, commonpb.ErrorCode_Success, resp.GetStatus().GetErrorCode())
 		assert.ElementsMatch(t, []int64{5, 8, 12}, resp.GetSegments())
+
+		// Every selected ID carries its details, healthy or
+		// dropped, so the caller needs no second lookup by ID.
+		for _, states := range [][]commonpb.SegmentState{
+			{commonpb.SegmentState_Sealed, commonpb.SegmentState_Flushed},
+			{commonpb.SegmentState_Growing, commonpb.SegmentState_Dropped},
+		} {
+			resp, err = svr.GetSegmentsByStates(context.Background(), &datapb.GetSegmentsByStatesRequest{
+				CollectionID: 1,
+				PartitionID:  -1,
+				States:       states,
+			})
+			assert.NoError(t, err)
+			assert.Equal(t, commonpb.ErrorCode_Success, resp.GetStatus().GetErrorCode())
+			assert.NotEmpty(t, resp.GetSegments())
+			require.Len(t, resp.GetInfos(), len(resp.GetSegments()))
+			for i, info := range resp.GetInfos() {
+				id := resp.GetSegments()[i]
+				seg := svr.meta.GetSegment(context.Background(), id)
+				require.NotNil(t, seg)
+				assert.Contains(t, states, info.GetState())
+				assert.Equal(t, id, info.GetSegmentID())
+				assert.Equal(t, seg.GetCollectionID(), info.GetCollectionID())
+				assert.Equal(t, seg.GetPartitionID(), info.GetPartitionID())
+				assert.Equal(t, seg.GetNumOfRows(), info.GetNumRows())
+				assert.Equal(t, seg.GetState(), info.GetState())
+				assert.EqualValues(t, seg.GetLevel(), info.GetLevel())
+				assert.Equal(t, seg.GetIsSorted(), info.GetIsSorted())
+				assert.Equal(t, seg.GetStorageVersion(), info.GetStorageVersion())
+				assert.Equal(t, seg.GetInsertChannel(), info.GetInsertChannel())
+				assert.Equal(t, seg.GetCompactionFrom(), info.GetCompactionFrom())
+			}
+		}
 	})
 
 	t.Run("with closed server", func(t *testing.T) {

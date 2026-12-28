@@ -18,6 +18,7 @@ import (
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
@@ -106,7 +107,7 @@ func TestSegmentResourceMetadataFailureLeavesReadyViewsQueryable(t *testing.T) {
 		failed := make(chan struct{}, 1)
 		next := f.request(2, 1, 1)
 		next.View.Partitions[0].SegmentManifestVersions = []int64{2}
-		next.OnUnrecoverable = func() { failed <- struct{}{} }
+		next.OnUnrecoverable = func(...*viewpb.SegmentPerparingFailure) { failed <- struct{}{} }
 		f.manager.Acquire(next)
 		select {
 		case <-failed:
@@ -128,7 +129,7 @@ func TestSegmentResourceCatchupFailureDoesNotReportReady(t *testing.T) {
 		mockey.Mock((*fakeTransformLogBuffer).RegisterSegment).Return(nil, merr.WrapErrServiceNotReadyMsg("buffer unavailable")).Build()
 		failed := make(chan struct{}, 1)
 		req := f.request(1, 1, 1)
-		req.OnUnrecoverable = func() { failed <- struct{}{} }
+		req.OnUnrecoverable = func(...*viewpb.SegmentPerparingFailure) { failed <- struct{}{} }
 		f.manager.Acquire(req)
 		select {
 		case <-failed:
@@ -220,7 +221,7 @@ func TestSegmentResourceInvalidatesAfterLiveTransformFailure(t *testing.T) {
 		}).Build()
 		failed := make(chan struct{}, 1)
 		req := f.request(1, 1, 1)
-		req.OnUnrecoverable = func() { failed <- struct{}{} }
+		req.OnUnrecoverable = func(...*viewpb.SegmentPerparingFailure) { failed <- struct{}{} }
 		f.manager.Acquire(req)
 		f.await(t, 1)
 		callback := <-observer
@@ -313,7 +314,7 @@ func TestSegmentResourceFailureLeavesOtherInstancesQueryable(t *testing.T) {
 		}).Build()
 		failed := make(chan struct{}, 1)
 		first := f.request(1, 1, 1)
-		first.OnUnrecoverable = func() { failed <- struct{}{} }
+		first.OnUnrecoverable = func(...*viewpb.SegmentPerparingFailure) { failed <- struct{}{} }
 		f.manager.Acquire(first)
 		f.await(t, 1)
 		healthy := f.request(2, 1, 1)

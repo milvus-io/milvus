@@ -382,7 +382,8 @@ ExecPlanNodeVisitor::setupRetrieveResult(
             tmp_retrieve_result.element_indices_ = std::move(element_indices);
             tmp_retrieve_result.has_more_result = has_more;
         } else {
-            tracer::AutoSpan _("Find Limit Pk", tracer::GetRootSpan());
+            // Attribute the implementation selected by the segment to this call.
+            tracer::AutoSpan _("Find Limit Pk", tracer::GetRootSpan(), true);
             auto limit = node.limit_;
             if (retrieve_candidate_budget_) {
                 // Candidate extraction stays complete; Grep applies its soft

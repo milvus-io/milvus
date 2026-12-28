@@ -1228,6 +1228,7 @@ func convertModelToDesc(collInfo *model.Collection, aliases []string, dbName str
 	resp.DbId = collInfo.DBID
 	resp.UpdateTimestamp = collInfo.UpdateTimestamp
 	resp.UpdateTimestampStr = strconv.FormatUint(collInfo.UpdateTimestamp, 10)
+	fillSplitRouting(collInfo, resp)
 	return resp
 }
 

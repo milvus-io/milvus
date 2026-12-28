@@ -239,7 +239,6 @@ func (p *ComponentParam) versionGateItems() []*ParamItem {
 		&p.DataCoordCfg.EnableImportV3,
 		&p.DataCoordCfg.ImportEnableIDRangeMsg,
 		&p.DataCoordCfg.EnableArraySortIndex,
-		&p.DataCoordCfg.MultiScalarIndexEnable,
 	}
 }
 
@@ -525,8 +524,9 @@ type commonConfig struct {
 	FileResourceCacheTTL        ParamItem `refreshable:"false"`
 
 	// group by
-	PercentileBuckets ParamItem `refreshable:"true"`
-	GroupByMaxGroups  ParamItem `refreshable:"false"`
+	PercentileBuckets  ParamItem `refreshable:"true"`
+	PercentileMaxCells ParamItem `refreshable:"true"`
+	GroupByMaxGroups   ParamItem `refreshable:"false"`
 }
 
 // TalonNamespace returns the cloud namespace shared by Talon reads and prewarming.
@@ -2114,6 +2114,20 @@ If enabled, IPv6 ULA/global addresses will be prioritized ahead of IPv4.`,
 	p.GroupByMaxGroups.Init(base.mgr)
 	p.PercentileBuckets = ParamItem{Key: "common.percentile.defaultBuckets", Version: "3.1.0", DefaultValue: "1024", Doc: "Equal-depth summary buckets per segment, group and input field.", Export: true}
 	p.PercentileBuckets.Init(base.mgr)
+	p.PercentileMaxCells = ParamItem{
+		Key:          "common.percentile.maxCells",
+		Version:      "3.1.0",
+		DefaultValue: "1000000",
+		Doc:          "Maximum percentile values finalized per query. Each distinct percentile used for sorting counts once per group. Other distinct percentiles count once per returned row. Invalid or non-positive values use the default.",
+		Export:       true,
+		Formatter: func(v string) string {
+			if getAsInt64(v) <= 0 {
+				return p.PercentileMaxCells.DefaultValue
+			}
+			return v
+		},
+	}
+	p.PercentileMaxCells.Init(base.mgr)
 }
 
 type gpuConfig struct {
@@ -2801,6 +2815,8 @@ type proxyConfig struct {
 	MaxTaskNum                        ParamItem `refreshable:"false"`
 	EnableAutoLoad                    ParamItem `refreshable:"true"`
 	EnableByteUsageMetrics            ParamItem `refreshable:"true"`
+	PKUpdateEnabled                   ParamItem `refreshable:"false"`
+	PKUpdateMaxPKCount                ParamItem `refreshable:"true"`
 	DDLConcurrency                    ParamItem `refreshable:"true"`
 	DCLConcurrency                    ParamItem `refreshable:"true"`
 	ExecuteDQLMaxTaskNum              ParamItem `refreshable:"false"`
@@ -3149,6 +3165,26 @@ func (p *proxyConfig) init(base *BaseTable) {
 		Export:       true,
 	}
 	p.EnableByteUsageMetrics.Init(base.mgr)
+
+	p.PKUpdateEnabled = ParamItem{
+		Key:          "proxy.pkUpdate.enabled",
+		Version:      "3.0.0",
+		DefaultValue: "false",
+		Doc:          "Admit new literal PK-update requests. Disabling admission does not disable replay, materialization, CDC or reads of accepted updates. Requires compatible consumers and a restart to take effect.",
+		Forbidden:    true,
+		Export:       false,
+	}
+	p.PKUpdateEnabled.Init(base.mgr)
+
+	p.PKUpdateMaxPKCount = ParamItem{
+		Key:          "proxy.pkUpdate.maxPkCount",
+		Version:      "3.0.0",
+		DefaultValue: "10000",
+		Doc:          "Maximum submitted PK count per update request, including duplicates and all VChannels. Must be positive; invalid values fall back to 10000. Message byte limits apply independently.",
+		Export:       false,
+		Formatter:    positiveProxyLimitFormatter("10000"),
+	}
+	p.PKUpdateMaxPKCount.Init(base.mgr)
 
 	p.DDLConcurrency = ParamItem{
 		Key:          "proxy.ddlConcurrency",
@@ -7966,20 +8002,10 @@ Migrated indexes remain readable when backfill is disabled. Historical local art
 	p.MultiScalarIndexEnable = ParamItem{
 		Key:          "dataCoord.index.multiScalarIndex.enable",
 		Version:      "3.1.0",
-		DefaultValue: "auto",
+		DefaultValue: "false",
 		Export:       true,
 		PanicIfEmpty: false,
-		Doc: "Whether one scalar field may carry several indexes. " +
-			"auto: enable once all registered online components reach 3.1.0 and the stability window elapses; " +
-			"false: disable outright; " +
-			"true: force enable and bypass the software-version gate (a QueryNode without multi-scalar load support asserts while loading a segment whose load config carries two indexes on one field).",
-		VersionGateSwitcher: &VersionGateSwitcher{
-			EnableAutoSwitchValue: "auto",
-			PreSwitchValue:        "false",
-			GateVersion:           "3.1.0",
-			TargetValue:           "true",
-			SwitchDelay:           time.Minute,
-		},
+		Doc:          "Whether one scalar field may carry several indexes.",
 	}
 	p.MultiScalarIndexEnable.Init(base.mgr)
 

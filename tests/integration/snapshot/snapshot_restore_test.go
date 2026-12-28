@@ -274,6 +274,10 @@ func (s *SnapshotRestoreSuite) TestSnapshotRestoreWithDynamicField() {
 	if s.inline {
 		// Wait for the flushed segment's manifest-backed indexes to finish building.
 		// Default PK-indexed flushes do not run sort compaction, so IsSorted stays false.
+		// Also wait for the JSON stats. A background task adds them, and a snapshot only
+		// has what the segment had at that moment, while verifyInlineSnapshot compares
+		// it with the segment as it is later.
+		const jsonFields = 2 // metadata and the dynamic field
 		s.WaitForIndexBuiltWithIndexName(ctx, collectionName, "embeddings", "vec_idx")
 		s.WaitForIndexBuiltWithIndexName(ctx, collectionName, "metadata", "idx_category")
 		s.Require().Eventually(func() bool {
@@ -284,7 +288,7 @@ func (s *SnapshotRestoreSuite) TestSnapshotRestoreWithDynamicField() {
 			ready := false
 			for _, segment := range segments {
 				if segment.GetState() == commonpb.SegmentState_Flushed && !segment.GetIsInvisible() && segment.GetNumOfRows() > 0 {
-					if !segment.GetManifestHasIndex() {
+					if !segment.GetManifestHasIndex() || len(segment.GetJsonKeyStats()) < jsonFields {
 						return false
 					}
 					ready = true

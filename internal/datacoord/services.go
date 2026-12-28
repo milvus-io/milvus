@@ -1264,29 +1264,29 @@ func (s *Server) GetSegmentsByStates(ctx context.Context, req *datapb.GetSegment
 		statesDict[state] = true
 	}
 
-	var segmentIDs []UniqueID
 	channels, err := s.getChannelsByCollectionID(ctx, collectionID)
 	if err != nil {
 		return &datapb.GetSegmentsByStatesResponse{
 			Status: merr.Status(err),
 		}, nil
 	}
+	var ret []UniqueID
+	var infos []*milvuspb.PersistentSegmentInfo
 	for _, channel := range channels {
-		channelSegmentsView := s.handler.GetCurrentSegmentsView(ctx, channel, partitionID)
-		if channelSegmentsView == nil {
+		view := s.handler.GetCurrentSegmentsView(ctx, channel, partitionID)
+		if view == nil {
 			continue
 		}
-		segmentIDs = append(segmentIDs, channelSegmentsView.FlushedSegmentIDs...)
-		segmentIDs = append(segmentIDs, channelSegmentsView.GrowingSegmentIDs...)
-		segmentIDs = append(segmentIDs, channelSegmentsView.L0SegmentIDs...)
-		segmentIDs = append(segmentIDs, channelSegmentsView.ImportingSegmentIDs...)
-	}
-
-	ret := make([]UniqueID, 0, len(segmentIDs))
-	for _, id := range segmentIDs {
-		seg := s.meta.GetHealthySegment(ctx, id)
-		if seg != nil && statesDict[seg.GetState()] {
-			ret = append(ret, id)
+		for _, ids := range [][]UniqueID{view.FlushedSegmentIDs, view.GrowingSegmentIDs, view.L0SegmentIDs, view.ImportingSegmentIDs} {
+			for _, id := range ids {
+				// Read from the view, not from meta: a compaction committed after
+				// the view was taken would hide this segment and its output.
+				seg := view.Segments[id]
+				if seg != nil && meta.IsSegmentHealthy(seg) && statesDict[seg.GetState()] {
+					ret = append(ret, id)
+					infos = append(infos, segmentutil.ToPersistentSegmentInfo(seg.SegmentInfo))
+				}
+			}
 		}
 	}
 
@@ -1299,12 +1299,19 @@ func (s *Server) GetSegmentsByStates(ctx context.Context, req *datapb.GetSegment
 					(partitionID < 0 || seg.GetPartitionID() == partitionID)
 			}),
 		)
+		selected := typeutil.NewUniqueSet(ret...)
 		for _, seg := range droppedSegments {
+			// A segment dropped after the view was taken is already listed.
+			if selected.Contain(seg.GetID()) {
+				continue
+			}
 			ret = append(ret, seg.GetID())
+			infos = append(infos, segmentutil.ToPersistentSegmentInfo(seg.SegmentInfo))
 		}
 	}
 
 	resp.Segments = ret
+	resp.Infos = infos
 	return resp, nil
 }
 
@@ -2440,6 +2447,18 @@ func (s *Server) BatchUpdateManifest(ctx context.Context, req *datapb.BatchUpdat
 	}
 	defer broadcaster.Close()
 
+	// Every item must name a segment of req.CollectionId, the collection the
+	// proxy resolved and authorized this request for. DataCoord cannot check
+	// which database or collection name the caller was authorized against; it
+	// only checks that each segment belongs to this collection ID. Reject the
+	// whole batch otherwise; the error is the same whether the segment is missing
+	// or belongs to another collection. The check runs under the shared
+	// collection lock taken above.
+	if err := checkBatchUpdateManifestSegments(ctx, s.meta, req); err != nil {
+		mlog.Warn(ctx, "BatchUpdateManifest rejected", mlog.FieldCollectionID(req.GetCollectionId()), mlog.Err(err))
+		return merr.Status(err), nil
+	}
+
 	items := make([]*messagespb.BatchUpdateManifestItem, 0, len(req.GetItems()))
 	for _, item := range req.GetItems() {
 		items = append(items, &messagespb.BatchUpdateManifestItem{
@@ -2465,6 +2484,22 @@ func (s *Server) BatchUpdateManifest(ctx context.Context, req *datapb.BatchUpdat
 
 	mlog.Info(context.TODO(), "BatchUpdateManifest completed successfully")
 	return merr.Success(), nil
+}
+
+// checkBatchUpdateManifestSegments returns an input error for the first item
+// whose segment is not a segment of req.CollectionId in DataCoord meta.
+// A segment missing from meta is an input error too: the request itself names
+// it. Even if it was compacted and garbage collected after the caller read its
+// ID, segment IDs are not reused, so retrying the same request cannot succeed.
+func checkBatchUpdateManifestSegments(ctx context.Context, m *meta.Meta, req *datapb.BatchUpdateManifestRequest) error {
+	for _, item := range req.GetItems() {
+		segment := m.GetSegment(ctx, item.GetSegmentId())
+		if segment == nil || segment.GetCollectionID() != req.GetCollectionId() {
+			return merr.WrapErrAsInputError(merr.WrapErrSegmentNotFound(item.GetSegmentId(),
+				fmt.Sprintf("segment is not in collection %d", req.GetCollectionId())))
+		}
+	}
+	return nil
 }
 
 func (s *Server) DropSnapshot(ctx context.Context, req *datapb.DropSnapshotRequest) (*commonpb.Status, error) {

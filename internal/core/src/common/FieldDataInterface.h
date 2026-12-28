@@ -637,6 +637,8 @@ class FieldDataImpl : public FieldDataBase {
 
 class FieldDataStringImpl : public FieldDataImpl<std::string, true> {
  public:
+    using FieldDataImpl<std::string, true>::FillFieldData;
+
     explicit FieldDataStringImpl(DataType data_type,
                                  bool nullable,
                                  int64_t total_num_rows = 0)
@@ -737,6 +739,8 @@ class FieldDataStringImpl : public FieldDataImpl<std::string, true> {
 
 class FieldDataGeometryImpl : public FieldDataImpl<std::string, true> {
  public:
+    using FieldDataImpl<std::string, true>::FillFieldData;
+
     explicit FieldDataGeometryImpl(DataType data_type,
                                    bool nullable,
                                    int64_t total_num_rows = 0)
@@ -810,6 +814,8 @@ class FieldDataGeometryImpl : public FieldDataImpl<std::string, true> {
 
 class FieldDataJsonImpl : public FieldDataImpl<Json, true> {
  public:
+    using FieldDataImpl<Json, true>::FillFieldData;
+
     explicit FieldDataJsonImpl(DataType data_type,
                                bool nullable,
                                int64_t total_num_rows = 0)

@@ -757,6 +757,10 @@ func (t *createCollectionTask) Prepare(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	// External field mappings can precede the source URL and spec.
+	if hookutil.IsDBEncrypted(db.Properties) && typeutil.IsExternalCollection(t.body.GetCollectionSchema()) {
+		return merr.WrapErrParameterInvalidMsg("external collections are not supported in CMEK-encrypted databases")
+	}
 	// set collection timezone
 	properties := t.Req.GetProperties()
 	_, ok := funcutil.TryGetAttrByKeyFromRepeatedKV(common.TimezoneKey, properties)

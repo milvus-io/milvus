@@ -38,7 +38,7 @@ func TestMemoryPlanRollbackAndLazyMaterialization(t *testing.T) {
 				if mandatory || id == ids[0] {
 					return nil
 				}
-				return &allocationResult{assignments: maps.Clone(currentSegmentNodes(p, id)), rowsByNode: map[int64]int64{1: 100}}
+				return &allocationResult{collectionID: p.ConfigForShard(id).CollectionID, assignments: maps.Clone(currentSegmentNodes(p, id)), rowsByNode: map[int64]int64{1: 100}}
 			}).Build()
 			defer patch.UnPatch()
 			materialize := mockey.Mock((*allocationResult).materialize).To(func(*allocationResult, *planningContext, qviews.ShardID) *qviews.QueryViewAtCoordBuilder {

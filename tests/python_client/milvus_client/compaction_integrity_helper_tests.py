@@ -8,12 +8,44 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+from common import compaction_utils
 from milvus_client import test_milvus_client_data_integrity as integrity
 from pymilvus import CompactionTaskState, CompactionType, MilvusClient, MilvusException, SegmentState
-from pymilvus.client.types import Plan, SegmentInfo
+from pymilvus.client.types import LoadedSegmentInfo, Plan, SegmentInfo
+from pymilvus.grpc_gen import common_pb2
 
 # Requires the observability SDK; collected only by the explicit unit entry.
 pytestmark = pytest.mark.tags("CompactionIntegrityUnit")
+
+
+def _loaded(sid, rows, ordered, level, storage, *, partition=0, assigned=True):
+    return LoadedSegmentInfo(
+        sid,
+        1,
+        "c",
+        rows,
+        ordered,
+        SegmentState.Sealed,
+        level,
+        storage,
+        partition_id=partition,
+        index_name="",
+        index_id=0,
+        node_ids=[42] if assigned else [],
+        mem_size=0,
+    )
+
+
+@pytest.fixture(autouse=True)
+def isolate_pk_environment(monkeypatch):
+    for key in (
+        "MILVUS_CLUSTER_ENABLED",
+        "MILVUS_EXPECTED_PK_POLICY",
+        "MILVUS_MANAGEMENT_URI",
+        "MILVUS_MIXCOORD_MANAGEMENT_URI",
+    ):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setattr(integrity.requests, "get", Mock(side_effect=AssertionError("unexpected management request")))
 
 
 @pytest.fixture
@@ -337,7 +369,7 @@ def continuous_post_ingress(continuous, monkeypatch):
     source.state = SegmentState.Dropped
     intermediate = SegmentInfo(20, 1, "c", 100, True, SegmentState.Dropped, 2, 3, compaction_from=[10])
     target = SegmentInfo(30, 1, "c", 100, True, SegmentState.Flushed, 2, 3, compaction_from=[20])
-    serving = SegmentInfo(30, 1, "c", 100, True, SegmentState.Sealed, 2, 3)
+    serving = _loaded(30, 100, True, 2, 3)
     client = Mock()
     client.list_segments.return_value = [source, intermediate, target]
     client.list_loaded_segments.return_value = [serving]
@@ -423,9 +455,7 @@ def test_continuous_post_compaction_rejects_incomplete_transition(continuous_pos
     elif missing_proof == "source_retirement":
         run.source.state = SegmentState.Flushed
     elif missing_proof == "handoff":
-        run.client.list_loaded_segments.return_value.append(
-            SegmentInfo(10, 1, "c", 100, True, SegmentState.Sealed, 1, 3)
-        )
+        run.client.list_loaded_segments.return_value.append(_loaded(10, 100, True, 1, 3))
     elif missing_proof == "flushed":
         run.target.state = SegmentState.Sealed
     else:
@@ -522,7 +552,7 @@ def test_task_snapshot_keeps_sdk_enum_type_names_in_audit(compaction_type):
 def test_checkpoint_waits_for_sdk_enum_tasks_and_accepts_recovery(monkeypatch):
     source = SegmentInfo(10, 1, "c", 100, True, SegmentState.Dropped, 1, 2)
     target = SegmentInfo(20, 1, "c", 100, True, SegmentState.Flushed, 1, 2, compaction_from=[10])
-    serving = SegmentInfo(20, 1, "c", 100, True, SegmentState.Sealed, 1, 2)
+    serving = _loaded(20, 100, True, 1, 2)
     failed = Plan(
         [10],
         -1,
@@ -569,7 +599,7 @@ def test_checkpoint_waits_for_sdk_enum_tasks_and_accepts_recovery(monkeypatch):
 def test_checkpoint_physical_row_policy(monkeypatch, expected_rows, exact_rows):
     client = Mock()
     client.list_segments.return_value = [SegmentInfo(20, 1, "c", 120, True, SegmentState.Flushed, 1, 2)]
-    client.list_loaded_segments.return_value = [SegmentInfo(20, 1, "c", 120, True, SegmentState.Sealed, 1, 2)]
+    client.list_loaded_segments.return_value = [_loaded(20, 120, True, 1, 2)]
     client.list_compaction_tasks.return_value = SimpleNamespace(plans=[])
     clock = [0]
     monkeypatch.setattr(
@@ -597,6 +627,7 @@ def test_checkpoint_physical_row_policy(monkeypatch, expected_rows, exact_rows):
 
 @pytest.mark.parametrize("not_ready", ["unflushed", "unsorted", "handoff", "storage_version", "running_task"])
 def test_relaxed_row_policy_preserves_lifecycle_checks(monkeypatch, not_ready):
+    monkeypatch.setenv("MILVUS_EXPECTED_PK_POLICY", "sorted")
     client = Mock()
     client.list_segments.return_value = [
         SegmentInfo(
@@ -610,9 +641,7 @@ def test_relaxed_row_policy_preserves_lifecycle_checks(monkeypatch, not_ready):
             3 if not_ready == "storage_version" else 2,
         )
     ]
-    client.list_loaded_segments.return_value = [
-        SegmentInfo(10 if not_ready == "handoff" else 20, 1, "c", 120, True, SegmentState.Sealed, 1, 2)
-    ]
+    client.list_loaded_segments.return_value = [_loaded(10 if not_ready == "handoff" else 20, 120, True, 1, 2)]
     client.list_compaction_tasks.return_value = SimpleNamespace(
         plans=[
             Plan(
@@ -966,6 +995,7 @@ def v2_ddl_checkpoint(stage):
         segment_id: {
             "segment_id": segment_id,
             "state": "Flushed" if segment_id == stage + 1 else "Dropped",
+            "level": "L1",
             "compaction_from": () if segment_id == 1 else (segment_id - 1,),
             "storage_version": 2,
             "num_rows": 3,
@@ -977,7 +1007,7 @@ def v2_ddl_checkpoint(stage):
     return {
         "all": segments,
         "active": active,
-        "serving": {stage + 1: dict(segments[stage + 1], state="Sealed")},
+        "serving": {stage + 1: dict(segments[stage + 1], state="Sealed", node_ids=(42,))},
         "tasks": {
             task_id: {
                 "task_id": task_id,
@@ -1546,3 +1576,359 @@ def test_v2_ddl_workload_validates_each_stage_and_restores_bump_config(monkeypat
         assert checkpoint_log.call_args_list[3].kwargs["dropped_fields"] == [existing_field, field_name]
     assert controller.value == original_value
     assert case.drop_collection.call_count == (failure_at not in {"config", "create"})
+
+
+@pytest.mark.parametrize(
+    "policy,ordered,ready,expected",
+    [
+        ("either", True, None, True),
+        ("either", False, None, False),
+        ("either", False, False, False),
+        ("either", False, True, True),
+        ("sorted", False, True, False),
+        ("pk_indexed", True, False, False),
+        ("pk_indexed", True, None, False),
+        ("pk_indexed", True, True, True),
+        ("none", False, None, True),
+    ],
+)
+def test_active_pk_policy(monkeypatch, policy, ordered, ready, expected):
+    monkeypatch.setattr(compaction_utils, "pk_ready_policy", lambda timeout: policy)
+    snapshot = Mock(return_value={20: ready, 21: True})
+    monkeypatch.setattr(compaction_utils, "pk_lookup_snapshot", snapshot)
+    if ready is None and (policy == "pk_indexed" or (policy == "either" and not ordered)):
+        with pytest.raises(AssertionError, match="BLOCKED"):
+            integrity._active_pk_ready({20: {"is_sorted": ordered}}, 1, policy, 3)
+        return
+    assert integrity._active_pk_ready({20: {"is_sorted": ordered}}, 1, policy, 3) is expected
+    if policy in {"none", "sorted"} or (policy == "either" and ordered):
+        snapshot.assert_not_called()
+
+
+def test_pk_checkpoint_restarts_on_regression_and_replacement(monkeypatch):
+    monkeypatch.setattr(compaction_utils, "pk_ready_policy", lambda timeout: "either")
+    monkeypatch.setenv("MILVUS_EXPECTED_PK_POLICY", "either")
+    monkeypatch.setattr(integrity.time, "sleep", lambda _: None)
+    client = Mock()
+    client._get_connection.return_value._stub.GetVersion.return_value = SimpleNamespace(
+        status=common_pb2.Status(), version="master-20261223-ba9b301"
+    )
+    ids = [20, 20, 20, 20, 21, 21, 21]
+    client.list_segments.side_effect = [
+        [SegmentInfo(sid, 1, "c", 10, False, SegmentState.Flushed, 1, 3)] for sid in ids
+    ]
+    client.list_loaded_segments.side_effect = [[_loaded(sid, 10, False, 1, 3)] for sid in ids]
+    client.list_compaction_tasks.return_value = SimpleNamespace(plans=[])
+    snapshot = Mock(side_effect=[{20: True}, {20: True}, {20: False}, {20: True}] + [{21: True}] * 3)
+    monkeypatch.setattr(compaction_utils, "pk_lookup_snapshot", snapshot)
+    checkpoint = integrity._wait_for_compaction_integrity_checkpoint(client, "c", 10, {}, transition_policy="stable")
+    assert snapshot.call_count == len(ids)
+    assert checkpoint["active"][21]["pk_lookup_ready"] is True
+
+
+@pytest.mark.parametrize("actual", ["none", "either", "sorted", "auto"])
+def test_pk_indexed_rejects_weaker_gate(monkeypatch, actual):
+    monkeypatch.setenv("MILVUS_MIXCOORD_MANAGEMENT_URI", "http://coord:9091")
+    response = Mock()
+    response.json.return_value = {
+        "configs": [
+            {"key": "dataCoord.segmentPKReadyPolicy", "value": actual},
+            {"key": "dataCoord.enableCompaction", "value": "true"},
+            {"key": "dataCoord.sortCompaction.enable", "value": "true"},
+            {"key": "dataCoord.statsTask.enable", "error": "dataCoord.statsTask.enable: key not found"},
+        ]
+    }
+    get = Mock(return_value=response)
+    monkeypatch.setattr(integrity.requests, "get", get)
+    monkeypatch.setattr(compaction_utils, "pk_lookup_snapshot", Mock(return_value={20: True}))
+    with pytest.raises(AssertionError, match="MixCoord"):
+        integrity._active_pk_ready({20: {"is_sorted": True}}, 1, "pk_indexed", 3)
+    assert get.call_args.args == ("http://coord:9091/management/config/get",)
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        integrity.requests.Timeout(),
+        integrity.requests.HTTPError(response=SimpleNamespace(status_code=403)),
+        ValueError(),
+    ],
+)
+def test_pk_policy_unavailable(monkeypatch, error):
+    monkeypatch.setattr(compaction_utils, "pk_ready_policy", Mock(side_effect=error))
+    with pytest.raises(pytest.fail.Exception, match="BLOCKED"):
+        integrity._active_pk_ready({20: {"is_sorted": True}}, 1, "pk_indexed", 3)
+
+
+def test_pk_policy_waits_for_new_segment(monkeypatch):
+    monkeypatch.setattr(compaction_utils, "pk_ready_policy", lambda timeout: "pk_indexed")
+    monkeypatch.setattr(compaction_utils, "pk_lookup_snapshot", Mock(return_value={21: True}))
+    assert not integrity._active_pk_ready({20: {"is_sorted": True}}, 1, "pk_indexed", 3)
+
+
+@pytest.mark.parametrize("bad", ["nq", "entity", "order", "duplicate", "score", "farther", "extra", "missing"])
+def test_pk_search_top_k(bad):
+    from common.pk_lookup_oracle import assert_filtered_search
+
+    expected = {i: {"id": i, "vector": [float(i)]} for i in (0, 1, -1, 3)}
+    client = Mock()
+
+    def hit(i):
+        return {"id": i, "entity": dict(expected[i]), "distance": i * i}
+
+    def check():
+        assert_filtered_search(client, "c", "", expected, [0.0], top_k=2)
+
+    for tied in (1, -1):
+        client.search.return_value = [[hit(0), hit(tied)]]
+        check()
+    hits = [hit(0), hit(1)]
+    client.search.return_value = [hits]
+    if bad == "nq":
+        client.search.return_value.append([])
+    elif bad == "entity":
+        hits[0]["entity"]["id"] = 3
+    elif bad == "order":
+        hits.reverse()
+    elif bad == "duplicate":
+        hits[1] = hits[0]
+    elif bad == "score":
+        hits[1]["distance"] = 2
+    elif bad == "farther":
+        hits[1] = hit(3)
+    elif bad == "extra":
+        hits.append(hit(-1))
+    else:
+        hits.pop()
+    with pytest.raises(AssertionError):
+        check()
+
+
+@pytest.mark.parametrize(
+    "mode,compact,sort,legacy,ready",
+    [
+        ("none", True, True, None, False),
+        ("auto", False, True, None, False),
+        ("auto", True, False, True, False),
+        ("auto", True, None, False, False),
+        ("auto", True, None, None, True),
+        ("auto", True, True, False, False),
+        ("auto", True, True, None, True),
+        ("either", False, False, None, True),
+        ("pk_indexed", True, True, None, True),
+    ],
+)
+def test_unsorted_either_requires_actual_lookup_policy(monkeypatch, mode, compact, sort, legacy, ready):
+    def read_config(url, *, params, **kwargs):
+        configs = []
+        for key, value in zip(params["keys"].split(","), (mode, compact, sort, legacy), strict=True):
+            entry = {"error": f"{key}: key not found"} if value is None else {"value": str(value).lower()}
+            configs.append(dict(entry, key=key))
+        return Mock(**{"json.return_value": {"configs": configs}})
+
+    monkeypatch.setattr(integrity.requests, "get", read_config)
+    snapshot = Mock(return_value={10: True})
+    monkeypatch.setattr(compaction_utils, "pk_lookup_snapshot", snapshot)
+    if ready:
+        assert integrity._active_pk_ready({10: {"is_sorted": False}}, 1, "either", 3)
+        snapshot.assert_called_once()
+    else:
+        with pytest.raises(AssertionError, match="MixCoord reports none"):
+            integrity._active_pk_ready({10: {"is_sorted": False}}, 1, "either", 3)
+        snapshot.assert_not_called()
+
+
+def _use_checkpoint_clock(monkeypatch):
+    clock = [0]
+    monkeypatch.setattr(
+        integrity,
+        "time",
+        SimpleNamespace(
+            time=lambda: clock[0],
+            monotonic=lambda: clock[0],
+            sleep=lambda seconds: clock.__setitem__(0, clock[0] + seconds),
+        ),
+    )
+    # The inner PK readiness check consumes the same deadline as the outer waiter.
+    monkeypatch.setattr(compaction_utils, "time", integrity.time)
+
+
+@pytest.mark.parametrize(
+    "server,persistent,loaded,ready",
+    [
+        ("3.0-20261223-0514d775520", 3, 0, True),
+        ("v3.0.8", 2, 0, True),
+        ("3.0.8", 3, 2, False),
+        ("master-20261223-ba9b301", 3, 0, False),
+        ("3.0.0-beta", 3, 0, False),
+        ("3.1.0", 3, 0, False),
+    ],
+)
+def test_checkpoint_queryview_storage_version(monkeypatch, server, persistent, loaded, ready):
+    _use_checkpoint_clock(monkeypatch)
+    monkeypatch.setenv("MILVUS_EXPECTED_PK_POLICY", "sorted")
+    client = Mock()
+    client._get_connection.return_value._stub.GetVersion.return_value = SimpleNamespace(
+        status=common_pb2.Status(), version=server
+    )
+    client.list_compaction_tasks.return_value = SimpleNamespace(plans=[])
+    level = common_pb2.SegmentLevel.L1
+    client.list_segments.return_value = [SegmentInfo(20, 1, "c", 4096, True, SegmentState.Flushed, level, persistent)]
+    client.list_loaded_segments.return_value = [_loaded(20, 4096, True, level, loaded)]
+
+    def checkpoint():
+        return integrity._wait_for_compaction_integrity_checkpoint(
+            client, "c", 4096, {}, transition_policy="stable", expected_storage_version=persistent, timeout=8
+        )
+
+    if ready:
+        observed = checkpoint()
+        assert observed["serving"][20]["storage_version"] == 0
+        assert observed["storage_versions"] == {persistent}
+    else:
+        with pytest.raises(AssertionError, match="did not reach"):
+            checkpoint()
+    assert client._get_connection.return_value._stub.GetVersion.call_count == int(loaded == 0)
+
+
+def test_checkpoint_waits_for_30_sort_before_queryview_load(monkeypatch):
+    _use_checkpoint_clock(monkeypatch)
+    monkeypatch.setenv("MILVUS_EXPECTED_PK_POLICY", "either")
+    monkeypatch.setattr(compaction_utils, "management_get", Mock(side_effect=AssertionError("unexpected HTTP request")))
+    client = Mock()
+    client._get_connection.return_value._stub.GetVersion.return_value = SimpleNamespace(
+        status=common_pb2.Status(), version="3.0-20261223-0514d775520"
+    )
+    client.list_compaction_tasks.return_value = SimpleNamespace(plans=[])
+    level = common_pb2.SegmentLevel.L1
+    pending = SegmentInfo(20, 1, "c", 4096, False, SegmentState.Flushed, level, 3)
+    sorted_segment = SegmentInfo(21, 1, "c", 4096, True, SegmentState.Flushed, level, 3)
+    serving = _loaded(21, 4096, True, level, 0)
+    client.list_segments.side_effect = [[pending]] + [[sorted_segment]] * 3
+    client.list_loaded_segments.side_effect = [[]] + [[serving]] * 3
+    observed = integrity._wait_for_compaction_integrity_checkpoint(
+        client, "c", 4096, {}, transition_policy="stable", expected_storage_version=3, timeout=10
+    )
+    assert set(observed["active"]) == {21}
+    assert observed["serving"][21]["storage_version"] == 0
+    client._get_connection.return_value._stub.GetVersion.assert_called_once()
+
+
+@pytest.mark.parametrize("exact", [True, False])
+@pytest.mark.parametrize("bad", [None, "rows", "sorted", "storage", "partition", "level", "unassigned"])
+def test_checkpoint_requires_same_physical_segments(monkeypatch, exact, bad):
+    client = Mock()
+    client.list_segments.return_value = [
+        SegmentInfo(i, 1, "c", n, True, SegmentState.Flushed, common_pb2.SegmentLevel.L1, 3)
+        for i, n in [(20, 3900), (21, 196)]
+    ]
+    client.list_loaded_segments.return_value = [
+        _loaded(
+            i,
+            n,
+            bad != "sorted",
+            common_pb2.SegmentLevel.L0 if bad == "level" else common_pb2.SegmentLevel.L1,
+            2 if bad == "storage" else 3,
+            partition=2 if bad == "partition" else 0,
+            assigned=bad != "unassigned",
+        )
+        for i, n in ([(20, 3899), (21, 197)] if bad == "rows" else [(20, 3900), (21, 196)])
+    ]
+    active = integrity._snapshot_compaction_integrity_segments(client.list_segments.return_value)
+    serving = integrity._snapshot_compaction_integrity_segments(client.list_loaded_segments.return_value)
+    signature = integrity._compaction_integrity_frontier_signature
+    aligned = {i: dict(segment, state="Sealed", node_ids=(42,)) for i, segment in active.items()}
+    matches = signature({"active": active, "serving": aligned}) == signature({"active": active, "serving": serving})
+    assert matches == (bad is None)
+    client.list_compaction_tasks.return_value = SimpleNamespace(plans=[])
+    monkeypatch.setenv("MILVUS_EXPECTED_PK_POLICY", "pk_indexed")
+    monkeypatch.setattr(compaction_utils, "pk_ready_policy", lambda timeout: "pk_indexed")
+    monkeypatch.setattr(compaction_utils, "pk_lookup_snapshot", lambda cid, timeout: {20: True, 21: True})
+    _use_checkpoint_clock(monkeypatch)
+
+    def checkpoint():
+        return integrity._wait_for_compaction_integrity_checkpoint(
+            client,
+            "c",
+            expected_rows=4096 if exact else 4000,
+            before_checkpoint={},
+            transition_policy="stable",
+            require_exact_segment_rows=exact,
+            timeout=8,
+        )
+
+    if bad is None:
+        assert set(checkpoint()["active"]) == {20, 21}
+    else:
+        with pytest.raises(AssertionError, match="did not reach"):
+            checkpoint()
+
+
+@pytest.mark.parametrize("policy", ["either", "pk_indexed"])
+@pytest.mark.parametrize("change", ["weakened", "late_gate", "late_policy"])
+def test_active_pk_rejects_stale_positive_sample(monkeypatch, policy, change):
+    now = [0.0]
+    monkeypatch.setattr(compaction_utils.time, "monotonic", lambda: now[0])
+
+    def read_policy(timeout):
+        if now[0] == 0:
+            now[0] += 1
+            return policy
+        assert timeout == 2
+        if change == "late_policy":
+            now[0] += timeout
+        return "none" if change == "weakened" else policy
+
+    def snapshot(collection_id, timeout):
+        assert timeout == 4
+        now[0] += timeout if change == "late_gate" else 2
+        return {20: True}
+
+    monkeypatch.setattr(compaction_utils, "pk_ready_policy", read_policy)
+    monkeypatch.setattr(compaction_utils, "pk_lookup_snapshot", snapshot)
+    active = {20: {"is_sorted": policy == "pk_indexed"}}
+    if change == "weakened":
+        with pytest.raises(AssertionError, match="MixCoord reports none"):
+            integrity._active_pk_ready(active, 1, policy, 5)
+    else:
+        assert not integrity._active_pk_ready(active, 1, policy, 5)
+    assert active[20].get("pk_lookup_ready") is not True
+
+
+def test_either_rechecks_policy_even_when_both_modes_require_an_index(monkeypatch):
+    monkeypatch.setattr(compaction_utils, "pk_ready_policy", Mock(side_effect=["either", "pk_indexed"]))
+    monkeypatch.setattr(compaction_utils, "pk_lookup_snapshot", Mock(return_value={10: True}))
+    assert not integrity._active_pk_ready({10: {"is_sorted": False}}, 1, "either", 3)
+
+
+def test_import_checks_sorting_before_the_first_automatic_mix():
+    def segment(*sources, sorted_pk=False):
+        return {"state": "Dropped", "num_rows": 3, "compaction_from": sources, "is_sorted": sorted_pk}
+
+    def mix(source, target):
+        return {
+            "type": "MixCompaction",
+            "state": "cleaned",
+            "failure_reason": "",
+            "sources": [source],
+            "targets": [target],
+        }
+
+    before = {"all": {}, "active": {}}
+    history = {1: segment(), 2: segment(1, sorted_pk=True), 3: segment(2), 4: segment(3)}
+    history[4].update(state="Flushed", pk_lookup_ready=True)
+    tasks = {11: mix(2, 3), 12: mix(3, 4)}
+    ingress = {"all": history, "active": {4: history[4]}, "tasks": tasks}
+    integrity._assert_sorted_import(before, ingress)
+    # Even a sorted final output cannot hide an unsorted input to the first Mix.
+    history[4]["is_sorted"] = True
+    history[2]["is_sorted"] = False
+    with pytest.raises(AssertionError, match="unsorted import"):
+        integrity._assert_sorted_import(before, ingress)
+    history[2]["is_sorted"] = True
+    history[4]["is_sorted"] = False
+    # Neither an unrelated task nor a failed task proves that this was a Mix.
+    for task in [mix(2, 99), mix(9, 3), dict(mix(2, 3), state="failed")]:
+        ingress["tasks"] = {11: task}
+        with pytest.raises(AssertionError, match="unsorted import"):
+            integrity._assert_sorted_import(before, ingress)

@@ -1,3 +1,11 @@
 # Shared overrides for CI runs started with MILVUS_ENABLE_TEST_CONFIG=true.
-# Leave this file comment-only when no feature needs an override.
-# Add each override with its behavior test and remove it when it becomes the default.
+# Use this file for future defaults ready for broad regression testing.
+# A feature can ship as opt-in for several releases. Remove its override in
+# the PR that makes it the default. Leave only comments when no overrides remain.
+#
+# Suggested comment directly above each override. Omit the issue line if none exists.
+# Purpose: <behavior to exercise in regression tests>
+# Remove when: <condition that makes this override unnecessary>
+# Tracking issue: #<number>
+#
+# See DEVELOPMENT.md#run-with-shared-test-configuration for an example and checks.
