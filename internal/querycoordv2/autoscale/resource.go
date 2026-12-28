@@ -133,30 +133,51 @@ func filterLoadResourceStatisticsByLoadFields(stats *datapb.Statistics, loadFiel
 	if resource == nil {
 		return
 	}
-	resource.ColumnGroups = lo.Filter(resource.GetColumnGroups(), func(group *datapb.ColumnGroupStatistics, _ int) bool {
+	filtered := make([]*datapb.ColumnGroupStatistics, 0, len(resource.GetColumnGroups()))
+	for _, group := range resource.GetColumnGroups() {
 		fieldIDs := group.GetFieldIds()
 		if len(fieldIDs) == 0 {
-			return shouldKeepFieldForLoadConfig(group.GetGroupId(), loadFields)
+			if shouldKeepFieldForLoadConfig(group.GetGroupId(), loadFields) {
+				filtered = append(filtered, group)
+			}
+			continue
 		}
-		return lo.SomeBy(fieldIDs, func(fieldID int64) bool {
-			return shouldKeepFieldForLoadConfig(fieldID, loadFields)
-		})
-	})
+		kept := make([]int64, 0, len(fieldIDs))
+		for _, fieldID := range fieldIDs {
+			if shouldKeepFieldForLoadConfig(fieldID, loadFields) {
+				kept = append(kept, fieldID)
+			}
+		}
+		if len(kept) > 0 {
+			group.FieldIds = kept
+			filtered = append(filtered, group)
+		}
+	}
+	resource.ColumnGroups = filtered
 }
 
 func filterFieldBinlogsByLoadFields(fieldBinlogs []*datapb.FieldBinlog, loadFields typeutil.Set[int64]) []*datapb.FieldBinlog {
-	return lo.Filter(fieldBinlogs, func(fieldBinlog *datapb.FieldBinlog, _ int) bool {
+	filtered := make([]*datapb.FieldBinlog, 0, len(fieldBinlogs))
+	for _, fieldBinlog := range fieldBinlogs {
 		childFields := fieldBinlog.GetChildFields()
 		if len(childFields) == 0 {
-			return shouldKeepFieldForLoadConfig(fieldBinlog.GetFieldID(), loadFields)
+			if shouldKeepFieldForLoadConfig(fieldBinlog.GetFieldID(), loadFields) {
+				filtered = append(filtered, fieldBinlog)
+			}
+			continue
 		}
+		kept := make([]int64, 0, len(childFields))
 		for _, fieldID := range childFields {
 			if shouldKeepFieldForLoadConfig(fieldID, loadFields) {
-				return true
+				kept = append(kept, fieldID)
 			}
 		}
-		return false
-	})
+		if len(kept) > 0 {
+			fieldBinlog.ChildFields = kept
+			filtered = append(filtered, fieldBinlog)
+		}
+	}
+	return filtered
 }
 
 func filterMapByLoadFields[T any](values map[int64]T, loadFields typeutil.Set[int64]) map[int64]T {

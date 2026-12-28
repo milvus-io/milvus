@@ -30,6 +30,14 @@ namespace milvus::index {
 bool
 VectorUsesDiskLoad(const IndexType& index_type, IndexVersion index_version);
 
+// Whether Knowhere's GetEmbListByIds can reconstruct raw embedding lists for
+// this VECTOR_ARRAY index configuration. Shared by load-resource estimation
+// and runtime VectorIndexReader::HasRawData().
+bool
+EmbListIndexSupportsRawData(const IndexType& index_type,
+                            DataType element_type,
+                            IndexVersion index_version);
+
 LoadResourceRequest
 VecIndexLoadResource(DataType field_type,
                      DataType element_type,

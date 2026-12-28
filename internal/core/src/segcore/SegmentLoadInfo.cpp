@@ -804,7 +804,8 @@ SegmentLoadInfo::ComputeDiffColumnGroups(LoadDiff& diff,
             check_policy && formats[i] == VortexColumnGroupLocalFormat::Vortex;
         bool compare_membership = vortex && different_groups;
         bool reproject = false;
-        if (vortex && (old_fields != fields || index_coverage_changed)) {
+        if (vortex && (old_fields != fields || index_coverage_changed ||
+                       different_groups)) {
             // Warmup is disabled only when the last eager member goes cold.
             bool was_eager = false, now_eager = false;
             for (const auto& name : cg->columns) {
@@ -1018,12 +1019,14 @@ SegmentLoadInfo::ResolveLegacyBinlogChildFields(
 }
 
 std::set<FieldId>
-SegmentLoadInfo::CollectDataFields() const {
-    auto fields = CollectRowColumnFields();
+SegmentLoadInfo::CollectDataFields(const SealedFieldLayoutPtr& fields) const {
+    auto result = CollectRowColumnFields();
     for (const auto& field_id : field_index_has_raw_data_) {
-        fields.insert(field_id);
+        if (CanIndexSkipRawFieldData(field_id, fields)) {
+            result.insert(field_id);
+        }
     }
-    return fields;
+    return result;
 }
 
 std::set<FieldId>
@@ -1086,7 +1089,7 @@ SegmentLoadInfo::ComputeDiffDefaultFields(LoadDiff& diff,
                                           SegmentLoadInfo& new_info,
                                           const SealedFieldLayoutPtr& fields,
                                           const LoadDiffInputState& existing) {
-    std::set<FieldId> new_info_fields = new_info.CollectDataFields();
+    std::set<FieldId> new_info_fields = new_info.CollectDataFields(fields);
     // Only fields with materialized row/column storage (or previously default-filled)
     // already own a column in runtime->fields. Fields that previously relied solely on
     // a raw-data-carrying index (e.g. STL_SORT) have no column in runtime->fields and

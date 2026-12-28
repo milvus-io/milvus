@@ -5208,8 +5208,8 @@ TEST(test_chunk_segment, VectorArraySkippedRawColumnRetrieveAndStructOffsets) {
                                          kDim,
                                          knowhere::metric::MAX_SIM,
                                          true);
-    const auto standalone_vec =
-        schema->AddDebugVectorArrayField("standalone_emb",
+    const auto legacy_struct_vec =
+        schema->AddDebugVectorArrayField("frames[emb_legacy]",
                                          DataType::VECTOR_FLOAT,
                                          kDim,
                                          knowhere::metric::MAX_SIM,
@@ -5222,10 +5222,11 @@ TEST(test_chunk_segment, VectorArraySkippedRawColumnRetrieveAndStructOffsets) {
     //   row 3: valid, 1 element
     const std::array<bool, kRows> row_valid{true, false, true, true};
     const std::array<size_t, 4> emb_offsets{0, 2, 2, 3};
+    const std::array<size_t, 5> legacy_emb_offsets{0, 2, 2, 2, 3};
     const std::vector<float> flat_vecs{1.0F, 2.0F, 3.0F, 4.0F, 5.0F, 6.0F};
 
     // Load pk and scalar sibling frames[label] raw columns; omit raw columns
-    // for frames[emb] and standalone_emb.
+    // for frames[emb] and frames[emb_legacy].
     auto cm = storage::RemoteChunkManagerSingleton::GetInstance()
                   .GetRemoteChunkManager();
     auto pk_fd = storage::CreateFieldData(DataType::INT64, DataType::NONE);
@@ -5265,7 +5266,7 @@ TEST(test_chunk_segment, VectorArraySkippedRawColumnRetrieveAndStructOffsets) {
     segment->LoadFieldData(PrepareSingleFieldInsertBinlog(
         kCollectionID, kPartitionID, kSegmentID, label.get(), {label_fd}, cm));
 
-    auto make_vec_array_index = [&](FieldId fid) {
+    auto load_vec_array_index = [&](FieldId fid, bool with_validity) {
         auto opened = milvus::test::consumer::BuildVectorArrayReader<float>(
             DataType::VECTOR_FLOAT,
             knowhere::IndexEnum::INDEX_HNSW,
@@ -5274,49 +5275,56 @@ TEST(test_chunk_segment, VectorArraySkippedRawColumnRetrieveAndStructOffsets) {
             kRows,
             3,
             flat_vecs.data(),
-            emb_offsets,
+            with_validity ? std::span<const size_t>(emb_offsets)
+                          : std::span<const size_t>(legacy_emb_offsets),
             Config{{knowhere::indexparam::M, 8},
                    {knowhere::indexparam::EFCONSTRUCTION, 32}},
-            ValidityView::FromPacked(&valid_bits));
+            with_validity ? ValidityView::FromPacked(&valid_bits)
+                          : ValidityView{});
+        const auto* vec_reader =
+            dynamic_cast<const index::IVectorReader*>(opened.reader.get());
+        ASSERT_NE(vec_reader, nullptr);
+        ASSERT_EQ(vec_reader->HasValidData(), with_validity);
         auto info =
             milvus::test::consumer::MakeLoadIndexInfo(std::move(opened),
                                                       DataType::VECTOR_ARRAY,
                                                       fid.get(),
                                                       DataType::VECTOR_FLOAT);
         info.load_resource_request.reset();
-        return info;
+        segment->LoadIndex(info);
     };
 
-    auto struct_idx_info = make_vec_array_index(struct_vec);
-    auto standalone_idx_info = make_vec_array_index(standalone_vec);
-    segment->LoadIndex(struct_idx_info);
-    segment->LoadIndex(standalone_idx_info);
+    load_vec_array_index(struct_vec, true);
+    load_vec_array_index(legacy_struct_vec, false);
 
     // Raw columns were never loaded, yet both fields report raw data available
     // via their embedding-list vector indexes.
     EXPECT_FALSE(segment->HasFieldData(struct_vec));
     EXPECT_TRUE(segment->HasRawData(struct_vec.get()));
-    EXPECT_FALSE(segment->HasFieldData(standalone_vec));
-    EXPECT_TRUE(segment->HasRawData(standalone_vec.get()));
+    EXPECT_FALSE(segment->HasFieldData(legacy_struct_vec));
+    EXPECT_TRUE(segment->HasRawData(legacy_struct_vec.get()));
 
-    // Struct element offsets remain bound to the skipped-raw VECTOR_ARRAY.
+    // Struct element offsets remain bound to both skipped-raw VECTOR_ARRAYs.
     auto label_offsets = segment->GetStructElementOffsets(label);
-    auto vec_offsets = segment->GetStructElementOffsets(struct_vec);
     ASSERT_NE(label_offsets, nullptr);
-    EXPECT_EQ(vec_offsets, label_offsets);
-    EXPECT_EQ(vec_offsets->ElementIDRangeOfRow(0),
+    EXPECT_EQ(segment->GetStructElementOffsets(struct_vec), label_offsets);
+    EXPECT_EQ(segment->GetStructElementOffsets(legacy_struct_vec),
+              label_offsets);
+    EXPECT_EQ(label_offsets->ElementIDRangeOfRow(0),
               (std::pair<int32_t, int32_t>{0, 2}));
-    EXPECT_EQ(vec_offsets->ElementIDRangeOfRow(1),
+    EXPECT_EQ(label_offsets->ElementIDRangeOfRow(1),
               (std::pair<int32_t, int32_t>{2, 2}));
-    EXPECT_EQ(vec_offsets->ElementIDRangeOfRow(2),
+    EXPECT_EQ(label_offsets->ElementIDRangeOfRow(2),
               (std::pair<int32_t, int32_t>{2, 2}));
-    EXPECT_EQ(vec_offsets->ElementIDRangeOfRow(3),
+    EXPECT_EQ(label_offsets->ElementIDRangeOfRow(3),
               (std::pair<int32_t, int32_t>{2, 3}));
 
-    // ApplyFieldValidDataByRange and ByOffsets read validity from the vector
-    // index without requiring raw field data.
+    // ApplyFieldValidDataByRange, ApplyFieldValidDataByOffsets, and
+    // bulk_subscript work for both index-backed valid_data (HasValidData=true)
+    // and legacy indexes falling back to StructElementOffsetsSealed
+    // (HasValidData=false).
     milvus::OpContext op_ctx;
-    for (auto fid : {struct_vec, standalone_vec}) {
+    for (auto fid : {struct_vec, legacy_struct_vec}) {
         TargetBitmap range_valid(kRows, true);
         segment->ApplyFieldValidDataByRange(
             &op_ctx, fid, 0, kRows, TargetBitmapView(range_valid));
@@ -5355,10 +5363,29 @@ TEST(test_chunk_segment, VectorArraySkippedRawColumnRetrieveAndStructOffsets) {
         EXPECT_EQ(arr.data(3).float_vector().data_size(), 2);
         EXPECT_FLOAT_EQ(arr.data(3).float_vector().data(0), 5.0F);
         EXPECT_FLOAT_EQ(arr.data(3).float_vector().data(1), 6.0F);
+
+        // Strict all-null subset exercises the valid_count == 0 early return.
+        const std::array<int64_t, 1> null_only_ids{1};
+        auto null_out = segment->bulk_subscript(
+            &op_ctx, fid, null_only_ids.data(), null_only_ids.size());
+        ASSERT_NE(null_out, nullptr);
+        const auto& null_valid = GetFieldDataRowValidData(*null_out);
+        ASSERT_EQ(null_valid.size(), 1);
+        EXPECT_FALSE(null_valid.Get(0));
+        ASSERT_EQ(null_out->vectors().vector_array().data_size(), 1);
+        EXPECT_EQ(null_out->vectors()
+                      .vector_array()
+                      .data(0)
+                      .float_vector()
+                      .data_size(),
+                  0);
     }
 
     // DropFieldData on an indexed struct-child VECTOR_ARRAY preserves its
     // struct_element_offsets_map binding.
     segment->DropFieldData(struct_vec);
     EXPECT_EQ(segment->GetStructElementOffsets(struct_vec), label_offsets);
+    segment->DropFieldData(legacy_struct_vec);
+    EXPECT_EQ(segment->GetStructElementOffsets(legacy_struct_vec),
+              label_offsets);
 }

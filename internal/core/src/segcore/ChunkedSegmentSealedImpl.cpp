@@ -4231,6 +4231,22 @@ ChunkedSegmentSealedImpl::ApplyFieldValidDataByRange(
                 return;
             }
         }
+        // Skipped struct-child VECTOR_ARRAY fields always have
+        // StructElementOffsetsSealed built from a live sibling column, so its
+        // parent-row validity serves as a safe fallback even if an
+        // older-version vector index lacks valid_data.
+        if (field_meta.get_data_type() == DataType::VECTOR_ARRAY) {
+            if (auto struct_offsets =
+                    GetStructElementOffsetsFromState(*snapshot, field_id);
+                struct_offsets != nullptr && struct_offsets->HasRowValidity()) {
+                for (int64_t i = 0; i < count; ++i) {
+                    if (!struct_offsets->IsRowValid(logical_offset + i)) {
+                        valid_result[i] = false;
+                    }
+                }
+                return;
+            }
+        }
     }
 
     AssertInfo(get_bit(snapshot->field_data_ready_bitset, field_id),
@@ -4289,6 +4305,18 @@ ChunkedSegmentSealedImpl::ApplyFieldValidDataByOffsets(
             if (vec_index->HasValidData()) {
                 vec_index->ApplyValidDataByOffsets(
                     offsets, count, valid_result);
+                return;
+            }
+        }
+        if (field_meta.get_data_type() == DataType::VECTOR_ARRAY) {
+            if (auto struct_offsets =
+                    GetStructElementOffsetsFromState(*snapshot, field_id);
+                struct_offsets != nullptr && struct_offsets->HasRowValidity()) {
+                for (int64_t i = 0; i < count; ++i) {
+                    if (!struct_offsets->IsRowValid(offsets[i])) {
+                        valid_result[i] = false;
+                    }
+                }
                 return;
             }
         }
@@ -4884,12 +4912,32 @@ ChunkedSegmentSealedImpl::get_emb_list_from_state(
                 return get_raw_data_from_state(
                     snapshot, op_ctx, field_id, field_meta, seg_offsets, count);
             }
-            ThrowInfo(ErrorCode::UnexpectedError,
-                      "nullable vector index has raw data but no valid "
-                      "data, and field data is unavailable");
+            // Skipped struct-child VECTOR_ARRAY fields always have
+            // StructElementOffsetsSealed built from a live sibling column, so
+            // its parent-row validity filters logical IDs even if an
+            // older-version vector index lacks valid_data.
+            auto struct_offsets =
+                GetStructElementOffsetsFromState(snapshot, field_id);
+            if (struct_offsets == nullptr ||
+                !struct_offsets->HasRowValidity()) {
+                ThrowInfo(ErrorCode::UnexpectedError,
+                          "nullable vector index has raw data but no valid "
+                          "data, and field data is unavailable");
+            }
+            filter_result.valid_data = std::make_unique<bool[]>(count);
+            filter_result.valid_offsets.reserve(count);
+            for (int64_t i = 0; i < count; ++i) {
+                filter_result.valid_data[i] =
+                    struct_offsets->IsRowValid(seg_offsets[i]);
+                if (filter_result.valid_data[i]) {
+                    filter_result.valid_offsets.push_back(seg_offsets[i]);
+                }
+            }
+            filter_result.valid_count = filter_result.valid_offsets.size();
+        } else {
+            filter_result =
+                FilterVectorValidOffsetsFromIndex(*reader, seg_offsets, count);
         }
-        filter_result =
-            FilterVectorValidOffsetsFromIndex(*reader, seg_offsets, count);
         valid_count = filter_result.valid_count;
         valid_data = filter_result.valid_data.get();
         valid_offsets = filter_result.valid_offsets.data();
@@ -10042,8 +10090,12 @@ ChunkedSegmentSealedImpl::PrepareLoadActions(
         return;
     }
     std::erase_if(diff.fields_to_fill_default, [&](FieldId field) {
+        const auto index = target_index(field);
+        const bool index_skips_raw =
+            index.ready && index.has_raw &&
+            segment_load_info.CanIndexSkipRawFieldData(field, schema_snapshot);
         if (existing.raw_ready_fields.contains(field) ||
-            projected.contains(field) || target_index(field).has_raw ||
+            projected.contains(field) || index_skips_raw ||
             schema_snapshot->is_function_output(field)) {
             diff.default_fields_to_mark_only.push_back(field);
             return true;
@@ -10654,6 +10706,9 @@ ChunkedSegmentSealedImpl::DropIndex(const IndexKey& key,
 
     if (is_vector) {
         runtime.vec_binlog_config.erase(field_id);
+        if (runtime.fields.count(field_id) == 0) {
+            runtime.struct_element_offsets_map.erase(field_id);
+        }
         DropIndexFromState(staged_state, field_id);
         return;
     }
@@ -11284,7 +11339,9 @@ ChunkedSegmentSealedImpl::FillDefaultValueFields(
             continue;
         }
         if (get_bit_if_present(visible_state.index_ready_bitset, field_id) &&
-            HasIndexRawDataFromState(visible_state, field_id)) {
+            HasIndexRawDataFromState(visible_state, field_id) &&
+            segment_load_info.CanIndexSkipRawFieldData(field_id,
+                                                       schema_snapshot)) {
             continue;
         }
         if (schema_snapshot->is_function_output(field_id)) {

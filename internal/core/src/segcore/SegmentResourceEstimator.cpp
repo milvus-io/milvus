@@ -882,6 +882,9 @@ EstimateSegment(const proto::cgo::SegmentLoadResources& input,
             input.fields_size() - static_cast<int>(defaults.size());
         for (int i = 0; i < non_default_count; ++i) {
             const auto& group = input.fields(i);
+            if (group.binlogs().empty()) {
+                continue;
+            }
             if (group.child_fields().empty()) {
                 record_struct_source(group.fieldid());
             } else {
@@ -921,15 +924,22 @@ EstimateSegment(const proto::cgo::SegmentLoadResources& input,
             resource.has_raw_data && !options.prefer_field_data &&
             !field->is_primary_key() && field_index_counts[field_id] == 1 &&
             (IsVector(info.field()) || !input.has_manifest());
-        if (can_skip_raw && static_cast<DataType>(field->data_type()) ==
-                                DataType::VECTOR_ARRAY) {
-            if (field->element_nullable()) {
-                can_skip_raw = false;
-            } else if (auto parsed = ParseStructSubFieldPath(field->name());
-                       parsed.has_value()) {
-                can_skip_raw =
-                    structs_with_non_vector_column.contains(parsed->first);
-            }
+        if (can_skip_raw) {
+            const auto data_type = static_cast<DataType>(field->data_type());
+            const auto parsed = ParseStructSubFieldPath(field->name());
+            const std::optional<std::string> struct_name =
+                parsed.has_value() ? std::optional<std::string>(parsed->first)
+                                   : std::nullopt;
+            can_skip_raw =
+                !(input.external_collection() &&
+                  data_type == DataType::VECTOR_ARRAY) &&
+                CanIndexSkipRawFieldDataPolicy(
+                    data_type,
+                    field->element_nullable(),
+                    struct_name,
+                    [&](const std::string& name) {
+                        return structs_with_non_vector_column.contains(name);
+                    });
         }
         if (can_skip_raw) {
             skip_fields.insert(field_id);

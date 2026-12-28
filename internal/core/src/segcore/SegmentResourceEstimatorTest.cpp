@@ -24,6 +24,7 @@
 #include "gtest/gtest.h"
 #include "common/ChunkWriter.h"
 #include "index/LoadResource.h"
+#include "knowhere/version.h"
 #include "mmap/VortexColumn.h"
 #include "mmap/VortexColumnGroup.h"
 #include "tantivy-wrapper.h"
@@ -2796,6 +2797,122 @@ TEST_F(SegmentResourceEstimatorTest,
         EstimateSegmentResources(make_request(400, 600, false, true))[0];
     EXPECT_GT(manifest_with_val.final_memory_bytes,
               manifest_zero_val.final_memory_bytes);
+}
+
+TEST_F(SegmentResourceEstimatorTest, VectorArraySkipPolicyMatchesLoader) {
+    struct Cfg {
+        std::string vec_name = "frames[emb]";
+        bool element_nullable = false;
+        bool sibling_in_schema = true;
+        bool sibling_binlog = true;
+        bool empty_sibling_binlog = false;
+        bool colocated = false;
+        bool external = false;
+        proto::schema::DataType sibling_type = proto::schema::Array;
+        proto::schema::DataType sibling_elem = proto::schema::Int64;
+    };
+    auto add_binlog = [](proto::segcore::FieldBinlog* group, int64_t mem) {
+        auto* log = group->add_binlogs();
+        log->set_memory_size(mem);
+        log->set_log_size(mem);
+        log->set_entries_num(10);
+    };
+    auto make_request = [&](const Cfg& cfg, int64_t vec_mem) {
+        proto::cgo::BatchLoadResourceRequest request;
+        auto* seg = request.add_segments();
+        seg->set_storage_version(3);
+        seg->set_has_manifest(true);
+        seg->set_external_collection(cfg.external);
+
+        auto* schema = seg->mutable_schema();
+        auto add_field = [&](int64_t id,
+                             const std::string& name,
+                             proto::schema::DataType dt,
+                             proto::schema::DataType elem =
+                                 proto::schema::None) {
+            auto* f = schema->add_fields();
+            f->set_fieldid(id);
+            f->set_name(name);
+            f->set_data_type(dt);
+            if (elem != proto::schema::None) {
+                f->set_element_type(elem);
+            }
+            if (dt == proto::schema::ArrayOfVector) {
+                auto* d = f->add_type_params();
+                d->set_key("dim");
+                d->set_value("4");
+            }
+            return f;
+        };
+        add_field(100, "pk", proto::schema::Int64)->set_is_primary_key(true);
+        if (cfg.sibling_in_schema) {
+            add_field(101,
+                      "frames[label]",
+                      cfg.sibling_type,
+                      (cfg.sibling_type == proto::schema::Array ||
+                       cfg.sibling_type == proto::schema::ArrayOfVector)
+                          ? cfg.sibling_elem
+                          : proto::schema::None);
+        }
+        auto* vec = add_field(102,
+                              cfg.vec_name,
+                              proto::schema::ArrayOfVector,
+                              proto::schema::FloatVector);
+        vec->set_element_nullable(cfg.element_nullable);
+
+        auto* pk_grp = seg->add_fields();
+        pk_grp->set_fieldid(100);
+        add_binlog(pk_grp, 200);
+        if (cfg.colocated) {
+            auto* grp = seg->add_fields();
+            grp->set_fieldid(10);
+            grp->add_child_fields(101);
+            grp->add_child_fields(102);
+            add_binlog(grp, 200 + vec_mem);
+        } else {
+            if (cfg.sibling_binlog) {
+                auto* sib_grp = seg->add_fields();
+                sib_grp->set_fieldid(101);
+                if (!cfg.empty_sibling_binlog) {
+                    add_binlog(sib_grp, 200);
+                }
+            }
+            auto* vec_grp = seg->add_fields();
+            vec_grp->set_fieldid(102);
+            add_binlog(vec_grp, vec_mem);
+        }
+        auto* idx = seg->add_indexes();
+        *idx->mutable_field() = *vec;
+        idx->set_index_file_size(128);
+        idx->set_index_engine_version(
+            knowhere::Version::GetCurrentVersion().VersionNumber());
+        idx->set_num_rows(10);
+        (*idx->mutable_index_params())["index_type"] = "HNSW";
+        (*idx->mutable_index_params())["metric_type"] = "MAX_SIM";
+        return request;
+    };
+    auto check_skip = [&](const Cfg& cfg, bool expected_skip) {
+        const auto zero = EstimateSegmentResources(make_request(cfg, 0))[0];
+        const auto large = EstimateSegmentResources(make_request(cfg, 4096))[0];
+        if (expected_skip) {
+            EXPECT_EQ(large.final_memory_bytes, zero.final_memory_bytes);
+        } else {
+            EXPECT_GT(large.final_memory_bytes, zero.final_memory_bytes);
+        }
+    };
+
+    check_skip({}, true);
+    check_skip({.sibling_in_schema = false}, false);
+    check_skip({.sibling_binlog = false}, false);
+    check_skip({.empty_sibling_binlog = true}, false);
+    check_skip({.sibling_type = proto::schema::ArrayOfVector,
+                .sibling_elem = proto::schema::FloatVector},
+               false);
+    check_skip({.sibling_type = proto::schema::Int64}, false);
+    check_skip({.vec_name = "standalone_emb"}, false);
+    check_skip({.element_nullable = true}, false);
+    check_skip({.external = true}, false);
+    check_skip({.colocated = true}, false);
 }
 
 }  // namespace

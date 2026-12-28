@@ -94,6 +94,39 @@ VectorUsesDiskLoad(const IndexType& index_type, IndexVersion index_version) {
     return knowhere::UseDiskLoad(index_type, index_version);
 }
 
+bool
+EmbListIndexSupportsRawData(const IndexType& index_type,
+                            DataType element_type,
+                            IndexVersion index_version) {
+    // Knowhere's IndexNode::GetEmbListByIds delegates to
+    // IndexNode::GetVectorByStorageIds(). IndexNodeDataMockWrapper (used by
+    // IVF_FLAT / IVF_FLAT_CC for fp16, bf16, and int8) and the legacy
+    // HnswIndexNode fallback (HNSW index_version < 6) do not override
+    // GetVectorByStorageIds(), so retrieval fails with not_implemented even
+    // though HasRawData() returns true.
+    const bool is_mock_wrapped_ivf =
+        (index_type == knowhere::IndexEnum::INDEX_FAISS_IVFFLAT ||
+         index_type == "IVFFLAT" ||
+         index_type == knowhere::IndexEnum::INDEX_FAISS_IVFFLAT_CC ||
+         index_type == "IVFFLATCC") &&
+        (element_type == DataType::VECTOR_FLOAT16 ||
+         element_type == DataType::VECTOR_BFLOAT16 ||
+         element_type == DataType::VECTOR_INT8);
+    if (is_mock_wrapped_ivf) {
+        return false;
+    }
+    constexpr IndexVersion kFaissHnswSupportVersion = 6;
+    const bool is_legacy_hnsw_fallback =
+        index_type == "HNSWLIB_DEPRECATED" ||
+        ((index_type == knowhere::IndexEnum::INDEX_HNSW ||
+          index_type == "HNSW_DEPRECATED") &&
+         index_version < kFaissHnswSupportVersion);
+    if (is_legacy_hnsw_fallback) {
+        return false;
+    }
+    return true;
+}
+
 LoadResourceRequest
 VecIndexLoadResource(DataType field_type,
                      DataType element_type,
@@ -140,7 +173,9 @@ VecIndexLoadResource(DataType field_type,
     if (field_type == DataType::VECTOR_ARRAY) {
         valid_type = estimate(element_type);
         auto metric = GetMetricTypeFromConfig(config);
-        if (!knowhere::get_el_metric_type(metric).has_value()) {
+        if (!knowhere::get_el_metric_type(metric).has_value() ||
+            !EmbListIndexSupportsRawData(
+                index_type, element_type, index_version)) {
             has_raw_data = false;
         }
     } else {

@@ -401,9 +401,11 @@ func TestFilterSegmentsByLoadFieldsKeepsChildFieldBinlogs(t *testing.T) {
 	require.Len(t, filtered, 1)
 	require.Len(t, filtered[0].GetBinlogs(), 2)
 	assert.Equal(t, int64(10), filtered[0].GetBinlogs()[0].GetFieldID())
+	assert.Equal(t, []int64{100}, filtered[0].GetBinlogs()[0].GetChildFields())
 	assert.Equal(t, int64(200), filtered[0].GetBinlogs()[1].GetFieldID())
 	require.Len(t, filtered[0].GetStats().GetLoadResource().GetColumnGroups(), 2)
 	assert.Equal(t, int64(10), filtered[0].GetStats().GetLoadResource().GetColumnGroups()[0].GetGroupId())
+	assert.Equal(t, []int64{100}, filtered[0].GetStats().GetLoadResource().GetColumnGroups()[0].GetFieldIds())
 	assert.Equal(t, int64(200), filtered[0].GetStats().GetLoadResource().GetColumnGroups()[1].GetGroupId())
 }
 
@@ -465,6 +467,69 @@ func TestEstimateSegmentsLoadResourceForLoadConfigKeepsFullSchemaForChildFields(
 	require.NoError(t, err)
 	assert.Zero(t, usage.MemoryBytes)
 	assert.Equal(t, int64(100), usage.DiskBytes)
+}
+
+func TestEstimateSegmentsLoadResourceForLoadConfigDoesNotSkipVectorArrayForOutOfScopeColocatedSibling(t *testing.T) {
+	schema := &schemapb.CollectionSchema{
+		Fields: []*schemapb.FieldSchema{
+			{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+		},
+		StructArrayFields: []*schemapb.StructArrayFieldSchema{
+			{
+				FieldID: 200,
+				Name:    "frames",
+				Fields: []*schemapb.FieldSchema{
+					{FieldID: 101, Name: "frames[label]", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_Int64},
+					{
+						FieldID:     102,
+						Name:        "frames[emb]",
+						DataType:    schemapb.DataType_ArrayOfVector,
+						ElementType: schemapb.DataType_FloatVector,
+						TypeParams:  []*commonpb.KeyValuePair{{Key: common.DimKey, Value: "4"}},
+					},
+				},
+			},
+		},
+	}
+	segments := []*datapb.SegmentInfo{
+		{
+			ID:             1,
+			NumOfRows:      10,
+			StorageVersion: storage.StorageV3,
+			ManifestPath:   "files/manifest",
+			Stats: &datapb.Statistics{
+				LoadResource: &datapb.LoadResourceStatistics{
+					ColumnGroups: []*datapb.ColumnGroupStatistics{
+						{GroupId: 10, FieldIds: []int64{100, 101}, MemorySize: 200},
+						{GroupId: 11, FieldIds: []int64{102}, MemorySize: 4096},
+					},
+				},
+			},
+		},
+	}
+	indexes := map[int64][]*querypb.FieldIndexInfo{
+		1: {
+			{
+				FieldID:             102,
+				IndexSize:           128,
+				NumRows:             10,
+				CurrentIndexVersion: 8,
+				IndexFilePaths:      []string{"/idx/102"},
+				IndexParams: []*commonpb.KeyValuePair{
+					{Key: common.IndexTypeKey, Value: "HNSW"},
+					{Key: common.MetricTypeKey, Value: "MAX_SIM"},
+					{Key: common.DimKey, Value: "4"},
+				},
+			},
+		},
+	}
+
+	fullUsage, err := EstimateSegmentsLoadResourceForLoadConfig(context.Background(), schema, segments, indexes, []int64{100, 101, 102}, EstimateOptions{})
+	require.NoError(t, err)
+
+	partialUsage, err := EstimateSegmentsLoadResourceForLoadConfig(context.Background(), schema, segments, indexes, []int64{100, 102}, EstimateOptions{})
+	require.NoError(t, err)
+	assert.Equal(t, fullUsage.MemoryBytes+4096, partialUsage.MemoryBytes)
 }
 
 func testRawBinlogs() []*datapb.FieldBinlog {

@@ -9109,8 +9109,8 @@ TEST(ExprArrayTest, VectorArrayNullAndArrayLengthWithoutRawColumn) {
                                          kDim,
                                          knowhere::metric::MAX_SIM,
                                          true);
-    const auto standalone_vec =
-        schema->AddDebugVectorArrayField("standalone_emb",
+    const auto legacy_struct_vec =
+        schema->AddDebugVectorArrayField("frames[emb_legacy]",
                                          DataType::VECTOR_FLOAT,
                                          kDim,
                                          knowhere::metric::MAX_SIM,
@@ -9125,6 +9125,7 @@ TEST(ExprArrayTest, VectorArrayNullAndArrayLengthWithoutRawColumn) {
     const std::array<bool, kRows> row_valid{true, false, true, true, false};
     const std::array<int64_t, kRows> row_len{2, -1, 0, 3, -1};
     const std::array<size_t, 4> emb_offsets{0, 2, 2, 5};
+    const std::array<size_t, 6> legacy_emb_offsets{0, 2, 2, 2, 5, 5};
     const std::vector<float> flat_vecs{
         1.0F, 0.0F, 0.0F, 1.0F, 2.0F, 0.0F, 0.0F, 2.0F, 3.0F, 0.0F};
 
@@ -9169,7 +9170,7 @@ TEST(ExprArrayTest, VectorArrayNullAndArrayLengthWithoutRawColumn) {
     segment->LoadFieldData(PrepareSingleFieldInsertBinlog(
         kCollectionID, kPartitionID, kSegmentID, label.get(), {label_fd}, cm));
 
-    auto load_vec_array_index = [&](FieldId fid) {
+    auto load_vec_array_index = [&](FieldId fid, bool with_validity) {
         auto opened = milvus::test::consumer::BuildVectorArrayReader<float>(
             DataType::VECTOR_FLOAT,
             knowhere::IndexEnum::INDEX_HNSW,
@@ -9178,10 +9179,16 @@ TEST(ExprArrayTest, VectorArrayNullAndArrayLengthWithoutRawColumn) {
             kRows,
             5,
             flat_vecs.data(),
-            emb_offsets,
+            with_validity ? std::span<const size_t>(emb_offsets)
+                          : std::span<const size_t>(legacy_emb_offsets),
             Config{{knowhere::indexparam::M, 8},
                    {knowhere::indexparam::EFCONSTRUCTION, 32}},
-            ValidityView::FromPacked(&valid_bits));
+            with_validity ? ValidityView::FromPacked(&valid_bits)
+                          : ValidityView{});
+        const auto* vec_reader =
+            dynamic_cast<const index::IVectorReader*>(opened.reader.get());
+        ASSERT_NE(vec_reader, nullptr);
+        ASSERT_EQ(vec_reader->HasValidData(), with_validity);
         auto info =
             milvus::test::consumer::MakeLoadIndexInfo(std::move(opened),
                                                       DataType::VECTOR_ARRAY,
@@ -9191,17 +9198,17 @@ TEST(ExprArrayTest, VectorArrayNullAndArrayLengthWithoutRawColumn) {
         segment->LoadIndex(info);
     };
 
-    load_vec_array_index(struct_vec);
-    load_vec_array_index(standalone_vec);
+    load_vec_array_index(struct_vec, true);
+    load_vec_array_index(legacy_struct_vec, false);
 
     ASSERT_FALSE(segment->HasFieldData(struct_vec));
     ASSERT_NE(segment->GetStructElementOffsets(struct_vec), nullptr);
-    ASSERT_FALSE(segment->HasFieldData(standalone_vec));
-    ASSERT_EQ(segment->GetStructElementOffsets(standalone_vec), nullptr);
+    ASSERT_FALSE(segment->HasFieldData(legacy_struct_vec));
+    ASSERT_NE(segment->GetStructElementOffsets(legacy_struct_vec), nullptr);
 
-    milvus::exec::OffsetVector subset{4, 3, 2, 1, 0};
+    milvus::exec::OffsetVector subset{3, 1, 2};
 
-    for (auto fid : {struct_vec, standalone_vec}) {
+    for (auto fid : {struct_vec, legacy_struct_vec}) {
         // 1) IS NULL / IS NOT NULL (sequential scan + offset input).
         for (auto null_op : {proto::plan::NullExpr_NullOp_IsNull,
                              proto::plan::NullExpr_NullOp_IsNotNull}) {

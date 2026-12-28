@@ -376,6 +376,41 @@ TEST_P(IndexLoadTest, ResourceEstimate) {
     ASSERT_EQ(request.max_disk_cost, expected.max_disk_cost);
 }
 
+TEST(IndexLoadTest, VectorArrayRawDataEligibility) {
+    const auto current = knowhere::Version::GetCurrentVersion().VersionNumber();
+    auto has_raw = [](const std::string& index_type,
+                      const std::string& metric,
+                      milvus::DataType elem_type,
+                      int32_t version) {
+        milvus::segcore::LoadIndexInfo info{};
+        info.field_type = milvus::DataType::VECTOR_ARRAY;
+        info.element_type = elem_type;
+        info.index_engine_version = version;
+        info.index_size = 1024 * 1024;
+        info.num_rows = 128;
+        info.index_params = {{"index_type", index_type},
+                             {"metric_type", metric}};
+        if (index_type.find("IVF") != std::string::npos) {
+            info.index_params["nlist"] = "16";
+        } else {
+            info.index_params["M"] = "16";
+            info.index_params["efConstruction"] = "200";
+        }
+        return EstimateLoadIndexResourceChecked(&info).has_raw_data;
+    };
+
+    using DT = milvus::DataType;
+    EXPECT_TRUE(has_raw("HNSW", "MAX_SIM", DT::VECTOR_FLOAT, current));
+    EXPECT_FALSE(has_raw("HNSW", "L2", DT::VECTOR_FLOAT, current));
+    EXPECT_FALSE(has_raw("HNSW", "MAX_SIM", DT::VECTOR_FLOAT, 5));
+    EXPECT_FALSE(
+        has_raw("HNSWLIB_DEPRECATED", "MAX_SIM", DT::VECTOR_FLOAT, current));
+    EXPECT_TRUE(has_raw("IVF_FLAT", "MAX_SIM", DT::VECTOR_FLOAT, current));
+    EXPECT_FALSE(has_raw("IVF_FLAT", "MAX_SIM", DT::VECTOR_FLOAT16, current));
+    EXPECT_FALSE(has_raw("IVF_FLAT", "MAX_SIM", DT::VECTOR_BFLOAT16, current));
+    EXPECT_FALSE(has_raw("IVF_FLAT", "MAX_SIM", DT::VECTOR_INT8, current));
+}
+
 TEST(IndexLoadTest, SparseIndexResourceEstimateHasRawData) {
     milvus::segcore::LoadIndexInfo load_index_info{};
     load_index_info.field_type = milvus::DataType::VECTOR_SPARSE_U32_F32;

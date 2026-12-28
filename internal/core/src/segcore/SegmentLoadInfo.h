@@ -44,6 +44,32 @@
 
 namespace milvus::segcore {
 
+// Shared policy deciding whether a field backed by a single raw-capable index
+// may skip loading its raw column. For VECTOR_ARRAY:
+// - element-nullable fields retain the raw column (element validity bitmaps
+//   live there);
+// - standalone VECTOR_ARRAY fields retain the raw column until IVectorReader
+//   exposes an offsets-only length lookup (avoiding full-payload
+//   GetEmbListByIds materialization during ARRAY_LENGTH scans);
+// - struct-child VECTOR_ARRAY fields skip only when another live, in-scope,
+//   non-default-filled non-VECTOR_ARRAY sibling column is available to build
+//   StructElementOffsetsSealed (supplying O(1) element offsets and parent-row
+//   validity).
+template <typename HasLiveStructSiblingFn>
+[[nodiscard]] inline bool
+CanIndexSkipRawFieldDataPolicy(DataType data_type,
+                               bool is_element_nullable,
+                               const std::optional<std::string>& struct_name,
+                               HasLiveStructSiblingFn&& has_live_sibling) {
+    if (data_type != DataType::VECTOR_ARRAY) {
+        return true;
+    }
+    if (is_element_nullable || !struct_name.has_value()) {
+        return false;
+    }
+    return has_live_sibling(*struct_name);
+}
+
 struct PublishedSegmentState;
 
 enum class VortexColumnGroupLocalFormat {
@@ -776,10 +802,8 @@ class SegmentLoadInfo {
     }
 
     // Whether a field whose index provides raw data is allowed to skip loading
-    // its raw column. For VECTOR_ARRAY, element-nullable fields keep the raw
-    // column (element validity bitmaps live there), and struct-child
-    // VECTOR_ARRAY fields require another live, in-scope non-VECTOR_ARRAY
-    // sibling column to build StructElementOffsets.
+    // its raw column. Delegates to CanIndexSkipRawFieldDataPolicy so the loader
+    // and resource estimator share the same VECTOR_ARRAY skip rules.
     [[nodiscard]] bool
     CanIndexSkipRawFieldData(FieldId field_id,
                              const SealedFieldLayoutPtr& fields) const {
@@ -787,34 +811,36 @@ class SegmentLoadInfo {
             return false;
         }
         const auto& field_meta = (*fields)[field_id];
-        if (field_meta.get_data_type() != DataType::VECTOR_ARRAY) {
-            return true;
-        }
-        if (field_meta.is_element_nullable()) {
+        // External manifests key column groups by external storage column
+        // names rather than numeric field IDs (so CollectRowColumnFields's
+        // std::stoll is invalid), and external loads do not skip raw columns.
+        if (external_ && field_meta.get_data_type() == DataType::VECTOR_ARRAY) {
             return false;
         }
-        const auto struct_name = GetStructNameForArrayField(field_meta);
-        if (!struct_name.has_value()) {
-            // Standalone VECTOR_ARRAY does not participate in struct offsets.
-            return true;
-        }
-        const auto row_columns = CollectRowColumnFields();
-        for (const auto sibling_id : fields->get_field_ids()) {
-            if (sibling_id == field_id || !HasFieldInSchema(sibling_id) ||
-                !fields->IsFieldInLoadScope(sibling_id)) {
-                continue;
-            }
-            const auto& sibling = (*fields)[sibling_id];
-            if (sibling.get_data_type() == DataType::VECTOR_ARRAY ||
-                GetStructNameForArrayField(sibling) != struct_name) {
-                continue;
-            }
-            if (row_columns.count(sibling_id) > 0 &&
-                !IsFieldFilledWithDefault(sibling_id)) {
-                return true;
-            }
-        }
-        return false;
+        return CanIndexSkipRawFieldDataPolicy(
+            field_meta.get_data_type(),
+            field_meta.is_element_nullable(),
+            GetStructNameForArrayField(field_meta),
+            [&](const std::string& struct_name) {
+                const auto row_columns = CollectRowColumnFields();
+                for (const auto sibling_id : fields->get_field_ids()) {
+                    if (sibling_id == field_id ||
+                        !HasFieldInSchema(sibling_id) ||
+                        !fields->IsFieldInLoadScope(sibling_id)) {
+                        continue;
+                    }
+                    const auto& sibling = (*fields)[sibling_id];
+                    if (sibling.get_data_type() == DataType::VECTOR_ARRAY ||
+                        GetStructNameForArrayField(sibling) != struct_name) {
+                        continue;
+                    }
+                    if (row_columns.count(sibling_id) > 0 &&
+                        !IsFieldFilledWithDefault(sibling_id)) {
+                        return true;
+                    }
+                }
+                return false;
+            });
     }
 
     [[nodiscard]] bool
@@ -1504,7 +1530,7 @@ class SegmentLoadInfo {
                             const SealedFieldLayoutPtr& fields);
 
     [[nodiscard]] std::set<FieldId>
-    CollectDataFields() const;
+    CollectDataFields(const SealedFieldLayoutPtr& fields) const;
 
     // Binlog and manifest column-group fields, without index raw data.
     [[nodiscard]] std::set<FieldId>

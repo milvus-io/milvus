@@ -33,6 +33,7 @@
 #include "index/vector/RangeSearchParams.h"
 #include "index/vector/VectorDiskAnnUtils.h"
 #include "index/vector/VectorIndexValidDataUtils.h"
+#include "index/vector/VectorLoadResource.h"
 #include "index/vector/VectorReaderUtils.h"
 #include "index/vector/VectorReaderValidation.h"
 #include "index/vector/VectorTypeUtils.h"
@@ -421,8 +422,16 @@ bool
 VectorIndexReader::HasRawData() const {
     const auto& engine_pin = GetEngine();
     const auto& engine = *engine_pin;
-    return IsEmptyEngine(engine) ||
-           engine.native_index.HasRawData(engine.Metric());
+    if (IsEmptyEngine(engine)) {
+        return true;
+    }
+    if (engine.IsEmbeddingList() &&
+        !EmbListIndexSupportsRawData(engine.KnowhereIndexType(),
+                                     engine.PhysicalType(),
+                                     engine.KnowhereIndexVersion())) {
+        return false;
+    }
+    return engine.native_index.HasRawData(engine.Metric());
 }
 
 std::vector<uint8_t>
