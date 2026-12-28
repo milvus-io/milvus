@@ -12,7 +12,6 @@
 #include <azure/identity/workload_identity_credential.hpp>
 #include <gtest/gtest.h>
 #include <cstdlib>
-#include <cstdlib>
 #include <sstream>
 #include <string>
 
@@ -28,9 +27,6 @@
 #include <thread>
 #include <vector>
 #endif
-
-#include "gtest/gtest.h"
-
 using namespace azure;
 
 void
@@ -138,20 +134,17 @@ ParseRangeStart(const std::string& req) {
     auto eq = req.find('=', pos);
     auto dash = req.find('-', eq);
 
-    if (eq == std::string::npos ||
-        dash == std::string::npos) {
+    if (eq == std::string::npos || dash == std::string::npos) {
         return 0;
     }
 
-    return static_cast<size_t>(
-        std::stoul(req.substr(eq + 1, dash - eq - 1)));
+    return static_cast<size_t>(std::stoul(req.substr(eq + 1, dash - eq - 1)));
 }
 
 void
-SendTruncatedRangeResponse(
-    int fd,
-    const std::vector<uint8_t>& payload,
-    size_t send_len) {
+SendTruncatedRangeResponse(int fd,
+                           const std::vector<uint8_t>& payload,
+                           size_t send_len) {
     const size_t total = payload.size();
 
     std::ostringstream hdr;
@@ -160,8 +153,7 @@ SendTruncatedRangeResponse(
         << "Content-Type: application/octet-stream\r\n"
         << "x-ms-version: 2020-10-02\r\n"
         << "Content-Length: " << send_len << "\r\n"
-        << "Content-Range: bytes 0-" << (send_len - 1)
-        << "/" << total << "\r\n"
+        << "Content-Range: bytes 0-" << (send_len - 1) << "/" << total << "\r\n"
         << "Connection: close\r\n\r\n";
 
     auto header = hdr.str();
@@ -173,10 +165,7 @@ SendTruncatedRangeResponse(
 }
 
 void
-SendRangeResponse(
-    int fd,
-    const std::vector<uint8_t>& payload,
-    size_t start) {
+SendRangeResponse(int fd, const std::vector<uint8_t>& payload, size_t start) {
     const size_t total = payload.size();
     const size_t len = total - start;
 
@@ -186,8 +175,8 @@ SendRangeResponse(
         << "Content-Type: application/octet-stream\r\n"
         << "x-ms-version: 2020-10-02\r\n"
         << "Content-Length: " << len << "\r\n"
-        << "Content-Range: bytes " << start << "-"
-        << (total - 1) << "/" << total << "\r\n"
+        << "Content-Range: bytes " << start << "-" << (total - 1) << "/"
+        << total << "\r\n"
         << "Connection: close\r\n\r\n";
 
     auto header = hdr.str();
@@ -201,8 +190,7 @@ SendRangeResponse(
 
 #if defined(__linux__) || defined(__APPLE__)
 
-TEST(AzureBlobChunkManagerTest,
-     GetObjectBufferSurvivesMidStreamRetry) {
+TEST(AzureBlobChunkManagerTest, GetObjectBufferSurvivesMidStreamRetry) {
     constexpr size_t kPayloadSize = 4096;
     constexpr size_t kTruncated = 512;
 
@@ -217,34 +205,22 @@ TEST(AzureBlobChunkManagerTest,
     ASSERT_GE(listen_fd, 0);
 
     int opt = 1;
-    setsockopt(
-        listen_fd,
-        SOL_SOCKET,
-        SO_REUSEADDR,
-        &opt,
-        sizeof(opt));
+    setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
 
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     addr.sin_port = 0;
 
-    ASSERT_EQ(
-        bind(
-            listen_fd,
-            reinterpret_cast<sockaddr*>(&addr),
-            sizeof(addr)),
-        0);
+    ASSERT_EQ(bind(listen_fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)),
+              0);
 
     ASSERT_EQ(listen(listen_fd, 2), 0);
 
     socklen_t addr_len = sizeof(addr);
 
     ASSERT_EQ(
-        getsockname(
-            listen_fd,
-            reinterpret_cast<sockaddr*>(&addr),
-            &addr_len),
+        getsockname(listen_fd, reinterpret_cast<sockaddr*>(&addr), &addr_len),
         0);
 
     const int port = ntohs(addr.sin_port);
@@ -270,13 +246,9 @@ TEST(AzureBlobChunkManagerTest,
             const int n = ++get_requests;
 
             if (n == 1) {
-                SendTruncatedRangeResponse(
-                    client, payload, kTruncated);
+                SendTruncatedRangeResponse(client, payload, kTruncated);
             } else {
-                SendRangeResponse(
-                    client,
-                    payload,
-                    ParseRangeStart(req));
+                SendRangeResponse(client, payload, ParseRangeStart(req));
             }
 
             close(client);
@@ -289,25 +261,17 @@ TEST(AzureBlobChunkManagerTest,
         "AccountName=devstoreaccount1;"
         "AccountKey=<AZURITE_ACCOUNT_KEY>;"
         "BlobEndpoint=http://127.0.0.1:" +
-        std::to_string(port) +
-        "/devstoreaccount1;";
+        std::to_string(port) + "/devstoreaccount1;";
 
     ScopedEnv env("AZURE_STORAGE_CONNECTION_STRING", conn);
 
     AzureBlobChunkManager mgr(
-        "devstoreaccount1",
-        "unused",
-        "core.windows.net",
-        60000,
-        false);
+        "devstoreaccount1", "unused", "core.windows.net", 60000, false);
 
     std::vector<uint8_t> buf(kPayloadSize);
 
-    const uint64_t read = mgr.GetObjectBuffer(
-        "container",
-        "blob.bin",
-        buf.data(),
-        kPayloadSize);
+    const uint64_t read =
+        mgr.GetObjectBuffer("container", "blob.bin", buf.data(), kPayloadSize);
 
     EXPECT_EQ(read, kPayloadSize);
     EXPECT_EQ(buf, payload);
@@ -320,4 +284,3 @@ TEST(AzureBlobChunkManagerTest,
 }
 
 #endif
-
