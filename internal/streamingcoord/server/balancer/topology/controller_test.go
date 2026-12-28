@@ -349,8 +349,12 @@ func TestRetrySyncBackoff(t *testing.T) {
 			<-c.RetryTimer()
 			require.Equal(t, time.Duration(ms)*time.Millisecond, time.Since(start))
 		}
-		for _, ms := range []int{100, 200, 400, 800, 1000, 1000} {
-			check(ms)
+		for _, interval := range []string{"0s", "-1s", "5s"} {
+			cfg.WALBalancerBackoffMaxInterval.SwapTempValue(interval)
+			topology.Revision++
+			for _, ms := range []int{100, 200, 400, 800, 1000, 1000} {
+				check(ms)
+			}
 		}
 		c.Request(live, nil)
 		timer := c.RetryTimer()

@@ -317,7 +317,7 @@ func (c *Controller) scheduleRetry(revision int64) {
 	maxInterval := cfg.WALBalancerBackoffMaxInterval.GetAsDurationByParse()
 	capDelay := min(time.Second, maxInterval)
 	if capDelay <= 0 {
-		capDelay = maxInterval
+		capDelay = time.Second
 	}
 	if c.retryDelay == 0 {
 		initial := cfg.WALBalancerBackoffInitialInterval.GetAsDurationByParse()
