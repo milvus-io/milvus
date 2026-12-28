@@ -120,6 +120,16 @@ class FileIoBackend final : public folly::IoUringBackend {
             throw NotAvailable("Cannot submit io_uring startup polls");
         }
     }
+
+    int
+    eb_event_base_loop(int flags) override {
+        const int result = IoUringBackend::eb_event_base_loop(flags);
+        // Folly 2026.04.20 can miss a short submit if its next syscall fails.
+        // With one submitter and no SQPOLL, the SQ head is authoritative.
+        if (waitingToSubmit_)
+            waitingToSubmit_ = io_uring_sq_ready(ioRingPtr());
+        return result;
+    }
 };
 
 // Each suspended frame owns exactly one completion. Restrict the interface
@@ -463,16 +473,6 @@ struct IoUringExecutor::Impl final : folly::EventBase::LoopCallback {
                 ++syncing;
             ++inflight;
             backend->submitNextLoop(*request);
-        }
-        // Folly's loop can lose the accepted count on a short submit followed
-        // by EAGAIN. submitOutstanding accounts for each syscall separately.
-        unsigned previous = kRingEntries + 1;
-        while (backend->isWaitingToSubmit()) {
-            backend->submitOutstanding();
-            const auto left = io_uring_sq_ready(backend->ioRingPtr());
-            if (!left || left >= previous)
-                break;
-            previous = left;
         }
     }
 };

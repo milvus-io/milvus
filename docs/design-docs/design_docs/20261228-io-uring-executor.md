@@ -72,10 +72,14 @@ weighted round in the meantime.
 ## Completion and failure
 
 The scheduler passes each admitted request to `IoUringBackend::submitNextLoop`.
-At the end of the batch, the scheduler calls `submitOutstanding()` so Folly
-accounts for partial submissions one system call at a time. When a retry
-makes no progress, control returns to the event loop. Each completion
-frees its slot before the caller resumes. Use a non-inline
+Folly prepares the batch, submits it and delivers the kernel results.
+In Folly 2026.04.20, a submission error after a short submit can leave
+the count of pending entries too high. The worker is the only submitter
+and kernel submission polling is disabled. At the end of each loop turn,
+the backend can therefore check any remaining count against the actual
+submission queue. This keeps shutdown from waiting for a duplicate completion.
+
+Each completion releases its slot before the caller resumes. Use a non-inline
 executor to run continuations off the ring thread. If an inline continuation
 waits synchronously for another result from the same ring, the thread
 cannot deliver that result.
