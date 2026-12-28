@@ -3182,13 +3182,40 @@ ChunkedSegmentSealedImpl::AttachLazyColumnGroup(
             return CreateColumnGroupTranslator(context, op_ctx);
         });
 
-    std::vector<std::pair<FieldId, std::shared_ptr<ColumnInterface>>> columns;
-    columns.reserve(milvus_field_ids.size());
+    BindLazyColumnGroup(lazy_group,
+                        milvus_field_ids,
+                        field_metas,
+                        segment_load_info.GetNumOfRows(),
+                        use_mmap,
+                        schema_snapshot,
+                        is_replace,
+                        committer);
 
-    for (const auto& field_id : milvus_field_ids) {
+    LOG_DEBUG(
+        "[StorageV3] attached lazy manifest task, segment {}, cg {}, fields "
+        "{}",
+        id_,
+        index,
+        FormatFieldIds(milvus_field_ids));
+}
+
+void
+ChunkedSegmentSealedImpl::BindLazyColumnGroup(
+    const std::shared_ptr<ChunkedColumnGroup>& group,
+    const std::vector<FieldId>& ids,
+    const std::unordered_map<FieldId, FieldMeta>& field_metas,
+    int64_t num_rows,
+    bool use_mmap,
+    const SealedFieldLayoutPtr& schema_snapshot,
+    bool is_replace,
+    StagedStateCommitter& committer) {
+    std::vector<std::pair<FieldId, std::shared_ptr<ColumnInterface>>> columns;
+    columns.reserve(ids.size());
+
+    for (const auto& field_id : ids) {
         const auto& field_meta = field_metas.at(field_id);
-        auto column = std::make_shared<ProxyChunkColumn>(
-            lazy_group, field_id, field_meta);
+        auto column =
+            std::make_shared<ProxyChunkColumn>(group, field_id, field_meta);
         columns.emplace_back(field_id, column);
     }
 
@@ -3214,15 +3241,8 @@ ChunkedSegmentSealedImpl::AttachLazyColumnGroup(
                 }
             }
 
-            update_row_count(target_runtime, segment_load_info.GetNumOfRows());
+            update_row_count(target_runtime, num_rows);
         });
-
-    LOG_DEBUG(
-        "[StorageV3] attached lazy manifest task, segment {}, cg {}, fields "
-        "{}",
-        id_,
-        index,
-        FormatFieldIds(milvus_field_ids));
 }
 
 void
@@ -3732,6 +3752,37 @@ PlanGroupChunkPacking(const std::vector<FieldId>& milvus_field_ids,
     return plan;
 }
 
+std::unique_ptr<storagev2translator::GroupChunkTranslator>
+MakeBinlogGroupTranslator(int64_t segment_id,
+                          const std::vector<FieldId>& ids,
+                          const std::unordered_map<FieldId, FieldMeta>& metas,
+                          FieldDataInfo group,
+                          milvus_storage::ArrowFileSystemPtr fs,
+                          std::vector<std::string> files,
+                          const FieldLoadPolicy& policy,
+                          proto::common::LoadPriority priority) {
+    auto packing = PlanGroupChunkPacking(
+        ids,
+        metas,
+        files,
+        fmt::format("seg_{}_cg_{}", segment_id, group.field_id));
+    return std::make_unique<storagev2translator::GroupChunkTranslator>(
+        segment_id,
+        GroupChunkType::DEFAULT,
+        metas,
+        std::move(group),
+        std::move(fs),
+        std::move(files),
+        std::move(packing.row_group_meta_list),
+        policy.enable_mmap,
+        policy.mmap_populate,
+        ids.size(),
+        priority,
+        policy.warmup_policy,
+        packing.force_one_row_group_per_cell,
+        std::move(packing.skip_metrics_by_field));
+}
+
 }  // namespace
 
 void
@@ -3798,31 +3849,49 @@ ChunkedSegmentSealedImpl::load_column_group_data_internal(
             mmap_dir_path);
 
         auto field_metas = schema_snapshot->get_field_metas(milvus_field_ids);
-        const auto& warmup_policy = policy.warmup_policy;
-
-        auto packing = PlanGroupChunkPacking(
-            milvus_field_ids,
-            field_metas,
-            insert_files,
-            fmt::format(
-                "seg_{}_cg_{}", get_segment_id(), column_group_id.get()));
-
-        auto translator =
-            std::make_unique<storagev2translator::GroupChunkTranslator>(
-                get_segment_id(),
-                GroupChunkType::DEFAULT,
-                field_metas,
-                column_group_info,
-                fs,
-                std::move(insert_files),
-                std::move(packing.row_group_meta_list),
-                policy.enable_mmap,
-                policy.mmap_populate,
+        if (policy.lazy_binlog) {
+            // Own the projection for this generation. Keep the files intact
+            // across failed first reads so the cache slot can be retried.
+            auto group = std::make_shared<ChunkedColumnGroup>(
+                num_rows,
                 milvus_field_ids.size(),
-                load_info.load_priority,
-                warmup_policy,
-                packing.force_one_row_group_per_cell,
-                std::move(packing.skip_metrics_by_field));
+                [segment_id = get_segment_id(),
+                 milvus_field_ids,
+                 field_metas,
+                 group_info = std::move(column_group_info),
+                 fs = std::move(fs),
+                 files = std::move(insert_files),
+                 policy,
+                 priority = load_info.load_priority](milvus::OpContext* ctx) {
+                    CheckCancellation(ctx, segment_id, "lazy binlog group");
+                    return MakeBinlogGroupTranslator(segment_id,
+                                                     milvus_field_ids,
+                                                     field_metas,
+                                                     group_info,
+                                                     fs,
+                                                     files,
+                                                     policy,
+                                                     priority);
+                });
+            BindLazyColumnGroup(group,
+                                milvus_field_ids,
+                                field_metas,
+                                num_rows,
+                                policy.enable_mmap,
+                                schema_snapshot,
+                                is_replace,
+                                committer);
+            continue;
+        }
+        auto translator =
+            MakeBinlogGroupTranslator(get_segment_id(),
+                                      milvus_field_ids,
+                                      field_metas,
+                                      std::move(column_group_info),
+                                      std::move(fs),
+                                      std::move(insert_files),
+                                      policy,
+                                      load_info.load_priority);
         auto chunked_column_group =
             std::make_shared<ChunkedColumnGroup>(std::move(translator), op_ctx);
 
@@ -4469,6 +4538,14 @@ ChunkedSegmentSealedImpl::EstimateFieldSize(FieldId field_id) const {
         check_decoded_size |= grouped;
         if (proxy && proxy->IsLazy() &&
             (!indirect || (proxy->IsMaterialized() && !grouped))) {
+            // DataByteSize opens a cold reader. Let the vector cache check
+            // reject a remote read before any footer I/O.
+            if (SegcoreConfig::default_config()
+                    .get_reject_remote_vector_output() &&
+                IsVectorDataType(field_meta.get_data_type()) &&
+                !proxy->IsMaterialized()) {
+                return {avg, true};
+            }
             const auto rows = proxy->NumRows();
             avg = rows == 0
                       ? 0
@@ -9799,8 +9876,7 @@ ChunkedSegmentSealedImpl::PrepareLoadActions(
                 // An interim index cannot supply a replacement for its own column.
                 const auto index = target_index(field);
                 if (index.ready) {
-                    return index.has_raw ||
-                           schema_snapshot->IsBM25FunctionOutput(field);
+                    return index.has_raw;
                 }
                 return !replace && existing.interim_raw_fields.contains(field);
             };
@@ -9808,14 +9884,20 @@ ChunkedSegmentSealedImpl::PrepareLoadActions(
                 std::all_of(ids.begin(), ids.end(), can_skip)) {
                 return true;
             }
+            // V1 creates the cache slot from binlog row counts. V2 also
+            // defers opening Parquet footers until the first physical read.
+            const bool lazy_bm25 = !prefer_field_data && ids.size() == 1 &&
+                                   segment_load_info.HasIndexedBM25Output(
+                                       ids.front(), schema_snapshot);
             const bool eager =
-                segment_load_info.GetStorageVersion() == STORAGE_V2 ||
-                schema_snapshot->ShouldLoadField(ids.front());
+                !lazy_bm25 &&
+                (segment_load_info.GetStorageVersion() == STORAGE_V2 ||
+                 schema_snapshot->ShouldLoadField(ids.front()));
             capture_pk(ids);
-            diff.binlog_policies.emplace(
-                ids,
-                PrepareFieldLoadPolicy(
-                    ids, segment_load_info, schema_snapshot, config, eager));
+            auto policy = PrepareFieldLoadPolicy(
+                ids, segment_load_info, schema_snapshot, config, eager);
+            policy.lazy_binlog = lazy_bm25;
+            diff.binlog_policies.emplace(ids, std::move(policy));
             return false;
         });
     };
@@ -10277,8 +10359,15 @@ ChunkedSegmentSealedImpl::PrepareColumnGroupPolicies(
                                                        vortex);
             policy.timestamp_warmup_policy =
                 WarmupPolicyToString(getCacheWarmupPolicy("", false, false));
+            // BM25 search never reads its stored TF column. Keep even the
+            // projected reader and its cache slot cold until a hit needs them.
+            const bool lazy_bm25 = !eager && ids.size() == 1 &&
+                                   segment_load_info.HasIndexedBM25Output(
+                                       ids.front(), schema_snapshot);
             const bool allow_proxy =
-                !vortex && segcore_config_.get_lazy_column_group_enabled() &&
+                !vortex &&
+                (lazy_bm25 ||
+                 segcore_config_.get_lazy_column_group_enabled()) &&
                 segment_load_info.GetStorageVersion() == STORAGE_V3 &&
                 segment_load_info.HasManifestPath();
             // External readers can stay cold without an internal lazy proxy.

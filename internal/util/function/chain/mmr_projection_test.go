@@ -236,8 +236,7 @@ func TestMMRProjectionMultipleFields(t *testing.T) {
 		{"fixed cost rejected before read", 0, 7, 3, nil, nil, nil, "maxSimilarityOps"},
 		{"combined cost exceeds budget", 0, 19, 3, []int64{104, 102}, both, nil, "maxSimilarityOps"},
 		{"first row reads only sparse", 0, 20, 1, []int64{104}, sparseOnly, []int64{2, 4, 6}, ""},
-		{"pure relevance reads only sparse", 1, 20, 3, []int64{104}, sparseOnly, []int64{2, 3, 1, 4, 6, 5}, ""},
-		{"pure relevance over budget", 1, 19, 3, []int64{104}, sparseOnly, nil, "maxSimilarityOps"},
+		{"pure relevance needs no vectors or comparisons", 1, 1, 3, nil, nil, []int64{2, 3, 1, 4, 6, 5}, ""},
 		{"missing second field releases first", 0, 20, 3, []int64{104, 102}, sparseOnly, nil, "missing or invalid projected field"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

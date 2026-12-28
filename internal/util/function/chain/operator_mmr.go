@@ -219,6 +219,11 @@ func (o *MMROp) Execute(ctx *types.FuncContext, input *DataFrame) (*OperatorResu
 	if err := o.resolveColumns(input, &cols); err != nil {
 		return nil, err
 	}
+	if o.cfg.Lambda == 1 {
+		// Every page follows the upstream scores. Keep field validation,
+		// then rank the window without fetching vectors or charging pairs.
+		cols = mmrColumns{}
+	}
 
 	budget := o.similarityBudget()
 	windows := make([][]int, input.NumChunks())
@@ -246,7 +251,7 @@ func (o *MMROp) Execute(ctx *types.FuncContext, input *DataFrame) (*OperatorResu
 		}
 		windows[i] = o.window(chunk)
 	}
-	if o.projection != nil {
+	if o.projection != nil && len(cols.fields) > 0 {
 		// A later column can fail import after earlier columns succeeded.
 		defer func() {
 			for i := range cols.fields {
@@ -414,7 +419,7 @@ func (o *MMROp) selectWindow(
 		return nil, err
 	}
 	k := o.prefixSize(len(window))
-	compare := k > 1 && o.cfg.Lambda != 1
+	compare := k > 1 && len(cols.fields) > 0
 	if len(window) <= 1 || (!compare && !cols.variableCost) {
 		return window[:k], nil
 	}

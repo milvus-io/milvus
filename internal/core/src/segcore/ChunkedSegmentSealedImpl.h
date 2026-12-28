@@ -1765,6 +1765,17 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
         bool is_replace,
         StagedStateCommitter& committer);
 
+    void
+    BindLazyColumnGroup(
+        const std::shared_ptr<ChunkedColumnGroup>& group,
+        const std::vector<FieldId>& ids,
+        const std::unordered_map<FieldId, FieldMeta>& field_metas,
+        int64_t num_rows,
+        bool use_mmap,
+        const SealedFieldLayoutPtr& schema_snapshot,
+        bool is_replace,
+        StagedStateCommitter& committer);
+
     bool
     IsIndexRefineEnabledLocked(
         milvus::OpContext* op_ctx,

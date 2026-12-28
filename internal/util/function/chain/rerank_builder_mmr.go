@@ -25,6 +25,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/function/chain/types"
 	"github.com/milvus-io/milvus/internal/util/function/rerank"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/metric"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
@@ -126,12 +127,17 @@ func buildMMRRerankChain(
 	return appendRounding(fc, searchParams)
 }
 
-// ResolveMMRSimilarity is shared by FunctionScore and FunctionChains. A
-// matching search metric or explicit override avoids an index metadata RPC.
+// ResolveMMRSimilarity is shared by FunctionScore and FunctionChains. Only
+// fields without a local default or override need index metadata.
 func (p *SearchParams) ResolveMMRSimilarity(schema *schemapb.CollectionSchema, metrics []string, name, similarity string) (string, error) {
 	field, err := mmrVectorFieldSchema(schema, name)
 	if err != nil {
 		return "", err
+	}
+	// BM25 scores query-document relevance. Compare two documents using
+	// their stored term frequencies, even if this field was not an ANN route.
+	if similarity == "" && typeutil.IsBM25FunctionOutputField(field, schema) {
+		return metric.COSINE, nil
 	}
 	if similarity == "" {
 		for i, ann := range p.AnnsFields {
@@ -206,14 +212,16 @@ func NewMMROpFromReprWithContext(repr *OperatorRepr, buildCtx types.FunctionBuil
 				return nil, merr.WrapErrParameterInvalidMsg("mmr: cannot infer similarity for input field %q", field.Name)
 			}
 			field.Similarity = search.MetricTypes[0]
+			if field.Similarity == metric.BM25 {
+				field.Similarity = metric.COSINE
+			}
 		}
 	}
 	return newMMROp(cfg)
 }
 
 // mmrVectorFieldSchema resolves the MMR vector field, including struct-array
-// vector sub-fields. Retrievability is checked when the request input plan is
-// built (ValidateMMRInputField).
+// vector sub-fields.
 func mmrVectorFieldSchema(collSchema *schemapb.CollectionSchema, name string) (*schemapb.FieldSchema, error) {
 	field := typeutil.GetFieldByName(collSchema, name)
 	if field == nil {

@@ -98,7 +98,7 @@ func (o *MMROp) readWindow(ctx *types.FuncContext, input *DataFrame, windows [][
 			continue
 		}
 		batch := &full
-		if hasFixed && (o.cfg.Lambda == 1 || o.prefixSize(len(window)) <= 1) {
+		if hasFixed && o.prefixSize(len(window)) <= 1 {
 			if !cols.variableCost {
 				continue
 			}

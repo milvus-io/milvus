@@ -880,7 +880,7 @@ TEST_F(SegmentResourceEstimatorTest, CapturedManifestStatsAreNotLoadPaths) {
 }
 
 TEST_F(SegmentResourceEstimatorTest,
-       BM25SkippingOnlyAppliesToStatelessEstimates) {
+       BM25EstimatesEventualTFResidencyAndDeferredLoadSeparately) {
     cachinglayer::LoadAdmissionController::GetInstance().SetCapacitySlots(1);
     for (const bool function_output : {false, true}) {
         for (const bool prefer_raw : {false, true}) {
@@ -915,8 +915,7 @@ TEST_F(SegmentResourceEstimatorTest,
             const auto index_only =
                 EstimateSegmentResources(request)[0].final_memory_bytes;
             *input->add_fields() = binlog;
-            const auto expected =
-                index_only + ((function_output && !prefer_raw) ? 0 : 4096);
+            const auto expected = index_only + 4096;
             EXPECT_EQ(EstimateSegmentResources(request)[0].final_memory_bytes,
                       expected);
 
@@ -944,6 +943,43 @@ TEST_F(SegmentResourceEstimatorTest,
             EXPECT_EQ(plan.profile.added_usage.memory_bytes, 4096);
             EXPECT_EQ(plan.profile.private_overhead.memory_bytes, offsets);
             EXPECT_EQ(plan.profile.shared_overhead.memory_bytes, 4096);
+
+            if (!function_output || prefer_raw) {
+                continue;
+            }
+            diff.binlog_policies[{FieldId(100)}].lazy_binlog = true;
+            for (const int version : {1, 2}) {
+                input->set_storage_version(version);
+                auto cold = diff;
+                for (const bool replace : {false, true}) {
+                    if (replace) {
+                        cold.binlogs_to_replace.swap(cold.binlogs_to_load);
+                    }
+                    const auto lazy =
+                        EstimateFixtureDiff(request, target, cold, layout);
+                    const auto metadata = lazy.profile.added_usage.memory_bytes;
+                    EXPECT_GT(metadata, 0);
+                    EXPECT_EQ(lazy.non_evictable.memory_bytes, metadata);
+                    EXPECT_EQ(lazy.profile.shared_overhead.memory_bytes, 0);
+                    EXPECT_EQ(lazy.profile.private_overhead.memory_bytes, 0);
+                    auto large = cold;
+                    auto& projections = replace ? large.binlogs_to_replace
+                                                : large.binlogs_to_load;
+                    projections.front()
+                        .second.mutable_binlogs(0)
+                        ->set_memory_size(1LL << 30);
+                    EXPECT_EQ(
+                        EstimateFixtureDiff(request, target, large, layout)
+                            .profile.added_usage.memory_bytes,
+                        metadata);
+                    projections.front().second.add_binlogs()->CopyFrom(
+                        binlog.binlogs(0));
+                    EXPECT_GT(
+                        EstimateFixtureDiff(request, target, large, layout)
+                            .profile.added_usage.memory_bytes,
+                        metadata);
+                }
+            }
         }
     }
 }

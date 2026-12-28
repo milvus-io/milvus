@@ -108,6 +108,8 @@ func TestManifestScalarRawIndexEstimates(t *testing.T) {
 	}
 }
 
+// The final residency estimate includes TF rows that may be cached on demand.
+// This is separate from the cost of loading the cold projection on QueryNode.
 func TestBM25RawGroupEstimates(t *testing.T) {
 	paramtable.Init()
 	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
@@ -125,16 +127,15 @@ func TestBM25RawGroupEstimates(t *testing.T) {
 		groupID  int64
 		children []int64
 		prefer   bool
-		wantDisk uint64
 	}{
-		{"no index", "", false, 101, nil, false, rawBytes},
-		{"unbuilt BM25", metric.BM25, false, 101, nil, false, rawBytes},
-		{"indexed BM25", metric.BM25, true, 101, nil, false, 0},
-		{"different group ID", metric.BM25, true, 7, []int64{101}, false, 0},
-		{"mixed group", metric.BM25, true, 101, []int64{101, 100}, false, rawBytes},
-		{"prefer raw", metric.BM25, true, 101, nil, true, rawBytes},
-		{"sparse IP", metric.IP, true, 102, nil, false, rawBytes},
-		{"ordinary sparse with BM25 metric", metric.BM25, true, 102, nil, false, rawBytes},
+		{"no index", "", false, 101, nil, false},
+		{"unbuilt BM25", metric.BM25, false, 101, nil, false},
+		{"indexed BM25", metric.BM25, true, 101, nil, false},
+		{"different group ID", metric.BM25, true, 7, []int64{101}, false},
+		{"mixed group", metric.BM25, true, 101, []int64{101, 100}, false},
+		{"prefer raw", metric.BM25, true, 101, nil, true},
+		{"sparse IP", metric.IP, true, 102, nil, false},
+		{"ordinary sparse with BM25 metric", metric.BM25, true, 102, nil, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			info := &querypb.SegmentLoadInfo{SegmentID: 1, NumOfRows: 10}
@@ -166,7 +167,7 @@ func TestBM25RawGroupEstimates(t *testing.T) {
 				Binlogs:     []*datapb.Binlog{{MemorySize: rawBytes, EntriesNum: 10}},
 			}}
 			final := estimate()
-			require.Equal(t, indexFinal+tc.wantDisk, final)
+			require.Equal(t, indexFinal+rawBytes, final)
 		})
 	}
 }

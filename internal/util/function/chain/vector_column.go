@@ -44,16 +44,16 @@ import (
 // The proxy runs rerank chains with column pruning, so the column is dropped
 // after its last reader and never exported.
 
-// ValidateMMRInputField rejects fields that MMR cannot read: non-vector
-// fields, and fields whose raw data cannot be retrieved (BM25 function
-// outputs), since MMR fetches the stored vectors of its candidates.
+// ValidateMMRInputField checks the internal projection. A BM25 output is a
+// stored term-frequency vector even though it is excluded from output_fields.
 func ValidateMMRInputField(schemaHelper *typeutil.SchemaHelper, field *schemapb.FieldSchema) error {
 	if !typeutil.IsVectorType(field.GetDataType()) {
 		return merr.WrapErrParameterInvalidMsg("mmr: input field %q is not a vector field", field.GetName())
 	}
-	if !schemaHelper.CanRetrieveRawFieldData(field) {
-		return merr.WrapErrParameterInvalidMsg(
-			"mmr: the vectors of input field %q cannot be retrieved (BM25 function output); use a dense vector field", field.GetName())
+	if field.GetIsFunctionOutput() {
+		if _, err := schemaHelper.GetFunctionByOutputField(field); err != nil {
+			return merr.Wrapf(err, "mmr: resolving producer of field %q", field.GetName())
+		}
 	}
 	return nil
 }

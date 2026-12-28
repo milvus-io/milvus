@@ -30,6 +30,8 @@ struct FieldLoadPolicy {
     std::string mmap_dir_path;
     std::string warmup_policy;
     std::string timestamp_warmup_policy;
+    // Binlog payload stays cold. V2 also defers reader creation.
+    bool lazy_binlog{false};
 };
 
 // NOTE: field_id can be system field

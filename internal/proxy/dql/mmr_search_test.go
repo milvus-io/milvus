@@ -674,27 +674,47 @@ func TestHybridMMRMultiFieldProjection(t *testing.T) {
 	fields = append(fields, mmrSparseField(a, b, a, b, a, b))
 
 	for _, tc := range []struct {
-		name     string
-		useChain bool
-		weights  []int64
-		readIDs  []int64
-		winners  []int64
+		name         string
+		useChain     bool
+		sparseMetric string
+		weights      []int64
+		readIDs      []int64
+		winners      []int64
 	}{
-		{"function score", false, []int64{9, 1}, []int64{103, 101}, []int64{0, 1, 3, 4}},
-		{"function chain", true, []int64{9, 1}, []int64{103, 101}, []int64{0, 1, 3, 4}},
-		{"equal weights", false, nil, []int64{103, 101}, []int64{0, 2, 3, 5}},
-		{"chain equal weights", true, nil, []int64{103, 101}, []int64{0, 2, 3, 5}},
-		{"skip zero weight", true, []int64{0, 1}, []int64{101}, []int64{0, 2, 3, 5}},
+		{"function score", false, metric.IP, []int64{9, 1}, []int64{103, 101}, []int64{0, 1, 3, 4}},
+		{"function chain", true, metric.IP, []int64{9, 1}, []int64{103, 101}, []int64{0, 1, 3, 4}},
+		{"equal weights", false, metric.IP, nil, []int64{103, 101}, []int64{0, 2, 3, 5}},
+		{"chain equal weights", true, metric.IP, nil, []int64{103, 101}, []int64{0, 2, 3, 5}},
+		{"skip zero weight", true, metric.IP, []int64{0, 1}, []int64{101}, []int64{0, 2, 3, 5}},
+		{"BM25 function score", false, metric.BM25, []int64{9, 1}, []int64{103, 101}, []int64{0, 1, 3, 4}},
+		{"BM25 function chain", true, metric.BM25, []int64{9, 1}, []int64{103, 101}, []int64{0, 1, 3, 4}},
+		{"BM25 zero weight", false, metric.BM25, []int64{0, 1}, []int64{101}, []int64{0, 2, 3, 5}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			req := hybridMMRPageRequest(t, 0, tc.useChain)
 			req.OutputFields = []string{"tag"}
+			schema := mmrMultiFieldSchema()
+			if tc.sparseMetric == metric.BM25 {
+				schema.Fields[3].IsFunctionOutput = true
+				schema.Fields = append(schema.Fields, &schemapb.FieldSchema{
+					FieldID: 104, Name: "text", DataType: schemapb.DataType_VarChar,
+					TypeParams: []*commonpb.KeyValuePair{{Key: "enable_analyzer", Value: "true"}},
+				})
+				schema.Functions = []*schemapb.FunctionSchema{{
+					Name: "lexical", Type: schemapb.FunctionType_BM25,
+					InputFieldIds: []int64{104}, InputFieldNames: []string{"text"},
+					OutputFieldIds: []int64{103}, OutputFieldNames: []string{"sparse"},
+				}}
+			}
 			for i, sub := range req.Requests {
 				value := &commonpb.PlaceholderValue{Tag: "$0", Type: commonpb.PlaceholderType_FloatVector, Values: [][]byte{make([]byte, 8), make([]byte, 8)}}
 				if i == 1 {
 					value.Type, value.Values = commonpb.PlaceholderType_SparseFloatVector, [][]byte{a, b}
+					if tc.sparseMetric == metric.BM25 {
+						value.Type, value.Values = commonpb.PlaceholderType_VarChar, [][]byte{[]byte("ruby"), []byte("jade")}
+					}
 					sub.SearchParams = []*commonpb.KeyValuePair{
-						{Key: AnnsFieldKey, Value: "sparse"}, {Key: common.MetricTypeKey, Value: metric.IP},
+						{Key: AnnsFieldKey, Value: "sparse"}, {Key: common.MetricTypeKey, Value: tc.sparseMetric},
 					}
 				}
 				payload, err := proto.Marshal(&commonpb.PlaceholderGroup{Placeholders: []*commonpb.PlaceholderValue{value}})
@@ -719,7 +739,7 @@ func TestHybridMMRMultiFieldProjection(t *testing.T) {
 					mmr.Params = append(mmr.Params, &commonpb.KeyValuePair{Key: "weights", Value: fmt.Sprintf("[%d,%d]", tc.weights[0], tc.weights[1])})
 				}
 			}
-			task, err := planHybridMMR(req, mmrMultiFieldSchema(), 2)
+			task, err := planHybridMMR(req, schema, 2)
 			require.NoError(t, err)
 			task.translatedOutputFields, task.userOutputFields = req.OutputFields, req.OutputFields
 			task.OutputFieldsId = []int64{102}
@@ -738,7 +758,7 @@ func TestHybridMMRMultiFieldProjection(t *testing.T) {
 					},
 				},
 				{
-					ReqIndex: 1, MetricType: metric.IP, NumQueries: 2, TopK: 4, HitLocations: mmrLocations(0, 1, 2, 3, 4, 5),
+					ReqIndex: 1, MetricType: tc.sparseMetric, NumQueries: 2, TopK: 4, HitLocations: mmrLocations(0, 1, 2, 3, 4, 5),
 					ResultData: &schemapb.SearchResultData{
 						NumQueries: 2, TopK: 4, Topks: []int64{3, 3}, Ids: testSearchResultIDs(5, 6, 7, 5, 8, 9), Scores: []float32{1, .9, .8, 1, .9, .8},
 					},
@@ -798,14 +818,33 @@ func TestMMRInputFields(t *testing.T) {
 	_, err := newRerankMeta(mustNewSchemaInfo(schema), withInput("text"))
 	require.ErrorContains(t, err, "not a vector field")
 
-	// BM25 outputs cannot be read back, so MMR rejects them before searching.
-	_, err = newRerankMeta(mustNewSchemaInfo(schema), withInput("sparse"))
-	assert.ErrorContains(t, err, "BM25")
+	// The TF column is a private MMR dependency, never a public output.
+	info := mustNewSchemaInfo(schema)
+	score := withDefaultMMRInput(mmrFunctionScore(), schema, 102)
+	bm25Meta, err := newRerankMeta(info, score)
+	require.NoError(t, err)
+	require.Equal(t, []int64{102}, bm25Meta.GetInputFieldIDs())
+	require.Empty(t, queryNodeRerankFields(bm25Meta))
+	_, _, _, _, _, err = translateOutputFields([]string{"sparse"}, info, false)
+	require.ErrorContains(t, err, "not allowed to retrieve raw data")
+	outputs, _, _, _, _, err := translateOutputFields([]string{"*"}, info, false)
+	require.NoError(t, err)
+	require.NotContains(t, outputs, "sparse")
+
+	mixed := []string{"chunks[emb]", "sparse"}
+	fs, err := newRerankMeta(info, withInput(mixed...))
+	require.NoError(t, err)
+	fc := l2FunctionChain(&schemapb.FunctionChainOp{Op: "mmr", Inputs: mixed})
+	l2, err := newFunctionChainRerankMeta([]*schemapb.FunctionChain{fc}, info)
+	require.NoError(t, err)
+	for _, m := range []rerankMeta{fs, l2} {
+		require.Equal(t, []int64{201, 102}, m.GetInputFieldIDs())
+		require.Empty(t, queryNodeRerankFields(m))
+	}
 
 	for _, tc := range []struct{ second, reason string }{
 		{"chunks[emb]", "duplicate vector input field"},
 		{"text", "not a vector field"},
-		{"sparse", "BM25"},
 	} {
 		fields := []string{"chunks[emb]", tc.second}
 		_, err = newRerankMeta(mustNewSchemaInfo(schema), withInput(fields...))

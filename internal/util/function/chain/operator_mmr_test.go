@@ -970,13 +970,59 @@ func TestValidateMMRInputField(t *testing.T) {
 	helper, err := typeutil.CreateSchemaHelper(schema)
 	require.NoError(t, err)
 	assert.NoError(t, ValidateMMRInputField(helper, schema.Fields[3]))
-	assert.ErrorContains(t, ValidateMMRInputField(helper, schema.Fields[2]), "BM25")
+	assert.NoError(t, ValidateMMRInputField(helper, schema.Fields[2]))
+	assert.False(t, helper.CanRetrieveRawFieldData(schema.Fields[2]))
+	assert.ErrorContains(t, ValidateMMRInputField(helper, &schemapb.FieldSchema{
+		FieldID: 104, Name: "orphan", DataType: schemapb.DataType_SparseFloatVector, IsFunctionOutput: true,
+	}), "orphan")
 	assert.ErrorContains(t, ValidateMMRInputField(helper, schema.Fields[1]), "not a vector")
 
-	// FunctionChains reject a BM25 output as mmr input when the plan is compiled.
 	repr := &ChainRepr{Operators: []OperatorRepr{{Type: types.OpTypeMMR, Inputs: []string{"sparse"}}}}
-	_, err = CompileDataFrameInputPlan(repr, schema)
-	assert.ErrorContains(t, err, "BM25")
+	plan, err := CompileDataFrameInputPlan(repr, schema)
+	require.NoError(t, err)
+	require.Equal(t, []int64{102}, plan.PhysicalFieldIDs())
+	require.Same(t, schema.Fields[2], plan.Inputs[0].VectorField)
+}
+
+func TestMMRBM25Similarity(t *testing.T) {
+	paramtable.Init()
+	schema := mmrCollSchema()
+	schema.Fields = append(schema.Fields, &schemapb.FieldSchema{
+		FieldID: 104, Name: "terms", DataType: schemapb.DataType_SparseFloatVector, IsFunctionOutput: true,
+	})
+	schema.Functions = []*schemapb.FunctionSchema{{
+		Type: schemapb.FunctionType_BM25, OutputFieldIds: []int64{104}, OutputFieldNames: []string{"terms"},
+	}}
+	// Even without a matching route or a route metric, the document
+	// comparison can be resolved without an index metadata request.
+	params := mmrSearchParams(2, 0)
+	for _, metrics := range [][]string{{"COSINE"}, {""}} {
+		got, err := params.ResolveMMRSimilarity(schema, metrics, "terms", "")
+		require.NoError(t, err)
+		require.Equal(t, "COSINE", got)
+	}
+	params.AnnsFields = []string{"terms"}
+	for _, tc := range []struct{ override, expected string }{
+		{"", "COSINE"}, {"COSINE", "COSINE"}, {"IP", "IP"},
+	} {
+		fs := &schemapb.FunctionScore{Functions: []*schemapb.FunctionSchema{
+			mmrFunction(map[string]string{"similarity": tc.override}, "terms"),
+		}}
+		fc, err := BuildRerankChain(schema, fs, []string{"BM25"}, params, memory.DefaultAllocator)
+		require.NoError(t, err)
+		cfg := fc.operators[0].(*MMROp).Config()
+		require.Equal(t, "BM25", cfg.RelevanceMetric)
+		require.Equal(t, tc.expected, cfg.Fields[0].Similarity)
+	}
+	_, err := params.ResolveMMRSimilarity(schema, []string{"BM25"}, "terms", "BM25")
+	require.ErrorContains(t, err, "not supported")
+
+	// A standalone L2 chain can infer its single route without the Proxy.
+	op, err := NewMMROpFromReprWithContext(&OperatorRepr{Type: types.OpTypeMMR, Inputs: []string{"terms"}}, types.FunctionBuildContext{
+		Search: &types.SearchRuntimeInfo{MetricTypes: []string{"BM25"}},
+	})
+	require.NoError(t, err)
+	require.Equal(t, "COSINE", op.(*MMROp).Config().Fields[0].Similarity)
 }
 
 func TestMMRCandidateSizeDefaults(t *testing.T) {

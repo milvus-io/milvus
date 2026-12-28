@@ -16,6 +16,7 @@
 
 #include <arrow/api.h>
 #include <arrow/c/abi.h>
+#include <arrow/c/bridge.h>
 #include <arrow/array/array_base.h>
 #include <arrow/array/builder_binary.h>
 #include <arrow/array/builder_primitive.h>
@@ -114,6 +115,7 @@
 #include "segcore/storagev2translator/SystemIndexTranslator.h"
 #include "segcore/storagev1translator/ChunkTranslator.h"
 #include "storage/FileManager.h"
+#include "storage/RemoteChunkManagerSingleton.h"
 #include "storage/Types.h"
 #include "storage/Util.h"
 #include "storage/loon_ffi/property_singleton.h"
@@ -124,6 +126,7 @@
 #include "test_utils/ManifestTestUtil.h"
 #include "test_utils/cachinglayer_test_utils.h"
 #include "test_utils/skip_metrics_test_utils.h"
+#include "test_utils/storage_test_utils.h"
 
 using namespace milvus;
 using namespace milvus::segcore;
@@ -4187,33 +4190,170 @@ TEST_P(TestChunkSegmentStorageV2,
     ASSERT_EQ(RowCount() - threshold.int64_val(), final.count());
 }
 
-TEST_P(TestChunkSegmentStorageV2, IndexedBM25SkipsSeparateRawGroup) {
-    auto& config = SegcoreConfig::default_config();
-    auto lazy = config.get_lazy_index_slot_enabled();
-    auto prefer = config.get_prefer_field_data_when_index_has_raw_data();
-    auto restore = folly::makeGuard([&] {
-        config.set_lazy_index_slot_enabled(lazy);
-        config.set_prefer_field_data_when_index_has_raw_data(prefer);
-    });
-    config.set_lazy_index_slot_enabled(true);
-    config.set_prefer_field_data_when_index_has_raw_data(false);
+namespace {
 
-    auto schema_proto = schema_->ToProto();
+SchemaPtr
+BM25TestSchema(const SchemaPtr& base, FieldId id, bool mmap = false) {
+    auto schema_proto = base->ToProto();
     for (auto& field : *schema_proto.mutable_fields()) {
         if (field.fieldid() == TimestampFieldID.get()) {
             field.set_name("Timestamp");
         }
     }
     auto* sparse = schema_proto.add_fields();
-    const FieldId id(200);
     sparse->set_fieldid(id.get());
     sparse->set_name("sparse");
     sparse->set_data_type(proto::schema::SparseFloatVector);
     sparse->set_is_function_output(true);
+    auto* setting = sparse->add_type_params();
+    setting->set_key(MMAP_ENABLED_KEY);
+    setting->set_value(mmap ? "true" : "false");
     auto* function = schema_proto.add_functions();
     function->set_type(proto::schema::BM25);
     function->add_output_field_ids(id.get());
-    auto schema = Schema::ParseFrom(schema_proto);
+    AddWarmupProperty(schema_proto, "warmup.vectorField", "sync");
+    return Schema::ParseFrom(schema_proto);
+}
+
+void
+AddUnpinnedBM25Index(proto::segcore::SegmentLoadInfo& target, FieldId id) {
+    auto* index = target.add_index_infos();
+    index->set_fieldid(id.get());
+    index->set_indexid(8001);
+    index->add_index_file_paths("/unpinned-sparse-index");
+    for (const auto& [key, value] :
+         std::map<std::string, std::string>{{"index_type", "SPARSE_WAND"},
+                                            {"metric_type", "BM25"},
+                                            {"warmup", "disable"},
+                                            {milvus::LOAD_PRIORITY, "HIGH"}}) {
+        auto* param = index->add_index_params();
+        param->set_key(key);
+        param->set_value(value);
+    }
+}
+
+// A dummy persisted index must stay unopened throughout the TF projection.
+class BM25ReadGuard {
+ public:
+    BM25ReadGuard()
+        : config_(SegcoreConfig::default_config()),
+          lazy_(config_.get_lazy_index_slot_enabled()),
+          prefer_(config_.get_prefer_field_data_when_index_has_raw_data()),
+          reject_(config_.get_reject_remote_vector_output()) {
+        config_.set_lazy_index_slot_enabled(true);
+        config_.set_prefer_field_data_when_index_has_raw_data(false);
+        config_.set_reject_remote_vector_output(false);
+    }
+    ~BM25ReadGuard() {
+        config_.set_lazy_index_slot_enabled(lazy_);
+        config_.set_prefer_field_data_when_index_has_raw_data(prefer_);
+        config_.set_reject_remote_vector_output(reject_);
+    }
+
+ private:
+    SegcoreConfig& config_;
+    bool lazy_;
+    bool prefer_;
+    bool reject_;
+};
+
+}  // namespace
+
+TEST_P(TestLazyManifest, IndexedBM25ReadsLegacyBinlogOnlyOnDemand) {
+    BM25ReadGuard guard;
+    const FieldId id(200);
+    const auto schema = BM25TestSchema(schema_, id, true);
+    constexpr int64_t kRows = 32;
+    const auto dataset = DataGen(schema, kRows, 42);
+    const auto expected = dataset.get_col(id);
+    auto cm = milvus::storage::RemoteChunkManagerSingleton::GetInstance()
+                  .GetRemoteChunkManager();
+    const auto prefix =
+        TestRemotePath +
+        boost::filesystem::unique_path("bm25_v1_%%%%-%%%%-%%%%-%%%%").string() +
+        "/";
+    const auto files =
+        PrepareInsertBinlog(1, 1, 8330, dataset, cm, "", {}, prefix);
+    auto remove_files = folly::makeGuard([&] {
+        for (const auto& [field_id, info] : files.field_infos) {
+            cm->Remove(info.insert_files.front());
+        }
+    });
+    proto::segcore::SegmentLoadInfo target;
+    target.set_segmentid(8330);
+    target.set_num_of_rows(kRows);
+    target.set_storageversion(1);
+    for (const auto& [field_id, info] : files.field_infos) {
+        auto* group = target.add_binlog_paths();
+        group->set_fieldid(field_id);
+        auto* log = group->add_binlogs();
+        log->set_log_path(info.insert_files.front());
+        log->set_entries_num(kRows);
+        log->set_memory_size(info.memory_sizes.front());
+    }
+    AddUnpinnedBM25Index(target, id);
+    auto seg = CreateSegmentByLoadInfo(target, schema, false);
+    auto* sealed = static_cast<ChunkedSegmentSealedImpl*>(seg.get());
+    ASSERT_TRUE(sealed->HasIndex(id));
+    auto state = sealed->TestGetPublishedStateSnapshot();
+    ASSERT_TRUE(state->runtime->mmap_field_ids.contains(id));
+    auto column = state->runtime->GetChunkColumn(id);
+    const int64_t offsets[] = {9, 3, 9};
+    EXPECT_FALSE(column->CellsLoaded(offsets, 3));
+    milvus::OpContext ctx;
+    auto result = sealed->bulk_subscript(&ctx, id, offsets, 3);
+    const auto& rows = result->vectors().sparse_float_vector();
+    ASSERT_EQ(rows.contents_size(), 3);
+    for (int i = 0; i < 3; ++i) {
+        EXPECT_EQ(
+            rows.contents(i),
+            expected->vectors().sparse_float_vector().contents(offsets[i]));
+    }
+
+    // A query can still hold the old mmap while a new generation of the
+    // same segment, field and chunk is loaded from a replacement binlog.
+    auto pinned = column->GetChunk(&ctx, 0);
+    ASSERT_NE(pinned.get(), nullptr);
+    const auto replacement = DataGen(schema, kRows, 43);
+    std::vector<int64_t> excluded;
+    for (const auto& [fid, _] : files.field_infos) {
+        if (fid != id.get()) {
+            excluded.push_back(fid);
+        }
+    }
+    const auto updated = PrepareInsertBinlog(
+        1, 1, 8330, replacement, cm, "", excluded, prefix + "next/");
+    const auto& next = updated.field_infos.at(id.get());
+    auto remove_next =
+        folly::makeGuard([&] { cm->Remove(next.insert_files.front()); });
+    for (auto& group : *target.mutable_binlog_paths()) {
+        if (group.fieldid() == id.get()) {
+            auto* binlog = group.mutable_binlogs(0);
+            binlog->set_log_path(next.insert_files.front());
+            binlog->set_memory_size(next.memory_sizes.front());
+        }
+    }
+    sealed->Reopen(&ctx, target);
+    auto current = sealed->bulk_subscript(&ctx, id, offsets, 3);
+    const auto newer = replacement.get_col(id);
+    EXPECT_EQ(current->vectors().sparse_float_vector().contents(0),
+              newer->vectors().sparse_float_vector().contents(offsets[0]));
+    auto original =
+        sealed->bulk_subscript_from_state(state, &ctx, id, offsets, 3);
+    EXPECT_EQ(original->vectors().sparse_float_vector().contents(0),
+              rows.contents(0));
+}
+
+TEST_P(TestChunkSegmentStorageV2,
+       IndexedBM25DefersRawGroupAndRetriesFirstRead) {
+    BM25ReadGuard guard;
+    const FieldId id(200);
+    auto schema = BM25TestSchema(schema_, id);
+    const auto dir = UniqueManifestTestPath("bm25_lazy_binlog");
+    auto fs = GetDefaultArrowFileSystem();
+    StorageV2TempDirGuard dir_guard(fs, dir);
+    ASSERT_TRUE(fs->CreateDir(dir).ok());
+    const auto path = dir + "/200.parquet";
     proto::segcore::SegmentLoadInfo target;
     target.set_segmentid(100);
     target.set_num_of_rows(RowCount());
@@ -4237,28 +4377,207 @@ TEST_P(TestChunkSegmentStorageV2, IndexedBM25SkipsSeparateRawGroup) {
     group->set_fieldid(id.get());
     group->add_child_fields(id.get());
     auto* log = group->add_binlogs();
-    log->set_log_path("/missing-bm25-raw.parquet");
+    log->set_log_path(path);
     log->set_entries_num(RowCount());
-    auto* index = target.add_index_infos();
-    index->set_fieldid(id.get());
-    index->set_indexid(8001);
-    index->add_index_file_paths("/unpinned-sparse-index");
-    for (const auto& [key, value] :
-         std::map<std::string, std::string>{{"index_type", "SPARSE_WAND"},
-                                            {"metric_type", "BM25"},
-                                            {"warmup", "disable"},
-                                            {milvus::LOAD_PRIORITY, "HIGH"}}) {
-        auto* param = index->add_index_params();
-        param->set_key(key);
-        param->set_value(value);
-    }
-
+    AddUnpinnedBM25Index(target, id);
     auto seg = CreateSegmentByLoadInfo(target, schema, true);
     auto* sealed = static_cast<ChunkedSegmentSealedImpl*>(seg.get());
     EXPECT_TRUE(sealed->HasIndex(id));
     EXPECT_FALSE(sealed->IndexHasRawData(id));
-    EXPECT_FALSE(sealed->HasFieldData(id));
+    EXPECT_TRUE(sealed->HasFieldData(id));
     EXPECT_TRUE(sealed->HasFieldData(fields.at("pk")));
+    auto state = sealed->TestGetPublishedStateSnapshot();
+    auto column = std::dynamic_pointer_cast<ProxyChunkColumn>(
+        state->runtime->fields.at(id));
+    ASSERT_NE(column, nullptr);
+    ASSERT_TRUE(column->IsLazy());
+    ASSERT_FALSE(column->IsMaterialized());
+
+    // A missing TF file is reported on first read and can be retried.
+    const int64_t offsets[] = {RowCount() - 1, 0, RowCount() - 1, 7};
+    milvus::OpContext ctx;
+    EXPECT_THROW(sealed->bulk_subscript(&ctx, id, offsets, 4), SegcoreError);
+    EXPECT_FALSE(column->IsMaterialized());
+
+    const auto field = schema->ConvertToArrowSchema()->GetFieldByName("sparse");
+    ASSERT_NE(field, nullptr);
+    const auto arrow_schema = arrow::schema({field});
+    std::vector<std::string> paths{path};
+    std::vector<std::vector<int>> groups{{0}};
+    auto storage_config = milvus_storage::StorageConfig();
+    auto opened = milvus_storage::PackedRecordBatchWriter::Make(
+        fs,
+        paths,
+        arrow_schema,
+        storage_config,
+        groups,
+        16 * 1024 * 1024,
+        ::parquet::default_writer_properties());
+    ASSERT_TRUE(opened.ok()) << opened.status().ToString();
+    auto writer = opened.ValueOrDie();
+    auto make_row = [](int64_t i) {
+        if (i == 0) {
+            return std::string{};  // empty document
+        }
+        knowhere::sparse::SparseRow<float> row(2);
+        row.set_at(0, 7, static_cast<float>(i + 1));
+        row.set_at(1, 12345678, 2.0F);
+        return std::string(reinterpret_cast<const char*>(row.data()),
+                           row.data_byte_size());
+    };
+    arrow::BinaryBuilder values;
+    for (int64_t i = 0; i < RowCount(); ++i) {
+        ASSERT_TRUE(values.Append(make_row(i)).ok());
+    }
+    std::shared_ptr<arrow::Array> array;
+    ASSERT_TRUE(values.Finish(&array).ok());
+    auto batch = arrow::RecordBatch::Make(arrow_schema, RowCount(), {array});
+    ASSERT_TRUE(writer->Write(batch).ok());
+    ASSERT_TRUE(writer->Close().ok());
+
+    // Both callers share the retryable factory and pin the same cache cells.
+    std::promise<void> start;
+    auto peer = std::async(std::launch::async, [&, wait = start.get_future()] {
+        wait.wait();
+        milvus::OpContext other;
+        return sealed->bulk_subscript(&other, id, offsets, 4);
+    });
+    start.set_value();
+    auto result = sealed->bulk_subscript(&ctx, id, offsets, 4);
+    auto concurrent = peer.get();
+    ASSERT_TRUE(column->IsMaterialized());
+    for (const auto* data : {result.get(), concurrent.get()}) {
+        const auto& rows = data->vectors().sparse_float_vector();
+        ASSERT_EQ(rows.contents_size(), 4);
+        for (int i = 0; i < 4; ++i) {
+            EXPECT_EQ(rows.contents(i), make_row(offsets[i]));
+        }
+    }
+}
+
+TEST_P(TestLazyManifest, IndexedBM25MaterializesTFOnlyForPhysicalHits) {
+    BM25ReadGuard guard;
+    LazyColumnGroupGuard disable_global_lazy(false);
+    const FieldId id(200);
+    auto schema = BM25TestSchema(schema_, id);
+    constexpr int64_t kRows = 32;
+    const auto path = UniqueManifestTestPath("bm25_lazy_manifest");
+    StorageV2TempDirGuard dir_guard(GetDefaultArrowFileSystem(), path);
+    milvus::test::V3SegmentTestData data(schema,
+                                         1,
+                                         kRows,
+                                         4,
+                                         TestLocalPath,
+                                         path,
+                                         LazyManifestTestGroupPattern(schema));
+    auto info = MakeV3ManifestLoadInfo(data, 8331 + GetParam());
+    AddUnpinnedBM25Index(info, id);
+    auto segment = CreateSegmentByLoadInfo(info, schema, false);
+    auto* sealed = static_cast<ChunkedSegmentSealedImpl*>(segment.get());
+    auto state = sealed->TestGetPublishedStateSnapshot();
+    auto proxy = std::dynamic_pointer_cast<ProxyChunkColumn>(
+        state->runtime->fields.at(id));
+    ASSERT_NE(proxy, nullptr);
+    EXPECT_TRUE(sealed->HasIndex(id));
+    EXPECT_FALSE(sealed->IndexHasRawData(id));
+    EXPECT_TRUE(proxy->IsLazy());
+    EXPECT_FALSE(proxy->IsMaterialized());
+    EXPECT_FALSE(
+        IsLazyColumnForTest(state->runtime->fields.at(fields.at("int64"))));
+
+    const int64_t offsets[] = {13, 1, 13, kRows - 1};
+    milvus::OpContext ctx;
+    auto& config = SegcoreConfig::default_config();
+    config.set_reject_remote_vector_output(true);
+    EXPECT_THROW(sealed->bulk_subscript(&ctx, id, offsets, 4), SegcoreError);
+    EXPECT_FALSE(proxy->IsMaterialized());
+    // Use the same ordered Arrow projection as ReadHitsOnView.
+    auto plan = std::make_unique<query::RetrievePlan>(schema);
+    plan->plan_node_ = std::make_unique<query::RetrievePlanNode>();
+    plan->field_ids_ = {id};
+    CSegmentInterface raw = segment.get();
+    const int32_t indices[] = {0, 0, 0, 0};
+    ArrowArray out{};
+    ArrowSchema out_schema{};
+    // Size estimation runs before the per-column cache check. It must
+    // leave even the non-mmap reader unopened when remote reads are off.
+    ASSERT_FALSE(state->runtime->mmap_field_ids.contains(id));
+    auto denied = FillRetrieveFieldsOrdered(&raw,
+                                            1,
+                                            plan.get(),
+                                            indices,
+                                            offsets,
+                                            4,
+                                            DEFAULT_MAX_OUTPUT_SIZE,
+                                            &out_schema,
+                                            &out,
+                                            nullptr);
+    ASSERT_NE(denied.error_code, Success);
+    EXPECT_NE(std::string(denied.error_msg).find("local cache"),
+              std::string::npos);
+    free(const_cast<char*>(denied.error_msg));
+    EXPECT_FALSE(proxy->IsMaterialized());
+    config.set_reject_remote_vector_output(false);
+    auto status = FillRetrieveFieldsOrdered(&raw,
+                                            1,
+                                            plan.get(),
+                                            indices,
+                                            offsets,
+                                            4,
+                                            DEFAULT_MAX_OUTPUT_SIZE,
+                                            &out_schema,
+                                            &out,
+                                            nullptr);
+    auto cleanup = folly::makeGuard([&] {
+        if (status.error_code != Success) {
+            free(const_cast<char*>(status.error_msg));
+        }
+        if (out.release) {
+            out.release(&out);
+        }
+        if (out_schema.release) {
+            out_schema.release(&out_schema);
+        }
+    });
+    ASSERT_EQ(status.error_code, Success) << status.error_msg;
+    auto batch = arrow::ImportRecordBatch(&out, &out_schema);
+    ASSERT_TRUE(batch.ok()) << batch.status();
+    ASSERT_EQ((*batch)->num_columns(), 1);
+    ASSERT_EQ((*batch)->num_rows(), 4);
+    auto rows =
+        std::dynamic_pointer_cast<arrow::BinaryArray>((*batch)->column(0));
+    ASSERT_NE(rows, nullptr);
+    ASSERT_TRUE(proxy->IsMaterialized());
+    const auto expected = DataGen(schema, kRows, 42);
+    const auto expected_field = expected.get_col(id);
+    for (int i = 0; i < 4; ++i) {
+        EXPECT_EQ(rows->GetView(i),
+                  expected_field->vectors().sparse_float_vector().contents(
+                      offsets[i]));
+    }
+
+    // The physical files and schema are unchanged across both transitions.
+    auto unindexed = info;
+    unindexed.clear_index_infos();
+    sealed->Reopen(&ctx, unindexed);
+    EXPECT_FALSE(sealed->HasIndex(id));
+    EXPECT_FALSE(IsLazyColumnForTest(
+        sealed->TestGetPublishedStateSnapshot()->runtime->fields.at(id)));
+    sealed->Reopen(&ctx, info);
+    auto reloaded = std::dynamic_pointer_cast<ProxyChunkColumn>(
+        sealed->TestGetPublishedStateSnapshot()->runtime->fields.at(id));
+    ASSERT_NE(reloaded, nullptr);
+    EXPECT_NE(reloaded.get(), proxy.get());
+    EXPECT_TRUE(reloaded->IsLazy());
+    auto pinned =
+        sealed->bulk_subscript_from_state(state, &ctx, id, offsets, 4);
+    const auto& pinned_rows = pinned->vectors().sparse_float_vector();
+    ASSERT_EQ(pinned_rows.contents_size(), 4);
+    for (int i = 0; i < 4; ++i) {
+        EXPECT_EQ(pinned_rows.contents(i), rows->GetView(i));
+    }
+    EXPECT_FALSE(reloaded->IsMaterialized());
+    EXPECT_TRUE(proxy->IsMaterialized());
 }
 
 TEST_P(TestChunkSegmentStorageV2, LoadGroupedBinlogPreservesChildFieldIds) {

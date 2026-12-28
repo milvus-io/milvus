@@ -82,11 +82,11 @@ and combines semantic and lexical similarity in the diversity term.
 
 | Parameter | Default | Meaning |
 |---|---|---|
-| `input_field_names` | ANN field for ordinary Search | One or more distinct, retrievable vector fields. Required for HybridSearch. |
+| `input_field_names` | ANN field for ordinary Search | One or more distinct stored vector fields, including BM25 function outputs. Required for HybridSearch. |
 | `weights` | Equal weights | One finite, non-negative number per vector field with a positive finite sum. Weights are divided by their sum. A zero-weight field is excluded from diversity reads and comparisons. |
 | `lambda` | `0.5` | Range `[0,1]`. At 1 preserve relevance order. At 0 maximize diversity after the first pick. |
 | `candidate_size` | `min(maxCandidateSize, max(100, 3 * limit))` | Fixed number of candidates to consider per query, at least the requested page size. |
-| `similarity` | Each field's ANN or index metric | Optional shared metric name or an array in input field order, such as `["COSINE", "IP"]`. |
+| `similarity` | COSINE for BM25 outputs, otherwise each field's ANN or index metric | Optional shared metric name or an array in input field order, such as `["COSINE", "IP"]`. |
 
 MMR weights refer to fields. Fusion weights refer to ANN routes. For
 example, an application may retrieve by dense embedding and BM25, then
@@ -112,6 +112,51 @@ L2 and higher scores win for IP or COSINE. Mixed directions follow the merge
 operator's direction conversion. An explicit numeric `max` merge retains its
 existing meaning. A preceding RRF or weighted operator retains its own
 fusion semantics. Rounding runs after page selection.
+
+### Diversifying BM25 results
+
+Suppose a BM25 function takes `text` and writes the sparse field `tf`.
+The following request to `POST /v2/vectordb/entities/search` uses BM25
+to rank matches for “quartz”. MMR keeps the best match, then selects the
+least similar document among the remaining three. The response preserves
+each selected row's original BM25 score.
+
+```json
+{
+  "collectionName": "lexical_demo",
+  "annsField": "tf",
+  "data": ["quartz"],
+  "filter": "id < 5",
+  "searchParams": {"metric_type": "BM25"},
+  "functionScore": {
+    "functions": [
+      {"name": "diversify", "type": "Rerank", "params": {"reranker": "mmr", "candidate_size": 4, "lambda": 0}}
+    ]
+  },
+  "limit": 2,
+  "consistencyLevel": "Strong"
+}
+```
+
+Each document's stored term frequencies (TF) cover all its terms,
+including words outside the query. MMR compares these counts by COSINE
+by default. Explicit `IP` uses the dot product of the counts. BM25 is a
+query-to-document relevance metric and is invalid as a `similarity`
+override. MMR needs no additional embedding, tokenization or IDF lookup.
+
+For example, consider four documents of equal length ranked `[1,2,3,4]`.
+Rows 1 and 2 contain only quartz and ruby, with counts (4,4) and (3,5).
+Row 3 contains two occurrences of quartz and six of jade. Row 4 contains
+quartz once and seven distinct new terms. The cosine similarities to row 1
+are approximately 0.970, 0.224 and 0.250. The first page returns `[1,3]`.
+With `offset=2`, the second returns `[4,2]`. Using IP changes the first page
+to `[1,4]`.
+
+For RRF followed by MMR over both semantic and lexical content, use
+`inputFieldNames: ["dense", "tf"]` in FunctionScore or
+`inputs: ["dense", "tf"]` in FunctionChains. The TF column is an internal
+input. Explicitly requesting it in `output_fields` remains invalid, and
+`*` omits it.
 
 ### FunctionChains
 
@@ -148,9 +193,7 @@ request values. For example, a chain with a four-row MMR window and a final
 limit of two can run with an SDK's default request limit of ten.
 
 One MMR stage is allowed per request. Search iterators, search aggregation,
-grouping and `order_by` cannot be combined with MMR. A BM25 function's
-output cannot supply raw vectors. A BM25 query can diversify using another
-stored vector field.
+grouping and `order_by` cannot be combined with MMR.
 
 ## Paging
 
@@ -213,13 +256,41 @@ Nullable payloads can be dense or compacted. Empty inputs retain the field
 schema, including dimension and element type. Ordinary Retrieve,
 PostProcess and computed columns keep their existing type rules.
 
+### Reading stored term frequencies
+
+Growing segments already hold the TF rows. On sealed segments a BM25
+posting index can answer searches without reconstructing document vectors.
+Under the default loading policy, indexed fields retain enough metadata
+to read the stored TF column on demand. Storage V1 builds a cache slot
+from binlog row counts with warmup disabled. Storage V2 defers opening the
+binlogs. Storage V3 projects the field from its column group. The first
+physical hit read loads the required chunks through the chunk cache.
+Ordinary indexed BM25 searches continue to use the posting index. Unindexed
+segments retain the field data needed for search.
+
+The candidate window bounds the number of rows sent to Proxy. A cold read
+can fetch larger chunks or grouped files from storage. Storage V2 can read
+a Parquet footer during both chunk planning and data access. Cache residency
+and the distribution of hits across segments determine the I/O cost.
+QueryNode charges reader metadata at load time. Capacity planning includes the
+potential cache footprint of TF rows, even for workloads that only use
+BM25 search.
+
+The default policy keeps indexed TF rows cold even with
+`warmup.vectorField=sync`. If
+`queryNode.segcore.tieredStorage.rejectRemoteVectorOutput` is enabled,
+an MMR request that needs uncached TF rows fails. Setting
+`queryNode.preferFieldDataWhenIndexHasRawData=true` allows the usual field
+warmup policy to apply on load. This setting also retains field data for
+other indexed vectors and can increase memory or disk use.
+
 ## Score scales
 
-An explicit similarity override takes precedence. Otherwise a matching ANN
-field supplies the metric when available. All remaining fields share one
-request-local `ListIndexes` lookup. A request with only explicit or matching
-metrics skips that lookup. The chain validates metric compatibility for
-each active field even on an empty result.
+An explicit similarity override takes precedence. Otherwise BM25 outputs
+use COSINE and other fields use their matching ANN metric when available.
+Only unresolved fields require a shared request-local `ListIndexes` lookup.
+The chain validates metric compatibility for each active field even on an
+empty result.
 
 | Metric | Candidate similarity in [0,1] |
 |---|---|
@@ -238,8 +309,9 @@ zero for that field. Other fields retain their configured weights so a
 single missing value cannot amplify a different similarity signal.
 
 FunctionScore uses metric normalization for an unmodified single-route
-score when the searched field has positive weight. For HAMMING the
-normalization uses the dimension of the searched field. For boosted,
+score when the searched field has positive weight. For BM25 it uses
+`2 * atan(score) / pi` for relevance. For HAMMING the normalization uses
+the dimension of the searched field. For boosted,
 fused, rewritten or cross-field scores and FunctionChains, normalize inside
 the fixed window. A QueryNode boost changes the scale of the scores but
 preserves the metric's sort direction. Larger-is-better uses
@@ -271,17 +343,23 @@ processing, selection and list traversal.
 | `function.rerank.mmr.maxCandidateSize` | `1024` | Maximum per-query window |
 | `function.rerank.mmr.maxSimilarityOps` | `1000000000` | Estimated work across all queries in a request |
 
-For a window of `n` actual candidates let `pairs = n * (n - 1) / 2`.
+At `lambda=1`, MMR validates the fields and ranks by the upstream score,
+breaking ties by input order. No page needs a diversity vector read or a
+similarity budget charge. Candidate and result limits still apply.
+
+For `lambda<1` and `n` actual candidates let `pairs = n * (n - 1) / 2`.
 The work estimate uses the full window on every page and sums the cost
 of all positive-weight fields across all queries. A small positive weight
 costs the same computation as a large one.
 
 - Fixed-width vectors charge `pairs * dim` before fetching vectors. No
-  diversity vector read is needed for a singleton, a one-item prefix,
-  pure relevance or a page beyond the window.
-- Sparse vectors charge `pairs + (n - 1) * sum(nnz)`. Lists charge
+  diversity vector read is needed for a singleton, a one-item prefix
+  or a page beyond the window.
+- Sparse vectors, including BM25 TF rows, charge
+  `pairs + (n - 1) * sum(nnz)`. Lists charge
   `2 * dim * sum(length_i * length_j)` over unordered candidate pairs.
-  The reader still fetches these variable-width windows to measure cost.
+  The reader still fetches these variable-width windows to measure cost,
+  even on a one-item first page or a page beyond the window.
   A list field with no element pairs contributes zero. Selection can
   still use the other active fields.
 
@@ -293,8 +371,11 @@ ordinary `nq * W`, each hybrid route and the reachable fused upper bound
 
 ## Compatibility and verification
 
-MMR is an opt-in read operation. It needs no protobuf, storage, WAL or CDC
-changes. A server without the operator rejects the unknown reranker.
+MMR is an opt-in read operation. The protobuf, storage, WAL and CDC formats
+remain unchanged. A server without the operator rejects the unknown reranker.
+Existing collections with persisted TF rows need no data rewrite or index
+rebuild. Upgrade the serving QueryNodes and Proxy before using BM25 outputs
+for MMR so indexed segments have the deferred TF reader.
 
 Regression coverage includes fixed and explicit per-route limits, deep
 offsets, empty first and all-empty routes, raw L2 and rewritten scores,

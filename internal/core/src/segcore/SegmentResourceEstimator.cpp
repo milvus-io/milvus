@@ -54,6 +54,7 @@
 #include "mmap/VortexColumnGroup.h"
 #include "segcore/TextColumnCache.h"
 #include "segcore/memory_planner.h"
+#include "segcore/storagev1translator/ChunkTranslator.h"
 #include "segcore/storagev1translator/DefaultValueChunkTranslator.h"
 #include "segcore/storagev2translator/SystemIndexTranslator.h"
 #include "storage/AsyncLoadExecutor.h"
@@ -836,7 +837,6 @@ EstimateSegment(const proto::cgo::SegmentLoadResources& input,
     const auto collection_mmap =
         GetBoolFromRepeatedKVs(input.schema().properties(), "mmap.enabled");
     std::unordered_set<int64_t> skip_fields;
-    std::unordered_set<int64_t> bm25_outputs;
     std::unordered_map<int64_t, size_t> field_index_counts;
     if (!options.prefer_field_data) {
         skip_fields.reserve(input.indexes_size());
@@ -845,21 +845,6 @@ EstimateSegment(const proto::cgo::SegmentLoadResources& input,
             const auto field_id = info.field().fieldid();
             if (fields.find(field_id) != fields.end()) {
                 ++field_index_counts[field_id];
-            }
-        }
-        std::unordered_set<std::string_view> bm25_output_names;
-        for (const auto& function : input.schema().functions()) {
-            if (function.type() == proto::schema::BM25) {
-                bm25_outputs.insert(function.output_field_ids().begin(),
-                                    function.output_field_ids().end());
-                bm25_output_names.insert(function.output_field_names().begin(),
-                                         function.output_field_names().end());
-            }
-        }
-        for (const auto& [id, field] : fields) {
-            if (field->is_function_output() &&
-                bm25_output_names.contains(field->name())) {
-                bm25_outputs.insert(id);
             }
         }
     }
@@ -888,13 +873,11 @@ EstimateSegment(const proto::cgo::SegmentLoadResources& input,
         const auto* field = fields.at(field_id);
         // Primary keys always retain their raw column, and a field with two or
         // more indexes retains its raw column (matching SegmentLoadInfo and
-        // NormalizePublishedState).
+        // NormalizePublishedState). The eventual footprint includes BM25 TF
+        // rows, which may enter the cache even though they start cold.
         if (resource.has_raw_data && !options.prefer_field_data &&
             !field->is_primary_key() && field_index_counts[field_id] == 1 &&
             (IsVector(info.field()) || !input.has_manifest())) {
-            skip_fields.insert(field_id);
-        } else if (!options.prefer_field_data && field->is_function_output() &&
-                   IsVector(info.field()) && bm25_outputs.contains(field_id)) {
             skip_fields.insert(field_id);
         }
     }
@@ -1501,6 +1484,50 @@ EstimateLoadDiffResources(const SegmentLoadInfo& target,
             size->set_log_size(log.log_size());
         }
     };
+    // V2/V3 bind a proxy. V1 builds the slot and row directory from
+    // binlog metadata. In both cases the cache loads cells on first use.
+    uint64_t proxy_bytes = 0;
+    uint64_t legacy_slot_bytes = 0;
+    const auto charge_proxy = [&](size_t field_count) {
+        proxy_bytes = SaturatingAdd(
+            proxy_bytes,
+            SaturatingAdd(4096 + sizeof(ChunkedColumnGroup),
+                          SaturatingMultiply(field_count,
+                                             sizeof(ProxyChunkColumn) +
+                                                 2 * sizeof(FieldMeta))));
+    };
+    const auto deferred_binlog = [&](const auto& entry) {
+        auto policy = diff.binlog_policies.find(entry.first);
+        if (policy == diff.binlog_policies.end() ||
+            !policy->second.lazy_binlog) {
+            return false;
+        }
+        if (input.storage_version() < STORAGE_V2) {
+            using Translator = storagev1translator::ChunkTranslator;
+            // The row directory has one cumulative offset per file plus a
+            // sentinel and up to two virtual-chunk offsets per file. Include
+            // the per-cell LRU node without assuming a particular payload size.
+            constexpr auto slot = sizeof(ChunkedColumn) + sizeof(Translator) +
+                                  sizeof(cachinglayer::CacheSlot<Chunk>) +
+                                  sizeof(int64_t);
+            constexpr auto per_file = sizeof(Translator::FileInfo) +
+                                      3 * sizeof(int64_t) +
+                                      sizeof(cachinglayer::internal::ListNode) +
+                                      sizeof(std::unique_ptr<Chunk>);
+            legacy_slot_bytes = SaturatingAdd(legacy_slot_bytes, slot);
+            for (const auto& log : entry.second.binlogs()) {
+                legacy_slot_bytes = SaturatingAdd(
+                    legacy_slot_bytes, per_file + log.log_path().size());
+            }
+            return true;
+        }
+        charge_proxy(entry.first.size());
+        for (const auto& log : entry.second.binlogs()) {
+            proxy_bytes = SaturatingAdd(
+                proxy_bytes, sizeof(std::string) + log.log_path().size());
+        }
+        return true;
+    };
     ProjectionSources projection_sources;
     const auto pk = fields->get_primary_field_id();
     const bool builds_pk =
@@ -1525,12 +1552,18 @@ EstimateLoadDiffResources(const SegmentLoadInfo& target,
         loads.reserve(diff.binlogs_to_load.size());
     }
     for (const auto& entry : diff.binlogs_to_load) {
+        if (deferred_binlog(entry)) {
+            continue;
+        }
         auto* group = add_binlog(entry);
         if (split && entry.second.child_fields_size() > 1) {
             loads.try_emplace(group->fieldid(), &entry.second, group);
         }
     }
     for (const auto& entry : diff.binlogs_to_replace) {
+        if (deferred_binlog(entry)) {
+            continue;
+        }
         auto* group = add_binlog(entry);
         const auto it = loads.find(group->fieldid());
         if (it == loads.end()) {
@@ -1561,7 +1594,6 @@ EstimateLoadDiffResources(const SegmentLoadInfo& target,
         groups_by_field;
     std::vector<int> matched_groups;
     // Building an index can read through a proxy without removing it.
-    uint64_t proxy_bytes = 0;
     uint64_t coverage_scratch = 0;
     diff.ForEachColumnGroup([&](const auto& action) {
         if (diff.load_external_manifest) {
@@ -1578,13 +1610,7 @@ EstimateLoadDiffResources(const SegmentLoadInfo& target,
             }
         }
         if (action.policy.lazy_materialization) {
-            // shortcut: refine the per-projection allowance with measured allocations.
-            proxy_bytes = SaturatingAdd(
-                proxy_bytes,
-                SaturatingAdd(4096 + sizeof(ChunkedColumnGroup),
-                              SaturatingMultiply(action.field_ids.size(),
-                                                 sizeof(ProxyChunkColumn) +
-                                                     2 * sizeof(FieldMeta))));
+            charge_proxy(action.field_ids.size());
         }
     });
     std::vector<FieldId> unknown_group_fields;
@@ -2145,7 +2171,8 @@ EstimateLoadDiffResources(const SegmentLoadInfo& target,
         proxy_bytes = SaturatingAdd(
             proxy_bytes, SaturatingMultiply(schema->ByteSizeLong(), 2u));
     }
-    const auto metadata_bytes = SaturatingAdd(proxy_bytes, default_metadata);
+    const auto metadata_bytes = SaturatingAdd(
+        SaturatingAdd(proxy_bytes, legacy_slot_bytes), default_metadata);
     profile.profile.added_usage.memory_bytes =
         SaturatingAdd(profile.profile.added_usage.memory_bytes, metadata_bytes);
     auto& private_memory = profile.profile.private_overhead.memory_bytes;
