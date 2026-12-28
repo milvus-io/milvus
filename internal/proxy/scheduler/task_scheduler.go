@@ -646,10 +646,11 @@ func (sched *TaskScheduler) controlLoop() {
 }
 
 // dmlExecutionSlot belongs to one task's serial execution. The scheduler limits
-// active DML work, while suspended read retries keep their stack and task state.
+// active DML work, while suspended tasks keep their stack and task state.
 type dmlExecutionSlot struct {
 	limit       *semaphore.Weighted
 	readRetries *semaphore.Weighted
+	writerWaits *semaphore.Weighted
 	capacity    int64
 	held        bool
 }
@@ -669,31 +670,38 @@ func (slot *dmlExecutionSlot) release() {
 	}
 }
 
-func (slot *dmlExecutionSlot) retryRead(ctx context.Context, retry taskmodel.ReadRetry, read func(context.Context) error) error {
+// suspend releases the execution slot only after reserving bounded space
+// for the waiting task. Never resume task code without reacquiring the slot.
+func (slot *dmlExecutionSlot) suspend(ctx context.Context, budget *semaphore.Weighted, wait func(context.Context) error) error {
 	if ctx.Err() != nil {
 		return context.Cause(ctx)
 	}
-	// Bound suspended requests separately, without making ordinary DML wait
-	// behind collections that cannot become ready. Reads within this retry loop
-	// count against both budgets; no extra task is created on a retry.
-	if !slot.readRetries.TryAcquire(1) {
-		return merr.WrapErrTooManyRequests(int32(slot.capacity), "read-dependent DML capacity exhausted")
+	if !budget.TryAcquire(1) {
+		return merr.WrapErrTooManyRequests(int32(slot.capacity), "DML wait capacity exhausted")
 	}
-	defer slot.readRetries.Release(1)
+	defer budget.Release(1)
 	slot.release()
-	err := retry(ctx, func(ctx context.Context) error {
-		if err := slot.acquire(ctx); err != nil {
-			return err
-		}
-		defer slot.release()
-		return read(ctx)
-	})
-	// Even on a read error, return to task code only after restoring the slot.
-	// A canceled request cannot resume its preparation or mutation.
+	err := wait(ctx)
 	if resumeErr := slot.acquire(ctx); resumeErr != nil {
 		return resumeErr
 	}
 	return err
+}
+
+func (slot *dmlExecutionSlot) WaitForWriter(ctx context.Context, wait func(context.Context) error) error {
+	return slot.suspend(ctx, slot.writerWaits, wait)
+}
+
+func (slot *dmlExecutionSlot) RetryRead(ctx context.Context, retry taskmodel.ReadRetry, read func(context.Context) error) error {
+	return slot.suspend(ctx, slot.readRetries, func(ctx context.Context) error {
+		return retry(ctx, func(ctx context.Context) error {
+			if err := slot.acquire(ctx); err != nil {
+				return err
+			}
+			defer slot.release()
+			return read(ctx)
+		})
+	})
 }
 
 func (sched *TaskScheduler) manipulationLoop() {
@@ -701,9 +709,11 @@ func (sched *TaskScheduler) manipulationLoop() {
 	capacity := paramtable.Get().ProxyCfg.MaxTaskNum.GetAsInt64()
 	limit := semaphore.NewWeighted(capacity)
 	readRetries := semaphore.NewWeighted(capacity)
-	// Capacity is enforced by execution slots. Waiting for collection readiness
-	// must not retain a pool worker needed by an unrelated collection's writes.
-	pool := conc.NewPool[struct{}](2 * int(capacity))
+	// Writer handoffs must not exhaust the read budget used even by healthy
+	// partial upserts. Reserve workers for both kinds of suspended task plus
+	// the active slots, so a submit holding a slot never waits on a sleeper.
+	writerWaits := semaphore.NewWeighted(capacity)
+	pool := conc.NewPool[struct{}](3 * int(capacity))
 	defer pool.Release()
 	for {
 		select {
@@ -714,7 +724,7 @@ func (sched *TaskScheduler) manipulationLoop() {
 				task := t
 				ctx, cancel := context.WithCancelCause(task.TraceCtx())
 				stop := context.AfterFunc(sched.ctx, func() { cancel(context.Cause(sched.ctx)) })
-				slot := &dmlExecutionSlot{limit: limit, readRetries: readRetries, capacity: capacity}
+				slot := &dmlExecutionSlot{limit: limit, readRetries: readRetries, writerWaits: writerWaits, capacity: capacity}
 				if err := slot.acquire(ctx); err != nil {
 					stop()
 					cancel(nil)
@@ -725,7 +735,7 @@ func (sched *TaskScheduler) manipulationLoop() {
 					defer stop()
 					defer cancel(nil)
 					defer slot.release()
-					ctx = taskmodel.WithDMLReadRetry(ctx, slot.retryRead)
+					ctx = taskmodel.WithDMLExecutionSlot(ctx, slot)
 					sched.processTaskWithContext(ctx, task, sched.DmQueue)
 					return struct{}{}, nil
 				})

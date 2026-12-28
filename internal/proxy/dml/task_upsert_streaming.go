@@ -27,6 +27,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/distributed/streaming"
+	"github.com/milvus-io/milvus/internal/proxy/taskmodel"
 	"github.com/milvus-io/milvus/internal/util/hookutil"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -39,8 +40,9 @@ import (
 )
 
 const (
-	partialUpdateCASMaxRetryAttempts = 5
-	partialUpdateCASRetryBackoff     = 10 * time.Millisecond
+	partialUpdateAssignmentFallbackTimeout = 30 * time.Second
+	partialUpdateCASMaxRetryAttempts       = 5
+	partialUpdateCASRetryBackoff           = 10 * time.Millisecond
 )
 
 func (ut *UpsertTask) Execute(ctx context.Context) error {
@@ -84,6 +86,11 @@ func (ut *UpsertTask) executePartialUpdateWithCASRetry(ctx context.Context, ez *
 			if err := ut.retainRejectedRows(ctx); err != nil {
 				if ut.req.GetWriteCondition() != nil {
 					return conditionalExecutionError(err)
+				}
+				// Other channels may already have committed. Neither writer
+				// nor read wait saturation should invite a whole-request replay.
+				if ut.partialState.appendAttempted && merr.Code(err) == merr.Code(merr.ErrServiceTooManyRequests) {
+					return merr.WrapErrCollectionPartialUpdateConflictErr(err, "partial update may have partially committed; automatic replay is unsafe")
 				}
 				return err
 			}
@@ -319,20 +326,39 @@ func (ut *UpsertTask) preparePartialUpdateCASGroups(ctx context.Context) error {
 		}
 	}
 
-	terms := make(map[string]int64, len(groups))
+	// A writer handoff can briefly leave a channel without an owner. Wait
+	// before the Strong read, with one budget for all candidate channels.
+	pchannels := typeutil.NewSet[string]()
+	for vchannel := range groups {
+		pchannels.Insert(funcutil.ToPhysicalChannel(vchannel))
+	}
+	// Preserve the caller's deadline across CAS attempts. Only bound waits
+	// for callers that supplied no deadline at all.
+	waitCtx := ctx
+	_, hasDeadline := ctx.Deadline()
+	if !hasDeadline {
+		var cancel context.CancelFunc
+		waitCtx, cancel = context.WithTimeout(ctx, partialUpdateAssignmentFallbackTimeout)
+		defer cancel()
+	}
+	targets := pchannels.Collect()
+	infos, err := streaming.WaitForPChannelInfo(waitCtx, targets, taskmodel.WaitForDMLWriter)
+	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			// Only our fallback expiring before any append is safe to retry.
+			// An earlier CAS attempt may already have committed other rows.
+			if !hasDeadline && waitCtx.Err() == context.DeadlineExceeded &&
+				(ut.partialState == nil || !ut.partialState.appendAttempted) {
+				return merr.WrapErrServiceUnavailableErr(err, "timed out waiting for partial update WAL writers for channels %v", targets)
+			}
+			return merr.Wrapf(err, "waiting for partial update WAL writers for channels %v", targets)
+		}
+		return err
+	}
 	for vchannel, meta := range groups {
-		pchannel := funcutil.ToPhysicalChannel(vchannel)
-		term, ok := terms[pchannel]
-		if !ok {
-			info, err := streaming.ResolvePChannelInfo(ctx, vchannel)
-			if err != nil {
-				return err
-			}
-			if info.Term <= 0 {
-				return merr.WrapErrServiceInternalMsg("partial update CAS resolved invalid term %d for vchannel %s", info.Term, vchannel)
-			}
-			term = info.Term
-			terms[pchannel] = term
+		term := infos[funcutil.ToPhysicalChannel(vchannel)].Term
+		if term <= 0 {
+			return merr.WrapErrServiceInternalMsg("partial update CAS resolved invalid term %d for vchannel %s", term, vchannel)
 		}
 		meta.ObservedPchannelTerm = term
 	}

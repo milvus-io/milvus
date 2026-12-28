@@ -87,7 +87,34 @@ func TestWALSessionDiscoveryWithoutCoordinator(t *testing.T) {
 	oldOwner.Stop() // Revokes the lease, including all its advertised routes.
 	require.Eventually(t, func() bool { _, err := w.ResolvePChannelInfo(ctx, "p_1v0"); return err != nil }, 3*time.Second, 10*time.Millisecond)
 	require.Error(t, publish(oldOwner, 7))
+	// A partial upsert must wait through the gap, but respect its deadline.
+	short, stop := context.WithTimeout(ctx, 20*time.Millisecond)
+	defer stop()
+	_, err = w.WaitForPChannelInfo(short, []string{"p"}, nil)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+
+	waiting, ready := make(chan struct{}, 1), make(chan error, 1)
+	go func() {
+		infos, err := w.WaitForPChannelInfo(ctx, []string{"p"}, func(ctx context.Context, wait func(context.Context) error) error {
+			select {
+			case waiting <- struct{}{}:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+			return wait(ctx)
+		})
+		if err == nil && infos["p"].Term != 8 {
+			err = fmt.Errorf("expected term 8 after handoff, got %d", infos["p"].Term)
+		}
+		ready <- err
+	}()
+	select {
+	case <-waiting:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
 	newOwner := startNode("second", 8)
+	require.NoError(t, <-ready)
 	call("second", 8)
 	// Both local writers may race. Stopping must remain visible and the
 	// registration must retain its lease.
