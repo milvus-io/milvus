@@ -175,6 +175,8 @@ func (suite *CollectionObserverSuite) SetupSuite() {
 }
 
 func (suite *CollectionObserverSuite) SetupTest() {
+	meta.GlobalFailedLoadCache = meta.NewFailedLoadCache()
+
 	suite.ctx = context.Background()
 	// Mocks
 	var err error
@@ -406,6 +408,9 @@ func (suite *CollectionObserverSuite) TestObserve() {
 	suite.Eventually(func() bool {
 		return suite.isCollectionTimeout(suite.collections[1])
 	}, timeout*2, timeout/10)
+	// the coordinator dropped the load itself, so it must leave a record
+	suite.ErrorContains(meta.GlobalFailedLoadCache.Get(suite.collections[1]), "load collection timeout")
+	suite.NoError(meta.GlobalFailedLoadCache.Get(suite.collections[0]))
 
 	suite.Eventually(func() bool {
 		return suite.isCollectionLoaded(suite.collections[3])
@@ -487,6 +492,28 @@ func (suite *CollectionObserverSuite) TestObservePartition() {
 	suite.Eventually(func() bool {
 		return suite.isPartitionTimeout(suite.collections[1], suite.partitions[101][0])
 	}, timeout*2, timeout/10)
+	suite.ErrorContains(meta.GlobalFailedLoadCache.Get(suite.collections[1]), "load collection timeout")
+}
+
+// A LoadPartitions task that times out drops the partitions, and then the
+// collection if none is left. Both must leave a load failure record.
+func (suite *CollectionObserverSuite) TestObserveLoadPartitionsTimeout() {
+	collection := suite.collections[1]
+	// replace the task that SetupTest created with a LoadPartitions one
+	suite.ob.loadTasks.Range(func(traceID string, task LoadTask) bool {
+		if task.CollectionID == collection {
+			suite.ob.loadTasks.Remove(traceID)
+		}
+		return true
+	})
+	suite.ob.LoadPartitions(suite.ctx, collection, suite.partitions[collection])
+	paramtable.Get().Save(Params.QueryCoordCfg.LoadTimeoutSeconds.Key, "1")
+	defer paramtable.Get().Reset(Params.QueryCoordCfg.LoadTimeoutSeconds.Key)
+
+	suite.Eventually(func() bool {
+		return suite.isPartitionTimeout(collection, suite.partitions[collection][0]) && suite.isCollectionTimeout(collection)
+	}, 6*time.Second, 100*time.Millisecond)
+	suite.ErrorContains(meta.GlobalFailedLoadCache.Get(collection), "load partitions timeout")
 }
 
 func (suite *CollectionObserverSuite) isCollectionLoaded(collection int64) bool {

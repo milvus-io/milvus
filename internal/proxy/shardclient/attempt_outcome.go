@@ -109,3 +109,17 @@ func attemptTimeout(ctx context.Context, start time.Time, elapsed time.Duration)
 	}
 	return timeout
 }
+
+// callerCanceledError returns the error for an attempt that failed with err
+// after the caller canceled ctx. An RPC in flight reports the cancellation as a
+// gRPC status (codes.Canceled), which is not context.Canceled: merr.Code maps
+// it to the unexpected-error code, and the request would count as a system
+// failure. Combine err with the caller's own context error: the last error is
+// the cause, which decides the code, and err stays in the chain. err is
+// returned as it came while the caller is still waiting.
+func callerCanceledError(ctx context.Context, err error) error {
+	if err == nil || !errors.Is(ctx.Err(), context.Canceled) || errors.Is(err, context.Canceled) {
+		return err
+	}
+	return merr.Combine(err, ctx.Err())
+}

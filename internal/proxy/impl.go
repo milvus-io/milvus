@@ -2710,6 +2710,7 @@ func (node *Proxy) Delete(ctx context.Context, request *milvuspb.DeleteRequest) 
 		chMgr:           node.chMgr,
 		queue:           node.sched.dmQueue,
 		lb:              node.lbPolicy,
+		mixCoord:        node.mixCoord,
 		limiter:         limiter,
 	}
 

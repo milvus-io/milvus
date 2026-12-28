@@ -486,6 +486,13 @@ func (lb *LBPolicyImpl) ExecuteWithRetry(ctx context.Context, workload ChannelWo
 				zap.Int64s("excluded", excludeNodes.Collect()),
 				zap.Error(err),
 			)
+			// An input error from the coordinator is final, for example a
+			// collection that the user released: a Proxy that still had the old
+			// shard leaders cached failed on them first, and must end with the
+			// same error as a Proxy that asked the coordinator at once.
+			if merr.GetErrorType(err) == merr.InputError {
+				return false, err
+			}
 			if lastErr != nil {
 				return true, lastErr
 			}
@@ -550,7 +557,10 @@ func (lb *LBPolicyImpl) ExecuteWithRetry(ctx context.Context, workload ChannelWo
 				zap.Error(err))
 			// Stop retrying on caller cancellation, undispatched local errors, or
 			// input errors without excluding the replica.
-			if errors.Is(ctx.Err(), context.Canceled) || grpcclient.IsRequestNotDispatched(err) || merr.GetErrorType(err) == merr.InputError {
+			if errors.Is(ctx.Err(), context.Canceled) {
+				return false, callerCanceledError(ctx, err)
+			}
+			if grpcclient.IsRequestNotDispatched(err) || merr.GetErrorType(err) == merr.InputError {
 				return false, err
 			}
 			excludeNodes.Insert(targetNode.NodeID)

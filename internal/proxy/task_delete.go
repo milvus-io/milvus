@@ -251,7 +251,10 @@ type deleteRunner struct {
 	msgID int64
 	ts    uint64
 	lb    shardclient.LBPolicy
-	count atomic.Int64
+	// mixCoord confirms the load state of a partition that a delegator
+	// reported as not loaded, see markPartitionNotLoaded. May be nil.
+	mixCoord types.MixCoordClient
+	count    atomic.Int64
 
 	// task queue
 	queue *dmTaskQueue
@@ -521,7 +524,7 @@ func (dr *deleteRunner) receiveQueryResult(ctx context.Context, client querypb.Q
 		err = merr.Error(result.GetStatus())
 		if err != nil {
 			log.Ctx(ctx).Warn("query stream for delete get error status", zap.Int64("msgID", dr.msgID), zap.Error(err))
-			return err
+			return markPartitionNotLoaded(ctx, dr.mixCoord, dr.collectionID, dr.partitionIDs, err)
 		}
 
 		if dr.limiter != nil {

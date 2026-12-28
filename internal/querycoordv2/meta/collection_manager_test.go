@@ -417,8 +417,16 @@ func (suite *CollectionManagerSuite) TestRecoverLoadingCollection() {
 	})
 	suite.NoError(mgr.PutCollection(ctx, expired, expiredPartitions...))
 	suite.clearMemory()
+	oldCache := GlobalFailedLoadCache
+	GlobalFailedLoadCache = NewFailedLoadCache()
+	defer func() { GlobalFailedLoadCache = oldCache }()
 	suite.NoError(mgr.Recover(ctx, suite.broker))
 	suite.Nil(mgr.GetCollection(ctx, suite.collections[0]))
+	// the coordinator gave this load up itself, so it must leave a record
+	suite.ErrorContains(GlobalFailedLoadCache.Get(suite.collections[0]), "repeated coordinator recoveries")
+	for _, collectionID := range suite.collections[1:] {
+		suite.NoError(GlobalFailedLoadCache.Get(collectionID))
+	}
 	for _, collectionID := range suite.collections[1:] {
 		suite.Equal(int32(3), mgr.GetCollection(ctx, collectionID).GetRecoverTimes())
 	}

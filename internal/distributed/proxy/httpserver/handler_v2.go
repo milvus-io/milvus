@@ -587,7 +587,7 @@ func wrapperProxyWithLimit(ctx context.Context, ginCtx *gin.Context, req any, ch
 		}
 	}
 	if checkLimit {
-		_, err := CheckLimiter(ctx, req, pxy)
+		rejection, err := CheckLimiter(ctx, req, pxy)
 		if err != nil {
 			log.Warn("high level restful api, fail to check limiter", zap.Error(err), zap.String("method", fullMethod))
 			hookutil.GetExtension().ReportAction(ctx, req, WrapErrorToResponse(merr.ErrHTTPRateLimit), nil, ginCtx.FullPath(), hookutil.ActionAuthorize)
@@ -595,7 +595,13 @@ func wrapperProxyWithLimit(ctx context.Context, ginCtx *gin.Context, req any, ch
 				HTTPReturnCode:    merr.Code(merr.ErrHTTPRateLimit),
 				HTTPReturnMessage: merr.ErrHTTPRateLimit.Error() + ", error: " + err.Error(),
 			})
-			return nil, RestRequestInterceptorErr
+			// Hand the limiter's response to the metrics wrapper, which reads
+			// the outcome from its status: a rate limit (ErrServiceRateLimit)
+			// then counts as status="retry", like on the gRPC path. With a nil
+			// response it counted as a system rejection. The HTTP response is
+			// already written; the sentinel error tells the caller to skip
+			// its own.
+			return rejection, RestRequestInterceptorErr
 		}
 	}
 	log.Ctx(ctx).Debug("high level restful api, try to do a grpc call")

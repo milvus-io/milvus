@@ -48,32 +48,37 @@ func NewFailedLoadCache() *FailedLoadCache {
 	}
 }
 
+// Get returns the most frequent load failure recorded for the collection in the
+// last expireTime, or nil. An expired record is not returned even when nothing
+// has called TryExpire since: not every reader does.
 func (l *FailedLoadCache) Get(collectionID int64) error {
 	l.mu.RLock()
 	defer l.mu.RUnlock()
 
-	if _, ok := l.records[collectionID]; !ok {
+	info := l.mostFrequent(collectionID)
+	if info == nil {
 		return nil
-	}
-	if len(l.records[collectionID]) == 0 {
-		return nil
-	}
-
-	var (
-		max = 0
-		err error
-	)
-	for _, info := range l.records[collectionID] {
-		if info.count > max {
-			max = info.count
-			err = info.err
-		}
 	}
 	log.Warn("FailedLoadCache hits failed record",
 		zap.Int64("collectionID", collectionID),
-		zap.Error(err),
+		zap.Error(info.err),
 	)
-	return err
+	return info.err
+}
+
+// mostFrequent returns the unexpired record of the collection with the highest
+// count, or nil. The caller holds the lock.
+func (l *FailedLoadCache) mostFrequent(collectionID int64) *failInfo {
+	var found *failInfo
+	for _, info := range l.records[collectionID] {
+		if time.Since(info.lastTime) > expireTime {
+			continue
+		}
+		if found == nil || info.count > found.count {
+			found = info
+		}
+	}
+	return found
 }
 
 func (l *FailedLoadCache) Put(collectionID int64, err error) {
@@ -81,10 +86,14 @@ func (l *FailedLoadCache) Put(collectionID int64, err error) {
 		return
 	}
 
-	code := merr.Code(err)
-
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	l.put(collectionID, err)
+}
+
+// put adds one occurrence of err. The caller holds the lock.
+func (l *FailedLoadCache) put(collectionID int64, err error) {
+	code := merr.Code(err)
 	if _, ok := l.records[collectionID]; !ok {
 		l.records[collectionID] = make(map[int32]*failInfo)
 	}
@@ -98,6 +107,25 @@ func (l *FailedLoadCache) Put(collectionID int64, err error) {
 		zap.Int64("collectionID", collectionID),
 		zap.Error(err),
 	)
+}
+
+// RecordRelease records why QueryCoord itself is about to drop the load meta of
+// a collection or of some of its partitions, for example on a load timeout.
+// Without a record a missing load meta means that nobody loaded the collection.
+// A record that is already there tells the cause more precisely, so it is kept,
+// and its time is renewed: the load meta is dropped now, and the record has to
+// outlive that by the full expireTime. Call it before the meta is removed.
+func (l *FailedLoadCache) RecordRelease(collectionID int64, reason string) {
+	if l == nil {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if info := l.mostFrequent(collectionID); info != nil {
+		info.lastTime = time.Now()
+		return
+	}
+	l.put(collectionID, merr.WrapErrServiceInternal(reason))
 }
 
 func (l *FailedLoadCache) Remove(collectionID int64) {
