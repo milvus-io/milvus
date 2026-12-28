@@ -228,6 +228,20 @@ func stmFlushAndWait(t *testing.T, ctx CtxT, mc MC, collName string) {
 	common.CheckErr(t, task.Await(ctx), true)
 }
 
+func stmCreateIndexAndWait(t *testing.T, ctx CtxT, mc MC, opt client.CreateIndexOption) {
+	t.Helper()
+	task, err := mc.CreateIndex(ctx, opt)
+	common.CheckErr(t, err, true)
+	common.CheckErr(t, task.Await(ctx), true)
+}
+
+func stmLoadAndWait(t *testing.T, ctx CtxT, mc MC, collName string) {
+	t.Helper()
+	task, err := mc.LoadCollection(ctx, client.NewLoadCollectionOption(collName))
+	common.CheckErr(t, err, true)
+	common.CheckErr(t, task.Await(ctx), true)
+}
+
 func stmCompactAndWait(t *testing.T, ctx CtxT, mc MC, collName string) {
 	t.Helper()
 	compID, err := mc.Compact(ctx, client.NewCompactOption(collName))
@@ -718,12 +732,9 @@ func TestStructArrayTextMatchBooleanAndDML(t *testing.T) {
 	common.CheckErr(t, mc.CreateCollection(ctx, client.NewCreateCollectionOption(collName, schema).WithConsistencyLevel(entity.ClStrong)), true)
 	stmRegisterCleanup(t, mc, collName)
 
-	t1, _ := mc.CreateIndex(ctx, client.NewCreateIndexOption(collName, "embedding", index.NewHNSWIndex(entity.COSINE, 16, 200)))
-	common.CheckErr(t, t1.Await(ctx), true)
-	t2, _ := mc.CreateIndex(ctx, client.NewCreateIndexOption(collName, "reviews[vec]", index.NewHNSWIndex(entity.MaxSimCosine, 16, 200)))
-	common.CheckErr(t, t2.Await(ctx), true)
-	lt, _ := mc.LoadCollection(ctx, client.NewLoadCollectionOption(collName))
-	common.CheckErr(t, lt.Await(ctx), true)
+	stmCreateIndexAndWait(t, ctx, mc, client.NewCreateIndexOption(collName, "embedding", index.NewHNSWIndex(entity.COSINE, 16, 200)))
+	stmCreateIndexAndWait(t, ctx, mc, client.NewCreateIndexOption(collName, "reviews[vec]", index.NewHNSWIndex(entity.MaxSimCosine, 16, 200)))
+	stmLoadAndWait(t, ctx, mc, collName)
 
 	_, err := mc.Insert(ctx, client.NewColumnBasedInsertOption(collName).
 		WithInt64Column("pk", []int64{1, 2, 3, 4}).
@@ -854,12 +865,9 @@ func TestStructArrayTextMatchSchemaEvolution(t *testing.T) {
 		common.CheckErr(t, mc.CreateCollection(ctx, client.NewCreateCollectionOption(collName, schema).WithConsistencyLevel(entity.ClStrong)), true)
 		stmRegisterCleanup(t, mc, collName)
 
-		t1, _ := mc.CreateIndex(ctx, client.NewCreateIndexOption(collName, "embedding", index.NewHNSWIndex(entity.COSINE, 16, 200)))
-		common.CheckErr(t, t1.Await(ctx), true)
-		t2, _ := mc.CreateIndex(ctx, client.NewCreateIndexOption(collName, "reviews[vec]", index.NewHNSWIndex(entity.MaxSimCosine, 16, 200)))
-		common.CheckErr(t, t2.Await(ctx), true)
-		lt, _ := mc.LoadCollection(ctx, client.NewLoadCollectionOption(collName))
-		common.CheckErr(t, lt.Await(ctx), true)
+		stmCreateIndexAndWait(t, ctx, mc, client.NewCreateIndexOption(collName, "embedding", index.NewHNSWIndex(entity.COSINE, 16, 200)))
+		stmCreateIndexAndWait(t, ctx, mc, client.NewCreateIndexOption(collName, "reviews[vec]", index.NewHNSWIndex(entity.MaxSimCosine, 16, 200)))
+		stmLoadAndWait(t, ctx, mc, collName)
 
 		// Pre-evolution segment with valid row (2 elems), row-NULL, and valid row (1 elem)
 		_, err := mc.Insert(ctx, client.NewColumnBasedInsertOption(collName).
@@ -917,8 +925,7 @@ func TestStructArrayTextMatchSchemaEvolution(t *testing.T) {
 		stmCompactAndWait(t, ctx, mc, collName)
 		checkEvo("compacted_post_add")
 		common.CheckErr(t, mc.ReleaseCollection(ctx, client.NewReleaseCollectionOption(collName)), true)
-		lt2, _ := mc.LoadCollection(ctx, client.NewLoadCollectionOption(collName))
-		common.CheckErr(t, lt2.Await(ctx), true)
+		stmLoadAndWait(t, ctx, mc, collName)
 		checkEvo("reloaded_post_add")
 	})
 
@@ -930,10 +937,8 @@ func TestStructArrayTextMatchSchemaEvolution(t *testing.T) {
 		common.CheckErr(t, mc.CreateCollection(ctx, client.NewCreateCollectionOption(collName, schema).WithConsistencyLevel(entity.ClStrong)), true)
 		stmRegisterCleanup(t, mc, collName)
 
-		t1, _ := mc.CreateIndex(ctx, client.NewCreateIndexOption(collName, "embedding", index.NewHNSWIndex(entity.COSINE, 16, 200)))
-		common.CheckErr(t, t1.Await(ctx), true)
-		lt, _ := mc.LoadCollection(ctx, client.NewLoadCollectionOption(collName))
-		common.CheckErr(t, lt.Await(ctx), true)
+		stmCreateIndexAndWait(t, ctx, mc, client.NewCreateIndexOption(collName, "embedding", index.NewHNSWIndex(entity.COSINE, 16, 200)))
+		stmLoadAndWait(t, ctx, mc, collName)
 
 		// Flush segment before struct exists at all!
 		_, err := mc.Insert(ctx, client.NewColumnBasedInsertOption(collName).
@@ -963,8 +968,7 @@ func TestStructArrayTextMatchSchemaEvolution(t *testing.T) {
 		stmFlushAndWait(t, ctx, mc, collName)
 		stmCompactAndWait(t, ctx, mc, collName)
 		common.CheckErr(t, mc.ReleaseCollection(ctx, client.NewReleaseCollectionOption(collName)), true)
-		lt2, _ := mc.LoadCollection(ctx, client.NewLoadCollectionOption(collName))
-		common.CheckErr(t, lt2.Await(ctx), true)
+		stmLoadAndWait(t, ctx, mc, collName)
 
 		pks, _ := stmQueryHits(t, ctx, mc, collName, `MATCH_ANY(notes, PHRASE_MATCH($[body], "san francisco"))`)
 		require.ElementsMatch(t, []int64{3}, pks)
@@ -985,12 +989,9 @@ func TestStructArrayTextMatchGrowingCommitWindow(t *testing.T) {
 	schema := stmBaseCollectionSchema(collName, ss)
 	common.CheckErr(t, mc.CreateCollection(ctx, client.NewCreateCollectionOption(collName, schema).WithConsistencyLevel(entity.ClStrong)), true)
 	stmRegisterCleanup(t, mc, collName)
-	t1, _ := mc.CreateIndex(ctx, client.NewCreateIndexOption(collName, "embedding", index.NewHNSWIndex(entity.COSINE, 16, 200)))
-	common.CheckErr(t, t1.Await(ctx), true)
-	t2, _ := mc.CreateIndex(ctx, client.NewCreateIndexOption(collName, "reviews[vec]", index.NewHNSWIndex(entity.MaxSimCosine, 16, 200)))
-	common.CheckErr(t, t2.Await(ctx), true)
-	lt, _ := mc.LoadCollection(ctx, client.NewLoadCollectionOption(collName))
-	common.CheckErr(t, lt.Await(ctx), true)
+	stmCreateIndexAndWait(t, ctx, mc, client.NewCreateIndexOption(collName, "embedding", index.NewHNSWIndex(entity.COSINE, 16, 200)))
+	stmCreateIndexAndWait(t, ctx, mc, client.NewCreateIndexOption(collName, "reviews[vec]", index.NewHNSWIndex(entity.MaxSimCosine, 16, 200)))
+	stmLoadAndWait(t, ctx, mc, collName)
 
 	// Every inserted row contains "targetword" -> NOT MATCH_ANY MUST NEVER return any row!
 	var stop atomic.Bool
@@ -1063,10 +1064,8 @@ func TestStructArrayTextMatchMmapWarmup(t *testing.T) {
 	schema := stmBaseCollectionSchema(collName, ss)
 	common.CheckErr(t, mc.CreateCollection(ctx, client.NewCreateCollectionOption(collName, schema).WithConsistencyLevel(entity.ClStrong)), true)
 	stmRegisterCleanup(t, mc, collName)
-	t1, _ := mc.CreateIndex(ctx, client.NewCreateIndexOption(collName, "embedding", index.NewHNSWIndex(entity.COSINE, 16, 200)))
-	common.CheckErr(t, t1.Await(ctx), true)
-	t2, _ := mc.CreateIndex(ctx, client.NewCreateIndexOption(collName, "reviews[vec]", index.NewHNSWIndex(entity.MaxSimCosine, 16, 200)))
-	common.CheckErr(t, t2.Await(ctx), true)
+	stmCreateIndexAndWait(t, ctx, mc, client.NewCreateIndexOption(collName, "embedding", index.NewHNSWIndex(entity.COSINE, 16, 200)))
+	stmCreateIndexAndWait(t, ctx, mc, client.NewCreateIndexOption(collName, "reviews[vec]", index.NewHNSWIndex(entity.MaxSimCosine, 16, 200)))
 
 	_, err := mc.Insert(ctx, client.NewColumnBasedInsertOption(collName).
 		WithInt64Column("pk", []int64{1, 2}).
@@ -1200,12 +1199,9 @@ func TestStructArrayTextMatchNegativeDDLAndQuery(t *testing.T) {
 			WithField(entity.NewField().WithName("reviews").WithDataType(entity.FieldTypeArray).WithElementType(entity.FieldTypeStruct).WithMaxCapacity(stmMaxCapacity).WithNullable(true).WithStructSchema(ss))
 		common.CheckErr(t, mc.CreateCollection(ctx, client.NewCreateCollectionOption(collName, schema).WithConsistencyLevel(entity.ClStrong)), true)
 		stmRegisterCleanup(t, mc, collName)
-		t1, _ := mc.CreateIndex(ctx, client.NewCreateIndexOption(collName, "embedding", index.NewHNSWIndex(entity.COSINE, 16, 200)))
-		common.CheckErr(t, t1.Await(ctx), true)
-		t2, _ := mc.CreateIndex(ctx, client.NewCreateIndexOption(collName, "reviews[vec]", index.NewHNSWIndex(entity.MaxSimCosine, 16, 200)))
-		common.CheckErr(t, t2.Await(ctx), true)
-		lt, _ := mc.LoadCollection(ctx, client.NewLoadCollectionOption(collName))
-		common.CheckErr(t, lt.Await(ctx), true)
+		stmCreateIndexAndWait(t, ctx, mc, client.NewCreateIndexOption(collName, "embedding", index.NewHNSWIndex(entity.COSINE, 16, 200)))
+		stmCreateIndexAndWait(t, ctx, mc, client.NewCreateIndexOption(collName, "reviews[vec]", index.NewHNSWIndex(entity.MaxSimCosine, 16, 200)))
+		stmLoadAndWait(t, ctx, mc, collName)
 
 		_, err := mc.Insert(ctx, client.NewColumnBasedInsertOption(collName).
 			WithInt64Column("pk", []int64{1}).
@@ -1403,10 +1399,8 @@ func TestStructArrayTextMatchPreserveFieldIDsAndSnapshot(t *testing.T) {
 		require.NoError(t, err)
 		require.NotEqual(t, int32(0), dupStatus.GetCode(), "duplicate TypeParams keys must be rejected on public CreateCollection")
 
-		t1, _ := mc.CreateIndex(ctx, client.NewCreateIndexOption(collName, "embedding", index.NewHNSWIndex(entity.COSINE, 16, 200)))
-		common.CheckErr(t, t1.Await(ctx), true)
-		lt, _ := mc.LoadCollection(ctx, client.NewLoadCollectionOption(collName))
-		common.CheckErr(t, lt.Await(ctx), true)
+		stmCreateIndexAndWait(t, ctx, mc, client.NewCreateIndexOption(collName, "embedding", index.NewHNSWIndex(entity.COSINE, 16, 200)))
+		stmLoadAndWait(t, ctx, mc, collName)
 
 		var ss *entity.StructSchema
 		for _, f := range descAfterAdd.Schema.Fields {
@@ -1477,12 +1471,9 @@ func TestStructArrayTextMatchPreserveFieldIDsAndSnapshot(t *testing.T) {
 			_ = mc.DropSnapshot(cleanCtx, client.NewDropSnapshotOption(snapName, srcColl))
 		})
 
-		t1, _ := mc.CreateIndex(ctx, client.NewCreateIndexOption(srcColl, "embedding", index.NewHNSWIndex(entity.COSINE, 16, 200)))
-		common.CheckErr(t, t1.Await(ctx), true)
-		t2, _ := mc.CreateIndex(ctx, client.NewCreateIndexOption(srcColl, "reviews[vec]", index.NewHNSWIndex(entity.MaxSimCosine, 16, 200)))
-		common.CheckErr(t, t2.Await(ctx), true)
-		lt, _ := mc.LoadCollection(ctx, client.NewLoadCollectionOption(srcColl))
-		common.CheckErr(t, lt.Await(ctx), true)
+		stmCreateIndexAndWait(t, ctx, mc, client.NewCreateIndexOption(srcColl, "embedding", index.NewHNSWIndex(entity.COSINE, 16, 200)))
+		stmCreateIndexAndWait(t, ctx, mc, client.NewCreateIndexOption(srcColl, "reviews[vec]", index.NewHNSWIndex(entity.MaxSimCosine, 16, 200)))
+		stmLoadAndWait(t, ctx, mc, srcColl)
 
 		// Pre-evolution flushed segment (pk 1, 2)
 		_, err := mc.Insert(ctx, client.NewColumnBasedInsertOption(srcColl).
@@ -1607,12 +1598,9 @@ func TestStructArrayTextMatchFixedSegmentPersistence(t *testing.T) {
 			WithField(entity.NewField().WithName("vec").WithDataType(entity.FieldTypeFloatVector).WithDim(stmDim))
 		common.CheckErr(t, mc.CreateCollection(ctx, client.NewCreateCollectionOption(collName, stmBaseCollectionSchema(collName, ss)).WithConsistencyLevel(entity.ClStrong)), true)
 		stmRegisterCleanup(t, mc, collName)
-		t1, _ := mc.CreateIndex(ctx, client.NewCreateIndexOption(collName, "embedding", index.NewHNSWIndex(entity.COSINE, 16, 200)))
-		common.CheckErr(t, t1.Await(ctx), true)
-		t2, _ := mc.CreateIndex(ctx, client.NewCreateIndexOption(collName, "reviews[vec]", index.NewHNSWIndex(entity.COSINE, 16, 200)))
-		common.CheckErr(t, t2.Await(ctx), true)
-		lt, _ := mc.LoadCollection(ctx, client.NewLoadCollectionOption(collName))
-		common.CheckErr(t, lt.Await(ctx), true)
+		stmCreateIndexAndWait(t, ctx, mc, client.NewCreateIndexOption(collName, "embedding", index.NewHNSWIndex(entity.COSINE, 16, 200)))
+		stmCreateIndexAndWait(t, ctx, mc, client.NewCreateIndexOption(collName, "reviews[vec]", index.NewHNSWIndex(entity.COSINE, 16, 200)))
+		stmLoadAndWait(t, ctx, mc, collName)
 
 		_, err := mc.Insert(ctx, client.NewColumnBasedInsertOption(collName).
 			WithInt64Column("pk", []int64{1, 2}).
@@ -1682,10 +1670,8 @@ func TestStructArrayTextMatchFixedSegmentPersistence(t *testing.T) {
 			WithField(entity.NewField().WithName("score").WithDataType(entity.FieldTypeInt64))
 		common.CheckErr(t, mc.CreateCollection(ctx, client.NewCreateCollectionOption(collName, stmBaseCollectionSchema(collName, ss)).WithConsistencyLevel(entity.ClStrong)), true)
 		stmRegisterCleanup(t, mc, collName)
-		t1, _ := mc.CreateIndex(ctx, client.NewCreateIndexOption(collName, "embedding", index.NewHNSWIndex(entity.COSINE, 16, 200)))
-		common.CheckErr(t, t1.Await(ctx), true)
-		lt, _ := mc.LoadCollection(ctx, client.NewLoadCollectionOption(collName))
-		common.CheckErr(t, lt.Await(ctx), true)
+		stmCreateIndexAndWait(t, ctx, mc, client.NewCreateIndexOption(collName, "embedding", index.NewHNSWIndex(entity.COSINE, 16, 200)))
+		stmLoadAndWait(t, ctx, mc, collName)
 
 		_, err := mc.Insert(ctx, client.NewColumnBasedInsertOption(collName).
 			WithInt64Column("pk", []int64{1, 2}).
@@ -1744,10 +1730,8 @@ func TestStructArrayTextMatchFixedSegmentPersistence(t *testing.T) {
 			WithField(entity.NewField().WithName("embedding").WithDataType(entity.FieldTypeFloatVector).WithDim(stmDim))
 		common.CheckErr(t, mc.CreateCollection(ctx, client.NewCreateCollectionOption(collName, schema).WithConsistencyLevel(entity.ClStrong)), true)
 		stmRegisterCleanup(t, mc, collName)
-		t1, _ := mc.CreateIndex(ctx, client.NewCreateIndexOption(collName, "embedding", index.NewHNSWIndex(entity.COSINE, 16, 200)))
-		common.CheckErr(t, t1.Await(ctx), true)
-		lt, _ := mc.LoadCollection(ctx, client.NewLoadCollectionOption(collName))
-		common.CheckErr(t, lt.Await(ctx), true)
+		stmCreateIndexAndWait(t, ctx, mc, client.NewCreateIndexOption(collName, "embedding", index.NewHNSWIndex(entity.COSINE, 16, 200)))
+		stmLoadAndWait(t, ctx, mc, collName)
 
 		_, err := mc.Insert(ctx, client.NewColumnBasedInsertOption(collName).
 			WithInt64Column("pk", []int64{1, 2}).
@@ -1804,12 +1788,9 @@ func TestStructArrayTextMatchGrowingReopen(t *testing.T) {
 	ss := stmBaseStructSchema(nil)
 	common.CheckErr(t, mc.CreateCollection(ctx, client.NewCreateCollectionOption(collName, stmBaseCollectionSchema(collName, ss)).WithConsistencyLevel(entity.ClStrong)), true)
 	stmRegisterCleanup(t, mc, collName)
-	t1, _ := mc.CreateIndex(ctx, client.NewCreateIndexOption(collName, "embedding", index.NewHNSWIndex(entity.COSINE, 16, 200)))
-	common.CheckErr(t, t1.Await(ctx), true)
-	t2, _ := mc.CreateIndex(ctx, client.NewCreateIndexOption(collName, "reviews[vec]", index.NewHNSWIndex(entity.COSINE, 16, 200)))
-	common.CheckErr(t, t2.Await(ctx), true)
-	lt, _ := mc.LoadCollection(ctx, client.NewLoadCollectionOption(collName))
-	common.CheckErr(t, lt.Await(ctx), true)
+	stmCreateIndexAndWait(t, ctx, mc, client.NewCreateIndexOption(collName, "embedding", index.NewHNSWIndex(entity.COSINE, 16, 200)))
+	stmCreateIndexAndWait(t, ctx, mc, client.NewCreateIndexOption(collName, "reviews[vec]", index.NewHNSWIndex(entity.COSINE, 16, 200)))
+	stmLoadAndWait(t, ctx, mc, collName)
 
 	// Insert batch 1 into Growing segment — DO NOT FLUSH!
 	_, err := mc.Insert(ctx, client.NewColumnBasedInsertOption(collName).
@@ -1889,12 +1870,9 @@ func TestStructArrayTextMatchEdgeSegmentsAndMultiStruct(t *testing.T) {
 		ss := stmBaseStructSchema(nil)
 		common.CheckErr(t, mc.CreateCollection(ctx, client.NewCreateCollectionOption(collName, stmBaseCollectionSchema(collName, ss)).WithConsistencyLevel(entity.ClStrong)), true)
 		stmRegisterCleanup(t, mc, collName)
-		t1, _ := mc.CreateIndex(ctx, client.NewCreateIndexOption(collName, "embedding", index.NewHNSWIndex(entity.COSINE, 16, 200)))
-		common.CheckErr(t, t1.Await(ctx), true)
-		t2, _ := mc.CreateIndex(ctx, client.NewCreateIndexOption(collName, "reviews[vec]", index.NewHNSWIndex(entity.COSINE, 16, 200)))
-		common.CheckErr(t, t2.Await(ctx), true)
-		lt, _ := mc.LoadCollection(ctx, client.NewLoadCollectionOption(collName))
-		common.CheckErr(t, lt.Await(ctx), true)
+		stmCreateIndexAndWait(t, ctx, mc, client.NewCreateIndexOption(collName, "embedding", index.NewHNSWIndex(entity.COSINE, 16, 200)))
+		stmCreateIndexAndWait(t, ctx, mc, client.NewCreateIndexOption(collName, "reviews[vec]", index.NewHNSWIndex(entity.COSINE, 16, 200)))
+		stmLoadAndWait(t, ctx, mc, collName)
 
 		// 1. 0-row collection query must succeed with empty result
 		pks0, _ := stmQueryHits(t, ctx, mc, collName, `MATCH_ANY(reviews, TEXT_MATCH($[body], "york"))`)
@@ -1956,11 +1934,9 @@ func TestStructArrayTextMatchEdgeSegmentsAndMultiStruct(t *testing.T) {
 		common.CheckErr(t, mc.CreateCollection(ctx, client.NewCreateCollectionOption(collName, schema).WithConsistencyLevel(entity.ClStrong)), true)
 		stmRegisterCleanup(t, mc, collName)
 		for _, fn := range []string{"embedding", "reviews[vec]", "notes[vec]"} {
-			it, _ := mc.CreateIndex(ctx, client.NewCreateIndexOption(collName, fn, index.NewHNSWIndex(entity.COSINE, 16, 200)))
-			common.CheckErr(t, it.Await(ctx), true)
+			stmCreateIndexAndWait(t, ctx, mc, client.NewCreateIndexOption(collName, fn, index.NewHNSWIndex(entity.COSINE, 16, 200)))
 		}
-		lt, _ := mc.LoadCollection(ctx, client.NewLoadCollectionOption(collName))
-		common.CheckErr(t, lt.Await(ctx), true)
+		stmLoadAndWait(t, ctx, mc, collName)
 
 		// Row 1: reviews has 1 elem ("alpha"), notes has 3 elems ([nil, "beta", "alpha"]) -> different offsets & counts!
 		// Row 2: reviews has 2 elems (["beta", "gamma"]), notes has 1 elem (["delta"])
@@ -2011,11 +1987,9 @@ func TestStructArrayTextMatchDownstreamPipelines(t *testing.T) {
 	common.CheckErr(t, mc.CreateCollection(ctx, client.NewCreateCollectionOption(collName, stmBaseCollectionSchema(collName, ss)).WithConsistencyLevel(entity.ClStrong)), true)
 	stmRegisterCleanup(t, mc, collName)
 	for _, fn := range []string{"embedding", "reviews[vec]", "reviews[vec2]"} {
-		it, _ := mc.CreateIndex(ctx, client.NewCreateIndexOption(collName, fn, index.NewFlatIndex(entity.COSINE)))
-		common.CheckErr(t, it.Await(ctx), true)
+		stmCreateIndexAndWait(t, ctx, mc, client.NewCreateIndexOption(collName, fn, index.NewFlatIndex(entity.COSINE)))
 	}
-	lt, _ := mc.LoadCollection(ctx, client.NewLoadCollectionOption(collName))
-	common.CheckErr(t, lt.Await(ctx), true)
+	stmLoadAndWait(t, ctx, mc, collName)
 
 	// Insert 6 rows with distinct orthogonal-ish unit vectors for deterministic FLAT ranking
 	mkBasis := func(idx int) []float32 {
@@ -2181,12 +2155,9 @@ func TestStructArrayTextMatchParserBoundaries(t *testing.T) {
 			WithMaxCapacity(stmMaxCapacity).WithNullable(true).WithStructSchema(ss))
 	common.CheckErr(t, mc.CreateCollection(ctx, client.NewCreateCollectionOption(collName, schema).WithConsistencyLevel(entity.ClStrong)), true)
 	stmRegisterCleanup(t, mc, collName)
-	t1, _ := mc.CreateIndex(ctx, client.NewCreateIndexOption(collName, "embedding", index.NewHNSWIndex(entity.COSINE, 16, 200)))
-	common.CheckErr(t, t1.Await(ctx), true)
-	t2, _ := mc.CreateIndex(ctx, client.NewCreateIndexOption(collName, "reviews[vec]", index.NewHNSWIndex(entity.COSINE, 16, 200)))
-	common.CheckErr(t, t2.Await(ctx), true)
-	lt, _ := mc.LoadCollection(ctx, client.NewLoadCollectionOption(collName))
-	common.CheckErr(t, lt.Await(ctx), true)
+	stmCreateIndexAndWait(t, ctx, mc, client.NewCreateIndexOption(collName, "embedding", index.NewHNSWIndex(entity.COSINE, 16, 200)))
+	stmCreateIndexAndWait(t, ctx, mc, client.NewCreateIndexOption(collName, "reviews[vec]", index.NewHNSWIndex(entity.COSINE, 16, 200)))
+	stmLoadAndWait(t, ctx, mc, collName)
 
 	_, err := mc.Insert(ctx, client.NewColumnBasedInsertOption(collName).
 		WithInt64Column("pk", []int64{1, 2, 3, 4}).
@@ -2292,12 +2263,9 @@ func TestStructArrayTextMatchPhraseSlopNonIntKnownBug(t *testing.T) {
 		WithField(entity.NewField().WithName("vec").WithDataType(entity.FieldTypeFloatVector).WithDim(stmDim))
 	common.CheckErr(t, mc.CreateCollection(ctx, client.NewCreateCollectionOption(collName, stmBaseCollectionSchema(collName, ss)).WithConsistencyLevel(entity.ClStrong)), true)
 	stmRegisterCleanup(t, mc, collName)
-	t1, _ := mc.CreateIndex(ctx, client.NewCreateIndexOption(collName, "embedding", index.NewHNSWIndex(entity.COSINE, 16, 200)))
-	common.CheckErr(t, t1.Await(ctx), true)
-	t2, _ := mc.CreateIndex(ctx, client.NewCreateIndexOption(collName, "reviews[vec]", index.NewHNSWIndex(entity.COSINE, 16, 200)))
-	common.CheckErr(t, t2.Await(ctx), true)
-	lt, _ := mc.LoadCollection(ctx, client.NewLoadCollectionOption(collName))
-	common.CheckErr(t, lt.Await(ctx), true)
+	stmCreateIndexAndWait(t, ctx, mc, client.NewCreateIndexOption(collName, "embedding", index.NewHNSWIndex(entity.COSINE, 16, 200)))
+	stmCreateIndexAndWait(t, ctx, mc, client.NewCreateIndexOption(collName, "reviews[vec]", index.NewHNSWIndex(entity.COSINE, 16, 200)))
+	stmLoadAndWait(t, ctx, mc, collName)
 
 	for _, expr := range []string{
 		`MATCH_ANY(reviews, PHRASE_MATCH($[body], "alpha beta", "1"))`,
@@ -2331,12 +2299,9 @@ func TestStructArrayTextMatchLifecycleBoundaries(t *testing.T) {
 		}
 		createAndLoad := func() {
 			common.CheckErr(t, mc.CreateCollection(ctx, client.NewCreateCollectionOption(collName, mkSchema()).WithConsistencyLevel(entity.ClStrong)), true)
-			t1, _ := mc.CreateIndex(ctx, client.NewCreateIndexOption(collName, "embedding", index.NewHNSWIndex(entity.COSINE, 16, 200)))
-			common.CheckErr(t, t1.Await(ctx), true)
-			t2, _ := mc.CreateIndex(ctx, client.NewCreateIndexOption(collName, "reviews[vec]", index.NewHNSWIndex(entity.COSINE, 16, 200)))
-			common.CheckErr(t, t2.Await(ctx), true)
-			lt, _ := mc.LoadCollection(ctx, client.NewLoadCollectionOption(collName))
-			common.CheckErr(t, lt.Await(ctx), true)
+			stmCreateIndexAndWait(t, ctx, mc, client.NewCreateIndexOption(collName, "embedding", index.NewHNSWIndex(entity.COSINE, 16, 200)))
+			stmCreateIndexAndWait(t, ctx, mc, client.NewCreateIndexOption(collName, "reviews[vec]", index.NewHNSWIndex(entity.COSINE, 16, 200)))
+			stmLoadAndWait(t, ctx, mc, collName)
 		}
 		stmRegisterCleanup(t, mc, collName)
 		createAndLoad()
@@ -2418,12 +2383,9 @@ func TestStructArrayTextMatchLifecycleBoundaries(t *testing.T) {
 		stmRegisterCleanup(t, mc, collPart)
 		common.CheckErr(t, mc.CreatePartition(ctx, client.NewCreatePartitionOption(collPart, "p_east")), true)
 		common.CheckErr(t, mc.CreatePartition(ctx, client.NewCreatePartitionOption(collPart, "p_west")), true)
-		t1, _ := mc.CreateIndex(ctx, client.NewCreateIndexOption(collPart, "embedding", index.NewHNSWIndex(entity.COSINE, 16, 200)))
-		common.CheckErr(t, t1.Await(ctx), true)
-		t2, _ := mc.CreateIndex(ctx, client.NewCreateIndexOption(collPart, "reviews[vec]", index.NewHNSWIndex(entity.COSINE, 16, 200)))
-		common.CheckErr(t, t2.Await(ctx), true)
-		lt, _ := mc.LoadCollection(ctx, client.NewLoadCollectionOption(collPart))
-		common.CheckErr(t, lt.Await(ctx), true)
+		stmCreateIndexAndWait(t, ctx, mc, client.NewCreateIndexOption(collPart, "embedding", index.NewHNSWIndex(entity.COSINE, 16, 200)))
+		stmCreateIndexAndWait(t, ctx, mc, client.NewCreateIndexOption(collPart, "reviews[vec]", index.NewHNSWIndex(entity.COSINE, 16, 200)))
+		stmLoadAndWait(t, ctx, mc, collPart)
 
 		_, err := mc.Insert(ctx, client.NewColumnBasedInsertOption(collPart).WithPartition("p_east").
 			WithInt64Column("pk", []int64{1}).
@@ -2464,12 +2426,9 @@ func TestStructArrayTextMatchLifecycleBoundaries(t *testing.T) {
 				WithMaxCapacity(stmMaxCapacity).WithNullable(true).WithStructSchema(ss))
 		common.CheckErr(t, mc.CreateCollection(ctx, client.NewCreateCollectionOption(collPK, pkSchema).WithConsistencyLevel(entity.ClStrong)), true)
 		stmRegisterCleanup(t, mc, collPK)
-		t1p, _ := mc.CreateIndex(ctx, client.NewCreateIndexOption(collPK, "embedding", index.NewHNSWIndex(entity.COSINE, 16, 200)))
-		common.CheckErr(t, t1p.Await(ctx), true)
-		t2p, _ := mc.CreateIndex(ctx, client.NewCreateIndexOption(collPK, "reviews[vec]", index.NewHNSWIndex(entity.COSINE, 16, 200)))
-		common.CheckErr(t, t2p.Await(ctx), true)
-		ltp, _ := mc.LoadCollection(ctx, client.NewLoadCollectionOption(collPK))
-		common.CheckErr(t, ltp.Await(ctx), true)
+		stmCreateIndexAndWait(t, ctx, mc, client.NewCreateIndexOption(collPK, "embedding", index.NewHNSWIndex(entity.COSINE, 16, 200)))
+		stmCreateIndexAndWait(t, ctx, mc, client.NewCreateIndexOption(collPK, "reviews[vec]", index.NewHNSWIndex(entity.COSINE, 16, 200)))
+		stmLoadAndWait(t, ctx, mc, collPK)
 
 		_, err = mc.Insert(ctx, client.NewColumnBasedInsertOption(collPK).
 			WithInt64Column("pk", []int64{1, 2}).
@@ -2548,12 +2507,9 @@ func TestStructArrayTextMatchSecurityBoundaries(t *testing.T) {
 		ss := stmBaseStructSchema(nil)
 		common.CheckErr(t, rootMC.CreateCollection(ctx, client.NewCreateCollectionOption(collName, stmBaseCollectionSchema(collName, ss)).WithConsistencyLevel(entity.ClStrong)), true)
 		stmRegisterCleanup(t, rootMC, collName)
-		t1, _ := rootMC.CreateIndex(ctx, client.NewCreateIndexOption(collName, "embedding", index.NewHNSWIndex(entity.COSINE, 16, 200)))
-		common.CheckErr(t, t1.Await(ctx), true)
-		t2, _ := rootMC.CreateIndex(ctx, client.NewCreateIndexOption(collName, "reviews[vec]", index.NewHNSWIndex(entity.COSINE, 16, 200)))
-		common.CheckErr(t, t2.Await(ctx), true)
-		lt, _ := rootMC.LoadCollection(ctx, client.NewLoadCollectionOption(collName))
-		common.CheckErr(t, lt.Await(ctx), true)
+		stmCreateIndexAndWait(t, ctx, rootMC, client.NewCreateIndexOption(collName, "embedding", index.NewHNSWIndex(entity.COSINE, 16, 200)))
+		stmCreateIndexAndWait(t, ctx, rootMC, client.NewCreateIndexOption(collName, "reviews[vec]", index.NewHNSWIndex(entity.COSINE, 16, 200)))
+		stmLoadAndWait(t, ctx, rootMC, collName)
 
 		_, err := rootMC.Insert(ctx, client.NewColumnBasedInsertOption(collName).
 			WithInt64Column("pk", []int64{1}).
@@ -2838,12 +2794,9 @@ func TestStructArrayTextMatchProbe_P1_1_P1_4_GrowingUncommittedWindow(t *testing
 		common.CheckErr(t, mc.CreateCollection(ctx, client.NewCreateCollectionOption(collName, schema).
 			WithShardNum(1).WithConsistencyLevel(entity.ClStrong)), true)
 		stmRegisterCleanup(t, mc, collName)
-		t1, _ := mc.CreateIndex(ctx, client.NewCreateIndexOption(collName, "embedding", index.NewFlatIndex(entity.L2)))
-		common.CheckErr(t, t1.Await(ctx), true)
-		t2, _ := mc.CreateIndex(ctx, client.NewCreateIndexOption(collName, "reviews[vec]", index.NewFlatIndex(entity.L2)))
-		common.CheckErr(t, t2.Await(ctx), true)
-		lt, _ := mc.LoadCollection(ctx, client.NewLoadCollectionOption(collName))
-		common.CheckErr(t, lt.Await(ctx), true)
+		stmCreateIndexAndWait(t, ctx, mc, client.NewCreateIndexOption(collName, "embedding", index.NewFlatIndex(entity.L2)))
+		stmCreateIndexAndWait(t, ctx, mc, client.NewCreateIndexOption(collName, "reviews[vec]", index.NewFlatIndex(entity.L2)))
+		stmLoadAndWait(t, ctx, mc, collName)
 
 		// Batch 1: establish the growing segment and commit published_end_ > 0.
 		_, err := mc.Insert(ctx, client.NewColumnBasedInsertOption(collName).
@@ -3077,12 +3030,9 @@ func TestStructArrayTextMatchProbe_P2_1_NulByteQueryTruncation(t *testing.T) {
 	common.CheckErr(t, mc.CreateCollection(ctx, client.NewCreateCollectionOption(collName, schema).
 		WithShardNum(1).WithConsistencyLevel(entity.ClStrong)), true)
 	stmRegisterCleanup(t, mc, collName)
-	t1, _ := mc.CreateIndex(ctx, client.NewCreateIndexOption(collName, "embedding", index.NewFlatIndex(entity.L2)))
-	common.CheckErr(t, t1.Await(ctx), true)
-	t2, _ := mc.CreateIndex(ctx, client.NewCreateIndexOption(collName, "reviews[vec]", index.NewFlatIndex(entity.L2)))
-	common.CheckErr(t, t2.Await(ctx), true)
-	lt, _ := mc.LoadCollection(ctx, client.NewLoadCollectionOption(collName))
-	common.CheckErr(t, lt.Await(ctx), true)
+	stmCreateIndexAndWait(t, ctx, mc, client.NewCreateIndexOption(collName, "embedding", index.NewFlatIndex(entity.L2)))
+	stmCreateIndexAndWait(t, ctx, mc, client.NewCreateIndexOption(collName, "reviews[vec]", index.NewFlatIndex(entity.L2)))
+	stmLoadAndWait(t, ctx, mc, collName)
 
 	_, err := mc.Insert(ctx, client.NewColumnBasedInsertOption(collName).
 		WithInt64Column("pk", []int64{1, 2}).
@@ -3174,12 +3124,9 @@ func TestStructArrayTextMatchProbe_SingleSegment32kCrossBatch(t *testing.T) {
 	common.CheckErr(t, mc.CreateCollection(ctx, client.NewCreateCollectionOption(collName, schema).
 		WithShardNum(1).WithConsistencyLevel(entity.ClStrong)), true)
 	stmRegisterCleanup(t, mc, collName)
-	t1, _ := mc.CreateIndex(ctx, client.NewCreateIndexOption(collName, "embedding", index.NewFlatIndex(entity.L2)))
-	common.CheckErr(t, t1.Await(ctx), true)
-	t2, _ := mc.CreateIndex(ctx, client.NewCreateIndexOption(collName, "reviews[vec]", index.NewFlatIndex(entity.L2)))
-	common.CheckErr(t, t2.Await(ctx), true)
-	lt, _ := mc.LoadCollection(ctx, client.NewLoadCollectionOption(collName))
-	common.CheckErr(t, lt.Await(ctx), true)
+	stmCreateIndexAndWait(t, ctx, mc, client.NewCreateIndexOption(collName, "embedding", index.NewFlatIndex(entity.L2)))
+	stmCreateIndexAndWait(t, ctx, mc, client.NewCreateIndexOption(collName, "reviews[vec]", index.NewFlatIndex(entity.L2)))
+	stmLoadAndWait(t, ctx, mc, collName)
 
 	const totalRows = 32769
 	lengths := []int{0, 1, 2, 63, 64, 3, 0, 5}
@@ -3521,12 +3468,9 @@ func TestStructArrayTextMatchProbe_HighNullBackfillVectorOnly16k(t *testing.T) {
 	common.CheckErr(t, mc.CreateCollection(ctx, client.NewCreateCollectionOption(collName, schema).
 		WithShardNum(1).WithConsistencyLevel(entity.ClStrong)), true)
 	stmRegisterCleanup(t, mc, collName)
-	t1, _ := mc.CreateIndex(ctx, client.NewCreateIndexOption(collName, "embedding", index.NewFlatIndex(entity.L2)))
-	common.CheckErr(t, t1.Await(ctx), true)
-	t2, _ := mc.CreateIndex(ctx, client.NewCreateIndexOption(collName, "reviews[vec]", index.NewFlatIndex(entity.L2)))
-	common.CheckErr(t, t2.Await(ctx), true)
-	lt, _ := mc.LoadCollection(ctx, client.NewLoadCollectionOption(collName))
-	common.CheckErr(t, lt.Await(ctx), true)
+	stmCreateIndexAndWait(t, ctx, mc, client.NewCreateIndexOption(collName, "embedding", index.NewFlatIndex(entity.L2)))
+	stmCreateIndexAndWait(t, ctx, mc, client.NewCreateIndexOption(collName, "reviews[vec]", index.NewFlatIndex(entity.L2)))
+	stmLoadAndWait(t, ctx, mc, collName)
 
 	const oldRows = 16385
 	var expOldNullHits []stmElemHit
@@ -3666,12 +3610,9 @@ func TestStructArrayTextMatchProbe_GrowingConcurrentDeleteUpsertPartialUpdate(t 
 	common.CheckErr(t, mc.CreateCollection(ctx, client.NewCreateCollectionOption(collName, schema).
 		WithShardNum(1).WithConsistencyLevel(entity.ClStrong)), true)
 	stmRegisterCleanup(t, mc, collName)
-	t1, _ := mc.CreateIndex(ctx, client.NewCreateIndexOption(collName, "embedding", index.NewFlatIndex(entity.L2)))
-	common.CheckErr(t, t1.Await(ctx), true)
-	t2, _ := mc.CreateIndex(ctx, client.NewCreateIndexOption(collName, "reviews[vec]", index.NewFlatIndex(entity.L2)))
-	common.CheckErr(t, t2.Await(ctx), true)
-	lt, _ := mc.LoadCollection(ctx, client.NewLoadCollectionOption(collName))
-	common.CheckErr(t, lt.Await(ctx), true)
+	stmCreateIndexAndWait(t, ctx, mc, client.NewCreateIndexOption(collName, "embedding", index.NewFlatIndex(entity.L2)))
+	stmCreateIndexAndWait(t, ctx, mc, client.NewCreateIndexOption(collName, "reviews[vec]", index.NewFlatIndex(entity.L2)))
+	stmLoadAndWait(t, ctx, mc, collName)
 
 	// Step 1: Seal 512 baseline PKs (0..511)
 	sealPKs := make([]int64, 512)
@@ -3912,12 +3853,9 @@ func TestStructArrayTextMatchProbe_SameNameDropReaddAndAlterProperties(t *testin
 	common.CheckErr(t, mc.CreateCollection(ctx, client.NewCreateCollectionOption(collName, schema).
 		WithShardNum(1).WithConsistencyLevel(entity.ClStrong)), true)
 	stmRegisterCleanup(t, mc, collName)
-	t1, _ := mc.CreateIndex(ctx, client.NewCreateIndexOption(collName, "embedding", index.NewFlatIndex(entity.L2)))
-	common.CheckErr(t, t1.Await(ctx), true)
-	t2, _ := mc.CreateIndex(ctx, client.NewCreateIndexOption(collName, "reviews[vec]", index.NewFlatIndex(entity.L2)))
-	common.CheckErr(t, t2.Await(ctx), true)
-	lt, _ := mc.LoadCollection(ctx, client.NewLoadCollectionOption(collName))
-	common.CheckErr(t, lt.Await(ctx), true)
+	stmCreateIndexAndWait(t, ctx, mc, client.NewCreateIndexOption(collName, "embedding", index.NewFlatIndex(entity.L2)))
+	stmCreateIndexAndWait(t, ctx, mc, client.NewCreateIndexOption(collName, "reviews[vec]", index.NewFlatIndex(entity.L2)))
+	stmLoadAndWait(t, ctx, mc, collName)
 
 	desc0, err := mc.DescribeCollection(ctx, client.NewDescribeCollectionOption(collName))
 	common.CheckErr(t, err, true)
@@ -3977,8 +3915,7 @@ func TestStructArrayTextMatchProbe_SameNameDropReaddAndAlterProperties(t *testin
 	common.CheckErr(t, err, true)
 	stmFlushAndWait(t, ctx, mc, collName)
 	common.CheckErr(t, mc.ReleaseCollection(ctx, client.NewReleaseCollectionOption(collName)), true)
-	lt2, _ := mc.LoadCollection(ctx, client.NewLoadCollectionOption(collName))
-	common.CheckErr(t, lt2.Await(ctx), true)
+	stmLoadAndWait(t, ctx, mc, collName)
 
 	pksEngStem, _ := stmQueryHits(t, ctx, mc, collName, `MATCH_ANY(reviews, TEXT_MATCH($[body], "run"))`)
 	sort.Slice(pksEngStem, func(i, j int) bool { return pksEngStem[i] < pksEngStem[j] })
@@ -4019,8 +3956,7 @@ func TestStructArrayTextMatchProbe_SameNameDropReaddAndAlterProperties(t *testin
 	t.Logf("Alter reviews[body] nullable=false => err=%v", errAltNull)
 	require.Error(t, errAltNull, "altering nullable on struct sub-field must be rejected")
 
-	lt3, _ := mc.LoadCollection(ctx, client.NewLoadCollectionOption(collName))
-	common.CheckErr(t, lt3.Await(ctx), true)
+	stmLoadAndWait(t, ctx, mc, collName)
 	pksAfter, _ := stmQueryHits(t, ctx, mc, collName, `MATCH_ANY(reviews, TEXT_MATCH($[body], "run"))`)
 	sort.Slice(pksAfter, func(i, j int) bool { return pksAfter[i] < pksAfter[j] })
 	require.Equal(t, []int64{2, 3}, pksAfter)
@@ -4051,12 +3987,9 @@ func TestStructArrayTextMatchProbe_StrictDownstreamNoTieOrdering(t *testing.T) {
 	common.CheckErr(t, mc.CreateCollection(ctx, client.NewCreateCollectionOption(collName, schema).
 		WithShardNum(1).WithConsistencyLevel(entity.ClStrong)), true)
 	stmRegisterCleanup(t, mc, collName)
-	t1, _ := mc.CreateIndex(ctx, client.NewCreateIndexOption(collName, "embedding", index.NewFlatIndex(entity.L2)))
-	common.CheckErr(t, t1.Await(ctx), true)
-	t2, _ := mc.CreateIndex(ctx, client.NewCreateIndexOption(collName, "reviews[vec]", index.NewFlatIndex(entity.L2)))
-	common.CheckErr(t, t2.Await(ctx), true)
-	lt, _ := mc.LoadCollection(ctx, client.NewLoadCollectionOption(collName))
-	common.CheckErr(t, lt.Await(ctx), true)
+	stmCreateIndexAndWait(t, ctx, mc, client.NewCreateIndexOption(collName, "embedding", index.NewFlatIndex(entity.L2)))
+	stmCreateIndexAndWait(t, ctx, mc, client.NewCreateIndexOption(collName, "reviews[vec]", index.NewFlatIndex(entity.L2)))
+	stmLoadAndWait(t, ctx, mc, collName)
 
 	type cand struct {
 		pk     int64
