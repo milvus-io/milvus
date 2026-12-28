@@ -24,11 +24,11 @@
 #include <coroutine>
 #include <cstring>
 #include <system_error>
-#include <utility>
 #include <sys/eventfd.h>
 #include <unistd.h>
 #include "common/EasyAssert.h"
 #include <boost/intrusive/set.hpp>
+#include "folly/io/async/AsyncTimeout.h"
 #include "folly/io/async/EventHandler.h"
 #include "folly/io/async/ScopedEventBaseThread.h"
 
@@ -76,7 +76,8 @@ IoUringExecutor::SetMaxInflight(uint64_t limit) noexcept {
  * suspended coroutine frames until their completion is posted.
  */
 struct IoUringExecutor::Impl final : folly::EventHandler,
-                                     folly::EventBase::LoopCallback {
+                                     folly::EventBase::LoopCallback,
+                                     folly::AsyncTimeout {
     // Weights are ordered Urgent, High, Low. The enum follows the wire values.
     static constexpr size_t
     PriorityIndex(LoadSchedulingPriority priority) noexcept {
@@ -151,8 +152,11 @@ struct IoUringExecutor::Impl final : folly::EventHandler,
     Round all;
     Round ordinary;
     std::atomic<bool> cancellation_pending{false};
-    std::array<Request*, kRingEntries> rejected{};
-    size_t rejected_count{0};
+    // Only [submitted, prepared) is still owned by the submission queue.
+    std::array<Request*, kRingEntries> batch{};
+    size_t submitted{0};
+    size_t prepared{0};
+    unsigned retries{0};
     size_t inflight{0};
     int failure{0};
     int (*submit)(io_uring*);
@@ -167,7 +171,9 @@ struct IoUringExecutor::Impl final : folly::EventHandler,
             worker->getEventBase()->runInEventBaseThreadAndWait([this] {
                 cancelLoopCallback();
                 unregisterHandler();
-                detachEventBase();
+                folly::EventHandler::detachEventBase();
+                cancelTimeout();
+                detachTimeoutManager();
                 if (initialized) {
                     io_uring_queue_exit(&ring);
                     initialized = false;
@@ -223,6 +229,7 @@ struct IoUringExecutor::Impl final : folly::EventHandler,
         }
         bool attached = false;
         worker->getEventBase()->runInEventBaseThreadAndWait([&] {
+            attachTimeoutManager(worker->getEventBase());
             initHandler(worker->getEventBase(),
                         folly::NetworkSocket::fromFd(completion_fd));
             attached = registerHandler(READ | PERSIST);
@@ -256,7 +263,8 @@ struct IoUringExecutor::Impl final : folly::EventHandler,
         auto& queues = request->IsSync() ? sync_pending : pending;
         queues[PriorityIndex(request->order.priority)].insert(*request);
         ++waiting;
-        if (inflight < max_inflight.load(std::memory_order_relaxed) &&
+        if (!prepared &&
+            inflight < max_inflight.load(std::memory_order_relaxed) &&
             !isLoopCallbackScheduled())
             worker->getEventBase()->runInLoop(this);
     }
@@ -345,12 +353,12 @@ struct IoUringExecutor::Impl final : folly::EventHandler,
         unregisterHandler();
         io_uring_queue_exit(&ring);
         initialized = false;
-        const size_t count = std::exchange(rejected_count, 0);
-        for (size_t i = 0; i < count; ++i) Complete(rejected[i], failure);
+        for (; submitted < prepared; ++submitted)
+            Complete(batch[submitted], failure);
     }
 
     void
-    runLoopCallback() noexcept override {
+    PrepareBatch() noexcept {
         const auto current = GetLoadSchedulingWeights();
         if (weights != current) {
             weights = current;
@@ -360,8 +368,6 @@ struct IoUringExecutor::Impl final : folly::EventHandler,
         const auto limit = max_inflight.load(std::memory_order_relaxed);
         // Leave room for a non-sync request unless all I/O is serial.
         const auto sync_limit = limit == 1 ? 1 : std::min(kMaxSyncs, limit - 1);
-        std::array<Request*, kRingEntries> batch;
-        size_t prepared = 0;
         while (inflight + prepared < limit) {
             auto* request = Pop(sync_limit);
             if (!request)
@@ -373,17 +379,33 @@ struct IoUringExecutor::Impl final : folly::EventHandler,
             io_uring_sqe_set_data(sqe, request);
             batch[prepared++] = request;
         }
-        size_t submitted = 0;
+    }
+
+    void
+    timeoutExpired() noexcept override {
+        runLoopCallback();
+    }
+
+    void
+    runLoopCallback() noexcept override {
+        const bool retrying = prepared != 0;
+        if (!retrying)
+            PrepareBatch();
         while (submitted < prepared) {
             const int result = submit(&ring);
             if (result == -EINTR)
                 continue;
             if (result <= 0) {
+                cancelLoopCallback();
+                if (result == -EAGAIN) {
+                    // Let a completion free resources. With an idle ring,
+                    // retry after 1, 2, 4, 8, 16 and 32 ms without spinning.
+                    if (inflight ||
+                        (retries < 6 && scheduleTimeout(1u << retries++)))
+                        return;
+                }
                 // shortcut: ring stays failed until restart; add recovery if needed.
                 failure = result < 0 ? result : -EIO;
-                for (size_t i = submitted; i < prepared; ++i) {
-                    rejected[rejected_count++] = batch[i];
-                }
                 waiting = 0;
                 for (auto* queues : {&pending, &sync_pending})
                     for (auto& queue : *queues)
@@ -392,9 +414,14 @@ struct IoUringExecutor::Impl final : folly::EventHandler,
                 FinishFailure();
                 return;
             }
+            retries = 0;
             submitted += result;
             inflight += result;
         }
+        submitted = prepared = 0;
+        // Arrivals during a retry could not start their own batch.
+        if (retrying && waiting && !isLoopCallbackScheduled())
+            worker->getEventBase()->runInLoop(this);
     }
 
     void
@@ -417,7 +444,8 @@ struct IoUringExecutor::Impl final : folly::EventHandler,
         }
         io_uring_cq_advance(&ring, count);
         inflight -= count;
-        if (waiting && !isLoopCallbackScheduled())
+        if (count && !failure && (waiting || prepared) &&
+            !isLoopCallbackScheduled())
             worker->getEventBase()->runInLoop(this);
         for (size_t i = 0; i < count; ++i) {
             const auto [request, result] = completed[i];

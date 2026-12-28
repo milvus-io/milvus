@@ -76,6 +76,9 @@ class IoUringExecutorTest : public ::testing::Test {
         EXPECT_EQ(std::move(marker).get().value, -ECANCELED);
     }
 
+    void
+    CheckPartialSubmission(int error);
+
     // Inspect or fault-inject submissions on the ring thread. Tests install
     // the hook before starting any requests and drain them before teardown.
     inline static std::function<int(io_uring*)> submit;
@@ -405,9 +408,9 @@ TEST_F(IoUringExecutorTest, FullRingHonorsCancellationWeightsAndSequence) {
     EXPECT_EQ(issued, (std::vector<int>{7, 8, 11, 3, 4, 5, 10, 2, 6, 9, 1, 0}));
 }
 
-TEST_F(IoUringExecutorTest, PartialSubmissionDrainsAcceptedRequestsOnce) {
-    // Use one slot to collect the next batch behind a blocked poll. Once the
-    // limit increases, let the kernel accept one request and reject the rest.
+void
+IoUringExecutorTest::CheckPartialSubmission(int error) {
+    // Hold one slot to collect a batch. Accept one entry and fail the suffix.
     IoUringExecutor::SetMaxInflight(1);
     const int gate = eventfd(0, EFD_CLOEXEC);
     ASSERT_GE(gate, 0);
@@ -416,6 +419,7 @@ TEST_F(IoUringExecutorTest, PartialSubmissionDrainsAcceptedRequestsOnce) {
     };
     std::promise<void> full;
     int calls = 0;
+    folly::CancellationSource admitted;
     submit = [&](io_uring* r) {
         switch (++calls) {
             case 1:
@@ -431,8 +435,17 @@ TEST_F(IoUringExecutorTest, PartialSubmissionDrainsAcceptedRequestsOnce) {
                 r->sq.sqe_tail = tail;
                 return rc;
             }
+            case 4:
+                // A cancellation after admission cannot withdraw the suffix.
+                admitted.requestCancellation();
+                return error;
+            case 5:
+                // The poll and the accepted NOP must have been reaped.
+                EXPECT_EQ(*r->cq.khead, 2);
+                EXPECT_EQ(io_uring_sq_ready(r), 2);
+                return io_uring_submit(r);
             default:
-                return -EIO;
+                return io_uring_submit(r);
         }
     };
     io_uring_sqe sqe{};
@@ -447,7 +460,9 @@ TEST_F(IoUringExecutorTest, PartialSubmissionDrainsAcceptedRequestsOnce) {
     io_uring_prep_nop(&sqe);
     std::vector<Request> jobs;
     jobs.reserve(4);
-    for (int i = 0; i < 4; ++i) jobs.push_back(ring.Submit(sqe, {}));
+    for (int i = 0; i < 3; ++i)
+        jobs.push_back(ring.Submit(sqe, admitted.getToken()));
+    jobs.push_back(ring.Submit(sqe, {}));
     auto queued = folly::coro::co_withExecutor(
                       &worker, folly::coro::collectAllRange(std::move(jobs)))
                       .start();
@@ -461,14 +476,53 @@ TEST_F(IoUringExecutorTest, PartialSubmissionDrainsAcceptedRequestsOnce) {
     ASSERT_EQ(results.size(), 4);
     EXPECT_EQ(results[0].value, 0);
     EXPECT_TRUE(results[0].received_cqe);
+    const bool recovered = error == -EAGAIN;
     for (size_t i = 1; i < results.size(); ++i) {
-        EXPECT_EQ(results[i].value, -EIO);
-        EXPECT_FALSE(results[i].received_cqe);
+        EXPECT_EQ(results[i].value, recovered ? 0 : error);
+        EXPECT_EQ(results[i].received_cqe, recovered);
     }
-    const auto rejected = blockingWait(ring.Submit(sqe, {}));
-    EXPECT_EQ(rejected.value, -EIO);
-    EXPECT_FALSE(rejected.received_cqe);
-    EXPECT_EQ(calls, 4);
+    const auto next = blockingWait(ring.Submit(sqe, {}));
+    EXPECT_EQ(next.value, recovered ? 0 : error);
+    EXPECT_EQ(next.received_cqe, recovered);
+    EXPECT_EQ(calls, recovered ? 7 : 4);
+}
+
+TEST_F(IoUringExecutorTest, PartialSubmissionDrainsAcceptedRequestsOnce) {
+    CheckPartialSubmission(-EIO);
+}
+
+TEST_F(IoUringExecutorTest, PartialSubmissionRetriesOnlyTheSuffix) {
+    CheckPartialSubmission(-EAGAIN);
+}
+
+TEST_F(IoUringExecutorTest, RetriesWithoutInflightCompletions) {
+    int calls = 0;
+    submit = [&](io_uring* r) {
+        EXPECT_EQ(io_uring_sq_ready(r), 1);
+        return ++calls <= 2 ? -EAGAIN : io_uring_submit(r);
+    };
+    io_uring_sqe sqe{};
+    io_uring_prep_nop(&sqe);
+    const auto result = blockingWait(ring.Submit(sqe, {}));
+    EXPECT_EQ(result.value, 0);
+    EXPECT_TRUE(result.received_cqe);
+    EXPECT_EQ(calls, 3);
+}
+
+TEST_F(IoUringExecutorTest, ExhaustsRetriesWithoutInflightCompletions) {
+    int calls = 0;
+    submit = [&](io_uring*) {
+        ++calls;
+        return -EAGAIN;
+    };
+    io_uring_sqe sqe{};
+    io_uring_prep_nop(&sqe);
+    for (int i = 0; i < 2; ++i) {
+        const auto result = blockingWait(ring.Submit(sqe, {}));
+        EXPECT_EQ(result.value, -EAGAIN);
+        EXPECT_FALSE(result.received_cqe);
+        EXPECT_EQ(calls, 7);
+    }
 }
 
 TEST_F(IoUringExecutorTest, ReportsRegistrationFailure) {

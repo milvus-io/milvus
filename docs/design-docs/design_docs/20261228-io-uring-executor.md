@@ -51,8 +51,13 @@ its scheduling quota. After that point cancellation cannot withdraw the
 request, including during preparation or a retry after a partial submission.
 
 An interrupted submit is retried. After a partial submission, the executor
-submits only the remaining entries. A terminal submission error stops new
-work, drains accepted operations and tears down the ring before releasing
+submits only the remaining entries. On `-EAGAIN`, it keeps those entries
+in place and waits for a completion before retrying. With nothing in flight
+it uses up to six timer retries, doubling the delay from 1 ms to 32 ms.
+Submission progress resets the retry budget.
+
+Exhausting the retries or a terminal submission error stops new work,
+drains accepted operations and tears down the ring before releasing
 the unaccepted entries. Future requests on that executor fail with the same
 error. An error in an individual completion affects only that operation.
 The `received_cqe` flag identifies a kernel completion. A malformed close
