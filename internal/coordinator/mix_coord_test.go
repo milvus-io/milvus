@@ -209,6 +209,121 @@ func TestMixCoord_StopMarksAbnormalBeforeCleanup(t *testing.T) {
 	assert.Equal(t, commonpb.StateCode_Abnormal, core.GetStateCode())
 }
 
+func TestMixCoord_ActivationRespectsGracefulStop(t *testing.T) {
+	paramtable.Init()
+
+	t.Run("skips activation when GracefulStop wins", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		core := &mixCoordImpl{
+			ctx:              ctx,
+			cancel:           cancel,
+			streamingCoord:   &streamingcoord.Server{},
+			queryCoordServer: &querycoordv2.Server{},
+			datacoordServer:  &datacoord.Server{},
+			rootcoordServer:  &rootcoord.Core{},
+			recoveryBarrier:  newRecoveryBarrier(),
+		}
+		core.UpdateStateCode(commonpb.StateCode_StandBy)
+
+		onActiveCalled := false
+		core.OnActive(func() {
+			onActiveCalled = true
+		})
+
+		paused := make(chan struct{})
+		resume := make(chan struct{})
+		mgrRouteCalled := false
+
+		dcDDL := mockey.Mock(datacoord.RegisterDDLCallbacks).Return().Build()
+		defer dcDDL.UnPatch()
+		qcDDL := mockey.Mock(querycoordv2.RegisterDDLCallbacks).Return().Build()
+		defer qcDDL.UnPatch()
+		rcDDL := mockey.Mock(rootcoord.RegisterDDLCallbacks).Return().Build()
+		defer rcDDL.UnPatch()
+		walCB := mockey.Mock(RegisterWALCallbacks).To(func(*mixCoordImpl) {
+			close(paused)
+			<-resume
+		}).Build()
+		defer walCB.UnPatch()
+		mgrRoute := mockey.Mock(RegisterMgrRoute).To(func(*mixCoordImpl) {
+			mgrRouteCalled = true
+		}).Build()
+		defer mgrRoute.UnPatch()
+		streamStop := mockey.Mock((*streamingcoord.Server).Stop).Return().Build()
+		defer streamStop.UnPatch()
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			core.enableExternalAccess()
+		}()
+
+		<-paused
+		core.GracefulStop()
+		require.Equal(t, commonpb.StateCode_Abnormal, core.GetStateCode())
+
+		close(resume)
+		<-done
+
+		assert.Equal(t, commonpb.StateCode_Abnormal, core.GetStateCode())
+		assert.False(t, onActiveCalled)
+		assert.False(t, mgrRouteCalled)
+		assert.Nil(t, core.posixCleanupCancel)
+		core.OnActive(func() {
+			onActiveCalled = true
+		})
+		assert.False(t, onActiveCalled)
+
+		select {
+		case <-core.recoveryBarrier.ready:
+			t.Fatal("recovery barrier should remain closed after shutdown")
+		default:
+		}
+	})
+
+	t.Run("activates from StandBy when not stopped", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		core := &mixCoordImpl{
+			ctx:              ctx,
+			cancel:           cancel,
+			queryCoordServer: &querycoordv2.Server{},
+			datacoordServer:  &datacoord.Server{},
+			rootcoordServer:  &rootcoord.Core{},
+			recoveryBarrier:  newRecoveryBarrier(),
+		}
+		defer core.stopPosixCleanupTask()
+		core.UpdateStateCode(commonpb.StateCode_StandBy)
+
+		onActiveCalls := 0
+		core.OnActive(func() {
+			onActiveCalls++
+		})
+		mgrRouteCalled := false
+
+		dcDDL := mockey.Mock(datacoord.RegisterDDLCallbacks).Return().Build()
+		defer dcDDL.UnPatch()
+		qcDDL := mockey.Mock(querycoordv2.RegisterDDLCallbacks).Return().Build()
+		defer qcDDL.UnPatch()
+		rcDDL := mockey.Mock(rootcoord.RegisterDDLCallbacks).Return().Build()
+		defer rcDDL.UnPatch()
+		walCB := mockey.Mock(RegisterWALCallbacks).Return().Build()
+		defer walCB.UnPatch()
+		mgrRoute := mockey.Mock(RegisterMgrRoute).To(func(*mixCoordImpl) {
+			mgrRouteCalled = true
+		}).Build()
+		defer mgrRoute.UnPatch()
+
+		core.enableExternalAccess()
+
+		assert.Equal(t, commonpb.StateCode_Healthy, core.GetStateCode())
+		assert.Equal(t, 1, onActiveCalls)
+		assert.True(t, mgrRouteCalled)
+		require.NoError(t, core.WaitForRecovery(t.Context()))
+	})
+}
+
 // A mixcoord that is still STANDBY when it is stopped never ran initInternal,
 // and its standby goroutine sees context.Canceled from the session. Stop must
 // neither touch the missing file resource observer nor leave that goroutine

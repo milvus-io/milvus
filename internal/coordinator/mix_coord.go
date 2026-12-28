@@ -276,7 +276,9 @@ func (s *mixCoordImpl) enableExternalAccess() {
 	RegisterWALCallbacks(s)
 
 	// Only allocation RPCs can run until every callback is registered.
-	s.startAndUpdateHealthy()
+	if !s.startAndUpdateHealthy() {
+		return
+	}
 	s.recoveryBarrier.Ready()
 }
 
@@ -313,12 +315,15 @@ func (s *mixCoordImpl) Start() error {
 	return nil
 }
 
-// startAndUpdateHealthy is the internal impl actually start mixcoord
-// it could be invoked by:
-// - `Start()` when enableActiveStandBy is false
-// - `activateFunc` when enableActiveStandBy is true
-func (s *mixCoordImpl) startAndUpdateHealthy() {
-	s.UpdateStateCode(commonpb.StateCode_Healthy)
+// startAndUpdateHealthy transitions mixcoord from StandBy to Healthy and
+// starts active-only background work. It returns false when shutdown has
+// already moved the state out of StandBy.
+func (s *mixCoordImpl) startAndUpdateHealthy() bool {
+	if !s.stateCode.CompareAndSwap(int32(commonpb.StateCode_StandBy), int32(commonpb.StateCode_Healthy)) {
+		mlog.Info(s.ctx, "skip mixCoord activation because state is no longer standby",
+			mlog.String("state", s.GetStateCode().String()))
+		return false
+	}
 	// task-creation feature counters (see internal/featureusage)
 	featureusage.SetEnabled(Params.CommonCfg.FeatureUsageCountersEnabled.GetAsBool())
 	s.startPosixCleanupTask()
@@ -333,6 +338,7 @@ func (s *mixCoordImpl) startAndUpdateHealthy() {
 	for _, fn := range fns {
 		fn()
 	}
+	return true
 }
 
 // OnActive runs fn once this replica is ACTIVE: sub-coordinators initialized,
