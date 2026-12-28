@@ -66,6 +66,14 @@ var (
 			Help:      "counter of vectors successfully upserted",
 		}, []string{nodeIDLabelName, databaseLabelName, collectionName})
 
+	ProxyUpdateKeys = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: milvusNamespace,
+			Subsystem: typeutil.ProxyRole,
+			Name:      "update_keys_count",
+			Help:      "Number of primary keys submitted in successful Update requests, including duplicates.",
+		}, []string{nodeIDLabelName})
+
 	ProxyDeleteVectors = newCollectionCounterVec(
 		prometheus.CounterOpts{
 			Namespace: milvusNamespace,
@@ -591,6 +599,7 @@ func RegisterProxy(registry *prometheus.Registry) {
 	registry.MustRegister(ProxyInsertVectors)
 	registry.MustRegister(ProxyUpsertVectors)
 	registry.MustRegister(ProxyUpsertWriteConditionRows)
+	registry.MustRegister(ProxyUpdateKeys)
 	registry.MustRegister(ProxyDeleteVectors)
 	registry.MustRegister(ProxyPathReplaceParentOperations)
 	registry.MustRegister(ProxyPathReplaceMergeLatency)

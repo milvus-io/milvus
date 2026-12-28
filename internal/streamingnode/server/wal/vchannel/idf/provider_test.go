@@ -146,7 +146,7 @@ func TestProviderCreatesNoopRuntimeWhenBM25IsNotLoaded(t *testing.T) {
 	binding, err := prepareTestView(t, runtime.(*Runtime), walview.VChannelWALView{CollectionID: 1, VChannel: "ch", Schema: &schemapb.CollectionSchema{}, SegmentSnapshot: walview.VisibleSegmentSnapshot{DataVersion: qviews.DataVersion{StreamingVersion: 10}}})
 	require.NoError(t, err)
 	require.Empty(t, binding.fields)
-	require.NoError(t, binding.advance(t.Context(), qviews.DataVersion{StreamingVersion: 11}))
+	require.NoError(t, binding.advance(t.Context(), qviews.DataVersion{StreamingVersion: 11}, 0))
 	binding.Release()
 	runtime.Close()
 }

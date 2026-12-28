@@ -1067,7 +1067,7 @@ func TestCommitImportCallback_UncommittedToCompleted(t *testing.T) {
 	err := importMeta.AddJob(ctx, job)
 	assert.NoError(t, err)
 
-	callbacks := newDDLCallbacks(&Server{importMeta: importMeta})
+	callbacks := newDDLCallbacks(seedCollections(&Server{importMeta: importMeta}))
 	err = callbacks.CommitImportV2AckCallback(ctx, buildCommitImportBroadcastResult(1))
 	assert.NoError(t, err)
 
@@ -1090,7 +1090,7 @@ func TestCommitImportCallback_BeforeUncommitted_Retry(t *testing.T) {
 	err := importMeta.AddJob(ctx, job)
 	assert.NoError(t, err)
 
-	callbacks := newDDLCallbacks(&Server{importMeta: importMeta})
+	callbacks := newDDLCallbacks(seedCollections(&Server{importMeta: importMeta}))
 	err = callbacks.CommitImportV2AckCallback(ctx, buildCommitImportBroadcastResult(11))
 	assert.Error(t, err)
 	assert.True(t, errors.Is(err, merr.ErrImportSysFailed))
@@ -1140,7 +1140,7 @@ func TestCommitImportCallback_MissingJob_PrimaryIsNoOp(t *testing.T) {
 
 	// A replayed CommitImport for a job that checkGC already removed must not
 	// keep the broadcast task alive: nothing can create that job again.
-	callbacks := newDDLCallbacks(&Server{importMeta: importMeta})
+	callbacks := newDDLCallbacks(seedCollections(&Server{importMeta: importMeta}))
 	err := callbacks.CommitImportV2AckCallback(ctx, buildCommitImportBroadcastResult(13))
 	assert.NoError(t, err)
 	assert.Nil(t, importMeta.GetJob(ctx, 13))
@@ -1153,7 +1153,7 @@ func TestCommitImportCallback_MissingJob_SecondaryRetries(t *testing.T) {
 
 	// On a secondary the replicated CommitImport can arrive before the local
 	// Import ack callback creates the job, so the callback must wait.
-	callbacks := newDDLCallbacks(&Server{importMeta: importMeta})
+	callbacks := newDDLCallbacks(seedCollections(&Server{importMeta: importMeta}))
 	err := callbacks.CommitImportV2AckCallback(ctx, buildCommitImportBroadcastResult(13))
 	assert.Error(t, err)
 	assert.True(t, errors.Is(err, merr.ErrImportSysFailed))
@@ -1191,7 +1191,7 @@ func TestCommitImportCallback_RetryAfterUncommitted(t *testing.T) {
 	err := importMeta.AddJob(ctx, job)
 	assert.NoError(t, err)
 
-	callbacks := newDDLCallbacks(&Server{importMeta: importMeta})
+	callbacks := newDDLCallbacks(seedCollections(&Server{importMeta: importMeta}))
 	err = callbacks.CommitImportV2AckCallback(ctx, buildCommitImportBroadcastResult(12))
 	assert.Error(t, err)
 
@@ -1221,7 +1221,7 @@ func TestRollbackImportCallback_TransitionToFailed(t *testing.T) {
 	err := importMeta.AddJob(ctx, job)
 	assert.NoError(t, err)
 
-	callbacks := newDDLCallbacks(&Server{importMeta: importMeta})
+	callbacks := newDDLCallbacks(seedCollections(&Server{importMeta: importMeta}))
 	err = callbacks.RollbackImportV2AckCallback(ctx, buildRollbackImportBroadcastResult(2))
 	assert.NoError(t, err)
 
@@ -1252,7 +1252,7 @@ func TestCommitImportCallback_AfterAbort_NoOp(t *testing.T) {
 	err := importMeta.AddJob(ctx, job)
 	assert.NoError(t, err)
 
-	callbacks := newDDLCallbacks(&Server{importMeta: importMeta})
+	callbacks := newDDLCallbacks(seedCollections(&Server{importMeta: importMeta}))
 	err = callbacks.CommitImportV2AckCallback(ctx, buildCommitImportBroadcastResult(3))
 	assert.NoError(t, err)
 
@@ -1276,7 +1276,7 @@ func TestRollbackImportCallback_AfterCommit_NoOp(t *testing.T) {
 	err := importMeta.AddJob(ctx, job)
 	assert.NoError(t, err)
 
-	callbacks := newDDLCallbacks(&Server{importMeta: importMeta})
+	callbacks := newDDLCallbacks(seedCollections(&Server{importMeta: importMeta}))
 	err = callbacks.RollbackImportV2AckCallback(ctx, buildRollbackImportBroadcastResult(4))
 	assert.NoError(t, err)
 
@@ -1292,7 +1292,7 @@ func TestRollbackImportCallback_AfterBroadcastStarted_NoOp(t *testing.T) {
 	require.NoError(t, imports.AddJob(ctx, &bulkimport.Job{
 		ImportJob: &datapb.ImportJob{JobID: 5, State: internalpb.ImportJobState_Uncommitted, CommitBroadcastStarted: true},
 	}))
-	callbacks := newDDLCallbacks(&Server{importMeta: imports})
+	callbacks := newDDLCallbacks(seedCollections(&Server{importMeta: imports}))
 	require.NoError(t, callbacks.RollbackImportV2AckCallback(ctx, buildRollbackImportBroadcastResult(5)))
 	require.Equal(t, internalpb.ImportJobState_Uncommitted, imports.GetJob(ctx, 5).GetState())
 }
@@ -1322,7 +1322,7 @@ func TestImportAckCallbacks_CommitVsAbort_Race(t *testing.T) {
 			})
 			assert.NoError(t, err)
 
-			callbacks := newDDLCallbacks(&Server{importMeta: importMeta})
+			callbacks := newDDLCallbacks(seedCollections(&Server{importMeta: importMeta}))
 
 			start := make(chan struct{})
 			var commitErr, rollbackErr error
@@ -1361,7 +1361,7 @@ func newBroadcastImportTestServer(t *testing.T, job bulkimport.ImportJob) *Serve
 	require.NoError(t, err)
 	require.NoError(t, imports.AddJob(t.Context(), job))
 	server := &Server{meta: m, importMeta: imports}
-	server.ddl = newDDLCallbacks(server)
+	server.ddl = newDDLCallbacks(seedCollections(server))
 	return server
 }
 
@@ -1473,7 +1473,7 @@ func TestBroadcastCommitImportMarksStartedAfterPreparation(t *testing.T) {
 	}).Build()
 	defer prepare.UnPatch()
 	server := &Server{meta: meta.NewMetaWithCollections(&meta.CollectionInfo{ID: 100}), importMeta: imports}
-	server.ddl = newDDLCallbacks(server)
+	server.ddl = newDDLCallbacks(seedCollections(server))
 	require.ErrorIs(t, server.broadcastCommitImportMessage(ctx, job), merr.ErrServiceUnavailable)
 	require.False(t, imports.GetJob(ctx, 7).GetCommitBroadcastStarted())
 	require.Nil(t, capture.captured)
@@ -1728,7 +1728,7 @@ func TestUpdateImportAckCallback_FirstApply(t *testing.T) {
 	job := newIDRangeTestJob(21, internalpb.ImportJobState_PreImporting)
 	require.NoError(t, importMeta.AddJob(ctx, job))
 
-	callbacks := newDDLCallbacks(&Server{importMeta: importMeta})
+	callbacks := newDDLCallbacks(seedCollections(&Server{importMeta: importMeta}))
 	require.NoError(t, callbacks.UpdateImportAckCallback(ctx,
 		buildUpdateImportBroadcastResult(21, validIDRangeFileRanges(), 0)))
 
@@ -1759,7 +1759,7 @@ func TestUpdateImportAckCallback_AppliesInAssigningIDRange(t *testing.T) {
 	job := newIDRangeTestJob(24, internalpb.ImportJobState_AssigningIDRange)
 	require.NoError(t, importMeta.AddJob(ctx, job))
 
-	callbacks := newDDLCallbacks(&Server{importMeta: importMeta})
+	callbacks := newDDLCallbacks(seedCollections(&Server{importMeta: importMeta}))
 	require.NoError(t, callbacks.UpdateImportAckCallback(ctx,
 		buildUpdateImportBroadcastResult(24, validIDRangeFileRanges(), 0)))
 
@@ -1778,7 +1778,7 @@ func TestUpdateImportAckCallback_RedeliveryIdempotentAndFirstWins(t *testing.T) 
 	importMeta, _ := newTestImportMeta(t)
 	job := newIDRangeTestJob(22, internalpb.ImportJobState_PreImporting)
 	require.NoError(t, importMeta.AddJob(ctx, job))
-	callbacks := newDDLCallbacks(&Server{importMeta: importMeta})
+	callbacks := newDDLCallbacks(seedCollections(&Server{importMeta: importMeta}))
 
 	// First apply.
 	require.NoError(t, callbacks.UpdateImportAckCallback(ctx,
@@ -1811,7 +1811,7 @@ func TestUpdateImportAckCallback_RedeliveryIdempotentAndFirstWins(t *testing.T) 
 func TestUpdateImportAckCallback_JobNotFoundNoOp(t *testing.T) {
 	ctx := context.Background()
 	importMeta, _ := newTestImportMeta(t)
-	callbacks := newDDLCallbacks(&Server{importMeta: importMeta})
+	callbacks := newDDLCallbacks(seedCollections(&Server{importMeta: importMeta}))
 
 	freshTick := tsoutil.ComposeTSByTime(time.Now())
 	for _, tick := range []uint64{freshTick, 0} {
@@ -1837,7 +1837,7 @@ func TestUpdateImportAckCallback_TerminalStatesNoOp(t *testing.T) {
 			job := newIDRangeTestJob(41, state)
 			require.NoError(t, importMeta.AddJob(ctx, job))
 
-			callbacks := newDDLCallbacks(&Server{importMeta: importMeta})
+			callbacks := newDDLCallbacks(seedCollections(&Server{importMeta: importMeta}))
 			assert.NoError(t, callbacks.UpdateImportAckCallback(ctx,
 				buildUpdateImportBroadcastResult(41, validIDRangeFileRanges(), 0)))
 
@@ -1890,7 +1890,7 @@ func TestUpdateImportAckCallback_ProtocolViolationsFailJob(t *testing.T) {
 			job := newIDRangeTestJob(51, internalpb.ImportJobState_PreImporting)
 			require.NoError(t, importMeta.AddJob(ctx, job))
 
-			callbacks := newDDLCallbacks(&Server{importMeta: importMeta})
+			callbacks := newDDLCallbacks(seedCollections(&Server{importMeta: importMeta}))
 			assert.NoError(t, callbacks.UpdateImportAckCallback(ctx,
 				buildUpdateImportBroadcastResult(51, tc.idRanges, 0)))
 
@@ -1926,7 +1926,7 @@ func TestUpdateImportAckCallback_UncommittedWithoutRangesFailsJob(t *testing.T) 
 	}
 	require.NoError(t, importMeta.AddJob(ctx, job))
 
-	callbacks := newDDLCallbacks(&Server{importMeta: importMeta})
+	callbacks := newDDLCallbacks(seedCollections(&Server{importMeta: importMeta}))
 	require.NoError(t, callbacks.UpdateImportAckCallback(ctx,
 		buildUpdateImportBroadcastResult(26, validIDRangeFileRanges(), 0)))
 
@@ -1957,7 +1957,7 @@ func TestAssignAndBroadcastUpdateImport_MessageShape(t *testing.T) {
 
 	server := seedCollections(&Server{allocator: alloc},
 		&meta.CollectionInfo{ID: 7, DatabaseName: "test_db", Schema: &schemapb.CollectionSchema{Name: "test_collection"}})
-	server.ddl = newDDLCallbacks(server)
+	server.ddl = newDDLCallbacks(seedCollections(server))
 	job := &bulkimport.Job{
 		ImportJob: &datapb.ImportJob{
 			JobID:        9,
@@ -2103,7 +2103,7 @@ func TestImportAckCallback_DropsControlChannelFromJobChannels(t *testing.T) {
 
 	server := &Server{allocator: &ackAllocator{}, handler: &ackHandler{}, importMeta: &ackMeta{}}
 	server.stateCode.Store(commonpb.StateCode_Healthy)
-	callbacks := newDDLCallbacks(server)
+	callbacks := newDDLCallbacks(seedCollections(server))
 	require.NoError(t, callbacks.ImportV1AckCallback(context.Background(), result))
 	require.NotNil(t, saved)
 	assert.Equal(t, int64(1), saved.GetJobID())
@@ -2135,7 +2135,7 @@ func TestUpdateImportAckCallback_V3JobUncommittedWithoutRangesFailsJob(t *testin
 	}
 	require.NoError(t, importMeta.AddJob(ctx, job))
 
-	callbacks := newDDLCallbacks(&Server{importMeta: importMeta})
+	callbacks := newDDLCallbacks(seedCollections(&Server{importMeta: importMeta}))
 	require.NoError(t, callbacks.UpdateImportAckCallback(ctx,
 		buildUpdateImportBroadcastResult(27, validIDRangeFileRanges(), 0)))
 

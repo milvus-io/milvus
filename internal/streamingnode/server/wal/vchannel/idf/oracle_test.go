@@ -208,14 +208,14 @@ func TestRuntimePreparesOneSharedOracle(t *testing.T) {
 	field := &fieldResource{key: fieldKey{fieldID: 102}, oracle: r, refs: 1}
 	module := &Runtime{fields: map[fieldKey]*fieldResource{field.key: field}}
 	binding := &viewBinding{runtime: module, fields: []*fieldResource{field}, resolved: true}
-	require.NoError(t, binding.advance(context.Background(), qviews.DataVersion{StreamingVersion: 11}))
-	require.NoError(t, binding.advance(context.Background(), version))
+	require.NoError(t, binding.advance(context.Background(), qviews.DataVersion{StreamingVersion: 11}, 0))
+	require.NoError(t, binding.advance(context.Background(), version, 0))
 	require.Eventually(t, func() bool {
 		r.mu.RLock()
 		defer r.mu.RUnlock()
 		return r.currentVersion.EQ(version)
 	}, time.Second, time.Millisecond)
-	require.NoError(t, module.BeforeRelease(context.Background(), version))
+	require.NoError(t, module.BeforeRelease(context.Background(), version, 0))
 	results, err := binding.BuildIDFBatch(context.Background(), []queryresource.IDFRequest{{FieldID: 102}, {FieldID: 102}})
 	require.NoError(t, err)
 	require.Len(t, results, 2)
@@ -226,7 +226,7 @@ func TestRuntimePreparesOneSharedOracle(t *testing.T) {
 	require.Error(t, err)
 	_, err = binding.BuildIDFBatch(context.Background(), nil)
 	require.Error(t, err)
-	require.NoError(t, module.BeforeRelease(context.Background(), version))
+	require.NoError(t, module.BeforeRelease(context.Background(), version, 0))
 	module.Advance(version)
 }
 

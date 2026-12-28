@@ -55,14 +55,21 @@ func (it *InsertTask) reassignAutoIDForIdempotencyIfNeeded(ctx context.Context, 
 	}
 
 	log := mlog.With(mlog.String("collectionName", it.insertMsg.GetCollectionName()))
-	channelNames, err := it.chMgr.GetVChannels(it.collectionID)
-	if err != nil {
-		log.Warn(ctx, "get vChannels for idempotent autoID assignment failed",
-			mlog.Int64("collectionID", it.collectionID),
-			mlog.Err(err))
-		return err
+	// Reuse the (vChannels, writeRoute) snapshot pinned together in PreExecute so a
+	// concurrent split cannot advance vChannels independently of writeRoute. Fall
+	// back to chMgr only when PreExecute's cache entry omitted VChannels (legacy tests).
+	channelNames := it.vChannels
+	if len(channelNames) == 0 && it.writeRoute == nil {
+		var err error
+		channelNames, err = it.chMgr.GetVChannels(it.collectionID)
+		if err != nil {
+			log.Warn(ctx, "get vChannels for idempotent autoID assignment failed",
+				mlog.Int64("collectionID", it.collectionID),
+				mlog.Err(err))
+			return err
+		}
+		it.vChannels = channelNames
 	}
-	it.vChannels = channelNames
 	if err := it.reassignAutoIDForStableIdempotency(primaryFieldSchema, channelNames); err != nil {
 		log.Warn(ctx, "stabilize idempotent autoID assignment failed", mlog.Err(err))
 		return err

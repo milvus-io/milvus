@@ -510,7 +510,10 @@ SegmentInternalInterface::RetrieveWithSnapshot(
     milvus::futures::throwIfCancelled(cancel_token);
     // A filter can select only long values from a mostly NULL growing field.
     // Check the fields actually returned, excluding deferred projections.
-    if (type() == SegmentType::Growing && result_rows > 0) {
+    // Aggregation has no output fields. Its rows are partial groups, and only
+    // the final page counts against the limit.
+    if (type() == SegmentType::Growing && result_rows > 0 &&
+        !plan->field_ids_.empty()) {
         const auto& fields = results->fields_data();
         check_decoded_size =
             std::any_of(fields.begin(), fields.end(), [](const auto& field) {

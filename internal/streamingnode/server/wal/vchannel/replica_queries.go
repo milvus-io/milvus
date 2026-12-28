@@ -428,6 +428,7 @@ func (q *ReplicaQueries) installReplicaViewLocked(ctx context.Context, meta *vie
 		return nil
 	}
 	vchannel := meta.Vchannel
+	view.RequiredStreamingVersion = meta.RequiredStreamingVersion
 	var covered atomic.Int64
 	covered.Store(meta.RequiredStreamingVersion)
 	view.SyncShardAssignments = func(ctx context.Context, required int64, enqueue func(walview.VChannelResourceEvent) bool) error {

@@ -189,6 +189,7 @@ func (m *Manager) Release(req snview.ReleaseResource) {
 	var task *scheduledBuild
 	var advanceRuntime *QueryRuntime
 	var advance qviews.DataVersion
+	var advanceRequired int64
 	var hasAdvance bool
 	var resources *viewResources
 
@@ -200,7 +201,7 @@ func (m *Manager) Release(req snview.ReleaseResource) {
 		}
 		m.releasePartitionStatsLocked(ref.statsResources)
 		delete(m.refs, req.Key)
-		advance, hasAdvance = minQueryViewDataVersion(m.refs)
+		advance, advanceRequired, hasAdvance = minQueryViewReleaseTarget(m.refs)
 		advanceRuntime = m.runtime
 	}
 	if len(m.refs) == 0 {
@@ -253,7 +254,10 @@ func (m *Manager) Release(req snview.ReleaseResource) {
 			}
 		}}, nodescheduler.WithPriority(5))
 	} else if hasAdvance && advanceRuntime != nil {
-		m.scheduler.Submit(resourceReleaseTask{runtime: advanceRuntime, resources: resources, version: advance, onDropped: req.OnDropped}, nodescheduler.WithPriority(5))
+		m.scheduler.Submit(resourceReleaseTask{
+			runtime: advanceRuntime, resources: resources, version: advance,
+			requiredStreamingVersion: advanceRequired, onDropped: req.OnDropped,
+		}, nodescheduler.WithPriority(5))
 	} else {
 		m.submitCallback(req.OnDropped)
 	}
@@ -313,7 +317,8 @@ func (m *Manager) OldestDataVersion() (qviews.DataVersion, bool) {
 			}
 		}
 	}
-	return minQueryViewDataVersion(m.refs)
+	version, _, ok := minQueryViewReleaseTarget(m.refs)
+	return version, ok
 }
 
 func (m *Manager) Close() {

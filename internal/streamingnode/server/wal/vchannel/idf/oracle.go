@@ -207,20 +207,22 @@ func (s *growingStatsStore) cleanup(currentDataVersion qviews.DataVersion, curre
 }
 
 type idfDiff struct {
-	target     qviews.DataVersion
-	positive   bm25Stats
-	negative   bm25Stats
-	nextSealed map[int64]*datapb.StreamingNodeBM25Resource
+	requiredStreamingVersion int64
+	target                   qviews.DataVersion
+	positive                 bm25Stats
+	negative                 bm25Stats
+	nextSealed               map[int64]*datapb.StreamingNodeBM25Resource
 }
 
 type materializationCall struct {
-	waiters int
-	warm    *warmReadDemand
-	target  qviews.DataVersion
-	ctx     context.Context
-	cancel  context.CancelFunc
-	done    chan struct{}
-	err     error
+	waiters                  int
+	warm                     *warmReadDemand
+	requiredStreamingVersion int64
+	target                   qviews.DataVersion
+	ctx                      context.Context
+	cancel                   context.CancelFunc
+	done                     chan struct{}
+	err                      error
 }
 
 type oracleRuntime struct {
@@ -237,16 +239,20 @@ type oracleRuntime struct {
 	ctx             context.Context
 	cancel          context.CancelFunc
 
-	advanceMu       sync.Mutex
-	mu              sync.RWMutex
-	lazy            bool
-	closed          bool
-	currentVersion  qviews.DataVersion
-	currentStats    bm25Stats
-	currentSealed   map[int64]*datapb.StreamingNodeBM25Resource
-	currentGrowing  map[int64]struct{}
-	materialization *materializationCall
-	growingStore    *growingStatsStore
+	advanceMu                       sync.Mutex
+	mu                              sync.RWMutex
+	lazy                            bool
+	closed                          bool
+	currentVersion                  qviews.DataVersion
+	currentRequiredStreamingVersion int64
+	// Only replica snapshots can distinguish future flushes from missing seals.
+	sealCoverageKnown    bool
+	appliedSealedVersion int64
+	currentStats         bm25Stats
+	currentSealed        map[int64]*datapb.StreamingNodeBM25Resource
+	currentGrowing       map[int64]struct{}
+	materialization      *materializationCall
+	growingStore         *growingStatsStore
 
 	functionKey string // Owns the exact immutable schema and managed BM25 runners.
 	closeOnce   sync.Once
@@ -267,19 +273,20 @@ func newOracleRuntime(
 		}
 	}()
 	r := &oracleRuntime{
-		provider:        provider,
-		lazy:            lazy,
-		collectionID:    walView.CollectionID,
-		vchannel:        walView.VChannel,
-		partitionIDs:    slices.Clone(walView.PartitionIDs),
-		fieldIDs:        loadFieldIDs(walView.RequiredFields),
-		barrier:         walView.ResourceEventBarrier,
-		ctx:             lifetime,
-		cancel:          cancel,
-		loadInfoVersion: walView.LoadInfoVersion,
-		schema:          walView.Schema,
-		currentVersion:  walView.SegmentSnapshot.DataVersion,
-		growingStore:    newGrowingStatsStore(walView.Schema, loadFieldIDs(walView.RequiredFields)),
+		provider:                        provider,
+		lazy:                            lazy,
+		collectionID:                    walView.CollectionID,
+		vchannel:                        walView.VChannel,
+		partitionIDs:                    slices.Clone(walView.PartitionIDs),
+		fieldIDs:                        loadFieldIDs(walView.RequiredFields),
+		barrier:                         walView.ResourceEventBarrier,
+		ctx:                             lifetime,
+		cancel:                          cancel,
+		loadInfoVersion:                 walView.LoadInfoVersion,
+		schema:                          walView.Schema,
+		currentVersion:                  walView.SegmentSnapshot.DataVersion,
+		currentRequiredStreamingVersion: walView.RequiredStreamingVersion,
+		growingStore:                    newGrowingStatsStore(walView.Schema, loadFieldIDs(walView.RequiredFields)),
 	}
 	defer func() {
 		if !keep && r.functionKey != "" {
@@ -406,6 +413,10 @@ func (r *oracleRuntime) BuildIDF(ctx context.Context, _ qviews.DataVersion, fiel
 }
 
 func (r *oracleRuntime) PrepareDataVersion(ctx context.Context, target qviews.DataVersion) error {
+	return r.prepareDataVersion(ctx, target, 0)
+}
+
+func (r *oracleRuntime) prepareDataVersion(ctx context.Context, target qviews.DataVersion, requiredStreamingVersion int64) error {
 	ctx, cancel := context.WithCancel(ctx)
 	stop := context.AfterFunc(r.ctx, cancel)
 	defer stop()
@@ -423,7 +434,17 @@ func (r *oracleRuntime) PrepareDataVersion(ctx context.Context, target qviews.Da
 		return context.Canceled
 	}
 	if !target.GT(r.currentVersion) {
+		var stale *materializationCall
+		if target.EQ(r.currentVersion) && requiredStreamingVersion > r.currentRequiredStreamingVersion {
+			r.currentRequiredStreamingVersion = requiredStreamingVersion
+			if call := r.materialization; r.lazy && r.currentStats == nil && call != nil && call.requiredStreamingVersion < requiredStreamingVersion {
+				stale = call
+			}
+		}
 		r.mu.Unlock()
+		if stale != nil {
+			stale.cancel()
+		}
 		return nil
 	}
 	if r.lazy && r.currentStats == nil {
@@ -433,17 +454,19 @@ func (r *oracleRuntime) PrepareDataVersion(ctx context.Context, target qviews.Da
 		}
 		call := r.materialization
 		r.currentVersion = target
+		requiredStreamingVersion = max(r.currentRequiredStreamingVersion, requiredStreamingVersion)
+		r.currentRequiredStreamingVersion = requiredStreamingVersion
 		r.currentGrowing = nil
 		r.growingStore.cleanup(target, nil)
-		if call != nil && !call.target.EQ(target) {
+		r.mu.Unlock()
+		if call != nil && (!call.target.EQ(target) || call.requiredStreamingVersion < requiredStreamingVersion) {
 			// Keep the canceled read registered so View release can wait for it.
 			call.cancel()
 		}
-		r.mu.Unlock()
 		return nil
 	}
 	r.mu.Unlock()
-	diff, err := r.computeDiff(ctx, target)
+	diff, err := r.computeDiff(ctx, target, requiredStreamingVersion)
 	if err != nil {
 		return err
 	}
@@ -510,10 +533,11 @@ func (r *oracleRuntime) awaitMaterializationAt(ctx context.Context, target *qvie
 			}
 			materializationCtx, cancel := context.WithCancel(r.ctx)
 			call = &materializationCall{
-				target: r.currentVersion,
-				ctx:    materializationCtx,
-				cancel: cancel,
-				done:   make(chan struct{}),
+				target:                   r.currentVersion,
+				requiredStreamingVersion: r.currentRequiredStreamingVersion,
+				ctx:                      materializationCtx,
+				cancel:                   cancel,
+				done:                     make(chan struct{}),
 			}
 			if target != nil {
 				call.warm = &warmReadDemand{}
@@ -554,7 +578,7 @@ func (r *oracleRuntime) awaitMaterializationAt(ctx context.Context, target *qvie
 			return false, err
 		}
 		r.mu.RLock()
-		targetChanged := !r.currentVersion.EQ(call.target)
+		targetChanged := !r.currentVersion.EQ(call.target) || r.currentRequiredStreamingVersion != call.requiredStreamingVersion
 		closed := r.closed
 		r.mu.RUnlock()
 		if call.err == errNoWarmCapacity {
@@ -619,15 +643,16 @@ func (r *oracleRuntime) materialize(call *materializationCall) (resultErr error)
 	if err := call.ctx.Err(); err != nil {
 		return err
 	}
-	if r.closed {
+	if r.closed || r.materialization != call || r.currentStats != nil || !r.currentVersion.EQ(call.target) ||
+		r.currentRequiredStreamingVersion != call.requiredStreamingVersion {
 		return context.Canceled
 	}
-	if r.materialization != call || r.currentStats != nil || !r.currentVersion.EQ(call.target) {
-		return nil
+	if r.sealCoverageKnown && r.appliedSealedVersion < call.requiredStreamingVersion {
+		return merr.WrapErrServiceNotReadyMsg("BM25 shard seal sync is pending for streaming version %d", call.requiredStreamingVersion)
 	}
 	for id, segment := range r.growingStore.segments {
 		_, sealedHere := sealed[id]
-		if segment.sealedAt == nil && (segment.flushed || sealedHere) {
+		if segment.sealedAt == nil && (sealedHere || (!r.sealCoverageKnown && segment.flushed)) {
 			return merr.WrapErrServiceNotReadyMsg("BM25 segment %d final commit is pending", id)
 		}
 	}
@@ -661,7 +686,17 @@ func (r *oracleRuntime) ApplyLiveEvent(ctx context.Context, event walview.VChann
 	if event.SegmentSealed != nil {
 		r.applySegmentSealed(event.SegmentSealed.SegmentID, event.SegmentSealed.SealedAtDataVersion)
 	}
+	if event.SealedVersionCovered != nil {
+		r.applySealedVersionCovered(event.SealedVersionCovered.StreamingVersion)
+	}
 	return nil
+}
+
+func (r *oracleRuntime) applySealedVersionCovered(version int64) {
+	r.mu.Lock()
+	r.sealCoverageKnown = true
+	r.appliedSealedVersion = max(r.appliedSealedVersion, version)
+	r.mu.Unlock()
 }
 
 // The old oracle keeps its historical contributions after a function is
@@ -819,7 +854,7 @@ func sameSealedResource(a, b *datapb.StreamingNodeBM25Resource) bool {
 	return proto.Equal(a, respelled)
 }
 
-func (r *oracleRuntime) computeDiff(ctx context.Context, target qviews.DataVersion) (*idfDiff, error) {
+func (r *oracleRuntime) computeDiff(ctx context.Context, target qviews.DataVersion, requiredStreamingVersion int64) (*idfDiff, error) {
 	resources, err := r.provider.getSealedBM25Resources(ctx, r.collectionID, r.vchannel, target, r.partitionIDs, r.loadInfoVersion)
 	if err != nil {
 		return nil, err
@@ -851,7 +886,10 @@ func (r *oracleRuntime) computeDiff(ctx context.Context, target qviews.DataVersi
 	if err != nil {
 		return nil, err
 	}
-	return &idfDiff{target: target, positive: positive, negative: negative, nextSealed: next}, nil
+	return &idfDiff{
+		target: target, requiredStreamingVersion: requiredStreamingVersion,
+		positive: positive, negative: negative, nextSealed: next,
+	}, nil
 }
 
 func (r *oracleRuntime) commitDiff(ctx context.Context, diff *idfDiff) error {
@@ -871,9 +909,12 @@ func (r *oracleRuntime) commitDiff(ctx context.Context, diff *idfDiff) error {
 	if !diff.target.GT(r.currentVersion) {
 		return nil
 	}
+	if r.sealCoverageKnown && r.appliedSealedVersion < diff.requiredStreamingVersion {
+		return nodescheduler.ErrDelay
+	}
 	for id, segment := range r.growingStore.segments {
 		_, sealed := diff.nextSealed[id]
-		if segment.sealedAt == nil && (segment.flushed || sealed) {
+		if segment.sealedAt == nil && (sealed || (!r.sealCoverageKnown && segment.flushed)) {
 			return nodescheduler.ErrDelay
 		}
 	}
@@ -898,6 +939,7 @@ func (r *oracleRuntime) commitDiff(ctx context.Context, diff *idfDiff) error {
 		stats.ApplyDelta(diff.positive[field], diff.negative[field])
 	}
 	r.currentVersion, r.currentSealed, r.currentGrowing = diff.target, diff.nextSealed, nextGrowing
+	r.currentRequiredStreamingVersion = max(r.currentRequiredStreamingVersion, diff.requiredStreamingVersion)
 	r.growingStore.cleanup(r.currentVersion, r.currentGrowing)
 	return nil
 }

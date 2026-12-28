@@ -19,8 +19,10 @@ package reducestream
 import (
 	"context"
 	"io"
+	"math"
 	"sync"
 
+	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 
 	commonpb "github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
@@ -199,127 +201,315 @@ func decodeChunk(chunk *internalpb.SearchResults, nq, topK int64) (*schemapb.Sea
 	return reduce.NormalizeSearchResultTopks(data, nq)
 }
 
-// SplitSearchResult splits one complete Search result into query-major Chunks.
-// A nonempty result that needs only one Chunk is returned unchanged, not copied.
-func SplitSearchResult(result *internalpb.SearchResults, chunkBytes int) ([]*internalpb.SearchResults, error) {
+// countIDsWire counts entries in a serialized schemapb.IDs message without
+// allocating. Returns (_, false) on malformed or non-trivial wire layouts so
+// callers fall back to full decoding.
+func countIDsWire(b []byte) (int64, bool) {
+	var hitCount int64
+	var oneofNum protowire.Number
+	for len(b) > 0 {
+		num, typ, n := protowire.ConsumeTag(b)
+		if n < 0 {
+			return 0, false
+		}
+		b = b[n:]
+		if typ != protowire.BytesType {
+			return 0, false
+		}
+		v, m := protowire.ConsumeBytes(b)
+		if m < 0 {
+			return 0, false
+		}
+		b = b[m:]
+		if (num != 1 && num != 2) || oneofNum != 0 {
+			return 0, false
+		}
+		oneofNum = num
+		var count int64
+		for len(v) > 0 {
+			fnum, ftyp, fn := protowire.ConsumeTag(v)
+			if fn < 0 || fnum != 1 {
+				return 0, false
+			}
+			v = v[fn:]
+			switch num {
+			case 1: // LongArray.data
+				switch ftyp {
+				case protowire.VarintType:
+					_, vm := protowire.ConsumeVarint(v)
+					if vm < 0 {
+						return 0, false
+					}
+					v = v[vm:]
+					count++
+				case protowire.BytesType:
+					packed, pm := protowire.ConsumeBytes(v)
+					if pm < 0 {
+						return 0, false
+					}
+					v = v[pm:]
+					for len(packed) > 0 {
+						_, vm := protowire.ConsumeVarint(packed)
+						if vm < 0 {
+							return 0, false
+						}
+						packed = packed[vm:]
+						count++
+					}
+				default:
+					return 0, false
+				}
+			case 2: // StringArray.data
+				if ftyp != protowire.BytesType {
+					return 0, false
+				}
+				_, sm := protowire.ConsumeBytes(v)
+				if sm < 0 {
+					return 0, false
+				}
+				v = v[sm:]
+				count++
+			}
+		}
+		hitCount = count
+	}
+	return hitCount, oneofNum != 0
+}
+
+// canForwardSmallSearchBlob checks top-level protobuf framing, dimensions,
+// score/ID counts, and Topks consistency of a small SlicedBlob without
+// unmarshaling it. Every reducible field expands by at most 8x from its wire
+// encoding (packed int64 varint 0 = 1 byte -> 8 bytes), so a blob with
+// len(blob) <= chunkBytes/8 is guaranteed to fit in one Chunk. Any mismatch or
+// malformed encoding returns false so SplitSearchResult falls back to
+// buffer.accept for authoritative validation and error reporting.
+func canForwardSmallSearchBlob(blob []byte, nq, topK int64) bool {
+	var blobNQ, blobTopK int64
+	var scoreCount, hitCount, topkLen, topkSum int64
+	var idsSeen bool
+	for b := blob; len(b) > 0; {
+		num, typ, n := protowire.ConsumeTag(b)
+		if n < 0 {
+			return false
+		}
+		b = b[n:]
+		switch num {
+		case 1: // SearchResultData.num_queries
+			if typ != protowire.VarintType {
+				return false
+			}
+			v, m := protowire.ConsumeVarint(b)
+			if m < 0 {
+				return false
+			}
+			blobNQ = int64(v)
+			b = b[m:]
+		case 2: // SearchResultData.top_k
+			if typ != protowire.VarintType {
+				return false
+			}
+			v, m := protowire.ConsumeVarint(b)
+			if m < 0 {
+				return false
+			}
+			blobTopK = int64(v)
+			b = b[m:]
+		case 4: // SearchResultData.scores
+			switch typ {
+			case protowire.BytesType:
+				v, m := protowire.ConsumeBytes(b)
+				if m < 0 || len(v)%4 != 0 {
+					return false
+				}
+				scoreCount += int64(len(v) / 4)
+				b = b[m:]
+			case protowire.Fixed32Type:
+				_, m := protowire.ConsumeFixed32(b)
+				if m < 0 {
+					return false
+				}
+				scoreCount++
+				b = b[m:]
+			default:
+				return false
+			}
+		case 5: // SearchResultData.ids
+			if idsSeen || typ != protowire.BytesType {
+				return false
+			}
+			v, m := protowire.ConsumeBytes(b)
+			if m < 0 {
+				return false
+			}
+			c, ok := countIDsWire(v)
+			if !ok {
+				return false
+			}
+			hitCount = c
+			idsSeen = true
+			b = b[m:]
+		case 6: // SearchResultData.topks
+			switch typ {
+			case protowire.BytesType:
+				packed, m := protowire.ConsumeBytes(b)
+				if m < 0 {
+					return false
+				}
+				b = b[m:]
+				for len(packed) > 0 {
+					v, vm := protowire.ConsumeVarint(packed)
+					if vm < 0 || int64(v) < 0 || int64(v) > math.MaxInt64-topkSum {
+						return false
+					}
+					packed = packed[vm:]
+					topkLen++
+					topkSum += int64(v)
+				}
+			case protowire.VarintType:
+				v, m := protowire.ConsumeVarint(b)
+				if m < 0 || int64(v) < 0 || int64(v) > math.MaxInt64-topkSum {
+					return false
+				}
+				b = b[m:]
+				topkLen++
+				topkSum += int64(v)
+			default:
+				return false
+			}
+		case 15: // SearchResultData.element_indices
+			// Fall back so buffer.accept / reducibleByteSize validates element index count.
+			return false
+		default:
+			m := protowire.ConsumeFieldValue(num, typ, b)
+			if m < 0 {
+				return false
+			}
+			b = b[m:]
+		}
+	}
+	return blobNQ == nq && blobTopK == topK &&
+		scoreCount > 0 && idsSeen && hitCount == scoreCount &&
+		topkLen == nq && topkSum == scoreCount
+}
+
+// SplitSearchResult emits one complete Search result as query-major Chunks.
+// A nonempty result that needs only one Chunk is forwarded unchanged, not copied.
+func SplitSearchResult(result *internalpb.SearchResults, chunkBytes int, send func(*internalpb.SearchResults) error) error {
 	if result == nil {
-		return nil, merr.WrapErrServiceInternalMsg("SplitSearchResult requires a Search result")
+		return merr.WrapErrServiceInternalMsg("SplitSearchResult requires a Search result")
 	}
 	if !merr.Ok(result.GetStatus()) {
-		return nil, merr.Error(result.GetStatus())
+		return merr.Error(result.GetStatus())
 	}
 	if result.GetNumQueries() <= 0 {
-		return nil, merr.WrapErrServiceInternalMsg("SplitSearchResult requires a positive nq, got %d", result.GetNumQueries())
+		return merr.WrapErrServiceInternalMsg("SplitSearchResult requires a positive nq, got %d", result.GetNumQueries())
 	}
 	if result.GetTopK() <= 0 {
-		return nil, merr.WrapErrServiceInternalMsg("SplitSearchResult requires a positive topK, got %d", result.GetTopK())
+		return merr.WrapErrServiceInternalMsg("SplitSearchResult requires a positive topK, got %d", result.GetTopK())
 	}
 	if chunkBytes <= 0 {
-		return nil, merr.WrapErrServiceInternalMsg("SplitSearchResult requires positive Chunk bytes, got %d", chunkBytes)
+		return merr.WrapErrServiceInternalMsg("SplitSearchResult requires positive Chunk bytes, got %d", chunkBytes)
+	}
+	if send == nil {
+		return merr.WrapErrServiceInternalMsg("SplitSearchResult requires a send callback")
+	}
+
+	if blob := result.GetSlicedBlob(); result.GetResultData() == nil && result.GetHitLocations() == nil && len(blob) > 0 && len(blob) <= chunkBytes/8 {
+		if canForwardSmallSearchBlob(blob, result.GetNumQueries(), result.GetTopK()) {
+			return send(result)
+		}
 	}
 
 	buffer := &orderedChildBuffer{}
 	data, err := buffer.accept(result, result.GetNumQueries(), result.GetTopK())
 	if err != nil {
-		return nil, err
+		return err
 	}
 	if !buffer.hasUnit() {
+		if len(result.GetSlicedBlob()) == 0 && data == result.GetResultData() {
+			return send(result)
+		}
 		chunk := proto.Clone(result).(*internalpb.SearchResults)
 		chunk.SlicedBlob = nil
 		chunk.SlicedNumCount = 0
 		chunk.SlicedOffset = 0
 		chunk.ResultData = proto.Clone(data).(*schemapb.SearchResultData)
-		return []*internalpb.SearchResults{chunk}, nil
+		return send(chunk)
 	}
 
-	chunks := make([]*internalpb.SearchResults, 0)
 	// Copy consecutive rows without restarting the validity scan at each Chunk.
 	// Sizing has its own cursor because it can advance ahead of copying.
 	copyFieldIndexComputers := make(map[*schemapb.SearchResultData]*typeutil.FieldDataIdxComputer)
+	first := true
+	emit := func(units []searchReduceUnit) error {
+		chunk, err := buildSearchChunk(
+			units,
+			result.GetNumQueries(),
+			result.GetTopK(),
+			result.GetMetricType(),
+			result.GetIsTopkReduce(),
+			result.GetIsRecallEvaluation(),
+			copyFieldIndexComputers,
+		)
+		if err != nil {
+			return err
+		}
+		if first {
+			chunk.SealedSegmentIDsSearched = append([]int64(nil), result.GetSealedSegmentIDsSearched()...)
+			chunk.ChannelIDsSearched = append([]string(nil), result.GetChannelIDsSearched()...)
+			chunk.GlobalSealedSegmentIDs = append([]int64(nil), result.GetGlobalSealedSegmentIDs()...)
+			if result.GetCostAggregation() != nil {
+				chunk.CostAggregation = proto.Clone(result.GetCostAggregation()).(*internalpb.CostAggregation)
+			}
+			if len(result.GetChannelsMvcc()) > 0 {
+				chunk.ChannelsMvcc = make(map[string]uint64, len(result.GetChannelsMvcc()))
+				for channel, timestamp := range result.GetChannelsMvcc() {
+					chunk.ChannelsMvcc[channel] = timestamp
+				}
+			}
+			chunk.ScannedRemoteBytes = result.GetScannedRemoteBytes()
+			chunk.ScannedTotalBytes = result.GetScannedTotalBytes()
+			chunk.FeatureBits = result.GetFeatureBits()
+			chunk.FilterValidCounts = append([]int64(nil), result.GetFilterValidCounts()...)
+			chunk.ResultData.AllSearchCount = data.GetAllSearchCount()
+			first = false
+		}
+		return send(chunk)
+	}
+
 	start := 0
 	accumulatedBytes := 0
 	for end, unit := range buffer.units {
 		unitBytes, err := buffer.reducibleByteSize(unit)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		if unitBytes > chunkBytes && accumulatedBytes > 0 {
-			chunk, err := buildSearchChunk(
-				buffer.units[start:end],
-				result.GetNumQueries(),
-				result.GetTopK(),
-				result.GetMetricType(),
-				result.GetIsTopkReduce(),
-				result.GetIsRecallEvaluation(),
-				copyFieldIndexComputers,
-			)
-			if err != nil {
-				return nil, err
+			if err := emit(buffer.units[start:end]); err != nil {
+				return err
 			}
-			chunks = append(chunks, chunk)
 			start = end
 			accumulatedBytes = 0
 		}
 		accumulatedBytes += unitBytes
 		if start == 0 && end == len(buffer.units)-1 {
-			// All Units fit one Chunk under the existing sizing rules. Preserve the
+			// All Units fit one Chunk under the existing sizing rules. Forward the
 			// original payload (including SlicedBlob) instead of rebuilding every hit.
-			return []*internalpb.SearchResults{result}, nil
+			return send(result)
 		}
 		if accumulatedBytes < chunkBytes {
 			continue
 		}
-		chunk, err := buildSearchChunk(
-			buffer.units[start:end+1],
-			result.GetNumQueries(),
-			result.GetTopK(),
-			result.GetMetricType(),
-			result.GetIsTopkReduce(),
-			result.GetIsRecallEvaluation(),
-			copyFieldIndexComputers,
-		)
-		if err != nil {
-			return nil, err
+		if err := emit(buffer.units[start : end+1]); err != nil {
+			return err
 		}
-		chunks = append(chunks, chunk)
 		start = end + 1
 		accumulatedBytes = 0
 	}
 	if start < len(buffer.units) {
-		chunk, err := buildSearchChunk(
-			buffer.units[start:],
-			result.GetNumQueries(),
-			result.GetTopK(),
-			result.GetMetricType(),
-			result.GetIsTopkReduce(),
-			result.GetIsRecallEvaluation(),
-			copyFieldIndexComputers,
-		)
-		if err != nil {
-			return nil, err
-		}
-		chunks = append(chunks, chunk)
+		return emit(buffer.units[start:])
 	}
-
-	first := chunks[0]
-	first.SealedSegmentIDsSearched = append([]int64(nil), result.GetSealedSegmentIDsSearched()...)
-	first.ChannelIDsSearched = append([]string(nil), result.GetChannelIDsSearched()...)
-	first.GlobalSealedSegmentIDs = append([]int64(nil), result.GetGlobalSealedSegmentIDs()...)
-	if result.GetCostAggregation() != nil {
-		first.CostAggregation = proto.Clone(result.GetCostAggregation()).(*internalpb.CostAggregation)
-	}
-	if len(result.GetChannelsMvcc()) > 0 {
-		first.ChannelsMvcc = make(map[string]uint64, len(result.GetChannelsMvcc()))
-		for channel, timestamp := range result.GetChannelsMvcc() {
-			first.ChannelsMvcc[channel] = timestamp
-		}
-	}
-	first.ScannedRemoteBytes = result.GetScannedRemoteBytes()
-	first.ScannedTotalBytes = result.GetScannedTotalBytes()
-	first.FeatureBits = result.GetFeatureBits()
-	first.FilterValidCounts = append([]int64(nil), result.GetFilterValidCounts()...)
-	first.ResultData.AllSearchCount = data.GetAllSearchCount()
-	return chunks, nil
+	return nil
 }
 
 type searchGroup struct {
