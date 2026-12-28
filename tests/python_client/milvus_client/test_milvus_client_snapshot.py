@@ -2439,6 +2439,7 @@ class TestMilvusClientSnapshotDataIntegrity(TestMilvusClientSnapshotBase):
             records = list(fastavro.reader(io.BytesIO(avro_bytes)))
             assert len(records) == 1, f"Expected 1 record in {manifest_key}, got {len(records)}"
             lob_root = seg_base.rsplit("/", 1)[0] + "/lobs/"
+            seen = set()
             for entry in records[0].get("lob_files") or []:
                 assert int(entry["field_id"]) == int(field_id), (
                     f"Unexpected LOB field_id in {manifest_key}: expected {field_id}, got {entry}"
@@ -2460,6 +2461,8 @@ class TestMilvusClientSnapshotDataIntegrity(TestMilvusClientSnapshotBase):
                 assert 0 < int(entry["valid_rows"]) <= int(entry["total_rows"]), (
                     f"Invalid LOB row counts in {manifest_key}: {entry}"
                 )
+                assert lob_key not in seen, f"Duplicate LOB registration in {manifest_key}: {lob_key}"
+                seen.add(lob_key)
                 stat = store.stat_object(bucket, lob_key)
                 assert stat.size > 0, f"Target-owned LOB object {lob_key} is empty"
                 verified_lob_keys.add(lob_key)
