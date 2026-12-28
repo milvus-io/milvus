@@ -628,7 +628,7 @@ func TestBroadcastFlushAllWaitsForEveryVChannel(t *testing.T) {
 	}
 }
 
-func TestDeletePinsGlobalCheckpointEvenAfterSummaryPersistence(t *testing.T) {
+func TestDurableSummaryAllowsCheckpointBeforeL0(t *testing.T) {
 	ctx := context.Background()
 	initial := &utility.WALCheckpoint{MessageID: rmq.NewRmqID(1), TimeTick: 10}
 	storage := newTestRecoveryStorage(t, initial)
@@ -662,10 +662,8 @@ func TestDeletePinsGlobalCheckpointEvenAfterSummaryPersistence(t *testing.T) {
 	storage.observeMessage(ctx, tick)
 	require.Len(t, tasks, 1)
 	require.Error(t, tasks[0].Execute(ctx))
-	require.Equal(t, uint64(10), storage.ackTracker.CompletedPoint().TimeTick)
-	if batch := storage.consumeDirtySnapshot(); batch != nil {
-		require.Equal(t, uint64(10), batch.Checkpoint.TimeTick)
-	}
+	require.EqualValues(t, 30, storage.ackTracker.CompletedPoint().TimeTick)
+	require.EqualValues(t, 30, storage.consumeDirtySnapshot().Checkpoint.TimeTick)
 	outputErr = nil
 	require.NoError(t, tasks[0].Execute(ctx))
 	batch := storage.consumeDirtySnapshot()

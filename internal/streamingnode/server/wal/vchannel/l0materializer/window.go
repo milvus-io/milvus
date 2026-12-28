@@ -62,6 +62,8 @@ type L0Materializer struct {
 	activeGoal            uint64
 	capacityProbeThrough  uint64
 	materializeUpperBound uint64
+	upperBoundSeq         uint64
+	pressureThrough       uint64
 	reader                walsummary.TransformReader
 	materializeMaxRows    uint64
 	materializeMaxBytes   uint64
@@ -111,7 +113,27 @@ func (m *L0Materializer) ObserveMessage(msg message.ImmutableMessage) {
 
 // SetMaterializeUpperBound independently wakes work after L1 final commit.
 func (m *L0Materializer) SetMaterializeUpperBound(tt uint64) bool {
+	return m.setUpperBound(0, tt)
+}
+
+// SyncMaterializeUpperBound ignores callbacks overtaken by a newer L1 snapshot.
+// The owner assigns sequence numbers under its lock but submits work outside it.
+func (m *L0Materializer) SyncMaterializeUpperBound(seq, tt uint64) bool {
+	if seq == 0 {
+		return false
+	}
+	return m.setUpperBound(seq, tt)
+}
+
+func (m *L0Materializer) setUpperBound(seq, tt uint64) bool {
 	m.mu.Lock()
+	if seq != 0 {
+		if seq <= m.upperBoundSeq {
+			m.mu.Unlock()
+			return false
+		}
+		m.upperBoundSeq = seq
+	}
 	if tt == m.materializeUpperBound {
 		m.mu.Unlock()
 		return false
@@ -157,6 +179,37 @@ func (m *L0Materializer) RequestBacklogThrough(through uint64) {
 	m.submit(task)
 }
 
+// PromoteThrough raises the priority of admitted work without forcing a
+// below-capacity Delete tail. A blocked Flush can become runnable on L1 commit.
+func (m *L0Materializer) PromoteThrough(through uint64) {
+	m.mu.Lock()
+	m.pressureThrough = max(m.pressureThrough, through)
+	task := m.task
+	promote := task != nil && m.underPressureLocked(task.target)
+	m.mu.Unlock()
+	if promote {
+		task.priority.Promote()
+	}
+}
+
+func (m *L0Materializer) underPressureLocked(target uint64) bool {
+	return target <= m.pressureThrough ||
+		len(m.pendingFlushes) > 0 && m.pendingFlushes[0].Message().TimeTick() <= m.pressureThrough
+}
+
+// SYNC_UP requests can arrive without a FlushBarrier. Recheck the first
+// outstanding cut on every batch, coalescing only gaps without Deletes.
+func (m *L0Materializer) limitToFlushLocked(target uint64) uint64 {
+	if len(m.pendingFlushes) > 0 {
+		first := m.pendingFlushes[0].Message().TimeTick()
+		if first > m.materializedTimeTick && first < target &&
+			(m.reader == nil || m.reader.TransformStats(m.vchannel, first, target).UpperBytes > 0) {
+			return first
+		}
+	}
+	return target
+}
+
 func (m *L0Materializer) scheduleLocked() *materializeTask {
 	safe := min(m.requestedThrough, m.materializeUpperBound)
 	if m.runtime.Scheduler == nil || m.task != nil || safe <= m.materializedTimeTick {
@@ -177,9 +230,9 @@ func (m *L0Materializer) scheduleLocked() *materializeTask {
 		if m.activeGoal > safe {
 			return nil
 		}
-		target = m.activeGoal
+		target = m.limitToFlushLocked(m.activeGoal)
 	case flushThrough > m.materializedTimeTick:
-		target = flushThrough
+		target = m.limitToFlushLocked(flushThrough)
 		m.activeGoal = target
 	case min(m.backlogThrough, safe) > m.materializedTimeTick:
 		target = min(m.backlogThrough, safe)
@@ -195,23 +248,33 @@ func (m *L0Materializer) scheduleLocked() *materializeTask {
 		capacity = true
 	}
 	m.task = &materializeTask{materializer: m, target: target, capacity: capacity}
+	if m.underPressureLocked(target) {
+		m.task.priority.Promote()
+	}
 	return m.task
 }
 
 func (m *L0Materializer) submit(task *materializeTask) {
 	if task != nil {
-		m.runtime.Scheduler.Submit(task, nodescheduler.WithPriority(moduleapi.PriorityData))
+		task.priority.Submit(m.runtime.Scheduler, task)
 	}
 }
 
 func (m *L0Materializer) materialize(ctx context.Context, target uint64, capacity bool) error {
 	m.mu.Lock()
 	after := m.materializedTimeTick
-	target = min(target, m.requestedThrough, m.materializeUpperBound)
+	safe := min(target, m.requestedThrough, m.materializeUpperBound)
 	m.mu.Unlock()
-	if target <= after {
+	if safe <= after {
 		return nil
 	}
+	// Keep fenced work scheduled: Release has no wakeup callback. Complete
+	// the pre-cut prefix first, as its handles may be holding the fence.
+	bound := m.runtime.FlushBarrier.AllowedUpperBound(m.vchannel)
+	if bound <= after {
+		return nodescheduler.ErrDelay
+	}
+	target = min(safe, bound)
 	if m.reader == nil {
 		return merr.WrapErrServiceInternalMsg("L0 materializer summary reader is nil")
 	}
@@ -221,6 +284,9 @@ func (m *L0Materializer) materialize(ctx context.Context, target uint64, capacit
 			return err
 		}
 		if !ready {
+			if bound < safe {
+				return nodescheduler.ErrDelay
+			}
 			m.mu.Lock()
 			m.capacityProbeThrough = max(m.capacityProbeThrough, target)
 			m.mu.Unlock()
