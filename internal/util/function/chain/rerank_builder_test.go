@@ -213,6 +213,7 @@ func (s *RerankBuilderTestSuite) TestBuildRRFChainKOutOfRange() {
 		name string
 		k    string
 	}{
+		{"k is NaN", "NaN"},
 		{"k is zero", "0"},
 		{"k is negative", "-1"},
 		{"k exceeds upper bound", "16385"},
@@ -234,7 +235,7 @@ func (s *RerankBuilderTestSuite) TestBuildRRFChainKOutOfRange() {
 			}
 
 			_, err := BuildRerankChain(collSchema, funcScoreSchema, searchMetrics, searchParams, s.pool)
-			s.Error(err)
+			s.Require().Error(err)
 			s.Contains(err.Error(), "The rank params k should be in range (0, 16384)")
 		})
 	}

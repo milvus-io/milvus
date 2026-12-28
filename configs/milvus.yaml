@@ -2183,6 +2183,9 @@ function:
           credential:  # The name in the crendential configuration item
           enable: true # Whether to enable voyageai model service
           url:  # Your voyageai rerank url, Default is the official rerank url
+    mmr:
+      maxCandidateSize: 1024 # Maximum candidate_size accepted by the MMR reranker, that is, the maximum number of top search results MMR diversifies per query. Invalid or non-positive values fall back to 1024.
+      maxSimilarityOps: 1000000000 # Maximum estimated vector element operations per MMR request. The budget covers the full candidate window for every query, summed over all positive-weight fields. Invalid or non-positive values fall back to 1000000000.
   analyzer:
     local_resource_path:  # Admission directory for new or changed analyzer dictionaries. Empty uses localStorage.path/analyzer. Existing schemas retain their paths; new reads reject symbolic links. Restart required.
     max_dict_size: 67108864 # Maximum dictionary bytes for new or changed analyzers and inline requests. Existing schemas are not rechecked. Must be positive; restart required.

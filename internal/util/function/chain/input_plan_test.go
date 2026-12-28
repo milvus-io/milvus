@@ -46,6 +46,28 @@ func functionChainInputPlanTestSchema(dynamic bool) *schemapb.CollectionSchema {
 	}
 }
 
+func TestCompileMMRInputPlanKeepsFieldOrder(t *testing.T) {
+	schema := functionChainInputPlanTestSchema(false)
+	dense := &schemapb.FieldSchema{FieldID: 104, Name: "dense", DataType: schemapb.DataType_FloatVector}
+	sparse := &schemapb.FieldSchema{FieldID: 105, Name: "sparse", DataType: schemapb.DataType_SparseFloatVector}
+	schema.Fields = append(schema.Fields, dense, sparse)
+	repr := &ChainRepr{Stage: types.StageL2Rerank, Operators: []OperatorRepr{
+		{Type: types.OpTypeMMR, Inputs: []string{"sparse", "dense"}},
+		{Type: types.OpTypeSort, Inputs: []string{"price"}},
+	}}
+	plan, err := CompileDataFrameInputPlan(repr, schema)
+	require.NoError(t, err)
+	require.Equal(t, []int64{105, 104, 101}, plan.PhysicalFieldIDs())
+	require.Same(t, sparse, plan.Inputs[0].VectorField)
+	require.Same(t, dense, plan.Inputs[1].VectorField)
+	require.Nil(t, plan.Inputs[2].VectorField)
+
+	// A duplicate must never collapse two weights onto one input column.
+	repr.Operators[0].Inputs[1] = "sparse"
+	_, err = CompileDataFrameInputPlan(repr, schema)
+	require.ErrorContains(t, err, "duplicate vector input field")
+}
+
 func TestFunctionChainUserVisibleSchema(t *testing.T) {
 	schema := functionChainInputPlanTestSchema(true)
 	require.Same(t, schema, userVisibleSchema(schema))
