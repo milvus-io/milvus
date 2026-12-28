@@ -27,7 +27,6 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/distributed/streaming"
 	"github.com/milvus-io/milvus/internal/proxy/taskmodel"
-	"github.com/milvus-io/milvus/internal/util/hookutil"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
@@ -125,12 +124,8 @@ func (t *UpdateTask) PreExecute(ctx context.Context) error {
 			return err
 		}
 	}
-	var cipher *message.CipherConfig
-	if hookutil.IsClusterEncryptionEnabled() {
-		cipher = hookutil.GetEzByCollProperties(schema.GetProperties(), info.CollID).AsMessageConfig()
-	}
 	keys := deduplicateUpdatePKs(request.GetPrimaryKeys())
-	t.msgs, err = buildUpdateMessages(info.CollID, schema.Version, partitionID, info.VChannels, keys, assignments, cipher)
+	t.msgs, err = buildUpdateMessages(info.CollID, schema.Version, partitionID, info.VChannels, keys, assignments)
 	return err
 }
 
@@ -149,7 +144,7 @@ func deduplicateUpdatePKs(ids *schemapb.IDs) *schemapb.IDs {
 func (t *UpdateTask) Execute(ctx context.Context) error {
 	resp := streaming.WAL().AppendMessages(ctx, t.msgs...)
 	invalidateMismatchedWriteSchema(ctx, t.GetMetaCache(), t.info.CollID, resp)
-	if err := unwrapStreamingMutationError(resp, t.msgs); err != nil {
+	if err := unwrapStreamingMutationError(resp, t.msgs, false); err != nil {
 		if status.AsStreamingError(err).IsSchemaVersionMismatch() {
 			return merr.ErrCollectionSchemaMismatch
 		}
@@ -165,7 +160,7 @@ func (t *UpdateTask) Execute(ctx context.Context) error {
 	return nil
 }
 
-func buildUpdateMessages(collectionID int64, schemaVersion int32, partitionID int64, channels []string, ids *schemapb.IDs, assignments []*messagespb.UpdateAssignment, cipher *message.CipherConfig) ([]message.MutableMessage, error) {
+func buildUpdateMessages(collectionID int64, schemaVersion int32, partitionID int64, channels []string, ids *schemapb.IDs, assignments []*messagespb.UpdateAssignment) ([]message.MutableMessage, error) {
 	params := paramtable.Get()
 	groups := make([]*schemapb.IDs, len(channels))
 	if len(channels) == 1 && typeutil.GetSizeOfIDs(ids) > 0 {
@@ -196,7 +191,7 @@ func buildUpdateMessages(collectionID int64, schemaVersion int32, partitionID in
 		}
 		body.PrimaryKeys = keys
 		msg, err := message.NewUpdateMessageBuilderV2().WithVChannel(channel).WithHeader(header).
-			WithBody(body).WithCipher(cipher).BuildMutable()
+			WithBody(body).BuildMutable()
 		if err != nil {
 			return nil, err
 		}

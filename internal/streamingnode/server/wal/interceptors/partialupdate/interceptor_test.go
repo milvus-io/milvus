@@ -927,6 +927,7 @@ func TestPKUpdateBodyDirectWAL(t *testing.T) {
 			defer gate.SwapTempValue(old)
 			manager := mock_shards.NewMockShardManager(t)
 			manager.EXPECT().CheckIfCollectionSchemaVersionMatch(mock.Anything).Return(int32(7), nil).Maybe()
+			manager.EXPECT().GetCollectionSchemaSnapshot(int64(10)).Return(&schemapb.CollectionSchema{}).Maybe()
 			env := newPartialUpdateChainTestEnvWithShardManager(t.Context(), t, nil, func(*txn.TxnManager) shards.ShardManager { return manager }, true)
 			require.Equal(t, enable, env.partial.enableCAS)
 			for _, replicated := range []bool{false, true} {
@@ -999,6 +1000,7 @@ func TestUpdateBodyDecodedOncePerAppend(t *testing.T) {
 		CollectionId: 10, SchemaVersion: proto.Int32(7),
 	}).Return(int32(7), nil).Times(3)
 	manager.EXPECT().CheckIfPartitionExists(shards.PartitionUniqueKey{CollectionID: 10, PartitionID: 20}).Return(nil).Once()
+	manager.EXPECT().GetCollectionSchemaSnapshot(int64(10)).Return(&schemapb.CollectionSchema{}).Times(3)
 	env := newPartialUpdateChainTestEnvWithShardManager(t.Context(), t, nil, func(*txn.TxnManager) shards.ShardManager {
 		return manager
 	}, true)

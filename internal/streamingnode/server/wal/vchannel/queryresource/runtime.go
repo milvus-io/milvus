@@ -439,9 +439,13 @@ func (r *QueryRuntime) drainReady() {
 			return
 		}
 		// Ready resources may already be visible to queries. Keep live application
-		// independent of preparation cancellation, and fail critically on error:
-		// an event may have partially mutated multiple modules.
-		if err := r.applyBatch(context.Background(), batch); err != nil {
+		// independent of preparation cancellation, cancel only when the runtime
+		// itself is closing, and fail critically on non-shutdown errors: an event
+		// may have partially mutated multiple modules.
+		if err := r.applyBatch(r.ctx, batch); err != nil {
+			if r.ctx.Err() != nil {
+				return
+			}
 			panic(merr.Wrap(err, "failed to apply live event to ready query runtime"))
 		}
 	}
@@ -464,10 +468,16 @@ func (r *QueryRuntime) takeDrainBatch() ([]walview.VChannelResourceEvent, bool) 
 func (r *QueryRuntime) applyBatch(ctx context.Context, batch []walview.VChannelResourceEvent) error {
 	r.applyMu.Lock()
 	defer r.applyMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	r.mu.Lock()
 	modules := append([]QueryRuntimeModule(nil), r.modules...)
 	r.mu.Unlock()
 	for _, event := range batch {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if event.Barrier != nil {
 			event.Barrier()
 			continue

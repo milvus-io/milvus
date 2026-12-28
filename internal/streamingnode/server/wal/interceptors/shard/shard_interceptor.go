@@ -412,6 +412,9 @@ func (impl *shardInterceptor) handleUpdateMessage(ctx context.Context, msg messa
 			return nil, insertOrUpsertMetadataError(err)
 		}
 	}
+	if ctx, err = impl.prepareWALCipherForAppend(ctx, msg, h.GetCollectionId(), nil); err != nil {
+		return nil, err
+	}
 	return appendOp(ctx, msg)
 }
 

@@ -9,12 +9,14 @@ import (
 
 // unwrapStreamingMutationError projects missing transaction history, ambiguous
 // autocommit CAS outcomes, and partial multi-shard commit failures with
-// retriable errors to a non-retriable public error. An unknown outcome on any
-// shard must take precedence over a rejection on another shard, especially a
-// CAS rejection or retriable error that could trigger replay and duplicate
-// already-committed rows.
+// retriable errors (when idempotency is not enabled) to a non-retriable public
+// error. An unknown outcome on any shard must take precedence over a rejection
+// on another shard, especially a CAS rejection or retriable error that could
+// trigger replay and duplicate already-committed rows. When idempotencyEnabled
+// is true, partial-commit retriable errors remain retriable so the caller can
+// safely replay with the same idempotency key.
 // Responses must be in the original message order, as guaranteed by AppendMessages.
-func unwrapStreamingMutationError(resp streaming.AppendResponses, msgs []message.MutableMessage) error {
+func unwrapStreamingMutationError(resp streaming.AppendResponses, msgs []message.MutableMessage, idempotencyEnabled bool) error {
 	var firstErr, casErr error
 	firstErrIdx := -1
 	hasCommitted := false
@@ -37,7 +39,7 @@ func unwrapStreamingMutationError(resp streaming.AppendResponses, msgs []message
 		}
 	}
 	if firstErr != nil {
-		if hasCommitted && merr.IsRetryableErr(firstErr) {
+		if hasCommitted && !idempotencyEnabled && merr.IsRetryableErr(firstErr) {
 			return wrapWriteOutcomeUnknown(msgs, firstErrIdx)
 		}
 		return firstErr

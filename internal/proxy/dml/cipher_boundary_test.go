@@ -66,7 +66,7 @@ func TestProxyDMLPacksPlaintextWithoutCipherPlugin(t *testing.T) {
 	})
 
 	t.Run("delete_nil_and_encrypted_schema", func(t *testing.T) {
-		mockRepack := mockey.Mock(repackDeleteMessages).Return([]*msgstream.DeleteMsg{{
+		mockRepack := mockey.Mock(packDeleteMessages).Return([]*msgstream.DeleteMsg{{
 			DeleteRequest: &msgpb.DeleteRequest{
 				CollectionID: 100,
 				ShardName:    "p_100v0",

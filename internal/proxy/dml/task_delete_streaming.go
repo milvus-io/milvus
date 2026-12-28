@@ -116,12 +116,12 @@ func (dt *DeleteTask) Execute(ctx context.Context) (err error) {
 					appendErr = merr.ErrCollectionSchemaMismatch
 				}
 				sameWaveCompleted := outcome.hasCommitted || outcome.hasIgnored
-				if (waveIdx > 0 || committedAny || (splitRound > 0 && sameWaveCompleted)) && triggersAutomaticClientReplay(appendErr) {
-					// Earlier waves (including ignored waves that may come from a producer
-					// retry of an earlier persisted attempt) or post-split-retry siblings
-					// already completed; project replay-triggering errors to non-retriable
-					// ErrServiceWriteOutcomeUnknown so SDK interceptors do not silently
-					// replay the entire Delete request.
+				if (waveIdx > 0 || committedAny || sameWaveCompleted) && triggersAutomaticClientReplay(appendErr) {
+					// Earlier waves or sibling shards in the current wave (including
+					// ignored writes that may come from a producer retry of an earlier
+					// persisted attempt) already completed; project replay-triggering
+					// errors to non-retriable ErrServiceWriteOutcomeUnknown so SDK
+					// interceptors do not silently replay the entire Delete request.
 					return merr.Wrapf(merr.ErrServiceWriteOutcomeUnknown, "delete wave=%d failed after earlier waves committed", waveIdx)
 				}
 				return appendErr
@@ -255,5 +255,5 @@ func unwrapStreamingDeleteError(resp streaming.AppendResponses, msgs []message.M
 		}
 		filtered.Responses[i] = r
 	}
-	return hasIgnored, unwrapStreamingMutationError(filtered, msgs)
+	return hasIgnored, unwrapStreamingMutationError(filtered, msgs, false)
 }
