@@ -61,6 +61,21 @@ class IoUringExecutorTest : public ::testing::Test {
         IoUringExecutor::SetMaxInflight(0);
     }
 
+    // A cancellation on the full ring confirms all previous arrivals ran.
+    void
+    DrainArrivals(folly::ManualExecutor& worker) {
+        io_uring_sqe nop{};
+        io_uring_prep_nop(&nop);
+        folly::CancellationSource barrier;
+        auto marker = folly::coro::co_withExecutor(
+                          &worker, ring.Submit(nop, barrier.getToken()))
+                          .start();
+        worker.drain();
+        barrier.requestCancellation();
+        while (!marker.isReady()) worker.drive();
+        EXPECT_EQ(std::move(marker).get().value, -ECANCELED);
+    }
+
     // Inspect or fault-inject submissions on the ring thread. Tests install
     // the hook before starting any requests and drain them before teardown.
     inline static std::function<int(io_uring*)> submit;
@@ -222,6 +237,69 @@ TEST_F(IoUringExecutorTest, SyncLimitLeavesSpaceForOtherRequests) {
     EXPECT_EQ(syncs.load(), 32);
 }
 
+TEST_F(IoUringExecutorTest, BlockedSyncKeepsItsTurnAcrossEmptyClasses) {
+    using P = LoadSchedulingPriority;
+    IoUringExecutor::SetMaxInflight(2);
+    const int sync_gate = eventfd(0, EFD_CLOEXEC);
+    const int io_gate = eventfd(0, EFD_CLOEXEC);
+    SCOPE_EXIT {
+        close(sync_gate);
+        close(io_gate);
+    };
+    ASSERT_GE(sync_gate, 0);
+    ASSERT_GE(io_gate, 0);
+    std::promise<void> full;
+    std::vector<int> issued;
+    issued.reserve(4);
+    submit = [&](io_uring* r) {
+        for (auto i = r->sq.sqe_head; i != r->sq.sqe_tail; ++i) {
+            auto& sqe = r->sq.sqes[i & r->sq.ring_mask];
+            issued.push_back(sqe.opcode);
+            if (sqe.opcode == IORING_OP_FSYNC) {
+                const auto data = sqe.user_data;
+                io_uring_prep_poll_add(&sqe, sync_gate, POLLIN);
+                sqe.user_data = data;
+            }
+            if (issued.size() == 2)
+                full.set_value();
+        }
+        return io_uring_submit(r);
+    };
+    io_uring_sqe sync{}, poll{}, nop{};
+    io_uring_prep_fsync(&sync, sync_gate, 0);
+    io_uring_prep_poll_add(&poll, io_gate, POLLIN);
+    io_uring_prep_nop(&nop);
+    folly::ManualExecutor worker;
+    // Urgent runs out of work before its quota expires. High owns the next
+    // sync slot while Low occupies the second slot with an ordinary poll.
+    auto busy =
+        folly::coro::co_withExecutor(
+            &worker,
+            folly::coro::collectAll(ring.Submit(sync, {}, {P::Urgent, 1}),
+                                    ring.Submit(sync, {}, {P::High, 1}),
+                                    ring.Submit(poll, {}, {P::Low, 1})))
+            .start();
+    worker.drain();
+    EXPECT_EQ(full.get_future().wait_for(3s), std::future_status::ready);
+
+    auto urgent = folly::coro::co_withExecutor(
+                      &worker, ring.Submit(nop, {}, {P::Urgent, 2}))
+                      .start();
+    worker.drain();
+    DrainArrivals(worker);
+    EXPECT_EQ(eventfd_write(sync_gate, 1), 0);
+    while (!urgent.isReady()) worker.drive();
+    EXPECT_EQ(std::move(urgent).get().value, 0);
+    EXPECT_EQ(eventfd_write(io_gate, 1), 0);
+    while (!busy.isReady()) worker.drive();
+    std::move(busy).get();
+    EXPECT_EQ(issued,
+              (std::vector<int>{IORING_OP_FSYNC,
+                                IORING_OP_POLL_ADD,
+                                IORING_OP_FSYNC,
+                                IORING_OP_NOP}));
+}
+
 TEST_F(IoUringExecutorTest, FullRingHonorsCancellationWeightsAndSequence) {
     using P = LoadSchedulingPriority;
     const auto weights = GetLoadSchedulingWeights();
@@ -279,6 +357,12 @@ TEST_F(IoUringExecutorTest, FullRingHonorsCancellationWeightsAndSequence) {
     jobs.reserve(inputs.size());
     sqe = {};
     io_uring_prep_nop(&sqe);
+    folly::CancellationSource last_minute;
+    auto first_low =
+        folly::coro::co_withExecutor(
+            &worker, ring.Submit(sqe, last_minute.getToken(), {P::Low, 1}))
+            .start();
+    worker.drain();
     for (size_t i = 0; i < inputs.size(); ++i) {
         sqe.off = i;
         jobs.push_back(ring.Submit(sqe, {}, inputs[i]));
@@ -303,7 +387,14 @@ TEST_F(IoUringExecutorTest, FullRingHonorsCancellationWeightsAndSequence) {
     EXPECT_FALSE(busy.isReady());
     EXPECT_FALSE(queued.isReady());
     SetLoadSchedulingWeights(3, 2, 1);
-    EXPECT_EQ(eventfd_write(gate, 1), 0);
+    // Folly invokes the newest callback first. Release the gate before the
+    // cancellation sweep so admission sees the cancelled Low at the front.
+    folly::CancellationCallback release(last_minute.getToken(), [&] {
+        EXPECT_EQ(eventfd_write(gate, 1), 0);
+        while (!first_low.isReady()) worker.drive();
+    });
+    last_minute.requestCancellation();
+    EXPECT_EQ(std::move(first_low).get().value, -ECANCELED);
     while (!busy.isReady() || !queued.isReady() || !cancelled.isReady())
         worker.drive();
     auto rejection = std::move(cancelled).get();
@@ -361,15 +452,7 @@ TEST_F(IoUringExecutorTest, PartialSubmissionDrainsAcceptedRequestsOnce) {
                       &worker, folly::coro::collectAllRange(std::move(jobs)))
                       .start();
     worker.drain();
-    // This cancellation runs on the ring thread after the four arrivals.
-    folly::CancellationSource barrier;
-    auto marker = folly::coro::co_withExecutor(
-                      &worker, ring.Submit(sqe, barrier.getToken()))
-                      .start();
-    worker.drain();
-    barrier.requestCancellation();
-    while (!marker.isReady()) worker.drive();
-    EXPECT_EQ(std::move(marker).get().value, -ECANCELED);
+    DrainArrivals(worker);
     IoUringExecutor::SetMaxInflight(3);
     EXPECT_EQ(eventfd_write(gate, 1), 0);
     while (!poll.isReady() || !queued.isReady()) worker.drive();

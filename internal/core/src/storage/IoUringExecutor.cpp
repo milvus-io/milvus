@@ -284,7 +284,6 @@ struct IoUringExecutor::Impl final : folly::EventHandler,
         });
     }
 
-    // Only commit a new round when a request actually takes a slot.
     Round
     SelectPriority(Round round, bool include_sync) const noexcept {
         for (size_t i = 0; i < pending.size(); ++i) {
@@ -302,31 +301,40 @@ struct IoUringExecutor::Impl final : folly::EventHandler,
 
     Request*
     Pop(size_t sync_limit) noexcept {
-        // There is at least one waiter. A sync wins sequence ties so a
-        // finished file can release its lease.
-        const auto next = SelectPriority(all, true);
-        auto& io = pending[next.priority];
-        auto& sync = sync_pending[next.priority];
-        const bool use_io =
-            !io.empty() && (sync.empty() || *io.begin() < *sync.begin());
-        Queue* queue = use_io ? &io : &sync;
-        if (!use_io && syncing >= sync_limit) {
-            // Keep the blocked sync's turn even when newer ordinary work
-            // in the same class can run in another slot.
-            const auto other = SelectPriority(ordinary, false);
-            if (!other.remaining)
-                return nullptr;
-            queue = &pending[other.priority];
-            ordinary = other;
-            --ordinary.remaining;
-        } else {
-            all = next;
-            --all.remaining;
+        while (waiting) {
+            auto* round = &all;
+            auto next = SelectPriority(all, true);
+            auto& io = pending[next.priority];
+            auto& sync = sync_pending[next.priority];
+            // A sync wins sequence ties so a finished file can release its lease.
+            const bool use_io =
+                !io.empty() && (sync.empty() || *io.begin() < *sync.begin());
+            Queue* queue = use_io ? &io : &sync;
+            if (!use_io && syncing >= sync_limit) {
+                // Remember skipped classes, but don't renew an exhausted
+                // class's quota while it is still blocked.
+                if (next.priority != all.priority)
+                    all = next;
+                round = &ordinary;
+                next = SelectPriority(ordinary, false);
+                if (!next.remaining)
+                    return nullptr;
+                queue = &pending[next.priority];
+            }
+            auto* request = &*queue->begin();
+            queue->erase(queue->begin());
+            --waiting;
+            // Admission is the last cancellation point. Neither round pays
+            // for a waiter removed by cancellation.
+            if (request->token.isCancellationRequested()) {
+                Complete(request, -ECANCELED);
+                continue;
+            }
+            *round = next;
+            --round->remaining;
+            return request;
         }
-        auto* request = &*queue->begin();
-        queue->erase(queue->begin());
-        --waiting;
-        return request;
+        return nullptr;
     }
 
     // Stop the ring only after accepted operations have produced their CQEs.
@@ -354,20 +362,16 @@ struct IoUringExecutor::Impl final : folly::EventHandler,
         const auto sync_limit = limit == 1 ? 1 : std::min(kMaxSyncs, limit - 1);
         std::array<Request*, kRingEntries> batch;
         size_t prepared = 0;
-        while (waiting && inflight + prepared < limit) {
+        while (inflight + prepared < limit) {
             auto* request = Pop(sync_limit);
             if (!request)
                 break;
-            if (request->token.isCancellationRequested()) {
-                Complete(request, -ECANCELED);
-            } else {
-                if (request->IsSync())
-                    ++syncing;
-                auto* sqe = io_uring_get_sqe(&ring);
-                *sqe = request->sqe;
-                io_uring_sqe_set_data(sqe, request);
-                batch[prepared++] = request;
-            }
+            if (request->IsSync())
+                ++syncing;
+            auto* sqe = io_uring_get_sqe(&ring);
+            *sqe = request->sqe;
+            io_uring_sqe_set_data(sqe, request);
+            batch[prepared++] = request;
         }
         size_t submitted = 0;
         while (submitted < prepared) {

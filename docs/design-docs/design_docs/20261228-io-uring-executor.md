@@ -45,8 +45,10 @@ newer requests can run without taking the blocked sync's turn.
 
 An eventfd wakes the completion handler. It releases ring slots before
 resuming callers, so a busy caller cannot hold a slot after I/O finishes.
-Cancellation removes waiting requests even when the ring is full. Once
-submitted, a request waits for its kernel result.
+Cancellation removes waiting requests even when the ring is full. The last
+cancellation check happens when a request enters a batch, before charging
+its scheduling quota. After that point cancellation cannot withdraw the
+request, including during preparation or a retry after a partial submission.
 
 An interrupted submit is retried. After a partial submission, the executor
 submits only the remaining entries. A terminal submission error stops new

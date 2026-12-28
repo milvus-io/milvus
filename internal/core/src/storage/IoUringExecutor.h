@@ -57,8 +57,9 @@ class IoUringExecutor {
      * Start with a zero-initialized SQE. Leave flags clear and user_data to
      * the executor. Unsupported entries return {-EINVAL, false} before
      * enqueueing. Referenced buffers and fds remain caller-owned
-     * and must survive until completion. Cancellation before submission returns
-     * {-ECANCELED, false}. Submitted requests return the kernel result.
+     * and must survive until completion. Cancellation observed through batch
+     * admission returns {-ECANCELED, false}. After admission the request drains
+     * even if the kernel has not yet accepted it.
      */
     folly::coro::Task<Result>
     Submit(io_uring_sqe sqe,
