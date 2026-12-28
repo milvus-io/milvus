@@ -451,10 +451,11 @@ func TestStructArrayTextMatchElementSearch(t *testing.T) {
 	mc := hp.CreateDefaultMilvusClient(ctx, t)
 
 	cases := []struct {
-		name     string
-		useBF16  bool
-		vecIdx   index.Index
-		expected []stmElemHit
+		name              string
+		useBF16           bool
+		vecIdx            index.Index
+		sealedFillerCount int
+		expected          []stmElemHit
 	}{
 		{
 			name:     "FloatVector_FLAT_COSINE",
@@ -463,21 +464,22 @@ func TestStructArrayTextMatchElementSearch(t *testing.T) {
 			expected: []stmElemHit{{1, 0}, {4, 0}, {6, 1}},
 		},
 		{
-			name:     "FloatVector_HNSW_L2",
-			useBF16:  false,
-			vecIdx:   index.NewHNSWIndex(entity.L2, 16, 200),
-			expected: []stmElemHit{{1, 0}, {4, 0}, {6, 1}},
+			name:              "FloatVector_HNSW_L2",
+			useBF16:           false,
+			vecIdx:            index.NewHNSWIndex(entity.L2, 16, 200),
+			sealedFillerCount: 1100,
+			expected:          []stmElemHit{{1, 0}, {4, 0}, {6, 1}},
 		},
 		{
-			name:     "BFloat16Vector_HNSW_IP",
-			useBF16:  true,
-			vecIdx:   index.NewHNSWIndex(entity.IP, 16, 200),
-			expected: []stmElemHit{{1, 0}, {4, 0}, {6, 1}},
+			name:              "BFloat16Vector_HNSW_IP",
+			useBF16:           true,
+			vecIdx:            index.NewHNSWIndex(entity.IP, 16, 200),
+			sealedFillerCount: 1100,
+			expected:          []stmElemHit{{1, 0}, {4, 0}, {6, 1}},
 		},
 	}
 
 	for _, tc := range cases {
-		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
 			collName := common.GenRandomString(stmPrefix+"_es", 6)
 			vecField := entity.NewField().WithName("vec").WithDim(stmDim)
@@ -490,19 +492,15 @@ func TestStructArrayTextMatchElementSearch(t *testing.T) {
 				WithField(entity.NewField().WithName("body").WithDataType(entity.FieldTypeVarChar).WithMaxLength(256).WithNullable(true).WithEnableAnalyzer(true).WithEnableMatch(true)).
 				WithField(entity.NewField().WithName("lang").WithDataType(entity.FieldTypeVarChar).WithMaxLength(16)).
 				WithField(vecField)
-			schema := stmBaseCollectionSchema(collName, ss)
-			common.CheckErr(t, mc.CreateCollection(ctx, client.NewCreateCollectionOption(collName, schema).WithConsistencyLevel(entity.ClStrong)), true)
+			// Use a single vector field: ListQuerySegments exposes only one index per segment.
+			schema := entity.NewSchema().WithName(collName).
+				WithField(entity.NewField().WithName("pk").WithDataType(entity.FieldTypeInt64).WithIsPrimaryKey(true)).
+				WithField(entity.NewField().WithName("reviews").WithDataType(entity.FieldTypeArray).
+					WithElementType(entity.FieldTypeStruct).WithMaxCapacity(stmMaxCapacity).
+					WithNullable(true).WithStructSchema(ss))
+			common.CheckErr(t, mc.CreateCollection(ctx, client.NewCreateCollectionOption(collName, schema).
+				WithShardNum(1).WithConsistencyLevel(entity.ClStrong)), true)
 			stmRegisterCleanup(t, mc, collName)
-
-			t1, err := mc.CreateIndex(ctx, client.NewCreateIndexOption(collName, "embedding", index.NewHNSWIndex(entity.COSINE, 16, 200)))
-			common.CheckErr(t, err, true)
-			common.CheckErr(t, t1.Await(ctx), true)
-			t2, err := mc.CreateIndex(ctx, client.NewCreateIndexOption(collName, "reviews[vec]", tc.vecIdx))
-			common.CheckErr(t, err, true)
-			common.CheckErr(t, t2.Await(ctx), true)
-			lt, err := mc.LoadCollection(ctx, client.NewLoadCollectionOption(collName))
-			common.CheckErr(t, err, true)
-			common.CheckErr(t, lt.Await(ctx), true)
 
 			makeVecSlice := func(seeds ...int) any {
 				if tc.useBF16 {
@@ -519,17 +517,63 @@ func TestStructArrayTextMatchElementSearch(t *testing.T) {
 				return out
 			}
 
-			// Sealed batch: pk 1, 2, 3 (pk=3 will be deleted later)
-			_, err = mc.Insert(ctx, client.NewColumnBasedInsertOption(collName).
-				WithInt64Column("pk", []int64{1, 2, 3}).
-				WithFloatVectorColumn("embedding", stmDim, [][]float32{stmVec(1, stmDim), stmVec(2, stmDim), stmVec(3, stmDim)}).
-				WithStructArrayColumn("reviews", ss, []map[string]any{
-					{"body": []*string{stmStrPtr("new york harbor"), stmStrPtr("paris")}, "lang": []string{"en", "fr"}, "vec": makeVecSlice(11, 12)},
-					{"body": []*string{stmStrPtr("new"), stmStrPtr("york")}, "lang": []string{"en", "en"}, "vec": makeVecSlice(21, 22)},
-					{"body": []*string{stmStrPtr("new york deleted")}, "lang": []string{"en"}, "vec": makeVecSlice(31)},
-				}))
+			// Sealed batch: pk 1, 2, 3 (pk=3 will be deleted later), plus enough non-matching
+			// filler rows in one segment to exceed minSegmentNumRowsToEnableIndex (1024) for HNSW.
+			sealedTotal := 3 + tc.sealedFillerCount
+			sealedPKs := make([]int64, 0, sealedTotal)
+			sealedStructs := make([]map[string]any, 0, sealedTotal)
+			sealedPKs = append(sealedPKs, 1, 2, 3)
+			sealedStructs = append(sealedStructs,
+				map[string]any{"body": []*string{stmStrPtr("new york harbor"), stmStrPtr("paris")}, "lang": []string{"en", "fr"}, "vec": makeVecSlice(11, 12)},
+				map[string]any{"body": []*string{stmStrPtr("new"), stmStrPtr("york")}, "lang": []string{"en", "en"}, "vec": makeVecSlice(21, 22)},
+				map[string]any{"body": []*string{stmStrPtr("new york deleted")}, "lang": []string{"en"}, "vec": makeVecSlice(31)},
+			)
+			for i := range tc.sealedFillerCount {
+				pk := int64(1001 + i)
+				sealedPKs = append(sealedPKs, pk)
+				sealedStructs = append(sealedStructs, map[string]any{
+					"body": []*string{stmStrPtr("padding filler entry")},
+					"lang": []string{"de"},
+					"vec":  makeVecSlice(2000 + i),
+				})
+			}
+			_, err := mc.Insert(ctx, client.NewColumnBasedInsertOption(collName).
+				WithInt64Column("pk", sealedPKs).
+				WithStructArrayColumn("reviews", ss, sealedStructs))
 			common.CheckErr(t, err, true)
 			stmFlushAndWait(t, ctx, mc, collName)
+
+			const elemVecIndexName = "reviews_vec_idx"
+			stmCreateIndexAndWait(t, ctx, mc, client.NewCreateIndexOption(collName, "reviews[vec]", tc.vecIdx).WithIndexName(elemVecIndexName))
+
+			stmLoadAndWait(t, ctx, mc, collName)
+
+			if tc.vecIdx.IndexType() == index.HNSW {
+				idxDesc, descErr := mc.DescribeIndex(ctx, client.NewDescribeIndexOption(collName, elemVecIndexName))
+				common.CheckErr(t, descErr, true)
+				require.NotNil(t, idxDesc.Index)
+				require.Equal(t, common.IndexStateFinished, idxDesc.State)
+				require.Equal(t, index.HNSW, idxDesc.IndexType())
+				require.EqualValues(t, sealedTotal, idxDesc.TotalRows)
+				require.EqualValues(t, sealedTotal, idxDesc.IndexedRows)
+				require.Zero(t, idxDesc.PendingIndexRows)
+
+				segments, segErr := mc.GetPersistentSegmentInfo(ctx, client.NewGetPersistentSegmentInfoOption(collName))
+				common.CheckErr(t, segErr, true)
+				require.Len(t, segments, 1)
+				require.True(t, segments[0].Flushed())
+				require.EqualValues(t, sealedTotal, segments[0].NumRows)
+				require.Greater(t, segments[0].NumRows, int64(1024))
+
+				loaded, loadErr := mc.ListQuerySegments(ctx, client.NewListQuerySegmentsOption(collName))
+				common.CheckErr(t, loadErr, true)
+				require.Len(t, loaded, 1)
+				require.Equal(t, segments[0].ID, loaded[0].SegmentID)
+				require.Equal(t, commonpb.SegmentState_Sealed, loaded[0].State)
+				require.Equal(t, segments[0].NumRows, loaded[0].NumRows)
+				require.Positive(t, loaded[0].IndexID)
+				require.Contains(t, []string{elemVecIndexName, string(index.HNSW)}, loaded[0].IndexName)
+			}
 
 			// Delete pk=3
 			_, err = mc.Delete(ctx, client.NewDeleteOption(collName).WithExpr("pk == 3"))
@@ -538,7 +582,6 @@ func TestStructArrayTextMatchElementSearch(t *testing.T) {
 			// Growing batch: pk 4, 5 (row-null), 6 (element-null + match)
 			_, err = mc.Insert(ctx, client.NewColumnBasedInsertOption(collName).
 				WithInt64Column("pk", []int64{4, 5, 6}).
-				WithFloatVectorColumn("embedding", stmDim, [][]float32{stmVec(4, stmDim), stmVec(5, stmDim), stmVec(6, stmDim)}).
 				WithStructArrayColumn("reviews", ss, []map[string]any{
 					{"body": []*string{stmStrPtr("new big york")}, "lang": []string{"en"}, "vec": makeVecSlice(41)},
 					nil,
