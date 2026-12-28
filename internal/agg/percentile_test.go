@@ -158,7 +158,7 @@ func TestPercentileSharedPhysicalArrayAndHierarchicalMerge(t *testing.T) {
 }
 
 func TestPercentileFloatingWordOrder(t *testing.T) {
-	numbers := []float64{-math.MaxFloat64, -1.5, 0, 2.5, math.MaxFloat64}
+	numbers := []float64{math.Inf(-1), -math.MaxFloat64, -1.5, 0, 2.5, math.MaxFloat64, math.Inf(1)}
 	var previousWord int64
 	for i, n := range numbers {
 		word := floatWord(n)
@@ -167,6 +167,79 @@ func TestPercentileFloatingWordOrder(t *testing.T) {
 			require.Less(t, previousWord, word)
 		}
 		previousWord = word
+	}
+	require.Equal(t, int64(0), floatWord(math.Copysign(0, -1)))
+	require.Equal(t, int64(math.MaxInt64), floatWord(math.NaN()))
+	require.Equal(t, int64(math.MaxInt64), floatWord(math.Float64frombits(0xfff8000000001234)))
+	require.True(t, math.IsNaN(wordFloat(math.MaxInt64)))
+}
+
+func TestPercentileContNonFiniteInterpolation(t *testing.T) {
+	inf, nan := math.Inf(1), math.NaN()
+	for _, tc := range []struct{ lo, hi, fraction, want float64 }{
+		{-inf, 1, 0.25, -inf},
+		{1, inf, 0.5, inf},
+		{-inf, inf, 0.5, nan},
+		{inf, inf, 0.75, inf},
+		{inf, nan, 0.5, nan},
+		{2, nan, 0, 2},
+		{2, nan, 0.25, nan},
+		{nan, nan, 0.5, nan},
+	} {
+		got := wordFloat(interpolateWord(schemapb.DataType_Double, floatWord(tc.lo), floatWord(tc.hi), tc.fraction))
+		if math.IsNaN(tc.want) {
+			require.True(t, math.IsNaN(got))
+		} else {
+			require.Equal(t, tc.want, got)
+		}
+	}
+}
+
+func TestPercentileNaNGroupAndCandidateScan(t *testing.T) {
+	for _, typ := range []schemapb.DataType{schemapb.DataType_Float, schemapb.DataType_Double} {
+		t.Run(typ.String(), func(t *testing.T) {
+			schema := makeTestSchema()
+			schema.Fields[0].DataType, schema.Fields[1].DataType = typ, typ
+			names := []string{"percentile_disc(value, 0.5)", "percentile_cont(value, 0.875)", "approx_percentile(value, 1)"}
+			disc, err := NewPercentileAggregate("percentile_disc", 2, names[0], typ, 0.5)
+			require.NoError(t, err)
+			cont, err := NewPercentileAggregate("percentile_cont", 2, names[1], typ, 0.875)
+			require.NoError(t, err)
+			approx, err := NewPercentileAggregate("approx_percentile", 2, names[2], typ, 1)
+			require.NoError(t, err)
+			ops := []LogicalAggregate{disc, cont, approx}
+			r := NewGroupAggReducer([]int64{1}, mustPhysical(ops), -1, schema)
+			m, err := NewAggregationFieldMap(names, []string{"category"}, ops)
+			require.NoError(t, err)
+
+			// Candidate rows can carry a different NaN sign/payload from the
+			// representative retained during the first grouping pass.
+			samples := []int64{floatWord(math.Inf(-1)), 0, floatWord(7), floatWord(math.Inf(1)), floatWord(math.NaN())}
+			firstKey := floatingColumn(t, typ, math.NaN())
+			otherKey := floatingColumn(t, typ, math.Float64frombits(0xfff8000040000000))
+			final, err := r.ReduceForFinal(t.Context(), []*PartialAggregationResult{
+				newPartialAggregationResult([]*schemapb.FieldData{firstKey, percentileArray(samples[:4])}, 4),
+				newPartialAggregationResult([]*schemapb.FieldData{otherKey, percentileArray(samples[4:])}, 1),
+			})
+			require.NoError(t, err)
+			scanned := false
+			rescan := func(ctx context.Context, scans []*planpb.Aggregate) (*FinalAggregationResult, error) {
+				scanned = true
+				require.Len(t, scans, 1)
+				require.Len(t, scans[0].Percentile.Targets, 1)
+				return testRescan([]*schemapb.FieldData{otherKey}, samples)(ctx, scans)
+			}
+			out, err := finalizeAll(t.Context(), m, final, rescan)
+			require.NoError(t, err)
+			require.True(t, scanned)
+			require.Len(t, out, 3)
+			for _, col := range out {
+				require.Equal(t, []bool{true}, typeutil.GetFieldDataValidData(col))
+			}
+			require.Equal(t, 7.0, floatingValue(out[0], 0))
+			require.True(t, math.IsNaN(floatingValue(out[1], 0)))
+			require.True(t, math.IsNaN(floatingValue(out[2], 0)))
+		})
 	}
 }
 

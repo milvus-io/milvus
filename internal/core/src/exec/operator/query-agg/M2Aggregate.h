@@ -79,7 +79,11 @@ class M2Aggregate : public SimpleNumericAggregate<TInput, double, double> {
         for (auto i = 0; i < column->size(); i++) {
             if (column->ValidAt(i)) {
                 auto x = static_cast<double>(column->ValueAt<TInput>(i));
-                merge(groups[i], 1, x - shiftFor(groups[i], x), 0);
+                merge(groups[i],
+                      1,
+                      x - shiftFor(groups[i], x),
+                      0,
+                      !std::isfinite(x));
             }
         }
     }
@@ -93,9 +97,11 @@ class M2Aggregate : public SimpleNumericAggregate<TInput, double, double> {
         int64_t n = 0;
         double shift = 0;
         double sum = 0;
+        bool non_finite = false;
         for (auto i = 0; i < column->size(); i++) {
             if (column->ValidAt(i)) {
                 auto x = static_cast<double>(column->ValueAt<TInput>(i));
+                non_finite |= !std::isfinite(x);
                 if (n++ == 0) {
                     shift = shiftFor(group, x);
                 }
@@ -103,6 +109,10 @@ class M2Aggregate : public SimpleNumericAggregate<TInput, double, double> {
             }
         }
         if (n == 0) {
+            return;
+        }
+        if (non_finite) {
+            merge(group, n, 0, 0, true);
             return;
         }
         auto mean = sum / static_cast<double>(n);
@@ -114,7 +124,7 @@ class M2Aggregate : public SimpleNumericAggregate<TInput, double, double> {
                 m2 += d * d;
             }
         }
-        merge(group, n, mean, m2);
+        merge(group, n, mean, m2, false);
     }
 
  protected:
@@ -150,9 +160,16 @@ class M2Aggregate : public SimpleNumericAggregate<TInput, double, double> {
     // (n = 1, m2 = 0) is Welford's update. An M2 that overflows to +Inf stays
     // +Inf instead of turning into NaN.
     void
-    merge(char* group, int64_t n, double mean, double m2) {
+    merge(char* group, int64_t n, double mean, double m2, bool non_finite) {
         Aggregate::clearNull(group);
         auto* acc = Aggregate::value<Accumulator>(group);
+        // Only a non-finite input sets both partials to NaN. Keep the
+        // finite-input overflow rule below even when the mean overflows.
+        if (non_finite || std::isnan(acc->m2)) {
+            acc->count += n;
+            acc->mean = acc->m2 = std::numeric_limits<double>::quiet_NaN();
+            return;
+        }
         if (acc->count == 0) {
             acc->count = n;
             acc->mean = mean;

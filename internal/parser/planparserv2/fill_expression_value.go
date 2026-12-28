@@ -106,10 +106,7 @@ func fillExpressionValueWithOptions(
 	}
 	ctx.schema = schema
 	ctx.disallowApproximateMembership = disallowApproximateMembership
-	if err := fillExpressionValue(expr, templateValues, ctx); err != nil {
-		return err
-	}
-	return validateNoNaNInExpr(expr)
+	return fillExpressionValue(expr, templateValues, ctx)
 }
 
 type fillExpressionContext struct {
@@ -390,7 +387,7 @@ func FillTermExpressionValue(expr *planpb.TermExpr, templateValues map[string]*p
 	array := value.GetArrayVal().GetArray()
 	values := make([]*planpb.GenericValue, len(array))
 	for i, e := range array {
-		castedValue, err := castValue(dataType, e)
+		castedValue, err := castColumnValue(dataType, expr.GetColumnInfo(), e)
 		if err != nil {
 			return err
 		}
@@ -457,7 +454,7 @@ func FillUnaryRangeExpressionValue(expr *planpb.UnaryRangeExpr, templateValues m
 		}
 	}
 
-	castedValue, err := castValue(dataType, value)
+	castedValue, err := castColumnValue(dataType, expr.GetColumnInfo(), value)
 	if err != nil {
 		return err
 	}
@@ -529,7 +526,7 @@ func FillBinaryRangeExpressionValue(expr *planpb.BinaryRangeExpr, templateValues
 }
 
 func FillBinaryArithOpEvalRangeExpressionValue(expr *planpb.BinaryArithOpEvalRangeExpr, templateValues map[string]*planpb.GenericValue) error {
-	var dataType schemapb.DataType
+	var dataType, fieldType schemapb.DataType
 	var err error
 	var ok bool
 
@@ -551,9 +548,10 @@ func FillBinaryArithOpEvalRangeExpressionValue(expr *planpb.BinaryArithOpEvalRan
 		if operandExpr == nil {
 			return merr.WrapErrQueryPlanMsg("unsupported arithmetic operand")
 		}
-		lDataType, rDataType := expr.GetColumnInfo().GetDataType(), operandExpr.dataType
-		if typeutil.IsArrayType(expr.GetColumnInfo().GetDataType()) {
-			lDataType = expr.GetColumnInfo().GetElementType()
+		fieldType = expr.GetColumnInfo().GetDataType()
+		rDataType := operandExpr.dataType
+		if typeutil.IsArrayType(fieldType) {
+			fieldType = expr.GetColumnInfo().GetElementType()
 		}
 
 		// No SchemaHelper is available at template-fill time (only field IDs, not
@@ -568,7 +566,7 @@ func FillBinaryArithOpEvalRangeExpressionValue(expr *planpb.BinaryArithOpEvalRan
 			return merr.WrapErrQueryPlanMsg("can not comparisons array directly")
 		}
 
-		dataType, err = getTargetType(lDataType, rDataType)
+		dataType, err = getTargetType(fieldType, rDataType)
 		if err != nil {
 			return err
 		}
@@ -612,6 +610,13 @@ func FillBinaryArithOpEvalRangeExpressionValue(expr *planpb.BinaryArithOpEvalRan
 	castedValue, err := castValue(dataType, value)
 	if err != nil {
 		return err
+	}
+	// Template promotion can turn both literals into doubles, but the
+	// executor still dispatches on the field or array element type. Check
+	// both here, before a parent AND/OR can discard this branch.
+	if typeutil.IsIntegerType(fieldType) &&
+		(queryValueHasNonFiniteFloat(expr.GetRightOperand()) || queryValueHasNonFiniteFloat(castedValue)) {
+		return merr.WrapErrQueryPlanMsg("non-finite floating-point values cannot be used in %s arithmetic", fieldType.String())
 	}
 	expr.Value = castedValue
 

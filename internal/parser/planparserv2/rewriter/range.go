@@ -7,7 +7,9 @@ import (
 	"sort"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/parser/planparserv2/exprutil"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 type bound struct {
@@ -439,49 +441,10 @@ func newBinaryRangeExpr(col *planpb.ColumnInfo, lowerInclusive bool, upperInclus
 	}
 }
 
-// compareInt64ToFloat64 compares an int64 and float64 without lossy integer
-// promotion. Callers must reject NaN before relying on the result.
-func compareInt64ToFloat64(lhs int64, rhs float64) int {
-	if math.IsNaN(rhs) {
-		return 0
-	}
-	const (
-		int64Lower = -0x1p63
-		int64Upper = 0x1p63
-	)
-	if rhs < int64Lower {
-		return 1
-	}
-	if rhs >= int64Upper {
-		return -1
-	}
-
-	rhsInteger := int64(rhs)
-	if lhs < rhsInteger {
-		return -1
-	}
-	if lhs > rhsInteger {
-		return 1
-	}
-
-	rhsIntegerAsFloat := float64(rhsInteger)
-	if rhs > rhsIntegerAsFloat {
-		return -1
-	}
-	if rhs < rhsIntegerAsFloat {
-		return 1
-	}
-	return 0
-}
-
-// CompareRangeValues compares two supported range literals exactly.
+// CompareRangeValues compares numeric or string bounds without narrowing integers.
+// The optimizer may conservatively leave valid NaN-bearing predicates unmerged.
 func CompareRangeValues(a, b *planpb.GenericValue) (int, bool) {
-	aType, aOK := resolveJSONEffectiveType(a)
-	bType, bOK := resolveJSONEffectiveType(b)
-	if !aOK || !bOK || aType != bType {
-		return 0, false
-	}
-	return cmpGeneric(aType, a, b), true
+	return exprutil.CompareRangeValues(a, b)
 }
 
 // -1 means a < b, 0 means a == b, 1 means a > b
@@ -505,46 +468,10 @@ func cmpGeneric(dt schemapb.DataType, a, b *planpb.GenericValue) int {
 		if !aOK || !bOK {
 			return 0
 		}
-		if af < bf {
-			return -1
-		}
-		if af > bf {
-			return 1
-		}
-		return 0
+		return typeutil.ScalarCompare(af, bf)
 	case schemapb.DataType_Double:
-		switch a.GetVal().(type) {
-		case *planpb.GenericValue_Int64Val:
-			switch b.GetVal().(type) {
-			case *planpb.GenericValue_Int64Val:
-				ai, bi := a.GetInt64Val(), b.GetInt64Val()
-				if ai < bi {
-					return -1
-				}
-				if ai > bi {
-					return 1
-				}
-				return 0
-			case *planpb.GenericValue_FloatVal:
-				return compareInt64ToFloat64(a.GetInt64Val(), b.GetFloatVal())
-			}
-		case *planpb.GenericValue_FloatVal:
-			switch b.GetVal().(type) {
-			case *planpb.GenericValue_Int64Val:
-				return -compareInt64ToFloat64(b.GetInt64Val(), a.GetFloatVal())
-			case *planpb.GenericValue_FloatVal:
-				af, bf := a.GetFloatVal(), b.GetFloatVal()
-				if af < bf {
-					return -1
-				}
-				if af > bf {
-					return 1
-				}
-				return 0
-			}
-		}
-		// Should not happen because callers gate supported literal kinds.
-		return 0
+		order, _ := CompareRangeValues(a, b)
+		return order
 	case schemapb.DataType_String,
 		schemapb.DataType_VarChar:
 		as, bs := a.GetStringVal(), b.GetStringVal()

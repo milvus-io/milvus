@@ -32,7 +32,6 @@ import (
 // ---------------------------------------------------------------------------
 
 type ecInvariantOpts struct {
-	allowRawNaN        bool
 	rawHasJSONContains bool
 }
 
@@ -109,7 +108,10 @@ func ecCheckGenericValuesSorted(t testing.TB, te *planpb.TermExpr, context strin
 			}
 		case *planpb.GenericValue_FloatVal:
 			if c, ok := cur.GetVal().(*planpb.GenericValue_FloatVal); ok {
-				// NaN sorts last; finite values must be non-decreasing.
+				// Floating scalar terms have at most one NaN, sorted last.
+				if math.IsNaN(c.FloatVal) && te.GetColumnInfo().GetDataType() != schemapb.DataType_JSON {
+					require.False(t, math.IsNaN(p.FloatVal), "%s: duplicate NaN in TermExpr: %v", context, vals)
+				}
 				if !math.IsNaN(c.FloatVal) {
 					require.False(t, math.IsNaN(p.FloatVal), "%s: NaN before finite value in TermExpr: %v", context, vals)
 					require.LessOrEqual(t, p.FloatVal, c.FloatVal, "%s: unsorted float TermExpr: %v", context, vals)
@@ -119,21 +121,6 @@ func ecCheckGenericValuesSorted(t testing.TB, te *planpb.TermExpr, context strin
 			if c, ok := cur.GetVal().(*planpb.GenericValue_StringVal); ok {
 				require.LessOrEqual(t, p.StringVal, c.StringVal, "%s: unsorted string TermExpr: %v", context, vals)
 			}
-		}
-	}
-}
-
-func ecAssertNoNaNGenericValue(t testing.TB, gv *planpb.GenericValue, context string) {
-	t.Helper()
-	if gv == nil {
-		return
-	}
-	switch v := gv.GetVal().(type) {
-	case *planpb.GenericValue_FloatVal:
-		require.False(t, math.IsNaN(v.FloatVal), "%s: unexpected NaN GenericValue", context)
-	case *planpb.GenericValue_ArrayVal:
-		for _, elem := range v.ArrayVal.GetArray() {
-			ecAssertNoNaNGenericValue(t, elem, context)
 		}
 	}
 }
@@ -152,11 +139,6 @@ func ecAssertExecInvariants(t testing.TB, e *planpb.Expr, opts ecInvariantOpts, 
 		// 2. TermExpr with !IsInField must have sorted values (including inside Match/ElementFilter).
 		if te := cur.GetTermExpr(); te != nil && !te.GetIsInField() {
 			ecCheckGenericValuesSorted(t, te, context)
-			if !opts.allowRawNaN {
-				for _, v := range te.GetValues() {
-					ecAssertNoNaNGenericValue(t, v, context)
-				}
-			}
 		}
 		// 3. ElementFilterExpr and RandomSampleExpr may only appear at the root.
 		if !isRoot && cur.GetElementFilterExpr() != nil {
@@ -177,26 +159,13 @@ func ecAssertExecInvariants(t testing.TB, e *planpb.Expr, opts ecInvariantOpts, 
 					t.Fatalf("%s: unnormalized whole-array empty comparison: %v", context, ue)
 				}
 			}
-			if !opts.allowRawNaN {
-				ecAssertNoNaNGenericValue(t, ue.GetValue(), context)
-			}
 		}
-		// 5. No NaN in ranges, sample factors, or GIS distances.
-		if !opts.allowRawNaN {
-			if br := cur.GetBinaryRangeExpr(); br != nil {
-				ecAssertNoNaNGenericValue(t, br.GetLowerValue(), context)
-				ecAssertNoNaNGenericValue(t, br.GetUpperValue(), context)
-			}
-			if ba := cur.GetBinaryArithOpEvalRangeExpr(); ba != nil {
-				ecAssertNoNaNGenericValue(t, ba.GetRightOperand(), context)
-				ecAssertNoNaNGenericValue(t, ba.GetValue(), context)
-			}
-			if rs := cur.GetRandomSampleExpr(); rs != nil {
-				require.False(t, math.IsNaN(float64(rs.GetSampleFactor())), "%s: NaN SampleFactor", context)
-			}
-			if gis := cur.GetGisfunctionFilterExpr(); gis != nil {
-				require.False(t, math.IsNaN(gis.GetDistance()), "%s: NaN GIS Distance", context)
-			}
+		// 5. NaN is valid for floating operands, never for these parameters.
+		if rs := cur.GetRandomSampleExpr(); rs != nil {
+			require.False(t, math.IsNaN(float64(rs.GetSampleFactor())), "%s: NaN SampleFactor", context)
+		}
+		if gis := cur.GetGisfunctionFilterExpr(); gis != nil {
+			require.False(t, math.IsNaN(gis.GetDistance()), "%s: NaN GIS Distance", context)
 		}
 		// 6. JSON json_contains must not be rewritten into ContainsAny/ContainsAll.
 		if opts.rawHasJSONContains {

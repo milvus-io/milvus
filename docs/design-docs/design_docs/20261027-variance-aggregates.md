@@ -53,8 +53,9 @@ A side with count 0 is skipped or replaced, so empty partial states never divide
 The proxy retains the logical operators in `AggregationFieldMap`. For ordinary multi-shard queries, `GroupAggReducer.ReduceAndFinalize` merges into typed state columns indexed by group ID. Single-shard, sorted and selected results supply grouped columns directly. Both paths use the same column finalizers as Search. Identity outputs reuse their scalar payloads. Derived outputs call each logical operator's `Finalize` with a projected `BatchView`, including validation of the full variance state. Repeated expressions reuse that column. A variance field gets `m2 / n` (population) or `m2 / (n - 1)` (sample), then the square root for `stddev_*`.
 
 - count 0 (empty or all-NULL input): NULL.
-- count 1: population functions return 0, sample functions NULL.
-- A negative, NaN or NULL m2 with count > 0 is an internal error, not clamped. Every Chan term is a square or a product of non-negative factors, so a valid state is never negative.
+- With one valid value, sample functions return NULL. Population functions return 0 for a finite singleton and NaN for a non-finite singleton.
+- A valid NaN or either infinity in the input makes the result NaN whenever enough samples exist. Both mean and M2 carry a valid NaN through partial merges. The count includes every non-NULL input.
+- A negative or NULL M2 with a positive count is an internal error. NaN M2 requires NaN mean.
 
 ### Precision
 
@@ -62,7 +63,7 @@ The proxy retains the logical operators in `AggregationFieldMap`. For ordinary m
 - Each partial state carries its mean as a double, so data whose spread is a few units in the last place of its magnitude loses accuracy across segments: `1e16` to `1e16 + 4` split over 2 segments gives var_pop 5, not 2.
 - No sum is carried, so an Int64 column whose sum overflows still has a finite variance: 10 nanosecond epoch timestamps near 1.7e18 work.
 - Large offsets: 2 segments of 1e7 values near 1e9 with standard deviation 1e-3 give var_pop within 1e-6 relative of a reference on exact deviations.
-- Insert and upsert reject NaN and Inf in Float and Double fields, so input is finite. An M2 that exceeds the double range becomes +Inf, in segcore and in the merge, and never turns into NaN.
+- For finite input, an M2 that exceeds the double range becomes +Inf in segcore and in the merge. Even if the intermediate mean overflows, this state remains distinct from the paired NaNs produced by a non-finite input.
 - Tests compare with exact or 2-pass references within 1e-9 relative, the large-offset case within 1e-6, and with pandas within 1e-6 relative because Float inputs are single precision.
 
 ## Compatibility, Deprecation, and Migration Plan
@@ -71,7 +72,7 @@ No persisted state. During a rolling upgrade a QueryNode without `mean` and `m2`
 
 ## Test Plan
 
-- Go reducer: fixtures merged across uneven splits, empty partial states and both merge orders, global and grouped, against an exact rational reference. Fixtures cover [1, 2, 3], singleton, constant, mixed sign, a 1e9 offset, Int64 above 2^53, near ±2^62, epoch nanoseconds and 0 with 1.5e154, whose squared delta overflows while M2 does not. Plus the 2 x 1e7 large-offset merge, +Inf and NaN states, invalid layouts, count overflow, a NULL mean, a NaN or negative m2 after an empty state and a failed column merge.
+- Go reducer: fixtures merged across uneven splits, empty partial states and both merge orders, global and grouped, against an exact rational reference. Fixtures cover [1, 2, 3], singleton, constant, mixed sign, a 1e9 offset, Int64 above 2^53, near ±2^62, epoch nanoseconds and 0 with 1.5e154, whose squared delta overflows while M2 does not. Plus the 2 x 1e7 large-offset merge, +Inf and NaN states, invalid layouts, count overflow, a NULL mean, an unpaired NaN or negative m2 after an empty state and a failed column merge.
 - Query ReduceStream: the state streams in 1-row chunks through 2 shards, global and grouped, with an empty group.
 - Go finalization: NULL and count rules for all 4 functions, +Inf, invalid state errors, repeated output fields, a column count that does not match the function, and both proxy pipeline paths (with and without ORDER BY).
 - C++: `M2AggregateTest` drives the accumulator through `addSingleGroupRawInput` and `addRawInput` against a 2-pass reference for mean and M2, Double, Float and Int64 input, NULLs, Int64 rounding, the 2e7-value large offset, epoch nanoseconds, overflow to +Inf and a squared delta that overflows while M2 does not. The 6 input types share 1 template.

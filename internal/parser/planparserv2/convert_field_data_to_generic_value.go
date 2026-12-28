@@ -2,7 +2,6 @@ package planparserv2
 
 import (
 	"bytes"
-	"math"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/json"
@@ -53,9 +52,6 @@ func convertArrayValue(templateName string, templateValue *schemapb.TemplateArra
 		elements := templateValue.GetDoubleData().GetData()
 		arrayValues = make([]*planpb.GenericValue, len(elements))
 		for i, element := range elements {
-			if math.IsNaN(element) {
-				return nil, nanInFilterExprError()
-			}
 			arrayValues[i] = &planpb.GenericValue{
 				Val: &planpb.GenericValue_FloatVal{
 					FloatVal: element,
@@ -139,9 +135,6 @@ func ConvertToGenericValue(templateName string, templateValue *schemapb.Template
 			},
 		}, nil
 	case *schemapb.TemplateValue_FloatVal:
-		if math.IsNaN(templateValue.GetFloatVal()) {
-			return nil, nanInFilterExprError()
-		}
 		return &planpb.GenericValue{
 			Val: &planpb.GenericValue_FloatVal{
 				FloatVal: templateValue.GetFloatVal(),

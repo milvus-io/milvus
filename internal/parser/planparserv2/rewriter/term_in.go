@@ -6,6 +6,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 func (v *visitor) combineOrEqualsToIn(parts []*planpb.Expr) []*planpb.Expr {
@@ -649,7 +650,7 @@ func compareSortedTermValueForColumn(col *planpb.ColumnInfo, kind string, left, 
 		lf, lOK := numericAsFloat32(left)
 		rf, rOK := numericAsFloat32(right)
 		if lOK && rOK {
-			return cmp.Compare(lf, rf)
+			return typeutil.ScalarCompare(lf, rf)
 		}
 	}
 	return compareSortedTermValue(kind, left, right)
@@ -660,7 +661,7 @@ func equalsForColumn(col *planpb.ColumnInfo, a, b *planpb.GenericValue) bool {
 		af, aOK := numericAsFloat32(a)
 		bf, bOK := numericAsFloat32(b)
 		if aOK && bOK {
-			return af == bf
+			return typeutil.ScalarEqual(af, bf)
 		}
 	}
 	return equalsGeneric(a, b)
@@ -696,7 +697,7 @@ func compareSortedTermValue(kind string, left, right *planpb.GenericValue) int {
 	case "int64":
 		return cmp.Compare(left.GetInt64Val(), right.GetInt64Val())
 	case "float":
-		return cmp.Compare(left.GetFloatVal(), right.GetFloatVal())
+		return typeutil.ScalarCompare(left.GetFloatVal(), right.GetFloatVal())
 	case "string":
 		return cmp.Compare(left.GetStringVal(), right.GetStringVal())
 	default:

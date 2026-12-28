@@ -8,6 +8,8 @@ import (
 
 	"golang.org/x/time/rate"
 	"google.golang.org/grpc"
+	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus/client/v3/entity"
@@ -39,6 +41,12 @@ func LoggingUnaryInterceptor() grpc.UnaryClientInterceptor {
 		// Marshal request
 		marshalWithFallback := func(v interface{}, fallbackMsg string) string {
 			dataJSON, err := json.Marshal(v)
+			if err != nil {
+				// ProtoJSON represents non-finite scalar values as JSON strings.
+				if msg, ok := v.(proto.Message); ok {
+					dataJSON, err = protojson.Marshal(msg)
+				}
+			}
 			if err != nil {
 				mlog.Error(ctx, "Failed to marshal", mlog.Err(err))
 				return fallbackMsg

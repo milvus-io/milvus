@@ -1018,26 +1018,26 @@ func TestCheckFieldSchemaValidatesEveryGeometryDefault(t *testing.T) {
 	require.ErrorContains(t, err, "unsupported or empty default value for field trailing_scalar")
 }
 
-func TestCheckFieldSchemaRejectsNonFiniteFloatDefaults(t *testing.T) {
-	for _, badFloat := range []float32{float32(math.NaN()), float32(math.Inf(1)), float32(math.Inf(-1))} {
+func TestCheckFieldSchemaAcceptsNonFiniteFloatDefaults(t *testing.T) {
+	for _, defaultFloat := range []float32{float32(math.NaN()), float32(math.Inf(1)), float32(math.Inf(-1))} {
 		err := checkFieldSchema([]*schemapb.FieldSchema{{
 			Name:     "f",
 			DataType: schemapb.DataType_Float,
 			DefaultValue: &schemapb.ValueField{
-				Data: &schemapb.ValueField_FloatData{FloatData: badFloat},
+				Data: &schemapb.ValueField_FloatData{FloatData: defaultFloat},
 			},
 		}})
-		require.ErrorIs(t, err, merr.ErrParameterInvalid)
+		require.NoError(t, err)
 	}
-	for _, badDouble := range []float64{math.NaN(), math.Inf(1), math.Inf(-1)} {
+	for _, defaultDouble := range []float64{math.NaN(), math.Inf(1), math.Inf(-1)} {
 		err := checkFieldSchema([]*schemapb.FieldSchema{{
 			Name:     "d",
 			DataType: schemapb.DataType_Double,
 			DefaultValue: &schemapb.ValueField{
-				Data: &schemapb.ValueField_DoubleData{DoubleData: badDouble},
+				Data: &schemapb.ValueField_DoubleData{DoubleData: defaultDouble},
 			},
 		}})
-		require.ErrorIs(t, err, merr.ErrParameterInvalid)
+		require.NoError(t, err)
 	}
 	require.NoError(t, checkFieldSchema([]*schemapb.FieldSchema{
 		{

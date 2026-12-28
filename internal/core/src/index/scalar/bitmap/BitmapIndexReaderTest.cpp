@@ -606,7 +606,7 @@ TEST(BitmapIndexReaderTest, ArrayRangeKeepsForwardSemantics) {
                 expected);
 }
 
-TEST(BitmapIndexReaderTest, SinglePostingIgnoresNaN) {
+TEST(BitmapIndexReaderTest, SingleFinitePostingDoesNotMatchNaN) {
     BitmapRoaringPostingMap<double> postings;
     postings[1.0].add(0);
     TargetBitmap valid(2, false);
@@ -625,7 +625,7 @@ TEST(BitmapIndexReaderTest, SinglePostingIgnoresNaN) {
     EXPECT_TRUE(reader->NotIn(1, mixed.data()) == valid);
 }
 
-TEST(BitmapIndexReaderTest, NaNQueriesFollowIEEE754Semantics) {
+TEST(BitmapIndexReaderTest, NaNQueriesSortAboveAllFiniteKeys) {
     constexpr size_t kRows = 4;  // rows 0=1.0, 1=2.0, 2=3.0, 3=NULL
     const double nan = std::numeric_limits<double>::quiet_NaN();
     TargetBitmap empty(kRows, false);
@@ -649,12 +649,12 @@ TEST(BitmapIndexReaderTest, NaNQueriesFollowIEEE754Semantics) {
 
         EXPECT_TRUE(reader.Range(nan, CompareOp::Equal) == empty);
         EXPECT_TRUE(reader.Range(nan, CompareOp::NotEqual) == valid);
-        EXPECT_TRUE(reader.Range(nan, CompareOp::LessThan) == empty);
-        EXPECT_TRUE(reader.Range(nan, CompareOp::LessEqual) == empty);
+        EXPECT_TRUE(reader.Range(nan, CompareOp::LessThan) == valid);
+        EXPECT_TRUE(reader.Range(nan, CompareOp::LessEqual) == valid);
         EXPECT_TRUE(reader.Range(nan, CompareOp::GreaterThan) == empty);
         EXPECT_TRUE(reader.Range(nan, CompareOp::GreaterEqual) == empty);
 
-        EXPECT_TRUE(reader.Range(1.0, true, nan, true) == empty);
+        EXPECT_TRUE(reader.Range(1.0, true, nan, true) == valid);
         EXPECT_TRUE(reader.Range(nan, true, 3.0, true) == empty);
         EXPECT_TRUE(reader.Range(nan, true, nan, true) == empty);
     };

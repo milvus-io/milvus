@@ -527,7 +527,7 @@ TEST(ExprTermNaNTest, EndToEndTermExprWithNaNOnScalarArrayAndJson) {
     auto json_fid = schema->AddDebugField("json", DataType::JSON, true);
     schema->set_primary_field_id(id_fid);
 
-    // 6 rows covering finite match, finite non-match, legacy stored NaN,
+    // 6 rows covering finite match, finite non-match, stored NaN,
     // out-of-bounds/non-numeric, JSON null, and SQL NULL.
     constexpr int N = 6;
     const float f32_nan = std::numeric_limits<float>::quiet_NaN();
@@ -619,9 +619,7 @@ TEST(ExprTermNaNTest, EndToEndTermExprWithNaNOnScalarArrayAndJson) {
     const std::vector<proto::plan::GenericValue> all_nan_vals{
         make_double(f64_nan), make_double(f64_nan)};
 
-    // Scalar FLOAT and DOUBLE: [1.0, NaN] matches row 0 only; [NaN, NaN]
-    // matches nothing; under NOT, SQL NULL (row 5) stays false while legacy
-    // stored NaN (row 2) is non-NULL and satisfies NOT (NaN IN ...).
+    // Both IN lists match the stored NaN. SQL NULL stays unknown under NOT.
     for (const auto& col :
          {expr::ColumnInfo(f32_fid, DataType::FLOAT, {}, true),
           expr::ColumnInfo(f64_fid, DataType::DOUBLE, {}, true)}) {
@@ -630,7 +628,7 @@ TEST(ExprTermNaNTest, EndToEndTermExprWithNaNOnScalarArrayAndJson) {
         auto mixed_res = eval_expr(mixed);
         EXPECT_TRUE(mixed_res[0]);
         EXPECT_FALSE(mixed_res[1]);
-        EXPECT_FALSE(mixed_res[2]);
+        EXPECT_TRUE(mixed_res[2]);
         EXPECT_FALSE(mixed_res[3]);
         EXPECT_FALSE(mixed_res[4]);
         EXPECT_FALSE(mixed_res[5]);
@@ -640,7 +638,7 @@ TEST(ExprTermNaNTest, EndToEndTermExprWithNaNOnScalarArrayAndJson) {
         auto not_mixed_res = eval_expr(not_mixed);
         EXPECT_FALSE(not_mixed_res[0]);
         EXPECT_TRUE(not_mixed_res[1]);
-        EXPECT_TRUE(not_mixed_res[2]);
+        EXPECT_FALSE(not_mixed_res[2]);
         EXPECT_TRUE(not_mixed_res[3]);
         EXPECT_TRUE(not_mixed_res[4]);
         EXPECT_FALSE(not_mixed_res[5]);  // SQL NULL
@@ -649,20 +647,20 @@ TEST(ExprTermNaNTest, EndToEndTermExprWithNaNOnScalarArrayAndJson) {
             std::make_shared<expr::TermFilterExpr>(col, all_nan_vals, false);
         auto all_nan_res = eval_expr(all_nan);
         for (int r = 0; r < N; ++r) {
-            EXPECT_FALSE(all_nan_res[r]) << "row " << r;
+            EXPECT_EQ(all_nan_res[r], r == 2) << "row " << r;
         }
 
         auto not_all_nan = std::make_shared<expr::LogicalUnaryExpr>(
             expr::LogicalUnaryExpr::OpType::LogicalNot, all_nan);
         auto not_all_nan_res = eval_expr(not_all_nan);
         for (int r = 0; r < 5; ++r) {
-            EXPECT_TRUE(not_all_nan_res[r]) << "row " << r;
+            EXPECT_EQ(not_all_nan_res[r], r != 2) << "row " << r;
         }
         EXPECT_FALSE(not_all_nan_res[5]);  // SQL NULL
     }
 
     // ARRAY<FLOAT>: out-of-bounds row 3 ([]) and SQL NULL row 5 stay false
-    // under NOT; legacy stored [NaN] (row 2) matches neither IN list.
+    // under NOT. The stored [NaN] (row 2) matches both IN lists.
     {
         auto col = expr::ColumnInfo(
             farr_fid, DataType::ARRAY, DataType::FLOAT, {"0"}, true);
@@ -671,7 +669,7 @@ TEST(ExprTermNaNTest, EndToEndTermExprWithNaNOnScalarArrayAndJson) {
         auto mixed_res = eval_expr(mixed);
         EXPECT_TRUE(mixed_res[0]);
         for (int r = 1; r < N; ++r) {
-            EXPECT_FALSE(mixed_res[r]) << "row " << r;
+            EXPECT_EQ(mixed_res[r], r == 2) << "row " << r;
         }
 
         auto not_mixed = std::make_shared<expr::LogicalUnaryExpr>(
@@ -679,7 +677,7 @@ TEST(ExprTermNaNTest, EndToEndTermExprWithNaNOnScalarArrayAndJson) {
         auto not_mixed_res = eval_expr(not_mixed);
         EXPECT_FALSE(not_mixed_res[0]);
         EXPECT_TRUE(not_mixed_res[1]);
-        EXPECT_TRUE(not_mixed_res[2]);
+        EXPECT_FALSE(not_mixed_res[2]);
         EXPECT_FALSE(not_mixed_res[3]);  // out-of-bounds -> UNKNOWN
         EXPECT_TRUE(not_mixed_res[4]);
         EXPECT_FALSE(not_mixed_res[5]);  // SQL NULL
@@ -691,11 +689,11 @@ TEST(ExprTermNaNTest, EndToEndTermExprWithNaNOnScalarArrayAndJson) {
         auto all_nan_res = eval_expr(all_nan);
         auto not_all_nan_res = eval_expr(not_all_nan);
         for (int r = 0; r < N; ++r) {
-            EXPECT_FALSE(all_nan_res[r]) << "row " << r;
+            EXPECT_EQ(all_nan_res[r], r == 2) << "row " << r;
         }
         EXPECT_TRUE(not_all_nan_res[0]);
         EXPECT_TRUE(not_all_nan_res[1]);
-        EXPECT_TRUE(not_all_nan_res[2]);
+        EXPECT_FALSE(not_all_nan_res[2]);
         EXPECT_FALSE(not_all_nan_res[3]);  // out-of-bounds -> UNKNOWN
         EXPECT_TRUE(not_all_nan_res[4]);
         EXPECT_FALSE(not_all_nan_res[5]);  // SQL NULL

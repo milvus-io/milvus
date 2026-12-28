@@ -20,7 +20,6 @@ package chain
 
 import (
 	"fmt"
-	"math"
 	"sort"
 	"strings"
 
@@ -29,13 +28,14 @@ import (
 
 	"github.com/milvus-io/milvus/internal/util/function/chain/types"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 // GroupScorer defines how to compute the group score from individual scores.
 type GroupScorer string
 
 const (
-	// GroupScorerMax uses the maximum score in the group.
+	// GroupScorerMax uses the best valid score for the configured direction.
 	GroupScorerMax GroupScorer = "max"
 	// GroupScorerSum uses the sum of scores in the group.
 	GroupScorerSum GroupScorer = "sum"
@@ -53,7 +53,8 @@ const (
 //   - offset: number of groups to skip
 //   - groupScorer: how to compute group score ("max", "sum", "avg")
 //
-// The operator also adds a $group_score column containing the computed group score.
+// The operator adds a $group_score column. Scorers ignore null scores among
+// retained rows and return null for a group with no valid score.
 //
 // Workflow example (groupByField="category", groupSize=2, limit=2, offset=0, scorer=max):
 //
@@ -74,7 +75,7 @@ const (
 //	dog:  rowIndices=[1,4]   scores=[0.7,0.85]
 //	bird: rowIndices=[5]     scores=[0.5]
 //
-// Step 2 - sortAndLimitGroup: sort each group by score DESC, keep top groupSize=2
+// Step 2 - sort row indices by descending score and keep up to two per group
 //
 //	cat:  rowIndices=[0,2] scores=[0.9,0.8]  (row 3 removed)
 //	dog:  rowIndices=[4,1] scores=[0.85,0.7] (reordered)
@@ -170,6 +171,9 @@ func (o *GroupByOp) String() string {
 }
 
 func (o *GroupByOp) Execute(ctx *types.FuncContext, input *DataFrame) (*OperatorResult, error) {
+	if o.groupSize <= 0 {
+		return nil, merr.WrapErrParameterInvalidMsg("group_by_op: group_size must be positive")
+	}
 	if o.offset < 0 || o.limit < 0 {
 		return nil, merr.WrapErrServiceInternalMsg("group_by_op: negative internal limit or offset")
 	}
@@ -198,7 +202,7 @@ func (o *GroupByOp) Execute(ctx *types.FuncContext, input *DataFrame) (*Operator
 	col := arrow.NewChunked(arrow.PrimitiveTypes.Float32, chunks)
 	return &OperatorResult{
 		Selection: selection,
-		Columns:   []NamedColumn{{Field: arrow.Field{Name: GroupScoreFieldName, Type: col.DataType()}, Data: col}},
+		Columns:   []NamedColumn{{Field: arrow.Field{Name: GroupScoreFieldName, Type: col.DataType(), Nullable: true}, Data: col}},
 	}, nil
 }
 
@@ -223,62 +227,64 @@ func (o *GroupByOp) processChunk(ctx *types.FuncContext, input *DataFrame, chunk
 		return nil, merr.WrapErrServiceInternalMsg("group_by_op: score column chunk %d is not Float32", chunkIdx)
 	}
 	idChunk := idCol.Chunk(chunkIdx)
-	chunkLen := groupChunk.Len()
 
-	// Step 1: Build groups
-	groups := o.buildGroups(groupChunk, scoreChunk, idChunk, chunkLen)
-
-	// Step 2: Sort rows within each group by score DESC, keep top groupSize
+	// Sort row indices so that scores, IDs and validity always refer to the
+	// same input row. Keep null rows available for later rescoring.
+	groups := o.buildGroups(groupChunk)
 	for _, g := range groups {
-		o.sortAndLimitGroup(g)
+		sortRowIndices(g.rows, scoreChunk, idChunk, o.sortDescending)
+		if int64(len(g.rows)) > o.groupSize {
+			g.rows = g.rows[:o.groupSize]
+		}
+		g.firstID = getArrayValue(idChunk, g.rows[0])
+		o.computeGroupScore(g, scoreChunk)
 	}
 
-	// Step 3: Compute group scores based on scorer mode
-	for _, g := range groups {
-		o.computeGroupScore(g)
-	}
-
-	// Step 4: Sort groups by group score (DESC if sortDescending, ASC otherwise),
-	// with tiebreaking:
-	// - same groupScore: larger group first
-	// - same groupScore and size: smaller first id first
+	// Null scores rank last in either direction. Break ties by descending
+	// group size and then ascending first ID.
 	sort.SliceStable(groups, func(i, j int) bool {
-		iNaN, jNaN := math.IsNaN(float64(groups[i].groupScore)), math.IsNaN(float64(groups[j].groupScore))
-		if iNaN != jNaN {
-			return !iNaN // NaN follows numeric scores in either direction.
+		a, b := groups[i], groups[j]
+		if a.valid != b.valid {
+			return a.valid
 		}
-		if !iNaN && groups[i].groupScore != groups[j].groupScore {
-			if o.sortDescending {
-				return groups[i].groupScore > groups[j].groupScore
+		if a.valid {
+			if cmp := typeutil.ScalarCompare(a.score, b.score); cmp != 0 {
+				if o.sortDescending {
+					return cmp > 0
+				}
+				return cmp < 0
 			}
-			return groups[i].groupScore < groups[j].groupScore
 		}
-		if len(groups[i].rowIndices) != len(groups[j].rowIndices) {
-			return len(groups[i].rowIndices) > len(groups[j].rowIndices)
+		if len(a.rows) != len(b.rows) {
+			return len(a.rows) > len(b.rows)
 		}
-		return compareValues(groups[i].ids[0], groups[j].ids[0]) < 0
+		return compareValues(a.firstID, b.firstID) < 0
 	})
 
-	// Step 5: Apply offset and limit on groups
+	// Apply offset and limit on groups.
 	startGroup := min(o.offset, int64(len(groups)))
 	endGroup := startGroup + min(o.limit, int64(len(groups))-startGroup)
 	selectedGroups := groups[startGroup:endGroup]
 
-	// Step 6: Build output indices and group scores
-	indices := make([]int, 0)
-	groupScores := make([]float32, 0)
-
+	// Build output indices and group scores.
+	var size int
 	for _, g := range selectedGroups {
-		for _, idx := range g.rowIndices {
-			indices = append(indices, idx)
-			groupScores = append(groupScores, g.groupScore)
-		}
+		size += len(g.rows)
 	}
-
-	// Build group score array
+	indices := make([]int, 0, size)
 	groupScoreBuilder := array.NewFloat32Builder(ctx.Pool())
 	defer groupScoreBuilder.Release()
-	groupScoreBuilder.AppendValues(groupScores, nil)
+	groupScoreBuilder.Reserve(size)
+	for _, g := range selectedGroups {
+		indices = append(indices, g.rows...)
+		for range g.rows {
+			if g.valid {
+				groupScoreBuilder.Append(g.score)
+			} else {
+				groupScoreBuilder.AppendNull()
+			}
+		}
+	}
 
 	return &chunkResult{
 		indices:     indices,
@@ -286,127 +292,61 @@ func (o *GroupByOp) processChunk(ctx *types.FuncContext, input *DataFrame, chunk
 	}, nil
 }
 
-// group represents a group of rows.
 type group struct {
-	key        any       // Group key value
-	rowIndices []int     // Row indices belonging to this group
-	groupScore float32   // Computed group score
-	scores     []float32 // Individual scores for sum/avg computation
-	ids        []any     // ID values for tiebreaking
+	rows    []int
+	firstID any
+	score   float32
+	valid   bool
 }
 
-// buildGroups builds groups from the chunk.
-func (o *GroupByOp) buildGroups(groupChunk arrow.Array, scoreChunk *array.Float32, idChunk arrow.Array, chunkLen int) []*group {
+// buildGroups retains row order within each group and first appearance order
+// across groups.
+func (o *GroupByOp) buildGroups(groupChunk arrow.Array) []*group {
 	groupMap := make(map[any]*group)
-	groupOrder := make([]any, 0) // Maintain appearance order
-
-	for i := 0; i < chunkLen; i++ {
+	var groups []*group
+	for i := range groupChunk.Len() {
 		key := getArrayValue(groupChunk, i)
-		score := scoreChunk.Value(i)
-		id := getArrayValue(idChunk, i)
-
-		if g, exists := groupMap[key]; exists {
-			g.rowIndices = append(g.rowIndices, i)
-			g.scores = append(g.scores, score)
-			g.ids = append(g.ids, id)
-		} else {
-			g := &group{
-				key:        key,
-				rowIndices: []int{i},
-				scores:     []float32{score},
-				ids:        []any{id},
-			}
+		// Canonicalize floating keys for identity only. The selected rows
+		// retain their original column values.
+		switch value := key.(type) {
+		case float32:
+			key = typeutil.Float32ToSortableUint32(value)
+		case float64:
+			key = typeutil.Float64ToSortableUint64(value)
+		}
+		g := groupMap[key]
+		if g == nil {
+			g = &group{}
 			groupMap[key] = g
-			groupOrder = append(groupOrder, key)
+			groups = append(groups, g)
 		}
+		g.rows = append(g.rows, i)
 	}
-
-	// Return groups in appearance order
-	result := make([]*group, 0, len(groupOrder))
-	for _, key := range groupOrder {
-		result = append(result, groupMap[key])
-	}
-	return result
+	return groups
 }
 
-// sortAndLimitGroup sorts rows within a group by score in the configured
-// direction (DESC by default, ASC when sortDescending=false), with id ASC
-// tiebreaking, then keeps top groupSize.
-func (o *GroupByOp) sortAndLimitGroup(g *group) {
-	n := len(g.rowIndices)
-	indices := make([]int, n)
-	for i := 0; i < n; i++ {
-		indices[i] = i
-	}
-
-	sort.SliceStable(indices, func(i, j int) bool {
-		si, sj := g.scores[indices[i]], g.scores[indices[j]]
-		iNaN, jNaN := math.IsNaN(float64(si)), math.IsNaN(float64(sj))
-		if iNaN != jNaN {
-			return !iNaN // Keep numeric candidates ahead of NaN before trimming.
-		}
-		if !iNaN && si != sj {
-			if o.sortDescending {
-				return si > sj
-			}
-			return si < sj
-		}
-		return compareValues(g.ids[indices[i]], g.ids[indices[j]]) < 0
-	})
-
-	// Reorder rowIndices, scores and ids
-	newRowIndices := make([]int, n)
-	newScores := make([]float32, n)
-	newIDs := make([]any, n)
-	for i, idx := range indices {
-		newRowIndices[i] = g.rowIndices[idx]
-		newScores[i] = g.scores[idx]
-		newIDs[i] = g.ids[idx]
-	}
-	g.rowIndices = newRowIndices
-	g.scores = newScores
-	g.ids = newIDs
-
-	// Keep top groupSize
-	if int64(len(g.rowIndices)) > o.groupSize {
-		g.rowIndices = g.rowIndices[:o.groupSize]
-		g.scores = g.scores[:o.groupSize]
-		g.ids = g.ids[:o.groupSize]
-	}
-}
-
-// computeGroupScore computes the group score based on the scorer mode.
-func (o *GroupByOp) computeGroupScore(g *group) {
-	if len(g.scores) == 0 {
-		g.groupScore = 0
+// Scores are sorted with nulls last. Only valid retained rows contribute to
+// a group score. A group without a valid score has a null group score.
+func (o *GroupByOp) computeGroupScore(g *group, scores *array.Float32) {
+	if scores.IsNull(g.rows[0]) {
 		return
 	}
-
-	switch o.groupScorer {
-	case GroupScorerSum:
-		var sum float32
-		for _, s := range g.scores {
-			sum += s
+	g.valid = true
+	if o.groupScorer != GroupScorerSum && o.groupScorer != GroupScorerAvg {
+		// The first score is the best for the configured direction.
+		g.score = scores.Value(g.rows[0])
+		return
+	}
+	var count int
+	for _, row := range g.rows {
+		if scores.IsNull(row) {
+			break
 		}
-		g.groupScore = sum
-
-	case GroupScorerAvg:
-		var sum float32
-		for _, s := range g.scores {
-			sum += s
-		}
-		g.groupScore = sum / float32(len(g.scores))
-
-	case GroupScorerMax:
-		// scores[0] is the best representative under the current sort
-		// direction: largest score in DESC mode (default), smallest score in
-		// ASC mode. sortAndLimitGroup is responsible for ordering the slice
-		// in the right direction before this runs.
-		g.groupScore = g.scores[0]
-
-	default:
-		// Should not reach here if scorer is validated upfront
-		g.groupScore = g.scores[0]
+		g.score += scores.Value(row)
+		count++
+	}
+	if o.groupScorer == GroupScorerAvg {
+		g.score /= float32(count)
 	}
 }
 

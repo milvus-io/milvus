@@ -156,7 +156,7 @@ class PhyTermFilterExpr : public SegmentExpr {
 
     template <typename T>
     VectorPtr
-    ExecVisitorImplForIndex();
+    ExecVisitorImplForIndex(OffsetVector* input = nullptr);
 
     template <typename T>
     VectorPtr

@@ -5264,11 +5264,9 @@ func removeArrayRow(
 }
 
 func containsFloat32(haystack []float32, needle float32) bool {
-	// NaN is intentionally treated as never equal to any value, matching
-	// IEEE-754 semantics — an ARRAY_REMOVE request targeting NaN cannot
-	// delete NaN elements from the base.
+	// All NaNs compare equal, matching scalar query membership.
 	for _, v := range haystack {
-		if v == needle {
+		if ScalarEqual(v, needle) {
 			return true
 		}
 	}
@@ -5277,7 +5275,7 @@ func containsFloat32(haystack []float32, needle float32) bool {
 
 func containsFloat64(haystack []float64, needle float64) bool {
 	for _, v := range haystack {
-		if v == needle {
+		if ScalarEqual(v, needle) {
 			return true
 		}
 	}

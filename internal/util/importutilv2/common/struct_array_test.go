@@ -19,6 +19,7 @@ package common
 import (
 	"context"
 	"fmt"
+	"math"
 	"sort"
 	"testing"
 
@@ -444,8 +445,6 @@ func TestParseStructArrayRow_ValueChecks(t *testing.T) {
 		{"int32 overflow", scalarSubField(201, "v", schemapb.DataType_Int32, false), json.Number("2147483648"), merr.ErrImportFailed, "out of range for Int32"},
 		{"nested int8 overflow", nestedSubField(201, "v", schemapb.DataType_Int8, false, false), []any{json.Number("300")}, merr.ErrImportFailed, "out of range for Int8"},
 		{"int64 not integer", scalarSubField(201, "v", schemapb.DataType_Int64, false), json.Number("0.5"), merr.ErrImportFailed, "failed to parse '0.5' as Int64"},
-		{"float NaN", scalarSubField(201, "v", schemapb.DataType_Float, true), json.Number("NaN"), merr.ErrParameterInvalid, "not a number or infinity"},
-		{"double Inf", scalarSubField(201, "v", schemapb.DataType_Double, false), json.Number("Inf"), merr.ErrParameterInvalid, "not a number or infinity"},
 		{"float out of range", scalarSubField(201, "v", schemapb.DataType_Float, false), json.Number("1e40"), merr.ErrImportFailed, "failed to parse '1e40' as Float"},
 		{"bool type", scalarSubField(201, "v", schemapb.DataType_Bool, false), json.Number("1"), merr.ErrImportFailed, "expected element type 'Bool'"},
 		{"int type", scalarSubField(201, "v", schemapb.DataType_Int32, true), "1", merr.ErrImportFailed, "expected element type 'Int32'"},
@@ -507,4 +506,18 @@ func TestParseStructArrayRow_ElementNullableVector(t *testing.T) {
 func TestStructSubFieldRow_UnsupportedType(t *testing.T) {
 	_, err := StructSubFieldRow(&schemapb.FieldSchema{Name: "clips[v]", DataType: schemapb.DataType_Int64}, nil, 0)
 	require.ErrorIs(t, err, merr.ErrImportSysFailed)
+}
+
+func TestStructFloatNonFiniteAndNull(t *testing.T) {
+	fields := testStructSchema(scalarSubField(201, "f", schemapb.DataType_Float, true), scalarSubField(202, "d", schemapb.DataType_Double, false))
+	row, err := ParseStructArrayRow(fields, elements(
+		map[string]any{"f": "NaN", "d": "Infinity"},
+		map[string]any{"f": nil, "d": "-Infinity"},
+	))
+	require.NoError(t, err)
+	f := row[201].(*schemapb.ScalarField)
+	require.Equal(t, []bool{true, false}, typeutil.GetArrayElementValidData(f))
+	require.True(t, math.IsNaN(float64(f.GetFloatData().GetData()[0])))
+	d := row[202].(*schemapb.ScalarField).GetDoubleData().GetData()
+	require.Equal(t, []float64{math.Inf(1), math.Inf(-1)}, d)
 }

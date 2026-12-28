@@ -261,15 +261,11 @@ func candidateAt(boundaries []int64, edges []candidateEdge, k int64) (int64, err
 	return 0, merr.WrapErrDataIntegrityMsg("percentile rank %d missing from retained view", k)
 }
 
+// Percentiles exchange signed int64 words with segcore. Flipping the sign bit
+// keeps the existing finite wire values while using the same order for NaNs,
+// infinities and signed zeros as filters and grouped reductions.
 func floatWord(v float64) int64 {
-	if v == 0 {
-		return 0
-	}
-	bits := int64(math.Float64bits(v))
-	if bits < 0 {
-		bits ^= math.MaxInt64
-	}
-	return bits
+	return int64(typeutil.Float64ToSortableUint64(v) ^ (uint64(1) << 63))
 }
 
 func wordFloat(w int64) float64 {
@@ -295,8 +291,15 @@ func interpolateWord(t schemapb.DataType, lo, hi int64, fraction float64) int64 
 	}
 	var left, right big.Rat
 	if t == schemapb.DataType_Float || t == schemapb.DataType_Double {
-		left.SetFloat64(wordFloat(lo))
-		right.SetFloat64(wordFloat(hi))
+		a, b := wordFloat(lo), wordFloat(hi)
+		// big.Rat cannot represent infinities or NaN. Both interpolation
+		// weights are positive here, so a+b gives the IEEE result for
+		// non-finite endpoints (including opposite infinities).
+		if math.IsNaN(a) || math.IsNaN(b) || math.IsInf(a, 0) || math.IsInf(b, 0) {
+			return floatWord(a + b)
+		}
+		left.SetFloat64(a)
+		right.SetFloat64(b)
 	} else {
 		left.SetInt64(lo)
 		right.SetInt64(hi)

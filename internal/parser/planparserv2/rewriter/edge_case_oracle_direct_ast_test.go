@@ -162,22 +162,22 @@ func ecRunDirectASTCase(t *testing.T, tc ecCase, helper *typeutil.SchemaHelper, 
 		}
 	case "C08-28":
 		in := ecOr(ecUnaryEq(colFloat, ecFloatVal(1.0)), ecUnaryEq(colFloat, ecFloatVal(math.NaN())))
-		ecVerifyASTEquiv(t, tc.ID, in, rows, true)
+		ecVerifyASTEquiv(t, tc.ID, in, rows)
 	case "C08-29":
 		in := ecOr(ecOr(ecUnaryEq(colFloat, ecFloatVal(1.0)), ecUnaryEq(colFloat, ecFloatVal(2.0))), ecUnaryEq(colFloat, ecFloatVal(math.NaN())))
-		ecVerifyASTEquiv(t, tc.ID, in, rows, true)
+		ecVerifyASTEquiv(t, tc.ID, in, rows)
 	case "C08-30":
 		in := ecAnd(ecUnaryNe(colFloat, ecFloatVal(1.0)), ecUnaryNe(colFloat, ecFloatVal(math.NaN())))
-		ecVerifyASTEquiv(t, tc.ID, in, rows, true)
+		ecVerifyASTEquiv(t, tc.ID, in, rows)
 	case "C08-31":
 		in := ecTerm(colFloat, false, ecFloatVal(1.0), ecFloatVal(math.NaN()))
-		ecVerifyASTEquiv(t, tc.ID, in, rows, true)
+		ecVerifyASTEquiv(t, tc.ID, in, rows)
 	case "C08-32":
 		in := ecTerm(colFloat, false, ecFloatVal(math.NaN()), ecFloatVal(math.NaN()))
-		ecVerifyASTEquiv(t, tc.ID, in, rows, true)
+		ecVerifyASTEquiv(t, tc.ID, in, rows)
 	case "C08-33":
 		in := ecNot(ecTerm(colFloat, false, ecFloatVal(math.NaN()), ecFloatVal(math.NaN())))
-		ecVerifyASTEquiv(t, tc.ID, in, rows, true)
+		ecVerifyASTEquiv(t, tc.ID, in, rows)
 	case "C10-01":
 		in := ecTerm(colArrInt, true, ecInt64Val(42))
 		for _, opt := range []bool{false, true} {
@@ -206,13 +206,13 @@ func ecRunDirectASTCase(t *testing.T, tc ecCase, helper *typeutil.SchemaHelper, 
 		}
 	case "C10-04":
 		in := ecTerm(colInt, false, ecInt64Val(0), nil, ecInt64Val(0), ecInt64Val(5))
-		ecVerifyASTEquiv(t, tc.ID, in, rows, false)
+		ecVerifyASTEquiv(t, tc.ID, in, rows)
 	case "C10-05":
 		in := ecTerm(colBool, false, nil, ecBoolVal(false), ecBoolVal(true))
-		ecVerifyASTEquiv(t, tc.ID, in, rows, false)
+		ecVerifyASTEquiv(t, tc.ID, in, rows)
 	case "C10-06":
 		in := ecTerm(colVarChar, false, nil, ecStrVal(""), ecStrVal("a"))
-		ecVerifyASTEquiv(t, tc.ID, in, rows, false)
+		ecVerifyASTEquiv(t, tc.ID, in, rows)
 	case "C12-09":
 		in := &planpb.Expr{
 			Expr: &planpb.Expr_UnaryRangeExpr{
@@ -324,18 +324,18 @@ func ecRunDirectASTCase(t *testing.T, tc ecCase, helper *typeutil.SchemaHelper, 
 				}},
 			}),
 		)
-		ecVerifyASTEquiv(t, tc.ID, in, rows, false)
+		ecVerifyASTEquiv(t, tc.ID, in, rows)
 	default:
 		t.Fatalf("unhandled ast_invariant case %s", tc.ID)
 	}
 }
 
-func ecVerifyASTEquiv(t *testing.T, id string, in *planpb.Expr, rows []ecRow, allowRawNaN bool) {
+func ecVerifyASTEquiv(t *testing.T, id string, in *planpb.Expr, rows []ecRow) {
 	t.Helper()
 	for _, opt := range []bool{false, true} {
 		out := ecRewriteExpr(t, in, opt)
 		ecAssertSameEval(t, in, out, rows, fmt.Sprintf("%s(opt=%v)", id, opt))
-		ecAssertExecInvariants(t, out, ecInvariantOpts{allowRawNaN: allowRawNaN}, fmt.Sprintf("%s(opt=%v)", id, opt))
+		ecAssertExecInvariants(t, out, ecInvariantOpts{}, fmt.Sprintf("%s(opt=%v)", id, opt))
 		if opt {
 			again := ecRewriteExpr(t, out, true)
 			ecAssertSameEval(t, out, again, rows, fmt.Sprintf("%s(idempotent)", id))

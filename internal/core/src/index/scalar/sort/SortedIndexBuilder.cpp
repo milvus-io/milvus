@@ -397,29 +397,16 @@ class SortedArrayIndexBuilder::Impl {
 
 namespace {
 
-// NaNs have no position in the sorted order. Omit the posting, never
-// the row: validity is independent of the number of matching elements.
-template <typename T, typename Visitor>
-void
-VisitArrayPostings(const ArrayView& array, Visitor visit) {
-    for (int i = 0; i < array.length(); ++i) {
-        const auto element = ArrayValue<T>(array, i);
-        if constexpr (std::is_floating_point_v<T>) {
-            if (std::isnan(element)) {
-                continue;
-            }
-        }
-        visit(element);
-    }
-}
-
 template <typename T>
 class NumericArrayBuilderImpl final : public SortedArrayIndexBuilder::Impl {
  public:
     void
     AddRow(const ArrayView& value, int32_t coordinate) override {
-        VisitArrayPostings<T>(
-            value, [&](T element) { data_.emplace_back(element, coordinate); });
+        for (int i = 0; i < value.length(); ++i) {
+            if (value.is_element_valid(i)) {
+                data_.emplace_back(ArrayValue<T>(value, i), coordinate);
+            }
+        }
     }
 
     storage::ArtifactPtr
@@ -445,6 +432,9 @@ class StringArrayBuilderImpl final : public SortedArrayIndexBuilder::Impl {
     void
     AddRow(const ArrayView& value, int32_t coordinate) override {
         for (int i = 0; i < value.length(); ++i) {
+            if (!value.is_element_valid(i)) {
+                continue;
+            }
             AppendStringPosting(postings_,
                                 ArrayValue<std::string_view>(value, i),
                                 static_cast<uint32_t>(coordinate));

@@ -2596,18 +2596,16 @@ class TestCreateImportJob(RestImportTestBase):
 
     @pytest.mark.tags(CaseLabel.L2)
     @pytest.mark.parametrize(
-        "invalid_value, expected_reason",
+        "element_value, expected_json, bound",
         [
-            pytest.param(float("nan"), "value 'nan' is not a number or infinity", id="nan"),
-            pytest.param(float("inf"), "value '+inf' is not a number or infinity", id="positive_inf"),
-            pytest.param(float("-inf"), "value '-inf' is not a number or infinity", id="negative_inf"),
-            pytest.param(
-                None, "array element is not allowed to be null value for field 'float_array'", id="null_element"
-            ),
+            pytest.param(float("nan"), "NaN", "((-1.0) ** 0.5)", id="nan"),
+            pytest.param(float("inf"), "Infinity", "(2.0 ** 1024)", id="positive_inf"),
+            pytest.param(float("-inf"), "-Infinity", "(-(2.0 ** 1024))", id="negative_inf"),
+            pytest.param(None, None, None, id="null_element"),
         ],
     )
-    def test_import_parquet_array_float_nan_validation(self, tmp_path, invalid_value, expected_reason):
-        """Import rejects non-finite and null Array<Float> elements without exposing rows."""
+    def test_import_parquet_array_float_nan_validation(self, tmp_path, element_value, expected_json, bound):
+        """Import preserves non-finite Array<Float> values and rejects disallowed null elements."""
         name = gen_collection_name()
         dim = 128
 
@@ -2637,7 +2635,7 @@ class TestCreateImportJob(RestImportTestBase):
         data = {
             "id": [1, 2],
             "vector": [[random.random() for _ in range(dim)] for _ in range(2)],
-            "float_array": [[1.0, 2.0, 3.0], [4.0, invalid_value, 6.0]],
+            "float_array": [[1.0, 2.0, 3.0], [4.0, element_value, 6.0]],
         }
 
         file_name = f"float_array_{uuid4()}.parquet"
@@ -2649,7 +2647,7 @@ class TestCreateImportJob(RestImportTestBase):
         )
         table = pa.Table.from_pydict(data, schema=pa_schema)
         element = table["float_array"].combine_chunks().values[4]
-        if invalid_value is None:
+        if element_value is None:
             assert not element.is_valid
         else:
             assert element.is_valid and not np.isfinite(element.as_py())
@@ -2658,15 +2656,26 @@ class TestCreateImportJob(RestImportTestBase):
 
         self.storage_client.upload_file(file_path, file_name)
 
-        # Import should fail due to the invalid array element.
         payload = {"collectionName": name, "files": [[file_name]]}
         rsp = self.import_job_client.create_import_jobs(payload)
         assert rsp["code"] == 0, rsp
         job_id = rsp["data"]["jobId"]
-        rsp, failed = self.import_job_client.wait_import_job_state(job_id, "Failed", timeout=IMPORT_TIMEOUT)
-        assert failed, rsp
-        assert expected_reason in rsp["data"]["reason"].lower(), rsp
-        assert self._query_count(name) == 0
+        expected_state = "Failed" if element_value is None else "Completed"
+        rsp, reached = self.import_job_client.wait_import_job_state(job_id, expected_state, timeout=IMPORT_TIMEOUT)
+        assert reached, rsp
+        if element_value is None:
+            assert (
+                "array element is not allowed to be null value for field 'float_array'" in rsp["data"]["reason"].lower()
+            )
+            assert self._query_count(name) == 0
+            return
+
+        self._wait_for_count(name, 2)
+        rows = self._query_rows(name, f"float_array[1] == {bound}", ["float_array"])
+        values = rows[0]["float_array"]
+        if isinstance(values, dict):  # Legacy REST array response.
+            values = values["Data"]["FloatData"]["data"]
+        assert values == [4.0, expected_json, 6.0]
 
     def test_import_csv_extra_columns_without_dynamic(self):
         """Test CSV import with extra columns when dynamic field is disabled - should be ignored"""

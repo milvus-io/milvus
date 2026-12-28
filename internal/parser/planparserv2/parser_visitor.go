@@ -626,8 +626,12 @@ func (v *ParserVisitor) visitNestedArrayEquality(ctx *parser.EqualityContext, le
 	}
 	columnInfo := toColumnInfo(columnExpr)
 	if columnInfo == nil || !typeutil.IsArrayType(columnInfo.GetDataType()) ||
-		columnInfo.GetElementType() != schemapb.DataType_Array || columnInfo.GetIsElementLevel() {
+		columnInfo.GetElementType() != schemapb.DataType_Array {
 		return nil, false
+	}
+	if columnInfo.GetIsElementLevel() {
+		// Only a row subscript selects a nested array for equality.
+		return errScalarOpOnNestedArrayElement(), true
 	}
 	if len(columnInfo.GetNestedPath()) == 0 {
 		return merr.WrapErrQueryPlanMsg(
@@ -655,7 +659,11 @@ func (v *ParserVisitor) visitNestedArrayEquality(ctx *parser.EqualityContext, le
 	}
 
 	columnInfo.ElementType = leafType
-	if array := valueExpr.GetValue().GetArrayVal(); len(array.GetArray()) == 0 && array.GetElementType() == schemapb.DataType_None {
+	array := valueExpr.GetValue().GetArrayVal()
+	if err := validateIntegerArrayQueryValues(columnInfo, array.GetArray()); err != nil {
+		return err, true
+	}
+	if len(array.GetArray()) == 0 && array.GetElementType() == schemapb.DataType_None {
 		array.ElementType = leafType
 	}
 	if !canBeCompared(columnExpr, otherExpr) {
@@ -1258,7 +1266,7 @@ func (v *ParserVisitor) VisitRandomSample(ctx *parser.RandomSampleContext) inter
 	}
 
 	sampleFactor := floatValueExpr.GetValue().GetFloatVal()
-	if sampleFactor <= 0+EPSILON || sampleFactor >= 1-EPSILON {
+	if math.IsNaN(sampleFactor) || sampleFactor <= 0+EPSILON || sampleFactor >= 1-EPSILON {
 		return merr.WrapErrParameterInvalidMsg("the sample factor should be between 0 and 1 and not too close to 0 or 1(the difference should be larger than 1e-10), but got %s", ctx.Expr().GetText())
 	}
 	return &ExprWithType{
@@ -1348,7 +1356,7 @@ func (v *ParserVisitor) VisitTerm(ctx *parser.TermContext) interface{} {
 		array := elementValue.GetArrayVal().GetArray()
 		values = make([]*planpb.GenericValue, len(array))
 		for i, e := range array {
-			castedValue, err := castValue(dataType, e)
+			castedValue, err := castColumnValue(dataType, columnInfo, e)
 			if err != nil {
 				return merr.WrapErrParameterInvalidMsg("value '%s' in list cannot be casted to %s", e.String(), dataType.String())
 			}
@@ -1651,6 +1659,27 @@ func (v *ParserVisitor) getNullExprColumnInfo(identifier parser.IFieldNameContex
 // VisitCall parses the expr to call plan.
 func (v *ParserVisitor) VisitCall(ctx *parser.CallContext) interface{} {
 	functionName := strings.ToLower(ctx.Identifier().GetText())
+	if functionName == "isnan" {
+		// Keep isnan an ordinary identifier. Lower to the same predicate as
+		// field == {nan} so scans, indexes and NOT all retain SQL validity.
+		args := ctx.AllExpr()
+		if len(args) != 1 {
+			return merr.WrapErrParameterInvalidMsg("isnan requires exactly 1 argument")
+		}
+		arg := args[0].Accept(v)
+		if err := getError(arg); err != nil {
+			return err
+		}
+		field := getExpr(arg)
+		if field == nil || !typeutil.IsFloatingType(toColumnInfo(field).GetDataType()) {
+			return merr.WrapErrParameterInvalidMsg("the argument of isnan must be a FLOAT or DOUBLE scalar field")
+		}
+		expr, err := HandleCompare(parser.PlanParserEQ, field, toValueExpr(NewFloat(math.NaN())))
+		if err != nil {
+			return err
+		}
+		return &ExprWithType{expr: expr, dataType: schemapb.DataType_Bool}
+	}
 	if functionName == "bloom_match" || functionName == "roaring_match" {
 		return merr.WrapErrParameterInvalidMsg(
 			"%s is not supported; use %s(field, {blob}) with optional type=bloom|roaring",
@@ -3458,7 +3487,7 @@ func (v *ParserVisitor) VisitSTDWithin(ctx *parser.STDWithinContext) interface{}
 		return merr.WrapErrParameterInvalidMsg("distance parameter must be a numeric value (int or float), got: %s", ctx.Expr(1).GetText())
 	}
 
-	if distance < 0 {
+	if math.IsNaN(distance) || distance < 0 {
 		return merr.WrapErrParameterInvalidMsg("distance parameter must be non-negative, got: %f", distance)
 	}
 

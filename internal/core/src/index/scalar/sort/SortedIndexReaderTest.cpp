@@ -1479,7 +1479,7 @@ TEST(SortedIndexReaderTest, PkLookupFindFirstNVarchar) {
     EXPECT_EQ(foffsets, (std::vector<int64_t>{3, 2}));
 }
 
-TEST(SortedIndexReaderTest, NaNQueriesFollowIEEE754Semantics) {
+TEST(SortedIndexReaderTest, NaNQueriesSortAboveAllFiniteKeys) {
     constexpr size_t kRows = 4;  // rows 0=1.0, 1=2.0, 2=3.0, 3=NULL
     const double nan = std::numeric_limits<double>::quiet_NaN();
     ScalarTestData<double> data(std::vector<double>{1.0, 2.0, 3.0, 0.0});
@@ -1512,8 +1512,8 @@ TEST(SortedIndexReaderTest, NaNQueriesFollowIEEE754Semantics) {
 
     EXPECT_TRUE(predicate->Range(nan, CompareOp::Equal) == empty);
     EXPECT_TRUE(predicate->Range(nan, CompareOp::NotEqual) == valid);
-    EXPECT_TRUE(predicate->Range(nan, CompareOp::LessThan) == empty);
-    EXPECT_TRUE(predicate->Range(nan, CompareOp::LessEqual) == empty);
+    EXPECT_TRUE(predicate->Range(nan, CompareOp::LessThan) == valid);
+    EXPECT_TRUE(predicate->Range(nan, CompareOp::LessEqual) == valid);
     EXPECT_TRUE(predicate->Range(nan, CompareOp::GreaterThan) == empty);
     EXPECT_TRUE(predicate->Range(nan, CompareOp::GreaterEqual) == empty);
 
@@ -1522,7 +1522,7 @@ TEST(SortedIndexReaderTest, NaNQueriesFollowIEEE754Semantics) {
     EXPECT_FALSE(pk->Contain(nan));
     EXPECT_TRUE(pk->Contain(1.0));
 
-    EXPECT_TRUE(predicate->Range(1.0, true, nan, true) == empty);
+    EXPECT_TRUE(predicate->Range(1.0, true, nan, true) == valid);
     EXPECT_TRUE(predicate->Range(nan, true, 3.0, true) == empty);
     EXPECT_TRUE(predicate->Range(nan, true, nan, true) == empty);
 

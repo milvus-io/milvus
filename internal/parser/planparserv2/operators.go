@@ -71,13 +71,6 @@ var binaryLogicalNameMap = map[int]string{
 	parser.PlanParserOR:  "or",
 }
 
-func newNonNaNFloat(v float64) (*planpb.GenericValue, error) {
-	if math.IsNaN(v) {
-		return nil, nanInFilterExprError()
-	}
-	return NewFloat(v), nil
-}
-
 func Add(a, b *planpb.GenericValue) (*ExprWithType, error) {
 	if err := validateNumericOperands("add", a, b); err != nil {
 		return nil, err
@@ -94,26 +87,14 @@ func Add(a, b *planpb.GenericValue) (*ExprWithType, error) {
 	aFloat, bFloat, aInt, bInt := IsFloating(a), IsFloating(b), IsInteger(a), IsInteger(b)
 
 	if aFloat && bFloat {
-		val, err := newNonNaNFloat(a.GetFloatVal() + b.GetFloatVal())
-		if err != nil {
-			return nil, err
-		}
 		ret.dataType = schemapb.DataType_Double
-		ret.expr.GetValueExpr().Value = val
+		ret.expr.GetValueExpr().Value = NewFloat(a.GetFloatVal() + b.GetFloatVal())
 	} else if aFloat && bInt {
-		val, err := newNonNaNFloat(a.GetFloatVal() + float64(b.GetInt64Val()))
-		if err != nil {
-			return nil, err
-		}
 		ret.dataType = schemapb.DataType_Double
-		ret.expr.GetValueExpr().Value = val
+		ret.expr.GetValueExpr().Value = NewFloat(a.GetFloatVal() + float64(b.GetInt64Val()))
 	} else if aInt && bFloat {
-		val, err := newNonNaNFloat(float64(a.GetInt64Val()) + b.GetFloatVal())
-		if err != nil {
-			return nil, err
-		}
 		ret.dataType = schemapb.DataType_Double
-		ret.expr.GetValueExpr().Value = val
+		ret.expr.GetValueExpr().Value = NewFloat(float64(a.GetInt64Val()) + b.GetFloatVal())
 	} else {
 		// aInt && bInt
 		ret.dataType = schemapb.DataType_Int64
@@ -139,26 +120,14 @@ func Subtract(a, b *planpb.GenericValue) (*ExprWithType, error) {
 	aFloat, bFloat, aInt, bInt := IsFloating(a), IsFloating(b), IsInteger(a), IsInteger(b)
 
 	if aFloat && bFloat {
-		val, err := newNonNaNFloat(a.GetFloatVal() - b.GetFloatVal())
-		if err != nil {
-			return nil, err
-		}
 		ret.dataType = schemapb.DataType_Double
-		ret.expr.GetValueExpr().Value = val
+		ret.expr.GetValueExpr().Value = NewFloat(a.GetFloatVal() - b.GetFloatVal())
 	} else if aFloat && bInt {
-		val, err := newNonNaNFloat(a.GetFloatVal() - float64(b.GetInt64Val()))
-		if err != nil {
-			return nil, err
-		}
 		ret.dataType = schemapb.DataType_Double
-		ret.expr.GetValueExpr().Value = val
+		ret.expr.GetValueExpr().Value = NewFloat(a.GetFloatVal() - float64(b.GetInt64Val()))
 	} else if aInt && bFloat {
-		val, err := newNonNaNFloat(float64(a.GetInt64Val()) - b.GetFloatVal())
-		if err != nil {
-			return nil, err
-		}
 		ret.dataType = schemapb.DataType_Double
-		ret.expr.GetValueExpr().Value = val
+		ret.expr.GetValueExpr().Value = NewFloat(float64(a.GetInt64Val()) - b.GetFloatVal())
 	} else {
 		// aInt && bInt
 		ret.dataType = schemapb.DataType_Int64
@@ -184,26 +153,14 @@ func Multiply(a, b *planpb.GenericValue) (*ExprWithType, error) {
 	aFloat, bFloat, aInt, bInt := IsFloating(a), IsFloating(b), IsInteger(a), IsInteger(b)
 
 	if aFloat && bFloat {
-		val, err := newNonNaNFloat(a.GetFloatVal() * b.GetFloatVal())
-		if err != nil {
-			return nil, err
-		}
 		ret.dataType = schemapb.DataType_Double
-		ret.expr.GetValueExpr().Value = val
+		ret.expr.GetValueExpr().Value = NewFloat(a.GetFloatVal() * b.GetFloatVal())
 	} else if aFloat && bInt {
-		val, err := newNonNaNFloat(a.GetFloatVal() * float64(b.GetInt64Val()))
-		if err != nil {
-			return nil, err
-		}
 		ret.dataType = schemapb.DataType_Double
-		ret.expr.GetValueExpr().Value = val
+		ret.expr.GetValueExpr().Value = NewFloat(a.GetFloatVal() * float64(b.GetInt64Val()))
 	} else if aInt && bFloat {
-		val, err := newNonNaNFloat(float64(a.GetInt64Val()) * b.GetFloatVal())
-		if err != nil {
-			return nil, err
-		}
 		ret.dataType = schemapb.DataType_Double
-		ret.expr.GetValueExpr().Value = val
+		ret.expr.GetValueExpr().Value = NewFloat(float64(a.GetInt64Val()) * b.GetFloatVal())
 	} else {
 		// aInt && bInt
 		ret.dataType = schemapb.DataType_Int64
@@ -245,26 +202,14 @@ func Divide(a, b *planpb.GenericValue) (*ExprWithType, error) {
 	}
 
 	if aFloat && bFloat {
-		val, err := newNonNaNFloat(a.GetFloatVal() / b.GetFloatVal())
-		if err != nil {
-			return nil, err
-		}
 		ret.dataType = schemapb.DataType_Double
-		ret.expr.GetValueExpr().Value = val
+		ret.expr.GetValueExpr().Value = NewFloat(a.GetFloatVal() / b.GetFloatVal())
 	} else if aFloat && bInt {
-		val, err := newNonNaNFloat(a.GetFloatVal() / float64(b.GetInt64Val()))
-		if err != nil {
-			return nil, err
-		}
 		ret.dataType = schemapb.DataType_Double
-		ret.expr.GetValueExpr().Value = val
+		ret.expr.GetValueExpr().Value = NewFloat(a.GetFloatVal() / float64(b.GetInt64Val()))
 	} else if aInt && bFloat {
-		val, err := newNonNaNFloat(float64(a.GetInt64Val()) / b.GetFloatVal())
-		if err != nil {
-			return nil, err
-		}
 		ret.dataType = schemapb.DataType_Double
-		ret.expr.GetValueExpr().Value = val
+		ret.expr.GetValueExpr().Value = NewFloat(float64(a.GetInt64Val()) / b.GetFloatVal())
 	} else {
 		// aInt && bInt
 		// Go wraps MinInt64 / -1 back to MinInt64; reject it like the
@@ -320,33 +265,18 @@ func Power(a, b *planpb.GenericValue) (*ExprWithType, error) {
 	aFloat, bFloat, aInt, bInt := IsFloating(a), IsFloating(b), IsInteger(a), IsInteger(b)
 
 	if aFloat && bFloat {
-		val, err := newNonNaNFloat(math.Pow(a.GetFloatVal(), b.GetFloatVal()))
-		if err != nil {
-			return nil, err
-		}
 		ret.dataType = schemapb.DataType_Double
-		ret.expr.GetValueExpr().Value = val
+		ret.expr.GetValueExpr().Value = NewFloat(math.Pow(a.GetFloatVal(), b.GetFloatVal()))
 	} else if aFloat && bInt {
-		val, err := newNonNaNFloat(math.Pow(a.GetFloatVal(), float64(b.GetInt64Val())))
-		if err != nil {
-			return nil, err
-		}
 		ret.dataType = schemapb.DataType_Double
-		ret.expr.GetValueExpr().Value = val
+		ret.expr.GetValueExpr().Value = NewFloat(math.Pow(a.GetFloatVal(), float64(b.GetInt64Val())))
 	} else if aInt && bFloat {
-		val, err := newNonNaNFloat(math.Pow(float64(a.GetInt64Val()), b.GetFloatVal()))
-		if err != nil {
-			return nil, err
-		}
 		ret.dataType = schemapb.DataType_Double
-		ret.expr.GetValueExpr().Value = val
+		ret.expr.GetValueExpr().Value = NewFloat(math.Pow(float64(a.GetInt64Val()), b.GetFloatVal()))
 	} else {
 		// aInt && bInt
 		// 2 ** (-1) = 0.5
 		target := math.Pow(float64(a.GetInt64Val()), float64(b.GetInt64Val()))
-		if math.IsNaN(target) {
-			return nil, nanInFilterExprError()
-		}
 		if b.GetInt64Val() >= 0 && target <= math.MaxInt64 {
 			ret.dataType = schemapb.DataType_Int64
 			ret.expr.GetValueExpr().Value = NewInt(int64(target))
@@ -620,13 +550,13 @@ func Less(a, b *planpb.GenericValue) *ExprWithType {
 
 	aFloat, bFloat, aInt, bInt := IsFloating(a), IsFloating(b), IsInteger(a), IsInteger(b)
 	if aFloat && bFloat {
-		ret.expr.GetValueExpr().Value = NewBool(a.GetFloatVal() < b.GetFloatVal())
+		ret.expr.GetValueExpr().Value = NewBool(floatingLess(a.GetFloatVal(), b.GetFloatVal()))
 		return ret
 	} else if aFloat && bInt {
-		ret.expr.GetValueExpr().Value = NewBool(a.GetFloatVal() < float64(b.GetInt64Val()))
+		ret.expr.GetValueExpr().Value = NewBool(floatingLess(a.GetFloatVal(), float64(b.GetInt64Val())))
 		return ret
 	} else if aInt && bFloat {
-		ret.expr.GetValueExpr().Value = NewBool(float64(a.GetInt64Val()) < b.GetFloatVal())
+		ret.expr.GetValueExpr().Value = NewBool(floatingLess(float64(a.GetInt64Val()), b.GetFloatVal()))
 		return ret
 	} else if aInt && bInt {
 		// aInt && bInt
@@ -652,13 +582,13 @@ func LessEqual(a, b *planpb.GenericValue) *ExprWithType {
 
 	aFloat, bFloat, aInt, bInt := IsFloating(a), IsFloating(b), IsInteger(a), IsInteger(b)
 	if aFloat && bFloat {
-		ret.expr.GetValueExpr().Value = NewBool(a.GetFloatVal() <= b.GetFloatVal())
+		ret.expr.GetValueExpr().Value = NewBool(!floatingLess(b.GetFloatVal(), a.GetFloatVal()))
 		return ret
 	} else if aFloat && bInt {
-		ret.expr.GetValueExpr().Value = NewBool(a.GetFloatVal() <= float64(b.GetInt64Val()))
+		ret.expr.GetValueExpr().Value = NewBool(!floatingLess(float64(b.GetInt64Val()), a.GetFloatVal()))
 		return ret
 	} else if aInt && bFloat {
-		ret.expr.GetValueExpr().Value = NewBool(float64(a.GetInt64Val()) <= b.GetFloatVal())
+		ret.expr.GetValueExpr().Value = NewBool(!floatingLess(b.GetFloatVal(), float64(a.GetInt64Val())))
 		return ret
 	} else if aInt && bInt {
 		// aInt && bInt
@@ -684,13 +614,13 @@ func Greater(a, b *planpb.GenericValue) *ExprWithType {
 
 	aFloat, bFloat, aInt, bInt := IsFloating(a), IsFloating(b), IsInteger(a), IsInteger(b)
 	if aFloat && bFloat {
-		ret.expr.GetValueExpr().Value = NewBool(a.GetFloatVal() > b.GetFloatVal())
+		ret.expr.GetValueExpr().Value = NewBool(floatingLess(b.GetFloatVal(), a.GetFloatVal()))
 		return ret
 	} else if aFloat && bInt {
-		ret.expr.GetValueExpr().Value = NewBool(a.GetFloatVal() > float64(b.GetInt64Val()))
+		ret.expr.GetValueExpr().Value = NewBool(floatingLess(float64(b.GetInt64Val()), a.GetFloatVal()))
 		return ret
 	} else if aInt && bFloat {
-		ret.expr.GetValueExpr().Value = NewBool(float64(a.GetInt64Val()) > b.GetFloatVal())
+		ret.expr.GetValueExpr().Value = NewBool(floatingLess(b.GetFloatVal(), float64(a.GetInt64Val())))
 		return ret
 	} else if aInt && bInt {
 		// aInt && bInt
@@ -716,13 +646,13 @@ func GreaterEqual(a, b *planpb.GenericValue) *ExprWithType {
 
 	aFloat, bFloat, aInt, bInt := IsFloating(a), IsFloating(b), IsInteger(a), IsInteger(b)
 	if aFloat && bFloat {
-		ret.expr.GetValueExpr().Value = NewBool(a.GetFloatVal() >= b.GetFloatVal())
+		ret.expr.GetValueExpr().Value = NewBool(!floatingLess(a.GetFloatVal(), b.GetFloatVal()))
 		return ret
 	} else if aFloat && bInt {
-		ret.expr.GetValueExpr().Value = NewBool(a.GetFloatVal() >= float64(b.GetInt64Val()))
+		ret.expr.GetValueExpr().Value = NewBool(!floatingLess(a.GetFloatVal(), float64(b.GetInt64Val())))
 		return ret
 	} else if aInt && bFloat {
-		ret.expr.GetValueExpr().Value = NewBool(float64(a.GetInt64Val()) >= b.GetFloatVal())
+		ret.expr.GetValueExpr().Value = NewBool(!floatingLess(float64(a.GetInt64Val()), b.GetFloatVal()))
 		return ret
 	} else if aInt && bInt {
 		// aInt && bInt

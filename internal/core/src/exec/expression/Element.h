@@ -16,6 +16,7 @@
 
 #pragma once
 
+#include "common/ScalarComparison.h"
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -162,7 +163,7 @@ class FlatVectorElement : public MultiElement {
     In(const ValueType& value) const override {
         if (std::holds_alternative<T>(value)) {
             for (const auto& v : values_) {
-                if (v == std::get<T>(value))
+                if (ScalarEqual(v, std::get<T>(value)))
                     return true;
             }
         }
@@ -197,54 +198,35 @@ class SetElement : public MultiElement {
     using SetType = std::conditional_t<
         std::is_same_v<T, std::string>,
         ankerl::unordered_dense::set<T, StringHash, std::equal_to<>>,
-        ankerl::unordered_dense::set<T>>;
+        std::conditional_t<
+            std::is_floating_point_v<T>,
+            ankerl::unordered_dense::set<T, ScalarHash<T>, ScalarEqualTo<T>>,
+            ankerl::unordered_dense::set<T>>>;
 
  public:
     explicit SetElement(const std::vector<proto::plan::GenericValue>& values) {
         values_.max_load_factor(0.5f);
         for (auto& value : values) {
-            auto v = GetValueWithCastNumber<T>(value);
-            if constexpr (std::is_floating_point_v<T>) {
-                if (std::isnan(v)) {
-                    has_nan_ = true;
-                    continue;
-                }
-            }
-            values_.insert(v);
+            values_.insert(GetValueWithCastNumber<T>(value));
         }
     }
 
     explicit SetElement(const std::vector<T>& values) {
         values_.max_load_factor(0.5f);
         for (const auto& value : values) {
-            if constexpr (std::is_floating_point_v<T>) {
-                if (std::isnan(value)) {
-                    has_nan_ = true;
-                    continue;
-                }
-            }
             values_.insert(value);
         }
     }
 
     bool
     Empty() const override {
-        return values_.empty() && !has_nan_;
+        return values_.empty();
     }
 
     bool
     In(const ValueType& value) const override {
         if (std::holds_alternative<T>(value)) {
-            if (values_.empty()) {
-                return false;
-            }
-            const auto& v = std::get<T>(value);
-            if constexpr (std::is_floating_point_v<T>) {
-                if (std::isnan(v)) {
-                    return false;
-                }
-            }
-            return values_.find(v) != values_.end();
+            return values_.find(std::get<T>(value)) != values_.end();
         }
         // Handle string_view -> string comparison when T is std::string
         if constexpr (std::is_same_v<T, std::string>) {
@@ -257,12 +239,6 @@ class SetElement : public MultiElement {
 
     void
     AddElement(const T& value) {
-        if constexpr (std::is_floating_point_v<T>) {
-            if (std::isnan(value)) {
-                has_nan_ = true;
-                return;
-            }
-        }
         values_.insert(value);
     }
 
@@ -286,11 +262,6 @@ class SetElement : public MultiElement {
                     res[i] = true;
                 }
             } else {
-                if constexpr (std::is_floating_point_v<T>) {
-                    if (std::isnan(data[i])) {
-                        continue;
-                    }
-                }
                 if (values_.find(data[i]) != values_.end()) {
                     res[i] = true;
                 }
@@ -319,7 +290,6 @@ class SetElement : public MultiElement {
 
  public:
     SetType values_;
-    bool has_nan_ = false;
 };
 
 // SetElement<bool> specialization: avoids ankerl::unordered_dense::set<bool>
@@ -414,8 +384,7 @@ class SimdBatchElement : public MultiElement {
                       std::is_same_v<T, double>,
                   "SimdBatchElement supports numeric types only");
 
-    // Sorted and deduplicated by the Go rewriter layer
-    // (sortTermValues in rewriter/util.go).
+    // Sorted by plan normalization. All NaNs are equal and sort last.
     std::vector<T> vals_;
 
  public:
@@ -423,26 +392,11 @@ class SimdBatchElement : public MultiElement {
         const std::vector<proto::plan::GenericValue>& values) {
         vals_.reserve(values.size());
         for (auto& value : values) {
-            auto v = GetValueWithCastNumber<T>(value);
-            if constexpr (std::is_floating_point_v<T>) {
-                if (std::isnan(v)) {
-                    continue;
-                }
-            }
-            vals_.push_back(v);
+            vals_.push_back(GetValueWithCastNumber<T>(value));
         }
     }
 
-    explicit SimdBatchElement(const std::vector<T>& values) {
-        vals_.reserve(values.size());
-        for (const auto& v : values) {
-            if constexpr (std::is_floating_point_v<T>) {
-                if (std::isnan(v)) {
-                    continue;
-                }
-            }
-            vals_.push_back(v);
-        }
+    explicit SimdBatchElement(const std::vector<T>& values) : vals_(values) {
     }
 
     bool
@@ -464,12 +418,8 @@ class SimdBatchElement : public MultiElement {
             return false;
         }
         T v = std::get<T>(value);
-        if constexpr (std::is_floating_point_v<T>) {
-            if (std::isnan(v)) {
-                return false;
-            }
-        }
-        return std::binary_search(vals_.begin(), vals_.end(), v);
+        return std::binary_search(
+            vals_.begin(), vals_.end(), v, ScalarLessThan<T>{});
     }
 
     // Batch SIMD filter — delegates to runtime-dispatched simdFilterChunk().
@@ -487,12 +437,10 @@ class SimdBatchElement : public MultiElement {
         if (bit_offset != 0) {
             int head = std::min(size, 8 - bit_offset);
             for (int i = 0; i < head; ++i) {
-                if constexpr (std::is_floating_point_v<T>) {
-                    if (std::isnan(data[i])) {
-                        continue;
-                    }
-                }
-                if (std::binary_search(vals_.begin(), vals_.end(), data[i])) {
+                if (std::binary_search(vals_.begin(),
+                                       vals_.end(),
+                                       data[i],
+                                       ScalarLessThan<T>{})) {
                     res[i] = true;
                 }
             }

@@ -127,6 +127,10 @@ struct ScalarIndexRuntimeParams {
         int64_t sa_sample_rate{8};
         int64_t block_bytes{64};
     } fmindex;
+
+    // Only a scalar JSON DOUBLE projection with an explicit STRING_TO_DOUBLE
+    // function changes the meaning of raw strings for numeric predicates.
+    bool json_string_to_double{false};
 };
 
 // Resolved metadata for one index, used to select and validate its reader.

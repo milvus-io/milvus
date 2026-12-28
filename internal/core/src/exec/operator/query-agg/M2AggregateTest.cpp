@@ -235,6 +235,39 @@ TEST(M2AggregateTest, Int64EpochNanoseconds) {
     }
 }
 
+template <typename T>
+void
+CheckNonFiniteM2(DataType type) {
+    const T inf = std::numeric_limits<T>::infinity();
+    for (T x : {std::numeric_limits<T>::quiet_NaN(), -inf, inf}) {
+        for (bool mean : {true, false}) {
+            for (size_t batch : {1, 2, 4}) {
+                // Raw non-finite input marks mean and M2 as valid NaN in
+                // both global batches and per-group updates.
+                auto global = RunM2<T>(type, {T(1), x, T(2)}, {}, batch, mean);
+                ASSERT_TRUE(global.at(0).has_value());
+                EXPECT_TRUE(std::isnan(*global.at(0)));
+                auto grouped = RunM2<T>(type,
+                                        {x, T(2), T(1), std::nullopt},
+                                        {0, 1, 0, 1},
+                                        batch,
+                                        mean);
+                ASSERT_TRUE(grouped.at(0).has_value());
+                EXPECT_TRUE(std::isnan(*grouped.at(0)));
+                EXPECT_EQ(grouped.at(1), mean ? 2 : 0);
+                auto single = RunM2<T>(type, {x}, {}, batch, mean);
+                ASSERT_TRUE(single.at(0).has_value());
+                EXPECT_TRUE(std::isnan(*single.at(0)));
+            }
+        }
+    }
+}
+
+TEST(M2AggregateTest, NonFiniteValuesProduceValidNaN) {
+    CheckNonFiniteM2<float>(DataType::FLOAT);
+    CheckNonFiniteM2<double>(DataType::DOUBLE);
+}
+
 // A first value whose square overflows gives M2 0, and an M2 that overflows
 // gives +Inf, never NaN.
 TEST(M2AggregateTest, OverflowGivesInfNotNaN) {

@@ -19,6 +19,7 @@ package reducestream
 import (
 	"context"
 	"io"
+	"math"
 	"sync"
 	"testing"
 
@@ -580,6 +581,36 @@ func TestOrderedReduceStreamMergesByOrderByField(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []int64{4, 3, 2, 1}, queryTestIDs(chunk))
 	require.Equal(t, []int64{10, 20, 30, 40}, chunk.GetFieldsData()[0].GetScalars().GetLongData().GetData())
+}
+
+func TestOrderedReduceStreamNaNTiesAcrossChunks(t *testing.T) {
+	row := func(id int64, value float64, valid bool) queryTestRecv {
+		chunk := newQueryTestChunk([]int64{id}, nil)
+		col := chunk.FieldsData[0]
+		col.Type = schemapb.DataType_Double
+		col.GetScalars().Data = &schemapb.ScalarField_DoubleData{DoubleData: &schemapb.DoubleArray{Data: []float64{value}}}
+		typeutil.SetFieldDataValidData(col, []bool{valid})
+		return queryTestRecv{chunk: chunk}
+	}
+	// Both children are sorted DESC, NULLS LAST. Different NaN signs and
+	// signed zeros tie on the sort key and must be merged by PK.
+	a := &queryTestStream{recv: []queryTestRecv{row(7, math.NaN(), true), row(5, math.Inf(1), true), row(3, 0, true)}}
+	b := &queryTestStream{recv: []queryTestRecv{row(6, -math.NaN(), true), row(2, math.Copysign(0, -1), true), row(1, math.NaN(), false)}}
+	stream, err := NewReduceStream(t.Context(), &internalpb.RetrieveRequest{
+		Limit: 6, OrderByFields: []*planpb.OrderByField{{FieldId: 101, Ascending: false, NullsFirst: false}},
+	}, nil, []ReduceStream{a, b}, 1)
+	require.NoError(t, err)
+	var ids []int64
+	for {
+		chunk, err := stream.Recv()
+		if err == io.EOF {
+			break
+		}
+		require.NoError(t, err)
+		ids = append(ids, queryTestIDs(chunk)...)
+	}
+	require.NoError(t, stream.Close())
+	require.Equal(t, []int64{6, 7, 5, 2, 3, 1}, ids)
 }
 
 func TestOrderedReduceStreamDefersOversizedUnitToNextChunk(t *testing.T) {

@@ -1222,15 +1222,13 @@ func (v *ValidateUtil) checkLongFieldData(field *schemapb.FieldData, fieldSchema
 	return nil
 }
 
+// FLOAT and DOUBLE scalars, including array elements, preserve NaN and
+// infinities. WithNANCheck still enforces finite vector components.
 func (v *ValidateUtil) checkFloatFieldData(field *schemapb.FieldData, fieldSchema *schemapb.FieldSchema) error {
 	data := field.GetScalars().GetFloatData().GetData()
 	if data == nil && fieldSchema.GetDefaultValue() == nil && !fieldSchema.GetNullable() {
 		msg := fmt.Sprintf("field '%v' is illegal, array type mismatch", field.GetFieldName())
 		return merr.WrapErrParameterInvalid("need float32 array", "got nil", msg)
-	}
-
-	if v.checkNAN {
-		return typeutil.VerifyFloats32(data)
 	}
 
 	return nil
@@ -1241,10 +1239,6 @@ func (v *ValidateUtil) checkDoubleFieldData(field *schemapb.FieldData, fieldSche
 	if data == nil && fieldSchema.GetDefaultValue() == nil && !fieldSchema.GetNullable() {
 		msg := fmt.Sprintf("field '%v' is illegal, array type mismatch", field.GetFieldName())
 		return merr.WrapErrParameterInvalid("need float64(double) array", "got nil", msg)
-	}
-
-	if v.checkNAN {
-		return typeutil.VerifyFloats64(data)
 	}
 
 	return nil
@@ -1351,11 +1345,6 @@ func (v *ValidateUtil) checkArrayElement(array *schemapb.ArrayArray, field *sche
 			if err := validateValidity(validData, len(row.GetFloatData().GetData()), rowIdx); err != nil {
 				return err
 			}
-			if v.checkNAN {
-				if err := typeutil.VerifyFloats32(row.GetFloatData().GetData()); err != nil {
-					return err
-				}
-			}
 		}
 	case schemapb.DataType_Double:
 		for rowIdx, row := range data {
@@ -1373,11 +1362,6 @@ func (v *ValidateUtil) checkArrayElement(array *schemapb.ArrayArray, field *sche
 			}
 			if err := validateValidity(validData, len(row.GetDoubleData().GetData()), rowIdx); err != nil {
 				return err
-			}
-			if v.checkNAN {
-				if err := typeutil.VerifyFloats64(row.GetDoubleData().GetData()); err != nil {
-					return err
-				}
 			}
 		}
 	case schemapb.DataType_VarChar, schemapb.DataType_String:

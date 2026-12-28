@@ -91,9 +91,13 @@ only checking that a call returned.
 | `BuilderRegistry<Input>` | Unknown and duplicate family, separate tables for different input types, same family with distinct input shape, unchanged typed parameters, independent instances, null/throwing factory, concurrent registration and lookup |
 | `IArtifactBuilder<Input>::InputSpec`, `Build` | Stable side input declaration; borrowed values survive multiple/empty batches and input destruction; all-null, explicit all-valid, omitted-validity, scalar/array/vector shapes; invalid non-nullable input and invalid prepared-file path rejection |
 
-Invalid scalar lookup offsets, empty scalar builder input, and NaN order have no
-uniform expectation in the interfaces or across the registered reader profiles.
-The tests do not assign invented behavior to those inputs.
+Invalid scalar lookup offsets and empty scalar builder input have no uniform
+expectation in the interfaces or across the registered reader profiles. The tests
+do not assign invented behavior to those inputs. `NaNIndexTest` builds scalar,
+nested and ordinary ARRAY floating indexes through the registry, persists and
+loads them through heap/mmap and synchronous/asynchronous paths. All NaNs
+compare equal above positive infinity and signed zeros compare equal. Independent
+query oracles cover point, complement and interval predicates.
 The R-Tree builder rejects an empty geometry dataset, so an empty spatial
 reader cannot be opened through the public build and load path.
 

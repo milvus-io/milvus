@@ -74,7 +74,7 @@ order_by_fields = [
 |------------|-----------|-------|
 | Bool | Yes | false < true |
 | Int8/Int16/Int32/Int64 | Yes | Numeric comparison |
-| Float/Double | Yes | Numeric comparison (NaN rejected at insert) |
+| Float/Double | Yes | [Scalar order](20261009-nan-total-order.md) with NaN above +Infinity |
 | String/VarChar | Yes | Lexicographic comparison |
 | JSON | No | Comparing JSON values on bytes is meaningless |
 | Dynamic field subpath | Yes | Access via JSON path (e.g., `age` or `metadata["price"]`) |

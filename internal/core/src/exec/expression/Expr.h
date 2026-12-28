@@ -117,6 +117,18 @@ ParseArraySubscript(const std::vector<std::string>& nested_path) {
     return index;
 }
 
+// The caller has already checked the position. Null members can hold
+// arbitrary payloads, including NaN, which must never match a query.
+template <typename ArrayType>
+inline bool
+ArrayElementValid(const ArrayType& row, size_t index) {
+    if constexpr (std::is_same_v<ArrayType, ArrayValueView>) {
+        return row.is_valid(index);
+    } else {
+        return row.is_element_valid(index);
+    }
+}
+
 // Whether row[index] is a non-null element. A subscript that misses (out of
 // bounds or a null element) evaluates to UNKNOWN.
 template <typename ArrayType>
@@ -126,11 +138,7 @@ HasArrayElementAt(const ArrayType& row, int index) {
         static_cast<size_t>(index) >= ArrayRowLength(row)) {
         return false;
     }
-    if constexpr (std::is_same_v<ArrayType, ArrayValueView>) {
-        return row.is_valid(index);
-    } else {
-        return true;
-    }
+    return ArrayElementValid(row, index);
 }
 
 // `s[i][tags]` on a nested Array field: the inner Array of struct element i,
@@ -3539,6 +3547,39 @@ class SegmentExpr : public Expr {
     virtual void
     DetermineExecPath() {
         SelectAndCreateIndexReader(MakeIndexRequirement());
+    }
+
+    // An explicit STRING_TO_DOUBLE projection can index strings such as
+    // "NaN" as numbers. Offset evaluation must then use the selected index,
+    // since taking a raw JSON string would instead yield UNKNOWN.
+    bool
+    UseJsonPredicateIndex() const {
+        return exec_path_ == ExprExecPath::ScalarIndex &&
+               (!has_offset_input_ ||
+                (selected_index_entry_ &&
+                 selected_index_entry_->params.json_string_to_double));
+    }
+
+    // Predicate readers return row-domain bitmaps. Evaluate once and gather
+    // each batch in caller order without advancing the sequential cursor.
+    template <typename T, typename Func, typename... Values>
+    VectorPtr
+    GatherIndexPredicateByOffsets(const OffsetVector& offsets,
+                                  Func&& evaluate,
+                                  const Values&... values) {
+        if (!cached_result_) {
+            const auto* reader = PredicateReader<T>();
+            AssertInfo(reader != nullptr, "invalid scalar predicate type");
+            auto hits = evaluate(reader, values...);
+            AssertInfo(
+                hits.size() == static_cast<size_t>(active_count_),
+                "index predicate result size {} does not match row count {}",
+                hits.size(),
+                active_count_);
+            cached_result_ = std::make_shared<TargetBitmap>(std::move(hits));
+        }
+        return GatherCachedResultByOffsets(
+            *cached_result_, GetCachedIndexValidBitmap(), offsets);
     }
 
     // Slice cached result bitmap for the current batch.

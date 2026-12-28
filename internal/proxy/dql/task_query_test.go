@@ -109,6 +109,59 @@ func TestGroupedAggregateOrderProjectsOnlySelectedRows(t *testing.T) {
 	}
 }
 
+func TestGroupedAggregateNaNOrderAcrossShards(t *testing.T) {
+	// Group on a supported integer field. MAX is a hidden sort key, and MIN
+	// on the same field must still be projected from the selected groups.
+	partial := func(values ...float64) *internalpb.RetrieveResults {
+		fields := []*schemapb.FieldData{makeTestInt64Field(101, "val", []int64{40, 30, 20, 10, 5})}
+		for _, name := range []string{"min", "max"} {
+			col := testutils.NewDoubleFieldDataWithValue(name, values)
+			col.FieldId = 102
+			typeutil.SetFieldDataValidData(col, []bool{false, true, true, true, true})
+			fields = append(fields, col)
+		}
+		return &internalpb.RetrieveResults{Status: merr.Success(), FieldsData: fields}
+	}
+	for _, tc := range []struct {
+		order  string
+		offset int64
+		groups []int64
+		minima []float64
+	}{
+		{"max(amount):desc:nulls_last", 0, []int64{10, 20}, []float64{1, 3}},
+		{"max(amount):desc:nulls_last", 1, []int64{20, 30}, []float64{3, 0}},
+		{"max(amount):asc:nulls_first", 1, []int64{5, 30}, []float64{-2, 0}},
+		{"max(amount):asc:nulls_first", 3, []int64{10, 20}, []float64{1, 3}},
+	} {
+		t.Run(fmt.Sprintf("%s/offset=%d", tc.order, tc.offset), func(t *testing.T) {
+			for _, reverse := range []bool{false, true} {
+				a := partial(math.NaN(), math.Inf(1), 3, math.NaN(), 9)
+				b := partial(math.NaN(), 0, -math.NaN(), 1, -2)
+				if reverse {
+					a, b = b, a
+				}
+				result := &queryclient.LegacyQueryResult{Results: []*internalpb.RetrieveResults{a, b}}
+				task := newQueryViewQueryTask(t, &fakeLegacyQueryClient{queryResult: result}, tc.offset+2)
+				schema := testSchema()
+				schema.Fields = append(schema.Fields, &schemapb.FieldSchema{FieldID: 102, Name: "amount", DataType: schemapb.DataType_Double, Nullable: true})
+				task.ctx, task.schema = t.Context(), mustNewSchemaInfo(schema)
+				task.request.OutputFields = []string{"val", "min(amount)"}
+				task.queryParams = &queryParams{groupByFields: []string{"val"}, orderByFields: []string{tc.order}, limit: 2, offset: tc.offset}
+				require.NoError(t, task.createPlan(t.Context()))
+				require.Len(t, task.GetAggregates(), 2)
+				require.Equal(t, planpb.AggregateOp_min, task.GetAggregates()[0].GetOp())
+				require.Equal(t, planpb.AggregateOp_max, task.GetAggregates()[1].GetOp())
+				require.NoError(t, task.Execute(t.Context()))
+				require.NoError(t, task.PostExecute(t.Context()))
+				out := task.Result().GetFieldsData()
+				require.Len(t, out, 2)
+				require.Equal(t, tc.groups, out[0].GetScalars().GetLongData().GetData())
+				require.Equal(t, tc.minima, out[1].GetScalars().GetDoubleData().GetData())
+			}
+		})
+	}
+}
+
 func TestQueryTaskEquivalentAggregateProjections(t *testing.T) {
 	for _, tc := range []struct {
 		name    string

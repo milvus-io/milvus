@@ -17,7 +17,9 @@
 package storage
 
 import (
+	"maps"
 	"path"
+	"slices"
 	"strconv"
 
 	"github.com/milvus-io/milvus/internal/json"
@@ -79,11 +81,46 @@ func DeserializePartitionsStatsSnapshot(data []byte) (*PartitionStatsSnapshot, e
 }
 
 func SerializePartitionStatsSnapshot(partStats *PartitionStatsSnapshot) ([]byte, error) {
-	partData, err := json.Marshal(partStats)
-	if err != nil {
-		return nil, err
+	// Missing entries keep their segments eligible for scanning. Do not
+	// manufacture numeric bounds for NaN, infinity or an all-null bucket.
+	// Copy the map only on the exceptional path, preserving the producer's
+	// exact in-memory statistics.
+	if partStats == nil {
+		return json.Marshal(partStats)
 	}
-	return partData, nil
+	snapshot := partStats
+	for id, segment := range partStats.SegmentStats {
+		// A row count is meaningful even when there are no field bounds.
+		// Omit only a zero-value placeholder left by a legacy remap.
+		safe := segment.NumRows != 0 || segment.FieldStats != nil
+		for i := range segment.FieldStats {
+			if !segment.FieldStats[i].hasJSONSafeBounds() {
+				safe = false
+				break
+			}
+		}
+		if safe {
+			continue
+		}
+		if snapshot == partStats {
+			copied := *partStats
+			copied.SegmentStats = maps.Clone(partStats.SegmentStats)
+			snapshot = &copied
+		}
+		// Preserve unrelated fields in multi-field snapshots. DeleteFunc
+		// mutates the slice, so work on a private copy only on this path.
+		if len(segment.FieldStats) > 1 {
+			segment.FieldStats = slices.DeleteFunc(slices.Clone(segment.FieldStats), func(field FieldStats) bool {
+				return !field.hasJSONSafeBounds()
+			})
+			if len(segment.FieldStats) > 0 {
+				snapshot.SegmentStats[id] = segment
+				continue
+			}
+		}
+		delete(snapshot.SegmentStats, id)
+	}
+	return json.Marshal(snapshot)
 }
 
 func FindPartitionStatsMaxVersion(filePaths []string) (int64, string) {

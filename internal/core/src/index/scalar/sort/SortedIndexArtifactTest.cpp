@@ -614,7 +614,7 @@ TEST(SortedIndexArtifactTest, BlockedArrayPostingsShareGlobalRowCoordinates) {
     EXPECT_TRUE(nulls.IsNull()[2]);
 }
 
-TEST(SortedIndexArtifactTest, ArrayNaNsDoNotMatchOrInvalidateRows) {
+TEST(SortedIndexArtifactTest, ArrayNaNsAreSearchableAndKeepRowValidity) {
     const auto nan = std::numeric_limits<double>::quiet_NaN();
     const auto empty = OwnedArrayValue::FromFixed<double>(DataType::DOUBLE, {});
     std::vector<OwnedArrayValue> rows(1025, empty);
@@ -642,7 +642,13 @@ TEST(SortedIndexArtifactTest, ArrayNaNsDoNotMatchOrInvalidateRows) {
                 const double zero = 0;
                 EXPECT_EQ(pred.In(1, &zero).count(), 0);
                 EXPECT_EQ(pred.NotIn(1, &zero).count(), 1025);
-                EXPECT_EQ(pred.Range(zero, CompareOp::GreaterThan).count(), 1);
+                EXPECT_EQ(pred.Range(zero, CompareOp::GreaterThan).count(), 2);
+                const double mixed[] = {nan, 1.0, -nan};
+                EXPECT_EQ(pred.In(std::size(mixed), mixed).count(), 2);
+                EXPECT_EQ(pred.NotIn(std::size(mixed), mixed).count(), 1023);
+                EXPECT_TRUE(pred.In(1, &nan)[1024]);
+                EXPECT_FALSE(pred.NotIn(1, &nan)[1024]);
+                EXPECT_EQ(pred.Range(nan, CompareOp::LessThan).count(), 1);
                 EXPECT_EQ(nulls.IsNull().count(), 0);
                 EXPECT_TRUE(nulls.IsNotNull()[1024]);
             }
@@ -650,7 +656,7 @@ TEST(SortedIndexArtifactTest, ArrayNaNsDoNotMatchOrInvalidateRows) {
     }
 }
 
-TEST(SortedIndexArtifactTest, BlockedArraySizeCountsOnlyComparableElements) {
+TEST(SortedIndexArtifactTest, BlockedNaNPostingsCrossBlockBoundaries) {
     const auto nan = std::numeric_limits<float>::quiet_NaN();
     const auto inf = std::numeric_limits<float>::infinity();
     std::vector<float> values(8192, nan);
@@ -664,12 +670,13 @@ TEST(SortedIndexArtifactTest, BlockedArraySizeCountsOnlyComparableElements) {
     params[SCALAR_INDEX_ENGINE_VERSION] = 7;
     params["sort_block_bytes"] = "65536";
     const auto artifact = BuildRows(data, 7, params);
-    EXPECT_EQ(artifact.metadata.at("sort_blocks").size(), 1);
+    // Two valid rows, each with 8,192 NaNs and three other keys.
+    EXPECT_EQ(artifact.metadata.at("sort_blocks").size(), 3);
     auto reader =
         OpenSortedRows(MakePackedArtifactBuffer(artifact), params, true)
             ->CreateReader(nullptr);
     auto& pred = dynamic_cast<IScalarPredicateReader<float>&>(*reader);
-    for (float key : {-inf, 2.0f, inf}) {
+    for (float key : {-inf, 2.0f, inf, nan, -nan}) {
         EXPECT_EQ(pred.In(1, &key).count(), 2);
         EXPECT_EQ(pred.NotIn(1, &key).count(), 0);
     }
@@ -1820,7 +1827,8 @@ TEST(SortedIndexArtifactTest, BlockedPredicatesMatchLegacyOnInterleavedRows) {
     const auto& pk = dynamic_cast<const IPkLookupReader<double>&>(*current);
     EXPECT_FALSE(pk.Contain(nan));
     EXPECT_EQ(after.Range(nan, true, 2, true).count(), 0);
-    EXPECT_EQ(after.Range(-1, false, nan, false).count(), 0);
+    EXPECT_TRUE(after.Range(-1, false, nan, false) ==
+                after.Range(-1, CompareOp::GreaterThan));
     EXPECT_TRUE(before.In(std::size(keys), keys) ==
                 after.In(std::size(keys), keys));
     EXPECT_TRUE(before.NotIn(std::size(keys), keys) ==
@@ -1840,6 +1848,57 @@ TEST(SortedIndexArtifactTest, BlockedPredicatesMatchLegacyOnInterleavedRows) {
             EXPECT_TRUE(before.Range(-1, lo, 2, hi) ==
                         after.Range(-1, lo, 2, hi));
         }
+    }
+}
+
+TEST(SortedIndexArtifactTest, BlockedNaNBoundsAndDenseMembership) {
+    // The sorted suffix spans several blocks without JSON bounds. Use an
+    // independent row oracle so a bug shared with the flat reader is visible.
+    constexpr size_t rows = 8193;
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    const double inf = std::numeric_limits<double>::infinity();
+    std::vector<double> values(rows);
+    TargetBitmap nan_rows(rows, false);
+    TargetBitmap numeric_rows(rows, false);
+    TargetBitmap mixed_rows(rows, false);
+    TargetBitmap outside(rows, false);
+    for (size_t i = 0; i < rows; ++i) {
+        const bool is_nan = i % 3 == 0;
+        values[i] = is_nan ? (i % 2 ? nan : -nan)
+                           : (i % 31 == 0 ? inf : static_cast<double>(i % 11));
+        if (i % 13 != 0) {
+            nan_rows[i] = is_nan;
+            numeric_rows[i] = !is_nan;
+            mixed_rows[i] = is_nan || values[i] == 5;
+            outside[i] = !is_nan && values[i] != 5;
+        }
+    }
+    ScalarTestData<double> data(std::move(values));
+    for (size_t i = 0; i < rows; i += 13) {
+        data.validity.reset(i);
+    }
+    auto params = ScalarReaderBackends()
+                      .Get<double>("SortedDouble")
+                      .LoadParams({.row_count = rows});
+    const auto version = sort_format::kMinBlockedEngineVersion;
+    params[SCALAR_INDEX_ENGINE_VERSION] = version;
+    params["sort_block_strategy"] = "rows";
+    params["sort_block_rows"] = "1024";
+    const auto artifact = BuildRows(data, version, params);
+    const double mixed[] = {-nan, 5, nan};
+    for (bool mmap : {false, true}) {
+        auto index = OpenSortedRows(
+            MakePackedArtifactBuffer(artifact), params, true, mmap);
+        auto reader = index->CreateReader(nullptr);
+        const auto& pred =
+            dynamic_cast<const IScalarPredicateReader<double>&>(*reader);
+        EXPECT_TRUE(pred.Range(nan, CompareOp::LessThan) == numeric_rows);
+        EXPECT_TRUE(pred.Range(inf, CompareOp::GreaterThan) == nan_rows);
+        EXPECT_TRUE(pred.Range(-nan, true, nan, true) == nan_rows);
+        EXPECT_TRUE(pred.In(1, &nan) == nan_rows);
+        EXPECT_TRUE(pred.NotIn(1, &nan) == numeric_rows);
+        EXPECT_TRUE(pred.In(std::size(mixed), mixed) == mixed_rows);
+        EXPECT_TRUE(pred.NotIn(std::size(mixed), mixed) == outside);
     }
 }
 

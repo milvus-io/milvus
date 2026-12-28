@@ -748,6 +748,80 @@ func TestReduceKeepsInfiniteVariance(t *testing.T) {
 	}
 }
 
+func TestVarianceNaNPartialSurvivesHierarchicalMerge(t *testing.T) {
+	marker := varianceCols(nil, []float64{math.NaN()}, []int64{1}, []float64{math.NaN()})
+	overflow := varianceCols(nil, []float64{1}, []int64{2}, []float64{math.Inf(1)})
+	finite := varianceResult(nil, [][]float64{{2, 3}})
+	r := varianceReducer(nil, 2, schemapb.DataType_Double)
+	for _, parts := range [][][]*schemapb.FieldData{{marker, overflow}, {overflow, marker}} {
+		first, err := reduceVariance(r, parts)
+		require.NoError(t, err)
+		out, err := reduceVariance(r, [][]*schemapb.FieldData{first, finite})
+		require.NoError(t, err)
+		require.Equal(t, []int64{5}, out[1].GetScalars().GetLongData().Data)
+		for _, op := range []string{kVarPop, kVarSamp, kStddevPop, kStddevSamp} {
+			res, err := finalizeTestColumns(newVarianceAggregate(op, 2, op), out...)
+			require.NoError(t, err)
+			require.Equal(t, []bool{true}, res.GetValidData())
+			require.True(t, math.IsNaN(floatingValue(res, 0)))
+		}
+	}
+}
+
+func TestFloatingGroupKeysAndExtremaAcrossPartials(t *testing.T) {
+	for _, typ := range []schemapb.DataType{schemapb.DataType_Float, schemapb.DataType_Double} {
+		t.Run(typ.String(), func(t *testing.T) {
+			schema := makeTestSchema()
+			schema.Fields[0].DataType = typ
+			schema.Fields[1].DataType = typ
+			schema.Fields = append(schema.Fields, &schemapb.FieldSchema{FieldID: 3, Name: "bucket", DataType: schemapb.DataType_Int64})
+			r := NewGroupAggReducer([]int64{1, 3}, []*planpb.Aggregate{
+				{Op: planpb.AggregateOp_min, FieldId: 2},
+				{Op: planpb.AggregateOp_max, FieldId: 2},
+				{Op: planpb.AggregateOp_count, FieldId: 2},
+			}, -1, schema)
+			partial := func(nan, zero float64, values ...float64) *PartialAggregationResult {
+				key := floatingColumn(t, typ, nan, zero, math.Inf(1), nan, nan)
+				key.ValidData = []bool{true, true, true, false, true}
+				part, err := r.DecodePartial([]*schemapb.FieldData{
+					key,
+					genEmptyLongFieldData(schemapb.DataType_Int64, []int64{1, 1, 1, 1, 2}),
+					floatingColumn(t, typ, values...),
+					floatingColumn(t, typ, values...),
+					genEmptyLongFieldData(schemapb.DataType_Int64, []int64{1, 1, 1, 1, 1}),
+				}, 5)
+				require.NoError(t, err)
+				return part
+			}
+			a := partial(math.NaN(), 0, math.NaN(), math.Inf(1), math.Inf(-1), 3, 4)
+			b := partial(math.Float64frombits(0xfff8000040000000), math.Copysign(0, -1), 1, 0, -4, math.NaN(), 5)
+			for _, parts := range [][]*PartialAggregationResult{{a, b}, {b, a}} {
+				buffer := r.NewBuffer()
+				for _, part := range parts {
+					require.NoError(t, buffer.Merge(t.Context(), []*PartialAggregationResult{part}))
+				}
+				result, err := buffer.Drain()
+				require.NoError(t, err)
+				out := result.fieldDatas
+				require.Equal(t, []int64{2, 2, 2, 2, 2}, out[4].GetScalars().GetLongData().Data)
+				require.Equal(t, []bool{true, true, true, false, true}, out[0].GetValidData())
+				require.True(t, math.IsNaN(floatingValue(out[0], 0)))
+				require.Zero(t, floatingValue(out[0], 1))
+				require.True(t, math.IsInf(floatingValue(out[0], 2), 1))
+				require.True(t, math.IsNaN(floatingValue(out[0], 4)))
+				for i, min := range []float64{1, 0, math.Inf(-1), 3, 4} {
+					require.Equal(t, min, floatingValue(out[2], i))
+				}
+				require.True(t, math.IsNaN(floatingValue(out[3], 0)))
+				require.True(t, math.IsInf(floatingValue(out[3], 1), 1))
+				require.Equal(t, -4.0, floatingValue(out[3], 2))
+				require.True(t, math.IsNaN(floatingValue(out[3], 3)))
+				require.Equal(t, 5.0, floatingValue(out[3], 4))
+			}
+		})
+	}
+}
+
 func TestReduceRejectsInvalidVarianceState(t *testing.T) {
 	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
 		{FieldID: 2, Name: "d", DataType: schemapb.DataType_Double},
@@ -773,7 +847,7 @@ func TestReduceRejectsInvalidVarianceState(t *testing.T) {
 	nullMean[0].ValidData = []bool{false}
 	_, err = reduceVariance(reducer(), [][]*schemapb.FieldData{part, nullMean})
 	require.ErrorContains(t, err, "invalid variance state")
-	// A NaN or negative m2 is rejected even when the first side is empty.
+	// A lone NaN or negative m2 is rejected even when the first side is empty.
 	empty, err := reducer().EncodePartial(&PartialAggregationResult{})
 	require.NoError(t, err)
 	for _, m2 := range []float64{math.NaN(), -1} {

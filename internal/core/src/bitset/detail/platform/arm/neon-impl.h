@@ -24,6 +24,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <type_traits>
 
 #include "neon-decl.h"
@@ -44,6 +45,44 @@ inline uint64x2_t
 vmvnq_u64(const uint64x2_t value) {
     const uint64x2_t m1 = vreinterpretq_u64_u32(vdupq_n_u32(0xFFFFFFFF));
     return veorq_u64(value, m1);
+}
+
+template <CompareOpType Op>
+inline uint32x4_t
+totalCompare(float32x4_t a, float32x4_t b) {
+    const auto nan_a = vmvnq_u32(vceqq_f32(a, a));
+    const auto nan_b = vmvnq_u32(vceqq_f32(b, b));
+    if constexpr (Op == CompareOpType::EQ) {
+        return vorrq_u32(vceqq_f32(a, b), vandq_u32(nan_a, nan_b));
+    } else if constexpr (Op == CompareOpType::LT) {
+        return vorrq_u32(vcltq_f32(a, b), vbicq_u32(nan_b, nan_a));
+    } else if constexpr (Op == CompareOpType::LE) {
+        return vorrq_u32(vcleq_f32(a, b), nan_b);
+    } else if constexpr (Op == CompareOpType::GT) {
+        return vorrq_u32(vcgtq_f32(a, b), vbicq_u32(nan_a, nan_b));
+    } else {
+        static_assert(Op == CompareOpType::GE);
+        return vorrq_u32(vcgeq_f32(a, b), nan_a);
+    }
+}
+
+template <CompareOpType Op>
+inline uint64x2_t
+totalCompare(float64x2_t a, float64x2_t b) {
+    const auto nan_a = vmvnq_u64(vceqq_f64(a, a));
+    const auto nan_b = vmvnq_u64(vceqq_f64(b, b));
+    if constexpr (Op == CompareOpType::EQ) {
+        return vorrq_u64(vceqq_f64(a, b), vandq_u64(nan_a, nan_b));
+    } else if constexpr (Op == CompareOpType::LT) {
+        return vorrq_u64(vcltq_f64(a, b), vbicq_u64(nan_b, nan_a));
+    } else if constexpr (Op == CompareOpType::LE) {
+        return vorrq_u64(vcleq_f64(a, b), nan_b);
+    } else if constexpr (Op == CompareOpType::GT) {
+        return vorrq_u64(vcgtq_f64(a, b), vbicq_u64(nan_a, nan_b));
+    } else {
+        static_assert(Op == CompareOpType::GE);
+        return vorrq_u64(vcgeq_f64(a, b), nan_a);
+    }
 }
 
 // draft: movemask functions from sse2neon library.
@@ -181,15 +220,16 @@ struct CmpHelper<CompareOpType::EQ> {
 
     static inline uint32x4x2_t
     compare(const float32x4x2_t a, const float32x4x2_t b) {
-        return {vceqq_f32(a.val[0], b.val[0]), vceqq_f32(a.val[1], b.val[1])};
+        return {totalCompare<CompareOpType::EQ>(a.val[0], b.val[0]),
+                totalCompare<CompareOpType::EQ>(a.val[1], b.val[1])};
     }
 
     static inline uint64x2x4_t
     compare(const float64x2x4_t a, const float64x2x4_t b) {
-        return {vceqq_f64(a.val[0], b.val[0]),
-                vceqq_f64(a.val[1], b.val[1]),
-                vceqq_f64(a.val[2], b.val[2]),
-                vceqq_f64(a.val[3], b.val[3])};
+        return {totalCompare<CompareOpType::EQ>(a.val[0], b.val[0]),
+                totalCompare<CompareOpType::EQ>(a.val[1], b.val[1]),
+                totalCompare<CompareOpType::EQ>(a.val[2], b.val[2]),
+                totalCompare<CompareOpType::EQ>(a.val[3], b.val[3])};
     }
 };
 
@@ -230,15 +270,16 @@ struct CmpHelper<CompareOpType::GE> {
 
     static inline uint32x4x2_t
     compare(const float32x4x2_t a, const float32x4x2_t b) {
-        return {vcgeq_f32(a.val[0], b.val[0]), vcgeq_f32(a.val[1], b.val[1])};
+        return {totalCompare<CompareOpType::GE>(a.val[0], b.val[0]),
+                totalCompare<CompareOpType::GE>(a.val[1], b.val[1])};
     }
 
     static inline uint64x2x4_t
     compare(const float64x2x4_t a, const float64x2x4_t b) {
-        return {vcgeq_f64(a.val[0], b.val[0]),
-                vcgeq_f64(a.val[1], b.val[1]),
-                vcgeq_f64(a.val[2], b.val[2]),
-                vcgeq_f64(a.val[3], b.val[3])};
+        return {totalCompare<CompareOpType::GE>(a.val[0], b.val[0]),
+                totalCompare<CompareOpType::GE>(a.val[1], b.val[1]),
+                totalCompare<CompareOpType::GE>(a.val[2], b.val[2]),
+                totalCompare<CompareOpType::GE>(a.val[3], b.val[3])};
     }
 };
 
@@ -279,15 +320,16 @@ struct CmpHelper<CompareOpType::GT> {
 
     static inline uint32x4x2_t
     compare(const float32x4x2_t a, const float32x4x2_t b) {
-        return {vcgtq_f32(a.val[0], b.val[0]), vcgtq_f32(a.val[1], b.val[1])};
+        return {totalCompare<CompareOpType::GT>(a.val[0], b.val[0]),
+                totalCompare<CompareOpType::GT>(a.val[1], b.val[1])};
     }
 
     static inline uint64x2x4_t
     compare(const float64x2x4_t a, const float64x2x4_t b) {
-        return {vcgtq_f64(a.val[0], b.val[0]),
-                vcgtq_f64(a.val[1], b.val[1]),
-                vcgtq_f64(a.val[2], b.val[2]),
-                vcgtq_f64(a.val[3], b.val[3])};
+        return {totalCompare<CompareOpType::GT>(a.val[0], b.val[0]),
+                totalCompare<CompareOpType::GT>(a.val[1], b.val[1]),
+                totalCompare<CompareOpType::GT>(a.val[2], b.val[2]),
+                totalCompare<CompareOpType::GT>(a.val[3], b.val[3])};
     }
 };
 
@@ -328,15 +370,16 @@ struct CmpHelper<CompareOpType::LE> {
 
     static inline uint32x4x2_t
     compare(const float32x4x2_t a, const float32x4x2_t b) {
-        return {vcleq_f32(a.val[0], b.val[0]), vcleq_f32(a.val[1], b.val[1])};
+        return {totalCompare<CompareOpType::LE>(a.val[0], b.val[0]),
+                totalCompare<CompareOpType::LE>(a.val[1], b.val[1])};
     }
 
     static inline uint64x2x4_t
     compare(const float64x2x4_t a, const float64x2x4_t b) {
-        return {vcleq_f64(a.val[0], b.val[0]),
-                vcleq_f64(a.val[1], b.val[1]),
-                vcleq_f64(a.val[2], b.val[2]),
-                vcleq_f64(a.val[3], b.val[3])};
+        return {totalCompare<CompareOpType::LE>(a.val[0], b.val[0]),
+                totalCompare<CompareOpType::LE>(a.val[1], b.val[1]),
+                totalCompare<CompareOpType::LE>(a.val[2], b.val[2]),
+                totalCompare<CompareOpType::LE>(a.val[3], b.val[3])};
     }
 };
 
@@ -377,15 +420,16 @@ struct CmpHelper<CompareOpType::LT> {
 
     static inline uint32x4x2_t
     compare(const float32x4x2_t a, const float32x4x2_t b) {
-        return {vcltq_f32(a.val[0], b.val[0]), vcltq_f32(a.val[1], b.val[1])};
+        return {totalCompare<CompareOpType::LT>(a.val[0], b.val[0]),
+                totalCompare<CompareOpType::LT>(a.val[1], b.val[1])};
     }
 
     static inline uint64x2x4_t
     compare(const float64x2x4_t a, const float64x2x4_t b) {
-        return {vcltq_f64(a.val[0], b.val[0]),
-                vcltq_f64(a.val[1], b.val[1]),
-                vcltq_f64(a.val[2], b.val[2]),
-                vcltq_f64(a.val[3], b.val[3])};
+        return {totalCompare<CompareOpType::LT>(a.val[0], b.val[0]),
+                totalCompare<CompareOpType::LT>(a.val[1], b.val[1]),
+                totalCompare<CompareOpType::LT>(a.val[2], b.val[2]),
+                totalCompare<CompareOpType::LT>(a.val[3], b.val[3])};
     }
 };
 
@@ -429,18 +473,148 @@ struct CmpHelper<CompareOpType::NE> {
 
     static inline uint32x4x2_t
     compare(const float32x4x2_t a, const float32x4x2_t b) {
-        return {vmvnq_u32(vceqq_f32(a.val[0], b.val[0])),
-                vmvnq_u32(vceqq_f32(a.val[1], b.val[1]))};
+        return {vmvnq_u32(totalCompare<CompareOpType::EQ>(a.val[0], b.val[0])),
+                vmvnq_u32(totalCompare<CompareOpType::EQ>(a.val[1], b.val[1]))};
     }
 
     static inline uint64x2x4_t
     compare(const float64x2x4_t a, const float64x2x4_t b) {
-        return {vmvnq_u64(vceqq_f64(a.val[0], b.val[0])),
-                vmvnq_u64(vceqq_f64(a.val[1], b.val[1])),
-                vmvnq_u64(vceqq_f64(a.val[2], b.val[2])),
-                vmvnq_u64(vceqq_f64(a.val[3], b.val[3]))};
+        return {vmvnq_u64(totalCompare<CompareOpType::EQ>(a.val[0], b.val[0])),
+                vmvnq_u64(totalCompare<CompareOpType::EQ>(a.val[1], b.val[1])),
+                vmvnq_u64(totalCompare<CompareOpType::EQ>(a.val[2], b.val[2])),
+                vmvnq_u64(totalCompare<CompareOpType::EQ>(a.val[3], b.val[3]))};
     }
 };
+
+// Ordered NEON comparisons return false for any unordered lane.
+template <CompareOpType Op>
+inline uint32x4_t
+orderedCompare(float32x4_t a, float32x4_t b) {
+    if constexpr (Op == CompareOpType::EQ) {
+        return vceqq_f32(a, b);
+    } else if constexpr (Op == CompareOpType::LT) {
+        return vcltq_f32(a, b);
+    } else {
+        static_assert(Op == CompareOpType::LE);
+        return vcleq_f32(a, b);
+    }
+}
+
+template <CompareOpType Op>
+inline uint64x2_t
+orderedCompare(float64x2_t a, float64x2_t b) {
+    if constexpr (Op == CompareOpType::EQ) {
+        return vceqq_f64(a, b);
+    } else if constexpr (Op == CompareOpType::LT) {
+        return vcltq_f64(a, b);
+    } else {
+        static_assert(Op == CompareOpType::LE);
+        return vcleq_f64(a, b);
+    }
+}
+
+inline float32x4_t
+broadcastFloat(float value) {
+    return vdupq_n_f32(value);
+}
+
+inline float64x2_t
+broadcastFloat(double value) {
+    return vdupq_n_f64(value);
+}
+
+template <bool Invert = false, typename T, typename Predicate>
+inline bool
+filterFloating(uint8_t* const __restrict out,
+               const T* const __restrict values,
+               size_t size,
+               Predicate predicate) {
+    assert((size % 8) == 0);
+    const size_t size8 = (size / 8) * 8;
+    for (size_t i = 0; i < size8; i += 8) {
+        uint8_t mask;
+        if constexpr (std::is_same_v<T, float>) {
+            const uint32x4x2_t matches = {predicate(vld1q_f32(values + i)),
+                                          predicate(vld1q_f32(values + i + 4))};
+            mask = movemask(matches);
+        } else {
+            static_assert(std::is_same_v<T, double>);
+            const uint64x2x4_t matches = {predicate(vld1q_f64(values + i)),
+                                          predicate(vld1q_f64(values + i + 2)),
+                                          predicate(vld1q_f64(values + i + 4)),
+                                          predicate(vld1q_f64(values + i + 6))};
+            mask = movemask(matches);
+        }
+        out[i / 8] = Invert ? static_cast<uint8_t>(~mask) : mask;
+    }
+    return true;
+}
+
+// Dispatch on the scalar once. A NaN target reduces to a constant or a
+// self-comparison. Otherwise GT and GE complement ordered LE and LT,
+// respectively, so source NaNs compare greater than every number.
+template <CompareOpType Op, typename T>
+inline bool
+compareFloatingValue(uint8_t* const __restrict out,
+                     const T* const __restrict values,
+                     size_t size,
+                     T target) {
+    if (std::isnan(target)) {
+        if constexpr (Op == CompareOpType::LE || Op == CompareOpType::GT) {
+            assert((size % 8) == 0);
+            if (size != 0) {
+                std::memset(out, Op == CompareOpType::LE ? 0xff : 0, size / 8);
+            }
+            return true;
+        } else {
+            constexpr bool invert =
+                Op == CompareOpType::EQ || Op == CompareOpType::GE;
+            return filterFloating<invert>(out, values, size, [](auto v) {
+                return orderedCompare<CompareOpType::EQ>(v, v);
+            });
+        }
+    }
+
+    constexpr auto ordered = Op == CompareOpType::NE   ? CompareOpType::EQ
+                             : Op == CompareOpType::GT ? CompareOpType::LE
+                             : Op == CompareOpType::GE ? CompareOpType::LT
+                                                       : Op;
+    const auto rhs = broadcastFloat(target);
+    return filterFloating<Op != ordered>(out, values, size, [rhs](auto v) {
+        return orderedCompare<ordered>(v, rhs);
+    });
+}
+
+template <RangeType Op, typename T>
+inline bool
+withinFloatingRange(uint8_t* const __restrict out,
+                    T lower,
+                    T upper,
+                    const T* const __restrict values,
+                    size_t size) {
+    constexpr auto lo = Range2Compare<Op>::lower;
+    constexpr auto hi = Range2Compare<Op>::upper;
+    const auto lhs = broadcastFloat(lower);
+    if (std::isnan(upper)) {
+        if constexpr (hi == CompareOpType::LE) {
+            // All values pass x <= NaN, including NaN itself.
+            constexpr auto op =
+                lo == CompareOpType::LE ? CompareOpType::GE : CompareOpType::GT;
+            return compareFloatingValue<op>(out, values, size, lower);
+        } else {
+            // x < NaN excludes NaNs. Ordered comparison already rejects them.
+            return filterFloating(out, values, size, [lhs](auto v) {
+                return orderedCompare<lo>(lhs, v);
+            });
+        }
+    }
+    // A numeric upper bound excludes source NaNs. An ordered comparison
+    // also handles a NaN lower bound, for which the interval is empty.
+    const auto rhs = broadcastFloat(upper);
+    return filterFloating(out, values, size, [lhs, rhs](auto v) {
+        return orderedCompare<lo>(lhs, v) & orderedCompare<hi>(v, rhs);
+    });
+}
 
 }  // namespace
 
@@ -583,24 +757,7 @@ OpCompareValImpl<float, Op>::op_compare_val(uint8_t* const __restrict res_u8,
                                             const float* const __restrict src,
                                             const size_t size,
                                             const float& val) {
-    // the restriction of the API
-    assert((size % 8) == 0);
-
-    //
-    const float32x4x2_t target = {vdupq_n_f32(val), vdupq_n_f32(val)};
-
-    // todo: aligned reads & writes
-
-    const size_t size8 = (size / 8) * 8;
-    for (size_t i = 0; i < size8; i += 8) {
-        const float32x4x2_t v0 = {vld1q_f32(src + i), vld1q_f32(src + i + 4)};
-        const uint32x4x2_t cmp = CmpHelper<Op>::compare(v0, target);
-        const uint8_t mmask = movemask(cmp);
-
-        res_u8[i / 8] = mmask;
-    }
-
-    return true;
+    return compareFloatingValue<Op>(res_u8, src, size, val);
 }
 
 template <CompareOpType Op>
@@ -609,28 +766,7 @@ OpCompareValImpl<double, Op>::op_compare_val(uint8_t* const __restrict res_u8,
                                              const double* const __restrict src,
                                              const size_t size,
                                              const double& val) {
-    // the restriction of the API
-    assert((size % 8) == 0);
-
-    //
-    const float64x2x4_t target = {
-        vdupq_n_f64(val), vdupq_n_f64(val), vdupq_n_f64(val), vdupq_n_f64(val)};
-
-    // todo: aligned reads & writes
-
-    const size_t size8 = (size / 8) * 8;
-    for (size_t i = 0; i < size8; i += 8) {
-        const float64x2x4_t v0 = {vld1q_f64(src + i),
-                                  vld1q_f64(src + i + 2),
-                                  vld1q_f64(src + i + 4),
-                                  vld1q_f64(src + i + 6)};
-        const uint64x2x4_t cmp = CmpHelper<Op>::compare(v0, target);
-        const uint8_t mmask = movemask(cmp);
-
-        res_u8[i / 8] = mmask;
-    }
-
-    return true;
+    return compareFloatingValue<Op>(res_u8, src, size, val);
 }
 
 ///////////////////////////////////////////////////////////////////////////
@@ -1279,31 +1415,7 @@ OpWithinRangeValImpl<float, Op>::op_within_range_val(
     const float& upper,
     const float* const __restrict values,
     const size_t size) {
-    // the restriction of the API
-    assert((size % 8) == 0);
-
-    //
-    const float32x4x2_t lower_v = {vdupq_n_f32(lower), vdupq_n_f32(lower)};
-    const float32x4x2_t upper_v = {vdupq_n_f32(upper), vdupq_n_f32(upper)};
-
-    // todo: aligned reads & writes
-
-    const size_t size8 = (size / 8) * 8;
-    for (size_t i = 0; i < size8; i += 8) {
-        const float32x4x2_t v0v = {vld1q_f32(values + i),
-                                   vld1q_f32(values + i + 4)};
-        const uint32x4x2_t cmp0l =
-            CmpHelper<Range2Compare<Op>::lower>::compare(lower_v, v0v);
-        const uint32x4x2_t cmp0u =
-            CmpHelper<Range2Compare<Op>::upper>::compare(v0v, upper_v);
-        const uint32x4x2_t cmp = {vandq_u32(cmp0l.val[0], cmp0u.val[0]),
-                                  vandq_u32(cmp0l.val[1], cmp0u.val[1])};
-        const uint8_t mmask = movemask(cmp);
-
-        res_u8[i / 8] = mmask;
-    }
-
-    return true;
+    return withinFloatingRange<Op>(res_u8, lower, upper, values, size);
 }
 
 template <RangeType Op>
@@ -1314,41 +1426,7 @@ OpWithinRangeValImpl<double, Op>::op_within_range_val(
     const double& upper,
     const double* const __restrict values,
     const size_t size) {
-    // the restriction of the API
-    assert((size % 8) == 0);
-
-    //
-    const float64x2x4_t lower_v = {vdupq_n_f64(lower),
-                                   vdupq_n_f64(lower),
-                                   vdupq_n_f64(lower),
-                                   vdupq_n_f64(lower)};
-    const float64x2x4_t upper_v = {vdupq_n_f64(upper),
-                                   vdupq_n_f64(upper),
-                                   vdupq_n_f64(upper),
-                                   vdupq_n_f64(upper)};
-
-    // todo: aligned reads & writes
-
-    const size_t size8 = (size / 8) * 8;
-    for (size_t i = 0; i < size8; i += 8) {
-        const float64x2x4_t v0v = {vld1q_f64(values + i),
-                                   vld1q_f64(values + i + 2),
-                                   vld1q_f64(values + i + 4),
-                                   vld1q_f64(values + i + 6)};
-        const uint64x2x4_t cmp0l =
-            CmpHelper<Range2Compare<Op>::lower>::compare(lower_v, v0v);
-        const uint64x2x4_t cmp0u =
-            CmpHelper<Range2Compare<Op>::upper>::compare(v0v, upper_v);
-        const uint64x2x4_t cmp = {vandq_u64(cmp0l.val[0], cmp0u.val[0]),
-                                  vandq_u64(cmp0l.val[1], cmp0u.val[1]),
-                                  vandq_u64(cmp0l.val[2], cmp0u.val[2]),
-                                  vandq_u64(cmp0l.val[3], cmp0u.val[3])};
-        const uint8_t mmask = movemask(cmp);
-
-        res_u8[i / 8] = mmask;
-    }
-
-    return true;
+    return withinFloatingRange<Op>(res_u8, lower, upper, values, size);
 }
 
 ///////////////////////////////////////////////////////////////////////////
@@ -1779,7 +1857,7 @@ OpArithCompareImpl<float, AOp, CmpOp>::op_arith_compare(
     } else {
         if constexpr (AOp == ArithOpType::Div) {
             if (std::isfinite(value) && std::isfinite(right_operand) &&
-                right_operand > 0) {
+                std::isfinite(right_operand * value) && right_operand > 0) {
                 // a special case that allows faster processing by using the multiplication
                 //   operation instead of the division one.
 
@@ -1807,14 +1885,9 @@ OpArithCompareImpl<float, AOp, CmpOp>::op_arith_compare(
                 }
 
                 return true;
-            } else if (std::isfinite(value) && std::isfinite(right_operand) &&
-                       right_operand < 0) {
-                // flip signs and go for the multiplication case
-                return OpArithCompareImpl<float,
-                                          AOp,
-                                          CompareOpDivFlip<CmpOp>::op>::
-                    op_arith_compare(res_u8, src, -right_operand, -value, size);
             }
+            // A negative divisor must use actual division: negating NaN
+            // preserves its maximal SQL order rather than reversing it.
 
             // go with the default case
         }
@@ -1863,7 +1936,7 @@ OpArithCompareImpl<double, AOp, CmpOp>::op_arith_compare(
     } else {
         if constexpr (AOp == ArithOpType::Div) {
             if (std::isfinite(value) && std::isfinite(right_operand) &&
-                right_operand > 0) {
+                std::isfinite(right_operand * value) && right_operand > 0) {
                 // a special case that allows faster processing by using the multiplication
                 //   operation instead of the division one.
 
@@ -1897,14 +1970,9 @@ OpArithCompareImpl<double, AOp, CmpOp>::op_arith_compare(
                 }
 
                 return true;
-            } else if (std::isfinite(value) && std::isfinite(right_operand) &&
-                       right_operand < 0) {
-                // flip signs and go for the multiplication case
-                return OpArithCompareImpl<double,
-                                          AOp,
-                                          CompareOpDivFlip<CmpOp>::op>::
-                    op_arith_compare(res_u8, src, -right_operand, -value, size);
             }
+            // A negative divisor must use actual division: negating NaN
+            // preserves its maximal SQL order rather than reversing it.
 
             // go with the default case
         }

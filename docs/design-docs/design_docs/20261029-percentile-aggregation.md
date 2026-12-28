@@ -112,8 +112,14 @@ The result rules are:
    and interpolated as UTC microseconds. A continuous timestamp result rounds
    to the nearest microsecond, with half-microsecond ties rounded toward the
    later instant. Timestamp results use the query's time zone formatting.
-5. Preserve Milvus's finite-number constraint: NaN and positive or negative
-   infinity cause an error, rather than being silently skipped.
+5. Include non-NULL floating samples in scalar order. All NaNs compare equal
+   above positive infinity, and signed zeros compare equal. Group lookup,
+   bucket boundaries, candidate scans and rank selection use this same order.
+   At an exact rank, `percentile_cont` returns the selected sample. Between
+   ranks, interpolation with NaN or opposite infinities yields NaN. One
+   infinite endpoint and one finite endpoint yield that infinity. Equal
+   infinities yield the same infinity. These rules apply to the samples.
+   The percentile parameter `p` must still be finite.
 6. A grouped query can order by grouping columns or finalized aggregate
    expressions, including percentiles. For a percentile sort key, merge
    each group's contributions and determine its sort value before ranking.

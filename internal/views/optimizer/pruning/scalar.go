@@ -114,6 +114,10 @@ func NewBinaryRangeExpr(lower storage.ScalarFieldValue,
 func (bre *BinaryRangeExpr) Eval(evalCtx *EvalCtx) *bitset.BitSet {
 	localBst := bitset.New(evalCtx.size)
 	for i, segStat := range evalCtx.segmentStats {
+		if len(segStat.FieldStats) == 0 || !segStat.FieldStats[0].HasUsableScalarBounds() {
+			localBst.Set(uint(i))
+			continue
+		}
 		fieldStat := &(segStat.FieldStats[0])
 		idx := uint(i)
 		commonMin := storage.MaxScalar(fieldStat.Min, bre.lowerVal)
@@ -140,6 +144,10 @@ func (ure *UnaryRangeExpr) Eval(
 ) *bitset.BitSet {
 	localBst := bitset.New(evalCtx.size)
 	for i, segStat := range evalCtx.segmentStats {
+		if len(segStat.FieldStats) == 0 || !segStat.FieldStats[0].HasUsableScalarBounds() {
+			localBst.Set(uint(i))
+			continue
+		}
 		fieldStat := &(segStat.FieldStats[0])
 		idx := uint(i)
 		val := ure.val
@@ -177,17 +185,26 @@ type TermExpr struct {
 }
 
 func NewTermExpr(values []storage.ScalarFieldValue) *TermExpr {
+	// Eval stops at the upper bound, so even direct callers need sorted keys.
+	// Never reorder their input slice.
+	less := func(i, j int) bool { return values[i].LT(values[j]) }
+	if !sort.SliceIsSorted(values, less) {
+		values = append([]storage.ScalarFieldValue(nil), values...)
+		sort.Slice(values, less)
+	}
 	return &TermExpr{vals: values}
 }
 
 func (te *TermExpr) Eval(evalCtx *EvalCtx) *bitset.BitSet {
 	localBst := bitset.New(evalCtx.size)
 	for i, segStat := range evalCtx.segmentStats {
+		if len(segStat.FieldStats) == 0 || !segStat.FieldStats[0].HasUsableScalarBounds() {
+			localBst.Set(uint(i))
+			continue
+		}
 		fieldStat := &(segStat.FieldStats[0])
 		for _, val := range te.vals {
 			if val.GT(fieldStat.Max) {
-				// as the vals inside expr has been sorted before executed, if current val has exceeded the max, then
-				// no need to iterate over other values
 				break
 			}
 			if fieldStat.Min.LE(val) && (val).LE(fieldStat.Max) {
@@ -291,8 +308,5 @@ func ParseTermExpr(exprPb *planpb.TermExpr, parseCtx *ParseContext) (Expr, error
 		}
 		scalarVals = append(scalarVals, innerVal)
 	}
-	// Internal PK plans bypass the expression rewriter and preserve caller ID
-	// order. Sort our converted values before Eval uses its upper-bound exit.
-	sort.Slice(scalarVals, func(i, j int) bool { return scalarVals[i].LT(scalarVals[j]) })
 	return NewTermExpr(scalarVals), nil
 }

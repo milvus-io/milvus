@@ -34,6 +34,7 @@
 #include "common/FieldData.h"
 #include "common/FieldDataInterface.h"
 #include "common/FieldMeta.h"
+#include "common/JsonCastFunction.h"
 #include "common/JsonCastType.h"
 #include "common/TypeTraits.h"
 #include "common/Types.h"
@@ -1764,6 +1765,15 @@ MakeSealedIndexRegistration(const LoadIndexInfo& info) {
     }
     registration.family = std::string(family);
     registration.params = ParseScalarIndexRuntimeParams(family, info);
+    if (registration.json_cast_type.data_type() ==
+        JsonCastType::DataType::DOUBLE) {
+        // Match the builder. Other cast shapes and unrecognized functions do
+        // not convert strings, even if legacy parameters include this key.
+        const auto fn = info.index_params.find(JSON_CAST_FUNCTION);
+        registration.params.json_string_to_double =
+            fn != info.index_params.end() &&
+            JsonCastFunction::FromString(fn->second).match<double>();
+    }
 
     // Typed JSON projections determine caps.json_paths from persisted artifact
     // completeness metadata at load time; leave static_capability unset for them

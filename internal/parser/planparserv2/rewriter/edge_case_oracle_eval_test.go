@@ -395,47 +395,33 @@ func ecCmpInt64(a, b int64) int {
 	}
 }
 
-// ecCmpInt64Float64 performs exact lossless cross-type comparison between an
-// int64 and a finite/infinite float64 (matching segcore's fixed JSON numeric
-// comparison without casting >= 2^53 int64s to double or overflowing int64(double)).
-func ecCmpInt64Float64(i int64, f float64) (cmp int, isNaN bool) {
-	if math.IsNaN(f) {
-		return 0, true
-	}
-	if math.IsInf(f, 1) {
-		return -1, false
+// Compare without rounding large integers to double. NaN exceeds every integer.
+func ecCmpInt64Float64(i int64, f float64) int {
+	if math.IsNaN(f) || math.IsInf(f, 1) {
+		return -1
 	}
 	if math.IsInf(f, -1) {
-		return 1, false
+		return 1
 	}
 	bi := new(big.Float).SetPrec(128).SetInt64(i)
 	bf := new(big.Float).SetPrec(128).SetFloat64(f)
-	return bi.Cmp(bf), false
+	return bi.Cmp(bf)
 }
 
 func ecEvalFloat32Op(op planpb.OpType, a, b float32) ecTri {
-	if math.IsNaN(float64(a)) || math.IsNaN(float64(b)) {
-		return ecBoolTri(op == planpb.OpType_NotEqual)
-	}
-	switch {
-	case a < b:
-		return ecApplyCmpOp(op, -1)
-	case a > b:
-		return ecApplyCmpOp(op, 1)
-	default:
-		return ecApplyCmpOp(op, 0)
-	}
+	// Narrowing already happened when the operands were read.
+	return ecEvalFloat64Op(op, float64(a), float64(b))
 }
 
 func ecEvalFloat64Op(op planpb.OpType, a, b float64) ecTri {
-	if math.IsNaN(a) || math.IsNaN(b) {
-		return ecBoolTri(op == planpb.OpType_NotEqual)
-	}
+	// Independent from the production sortable-key encoding.
 	switch {
-	case a < b:
-		return ecApplyCmpOp(op, -1)
-	case a > b:
+	case math.IsNaN(a) && math.IsNaN(b):
+		return ecApplyCmpOp(op, 0)
+	case math.IsNaN(a) || a > b:
 		return ecApplyCmpOp(op, 1)
+	case math.IsNaN(b) || a < b:
+		return ecApplyCmpOp(op, -1)
 	default:
 		return ecApplyCmpOp(op, 0)
 	}
@@ -507,8 +493,7 @@ func ecArrayEqualsGeneric(av ecArrayVal, litArr *planpb.Array) bool {
 					return false
 				}
 			} else if lf, ok := lv.GetVal().(*planpb.GenericValue_FloatVal); ok {
-				c, isNaN := ecCmpInt64Float64(ri, lf.FloatVal)
-				if isNaN || c != 0 {
+				if ecCmpInt64Float64(ri, lf.FloatVal) != 0 {
 					return false
 				}
 			} else {
@@ -581,10 +566,7 @@ func ecCompareNonJSON(t testing.TB, col *planpb.ColumnInfo, op planpb.OpType, va
 		case *planpb.GenericValue_Int64Val:
 			return ecApplyCmpOp(op, ecCmpInt64(ri, lv.Int64Val))
 		case *planpb.GenericValue_FloatVal:
-			c, isNaN := ecCmpInt64Float64(ri, lv.FloatVal)
-			if isNaN {
-				return ecBoolTri(op == planpb.OpType_NotEqual)
-			}
+			c := ecCmpInt64Float64(ri, lv.FloatVal)
 			return ecApplyCmpOp(op, c)
 		default:
 			return ecTriUnknown
@@ -664,10 +646,7 @@ func ecCompareJSONVal(op planpb.OpType, jv ecJSONVal, lit *planpb.GenericValue) 
 		case ecJInt64:
 			return ecApplyCmpOp(op, ecCmpInt64(jv.i, lv.Int64Val))
 		case ecJFloat64:
-			c, isNaN := ecCmpInt64Float64(lv.Int64Val, jv.f)
-			if isNaN {
-				return ecBoolTri(op == planpb.OpType_NotEqual)
-			}
+			c := ecCmpInt64Float64(lv.Int64Val, jv.f)
 			// ecCmpInt64Float64 compared (lit, jv), negate to get (jv, lit).
 			return ecApplyCmpOp(op, -c)
 		default:
@@ -676,10 +655,7 @@ func ecCompareJSONVal(op planpb.OpType, jv ecJSONVal, lit *planpb.GenericValue) 
 	case *planpb.GenericValue_FloatVal:
 		switch jv.kind {
 		case ecJInt64:
-			c, isNaN := ecCmpInt64Float64(jv.i, lv.FloatVal)
-			if isNaN {
-				return ecBoolTri(op == planpb.OpType_NotEqual)
-			}
+			c := ecCmpInt64Float64(jv.i, lv.FloatVal)
 			return ecApplyCmpOp(op, c)
 		case ecJFloat64:
 			return ecEvalFloat64Op(op, jv.f, lv.FloatVal)

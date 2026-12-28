@@ -27,6 +27,7 @@
 
 #include "common/ColumnarArrayChunk.h"
 #include "common/EasyAssert.h"
+#include "common/ScalarComparison.h"
 
 namespace arrow {
 class ListArray;
@@ -303,12 +304,13 @@ class ArrayValueView {
                         get_data_unchecked<int64_t>(i) == expected.int64_val();
                     break;
                 case DataType::FLOAT:
-                    same = get_data_unchecked<float>(i) ==
-                           static_cast<float>(expected.float_val());
+                    same =
+                        ScalarEqual(get_data_unchecked<float>(i),
+                                    static_cast<float>(expected.float_val()));
                     break;
                 case DataType::DOUBLE:
-                    same =
-                        get_data_unchecked<double>(i) == expected.float_val();
+                    same = ScalarEqual(get_data_unchecked<double>(i),
+                                       expected.float_val());
                     break;
                 default:
                     same = get_data_unchecked<std::string_view>(i) ==

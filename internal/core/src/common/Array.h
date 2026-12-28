@@ -16,6 +16,7 @@
 
 #pragma once
 
+#include "common/ScalarComparison.h"
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -468,7 +469,9 @@ class Array {
                         return false;
                     }
                     auto val = get_raw_data<float>(i);
-                    if (val != static_cast<float>(arr2.array(i).float_val())) {
+                    if (!ScalarEqual(
+                            val,
+                            static_cast<float>(arr2.array(i).float_val()))) {
                         return false;
                     }
                 }
@@ -480,7 +483,7 @@ class Array {
                         return false;
                     }
                     auto val = get_raw_data<double>(i);
-                    if (val != arr2.array(i).float_val()) {
+                    if (!ScalarEqual(val, arr2.array(i).float_val())) {
                         return false;
                     }
                 }
@@ -702,6 +705,11 @@ class ArrayView {
     }
 
     bool
+    has_invalid_element() const {
+        return has_invalid_element_;
+    }
+
+    bool
     is_element_valid(int index) const {
         AssertInfo(index >= 0 && index < length_,
                    "index out of range, index={}, length={}",
@@ -888,7 +896,9 @@ class ArrayView {
                         return false;
                     }
                     auto val = get_raw_data<float>(i);
-                    if (val != static_cast<float>(arr2.array(i).float_val())) {
+                    if (!ScalarEqual(
+                            val,
+                            static_cast<float>(arr2.array(i).float_val()))) {
                         return false;
                     }
                 }
@@ -900,7 +910,7 @@ class ArrayView {
                         return false;
                     }
                     auto val = get_raw_data<double>(i);
-                    if (val != arr2.array(i).float_val()) {
+                    if (!ScalarEqual(val, arr2.array(i).float_val())) {
                         return false;
                     }
                 }
