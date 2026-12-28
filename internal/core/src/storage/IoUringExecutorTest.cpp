@@ -290,6 +290,54 @@ TEST_F(IoUringExecutorTest, IdleRingStartsNextBurstWithUrgent) {
     EXPECT_EQ(issued, (std::vector<int>{0, 1, 2, 2}));
 }
 
+TEST_F(IoUringExecutorTest, OnlySerialModeAlternatesEqualSyncsAndCloses) {
+    auto* file = std::tmpfile();
+    ASSERT_NE(file, nullptr);
+    SCOPE_EXIT {
+        std::fclose(file);
+    };
+    std::vector<int> issued;
+    issued.reserve(6);
+    submit = [&](io_uring* r) {
+        for (auto i = r->sq.sqe_head; i != r->sq.sqe_tail; ++i)
+            issued.push_back(r->sq.sqes[i & r->sq.ring_mask].opcode);
+        return io_uring_submit(r);
+    };
+    auto run = [&](size_t limit) {
+        IoUringExecutor::SetMaxInflight(limit);
+        issued.clear();
+        std::vector<Request> jobs;
+        jobs.reserve(5);
+        for (int i = 0; i < 2; ++i) {
+            const int fd = dup(fileno(file));
+            ASSERT_GE(fd, 0);
+            io_uring_sqe close_sqe{};
+            io_uring_prep_close(&close_sqe, fd);
+            jobs.push_back(ring.Submit(close_sqe, {}));
+        }
+        io_uring_sqe sync{};
+        io_uring_prep_fsync(&sync, fileno(file), 0);
+        for (int i = 0; i < 3; ++i) jobs.push_back(ring.Submit(sync, {}));
+        SubmitAfterIdle(std::move(jobs));
+    };
+    run(1);
+    EXPECT_EQ(issued,
+              (std::vector<int>{IORING_OP_NOP,
+                                IORING_OP_FSYNC,
+                                IORING_OP_CLOSE,
+                                IORING_OP_FSYNC,
+                                IORING_OP_CLOSE,
+                                IORING_OP_FSYNC}));
+    run(64);
+    EXPECT_EQ(issued,
+              (std::vector<int>{IORING_OP_NOP,
+                                IORING_OP_FSYNC,
+                                IORING_OP_FSYNC,
+                                IORING_OP_FSYNC,
+                                IORING_OP_CLOSE,
+                                IORING_OP_CLOSE}));
+}
+
 TEST_F(IoUringExecutorTest, BlockedSyncKeepsItsTurnAcrossEmptyClasses) {
     using P = LoadSchedulingPriority;
     IoUringExecutor::SetMaxInflight(2);

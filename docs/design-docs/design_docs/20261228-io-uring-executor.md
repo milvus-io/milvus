@@ -37,10 +37,13 @@ Low. A weight change starts a new round. Once no requests are queued,
 prepared or in flight, the next burst starts with Urgent. Within each
 class, numbered requests run in sequence order, followed by unnumbered
 requests. Syncs and ordinary operations have separate queues so a blocked
-sync cannot stall other work. An eligible sync wins a tie between queues.
-Each queue keeps arrival order for ties. When the sync limit is full,
-its class keeps its turn. Ordinary I/O uses a separate weighted round so
-newer requests can run without taking the blocked sync's turn.
+sync cannot stall other work. Each queue preserves arrival order for ties.
+
+When the priority and sequence match across queues, an eligible sync
+normally goes first. With a single slot, the two queues alternate on
+ties within each priority, starting with a sync. A cancelled waiter does
+not consume a turn. When the sync limit blocks a sync, its class keeps
+its turn. Ordinary I/O uses a separate weighted round in the meantime.
 
 ## Completion and failure
 
