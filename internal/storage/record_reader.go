@@ -8,7 +8,7 @@ import (
 
 	"github.com/apache/arrow/go/v17/arrow"
 	"github.com/apache/arrow/go/v17/arrow/array"
-	"github.com/apache/arrow/go/v17/arrow/memory"
+	"github.com/apache/arrow/go/v17/arrow/memory/mallocator"
 	"github.com/cockroachdb/errors"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
@@ -16,6 +16,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexcgopb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/conc"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -27,8 +28,9 @@ const ImportFragmentFormatParquet = "parquet"
 // DataNode validates the wire FragmentRef and then passes only the fields the
 // packed reader needs.
 type ImportFragmentReaderSpec struct {
-	Path string
-	Rows int64
+	Path         string
+	Rows         int64
+	LogicalBytes int64
 }
 
 // importFragmentRecordReader adds the Import contract that the packed FFI
@@ -89,6 +91,51 @@ type RecordReader interface {
 	Close() error
 }
 
+// RecordIterator overlaps processing a record with one call to Next.
+// The caller owns the reader and must release the iterator before closing it.
+type RecordIterator struct {
+	reader  RecordReader
+	current Record
+	pending *conc.Future[Record]
+}
+
+func NewRecordIterator(reader RecordReader) *RecordIterator {
+	return &RecordIterator{reader: reader, pending: conc.Go(reader.Next)}
+}
+
+// Next borrows the current record until the next advance or Release.
+// Only the consumer starts another read, even if the pending read finishes early.
+func (it *RecordIterator) Next() (Record, error) {
+	if it.pending == nil {
+		return nil, io.EOF
+	}
+	rec, err := it.advance()
+	if err != nil {
+		return nil, err
+	}
+	rec.Retain()
+	it.current = rec
+	it.pending = conc.Go(it.reader.Next)
+	return rec, nil
+}
+
+func (it *RecordIterator) advance() (Record, error) {
+	rec, err := it.pending.Await()
+	it.pending = nil
+	if it.current != nil {
+		it.current.Release()
+		it.current = nil
+	}
+	return rec, err
+}
+
+func (it *RecordIterator) Release() {
+	// An unconsumed result is still owned by the reader.
+	if it.pending != nil {
+		_, _ = it.advance()
+	}
+}
+
 // NewInsertDataRecordReader materializes one normalized InsertData batch as a
 // RecordReader. It is used by Import V3 to feed the existing storage.Sort
 // implementation without introducing a second sorting path.
@@ -99,21 +146,35 @@ func NewInsertDataRecordReader(data *InsertData, schema *schemapb.CollectionSche
 	if data.GetRowNum() == 0 {
 		return &IterativeRecordReader{iterate: func() (RecordReader, error) { return nil, io.EOF }}, nil
 	}
-	arrowSchema, err := ConvertToArrowSchema(schema, false)
+	record, err := NewSelectedRecord(data, schema, nil, false)
 	if err != nil {
 		return nil, err
 	}
-	builder := array.NewRecordBuilder(memory.DefaultAllocator, arrowSchema)
-	defer builder.Release()
-	if err := BuildRecord(builder, data, schema); err != nil {
+	return NewSingleRecordReader(record), nil
+}
+
+// NewSelectedRecord gathers source rows directly into independently owned
+// Arrow buffers. A nil selection includes all rows in their original order.
+func NewSelectedRecord(data *InsertData, schema *schemapb.CollectionSchema, rows []int, fieldIDs bool) (Record, error) {
+	arrowSchema, err := ConvertToArrowSchema(schema, fieldIDs)
+	if err != nil {
 		return nil, err
 	}
-	record := builder.NewRecord()
+	builder := array.NewRecordBuilder(mallocator.NewMallocator(), arrowSchema)
+	defer builder.Release()
+	if err := buildRecord(builder, data, schema, rows); err != nil {
+		return nil, err
+	}
 	field2Col := make(map[FieldID]int)
 	for i, field := range typeutil.GetAllFieldSchemas(schema) {
 		field2Col[field.GetFieldID()] = i
 	}
-	return &singleRecordReader{record: NewSimpleArrowRecord(record, field2Col)}, nil
+	return NewSimpleArrowRecord(builder.NewRecord(), field2Col), nil
+}
+
+// NewSingleRecordReader takes ownership of record until EOF or Close.
+func NewSingleRecordReader(record Record) RecordReader {
+	return &singleRecordReader{record: record}
 }
 
 type singleRecordReader struct {
@@ -123,6 +184,9 @@ type singleRecordReader struct {
 
 func (r *singleRecordReader) Next() (Record, error) {
 	if r.read || r.record == nil {
+		// Next invalidates the previous record. A sorter that retained it can
+		// now release the input as soon as the reordered columns are ready.
+		_ = r.Close()
 		return nil, io.EOF
 	}
 	r.read = true
@@ -377,17 +441,13 @@ func newPackedChunksRecordReader(
 	options *rwOptions,
 	storagePluginContext *indexcgopb.StoragePluginContext,
 ) RecordReader {
-	parallel := options.parallelChunkRead
-	if parallel.Concurrency <= 1 {
+	concurrency := options.chunkReadConcurrency
+	if concurrency <= 1 {
 		return newIterativePackedRecordReader(paths, schema, options.bufferSize, options.storageConfig, storagePluginContext, options.externalReader)
 	}
-	bufferSize := parallel.BufferSize
-	if bufferSize <= 0 {
-		// The packed reader reads a non-positive buffer size as "no limit", and
-		// one round would then keep a whole chunk file resident per worker.
-		bufferSize = packed.DefaultReadBufferSize
-	}
-	return newParallelChunkRecordReader(ctx, len(paths), parallel.Concurrency, func(chunk int) (RecordReader, error) {
+	workers := max(1, min(len(paths), concurrency))
+	bufferSize := max(int64(1), options.bufferSize/int64(workers))
+	return newParallelChunkRecordReader(ctx, len(paths), concurrency, func(chunk int) (RecordReader, error) {
 		reader, err := newPackedRecordReader(paths[chunk], schema, bufferSize, options.storageConfig,
 			storagePluginContext, options.externalReader, packed.WithEagerPrebuffer())
 		if err != nil {

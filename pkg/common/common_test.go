@@ -728,6 +728,9 @@ func TestNamespaceShardingEnabled(t *testing.T) {
 
 func TestClampScalarIndexVersion(t *testing.T) {
 	max := MaximumScalarIndexEngineVersion
+	assert.Equal(t, int32(6), CurrentScalarIndexEngineVersion)
+	assert.Equal(t, int32(6), MaximumScalarIndexEngineVersion)
+	assert.Equal(t, int32(6), MinScalarIndexVersionForElementNullable)
 
 	// Values at or below maximum pass through unchanged
 	assert.Equal(t, int32(0), ClampScalarIndexVersion(0))

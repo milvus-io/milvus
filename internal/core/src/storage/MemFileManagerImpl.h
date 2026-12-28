@@ -16,8 +16,11 @@
 
 #pragma once
 
+#include <folly/CancellationToken.h>
 #include <cstdint>
 #include <map>
+#include <optional>
+#include <span>
 #include <string>
 #include <vector>
 #include <memory>
@@ -58,10 +61,15 @@ class MemFileManagerImpl : public FileManagerImpl {
 
     std::map<std::string, std::unique_ptr<DataCodec>>
     LoadIndexToMemory(const std::vector<std::string>& remote_files,
-                      milvus::proto::common::LoadPriority priority);
+                      milvus::proto::common::LoadPriority priority,
+                      const folly::CancellationToken& token = {});
 
     std::vector<FieldDataPtr>
     CacheRawDataToMemory(const Config& config);
+
+    void
+    IterateRawData(const Config& config,
+                   const std::function<void(FieldDataPtr)>& consume);
 
     bool
     AddFile(const BinarySet& binary_set);
@@ -82,32 +90,53 @@ class MemFileManagerImpl : public FileManagerImpl {
     }
 
     std::unordered_map<int64_t, std::vector<std::vector<uint32_t>>>
-    CacheOptFieldToMemory(const Config& config);
+    CacheOptFieldToMemory(
+        const Config& config,
+        std::optional<std::span<const bool>> vector_validity = std::nullopt);
+
+    bool
+    HasStructTextSource() const {
+        return struct_text_source_.has_value();
+    }
+
+    int64_t
+    CountMissingStructTextElements(const Config& config);
 
  private:
     bool
     AddBinarySet(const BinarySet& binary_set, const std::string& prefix);
 
-    std::vector<FieldDataPtr>
-    cache_raw_data_to_memory_internal(const Config& config);
+    void
+    IterateBinlogs(const Config& config,
+                   const std::optional<proto::schema::TypeSchema>& array_type,
+                   const std::function<void(FieldDataPtr)>& consume);
 
-    std::vector<FieldDataPtr>
-    cache_raw_data_to_memory_storage_v2(const Config& config);
-
-    std::unordered_map<int64_t, std::vector<std::vector<uint32_t>>>
-    cache_opt_field_memory(const Config& config);
-
-    std::unordered_map<int64_t, std::vector<std::vector<uint32_t>>>
-    cache_opt_field_memory_v2(const Config& config);
+    void
+    IteratePacked(const Config& config,
+                  const std::optional<proto::schema::TypeSchema>& array_type,
+                  const std::function<void(FieldDataPtr)>& consume);
 
     std::unordered_map<int64_t, std::vector<std::vector<uint32_t>>>
-    cache_opt_field_memory_v3(const Config& config);
+    cache_opt_field_memory(
+        const Config& config,
+        std::optional<std::span<const bool>> vector_validity);
+
+    std::unordered_map<int64_t, std::vector<std::vector<uint32_t>>>
+    cache_opt_field_memory_v2(
+        const Config& config,
+        std::optional<std::span<const bool>> vector_validity);
+
+    std::unordered_map<int64_t, std::vector<std::vector<uint32_t>>>
+    cache_opt_field_memory_v3(
+        const Config& config,
+        std::optional<std::span<const bool>> vector_validity);
 
  private:
     // remote file path
     std::map<std::string, int64_t> remote_paths_to_size_;
 
     size_t added_total_mem_size_ = 0;
+    std::optional<StructTextIndexSource> struct_text_source_;
 };
 
 using MemFileManagerImplPtr = std::shared_ptr<MemFileManagerImpl>;

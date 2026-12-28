@@ -24,6 +24,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
+	"github.com/milvus-io/milvus/internal/proxy/privilege"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/commonpbutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -55,9 +56,6 @@ func (node *Proxy) resolveImportResource(ctx context.Context, collectionID int64
 		CollectionID: collectionID,
 	})
 	if err := merr.CheckRPCCall(resp, err); err != nil {
-		if errors.IsAny(err, merr.ErrCollectionNotFound, merr.ErrDatabaseNotFound) {
-			return nil, importPrivilegeDenied()
-		}
 		return nil, merr.Wrap(err, "resolve import resource")
 	}
 	if resp.GetCollectionID() != collectionID || resp.GetDbName() == "" || resp.GetSchema().GetName() == "" {
@@ -70,17 +68,55 @@ func (node *Proxy) resolveImportResource(ctx context.Context, collectionID int64
 	}, nil
 }
 
+// authorizedImportJobResource returns the current collection after checking Import.
+// A nil resource with no error means the target disappeared and this caller
+// has instance-wide Import privileges on the retained job.
+func (node *Proxy) authorizedImportJobResource(ctx context.Context, collectionID int64) (*importResource, error) {
+	subject, err := importSubject(ctx)
+	if err != nil {
+		return nil, err
+	}
+	resource, err := node.resolveImportResource(ctx, collectionID)
+	if err == nil {
+		err = node.authorizeImportResource(ctx, collectionID, resource, subject)
+	}
+	if errors.IsAny(err, merr.ErrCollectionNotFound, merr.ErrDatabaseNotFound) {
+		if subject.bypass {
+			return nil, nil
+		}
+		return nil, importPrivilegeDenied()
+	}
+	if err != nil {
+		return nil, err
+	}
+	return resource, nil
+}
+
+func (node *Proxy) authorizeImportMutation(ctx context.Context, jobID int64) error {
+	if authorizationDisabled() {
+		return nil
+	}
+	snapshot, err := node.getImportJobSnapshot(ctx, &internalpb.GetImportProgressRequest{JobID: strconv.FormatInt(jobID, 10)})
+	if err := merr.CheckRPCCall(snapshot, err); err != nil {
+		return err
+	}
+	_, err = node.authorizedImportJobResource(ctx, snapshot.GetCollectionId())
+	return err
+}
+
 func importSubject(ctx context.Context) (rbacSubject, error) {
 	if authorizationDisabled() {
 		return rbacSubject{bypass: true}, nil
 	}
-	return getCurrentUserRBACSubject(ctx)
+	subject, err := getCurrentUserRBACSubject(ctx)
+	if err != nil || subject.bypass {
+		return subject, err
+	}
+	subject.bypass, err = privilege.HasGlobalCollectionPrivilege(subject.roleNames, commonpb.ObjectPrivilege_PrivilegeImport.String())
+	return subject, err
 }
 
 func (r *importResource) authorize(subject rbacSubject) error {
-	if subject.bypass {
-		return nil
-	}
 	// The name is already canonical. Resolving it as an alias again through
 	// a potentially stale cache could change the resource being authorized.
 	for _, role := range subject.roleNames {
@@ -96,11 +132,11 @@ func (r *importResource) authorize(subject rbacSubject) error {
 }
 
 func (node *Proxy) authorizeImportResource(ctx context.Context, collectionID int64, resource *importResource, subject rbacSubject) error {
-	if err := resource.authorize(subject); err != nil {
-		return err
-	}
 	if subject.bypass {
 		return nil
+	}
+	if err := resource.authorize(subject); err != nil {
+		return err
 	}
 	if !resource.revisionKnown {
 		// Current coordinators explicitly encode even a legacy stored zero as
@@ -178,7 +214,7 @@ func (node *Proxy) filterImportJobs(ctx context.Context, dbName string, collecti
 			}
 			decisions[id] = d
 		}
-		if errors.Is(d.err, merr.ErrPrivilegeNotPermitted) {
+		if errors.IsAny(d.err, merr.ErrPrivilegeNotPermitted, merr.ErrCollectionNotFound, merr.ErrDatabaseNotFound) {
 			continue
 		}
 		if d.err != nil {

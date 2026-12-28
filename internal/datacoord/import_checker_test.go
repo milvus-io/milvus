@@ -25,7 +25,9 @@ import (
 	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
@@ -38,6 +40,8 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/session"
 	"github.com/milvus-io/milvus/internal/datacoord/task"
 	"github.com/milvus-io/milvus/internal/metastore/mocks"
+	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster"
 	"github.com/milvus-io/milvus/internal/util/importutilv2"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -140,7 +144,6 @@ func (s *ImportCheckerSuite) SetupTest() {
 				},
 			},
 		},
-		Tr: timerecord.NewTimeRecorder("import job"),
 	}
 
 	catalog.EXPECT().SaveImportJob(mock.Anything, mock.Anything).Return(nil)
@@ -266,6 +269,7 @@ func (s *ImportCheckerSuite) TestCheckJob() {
 	s.Equal(internalpb.ImportJobState_Sorting, s.importMeta.GetJob(context.TODO(), job.GetJobID()).GetState())
 
 	// test check stats job
+	s.checker.Meta.AddCollection(&meta.CollectionInfo{ID: job.GetCollectionID()})
 	alloc.EXPECT().AllocID(mock.Anything).Return(rand.Int63(), nil).Maybe()
 	cim := s.checker.Ci.(*compaction.MockCompactionInspector)
 	cim.EXPECT().EnqueueCompaction(mock.Anything).Return(nil)
@@ -305,14 +309,12 @@ func (s *ImportCheckerSuite) TestCheckJob() {
 
 func (s *ImportCheckerSuite) manuallyUpdateJob(jobID int64, actions ...bulkimport.UpdateJobAction) {
 	mt := s.importMeta.(*bulkimport.Meta)
-	mt.Mu.Lock()
-	defer mt.Mu.Unlock()
-	current := mt.Jobs[jobID].(*bulkimport.Job)
+	current := mt.GetJob(context.TODO(), jobID).(*bulkimport.Job)
 	cloned := current.Clone().(*bulkimport.Job)
 	for _, action := range actions {
 		action(cloned)
 	}
-	mt.Jobs[jobID] = cloned
+	mt.SetJobForTest(cloned)
 }
 
 // restampSuiteJobRanges clones the suite job with a non-nil reserved range on every file
@@ -501,6 +503,118 @@ func (s *ImportCheckerSuite) TestCheckFailure() {
 	s.checker.CheckFailedJob(s.importMeta.GetJob(context.TODO(), s.jobID))
 	tasks = s.importMeta.GetTaskByJob(context.TODO(), s.jobID, bulkimport.WithStates(datapb.ImportTaskStateV2_Failed))
 	s.Equal(1, len(tasks))
+}
+
+func TestSnapshotImportTaskFailureDoesNotPublishPartialOutput(t *testing.T) {
+	ctx := t.Context()
+	const (
+		jobID        int64 = 1
+		collectionID int64 = 100
+		partitionID  int64 = 101
+		channelName        = "v1"
+		taskA        int64 = 10
+		taskB        int64 = 20
+		segmentA     int64 = 1001
+		segmentB     int64 = 1002
+		existingID   int64 = 1003
+		nodeID       int64 = 7
+	)
+
+	mt, dm, err := newMemoryMetaWithDomainMetas(t)
+	require.NoError(t, err)
+	mt.AddCollection(&meta.CollectionInfo{ID: collectionID, Schema: meta.NewTestSchema()})
+	for _, id := range []int64{segmentA, segmentB} {
+		require.NoError(t, mt.AddSegment(ctx, meta.NewSegmentInfo(&datapb.SegmentInfo{
+			ID: id, CollectionID: collectionID, PartitionID: partitionID, InsertChannel: channelName,
+			State: commonpb.SegmentState_Importing, IsImporting: true, StorageVersion: storage.StorageV3,
+		})))
+	}
+	require.NoError(t, mt.AddSegment(ctx, meta.NewSegmentInfo(&datapb.SegmentInfo{
+		ID: existingID, CollectionID: collectionID, PartitionID: partitionID, InsertChannel: channelName,
+		State: commonpb.SegmentState_Flushed, NumOfRows: 1, CommitTimestamp: 50,
+		StorageVersion: storage.StorageV3, ManifestPath: packed.MarshalManifestPath("files/insert_log/100/101/1003", 1),
+	})))
+	existing := mt.GetSegment(ctx, existingID).Clone()
+	// Seed the tasks in the catalog and use the normal loader to attach their dependencies.
+	for _, ids := range [][2]int64{{taskA, segmentA}, {taskB, segmentB}} {
+		require.NoError(t, mt.Catalog.SaveImportTask(ctx, &datapb.ImportTaskV2{
+			JobID: jobID, TaskID: ids[0], NodeID: nodeID, CollectionID: collectionID,
+			State: datapb.ImportTaskStateV2_InProgress, SegmentIDs: []int64{ids[1]},
+		}))
+	}
+	imports, err := bulkimport.NewImportMeta(ctx, mt.Catalog, nil, mt)
+	require.NoError(t, err)
+	require.NoError(t, imports.AddJob(ctx, bulkimport.NewJob(&datapb.ImportJob{
+		JobID: jobID, CollectionID: collectionID, PartitionIDs: []int64{partitionID},
+		Vchannels: []string{channelName}, State: internalpb.ImportJobState_Importing,
+		Options: append(bulkimport.SnapshotImportTestOptions(), &commonpb.KeyValuePair{
+			Key: importutilv2.AutoCommitKey, Value: "false",
+		}),
+	})))
+	server := &Server{ctx: ctx, meta: mt, domainMetas: *dm, importMeta: imports}
+	handler := newServerHandler(server)
+	channel := &meta.ChannelMeta{
+		Name: channelName, CollectionID: collectionID,
+		StartPosition: &msgpb.MsgPosition{ChannelName: channelName, Timestamp: 1},
+	}
+	assertRecovery := func(stage string) {
+		t.Helper()
+		recovery := handler.GetQueryVChanPositions(channel, partitionID)
+		require.Equal(t, []int64{existingID}, recovery.GetFlushedSegmentIds(), stage)
+		require.Empty(t, recovery.GetUnflushedSegmentIds(), stage)
+	}
+
+	workers := session.NewMockCluster(t)
+	checker := bulkimport.NewImportChecker(ctx, mt, dm.indexMeta, nil, nil, imports,
+		nil, handler, workers, nil, bulkimport.ImportCheckerHooks{}).(*bulkimport.Checker)
+	outputManifest := packed.MarshalManifestPath("files/insert_log/100/101/1001", 1)
+	workers.EXPECT().QueryImport(nodeID, &datapb.QueryImportRequest{JobID: jobID, TaskID: taskA}).
+		Return(&datapb.QueryImportResponse{
+			State: datapb.ImportTaskStateV2_Completed,
+			ImportSegmentsInfo: []*datapb.ImportSegmentInfo{{
+				SegmentID: segmentA, ImportedRows: 4, ManifestPath: outputManifest,
+				Stats: &datapb.Statistics{TimestampFrom: 100, TimestampTo: 103},
+			}},
+		}, nil).Once()
+	imports.GetTask(ctx, taskA).QueryTaskOnWorker(workers)
+	require.Equal(t, datapb.ImportTaskStateV2_Completed, imports.GetTask(ctx, taskA).GetState())
+	output := mt.GetSegment(ctx, segmentA)
+	require.Equal(t, int64(4), output.GetNumOfRows())
+	require.Equal(t, outputManifest, output.GetManifestPath())
+	require.Equal(t, commonpb.SegmentState_Flushed, output.GetState())
+	require.True(t, output.GetIsImporting())
+	checker.CheckImportingJob(imports.GetJob(ctx, jobID))
+	require.Equal(t, internalpb.ImportJobState_Importing, imports.GetJob(ctx, jobID).GetState())
+	assertRecovery("after task A completes while task B is still running")
+
+	const failure = "second snapshot import task could not read its source"
+	workers.EXPECT().QueryImport(nodeID, &datapb.QueryImportRequest{JobID: jobID, TaskID: taskB}).
+		Return(&datapb.QueryImportResponse{State: datapb.ImportTaskStateV2_Failed, Reason: failure}, nil).Once()
+	imports.GetTask(ctx, taskB).QueryTaskOnWorker(workers)
+	failedJob := imports.GetJob(ctx, jobID)
+	require.Equal(t, internalpb.ImportJobState_Failed, failedJob.GetState())
+	require.Equal(t, failure, failedJob.GetReason())
+	checker.CheckFailedJob(failedJob)
+	require.Equal(t, datapb.ImportTaskStateV2_Failed, imports.GetTask(ctx, taskA).GetState())
+	require.Equal(t, datapb.ImportTaskStateV2_Failed, imports.GetTask(ctx, taskB).GetState())
+
+	assertRecovery("after task B fails and the failed job is processed")
+
+	server.UpdateStateCode(commonpb.StateCode_Healthy)
+	status, err := server.CommitImport(ctx, &datapb.CommitImportRequest{JobId: jobID})
+	require.NoError(t, err)
+	commitErr := merr.Error(status)
+	require.ErrorIs(t, commitErr, merr.ErrImportFailed)
+	require.ErrorContains(t, commitErr, "expected Uncommitted")
+	afterCommit := imports.GetJob(ctx, jobID)
+	require.Equal(t, internalpb.ImportJobState_Failed, afterCommit.GetState())
+	require.Empty(t, afterCommit.GetCommittedVchannels())
+	for _, id := range []int64{segmentA, segmentB} {
+		segment := mt.GetSegment(ctx, id)
+		require.Zero(t, segment.GetCommitTimestamp())
+	}
+	assertRecovery("after rejected commit")
+	require.True(t, proto.Equal(existing.SegmentInfo, mt.GetSegment(ctx, existingID).SegmentInfo))
 }
 
 func (s *ImportCheckerSuite) TestCheckGC() {
@@ -982,7 +1096,6 @@ func (s *ImportCheckerSuite) TestStateMachineProgressesWhileGCRollbackParked() {
 			State:          internalpb.ImportJobState_Failed,
 			CleanupTs:      tsoutil.ComposeTSByTime(time.Now().Add(24 * time.Hour)), // never GC-ready
 		},
-		Tr: timerecord.NewTimeRecorder("import job"),
 	}
 	s.NoError(s.importMeta.AddJob(context.TODO(), jobB))
 	taskProto := &datapb.ImportTaskV2{
@@ -1700,7 +1813,6 @@ func (s *ImportCheckerSuite) TestIDRangeGate_ExcludedJobsProceedWithoutHook() {
 					{Id: 2, Paths: []string{"b.json"}},
 				},
 			},
-			Tr: timerecord.NewTimeRecorder("import job"),
 		}
 		s.NoError(s.importMeta.AddJob(context.TODO(), job))
 		s.driveToPreImportDone(jobID, map[int64]int64{1: 10, 2: 20})
@@ -1804,7 +1916,6 @@ func (s *ImportCheckerSuite) TestIDRangeGate_ZeroRowsStillTakesTheRangeGate() {
 				{Id: 1, Paths: []string{"a.json"}},
 			},
 		},
-		Tr: timerecord.NewTimeRecorder("import job"),
 	}
 	s.NoError(s.importMeta.AddJob(context.TODO(), job))
 	s.driveToPreImportDone(jobID, map[int64]int64{1: 0})
@@ -1984,7 +2095,6 @@ func (s *ImportCheckerSuite) TestIDRangeGate_RestartRecovery() {
 				{Id: 2, Paths: []string{"b.json"}},
 			},
 		},
-		Tr: timerecord.NewTimeRecorder("import job"),
 	}
 	s.NoError(s.importMeta.AddJob(context.TODO(), job))
 	s.driveToPreImportDone(jobID, map[int64]int64{1: 10, 2: 20})
@@ -2114,13 +2224,13 @@ func TestImportCheckerCompaction(t *testing.T) {
 				},
 			},
 		},
-		Tr: timerecord.NewTimeRecorder("import job"),
 	}
 	catalog.EXPECT().SaveImportJob(mock.Anything, mock.Anything).Return(nil).Once()
 	err = importMeta.AddJob(context.TODO(), job)
 	assert.NoError(t, err)
 	jobID := job.GetJobID()
 
+	checker.Meta.AddCollection(&meta.CollectionInfo{ID: job.GetCollectionID()})
 	// start check
 	go checker.Start()
 
@@ -2162,7 +2272,6 @@ func TestImportCheckerCompaction(t *testing.T) {
 				},
 			},
 		},
-		Tr: timerecord.NewTimeRecorder("import job"),
 	}
 	err = importMeta.AddJob(context.TODO(), job2)
 	assert.NoError(t, err)

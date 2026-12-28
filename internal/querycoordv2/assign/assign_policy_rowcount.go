@@ -107,10 +107,8 @@ func (p *RowCountBasedAssignPolicy) AssignSegment(
 ) []SegmentAssignPlan {
 	balanceBatchSize := math.MaxInt64
 
-	// Filter nodes
+	nodes = newCommonSegmentNodeFilter(p.nodeManager).FilterNodes(ctx, nodes, forceAssign)
 	if !forceAssign {
-		nodeFilter := newCommonSegmentNodeFilter(p.nodeManager)
-		nodes = nodeFilter.FilterNodes(ctx, nodes, forceAssign)
 		balanceBatchSize = paramtable.Get().QueryCoordCfg.BalanceSegmentBatchSize.GetAsInt()
 	}
 	if len(nodes) == 0 {

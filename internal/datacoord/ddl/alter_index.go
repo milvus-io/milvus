@@ -31,5 +31,9 @@ func (c *Callbacks) alterIndexV2AckCallback(ctx context.Context, result message.
 	indexModels := lo.Map(indexes, func(index *indexpb.FieldIndex, _ int) *model.Index {
 		return model.UnmarshalIndexModel(index)
 	})
-	return c.IndexMeta.AlterIndex(ctx, indexModels...)
+	if err := c.IndexMeta.AlterIndex(ctx, indexModels...); err != nil {
+		return err
+	}
+	c.notifyIndexDefinitionsChanged(result.Message.Header().GetCollectionId())
+	return nil
 }

@@ -17,18 +17,23 @@
 package roles
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus/internal/storagev2"
 	"github.com/milvus-io/milvus/internal/util/fileresource"
+	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/conc"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 func TestRoles(t *testing.T) {
@@ -202,6 +207,108 @@ func TestComponentNum(t *testing.T) {
 		test := &tests[i]
 		t.Run(test.name, func(t *testing.T) {
 			assert.Equal(t, test.count, test.roles.componentNum())
+		})
+	}
+}
+
+func TestWaitForAllComponentsReadyLogsBeforeCancel(t *testing.T) {
+	t.Run("component failure", func(t *testing.T) {
+		sink := mlog.CaptureGlobalLogs(t, &mlog.Config{Level: "info", Format: "text", Stdout: false})
+		mr := &MilvusRoles{closed: make(chan struct{})}
+		sentinelErr := errors.New("boom-init-error")
+
+		var loggedBeforeCancel string
+		cancel := func() {
+			loggedBeforeCancel = sink.String()
+		}
+
+		futures := map[string]*conc.Future[component]{
+			typeutil.DataNodeRole: conc.Go(func() (component, error) {
+				return nil, sentinelErr
+			}),
+		}
+
+		_, err := mr.waitForAllComponentsReady(cancel, futures)
+		require.ErrorIs(t, err, sentinelErr)
+		assert.False(t, mr.startupCanceledBySignal.Load())
+		assert.Contains(t, loggedBeforeCancel, "component is not ready before closing")
+		assert.Contains(t, loggedBeforeCancel, typeutil.DataNodeRole)
+		assert.Contains(t, loggedBeforeCancel, "boom-init-error")
+	})
+
+	t.Run("signal close", func(t *testing.T) {
+		sink := mlog.CaptureGlobalLogs(t, &mlog.Config{Level: "info", Format: "text", Stdout: false})
+		mr := &MilvusRoles{closed: make(chan struct{})}
+		close(mr.closed)
+
+		var loggedBeforeCancel string
+		cancel := func() {
+			loggedBeforeCancel = sink.String()
+		}
+
+		_, err := mr.waitForAllComponentsReady(cancel, map[string]*conc.Future[component]{})
+		require.ErrorIs(t, err, context.Canceled)
+		assert.True(t, mr.startupCanceledBySignal.Load())
+		assert.Contains(t, loggedBeforeCancel, "components are not ready before closing")
+	})
+}
+
+func TestShouldInitCipherAtStartup(t *testing.T) {
+	testCases := []struct {
+		name  string
+		roles *MilvusRoles
+		want  bool
+	}{
+		{
+			name:  "standalone local",
+			roles: &MilvusRoles{Local: true, EnableMixCoord: true},
+			want:  true,
+		},
+		{
+			name:  "querynode",
+			roles: &MilvusRoles{EnableQueryNode: true},
+			want:  true,
+		},
+		{
+			name:  "streamingnode",
+			roles: &MilvusRoles{EnableStreamingNode: true},
+			want:  true,
+		},
+		{
+			name:  "proxy",
+			roles: &MilvusRoles{EnableProxy: true},
+			want:  true,
+		},
+		{
+			name:  "datanode",
+			roles: &MilvusRoles{EnableDataNode: true},
+			want:  true,
+		},
+		{
+			name:  "pure mixcoord stays lazy for standby",
+			roles: &MilvusRoles{EnableMixCoord: true},
+			want:  false,
+		},
+		{
+			name:  "coords only mixture stays lazy",
+			roles: &MilvusRoles{EnableRootCoord: true, EnableDataCoord: true, EnableQueryCoord: true},
+			want:  false,
+		},
+		{
+			name:  "cdc only stays lazy",
+			roles: &MilvusRoles{EnableCDC: true},
+			want:  false,
+		},
+		{
+			name:  "mixcoord with proxy initializes eagerly",
+			roles: &MilvusRoles{EnableMixCoord: true, EnableProxy: true},
+			want:  true,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, tc.roles.shouldInitCipherAtStartup())
 		})
 	}
 }

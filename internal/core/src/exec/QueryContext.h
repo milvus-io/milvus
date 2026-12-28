@@ -101,17 +101,20 @@ class QueryConfig : public MemConfig {
         "expression.eval_batch_size";
 
     explicit QueryConfig(
-        const std::unordered_map<std::string, std::string>& values)
-        : MemConfig(values) {
+        const std::unordered_map<std::string, std::string>& values = {})
+        : MemConfig(values),
+          expr_eval_batch_size_(BaseConfig::Get<int64_t>(
+              kExprEvalBatchSize, EXEC_EVAL_EXPR_BATCH_SIZE.load())) {
     }
-
-    QueryConfig() = default;
 
     int64_t
     get_expr_batch_size() const {
-        return BaseConfig::Get<int64_t>(kExprEvalBatchSize,
-                                        EXEC_EVAL_EXPR_BATCH_SIZE.load());
+        return expr_eval_batch_size_;
     }
+
+ private:
+    // Operators and expression leaves must share one parent-row batch size.
+    const int64_t expr_eval_batch_size_;
 };
 
 class Context {

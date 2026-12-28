@@ -3114,6 +3114,40 @@ TEST(UTF8ConsistencyTest, FindSegmentMidCharacterBoundary) {
     }
 }
 
+// FindSegment skips the bytes at which an underscore segment cannot start
+// several bytes at a time. Put the segment, multi-byte characters and
+// invalid bytes at every offset around those steps.
+TEST(UTF8ConsistencyTest, UnderscoreSegmentAtEveryOffset) {
+    using namespace milvus;
+    PatternMatchTranslator translator;
+    const std::vector<std::string> patterns = {
+        "%a_c%", "%a__c%", "%a_%", "%日_c%", "%é_c%", "%\\%_c%"};
+    const std::vector<std::string> fillers = {
+        "", "x", "é", "日", "😀", "a", "`"};
+    const std::vector<std::string> bodies = {
+        "aXc", "a日c", "a😀c", "aXXc", "日Xc", "éXc", "%Xc", "ac", "a", ""};
+    for (const auto& pattern : patterns) {
+        RegexMatcher re2_matcher(translator(pattern));
+        LikePatternMatcher like_matcher(pattern);
+        for (size_t len = 0; len <= 18; ++len) {
+            for (const auto& filler : fillers) {
+                for (const auto& body : bodies) {
+                    const std::string value =
+                        std::string(len, 'x') + filler + body + "y";
+                    EXPECT_EQ(like_matcher(value), re2_matcher(value))
+                        << "pattern " << pattern << " value " << value;
+                    // _ does not match an invalid byte, and neither can the
+                    // search for the segment step over one.
+                    const std::string invalid =
+                        std::string(len, 'x') + filler + "\x80" + body + "y";
+                    EXPECT_FALSE(like_matcher(invalid))
+                        << "pattern " << pattern << " value " << invalid;
+                }
+            }
+        }
+    }
+}
+
 // ============== Pattern Matching Performance Benchmark ==============
 // Compares throughput of: RE2, Boost regex, and LikePatternMatcher
 // across different pattern types and data sizes.

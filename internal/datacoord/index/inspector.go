@@ -156,11 +156,22 @@ func (i *IndexInspector) createIndexesForSegment(ctx context.Context, segment *m
 		return nil
 	}
 
+	classify := i.indexMeta.indexClassifier(segment.CollectionID)
 	indexes := i.indexMeta.GetIndexesForCollection(segment.CollectionID, "")
-	indexIDToSegIndexes := i.indexMeta.GetSegmentIndexes(segment.CollectionID, segment.ID)
+	// Deduplicate against current records, not the physical projection: an
+	// unknown record must remain present if schema visibility changes at admission.
+	indexIDsWithBuild := typeutil.NewUniqueSet()
+	for _, record := range i.indexMeta.GetAllSegmentIndexes(segment.ID) {
+		if !record.IsDeleted {
+			indexIDsWithBuild.Insert(record.IndexID)
+		}
+	}
 
 	for _, index := range indexes {
-		if _, ok := indexIDToSegIndexes[index.IndexID]; ok {
+		if classify(index) == indexLogicalOnlyJSONFlat {
+			continue
+		}
+		if indexIDsWithBuild.Contain(index.IndexID) {
 			continue
 		}
 		collection, ok := i.CanCreateIndexForSegment(ctx, segment, index)
@@ -189,19 +200,23 @@ func (i *IndexInspector) CanCreateIndexForSegment(ctx context.Context, segment *
 			mlog.FieldSegmentID(segment.ID), mlog.FieldFieldID(index.FieldID), mlog.FieldIndexID(index.IndexID), mlog.Err(err))
 		return nil, false
 	}
-	// Function outputs are materialized by schema-bump reconciliation, which
-	// advances the segment schema version. A segment behind the collection schema
-	// version may lack them, so defer the whole segment until it catches up.
-	if len(collection.Schema.GetFunctions()) > 0 &&
+	if index.IsDeleted || classifyIndex(collection.Schema, index) != indexPhysical {
+		return nil, false
+	}
+	field := typeutil.GetFieldByID(collection.Schema, index.FieldID)
+	if field == nil {
+		mlog.Warn(ctx, "indexed field not found in cached collection schema, defer index build",
+			mlog.FieldSegmentID(segment.ID), mlog.FieldFieldID(index.FieldID), mlog.FieldIndexID(index.IndexID))
+		return nil, false
+	}
+	// Keep the schema-version gate for function outputs.
+	// Create/alter schema paths normalize FieldSchema.IsFunctionOutput.
+	// Ordinary fields retain the existing index-build path.
+	if typeutil.IsFunctionOutputField(collection.Schema, field) &&
 		segment.GetSchemaVersion() < collection.Schema.GetVersion() {
 		mlog.Debug(ctx, "segment schema behind collection, function outputs may be unmaterialized, defer index build",
 			mlog.FieldSegmentID(segment.ID), mlog.FieldFieldID(index.FieldID), mlog.FieldIndexID(index.IndexID),
 			mlog.Int32("segmentSchemaVersion", segment.GetSchemaVersion()), mlog.Int32("collectionSchemaVersion", collection.Schema.GetVersion()))
-		return nil, false
-	}
-	if typeutil.GetFieldByID(collection.Schema, index.FieldID) == nil {
-		mlog.Warn(ctx, "indexed field not found in cached collection schema, defer index build",
-			mlog.FieldSegmentID(segment.ID), mlog.FieldFieldID(index.FieldID), mlog.FieldIndexID(index.IndexID))
 		return nil, false
 	}
 	return collection, true
@@ -324,10 +339,14 @@ func (i *IndexInspector) estimateIndexFieldSize(ctx context.Context, coll *meta.
 func (i *IndexInspector) reloadFromMeta() {
 	segments := i.meta.GetAllSegmentsUnsafe()
 	for _, segment := range segments {
-		for _, segIndex := range i.indexMeta.GetSegmentIndexes(segment.GetCollectionID(), segment.ID) {
+		for _, segIndex := range i.indexMeta.GetAllSegmentIndexes(segment.ID) {
 			if segIndex.IsDeleted || (segIndex.IndexState != commonpb.IndexState_Unissued &&
 				segIndex.IndexState != commonpb.IndexState_Retry &&
 				segIndex.IndexState != commonpb.IndexState_InProgress) {
+				continue
+			}
+
+			if !i.indexMeta.IsIndexExist(segIndex.CollectionID, segIndex.IndexID) {
 				continue
 			}
 
@@ -341,7 +360,7 @@ func (i *IndexInspector) reloadFromMeta() {
 			taskSlot := calculateIndexTaskSlot(fieldSize, segment.GetNumOfRows(), indexParams)
 
 			i.scheduler.Enqueue(newIndexBuildTask(
-				model.CloneSegmentIndex(segIndex),
+				segIndex,
 				taskSlot,
 				i.meta,
 				i.indexMeta,

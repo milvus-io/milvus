@@ -47,12 +47,30 @@ class ExprBatchSizeGuard {
     int64_t old_batch_size_;
 };
 
+// Selects driver prefetch for the lifetime of the guard. Its default is off;
+// tests whose subject is driver prefetch select it explicitly.
+class DriverPrefetchGuard {
+ public:
+    explicit DriverPrefetchGuard(bool enabled)
+        : old_(ENABLE_DRIVER_PREFETCH.load()) {
+        SetDefaultDriverPrefetchEnable(enabled);
+    }
+
+    ~DriverPrefetchGuard() {
+        SetDefaultDriverPrefetchEnable(old_);
+    }
+
+ private:
+    bool old_;
+};
+
 inline ExprBatchEvalResult
 EvalExprInBatches(const expr::TypedExprPtr& logical_expr,
                   const segcore::SegmentInternalInterface* segment,
                   int64_t active_count) {
     auto query_context = std::make_shared<exec::QueryContext>(
         DEAFULT_QUERY_ID, segment, active_count, MAX_TIMESTAMP);
+    query_context->set_read_snapshot(segment->CaptureReadSnapshot());
     exec::ExecContext exec_context(query_context.get());
     auto compiled =
         exec::CompileExpressions({logical_expr}, &exec_context, {}, false);

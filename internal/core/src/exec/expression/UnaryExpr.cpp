@@ -256,18 +256,15 @@ PhyUnaryRangeFilterExpr::Eval(EvalCtx& context, VectorPtr& result) {
                     case proto::plan::GenericValue::ValCase::kBoolVal:
                         result = ExecRangeVisitorImplForIndex<bool>();
                         break;
-                    case proto::plan::GenericValue::ValCase::kInt64Val:
-                        if (PinnedJsonIndexIsFlat()) {
-                            result = ExecRangeVisitorImplForIndex<int64_t>();
-                        } else {
-                            proto::plan::GenericValue double_val;
-                            double_val.set_float_val(
-                                static_cast<double>(expr_->val_.int64_val()));
-                            value_arg_.SetValue<double>(double_val);
-                            arg_inited_ = true;
-                            result = ExecRangeVisitorImplForIndex<double>();
-                        }
+                    case proto::plan::GenericValue::ValCase::kInt64Val: {
+                        proto::plan::GenericValue double_val;
+                        double_val.set_float_val(
+                            static_cast<double>(expr_->val_.int64_val()));
+                        value_arg_.SetValue<double>(double_val);
+                        arg_inited_ = true;
+                        result = ExecRangeVisitorImplForIndex<double>();
                         break;
+                    }
                     case proto::plan::GenericValue::ValCase::kFloatVal:
                         result = ExecRangeVisitorImplForIndex<double>();
                         break;
@@ -286,8 +283,8 @@ PhyUnaryRangeFilterExpr::Eval(EvalCtx& context, VectorPtr& result) {
                     case proto::plan::GenericValue::ValCase::kInt64Val:
                         if ((has_offset_input_ ||
                              exec_path_ != ExprExecPath::JsonStats) &&
-                            !IsInt64SafeForJsonDoubleIndex(
-                                expr_->val_.int64_val())) {
+                            JsonNumericBoundRequiresPreciseInt64Comparison(
+                                expr_->val_)) {
                             result =
                                 ExecRangeVisitorImplJsonPreciseNumeric(context);
                         } else {
@@ -295,7 +292,15 @@ PhyUnaryRangeFilterExpr::Eval(EvalCtx& context, VectorPtr& result) {
                         }
                         break;
                     case proto::plan::GenericValue::ValCase::kFloatVal:
-                        result = ExecRangeVisitorImplJson<double>(context);
+                        if ((has_offset_input_ ||
+                             exec_path_ != ExprExecPath::JsonStats) &&
+                            JsonNumericBoundRequiresPreciseInt64Comparison(
+                                expr_->val_)) {
+                            result =
+                                ExecRangeVisitorImplJsonPreciseNumeric(context);
+                        } else {
+                            result = ExecRangeVisitorImplJson<double>(context);
+                        }
                         break;
                     case proto::plan::GenericValue::ValCase::kStringVal:
                         result = ExecRangeVisitorImplJson<std::string>(context);
@@ -409,12 +414,13 @@ PhyUnaryRangeFilterExpr::ExecRangeVisitorImplJsonPreciseNumeric(
                 continue;
             }
 
-            auto number = data[offset].at_numeric(pointer);
-            if (number.error()) {
+            auto number = ExtractJsonNumberWithUint64DoubleFallback(
+                data[offset], pointer);
+            if (!number.has_value()) {
                 res[i] = valid_res[i] = false;
                 continue;
             }
-            auto comparison = CompareJsonNumberToBound(number.value(), bound);
+            auto comparison = CompareExtractedJsonNumberToBound(*number, bound);
             res[i] = comparison.has_value() &&
                      JsonNumberMatchesOp(*comparison, op_type);
         }
@@ -854,8 +860,7 @@ PhyUnaryRangeFilterExpr::ExecArrayEqualForIndex(EvalCtx& context,
                 }
             }
             return res;
-        },
-        IndexValidityMode::Default);
+        });
     if (reverse) {
         auto column = std::dynamic_pointer_cast<ColumnVector>(batch_res);
         AssertInfo(column != nullptr && column->IsBitmap(),
@@ -921,33 +926,31 @@ PhyUnaryRangeFilterExpr::ExecRangeVisitorImplJson(EvalCtx& context) {
 // consistent with the Tantivy index and JSON-stats paths.
 // - 'cmp' must reference 'value' (auto-typed as int64_t or double).
 // Missing path and type mismatch are UNKNOWN/NULL under JSON 3VL semantics.
-#define UnaryRangeJSONCompare(cmp)                                     \
-    do {                                                               \
-        if constexpr (std::is_same_v<GetType, int64_t>) {              \
-            auto x_num = data[offset].at_numeric(pointer);             \
-            if (x_num.error()) {                                       \
-                res[i] = valid_res[i] = false;                         \
-                break;                                                 \
-            }                                                          \
-            auto n = x_num.value();                                    \
-            if (n.is_int64()) {                                        \
-                auto value = n.get_int64();                            \
-                res[i] = (cmp);                                        \
-            } else {                                                   \
-                auto value = n.is_uint64()                             \
-                                 ? static_cast<double>(n.get_uint64()) \
-                                 : n.get_double();                     \
-                res[i] = (cmp);                                        \
-            }                                                          \
-        } else {                                                       \
-            auto x = data[offset].template at<GetType>(pointer);       \
-            if (x.error()) {                                           \
-                res[i] = valid_res[i] = false;                         \
-                break;                                                 \
-            }                                                          \
-            auto value = x.value();                                    \
-            res[i] = (cmp);                                            \
-        }                                                              \
+#define UnaryRangeJSONCompare(cmp)                                  \
+    do {                                                            \
+        if constexpr (std::is_same_v<GetType, int64_t>) {           \
+            auto x_num = ExtractJsonNumberWithUint64DoubleFallback( \
+                data[offset], pointer);                             \
+            if (!x_num.has_value()) {                               \
+                res[i] = valid_res[i] = false;                      \
+                break;                                              \
+            }                                                       \
+            if (x_num->is_int64) {                                  \
+                auto value = x_num->int64_val;                      \
+                res[i] = (cmp);                                     \
+            } else {                                                \
+                auto value = x_num->double_val;                     \
+                res[i] = (cmp);                                     \
+            }                                                       \
+        } else {                                                    \
+            auto x = data[offset].template at<GetType>(pointer);    \
+            if (x.error()) {                                        \
+                res[i] = valid_res[i] = false;                      \
+                break;                                              \
+            }                                                       \
+            auto value = x.value();                                 \
+            res[i] = (cmp);                                         \
+        }                                                           \
     } while (false)
 
     int processed_cursor = 0;
@@ -1209,20 +1212,6 @@ PhyUnaryRangeFilterExpr::ExecRangeVisitorImplJson(EvalCtx& context) {
     return res_vec;
 }
 
-std::pair<std::string, std::string>
-PhyUnaryRangeFilterExpr::SplitAtFirstSlashDigit(std::string input) {
-    // Find pattern /\d+ (slash followed by ASCII digits) without regex
-    // Use explicit ASCII range check to avoid locale-dependent std::isdigit behavior
-    auto is_ascii_digit = [](char c) { return c >= '0' && c <= '9'; };
-    for (size_t i = 0; i < input.size(); ++i) {
-        if (input[i] == '/' && i + 1 < input.size() &&
-            is_ascii_digit(input[i + 1])) {
-            return {input.substr(0, i), input.substr(i)};
-        }
-    }
-    return {input, ""};
-}
-
 template <typename ExprValueType>
 VectorPtr
 PhyUnaryRangeFilterExpr::ExecRangeVisitorImplJsonByStats() {
@@ -1240,12 +1229,11 @@ PhyUnaryRangeFilterExpr::ExecRangeVisitorImplJsonByStats() {
     } else if (cached_index_chunk_id_ != 0 &&
                segment_->type() == SegmentType::Sealed) {
         auto cache_compute_start = CacheClock::now();
-        auto pointerpath = milvus::Json::pointer(expr_->column_.nested_path_);
-        auto pointerpair = SplitAtFirstSlashDigit(pointerpath);
-        std::string pointer = pointerpair.first;
-        size_t array_index = pointerpair.second.empty()
-                                 ? INVALID_ARRAY_INDEX
-                                 : std::stoi(pointerpair.second);
+        // Integer path components are excluded by CanUseJsonStatsAtInit.
+        // Digit-leading object keys are strings, not array offsets; preserve
+        // the complete escaped JSON pointer for the stats lookup.
+        const auto pointer = milvus::Json::pointer(expr_->column_.nested_path_);
+        const size_t array_index = INVALID_ARRAY_INDEX;
 
         ExprValueType val = GetValueFromProto<ExprValueType>(expr_->val_);
         // for NotEqual: compute Equal and flip the result
@@ -1542,8 +1530,8 @@ PhyUnaryRangeFilterExpr::ExecRangeVisitorImplJsonByStats() {
         CachePut(CacheElapsedUs(cache_compute_start));
     }
 
-    auto res = MoveOrSliceBitmap(*cached_index_chunk_res_,
-                                 *cached_index_chunk_valid_res_,
+    auto res = MoveOrSliceBitmap(cached_index_chunk_res_,
+                                 cached_index_chunk_valid_res_,
                                  current_data_global_pos_,
                                  real_batch_size);
     MoveCursor();
@@ -1554,12 +1542,12 @@ template <typename T>
 VectorPtr
 PhyUnaryRangeFilterExpr::ExecRangeVisitorImpl(EvalCtx& context) {
     if (IsTextIndexOpType(expr_->op_type_)) {
-        if (has_offset_input_) {
+        if (has_offset_input_ && !expr_->column_.element_level_) {
             ThrowInfo(
                 OpTypeInvalid,
                 fmt::format("match query does not support iterative filter"));
         }
-        return ExecTextMatch();
+        return ExecTextMatch(context.get_offset_input());
     } else if (CanUseNgramIndex()) {
         auto res = ExecNgramMatch(context);
         // If nullopt is returned, it means the query cannot be
@@ -1629,10 +1617,11 @@ PhyUnaryRangeFilterExpr::ExecRangeVisitorImplForPk(EvalCtx& context) {
         auto op_type = expr_->op_type_;
         PkType pk = value_arg_.GetValue<IndexInnerType>();
         if (op_type == proto::plan::NotEqual) {
-            segment_->pk_range(op_ctx_, proto::plan::Equal, pk, cache_view);
+            segment_->pk_range(
+                op_ctx_, proto::plan::Equal, pk, cache_view, snapshot_);
             cache_view.flip();
         } else {
-            segment_->pk_range(op_ctx_, op_type, pk, cache_view);
+            segment_->pk_range(op_ctx_, op_type, pk, cache_view, snapshot_);
         }
     }
 
@@ -1735,7 +1724,11 @@ PhyUnaryRangeFilterExpr::ExecRangeVisitorImplForIndex() {
         return res;
     };
     const IndexInnerType& val = value_arg_.GetValue<IndexInnerType>();
-    auto res = ProcessIndexChunks<T>(execute_sub_batch, val);
+    auto res = ProcessIndexChunksImpl<T>(
+        execute_sub_batch,
+        false,
+        op_type == proto::plan::Equal ? &val : nullptr,
+        val);
     AssertInfo(res->size() == real_batch_size,
                "internal error: expr processed rows {} not equal "
                "expect batch size {}",
@@ -1758,7 +1751,7 @@ PhyUnaryRangeFilterExpr::PreCheckOverflow(int64_t batch_size,
                 if (expr_->column_.element_level_) {
                     // A null row has no elements; a null element stays
                     // UNKNOWN. Without input this consumes the batch.
-                    valid = ProcessElementValidity(input, batch_size);
+                    valid = ProcessElementRangeValidity<T>(input, batch_size);
                 } else if (input != nullptr) {
                     valid = ProcessChunksForValidByOffsets<T>(UseIndexCursor(),
                                                               *input);
@@ -2127,11 +2120,7 @@ PhyUnaryRangeFilterExpr::DetermineExecPath() {
     }
 
     if (data_type == DataType::JSON &&
-        expr_->val_.val_case() ==
-            proto::plan::GenericValue::ValCase::kInt64Val &&
-        !IsInt64SafeForJsonDoubleIndex(expr_->val_.int64_val()) &&
-        expr_->op_type_ != proto::plan::OpType::Equal &&
-        expr_->op_type_ != proto::plan::OpType::NotEqual) {
+        JsonNumericBoundRequiresPreciseInt64Comparison(expr_->val_)) {
         exec_path_ = ExprExecPath::RawData;
         return;
     }
@@ -2176,7 +2165,10 @@ PhyUnaryRangeFilterExpr::DetermineExecPath() {
                                    return element.val_case() == expected_case;
                                });
         };
+        // Whole native lists need ArrayValueView. The candidate recheck
+        // only supports ArrayView, so Eval will use the raw scan cursor.
         const auto can_use_array_index =
+            !is_native_list_array_ &&
             val_case == proto::plan::GenericValue::ValCase::kArrayVal &&
             array.array_size() > 0 && literal_matches_index_type() &&
             (expr_->op_type_ == proto::plan::OpType::Equal ||
@@ -2227,15 +2219,6 @@ PhyUnaryRangeFilterExpr::DetermineExecPath() {
         }
         case DataType::JSON: {
             const auto val_case = expr_->val_.val_case();
-            if (val_case == proto::plan::GenericValue::ValCase::kInt64Val &&
-                !IsInt64SafeForJsonDoubleIndex(expr_->val_.int64_val())) {
-                const auto is_equality =
-                    expr_->op_type_ == proto::plan::OpType::Equal ||
-                    expr_->op_type_ == proto::plan::OpType::NotEqual;
-                can_use = PinnedJsonIndexIsFlat() && is_equality;
-                break;
-            }
-
             auto val_type = FromValCase(val_case);
             switch (val_type) {
                 case DataType::STRING:
@@ -2275,8 +2258,7 @@ PhyUnaryRangeFilterExpr::DetermineExecPath() {
 }
 
 VectorPtr
-PhyUnaryRangeFilterExpr::ExecTextMatch() {
-    using Index = index::TextMatchIndex;
+PhyUnaryRangeFilterExpr::ExecTextMatch(const OffsetVector* offsets) {
     if (!arg_inited_) {
         value_arg_.SetValue<std::string>(expr_->val_);
         arg_inited_ = true;
@@ -2330,19 +2312,47 @@ PhyUnaryRangeFilterExpr::ExecTextMatch() {
         max_edit_distance = static_cast<uint32_t>(distance);
     }
 
-    auto real_batch_size = GetNextBatchSize();
-    if (real_batch_size == 0) {
+    const bool elements = expr_->column_.element_level_;
+    const auto batch = GetNextRealBatchSize(offsets, elements);
+    if (!batch.has_value()) {
         return nullptr;
     }
+    const auto real_batch_size = *batch;
+    if (auto empty =
+            AdvanceEmptyElementBatch(offsets, elements, real_batch_size)) {
+        return empty;
+    }
+    const auto mapping =
+        elements ? GetStructElementOffsets(field_id_) : nullptr;
+    AssertInfo(!elements || mapping,
+               "missing array element offsets for text field {}",
+               field_id_.get());
+    const auto position = [&](int64_t row) -> int64_t {
+        return mapping ? mapping->ElementIDRangeOfRow(row).first : row;
+    };
 
     // Cache lookup + full-bitset compute via helper
     if (cached_match_res_ == nullptr) {
+        // Shared cache and flights contain segment-row bitmaps. Element-level
+        // results stay on this expression, and growing text visibility can
+        // change after commit/reload without changing the active row count.
+        const auto visible_count = position(active_count_);
+        const auto* cache_segment =
+            IsResultCacheAllowed() && !elements &&
+                    segment_->type() == SegmentType::Sealed
+                ? segment_
+                : nullptr;
+        const ExprCacheFlightOptions flight_options{
+            op_ctx_ ? &op_ctx_->cancellation_token : nullptr};
         auto cached = exec::ExprCacheHelper::GetOrCompute(
-            segment_,
-            this->ToString(),
+            cache_segment,
+            snapshot_,
+            [this]() { return CacheSignature(); },
             active_count_,
             [&]() -> exec::ExprCacheHelper::ComputeResult {
-                auto pw = segment_->GetTextIndex(op_ctx_, field_id_);
+                auto pw = snapshot_
+                              ? snapshot_->GetTextIndex(op_ctx_, field_id_)
+                              : segment_->GetTextIndex(op_ctx_, field_id_);
                 auto index = pw.get();
                 TargetBitmap res;
                 if (op_type == proto::plan::OpType::TextMatch) {
@@ -2357,41 +2367,64 @@ PhyUnaryRangeFilterExpr::ExecTextMatch() {
                               op_type);
                 }
                 auto valid_res = index->IsNotNull();
-                if (res.size() < static_cast<size_t>(active_count_)) {
-                    // some entities are not visible in inverted index.
-                    // only happens on growing segment.
-                    TargetBitmap tail(active_count_ - res.size());
+                if (elements && segment_->type() == SegmentType::Sealed) {
+                    AssertInfo(res.size() == mapping->GetTotalElementCount(),
+                               "text index document count differs from array "
+                               "element count");
+                }
+                // A growing reader can publish more documents between the
+                // hits and validity reads. Only expose positions covered by both.
+                const auto covered =
+                    std::min({res.size(),
+                              valid_res.size(),
+                              static_cast<size_t>(visible_count)});
+                res.resize(covered);
+                valid_res.resize(covered);
+                if (covered < static_cast<size_t>(visible_count)) {
+                    TargetBitmap tail(visible_count - covered);
                     res.append(tail);
                     valid_res.append(tail);
-                } else if (res.size() > static_cast<size_t>(active_count_)) {
-                    // on growing segments, the text index may have indexed
-                    // rows beyond the query timestamp. Truncate to
-                    // active_count_.
-                    res.resize(active_count_);
-                    valid_res.resize(active_count_);
+                }
+                if (segment_->type() == SegmentType::Growing) {
+                    if (covered < static_cast<size_t>(visible_count)) {
+                        growing_text_covered_row_end_ =
+                            elements
+                                ? static_cast<int64_t>(
+                                      mapping
+                                          ->ElementIDToRowID(
+                                              static_cast<int32_t>(covered))
+                                          .first)
+                                : static_cast<int64_t>(covered);
+                    } else {
+                        growing_text_covered_row_end_ = active_count_;
+                    }
                 }
                 return {std::move(res), std::move(valid_res)};
             },
-            enable_sub_expr_cache_write_);
+            enable_sub_expr_cache_write_,
+            &flight_options);
         cached_match_res_ = cached.result;
         cached_index_chunk_valid_res_ = cached.valid;
     }
 
-    // When execute_all_at_once_ and result is not shared with cache, move to avoid copy
-    if (execute_all_at_once_ && cached_match_res_.use_count() == 1) {
+    if (offsets != nullptr) {
+        return GatherCachedResultByOffsets(
+            *cached_match_res_, *cached_index_chunk_valid_res_, *offsets);
+    }
+
+    // GetOrCompute returns a private pair. A hit's two aliasing pointers share
+    // its lease owner, so use_count() is not a test for shared bitmap data.
+    if (execute_all_at_once_) {
         MoveCursor();
-        return std::make_shared<ColumnVector>(
-            std::move(*cached_match_res_),
-            std::move(*cached_index_chunk_valid_res_));
+        return ExprCacheHelper::MoveToColumn(cached_match_res_,
+                                             cached_index_chunk_valid_res_);
     }
 
     TargetBitmap result;
     TargetBitmap valid_result;
-    result.append(
-        *cached_match_res_, current_data_global_pos_, real_batch_size);
-    valid_result.append(*cached_index_chunk_valid_res_,
-                        current_data_global_pos_,
-                        real_batch_size);
+    const auto start = position(current_data_global_pos_);
+    result.append(*cached_match_res_, start, real_batch_size);
+    valid_result.append(*cached_index_chunk_valid_res_, start, real_batch_size);
     MoveCursor();
     return std::make_shared<ColumnVector>(std::move(result),
                                           std::move(valid_result));
@@ -2700,7 +2733,7 @@ PhyUnaryRangeFilterExpr::PrefetchRawData() {
     using U =
         std::conditional_t<std::is_same_v<T, std::string_view>, std::string, T>;
     auto op_type = expr_->op_type_;
-    auto skip_index = segment_->GetSkipIndex();
+    auto skip_index = GetSkipIndex();
     U val = GetValueFromProto<U>(expr_->val_);
 
     std::vector<int64_t> chunks_may_hit;
@@ -2711,7 +2744,7 @@ PhyUnaryRangeFilterExpr::PrefetchRawData() {
         chunks_may_hit.push_back(i);
     }
 
-    segment_->prefetch_chunks(op_ctx_, field_id_, chunks_may_hit);
+    PrefetchChunks(field_id_, chunks_may_hit);
 }
 
 }  // namespace exec

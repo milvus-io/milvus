@@ -413,6 +413,8 @@ impl FilteredText {
                 let delta = output_corrections
                     .last()
                     .map_or(0, |last| last.post_delta());
+                // An identity span still needs a correction if it cancels an
+                // earlier shift, e.g. x -> ab followed by deleting a and b -> x.
                 let preserves_single_char_offsets = !source.is_empty()
                     && source.chars().nth(1).is_none()
                     && !replacement.is_empty()

@@ -47,12 +47,12 @@ func TestCheckReplicaReportsADelegatorItCouldNotPlace(t *testing.T) {
 	defer loads.UnPatch()
 	reduces := mockey.Mock((*ChannelChecker).createChannelReduceTasks).Return([]task.Task{}).Build()
 	defer reduces.UnPatch()
-	repeated := mockey.Mock((*ChannelChecker).findRepeatedChannels).Return(nil).Build()
+	repeated := mockey.Mock((*ChannelChecker).findRepeatedChannels).Return(nil, false).Build()
 	defer repeated.UnPatch()
 	trace := mockey.Mock((*ChannelChecker).getTraceCtx).Return(context.Background()).Build()
 	defer trace.UnPatch()
 
-	tasks, unplaced := c.checkReplica(context.Background(), testReplica())
+	tasks, unplaced := c.checkReplica(context.Background(), testReplica(), nil)
 	assert.Empty(t, tasks)
 	assert.True(t, unplaced, "a channel that was lacking and produced no task is a delegator with nowhere to go")
 }
@@ -71,7 +71,7 @@ func TestCheckReplicaReportsNothingUnplacedWhenATaskWasMade(t *testing.T) {
 	defer loads.UnPatch()
 	reduces := mockey.Mock((*ChannelChecker).createChannelReduceTasks).Return([]task.Task{}).Build()
 	defer reduces.UnPatch()
-	repeated := mockey.Mock((*ChannelChecker).findRepeatedChannels).Return(nil).Build()
+	repeated := mockey.Mock((*ChannelChecker).findRepeatedChannels).Return(nil, false).Build()
 	defer repeated.UnPatch()
 	trace := mockey.Mock((*ChannelChecker).getTraceCtx).Return(context.Background()).Build()
 	defer trace.UnPatch()
@@ -82,7 +82,7 @@ func TestCheckReplicaReportsNothingUnplacedWhenATaskWasMade(t *testing.T) {
 	priority := mockey.Mock(task.SetPriority).Return().Build()
 	defer priority.UnPatch()
 
-	_, unplaced := c.checkReplica(context.Background(), testReplica())
+	_, unplaced := c.checkReplica(context.Background(), testReplica(), nil)
 	assert.False(t, unplaced)
 }
 
@@ -97,12 +97,12 @@ func TestCheckReplicaReportsNothingUnplacedWhenNothingWasLacking(t *testing.T) {
 	defer loads.UnPatch()
 	reduces := mockey.Mock((*ChannelChecker).createChannelReduceTasks).Return([]task.Task{}).Build()
 	defer reduces.UnPatch()
-	repeated := mockey.Mock((*ChannelChecker).findRepeatedChannels).Return(nil).Build()
+	repeated := mockey.Mock((*ChannelChecker).findRepeatedChannels).Return(nil, false).Build()
 	defer repeated.UnPatch()
 	trace := mockey.Mock((*ChannelChecker).getTraceCtx).Return(context.Background()).Build()
 	defer trace.UnPatch()
 
-	tasks, unplaced := c.checkReplica(context.Background(), testReplica())
+	tasks, unplaced := c.checkReplica(context.Background(), testReplica(), nil)
 	assert.Empty(t, tasks)
 	assert.False(t, unplaced)
 }

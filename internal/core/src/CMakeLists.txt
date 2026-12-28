@@ -72,7 +72,7 @@ set(CONAN_TARGETS
     abseil::abseil
     mongo::bson_shared
     simde::simde
-    milvus-common::milvus-common
+    milvus-common
     LibLZMA::LibLZMA
     RdKafka::rdkafka++
     googleapis::googleapis
@@ -195,6 +195,10 @@ endif()
 
 if (ENABLE_GCP_NATIVE)
     set(LINK_TARGETS ${LINK_TARGETS} gcp-native-storage)
+endif()
+
+if (BUILD_SERVER_COVERAGE)
+    target_sources(milvus_core PRIVATE coverage/coverage.cpp)
 endif()
 
 target_link_libraries(milvus_core ${LINK_TARGETS})

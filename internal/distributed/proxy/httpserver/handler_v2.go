@@ -98,30 +98,39 @@ func (h *HandlersV2) dqlAdmission(handler gin.HandlerFunc) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		if paramtable.Get().HTTPCfg.DQLAdmissionEnabled.GetAsBool() && h.dqlQueueFull() {
 			err := merr.WrapErrTooManyRequests(int32(proxy.Params.ProxyCfg.MaxTaskNum.GetAsInt()))
-			// admission aborts before wrapperPost, the only ProxyFunctionCall
-			// site for v2 routes, so the rejection is recorded here. The
-			// method comes from the route; db and collection stay empty:
-			// neither authoritative value exists before decode, and a
-			// client-controlled header must not mint or shift per-database
-			// series.
-			if methodTag, ok := routeToMethod[c.FullPath()]; ok {
-				nodeID := strconv.FormatInt(paramtable.GetNodeID(), 10)
-				metrics.ProxyFunctionCall.WithLabelValues(nodeID, methodTag, metrics.TotalLabel, metrics.CauseNA, "", "", "").Inc()
-				label, cause := requestutil.ParseMetricLabel(nil, err)
-				metrics.ProxyFunctionCall.WithLabelValues(nodeID, methodTag, label, cause, "", "", "").Inc()
-			}
-			c.Header("Retry-After", "1")
-			// Retry-After is not CORS-safelisted; expose it so browser
-			// callers can read the retry delay.
-			c.Header("Access-Control-Expose-Headers", "Retry-After")
-			HTTPAbortReturn(c, http.StatusTooManyRequests, gin.H{
-				HTTPReturnCode:    merr.Code(err),
-				HTTPReturnMessage: err.Error(),
-			})
+			rejectQueueFullBeforeDecode(c, err)
 			return
 		}
 		handler(c)
 	}
+}
+
+// Admission aborts before wrapperPost, the only ProxyFunctionCall site for v2
+// routes, so record the rejection here. The method comes from the route; db,
+// collection and resource group stay empty before decode. A client-controlled
+// header must not mint or shift per-database series.
+func rejectQueueFullBeforeDecode(c *gin.Context, err error) {
+	if methodTag, ok := routeToMethod[c.FullPath()]; ok {
+		nodeID := strconv.FormatInt(paramtable.GetNodeID(), 10)
+		metrics.ProxyFunctionCall.WithLabelValues(nodeID, methodTag, metrics.TotalLabel, metrics.CauseNA, "", "", "").Inc()
+		label, cause := requestutil.ParseMetricLabel(nil, err)
+		metrics.ProxyFunctionCall.WithLabelValues(nodeID, methodTag, label, cause, "", "", "").Inc()
+	}
+	// Otherwise net/http can block draining an unread HTTP/1 body before sending the 429.
+	if c.Request != nil && c.Request.ProtoMajor == 1 {
+		c.Header("Connection", "close")
+	}
+	rejectQueueFull(c, err)
+}
+
+func rejectQueueFull(c *gin.Context, err error) {
+	c.Header("Retry-After", "1")
+	// Retry-After is not CORS-safelisted.
+	c.Header("Access-Control-Expose-Headers", "Retry-After")
+	HTTPAbortReturn(c, http.StatusTooManyRequests, gin.H{
+		HTTPReturnCode:    merr.Code(err),
+		HTTPReturnMessage: err.Error(),
+	})
 }
 
 var routeToMethod = map[string]string{ //nolint:gosec // not credentials, just a route-to-method mapping
@@ -167,6 +176,7 @@ var routeToMethod = map[string]string{ //nolint:gosec // not credentials, just a
 	"/v2/vectordb/entities/insert":          "Insert",
 	"/v2/vectordb/entities/upsert":          "Upsert",
 	"/v2/vectordb/entities/search":          "Search",
+	"/v2/vectordb/entities/execute_dql":     "ExecuteDQL",
 	"/v2/vectordb/entities/advanced_search": "HybridSearch",
 	"/v2/vectordb/entities/hybrid_search":   "HybridSearch",
 
@@ -255,6 +265,7 @@ var routeToMethod = map[string]string{ //nolint:gosec // not credentials, just a
 }
 
 func (h *HandlersV2) RegisterRoutesToV2(router gin.IRouter) {
+	executeDQL := router.Group("", h.executeDQLAdmission, h.executeDQLReadTimeout)
 	router.POST(CollectionCategory+ListAction, timeoutMiddleware(wrapperPost(func() any { return &DatabaseReq{} }, wrapperTraceLog(h.listCollections))))
 	router.POST(CollectionCategory+HasAction, timeoutMiddleware(wrapperPost(func() any { return &CollectionNameReq{} }, wrapperTraceLog(h.hasCollection))))
 	// todo review the return data
@@ -324,6 +335,7 @@ func (h *HandlersV2) RegisterRoutesToV2(router gin.IRouter) {
 			Limit: 100,
 		}
 	}, wrapperTraceLog(h.search))), true)))
+	executeDQL.POST(EntityCategory+ExecuteDQLAction, h.executeDQLRoute())
 	// advanced_search, backward compatible uri
 	router.POST(EntityCategory+AdvancedSearchAction, h.dqlAdmission(restfulSizeMiddleware(dqlTimeoutMiddleware(wrapperPost(func() any {
 		return &HybridSearchReq{
@@ -441,103 +453,98 @@ func wrapperPost(newReq newReqFunc, v2 handlerFuncV2) gin.HandlerFunc {
 	return func(gCtx *gin.Context) {
 		req := newReq()
 		var bindErr error
-		if dataReq, ok := req.(*CollectionDataReq); ok {
+		switch dataReq := req.(type) {
+		case *CollectionDataReq:
 			bindErr = bindCollectionDataMetadata(gCtx, dataReq)
-		} else {
+		default:
 			bindErr = gCtx.ShouldBindBodyWith(req, binding.JSON)
 		}
-		if err := bindErr; err != nil {
-			mlog.Warn(context.TODO(), "high level restful api, read parameters from request body fail", mlog.Err(err),
-				mlog.Any("url", gCtx.Request.URL.Path))
-			if _, ok := err.(validator.ValidationErrors); ok {
-				HTTPAbortReturn(gCtx, http.StatusOK, gin.H{
-					HTTPReturnCode:    merr.Code(merr.ErrMissingRequiredParameters),
-					HTTPReturnMessage: merr.ErrMissingRequiredParameters.Error() + ", error: " + err.Error(),
-				})
-			} else if err == io.EOF {
-				HTTPAbortReturn(gCtx, http.StatusOK, gin.H{
-					HTTPReturnCode:    merr.Code(merr.ErrIncorrectParameterFormat),
-					HTTPReturnMessage: merr.ErrIncorrectParameterFormat.Error() + ", the request body should be nil, however {} is valid",
-				})
-			} else {
-				HTTPAbortReturn(gCtx, http.StatusOK, gin.H{
-					HTTPReturnCode:    merr.Code(merr.ErrIncorrectParameterFormat),
-					HTTPReturnMessage: merr.ErrIncorrectParameterFormat.Error() + ", error: " + err.Error(),
-				})
-			}
+		if bindErr != nil {
+			abortRESTPostBinding(gCtx, bindErr)
 			return
 		}
-		dbName := ""
-		collectionName := ""
-		if req != nil {
-			if getter, ok := req.(requestutil.DBNameGetter); ok {
-				dbName = getter.GetDbName()
-			}
+		handleBoundRESTPost(gCtx, req, v2)
+	}
+}
+
+func abortRESTPostBinding(gCtx *gin.Context, err error) {
+	mlog.Warn(gCtx.Request.Context(), "high level restful api, read parameters from request body fail", mlog.Err(err),
+		mlog.Any("url", gCtx.Request.URL.Path))
+	if _, ok := err.(validator.ValidationErrors); ok {
+		HTTPAbortReturn(gCtx, http.StatusOK, gin.H{
+			HTTPReturnCode:    merr.Code(merr.ErrMissingRequiredParameters),
+			HTTPReturnMessage: merr.ErrMissingRequiredParameters.Error() + ", error: " + err.Error(),
+		})
+	} else if err == io.EOF {
+		HTTPAbortReturn(gCtx, http.StatusOK, gin.H{
+			HTTPReturnCode:    merr.Code(merr.ErrIncorrectParameterFormat),
+			HTTPReturnMessage: merr.ErrIncorrectParameterFormat.Error() + ", the request body should be nil, however {} is valid",
+		})
+	} else {
+		HTTPAbortReturn(gCtx, http.StatusOK, gin.H{
+			HTTPReturnCode:    merr.Code(merr.ErrIncorrectParameterFormat),
+			HTTPReturnMessage: merr.ErrIncorrectParameterFormat.Error() + ", error: " + err.Error(),
+		})
+	}
+}
+
+func handleBoundRESTPost(gCtx *gin.Context, req any, v2 handlerFuncV2) {
+	dbName := ""
+	collectionName := ""
+	if req != nil {
+		if getter, ok := req.(requestutil.DBNameGetter); ok {
+			dbName = getter.GetDbName()
+		}
+		if dbName == "" {
+			dbName = gCtx.Request.Header.Get(HTTPHeaderDBName)
 			if dbName == "" {
-				dbName = gCtx.Request.Header.Get(HTTPHeaderDBName)
-				if dbName == "" {
-					dbName = DefaultDbName
-				}
-			}
-			if getter, ok := req.(requestutil.CollectionNameGetter); ok {
-				collectionName = getter.GetCollectionName()
+				dbName = DefaultDbName
 			}
 		}
-		ctx := gCtx.Request.Context()
-		username, _ := gCtx.Get(ContextUsername)
-		ctx = proxy.NewContextWithMetadata(ctx, username.(string), dbName)
-		mlog.Debug(ctx, "high level restful api, read parameters from request body, then start to handle.",
-			mlog.Any("url", gCtx.Request.URL.Path))
-
-		ctx, requestMetrics := proxy.WithRequestMetrics(ctx)
-		resp, err := v2(ctx, gCtx, req, dbName)
-		methodTag, ok := routeToMethod[gCtx.FullPath()]
-		if !ok {
-			return
+		if getter, ok := req.(requestutil.CollectionNameGetter); ok {
+			collectionName = getter.GetCollectionName()
 		}
-		resourceGroup := requestMetrics.ResourceGroup()
-		metrics.ProxyFunctionCall.WithLabelValues(
-			strconv.FormatInt(paramtable.GetNodeID(), 10),
-			methodTag,
-			metrics.TotalLabel,
-			metrics.CauseNA,
-			dbName,
-			collectionName,
-			resourceGroup,
-		).Inc()
-		label, cause := requestutil.ParseMetricLabel(resp, err)
-		// set metrics for state code
-		metrics.ProxyFunctionCall.WithLabelValues(
-			strconv.FormatInt(paramtable.GetNodeID(), 10),
-			methodTag,
-			label,
-			cause,
-			dbName,
-			collectionName,
-			resourceGroup,
-		).Inc()
+	}
+	ctx := gCtx.Request.Context()
+	username, _ := gCtx.Get(ContextUsername)
+	ctx = proxy.NewContextWithMetadata(ctx, username.(string), dbName)
+	mlog.Debug(ctx, "high level restful api, read parameters from request body, then start to handle.",
+		mlog.Any("url", gCtx.Request.URL.Path))
 
-		// Mirror the metric's cause into the logs so a failed REST request can be
-		// filtered by error_type. System failures are logged at Warn (actionable);
-		// input failures at Info (expected user mistakes — keeping them at Warn
-		// would spam the logs).
-		if label == metrics.FailLabel && (cause == metrics.CauseSystem || cause == metrics.CauseUser) {
-			status, _ := requestutil.GetStatusFromResponse(resp)
-			errType := merr.SystemError
-			if cause == metrics.CauseUser {
-				errType = merr.InputError
-			}
-			logger := mlog.With(
-				mlog.String("method", methodTag),
-				mlog.String("error_type", errType.String()),
-				mlog.Int32("code", status.GetCode()),
-				mlog.String("reason", status.GetReason()),
-			)
-			if errType == merr.InputError {
-				logger.Info(ctx, "restful request returned an input error")
-			} else {
-				logger.Warn(ctx, "restful request returned a system error")
-			}
+	metricDBName := dbName
+	if _, batch := req.(*ExecuteDQLReqV2); batch {
+		// Batch counters omit the DB even when all items share one target.
+		// dbName remains the routing fallback for each child Search.
+		metricDBName = ""
+	}
+	ctx, requestMetrics := proxy.WithRequestMetrics(ctx)
+	resp, err := v2(ctx, gCtx, req, dbName)
+	methodTag, ok := routeToMethod[gCtx.FullPath()]
+	if !ok {
+		return
+	}
+	label, cause := requestMetrics.Record(methodTag, metricDBName, collectionName, resp, err)
+
+	// Mirror the metric's cause into the logs so a failed REST request can be
+	// filtered by error_type. System failures are logged at Warn (actionable);
+	// input failures at Info (expected user mistakes — keeping them at Warn
+	// would spam the logs).
+	if label == metrics.FailLabel && (cause == metrics.CauseSystem || cause == metrics.CauseUser) {
+		status, _ := requestutil.GetStatusFromResponse(resp)
+		errType := merr.SystemError
+		if cause == metrics.CauseUser {
+			errType = merr.InputError
+		}
+		logger := mlog.With(
+			mlog.String("method", methodTag),
+			mlog.String("error_type", errType.String()),
+			mlog.Int32("code", status.GetCode()),
+			mlog.String("reason", status.GetReason()),
+		)
+		if errType == merr.InputError {
+			logger.Info(ctx, "restful request returned an input error")
+		} else {
+			logger.Warn(ctx, "restful request returned a system error")
 		}
 	}
 }
@@ -693,6 +700,8 @@ func getTraceLogRequestFieldWithoutSensitiveInfo(req any) mlog.Field {
 		redactedReq := *request
 		redactedReq.ExprParams = redactExprParams(request.ExprParams)
 		return mlog.Any("request", &redactedReq)
+	case *ExecuteDQLReqV2:
+		return mlog.Int("search_requests", len(request.Requests))
 	case *HybridSearchReq:
 		if request == nil || !hasExprParams(request.Search) {
 			return proxy.GetRequestFieldWithoutSensitiveInfo(req)
@@ -745,6 +754,11 @@ func wrapperTraceLog(v2 handlerFuncV2) handlerFuncV2 {
 	}
 }
 
+// ContextWithGin binds a Gin context under the key the hook extension reads.
+func ContextWithGin(ctx context.Context, c *gin.Context) context.Context {
+	return context.WithValue(ctx, hook.GinParamsKey, c)
+}
+
 func (h *HandlersV2) checkAuthorizationV2(ctx context.Context, c *gin.Context, ignoreErr bool, req interface{}) error {
 	username, ok := c.Get(ContextUsername)
 	if !ok || username.(string) == "" {
@@ -767,6 +781,18 @@ func (h *HandlersV2) checkAuthorizationV2(ctx context.Context, c *gin.Context, i
 	return nil
 }
 
+// authorizeRequest keeps the caller's context when the check is skipped.
+// On success checkAuthorizationV2 puts the caller's roles on the Gin request.
+func (h *HandlersV2) authorizeRequest(ctx context.Context, c *gin.Context, req any, checkAuth, ignoreErr bool) (context.Context, error) {
+	if !checkAuth {
+		return ctx, nil
+	}
+	if err := h.checkAuthorizationV2(ctx, c, ignoreErr, req); err != nil {
+		return ctx, err
+	}
+	return c.Request.Context(), nil
+}
+
 func (h *HandlersV2) wrapperProxy(ctx context.Context, c *gin.Context, req any, checkAuth bool, ignoreErr bool, fullMethod string, handler func(reqCtx context.Context, req any) (any, error)) (interface{}, error) {
 	return h.wrapperProxyWithLimit(ctx, c, req, checkAuth, ignoreErr, fullMethod, false, nil, handler)
 }
@@ -776,15 +802,12 @@ func (h *HandlersV2) wrapperProxyWithLimit(ctx context.Context, ginCtx *gin.Cont
 		span := trace.SpanFromContext(ctx)
 		span.AddEvent(baseGetter.GetBase().GetMsgType().String())
 	}
-	if checkAuth {
-		err := h.checkAuthorizationV2(ctx, ginCtx, ignoreErr, req)
-		if err != nil {
-			return nil, err
-		}
-		ctx = ginCtx.Request.Context()
+	ctx, err := h.authorizeRequest(ctx, ginCtx, req, checkAuth, ignoreErr)
+	if err != nil {
+		return nil, err
 	}
 	if checkLimit {
-		_, err := CheckLimiter(ctx, req, pxy)
+		rejection, err := CheckLimiter(ctx, req, pxy)
 		if err != nil {
 			mlog.Warn(context.TODO(), "high level restful api, fail to check limiter", mlog.Err(err), mlog.String("method", fullMethod))
 			hookutil.GetExtension().ReportAction(ctx, req, WrapErrorToResponse(merr.ErrHTTPRateLimit), nil, ginCtx.FullPath(), hookutil.ActionAuthorize)
@@ -792,7 +815,12 @@ func (h *HandlersV2) wrapperProxyWithLimit(ctx context.Context, ginCtx *gin.Cont
 				HTTPReturnCode:    merr.Code(merr.ErrHTTPRateLimit),
 				HTTPReturnMessage: merr.ErrHTTPRateLimit.Error() + ", error: " + err.Error(),
 			})
-			return nil, RestRequestInterceptorErr
+			// Hand the limiter's response to the metrics wrapper, which reads the
+			// outcome from its status: a rate limit (ErrServiceRateLimit) then
+			// counts as status="retry", like on the gRPC path. With a nil response
+			// it counted as a system rejection. The HTTP response is already
+			// written; the sentinel error tells the caller to skip its own.
+			return rejection, RestRequestInterceptorErr
 		}
 	}
 	mlog.Debug(ctx, "high level restful api, try to do a grpc call")
@@ -1819,6 +1847,11 @@ func (h *HandlersV2) delete(ctx context.Context, c *gin.Context, anyReq any, dbN
 
 func (h *HandlersV2) insert(ctx context.Context, c *gin.Context, anyReq any, dbName string) (interface{}, error) {
 	httpReq := anyReq.(*CollectionDataReq)
+	if httpReq.WriteCondition != nil {
+		err := merr.WrapErrParameterInvalidMsg("writeCondition is only supported for upsert")
+		HTTPAbortReturn(c, http.StatusOK, gin.H{HTTPReturnCode: merr.Code(err), HTTPReturnMessage: err.Error()})
+		return nil, err
+	}
 	req := &milvuspb.InsertRequest{
 		DbName:         dbName,
 		CollectionName: httpReq.CollectionName,
@@ -2030,6 +2063,15 @@ func (h *HandlersV2) upsert(ctx context.Context, c *gin.Context, anyReq any, dbN
 	return resp, err
 }
 
+// Check the schema before decoding vectors so that scalar-only collections
+// return the same error as the Proxy for both ordinary and batched searches.
+func validateSearchVectorField(collSchema *schemapb.CollectionSchema, collectionName string) error {
+	if !typeutil.HasVectorField(collSchema) {
+		return merr.WrapErrParameterInvalidMsg("collection %s has no vector field, search is not supported", collectionName)
+	}
+	return nil
+}
+
 func generatePlaceholderGroup(ctx context.Context, body string, collSchema *schemapb.CollectionSchema, fieldName string) ([]byte, error) {
 	var err error
 	var vectorField *schemapb.FieldSchema
@@ -2140,13 +2182,28 @@ func appendGroupParams(params []*commonpb.KeyValuePair, groupByField string, gro
 	return params, nil
 }
 
-func (h *HandlersV2) search(ctx context.Context, c *gin.Context, anyReq any, dbName string) (interface{}, error) {
-	vectorEncoding, err := parseFloatVectorEncoding(c.Request.Header)
-	if err != nil {
-		HTTPAbortReturn(c, http.StatusOK, gin.H{HTTPReturnCode: merr.Code(err), HTTPReturnMessage: err.Error()})
-		return nil, err
+type restSearchError struct {
+	responseError error
+	message       string
+	cause         error
+}
+
+func (err restSearchError) Error() string { return err.message }
+func (err restSearchError) Unwrap() error { return err.responseError }
+
+func abortRESTSearchError(c *gin.Context, err error) error {
+	HTTPAbortReturn(c, http.StatusOK, gin.H{HTTPReturnCode: merr.Code(err), HTTPReturnMessage: err.Error()})
+	// Keep the conversion error used by the ordinary Search request metrics.
+	if searchErr, ok := err.(restSearchError); ok {
+		if searchErr.cause != nil {
+			return searchErr.cause
+		}
+		return searchErr.responseError
 	}
-	httpReq := anyReq.(*SearchReqV2)
+	return err
+}
+
+func newRESTSearchRequest(ctx context.Context, httpReq *SearchReqV2, dbName string) (*milvuspb.SearchRequest, error) {
 	req := &milvuspb.SearchRequest{
 		DbName:         dbName,
 		CollectionName: httpReq.CollectionName,
@@ -2155,93 +2212,77 @@ func (h *HandlersV2) search(ctx context.Context, c *gin.Context, anyReq any, dbN
 		OutputFields:   httpReq.OutputFields,
 		PartitionNames: httpReq.PartitionNames,
 	}
-	req.ConsistencyLevel, req.UseDefaultConsistency, err = convertConsistencyLevel(httpReq.ConsistencyLevel)
+	consistency, useDefault, err := convertConsistencyLevel(httpReq.ConsistencyLevel)
 	if err != nil {
 		mlog.Warn(ctx, "high level restful api, search with consistency_level invalid", mlog.Err(err))
-		HTTPAbortReturn(c, http.StatusOK, gin.H{
-			HTTPReturnCode:    merr.Code(err),
-			HTTPReturnMessage: "consistencyLevel can only be [Strong, Session, Bounded, Eventually, Customized], default: Bounded, err:" + err.Error(),
-		})
-		return nil, err
+		return nil, restSearchError{
+			responseError: err,
+			message:       "consistencyLevel can only be [Strong, Session, Bounded, Eventually, Customized], default: Bounded, err:" + err.Error(),
+		}
 	}
-	c.Set(ContextRequest, req)
+	req.ConsistencyLevel = consistency
+	req.UseDefaultConsistency = useDefault
+	return req, nil
+}
 
-	collSchema, err := h.GetCollectionSchema(ctx, c, dbName, httpReq.CollectionName)
-	if err != nil {
-		// has already throw http in GetCollectionSchema if fails to get schema
-		return nil, err
+func prepareRESTSearch(ctx context.Context, req *milvuspb.SearchRequest, httpReq *SearchReqV2, collSchema *schemapb.CollectionSchema, body string) error {
+	if err := validateSearchVectorField(collSchema, httpReq.CollectionName); err != nil {
+		return err
 	}
-
+	var err error
 	// Check if search by primary keys or by vectors
 	hasIDs := len(httpReq.Ids) > 0
 	hasData := len(httpReq.Data) > 0
 
 	// Primary keys and query vectors are mutually exclusive
 	if hasIDs && hasData {
-		HTTPAbortReturn(c, http.StatusOK, gin.H{
-			HTTPReturnCode:    merr.Code(merr.ErrParameterInvalid),
-			HTTPReturnMessage: "primary keys (ids) and query vectors (data) are mutually exclusive. Please provide either 'ids' or 'data', not both",
-		})
-		return nil, merr.ErrParameterInvalid
+		return restSearchError{
+			responseError: merr.ErrParameterInvalid,
+			message:       "primary keys (ids) and query vectors (data) are mutually exclusive. Please provide either 'ids' or 'data', not both",
+		}
 	}
 
 	// At least one of ids or data must be provided
 	if !hasIDs && !hasData {
-		HTTPAbortReturn(c, http.StatusOK, gin.H{
-			HTTPReturnCode:    merr.Code(merr.ErrMissingRequiredParameters),
-			HTTPReturnMessage: "either 'ids' (for primary key search) or 'data' (for vector search) must be provided",
-		})
-		return nil, merr.ErrMissingRequiredParameters
+		return restSearchError{
+			responseError: merr.ErrMissingRequiredParameters,
+			message:       "either 'ids' (for primary key search) or 'data' (for vector search) must be provided",
+		}
 	}
 
 	if httpReq.SearchAggregation != nil {
 		if hasIDs {
-			err := merr.WrapErrParameterInvalidMsg("ids and searchAggregation cannot be used simultaneously")
-			HTTPAbortReturn(c, http.StatusOK, gin.H{HTTPReturnCode: merr.Code(err), HTTPReturnMessage: err.Error()})
-			return nil, err
+			return merr.WrapErrParameterInvalidMsg("ids and searchAggregation cannot be used simultaneously")
 		}
 		if httpReq.Offset != 0 {
-			err := merr.WrapErrParameterInvalidMsg("offset is not supported with searchAggregation")
-			HTTPAbortReturn(c, http.StatusOK, gin.H{HTTPReturnCode: merr.Code(err), HTTPReturnMessage: err.Error()})
-			return nil, err
+			return merr.WrapErrParameterInvalidMsg("offset is not supported with searchAggregation")
 		}
 		if searchParamsContainAny(httpReq.SearchParams, proxy.OffsetKey) {
-			err := merr.WrapErrParameterInvalidMsg("searchParams.offset is not supported with searchAggregation")
-			HTTPAbortReturn(c, http.StatusOK, gin.H{HTTPReturnCode: merr.Code(err), HTTPReturnMessage: err.Error()})
-			return nil, err
+			return merr.WrapErrParameterInvalidMsg("searchParams.offset is not supported with searchAggregation")
 		}
 		if httpReq.GroupByField != "" || httpReq.GroupSize != nil || httpReq.StrictGroupSize != nil {
-			err := merr.WrapErrParameterInvalidMsg("groupingField/groupSize/strictGroupSize and searchAggregation cannot be used simultaneously")
-			HTTPAbortReturn(c, http.StatusOK, gin.H{HTTPReturnCode: merr.Code(err), HTTPReturnMessage: err.Error()})
-			return nil, err
+			return merr.WrapErrParameterInvalidMsg("groupingField/groupSize/strictGroupSize and searchAggregation cannot be used simultaneously")
 		}
 		if searchParamsContainAny(httpReq.SearchParams,
 			proxy.GroupByFieldKey, proxy.GroupByFieldsKey, proxy.GroupSizeKey, proxy.StrictGroupSize) {
 			// wording kept compatible: the group_by_field(s) sentence is what
 			// clients and the REST e2e suite already pin on
-			err := merr.WrapErrParameterInvalidMsg("searchParams.group_by_field(s) and searchAggregation cannot be used simultaneously, and neither can group_size/strict_group_size")
-			HTTPAbortReturn(c, http.StatusOK, gin.H{HTTPReturnCode: merr.Code(err), HTTPReturnMessage: err.Error()})
-			return nil, err
+			return merr.WrapErrParameterInvalidMsg("searchParams.group_by_field(s) and searchAggregation cannot be used simultaneously, and neither can group_size/strict_group_size")
 		}
 		if len(httpReq.OrderByFields) > 0 {
-			err := merr.WrapErrParameterInvalidMsg("orderByFields and searchAggregation cannot be used simultaneously")
-			HTTPAbortReturn(c, http.StatusOK, gin.H{HTTPReturnCode: merr.Code(err), HTTPReturnMessage: err.Error()})
-			return nil, err
+			return merr.WrapErrParameterInvalidMsg("orderByFields and searchAggregation cannot be used simultaneously")
 		}
 		req.SearchAggregation, err = convertSearchAggregationReq(httpReq.SearchAggregation)
 		if err != nil {
 			mlog.Warn(ctx, "high level restful api, convert SearchAggregation failed", mlog.Err(err))
-			HTTPAbortReturn(c, http.StatusOK, gin.H{HTTPReturnCode: merr.Code(err), HTTPReturnMessage: err.Error()})
-			return nil, err
+			return err
 		}
 	}
 
 	// The legacy searchParams.order_by_fields passthrough would silently shadow the
 	// dedicated field (first key wins on the proxy side), so reject the ambiguity.
 	if len(httpReq.OrderByFields) > 0 && searchParamsContainAny(httpReq.SearchParams, proxy.OrderByFieldsKey) {
-		err := merr.WrapErrParameterInvalidMsg("ambiguous order by: use either orderByFields or searchParams.order_by_fields, not both")
-		HTTPAbortReturn(c, http.StatusOK, gin.H{HTTPReturnCode: merr.Code(err), HTTPReturnMessage: err.Error()})
-		return nil, err
+		return merr.WrapErrParameterInvalidMsg("ambiguous order by: use either orderByFields or searchParams.order_by_fields, not both")
 	}
 
 	// The group knobs have the same two spellings, and the searchParams one is
@@ -2252,10 +2293,8 @@ func (h *HandlersV2) search(ctx context.Context, c *gin.Context, anyReq any, dbN
 	if (httpReq.GroupByField != "" || httpReq.GroupSize != nil || httpReq.StrictGroupSize != nil) &&
 		searchParamsRootContainAny(httpReq.SearchParams,
 			proxy.GroupByFieldKey, proxy.GroupByFieldsKey, proxy.GroupSizeKey, proxy.StrictGroupSize) {
-		err := merr.WrapErrParameterInvalidMsg(
+		return merr.WrapErrParameterInvalidMsg(
 			"ambiguous grouping: use either the top-level groupingField/groupSize/strictGroupSize or the searchParams group keys, not both")
-		HTTPAbortReturn(c, http.StatusOK, gin.H{HTTPReturnCode: merr.Code(err), HTTPReturnMessage: err.Error()})
-		return nil, err
 	}
 
 	// The rule that a size knob needs a grouping field holds for the legacy
@@ -2267,10 +2306,8 @@ func (h *HandlersV2) search(ctx context.Context, c *gin.Context, anyReq any, dbN
 		searchParamsRootContainAny(httpReq.SearchParams, proxy.GroupByFieldKey, proxy.GroupByFieldsKey)
 	if !groupingEnabled &&
 		searchParamsRootContainAny(httpReq.SearchParams, proxy.GroupSizeKey, proxy.StrictGroupSize) {
-		err := merr.WrapErrParameterInvalidMsg(
+		return merr.WrapErrParameterInvalidMsg(
 			"searchParams group_size/strict_group_size require a group field")
-		HTTPAbortReturn(c, http.StatusOK, gin.H{HTTPReturnCode: merr.Code(err), HTTPReturnMessage: err.Error()})
-		return nil, err
 	}
 
 	// Group keys nested under searchParams.params never act -- the proxy reads
@@ -2283,10 +2320,8 @@ func (h *HandlersV2) search(ctx context.Context, c *gin.Context, anyReq any, dbN
 		if nested, ok := httpReq.SearchParams[Params].(map[string]interface{}); ok {
 			for _, key := range []string{proxy.GroupByFieldKey, proxy.GroupByFieldsKey, proxy.GroupSizeKey, proxy.StrictGroupSize} {
 				if _, present := nested[key]; present {
-					err := merr.WrapErrParameterInvalidMsg(
+					return merr.WrapErrParameterInvalidMsg(
 						"searchParams.params cannot carry %s; use the top-level grouping fields or searchParams.%s", key, key)
-					HTTPAbortReturn(c, http.StatusOK, gin.H{HTTPReturnCode: merr.Code(err), HTTPReturnMessage: err.Error()})
-					return nil, err
 				}
 			}
 		}
@@ -2295,32 +2330,25 @@ func (h *HandlersV2) search(ctx context.Context, c *gin.Context, anyReq any, dbN
 	searchParams, err := generateSearchParams(httpReq.SearchParams)
 	if err != nil {
 		mlog.Warn(ctx, "high level restful api, generate SearchParams failed", mlog.Err(err))
-		HTTPAbortReturn(c, http.StatusOK, gin.H{
-			HTTPReturnCode:    merr.Code(err),
-			HTTPReturnMessage: err.Error(),
-		})
-		return nil, err
+		return err
 	}
 	searchParams = append(searchParams, &commonpb.KeyValuePair{Key: common.TopKKey, Value: strconv.FormatInt(int64(httpReq.Limit), 10)})
 	searchParams = append(searchParams, &commonpb.KeyValuePair{Key: proxy.OffsetKey, Value: strconv.FormatInt(int64(httpReq.Offset), 10)})
 	searchParams, err = appendGroupParams(searchParams, httpReq.GroupByField, httpReq.GroupSize, httpReq.StrictGroupSize)
 	if err != nil {
-		HTTPAbortReturn(c, http.StatusOK, gin.H{HTTPReturnCode: merr.Code(err), HTTPReturnMessage: err.Error()})
-		return nil, err
+		return err
 	}
 	if len(httpReq.OrderByFields) > 0 {
 		searchParams = append(searchParams, &commonpb.KeyValuePair{Key: proxy.OrderByFieldsKey, Value: strings.Join(httpReq.OrderByFields, ",")})
 	}
 	if len(httpReq.FunctionScore.Functions) != 0 {
 		if req.FunctionScore, err = genFunctionScore(ctx, &httpReq.FunctionScore); err != nil {
-			HTTPAbortReturn(c, http.StatusOK, gin.H{HTTPReturnCode: merr.Code(merr.ErrParameterInvalid), HTTPReturnMessage: err.Error()})
-			return nil, err
+			return restSearchError{responseError: merr.ErrParameterInvalid, message: err.Error(), cause: err}
 		}
 	}
 	if len(httpReq.FunctionChains) != 0 {
 		if req.FunctionChains, err = genFunctionChains(httpReq.FunctionChains); err != nil {
-			HTTPAbortReturn(c, http.StatusOK, gin.H{HTTPReturnCode: merr.Code(merr.ErrParameterInvalid), HTTPReturnMessage: err.Error()})
-			return nil, err
+			return restSearchError{responseError: merr.ErrParameterInvalid, message: err.Error(), cause: err}
 		}
 	}
 
@@ -2328,22 +2356,18 @@ func (h *HandlersV2) search(ctx context.Context, c *gin.Context, anyReq any, dbN
 		// Search by primary keys
 		primaryField, ok := getPrimaryField(collSchema)
 		if !ok {
-			HTTPAbortReturn(c, http.StatusOK, gin.H{
-				HTTPReturnCode:    merr.Code(merr.ErrParameterInvalid),
-				HTTPReturnMessage: "collection has no primary key field",
-			})
-			return nil, merr.ErrParameterInvalid
+			return restSearchError{responseError: merr.ErrParameterInvalid, message: "collection has no primary key field"}
 		}
 
 		// Convert ids to schemapb.IDs
 		ids, err := convertIDsToSchemapbIDs(httpReq.Ids, primaryField)
 		if err != nil {
 			mlog.Warn(ctx, "high level restful api, convert ids to schemapb.IDs failed", mlog.Err(err))
-			HTTPAbortReturn(c, http.StatusOK, gin.H{
-				HTTPReturnCode:    merr.Code(merr.ErrParameterInvalid),
-				HTTPReturnMessage: merr.ErrParameterInvalid.Error() + ", error: " + err.Error(),
-			})
-			return nil, err
+			return restSearchError{
+				responseError: merr.ErrParameterInvalid,
+				message:       merr.ErrParameterInvalid.Error() + ", error: " + err.Error(),
+				cause:         err,
+			}
 		}
 
 		// Set Ids field using the oneof SearchInput field
@@ -2357,15 +2381,14 @@ func (h *HandlersV2) search(ctx context.Context, c *gin.Context, anyReq any, dbN
 	} else {
 		// Search by vectors (existing logic)
 		searchParams = append(searchParams, &commonpb.KeyValuePair{Key: proxy.AnnsFieldKey, Value: httpReq.AnnsField})
-		body, _ := c.Get(gin.BodyBytesKey)
-		placeholderGroup, err := generatePlaceholderGroup(ctx, string(body.([]byte)), collSchema, httpReq.AnnsField)
+		placeholderGroup, err := generatePlaceholderGroup(ctx, body, collSchema, httpReq.AnnsField)
 		if err != nil {
 			mlog.Warn(ctx, "high level restful api, search with vector invalid", mlog.Err(err))
-			HTTPAbortReturn(c, http.StatusOK, gin.H{
-				HTTPReturnCode:    merr.Code(merr.ErrIncorrectParameterFormat),
-				HTTPReturnMessage: merr.ErrIncorrectParameterFormat.Error() + ", error: " + err.Error(),
-			})
-			return nil, err
+			return restSearchError{
+				responseError: merr.ErrIncorrectParameterFormat,
+				message:       merr.ErrIncorrectParameterFormat.Error() + ", error: " + err.Error(),
+				cause:         err,
+			}
 		}
 		req.SearchInput = &milvuspb.SearchRequest_PlaceholderGroup{
 			PlaceholderGroup: placeholderGroup,
@@ -2376,106 +2399,118 @@ func (h *HandlersV2) search(ctx context.Context, c *gin.Context, anyReq any, dbN
 	templateValues, err := generateExpressionTemplate(httpReq.ExprParams)
 	if err != nil {
 		mlog.Warn(ctx, "high level restful api, invalid expression template parameter", mlog.Err(err))
-		HTTPAbortReturn(c, http.StatusOK, gin.H{
-			HTTPReturnCode:    merr.Code(err),
-			HTTPReturnMessage: err.Error(),
-		})
-		return nil, err
+		return err
 	}
 	req.ExprTemplateValues = templateValues
-	resp, err := h.wrapperProxyWithLimit(ctx, c, req, h.checkAuth, false, "/milvus.proto.milvus.MilvusService/Search", true, h.proxy, func(reqCtx context.Context, req any) (interface{}, error) {
+	return nil
+}
+
+// buildSearchRequest prepares a Search request from the raw search object.
+// It writes preparation errors to the HTTP response.
+func (h *HandlersV2) buildSearchRequest(ctx context.Context, c *gin.Context, httpReq *SearchReqV2, searchBody []byte, dbName string) (*milvuspb.SearchRequest, *schemapb.CollectionSchema, error) {
+	req, err := newRESTSearchRequest(ctx, httpReq, dbName)
+	if err != nil {
+		return nil, nil, abortRESTSearchError(c, err)
+	}
+	c.Set(ContextRequest, req)
+	// Guard schema validation, then recheck at dispatch in case an alias changed.
+	ctx, err = h.authorizeRequest(ctx, c, req, h.checkAuth, false)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	collSchema, err := h.GetCollectionSchema(ctx, c, dbName, httpReq.CollectionName)
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := prepareRESTSearch(ctx, req, httpReq, collSchema, string(searchBody)); err != nil {
+		return nil, nil, abortRESTSearchError(c, err)
+	}
+	return req, collSchema, nil
+}
+
+func (h *HandlersV2) search(ctx context.Context, c *gin.Context, anyReq any, dbName string) (interface{}, error) {
+	vectorEncoding, err := parseFloatVectorEncoding(c.Request.Header)
+	if err != nil {
+		HTTPAbortReturn(c, http.StatusOK, gin.H{HTTPReturnCode: merr.Code(err), HTTPReturnMessage: err.Error()})
+		return nil, err
+	}
+	body, _ := c.Get(gin.BodyBytesKey)
+	rawBody, _ := body.([]byte)
+	req, collSchema, err := h.buildSearchRequest(ctx, c, anyReq.(*SearchReqV2), rawBody, dbName)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := h.wrapperProxyWithLimit(ctx, c, req, h.checkAuth, false, milvuspb.MilvusService_Search_FullMethodName, true, h.proxy, func(reqCtx context.Context, req any) (interface{}, error) {
 		return h.proxy.Search(reqCtx, req.(*milvuspb.SearchRequest))
 	})
 	if err == nil {
-		searchResp := resp.(*milvuspb.SearchResults)
-		cost := proxy.GetCostValue(searchResp.GetStatus())
-		scannedRemoteBytes, scannedTotalBytes, cacheHitRatio, isValid := proxy.GetStorageCost(searchResp.GetStatus())
-		if hasSearchAggregationResult(searchResp.Results) {
-			allowJS, _ := strconv.ParseBool(c.Request.Header.Get(HTTPHeaderAllowInt64))
-			outputData, err := buildSearchAggregationResp(searchResp.Results, allowJS, collSchema)
-			if err != nil {
-				mlog.Warn(ctx, "high level restful api, fail to deal with search aggregation result", mlog.Any("result", searchResp.Results), mlog.Err(err))
-				HTTPReturn(c, http.StatusOK, gin.H{
-					HTTPReturnCode:    merr.Code(merr.ErrInvalidSearchResult),
-					HTTPReturnMessage: merr.ErrInvalidSearchResult.Error() + ", error: " + err.Error(),
-				})
-			} else {
-				respBody := gin.H{
-					HTTPReturnCode:     merr.Code(nil),
-					HTTPReturnData:     outputData,
-					HTTPReturnCost:     cost,
-					HTTPReturnAggTopks: searchResp.Results.GetAggTopks(),
-				}
-				if len(searchResp.Results.Recalls) > 0 {
-					respBody[HTTPReturnRecalls] = searchResp.Results.Recalls
-				}
-				if proxy.Params.QueryNodeCfg.StorageUsageTrackingEnabled.GetAsBool() && isValid {
-					respBody[HTTPReturnScannedRemoteBytes] = scannedRemoteBytes
-					respBody[HTTPReturnScannedTotalBytes] = scannedTotalBytes
-					respBody[HTTPReturnCacheHitRatio] = cacheHitRatio
-				}
-				HTTPReturnStream(c, http.StatusOK, respBody)
-			}
-		} else if searchResp.Results.TopK == int64(0) {
-			HTTPReturn(c, http.StatusOK, gin.H{HTTPReturnCode: merr.Code(nil), HTTPReturnData: []interface{}{}, HTTPReturnCost: cost})
+		allowJS, _ := strconv.ParseBool(c.Request.Header.Get(HTTPHeaderAllowInt64))
+		response, stream := buildRESTSearchResponse(ctx, resp.(*milvuspb.SearchResults), allowJS, collSchema, vectorEncoding)
+		if stream {
+			HTTPReturnStream(c, http.StatusOK, response)
 		} else {
-			allowJS, _ := strconv.ParseBool(c.Request.Header.Get(HTTPHeaderAllowInt64))
-			outputData, err := buildQueryRespWithEncoding(0, searchResp.Results.OutputFields, searchResp.Results.FieldsData, searchResp.Results.Ids, searchResp.Results.Scores, allowJS, collSchema, vectorEncoding)
-			if err == nil {
-				err = setSearchElementOffsets(outputData, searchResp.Results.GetElementIndices())
-			}
-			if err != nil {
-				mlog.Warn(ctx, "high level restful api, fail to deal with search result", mlog.Any("result", searchResp.Results), mlog.Err(err))
-				HTTPReturn(c, http.StatusOK, gin.H{
-					HTTPReturnCode:    merr.Code(merr.ErrInvalidSearchResult),
-					HTTPReturnMessage: merr.ErrInvalidSearchResult.Error() + ", error: " + err.Error(),
-				})
-			} else {
-				if len(searchResp.Results.Recalls) > 0 {
-					if proxy.Params.QueryNodeCfg.StorageUsageTrackingEnabled.GetAsBool() && isValid {
-						HTTPReturnStream(c, http.StatusOK, gin.H{
-							HTTPReturnCode:               merr.Code(nil),
-							HTTPReturnData:               outputData,
-							HTTPReturnCost:               cost,
-							HTTPReturnRecalls:            searchResp.Results.Recalls,
-							HTTPReturnTopks:              searchResp.Results.Topks,
-							HTTPReturnScannedRemoteBytes: scannedRemoteBytes,
-							HTTPReturnScannedTotalBytes:  scannedTotalBytes,
-							HTTPReturnCacheHitRatio:      cacheHitRatio,
-						})
-					} else {
-						HTTPReturnStream(c, http.StatusOK, gin.H{
-							HTTPReturnCode:    merr.Code(nil),
-							HTTPReturnData:    outputData,
-							HTTPReturnCost:    cost,
-							HTTPReturnRecalls: searchResp.Results.Recalls,
-							HTTPReturnTopks:   searchResp.Results.Topks,
-						})
-					}
-				} else {
-					if proxy.Params.QueryNodeCfg.StorageUsageTrackingEnabled.GetAsBool() && isValid {
-						HTTPReturnStream(c, http.StatusOK, gin.H{
-							HTTPReturnCode:               merr.Code(nil),
-							HTTPReturnData:               outputData,
-							HTTPReturnCost:               cost,
-							HTTPReturnTopks:              searchResp.Results.Topks,
-							HTTPReturnScannedRemoteBytes: scannedRemoteBytes,
-							HTTPReturnScannedTotalBytes:  scannedTotalBytes,
-							HTTPReturnCacheHitRatio:      cacheHitRatio,
-						})
-					} else {
-						HTTPReturnStream(c, http.StatusOK, gin.H{
-							HTTPReturnCode:  merr.Code(nil),
-							HTTPReturnData:  outputData,
-							HTTPReturnCost:  cost,
-							HTTPReturnTopks: searchResp.Results.Topks,
-						})
-					}
-				}
-			}
+			HTTPReturn(c, http.StatusOK, response)
 		}
 	}
 	return resp, err
+}
+
+func buildRESTSearchResponse(ctx context.Context, response *milvuspb.SearchResults, allowJS bool, collSchema *schemapb.CollectionSchema, vectorEncoding floatVectorEncoding) (gin.H, bool) {
+	result := response.GetResults()
+	if result == nil {
+		err := merr.WrapErrServiceInternalMsg("Search returned no result data")
+		return gin.H{
+			HTTPReturnCode:    merr.Code(merr.ErrInvalidSearchResult),
+			HTTPReturnMessage: merr.ErrInvalidSearchResult.Error() + ", error: " + err.Error(),
+		}, false
+	}
+
+	cost := proxy.GetCostValue(response.GetStatus())
+	aggregated := hasSearchAggregationResult(result)
+	if !aggregated && result.GetTopK() == 0 {
+		return gin.H{HTTPReturnCode: merr.Code(nil), HTTPReturnData: []any{}, HTTPReturnCost: cost}, false
+	}
+
+	var output any
+	var err error
+	body := gin.H{HTTPReturnCode: merr.Code(nil), HTTPReturnCost: cost}
+	if aggregated {
+		output, err = buildSearchAggregationResp(result, allowJS, collSchema)
+		body[HTTPReturnAggTopks] = result.GetAggTopks()
+	} else {
+		rows, buildErr := buildQueryRespWithEncoding(0, result.OutputFields, result.FieldsData, result.Ids, result.Scores, allowJS, collSchema, vectorEncoding)
+		err = buildErr
+		if err == nil {
+			err = setSearchElementOffsets(rows, result.GetElementIndices())
+		}
+		output = rows
+		body[HTTPReturnTopks] = result.GetTopks()
+	}
+	if err != nil {
+		mlog.RatedWarn(ctx, 1, "high level restful api, fail to deal with search result",
+			mlog.Int64("nq", result.GetNumQueries()),
+			mlog.Int64("topK", result.GetTopK()),
+			mlog.Int("fieldCount", len(result.GetFieldsData())),
+			mlog.Err(err))
+		return gin.H{
+			HTTPReturnCode:    merr.Code(merr.ErrInvalidSearchResult),
+			HTTPReturnMessage: merr.ErrInvalidSearchResult.Error() + ", error: " + err.Error(),
+		}, false
+	}
+
+	body[HTTPReturnData] = output
+	if len(result.GetRecalls()) > 0 {
+		body[HTTPReturnRecalls] = result.GetRecalls()
+	}
+	if proxy.Params.QueryNodeCfg.StorageUsageTrackingEnabled.GetAsBool() {
+		if remote, total, ratio, valid := proxy.GetStorageCost(response.GetStatus()); valid {
+			body[HTTPReturnScannedRemoteBytes] = remote
+			body[HTTPReturnScannedTotalBytes] = total
+			body[HTTPReturnCacheHitRatio] = ratio
+		}
+	}
+	return body, true
 }
 
 func (h *HandlersV2) advancedSearch(ctx context.Context, c *gin.Context, anyReq any, dbName string) (interface{}, error) {
@@ -2516,10 +2551,17 @@ func (h *HandlersV2) advancedSearch(ctx context.Context, c *gin.Context, anyReq 
 		}
 	}
 
+	ctx, err = h.authorizeRequest(ctx, c, req, h.checkAuth, false)
+	if err != nil {
+		return nil, err
+	}
 	collSchema, err := h.GetCollectionSchema(ctx, c, dbName, httpReq.CollectionName)
 	if err != nil {
 		// has already throw http in GetCollectionSchema if fails to get schema
 		return nil, err
+	}
+	if err := validateSearchVectorField(collSchema, httpReq.CollectionName); err != nil {
+		return nil, abortRESTSearchError(c, err)
 	}
 	body, _ := c.Get(gin.BodyBytesKey)
 	searchArray := gjson.Get(string(body.([]byte)), "search").Array()
@@ -2836,10 +2878,11 @@ func (h *HandlersV2) createCollection(ctx context.Context, c *gin.Context, anyRe
 		if enStr, ok := httpReq.Params["enableDynamicField"]; ok {
 			enableDynamic, err = strconv.ParseBool(fmt.Sprintf("%v", enStr))
 			if err != nil {
+				err = merr.WrapErrParameterInvalidErr(err, "the value for enableDynamicField must be a boolean")
 				mlog.Warn(ctx, "high level restful api, parse enableDynamicField fail", mlog.Err(err), requestLogField)
 				HTTPAbortReturn(c, http.StatusOK, gin.H{
 					HTTPReturnCode:    merr.Code(err),
-					HTTPReturnMessage: "parse enableDynamicField fail, err:" + err.Error(),
+					HTTPReturnMessage: err.Error(),
 				})
 				return nil, err
 			}
@@ -3114,6 +3157,7 @@ func (h *HandlersV2) createCollection(ctx context.Context, c *gin.Context, anyRe
 	if err != nil {
 		return resp, err
 	}
+	var indexHints []string
 	if len(httpReq.Schema.Fields) == 0 {
 		createIndexReq := &milvuspb.CreateIndexRequest{
 			DbName:         dbName,
@@ -3127,6 +3171,9 @@ func (h *HandlersV2) createCollection(ctx context.Context, c *gin.Context, anyRe
 		})
 		if err != nil {
 			return statusResponse, err
+		}
+		if status, ok := statusResponse.(*commonpb.Status); ok && status.GetReason() != "" {
+			indexHints = append(indexHints, fmt.Sprintf("field %q, index %q: %s", createIndexReq.FieldName, createIndexReq.IndexName, status.GetReason()))
 		}
 	} else {
 		if len(httpReq.IndexParams) == 0 {
@@ -3164,6 +3211,9 @@ func (h *HandlersV2) createCollection(ctx context.Context, c *gin.Context, anyRe
 			if err != nil {
 				return statusResponse, err
 			}
+			if status, ok := statusResponse.(*commonpb.Status); ok && status.GetReason() != "" {
+				indexHints = append(indexHints, fmt.Sprintf("field %q, index %q: %s", indexParam.FieldName, indexParam.IndexName, status.GetReason()))
+			}
 		}
 	}
 	loadReq := &milvuspb.LoadCollectionRequest{
@@ -3174,7 +3224,11 @@ func (h *HandlersV2) createCollection(ctx context.Context, c *gin.Context, anyRe
 		return h.proxy.LoadCollection(ctx, req.(*milvuspb.LoadCollectionRequest))
 	})
 	if err == nil {
-		HTTPReturn(c, http.StatusOK, wrapperReturnDefault())
+		response := wrapperReturnDefault()
+		if len(indexHints) > 0 {
+			response[HTTPReturnMessage] = strings.Join(indexHints, "; ")
+		}
+		HTTPReturn(c, http.StatusOK, response)
 	}
 	return statusResponse, err
 }
@@ -3859,6 +3913,7 @@ func (h *HandlersV2) describeIndex(ctx context.Context, c *gin.Context, anyReq a
 
 func (h *HandlersV2) createIndex(ctx context.Context, c *gin.Context, anyReq any, dbName string) (interface{}, error) {
 	httpReq := anyReq.(*IndexParamReq)
+	var indexHints []string
 	for _, indexParam := range httpReq.IndexParams {
 		req := &milvuspb.CreateIndexRequest{
 			DbName:         dbName,
@@ -3888,8 +3943,15 @@ func (h *HandlersV2) createIndex(ctx context.Context, c *gin.Context, anyReq any
 		if err != nil {
 			return resp, err
 		}
+		if status, ok := resp.(*commonpb.Status); ok && status.GetReason() != "" {
+			indexHints = append(indexHints, fmt.Sprintf("field %q, index %q: %s", indexParam.FieldName, indexParam.IndexName, status.GetReason()))
+		}
 	}
-	HTTPReturn(c, http.StatusOK, wrapperReturnDefault())
+	response := wrapperReturnDefault()
+	if len(indexHints) > 0 {
+		response[HTTPReturnMessage] = strings.Join(indexHints, "; ")
+	}
+	HTTPReturn(c, http.StatusOK, response)
 	return httpReq.IndexParams, nil
 }
 
@@ -4133,10 +4195,17 @@ func (h *HandlersV2) createImportJob(ctx context.Context, c *gin.Context, anyReq
 
 func (h *HandlersV2) getImportJobProcess(ctx context.Context, c *gin.Context, anyReq any, dbName string) (interface{}, error) {
 	jobIDGetter := anyReq.(JobIDGetter)
-	response, err := h.getImportProgress(ctx, c, dbName, jobIDGetter.GetJobID())
+	req := &internalpb.GetImportProgressRequest{DbName: dbName, JobID: jobIDGetter.GetJobID()}
+	c.Set(ContextRequest, req)
+
+	resp, err := h.wrapperProxy(ctx, c, req, false, true, "/milvus.proto.milvus.MilvusService/GetImportProgress", func(reqCtx context.Context, req any) (interface{}, error) {
+		return h.proxy.GetImportProgress(reqCtx, req.(*internalpb.GetImportProgressRequest))
+	})
 	if err != nil {
-		return response, err
+		writeImportJobError(c, err)
+		return nil, err
 	}
+	response := resp.(*internalpb.GetImportProgressResponse)
 
 	returnData := make(map[string]interface{})
 	returnData["jobId"] = jobIDGetter.GetJobID()
@@ -4175,35 +4244,12 @@ func (h *HandlersV2) getImportJobProcess(ctx context.Context, c *gin.Context, an
 	return response, nil
 }
 
-func (h *HandlersV2) getImportProgress(ctx context.Context, c *gin.Context, dbName string, jobID string) (*internalpb.GetImportProgressResponse, error) {
-	req := &internalpb.GetImportProgressRequest{
-		DbName: dbName,
-		JobID:  jobID,
+func writeImportJobError(c *gin.Context, err error) {
+	httpStatus := http.StatusOK
+	if errors.Is(err, merr.ErrPrivilegeNotPermitted) {
+		httpStatus = http.StatusForbidden
 	}
-	c.Set(ContextRequest, req)
-
-	resp, err := h.wrapperProxy(ctx, c, req, false, true, "/milvus.proto.milvus.MilvusService/GetImportProgress", func(reqCtx context.Context, req any) (interface{}, error) {
-		return h.proxy.GetImportProgress(reqCtx, req.(*internalpb.GetImportProgressRequest))
-	})
-	if err != nil {
-		httpStatus := http.StatusOK
-		if errors.Is(err, merr.ErrPrivilegeNotPermitted) {
-			httpStatus = http.StatusForbidden
-		}
-		HTTPAbortReturn(c, httpStatus, gin.H{HTTPReturnCode: merr.Code(err), HTTPReturnMessage: err.Error()})
-		return nil, err
-	}
-	return resp.(*internalpb.GetImportProgressResponse), nil
-}
-
-func (h *HandlersV2) checkImportJobAuth(ctx context.Context, c *gin.Context, dbName string, jobID string) error {
-	if !h.checkAuth {
-		return nil
-	}
-
-	// Proxy checks Import on the job's actual resource before returning progress.
-	_, err := h.getImportProgress(ctx, c, dbName, jobID)
-	return err
+	HTTPAbortReturn(c, httpStatus, gin.H{HTTPReturnCode: merr.Code(err), HTTPReturnMessage: err.Error()})
 }
 
 func (h *HandlersV2) restoreExternalSnapshot(ctx context.Context, c *gin.Context, anyReq any, dbName string) (interface{}, error) {
@@ -4386,7 +4432,7 @@ func (h *HandlersV2) refreshExternalCollection(ctx context.Context, c *gin.Conte
 	return resp, err
 }
 
-func (h *HandlersV2) commitImportJob(ctx context.Context, c *gin.Context, anyReq any, dbName string) (interface{}, error) {
+func (h *HandlersV2) commitImportJob(ctx context.Context, c *gin.Context, anyReq any, _ string) (interface{}, error) {
 	jobIDGetter := anyReq.(JobIDGetter)
 	jobID, err := strconv.ParseInt(jobIDGetter.GetJobID(), 10, 64)
 	if err != nil {
@@ -4394,10 +4440,6 @@ func (h *HandlersV2) commitImportJob(ctx context.Context, c *gin.Context, anyReq
 		HTTPAbortReturn(c, http.StatusOK, gin.H{HTTPReturnCode: merr.Code(paramErr), HTTPReturnMessage: paramErr.Error()})
 		return nil, paramErr
 	}
-	if err := h.checkImportJobAuth(ctx, c, dbName, jobIDGetter.GetJobID()); err != nil {
-		return nil, err
-	}
-	ctx = c.Request.Context()
 	req := &datapb.CommitImportRequest{
 		Base:  commonpbutil.NewMsgBase(),
 		JobId: jobID,
@@ -4405,15 +4447,17 @@ func (h *HandlersV2) commitImportJob(ctx context.Context, c *gin.Context, anyReq
 	c.Set(ContextRequest, req)
 	// Internal DataCoord-only RPC; not exposed on MilvusService. Use the real
 	// proto package in the trace/metric label so it reflects the actual method.
-	resp, err := h.wrapperProxy(ctx, c, req, false, false,
+	resp, err := h.wrapperProxy(ctx, c, req, false, true,
 		"/milvus.proto.data.DataCoord/CommitImport",
 		func(reqCtx context.Context, req any) (interface{}, error) {
 			return h.proxy.CommitImport(reqCtx, req.(*datapb.CommitImportRequest))
 		})
-	if err == nil {
-		HTTPReturn(c, http.StatusOK, gin.H{HTTPReturnCode: merr.Code(nil), HTTPReturnData: gin.H{}})
+	if err != nil {
+		writeImportJobError(c, err)
+		return resp, err
 	}
-	return resp, err
+	HTTPReturn(c, http.StatusOK, gin.H{HTTPReturnCode: merr.Code(nil), HTTPReturnData: gin.H{}})
+	return resp, nil
 }
 
 func (h *HandlersV2) getRefreshExternalCollectionProgress(ctx context.Context, c *gin.Context, anyReq any, dbName string) (interface{}, error) {
@@ -4433,7 +4477,7 @@ func (h *HandlersV2) getRefreshExternalCollectionProgress(ctx context.Context, c
 	return resp, err
 }
 
-func (h *HandlersV2) abortImportJob(ctx context.Context, c *gin.Context, anyReq any, dbName string) (interface{}, error) {
+func (h *HandlersV2) abortImportJob(ctx context.Context, c *gin.Context, anyReq any, _ string) (interface{}, error) {
 	jobIDGetter := anyReq.(JobIDGetter)
 	jobID, err := strconv.ParseInt(jobIDGetter.GetJobID(), 10, 64)
 	if err != nil {
@@ -4441,25 +4485,23 @@ func (h *HandlersV2) abortImportJob(ctx context.Context, c *gin.Context, anyReq 
 		HTTPAbortReturn(c, http.StatusOK, gin.H{HTTPReturnCode: merr.Code(paramErr), HTTPReturnMessage: paramErr.Error()})
 		return nil, paramErr
 	}
-	if err := h.checkImportJobAuth(ctx, c, dbName, jobIDGetter.GetJobID()); err != nil {
-		return nil, err
-	}
-	ctx = c.Request.Context()
 	req := &datapb.AbortImportRequest{
 		Base:  commonpbutil.NewMsgBase(),
 		JobId: jobID,
 	}
 	c.Set(ContextRequest, req)
 	// Internal DataCoord-only RPC; not exposed on MilvusService.
-	resp, err := h.wrapperProxy(ctx, c, req, false, false,
+	resp, err := h.wrapperProxy(ctx, c, req, false, true,
 		"/milvus.proto.data.DataCoord/AbortImport",
 		func(reqCtx context.Context, req any) (interface{}, error) {
 			return h.proxy.AbortImport(reqCtx, req.(*datapb.AbortImportRequest))
 		})
-	if err == nil {
-		HTTPReturn(c, http.StatusOK, gin.H{HTTPReturnCode: merr.Code(nil), HTTPReturnData: gin.H{}})
+	if err != nil {
+		writeImportJobError(c, err)
+		return resp, err
 	}
-	return resp, err
+	HTTPReturn(c, http.StatusOK, gin.H{HTTPReturnCode: merr.Code(nil), HTTPReturnData: gin.H{}})
+	return resp, nil
 }
 
 func (h *HandlersV2) listRefreshExternalCollectionJobs(ctx context.Context, c *gin.Context, anyReq any, dbName string) (interface{}, error) {

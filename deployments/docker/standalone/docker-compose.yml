@@ -1,6 +1,6 @@
 version: '3.5'
 
-x-milvus-image: &milvus-image milvusdb/milvus:v3.0.6
+x-milvus-image: &milvus-image milvusdb/milvus:v3.0.8
 
 services:
   # Remove the .milvus-volume-owner-* marker after restoring files owned by a
@@ -72,6 +72,7 @@ services:
       MINIO_REGION: us-east-1
       ETCD_ENDPOINTS: etcd:2379
       MINIO_ADDRESS: minio:9000
+      MQ_TYPE: woodpecker
     volumes:
       - ${DOCKER_VOLUME_DIRECTORY:-.}/volumes/milvus:/var/lib/milvus
     healthcheck:

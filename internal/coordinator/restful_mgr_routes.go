@@ -24,6 +24,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/util/commonpbutil"
+	"github.com/milvus-io/milvus/pkg/v3/util/crypto"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
@@ -1324,6 +1325,8 @@ func (s *mixCoordImpl) HandleAlterConfig(writer http.ResponseWriter, request *ht
 	seen := make(map[string]struct{}, len(requestBody.Configs))
 	configsToUpdate := make(map[string]string)
 	keysToDelete := make([]string, 0)
+	passwordHashAlgorithmKey := paramtable.Get().CommonCfg.PasswordHashAlgorithm.Key
+	normalizedPasswordHashAlgorithmKey := pkgconfig.FormatKey(passwordHashAlgorithmKey)
 
 	for _, config := range requestBody.Configs {
 		if config.Key == "" {
@@ -1359,6 +1362,10 @@ func (s *mixCoordImpl) HandleAlterConfig(writer http.ResponseWriter, request *ht
 			writeJSONError(writer, "credentialBrokerAllowedEndpoints cannot be modified through this endpoint; set it in the configuration file and restart", http.StatusBadRequest)
 			return
 		}
+		if normalizedKey == pkgconfig.FormatKey(paramtable.Get().CommonCfg.AllowExternalTableServerIdentity.Key) {
+			writeJSONError(writer, "allowExternalTableServerIdentity cannot be modified through this endpoint; set it in the configuration file and restart", http.StatusBadRequest)
+			return
+		}
 
 		// The management-plane auth gate is not settable here. This endpoint is
 		// itself behind that gate, so allowing it would mean: while the gate is
@@ -1379,11 +1386,18 @@ func (s *mixCoordImpl) HandleAlterConfig(writer http.ResponseWriter, request *ht
 			return
 		}
 
-		if config.Value != nil {
-			configsToUpdate[config.Key] = *config.Value
-		} else {
+		if config.Value == nil {
 			keysToDelete = append(keysToDelete, config.Key)
+			continue
 		}
+		value := *config.Value
+		if normalizedKey == normalizedPasswordHashAlgorithmKey && value != crypto.PasswordHashBcrypt && value != crypto.PasswordHashPBKDF2SHA512 {
+			err := merr.WrapErrParameterInvalidMsg("%s must be %q or %q", passwordHashAlgorithmKey,
+				crypto.PasswordHashBcrypt, crypto.PasswordHashPBKDF2SHA512)
+			writeJSONError(writer, err.Error(), http.StatusBadRequest)
+			return
+		}
+		configsToUpdate[config.Key] = value
 	}
 
 	// Get EtcdSource to save the configuration

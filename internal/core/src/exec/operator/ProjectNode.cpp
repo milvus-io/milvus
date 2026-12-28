@@ -46,8 +46,8 @@ SelectOffsets(const TargetBitmapView& raw_data_view,
               QueryContext* query_context,
               const segcore::SegmentInternalInterface* segment) {
     if (!query_context->bitset_is_element_level()) {
-        auto result_pair =
-            segment->find_first_n(segcore::Unlimited, raw_data_view);
+        auto result_pair = segment->find_first_n(
+            segcore::Unlimited, raw_data_view, query_context->get_op_context());
         return {std::move(result_pair.first), {}};
     }
 
@@ -59,7 +59,8 @@ SelectOffsets(const TargetBitmapView& raw_data_view,
         segment->find_first_n_element(segcore::Unlimited,
                                       raw_data_view,
                                       struct_element_offsets.get(),
-                                      std::nullopt);
+                                      std::nullopt,
+                                      query_context->get_op_context());
 
     size_t selected_count = 0;
     for (const auto& element_indices : element_indices_by_doc) {
@@ -192,25 +193,16 @@ PhyProjectNode::GetOutput() {
             continue;
         }
 
-        if (!segment_->is_field_exist(field_id)) {
-            auto field_data =
-                InitScalarFieldDataWithLength(column_type, selected_count);
-            auto valid_map = TargetBitmap(selected_count, false);
-            auto col = std::make_shared<ColumnVector>(
-                std::move(field_data), std::move(valid_map), selected_count);
-            column_vectors.emplace_back(std::move(col));
-            continue;
-        }
-
         TargetBitmap valid_map(selected_count);
-        auto field_data = bulk_script_field_data(op_context_,
-                                                 field_id,
-                                                 column_type,
-                                                 selected_offsets.data(),
-                                                 selected_count,
-                                                 segment_,
-                                                 valid_map,
-                                                 true);
+        auto field_data =
+            bulk_script_field_data(op_context_,
+                                   field_id,
+                                   column_type,
+                                   selected_offsets.data(),
+                                   selected_count,
+                                   segment_,
+                                   valid_map,
+                                   query_context_->get_read_snapshot());
         auto null_count = selected_count - valid_map.count();
         auto column_vector = std::make_shared<ColumnVector>(
             std::move(field_data), std::move(valid_map), null_count);

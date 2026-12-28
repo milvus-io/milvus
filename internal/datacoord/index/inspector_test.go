@@ -183,12 +183,13 @@ func TestIndexInspector_ReloadFromMeta(t *testing.T) {
 	mt.Segments.SetSegment(seg1.ID, seg1)
 
 	segIndex1 := &model.SegmentIndex{
-		SegmentID:  seg1.ID,
-		IndexID:    3,
-		BuildID:    4,
-		IndexState: commonpb.IndexState_Unissued,
+		CollectionID: seg1.CollectionID,
+		SegmentID:    seg1.ID,
+		IndexID:      3,
+		BuildID:      4,
+		IndexState:   commonpb.IndexState_Unissued,
 	}
-	im.AddSegmentIndex(ctx, segIndex1)
+	assert.NoError(t, im.AddSegmentIndex(ctx, segIndex1))
 
 	im.Indexes[2] = map[UniqueID]*model.Index{
 		3: {
@@ -492,6 +493,8 @@ func TestIndexInspector_FunctionOutputSchemaVersionGate(t *testing.T) {
 	paramtable.Init()
 	paramtable.Get().Save(paramtable.Get().DataCoordCfg.EnableSortCompaction.Key, "false")
 	defer paramtable.Get().Reset(paramtable.Get().DataCoordCfg.EnableSortCompaction.Key)
+	paramtable.Get().Save(paramtable.Get().DataCoordCfg.BumpSchemaVersionCompactionEnabled.Key, "false")
+	defer paramtable.Get().Reset(paramtable.Get().DataCoordCfg.BumpSchemaVersionCompactionEnabled.Key)
 
 	ctx := context.Background()
 	notifyChan := make(chan int64, 1)
@@ -525,8 +528,9 @@ func TestIndexInspector_FunctionOutputSchemaVersionGate(t *testing.T) {
 			Fields: []*schemapb.FieldSchema{
 				{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64},
 				{FieldID: 101, Name: "text", DataType: schemapb.DataType_VarChar},
-				{FieldID: 102, Name: "sparse", DataType: schemapb.DataType_SparseFloatVector},
-				{FieldID: 103, Name: "new_vector", DataType: schemapb.DataType_FloatVector},
+				{FieldID: 102, Name: "sparse", DataType: schemapb.DataType_SparseFloatVector, IsFunctionOutput: true},
+				{FieldID: 103, Name: "new_vector", DataType: schemapb.DataType_FloatVector, Nullable: true},
+				{FieldID: 105, Name: "evo_tag", DataType: schemapb.DataType_VarChar, Nullable: true},
 			},
 			Functions: []*schemapb.FunctionSchema{
 				{Name: "bm25_fn", OutputFieldIds: []int64{102}},
@@ -584,33 +588,61 @@ func TestIndexInspector_FunctionOutputSchemaVersionGate(t *testing.T) {
 		assert.Contains(t, im.GetSegmentIndexes(collID, segment.GetID()), UniqueID(7))
 	})
 
-	// A segment behind the collection schema version defers every index,
-	// including non-function fields.
-	t.Run("skip whole segment when schema behind", func(t *testing.T) {
-		collInfo.Schema.Version = 5
-		defer func() { collInfo.Schema.Version = 0 }()
-		im.Indexes[collID] = map[UniqueID]*model.Index{
-			8: {CollectionID: collID, FieldID: 101, IndexID: 8, IndexName: "text_idx"},
-			9: {CollectionID: collID, FieldID: 102, IndexID: 9, IndexName: "bm25_idx"},
-		}
-		segment := &meta.SegmentInfo{
-			SegmentInfo: &datapb.SegmentInfo{
-				ID:             4,
-				CollectionID:   collID,
-				State:          commonpb.SegmentState_Flushed,
-				IsSorted:       true,
-				StorageVersion: storage.StorageV3,
-				SchemaVersion:  3,
-			},
-		}
-		m.Segments.SetSegment(segment.GetID(), segment)
+	for _, tc := range []struct {
+		name           string
+		storageVersion int64
+	}{
+		{name: "StorageV2", storageVersion: storage.StorageV2},
+		{name: "recovered StorageV3", storageVersion: storage.StorageV3},
+	} {
+		t.Run("build non function output indexes when schema behind/"+tc.name, func(t *testing.T) {
+			collInfo.Schema.Version = 2
+			defer func() { collInfo.Schema.Version = 0 }()
+			im.Indexes[collID] = map[UniqueID]*model.Index{
+				8:  {CollectionID: collID, FieldID: 101, IndexID: 8, IndexName: "text_idx"},
+				9:  {CollectionID: collID, FieldID: 102, IndexID: 9, IndexName: "bm25_idx"},
+				15: {CollectionID: collID, FieldID: 105, IndexID: 15, IndexName: "evo_tag_idx"},
+				16: {CollectionID: collID, FieldID: 103, IndexID: 16, IndexName: "new_vector_idx"},
+			}
+			segment := &meta.SegmentInfo{
+				SegmentInfo: &datapb.SegmentInfo{
+					ID:             20 + tc.storageVersion,
+					CollectionID:   collID,
+					NumOfRows:      6000,
+					State:          commonpb.SegmentState_Flushed,
+					IsSorted:       true,
+					StorageVersion: tc.storageVersion,
+					SchemaVersion:  0,
+				},
+			}
+			if tc.storageVersion == storage.StorageV2 {
+				segment.Binlogs = []*datapb.FieldBinlog{
+					{FieldID: 0, ChildFields: []int64{100, 101, 102}},
+				}
+			} else {
+				// Recovered V3 segments keep their data in the manifest, not Binlogs.
+				// This fixture verifies scheduling only; it does not read a V3 manifest.
+				segment.ManifestPath = "manifest"
+			}
+			m.Segments.SetSegment(segment.GetID(), segment)
 
-		err := inspector.createIndexesForSegment(ctx, segment)
-		assert.NoError(t, err)
-		segIndexes := im.GetSegmentIndexes(collID, segment.GetID())
-		assert.NotContains(t, segIndexes, UniqueID(8))
-		assert.NotContains(t, segIndexes, UniqueID(9))
-	})
+			buildID := 12360 + tc.storageVersion*10
+			alloc.EXPECT().AllocID(mock.Anything).RunAndReturn(func(context.Context) (int64, error) {
+				buildID++
+				return buildID, nil
+			}).Times(3)
+			catalog.EXPECT().CreateSegmentIndex(mock.Anything, mock.Anything).Return(nil).Times(3)
+			scheduler.EXPECT().Enqueue(mock.Anything).Return().Times(3)
+
+			err := inspector.createIndexesForSegment(ctx, segment)
+			assert.NoError(t, err)
+			segIndexes := im.GetSegmentIndexes(collID, segment.GetID())
+			assert.Contains(t, segIndexes, UniqueID(8))
+			assert.Contains(t, segIndexes, UniqueID(15))
+			assert.Contains(t, segIndexes, UniqueID(16))
+			assert.NotContains(t, segIndexes, UniqueID(9))
+		})
+	}
 
 	t.Run("defer index build when schema is unresolvable", func(t *testing.T) {
 		unresolvableCollID := int64(11)

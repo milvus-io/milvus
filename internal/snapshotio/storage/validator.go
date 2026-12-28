@@ -23,6 +23,7 @@ import (
 
 	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 	"github.com/milvus-io/milvus/pkg/v3/util/externalspec"
+	"github.com/milvus-io/milvus/pkg/v3/util/externalspec/specutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
@@ -66,7 +67,7 @@ func parseSnapshotForeignURI(direction Direction, foreignURI string) (bucket, ro
 	}
 	parsedURI, err := url.Parse(foreignURI)
 	if err != nil {
-		return "", "", "", "", merr.WrapErrParameterInvalidMsg("invalid foreign_uri: %s", err.Error())
+		return "", "", "", "", merr.WrapErrParameterInvalidMsg("invalid foreign_uri")
 	}
 	if direction == DirectionRestore && (parsedURI.Scheme == "" || parsedURI.Host == "") {
 		return "", "", "", "", merr.WrapErrParameterInvalidMsg(
@@ -201,8 +202,7 @@ func applySnapshotExternalSpecToConfig(
 	if uriIdentity.azureAccount != "" && accessKeyID != "" &&
 		!strings.EqualFold(uriIdentity.azureAccount, accessKeyID) {
 		return false, "", merr.WrapErrParameterInvalidMsg(
-			"external_spec Azure account %q does not match snapshot URI account %q",
-			accessKeyID,
+			"external_spec Azure account does not match snapshot URI account %q",
 			uriIdentity.azureAccount,
 		)
 	}
@@ -364,6 +364,12 @@ func parseSnapshotExternalSpec(externalSpec string) (*externalspec.ExternalSpec,
 	}
 	if len(snapshotOnly) == 0 {
 		return externalspec.ParseExternalSpec(externalSpec)
+	}
+	// The decode above merged keys that set the same field, so
+	// ParseExternalSpec would not see them in the re-encoded spec. Check the
+	// spec as written.
+	if err := specutil.CheckSpecKeys(externalSpec); err != nil {
+		return nil, merr.Wrap(err, "parse external spec")
 	}
 	sanitizedSpec, err := json.Marshal(snapshotSpec)
 	if err != nil {

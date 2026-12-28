@@ -87,7 +87,8 @@ func TestTaskResource_IndexVarCharColumnGroup(t *testing.T) {
 		{GroupId: 0, FieldIds: []int64{101, 102}, MemorySize: 1 << 30},
 	}}
 	// The shared group's vector bytes must not dominate this varchar build.
-	want := taskresource.Index(taskresource.BigFixtureRows*(64+4), false)
+	assert.EqualValues(t, taskresource.BigFixtureRows*68, taskresource.EstimateFieldSize(segment, taskresource.FixtureSchema(), 102))
+	want := taskresource.Index(taskresource.BigFixtureRows*68, false)
 	it := bigFixtureIndexTask(mt, im)
 	assert.Equal(t, want, it.GetTaskResource())
 	assert.Equal(t, want, it.GetTaskResource()) // Cached estimate keeps the same cap.
@@ -102,7 +103,23 @@ func TestTaskResource_IndexScalar(t *testing.T) {
 	idx.IndexParams = []*commonpb.KeyValuePair{{Key: "index_type", Value: "INVERTED"}}
 
 	it := newIndexBuildTask(&model.SegmentIndex{CollectionID: 1, PartitionID: 2, SegmentID: 3, IndexID: 4, BuildID: 5, NumRows: 1000}, 1, mt, im, nil, nil, nil)
-	assert.Equal(t, taskresource.Index(1000*64, false), it.GetTaskResource())
+	assert.Equal(t, taskresource.Index(taskresource.FixtureRows*68, false), it.GetTaskResource())
+}
+
+func TestTaskResource_ScalarSchemaCacheMiss(t *testing.T) {
+	paramtable.Init()
+	mt, im := fixtureIndexMeta(t, taskresource.NewFixtureMeta(false))
+	idx := im.Indexes[1][4]
+	idx.FieldID = 102
+	idx.IndexParams = []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: "INVERTED"}}
+	taskresource.DropFixtureSchema(mt)
+	it := newIndexBuildTask(&model.SegmentIndex{CollectionID: 1, SegmentID: 3, IndexID: 4}, 1, mt, im, nil, nil, nil)
+	assert.Equal(t, taskresource.Index(taskresource.FixtureSegmentSize, false), it.GetTaskResource())
+	schema := taskresource.FixtureSchema()
+	schema.Fields[2].DataType = schemapb.DataType_Int64
+	schema.Fields[2].TypeParams = nil
+	taskresource.PutFixtureSchema(mt, schema)
+	assert.Equal(t, taskresource.Index(taskresource.FixtureRows*8, false), it.GetTaskResource())
 }
 
 // TestTaskResource_IndexSchemaCacheMiss is the case that must never be cached:
@@ -302,14 +319,14 @@ func TestIndexCoordinatorCompletionDeadlineReachesCatalog(t *testing.T) {
 		}).Once()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
 	defer cancel()
-	it.CompleteOnCoordinator(ctx)
+	it.CompleteOnCoordinator(ctx, nil)
 	assert.Equal(t, taskcommon.Init, it.GetTaskState())
 	assert.Zero(t, it.GetTaskVersion())
 	persisted, ok := im.GetIndexJob(it.BuildID)
 	require.True(t, ok)
 	assert.Equal(t, commonpb.IndexState_Unissued, persisted.IndexState)
 	catalog.EXPECT().AlterSegmentIndexes(mock.Anything, mock.Anything).Return(nil).Once()
-	it.CompleteOnCoordinator(context.Background())
+	it.CompleteOnCoordinator(context.Background(), nil)
 	assert.Equal(t, taskcommon.Failed, it.GetTaskState())
 	assert.Zero(t, it.GetTaskVersion())
 	// Metadata removed between classification and persistence must stay absent.
@@ -338,7 +355,6 @@ func TestIndexCoordinatorClassificationUsesCachedMetadata(t *testing.T) {
 				im.SegmentBuildInfo.Add(segIndex)
 			case "nullable absent":
 				mt.GetCollection(1).Schema.Fields[1].Nullable = true
-				want = true
 			case "small":
 				segIndex.NumRows = 1
 				im.SegmentBuildInfo.Add(segIndex)
@@ -431,7 +447,7 @@ func TestIndexCoordinatorReclassificationNeedsWorker(t *testing.T) {
 			require.NoError(t, Params.Save(key, "10"))
 			lookup := mockey.Mock((*meta.NMockHandler).GetCollection).Return(collection, nil).Build()
 			defer lookup.UnPatch()
-			assert.Equal(t, globalTask.LocalNeedsWorker, it.CompleteOnCoordinator(context.Background()))
+			assert.Equal(t, globalTask.LocalNeedsWorker, it.CompleteOnCoordinator(context.Background(), nil))
 			assert.Equal(t, taskcommon.Init, it.GetTaskState())
 			assert.False(t, it.CanCompleteOnCoordinator(), "the new threshold requires worker placement")
 			assert.Zero(t, it.GetTaskVersion())

@@ -337,11 +337,11 @@ class TestMilvusClientStructArrayImportValidation(StructArrayTestBase):
                 storage.remove_object(minio_bucket, key)
 
     @pytest.mark.tags(CaseLabel.L2)
-    def test_external_struct_rejection_with_real_source_control(self, tmp_path, minio_host, minio_bucket):
+    def test_external_struct_requires_mapping_with_real_source_control(self, tmp_path, minio_host, minio_bucket):
         """
-        target: reject Struct fields on External Collections after validating real source access
+        target: reject unmapped Struct fields on External Collections after validating real source access
         method: refresh/query owned Parquet data, then Create an external Struct schema on that source
-        expected: ordinary control succeeds and Struct rejection is independent of storage/auth errors
+        expected: ordinary control succeeds and the unmapped Struct field is rejected
         """
         client = self._client()
         config = get_minio_config(minio_host=minio_host, minio_bucket=minio_bucket)
@@ -393,7 +393,10 @@ class TestMilvusClientStructArrayImportValidation(StructArrayTestBase):
             )
             request = Prepare.create_collection_request(bad_name, schema)
             status = client._get_connection()._stub.CreateCollection(request, timeout=30)
-            assert status.code == 1100 and "does not support struct fields" in status.reason, status
+            assert status.code == 1100, status
+            assert "struct field 'clips'" in status.reason and "must have external_field mapping" in status.reason, (
+                status
+            )
             assert not client.has_collection(bad_name)
             assert {r["id"] for r in client.query(good_name, filter="id >= 0", output_fields=["id"])} == {10, 20}
         finally:

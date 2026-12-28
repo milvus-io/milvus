@@ -40,7 +40,6 @@
 #include "index/IndexFactory.h"
 #include "index/IndexInfo.h"
 #include "index/InvertedIndexTantivy.h"
-#include "index/JsonFlatIndex.h"
 #include "index/ScalarIndex.h"
 #include "index/ScalarIndexSort.h"
 #include "index/StringIndexSort.h"
@@ -274,6 +273,8 @@ TYPED_TEST_P(TypedScalarIndexTest, Codec) {
         scalar_index->Build(nb, arr.data());
 
         auto create_index_result = index->UploadUnified({});
+        ASSERT_EQ(create_index_result->IsEncrypted(),
+                  std::optional<bool>(false));
         auto index_files = create_index_result->GetIndexFiles();
         auto copy_index =
             milvus::index::IndexFactory::GetInstance().CreateScalarIndex(
@@ -684,8 +685,6 @@ static_assert(
     HasRowCountIsNotNull<milvus::index::HybridScalarIndex<int64_t>>::value);
 static_assert(
     HasRowCountIsNotNull<milvus::index::InvertedIndexTantivy<int64_t>>::value);
-static_assert(HasRowCountIsNotNull<
-              milvus::index::JsonFlatIndexQueryExecutor<std::string>>::value);
 static_assert(
     HasRowCountIsNotNull<milvus::index::ScalarIndexSort<int64_t>>::value);
 static_assert(HasRowCountIsNotNull<milvus::index::StringIndexMarisa>::value);

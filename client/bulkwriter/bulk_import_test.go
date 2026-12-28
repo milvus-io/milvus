@@ -99,6 +99,31 @@ func (s *BulkImportSuite) TestBulkImportRLSOptions() {
 	}`, string(request))
 }
 
+func (s *BulkImportSuite) TestBulkImportCloudOptions() {
+	request, err := NewCloudBulkImportOptionV2("http://localhost", "hello_milvus", "api-key",
+		[][]string{{"s3://bucket/a.parquet"}, {"s3://bucket/b.parquet"}}, "in0x-1", "ak", "sk").
+		WithDbName("prod").
+		WithProjectDatabase("proj-1", "aws-us-west-2").
+		WithToken("short-lived-token").
+		WithVolumeSource("my_volume", []string{"parquet-folder/1.parquet"}, []string{"parquet-folder-2/"}).
+		GetRequest()
+
+	s.NoError(err)
+	s.JSONEq(`{
+		"collectionName": "hello_milvus",
+		"dbName": "prod",
+		"objectUrls": [["s3://bucket/a.parquet"], ["s3://bucket/b.parquet"]],
+		"clusterId": "in0x-1",
+		"accessKey": "ak",
+		"secretKey": "sk",
+		"projectId": "proj-1",
+		"regionId": "aws-us-west-2",
+		"token": "short-lived-token",
+		"volumeName": "my_volume",
+		"dataPaths": [["parquet-folder/1.parquet"], ["parquet-folder-2/"]]
+	}`, string(request))
+}
+
 func (s *BulkImportSuite) TestListImportJobs() {
 	s.Run("normal_case", func() {
 		svr := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {

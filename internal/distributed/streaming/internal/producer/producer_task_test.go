@@ -229,30 +229,23 @@ func TestProduceGuardCommitPartialUpdateSingleMessageUsesTxn(t *testing.T) {
 	require.Empty(t, marker)
 }
 
-func TestProduceGuardPartialUpdateTxnExpiredReturnsCASRetry(t *testing.T) {
+func TestProduceGuardPartialUpdateBeginErrors(t *testing.T) {
 	msg := createRealPartialUpdateInsertMessage(t, "test-v")
-	guard := &ProduceGuard{
-		producer: &ResumableProducer{opts: &ProducerOptions{PChannel: "p1"}},
-		msgs:     []message.MutableMessage{msg},
-	}
+	guard := &ProduceGuard{producer: &ResumableProducer{opts: &ProducerOptions{PChannel: "p1"}}}
+	for _, beginErr := range []*status.StreamingError{status.NewTransactionExpired("expired"), status.NewTransactionNotFound(42)} {
+		t.Run(beginErr.Code.String(), func(t *testing.T) {
+			begin := mockey.Mock((*ProduceGuard).beginTxn).Return(nil, beginErr).Build()
+			defer begin.UnPatch()
 
-	attempts := 0
-	m := mockey.Mock((*ProduceGuard).produceWithTxnOnce).To(
-		func(*ProduceGuard, context.Context, ...message.MutableMessage) (*types.AppendResult, error) {
-			attempts++
-			if attempts == 1 {
-				return nil, status.NewTransactionExpired("expired")
+			_, err := guard.produceTxn(context.Background(), msg)
+			if beginErr.IsTxnExpired() {
+				require.True(t, status.AsStreamingError(err).IsPartialUpdateRetryableCAS())
+			} else {
+				require.Same(t, beginErr, err)
 			}
-			return &types.AppendResult{}, nil
-		},
-	).Build()
-	defer m.UnPatch()
-
-	_, err := guard.produceTxn(context.Background(), msg)
-
-	require.Error(t, err)
-	require.True(t, status.AsStreamingError(err).IsPartialUpdateRetryableCAS())
-	require.Equal(t, 1, attempts)
+			require.Equal(t, 1, begin.Times())
+		})
+	}
 }
 
 func TestProduceGuardOrdinaryTxnExpiredReplaysWholeTransaction(t *testing.T) {

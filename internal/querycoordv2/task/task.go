@@ -125,10 +125,11 @@ type Task interface {
 }
 
 type baseTask struct {
-	// ctxMu guards rootCtx/ctx/stepCancel/armedStep, which are read
-	// concurrently by Context()/Cancel()/Fail() from the scheduler loop and
-	// the executor's per-action goroutines, and swapped on every call to
-	// ActivateDeadline.
+	// ctxMu is a leaf mutex guarding context/deadline fields (rootCtx, ctx,
+	// stepCancel, baseTimeout, timeout, armedStep, canceled) and serializing
+	// lifecycle transitions (SetStatus, StepUp, Cancel, Fail, Err) so that once
+	// a task leaves TaskStatusStarted, its status, step, and err are permanently
+	// frozen.
 	ctxMu sync.Mutex
 	// rootCtx/rootCancel are deadline-free (only canceled by Cancel/Fail/
 	// parent cancellation) and never replaced; every per-step deadline in ctx
@@ -139,16 +140,17 @@ type baseTask struct {
 	// ctx is the context task.Context() currently returns: rootCtx itself
 	// before the first ActivateDeadline call, or rootCtx wrapped in a fresh
 	// context.WithTimeout for the step ActivateDeadline was last called for.
-	ctx        context.Context
-	stepCancel context.CancelFunc
-	timeout    time.Duration
+	ctx         context.Context
+	stepCancel  context.CancelFunc
+	baseTimeout time.Duration
+	timeout     time.Duration
 	// armedStep is the step ActivateDeadline last armed a deadline for, or -1
 	// if never armed. Re-arming for the same step is a no-op so repeated
 	// dispatch attempts within one step don't reset the clock.
 	armedStep int
 
 	doneCh   chan struct{}
-	canceled *atomic.Bool
+	canceled bool
 
 	id           typeutil.UniqueID // Set by scheduler
 	collectionID typeutil.UniqueID
@@ -192,17 +194,17 @@ func newBaseTask(ctx context.Context, timeout time.Duration, source Source, coll
 		replica:      replica,
 		shard:        shard,
 
-		status:     atomic.NewString(TaskStatusStarted),
-		priority:   TaskPriorityNormal,
-		rootCtx:    rootCtx,
-		rootCancel: rootCancel,
-		ctx:        rootCtx,
-		armedStep:  -1,
-		timeout:    timeout,
-		doneCh:     make(chan struct{}),
-		canceled:   atomic.NewBool(false),
-		span:       span,
-		startTs:    startTs,
+		status:      atomic.NewString(TaskStatusStarted),
+		priority:    TaskPriorityNormal,
+		rootCtx:     rootCtx,
+		rootCancel:  rootCancel,
+		ctx:         rootCtx,
+		armedStep:   -1,
+		baseTimeout: timeout,
+		timeout:     timeout,
+		doneCh:      make(chan struct{}),
+		span:        span,
+		startTs:     startTs,
 	}
 }
 
@@ -224,19 +226,19 @@ func newBaseTask(ctx context.Context, timeout time.Duration, source Source, coll
 // isolating "wait for dist confirmation" from "RPC in flight" needs its own
 // design, in the same bucket as the no-backoff TODO below.
 //
-// TODO: this is still a flat wall-clock budget per step, on the assumption a
-// single action always finishes within its configured timeout
-// (segmentTaskTimeout defaults to 5min). A real operation that legitimately
-// runs longer never gets a chance to finish: the checker rebuilds it with the
-// same budget on every check tick, forever. See
-// SegmentChecker.createSegmentLoadTasks / ChannelChecker's equivalent.
+// The scheduler escalates task.timeout via the timeout ladder
+// (channelTaskRetryTimeout / segmentTaskRetryTimeout) when a prior attempt for
+// the same (replica, channel) or (replica, segment) ended on DeadlineExceeded,
+// and resets it once the load/grow step completes. Reduce steps always keep the
+// task's base timeout.
 func (task *baseTask) ActivateDeadline(step int) {
-	if task.timeout <= 0 {
-		return
-	}
 	task.ctxMu.Lock()
 	defer task.ctxMu.Unlock()
-	if task.canceled.Load() || task.armedStep == step {
+	stepTimeout := task.timeout
+	if step >= 0 && step < len(task.actions) && task.actions[step].Type() == ActionTypeReduce {
+		stepTimeout = task.baseTimeout
+	}
+	if stepTimeout <= 0 || task.canceled || task.armedStep == step {
 		return
 	}
 	if task.stepCancel != nil {
@@ -245,10 +247,27 @@ func (task *baseTask) ActivateDeadline(step int) {
 		// need to wait for that to happen.
 		task.stepCancel()
 	}
-	ctx, cancel := context.WithTimeout(task.rootCtx, task.timeout)
+	ctx, cancel := context.WithTimeout(task.rootCtx, stepTimeout)
 	task.ctx = ctx
 	task.stepCancel = cancel
 	task.armedStep = step
+}
+
+func (task *baseTask) Timeout() time.Duration {
+	task.ctxMu.Lock()
+	defer task.ctxMu.Unlock()
+	return task.timeout
+}
+
+// SetTimeout updates the per-step execution timeout before the first step's
+// deadline is armed. It is a no-op once ActivateDeadline has run.
+func (task *baseTask) SetTimeout(timeout time.Duration) {
+	task.ctxMu.Lock()
+	defer task.ctxMu.Unlock()
+	if task.armedStep != -1 {
+		return
+	}
+	task.timeout = timeout
 }
 
 func (task *baseTask) Context() context.Context {
@@ -296,6 +315,11 @@ func (task *baseTask) Status() Status {
 }
 
 func (task *baseTask) SetStatus(status Status) {
+	task.ctxMu.Lock()
+	defer task.ctxMu.Unlock()
+	if status == TaskStatusSucceeded && task.status.Load() != TaskStatusStarted {
+		return
+	}
 	task.status.Store(status)
 }
 
@@ -320,45 +344,48 @@ func (task *baseTask) GetTaskLatency() int64 {
 }
 
 func (task *baseTask) Err() error {
-	select {
-	case <-task.doneCh:
-		return task.err
-	default:
-		return nil
-	}
+	task.ctxMu.Lock()
+	defer task.ctxMu.Unlock()
+	return task.err
 }
 
 func (task *baseTask) Cancel(err error) {
-	if task.canceled.CompareAndSwap(false, true) {
-		task.ctxMu.Lock()
-		rootCancel := task.rootCancel
+	task.ctxMu.Lock()
+	if task.canceled {
 		task.ctxMu.Unlock()
-		rootCancel()
-		if task.Status() != TaskStatusSucceeded {
-			task.SetStatus(TaskStatusCanceled)
-		}
+		return
+	}
+	task.canceled = true
+	rootCancel := task.rootCancel
+	if task.status.Load() != TaskStatusSucceeded {
 		task.err = err
-		close(task.doneCh)
-		if task.span != nil {
-			task.span.End()
-		}
+		task.status.Store(TaskStatusCanceled)
+	}
+	task.ctxMu.Unlock()
+	rootCancel()
+	close(task.doneCh)
+	if task.span != nil {
+		task.span.End()
 	}
 }
 
 func (task *baseTask) Fail(err error) {
-	if task.canceled.CompareAndSwap(false, true) {
-		task.ctxMu.Lock()
-		rootCancel := task.rootCancel
+	task.ctxMu.Lock()
+	if task.canceled {
 		task.ctxMu.Unlock()
-		rootCancel()
-		if task.Status() != TaskStatusSucceeded {
-			task.SetStatus(TaskStatusFailed)
-		}
+		return
+	}
+	task.canceled = true
+	rootCancel := task.rootCancel
+	if task.status.Load() != TaskStatusSucceeded {
 		task.err = err
-		close(task.doneCh)
-		if task.span != nil {
-			task.span.End()
-		}
+		task.status.Store(TaskStatusFailed)
+	}
+	task.ctxMu.Unlock()
+	rootCancel()
+	close(task.doneCh)
+	if task.span != nil {
+		task.span.End()
 	}
 }
 
@@ -397,6 +424,11 @@ func (task *baseTask) Step() int {
 }
 
 func (task *baseTask) StepUp() int {
+	task.ctxMu.Lock()
+	defer task.ctxMu.Unlock()
+	if task.status.Load() != TaskStatusStarted {
+		return int(task.step.Load())
+	}
 	return int(task.step.Inc())
 }
 
@@ -449,7 +481,7 @@ type SegmentTask struct {
 	segmentID    typeutil.UniqueID
 	loadPriority commonpb.LoadPriority
 	// for balance segment task, expected load and release execution on the same shard leader
-	shardLeaderID int64
+	shardLeaderID atomic.Int64
 }
 
 // NewSegmentTask creates a SegmentTask with actions,
@@ -484,12 +516,13 @@ func NewSegmentTask(ctx context.Context,
 
 	base := newBaseTask(ctx, timeout, source, collectionID, replica, shard, fmt.Sprintf("SegmentTask-%s-%d", actions[0].Type().String(), segmentID))
 	base.actions = actions
-	return &SegmentTask{
-		baseTask:      base,
-		segmentID:     segmentID,
-		loadPriority:  loadPriority,
-		shardLeaderID: -1,
-	}, nil
+	task := &SegmentTask{
+		baseTask:     base,
+		segmentID:    segmentID,
+		loadPriority: loadPriority,
+	}
+	task.shardLeaderID.Store(-1)
+	return task, nil
 }
 
 func (task *SegmentTask) LoadPriority() commonpb.LoadPriority {
@@ -517,11 +550,11 @@ func (task *SegmentTask) MarshalJSON() ([]byte, error) {
 }
 
 func (task *SegmentTask) ShardLeaderID() int64 {
-	return task.shardLeaderID
+	return task.shardLeaderID.Load()
 }
 
 func (task *SegmentTask) SetShardLeaderID(id int64) {
-	task.shardLeaderID = id
+	task.shardLeaderID.Store(id)
 }
 
 type ChannelTask struct {

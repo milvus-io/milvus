@@ -1862,7 +1862,9 @@ func (s *statsTaskSuite) TestPrepareJobRequest() {
 	s.Run("success case", func() {
 		// Create a handler with valid collection
 		collection := &meta.CollectionInfo{
-			Schema: meta.NewTestSchema(),
+			Schema: &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+				{FieldID: 101, DataType: schemapb.DataType_JSON},
+			}},
 			Properties: map[string]string{
 				common.CollectionTTLConfigKey: "3600",
 			},
@@ -1881,7 +1883,7 @@ func (s *statsTaskSuite) TestPrepareJobRequest() {
 
 		// Add binlogs and deltalogs to the segment
 		segment.Binlogs = []*datapb.FieldBinlog{
-			{FieldID: 1, Binlogs: []*datapb.Binlog{{LogPath: "binlog1"}}},
+			{FieldID: 101, Binlogs: []*datapb.Binlog{{LogPath: "binlog1", MemorySize: 384 << 20}}},
 		}
 		segment.Deltalogs = []*datapb.FieldBinlog{
 			{FieldID: 1, Binlogs: []*datapb.Binlog{{LogPath: "deltalog1"}}},
@@ -1899,6 +1901,8 @@ func (s *statsTaskSuite) TestPrepareJobRequest() {
 		s.Equal(startID, req.StartLogID)
 		s.Equal(endID, req.EndLogID)
 		s.Equal(int64(1000), req.NumRows)
+		// The dictionary floor applies only to admission.
+		s.EqualValues(384<<20, req.GetReadBasisBytes())
 	})
 }
 
@@ -1912,7 +1916,7 @@ func (s *statsTaskSuite) TestObsoleteTaskRetiresBeforeAdmission() {
 				return taskcommon.Resource{CPU: 1, Memory: 100 << 30}, true
 			})
 			s.False(st.CanCompleteOnCoordinator())
-			s.Equal(globalTask.LocalNeedsWorker, st.CompleteOnCoordinator(context.Background()), "a buildable task still needs a worker")
+			s.Equal(globalTask.LocalNeedsWorker, st.CompleteOnCoordinator(context.Background(), nil), "a buildable task still needs a worker")
 			if missing {
 				delete(mt.Segments.Segments, s.segID)
 			} else {
@@ -1924,12 +1928,12 @@ func (s *statsTaskSuite) TestObsoleteTaskRetiresBeforeAdmission() {
 			stm.catalog = catalog
 			catalog.EXPECT().DropStatsTask(mock.Anything, s.taskID).Return(errors.New("metadata unavailable")).Once()
 			s.True(st.CanCompleteOnCoordinator())
-			s.Equal(globalTask.LocalRetry, st.CompleteOnCoordinator(context.Background()))
+			s.Equal(globalTask.LocalRetry, st.CompleteOnCoordinator(context.Background(), nil))
 			s.Equal(indexpb.JobState_JobStateInit, st.GetState())
 			s.NotNil(stm.GetStatsTask(s.taskID))
 			catalog.EXPECT().DropStatsTask(mock.Anything, s.taskID).Return(nil).Once()
 			s.True(st.CanCompleteOnCoordinator())
-			s.Equal(globalTask.LocalCompleted, st.CompleteOnCoordinator(context.Background()))
+			s.Equal(globalTask.LocalCompleted, st.CompleteOnCoordinator(context.Background(), nil))
 			s.Equal(indexpb.JobState_JobStateNone, st.GetState())
 			s.Nil(stm.GetStatsTask(s.taskID))
 		})
@@ -1952,7 +1956,7 @@ func (s *statsTaskSuite) TestCoordinatorCompletionDeadlineReachesCatalog() {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
 	defer cancel()
 	version := st.GetVersion()
-	st.CompleteOnCoordinator(ctx)
+	st.CompleteOnCoordinator(ctx, nil)
 	s.Equal(indexpb.JobState_JobStateInit, st.GetState())
 	s.Equal(version, st.GetVersion())
 	s.NotNil(stm.GetStatsTask(s.taskID))

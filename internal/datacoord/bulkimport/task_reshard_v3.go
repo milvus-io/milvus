@@ -118,28 +118,19 @@ func (t *reshardTask) GetTaskState() taskcommon.State {
 func (t *reshardTask) GetTaskNodeID() int64 { return t.GetNodeID() }
 
 func (t *reshardTask) GetTaskSlot() int64 {
-	if job := t.importMeta.GetJob(context.TODO(), t.GetJobID()); job != nil {
-		return reshardSlot(job, getImportV3Config())
-	}
-	return 1
+	p := t.task.Load()
+	return taskresource.MemorySlots(taskresource.Reshard(p.GetDecodedBytes(), p.GetSegmentTargetBytes()).Memory)
 }
 
 func (t *reshardTask) GetTaskVersion() int64 { return t.task.Load().GetRunId() }
 
-// GetTaskResource prices a reshard run on the same reshardmem working set the
-// slot charge is derived from (reshardWorkingSet), so the two never disagree.
-// A job that is gone is priced at the floor so the task can be retired; an
-// invalid fragment-size config is a transient answer, recomputed next round.
 func (t *reshardTask) GetTaskResource() taskcommon.Resource {
 	job := t.importMeta.GetJob(context.TODO(), t.GetJobID())
 	if job == nil {
 		return taskresource.Default()
 	}
-	workingSet, err := reshardWorkingSet(job, getImportV3Config())
-	if err != nil {
-		return taskresource.Default()
-	}
-	return taskresource.ImportV3(workingSet)
+	p := t.task.Load()
+	return taskresource.Reshard(p.GetDecodedBytes(), p.GetSegmentTargetBytes())
 }
 
 func (t *reshardTask) SetTaskTime(tt taskcommon.TimeType, tm time.Time) { t.times.SetTaskTime(tt, tm) }
@@ -200,6 +191,9 @@ func (t *reshardTask) CreateTaskOnWorker(nodeID int64, cluster session.Cluster, 
 		return
 	}
 	if !reshardDispatchable(job.GetState()) {
+		if job.GetState() == internalpb.ImportJobState_Failed || job.GetState() == internalpb.ImportJobState_Completed {
+			return
+		}
 		if importV3PreReshardState(job.GetState()) {
 			// ReshardTasks are persisted a moment before the job advances to
 			// Resharding (see createReshardTasks). The async dispatch
@@ -214,6 +208,15 @@ func (t *reshardTask) CreateTaskOnWorker(nodeID int64, cluster session.Cluster, 
 		t.Fail(fmt.Sprintf("reshard task cannot start: job %d is in state %s", p.GetJobId(), job.GetState()))
 		return
 	}
+	pluginContext, err := meta.GetImportPluginContext(t.GetCollectionID(), job.GetSchema().GetProperties(), job.GetOptions())
+	if err != nil {
+		mlog.Warn(context.TODO(), "failed to prepare reshard task plugin context", WrapTaskLog(t, mlog.Err(err))...)
+		if merr.IsRetryableErr(err) || merr.IsCanceledOrTimeout(err) {
+			return
+		}
+		t.Fail(err.Error())
+		return
+	}
 	cfg := getImportV3Config()
 	plan, err := reshardPlan(job, p, cfg)
 	if err != nil {
@@ -221,14 +224,11 @@ func (t *reshardTask) CreateTaskOnWorker(nodeID int64, cluster session.Cluster, 
 		return
 	}
 	req := &datapb.ReshardTaskRequest{
-		JobId: p.GetJobId(), TaskId: p.GetTaskId(), RunId: p.GetRunId(),
-		Slot: reshardSlot(job, cfg), StorageConfig: meta.CreateStorageConfig(),
-		PluginContext: meta.GetReadPluginContext(job.GetOptions()),
+		ReadBasisBytes: taskresource.BoundedSegmentBasis(p.GetDecodedBytes(), p.GetSegmentTargetBytes()),
+		JobId:          p.GetJobId(), TaskId: p.GetTaskId(), RunId: p.GetRunId(),
+		Slot: t.GetTaskSlot(), StorageConfig: meta.CreateStorageConfig(),
+		PluginContext: pluginContext,
 		Plan:          plan,
-	}
-	if err := meta.WrapPluginContext(t.GetCollectionID(), job.GetSchema().GetProperties(), req); err != nil {
-		mlog.Warn(context.TODO(), "failed to prepare reshard task plugin context", WrapTaskLog(t, mlog.Err(err))...)
-		return
 	}
 	// PrepareRun: persist the intended run/node before the uncertain Create RPC.
 	// If we crash after the RPC was accepted but before this write, recovery can
@@ -338,7 +338,7 @@ func (t *reshardTask) acceptResult() error {
 	if err != nil {
 		return err
 	}
-	return validateReshardManifest(manifest)
+	return validateReshardManifest(manifest, p.GetRunId())
 }
 
 func (t *reshardTask) DropTaskOnWorker(cluster session.Cluster) {

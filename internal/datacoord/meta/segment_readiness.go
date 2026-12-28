@@ -90,11 +90,12 @@ func (m *Meta) PrepareReadiness(collection *CollectionInfo) *segmentReadiness {
 		if typeutil.IsVectorType(field.GetDataType()) {
 			vectorFieldIDs = append(vectorFieldIDs, field.GetFieldID())
 		}
-		h := typeutil.CreateFieldSchemaHelper(field)
-		if h.EnableMatch() {
+	}
+	for _, field := range typeutil.GetAllFieldSchemas(collection.Schema) {
+		if typeutil.IsTextMatchEnabled(field) {
 			r.textStatsFieldIDs = append(r.textStatsFieldIDs, field.GetFieldID())
 		}
-		if h.EnableJSONKeyStatsIndex() && Params.CommonCfg.EnabledJSONKeyStats.GetAsBool() {
+		if typeutil.IsJSONType(field.GetDataType()) && Params.CommonCfg.EnabledJSONKeyStats.GetAsBool() {
 			r.jsonKeyStatsFieldIDs = append(r.jsonKeyStatsFieldIDs, field.GetFieldID())
 		}
 	}
@@ -110,7 +111,7 @@ func (m *Meta) PrepareReadiness(collection *CollectionInfo) *segmentReadiness {
 		r.HasIndex = true
 		r.TargetFieldIDs = append(r.TargetFieldIDs, vectorFieldIDs...)
 		if len(vectorFieldIDs) == 0 || Params.DataCoordCfg.DVForceAllIndexReady.GetAsBool() {
-			for _, index := range m.IndexCatalog.GetIndexesForCollection(collection.ID, "") {
+			for _, index := range m.IndexCatalog.GetPhysicalIndexesForCollection(collection.ID) {
 				r.TargetFieldIDs = append(r.TargetFieldIDs, index.FieldID)
 			}
 		}

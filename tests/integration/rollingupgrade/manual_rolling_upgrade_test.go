@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/samber/lo"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/suite"
 	"google.golang.org/protobuf/proto"
 
@@ -218,22 +219,39 @@ func (s *ManualRollingUpgradeSuite) TestTransfer() {
 	}, 20*time.Second, 1*time.Second)
 
 	// test transfer segment
+	sourceDist, err := s.Cluster.MixCoordClient.GetQueryNodeDistribution(ctx, &querypb.GetQueryNodeDistributionRequest{
+		NodeID: qn1.GetNodeID(),
+	})
+	s.Require().NoError(merr.CheckRPCCall(sourceDist, err))
+	s.Require().NotEmpty(sourceDist.GetSealedSegmentIDs())
+
 	resp6, err := s.Cluster.MixCoordClient.TransferSegment(ctx, &querypb.TransferSegmentRequest{
 		SourceNodeID: qn1.GetNodeID(),
 		TargetNodeID: qn2.GetNodeID(),
 		TransferAll:  true,
 	})
-	s.NoError(err)
-	s.True(merr.Ok(resp6))
+	s.Require().NoError(merr.CheckRPCCall(resp6, err))
 
-	// wait for transfer segment done
-	s.Eventually(func() bool {
+	// TransferSegment schedules asynchronous loads and releases. Under CI load,
+	// loading alone can consume the old 10-second deadline; also allow time for
+	// the coordinator to observe both nodes' final distributions.
+	s.Require().EventuallyWithT(func(t *assert.CollectT) {
 		resp, err := s.Cluster.MixCoordClient.GetQueryNodeDistribution(ctx, &querypb.GetQueryNodeDistributionRequest{
 			NodeID: qn1.GetNodeID(),
 		})
-		s.NoError(err)
-		return len(resp.GetSealedSegmentIDs()) == 0
-	}, 10*time.Second, 1*time.Second)
+		if !assert.NoError(t, merr.CheckRPCCall(resp, err)) {
+			return
+		}
+		targetDist, err := s.Cluster.MixCoordClient.GetQueryNodeDistribution(ctx, &querypb.GetQueryNodeDistributionRequest{
+			NodeID: qn2.GetNodeID(),
+		})
+		if !assert.NoError(t, merr.CheckRPCCall(targetDist, err)) {
+			return
+		}
+		assert.Empty(t, resp.GetSealedSegmentIDs(), "source node still has sealed segments")
+		assert.ElementsMatch(t, sourceDist.GetSealedSegmentIDs(), targetDist.GetSealedSegmentIDs(),
+			"target node must contain all transferred segments")
+	}, time.Minute, time.Second)
 
 	// resume balance, segment/channel will be balance to qn1
 	resp7, err := s.Cluster.MixCoordClient.ResumeBalance(ctx, &querypb.ResumeBalanceRequest{})

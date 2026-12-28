@@ -24,10 +24,23 @@ import (
 	"unsafe"
 
 	"github.com/cockroachdb/errors"
+	"github.com/prometheus/client_golang/prometheus"
 
 	_ "github.com/milvus-io/milvus/internal/util/cgo/logging"
+	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
+
+var activeFutures prometheus.Gauge
+
+var initCGO = sync.OnceFunc(func() {
+	nodeID := paramtable.GetStringNodeID()
+	initCaller(nodeID)
+	initExecutor()
+	initFutureReadyNotifier(nodeID)
+	activeFutures = metrics.ActiveFutureTotal.WithLabelValues(nodeID)
+})
 
 // Would put this in futures.go but for the documented issue with
 // exports and functions in preamble
@@ -39,20 +52,13 @@ func unlockMutex(p unsafe.Pointer) {
 	m.Unlock()
 }
 
-type basicFuture interface {
+type Future interface {
 	// Context return the context of the future.
 	Context() context.Context
 
 	// BlockUntilReady block until the future is ready or canceled.
 	// caller can call this method multiple times in different concurrent unit.
 	BlockUntilReady()
-
-	// cancel the future with error.
-	cancel(error)
-}
-
-type Future interface {
-	basicFuture
 
 	// BlockAndLeakyGet block until the future is ready or canceled, and return the leaky result.
 	//   Caller should only call once for BlockAndLeakyGet, otherwise a merr.ErrServiceInternal (future is already consumed) will be returned.
@@ -98,19 +104,22 @@ func Async(ctx context.Context, f CGOAsyncFunction, opts ...Opt) Future {
 		state:     newFutureState(),
 	}
 
-	// register the future to do timeout notification (round-robin across shards).
-	idx := registerSeq.Inc() % managerCount
-	futureManagers[idx].Register(future)
+	activeFutures.Inc()
+	future.stopCancel = context.AfterFunc(ctx, func() {
+		future.cancel(ctx.Err())
+		activeFutures.Dec()
+	})
 	return future
 }
 
 type futureImpl struct {
-	ctx       context.Context
-	ctxCancel context.CancelFunc
-	future    *C.CFuture
-	closure   CGOAsyncFunction
-	opts      *options
-	state     futureState
+	ctx        context.Context
+	ctxCancel  context.CancelFunc
+	stopCancel func() bool
+	future     *C.CFuture
+	closure    CGOAsyncFunction
+	opts       *options
+	state      futureState
 }
 
 // Context return the context of the future.
@@ -185,20 +194,37 @@ func (f *futureImpl) cancel(err error) {
 
 // blockUntilReady block until the future is ready or canceled.
 func (f *futureImpl) blockUntilReady() {
-	if !f.state.CheckUnready() {
+	var wait func()
+	// Register under the state lock: once another caller sees the future
+	// ready, it may Release it, and registering on a destroyed C future is a
+	// use-after-free. The registration is a short non-blocking C call, so the
+	// lock (also taken by the cancellation callback) is held only briefly.
+	if !f.state.RunIfUnready(func() { wait = f.registerReadyWaiter() }) {
 		// only unready future should be block until ready.
 		return
 	}
+	wait()
 
+	// A callback already in flight checks this state before using the C future.
+	f.state.IntoReady()
+	// Only the waiter that stops the callback owns the decrement. Otherwise
+	// the callback or another waiter handles it.
+	if f.stopCancel() {
+		activeFutures.Dec()
+	}
+	f.ctxCancel()
+}
+
+// registerReadyWaiter registers a waiter on the C future and returns a
+// function that blocks until the future is ready.
+func (f *futureImpl) registerReadyWaiter() func() {
+	if useFutureReadyNotifier() {
+		return f.registerReadyNotify()
+	}
+	// Direct call for the same reason as registerReadyNotify: it runs under
+	// the state lock and does not block.
 	mu := &sync.Mutex{}
 	mu.Lock()
-	getCGOCaller().call("future_go_register_ready_callback", func() {
-		C.future_go_register_ready_callback(f.future, (*C.CLockedGoMutex)(unsafe.Pointer(mu)))
-	})
-	mu.Lock()
-
-	// mark the future as ready at go side to avoid more cgo calls.
-	f.state.IntoReady()
-	// notify the future manager that the future is ready.
-	f.ctxCancel()
+	C.future_go_register_ready_callback(f.future, (*C.CLockedGoMutex)(unsafe.Pointer(mu)))
+	return mu.Lock
 }

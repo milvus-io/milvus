@@ -372,6 +372,9 @@ VectorDiskAnnIndex<T>::Load(milvus::tracer::TraceContext ctx,
                       KnowhereStatusString(stat));
         span_load_engine->End();
         SetDim(index_.Dim());
+    } else if constexpr (std::is_same_v<T, knowhere::sparse_u32_f32>) {
+        SetDim(ResolveDatasetOrConfigDim<T>(
+            nullptr, load_config, "load all-null sparse disk index"));
     } else {
         auto dim = GetValueFromConfig<int64_t>(load_config, DIM_KEY);
         if (dim.has_value()) {
@@ -384,12 +387,16 @@ VectorDiskAnnIndex<T>::Load(milvus::tracer::TraceContext ctx,
     }
     if (all_null_nullable || empty_emb_list_state.has_value()) {
         ImportValidData(index_, load_options);
+        NormalizeEmptyEmbListOffsets(empty_emb_list_offsets_);
     }
 }
 
 template <typename T>
 IndexStatsPtr
 VectorDiskAnnIndex<T>::Upload(const Config& config) {
+    if (below_min_effective_rows_) {
+        return IndexStats::New(0, {});
+    }
     BinarySet ret;
     if (!IsAllNullNullable(index_) && !IsEmptyEmbListIndex()) {
         auto stat = index_.Serialize(ret);
@@ -415,8 +422,12 @@ VectorDiskAnnIndex<T>::Prepare(const Config& config) {
     auto local_chunk_manager =
         storage::LocalChunkManagerSingleton::GetInstance().GetChunkManager();
     build_input_ = std::make_unique<PreparedVectorInput>();
+    below_min_effective_rows_ = false;
     auto& build_config = build_input_->config;
     build_config.update(config);
+    build_config.erase(MIN_EFFECTIVE_ROWS_KEY);
+    build_config.erase(INDEX_FIELD_SIZE_KEY);
+    build_config.erase(INDEX_READ_BATCH_BYTES_KEY);
 
     auto is_embedding_list =
         elem_type_ != DataType::NONE &&
@@ -464,14 +475,15 @@ VectorDiskAnnIndex<T>::Prepare(const Config& config) {
             static_cast<DataType>(
                 build_context_.fieldDataMeta.field_schema.data_type()),
             dim);
+        knowhere::DataSet::TensorPtr tensor;
         auto read = storage::ReadFieldDataFromManifestInto(
             *manifest, build_context_, rows, [&] {
-                build_input_->data.reset(new uint8_t[rows * bytes]);
-                return build_input_->data.get();
+                tensor = knowhere::DataSet::AllocateTensor(rows * bytes);
+                return tensor.get();
             });
         if (read) {
             build_input_->dataset =
-                GenDataset(*read, dim, build_input_->data.get());
+                knowhere::GenDataSet(*read, dim, std::move(tensor));
             build_input_->requires_build = true;
             // File-backed adapters require a path even when they consume the tensor.
             // Keep only the legacy header on disk; the vector payload stays resident.
@@ -490,6 +502,11 @@ VectorDiskAnnIndex<T>::Prepare(const Config& config) {
     }
     auto cached_data =
         file_manager_->CacheRawDataToDisk<T>(config_with_emb_list);
+    if (config.contains(MIN_EFFECTIVE_ROWS_KEY) && cached_data.path.empty()) {
+        below_min_effective_rows_ = true;
+        file_manager_->RemoveRawDataFiles();
+        return;
+    }
     build_config[DISK_ANN_RAW_DATA_PATH] = std::move(cached_data.path);
     build_input_->rows = cached_data.rows;
     build_input_->dim = cached_data.dim;
@@ -545,7 +562,7 @@ VectorDiskAnnIndex<T>::Prepare(const Config& config) {
 
     if (id_map_dataset != nullptr) {
         if (!is_embedding_list && raw_data_rows == 0) {
-            SetDim(ResolveDatasetOrConfigDim(
+            SetDim(ResolveDatasetOrConfigDim<T>(
                 id_map_dataset, build_config, "build all-null disk index"));
             prepare_metadata_id_map(id_map_dataset);
             file_manager_->RemoveRawDataFiles();
@@ -562,7 +579,7 @@ VectorDiskAnnIndex<T>::Prepare(const Config& config) {
         if (offsets.size() <= 1) {
             if (id_map_dataset != nullptr && raw_data_rows == 0 &&
                 all_null_nullable) {
-                SetDim(ResolveDatasetOrConfigDim(
+                SetDim(ResolveDatasetOrConfigDim<T>(
                     id_map_dataset,
                     build_config,
                     "build all-null emb-list disk index"));
@@ -719,10 +736,17 @@ VectorDiskAnnIndex<T>::BuildWithDataset(const DatasetPtr& dataset,
     const auto id_map_only_build =
         GetIdMapOnlyBuildPlan(dataset, is_embedding_list);
     if (id_map_only_build.enabled) {
-        SetDim(ResolveDatasetOrConfigDim(
+        SetDim(ResolveDatasetOrConfigDim<T>(
             dataset, build_config, "build metadata-only disk index"));
+        auto stat = index_.Build(dataset, build_config, true, build_options);
+        if (stat != knowhere::Status::success) {
+            ThrowInfo(ErrorCode::IndexBuildError,
+                      "failed to build metadata-only disk id map, {}",
+                      KnowhereStatusString(stat));
+        }
         if (id_map_only_build.empty_embedding_list) {
-            empty_emb_list_offsets_ = {0};
+            empty_emb_list_offsets_.assign(
+                static_cast<size_t>(GetValidCount()) + 1, 0);
             auto empty_offsets_path =
                 local_index_path_prefix + "/" + EMPTY_EMB_LIST_OFFSET_KEY;
             WriteDiskEmptyEmbListOffsets(local_chunk_manager,
@@ -730,12 +754,6 @@ VectorDiskAnnIndex<T>::BuildWithDataset(const DatasetPtr& dataset,
                                          GetDim(),
                                          empty_emb_list_offsets_);
             file_manager_->AddFileOrThrow(empty_offsets_path);
-        }
-        auto stat = index_.Build(dataset, build_config, true, build_options);
-        if (stat != knowhere::Status::success) {
-            ThrowInfo(ErrorCode::IndexBuildError,
-                      "failed to build metadata-only disk id map, {}",
-                      KnowhereStatusString(stat));
         }
         auto valid_data_path = local_index_path_prefix + "/" + VALID_DATA_KEY;
         WriteDiskValidData(local_chunk_manager, valid_data_path, index_);

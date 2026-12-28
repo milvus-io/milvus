@@ -32,7 +32,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
-	"github.com/milvus-io/milvus/pkg/v3/util/timerecord"
 )
 
 // TestImportV2_OnlyBroadcast verifies that ImportV2 is dedicated to broadcasting.
@@ -250,7 +249,6 @@ func TestCommitImportCallback_UncommittedToCommitting(t *testing.T) {
 			State:      internalpb.ImportJobState_Uncommitted,
 			AutoCommit: false,
 		},
-		Tr: timerecord.NewTimeRecorder("test"),
 	}
 	err := importMeta.AddJob(ctx, job)
 	assert.NoError(t, err)

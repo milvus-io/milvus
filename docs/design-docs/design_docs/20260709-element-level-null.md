@@ -8,11 +8,12 @@ This design extends row-level null support to elements of scalar `Array` and
 first Array element, and the nested scalar leaf uses its `TypeSchema.nullable`.
 
 The design targets Storage V2. Storage V1 rejects all new-format fields.
-Nested Arrays, vector Arrays, and element-nullable Arrays are allowed only as
-`StructArrayField` sub-fields. Top-level `Array<nullable T>`,
-`Array<Array<T>>`, and `Array<Vector>` are rejected. Nesting is limited to
-`Array<Array<scalar leaf>>`; the leaf cannot be a vector, and a Struct object
-cannot itself be null.
+
+A single-level scalar Array can set `element_nullable=true` on a top-level
+field or a Struct sub-field. See [Nullable elements in scalar ARRAY fields](./20261119-scalar-array-nullable-elements.md)
+for the top-level schema, storage and update rules. Nested `Array<Array<T>>`
+and vector Arrays are supported only as Struct sub-fields. A nested Array
+has a scalar leaf, and every Struct object in the array must be present.
 
 ## Semantics
 
@@ -179,8 +180,11 @@ growing-source flush is enabled.
 
 In this stage, new-format fields with a nullable level other than the row
 return a clear `not supported yet` error on Array expressions
-(`element_filter`, `MATCH`, `array_contains*`, and others), scalar index
+(`element_filter`, `MATCH`, `array_contains*`, and others), top-level scalar index
 construction, element-level ANN, bulk import, and external tables.
+(Scalar indexes—`BITMAP`, `INVERTED`, `STL_SORT`, and `AUTOINDEX`/`HYBRID`—are
+supported on `element_nullable=true` StructArray scalar sub-fields starting from
+scalar index engine version 6.)
 Non-nullable nested scalar Arrays retain their existing expression and index
 behavior. For element-nullable vector Arrays, MAX_SIM-family metrics and
 emb-list indexes/placeholders are out of scope for this project and are

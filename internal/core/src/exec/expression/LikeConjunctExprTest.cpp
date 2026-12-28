@@ -338,6 +338,26 @@ TEST(LikeConjunctExpr, TestMultiFieldMultiLikeWithRetrieve) {
         and_expr_2,
         expr_content_query);
 
+    // pk < 4 decides the whole first batch, so OR skips the LIKE conjunction
+    // there. Its fused node is created in the second batch and must start at
+    // that batch's rows, not at row 0.
+    milvus::test::ExprBatchSizeGuard two_batches_guard(4);
+    proto::plan::GenericValue val_four;
+    val_four.set_int64_val(4);
+    auto pk_expr = std::make_shared<milvus::expr::UnaryRangeFilterExpr>(
+        milvus::expr::ColumnInfo(pk_fid, DataType::INT64),
+        proto::plan::OpType::LessThan,
+        val_four,
+        std::vector<proto::plan::GenericValue>{});
+    auto or_expr = std::make_shared<milvus::expr::LogicalBinaryExpr>(
+        milvus::expr::LogicalBinaryExpr::OpType::Or, pk_expr, and_expr);
+    auto skipped = milvus::test::EvalExprInBatches(or_expr, segment.get(), nb);
+    EXPECT_EQ(skipped.batch_sizes, (std::vector<int64_t>{4, 4}));
+    TargetBitmapView skipped_values(skipped.result->GetRawData(), nb);
+    for (size_t row = 0; row < nb; ++row) {
+        EXPECT_EQ(skipped_values[row], row < 4 || row == 6) << "row " << row;
+    }
+
     // Create RetrievePlan
     auto plan = std::make_unique<query::RetrievePlan>(schema);
     plan->plan_node_ = std::make_unique<query::RetrievePlanNode>();

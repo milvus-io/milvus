@@ -20,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/suite"
 
@@ -670,4 +671,37 @@ func (s *L0CompactionPolicySuite) TestLevelZeroCompactionViewAppend() {
 	seg3 := &view.SegmentView{ID: 102, Level: datapb.SegmentLevel_L0}
 	cv.Append(seg2, seg3)
 	s.Equal(3, len(cv.L0Segments))
+}
+
+func (s *L0CompactionPolicySuite) TestActiveRestoreDefersPublishedL0() {
+	ctx := s.T().Context()
+	collID := s.testLabel.CollectionID
+	mt := s.l0Policy.Meta
+	s.Require().NotEmpty(mt.GetCompactableSegmentGroupByCollection()[collID])
+	mt.HasActiveCopySegmentJob = func(id int64) bool {
+		// The restore lookup must run after releasing the segment lock.
+		s.Require().True(mt.SegMu.TryLock())
+		mt.SegMu.Unlock()
+		return id == collID
+	}
+	alloc := allocator.NewRootCoordAllocator(nil)
+	defer mockey.Mock(mockey.GetMethod(alloc, "AllocID")).Return(int64(1), nil).Build().UnPatch()
+	l0Policy := policy.NewL0CompactionPolicy(mt, alloc)
+	s.Empty(mt.GetCompactableSegmentGroupByCollection()[collID])
+	events, err := l0Policy.Trigger(ctx)
+	s.Require().NoError(err)
+	s.Empty(events)
+	l0Policy.OnCollectionUpdate(collID)
+	events, err = l0Policy.Trigger(ctx)
+	s.Require().NoError(err)
+	s.Empty(events)
+	views, id, err := l0Policy.TriggerOneCollection(ctx, collID)
+	s.Require().NoError(err)
+	s.Empty(views)
+	s.Zero(id)
+
+	mt.HasActiveCopySegmentJob = nil
+	views, _, err = l0Policy.TriggerOneCollection(ctx, collID)
+	s.Require().NoError(err)
+	s.NotEmpty(views)
 }

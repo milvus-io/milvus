@@ -21,7 +21,9 @@
 #include <string>
 
 #include "PluginInterface.h"
+#include "common/CGoCatch.h"
 #include "common/EasyAssert.h"
+#include "common/init_c.h"
 #include "monitor/scope_metric.h"
 #include "storage/FileWriter.h"
 #include "storage/LocalChunkManager.h"
@@ -142,6 +144,17 @@ InitS3CrtQueueSizes(uint32_t crt_queue_sizes) {
 }
 
 CStatus
+InitAzureForceFlatNamespace(bool enabled) {
+    try {
+        milvus::storage::LoonFFIPropertiesSingleton::GetInstance()
+            .SetAzureForceFlatNamespace(enabled);
+        return milvus::SuccessCStatus();
+    } catch (std::exception& e) {
+        return milvus::FailureCStatus(&e);
+    }
+}
+
+CStatus
 InitMmapManager(CMmapConfig c_mmap_config) {
     try {
         milvus::storage::MmapConfig mmap_config;
@@ -204,6 +217,29 @@ InitDiskFileWriterConfig(CDiskWriteConfig c_disk_write_config) {
     } catch (std::exception& e) {
         return milvus::FailureCStatus(&e);
     }
+}
+
+CStatus
+InitStorageRuntime(const int cpu_threads, const int io_threads) {
+    try {
+        if (cpu_threads <= 0 || io_threads <= 0) {
+            return milvus::FailureCStatus(
+                milvus::ConfigInvalid,
+                "storage runtime thread counts must be positive");
+        }
+        const auto status = milvus_storage::ConfigureStorageRuntime(
+            static_cast<uint32_t>(cpu_threads),
+            static_cast<uint32_t>(io_threads));
+        if (!status.ok()) {
+            // Storage reports late/duplicate Tokio initialization as Invalid.
+            // With validated counts this is a runtime setup failure, not bad input.
+            return milvus::FailureCStatus(milvus::UnexpectedError,
+                                          status.ToString());
+        }
+        UpdateArrowIOThreadPoolMetrics();
+        return milvus::SuccessCStatus();
+    }
+    CGO_CATCH_AND_RETURN_CSTATUS
 }
 
 CStatus
@@ -283,31 +319,6 @@ GetLoonReaderThreadPoolSize() {
 }
 
 CStatus
-InitIndexBuildReadWindow(int64_t window_bytes) {
-    try {
-        if (window_bytes < 0) {
-            return milvus::FailureCStatus(
-                milvus::ConfigInvalid,
-                "index build read window must be non-negative");
-        }
-        // milvus-storage validates reader.record_batch_max_size in
-        // [1, 4GB]; reject out-of-range here so a bad config fails at
-        // init/update time instead of at the first build task.
-        constexpr int64_t kMaxWindowBytes = 4LL * 1024 * 1024 * 1024;
-        if (window_bytes > kMaxWindowBytes) {
-            return milvus::FailureCStatus(
-                milvus::ConfigInvalid,
-                "index build read window must not exceed 4GB");
-        }
-        milvus::storage::LoonFFIPropertiesSingleton::GetInstance()
-            .SetIndexBuildReadWindow(window_bytes);
-        return milvus::SuccessCStatus();
-    } catch (std::exception& e) {
-        return milvus::FailureCStatus(&e);
-    }
-}
-
-CStatus
 InitExternalIopsConfig(uint32_t initial_rate, uint32_t max_rate) {
     try {
         if (initial_rate == 0) {
@@ -368,29 +379,47 @@ InitPluginLoader(const char* plugin_path) {
 
 CStatus
 PutOrRefPluginContext(CPluginContext c_plugin_context) {
-    auto cipherPluginPtr =
-        milvus::storage::PluginLoader::GetInstance().getCipherPlugin();
-    if (!cipherPluginPtr) {
+    try {
+        if (!c_plugin_context.key || !*c_plugin_context.key) {
+            return milvus::FailureCStatus(milvus::InvalidParameter,
+                                          "missing plugin context key");
+        }
+        auto cipherPluginPtr =
+            milvus::storage::PluginLoader::GetInstance().getCipherPlugin();
+        if (!cipherPluginPtr) {
+            return milvus::FailureCStatus(milvus::UnexpectedError,
+                                          "cipher plugin not loaded");
+        }
+        cipherPluginPtr->Update(c_plugin_context.ez_id,
+                                c_plugin_context.collection_id,
+                                std::string(c_plugin_context.key));
+        return milvus::SuccessCStatus();
+    } catch (const std::exception& e) {
+        return milvus::FailureCStatus(&e);
+    } catch (...) {
         return milvus::FailureCStatus(milvus::UnexpectedError,
-                                      "cipher plugin not loaded");
+                                      "unknown exception");
     }
-    cipherPluginPtr->Update(c_plugin_context.ez_id,
-                            c_plugin_context.collection_id,
-                            std::string(c_plugin_context.key));
-    return milvus::SuccessCStatus();
 }
 
 CStatus
 UnRefPluginContext(CPluginContext c_plugin_context) {
-    auto cipherPluginPtr =
-        milvus::storage::PluginLoader::GetInstance().getCipherPlugin();
-    if (!cipherPluginPtr) {
+    try {
+        auto cipherPluginPtr =
+            milvus::storage::PluginLoader::GetInstance().getCipherPlugin();
+        if (!cipherPluginPtr) {
+            return milvus::FailureCStatus(milvus::UnexpectedError,
+                                          "cipher plugin not loaded");
+        }
+        cipherPluginPtr->Update(
+            c_plugin_context.ez_id, c_plugin_context.collection_id, "");
+        return milvus::SuccessCStatus();
+    } catch (const std::exception& e) {
+        return milvus::FailureCStatus(&e);
+    } catch (...) {
         return milvus::FailureCStatus(milvus::UnexpectedError,
-                                      "cipher plugin not loaded");
+                                      "unknown exception");
     }
-    cipherPluginPtr->Update(
-        c_plugin_context.ez_id, c_plugin_context.collection_id, "");
-    return milvus::SuccessCStatus();
 }
 
 CStatus
@@ -406,4 +435,10 @@ InitCredentialBrokerPolicy(const char* endpoints_json) {
     } catch (std::exception& e) {
         return milvus::FailureCStatus(&e);
     }
+}
+
+CStatus
+InitExternalServerIdentityPolicy(bool allowed) {
+    ::SetExternalServerIdentityAllowed(allowed);
+    return milvus::SuccessCStatus();
 }

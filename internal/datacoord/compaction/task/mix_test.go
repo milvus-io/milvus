@@ -2,6 +2,7 @@ package task
 
 import (
 	"context"
+	"strconv"
 	"testing"
 	"time"
 
@@ -11,6 +12,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/compaction"
 	"github.com/milvus-io/milvus/internal/datacoord/allocator"
 	"github.com/milvus-io/milvus/internal/datacoord/index"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
@@ -51,10 +53,12 @@ func (s *MixCompactionTaskSuite) TestProcessRefreshPlan_NormalMix() {
 			InsertChannel: channel,
 			State:         commonpb.SegmentState_Flushed,
 			Binlogs:       binLogs,
+			Stats:         &datapb.Statistics{InsertBinlogSize: 32 << 20},
 		}}
 	}).Times(2)
 	task := NewMixCompactionTask(&datapb.CompactionTask{
 		PlanID:         1,
+		MaxSize:        1 << 30,
 		TriggerID:      19530,
 		CollectionID:   1,
 		PartitionID:    10,
@@ -71,11 +75,52 @@ func (s *MixCompactionTaskSuite) TestProcessRefreshPlan_NormalMix() {
 	plan, err := task.BuildCompactionRequest()
 	s.Require().NoError(err)
 
+	s.EqualValues(1<<30, plan.GetMaxSize())
+	s.EqualValues(64<<20, plan.GetReadBasisBytes())
 	s.Equal(2, len(plan.GetSegmentBinlogs()))
 	segIDs := lo.Map(plan.GetSegmentBinlogs(), func(b *datapb.CompactionSegmentBinlogs, _ int) int64 {
 		return b.GetSegmentID()
 	})
 	s.ElementsMatch([]int64{200, 201}, segIDs)
+}
+
+func (s *MixCompactionTaskSuite) TestBuildCompactionRequest_DeferredBloomFilter() {
+	pt := paramtable.Get()
+	key := pt.DataNodeCfg.EnableDeferredBloomFilter.Key
+	original := pt.DataNodeCfg.EnableDeferredBloomFilter.GetValue()
+	s.T().Cleanup(func() { s.Require().NoError(pt.Save(key, original)) })
+	for _, enabled := range []bool{false, true} {
+		s.Run(strconv.FormatBool(enabled), func() {
+			s.Require().NoError(pt.Save(key, strconv.FormatBool(enabled)))
+			mt := NewMockCompactionMeta(s.T())
+			mt.EXPECT().GetHealthySegment(mock.Anything, int64(200)).Return(&meta.SegmentInfo{
+				SegmentInfo: &datapb.SegmentInfo{
+					ID:      200,
+					State:   commonpb.SegmentState_Flushed,
+					Binlogs: []*datapb.FieldBinlog{meta.GetFieldBinlogIDs(101, 1)},
+				},
+			}).Once()
+			task := NewMixCompactionTask(&datapb.CompactionTask{
+				PlanID:        1,
+				Type:          datapb.CompactionType_MixCompaction,
+				InputSegments: []int64{200},
+				Schema:        &schemapb.CollectionSchema{Version: 1},
+			}, nil, mt, nil, index.NewTestVersionManager())
+			alloc := allocator.NewMockAllocator(s.T())
+			alloc.EXPECT().AllocN(mock.Anything).Return(int64(100), int64(200), nil).Once()
+			task.Allocator = alloc
+
+			plan, err := task.BuildCompactionRequest()
+			s.Require().NoError(err)
+			s.Require().NotEmpty(plan.GetJsonParams())
+			// Simulate a DataNode with the opposite local setting. Decode the
+			// actual plan using the same parser as the DataNode RPC handler.
+			s.Require().NoError(pt.Save(key, strconv.FormatBool(!enabled)))
+			params, err := compaction.ParseParamsFromJSON(plan.GetJsonParams())
+			s.Require().NoError(err)
+			s.Equal(enabled, params.EnableDeferredBloomFilter)
+		})
+	}
 }
 
 func (s *MixCompactionTaskSuite) TestBuildCompactionRequest_MixFileResources() {

@@ -28,7 +28,9 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/datanode/taskcost"
 	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/internal/util/hookutil"
 	"github.com/milvus-io/milvus/internal/util/importutilv2"
 	"github.com/milvus-io/milvus/internal/util/importutilv2/binlog"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -43,6 +45,7 @@ import (
 
 type PreImportTask struct {
 	*datapb.PreImportTask
+	importCipher hookutil.ImportCipherContext
 	ctx          context.Context
 	cancel       context.CancelFunc
 	partitionIDs []int64
@@ -60,6 +63,7 @@ func NewPreImportTask(req *datapb.PreImportRequest,
 	manager TaskManager,
 	cm storage.ChunkManager,
 	resource taskcommon.Resource,
+	cipher ...hookutil.ImportCipherContext,
 ) Task {
 	fileStats := lo.Map(req.GetImportFiles(), func(file *internalpb.ImportFile, _ int) *datapb.ImportFileStats {
 		return &datapb.ImportFileStats{
@@ -80,6 +84,7 @@ func NewPreImportTask(req *datapb.PreImportRequest,
 			State:        datapb.ImportTaskStateV2_Pending,
 			FileStats:    fileStats,
 		},
+		importCipher: lo.FirstOrEmpty(cipher),
 		ctx:          ctx,
 		cancel:       cancel,
 		partitionIDs: req.GetPartitionIDs(),
@@ -117,9 +122,8 @@ func (t *PreImportTask) GetResource() taskcommon.Resource {
 	return t.resource
 }
 
-// PreImportTask buffer size is fixed
 func (t *PreImportTask) GetBufferSize() int64 {
-	return paramtable.Get().DataNodeCfg.ImportBaseBufferSize.GetAsInt64()
+	return taskcost.PreImportReadBatchBytes(t.req, t.resource.Memory)
 }
 
 func (t *PreImportTask) Cancel() {
@@ -133,6 +137,7 @@ func (t *PreImportTask) Clone() Task {
 	// that cancellation a no-op on the work actually in flight.
 	return &PreImportTask{
 		PreImportTask: typeutil.Clone(t.PreImportTask),
+		importCipher:  t.importCipher,
 		ctx:           t.ctx,
 		cancel:        t.cancel,
 		partitionIDs:  t.GetPartitionIDs(),
@@ -172,7 +177,7 @@ func (t *PreImportTask) Execute() []*conc.Future[any] {
 		func(fileStat *datapb.ImportFileStats, _ int) *internalpb.ImportFile {
 			return fileStat.GetImportFile()
 		})
-	readers := importutilv2.NewReaderFactory(t.ctx, sourceCM, t.req.GetStorageConfig(), t.options)
+	readers := importutilv2.NewReaderFactory(t.ctx, sourceCM, t.req.GetStorageConfig(), t.options, t.importCipher.Source)
 
 	fn := func(ctx context.Context, i int, file *internalpb.ImportFile, rowBuffer int, deleteBudget int64, shared *binlog.SnapshotL0Deletes) error {
 		reader, err := readers.NewReader(ctx, t.GetSchema(), file, rowBuffer, deleteBudget, shared)
@@ -197,7 +202,7 @@ func (t *PreImportTask) Execute() []*conc.Future[any] {
 	}
 
 	if source := t.req.GetSnapshotL0Source(); source != nil {
-		return executeSnapshotSharedRead(t.ctx, t, t.manager, len(files),
+		return t.executeSnapshotSharedRead(t.ctx, len(files),
 			func(ctx context.Context, budget, bitmapBudget int64) (*binlog.SnapshotL0Deletes, error) {
 				return readers.PrepareSnapshotDeletes(ctx, t.GetSchema(), files, source, budget, bitmapBudget)
 			},
@@ -265,13 +270,12 @@ func (t *PreImportTask) readFileStat(reader importutilv2.Reader, fileIdx int) er
 		if err != nil {
 			return err
 		}
-		rowsCount, err := GetRowsStats(t, data)
+		rowsCount, size, err := GetRowsStats(t, data)
 		if err != nil {
 			return err
 		}
 		MergeHashedStats(rowsCount, hashedStats)
 		rows := data.GetRowNum()
-		size := data.GetMemorySize()
 		totalRows += rows
 		totalSize += size
 		mlog.Info(t.ctx, "reading file stat...", WrapLogFields(t, mlog.Int("readRows", rows), mlog.Int("readSize", size))...)

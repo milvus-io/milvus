@@ -131,7 +131,7 @@ func newSegmentAccessRecord(label SegmentLabel) *segmentAccessRecord {
 // CacheMissing records the cache missing.
 func (r *segmentAccessRecord) CacheMissing() {
 	r.isCacheMiss = true
-	r.waitLoadCost = r.timeRecorder.RecordSpan()
+	r.waitLoadCost = nonNegative(r.timeRecorder.RecordSpan())
 }
 
 // getWaitLoadMilliseconds returns the wait load seconds of the recorder.
@@ -183,5 +183,15 @@ func (r *baseRecord) getMilliseconds() float64 {
 // finish finishes the record.
 func (r *baseRecord) finish(err error) {
 	r.err = err
-	r.duration = r.timeRecorder.ElapseSpan()
+	r.duration = nonNegative(r.timeRecorder.ElapseSpan())
+}
+
+// nonNegative clamps a negative span to zero.
+// A span measured across a backward clock step is negative, and the observer
+// adds the spans to prometheus counters, which panic on a negative value.
+func nonNegative(d time.Duration) time.Duration {
+	if d < 0 {
+		return 0
+	}
+	return d
 }

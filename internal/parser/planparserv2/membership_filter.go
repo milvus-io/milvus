@@ -227,12 +227,28 @@ func fillMembershipMatchExpressionValue(
 	if err := checkMembershipField(kind, columnInfo, ctx.membershipFieldName(columnInfo), functionName); err != nil {
 		return err
 	}
+	if ctx != nil && ctx.disallowApproximateMembership && isDeleteUnsafeMembershipKind(kind) {
+		return ErrApproximateMembershipUnsafeForDelete()
+	}
 
 	if err := materializeMembershipBlob(expr, kind, columnInfo, templateName, blobValue.BytesVal, ctx); err != nil {
 		return err
 	}
 	expr.IsTemplate = false
 	return nil
+}
+
+// isDeleteUnsafeMembershipKind fails closed: only exact MRB1 roaring membership
+// filters may drive deletes; any approximate or unrecognized kind is rejected.
+func isDeleteUnsafeMembershipKind(kind membershipKind) bool {
+	return kind != membershipRoaring
+}
+
+// ErrApproximateMembershipUnsafeForDelete returns the canonical input error
+// when an approximate bloom filter blob is supplied to a delete expression.
+func ErrApproximateMembershipUnsafeForDelete() error {
+	return merr.WrapErrParameterInvalidMsg(
+		"membership_match with an approximate bloom filter blob cannot be used in delete expressions")
 }
 
 // walkExpr visits every expression node until visit returns true. Keeping the

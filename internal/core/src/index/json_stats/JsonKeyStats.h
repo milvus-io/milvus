@@ -40,6 +40,7 @@
 #include "bitset/bitset.h"
 #include "cachinglayer/CacheSlot.h"
 #include "cachinglayer/Utils.h"
+#include "common/Consts.h"
 #include "common/EasyAssert.h"
 #include "common/FieldData.h"
 #include "common/OpContext.h"
@@ -85,7 +86,8 @@ class JsonKeyStats : public ScalarIndex<std::string> {
         int64_t json_stats_max_shredding_columns = 1024,
         double json_stats_shredding_ratio_threshold = 0.3,
         int64_t json_stats_write_batch_size = 81920,
-        uint32_t tantivy_index_version = TANTIVY_INDEX_LATEST_VERSION);
+        uint32_t tantivy_index_version = TANTIVY_INDEX_LATEST_VERSION,
+        size_t json_stats_max_batch_bytes = kJsonStatsMaxBatchBytes);
 
     ~JsonKeyStats() override;
 
@@ -377,11 +379,88 @@ class JsonKeyStats : public ScalarIndex<std::string> {
         return processed_size;
     }
 
+    // EXISTS has already resolved the rows set in resolved. Skip complete
+    // physical chunks before reading either their payload or their validity.
+    // Mixed chunks still pass resolved to the evaluator to skip BSON parsing.
+    template <typename T, typename FUNC>
+    int64_t
+    ExecutorForUnresolvedShreddingData(milvus::OpContext* op_ctx,
+                                       const std::string& path,
+                                       FUNC func,
+                                       TargetBitmapView res,
+                                       TargetBitmapView valid_res,
+                                       TargetBitmapView resolved) {
+        static_assert(std::is_same_v<T, std::string_view>);
+        const auto it = shredding_columns_.find(path);
+        if (it == shredding_columns_.end()) {
+            return 0;
+        }
+        const auto& column = it->second;
+        column->Prepare(op_ctx);
+        const auto num_rows = column->NumRows();
+        AssertInfo(res.size() >= num_rows && valid_res.size() >= num_rows &&
+                       resolved.size() >= num_rows,
+                   "EXISTS scan bitmap is shorter than column {} rows {}",
+                   path,
+                   num_rows);
+        int64_t processed_size = 0;
+        for (int64_t chunk_id = 0; chunk_id < column->num_chunks();
+             ++chunk_id) {
+            const auto chunk_size = column->chunk_row_nums(chunk_id);
+            if (!resolved.view(processed_size, chunk_size).all()) {
+                // Bound the temporary string-view array even for large chunks.
+                for (int64_t offset = 0; offset < chunk_size;) {
+                    const auto size = std::min<int64_t>(
+                        chunk_size - offset, DEFAULT_EXEC_EVAL_EXPR_BATCH_SIZE);
+                    auto pinned = column->StringViews(
+                        op_ctx, chunk_id, std::make_pair(offset, size));
+                    const auto& [data, validity] = pinned.get();
+                    func(data.data(),
+                         validity,
+                         size,
+                         res + processed_size + offset,
+                         valid_res + processed_size + offset,
+                         resolved);
+                    offset += size;
+                }
+            }
+            processed_size += chunk_size;
+        }
+        AssertInfo(processed_size == num_rows,
+                   "Processed size {} is not equal to num_rows {}",
+                   processed_size,
+                   num_rows);
+        return processed_size;
+    }
+
+    // Legacy typed string columns cannot distinguish empty strings from null.
+    // This reports whether a path is lossless. Filters accept legacy false
+    // negatives, but EXISTS beneath an odd number of NOTs must recheck raw
+    // JSON to avoid false positives. Shared BSON strings are lossless.
+    bool
+    CanUseForPath(const std::string& pointer, bool include_descendants) const {
+        if (preserves_empty_strings_) {
+            return true;
+        }
+        // Scalar comparisons only read the exact path. EXISTS also depends
+        // on descendants, whose lost empty strings can make a parent exist.
+        const auto fields = include_descendants
+                                ? GetShreddingFieldsWithPrefix(pointer)
+                                : GetShreddingFields(pointer);
+        for (const auto& field : fields) {
+            if (shred_field_data_type_map_.at(field) == JSONType::STRING) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     std::set<std::string>
-    GetShreddingFields(const std::string& pointer) {
+    GetShreddingFields(const std::string& pointer) const {
         std::set<std::string> fields;
-        if (key_field_map_.find(pointer) != key_field_map_.end()) {
-            for (const auto& field : key_field_map_[pointer]) {
+        const auto it = key_field_map_.find(pointer);
+        if (it != key_field_map_.end()) {
+            for (const auto& field : it->second) {
                 if (shred_field_data_type_map_.find(field) !=
                     shred_field_data_type_map_.end()) {
                     fields.insert(field);
@@ -394,7 +473,7 @@ class JsonKeyStats : public ScalarIndex<std::string> {
     // return all shredding fields whose pointers start with the given prefix
     // for example, prefix "/a/b" will include fields for "/a/b" and "/a/b/..."
     std::set<std::string>
-    GetShreddingFieldsWithPrefix(const std::string& prefix) {
+    GetShreddingFieldsWithPrefix(const std::string& prefix) const {
         std::set<std::string> fields;
         for (const auto& [path, field_names] : key_field_map_) {
             if (path.size() >= prefix.size() &&
@@ -618,7 +697,8 @@ class JsonKeyStats : public ScalarIndex<std::string> {
 
     void
     LoadShreddingData(const std::vector<std::string>& index_files,
-                      const std::string& warmup_policy = "");
+                      const std::string& warmup_policy = "",
+                      milvus::OpContext* op_ctx = nullptr);
 
     void
     GetColumnSchemaFromParquet(int64_t column_group_id,
@@ -631,7 +711,8 @@ class JsonKeyStats : public ScalarIndex<std::string> {
     LoadColumnGroup(int64_t column_group_id,
                     const std::vector<int64_t>& file_ids,
                     const std::string& warmup_policy = "",
-                    const std::string& override_prefix = "");
+                    const std::string& override_prefix = "",
+                    milvus::OpContext* op_ctx = nullptr);
 
     void
     LoadShreddingMeta(
@@ -646,7 +727,8 @@ class JsonKeyStats : public ScalarIndex<std::string> {
     LoadSharedKeyIndex(const std::vector<std::string>& shared_key_index_files,
                        bool enable_mmap,
                        int64_t index_size,
-                       const std::string& warmup_policy = "");
+                       const std::string& warmup_policy = "",
+                       milvus::OpContext* op_ctx = nullptr);
 
  private:
     proto::schema::FieldSchema schema_;
@@ -698,6 +780,7 @@ class JsonKeyStats : public ScalarIndex<std::string> {
 
     // Meta file for storing layout type map and other metadata
     JsonStatsMeta json_stats_meta_;
+    bool preserves_empty_strings_{false};
     int64_t meta_file_size_{0};
 
     // Friend accessor for unit tests to call private methods safely.

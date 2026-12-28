@@ -50,7 +50,6 @@ struct PreparedVectorInput {
     // File-input shape for admission when dataset is null.
     int64_t rows = 0;
     int64_t dim = 0;
-    std::shared_ptr<uint8_t[]> data;
     std::vector<uint8_t> validity;
     std::unique_ptr<bool[]> valid_data;
     std::vector<size_t> offsets;
@@ -281,6 +280,8 @@ class VectorIndex : public IndexBase {
     }
 
  protected:
+    bool below_min_effective_rows_ = false;
+
     virtual const knowhere::Index<knowhere::IndexNode>&
     GetNativeIndex() const = 0;
 
@@ -296,6 +297,19 @@ class VectorIndex : public IndexBase {
         auto* bytes = reinterpret_cast<uint8_t*>(view.data());
         AssertInfo(bytes != nullptr, "validity window data is null");
         return {bytes + view.offset() / 8, span / 8 + (span % 8 != 0), intra};
+    }
+
+    void
+    NormalizeEmptyEmbListOffsets(std::vector<size_t>& offsets) const {
+        if (offsets.size() != 1 || !HasValidData()) {
+            return;
+        }
+        // A legacy singleton plus validity describes empty parent lists,
+        // including historic L2 indexes. A zero-element marker has no bitmap.
+        const auto valid_count = GetValidCount();
+        if (valid_count > 0) {
+            offsets.resize(static_cast<size_t>(valid_count) + 1, 0);
+        }
     }
 
     void

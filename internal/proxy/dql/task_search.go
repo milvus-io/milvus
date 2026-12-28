@@ -30,6 +30,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/exprutil"
 	"github.com/milvus-io/milvus/internal/util/function/embedding"
 	"github.com/milvus-io/milvus/internal/util/function/models"
+	"github.com/milvus-io/milvus/internal/util/grpcclient"
 	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/internal/util/shallowcopy"
 	"github.com/milvus-io/milvus/pkg/v3/common"
@@ -323,7 +324,7 @@ func (t *SearchTask) PreExecute(ctx context.Context) error {
 
 	// Currently, we get vectors by requery. Once we support getting vectors from search,
 	// searches with small result size could no longer need requery.
-	traceVal, _ := funcutil.GetAttrByKeyFromRepeatedKV(PipelineTraceKey, t.request.GetSearchParams())
+	traceVal, _ := funcutil.TryGetAttrByKeyFromRepeatedKV(PipelineTraceKey, t.request.GetSearchParams())
 	t.traceEnabled = strings.EqualFold(traceVal, "true")
 	timezone, exist := funcutil.TryGetAttrByKeyFromRepeatedKV(common.TimezoneKey, t.request.SearchParams)
 	if exist {
@@ -484,12 +485,10 @@ func (t *SearchTask) initSearchAggregation() error {
 		return merr.WrapErrParameterInvalidMsg("highlighter and search_aggregation cannot be used simultaneously")
 	}
 
-	groupByField, err := funcutil.GetAttrByKeyFromRepeatedKV(GroupByFieldKey, t.request.GetSearchParams())
-	if err == nil && strings.TrimSpace(groupByField) != "" {
+	if groupByField, ok := funcutil.TryGetAttrByKeyFromRepeatedKV(GroupByFieldKey, t.request.GetSearchParams()); ok && strings.TrimSpace(groupByField) != "" {
 		return merr.WrapErrParameterInvalidMsg("group_by_field and search_aggregation cannot be used simultaneously")
 	}
-	groupByFields, err := funcutil.GetAttrByKeyFromRepeatedKV(GroupByFieldsKey, t.request.GetSearchParams())
-	if err == nil && strings.TrimSpace(groupByFields) != "" {
+	if groupByFields, ok := funcutil.TryGetAttrByKeyFromRepeatedKV(GroupByFieldsKey, t.request.GetSearchParams()); ok && strings.TrimSpace(groupByFields) != "" {
 		return merr.WrapErrParameterInvalidMsg("group_by_fields and search_aggregation cannot be used simultaneously")
 	}
 
@@ -555,9 +554,9 @@ func (t *SearchTask) initAdvancedSearchRequest(ctx context.Context) error {
 
 	// Old SDK hybrid callers pass only singular group_by_field; output must
 	// downgrade plural→singular the same way the non-advanced path does.
-	_, errGroupByField := funcutil.GetAttrByKeyFromRepeatedKV(GroupByFieldKey, t.request.GetSearchParams())
-	_, errGroupByFields := funcutil.GetAttrByKeyFromRepeatedKV(GroupByFieldsKey, t.request.GetSearchParams())
-	t.legacyGroupByWire = errGroupByField == nil && errGroupByFields != nil && t.request.GetSearchAggregation() == nil
+	_, hasGroupByField := funcutil.TryGetAttrByKeyFromRepeatedKV(GroupByFieldKey, t.request.GetSearchParams())
+	_, hasGroupByFields := funcutil.TryGetAttrByKeyFromRepeatedKV(GroupByFieldsKey, t.request.GetSearchParams())
+	t.legacyGroupByWire = hasGroupByField && !hasGroupByFields && t.request.GetSearchAggregation() == nil
 
 	var err error
 	var filterPlanSize int64
@@ -617,6 +616,7 @@ func (t *SearchTask) initAdvancedSearchRequest(ctx context.Context) error {
 	t.hybridSubSearchInfos = make([]hybridSubSearchInfo, len(t.request.GetSubReqs()))
 	t.hybridElementLevel = false
 	queryFieldIDs := []int64{}
+	searchAllPartitions := false
 	for index, subReq := range t.request.GetSubReqs() {
 		l2Chains, querynodeFunctionChains, err := splitFunctionChainsByStage(subReq.GetFunctionChains())
 		if err != nil {
@@ -722,8 +722,7 @@ func (t *SearchTask) initAdvancedSearchRequest(ctx context.Context) error {
 		}
 
 		// set analyzer name for sub search
-		analyzer, err := funcutil.GetAttrByKeyFromRepeatedKV(AnalyzerKey, subReq.GetSearchParams())
-		if err == nil {
+		if analyzer, ok := funcutil.TryGetAttrByKeyFromRepeatedKV(AnalyzerKey, subReq.GetSearchParams()); ok {
 			internalSubReq.AnalyzerName = analyzer
 		}
 
@@ -747,6 +746,9 @@ func (t *SearchTask) initAdvancedSearchRequest(ctx context.Context) error {
 			if len(partitionIDs) > 0 {
 				internalSubReq.PartitionIDs = partitionIDs
 				t.partitionIDsSet.Upsert(partitionIDs...)
+			} else {
+				// An unrestricted sub-search makes the union unrestricted too.
+				searchAllPartitions = true
 			}
 		} else {
 			internalSubReq.PartitionIDs = t.GetPartitionIDs()
@@ -821,6 +823,9 @@ func (t *SearchTask) initAdvancedSearchRequest(ctx context.Context) error {
 
 	if t.partitionKeyMode {
 		t.PartitionIDs = t.partitionIDsSet.Collect()
+		if searchAllPartitions {
+			t.PartitionIDs = nil
+		}
 	}
 
 	logSearchPlaceholders(ctx, log, t.request, t.queryInfos)
@@ -962,9 +967,9 @@ func (t *SearchTask) initSearchRequest(ctx context.Context) error {
 	log := mlog.With(mlog.Int64("collID", t.GetCollectionID()), mlog.String("collName", t.collectionName))
 
 	// Old SDK: group_by_field only, no group_by_fields, no agg → output as singular.
-	_, errGroupByField := funcutil.GetAttrByKeyFromRepeatedKV(GroupByFieldKey, t.request.GetSearchParams())
-	_, errGroupByFields := funcutil.GetAttrByKeyFromRepeatedKV(GroupByFieldsKey, t.request.GetSearchParams())
-	t.legacyGroupByWire = errGroupByField == nil && errGroupByFields != nil && t.request.GetSearchAggregation() == nil
+	_, hasGroupByField := funcutil.TryGetAttrByKeyFromRepeatedKV(GroupByFieldKey, t.request.GetSearchParams())
+	_, hasGroupByFields := funcutil.TryGetAttrByKeyFromRepeatedKV(GroupByFieldsKey, t.request.GetSearchParams())
+	t.legacyGroupByWire = hasGroupByField && !hasGroupByFields && t.request.GetSearchAggregation() == nil
 
 	plan, queryInfo, offset, isIterator, orderByFields, searchType, err := t.tryGeneratePlan(
 		t.request.GetSearchParams(),
@@ -1020,8 +1025,7 @@ func (t *SearchTask) initSearchRequest(ctx context.Context) error {
 		return merr.WrapErrParameterInvalidMsg("order_by and function rerank cannot be used together: they specify conflicting sort criteria")
 	}
 
-	analyzer, err := funcutil.GetAttrByKeyFromRepeatedKV(AnalyzerKey, t.request.GetSearchParams())
-	if err == nil {
+	if analyzer, ok := funcutil.TryGetAttrByKeyFromRepeatedKV(AnalyzerKey, t.request.GetSearchParams()); ok {
 		t.AnalyzerName = analyzer
 	}
 
@@ -1274,8 +1278,8 @@ func (t *SearchTask) tryGeneratePlan(
 	membershipBudget *planparserv2.MembershipPreflightBudget,
 	functionRerank bool,
 ) (*planpb.PlanNode, *planpb.QueryInfo, int64, bool, []OrderByField, internalpb.SearchType, error) {
-	annsFieldName, err := funcutil.GetAttrByKeyFromRepeatedKV(AnnsFieldKey, params)
-	if err != nil || len(annsFieldName) == 0 {
+	annsFieldName, ok := funcutil.TryGetAttrByKeyFromRepeatedKV(AnnsFieldKey, params)
+	if !ok || len(annsFieldName) == 0 {
 		vecFields := typeutil.GetVectorFieldSchemas(t.schema.CollectionSchema)
 		if len(vecFields) == 0 {
 			return nil, nil, 0, false, nil, internalpb.SearchType_DEFAULT, merr.WrapErrParameterInvalidMsg(AnnsFieldKey + " not found in schema")
@@ -1375,7 +1379,6 @@ func (t *SearchTask) tryParsePartitionIDsFromPlan(plan *planpb.PlanNode) ([]int6
 func (t *SearchTask) Execute(ctx context.Context) error {
 	ctx, sp := otel.Tracer(typeutil.ProxyRole).Start(ctx, "Proxy-Search-Execute")
 	defer sp.End()
-	log := mlog.WithLazy(mlog.Int64("nq", t.GetNq()))
 
 	tr := timerecord.NewTimeRecorder(fmt.Sprintf("proxy execute search %d", t.ID()))
 	defer tr.CtxElapse(ctx, "done")
@@ -1391,7 +1394,21 @@ func (t *SearchTask) Execute(ctx context.Context) error {
 		CollectionName: t.collectionName,
 		Nq:             t.Nq,
 		Exec:           t.searchShard,
+		StatsClass:     "search/" + t.ConsistencyLevel.String(),
 	}
+	cfg := &paramtable.Get().ProxyCfg
+	if cfg.EnableReduceStream.GetAsBool() && t.supportsStreamingReduce() {
+		return t.executeSearchStream(ctx, workload, cfg.ReduceStreamChunkBytes.GetAsInt64())
+	}
+	// Only the unary callback publishes through shardclient.CommitAttempt and
+	// completes before LBPolicyImpl.Execute's errgroup cancels its derived ctx.
+	workload.Hedgeable = true
+	workload.ReadOnly = true
+	return t.executeSearch(ctx, workload)
+}
+
+func (t *SearchTask) executeSearch(ctx context.Context, workload shardclient.CollectionWorkLoad) error {
+	log := mlog.WithLazy(mlog.Int64("nq", t.GetNq()))
 	if NamespacePartitionKeyModeEnabled(t.schema.CollectionSchema) && t.request.Namespace != nil {
 		channelNames, err := t.chMgr.GetVChannels(t.CollectionID)
 		if err != nil {
@@ -1576,9 +1593,18 @@ func (t *SearchTask) PostExecute(ctx context.Context) error {
 	t.result.Results.PrimaryFieldName = primaryFieldSchema.GetName()
 	if t.isIterator && len(t.queryInfos) == 1 && t.queryInfos[0] != nil {
 		if iterInfo := t.queryInfos[0].GetSearchIteratorV2Info(); iterInfo != nil {
+			bound := getLastBound(t.result, iterInfo.LastBound, getMetricType(toReduceResults))
+			hasPK, pkBytes, elemIdx := lastPageCursorState(t.result.Results)
 			t.result.Results.SearchIteratorV2Results = &schemapb.SearchIteratorV2Results{
 				Token:     iterInfo.GetToken(),
-				LastBound: getLastBound(t.result, iterInfo.LastBound, getMetricType(toReduceResults)),
+				LastBound: bound,
+				Cursor: encodeSearchIterCursor(
+					bound,
+					primaryFieldSchema.GetDataType(),
+					hasPK,
+					pkBytes,
+					elemIdx,
+				),
 			}
 		}
 	}
@@ -1646,13 +1672,7 @@ func (t *SearchTask) PostExecute(ctx context.Context) error {
 
 func (t *SearchTask) searchShard(ctx context.Context, nodeID int64, qn types.QueryNodeClient, channel string) error {
 	ctx = retry.WithMaxAttemptsContext(ctx, 1)
-	searchReq := shallowcopy.ShallowCopySearchRequest(t.SearchRequest, nodeID)
-	req := &querypb.SearchRequest{
-		Req:             searchReq,
-		DmlChannels:     []string{channel},
-		Scope:           querypb.DataScope_All,
-		TotalChannelNum: int32(1),
-	}
+	req := t.shardSearchRequest(nodeID, channel)
 
 	log := mlog.With(mlog.Int64("collection", t.GetCollectionID()),
 		mlog.Int64s("partitionIDs", t.GetPartitionIDs()),
@@ -1665,7 +1685,9 @@ func (t *SearchTask) searchShard(ctx context.Context, nodeID int64, qn types.Que
 	result, err = qn.Search(ctx, req)
 	if err != nil {
 		log.Warn(ctx, "QueryNode search return error", mlog.Err(err))
-		t.shardClientMgr.InvalidateShardLeaderCache([]int64{t.GetCollectionID()})
+		if !errors.Is(ctx.Err(), context.Canceled) && !grpcclient.IsRequestNotDispatched(err) {
+			t.shardClientMgr.InvalidateShardLeaderCache([]int64{t.GetCollectionID()})
+		}
 		return err
 	}
 	if result.GetStatus().GetErrorCode() == commonpb.ErrorCode_NotShardLeader {
@@ -1680,7 +1702,13 @@ func (t *SearchTask) searchShard(ctx context.Context, nodeID int64, qn types.Que
 		if errors.Is(statusErr, merr.ErrCollectionNotLoaded) {
 			t.shardClientMgr.InvalidateShardLeaderCache([]int64{t.GetCollectionID()})
 		}
+		if t.node != nil {
+			statusErr = shardclient.MarkPartitionNotLoaded(ctx, t.node.MixCoord(), t.GetCollectionID(), t.GetPartitionIDs(), statusErr)
+		}
 		return errors.Wrapf(statusErr, "fail to search on QueryNode %d", nodeID)
+	}
+	if !shardclient.CommitAttempt(ctx) {
+		return shardclient.ErrAttemptSuperseded
 	}
 	if t.resultBuf != nil {
 		t.resultBuf.Insert(result)
@@ -1691,6 +1719,15 @@ func (t *SearchTask) searchShard(ctx context.Context, nodeID int64, qn types.Que
 	t.lb.UpdateCostMetrics(nodeID, result.CostAggregation)
 
 	return nil
+}
+
+func (t *SearchTask) shardSearchRequest(nodeID int64, channel string) *querypb.SearchRequest {
+	return &querypb.SearchRequest{
+		Req:             shallowcopy.ShallowCopySearchRequest(t.SearchRequest, nodeID),
+		DmlChannels:     []string{channel},
+		Scope:           querypb.DataScope_All,
+		TotalChannelNum: 1,
+	}
 }
 
 func (t *SearchTask) estimateResultSize(nq int64, topK int64) (int64, error) {

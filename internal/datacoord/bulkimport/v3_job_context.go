@@ -95,9 +95,7 @@ func ImportV3JobTransitTo(
 		return err
 	}
 	if stage, ok := importV3StageOfState[from]; ok {
-		if tr := job.GetTR(); tr != nil {
-			newImportV3JobMetrics(job).observeStage(stage, tr.RecordSpan())
-		}
+		newImportV3JobMetrics(job).observeStage(stage, job.StageElapsed())
 	}
 	return nil
 }

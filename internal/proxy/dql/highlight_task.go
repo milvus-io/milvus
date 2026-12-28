@@ -64,6 +64,10 @@ func (t *HighlightTask) Name() string {
 	return HighlightTaskName
 }
 
+func (*HighlightTask) IsSubTask() bool {
+	return true
+}
+
 func (t *HighlightTask) Type() commonpb.MsgType {
 	return t.Base.MsgType
 }
@@ -110,11 +114,12 @@ func (t *HighlightTask) getHighlightOnShardleader(ctx context.Context, nodeID in
 
 func (t *HighlightTask) Execute(ctx context.Context) error {
 	err := t.lb.ExecuteOneChannel(ctx, shardclient.CollectionWorkLoad{
-		Db:             t.dbName,
-		CollectionName: t.collectionName,
-		CollectionID:   t.collectionID,
-		Nq:             int64(len(t.GetTopks()) * len(t.GetTasks())),
-		Exec:           t.getHighlightOnShardleader,
+		OverloadRetryable: true,
+		Db:                t.dbName,
+		CollectionName:    t.collectionName,
+		CollectionID:      t.collectionID,
+		Nq:                int64(len(t.GetTopks()) * len(t.GetTasks())),
+		Exec:              t.getHighlightOnShardleader,
 	})
 
 	return err

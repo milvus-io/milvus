@@ -59,6 +59,10 @@ func TestRawDataV3Suite(t *testing.T) {
 	suite.Run(t, new(RawDataV3Suite))
 }
 
+func (s *RawDataV3Suite) TestNullDefaultAndEmptyValues() {
+	s.runRawDataCampaign(newRawValuesCampaign(), "")
+}
+
 func (s *RawDataV3Suite) TestParquetRawScalar() {
 	c := newRawScalarCampaign()
 	// A constant remains exactly checkable if rows split across files or segments.
@@ -269,7 +273,7 @@ func (s *rawDataSuite) reloadRawDataV3(description *milvuspb.DescribeCollectionR
 // in each key mode; never obtain the DEK from a production plugin or reader.
 func (s *RawDataV3Suite) assertParquetKeyModes(sample parquetKeySample, collectionID int64) {
 	raw, rows, objectPath := sample.raw, sample.object.Rows, sample.object.Path
-	key := fixtureParquetKey(s.T(), sample.edek, s.ezID, collectionID)
+	key := fixtureDataKey(s.T(), sample.edek, s.ezID, collectionID)
 	digest := sha256.Sum256(raw)
 	table, err := inspector.ReadEncryptedParquet(raw, key)
 	s.Require().NoError(err, "correct key must read the complete representative object")

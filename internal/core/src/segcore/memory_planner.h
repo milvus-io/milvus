@@ -19,10 +19,12 @@
 #include <arrow/table.h>
 #include <cstddef>
 #include <cstdint>
+#include <folly/ScopeGuard.h>
 #include <functional>
 #include <future>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "common/Channel.h"
@@ -33,8 +35,24 @@
 #include "milvus-storage/filesystem/fs.h"
 #include "milvus-storage/format/parquet/file_reader.h"
 #include "milvus-storage/reader.h"
+#include "storage/ThreadPool.h"
 
 namespace milvus::segcore {
+
+// Consumers read the channel before calling future.get(). Rejection must
+// unblock them, while a task accepted before an enqueue error still owns close.
+template <typename Channel, typename Producer>
+std::future<void>
+SubmitChannelProducer(ThreadPool& pool,
+                      const std::shared_ptr<Channel>& channel,
+                      Producer producer) {
+    return pool.Submit(
+        [rejected = folly::makeGuard([channel] { channel->close(); }),
+         producer = std::move(producer)]() mutable {
+            rejected.dismiss();
+            producer();
+        });
+}
 
 using PreparedParquetFiles =
     std::vector<std::shared_ptr<milvus_storage::PreparedParquetFile>>;
@@ -79,6 +97,7 @@ class ParallelDegreeSplitStrategy : public RowGroupSplitStrategy {
  * @param schema: schema of the data, if not provided, storage v2 will read all columns of the files.
  * @param prepared_files: contexts from metadata discovery, in remote_files order.
  * If omitted, prepare each file once before splitting it into reader tasks.
+ * @param op_ctx: optional operation context for cooperative cancellation.
  */
 void
 LoadWithStrategy(const std::vector<std::string>& remote_files,
@@ -90,7 +109,8 @@ LoadWithStrategy(const std::vector<std::string>& remote_files,
                  const std::shared_ptr<arrow::Schema> schema = nullptr,
                  milvus::proto::common::LoadPriority priority =
                      milvus::proto::common::LoadPriority::HIGH,
-                 const PreparedParquetFiles& prepared_files = {});
+                 const PreparedParquetFiles& prepared_files = {},
+                 milvus::OpContext* op_ctx = nullptr);
 
 // ---- Cell-batch loading ----
 
@@ -170,6 +190,16 @@ LoadCellBatchAsync(milvus::OpContext* op_ctx,
                    int64_t memory_limit,
                    milvus::proto::common::LoadPriority priority,
                    CellFinalizeFunc finalize_cell);
+
+// Return cells in request order. The caller guards outstanding futures
+// from submission through collection, including errors before this call.
+std::vector<std::pair<int64_t, std::unique_ptr<GroupChunk>>>
+CollectCellBatches(OpContext* ctx,
+                   int64_t segment_id,
+                   const std::string& key,
+                   const std::string& operation,
+                   const std::vector<int64_t>& cids,
+                   std::vector<CellLoadFuture>& futures);
 
 /**
  * Creates a BatchReaderFactory that reads from Parquet files via

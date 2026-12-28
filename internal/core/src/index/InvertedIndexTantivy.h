@@ -76,10 +76,6 @@ get_tantivy_data_type(proto::schema::DataType data_type) {
             return TantivyDataType::Text;
         }
 
-        case proto::schema::DataType::JSON: {
-            return TantivyDataType::JSON;
-        }
-
         default:
             ThrowInfo(ErrorCode::NotImplemented,
                       fmt::format("not implemented data type: {}", data_type));
@@ -180,6 +176,14 @@ class InvertedIndexTantivy : public ScalarIndex<T> {
 
     TargetBitmap
     IsNotNull() override;
+
+    std::optional<BitmapValidity>
+    SharedValidity() const override {
+        if (is_growing_ || !valid_bitmap_) {
+            return std::nullopt;
+        }
+        return BitmapValidity::Share(validity_kind_, valid_bitmap_);
+    }
 
     const TargetBitmap
     InApplyFilter(
@@ -417,6 +421,7 @@ class InvertedIndexTantivy : public ScalarIndex<T> {
     // including nested indexes whose result domain contains only elements
     // from valid rows.
     std::shared_ptr<const TargetBitmap> valid_bitmap_{};
+    ValidityKind validity_kind_{ValidityKind::AllValid};
 
     // Build valid_bitmap_ from null_offset_. FinalizeSealed() calls this after
     // the tantivy reader exists (Count() reads through wrapper_).
@@ -455,6 +460,10 @@ class InvertedIndexTantivy : public ScalarIndex<T> {
     // `is_nested_index_` can only be true for array data type. When it's true,
     // every element in the array is treated as a separate document in the index.
     bool is_nested_index_{false};
+
+    // Whether array elements themselves can be null (element-domain validity
+    // stored in `null_offset_` rather than ignoring row-domain `null_offset_`).
+    bool element_nullable_{false};
 };
 
 template <>

@@ -9,6 +9,7 @@
 // is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express
 // or implied. See the License for the specific language governing permissions and limitations under the License
 
+#include <arrow/c/bridge.h>
 #include <glog/logging.h>
 #include <string.h>
 #include <exception>
@@ -37,7 +38,9 @@
 #include "index/json_stats/JsonKeyStats.h"
 #include "indexbuilder/IndexCreatorBase.h"
 #include "indexbuilder/IndexFactory.h"
+#include "indexbuilder/ScalarIndexCreator.h"
 #include "indexbuilder/VecIndexCreator.h"
+#include "storage/StatusToErrorCode.h"
 #include "indexbuilder/index_c.h"
 #include "indexbuilder/type_c.h"
 #include "knowhere/binaryset.h"
@@ -214,10 +217,24 @@ get_storage_column_mapping(
 }
 
 void
-configure_manifest_file_manager_context(
+configure_file_manager_context(
     milvus::storage::FileManagerContext& file_manager_context,
     const milvus::proto::indexcgo::BuildIndexInfo& build_index_info,
     const milvus::storage::StorageConfig& storage_config) {
+    if (build_index_info.has_struct_text_source()) {
+        const auto& source = build_index_info.struct_text_source();
+        milvus::storage::StructTextIndexSource native_source;
+        if (source.has_sibling_field_schema()) {
+            native_source.sibling_field_schema = source.sibling_field_schema();
+        }
+        native_source.sibling_insert_files.assign(
+            source.sibling_insert_files().begin(),
+            source.sibling_insert_files().end());
+        native_source.candidate_sibling_schemas.assign(
+            source.candidate_sibling_schemas().begin(),
+            source.candidate_sibling_schemas().end());
+        file_manager_context.struct_text_source = std::move(native_source);
+    }
     if (build_index_info.manifest().empty()) {
         return;
     }
@@ -230,14 +247,7 @@ configure_manifest_file_manager_context(
                                      build_index_info.external_source(),
                                      build_index_info.external_spec());
     }
-    // Widen the per-round read window for index-build manifest reads when
-    // configured. With loon's 32MB default each prefetch round admits a
-    // single 64MB-class row group, so the whole raw-data download degrades
-    // to one S3 range read at a time; a wider window lets one round span
-    // multiple row groups whose column chunks are prefetched in parallel
-    // on the arrow IO thread pool.
-    milvus::storage::LoonFFIPropertiesSingleton::GetInstance()
-        .ApplyIndexBuildReadWindow(*loon_properties);
+    SetReadBatchBytes(*loon_properties, build_index_info.read_batch_bytes());
     file_manager_context.set_loon_ffi_properties(loon_properties);
 
     auto is_milvus_table =
@@ -273,7 +283,18 @@ get_config(std::unique_ptr<milvus::proto::indexcgo::BuildIndexInfo>& info) {
     if (info->partition_key_isolation()) {
         config[PARTITION_KEY_ISOLATION_KEY] = info->partition_key_isolation();
     }
+    // Only the worker request can enable the gate.
+    config.erase(MIN_EFFECTIVE_ROWS_KEY);
+    const auto type = static_cast<DataType>(info->field_schema().data_type());
+    if (info->min_effective_rows() > 0 && info->field_schema().nullable() &&
+        IsOrdinaryVectorDataType(type)) {
+        config[MIN_EFFECTIVE_ROWS_KEY] = info->min_effective_rows();
+    }
     config[INDEX_NUM_ROWS_KEY] = info->num_rows();
+    config[INDEX_FIELD_SIZE_KEY] = info->field_size();
+    config[INDEX_READ_BATCH_BYTES_KEY] = info->read_batch_bytes() > 0
+                                             ? info->read_batch_bytes()
+                                             : DEFAULT_FIELD_MAX_MEMORY_LIMIT;
     config[STORAGE_VERSION_KEY] = info->storage_version();
     if (info->storage_version() == STORAGE_V2 ||
         info->storage_version() == STORAGE_V3) {
@@ -366,7 +387,7 @@ CreateIndexBuilder(CIndex* res_index,
             fileManagerContext.set_stats_base_path(
                 build_index_info->stats_base_path());
         }
-        configure_manifest_file_manager_context(
+        configure_file_manager_context(
             fileManagerContext, *build_index_info, storage_config);
 
         if (build_index_info->has_storage_plugin_context()) {
@@ -430,6 +451,25 @@ CStatus
 LoadIndexData(CIndex index) {
     try {
         static_cast<milvus::indexbuilder::IndexCreatorBase*>(index)->LoadData();
+        return CStatus{Success, ""};
+    }
+    CGO_CATCH_AND_RETURN_CSTATUS
+}
+
+CStatus
+BuildTextIndexFromArrow(CIndex index, struct ArrowArrayStream* input) {
+    try {
+        auto* creator = dynamic_cast<indexbuilder::ScalarIndexCreator*>(
+            static_cast<indexbuilder::IndexCreatorBase*>(index));
+        AssertInfo(creator && input && input->release,
+                   "invalid text index input");
+        auto reader = arrow::ImportRecordBatchReader(input);
+        if (!reader.ok()) {
+            ThrowInfo(storage::ArrowStatusToErrorCode(reader.status()),
+                      "Cannot import sorted text: {}",
+                      reader.status().ToString());
+        }
+        creator->BuildText(**reader);
         return CStatus{Success, ""};
     }
     CGO_CATCH_AND_RETURN_CSTATUS
@@ -516,7 +556,7 @@ BuildJsonKeyIndex(ProtoLayoutInterface result,
         fileManagerContext.set_stats_base_path(
             build_index_info->stats_base_path());
 
-        configure_manifest_file_manager_context(
+        configure_file_manager_context(
             fileManagerContext, *build_index_info, storage_config);
 
         if (build_index_info->has_storage_plugin_context()) {
@@ -580,6 +620,7 @@ BuildTextIndex(ProtoLayoutInterface result,
         auto storage_config =
             get_storage_config(build_index_info->storage_config());
         auto config = get_config(build_index_info);
+        config["is_text_match"] = true;
 
         // init file manager
         milvus::storage::FieldDataMeta field_meta{
@@ -608,7 +649,7 @@ BuildTextIndex(ProtoLayoutInterface result,
         fileManagerContext.set_stats_base_path(
             build_index_info->stats_base_path());
 
-        configure_manifest_file_manager_context(
+        configure_file_manager_context(
             fileManagerContext, *build_index_info, storage_config);
 
         if (build_index_info->has_storage_plugin_context()) {

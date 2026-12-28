@@ -18,6 +18,7 @@ package externalspec
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/url"
 	"strconv"
 	"strings"
@@ -101,6 +102,90 @@ func TestParseExternalSpec_AddressRejected(t *testing.T) {
 	_, err := ParseExternalSpec(`{"format":"parquet","extfs":{"address":"https://s3.us-west-2.amazonaws.com"}}`)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "not allowed")
+}
+
+// encoding/json reads a top-level key that equals an ExternalSpec field
+// ignoring case as that field, and so does the C++ reader, so a lone
+// non-canonical spelling is accepted. A spec that sets one key twice is
+// rejected: encoding/json would merge or override it.
+func TestParseExternalSpec_NonCanonicalKeys(t *testing.T) {
+	cases := []struct {
+		name    string
+		spec    string
+		wantErr string // empty: accepted
+	}{
+		{name: "canonical keys", spec: `{"format":"parquet","columns":["a"],"snapshot_id":"7","extfs":{"cloud_provider":"aliyun","region":"cn-hangzhou","use_iam":"true"}}`},
+		{name: "unknown top-level key", spec: `{"format":"parquet","comment":"kept"}`},
+		{name: "unknown keys differing only by case", spec: `{"comment":"a","Comment":"b"}`},
+		{name: "null extfs", spec: `{"extfs":null}`},
+		{name: "escaped canonical key", spec: `{"\u0065xtfs":{"region":"us-west-2"}}`},
+		{name: "lone surrogate escape in unknown key", spec: `{"comment\ud800":"x","extfs":{"region":"us-west-2"}}`},
+		{name: "case-variant extfs alone", spec: `{"Extfs":{"region":"us-west-2"}}`},
+		{name: "case-variant format", spec: `{"Format":"lance-table"}`},
+		{name: "case-variant columns", spec: `{"COLUMNS":["a"]}`},
+		{name: "case-variant snapshot_id", spec: `{"format":"iceberg-table","Snapshot_ID":"7"}`},
+		{name: "Unicode long s folds to extfs", spec: "{\"extf\u017f\":{\"region\":\"us-west-2\"}}"},
+
+		{name: "duplicate extfs", spec: `{"extfs":{"use_iam":"true"},"extfs":{"use_iam":"false","access_key_id":"AK","access_key_value":"SK"}}`, wantErr: `external spec key "extfs" is duplicated`},
+		{name: "duplicate extfs spelled with an escape", spec: `{"extfs":{"use_iam":"true"},"\u0065xtfs":{"use_iam":"false"}}`, wantErr: `external spec key "extfs" is duplicated`},
+		{name: "duplicate format", spec: `{"format":"parquet","format":"lance-table"}`, wantErr: `external spec key "format" is duplicated`},
+		{name: "duplicate unknown top-level key", spec: `{"comment":"a","comment":"b"}`, wantErr: `external spec key "comment" is duplicated`},
+		{name: "case-variant extfs after extfs", spec: `{"extfs":{"use_iam":"true"},"EXTFS":{"use_iam":"false"}}`, wantErr: `external spec keys "extfs" and "EXTFS" differ only in case; set the key once`},
+		{name: "two case variants of extfs", spec: `{"Extfs":{"use_iam":"true"},"EXTFS":{"use_iam":"false"}}`, wantErr: `external spec keys "Extfs" and "EXTFS" differ only in case`},
+		{name: "case-variant format before format", spec: `{"Format":"lance-table","format":"parquet"}`, wantErr: `external spec keys "Format" and "format" differ only in case`},
+		{name: "Unicode long s collides with extfs", spec: "{\"extfs\":{\"region\":\"us-east-1\"},\"extf\u017f\":{\"region\":\"us-west-2\"}}", wantErr: `differ only in case`},
+
+		{name: "duplicate extfs key", spec: `{"extfs":{"use_iam":"true","use_iam":"false"}}`, wantErr: `extfs key "use_iam" is duplicated`},
+		{name: "duplicate extfs key with empty value", spec: `{"extfs":{"access_key_id":"AK","access_key_id":""}}`, wantErr: `extfs key "access_key_id" is duplicated`},
+		{name: "case-variant extfs key", spec: `{"extfs":{"Use_IAM":"true"}}`, wantErr: `extfs key "Use_IAM" must be written as "use_iam"`},
+		{name: "case-variant key in a case-variant extfs", spec: `{"Extfs":{"Use_IAM":"true"}}`, wantErr: `extfs key "Use_IAM" must be written as "use_iam"`},
+		{name: "duplicate key in a case-variant extfs", spec: `{"EXTFS":{"region":"a","region":"b"}}`, wantErr: `extfs key "region" is duplicated`},
+		{name: "Kelvin sign folds to extfs key", spec: "{\"extfs\":{\"access_\u212aey_id\":\"AK\"}}", wantErr: `must be written as "access_key_id"`},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			_, err := ParseExternalSpec(c.spec)
+			if c.wantErr == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorIs(t, err, merr.ErrParameterInvalid)
+			assert.Contains(t, err.Error(), c.wantErr)
+		})
+	}
+}
+
+// A lone non-canonical spelling is read as the canonical key, as the C++ reader
+// reads it.
+func TestParseExternalSpec_LoneCaseVariantsAreRead(t *testing.T) {
+	spec, err := ParseExternalSpec(`{"Format":"iceberg-table","Snapshot_ID":"7","COLUMNS":["a"],"EXTFS":{"region":"us-west-2"}}`)
+	require.NoError(t, err)
+	assert.Equal(t, "iceberg-table", spec.Format)
+	require.NotNil(t, spec.SnapshotID)
+	assert.Equal(t, int64(7), *spec.SnapshotID)
+	assert.Equal(t, []string{"a"}, spec.Columns)
+	assert.Equal(t, map[string]string{"region": "us-west-2"}, spec.Extfs)
+}
+
+// Go used to merge the two extfs objects and validate AK/SK, while the C++
+// reader applied only the first one and read with the node identity.
+func TestValidateSourceAndSpec_RejectsAmbiguousExtfs(t *testing.T) {
+	const source = "oss://bucket/prefix/"
+	const iam = `{"cloud_provider":"aliyun","region":"cn-hangzhou","use_iam":"true"}`
+	const aksk = `{"cloud_provider":"aliyun","region":"cn-hangzhou","use_iam":"false","access_key_id":"AK","access_key_value":"SK"}`
+
+	require.NoError(t, ValidateSourceAndSpec(source, `{"format":"parquet","extfs":`+aksk+`}`))
+	require.NoError(t, ValidateSourceAndSpec(source, `{"format":"parquet","extfs":`+iam+`}`, serverIdentityPolicy(t)))
+
+	for _, spec := range []string{
+		`{"format":"parquet","extfs":` + iam + `,"extfs":` + aksk + `}`,
+		`{"format":"parquet","extfs":` + iam + `,"Extfs":` + aksk + `}`,
+		`{"format":"parquet","Extfs":` + aksk + `,"extfs":` + iam + `}`,
+	} {
+		err := ValidateSourceAndSpec(source, spec)
+		require.ErrorIs(t, err, merr.ErrParameterInvalid, spec)
+		assert.Contains(t, err.Error(), "external_spec is invalid", spec)
+	}
 }
 
 func TestValidateExternalSource(t *testing.T) {
@@ -194,6 +279,15 @@ func TestRedactExternalSource(t *testing.T) {
 
 // minimalValidSpec returns an extfs block that ValidateExtfsComplete accepts
 // for AWS-family schemes: AK/SK pair + region.
+// serverIdentityPolicy is the policy of a deployment that sets
+// common.security.allowExternalTableServerIdentity=true.
+func serverIdentityPolicy(t *testing.T) *specutil.BrokerPolicy {
+	t.Helper()
+	policy, err := specutil.NewBrokerPolicy(nil)
+	require.NoError(t, err)
+	return policy.WithServerIdentity(true)
+}
+
 func minimalValidSpec() string {
 	return `{"format":"parquet","extfs":{"access_key_id":"AK","access_key_value":"SK","region":"us-east-1","cloud_provider":"aws"}}`
 }
@@ -326,13 +420,13 @@ func TestValidateSourceAndSpec(t *testing.T) {
 
 	t.Run("role_arn_mode", func(t *testing.T) {
 		err := ValidateSourceAndSpec("s3://bucket/prefix",
-			`{"format":"parquet","extfs":{"role_arn":"arn:aws:iam::1:role/r","region":"us-east-1","cloud_provider":"aws"}}`)
+			`{"format":"parquet","extfs":{"role_arn":"arn:aws:iam::1:role/r","region":"us-east-1","cloud_provider":"aws"}}`, serverIdentityPolicy(t))
 		assert.NoError(t, err)
 	})
 
 	t.Run("use_iam_alone_mode", func(t *testing.T) {
 		err := ValidateSourceAndSpec("s3://bucket/prefix",
-			`{"format":"parquet","extfs":{"use_iam":"true","region":"us-east-1","cloud_provider":"aws"}}`)
+			`{"format":"parquet","extfs":{"use_iam":"true","region":"us-east-1","cloud_provider":"aws"}}`, serverIdentityPolicy(t))
 		assert.NoError(t, err)
 	})
 
@@ -360,15 +454,30 @@ func TestValidateSourceAndSpec(t *testing.T) {
 		requireParameterInvalid(t, err)
 	})
 
+	// Credential mode errors suggest access keys or a Broker. They do not
+	// suggest anonymous=true, which native readers do not accept yet.
+	t.Run("credential_mode_errors_suggest_keys_or_broker", func(t *testing.T) {
+		for _, extfs := range []string{
+			`{"region":"us-east-1","cloud_provider":"aws"}`,
+			`{"anonymous":"true","access_key_id":"AK","access_key_value":"SK","region":"us-east-1","cloud_provider":"aws"}`,
+		} {
+			err := ValidateSourceAndSpec("s3://bucket/prefix", `{"format":"parquet","extfs":`+extfs+`}`)
+			requireParameterInvalid(t, err)
+			assert.Contains(t, err.Error(), "access keys", extfs)
+			assert.Contains(t, err.Error(), "credential broker", extfs)
+			assert.NotContains(t, err.Error(), "anonymous", extfs)
+		}
+	})
+
 	t.Run("gcp_impersonation_mode", func(t *testing.T) {
 		err := ValidateSourceAndSpec("gs://bucket/prefix",
-			`{"format":"parquet","extfs":{"gcp_target_service_account":"sa@proj.iam.gserviceaccount.com","cloud_provider":"gcp"}}`)
+			`{"format":"parquet","extfs":{"gcp_target_service_account":"sa@proj.iam.gserviceaccount.com","cloud_provider":"gcp"}}`, serverIdentityPolicy(t))
 		assert.NoError(t, err)
 	})
 
 	t.Run("gcp_impersonation_with_gcs_scheme", func(t *testing.T) {
 		err := ValidateSourceAndSpec("gcs://bucket/prefix",
-			`{"format":"parquet","extfs":{"gcp_target_service_account":"sa@proj.iam.gserviceaccount.com","cloud_provider":"gcp"}}`)
+			`{"format":"parquet","extfs":{"gcp_target_service_account":"sa@proj.iam.gserviceaccount.com","cloud_provider":"gcp"}}`, serverIdentityPolicy(t))
 		assert.NoError(t, err)
 	})
 
@@ -401,6 +510,41 @@ func TestValidateSourceAndSpec(t *testing.T) {
 			`{"format":"parquet","extfs":{"gcp_target_service_account":"sa@proj.iam.gserviceaccount.com","anonymous":"true","cloud_provider":"gcp"}}`)
 		requireParameterInvalid(t, err)
 	})
+}
+
+func TestValidateSourceAndSpec_StorageType(t *testing.T) {
+	const source = "s3://bucket/prefix"
+	spec := func(storageType string) string {
+		return fmt.Sprintf(`{"format":"parquet","extfs":{"access_key_id":"AK","access_key_value":"SK","region":"us-east-1","cloud_provider":"aws","storage_type":%q}}`, storageType)
+	}
+	for _, storageType := range []string{"", "remote"} {
+		require.NoError(t, ValidateSourceAndSpec(source, spec(storageType)), storageType)
+	}
+	for _, storageType := range []string{"local", "LOCAL", "Remote", " remote", "minio", "opendal"} {
+		err := ValidateSourceAndSpec(source, spec(storageType))
+		require.ErrorIs(t, err, merr.ErrParameterInvalid, storageType)
+		require.ErrorContains(t, err, `extfs.storage_type must be "remote"`, storageType)
+	}
+}
+
+func TestValidateSourceAndSpec_ServerIdentity(t *testing.T) {
+	allowed := serverIdentityPolicy(t)
+	for _, tc := range []struct{ source, spec string }{
+		{"s3://bucket/prefix", `{"format":"parquet","extfs":{"cloud_provider":"aws","region":"us-east-1","use_iam":"true"}}`},
+		{"s3://bucket/prefix", `{"format":"parquet","extfs":{"cloud_provider":"aws","region":"us-east-1","role_arn":"arn:aws:iam::123456789012:role/reader"}}`},
+		{"gs://bucket/prefix", `{"format":"parquet","extfs":{"cloud_provider":"gcp","use_iam":"true"}}`},
+		{"gs://bucket/prefix", `{"format":"parquet","extfs":{"cloud_provider":"gcp","gcp_target_service_account":"reader@project.iam.gserviceaccount.com"}}`},
+		{"azure://account.blob.core.windows.net/container/prefix", `{"format":"parquet","extfs":{"cloud_provider":"azure","use_iam":"true","access_key_id":"account"}}`},
+	} {
+		err := ValidateSourceAndSpec(tc.source, tc.spec)
+		require.ErrorIs(t, err, merr.ErrParameterInvalid, tc.spec)
+		require.ErrorContains(t, err, "common.security.allowExternalTableServerIdentity", tc.spec)
+		require.NoError(t, ValidateSourceAndSpec(tc.source, tc.spec, allowed), tc.spec)
+	}
+	// Explicit keys and anonymous access do not depend on the policy.
+	require.NoError(t, ValidateSourceAndSpec("s3://bucket/prefix", minimalValidSpec()))
+	require.NoError(t, ValidateSourceAndSpec("s3://bucket/prefix",
+		`{"format":"parquet","extfs":{"cloud_provider":"aws","region":"us-east-1","anonymous":"true"}}`))
 }
 
 func TestValidateEndpointURL(t *testing.T) {
@@ -1094,7 +1238,8 @@ func TestValidateSourceAndSpec_AzureWorkloadIdentity(t *testing.T) {
 			} {
 				t.Run(source, func(t *testing.T) {
 					spec := `{"format":"` + format + `","extfs":{"cloud_provider":"azure","region":"public","use_iam":"true","access_key_id":"mystorageacct"}}`
-					require.NoError(t, ValidateSourceAndSpec(source, spec))
+					require.NoError(t, ValidateSourceAndSpec(source, spec, serverIdentityPolicy(t)))
+					require.ErrorContains(t, ValidateSourceAndSpec(source, spec), "allowExternalTableServerIdentity")
 				})
 			}
 		})
@@ -1333,10 +1478,12 @@ func TestCredentialBrokerFormatCompatibility(t *testing.T) {
 					err = ValidateSourceAndSpec("s3://bucket/key", string(data), policy)
 					require.NoError(t, err)
 					require.Error(t, ValidateSourceAndSpec("s3://bucket/key", string(data)))
+					// Without the endpoint these fields select the server's own identity.
 					delete(extfs, "credential_endpoint")
 					data, err = json.Marshal(ExternalSpec{Format: format, Extfs: extfs})
 					require.NoError(t, err)
-					require.NoError(t, ValidateSourceAndSpec("s3://bucket/key", string(data)))
+					require.ErrorContains(t, ValidateSourceAndSpec("s3://bucket/key", string(data), policy), "allowExternalTableServerIdentity")
+					require.NoError(t, ValidateSourceAndSpec("s3://bucket/key", string(data), policy.WithServerIdentity(true)))
 				})
 			}
 		}
@@ -1381,4 +1528,52 @@ func TestAzureLegacyBrokerQuery(t *testing.T) {
 	extfs["azure_credential_endpoint"] = endpoint
 	extfs["credential_endpoint"] = endpoint + "&extra=1"
 	require.Error(t, validate())
+}
+
+// A lone "EXTFS" is read as extfs, so its secrets are redacted like those of
+// extfs. A spec that sets one key twice is not shown.
+func TestRedactExternalSpec_CaseVariantKeys(t *testing.T) {
+	out := RedactExternalSpec(`{"Format":"parquet","EXTFS":{"access_key_id":"AKIA","access_key_value":"SEC","region":"us"}}`)
+	assert.Contains(t, out, `"format":"parquet"`)
+	assert.Contains(t, out, `"access_key_id":"***"`)
+	assert.Contains(t, out, `"access_key_value":"***"`)
+	assert.Contains(t, out, `"region":"us"`)
+	assert.NotContains(t, out, "AKIA")
+	assert.NotContains(t, out, "SEC")
+	assert.NotContains(t, out, "EXTFS")
+
+	assert.Equal(t, "<invalid spec>", RedactExternalSpec(`{"extfs":{"access_key_value":"SEC"},"Extfs":{"region":"us"}}`))
+	assert.Equal(t, "<invalid spec>", RedactExternalSpec(`{"format":"parquet","format":"lance-table"}`))
+}
+
+func TestRedactExternalSpecForLog_CaseVariantKeys(t *testing.T) {
+	out := RedactExternalSpecForLog(`{"Format":"parquet","EXTFS":{"access_key_value":"SEC"}}`)
+	assert.Equal(t, `{"extfs":"***","format":"parquet"}`, out)
+	assert.Equal(t, "<redacted>", RedactExternalSpecForLog(`{"extfs":{"access_key_value":"SEC"},"Extfs":{"region":"us"}}`))
+}
+
+func TestIsSecretExtfsKey(t *testing.T) {
+	for _, key := range []string{
+		ExtfsKeyAccessKeyID,
+		ExtfsKeyAccessKeyValue,
+		ExtfsKeySSLCACert,
+		ExtfsKeyExternalID,
+		"credential_json",
+		"source_sas_token",
+		"Access_Key_Id",
+		"ACCESS_KEY_VALUE",
+		"Source_Sas_Token",
+	} {
+		assert.True(t, IsSecretExtfsKey(key), key)
+	}
+	for _, key := range []string{
+		"",
+		ExtfsKeyRegion,
+		ExtfsKeyCloudProvider,
+		ExtfsKeyEndpointURL,
+		ExtfsKeyUseIAM,
+		"sas_token",
+	} {
+		assert.False(t, IsSecretExtfsKey(key), key)
+	}
 }

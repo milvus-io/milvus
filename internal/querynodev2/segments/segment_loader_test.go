@@ -470,6 +470,7 @@ type deltaLoadTestSegment struct {
 
 	id           int64
 	collectionID int64
+	lastDeltaTs  uint64
 	deltaData    *storage.DeltaData
 }
 
@@ -482,7 +483,7 @@ func (s *deltaLoadTestSegment) Collection() int64 {
 }
 
 func (s *deltaLoadTestSegment) LastDeltaTimestamp() uint64 {
-	return 0
+	return s.lastDeltaTs
 }
 
 func (s *deltaLoadTestSegment) LoadDeltaData(ctx context.Context, deltaData *storage.DeltaData) error {
@@ -2051,6 +2052,377 @@ func (suite *SegmentLoaderSuite) TestLoadDeltaLogsChildManifestReadError() {
 	})
 	suite.Error(err)
 	suite.Contains(err.Error(), "manifest read failed")
+}
+
+func (suite *SegmentLoaderSuite) setupDeltaResourceGuards(diskCapGiB string, diskUsageRatio float64) func() {
+	params := paramtable.Get()
+	suite.Require().NoError(params.Save(params.QueryNodeCfg.TieredEvictionEnabled.Key, "false"))
+	suite.Require().NoError(params.Save(params.QueryNodeCfg.DiskCapacityLimit.Key, diskCapGiB))
+	suite.Require().NoError(params.Save(params.QueryNodeCfg.MaxDiskUsagePercentage.Key, "90"))
+	suite.Require().NoError(params.Save(params.QueryNodeCfg.OverloadedMemoryThresholdPercentage.Key, "90"))
+
+	diskCap := params.QueryNodeCfg.DiskCapacityLimit.GetAsInt64()
+	patchDiskUsage := mockey.Mock((*diskUsageFetcher).GetDiskUsage).Return(int64(float64(diskCap)*diskUsageRatio), nil).Build()
+	patchMemTotal := mockey.Mock(hardware.GetMemoryCount).Return(uint64(1 << 30)).Build()      // 1 GiB
+	patchMemUsed := mockey.Mock(hardware.GetUsedMemoryCount).Return(uint64(100 << 20)).Build() // 100 MiB
+
+	return func() {
+		patchMemUsed.UnPatch()
+		patchMemTotal.UnPatch()
+		patchDiskUsage.UnPatch()
+		params.Reset(params.QueryNodeCfg.OverloadedMemoryThresholdPercentage.Key)
+		params.Reset(params.QueryNodeCfg.MaxDiskUsagePercentage.Key)
+		params.Reset(params.QueryNodeCfg.DiskCapacityLimit.Key)
+		params.Reset(params.QueryNodeCfg.TieredEvictionEnabled.Key)
+	}
+}
+
+func (suite *SegmentLoaderSuite) TestLoadDeltaLogsSkipRequestResourceWhenNoPendingDelta() {
+	ctx := context.Background()
+	loader := suite.loader.(*segmentLoader)
+	cleanup := suite.setupDeltaResourceGuards("1", 0.95) // 1 GiB cap, 95% > 90% threshold
+	defer cleanup()
+
+	readerCalled := atomic.NewInt32(0)
+	patchReader := mockey.Mock(storage.NewDeltalogReader).To(
+		func(_ context.Context, _ schemapb.DataType, _ []string, _ ...storage.RwOption) (storage.RecordReader, error) {
+			readerCalled.Inc()
+			return eofRecordReader{}, nil
+		},
+	).Build()
+	defer patchReader.UnPatch()
+
+	// Case 1: empty deltalogs and no manifest -> succeeds even above 90% disk watermark.
+	seg := &deltaLoadTestSegment{id: suite.segmentID, collectionID: suite.collectionID, lastDeltaTs: 100}
+	err := loader.LoadDeltaLogs(ctx, seg, &querypb.SegmentLoadInfo{
+		SegmentID:    suite.segmentID,
+		CollectionID: suite.collectionID,
+	})
+	suite.NoError(err)
+	suite.EqualValues(0, readerCalled.Load())
+
+	// Case 2: all deltalogs already applied (TimestampTo > 0 && TimestampTo < LastDeltaTimestamp) -> succeeds above 90% disk.
+	appliedBinlog := &datapb.Binlog{LogPath: "/tmp/applied-delta", TimestampTo: 99, MemorySize: 1024}
+	inputDeltalogs := []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{appliedBinlog}}}
+	err = loader.LoadDeltaLogs(ctx, seg, &querypb.SegmentLoadInfo{
+		SegmentID:    suite.segmentID,
+		CollectionID: suite.collectionID,
+		Deltalogs:    inputDeltalogs,
+	})
+	suite.NoError(err)
+	suite.EqualValues(0, readerCalled.Load())
+	suite.Len(inputDeltalogs[0].Binlogs, 1, "input deltalogs slice must not be mutated")
+
+	// Case 3: StorageV3 manifest with only a zero-entry marker (non-empty path) -> succeeds above 90% disk.
+	manifestCalled := atomic.NewInt32(0)
+	patchManifest := mockey.Mock(packed.GetDeltaLogsFromManifestWithExtfs).To(
+		func(_ string, _ *indexpb.StorageConfig, _ packed.ExternalSpecContext, _ ...uint32) ([]*datapb.FieldBinlog, error) {
+			manifestCalled.Inc()
+			return []*datapb.FieldBinlog{{
+				Binlogs: []*datapb.Binlog{{
+					LogPath:    "files/insert_log/1/2/1004/_delta/marker",
+					EntriesNum: 0,
+				}},
+			}}, nil
+		},
+	).Build()
+	defer patchManifest.UnPatch()
+
+	err = loader.LoadDeltaLogs(ctx, seg, &querypb.SegmentLoadInfo{
+		SegmentID:      suite.segmentID,
+		CollectionID:   suite.collectionID,
+		StorageVersion: storage.StorageV3,
+		ManifestPath:   `{"ver":1,"base_path":"files/insert_log/1/2/1004"}`,
+	})
+	suite.NoError(err)
+	suite.EqualValues(1, manifestCalled.Load())
+	suite.EqualValues(0, readerCalled.Load())
+
+	// Case 4: real pending deltalog above 90% disk -> rejected before reading.
+	err = loader.LoadDeltaLogs(ctx, seg, &querypb.SegmentLoadInfo{
+		SegmentID:    suite.segmentID,
+		CollectionID: suite.collectionID,
+		Deltalogs: []*datapb.FieldBinlog{{
+			Binlogs: []*datapb.Binlog{{LogPath: "/tmp/pending-delta", TimestampTo: 100, MemorySize: 1024}},
+		}},
+	})
+	suite.ErrorIs(err, merr.ErrSegmentRequestResourceFailed)
+	suite.EqualValues(0, readerCalled.Load())
+
+	// Case 5: child manifest with real delta paths above 90% disk -> rejected before reading.
+	patchManifest.UnPatch()
+	patchChildManifest := mockey.Mock(packed.GetDeltaLogsFromManifestWithExtfs).Return(
+		[]*datapb.FieldBinlog{{
+			Binlogs: []*datapb.Binlog{{
+				LogPath:    "files/insert_log/1/2/1006/_delta/1",
+				EntriesNum: 10,
+			}},
+		}}, nil,
+	).Build()
+	defer patchChildManifest.UnPatch()
+
+	err = loader.LoadDeltaLogs(ctx, seg, &querypb.SegmentLoadInfo{
+		SegmentID:          suite.segmentID,
+		CollectionID:       suite.collectionID,
+		ChildManifestPaths: []string{`{"ver":1,"base_path":"files/insert_log/1/2/1006"}`},
+	})
+	suite.ErrorIs(err, merr.ErrSegmentRequestResourceFailed)
+	suite.EqualValues(0, readerCalled.Load())
+}
+
+func (suite *SegmentLoaderSuite) TestLoadDeltaLogsBoundaryTimestampsAndLightweightResourceEstimate() {
+	ctx := context.Background()
+	loader := suite.loader.(*segmentLoader)
+	cleanup := suite.setupDeltaResourceGuards("10", 0) // 10 GiB cap, 0% used
+	defer cleanup()
+
+	var readPathSets [][]string
+	patchReader := mockey.Mock(storage.NewDeltalogReader).To(
+		func(_ context.Context, _ schemapb.DataType, paths []string, _ ...storage.RwOption) (storage.RecordReader, error) {
+			readPathSets = append(readPathSets, append([]string(nil), paths...))
+			return eofRecordReader{}, nil
+		},
+	).Build()
+	defer patchReader.UnPatch()
+
+	seg := &deltaLoadTestSegment{id: suite.segmentID, collectionID: suite.collectionID, lastDeltaTs: 100}
+	applied := &datapb.Binlog{LogPath: "/tmp/delta-applied", TimestampTo: 99, MemorySize: 2 << 30}
+	equalTs := &datapb.Binlog{LogPath: "/tmp/delta-equal", TimestampTo: 100, MemorySize: 200}
+	zeroTs := &datapb.Binlog{LogPath: "/tmp/delta-zero", TimestampTo: 0, MemorySize: 300}
+	origBinlogs := []*datapb.Binlog{applied, equalTs, zeroTs}
+
+	fullLoadInfo := &querypb.SegmentLoadInfo{
+		SegmentID:    suite.segmentID,
+		CollectionID: suite.collectionID,
+		NumOfRows:    1000000,
+		BinlogPaths: []*datapb.FieldBinlog{{
+			FieldID: 100,
+			Binlogs: []*datapb.Binlog{{MemorySize: 2 << 30}},
+		}},
+		Statslogs: []*datapb.FieldBinlog{{
+			FieldID: 100,
+			Binlogs: []*datapb.Binlog{{MemorySize: 2 << 30}},
+		}},
+		Deltalogs: []*datapb.FieldBinlog{{
+			FieldID: 0,
+			Binlogs: origBinlogs,
+		}},
+	}
+
+	err := loader.LoadDeltaLogs(ctx, seg, fullLoadInfo)
+	suite.NoError(err)
+	suite.Len(fullLoadInfo.Deltalogs[0].Binlogs, 3, "input slice must not be modified in place")
+	suite.Equal(applied, fullLoadInfo.Deltalogs[0].Binlogs[0])
+	suite.Equal([][]string{{"/tmp/delta-equal", "/tmp/delta-zero"}}, readPathSets)
+
+	readPathSets = nil
+	err = loader.LoadDeltaLogs(ctx, seg, &querypb.SegmentLoadInfo{
+		SegmentID:    suite.segmentID,
+		CollectionID: suite.collectionID,
+		Deltalogs: []*datapb.FieldBinlog{{
+			Binlogs: []*datapb.Binlog{{LogPath: "/tmp/delta-huge", TimestampTo: 101, MemorySize: 1 << 30}},
+		}},
+	})
+	suite.ErrorIs(err, merr.ErrSegmentRequestResourceFailed)
+	suite.Empty(readPathSets)
+
+	// V1 delta binlogs with MemorySize == 0 and EntriesNum > 0 must fall back
+	// to EntriesNum * bytesPerEntry instead of estimating 0 bytes.
+	readPathSets = nil
+	err = loader.LoadDeltaLogs(ctx, seg, &querypb.SegmentLoadInfo{
+		SegmentID:    suite.segmentID,
+		CollectionID: suite.collectionID,
+		Deltalogs: []*datapb.FieldBinlog{{
+			Binlogs: []*datapb.Binlog{{LogPath: "/tmp/delta-huge-entries", TimestampTo: 101, EntriesNum: 1 << 26}},
+		}},
+	})
+	suite.ErrorIs(err, merr.ErrSegmentRequestResourceFailed)
+	suite.Empty(readPathSets)
+}
+
+func (suite *SegmentLoaderSuite) TestLoadDeltaLogsManifestResourceEstimateUsesDeltaSizeOnly() {
+	ctx := context.Background()
+	loader := suite.loader.(*segmentLoader)
+	cleanup := suite.setupDeltaResourceGuards("10", 0) // 10 GiB cap, 0% used
+	defer cleanup()
+
+	manifestCalled := atomic.NewInt32(0)
+	var manifestBinlogs []*datapb.Binlog
+	patchManifest := mockey.Mock(packed.GetDeltaLogsFromManifestWithExtfs).To(
+		func(manifestPath string, _ *indexpb.StorageConfig, _ packed.ExternalSpecContext, _ ...uint32) ([]*datapb.FieldBinlog, error) {
+			manifestCalled.Inc()
+			return []*datapb.FieldBinlog{{Binlogs: manifestBinlogs}}, nil
+		},
+	).Build()
+	defer patchManifest.UnPatch()
+
+	var readPathSets [][]string
+	patchReader := mockey.Mock(storage.NewDeltalogReader).To(
+		func(_ context.Context, _ schemapb.DataType, paths []string, _ ...storage.RwOption) (storage.RecordReader, error) {
+			readPathSets = append(readPathSets, append([]string(nil), paths...))
+			return eofRecordReader{}, nil
+		},
+	).Build()
+	defer patchReader.UnPatch()
+
+	seg := &deltaLoadTestSegment{id: suite.segmentID, collectionID: suite.collectionID}
+	parentManifest := `{"ver":1,"base_path":"files/insert_log/1/2/1005"}`
+	parentDelta1 := parentManifest + "/_delta/1"
+	parentDelta2 := parentManifest + "/_delta/2"
+	manifestBinlogs = []*datapb.Binlog{{LogPath: parentDelta1, EntriesNum: 100}}
+
+	v3LoadInfo := &querypb.SegmentLoadInfo{
+		SegmentID:      suite.segmentID,
+		CollectionID:   suite.collectionID,
+		StorageVersion: storage.StorageV3,
+		ManifestPath:   parentManifest,
+		NumOfRows:      1000000,
+		Stats: &datapb.Statistics{
+			InsertBinlogSize: 2 << 30,
+			DeltaBinlogSize:  4096,
+			LoadResource: &datapb.LoadResourceStatistics{
+				ColumnGroups: []*datapb.ColumnGroupStatistics{{
+					GroupId:    0,
+					FieldIds:   []int64{100, 101},
+					MemorySize: 2 << 30,
+				}},
+			},
+		},
+	}
+
+	err := loader.LoadDeltaLogs(ctx, seg, v3LoadInfo)
+	suite.NoError(err)
+	suite.EqualValues(1, manifestCalled.Load(), "manifest must only be read once across resource check and delta load")
+	suite.Equal([][]string{{parentDelta1}}, readPathSets)
+
+	readPathSets = nil
+	v3LoadInfo.Stats.DeltaBinlogSize = 1 << 30
+	err = loader.LoadDeltaLogs(ctx, seg, v3LoadInfo)
+	suite.ErrorIs(err, merr.ErrSegmentRequestResourceFailed)
+	suite.Empty(readPathSets)
+
+	// Parent V3 manifest without Stats/Deltalogs (e.g. virtual-PK milvus-table) must estimate
+	// memory from decoded manifest EntriesNum instead of 0 bytes or whole-segment BinlogPaths.
+	readPathSets = nil
+	manifestBinlogs = []*datapb.Binlog{{LogPath: parentDelta1, EntriesNum: 100}}
+	err = loader.LoadDeltaLogs(ctx, seg, &querypb.SegmentLoadInfo{
+		SegmentID:      suite.segmentID,
+		CollectionID:   suite.collectionID,
+		StorageVersion: storage.StorageV3,
+		ManifestPath:   parentManifest,
+		BinlogPaths: []*datapb.FieldBinlog{{
+			FieldID: 100,
+			Binlogs: []*datapb.Binlog{{MemorySize: 2 << 30}},
+		}},
+	})
+	suite.NoError(err)
+	suite.Equal([][]string{{parentDelta1}}, readPathSets)
+
+	readPathSets = nil
+	manifestBinlogs = []*datapb.Binlog{{LogPath: parentDelta1, EntriesNum: 60_000_000}}
+	err = loader.LoadDeltaLogs(ctx, seg, &querypb.SegmentLoadInfo{
+		SegmentID:      suite.segmentID,
+		CollectionID:   suite.collectionID,
+		StorageVersion: storage.StorageV3,
+		ManifestPath:   parentManifest,
+	})
+	suite.ErrorIs(err, merr.ErrSegmentRequestResourceFailed)
+	suite.Empty(readPathSets)
+
+	// Parent V3 manifest without Stats carrying partial legacy Deltalogs (only small file A)
+	// must still account for manifest-only file B by EntriesNum and reject before reading.
+	readPathSets = nil
+	manifestBinlogs = []*datapb.Binlog{
+		{LogPath: parentDelta1, EntriesNum: 10},
+		{LogPath: parentDelta2, EntriesNum: 60_000_000},
+	}
+	err = loader.LoadDeltaLogs(ctx, seg, &querypb.SegmentLoadInfo{
+		SegmentID:      suite.segmentID,
+		CollectionID:   suite.collectionID,
+		StorageVersion: storage.StorageV3,
+		ManifestPath:   parentManifest,
+		Deltalogs: []*datapb.FieldBinlog{{
+			Binlogs: []*datapb.Binlog{{LogPath: parentDelta1, MemorySize: 1024}},
+		}},
+	})
+	suite.ErrorIs(err, merr.ErrSegmentRequestResourceFailed)
+	suite.Empty(readPathSets)
+
+	// Child V3 manifest must account for its own memory from EntriesNum even when disk has headroom
+	// and parent has no deletes.
+	readPathSets = nil
+	childManifest := `{"ver":1,"base_path":"files/insert_log/1/2/1006"}`
+	manifestBinlogs = []*datapb.Binlog{{LogPath: childManifest + "/_delta/1", EntriesNum: 60_000_000}}
+	err = loader.LoadDeltaLogs(ctx, seg, &querypb.SegmentLoadInfo{
+		SegmentID:          suite.segmentID,
+		CollectionID:       suite.collectionID,
+		ChildManifestPaths: []string{childManifest},
+	})
+	suite.ErrorIs(err, merr.ErrSegmentRequestResourceFailed)
+	suite.Empty(readPathSets)
+
+	// Long VarChar primary keys (max_length=1024) must scale entry estimate by schema max_length
+	// rather than a fixed small constant. 500k entries * 1048B * 2 > 821 MiB headroom.
+	readPathSets = nil
+	pkField := GetPkField(suite.schema)
+	suite.Require().NotNil(pkField)
+	pkField.DataType = schemapb.DataType_VarChar
+	pkField.TypeParams = append(pkField.TypeParams, &commonpb.KeyValuePair{Key: common.MaxLengthKey, Value: "1024"})
+	suite.Require().NoError(suite.manager.Collection.UpdateSchema(suite.collectionID, suite.schema, 1))
+
+	manifestBinlogs = []*datapb.Binlog{{LogPath: parentDelta1, EntriesNum: 500_000}}
+	err = loader.LoadDeltaLogs(ctx, seg, &querypb.SegmentLoadInfo{
+		SegmentID:      suite.segmentID,
+		CollectionID:   suite.collectionID,
+		StorageVersion: storage.StorageV3,
+		ManifestPath:   parentManifest,
+	})
+	suite.ErrorIs(err, merr.ErrSegmentRequestResourceFailed)
+	suite.Empty(readPathSets)
+}
+
+func (suite *SegmentLoaderSuite) TestLoadDeltaLogsExternalRealPKManifestEstimatesMemoryFromEntries() {
+	ctx := context.Background()
+	loader := suite.loader.(*segmentLoader)
+	cleanup := suite.setupDeltaResourceGuards("10", 0) // 10 GiB cap, 0% used
+	defer cleanup()
+
+	suite.schema.ExternalSource = "s3://source-bucket/snapshots/100/metadata/200.json"
+	suite.schema.ExternalSpec = `{"format":"milvus-table"}`
+	pkField := GetPkField(suite.schema)
+	suite.Require().NotNil(pkField)
+	pkField.ExternalField = pkField.GetName()
+	suite.Require().NoError(suite.manager.Collection.UpdateSchema(suite.collectionID, suite.schema, 1))
+
+	manifestPath := packed.MarshalManifestPath("files/insert_log/100/200/300", 1)
+	sourceDeltaPath := "s3://source-bucket/files/insert_log/1/_delta/100"
+	patchSourceDeltalogs := mockey.Mock(packed.GetDeltaLogsFromManifestWithExtfs).Return(
+		[]*datapb.FieldBinlog{{
+			Binlogs: []*datapb.Binlog{{
+				LogPath:    sourceDeltaPath,
+				EntriesNum: 60_000_000, // MemorySize intentionally 0, matching packed decoder output.
+			}},
+		}}, nil,
+	).Build()
+	defer patchSourceDeltalogs.UnPatch()
+
+	readerCalled := atomic.NewInt32(0)
+	patchReader := mockey.Mock(storage.NewDeltalogReader).To(
+		func(_ context.Context, _ schemapb.DataType, _ []string, _ ...storage.RwOption) (storage.RecordReader, error) {
+			readerCalled.Inc()
+			return eofRecordReader{}, nil
+		},
+	).Build()
+	defer patchReader.UnPatch()
+
+	seg := &deltaLoadTestSegment{id: suite.segmentID, collectionID: suite.collectionID}
+	err := loader.LoadDeltaLogs(ctx, seg, &querypb.SegmentLoadInfo{
+		SegmentID:    suite.segmentID,
+		CollectionID: suite.collectionID,
+		ManifestPath: manifestPath,
+	})
+	suite.ErrorIs(err, merr.ErrSegmentRequestResourceFailed)
+	suite.EqualValues(0, readerCalled.Load())
 }
 
 func (suite *SegmentLoaderSuite) TestLoadWithMmap() {
@@ -3707,6 +4079,97 @@ func TestReopenSegmentsResourceAndMissingSegment(t *testing.T) {
 				require.NoError(t, err)
 				require.Equal(t, 1, freed)
 			}
+		})
+	}
+}
+
+func TestWithoutJSONFlatIndexes(t *testing.T) {
+	input := &querypb.SegmentLoadInfo{IndexInfos: []*querypb.FieldIndexInfo{
+		{IndexID: 1, FieldID: 101, IndexParams: []*commonpb.KeyValuePair{{Key: common.JSONCastTypeKey, Value: "JSON"}}, IndexSize: 1 << 40},
+		{IndexID: 2, FieldID: 101, IndexParams: []*commonpb.KeyValuePair{{Key: common.JSONCastTypeKey, Value: "VARCHAR"}}},
+		{IndexID: 3, IndexParams: []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: "FLAT"}}},
+		{IndexID: 4, FieldID: 102, IndexParams: []*commonpb.KeyValuePair{{Key: common.JSONCastTypeKey, Value: "JSON"}}},
+	}}
+	prepared := withoutJSONFlatIndexes(input, &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{{FieldID: 101, DataType: schemapb.DataType_JSON}, {FieldID: 102, DataType: schemapb.DataType_Int64}}})
+	require.Len(t, prepared.GetIndexInfos(), 3)
+	assert.EqualValues(t, 2, prepared.GetIndexInfos()[0].GetIndexID())
+	assert.EqualValues(t, 4, prepared.GetIndexInfos()[2].GetIndexID())
+	assert.Len(t, input.GetIndexInfos(), 4)
+}
+
+func TestLoadingResourceJSONFlatReservation(t *testing.T) {
+	for _, scenario := range []struct {
+		name      string
+		gpuLimit  bool
+		noIndexes bool
+	}{
+		{name: "success"},
+		{name: "gpu limit", gpuLimit: true},
+		{name: "no indexes", noIndexes: true},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			paramtable.Init()
+			params := paramtable.Get()
+			key, previous := params.QueryNodeCfg.TieredEvictionEnabled.Key, params.QueryNodeCfg.TieredEvictionEnabled.GetValue()
+			require.NoError(t, params.Save(key, "false"))
+			t.Cleanup(func() { require.NoError(t, params.Save(key, previous)) })
+
+			schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{{FieldID: 101, DataType: schemapb.DataType_JSON}}}
+			collections := NewMockCollectionManager(t)
+			if !scenario.noIndexes {
+				collections.EXPECT().Get(int64(100)).Return(NewCollectionWithoutSegcoreForTest(100, schema)).Once()
+			}
+			loader := &segmentLoader{
+				manager:                   &Manager{Collection: collections},
+				duf:                       &diskUsageFetcher{usage: atomic.NewInt64(0), err: atomic.NewError(nil)},
+				committedResourceNotifier: syncutil.NewVersionedNotifier(),
+			}
+			input := &querypb.SegmentLoadInfo{CollectionID: 100, SegmentID: 1}
+			if !scenario.noIndexes {
+				input.IndexInfos = []*querypb.FieldIndexInfo{
+					{IndexID: 10, FieldID: 101, IndexSize: 1 << 40, IndexParams: []*commonpb.KeyValuePair{{Key: common.JSONCastTypeKey, Value: "JSON"}}},
+					{IndexID: 11, FieldID: 101, IndexParams: []*commonpb.KeyValuePair{{Key: common.JSONCastTypeKey, Value: "DOUBLE"}}},
+				}
+			}
+			original := proto.Clone(input).(*querypb.SegmentLoadInfo)
+			resource := LoadResource{MemorySize: 10, DiskSize: 2}
+			estimated := 0
+			for _, patch := range []*mockey.Mocker{
+				mockey.Mock(hardware.GetUsedMemoryCount).Return(uint64(100)).Build(),
+				mockey.Mock(hardware.GetMemoryCount).Return(uint64(1000)).Build(),
+				mockey.Mock(hardware.GetAllGPUMemoryInfo).Return([]hardware.GPUMemoryInfo{{TotalMemory: 100, FreeMemory: 100}}, nil).Build(),
+				mockey.Mock((*segmentLoader).estimateSegmentLoadingResourceUsage).To(
+					func(_ *segmentLoader, _ context.Context, infos ...*querypb.SegmentLoadInfo) (*ResourceUsage, uint64, error) {
+						estimated++
+						require.Len(t, infos, 1)
+						if scenario.noIndexes {
+							require.Same(t, input, infos[0])
+						} else {
+							require.Len(t, infos[0].GetIndexInfos(), 1)
+							require.EqualValues(t, 11, infos[0].GetIndexInfos()[0].GetIndexID())
+						}
+						usage := &ResourceUsage{MemorySize: resource.MemorySize, DiskSize: resource.DiskSize}
+						if scenario.gpuLimit {
+							usage.FieldGpuMemorySize = []uint64{1000}
+						}
+						return usage, usage.MemorySize, nil
+					}).Build(),
+			} {
+				t.Cleanup(func() { patch.UnPatch() })
+			}
+			result, err := loader.requestResource(context.Background(), input)
+			require.Equal(t, 1, estimated)
+			require.True(t, proto.Equal(original, input), "shared load metadata must remain unchanged")
+			if scenario.gpuLimit {
+				require.ErrorIs(t, err, merr.ErrSegmentRequestResourceFailed)
+				require.Zero(t, result.Resource)
+			} else {
+				require.NoError(t, err)
+				require.Equal(t, resource, result.Resource)
+				require.Equal(t, resource, loader.committedResource)
+				loader.freeRequestResource(result)
+			}
+			require.Zero(t, loader.committedResource)
 		})
 	}
 }

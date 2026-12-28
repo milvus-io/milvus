@@ -187,13 +187,19 @@ func (v *visitor) combineAndInWithEqual(parts []*planpb.Expr) []*planpb.Expr {
 		if g.term == nil || len(g.eqIdxs) == 0 {
 			continue
 		}
+		// An empty intersection on a nullable field or missing path leaves
+		// multiple IN predicates intact. Checking only g.term (the last IN)
+		// must not consume the other sets and lose their constraints.
+		if len(g.termIdxs) != 1 {
+			continue
+		}
 		// Build set of eq values and check presence in term set.
 		termVals := g.term.GetValues()
 		eqUnique := []*planpb.GenericValue{}
 		for _, ev := range g.eqValues {
 			dup := false
 			for _, u := range eqUnique {
-				if equalsGeneric(u, ev) {
+				if equalsForColumn(g.col, u, ev) {
 					dup = true
 					break
 				}
@@ -221,7 +227,7 @@ func (v *visitor) combineAndInWithEqual(parts []*planpb.Expr) []*planpb.Expr {
 		ev := eqUnique[0]
 		inSet := false
 		for _, tv := range termVals {
-			if equalsGeneric(tv, ev) {
+			if equalsForColumn(g.col, tv, ev) {
 				inSet = true
 				break
 			}
@@ -327,7 +333,7 @@ func (v *visitor) combineOrInWithEqual(parts []*planpb.Expr) []*planpb.Expr {
 func resolveInRangeComparisonType(col *planpb.ColumnInfo, value *planpb.GenericValue) (schemapb.DataType, bool) {
 	dt := effectiveDataType(col)
 	if dt != schemapb.DataType_JSON {
-		if !isSupportedScalarForRange(dt) || !valueMatchesType(dt, value) {
+		if !isSupportedScalarForRange(dt) || !valueMatchesType(col, dt, value) {
 			return schemapb.DataType_None, false
 		}
 		return dt, true
@@ -560,7 +566,7 @@ func (v *visitor) combineAndInWithIn(parts []*planpb.Expr) []*planpb.Expr {
 		if len(g.idxs) <= 1 {
 			continue
 		}
-		inter, ok := intersectSortedTermValues(g.values)
+		inter, ok := intersectSortedTermValuesForColumn(g.col, g.values)
 		if !ok {
 			continue
 		}
@@ -584,9 +590,9 @@ func (v *visitor) combineAndInWithIn(parts []*planpb.Expr) []*planpb.Expr {
 	return out
 }
 
-// intersectSortedTermValues intersects normalized TermExpr value lists without
+// intersectSortedTermValuesForColumn intersects normalized TermExpr value lists without
 // mutating them. Unsupported values fall back to the original conjunction.
-func intersectSortedTermValues(valueSets [][]*planpb.GenericValue) ([]*planpb.GenericValue, bool) {
+func intersectSortedTermValuesForColumn(col *planpb.ColumnInfo, valueSets [][]*planpb.GenericValue) ([]*planpb.GenericValue, bool) {
 	if len(valueSets) == 0 || len(valueSets[0]) == 0 {
 		return nil, false
 	}
@@ -614,15 +620,20 @@ func intersectSortedTermValues(valueSets [][]*planpb.GenericValue) ([]*planpb.Ge
 	for _, values := range valueSets[1:] {
 		result := make([]*planpb.GenericValue, 0, min(len(intersection), len(values)))
 		for i, j := 0, 0; i < len(intersection) && j < len(values); {
-			switch compareSortedTermValue(kind, intersection[i], values[j]) {
+			switch compareSortedTermValueForColumn(col, kind, intersection[i], values[j]) {
 			case -1:
 				i++
 			case 1:
 				j++
 			default:
-				result = append(result, intersection[i])
-				i++
-				j++
+				matched := intersection[i]
+				result = append(result, matched)
+				for i < len(intersection) && compareSortedTermValueForColumn(col, kind, intersection[i], matched) == 0 {
+					i++
+				}
+				for j < len(values) && compareSortedTermValueForColumn(col, kind, values[j], matched) == 0 {
+					j++
+				}
 			}
 		}
 		intersection = result
@@ -631,6 +642,45 @@ func intersectSortedTermValues(valueSets [][]*planpb.GenericValue) ([]*planpb.Ge
 		}
 	}
 	return intersection, true
+}
+
+func compareSortedTermValueForColumn(col *planpb.ColumnInfo, kind string, left, right *planpb.GenericValue) int {
+	if effectiveDataType(col) == schemapb.DataType_Float && (kind == "float" || kind == "int64") {
+		lf, lOK := numericAsFloat32(left)
+		rf, rOK := numericAsFloat32(right)
+		if lOK && rOK {
+			return cmp.Compare(lf, rf)
+		}
+	}
+	return compareSortedTermValue(kind, left, right)
+}
+
+func equalsForColumn(col *planpb.ColumnInfo, a, b *planpb.GenericValue) bool {
+	if effectiveDataType(col) == schemapb.DataType_Float {
+		af, aOK := numericAsFloat32(a)
+		bf, bOK := numericAsFloat32(b)
+		if aOK && bOK {
+			return af == bf
+		}
+	}
+	return equalsGeneric(a, b)
+}
+
+func numericAsFloat32(v *planpb.GenericValue) (float32, bool) {
+	if v == nil || v.GetVal() == nil {
+		return 0, false
+	}
+	switch x := v.GetVal().(type) {
+	case *planpb.GenericValue_FloatVal:
+		if math.IsNaN(x.FloatVal) {
+			return 0, false
+		}
+		return float32(x.FloatVal), true
+	case *planpb.GenericValue_Int64Val:
+		return float32(x.Int64Val), true
+	default:
+		return 0, false
+	}
 }
 
 func compareSortedTermValue(kind string, left, right *planpb.GenericValue) int {
@@ -652,181 +702,4 @@ func compareSortedTermValue(kind string, left, right *planpb.GenericValue) int {
 	default:
 		return 0
 	}
-}
-
-// AND: (a IN S) AND (a != d) -> remove d from S; empty -> false
-func (v *visitor) combineAndInWithNotEqual(parts []*planpb.Expr) []*planpb.Expr {
-	type group struct {
-		col     *planpb.ColumnInfo
-		termIdx int
-		term    *planpb.TermExpr
-		neqIdxs []int
-		neqVals []*planpb.GenericValue
-	}
-	groups := map[string]*group{}
-	others := []int{}
-	for idx, e := range parts {
-		if te := e.GetTermExpr(); te != nil {
-			k, ok := termGroupKey(te)
-			if !ok {
-				others = append(others, idx)
-				continue
-			}
-			g := groups[k]
-			if g == nil {
-				g = &group{col: te.GetColumnInfo()}
-				groups[k] = g
-			}
-			g.term = te
-			g.termIdx = idx
-			continue
-		}
-		if ue := e.GetUnaryRangeExpr(); ue != nil && ue.GetOp() == planpb.OpType_NotEqual && ue.GetValue() != nil && ue.GetColumnInfo() != nil {
-			k, ok := valueGroupKey(ue.GetColumnInfo(), ue.GetValue())
-			if !ok {
-				others = append(others, idx)
-				continue
-			}
-			g := groups[k]
-			if g == nil {
-				g = &group{col: ue.GetColumnInfo()}
-				groups[k] = g
-			}
-			g.neqIdxs = append(g.neqIdxs, idx)
-			g.neqVals = append(g.neqVals, ue.GetValue())
-			continue
-		}
-		others = append(others, idx)
-	}
-	used := make([]bool, len(parts))
-	out := make([]*planpb.Expr, 0, len(parts))
-	for _, i := range others {
-		out = append(out, parts[i])
-		used[i] = true
-	}
-	for _, g := range groups {
-		if g.term == nil || len(g.neqIdxs) == 0 {
-			continue
-		}
-		filtered := []*planpb.GenericValue{}
-		for _, tv := range g.term.GetValues() {
-			excluded := false
-			for _, dv := range g.neqVals {
-				if equalsGeneric(tv, dv) {
-					excluded = true
-					break
-				}
-			}
-			if !excluded {
-				filtered = append(filtered, tv)
-			}
-		}
-		if len(filtered) == 0 && !canFoldPredicateToBoolConstant(g.col) {
-			continue
-		}
-		used[g.termIdx] = true
-		for _, ni := range g.neqIdxs {
-			used[ni] = true
-		}
-		if len(filtered) == 0 {
-			out = append(out, newAlwaysFalseExpr())
-		} else {
-			out = append(out, newTermExpr(g.col, filtered))
-		}
-	}
-	for i := range parts {
-		if !used[i] {
-			out = append(out, parts[i])
-		}
-	}
-	return out
-}
-
-// OR: (a IN S) OR (a != d) -> if d ∈ S then true else (a != d)
-func (v *visitor) combineOrInWithNotEqual(parts []*planpb.Expr) []*planpb.Expr {
-	type group struct {
-		col     *planpb.ColumnInfo
-		termIdx int
-		term    *planpb.TermExpr
-		neqIdxs []int
-		neqVals []*planpb.GenericValue
-	}
-	groups := map[string]*group{}
-	others := []int{}
-	for idx, e := range parts {
-		if te := e.GetTermExpr(); te != nil {
-			k, ok := termGroupKey(te)
-			if !ok {
-				others = append(others, idx)
-				continue
-			}
-			g := groups[k]
-			if g == nil {
-				g = &group{col: te.GetColumnInfo()}
-				groups[k] = g
-			}
-			g.term = te
-			g.termIdx = idx
-			continue
-		}
-		if ue := e.GetUnaryRangeExpr(); ue != nil && ue.GetOp() == planpb.OpType_NotEqual && ue.GetValue() != nil && ue.GetColumnInfo() != nil {
-			k, ok := valueGroupKey(ue.GetColumnInfo(), ue.GetValue())
-			if !ok {
-				others = append(others, idx)
-				continue
-			}
-			g := groups[k]
-			if g == nil {
-				g = &group{col: ue.GetColumnInfo()}
-				groups[k] = g
-			}
-			g.neqIdxs = append(g.neqIdxs, idx)
-			g.neqVals = append(g.neqVals, ue.GetValue())
-			continue
-		}
-		others = append(others, idx)
-	}
-	used := make([]bool, len(parts))
-	out := make([]*planpb.Expr, 0, len(parts))
-	for _, i := range others {
-		out = append(out, parts[i])
-		used[i] = true
-	}
-	for _, g := range groups {
-		if g.term == nil || len(g.neqIdxs) == 0 {
-			continue
-		}
-		// if any neq value is inside IN set -> true
-		containsAny := false
-		for _, dv := range g.neqVals {
-			for _, tv := range g.term.GetValues() {
-				if equalsGeneric(tv, dv) {
-					containsAny = true
-					break
-				}
-			}
-			if containsAny {
-				break
-			}
-		}
-		if containsAny {
-			if !canFoldPredicateToBoolConstant(g.col) {
-				continue
-			}
-			used[g.termIdx] = true
-			for _, ni := range g.neqIdxs {
-				used[ni] = true
-			}
-			out = append(out, newAlwaysTrueExpr())
-		} else {
-			// drop the IN; keep != as-is
-			used[g.termIdx] = true
-		}
-	}
-	for i := range parts {
-		if !used[i] {
-			out = append(out, parts[i])
-		}
-	}
-	return out
 }

@@ -17,6 +17,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strconv"
+	"strings"
 	"unsafe"
 
 	"github.com/cockroachdb/errors"
@@ -24,29 +25,42 @@ import (
 	"github.com/milvus-io/milvus/internal/storagev2"
 	_ "github.com/milvus-io/milvus/internal/util/cgo"
 	"github.com/milvus-io/milvus/pkg/v3/common"
+	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexcgopb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
+	snapshotformat "github.com/milvus-io/milvus/pkg/v3/snapshotio/format"
+	sharedstoragev2 "github.com/milvus-io/milvus/pkg/v3/storagev2"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
-// ErrLoonTransient marks any failure surfaced by the loon FFI layer. Some
-// milvus-storage paths can still lose their structured error detail and fall
-// back to a generic error code, so callers cannot reliably distinguish a
-// transient failure from a permanent one. Treat all loon failures as retryable
-// for now and rely on a bounded retry budget plus outer error handling to keep
-// the worst case finite.
-//
-// TODO(storage v3): once every milvus-storage FFI path preserves explicit error
-// codes end-to-end, narrow this sentinel to the retryable cases and let other
-// errors propagate immediately as retry.Unrecoverable.
-var ErrLoonTransient = errors.New("loon FFI transient error")
+// Preserve sentinel identity for existing retry guards after snapshot extraction.
+var (
+	ErrLoonTransient = objectstorage.ErrLoonTransient
+	ErrLoonPermanent = objectstorage.ErrLoonPermanent
+)
 
-// ErrLoonPermanent marks a loon FFI failure whose err_code the producer
-// itself reports as non-retryable (loon_ffi_is_retryable_errcode == 0):
-// access denied, malformed input, corrupt data. Retrying cannot succeed;
-// callers' retry guards must terminate on it.
-var ErrLoonPermanent = errors.New("loon FFI permanent error")
+// ErrLoonCommitRetryable marks a native transaction commit failure eligible
+// for the StorageV3 manifest retry policy.
+var ErrLoonCommitRetryable = errors.New("loon transaction commit retryable")
+
+var loonErrCodeAwsNoSuchUpload = int32(C.loon_errcode_aws_no_such_upload)
+
+type noSuchUploadError struct {
+	err error
+}
+
+func (e noSuchUploadError) Error() string { return e.err.Error() }
+func (e noSuchUploadError) Unwrap() error { return e.err }
+
+// IsNoSuchUpload reports whether err wraps an AwsErrorNoSuchUpload (code 101)
+// failure where the remote multipart upload ID is already gone (completed,
+// aborted, or expired), so rebuilding under a fresh path cannot multiply
+// unfinished multipart uploads.
+func IsNoSuchUpload(err error) bool {
+	var target noSuchUploadError
+	return errors.As(err, &target)
+}
 
 // Property keys exported by milvus-storage/ffi_c.h.
 var (
@@ -71,8 +85,11 @@ var (
 	PropertyFSTLSMinVersion       = C.GoString(C.loon_properties_fs_tls_min_version)
 	PropertyFSUseCRC32CChecksum   = C.GoString(C.loon_properties_fs_use_crc32c_checksum)
 
+	PropertyFSAzureForceFlatNamespace = C.GoString(C.loon_properties_fs_azure_force_flat_namespace)
+
 	PropertyWriterPolicy             = C.GoString(C.loon_properties_writer_policy)
 	PropertyWriterFormat             = "writer.format"
+	PropertyWriterBufferSize         = C.GoString(C.loon_properties_writer_buffer_size)
 	PropertyWriterSchemaBasedPattern = C.GoString(C.loon_properties_writer_schema_base_patterns)
 	PropertyWriterSchemaBasedFormats = "writer.split.schema_based.formats"
 
@@ -120,7 +137,8 @@ func ExtfsPrefixForCollection(collectionID int64) string {
 
 // Publish the server-owned policy for Go FFI readers.
 func initCredentialBrokerPolicy(params *paramtable.ComponentParam) error {
-	policyJSON, err := json.Marshal(params.CommonCfg.CredentialBrokerPolicy().Endpoints())
+	policy := params.CommonCfg.CredentialBrokerPolicy()
+	policyJSON, err := json.Marshal(policy.Endpoints())
 	if err != nil {
 		return merr.WrapErrServiceInternalErr(err, "encode credential broker policy")
 	}
@@ -130,6 +148,11 @@ func initCredentialBrokerPolicy(params *paramtable.ComponentParam) error {
 	if policyStatus.error_code != 0 {
 		defer C.free(unsafe.Pointer(policyStatus.error_msg))
 		return merr.WrapErrServiceInternalMsg("credential broker policy initialization failed")
+	}
+	identityStatus := C.InitExternalServerIdentityPolicy(C.bool(policy.AllowsServerIdentity()))
+	if identityStatus.error_code != 0 {
+		defer C.free(unsafe.Pointer(identityStatus.error_msg))
+		return merr.WrapErrServiceInternalMsg("external server identity policy initialization failed")
 	}
 	return nil
 }
@@ -225,15 +248,6 @@ func MakePropertiesFromStorageConfig(storageConfig *indexpb.StorageConfig, extra
 	// Add integer fields
 	keys = append(keys, PropertyFSRequestTimeoutMS)
 	values = append(values, strconv.FormatInt(storageConfig.GetRequestTimeoutMs(), 10))
-	// 0 means "not set by the producer" — leave the key absent so
-	// milvus-storage applies its registered default (100). Emitting "0"
-	// instead would clobber that default: the registry only falls back when
-	// the key is missing, and s3_client_builder takes
-	// max(max(io_capacity, 25), max_connections), so an explicit 0 lowers the
-	// connection cap. It would also change ArrowFileSystemConfig's cache key
-	// and split the filesystem cache against producers that do set it. Same
-	// convention as ChunkManager.cpp / MinioChunkManager.cpp, which apply the
-	// value only when > 0.
 	if maxConns := storageConfig.GetMaxConnections(); maxConns > 0 {
 		keys = append(keys, PropertyFSMaxConnections)
 		values = append(values, strconv.FormatUint(uint64(maxConns), 10))
@@ -252,6 +266,9 @@ func MakePropertiesFromStorageConfig(storageConfig *indexpb.StorageConfig, extra
 	} else {
 		values = append(values, "false")
 	}
+
+	keys = append(keys, PropertyFSAzureForceFlatNamespace)
+	values = append(values, strconv.FormatBool(paramtable.Get().MinioCfg.AzureForceFlatNamespace.GetAsBool()))
 
 	keys = append(keys, PropertyWriterFormat)
 	values = append(values, paramtable.Get().DataNodeCfg.StorageFormat.GetValue())
@@ -402,6 +419,7 @@ type ExternalSpecContext struct {
 	// value keeps the legacy real-PK behavior for direct storage helpers; callers
 	// with a collection schema should set this explicitly.
 	MilvusTablePKMode MilvusTablePrimaryKeyMode
+	StructBindings    map[string]string
 }
 
 // injectExternalSpecProperties appends External Table filesystem and
@@ -451,45 +469,36 @@ func HandleLoonFFIResult(ffiResult C.LoonFFIResult) error {
 		if errMsg != nil {
 			errStr = C.GoString(errMsg)
 		}
-		// Classify by the err_code the FFI already carries instead of
-		// flattening every failure to transient: the producer's own
-		// loon_ffi_is_retryable_errcode decides, so a 404/access-denied/
-		// corrupt-data failure stops retry loops instead of spinning them.
-		code := int32(ffiResult.err_code)
-		if C.loon_ffi_is_retryable_errcode(C.int(code)) != 0 {
-			return merr.Wrapf(ErrLoonTransient,
-				"FFI operation failed (code=%d): %s", code, errStr)
-		}
-		return merr.Wrapf(ErrLoonPermanent,
-			"FFI operation failed (code=%d): %s", code, errStr)
+		return classifyLoonFFIError(int32(ffiResult.err_code), errStr)
 	}
 	return nil
 }
 
-type ManifestJSON struct {
-	ManifestVersion int64  `json:"ver"`
-	BasePath        string `json:"base_path"`
+func classifyLoonFFIError(code int32, errStr string) error {
+	// Classify by the err_code the FFI already carries instead of
+	// flattening every failure to transient: the producer's own
+	// loon_ffi_is_retryable_errcode decides, so a 404/access-denied/
+	// corrupt-data failure stops retry loops instead of spinning them.
+	if C.loon_ffi_is_retryable_errcode(C.int(code)) != 0 {
+		err := merr.Wrapf(ErrLoonTransient,
+			"FFI operation failed (code=%d): %s", code, errStr)
+		if code == loonErrCodeAwsNoSuchUpload {
+			return noSuchUploadError{err: err}
+		}
+		return err
+	}
+	return merr.Wrapf(ErrLoonPermanent,
+		"FFI operation failed (code=%d): %s", code, errStr)
 }
 
+type ManifestJSON = sharedstoragev2.ManifestJSON
+
 func MarshalManifestPath(basePath string, version int64) string {
-	bs, err := json.Marshal(ManifestJSON{
-		ManifestVersion: version,
-		BasePath:        basePath,
-	})
-	if err != nil {
-		// json.Marshal on string+int64 struct should never fail, but log if it does
-		return fmt.Sprintf(`{"ver":%d,"base_path":"%s"}`, version, basePath)
-	}
-	return string(bs)
+	return sharedstoragev2.MarshalManifestPath(basePath, version)
 }
 
 func UnmarshalManifestPath(manifestPath string) (string, int64, error) {
-	var manifestJSON ManifestJSON
-	err := json.Unmarshal([]byte(manifestPath), &manifestJSON)
-	if err != nil {
-		return "", 0, err
-	}
-	return manifestJSON.BasePath, manifestJSON.ManifestVersion, nil
+	return sharedstoragev2.UnmarshalManifestPath(manifestPath)
 }
 
 // CompareManifestPath compares two manifest paths by their version.
@@ -522,15 +531,31 @@ func CompareManifestPath(a, b string) (int, error) {
 	}
 }
 
+// ManifestPathKey normalizes a manifest JSON string to its canonical basePath +
+// version. Spellings of the same revision (JSON key order, optional fields)
+// share one key, so compare and index manifest paths by this key rather than
+// by their text. A value that is not a manifest path, such as an external
+// table file path, is returned unchanged.
+func ManifestPathKey(path string) string {
+	// UnmarshalManifestPath accepts leading whitespace too.
+	if !strings.HasPrefix(strings.TrimSpace(path), "{") {
+		return path
+	}
+	basePath, version, err := UnmarshalManifestPath(path)
+	if err != nil || basePath == "" {
+		return path
+	}
+	return MarshalManifestPath(basePath, version)
+}
+
+// SameManifestPath reports whether two manifest paths name the same revision.
+func SameManifestPath(a, b string) bool {
+	return a == b || ManifestPathKey(a) == ManifestPathKey(b)
+}
+
 // LobFileInfo represents metadata for a LOB (Large Object) file.
 // used for TEXT column compaction strategy decision (hole ratio calculation)
-type LobFileInfo struct {
-	Path          string // relative path to the LOB file
-	FieldID       int64  // field ID this LOB file belongs to
-	TotalRows     int64  // total number of rows in the LOB file
-	ValidRows     int64  // number of valid (non-deleted) rows
-	FileSizeBytes int64  // size of the LOB file in bytes
-}
+type LobFileInfo = snapshotformat.LobFileInfo
 
 // AddLobFilesToTransaction adds multiple LOB files to a transaction in a single commit.
 // this is used during compaction REUSE_ALL mode to merge LOB file references.

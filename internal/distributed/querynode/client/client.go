@@ -84,6 +84,14 @@ func NewClient(ctx context.Context, addr string, nodeID int64) (types.QueryNodeC
 	return client, nil
 }
 
+// SetOnConnectError registers a callback invoked when background shared
+// dialing fails while this client is still open.
+func (c *Client) SetOnConnectError(fn func(error)) {
+	if setter, ok := c.grpcClient.(grpcclient.ConnectErrorSetter); ok {
+		setter.SetOnConnectError(fn)
+	}
+}
+
 // Close close QueryNode's grpc client
 func (c *Client) Close() error {
 	return c.grpcClient.Close()
@@ -215,10 +223,40 @@ func (c *Client) Search(ctx context.Context, req *querypb.SearchRequest, _ ...gr
 	})
 }
 
+func (c *Client) SearchStream(ctx context.Context, opts ...grpc.CallOption) (querypb.QueryNode_SearchStreamClient, error) {
+	ret, err := c.grpcClient.ReCall(ctx, func(client querypb.QueryNodeClient) (any, error) {
+		return client.SearchStream(ctx, opts...)
+	})
+	if err != nil || ret == nil {
+		return nil, err
+	}
+	return ret.(querypb.QueryNode_SearchStreamClient), nil
+}
+
 func (c *Client) SearchSegments(ctx context.Context, req *querypb.SearchRequest, _ ...grpc.CallOption) (*internalpb.SearchResults, error) {
 	return wrapGrpcCall(ctx, c, func(client querypb.QueryNodeClient) (*internalpb.SearchResults, error) {
 		return client.SearchSegments(ctx, req)
 	})
+}
+
+func (c *Client) SearchSegmentsStream(ctx context.Context, opts ...grpc.CallOption) (querypb.QueryNode_SearchSegmentsStreamClient, error) {
+	ret, err := c.grpcClient.ReCall(ctx, func(client querypb.QueryNodeClient) (any, error) {
+		return client.SearchSegmentsStream(ctx, opts...)
+	})
+	if err != nil || ret == nil {
+		return nil, err
+	}
+	return ret.(querypb.QueryNode_SearchSegmentsStreamClient), nil
+}
+
+func (c *Client) QueryReduceStream(ctx context.Context, opts ...grpc.CallOption) (querypb.QueryNode_QueryReduceStreamClient, error) {
+	ret, err := c.grpcClient.ReCall(ctx, func(client querypb.QueryNodeClient) (any, error) {
+		return client.QueryReduceStream(ctx, opts...)
+	})
+	if err != nil || ret == nil {
+		return nil, err
+	}
+	return ret.(querypb.QueryNode_QueryReduceStreamClient), nil
 }
 
 // Query performs replica query tasks in QueryNode.
@@ -365,6 +403,17 @@ func (c *Client) UpdateSchema(ctx context.Context, req *querypb.UpdateSchemaRequ
 	)
 	return wrapGrpcCall(ctx, c, func(client querypb.QueryNodeClient) (*commonpb.Status, error) {
 		return client.UpdateSchema(ctx, req)
+	})
+}
+
+func (c *Client) SyncIndexMeta(ctx context.Context, req *querypb.SyncIndexMetaRequest, _ ...grpc.CallOption) (*commonpb.Status, error) {
+	req = typeutil.Clone(req)
+	commonpbutil.UpdateMsgBase(
+		req.GetBase(),
+		commonpbutil.FillMsgBaseFromClient(c.nodeID),
+	)
+	return wrapGrpcCall(ctx, c, func(client querypb.QueryNodeClient) (*commonpb.Status, error) {
+		return client.SyncIndexMeta(ctx, req)
 	})
 }
 

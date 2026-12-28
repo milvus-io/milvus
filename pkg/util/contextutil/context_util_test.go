@@ -155,3 +155,67 @@ func TestQueryLabel(t *testing.T) {
 	ctx2 := WithQueryLabel(context.Background(), "")
 	assert.Equal(t, "query", GetQueryLabel(ctx2))
 }
+
+func TestSingleReplicaContext(t *testing.T) {
+	assert.False(t, IsSingleReplica(context.Background()))
+
+	t.Run("with single replica sets value and outgoing metadata without duplicates", func(t *testing.T) {
+		ctx := WithSingleReplica(context.Background(), true)
+		assert.True(t, IsSingleReplica(ctx))
+		md, ok := metadata.FromOutgoingContext(ctx)
+		assert.True(t, ok)
+		assert.Equal(t, []string{"1"}, md.Get(singleReplicaMetadataKey))
+
+		ctx2 := WithSingleReplica(ctx, true)
+		md2, ok := metadata.FromOutgoingContext(ctx2)
+		assert.True(t, ok)
+		assert.Equal(t, []string{"1"}, md2.Get(singleReplicaMetadataKey))
+	})
+
+	t.Run("with single replica false overrides spoofed incoming and strips outgoing", func(t *testing.T) {
+		spoofed := metadata.NewIncomingContext(context.Background(), metadata.Pairs(singleReplicaMetadataKey, "1"))
+		assert.True(t, IsSingleReplica(spoofed))
+
+		cleared := WithSingleReplica(spoofed, false)
+		assert.False(t, IsSingleReplica(cleared))
+		_, hasOutgoing := metadata.FromOutgoingContext(cleared)
+		assert.False(t, hasOutgoing)
+
+		marked := WithSingleReplica(context.Background(), true)
+		unmarked := WithSingleReplica(marked, false)
+		assert.False(t, IsSingleReplica(unmarked))
+		md, _ := metadata.FromOutgoingContext(unmarked)
+		assert.Empty(t, md.Get(singleReplicaMetadataKey))
+	})
+
+	t.Run("incoming metadata parsing", func(t *testing.T) {
+		ctx := metadata.NewIncomingContext(context.Background(), metadata.Pairs(singleReplicaMetadataKey, "1"))
+		assert.True(t, IsSingleReplica(ctx))
+
+		other := metadata.NewIncomingContext(context.Background(), metadata.Pairs(singleReplicaMetadataKey, "0"))
+		assert.False(t, IsSingleReplica(other))
+	})
+
+	t.Run("propagate forwards incoming marker only when single replica", func(t *testing.T) {
+		base := context.Background()
+		propBase := PropagateSingleReplica(base)
+		_, ok := metadata.FromOutgoingContext(propBase)
+		assert.False(t, ok)
+
+		incoming := metadata.NewIncomingContext(context.Background(), metadata.Pairs(singleReplicaMetadataKey, "1"))
+		prop := PropagateSingleReplica(incoming)
+		md, ok := metadata.FromOutgoingContext(prop)
+		assert.True(t, ok)
+		assert.Equal(t, []string{"1"}, md.Get(singleReplicaMetadataKey))
+
+		propAgain := PropagateSingleReplica(prop)
+		mdAgain, ok := metadata.FromOutgoingContext(propAgain)
+		assert.True(t, ok)
+		assert.Equal(t, []string{"1"}, mdAgain.Get(singleReplicaMetadataKey))
+
+		overridden := WithSingleReplica(incoming, false)
+		propOverridden := PropagateSingleReplica(overridden)
+		_, ok = metadata.FromOutgoingContext(propOverridden)
+		assert.False(t, ok)
+	})
+}

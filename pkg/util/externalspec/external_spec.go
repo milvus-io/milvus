@@ -156,6 +156,11 @@ var secretExtfsKeys = map[string]bool{
 	"source_sas_token":     true, // Snapshot request-level Azure source-read SAS.
 }
 
+// IsSecretExtfsKey reports whether a storage option contains credentials.
+func IsSecretExtfsKey(key string) bool {
+	return secretExtfsKeys[strings.ToLower(key)]
+}
+
 // ParseExternalSpec parses the JSON external spec string
 func ParseExternalSpec(specStr string) (*ExternalSpec, error) {
 	spec, err := specutil.ParseExternalSpec(specStr)
@@ -323,15 +328,22 @@ func RedactExternalSource(source string) string {
 // RedactExternalSpecForLog preserves approved top-level metadata while
 // replacing the complete extfs authentication/configuration object. Unknown
 // top-level fields are dropped because future extensions may carry secrets.
+// A key that encoding/json reads as an ExternalSpec field, such as a lone
+// "EXTFS", is handled under the field's name. A spec that sets one key twice
+// (see specutil.CheckSpecKeys) returns "<redacted>".
 func RedactExternalSpecForLog(specStr string) string {
 	if specStr == "" {
 		return ""
+	}
+	if specutil.CheckSpecKeys(specStr) != nil {
+		return "<redacted>"
 	}
 
 	var spec map[string]json.RawMessage
 	if err := json.Unmarshal([]byte(specStr), &spec); err != nil {
 		return "<redacted>"
 	}
+	canonicalizeSpecKeys(spec)
 
 	redacted := make(map[string]json.RawMessage, 4)
 	for _, key := range []string{"format", "columns", "snapshot_id"} {
@@ -380,6 +392,11 @@ func ValidateExtfsComplete(externalSource string, extfs map[string]string) error
 	hasEndpointURL, err := validateEndpointURL(u, extfs)
 	if err != nil {
 		return err
+	}
+	// External Tables read object storage. Native injection rejects the same
+	// values, so a persisted spec cannot select another filesystem either.
+	if storageType := extfs[ExtfsKeyStorageType]; storageType != "" && storageType != "remote" {
+		return merr.WrapErrParameterInvalidMsg("extfs.storage_type must be \"remote\", got %q", storageType)
 	}
 
 	// extfs.cloud_provider is required and must be from the allowed set, except
@@ -522,10 +539,10 @@ func ValidateExtfsComplete(externalSource string, extfs map[string]string) error
 		}
 	}
 	if modes == 0 {
-		return merr.WrapErrParameterInvalidMsg("extfs credential mode missing: set exactly one of {access_key_id+access_key_value}, role_arn, use_iam=true, gcp_target_service_account, Azure credential broker, or anonymous=true")
+		return merr.WrapErrParameterInvalidMsg("extfs credential mode missing: use access keys (access_key_id and access_key_value) or a credential broker")
 	}
 	if modes > 1 {
-		return merr.WrapErrParameterInvalidMsg("extfs credential modes are mutually exclusive: set exactly one of AK/SK, role_arn, use_iam=true, gcp_target_service_account, Azure credential broker, or anonymous=true")
+		return merr.WrapErrParameterInvalidMsg("extfs credential modes are mutually exclusive: set only one, such as access keys or a credential broker")
 	}
 
 	if hasGCPImpersonation {
@@ -901,18 +918,25 @@ var awsFamilyScheme = map[string]bool{
 // RedactExternalSpec returns a credential-redacted representation of a
 // validated external spec for user-visible responses. Known secret extfs
 // values (see secretExtfsKeys) are replaced with "***", while unknown fields
-// are preserved as extension metadata. Because unknown pre-validation fields
-// may themselves be sensitive, external-collection request logging uses
-// RedactExternalSpecForLog. On parse failure this returns "<invalid spec>"
-// rather than the raw input.
+// are preserved as extension metadata. A key that encoding/json reads as an
+// ExternalSpec field is shown under the field's name, so the secrets of a lone
+// "EXTFS" are redacted too. Because unknown pre-validation fields may
+// themselves be sensitive, external-collection request logging uses
+// RedactExternalSpecForLog. On parse failure, or for a spec that sets one key
+// twice (see specutil.CheckSpecKeys), this returns "<invalid spec>" rather than
+// the raw input.
 func RedactExternalSpec(specStr string) string {
 	if specStr == "" {
 		return ""
+	}
+	if specutil.CheckSpecKeys(specStr) != nil {
+		return "<invalid spec>"
 	}
 	var spec map[string]json.RawMessage
 	if err := json.Unmarshal([]byte(specStr), &spec); err != nil {
 		return "<invalid spec>"
 	}
+	canonicalizeSpecKeys(spec)
 	if err := normalizeInt64Field(spec, "snapshot_id"); err != nil {
 		return "<invalid spec>"
 	}
@@ -924,6 +948,18 @@ func RedactExternalSpec(specStr string) string {
 		return "<marshal error>"
 	}
 	return string(out)
+}
+
+// canonicalizeSpecKeys renames each top-level key that encoding/json reads as
+// an ExternalSpec field to the field's name. The spec must pass
+// specutil.CheckSpecKeys, so no two keys share a name.
+func canonicalizeSpecKeys(spec map[string]json.RawMessage) {
+	for key, value := range spec {
+		if name := specutil.CanonicalSpecKey(key); name != key {
+			delete(spec, key)
+			spec[name] = value
+		}
+	}
 }
 
 func normalizeInt64Field(spec map[string]json.RawMessage, field string) error {

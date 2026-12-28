@@ -137,6 +137,20 @@ func TestCheckLimiter_ChargedRequestsRemainRateLimited(t *testing.T) {
 	defer getPartition.UnPatch()
 
 	insert := &milvuspb.InsertRequest{DbName: "target", CollectionName: "collection", PartitionName: "partition"}
+	// The handlers build search requests without nq; they are charged by the
+	// rows of their placeholder group.
+	placeholder, err := proto.Marshal(&commonpb.PlaceholderGroup{Placeholders: []*commonpb.PlaceholderValue{
+		{Tag: "$0", Type: commonpb.PlaceholderType_FloatVector, Values: [][]byte{{0, 0, 0, 0}, {0, 0, 0, 0}, {0, 0, 0, 0}}},
+	}})
+	require.NoError(t, err)
+	search := &milvuspb.SearchRequest{
+		DbName: "target", CollectionName: "collection",
+		SearchInput: &milvuspb.SearchRequest_PlaceholderGroup{PlaceholderGroup: placeholder},
+	}
+	hybridSearch := &milvuspb.HybridSearchRequest{
+		DbName: "target", CollectionName: "collection",
+		Requests: []*milvuspb.SearchRequest{search, search},
+	}
 	testCases := []struct {
 		name     string
 		request  proto.Message
@@ -145,6 +159,8 @@ func TestCheckLimiter_ChargedRequestsRemainRateLimited(t *testing.T) {
 	}{
 		{"create collection", &milvuspb.CreateCollectionRequest{DbName: "target", CollectionName: "collection"}, internalpb.RateType_DDLCollection, 1},
 		{"insert", insert, internalpb.RateType_DMLInsert, proto.Size(insert)},
+		{"search", search, internalpb.RateType_DQLSearch, 3},
+		{"hybrid search", hybridSearch, internalpb.RateType_DQLSearch, 6},
 	}
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -173,7 +189,11 @@ func TestCheckLimiter_ChargedRequestsRemainRateLimited(t *testing.T) {
 					assert.Equal(t, totalBefore+1, testutil.ToFloat64(total))
 					if rejected {
 						require.ErrorIs(t, err, merr.ErrServiceQuotaExceeded)
-						assert.NotNil(t, resp)
+						// GetFailedResponse has no response type for a hybrid
+						// search; the error alone carries the rejection.
+						if _, hybrid := tc.request.(*milvuspb.HybridSearchRequest); !hybrid {
+							assert.NotNil(t, resp)
+						}
 						assert.Equal(t, successBefore, testutil.ToFloat64(success))
 						assert.Equal(t, failBefore+1, testutil.ToFloat64(fail))
 					} else {
@@ -2403,7 +2423,7 @@ func TestBuildQueryRespWithTextField(t *testing.T) {
 		ValidData: []bool{true, false, true},
 	}
 
-	count, err := fieldDataValueCount(fieldData)
+	count, err := fieldDataValueCount(fieldData, 0)
 	require.NoError(t, err)
 	assert.Equal(t, int64(2), count)
 
@@ -3584,6 +3604,23 @@ func TestVector(t *testing.T) {
 	assertError(binaryVector, []int64{99999999, -99999999})
 	assertError(floatVector, []float64{math.MaxFloat64, 0})
 	assertError(sparseFloatVector, map[uint32]float32{0: -0.1, 1: 0.11, 2: 0.12})
+}
+
+func TestBuildQueryRespRejectsShortColumns(t *testing.T) {
+	for _, kind := range []schemapb.DataType{schemapb.DataType_Int64, schemapb.DataType_VarChar} {
+		_, err := buildQueryResp(2, nil, nil, generateIDs(kind, 1), nil, true, nil)
+		require.ErrorIs(t, err, merr.ErrServiceInternal)
+		require.Contains(t, err.Error(), "expected at least 2 primary keys, got 1")
+	}
+	field := &schemapb.FieldData{
+		Type: schemapb.DataType_Int64, FieldName: "count",
+		Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
+			Data: &schemapb.ScalarField_LongData{LongData: &schemapb.LongArray{Data: []int64{1}}},
+		}},
+	}
+	_, err := buildQueryResp(2, nil, []*schemapb.FieldData{field}, nil, nil, true, nil)
+	require.ErrorIs(t, err, merr.ErrServiceInternal)
+	require.Contains(t, err.Error(), "expected at least 2 rows, got 1")
 }
 
 func TestBuildQueryResps(t *testing.T) {
@@ -6075,23 +6112,23 @@ func TestStructArrayFieldDataValueCount(t *testing.T) {
 	require.NoError(t, err)
 	fd, err := buildStructArrayFieldData(schema, []structArrayRow{row})
 	require.NoError(t, err)
-	count, err := fieldDataValueCount(fd)
+	count, err := fieldDataValueCount(fd, 0)
 	require.NoError(t, err)
 	assert.Equal(t, int64(1), count)
 
 	subs := fd.GetStructArrays().GetFields()
 	fd.GetStructArrays().Fields = []*schemapb.FieldData{subs[1], subs[0]}
-	count, err = fieldDataValueCount(fd)
+	count, err = fieldDataValueCount(fd, 0)
 	require.NoError(t, err)
 	assert.Equal(t, int64(1), count)
 
 	fd.GetStructArrays().Fields = nil
-	count, err = fieldDataValueCount(fd)
+	count, err = fieldDataValueCount(fd, 0)
 	require.NoError(t, err)
 	assert.Equal(t, int64(0), count)
 
 	fd.GetStructArrays().Fields = []*schemapb.FieldData{{Type: schemapb.DataType_Bool}}
-	_, err = fieldDataValueCount(fd)
+	_, err = fieldDataValueCount(fd, 0)
 	assert.Error(t, err)
 }
 
@@ -9391,7 +9428,7 @@ func topLevelShapeErrorFields() map[string]func() []*schemapb.FieldData {
 				ValidData: []bool{true, true},
 			}}
 		},
-		"row index 2 out of range for field vec valid data length 2": func() []*schemapb.FieldData {
+		"expected at least 3 rows, got 2": func() []*schemapb.FieldData {
 			return []*schemapb.FieldData{
 				{
 					Type: schemapb.DataType_Int64, FieldName: "id",
@@ -9529,4 +9566,26 @@ func TestPrintFieldDetailElementNullable(t *testing.T) {
 	plain := printFieldDetail(buildStructArrayTestSchema().GetStructArrayFields()[0].GetFields()[0], false)
 	assert.NotContains(t, plain, HTTPReturnFieldElementNullable)
 	assert.NotContains(t, plain, HTTPReturnFieldTypeSchema)
+}
+
+func TestTopLevelNullableArrayREST(t *testing.T) {
+	field := &schemapb.FieldSchema{Name: "values", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_Int64, ElementNullable: true}
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{field}}
+	params := paramtable.Get()
+	key := params.HTTPCfg.CompatibilityMode.Key
+	defer params.Reset(key)
+	for _, compatibilityMode := range []bool{true, false} {
+		require.NoError(t, params.Save(key, strconv.FormatBool(compatibilityMode)))
+		values, _, err := checkAndSetData([]byte(`{"data":[{"values":[null,42,null]}]}`), schema, false)
+		require.NoError(t, err)
+		row := values[0]["values"].(*schemapb.ScalarField)
+		require.Equal(t, []int64{42}, row.GetLongData().GetData())
+		// 3.0 returns the protobuf array wrapper. It carries the logical
+		// positions of nulls without changing the branch's REST response shape.
+		require.Equal(t, []bool{false, true, false}, row.GetValidData())
+
+		// Like other Int64 arrays on 3.0, nullable arrays take JSON numbers.
+		_, _, err = checkAndSetData([]byte(`{"data":[{"values":[null,"42",null]}]}`), schema, false)
+		require.ErrorContains(t, err, "expect integer")
+	}
 }

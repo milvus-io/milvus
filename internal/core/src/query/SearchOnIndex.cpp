@@ -36,7 +36,8 @@ SearchOnIndex(const dataset::SearchDataset& search_dataset,
               const BitsetView& bitset,
               milvus::OpContext* op_context,
               SearchResult& search_result,
-              bool is_sparse) {
+              bool is_sparse,
+              PkAccessor pk_accessor) {
     auto num_queries = search_dataset.num_queries;
     auto dim = search_dataset.dim;
     auto metric_type = search_dataset.metric_type;
@@ -100,8 +101,12 @@ SearchOnIndex(const dataset::SearchDataset& search_dataset,
     }
 
     if (search_conf.iterator_v2_info_.has_value()) {
-        auto iter = CachedSearchIterator(
-            indexing, dataset, search_conf, search_bitset, op_context);
+        auto iter = CachedSearchIterator(indexing,
+                                         dataset,
+                                         search_conf,
+                                         search_bitset,
+                                         op_context,
+                                         std::move(pk_accessor));
         iter.NextBatch(search_conf, search_result);
         return;
     }

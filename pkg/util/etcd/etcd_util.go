@@ -25,6 +25,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/cenkalti/backoff/v4"
 	"github.com/cockroachdb/errors"
 	"go.etcd.io/etcd/api/v3/etcdserverpb"
 	"go.etcd.io/etcd/api/v3/v3rpc/rpctypes"
@@ -40,6 +41,36 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
+// isGRPCRequestTimeout reports whether err wraps a remote gRPC deadline status,
+// including etcd <= 3.5.9's codes.Unknown "context deadline exceeded" form.
+// etcd <= 3.5.9 links grpc-go v1.41.0, which converts a raw
+// context.DeadlineExceeded returned by linearizableReadLoop / togRPCError into
+// codes.Unknown. Local context.DeadlineExceeded is deliberately excluded so
+// callers can distinguish a server timeout from their own expired context.
+func isGRPCRequestTimeout(err error) bool {
+	// Unwrap the inner gRPC status directly: status.FromError overwrites
+	// Message() with err.Error() when matching a wrapped error, which would
+	// hide the exact description from etcd below.
+	var gs interface{ GRPCStatus() *status.Status }
+	if errors.As(err, &gs) {
+		if st := gs.GRPCStatus(); st != nil {
+			if st.Code() == codes.DeadlineExceeded {
+				return true
+			}
+			if st.Code() == codes.Unknown && st.Message() == context.DeadlineExceeded.Error() {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// IsRequestTimeout reports whether a single etcd request exceeded its deadline.
+// A caller retrying a background read must also honor its own context.
+func IsRequestTimeout(err error) bool {
+	return errors.Is(err, context.DeadlineExceeded) || isGRPCRequestTimeout(err)
+}
+
 // IsRetriableWatchErr reports whether an etcd watch error can be recovered by
 // re-establishing the watch.
 //
@@ -50,10 +81,12 @@ import (
 //     enabled, clientv3 authenticates before opening every watch stream.
 //     Authenticate is a raft request, so it fails with leader changed, no
 //     leader, server stopped, request timed out, ... while a member restarts
-//     or the cluster elects a leader. clientv3 converts the failure to an
-//     EtcdError, which the watch reconnect loop treats as a halt error, so the
-//     watch is canceled with that error instead of being reconnected. The
-//     watch owner must re-establish the watch once etcd recovers.
+//     or the cluster elects a leader. Authenticate also starts with a
+//     linearizableReadNotify, so server-side read timeouts surface as gRPC
+//     DeadlineExceeded (or codes.Unknown "context deadline exceeded" on
+//     etcd <= 3.5.9). clientv3 treats these non-Unavailable errors as halt
+//     errors, canceling the watch instead of reconnecting. The watch owner
+//     must re-establish the watch once etcd recovers.
 //   - auth-token errors (ErrInvalidAuthToken, ErrUserEmpty, ErrAuthOldRevision):
 //     with etcd auth enabled, the auth token held by a client can be
 //     invalidated server-side (the default "simple" token is GC'd after idle
@@ -73,13 +106,14 @@ import (
 // source of Unauthenticated, so matching the sentinel is both sufficient and
 // narrower than trusting the code.
 func IsRetriableWatchErr(err error) bool {
-	if err == nil {
+	if err == nil || errors.IsAny(err, context.Canceled, context.DeadlineExceeded) {
 		return false
 	}
 	return errors.Is(err, rpctypes.ErrCompacted) ||
 		errors.Is(err, rpctypes.ErrInvalidAuthToken) ||
 		errors.Is(err, rpctypes.ErrUserEmpty) ||
 		errors.Is(err, rpctypes.ErrAuthOldRevision) ||
+		isGRPCRequestTimeout(err) ||
 		IsRetriableEtcdErr(err)
 }
 
@@ -120,6 +154,58 @@ func IsRetriableEtcdErr(err error) bool {
 }
 
 type ClientOption func(*clientv3.Config)
+
+// IsRetriableStartupErr includes RPC deadlines while the component is waiting to serve.
+// The caller's context controls the lifetime of the retry loop.
+func IsRetriableStartupErr(err error) bool {
+	return IsRequestTimeout(err) || IsRetriableEtcdErr(err)
+}
+
+// StartupErrorCategory returns a diagnostic safe to log even when the wrapped
+// error contains credentials, certificate paths or transport details.
+func StartupErrorCategory(err error) string {
+	switch {
+	case IsRequestTimeout(err):
+		return codes.DeadlineExceeded.String()
+	case errors.Is(err, context.Canceled):
+		return codes.Canceled.String()
+	case errors.IsAny(err, rpctypes.ErrAuthFailed, rpctypes.ErrGRPCAuthFailed):
+		return "AuthenticationFailed"
+	case errors.Is(err, os.ErrNotExist):
+		return "FileNotFound"
+	case errors.Is(err, os.ErrPermission):
+		return "FilePermissionDenied"
+	case errors.Is(err, merr.ErrParameterInvalid):
+		return "InvalidConfiguration"
+	}
+	var etcdErr rpctypes.EtcdError
+	if errors.As(err, &etcdErr) {
+		return etcdErr.Code().String()
+	}
+	return status.Code(err).String()
+}
+
+// RetryAtStartup waits for a temporarily unavailable etcd until startup is canceled.
+// Each individual operation must have its own deadline. Keep connection details
+// out of bootstrap logs (errors may include endpoints or certificate paths).
+func RetryAtStartup(ctx context.Context, operation func() error) error {
+	policy := backoff.NewExponentialBackOff()
+	policy.InitialInterval = 200 * time.Millisecond
+	policy.MaxInterval = 2 * time.Second // with jitter, at most three seconds
+	policy.MaxElapsedTime = 0
+	return backoff.RetryNotify(func() error {
+		if err := ctx.Err(); err != nil {
+			return backoff.Permanent(err)
+		}
+		err := operation()
+		if err != nil && !IsRetriableStartupErr(err) {
+			return backoff.Permanent(err)
+		}
+		return err
+	}, backoff.WithContext(policy, ctx), func(err error, delay time.Duration) {
+		mlog.RatedWarn(ctx, 0.2, "waiting for etcd during startup", mlog.String("errorCategory", StartupErrorCategory(err)), mlog.Duration("retryAfter", delay))
+	})
+}
 
 // WithDialTimeout overrides the etcd client dial timeout. A non-positive value keeps the default.
 func WithDialTimeout(dialTimeout time.Duration) ClientOption {

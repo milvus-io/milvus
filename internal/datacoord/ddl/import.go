@@ -32,6 +32,7 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/balancer/balance"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/broadcast"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/registry"
+	"github.com/milvus-io/milvus/internal/util/hookutil"
 	"github.com/milvus-io/milvus/internal/util/importutilv2"
 	streamingutil "github.com/milvus-io/milvus/internal/util/streamingutil/util"
 	"github.com/milvus-io/milvus/pkg/v3/common"
@@ -326,6 +327,9 @@ func (c *Callbacks) BroadcastImport(ctx context.Context,
 	if err := importutilv2.ValidateImportPlan(files, options, nil); err != nil {
 		return 0, false, err
 	}
+	if ezk, _ := importutilv2.GetEZK(options); ezk != "" && !hookutil.IsClusterEncryptionEnabled() {
+		return 0, false, merr.WrapErrOperationNotSupportedMsg("encrypted import requires cluster encryption to be enabled")
+	}
 	// Snapshot preparation is pinned by body options. Empty legacy paths make
 	// old coordinators reject it instead of treating metadata as row data.
 	// The two-phase flow carries no ID range on ImportMsg; UpdateImport ships it.
@@ -468,8 +472,7 @@ func (c *Callbacks) CommitImportV2AckCallback(ctx context.Context, result messag
 	); err != nil {
 		return err
 	}
-
-	uncommittedDuration := job.GetTR().RecordSpan()
+	uncommittedDuration := job.StageElapsed()
 	mlog.Info(ctx, "import job uncommitted stage done",
 		mlog.FieldJobID(jobID),
 		mlog.Duration("jobTimeCost/uncommitted", uncommittedDuration))

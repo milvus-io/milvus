@@ -17,16 +17,26 @@
 package paramtable
 
 import (
+	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
+
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
+
+// credentialEndpointsDoc documents the credential_endpoints item of the providers
+// whose endpoint is set in the function params.
+// #nosec G101 -- documentation text, not a credential.
+const credentialEndpointsDoc = "Endpoints (scheme://host[:port] with an ASCII host, path ignored; a YAML list or a comma-separated string) that a function may use with a credential configured on the server, whether named by this provider's credential item or by the credential param of a function. A function that uses such a credential with any other endpoint is rejected. Only the endpoint the function calls is checked: redirects returned by a listed endpoint are still followed, and the Authorization header is kept on a redirect to the same host on another port or scheme, or to a subdomain of it."
 
 type functionConfig struct {
 	BatchFactor                   ParamItem  `refreshable:"true"`
 	ModelRequestTimeout           ParamItem  `refreshable:"true"`
 	TextEmbeddingProviders        ParamGroup `refreshable:"true"`
 	RerankModelProviders          ParamGroup `refreshable:"true"`
-	LocalResourcePath             ParamItem  `refreshable:"true"`
+	LocalResourcePath             ParamItem  `refreshable:"false"`
+	AnalyzerMaxDictSize           ParamItem  `refreshable:"false"`
 	LinderaDownloadUrls           ParamGroup `refreshable:"true"`
 	ZillizProviders               ParamGroup `refreshable:"true"`
 	AnalyzerConcurrencyPerCPUCore ParamItem  `refreshable:"true"`
@@ -57,7 +67,7 @@ type functionConfig struct {
 	EnableWriteBeforeMaterialization ParamItem `refreshable:"true"`
 }
 
-func (p *functionConfig) init(base *BaseTable) {
+func (p *functionConfig) init(base *BaseTable, localStoragePath string) {
 	p.BatchFactor = ParamItem{
 		Key:          "function.batch_factor.",
 		Version:      "2.6.7",
@@ -90,6 +100,8 @@ func (p *functionConfig) init(base *BaseTable) {
 				return "Whether to enable TEI model service"
 			case "tei.credential":
 				return "The name in the crendential configuration item"
+			case "tei.credential_endpoints":
+				return credentialEndpointsDoc
 			case "azure_openai.credential":
 				return "The name in the crendential configuration item"
 			case "azure_openai.url":
@@ -173,10 +185,14 @@ func (p *functionConfig) init(base *BaseTable) {
 			switch key {
 			case "tei.credential":
 				return "The name in the crendential configuration item"
+			case "tei.credential_endpoints":
+				return credentialEndpointsDoc
 			case "tei.enable":
 				return "Whether to enable TEI rerank service"
 			case "vllm.credential":
 				return "The name in the crendential configuration item"
+			case "vllm.credential_endpoints":
+				return credentialEndpointsDoc
 			case "vllm.enable":
 				return "Whether to enable vllm rerank service"
 			case "siliconflow.credential":
@@ -214,9 +230,37 @@ func (p *functionConfig) init(base *BaseTable) {
 		Key:          "function.analyzer.local_resource_path",
 		Version:      "2.5.16",
 		Export:       true,
-		DefaultValue: "/var/lib/milvus/analyzer",
+		DefaultValue: "",
+		Forbidden:    true,
+		Doc:          "Admission directory for new or changed analyzer dictionaries. Empty uses localStorage.path/analyzer. Existing schemas retain their paths; new reads reject symbolic links. Restart required.",
+		Formatter: func(value string) string {
+			if value == "" {
+				value = filepath.Join(localStoragePath, "analyzer")
+			}
+			if !filepath.IsAbs(value) || filepath.Clean(value) == "/" {
+				panic(merr.WrapErrParameterInvalidMsg("function.analyzer.local_resource_path must be an absolute non-root directory"))
+			}
+			return filepath.Clean(value)
+		},
 	}
 	p.LocalResourcePath.Init(base.mgr)
+
+	p.AnalyzerMaxDictSize = ParamItem{
+		Key:          "function.analyzer.max_dict_size",
+		Version:      "3.0",
+		DefaultValue: "67108864",
+		Doc:          "Maximum dictionary bytes for new or changed analyzers and inline requests. Existing schemas are not rechecked. Must be positive; restart required.",
+		Export:       true,
+		Forbidden:    true,
+		Formatter: func(value string) string {
+			size, err := strconv.ParseUint(value, 10, 63)
+			if err != nil || size == 0 {
+				panic(merr.WrapErrParameterInvalidMsg("function.analyzer.max_dict_size must be a positive byte count"))
+			}
+			return value
+		},
+	}
+	p.AnalyzerMaxDictSize.Init(base.mgr)
 
 	p.LinderaDownloadUrls = ParamGroup{
 		KeyPrefix: "function.analyzer.lindera.download_urls.",

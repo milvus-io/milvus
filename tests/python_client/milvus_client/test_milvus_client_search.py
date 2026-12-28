@@ -19,6 +19,7 @@ from common.common_type import CaseLabel, CheckTasks
 from utils.util_pymilvus import * # noqa
 from common.constants import * # noqa
 from pymilvus import DataType, Function, FunctionType, AnnSearchRequest
+from pymilvus.grpc_gen import common_pb2, milvus_pb2
 
 fake = Faker()
 
@@ -95,6 +96,53 @@ def get_nullable_vector_search_params(vector_data_type):
 
 class TestMilvusClientSearchInvalid(TestMilvusClientV2Base):
     """ Test case of search interface """
+
+    @pytest.mark.tags(CaseLabel.L1)
+    @pytest.mark.parametrize("hybrid", [False, True])
+    def test_milvus_client_search_malformed_placeholder_without_nq(self, user, password, db_name, hybrid):
+        """Search and HybridSearch preserve parse errors while inferring NQ."""
+        client = self._client(user=user, password=password, db_name=db_name)
+        name = cf.gen_collection_name_by_testcase_name()
+        try:
+            self.create_collection(client, name, dimension=4)
+            # Keep the SDK's authenticated connection while sending malformed bytes.
+            stub = client._get_connection()._stub
+            search = milvus_pb2.SearchRequest(
+                db_name=db_name,
+                collection_name=name,
+                nq=0,
+                placeholder_group=b"\xff",
+                search_params=[
+                    common_pb2.KeyValuePair(key="anns_field", value="vector"),
+                    common_pb2.KeyValuePair(key="topk", value="1"),
+                    common_pb2.KeyValuePair(key="metric_type", value="COSINE"),
+                ],
+            )
+            if hybrid:
+                response = stub.HybridSearch(
+                    milvus_pb2.HybridSearchRequest(
+                        db_name=db_name,
+                        collection_name=name,
+                        requests=[search],
+                        rank_params=[common_pb2.KeyValuePair(key="limit", value="1")],
+                    ),
+                    timeout=30,
+                )
+            else:
+                response = stub.Search(search, timeout=30)
+            status = response.status
+            assert status.code == 1100, status
+            assert status.extra_info.get("is_input_error") == "true", status
+            assert not status.retriable, status
+            context = "placeholder group for sub search:" if hybrid else "placeholder group:"
+            for text in (context, "proto:"):
+                assert text in status.reason, status
+        finally:
+            try:
+                if client.has_collection(name):
+                    self.drop_collection(client, name)
+            finally:
+                self.close(client)
 
     @pytest.fixture(scope="function", params=[False, True])
     def auto_id(self, request):
@@ -3947,8 +3995,7 @@ class TestMilvusClientSearchNullExpr(TestMilvusClientV2Base):
 
     @pytest.mark.tags(CaseLabel.L1)
     @pytest.mark.parametrize("nullable", [True, False])
-    @pytest.mark.parametrize("json_flat_index", [True, False])
-    def test_milvus_client_search_null_expr_json(self, nullable, json_flat_index):
+    def test_milvus_client_search_null_expr_json(self, nullable):
         """
         target: test search with null expression on json fields
         method: create connection, collection, insert and search
@@ -3967,20 +4014,12 @@ class TestMilvusClientSearchNullExpr(TestMilvusClientV2Base):
         schema.add_field(nullable_field_name, DataType.JSON, nullable=nullable)
         index_params = self.prepare_index_params(client)[0]
         index_params.add_index(default_vector_field_name, metric_type="COSINE")
-        if json_flat_index:
-            index_params.add_index(field_name=nullable_field_name, index_name="json_index", index_type="INVERTED",
-                                params={"json_cast_type": "json",
-                                        "json_path": f"{nullable_field_name}['a']['b']"})
-            index_params.add_index(field_name=nullable_field_name, index_name="json_index_1", index_type="INVERTED",
-                                params={"json_cast_type": "json",
-                                        "json_path": f"{nullable_field_name}['a']['c']"})
-        else:
-            index_params.add_index(field_name=nullable_field_name, index_name="json_index", index_type="INVERTED",
-                                params={"json_cast_type": "double",
-                                        "json_path": f"{nullable_field_name}['a']['b']"})
-            index_params.add_index(field_name=nullable_field_name, index_name="json_index_1", index_type="INVERTED",
-                                params={"json_cast_type": "varchar",
-                                        "json_path": f"{nullable_field_name}['a']['c']"})
+        index_params.add_index(field_name=nullable_field_name, index_name="json_index", index_type="INVERTED",
+                            params={"json_cast_type": "double",
+                                    "json_path": f"{nullable_field_name}['a']['b']"})
+        index_params.add_index(field_name=nullable_field_name, index_name="json_index_1", index_type="INVERTED",
+                            params={"json_cast_type": "varchar",
+                                    "json_path": f"{nullable_field_name}['a']['c']"})
         self.create_collection(client, collection_name, dimension=dim, schema=schema, index_params=index_params)
         # 2. insert
         rng = np.random.default_rng(seed=19530)
@@ -4191,7 +4230,6 @@ _json_path_index_params = [
     pytest.param(("INVERTED", "BOOL"), id="INVERTED_BOOL"),
     pytest.param(("INVERTED", "DOUBLE"), id="INVERTED_DOUBLE"),
     pytest.param(("INVERTED", "VARCHAR"), id="INVERTED_VARCHAR"),
-    pytest.param(("INVERTED", "JSON"), id="INVERTED_JSON"),
     pytest.param(
         ("STL_SORT", "DOUBLE"),
         marks=pytest.mark.requires_scalar_index_version(4),

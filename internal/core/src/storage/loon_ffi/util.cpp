@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <atomic>
 #include <mutex>
 #include <regex>
 #include <cctype>
@@ -31,6 +32,7 @@
 #include <string>
 #include <string_view>
 #include <type_traits>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <variant>
@@ -40,6 +42,7 @@
 #include "arrow/status.h"
 #include "simdjson.h"
 #include "common/EasyAssert.h"
+#include "common/ExternalSpecKey.h"
 #include "log/Log.h"
 #include "common/type_c.h"
 #include "milvus-storage/common/extend_status.h"
@@ -60,6 +63,7 @@ using json = nlohmann::json;
 namespace {
 std::mutex broker_policy_mutex;
 std::optional<std::unordered_set<std::string>> broker_allowed_endpoints;
+std::atomic<bool> server_identity_allowed{false};
 }  // namespace
 
 std::optional<int64_t>
@@ -116,6 +120,84 @@ ParseFieldIDMappingJSON(const std::string& text) {
     }
 }
 }  // namespace
+
+namespace {
+void
+AddExternalStructBinding(ExternalStructBindings& bindings,
+                         const std::string& key,
+                         const std::string& path) {
+    const auto id = ParseCanonicalFieldID(key);
+    if (path.empty() || !bindings.field_bindings.emplace(id, path).second) {
+        ThrowInfo(milvus::ErrorCode::DataFormatBroken,
+                  "Invalid external Struct binding for field {}",
+                  id);
+    }
+}
+}  // namespace
+
+std::shared_ptr<const ExternalStructBindings>
+ReadExternalStructBindings(const milvus_storage::api::Manifest& manifest) {
+    const auto& stats = manifest.stats();
+    const auto it = stats.find(kExternalStructBindingsStatKey);
+    if (it == stats.end()) {
+        return nullptr;
+    }
+    auto bindings = std::make_shared<ExternalStructBindings>();
+    for (const auto& [key, path] : it->second.metadata) {
+        AddExternalStructBinding(*bindings, key, path);
+    }
+    return bindings;
+}
+
+std::shared_ptr<const ExternalStructBindings>
+ReadExternalStructBindings(const LoonManifest& manifest) {
+    const auto& stats = manifest.stats;
+    for (size_t i = 0; i < stats.num_stats; ++i) {
+        if (!stats.stat_keys || !stats.stat_keys[i]) {
+            ThrowInfo(milvus::ErrorCode::DataFormatBroken,
+                      "Missing manifest stat key");
+        }
+        if (std::string_view(stats.stat_keys[i]) !=
+            kExternalStructBindingsStatKey) {
+            continue;
+        }
+        if (!stats.stat_metadata_counts) {
+            ThrowInfo(milvus::ErrorCode::DataFormatBroken,
+                      "Missing Struct binding count");
+        }
+        auto bindings = std::make_shared<ExternalStructBindings>();
+        for (size_t j = 0; j < stats.stat_metadata_counts[i]; ++j) {
+            if (!stats.stat_metadata_keys || !stats.stat_metadata_values ||
+                !stats.stat_metadata_keys[i] ||
+                !stats.stat_metadata_values[i] ||
+                !stats.stat_metadata_keys[i][j] ||
+                !stats.stat_metadata_values[i][j]) {
+                ThrowInfo(milvus::ErrorCode::DataFormatBroken,
+                          "Incomplete external Struct binding");
+            }
+            AddExternalStructBinding(*bindings,
+                                     stats.stat_metadata_keys[i][j],
+                                     stats.stat_metadata_values[i][j]);
+        }
+        return bindings;
+    }
+    return nullptr;
+}
+
+bool
+IsOrdinaryExternalStructChildBound(const milvus::FieldMeta& field,
+                                   bool ordinary_child,
+                                   const ExternalStructBindings* bindings) {
+    if (!ordinary_child) {
+        return true;
+    }
+    if (!bindings) {
+        return !field.is_added_struct_sub_field();
+    }
+    const auto it = bindings->field_bindings.find(field.get_id().get());
+    return it != bindings->field_bindings.end() &&
+           it->second == field.get_external_field();
+}
 
 MilvusTableFieldIdMapping
 ParseMilvusTableFieldIdMapping(const std::string& encoded) {
@@ -379,6 +461,11 @@ CheckCredentialBrokerEndpoint(const std::string& endpoint) {
     return arrow::Status::OK();
 }
 
+void
+SetExternalServerIdentityAllowed(bool allowed) {
+    server_identity_allowed.store(allowed);
+}
+
 std::shared_ptr<milvus_storage::api::Properties>
 MakeInternalPropertiesFromStorageConfig(CStorageConfig c_storage_config) {
     auto properties_map = std::make_shared<milvus_storage::api::Properties>();
@@ -498,6 +585,14 @@ MakeInternalPropertiesFromStorageConfig(CStorageConfig c_storage_config) {
         *properties_map,
         PROPERTY_FS_USE_CRC32C_CHECKSUM,
         c_storage_config.use_crc32c_checksum ? "true" : "false");
+    // Node-local, like the CRT queue sizes: job messages do not carry it.
+    milvus_storage::api::SetValue(
+        *properties_map,
+        PROPERTY_FS_AZURE_FORCE_FLAT_NAMESPACE,
+        milvus::storage::LoonFFIPropertiesSingleton::GetInstance()
+                .GetAzureForceFlatNamespace()
+            ? "true"
+            : "false");
 
     const bool is_local =
         c_storage_config.storage_type != nullptr &&
@@ -553,6 +648,25 @@ MakeInternalPropertiesFromStorageConfig(CStorageConfig c_storage_config) {
     return properties_map;
 }
 
+void
+SetReadBatchBytes(milvus_storage::api::Properties& properties, int64_t bytes) {
+    if (bytes > 0) {
+        // The storage property accepts at most 4 GiB.
+        milvus_storage::api::SetValue(
+            properties,
+            PROPERTY_READER_RECORD_BATCH_MAX_SIZE,
+            std::to_string(std::min<int64_t>(bytes, 4LL << 30)).c_str());
+    }
+}
+
+std::shared_ptr<milvus_storage::api::Properties>
+MakeScanProperties(const milvus_storage::api::Properties& properties) {
+    auto result = std::make_shared<milvus_storage::api::Properties>(properties);
+    result->try_emplace(PROPERTY_READER_ASYNC_TASK_SPLIT_STRATEGY,
+                        std::string("bytes"));
+    return result;
+}
+
 // kAllowedExtfsSpecKeys is the C++-side defense-in-depth allowlist for extfs
 // keys that a user-supplied external_spec.extfs JSON object is allowed to
 // override. This MUST stay in lock-step with allowedExtfsKeys in
@@ -563,7 +677,9 @@ MakeInternalPropertiesFromStorageConfig(CStorageConfig c_storage_config) {
 //
 // Any key outside this set is dropped with a warning — we do not fail the
 // request because the Go side should have rejected it already, so reaching
-// here means either a programming error or an attempted bypass.
+// here means either a programming error or an attempted bypass. A key that
+// differs from one in this set only by case, or a duplicate key, fails the
+// request instead (CheckExtfsSpecKey).
 static const std::unordered_set<std::string> kAllowedExtfsSpecKeys = {
     "use_iam",
     "use_ssl",
@@ -588,6 +704,150 @@ static const std::unordered_set<std::string> kAllowedExtfsSpecKeys = {
     "azure_credential_endpoint",
     "credential_endpoint",
 };
+
+// kExternalSpecKeys are the top-level external_spec keys Go decodes into
+// specutil.ExternalSpec. Keep in sync with specKeys in
+// pkg/util/externalspec/specutil/spec.go.
+static const std::unordered_set<std::string> kExternalSpecKeys = {
+    "format",
+    "columns",
+    "extfs",
+    "snapshot_id",
+};
+
+// CheckTopLevelSpecKey rejects a repeated top-level key, and a second key that
+// Go's encoding/json reads as the same ExternalSpec field, such as "Extfs"
+// after "extfs". A lone non-canonical spelling such as "Format" is accepted:
+// FindSpecField reads it as the canonical key, as Go does. Other keys are
+// unknown to ExternalSpec, so only their exact repeats are rejected.
+static arrow::Status
+CheckTopLevelSpecKey(
+    const std::string& key,
+    std::unordered_set<std::string>& seen,
+    std::unordered_map<std::string, std::string>& first_by_name) {
+    if (!seen.emplace(key).second) {
+        return arrow::Status::Invalid(
+            "external_spec key '", key, "' is duplicated");
+    }
+    auto name = milvus::FoldExternalSpecKey(key);
+    if (kExternalSpecKeys.count(name) == 0) {
+        return arrow::Status::OK();
+    }
+    const auto [first, inserted] = first_by_name.emplace(name, key);
+    if (!inserted) {
+        return arrow::Status::Invalid(
+            "external_spec keys '",
+            first->second,
+            "' and '",
+            key,
+            "' differ only in case; set the key once");
+    }
+    return arrow::Status::OK();
+}
+
+// CheckExtfsSpecKey rejects a repeated extfs key, and a key that differs from
+// an allowlisted one only by case. Go keeps such a key as written and its
+// allowlist rejects it, while this file would drop it.
+static arrow::Status
+CheckExtfsSpecKey(std::string_view key, std::unordered_set<std::string>& seen) {
+    if (!seen.emplace(key).second) {
+        return arrow::Status::Invalid("extfs key '", key, "' is duplicated");
+    }
+    if (kAllowedExtfsSpecKeys.count(std::string(key)) > 0) {
+        return arrow::Status::OK();
+    }
+    const auto folded = milvus::FoldExternalSpecKey(key);
+    if (kAllowedExtfsSpecKeys.count(folded) > 0) {
+        return arrow::Status::Invalid(
+            "extfs key '", key, "' must be written as '", folded, "'");
+    }
+    return arrow::Status::OK();
+}
+
+// CheckExternalSpecKeys rejects a spec that sets one key twice. Go's
+// encoding/json reads a top-level key that equals an ExternalSpec field
+// ignoring case as that field, lets a later occurrence override an earlier one
+// and merges two extfs objects, while this file reads one occurrence, so the
+// two sides would read different settings or credentials. Go rejects these
+// specs first (specutil.CheckSpecKeys); this check covers specs persisted
+// before Go did. Keys are unescaped with allow_replacement, as encoding/json
+// unescapes them: an escaped lone surrogate such as "\ud800" becomes U+FFFD
+// instead of failing a spec Go accepts. A spec, or an extfs value, that is not
+// a JSON object has no keys to check; any other error, such as invalid UTF-8,
+// fails the request, and a parse error met while iterating throws
+// simdjson_error.
+static arrow::Status
+CheckExternalSpecKeys(const simdjson::padded_string& external_spec) {
+    // A separate parser: a failed lookup can leave a document unusable, and
+    // the caller iterates the spec again.
+    simdjson::ondemand::parser parser;
+    auto doc = parser.iterate(external_spec);
+    simdjson::ondemand::object spec;
+    if (const auto error = doc.get_object().get(spec);
+        error != simdjson::SUCCESS) {
+        if (error == simdjson::INCORRECT_TYPE) {
+            return arrow::Status::OK();
+        }
+        return arrow::Status::Invalid("external_spec cannot be parsed: ",
+                                      simdjson::error_message(error));
+    }
+    std::unordered_set<std::string> seen;
+    std::unordered_map<std::string, std::string> first_by_name;
+    for (auto field : spec) {
+        const auto key = std::string(
+            field.unescaped_key(/*allow_replacement=*/true).value());
+        ARROW_RETURN_NOT_OK(CheckTopLevelSpecKey(key, seen, first_by_name));
+        if (milvus::FoldExternalSpecKey(key) != "extfs") {
+            continue;
+        }
+        simdjson::ondemand::object extfs;
+        if (const auto error = field.value().get_object().get(extfs);
+            error != simdjson::SUCCESS) {
+            if (error == simdjson::INCORRECT_TYPE) {
+                continue;
+            }
+            return arrow::Status::Invalid(
+                "external_spec extfs cannot be parsed: ",
+                simdjson::error_message(error));
+        }
+        std::unordered_set<std::string> seen_extfs;
+        for (auto extfs_field : extfs) {
+            ARROW_RETURN_NOT_OK(CheckExtfsSpecKey(
+                extfs_field.unescaped_key(/*allow_replacement=*/true).value(),
+                seen_extfs));
+        }
+    }
+    return arrow::Status::OK();
+}
+
+// FindSpecField returns the top-level field that Go's encoding/json reads as
+// name, a key in kExternalSpecKeys: its unescaped key folds to name, so a lone
+// "Format" or "\u0065xtfs" is found as format or extfs. simdjson's find_field
+// compares raw bytes and would miss both. CheckExternalSpecKeys has rejected a
+// spec with two keys that fold to the same name, so at most one field matches.
+// doc must be freshly iterated: rewinding a document after a parse error
+// dereferences a released parser.
+static simdjson::simdjson_result<simdjson::ondemand::value>
+FindSpecField(simdjson::simdjson_result<simdjson::ondemand::document>& doc,
+              std::string_view name) {
+    simdjson::ondemand::object spec;
+    if (const auto error = doc.get_object().get(spec);
+        error != simdjson::SUCCESS) {
+        return error;
+    }
+    for (auto field : spec) {
+        std::string_view key;
+        if (const auto error =
+                field.unescaped_key(/*allow_replacement=*/true).get(key);
+            error != simdjson::SUCCESS) {
+            return error;
+        }
+        if (milvus::FoldExternalSpecKey(key) == name) {
+            return field.value();
+        }
+    }
+    return simdjson::NO_SUCH_FIELD;
+}
 
 // kExtfsFields is the contract with Go extfsFields in
 // internal/storagev2/packed/ffi_common.go. Keep in lockstep.
@@ -636,6 +896,9 @@ ExternalFsPropertyKey(const std::string& extfs_prefix,
 static const std::vector<const char*> kExtfsInheritedFsFields = {
     PROPERTY_FS_MAX_CONNECTIONS,
     PROPERTY_FS_S3_CRT_QUEUE_SIZES,
+    // A blocked DFS endpoint is a property of the cluster's network, so
+    // external Azure sources skip the Hierarchical Namespace check too.
+    PROPERTY_FS_AZURE_FORCE_FLAT_NAMESPACE,
 };
 
 // PropertyValueAsString renders a PropertyVariant back to the string form
@@ -916,12 +1179,26 @@ InjectExternalSpecProperties(
         try {
             simdjson::ondemand::parser parser;
             simdjson::padded_string padded(external_spec);
+            ARROW_RETURN_NOT_OK(CheckExternalSpecKeys(padded));
             auto doc = parser.iterate(padded);
-            auto extfs_obj = doc.find_field_unordered("extfs");
+            auto extfs_obj = FindSpecField(doc, "extfs");
+            // NO_SUCH_FIELD means no extfs, and INCORRECT_TYPE that the spec
+            // is not a JSON object (Go reads null as a spec without extfs).
+            // Any other error must not silently drop the spec's extfs.
+            if (const auto error = extfs_obj.error();
+                error != simdjson::SUCCESS &&
+                error != simdjson::NO_SUCH_FIELD &&
+                error != simdjson::INCORRECT_TYPE) {
+                return arrow::Status::Invalid(
+                    "external_spec extfs cannot be read: ",
+                    simdjson::error_message(error));
+            }
             if (extfs_obj.error() == simdjson::SUCCESS) {
                 for (auto field : extfs_obj.get_object()) {
                     try {
-                        auto key = std::string(field.unescaped_key().value());
+                        auto key = std::string(
+                            field.unescaped_key(/*allow_replacement=*/true)
+                                .value());
                         if (kAllowedExtfsSpecKeys.find(key) ==
                             kAllowedExtfsSpecKeys.end()) {
                             LOG_WARN(
@@ -953,6 +1230,12 @@ InjectExternalSpecProperties(
                         }
                         if (val.empty()) {
                             continue;
+                        }
+                        // External Tables read object storage only. Layer 1
+                        // already selected it.
+                        if (key == "storage_type" && val != "remote") {
+                            return arrow::Status::Invalid(
+                                "extfs.storage_type must be \"remote\"");
                         }
                         if (key == "credential_endpoint" ||
                             key == "azure_credential_endpoint") {
@@ -1020,6 +1303,16 @@ InjectExternalSpecProperties(
     const bool use_iam =
         arrow::internal::AsciiEqualsCaseInsensitive(value("use_iam"), "true");
     const bool has_target = !value("gcp_target_service_account").empty();
+    // Without a Broker, use_iam, role_arn and a GCP target all read with this
+    // process's own cloud identity. Keep in sync with Go BrokerPolicy.Validate.
+    if (broker_endpoint.empty() &&
+        (use_iam || has_target || !value("role_arn").empty()) &&
+        !server_identity_allowed.load()) {
+        return arrow::Status::Invalid(
+            "extfs.use_iam=true, extfs.role_arn and "
+            "extfs.gcp_target_service_account require a credential broker "
+            "unless common.security.allowExternalTableServerIdentity is true");
+    }
     const auto validate_token_lifetime = [&](const char* mode) {
         const auto lifetime = value("load_frequency");
         if (lifetime.empty()) {
@@ -1309,13 +1602,6 @@ InjectExternalSpecProperties(
         ARROW_RETURN_NOT_OK(validate_token_lifetime("GCP Bearer credentials"));
     }
 
-    // Talon's S3 broker supports target roles only for AWS. Aliyun and
-    // Tencent target roles are handled by the native filesystem in 3.0.
-    const bool native_target_role =
-        !broker_endpoint.empty() && !use_iam &&
-        (spec_cloud_provider == "aliyun" || spec_cloud_provider == "tencent");
-    const bool origin_only =
-        native_target_role || value("storage_type") == "local";
     for (const auto* key : {PROPERTY_FS_TALON_MODE,
                             PROPERTY_FS_TALON_OPEN_ONLY,
                             PROPERTY_FS_TALON_SMALL_READ_THRESHOLD,
@@ -1328,9 +1614,7 @@ InjectExternalSpecProperties(
                                      : key;
         const auto value = PropertyValueAsString(properties, source_key);
         const auto extfs_key = ExternalFsPropertyKey(extfs_prefix, key);
-        if (origin_only) {
-            properties.erase(extfs_key);
-        } else if (value.has_value()) {
+        if (value.has_value()) {
             properties[extfs_key] = *value;
         }
     }
@@ -1344,12 +1628,14 @@ InjectExternalSpecProperties(
         simdjson::padded_string padded(external_spec);
         auto doc = parser.iterate(padded);
         std::string_view format_view;
-        if (doc.find_field("format").get_string().get(format_view) ==
+        if (FindSpecField(doc, "format").get_string().get(format_view) ==
             simdjson::SUCCESS) {
             std::string format{format_view};
             if (format == "lance-table" || format == "iceberg-table") {
-                // JSON fields may appear before or after "format".
-                auto snapshot_field = doc.find_field_unordered("snapshot_id");
+                // JSON fields may appear before or after "format", so
+                // search a fresh iteration.
+                doc = parser.iterate(padded);
+                auto snapshot_field = FindSpecField(doc, "snapshot_id");
                 int64_t snapshot_id = 0;
                 auto int_err = snapshot_field.get_int64().get(snapshot_id);
                 if (int_err == simdjson::INCORRECT_TYPE) {

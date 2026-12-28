@@ -9,6 +9,7 @@
 // is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express
 // or implied. See the License for the specific language governing permissions and limitations under the License
 
+#include <arrow/builder.h>
 #include <boost/container/vector.hpp>
 #include <boost/filesystem/operations.hpp>
 #include <fmt/core.h>
@@ -16,6 +17,7 @@
 #include <folly/ScopeGuard.h>
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
+#include <yaml-cpp/yaml.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <iosfwd>
@@ -27,6 +29,7 @@
 
 #include "common/Array.h"
 #include "common/Consts.h"
+#include "common/FieldData.h"
 #include "common/FieldDataInterface.h"
 #include "common/Tracer.h"
 #include "common/TracerBase.h"
@@ -43,6 +46,9 @@
 #include "index/ScalarIndex.h"
 #include "index/ScalarIndexSort.h"
 #include "index/StringIndexSort.h"
+#include "segcore/Types.h"
+#include "segcore/Utils.h"
+#include "segcore/default_fs.h"
 #include "common/StructElementOffsets.h"
 #include "indexbuilder/IndexCreatorBase.h"
 #include "indexbuilder/IndexFactory.h"
@@ -54,6 +60,7 @@
 #include "storage/FileManager.h"
 #include "storage/IndexEntryReader.h"
 #include "storage/IndexEntryWriter.h"
+#include "storage/RemoteChunkManagerSingleton.h"
 #include "storage/InsertData.h"
 #include "storage/PayloadReader.h"
 #include "storage/PluginLoader.h"
@@ -1820,6 +1827,36 @@ MakeStringArrayFieldData(const std::vector<ScalarFieldProto>& scalar_arrays) {
 
 }  // namespace
 
+TEST(BitmapIndexArrayNestedTest, HybridElementNullableCountsOnlyValidKeys) {
+    const auto root = fmt::format("{}/hybrid_nullable_keys", TestLocalPath);
+    auto cleanup =
+        folly::makeGuard([&] { boost::filesystem::remove_all(root); });
+    auto ctx =
+        MakeNestedCtx(root, proto::schema::DataType::VarChar, false, 3142);
+    ctx.fieldDataMeta.field_schema.set_element_nullable(true);
+
+    // A null with a distinct backing value must not cross the threshold.
+    for (bool last_valid : {false, true}) {
+        ScalarFieldProto row;
+        for (int i = 0; i < DEFAULT_HYBRID_INDEX_BITMAP_CARDINALITY_LIMIT;
+             ++i) {
+            row.mutable_string_data()->add_data(std::to_string(i));
+            row.add_valid_data(
+                last_valid ||
+                i + 1 < DEFAULT_HYBRID_INDEX_BITMAP_CARDINALITY_LIMIT);
+        }
+        milvus::Array array(row, true);
+        auto data =
+            storage::CreateFieldData(DataType::ARRAY, DataType::NONE, false);
+        data->FillFieldData(&array, 1);
+        TestHybridScalarIndexString hybrid(7, ctx, true);
+        hybrid.scalar_index_version_ = kNestedHybridStlSortMinVersion;
+        EXPECT_EQ(
+            hybrid.SelectIndexBuildTypePublic({data}),
+            last_valid ? ScalarIndexType::STLSORT : ScalarIndexType::BITMAP);
+    }
+}
+
 // Nested (struct sub-field) HYBRID indexes flatten scalar elements, so the
 // sort index can serve high-cardinality data: STL_SORT must replace INVERTED
 // once distinct values reach the bitmap cardinality limit (default 100) AND
@@ -1894,4 +1931,843 @@ TEST(BitmapIndexArrayNestedTest,
     }
 
     boost::filesystem::remove_all(root_path);
+}
+
+TEST(BitmapIndexArrayNestedTest,
+     MissingIsNestedDefaultsToFalseForBitmapAndSort) {
+    proto::schema::FieldSchema int_schema;
+    int_schema.set_name("struct_array[sub_int]");
+    int_schema.set_data_type(proto::schema::DataType::Array);
+    int_schema.set_element_type(proto::schema::DataType::Int32);
+    int_schema.set_nullable(false);
+
+    auto field_meta = storage::FieldDataMeta{1, 2, 3, 101, int_schema};
+    auto index_meta = storage::IndexMeta{3, 101, 3142, 3142};
+
+    auto root_path =
+        fmt::format("{}/missing_is_nested_defaults_false", TestLocalPath);
+    boost::filesystem::remove_all(root_path);
+    storage::StorageConfig storage_config;
+    storage_config.storage_type = "local";
+    storage_config.root_path = root_path;
+    auto chunk_manager = storage::CreateChunkManager(storage_config);
+    auto fs = storage::InitArrowFileSystem(storage_config);
+    storage::FileManagerContext ctx(field_meta, index_meta, chunk_manager, fs);
+
+    std::vector<ScalarFieldProto> scalar_arrays(3);
+    scalar_arrays[0].mutable_int_data()->add_data(1);
+    scalar_arrays[1].mutable_int_data()->add_data(2);
+    scalar_arrays[2].mutable_int_data()->add_data(3);
+    std::vector<milvus::Array> arrays;
+    for (const auto& sa : scalar_arrays) {
+        arrays.emplace_back(sa);
+    }
+    auto field_data =
+        storage::CreateFieldData(DataType::ARRAY, DataType::NONE, false);
+    field_data->FillFieldData(arrays.data(), arrays.size());
+
+    // 1. V2 BitmapIndex without "is_nested_index" defaults to false.
+    {
+        auto build_bitmap =
+            std::make_unique<index::BitmapIndex<int32_t>>(ctx, true);
+        build_bitmap->BuildWithFieldData({field_data});
+        auto bin = build_bitmap->Serialize({});
+        auto meta_buf = bin.GetByName(index::BITMAP_INDEX_META);
+        ASSERT_NE(meta_buf, nullptr);
+        auto node = YAML::Load(
+            std::string(reinterpret_cast<const char*>(meta_buf->data.get()),
+                        meta_buf->size));
+        node.remove("is_nested_index");
+        const auto stripped_meta = YAML::Dump(node);
+        std::shared_ptr<uint8_t[]> stripped_buf(
+            new uint8_t[stripped_meta.size()]);
+        memcpy(stripped_buf.get(), stripped_meta.data(), stripped_meta.size());
+
+        knowhere::BinarySet stripped_bin;
+        stripped_bin.Append(
+            index::BITMAP_INDEX_META, stripped_buf, stripped_meta.size());
+        stripped_bin.Append(index::BITMAP_INDEX_DATA,
+                            bin.GetByName(index::BITMAP_INDEX_DATA));
+
+        auto loaded = std::make_unique<index::BitmapIndex<int32_t>>(ctx, true);
+        loaded->Load(stripped_bin, {});
+        EXPECT_FALSE(loaded->IsNestedIndex());
+    }
+
+    // 2. V2 ScalarIndexSort without "is_nested_index" defaults to false.
+    {
+        auto build_sort =
+            std::make_unique<index::ScalarIndexSort<int32_t>>(ctx, true);
+        build_sort->BuildWithFieldData({field_data});
+        auto bin = build_sort->Serialize({});
+        knowhere::BinarySet stripped_bin;
+        for (const auto& [name, val] : bin.binary_map_) {
+            if (name != "is_nested_index") {
+                stripped_bin.Append(name, val);
+            }
+        }
+        auto loaded =
+            std::make_unique<index::ScalarIndexSort<int32_t>>(ctx, true);
+        Config cfg;
+        cfg[index::ENABLE_MMAP] = false;
+        loaded->Load(stripped_bin, cfg);
+        EXPECT_FALSE(loaded->IsNestedIndex());
+    }
+
+    // 3. V3 HybridScalarIndex->BITMAP stripped of "is_nested" reports
+    // IsNestedIndex() == false even when constructed with is_nested_index=true.
+    {
+        auto build_bitmap =
+            std::make_unique<index::BitmapIndex<int32_t>>(ctx, true);
+        build_bitmap->BuildWithFieldData({field_data});
+        auto stats = build_bitmap->UploadUnified({});
+        ASSERT_EQ(stats->GetIndexFiles().size(), 1);
+        const std::string packed_path = stats->GetIndexFiles()[0];
+
+        storage::MemFileManagerImpl fm(ctx);
+        auto input = fm.OpenInputStream(packed_path);
+        auto reader = storage::IndexEntryReader::Open(input, input->Size(), 1);
+        ASSERT_NE(reader, nullptr);
+
+        const std::string stripped_name = "stripped_hybrid_bitmap.v3";
+        auto writer = fm.CreateIndexEntryWriterUnified(stripped_name);
+        for (const auto& entry_name : reader->GetEntryNames()) {
+            if (entry_name == storage::MILVUS_V3_META_ENTRY_NAME) {
+                continue;
+            }
+            auto entry = reader->ReadEntry(entry_name);
+            writer->WriteEntry(
+                entry_name, entry.data.data(), entry.data.size());
+        }
+        writer->PutMeta(index::BITMAP_INDEX_LENGTH,
+                        reader->GetMeta<size_t>(index::BITMAP_INDEX_LENGTH));
+        writer->PutMeta(index::BITMAP_INDEX_NUM_ROWS,
+                        reader->GetMeta<size_t>(index::BITMAP_INDEX_NUM_ROWS));
+        writer->PutMeta(index::INDEX_TYPE,
+                        static_cast<uint8_t>(index::ScalarIndexType::BITMAP));
+        writer->Finish();
+        const std::string stripped_path =
+            fm.GetRemoteIndexObjectPrefix() + "/" + stripped_name;
+
+        storage::FileManagerContext load_ctx(
+            field_meta, index_meta, chunk_manager, fs);
+        load_ctx.set_for_loading_index(true);
+        auto loaded = std::make_unique<index::HybridScalarIndex<int32_t>>(
+            7, load_ctx, true);
+        Config cfg;
+        cfg["index_files"] = std::vector<std::string>{stripped_path};
+        cfg[milvus::LOAD_PRIORITY] = milvus::proto::common::LoadPriority::HIGH;
+        loaded->LoadUnified(cfg);
+        EXPECT_FALSE(loaded->IsNestedIndex());
+    }
+
+    boost::filesystem::remove_all(root_path);
+}
+
+TEST(BitmapIndexArrayNestedTest,
+     LoadIndexDataSkipsLegacyStructSubFieldIndexesAndAcceptsCompatible) {
+    auto fs = milvus::segcore::GetDefaultArrowFileSystem();
+    auto chunk_manager = storage::RemoteChunkManagerSingleton::GetInstance()
+                             .GetRemoteChunkManager();
+    ASSERT_NE(chunk_manager, nullptr);
+
+    proto::schema::FieldSchema struct_schema;
+    struct_schema.set_name("struct_array[sub_str]");
+    struct_schema.set_data_type(proto::schema::DataType::Array);
+    struct_schema.set_element_type(proto::schema::DataType::VarChar);
+    struct_schema.set_nullable(false);
+
+    auto field_meta = storage::FieldDataMeta{1, 2, 3, 101, struct_schema};
+    auto index_meta = storage::IndexMeta{3, 101, 3143, 3143};
+    storage::FileManagerContext ctx(field_meta, index_meta, chunk_manager, fs);
+    storage::MemFileManagerImpl fm(ctx);
+    std::vector<std::string> created_files;
+    auto cleanup = folly::makeGuard([&]() {
+        for (const auto& path : created_files) {
+            chunk_manager->Remove(path);
+        }
+    });
+
+    auto make_packed_empty = [&](const std::string& filename,
+                                 const nlohmann::json& metas) {
+        auto writer = fm.CreateIndexEntryWriterUnified(filename);
+        writer->WriteEntry("dummy", "x", 1);
+        for (const auto& [k, v] : metas.items()) {
+            writer->PutMeta(k, v);
+        }
+        writer->Finish();
+        const std::string remote_path =
+            fm.GetRemoteIndexObjectPrefix() + "/" + filename;
+        created_files.push_back(remote_path);
+        return std::pair<std::string, int64_t>{
+            remote_path, static_cast<int64_t>(writer->GetTotalBytesWritten())};
+    };
+
+    struct Case {
+        std::string name;
+        std::string file_name;
+        std::string index_type;
+        int scalar_version;
+        nlohmann::json metas;
+        bool expect_skipped;
+    };
+    const std::vector<Case> cases = {
+        {"legacy_hybrid_bitmap_missing_nested",
+         "legacy_hybrid_bitmap_missing_nested.v3",
+         index::HYBRID_INDEX_TYPE,
+         3,
+         {{index::INDEX_TYPE,
+           static_cast<uint8_t>(index::ScalarIndexType::BITMAP)},
+          {index::BITMAP_INDEX_LENGTH, 1}},
+         true},
+        {"legacy_hybrid_bitmap_false_nested",
+         "legacy_hybrid_bitmap_false_nested.v3",
+         index::HYBRID_INDEX_TYPE,
+         3,
+         {{index::INDEX_TYPE,
+           static_cast<uint8_t>(index::ScalarIndexType::BITMAP)},
+          {index::BITMAP_INDEX_LENGTH, 1},
+          {"is_nested", false}},
+         true},
+        {"new_hybrid_bitmap_true_nested",
+         "new_hybrid_bitmap_true_nested.v3",
+         index::HYBRID_INDEX_TYPE,
+         3,
+         {{index::INDEX_TYPE,
+           static_cast<uint8_t>(index::ScalarIndexType::BITMAP)},
+          {index::BITMAP_INDEX_LENGTH, 1},
+          {"is_nested", true}},
+         false},
+        {"legacy_hybrid_stlsort_missing_nested",
+         "legacy_hybrid_stlsort_missing_nested.v3",
+         index::HYBRID_INDEX_TYPE,
+         3,
+         {{index::INDEX_TYPE,
+           static_cast<uint8_t>(index::ScalarIndexType::STLSORT)},
+          {"version", 1}},
+         true},
+        {"new_hybrid_stlsort_true_nested",
+         "new_hybrid_stlsort_true_nested.v3",
+         index::HYBRID_INDEX_TYPE,
+         3,
+         {{index::INDEX_TYPE,
+           static_cast<uint8_t>(index::ScalarIndexType::STLSORT)},
+          {"version", 1},
+          {"is_nested", true}},
+         false},
+        {"legacy_hybrid_inverted_v3",
+         "legacy_hybrid_inverted_v3.v3",
+         index::HYBRID_INDEX_TYPE,
+         3,
+         {{index::INDEX_TYPE,
+           static_cast<uint8_t>(index::ScalarIndexType::INVERTED)},
+          {"file_names", nlohmann::json::array({"meta.json"})}},
+         false},
+        {"legacy_hybrid_inverted_v3_explicit_false",
+         "legacy_hybrid_inverted_v3_explicit_false.v3",
+         index::HYBRID_INDEX_TYPE,
+         3,
+         {{index::INDEX_TYPE,
+           static_cast<uint8_t>(index::ScalarIndexType::INVERTED)},
+          {"file_names", nlohmann::json::array({"meta.json"})},
+          {"is_nested", false}},
+         true},
+        {"legacy_hybrid_inverted_v4",
+         "legacy_hybrid_inverted_v4.v3",
+         index::HYBRID_INDEX_TYPE,
+         4,
+         {{index::INDEX_TYPE,
+           static_cast<uint8_t>(index::ScalarIndexType::INVERTED)},
+          {"file_names", nlohmann::json::array({"meta.json"})}},
+         false},
+        {"new_hybrid_inverted_v3",
+         "new_hybrid_inverted_v3.v3",
+         index::HYBRID_INDEX_TYPE,
+         3,
+         {{index::INDEX_TYPE,
+           static_cast<uint8_t>(index::ScalarIndexType::INVERTED)},
+          {"file_names", nlohmann::json::array({"meta.json"})},
+          {"is_nested", true}},
+         false},
+        {"legacy_hybrid_packed_filename_fallback_missing",
+         "milvus_packed_stlsort_index.v3",
+         index::HYBRID_INDEX_TYPE,
+         3,
+         {{"version", 1}},
+         true},
+        {"legacy_hybrid_packed_filename_fallback_nested",
+         "milvus_packed_stlsort_index.v3",
+         index::HYBRID_INDEX_TYPE,
+         3,
+         {{"version", 1}, {"is_nested", true}},
+         false},
+        {"legacy_bitmap",
+         "legacy_bitmap.v3",
+         index::BITMAP_INDEX_TYPE,
+         3,
+         {{index::BITMAP_INDEX_LENGTH, 1}},
+         true},
+        {"new_bitmap",
+         "new_bitmap.v3",
+         index::BITMAP_INDEX_TYPE,
+         3,
+         {{index::BITMAP_INDEX_LENGTH, 1}, {"is_nested", true}},
+         false},
+        {"legacy_stlsort",
+         "legacy_stlsort.v3",
+         index::ASCENDING_SORT,
+         3,
+         {{"version", 1}},
+         true},
+        {"new_stlsort",
+         "new_stlsort.v3",
+         index::ASCENDING_SORT,
+         3,
+         {{"version", 1}, {"is_nested", true}},
+         false},
+        {"legacy_inverted_v3",
+         "legacy_inverted_v3.v3",
+         index::INVERTED_INDEX_TYPE,
+         3,
+         {{"file_names", nlohmann::json::array({"meta.json"})}},
+         false},
+        {"legacy_inverted_v3_explicit_false",
+         "legacy_inverted_v3_explicit_false.v3",
+         index::INVERTED_INDEX_TYPE,
+         3,
+         {{"file_names", nlohmann::json::array({"meta.json"})},
+          {"is_nested", false}},
+         true},
+        {"legacy_inverted_v4",
+         "legacy_inverted_v4.v3",
+         index::INVERTED_INDEX_TYPE,
+         4,
+         {{"file_names", nlohmann::json::array({"meta.json"})}},
+         false},
+        {"legacy_inverted_v4_explicit_false",
+         "legacy_inverted_v4_explicit_false.v3",
+         index::INVERTED_INDEX_TYPE,
+         4,
+         {{"file_names", nlohmann::json::array({"meta.json"})},
+          {"is_nested", false}},
+         true},
+        {"new_inverted_v3",
+         "new_inverted_v3.v3",
+         index::INVERTED_INDEX_TYPE,
+         3,
+         {{"file_names", nlohmann::json::array({"meta.json"})},
+          {"is_nested", true}},
+         false},
+    };
+
+    for (size_t i = 0; i < cases.size(); ++i) {
+        const auto& tc = cases[i];
+        SCOPED_TRACE(tc.name);
+        const int64_t id = 3143 + static_cast<int64_t>(i);
+        storage::FileManagerContext case_ctx(
+            field_meta, storage::IndexMeta{3, 101, id, id}, chunk_manager, fs);
+        storage::MemFileManagerImpl case_fm(case_ctx);
+        auto writer = case_fm.CreateIndexEntryWriterUnified(tc.file_name);
+        writer->WriteEntry("dummy", "x", 1);
+        for (const auto& [k, v] : tc.metas.items()) {
+            writer->PutMeta(k, v);
+        }
+        writer->Finish();
+        const std::string path =
+            case_fm.GetRemoteIndexObjectPrefix() + "/" + tc.file_name;
+        created_files.push_back(path);
+
+        segcore::LoadIndexInfo info{};
+        info.collection_id = 1;
+        info.partition_id = 2;
+        info.segment_id = 3;
+        info.field_id = 101;
+        info.field_type = DataType::ARRAY;
+        info.element_type = DataType::VARCHAR;
+        info.schema = struct_schema;
+        info.index_id = id;
+        info.index_build_id = id;
+        info.index_version = id;
+        info.index_size = static_cast<int64_t>(writer->GetTotalBytesWritten());
+        info.num_rows = 10;
+        info.warmup_policy = "disable";
+        info.index_files = {path};
+        info.index_params = {{index::INDEX_TYPE, tc.index_type},
+                             {index::SCALAR_INDEX_ENGINE_VERSION,
+                              std::to_string(tc.scalar_version)},
+                             {milvus::LOAD_PRIORITY, "HIGH"}};
+
+        tracer::TraceContext trace_ctx{};
+        segcore::LoadIndexData(trace_ctx, &info);
+        EXPECT_EQ(info.skipped, tc.expect_skipped);
+        if (tc.expect_skipped) {
+            EXPECT_EQ(info.cache_index, nullptr);
+        } else {
+            EXPECT_NE(info.cache_index, nullptr);
+        }
+    }
+
+    // Ordinary (non-struct) ARRAY field without is_nested is never skipped.
+    {
+        proto::schema::FieldSchema array_schema = struct_schema;
+        array_schema.set_name("regular_array");
+        const auto [path, size] = make_packed_empty(
+            "regular_array_bitmap.v3", {{index::BITMAP_INDEX_LENGTH, 1}});
+        segcore::LoadIndexInfo info{};
+        info.collection_id = 1;
+        info.partition_id = 2;
+        info.segment_id = 3;
+        info.field_id = 101;
+        info.field_type = DataType::ARRAY;
+        info.element_type = DataType::VARCHAR;
+        info.schema = array_schema;
+        info.index_id = 3143;
+        info.index_build_id = 3143;
+        info.index_version = 3143;
+        info.index_size = size;
+        info.num_rows = 10;
+        info.warmup_policy = "disable";
+        info.index_files = {path};
+        info.index_params = {{index::INDEX_TYPE, index::BITMAP_INDEX_TYPE},
+                             {index::SCALAR_INDEX_ENGINE_VERSION, "3"},
+                             {milvus::LOAD_PRIORITY, "HIGH"}};
+        tracer::TraceContext trace_ctx{};
+        segcore::LoadIndexData(trace_ctx, &info);
+        EXPECT_FALSE(info.skipped);
+        EXPECT_NE(info.cache_index, nullptr);
+    }
+}
+
+TEST(BitmapIndexArrayNestedTest,
+     LoadIndexDataV1V2SkipsLegacyStructSubFieldIndexesAndAcceptsCompatible) {
+    auto fs = milvus::segcore::GetDefaultArrowFileSystem();
+    auto chunk_manager = storage::RemoteChunkManagerSingleton::GetInstance()
+                             .GetRemoteChunkManager();
+    ASSERT_NE(chunk_manager, nullptr);
+
+    proto::schema::FieldSchema struct_schema;
+    struct_schema.set_name("struct_array[sub_str]");
+    struct_schema.set_data_type(proto::schema::DataType::Array);
+    struct_schema.set_element_type(proto::schema::DataType::VarChar);
+    struct_schema.set_nullable(false);
+
+    std::vector<std::string> created_files;
+    auto cleanup = folly::makeGuard([&]() {
+        for (const auto& path : created_files) {
+            chunk_manager->Remove(path);
+        }
+    });
+
+    auto make_str_buf = [](const std::string& text) {
+        std::shared_ptr<uint8_t[]> buf(new uint8_t[text.size()]);
+        memcpy(buf.get(), text.data(), text.size());
+        return std::pair<std::shared_ptr<uint8_t[]>, size_t>{buf, text.size()};
+    };
+    auto make_bool_buf = [](bool val) {
+        std::shared_ptr<uint8_t[]> buf(new uint8_t[sizeof(bool)]);
+        memcpy(buf.get(), &val, sizeof(bool));
+        return buf;
+    };
+    auto make_u8_buf = [](uint8_t val) {
+        std::shared_ptr<uint8_t[]> buf(new uint8_t[sizeof(uint8_t)]);
+        buf[0] = val;
+        return buf;
+    };
+
+    struct LegacyCase {
+        std::string name;
+        std::string index_type;
+        bool use_struct_schema;
+        std::optional<index::ScalarIndexType> hybrid_selector;
+        std::optional<std::string> bitmap_meta_text;
+        std::optional<bool> sort_nested_flag;
+        bool expect_skipped;
+    };
+    const std::string yaml_no_nested =
+        "bitmap_index_length: 1\nbitmap_index_num_rows: 10\n";
+    const std::string yaml_nested_false =
+        "bitmap_index_length: 1\nbitmap_index_num_rows: 10\nis_nested_index: "
+        "false\n";
+    const std::string yaml_nested_true =
+        "bitmap_index_length: 1\nbitmap_index_num_rows: 10\nis_nested_index: "
+        "true\n";
+    const std::string json_nested_true = nlohmann::json{
+        {index::BITMAP_INDEX_LENGTH, 1},
+        {index::BITMAP_INDEX_NUM_ROWS, 10},
+        {"is_nested_index", true}}.dump();
+
+    const std::vector<LegacyCase> cases = {
+        {"hybrid_bitmap_missing_meta",
+         index::HYBRID_INDEX_TYPE,
+         true,
+         index::ScalarIndexType::BITMAP,
+         std::nullopt,
+         std::nullopt,
+         true},
+        {"hybrid_bitmap_yaml_missing_nested",
+         index::HYBRID_INDEX_TYPE,
+         true,
+         index::ScalarIndexType::BITMAP,
+         yaml_no_nested,
+         std::nullopt,
+         true},
+        {"hybrid_bitmap_yaml_nested_false",
+         index::HYBRID_INDEX_TYPE,
+         true,
+         index::ScalarIndexType::BITMAP,
+         yaml_nested_false,
+         std::nullopt,
+         true},
+        {"hybrid_bitmap_yaml_nested_true",
+         index::HYBRID_INDEX_TYPE,
+         true,
+         index::ScalarIndexType::BITMAP,
+         yaml_nested_true,
+         std::nullopt,
+         false},
+        {"hybrid_bitmap_json_nested_true",
+         index::HYBRID_INDEX_TYPE,
+         true,
+         index::ScalarIndexType::BITMAP,
+         json_nested_true,
+         std::nullopt,
+         false},
+        {"hybrid_stlsort_missing_nested",
+         index::HYBRID_INDEX_TYPE,
+         true,
+         index::ScalarIndexType::STLSORT,
+         std::nullopt,
+         std::nullopt,
+         true},
+        {"hybrid_stlsort_nested_false",
+         index::HYBRID_INDEX_TYPE,
+         true,
+         index::ScalarIndexType::STLSORT,
+         std::nullopt,
+         false,
+         true},
+        {"hybrid_stlsort_nested_true",
+         index::HYBRID_INDEX_TYPE,
+         true,
+         index::ScalarIndexType::STLSORT,
+         std::nullopt,
+         true,
+         false},
+        {"hybrid_inverted_v2",
+         index::HYBRID_INDEX_TYPE,
+         true,
+         index::ScalarIndexType::INVERTED,
+         std::nullopt,
+         std::nullopt,
+         true},
+        {"bitmap_missing_meta",
+         index::BITMAP_INDEX_TYPE,
+         true,
+         std::nullopt,
+         std::nullopt,
+         std::nullopt,
+         true},
+        {"bitmap_yaml_missing_nested",
+         index::BITMAP_INDEX_TYPE,
+         true,
+         std::nullopt,
+         yaml_no_nested,
+         std::nullopt,
+         true},
+        {"bitmap_yaml_nested_true",
+         index::BITMAP_INDEX_TYPE,
+         true,
+         std::nullopt,
+         yaml_nested_true,
+         std::nullopt,
+         false},
+        {"stlsort_missing_nested",
+         index::ASCENDING_SORT,
+         true,
+         std::nullopt,
+         std::nullopt,
+         std::nullopt,
+         true},
+        {"stlsort_nested_true",
+         index::ASCENDING_SORT,
+         true,
+         std::nullopt,
+         std::nullopt,
+         true,
+         false},
+        {"inverted_v2",
+         index::INVERTED_INDEX_TYPE,
+         true,
+         std::nullopt,
+         std::nullopt,
+         std::nullopt,
+         true},
+        {"regular_array_bitmap_v2",
+         index::BITMAP_INDEX_TYPE,
+         false,
+         std::nullopt,
+         yaml_no_nested,
+         std::nullopt,
+         false},
+    };
+
+    for (size_t i = 0; i < cases.size(); ++i) {
+        const auto& tc = cases[i];
+        SCOPED_TRACE(tc.name);
+        proto::schema::FieldSchema schema = struct_schema;
+        if (!tc.use_struct_schema) {
+            schema.set_name("regular_array");
+        }
+        const int64_t id = 3200 + static_cast<int64_t>(i);
+        storage::FieldDataMeta fm_meta{1, 2, 3, 101, schema};
+        storage::IndexMeta idx_meta{3, 101, id, id};
+        storage::FileManagerContext case_ctx(
+            fm_meta, idx_meta, chunk_manager, fs);
+        storage::MemFileManagerImpl case_fm(case_ctx);
+
+        knowhere::BinarySet bin;
+        if (tc.hybrid_selector.has_value()) {
+            bin.Append(index::INDEX_TYPE,
+                       make_u8_buf(static_cast<uint8_t>(*tc.hybrid_selector)),
+                       sizeof(uint8_t));
+        }
+        if (tc.bitmap_meta_text.has_value()) {
+            auto [buf, sz] = make_str_buf(*tc.bitmap_meta_text);
+            bin.Append(index::BITMAP_INDEX_META, buf, sz);
+        }
+        if (tc.sort_nested_flag.has_value()) {
+            bin.Append("is_nested_index",
+                       make_bool_buf(*tc.sort_nested_flag),
+                       sizeof(bool));
+        }
+        // Keep at least one dummy entry so V1/V2 index_files is non-empty.
+        auto [dummy_buf, dummy_sz] = make_str_buf("placeholder");
+        bin.Append("dummy_entry", dummy_buf, dummy_sz);
+
+        ASSERT_TRUE(case_fm.AddFile(bin));
+        std::vector<std::string> remote_files;
+        int64_t total_size = 0;
+        for (const auto& [path, sz] : case_fm.GetRemotePathsToFileSize()) {
+            remote_files.push_back(path);
+            created_files.push_back(path);
+            total_size += sz;
+        }
+
+        segcore::LoadIndexInfo info{};
+        info.collection_id = 1;
+        info.partition_id = 2;
+        info.segment_id = 3;
+        info.field_id = 101;
+        info.field_type = DataType::ARRAY;
+        info.element_type = DataType::VARCHAR;
+        info.schema = schema;
+        info.index_id = id;
+        info.index_build_id = id;
+        info.index_version = id;
+        info.index_size = total_size;
+        info.num_rows = 10;
+        info.warmup_policy = "disable";
+        info.index_files = std::move(remote_files);
+        info.index_params = {{index::INDEX_TYPE, tc.index_type},
+                             {index::SCALAR_INDEX_ENGINE_VERSION, "2"},
+                             {milvus::LOAD_PRIORITY, "HIGH"}};
+
+        tracer::TraceContext trace_ctx{};
+        segcore::LoadIndexData(trace_ctx, &info);
+        EXPECT_EQ(info.skipped, tc.expect_skipped);
+        if (tc.expect_skipped) {
+            EXPECT_EQ(info.cache_index, nullptr);
+        } else {
+            EXPECT_NE(info.cache_index, nullptr);
+        }
+    }
+}
+
+TEST(BitmapIndexArrayNestedTest, LegacyRowDomainTaggedIndexSkipsWithoutIO) {
+    proto::schema::FieldSchema struct_schema;
+    struct_schema.set_name("struct_array[sub_str]");
+    struct_schema.set_data_type(proto::schema::DataType::Array);
+    struct_schema.set_element_type(proto::schema::DataType::VarChar);
+    struct_schema.set_nullable(false);
+
+    for (const auto& index_type : {index::BITMAP_INDEX_TYPE,
+                                   index::ASCENDING_SORT,
+                                   index::INVERTED_INDEX_TYPE,
+                                   index::HYBRID_INDEX_TYPE}) {
+        SCOPED_TRACE(index_type);
+        segcore::LoadIndexInfo info{};
+        info.collection_id = 1;
+        info.partition_id = 2;
+        info.segment_id = 3;
+        info.field_id = 101;
+        info.field_type = DataType::ARRAY;
+        info.element_type = DataType::VARCHAR;
+        info.schema = struct_schema;
+        info.index_id = 4000;
+        info.index_build_id = 4000;
+        info.index_version = 1;
+        info.index_size = 0;
+        info.num_rows = 10;
+        info.warmup_policy = "disable";
+        info.index_files = {"nonexistent/should_not_open_s3.v3"};
+        info.index_params = {{index::INDEX_TYPE, index_type},
+                             {index::SCALAR_INDEX_ENGINE_VERSION, "3"},
+                             {index::LEGACY_ROW_DOMAIN_KEY, "true"},
+                             {milvus::LOAD_PRIORITY, "HIGH"}};
+
+        tracer::TraceContext trace_ctx{};
+        segcore::LoadIndexData(trace_ctx, &info);
+        EXPECT_TRUE(info.skipped);
+        EXPECT_EQ(info.cache_index, nullptr);
+    }
+}
+
+TEST(BitmapIndexArrayNestedTest, ElementNullableNativeListRoundTripAndAllNull) {
+    storage::StorageConfig storage_config;
+    storage_config.storage_type = "local";
+    storage_config.root_path = TestRemotePath;
+    auto chunk_manager = storage::CreateChunkManager(storage_config);
+    auto fs = storage::InitArrowFileSystem(storage_config);
+
+    auto run_case = [&](bool parent_nullable,
+                        bool all_null,
+                        bool enable_mmap,
+                        int64_t build_id) {
+        SCOPED_TRACE(fmt::format("parent_nullable={} all_null={} mmap={}",
+                                 parent_nullable,
+                                 all_null,
+                                 enable_mmap));
+        proto::schema::FieldSchema schema;
+        schema.set_fieldid(101);
+        schema.set_name("items[scores]");
+        schema.set_data_type(proto::schema::DataType::Array);
+        schema.set_element_type(proto::schema::DataType::Int64);
+        schema.set_nullable(parent_nullable);
+        schema.set_element_nullable(true);
+
+        const auto meta = FieldMeta::ParseFrom(schema);
+        auto child = std::make_shared<arrow::Int64Builder>();
+        arrow::ListBuilder list(
+            arrow::default_memory_pool(), child, GetArrowDataType(meta));
+        if (all_null) {
+            // 2 rows totaling 4 elements, all NULL elements.
+            ASSERT_TRUE(list.Append().ok());
+            ASSERT_TRUE(child->AppendNull().ok());
+            ASSERT_TRUE(child->AppendNull().ok());
+            ASSERT_TRUE(list.Append().ok());
+            ASSERT_TRUE(child->AppendNull().ok());
+            ASSERT_TRUE(child->AppendNull().ok());
+        } else {
+            // Elements: [10, null, 20, null] (plus null parent when nullable)
+            ASSERT_TRUE(list.Append().ok());
+            ASSERT_TRUE(child->Append(10).ok());
+            ASSERT_TRUE(child->AppendNull().ok());
+            ASSERT_TRUE(child->Append(20).ok());
+            if (parent_nullable) {
+                ASSERT_TRUE(list.AppendNull().ok());
+            }
+            ASSERT_TRUE(list.Append().ok());
+            ASSERT_TRUE(child->AppendNull().ok());
+        }
+        std::shared_ptr<arrow::Array> arr;
+        ASSERT_TRUE(list.Finish(&arr).ok());
+        auto fd = storage::CreateFieldData(DataType::ARRAY,
+                                           DataType::NONE,
+                                           parent_nullable,
+                                           1,
+                                           0,
+                                           meta.get_array_type_schema());
+        fd->FillFieldData(arr);
+
+        storage::FieldDataMeta fm_meta{1, 2, 3, 101, schema};
+        storage::IndexMeta idx_meta{3, 101, build_id, 1};
+        storage::FileManagerContext ctx(fm_meta, idx_meta, chunk_manager, fs);
+
+        auto idx = std::make_unique<index::BitmapIndex<int64_t>>(ctx, true);
+        idx->BuildWithFieldData({fd});
+        auto stats = idx->UploadUnified({});
+        auto files = stats->GetIndexFiles();
+        ASSERT_EQ(files.size(), 1);
+
+        ctx.set_for_loading_index(true);
+        auto loaded = std::make_unique<index::BitmapIndex<int64_t>>(ctx, true);
+        Config load_cfg;
+        load_cfg["index_files"] = files;
+        load_cfg[milvus::LOAD_PRIORITY] =
+            milvus::proto::common::LoadPriority::HIGH;
+        load_cfg[index::ELEMENT_NULLABLE] = true;
+        if (enable_mmap) {
+            load_cfg[index::MMAP_FILE_PATH] = fmt::format(
+                "{}/bitmap_elem_null_mmap_{}", TestLocalPath, build_id);
+        }
+        loaded->LoadUnified(load_cfg);
+        EXPECT_TRUE(loaded->IsNestedIndex());
+        EXPECT_EQ(loaded->Count(), 4);
+
+        const auto is_null = loaded->IsNull();
+        const auto is_not_null = loaded->IsNotNull();
+        const int64_t k10 = 10;
+        const auto eq = loaded->In(1, &k10);
+        const auto neq = loaded->NotIn(1, &k10);
+        ASSERT_EQ(is_null.size(), 4);
+        for (size_t i = 0; i < 4; ++i) {
+            const bool expected_valid = !all_null && (i == 0 || i == 2);
+            EXPECT_EQ(bool(is_not_null[i]), expected_valid) << i;
+            EXPECT_EQ(bool(is_null[i]), !expected_valid) << i;
+            EXPECT_EQ(bool(eq[i]), !all_null && i == 0) << i;
+            EXPECT_EQ(bool(neq[i]), !all_null && i == 2) << i;
+        }
+    };
+
+    int64_t bid = 9000;
+    for (const bool parent_nullable : {false, true}) {
+        for (const bool all_null : {false, true}) {
+            for (const bool enable_mmap : {false, true}) {
+                run_case(parent_nullable, all_null, enable_mmap, bid++);
+            }
+        }
+    }
+}
+
+TEST(BitmapIndexArrayNestedTest, RejectEmptyPayloadWithNonzeroCardinality) {
+    storage::StorageConfig config;
+    config.storage_type = "local";
+    config.root_path = TestRemotePath;
+    auto cm = storage::CreateChunkManager(config);
+    auto fs = storage::InitArrowFileSystem(config);
+    proto::schema::FieldSchema schema;
+    schema.set_name("items[scores]");
+    schema.set_data_type(proto::schema::DataType::Array);
+    schema.set_element_type(proto::schema::DataType::Int64);
+    schema.set_element_nullable(true);
+    storage::FileManagerContext ctx(
+        storage::FieldDataMeta{1, 2, 3, 101, schema},
+        storage::IndexMeta{3, 101, 9580, 1},
+        cm,
+        fs);
+    storage::MemFileManagerImpl fm(ctx);
+    auto writer = fm.CreateIndexEntryWriterUnified("empty_bitmap.v3");
+    writer->PutMeta(BITMAP_INDEX_LENGTH,
+                    DEFAULT_BITMAP_INDEX_BUILD_MODE_BOUND + 1);
+    writer->PutMeta(BITMAP_INDEX_NUM_ROWS, 1000);
+    writer->PutMeta("is_nested", true);
+    writer->WriteEntry(BITMAP_INDEX_DATA, "", 0);
+    writer->Finish();
+    const auto path = fm.GetRemoteIndexObjectPrefix() + "/empty_bitmap.v3";
+    auto cleanup = folly::makeGuard([&] { cm->Remove(path); });
+    auto input = fm.OpenInputStream(path);
+    auto reader = storage::IndexEntryReader::Open(input, input->Size());
+    for (bool mmap : {false, true}) {
+        Config load;
+        if (mmap) {
+            load[MMAP_FILE_PATH] = fmt::format("{}/bad_bitmap", TestLocalPath);
+        }
+        index::BitmapIndex<int64_t> idx(ctx, true);
+        try {
+            idx.LoadEntries(*reader, load);
+            FAIL() << "accepted empty bitmap payload";
+        } catch (const SegcoreError& e) {
+            EXPECT_EQ(e.get_error_code(), DataFormatBroken);
+        }
+    }
 }

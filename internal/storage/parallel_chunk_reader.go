@@ -20,7 +20,6 @@ import (
 	"context"
 	"io"
 	"sync"
-	"sync/atomic"
 
 	"github.com/cockroachdb/errors"
 
@@ -43,17 +42,9 @@ var _ RecordReader = (*parallelChunkRecordReader)(nil)
 // parallelChunkRecordReader reads a chain of chunks with several of them in
 // flight, and still delivers their records in chunk order.
 //
-// Each worker owns one chunk from start to finish: it opens the chunk, reads it
-// to EOF and closes it. Nothing about a chunk stays on the consumer's critical
-// path, which is the difference from IterativeRecordReader, where the consumer
-// opens every chunk and triggers every read itself.
-//
-// Workers do not wait for the consumer. Up to the whole input can be decoded
-// before the first record is consumed, so this reader is only for callers that
-// materialize their input anyway (a sort); callers that stream must keep using
-// IterativeRecordReader. What the reader adds on top of the decoded input is
-// the state of the chunk readers still open, at most concurrency of them, and
-// it is open's job to bound each one.
+// Sort retains its input. The reader only prepares one more chunk per
+// worker, sharing the read budget across workers. An ordered handoff keeps
+// a slow first chunk from letting later workers decode the whole input.
 //
 // Next and Close must not run concurrently: Close hands the reader to a closed
 // state and the consumer stops calling Next once it has read its input. A
@@ -68,13 +59,11 @@ type parallelChunkRecordReader struct {
 	// with a different i.
 	open func(chunk int) (RecordReader, error)
 
-	// results has one slot per chunk. Every slot is filled exactly once, also
-	// after a stop, so Close can drain them all without blocking.
+	// A worker cannot claim another chunk until Next takes this one.
+	// Close receives the remaining handoffs, including canceled chunks.
 	results []chan chunkResult
-	claimed atomic.Int64
 	stop    chan struct{}
 	halt    sync.Once
-	wg      sync.WaitGroup
 
 	failMu  sync.Mutex
 	failure error
@@ -108,24 +97,24 @@ func (r *parallelChunkRecordReader) start() {
 		return
 	}
 	r.started = true
-	r.results = make([]chan chunkResult, r.numChunks)
+	r.results = make([]chan chunkResult, r.concurrency)
 	for i := range r.results {
-		r.results[i] = make(chan chunkResult, 1)
-	}
-	r.wg.Add(r.concurrency)
-	for i := 0; i < r.concurrency; i++ {
-		go r.work()
+		r.results[i] = make(chan chunkResult)
+		go r.work(i)
 	}
 }
 
-func (r *parallelChunkRecordReader) work() {
-	defer r.wg.Done()
-	for {
-		chunk := int(r.claimed.Add(1)) - 1
-		if chunk >= r.numChunks {
+// Give each worker the same position in successive rounds. Next receives
+// in that order, so no worker can skip ahead when an earlier chunk is slow.
+func (r *parallelChunkRecordReader) work(worker int) {
+	out := r.results[worker]
+	defer close(out)
+	for chunk := worker; chunk < r.numChunks; chunk += r.concurrency {
+		res := r.readChunk(chunk)
+		out <- res
+		if res.err != nil || res.canceled {
 			return
 		}
-		r.results[chunk] <- r.readChunk(chunk)
 	}
 }
 
@@ -230,7 +219,7 @@ func (r *parallelChunkRecordReader) Next() (Record, error) {
 		if r.chunk >= r.numChunks {
 			return nil, io.EOF
 		}
-		res := <-r.results[r.chunk]
+		res := <-r.results[r.chunk%r.concurrency]
 		r.chunk++
 		if res.canceled {
 			// A chunk is canceled only after the reader was stopped, either by
@@ -288,10 +277,11 @@ func (r *parallelChunkRecordReader) Close() error {
 		return nil
 	}
 	r.halt.Do(func() { close(r.stop) })
-	r.wg.Wait()
-	for ; r.chunk < r.numChunks; r.chunk++ {
-		res := <-r.results[r.chunk]
-		releaseRecords(res.records)
+	// Draining each worker's handoff also joins it.
+	for _, results := range r.results {
+		for res := range results {
+			releaseRecords(res.records)
+		}
 	}
 	return nil
 }

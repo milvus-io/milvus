@@ -15,6 +15,8 @@
 // limitations under the License.
 
 #include "index/StringIndexSort.h"
+#include "index/SortedMembership.h"
+#include "index/SortedPositionScan.h"
 #include "common/FastMem.h"
 
 #include <assert.h>
@@ -42,6 +44,7 @@
 #include "fmt/core.h"
 #include "folly/small_vector.h"
 #include "glog/logging.h"
+#include "index/ArrayIndexElements.h"
 #include "index/Meta.h"
 #include "index/Utils.h"
 #include "knowhere/binaryset.h"
@@ -74,6 +77,83 @@ SetIdxToOffset(std::vector<int32_t>& idx_to_offsets,
     idx_to_offsets[row_id] = unique_idx;
 }
 
+// Rows holding the unique values at ordinals [begin, end).
+template <typename PostingSize, typename SetRows>
+TargetBitmap
+SelectOrdinals(size_t count,
+               const TargetBitmap& validity,
+               const int32_t* positions,
+               size_t begin,
+               size_t end,
+               PostingSize posting_size,
+               SetRows set_rows) {
+    if (positions != nullptr && begin < end) {
+        // Check the posting count alone first, so rows are summed only while
+        // the postings stay below the scan budget.
+        bool scan = detail::StringScanPays(count, end - begin, 0);
+        if (!scan) {
+            size_t rows = 0;
+            for (size_t i = begin; i < end; ++i) {
+                rows += posting_size(i);
+            }
+            scan = detail::StringScanPays(count, end - begin, rows);
+        }
+        if (scan) {
+            return detail::ScanPositions(
+                positions, count, validity, begin, end);
+        }
+    }
+    TargetBitmap bitset(count, false);
+    for (size_t i = begin; i < end; ++i) {
+        set_rows(bitset, i, true);
+    }
+    return bitset;
+}
+
+// IN (match) or NOT IN over `matched` unique value ordinals, ascending.
+template <typename PostingSize, typename SetRows>
+TargetBitmap
+SelectMembership(size_t count,
+                 const TargetBitmap& validity,
+                 const int32_t* positions,
+                 const std::vector<size_t>& matched,
+                 bool match,
+                 PostingSize posting_size,
+                 SetRows set_rows) {
+    if (positions != nullptr && !matched.empty()) {
+        detail::SortedRanges ranges;
+        size_t rows = 0;
+        for (const auto i : matched) {
+            detail::AppendSortedRange(ranges, i, i + 1);
+            rows += posting_size(i);
+        }
+        if (detail::StringScanPays(
+                count, matched.size(), rows, ranges.size())) {
+            return match ? detail::ScanPositionRanges(
+                               positions, count, validity, ranges)
+                         : detail::ScanPositionRangesComplement(
+                               positions, count, validity, ranges);
+        }
+    }
+    // NotIn must keep null rows false, so it starts from the validity bitmap.
+    auto bitset = match ? TargetBitmap(count, false) : validity.clone();
+    for (const auto i : matched) {
+        set_rows(bitset, i, match);
+    }
+    return bitset;
+}
+
+// Posting lists store row ids as uint32.
+void
+CheckRowCount(size_t total_num_rows) {
+    if (total_num_rows > std::numeric_limits<uint32_t>::max()) {
+        ThrowInfo(Unsupported,
+                  "StringIndexSort supports at most {} rows, got {}",
+                  std::numeric_limits<uint32_t>::max(),
+                  total_num_rows);
+    }
+}
+
 bool
 IsStringArrayField(const storage::FileManagerContext& file_manager_context) {
     return file_manager_context.Valid() &&
@@ -81,12 +161,156 @@ IsStringArrayField(const storage::FileManagerContext& file_manager_context) {
                proto::schema::DataType::Array;
 }
 
+uint32_t
+ReadUint32(const uint8_t* ptr) {
+    uint32_t value;
+    milvus::fastmem::FastMemcpy(&value, ptr, sizeof(uint32_t));
+    return value;
+}
+
+// Throws DataFormatBroken unless [begin, begin + length) lies within
+// [0, limit).
+void
+RequireRange(size_t begin, size_t length, size_t limit, const char* what) {
+    if (begin > limit || length > limit - begin) {
+        ThrowInfo(DataFormatBroken,
+                  "StringIndexSort {} [{}, +{}) exceeds payload bound {}",
+                  what,
+                  begin,
+                  length,
+                  limit);
+    }
+}
+
+// Each string or posting entry is a 4-byte length followed by its payload.
+// Readers recover offsets stored modulo 2^32 only if every entry is shorter
+// than 2^32 bytes, so the entry sizes below are hard format limits.
+constexpr size_t kMaxEntryBytes = std::numeric_limits<uint32_t>::max();
+constexpr size_t kMaxValueLength = kMaxEntryBytes - sizeof(uint32_t);
+constexpr size_t kMaxPostingRows =
+    (kMaxEntryBytes - sizeof(uint32_t)) / sizeof(uint32_t);
+
 }  // namespace
 
+StringIndexSortOffsetTable
+StringIndexSortOffsetTable::Scan(const uint8_t* table, size_t count) {
+    StringIndexSortOffsetTable result;
+    if (count == 0) {
+        return result;
+    }
+    AssertInfo(table != nullptr, "StringIndexSort offset table is null");
+    if (count > std::numeric_limits<uint32_t>::max()) {
+        ThrowInfo(DataFormatBroken,
+                  "StringIndexSort offset table has too many entries: {}",
+                  count);
+    }
+    uint32_t previous = ReadUint32(table);
+    if (previous != 0) {
+        ThrowInfo(DataFormatBroken,
+                  "StringIndexSort offset table starts at {}, expected 0",
+                  previous);
+    }
+    for (size_t i = 1; i < count; ++i) {
+        const auto current = ReadUint32(table + i * sizeof(uint32_t));
+        // Unsigned subtraction recovers the true distance across a wrap.
+        const auto delta = static_cast<uint32_t>(current - previous);
+        if (delta < sizeof(uint32_t)) {
+            ThrowInfo(DataFormatBroken,
+                      "StringIndexSort offset {} at entry {} is {} bytes after "
+                      "the previous entry, expected at least {}",
+                      current,
+                      i,
+                      delta,
+                      sizeof(uint32_t));
+        }
+        if (current < previous) {
+            result.wraps_.push_back(static_cast<uint32_t>(i));
+        }
+        previous = current;
+    }
+    return result;
+}
+
+StringIndexSortPayloadPlan
+PlanStringIndexSortPayload(size_t unique_count,
+                           const std::function<size_t(size_t)>& value_length,
+                           const std::function<size_t(size_t)>& posting_rows) {
+    // idx_to_offsets stores unique value indexes as int32 with -1 for null.
+    if (unique_count >
+        static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
+        ThrowInfo(Unsupported,
+                  "StringIndexSort has too many unique values: {}",
+                  unique_count);
+    }
+    const size_t offsets_bytes = unique_count * sizeof(uint32_t);
+
+    size_t string_bytes = 0;
+    size_t last_string_start = 0;
+    for (size_t i = 0; i < unique_count; ++i) {
+        const auto length = value_length(i);
+        if (length > kMaxValueLength) {
+            ThrowInfo(Unsupported,
+                      "StringIndexSort value length {} exceeds limit {}",
+                      length,
+                      kMaxValueLength);
+        }
+        last_string_start = string_bytes;
+        string_bytes += sizeof(uint32_t) + length;
+    }
+
+    size_t posting_bytes = 0;
+    size_t last_posting_start = 0;
+    for (size_t i = 0; i < unique_count; ++i) {
+        const auto rows = posting_rows(i);
+        if (rows > kMaxPostingRows) {
+            ThrowInfo(Unsupported,
+                      "StringIndexSort posting list has {} rows, limit {}",
+                      rows,
+                      kMaxPostingRows);
+        }
+        last_posting_start = posting_bytes;
+        posting_bytes += sizeof(uint32_t) + rows * sizeof(uint32_t);
+    }
+
+    StringIndexSortPayloadPlan plan;
+    plan.bytes = sizeof(uint32_t) + offsets_bytes + string_bytes +
+                 offsets_bytes + posting_bytes + sizeof(uint64_t);
+    // Section start offsets grow monotonically, so the last entry of each
+    // section tells whether any stored offset wrapped.
+    constexpr size_t kMaxUnwrapped = std::numeric_limits<uint32_t>::max();
+    plan.version =
+        last_string_start > kMaxUnwrapped || last_posting_start > kMaxUnwrapped
+            ? StringIndexSort::WRAPPED_OFFSETS_VERSION
+            : StringIndexSort::SERIALIZATION_VERSION;
+    return plan;
+}
+
+void
+StringIndexSort::CheckSerializationVersion(uint32_t version) {
+    if (version != SERIALIZATION_VERSION &&
+        version != WRAPPED_OFFSETS_VERSION) {
+        ThrowInfo(milvus::ErrorCode::Unsupported,
+                  "Unsupported StringIndexSort serialization version: {}, "
+                  "expected: {} or {}",
+                  version,
+                  SERIALIZATION_VERSION,
+                  WRAPPED_OFFSETS_VERSION);
+    }
+}
+
+// Locates the sections of a serialized payload. A payload of at most
+// UINT32_MAX bytes cannot hold a wrapped offset, so its offset tables are not
+// scanned and load keeps a constant number of reads. A larger payload may hold
+// offsets stored modulo 2^32, so both offset tables are scanned once to record
+// where they wrap.
 StringIndexSortImpl::ParsedData
 StringIndexSortImpl::ParseBinaryData(const uint8_t* data, size_t data_size) {
     ParsedData result;
-    const uint8_t* ptr = data;
+    if (data_size < sizeof(uint32_t) + sizeof(uint64_t)) {
+        ThrowInfo(DataFormatBroken,
+                  "StringIndexSort payload of {} bytes is too small",
+                  data_size);
+    }
 
     // Verify magic code at the end first
     uint64_t magic_at_end;
@@ -98,10 +322,11 @@ StringIndexSortImpl::ParseBinaryData(const uint8_t* data, size_t data_size) {
                               StringIndexSort::MAGIC_CODE,
                               magic_at_end));
     }
+    const size_t magic_offset = data_size - sizeof(uint64_t);
 
     // Read unique count
-    milvus::fastmem::FastMemcpy(&result.unique_count, ptr, sizeof(uint32_t));
-    ptr += sizeof(uint32_t);
+    result.unique_count = ReadUint32(data);
+    const uint8_t* ptr = data + sizeof(uint32_t);
 
     // Handle all-null case where unique_count is 0
     if (result.unique_count == 0) {
@@ -112,28 +337,72 @@ StringIndexSortImpl::ParseBinaryData(const uint8_t* data, size_t data_size) {
         return result;
     }
 
-    // Read string offsets
-    result.string_offsets = reinterpret_cast<const uint32_t*>(ptr);
-    ptr += result.unique_count * sizeof(uint32_t);
+    const bool may_wrap = data_size > std::numeric_limits<uint32_t>::max();
+    const size_t offsets_bytes =
+        static_cast<size_t>(result.unique_count) * sizeof(uint32_t);
+    const size_t last = result.unique_count - 1;
 
-    result.string_data_start = ptr;
+    // String offsets and string section
+    const size_t string_offsets_at = sizeof(uint32_t);
+    RequireRange(
+        string_offsets_at, offsets_bytes, magic_offset, "string offsets");
+    result.string_offsets =
+        reinterpret_cast<const uint32_t*>(data + string_offsets_at);
+    const size_t string_data_at = string_offsets_at + offsets_bytes;
+    result.string_data_start = data + string_data_at;
+    if (may_wrap) {
+        result.string_table = StringIndexSortOffsetTable::Scan(
+            data + string_offsets_at, result.unique_count);
+    }
+    const size_t last_string = result.StringOffset(last);
+    RequireRange(
+        string_data_at, last_string, magic_offset, "last string offset");
+    RequireRange(string_data_at + last_string,
+                 sizeof(uint32_t),
+                 magic_offset,
+                 "last string length");
+    const uint32_t last_str_len =
+        ReadUint32(result.string_data_start + last_string);
+    const size_t total_string_size =
+        last_string + sizeof(uint32_t) + last_str_len;
+    RequireRange(
+        string_data_at, total_string_size, magic_offset, "string section");
 
-    // Calculate total string section size
-    auto total_string_size = 0;
-    const uint8_t* last_str_ptr =
-        result.string_data_start +
-        result.string_offsets[result.unique_count - 1];
-    uint32_t last_str_len;
-    milvus::fastmem::FastMemcpy(&last_str_len, last_str_ptr, sizeof(uint32_t));
-    total_string_size = result.string_offsets[result.unique_count - 1] +
-                        sizeof(uint32_t) + last_str_len;
-
-    // Skip past string section to posting list offsets
-    ptr = result.string_data_start + total_string_size;
-    result.post_list_offsets = reinterpret_cast<const uint32_t*>(ptr);
-    ptr += result.unique_count * sizeof(uint32_t);
-
-    result.post_list_data_start = ptr;
+    // Posting list offsets and posting list section
+    const size_t post_list_offsets_at = string_data_at + total_string_size;
+    RequireRange(post_list_offsets_at,
+                 offsets_bytes,
+                 magic_offset,
+                 "posting list offsets");
+    result.post_list_offsets =
+        reinterpret_cast<const uint32_t*>(data + post_list_offsets_at);
+    const size_t post_list_data_at = post_list_offsets_at + offsets_bytes;
+    result.post_list_data_start = data + post_list_data_at;
+    if (may_wrap) {
+        result.post_list_table = StringIndexSortOffsetTable::Scan(
+            data + post_list_offsets_at, result.unique_count);
+    }
+    const size_t last_post_list = result.PostListOffset(last);
+    RequireRange(post_list_data_at,
+                 last_post_list,
+                 magic_offset,
+                 "last posting list offset");
+    RequireRange(post_list_data_at + last_post_list,
+                 sizeof(uint32_t),
+                 magic_offset,
+                 "last posting list length");
+    const uint32_t last_post_list_len =
+        ReadUint32(result.post_list_data_start + last_post_list);
+    const size_t total_post_list_size =
+        last_post_list + sizeof(uint32_t) +
+        static_cast<size_t>(last_post_list_len) * sizeof(uint32_t);
+    if (post_list_data_at + total_post_list_size != magic_offset) {
+        ThrowInfo(DataFormatBroken,
+                  "StringIndexSort posting list section ends at {}, expected "
+                  "{}",
+                  post_list_data_at + total_post_list_size,
+                  magic_offset);
+    }
 
     return result;
 }
@@ -182,10 +451,11 @@ StringIndexSort::Build(size_t n,
     if (n == 0) {
         ThrowInfo(DataIsEmpty, "StringIndexSort cannot build null values!");
     }
+    CheckRowCount(n);
 
     index_build_begin_ = std::chrono::system_clock::now();
     total_num_rows_ = n;
-    valid_bitset_ = TargetBitmap(total_num_rows_, false);
+    valid_bitset_ = std::make_shared<TargetBitmap>(total_num_rows_, false);
     idx_to_offsets_.clear();
 
     // Create MemoryImpl and delegate building to it
@@ -194,10 +464,11 @@ StringIndexSort::Build(size_t n,
 
     // Let MemoryImpl handle the building process
     memory_impl->BuildFromRawData(
-        n, values, valid_data, valid_bitset_, idx_to_offsets_);
+        n, values, valid_data, *valid_bitset_, idx_to_offsets_);
     idx_to_offsets_ptr_ = idx_to_offsets_.data();
     idx_to_offsets_size_ = idx_to_offsets_.size();
 
+    validity_kind_ = BitmapValidity::Classify(*valid_bitset_);
     is_built_ = true;
     total_size_ = CalculateTotalSize();
     ComputeByteSize();
@@ -227,18 +498,7 @@ StringIndexSort::BuildWithFieldData(
     // Calculate total number of rows
     total_num_rows_ = 0;
     if (is_nested_index_) {
-        for (const auto& data : field_datas) {
-            auto n = data->get_num_rows();
-            for (int64_t i = 0; i < n; i++) {
-                if (data->is_valid(i)) {
-                    // RawValue maps logical->physical so compact nullable array
-                    // FieldData is read correctly (Data()[i] would overrun).
-                    total_num_rows_ +=
-                        reinterpret_cast<const Array*>(data->RawValue(i))
-                            ->length();
-                }
-            }
-        }
+        total_num_rows_ = CountNestedElements(field_datas);
     } else {
         for (const auto& data : field_datas) {
             total_num_rows_ += data->get_num_rows();
@@ -248,9 +508,10 @@ StringIndexSort::BuildWithFieldData(
     if (total_num_rows_ == 0) {
         ThrowInfo(DataIsEmpty, "StringIndexSort cannot build null values!");
     }
+    CheckRowCount(total_num_rows_);
 
     // Initialize structures
-    valid_bitset_ = TargetBitmap(total_num_rows_, false);
+    valid_bitset_ = std::make_shared<TargetBitmap>(total_num_rows_, false);
     idx_to_offsets_.clear();
 
     // Create MemoryImpl and build directly from field data
@@ -258,15 +519,16 @@ StringIndexSort::BuildWithFieldData(
     if (is_nested_index_) {
         static_cast<StringIndexSortMemoryImpl*>(impl_.get())
             ->BuildFromArrayDataNested(
-                field_datas, total_num_rows_, valid_bitset_, idx_to_offsets_);
+                field_datas, total_num_rows_, *valid_bitset_, idx_to_offsets_);
     } else {
         static_cast<StringIndexSortMemoryImpl*>(impl_.get())
             ->BuildFromFieldData(
-                field_datas, total_num_rows_, valid_bitset_, idx_to_offsets_);
+                field_datas, total_num_rows_, *valid_bitset_, idx_to_offsets_);
     }
     idx_to_offsets_ptr_ = idx_to_offsets_.data();
     idx_to_offsets_size_ = idx_to_offsets_.size();
 
+    validity_kind_ = BitmapValidity::Classify(*valid_bitset_);
     is_built_ = true;
     total_size_ = CalculateTotalSize();
     ComputeByteSize();
@@ -279,14 +541,15 @@ StringIndexSort::Serialize(const Config& config) {
 
     BinarySet res_set;
 
-    std::shared_ptr<uint8_t[]> version_buf(new uint8_t[sizeof(uint32_t)]);
-    uint32_t version = SERIALIZATION_VERSION;
-    milvus::fastmem::FastMemcpy(version_buf.get(), &version, sizeof(uint32_t));
-    res_set.Append("version", version_buf, sizeof(uint32_t));
-
     // Use MemoryImpl to serialize
     auto* memory_impl = static_cast<StringIndexSortMemoryImpl*>(impl_.get());
-    size_t total_size = memory_impl->GetSerializedSize();
+    const auto plan = memory_impl->PlanSerialization();
+    size_t total_size = plan.bytes;
+
+    std::shared_ptr<uint8_t[]> version_buf(new uint8_t[sizeof(uint32_t)]);
+    uint32_t version = plan.version;
+    milvus::fastmem::FastMemcpy(version_buf.get(), &version, sizeof(uint32_t));
+    res_set.Append("version", version_buf, sizeof(uint32_t));
 
     std::shared_ptr<uint8_t[]> data_buffer(new uint8_t[total_size]);
     size_t offset = 0;
@@ -307,7 +570,7 @@ StringIndexSort::Serialize(const Config& config) {
         new uint8_t[valid_bitset_size]);
     memset(valid_bitset_data.get(), 0, valid_bitset_size);
     for (size_t i = 0; i < total_num_rows_; ++i) {
-        if (valid_bitset_[i]) {
+        if ((*valid_bitset_)[i]) {
             valid_bitset_data[i / 8] |= (1 << (i % 8));
         }
     }
@@ -389,21 +652,23 @@ StringIndexSort::LoadWithoutAssemble(const BinarySet& binary_set,
     auto valid_bitset_data = binary_set.GetByName("valid_bitset");
     AssertInfo(valid_bitset_data != nullptr,
                "Failed to find 'valid_bitset' in binary_set");
-    valid_bitset_ = TargetBitmap(total_num_rows_, false);
+    valid_bitset_ = std::make_shared<TargetBitmap>(total_num_rows_, false);
     for (size_t i = 0; i < total_num_rows_; ++i) {
         uint8_t byte = valid_bitset_data->data[i / 8];
         if (byte & (1 << (i % 8))) {
-            valid_bitset_.set(i);
+            valid_bitset_->set(i);
         }
     }
 
-    // Deserialize is_nested_index (optional for backward compatibility)
+    // Deserialize is_nested_index (missing on legacy artifacts -> row domain)
     auto is_nested_data = binary_set.GetByName("is_nested_index");
     if (is_nested_data != nullptr) {
         bool loaded_is_nested_index = false;
         milvus::fastmem::FastMemcpy(
             &loaded_is_nested_index, is_nested_data->data.get(), sizeof(bool));
-        is_nested_index_ = is_nested_index_ || loaded_is_nested_index;
+        is_nested_index_ = loaded_is_nested_index;
+    } else {
+        is_nested_index_ = false;
     }
 
     auto version_data = binary_set.GetByName("version");
@@ -413,14 +678,7 @@ StringIndexSort::LoadWithoutAssemble(const BinarySet& binary_set,
     uint32_t version;
     milvus::fastmem::FastMemcpy(
         &version, version_data->data.get(), sizeof(uint32_t));
-
-    if (version != SERIALIZATION_VERSION) {
-        ThrowInfo(milvus::ErrorCode::Unsupported,
-                  fmt::format("Unsupported StringIndexSort serialization "
-                              "version: {}, expected: {}",
-                              version,
-                              SERIALIZATION_VERSION));
-    }
+    CheckSerializationVersion(version);
 
     // Check if mmap is enabled
     if (config.contains(MMAP_FILE_PATH)) {
@@ -431,50 +689,63 @@ StringIndexSort::LoadWithoutAssemble(const BinarySet& binary_set,
             GetValueFromConfig<std::string>(config, MMAP_FILE_PATH).value();
         mmap_impl->SetMmapFilePath(mmap_path);
         mmap_impl->LoadFromBinary(
-            binary_set, total_num_rows_, valid_bitset_, idx_to_offsets_);
+            binary_set, total_num_rows_, *valid_bitset_, idx_to_offsets_);
         impl_ = std::move(mmap_impl);
     } else {
         LOG_INFO("StringIndexSort: loading with memory strategy");
         impl_ = std::make_unique<StringIndexSortMemoryImpl>();
         impl_->LoadFromBinary(
-            binary_set, total_num_rows_, valid_bitset_, idx_to_offsets_);
+            binary_set, total_num_rows_, *valid_bitset_, idx_to_offsets_);
     }
     idx_to_offsets_ptr_ = idx_to_offsets_.data();
     idx_to_offsets_size_ = idx_to_offsets_.size();
 
+    validity_kind_ = BitmapValidity::Classify(*valid_bitset_);
     is_built_ = true;
     total_size_ = CalculateTotalSize();
     ComputeByteSize();
 }
 
+const int32_t*
+StringIndexSort::RowPositions() const {
+    // Each row or nested element holds at most one value, so the map exists
+    // whenever it is as long as the row count.
+    return total_num_rows_ != 0 && idx_to_offsets_size_ == total_num_rows_
+               ? idx_to_offsets_ptr_
+               : nullptr;
+}
+
 const TargetBitmap
 StringIndexSort::In(size_t n, const std::string* values) {
     assert(impl_ != nullptr);
-    return impl_->In(n, values, total_num_rows_);
+    return impl_->In(
+        n, values, total_num_rows_, *valid_bitset_, RowPositions());
 }
 
 const TargetBitmap
 StringIndexSort::NotIn(size_t n, const std::string* values) {
     assert(impl_ != nullptr);
-    return impl_->NotIn(n, values, total_num_rows_, valid_bitset_);
+    return impl_->NotIn(
+        n, values, total_num_rows_, *valid_bitset_, RowPositions());
 }
 
 const TargetBitmap
 StringIndexSort::IsNull() {
     assert(impl_ != nullptr);
-    return impl_->IsNull(total_num_rows_, valid_bitset_);
+    return impl_->IsNull(total_num_rows_, *valid_bitset_);
 }
 
 TargetBitmap
 StringIndexSort::IsNotNull() {
     assert(impl_ != nullptr);
-    return impl_->IsNotNull(valid_bitset_);
+    return impl_->IsNotNull(*valid_bitset_);
 }
 
 const TargetBitmap
 StringIndexSort::Range(const std::string& value, OpType op) {
     assert(impl_ != nullptr);
-    return impl_->Range(value, op, total_num_rows_);
+    return impl_->Range(
+        value, op, total_num_rows_, *valid_bitset_, RowPositions());
 }
 
 const TargetBitmap
@@ -487,7 +758,9 @@ StringIndexSort::Range(const std::string& lower_bound_value,
                         lb_inclusive,
                         upper_bound_value,
                         ub_inclusive,
-                        total_num_rows_);
+                        total_num_rows_,
+                        *valid_bitset_,
+                        RowPositions());
 }
 
 const TargetBitmap
@@ -526,9 +799,20 @@ StringIndexSort::Reverse_Lookup(size_t offset) const {
     assert(impl_ != nullptr);
     return impl_->Reverse_Lookup(offset,
                                  total_num_rows_,
-                                 valid_bitset_,
+                                 *valid_bitset_,
                                  idx_to_offsets_ptr_,
                                  idx_to_offsets_size_);
+}
+
+bool
+StringIndexSort::Reverse_Lookup(size_t offset, std::string& output) const {
+    assert(impl_ != nullptr);
+    return impl_->Reverse_Lookup(offset,
+                                 total_num_rows_,
+                                 *valid_bitset_,
+                                 idx_to_offsets_ptr_,
+                                 idx_to_offsets_size_,
+                                 output);
 }
 
 int64_t
@@ -543,7 +827,7 @@ StringIndexSort::CalculateTotalSize() const {
     size += impl_->Size();
     // Add common structures (always present)
     size += idx_to_offsets_size_ * sizeof(int32_t);
-    size += valid_bitset_.size() / 8;
+    size += valid_bitset_->size() / 8;
 
     // Add object overhead
     size += sizeof(*this);
@@ -564,7 +848,7 @@ StringIndexSort::ComputeByteSize() {
     }
 
     // valid_bitset_: TargetBitmap
-    total += valid_bitset_.size_in_bytes();
+    total += valid_bitset_->size_in_bytes();
 
     // Add impl-specific memory usage
     if (impl_) {
@@ -583,7 +867,8 @@ StringIndexSort::WriteEntries(storage::IndexEntryWriter* writer) {
     AssertInfo(memory_impl != nullptr,
                "WriteEntries requires StringIndexSortMemoryImpl");
 
-    size_t total_size = memory_impl->GetSerializedSize();
+    const auto plan = memory_impl->PlanSerialization();
+    size_t total_size = plan.bytes;
     std::vector<uint8_t> data_buffer(total_size);
     size_t offset = 0;
     memory_impl->SerializeToBinary(data_buffer.data(), offset);
@@ -591,12 +876,12 @@ StringIndexSort::WriteEntries(storage::IndexEntryWriter* writer) {
     size_t valid_bitset_size = (total_num_rows_ + 7) / 8;
     std::vector<uint8_t> valid_bitset_data(valid_bitset_size, 0);
     for (size_t i = 0; i < total_num_rows_; ++i) {
-        if (valid_bitset_[i]) {
+        if ((*valid_bitset_)[i]) {
             valid_bitset_data[i / 8] |= (1 << (i % 8));
         }
     }
 
-    writer->PutMeta("version", SERIALIZATION_VERSION);
+    writer->PutMeta("version", plan.version);
     writer->PutMeta("num_rows", total_num_rows_);
     writer->PutMeta("is_nested", is_nested_index_);
     writer->WriteEntry("index_data", data_buffer.data(), total_size);
@@ -612,22 +897,15 @@ StringIndexSort::LoadEntries(storage::IndexEntryReader& reader,
                              const Config& config) {
     config_ = config;
 
-    uint32_t version = reader.GetMeta<uint32_t>("version");
-    if (version != SERIALIZATION_VERSION) {
-        ThrowInfo(milvus::ErrorCode::Unsupported,
-                  fmt::format("Unsupported StringIndexSort serialization "
-                              "version: {}, expected: {}",
-                              version,
-                              SERIALIZATION_VERSION));
-    }
+    CheckSerializationVersion(reader.GetMeta<uint32_t>("version"));
     total_num_rows_ = reader.GetMeta<size_t>("num_rows");
-    is_nested_index_ = is_nested_index_ || reader.GetMeta<bool>("is_nested");
+    is_nested_index_ = reader.GetMeta<bool>("is_nested", false);
 
     const auto expected_valid_bitset_size = (total_num_rows_ + 7) / 8;
     AssertInfo(
         reader.GetEntrySize("valid_bitset") >= expected_valid_bitset_size,
         "invalid valid_bitset size");
-    valid_bitset_ = TargetBitmap(total_num_rows_, false);
+    valid_bitset_ = std::make_shared<TargetBitmap>(total_num_rows_, false);
     reader.ReadEntryStreamAt(
         "valid_bitset", [&](size_t offset, const uint8_t* data, size_t len) {
             // Plain and encrypted stream slices begin on 4 KiB boundaries, so
@@ -640,7 +918,7 @@ StringIndexSort::LoadEntries(storage::IndexEntryReader& reader,
                 for (size_t bit = 0; bit < 8; ++bit) {
                     const auto row = (offset + i) * 8 + bit;
                     if (row < total_num_rows_ && (data[i] & (1u << bit))) {
-                        valid_bitset_.set(row);
+                        valid_bitset_->set(row);
                     }
                 }
             }
@@ -722,14 +1000,14 @@ StringIndexSort::LoadEntries(storage::IndexEntryReader& reader,
 
             mmap_impl->LoadFromFile(data_size,
                                     total_num_rows_,
-                                    valid_bitset_,
+                                    *valid_bitset_,
                                     idx_to_offsets_,
                                     /*skip_idx_to_offsets=*/true);
         } else {
             // Backward compat: old V3 file without persisted idx_to_offsets
             idx_to_offsets_.resize(total_num_rows_);
             mmap_impl->LoadFromFile(
-                data_size, total_num_rows_, valid_bitset_, idx_to_offsets_);
+                data_size, total_num_rows_, *valid_bitset_, idx_to_offsets_);
             idx_to_offsets_ptr_ = idx_to_offsets_.data();
             idx_to_offsets_size_ = idx_to_offsets_.size();
         }
@@ -747,12 +1025,13 @@ StringIndexSort::LoadEntries(storage::IndexEntryReader& reader,
             });
         auto mmap_impl = std::make_unique<StringIndexSortMmapImpl>();
         mmap_impl->LoadFromBuffer(
-            std::move(buf), total_num_rows_, valid_bitset_, idx_to_offsets_);
+            std::move(buf), total_num_rows_, *valid_bitset_, idx_to_offsets_);
         idx_to_offsets_ptr_ = idx_to_offsets_.data();
         idx_to_offsets_size_ = idx_to_offsets_.size();
         impl_ = std::move(mmap_impl);
     }
 
+    validity_kind_ = BitmapValidity::Classify(*valid_bitset_);
     is_built_ = true;
     total_size_ = CalculateTotalSize();
     ComputeByteSize();
@@ -841,52 +1120,23 @@ StringIndexSortMemoryImpl::BuildFromArrayDataNested(
     // Use map to collect unique values and their posting lists
     // std::map is sorted
     std::map<std::string, PostingList> map;
-    size_t element_id = 0;
-    for (const auto& field_data : field_datas) {
-        auto n = field_data->get_num_rows();
-        for (int64_t i = 0; i < n; i++) {
-            if (!field_data->is_valid(i)) {
-                continue;
+    VisitArrayElements<std::string>(
+        field_datas, [&](int64_t id, const std::string* value) {
+            if (value) {
+                map[*value].push_back(static_cast<int32_t>(id));
+                valid_bitset.set(id);
             }
-            auto* array =
-                reinterpret_cast<const Array*>(field_data->RawValue(i));
-            for (int64_t j = 0; j < array->length(); j++) {
-                auto value = array->get_data_unchecked<std::string>(j);
-                map[value].push_back(static_cast<int32_t>(element_id));
-                valid_bitset.set(element_id);
-                element_id++;
-            }
-        }
-    }
+            return true;
+        });
     BuildFromMap(std::move(map), total_num_rows, idx_to_offsets);
 }
 
-size_t
-StringIndexSortMemoryImpl::GetSerializedSize() const {
-    size_t total_size = sizeof(uint32_t);  // unique_count
-
-    // String offsets array
-    total_size += unique_values_.size() * sizeof(uint32_t);
-
-    // String data section
-    for (size_t i = 0; i < unique_values_.size(); ++i) {
-        total_size += sizeof(uint32_t);          // str_len
-        total_size += unique_values_[i].size();  // string content
-    }
-
-    // Posting list offsets array
-    total_size += posting_lists_.size() * sizeof(uint32_t);
-
-    // Posting list data section
-    for (size_t i = 0; i < posting_lists_.size(); ++i) {
-        total_size += sizeof(uint32_t);  // post_list_len
-        total_size += posting_lists_[i].size() * sizeof(uint32_t);  // row_ids
-    }
-
-    // Magic code at end
-    total_size += sizeof(uint64_t);
-
-    return total_size;
+StringIndexSortPayloadPlan
+StringIndexSortMemoryImpl::PlanSerialization() const {
+    return PlanStringIndexSortPayload(
+        unique_values_.size(),
+        [this](size_t i) { return unique_values_[i].size(); },
+        [this](size_t i) { return posting_lists_[i].size(); });
 }
 
 void
@@ -907,6 +1157,9 @@ StringIndexSortMemoryImpl::SerializeToBinary(uint8_t* ptr,
 
     // Write string data section
     for (size_t i = 0; i < unique_values_.size(); ++i) {
+        // Offsets are stored modulo 2^32 on purpose. PlanSerialization keeps
+        // adjacent offsets less than 2^32 apart and selects the version that
+        // tells readers offsets may have wrapped.
         string_offsets.push_back(
             static_cast<uint32_t>(offset - string_data_start));
 
@@ -934,6 +1187,7 @@ StringIndexSortMemoryImpl::SerializeToBinary(uint8_t* ptr,
 
     // Write posting list data section
     for (size_t i = 0; i < posting_lists_.size(); ++i) {
+        // Stored modulo 2^32, see the string offsets above.
         post_list_offsets.push_back(
             static_cast<uint32_t>(offset - post_list_data_start));
 
@@ -998,7 +1252,7 @@ StringIndexSortMemoryImpl::LoadFromData(const uint8_t* data,
          ++unique_idx) {
         // Read string
         const uint8_t* str_ptr =
-            parsed.string_data_start + parsed.string_offsets[unique_idx];
+            parsed.string_data_start + parsed.StringOffset(unique_idx);
         uint32_t str_len;
         milvus::fastmem::FastMemcpy(&str_len, str_ptr, sizeof(uint32_t));
         str_ptr += sizeof(uint32_t);
@@ -1006,7 +1260,7 @@ StringIndexSortMemoryImpl::LoadFromData(const uint8_t* data,
 
         // Read posting list
         const uint8_t* post_list_ptr =
-            parsed.post_list_data_start + parsed.post_list_offsets[unique_idx];
+            parsed.post_list_data_start + parsed.PostListOffset(unique_idx);
         uint32_t post_list_len;
         milvus::fastmem::FastMemcpy(
             &post_list_len, post_list_ptr, sizeof(uint32_t));
@@ -1030,51 +1284,75 @@ StringIndexSortMemoryImpl::LoadFromData(const uint8_t* data,
     }
 }
 
-size_t
-StringIndexSortMemoryImpl::FindValueIndex(const std::string& value) const {
-    auto it =
-        std::lower_bound(unique_values_.begin(), unique_values_.end(), value);
-    if (it != unique_values_.end() && *it == value) {
-        return std::distance(unique_values_.begin(), it);
-    }
-    return std::numeric_limits<size_t>::max();
+std::vector<size_t>
+StringIndexSortMemoryImpl::MatchedOrdinals(size_t n,
+                                           const std::string* values) const {
+    std::vector<size_t> matched;
+    detail::VisitSortedStringMatches(
+        unique_values_.size(),
+        n,
+        values,
+        [&](size_t i) { return std::string_view(unique_values_[i]); },
+        [&](size_t i) { matched.push_back(i); });
+    return matched;
 }
+
+namespace {
+
+// Posting accessors of the memory layout.
+auto
+MemoryPostingSize(
+    const std::vector<StringIndexSortMemoryImpl::PostingList>& postings) {
+    return [&postings](size_t i) { return postings[i].size(); };
+}
+
+auto
+MemorySetRows(
+    const std::vector<StringIndexSortMemoryImpl::PostingList>& postings) {
+    return [&postings](TargetBitmap& bitset, size_t i, bool value) {
+        // Literal values keep the per-row write a plain set or reset.
+        if (value) {
+            for (uint32_t row : postings[i]) {
+                bitset[row] = true;
+            }
+        } else {
+            for (uint32_t row : postings[i]) {
+                bitset[row] = false;
+            }
+        }
+    };
+}
+
+}  // namespace
 
 const TargetBitmap
 StringIndexSortMemoryImpl::In(size_t n,
                               const std::string* values,
-                              size_t total_num_rows) {
-    TargetBitmap bitset(total_num_rows, false);
-
-    for (size_t i = 0; i < n; ++i) {
-        size_t idx = FindValueIndex(values[i]);
-        if (idx != std::numeric_limits<size_t>::max()) {
-            const auto& posting_list = posting_lists_[idx];
-            for (uint32_t row_id : posting_list) {
-                bitset[row_id] = true;
-            }
-        }
-    }
-
-    return bitset;
+                              size_t total_num_rows,
+                              const TargetBitmap& valid_bitset,
+                              const int32_t* positions) {
+    return SelectMembership(total_num_rows,
+                            valid_bitset,
+                            positions,
+                            MatchedOrdinals(n, values),
+                            true,
+                            MemoryPostingSize(posting_lists_),
+                            MemorySetRows(posting_lists_));
 }
 
 const TargetBitmap
 StringIndexSortMemoryImpl::NotIn(size_t n,
                                  const std::string* values,
                                  size_t total_num_rows,
-                                 const TargetBitmap& valid_bitset) {
-    auto in_bitset = In(n, values, total_num_rows);
-    in_bitset.flip();
-
-    // Reset null values
-    for (size_t i = 0; i < total_num_rows; ++i) {
-        if (!valid_bitset[i]) {
-            in_bitset.reset(i);
-        }
-    }
-
-    return in_bitset;
+                                 const TargetBitmap& valid_bitset,
+                                 const int32_t* positions) {
+    return SelectMembership(total_num_rows,
+                            valid_bitset,
+                            positions,
+                            MatchedOrdinals(n, values),
+                            false,
+                            MemoryPostingSize(posting_lists_),
+                            MemorySetRows(posting_lists_));
 }
 
 const TargetBitmap
@@ -1093,9 +1371,9 @@ StringIndexSortMemoryImpl::IsNotNull(const TargetBitmap& valid_bitset) {
 const TargetBitmap
 StringIndexSortMemoryImpl::Range(const std::string& value,
                                  OpType op,
-                                 size_t total_num_rows) {
-    TargetBitmap bitset(total_num_rows, false);
-
+                                 size_t total_num_rows,
+                                 const TargetBitmap& valid_bitset,
+                                 const int32_t* positions) {
     size_t start_idx = 0;
     size_t end_idx = unique_values_.size();
 
@@ -1130,15 +1408,13 @@ StringIndexSortMemoryImpl::Range(const std::string& value,
                 fmt::format("Invalid OperatorType: {}", static_cast<int>(op)));
     }
 
-    // Set bits for all posting lists in range
-    for (size_t i = start_idx; i < end_idx; ++i) {
-        const auto& posting_list = posting_lists_[i];
-        for (uint32_t row_id : posting_list) {
-            bitset[row_id] = true;
-        }
-    }
-
-    return bitset;
+    return SelectOrdinals(total_num_rows,
+                          valid_bitset,
+                          positions,
+                          start_idx,
+                          end_idx,
+                          MemoryPostingSize(posting_lists_),
+                          MemorySetRows(posting_lists_));
 }
 
 const TargetBitmap
@@ -1146,9 +1422,9 @@ StringIndexSortMemoryImpl::Range(const std::string& lower_bound_value,
                                  bool lb_inclusive,
                                  const std::string& upper_bound_value,
                                  bool ub_inclusive,
-                                 size_t total_num_rows) {
-    TargetBitmap bitset(total_num_rows, false);
-
+                                 size_t total_num_rows,
+                                 const TargetBitmap& valid_bitset,
+                                 const int32_t* positions) {
     auto start_it = lb_inclusive ? std::lower_bound(unique_values_.begin(),
                                                     unique_values_.end(),
                                                     lower_bound_value)
@@ -1166,14 +1442,13 @@ StringIndexSortMemoryImpl::Range(const std::string& lower_bound_value,
     size_t start_idx = std::distance(unique_values_.begin(), start_it);
     size_t end_idx = std::distance(unique_values_.begin(), end_it);
 
-    for (size_t i = start_idx; i < end_idx; ++i) {
-        const auto& posting_list = posting_lists_[i];
-        for (uint32_t row_id : posting_list) {
-            bitset[row_id] = true;
-        }
-    }
-
-    return bitset;
+    return SelectOrdinals(total_num_rows,
+                          valid_bitset,
+                          positions,
+                          start_idx,
+                          end_idx,
+                          MemoryPostingSize(posting_lists_),
+                          MemorySetRows(posting_lists_));
 }
 
 const TargetBitmap
@@ -1334,6 +1609,26 @@ StringIndexSortMemoryImpl::Reverse_Lookup(size_t offset,
     return std::nullopt;
 }
 
+bool
+StringIndexSortMemoryImpl::Reverse_Lookup(size_t offset,
+                                          size_t total_num_rows,
+                                          const TargetBitmap& valid_bitset,
+                                          const int32_t* idx_to_offsets_ptr,
+                                          size_t idx_to_offsets_size,
+                                          std::string& output) const {
+    if (offset >= total_num_rows || !valid_bitset[offset]) {
+        return false;
+    }
+    if (offset < idx_to_offsets_size) {
+        size_t unique_idx = idx_to_offsets_ptr[offset];
+        if (unique_idx < unique_values_.size()) {
+            output = unique_values_[unique_idx];
+            return true;
+        }
+    }
+    return false;
+}
+
 int64_t
 StringIndexSortMemoryImpl::Size() {
     size_t size = 0;
@@ -1390,6 +1685,17 @@ StringIndexSortMmapImpl::~StringIndexSortMmapImpl() {
         unlink(mmap_filepath_.c_str());
     }
     // owned_data_ is automatically freed by vector destructor
+}
+
+void
+StringIndexSortMmapImpl::SetParsedData(ParsedData&& parsed) {
+    unique_count_ = parsed.unique_count;
+    string_offsets_ = parsed.string_offsets;
+    string_data_start_ = parsed.string_data_start;
+    post_list_offsets_ = parsed.post_list_offsets;
+    post_list_data_start_ = parsed.post_list_data_start;
+    string_table_ = std::move(parsed.string_table);
+    post_list_table_ = std::move(parsed.post_list_table);
 }
 
 void
@@ -1462,12 +1768,7 @@ StringIndexSortMmapImpl::LoadFromBuffer(std::vector<uint8_t>&& buffer,
     mmap_size_ = 0;  // signals: don't munmap in destructor
 
     const uint8_t* data_start = reinterpret_cast<const uint8_t*>(mmap_data_);
-    auto parsed = ParseBinaryData(data_start, data_size_);
-    unique_count_ = parsed.unique_count;
-    string_offsets_ = parsed.string_offsets;
-    string_data_start_ = parsed.string_data_start;
-    post_list_offsets_ = parsed.post_list_offsets;
-    post_list_data_start_ = parsed.post_list_data_start;
+    SetParsedData(ParseBinaryData(data_start, data_size_));
 
     std::fill(idx_to_offsets.begin(), idx_to_offsets.end(), -1);
     for (uint32_t unique_idx = 0; unique_idx < unique_count_; ++unique_idx) {
@@ -1505,12 +1806,7 @@ StringIndexSortMmapImpl::MmapAndParse(size_t data_size,
 
     const uint8_t* data_start = reinterpret_cast<const uint8_t*>(mmap_data_);
 
-    auto parsed = ParseBinaryData(data_start, data_size_);
-    unique_count_ = parsed.unique_count;
-    string_offsets_ = parsed.string_offsets;
-    string_data_start_ = parsed.string_data_start;
-    post_list_offsets_ = parsed.post_list_offsets;
-    post_list_data_start_ = parsed.post_list_data_start;
+    SetParsedData(ParseBinaryData(data_start, data_size_));
 
     if (!skip_idx_to_offsets) {
         // Rebuild idx_to_offsets by iterating through posting lists
@@ -1524,30 +1820,6 @@ StringIndexSortMmapImpl::MmapAndParse(size_t data_size,
                 });
         }
     }
-}
-
-size_t
-StringIndexSortMmapImpl::FindValueIndex(const std::string& value) const {
-    std::string_view search_value(value);
-    size_t left = 0;
-    size_t right = unique_count_;
-
-    while (left < right) {
-        size_t mid = left + (right - left) / 2;
-        MmapEntry entry = GetEntry(mid);
-        std::string_view entry_sv = entry.get_string_view();
-
-        int cmp = entry_sv.compare(search_value);
-        if (cmp < 0) {
-            left = mid + 1;
-        } else if (cmp > 0) {
-            right = mid;
-        } else {
-            return mid;
-        }
-    }
-
-    return unique_count_;
 }
 
 size_t
@@ -1578,40 +1850,47 @@ StringIndexSortMmapImpl::UpperBound(const std::string_view& value) const {
     return left;
 }
 
+std::vector<size_t>
+StringIndexSortMmapImpl::MatchedOrdinals(size_t n,
+                                         const std::string* values) const {
+    std::vector<size_t> matched;
+    detail::VisitSortedStringMatches(
+        unique_count_,
+        n,
+        values,
+        [&](size_t i) { return GetEntry(i).get_string_view(); },
+        [&](size_t i) { matched.push_back(i); });
+    return matched;
+}
+
 const TargetBitmap
 StringIndexSortMmapImpl::In(size_t n,
                             const std::string* values,
-                            size_t total_num_rows) {
-    TargetBitmap bitset(total_num_rows, false);
-
-    for (size_t i = 0; i < n; ++i) {
-        size_t idx = FindValueIndex(values[i]);
-        if (idx < unique_count_) {
-            MmapEntry entry = GetEntry(idx);
-            // Set bits for all row_ids in posting list
-            entry.for_each_row_id(
-                [&bitset](uint32_t row_id) { bitset.set(row_id); });
-        }
-    }
-
-    return bitset;
+                            size_t total_num_rows,
+                            const TargetBitmap& valid_bitset,
+                            const int32_t* positions) {
+    return SelectMembership(total_num_rows,
+                            valid_bitset,
+                            positions,
+                            MatchedOrdinals(n, values),
+                            true,
+                            PostingSize(),
+                            SetRows());
 }
 
 const TargetBitmap
 StringIndexSortMmapImpl::NotIn(size_t n,
                                const std::string* values,
                                size_t total_num_rows,
-                               const TargetBitmap& valid_bitset) {
-    auto in_bitset = In(n, values, total_num_rows);
-    in_bitset.flip();
-
-    for (size_t i = 0; i < total_num_rows; ++i) {
-        if (!valid_bitset[i]) {
-            in_bitset.reset(i);
-        }
-    }
-
-    return in_bitset;
+                               const TargetBitmap& valid_bitset,
+                               const int32_t* positions) {
+    return SelectMembership(total_num_rows,
+                            valid_bitset,
+                            positions,
+                            MatchedOrdinals(n, values),
+                            false,
+                            PostingSize(),
+                            SetRows());
 }
 
 const TargetBitmap
@@ -1630,9 +1909,9 @@ StringIndexSortMmapImpl::IsNotNull(const TargetBitmap& valid_bitset) {
 const TargetBitmap
 StringIndexSortMmapImpl::Range(const std::string& value,
                                OpType op,
-                               size_t total_num_rows) {
-    TargetBitmap bitset(total_num_rows, false);
-
+                               size_t total_num_rows,
+                               const TargetBitmap& valid_bitset,
+                               const int32_t* positions) {
     size_t start_idx = 0;
     size_t end_idx = unique_count_;
 
@@ -1655,14 +1934,13 @@ StringIndexSortMmapImpl::Range(const std::string& value,
                 fmt::format("Invalid OperatorType: {}", static_cast<int>(op)));
     }
 
-    // Set bits for all posting lists in range
-    for (size_t i = start_idx; i < end_idx; ++i) {
-        MmapEntry entry = GetEntry(i);
-        entry.for_each_row_id(
-            [&bitset](uint32_t row_id) { bitset.set(row_id); });
-    }
-
-    return bitset;
+    return SelectOrdinals(total_num_rows,
+                          valid_bitset,
+                          positions,
+                          start_idx,
+                          end_idx,
+                          PostingSize(),
+                          SetRows());
 }
 
 const TargetBitmap
@@ -1670,22 +1948,21 @@ StringIndexSortMmapImpl::Range(const std::string& lower_bound_value,
                                bool lb_inclusive,
                                const std::string& upper_bound_value,
                                bool ub_inclusive,
-                               size_t total_num_rows) {
-    TargetBitmap bitset(total_num_rows, false);
-
+                               size_t total_num_rows,
+                               const TargetBitmap& valid_bitset,
+                               const int32_t* positions) {
     size_t start_idx = lb_inclusive ? LowerBound(lower_bound_value)
                                     : UpperBound(lower_bound_value);
     size_t end_idx = ub_inclusive ? UpperBound(upper_bound_value)
                                   : LowerBound(upper_bound_value);
 
-    // Set bits for all posting lists in range
-    for (size_t i = start_idx; i < end_idx; ++i) {
-        MmapEntry entry = GetEntry(i);
-        entry.for_each_row_id(
-            [&bitset](uint32_t row_id) { bitset.set(row_id); });
-    }
-
-    return bitset;
+    return SelectOrdinals(total_num_rows,
+                          valid_bitset,
+                          positions,
+                          start_idx,
+                          end_idx,
+                          PostingSize(),
+                          SetRows());
 }
 
 const TargetBitmap
@@ -1840,6 +2117,29 @@ StringIndexSortMmapImpl::Reverse_Lookup(size_t offset,
     }
 
     return std::nullopt;
+}
+
+bool
+StringIndexSortMmapImpl::Reverse_Lookup(size_t offset,
+                                        size_t total_num_rows,
+                                        const TargetBitmap& valid_bitset,
+                                        const int32_t* idx_to_offsets_ptr,
+                                        size_t idx_to_offsets_size,
+                                        std::string& output) const {
+    if (offset >= total_num_rows || !valid_bitset[offset]) {
+        return false;
+    }
+    if (offset < idx_to_offsets_size) {
+        int32_t unique_idx = idx_to_offsets_ptr[offset];
+        if (unique_idx >= 0 &&
+            static_cast<size_t>(unique_idx) < unique_count_) {
+            auto entry = GetEntry(unique_idx);
+            auto value = entry.get_string_view();
+            output.assign(value.data(), value.size());
+            return true;
+        }
+    }
+    return false;
 }
 
 int64_t

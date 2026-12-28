@@ -37,6 +37,9 @@
 #include "log/Log.h"
 
 namespace milvus {
+namespace storage {
+class ScopedLoadSequence;
+}
 
 const int DEFAULT_CPU_NUM = 1;
 
@@ -86,7 +89,9 @@ ComputeThreadPoolMaxThreads(float thread_core_coefficient) {
 
 class ThreadPool {
  public:
-    explicit ThreadPool(const float thread_core_coefficient, std::string name);
+    explicit ThreadPool(float thread_core_coefficient,
+                        std::string name,
+                        bool order_loads_by_sequence = false);
     ~ThreadPool();
 
     ThreadPool(const ThreadPool&) = delete;
@@ -99,22 +104,48 @@ class ThreadPool {
     template <typename F, typename... Args>
     auto
     Submit(F&& f, Args&&... args) -> std::future<decltype(f(args...))> {
+        return SubmitImpl<false>(std::forward<F>(f),
+                                 std::forward<Args>(args)...);
+    }
+
+    // Propagate executor submission errors to callers that track admission.
+    // An error can occur after enqueue, so the callable may already be running.
+    template <typename F, typename... Args>
+    auto
+    SubmitOrThrow(F&& f, Args&&... args) -> std::future<decltype(f(args...))> {
+        return SubmitImpl<true>(std::forward<F>(f),
+                                std::forward<Args>(args)...);
+    }
+
+    enum class SubmitPhase { kBeforeEnqueue, kAfterEnqueue };
+
+    // The caller keeps the hook alive until it is cleared on this thread.
+    using SubmitHook = std::function<void(SubmitPhase)>;
+
+    static void
+    SetSubmitHookForTest(const SubmitHook* hook) {
+        submit_hook_for_test_ = hook;
+    }
+
+ private:
+    template <bool PropagateError, typename F, typename... Args>
+    auto
+    SubmitImpl(F&& f, Args&&... args) -> std::future<decltype(f(args...))> {
         using ReturnType = decltype(f(args...));
         auto bound = std::bind(std::forward<F>(f), std::forward<Args>(args)...);
         using BoundTask = decltype(bound);
         // Keep the callable out of the future's shared state. A rejected
         // submission must destroy its captures even if the caller retains
         // the broken-promise future. The packaged task stores only an invoker.
-        auto task =
-            std::make_shared<std::packaged_task<ReturnType(BoundTask&)>>(
-                [](BoundTask& callable) -> ReturnType { return callable(); });
-        auto future = task->get_future();
+        std::packaged_task<ReturnType(BoundTask&)> task(
+            [](BoundTask& callable) -> ReturnType { return callable(); });
+        auto future = task.get_future();
 
         auto enqueue_time = std::chrono::steady_clock::now();
         auto* queue_metric = metric_queue_duration_;
         auto* execute_metric = metric_execute_duration_;
         auto* completed_metric = metric_completed_;
-        auto wrap_func = [task,
+        auto wrap_func = [task = std::move(task),
                           bound = std::move(bound),
                           enqueue_time,
                           queue_metric,
@@ -138,7 +169,7 @@ class ThreadPool {
                 }
             };
             try {
-                (*task)(bound);
+                task(bound);
             } catch (...) {
                 observe_execute();
                 throw;
@@ -163,18 +194,34 @@ class ThreadPool {
         } catch (...) {
             LOG_WARN("Worker spawn hook failed for thread pool {}", name_);
         }
-        try {
+        auto enqueue = [&] {
+            const auto* hook = submit_hook_for_test_;
+            if (hook) {
+                (*hook)(SubmitPhase::kBeforeEnqueue);
+            }
             executor_->add(std::move(wrap_func));
-        } catch (const std::exception& e) {
-            LOG_WARN(
-                "Failed to submit task to thread pool {}: {}", name_, e.what());
-        } catch (...) {
-            LOG_WARN("Failed to submit task to thread pool {}", name_);
+            if (hook) {
+                (*hook)(SubmitPhase::kAfterEnqueue);
+            }
+        };
+        if constexpr (PropagateError) {
+            enqueue();
+        } else {
+            try {
+                enqueue();
+            } catch (const std::exception& e) {
+                LOG_WARN("Failed to submit task to thread pool {}: {}",
+                         name_,
+                         e.what());
+            } catch (...) {
+                LOG_WARN("Failed to submit task to thread pool {}", name_);
+            }
         }
 
         return future;
     }
 
+ public:
     // folly::ThreadPoolExecutor::numActiveThreads() reports the number of
     // currently alive worker threads (including idle ones), which matches the
     // previous hand-rolled pool's current_threads_size_ semantics rather than a
@@ -202,8 +249,11 @@ class ThreadPool {
                prometheus::Histogram* execute_duration);
 
  private:
+    friend class storage::ScopedLoadSequence;
     friend struct ThreadPoolsTestAccess;
     friend class ThreadPoolTest_WorkerSpawnFailureDoesNotFailQueuedTask_Test;
+
+    inline static thread_local const SubmitHook* submit_hook_for_test_{nullptr};
 
     void
     MetricsSamplerLoop();

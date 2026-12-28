@@ -22,6 +22,7 @@ import (
 	"path"
 	"testing"
 
+	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/encoding/protojson"
@@ -31,6 +32,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/util/externalspec"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
 func validateSnapshotForeignStorageForTest(
@@ -108,6 +110,57 @@ func TestValidateSnapshotForeignStorageRestoreGCPServiceAccountJSONAllowed(t *te
 	require.NoError(t, err)
 	assert.Equal(t, credentialJSON, cfg.GcpCredentialJSON)
 	assert.False(t, cfg.UseIAM)
+}
+
+// A spec with credential_json is decoded and encoded again before the generic
+// parser sees it, which would merge two keys that set the same field. They are
+// rejected as written, as everywhere else; a lone case variant is accepted.
+func TestValidateSnapshotForeignStorageRejectsNonCanonicalKeys(t *testing.T) {
+	const serviceAccountField = `"credential_json":"{\"type\":\"service_account\",\"project_id\":\"snapshot-project\"}"`
+	tests := []struct {
+		name    string
+		spec    string
+		wantErr string // empty: accepted
+	}{
+		{
+			name: "canonical keys",
+			spec: `{"extfs":{"cloud_provider":"gcpnative",` + serviceAccountField + `}}`,
+		},
+		{
+			name: "case-variant extfs alone",
+			spec: `{"Extfs":{"cloud_provider":"gcpnative",` + serviceAccountField + `}}`,
+		},
+		{
+			name:    "case-variant extfs next to extfs",
+			spec:    `{"extfs":{"cloud_provider":"aws"},"Extfs":{"cloud_provider":"gcpnative",` + serviceAccountField + `}}`,
+			wantErr: `external spec keys "extfs" and "Extfs" differ only in case`,
+		},
+		{
+			name:    "duplicate extfs",
+			spec:    `{"extfs":{"cloud_provider":"aws"},"extfs":{"cloud_provider":"gcpnative",` + serviceAccountField + `}}`,
+			wantErr: `external spec key "extfs" is duplicated`,
+		},
+		{
+			name:    "duplicate credential_json",
+			spec:    `{"extfs":{"cloud_provider":"gcpnative","credential_json":"{}",` + serviceAccountField + `}}`,
+			wantErr: `extfs key "credential_json" is duplicated`,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, _, _, _, err := validateSnapshotForeignStorageForTest(
+				DirectionRestore,
+				"gs://foreign-bucket/root/snapshots/100/metadata/1.json",
+				tt.spec,
+			)
+			if tt.wantErr == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorIs(t, err, merr.ErrParameterInvalid)
+			assert.Contains(t, err.Error(), tt.wantErr)
+		})
+	}
 }
 
 func TestApplySnapshotExternalSpecUseIAMClearsInheritedCredentials(t *testing.T) {
@@ -391,12 +444,23 @@ func TestParseForeignURIRejectsInvalidInputs(t *testing.T) {
 			name: "fragment",
 			uri:  "s3://bucket/root/object#credential",
 		},
+		{
+			name: "malformed uri with embedded credentials",
+			uri:  "s3://user:supersecret@host/%zz",
+		},
+		{
+			name: "malformed port with secret",
+			uri:  "s3://host:supersecret/bucket/object",
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			_, _, _, err := ParseForeignURI(tt.uri)
 			require.Error(t, err)
+			assert.NotContains(t, err.Error(), "supersecret")
+			assert.NotContains(t, err.Error(), "user:pass")
+			assert.NotContains(t, err.Error(), "user:supersecret")
 		})
 	}
 }
@@ -827,4 +891,26 @@ func TestApplySnapshotExternalSpecAzureSourceSAS(t *testing.T) {
 		assert.Equal(t, "backup-account", cfg.AccessKeyID)
 		assert.Equal(t, "sv=2024-08-04&sig=abc", cfg.AzureSourceSAS)
 	})
+}
+
+func TestSnapshotSegmentVisitorRejectsTopLevelPathOutsideBundle(t *testing.T) {
+	cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+	metadata := &datapb.SnapshotMetadata{
+		FormatVersion:         int32(SnapshotFormatVersion),
+		SnapshotInfo:          &datapb.SnapshotInfo{Id: 1, CollectionId: 100, S3Location: "bundle/snapshots/100/metadata/1.json"},
+		Collection:            &datapb.CollectionDescription{},
+		Layout:                datapb.SnapshotLayout_SnapshotLayoutSelfContained,
+		ManifestList:          []string{"bundle/snapshots/100/manifests/1/1.avro"},
+		Storagev2ManifestList: []*datapb.StorageV2SegmentManifest{{SegmentId: 1, Manifest: "outside/native"}},
+	}
+	data, err := protojson.Marshal(metadata)
+	require.NoError(t, err)
+	defer mockey.Mock((*storage.LocalChunkManager).Read).Return(data, nil).Build().UnPatch()
+	_, err = NewSnapshotReader(cm).ReadSnapshot(context.Background(), metadata.SnapshotInfo.S3Location, false)
+	require.ErrorIs(t, err, merr.ErrDataIntegrity)
+	require.ErrorContains(t, err, "outside snapshot data root")
+}
+
+func TestSnapshotExportMaxRequestBytesContract(t *testing.T) {
+	require.Equal(t, 1024*1024, SnapshotExportMaxRequestBytes)
 }

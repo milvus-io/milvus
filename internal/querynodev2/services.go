@@ -27,11 +27,14 @@ import (
 	"github.com/samber/lo"
 	"go.opentelemetry.io/otel/trace"
 	"golang.org/x/sync/errgroup"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/distributed/streaming"
 	"github.com/milvus-io/milvus/internal/flushcommon/syncmgr"
 	"github.com/milvus-io/milvus/internal/querynodev2/delegator"
@@ -42,6 +45,8 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/client/handler/registry"
 	"github.com/milvus-io/milvus/internal/util/analyzer"
 	"github.com/milvus-io/milvus/internal/util/fileresource"
+	"github.com/milvus-io/milvus/internal/util/queryutil"
+	searchreducestream "github.com/milvus-io/milvus/internal/util/searchutil/reduce_stream"
 	"github.com/milvus-io/milvus/internal/util/searchutil/scheduler"
 	streamingstatus "github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/internal/util/streamrpc"
@@ -60,6 +65,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metricsinfo"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+	"github.com/milvus-io/milvus/pkg/v3/util/resource"
 	"github.com/milvus-io/milvus/pkg/v3/util/timerecord"
 	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
@@ -221,6 +227,11 @@ func (node *QueryNode) WatchDmChannels(ctx context.Context, req *querypb.WatchDm
 		// Replica reassignment does not require rebuilding a channel subscription.
 		// Only advance its generation and preserve live data and the query view;
 		// QueryCoord reconciles worker routes and target partitions separately.
+		if version := req.GetLoadMeta().GetIndexInfoVersion(); version > 0 {
+			if err := existing.SyncIndexMeta(ctx, req.GetIndexInfoList(), version); err != nil {
+				return merr.Status(err), nil
+			}
+		}
 		if existing.UpdateVersion(req.GetVersion()) {
 			node.distDeltaTracker.markChannelUpsert(channel.GetChannelName())
 		}
@@ -262,6 +273,8 @@ func (node *QueryNode) WatchDmChannels(ctx context.Context, req *querypb.WatchDm
 		queryView,
 		node.binlogSaver,
 		delegator.WithLeaderViewUpdatedCallback(node.markLeaderViewUpdated),
+		delegator.WithGrowingTombstones(node.ctx, node.allocateTimestamp, channel.GetFlushedSegmentIds(), channel.GetDroppedSegmentIds()),
+		delegator.WithInitialIndexMeta(req.GetIndexInfoList(), req.GetLoadMeta().GetIndexInfoVersion()),
 	)
 	if err != nil {
 		log.Warn(ctx, "failed to create shard delegator", mlog.Err(err))
@@ -293,16 +306,6 @@ func (node *QueryNode) WatchDmChannels(ctx context.Context, req *querypb.WatchDm
 		return id, info.GetDmlPosition().GetTimestamp()
 	})
 	delegator.AddExcludedSegments(growingInfo)
-
-	flushedInfo := lo.SliceToMap(channel.GetFlushedSegmentIds(), func(id int64) (int64, uint64) {
-		return id, typeutil.MaxTimestamp
-	})
-	delegator.AddExcludedSegments(flushedInfo)
-
-	droppedInfo := lo.SliceToMap(channel.GetDroppedSegmentIds(), func(id int64) (int64, uint64) {
-		return id, typeutil.MaxTimestamp
-	})
-	delegator.AddExcludedSegments(droppedInfo)
 
 	defer func() {
 		if err != nil {
@@ -646,6 +649,22 @@ func (node *QueryNode) UpdateSchema(ctx context.Context, req *querypb.UpdateSche
 	return merr.Status(err), nil
 }
 
+// SyncIndexMeta applies the collection index list a delegator publishes to its
+// workers. A stopping node still serves its remaining segments, so it accepts it.
+func (node *QueryNode) SyncIndexMeta(ctx context.Context, req *querypb.SyncIndexMetaRequest) (*commonpb.Status, error) {
+	if err := node.lifetime.Add(merr.IsHealthyOrStopping); err != nil {
+		return merr.Status(err), nil
+	}
+	defer node.lifetime.Done()
+
+	err := node.manager.Collection.UpdateIndexMeta(ctx, req.GetCollectionID(), req.GetIndexInfoList(), req.GetIndexInfoVersion())
+	if err != nil {
+		mlog.Warn(ctx, "failed to sync index meta", mlog.Int64("collectionID", req.GetCollectionID()),
+			mlog.Int64("indexInfoVersion", req.GetIndexInfoVersion()), mlog.Err(err))
+	}
+	return merr.Status(err), nil
+}
+
 // ReleaseCollection clears all data related to this collection on the querynode
 func (node *QueryNode) ReleaseCollection(ctx context.Context, in *querypb.ReleaseCollectionRequest) (*commonpb.Status, error) {
 	if err := node.lifetime.Add(merr.IsHealthyOrStopping); err != nil {
@@ -932,6 +951,10 @@ func (node *QueryNode) SearchSegments(ctx context.Context, req *querypb.SearchRe
 
 // Search performs replica search tasks.
 func (node *QueryNode) Search(ctx context.Context, req *querypb.SearchRequest) (*internalpb.SearchResults, error) {
+	return node.searchRequest(ctx, req, 0, nil)
+}
+
+func (node *QueryNode) searchRequest(ctx context.Context, req *querypb.SearchRequest, chunkBytes int32, send func(*internalpb.SearchResults) error) (*internalpb.SearchResults, error) {
 	log := mlog.With(
 		mlog.Int64("collectionID", req.GetReq().GetCollectionID()),
 		mlog.Strings("channels", req.GetDmlChannels()),
@@ -978,21 +1001,108 @@ func (node *QueryNode) Search(ctx context.Context, req *querypb.SearchRequest) (
 		Scope:           req.Scope,
 		TotalChannelNum: req.TotalChannelNum,
 	}
-	ret, err := node.searchChannel(ctx, channelReq, ch)
+	if send != nil {
+		sendChunk := send
+		send = func(chunk *internalpb.SearchResults) error {
+			if cost := chunk.GetCostAggregation(); cost != nil {
+				cost.ResponseTime = tr.ElapseSpan().Milliseconds()
+			}
+			return sendChunk(chunk)
+		}
+	}
+	ret, err := node.searchChannel(ctx, channelReq, ch, chunkBytes, send)
 	if err != nil {
 		resp.Status = merr.Status(err)
 		return resp, nil
 	}
 
+	metrics.QueryNodeExecuteCounter.WithLabelValues(strconv.FormatInt(node.GetNodeID(), 10), metrics.SearchLabel).Add(float64(proto.Size(req)))
+	if ret == nil {
+		// The ordered reducer already sent the result.
+		return nil, nil
+	}
 	ret.Status = merr.Success()
-
-	metrics.QueryNodeExecuteCounter.WithLabelValues(strconv.FormatInt(node.GetNodeID(), 10), metrics.SearchLabel).
-		Add(float64(proto.Size(req)))
 
 	if ret.GetCostAggregation() != nil {
 		ret.GetCostAggregation().ResponseTime = tr.ElapseSpan().Milliseconds()
 	}
 	return ret, nil
+}
+
+func (node *QueryNode) SearchStream(stream querypb.QueryNode_SearchStreamServer) error {
+	return node.searchStream(stream, false)
+}
+
+func (node *QueryNode) SearchSegmentsStream(stream querypb.QueryNode_SearchSegmentsStreamServer) error {
+	return node.searchStream(stream, true)
+}
+
+func (node *QueryNode) searchStream(stream querypb.QueryNode_SearchStreamServer, worker bool) error {
+	request, err := stream.Recv()
+	if err != nil {
+		return err
+	}
+	req := request.GetRequest()
+	if req.GetReq() == nil || len(req.GetDmlChannels()) != 1 || request.GetChunkBytes() <= 0 || (worker && req.GetReq().GetIsAdvanced()) || req.GetFilterOnly() {
+		return stream.Send(&internalpb.SearchResults{Status: merr.Status(merr.WrapErrServiceInternalMsg("invalid SearchStream request"))})
+	}
+	var result *internalpb.SearchResults
+	if worker {
+		result, err = node.SearchSegments(stream.Context(), req)
+	} else {
+		if paramtable.Get().QueryNodeCfg.PartialResultRequiredDataRatio.GetAsFloat() < 1 {
+			return status.Error(codes.Unimplemented, "partial-result Search requires Batch")
+		}
+		if !req.GetReq().GetIsAdvanced() || searchreducestream.CanStreamHybrid(req.GetReq()) {
+			result, err = node.searchRequest(stream.Context(), req, request.GetChunkBytes(), stream.Send)
+			if err == nil && result == nil {
+				return nil
+			}
+		} else {
+			result, err = node.Search(stream.Context(), req)
+		}
+	}
+	if err != nil {
+		return stream.Send(&internalpb.SearchResults{Status: merr.Status(err)})
+	}
+	if !merr.Ok(result.GetStatus()) {
+		return stream.Send(result)
+	}
+	// Worker SearchSegments can return a pinned native blob. Splitting
+	// decodes it into owned Go data without invoking the unary codec.
+	defer resource.MsgPins.Release(result)
+	if _, inMemory := stream.(interface{ IsInMemory() bool }); inMemory {
+		// InMemoryStreamer passes message pointers in-process without marshaling;
+		// decode pinned blobs before Release can free their native backing memory.
+		if len(result.GetSlicedBlob()) > 0 {
+			data := &schemapb.SearchResultData{}
+			if err := resource.UnmarshalSearchResultData(result.GetSlicedBlob(), data); err != nil {
+				return stream.Send(&internalpb.SearchResults{Status: merr.Status(err)})
+			}
+			result.ResultData = data
+			result.SlicedBlob = nil
+		}
+		for _, sub := range result.GetSubResults() {
+			if len(sub.GetSlicedBlob()) > 0 {
+				data := &schemapb.SearchResultData{}
+				if err := resource.UnmarshalSearchResultData(sub.GetSlicedBlob(), data); err != nil {
+					return stream.Send(&internalpb.SearchResults{Status: merr.Status(err)})
+				}
+				sub.ResultData = data
+				sub.SlicedBlob = nil
+			}
+		}
+		resource.MsgPins.Release(result)
+	}
+	if req.GetReq().GetIsAdvanced() {
+		err = searchreducestream.SplitHybridSearchResult(result, int(request.GetChunkBytes()), stream.Send)
+	} else {
+		err = searchreducestream.SplitSearchResult(result, req.GetReq().GetNq(), req.GetReq().GetTopk(), int(request.GetChunkBytes()), stream.Send)
+	}
+	if merr.IsMilvusError(err) {
+		return stream.Send(&internalpb.SearchResults{Status: merr.Status(err)})
+	}
+	return err
 }
 
 // only used for delegator query segments from worker
@@ -1084,6 +1194,10 @@ func (node *QueryNode) QuerySegments(ctx context.Context, req *querypb.QueryRequ
 
 // Query performs replica query tasks.
 func (node *QueryNode) Query(ctx context.Context, req *querypb.QueryRequest) (*internalpb.RetrieveResults, error) {
+	return node.queryRequest(ctx, req, 0, nil)
+}
+
+func (node *QueryNode) queryRequest(ctx context.Context, req *querypb.QueryRequest, chunkBytes int32, send func(*internalpb.RetrieveResults) error) (*internalpb.RetrieveResults, error) {
 	log := mlog.With(
 		mlog.Int64("collectionID", req.GetReq().GetCollectionID()),
 		mlog.Strings("shards", req.GetDmlChannels()),
@@ -1129,13 +1243,46 @@ func (node *QueryNode) Query(ctx context.Context, req *querypb.QueryRequest) (*i
 		req.GetDmlChannels()[0],
 		req.GetSegmentIDs(),
 	))
-	res, err := node.queryChannel(ctx, req, req.GetDmlChannels()[0])
+	res, err := node.queryChannel(ctx, req, req.GetDmlChannels()[0], chunkBytes, send)
 	if err != nil {
 		return &internalpb.RetrieveResults{
 			Status: merr.Status(err),
 		}, nil
 	}
 	return res, nil
+}
+
+func (node *QueryNode) QueryReduceStream(stream querypb.QueryNode_QueryReduceStreamServer) error {
+	request, err := stream.Recv()
+	if err != nil {
+		return err
+	}
+	req := request.GetRequest()
+	if !queryutil.SupportsQueryReduceStream(req.GetReq()) || len(req.GetDmlChannels()) != 1 || request.GetChunkBytes() <= 0 {
+		return status.Error(codes.Unimplemented, "unsupported QueryReduceStream request")
+	}
+
+	var result *internalpb.RetrieveResults
+	if request.GetWorker() {
+		result, err = node.QuerySegments(stream.Context(), req)
+	} else {
+		if queryutil.CanMergeQueryStream(req.GetReq()) {
+			result, err = node.queryRequest(stream.Context(), req, request.GetChunkBytes(), stream.Send)
+			if err == nil && result == nil {
+				return nil
+			}
+		} else {
+			result, err = node.Query(stream.Context(), req)
+		}
+	}
+	if err != nil {
+		return stream.Send(&internalpb.RetrieveResults{Status: merr.Status(err)})
+	}
+	err = queryutil.SplitRetrieveResult(result, int(request.GetChunkBytes()), stream.Send)
+	if merr.IsMilvusError(err) {
+		return stream.Send(&internalpb.RetrieveResults{Status: merr.Status(err)})
+	}
+	return err
 }
 
 func (node *QueryNode) QueryStream(req *querypb.QueryRequest, srv querypb.QueryNode_QueryStreamServer) error {
@@ -1578,21 +1725,20 @@ func (node *QueryNode) SyncDistribution(ctx context.Context, req *querypb.SyncDi
 				mlog.Time("checkPoint", tsoutil.PhysicalTime(action.GetCheckpoint().GetTimestamp())),
 				mlog.Time("deleteCP", tsoutil.PhysicalTime(action.GetDeleteCP().GetTimestamp())),
 				mlog.Int64s("partitions", req.GetLoadMeta().GetPartitionIDs()))
-			droppedInfos := lo.SliceToMap(action.GetDroppedInTarget(), func(id int64) (int64, uint64) {
-				if action.GetCheckpoint() == nil {
-					return id, typeutil.MaxTimestamp
+			// QueryCoord makes the new target readable once this call succeeds, so
+			// the workers must have the index list first: a search plan on a field
+			// missing from it fails. A request without a version carries no list.
+			if version := req.GetLoadMeta().GetIndexInfoVersion(); version > 0 {
+				if err := shardDelegator.SyncIndexMeta(ctx, req.GetIndexInfoList(), version); err != nil {
+					log.Warn(ctx, "failed to sync index meta to workers", mlog.Err(err))
+					return merr.Status(err), nil
 				}
-				return id, action.GetCheckpoint().Timestamp
-			})
-			shardDelegator.AddExcludedSegments(droppedInfos)
-			flushedInfo := lo.SliceToMap(action.GetSealedInTarget(), func(id int64) (int64, uint64) {
-				if action.GetCheckpoint() == nil {
-					return id, typeutil.MaxTimestamp
-				}
-				return id, action.GetCheckpoint().Timestamp
-			})
-			shardDelegator.AddExcludedSegments(flushedInfo)
+			}
 			shardDelegator.SyncTargetVersion(action, req.GetLoadMeta().GetPartitionIDs())
+		case querypb.SyncType_UpdateIndexMeta:
+			if err := shardDelegator.SyncIndexMeta(ctx, req.GetIndexInfoList(), req.GetLoadMeta().GetIndexInfoVersion()); err != nil {
+				return merr.Status(err), nil
+			}
 		case querypb.SyncType_UpdatePartitionStats:
 			log.Info(ctx, "sync update partition stats versions")
 			shardDelegator.SyncPartitionStats(ctx, action.PartitionStatsVersions)
@@ -1745,8 +1891,8 @@ func (node *QueryNode) DeleteBatch(ctx context.Context, req *querypb.DeleteBatch
 		}))
 	}
 
-	// ignore error returned, since error segment is recorded into error set
-	_ = conc.AwaitAll(futures...)
+	// Wait for every segment to record its result before returning FailedIds.
+	_ = conc.BlockOnAll(futures...)
 
 	// return merr.Success(), nil
 	return &querypb.DeleteBatchResponse{
@@ -1756,7 +1902,7 @@ func (node *QueryNode) DeleteBatch(ctx context.Context, req *querypb.DeleteBatch
 }
 
 func (node *QueryNode) runAnalyzer(req *querypb.RunAnalyzerRequest) ([]*milvuspb.AnalyzerResult, error) {
-	tokenizer, err := analyzer.NewAnalyzer(req.GetAnalyzerParams(), "")
+	tokenizer, err := analyzer.NewAnalyzer(req.GetAnalyzerParams(), `{"check_file_access":true}`)
 	if err != nil {
 		return nil, err
 	}
@@ -1765,7 +1911,10 @@ func (node *QueryNode) runAnalyzer(req *querypb.RunAnalyzerRequest) ([]*milvuspb
 
 	results := make([]*milvuspb.AnalyzerResult, len(req.GetPlaceholder()))
 	for i, text := range req.GetPlaceholder() {
-		stream := tokenizer.NewTokenStream(string(text))
+		stream, err := tokenizer.NewTokenStream(string(text))
+		if err != nil {
+			return nil, err
+		}
 
 		results[i] = &milvuspb.AnalyzerResult{
 			Tokens: make([]*milvuspb.AnalyzerToken, 0),
@@ -1842,8 +1991,20 @@ func (node *QueryNode) ValidateAnalyzer(ctx context.Context, req *querypb.Valida
 
 	resourceSet := typeutil.NewSet[int64]()
 
+	var storedOptions string
+	if lo.ContainsBy(req.GetAnalyzerInfos(), (*querypb.AnalyzerInfo).GetPreviouslyAdmitted) {
+		var err error
+		storedOptions, err = analyzer.BuildExtraResourceInfo("", req.GetAdmittedResources())
+		if err != nil {
+			return &querypb.ValidateAnalyzerResponse{Status: merr.Status(err)}, nil
+		}
+	}
 	for _, info := range req.AnalyzerInfos {
-		ids, err := analyzer.ValidateAnalyzer(info.GetParams(), "")
+		extra := ""
+		if info.GetPreviouslyAdmitted() {
+			extra = storedOptions
+		}
+		ids, err := analyzer.ValidateAnalyzer(info.GetParams(), extra)
 		if err != nil {
 			if info.GetName() != "" {
 				return &querypb.ValidateAnalyzerResponse{Status: merr.Status(merr.WrapErrParameterInvalidMsg("validate analyzer failed for field: %s, name: %s, error: %v", info.GetField(), info.GetName(), err))}, nil

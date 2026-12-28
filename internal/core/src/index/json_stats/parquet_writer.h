@@ -101,6 +101,12 @@ struct TableStatsInfo {
     std::map<JsonKey, JsonKeyLayoutType> column_map;
 };
 
+arrow::Status
+AppendJsonStatsValueToBuilder(
+    const std::string& value,
+    const std::shared_ptr<arrow::ArrayBuilder>& builder,
+    bool is_null = false);
+
 class ColumnGroupingStrategy {
  public:
     virtual ~ColumnGroupingStrategy() = default;
@@ -174,6 +180,12 @@ struct ParquetWriterFactory {
     }
 };
 
+// Arrow string and binary builders use 32-bit offsets, so one batch of such a
+// column must hold less than 2 GiB of value bytes. The writer closes a batch
+// after the row that brings its string and binary bytes to this limit. One row
+// adds about the size of its JSON document, so a batch stays far below 2 GiB.
+inline constexpr size_t kJsonStatsMaxBatchBytes = size_t{1} << 30;
+
 class JsonStatsParquetWriter {
  public:
     JsonStatsParquetWriter(
@@ -182,7 +194,8 @@ class JsonStatsParquetWriter {
         size_t buffer_size,
         size_t batch_size,
         std::shared_ptr<parquet::WriterProperties> writer_props =
-            parquet::default_writer_properties());
+            parquet::default_writer_properties(),
+        size_t max_batch_bytes = kJsonStatsMaxBatchBytes);
 
     ~JsonStatsParquetWriter();
 
@@ -190,7 +203,9 @@ class JsonStatsParquetWriter {
     Init(ParquetWriteContext context);
 
     void
-    AppendValue(const std::string& key, const std::string& value);
+    AppendValue(const std::string& key,
+                const std::string& value,
+                bool is_null = false);
 
     void
     AppendRow(const std::map<std::string, std::string>& row_data);
@@ -223,11 +238,13 @@ class JsonStatsParquetWriter {
     void
     UpdatePathSizeMap(const std::vector<std::shared_ptr<arrow::Array>>& arrays);
 
- private:
-    arrow::Status
-    AppendDataToBuilder(const std::string& value,
-                        const std::shared_ptr<arrow::ArrayBuilder>& builder);
+    // Number of record batches handed to the packed writer.
+    size_t
+    WrittenBatchCount() const {
+        return written_batch_count_;
+    }
 
+ private:
     // init info
     std::shared_ptr<arrow::Schema> schema_{nullptr};
 
@@ -239,6 +256,7 @@ class JsonStatsParquetWriter {
     std::shared_ptr<parquet::WriterProperties> writer_props_;
     size_t buffer_size_;
     size_t batch_size_;
+    size_t max_batch_bytes_;
     std::shared_ptr<arrow::fs::FileSystem> fs_;
     milvus_storage::StorageConfig storage_config_;
     std::shared_ptr<milvus_storage::PackedRecordBatchWriter> packed_writer_;
@@ -248,6 +266,10 @@ class JsonStatsParquetWriter {
     std::vector<std::shared_ptr<arrow::ArrayBuilder>> builders_;
     std::map<std::string, std::shared_ptr<arrow::ArrayBuilder>> builders_map_;
     size_t unflushed_row_count_{0};
+    // String and binary value bytes appended to the builders since the last
+    // flush.
+    size_t unflushed_bytes_{0};
+    size_t written_batch_count_{0};
     size_t all_row_count_{0};
     [[maybe_unused]] size_t current_row_count_{0};
 };

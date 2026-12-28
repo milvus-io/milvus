@@ -253,9 +253,9 @@ class FieldDataVectorImpl : public FieldDataImpl<Type, is_type_entire_row> {
                 if (it != l2p_map.end()) {
                     return it->second;
                 }
-                return -1;
             }
-            if (logical_offset < static_cast<int64_t>(l2p_vec.size())) {
+            // Appends can use different mappings depending on their valid count.
+            if (static_cast<size_t>(logical_offset) < l2p_vec.size()) {
                 return l2p_vec[logical_offset];
             }
             return -1;
@@ -305,6 +305,7 @@ class FieldDataVectorImpl : public FieldDataImpl<Type, is_type_entire_row> {
         }
     };
 
+    // Callers hold tell_mutex_.
     void
     resize_field_data(int64_t num_rows, int64_t valid_count) {
         Assert(this->nullable_);
@@ -313,12 +314,22 @@ class FieldDataVectorImpl : public FieldDataImpl<Type, is_type_entire_row> {
             this->num_rows_ = num_rows;
             this->valid_data_.resize((num_rows + 7) / 8, 0x00);
         }
-        if (valid_count > this->valid_count_) {
+        if (valid_count > this->StoredVectorRowsLocked()) {
             this->data_.resize(valid_count * this->dim_);
         }
     }
 
     LogicalToPhysicalMapping l2p_mapping_;
+
+ protected:
+    // The copy runs under tell_mutex_ and receives only the compact valid rows.
+    template <typename CopyRows>
+    void
+    FillNullableFieldData(const void* field_data,
+                          const uint8_t* valid_data,
+                          ssize_t element_count,
+                          ssize_t offset,
+                          CopyRows copy_rows);
 
  public:
     using FieldDataImpl<Type, is_type_entire_row>::FieldDataImpl;
@@ -341,11 +352,7 @@ class FieldDataVectorImpl : public FieldDataImpl<Type, is_type_entire_row> {
 
     int64_t
     DataSize() const override {
-        auto dim = this->dim_;
-        if (this->nullable_) {
-            return sizeof(Type) * this->valid_count_ * dim;
-        }
-        return sizeof(Type) * this->length_ * dim;
+        return sizeof(Type) * get_valid_rows() * this->dim_;
     }
 
     int64_t
@@ -358,18 +365,16 @@ class FieldDataVectorImpl : public FieldDataImpl<Type, is_type_entire_row> {
 
     int64_t
     get_valid_rows() const override {
-        if (this->nullable_) {
-            return this->valid_count_;
-        }
-        return this->get_num_rows();
+        std::shared_lock lck(this->tell_mutex_);
+        return this->StoredVectorRowsLocked();
     }
 };
 
 class FieldDataSparseVectorImpl
     : public FieldDataVectorImpl<knowhere::sparse::SparseRow<SparseValueType>,
                                  true> {
-    using Base =
-        FieldDataVectorImpl<knowhere::sparse::SparseRow<SparseValueType>, true>;
+    using SparseRow = knowhere::sparse::SparseRow<SparseValueType>;
+    using Base = FieldDataVectorImpl<SparseRow, true>;
 
  public:
     // Bring base class FillFieldData overloads into scope (for nullable support)
@@ -380,17 +385,17 @@ class FieldDataSparseVectorImpl
                                        int64_t total_num_rows = 0)
         : FieldDataVectorImpl<knowhere::sparse::SparseRow<SparseValueType>,
                               true>(
-              /*dim=*/1, data_type, nullable, total_num_rows),
-          vec_dim_(0) {
+              /*dim=*/1, data_type, nullable, total_num_rows) {
         AssertInfo(data_type == DataType::VECTOR_SPARSE_U32_F32,
                    "invalid data type for sparse vector");
     }
 
     int64_t
     DataSize() const override {
+        std::shared_lock lck(tell_mutex_);
+        const auto count = StoredVectorRowsLocked();
         int64_t data_size = 0;
-        size_t count = nullable_ ? valid_count_ : length_;
-        for (size_t i = 0; i < count; ++i) {
+        for (int64_t i = 0; i < count; ++i) {
             data_size += data_[i].data_byte_size();
         }
         return data_size;
@@ -400,7 +405,7 @@ class FieldDataSparseVectorImpl
     DataSize(ssize_t offset) const override {
         AssertInfo(offset < get_num_rows(),
                    "field data subscript out of range");
-        size_t count = nullable_ ? valid_count_ : length_;
+        const auto count = get_valid_rows();
         AssertInfo(
             offset < count,
             "subscript position don't has valid value offset={}, count={}",
@@ -411,27 +416,36 @@ class FieldDataSparseVectorImpl
 
     void
     FillFieldData(const void* source, ssize_t element_count) override {
+        if (nullable_) {
+            FillFieldData(source, nullptr, element_count, 0);
+            return;
+        }
         if (element_count == 0) {
             return;
         }
-
         std::lock_guard lck(tell_mutex_);
         if (length_ + element_count > get_num_rows()) {
             FieldDataImpl::resize_field_data(length_ + element_count);
         }
-        auto ptr =
-            static_cast<const knowhere::sparse::SparseRow<SparseValueType>*>(
-                source);
-        for (int64_t i = 0; i < element_count; ++i) {
-            auto& row = ptr[i];
-            vec_dim_ = std::max(vec_dim_, row.dim());
-        }
-        std::copy_n(ptr, element_count, data_.data() + length_);
+        CopyRowsAndUpdateDim(static_cast<const SparseRow*>(source),
+                             element_count,
+                             data_.data() + length_);
         length_ += element_count;
     }
 
     void
+    FillFieldData(const void* field_data,
+                  const uint8_t* valid_data,
+                  ssize_t element_count,
+                  ssize_t offset) override;
+
+    void
     FillFieldData(const std::shared_ptr<arrow::BinaryArray>& array) override {
+        if (nullable_) {
+            FieldDataImpl::FillFieldData(
+                std::static_pointer_cast<arrow::Array>(array));
+            return;
+        }
         auto n = array->length();
         if (n == 0) {
             return;
@@ -442,12 +456,14 @@ class FieldDataSparseVectorImpl
             FieldDataImpl::resize_field_data(length_ + n);
         }
 
+        auto dim = vec_dim_;
         for (int64_t i = 0; i < array->length(); ++i) {
             auto view = array->GetView(i);
             auto& row = data_[length_ + i];
             row = CopyAndWrapSparseRow(view.data(), view.size());
-            vec_dim_ = std::max(vec_dim_, row.dim());
+            dim = std::max(dim, row.dim());
         }
+        vec_dim_ = dim;
         length_ += n;
     }
 
@@ -457,6 +473,18 @@ class FieldDataSparseVectorImpl
     }
 
  private:
+    void
+    CopyRowsAndUpdateDim(const SparseRow* source,
+                         size_t count,
+                         SparseRow* dest) {
+        auto dim = vec_dim_;
+        for (size_t i = 0; i < count; ++i) {
+            dest[i] = source[i];
+            dim = std::max(dim, dest[i].dim());
+        }
+        vec_dim_ = dim;
+    }
+
     int64_t vec_dim_ = 0;
 };
 

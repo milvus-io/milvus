@@ -22,6 +22,7 @@
 #include <cstdint>
 #include <cstring>
 #include <exception>
+#include <folly/CancellationToken.h>
 #include <future>
 #include <map>
 #include <memory>
@@ -103,6 +104,9 @@ CreateArrowBuilder(DataType data_type,
                    DataType element_type,
                    int dim,
                    bool nullable = false);
+
+const std::string&
+GetGeometryDefaultWkb(const DefaultValueType& value);
 
 /// \brief Utility function to create arrow:Scalar from FieldMeta.default_value
 ///
@@ -226,7 +230,8 @@ GetObjectData(
     const std::vector<std::string>& remote_files,
     milvus::ThreadPoolPriority priority = milvus::ThreadPoolPriority::HIGH,
     bool is_field_data = true,
-    std::optional<proto::schema::TypeSchema> array_type = std::nullopt);
+    std::optional<proto::schema::TypeSchema> array_type = std::nullopt,
+    folly::CancellationToken cancel_token = {});
 
 // Helper function to wait for all futures and collect exceptions
 // This ensures all background threads complete before rethrowing exception
@@ -336,40 +341,38 @@ DrainFuture(std::future<T>& future) noexcept {
     }
 }
 
+// Some indexes cannot reconstruct the coordinates of an absent column.
+// Skip only on confirmed absence, never on a present column with zero rows.
+enum class MissingFieldPolicy { ReturnEmpty, SkipIndex };
+
+void
+SortBinlogPaths(std::vector<std::string>& paths);
+
+// Read one window of row groups at a time. The consumer runs in numeric
+// binlog order on the caller thread. Drain all readers if it throws.
+void
+IterateFieldDataFromStorageV2(
+    const std::vector<std::vector<std::string>>& remote_files,
+    int64_t field_id,
+    DataType data_type,
+    DataType element_type,
+    int64_t dim,
+    milvus_storage::ArrowFileSystemPtr fs,
+    const std::function<void(FieldDataPtr)>& consumer,
+    size_t window_bytes = DEFAULT_FIELD_MAX_MEMORY_LIMIT,
+    const std::optional<proto::schema::TypeSchema>& array_type = std::nullopt,
+    MissingFieldPolicy missing_policy = MissingFieldPolicy::ReturnEmpty);
+
 std::vector<FieldDataPtr>
-GetFieldDatasFromStorageV2(std::vector<std::vector<std::string>>& remote_files,
-                           int64_t field_id,
-                           DataType data_type,
-                           DataType element_type,
-                           int64_t dim,
-                           milvus_storage::ArrowFileSystemPtr fs);
-
-// Streams the field's data out of a storage-v3 manifest batch by batch,
-// invoking `consumer` on the calling thread in batch order. Batch decoding
-// (external-type normalization + FieldData materialization) runs in
-// parallel on the LOW (background) thread pool and overlaps with the next
-// prefetch round. The number of undelivered batches is bounded by a byte
-// budget charged on each batch's *input* arrow bytes, so it caps the decode
-// window only, and only in input terms: normalization can inflate the
-// decoded FieldData beyond its arrow source, and the reader's own prefetch
-// window, arrow's buffers and the consumer's own retention are additional
-// on top. Concurrent builds multiply all of them. Prefer this over
-// GetFieldDatasFromManifest when the caller can process batches
-// incrementally (e.g. spilling to a local file) instead of holding the
-// whole column in memory.
-//
-// `max_inflight_bytes` sizes that window. For a streaming caller it replaces
-// full-column retention, so the default is generous; a caller that retains
-// everything anyway (see kAccumulatingInflightBytes) gains nothing from a
-// large window and should pass a small one, because for it the window is
-// pure additional peak memory on top of the column.
-constexpr int64_t kStreamingInflightBytes = 512LL << 20;
-
-// Window for callers that accumulate the whole column regardless. The decoded
-// batches are retained either way, so the only memory the window adds is the
-// source arrow batches held alive by in-flight decode futures; a few batches
-// are enough to keep fetch and decode overlapped.
-constexpr int64_t kAccumulatingInflightBytes = 64LL << 20;
+GetFieldDatasFromStorageV2(
+    std::vector<std::vector<std::string>>& remote_files,
+    int64_t field_id,
+    DataType data_type,
+    DataType element_type,
+    int64_t dim,
+    milvus_storage::ArrowFileSystemPtr fs,
+    std::optional<proto::schema::TypeSchema> array_type = std::nullopt,
+    MissingFieldPolicy missing_policy = MissingFieldPolicy::ReturnEmpty);
 
 std::optional<size_t>
 ReadFieldDataFromManifestInto(const std::string& manifest_path,
@@ -377,17 +380,24 @@ ReadFieldDataFromManifestInto(const std::string& manifest_path,
                               size_t expected_rows,
                               const std::function<uint8_t*()>& allocate);
 
+// Decode one batch while the caller fetches the next. Deliver in source
+// order on the caller thread and join pending work before returning.
 void
 IterateFieldDataFromManifest(
     const std::string& manifest_path,
-    const std::shared_ptr<milvus_storage::api::Properties>& loon_ffi_properties,
+    const std::shared_ptr<const milvus_storage::api::Properties>&
+        loon_ffi_properties,
     const FieldDataMeta& field_meta,
     std::optional<DataType> data_type,
     int64_t dim,
     std::optional<DataType> element_type,
     std::optional<StorageColumnMapping> storage_column_mapping,
     const std::function<void(FieldDataPtr)>& consumer,
-    int64_t max_inflight_bytes = kStreamingInflightBytes);
+    int64_t read_batch_bytes = 0,
+    size_t max_rows = 0,
+    size_t offset = 0,
+    std::optional<proto::schema::TypeSchema> array_type = std::nullopt,
+    MissingFieldPolicy missing_policy = MissingFieldPolicy::ReturnEmpty);
 
 std::vector<FieldDataPtr>
 GetFieldDatasFromManifest(
@@ -397,7 +407,9 @@ GetFieldDatasFromManifest(
     std::optional<DataType> data_type,
     int64_t dim,
     std::optional<DataType> element_type,
-    std::optional<StorageColumnMapping> storage_column_mapping = std::nullopt);
+    std::optional<StorageColumnMapping> storage_column_mapping = std::nullopt,
+    std::optional<proto::schema::TypeSchema> array_type = std::nullopt,
+    MissingFieldPolicy missing_policy = MissingFieldPolicy::ReturnEmpty);
 
 std::vector<FieldDataPtr>
 GetTextFieldDatasFromManifest(
@@ -444,6 +456,23 @@ CreateFieldDataFromDefaultValue(
     bool nullable,
     int64_t element_count,
     const std::optional<DefaultValueType>& default_value);
+
+// Count total elements across a sibling batch for a physically absent struct
+// text child while validating non-nullable row compatibility.
+int64_t
+CountMissingStructTextElements(const FieldMeta& meta,
+                               const FieldDataPtr& sibling);
+
+// Open a manifest once and return the first candidate field physically
+// present in its column groups, preserving candidate priority order.
+std::optional<proto::schema::FieldSchema>
+SelectPresentManifestField(
+    const std::string& manifest_path,
+    const std::shared_ptr<const milvus_storage::api::Properties>&
+        loon_ffi_properties,
+    const std::vector<proto::schema::FieldSchema>& candidates,
+    const std::unordered_map<int64_t, StorageColumnMapping>&
+        storage_column_mappings);
 
 int64_t
 GetByteSizeOfFieldDatas(const std::vector<FieldDataPtr>& field_datas);
@@ -548,6 +577,11 @@ GetFieldIDList(FieldId column_group_id,
 std::vector<int64_t>
 GetPackedFileColumnFieldIDs(const milvus_storage::ArrowFileSystemPtr& fs,
                             const std::string& filepath);
+
+std::vector<int64_t>
+GetPackedFileColumnFieldIDs(const milvus_storage::ArrowFileSystemPtr& fs,
+                            const std::string& filepath,
+                            const parquet::ReaderProperties& reader_properties);
 
 // Convert a single row of an Arrow ListArray to a protobuf ScalarField.
 // The element type is inferred from the ListArray's value type.

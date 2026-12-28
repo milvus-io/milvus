@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/cockroachdb/errors"
 	"go.uber.org/atomic"
 	"google.golang.org/protobuf/proto"
 
@@ -278,7 +279,10 @@ type DeleteRunner struct {
 	msgID int64
 	ts    uint64
 	lb    shardclient.LBPolicy
-	count atomic.Int64
+	// mixCoord confirms the load state of a partition that a delegator reported
+	// as not loaded, see shardclient.MarkPartitionNotLoaded. May be nil.
+	mixCoord types.MixCoordClient
+	count    atomic.Int64
 
 	// task queue
 	queue *scheduler.DmTaskQueue
@@ -291,7 +295,7 @@ type DeleteRunner struct {
 }
 
 // NewDeleteRunner constructs a delete runner with explicit dependencies.
-func NewDeleteRunner(request *milvuspb.DeleteRequest, metaCache Cache, idAllocator allocator.Interface, tsoAllocatorIns tsoAllocator, chMgr channelmgr.ChannelsMgr, queue *scheduler.DmTaskQueue, lb shardclient.LBPolicy, limiter types.Limiter) *DeleteRunner {
+func NewDeleteRunner(request *milvuspb.DeleteRequest, metaCache Cache, idAllocator allocator.Interface, tsoAllocatorIns tsoAllocator, chMgr channelmgr.ChannelsMgr, queue *scheduler.DmTaskQueue, lb shardclient.LBPolicy, mixCoord types.MixCoordClient, limiter types.Limiter) *DeleteRunner {
 	return &DeleteRunner{
 		req:             request,
 		metaCache:       metaCache,
@@ -300,6 +304,7 @@ func NewDeleteRunner(request *milvuspb.DeleteRequest, metaCache Cache, idAllocat
 		chMgr:           chMgr,
 		queue:           queue,
 		lb:              lb,
+		mixCoord:        mixCoord,
 		limiter:         limiter,
 	}
 }
@@ -373,7 +378,10 @@ func (dr *DeleteRunner) Init(ctx context.Context) error {
 	}
 
 	colTimezone := dql.GetColTimezone(colInfo)
-	visitorArgs := &planparserv2.ParserVisitorArgs{Timezone: colTimezone}
+	visitorArgs := &planparserv2.ParserVisitorArgs{
+		Timezone:                      colTimezone,
+		DisallowApproximateMembership: true,
+	}
 
 	parseDeletePlan := func(expr string) (*planpb.PlanNode, error) {
 		start := time.Now()
@@ -401,8 +409,7 @@ func (dr *DeleteRunner) Init(ctx context.Context) error {
 	// 20260707-bloom-filter-expression). Exact Roaring/MRB1 kinds are
 	// allowed; anything whose kind cannot be proven exact is rejected.
 	if planparserv2.PlanContainsMembershipFilterUnsafeForDelete(dr.plan) {
-		return merr.WrapErrAsInputError(merr.WrapErrParameterInvalidMsg(
-			"membership_match with an approximate bloom filter blob cannot be used in delete expressions"))
+		return merr.WrapErrAsInputError(planparserv2.ErrApproximateMembershipUnsafeForDelete())
 	}
 
 	dr.plan.Namespace = dql.NamespaceForPlan(dr.schema.CollectionSchema, dr.req.Namespace)
@@ -546,10 +553,12 @@ func (dr *DeleteRunner) getStreamingQueryAndDelteFunc(
 			Scope:       querypb.DataScope_All,
 		}
 
-		ctx, cancel := context.WithCancel(ctx)
+		// Stop reading on a batch failure without canceling writes already
+		// dispatched by this attempt: their results still have to be collected.
+		queryCtx, cancel := context.WithCancel(ctx)
 		defer cancel()
 		log.Debug(ctx, "start query for delete", mlog.Int64("msgID", dr.msgID))
-		client, err := qn.QueryStream(ctx, queryReq)
+		client, err := qn.QueryStream(queryCtx, queryReq)
 		if err != nil {
 			log.Warn(ctx, "query stream for delete create failed", mlog.Err(err))
 			return err
@@ -558,20 +567,28 @@ func (dr *DeleteRunner) getStreamingQueryAndDelteFunc(
 		taskCh := make(chan *DeleteTask, 256)
 		var receiveErr error
 		go func() {
-			receiveErr = dr.receiveQueryResult(ctx, client, taskCh)
+			receiveErr = dr.receiveQueryResult(ctx, queryCtx, client, taskCh)
 			close(taskCh)
 		}()
+		var deleteCnt int64
 		var allQueryCnt int64
 		var scannedRemoteBytes int64
 		var scannedTotalBytes int64
 		// wait all task finish
 		var sessionTS uint64
+		var taskErr error
 		for task := range taskCh {
 			err := task.WaitToFinish()
 			if err != nil {
-				return err
+				if taskErr == nil || errors.Is(err, merr.ErrServiceWriteOutcomeUnknown) {
+					taskErr = err
+				}
+				cancel()
+				// Drain every admitted task, including one waiting to enter the
+				// bounded channel, so a later unknown outcome is not discarded.
+				continue
 			}
-			dr.count.Add(task.count)
+			deleteCnt += task.count
 			allQueryCnt += task.allQueryCnt
 			scannedRemoteBytes += task.storageCost.ScannedRemoteBytes
 			scannedTotalBytes += task.storageCost.ScannedTotalBytes
@@ -580,10 +597,14 @@ func (dr *DeleteRunner) getStreamingQueryAndDelteFunc(
 			}
 		}
 
+		if taskErr != nil {
+			return taskErr
+		}
 		// query or produce task failed
 		if receiveErr != nil {
 			return receiveErr
 		}
+		dr.count.Add(deleteCnt)
 		dr.allQueryCnt.Add(allQueryCnt)
 		dr.sessionTS.Store(sessionTS)
 		dr.scannedRemoteBytes.Add(scannedRemoteBytes)
@@ -592,7 +613,7 @@ func (dr *DeleteRunner) getStreamingQueryAndDelteFunc(
 	}
 }
 
-func (dr *DeleteRunner) receiveQueryResult(ctx context.Context, client querypb.QueryNode_QueryStreamClient, taskCh chan *DeleteTask) error {
+func (dr *DeleteRunner) receiveQueryResult(ctx, queryCtx context.Context, client querypb.QueryNode_QueryStreamClient, taskCh chan *DeleteTask) error {
 	// If a complex delete tries to delete multiple partitions in the filter, use AllPartitionID
 	// otherwise use the target partitionID, which can come from partition name(UDF) or a partition key expression
 	// TODO: Get partitionID from Query results
@@ -602,6 +623,9 @@ func (dr *DeleteRunner) receiveQueryResult(ctx context.Context, client querypb.Q
 	}
 
 	for {
+		if err := queryCtx.Err(); err != nil {
+			return err
+		}
 		result, err := client.Recv()
 		if err != nil {
 			if err == io.EOF {
@@ -614,17 +638,20 @@ func (dr *DeleteRunner) receiveQueryResult(ctx context.Context, client querypb.Q
 		err = merr.Error(result.GetStatus())
 		if err != nil {
 			mlog.Warn(ctx, "query stream for delete get error status", mlog.Int64("msgID", dr.msgID), mlog.Err(err))
-			return err
+			return shardclient.MarkPartitionNotLoaded(ctx, dr.mixCoord, dr.collectionID, dr.partitionIDs, err)
 		}
 
 		if dr.limiter != nil {
-			err := dr.limiter.Alloc(ctx, dr.dbID, map[int64][]int64{dr.collectionID: dr.partitionIDs}, internalpb.RateType_DMLDelete, proto.Size(result.GetIds()))
+			err := dr.limiter.Alloc(queryCtx, dr.dbID, map[int64][]int64{dr.collectionID: dr.partitionIDs}, internalpb.RateType_DMLDelete, proto.Size(result.GetIds()))
 			if err != nil {
 				mlog.Warn(ctx, "query stream for delete failed because rate limiter", mlog.Int64("msgID", dr.msgID), mlog.Err(err))
 				return err
 			}
 		}
 
+		if err := queryCtx.Err(); err != nil {
+			return err
+		}
 		task, err := dr.produce(ctx, result.GetIds(), msgPartitionID)
 		if err != nil {
 			mlog.Warn(ctx, "produce delete task failed", mlog.Err(err))

@@ -1051,6 +1051,10 @@ func (gc *GarbageCollector) RecycleDroppedSegments(ctx context.Context, signal <
 		}
 
 		log := mlog.With(mlog.Int64("segmentID", segmentID))
+		if gc.Meta.IsCollectionRestoring(segment.GetCollectionID()) {
+			log.Info(ctx, "skip GC of dropped segment during snapshot restore", mlog.FieldCollectionID(segment.GetCollectionID()))
+			continue
+		}
 		segInsertChannel := segment.GetInsertChannel()
 		if loadedSegments.Contain(segmentID) {
 			log.Info(ctx, "skip GC segment since it is loaded", mlog.Int64("segmentID", segmentID))
@@ -2371,15 +2375,14 @@ func (gc *GarbageCollector) RecycleUnusedJSONIndexFiles(ctx context.Context, sig
 // Process flow:
 //  1. Get all PENDING snapshots from catalog that have exceeded timeout.
 //  2. For each pending snapshot:
-//     a. Compute manifest directory and metadata file path from snapshot ID.
-//     b. Delete manifest directory using RemoveWithPrefix.
-//     c. Delete metadata file.
-//     d. Delete catalog (etcd) record.
+//     a. Try the snapshot lock; skip an active save.
+//     b. Revalidate the catalog marker via point read under that lock.
+//     c. Delete manifests, metadata, and the catalog record while still locked.
 //
 // Failure handling:
-//   - For PENDING snapshots, if any S3 cleanup step fails (b/c), GC will NOT
-//     delete the catalog record. This keeps the snapshot eligible for retry in
-//     the next GC cycle, ensuring we do not lose the ability to clean up S3
+//   - For PENDING snapshots, if any S3 cleanup step fails, GC will NOT delete
+//     the catalog record. This keeps the snapshot eligible for retry in the
+//     next GC cycle, ensuring we do not lose the ability to clean up S3
 //     artifacts.
 func (gc *GarbageCollector) recycleSnapshots(ctx context.Context, signal <-chan gcCmd) {
 	start := time.Now()
@@ -2417,35 +2420,12 @@ func (gc *GarbageCollector) recycleSnapshots(ctx context.Context, signal <-chan 
 			)
 
 			gc.ackSignal(signal)
-			// Compute paths from collection_id + snapshot_id
-			manifestDir, metadataPath := snapshotstorage.GetSnapshotPaths(
-				gc.Option.Cli.RootPath(),
-				snap.GetCollectionId(),
-				snap.GetId(),
-			)
-
-			snapshotLog.Info(ctx, "cleaning up pending snapshot",
-				mlog.String("manifestDir", manifestDir),
-				mlog.String("metadataPath", metadataPath))
-
-			// Delete manifest directory using RemoveWithPrefix (no list needed)
-			// This removes all segment manifest files: manifests/{snapshot_id}/*.avro
-			if err := gc.Option.Cli.RemoveWithPrefix(ctx, manifestDir); err != nil {
-				snapshotLog.Warn(ctx, "failed to remove pending snapshot manifest directory", mlog.Err(err))
-				// Keep catalog record for retry in next GC cycle.
+			cleaned, err := snapshotMeta.CleanupPendingSnapshot(ctx, snap)
+			if err != nil {
+				snapshotLog.Warn(ctx, "failed to cleanup pending snapshot", mlog.Err(err))
 				continue
 			}
-
-			// Delete metadata file
-			if err := gc.Option.Cli.Remove(ctx, metadataPath); err != nil {
-				snapshotLog.Warn(ctx, "failed to remove pending snapshot metadata file", mlog.Err(err))
-				// Keep catalog record for retry in next GC cycle.
-				continue
-			}
-
-			// Delete etcd record
-			if err := snapshotMeta.CleanupPendingSnapshot(ctx, snap); err != nil {
-				snapshotLog.Warn(ctx, "failed to drop pending snapshot from catalog", mlog.Err(err))
+			if !cleaned {
 				continue
 			}
 
@@ -2488,15 +2468,15 @@ func (gc *GarbageCollector) recycleSnapshots(ctx context.Context, signal <-chan 
 				mlog.String("metadataPath", metadataPath))
 
 			// Delete manifest directory
-			if err := gc.Option.Cli.RemoveWithPrefix(ctx, manifestDir); err != nil {
+			if err := gc.Option.Cli.RemoveWithPrefix(ctx, manifestDir+"/"); err != nil {
 				snapshotLog.Warn(ctx, "failed to remove deleting snapshot manifest directory", mlog.Err(err))
-				// Continue with metadata and etcd cleanup even if S3 cleanup fails
+				continue
 			}
 
 			// Delete metadata file
-			if err := gc.Option.Cli.Remove(ctx, metadataPath); err != nil {
+			if err := gc.Option.Cli.Remove(ctx, metadataPath); err != nil && !errors.Is(err, merr.ErrIoKeyNotFound) {
 				snapshotLog.Warn(ctx, "failed to remove deleting snapshot metadata file", mlog.Err(err))
-				// Continue with etcd cleanup even if S3 cleanup fails
+				continue
 			}
 
 			// Delete etcd record

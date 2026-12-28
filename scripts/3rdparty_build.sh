@@ -69,6 +69,12 @@ case "${BUILD_TYPE}" in
     ;;
 esac
 
+# The Conan dependency build type can be decoupled from the project's own build
+# type via CONAN_BUILD_TYPE: the manual try-build workflow builds deps as
+# Release even for Debug dispatches, because Debug DWARF .o files exhaust the
+# hosted runner's disk. Defaults to BUILD_TYPE (unchanged behavior).
+CONAN_BUILD_TYPE="${CONAN_BUILD_TYPE:-${BUILD_TYPE}}"
+
 ROOT_DIR="$( cd -P "$( dirname "$SOURCE" )/.." && pwd )"
 CPP_SRC_DIR="${ROOT_DIR}/internal/core"
 BUILD_OUTPUT_DIR="${ROOT_DIR}/cmake_build"
@@ -79,6 +85,14 @@ if [[ -n "${CONAN_HOST_PROFILE:-}" ]]; then
   fi
   CONAN_PROFILE_ARGS=(-pr:h "${CONAN_HOST_PROFILE}")
 fi
+
+# Extra -s/-o/-c args appended to every conan install. The manual try-build
+# workflow uses this to select the requested compiler toolchain, e.g.
+# CONAN_EXTRA="-s compiler=gcc -s compiler.version=16 -s compiler.libcxx=libstdc++11".
+# `make ... WITH_COMPILER=gcc-16` (scripts/select_compiler.sh) generates this
+# for you. Command-line -s overrides profile/default settings, so this takes
+# precedence over the hardcoded settings below.
+CONAN_EXTRA="${CONAN_EXTRA:-}"
 
 if [[ ! -d ${BUILD_OUTPUT_DIR} ]]; then
   mkdir ${BUILD_OUTPUT_DIR}
@@ -97,9 +111,10 @@ if [[ -f "$HOME/.local/bin/conan" ]]; then
     export PATH="$HOME/.local/bin:$PATH"
 fi
 
-# Ensure conan version matches the required version (2.25.1)
+# Ensure conan version matches the required version (2.33.0)
 # CI Docker images may have an older version pre-installed
-REQUIRED_CONAN_VERSION="2.25.1"
+# CONAN_REQUIRED_VERSION overrides it if a different version is needed.
+REQUIRED_CONAN_VERSION="${CONAN_REQUIRED_VERSION:-2.33.0}"
 CURRENT_CONAN_VERSION=$("$CONAN" --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' || echo "0.0.0")
 if [[ "${CURRENT_CONAN_VERSION}" != "${REQUIRED_CONAN_VERSION}" ]]; then
     # When the user explicitly points at a Conan binary, don't silently
@@ -111,7 +126,50 @@ if [[ "${CURRENT_CONAN_VERSION}" != "${REQUIRED_CONAN_VERSION}" ]]; then
         exit 1
     fi
     echo "Conan version mismatch: ${CURRENT_CONAN_VERSION} != ${REQUIRED_CONAN_VERSION}, upgrading..."
-    pip3 install conan==${REQUIRED_CONAN_VERSION} 2>/dev/null || pip install conan==${REQUIRED_CONAN_VERSION}
+    # Some CI images (e.g. the TCUS milvus-env image pre-installing conan
+    # 2.25.1) ship no pip/pip3, so try each installer in turn: pip3, python3
+    # -m pip, uv tool, pipx. After each attempt, re-check the conan version
+    # instead of trusting the installer's exit code (pip3 may target a
+    # different interpreter than the `conan` already on PATH).
+    UPGRADE_OK=0
+    # Each installer gets the version as a single quoted argument instead of
+    # building a command string, so a CONAN_REQUIRED_VERSION with shell
+    # metacharacters can never be executed.
+    upgrade_conan() {
+        local tool="$1"
+        case "${tool}" in
+            pip3)
+                command pip3 install "conan==${REQUIRED_CONAN_VERSION}" >/dev/null 2>&1
+                ;;
+            "python3 -m pip")
+                command python3 -m pip install "conan==${REQUIRED_CONAN_VERSION}" >/dev/null 2>&1
+                ;;
+            uv)
+                command uv tool install --python python3 "conan==${REQUIRED_CONAN_VERSION}" >/dev/null 2>&1
+                ;;
+            pipx)
+                command pipx install "conan==${REQUIRED_CONAN_VERSION}" >/dev/null 2>&1
+                ;;
+            *)
+                return 1
+                ;;
+        esac
+    }
+    for installer in pip3 "python3 -m pip" uv pipx; do
+        if command -v "${installer%% *}" >/dev/null 2>&1; then
+            if upgrade_conan "${installer}"; then
+                if [[ "$("$CONAN" --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+')" == "${REQUIRED_CONAN_VERSION}" ]]; then
+                    UPGRADE_OK=1
+                    break
+                fi
+            fi
+        fi
+    done
+    if [[ "${UPGRADE_OK}" != "1" ]]; then
+        echo "ERROR: could not upgrade conan to ${REQUIRED_CONAN_VERSION} (no usable pip/pip3/python3-pip/uv/pipx, or install left the active conan below ${REQUIRED_CONAN_VERSION})." >&2
+        echo "Install conan ${REQUIRED_CONAN_VERSION} manually, e.g.: pipx install conan==${REQUIRED_CONAN_VERSION}" >&2
+        exit 1
+    fi
 fi
 
 # Ensure a default profile exists (Conan 2.x requires it; CI images may not have one)
@@ -234,7 +292,7 @@ case "${unameOut}" in
     export CMAKE_CXX_COMPILER_LAUNCHER=ccache
     echo "Using CXX: $CXX"
     echo "Using CC: $CC"
-    CONAN_ARGS="--output-folder conan --build=missing -s build_type=${BUILD_TYPE} -s compiler=clang -s compiler.version=${llvm_version} -s compiler.libcxx=libc++ -s compiler.cppstd=20 -u"
+    CONAN_ARGS="--output-folder conan --build=missing -s build_type=${CONAN_BUILD_TYPE} -s compiler=clang -s compiler.version=${llvm_version} -s compiler.libcxx=libc++ -s compiler.cppstd=20 -s:b compiler.cppstd=20 -u"
 
     # On macOS, Conan packages with shared libraries (protobuf, grpc) produce
     # binaries (protoc, grpc_cpp_plugin) whose install rpaths don't include
@@ -286,7 +344,7 @@ def post_package(conanfile, **kwargs):
         conanfile.output.info("Fixed macOS rpaths for: %s" % ", ".join(fixed))
 HOOK_EOF
 
-    "$CONAN" install ${CPP_SRC_DIR} ${CONAN_ARGS} "${CONAN_PROFILE_ARGS[@]}" || { echo 'conan install failed'; exit 1; }
+    "$CONAN" install ${CPP_SRC_DIR} ${CONAN_ARGS} "${CONAN_PROFILE_ARGS[@]}" ${CONAN_EXTRA} || { echo 'conan install failed'; exit 1; }
     ;;
   Linux*)
     if [ -f /etc/os-release ]; then
@@ -305,11 +363,11 @@ HOOK_EOF
     fi
     if [[ -n "${CONAN_HOST_PROFILE:-}" ]]; then
       # An explicit profile owns compiler/ABI selection (including Clang).
-      "${CONAN_ENV[@]}" "$CONAN" install ${CPP_SRC_DIR} --output-folder conan --build=missing -s build_type=${BUILD_TYPE} -s compiler.cppstd=20 -s:b compiler.cppstd=20 "${CONAN_PROFILE_ARGS[@]}" || { echo 'conan install failed'; exit 1; }
+      "${CONAN_ENV[@]}" "$CONAN" install ${CPP_SRC_DIR} --output-folder conan --build=missing -s build_type=${CONAN_BUILD_TYPE} -s compiler.cppstd=20 -s:b compiler.cppstd=20 "${CONAN_PROFILE_ARGS[@]}" ${CONAN_EXTRA} || { echo 'conan install failed'; exit 1; }
     elif [[ `gcc -v 2>&1 | sed -n 's/.*\(--with-default-libstdcxx-abi\)=\(\w*\).*/\2/p'` == "gcc4" ]]; then
-      "${CONAN_ENV[@]}" "$CONAN" install ${CPP_SRC_DIR} --output-folder conan --build=missing -s build_type=${BUILD_TYPE} -s compiler.version=${GCC_VERSION} -s compiler.cppstd=20 -s:b compiler.cppstd=20 "${CONAN_PROFILE_ARGS[@]}" || { echo 'conan install failed'; exit 1; }
+      "${CONAN_ENV[@]}" "$CONAN" install ${CPP_SRC_DIR} --output-folder conan --build=missing -s build_type=${CONAN_BUILD_TYPE} -s compiler.version=${GCC_VERSION} -s compiler.cppstd=20 -s:b compiler.cppstd=20 "${CONAN_PROFILE_ARGS[@]}" ${CONAN_EXTRA} || { echo 'conan install failed'; exit 1; }
     else
-      "${CONAN_ENV[@]}" "$CONAN" install ${CPP_SRC_DIR} --output-folder conan --build=missing -s build_type=${BUILD_TYPE} -s compiler.version=${GCC_VERSION} -s compiler.libcxx=libstdc++11 -s compiler.cppstd=20 -s:b compiler.cppstd=20 "${CONAN_PROFILE_ARGS[@]}" || { echo 'conan install failed'; exit 1; }
+      "${CONAN_ENV[@]}" "$CONAN" install ${CPP_SRC_DIR} --output-folder conan --build=missing -s build_type=${CONAN_BUILD_TYPE} -s compiler.version=${GCC_VERSION} -s compiler.libcxx=libstdc++11 -s compiler.cppstd=20 -s:b compiler.cppstd=20 "${CONAN_PROFILE_ARGS[@]}" ${CONAN_EXTRA} || { echo 'conan install failed'; exit 1; }
     fi
     ;;
   *)

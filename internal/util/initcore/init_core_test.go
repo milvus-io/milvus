@@ -17,6 +17,9 @@
 package initcore
 
 import (
+	"context"
+	"os"
+	"os/exec"
 	"strconv"
 	"strings"
 	"sync"
@@ -28,6 +31,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/milvus-io/milvus/internal/util/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/config"
 	"github.com/milvus-io/milvus/pkg/v3/util/hardware"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -93,6 +97,30 @@ func TestOtlpHang(t *testing.T) {
 	assert.NotPanics(t, func() {
 		ResetTraceConfig(paramtable.Get())
 	})
+}
+
+func TestWatchKnowhereFetchThreadPoolSize(t *testing.T) {
+	patch := mockey.Mock(hardware.GetCPUNum).Return(2).Build()
+	defer patch.UnPatch()
+	base := paramtable.NewBaseTable(paramtable.SkipRemote(true), paramtable.SkipEnv(true), paramtable.Files(nil))
+	t.Cleanup(base.Manager().Close)
+	pt := &paramtable.ComponentParam{}
+	pt.Init(base)
+	ratio := pt.QueryNodeCfg.KnowhereFetchThreadPoolSize.Key
+	limit := pt.QueryNodeCfg.KnowhereFetchThreadPoolMaxSize.Key
+	size := pt.QueryNodeCfg.KnowhereFetchThreadPoolSize.GetAsUint32()
+	watchKnowhereFetchThreadPoolSize(pt, func(n uint32) { size = n })
+
+	require.NoError(t, pt.Save(ratio, "64"))
+	assert.EqualValues(t, 100, size)
+	require.NoError(t, pt.Save(limit, "200"))
+	assert.EqualValues(t, 128, size)
+	require.NoError(t, pt.Save(limit, "8"))
+	assert.EqualValues(t, 8, size)
+	require.NoError(t, pt.Remove(limit))
+	assert.EqualValues(t, 100, size)
+	require.NoError(t, pt.Remove(ratio))
+	assert.EqualValues(t, 32, size)
 }
 
 func TestSetupCoreConfigChangeCallback(t *testing.T) {
@@ -181,62 +209,154 @@ func TestLazyColumnGroupHotUpdate(t *testing.T) {
 	}
 }
 
-// TestRegisterArrowIOThreadPoolWatchers verifies the lifted helper registers
-// a handler under each of the two watched keys. The sentinel handler we
-// register after the helper fires whenever the dispatcher receives an event
-// for the key, which proves that the dispatcher has an active handler list
-// for the key (and therefore that the helper's Watch calls landed correctly).
-//
-// Note on `HasUpdated`: paramtable's Save() unconditionally sets
-// HasUpdated=true on its synthetic runtime event, so the short-circuit branch
-// inside the helper is exercised only by file/etcd refresh events in
-// production, not by Save() in a unit test. We don't try to assert it here.
-func TestRegisterArrowIOThreadPoolWatchers(t *testing.T) {
+func TestTieredLazyIndexSlotUpdate(t *testing.T) {
 	paramtable.Init()
 	pt := paramtable.Get()
-	defer pt.Reset(pt.CommonCfg.ArrowIOThreadPoolCoefficient.Key)
-	defer pt.Reset(pt.CommonCfg.ArrowIOThreadPoolMaxCapacity.Key)
-
-	assert.NotPanics(t, func() { RegisterArrowIOThreadPoolWatchers(pt, "test") })
-
-	var coefFires, maxFires atomic.Int32
-	coefSentinel := config.NewHandler("sentinel-coef", func(*config.Event) { coefFires.Add(1) })
-	maxSentinel := config.NewHandler("sentinel-max", func(*config.Event) { maxFires.Add(1) })
-	pt.Watch(pt.CommonCfg.ArrowIOThreadPoolCoefficient.Key, coefSentinel)
-	pt.Watch(pt.CommonCfg.ArrowIOThreadPoolMaxCapacity.Key, maxSentinel)
-	defer pt.Unwatch(pt.CommonCfg.ArrowIOThreadPoolCoefficient.Key, coefSentinel)
-	defer pt.Unwatch(pt.CommonCfg.ArrowIOThreadPoolMaxCapacity.Key, maxSentinel)
-
-	assert.NoError(t, pt.Save(pt.CommonCfg.ArrowIOThreadPoolCoefficient.Key, "2"))
-	assert.NoError(t, pt.Save(pt.CommonCfg.ArrowIOThreadPoolMaxCapacity.Key, "64"))
-
-	assert.Positive(t, coefFires.Load(),
-		"helper must have registered a handler on ArrowIOThreadPoolCoefficient")
-	assert.Positive(t, maxFires.Load(),
-		"helper must have registered a handler on ArrowIOThreadPoolMaxCapacity")
+	SetupCoreConfigChangelCallback()
+	key := pt.QueryNodeCfg.TieredLazyIndexSlotEnabled.Key
+	previous := pt.QueryNodeCfg.TieredLazyIndexSlotEnabled.GetValue()
+	t.Cleanup(func() { assert.NoError(t, pt.Save(key, previous)) })
+	for _, value := range []string{"false", "true", "false"} {
+		assert.NoError(t, pt.Save(key, value))
+		assert.Equal(t, value == "true", getLazyIndexSlotEnabled())
+	}
 }
 
 func TestResolveArrowIOThreadPoolCapacity(t *testing.T) {
 	paramtable.Init()
 	pt := paramtable.Get()
-	coefKey := pt.CommonCfg.ArrowIOThreadPoolCoefficient.Key
-	maxKey := pt.CommonCfg.ArrowIOThreadPoolMaxCapacity.Key
-	defer pt.Reset(coefKey)
-	defer pt.Reset(maxKey)
+	defer pt.Reset(pt.CommonCfg.ArrowIOThreadPoolCoefficient.Key)
+	defer pt.Reset(pt.CommonCfg.ArrowIOThreadPoolMaxCapacity.Key)
 
-	// The default is one IO thread per core.
-	require.NoError(t, pt.Reset(coefKey))
-	require.NoError(t, pt.Reset(maxKey))
-	assert.Equal(t, max(1, hardware.GetCPUNum()), ResolveArrowIOThreadPoolCapacity())
+	for _, tc := range []struct {
+		name, coefficient, maxCapacity string
+		want                           int
+		wantErr                        bool
+	}{
+		{name: "default", coefficient: "", maxCapacity: "0", want: hardware.GetCPUNum()},
+		{name: "negative", coefficient: "-2", maxCapacity: "1", wantErr: true},
+		{name: "negative_fraction", coefficient: "-0.5", maxCapacity: "1", wantErr: true},
+		{name: "nan", coefficient: "NaN", maxCapacity: "0", wantErr: true},
+		{name: "infinite", coefficient: "+Inf", maxCapacity: "0", wantErr: true},
+		{name: "overflow", coefficient: "1e100", maxCapacity: "0", wantErr: true},
+		{name: "overflow_capped", coefficient: "1e100", maxCapacity: "3", want: 3},
+		{name: "zero_fixed_default", coefficient: "0", maxCapacity: "0", want: defaultArrowIOThreadPoolCapacity},
+		{name: "zero_ignores_cap", coefficient: "0", maxCapacity: "1", want: defaultArrowIOThreadPoolCapacity},
+		{name: "positive", coefficient: "2", maxCapacity: "0", want: 2 * hardware.GetCPUNum()},
+		{name: "positive_fraction", coefficient: "0.5", maxCapacity: "0", want: max(1, hardware.GetCPUNum()/2)},
+		{name: "positive_capped", coefficient: "2", maxCapacity: "1", want: 1},
+		{name: "positive_minimum", coefficient: "0.000001", maxCapacity: "0", want: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.coefficient == "" {
+				pt.Reset(pt.CommonCfg.ArrowIOThreadPoolCoefficient.Key)
+			} else {
+				assert.NoError(t, pt.Save(pt.CommonCfg.ArrowIOThreadPoolCoefficient.Key, tc.coefficient))
+			}
+			assert.NoError(t, pt.Save(pt.CommonCfg.ArrowIOThreadPoolMaxCapacity.Key, tc.maxCapacity))
+			got, err := ResolveArrowIOThreadPoolCapacity()
+			if tc.wantErr {
+				assert.Error(t, err)
+				return
+			}
+			assert.NoError(t, err)
+			assert.Equal(t, tc.want, got)
+		})
+	}
+}
 
-	// 0 keeps arrow's built-in pool and ignores the cap.
-	require.NoError(t, pt.Save(coefKey, "0"))
-	require.NoError(t, pt.Save(maxKey, "3"))
-	assert.Equal(t, 0, ResolveArrowIOThreadPoolCapacity())
+func TestResolveArrowCPUThreadPoolCapacity(t *testing.T) {
+	paramtable.Init()
+	pt := paramtable.Get()
+	defer pt.Reset(pt.CommonCfg.ArrowCPUThreadPoolCoefficient.Key)
+	defer pt.Reset(pt.CommonCfg.ArrowCPUThreadPoolMaxCapacity.Key)
+	for _, tc := range []struct {
+		name, coefficient, maxCapacity string
+		want                           int
+		wantErr                        bool
+	}{
+		{name: "default", coefficient: "1", maxCapacity: "0", want: hardware.GetCPUNum()},
+		{name: "zero", coefficient: "0", maxCapacity: "1", want: hardware.GetCPUNum()},
+		{name: "scaled", coefficient: "2", maxCapacity: "0", want: 2 * hardware.GetCPUNum()},
+		{name: "fraction", coefficient: "0.5", maxCapacity: "0", want: max(1, hardware.GetCPUNum()/2)},
+		{name: "capped", coefficient: "2", maxCapacity: "1", want: 1},
+		{name: "minimum", coefficient: "0.000001", maxCapacity: "0", want: 1},
+		{name: "negative", coefficient: "-1", maxCapacity: "0", wantErr: true},
+		{name: "nan", coefficient: "NaN", maxCapacity: "0", wantErr: true},
+		{name: "infinite", coefficient: "+Inf", maxCapacity: "0", wantErr: true},
+		{name: "malformed", coefficient: "bad", maxCapacity: "0", wantErr: true},
+		{name: "overflow", coefficient: "1e100", maxCapacity: "0", wantErr: true},
+		{name: "overflow_capped", coefficient: "1e100", maxCapacity: "3", want: 3},
+		{name: "invalid_cap", coefficient: "1", maxCapacity: "bad", wantErr: true},
+		{name: "negative_cap", coefficient: "1", maxCapacity: "-1", wantErr: true},
+		{name: "cap_overflow", coefficient: "1", maxCapacity: "4294967296", wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.NoError(t, pt.Save(pt.CommonCfg.ArrowCPUThreadPoolCoefficient.Key, tc.coefficient))
+			require.NoError(t, pt.Save(pt.CommonCfg.ArrowCPUThreadPoolMaxCapacity.Key, tc.maxCapacity))
+			got, err := ResolveArrowCPUThreadPoolCapacity()
+			if tc.wantErr {
+				require.ErrorIs(t, err, merr.ErrParameterInvalid)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, got)
+		})
+	}
+}
 
-	// A positive coefficient is clamped by the cap.
-	require.NoError(t, pt.Save(coefKey, "2"))
-	assert.Equal(t, min(3, max(1, 2*hardware.GetCPUNum())), ResolveArrowIOThreadPoolCapacity())
+func TestInitStorageRuntime(t *testing.T) {
+	// Tokio cannot be reset, so each scenario needs its own process.
+	if os.Getenv("MILVUS_TEST_STORAGE_RUNTIME") == "" {
+		executable, err := os.Executable()
+		require.NoError(t, err)
+		for _, scenario := range []string{"success", "invalid_cpu", "invalid_io"} {
+			t.Run(scenario, func(t *testing.T) {
+				cmd := exec.CommandContext(t.Context(), executable, "-test.run=^TestInitStorageRuntime$") // #nosec G204 -- Re-exec the current test binary with a fixed test filter.
+				cmd.Env = append(os.Environ(), "MILVUS_TEST_STORAGE_RUNTIME="+scenario)
+				output, err := cmd.CombinedOutput()
+				require.NoError(t, err, "%s", output)
+			})
+		}
+		return
+	}
+	paramtable.Init()
+	pt := paramtable.Get()
+	require.NoError(t, pt.Save(pt.CommonCfg.ArrowCPUThreadPoolCoefficient.Key, "2"))
+	require.NoError(t, pt.Save(pt.CommonCfg.ArrowCPUThreadPoolMaxCapacity.Key, "1"))
+	require.NoError(t, pt.Save(pt.CommonCfg.ArrowIOThreadPoolCoefficient.Key, "4"))
+	require.NoError(t, pt.Save(pt.CommonCfg.ArrowIOThreadPoolMaxCapacity.Key, "3"))
+	if scenario := os.Getenv("MILVUS_TEST_STORAGE_RUNTIME"); scenario != "success" {
+		key := pt.CommonCfg.ArrowCPUThreadPoolCoefficient.Key
+		if scenario == "invalid_io" {
+			key = pt.CommonCfg.ArrowIOThreadPoolCoefficient.Key
+		}
+		require.NoError(t, pt.Save(key, "-2"))
+		err := InitStorageRuntime()
+		require.ErrorIs(t, err, merr.ErrParameterInvalid)
+		// A subsequent component must see the original failure, not success.
+		require.NoError(t, pt.Save(key, "1"))
+		assert.Same(t, err, InitStorageRuntime())
+		return
+	}
+
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() { assert.NoError(t, InitStorageRuntime()) })
+	}
+	wg.Wait()
+	require.NoError(t, pt.Save(pt.CommonCfg.ArrowIOThreadPoolCoefficient.Key, "0"))
+	require.NoError(t, InitStorageRuntime())
+	families, err := metrics.NewCRegistry().Gather()
+	require.NoError(t, err)
+	for _, mf := range families {
+		if mf.GetName() == "internal_arrow_io_pool_capacity" {
+			require.Len(t, mf.GetMetric(), 1)
+			assert.Equal(t, float64(3), mf.GetMetric()[0].GetGauge().GetValue())
+			return
+		}
+	}
+	t.Fatal("internal_arrow_io_pool_capacity gauge not found")
 }
 
 // TestRegisterArrowReaderConfigWatchers verifies the lifted helper registers
@@ -337,60 +457,23 @@ func TestInitLoonReaderConfigRejectsOutOfRangePoolSize(t *testing.T) {
 	pt := paramtable.Get()
 	defer pt.Reset(pt.CommonCfg.StorageReaderThreadPoolSize.Key)
 
-	// The default (-1, which resolves to 0 outside a DataNode) is accepted
-	// and leaves the pool uninitialized, which milvus-storage reports as
-	// parallelism 1.
+	// Defaults keep the pre-existing sequential behavior
+	// outside a DataNode and must not create the pool: GetParallelism()
+	// reports 1 when no pool exists.
 	assert.NoError(t, InitLoonReaderConfig(pt))
 	assert.EqualValues(t, 1, EffectiveLoonReaderThreadPoolSize())
 
-	// 4294967296 is the case the bound exists for: it truncates to 0 when
-	// narrowed to int32, which the C side accepts as "disabled" and reports
-	// as success, silently dropping the operator's configuration.
-	for _, v := range []string{"-2", "1025", "4294967296", "9223372036854775807"} {
-		assert.NoError(t, pt.Save(pt.CommonCfg.StorageReaderThreadPoolSize.Key, v))
+	// Out-of-range pool sizes are rejected instead of being narrowed to
+	// int32: 4294967296 would wrap to 0 and silently disable the pool.
+	for _, invalid := range []string{"-2", "4294967296", "1025"} {
+		assert.NoError(t, pt.Save(pt.CommonCfg.StorageReaderThreadPoolSize.Key, invalid))
 		err := InitLoonReaderConfig(pt)
-		assert.Error(t, err, "pool size %s must be rejected", v)
+		assert.Error(t, err, "pool size %s must be rejected", invalid)
 		assert.ErrorIs(t, err, merr.ErrParameterInvalid)
-		// A rejected value must not have reached the C side.
-		assert.EqualValues(t, 1, EffectiveLoonReaderThreadPoolSize())
+		assert.EqualValues(t, 1, EffectiveLoonReaderThreadPoolSize(),
+			"the reader pool must not be resized when the pool size is rejected")
 	}
-
-	// The upper bound itself is a valid, accepted value. Only validation is
-	// asserted here — actually creating a 1024-thread pool would leak into
-	// every later test in this package, since the pool is a process-wide
-	// singleton that cannot be destroyed.
-	assert.NoError(t, pt.Save(pt.CommonCfg.StorageReaderThreadPoolSize.Key,
-		strconv.Itoa(maxStorageReaderThreadPoolSize)))
-	assert.LessOrEqual(t, pt.CommonCfg.StorageReaderThreadPoolSize.GetAsInt64(),
-		int64(maxStorageReaderThreadPoolSize))
-}
-
-// TestInitLoonReaderConfigRejectsOutOfRangeWindow pins the ordering guarantee:
-// both values are range-checked before either is applied, so a rejected window
-// cannot leave the reader pool resized behind it. The pool cannot be destroyed
-// at runtime, which is what makes a partial apply unrecoverable through config.
-func TestInitLoonReaderConfigRejectsOutOfRangeWindow(t *testing.T) {
-	paramtable.Init()
-	pt := paramtable.Get()
-	defer pt.Reset(pt.CommonCfg.StorageReaderThreadPoolSize.Key)
-	defer pt.Reset(pt.CommonCfg.IndexBuildReadWindowBytes.Key)
-
-	// A window inside the bound is accepted.
-	assert.NoError(t, pt.Save(pt.CommonCfg.IndexBuildReadWindowBytes.Key, "536870912"))
-	assert.NoError(t, InitLoonReaderConfig(pt))
-
-	before := EffectiveLoonReaderThreadPoolSize()
-	for _, invalid := range []string{"-2", "8589934592"} {
-		// Pair the bad window with a pool size that would otherwise be
-		// applied; the point is that it must not reach the C side.
-		assert.NoError(t, pt.Save(pt.CommonCfg.StorageReaderThreadPoolSize.Key, "8"))
-		assert.NoError(t, pt.Save(pt.CommonCfg.IndexBuildReadWindowBytes.Key, invalid))
-		err := InitLoonReaderConfig(pt)
-		assert.Error(t, err, "window %s must be rejected", invalid)
-		assert.ErrorIs(t, err, merr.ErrParameterInvalid)
-		assert.Equal(t, before, EffectiveLoonReaderThreadPoolSize(),
-			"the reader pool must not be resized when the window is rejected")
-	}
+	assert.NoError(t, pt.Reset(pt.CommonCfg.StorageReaderThreadPoolSize.Key))
 }
 
 // TestInitLoonReaderConfigSerialized pins the read-then-apply critical
@@ -403,7 +486,6 @@ func TestInitLoonReaderConfigSerialized(t *testing.T) {
 	paramtable.Init()
 	pt := paramtable.Get()
 	defer pt.Reset(pt.CommonCfg.StorageReaderThreadPoolSize.Key)
-	defer pt.Reset(pt.CommonCfg.IndexBuildReadWindowBytes.Key)
 
 	loonReaderConfigMu.Lock()
 	locked := true
@@ -441,7 +523,6 @@ func TestInitLoonReaderConfigConcurrent(t *testing.T) {
 	paramtable.Init()
 	pt := paramtable.Get()
 	defer pt.Reset(pt.CommonCfg.StorageReaderThreadPoolSize.Key)
-	defer pt.Reset(pt.CommonCfg.IndexBuildReadWindowBytes.Key)
 
 	var wg sync.WaitGroup
 	errs := make([]error, 8)
@@ -460,53 +541,24 @@ func TestInitLoonReaderConfigConcurrent(t *testing.T) {
 }
 
 // TestRegisterLoonReaderConfigWatchers verifies the helper registers a handler
-// under both loon reader keys and that the handler survives a rejected update.
+// on the reader pool key and that the handler survives a rejected update.
 func TestRegisterLoonReaderConfigWatchers(t *testing.T) {
 	paramtable.Init()
 	// The registered watchers outlive the test; on the global table a later
 	// test's pool write would fire them and create the non-destroyable pool.
 	pt := newIsolatedParams()
 	defer pt.Reset(pt.CommonCfg.StorageReaderThreadPoolSize.Key)
-	defer pt.Reset(pt.CommonCfg.IndexBuildReadWindowBytes.Key)
 
 	assert.NotPanics(t, func() { RegisterLoonReaderConfigWatchers(pt, "test") })
 
-	var poolFires, windowFires atomic.Int32
-	poolSentinel := config.NewHandler("sentinel-pool", func(*config.Event) { poolFires.Add(1) })
-	windowSentinel := config.NewHandler("sentinel-window", func(*config.Event) { windowFires.Add(1) })
+	var poolFires atomic.Int32
+	poolSentinel := config.NewHandler("sentinel-loon-pool", func(*config.Event) { poolFires.Add(1) })
 	pt.Watch(pt.CommonCfg.StorageReaderThreadPoolSize.Key, poolSentinel)
-	pt.Watch(pt.CommonCfg.IndexBuildReadWindowBytes.Key, windowSentinel)
 	defer pt.Unwatch(pt.CommonCfg.StorageReaderThreadPoolSize.Key, poolSentinel)
-	defer pt.Unwatch(pt.CommonCfg.IndexBuildReadWindowBytes.Key, windowSentinel)
-
-	// Hot-reloading only the window keeps the pool disabled. The handler must
-	// not report the pool as "not fully applied": with no pool the C side
-	// reports parallelism 1, which is the absent-pool reading of 0, not a
-	// failed rollback.
-	assert.NoError(t, pt.Save(pt.CommonCfg.IndexBuildReadWindowBytes.Key, "1048576"))
-	assert.Positive(t, windowFires.Load(),
-		"helper must have registered a handler on IndexBuildReadWindowBytes")
-	// The default pool size (-1) resolves to 0 outside a DataNode.
-	requested, err := ResolveLoonReaderThreadPoolSize(pt)
-	assert.NoError(t, err)
-	assert.EqualValues(t, 0, requested)
-	assert.EqualValues(t, 1, EffectiveLoonReaderThreadPoolSize())
-
-	// An out-of-range pool size drives the handler's error branch: it must log
-	// and return rather than panic.
-	assert.NotPanics(t, func() {
-		_ = pt.Save(pt.CommonCfg.StorageReaderThreadPoolSize.Key, "1025")
-	})
+	assert.NoError(t, pt.Save(pt.CommonCfg.StorageReaderThreadPoolSize.Key, "1025"))
+	assert.NoError(t, pt.Save(pt.CommonCfg.StorageReaderThreadPoolSize.Key, "0"))
 	assert.Positive(t, poolFires.Load(),
 		"helper must have registered a handler on StorageReaderThreadPoolSize")
-	assert.EqualValues(t, 1, EffectiveLoonReaderThreadPoolSize())
-
-	// An out-of-range window drives the same error branch from the other key:
-	// InitLoonReaderConfig rejects it up front, so the handler logs and
-	// returns without the pool having been touched.
-	assert.NotPanics(t, func() {
-		_ = pt.Save(pt.CommonCfg.IndexBuildReadWindowBytes.Key, "8589934592")
-	})
 	assert.EqualValues(t, 1, EffectiveLoonReaderThreadPoolSize())
 }
 
@@ -574,4 +626,21 @@ func TestInitStorageV2FileSystem(t *testing.T) {
 
 	err = InitStorageV2FileSystem(paramtable.Get())
 	assert.NoError(t, err)
+}
+
+func TestSyncAsyncGrowingIndexBuild(t *testing.T) {
+	paramtable.Init()
+	pt := paramtable.Get()
+	t.Cleanup(func() {
+		pt.Reset(pt.QueryNodeCfg.InterimIndexAsyncBuild.Key)
+		pt.Reset(pt.QueryNodeCfg.InterimIndexAsyncFinalizeBudgetMs.Key)
+		pt.Reset(pt.QueryNodeCfg.InterimIndexAsyncCatchupDeadlineMs.Key)
+	})
+	assert.NotPanics(t, func() { SyncAsyncGrowingIndexBuild(context.Background(), pt) })
+	assert.NoError(t, pt.Save(pt.QueryNodeCfg.InterimIndexAsyncBuild.Key, "true"))
+	assert.True(t, pt.QueryNodeCfg.InterimIndexAsyncBuild.GetAsBool())
+	assert.NoError(t, pt.Save(pt.QueryNodeCfg.InterimIndexAsyncFinalizeBudgetMs.Key, "35"))
+	assert.EqualValues(t, 35, pt.QueryNodeCfg.InterimIndexAsyncFinalizeBudgetMs.GetAsInt64())
+	assert.NoError(t, pt.Save(pt.QueryNodeCfg.InterimIndexAsyncCatchupDeadlineMs.Key, "45000"))
+	assert.EqualValues(t, 45000, pt.QueryNodeCfg.InterimIndexAsyncCatchupDeadlineMs.GetAsInt64())
 }

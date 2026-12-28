@@ -39,6 +39,14 @@ constexpr const char* BITMAP_INDEX_LENGTH = "bitmap_index_length";
 constexpr const char* BITMAP_INDEX_NUM_ROWS = "bitmap_index_num_rows";
 constexpr const char* BITMAP_INDEX_VALID_BITSET = "valid_bitset";
 
+// Optional metadata of the packed V3 layout of ScalarIndexSort. When true,
+// every null row of idx_to_offsets holds -1 and every valid row holds a
+// position in [0, index_length). An index writes it only for a map it filled
+// from the entries it writes. Builds before it did not write it, and their
+// maps can break either half of it, so a load checks the map of a file
+// without it.
+constexpr const char* IDX_TO_OFFSETS_EXACT = "idx_to_offsets_exact";
+
 constexpr const char* INDEX_TYPE = "index_type";
 constexpr const char* METRIC_TYPE = "metric_type";
 constexpr const char* EMB_LIST = "embedding_list";
@@ -96,6 +104,7 @@ constexpr const char* WARMUP = "warmup";
 constexpr const char* INDEX_FILES = "index_files";
 constexpr const char* INDEX_SIZE = "index_size";
 constexpr const char* ENABLE_OFFSET_CACHE = "indexoffsetcache.enabled";
+constexpr const char* LEGACY_ROW_DOMAIN_KEY = "legacy_row_domain";
 
 // VecIndex file metas
 constexpr const char* DISK_ANN_PREFIX_PATH = "index_prefix";

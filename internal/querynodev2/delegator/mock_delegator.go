@@ -8,6 +8,7 @@ import (
 	milvuspb "github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	schemapb "github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	streamrpc "github.com/milvus-io/milvus/internal/util/streamrpc"
+	indexpb "github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	internalpb "github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	querypb "github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	mock "github.com/stretchr/testify/mock"
@@ -901,6 +902,55 @@ func (_c *MockShardDelegator_Query_Call) RunAndReturn(run func(context.Context, 
 	return _c
 }
 
+// QueryReduceStream provides a mock function with given fields: ctx, req, send
+func (_m *MockShardDelegator) QueryReduceStream(ctx context.Context, req *querypb.QueryRequest, chunkBytes int32, send func(*internalpb.RetrieveResults) error) error {
+	ret := _m.Called(ctx, req, chunkBytes, send)
+
+	if len(ret) == 0 {
+		panic("no return value specified for QueryReduceStream")
+	}
+
+	var r0 error
+	if rf, ok := ret.Get(0).(func(context.Context, *querypb.QueryRequest, int32, func(*internalpb.RetrieveResults) error) error); ok {
+		r0 = rf(ctx, req, chunkBytes, send)
+	} else {
+		r0 = ret.Error(0)
+	}
+
+	return r0
+}
+
+// MockShardDelegator_QueryReduceStream_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'QueryReduceStream'
+type MockShardDelegator_QueryReduceStream_Call struct {
+	*mock.Call
+}
+
+// QueryReduceStream is a helper method to define mock.On call
+//   - ctx context.Context
+//   - req *querypb.QueryRequest
+//   - chunkBytes int32
+//   - send func(*internalpb.RetrieveResults) error
+func (_e *MockShardDelegator_Expecter) QueryReduceStream(ctx interface{}, req interface{}, chunkBytes interface{}, send interface{}) *MockShardDelegator_QueryReduceStream_Call {
+	return &MockShardDelegator_QueryReduceStream_Call{Call: _e.mock.On("QueryReduceStream", ctx, req, chunkBytes, send)}
+}
+
+func (_c *MockShardDelegator_QueryReduceStream_Call) Run(run func(ctx context.Context, req *querypb.QueryRequest, chunkBytes int32, send func(*internalpb.RetrieveResults) error)) *MockShardDelegator_QueryReduceStream_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		run(args[0].(context.Context), args[1].(*querypb.QueryRequest), args[2].(int32), args[3].(func(*internalpb.RetrieveResults) error))
+	})
+	return _c
+}
+
+func (_c *MockShardDelegator_QueryReduceStream_Call) Return(_a0 error) *MockShardDelegator_QueryReduceStream_Call {
+	_c.Call.Return(_a0)
+	return _c
+}
+
+func (_c *MockShardDelegator_QueryReduceStream_Call) RunAndReturn(run func(context.Context, *querypb.QueryRequest, int32, func(*internalpb.RetrieveResults) error) error) *MockShardDelegator_QueryReduceStream_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
 // QueryStream provides a mock function with given fields: ctx, req, srv
 func (_m *MockShardDelegator) QueryStream(ctx context.Context, req *querypb.QueryRequest, srv streamrpc.QueryStreamServer) error {
 	ret := _m.Called(ctx, req, srv)
@@ -1115,6 +1165,55 @@ func (_c *MockShardDelegator_Search_Call) RunAndReturn(run func(context.Context,
 	return _c
 }
 
+// SearchReduceStream provides a mock function with given fields: ctx, req, send
+func (_m *MockShardDelegator) SearchReduceStream(ctx context.Context, req *querypb.SearchRequest, chunkBytes int32, send func(*internalpb.SearchResults) error) error {
+	ret := _m.Called(ctx, req, chunkBytes, send)
+
+	if len(ret) == 0 {
+		panic("no return value specified for SearchReduceStream")
+	}
+
+	var r0 error
+	if rf, ok := ret.Get(0).(func(context.Context, *querypb.SearchRequest, int32, func(*internalpb.SearchResults) error) error); ok {
+		r0 = rf(ctx, req, chunkBytes, send)
+	} else {
+		r0 = ret.Error(0)
+	}
+
+	return r0
+}
+
+// MockShardDelegator_SearchReduceStream_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'SearchReduceStream'
+type MockShardDelegator_SearchReduceStream_Call struct {
+	*mock.Call
+}
+
+// SearchReduceStream is a helper method to define mock.On call
+//   - ctx context.Context
+//   - req *querypb.SearchRequest
+//   - chunkBytes int32
+//   - send func(*internalpb.SearchResults) error
+func (_e *MockShardDelegator_Expecter) SearchReduceStream(ctx interface{}, req interface{}, chunkBytes interface{}, send interface{}) *MockShardDelegator_SearchReduceStream_Call {
+	return &MockShardDelegator_SearchReduceStream_Call{Call: _e.mock.On("SearchReduceStream", ctx, req, chunkBytes, send)}
+}
+
+func (_c *MockShardDelegator_SearchReduceStream_Call) Run(run func(ctx context.Context, req *querypb.SearchRequest, chunkBytes int32, send func(*internalpb.SearchResults) error)) *MockShardDelegator_SearchReduceStream_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		run(args[0].(context.Context), args[1].(*querypb.SearchRequest), args[2].(int32), args[3].(func(*internalpb.SearchResults) error))
+	})
+	return _c
+}
+
+func (_c *MockShardDelegator_SearchReduceStream_Call) Return(_a0 error) *MockShardDelegator_SearchReduceStream_Call {
+	_c.Call.Return(_a0)
+	return _c
+}
+
+func (_c *MockShardDelegator_SearchReduceStream_Call) RunAndReturn(run func(context.Context, *querypb.SearchRequest, int32, func(*internalpb.SearchResults) error) error) *MockShardDelegator_SearchReduceStream_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
 // Serviceable provides a mock function with no fields
 func (_m *MockShardDelegator) Serviceable() bool {
 	ret := _m.Called()
@@ -1237,6 +1336,54 @@ func (_c *MockShardDelegator_SyncDistribution_Call) Return() *MockShardDelegator
 
 func (_c *MockShardDelegator_SyncDistribution_Call) RunAndReturn(run func(context.Context, ...SegmentEntry)) *MockShardDelegator_SyncDistribution_Call {
 	_c.Run(run)
+	return _c
+}
+
+// SyncIndexMeta provides a mock function with given fields: ctx, indexInfos, version
+func (_m *MockShardDelegator) SyncIndexMeta(ctx context.Context, indexInfos []*indexpb.IndexInfo, version int64) error {
+	ret := _m.Called(ctx, indexInfos, version)
+
+	if len(ret) == 0 {
+		panic("no return value specified for SyncIndexMeta")
+	}
+
+	var r0 error
+	if rf, ok := ret.Get(0).(func(context.Context, []*indexpb.IndexInfo, int64) error); ok {
+		r0 = rf(ctx, indexInfos, version)
+	} else {
+		r0 = ret.Error(0)
+	}
+
+	return r0
+}
+
+// MockShardDelegator_SyncIndexMeta_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'SyncIndexMeta'
+type MockShardDelegator_SyncIndexMeta_Call struct {
+	*mock.Call
+}
+
+// SyncIndexMeta is a helper method to define mock.On call
+//   - ctx context.Context
+//   - indexInfos []*indexpb.IndexInfo
+//   - version int64
+func (_e *MockShardDelegator_Expecter) SyncIndexMeta(ctx interface{}, indexInfos interface{}, version interface{}) *MockShardDelegator_SyncIndexMeta_Call {
+	return &MockShardDelegator_SyncIndexMeta_Call{Call: _e.mock.On("SyncIndexMeta", ctx, indexInfos, version)}
+}
+
+func (_c *MockShardDelegator_SyncIndexMeta_Call) Run(run func(ctx context.Context, indexInfos []*indexpb.IndexInfo, version int64)) *MockShardDelegator_SyncIndexMeta_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		run(args[0].(context.Context), args[1].([]*indexpb.IndexInfo), args[2].(int64))
+	})
+	return _c
+}
+
+func (_c *MockShardDelegator_SyncIndexMeta_Call) Return(_a0 error) *MockShardDelegator_SyncIndexMeta_Call {
+	_c.Call.Return(_a0)
+	return _c
+}
+
+func (_c *MockShardDelegator_SyncIndexMeta_Call) RunAndReturn(run func(context.Context, []*indexpb.IndexInfo, int64) error) *MockShardDelegator_SyncIndexMeta_Call {
+	_c.Call.Return(run)
 	return _c
 }
 

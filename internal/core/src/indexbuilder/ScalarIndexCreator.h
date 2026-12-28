@@ -38,6 +38,9 @@ class ScalarIndexCreator : public IndexCreatorBase {
     void
     Build() override;
 
+    void
+    BuildText(arrow::RecordBatchReader& reader);
+
     milvus::BinarySet
     Serialize() override;
 

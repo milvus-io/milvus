@@ -167,7 +167,7 @@ func TestChannelLevelScoreBalancer_StreamingEmptyOutboundPlanFallsBackToSegmentB
 	require.Equal(t, int64(345), segmentPlans[0].To)
 }
 
-func TestChannelLevelScoreBalancer_StreamingChannelPlanTakesPriority(t *testing.T) {
+func TestChannelLevelScoreBalancer_StreamingBalancesChannelsWhenSegmentsBalanced(t *testing.T) {
 	ctx := context.Background()
 	collectionID := int64(1)
 	replica := meta.NewReplica(&querypb.Replica{
@@ -196,6 +196,187 @@ func TestChannelLevelScoreBalancer_StreamingChannelPlanTakesPriority(t *testing.
 
 	segmentPlans, channelPlans := balancer.BalanceReplica(ctx, replica)
 
+	require.Empty(t, segmentPlans)
+	require.NotEmpty(t, channelPlans)
+	for _, plan := range channelPlans {
+		require.Equal(t, int64(339), plan.From)
+		require.Equal(t, int64(333), plan.To)
+	}
+}
+
+func TestChannelLevelScoreBalancer_StreamingBalancesSegmentsBeforeChannels(t *testing.T) {
+	ctx := context.Background()
+	collectionID := int64(1)
+	replica := meta.NewReplica(&querypb.Replica{
+		ID:            1,
+		CollectionID:  collectionID,
+		ResourceGroup: meta.DefaultResourceGroupName,
+		Nodes:         []int64{344, 345},
+		RwSqNodes:     []int64{339, 333},
+		ChannelNodeInfos: map[string]*querypb.ChannelNodeInfo{
+			"channel1": {RwNodes: []int64{344, 345}},
+			"channel2": {RwNodes: []int64{344, 345}},
+		},
+	})
+	targetChannels := map[string]*meta.DmChannel{
+		"channel1": newTestChannel(collectionID, "channel1", 0),
+		"channel2": newTestChannel(collectionID, "channel2", 0),
+	}
+
+	balancer, dist := newStreamingChannelLevelBalancer(t, replica)
+	mockGetChannels := mockey.Mock((*meta.TargetManager).GetDmChannelsByCollection).Return(targetChannels).Build()
+	defer mockGetChannels.UnPatch()
+	mockCanMove := mockey.Mock((*meta.TargetManager).CanSegmentBeMoved).Return(true).Build()
+	defer mockCanMove.UnPatch()
+	mockSQNodes := mockey.Mock((*snmanager.StreamingNodeManager).GetStreamingQueryNodeIDs).
+		Return(typeutil.NewUniqueSet(339, 333)).Build()
+	defer mockSQNodes.UnPatch()
+	mockWALLocated := mockey.Mock((*snmanager.StreamingNodeManager).GetWALLocated).Return(int64(333)).Build()
+	defer mockWALLocated.UnPatch()
+
+	// Both channels and segments are unbalanced.
+	dist.ChannelDistManager.Update(339,
+		newTestChannel(collectionID, "channel1", 339),
+		newTestChannel(collectionID, "channel2", 339),
+	)
+	dist.SegmentDistManager.Update(344,
+		newTestSegment(collectionID, 1, "channel1", 344),
+		newTestSegment(collectionID, 2, "channel1", 344),
+	)
+
+	// In streaming mode, segment balance takes priority over channel balance.
+	segmentPlans, channelPlans := balancer.BalanceReplica(ctx, replica)
+	require.NotEmpty(t, segmentPlans)
+	require.Empty(t, channelPlans)
+
+	// Once segments are balanced, channel balance runs when AutoBalanceChannel is enabled.
+	dist.SegmentDistManager.Update(344, newTestSegment(collectionID, 1, "channel1", 344))
+	dist.SegmentDistManager.Update(345, newTestSegment(collectionID, 2, "channel1", 345))
+	segmentPlans, channelPlans = balancer.BalanceReplica(ctx, replica)
+	require.Empty(t, segmentPlans)
+	require.NotEmpty(t, channelPlans)
+	for _, plan := range channelPlans {
+		require.Equal(t, int64(339), plan.From)
+		require.Equal(t, int64(333), plan.To)
+	}
+
+	// Disabling AutoBalanceChannel suppresses channel balance even when segments are balanced.
+	params := paramtable.Get()
+	require.NoError(t, params.Save(params.QueryCoordCfg.AutoBalanceChannel.Key, "false"))
+	defer params.Reset(params.QueryCoordCfg.AutoBalanceChannel.Key)
+
+	segmentPlans, channelPlans = balancer.BalanceReplica(ctx, replica)
+	require.Empty(t, segmentPlans)
+	require.Empty(t, channelPlans)
+}
+
+func TestScoreBasedBalancer_StreamingBalancesSegmentsBeforeChannels(t *testing.T) {
+	ctx := context.Background()
+	collectionID := int64(1)
+	replica := meta.NewReplica(&querypb.Replica{
+		ID:            1,
+		CollectionID:  collectionID,
+		ResourceGroup: meta.DefaultResourceGroupName,
+		Nodes:         []int64{344, 345},
+		RwSqNodes:     []int64{339, 333},
+	})
+	targetChannels := map[string]*meta.DmChannel{
+		"channel1": newTestChannel(collectionID, "channel1", 0),
+		"channel2": newTestChannel(collectionID, "channel2", 0),
+	}
+
+	channelBalancer, dist := newStreamingChannelLevelBalancer(t, replica)
+	scoreBalancer := channelBalancer.ScoreBasedBalancer
+	mockGetChannels := mockey.Mock((*meta.TargetManager).GetDmChannelsByCollection).Return(targetChannels).Build()
+	defer mockGetChannels.UnPatch()
+	mockCanMove := mockey.Mock((*meta.TargetManager).CanSegmentBeMoved).Return(true).Build()
+	defer mockCanMove.UnPatch()
+	mockSQNodes := mockey.Mock((*snmanager.StreamingNodeManager).GetStreamingQueryNodeIDs).
+		Return(typeutil.NewUniqueSet(339, 333)).Build()
+	defer mockSQNodes.UnPatch()
+	mockWALLocated := mockey.Mock((*snmanager.StreamingNodeManager).GetWALLocated).Return(int64(333)).Build()
+	defer mockWALLocated.UnPatch()
+
+	// Both channels and segments are unbalanced.
+	dist.ChannelDistManager.Update(339,
+		newTestChannel(collectionID, "channel1", 339),
+		newTestChannel(collectionID, "channel2", 339),
+	)
+	dist.SegmentDistManager.Update(344,
+		newTestSegment(collectionID, 1, "channel1", 344),
+		newTestSegment(collectionID, 2, "channel1", 344),
+	)
+
+	// ScoreBasedBalancer prioritizes segments over channels in streaming mode.
+	segmentPlans, channelPlans := scoreBalancer.BalanceReplica(ctx, replica)
+	require.NotEmpty(t, segmentPlans)
+	require.Empty(t, channelPlans)
+
+	// ChannelLevelScoreBalancer in non-exclusive mode falls back to ScoreBasedBalancer cleanly.
+	segmentPlans, channelPlans = channelBalancer.BalanceReplica(ctx, replica)
+	require.NotEmpty(t, segmentPlans)
+	require.Empty(t, channelPlans)
+
+	// Once segments are balanced, channel balance runs when AutoBalanceChannel is enabled.
+	dist.SegmentDistManager.Update(344, newTestSegment(collectionID, 1, "channel1", 344))
+	dist.SegmentDistManager.Update(345, newTestSegment(collectionID, 2, "channel1", 345))
+	segmentPlans, channelPlans = scoreBalancer.BalanceReplica(ctx, replica)
+	require.Empty(t, segmentPlans)
+	require.NotEmpty(t, channelPlans)
+	for _, plan := range channelPlans {
+		require.Equal(t, int64(339), plan.From)
+		require.Equal(t, int64(333), plan.To)
+	}
+
+	segmentPlans, channelPlans = channelBalancer.BalanceReplica(ctx, replica)
+	require.Empty(t, segmentPlans)
+	require.NotEmpty(t, channelPlans)
+
+	// Disabling AutoBalanceChannel suppresses channel balance in both balancers.
+	params := paramtable.Get()
+	require.NoError(t, params.Save(params.QueryCoordCfg.AutoBalanceChannel.Key, "false"))
+	defer params.Reset(params.QueryCoordCfg.AutoBalanceChannel.Key)
+
+	segmentPlans, channelPlans = scoreBalancer.BalanceReplica(ctx, replica)
+	require.Empty(t, segmentPlans)
+	require.Empty(t, channelPlans)
+
+	segmentPlans, channelPlans = channelBalancer.BalanceReplica(ctx, replica)
+	require.Empty(t, segmentPlans)
+	require.Empty(t, channelPlans)
+}
+
+func TestScoreBasedBalancer_StreamingSingleNormalNodeStillBalancesChannels(t *testing.T) {
+	ctx := context.Background()
+	collectionID := int64(1)
+	// 1 normal QN + 2 RW streaming QNs, non-exclusive mode.
+	replica := meta.NewReplica(&querypb.Replica{
+		ID:            1,
+		CollectionID:  collectionID,
+		ResourceGroup: meta.DefaultResourceGroupName,
+		Nodes:         []int64{344},
+		RwSqNodes:     []int64{339, 333},
+	})
+	targetChannels := map[string]*meta.DmChannel{
+		"channel1": newTestChannel(collectionID, "channel1", 0),
+		"channel2": newTestChannel(collectionID, "channel2", 0),
+	}
+
+	channelBalancer, dist := newStreamingChannelLevelBalancer(t, replica)
+	mockGetChannels := mockey.Mock((*meta.TargetManager).GetDmChannelsByCollection).Return(targetChannels).Build()
+	defer mockGetChannels.UnPatch()
+	mockSQNodes := mockey.Mock((*snmanager.StreamingNodeManager).GetStreamingQueryNodeIDs).
+		Return(typeutil.NewUniqueSet(339, 333)).Build()
+	defer mockSQNodes.UnPatch()
+	mockWALLocated := mockey.Mock((*snmanager.StreamingNodeManager).GetWALLocated).Return(int64(333)).Build()
+	defer mockWALLocated.UnPatch()
+
+	dist.ChannelDistManager.Update(339,
+		newTestChannel(collectionID, "channel1", 339),
+		newTestChannel(collectionID, "channel2", 339),
+	)
+
+	segmentPlans, channelPlans := channelBalancer.BalanceReplica(ctx, replica)
 	require.Empty(t, segmentPlans)
 	require.NotEmpty(t, channelPlans)
 	for _, plan := range channelPlans {

@@ -25,6 +25,8 @@ package packed
 import "C"
 
 import (
+	"math"
+	"strconv"
 	"strings"
 	"unsafe"
 
@@ -53,6 +55,7 @@ type TextColumnConfig struct {
 // (version, retry) live in CommitManifestUpdates.
 type SegmentWriterConfig struct {
 	SegmentPath        string
+	BufferSize         int64
 	TextColumns        []TextColumnConfig
 	ColumnGroups       []storagecommon.ColumnGroup
 	WriterFormat       string
@@ -117,6 +120,13 @@ func NewFFISegmentWriter(
 	}, nil
 }
 
+// SetWriterBufferSize encodes the native INT32 writer property.
+func SetWriterBufferSize(properties map[string]string, size int64) {
+	if size > 0 {
+		properties[PropertyWriterBufferSize] = strconv.FormatInt(min(size, math.MaxInt32), 10)
+	}
+}
+
 func segmentWriterProperties(schema *arrow.Schema, config *SegmentWriterConfig) map[string]string {
 	extra := map[string]string{
 		PropertyWriterFormat: "parquet",
@@ -125,6 +135,7 @@ func segmentWriterProperties(schema *arrow.Schema, config *SegmentWriterConfig) 
 		extra[PropertyWriterPolicy] = "single"
 		return extra
 	}
+	SetWriterBufferSize(extra, config.BufferSize)
 	if config.WriterFormat != "" {
 		extra[PropertyWriterFormat] = config.WriterFormat
 	}
@@ -189,7 +200,7 @@ type SegmentOutput struct {
 // RowsWritten returns the number of rows the segment writer reported.
 func (f *SegmentOutput) RowsWritten() int64 { return f.rowsWritten }
 
-// Destroy releases the C output (LOB file strings + array). Safe to call
+// Destroy releases the column groups and LOB metadata. Safe to call
 // multiple times — the nil column_groups pointer left behind serves as
 // the already-released marker.
 func (f *SegmentOutput) Destroy() {
@@ -197,6 +208,7 @@ func (f *SegmentOutput) Destroy() {
 		return
 	}
 	C.loon_segment_write_output_free(&f.cOutput)
+	C.loon_column_groups_destroy(f.cOutput.column_groups)
 	f.cOutput.column_groups = nil
 	f.cOutput.lob_files = nil
 	f.cOutput.num_lob_files = 0

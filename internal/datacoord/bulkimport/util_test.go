@@ -68,7 +68,6 @@ func TestCalculateTaskSlotSnapshotBudgets(t *testing.T) {
 	paramtable.Init()
 	params := paramtable.Get()
 	for item, value := range map[*paramtable.ParamItem]string{
-		&params.DataNodeCfg.ImportBaseBufferSize:      "16777216",
 		&params.DataNodeCfg.ImportDeleteBufferSize:    "134217728",
 		&params.DataCoordCfg.ImportMemoryLimitPerSlot: "167772160",
 		&params.DataCoordCfg.ImportFileNumPerSlot:     "4",
@@ -84,8 +83,8 @@ func TestCalculateTaskSlotSnapshotBudgets(t *testing.T) {
 		preSlots, importSlots       int
 	}{
 		{"empty", 0, 0, 1, 1, false, false, 1, 1},
-		{"ordinary_cpu", 0, 8, 2, 3, false, false, 2, 2},
-		{"ordinary_memory", 0, 1, 20, 1, false, false, 1, 2},
+		{"ordinary_cpu", 0, 8, 2, 3, false, false, 2, max(2, int(importV2Slot(0, 0)))},
+		{"ordinary_memory", 0, 1, 20, 1, false, false, 1, int(importV2Slot(0, 0))},
 		{"legacy_l0", 0, 8, 20, 3, false, true, 2, 2},
 		{"no_shared_l0", 1, 3, 2, 3, false, false, 3, 5},
 		{"external_only", 2, 3, 2, 3, false, false, 3, 5},
@@ -120,6 +119,10 @@ func TestCalculateTaskSlotSnapshotBudgets(t *testing.T) {
 			pre.Task.Store(&datapb.PreImportTask{JobID: 1, FileStats: files})
 			imp := &Task{ImportMeta: mt}
 			imp.Task.Store(&datapb.ImportTaskV2{JobID: 1, FileStats: files})
+			if tc.version != 0 {
+				tc.preSlots = int(meta.CeilDiv(pre.GetTaskResource().Memory, 160<<20))
+				tc.importSlots = int(meta.CeilDiv(imp.GetTaskResource().Memory, 160<<20))
+			}
 			require.EqualValues(t, tc.preSlots, pre.GetTaskSlot())
 			require.EqualValues(t, tc.importSlots, imp.GetTaskSlot())
 		})
@@ -159,9 +162,12 @@ func TestImportUtil_NewPreImportTasks(t *testing.T) {
 		id := rand.Int63()
 		return id, id + n, nil
 	})
-	tasks, err := NewPreImportTasks(fileGroups, job, alloc, nil)
+	tasks, err := NewPreImportTasks(fileGroups, job, alloc, nil, 128<<20)
 	assert.NoError(t, err)
 	assert.Equal(t, 2, len(tasks))
+	for _, task := range tasks {
+		require.EqualValues(t, 128<<20, task.(*PreImportTask).Task.Load().GetSegmentTargetBytes())
+	}
 }
 
 func TestImportUtil_RegroupImportFiles(t *testing.T) {
@@ -778,7 +784,10 @@ func TestImportUtil_AssembleRangeGuard(t *testing.T) {
 				assert.Nil(t, req)
 				assert.True(t, errors.Is(err, importid.ErrIDRangeTooSmall),
 					"the sentinel must survive so the scheduler fails the job instead of retrying")
-				assert.ErrorIs(t, err, merr.ErrImportSysFailed)
+				assert.True(t, errors.Is(err, merr.ErrImportSysFailed))
+				assert.True(t, merr.IsMilvusError(err))
+				assert.Equal(t, merr.Code(merr.ErrImportSysFailed), merr.Code(err))
+				assert.False(t, merr.IsRetryableErr(err))
 				assert.Contains(t, err.Error(),
 					fmt.Sprintf("%d rows, %d ids reserved", tc.rows, tc.end-tc.begin))
 				return
@@ -791,6 +800,71 @@ func TestImportUtil_AssembleRangeGuard(t *testing.T) {
 			}
 			assert.Equal(t, tc.begin, req.GetFiles()[0].GetIdRange().GetBegin())
 			assert.Equal(t, tc.end, req.GetFiles()[0].GetIdRange().GetEnd())
+		})
+	}
+}
+
+func TestAssembleImportRequestAllocErrorClassification(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		dataTs        uint64
+		fileRange     *commonpb.IDRange
+		tsErr         error
+		allocNErr     error
+		wantRetryable bool
+		wantErrIs     []error
+	}{
+		{name: "transient AllocTimestamp", tsErr: errors.New("tso rpc failed"), wantRetryable: true, wantErrIs: []error{merr.ErrServiceUnavailable}},
+		{name: "AllocTimestamp canceled", tsErr: merr.Wrap(context.Canceled, "tso canceled"), wantErrIs: []error{context.Canceled}},
+		{name: "AllocTimestamp deadline", tsErr: merr.Wrap(context.DeadlineExceeded, "tso timed out"), wantErrIs: []error{context.DeadlineExceeded}},
+		{name: "ErrServiceInternal from AllocTimestamp", tsErr: merr.WrapErrServiceInternalMsg("tso invariant failed"), wantErrIs: []error{merr.ErrServiceInternal}},
+		{name: "ErrParameterInvalid from AllocTimestamp", tsErr: merr.WrapErrParameterInvalidMsg("invalid timestamp count"), wantErrIs: []error{merr.ErrParameterInvalid}},
+		{name: "ErrImportSysFailed from AllocTimestamp", tsErr: merr.Wrap(merr.ErrImportSysFailed, "timestamp allocation failed"), wantErrIs: []error{merr.ErrImportSysFailed}},
+		{name: "retryable merr from AllocTimestamp", tsErr: merr.Wrap(merr.ErrServiceNotReady, "tso not ready"), wantRetryable: true, wantErrIs: []error{merr.ErrServiceNotReady}},
+		{name: "transient AllocN", dataTs: 1000, allocNErr: errors.New("alloc id rpc failed"), wantRetryable: true, wantErrIs: []error{merr.ErrServiceUnavailable}},
+		{name: "AllocN canceled", dataTs: 1000, allocNErr: merr.Wrap(context.Canceled, "alloc id canceled"), wantErrIs: []error{context.Canceled}},
+		{name: "AllocN deadline", dataTs: 1000, allocNErr: merr.Wrap(context.DeadlineExceeded, "alloc id timed out"), wantErrIs: []error{context.DeadlineExceeded}},
+		{name: "ErrServiceInternal from AllocN", dataTs: 1000, allocNErr: merr.WrapErrServiceInternalMsg("alloc id invariant failed"), wantErrIs: []error{merr.ErrServiceInternal}},
+		{name: "ErrParameterInvalid from AllocN", dataTs: 1000, allocNErr: merr.WrapErrParameterInvalidMsg("too large to allocate IDs"), wantErrIs: []error{merr.ErrParameterInvalid}},
+		{name: "ErrImportSysFailed from AllocN", dataTs: 1000, allocNErr: merr.Wrap(merr.ErrImportSysFailed, "ID allocation failed"), wantErrIs: []error{merr.ErrImportSysFailed}},
+		{name: "retryable merr from AllocN", dataTs: 1000, allocNErr: merr.Wrap(merr.ErrServiceNotReady, "allocator not ready"), wantRetryable: true, wantErrIs: []error{merr.ErrServiceNotReady}},
+		{name: "ErrIDRangeTooSmall", dataTs: 1000, fileRange: &commonpb.IDRange{Begin: 100, End: 105}, wantErrIs: []error{merr.ErrImportSysFailed, importid.ErrIDRangeTooSmall}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			file := &internalpb.ImportFile{Id: 41, Paths: []string{"input.parquet"}, IdRange: tc.fileRange}
+			job := &Job{ImportJob: &datapb.ImportJob{
+				JobID: 11, CollectionID: 23, Version: internalpb.ImportVersion_ImportVersionV2,
+				State: internalpb.ImportJobState_Importing, DataTs: tc.dataTs, Files: []*internalpb.ImportFile{file},
+			}}
+			task := &Task{}
+			task.Task.Store(&datapb.ImportTaskV2{
+				JobID: 11, TaskID: 32, CollectionID: 23,
+				FileStats: []*datapb.ImportFileStats{{ImportFile: file, TotalRows: 10}},
+			})
+			alloc := allocator.NewMockAllocator(t)
+			if tc.tsErr != nil {
+				alloc.EXPECT().AllocTimestamp(mock.Anything).Return(uint64(0), tc.tsErr).Once()
+			}
+			if tc.allocNErr != nil {
+				alloc.EXPECT().AllocN(mock.Anything).Return(int64(0), int64(0), tc.allocNErr).Once()
+			}
+			req, err := AssembleImportRequest(task, job, nil, alloc)
+			require.Error(t, err)
+			require.Nil(t, req)
+			require.Equal(t, merr.Code(tc.wantErrIs[0]), merr.Code(err))
+			require.Equal(t, tc.wantRetryable, merr.IsRetryableErr(err))
+			if tc.tsErr != nil {
+				require.True(t, errors.Is(err, tc.tsErr))
+				require.Contains(t, err.Error(), "allocate import timestamp")
+			} else {
+				if tc.allocNErr != nil {
+					require.True(t, errors.Is(err, tc.allocNErr))
+				}
+				require.Contains(t, err.Error(), "reserve import log IDs")
+			}
+			for _, target := range tc.wantErrIs {
+				require.True(t, errors.Is(err, target), "expected %v in %v", target, err)
+			}
 		})
 	}
 }
@@ -1183,4 +1257,109 @@ func TestGetV3TaskProgressesFromReshardHashedRows(t *testing.T) {
 	// per-file detail; an in-progress one has none.
 	assert.Equal(t, "2026-01-02T03:04:05Z07:00", byName["[b.parquet]"].GetCompleteTime())
 	assert.Empty(t, byName["[a.parquet]"].GetCompleteTime())
+}
+
+func TestImportUtil_CheckImportV3DiskQuota(t *testing.T) {
+	paramtable.Init()
+	ctx := t.Context()
+	mt, err := meta.NewMemoryMeta(t)
+	assert.NoError(t, err)
+
+	otherJob := &Job{
+		ImportJob: &datapb.ImportJob{
+			JobID:             1,
+			CollectionID:      200,
+			RequestedDiskSize: 2000 * 1024 * 1024,
+		},
+	}
+	sameColJob := &Job{
+		ImportJob: &datapb.ImportJob{
+			JobID:             2,
+			CollectionID:      100,
+			RequestedDiskSize: 1000 * 1024 * 1024,
+		},
+	}
+	job := &Job{
+		ImportJob: &datapb.ImportJob{
+			JobID:        3,
+			CollectionID: 100,
+		},
+	}
+
+	assert.NoError(t, mt.AddSegment(ctx, &meta.SegmentInfo{
+		SegmentInfo: &datapb.SegmentInfo{
+			ID: 10, CollectionID: 100, State: commonpb.SegmentState_Flushed,
+			Stats: &datapb.Statistics{InsertBinlogSize: 2500 * 1024 * 1024},
+		},
+	}))
+	assert.NoError(t, mt.AddSegment(ctx, &meta.SegmentInfo{
+		SegmentInfo: &datapb.SegmentInfo{
+			ID: 11, CollectionID: 200, State: commonpb.SegmentState_Flushed,
+			Stats: &datapb.Statistics{InsertBinlogSize: 1500 * 1024 * 1024},
+		},
+	}))
+
+	const fragmentBytes = int64(2000 * 1024 * 1024)
+
+	defer Params.Reset(Params.QuotaConfig.DiskProtectionEnabled.Key)
+	defer Params.Reset(Params.QuotaConfig.DiskQuota.Key)
+	defer Params.Reset(Params.QuotaConfig.DiskQuotaPerCollection.Key)
+
+	// Disk protection disabled -> returns 0 without querying importMeta.
+	Params.Save(Params.QuotaConfig.DiskProtectionEnabled.Key, "false")
+	reserved, err := CheckImportV3DiskQuota(ctx, job, mt, NewMockImportMeta(t), fragmentBytes)
+	assert.NoError(t, err)
+	assert.Zero(t, reserved)
+
+	// SkipDiskQuotaCheck option -> returns 0 without querying importMeta.
+	Params.Save(Params.QuotaConfig.DiskProtectionEnabled.Key, "true")
+	job.Options = []*commonpb.KeyValuePair{
+		{Key: importutilv2.BackupFlag, Value: "true"},
+		{Key: importutilv2.SkipDQC, Value: "true"},
+	}
+	reserved, err = CheckImportV3DiskQuota(ctx, job, mt, NewMockImportMeta(t), fragmentBytes)
+	assert.NoError(t, err)
+	assert.Zero(t, reserved)
+
+	// Unlimited quotas (default -1) -> short-circuits without querying importMeta or meta,
+	// while still returning fragmentBytes to record RequestedDiskSize.
+	job.Options = nil
+	Params.Save(Params.QuotaConfig.DiskQuota.Key, "-1")
+	Params.Save(Params.QuotaConfig.DiskQuotaPerCollection.Key, "-1")
+	reserved, err = CheckImportV3DiskQuota(ctx, job, mt, NewMockImportMeta(t), fragmentBytes)
+	assert.NoError(t, err)
+	assert.Equal(t, fragmentBytes, reserved)
+
+	importMeta := NewMockImportMeta(t)
+	importMeta.EXPECT().GetJobBy(mock.Anything, mock.Anything).Return([]ImportJob{otherJob, sameColJob, job})
+
+	// Total usage = 4000MB, total requested = 3000MB, request = 2000MB -> 9000MB.
+	// Col 100 usage = 2500MB, col 100 requested = 1000MB, request = 2000MB -> 5500MB.
+	Params.Save(Params.QuotaConfig.DiskQuota.Key, "10000")
+	Params.Save(Params.QuotaConfig.DiskQuotaPerCollection.Key, "6000")
+	reserved, err = CheckImportV3DiskQuota(ctx, job, mt, importMeta, fragmentBytes)
+	assert.NoError(t, err)
+	assert.Equal(t, fragmentBytes, reserved)
+
+	// Global quota exceeded (8500MB < 9000MB).
+	Params.Save(Params.QuotaConfig.DiskQuota.Key, "8500")
+	_, err = CheckImportV3DiskQuota(ctx, job, mt, importMeta, fragmentBytes)
+	assert.True(t, errors.Is(err, merr.ErrServiceQuotaExceeded))
+
+	// Global quota sufficient, per-collection quota exceeded (5000MB < 5500MB).
+	Params.Save(Params.QuotaConfig.DiskQuota.Key, "10000")
+	Params.Save(Params.QuotaConfig.DiskQuotaPerCollection.Key, "5000")
+	_, err = CheckImportV3DiskQuota(ctx, job, mt, importMeta, fragmentBytes)
+	assert.True(t, errors.Is(err, merr.ErrServiceQuotaExceeded))
+
+	// Per-collection quota only (global quota unlimited).
+	Params.Save(Params.QuotaConfig.DiskQuota.Key, "-1")
+	Params.Save(Params.QuotaConfig.DiskQuotaPerCollection.Key, "6000")
+	reserved, err = CheckImportV3DiskQuota(ctx, job, mt, importMeta, fragmentBytes)
+	assert.NoError(t, err)
+	assert.Equal(t, fragmentBytes, reserved)
+
+	Params.Save(Params.QuotaConfig.DiskQuotaPerCollection.Key, "5000")
+	_, err = CheckImportV3DiskQuota(ctx, job, mt, importMeta, fragmentBytes)
+	assert.True(t, errors.Is(err, merr.ErrServiceQuotaExceeded))
 }

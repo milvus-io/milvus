@@ -40,6 +40,7 @@
 #include "boost/iterator/iterator_facade.hpp"
 #include "cachinglayer/CacheSlot.h"
 #include "common/Array.h"
+#include "common/ArrayTextValues.h"
 #include "common/StructElementOffsets.h"
 #include "common/ArrowDataWrapper.h"
 #include "common/Channel.h"
@@ -83,7 +84,7 @@
 #include "segcore/Utils.h"
 #include "segcore/memory_planner.h"
 #include "storage/KeyRetriever.h"
-#include "storage/PluginLoader.h"
+#include "storage/LoadSequence.h"
 #include "storage/ThreadPool.h"
 #include "storage/ThreadPools.h"
 #include "storage/Types.h"
@@ -100,6 +101,8 @@
 namespace milvus::segcore {
 
 namespace {
+
+thread_local std::function<void()> before_raw_chunk_check_hook;
 
 // Call only after selecting raw storage: index APIs must keep logical IDs even
 // if an interim index takes over between NULL filtering and vector retrieval.
@@ -512,6 +515,28 @@ SegmentGrowingImpl::mask_with_delete(BitsetTypeView& bitset,
 }
 
 void
+SegmentGrowingImpl::SetBeforeRawChunkCheckHookForTest(
+    std::function<void()> hook) {
+    before_raw_chunk_check_hook = std::move(hook);
+}
+
+bool
+SegmentGrowingImpl::HasRawData(int64_t field_id) const {
+    const FieldId field(field_id);
+    if (!indexing_record_.is_in(field) || indexing_record_.HasRawData(field)) {
+        return true;
+    }
+
+    if (before_raw_chunk_check_hook) {
+        before_raw_chunk_check_hook();
+    }
+    // The worker publishes the index before reclaiming the raw generation.
+    // An empty column can mean the handoff raced the first index check.
+    return insert_record_.get_data_base(field)->num_chunk() > 0 ||
+           indexing_record_.HasRawData(field);
+}
+
+void
 SegmentGrowingImpl::try_remove_chunks(FieldId fieldId, const Schema& schema) {
     //remove the chunk data to reduce memory consumption
     auto& field_meta = schema.operator[](fieldId);
@@ -520,14 +545,7 @@ SegmentGrowingImpl::try_remove_chunks(FieldId fieldId, const Schema& schema) {
         if (indexing_record_.HasRawData(fieldId)) {
             auto vec_data_base = insert_record_.get_data_base(fieldId);
             if (vec_data_base && vec_data_base->num_chunk() > 0) {
-                // No lock, and no try_lock: clear() swaps the container's
-                // internal chunk collection under the container's own mutex,
-                // and every reader holds a ChunkSnapshot pinning the
-                // generation it is walking. Reclamation therefore always
-                // proceeds -- the previous try_lock made it fail under query
-                // load and only retry on the next insert, so a segment that
-                // stopped taking writes never got its memory back.
-                vec_data_base->clear();
+                vec_data_base->ReclaimRawChunks();
             }
         }
     }
@@ -716,9 +734,12 @@ SegmentGrowingImpl::EstimateSegmentResourceUsage(const Schema& schema) const {
     }
 
     // 4b. TEXT LOB spillover disk usage
-    for (const auto& [field_id, spillover] : text_lob_spillovers_) {
-        if (spillover) {
-            disk_bytes += static_cast<int64_t>(spillover->GetDiskUsage());
+    {
+        std::shared_lock lock(text_lob_mutex_);
+        for (const auto& [field_id, spillover] : text_lob_spillovers_) {
+            if (spillover) {
+                disk_bytes += static_cast<int64_t>(spillover->GetDiskUsage());
+            }
         }
     }
 
@@ -951,40 +972,51 @@ SegmentGrowingImpl::Insert(int64_t reserved_offset,
         // later batches directly. Do not repopulate chunks reclaimed by
         // try_remove_chunks. Scalar indexes do not take over raw-data
         // ownership from ConcurrentVector.
-        const bool index_owns_raw_data =
-            IsVectorDataType(field_meta.get_data_type()) &&
-            indexing_record_.HasRawData(field_id);
-        if (!index_owns_raw_data) {
-            if (field_meta.get_data_type() == DataType::TEXT) {
-                auto spillover = GetTextLobSpillover(field_id);
-                AssertInfo(spillover != nullptr,
-                           "TEXT field must have spillover");
-                const auto& field_data =
-                    insert_record_proto->fields_data(data_offset);
-                const auto& string_data = field_data.scalars().string_data();
+        // HasRawData transitions monotonically false -> true once the async
+        // build publishes, so already-owned vector fields can skip acquiring
+        // raw_chunk_mutex_ entirely.
+        if (!(IsVectorDataType(field_meta.get_data_type()) &&
+              indexing_record_.HasRawData(field_id))) {
+            auto raw_write = field_meta.is_vector()
+                                 ? insert_record_.get_data_base(field_id)
+                                       ->LockRawChunkWrite()
+                                 : std::shared_lock<std::shared_mutex>{};
+            const bool index_owns_raw_data =
+                IsVectorDataType(field_meta.get_data_type()) &&
+                indexing_record_.HasRawData(field_id);
+            if (!index_owns_raw_data) {
+                if (field_meta.get_data_type() == DataType::TEXT) {
+                    auto spillover = GetTextLobSpillover(field_id);
+                    AssertInfo(spillover != nullptr,
+                               "TEXT field must have spillover");
+                    const auto& field_data =
+                        insert_record_proto->fields_data(data_offset);
+                    const auto& string_data =
+                        field_data.scalars().string_data();
 
-                std::vector<std::string> ref_strings(num_rows);
-                for (int64_t i = 0; i < num_rows; i++) {
-                    const auto& text = string_data.data(i);
-                    ref_strings[i] = spillover->WriteAndEncode(text);
+                    std::vector<std::string> ref_strings(num_rows);
+                    for (int64_t i = 0; i < num_rows; i++) {
+                        const auto& text = string_data.data(i);
+                        ref_strings[i] = spillover->WriteAndEncode(text);
+                    }
+
+                    auto* vec_base = insert_record_.get_data_base(field_id);
+                    auto* string_vec =
+                        dynamic_cast<ConcurrentVector<std::string>*>(vec_base);
+                    AssertInfo(
+                        string_vec != nullptr,
+                        "TEXT field must use ConcurrentVector<std::string>");
+                    string_vec->set_data_raw(
+                        reserved_offset, ref_strings.data(), num_rows);
+                } else {
+                    insert_record_.get_data_base(field_id)->set_data_raw(
+                        reserved_offset,
+                        num_rows,
+                        &insert_record_proto->fields_data(data_offset),
+                        field_meta);
                 }
-
-                auto* vec_base = insert_record_.get_data_base(field_id);
-                auto* string_vec =
-                    dynamic_cast<ConcurrentVector<std::string>*>(vec_base);
-                AssertInfo(string_vec != nullptr,
-                           "TEXT field must use ConcurrentVector<std::string>");
-                string_vec->set_data_raw(
-                    reserved_offset, ref_strings.data(), num_rows);
-            } else {
-                insert_record_.get_data_base(field_id)->set_data_raw(
-                    reserved_offset,
-                    num_rows,
-                    &insert_record_proto->fields_data(data_offset),
-                    field_meta);
             }
         }
-
         //insert vector data into index
         if (segcore_config_.get_enable_interim_segment_index()) {
             indexing_record_.AppendingIndex(
@@ -1018,8 +1050,14 @@ SegmentGrowingImpl::Insert(int64_t reserved_offset,
                 reserved_offset, array_lengths.data(), num_rows);
         }
 
-        // index text.
-        if (field_meta.enable_match()) {
+        // The array writer reads the stored column so inserts and binlog
+        // loads use the same element order and validity.
+        if (field_meta.uses_element_text_domain() &&
+            field_meta.enable_match()) {
+            auto pinned = GetTextIndex(nullptr, field_id);
+            AppendArrayTextRows(
+                *pinned.get(), field_meta, reserved_offset, num_rows);
+        } else if (field_meta.enable_match()) {
             // TODO: iterate texts and call `AddText` instead of `AddTexts`. This may cost much more memory.
             std::vector<std::string> texts(
                 insert_record_proto->fields_data(data_offset)
@@ -1090,20 +1128,26 @@ SegmentGrowingImpl::Insert(int64_t reserved_offset,
 void
 SegmentGrowingImpl::LoadFieldData(const LoadFieldDataInfo& infos,
                                   milvus::OpContext* op_ctx) {
-    // Note: op_ctx is currently unused in growing segments but kept for interface consistency
-    (void)op_ctx;
+    CheckCancellation(op_ctx, id_, "SegmentGrowingImpl::LoadFieldData()");
+    storage::ScopedLoadSequence load_sequence(
+        op_ctx, nullptr, infos.load_priority);
+    milvus::OpContext fallback_ctx;
+    op_ctx = op_ctx ? op_ctx : &fallback_ctx;
     switch (infos.storage_version) {
         case STORAGE_V2:
-            load_column_group_data_internal(infos);
+            load_column_group_data_internal(infos, op_ctx);
             break;
         default:
-            load_field_data_internal(infos);
+            load_field_data_internal(infos, op_ctx);
             break;
     }
 }
 
 void
-SegmentGrowingImpl::load_field_data_internal(const LoadFieldDataInfo& infos) {
+SegmentGrowingImpl::load_field_data_internal(const LoadFieldDataInfo& infos,
+                                             milvus::OpContext* op_ctx) {
+    CheckCancellation(
+        op_ctx, id_, "SegmentGrowingImpl::load_field_data_internal()");
     AssertInfo(infos.field_infos.find(TimestampFieldID.get()) !=
                    infos.field_infos.end(),
                "timestamps field data should be included");
@@ -1119,9 +1163,17 @@ SegmentGrowingImpl::load_field_data_internal(const LoadFieldDataInfo& infos) {
                "primary field data should be included");
 
     size_t num_rows = storage::GetNumRowsForLoadInfo(infos);
+    auto& pool = ThreadPools::GetThreadPool(ThreadPoolPriority::MIDDLE);
+    storage::ScopedLoadSequence group(nullptr, &pool);
     auto reserved_offset = PreInsert(num_rows);
+    const auto cancel_token =
+        op_ctx ? op_ctx->cancellation_token : folly::CancellationToken{};
     for (auto& [id, info] : infos.field_infos) {
         auto field_id = FieldId(id);
+        CheckCancellation(op_ctx,
+                          id_,
+                          field_id.get(),
+                          "SegmentGrowingImpl::load_field_data_internal()");
 
         // Skip fields that have been dropped from schema (except system fields)
         if (!SystemProperty::Instance().IsSystem(field_id) &&
@@ -1147,8 +1199,6 @@ SegmentGrowingImpl::load_field_data_internal(const LoadFieldDataInfo& infos) {
         storage::SortByPath(insert_files);
 
         auto channel = std::make_shared<FieldDataChannel>();
-        auto& pool =
-            ThreadPools::GetThreadPool(milvus::ThreadPoolPriority::MIDDLE);
 
         int total = 0;
         for (int num : info.entries_nums) {
@@ -1197,16 +1247,32 @@ SegmentGrowingImpl::load_field_data_internal(const LoadFieldDataInfo& infos) {
                 array_type = field_meta.get_array_type_schema();
             }
         }
-        auto load_future = pool.Submit(LoadFieldDatasFromRemote,
-                                       insert_files,
-                                       channel,
-                                       infos.load_priority,
-                                       std::move(array_type));
+        auto load_future = SubmitChannelProducer(
+            pool,
+            channel,
+            [files = std::move(insert_files),
+             channel,
+             priority = infos.load_priority,
+             array_type = std::move(array_type),
+             cancel_token]() mutable {
+                LoadFieldDatasFromRemote(files,
+                                         channel,
+                                         priority,
+                                         std::move(array_type),
+                                         cancel_token);
+            });
+        auto drain_load =
+            folly::makeGuard([&]() { storage::DrainFuture(load_future); });
 
         LOG_INFO("segment {} submits load field {} task to thread pool",
                  this->get_segment_id(),
                  field_id.get());
         auto field_data = storage::CollectFieldDataChannel(channel);
+        load_future.get();
+        CheckCancellation(op_ctx,
+                          id_,
+                          field_id.get(),
+                          "SegmentGrowingImpl::load_field_data_internal()");
         load_field_data_common(
             field_id, reserved_offset, field_data, primary_field_id, num_rows);
         // Build geometry cache for GEOMETRY fields, matching both storage-v2
@@ -1229,6 +1295,8 @@ SegmentGrowingImpl::load_field_data_internal(const LoadFieldDataInfo& infos) {
         }
     }
 
+    CheckCancellation(
+        op_ctx, id_, "SegmentGrowingImpl::load_field_data_internal()");
     // step 5: update small indexes
     insert_record_.ack_responder_.AddSegment(reserved_offset,
                                              reserved_offset + num_rows);
@@ -1273,12 +1341,19 @@ SegmentGrowingImpl::load_field_data_common(
     // Keep the load path aligned with Insert: once a vector interim index owns
     // raw data, append the loaded batch to the index without rebuilding raw
     // chunks. Scalar indexes do not take over raw-data ownership.
-    const bool index_owns_raw_data =
-        IsVectorDataType(field_meta.get_data_type()) &&
-        indexing_record_.HasRawData(field_id);
-    if (!index_owns_raw_data) {
-        insert_record_.get_data_base(field_id)->set_data_raw(reserved_offset,
-                                                             field_data);
+    if (!(IsVectorDataType(field_meta.get_data_type()) &&
+          indexing_record_.HasRawData(field_id))) {
+        auto raw_write =
+            field_meta.is_vector()
+                ? insert_record_.get_data_base(field_id)->LockRawChunkWrite()
+                : std::shared_lock<std::shared_mutex>{};
+        const bool index_owns_raw_data =
+            IsVectorDataType(field_meta.get_data_type()) &&
+            indexing_record_.HasRawData(field_id);
+        if (!index_owns_raw_data) {
+            insert_record_.get_data_base(field_id)->set_data_raw(
+                reserved_offset, field_data);
+        }
     }
     if (segcore_config_.get_enable_interim_segment_index()) {
         auto offset = reserved_offset;
@@ -1310,8 +1385,13 @@ SegmentGrowingImpl::load_field_data_common(
         } else {
             auto pinned = GetTextIndex(nullptr, field_id);
             auto index = pinned.get();
-            index->BuildIndexFromFieldData(field_data,
-                                           field_meta.is_nullable());
+            if (field_meta.uses_element_text_domain()) {
+                AppendArrayTextRows(
+                    *index, field_meta, reserved_offset, num_rows);
+            } else {
+                index->BuildIndexFromFieldData(field_data,
+                                               field_meta.is_nullable());
+            }
             index->Commit();
             // Reload reader so that the index can be read immediately
             index->Reload();
@@ -1352,7 +1432,9 @@ SegmentGrowingImpl::load_field_data_common(
 
 void
 SegmentGrowingImpl::load_column_group_data_internal(
-    const LoadFieldDataInfo& infos) {
+    const LoadFieldDataInfo& infos, milvus::OpContext* op_ctx) {
+    CheckCancellation(
+        op_ctx, id_, "SegmentGrowingImpl::load_column_group_data_internal()");
     auto schema = get_schema_snapshot();
     AssertInfo(!LoadInfoHasTextField(infos, *schema),
                "TEXT growing segment cannot be loaded from StorageV2 column "
@@ -1362,6 +1444,8 @@ SegmentGrowingImpl::load_column_group_data_internal(
         schema->get_primary_field_id().value_or(FieldId(-1));
 
     size_t num_rows = storage::GetNumRowsForLoadInfo(infos);
+    auto& pool = ThreadPools::GetThreadPool(ThreadPoolPriority::MIDDLE);
+    storage::ScopedLoadSequence group(nullptr, &pool);
     auto reserved_offset = PreInsert(num_rows);
     text_loaded_row_count_ = num_rows;
     auto parallel_degree =
@@ -1370,6 +1454,11 @@ SegmentGrowingImpl::load_column_group_data_internal(
 
     for (auto& [id, info] : infos.field_infos) {
         auto column_group_id = FieldId(id);
+        CheckCancellation(
+            op_ctx,
+            id_,
+            column_group_id.get(),
+            "SegmentGrowingImpl::load_column_group_data_internal()");
         auto insert_files = info.insert_files;
         storage::SortByPath(insert_files);
         auto fs = milvus::segcore::GetDefaultArrowFileSystem();
@@ -1383,15 +1472,17 @@ SegmentGrowingImpl::load_column_group_data_internal(
             column_group_id.get(),
             num_rows);
 
-        auto& pool =
-            ThreadPools::GetThreadPool(milvus::ThreadPoolPriority::MIDDLE);
-
         // Get all row groups for each file
         std::vector<std::vector<int64_t>> row_group_lists;
         row_group_lists.reserve(insert_files.size());
         PreparedParquetFiles prepared_files;
         prepared_files.reserve(insert_files.size());
         for (const auto& file : insert_files) {
+            CheckCancellation(
+                op_ctx,
+                id_,
+                column_group_id.get(),
+                "SegmentGrowingImpl::load_column_group_data_internal()");
             auto result = milvus_storage::PreparedParquetFile::Open(
                 fs, file, storage::GetReaderProperties());
             if (!result.ok()) {
@@ -1413,23 +1504,19 @@ SegmentGrowingImpl::load_column_group_data_internal(
         auto strategy =
             std::make_unique<ParallelDegreeSplitStrategy>(parallel_degree);
 
-        auto load_future = pool.Submit([&]() {
-            return LoadWithStrategy(insert_files,
-                                    column_group_info.arrow_reader_channel,
-                                    DEFAULT_FIELD_MAX_MEMORY_LIMIT,
-                                    std::move(strategy),
-                                    row_group_lists,
-                                    fs,
-                                    nullptr,
-                                    infos.load_priority,
-                                    prepared_files);
-        });
-
-        LOG_INFO(
-            "[StorageV2] segment {} submits load column group {} task to "
-            "thread pool",
-            this->get_segment_id(),
-            column_group_id.get());
+        auto load_future = SubmitChannelProducer(
+            pool, column_group_info.arrow_reader_channel, [&]() {
+                return LoadWithStrategy(insert_files,
+                                        column_group_info.arrow_reader_channel,
+                                        DEFAULT_FIELD_MAX_MEMORY_LIMIT,
+                                        std::move(strategy),
+                                        row_group_lists,
+                                        fs,
+                                        nullptr,
+                                        infos.load_priority,
+                                        prepared_files,
+                                        op_ctx);
+            });
 
         // The load task captures this frame by reference and may be blocked
         // pushing into the bounded channel. If the consumer loop below
@@ -1449,10 +1536,21 @@ SegmentGrowingImpl::load_column_group_data_internal(
             storage::DrainFuture(load_future);
         });
 
+        LOG_INFO(
+            "[StorageV2] segment {} submits load column group {} task to "
+            "thread pool",
+            this->get_segment_id(),
+            column_group_id.get());
+
         std::shared_ptr<milvus::ArrowDataWrapper> r;
 
         std::unordered_map<FieldId, std::vector<FieldDataPtr>> field_data_map;
         while (column_group_info.arrow_reader_channel->pop(r)) {
+            CheckCancellation(
+                op_ctx,
+                id_,
+                column_group_id.get(),
+                "SegmentGrowingImpl::load_column_group_data_internal()");
             for (const auto& table_info : r->arrow_tables) {
                 size_t batch_num_rows = table_info.table->num_rows();
                 for (int i = 0; i < table_info.table->schema()->num_fields();
@@ -1513,6 +1611,11 @@ SegmentGrowingImpl::load_column_group_data_internal(
         drain_on_unwind.dismiss();
 
         for (auto& [field_id, field_data] : field_data_map) {
+            CheckCancellation(
+                op_ctx,
+                id_,
+                field_id.get(),
+                "SegmentGrowingImpl::load_column_group_data_internal()");
             load_field_data_common(field_id,
                                    reserved_offset,
                                    field_data,
@@ -1528,6 +1631,8 @@ SegmentGrowingImpl::load_column_group_data_internal(
         }
     }
 
+    CheckCancellation(
+        op_ctx, id_, "SegmentGrowingImpl::load_column_group_data_internal()");
     // step 5: update small indexes
     insert_record_.ack_responder_.AddSegment(reserved_offset,
                                              reserved_offset + num_rows);
@@ -1657,7 +1762,8 @@ SegmentGrowingImpl::ApplyFieldValidDataByRange(
     FieldId field_id,
     int64_t logical_offset,
     int64_t count,
-    TargetBitmapView valid_result) const {
+    TargetBitmapView valid_result,
+    const SegmentReadSnapshot*) const {
     (void)op_ctx;
     if (count == 0) {
         return;
@@ -1697,7 +1803,8 @@ SegmentGrowingImpl::ApplyFieldValidDataByOffsets(
     FieldId field_id,
     const int64_t* offsets,
     int64_t count,
-    TargetBitmapView valid_result) const {
+    TargetBitmapView valid_result,
+    const SegmentReadSnapshot*) const {
     (void)op_ctx;
     if (count == 0) {
         return;
@@ -2100,10 +2207,18 @@ SegmentGrowingImpl::bulk_subscript_text_impl(FieldId field_id,
     std::vector<milvus_storage::lob_column::EncodedRef> encoded_refs;
     std::vector<int64_t> spillover_indices;
     std::vector<std::string_view> spillover_refs;
+    // Skip NULL rows before decoding: backfilled NULL TEXT rows (from
+    // FillAbsentFields or Reopen) and NULL V3 LOB rows hold empty strings, not
+    // 16-byte TextLobRefs or remote LOB references.
+    const ThreadSafeValidDataPtr valid_data =
+        insert_record_.is_valid_data_exist(field_id)
+            ? insert_record_.get_valid_data(field_id)
+            : nullptr;
 
     for (int64_t i = 0; i < count; ++i) {
         auto offset = seg_offsets[i];
-        if (offset == INVALID_SEG_OFFSET) {
+        if (offset == INVALID_SEG_OFFSET ||
+            (valid_data != nullptr && !valid_data->is_valid(offset))) {
             set_output(i, std::string());
             continue;
         }
@@ -2823,7 +2938,8 @@ SegmentGrowingImpl::bulk_subscript(milvus::OpContext* op_ctx,
 void
 SegmentGrowingImpl::search_ids(BitsetType& bitset,
                                const IdArray& id_array,
-                               milvus::OpContext* /*op_ctx*/) const {
+                               milvus::OpContext* /*op_ctx*/,
+                               const SegmentReadSnapshot*) const {
     auto schema = get_schema_snapshot();
     auto field_id = schema->get_primary_field_id().value_or(FieldId(-1));
     AssertInfo(field_id.get() != -1, "Primary key is -1");
@@ -2961,6 +3077,56 @@ SegmentGrowingImpl::BuildTextIndexFromTextLobRefs(
 }
 
 void
+SegmentGrowingImpl::AppendArrayTextRows(index::TextMatchIndex& index,
+                                        const FieldMeta& field,
+                                        int64_t begin,
+                                        int64_t count,
+                                        bool rebuilding) {
+    const auto id = field.get_id();
+    std::lock_guard lock(array_text_mutex_);
+    if (rebuilding) {
+        // A schema backfill may be retried with a fresh, unpublished writer.
+        array_text_progress_.erase(id);
+    }
+    if (count == 0) {
+        return;
+    }
+    auto& progress = array_text_progress_[id];
+    // PreInsert reserves row ranges that can finish out of order. A row's
+    // first element ID is known only once all preceding rows are available.
+    progress.ready_rows.AddSegment(begin, begin + count);
+    const auto end = progress.ready_rows.GetAck();
+    const auto append = [&](const auto* column) {
+        ArrayTextValues docs;
+        while (progress.next_row < end) {
+            const auto row = progress.next_row;
+            const auto n =
+                std::min<int64_t>(end - row, kTextLobIndexBuildBatchSize);
+            docs.Clear();
+            for (int64_t i = row; i < row + n; ++i) {
+                if (!field.is_nullable() ||
+                    insert_record_.get_valid_data(id)->is_valid(i)) {
+                    docs.Append(column->view_element(i));
+                }
+            }
+            if (!docs.values.empty()) {
+                index.AddTextsGrowing(docs.values.size(),
+                                      docs.values.data(),
+                                      docs.Validity(),
+                                      progress.next_document);
+                progress.next_document += docs.values.size();
+            }
+            progress.next_row += n;
+        }
+    };
+    if (field.is_native_list_array()) {
+        append(insert_record_.get_data<ArrayValue>(id));
+    } else {
+        append(insert_record_.get_data<Array>(id));
+    }
+}
+
+void
 SegmentGrowingImpl::CreateTextIndex(FieldId field_id,
                                     milvus::OpContext* op_ctx) {
     // Check for cancellation before starting
@@ -2968,8 +3134,13 @@ SegmentGrowingImpl::CreateTextIndex(FieldId field_id,
         op_ctx, id_, field_id.get(), "SegmentGrowingImpl::CreateTextIndex()");
 
     auto schema = get_schema_snapshot();
-    auto index = BuildTextIndexForMeta(schema->operator[](field_id));
+    const auto& field_meta = (*schema)[field_id];
+    auto index = BuildTextIndexForMeta(field_meta);
     std::unique_lock lock(mutex_);
+    if (field_meta.uses_element_text_domain()) {
+        std::lock_guard progress_lock(array_text_mutex_);
+        array_text_progress_.erase(field_id);
+    }
     text_indexes_[field_id] = std::move(index);
 }
 
@@ -2977,12 +3148,12 @@ SegmentGrowingImpl::CreateTextIndex(FieldId field_id,
 // meta is passed in because Reopen runs before the field is in schema_.
 std::unique_ptr<index::TextMatchIndex>
 SegmentGrowingImpl::BuildTextIndexForMeta(const FieldMeta& field_meta) {
-    AssertInfo(IsStringDataType(field_meta.get_data_type()),
-               "cannot create text index on non-string type");
+    AssertInfo(IsStringDataType(field_meta.get_data_type()) ||
+                   field_meta.is_array_text_field(),
+               "text index requires a string field or VarChar array");
     std::string unique_id = GetUniqueFieldId(field_meta.get_id().get());
-    // todo: make this(200) configurable.
     auto index = std::make_unique<index::TextMatchIndex>(
-        200,
+        segcore_config_.get_growing_text_commit_interval_ms(),
         unique_id.c_str(),
         "milvus_tokenizer",
         field_meta.get_analyzer_params().c_str(),
@@ -2995,35 +3166,73 @@ SegmentGrowingImpl::BuildTextIndexForMeta(const FieldMeta& field_meta) {
 }
 
 void
+SegmentGrowingImpl::BackfillAbsentTextIndex(index::TextMatchIndex& index,
+                                            const FieldMeta& field_meta,
+                                            int64_t row_count) {
+    if (field_meta.uses_element_text_domain()) {
+        AppendArrayTextRows(
+            index, field_meta, 0, row_count, /*rebuilding=*/true);
+    } else if (row_count > 0) {
+        const bool has_default = field_meta.default_value().has_value();
+        const std::string default_text =
+            has_default ? field_meta.default_value()->string_data()
+                        : std::string();
+        const auto batch_limit = std::min<int64_t>(
+            row_count, static_cast<int64_t>(kTextLobIndexBuildBatchSize));
+        std::vector<std::string> texts(batch_limit, default_text);
+        FixedVector<bool> texts_valid_data(has_default ? 0 : batch_limit,
+                                           false);
+        for (int64_t offset = 0; offset < row_count; offset += batch_limit) {
+            const auto n = std::min<int64_t>(batch_limit, row_count - offset);
+            index.AddTextsGrowing(
+                n,
+                texts.data(),
+                has_default ? nullptr : texts_valid_data.data(),
+                offset);
+        }
+    }
+    index.Commit();
+    index.Reload();
+}
+
+void
 SegmentGrowingImpl::CreateTextIndexes() {
     auto schema = get_schema_snapshot();
     for (const auto& [field_id, field_meta] : schema->get_fields()) {
-        if (IsStringDataType(field_meta.get_data_type()) &&
-            field_meta.enable_match()) {
+        if (field_meta.enable_match()) {
             CreateTextIndex(FieldId(field_id));
         }
     }
 }
 
 void
-SegmentGrowingImpl::InitializeTextLobSpillovers() {
-    // get base path from MmapManager config
-    std::string base_path;
+SegmentGrowingImpl::EnsureTextLobSpillover(FieldId field_id) {
+    std::unique_lock lock(text_lob_mutex_);
+    if (text_lob_spillovers_.find(field_id) != text_lob_spillovers_.end()) {
+        return;
+    }
 
     auto& mmap_config = storage::MmapManager::GetInstance().GetMmapConfig();
-    base_path = mmap_config.GetMmapPath();
+    std::string base_path = mmap_config.GetMmapPath();
     AssertInfo(!base_path.empty(), "Mmap path is empty");
 
+    auto spillover =
+        std::make_unique<TextLobSpillover>(id_, field_id, base_path);
+    const auto path = spillover->GetPath();
+    text_lob_spillovers_.emplace(field_id, std::move(spillover));
+    LOG_INFO("Created TEXT LOB spillover for segment {} field {} at {}",
+             id_,
+             field_id.get(),
+             path);
+}
+
+void
+SegmentGrowingImpl::InitializeTextLobSpillovers() {
     // create spillover for each TEXT field
     auto schema = get_schema_snapshot();
     for (auto& [field_id, field_meta] : schema->get_fields()) {
         if (field_meta.get_data_type() == DataType::TEXT) {
-            text_lob_spillovers_[field_id] =
-                std::make_unique<TextLobSpillover>(id_, field_id, base_path);
-            LOG_INFO("Created TEXT LOB spillover for segment {} field {} at {}",
-                     id_,
-                     field_id.get(),
-                     text_lob_spillovers_[field_id]->GetPath());
+            EnsureTextLobSpillover(field_id);
         }
     }
 }
@@ -3149,6 +3358,9 @@ SegmentGrowingImpl::Reopen(SchemaPtr sch) {
             if (sch->is_function_output(field_meta.get_id())) {
                 continue;
             }
+            if (field_meta.get_data_type() == DataType::TEXT) {
+                EnsureTextLobSpillover(field_meta.get_id());
+            }
             fill_empty_field(field_meta);
         }
 
@@ -3169,23 +3381,10 @@ SegmentGrowingImpl::Reopen(SchemaPtr sch) {
                 continue;
             }
             auto field_id = field_meta.get_id();
-            if (IsStringDataType(field_meta.get_data_type()) &&
-                field_meta.enable_match() &&
+            if (field_meta.enable_match() &&
                 text_indexes_.find(field_id) == text_indexes_.end()) {
                 auto index = BuildTextIndexForMeta(field_meta);
-                if (row_count > 0) {
-                    const bool has_default =
-                        field_meta.default_value().has_value();
-                    std::vector<std::string> texts(
-                        row_count,
-                        has_default ? field_meta.default_value()->string_data()
-                                    : std::string());
-                    FixedVector<bool> texts_valid_data(row_count, has_default);
-                    index->AddTextsGrowing(
-                        row_count, texts.data(), texts_valid_data.data(), 0);
-                }
-                index->Commit();
-                index->Reload();
+                BackfillAbsentTextIndex(*index, field_meta, row_count);
                 staged_text_indexes.emplace_back(field_id, std::move(index));
             }
         }
@@ -3269,66 +3468,69 @@ SegmentGrowingImpl::Reopen(
 void
 SegmentGrowingImpl::Load(milvus::tracer::TraceContext& trace_ctx,
                          milvus::OpContext* op_ctx) {
-    // Convert load_info_ (SegmentLoadInfo) to LoadFieldDataInfo
-    LoadFieldDataInfo field_data_info;
-
-    // Set storage version
-    field_data_info.storage_version = load_info_.storageversion();
-
-    // Set load priority
-    field_data_info.load_priority = load_info_.priority();
-    field_data_info.shard = load_info_.insert_channel();
-
+    CheckCancellation(op_ctx, id_, "SegmentGrowingImpl::Load()");
+    storage::ScopedLoadSequence load_sequence(
+        op_ctx, nullptr, load_info_.priority());
     auto manifest_path = load_info_.manifest_path();
     if (manifest_path != "") {
-        LoadColumnsGroups(manifest_path);
-        FillAbsentFields();
-        return;
-    }
+        LoadColumnsGroups(manifest_path, op_ctx);
+    } else {
+        // Convert load_info_ (SegmentLoadInfo) to LoadFieldDataInfo
+        LoadFieldDataInfo field_data_info;
 
-    // Convert binlog_paths to field_infos
-    for (const auto& field_binlog : load_info_.binlog_paths()) {
-        FieldBinlogInfo binlog_info;
-        binlog_info.field_id = field_binlog.fieldid();
+        // Set storage version
+        field_data_info.storage_version = load_info_.storageversion();
 
-        // Process each binlog
-        int64_t total_row_count = 0;
-        auto binlog_count = field_binlog.binlogs().size();
-        binlog_info.entries_nums.reserve(binlog_count);
-        binlog_info.insert_files.reserve(binlog_count);
-        binlog_info.memory_sizes.reserve(binlog_count);
-        for (const auto& binlog : field_binlog.binlogs()) {
-            binlog_info.entries_nums.push_back(binlog.entries_num());
-            binlog_info.insert_files.push_back(binlog.log_path());
-            binlog_info.memory_sizes.push_back(binlog.memory_size());
-            total_row_count += binlog.entries_num();
+        // Set load priority
+        field_data_info.load_priority = load_info_.priority();
+        field_data_info.shard = load_info_.insert_channel();
+
+        // Convert binlog_paths to field_infos
+        for (const auto& field_binlog : load_info_.binlog_paths()) {
+            FieldBinlogInfo binlog_info;
+            binlog_info.field_id = field_binlog.fieldid();
+
+            // Process each binlog
+            int64_t total_row_count = 0;
+            auto binlog_count = field_binlog.binlogs().size();
+            binlog_info.entries_nums.reserve(binlog_count);
+            binlog_info.insert_files.reserve(binlog_count);
+            binlog_info.memory_sizes.reserve(binlog_count);
+            for (const auto& binlog : field_binlog.binlogs()) {
+                binlog_info.entries_nums.push_back(binlog.entries_num());
+                binlog_info.insert_files.push_back(binlog.log_path());
+                binlog_info.memory_sizes.push_back(binlog.memory_size());
+                total_row_count += binlog.entries_num();
+            }
+            binlog_info.row_count = total_row_count;
+
+            // Set child field ids
+            binlog_info.child_field_ids.reserve(
+                field_binlog.child_fields().size());
+            for (const auto& child_field : field_binlog.child_fields()) {
+                binlog_info.child_field_ids.push_back(child_field);
+            }
+
+            // Add to field_infos map
+            field_data_info.field_infos[binlog_info.field_id] =
+                std::move(binlog_info);
         }
-        binlog_info.row_count = total_row_count;
 
-        // Set child field ids
-        binlog_info.child_field_ids.reserve(field_binlog.child_fields().size());
-        for (const auto& child_field : field_binlog.child_fields()) {
-            binlog_info.child_field_ids.push_back(child_field);
+        // Call LoadFieldData with the converted info
+        if (!field_data_info.field_infos.empty()) {
+            LoadFieldData(field_data_info, op_ctx);
         }
-
-        // Add to field_infos map
-        field_data_info.field_infos[binlog_info.field_id] =
-            std::move(binlog_info);
     }
 
-    // Call LoadFieldData with the converted info
-    if (!field_data_info.field_infos.empty()) {
-        LoadFieldData(field_data_info);
-    }
-
-    FillAbsentFields();
+    CheckCancellation(op_ctx, id_, "SegmentGrowingImpl::Load()");
+    FillAbsentFields(op_ctx);
 
     // Update resource tracking
     UpdateResourceTracking();
 }
 
 void
-SegmentGrowingImpl::FillAbsentFields() {
+SegmentGrowingImpl::FillAbsentFields(milvus::OpContext* op_ctx) {
     if (insert_record_.row_count() == 0) {
         return;
     }
@@ -3373,13 +3575,16 @@ SegmentGrowingImpl::FillAbsentFields() {
             std::vector<int64_t> row_ids(
                 std::min(kLengthBatchRows, rows - filled_rows));
             std::vector<int32_t> lengths(row_ids.size());
-            milvus::OpContext op_ctx;
+            milvus::OpContext offsets_ctx(
+                op_ctx ? op_ctx->cancellation_token
+                       : folly::CancellationToken{},
+                op_ctx ? std::optional(op_ctx->sequence_id) : std::nullopt);
             for (int64_t begin = filled_rows; begin < rows;
                  begin += kLengthBatchRows) {
                 const auto count = std::min(kLengthBatchRows, rows - begin);
                 std::iota(row_ids.begin(), row_ids.begin() + count, begin);
-                auto data =
-                    bulk_subscript(&op_ctx, provider, row_ids.data(), count);
+                auto data = bulk_subscript(
+                    &offsets_ctx, provider, row_ids.data(), count);
                 ExtractArrayLengths(
                     *data, (*schema)[provider], count, lengths.data());
                 offsets->Insert(begin, lengths.data(), count);
@@ -3421,14 +3626,21 @@ SegmentGrowingImpl::FillAbsentFields() {
         // so we must check data empty here
         if (insert_record_.get_data_base(field_id)->empty()) {
             fill_empty_field(field_meta);
-            EnsureStructElementOffsetsForField(
-                field_meta, insert_record_.row_count(), *schema);
+            EnsureStructElementOffsetsForField(field_meta, row_end, *schema);
+            if (field_meta.enable_match()) {
+                auto pinned = GetTextIndex(nullptr, field_id);
+                BackfillAbsentTextIndex(*pinned.get(), field_meta, row_end);
+            }
         }
     }
 }
 
 void
-SegmentGrowingImpl::LoadColumnsGroups(std::string manifest_path) {
+SegmentGrowingImpl::LoadColumnsGroups(std::string manifest_path,
+                                      milvus::OpContext* op_ctx) {
+    milvus::OpContext fallback_ctx;
+    op_ctx = op_ctx ? op_ctx : &fallback_ctx;
+    CheckCancellation(op_ctx, id_, "SegmentGrowingImpl::LoadColumnsGroups()");
     LOG_INFO(
         "Loading segment {} field data with manifest {}", id_, manifest_path);
     // size_t num_rows = storage::GetNumRowsForLoadInfo(infos);
@@ -3444,6 +3656,7 @@ SegmentGrowingImpl::LoadColumnsGroups(std::string manifest_path) {
     auto column_groups = std::make_shared<milvus_storage::api::ColumnGroups>(
         loon_manifest->columnGroups());
 
+    CheckCancellation(op_ctx, id_, "SegmentGrowingImpl::LoadColumnsGroups()");
     // Initialize LOB paths before field data is loaded so TEXT text-match
     // indexes can be built from resolved text instead of raw LOB references.
     InitTextLobPaths(manifest_path);
@@ -3454,11 +3667,7 @@ SegmentGrowingImpl::LoadColumnsGroups(std::string manifest_path) {
         {.talon_stage = milvus::storage::kTalonStageLoadOpen});
     reader_ = milvus_storage::api::Reader::create(
         column_groups, arrow_schema, nullptr, *properties);
-    if (storage::PluginLoader::GetInstance().getCipherPlugin()) {
-        reader_->set_keyretriever([](const std::string& key_metadata) {
-            return storage::KeyRetriever().GetKey(key_metadata);
-        });
-    }
+    storage::SetManifestKeyRetriever(*reader_, schema->has_encryption_zone());
 
     // A column group whose fields were all dropped from the segment schema
     // has an empty read projection; opening it violates the reader contract
@@ -3482,7 +3691,11 @@ SegmentGrowingImpl::LoadColumnsGroups(std::string manifest_path) {
     std::vector<
         std::future<std::unordered_map<FieldId, std::vector<FieldDataPtr>>>>
         load_group_futures;
+    auto futures_guard = folly::makeGuard(
+        [&load_group_futures]() { storage::DrainFutures(load_group_futures); });
     for (int64_t i = 0; i < column_groups->size(); ++i) {
+        CheckCancellation(
+            op_ctx, id_, "SegmentGrowingImpl::LoadColumnsGroups()");
         if (!group_has_live_field(i)) {
             LOG_INFO(
                 "skip loading column group {} of segment {}: all of its "
@@ -3492,8 +3705,9 @@ SegmentGrowingImpl::LoadColumnsGroups(std::string manifest_path) {
             continue;
         }
         auto future =
-            pool.Submit([this, column_groups, properties, i, num_rows] {
-                return LoadColumnGroup(column_groups, properties, i, num_rows);
+            pool.Submit([this, column_groups, properties, i, num_rows, op_ctx] {
+                return LoadColumnGroup(
+                    column_groups, properties, i, num_rows, op_ctx);
             });
         load_group_futures.emplace_back(std::move(future));
     }
@@ -3520,6 +3734,7 @@ SegmentGrowingImpl::LoadColumnsGroups(std::string manifest_path) {
         std::rethrow_exception(load_exceptions[0]);
     }
 
+    CheckCancellation(op_ctx, id_, "SegmentGrowingImpl::LoadColumnsGroups()");
     AssertInfo(primary_field_id.get() != INVALID_FIELD_ID, "Primary key is -1");
     AssertLoadedFieldRows(
         column_group_results, primary_field_id, num_rows, "primary");
@@ -3546,6 +3761,8 @@ SegmentGrowingImpl::LoadColumnsGroups(std::string manifest_path) {
     }
 
     for (auto& column_group_result : column_group_results) {
+        CheckCancellation(
+            op_ctx, id_, "SegmentGrowingImpl::LoadColumnsGroups()");
         for (auto& [field_id, field_data] : column_group_result) {
             load_field_data_common(field_id,
                                    reserved_offset,
@@ -3562,6 +3779,7 @@ SegmentGrowingImpl::LoadColumnsGroups(std::string manifest_path) {
         }
     }
 
+    CheckCancellation(op_ctx, id_, "SegmentGrowingImpl::LoadColumnsGroups()");
     insert_record_.ack_responder_.AddSegment(reserved_offset,
                                              reserved_offset + num_rows);
 }
@@ -3571,9 +3789,11 @@ SegmentGrowingImpl::LoadColumnGroup(
     const std::shared_ptr<milvus_storage::api::ColumnGroups>& column_groups,
     const std::shared_ptr<const milvus_storage::api::Properties>& properties,
     int64_t index,
-    int64_t row_limit) {
+    int64_t row_limit,
+    milvus::OpContext* op_ctx) {
     AssertInfo(index < column_groups->size(),
                "load column group index out of range");
+    CheckCancellation(op_ctx, id_, "SegmentGrowingImpl::LoadColumnGroup()");
     auto column_group = column_groups->at(index);
     LOG_INFO("Loading segment {} column group {}", id_, index);
 
@@ -3589,6 +3809,7 @@ SegmentGrowingImpl::LoadColumnGroup(
                   error.what());
     }
 
+    CheckCancellation(op_ctx, id_, "SegmentGrowingImpl::LoadColumnGroup()");
     auto chunk_reader = std::move(chunk_reader_result.ValueOrDie());
     auto schema = get_schema_snapshot();
 
@@ -3609,6 +3830,7 @@ SegmentGrowingImpl::LoadColumnGroup(
                   error.what());
     }
 
+    CheckCancellation(op_ctx, id_, "SegmentGrowingImpl::LoadColumnGroup()");
     auto chunk_rows = std::move(chunk_rows_result).ValueOrDie();
     std::vector<int64_t> row_groups_to_load;
     row_groups_to_load.reserve(chunk_rows.size());
@@ -3636,9 +3858,14 @@ SegmentGrowingImpl::LoadColumnGroup(
 
     auto part_futures = std::vector<
         std::future<std::vector<std::shared_ptr<arrow::RecordBatch>>>>();
+    auto futures_guard = folly::makeGuard(
+        [&part_futures]() { storage::DrainFutures(part_futures); });
     for (const auto& part : split_result) {
-        part_futures.emplace_back(
-            thread_pool.Submit([chunk_reader = chunk_reader.get(), part]() {
+        CheckCancellation(op_ctx, id_, "SegmentGrowingImpl::LoadColumnGroup()");
+        part_futures.emplace_back(thread_pool.Submit(
+            [chunk_reader = chunk_reader.get(), part, op_ctx, id = id_]() {
+                CheckCancellation(
+                    op_ctx, id, "SegmentGrowingImpl::LoadColumnGroup()");
                 std::vector<int64_t> chunk_ids(part.count);
                 std::iota(chunk_ids.begin(), chunk_ids.end(), part.offset);
 
@@ -3650,6 +3877,8 @@ SegmentGrowingImpl::LoadColumnGroup(
                               "get chunks failed: {}",
                               error.what());
                 }
+                CheckCancellation(
+                    op_ctx, id, "SegmentGrowingImpl::LoadColumnGroup()");
                 return result.ValueOrDie();
             }));
     }
@@ -3661,6 +3890,8 @@ SegmentGrowingImpl::LoadColumnGroup(
     int64_t loaded_rows = 0;
     storage::ProcessFuturesInOrder(part_futures, [&](auto part_result) {
         for (auto& record_batch : part_result) {
+            CheckCancellation(
+                op_ctx, id_, "SegmentGrowingImpl::LoadColumnGroup()");
             if (loaded_rows >= row_limit) {
                 break;
             }
@@ -3698,6 +3929,7 @@ SegmentGrowingImpl::LoadColumnGroup(
         }
     });
 
+    CheckCancellation(op_ctx, id_, "SegmentGrowingImpl::LoadColumnGroup()");
     LOG_INFO("Finished loading segment {} column group {}", id_, index);
     return field_data_map;
 }
@@ -3817,6 +4049,17 @@ SegmentGrowingImpl::fill_empty_field(const FieldMeta& field_meta) {
             filled, missing, data.get(), field_meta);
     }
     column->set_data_raw(filled, missing, data.get(), field_meta);
+    // Feed backfilled rows into growing interim indexes initialized from the
+    // schema + index_meta (vector interim index and GEOMETRY R-Tree). On online
+    // Reopen, newly added fields are absent from indexing_record_, so
+    // AppendingIndex is a no-op; on growing reload (Load -> FillAbsentFields),
+    // skipping GEOMETRY would leave historical rows missing from the R-Tree.
+    if (segcore_config_.get_enable_interim_segment_index() &&
+        (field_meta.is_vector() ||
+         field_meta.get_data_type() == DataType::GEOMETRY)) {
+        indexing_record_.AppendingIndex(
+            filled, missing, field_id, data.get(), insert_record_, field_meta);
+    }
 
     // Backfilled GEOMETRY rows must reach the cache too. Once ANY cache entry
     // exists for a field, the filter path takes the cache branch exclusively

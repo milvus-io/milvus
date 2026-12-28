@@ -19,6 +19,7 @@
 #include <atomic>
 #include <exception>
 #include <future>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -30,8 +31,11 @@
 #include "common/Consts.h"
 #include "common/EasyAssert.h"
 #include "common/FieldData.h"
+#include "common/FieldMeta.h"
+#include "common/Schema.h"
 #include "common/FieldDataInterface.h"
 #include "common/Types.h"
+#include "common/Utils.h"
 #include "glog/logging.h"
 #include "index/Utils.h"
 #include "knowhere/binaryset.h"
@@ -58,6 +62,7 @@ MemFileManagerImpl::MemFileManagerImpl(
     plugin_context_ = fileManagerContext.plugin_context;
     stats_base_path_ = fileManagerContext.stats_base_path;
     storage_column_mappings_ = fileManagerContext.storage_column_mappings;
+    struct_text_source_ = fileManagerContext.struct_text_source;
 }
 
 bool
@@ -132,15 +137,20 @@ MemFileManagerImpl::LoadFile(const std::string& filename) noexcept {
 std::map<std::string, std::unique_ptr<DataCodec>>
 MemFileManagerImpl::LoadIndexToMemory(
     const std::vector<std::string>& remote_files,
-    milvus::proto::common::LoadPriority priority) {
+    milvus::proto::common::LoadPriority priority,
+    const folly::CancellationToken& token) {
     std::map<std::string, std::unique_ptr<DataCodec>> file_to_index_data;
     auto parallel_degree =
         static_cast<uint64_t>(DEFAULT_FIELD_MAX_MEMORY_LIMIT / FILE_SLICE_SIZE);
     std::vector<std::string> batch_files;
 
     auto LoadBatchIndexFiles = [&]() {
-        auto index_datas = GetObjectData(
-            rcm_.get(), batch_files, milvus::PriorityForLoad(priority));
+        auto index_datas = GetObjectData(rcm_.get(),
+                                         batch_files,
+                                         milvus::PriorityForLoad(priority),
+                                         /*is_field_data=*/true,
+                                         /*array_type=*/std::nullopt,
+                                         token);
         size_t idx = 0;
         storage::ProcessFuturesInOrder(
             index_datas, [&](std::unique_ptr<DataCodec> codec) {
@@ -170,35 +180,184 @@ MemFileManagerImpl::LoadIndexToMemory(
 
 std::vector<FieldDataPtr>
 MemFileManagerImpl::CacheRawDataToMemory(const Config& config) {
+    std::vector<FieldDataPtr> batches;
+    IterateRawData(config, [&](FieldDataPtr data) {
+        batches.emplace_back(std::move(data));
+    });
+    return batches;
+}
+
+void
+MemFileManagerImpl::IterateRawData(
+    const Config& config, const std::function<void(FieldDataPtr)>& consume) {
+    // Native-list arrays with element_nullable need the typed Arrow list
+    // decoder so element validity reaches text and scalar index builders.
+    // Ordinary non-nullable array indexes use the existing row decoder.
+    std::optional<proto::schema::TypeSchema> array_type;
+    const auto& field = field_meta_.field_schema;
+    if (field.data_type() == proto::schema::DataType::Array &&
+        field.element_nullable()) {
+        if (!IsStructSubField(field.name())) {
+            ThrowInfo(Unsupported,
+                      "cannot index top-level element-nullable ARRAY field {}",
+                      field.name());
+        }
+        array_type = FieldMeta::ParseFrom(field).get_array_type_schema();
+    }
     auto storage_version =
         index::GetValueFromConfig<int64_t>(config, STORAGE_VERSION_KEY)
             .value_or(0);
-    if (storage_version == STORAGE_V2 || storage_version == STORAGE_V3) {
-        return cache_raw_data_to_memory_storage_v2(config);
+    const bool packed =
+        storage_version == STORAGE_V2 || storage_version == STORAGE_V3;
+    if (packed) {
+        IteratePacked(config, array_type, consume);
+    } else {
+        IterateBinlogs(config, array_type, consume);
     }
-    return cache_raw_data_to_memory_internal(config);
 }
 
-std::vector<FieldDataPtr>
-MemFileManagerImpl::cache_raw_data_to_memory_internal(const Config& config) {
+int64_t
+MemFileManagerImpl::CountMissingStructTextElements(const Config& config) {
+    AssertInfo(struct_text_source_.has_value(),
+               "struct text shape source is missing");
+    const auto& field = field_meta_.field_schema;
+    const auto field_meta = FieldMeta::ParseFrom(field);
+    AssertInfo(field_meta.is_struct_varchar(),
+               "struct text shape source requires VarChar child");
+    const auto expected_rows =
+        index::GetValueFromConfig<int64_t>(config, INDEX_NUM_ROWS_KEY)
+            .value_or(0);
+    AssertInfo(expected_rows >= 0, "negative struct text row count");
+
+    const auto& source = *struct_text_source_;
+    AssertInfo(!(source.sibling_field_schema.has_value() &&
+                 !source.candidate_sibling_schemas.empty()),
+               "struct text source cannot set both explicit sibling and "
+               "candidate siblings");
+    auto storage_version =
+        index::GetValueFromConfig<int64_t>(config, STORAGE_VERSION_KEY)
+            .value_or(0);
+    const bool packed =
+        storage_version == STORAGE_V2 || storage_version == STORAGE_V3;
+    auto manifest_path =
+        index::GetValueFromConfig<std::string>(config, SEGMENT_MANIFEST_KEY)
+            .value_or("");
+
+    std::optional<proto::schema::FieldSchema> resolved_sibling;
+    if (source.sibling_field_schema.has_value()) {
+        resolved_sibling = source.sibling_field_schema;
+    } else if (!manifest_path.empty()) {
+        resolved_sibling = storage::SelectPresentManifestField(
+            manifest_path,
+            loon_ffi_properties_,
+            source.candidate_sibling_schemas,
+            storage_column_mappings_);
+    } else {
+        AssertInfo(source.candidate_sibling_schemas.empty(),
+                   "candidate struct text siblings require a manifest source");
+    }
+    if (!resolved_sibling.has_value()) {
+        return 0;
+    }
+
+    const auto& sibling_schema = *resolved_sibling;
+    const auto sibling_meta = FieldMeta::ParseFrom(sibling_schema);
+    AssertInfo(
+        GetStructNameForArrayField(sibling_meta) ==
+                GetStructNameForArrayField(field_meta) &&
+            sibling_schema.fieldid() != field.fieldid(),
+        "struct text shape source is not a different child of the same struct");
+    auto sibling_field = field_meta_;
+    sibling_field.field_id = sibling_schema.fieldid();
+    sibling_field.field_schema = sibling_schema;
+    FileManagerContext context(sibling_field, index_meta_, rcm_, fs_);
+    context.loon_ffi_properties = loon_ffi_properties_;
+    context.plugin_context = plugin_context_;
+    context.storage_column_mappings = storage_column_mappings_;
+    MemFileManagerImpl sibling(context);
+    auto sibling_config = config;
+    sibling_config[INSERT_FILES_KEY] = source.sibling_insert_files;
+    sibling_config[DATA_TYPE_KEY] = sibling_meta.get_data_type();
+    sibling_config[ELEMENT_TYPE_KEY] = sibling_meta.get_element_type();
+    sibling_config[DIM_KEY] = IsVectorDataType(sibling_meta.get_data_type())
+                                  ? sibling_meta.get_dim()
+                                  : 1;
+    std::optional<proto::schema::TypeSchema> sibling_array_type;
+    if (sibling_meta.get_data_type() == DataType::ARRAY &&
+        sibling_meta.is_native_list_array()) {
+        sibling_array_type = sibling_meta.get_array_type_schema();
+    }
+    int64_t decoded_rows = 0;
+    int64_t total_elements = 0;
+    auto count = [&](FieldDataPtr batch) {
+        if (batch->Length() >
+            static_cast<size_t>(expected_rows - decoded_rows)) {
+            ThrowInfo(DataFormatBroken,
+                      "struct text shape source decoded too many rows");
+        }
+        decoded_rows += batch->Length();
+        total_elements +=
+            storage::CountMissingStructTextElements(field_meta, batch);
+    };
+    if (packed) {
+        sibling.IteratePacked(sibling_config, sibling_array_type, count);
+    } else {
+        sibling.IterateBinlogs(sibling_config, sibling_array_type, count);
+    }
+    if (decoded_rows != expected_rows) {
+        ThrowInfo(DataFormatBroken,
+                  "struct text shape source field {} decoded {} of {} rows",
+                  sibling_schema.fieldid(),
+                  decoded_rows,
+                  expected_rows);
+    }
+    return total_elements;
+}
+
+static MissingFieldPolicy
+IndexMissingFieldPolicy(const proto::schema::FieldSchema& field,
+                        const Config& config) {
+    if (field.data_type() == proto::schema::DataType::Array &&
+        field.element_nullable() && IsStructSubField(field.name()) &&
+        !index::GetValueFromConfig<bool>(config, "is_text_match")
+             .value_or(false)) {
+        return MissingFieldPolicy::SkipIndex;
+    }
+    return MissingFieldPolicy::ReturnEmpty;
+}
+
+void
+MemFileManagerImpl::IterateBinlogs(
+    const Config& config,
+    const std::optional<proto::schema::TypeSchema>& array_type,
+    const std::function<void(FieldDataPtr)>& consume) {
     auto insert_files = index::GetValueFromConfig<std::vector<std::string>>(
         config, INSERT_FILES_KEY);
     AssertInfo(insert_files.has_value(),
                "insert file paths is empty when build index");
+    const auto& field = field_meta_.field_schema;
+    if (insert_files->empty() && IndexMissingFieldPolicy(field, config) ==
+                                     MissingFieldPolicy::SkipIndex) {
+        ThrowInfo(DataIsEmpty, "field {} has no insert files", field.fieldid());
+    }
     auto& remote_files = insert_files.value();
-    SortByPath(remote_files);
-
-    auto parallel_degree =
-        uint64_t(DEFAULT_FIELD_MAX_MEMORY_LIMIT / FILE_SLICE_SIZE);
+    SortBinlogPaths(remote_files);
+    const auto bytes = config.value(INDEX_READ_BATCH_BYTES_KEY,
+                                    int64_t{DEFAULT_FIELD_MAX_MEMORY_LIMIT});
+    const auto parallel_degree = std::max<int64_t>(1, bytes / FILE_SLICE_SIZE);
     std::vector<std::string> batch_files;
-    std::vector<FieldDataPtr> field_datas;
-
+    size_t count = 0;
     auto FetchRawData = [&]() {
-        auto raw_datas = GetObjectData(rcm_.get(), batch_files);
-        storage::ProcessFuturesInOrder(
-            raw_datas, [&](std::unique_ptr<DataCodec> codec) {
-                field_datas.emplace_back(codec->GetFieldData());
-            });
+        auto raw_datas = GetObjectData(rcm_.get(),
+                                       batch_files,
+                                       ThreadPoolPriority::HIGH,
+                                       true,
+                                       array_type);
+        storage::ProcessFuturesInOrder(raw_datas,
+                                       [&](std::unique_ptr<DataCodec> codec) {
+                                           consume(codec->GetFieldData());
+                                           ++count;
+                                       });
     };
 
     for (auto& file : remote_files) {
@@ -212,13 +371,15 @@ MemFileManagerImpl::cache_raw_data_to_memory_internal(const Config& config) {
         FetchRawData();
     }
 
-    AssertInfo(field_datas.size() == remote_files.size(),
+    AssertInfo(count == remote_files.size(),
                "inconsistent file num and raw data num!");
-    return field_datas;
 }
 
-std::vector<FieldDataPtr>
-MemFileManagerImpl::cache_raw_data_to_memory_storage_v2(const Config& config) {
+void
+MemFileManagerImpl::IteratePacked(
+    const Config& config,
+    const std::optional<proto::schema::TypeSchema>& array_type,
+    const std::function<void(FieldDataPtr)>& consume) {
     auto data_type = index::GetValueFromConfig<DataType>(config, DATA_TYPE_KEY);
     AssertInfo(data_type.has_value(),
                "[StorageV2] data type is empty when build index");
@@ -235,6 +396,11 @@ MemFileManagerImpl::cache_raw_data_to_memory_storage_v2(const Config& config) {
     AssertInfo(segment_insert_files.has_value() || manifest.has_value(),
                "[StorageV2] insert file paths and manifest for storage v2 is "
                "empty when build index");
+    const auto& field = field_meta_.field_schema;
+    const bool is_text_match =
+        index::GetValueFromConfig<bool>(config, "is_text_match")
+            .value_or(false);
+    const auto missing_policy = IndexMissingFieldPolicy(field, config);
     // use manifest file for storage v2
     auto manifest_path_str = manifest.value_or("");
     if (manifest_path_str != "") {
@@ -243,53 +409,85 @@ MemFileManagerImpl::cache_raw_data_to_memory_storage_v2(const Config& config) {
                    "with manifest");
         auto storage_column_mapping =
             GetStorageColumnMapping(field_meta_.field_id);
-        auto is_text_match =
-            index::GetValueFromConfig<bool>(config, "is_text_match")
-                .value_or(false);
         auto is_external_field =
             storage_column_mapping.has_value()
                 ? storage_column_mapping->is_external_column
                 : !field_meta_.field_schema.external_field().empty();
         if (data_type.value() == DataType::TEXT && !is_external_field &&
             is_text_match) {
-            return GetTextFieldDatasFromManifest(
+            auto batches = GetTextFieldDatasFromManifest(
                 manifest_path_str, loon_ffi_properties_, field_meta_);
+            for (auto& batch : batches) {
+                consume(std::move(batch));
+            }
+            return;
         }
-        return GetFieldDatasFromManifest(manifest_path_str,
-                                         loon_ffi_properties_,
-                                         field_meta_,
-                                         data_type,
-                                         dim,
-                                         element_type,
-                                         storage_column_mapping);
+        IterateFieldDataFromManifest(manifest_path_str,
+                                     loon_ffi_properties_,
+                                     field_meta_,
+                                     data_type,
+                                     dim,
+                                     element_type,
+                                     storage_column_mapping,
+                                     consume,
+                                     0,
+                                     0,
+                                     0,
+                                     array_type,
+                                     missing_policy);
+        return;
     }
 
-    auto& remote_files = segment_insert_files.value();
-    for (auto& files : remote_files) {
-        SortByPath(files);
-    }
-    auto field_datas = GetFieldDatasFromStorageV2(remote_files,
-                                                  field_meta_.field_id,
-                                                  data_type.value(),
-                                                  element_type.value(),
-                                                  dim,
-                                                  fs_);
-    // field data list could differ for storage v2 group list
-    return field_datas;
+    IterateFieldDataFromStorageV2(
+        *segment_insert_files,
+        field_meta_.field_id,
+        *data_type,
+        *element_type,
+        dim,
+        fs_,
+        consume,
+        config.value(INDEX_READ_BATCH_BYTES_KEY,
+                     int64_t{DEFAULT_FIELD_MAX_MEMORY_LIMIT}),
+        array_type,
+        missing_policy);
 }
 
 template <DataType T>
 std::vector<std::vector<uint32_t>>
-GetOptFieldIvfDataImpl(const std::vector<FieldDataPtr>& field_datas) {
+GetOptFieldIvfDataImpl(const std::vector<FieldDataPtr>& field_datas,
+                       std::optional<std::span<const bool>> vector_validity) {
+    if (field_datas.empty()) {
+        return {};
+    }
     using FieldDataT = DataTypeNativeOrVoid<T>;
     std::unordered_map<FieldDataT, std::vector<uint32_t>> mp;
-    uint32_t offset = 0;
+    // Scalar rows use segment offsets. Knowhere groups index the compact vector tensor.
+    size_t logical_row = 0;
+    size_t physical_row = 0;
     for (const auto& field_data : field_datas) {
-        for (int64_t i = 0; i < field_data->get_num_rows(); ++i) {
+        const auto rows = field_data->get_num_rows();
+        if (vector_validity && rows > vector_validity->size() - logical_row) {
+            ThrowInfo(DataFormatBroken,
+                      "partition key exceeds the vector row count");
+        }
+        for (size_t i = 0; i < rows; ++i, ++logical_row) {
+            if (vector_validity && !(*vector_validity)[logical_row]) {
+                continue;
+            }
+            if (physical_row > std::numeric_limits<uint32_t>::max()) {
+                ThrowInfo(Unsupported,
+                          "partition key vector ID exceeds uint32");
+            }
             auto val =
                 *reinterpret_cast<const FieldDataT*>(field_data->RawValue(i));
-            mp[val].push_back(offset++);
+            mp[val].push_back(static_cast<uint32_t>(physical_row++));
         }
+    }
+    if (vector_validity && logical_row != vector_validity->size()) {
+        ThrowInfo(DataFormatBroken,
+                  "partition key has {} rows, expected {}",
+                  logical_row,
+                  vector_validity->size());
     }
 
     // opt field data is not used if there is only one value
@@ -307,28 +505,39 @@ GetOptFieldIvfDataImpl(const std::vector<FieldDataPtr>& field_datas) {
 
 std::vector<std::vector<uint32_t>>
 GetOptFieldIvfData(const DataType& dt,
-                   const std::vector<FieldDataPtr>& field_datas) {
+                   const std::vector<FieldDataPtr>& field_datas,
+                   std::optional<std::span<const bool>> vector_validity) {
     switch (dt) {
         case DataType::BOOL:
-            return GetOptFieldIvfDataImpl<DataType::BOOL>(field_datas);
+            return GetOptFieldIvfDataImpl<DataType::BOOL>(field_datas,
+                                                          vector_validity);
         case DataType::INT8:
-            return GetOptFieldIvfDataImpl<DataType::INT8>(field_datas);
+            return GetOptFieldIvfDataImpl<DataType::INT8>(field_datas,
+                                                          vector_validity);
         case DataType::INT16:
-            return GetOptFieldIvfDataImpl<DataType::INT16>(field_datas);
+            return GetOptFieldIvfDataImpl<DataType::INT16>(field_datas,
+                                                           vector_validity);
         case DataType::INT32:
-            return GetOptFieldIvfDataImpl<DataType::INT32>(field_datas);
+            return GetOptFieldIvfDataImpl<DataType::INT32>(field_datas,
+                                                           vector_validity);
         case DataType::TIMESTAMPTZ:
-            return GetOptFieldIvfDataImpl<DataType::TIMESTAMPTZ>(field_datas);
+            return GetOptFieldIvfDataImpl<DataType::TIMESTAMPTZ>(
+                field_datas, vector_validity);
         case DataType::INT64:
-            return GetOptFieldIvfDataImpl<DataType::INT64>(field_datas);
+            return GetOptFieldIvfDataImpl<DataType::INT64>(field_datas,
+                                                           vector_validity);
         case DataType::FLOAT:
-            return GetOptFieldIvfDataImpl<DataType::FLOAT>(field_datas);
+            return GetOptFieldIvfDataImpl<DataType::FLOAT>(field_datas,
+                                                           vector_validity);
         case DataType::DOUBLE:
-            return GetOptFieldIvfDataImpl<DataType::DOUBLE>(field_datas);
+            return GetOptFieldIvfDataImpl<DataType::DOUBLE>(field_datas,
+                                                            vector_validity);
         case DataType::STRING:
-            return GetOptFieldIvfDataImpl<DataType::STRING>(field_datas);
+            return GetOptFieldIvfDataImpl<DataType::STRING>(field_datas,
+                                                            vector_validity);
         case DataType::VARCHAR:
-            return GetOptFieldIvfDataImpl<DataType::VARCHAR>(field_datas);
+            return GetOptFieldIvfDataImpl<DataType::VARCHAR>(field_datas,
+                                                             vector_validity);
         default:
             LOG_WARN("Unsupported data type in optional scalar field: ", dt);
             return {};
@@ -337,21 +546,25 @@ GetOptFieldIvfData(const DataType& dt,
 }
 
 std::unordered_map<int64_t, std::vector<std::vector<uint32_t>>>
-MemFileManagerImpl::CacheOptFieldToMemory(const Config& config) {
+MemFileManagerImpl::CacheOptFieldToMemory(
+    const Config& config,
+    std::optional<std::span<const bool>> vector_validity) {
     auto storage_version =
         index::GetValueFromConfig<int64_t>(config, STORAGE_VERSION_KEY)
             .value_or(0);
     if (storage_version == STORAGE_V3) {
-        return cache_opt_field_memory_v3(config);
+        return cache_opt_field_memory_v3(config, vector_validity);
     }
     if (storage_version == STORAGE_V2) {
-        return cache_opt_field_memory_v2(config);
+        return cache_opt_field_memory_v2(config, vector_validity);
     }
-    return cache_opt_field_memory(config);
+    return cache_opt_field_memory(config, vector_validity);
 }
 
 std::unordered_map<int64_t, std::vector<std::vector<uint32_t>>>
-MemFileManagerImpl::cache_opt_field_memory(const Config& config) {
+MemFileManagerImpl::cache_opt_field_memory(
+    const Config& config,
+    std::optional<std::span<const bool>> vector_validity) {
     std::unordered_map<int64_t, std::vector<std::vector<uint32_t>>> res;
     auto opt_fields =
         index::GetValueFromConfig<OptFieldT>(config, VEC_OPT_FIELDS);
@@ -379,13 +592,16 @@ MemFileManagerImpl::cache_opt_field_memory(const Config& config) {
         SortByPath(field_paths);
         std::vector<FieldDataPtr> field_datas =
             FetchFieldData(rcm_.get(), field_paths);
-        res[field_id] = GetOptFieldIvfData(field_type, field_datas);
+        res[field_id] =
+            GetOptFieldIvfData(field_type, field_datas, vector_validity);
     }
     return res;
 }
 
 std::unordered_map<int64_t, std::vector<std::vector<uint32_t>>>
-MemFileManagerImpl::cache_opt_field_memory_v2(const Config& config) {
+MemFileManagerImpl::cache_opt_field_memory_v2(
+    const Config& config,
+    std::optional<std::span<const bool>> vector_validity) {
     auto opt_fields =
         index::GetValueFromConfig<OptFieldT>(config, VEC_OPT_FIELDS);
     if (!opt_fields.has_value()) {
@@ -419,13 +635,16 @@ MemFileManagerImpl::cache_opt_field_memory_v2(const Config& config) {
         auto field_datas = GetFieldDatasFromStorageV2(
             remote_files, field_id, field_type, element_type, 1, fs_);
 
-        res[field_id] = GetOptFieldIvfData(field_type, field_datas);
+        res[field_id] =
+            GetOptFieldIvfData(field_type, field_datas, vector_validity);
     }
     return res;
 }
 
 std::unordered_map<int64_t, std::vector<std::vector<uint32_t>>>
-MemFileManagerImpl::cache_opt_field_memory_v3(const Config& config) {
+MemFileManagerImpl::cache_opt_field_memory_v3(
+    const Config& config,
+    std::optional<std::span<const bool>> vector_validity) {
     auto opt_fields =
         index::GetValueFromConfig<OptFieldT>(config, VEC_OPT_FIELDS);
     if (!opt_fields.has_value()) {
@@ -473,7 +692,8 @@ MemFileManagerImpl::cache_opt_field_memory_v3(const Config& config) {
                                       element_type,
                                       GetStorageColumnMapping(field_id));
 
-        res[field_id] = GetOptFieldIvfData(field_type, field_datas);
+        res[field_id] =
+            GetOptFieldIvfData(field_type, field_datas, vector_validity);
     }
     return res;
 }

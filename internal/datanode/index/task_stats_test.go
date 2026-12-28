@@ -19,10 +19,13 @@ package index
 import (
 	"bytes"
 	"context"
+	"fmt"
+	"math"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/apache/arrow/go/v17/arrow/array"
 	"github.com/bytedance/mockey"
 	"github.com/cockroachdb/errors"
 	"github.com/samber/lo"
@@ -32,13 +35,17 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
-	"github.com/milvus-io/milvus/internal/datanode/compactor"
+	"github.com/milvus-io/milvus/internal/allocator"
+	"github.com/milvus-io/milvus/internal/datanode/testutil"
+	"github.com/milvus-io/milvus/internal/datanode/util"
 	"github.com/milvus-io/milvus/internal/mocks"
 	"github.com/milvus-io/milvus/internal/mocks/flushcommon/mock_util"
 	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/internal/util/indexcgowrapper"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
+	"github.com/milvus-io/milvus/pkg/v3/proto/cgopb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexcgopb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
@@ -100,7 +107,7 @@ type TaskStatsSuite struct {
 
 	mockBinlogIO     *mock_util.MockBinlogIO
 	mockChunkManager *mocks.ChunkManager
-	segWriter        *compactor.SegmentWriter
+	segWriter        *testutil.SegmentWriter
 }
 
 func (s *TaskStatsSuite) SetupSuite() {
@@ -116,7 +123,7 @@ func (s *TaskStatsSuite) SetupSubTest() {
 }
 
 func (s *TaskStatsSuite) GenSegmentWriterWithBM25(magic int64) {
-	segWriter, err := compactor.NewSegmentWriter(s.schema, 100, statsBatchSize, magic, s.partitionID, s.collectionID, []int64{102})
+	segWriter, err := testutil.NewSegmentWriter(s.schema, 100, statsBatchSize, magic, s.partitionID, s.collectionID, []int64{102})
 	s.Require().NoError(err)
 
 	v := storage.Value{
@@ -126,7 +133,7 @@ func (s *TaskStatsSuite) GenSegmentWriterWithBM25(magic int64) {
 	}
 	err = segWriter.Write(&v)
 	s.Require().NoError(err)
-	segWriter.FlushAndIsFull()
+	segWriter.RootPath = "root_path"
 
 	s.segWriter = segWriter
 }
@@ -134,8 +141,10 @@ func (s *TaskStatsSuite) GenSegmentWriterWithBM25(magic int64) {
 func (s *TaskStatsSuite) TestSortSegmentWithBM25() {
 	s.Run("normal case", func() {
 		s.schema = genCollectionSchemaWithBM25()
+		field := s.schema.Fields[3]
+		field.TypeParams = append(field.TypeParams, &commonpb.KeyValuePair{Key: common.EnableMatchKey, Value: "true"})
 		s.GenSegmentWriterWithBM25(0)
-		_, kvs, fBinlogs, err := serializeWrite(context.TODO(), "root_path", 0, s.segWriter)
+		kvs, fBinlogs, err := s.segWriter.Serialize(allocator.NewLocalAllocator(0, math.MaxInt64))
 		s.NoError(err)
 		s.mockBinlogIO.EXPECT().Download(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, paths []string) ([][]byte, error) {
 			result := make([][]byte, len(paths))
@@ -153,6 +162,7 @@ func (s *TaskStatsSuite) TestSortSegmentWithBM25() {
 		attempt := &StatsTaskInfo{SegID: 1}
 		manager.LoadOrStoreStatsTask(s.clusterID, testTaskKey.TaskID, attempt)
 		task := NewStatsTask(ctx, cancel, &workerpb.CreateStatsRequest{
+			SubJobType:      indexpb.StatsSubJob_Sort,
 			CollectionID:    s.collectionID,
 			PartitionID:     s.partitionID,
 			ClusterID:       s.clusterID,
@@ -160,7 +170,7 @@ func (s *TaskStatsSuite) TestSortSegmentWithBM25() {
 			TargetSegmentID: 1,
 			InsertLogs:      lo.Values(fBinlogs),
 			Schema:          s.schema,
-			NumRows:         1,
+			NumRows:         2, // The output contains only one row.
 			StartLogID:      0,
 			EndLogID:        7,
 			BinlogMaxSize:   64 * 1024 * 1024,
@@ -172,9 +182,23 @@ func (s *TaskStatsSuite) TestSortSegmentWithBM25() {
 
 		err = task.PreExecute(ctx)
 		s.Require().NoError(err)
-		binlog, err := task.sort(ctx)
-		s.Require().NoError(err)
-		s.Equal(5, len(binlog))
+		var captured *indexcgopb.BuildIndexInfo
+		build := mockey.Mock(indexcgowrapper.CreateTextIndexFromArrow).To(
+			func(_ context.Context, info *indexcgopb.BuildIndexInfo, reader array.RecordReader) (indexcgowrapper.CodecIndex, error) {
+				defer reader.Release()
+				captured = info
+				if !reader.Next() || reader.Record().NumRows() != 1 {
+					return nil, errors.New("expected one sorted row")
+				}
+				return structPhysicalTextIndex{}, nil
+			}).Build()
+		defer build.UnPatch()
+		s.Require().NoError(task.Execute(ctx))
+		s.Require().NotNil(captured)
+		s.EqualValues(1, captured.GetNumRows())
+		s.EqualValues(2, task.req.GetNumRows())
+		s.Len(attempt.InsertLogs, 5)
+		s.Contains(attempt.TextStatsLogs, int64(101))
 
 		// check bm25 log
 		s.Equal(1, len(manager.statsTasks))
@@ -187,8 +211,10 @@ func (s *TaskStatsSuite) TestSortSegmentWithBM25() {
 
 	s.Run("upload bm25 binlog failed", func() {
 		s.schema = genCollectionSchemaWithBM25()
+		field := s.schema.Fields[3]
+		field.TypeParams = append(field.TypeParams, &commonpb.KeyValuePair{Key: common.EnableMatchKey, Value: "true"})
 		s.GenSegmentWriterWithBM25(0)
-		_, kvs, fBinlogs, err := serializeWrite(context.TODO(), "root_path", 0, s.segWriter)
+		kvs, fBinlogs, err := s.segWriter.Serialize(allocator.NewLocalAllocator(0, math.MaxInt64))
 		s.NoError(err)
 		s.mockBinlogIO.EXPECT().Download(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, paths []string) ([][]byte, error) {
 			result := make([][]byte, len(paths))
@@ -206,6 +232,7 @@ func (s *TaskStatsSuite) TestSortSegmentWithBM25() {
 		attempt := &StatsTaskInfo{SegID: 1}
 		manager.LoadOrStoreStatsTask(s.clusterID, testTaskKey.TaskID, attempt)
 		task := NewStatsTask(ctx, cancel, &workerpb.CreateStatsRequest{
+			SubJobType:      indexpb.StatsSubJob_Sort,
 			CollectionID:    s.collectionID,
 			PartitionID:     s.partitionID,
 			ClusterID:       s.clusterID,
@@ -225,8 +252,11 @@ func (s *TaskStatsSuite) TestSortSegmentWithBM25() {
 
 		err = task.PreExecute(ctx)
 		s.Require().NoError(err)
-		_, err = task.sort(ctx)
-		s.Error(err)
+		build := mockey.Mock(indexcgowrapper.CreateTextIndexFromArrow).Return(nil, errors.New("unexpected index build")).Build()
+		defer build.UnPatch()
+		err = task.Execute(ctx)
+		s.ErrorContains(err, "mock error")
+		s.Zero(build.Times())
 	})
 }
 
@@ -287,14 +317,11 @@ func (s *TaskStatsSuite) TestBuildIndexParams() {
 			StorageConfig:             &indexpb.StorageConfig{RootPath: "/test/path"},
 		}
 
-		options := &BuildIndexOptions{
-			TantivyMemory:                0,
-			JSONStatsMaxShreddingColumns: 256,
-			JSONStatsShreddingRatio:      0.3,
-			JSONStatsWriteBatchSize:      81920,
-		}
-		params := buildIndexParams(req, []string{"file1", "file2"}, nil, &indexcgopb.StorageConfig{}, options, "", nil)
-
+		st := &statsTask{req: req}
+		build := st.fieldIndexBuild()
+		requests, err := build.Requests(context.Background(), []*schemapb.FieldSchema{{FieldID: 101, DataType: schemapb.DataType_JSON}}, nil)
+		s.Require().NoError(err)
+		params := requests[0]
 		s.Equal(storage.StorageV2, params.StorageVersion)
 		s.NotNil(params.SegmentInsertFiles)
 		s.Nil(params.GetStoragePluginContext())
@@ -314,7 +341,7 @@ func (s *TaskStatsSuite) TestBuildIndexParams() {
 			TaskVersion:               5,
 			CurrentScalarIndexVersion: int32(1),
 			StorageVersion:            storage.StorageV3,
-			ManifestPath:              "manifest-path",
+			ManifestPath:              packed.MarshalManifestPath("source", 1),
 			InsertLogs:                []*datapb.FieldBinlog{},
 			StorageConfig:             &indexpb.StorageConfig{RootPath: "/test/path"},
 			Schema: &schemapb.CollectionSchema{
@@ -323,12 +350,15 @@ func (s *TaskStatsSuite) TestBuildIndexParams() {
 			},
 		}
 
-		params := buildIndexParams(req, nil, nil, &indexcgopb.StorageConfig{}, nil, "stats-base-path", pluginContext)
-
+		st := &statsTask{req: req, pluginContext: pluginContext}
+		build := st.fieldIndexBuild()
+		requests, err := build.Requests(context.Background(), []*schemapb.FieldSchema{{FieldID: 101, DataType: schemapb.DataType_JSON}}, nil)
+		s.Require().NoError(err)
+		params := requests[0]
 		s.Equal(req.GetSchema().GetExternalSource(), params.GetExternalSource())
 		s.Equal(req.GetSchema().GetExternalSpec(), params.GetExternalSpec())
 		s.Equal(req.GetManifestPath(), params.GetManifest())
-		s.Equal("stats-base-path", params.GetStatsBasePath())
+		s.Equal("source/_stats/json_stats.101", params.GetStatsBasePath())
 		s.Equal(pluginContext, params.GetStoragePluginContext())
 	})
 }
@@ -381,20 +411,11 @@ func (s *TaskStatsSuite) TestJSONKeyStatsPropagatesPluginContext() {
 		}).Build()
 	defer buildMock.UnPatch()
 
-	err := task.createJSONKeyStats(
-		ctx,
-		req.GetStorageConfig(),
-		req.GetCollectionID(),
-		req.GetPartitionID(),
-		req.GetTargetSegmentID(),
-		req.GetTaskVersion(),
-		req.GetTaskID(),
-		common.JSONStatsDataFormatVersion,
-		req.GetInsertLogs(),
-		256,
-		0.3,
-		81920,
-	)
+	req.JsonKeyStatsDataFormat = common.JSONStatsDataFormatVersion
+	req.JsonStatsMaxShreddingColumns = 256
+	req.JsonStatsShreddingRatioThreshold = 0.3
+	req.JsonStatsWriteBatchSize = 81920
+	err := task.createJSONKeyStats(ctx, task.fieldIndexBuild())
 	s.Require().NoError(err)
 	s.Require().NotNil(captured)
 	s.Equal(pluginContext, captured.GetStoragePluginContext())
@@ -511,11 +532,8 @@ func TestCreateJSONKeyStats_NullableJSONMissingFieldBinlog(t *testing.T) {
 	}).Build()
 	defer m.UnPatch()
 
-	err := st.createJSONKeyStats(ctx, req.GetStorageConfig(),
-		req.GetCollectionID(), req.GetPartitionID(), req.GetTargetSegmentID(),
-		req.GetTaskVersion(), req.GetTaskID(),
-		common.JSONStatsDataFormatVersion,
-		insertBinlogs, 256, 0.3, 81920)
+	req.InsertLogs = insertBinlogs
+	err := st.createJSONKeyStats(ctx, st.fieldIndexBuild())
 	require.NoError(t, err)
 	require.Empty(t, gotInsertFiles)
 	require.Equal(t, int64(10), gotNumRows)
@@ -556,11 +574,8 @@ func TestCreateJSONKeyStats_NonNullableJSONMissingFieldBinlog(t *testing.T) {
 		{FieldID: 100, Binlogs: []*datapb.Binlog{{LogID: 1}}},
 	}
 
-	err := st.createJSONKeyStats(ctx, req.GetStorageConfig(),
-		req.GetCollectionID(), req.GetPartitionID(), req.GetTargetSegmentID(),
-		req.GetTaskVersion(), req.GetTaskID(),
-		common.JSONStatsDataFormatVersion,
-		insertBinlogs, 256, 0.3, 81920)
+	req.InsertLogs = insertBinlogs
+	err := st.createJSONKeyStats(ctx, st.fieldIndexBuild())
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "field binlog not found for field 201")
 }
@@ -603,7 +618,7 @@ func TestStatsExecute_EmptyInsertLogsProceedsWhenManifestSet(t *testing.T) {
 
 	var called bool
 	m := mockey.Mock((*statsTask).createTextIndex).To(
-		func(_ *statsTask, _ context.Context, _ *indexpb.StorageConfig, _, _, _, _, _ int64, _ []*datapb.FieldBinlog) error {
+		func(_ *statsTask, _ context.Context, _ *util.FieldIndexBuild, _ util.SortedTextColumns) error {
 			called = true
 			return nil
 		}).Build()
@@ -612,4 +627,97 @@ func TestStatsExecute_EmptyInsertLogsProceedsWhenManifestSet(t *testing.T) {
 	err := st.Execute(ctx)
 	require.NoError(t, err)
 	require.True(t, called, "text index build must proceed for a manifest-backed V3 segment with empty InsertLogs")
+}
+
+func statsStructTextBuildSchema() *schemapb.CollectionSchema {
+	return &schemapb.CollectionSchema{StructArrayFields: []*schemapb.StructArrayFieldSchema{{
+		FieldID: 200, Name: "s", Fields: []*schemapb.FieldSchema{{
+			FieldID: 201, Name: "s[text]", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_VarChar, ElementNullable: true,
+			TypeParams: []*commonpb.KeyValuePair{
+				{Key: common.EnableMatchKey, Value: "true"},
+				{Key: common.EnableAnalyzerKey, Value: "true"},
+				{Key: common.ArrayTextMatchKey, Value: "true"},
+				{Key: common.StructSubFieldAddedKey, Value: "true"},
+			},
+		}, {
+			FieldID: 202, Name: "s[id]", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_Int64,
+		}},
+	}}}
+}
+
+func TestStructTextStatsBuildsStoredAndMissingChildren(t *testing.T) {
+	paramtable.Init()
+	for _, version := range []int64{storage.StorageV1, storage.StorageV3} {
+		for _, present := range []bool{false, true} {
+			for _, sub := range []indexpb.StatsSubJob{indexpb.StatsSubJob_TextIndexJob, indexpb.StatsSubJob_Sort} {
+				t.Run(fmt.Sprintf("storage=%d/present=%t/sub=%s", version, present, sub), func(t *testing.T) {
+					ctx := context.Background()
+					cfg := &indexpb.StorageConfig{RootPath: t.TempDir(), StorageType: "local"}
+					base := cfg.GetRootPath() + "/insert_log/1/2/3"
+					var manifest string
+					var logs []*datapb.FieldBinlog
+					if version == storage.StorageV3 {
+						columns := []string{"202"}
+						if present {
+							columns = append(columns, "201")
+						}
+						var err error
+						manifest, err = packed.CreateManifestForSegment(base, columns, "parquet", []packed.Fragment{{FilePath: base + "/input.parquet", RowCount: 2, EndRow: 2}}, cfg)
+						require.NoError(t, err)
+					} else {
+						logs = []*datapb.FieldBinlog{{FieldID: 202, Binlogs: []*datapb.Binlog{{LogID: 1, LogPath: base + "/sibling.parquet"}}}}
+						if present {
+							logs = append(logs, &datapb.FieldBinlog{FieldID: 201, Binlogs: []*datapb.Binlog{{LogID: 2, LogPath: base + "/target.parquet"}}})
+						}
+					}
+					mgr := NewTaskManager(ctx)
+					info := &StatsTaskInfo{}
+					mgr.LoadOrStoreStatsTask("c1", 10, info)
+					req := &workerpb.CreateStatsRequest{
+						ClusterID: "c1", TaskID: 10, CollectionID: 1, PartitionID: 2, SegmentID: 3, TargetSegmentID: 3,
+						TaskVersion: 1, NumRows: 2, StorageVersion: version, SubJobType: sub, InsertLogs: logs,
+						ManifestPath: manifest, StorageConfig: cfg, Schema: statsStructTextBuildSchema(),
+					}
+					st := NewStatsTask(ctx, nil, req, mgr, info, nil, nil, taskcommon.Resource{})
+					fields := st.fieldIndexBuild()
+					build := mockey.Mock(indexcgowrapper.CreateIndex).To(func(_ context.Context, params *indexcgopb.BuildIndexInfo) (indexcgowrapper.CodecIndex, error) {
+						require.Equal(t, int64(201), params.GetFieldSchema().GetFieldID())
+						if version == storage.StorageV3 {
+							require.NotNil(t, params.GetStructTextSource())
+							require.Nil(t, params.GetStructTextSource().GetSiblingFieldSchema())
+							require.Len(t, params.GetStructTextSource().GetCandidateSiblingSchemas(), 1)
+							require.Equal(t, int64(202), params.GetStructTextSource().GetCandidateSiblingSchemas()[0].GetFieldID())
+						} else if present {
+							require.Nil(t, params.GetStructTextSource())
+						} else {
+							require.NotNil(t, params.GetStructTextSource())
+							require.Equal(t, int64(202), params.GetStructTextSource().GetSiblingFieldSchema().GetFieldID())
+							require.Empty(t, params.GetInsertFiles())
+							require.Equal(t, []string{base + "/sibling.parquet"}, params.GetStructTextSource().GetSiblingInsertFiles())
+						}
+						return structPhysicalTextIndex{}, nil
+					}).Build()
+					defer build.UnPatch()
+					require.NoError(t, st.createTextIndex(ctx, fields, nil))
+					stats := mgr.GetStatsTaskInfo("c1", 10).TextStatsLogs[201]
+					require.NotNil(t, stats)
+					require.EqualValues(t, 1, build.Times())
+					require.NotEmpty(t, stats.GetFiles(), "stored and reconstructed children both produce ordinary persistent indexes")
+					if manifest != "" && sub == indexpb.StatsSubJob_Sort {
+						persisted, _, err := packed.NewStatsResolver(fields.Manifest, cfg).TextAndJSONIndexStats()
+						require.NoError(t, err)
+						require.NotEmpty(t, persisted[201].GetFiles())
+					}
+				})
+			}
+		}
+	}
+}
+
+type structPhysicalTextIndex struct{ statsFakeTextIndex }
+
+func (structPhysicalTextIndex) UpLoad() (*cgopb.IndexStats, error) {
+	return &cgopb.IndexStats{SerializedIndexInfos: []*cgopb.SerializedIndexFileInfo{
+		{FileName: "milvus_packed_inverted_index.v3", FileSize: 10},
+	}}, nil
 }

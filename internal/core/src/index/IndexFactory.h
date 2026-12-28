@@ -16,6 +16,7 @@
 
 #pragma once
 
+#include <folly/CancellationToken.h>
 #include <stdint.h>
 #include <map>
 #include <optional>
@@ -53,6 +54,17 @@ class IndexFactory {
     static bool
     CanUseIndexRawDataForField(DataType field_type, bool has_raw_data);
 
+    static std::optional<ScalarIndexType>
+    ResolveHybridPackedIndexType(const storage::IndexEntryReader& reader,
+                                 const std::vector<std::string>& index_files);
+
+    static std::optional<ScalarIndexType>
+    ResolveHybridInternalIndexType(
+        const std::vector<std::string>& index_files,
+        const storage::FileManagerContext& file_manager_context,
+        std::optional<storage::EntryStreamLoadInfo>* stream_load_info = nullptr,
+        const folly::CancellationToken& token = {});
+
     LoadResourceRequest
     IndexLoadResource(DataType field_type,
                       DataType element_type,
@@ -61,7 +73,8 @@ class IndexFactory {
                       const std::map<std::string, std::string>& index_params,
                       bool mmap_enable,
                       int64_t num_rows,
-                      int64_t dim);
+                      int64_t dim,
+                      std::optional<bool> encrypted = std::nullopt);
 
     LoadResourceRequest
     IndexLoadResource(
@@ -76,7 +89,8 @@ class IndexFactory {
         const std::vector<std::string>& index_files,
         const storage::FileManagerContext& file_manager_context,
         std::optional<storage::EntryStreamLoadInfo>* stream_load_info = nullptr,
-        bool* use_shared_memory_overhead_group = nullptr);
+        bool* use_shared_memory_overhead_group = nullptr,
+        const folly::CancellationToken& token = {});
 
     LoadResourceRequest
     VecIndexLoadResource(DataType field_type,
@@ -95,7 +109,8 @@ class IndexFactory {
         uint64_t index_size_in_bytes,
         const std::map<std::string, std::string>& index_params,
         bool mmap_enable,
-        int64_t num_rows);
+        int64_t num_rows,
+        std::optional<bool> encrypted = std::nullopt);
 
     LoadResourceRequest
     ScalarIndexLoadResource(
@@ -108,7 +123,8 @@ class IndexFactory {
         const std::vector<std::string>& index_files,
         const storage::FileManagerContext& file_manager_context,
         std::optional<storage::EntryStreamLoadInfo>* stream_load_info = nullptr,
-        bool* use_shared_memory_overhead_group = nullptr);
+        bool* use_shared_memory_overhead_group = nullptr,
+        const folly::CancellationToken& token = {});
 
     IndexBasePtr
     CreateIndex(const CreateIndexInfo& create_index_info,
@@ -199,7 +215,8 @@ class IndexFactory {
         const std::map<std::string, std::string>& index_params,
         bool mmap_enable,
         int64_t num_rows,
-        const std::optional<storage::EntryStreamLoadInfo>& stream_load_info);
+        const std::optional<storage::EntryStreamLoadInfo>& stream_load_info,
+        std::optional<bool> encrypted = std::nullopt);
 
     template <typename T>
     ScalarIndexPtr<T>

@@ -33,23 +33,23 @@ func TestStructSubFieldOriginMarker(t *testing.T) {
 		TypeParams: []*commonpb.KeyValuePair{{Key: common.MaxCapacityKey, Value: "8"}},
 	}
 	require.False(t, IsAddedStructSubField(field))
-	require.NoError(t, RejectStructSubFieldOriginMarker(field))
+	require.NoError(t, RejectInternalFieldTypeParams(field))
 
 	MarkAddedStructSubField(field)
 	MarkAddedStructSubField(field)
 	require.True(t, IsAddedStructSubField(field))
 	require.Len(t, field.GetTypeParams(), 2)
-	require.ErrorIs(t, RejectStructSubFieldOriginMarker(field), merr.ErrParameterInvalid)
+	require.ErrorIs(t, RejectInternalFieldTypeParams(field), merr.ErrParameterInvalid)
 
 	original := field.GetTypeParams()
-	stripped := StripStructSubFieldOriginMarker(original)
+	stripped := StripInternalStructSubFieldParams(original)
 	require.Equal(t, []*commonpb.KeyValuePair{{Key: common.MaxCapacityKey, Value: "8"}}, stripped)
 	require.Len(t, original, 2, "strip must not modify its input")
 	plain := []*commonpb.KeyValuePair{{Key: common.MaxCapacityKey, Value: "8"}}
-	require.Equal(t, plain, StripStructSubFieldOriginMarker(plain))
+	require.Equal(t, plain, StripInternalStructSubFieldParams(plain))
 
-	require.NoError(t, RejectStructSubFieldOriginMarkerKeys("f", common.MaxCapacityKey))
-	require.ErrorIs(t, RejectStructSubFieldOriginMarkerKeys("f", common.MaxCapacityKey, common.StructSubFieldAddedKey), merr.ErrParameterInvalid)
+	require.NoError(t, RejectInternalFieldTypeParamKeys("f", common.MaxCapacityKey))
+	require.ErrorIs(t, RejectInternalFieldTypeParamKeys("f", common.MaxCapacityKey, common.StructSubFieldAddedKey), merr.ErrParameterInvalid)
 }
 
 func TestCheckStructKeepsOriginalSubField(t *testing.T) {

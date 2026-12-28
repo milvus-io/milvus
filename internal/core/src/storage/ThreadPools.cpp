@@ -90,7 +90,9 @@ ThreadPools::GetThreadPool(milvus::ThreadPoolPriority priority) {
         }
         std::string name = name_map()[priority];
         auto result = thread_pool_map.emplace(
-            priority, std::make_unique<ThreadPool>(coefficient, name));
+            priority,
+            std::make_unique<ThreadPool>(
+                coefficient, name, /*order_loads_by_sequence=*/true));
         auto& pool = *(result.first->second);
         switch (priority) {
             case HIGH:

@@ -384,7 +384,6 @@ func (suite *ResultSuite) TestReduceSearchOnQueryNode_ZeroCopyEmptyResultBeforeF
 		TopK:       topK,
 		Ids:        &schemapb.IDs{},
 		Scores:     []float32{},
-		Topks:      []int64{0},
 		FieldsData: []*schemapb.FieldData{},
 	}
 	hitData := &schemapb.SearchResultData{
@@ -420,6 +419,7 @@ func (suite *ResultSuite) TestReduceSearchOnQueryNode_ZeroCopyEmptyResultBeforeF
 			reduce.NewReduceSearchResultInfo(nq, topK).WithMetricType(metricType).WithPkType(schemapb.DataType_Int64))
 	})
 	suite.NoError(err)
+	suite.Empty(emptyData.GetTopks())
 	if suite.NotNil(out) {
 		reduced, err := DecodeSearchResults(ctx, []*internalpb.SearchResults{out})
 		suite.NoError(err)

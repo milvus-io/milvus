@@ -20,9 +20,12 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/json"
 	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
 // mixedBackfillResultJSON mirrors the fixture shape in
@@ -85,6 +88,31 @@ func TestBackfillResult_ParseMixedV2V3(t *testing.T) {
 	assert.Len(t, v2.ColumnGroups, 2)
 	assert.Equal(t, int64(333333), v2.ColumnGroups[0].RowCount)
 	assert.Equal(t, []int64{100}, v2.ColumnGroups[0].FieldIDs)
+}
+
+func TestBackfillResult_SchemaVersion(t *testing.T) {
+	initial := &schemapb.CollectionSchema{Version: 0}
+	altered := &schemapb.CollectionSchema{Version: 1}
+	for _, tc := range []struct {
+		raw  string
+		live *schemapb.CollectionSchema
+		want error
+	}{
+		{`{"statsContractVersion":1,"schemaVersion":0}`, initial, nil},
+		{`{"statsContractVersion":1,"schemaVersion":0}`, altered, merr.ErrCollectionSchemaMismatch},
+		{`{"statsContractVersion":1,"schemaVersion":0}`, nil, merr.ErrServiceUnavailable},
+		{`{"schemaVersion":1}`, nil, merr.ErrServiceUnavailable},
+		{`{"statsContractVersion":1,"schemaVersion":1}`, altered, nil},
+		{`{"statsContractVersion":1}`, initial, merr.ErrParameterInvalid},
+		{`{"statsContractVersion":1,"schemaVersion":null}`, initial, merr.ErrParameterInvalid},
+		{`{"statsContractVersion":1,"schemaVersion":-1}`, initial, merr.ErrParameterInvalid},
+		{`{}`, altered, nil},
+		{`{"schemaVersion":0}`, altered, merr.ErrCollectionSchemaMismatch},
+	} {
+		var result BackfillResult
+		require.NoError(t, json.Unmarshal([]byte(tc.raw), &result))
+		require.ErrorIs(t, result.checkSchemaVersion(tc.live), tc.want, "result %s, live schema %v", tc.raw, tc.live)
+	}
 }
 
 func TestBackfillResult_IsV2(t *testing.T) {
@@ -320,5 +348,137 @@ func TestBuildV2Groups(t *testing.T) {
 		_, err := buildV2Groups("expected", seg)
 		assert.Error(t, err)
 		assert.Contains(t, err.Error(), "differs from datacoord bucket")
+	})
+}
+
+func TestOpsToManifestUpdates(t *testing.T) {
+	t.Run("add builds one column group and no drops", func(t *testing.T) {
+		entry := &BackfillSegment{Ops: []BackfillManifestOp{{
+			Type: "add", Columns: []string{"100"}, Format: "parquet", RowCount: 5,
+			Files: []BackfillManifestFile{{Path: "_data/100_a.parquet", StartIndex: 0, EndIndex: 5}},
+		}}}
+		u, err := opsToManifestUpdates(entry, "")
+		assert.NoError(t, err)
+		require.Len(t, u.ColumnGroups, 1)
+		assert.Equal(t, []string{"100"}, u.ColumnGroups[0].Columns)
+		assert.Equal(t, "parquet", u.ColumnGroups[0].Format)
+		require.Len(t, u.ColumnGroups[0].Files, 1)
+		assert.Equal(t, "_data/100_a.parquet", u.ColumnGroups[0].Files[0].Path)
+		assert.Len(t, u.DropColumns, 0)
+	})
+
+	t.Run("replace drops the target columns and re-adds", func(t *testing.T) {
+		entry := &BackfillSegment{Ops: []BackfillManifestOp{{
+			Type: "replace", Columns: []string{"100"}, Format: "parquet", RowCount: 5,
+			Files: []BackfillManifestFile{{Path: "_data/100_b.parquet", StartIndex: 0, EndIndex: 5}},
+		}}}
+		u, err := opsToManifestUpdates(entry, "")
+		assert.NoError(t, err)
+		assert.Equal(t, []string{"100"}, u.DropColumns)
+		require.Len(t, u.ColumnGroups, 1)
+		assert.Equal(t, []string{"100"}, u.ColumnGroups[0].Columns)
+	})
+
+	t.Run("empty format defaults to parquet", func(t *testing.T) {
+		entry := &BackfillSegment{Ops: []BackfillManifestOp{{
+			Type: "add", Columns: []string{"100"}, RowCount: 5,
+			Files: []BackfillManifestFile{{Path: "_data/100_c.parquet", StartIndex: 0, EndIndex: 5}},
+		}}}
+		u, err := opsToManifestUpdates(entry, "")
+		assert.NoError(t, err)
+		assert.Equal(t, "parquet", u.ColumnGroups[0].Format)
+	})
+
+	t.Run("unsupported op rejected", func(t *testing.T) {
+		entry := &BackfillSegment{Ops: []BackfillManifestOp{{
+			Type: "upsert", Columns: []string{"100"},
+			Files: []BackfillManifestFile{{Path: "x", StartIndex: 0, EndIndex: 1}},
+		}}}
+		_, err := opsToManifestUpdates(entry, "")
+		assert.Error(t, err)
+		assert.Contains(t, err.Error(), "unsupported backfill manifest op")
+	})
+
+	t.Run("row count mismatch rejected", func(t *testing.T) {
+		entry := &BackfillSegment{Ops: []BackfillManifestOp{{
+			Type: "add", Columns: []string{"100"}, RowCount: 9,
+			Files: []BackfillManifestFile{{Path: "x", StartIndex: 0, EndIndex: 5}},
+		}}}
+		_, err := opsToManifestUpdates(entry, "")
+		assert.Error(t, err)
+		assert.Contains(t, err.Error(), "rowCount")
+	})
+
+	t.Run("empty files rejected", func(t *testing.T) {
+		entry := &BackfillSegment{Ops: []BackfillManifestOp{{Type: "add", Columns: []string{"100"}}}}
+		_, err := opsToManifestUpdates(entry, "")
+		assert.Error(t, err)
+	})
+
+	t.Run("duplicate column across ops rejected", func(t *testing.T) {
+		entry := &BackfillSegment{Ops: []BackfillManifestOp{
+			{
+				Type: "add", Columns: []string{"100"}, RowCount: 5,
+				Files: []BackfillManifestFile{{Path: "_data/100_a.parquet", StartIndex: 0, EndIndex: 5}},
+			},
+			{
+				Type: "add", Columns: []string{"100"}, RowCount: 5,
+				Files: []BackfillManifestFile{{Path: "_data/100_b.parquet", StartIndex: 0, EndIndex: 5}},
+			},
+		}}
+		_, err := opsToManifestUpdates(entry, "")
+		assert.Error(t, err)
+		assert.Contains(t, err.Error(), "more than one op")
+	})
+
+	t.Run("no ops rejected", func(t *testing.T) {
+		_, err := opsToManifestUpdates(&BackfillSegment{}, "")
+		assert.Error(t, err)
+	})
+
+	t.Run("file outside segment base rejected", func(t *testing.T) {
+		entry := &BackfillSegment{Ops: []BackfillManifestOp{{
+			Type: "add", Columns: []string{"100"}, RowCount: 5,
+			Files: []BackfillManifestFile{{Path: "/files/other_seg/_data/100.parquet", StartIndex: 0, EndIndex: 5}},
+		}}}
+		_, err := opsToManifestUpdates(entry, "files/seg812")
+		assert.Error(t, err)
+		assert.Contains(t, err.Error(), "not an absolute path under the segment manifest data dir")
+	})
+
+	// milvus-storage only relativizes files under `<base>/_data/`; a bare
+	// `<base>/x` passes a base-prefix check but is read from
+	// `<base>/_data/<base>/x`, so it must be rejected too.
+	t.Run("file under base but outside data dir rejected", func(t *testing.T) {
+		entry := &BackfillSegment{Ops: []BackfillManifestOp{{
+			Type: "add", Columns: []string{"100"}, RowCount: 5,
+			Files: []BackfillManifestFile{{Path: "files/seg812/100.parquet", StartIndex: 0, EndIndex: 5}},
+		}}}
+		_, err := opsToManifestUpdates(entry, "files/seg812")
+		assert.Error(t, err)
+		assert.Contains(t, err.Error(), "not an absolute path under the segment manifest data dir")
+	})
+
+	// `..` traversal that still starts with `<base>/_data/` normalizes to
+	// another segment's file; a clean path is required.
+	t.Run("path traversal rejected", func(t *testing.T) {
+		entry := &BackfillSegment{Ops: []BackfillManifestOp{{
+			Type: "add", Columns: []string{"100"}, RowCount: 5,
+			Files: []BackfillManifestFile{{Path: "files/seg812/_data/../../other_seg/_data/100.parquet", StartIndex: 0, EndIndex: 5}},
+		}}}
+		_, err := opsToManifestUpdates(entry, "files/seg812")
+		assert.Error(t, err)
+		assert.Contains(t, err.Error(), "not an absolute path under the segment manifest data dir")
+	})
+
+	t.Run("file inside segment base accepted", func(t *testing.T) {
+		entry := &BackfillSegment{Ops: []BackfillManifestOp{{
+			Type: "add", Columns: []string{"100"}, RowCount: 5,
+			Files: []BackfillManifestFile{{Path: "files/seg812/_data/100.parquet", StartIndex: 0, EndIndex: 5}},
+		}}}
+		u, err := opsToManifestUpdates(entry, "files/seg812")
+		assert.NoError(t, err)
+		require.Len(t, u.ColumnGroups, 1)
+		assert.Equal(t, "files/seg812/_data/100.parquet", u.ColumnGroups[0].Files[0].Path)
 	})
 }

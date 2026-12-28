@@ -20,6 +20,9 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
+
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/querynodev2/delegator"
 	"github.com/milvus-io/milvus/internal/querynodev2/segments"
@@ -388,10 +391,12 @@ func TestDataDistributionReportBuilders(t *testing.T) {
 		{IndexInfo: &querypb.FieldIndexInfo{IndexID: 1001, FieldID: 101}},
 	})
 	mockSegment.EXPECT().GetFieldJSONIndexStats().Return(jsonStats)
-	mockSegment.EXPECT().LoadInfo().Return(&querypb.SegmentLoadInfo{
+	loadInfo := &querypb.SegmentLoadInfo{
 		ManifestPath: "manifest-path",
 		DataVersion:  3,
-	})
+		NumOfRows:    32768,
+	}
+	mockSegment.EXPECT().LoadInfo().Return(loadInfo).Twice()
 
 	info := buildSegmentVersionInfo(mockSegment)
 
@@ -412,6 +417,14 @@ func TestDataDistributionReportBuilders(t *testing.T) {
 	if info.GetManifestPath() != "manifest-path" || info.GetDataVersion() != 3 {
 		t.Fatalf("unexpected load info fields: %+v", info)
 	}
+	require.Equal(t, proto.Int64(32768), info.NumRows)
+
+	loadInfo.NumOfRows = 0
+	encoded, err := proto.Marshal(buildSegmentVersionInfo(mockSegment))
+	require.NoError(t, err)
+	var decoded querypb.SegmentVersionInfo
+	require.NoError(t, proto.Unmarshal(encoded, &decoded))
+	require.Equal(t, proto.Int64(0), decoded.NumRows)
 }
 
 func TestMarkDataDistributionDelta(t *testing.T) {

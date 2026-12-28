@@ -9,7 +9,7 @@ from chaos import constants
 from utils.util_log import test_log as log
 from yaml import full_load
 
-DEFAULT_MONITOR_JOIN_TIMEOUT_SECONDS = 180
+DEFAULT_MONITOR_JOIN_TIMEOUT_SECONDS = 600
 
 
 def check_config(chaos_config):

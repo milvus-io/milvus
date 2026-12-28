@@ -96,26 +96,15 @@ func (s *Server) ShowLoadCollections(ctx context.Context, req *querypb.ShowColle
 		QueryServiceAvailable: make([]bool, 0, len(collectionSet)),
 	}
 	for _, collectionID := range collections {
-		collection := s.meta.GetCollection(ctx, collectionID)
-		percentage := s.meta.CalculateLoadPercentage(ctx, collectionID)
-		loadFields := s.meta.GetLoadFields(ctx, collectionID)
+		collection, percentage := s.meta.GetCollectionWithLoadPercentage(ctx, collectionID)
 		refreshProgress := int64(0)
-		if percentage < 0 {
+		if collection == nil || percentage < 0 {
 			if isGetAll {
 				// The collection is released during this,
 				// ignore it
 				continue
 			}
-			err := meta.GlobalFailedLoadCache.Get(collectionID)
-			if err != nil {
-				err = merr.WrapErrCollectionNotLoaded(collectionID, err.Error())
-				mlog.Warn(context.TODO(), "show collection failed", mlog.Err(err))
-				return &querypb.ShowCollectionsResponse{
-					Status: merr.Status(err),
-				}, nil
-			}
-
-			if req.GetResourceGroup() != "" {
+			if req.GetResourceGroup() != "" && failedLoadCause(collectionID) == nil {
 				// Scoped to a resource group, a collection that is not loaded
 				// at all and has no failure recorded is a collection with no
 				// replica in that group: -1, the same answer a loaded
@@ -130,7 +119,7 @@ func (s *Server) ShowLoadCollections(ctx context.Context, req *querypb.ShowColle
 				continue
 			}
 
-			err = merr.WrapErrCollectionNotLoaded(collectionID)
+			err := collectionNotLoadedError(collectionID)
 			mlog.Warn(context.TODO(), "show collection failed", mlog.Err(err))
 			return &querypb.ShowCollectionsResponse{
 				Status: merr.Status(err),
@@ -168,11 +157,46 @@ func (s *Server) ShowLoadCollections(ctx context.Context, req *querypb.ShowColle
 		resp.QueryServiceAvailable = append(resp.QueryServiceAvailable, queryServiceAvailable)
 		resp.RefreshProgress = append(resp.RefreshProgress, refreshProgress)
 		resp.LoadFields = append(resp.LoadFields, &schemapb.LongArray{
-			Data: loadFields,
+			Data: collection.GetLoadFields(),
 		})
 	}
 
 	return resp, nil
+}
+
+// collectionNotLoadedError is the error for a collection that has no load
+// meta, as returned to a caller that named the collection.
+//
+// The load meta is absent for two different reasons, and they have different
+// owners. If the last load of the collection failed, QueryCoord removed the
+// meta itself and recorded the cause (GlobalFailedLoadCache, kept in memory for
+// 24 hours): the error stays a system error and carries that cause.
+// Otherwise nobody loaded the collection, or somebody released it: asking for
+// it is a mistake in the request, so the error is marked as an input error.
+// The mark travels in Status.ExtraInfo, and merr.Error restores it on the
+// caller's side. The code (101) and errors.Is are the same in both cases.
+func collectionNotLoadedError(collectionID int64) error {
+	if cause := failedLoadCause(collectionID); cause != nil {
+		return merr.WrapErrCollectionNotLoaded(collectionID, cause.Error())
+	}
+	return merr.WrapErrAsInputError(merr.WrapErrCollectionNotLoaded(collectionID))
+}
+
+// partitionNotLoadedError is collectionNotLoadedError for a partition (201).
+// A partition whose load is in progress is in the load meta with a percentage
+// below 100, so it never reaches this function.
+func partitionNotLoadedError(collectionID int64, partitionID int64) error {
+	if cause := failedLoadCause(collectionID); cause != nil {
+		return merr.WrapErrPartitionNotLoaded(partitionID, cause.Error())
+	}
+	return merr.WrapErrAsInputError(merr.WrapErrPartitionNotLoaded(partitionID))
+}
+
+func failedLoadCause(collectionID int64) error {
+	if meta.GlobalFailedLoadCache == nil {
+		return nil
+	}
+	return meta.GlobalFailedLoadCache.Get(collectionID)
 }
 
 func (s *Server) ShowLoadPartitions(ctx context.Context, req *querypb.ShowPartitionsRequest) (*querypb.ShowPartitionsResponse, error) {
@@ -200,17 +224,7 @@ func (s *Server) ShowLoadPartitions(ctx context.Context, req *querypb.ShowPartit
 	for _, partitionID := range partitions {
 		percentage := s.meta.GetPartitionLoadPercentage(ctx, partitionID)
 		if percentage < 0 {
-			err := meta.GlobalFailedLoadCache.Get(req.GetCollectionID())
-			if err != nil {
-				partitionErr := merr.WrapErrPartitionNotLoaded(partitionID, err.Error())
-				status := merr.Status(partitionErr)
-				mlog.Warn(context.TODO(), "show partition failed", mlog.Err(partitionErr))
-				return &querypb.ShowPartitionsResponse{
-					Status: status,
-				}, nil
-			}
-
-			err = merr.WrapErrPartitionNotLoaded(partitionID)
+			err := partitionNotLoadedError(req.GetCollectionID(), partitionID)
 			mlog.Warn(context.TODO(), "show partition failed", mlog.Err(err))
 			return &querypb.ShowPartitionsResponse{
 				Status: merr.Status(err),
@@ -693,6 +707,7 @@ func (s *Server) LoadBalance(ctx context.Context, req *querypb.LoadBalanceReques
 			dstNodeSet.Insert(dstNode)
 		}
 	}
+	dstNodeSet.Remove(srcNode)
 
 	// check whether dstNode is healthy
 	for dstNode := range dstNodeSet {
@@ -839,6 +854,12 @@ func (s *Server) GetShardLeaders(ctx context.Context, req *querypb.GetShardLeade
 		func(replica *meta.Replica) bool {
 			return replica.IsQueryVisible()
 		})
+	if errors.Is(err, merr.ErrCollectionNotLoaded) {
+		// The proxy asks for shard leaders on behalf of a search, query or
+		// delete. Tell it whether the collection was never loaded (the
+		// request's own fault) or lost its load to a failure (ours).
+		err = collectionNotLoadedError(req.GetCollectionID())
+	}
 	return &querypb.GetShardLeadersResponse{
 		Status: merr.Status(err),
 		Shards: leaders,

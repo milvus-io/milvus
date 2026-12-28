@@ -74,6 +74,10 @@ func TestRemoteTSOAllocator(t *testing.T) {
 	assert.NotZero(t, ts)
 	assert.Equal(t, count, 100)
 
+	next, err := AllocateFreshTimestamp(context.Background(), f)
+	assert.NoError(t, err)
+	assert.Greater(t, next, ts)
+
 	// Test error.
 	client = mocks.NewMockMixCoordClient(t)
 	client.EXPECT().AllocTimestamp(mock.Anything, mock.Anything).RunAndReturn(

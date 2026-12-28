@@ -87,6 +87,25 @@ func GetEnforcer() *casbin.SyncedEnforcer {
 	return enforcer
 }
 
+// HasGlobalCollectionPrivilege checks exact all-database, all-collection grants.
+// A wildcard request in the ordinary group matcher can also match a scoped policy.
+func HasGlobalCollectionPrivilege(roles []string, action string) (bool, error) {
+	object := funcutil.PolicyForResource(util.AnyWord, commonpb.ObjectType_Collection.String(), util.AnyWord)
+	enforcer := GetEnforcer()
+	for _, role := range roles {
+		if role == util.RoleAdmin {
+			return true, nil
+		}
+		for _, grantedAction := range []string{action, util.AnyWord} {
+			allowed, err := enforcer.HasPolicy(role, object, grantedAction)
+			if err != nil || allowed {
+				return allowed, err
+			}
+		}
+	}
+	return false, nil
+}
+
 var roPrivileges, rwPrivileges, adminPrivileges map[string]struct{}
 
 func DBMatchFunc(args ...interface{}) (interface{}, error) {

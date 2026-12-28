@@ -9,10 +9,12 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/datacoord/broker"
 	"github.com/milvus-io/milvus/internal/datacoord/index"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
@@ -30,6 +32,242 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
+
+func TestRetrieveSegment(t *testing.T) {
+	segment := func(id int64, state commonpb.SegmentState, parents ...int64) *meta.SegmentInfo {
+		return meta.NewSegmentInfo(&datapb.SegmentInfo{
+			ID:             id,
+			State:          state,
+			CompactionFrom: parents,
+		})
+	}
+
+	t.Run("all direct parents indexed", func(t *testing.T) {
+		segments := map[int64]*meta.SegmentInfo{
+			1: segment(1, commonpb.SegmentState_Dropped),
+			2: segment(2, commonpb.SegmentState_Dropped),
+			3: segment(3, commonpb.SegmentState_Flushed, 1, 2),
+		}
+		indexed := typeutil.NewUniqueSet(1, 2)
+		flushed, dropped := retrieveSegment(
+			segments,
+			typeutil.NewUniqueSet(3),
+			typeutil.NewUniqueSet(1, 2),
+			func(segmentID UniqueID) bool { return indexed.Contain(segmentID) },
+			func(segmentID UniqueID) bool { return indexed.Contain(segmentID) },
+		)
+
+		assert.ElementsMatch(t, []int64{1, 2}, flushed.Collect())
+		assert.Empty(t, dropped.Collect())
+	})
+
+	t.Run("one direct parent unindexed", func(t *testing.T) {
+		segments := map[int64]*meta.SegmentInfo{
+			1: segment(1, commonpb.SegmentState_Dropped),
+			2: segment(2, commonpb.SegmentState_Dropped),
+			3: segment(3, commonpb.SegmentState_Flushed, 1, 2),
+		}
+		indexed := typeutil.NewUniqueSet(1)
+		flushed, dropped := retrieveSegment(
+			segments,
+			typeutil.NewUniqueSet(3),
+			typeutil.NewUniqueSet(1, 2),
+			func(segmentID UniqueID) bool { return indexed.Contain(segmentID) },
+			func(segmentID UniqueID) bool { return indexed.Contain(segmentID) },
+		)
+
+		assert.Equal(t, []int64{3}, flushed.Collect())
+		assert.ElementsMatch(t, []int64{1, 2}, dropped.Collect())
+	})
+
+	t.Run("does not walk to indexed grandparent", func(t *testing.T) {
+		segments := map[int64]*meta.SegmentInfo{
+			1: segment(1, commonpb.SegmentState_Dropped),
+			2: segment(2, commonpb.SegmentState_Dropped, 1),
+			3: segment(3, commonpb.SegmentState_Flushed, 2),
+		}
+		indexed := typeutil.NewUniqueSet(1)
+		flushed, dropped := retrieveSegment(
+			segments,
+			typeutil.NewUniqueSet(3),
+			typeutil.NewUniqueSet(1, 2),
+			func(segmentID UniqueID) bool { return indexed.Contain(segmentID) },
+			func(segmentID UniqueID) bool { return indexed.Contain(segmentID) },
+		)
+
+		assert.Equal(t, []int64{3}, flushed.Collect())
+		assert.ElementsMatch(t, []int64{1, 2}, dropped.Collect())
+	})
+
+	t.Run("indexed child wins", func(t *testing.T) {
+		segments := map[int64]*meta.SegmentInfo{
+			1: segment(1, commonpb.SegmentState_Dropped),
+			2: segment(2, commonpb.SegmentState_Flushed, 1),
+		}
+		indexed := typeutil.NewUniqueSet(1, 2)
+		flushed, dropped := retrieveSegment(
+			segments,
+			typeutil.NewUniqueSet(2),
+			typeutil.NewUniqueSet(1),
+			func(segmentID UniqueID) bool { return indexed.Contain(segmentID) },
+			func(segmentID UniqueID) bool { return indexed.Contain(segmentID) },
+		)
+
+		assert.Equal(t, []int64{2}, flushed.Collect())
+		assert.Equal(t, []int64{1}, dropped.Collect())
+	})
+
+	t.Run("cycle preserves the original view", func(t *testing.T) {
+		segments := map[int64]*meta.SegmentInfo{
+			1: segment(1, commonpb.SegmentState_Dropped, 2),
+			2: segment(2, commonpb.SegmentState_Flushed, 1),
+		}
+		flushed, dropped := retrieveQuerySegments(segments, typeutil.NewUniqueSet(2),
+			typeutil.NewUniqueSet(1), typeutil.NewUniqueSet(1))
+		assert.Equal(t, []int64{2}, flushed.Collect())
+		assert.Equal(t, []int64{1}, dropped.Collect())
+	})
+
+	t.Run("keeps compactFrom before retirement starts", func(t *testing.T) {
+		segments := map[int64]*meta.SegmentInfo{
+			1: segment(1, commonpb.SegmentState_Flushed),
+			2: segment(2, commonpb.SegmentState_Flushed),
+			3: segment(3, commonpb.SegmentState_Flushed, 1, 2),
+			4: segment(4, commonpb.SegmentState_Flushed, 1, 2),
+		}
+		flushed, dropped := retrieveSegment(
+			segments,
+			typeutil.NewUniqueSet(1, 2, 3, 4),
+			make(typeutil.UniqueSet),
+			func(UniqueID) bool { return true },
+			func(UniqueID) bool { return true },
+		)
+
+		assert.ElementsMatch(t, []int64{1, 2}, flushed.Collect())
+		assert.Empty(t, dropped.Collect())
+	})
+
+	t.Run("keeps compactTo after retirement starts", func(t *testing.T) {
+		segments := map[int64]*meta.SegmentInfo{
+			1: segment(1, commonpb.SegmentState_Flushed),
+			2: segment(2, commonpb.SegmentState_Dropped),
+			3: segment(3, commonpb.SegmentState_Flushed, 1, 2),
+			4: segment(4, commonpb.SegmentState_Flushed, 1, 2),
+		}
+		flushed, dropped := retrieveSegment(
+			segments,
+			typeutil.NewUniqueSet(1, 3, 4),
+			typeutil.NewUniqueSet(2),
+			func(UniqueID) bool { return true },
+			func(UniqueID) bool { return true },
+		)
+
+		assert.ElementsMatch(t, []int64{3, 4}, flushed.Collect())
+		assert.Equal(t, []int64{2}, dropped.Collect())
+	})
+
+	t.Run("deduplicates candidates from an immutable snapshot", func(t *testing.T) {
+		segments := map[int64]*meta.SegmentInfo{
+			1: segment(1, commonpb.SegmentState_Flushed),
+			2: segment(2, commonpb.SegmentState_Flushed),
+			3: segment(3, commonpb.SegmentState_Flushed, 1, 2),
+			4: segment(4, commonpb.SegmentState_Flushed, 3),
+		}
+		flushed, _ := retrieveSegment(
+			segments,
+			typeutil.NewUniqueSet(1, 2, 3, 4),
+			make(typeutil.UniqueSet),
+			func(UniqueID) bool { return true },
+			func(UniqueID) bool { return true },
+		)
+
+		assert.ElementsMatch(t, []int64{1, 2}, flushed.Collect())
+	})
+
+	t.Run("deduplicates selected ancestors across multiple generations", func(t *testing.T) {
+		segments := map[int64]*meta.SegmentInfo{
+			1: segment(1, commonpb.SegmentState_Dropped),
+			2: segment(2, commonpb.SegmentState_Dropped),
+			3: segment(3, commonpb.SegmentState_Dropped, 1, 2),
+			4: segment(4, commonpb.SegmentState_Flushed, 1, 2),
+			5: segment(5, commonpb.SegmentState_Flushed, 3),
+		}
+		// Segment 5 remains serviceable while segment 4 falls back to 1 and 2.
+		// Recursive deduplication must remove 5 without selecting unready 3.
+		indexed := typeutil.NewUniqueSet(1, 2, 5)
+		flushed, dropped := retrieveSegment(
+			segments,
+			typeutil.NewUniqueSet(4, 5),
+			typeutil.NewUniqueSet(1, 2, 3),
+			func(segmentID UniqueID) bool { return indexed.Contain(segmentID) },
+			func(segmentID UniqueID) bool { return indexed.Contain(segmentID) },
+		)
+
+		assert.ElementsMatch(t, []int64{1, 2}, flushed.Collect())
+		assert.Equal(t, []int64{3}, dropped.Collect())
+	})
+
+	t.Run("keeps child when fallback parent is not explicitly ready", func(t *testing.T) {
+		segments := map[int64]*meta.SegmentInfo{
+			1: segment(1, commonpb.SegmentState_Dropped),
+			2: segment(2, commonpb.SegmentState_Flushed, 1),
+		}
+		flushed, dropped := retrieveSegment(
+			segments,
+			typeutil.NewUniqueSet(2),
+			typeutil.NewUniqueSet(1),
+			func(segmentID UniqueID) bool { return segmentID == 1 },
+			func(UniqueID) bool { return false },
+		)
+
+		assert.Equal(t, []int64{2}, flushed.Collect())
+		assert.Equal(t, []int64{1}, dropped.Collect())
+	})
+
+	t.Run("cancels fallback on partial ancestor coverage", func(t *testing.T) {
+		segments := map[int64]*meta.SegmentInfo{
+			1: segment(1, commonpb.SegmentState_Dropped),
+			2: segment(2, commonpb.SegmentState_Dropped),
+			3: segment(3, commonpb.SegmentState_Dropped, 1, 2),
+			4: segment(4, commonpb.SegmentState_Flushed, 1, 2),
+			5: segment(5, commonpb.SegmentState_Dropped),
+			6: segment(6, commonpb.SegmentState_Flushed, 3, 5),
+		}
+		indexed := typeutil.NewUniqueSet(1, 2, 6)
+		flushed, dropped := retrieveSegment(
+			segments,
+			typeutil.NewUniqueSet(4, 6),
+			typeutil.NewUniqueSet(1, 2, 3, 5),
+			func(segmentID UniqueID) bool { return indexed.Contain(segmentID) },
+			func(segmentID UniqueID) bool { return indexed.Contain(segmentID) },
+		)
+
+		assert.ElementsMatch(t, []int64{4, 6}, flushed.Collect())
+		assert.ElementsMatch(t, []int64{1, 2, 3, 5}, dropped.Collect())
+	})
+
+	t.Run("expands partial coverage through ready parents", func(t *testing.T) {
+		segments := map[int64]*meta.SegmentInfo{
+			1: segment(1, commonpb.SegmentState_Dropped),
+			2: segment(2, commonpb.SegmentState_Dropped),
+			3: segment(3, commonpb.SegmentState_Dropped, 1, 2),
+			4: segment(4, commonpb.SegmentState_Flushed, 1, 2),
+			5: segment(5, commonpb.SegmentState_Dropped),
+			6: segment(6, commonpb.SegmentState_Flushed, 3, 5),
+		}
+		indexed := typeutil.NewUniqueSet(1, 2, 3, 5, 6)
+		flushed, dropped := retrieveSegment(
+			segments,
+			typeutil.NewUniqueSet(4, 6),
+			typeutil.NewUniqueSet(1, 2, 3, 5),
+			func(segmentID UniqueID) bool { return indexed.Contain(segmentID) },
+			func(segmentID UniqueID) bool { return indexed.Contain(segmentID) },
+		)
+
+		assert.ElementsMatch(t, []int64{1, 2, 5}, flushed.Collect())
+		assert.Equal(t, []int64{3}, dropped.Collect())
+	})
+}
 
 func TestGetQueryVChanPositionsRetrieveM2N(t *testing.T) {
 	svr := newTestServer(t)
@@ -596,8 +834,9 @@ func TestGetQueryVChanPositions_Retrieve_unIndexed(t *testing.T) {
 		//        \         /     \        /                              |
 		//         \       /       \      /                               |
 		//           [16u]          [17u]       [18u](unsorted)     [20u](sorted)      [21i](unsorted)
-		// all leaf nodes are [1,2,3,4,5,6,7], but because segment3 has been gced, the leaf node becomes [7,8,9,10,4,5,6]
-		// should be returned: flushed: [7, 8, 9, 10, 4, 5, 6, 20, 21], growing: [18]
+		// Segments 7-15 are not valid fallbacks for the current frontier, so keep
+		// their children 16 and 17. The independent leaves 20 and 21 are unchanged.
+		// Expected: flushed [16, 17, 20, 21], growing [18].
 		svr := newTestServer(t)
 		defer closeTestServer(t, svr)
 		schema := meta.NewTestSchema()
@@ -972,9 +1211,9 @@ func TestGetQueryVChanPositions_Retrieve_unIndexed(t *testing.T) {
 		assert.NoError(t, err)
 
 		vchan := svr.handler.GetQueryVChanPositions(&meta.ChannelMeta{Name: "ch1", CollectionID: 0})
-		assert.ElementsMatch(t, []int64{7, 8, 9, 10, 4, 5, 6, 20, 21}, vchan.FlushedSegmentIds)
+		assert.ElementsMatch(t, []int64{16, 17, 20, 21}, vchan.FlushedSegmentIds)
 		assert.ElementsMatch(t, []int64{18}, vchan.UnflushedSegmentIds)
-		assert.ElementsMatch(t, []int64{1, 2, 19}, vchan.DroppedSegmentIds)
+		assert.ElementsMatch(t, []int64{1, 2, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 19}, vchan.DroppedSegmentIds)
 	})
 
 	t.Run("compaction iterate", func(t *testing.T) {
@@ -1893,7 +2132,7 @@ func TestGenSnapshot(t *testing.T) {
 	}).Build()
 	defer mock6.UnPatch()
 
-	mock7 := mockey.Mock((*index.IndexMeta).GetSegmentIndexesUnsafe).To(func(im *index.IndexMeta, collectionID, segmentID int64) map[int64]*model.SegmentIndex {
+	mock7 := mockey.Mock((*index.IndexMeta).GetSegmentIndexes).To(func(im *index.IndexMeta, collectionID, segmentID int64) map[int64]*model.SegmentIndex {
 		return map[int64]*model.SegmentIndex{}
 	}).Build()
 	defer mock7.UnPatch()
@@ -2090,7 +2329,7 @@ func TestGenSnapshot_UsesPerChannelSeekPositions(t *testing.T) {
 	}).Build()
 	defer mockCompactionTo.UnPatch()
 
-	mockSegmentIndexes := mockey.Mock((*index.IndexMeta).GetSegmentIndexesUnsafe).To(
+	mockSegmentIndexes := mockey.Mock((*index.IndexMeta).GetSegmentIndexes).To(
 		func(im *index.IndexMeta, collectionID, segmentID int64) map[int64]*model.SegmentIndex {
 			return map[int64]*model.SegmentIndex{}
 		}).Build()
@@ -2292,7 +2531,7 @@ func TestGenSnapshot_IncludesV3ManifestOnlySegment(t *testing.T) {
 	}).Build()
 	defer mockCompactionTo.UnPatch()
 
-	mockSegmentIndexes := mockey.Mock((*index.IndexMeta).GetSegmentIndexesUnsafe).To(
+	mockSegmentIndexes := mockey.Mock((*index.IndexMeta).GetSegmentIndexes).To(
 		func(im *index.IndexMeta, collectionID, segmentID int64) map[int64]*model.SegmentIndex {
 			return map[int64]*model.SegmentIndex{}
 		}).Build()
@@ -2425,7 +2664,7 @@ func TestUncompressIndexFilesPreservesIndexStorePathVersion(t *testing.T) {
 		},
 	}
 
-	mockGetSegmentIndexes := mockey.Mock((*index.IndexMeta).GetSegmentIndexesUnsafe).To(func(im *index.IndexMeta, collectionID, segmentID int64) map[int64]*model.SegmentIndex {
+	mockGetSegmentIndexes := mockey.Mock((*index.IndexMeta).GetSegmentIndexes).To(func(im *index.IndexMeta, collectionID, segmentID int64) map[int64]*model.SegmentIndex {
 		return map[int64]*model.SegmentIndex{
 			10: {
 				CollectionID:          collectionID,
@@ -2471,6 +2710,54 @@ func TestUncompressIndexFilesPreservesIndexStorePathVersion(t *testing.T) {
 	require.Len(t, indexFiles, 1)
 	assert.Empty(t, indexFiles[0].GetIndexType())
 	assert.Equal(t, "HNSW", meta.GetIndexType(indexFiles[0].GetIndexParams()))
+}
+
+func TestUncompressIndexFilesLegacyRowDomain(t *testing.T) {
+	handler := &ServerHandler{
+		s: &Server{
+			meta: &meta.Meta{
+				ChunkManager: storage.NewLocalChunkManager(objectstorage.RootPath("files")),
+			},
+			domainMetas: domainMetas{indexMeta: &index.IndexMeta{}},
+		},
+	}
+
+	mockGetSegmentIndexes := mockey.Mock((*index.IndexMeta).GetSegmentIndexes).To(func(im *index.IndexMeta, collectionID, segmentID int64) map[int64]*model.SegmentIndex {
+		return map[int64]*model.SegmentIndex{
+			10: {
+				CollectionID:          collectionID,
+				PartitionID:           20,
+				SegmentID:             segmentID,
+				IndexID:               10,
+				IndexType:             "BITMAP",
+				BuildID:               30,
+				IndexVersion:          40,
+				IndexState:            commonpb.IndexState_Finished,
+				IndexFileKeys:         []string{"index_data"},
+				IndexStorePathVersion: indexpb.IndexStorePathVersion_INDEX_STORE_PATH_VERSION_BUILD_ROOTED,
+				LegacyRowDomain:       true,
+			},
+		}
+	}).Build()
+	defer mockGetSegmentIndexes.UnPatch()
+
+	mockFieldID := mockey.Mock((*index.IndexMeta).GetFieldIDByIndexID).Return(int64(100)).Build()
+	defer mockFieldID.UnPatch()
+
+	mockIndexName := mockey.Mock((*index.IndexMeta).GetIndexNameByID).Return("sub_idx").Build()
+	defer mockIndexName.UnPatch()
+
+	mockIndexParams := mockey.Mock((*index.IndexMeta).GetIndexParams).To(func(*index.IndexMeta, UniqueID, UniqueID) []*commonpb.KeyValuePair {
+		return []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: "BITMAP"}}
+	}).Build()
+	defer mockIndexParams.UnPatch()
+
+	mockTypeParams := mockey.Mock((*index.IndexMeta).GetTypeParams).Return(nil).Build()
+	defer mockTypeParams.UnPatch()
+
+	indexFiles := uncompressIndexFiles(handler, 1, 2)
+	require.Len(t, indexFiles, 1)
+	assert.Contains(t, indexFiles[0].GetIndexParams(), &commonpb.KeyValuePair{Key: common.LegacyRowDomainKey, Value: "true"})
 }
 
 func TestUncompressJsonStatsForSnapshotPaths(t *testing.T) {
@@ -2612,7 +2899,7 @@ func TestGenSnapshot_CommitTimestamp(t *testing.T) {
 		}).Build()
 		mockers = append(mockers, m4)
 
-		m5 := mockey.Mock((*index.IndexMeta).GetSegmentIndexesUnsafe).To(func(im *index.IndexMeta, collectionID, segmentID int64) map[int64]*model.SegmentIndex {
+		m5 := mockey.Mock((*index.IndexMeta).GetSegmentIndexes).To(func(im *index.IndexMeta, collectionID, segmentID int64) map[int64]*model.SegmentIndex {
 			return map[int64]*model.SegmentIndex{}
 		}).Build()
 		mockers = append(mockers, m5)
@@ -2702,4 +2989,279 @@ func TestServerHandler_GetCollectionRetry(t *testing.T) {
 		assert.ErrorIs(t, err, merr.ErrCollectionNotFound)
 		assert.Nil(t, coll)
 	})
+}
+
+func TestGenSnapshotDuringActiveRestore(t *testing.T) {
+	h := newServerHandler(&Server{meta: &meta.Meta{HasActiveCopySegmentJob: func(id int64) bool { return id == 100 }}})
+	data, err := h.GenSnapshot(t.Context(), 100)
+	require.ErrorIs(t, err, merr.ErrServiceNotReady)
+	require.Nil(t, data)
+}
+
+func TestGenSnapshot_CapturesV3StatsAndMergesCompactToDeltalogs(t *testing.T) {
+	ctx := context.Background()
+	schema := &schemapb.CollectionSchema{
+		Name: "v3_snap",
+		Fields: []*schemapb.FieldSchema{
+			{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+			{FieldID: 101, Name: "vec", DataType: schemapb.DataType_FloatVector},
+		},
+	}
+	handler := &ServerHandler{
+		s: &Server{
+			broker:      broker.NewCoordinatorBroker(meta.NewMockMixCoord()),
+			meta:        &meta.Meta{},
+			domainMetas: domainMetas{indexMeta: &index.IndexMeta{}},
+		},
+	}
+
+	mockDescribe := mockey.Mock((*meta.MockMixCoord).DescribeCollectionInternal).To(
+		func(_ *meta.MockMixCoord, _ context.Context, _ *milvuspb.DescribeCollectionRequest) (*milvuspb.DescribeCollectionResponse, error) {
+			return &milvuspb.DescribeCollectionResponse{
+				Status:              merr.Success(),
+				Schema:              schema,
+				ShardsNum:           1,
+				NumPartitions:       1,
+				ConsistencyLevel:    commonpb.ConsistencyLevel_Strong,
+				CollectionID:        200,
+				VirtualChannelNames: []string{"ch-1"},
+			}, nil
+		}).Build()
+	defer mockDescribe.UnPatch()
+
+	mockShowPartitions := mockey.Mock((*meta.MockMixCoord).ShowPartitionsInternal).To(
+		func(_ *meta.MockMixCoord, _ context.Context, _ *milvuspb.ShowPartitionsRequest) (*milvuspb.ShowPartitionsResponse, error) {
+			return &milvuspb.ShowPartitionsResponse{
+				Status:         merr.Success(),
+				PartitionIDs:   []int64{10},
+				PartitionNames: []string{"_default"},
+			}, nil
+		}).Build()
+	defer mockShowPartitions.UnPatch()
+
+	mockSeekPositions := mockey.Mock((*ServerHandler).GetSnapshotSeekPositions).To(
+		func(_ *ServerHandler, _ context.Context, _ UniqueID, _ ...UniqueID) ([]*msgpb.MsgPosition, uint64, error) {
+			return []*msgpb.MsgPosition{
+				{ChannelName: "ch-1", Timestamp: 1000, MsgID: []byte{1}},
+			}, uint64(1000), nil
+		}).Build()
+	defer mockSeekPositions.UnPatch()
+
+	mockIndexes := mockey.Mock((*index.IndexMeta).GetIndexesForCollection).To(func(_ *index.IndexMeta, _ UniqueID, _ string) []*model.Index {
+		return nil
+	}).Build()
+	defer mockIndexes.UnPatch()
+
+	manifestPath := packed.MarshalManifestPath("files/insert_log/200/10/3001", 2)
+	srcStats := &datapb.Statistics{
+		InsertBinlogSize:   256 * 1024 * 1024,
+		StatsBinlogSize:    8192,
+		DeltaBinlogSize:    1024,
+		DeleteNumRows:      10,
+		InsertBinlogCount:  2,
+		DeltaBinlogCount:   1,
+		TimestampQuantiles: []int64{10, 20, 30, 40, 50},
+		TimestampFrom:      10,
+		TimestampTo:        50,
+		DeltaTimestampFrom: 60,
+		DeltaTimestampTo:   70,
+		NullCounts:         map[int64]int64{101: 3},
+		LoadResource: &datapb.LoadResourceStatistics{
+			ColumnGroups: []*datapb.ColumnGroupStatistics{{GroupId: 0, FieldIds: []int64{0, 1, 100}, MemorySize: 256 * 1024 * 1024}},
+		},
+		Formats:            []string{"parquet"},
+		ValidElementCounts: map[int64]int64{102: 50},
+	}
+
+	v3WithStats := meta.NewSegmentInfo(&datapb.SegmentInfo{
+		ID:             3001,
+		CollectionID:   200,
+		PartitionID:    10,
+		InsertChannel:  "ch-1",
+		NumOfRows:      10000,
+		Level:          datapb.SegmentLevel_L1,
+		State:          commonpb.SegmentState_Flushed,
+		StartPosition:  &msgpb.MsgPosition{ChannelName: "ch-1", Timestamp: 100},
+		DmlPosition:    &msgpb.MsgPosition{ChannelName: "ch-1", Timestamp: 200},
+		StorageVersion: storage.StorageV3,
+		ManifestPath:   manifestPath,
+		Stats:          proto.Clone(srcStats).(*datapb.Statistics),
+	})
+	v3ZeroStats := meta.NewSegmentInfo(&datapb.SegmentInfo{
+		ID:             3002,
+		CollectionID:   200,
+		PartitionID:    10,
+		InsertChannel:  "ch-1",
+		NumOfRows:      500,
+		Level:          datapb.SegmentLevel_L1,
+		State:          commonpb.SegmentState_Flushed,
+		StartPosition:  &msgpb.MsgPosition{ChannelName: "ch-1", Timestamp: 100},
+		DmlPosition:    &msgpb.MsgPosition{ChannelName: "ch-1", Timestamp: 200},
+		StorageVersion: storage.StorageV3,
+		ManifestPath:   packed.MarshalManifestPath("files/insert_log/200/10/3002", 2),
+	})
+	v3BinlogDerived := &meta.SegmentInfo{
+		SegmentInfo: &datapb.SegmentInfo{
+			ID:             3003,
+			CollectionID:   200,
+			PartitionID:    10,
+			InsertChannel:  "ch-1",
+			NumOfRows:      100,
+			Level:          datapb.SegmentLevel_L1,
+			State:          commonpb.SegmentState_Flushed,
+			StartPosition:  &msgpb.MsgPosition{ChannelName: "ch-1", Timestamp: 100},
+			DmlPosition:    &msgpb.MsgPosition{ChannelName: "ch-1", Timestamp: 200},
+			StorageVersion: storage.StorageV3,
+			ManifestPath:   packed.MarshalManifestPath("files/insert_log/200/10/3003", 2),
+			Binlogs: []*datapb.FieldBinlog{
+				{FieldID: 100, Binlogs: []*datapb.Binlog{{LogID: 1, EntriesNum: 100, MemorySize: 800}}},
+				{FieldID: 101, Binlogs: []*datapb.Binlog{{LogID: 2, EntriesNum: 100, MemorySize: 3296}}},
+			},
+		},
+	}
+	v3PartialBinlogs := meta.NewSegmentInfo(&datapb.SegmentInfo{
+		ID:             3004,
+		CollectionID:   200,
+		PartitionID:    10,
+		InsertChannel:  "ch-1",
+		NumOfRows:      1000,
+		Level:          datapb.SegmentLevel_L1,
+		State:          commonpb.SegmentState_Flushed,
+		StartPosition:  &msgpb.MsgPosition{ChannelName: "ch-1", Timestamp: 100},
+		DmlPosition:    &msgpb.MsgPosition{ChannelName: "ch-1", Timestamp: 200},
+		StorageVersion: storage.StorageV3,
+		ManifestPath:   packed.MarshalManifestPath("files/insert_log/200/10/3004", 2),
+		Binlogs: []*datapb.FieldBinlog{{
+			FieldID: 999,
+			Binlogs: []*datapb.Binlog{{LogID: 1, EntriesNum: 100, MemorySize: 512}},
+		}},
+		Stats: &datapb.Statistics{},
+	})
+	v3ReloadedDeleteOnly := meta.NewSegmentInfo(&datapb.SegmentInfo{
+		ID:             3005,
+		CollectionID:   200,
+		PartitionID:    10,
+		InsertChannel:  "ch-1",
+		NumOfRows:      1000,
+		Level:          datapb.SegmentLevel_L1,
+		State:          commonpb.SegmentState_Flushed,
+		StartPosition:  &msgpb.MsgPosition{ChannelName: "ch-1", Timestamp: 100},
+		DmlPosition:    &msgpb.MsgPosition{ChannelName: "ch-1", Timestamp: 200},
+		StorageVersion: storage.StorageV3,
+		ManifestPath:   packed.MarshalManifestPath("files/insert_log/200/10/3005", 2),
+		Stats: &datapb.Statistics{
+			DeltaBinlogSize:    2048,
+			DeleteNumRows:      50,
+			DeltaBinlogCount:   1,
+			DeltaTimestampFrom: 110,
+			DeltaTimestampTo:   120,
+		},
+	})
+	v3NilStatsPartialBinlogs := &meta.SegmentInfo{
+		SegmentInfo: &datapb.SegmentInfo{
+			ID:             3006,
+			CollectionID:   200,
+			PartitionID:    10,
+			InsertChannel:  "ch-1",
+			NumOfRows:      1000,
+			Level:          datapb.SegmentLevel_L1,
+			State:          commonpb.SegmentState_Flushed,
+			StartPosition:  &msgpb.MsgPosition{ChannelName: "ch-1", Timestamp: 100},
+			DmlPosition:    &msgpb.MsgPosition{ChannelName: "ch-1", Timestamp: 200},
+			StorageVersion: storage.StorageV3,
+			ManifestPath:   packed.MarshalManifestPath("files/insert_log/200/10/3006", 2),
+			Binlogs: []*datapb.FieldBinlog{{
+				FieldID: 999,
+				Binlogs: []*datapb.Binlog{{LogID: 1, EntriesNum: 100, MemorySize: 512}},
+			}},
+		},
+	}
+	v2Segment := meta.NewSegmentInfo(&datapb.SegmentInfo{
+		ID:             3007,
+		CollectionID:   200,
+		PartitionID:    10,
+		InsertChannel:  "ch-1",
+		NumOfRows:      100,
+		Level:          datapb.SegmentLevel_L1,
+		State:          commonpb.SegmentState_Flushed,
+		StartPosition:  &msgpb.MsgPosition{ChannelName: "ch-1", Timestamp: 100},
+		DmlPosition:    &msgpb.MsgPosition{ChannelName: "ch-1", Timestamp: 200},
+		StorageVersion: storage.StorageV2,
+		Binlogs: []*datapb.FieldBinlog{{
+			FieldID: 100,
+			Binlogs: []*datapb.Binlog{{LogID: 1, EntriesNum: 100, MemorySize: 4096}},
+		}},
+	})
+
+	candidates := []*meta.SegmentInfo{v3WithStats, v3ZeroStats, v3BinlogDerived, v3PartialBinlogs, v3ReloadedDeleteOnly, v3NilStatsPartialBinlogs, v2Segment}
+	mockSelect := mockey.Mock((*meta.Meta).SelectSegments).To(func(_ *meta.Meta, _ context.Context, _ ...meta.SegmentFilter) []*meta.SegmentInfo {
+		return candidates
+	}).Build()
+	defer mockSelect.UnPatch()
+
+	mockIndexFiles := mockey.Mock(uncompressIndexFiles).Return(nil).Build()
+	defer mockIndexFiles.UnPatch()
+
+	mockCompactDelta := mockey.Mock((*ServerHandler).GetDeltaLogFromCompactTo).To(func(_ *ServerHandler, _ context.Context, segID UniqueID) ([]*datapb.FieldBinlog, error) {
+		if segID == 3001 {
+			return []*datapb.FieldBinlog{{
+				Binlogs: []*datapb.Binlog{{
+					LogPath:       "files/delta_log/200/10/3000/99",
+					EntriesNum:    5,
+					MemorySize:    512,
+					TimestampFrom: 55,
+					TimestampTo:   95,
+				}},
+			}}, nil
+		}
+		return nil, nil
+	}).Build()
+	defer mockCompactDelta.UnPatch()
+
+	snap, err := handler.GenSnapshot(ctx, 200)
+	require.NoError(t, err)
+	require.Len(t, snap.Segments, 7)
+
+	// Live metadata must remain unmodified by GenSnapshot.
+	assert.Nil(t, v3BinlogDerived.Stats)
+	assert.Nil(t, v3NilStatsPartialBinlogs.Stats)
+
+	// 3001: full insert/resource stats preserved + compactTo delta incrementally merged.
+	got3001 := snap.Segments[0].GetStats()
+	require.NotNil(t, got3001)
+	assert.Equal(t, int64(256*1024*1024), got3001.GetInsertBinlogSize())
+	assert.Equal(t, int64(8192), got3001.GetStatsBinlogSize())
+	assert.Equal(t, int64(1024+512), got3001.GetDeltaBinlogSize())
+	assert.Equal(t, int64(10+5), got3001.GetDeleteNumRows())
+	assert.Equal(t, int64(2), got3001.GetDeltaBinlogCount())
+	assert.Equal(t, uint64(55), got3001.GetDeltaTimestampFrom())
+	assert.Equal(t, uint64(95), got3001.GetDeltaTimestampTo())
+	assert.Equal(t, []string{"parquet"}, got3001.GetFormats())
+	assert.Len(t, got3001.GetLoadResource().GetColumnGroups(), 1)
+
+	// 3002: nonempty non-L0 V3 with all-zero stats emits nil Stats.
+	assert.Nil(t, snap.Segments[1].GetStats())
+
+	// 3003: nil Stats on a live V3 segment stays nil rather than deriving from potentially stale PB Binlogs
+	// (restore recomputes exact stats directly from the copied manifest data).
+	assert.Nil(t, snap.Segments[2].GetStats())
+
+	// 3004: empty Stats with partial V3 Binlogs stays nil (not frozen as authoritative Stats).
+	assert.Nil(t, snap.Segments[3].GetStats())
+
+	// 3005: reloaded V3 segment with zero insert bytes retains known delete counters.
+	got3005 := snap.Segments[4].GetStats()
+	require.NotNil(t, got3005)
+	assert.Equal(t, int64(0), got3005.GetInsertBinlogSize())
+	assert.Equal(t, int64(50), got3005.GetDeleteNumRows())
+	assert.Equal(t, int64(2048), got3005.GetDeltaBinlogSize())
+	assert.Equal(t, int64(1), got3005.GetDeltaBinlogCount())
+	assert.Equal(t, uint64(110), got3005.GetDeltaTimestampFrom())
+	assert.Equal(t, uint64(120), got3005.GetDeltaTimestampTo())
+
+	// 3006: catalog-recovered V3 segment with nil Stats and partial Binlogs stays nil.
+	assert.Nil(t, snap.Segments[5].GetStats())
+
+	// 3007: Storage V2 segment leaves SegmentDescription.Stats nil (recomputed from Binlogs).
+	assert.Nil(t, snap.Segments[6].GetStats())
 }

@@ -38,6 +38,7 @@
 #include "common/StructElementOffsets.h"
 #include "common/BitsetView.h"
 #include "common/EasyAssert.h"
+#include "common/FieldData.h"
 #include "common/FieldMeta.h"
 #include "common/Geometry.h"
 #include "common/Json.h"
@@ -50,6 +51,7 @@
 #include "common/SystemProperty.h"
 #include "common/Tracer.h"
 #include "common/Types.h"
+#include "exec/expression/ExprCacheGeneration.h"
 #include "common/VectorArray.h"
 #include "common/protobuf_utils.h"
 #include "common/type_c.h"
@@ -103,6 +105,55 @@ class SegmentReadSnapshot {
  public:
     virtual ~SegmentReadSnapshot() = default;
 
+    // Choose the data source and open it against this same generation.
+    // The returned metadata is borrowed for the lifetime of this snapshot.
+    virtual bool
+    HasIndex(FieldId field_id) const = 0;
+
+    virtual std::shared_ptr<const SkipIndex>
+    GetSkipIndex() const = 0;
+
+    virtual bool
+    HasJsonIndex(FieldId field_id) const = 0;
+
+    virtual cachinglayer::PinWrapper<index::TextMatchIndex*>
+    GetTextIndex(OpContext* op_ctx, FieldId field_id) const = 0;
+
+    virtual const FieldMeta&
+    GetFieldMeta(FieldId field_id) const = 0;
+
+    virtual cachinglayer::PinWrapper<index::NgramInvertedIndex*>
+    GetNgramIndex(OpContext* op_ctx, FieldId field_id) const = 0;
+
+    virtual cachinglayer::PinWrapper<index::NgramInvertedIndex*>
+    GetNgramIndexForJson(OpContext* op_ctx,
+                         FieldId field_id,
+                         const std::string& nested_path) const = 0;
+
+    virtual bool
+    HasRawData(FieldId field_id) const = 0;
+
+    virtual std::vector<PinWrapper<const index::IndexBase*>>
+    PinJsonIndex(OpContext* op_ctx,
+                 FieldId field_id,
+                 const std::string& path,
+                 DataType data_type,
+                 bool any_type,
+                 bool is_array) const = 0;
+
+    virtual bool
+    HasFieldData(FieldId field_id) const = 0;
+
+    virtual std::vector<PinWrapper<const index::IndexBase*>>
+    PinIndex(OpContext* op_ctx,
+             FieldId field_id,
+             bool include_ngram = false) const = 0;
+
+    virtual exec::ExprCacheGenerationPtr
+    GetExprCacheGeneration() const {
+        return nullptr;
+    }
+
     // Layout lookups can open lazy column-group metadata. Query callers must
     // supply their context even when no raw data is being pinned yet.
     virtual int64_t
@@ -151,6 +202,8 @@ class SegmentReadSnapshot {
     virtual SchemaPtr
     get_schema_snapshot() const = 0;
 };
+
+using SegmentReadSnapshotPtr = std::shared_ptr<const SegmentReadSnapshot>;
 
 // common interface of SegmentSealed and SegmentGrowing used by C API
 class SegmentInterface {
@@ -302,18 +355,6 @@ class SegmentInterface {
                  bool any_type,
                  bool is_array) const {
         return {};
-    }
-
-    // Returns the nested path of the JsonFlatIndex that would match
-    // query_path for field_id, or empty string if no JsonFlatIndex covers
-    // this path. Reads segment-level JSON index metadata directly -- does
-    // NOT pin the index cell. Used by expression DetermineExecPath() to
-    // check path compatibility without triggering a tiered-storage cold
-    // fetch when the decision is going to be RawData anyway.
-    virtual std::string
-    GetJsonFlatIndexNestedPath(FieldId field_id,
-                               std::string_view query_path) const {
-        return "";
     }
 
     virtual std::vector<PinWrapper<const index::IndexBase*>>
@@ -484,19 +525,23 @@ class SegmentInternalInterface : public SegmentInterface {
 
     // Applies validity for a contiguous segment-level logical-row range.
     virtual void
-    ApplyFieldValidDataByRange(milvus::OpContext* op_ctx,
-                               FieldId field_id,
-                               int64_t logical_offset,
-                               int64_t count,
-                               TargetBitmapView valid_result) const = 0;
+    ApplyFieldValidDataByRange(
+        milvus::OpContext* op_ctx,
+        FieldId field_id,
+        int64_t logical_offset,
+        int64_t count,
+        TargetBitmapView valid_result,
+        const SegmentReadSnapshot* read_snapshot = nullptr) const = 0;
 
     // Offsets are segment-level row offsets. valid_result must have count bits.
     virtual void
-    ApplyFieldValidDataByOffsets(milvus::OpContext* op_ctx,
-                                 FieldId field_id,
-                                 const int64_t* offsets,
-                                 int64_t count,
-                                 TargetBitmapView valid_result) const = 0;
+    ApplyFieldValidDataByOffsets(
+        milvus::OpContext* op_ctx,
+        FieldId field_id,
+        const int64_t* offsets,
+        int64_t count,
+        TargetBitmapView valid_result,
+        const SegmentReadSnapshot* read_snapshot = nullptr) const = 0;
 
     virtual std::shared_ptr<ChunkedColumnInterface>
     GetChunkedColumn(FieldId field_id) const {
@@ -632,6 +677,21 @@ class SegmentInternalInterface : public SegmentInterface {
            bool enable_expr_cache = false,
            milvus::tracer::SpanPtr trace_span = nullptr) const override;
 
+    // C entry points pass the snapshot they validated under the read lease.
+    // Direct callers use Search/Retrieve to pin once at the C++ entry.
+    std::unique_ptr<SearchResult>
+    SearchWithSnapshot(const SegmentReadSnapshotPtr& snapshot,
+                       const query::Plan* Plan,
+                       const query::PlaceholderGroup* placeholder_group,
+                       Timestamp timestamp,
+                       const folly::CancellationToken& cancel_token,
+                       int32_t consistency_level,
+                       Timestamp collection_ttl,
+                       int64_t entity_ttl_physical_time_us = 0,
+                       bool filter_only = false,
+                       bool enable_expr_cache = false,
+                       milvus::tracer::SpanPtr trace_span = nullptr) const;
+
     void
     FillPrimaryKeys(const query::Plan* plan,
                     SearchResult& results,
@@ -657,19 +717,43 @@ class SegmentInternalInterface : public SegmentInterface {
              int64_t entity_ttl_physical_time_us = 0) const override;
 
     std::unique_ptr<proto::segcore::RetrieveResults>
+    RetrieveWithSnapshot(const SegmentReadSnapshotPtr& snapshot,
+                         tracer::TraceContext* trace_ctx,
+                         const query::RetrievePlan* Plan,
+                         Timestamp timestamp,
+                         int64_t limit_size,
+                         bool ignore_non_pk,
+                         const folly::CancellationToken& cancel_token,
+                         int32_t consistency_level,
+                         Timestamp collection_ttl,
+                         int64_t entity_ttl_physical_time_us = 0) const;
+
+    std::unique_ptr<proto::segcore::RetrieveResults>
     Retrieve(tracer::TraceContext* trace_ctx,
              const query::RetrievePlan* Plan,
              const int64_t* offsets,
              int64_t size,
              const folly::CancellationToken& cancel_token) const override;
 
+    std::unique_ptr<proto::segcore::RetrieveResults>
+    RetrieveWithSnapshot(const SegmentReadSnapshotPtr& snapshot,
+                         tracer::TraceContext* trace_ctx,
+                         const query::RetrievePlan* Plan,
+                         const int64_t* offsets,
+                         int64_t size,
+                         const folly::CancellationToken& cancel_token) const;
+
     virtual bool
     HasIndex(FieldId field_id) const = 0;
 
     bool
     FieldAccessible(FieldId field_id) const {
-        return HasFieldData(field_id) || HasIndex(field_id);
+        return FieldAccessible(field_id, CaptureReadSnapshot());
     }
+
+    bool
+    FieldAccessible(FieldId field_id,
+                    const SegmentReadSnapshotPtr& snapshot) const;
 
     // Returns whether the segment's loaded manifest contains the storage
     // column. Non-manifest segment types default to true.
@@ -683,7 +767,7 @@ class SegmentInternalInterface : public SegmentInterface {
         return true;
     }
 
-    // JSON indexes (JsonFlatIndex + JSON-cast scalar) live in a separate
+    // Typed JSON-path indexes live in a separate
     // per-segment container from the scalar/vector/binlog index bitsets, so
     // they are checked via this dedicated API rather than widening HasIndex().
     // Default returns false for segment types that never build JSON indexes
@@ -842,7 +926,8 @@ class SegmentInternalInterface : public SegmentInterface {
     virtual void
     search_ids(BitsetType& bitset,
                const IdArray& id_array,
-               milvus::OpContext* op_ctx = nullptr) const = 0;
+               milvus::OpContext* op_ctx = nullptr,
+               const SegmentReadSnapshot* read_snapshot = nullptr) const = 0;
 
     /**
      * Sort all candidates in ascending order, and then return the limit smallest.
@@ -856,7 +941,9 @@ class SegmentInternalInterface : public SegmentInterface {
      * @return All candidates offsets.
      */
     virtual std::pair<std::vector<OffsetMap::OffsetType>, bool>
-    find_first_n(int64_t limit, const BitsetTypeView& bitset) const = 0;
+    find_first_n(int64_t limit,
+                 const BitsetTypeView& bitset,
+                 milvus::OpContext* op_ctx) const = 0;
 
     /**
      * Element-level version of find_first_n.
@@ -870,13 +957,14 @@ class SegmentInternalInterface : public SegmentInterface {
      *   - vector of element_indices per doc (element_indices[i] for doc_offsets[i])
      *   - has_more_result flag
      */
-    virtual std::
-        tuple<std::vector<int64_t>, std::vector<std::vector<int32_t>>, bool>
-        find_first_n_element(
-            int64_t limit,
-            const BitsetTypeView& element_bitset,
-            const IStructElementOffsets* struct_element_offsets,
-            const std::optional<QueryIteratorCursor>& cursor) const = 0;
+    virtual std::tuple<std::vector<int64_t>,
+                       std::vector<std::vector<int32_t>>,
+                       bool>
+    find_first_n_element(int64_t limit,
+                         const BitsetTypeView& element_bitset,
+                         const IStructElementOffsets* struct_element_offsets,
+                         const std::optional<QueryIteratorCursor>& cursor,
+                         milvus::OpContext* op_ctx) const = 0;
 
     void
     FillTargetEntryDirectly(
@@ -895,6 +983,18 @@ class SegmentInternalInterface : public SegmentInterface {
 
     void
     FillTargetEntry(
+        tracer::TraceContext* trace_ctx,
+        const query::RetrievePlan* plan,
+        const std::unique_ptr<proto::segcore::RetrieveResults>& results,
+        const int64_t* offsets,
+        int64_t size,
+        bool ignore_non_pk,
+        bool fill_ids,
+        milvus::OpContext* op_ctx = nullptr) const;
+
+    void
+    FillTargetEntryWithSnapshot(
+        const SegmentReadSnapshotPtr& snapshot,
         tracer::TraceContext* trace_ctx,
         const query::RetrievePlan* plan,
         const std::unique_ptr<proto::segcore::RetrieveResults>& results,
@@ -1028,15 +1128,18 @@ class SegmentInternalInterface : public SegmentInterface {
     pk_range(milvus::OpContext* op_ctx,
              proto::plan::OpType op,
              const PkType& pk,
-             BitsetTypeView& bitset) const = 0;
+             BitsetTypeView& bitset,
+             const SegmentReadSnapshot* read_snapshot = nullptr) const = 0;
 
     virtual void
-    pk_binary_range(milvus::OpContext* op_ctx,
-                    const PkType& lower_pk,
-                    bool lower_inclusive,
-                    const PkType& upper_pk,
-                    bool upper_inclusive,
-                    BitsetTypeView& bitset) const = 0;
+    pk_binary_range(
+        milvus::OpContext* op_ctx,
+        const PkType& lower_pk,
+        bool lower_inclusive,
+        const PkType& upper_pk,
+        bool upper_inclusive,
+        BitsetTypeView& bitset,
+        const SegmentReadSnapshot* read_snapshot = nullptr) const = 0;
 
  protected:
     // mutex protecting rw options on schema_
@@ -1082,6 +1185,20 @@ BulkSubscriptWithSnapshot(
     const int64_t* seg_offsets,
     int64_t count,
     const std::vector<std::string>* dynamic_field_names = nullptr);
+
+// Typed scalar projection for ProjectNode: primitive and STRING/VARCHAR/TEXT
+// fields, including TIMESTAMPTZ, using native widths. JSON, GEOMETRY and ARRAY
+// are unsupported. A null snapshot reads live state.
+FieldDataPtr
+BulkSubscriptWithSnapshot(
+    const SegmentInternalInterface* segment,
+    const std::shared_ptr<const SegmentReadSnapshot>& read_snapshot,
+    milvus::OpContext* op_ctx,
+    FieldId field_id,
+    DataType data_type,
+    const int64_t* seg_offsets,
+    int64_t count,
+    TargetBitmap& valid_view);
 
 }  // namespace milvus::segcore
 

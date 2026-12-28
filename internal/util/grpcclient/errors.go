@@ -36,6 +36,12 @@ type errConnect struct {
 
 // Error implements error interface.
 func (e errConnect) Error() string {
+	if e.err == nil {
+		if e.addr == "" {
+			return "failed to connect"
+		}
+		return fmt.Sprintf("failed to connect %s", e.addr)
+	}
 	return fmt.Sprintf("failed to connect %s, reason: %s", e.addr, e.err.Error())
 }
 

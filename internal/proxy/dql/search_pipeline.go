@@ -1257,6 +1257,7 @@ type requeryOperator struct {
 	dbName             string
 	collectionName     string
 	collectionID       int64
+	schemaVersion      int32
 	notReturnAllMeta   bool
 	partitionNames     []string
 	partitionIDs       []int64
@@ -1288,12 +1289,15 @@ func newRequeryOperator(t *SearchTask, _ map[string]any) (operator, error) {
 	for _, orderByField := range t.orderByFields {
 		outputFieldNames.Insert(orderByField.OutputFieldName)
 	}
-	// Add highlight dynamic fields to requery output
 	if t.highlighter != nil {
-		highlightDynFields := t.highlighter.DynamicFieldNames()
-		if len(highlightDynFields) > 0 {
-			outputFieldNames.Insert(highlightDynFields...)
+		for _, id := range t.highlighter.FieldIDs() {
+			field, err := t.schema.SchemaHelper.GetFieldFromID(id)
+			if err != nil {
+				return nil, merr.WrapErrServiceInternalErr(err, "cannot resolve planned highlight field %d", id)
+			}
+			outputFieldNames.Insert(field.GetName())
 		}
+		outputFieldNames.Insert(t.highlighter.DynamicFieldNames()...)
 	}
 	queryChannelsNode := make(map[string]int64)
 	if t.queryChannelsNode != nil {
@@ -1317,6 +1321,7 @@ func newRequeryOperator(t *SearchTask, _ map[string]any) (operator, error) {
 		dbName:             dbName,
 		collectionName:     collectionName,
 		collectionID:       t.GetCollectionID(),
+		schemaVersion:      t.schema.GetVersion(),
 		primaryFieldSchema: pkField,
 		queryChannelsTs:    t.queryChannelsTs,
 		queryChannelsNode:  queryChannelsNode,
@@ -1380,6 +1385,7 @@ func (op *requeryOperator) requery(ctx context.Context, span trace.Span, ids *sc
 		preferredNodes[k] = v
 	}
 	qt := &QueryTask{
+		requerySchemaVersion: &op.schemaVersion,
 		baseTask: baseTask{
 			MetaCache: op.node.GetMetaCache(),
 		},

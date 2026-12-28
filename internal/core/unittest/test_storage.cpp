@@ -10,8 +10,10 @@
 // or implied. See the License for the specific language governing permissions and limitations under the License
 
 #include <arrow/array/builder_primitive.h>
+#include <arrow/io/type_fwd.h>
 #include <arrow/scalar.h>
 #include <arrow/util/byte_size.h>
+#include <arrow/util/thread_pool.h>
 #include <boost/filesystem/path.hpp>
 #include <gtest/gtest.h>
 #include <algorithm>
@@ -116,6 +118,40 @@ get_azure_storage_config() {
                           100};
 }
 
+TEST(StorageRuntimeDeathTest, ConfiguresBothPoolsAndPreservesFailure) {
+    // Rust runtime configuration is process-wide and cannot be reset.
+    ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+    ASSERT_EXIT(
+        {
+            const auto invalid = InitStorageRuntime(0, 3);
+            if (invalid.error_code != milvus::ConfigInvalid) {
+                std::_Exit(1);
+            }
+            std::free(const_cast<char*>(invalid.error_msg));
+
+            const auto status = InitStorageRuntime(2, 3);
+            if (status.error_code != 0 ||
+                arrow::GetCpuThreadPoolCapacity() != 2 ||
+                arrow::io::GetIOThreadPoolCapacity() != 3) {
+                std::_Exit(2);
+            }
+
+            const auto repeated = InitStorageRuntime(4, 5);
+            const bool preserved =
+                repeated.error_code == milvus::UnexpectedError &&
+                std::string(repeated.error_msg)
+                        .find("already been configured") != std::string::npos;
+            std::free(const_cast<char*>(repeated.error_msg));
+            if (!preserved || arrow::GetCpuThreadPoolCapacity() != 2 ||
+                arrow::io::GetIOThreadPoolCapacity() != 3) {
+                std::_Exit(3);
+            }
+            std::_Exit(0);
+        },
+        ::testing::ExitedWithCode(0),
+        "");
+}
+
 class StorageTest : public testing::Test {
  public:
     StorageTest() {
@@ -160,50 +196,57 @@ TEST_F(StorageTest, ReadMediumTypeRejectsForeignMagicNumber) {
 }
 
 TEST_F(StorageTest, S3ErrorClassification) {
-    constexpr auto kNoCode = Aws::Http::HttpResponseCode::REQUEST_NOT_MADE;
+    using Error = Aws::S3::S3Errors;
+    using Code = Aws::Http::HttpResponseCode;
+    using S3Error = Aws::Client::AWSError<Error>;
+    const auto check = [](const Aws::S3::S3Error& error,
+                          const ErrorCode expected) {
+        const auto result = S3ErrorToSegcoreError(
+            "GetObjectBuffer", error, "bucket=test, object=key");
+        EXPECT_EQ(result.get_error_code(), expected) << result.what();
+    };
 
-    // The transient-vs-permanent decision is delegated to the AWS SDK's
-    // ShouldRetry() flag (passed here as the bool): whatever the SDK marks
-    // retryable becomes the retriable S3Error, the rest UnexpectedError.
-    for (auto error : {Aws::S3::S3Errors::THROTTLING,
-                       Aws::S3::S3Errors::REQUEST_EXPIRED,
-                       Aws::S3::S3Errors::REQUEST_TIME_TOO_SKEWED}) {
-        EXPECT_EQ(S3ErrorToErrorCode(error, kNoCode, /*should_retry=*/true),
-                  ErrorCode::S3Error);
+    for (const auto type : {Error::THROTTLING,
+                            Error::REQUEST_EXPIRED,
+                            Error::REQUEST_TIME_TOO_SKEWED}) {
+        check(S3Error(type, true), ErrorCode::StorageTransientError);
     }
-    for (auto error : {Aws::S3::S3Errors::ACCESS_DENIED,
-                       Aws::S3::S3Errors::SIGNATURE_DOES_NOT_MATCH,
-                       Aws::S3::S3Errors::INVALID_REQUEST}) {
-        EXPECT_EQ(S3ErrorToErrorCode(error, kNoCode, /*should_retry=*/false),
-                  ErrorCode::UnexpectedError);
+    for (const auto type : {Error::ACCESS_DENIED,
+                            Error::SIGNATURE_DOES_NOT_MATCH,
+                            Error::INVALID_REQUEST}) {
+        check(S3Error(type, false), ErrorCode::StorageError);
+    }
+    // Storage gives missing objects and buckets precedence over the SDK flag.
+    for (const auto type : {Error::NO_SUCH_BUCKET,
+                            Error::NO_SUCH_KEY,
+                            Error::RESOURCE_NOT_FOUND}) {
+        check(S3Error(type, true), ErrorCode::ObjectNotExist);
     }
 
-    // Specific permanent codes are decided by error identity and ignore the
-    // retry flag (a NoSuchBucket must not be retried even if flagged retryable).
-    EXPECT_EQ(
-        S3ErrorToErrorCode(
-            Aws::S3::S3Errors::NO_SUCH_BUCKET, kNoCode, /*should_retry=*/true),
-        ErrorCode::BucketInvalid);
-    EXPECT_EQ(
-        S3ErrorToErrorCode(
-            Aws::S3::S3Errors::NO_SUCH_KEY, kNoCode, /*should_retry=*/true),
-        ErrorCode::ObjectNotExist);
-    EXPECT_EQ(S3ErrorToErrorCode(Aws::S3::S3Errors::RESOURCE_NOT_FOUND,
-                                 kNoCode,
-                                 /*should_retry=*/true),
-              ErrorCode::ObjectNotExist);
+    // S3-compatible backends can return UNKNOWN with a false SDK retry flag.
+    S3Error unknown(Error::UNKNOWN, false);
+    for (const auto code : {Code::REQUEST_TIMEOUT,
+                            Code::TOO_MANY_REQUESTS,
+                            Code::INTERNAL_SERVER_ERROR,
+                            Code::BAD_GATEWAY,
+                            Code::SERVICE_UNAVAILABLE,
+                            Code::GATEWAY_TIMEOUT}) {
+        unknown.SetResponseCode(code);
+        check(unknown, ErrorCode::StorageTransientError);
+    }
+    for (const auto code :
+         {Code::FORBIDDEN, Code::CONFLICT, Code::PRECONDITION_FAILED}) {
+        unknown.SetResponseCode(code);
+        check(unknown, ErrorCode::StorageError);
+    }
 
-    // UNKNOWN (unmappable, e.g. S3-compatible services) falls back to the HTTP
-    // status rather than the SDK retry flag.
-    EXPECT_EQ(
-        S3ErrorToErrorCode(Aws::S3::S3Errors::UNKNOWN,
-                           Aws::Http::HttpResponseCode::SERVICE_UNAVAILABLE,
-                           /*should_retry=*/false),
-        ErrorCode::S3Error);
-    EXPECT_EQ(S3ErrorToErrorCode(Aws::S3::S3Errors::UNKNOWN,
-                                 Aws::Http::HttpResponseCode::FORBIDDEN,
-                                 /*should_retry=*/false),
-              ErrorCode::UnexpectedError);
+    // Some MinIO failures are transient by name alone.
+    unknown.SetResponseCode(Code::BAD_REQUEST);
+    for (const auto* name :
+         {"SlowDownWrite", "SlowDown", "XMinioServerNotInitialized"}) {
+        unknown.SetExceptionName(name);
+        check(unknown, ErrorCode::StorageTransientError);
+    }
 }
 
 TEST_F(StorageTest, GcpNativeErrorClassification) {
@@ -1145,14 +1188,14 @@ TEST(StorageTalonConfig, PropertiesFollowStorageConfig) {
                         EXPECT_EQ(static_cast<uint32_t>(resolved->talon_mode),
                                   external ? reader_mode : 0);
                         EXPECT_EQ(resolved->talon_open_only, open_only);
-                        ::InjectExternalSpecProperties(
-                            *external_properties,
-                            42,
-                            "s3://s3.amazonaws.com/bucket/data/",
-                            R"({"extfs":{"storage_type":"local"}})");
-                        EXPECT_EQ(
-                            external_properties->count("extfs.42.talon.mode"),
-                            0);
+                        // External Tables read object storage only.
+                        EXPECT_THROW(
+                            ::InjectExternalSpecProperties(
+                                *external_properties,
+                                42,
+                                "s3://s3.amazonaws.com/bucket/data/",
+                                R"({"extfs":{"storage_type":"local"}})"),
+                            milvus::SegcoreError);
                         ::InjectExternalSpecProperties(
                             *external_properties,
                             42,
@@ -1338,12 +1381,12 @@ TEST(StorageTalonConfig, PropertiesFollowStorageConfig) {
                 EXPECT_EQ(resolved->talon_namespace, first.talon_namespace);
                 EXPECT_EQ(resolved->talon_block_size, 8388608);
                 EXPECT_EQ(resolved->talon_max_idle_per_addr, 32);
-                ::InjectExternalSpecProperties(
-                    *properties,
-                    42,
-                    "s3://s3.amazonaws.com/bucket/data/",
-                    R"({"extfs":{"storage_type":"local"}})");
-                EXPECT_EQ(properties->count("extfs.42.talon.mode"), 0);
+                EXPECT_THROW(::InjectExternalSpecProperties(
+                                 *properties,
+                                 42,
+                                 "s3://s3.amazonaws.com/bucket/data/",
+                                 R"({"extfs":{"storage_type":"local"}})"),
+                             milvus::SegcoreError);
                 ::InjectExternalSpecProperties(
                     *properties, 42, "s3://s3.amazonaws.com/bucket/data/", "");
                 EXPECT_EQ(std::get<std::string>(
@@ -1529,37 +1572,17 @@ TEST_F(StorageTest, InitLoonReaderThreadPool) {
     EXPECT_EQ(milvus_storage::ThreadPoolHolder::GetParallelism(), 1);
 }
 
-TEST_F(StorageTest, InitIndexBuildReadWindow) {
-    auto status = InitIndexBuildReadWindow(-1);
-    EXPECT_EQ(status.error_code, ConfigInvalid);
-    FreeErrorStatus(status);
-    status = InitIndexBuildReadWindow(5LL * 1024 * 1024 * 1024);
-    EXPECT_EQ(status.error_code, ConfigInvalid);
-    FreeErrorStatus(status);
-
-    status = InitIndexBuildReadWindow(512LL * 1024 * 1024);
-    ASSERT_EQ(status.error_code, Success) << status.error_msg;
-    EXPECT_EQ(
-        LoonFFIPropertiesSingleton::GetInstance().GetIndexBuildReadWindow(),
-        512LL * 1024 * 1024);
-
-    // The configured window stamps into per-task properties.
+TEST_F(StorageTest, TaskReadBatchBytes) {
     milvus_storage::api::Properties props;
-    LoonFFIPropertiesSingleton::GetInstance().ApplyIndexBuildReadWindow(props);
+    SetReadBatchBytes(props, 512LL << 20);
     auto window = milvus_storage::api::GetValue<int64_t>(
         props, PROPERTY_READER_RECORD_BATCH_MAX_SIZE);
     ASSERT_TRUE(window.ok()) << window.status().ToString();
-    EXPECT_EQ(window.ValueOrDie(), 512LL * 1024 * 1024);
+    EXPECT_EQ(window.ValueOrDie(), 512LL << 20);
 
-    // Reset to 0: no stamping, the registry default (32MB) applies.
-    status = InitIndexBuildReadWindow(0);
-    ASSERT_EQ(status.error_code, Success) << status.error_msg;
     milvus_storage::api::Properties fresh;
-    LoonFFIPropertiesSingleton::GetInstance().ApplyIndexBuildReadWindow(fresh);
-    window = milvus_storage::api::GetValue<int64_t>(
-        fresh, PROPERTY_READER_RECORD_BATCH_MAX_SIZE);
-    ASSERT_TRUE(window.ok()) << window.status().ToString();
-    EXPECT_EQ(window.ValueOrDie(), 32LL * 1024 * 1024);
+    SetReadBatchBytes(fresh, 0);
+    EXPECT_FALSE(fresh.contains(PROPERTY_READER_RECORD_BATCH_MAX_SIZE));
 }
 
 // The two prebuffer limits are validated against each other downstream (the
@@ -1736,6 +1759,50 @@ TEST_F(StorageUtilTest, CreateArrowScalarFromDefaultValue) {
             FieldName("f"), FieldId(100), DataType::JSON, false, std::nullopt);
         ASSERT_ANY_THROW(CreateArrowScalarFromDefaultValue(unsupport_field));
     }
+}
+
+TEST_F(StorageUtilTest, GeometryDefaultsUseBinaryWkb) {
+    // Little-endian ISO WKB for MULTIPOINT Z EMPTY.
+    const std::string expected("\x01\xec\x03\x00\x00\x00\x00\x00\x00", 9);
+    DefaultValueType value;
+    value.set_bytes_data(expected);
+    FieldMeta field(
+        FieldName("geo"), FieldId(101), DataType::GEOMETRY, true, value);
+    const auto scalar = CreateArrowScalarFromDefaultValue(field);
+    ASSERT_EQ(scalar->type->id(), arrow::Type::BINARY);
+    EXPECT_EQ(static_cast<const arrow::BinaryScalar&>(*scalar).view(),
+              expected);
+
+    const auto data =
+        CreateFieldDataFromDefaultValue(DataType::GEOMETRY, true, 2, value);
+    EXPECT_EQ(data->get_null_count(), 0);
+    for (int i = 0; i < 2; ++i) {
+        EXPECT_EQ(*static_cast<const std::string*>(data->RawValue(i)),
+                  expected);
+    }
+    const auto nulls = CreateFieldDataFromDefaultValue(
+        DataType::GEOMETRY, true, 2, std::nullopt);
+    EXPECT_EQ(nulls->get_null_count(), 2);
+}
+
+TEST_F(StorageUtilTest, RejectsMalformedGeometryDefaultOnBackfill) {
+    DefaultValueType value;
+    value.set_string_data("invalid WKT");
+    FieldMeta field(
+        FieldName("geo"), FieldId(101), DataType::GEOMETRY, true, value);
+    auto expect_data_format_broken = [](const auto& fn) {
+        try {
+            fn();
+            FAIL() << "expected milvus::SegcoreError";
+        } catch (const milvus::SegcoreError& e) {
+            EXPECT_EQ(e.get_error_code(), milvus::ErrorCode::DataFormatBroken);
+        }
+    };
+    expect_data_format_broken(
+        [&] { CreateArrowScalarFromDefaultValue(field); });
+    expect_data_format_broken([&] {
+        CreateFieldDataFromDefaultValue(DataType::GEOMETRY, true, 1, value);
+    });
 }
 
 TEST_F(StorageUtilTest, TestInitArrowFileSystem) {

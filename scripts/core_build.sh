@@ -191,6 +191,7 @@ parameter:
 environment:
 TANTIVY_ANALYZER_REMOTE_TLS: ON/OFF (default: ON). Set OFF for FIPS builds that must not link rustls/ring
   (disables Lindera online dictionary download and gRPC tokenizer TLS).
+USE_SERVER_COVERAGE: ON/OFF (default: OFF). Instrument the server for E2E coverage (Linux CPU/GCC only).
 
 usage:
 ./core_build.sh -p \${INSTALL_PREFIX} -t \${BUILD_TYPE} -s \${CUDA_ARCH} -f \${TANTIVY_FEATURES} [-x \${INDEX_ENGINE}] [-G \${WITH_GPU}] [-u] [-l] [-c] [-z] [-m] [-e] [-h] [-b] [-o]
@@ -219,6 +220,23 @@ if [[ "${USE_TSAN}" == "ON" ]]; then
   fi
 fi
 export USE_TSAN
+
+USE_SERVER_COVERAGE="${USE_SERVER_COVERAGE:-OFF}"
+case "${USE_SERVER_COVERAGE}" in
+  ON|OFF) ;;
+  *) echo "ERROR: USE_SERVER_COVERAGE must be ON or OFF" >&2; exit 1 ;;
+esac
+if [[ "${USE_SERVER_COVERAGE}" == "ON" ]]; then
+  if [[ "${USE_TSAN}" == "ON" || "${WITH_GPU}" =~ ^(ON|on|TRUE|True|true|1)$ ]]; then
+    echo "ERROR: USE_SERVER_COVERAGE cannot be combined with ThreadSanitizer or GPU builds" >&2
+    exit 1
+  fi
+  if [[ "$(uname -s)" != "Linux" ]]; then
+    echo "ERROR: USE_SERVER_COVERAGE currently requires Linux" >&2
+    exit 1
+  fi
+fi
+export USE_SERVER_COVERAGE
 
 # Azure SDK build has been removed as we now use Arrow with Azure support directly
 
@@ -291,6 +309,38 @@ CPU_ARCH=$(get_cpu_arch $CPU_TARGET)
 export CMAKE_POLICY_VERSION_MINIMUM=3.5
 
 arch=$(uname -m)
+# nvcc compiles the CPU-side code in .cu files with a separate host compiler,
+# so its -ccbin must match the C++ toolchain. Only for GPU builds: pin it to
+# CUDAHOSTCXX (set by the caller, e.g. WITH_COMPILER via CXX) or CXX, so nvcc
+# does not silently fall back to the default gcc on PATH. CMAKE_CUDA_HOST_COMPILER
+# is meaningless for CPU-only builds, so it is computed here (WITH_GPU is parsed
+# by getopts above) and omitted when not building with GPU.
+CUDA_HOST_COMPILER_ARGS=""
+if [[ "${WITH_GPU}" =~ ^(ON|on|TRUE|True|true|1)$ ]]; then
+  CUDA_HOST_COMPILER="${CUDAHOSTCXX:-${CXX:-}}"
+  if [[ -n "${CUDA_HOST_COMPILER}" ]]; then
+    CUDA_HOST_COMPILER_ARGS="-DCMAKE_CUDA_HOST_COMPILER=${CUDA_HOST_COMPILER}"
+  else
+    # No explicit host compiler this run. `make rebuild_cache` re-runs cmake
+    # without clearing the cache, so a CMAKE_CUDA_HOST_COMPILER value cached by
+    # an earlier GPU configure (e.g. WITH_COMPILER=gcc-15) would silently
+    # persist and keep nvcc on the stale toolchain. Clear it explicitly so
+    # nvcc falls back to its default host compiler, matching this run.
+    CUDA_HOST_COMPILER_ARGS="-U CMAKE_CUDA_HOST_COMPILER"
+  fi
+  # cuVS compiles its CUDA kernels with -Werror forwarded to nvcc's host
+  # compiler (-Xcompiler=-Wall,-Werror in cuVS's ConfigureCUDA.cmake), so
+  # warnings such as -Wformat-truncation become errors with newer GCC host
+  # compilers (e.g. gcc-15). Relax that specific warning via nvcc's
+  # environment variable, preserving any caller-provided NVCC_APPEND_FLAGS.
+  # The flag is harmless for a clang host compiler.
+  if [[ -n "${NVCC_APPEND_FLAGS:-}" ]]; then
+    NVCC_APPEND_FLAGS="${NVCC_APPEND_FLAGS} -Xcompiler=-Wno-error=format-truncation"
+  else
+    NVCC_APPEND_FLAGS="-Xcompiler=-Wno-error=format-truncation"
+  fi
+  export NVCC_APPEND_FLAGS
+fi
 CMAKE_CMD="cmake \
 ${CMAKE_EXTRA_ARGS} \
 -DCMAKE_TOOLCHAIN_FILE=${BUILD_OUTPUT_DIR}/conan/conan_toolchain.cmake \
@@ -299,8 +349,10 @@ ${CMAKE_EXTRA_ARGS} \
 -DCMAKE_INSTALL_PREFIX=${INSTALL_PREFIX} \
 -DCMAKE_BUILD_TYPE=${BUILD_TYPE} \
 -DCMAKE_CUDA_COMPILER=${CUDA_COMPILER} \
+${CUDA_HOST_COMPILER_ARGS} \
 -DCMAKE_LIBRARY_ARCHITECTURE=${arch} \
 -DBUILD_COVERAGE=${BUILD_COVERAGE} \
+-DBUILD_SERVER_COVERAGE=${USE_SERVER_COVERAGE:-OFF} \
 -DWITH_GPU=${WITH_GPU} \
 -DMILVUS_CUDA_ARCH=${CUDA_ARCH} \
 -DEMBEDDED_MILVUS=${EMBEDDED_MILVUS} \
@@ -370,5 +422,32 @@ if command -v ccache &> /dev/null
 then
 	ccache -s
 fi
+
+# Report the compiler the build actually used, so callers can confirm a
+# WITH_COMPILER/CC/CXX/update-alternatives override took effect. Conan's
+# toolchain sets the compiler as a plain variable
+# (set(CMAKE_CXX_COMPILER "g++-15")) rather than a CMake cache FILEPATH entry,
+# so check the generated toolchain first, then the cache, then PATH.
+print_compiler_version() {
+    local toolchain_file="${BUILD_OUTPUT_DIR}/conan/conan_toolchain.cmake"
+    local cache_file="${BUILD_OUTPUT_DIR}/CMakeCache.txt"
+    local cxx_compiler=""
+    if [ -f "${toolchain_file}" ]; then
+        cxx_compiler="$(sed -n 's/^set(CMAKE_CXX_COMPILER "\(.*\)")/\1/p' "${toolchain_file}" | head -n1)"
+    fi
+    if [ -z "${cxx_compiler}" ] && [ -f "${cache_file}" ]; then
+        cxx_compiler="$(sed -n 's/^CMAKE_CXX_COMPILER:FILEPATH=//p' "${cache_file}" | head -n1)"
+    fi
+    if [ -z "${cxx_compiler}" ]; then
+        cxx_compiler="${CXX:-$(command -v c++ 2>/dev/null || true)}"
+    fi
+    if [ -n "${cxx_compiler}" ] && command -v "${cxx_compiler}" >/dev/null 2>&1; then
+        echo "Build succeeded with compiler: ${cxx_compiler} ($("${cxx_compiler}" --version 2>/dev/null | head -n1))"
+    else
+        echo "Build succeeded (could not determine compiler version)"
+    fi
+}
+
+print_compiler_version
 
 popd

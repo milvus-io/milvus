@@ -20,9 +20,9 @@
 #include <unordered_set>
 #include <vector>
 
-#include "PluginInterface.h"
 #include "arrow/result.h"
 #include "arrow/status.h"
+#include "common/CGoCatch.h"
 #include "common/EasyAssert.h"
 #include "common/common_type_c.h"
 #include "milvus-storage/column_groups.h"
@@ -34,7 +34,6 @@
 #include "milvus-storage/reader.h"
 #include "monitor/scope_metric.h"
 #include "storage/KeyRetriever.h"
-#include "storage/PluginLoader.h"
 #include "storage/loon_ffi/ffi_reader_c.h"
 #include "storage/loon_ffi/util.h"
 #include <arrow/array.h>
@@ -148,21 +147,38 @@ GetLoonReader(
 
     // Configure CMEK decryption if plugin context is provided
     if (c_plugin_context != nullptr) {
-        auto plugin_ptr =
-            milvus::storage::PluginLoader::GetInstance().getCipherPlugin();
-        AssertInfo(plugin_ptr != nullptr, "cipher plugin is nullptr");
-        plugin_ptr->Update(c_plugin_context->ez_id,
-                           c_plugin_context->collection_id,
-                           std::string(c_plugin_context->key));
-        auto key_retriever = std::make_shared<milvus::storage::KeyRetriever>();
-        reader->set_keyretriever(
-            [key_retriever](const std::string& metadata) -> std::string {
-                return key_retriever->GetKey(metadata);
-            });
+        auto keys =
+            std::make_shared<milvus::storage::KeyRetriever>(c_plugin_context);
+        reader->set_keyretriever([keys](const std::string& metadata) {
+            return keys->GetKey(metadata);
+        });
     }
-
     return reader;
 }
+
+namespace {
+
+std::shared_ptr<milvus_storage::api::Properties>
+MakePackedReaderProperties(CStorageConfig c_storage_config,
+                           int64_t collection_id,
+                           const char* external_source,
+                           const char* external_spec,
+                           int64_t buffer_size) {
+    auto properties = MakeScanProperties(
+        *MakeInternalPropertiesFromStorageConfig(c_storage_config));
+    SetReadBatchBytes(*properties, buffer_size);
+    if (external_source != nullptr && external_source[0] != '\0') {
+        InjectExternalSpecProperties(*properties,
+                                     collection_id,
+                                     std::string(external_source),
+                                     external_spec != nullptr
+                                         ? std::string(external_spec)
+                                         : std::string());
+    }
+    return properties;
+}
+
+}  // namespace
 
 CStatus
 NewPackedFFIReaderWithManifest(const LoonManifest* loon_manifest,
@@ -174,20 +190,16 @@ NewPackedFFIReaderWithManifest(const LoonManifest* loon_manifest,
                                CPluginContext* c_plugin_context,
                                int64_t collection_id,
                                const char* external_source,
-                               const char* external_spec) {
+                               const char* external_spec,
+                               int64_t buffer_size) {
     SCOPE_CGO_CALL_METRIC();
 
     try {
-        auto properties =
-            MakeInternalPropertiesFromStorageConfig(c_storage_config);
-        if (external_source != nullptr && external_source[0] != '\0') {
-            InjectExternalSpecProperties(*properties,
-                                         collection_id,
-                                         std::string(external_source),
-                                         external_spec != nullptr
-                                             ? std::string(external_spec)
-                                             : std::string());
-        }
+        auto properties = MakePackedReaderProperties(c_storage_config,
+                                                     collection_id,
+                                                     external_source,
+                                                     external_spec,
+                                                     buffer_size);
         auto column_groups =
             std::make_shared<milvus_storage::api::ColumnGroups>();
         auto status = milvus_storage::column_groups_import(
@@ -221,20 +233,16 @@ NewPackedFFIReaderWithColumnGroups(const LoonColumnGroups* column_groups,
                                    CPluginContext* c_plugin_context,
                                    int64_t collection_id,
                                    const char* external_source,
-                                   const char* external_spec) {
+                                   const char* external_spec,
+                                   int64_t buffer_size) {
     SCOPE_CGO_CALL_METRIC();
 
     try {
-        auto properties =
-            MakeInternalPropertiesFromStorageConfig(c_storage_config);
-        if (external_source != nullptr && external_source[0] != '\0') {
-            InjectExternalSpecProperties(*properties,
-                                         collection_id,
-                                         std::string(external_source),
-                                         external_spec != nullptr
-                                             ? std::string(external_spec)
-                                             : std::string());
-        }
+        auto properties = MakePackedReaderProperties(c_storage_config,
+                                                     collection_id,
+                                                     external_source,
+                                                     external_spec,
+                                                     buffer_size);
         auto imported_column_groups =
             std::make_shared<milvus_storage::api::ColumnGroups>();
         auto status = milvus_storage::column_groups_import(
@@ -260,7 +268,6 @@ NewPackedFFIReaderWithColumnGroups(const LoonColumnGroups* column_groups,
 
 CStatus
 GetFFIReaderStream(CFFIPackedReader c_packed_reader,
-                   int64_t buffer_size,
                    struct ArrowArrayStream* out_stream) {
     SCOPE_CGO_CALL_METRIC();
 

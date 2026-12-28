@@ -341,11 +341,13 @@ func (s *propagationJSONSuite) TestSharedKeys() {
 		if strings.HasSuffix(object, "/meta.json") {
 			metaCount++
 			var meta struct {
-				Rows   int64             `json:"num_rows"`
-				Layout map[string]string `json:"layout_type_map"`
+				Rows                  int64             `json:"num_rows"`
+				Layout                map[string]string `json:"layout_type_map"`
+				PreservesEmptyStrings int64             `json:"preserves_empty_strings"`
 			}
 			s.Require().NoError(json.Unmarshal(raw, &meta))
 			s.Require().Equal(int64(len(expected)), meta.Rows)
+			s.Require().Equal(int64(1), meta.PreservesEmptyStrings)
 			found := false
 			for key, layout := range meta.Layout {
 				if strings.Contains(key, "rare") {
@@ -359,7 +361,7 @@ func (s *propagationJSONSuite) TestSharedKeys() {
 			var shape map[string]json.RawMessage
 			s.Require().NoError(json.Unmarshal(raw, &shape))
 			for key := range shape {
-				s.Require().Contains([]string{"version", "layout_type_map", "num_rows", "num_shredding_columns"}, key, "unexpected metadata field")
+				s.Require().Contains([]string{"version", "layout_type_map", "num_rows", "num_shredding_columns", "preserves_empty_strings"}, key, "unexpected metadata field")
 			}
 		}
 	}

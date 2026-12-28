@@ -52,7 +52,11 @@ struct LoadIndexInfo {
     std::vector<std::string> index_files;
     index::IndexBasePtr index;
     index::CacheIndexBasePtr cache_index;
+    bool skipped{false};
+    bool use_lazy_slot{false};
     std::string uri;
+    // Missing historical metadata preserves the compatibility estimate.
+    std::optional<bool> encrypted;
     IndexVersion index_engine_version;
     proto::schema::FieldSchema schema;
     int64_t index_size;  // It's the size of index file before compressing
@@ -93,6 +97,7 @@ struct LoadIndexInfo {
           index_files(other.index_files),
           index(nullptr),
           cache_index(nullptr),
+          skipped(other.skipped),
           uri(other.uri),
           index_engine_version(other.index_engine_version),
           schema(other.schema),
@@ -124,6 +129,8 @@ struct LoadIndexInfo {
             index_files = other.index_files;
             index = nullptr;
             cache_index = nullptr;
+            use_lazy_slot = false;
+            skipped = other.skipped;
             uri = other.uri;
             index_engine_version = other.index_engine_version;
             schema = other.schema;

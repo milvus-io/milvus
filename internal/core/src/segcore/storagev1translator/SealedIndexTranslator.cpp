@@ -20,6 +20,7 @@
 #include "segcore/Types.h"
 #include "segcore/Utils.h"
 #include "segcore/memory_planner.h"
+#include "storage/LoadSequence.h"
 #include "storage/EntryStreamUtils.h"
 #include "storage/LoadOverheadController.h"
 #include "storage/ThreadPools.h"
@@ -41,7 +42,8 @@ SealedIndexTranslator::SealedIndexTranslator(
     const milvus::segcore::LoadIndexInfo* load_index_info,
     milvus::tracer::TraceContext ctx,
     milvus::storage::FileManagerContext file_manager_context,
-    Config config)
+    Config config,
+    const milvus::OpContext* op_ctx)
     : index_info_(std::move(index_info)),
       ctx_(ctx),
       file_manager_context_(std::move(file_manager_context)),
@@ -87,7 +89,7 @@ SealedIndexTranslator::SealedIndexTranslator(
     std::optional<milvus::storage::EntryStreamLoadInfo> stream_load_info;
     bool use_shared_memory_overhead_group = false;
     load_resource_request_ = EstimateLoadResource(
-        &stream_load_info, &use_shared_memory_overhead_group);
+        &stream_load_info, &use_shared_memory_overhead_group, op_ctx);
 
     auto scalar_version =
         milvus::index::GetValueFromConfig<int32_t>(
@@ -118,7 +120,8 @@ SealedIndexTranslator::SealedIndexTranslator(
 LoadResourceRequest
 SealedIndexTranslator::EstimateLoadResource(
     std::optional<milvus::storage::EntryStreamLoadInfo>* stream_load_info,
-    bool* use_shared_memory_overhead_group) const {
+    bool* use_shared_memory_overhead_group,
+    const milvus::OpContext* op_ctx) const {
     auto estimated =
         milvus::index::IndexFactory::GetInstance().IndexLoadResource(
             index_load_info_.field_type,
@@ -132,7 +135,8 @@ SealedIndexTranslator::EstimateLoadResource(
             index_load_info_.index_files,
             file_manager_context_,
             stream_load_info,
-            use_shared_memory_overhead_group);
+            use_shared_memory_overhead_group,
+            op_ctx ? op_ctx->cancellation_token : folly::CancellationToken{});
     if (index_load_info_.load_resource_request.has_value()) {
         return *index_load_info_.load_resource_request;
     }
@@ -182,9 +186,14 @@ std::vector<std::pair<milvus::cachinglayer::cid_t,
                       std::unique_ptr<milvus::index::IndexBase>>>
 SealedIndexTranslator::get_cells(milvus::OpContext* ctx,
                                  const std::vector<cid_t>& cids) {
+    storage::ScopedLoadSequence load_sequence(
+        ctx,
+        nullptr,
+        milvus::index::GetValueFromConfig<milvus::proto::common::LoadPriority>(
+            config_, milvus::LOAD_PRIORITY));
     auto config = config_;
     if (ctx != nullptr && ctx->runtime_load_priority.has_value()) {
-        config[milvus::LOAD_PRIORITY] = *ctx->runtime_load_priority;
+        config[milvus::LOAD_PRIORITY] = milvus::ResolveLoadPriority(ctx);
     }
 
     int64_t segment_id = std::stoll(index_load_info_.segment_id);

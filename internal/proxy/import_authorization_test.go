@@ -18,8 +18,10 @@ package proxy
 
 import (
 	"context"
+	"strconv"
 	"testing"
 
+	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/protobuf/proto"
@@ -27,8 +29,12 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/mocks"
 	"github.com/milvus-io/milvus/internal/proxy/metacache"
+	"github.com/milvus-io/milvus/internal/proxy/privilege"
+	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
@@ -245,6 +251,34 @@ func TestImportListFiltersAlignedMetadataAndReusesCollectionDecisions(t *testing
 	require.Equal(t, 1, showCalls, "explicit collection selection does not enumerate the database again")
 }
 
+func TestImportListGlobalPrivilegeResolvesCollectionOnce(t *testing.T) {
+	coord, _ := setupMetadataPrivileges(t)
+	privilege.GetPrivilegeCache().InitPolicyInfo(
+		[]string{funcutil.PolicyForPrivilege("importer", "Collection", "*", "PrivilegeImport", "*")},
+		[]string{funcutil.EncodeUserRoleCache("global", "importer"), funcutil.EncodeUserRoleCache("manager", "admin")},
+	)
+	for _, user := range []string{"global", "manager"} {
+		t.Run(user, func(t *testing.T) {
+			c := &importAuthorizationCoordinator{metadataPrivilegeCoordinator: coord}
+			calls := 0
+			c.describe = func(req *milvuspb.DescribeCollectionRequest) (*milvuspb.DescribeCollectionResponse, error) {
+				calls++
+				resp, err := coord.DescribeCollection(context.Background(), req)
+				resp.UpdateTimestamp = uint64(calls)
+				resp.UpdateTimestampStr = strconv.Itoa(calls)
+				return resp, err
+			}
+			node := &Proxy{mixCoord: c}
+			node.UpdateStateCode(commonpb.StateCode_Healthy)
+			ctx := NewContextWithMetadata(context.Background(), user, "tenant_b")
+			resp, err := node.ListImports(ctx, &internalpb.ListImportsRequest{DbName: "tenant_b"})
+			require.NoError(t, merr.CheckRPCCall(resp, err))
+			require.Equal(t, []int64{41}, resp.GetCollectionIds())
+			require.Equal(t, 1, calls)
+		})
+	}
+}
+
 func TestImportMetadataRevalidatesIdentityAfterAuthorization(t *testing.T) {
 	for _, mode := range []string{"drop_recreate", "move", "name_aba", "legacy_zero_aba"} {
 		for _, list := range []bool{false, true} {
@@ -394,4 +428,165 @@ func TestImportMetadataFailsClosed(t *testing.T) {
 			require.Empty(t, resp.GetReasons())
 		})
 	}
+}
+
+func TestImportProgressGlobalPrivilege(t *testing.T) {
+	for _, tc := range []struct {
+		name, user, role, db, collection, action string
+		lookupErr, wantErr                       error
+	}{
+		{"unbound root", "root", "", "", "", "", merr.ErrCollectionNotFound, nil},
+		{"admin", "system", "admin", "", "", "", merr.ErrDatabaseNotFound, nil},
+		{"all collections import", "user", "rw", "*", "*", "PrivilegeImport", merr.ErrCollectionNotFound, nil},
+		{"renamed global import", "user", "rw", "*", "*", "PrivilegeImport", nil, nil},
+		{"wildcard action", "user", "rw", "*", "*", "*", merr.ErrCollectionNotFound, nil},
+		{"legacy all", "user", "rw", "*", "*", "PrivilegeAll", merr.ErrCollectionNotFound, merr.ErrPrivilegeNotPermitted},
+		{"one database", "user", "rw", "tenant_b", "*", "PrivilegeImport", merr.ErrCollectionNotFound, merr.ErrPrivilegeNotPermitted},
+		{"one collection legacy group", "user", "rw", "*", "records", "PrivilegeGroupReadWrite", merr.ErrCollectionNotFound, merr.ErrPrivilegeNotPermitted},
+		{"progress only", "user", "ro", "*", "*", "PrivilegeGetImportProgress", merr.ErrDatabaseNotFound, merr.ErrPrivilegeNotPermitted},
+		{"coordinator unavailable", "system", "admin", "", "", "", merr.ErrServiceUnavailable, merr.ErrServiceUnavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			coord, _ := setupMetadataPrivileges(t)
+			var policies []string
+			if tc.action != "" {
+				policies = []string{funcutil.PolicyForPrivilege(tc.role, "Collection", tc.collection, tc.action, tc.db)}
+			}
+			if tc.role != "" {
+				privilege.GetPrivilegeCache().InitPolicyInfo(policies, []string{funcutil.EncodeUserRoleCache(tc.user, tc.role)})
+			}
+			c := &importAuthorizationCoordinator{metadataPrivilegeCoordinator: coord}
+			lookups := 0
+			c.describe = func(req *milvuspb.DescribeCollectionRequest) (*milvuspb.DescribeCollectionResponse, error) {
+				lookups++
+				if tc.lookupErr == nil {
+					return &milvuspb.DescribeCollectionResponse{Status: merr.Success(), CollectionID: 41, DbName: "tenant_b", Schema: &schemapb.CollectionSchema{Name: "renamed"}, UpdateTimestampStr: "0"}, nil
+				}
+				return &milvuspb.DescribeCollectionResponse{Status: merr.Status(tc.lookupErr)}, nil
+			}
+			node := &Proxy{mixCoord: c}
+			node.UpdateStateCode(commonpb.StateCode_Healthy)
+			ctx := NewContextWithMetadata(context.Background(), tc.user, "tenant_b")
+			req := &internalpb.GetImportProgressRequest{JobID: "100"}
+			for _, snapshot := range []*internalpb.GetImportProgressResponse{
+				{Status: merr.Success(), CollectionId: 41, CollectionName: "original", State: internalpb.ImportJobState_Completed, Progress: 100, ImportedRows: 600},
+				{Status: merr.Success(), CollectionId: 41, CollectionName: "original", State: internalpb.ImportJobState_Failed, Reason: "collection dropped"},
+			} {
+				c.progress = snapshot
+				lookups = 0
+				got, err := node.GetImportProgress(ctx, req)
+				require.NoError(t, err)
+				if tc.wantErr != nil {
+					require.ErrorIs(t, merr.Error(got.GetStatus()), tc.wantErr)
+					require.Empty(t, got.GetCollectionName())
+					require.Empty(t, got.GetReason())
+				} else {
+					if tc.lookupErr == nil {
+						snapshot.CollectionName = "renamed"
+					}
+					require.True(t, proto.Equal(snapshot, got), "got %v", got)
+				}
+				require.Equal(t, 1, lookups)
+			}
+			c.progress = &internalpb.GetImportProgressResponse{Status: merr.Status(merr.ErrImportSysFailed)}
+			lookups = 0
+			got, err := node.GetImportProgress(ctx, req)
+			require.NoError(t, err)
+			require.ErrorIs(t, merr.Error(got.GetStatus()), merr.ErrPrivilegeNotPermitted)
+			require.Zero(t, lookups)
+		})
+	}
+}
+
+func TestGetImportStateManualCommitAcrossCollectionDrop(t *testing.T) {
+	coord, _ := setupMetadataPrivileges(t)
+	c := &importAuthorizationCoordinator{
+		metadataPrivilegeCoordinator: coord,
+		progress: &internalpb.GetImportProgressResponse{
+			Status: merr.Success(), CollectionId: 41, CollectionName: "records",
+		},
+	}
+	node := &Proxy{mixCoord: c}
+	node.UpdateStateCode(commonpb.StateCode_Healthy)
+	ctx := NewContextWithMetadata(context.Background(), "root", "tenant_b")
+	req := &milvuspb.GetImportStateRequest{Task: 100}
+
+	poll := func(state internalpb.ImportJobState, want commonpb.ImportState) {
+		t.Run(state.String(), func(t *testing.T) {
+			c.progress.State = state
+			resp, err := node.GetImportState(ctx, req)
+			require.NoError(t, err)
+			require.NoError(t, merr.Error(resp.GetStatus()))
+			require.Equal(t, want, resp.GetState())
+		})
+	}
+
+	poll(internalpb.ImportJobState_Uncommitted, commonpb.ImportState_ImportStarted)
+	c.describe = func(req *milvuspb.DescribeCollectionRequest) (*milvuspb.DescribeCollectionResponse, error) {
+		return &milvuspb.DescribeCollectionResponse{Status: merr.Status(merr.WrapErrCollectionNotFound(req.GetCollectionID()))}, nil
+	}
+	poll(internalpb.ImportJobState_Committing, commonpb.ImportState_ImportStarted)
+	poll(internalpb.ImportJobState_Completed, commonpb.ImportState_ImportCompleted)
+}
+
+func TestImportMutationAuthorization(t *testing.T) {
+	for _, tc := range []struct {
+		name, user                      string
+		lookupErr, snapshotErr, wantErr error
+	}{
+		{"scoped grant", "reader", nil, nil, nil},
+		{"no grant", "other", nil, nil, merr.ErrPrivilegeNotPermitted},
+		{"root after drop", "root", merr.ErrCollectionNotFound, nil, nil},
+		{"scoped after drop", "reader", merr.ErrCollectionNotFound, nil, merr.ErrPrivilegeNotPermitted},
+		{"metadata unavailable", "root", merr.ErrServiceUnavailable, nil, merr.ErrServiceUnavailable},
+		{"unknown job", "root", nil, merr.ErrImportSysFailed, merr.ErrPrivilegeNotPermitted},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			coord, setPolicy := setupMetadataPrivileges(t)
+			setPolicy("tenant_b", commonpb.ObjectPrivilege_PrivilegeImport)
+			writes := mocks.NewMockMixCoordClient(t)
+			coord.MixCoordClient = writes
+			c := &importAuthorizationCoordinator{metadataPrivilegeCoordinator: coord}
+			if tc.lookupErr != nil {
+				c.describe = func(*milvuspb.DescribeCollectionRequest) (*milvuspb.DescribeCollectionResponse, error) {
+					return &milvuspb.DescribeCollectionResponse{Status: merr.Status(tc.lookupErr)}, nil
+				}
+			}
+			if tc.snapshotErr != nil {
+				c.progress = &internalpb.GetImportProgressResponse{Status: merr.Status(tc.snapshotErr)}
+			}
+			node := &Proxy{mixCoord: c}
+			node.UpdateStateCode(commonpb.StateCode_Healthy)
+			ctx := NewContextWithMetadata(context.Background(), tc.user, "tenant_a")
+			commit := &datapb.CommitImportRequest{JobId: 100}
+			abort := &datapb.AbortImportRequest{JobId: 100}
+			if tc.wantErr == nil {
+				writes.EXPECT().CommitImport(mock.Anything, commit).Return(merr.Success(), nil).Once()
+				writes.EXPECT().AbortImport(mock.Anything, abort).Return(merr.Success(), nil).Once()
+			}
+			status, err := node.CommitImport(ctx, commit)
+			require.NoError(t, err)
+			require.ErrorIs(t, merr.Error(status), tc.wantErr)
+			status, err = node.AbortImport(ctx, abort)
+			require.NoError(t, err)
+			require.ErrorIs(t, merr.Error(status), tc.wantErr)
+		})
+	}
+}
+
+func TestImportMutationWithAuthorizationDisabled(t *testing.T) {
+	setupMetadataPrivileges(t)
+	require.NoError(t, Params.Save(Params.CommonCfg.AuthorizationEnabled.Key, "false"))
+	coord := mocks.NewMockMixCoordClient(t)
+	node := &Proxy{mixCoord: coord}
+	node.UpdateStateCode(commonpb.StateCode_Healthy)
+	ctx := context.Background()
+	commit := &datapb.CommitImportRequest{JobId: 100}
+	abort := &datapb.AbortImportRequest{JobId: 100}
+	coord.EXPECT().CommitImport(ctx, commit).Return(merr.Success(), nil).Once()
+	coord.EXPECT().AbortImport(ctx, abort).Return(merr.Success(), nil).Once()
+	status, err := node.CommitImport(ctx, commit)
+	require.NoError(t, merr.CheckRPCCall(status, err))
+	status, err = node.AbortImport(ctx, abort)
+	require.NoError(t, merr.CheckRPCCall(status, err))
 }

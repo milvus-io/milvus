@@ -4,7 +4,10 @@ import (
 	"context"
 	"time"
 
+	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/contextutil"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
 const (
@@ -100,6 +103,9 @@ type queuedTask struct {
 	// with that value at push time, so they must be debited with the same
 	// value regardless of how many members survive.
 	accountedNQ int64
+	// maxWait is how long the task may wait in the queue before the node
+	// counts as overloaded for it. Zero means no limit.
+	maxWait time.Duration
 }
 
 // countedNQ returns the NQ to debit from the waiting counters for this task.
@@ -114,17 +120,110 @@ func (t *queuedTask) countedNQ() int64 {
 }
 
 func newQueuedTask(task Task, enqueueTime time.Time) *queuedTask {
-	return &queuedTask{
+	queued := &queuedTask{
 		Task:        task,
 		enqueueTime: enqueueTime,
+		maxWait:     maxQueueWait(task, enqueueTime),
 	}
+	if member, ok := task.(QueueBudgetTask); ok {
+		member.SetQueueBudget(QueueBudget{EnqueueTime: enqueueTime, MaxWait: queued.maxWait})
+	}
+	return queued
+}
+
+// maxQueueWait returns how long task may wait in the queue.
+//
+// A task may wait maxQueueWaitRatio of its remaining time, capped by
+// maxQueueWait when multiple replicas are live, or by singleReplicaMaxQueueWait
+// when Proxy marks the task as targeting a single live replica (via
+// contextutil.WithSingleReplica). Without a deadline, the cap itself applies.
+//
+// Zero means no limit, which is the case for tasks labeled DeleteQueryLabel or
+// ReQueryLabel, when maxQueueWaitRatio is not positive, or for a task without a
+// deadline when its cap is not positive.
+func maxQueueWait(task Task, now time.Time) time.Duration {
+	// Delete-by-expression publishes writes while receiving QueryStream results.
+	// Another worker may already have produced deletes before this task is
+	// refused, so preserve its existing queue wait and deadline semantics.
+	// Stage-2 ReQuery retrieves output fields for searches that already passed
+	// Stage-1 admission and consumed vector search compute; its volume is
+	// bounded by admitted searches, so shedding it wastes completed work.
+	ctx := task.Context()
+	switch contextutil.GetQueryLabel(ctx) {
+	case metrics.DeleteQueryLabel, metrics.ReQueryLabel:
+		return 0
+	}
+	cfg := &paramtable.Get().QueryNodeCfg
+	ratio := cfg.MaxQueueWaitRatio.GetAsFloat()
+	if ratio <= 0 {
+		return 0
+	}
+	limit := cfg.MaxQueueWait.GetAsDurationByParse()
+	if contextutil.IsSingleReplica(ctx) {
+		limit = cfg.SingleReplicaMaxQueueWait.GetAsDurationByParse()
+	}
+	if deadline, ok := ctx.Deadline(); ok {
+		// A task about to expire still gets a positive limit: zero would mean
+		// no limit. One that has expired is not queued, see
+		// handleAddTaskRequest.
+		byDeadline := float64(deadline.Sub(now)) * ratio
+		if limit <= 0 || byDeadline < float64(limit) {
+			limit = max(time.Duration(byDeadline), time.Nanosecond)
+		}
+	}
+	return max(limit, 0)
+}
+
+// queueWaitAdmitShare is the share of its queue wait limit that the task at
+// the head of the queue may have waited for a new task to be let in behind
+// it. With the whole limit the head would wait for about the limit all the
+// time, and nearly every new task would be let in only to be refused when it
+// leaves the queue, having waited for nothing.
+const queueWaitAdmitShare = 0.5
+
+// mustWaitTooLong reports whether sustainedWait, the minimum queue wait across
+// the trailing observation window (see queueWaitSustainWindow), exceeds the
+// share of t's queue wait limit allowed at admission.
+func (t *queuedTask) mustWaitTooLong(sustainedWait time.Duration) bool {
+	return t.valid() && t.maxWait > 0 &&
+		sustainedWait > time.Duration(float64(t.maxWait)*queueWaitAdmitShare)
+}
+
+// admittedWaitFactor is how many times its queue wait limit an admitted task
+// may wait before it is dropped. Load is shed when a task is queued, see
+// mustWaitTooLong: a task is let in only while the head of the queue has
+// waited for less than half the limit, so it normally starts within the
+// limit. Dropping it later for having waited a little longer throws away the
+// time it already waited and, for a request fanned out over several shards,
+// the sub-requests of the other shards that already ran: the request fails
+// either way. The drop is kept only as a backstop that bounds the queue when
+// tasks run much slower than when they were let in.
+const admittedWaitFactor = 4
+
+// admittedWaitLimit is how long a task with queue wait limit maxWait may wait
+// once it has been let into the queue.
+func admittedWaitLimit(maxWait time.Duration) time.Duration {
+	return maxWait * admittedWaitFactor
+}
+
+// overloaded reports whether the task has waited in the queue for longer than
+// an admitted task may, see admittedWaitFactor.
+func (t *queuedTask) overloaded(now time.Time) bool {
+	return t.valid() && t.maxWait > 0 && t.queueDuration(now) > admittedWaitLimit(t.maxWait)
 }
 
 func (t *queuedTask) queueDuration(now time.Time) time.Duration {
-	if !t.valid() || t.enqueueTime.IsZero() {
+	if !t.valid() {
 		return 0
 	}
-	return now.Sub(t.enqueueTime)
+	return queueDurationSince(t.enqueueTime, now)
+}
+
+func queueDurationSince(enqueueTime, now time.Time) time.Duration {
+	if enqueueTime.IsZero() {
+		return 0
+	}
+	return now.Sub(enqueueTime)
 }
 
 func (t *queuedTask) valid() bool {

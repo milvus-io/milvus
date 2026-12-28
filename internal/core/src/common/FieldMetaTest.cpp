@@ -15,6 +15,7 @@
 // limitations under the License.
 
 #include <string>
+#include <string_view>
 
 #include "common/FieldMeta.h"
 #include "common/Schema.h"
@@ -24,6 +25,45 @@
 #include "storage/Util.h"
 
 namespace milvus {
+
+TEST(FieldMetaTest, StructTextRequiresTrustedMarker) {
+    proto::schema::FieldSchema field;
+    field.set_fieldid(220);
+    field.set_name("reviews[body]");
+    field.set_data_type(proto::schema::DataType::Array);
+    field.set_element_type(proto::schema::DataType::VarChar);
+    auto* max_length = field.add_type_params();
+    max_length->set_key("max_length");
+    max_length->set_value("64");
+    for (const auto* key : {"enable_match", "enable_analyzer"}) {
+        auto* param = field.add_type_params();
+        param->set_key(key);
+        param->set_value("true");
+    }
+    for (const auto* marker : {"", "false", "TRUE", "1", "true"}) {
+        auto candidate = field;
+        if (*marker) {
+            auto* param = candidate.add_type_params();
+            param->set_key("__array_text_match__");
+            param->set_value(marker);
+        }
+        const auto meta = FieldMeta::ParseFrom(candidate);
+        const bool enabled = std::string_view(marker) == "true";
+        EXPECT_EQ(meta.enable_analyzer(), enabled);
+        EXPECT_EQ(meta.enable_match(), enabled);
+        if (enabled) {
+            EXPECT_EQ(meta.get_analyzer_params(), "{}");
+        } else {
+            EXPECT_THROW(meta.get_analyzer_params(), SegcoreError);
+        }
+        const auto round_trip = FieldMeta::ParseFrom(meta.ToProto());
+        EXPECT_EQ(round_trip.enable_match(), enabled);
+    }
+    field.set_data_type(proto::schema::DataType::VarChar);
+    field.clear_element_type();
+    field.set_name("body");
+    EXPECT_TRUE(FieldMeta::ParseFrom(field).enable_match());
+}
 
 TEST(FieldMetaTest, NeedLoadReturnsTrueForNormalField) {
     auto field = FieldMeta(FieldName("normal_field"),
@@ -472,7 +512,7 @@ TEST(FieldMetaTest, ShouldLoadFieldExternalFieldIgnoredByLoadFields) {
     EXPECT_FALSE(schema->ShouldLoadField(FieldId(101)));
 }
 
-TEST(FieldMetaTest, ShouldLoadFieldReturnsFalseForBM25FunctionOutput) {
+TEST(FieldMetaTest, BM25FunctionOutputFollowsFieldLoadScope) {
     milvus::proto::schema::CollectionSchema schema_proto;
 
     auto* pk_field = schema_proto.add_fields();
@@ -494,10 +534,12 @@ TEST(FieldMetaTest, ShouldLoadFieldReturnsFalseForBM25FunctionOutput) {
 
     auto schema = Schema::ParseFrom(schema_proto);
 
+    EXPECT_TRUE(schema->IsBM25FunctionOutput(FieldId(101)));
+    EXPECT_FALSE(schema->IsBM25FunctionOutput(FieldId(100)));
     EXPECT_TRUE(schema->ShouldLoadField(FieldId(100)));
-    EXPECT_FALSE(schema->ShouldLoadField(FieldId(101)));
+    EXPECT_TRUE(schema->ShouldLoadField(FieldId(101)));
 
-    schema->UpdateLoadFields({101});
+    schema->UpdateLoadFields({100});
     EXPECT_FALSE(schema->ShouldLoadField(FieldId(101)));
 }
 
@@ -523,6 +565,7 @@ TEST(FieldMetaTest, ShouldLoadFieldIgnoresUnmarkedBM25FunctionOutput) {
     auto schema = Schema::ParseFrom(schema_proto);
 
     EXPECT_TRUE(schema->ShouldLoadField(FieldId(101)));
+    EXPECT_FALSE(schema->IsBM25FunctionOutput(FieldId(101)));
     EXPECT_FALSE(schema->is_function_output(FieldId(101)));
 }
 

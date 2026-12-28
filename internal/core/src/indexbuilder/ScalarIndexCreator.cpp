@@ -27,6 +27,7 @@
 #include "index/IndexFactory.h"
 #include "index/IndexInfo.h"
 #include "index/Meta.h"
+#include "index/TextMatchIndex.h"
 #include "index/Utils.h"
 #include "knowhere/dataset.h"
 #include "nlohmann/json.hpp"
@@ -162,10 +163,9 @@ ScalarIndexCreator::ScalarIndexCreator(
             config, milvus::index::TANTIVY_INDEX_VERSION)
             .value_or(milvus::index::TANTIVY_INDEX_LATEST_VERSION);
 
-    auto is_text_match_str =
-        milvus::index::GetValueFromConfig<std::string>(config, "is_text_match")
-            .value_or("false");
-    index_info.is_text_match = (is_text_match_str == "true");
+    index_info.is_text_match =
+        milvus::index::GetValueFromConfig<bool>(config, "is_text_match")
+            .value_or(false);
 
     index_info.analyzer_extra_info =
         milvus::index::GetValueFromConfig<std::string>(config,
@@ -219,6 +219,13 @@ ScalarIndexCreator::Build() {
         }
         throw;
     }
+}
+
+void
+ScalarIndexCreator::BuildText(arrow::RecordBatchReader& reader) {
+    auto* text = dynamic_cast<index::TextMatchIndex*>(index_.get());
+    AssertInfo(text != nullptr, "expected a text index");
+    text->BuildFromArrow(reader, config_.at(INDEX_NUM_ROWS_KEY).get<int64_t>());
 }
 
 milvus::BinarySet

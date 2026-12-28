@@ -19,7 +19,8 @@ percentage. With tiered eviction enabled, QueryCoord estimates demand without
 checking physical availability, because existing caches can be evicted.
 
 After an accepted request's broadcast succeeds, QueryCoord publishes its
-incremental demand through per-resource-group Prometheus counters. An external
+incremental demand through per-resource-group Prometheus counters. Completed
+imports into loaded partitions contribute to the same counters. An external
 control plane combines these increments with QueryNode resource waterlines to
 make scaling decisions. The feature is optional and disabled by default;
 Worker QueryNode admission remains the final node-level resource guard.
@@ -271,19 +272,29 @@ responsible for those node-level decisions.
 
 ### Demand metrics
 
-QueryCoord exposes two counters, each with the single application label `rg`:
+QueryCoord exposes two counters with application labels `rg` and `source`:
 
 | Metric | Meaning |
 |---|---|
-| `milvus_querycoord_load_demand_memory_bytes` | Cumulative accepted incremental memory demand whose load-config broadcast returned success. |
-| `milvus_querycoord_load_demand_disk_bytes` | Cumulative accepted incremental local-disk demand whose load-config broadcast returned success. |
+| `milvus_querycoord_load_demand_memory_bytes` | Cumulative estimated incremental memory demand. |
+| `milvus_querycoord_load_demand_disk_bytes` | Cumulative estimated incremental local-disk demand. |
 
-A counter increases only when precheck produces positive accepted demand and
-the broadcast succeeds. Disabled checks, unchanged configurations, zero demand,
-metadata or estimation failures, resource rejections, and failed broadcasts
-produce no increment. Fail-open requests caused by unavailable capacity metrics
-retain their estimated demand and increment counters after successful broadcast.
-Load completion and release do not decrement the counters.
+`source="load"` records positive demand after a successful load-config broadcast.
+Disabled checks, unchanged configurations, zero demand, metadata or estimation
+failures, resource rejections, and failed broadcasts produce no increment.
+Fail-open requests caused by unavailable capacity metrics retain their estimated
+demand and increment counters after a successful broadcast.
+
+`source="import"` records demand after all data channels acknowledge the
+commit and DataCoord persists `Completed`. The V2 and V3 checkers collect
+candidate segment IDs only for collections with loaded partitions. V2 includes
+both the original and sorted IDs. V3 uses the current completed task outputs.
+
+The import checker calls QueryCoord synchronously after persisting completion.
+QueryCoord intersects the candidates with `GetRecoveryInfoV2` for loaded
+partitions, estimates the matching segments with the Load estimator and loaded
+fields, and records demand by replica count per RG. Import skips capacity
+admission. Load completion and release do not decrement the counters.
 
 Default and named RG series are initialized at zero during registration and
 RG setup; RG deletion removes the corresponding series. The dashboard
@@ -296,9 +307,11 @@ to avoid acting repeatedly on the same demand or counting demand already
 reflected in usage. Overlapping rolling-window queries are not a one-time
 consumption protocol.
 
-Counters are best-effort telemetry. A process failure between broadcast,
-recording, and scraping can lose an observation; the metric is not a durable
-event log or a ledger of outstanding loads.
+Counters are best-effort telemetry. A process failure between an operation's
+completion, recording, and scraping can lose an observation. An estimation
+error skips the observation without affecting import success. Compaction can
+replace an output before recovery reads it. A concurrent Load can also observe
+a different segment set from the import completion check.
 
 ### Failure and response semantics
 
@@ -334,7 +347,7 @@ All four settings are refreshable:
 
 | Key under `queryCoord.autoscale` | Meaning |
 |---|---|
-| `precheckEnabled` | Enable resource precheck and accepted-demand recording. |
+| `precheckEnabled` | Enable Load precheck and demand recording for Load and Import. |
 | `enabled` | Allow admission using global autoscale upper bounds. |
 | `maxMemoryLimit` | Maximum global QN physical memory capacity after scaling, in GiB. |
 | `maxDiskLimit` | Maximum sum of Worker QN `LOCAL_STORAGE_SIZE` quotas after scaling, in GiB. |
@@ -385,8 +398,10 @@ Unit tests cover the following behavior:
 Integration validation should cover the complete load request through
 DataCoord metadata lookup, QueryCoord broadcast, and Worker QN loading,
 including V3 loads after metadata recovery. It should verify that only
-successfully broadcast, evaluated demand reaches the counters and that
+successfully broadcast, evaluated Load demand reaches the Load counters and that
 metadata or estimation failures permit loading without a metric increment,
-while capacity-metrics failures preserve demand for successful broadcasts. Control-plane
+while capacity-metrics failures preserve demand for successful broadcasts.
+For V2 and V3 imports, compare the Import increment to the Load increment
+after releasing and reloading the same sealed segments. Control-plane
 validation should exercise counter resets and demand already reflected in
 waterlines. Broker-mock tests alone do not establish these end-to-end results.

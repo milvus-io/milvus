@@ -53,6 +53,13 @@ const (
 	// TimeStampField is the ID of the Timestamp field reserved by the system
 	TimeStampField = 1
 
+	// CalcDistanceFieldID is the reserved FieldId of the synthetic per-row
+	// distance column that query() returns via the calc_distance query param.
+	// It is chosen to never collide with schema field ids (user ids start at
+	// StartOfUserFieldID). Both the proxy (ORDER BY remap target) and the
+	// QueryNode (column producer) reference this single constant.
+	CalcDistanceFieldID = int64(-10000)
+
 	// RowIDFieldName defines the name of the RowID field
 	RowIDFieldName = "RowID"
 
@@ -136,9 +143,16 @@ const (
 	//   An older QueryNode does not recognize FMINDEX and would fail to load
 	//   such a segment, so creation is gated on the whole cluster reporting >= 5
 	//   (see MinScalarIndexVersionForFMINDEX).
+	//
+	// Scalar index engine version 6:
+	// - Scalar indexes (BITMAP, INVERTED, STL_SORT, HYBRID) on
+	//   element_nullable=true StructArray scalar sub-fields.
+	//   Creation, restore and build dispatch require a resolved scalar version
+	//   >= 6. An older build worker rejects element-nullable ARRAY input with
+	//   NotImplemented so the task is retried until an upgraded worker runs it.
 	MinimalScalarIndexEngineVersion = int32(0)
-	CurrentScalarIndexEngineVersion = int32(5)
-	MaximumScalarIndexEngineVersion = int32(5)
+	CurrentScalarIndexEngineVersion = int32(6)
+	MaximumScalarIndexEngineVersion = int32(6)
 
 	// MinScalarIndexVersionForJsonPathMultiType is the minimum scalar index
 	// engine version that supports STL_SORT / BITMAP / HYBRID on JSON fields.
@@ -157,6 +171,11 @@ const (
 	// that recognizes FMINDEX. Creating an FMINDEX while any node still reports a
 	// lower version would break rolling upgrade (old QueryNodes cannot load it).
 	MinScalarIndexVersionForFMINDEX = int32(5)
+
+	// MinScalarIndexVersionForElementNullable is the minimum scalar index engine
+	// version that supports element-level validity on element_nullable StructArray
+	// scalar sub-fields.
+	MinScalarIndexVersionForElementNullable = int32(6)
 )
 
 // ClampScalarIndexVersion clamps the given scalar index version to MaximumScalarIndexEngineVersion.
@@ -528,6 +547,32 @@ const (
 	WarmupDisable        = "disable"
 	WarmupSync           = "sync"
 	WarmupAsync          = "async"
+
+	// ArrayTextMatchKey marks a flat Array<VarChar> field (top-level Array<VarChar>
+	// or Struct<VarChar> sub-field) admitted with validated text analysis support.
+	// Why it exists: pre-3.0 CreateCollection/AddCollectionField did not reject
+	// enable_analyzer, enable_match, or analyzer_params on flat Array<VarChar>
+	// fields and silently ignored them at runtime, so existing etcd schemas, WAL
+	// entries, and snapshots may carry unvalidated legacy flags; gating activation
+	// on this marker also keeps rolling upgrades safe when an older RootCoord sends
+	// raw legacy schemas to newer workers.
+	// Scope: flat FieldSchema.TypeParams for Array<VarChar> only. 3.0+ nested
+	// TypeSchema types (e.g. Struct[Array<VarChar>], Array<Array<VarChar>>, and
+	// deeper nested types) reject unsupported text params at DDL time from day one,
+	// so they never accumulate legacy dirty schemas and must not use or recurse
+	// this marker when text match is enabled for them later.
+	// Lifecycle: DescribeCollection returns this marker so backups record which
+	// VarChar struct sub-fields had text match enabled; CreateCollection accepts
+	// it on VarChar struct sub-fields with enable_analyzer=true as an
+	// undocumented ops parameter and validates marked children strictly
+	// (including analyzer and file resource checks), while unmarked children
+	// under preserve_field_ids=true remain unmarked to match in-place upgrades.
+	// AlterCollectionField rejects setting or deleting it.
+	ArrayTextMatchKey = "__array_text_match__"
+
+	// LegacyRowDomainKey marks StructArray scalar sub-field indexes built
+	// under 2.6 row-domain semantics so 3.0+ skips loading and rebuilds them.
+	LegacyRowDomainKey = "legacy_row_domain"
 )
 
 const (

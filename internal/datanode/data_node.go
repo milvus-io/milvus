@@ -39,6 +39,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datanode/importv3"
 	"github.com/milvus-io/milvus/internal/datanode/index"
 	"github.com/milvus-io/milvus/internal/flushcommon/syncmgr"
+	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/types"
 	"github.com/milvus-io/milvus/internal/util/analyzer"
 	"github.com/milvus-io/milvus/internal/util/fileresource"
@@ -79,11 +80,13 @@ type DataNode struct {
 	Role     string
 	lifetime lifetime.Lifetime[commonpb.StateCode]
 
-	syncMgr           syncmgr.SyncManager
-	importTaskMgr     importv2.TaskManager
-	importScheduler   importv2.Scheduler
-	importV3Scheduler *importv3.Scheduler
-	importV3Metrics   *importv3.Metrics
+	syncMgr                syncmgr.SyncManager
+	importTaskMgr          importv2.TaskManager
+	importScheduler        importv2.Scheduler
+	importV3Scheduler      *importv3.Scheduler
+	importV3Metrics        *importv3.Metrics
+	snapshotCopyPermits    chan struct{}
+	snapshotExportExecutor *snapshotExportExecutor
 
 	// indexnode related
 	storageFactory StorageFactory
@@ -155,7 +158,9 @@ func (node *DataNode) SetMixCoordClient(mixc types.MixCoordClient) error {
 // Register register datanode to etcd
 func (node *DataNode) Register() error {
 	mlog.Debug(node.ctx, "node begin to register to etcd", mlog.String("serverName", node.session.ServerName), mlog.Int64("ServerID", node.session.ServerID))
-	node.session.Register()
+	if err := node.session.Register(); err != nil {
+		return err
+	}
 
 	metrics.NumNodes.WithLabelValues(fmt.Sprint(node.GetNodeID()), typeutil.DataNodeRole).Inc()
 	mlog.Info(node.ctx, "DataNode Register Finished")
@@ -167,7 +172,9 @@ func (node *DataNode) initSession() error {
 	if node.session == nil {
 		return merr.WrapErrServiceInternalMsg("failed to initialize session")
 	}
-	node.session.Init(typeutil.DataNodeRole, node.address, false)
+	if err := node.session.Init(typeutil.DataNodeRole, node.address, false); err != nil {
+		return err
+	}
 	sessionutil.SaveServerInfo(typeutil.DataNodeRole, node.session.ServerID)
 	return nil
 }
@@ -216,11 +223,13 @@ func (node *DataNode) Init() error {
 			fileresource.InitManager(nil, fileMode)
 		}
 
+		node.snapshotCopyPermits = newNodeSnapshotCopyPermits()
+		node.snapshotExportExecutor = newSnapshotExportExecutor(node.ctx, node.snapshotCopyPermits)
 		node.importTaskMgr = importv2.NewTaskManager()
 		node.importScheduler = importv2.NewScheduler(node.importTaskMgr)
 		node.importV3Metrics = importv3.NewMetrics(serverID)
 		node.importV3Scheduler = importv3.NewScheduler(node.ctx, nodeTaskCapacity, node.importV3Metrics)
-		importv3.CleanImportV3Prefixes()
+		storage.CleanOutputSpill()
 
 		err := index.InitSegcore(serverID)
 		if err != nil {
@@ -310,6 +319,9 @@ func (node *DataNode) Stop() error {
 		// https://github.com/milvus-io/milvus/issues/12282
 		node.UpdateStateCode(commonpb.StateCode_Abnormal)
 		node.lifetime.Wait()
+		if node.snapshotExportExecutor != nil {
+			node.snapshotExportExecutor.close()
+		}
 
 		if node.importV3Scheduler != nil {
 			node.importV3Scheduler.Close()

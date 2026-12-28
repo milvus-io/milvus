@@ -29,9 +29,10 @@ Analyze(CAnalyze* res_analyze,
 CStatus
 DeleteAnalyze(CAnalyze analyze);
 
+// Returned paths are borrowed from analyze until DeleteAnalyze.
 CStatus
 GetAnalyzeResultMeta(CAnalyze analyze,
-                     char** centroid_path,
+                     const char** centroid_path,
                      int64_t* centroid_file_size,
                      void* id_mapping_paths,
                      int64_t* id_mapping_sizes);

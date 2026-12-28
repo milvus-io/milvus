@@ -40,6 +40,33 @@
 using namespace milvus;
 using namespace milvus::segcore;
 
+namespace {
+
+// Cases that require the interim index to have taken over raw data by the time
+// Insert returns pin the synchronous build path explicitly with this guard.
+class ScopedSyncGrowingBuild {
+ public:
+    explicit ScopedSyncGrowingBuild(SegcoreConfig& config)
+        : config_(config),
+          previous_(config.get_enable_async_growing_index_build()) {
+        config_.set_enable_async_growing_index_build(false);
+    }
+
+    ~ScopedSyncGrowingBuild() {
+        config_.set_enable_async_growing_index_build(previous_);
+    }
+
+    ScopedSyncGrowingBuild(const ScopedSyncGrowingBuild&) = delete;
+    ScopedSyncGrowingBuild&
+    operator=(const ScopedSyncGrowingBuild&) = delete;
+
+ private:
+    SegcoreConfig& config_;
+    bool previous_;
+};
+
+}  // namespace
+
 class FlushGrowingSegmentTest : public ::testing::Test {
  protected:
     struct ParsedBM25Stats {
@@ -1789,6 +1816,9 @@ TEST_F(FlushGrowingSegmentTest, FlushFloatVectorFromIndexAfterChunksCleared) {
 
     auto& config = SegcoreConfig::default_config();
     ScopedSegcoreConfigRestore config_restore(config);
+    // This case asserts the index owns the raw data (chunks cleared) right
+    // after Insert returns, which only the synchronous build path guarantees.
+    ScopedSyncGrowingBuild sync_build(config);
     InterimIndexConfigForTest interim_config;
     interim_config.chunk_rows = 16;
     interim_config.nlist = 1;
@@ -1868,6 +1898,9 @@ TEST_F(FlushGrowingSegmentTest,
 
     auto& config = SegcoreConfig::default_config();
     ScopedSegcoreConfigRestore config_restore(config);
+    // This case asserts the index owns the raw data (chunks cleared) right
+    // after Insert returns, which only the synchronous build path guarantees.
+    ScopedSyncGrowingBuild sync_build(config);
     InterimIndexConfigForTest interim_config;
     interim_config.chunk_rows = 16;
     interim_config.nlist = 1;
@@ -1976,6 +2009,9 @@ TEST_F(FlushGrowingSegmentTest,
 
     auto& config = SegcoreConfig::default_config();
     ScopedSegcoreConfigRestore config_restore(config);
+    // This case asserts the index owns the raw data (chunks cleared) right
+    // after Insert returns, which only the synchronous build path guarantees.
+    ScopedSyncGrowingBuild sync_build(config);
     InterimIndexConfigForTest interim_config;
     interim_config.chunk_rows = 16;
     interim_config.nlist = 1;
@@ -3218,13 +3254,8 @@ TEST_F(FlushGrowingSegmentTest,
     }
     EXPECT_EQ(seen, N);
 
-    // The in-flight budget is a throughput/memory knob, never a correctness
-    // one: accumulating callers pass kAccumulatingInflightBytes so the window
-    // does not add half a gigabyte of pinned arrow batches on top of a column
-    // they retain anyway. A budget small enough that every batch exceeds it
-    // must still deliver every batch, in the same order — the loop keeps one
-    // batch in flight unconditionally, so it cannot stall.
-    std::vector<FieldDataPtr> tiny_window;
+    // A row group larger than the round still advances the scan in order.
+    seen = 0;
     storage::IterateFieldDataFromManifest(
         manifest_json,
         properties,
@@ -3233,18 +3264,16 @@ TEST_F(FlushGrowingSegmentTest,
         0,
         DataType::NONE,
         std::nullopt,
-        [&](FieldDataPtr fd) { tiny_window.push_back(std::move(fd)); },
-        /*max_inflight_bytes=*/1);
-
-    ASSERT_EQ(tiny_window.size(), streamed.size());
-    for (size_t b = 0; b < tiny_window.size(); ++b) {
-        ASSERT_EQ(tiny_window[b]->get_num_rows(), streamed[b]->get_num_rows());
-        for (int64_t i = 0; i < tiny_window[b]->get_num_rows(); ++i) {
-            EXPECT_EQ(*static_cast<const int64_t*>(tiny_window[b]->RawValue(i)),
-                      *static_cast<const int64_t*>(streamed[b]->RawValue(i)))
-                << "batch " << b << " row " << i;
-        }
-    }
+        [&](FieldDataPtr fd) {
+            for (int64_t i = 0; i < fd->get_num_rows(); ++i) {
+                ASSERT_LT(seen, N);
+                EXPECT_EQ(*static_cast<const int64_t*>(fd->RawValue(i)),
+                          expected[seen]);
+                ++seen;
+            }
+        },
+        /*read_batch_bytes=*/1);
+    EXPECT_EQ(seen, N);
 
     FreeFlushResult(&result);
 }
