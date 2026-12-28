@@ -632,20 +632,23 @@ class ArrayProjectedMaterializer final : public ProjectedBase<ArrayView> {
             std::vector<size_t> non_exist;
             for (size_t i = 0; i < count; ++i) {
                 const auto row = begin + i;
-                const auto presence = Locate(source, row, Params());
-                batch->validity[i] = presence != RowPresence::FieldNull;
-                if (presence != RowPresence::Present)
+                if (!source.IsValid(row)) {
+                    batch->validity[i] = false;
                     non_exist.push_back(i);
-                if (presence == RowPresence::Present ||
-                    (require_array_ && presence != RowPresence::FieldNull)) {
-                    const bool is_array =
-                        ExtractArray(source.Document(row), batch->rows[i]);
-                    if (require_array_) {
-                        // CONTAINS is unknown for missing, null and non-array
-                        // paths, but valid for empty/all-uncastable arrays.
-                        batch->validity[i] = is_array;
-                    }
+                    continue;
                 }
+                const auto& json = source.Document(row);
+                const bool has_path =
+                    path_exists(json.dom_doc(), Params().path_tokens);
+                auto doc = json.doc();
+                const bool exists =
+                    has_path && json.exist(Params().json_path, &doc);
+                if (!exists)
+                    non_exist.push_back(i);
+                // Empty arrays are valid for CONTAINS even when EXISTS is false.
+                const bool is_array = (require_array_ || exists) &&
+                                      ExtractArray(doc, batch->rows[i]);
+                batch->validity[i] = !require_array_ || is_array;
             }
             for (auto& row : batch->rows) batch->views.push_back(MakeView(row));
             AddRows(count, non_exist);
@@ -668,9 +671,8 @@ class ArrayProjectedMaterializer final : public ProjectedBase<ArrayView> {
 
  private:
     bool
-    ExtractArray(const Json& document, Row& row) const {
-        // Match raw CONTAINS: DOM lookup decodes escaped keys, On-Demand does not.
-        auto doc = document.doc();
+    ExtractArray(value_result<document>& doc, Row& row) const {
+        // at_pointer rewinds the document after EXISTS without parsing it again.
         auto array = doc.at_pointer(Params().json_path).get_array();
         if (array.error() != simdjson::SUCCESS)
             return false;
