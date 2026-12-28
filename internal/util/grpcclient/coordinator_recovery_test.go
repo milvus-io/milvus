@@ -85,6 +85,42 @@ func coordinatorHealth(ctx context.Context, base *ClientBase[rootcoordpb.RootCoo
 	})
 }
 
+func (*recoveringCoordinator) ListDatabases(context.Context, *milvuspb.ListDatabasesRequest) (*milvuspb.ListDatabasesResponse, error) {
+	return nil, ErrMixCoordRecovering
+}
+
+func TestCoordinatorRecoveryExhausted(t *testing.T) {
+	service, addr := newRecoveringCoordinator(t)
+	base := newRecoveringClient(t, addr, service.serverID.Load)
+	for _, tc := range []struct {
+		name      string
+		attempts  uint
+		backoff   float64
+		wantCalls int
+	}{
+		{"single attempt", 1, 0.01, 1},
+		{"retry limit", 2, 0.01, 2},
+		{"deadline before next retry", 3, 10, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			ctx = retry.WithMaxAttemptsContext(ctx, tc.attempts)
+			base.InitialBackoff, base.MaxBackoff = tc.backoff, tc.backoff
+			calls := 0
+			_, err := base.ReCall(ctx, func(client rootcoordpb.RootCoordClient) (any, error) {
+				calls++
+				return client.ListDatabases(ctx, &milvuspb.ListDatabasesRequest{})
+			})
+			require.Equal(t, tc.wantCalls, calls)
+			require.ErrorIs(t, err, ErrMixCoordRecovering)
+			st := merr.Status(err)
+			require.Equal(t, merr.Code(merr.ErrServiceUnavailable), st.GetCode())
+			require.True(t, st.GetRetriable())
+		})
+	}
+}
+
 func TestCoordinatorRecoverySessionChangedDuringRecovery(t *testing.T) {
 	service, addr := newRecoveringCoordinator(t)
 	base := newRecoveringClient(t, addr, service.serverID.Load)

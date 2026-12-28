@@ -165,6 +165,41 @@ func TestAllocatorsDuringMetadataRecovery(t *testing.T) {
 	checkNotReady()
 }
 
+func TestAllocatorsRejectCanceledCore(t *testing.T) {
+	// RootCoord can already be healthy while MixCoord is still recovering.
+	core := newTestCore(withHealthyCode(), withTsoAllocator(newMockTsoAllocator()), withIDAllocator(newMockIDAllocator()))
+	ctx, cancel := context.WithCancel(t.Context())
+	core.ctx = ctx
+	cancel()
+
+	ts, err := core.AllocTimestamp(t.Context(), &rootcoordpb.AllocTimestampRequest{Count: 1})
+	require.NoError(t, err)
+	require.ErrorIs(t, merr.Error(ts.GetStatus()), merr.ErrServiceNotReady)
+	require.True(t, ts.GetStatus().GetRetriable())
+	id, err := core.AllocID(t.Context(), &rootcoordpb.AllocIDRequest{Count: 1})
+	require.NoError(t, err)
+	require.ErrorIs(t, merr.Error(id.GetStatus()), merr.ErrServiceNotReady)
+	require.True(t, id.GetStatus().GetRetriable())
+}
+
+func TestAllocTimestampCanceledDuringBlock(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	alloc := newMockTsoAllocator()
+	now := time.Now()
+	alloc.GetLastSavedTimeF = func() time.Time {
+		cancel()
+		return now
+	}
+	core := newTestCore(withHealthyCode(), withTsoAllocator(alloc))
+	core.ctx = ctx
+	ts, err := core.AllocTimestamp(t.Context(), &rootcoordpb.AllocTimestampRequest{
+		Count: 1, BlockTimestamp: tsoutil.ComposeTSByTime(now.Add(time.Second)),
+	})
+	require.NoError(t, err)
+	require.ErrorIs(t, merr.Error(ts.GetStatus()), merr.ErrServiceNotReady)
+}
+
 func TestCoreInitStopsBeforeScheduling(t *testing.T) {
 	for failure, name := range []string{"ID allocator", "TSO allocator"} {
 		t.Run(name, func(t *testing.T) {

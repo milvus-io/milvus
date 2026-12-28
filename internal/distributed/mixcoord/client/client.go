@@ -18,6 +18,7 @@ package grpcmixcoordclient
 
 import (
 	"context"
+	"sync"
 
 	"github.com/cockroachdb/errors"
 	"google.golang.org/grpc"
@@ -166,9 +167,14 @@ func (c *Client) getCompatibleMixCoordAddr(base grpcclient.GrpcClient[MixCoordCl
 	return ms.Address, nil
 }
 
-// Close terminate grpc connection
+// Close both connections concurrently so neither waits for the other to drain.
 func (c *Client) Close() error {
-	return errors.Join(c.grpcClient.Close(), c.allocatorClient.Close())
+	var wg sync.WaitGroup
+	var mainErr, allocErr error
+	wg.Go(func() { mainErr = c.grpcClient.Close() })
+	wg.Go(func() { allocErr = c.allocatorClient.Close() })
+	wg.Wait()
+	return errors.Join(mainErr, allocErr)
 }
 
 func wrapGrpcCall[T any](ctx context.Context, c *Client, call func(grpcClient MixCoordClient) (*T, error)) (*T, error) {

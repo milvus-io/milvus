@@ -1762,8 +1762,12 @@ func (c *Core) AllocatorsReady() <-chan struct{} {
 }
 
 func (c *Core) checkAllocatorReady() error {
+	// Startup can be canceled after RootCoord is healthy but before MixCoord finishes recovery.
+	if c.ctx.Err() != nil {
+		return merr.ErrServiceNotReady
+	}
 	state := c.GetStateCode()
-	if state == commonpb.StateCode_Initializing && c.ctx.Err() == nil {
+	if state == commonpb.StateCode_Initializing {
 		select {
 		case <-c.allocatorsReady:
 			return nil
@@ -1790,7 +1794,11 @@ func (c *Core) AllocTimestamp(ctx context.Context, in *rootcoordpb.AllocTimestam
 				mlog.Time("blockTime", blockTime),
 				mlog.Time("lastTime", lastTime),
 				mlog.Duration("delta", deltaDuration))
-			time.Sleep(deltaDuration + time.Millisecond*200)
+			select {
+			case <-c.ctx.Done():
+				return &rootcoordpb.AllocTimestampResponse{Status: merr.Status(merr.ErrServiceNotReady)}, nil
+			case <-time.After(deltaDuration + 200*time.Millisecond):
+			}
 		}
 	}
 

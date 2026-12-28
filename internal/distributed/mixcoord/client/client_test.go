@@ -23,6 +23,7 @@ import (
 	"os"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/bytedance/mockey"
@@ -53,6 +54,34 @@ var mockErr = errors.New("mock grpc err")
 func TestMain(m *testing.M) {
 	rand.Seed(time.Now().UnixNano())
 	os.Exit(m.Run())
+}
+
+func TestClientCloseBothConnections(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		main := mocks.NewMockGrpcClient[MixCoordClient](t)
+		alloc := mocks.NewMockGrpcClient[MixCoordClient](t)
+		client := &Client{grpcClient: main, allocatorClient: alloc}
+		release := make(chan struct{})
+		main.EXPECT().Close().RunAndReturn(func() error {
+			<-release
+			return context.Canceled
+		}).Once()
+		alloc.EXPECT().Close().RunAndReturn(func() error {
+			<-release
+			return context.DeadlineExceeded
+		}).Once()
+
+		done := make(chan error, 1)
+		go func() { done <- client.Close() }()
+		synctest.Wait()
+		// Both closes must start even when neither connection can drain.
+		main.AssertCalled(t, "Close")
+		alloc.AssertCalled(t, "Close")
+		close(release)
+		err := <-done
+		require.ErrorIs(t, err, context.Canceled)
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+	})
 }
 
 func Test_NewClient(t *testing.T) {

@@ -19,6 +19,7 @@ package grpcmixcoord
 import (
 	"context"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -26,9 +27,11 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
+	"google.golang.org/grpc/tap"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus/internal/util/grpcclient"
+	"github.com/milvus-io/milvus/pkg/v3/proto/pkindexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/rootcoordpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -38,16 +41,25 @@ import (
 
 type recoveringMix struct{ mockMix }
 
-type assignmentServer struct {
+type recoveryServices struct {
 	streamingpb.UnimplementedStreamingCoordAssignmentServiceServer
+	pkindexpb.UnimplementedPKIndexCoordServiceServer
 }
 
 func (m *recoveringMix) RegisterStreamingCoordGRPCService(server *grpc.Server) {
-	streamingpb.RegisterStreamingCoordAssignmentServiceServer(server, &assignmentServer{})
+	streamingpb.RegisterStreamingCoordAssignmentServiceServer(server, &recoveryServices{})
 }
 
-func (s *assignmentServer) AssignmentDiscover(stream streamingpb.StreamingCoordAssignmentService_AssignmentDiscoverServer) error {
+func (m *recoveringMix) RegisterPKIndexCoordGRPCService(server *grpc.Server) {
+	pkindexpb.RegisterPKIndexCoordServiceServer(server, &recoveryServices{})
+}
+
+func (s *recoveryServices) AssignmentDiscover(stream streamingpb.StreamingCoordAssignmentService_AssignmentDiscoverServer) error {
 	return stream.Send(&streamingpb.AssignmentDiscoverResponse{})
+}
+
+func (s *recoveryServices) GetRecoveryManifests(context.Context, *pkindexpb.GetRecoveryManifestsRequest) (*pkindexpb.GetRecoveryManifestsResponse, error) {
+	return &pkindexpb.GetRecoveryManifestsResponse{Status: merr.Success()}, nil
 }
 
 func (m *recoveringMix) AllocTimestamp(context.Context, *rootcoordpb.AllocTimestampRequest) (*rootcoordpb.AllocTimestampResponse, error) {
@@ -78,14 +90,7 @@ func TestAllocationsDuringRecovery(t *testing.T) {
 	require.NoError(t, err)
 	defer conn.Close()
 	client := rootcoordpb.NewRootCoordClient(conn)
-	streamCall := func() error {
-		stream, err := streamingpb.NewStreamingCoordAssignmentServiceClient(conn).AssignmentDiscover(ctx)
-		if err != nil {
-			return err
-		}
-		_, err = stream.Recv()
-		return err
-	}
+	pk := pkindexpb.NewPKIndexCoordServiceClient(conn)
 
 	short, stop := context.WithTimeout(ctx, 100*time.Millisecond)
 	defer stop()
@@ -99,21 +104,79 @@ func TestAllocationsDuringRecovery(t *testing.T) {
 	_, err = client.ListDatabases(ctx, &milvuspb.ListDatabasesRequest{})
 	require.Equal(t, codes.Unavailable, status.Code(err))
 	require.ErrorIs(t, err, grpcclient.ErrMixCoordRecovering)
-	require.ErrorIs(t, streamCall(), grpcclient.ErrMixCoordRecovering)
+	_, err = s.admitRPC(ctx, &tap.Info{FullMethodName: streamingpb.StreamingCoordBroadcastService_Ack_FullMethodName})
+	require.ErrorIs(t, err, grpcclient.ErrMixCoordRecovering)
+
+	// A pending discovery stream must not block other RPCs on this connection.
+	stream, err := streamingpb.NewStreamingCoordAssignmentServiceClient(conn).AssignmentDiscover(ctx)
+	require.NoError(t, err)
+	discovered := make(chan error, 1)
+	go func() {
+		_, err := stream.Recv()
+		discovered <- err
+	}()
+	pending, cancelPending := context.WithTimeout(ctx, 100*time.Millisecond)
+	defer cancelPending()
+	_, err = pk.GetRecoveryManifests(pending, &pkindexpb.GetRecoveryManifestsRequest{})
+	require.Equal(t, codes.DeadlineExceeded, status.Code(err))
 	id, err := client.AllocID(ctx, &rootcoordpb.AllocIDRequest{Count: 1})
 	require.NoError(t, err)
 	require.EqualValues(t, 456, id.GetID())
 	select {
+	case err := <-discovered:
+		t.Fatalf("discovery returned before recovery: %v", err)
 	case <-s.grpcServing:
 		t.Fatal("extension engine released before recovery")
 	default:
 	}
 
 	close(recovered)
+	require.NoError(t, <-discovered)
+	_, err = pk.GetRecoveryManifests(ctx, &pkindexpb.GetRecoveryManifestsRequest{})
+	require.NoError(t, err)
 	resp, err := client.ListDatabases(ctx, &milvuspb.ListDatabasesRequest{})
 	require.NoError(t, merr.CheckRPCCall(resp, err))
-	require.NoError(t, streamCall())
 	require.NoError(t, s.waitGrpcServing(ctx))
+}
+
+func TestRecoveryWaitCancellation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, stop := context.WithCancel(t.Context())
+		defer stop()
+		s := &Server{ctx: ctx, recoveryDone: make(chan struct{})}
+		wait := func(ctx context.Context, method string) <-chan error {
+			done := make(chan error, 1)
+			go func() { done <- s.waitForRecovery(ctx, method) }()
+			synctest.Wait()
+			require.Empty(t, done)
+			return done
+		}
+
+		req, cancel := context.WithCancel(t.Context())
+		update := wait(req, streamingpb.StreamingCoordAssignmentService_UpdateReplicateConfiguration_FullMethodName)
+		commit := wait(t.Context(), pkindexpb.PKIndexCoordService_CommitFlush_FullMethodName)
+		cancel()
+		require.ErrorIs(t, <-update, context.Canceled)
+		stop()
+		require.Equal(t, codes.Unavailable, status.Code(<-commit))
+	})
+}
+
+func TestCanceledServerRejectsRPCs(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	recovered := make(chan struct{})
+	s := &Server{ctx: ctx, recoveryDone: recovered}
+	cancel()
+
+	checkRejected := func(method string) {
+		_, err := s.admitRPC(t.Context(), &tap.Info{FullMethodName: method})
+		require.Equal(t, codes.Unavailable, status.Code(err))
+		require.NotErrorIs(t, err, grpcclient.ErrMixCoordRecovering)
+	}
+	checkRejected(rootcoordpb.RootCoord_AllocID_FullMethodName)
+	checkRejected(rootcoordpb.RootCoord_AllocTimestamp_FullMethodName)
+	close(recovered)
+	checkRejected(rootcoordpb.RootCoord_ListDatabases_FullMethodName)
 }
 
 func TestStopBeforeAllocatorsReady(t *testing.T) {

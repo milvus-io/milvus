@@ -19,6 +19,7 @@ package grpcmixcoord
 import (
 	"context"
 	"os"
+	"strings"
 	"sync"
 	"time"
 
@@ -27,7 +28,9 @@ import (
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"go.uber.org/atomic"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/keepalive"
+	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/tap"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
@@ -43,9 +46,11 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/pkindexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/proxypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/rootcoordpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/tracer"
 	"github.com/milvus-io/milvus/pkg/v3/util"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
@@ -194,6 +199,7 @@ func (s *Server) initGrpcServer() {
 		grpc.MaxSendMsgSize(Params.ServerMaxSendSize.GetAsInt()),
 		grpc.UnaryInterceptor(grpc_middleware.ChainUnaryServer(
 			mlog.UnaryServerInterceptor(typeutil.MixCoordRole),
+			s.recoveryUnaryInterceptor,
 			streamingserviceinterceptor.NewServiceUnaryServerInterceptor(),
 			interceptor.ClusterValidationUnaryServerInterceptor(),
 			interceptor.ServerIDValidationUnaryServerInterceptor(func() int64 {
@@ -205,6 +211,7 @@ func (s *Server) initGrpcServer() {
 		)),
 		grpc.StreamInterceptor(grpc_middleware.ChainStreamServer(
 			mlog.StreamServerInterceptor(typeutil.MixCoordRole),
+			s.recoveryStreamInterceptor,
 			streamingserviceinterceptor.NewServiceStreamServerInterceptor(),
 			interceptor.ClusterValidationStreamServerInterceptor(),
 			interceptor.ServerIDValidationStreamServerInterceptor(func() int64 {
@@ -226,20 +233,61 @@ func (s *Server) initGrpcServer() {
 	s.mixCoord.RegisterPKIndexCoordGRPCService(s.grpcServer)
 }
 
-// admitRPC runs on the transport read loop before unary or stream handlers
-// receive a request. Never wait for recovery here: a connection may also carry TSO.
+var errMixCoordStopping = status.Error(codes.Unavailable, "MixCoord is stopping")
+
+// These clients use gRPC waitForReady. Rejecting calls on an already connected
+// transport would consume their retry budget while metadata is still loading.
+func waitsForRecovery(method string) bool {
+	service, _, _ := strings.Cut(strings.TrimPrefix(method, "/"), "/")
+	return service == streamingpb.StreamingCoordAssignmentService_ServiceDesc.ServiceName ||
+		service == pkindexpb.PKIndexCoordService_ServiceDesc.ServiceName
+}
+
+// Never block the transport read loop here. Other streams may carry allocations.
 func (s *Server) admitRPC(ctx context.Context, info *tap.Info) (context.Context, error) {
+	if s.ctx.Err() != nil {
+		return ctx, errMixCoordStopping
+	}
 	select {
 	case <-s.recoveryDone:
 		return ctx, nil
 	default:
 	}
-	switch info.FullMethodName {
-	case rootcoordpb.RootCoord_AllocTimestamp_FullMethodName, rootcoordpb.RootCoord_AllocID_FullMethodName:
+	method := info.FullMethodName
+	if method == rootcoordpb.RootCoord_AllocTimestamp_FullMethodName ||
+		method == rootcoordpb.RootCoord_AllocID_FullMethodName || waitsForRecovery(method) {
 		return ctx, nil
-	default:
-		return ctx, grpcclient.ErrMixCoordRecovering
 	}
+	return ctx, grpcclient.ErrMixCoordRecovering
+}
+
+func (s *Server) waitForRecovery(ctx context.Context, method string) error {
+	if !waitsForRecovery(method) {
+		return nil
+	}
+	select {
+	case <-s.recoveryDone:
+	case <-ctx.Done():
+	case <-s.ctx.Done():
+	}
+	if s.ctx.Err() != nil {
+		return errMixCoordStopping
+	}
+	return ctx.Err()
+}
+
+func (s *Server) recoveryUnaryInterceptor(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
+	if err := s.waitForRecovery(ctx, info.FullMethod); err != nil {
+		return nil, err
+	}
+	return handler(ctx, req)
+}
+
+func (s *Server) recoveryStreamInterceptor(srv any, stream grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
+	if err := s.waitForRecovery(stream.Context(), info.FullMethod); err != nil {
+		return err
+	}
+	return handler(srv, stream)
 }
 
 func (s *Server) startGrpc() error {

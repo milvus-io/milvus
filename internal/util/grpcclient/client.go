@@ -571,8 +571,8 @@ func (c *ClientBase[T]) checkGrpcErr(ctx context.Context, err error) (needRetry,
 		return true, true, true, err
 	case funcutil.IsGrpcErr(err, codes.Unavailable):
 		if c.GetRole() == typeutil.MixCoordRole && isMixCoordRecovering(err) {
-			// Keep the connection and let the normal retry path verify the active session.
-			return true, false, false, err
+			// Keep the connection and preserve retriability if the caller runs out of attempts.
+			return true, false, false, merr.WrapErrServiceUnavailableErr(err, "MixCoord RPC unavailable")
 		}
 		// for unavailable error in coord, force to reset coord connection
 		return true, true, !c.isNode, err
