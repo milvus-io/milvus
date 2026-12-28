@@ -365,6 +365,12 @@ func TestCommitBumpSchemaDrop(t *testing.T) {
 			}
 			source, err := packed.CommitManifestUpdates(packed.MarshalManifestPath(base, packed.ManifestEarliest), cfg, &packed.ManifestUpdates{
 				ColumnGroups: []packed.ColumnGroupEntry{group("pk", "100"), group("shared", "101", "102"), group("retired", "103")},
+				Stats: []packed.StatEntry{
+					{Key: "bm25.103", Files: []string{path.Join(base, "_stats/bm25.103/1")}, Metadata: map[string]string{"memory_size": "9"}},
+					{Key: "text_index.101", Files: []string{path.Join(base, "_stats/text_index.101/1")}},
+					{Key: "json_stats.102", Files: []string{path.Join(base, "_stats/json_stats.102/1")}},
+					{Key: "bloom_filter.100", Files: []string{path.Join(base, "_stats/bloom_filter.100/2")}},
+				},
 			})
 			require.NoError(t, err)
 			// Index completion advances the manifest after the worker took its
@@ -384,7 +390,7 @@ func TestCommitBumpSchemaDrop(t *testing.T) {
 				info.DataVersion = 4
 				info.Level = datapb.SegmentLevel_L1
 				info.Stats = &datapb.Statistics{
-					InsertBinlogSize: 90, InsertBinlogCount: 3, DeltaBinlogSize: 13, DeleteNumRows: 1,
+					InsertBinlogSize: 90, InsertBinlogCount: 3, StatsBinlogSize: 14, DeltaBinlogSize: 13, DeleteNumRows: 1,
 					NullCounts: map[int64]int64{101: 1, 102: 2, 103: 3},
 					LoadResource: &datapb.LoadResourceStatistics{ColumnGroups: []*datapb.ColumnGroupStatistics{
 						{GroupId: 0, FieldIds: []int64{100}, MemorySize: 20},
@@ -427,6 +433,23 @@ func TestCommitBumpSchemaDrop(t *testing.T) {
 			require.Equal(t, map[int64]int64{101: 1}, stats.GetNullCounts())
 			require.Len(t, stats.GetLoadResource().GetColumnGroups(), 2)
 			require.Equal(t, []int64{101}, stats.GetLoadResource().GetColumnGroups()[1].GetFieldIds())
+			manifestStats, err := packed.GetManifestStats(current.GetManifestPath(), cfg)
+			require.NoError(t, err)
+			require.NotContains(t, manifestStats, "bm25.103")
+			require.NotContains(t, manifestStats, "json_stats.102")
+			require.Contains(t, manifestStats, "bloom_filter.100")
+			require.Contains(t, manifestStats, "text_index.101")
+			require.EqualValues(t, 5, stats.GetStatsBinlogSize())
+			before, err := packed.GetManifestStats(manifest, cfg)
+			require.NoError(t, err)
+			require.Len(t, before["bm25.103"].Paths, 1)
+			pathsBefore, err := packed.NewStatsResolver(manifest, cfg).BM25StatsPaths()
+			require.NoError(t, err)
+			require.Equal(t, before["bm25.103"].Paths, pathsBefore[103])
+			pathsAfter, err := packed.NewStatsResolver(current.GetManifestPath(), cfg).BM25StatsPaths()
+			require.NoError(t, err)
+			require.NotContains(t, pathsAfter, int64(103))
+			require.Equal(t, before["text_index.101"], manifestStats["text_index.101"])
 			indexes, err := packed.GetManifestIndexInfos(current.GetManifestPath(), cfg)
 			require.NoError(t, err)
 			require.Len(t, indexes, 1)

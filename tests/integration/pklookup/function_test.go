@@ -193,37 +193,34 @@ func (s *pipelineSuite) TestFunctionMaterialization() {
 				s.Require().NotEqual(sparse, field.GetFieldID())
 				s.Require().NotEqual("sparse", field.GetName())
 			}
-			var replacement *datapb.SegmentInfo
+			// The function output was appended as its own group. Dropping it
+			// must restore the original data objects without rebuilding the PK.
+			var projected *datapb.SegmentInfo
 			s.Require().Eventually(func() bool {
-				all, err := s.Cluster.ShowSegmentsWithDB("", table.name)
-				if err != nil {
-					return false
+				projected = s.segment(table.name, hit.SegmentID)
+				return projected.GetState() == commonpb.SegmentState_Flushed &&
+					!projected.GetIsInvisible() && table.indexesReady(projected) &&
+					projected.GetSchemaVersion() == current.GetSchema().GetVersion() &&
+					manifestVersion(projected) > manifestVersion(after)
+			}, remaining(ctx, 90*time.Second), time.Second, "missing in-place publication after dropping function")
+			s.Require().Equal(hit.BuildID, summary(projected, -table.pk).GetBuildId())
+			remainingData := s.verifyL1(ctx, r, table.pk, projected, r.orderedIDs(), nil)
+			s.Require().False(hasColumn(remainingData, sparse))
+			s.Require().Equal(initial.dataDigests, remainingData.dataDigests)
+			s.Require().Equal(initial.stats, remainingData.stats)
+			s.Require().NotContains(remainingData.stats, fmt.Sprintf("bm25.%d", sparse))
+			s.Require().NotContains(remainingData.indexes, sparseID)
+			for id, snapshot := range data.indexes {
+				if id != sparseID {
+					s.Require().Equal(snapshot, remainingData.indexes[id], "drop changed index %d", id)
 				}
-				for _, seg := range all {
-					if seg.GetID() != hit.SegmentID && seg.GetLevel() == datapb.SegmentLevel_L1 && !seg.GetIsInvisible() && seg.GetState() == commonpb.SegmentState_Flushed && table.indexesReady(seg) {
-						replacement = seg
-						return true
-					}
-				}
-				return false
-			}, remaining(ctx, 90*time.Second), time.Second, "missing physical rewrite after dropping function")
-			s.Require().Contains(replacement.GetCompactionFrom(), hit.SegmentID)
-			s.Require().NotEqual(hit.BuildID, summary(replacement, -table.pk).GetBuildId())
-			rewritten := s.verifyL1(ctx, r, table.pk, replacement, r.orderedIDs(), nil)
-			s.Require().False(hasColumn(rewritten, sparse))
-			s.Require().NotContains(rewritten.stats, fmt.Sprintf("bm25.%d", sparse))
-			s.Require().NotContains(rewritten.indexes, sparseID)
-			for _, idx := range replacement.GetIndexSummaries() {
+			}
+			for _, idx := range projected.GetIndexSummaries() {
 				s.Require().NotEqual(sparse, idx.GetFieldId())
 				s.Require().NotEqual(sparseID, idx.GetIndexId())
 			}
-			s.Require().Equal(current.GetSchema().GetVersion(), replacement.GetSchemaVersion())
-			for file := range rewritten.dataDigests {
-				s.Require().NotContains(data.dataDigests, file)
-			}
-			r.growingID = replacement.GetID()
-			s.verifyRead(ctx, table.name, r, replacement, "BM25Dropped", "system_reader")
-			s.verifyStaticReload(ctx, table.name, r, table.pk, replacement, r.orderedIDs(), rewritten)
+			s.verifyRead(ctx, table.name, r, projected, "BM25Dropped", "system_reader")
+			s.verifyStaticReload(ctx, table.name, r, table.pk, projected, r.orderedIDs(), remainingData)
 		})
 	}
 }

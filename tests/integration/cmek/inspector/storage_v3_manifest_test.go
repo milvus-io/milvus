@@ -241,7 +241,15 @@ func TestManifestV3ChecksColumnSizes(t *testing.T) {
 	objects, err := ParseParquetObjectsV3(encodeManifestV3(t, manifestV3TestSchema, record), "root/11")
 	require.NoError(t, err)
 	require.Len(t, objects, 4)
+	// Column 104 is hidden but still physically present in this file.
+	props[key] = `{"0":0,"1":8,"100":1024,"104":8}`
+	objects, err = ParseParquetObjectsV3(encodeManifestV3(t, manifestV3TestSchema, record), "root/11")
+	require.NoError(t, err)
+	require.Len(t, objects, 4)
+	require.NotContains(t, objects[0].Columns, "104")
 	for _, value := range []string{
+		`{"0":0,"1":8,"104":8}`, `{"0":0,"1":8,"100":1024,"104":null}`,
+		`{"0":0,"1":8,"100":1024,"other.parquet":1}`,
 		"other.parquet", `{"0":0,"1":8,"100":"other.parquet"}`,
 		`{"0":0,"1":8,"other.parquet":1024}`, `{"0":0,"1":8,"100":null}`,
 	} {

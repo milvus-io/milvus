@@ -7067,8 +7067,8 @@ type dataCoordConfig struct {
 	L0CompactionTriggerInterval                ParamItem `refreshable:"false"`
 	GlobalCompactionInterval                   ParamItem `refreshable:"false"`
 	CompactionExpiryTolerance                  ParamItem `refreshable:"true"`
-	BumpSchemaVersionRewriteDroppedFieldGroups ParamItem `refreshable:"true"`
 	BumpSchemaVersionCompactionEnabled         ParamItem `refreshable:"true"`
+	BumpSchemaVersionRewriteDroppedFieldGroups ParamItem `refreshable:"true"`
 	BumpSchemaVersionCompactionTriggerInterval ParamItem `refreshable:"true"`
 
 	SingleCompactionRatioThreshold    ParamItem `refreshable:"true"`
