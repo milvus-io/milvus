@@ -2,14 +2,19 @@ package segments
 
 import (
 	"context"
+	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 
+	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/mocks/util/mock_segcore"
 	"github.com/milvus-io/milvus/internal/util/reduce"
+	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
@@ -94,6 +99,44 @@ func (suite *SearchReduceSuite) TestReduceSearchResultsEmptyInputPreservesNQ() {
 	suite.Equal(int64(topk), decoded[0].GetTopK())
 	suite.Equal([]int64{0, 0}, decoded[0].GetTopks())
 	suite.Empty(decoded[0].GetScores())
+}
+
+func (suite *SearchReduceSuite) TestGroupByFilterWarningRateLimit() {
+	a := mock_segcore.GenSearchResultData(1, 2, []int64{1, 3}, []float32{3, 1}, []int64{2})
+	b := mock_segcore.GenSearchResultData(1, 2, []int64{2}, []float32{2}, []int64{1})
+	a.GroupByFieldValues = []*schemapb.FieldData{makeInt64Field(101, "group", []int64{10, 20})}
+	b.GroupByFieldValues = []*schemapb.FieldData{makeInt64Field(101, "group", []int64{10})}
+	info := reduce.NewReduceSearchResultInfo(1, 2).WithGroupSize(1).WithGroupByFieldIds([]int64{101})
+	reducer := InitSearchReducer(info)
+
+	synctest.Test(suite.T(), func(t *testing.T) {
+		const warning = "GroupBy reduce filtered too many results"
+		logs := mlog.CaptureGlobalLogs(t, &mlog.Config{Level: "warn"})
+		reduceOnce := func() {
+			result, err := reducer.ReduceSearchResultData(t.Context(), []*schemapb.SearchResultData{a, b}, info)
+			require.NoError(t, err)
+			require.Equal(t, []int64{1, 3}, result.GetIds().GetIntId().GetData())
+		}
+
+		// Prime the shared call site and let it refill on the test clock.
+		reduceOnce()
+		time.Sleep(5 * time.Second)
+		before := strings.Count(logs.String(), warning)
+
+		reduceOnce()
+		reduceOnce()
+		time.Sleep(4 * time.Second)
+		reduceOnce()
+		require.Equal(t, before+1, strings.Count(logs.String(), warning))
+
+		time.Sleep(time.Second)
+		reduceOnce()
+		output := logs.String()
+		require.Equal(t, before+2, strings.Count(output, warning))
+		require.Contains(t, output, "filteredCount=1")
+		require.Contains(t, output, "groupBound=2")
+		require.Contains(t, output, "_suppressed=2")
+	})
 }
 
 func (suite *SearchReduceSuite) TestGroupByWinningLocations() {
