@@ -146,7 +146,13 @@ func TestLiveSplitVarCharPK(t *testing.T) {
 
 	modulus, residuesByShard := c.collectionRouting(t)
 	require.EqualValues(t, 2, modulus)
-	require.Len(t, residuesByShard, 2)
+	activeShards := 0
+	for _, r := range residuesByShard {
+		if len(r) > 0 {
+			activeShards++
+		}
+	}
+	require.Equal(t, 2, activeShards)
 
 	// Insert additional post-split VarChar rows landing on both targets and delete one pre-split key.
 	postKey := "key_post_split"
@@ -317,7 +323,12 @@ func TestLiveSplitPKIndexMutualExclusion(t *testing.T) {
 	require.NoError(t, err)
 
 	n := cPK.threshold + cPK.threshold/2
-	cPK.write(t, 0, n, false)
+	rows := make([]object, 0, n)
+	for pk := 0; pk < n; pk++ {
+		rows = append(rows, splitImportRow(pk, 0))
+	}
+	_, err = cPK.do(ctx, "entities/insert", object{"data": rows}, "")
+	require.NoError(t, err)
 	cPK.flush(t)
 	time.Sleep(4 * time.Second)
 	tasks, err := cPK.tasks(ctx)
@@ -328,7 +339,8 @@ func TestLiveSplitPKIndexMutualExclusion(t *testing.T) {
 
 	// Direction 2: collection that already split must reject creating a KV PKIndex.
 	cSplit := connect(t, false, false)
-	cSplit.write(t, 0, n, false)
+	_, err = cSplit.do(ctx, "entities/insert", object{"data": rows}, "")
+	require.NoError(t, err)
 	cSplit.flush(t)
 	_ = cSplit.await(t, 1, nil)
 	_, err = cSplit.do(ctx, "indexes/create", object{"indexParams": []object{
