@@ -413,3 +413,82 @@ func TestQueryReduceStreamReadUsageFailClosedAndStatusPriority(t *testing.T) {
 		require.ErrorIs(t, err, io.EOF)
 	})
 }
+
+func TestQueryReduceStreamUnmeteredSkipsUsageTrackingState(t *testing.T) {
+	schema := &schemapb.CollectionSchema{
+		Fields: []*schemapb.FieldSchema{
+			{FieldID: 100, Name: "group", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+			{FieldID: 101, Name: "value", DataType: schemapb.DataType_Int64},
+		},
+	}
+
+	drain := func(t *testing.T, stream ReduceStream) []*internalpb.RetrieveResults {
+		t.Helper()
+		var out []*internalpb.RetrieveResults
+		for {
+			chunk, err := stream.Recv()
+			if err == io.EOF {
+				break
+			}
+			require.NoError(t, err)
+			out = append(out, chunk)
+		}
+		return out
+	}
+
+	t.Run("ordered", func(t *testing.T) {
+		c0 := newQueryTestChunk([]int64{1, 3}, []int64{10, 30})
+		c1 := newQueryTestChunk([]int64{2, 4}, []int64{20, 40})
+		stream, err := NewReduceStream(t.Context(), &internalpb.RetrieveRequest{
+			Limit: 4, CollectQueryReadUsage: false,
+		}, schema, []ReduceStream{
+			&queryTestStream{recv: []queryTestRecv{{chunk: c0}}},
+			&queryTestStream{recv: []queryTestRecv{{chunk: c1}}},
+		}, 1)
+		require.NoError(t, err)
+		defer stream.Close()
+
+		ordered := stream.(*OrderedReduceStream)
+		require.Nil(t, ordered.childMetadataSeen)
+		require.Zero(t, ordered.unseenChildren)
+		require.Nil(t, ordered.readUsage)
+
+		chunks := drain(t, stream)
+		require.NotEmpty(t, chunks)
+		for _, chunk := range chunks {
+			require.Nil(t, chunk.GetCostAggregation().GetQueryReadUsage())
+		}
+		require.Nil(t, ordered.childMetadataSeen)
+		require.Zero(t, ordered.unseenChildren)
+		require.Nil(t, ordered.readUsage)
+	})
+
+	t.Run("unordered", func(t *testing.T) {
+		c0 := newGroupQueryTestChunk([]int64{1}, []int64{2})
+		c1 := newGroupQueryTestChunk([]int64{2}, []int64{3})
+		stream, err := NewReduceStream(t.Context(), &internalpb.RetrieveRequest{
+			GroupByFieldIds:       []int64{100},
+			Aggregates:            []*planpb.Aggregate{{Op: planpb.AggregateOp_count, FieldId: 101}},
+			CollectQueryReadUsage: false,
+		}, schema, []ReduceStream{
+			&queryTestStream{recv: []queryTestRecv{{chunk: c0}}},
+			&queryTestStream{recv: []queryTestRecv{{chunk: c1}}},
+		}, 1)
+		require.NoError(t, err)
+		defer stream.Close()
+
+		unordered := stream.(*UnOrderedReduceStream)
+		require.Nil(t, unordered.childMetadataSeen)
+		require.Zero(t, unordered.unseenChildren)
+		require.Nil(t, unordered.readUsage)
+
+		chunks := drain(t, stream)
+		require.NotEmpty(t, chunks)
+		for _, chunk := range chunks {
+			require.Nil(t, chunk.GetCostAggregation().GetQueryReadUsage())
+		}
+		require.Nil(t, unordered.childMetadataSeen)
+		require.Zero(t, unordered.unseenChildren)
+		require.Nil(t, unordered.readUsage)
+	})
+}

@@ -25,15 +25,19 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/util/querymeter"
 	queryreducestream "github.com/milvus-io/milvus/internal/util/queryutil/reduce_stream"
 	searchreducestream "github.com/milvus-io/milvus/internal/util/searchutil/reduce_stream"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
+	"github.com/milvus-io/milvus/internal/views/viewquery"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
 func TestLegacySearchStreamAndBatchReadUsageParity(t *testing.T) {
@@ -473,4 +477,221 @@ func TestSearchStreamsOnFirstChunkStatusPrecedesReadUsage(t *testing.T) {
 	_, err = streams[0].Recv()
 	require.ErrorIs(t, err, merr.ErrSegmentNotLoaded)
 	require.False(t, querymeter.IsMissingReadUsage(err), "failed chunk status must not be masked by missing read usage")
+}
+
+// TestMergeFeaturesPreservesZeroExecutionTopkFlag verifies that planned
+// optimizer top-k reduction (stage.isTopkReduce=true) is not leaked back onto
+// zero-execution worker results (such as worker-side optimizeAndPin pruning all
+// segments) across both batch and streaming paths, while executed worker
+// results (modern and legacy pre-#57003) still preserve IsTopkReduce=true.
+func TestMergeFeaturesPreservesZeroExecutionTopkFlag(t *testing.T) {
+	enableTwoStageSearch(t)
+	setupTestReplicaRouting(t)
+	cfg := &paramtable.Get().AutoIndexConfig
+	oldEnable := cfg.Enable.SwapTempValue("true")
+	defer cfg.Enable.SwapTempValue(oldEnable)
+	oldOptimize := cfg.EnableOptimize.SwapTempValue("true")
+	defer cfg.EnableOptimize.SwapTempValue(oldOptimize)
+
+	const globalTopK, localTopK = 10000, 2000
+
+	t.Run("worker_side_pruned_empty_result_batch_and_stream", func(t *testing.T) {
+		for _, streaming := range []bool{false, true} {
+			t.Run(map[bool]string{false: "batch", true: "stream"}[streaming], func(t *testing.T) {
+				plan := &planpb.PlanNode{Node: &planpb.PlanNode_VectorAnns{VectorAnns: &planpb.VectorANNS{
+					FieldId: 101, QueryInfo: &planpb.QueryInfo{Topk: globalTopK, GroupByFieldId: -1, SearchParams: "{}"},
+				}}}
+				serialized, err := proto.Marshal(plan)
+				require.NoError(t, err)
+				req := &internalpb.SearchRequest{
+					CollectionID: 100, FieldId: 101, Nq: 1, MetricType: "IP", Topk: globalTopK,
+					SearchType: internalpb.SearchType_PURE_ANN_SEARCH_NO_FILTER, SerializedExprPlan: serialized,
+					IsTopkReduce: true, CollectSearchReadUsage: true,
+				}
+				hook := &tuningHook{reduceTo: localTopK}
+				planner := &legacyPlanClient{getQueryPlan: func(_ context.Context, id qviews.ShardID, input *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
+					response := twoStageResponse(t, id)
+					response.Primary.Plan.WorkNodes = response.Primary.Plan.WorkNodes[:1]
+					response.Primary.Plan.Request = &viewpb.QueryPlan_LegacySearchRequest{LegacySearchRequest: proto.CloneOf(input.GetLegacySearchRequest())}
+					return response, nil
+				}}
+				// Simulate a worker whose optimizeAndPin pruned all segments and returned EmptySearchResults.
+				// Test both modern workers (IsTopkReduce=false) and legacy pre-fix workers (IsTopkReduce=true).
+				for _, legacyStaleFlag := range []bool{false, true} {
+					t.Run(map[bool]string{false: "modern_worker", true: "legacy_worker_stale_flag"}[legacyStaleFlag], func(t *testing.T) {
+						prunedWorker := func(r *viewpb.SearchOnViewRequest) (*internalpb.SearchResults, error) {
+							require.True(t, r.GetLegacyReq().GetIsTopkReduce(), "optimizer should still plan topk reduction on worker request")
+							res, err := viewquery.EmptySearchResults(r.GetLegacyReq())
+							if err == nil && legacyStaleFlag {
+								res.IsTopkReduce = true
+							}
+							return res, err
+						}
+						service := &legacyServiceClient{
+							searchOnView: func(_ context.Context, _ qviews.WorkNode, r *viewpb.SearchOnViewRequest) (*viewpb.SearchOnViewResponse, error) {
+								res, err := prunedWorker(r)
+								return &viewpb.SearchOnViewResponse{LegacyResults: res}, err
+							},
+							searchOnViewStream: func(ctx context.Context, _ qviews.WorkNode, r *viewpb.SearchOnViewRequest) (searchreducestream.ReduceStream, error) {
+								res, err := prunedWorker(r)
+								require.NoError(t, err)
+								chunks, err := searchreducestream.SplitSearchResult(res, 1)
+								require.NoError(t, err)
+								recv := make([]fakeSearchStreamRecv, len(chunks))
+								for i, c := range chunks {
+									recv[i] = fakeSearchStreamRecv{chunk: c}
+								}
+								return &fakeSearchStream{ctx: ctx, recv: recv}, nil
+							},
+						}
+						client := newLegacyClient(ViewQueryClientConfig{MaxRetries: 1, QueryHook: hook}, planner, service, &legacyResolver{vchannels: []string{"pruned-worker-v0"}})
+						defer client.shardClient.replicas.Close()
+
+						result, err := client.Search(t.Context(), &LegacySearchRequest{Req: req, AllowStreaming: streaming, ReduceStreamChunkBytes: 1})
+						require.NoError(t, err)
+						var returned *internalpb.SearchResults
+						if streaming {
+							require.NotNil(t, result.Stream)
+							defer result.Stream.Close()
+							returned, err = result.Stream.Recv()
+							require.NoError(t, err)
+						} else {
+							require.Len(t, result.Results, 1)
+							returned = result.Results[0]
+						}
+						require.False(t, returned.GetIsTopkReduce(), "worker-side pruned empty result must not claim IsTopkReduce")
+						require.NotNil(t, returned.GetSearchReadUsage())
+						require.Zero(t, returned.GetSearchReadUsage().GetDataBytes())
+					})
+				}
+			})
+		}
+	})
+
+	t.Run("hybrid_batch_worker_pruned_subreq_recomputes_past_parent_pollution", func(t *testing.T) {
+		opt := searchOptimization{
+			stages: []twoStageSearch{
+				{tuned: true, isTopkReduce: false},
+				{tuned: true, isTopkReduce: true},
+			},
+		}
+		// Simulate real advanced_search.go expansion/assembly: parent IsTopkReduce
+		// was OR'd from [false, true] -> true, propagated to sub0 (executed), which
+		// wrote IsTopkReduce=true onto the assembled parent response even though
+		// sub1 (the only topk-reduced sub-request) was pruned on the worker.
+		parentReq := &internalpb.SearchRequest{
+			IsAdvanced:   true,
+			IsTopkReduce: true,
+			Nq:           1,
+			Topk:         2,
+			SubReqs: []*internalpb.SubSearchRequest{
+				{Nq: 1, Topk: 2, MetricType: "IP"},
+				{Nq: 1, Topk: 100, MetricType: "IP"},
+			},
+		}
+		subReqs, err := viewquery.BuildSubSearchRequests(parentReq)
+		require.NoError(t, err)
+		require.Len(t, subReqs, 2)
+		require.True(t, subReqs[0].GetIsTopkReduce(), "BuildSubSearchRequest propagates parent IsTopkReduce to sub0")
+
+		sub1Pruned, err := viewquery.EmptySearchResults(subReqs[1])
+		require.NoError(t, err)
+		require.Zero(t, sub1Pruned.GetSlicedNumCount())
+		require.Zero(t, sub1Pruned.GetSlicedOffset())
+
+		resp := &viewpb.SearchOnViewResponse{
+			LegacyResults: &internalpb.SearchResults{
+				Status:       merr.Success(),
+				IsAdvanced:   true,
+				IsTopkReduce: true, // Contaminated by executed sub0 inheriting parent.IsTopkReduce=true.
+				SubResults: []*internalpb.SubSearchResults{
+					{
+						ReqIndex:       0,
+						SlicedNumCount: 1,
+						SlicedOffset:   1,
+						ResultData: &schemapb.SearchResultData{
+							NumQueries: 1, TopK: 2, Topks: []int64{1}, Scores: []float32{0.9},
+							Ids: &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{1}}}},
+						},
+					},
+					{
+						ReqIndex:       1,
+						SlicedBlob:     sub1Pruned.GetSlicedBlob(),
+						SlicedNumCount: sub1Pruned.GetSlicedNumCount(),
+						SlicedOffset:   sub1Pruned.GetSlicedOffset(),
+						ResultData:     sub1Pruned.GetResultData(),
+					},
+				},
+			},
+		}
+		require.NoError(t, opt.merge(qviews.NewQueryNode(11), resp, false))
+		require.False(t, resp.GetLegacyResults().GetIsTopkReduce(), "pruned reduced subreq must recompute IsTopkReduce=false despite parent contamination")
+
+		// Out-of-order ReqIndex [1, 0]: pruned sub1 at slice index 0 still yields false.
+		resp.LegacyResults.IsTopkReduce = true
+		resp.LegacyResults.SubResults[0], resp.LegacyResults.SubResults[1] = resp.LegacyResults.SubResults[1], resp.LegacyResults.SubResults[0]
+		require.NoError(t, opt.merge(qviews.NewQueryNode(11), resp, false))
+		require.False(t, resp.GetLegacyResults().GetIsTopkReduce())
+
+		// Legacy worker with enableResultZeroCopy=true: sub1 executed with 0 hits
+		// (nil SlicedBlob, empty ResultData, AllSearchCount=0) but carries
+		// SlicedNumCount=1, SlicedOffset=1 from encodeAndAssignReducedResult.
+		resp.LegacyResults.IsTopkReduce = false
+		resp.LegacyResults.SubResults[0].SlicedNumCount = 1
+		resp.LegacyResults.SubResults[0].SlicedOffset = 1
+		require.NoError(t, opt.merge(qviews.NewQueryNode(11), resp, false))
+		require.True(t, resp.GetLegacyResults().GetIsTopkReduce(), "zero-copy 0-hit executed subreq with slice markers must preserve IsTopkReduce=true")
+
+		// Legacy worker with enableResultZeroCopy=false: sub1 executed with 0 hits
+		// carrying SlicedBlob only (SlicedNumCount=0, SlicedOffset=0).
+		resp.LegacyResults.IsTopkReduce = false
+		resp.LegacyResults.SubResults[0].SlicedNumCount = 0
+		resp.LegacyResults.SubResults[0].SlicedOffset = 0
+		resp.LegacyResults.SubResults[0].SlicedBlob = []byte{1}
+		require.NoError(t, opt.merge(qviews.NewQueryNode(11), resp, false))
+		require.True(t, resp.GetLegacyResults().GetIsTopkReduce(), "non-zero-copy 0-hit executed subreq with SlicedBlob must preserve IsTopkReduce=true")
+	})
+
+	t.Run("executed_worker_retains_topk_reduce_modern_and_legacy", func(t *testing.T) {
+		stage := twoStageSearch{tuned: true, isTopkReduce: true}
+		// Modern worker: executed search matched 0 rows and explicitly reported IsTopkReduce=true.
+		modernZeroHit := &viewpb.SearchOnViewResponse{
+			LegacyResults: &internalpb.SearchResults{
+				Status:         merr.Success(),
+				Base:           &commonpb.MsgBase{SourceID: 11},
+				SlicedNumCount: 1,
+				SlicedOffset:   1,
+				IsTopkReduce:   true,
+				ResultData:     &schemapb.SearchResultData{NumQueries: 1, TopK: 2, Topks: []int64{0}, Ids: &schemapb.IDs{}},
+			},
+		}
+		stage.mergeFeatures(qviews.NewQueryNode(11), modernZeroHit)
+		require.True(t, modernZeroHit.GetLegacyResults().GetIsTopkReduce())
+
+		// Legacy pre-#57003 worker (enableResultZeroCopy=true): executed search matched 0 rows
+		// carrying slice markers / Base and omitted IsTopkReduce.
+		legacyZeroCopy := &viewpb.SearchOnViewResponse{
+			LegacyResults: &internalpb.SearchResults{
+				Status:         merr.Success(),
+				SlicedNumCount: 1,
+				SlicedOffset:   1,
+				IsTopkReduce:   false,
+				ResultData:     &schemapb.SearchResultData{NumQueries: 1, TopK: 2, Topks: []int64{0}, Ids: &schemapb.IDs{}},
+			},
+		}
+		stage.mergeFeatures(qviews.NewQueryNode(11), legacyZeroCopy)
+		require.True(t, legacyZeroCopy.GetLegacyResults().GetIsTopkReduce())
+
+		// Legacy pre-#57003 worker pruned empty result carrying stale IsTopkReduce=true
+		// (no Base, no SlicedBlob, no slice markers, no hits) must be cleared to false.
+		legacyPruned := &viewpb.SearchOnViewResponse{
+			LegacyResults: &internalpb.SearchResults{
+				Status:       merr.Success(),
+				IsTopkReduce: true,
+				ResultData:   &schemapb.SearchResultData{NumQueries: 1, TopK: 2, Topks: []int64{0}, Ids: &schemapb.IDs{}},
+			},
+		}
+		stage.mergeFeatures(qviews.NewQueryNode(11), legacyPruned)
+		require.False(t, legacyPruned.GetLegacyResults().GetIsTopkReduce())
+	})
 }

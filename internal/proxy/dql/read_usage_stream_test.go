@@ -1014,6 +1014,38 @@ func TestSearchRollingUpgradeMissingReadUsageFallback(t *testing.T) {
 		require.NoError(t, bErr)
 		require.Zero(t, bytes.Queried)
 	})
+
+	t.Run("fallback_ctx_cancel_reports_zero", func(t *testing.T) {
+		baseCtx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		ctx, meter := querymeter.WithSearchUsage(baseCtx)
+		streamCalls, unaryCalls := 0, 0
+		legacy := &fakeLegacyQueryClient{maxRetries: 3}
+		legacy.search = func(_ int) (*queryclient.LegacySearchResult, error) {
+			if legacy.lastSearchRequest.AllowStreaming {
+				streamCalls++
+				return &queryclient.LegacySearchResult{
+					Stream: &fakeLegacySearchStream{recv: []fakeLegacySearchRecv{{err: querymeter.WrapErrMissingReadUsage()}}},
+				}, nil
+			}
+			unaryCalls++
+			cancel()
+			return nil, merr.WrapErrServiceUnavailable("transport error during cancel")
+		}
+
+		task := newQueryViewSearchTask(t, legacy, 2)
+		task.ctx = ctx
+		task.node = &namespaceRequeryMockNode{}
+		task.CollectSearchReadUsage = true
+
+		err := task.Execute(ctx)
+		require.ErrorIs(t, err, context.Canceled)
+		require.Equal(t, 1, streamCalls)
+		require.Equal(t, 1, unaryCalls)
+		bytes, bErr := meter.Bytes(0)
+		require.NoError(t, bErr)
+		require.Zero(t, bytes.Queried)
+	})
 }
 
 type requeryReadUsageMockNode struct {
@@ -1080,4 +1112,50 @@ func TestSearchStreamingWithRequeryAccumulatesUsage(t *testing.T) {
 	bytes, err := meter.Bytes(0)
 	require.NoError(t, err)
 	require.EqualValues(t, 202, bytes.Queried)
+}
+
+func TestMeteredStreamConsumersRequireExplicitAccumulator(t *testing.T) {
+	c0 := newFinalSearchChunk([]int64{1}, []float32{0.9}, "ch0")
+	c0.ResultData.TopK = 1
+	c0.SearchReadUsage = &internalpb.QueryReadUsage{DataBytes: 32}
+
+	t.Run("plain_search", func(t *testing.T) {
+		task := &SearchTask{
+			SearchRequest: &internalpb.SearchRequest{
+				Nq: 1, Topk: 1, MetricType: "IP", CollectSearchReadUsage: true,
+			},
+		}
+		_, _, err := task.consumeSearchResultStream(
+			&fakeLegacySearchStream{recv: []fakeLegacySearchRecv{{chunk: c0}}},
+			task.SearchRequest,
+			newSearchScoreInfo("IP", false),
+			func(*internalpb.SearchResults) {},
+			nil,
+		)
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "requires a read usage accumulator")
+	})
+
+	t.Run("hybrid_search", func(t *testing.T) {
+		task := &SearchTask{
+			SearchRequest: &internalpb.SearchRequest{
+				IsAdvanced: true, Nq: 1, Topk: 1, CollectSearchReadUsage: true,
+				SubReqs: []*internalpb.SubSearchRequest{
+					{Nq: 1, Topk: 1, MetricType: "IP"},
+					{Nq: 1, Topk: 1, MetricType: "IP"},
+				},
+			},
+		}
+		s0 := &fakeLegacySearchStream{recv: []fakeLegacySearchRecv{{chunk: c0}}}
+		s1 := &fakeLegacySearchStream{recv: []fakeLegacySearchRecv{{chunk: c0}}}
+		_, _, err := task.consumeHybridResultStreams(
+			[]searchreducestream.ReduceStream{s0, s1},
+			func(*internalpb.SearchResults) {},
+			nil,
+		)
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "requires a read usage accumulator")
+		require.Equal(t, 1, s0.closeCalls, "opened hybrid sub-stream 0 must be closed once")
+		require.Equal(t, 1, s1.closeCalls, "opened hybrid sub-stream 1 must be closed once")
+	})
 }

@@ -46,9 +46,12 @@ import (
 	"github.com/milvus-io/milvus/internal/util/hookutil"
 	"github.com/milvus-io/milvus/internal/util/querymeter"
 	queryreducestream "github.com/milvus-io/milvus/internal/util/queryutil/reduce_stream"
+	"github.com/milvus-io/milvus/internal/util/searchutil/optimizers"
 	searchreducestream "github.com/milvus-io/milvus/internal/util/searchutil/reduce_stream"
 	"github.com/milvus-io/milvus/internal/views/queryclient"
 	"github.com/milvus-io/milvus/internal/views/qviews"
+	"github.com/milvus-io/milvus/internal/views/viewquery"
+	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
@@ -134,12 +137,13 @@ type dualVChannelReadUsageServer struct {
 	viewpb.UnimplementedQueryPlanServiceServer
 	viewpb.UnimplementedViewQueryServiceServer
 
-	searchExecCalls atomic.Int32
-	queryExecCalls  atomic.Int32
-	streamCalls     atomic.Int32
-	searchResult    func(*viewpb.SearchOnViewRequest) *internalpb.SearchResults
-	queryResult     func(*viewpb.QueryOnViewRequest) *internalpb.RetrieveResults
-	workNodes       func(vchannel string) []*viewpb.QueryPlanWorkNode
+	searchExecCalls    atomic.Int32
+	queryExecCalls     atomic.Int32
+	streamCalls        atomic.Int32
+	searchResult       func(*viewpb.SearchOnViewRequest) *internalpb.SearchResults
+	queryResult        func(*viewpb.QueryOnViewRequest) *internalpb.RetrieveResults
+	workNodes          func(vchannel string) []*viewpb.QueryPlanWorkNode
+	clientOptimizeInfo func() *viewpb.QueryPlanClientOptimizeInfo
 }
 
 func (s *dualVChannelReadUsageServer) GetQueryPlan(_ context.Context, req *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
@@ -154,7 +158,11 @@ func (s *dualVChannelReadUsageServer) GetQueryPlan(_ context.Context, req *viewp
 	} else if qr := req.GetLegacyRetrieveRequest(); qr != nil {
 		plan.Request = &viewpb.QueryPlan_LegacyRetrieveRequest{LegacyRetrieveRequest: proto.CloneOf(qr)}
 	}
-	return &viewpb.GetQueryPlanResponse{Primary: &viewpb.PlannedQuery{Plan: plan}}, nil
+	var optInfo *viewpb.QueryPlanClientOptimizeInfo
+	if s.clientOptimizeInfo != nil {
+		optInfo = s.clientOptimizeInfo()
+	}
+	return &viewpb.GetQueryPlanResponse{Primary: &viewpb.PlannedQuery{Plan: plan, ClientOptimizeInfo: optInfo}}, nil
 }
 
 func (s *dualVChannelReadUsageServer) SearchOnView(_ context.Context, req *viewpb.SearchOnViewRequest) (*viewpb.SearchOnViewResponse, error) {
@@ -220,6 +228,10 @@ func (r *multiVChannelResolver) ResolveVChannels(context.Context, int64) ([]stri
 }
 
 func newStreamingReadUsageProxy(t *testing.T, vchannels []string, server *dualVChannelReadUsageServer) *Proxy {
+	return newStreamingReadUsageProxyWithHook(t, vchannels, server, nil)
+}
+
+func newStreamingReadUsageProxyWithHook(t *testing.T, vchannels []string, server *dualVChannelReadUsageServer, hook optimizers.QueryHook) *Proxy {
 	t.Helper()
 	node, coordinator := newAutoLoadSchedulingProxy(t)
 	cache := node.metaCache.(*MockCache)
@@ -253,7 +265,7 @@ func newStreamingReadUsageProxy(t *testing.T, vchannels []string, server *dualVC
 	t.Cleanup(func() { stream.Close(); directory.Close() })
 
 	client := queryclient.NewLegacyViewQueryClient(
-		queryclient.ViewQueryClientConfig{LoadInfoClient: coordinator},
+		queryclient.ViewQueryClientConfig{LoadInfoClient: coordinator, QueryHook: hook},
 		&dqlRetryPlanClient{client: viewpb.NewQueryPlanServiceClient(conn), replicas: stream, ctx: t.Context()},
 		&dqlRetryServiceClient{client: viewpb.NewViewQueryServiceClient(conn)},
 		&multiVChannelResolver{vchannels: vchannels},
@@ -573,4 +585,204 @@ func TestProxyOuterRPCsStreamingReadUsageAndUpsert(t *testing.T) {
 		require.Len(t, reporter.reports, 1)
 		require.EqualValues(t, 73, reporter.reports[0].(map[string]any)[hookutil.BytesKey])
 	})
+}
+
+type selectiveTopkReduceHook struct {
+	optimizers.QueryHook
+}
+
+func (*selectiveTopkReduceHook) Run(params map[string]any) error {
+	// Only reduce topK on sub-requests requesting >= 100 hits (sub1), leaving
+	// small-topK sub-requests (sub0, topk=2) unreduced.
+	if topk, ok := params[common.TopKKey].(int64); ok && topk >= 100 {
+		params[common.TopKKey] = int64(20)
+	}
+	return nil
+}
+
+// TestProxyHybridBatchAndStreamingPrunedSubReqNoSpuriousRetry verifies P1 end-to-end
+// through outer Proxy.HybridSearch with EnableResultLimitCheck=true:
+// sub0 is unreduced (topk=2, returns 1 hit < limit) while sub1 is planned with
+// isTopkReduce=true (topk=100 -> 20) but pruned on the worker (EmptySearchResults).
+// In Batch, parent.IsTopkReduce=true propagates to sub0 and contaminates the worker's
+// assembled IsTopkReduce=true; searchOptimization.merge must recompute IsTopkReduce=false
+// so neither Batch nor Streaming triggers a spurious outer retry or double-meters usage.
+func TestProxyHybridBatchAndStreamingPrunedSubReqNoSpuriousRetry(t *testing.T) {
+	params := paramtable.Get()
+	oldLimitCheck := params.AutoIndexConfig.EnableResultLimitCheck.SwapTempValue("true")
+	oldAutoEnable := params.AutoIndexConfig.Enable.SwapTempValue("true")
+	oldAutoOptimize := params.AutoIndexConfig.EnableOptimize.SwapTempValue("true")
+	t.Cleanup(func() {
+		params.AutoIndexConfig.EnableResultLimitCheck.SwapTempValue(oldLimitCheck)
+		params.AutoIndexConfig.Enable.SwapTempValue(oldAutoEnable)
+		params.AutoIndexConfig.EnableOptimize.SwapTempValue(oldAutoOptimize)
+	})
+
+	type outcome struct {
+		ids      []int64
+		reported int64
+		reports  int
+		queried  float64
+		returned float64
+	}
+
+	run := func(t *testing.T, streaming bool) outcome {
+		oldEnable := params.ProxyCfg.EnableReduceStream.SwapTempValue(fmt.Sprintf("%t", streaming))
+		oldChunk := params.ProxyCfg.ReduceStreamChunkBytes.SwapTempValue("1")
+		t.Cleanup(func() {
+			params.ProxyCfg.EnableReduceStream.SwapTempValue(oldEnable)
+			params.ProxyCfg.ReduceStreamChunkBytes.SwapTempValue(oldChunk)
+		})
+
+		_, reporter := configureByteUsage(t, true, true)
+		db := fmt.Sprintf("%s_%t", t.Name(), streaming)
+		t.Cleanup(func() { metrics.CleanupProxyDBMetrics(paramtable.GetNodeID(), db) })
+
+		server := &dualVChannelReadUsageServer{
+			workNodes: func(string) []*viewpb.QueryPlanWorkNode {
+				return []*viewpb.QueryPlanWorkNode{{
+					Node: &viewpb.QueryPlanWorkNode_QueryNode{QueryNode: &viewpb.QueryWorkNode{NodeId: 11}},
+				}}
+			},
+			clientOptimizeInfo: func() *viewpb.QueryPlanClientOptimizeInfo {
+				return &viewpb.QueryPlanClientOptimizeInfo{
+					SubSearchOptimizations: []*viewpb.SearchOptimizationInfo{
+						{SealedSegmentCount: 1, VectorDim: 4},
+						{SealedSegmentCount: 1, VectorDim: 4},
+					},
+				}
+			},
+			searchResult: func(req *viewpb.SearchOnViewRequest) *internalpb.SearchResults {
+				lr := req.GetLegacyReq()
+				if lr.GetIsAdvanced() {
+					// Batch Hybrid: sub0 executes (1 hit < topK=2, inheriting parent
+					// IsTopkReduce=true), sub1 is pruned on worker (EmptySearchResults).
+					subReqs, err := viewquery.BuildSubSearchRequests(lr)
+					require.NoError(t, err)
+					require.Len(t, subReqs, 2)
+					sub1Empty, err := viewquery.EmptySearchResults(subReqs[1])
+					require.NoError(t, err)
+					return &internalpb.SearchResults{
+						Status:          merr.Success(),
+						IsAdvanced:      true,
+						IsTopkReduce:    subReqs[0].GetIsTopkReduce(), // true via parent OR propagation
+						NumQueries:      1,
+						SearchReadUsage: &internalpb.QueryReadUsage{DataBytes: 96},
+						SubResults: []*internalpb.SubSearchResults{
+							{
+								ReqIndex:       0,
+								MetricType:     "L2",
+								NumQueries:     1,
+								TopK:           subReqs[0].GetTopk(),
+								SlicedNumCount: 1,
+								SlicedOffset:   1,
+								ResultData: &schemapb.SearchResultData{
+									NumQueries: 1, TopK: subReqs[0].GetTopk(), Topks: []int64{1}, Scores: []float32{-0.25},
+									Ids: &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{77}}}},
+								},
+							},
+							{
+								ReqIndex:       1,
+								MetricType:     "L2",
+								NumQueries:     1,
+								TopK:           subReqs[1].GetTopk(),
+								SlicedBlob:     sub1Empty.GetSlicedBlob(),
+								SlicedNumCount: sub1Empty.GetSlicedNumCount(),
+								SlicedOffset:   sub1Empty.GetSlicedOffset(),
+								ResultData:     sub1Empty.GetResultData(),
+							},
+						},
+					}
+				}
+				// Streaming Hybrid: each sub-request executes on its own stream.
+				if lr.GetTopk() >= 100 {
+					// sub1 pruned on worker -> EmptySearchResults (0 bytes).
+					empty, err := viewquery.EmptySearchResults(lr)
+					require.NoError(t, err)
+					return empty
+				}
+				// sub0 executed with 1 hit (< topK=2) and read usage 96.
+				return &internalpb.SearchResults{
+					Status:          merr.Success(),
+					Base:            &commonpb.MsgBase{SourceID: 11},
+					MetricType:      "L2",
+					NumQueries:      1,
+					TopK:            lr.GetTopk(),
+					SlicedNumCount:  1,
+					SlicedOffset:    1,
+					IsTopkReduce:    lr.GetIsTopkReduce(),
+					SearchReadUsage: &internalpb.QueryReadUsage{DataBytes: 96},
+					ResultData: &schemapb.SearchResultData{
+						NumQueries: 1, TopK: lr.GetTopk(), Topks: []int64{1}, Scores: []float32{-0.25},
+						Ids: &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{77}}}},
+					},
+				}
+			},
+		}
+
+		node := newStreamingReadUsageProxyWithHook(t, []string{"v0"}, server, &selectiveTopkReduceHook{})
+		cache := node.metaCache.(*MockCache)
+		cache.EXPECT().GetCollectionID(mock.Anything, db, "collection").Return(int64(100), nil).Maybe()
+		baseInfo, err := cache.GetCollectionInfo(node.ctx, "db", "collection", 100)
+		require.NoError(t, err)
+		cache.EXPECT().GetCollectionInfo(mock.Anything, db, "collection", mock.Anything).Return(baseInfo, nil).Maybe()
+		cache.EXPECT().GetCollectionSchema(mock.Anything, db, "collection").Return(baseInfo.Schema, nil).Maybe()
+
+		plgBytes, err := proto.Marshal(constructTestVectorsPlaceholderGroup(1, 4, false))
+		require.NoError(t, err)
+		makeSubReq := func(topk string) *milvuspb.SearchRequest {
+			return &milvuspb.SearchRequest{
+				DbName:         db,
+				CollectionName: "collection",
+				DslType:        commonpb.DslType_BoolExprV1,
+				SearchInput:    &milvuspb.SearchRequest_PlaceholderGroup{PlaceholderGroup: plgBytes},
+				SearchParams: []*commonpb.KeyValuePair{
+					{Key: "anns_field", Value: "vector"},
+					{Key: "topk", Value: topk},
+					{Key: "metric_type", Value: "L2"},
+					{Key: "params", Value: `{"nprobe": 8}`},
+				},
+				Nq: 1,
+			}
+		}
+
+		res, err := node.HybridSearch(t.Context(), &milvuspb.HybridSearchRequest{
+			DbName:         db,
+			CollectionName: "collection",
+			Requests:       []*milvuspb.SearchRequest{makeSubReq("2"), makeSubReq("100")},
+			RankParams: []*commonpb.KeyValuePair{
+				{Key: "strategy", Value: "rrf"},
+				{Key: "params", Value: `{"k": 60}`},
+				{Key: "limit", Value: "2"},
+			},
+		})
+		require.NoError(t, err)
+		require.NoError(t, merr.Error(res.GetStatus()))
+		if streaming {
+			// Exactly 1 round: 2 sub-search streams (no outer retry).
+			require.EqualValues(t, 2, server.searchExecCalls.Load())
+			require.EqualValues(t, 2, server.streamCalls.Load())
+		} else {
+			// Exactly 1 round: 1 unary hybrid batch RPC (no outer retry).
+			require.EqualValues(t, 1, server.searchExecCalls.Load())
+			require.Zero(t, server.streamCalls.Load())
+		}
+		require.Len(t, reporter.reports, 1)
+		report := reporter.reports[0].(map[string]any)
+		nodeID := paramtable.GetStringNodeID()
+		return outcome{
+			ids:      res.GetResults().GetIds().GetIntId().GetData(),
+			reported: report[hookutil.BytesKey].(int64),
+			reports:  len(reporter.reports),
+			queried:  testutil.ToFloat64(metrics.ProxyReadUsageBytes.WithLabelValues(nodeID, hookutil.OpTypeHybridSearch, db, readUsageQuery)),
+			returned: testutil.ToFloat64(metrics.ProxyReadUsageBytes.WithLabelValues(nodeID, hookutil.OpTypeHybridSearch, db, readUsageReturn)),
+		}
+	}
+
+	var batch, stream outcome
+	t.Run("batch", func(t *testing.T) { batch = run(t, false) })
+	t.Run("streaming", func(t *testing.T) { stream = run(t, true) })
+	require.Equal(t, batch, stream)
+	require.Equal(t, []int64{77}, stream.ids)
+	require.EqualValues(t, 96, stream.queried)
 }

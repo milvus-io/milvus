@@ -379,20 +379,20 @@ func NewReduceStream(request *internalpb.SearchRequest, childStreams []ReduceStr
 	}
 
 	stream := &OrderedReduceStream{
-		childStreams:      reduce.NewChildStreams[*internalpb.SearchResults](childStreams),
-		childBuffers:      make([]orderedChildBuffer, len(childStreams)),
-		nq:                request.GetNq(),
-		topK:              request.GetTopk(),
-		chunkBytes:        chunkBytes,
-		metricType:        request.GetMetricType(),
-		emittedPerQuery:   make([]int64, request.GetNq()),
-		groupByFieldIDs:   append([]int64(nil), request.GetGroupByFieldIds()...),
-		groupSize:         1,
-		collectReadUsage:  request.GetCollectSearchReadUsage(),
-		childMetadataSeen: make([]bool, len(childStreams)),
-		unseenChildren:    len(childStreams),
+		childStreams:     reduce.NewChildStreams[*internalpb.SearchResults](childStreams),
+		childBuffers:     make([]orderedChildBuffer, len(childStreams)),
+		nq:               request.GetNq(),
+		topK:             request.GetTopk(),
+		chunkBytes:       chunkBytes,
+		metricType:       request.GetMetricType(),
+		emittedPerQuery:  make([]int64, request.GetNq()),
+		groupByFieldIDs:  append([]int64(nil), request.GetGroupByFieldIds()...),
+		groupSize:        1,
+		collectReadUsage: request.GetCollectSearchReadUsage(),
 	}
 	if stream.collectReadUsage {
+		stream.childMetadataSeen = make([]bool, len(childStreams))
+		stream.unseenChildren = len(childStreams)
 		stream.readUsage = &internalpb.QueryReadUsage{}
 	}
 	if len(stream.groupByFieldIDs) == 0 && request.GetGroupByFieldId() > 0 {
@@ -567,14 +567,11 @@ func (s *OrderedReduceStream) getReadyBuffers() ([]*orderedChildBuffer, error) {
 }
 
 func (s *OrderedReduceStream) acceptReadUsage(childIndex int, usage *internalpb.QueryReadUsage) error {
-	if s.childMetadataSeen[childIndex] {
+	if !s.collectReadUsage || s.childMetadataSeen[childIndex] {
 		return nil
 	}
 	s.childMetadataSeen[childIndex] = true
 	s.unseenChildren--
-	if !s.collectReadUsage {
-		return nil
-	}
 	return querymeter.AddReadUsage(s.readUsage, usage)
 }
 

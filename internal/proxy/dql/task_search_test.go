@@ -163,7 +163,7 @@ func TestConsumeResultStreamStopsAtLastVectorWindow(t *testing.T) {
 	last.ResultData.NumQueries, last.ResultData.Topks = 2, []int64{0, 2}
 	stream := &searchTaskReduceStream{chunks: []*internalpb.SearchResults{first, last, nil}}
 
-	result, _, err := (&SearchTask{}).consumeSearchResultStream(stream, request, newSearchScoreInfo(metric.IP, false), func(*internalpb.SearchResults) {})
+	result, _, err := (&SearchTask{}).consumeSearchResultStream(stream, request, newSearchScoreInfo(metric.IP, false), func(*internalpb.SearchResults) {}, nil)
 	require.NoError(t, err)
 	require.Equal(t, []int64{1, 2}, result.Results.Topks)
 	require.Equal(t, []int64{11, 21, 22}, result.Results.Ids.GetIntId().GetData())
@@ -204,7 +204,7 @@ func TestConsumeResultStreamPreservesOrderByCandidateWindow(t *testing.T) {
 		},
 	}}
 
-	result, scoreInfo, err := task.consumeSearchResultStream(stream, task.SearchRequest, newSearchScoreInfo(metric.L2, false), func(*internalpb.SearchResults) {})
+	result, scoreInfo, err := task.consumeSearchResultStream(stream, task.SearchRequest, newSearchScoreInfo(metric.L2, false), func(*internalpb.SearchResults) {}, nil)
 	require.NoError(t, err)
 	require.Equal(t, newSearchScoreInfo(metric.L2, false), scoreInfo)
 	require.Equal(t, []int64{10, 11, 12}, result.GetResults().GetIds().GetIntId().GetData())
@@ -220,7 +220,7 @@ func TestConsumeSearchResultStreamScoreInfo(t *testing.T) {
 			stream := &searchTaskReduceStream{chunks: []*internalpb.SearchResults{chunk}}
 			request := &internalpb.SearchRequest{Nq: 1, Topk: 2}
 			result, info, err := (&SearchTask{}).consumeSearchResultStream(stream, request,
-				newSearchScoreInfo("", rewritten), func(*internalpb.SearchResults) {})
+				newSearchScoreInfo("", rewritten), func(*internalpb.SearchResults) {}, nil)
 			require.NoError(t, err)
 			require.Equal(t, searchScoreInfo{MetricType: metric.L2, Rewritten: rewritten, LargerIsBetter: rewritten}, info)
 			expected := []float32{0.1, 0.2}

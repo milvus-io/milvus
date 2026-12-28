@@ -237,16 +237,16 @@ func NewReduceStream(
 	}
 
 	stream := &OrderedReduceStream{
-		childStreams:      reduce.NewChildStreams[*internalpb.RetrieveResults](childStreams),
-		childBuffers:      make([]orderedChildBuffer, len(childStreams)),
-		chunkBytes:        chunkBytes,
-		reduceType:        reduce.ToReduceType(request.GetReduceType()),
-		orderByFields:     request.GetOrderByFields(),
-		collectReadUsage:  request.GetCollectQueryReadUsage(),
-		childMetadataSeen: make([]bool, len(childStreams)),
-		unseenChildren:    len(childStreams),
+		childStreams:     reduce.NewChildStreams[*internalpb.RetrieveResults](childStreams),
+		childBuffers:     make([]orderedChildBuffer, len(childStreams)),
+		chunkBytes:       chunkBytes,
+		reduceType:       reduce.ToReduceType(request.GetReduceType()),
+		orderByFields:    request.GetOrderByFields(),
+		collectReadUsage: request.GetCollectQueryReadUsage(),
 	}
 	if stream.collectReadUsage {
+		stream.childMetadataSeen = make([]bool, len(childStreams))
+		stream.unseenChildren = len(childStreams)
 		stream.readUsage = &internalpb.QueryReadUsage{}
 	}
 	if len(stream.orderByFields) > 0 {
@@ -481,14 +481,11 @@ func (s *OrderedReduceStream) getReadyBuffers() ([]*orderedChildBuffer, error) {
 }
 
 func (s *OrderedReduceStream) acceptReadUsage(childIndex int, usage *internalpb.QueryReadUsage) error {
-	if s.childMetadataSeen[childIndex] {
+	if !s.collectReadUsage || s.childMetadataSeen[childIndex] {
 		return nil
 	}
 	s.childMetadataSeen[childIndex] = true
 	s.unseenChildren--
-	if !s.collectReadUsage {
-		return nil
-	}
 	return querymeter.AddReadUsage(s.readUsage, usage)
 }
 
@@ -612,16 +609,16 @@ func newUnOrderedReduceStream(
 	ctx, cancel := context.WithCancel(ctx)
 	stream := &UnOrderedReduceStream{
 		ctx: ctx, cancel: cancel,
-		childStreams:      reduce.NewChildStreams[*internalpb.RetrieveResults](childStreams),
-		childBuffers:      make([]*internalpb.RetrieveResults, len(childStreams)),
-		reducer:           reducer,
-		outputBuffer:      outputBuffer,
-		chunkBytes:        chunkBytes,
-		collectReadUsage:  request.GetCollectQueryReadUsage(),
-		childMetadataSeen: make([]bool, len(childStreams)),
-		unseenChildren:    len(childStreams),
+		childStreams:     reduce.NewChildStreams[*internalpb.RetrieveResults](childStreams),
+		childBuffers:     make([]*internalpb.RetrieveResults, len(childStreams)),
+		reducer:          reducer,
+		outputBuffer:     outputBuffer,
+		chunkBytes:       chunkBytes,
+		collectReadUsage: request.GetCollectQueryReadUsage(),
 	}
 	if stream.collectReadUsage {
+		stream.childMetadataSeen = make([]bool, len(childStreams))
+		stream.unseenChildren = len(childStreams)
 		stream.readUsage = &internalpb.QueryReadUsage{}
 	}
 	return stream, nil
@@ -752,14 +749,11 @@ func (s *UnOrderedReduceStream) getReadyBuffers() ([]*internalpb.RetrieveResults
 }
 
 func (s *UnOrderedReduceStream) acceptReadUsage(childIndex int, usage *internalpb.QueryReadUsage) error {
-	if s.childMetadataSeen[childIndex] {
+	if !s.collectReadUsage || s.childMetadataSeen[childIndex] {
 		return nil
 	}
 	s.childMetadataSeen[childIndex] = true
 	s.unseenChildren--
-	if !s.collectReadUsage {
-		return nil
-	}
 	return querymeter.AddReadUsage(s.readUsage, usage)
 }
 

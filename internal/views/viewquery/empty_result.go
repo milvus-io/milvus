@@ -14,7 +14,8 @@ func emptySearchResults(req *internalpb.SearchRequest) *internalpb.SearchResults
 		MetricType: req.GetMetricType(),
 		NumQueries: nq,
 		TopK:       topK,
-		// Zero-segment / zero-worker plans never executed top-k reduction.
+		// Zero-segment (worker-side optimizeAndPin) and zero-worker (plan-level)
+		// pruned searches never executed top-k reduction.
 		IsTopkReduce:       false,
 		IsRecallEvaluation: req.GetIsRecallEvaluation(),
 		ResultData: &schemapb.SearchResultData{

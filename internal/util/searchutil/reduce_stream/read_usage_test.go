@@ -288,3 +288,38 @@ func TestOrderedReduceStreamSearchReadUsageFailClosedAndStatusPriority(t *testin
 		require.NotContains(t, err.Error(), "query execution did not report read usage")
 	})
 }
+
+func TestOrderedReduceStreamUnmeteredSkipsUsageTrackingState(t *testing.T) {
+	c0 := newSearchChunk(1, 2, []testHit{{id: 1, score: 0.9}})
+	c1 := newSearchChunk(1, 2, []testHit{{id: 2, score: 0.8}})
+	stream, err := NewReduceStream(&internalpb.SearchRequest{
+		Nq: 1, Topk: 2, MetricType: "IP", CollectSearchReadUsage: false,
+	}, []ReduceStream{
+		&fakeReduceStream{recv: []fakeStreamRecv{{chunk: c0}}},
+		&fakeReduceStream{recv: []fakeStreamRecv{{chunk: c1}}},
+	}, 1)
+	require.NoError(t, err)
+	defer stream.Close()
+
+	ordered := stream.(*OrderedReduceStream)
+	require.Nil(t, ordered.childMetadataSeen)
+	require.Zero(t, ordered.unseenChildren)
+	require.Nil(t, ordered.readUsage)
+
+	var chunks []*internalpb.SearchResults
+	for {
+		chunk, err := stream.Recv()
+		if err == io.EOF {
+			break
+		}
+		require.NoError(t, err)
+		chunks = append(chunks, chunk)
+	}
+	require.NotEmpty(t, chunks)
+	for _, chunk := range chunks {
+		require.Nil(t, chunk.GetSearchReadUsage())
+	}
+	require.Nil(t, ordered.childMetadataSeen)
+	require.Zero(t, ordered.unseenChildren)
+	require.Nil(t, ordered.readUsage)
+}
