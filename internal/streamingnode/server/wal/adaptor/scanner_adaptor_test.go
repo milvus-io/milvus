@@ -288,3 +288,83 @@ func TestScannerAdaptorTailingDedupAtWatermark(t *testing.T) {
 	require.Equal(t, float64(1), testutil.ToFloat64(drops))
 	require.Equal(t, float64(1), testutil.ToFloat64(violations))
 }
+
+func TestScannerAdaptorReconnectStartAfter(t *testing.T) {
+	resource.InitForTest(t)
+	defer resource.Resource().TimeTickInspector().Close()
+	log := newRecoveryTestWAL(t)
+	id := walimplstest.NewTestMessageID
+	// Seed IDs 0 through 9. ID 10 is excluded by the subscription even though
+	// its timestamp is above the first confirmation at ID 11.
+	for ts := uint64(91); ts <= 100; ts++ {
+		persistRecoveryTestMessage(t, log, timetick.NewTimeTickMsg(ts, nil, 0, true))
+	}
+	excluded := persistRecoveryTestMessage(t, log, message.NewInsertMessageBuilderV1().WithVChannel("v1").
+		WithHeader(&message.InsertMessageHeader{}).WithBody(&msgpb.InsertRequest{}).
+		MustBuildMutable().WithTimeTick(130).WithLastConfirmed(id(9)))
+	require.Equal(t, id(10), excluded.MessageID())
+	for i, ts := range []uint64{120, 140, 160, 180} {
+		persistRecoveryTestMessage(t, log, timetick.NewTimeTickMsg(ts, id(9+int64(i)), 0, true))
+	}
+
+	reader := &firstTimeTickWALImpls{channel: log.Channel()}
+	reader.channel.AccessMode = types.AccessModeRO
+	var policies []options.DeliverPolicy
+	defer mockey.Mock((*firstTimeTickWALImpls).Read).To(func(ctx context.Context, opt walimpls.ReadOption) (walimpls.ScannerImpls, error) {
+		policies = append(policies, proto.Clone(opt.DeliverPolicy).(options.DeliverPolicy))
+		scanner, err := log.Read(ctx, opt)
+		if err != nil || len(policies) > 3 {
+			return scanner, err
+		}
+		// Reopen after each of IDs 11, 12 and 13, with LCMIDs 9, 10 and 11.
+		return interruptAfter(ctx, scanner, id(10+int64(len(policies))))
+	}).Build().UnPatch()
+
+	scan := metricsutil.NewScanMetrics(reader.Channel())
+	defer scan.Close()
+	after := options.DeliverPolicyStartAfter(id(10))
+	scanner := newScannerAdaptor(t.Name(), reader, wal.ReadOption{DeliverPolicy: after}, scan.NewScannerMetrics(), nil, false)
+	defer scanner.Close()
+	requireScannerTimeTicks(t, scanner, 120, 140, 160, 180)
+	require.NoError(t, scanner.Close())
+	want := []options.DeliverPolicy{after, after, after, options.DeliverPolicyStartFrom(id(11))}
+	require.Len(t, policies, len(want))
+	for i, policy := range policies {
+		require.True(t, proto.Equal(want[i], policy), "read %d: expected %v, got %v", i, want[i], policy)
+	}
+}
+
+func TestScannerAdaptorContinuousCatchupViolation(t *testing.T) {
+	resource.InitForTest(t)
+	defer resource.Resource().TimeTickInspector().Close()
+	log := newRecoveryTestWAL(t)
+	first := persistRecoveryTestMessage(t, log, timetick.NewTimeTickMsg(120, nil, 0, true))
+	persistRecoveryTestMessage(t, log, message.NewInsertMessageBuilderV1().WithVChannel("v1").
+		WithHeader(&message.InsertMessageHeader{}).WithBody(&msgpb.InsertRequest{}).
+		MustBuildMutable().WithTimeTick(110).WithLastConfirmed(first.MessageID()))
+	persistRecoveryTestMessage(t, log, timetick.NewTimeTickMsg(140, first.MessageID(), 0, true))
+
+	scan := metricsutil.NewScanMetrics(log.Channel())
+	defer scan.Close()
+	scanner := newRecoveryScannerAdaptor(log, first.MessageID(), scan.NewScannerMetrics())
+	defer scanner.Close()
+	requireScannerTimeTicks(t, scanner, 120, 140)
+	violations := metrics.WALScanTimeTickViolationMessageTotal.WithLabelValues(
+		paramtable.GetStringNodeID(), log.Channel().Name, message.MessageTypeInsert.String(), metrics.WALScannerModelCatchup)
+	require.Equal(t, float64(1), testutil.ToFloat64(violations))
+}
+
+func requireScannerTimeTicks(t *testing.T, scanner *scannerAdaptorImpl, ticks ...uint64) {
+	t.Helper()
+	timeout := time.After(5 * time.Second)
+	for _, tt := range ticks {
+		select {
+		case msg, ok := <-scanner.Chan():
+			require.True(t, ok)
+			require.Equal(t, message.MessageTypeTimeTick, msg.MessageType(), "unexpected message ID %s", msg.MessageID())
+			require.Equal(t, tt, msg.TimeTick())
+		case <-timeout:
+			t.Fatalf("timed out waiting for TimeTick %d", tt)
+		}
+	}
+}

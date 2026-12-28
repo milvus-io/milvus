@@ -18,6 +18,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/options"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/helper"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/rmq"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/walimplstest"
 )
 
@@ -173,4 +174,63 @@ func TestCatchupLegacyConversionInterrupted(t *testing.T) {
 	_, err := s.consumeWithScanner(t.Context(), newInterruptedScanner(legacy, legacy))
 	require.ErrorIs(t, err, context.Canceled)
 	require.Zero(t, s.exclusiveStartTimeTick)
+}
+
+func TestCatchupReconnectPhysicalStart(t *testing.T) {
+	id := walimplstest.NewTestMessageID
+	invalid := options.DeliverPolicyStartFrom(id(10))
+	invalid.GetStartFrom().Id = "invalid"
+	require.Nil(t, extractDeliverPolicyStartMessageID(invalid))
+
+	for _, tc := range []struct {
+		name   string
+		policy options.DeliverPolicy
+		want   message.MessageID
+	}{
+		{"start_from", options.DeliverPolicyStartFrom(id(10)), id(10)},
+		{"all", options.DeliverPolicyAll(), id(5)},
+		{"latest", options.DeliverPolicyLatest(), id(5)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newSwithableScanner(t.Name(), mlog.With(), nil, nil, tc.policy, nil).(*catchupScanner)
+			s.advanceReconnectPosition(timetick.NewTimeTickMsg(120, id(5), 0, true).IntoImmutableMessage(id(11)))
+			require.Equal(t, options.DeliverPolicyStartFrom(tc.want), s.deliverPolicy)
+			require.Equal(t, tc.want, s.deliverStartMessageID)
+			require.EqualValues(t, 120, s.exclusiveStartTimeTick)
+
+			// The physical and logical bounds advance independently.
+			s.advanceReconnectPosition(timetick.NewTimeTickMsg(110, id(11), 0, true).IntoImmutableMessage(id(12)))
+			require.EqualValues(t, 120, s.exclusiveStartTimeTick)
+			require.Equal(t, id(11), s.deliverStartMessageID)
+			s.advanceReconnectPosition(timetick.NewTimeTickMsg(140, nil, 0, true).IntoImmutableMessage(rmq.NewRmqID(13)))
+			require.EqualValues(t, 140, s.exclusiveStartTimeTick)
+			require.Equal(t, id(11), s.deliverStartMessageID)
+			require.Equal(t, options.DeliverPolicyStartFrom(id(11)), s.deliverPolicy)
+		})
+	}
+}
+
+func TestTailingEvictionPreservesReconnectStart(t *testing.T) {
+	id := walimplstest.NewTestMessageID
+	last := timetick.NewTimeTickMsg(120, id(10), 0, true).IntoImmutableMessage(id(11))
+	buffer := wab.NewWriteAheadBuffer(t.Name(), mlog.With(), 1, time.Minute, last)
+	defer buffer.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	reader, err := buffer.ReadFromExclusiveTimeTick(ctx, last.TimeTick())
+	require.NoError(t, err)
+	// With room for only the latest tick, the second append evicts the reader's next offset.
+	buffer.Append(nil, timetick.NewTimeTickMsg(140, id(11), 0, true).IntoImmutableMessage(id(12)))
+	buffer.Append(nil, timetick.NewTimeTickMsg(160, id(12), 0, true).IntoImmutableMessage(id(13)))
+	s := &tailingScanner{
+		switchableScannerImpl: switchableScannerImpl{logger: mlog.With(), writeAheadBuffer: buffer},
+		reader:                reader,
+		lastConsumedMessage:   last,
+	}
+	next, err := s.Do(ctx)
+	require.NoError(t, err)
+	catchup := next.(*catchupScanner)
+	require.Equal(t, id(10), catchup.deliverStartMessageID)
+	require.Equal(t, options.DeliverPolicyStartFrom(id(10)), catchup.deliverPolicy)
+	require.EqualValues(t, 120, catchup.exclusiveStartTimeTick)
 }

@@ -40,8 +40,24 @@ func newSwithableScanner(
 			writeAheadBuffer: writeAheadBuffer,
 		},
 		deliverPolicy:          deliverPolicy,
+		deliverStartMessageID:  extractDeliverPolicyStartMessageID(deliverPolicy),
 		exclusiveStartTimeTick: 0,
 	}
+}
+
+func extractDeliverPolicyStartMessageID(policy options.DeliverPolicy) message.MessageID {
+	start := policy.GetStartFrom()
+	if start == nil {
+		start = policy.GetStartAfter()
+	}
+	if start == nil {
+		return nil
+	}
+	id, err := message.UnmarshalMessageID(start)
+	if err != nil {
+		return nil
+	}
+	return id
 }
 
 // switchableScanner is a scanner that can switch between Catchup and Tailing mode
@@ -111,7 +127,8 @@ func (t *oldVersionLastConfirmedTracker) Track(msgID message.MessageID) message.
 type catchupScanner struct {
 	switchableScannerImpl
 	deliverPolicy                  options.DeliverPolicy
-	exclusiveStartTimeTick         uint64 // scanner should filter out the message that less than or equal to this time tick.
+	deliverStartMessageID          message.MessageID // Cached physical start of deliverPolicy.
+	exclusiveStartTimeTick         uint64            // Confirmed prefix to skip on the next read.
 	oldVersionLastConfirmedTracker *oldVersionLastConfirmedTracker
 }
 
@@ -138,6 +155,9 @@ func (s *catchupScanner) Do(ctx context.Context) (switchableScanner, error) {
 
 func (s *catchupScanner) consumeWithScanner(ctx context.Context, scanner walimpls.ScannerImpls) (switchableScanner, error) {
 	defer scanner.Close()
+	// Only skip the prefix confirmed before this read. Late records in the
+	// current read must reach the reorder buffer for violation reporting.
+	reconnectCutoff := s.exclusiveStartTimeTick
 	for {
 		select {
 		case <-ctx.Done():
@@ -173,9 +193,7 @@ func (s *catchupScanner) consumeWithScanner(ctx context.Context, scanner walimpl
 				}
 			}
 
-			if msg.TimeTick() <= s.exclusiveStartTimeTick {
-				// we should filter out the message that less than or equal to this time tick to remove duplicate message
-				// when we switch from tailing mode to catchup mode.
+			if msg.TimeTick() <= reconnectCutoff {
 				continue
 			}
 			if err := s.HandleMessage(ctx, msg); err != nil {
@@ -209,9 +227,15 @@ func (s *catchupScanner) consumeWithScanner(ctx context.Context, scanner walimpl
 }
 
 func (s *catchupScanner) advanceReconnectPosition(msg message.ImmutableMessage) {
-	if start := msg.LastConfirmedMessageID(); start != nil {
+	if tt := msg.TimeTick(); tt > s.exclusiveStartTimeTick {
+		s.exclusiveStartTimeTick = tt
+	}
+	// LastConfirmed can lag the subscription. Equality must preserve StartAfter.
+	start := msg.LastConfirmedMessageID()
+	current := s.deliverStartMessageID
+	if start != nil && (current == nil || (current.WALName() == start.WALName() && current.LT(start))) {
 		s.deliverPolicy = options.DeliverPolicyStartFrom(start)
-		s.exclusiveStartTimeTick = msg.TimeTick()
+		s.deliverStartMessageID = start
 	}
 }
 
@@ -267,14 +291,16 @@ func (s *tailingScanner) Do(ctx context.Context) (switchableScanner, error) {
 		msg, err := s.reader.Next(ctx)
 		if errors.Is(err, wab.ErrEvicted) {
 			// The tailing read is failure, switch into catchup mode.
+			lastConfirmed := s.lastConsumedMessage.LastConfirmedMessageID()
 			s.logger.Info(ctx, "scanner consuming was interrpted because tailing eviction",
 				mlog.Uint64("timetick", s.lastConsumedMessage.TimeTick()),
 				mlog.Stringer("messageID", s.lastConsumedMessage.MessageID()),
-				mlog.Stringer("lastConfirmedMessageID", s.lastConsumedMessage.LastConfirmedMessageID()),
+				mlog.Stringer("lastConfirmedMessageID", lastConfirmed),
 			)
 			return &catchupScanner{
 				switchableScannerImpl:  s.switchableScannerImpl,
-				deliverPolicy:          options.DeliverPolicyStartFrom(s.lastConsumedMessage.LastConfirmedMessageID()),
+				deliverPolicy:          options.DeliverPolicyStartFrom(lastConfirmed),
+				deliverStartMessageID:  lastConfirmed,
 				exclusiveStartTimeTick: s.lastConsumedMessage.TimeTick(),
 			}, nil
 		}
