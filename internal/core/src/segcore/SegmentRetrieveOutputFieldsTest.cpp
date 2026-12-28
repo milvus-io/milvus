@@ -202,7 +202,7 @@ TEST_P(RetrieveOutputFieldsPKTest,
     std::promise<void> last_started;
     auto last_ready = last_started.get_future();
     milvus::OpContext parent_ctx;
-    parent_ctx.runtime_load_priority = 1;
+    parent_ctx.runtime_load_priority = LoadSchedulingPriority::Low;
     parent_ctx.coload_fields = {first.get(), last.get()};
     parent_ctx.storage_usage.scanned_cold_bytes = 1000;
     parent_ctx.storage_usage.scanned_total_bytes = 2000;
@@ -267,8 +267,7 @@ TEST_P(RetrieveOutputFieldsPKTest,
     segment->before_fetch = [&](FieldId field_id, milvus::OpContext* ctx) {
         EXPECT_EQ(field_id.get(), pk.get());
         ASSERT_NE(ctx, nullptr);
-        EXPECT_EQ(ctx->runtime_load_priority,
-                  proto::common::LoadPriority::HIGH);
+        EXPECT_EQ(ctx->runtime_load_priority, LoadSchedulingPriority::High);
         ++reads;
     };
     EXPECT_EQ(LookupSegmentPk(*segment, pk, 1, nullptr, result),
@@ -277,7 +276,7 @@ TEST_P(RetrieveOutputFieldsPKTest,
 
     folly::CancellationSource cancel_source;
     milvus::OpContext parent_ctx(cancel_source.getToken());
-    parent_ctx.runtime_load_priority = proto::common::LoadPriority::LOW;
+    parent_ctx.runtime_load_priority = LoadSchedulingPriority::Low;
     parent_ctx.storage_usage.scanned_cold_bytes = 1000;
     parent_ctx.storage_usage.scanned_total_bytes = 2000;
 
@@ -285,7 +284,8 @@ TEST_P(RetrieveOutputFieldsPKTest,
         EXPECT_EQ(field_id.get(), pk.get());
         ASSERT_NE(ctx, nullptr);
         EXPECT_NE(ctx, &parent_ctx);
-        EXPECT_EQ(ctx->runtime_load_priority, proto::common::LoadPriority::LOW);
+        EXPECT_EQ(ctx->runtime_load_priority, LoadSchedulingPriority::Low);
+        EXPECT_EQ(ctx->sequence_id, parent_ctx.sequence_id);
         EXPECT_FALSE(ctx->cancellation_token.isCancellationRequested());
         EXPECT_EQ(ctx->storage_usage.scanned_cold_bytes.load(), 0);
         EXPECT_EQ(ctx->storage_usage.scanned_total_bytes.load(), 0);
@@ -463,16 +463,19 @@ TEST_F(RetrieveOutputFieldsTest, FieldReadsDefaultToHighAndPreserveOverrides) {
             SCOPED_TRACE(::testing::Message()
                          << "fields=" << field_count << " mode=" << mode);
             milvus::OpContext parent_ctx;
-            auto expected = proto::common::LoadPriority::HIGH;
+            auto expected = LoadSchedulingPriority::High;
             if (mode >= 2) {
-                expected = mode == 2 ? proto::common::LoadPriority::HIGH
-                                     : proto::common::LoadPriority::LOW;
+                expected = mode == 2 ? LoadSchedulingPriority::High
+                                     : LoadSchedulingPriority::Low;
                 parent_ctx.runtime_load_priority = expected;
             }
             std::atomic<int> reads{0};
             segment->before_fetch = [&](FieldId, milvus::OpContext* ctx) {
                 ASSERT_NE(ctx, nullptr);
                 EXPECT_EQ(ctx->runtime_load_priority, expected);
+                if (mode != 0) {
+                    EXPECT_EQ(ctx->sequence_id, parent_ctx.sequence_id);
+                }
                 ++reads;
             };
             auto results = std::make_unique<proto::segcore::RetrieveResults>();
