@@ -346,16 +346,22 @@ struct IoUringExecutor::Impl final : folly::EventHandler,
         return nullptr;
     }
 
-    // Stop the ring only after accepted operations have produced their CQEs.
     void
     FinishFailure() noexcept {
-        if (!failure || inflight != 0 || !initialized)
+        if (!failure || !initialized)
+            return;
+        // Submissions have stopped and the ring has no SQPOLL thread.
+        while (submitted < prepared) {
+            auto* request = batch[submitted++];
+            if (request->IsSync())
+                --syncing;
+            Complete(request, failure);
+        }
+        if (inflight != 0)
             return;
         unregisterHandler();
         io_uring_queue_exit(&ring);
         initialized = false;
-        for (; submitted < prepared; ++submitted)
-            Complete(batch[submitted], failure);
     }
 
     void

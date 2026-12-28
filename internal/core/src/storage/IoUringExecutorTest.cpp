@@ -79,6 +79,9 @@ class IoUringExecutorTest : public ::testing::Test {
     void
     CheckPartialSubmission(int error);
 
+    void
+    CheckRetryWithPendingPoll(bool exhaust_retries);
+
     // Inspect or fault-inject submissions on the ring thread. Tests install
     // the hook before starting any requests and drain them before teardown.
     inline static std::function<int(io_uring*)> submit;
@@ -495,7 +498,8 @@ TEST_F(IoUringExecutorTest, PartialSubmissionRetriesOnlyTheSuffix) {
     CheckPartialSubmission(-EAGAIN);
 }
 
-TEST_F(IoUringExecutorTest, RetriesWhileAnEarlierPollIsStillPending) {
+void
+IoUringExecutorTest::CheckRetryWithPendingPoll(bool exhaust_retries) {
     const int gate = eventfd(0, EFD_CLOEXEC);
     ASSERT_GE(gate, 0);
     SCOPE_EXIT {
@@ -506,7 +510,7 @@ TEST_F(IoUringExecutorTest, RetriesWhileAnEarlierPollIsStillPending) {
     submit = [&](io_uring* r) {
         if (++calls == 1)
             started.set_value();
-        if (calls == 2)
+        else if (calls == 2 || exhaust_retries)
             return -EAGAIN;
         return io_uring_submit(r);
     };
@@ -522,8 +526,18 @@ TEST_F(IoUringExecutorTest, RetriesWhileAnEarlierPollIsStillPending) {
     EXPECT_EQ(other.wait_for(3s), std::future_status::ready);
     EXPECT_EQ(eventfd_write(gate, 1), 0);
     EXPECT_GT(pending.get().value, 0);
-    EXPECT_EQ(other.get().value, 0);
-    EXPECT_EQ(calls, 3);
+    const auto result = other.get();
+    EXPECT_EQ(result.value, exhaust_retries ? -EAGAIN : 0);
+    EXPECT_EQ(result.received_cqe, !exhaust_retries);
+    EXPECT_EQ(calls, exhaust_retries ? 8 : 3);
+}
+
+TEST_F(IoUringExecutorTest, RetriesWhileAnEarlierPollIsStillPending) {
+    CheckRetryWithPendingPoll(/*exhaust_retries=*/false);
+}
+
+TEST_F(IoUringExecutorTest, ReportsExhaustedRetriesBeforePendingPollCompletes) {
+    CheckRetryWithPendingPoll(/*exhaust_retries=*/true);
 }
 
 TEST_F(IoUringExecutorTest, RetriesWithoutInflightCompletions) {

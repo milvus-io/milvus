@@ -57,10 +57,12 @@ first. With nothing in flight, the delay doubles from 1 ms to 32 ms.
 The executor allows six retries without progress. Each accepted submission
 or reaped completion resets that budget.
 
-Exhausting the retries or a terminal submission error stops new work,
-drains accepted operations and tears down the ring before releasing
-the unaccepted entries. Future requests on that executor fail with the same
-error. An error in an individual completion affects only that operation.
+On a terminal submission error or exhausted retries, the executor stops
+submitting and immediately fails queued and unaccepted requests. The ring
+has no kernel submission polling thread (SQPOLL), so the unaccepted entries
+cannot run later. Accepted operations still complete normally before ring
+teardown. Future requests fail with the same submission error. An error
+in an individual completion affects only that operation.
 The `received_cqe` flag identifies a kernel completion. A malformed close
 can fail before removing the descriptor, while a flush error can occur
 after removal. The executor rejects malformed close entries locally so
