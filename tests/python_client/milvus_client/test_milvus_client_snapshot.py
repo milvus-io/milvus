@@ -121,12 +121,24 @@ class TestMilvusClientSnapshotBase(TestMilvusClientV2Base):
             assert base_path and ver > 0, manifest_ref
             packed_manifests[int(item["segment_id"])] = (base_path, ver)
 
+        definitions = {int(idx["indexID"]): idx for idx in metadata.get("indexes", [])}
+        # ResolveManifestIndexFiles accounts for all explicit builds before consulting any pinned manifest.
+        pending = (
+            {int(build) for build in metadata.get("build_ids", [])}
+            if metadata.get("index_files_from_manifest")
+            else set()
+        )
         data_segments = []
         for raw_path in manifest_list:
             seg_key = cls._snapshot_uri_object_key(raw_path, bucket)
             records = list(fastavro.reader(io.BytesIO(cls._read_minio_bytes(store, bucket, seg_key))))
             assert len(records) == 1, f"Expected 1 record in {seg_key}, got {len(records)}"
             rec = records[0]
+            for entry in rec.get("index_files") or []:
+                pending.discard(int(entry["build_id"]))
+            for section in ("text_index_files", "json_key_index_files"):
+                for entry in rec.get(section) or []:
+                    pending.discard(int((entry.get("stats") or {}).get("build_id", 0)))
             if int(rec.get("segment_level", 0)) == 1 or int(rec.get("num_of_rows", 0)) <= 0:
                 continue
             data_segments.append(rec)
@@ -138,6 +150,7 @@ class TestMilvusClientSnapshotBase(TestMilvusClientV2Base):
         source_marker = f"/{source_collection_id}/" if source_collection_id is not None else None
         verified_indexes = {}
         verified_text_indexes = {}
+        resolved_builds = set()
         for seg in data_segments:
             seg_id = int(seg["segment_id"])
             part_id = int(seg["partition_id"])
@@ -153,16 +166,34 @@ class TestMilvusClientSnapshotBase(TestMilvusClientV2Base):
             assert len(manifest_records) == 1, f"Expected 1 record in {manifest_key}, got {len(manifest_records)}"
             packed_manifest = manifest_records[0]
 
-            entries = [(entry, None) for entry in packed_manifest.get("indexes") or []]
-            for legacy in seg.get("index_files") or []:
-                assert int(legacy["segment_id"]) == seg_id, legacy
+            entries = []
+            seen_indexes = set()
+            for entry in seg.get("index_files") or []:
+                assert int(entry["segment_id"]) == seg_id, entry
+                seen_indexes.add(int(entry["index_id"]))
                 direct_paths = [
-                    cls._snapshot_uri_object_key(path, bucket) for path in legacy.get("index_file_paths") or []
+                    cls._snapshot_uri_object_key(path, bucket) for path in entry.get("index_file_paths") or []
                 ]
-                entries.append((legacy, direct_paths))
+                entries.append((entry, direct_paths))
+
+            if pending and seg.get("manifest_has_index") and int(seg["storage_version"]) == 3:
+                for entry in packed_manifest.get("indexes") or []:
+                    build = int(entry["build_id"])
+                    if build not in pending:
+                        continue
+                    assert build not in resolved_builds, f"Duplicate packed build {build}"
+                    assert int(entry["index_id"]) not in seen_indexes, f"Duplicate index on segment {seg_id}: {entry}"
+                    assert int(entry["index_store_path_version"]) == 2, entry
+                    seen_indexes.add(int(entry["index_id"]))
+                    resolved_builds.add(build)
+                    entries.append((entry, None))
 
             for entry, direct_paths in entries:
-                idx_name = entry.get("index_name")
+                definition = definitions.get(int(entry["index_id"]))
+                assert definition and int(entry["field_id"]) == int(definition["fieldID"]), entry
+                idx_name = definition["index_name"]
+                if direct_paths is not None:
+                    assert entry["index_name"] == idx_name, entry
                 if idx_name not in expected_physical_indexes:
                     continue
                 assert int(entry["num_rows"]) == int(seg["num_of_rows"]), entry
@@ -238,6 +269,7 @@ class TestMilvusClientSnapshotBase(TestMilvusClientV2Base):
                     resolved_paths.append(resolved)
                 verified_text_indexes.setdefault(stat_key, set()).update(resolved_paths)
 
+        assert pending == resolved_builds, f"Unresolved snapshot builds: {sorted(pending - resolved_builds)}"
         missing = set(expected_physical_indexes) - set(verified_indexes)
         assert not missing, (
             f"Snapshot {metadata_key} missing nonempty physical index objects for {sorted(missing)}; "
