@@ -1,22 +1,27 @@
 # Scheduling local file I/O with io_uring
 
-`IoUringExecutor` runs a 128-entry Linux ring on a dedicated Folly EventBase
-thread named `MILVUS_URING`. The worker creates its EventBase after the
-thread starts and destroys it on that same thread during shutdown.
+`IoUringExecutor` runs a Folly EventBase on a dedicated thread named
+`MILVUS_URING`. The worker creates and destroys its `IoUringBackend` on
+that thread. File requests and EventBase notifications share one Linux
+ring. Its submission and completion queues each have 256 entries, leaving
+room for internal polling even at the limit of 128 file operations.
 
 Callers provide one independent operation per request and keep its
-buffers and descriptor alive until the task completes. The executor uses
+buffers and descriptor alive until the task completes. Folly uses
 `user_data` to match completions to suspended tasks. Each operation must
 produce exactly one completion. Start with a zero-initialized submission
 entry and leave its SQE flags clear. The executor accepts openat, read,
 write, fsync, close, single-shot poll and nop. It rejects unsupported
 entries before enqueueing.
 
-The executor checks kernel support for open, write, sync and close during
-initialization. If initialization fails, destroy the executor to release
-its ring and notification fd. Callers must drain all tasks before destroying
-the executor off its event thread. The executor has no dependency on a file
-writer or a local I/O pool.
+Before starting the worker, the executor opens a temporary ring of the
+same size to check support for poll, open, read, write, sync and close.
+A no-op submission checks that the process is allowed to enter the ring.
+The probe returns kernel errors and closes the ring before starting Folly.
+Destroy the executor if initialization fails. After successful startup,
+drain all tasks before destroying it off the event thread.
+The executor has no dependency on a file writer or a
+local I/O pool.
 
 ## Request flow
 
@@ -62,36 +67,24 @@ weighted round in the meantime.
 
 ## Completion and failure
 
-An eventfd wakes the completion handler. It releases ring slots before
-resuming callers. Use a non-inline executor that runs continuations off
-the ring thread. An inline continuation can delay submissions, completions
-and retry timers. If it waits synchronously for another result from the
-same ring, the thread cannot deliver that result.
+The scheduler passes each admitted request to `IoUringBackend::submitNextLoop`.
+At the end of the batch, the scheduler calls `submitOutstanding()` so Folly
+accounts for partial submissions one system call at a time. When a retry
+makes no progress, control returns to the event loop. Each completion
+frees its slot before the caller resumes. Use a non-inline
+executor to run continuations off the ring thread. If an inline continuation
+waits synchronously for another result from the same ring, the thread
+cannot deliver that result.
 
 Cancellation removes waiting requests even when the ring is full. The last
-cancellation check happens when a request enters a batch, before charging
-its scheduling quota. After that point cancellation cannot withdraw the
-request, including during preparation or a retry after a partial submission.
+cancellation check happens at admission, before charging scheduling quota.
+After admission, Folly owns submission and the task waits for its completion
+even if cancelled. A kernel completion error affects only that operation.
 
-An interrupted submit is retried. After a partial submission, only the
-remaining entries are retried. The first `-EAGAIN` starts a one-second
-budget for that batch. Partial progress and completions never extend it.
-With I/O in flight, the next completion or a 32 ms timer triggers a retry.
-Otherwise the delay doubles from 1 ms to 32 ms.
-
-When the executor stops submitting, cancelled requests still waiting in the
-queues receive `-ECANCELED`. Other waiters and unaccepted batch entries
-receive the submission error (`-EAGAIN` on timeout). Without a kernel
-submission polling thread (SQPOLL), those entries cannot run later.
-Accepted operations keep their buffers until completion. After a timeout,
-new requests receive `-EAGAIN` while those operations drain.
-
-Once the old ring closes, the next request creates a fresh ring on the
-same event thread and registers the existing eventfd. A failed rebuild
-returns its error to that request. For one second subsequent requests
-receive `-EAGAIN` before another request can try again. Other terminal
-submission errors still disable the executor. A kernel completion error
-affects only its own operation.
+Folly does not report which entries the kernel accepted on a partial
+submission. The executor cannot safely release buffers or replay a close
+based on elapsed time. It sets no submission deadline and does not rebuild
+the ring. A persistent submission failure can leave tasks waiting indefinitely.
 
 The `received_cqe` flag identifies a kernel completion. A malformed close
 can fail before removing the descriptor, while a flush error can occur

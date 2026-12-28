@@ -26,6 +26,7 @@
 #include <functional>
 #include <future>
 #include <poll.h>
+#include <linux/ioprio.h>
 #include <string>
 #include <sys/eventfd.h>
 #include <thread>
@@ -38,21 +39,23 @@
 #include "folly/executors/InlineExecutor.h"
 #include "folly/executors/ManualExecutor.h"
 #include "folly/io/async/EventBaseManager.h"
+#include "folly/io/async/IoUringBackend.h"
 #include "folly/system/ThreadName.h"
 #include "gtest/gtest.h"
 
 namespace milvus::storage {
 namespace {
 using folly::coro::blockingWait;
-using namespace std::chrono_literals;
+using std::chrono::seconds;
 using Result = IoUringExecutor::Result;
 using Request = folly::coro::Task<Result>;
+
+}  // namespace
 
 class IoUringExecutorTest : public ::testing::Test {
  protected:
     void
     SetUp() override {
-        submit = io_uring_submit;
         const int rc = ring.Init();
         if (rc == -ENOSYS || rc == -EPERM || rc == -EACCES || rc == -EOPNOTSUPP)
             GTEST_SKIP() << "io_uring unavailable: " << rc;
@@ -61,7 +64,6 @@ class IoUringExecutorTest : public ::testing::Test {
 
     void
     TearDown() override {
-        submit = {};
         IoUringExecutor::SetMaxInflight(0);
     }
 
@@ -101,30 +103,55 @@ class IoUringExecutorTest : public ::testing::Test {
             .get();
     }
 
+    // Inspect the SQE after admission, before Folly installs user_data.
     void
-    CheckPartialSubmission(int error);
+    OnPrepare(std::function<void(io_uring_sqe&)> hook) {
+        ring.SetPrepareHookForTest(std::move(hook));
+    }
 
-    void
-    CheckRetryWithPendingPoll(bool exhaust_retries);
-
-    // Inspect or fault-inject submissions on the ring thread. Tests install
-    // the hook before starting any requests and drain them before teardown.
-    inline static std::function<int(io_uring*)> submit;
-    IoUringExecutor ring{[](io_uring* r) { return submit(r); }};
+    IoUringExecutor ring;
 };
 
+namespace {
 TEST_F(IoUringExecutorTest, SubmitsOnNamedEventBaseThread) {
     const auto caller = std::this_thread::get_id();
-    submit = [&](io_uring* r) {
+    OnPrepare([&](io_uring_sqe&) {
         EXPECT_NE(std::this_thread::get_id(), caller);
         EXPECT_EQ(folly::getCurrentThreadName().value_or(""), "MILVUS_URING");
         auto* base = folly::EventBaseManager::get()->getExistingEventBase();
-        EXPECT_TRUE(base && base->isInEventBaseThread());
-        return io_uring_submit(r);
-    };
+        ASSERT_NE(base, nullptr);
+        EXPECT_TRUE(base->isInEventBaseThread());
+        EXPECT_NE(dynamic_cast<folly::IoUringBackend*>(base->getBackend()),
+                  nullptr);
+    });
     io_uring_sqe nop{};
     io_uring_prep_nop(&nop);
     EXPECT_EQ(blockingWait(ring.Submit(nop, {})).value, 0);
+}
+
+TEST_F(IoUringExecutorTest, PreservesWritePriorityAndOffset) {
+    auto* file = std::tmpfile();
+    ASSERT_NE(file, nullptr);
+    SCOPE_EXIT {
+        std::fclose(file);
+    };
+    constexpr auto idle = IOPRIO_PRIO_VALUE(IOPRIO_CLASS_IDLE, 0);
+    OnPrepare([](io_uring_sqe& entry) {
+        EXPECT_EQ(entry.opcode, IORING_OP_WRITE);
+        EXPECT_EQ(entry.ioprio, IOPRIO_PRIO_VALUE(IOPRIO_CLASS_IDLE, 0));
+        EXPECT_EQ(entry.off, 4096);
+    });
+    const char byte = 'x';
+    io_uring_sqe sqe{};
+    io_uring_prep_write(&sqe, fileno(file), &byte, 1, 4096);
+    sqe.ioprio = idle;
+    const auto result =
+        blockingWait(ring.Submit(sqe, {}, {LoadSchedulingPriority::Low, 1}));
+    EXPECT_EQ(result.value, 1);
+    EXPECT_TRUE(result.received_cqe);
+    char actual{};
+    ASSERT_EQ(pread(fileno(file), &actual, 1, 4096), 1);
+    EXPECT_EQ(actual, byte);
 }
 
 TEST_F(IoUringExecutorTest, CompletionErrorsDoNotStopTheRing) {
@@ -152,10 +179,9 @@ TEST_F(IoUringExecutorTest, CompletionErrorsDoNotStopTheRing) {
 }
 
 TEST_F(IoUringExecutorTest, RejectsUnsupportedEntriesBeforeSubmission) {
-    submit = [](io_uring*) {
+    OnPrepare([](io_uring_sqe&) {
         ADD_FAILURE() << "invalid request reached the kernel submission path";
-        return -EIO;
-    };
+    });
     auto rejected = [&](io_uring_sqe sqe) {
         const auto result = blockingWait(ring.Submit(sqe, {}));
         EXPECT_EQ(result.value, -EINVAL);
@@ -245,36 +271,31 @@ TEST_F(IoUringExecutorTest, SyncLimitLeavesSpaceForOtherRequests) {
     // Delay sync completions in the kernel until an ordinary request passes.
     std::atomic<int> syncs{0};
     std::promise<void> full;
-    submit = [&](io_uring* r) {
-        for (auto i = r->sq.sqe_head; i != r->sq.sqe_tail; ++i) {
-            auto& sqe = r->sq.sqes[i & r->sq.ring_mask];
-            if (sqe.opcode == IORING_OP_FSYNC) {
-                // The first 16 HIGH syncs exhaust their quota. The ordinary
-                // request can pass, but LOW still owns the next sync slot.
-                if (sqe.off == 1)
-                    EXPECT_EQ(syncs.load(), 16);
-                const auto data = sqe.user_data;
-                io_uring_prep_poll_add(&sqe, gate, POLLIN);
-                sqe.user_data = data;
-                if (++syncs == 16)
-                    full.set_value();
-            }
+    OnPrepare([&](io_uring_sqe& sqe) {
+        if (sqe.opcode == IORING_OP_FSYNC) {
+            // The first 16 HIGH syncs exhaust their quota. The ordinary
+            // request can pass, but LOW still owns the next sync slot.
+            if (sqe.off == 1)
+                EXPECT_EQ(syncs.load(), 16);
+            io_uring_prep_poll_add(&sqe, gate, POLLIN);
+            if (++syncs == 16)
+                full.set_value();
         }
-        return io_uring_submit(r);
-    };
+    });
     io_uring_sqe sqe{};
     io_uring_prep_fsync(&sqe, gate, IORING_FSYNC_DATASYNC);
     folly::ManualExecutor worker;
     std::vector<Request> jobs;
     jobs.reserve(32);
     for (int i = 0; i < 31; ++i) jobs.push_back(ring.Submit(sqe, {}));
-    sqe.off = 1;  // Identify the LOW request in the submit hook.
+    sqe.off = 1;  // Identify the LOW request in the preparation hook.
     jobs.push_back(ring.Submit(sqe, {}, {LoadSchedulingPriority::Low, 1}));
     auto pending = folly::coro::co_withExecutor(
                        &worker, folly::coro::collectAllRange(std::move(jobs)))
                        .start();
     worker.drain();
-    EXPECT_EQ(full.get_future().wait_for(3s), std::future_status::ready);
+    EXPECT_EQ(full.get_future().wait_for(seconds(3)),
+              std::future_status::ready);
     sqe = {};
     io_uring_prep_nop(&sqe);
     auto other = std::async(std::launch::async, [&] {
@@ -284,7 +305,7 @@ TEST_F(IoUringExecutorTest, SyncLimitLeavesSpaceForOtherRequests) {
         return blockingWait(
             ring.Submit(sqe, {}, {LoadSchedulingPriority::Low, 2}));
     });
-    EXPECT_EQ(other.wait_for(3s), std::future_status::ready);
+    EXPECT_EQ(other.wait_for(seconds(3)), std::future_status::ready);
     EXPECT_EQ(syncs.load(), 16);
     EXPECT_EQ(eventfd_write(gate, 1), 0);
     while (!pending.isReady()) worker.drive();
@@ -297,14 +318,10 @@ TEST_F(IoUringExecutorTest, IdleRingStartsNextBurstWithUrgent) {
     IoUringExecutor::SetMaxInflight(2);
     std::vector<int> issued;
     issued.reserve(4);
-    submit = [&](io_uring* r) {
-        for (auto i = r->sq.sqe_head; i != r->sq.sqe_tail; ++i) {
-            auto& sqe = r->sq.sqes[i & r->sq.ring_mask];
-            issued.push_back(sqe.off);
-            sqe.off = 0;
-        }
-        return io_uring_submit(r);
-    };
+    OnPrepare([&](io_uring_sqe& sqe) {
+        issued.push_back(sqe.off);
+        sqe.off = 0;
+    });
     std::vector<Request> jobs;
     jobs.reserve(3);
     io_uring_sqe nop{};
@@ -326,11 +343,7 @@ TEST_F(IoUringExecutorTest, SyncPreferenceScalesWithAvailableSlots) {
     };
     std::vector<int> issued;
     issued.reserve(6);
-    submit = [&](io_uring* r) {
-        for (auto i = r->sq.sqe_head; i != r->sq.sqe_tail; ++i)
-            issued.push_back(r->sq.sqes[i & r->sq.ring_mask].opcode);
-        return io_uring_submit(r);
-    };
+    OnPrepare([&](io_uring_sqe& sqe) { issued.push_back(sqe.opcode); });
     auto run = [&](size_t limit) {
         IoUringExecutor::SetMaxInflight(limit);
         issued.clear();
@@ -371,19 +384,15 @@ TEST_F(IoUringExecutorTest, LowCloseGetsATurnUnderSustainedHighLoad) {
     ASSERT_GE(fd, 0);
     int syncs = 0;
     int before_close = -1;
-    submit = [&](io_uring* r) {
-        for (auto i = r->sq.sqe_head; i != r->sq.sqe_tail; ++i) {
-            auto& sqe = r->sq.sqes[i & r->sq.ring_mask];
-            if (sqe.opcode == IORING_OP_FSYNC) {
-                // Keep slow disks from filling all sync slots.
-                sqe.opcode = IORING_OP_NOP;
-                ++syncs;
-            } else if (sqe.opcode == IORING_OP_CLOSE) {
-                before_close = syncs;
-            }
+    OnPrepare([&](io_uring_sqe& sqe) {
+        if (sqe.opcode == IORING_OP_FSYNC) {
+            // Keep slow disks from filling all sync slots.
+            sqe.opcode = IORING_OP_NOP;
+            ++syncs;
+        } else if (sqe.opcode == IORING_OP_CLOSE) {
+            before_close = syncs;
         }
-        return io_uring_submit(r);
-    };
+    });
     // At 8 High requests per Low turn, a 64-slot batch admits at most
     // eight Low syncs. The 16-sync concurrency cap alone cannot help.
     const LoadOrder low{LoadSchedulingPriority::Low, 1};
@@ -416,20 +425,14 @@ TEST_F(IoUringExecutorTest, BlockedSyncKeepsItsTurnAcrossEmptyClasses) {
     std::promise<void> full;
     std::vector<int> issued;
     issued.reserve(4);
-    submit = [&](io_uring* r) {
-        for (auto i = r->sq.sqe_head; i != r->sq.sqe_tail; ++i) {
-            auto& sqe = r->sq.sqes[i & r->sq.ring_mask];
-            issued.push_back(sqe.opcode);
-            if (sqe.opcode == IORING_OP_FSYNC) {
-                const auto data = sqe.user_data;
-                io_uring_prep_poll_add(&sqe, sync_gate, POLLIN);
-                sqe.user_data = data;
-            }
-            if (issued.size() == 2)
-                full.set_value();
+    OnPrepare([&](io_uring_sqe& sqe) {
+        issued.push_back(sqe.opcode);
+        if (sqe.opcode == IORING_OP_FSYNC) {
+            io_uring_prep_poll_add(&sqe, sync_gate, POLLIN);
         }
-        return io_uring_submit(r);
-    };
+        if (issued.size() == 2)
+            full.set_value();
+    });
     io_uring_sqe sync{}, poll{}, nop{};
     io_uring_prep_fsync(&sync, sync_gate, 0);
     io_uring_prep_poll_add(&poll, io_gate, POLLIN);
@@ -445,7 +448,8 @@ TEST_F(IoUringExecutorTest, BlockedSyncKeepsItsTurnAcrossEmptyClasses) {
                                     ring.Submit(poll, {}, {P::Low, 1})))
             .start();
     worker.drain();
-    EXPECT_EQ(full.get_future().wait_for(3s), std::future_status::ready);
+    EXPECT_EQ(full.get_future().wait_for(seconds(3)),
+              std::future_status::ready);
 
     auto urgent = folly::coro::co_withExecutor(
                       &worker, ring.Submit(nop, {}, {P::Urgent, 2}))
@@ -466,6 +470,8 @@ TEST_F(IoUringExecutorTest, BlockedSyncKeepsItsTurnAcrossEmptyClasses) {
 }
 
 TEST_F(IoUringExecutorTest, FullRingHonorsCancellationWeightsAndSequence) {
+    constexpr int kLimit = 128;
+    IoUringExecutor::SetMaxInflight(kLimit);
     using P = LoadSchedulingPriority;
     const auto weights = GetLoadSchedulingWeights();
     SetLoadSchedulingWeights(32, 8, 1);
@@ -479,31 +485,28 @@ TEST_F(IoUringExecutorTest, FullRingHonorsCancellationWeightsAndSequence) {
     int polls = 0;
     std::vector<int> issued;
     issued.reserve(12);
-    submit = [&](io_uring* r) {
-        for (auto i = r->sq.sqe_head; i != r->sq.sqe_tail; ++i) {
-            auto& sqe = r->sq.sqes[i & r->sq.ring_mask];
-            if (sqe.opcode == IORING_OP_POLL_ADD && ++polls == 64)
-                full.set_value();
-            if (sqe.opcode == IORING_OP_NOP) {
-                issued.push_back(sqe.off);
-                sqe.off = 0;
-            }
+    OnPrepare([&](io_uring_sqe& sqe) {
+        if (sqe.opcode == IORING_OP_POLL_ADD && ++polls == kLimit)
+            full.set_value();
+        if (sqe.opcode == IORING_OP_NOP) {
+            issued.push_back(sqe.off);
+            sqe.off = 0;
         }
-        return io_uring_submit(r);
-    };
+    });
     folly::ManualExecutor worker;
     folly::CancellationSource accepted;
     io_uring_sqe sqe{};
     io_uring_prep_poll_add(&sqe, gate, POLLIN);
     std::vector<Request> blockers;
-    blockers.reserve(64);
-    for (int i = 0; i < 64; ++i)
+    blockers.reserve(kLimit);
+    for (int i = 0; i < kLimit; ++i)
         blockers.push_back(ring.Submit(sqe, accepted.getToken()));
     auto busy = folly::coro::co_withExecutor(
                     &worker, folly::coro::collectAllRange(std::move(blockers)))
                     .start();
     worker.drain();
-    EXPECT_EQ(full.get_future().wait_for(3s), std::future_status::ready);
+    EXPECT_EQ(full.get_future().wait_for(seconds(3)),
+              std::future_status::ready);
 
     // Put all three classes in the queues before releasing any slots.
     const std::array<LoadOrder, 12> inputs{{{P::Low, 77},
@@ -542,7 +545,7 @@ TEST_F(IoUringExecutorTest, FullRingHonorsCancellationWeightsAndSequence) {
     worker.drain();
     accepted.requestCancellation();
     waiting.requestCancellation();
-    const auto deadline = std::chrono::steady_clock::now() + 3s;
+    const auto deadline = std::chrono::steady_clock::now() + seconds(3);
     while (!cancelled.isReady() &&
            std::chrono::steady_clock::now() < deadline) {
         worker.drain();
@@ -568,219 +571,6 @@ TEST_F(IoUringExecutorTest, FullRingHonorsCancellationWeightsAndSequence) {
     for (auto result : std::move(busy).get()) EXPECT_GT(result.value, 0);
     for (auto result : std::move(queued).get()) EXPECT_EQ(result.value, 0);
     EXPECT_EQ(issued, (std::vector<int>{7, 8, 11, 3, 4, 5, 10, 2, 6, 9, 1, 0}));
-}
-
-void
-IoUringExecutorTest::CheckPartialSubmission(int error) {
-    // Hold one slot to collect a batch. Accept one entry and fail the suffix.
-    IoUringExecutor::SetMaxInflight(1);
-    const int gate = eventfd(0, EFD_CLOEXEC);
-    ASSERT_GE(gate, 0);
-    SCOPE_EXIT {
-        close(gate);
-    };
-    std::promise<void> full;
-    int calls = 0;
-    folly::CancellationSource admitted;
-    folly::CancellationSource waiting;
-    submit = [&](io_uring* r) {
-        switch (++calls) {
-            case 1:
-                full.set_value();
-                return io_uring_submit(r);
-            case 2:
-                return -EINTR;
-            case 3: {
-                const auto tail = r->sq.sqe_tail;
-                EXPECT_EQ(tail - r->sq.sqe_head, 3);
-                r->sq.sqe_tail = r->sq.sqe_head + 1;
-                const auto rc = io_uring_submit(r);
-                r->sq.sqe_tail = tail;
-                return rc;
-            }
-            case 4:
-                // A cancellation after admission cannot withdraw the suffix.
-                admitted.requestCancellation();
-                // The cancellation sweep cannot run until this hook returns.
-                waiting.requestCancellation();
-                return error;
-            case 5:
-                // The poll and the accepted NOP must have been reaped.
-                EXPECT_EQ(*r->cq.khead, 2);
-                EXPECT_EQ(io_uring_sq_ready(r), 2);
-                return io_uring_submit(r);
-            default:
-                return io_uring_submit(r);
-        }
-    };
-    io_uring_sqe sqe{};
-    io_uring_prep_poll_add(&sqe, gate, POLLIN);
-    folly::ManualExecutor worker;
-    auto poll =
-        folly::coro::co_withExecutor(&worker, ring.Submit(sqe, {})).start();
-    worker.drain();
-    EXPECT_EQ(full.get_future().wait_for(3s), std::future_status::ready);
-
-    sqe = {};
-    io_uring_prep_nop(&sqe);
-    std::vector<Request> jobs;
-    jobs.reserve(5);
-    for (int i = 0; i < 3; ++i)
-        jobs.push_back(ring.Submit(sqe, admitted.getToken()));
-    jobs.push_back(ring.Submit(sqe, {}));
-    jobs.push_back(ring.Submit(sqe, waiting.getToken()));
-    auto queued = folly::coro::co_withExecutor(
-                      &worker, folly::coro::collectAllRange(std::move(jobs)))
-                      .start();
-    worker.drain();
-    DrainArrivals(worker);
-    IoUringExecutor::SetMaxInflight(3);
-    EXPECT_EQ(eventfd_write(gate, 1), 0);
-    while (!poll.isReady() || !queued.isReady()) worker.drive();
-    EXPECT_GT(std::move(poll).get().value, 0);
-    const auto results = std::move(queued).get();
-    ASSERT_EQ(results.size(), 5);
-    EXPECT_EQ(results.back().value, -ECANCELED);
-    EXPECT_FALSE(results.back().received_cqe);
-    EXPECT_EQ(results[0].value, 0);
-    EXPECT_TRUE(results[0].received_cqe);
-    const bool recovered = error == -EAGAIN;
-    for (size_t i = 1; i + 1 < results.size(); ++i) {
-        EXPECT_EQ(results[i].value, recovered ? 0 : error);
-        EXPECT_EQ(results[i].received_cqe, recovered);
-    }
-    const auto next = blockingWait(ring.Submit(sqe, {}));
-    EXPECT_EQ(next.value, recovered ? 0 : error);
-    EXPECT_EQ(next.received_cqe, recovered);
-    EXPECT_EQ(calls, recovered ? 7 : 4);
-}
-
-TEST_F(IoUringExecutorTest, PartialSubmissionDrainsAcceptedRequestsOnce) {
-    CheckPartialSubmission(-EIO);
-}
-
-TEST_F(IoUringExecutorTest, PartialSubmissionRetriesOnlyTheSuffix) {
-    CheckPartialSubmission(-EAGAIN);
-}
-
-void
-IoUringExecutorTest::CheckRetryWithPendingPoll(bool exhaust_retries) {
-    const int gate = eventfd(0, EFD_CLOEXEC);
-    ASSERT_GE(gate, 0);
-    SCOPE_EXIT {
-        close(gate);
-    };
-    int calls = 0;
-    bool restored = false;
-    std::promise<void> started;
-    submit = [&](io_uring* r) {
-        if (++calls == 1)
-            started.set_value();
-        else if (!restored && (calls == 2 || exhaust_retries))
-            return -EAGAIN;
-        return io_uring_submit(r);
-    };
-    io_uring_sqe poll{}, nop{};
-    io_uring_prep_poll_add(&poll, gate, POLLIN);
-    io_uring_prep_nop(&nop);
-    auto pending = std::async(std::launch::async, [&] {
-        return blockingWait(ring.Submit(poll, {}));
-    });
-    EXPECT_EQ(started.get_future().wait_for(3s), std::future_status::ready);
-    auto other = std::async(std::launch::async,
-                            [&] { return blockingWait(ring.Submit(nop, {})); });
-    const auto status = other.wait_for(3s);
-    EXPECT_EQ(status, std::future_status::ready);
-    if (exhaust_retries && status == std::future_status::ready) {
-        // The old poll still owns its ring. No new submission may reach it.
-        restored = true;
-        const auto blocked = blockingWait(ring.Submit(nop, {}));
-        EXPECT_EQ(blocked.value, -EAGAIN);
-        EXPECT_FALSE(blocked.received_cqe);
-    }
-    EXPECT_EQ(eventfd_write(gate, 1), 0);
-    EXPECT_GT(pending.get().value, 0);
-    const auto result = other.get();
-    EXPECT_EQ(result.value, exhaust_retries ? -EAGAIN : 0);
-    EXPECT_EQ(result.received_cqe, !exhaust_retries);
-    if (exhaust_retries) {
-        const auto fresh = blockingWait(ring.Submit(nop, {}));
-        EXPECT_EQ(fresh.value, 0);
-        EXPECT_TRUE(fresh.received_cqe);
-    } else {
-        EXPECT_EQ(calls, 3);
-    }
-}
-
-TEST_F(IoUringExecutorTest, RetriesWhileAnEarlierPollIsStillPending) {
-    CheckRetryWithPendingPoll(/*exhaust_retries=*/false);
-}
-
-TEST_F(IoUringExecutorTest, ReportsExhaustedRetriesBeforePendingPollCompletes) {
-    CheckRetryWithPendingPoll(/*exhaust_retries=*/true);
-}
-
-TEST_F(IoUringExecutorTest, RetriesWithoutInflightCompletions) {
-    int calls = 0;
-    submit = [&](io_uring* r) {
-        EXPECT_EQ(io_uring_sq_ready(r), 1);
-        return ++calls <= 7 ? -EAGAIN : io_uring_submit(r);
-    };
-    io_uring_sqe sqe{};
-    io_uring_prep_nop(&sqe);
-    const auto result = blockingWait(ring.Submit(sqe, {}));
-    EXPECT_EQ(result.value, 0);
-    EXPECT_TRUE(result.received_cqe);
-    EXPECT_EQ(calls, 8);
-}
-
-TEST_F(IoUringExecutorTest, RebuildFailureBacksOffAndNeverReplaysExpiredClose) {
-    static int registrations;
-    registrations = 0;
-    IoUringExecutor other([](io_uring* r) {
-        if (registrations == 1)
-            return -EAGAIN;
-        EXPECT_EQ(io_uring_sq_ready(r), 1);
-        return io_uring_submit(r);
-    });
-    ASSERT_EQ(other.Init([](io_uring* r, int fd) {
-        if (++registrations == 2)
-            return -ENOMEM;
-        return io_uring_register_eventfd(r, fd);
-    }),
-              0);
-    const int fd = eventfd(0, EFD_CLOEXEC);
-    ASSERT_GE(fd, 0);
-    SCOPE_EXIT {
-        close(fd);
-    };
-    io_uring_sqe close_sqe{}, nop{};
-    io_uring_prep_close(&close_sqe, fd);
-    io_uring_prep_nop(&nop);
-    const auto start = std::chrono::steady_clock::now();
-    const auto expired = blockingWait(other.Submit(close_sqe, {}));
-    EXPECT_EQ(expired.value, -EAGAIN);
-    EXPECT_FALSE(expired.received_cqe);
-    EXPECT_GE(std::chrono::steady_clock::now() - start, 1s);
-    EXPECT_EQ(registrations, 1);
-
-    const auto failed = blockingWait(other.Submit(nop, {}));
-    EXPECT_EQ(failed.value, -ENOMEM);
-    EXPECT_FALSE(failed.received_cqe);
-    EXPECT_EQ(blockingWait(other.Submit(nop, {})).value, -EAGAIN);
-    EXPECT_EQ(registrations, 2);
-
-    std::this_thread::sleep_for(1s);
-    const auto fresh = blockingWait(other.Submit(nop, {}));
-    EXPECT_EQ(fresh.value, 0);
-    EXPECT_TRUE(fresh.received_cqe);
-    EXPECT_EQ(registrations, 3);
-    EXPECT_NE(fcntl(fd, F_GETFD), -1);
-}
-
-TEST_F(IoUringExecutorTest, ReportsRegistrationFailure) {
-    IoUringExecutor other;
-    EXPECT_EQ(other.Init([](io_uring*, int) { return -EACCES; }), -EACCES);
 }
 
 }  // namespace

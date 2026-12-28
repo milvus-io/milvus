@@ -18,6 +18,7 @@
 
 #ifdef __linux__
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include "storage/LoadScheduling.h"
 #include <liburing.h>
@@ -26,13 +27,13 @@
 
 namespace milvus::storage {
 
-/** @brief Owns a native ring driven by a dedicated EventBase thread.
+/** @brief Schedules file I/O on a dedicated Folly IoUringBackend thread.
  * Callers must finish all Submit tasks before destroying the executor
  * outside the event thread.
  */
 class IoUringExecutor {
  public:
-    explicit IoUringExecutor(int (*submit)(io_uring*) = nullptr);
+    IoUringExecutor();
     ~IoUringExecutor();
 
     // The next batch uses the new process-wide limit. Existing requests drain
@@ -40,12 +41,11 @@ class IoUringExecutor {
     static void
     SetMaxInflight(uint64_t limit) noexcept;
 
-    // Call once and require success before Submit. Ring setup, opcode probe
-    // and eventfd registration return negative errno on failure. Local resource
-    // failures throw. Destroy the executor if initialization fails. The supplied
-    // registration function also runs when the ring is rebuilt.
+    // Call once before Submit. The kernel probe returns negative errno.
+    // An unavailable Folly backend returns -EOPNOTSUPP. Other setup failures
+    // throw. Destroy the executor if initialization fails.
     int
-    Init(int (*register_eventfd)(io_uring*, int) = nullptr);
+    Init();
 
     struct Result {
         int value;
@@ -67,9 +67,9 @@ class IoUringExecutor {
      * the executor. Unsupported entries return {-EINVAL, false} before
      * enqueueing. Referenced buffers and fds remain caller-owned
      * and must survive until completion. Cancellation observed through batch
-     * admission returns {-ECANCELED, false}. After admission the request drains
-     * even if the kernel has not yet accepted it. A submission timeout returns
-     * {-EAGAIN, false}. New requests can rebuild the ring after it drains.
+     * admission returns {-ECANCELED, false}. After admission Folly owns submission.
+     * The task waits for its CQE even after cancellation. There is no
+     * executor-level submission timeout.
      */
     folly::coro::Task<Result>
     Submit(io_uring_sqe sqe,
@@ -77,6 +77,10 @@ class IoUringExecutor {
            LoadOrder order = {});
 
  private:
+    friend class IoUringExecutorTest;
+    void
+    SetPrepareHookForTest(std::function<void(io_uring_sqe&)> hook);
+
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

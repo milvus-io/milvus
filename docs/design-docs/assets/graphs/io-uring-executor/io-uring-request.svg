@@ -33,7 +33,7 @@
     <rect x="20" y="24" width="232" height="64" rx="8" fill="#FFFFFF" stroke="#B9CAD6"/>
     <text x="136" y="64">Calling coroutine</text>
     <rect x="340" y="24" width="280" height="64" rx="8" fill="#EFF7F5" stroke="#397985" stroke-width="1.5"/>
-    <text x="480" y="64">Folly EventBase thread</text>
+    <text x="480" y="64">Folly IoUringBackend</text>
     <rect x="708" y="24" width="232" height="64" rx="8" fill="#FFFFFF" stroke="#B9CAD6"/>
     <text x="824" y="64">Linux kernel</text>
   </g>
@@ -43,7 +43,7 @@
     <rect x="560" y="332" width="184" height="24" fill="#FCFDFE"/>
     <text x="652" y="350">SUBMIT BATCH</text>
     <rect x="560" y="412" width="184" height="24" fill="#FCFDFE"/>
-    <text x="652" y="430">SIGNAL EVENTFD</text>
+    <text x="652" y="430">POST COMPLETION</text>
     <rect x="248" y="520" width="120" height="24" fill="#FCFDFE"/>
     <text x="308" y="538" fill="#2E6D73">RESUME</text>
   </g>
