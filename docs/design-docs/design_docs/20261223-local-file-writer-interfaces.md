@@ -161,7 +161,7 @@ co_await writer->FinishAsync();
 
 - [BitmapIndexLoader](../../../internal/core/src/index/scalar/bitmap/BitmapIndexLoader.cpp) 累积到 16 MiB 或最后一批时调用一次 `WriteAsync()`。从空缓冲区开始，恰好 16 MiB 的数据按默认容量拆成 256 块。线程池可以在一次批次调度中连续写完，io_uring 则逐块等待。256 次写入不等于 256 次操作系统线程切换。
 - [普通索引分片](../../../internal/core/src/storage/AsyncIndexEntryReader.cpp) 默认按 16 MiB 切分，指定偏移写不经过顺序缓冲区。小文件、尾片和加密分片的实际长度可能不同。
-- [mmap chunk](../../../internal/core/src/storage/FileWriter.cpp) 每块最多 1 MiB。线程池后端在当前工作线程处理，io_uring 后端最多使用两个协程并发写入。
+- [mmap chunk](../../../internal/core/src/common/ChunkTarget.cpp) 每块最多 1 MiB。线程池后端在当前工作线程处理，io_uring 后端最多使用两个协程并发写入。
 
 上述数量按未限速、无短写估算。如果实际负载出现吞吐瓶颈，再测量提交次数、协程恢复延迟和并发文件数，判断是否需要调整顺序写粒度。
 
@@ -182,9 +182,13 @@ co_await writer->FinishAsync();
 
 ### mmap 专用流程
 
-普通指定偏移写入允许文件中有空洞，结束写入无法证明每个字节都已写入。只有 [MmapChunkTarget](../../../internal/core/src/common/ChunkTarget.cpp) 能使用写入器内部的 `WriteChunkAsync()` 和 `FinishAndMapAsync()`。
+普通指定偏移写入允许文件中有空洞，结束写入无法证明每个字节都已写入。[MmapChunkTarget](../../../internal/core/src/common/ChunkTarget.cpp) 负责把整个计划写完，再调用写入器的私有方法 `FinishAndMapAsync()` 映射原文件。
 
-目标对象先拒绝零长度，再打开文件。它把 `ChunkWritePlan` 的剩余空间补零到声明长度，等待所有块写入成功，再释放序列化临时内存。补零可以填充预留空间，也意味着这一步无法发现调用方漏写的尾部数据。需要对齐时，每个写入协程复用自己的 1 MiB 缓冲区补齐尾块。两块缓冲区合计最多 2 MiB，源数据和序列化元数据另计。
+目标对象先拒绝零长度，再打开文件。它把 `ChunkWritePlan` 的剩余空间补零到声明长度，等待所有块写入成功，再释放序列化临时内存。补零可以填充预留空间，也意味着这一步无法发现调用方漏写的尾部数据。
+
+`MmapChunkTarget::WriteChunkAsync()` 把计划拆成最多 1 MiB 的块。连续数据可以直接借用，跨片段或需要解码的块才调用 `CopyTo()` 组装。线程池路径在当前工作线程依次写入。实际使用 io_uring 且有多个块时，两个协程分别领取下一个未写的块。任何一个协程失败，都会通知另一个停止领取新块，等两边已提交的写入都结束后再报告错误。
+
+每个写入循环独占一个 `PositionedFileWriter::WriteBatch`。它跨块保留限流等待计数，按需分配对齐缓冲区，组装数据和 Direct I/O 尾块补零共用这块内存。两块缓冲区合计最多 2 MiB，源数据和序列化元数据另计。
 
 映射前用一次 `fstat` 核对原文件描述符的实际长度。长度不符时拒绝映射，避免访问文件末尾以外的页面触发 `SIGBUS`。这项检查不能防止其他进程在检查后截断文件。创建只读共享映射后再关闭文件。关闭失败时立即解除映射，成功后由目标对象持有映射，直到所有权转交给 chunk。
 

@@ -123,7 +123,8 @@ class MmapChunkTarget : public ChunkTarget {
  private:
     friend class ArrayChunkWriter;
     friend class ChunkBitmap;
-    friend class ChunkWritePlanTestAccessor;
+    friend class MmapChunkTargetTestAccessor;
+    friend class storage::AsyncFileWriterTestAccessor;
 
     MmapChunkTarget(std::string file_path,
                     bool populate,
@@ -146,6 +147,11 @@ class MmapChunkTarget : public ChunkTarget {
 
     void
     CheckWrite(size_t size) const;
+
+    // Borrow the plan and its sources until all writes drain, even on failure.
+    [[nodiscard]] static folly::coro::Task<void>
+    WriteChunkAsync(storage::PositionedFileWriter& writer,
+                    const ChunkWritePlan& plan);
 
     std::unique_ptr<storage::PositionedFileWriter> file_writer_{nullptr};
     folly::CancellationToken token_;

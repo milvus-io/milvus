@@ -31,7 +31,7 @@
 #include "gtest/gtest.h"
 
 namespace milvus {
-class ChunkWritePlanTestAccessor {
+class MmapChunkTargetTestAccessor {
  public:
     static void
     FailSync(MmapChunkTarget& target) {
@@ -176,7 +176,7 @@ TEST_F(ChunkWritePlanFileTest, FailedWritebackRemovesUnpublishedFile) {
             io::Priority::HIGH,
             MmapChunkWritebackMode::FdatasyncOnFinish,
             {.writes = LocalFileWriteContext{{}, AsyncFileIO::Backend::Pool}});
-        ChunkWritePlanTestAccessor::FailSync(target);
+        MmapChunkTargetTestAccessor::FailSync(target);
         ASSERT_TRUE(std::filesystem::exists(path));
         try {
             target.Release();
@@ -202,7 +202,7 @@ TEST_F(ChunkWritePlanFileTest, BackendSwitchBetweenDispatchAndOpen) {
         EXPECT_EQ(bool(GetLocalFileWriteExecutor(context.writes->backend)),
                   !native);
         auto check = [&](MmapChunkTarget& target) {
-            EXPECT_EQ(ChunkWritePlanTestAccessor::Backend(target), backend);
+            EXPECT_EQ(MmapChunkTargetTestAccessor::Backend(target), backend);
             target.WriteView("ok", 2);
             EXPECT_EQ(std::string(target.Release(), 2), "ok");
         };

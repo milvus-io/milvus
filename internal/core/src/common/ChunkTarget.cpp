@@ -13,10 +13,13 @@
 #include "common/FastMem.h"
 #include <sys/mman.h>
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstring>
+#include <span>
 
 #include "folly/coro/BlockingWait.h"
+#include "folly/coro/Collect.h"
 #include "folly/coro/WithCancellation.h"
 #include "common/EasyAssert.h"
 
@@ -166,6 +169,80 @@ MmapChunkTarget::WriteBooleans(const uint8_t* bits,
     plan_->AppendBooleans(bits, offset, count);
 }
 
+folly::coro::Task<void>
+MmapChunkTarget::WriteChunkAsync(storage::PositionedFileWriter& writer,
+                                 const ChunkWritePlan& plan) {
+    using WriteBatch = storage::PositionedFileWriter::WriteBatch;
+    constexpr auto block_size = ChunkWritePlan::kBlockBytes;
+    static_assert(block_size % storage::FileWriterConfig::ALIGNMENT_BYTES == 0);
+    const auto size = plan.Size();
+    writer.ValidateFullWrite(size);
+    const auto token = co_await folly::coro::co_current_cancellation_token;
+    auto prepare_block = [&](size_t offset,
+                             WriteBatch& batch) -> std::span<const uint8_t> {
+        const auto bytes = std::min(block_size, size - offset);
+        if (const auto* data = plan.ContiguousData(offset, bytes))
+            return {data, bytes};
+        auto block = batch.Buffer(bytes);
+        plan.CopyTo(offset, block);
+        return block;
+    };
+    const bool uring = writer.UsingIoUring();
+    if (!uring || size <= block_size) {
+        WriteBatch batch(writer);
+        for (size_t offset = 0; offset < size;) {
+            if (token.isCancellationRequested()) {
+                ThrowInfo(ErrorCode::FollyCancel, "Chunk plan write cancelled");
+            }
+            const auto block = prepare_block(offset, batch);
+            if (uring)
+                co_await batch.WriteAtAsync(offset, block, token);
+            else
+                batch.WriteAtInline(offset, block, token);
+            offset += block.size();
+        }
+    } else {
+        // A worker reuses its own buffer only after its previous write drains.
+        // The offset only assigns disjoint ranges; the plan is immutable.
+        std::atomic<size_t> next{0};
+        folly::CancellationSource failure;
+        const auto write_token =
+            folly::cancellation_token_merge(token, failure.getToken());
+        auto worker = [&]() -> folly::coro::Task<void> {
+            WriteBatch batch(writer);
+            try {
+                while (!write_token.isCancellationRequested()) {
+                    const auto offset =
+                        next.fetch_add(block_size, std::memory_order_relaxed);
+                    if (offset >= size) {
+                        co_return;
+                    }
+                    co_await batch.WriteAtAsync(
+                        offset, prepare_block(offset, batch), write_token);
+                }
+            } catch (...) {
+                failure.requestCancellation();
+                throw;
+            }
+        };
+        // Drain both workers before releasing borrowed data. Prefer the I/O
+        // error over cancellation of the other worker.
+        auto [left, right] = co_await folly::coro::co_withCancellation(
+            folly::CancellationToken{},
+            folly::coro::collectAllTry(worker(), worker()));
+        if (left.hasException()) {
+            const auto* error = left.exception().get_exception<SegcoreError>();
+            if (!error || error->get_error_code() != ErrorCode::FollyCancel)
+                left.throwIfFailed();
+        }
+        right.throwIfFailed();
+        left.throwIfFailed();
+    }
+    if (token.isCancellationRequested()) {
+        ThrowInfo(ErrorCode::FollyCancel, "Chunk plan write cancelled");
+    }
+}
+
 char*
 MmapChunkTarget::Release() {
     return folly::coro::blockingWait(ReleaseAsync());
@@ -178,7 +255,7 @@ MmapChunkTarget::ReleaseAsync() {
     const auto token = folly::cancellation_token_merge(
         token_, co_await folly::coro::co_current_cancellation_token);
     co_await folly::coro::co_withCancellation(
-        token, file_writer_->WriteChunkAsync(*plan_));
+        token, WriteChunkAsync(*file_writer_, *plan_));
     // Release serialization scratch before populating the resulting mmap.
     plan_.reset();
 

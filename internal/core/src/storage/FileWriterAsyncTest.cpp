@@ -69,7 +69,7 @@ class AsyncFileWriterTestAccessor {
 
     static auto
     WriteChunk(PositionedFileWriter& writer, const ChunkWritePlan& plan) {
-        return writer.WriteChunkAsync(plan);
+        return MmapChunkTarget::WriteChunkAsync(writer, plan);
     }
 
     static auto

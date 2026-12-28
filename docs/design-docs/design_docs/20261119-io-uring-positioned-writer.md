@@ -94,14 +94,16 @@ stay alive through finalization. The plan exposes contiguous byte ranges
 directly and assembles mixed ranges, booleans, zeros and legacy ARRAY rows
 on demand.
 
-`PositionedFileWriter` checks the plan against the declared file size before
-writing blocks of up to 1 MiB. A pool worker writes the blocks inline. For
-multi-block plans, io_uring uses two workers. Each claims its next block
-when its previous write completes. A worker borrows contiguous bytes when
-alignment permits and allocates a reusable buffer on the first block that
-needs assembly. Direct I/O reuses this buffer to pad the tail. If a worker
-fails, it cancels its peer. Both drain before
-the plan releases any borrowed data.
+`MmapChunkTarget` verifies the total size with the writer, then reads the
+plan in blocks of up to 1 MiB. The pool worker writes them inline. For
+multi-block plans on io_uring, two coroutines each claim the next block
+when their previous write completes. If one fails, it cancels its peer.
+Both drain before the target releases borrowed data.
+
+Each loop uses a private `PositionedFileWriter::WriteBatch` to retain its
+rate-limit wait budget and reuse one aligned buffer. The target borrows
+contiguous bytes and assembles other ranges into that buffer on demand.
+The writer uses the same buffer for unaligned direct writes and tail padding.
 
 Cells in a read window or synchronous batch finalize sequentially. Admission
 therefore charges staging once per window or batch. The estimate reserves

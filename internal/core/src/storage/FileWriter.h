@@ -41,9 +41,8 @@
 #include "storage/AsyncFileIO.h"
 
 namespace milvus {
-class ChunkWritePlan;
 class MmapChunkTarget;
-class ChunkWritePlanTestAccessor;
+class MmapChunkTargetTestAccessor;
 }  // namespace milvus
 
 namespace milvus::storage {
@@ -307,7 +306,7 @@ class FileHandle {
     friend class storage::SequentialFileWriter;
     friend class storage::FileWriterTestAccessor;
     friend class storage::AsyncFileWriterTestAccessor;
-    friend class milvus::ChunkWritePlanTestAccessor;
+    friend class milvus::MmapChunkTargetTestAccessor;
 
     FileHandle(std::string filename,
                const FileWriterOptions& options,
@@ -451,10 +450,10 @@ class PositionedFileWriter {
 
  private:
     friend class AsyncFileWriterTestAccessor;
-    friend class milvus::ChunkWritePlanTestAccessor;
+    friend class milvus::MmapChunkTargetTestAccessor;
     friend class milvus::MmapChunkTarget;
 
-    // Chunk finalization already owns its worker, including inside blockingWait.
+    // The caller already owns its worker, including inside blockingWait.
     static folly::coro::Task<std::unique_ptr<PositionedFileWriter>>
     OpenInlineAsync(std::string filename,
                     size_t file_size,
@@ -463,11 +462,11 @@ class PositionedFileWriter {
     folly::coro::Task<void>
     FinishInlineAsync();
 
-    // Borrows the complete plan until all writes drain, including on failure.
-    [[nodiscard]] folly::coro::Task<void>
-    WriteChunkAsync(const ChunkWritePlan& plan);
+    // Check the entire range before starting a full-file write.
+    void
+    ValidateFullWrite(size_t size) const;
 
-    // Only for a complete chunk plan that wrote every byte through file_size.
+    // The caller must have written every byte through the declared length.
     // Returns a read-only shared mapping owned by the caller.
     folly::coro::Task<char*>
     FinishAndMapAsync(bool populate);

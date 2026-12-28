@@ -30,11 +30,9 @@
 #include <sys/syscall.h>
 #endif
 
-#include "common/ChunkWritePlan.h"
 #include "common/FastMem.h"
 #include "folly/ScopeGuard.h"
 #include "folly/coro/BlockingWait.h"
-#include "folly/coro/Collect.h"
 #include "folly/coro/Error.h"
 #include "folly/coro/Sleep.h"
 #include "folly/coro/WithCancellation.h"
@@ -694,89 +692,19 @@ detail::FileHandle::WriteAllAsync(size_t file_offset,
     }
 }
 
-folly::coro::Task<void>
-PositionedFileWriter::WriteChunkAsync(const ChunkWritePlan& plan) {
-    static_assert(
-        ChunkWritePlan::kBlockBytes % FileWriterConfig::ALIGNMENT_BYTES == 0);
+void
+PositionedFileWriter::ValidateFullWrite(size_t size) const {
     AssertInfo(!file_.finished_ && file_.fd_ != -1,
-               "Chunk file is not open: {}",
+               "File is not open: {}",
                file_.filename_);
-    AssertInfo(plan.Size() == file_size_,
-               "Chunk plan size {} does not match file size {}",
-               plan.Size(),
+    AssertInfo(size == file_size_,
+               "Write size {} does not match file size {}",
+               size,
                file_size_);
-    if (file_size_ == 0)
-        co_return;
     AssertInfo(!file_.use_direct_io_ ||
-                   RoundUpToAlignment(file_size_) <=
+                   RoundUpToAlignment(size) <=
                        static_cast<size_t>(std::numeric_limits<off_t>::max()),
-               "Aligned chunk write exceeds off_t range");
-
-    const auto token = co_await folly::coro::co_current_cancellation_token;
-    auto prepare_block = [&](size_t offset,
-                             WriteBatch& batch) -> std::span<const uint8_t> {
-        const auto bytes =
-            std::min(ChunkWritePlan::kBlockBytes, file_size_ - offset);
-        if (const auto* data = plan.ContiguousData(offset, bytes))
-            return {data, bytes};
-        auto block = batch.Buffer(bytes);
-        plan.CopyTo(offset, block);
-        return block;
-    };
-    const bool uring = UsingIoUring();
-    if (!uring || file_size_ <= ChunkWritePlan::kBlockBytes) {
-        WriteBatch batch(*this);
-        for (size_t offset = 0; offset < file_size_;) {
-            if (token.isCancellationRequested()) {
-                ThrowInfo(ErrorCode::FollyCancel, "Chunk plan write cancelled");
-            }
-            const auto block = prepare_block(offset, batch);
-            if (uring)
-                co_await batch.WriteAtAsync(offset, block, token);
-            else
-                batch.WriteAtInline(offset, block, token);
-            offset += block.size();
-        }
-    } else {
-        // A worker reuses its own buffer only after its previous write drains.
-        // The offset only assigns disjoint ranges; the plan is immutable.
-        std::atomic<size_t> next{0};
-        folly::CancellationSource failure;
-        const auto write_token =
-            folly::cancellation_token_merge(token, failure.getToken());
-        auto worker = [&]() -> folly::coro::Task<void> {
-            WriteBatch batch(*this);
-            try {
-                while (!write_token.isCancellationRequested()) {
-                    const auto offset = next.fetch_add(
-                        ChunkWritePlan::kBlockBytes, std::memory_order_relaxed);
-                    if (offset >= file_size_) {
-                        co_return;
-                    }
-                    co_await batch.WriteAtAsync(
-                        offset, prepare_block(offset, batch), write_token);
-                }
-            } catch (...) {
-                failure.requestCancellation();
-                throw;
-            }
-        };
-        // Drain both workers before releasing borrowed data. Prefer the I/O
-        // error over cancellation of the other worker.
-        auto [left, right] = co_await folly::coro::co_withCancellation(
-            folly::CancellationToken{},
-            folly::coro::collectAllTry(worker(), worker()));
-        if (left.hasException()) {
-            const auto* error = left.exception().get_exception<SegcoreError>();
-            if (!error || error->get_error_code() != ErrorCode::FollyCancel)
-                left.throwIfFailed();
-        }
-        right.throwIfFailed();
-        left.throwIfFailed();
-    }
-    if (token.isCancellationRequested()) {
-        ThrowInfo(ErrorCode::FollyCancel, "Chunk plan write cancelled");
-    }
+               "Aligned write exceeds off_t range");
 }
 
 size_t
@@ -813,8 +741,7 @@ folly::coro::Task<void>
 detail::FileHandle::BeginFinish(size_t file_size, bool fully_written) {
     AssertInfo(!finished_, "Finish() has already been called");
     AssertInfo(fd_ != -1, "Cannot finish a failed write: {}", filename_);
-    // Index entries may leave holes. Complete chunk plans need truncation
-    // only when a direct write padded the tail beyond the logical size.
+    // A fully written file only needs truncation after direct I/O padding.
     if ((!fully_written ||
          (use_direct_io_ && (file_size & FileWriterConfig::ALIGNMENT_MASK))) &&
         ftruncate(fd_, file_size) != 0) {
@@ -895,13 +822,13 @@ PositionedFileWriter::FinishAndMapAsync(bool populate) {
     struct stat info {};
     if (fstat(file_.fd_, &info) != 0) {
         ThrowInfo(ErrorCode::MmapError,
-                  "Failed to stat chunk '{}': {}",
+                  "Failed to stat file '{}': {}",
                   file_.filename_,
                   strerror(errno));
     }
     if (info.st_size != static_cast<off_t>(file_size_)) {
         ThrowInfo(ErrorCode::MmapError,
-                  "Chunk '{}' has {} bytes, expected {}",
+                  "File '{}' has {} bytes, expected {}",
                   file_.filename_,
                   info.st_size,
                   file_size_);
