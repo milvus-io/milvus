@@ -1,3 +1,17 @@
+// Copyright 2026 LF AI & Data foundation
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 package balancer_test
 
 import (
@@ -10,18 +24,17 @@ import (
 	clientv3 "go.etcd.io/etcd/client/v3"
 
 	"github.com/milvus-io/milvus/pkg/v3/config"
+	"github.com/milvus-io/milvus/pkg/v3/util/etcd"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
 // Existing balancer tests exercise UpdateBalancePolicy; it now requires a
 // durable config source instead of a process-local ParamItem override.
-func setupBalancerConfigSource(t *testing.T) {
+func setupBalancerConfigSource(t *testing.T) *clientv3.Client {
 	t.Helper()
 	paramtable.Init()
-	client, err := clientv3.New(clientv3.Config{Endpoints: paramtable.Get().EtcdCfg.Endpoints.GetAsStrings(), DialTimeout: 5 * time.Second})
-	require.NoError(t, err)
-	t.Cleanup(func() { client.Close() })
+	client := etcd.NewTestClient(t)
 	prefix := "wal-balance-config-" + funcutil.GenRandomStr()
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -43,4 +56,5 @@ func setupBalancerConfigSource(t *testing.T) {
 	source, err := config.NewEtcdSource(client, &config.EtcdInfo{KeyPrefix: prefix, RefreshInterval: time.Hour})
 	require.NoError(t, err)
 	require.NoError(t, base.Manager().AddSource(source))
+	return client
 }

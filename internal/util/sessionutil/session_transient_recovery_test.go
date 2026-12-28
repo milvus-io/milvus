@@ -1,10 +1,8 @@
-// Licensed to the LF AI & Data foundation under one
-// or more contributor license agreements. See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership. The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License. You may obtain a copy of the License at
+// Copyright 2026 LF AI & Data foundation
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
 //
 //     http://www.apache.org/licenses/LICENSE-2.0
 //
@@ -37,6 +35,7 @@ import (
 	"github.com/milvus-io/milvus/internal/json"
 	kvfactory "github.com/milvus-io/milvus/internal/util/dependency/kv"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/etcd"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
@@ -348,7 +347,7 @@ func newStoppingSession(ctx context.Context, kv clientv3.KV) (*Session, *clientv
 // later publication. The first caller observes a deadline in both orderings.
 func TestWALSessionLateCommit(t *testing.T) {
 	paramtable.Init()
-	shared, _ := kvfactory.GetEtcdAndPath()
+	endpoints := etcd.StartTestServer(t)
 	for _, scenario := range []string{"older commits first", "newer commits first", "stopping commits first", "withdrawal commits first"} {
 		t.Run(scenario, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
@@ -362,11 +361,11 @@ func TestWALSessionLateCommit(t *testing.T) {
 				}
 				return invoke(ctx, method, req, reply, cc, opts...)
 			}
-			cli, err := clientv3.New(clientv3.Config{Endpoints: shared.Endpoints(), DialOptions: []grpc.DialOption{grpc.WithChainUnaryInterceptor(intercept)}})
+			cli, err := clientv3.New(clientv3.Config{Endpoints: endpoints, DialOptions: []grpc.DialOption{grpc.WithChainUnaryInterceptor(intercept)}})
 			require.NoError(t, err)
 			defer cli.Close()
 			root := funcutil.RandomString(12)
-			defer cli.Delete(context.Background(), root+"/", clientv3.WithPrefix())
+			defer cli.Delete(ctx, root+"/", clientv3.WithPrefix())
 			s := NewSessionWithEtcd(ctx, root, cli, WithResueNodeID(false))
 			require.NoError(t, s.Init(typeutil.StreamingNodeRole, "localhost:1234", false))
 
