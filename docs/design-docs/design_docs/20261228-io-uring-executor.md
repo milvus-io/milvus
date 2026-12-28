@@ -1,0 +1,46 @@
+# Scheduling local file I/O with io_uring
+
+`IoUringExecutor` runs a 128-entry Linux ring on a dedicated Folly EventBase
+thread. Callers provide one independent operation per request and keep its
+buffers and descriptor alive until the task completes. The executor uses
+`user_data` to match completions to suspended tasks. Each operation must
+produce exactly one completion. Linked, multishot and completion-suppressed
+operations are unsupported.
+
+The executor checks kernel support for open, write, sync and close during
+initialization. A failed initialization leaves cleanup to the destructor.
+Callers must drain all tasks before destroying the executor off its event
+thread. The executor has no dependency on a file writer or a local I/O pool.
+
+## Admission
+
+The event thread owns the queues and submits batches. A ring admits 64
+outstanding requests by default. Each batch reads the current limit, from
+1 to 128. An increase takes effect on the next arrival or completion. A
+decrease lets existing requests drain. At most 16 syncs can run at once.
+For limits from 2 through 16, one slot stays available for other operations.
+A limit of 1 serializes all operations.
+
+Each batch uses the existing load scheduling weights for Urgent, High and
+Low. A weight change starts a new round. Within each class, numbered
+requests run in sequence order, followed by unnumbered requests. Syncs and
+ordinary operations have separate queues so a blocked sync cannot stall
+other work. An eligible sync wins a tie between queues. Each queue keeps
+arrival order for ties. When a sync is next but the sync limit is full,
+its class keeps its turn. Ordinary I/O uses a separate weighted round so
+newer requests can run without taking the blocked sync's turn.
+
+## Completion and failure
+
+An eventfd wakes the completion handler. It releases ring slots before
+resuming callers, so a busy caller cannot hold a slot after I/O finishes.
+Cancellation removes waiting requests even when the ring is full. Once
+submitted, a request waits for its kernel result.
+
+An interrupted submit is retried. After a partial submission, the executor
+submits only the remaining entries. A terminal submission error stops new
+work, drains accepted operations and tears down the ring before releasing
+the unaccepted entries. Future requests on that executor fail with the same
+error. An error in an individual completion affects only that operation.
+The result distinguishes a kernel completion from a rejection because even
+a failed close completion can consume a file descriptor.

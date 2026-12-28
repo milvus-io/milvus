@@ -54,6 +54,16 @@ SetLoadPriorityExecutorWeights(folly::CPUThreadPoolExecutor& executor,
 void
 SetLoadSchedulingWeights(int urgent, int high, int low);
 
+// Scheduling snapshot for work handed off to an I/O thread. Sequence 0
+// follows all numbered requests within the same priority.
+struct LoadOrder {
+    LoadSchedulingPriority priority{LoadSchedulingPriority::High};
+    uint64_t sequence{0};
+};
+
+[[nodiscard]] std::array<size_t, 3>
+GetLoadSchedulingWeights();
+
 // Reads the immutable sequence bound to a coroutine's current executor; 0 if absent.
 [[nodiscard]] uint64_t
 GetLoadSequence(const folly::Executor* executor) noexcept;

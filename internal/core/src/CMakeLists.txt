@@ -82,6 +82,10 @@ set(CONAN_TARGETS
     Azure::azure-core
 )
 
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    list(APPEND CONAN_TARGETS liburing::liburing)
+endif()
+
 # Interface library to propagate Conan include directories to object libraries.
 # In Conan 1, conan_basic_setup() set global include dirs. In Conan 2, includes
 # are per-target, so object libraries need explicit linkage to get include paths.
