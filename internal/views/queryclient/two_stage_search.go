@@ -276,16 +276,29 @@ func (s *searchOptimization) merge(node qviews.WorkNode, response *viewpb.Search
 	}
 	if result != nil && result.GetIsAdvanced() {
 		anyPlanned := false
-		topkReduce := false
+		anyTopkReduce := false
 		for i := range s.stages {
 			if s.stages[i].tuned || s.stages[i].isTopkReduce {
 				anyPlanned = true
 			}
-			if s.stages[i].isTopkReduce && searchResultExecuted(result, i) {
-				topkReduce = true
+			if s.stages[i].isTopkReduce {
+				anyTopkReduce = true
 			}
 		}
 		if anyPlanned {
+			topkReduce := false
+			if anyTopkReduce {
+				for _, sub := range result.GetSubResults() {
+					reqIndex := sub.GetReqIndex()
+					if reqIndex < 0 || reqIndex >= int64(len(s.stages)) {
+						continue
+					}
+					if s.stages[reqIndex].isTopkReduce && searchSubResultExecuted(sub) {
+						topkReduce = true
+						break
+					}
+				}
+			}
 			result.IsTopkReduce = topkReduce
 		}
 	}
@@ -319,28 +332,18 @@ func searchDataExecuted(slicedBlob []byte, slicedNumCount, slicedOffset int64, d
 		data.GetAllSearchCount() > 0
 }
 
-// searchResultExecuted reports whether a worker result reflects at least one
-// executed segment rather than a zero-execution emptySearchResults (e.g., when
-// worker-side optimizeAndPin pruned all segments or skipped a hybrid sub-req).
-func searchResultExecuted(result *internalpb.SearchResults, subIndex int) bool {
-	if result == nil {
+func searchSubResultExecuted(sub *internalpb.SubSearchResults) bool {
+	if sub == nil {
 		return false
 	}
-	if result.GetIsAdvanced() {
-		subs := result.GetSubResults()
-		if subIndex >= 0 {
-			for _, sub := range subs {
-				if sub.GetReqIndex() == int64(subIndex) {
-					return searchDataExecuted(sub.GetSlicedBlob(), sub.GetSlicedNumCount(), sub.GetSlicedOffset(), sub.GetResultData())
-				}
-			}
-			return false
-		}
-		for _, sub := range subs {
-			if searchDataExecuted(sub.GetSlicedBlob(), sub.GetSlicedNumCount(), sub.GetSlicedOffset(), sub.GetResultData()) {
-				return true
-			}
-		}
+	return searchDataExecuted(sub.GetSlicedBlob(), sub.GetSlicedNumCount(), sub.GetSlicedOffset(), sub.GetResultData())
+}
+
+// searchResultExecuted reports whether a non-advanced worker result reflects at
+// least one executed segment rather than a zero-execution emptySearchResults
+// (e.g., when worker-side optimizeAndPin pruned all segments).
+func searchResultExecuted(result *internalpb.SearchResults) bool {
+	if result == nil {
 		return false
 	}
 	return result.GetBase() != nil ||
@@ -362,7 +365,7 @@ func (s *twoStageSearch) mergeFeatures(node qviews.WorkNode, response *viewpb.Se
 	// searchOptimization.merge so an executed non-reduced sub-search cannot
 	// mask a pruned reduced sub-search via parent-level flag propagation.
 	if !result.GetIsAdvanced() && (s.tuned || s.isTopkReduce) {
-		result.IsTopkReduce = s.isTopkReduce && searchResultExecuted(result, -1)
+		result.IsTopkReduce = s.isTopkReduce && searchResultExecuted(result)
 	}
 	result.IsRecallEvaluation = result.IsRecallEvaluation || s.isRecallEvaluation
 	if qn, ok := node.(qviews.QueryNode); ok {

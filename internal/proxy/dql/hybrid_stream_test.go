@@ -145,7 +145,7 @@ func TestHybridGroupStreamingCandidatesMatchBatch(t *testing.T) {
 						require.NoError(t, err)
 						defer stream.Close()
 						task := &SearchTask{SearchRequest: &internalpb.SearchRequest{IsAdvanced: true, GroupByFieldIds: []int64{101}}}
-						actual, _, err := task.consumeSearchResultStream(stream, request, newSearchScoreInfo(metric, false), func(*internalpb.SearchResults) {}, nil)
+						actual, _, _, err := task.consumeSearchResultStream(stream, request, newSearchScoreInfo(metric, false), func(*internalpb.SearchResults) {})
 						require.NoError(t, err)
 						require.True(t, proto.Equal(batch.GetResults(), actual.GetResults()), "batch=%s\nstream=%s", batch.GetResults(), actual.GetResults())
 					})
@@ -161,7 +161,7 @@ func TestHybridGroupStreamingEmptyCandidates(t *testing.T) {
 	require.NoError(t, err)
 	defer stream.Close()
 	task := &SearchTask{SearchRequest: &internalpb.SearchRequest{IsAdvanced: true, GroupByFieldIds: []int64{101}}}
-	result, _, err := task.consumeSearchResultStream(stream, request, newSearchScoreInfo("IP", false), func(*internalpb.SearchResults) {}, nil)
+	result, _, _, err := task.consumeSearchResultStream(stream, request, newSearchScoreInfo("IP", false), func(*internalpb.SearchResults) {})
 	require.NoError(t, err)
 	require.Equal(t, []int64{0, 0}, result.GetResults().GetTopks())
 	require.Zero(t, typeutil.GetSizeOfIDs(result.GetResults().GetIds()))
@@ -195,7 +195,7 @@ func TestHybridStreamFailureUnblocksSibling(t *testing.T) {
 	task.SubReqs = []*internalpb.SubSearchRequest{{Nq: 1, Topk: 2}, {Nq: 1, Topk: 2}}
 	done := make(chan error, 1)
 	go func() {
-		_, _, err := task.consumeHybridResultStreams([]searchreducestream.ReduceStream{failed, blocked}, func(*internalpb.SearchResults) {}, nil)
+		_, _, _, err := task.consumeHybridResultStreams([]searchreducestream.ReduceStream{failed, blocked}, func(*internalpb.SearchResults) {})
 		done <- err
 	}()
 	select {
@@ -352,7 +352,7 @@ func (s *SearchPipelineSuite) TestHybridElementStreamingMatchesBatch() {
 								streams[index], err = searchreducestream.NewReduceStream(request, children, 20)
 								s.Require().NoError(err)
 							}
-							streamed, scoreInfos, err := task.consumeHybridResultStreams(streams, func(*internalpb.SearchResults) {}, nil)
+							streamed, scoreInfos, _, err := task.consumeHybridResultStreams(streams, func(*internalpb.SearchResults) {})
 							s.Require().NoError(err)
 							for i := range batch {
 								s.Equal(newSearchScoreInfo(metric, scoreRewrittenAt(rewritten, i)), scoreInfos[i])

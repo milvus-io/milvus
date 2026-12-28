@@ -1132,29 +1132,53 @@ func TestSearchStreamingWithRequeryAccumulatesUsage(t *testing.T) {
 	require.EqualValues(t, 202, bytes.Queried)
 }
 
-func TestMeteredStreamConsumersRequireExplicitAccumulator(t *testing.T) {
+func TestMeteredStreamConsumersReuseAndAccumulateReadUsage(t *testing.T) {
 	c0 := newFinalSearchChunk([]int64{1}, []float32{0.9}, "ch0")
 	c0.ResultData.TopK = 1
-	c0.SearchReadUsage = &internalpb.QueryReadUsage{DataBytes: 32}
+	c0.SearchReadUsage = &internalpb.QueryReadUsage{DataBytes: 32, ValidityBits: map[int64]uint64{101: 5}}
 
-	t.Run("plain_search", func(t *testing.T) {
+	t.Run("plain_search_reuses_chunk0_usage", func(t *testing.T) {
 		task := &SearchTask{
 			SearchRequest: &internalpb.SearchRequest{
 				Nq: 1, Topk: 1, MetricType: "IP", CollectSearchReadUsage: true,
 			},
 		}
-		_, _, err := task.consumeSearchResultStream(
+		_, _, usage, err := task.consumeSearchResultStream(
 			&fakeLegacySearchStream{recv: []fakeLegacySearchRecv{{chunk: c0}}},
 			task.SearchRequest,
 			newSearchScoreInfo("IP", false),
 			func(*internalpb.SearchResults) {},
-			nil,
 		)
-		require.Error(t, err)
-		require.Contains(t, err.Error(), "requires a read usage accumulator")
+		require.NoError(t, err)
+		require.Same(t, c0.SearchReadUsage, usage)
+
+		// Missing usage on Chunk 0 and immediate EOF fail closed.
+		missing := newFinalSearchChunk([]int64{1}, []float32{0.9}, "ch0")
+		missing.ResultData.TopK = 1
+		_, _, usage, err = task.consumeSearchResultStream(
+			&fakeLegacySearchStream{recv: []fakeLegacySearchRecv{{chunk: missing}}},
+			task.SearchRequest,
+			newSearchScoreInfo("IP", false),
+			func(*internalpb.SearchResults) {},
+		)
+		require.True(t, querymeter.IsMissingReadUsage(err))
+		require.Nil(t, usage)
+
+		_, _, usage, err = task.consumeSearchResultStream(
+			&fakeLegacySearchStream{recv: []fakeLegacySearchRecv{{err: io.EOF}}},
+			task.SearchRequest,
+			newSearchScoreInfo("IP", false),
+			func(*internalpb.SearchResults) {},
+		)
+		require.True(t, querymeter.IsMissingReadUsage(err))
+		require.Nil(t, usage)
 	})
 
-	t.Run("hybrid_search", func(t *testing.T) {
+	t.Run("hybrid_search_accumulates_and_closes_on_error", func(t *testing.T) {
+		c1 := newFinalSearchChunk([]int64{2}, []float32{0.8}, "ch0")
+		c1.ResultData.TopK = 1
+		c1.SearchReadUsage = &internalpb.QueryReadUsage{DataBytes: 18, ValidityBits: map[int64]uint64{101: 4, 102: 3}}
+
 		task := &SearchTask{
 			SearchRequest: &internalpb.SearchRequest{
 				IsAdvanced: true, Nq: 1, Topk: 1, CollectSearchReadUsage: true,
@@ -1165,15 +1189,253 @@ func TestMeteredStreamConsumersRequireExplicitAccumulator(t *testing.T) {
 			},
 		}
 		s0 := &fakeLegacySearchStream{recv: []fakeLegacySearchRecv{{chunk: c0}}}
-		s1 := &fakeLegacySearchStream{recv: []fakeLegacySearchRecv{{chunk: c0}}}
-		_, _, err := task.consumeHybridResultStreams(
+		s1 := &fakeLegacySearchStream{recv: []fakeLegacySearchRecv{{chunk: c1}}}
+		_, _, usage, err := task.consumeHybridResultStreams(
 			[]searchreducestream.ReduceStream{s0, s1},
 			func(*internalpb.SearchResults) {},
-			nil,
+		)
+		require.NoError(t, err)
+		require.EqualValues(t, 50, usage.GetDataBytes())
+		require.Equal(t, map[int64]uint64{101: 9, 102: 3}, usage.GetValidityBits())
+		require.Equal(t, 1, s0.closeCalls)
+		require.Equal(t, 1, s1.closeCalls)
+
+		// Validation error on mismatched stream count closes every opened stream once and returns nil usage.
+		sOnly := &fakeLegacySearchStream{recv: []fakeLegacySearchRecv{{chunk: c0}}}
+		_, _, usage, err = task.consumeHybridResultStreams(
+			[]searchreducestream.ReduceStream{sOnly},
+			func(*internalpb.SearchResults) {},
 		)
 		require.Error(t, err)
-		require.Contains(t, err.Error(), "requires a read usage accumulator")
-		require.Equal(t, 1, s0.closeCalls, "opened hybrid sub-stream 0 must be closed once")
-		require.Equal(t, 1, s1.closeCalls, "opened hybrid sub-stream 1 must be closed once")
+		require.Nil(t, usage)
+		require.Equal(t, 1, sOnly.closeCalls, "opened hybrid sub-stream must be closed once")
+
+		// Close error after successful receive returns nil usage.
+		sClose0 := &fakeLegacySearchStream{recv: []fakeLegacySearchRecv{{chunk: c0}}, closeErr: merr.WrapErrServiceInternalMsg("close failed")}
+		sClose1 := &fakeLegacySearchStream{recv: []fakeLegacySearchRecv{{chunk: c1}}}
+		_, _, usage, err = task.consumeHybridResultStreams(
+			[]searchreducestream.ReduceStream{sClose0, sClose1},
+			func(*internalpb.SearchResults) {},
+		)
+		require.ErrorContains(t, err, "close failed")
+		require.Nil(t, usage)
+		require.Equal(t, 1, sClose0.closeCalls)
+		require.Equal(t, 1, sClose1.closeCalls)
+	})
+
+	t.Run("query_stream_reuses_chunk0_usage", func(t *testing.T) {
+		for _, aggOrder := range []bool{false, true} {
+			usage := &internalpb.QueryReadUsage{DataBytes: 64, ValidityBits: map[int64]uint64{101: 7}}
+			q0 := newFinalQueryChunk([]int64{1}, 10)
+			q0.CostAggregation = &internalpb.CostAggregation{TotalRelatedDataSize: 10, QueryReadUsage: usage}
+			q1 := newFinalQueryChunk([]int64{2}, 20)
+			q1.CostAggregation = &internalpb.CostAggregation{TotalRelatedDataSize: 5}
+			task := newQueryViewQueryTask(t, nil, typeutil.Unlimited)
+			task.CollectQueryReadUsage = true
+			if aggOrder {
+				task.aggregateOrder = &groupedAggregateOrder{}
+			}
+			out, err := task.receiveQueryResults(&fakeLegacyQueryStream{recv: []fakeLegacyQueryRecv{{chunk: q0}, {chunk: q1}}})
+			require.NoError(t, err)
+			require.Len(t, out, 1)
+			require.Same(t, usage, out[0].GetCostAggregation().GetQueryReadUsage())
+		}
+	})
+}
+
+type benchSingleQueryStream struct {
+	chunk *internalpb.RetrieveResults
+	sent  bool
+}
+
+func (s *benchSingleQueryStream) Recv() (*internalpb.RetrieveResults, error) {
+	if s.sent {
+		return nil, io.EOF
+	}
+	s.sent = true
+	return s.chunk, nil
+}
+
+func (s *benchSingleQueryStream) Close() error { return nil }
+
+func (s *benchSingleQueryStream) Interrupt() (*internalpb.RetrieveResults, error) {
+	return nil, io.EOF
+}
+
+type benchSingleSearchStream struct {
+	chunk *internalpb.SearchResults
+	sent  bool
+}
+
+func (s *benchSingleSearchStream) Recv() (*internalpb.SearchResults, error) {
+	if s.sent {
+		return nil, io.EOF
+	}
+	s.sent = true
+	return s.chunk, nil
+}
+
+func (s *benchSingleSearchStream) Close() error { return nil }
+
+func (s *benchSingleSearchStream) Interrupt() (*internalpb.SearchResults, error) {
+	return nil, io.EOF
+}
+
+func makeBenchReadUsage(numFields int) *internalpb.QueryReadUsage {
+	bits := make(map[int64]uint64, numFields)
+	for i := range numFields {
+		bits[int64(101+i)] = uint64(64 + i*8)
+	}
+	return &internalpb.QueryReadUsage{
+		DataBytes:    4096,
+		ValidityBits: bits,
+	}
+}
+
+func BenchmarkMeteredStreamConsumeReadUsage(b *testing.B) {
+	paramtable.Init()
+	const nullableFields = 16
+
+	b.Run("query_consume", func(b *testing.B) {
+		usage := makeBenchReadUsage(nullableFields)
+		chunk := newFinalQueryChunk([]int64{1}, 10)
+		chunk.CostAggregation = &internalpb.CostAggregation{
+			TotalRelatedDataSize: 128,
+			QueryReadUsage:       usage,
+		}
+		task := &QueryTask{
+			RetrieveRequest: &internalpb.RetrieveRequest{
+				Limit:                 1,
+				CollectQueryReadUsage: true,
+			},
+			preAllocFactor: 1,
+		}
+		stream := benchSingleQueryStream{chunk: chunk}
+
+		b.ReportAllocs()
+		b.ResetTimer()
+		var last *internalpb.RetrieveResults
+		for range b.N {
+			stream.sent = false
+			res, err := task.consumeQueryResultStream(&stream)
+			if err != nil {
+				b.Fatal(err)
+			}
+			last = res
+		}
+		b.StopTimer()
+		require.EqualValues(b, 4096, last.GetCostAggregation().GetQueryReadUsage().GetDataBytes())
+		require.Len(b, last.GetCostAggregation().GetQueryReadUsage().GetValidityBits(), nullableFields)
+	})
+
+	b.Run("query_aggregate_order", func(b *testing.B) {
+		usage := makeBenchReadUsage(nullableFields)
+		origCost := &internalpb.CostAggregation{
+			TotalRelatedDataSize: 128,
+			QueryReadUsage:       usage,
+		}
+		chunk := newFinalQueryChunk([]int64{1}, 10)
+		chunk.CostAggregation = origCost
+		task := &QueryTask{
+			RetrieveRequest: &internalpb.RetrieveRequest{
+				Limit:                 typeutil.Unlimited,
+				CollectQueryReadUsage: true,
+			},
+			aggregateOrder: &groupedAggregateOrder{},
+			preAllocFactor: 1,
+		}
+		stream := benchSingleQueryStream{chunk: chunk}
+
+		b.ReportAllocs()
+		b.ResetTimer()
+		var last []*internalpb.RetrieveResults
+		for range b.N {
+			stream.sent = false
+			chunk.CostAggregation = origCost
+			res, err := task.receiveQueryResults(&stream)
+			if err != nil {
+				b.Fatal(err)
+			}
+			last = res
+		}
+		b.StopTimer()
+		require.Len(b, last, 1)
+		require.EqualValues(b, 4096, last[0].GetCostAggregation().GetQueryReadUsage().GetDataBytes())
+		require.Len(b, last[0].GetCostAggregation().GetQueryReadUsage().GetValidityBits(), nullableFields)
+	})
+
+	b.Run("plain_search", func(b *testing.B) {
+		usage := makeBenchReadUsage(nullableFields)
+		chunk := newFinalSearchChunk([]int64{1}, []float32{0.9}, "ch0")
+		chunk.ResultData.TopK = 1
+		chunk.SearchReadUsage = usage
+		req := &internalpb.SearchRequest{
+			Nq:                     1,
+			Topk:                   1,
+			MetricType:             "IP",
+			CollectSearchReadUsage: true,
+		}
+		task := &SearchTask{SearchRequest: req, preAllocFactor: 1}
+		scoreInfo := newSearchScoreInfo("IP", false)
+		noop := func(*internalpb.SearchResults) {}
+		stream := benchSingleSearchStream{chunk: chunk}
+
+		b.ReportAllocs()
+		b.ResetTimer()
+		var lastUsage *internalpb.QueryReadUsage
+		for range b.N {
+			stream.sent = false
+			_, _, gotUsage, err := task.consumeSearchResultStream(&stream, req, scoreInfo, noop)
+			if err != nil {
+				b.Fatal(err)
+			}
+			lastUsage = gotUsage
+		}
+		b.StopTimer()
+		require.EqualValues(b, 4096, lastUsage.GetDataBytes())
+		require.Len(b, lastUsage.GetValidityBits(), nullableFields)
+	})
+
+	b.Run("hybrid_search_8sub", func(b *testing.B) {
+		const numSub = 8
+		subReqs := make([]*internalpb.SubSearchRequest, numSub)
+		rawStreams := make([]benchSingleSearchStream, numSub)
+		streams := make([]searchreducestream.ReduceStream, numSub)
+		for i := range numSub {
+			subReqs[i] = &internalpb.SubSearchRequest{Nq: 1, Topk: 1, MetricType: "IP"}
+			chunk := newFinalSearchChunk([]int64{int64(i + 1)}, []float32{0.9}, "ch0")
+			chunk.ResultData.TopK = 1
+			chunk.SearchReadUsage = makeBenchReadUsage(nullableFields)
+			rawStreams[i] = benchSingleSearchStream{chunk: chunk}
+			streams[i] = &rawStreams[i]
+		}
+		task := &SearchTask{
+			SearchRequest: &internalpb.SearchRequest{
+				IsAdvanced:             true,
+				Nq:                     1,
+				Topk:                   1,
+				CollectSearchReadUsage: true,
+				SubReqs:                subReqs,
+			},
+			preAllocFactor: 1,
+		}
+		noop := func(*internalpb.SearchResults) {}
+
+		b.ReportAllocs()
+		b.ResetTimer()
+		var lastUsage *internalpb.QueryReadUsage
+		for range b.N {
+			for i := range rawStreams {
+				rawStreams[i].sent = false
+			}
+			_, _, gotUsage, err := task.consumeHybridResultStreams(streams, noop)
+			if err != nil {
+				b.Fatal(err)
+			}
+			lastUsage = gotUsage
+		}
+		b.StopTimer()
+		require.EqualValues(b, 4096*numSub, lastUsage.GetDataBytes())
+		require.Len(b, lastUsage.GetValidityBits(), nullableFields)
 	})
 }

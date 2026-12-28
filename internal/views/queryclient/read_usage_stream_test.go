@@ -18,6 +18,7 @@ package queryclient
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"sync/atomic"
 	"testing"
@@ -712,4 +713,104 @@ func TestMergeFeaturesPreservesZeroExecutionTopkFlag(t *testing.T) {
 		stage.mergeFeatures(qviews.NewQueryNode(11), legacyPruned)
 		require.False(t, legacyPruned.GetLegacyResults().GetIsTopkReduce())
 	})
+
+	t.Run("hybrid_single_pass_many_subreqs_and_oob_req_index", func(t *testing.T) {
+		const n = 64
+		stages := make([]twoStageSearch, n)
+		subs := make([]*internalpb.SubSearchResults, 0, n+2)
+		// Include negative and out-of-range ReqIndex entries to verify bounds guards.
+		subs = append(subs,
+			&internalpb.SubSearchResults{ReqIndex: -1, SlicedNumCount: 1, SlicedOffset: 1},
+			&internalpb.SubSearchResults{ReqIndex: n + 5, SlicedNumCount: 1, SlicedOffset: 1},
+		)
+		for i := range n {
+			stages[i] = twoStageSearch{tuned: true, isTopkReduce: i == n-1}
+			sub := &internalpb.SubSearchResults{ReqIndex: int64(i)}
+			if i < n-1 {
+				// Non-reduced sub-requests executed, reduced sub-request (n-1) pruned.
+				sub.SlicedNumCount = 1
+				sub.SlicedOffset = 1
+			}
+			subs = append(subs, sub)
+		}
+		opt := searchOptimization{stages: stages}
+		resp := &viewpb.SearchOnViewResponse{
+			LegacyResults: &internalpb.SearchResults{
+				Status:       merr.Success(),
+				IsAdvanced:   true,
+				IsTopkReduce: true,
+				SubResults:   subs,
+			},
+		}
+		require.NoError(t, opt.merge(qviews.NewQueryNode(11), resp, false))
+		require.False(t, resp.GetLegacyResults().GetIsTopkReduce(), "OOB ReqIndex and executed non-reduced stages must not set IsTopkReduce")
+
+		// Once the reduced sub-request (n-1) has execution evidence, single pass sets IsTopkReduce=true.
+		subs[len(subs)-1].SlicedNumCount = 1
+		subs[len(subs)-1].SlicedOffset = 1
+		require.NoError(t, opt.merge(qviews.NewQueryNode(11), resp, false))
+		require.True(t, resp.GetLegacyResults().GetIsTopkReduce())
+
+		// Unplanned stages (tuned=false, isTopkReduce=false) leave existing IsTopkReduce untouched.
+		unplanned := searchOptimization{stages: make([]twoStageSearch, 2)}
+		respUnplanned := &viewpb.SearchOnViewResponse{
+			LegacyResults: &internalpb.SearchResults{
+				Status:       merr.Success(),
+				IsAdvanced:   true,
+				IsTopkReduce: true,
+				SubResults:   []*internalpb.SubSearchResults{{ReqIndex: 0}, {ReqIndex: 1}},
+			},
+		}
+		require.NoError(t, unplanned.merge(qviews.NewQueryNode(11), respUnplanned, false))
+		require.True(t, respUnplanned.GetLegacyResults().GetIsTopkReduce())
+	})
+}
+
+func BenchmarkSearchOptimizationMergeHybridTopkReduce(b *testing.B) {
+	node := qviews.NewQueryNode(11)
+	for _, n := range []int{64, 1024} {
+		for _, tc := range []struct {
+			name     string
+			hitIndex int
+			want     bool
+		}{
+			{name: "first_hit", hitIndex: 0, want: true},
+			{name: "last_hit", hitIndex: n - 1, want: true},
+			{name: "no_hit", hitIndex: -1, want: false},
+		} {
+			b.Run(fmt.Sprintf("subreqs=%d/%s", n, tc.name), func(b *testing.B) {
+				stages := make([]twoStageSearch, n)
+				subs := make([]*internalpb.SubSearchResults, n)
+				for i := range n {
+					stages[i] = twoStageSearch{tuned: true, isTopkReduce: true}
+					sub := &internalpb.SubSearchResults{ReqIndex: int64(i)}
+					if i == tc.hitIndex {
+						sub.SlicedNumCount = 1
+						sub.SlicedOffset = 1
+					}
+					subs[i] = sub
+				}
+				opt := searchOptimization{stages: stages}
+				resp := &viewpb.SearchOnViewResponse{
+					LegacyResults: &internalpb.SearchResults{
+						Status:       merr.Success(),
+						IsAdvanced:   true,
+						IsTopkReduce: true,
+						SubResults:   subs,
+					},
+				}
+
+				b.ReportAllocs()
+				b.ResetTimer()
+				for range b.N {
+					resp.LegacyResults.IsTopkReduce = true
+					if err := opt.merge(node, resp, false); err != nil {
+						b.Fatal(err)
+					}
+				}
+				b.StopTimer()
+				require.Equal(b, tc.want, resp.GetLegacyResults().GetIsTopkReduce())
+			})
+		}
+	}
 }

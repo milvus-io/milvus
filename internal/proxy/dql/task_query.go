@@ -1443,10 +1443,8 @@ func (t *QueryTask) receiveQueryResults(stream queryreducestream.ReduceStream) (
 	// groupBy.maxGroups. Hidden columns and groups outside the client page do
 	// not count against the output byte quota; PostExecute checks the final
 	// page instead.
+	collectUsage := t.GetCollectQueryReadUsage()
 	var readUsage *internalpb.QueryReadUsage
-	if t.GetCollectQueryReadUsage() {
-		readUsage = &internalpb.QueryReadUsage{}
-	}
 	var chunks []*internalpb.RetrieveResults
 	for {
 		chunk, err := receiveQueryChunk(stream)
@@ -1455,7 +1453,7 @@ func (t *QueryTask) receiveQueryResults(stream queryreducestream.ReduceStream) (
 		}
 		if chunk == nil {
 			if len(chunks) == 0 {
-				if readUsage != nil {
+				if collectUsage {
 					return nil, querymeter.WrapErrMissingReadUsage()
 				}
 				return []*internalpb.RetrieveResults{{Status: merr.Success()}}, nil
@@ -1464,7 +1462,7 @@ func (t *QueryTask) receiveQueryResults(stream queryreducestream.ReduceStream) (
 			if err != nil {
 				return nil, err
 			}
-			if readUsage != nil {
+			if collectUsage {
 				cost := merged.GetCostAggregation()
 				merged.CostAggregation = &internalpb.CostAggregation{
 					ResponseTime:         cost.GetResponseTime(),
@@ -1476,9 +1474,11 @@ func (t *QueryTask) receiveQueryResults(stream queryreducestream.ReduceStream) (
 			}
 			return []*internalpb.RetrieveResults{merged}, nil
 		}
-		if len(chunks) == 0 && readUsage != nil {
-			if err := querymeter.AddReadUsage(readUsage, chunk.GetCostAggregation().GetQueryReadUsage()); err != nil {
-				return nil, err
+		if len(chunks) == 0 && collectUsage {
+			// The final reducer transfers ownership of the aggregated QueryReadUsage on Chunk 0.
+			readUsage = chunk.GetCostAggregation().GetQueryReadUsage()
+			if readUsage == nil {
+				return nil, querymeter.WrapErrMissingReadUsage()
 			}
 		}
 		chunks = append(chunks, chunk)
@@ -1559,10 +1559,8 @@ func (t *QueryTask) consumeQueryResultStream(stream queryreducestream.ReduceStre
 	// ORDER BY can separate duplicate PKs. Drain finalized vchannel candidates
 	// so cross-vchannel integrity checks also cover rows beyond the client page.
 	drainOrderBy := len(t.GetOrderByFields()) > 0 && len(t.GetGroupByFieldIds()) == 0
+	collectUsage := t.GetCollectQueryReadUsage()
 	var readUsage *internalpb.QueryReadUsage
-	if t.GetCollectQueryReadUsage() {
-		readUsage = &internalpb.QueryReadUsage{}
-	}
 	seenFirstChunk := false
 	var collected int64
 	var reusedChunk *internalpb.RetrieveResults
@@ -1648,9 +1646,11 @@ func (t *QueryTask) consumeQueryResultStream(stream queryreducestream.ReduceStre
 		}
 		if !seenFirstChunk {
 			seenFirstChunk = true
-			if readUsage != nil {
-				if err := querymeter.AddReadUsage(readUsage, chunk.GetCostAggregation().GetQueryReadUsage()); err != nil {
-					return nil, err
+			if collectUsage {
+				// The final reducer transfers ownership of the aggregated QueryReadUsage on Chunk 0.
+				readUsage = chunk.GetCostAggregation().GetQueryReadUsage()
+				if readUsage == nil {
+					return nil, querymeter.WrapErrMissingReadUsage()
 				}
 			}
 		}
@@ -1753,7 +1753,7 @@ func (t *QueryTask) consumeQueryResultStream(stream queryreducestream.ReduceStre
 
 		mergeQueryChunkMetadata(output, chunk)
 	}
-	if readUsage != nil {
+	if collectUsage {
 		if !seenFirstChunk {
 			return nil, querymeter.WrapErrMissingReadUsage()
 		}

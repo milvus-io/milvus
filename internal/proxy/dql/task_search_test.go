@@ -187,7 +187,7 @@ func TestSearchHitStreamChecksLaterChunks(t *testing.T) {
 			}
 			stream := &searchTaskReduceStream{chunks: []*internalpb.SearchResults{first, last}}
 			req := &internalpb.SearchRequest{Nq: 1, Topk: 2}
-			result, _, err := task.consumeSearchResultStream(stream, req, newSearchScoreInfo(metric.IP, false), func(*internalpb.SearchResults) {}, nil)
+			result, _, _, err := task.consumeSearchResultStream(stream, req, newSearchScoreInfo(metric.IP, false), func(*internalpb.SearchResults) {})
 			if malformed {
 				require.ErrorIs(t, err, merr.ErrServiceInternal)
 				require.ErrorContains(t, err, "Search hit location count")
@@ -213,7 +213,7 @@ func TestSearchStreamInitialCapacityAcrossNQ(t *testing.T) {
 		want   int
 	}{{1, 8000}, {0.5, 4000}, {0.1, 800}} {
 		stream := &searchTaskReduceStream{chunks: []*internalpb.SearchResults{chunk}}
-		result, _, err := (&SearchTask{preAllocFactor: tc.factor}).consumeSearchResultStream(stream, request, newSearchScoreInfo(metric.IP, false), func(*internalpb.SearchResults) {}, nil)
+		result, _, _, err := (&SearchTask{preAllocFactor: tc.factor}).consumeSearchResultStream(stream, request, newSearchScoreInfo(metric.IP, false), func(*internalpb.SearchResults) {})
 		require.NoError(t, err)
 		data := result.Results
 		require.Equal(t, []int64{7}, data.GetIds().GetIntId().GetData())
@@ -232,7 +232,7 @@ func TestConsumeResultStreamStopsAtLastVectorWindow(t *testing.T) {
 	last.ResultData.NumQueries, last.ResultData.Topks = 2, []int64{0, 2}
 	stream := &searchTaskReduceStream{chunks: []*internalpb.SearchResults{first, last, nil}}
 
-	result, _, err := (&SearchTask{}).consumeSearchResultStream(stream, request, newSearchScoreInfo(metric.IP, false), func(*internalpb.SearchResults) {}, nil)
+	result, _, _, err := (&SearchTask{}).consumeSearchResultStream(stream, request, newSearchScoreInfo(metric.IP, false), func(*internalpb.SearchResults) {})
 	require.NoError(t, err)
 	require.Equal(t, []int64{1, 2}, result.Results.Topks)
 	require.Equal(t, []int64{11, 21, 22}, result.Results.Ids.GetIntId().GetData())
@@ -263,7 +263,7 @@ func TestSearchStreamGrowsForAcceptedHits(t *testing.T) {
 				stream.chunks = append(stream.chunks, last)
 				wantIDs, wantTopks, wantCap = []int64{1, 2, 3, 4, 5, 6, 7, 8}, []int64{5, 3}, 14
 			}
-			result, _, err := task.consumeSearchResultStream(stream, req, newSearchScoreInfo(metric.IP, false), func(*internalpb.SearchResults) {}, nil)
+			result, _, _, err := task.consumeSearchResultStream(stream, req, newSearchScoreInfo(metric.IP, false), func(*internalpb.SearchResults) {})
 			require.NoError(t, err)
 			require.Equal(t, wantIDs, result.Results.Ids.GetIntId().Data)
 			require.Equal(t, wantTopks, result.Results.Topks)
@@ -309,7 +309,7 @@ func BenchmarkConsumeSearchResultStreamFloatVector(b *testing.B) {
 				b.ResetTimer()
 				for i := 0; i < b.N; i++ {
 					var err error
-					result, _, err = task.consumeSearchResultStream(&searchTaskReduceStream{chunks: chunks}, req, newSearchScoreInfo(metric.IP, false), func(*internalpb.SearchResults) {}, nil)
+					result, _, _, err = task.consumeSearchResultStream(&searchTaskReduceStream{chunks: chunks}, req, newSearchScoreInfo(metric.IP, false), func(*internalpb.SearchResults) {})
 					if err != nil {
 						b.Fatal(err)
 					}
@@ -359,7 +359,7 @@ func TestConsumeResultStreamPreservesOrderByCandidateWindow(t *testing.T) {
 		},
 	}}
 
-	result, scoreInfo, err := task.consumeSearchResultStream(stream, task.SearchRequest, newSearchScoreInfo(metric.L2, false), func(*internalpb.SearchResults) {}, nil)
+	result, scoreInfo, _, err := task.consumeSearchResultStream(stream, task.SearchRequest, newSearchScoreInfo(metric.L2, false), func(*internalpb.SearchResults) {})
 	require.NoError(t, err)
 	require.Equal(t, newSearchScoreInfo(metric.L2, false), scoreInfo)
 	require.Equal(t, []int64{10, 11, 12}, result.GetResults().GetIds().GetIntId().GetData())
@@ -374,8 +374,8 @@ func TestConsumeSearchResultStreamScoreInfo(t *testing.T) {
 			chunk.MetricType = metric.L2
 			stream := &searchTaskReduceStream{chunks: []*internalpb.SearchResults{chunk}}
 			request := &internalpb.SearchRequest{Nq: 1, Topk: 2}
-			result, info, err := (&SearchTask{}).consumeSearchResultStream(stream, request,
-				newSearchScoreInfo("", rewritten), func(*internalpb.SearchResults) {}, nil)
+			result, info, _, err := (&SearchTask{}).consumeSearchResultStream(stream, request,
+				newSearchScoreInfo("", rewritten), func(*internalpb.SearchResults) {})
 			require.NoError(t, err)
 			require.Equal(t, searchScoreInfo{MetricType: metric.L2, Rewritten: rewritten, LargerIsBetter: rewritten}, info)
 			expected := []float32{0.1, 0.2}

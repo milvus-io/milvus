@@ -1107,7 +1107,7 @@ func TestHybridStreamPreservesPrimaryError(t *testing.T) {
 			task := newQueryViewSearchTask(t, nil, 1)
 			task.IsAdvanced = true
 			task.SubReqs = []*internalpb.SubSearchRequest{{Nq: 1, Topk: 1}}
-			_, _, err := task.consumeHybridResultStreams([]searchreducestream.ReduceStream{stream}, func(*internalpb.SearchResults) {}, nil)
+			_, _, _, err := task.consumeHybridResultStreams([]searchreducestream.ReduceStream{stream}, func(*internalpb.SearchResults) {})
 			if primaryFailure {
 				require.ErrorIs(t, err, primaryErr)
 				require.NotErrorIs(t, err, closeErr)
