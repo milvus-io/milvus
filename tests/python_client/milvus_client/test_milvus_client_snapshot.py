@@ -2207,12 +2207,13 @@ class TestMilvusClientSnapshotDataIntegrity(TestMilvusClientSnapshotBase):
         (which reports ``mem_size = SegmentInfo.GetSegmentSize()``) only when
         ``in=dc`` is present in the query string.
         """
-        deadline = time.time() + timeout
+        deadline = time.monotonic() + timeout
         last_segments = []
-        while time.time() < deadline:
+        while (remaining := deadline - time.monotonic()) > 0:
             payload = cls._fetch_datacoord_json(
                 "/api/v1/_dc/segments",
                 params={"in": "dc", "collection_id": str(collection_id)},
+                timeout=min(15, remaining),
             )
             assert isinstance(payload, list), f"Unexpected /_dc/segments payload: {payload!r}"
             flushed = [
@@ -2253,9 +2254,9 @@ class TestMilvusClientSnapshotDataIntegrity(TestMilvusClientSnapshotBase):
         return int(matches[0]["index_id"])
 
     @classmethod
-    def _get_datacoord_build_index_tasks(cls, collection_id, index_id=None):
+    def _get_datacoord_build_index_tasks(cls, collection_id, index_id=None, timeout=15):
         """Return DataCoord build_index task stats filtered to collection_id (and optional index_id)."""
-        payload = cls._fetch_datacoord_json("/api/v1/_dc/tasks/build_index")
+        payload = cls._fetch_datacoord_json("/api/v1/_dc/tasks/build_index", timeout=timeout)
         assert isinstance(payload, list), f"Unexpected /_dc/tasks/build_index payload: {payload!r}"
         return [
             task
@@ -2290,33 +2291,46 @@ class TestMilvusClientSnapshotDataIntegrity(TestMilvusClientSnapshotBase):
         return int(entry["value"])
 
     @classmethod
-    def _assert_nullable_index_builds(cls, collection_id, index_id, field_id, segments, stats, threshold):
-        """Match real worker completions to the current segments with enough non-null vectors."""
-        by_segment = {item["segment_id"]: item for item in stats}
-        eligible = set()
-        for segment in segments:
-            seg_id = int(segment["segment_id"])
-            assert seg_id in by_segment, f"Missing snapshot statistics for current segment {seg_id}"
-            item = by_segment[seg_id]
-            assert item["num_of_rows"] == int(segment["num_of_rows"]), item
-            assert field_id in item["null_counts"], item
-            if item["num_of_rows"] - item["null_counts"][field_id] >= threshold:
-                eligible.add(seg_id)
-        assert eligible, f"No current segment meets the nullable index threshold {threshold}: {stats}"
-
-        tasks = cls._get_datacoord_build_index_tasks(collection_id, index_id=index_id)
-        finished = {
-            int(task["segment_id"])
-            for task in tasks
-            if int(task.get("segment_id", 0)) in eligible
-            and task.get("index_state") == "Finished"
-            and "fake finished" not in (task.get("fail_reason") or "").lower()
-            and int(task.get("node_id", 0)) > 0
-            and int(task.get("index_size", 0)) > 0
-        }
-        assert finished == eligible, (
-            f"Missing Finished worker builds with nonzero bytes for nullable index {index_id}, "
-            f"segments={sorted(eligible - finished)}, tasks={tasks}"
+    def _assert_nullable_index_builds(
+        cls, collection_id, index_id, field_id, stats, threshold, refresh_stats, timeout=120
+    ):
+        """Wait for current workers, since DescribeIndex may count indexed ancestors after compaction."""
+        expected_rows = sum(item["num_of_rows"] for item in stats)
+        deadline = time.monotonic() + timeout
+        tasks, eligible, finished = [], set(), set()
+        while (remaining := deadline - time.monotonic()) > 0:
+            # Read segments after tasks so a completed ancestor cannot satisfy a replacement's build.
+            tasks = cls._get_datacoord_build_index_tasks(collection_id, index_id=index_id, timeout=min(15, remaining))
+            segments = cls._wait_for_datacoord_flushed_segments(
+                collection_id, expected_rows, timeout=min(30, deadline - time.monotonic())
+            )
+            rows = {int(seg["segment_id"]): int(seg["num_of_rows"]) for seg in segments}
+            if rows.keys() != {item["segment_id"] for item in stats}:
+                stats = refresh_stats()
+            # Compaction can also race the verification snapshot. Retry until both inventories agree.
+            if rows.keys() == {item["segment_id"] for item in stats}:
+                eligible = set()
+                for item in stats:
+                    seg_id = item["segment_id"]
+                    assert item["num_of_rows"] == rows[seg_id], item
+                    assert field_id in item["null_counts"], item
+                    if rows[seg_id] - item["null_counts"][field_id] >= threshold:
+                        eligible.add(seg_id)
+                finished = {
+                    int(task["segment_id"])
+                    for task in tasks
+                    if int(task.get("segment_id", 0)) in eligible
+                    and task.get("index_state") == "Finished"
+                    and "fake finished" not in (task.get("fail_reason") or "").lower()
+                    and int(task.get("node_id", 0)) > 0
+                    and int(task.get("index_size", 0)) > 0
+                }
+                if eligible and finished == eligible:
+                    return
+            time.sleep(min(1, max(0, deadline - time.monotonic())))
+        raise AssertionError(
+            f"No complete set of Finished worker builds with nonzero bytes for nullable index {index_id} "
+            f"within {timeout}s: threshold={threshold}, eligible={eligible}, finished={finished}, stats={stats}, tasks={tasks}"
         )
 
     @staticmethod
@@ -2746,24 +2760,25 @@ class TestMilvusClientSnapshotDataIntegrity(TestMilvusClientSnapshotBase):
             assert idx_desc.get("indexed_rows") == nb, f"Expected indexed_rows={nb}, got {idx_desc}"
 
             nullable_index_id = self._get_datacoord_index_id(restored_collection_id, "nullable_vector")
-            # SortCompaction can replace segments during the build. Refresh their NullCounts if IDs changed.
-            current_segments = self._wait_for_datacoord_flushed_segments(restored_collection_id, expected_rows=nb)
-            if {int(seg["segment_id"]) for seg in current_segments} != {item["segment_id"] for item in restored_stats}:
-                verify_snapshot_name = cf.gen_unique_str(prefix + "_indexed")
-                self.create_snapshot(client, verify_snapshot_name, restored_collection_name)
-                verify_snapshot_created = True
-                verify_snap_info, _ = self.describe_snapshot(client, verify_snapshot_name, restored_collection_name)
-                restored_stats = self._read_snapshot_segment_statistics(
-                    store, minio_cfg["bucket"], verify_snap_info.s3_location
-                )
-                assert sum(item["null_counts"][nullable_field_id] for item in restored_stats) == expected_null_count
+
+            def refresh_stats():
+                name = cf.gen_unique_str(prefix + "_indexed")
+                self.create_snapshot(client, name, restored_collection_name)
+                try:
+                    info, _ = self.describe_snapshot(client, name, restored_collection_name)
+                    stats = self._read_snapshot_segment_statistics(store, minio_cfg["bucket"], info.s3_location)
+                    assert sum(item["null_counts"][nullable_field_id] for item in stats) == expected_null_count
+                    return stats
+                finally:
+                    self.drop_snapshot(client, name, restored_collection_name)
+
             self._assert_nullable_index_builds(
                 restored_collection_id,
                 nullable_index_id,
                 nullable_field_id,
-                current_segments,
                 restored_stats,
                 self._index_build_threshold(client),
+                refresh_stats,
             )
 
             self.load_collection(client, restored_collection_name)
