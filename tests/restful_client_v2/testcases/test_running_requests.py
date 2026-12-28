@@ -121,7 +121,7 @@ def running_requests_rest_client(endpoint, token):
     task_owners = {}
     headers = {"Authorization": _Authorization(f"Bearer {token}", "utf-8")} if token else {}
 
-    def post(path, payload, timeout=10, *, allow_int64=False, trace_id=None):
+    def post(path, payload, timeout=10, *, allow_int64=False, trace_id=None, initial_list=False):
         trace_headers = {"traceparent": f"00-{trace_id}-{uuid4().hex[:16]}-00"} if trace_id else {}
         started = monotonic()
         cleanup = path in ("collections/describe", "collections/drop")
@@ -142,6 +142,7 @@ def running_requests_rest_client(endpoint, token):
                 # Keep the setup status available to setup_failure if reading the body fails.
                 stream=path.startswith("collections/") or path == "entities/insert",
             )
+            received = monotonic()
             # Classify a refusal before a truncated body can turn it into a transient read error.
             if cleanup and response.status_code >= 400:
                 response.close()
@@ -224,8 +225,15 @@ def running_requests_rest_client(endpoint, token):
                 ):
                     assert isinstance(row.get(field), str), (path, field, row)
                 assert type(row.get("cancellable")) is bool, (path, row)
-                for field in ("nq", "topk", "queuedMs", "elapsedMs"):
+                for field in ("nq", "topk", "queuedMs"):
                     assert type(row.get(field)) is int and row[field] >= 0, (path, field, row)
+                assert type(row.get("elapsedMs")) is int, (path, row)
+                if row["elapsedMs"] < 0:
+                    # List samples the clock before walking the registry. Only a new registration can race it.
+                    assert (
+                        initial_list and path == "requests/running/list" and row["requestId"] not in request_traces
+                    ), row
+                    assert -row["elapsedMs"] <= (received - started) * 1000, row
                 # Live Unix milliseconds have 13 digits. Both snapshots can agree on the wrong unit.
                 assert type(row.get("startTimeMs")) is int and 10**12 <= row["startTimeMs"] < 10**13, (path, row)
                 check_queue_time(row["queuedMs"], row["elapsedMs"], started)
@@ -239,7 +247,8 @@ def running_requests_rest_client(endpoint, token):
                     for field in ("collectionName", "dbName", "user"):
                         if payload.get(field):
                             assert row[field] == payload[field], (field, row)
-                    assert row["elapsedMs"] >= (payload.get("minElapsedMs") or 0), row
+                    if (payload.get("minElapsedMs") or 0) > 0:
+                        assert row["elapsedMs"] >= payload["minElapsedMs"], row
                 if row["state"] == "Queued":
                     assert row["queuedMs"] == 0, (path, row)
                 tasks = row["taskIds"]
@@ -373,6 +382,21 @@ def expected_request_user(pytestconfig):
         return ""
     assert probe.status_code == 401, f"Unexpected unauthenticated running/list response: {probe.status_code}"
     return explicit_user(pytestconfig.getoption("--token"))
+
+
+def initial_search_rows(rest, filters, node_id, *, confirm=True):
+    body = rest("requests/running/list", filters, initial_list=True)
+    assert body["code"] == 0, body
+    assert single_node_id(body["data"]) == node_id
+    rows = body["data"]["requests"]
+    if confirm and len(rows) == 1 and rows[0]["elapsedMs"] < 0:
+        first = rows[0]
+        assert first["state"] in ("Queued", "Running") and first["cancellable"], first
+        confirmed = successful(rest, "requests/running/list", filters)
+        assert single_node_id(confirmed) == node_id
+        rows = confirmed["requests"]
+        check_live_snapshot(first, live_search_row(rows))
+    return rows
 
 
 def live_search_row(rows, call=None):
@@ -675,16 +699,20 @@ def reconcile_rest_workload(directory, config):
                 if monotonic() >= release_deadline:
                     return ["Refusing cleanup while a REST worker still holds the lease"]
                 sleep(0.05)
-        client = running_requests_rest_client(config.getoption("--endpoint"), config.getoption("--token"))
+        client = None
         deadline = monotonic() + 95
 
         def bounded_call(path, payload, timeout):
+            nonlocal client
+            if client is None:
+                client = running_requests_rest_client(config.getoption("--endpoint"), config.getoption("--token"))
             remaining = deadline - monotonic()
             if remaining <= 0:
                 raise CleanupStopped("REST controller cleanup budget exhausted")
             return client(path, payload, timeout=min(timeout, remaining))
 
         failures = []
+        saw_record = False
         for name in ("running-requests.json", "running-requests.failed"):
             record = directory / name
             try:
@@ -698,9 +726,19 @@ def reconcile_rest_workload(directory, config):
                     # Recover the worker verdict after one local I/O fault. Never replay cleanup itself.
                     failures.append(f"{name}: initial read failed (EIO)")
                     raw = record.read_text()
-                RestWorkload.cleanup_state(record, bounded_call, json.loads(raw))
+                saw_record = True
+                state = json.loads(raw)
+                if valid_ownership_record(state) and state.get("cleanup_stopped"):
+                    state["cleanup_reported"] = getattr(config, "_running_request_cleanup", None) == state["collection"]
+                RestWorkload.cleanup_state(record, bounded_call, state)
             except Exception as error:
                 failures.append(f"{name}: {cleanup_error_summary(error)}")
+        if not saw_record and not failures:
+            # A quarantined checkpoint predates the failed Drop. Never replay it.
+            previous, detail = RestWorkload.quarantined_error(directory)
+            acknowledged = getattr(config, "_running_request_cleanup", None)
+            if detail and (previous is None or previous["collection"] != acknowledged):
+                failures.append(detail)
         return failures
 
 
@@ -765,6 +803,7 @@ class RestWorkload:
                     suffix += f"-{detail}"
                 try:
                     self.state.replace(self.state.with_suffix(suffix))
+                    self.cleanup_handed_off = self.config is not None
                 except OSError:
                     logging.warning("Failed to quarantine REST cleanup record for %s", state["collection"])
             raise
@@ -786,6 +825,9 @@ class RestWorkload:
         # Keep the verified state under the lease. A second read after a permanent
         # denial can fail and leave the controller an obsolete Drop checkpoint.
         state = json.loads(self.state.read_text())
+        if self.config is not None and valid_ownership_record(state) and state.get("cleanup_stopped"):
+            # Only the controller knows whether the recovery report was delivered.
+            return
         try:
             self.cleanup_state(self.state, rest, state)
         except Exception as error:
@@ -886,16 +928,16 @@ class RestWorkload:
         self.recovery_report = None
         if not self.lease_error and report.failed and report.nodeid.split("::", 1)[0] == self.failfast_module:
             self.drain_on_failure(report, recovery)
+        if recovery and report.failed and self.config is not None:
+            report.running_request_cleanup = recovery
         result = yield
-        # Only acknowledge the recovery error after the worker sent its final report.
-        if recovery and report.failed:
+        if recovery and report.failed and self.config is None:
             try:
                 with rest_workload_slot(self.directory):
                     try:
                         state = self.read_verdict(self.state)
                     except FileNotFoundError:
-                        # A fail-fast worker may still be waiting to restore this verdict.
-                        state, _ = self.quarantined_error()
+                        state, _ = self.quarantined_error(self.directory)
                     if state and state.get("collection") == recovery and state.get("cleanup_stopped"):
                         state["cleanup_reported"] = True
                         self.save(state)
@@ -915,19 +957,26 @@ class RestWorkload:
             raw = record.read_text()
         return json.loads(raw)
 
-    def quarantined_error(self):
+    @classmethod
+    def quarantined_error(cls, directory):
         # A directory read failure must not look like an empty recovery queue.
-        for record in self.directory.iterdir():
+        try:
+            records = list(directory.iterdir())
+        except OSError as error:
+            if error.errno != errno.EIO:
+                raise
+            records = list(directory.iterdir())
+        for record in records:
             if record.name != "running-requests.stopped" and not record.name.startswith("running-requests.stopped-"):
                 continue
             try:
-                previous = self.read_verdict(record)
+                previous = cls.read_verdict(record)
             except (OSError, ValueError):
                 previous = None
             if not valid_ownership_record(previous):
                 previous = None
             detail = record.name.partition(".stopped-")[2]
-            if self.valid_stop_code(detail):
+            if cls.valid_stop_code(detail):
                 message = f"Shared REST collection cleanup stopped: {detail}"
             else:
                 message = "Shared REST collection cleanup stopped before its verdict could be saved"
@@ -951,24 +1000,11 @@ class RestWorkload:
             with nullcontext() if self.in_use else rest_workload_slot(self.directory):
                 if self.state.exists():
                     state = json.loads(self.state.read_text())
-                    # Leave the verdict in place until the reporting worker can acknowledge it.
+                    # Leave the terminal verdict in place for the controller.
                     if state.get("cleanup_stopped"):
                         return
                     option = self.config.getoption
                     self.cleanup(running_requests_rest_client(option("--endpoint"), option("--token")))
-                else:
-                    # A different worker's rerun may now be skipped. The controller
-                    # cannot see a quarantine marker left by a failed verdict write.
-                    previous, detail = self.quarantined_error()
-                    if detail:
-                        if previous is None:
-                            raise CleanupStopped(detail)
-                        # Restore only the verdict. A concurrent final report can
-                        # still acknowledge it before the controller takes over.
-                        try:
-                            save_workload_state(self.state, previous)
-                        except OSError:
-                            raise CleanupStopped(detail) from None
         except (Exception, pytest.fail.Exception) as error:
             detail = cleanup_error_summary(error)
             report.sections.append(("REST running-request cleanup", detail))
@@ -1060,11 +1096,13 @@ def rest_search_workload(rest, single_proxy_id, rest_workload):
     with rest_workload_slot(shared.directory):
         if shared.stopping.exists():
             pytest.skip("REST workload is shutting down after a final failure with -x")
-        previous, detail = shared.quarantined_error()
+        previous, detail = shared.quarantined_error(shared.directory)
         if detail:
+            error = pytest.fail.Exception(detail)
             if previous is not None:
                 shared.recovery_report = previous["collection"]
-            pytest.fail(detail)
+                include_recovery_failures(error, previous)
+            raise error
         state = json.loads(shared.state.read_text()) if shared.state.exists() else None
         recovered_state = None
         if state is not None and not state["ready"]:
@@ -1602,7 +1640,7 @@ def test_rest_search_cancel_lifecycle(rest, rest_search_workload, expected_reque
     with running_search(search, vectors, trace_id) as call:
         deadline = monotonic() + 30
         while monotonic() < deadline:
-            rows = records()
+            rows = initial_search_rows(rest, filters, node_id)
             if rows:
                 row = live_search_row(rows)
                 check_search_identity(row, collection, node_id, expr, trace_id, expected_request_user)
@@ -1657,7 +1695,7 @@ def test_rest_malformed_cancel_batch_preserves_live_request(
     ) as call:
         deadline = monotonic() + 30
         while monotonic() < deadline:
-            rows = records()
+            rows = initial_search_rows(rest, filters, node_id)
             if rows:
                 row = live_search_row(rows)
                 check_search_identity(row, filters["collectionName"], node_id, expr, trace_id, expected_request_user)
@@ -1792,22 +1830,32 @@ def cancel_after_filter_checks(
 
     rejected_reason = f"wrong-user-{trace_id}"
 
+    search_timeout = 90
+
+    def search():
+        outcome = rest(
+            "entities/search",
+            {**filters, "data": vectors, "annsField": "vector", "filter": expr, "limit": TOPK},
+            trace_id=trace_id,
+            timeout=search_timeout,
+        )
+        # A completed Future ignores result(timeout=0). Check delivery before a slow List can mask a late reply.
+        if outcome["code"] == 0 and monotonic() > search_deadline:
+            raise TimeoutError("Search completed after its original deadline")
+        return outcome
+
     submitted_ms = time() * 1000
     submitted = monotonic()
-    with running_search(
-        rest,
-        "entities/search",
-        {**filters, "data": vectors, "annsField": "vector", "filter": expr, "limit": TOPK},
-        trace_id=trace_id,
-        timeout=90,
-    ) as call:
+    search_deadline = submitted + search_timeout
+    with running_search(search) as call:
 
         def require_normal_completion():
             # A successful Search may still be in transit after unregistration.
             # Recheck the private collection without the filters under test first.
             remaining = records()
             assert not remaining, ("Search still registered", remaining)
-            check_completed_search(call.result(timeout=2), vectors)
+            remaining_time = max(0, search_deadline - monotonic())
+            check_completed_search(call.result(timeout=remaining_time), vectors)
 
         def check_snapshot(row, previous, previous_begin, previous_end, begin, end):
             check_live_snapshot(previous, row)
@@ -1822,7 +1870,9 @@ def cancel_after_filter_checks(
         observed = None
         while monotonic() < deadline:
             begin = monotonic()
-            rows = records()
+            # Keep the first sample in this loop so its identity and elapsed delta
+            # are checked even when the confirmation finds a completed Search.
+            rows = initial_search_rows(rest, filters, node_id, confirm=False) if observed is None else records()
             end = monotonic()
             wall_ms = time() * 1000
             if not rows and observed is not None:
@@ -1845,6 +1895,8 @@ def cancel_after_filter_checks(
                 assert int(submitted_ms - skew) <= row["startTimeMs"] <= wall_ms + skew, row
                 assert abs(wall_ms - row["startTimeMs"] - row["elapsedMs"]) <= skew + (end - begin) * 1000 + 100, row
                 observed = row, begin, end
+                if row["elapsedMs"] < 0:
+                    continue
                 if row["state"] == "Running":
                     break
             if call.done():
@@ -1943,7 +1995,7 @@ def test_rest_optional_list_and_cancel_fields(rest, rest_search_workload, expect
     ) as call:
         deadline = monotonic() + 30
         while monotonic() < deadline:
-            rows = records(filters)
+            rows = initial_search_rows(rest, filters, node_id)
             if rows:
                 row = live_search_row(rows)
                 check_search_identity(row, filters["collectionName"], node_id, expr, trace_id, expected_request_user)
@@ -2020,7 +2072,7 @@ def test_rest_exact_running_id_and_task_id_wire_types(rest, rest_search_workload
             deadline = monotonic() + 30
             snapshot = None
             while monotonic() < deadline:
-                rows = records()
+                rows = initial_search_rows(rest, filters, node_id) if snapshot is None else records()
                 if rows or snapshot is not None:
                     row = live_search_row(rows, call)
                     check_search_identity(

@@ -22,6 +22,7 @@ import requests
 from common.common_type import CaseLabel
 from common.running_requests import (
     DIM,
+    DQL_TIMEOUT,
     INDEXED_BM25_ROWS,
     INDEXED_IVF_NLIST,
     INDEXED_ROWS,
@@ -47,6 +48,7 @@ from common.running_requests import (
     assert_search_response_shape,
     assert_struct_query_rows,
     cached_dataset,
+    check_registration_progress,
     check_task_owners,
     checked_live_requests,
     cleanup_on_exit,
@@ -63,6 +65,7 @@ from common.running_requests import (
     prepare_running_request_external_collection,
     prepare_running_request_schema_collection,
     prepare_running_request_struct_collection,
+    registration_race,
     require_in_flight,
     rest_auth_headers,
     rest_int64_decoder,
@@ -184,6 +187,21 @@ class RpcPool(ThreadPoolExecutor):
         call = super().submit(fn, *args, **kwargs)
         call.add_done_callback(self._observe)
         return call
+
+    def submit_dql(self, fn, /, *args, **kwargs):
+        deadline = monotonic() + DQL_TIMEOUT
+
+        def invoke():
+            result = fn(*args, **kwargs)
+            # A result may already be available when the final List returns.
+            # Check delivery here so that result(0) cannot accept a late success.
+            if monotonic() > deadline:
+                if isinstance(result, dict):
+                    assert_rest_code(result)
+                raise TimeoutError("DQL response arrived after its deadline")
+            return result
+
+        return self.submit(invoke), deadline
 
     def _observe(self, call):
         if call.cancelled():
@@ -538,6 +556,28 @@ def assert_management_progress(previous, current):
         assert current["state"] == "Running" and current["queuedMs"] == previous["queuedMs"], current
 
 
+def initial_dql_rows(read, *, rest=False):
+    """Retain the first identity if a single DQL completes during registration confirmation."""
+    rows = read(initial_list=True)
+    if not rows:
+        return rows, False
+    (first,) = rows
+    elapsed = first["elapsedMs"] if rest else first.elapsed_ms
+    if elapsed >= 0:
+        return rows, False
+    owner = first["proxy"] if rest else first.proxy_id
+    confirmed = read(expected_owners={owner})
+    if not confirmed:
+        # Only the caller can validate the original result before another attempt.
+        return rows, True
+    (current,) = confirmed
+    if rest:
+        assert_management_progress(first, current)
+    else:
+        assert_request_continuity(first, current)
+    return confirmed, False
+
+
 def assert_complete_cancel_nodes(result, owners):
     # An unreachable Proxy makes unmatched IDs undetermined, even if the known owners answered.
     nodes = result.node_results
@@ -559,12 +599,10 @@ class TestRunningRequestsLifecycle:
         filters = {"collection_name": collection, "db_name": database}
         trace_id = uuid4().hex
 
-        def records():
-            rpc_start = monotonic()
-            result = operator.list_running_requests(timeout=10, **filters)
-            rows = validate_management_records(result, rpc_start, expected_owners={node_id})
-            assert len(result.node_results) == 1, result
-            return rows
+        def records(*, observing=None):
+            return management_records(
+                operator, expected_owners={node_id}, single_node=True, observing=observing, **filters
+            )
 
         expr = f"id >= -{int(uuid4().hex[:7], 16)}"
         reason = f"single-proxy-{uuid4().hex}"
@@ -589,7 +627,7 @@ class TestRunningRequestsLifecycle:
             call = pool.submit(search, vectors[:CANCEL_SEARCH_NQ], client_request_id=trace_id)
             deadline = monotonic() + 30
             while monotonic() < deadline:
-                matches = records()
+                matches = records(observing=())
                 if matches:
                     assert len(matches) == 1, matches
                     row = matches[0]
@@ -717,7 +755,9 @@ class TestRunningRequestsLifecycle:
 
         caller = request_user(running_requests_endpoint, token)
         with dql_rpc_attempts(app) as attempts, RpcPool(max_workers=1) as pool:
-            call = pool.submit(search_for_management, app, collection, vectors, expr, client_request_id=trace_id)
+            call, response_deadline = pool.submit_dql(
+                search_for_management, app, collection, vectors, expr, client_request_id=trace_id
+            )
 
             def require_normal_completion(*, owner=None):
                 # The Proxy unregisters Search before the SDK finishes decoding it.
@@ -729,13 +769,16 @@ class TestRunningRequestsLifecycle:
                     owners=task_owners,
                 )
                 assert not rows, ("Search still registered", rows)
-                hits = call.result(timeout=2)
+                hits = call.result(timeout=max(0, response_deadline - monotonic()))
                 assert_completed_search(vectors, hits, path="flat", row_count=LIFECYCLE_ROWS)
                 assert attempts == {expr: 1}, attempts
 
+            def read(**options):
+                return management_records(operator, collection_name=collection, owners=task_owners, **options)
+
             deadline = monotonic() + 30
             while monotonic() < deadline:
-                matches = management_records(operator, collection_name=collection, owners=task_owners)
+                matches, disappeared = initial_dql_rows(read)
                 live = checked_live_requests(
                     matches,
                     collection,
@@ -744,13 +787,14 @@ class TestRunningRequestsLifecycle:
                     database,
                     caller,
                     {},
+                    registered_then_gone=disappeared,
                 )
                 if live:
                     target = live[expr]
                     assert_sdk_peer(running_requests_endpoint, target.client_addr)
                     assert target.request_id not in observations, target
                     record_request_attempt(request_users, target.request_id, target.user)
-                if call.done():
+                if disappeared or call.done():
                     require_normal_completion(owner=live[expr].proxy_id if live else None)
                     return False
                 if live:
@@ -900,14 +944,21 @@ class TestRunningRequestsLifecycle:
                     observation_ready = Event()
                     completed = None
 
+                    def read(**options):
+                        return management_records(operator, collection_name=collection, db_name=database, **options)
+
                     def observe_completed():
                         deadline = monotonic() + 30
                         observation_ready.set()
                         while monotonic() < deadline:
-                            matches = management_records(operator, collection_name=collection, db_name=database)
+                            matches, disappeared = initial_dql_rows(read)
                             if matches:
                                 (row,) = matches
-                                assert_live_request(row, expected_user=request_user(running_requests_endpoint, token))
+                                assert_live_request(
+                                    row,
+                                    expected_user=request_user(running_requests_endpoint, token),
+                                    background=disappeared,
+                                )
                                 assert_sdk_peer(running_requests_endpoint, row.client_addr)
                                 assert row.db_name == database and row.collection_name == collection, row
                                 assert (row.type, row.expr, row.trace_id) == (
@@ -916,6 +967,9 @@ class TestRunningRequestsLifecycle:
                                     completed_trace,
                                 ), row
                                 assert (row.nq, row.topk) == (len(completed_vectors), TOPK), row
+                                if disappeared and (completed is None or not completed.done()):
+                                    # A later successful result cannot rule out a transient List omission.
+                                    assert not read(expected_owners={row.proxy_id}), "Completed probe still registered"
                                 return row
                             if completed is not None and completed.done():
                                 completed.result()
@@ -1177,12 +1231,20 @@ class TestRunningRequestsLifecycle:
                     observed_owners = set()
                     observed_live = False
                     attempt_request_id = None
+
+                    def read(**options):
+                        return management_records(operator, collection_name=collection, owners=task_owners, **options)
+
                     observation_deadline = monotonic() + deadline_seconds
                     while monotonic() < observation_deadline and not search.done():
-                        matches = management_records(operator, collection_name=collection, owners=task_owners)
+                        matches, disappeared = initial_dql_rows(read) if attempt_request_id is None else (read(), False)
                         if matches:
                             (row,) = matches
-                            assert_live_request(row, expected_user=request_user(running_requests_endpoint, token))
+                            assert_live_request(
+                                row,
+                                expected_user=request_user(running_requests_endpoint, token),
+                                background=disappeared,
+                            )
                             assert_sdk_peer(running_requests_endpoint, row.client_addr)
                             assert (row.type, row.expr, row.collection_name, row.db_name) == (
                                 "Search",
@@ -1198,6 +1260,10 @@ class TestRunningRequestsLifecycle:
                                 assert row.request_id == attempt_request_id, (row, attempt_request_id)
                                 assert row.user == request_users[attempt_request_id], row
                             observed_owners.add(row.proxy_id)
+                            if disappeared:
+                                if not search.done():
+                                    assert not read(expected_owners=observed_owners), "Search still registered"
+                                break
                             if not calls[0].done():
                                 observed_live = True
                                 break
@@ -1346,7 +1412,7 @@ class TestRunningRequestsLifecycle:
                 try:
                     async with asyncio.timeout(30):
                         while True:
-                            rows = await records()
+                            rows = await records(observing=())
                             if search.done():
                                 await search
                                 pytest.fail("Search finished before asyncio cancellation")
@@ -1396,7 +1462,44 @@ def assert_rest_canceled(outcome, reason):
     assert_rest_code(outcome, 3002, reason=reason)
 
 
-def checked_rest_management_data(body, action, started, *, expected_user, expected_owners=(), task_owners=None):
+def read_rest_management(uri, action, payload, headers, *, observing=None, max_targets=1, initial_list=False, **checks):
+    observe = action == "list" and observing is not None
+    previous = None
+    while True:
+        started = monotonic()
+        response = post_running_requests_rest(
+            uri, f"requests/running/{action}", json=payload, headers=headers, timeout=10
+        )
+        window_ms = (monotonic() - started) * 1000 if observe or (initial_list and action == "list") else 0
+        response.raise_for_status()
+        data = checked_rest_management_data(
+            response.json(),
+            action,
+            started,
+            window_ms=window_ms,
+            expect_int64=headers.get("Accept-Type-Allow-Int64") == "true",
+            **checks,
+        )
+        if not observe:
+            return data
+        rows = data["requests"]
+        raced = any(row["elapsedMs"] < 0 for row in rows)
+        if previous is None and not raced:
+            return data
+        # Every previously observed ID must survive, including when another ID races on this read.
+        if previous is None:
+            previous = {row["requestId"]: row for row in observing}
+        current = {row["requestId"]: row for row in rows}
+        assert len(rows) <= max_targets, rows
+        assert_poll_progress(previous, current, assert_rest_request_progress)
+        if not raced:
+            return data
+        previous = current
+
+
+def checked_rest_management_data(
+    body, action, started, *, expected_user, expected_owners=(), task_owners=None, window_ms=0, expect_int64=False
+):
     """Check raw REST snapshots before interpreting an empty or filtered result."""
     assert_rest_code(body)
     data = body["data"]
@@ -1412,7 +1515,7 @@ def checked_rest_management_data(body, action, started, *, expected_user, expect
     assert set(expected_owners) <= node_ids, data
     rows = data["requests" if action == "list" else "canceled"]
     assert isinstance(rows, list), data
-    decode_task = rest_int64_decoder()
+    decode_task = sdk_int64 if expect_int64 else rest_int64_decoder()
     seen = set()
     proxy_starts = {}
     if task_owners is None:
@@ -1430,7 +1533,8 @@ def checked_rest_management_data(body, action, started, *, expected_user, expect
         elif expected_user is not None:
             assert row["user"] == expected_user, (row["user"], expected_user)
         assert row["cancellable"] is True and row["state"] in {"Queued", "Running", "Canceling"}, row
-        for field in ("nq", "topk", "queuedMs", "elapsedMs"):
+        assert type(row["elapsedMs"]) is int and row["elapsedMs"] >= -window_ms, row
+        for field in ("nq", "topk", "queuedMs"):
             assert type(row[field]) is int and row[field] >= 0, (field, row)
         assert type(row["startTimeMs"]) is int and 10**12 <= row["startTimeMs"] < 10**13, row
         assert_queue_time(row["queuedMs"], row["elapsedMs"], started)
@@ -1447,17 +1551,33 @@ def checked_rest_management_data(body, action, started, *, expected_user, expect
 
 
 def rest_management_call(
-    uri, token, action, *, expected_user, collection="", ids=(), reason="", db="", task_owners=None
+    uri,
+    token,
+    action,
+    *,
+    expected_user,
+    collection="",
+    ids=(),
+    reason="",
+    db="",
+    task_owners=None,
+    observing=None,
+    initial_list=False,
 ):
     headers = {"Accept-Type-Allow-Int64": "true", **rest_auth_headers(token)}
     payload = {"collectionName": collection} if action == "list" else {"requestIds": list(ids), "reason": reason}
     if action == "list" and db:
         payload["dbName"] = db
-    started = monotonic()
-    response = post_running_requests_rest(uri, f"requests/running/{action}", json=payload, headers=headers, timeout=10)
-    response.raise_for_status()
-    data = checked_rest_management_data(
-        response.json(), action, started, expected_user=expected_user, task_owners=task_owners
+
+    data = read_rest_management(
+        uri,
+        action,
+        payload,
+        headers,
+        expected_user=expected_user,
+        task_owners=task_owners,
+        observing=observing,
+        initial_list=initial_list,
     )
     rows = []
     for row in data["requests" if action == "list" else "canceled"]:
@@ -1465,7 +1585,6 @@ def rest_management_call(
             assert not collection or row["collectionName"] == collection, row
             assert not db or row["dbName"] == db, row
         assert row["type"] in {"Search", "HybridSearch", "Query"}, row
-        assert all(type(task) is int for task in row["taskIds"]), row
         rows.append(
             dict(
                 id=row["requestId"],
@@ -1496,13 +1615,26 @@ def rest_management_call(
     )
 
 
-def rest_management_records(uri, token, collection, database, *, expected_user, expected_owners=(), task_owners=None):
+def rest_management_records(
+    uri,
+    token,
+    collection,
+    database,
+    *,
+    expected_user,
+    expected_owners=(),
+    task_owners=None,
+    observing=None,
+    initial_list=False,
+):
     result = rest_management_call(
         uri,
         token,
         "list",
         collection=collection,
         db=database,
+        observing=observing,
+        initial_list=initial_list,
         expected_user=expected_user,
         task_owners=task_owners,
     )
@@ -1527,7 +1659,7 @@ def assert_rest_request_progress(row, snapshot):
     ):
         assert snapshot[field] == row[field], (field, row, snapshot)
     assert row["state"] in {"Queued", "Running"} and snapshot["state"] in {"Queued", "Running"}, snapshot
-    assert snapshot["elapsedMs"] >= row["elapsedMs"], (row, snapshot)
+    assert snapshot["elapsedMs"] >= max(0, row["elapsedMs"]), (row, snapshot)
     assert set(map(int, row["taskIds"])) <= set(map(int, snapshot["taskIds"])), (row, snapshot)
     if row["state"] == "Running":
         assert snapshot["state"] == "Running" and snapshot["queuedMs"] == row["queuedMs"], (row, snapshot)
@@ -1551,21 +1683,16 @@ class TestRunningRequestsDatabaseScope:
 
         task_owners = {}
 
-        def records(payload, *, header_db=None, expected_owners=()):
-            started = monotonic()
+        def records(payload, *, header_db=None, expected_owners=(), observing=None):
             request_headers = {**headers, **({"DB-Name": header_db} if header_db else {})}
-            response = post_running_requests_rest(
+
+            result = read_rest_management(
                 uri,
-                "requests/running/list",
-                headers=request_headers,
-                json={"collectionName": collection, **payload},
-                timeout=10,
-            )
-            response.raise_for_status()
-            result = checked_rest_management_data(
-                response.json(),
                 "list",
-                started,
+                {"collectionName": collection, **payload},
+                request_headers,
+                observing=observing,
+                max_targets=len(traces),
                 expected_owners=expected_owners,
                 expected_user=request_user(uri, token),
                 task_owners=task_owners,
@@ -1654,7 +1781,7 @@ class TestRunningRequestsDatabaseScope:
                     deadline = monotonic() + 30
                     latest = {}
                     while monotonic() < deadline:
-                        rows = records({})
+                        rows = records({}, observing=latest.values())
                         for row in rows:
                             assert row["type"] == "Search" and row["collectionName"] == collection, row
                             assert_sdk_peer(uri, row["clientAddr"])
@@ -1915,7 +2042,9 @@ class TestRunningRequestsDQL:
                     deadline = monotonic() + 30
                     observation_ready.set()
                     while monotonic() < deadline:
-                        rows = management_records(operator, collection_name=collection)
+                        rows = management_records(
+                            operator, collection_name=collection, observing=live.values(), max_targets=len(expected)
+                        )
                         require_in_flight(
                             f"{request_type} completed before List captured all expected requests", *calls.values()
                         )
@@ -2064,17 +2193,9 @@ class TestRunningRequestsExternalCollection:
         headers = rest_auth_headers(token)
 
         def post(action, payload):
-            started = monotonic()
-            reply = post_running_requests_rest(
-                running_requests_endpoint,
-                f"requests/running/{action}",
-                headers=headers,
-                json=payload,
-                timeout=10,
+            return read_rest_management(
+                running_requests_endpoint, action, payload, headers, observing=(), expected_user=expected_user
             )
-            reply.raise_for_status()
-            body = reply.json()
-            return checked_rest_management_data(body, action, started, expected_user=expected_user)
 
         # REST management still uses the SDK for external Search.
         rest_query = transport == "rest" and kind == "Query"
@@ -2491,7 +2612,7 @@ class TestRunningRequestsIndexes:
                     "limit": TOPK,
                     "searchParams": {"params": {"nprobe": nlist} if nlist else {}},
                 },
-                timeout=90,
+                timeout=DQL_TIMEOUT,
             )
             response.raise_for_status()
             return response.json()
@@ -2503,10 +2624,10 @@ class TestRunningRequestsIndexes:
         def try_cancel(pool, attempts):
             trace_id = uuid4().hex
             reason = f"rest-indexed-cancel-{uuid4().hex}"
-            call = (
-                pool.submit(rest_search, vectors, trace_id=trace_id)
+            call, response_deadline = (
+                pool.submit_dql(rest_search, vectors, trace_id=trace_id)
                 if query_transport == "rest"
-                else pool.submit(search, app, vectors, filter_expr=expr, client_request_id=trace_id)
+                else pool.submit_dql(search, app, vectors, filter_expr=expr, client_request_id=trace_id)
             )
 
             def assert_removed(owners):
@@ -2522,7 +2643,7 @@ class TestRunningRequestsIndexes:
                 assert not remaining, remaining
 
             def require_normal_completion():
-                outcome = call.result(timeout=2)
+                outcome = call.result(timeout=max(0, response_deadline - monotonic()))
                 if query_transport == "rest":
                     assert_rest_code(outcome)
                     topks = outcome["topks"]
@@ -2534,12 +2655,16 @@ class TestRunningRequestsIndexes:
                     assert len(outcome) == len(vectors)
                 assert_completed_indexed_search(path, vectors, outcome, query_transport)
 
+            def read(**options):
+                return rest_management_records(
+                    uri, token, collection, database, expected_user=expected_user, task_owners=task_owners, **options
+                )
+
             rows = []
+            disappeared = False
             deadline = monotonic() + 30
             while monotonic() < deadline:
-                rows = rest_management_records(
-                    uri, token, collection, database, expected_user=expected_user, task_owners=task_owners
-                )
+                rows, disappeared = initial_dql_rows(read, rest=True)
                 if rows:
                     assert len(rows) == 1, rows
                     if query_transport == "python":
@@ -2556,9 +2681,9 @@ class TestRunningRequestsIndexes:
                     break
                 sleep(0.02)
 
-            if call.done():
-                require_normal_completion()
+            if disappeared or call.done():
                 assert_removed({owning_proxy_id} if rows else set())
+                require_normal_completion()
                 return False
             assert rows, "REST List did not capture indexed Search"
             canceled = rest_management_call(
@@ -2882,7 +3007,7 @@ class TestRunningRequestsIterators:
                         limit=3 * batch_size,
                         filter=expr,
                         search_params={"metric_type": "L2"},
-                        timeout=90,
+                        timeout=DQL_TIMEOUT,
                     )
                 return client.query_iterator(
                     collection,
@@ -2891,7 +3016,7 @@ class TestRunningRequestsIterators:
                     limit=3 * batch_size,
                     filter=expr,
                     output_fields=["id", "vector"],
-                    timeout=90,
+                    timeout=DQL_TIMEOUT,
                 )
 
             def iterator(stack, client):
@@ -2927,7 +3052,7 @@ class TestRunningRequestsIterators:
             missed_reasons = []
 
             def cancel_page(target, trace_id, target_page, attempts, pool):
-                def records(owners=()):
+                def records(expected_owners=(), *, initial_list=False):
                     if transport == "rest":
                         return rest_management_records(
                             running_requests_endpoint,
@@ -2935,22 +3060,24 @@ class TestRunningRequestsIterators:
                             collection,
                             database,
                             expected_user=expected_user,
-                            expected_owners=owners,
+                            expected_owners=expected_owners,
                             task_owners=task_owners,
+                            initial_list=initial_list,
                         )
                     return management_records(
                         operator,
                         collection_name=collection,
                         db_name=database,
-                        expected_owners=owners,
+                        expected_owners=expected_owners,
                         owners=task_owners,
+                        initial_list=initial_list,
                     )
 
-                call = pool.submit(target.next)
+                call, response_deadline = pool.submit_dql(target.next)
                 deadline = monotonic() + 30
                 owner = None
                 while monotonic() < deadline:
-                    rows = records()
+                    rows, disappeared = initial_dql_rows(records, rest=transport == "rest")
                     if rows:
                         (row,) = rows
                         if transport == "rest":
@@ -2968,6 +3095,7 @@ class TestRunningRequestsIterators:
                                 database,
                                 expected_user,
                                 {},
+                                registered_then_gone=disappeared,
                             )
                             owner, request_id, user = row.proxy_id, row.request_id, row.user
                             assert_sdk_peer(running_requests_endpoint, row.client_addr)
@@ -2982,7 +3110,7 @@ class TestRunningRequestsIterators:
                 def completed_page():
                     # A missing live ID is a failure even if the response arrives shortly afterwards.
                     assert not records({owner} if owner is not None else ()), "Iterator page still registered"
-                    page = call.result(timeout=2)
+                    page = call.result(timeout=max(0, response_deadline - monotonic()))
                     ids = iterator_page_ids(page, kind, batch_size, row_count)
                     if kind == "Search":
                         assert_search_iterator_page(page, ids, baseline_first, batch_size, oracle)
@@ -2994,7 +3122,7 @@ class TestRunningRequestsIterators:
                     call.result()
                 assert attempts == {expr: 1}, attempts
                 assert target_page["collection_id"] == first_page["collection_id"]
-                if call.done():
+                if disappeared or call.done():
                     return completed_page()
                 assert owner is not None
                 reason = f"iterator-batch-{trace_id}"
@@ -3150,9 +3278,9 @@ class TestRunningRequestsSchema:
             return response.json()
 
         def manage(action, payload):
-            started = monotonic()
-            body = post(f"requests/running/{action}", payload)
-            return checked_rest_management_data(body, action, started, expected_user=expected_user)
+            return read_rest_management(
+                running_requests_endpoint, action, payload, headers, observing=(), expected_user=expected_user
+            )
 
         probe = vectors[1] if variant == "nullable" else vectors[0]
         expected_id, expected_distance = 0, 0.0
@@ -3418,11 +3546,25 @@ class TestRunningRequestsSnapshots:
                 target_before = calls.count
                 calls.last = None
 
-                async def records(*, expected_owners=()):
+                async def read_records(*, expected_owners=()):
                     rpc_start = monotonic()
                     result = await operator.list_running_requests(collection_name=collection, timeout=10)
-                    return validate_management_records(result, rpc_start, expected_owners=expected_owners)
+                    finished = monotonic()
+                    return (
+                        validate_management_records(result, rpc_start, expected_owners=expected_owners),
+                        rpc_start,
+                        finished,
+                    )
 
+                async def records(*, expected_owners=()):
+                    rows, started, finished = await read_records(expected_owners=expected_owners)
+                    if not expected_owners and registration_race(rows, started, finished):
+                        confirmed, _, _ = await read_records()
+                        check_registration_progress(rows, confirmed)
+                        return confirmed
+                    return rows
+
+                response_deadline = monotonic() + DQL_TIMEOUT
                 search = asyncio.create_task(
                     caller.search(
                         collection,
@@ -3430,7 +3572,7 @@ class TestRunningRequestsSnapshots:
                         anns_field="vector",
                         limit=TOPK,
                         search_params={"metric_type": "L2"},
-                        timeout=90,
+                        timeout=DQL_TIMEOUT,
                         client_request_id=trace_id,
                     )
                 )
@@ -3468,7 +3610,7 @@ class TestRunningRequestsSnapshots:
                     assert_running_request_owner_answer(canceled, owning_proxy_id)
                     if request_id in canceled.not_found:
                         # Let an in-transit RPC failure reach the task before teardown cancels it.
-                        await asyncio.wait({search}, timeout=2)
+                        await asyncio.wait({search}, timeout=max(0, response_deadline - monotonic()))
                         if search.done() and not search.cancelled() and search.exception() is not None:
                             search.result()
                         pytest.fail(f"Async Cancel missed the observed Search {request_id}")
@@ -3691,7 +3833,9 @@ class TestRunningRequestsStructArray:
             call = pool.submit(invoke)
             deadline = monotonic() + 30
             while monotonic() < deadline:
-                matches = rest_management_records(uri, token, collection, database, expected_user=expected_user)
+                matches = rest_management_records(
+                    uri, token, collection, database, expected_user=expected_user, observing=()
+                )
                 if matches:
                     (listed_row,) = matches
                     assert (listed_row["expr"], listed_row["kind"]) == (expr, kind), listed_row

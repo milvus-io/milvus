@@ -17,6 +17,13 @@ def _running_request_record_exists(record):
                 raise
 
 
+def pytest_runtest_logreport(report):
+    # xdist can stop consuming worker reports after the first failure.
+    collection = getattr(report, "running_request_cleanup", None)
+    if collection and report.failed and report.when == "setup" and getattr(report, "node", None) is not None:
+        report.node.config._running_request_cleanup = collection
+
+
 def pytest_sessionfinish(session):
     # Run after xdist shuts down workers but before pytest removes the
     # controller's basetemp under tmp_path_retention_policy=failed.
@@ -27,7 +34,7 @@ def pytest_sessionfinish(session):
         directory = config._tmp_path_factory._basetemp
         if directory is None or not any(
             _running_request_record_exists(directory / name)
-            for name in ("running-requests.json", "running-requests.failed")
+            for name in ("running-requests.json", "running-requests.failed", "running-requests.users")
         ):
             return
         from testcases.test_running_requests import reconcile_rest_workload

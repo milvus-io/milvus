@@ -621,8 +621,8 @@ func cancelRunningSearch(t *testing.T, ctx context.Context, mc *client.Client, c
 			select {
 			case err := <-searchErr:
 				require.NoError(t, err)
-			case <-checkCtx.Done():
-				t.Fatal("Search disappeared without a successful response")
+			case <-searchCtx.Done():
+				t.Fatal(searchCtx.Err())
 			}
 		} else {
 			select {
@@ -648,21 +648,15 @@ func cancelRunningSearch(t *testing.T, ctx context.Context, mc *client.Client, c
 	listCtx, stopList := context.WithDeadline(ctx, deadline)
 	defer stopList()
 	for running == nil && time.Now().Before(deadline) {
-		if finishedNormally(false) {
+		if (len(previous) == 0 || previous[0].Elapsed >= 0) && finishedNormally(false) {
 			return nil
 		}
-		listStart := time.Now()
-		list, err := mc.ListRunningRequests(listCtx, client.NewListRunningRequestsOption().WithCollectionName(collection))
-		listEnd := time.Now()
-		require.NoError(t, err)
-		requireRunningSnapshots(t, listStart, list.Requests, taskOwners)
-		requireCompleteRunningRequestNodes(t, list.NodeResults)
-		// This private collection has exactly one outstanding Search.
+		list, listStart, listEnd := readRunningTargets(t, listCtx, mc, collection, taskOwners)
 		require.LessOrEqual(t, len(list.Requests), 1)
 		for _, row := range list.Requests {
 			require.EqualValues(t, len(vectors), row.NQ)
 			require.EqualValues(t, limit, row.TopK)
-			requireLiveRequestMetadata(t, row)
+			requireLiveMetadataSince(t, row, listStart.Sub(listEnd))
 			require.Equal(t, traceID, row.TraceID)
 			require.Equal(t, "Search", row.Type)
 			require.Equal(t, runningRequestsDatabase(t), row.DBName)
@@ -675,17 +669,22 @@ func cancelRunningSearch(t *testing.T, ctx context.Context, mc *client.Client, c
 			if len(previous) == 0 {
 				seenIDs.observe(t, row, reason)
 			}
-			if row.State == "Running" {
+			if row.Elapsed >= 0 && row.State == "Running" {
 				running = row
 			}
 		}
 		if len(list.Requests) == 0 && len(previous) != 0 {
+			requireRunningRequestOwnerAnswer(t, list.NodeResults, previous[0].ProxyID)
 			finishedNormally(true)
 			return nil
 		}
 		requireSearchPollProgress(t, previous, list.Requests)
 		previous = list.Requests
 
+		// Confirm a raced registration immediately, even if it already says Running.
+		if len(previous) != 0 && previous[0].Elapsed < 0 {
+			continue
+		}
 		if running == nil {
 			time.Sleep(10 * time.Millisecond)
 		}
@@ -838,11 +837,7 @@ func assertMixedRunningSearchBatch(t *testing.T, ctx context.Context, mc *client
 	listCtx, stopList := context.WithDeadline(ctx, deadline)
 	defer stopList()
 	for time.Now().Before(deadline) {
-		listStart := time.Now()
-		listed, err := mc.ListRunningRequests(listCtx, client.NewListRunningRequestsOption().WithCollectionName(collection))
-		require.NoError(t, err)
-		requireRunningSnapshots(t, listStart, listed.Requests, taskOwners)
-		requireCompleteRunningRequestNodes(t, listed.NodeResults)
+		listed := pollRunningTargets(t, listCtx, mc, collection, taskOwners, previous, len(calls))
 		ids = ids[:0]
 		clear(targets)
 		clear(matched)
@@ -893,7 +888,7 @@ func assertMixedRunningSearchBatch(t *testing.T, ctx context.Context, mc *client
 	}
 	for _, id := range result.NotFound {
 		if target := targets[id]; target != nil {
-			reportMissedSearch(t, id, calls[target.Expr])
+			reportMissedSearch(t, ctx, id, calls[target.Expr])
 		}
 	}
 	require.ElementsMatch(t, ids, canceled)
@@ -942,13 +937,13 @@ func requirePendingSearches(t *testing.T, calls map[string]<-chan runningSearchO
 	}
 }
 
-func reportMissedSearch(t *testing.T, id string, done <-chan runningSearchOutcome) {
+func reportMissedSearch(t *testing.T, ctx context.Context, id string, done <-chan runningSearchOutcome) {
 	t.Helper()
 	select {
 	case result := <-done:
 		t.Errorf("Cancel missed Search %s, original error: %v", id, result.err)
-	case <-time.After(2 * time.Second):
-		t.Errorf("Cancel missed Search %s while the response was still pending", id)
+	case <-ctx.Done():
+		t.Errorf("Cancel missed Search %s while the response was still pending: %v", id, ctx.Err())
 	}
 }
 
@@ -1023,15 +1018,6 @@ func assertRunningSearchCancelIsolation(t *testing.T, ctx context.Context, mc *c
 	defer finishRunningDQL(t, stop, mc, collection, calls[targetExpr], calls[controlExpr])
 	close(start)
 
-	option := client.NewListRunningRequestsOption().WithCollectionName(collection)
-	list := func(ctx context.Context) *client.ListRunningRequestsResult {
-		listStart := time.Now()
-		result, err := mc.ListRunningRequests(ctx, option)
-		require.NoError(t, err)
-		requireRunningSnapshots(t, listStart, result.Requests, taskOwners)
-		requireCompleteRunningRequestNodes(t, result.NodeResults)
-		return result
-	}
 	var previous []*entity.RunningRequest
 	rows := make(map[string]*entity.RunningRequest, len(calls))
 	deadline := time.Now().Add(30 * time.Second)
@@ -1039,7 +1025,7 @@ func assertRunningSearchCancelIsolation(t *testing.T, ctx context.Context, mc *c
 	defer stopList()
 	for time.Now().Before(deadline) {
 		clear(rows)
-		listed := list(listCtx)
+		listed := pollRunningTargets(t, listCtx, mc, collection, taskOwners, previous, len(calls))
 		for _, row := range listed.Requests {
 			require.Contains(t, calls, row.Expr, "unexpected Search on the private collection")
 			require.Equal(t, runningRequestsDatabase(t), row.DBName)
@@ -1072,7 +1058,7 @@ func assertRunningSearchCancelIsolation(t *testing.T, ctx context.Context, mc *c
 	require.NoError(t, err)
 	requireRunningSnapshots(t, cancelStart, canceled.Canceled, taskOwners)
 	if slices.Contains(canceled.NotFound, listedTarget.ID) {
-		reportMissedSearch(t, listedTarget.ID, calls[targetExpr])
+		reportMissedSearch(t, ctx, listedTarget.ID, calls[targetExpr])
 	}
 	require.Len(t, canceled.Canceled, 1)
 	requireRunningRequestOwnerAnswer(t, canceled.NodeResults, listedTarget.ProxyID)
@@ -1105,7 +1091,7 @@ func assertRunningSearchCancelIsolation(t *testing.T, ctx context.Context, mc *c
 		t.Fatal(ctx.Err())
 	}
 	require.EqualValues(t, 2, counter.sent.Load()-before, "isolation must send exactly the target and control Search RPCs")
-	listed := list(ctx)
+	listed := pollRunningTargets(t, ctx, mc, collection, taskOwners, nil, 0)
 	for _, row := range rows {
 		requireRunningRequestOwnerAnswer(t, listed.NodeResults, row.ProxyID)
 	}
@@ -1441,23 +1427,29 @@ func tryCancelGoDQL(t *testing.T, ctx context.Context, operator *client.Client, 
 		defer close(finished)
 		finished <- call(callCtx)
 	}()
-	list := func(ctx context.Context) *client.ListRunningRequestsResult {
-		listStart := time.Now()
-		result, err := operator.ListRunningRequests(ctx, client.NewListRunningRequestsOption().WithCollectionName(collection))
-		require.NoError(t, err)
-		requireRunningSnapshots(t, listStart, result.Requests, taskOwners)
-		requireCompleteRunningRequestNodes(t, result.NodeResults)
-		return result
-	}
 	var row *entity.RunningRequest
 	completed := func(err error) bool {
 		t.Helper()
 		require.NoError(t, err)
-		listed := list(ctx)
+		listed := pollRunningTargets(t, ctx, operator, collection, taskOwners, nil, 0)
 		if row != nil {
 			requireRunningRequestOwnerAnswer(t, listed.NodeResults, row.ProxyID)
 		}
 		require.Empty(t, listed.Requests, "completed %s is still registered", kind)
+		return false
+	}
+	finishMissing := func() bool {
+		t.Helper()
+		// Verify removal before waiting for the in-transit result, never after it.
+		listed := pollRunningTargets(t, ctx, operator, collection, taskOwners, nil, 0)
+		requireRunningRequestOwnerAnswer(t, listed.NodeResults, row.ProxyID)
+		require.Empty(t, listed.Requests, "missed a live request")
+		select {
+		case err := <-finished:
+			require.NoError(t, err)
+		case <-callCtx.Done():
+			t.Fatal(callCtx.Err())
+		}
 		return false
 	}
 	deadline := time.Now().Add(30 * time.Second)
@@ -1469,12 +1461,13 @@ func tryCancelGoDQL(t *testing.T, ctx context.Context, operator *client.Client, 
 			return completed(err)
 		default:
 		}
-		listed := list(listCtx)
+		listed, start, end := readRunningTargets(t, listCtx, operator, collection, taskOwners)
 		records := listed.Requests
 		if len(records) > 0 {
 			require.Len(t, records, 1)
 			row = records[0]
 			requireRunningRequestOwnerAnswer(t, listed.NodeResults, row.ProxyID)
+			requireLiveMetadataSince(t, row, start.Sub(end))
 			seenIDs.observe(t, row, reason)
 			break
 		}
@@ -1486,10 +1479,19 @@ func tryCancelGoDQL(t *testing.T, ctx context.Context, operator *client.Client, 
 	require.Equal(t, collection, row.CollectionName)
 	require.Equal(t, expr, row.Expr)
 	require.Equal(t, runningRequestsDatabase(t), row.DBName)
-	requireLiveRequestMetadata(t, row)
 	require.EqualValues(t, nq, row.NQ)
 	require.EqualValues(t, topK, row.TopK)
 
+	if row.Elapsed < 0 {
+		confirmed, _, _ := readRunningTargets(t, listCtx, operator, collection, taskOwners)
+		requireRunningRequestOwnerAnswer(t, confirmed.NodeResults, row.ProxyID)
+		if len(confirmed.Requests) == 0 {
+			return finishMissing()
+		}
+		require.Len(t, confirmed.Requests, 1)
+		requireLiveRequestProgress(t, row, confirmed.Requests[0])
+		row = confirmed.Requests[0]
+	}
 	select {
 	case err := <-finished:
 		return completed(err)
@@ -1505,17 +1507,7 @@ func tryCancelGoDQL(t *testing.T, ctx context.Context, operator *client.Client, 
 		requireCompleteRunningRequestNodes(t, result.NodeResults)
 		require.Equal(t, []string{row.ID}, result.NotFound)
 		require.Empty(t, result.Undetermined)
-		// Check immediately, before waiting for a response still in transit.
-		listed := list(ctx)
-		requireRunningRequestOwnerAnswer(t, listed.NodeResults, row.ProxyID)
-		require.Empty(t, listed.Requests, "Cancel missed a live request")
-		select {
-		case err := <-finished:
-			require.NoError(t, err)
-			return false
-		case <-time.After(2 * time.Second):
-			t.Fatalf("%s disappeared without a successful response", kind)
-		}
+		return finishMissing()
 	}
 	require.Len(t, result.Canceled, 1)
 	requireLiveRequestProgress(t, row, result.Canceled[0])
@@ -1530,7 +1522,7 @@ func tryCancelGoDQL(t *testing.T, ctx context.Context, operator *client.Client, 
 	case <-time.After(60 * time.Second):
 		t.Fatalf("%s did not exit after cancellation", kind)
 	}
-	listed := list(ctx)
+	listed := pollRunningTargets(t, ctx, operator, collection, taskOwners, nil, 0)
 	requireRunningRequestOwnerAnswer(t, listed.NodeResults, row.ProxyID)
 	require.Empty(t, listed.Requests)
 	return true
@@ -3181,6 +3173,52 @@ func (owners runningTaskOwners) check(t *testing.T, row *entity.RunningRequest) 
 	}
 }
 
+// Keep each RPC window separate, including the sample that raced registration.
+func readRunningTargets(t *testing.T, ctx context.Context, mc *client.Client, collection string, owners runningTaskOwners) (*client.ListRunningRequestsResult, time.Time, time.Time) {
+	t.Helper()
+	option := client.NewListRunningRequestsOption().WithCollectionName(collection)
+	start := time.Now()
+	listed, err := mc.ListRunningRequests(ctx, option)
+	end := time.Now()
+	require.NoError(t, err)
+	requireCompleteRunningRequestNodes(t, listed.NodeResults)
+	requireRunningSnapshots(t, start, listed.Requests, owners)
+	return listed, start, end
+}
+
+// Proxy samples time before walking its registry. A request registered during
+// List can have a negative first elapsed time. Re-read it immediately, retaining
+// every observed identity. Previously seen rows must progress on every read.
+func pollRunningTargets(t *testing.T, ctx context.Context, mc *client.Client, collection string, owners runningTaskOwners, previous []*entity.RunningRequest, maxRows int) *client.ListRunningRequestsResult {
+	t.Helper()
+	for confirming := false; ; confirming = true {
+		listed, start, end := readRunningTargets(t, ctx, mc, collection, owners)
+		duration := end.Sub(start)
+		rows := listed.Requests
+		if maxRows == 0 {
+			// A completion check must see an empty List immediately.
+			return listed
+		}
+		require.LessOrEqual(t, len(rows), maxRows)
+		race := slices.ContainsFunc(rows, func(row *entity.RunningRequest) bool { return row.Elapsed < 0 })
+		if confirming || race {
+			requireSearchPollProgress(t, previous, rows)
+		}
+		if !race {
+			return listed
+		}
+		for i, row := range rows {
+			requireRunningRequestOwnerAnswer(t, listed.NodeResults, row.ProxyID)
+			requireLiveMetadataSince(t, row, -duration)
+			for _, other := range rows[:i] {
+				require.NotEqual(t, other.TraceID, row.TraceID)
+				require.NotEqual(t, other.ID, row.ID)
+			}
+		}
+		previous = rows
+	}
+}
+
 func requireRunningSnapshots(t *testing.T, started time.Time, rows []*entity.RunningRequest, owners runningTaskOwners) {
 	t.Helper()
 	proxyStarts := make(map[int64]int64)
@@ -3230,6 +3268,11 @@ func requireSearchPollProgress(t *testing.T, previous, current []*entity.Running
 
 func requireLiveRequestMetadata(t *testing.T, row *entity.RunningRequest) {
 	t.Helper()
+	requireLiveMetadataSince(t, row, 0)
+}
+
+func requireLiveMetadataSince(t *testing.T, row *entity.RunningRequest, minimumElapsed time.Duration) {
+	t.Helper()
 	// The request owner is the DQL caller, even when a privileged operator lists it.
 	cfg := hp.GetDefaultClientConfig()
 	require.NotEmpty(t, strings.TrimSpace(row.ClientAddr))
@@ -3244,7 +3287,7 @@ func requireLiveRequestMetadata(t *testing.T, row *entity.RunningRequest) {
 	startMS := row.StartTime.UnixMilli()
 	require.GreaterOrEqual(t, startMS, int64(1_000_000_000_000))
 	require.Less(t, startMS, int64(10_000_000_000_000))
-	require.GreaterOrEqual(t, row.Elapsed, time.Duration(0))
+	require.GreaterOrEqual(t, row.Elapsed, minimumElapsed)
 	require.GreaterOrEqual(t, row.Queued, time.Duration(0))
 	require.True(t, row.Cancellable)
 	require.Contains(t, []string{"Queued", "Running"}, row.State)
@@ -4008,12 +4051,7 @@ func checkRunningExpression(t *testing.T, ctx context.Context, mc *client.Client
 			t.Fatalf("search ended before expression was observed: %v", err)
 		default:
 		}
-		listStart := time.Now()
-		result, err := mc.ListRunningRequests(listCtx, option)
-		require.NoError(t, err)
-		requireRunningSnapshots(t, listStart, result.Requests, nil)
-		requireCompleteRunningRequestNodes(t, result.NodeResults)
-		require.LessOrEqual(t, len(result.Requests), 1)
+		result := pollRunningTargets(t, listCtx, mc, collection, nil, nil, 1)
 		for _, row := range result.Requests {
 			require.Equal(t, traceID, row.TraceID)
 			require.Equal(t, collection, row.CollectionName)
@@ -4045,7 +4083,7 @@ func checkRunningExpression(t *testing.T, ctx context.Context, mc *client.Client
 	requireRunningSnapshots(t, cancelStart, canceled.Canceled, nil)
 	requireRunningRequestOwnerAnswer(t, canceled.NodeResults, proxyID)
 	if slices.Contains(canceled.NotFound, id) {
-		reportMissedSearch(t, id, done)
+		reportMissedSearch(t, ctx, id, done)
 	}
 	require.Len(t, canceled.Canceled, 1)
 	require.Empty(t, canceled.NotFound)

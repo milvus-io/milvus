@@ -1,5 +1,6 @@
 """Fixtures and checks for running-request E2E tests."""
 
+import errno
 import json
 import os
 import re
@@ -37,6 +38,7 @@ from urllib3.util.ssl_match_hostname import CertificateError
 from utils.util_log import test_log
 
 DIM = 128
+DQL_TIMEOUT = 90
 ROWS = 100_000
 INDEXED_IVF_NLIST = 64
 INDEXED_ROWS = 60_000
@@ -177,11 +179,14 @@ class CleanupFailures:
     attempt_failures = pytest.StashKey[dict[str, int]]()
     teardown_failures = ContextVar("running_request_teardown_failures", default=None)
 
+    def __init__(self, config=None):
+        self.config = config
+
     @classmethod
     def begin_item(cls, request):
         plugins = request.config.pluginmanager
         if not plugins.hasplugin("running-requests-cleanup"):
-            plugins.register(cls(), "running-requests-cleanup")
+            plugins.register(cls(request.config), "running-requests-cleanup")
         # Class and module fixtures can fail before the function-scoped workload slot.
         # Their request.node is the shared parent, so keep the baseline on the triggering item.
         return request._pyfuncitem.stash.setdefault(cls.before_item, cls.pending.copy())
@@ -328,10 +333,31 @@ class CleanupFailures:
             summary += f" at {' > '.join(reversed(locations))}"
         failures.setdefault(summary, attempt)
 
+    def persist_failure(self, report, details):
+        if not hasattr(self.config, "workerinput"):
+            return
+        # Save only sanitized resource summaries, never the pytest traceback or RPC payload.
+        name = f"running-requests-cleanup-{uuid4().hex}.txt"
+        for attempt in range(2):
+            try:
+                directory = self.config._tmp_path_factory.getbasetemp().parent
+                record = directory / name
+                temporary = record.with_suffix(".tmp")
+                temporary.write_text("\n".join(details), encoding="utf-8")
+                temporary.replace(record)
+                report.running_request_cleanup_receipt = name
+                return
+            except OSError as error:
+                if attempt or error.errno != errno.EIO:
+                    test_log.warning("Cannot persist cleanup failure: %s", type(error).__name__)
+                    return
+
+    @pytest.hookimpl(tryfirst=True)
     def pytest_runtest_logreport(self, report):
         # A rerun report is not a final verdict. Keep the reason until pytest
         # actually reports it, including when teardown becomes a setup failure.
         if report.failed and self.pending:
+            previous = self.reported.copy()
             message = report.longreprtext
             self.reported.update(name for name, detail in self.stopped.items() if detail in message)
             for name in self.cleanup_statuses:
@@ -340,6 +366,9 @@ class CleanupFailures:
                     "Cannot rerun with unresolved resources:" in message and repr(detail) in message
                 ):
                     self.reported.add(name)
+            newly_reported = self.reported - previous
+            if newly_reported:
+                self.persist_failure(report, self.describe(newly_reported))
 
     def pytest_sessionfinish(self, session):
         # A retry may fail before the function fixture can restore parent finalizers.
@@ -362,14 +391,14 @@ class CleanupFailures:
             return
         if session.exitstatus == pytest.ExitCode.OK:
             session.exitstatus = pytest.ExitCode.TESTS_FAILED
-        session.config.hook.pytest_collectreport(
-            report=pytest.CollectReport(
-                nodeid="Running-request resource cleanup",
-                outcome="failed",
-                result=None,
-                longrepr="\n".join(errors),
-            )
+        report = pytest.CollectReport(
+            nodeid="Running-request resource cleanup",
+            outcome="failed",
+            result=None,
+            longrepr="\n".join(errors),
         )
+        self.persist_failure(report, errors)
+        session.config.hook.pytest_collectreport(report=report)
 
 
 def track_dataset_fixture(request):
@@ -1052,7 +1081,7 @@ def management_clients(running_requests_endpoint, token):
         yield tuple(clients)
 
 
-def search_for_management(client, collection, vectors, expr, *, client_request_id=None, timeout=90):
+def search_for_management(client, collection, vectors, expr, *, client_request_id=None, timeout=DQL_TIMEOUT):
     options = {} if client_request_id is None else {"client_request_id": client_request_id}
     return client.search(
         collection,
@@ -1127,10 +1156,58 @@ def assert_sdk_snapshots(rows, started, *, previous=(), owners=None):
         check_task_owners(owners, row.proxy_id, row.request_id, row.task_ids)
 
 
-def management_records(operator, *, expected_owners=(), owners=None, **filters):
-    started = monotonic()
-    result = operator.list_running_requests(timeout=10, **filters)
-    return validate_management_records(result, started, expected_owners=expected_owners, owners=owners)
+def registration_race(rows, started, finished):
+    # A new entry can register after Proxy samples the clock but before it enumerates entries.
+    if not any(row.elapsed_ms < 0 for row in rows):
+        return False
+    for row in rows:
+        assert_live_request(row, background=True)
+        assert row.state in {"Queued", "Running"}, row
+        assert -row.elapsed_ms <= (finished - started) * 1000, row
+    return True
+
+
+def check_registration_progress(previous, rows):
+    current = {row.request_id: row for row in rows}
+    for old in previous:
+        assert old.request_id in current, ("Request disappeared during registration check", old)
+        assert_request_continuity(old, current[old.request_id])
+
+
+def management_records(
+    operator,
+    *,
+    expected_owners=(),
+    owners=None,
+    observing=None,
+    max_targets=1,
+    single_node=False,
+    initial_list=False,
+    **filters,
+):
+    def read():
+        started = monotonic()
+        result = operator.list_running_requests(timeout=10, **filters)
+        finished = monotonic()
+        rows = validate_management_records(result, started, expected_owners=expected_owners, owners=owners)
+        if single_node:
+            assert len(result.node_results) == 1, result
+        return rows, started, finished
+
+    rows, started, finished = read()
+    if initial_list:
+        registration_race(rows, started, finished)
+    elif observing is not None and registration_race(rows, started, finished):
+        check_registration_progress(observing, rows)
+        # Only a new ID can race during confirmation. Each read must retain every previous ID.
+        while True:
+            assert len(rows) <= max_targets, rows
+            previous = rows
+            rows, started, finished = read()
+            check_registration_progress(previous, rows)
+            if not registration_race(rows, started, finished):
+                break
+    return rows
 
 
 def validate_management_records(result, started, *, expected_owners=(), owners=None):
@@ -1214,12 +1291,14 @@ def assert_poll_progress(previous, current, compare):
         compare(row, current[key])
 
 
-def checked_live_requests(matches, collection, request_type, expected, db_name, expected_user, previous):
+def checked_live_requests(
+    matches, collection, request_type, expected, db_name, expected_user, previous, *, registered_then_gone=False
+):
     for row in matches:
         if db_name is not None:
             assert row.db_name == db_name, row
         assert row.collection_name == collection, (collection, row)
-        assert_live_request(row, expected_user=expected_user)
+        assert_live_request(row, expected_user=expected_user, background=registered_then_gone)
         assert row.type == request_type and row.expr in expected, row
         assert (row.trace_id, row.nq, row.topk) == expected[row.expr], row
     assert len({row.expr for row in matches}) == len(matches), matches
@@ -1262,7 +1341,9 @@ def wait_for_requests(operator, collection, calls, request_type="Search", *, exp
     live = {}
     deadline = monotonic() + 30
     while monotonic() < deadline:
-        matches = management_records(operator, collection_name=collection, db_name=db_name)
+        matches = management_records(
+            operator, collection_name=collection, db_name=db_name, observing=live.values(), max_targets=len(expected)
+        )
         # A call can finish while List is in flight, even when its snapshot still contains the row.
         require_in_flight(f"{request_type} completed before List returned all expected requests", *calls.values())
         live = checked_live_requests(matches, collection, request_type, expected, db_name, expected_user, live)
@@ -2261,7 +2342,7 @@ def prepare_indexed_search(path, setup, target, operator):
             limit=TOPK,
             filter=filter_expr,
             search_params={"metric_type": metric, "params": {"nprobe": nlist} if nlist else {}},
-            timeout=90,
+            timeout=DQL_TIMEOUT,
         )
 
     vectors = samples(nq)
