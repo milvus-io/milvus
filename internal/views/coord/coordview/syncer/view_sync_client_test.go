@@ -126,9 +126,7 @@ func (c *capturingViewSyncServiceClient) SyncQueryView(ctx context.Context, opts
 	return nil, nil
 }
 
-func (c *fakeQueryNodeViewSyncClient) RegisterQueryNodeListener(_ context.Context, listener func(int64, *qnmanager.NodeInfo)) (func(), error) {
-	for id, node := range c.nodes {
-		listener(id, node)
-	}
+func (c *fakeQueryNodeViewSyncClient) RegisterQueryNodeListener(_ context.Context, listener func(*qnmanager.NodeSnapshot)) (func(), error) {
+	listener(&qnmanager.NodeSnapshot{Nodes: c.nodes})
 	return func() {}, nil
 }

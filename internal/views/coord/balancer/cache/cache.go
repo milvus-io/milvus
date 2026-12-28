@@ -2,6 +2,7 @@ package cache
 
 import (
 	"context"
+	"maps"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -181,6 +182,9 @@ type nodeSlot struct {
 // segment work is serialized per collection, and contribution writes per node.
 // Sources invoke publication synchronously and never call back from cache to source.
 type Cache struct {
+	// Topology writers acquire nodePublishMu, node slots by ascending ID,
+	// then mu. They release all three before taking a collection lock.
+	nodePublishMu    sync.Mutex
 	mu               sync.RWMutex
 	collections      map[int64]*collectionSlot
 	scanIndex        collectionScanIndex
@@ -202,24 +206,22 @@ func New(config *api.BalanceConfig) *Cache {
 	return c
 }
 
-// NodeListener publishes committed node identity/RG facts; nil means removal.
-// Implementations serialize initial replay with all subsequent publications.
+// NodeListener receives immutable full snapshots in publication order.
+// Initial replay delivers (nil, baseline), including for an empty cluster.
+// Live transitions deliver the previously published snapshot and its successor.
 type (
-	NodeListener  func(int64, *api.NodeInfo)
+	NodeListener  func(prev, curr *api.NodeSnapshot)
 	NodePublisher interface{ RegisterNodeListener(NodeListener) func() }
 )
 
 // NewFromSources attaches replaying hooks before declaring the cache ready.
 // It is component assembly only; production owners must supply the node/RG publisher.
 //
-// Nodes replay first. A node publication reselects the targets of every
-// collection in its resource groups, so replaying nodes last repeated that
-// pass once per node; replayed first, they find no collections, and the later
-// replays select each target against the same node facts. The final state
-// does not depend on this order.
+// Replay the topology first so resident shards select targets against the
+// complete set of eligible nodes on their first publication.
 func NewFromSources(config *api.BalanceConfig, configs *loadmgr.LoadConfigStore, data api.DataViewPublisher, registry *coordview.ShardViewRegistry, nodes NodePublisher) *Cache {
 	c := New(config)
-	c.subscriptions = append(c.subscriptions, nodes.RegisterNodeListener(c.PublishNode))
+	c.subscriptions = append(c.subscriptions, nodes.RegisterNodeListener(c.PublishNodeSnapshot))
 	c.subscriptions = append(c.subscriptions, configs.RegisterLoadConfigListener(c.PublishLoadConfig))
 	c.subscriptions = append(c.subscriptions, data.RegisterDataViewListener(c.PublishDataView))
 	c.subscriptions = append(c.subscriptions, registry.RegisterPublicationListener(c.PublishShard))
@@ -722,45 +724,119 @@ func (c *Cache) replaceNodeContribution(nodeID int64, id qviews.ShardID, rows No
 	slot.value.Store(&next)
 }
 
+// PublishNode updates a single node without replacing the rest of the topology.
 func (c *Cache) PublishNode(id int64, info *api.NodeInfo) {
-	slot := c.lockNode(id)
-	next := *slot.value.Load()
-	old := next.info
-	if info == nil {
-		next.info.Alive = false
-		next.info.Stopping = false
-	} else {
-		next.info.Alive, next.info.Stopping, next.info.ResourceGroup = info.Alive, info.Stopping, info.ResourceGroup
-	}
-	if old == next.info {
-		c.finishNode(id, slot)
+	c.nodePublishMu.Lock()
+	changed := c.applyNodeUpdatesLocked([]int64{id}, func(int64) *api.NodeInfo { return info })
+	c.nodePublishMu.Unlock()
+	c.notifyNodeUpdates(changed)
+}
+
+// PublishNodeSnapshot reconciles the initial replay against existing slots.
+// On subsequent transitions, IDs absent from curr have left discovery.
+func (c *Cache) PublishNodeSnapshot(prev, curr *api.NodeSnapshot) {
+	if curr == nil {
 		return
 	}
-	key := idKey(id)
-	c.mu.Lock()
-	oldGroup := c.groupLocked(old.ResourceGroup)
-	oldGroup.nodes = oldGroup.nodes.remove(key[:])
-	c.storeGroupLocked(old.ResourceGroup, oldGroup)
-	group := c.groupLocked(next.info.ResourceGroup)
-	if next.info.Alive && !next.info.Stopping && next.info.ResourceGroup != "" {
-		group.nodes = group.nodes.set(key[:], id)
+	c.nodePublishMu.Lock()
+	ids := slices.Collect(maps.Keys(curr.Nodes))
+	if prev == nil {
+		c.mu.RLock()
+		ids = slices.AppendSeq(ids, maps.Keys(c.nodes))
+		c.mu.RUnlock()
+	} else {
+		ids = slices.AppendSeq(ids, maps.Keys(prev.Nodes))
 	}
-	c.storeGroupLocked(next.info.ResourceGroup, group)
+	slices.Sort(ids)
+	changed := c.applyNodeUpdatesLocked(slices.Compact(ids), func(id int64) *api.NodeInfo { return curr.Nodes[id] })
+	c.nodePublishMu.Unlock()
+	c.notifyNodeUpdates(changed)
+}
+
+type nodeUpdate struct {
+	slot     *nodeSlot
+	oldGroup string
+	next     *NodeEntry
+}
+
+// IDs must be sorted and unique. Pin changed slots until the entire topology
+// and its RG indexes have been committed, preserving concurrent shard accounting.
+func (c *Cache) applyNodeUpdatesLocked(ids []int64, lookup func(int64) *api.NodeInfo) []nodeUpdate {
+	var changed []nodeUpdate
+	for _, id := range ids {
+		slot := c.lockNode(id)
+		old := slot.value.Load()
+		info := old.info
+		if node := lookup(id); node == nil {
+			info.Alive = false
+			info.Stopping = false
+		} else {
+			info.Alive, info.Stopping, info.ResourceGroup = node.Alive, node.Stopping, node.ResourceGroup
+		}
+		if old.info == info {
+			c.finishNode(id, slot)
+			continue
+		}
+		next := *old
+		next.info = info
+		changed = append(changed, nodeUpdate{slot: slot, oldGroup: old.info.ResourceGroup, next: &next})
+	}
+	if len(changed) == 0 {
+		return nil
+	}
+
+	c.mu.Lock()
+	for _, update := range changed {
+		info := update.next.info
+		key := idKey(info.NodeID)
+		if update.oldGroup != "" {
+			oldGroup := c.groupLocked(update.oldGroup)
+			oldGroup.nodes = oldGroup.nodes.remove(key[:])
+			c.storeGroupLocked(update.oldGroup, oldGroup)
+		}
+		if info.Alive && !info.Stopping && info.ResourceGroup != "" {
+			group := c.groupLocked(info.ResourceGroup)
+			group.nodes = group.nodes.set(key[:], info.NodeID)
+			c.storeGroupLocked(info.ResourceGroup, group)
+		}
+		update.slot.value.Store(update.next)
+		if update.next.reclaimable() {
+			delete(c.nodes, info.NodeID)
+		}
+	}
 	c.mu.Unlock()
-	slot.value.Store(&next)
-	c.finishNode(id, slot)
-	scope := api.TriggerScope{DirtyNodes: []int64{id}, DirtyResourceGroups: []string{old.ResourceGroup}}
-	if next.info.ResourceGroup != old.ResourceGroup {
-		scope.DirtyResourceGroups = append(scope.DirtyResourceGroups, next.info.ResourceGroup)
+	for _, update := range changed {
+		update.slot.mu.Unlock()
+	}
+	return changed
+}
+
+func (c *Cache) notifyNodeUpdates(changed []nodeUpdate) {
+	if len(changed) == 0 {
+		return
 	}
 	c.mu.RLock()
 	notify, async := c.notify, c.asyncNodeTargets
 	c.mu.RUnlock()
-	if !async {
-		// Standalone readers and initial replay have no discovery producer.
-		for shard := range next.RangeShards {
-			c.RefreshShardTarget(shard)
+
+	scope := api.TriggerScope{DirtyNodes: make([]int64, 0, len(changed))}
+	groups := make(map[string]struct{})
+	shards := make(map[qviews.ShardID]struct{})
+	for _, update := range changed {
+		info := update.next.info
+		scope.DirtyNodes = append(scope.DirtyNodes, info.NodeID)
+		groups[update.oldGroup] = struct{}{}
+		groups[info.ResourceGroup] = struct{}{}
+		if !async {
+			for shard := range update.next.RangeShards {
+				shards[shard] = struct{}{}
+			}
 		}
+	}
+	delete(groups, "")
+	scope.DirtyResourceGroups = slices.Sorted(maps.Keys(groups))
+	for shard := range shards {
+		c.RefreshShardTarget(shard)
 	}
 	if notify != nil {
 		notify(scope)
@@ -824,9 +900,12 @@ func (c *Cache) lockNode(id int64) *nodeSlot {
 	}
 }
 
+func (n *NodeEntry) reclaimable() bool {
+	return !n.info.Alive && n.contributions.len() == 0 && n.targets.len() == 0
+}
+
 func (c *Cache) finishNode(id int64, slot *nodeSlot) {
-	entry := slot.value.Load()
-	if !entry.info.Alive && entry.contributions.len() == 0 && entry.targets.len() == 0 {
+	if slot.value.Load().reclaimable() {
 		c.mu.Lock()
 		delete(c.nodes, id)
 		c.mu.Unlock()

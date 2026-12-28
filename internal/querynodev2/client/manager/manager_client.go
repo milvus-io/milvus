@@ -28,7 +28,7 @@ import (
 type ManagerClient interface {
 	// RegisterQueryNodeListener waits for discovery, then atomically replays and subscribes.
 	// Callbacks must not re-enter the client or perform I/O.
-	RegisterQueryNodeListener(context.Context, func(int64, *NodeInfo)) (func(), error)
+	RegisterQueryNodeListener(context.Context, func(*NodeSnapshot)) (func(), error)
 
 	// RegisterNodeChangedNotifier registers a callback for QueryNode membership changes.
 	// The notifier must be non-blocking.
@@ -50,7 +50,16 @@ type NodeInfo struct {
 	ServerID     int64
 	Address      string
 	Stopping     bool
+	HostName     string
+	Version      string
 	ServerLabels map[string]string
+}
+
+// NodeSnapshot is a full discovery revision. Subscribers must not mutate
+// Nodes, its entries or their ServerLabels.
+type NodeSnapshot struct {
+	Version typeutil.Version
+	Nodes   map[int64]*NodeInfo
 }
 
 // NewManagerClient creates a new QueryNode manager client using etcd session discovery.

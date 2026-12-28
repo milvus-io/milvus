@@ -170,17 +170,17 @@ func TestPreparationPriorityUpViewHealthAndAutoLoad(t *testing.T) {
 }
 
 type priorityTestNodeSources struct {
-	onNode  func(int64, *qnmanager.NodeInfo)
-	onGroup func(string, []int64)
+	onNodes  func(*qnmanager.NodeSnapshot)
+	onGroups func(map[string][]int64)
 }
 
-func (s *priorityTestNodeSources) RegisterQueryNodeListener(_ context.Context, listener func(int64, *qnmanager.NodeInfo)) (func(), error) {
-	s.onNode = listener
+func (s *priorityTestNodeSources) RegisterQueryNodeListener(_ context.Context, listener func(*qnmanager.NodeSnapshot)) (func(), error) {
+	s.onNodes = listener
 	return func() {}, nil
 }
 
-func (s *priorityTestNodeSources) RegisterResourceGroupListener(listener func(string, []int64)) func() {
-	s.onGroup = listener
+func (s *priorityTestNodeSources) RegisterResourceGroupListener(listener func(map[string][]int64)) func() {
+	s.onGroups = listener
 	return func() {}
 }
 
@@ -193,22 +193,22 @@ func TestPreparationPriorityForWorkerDeparture(t *testing.T) {
 		{
 			name: "resource group removal with a live session",
 			depart: func(s *priorityTestNodeSources, _ *nodeview.QueryNodePublisher) {
-				s.onGroup("rg1", []int64{2})
+				s.onGroups(map[string][]int64{"rg1": {2}})
 			},
 			priority: 4,
 		},
 		{
 			name: "graceful shutdown",
 			depart: func(s *priorityTestNodeSources, _ *nodeview.QueryNodePublisher) {
-				s.onNode(1, &qnmanager.NodeInfo{ServerID: 1, Stopping: true})
-				s.onGroup("rg1", []int64{2})
+				s.onNodes(&qnmanager.NodeSnapshot{Nodes: map[int64]*qnmanager.NodeInfo{1: {ServerID: 1, Stopping: true}, 2: {ServerID: 2}}})
+				s.onGroups(map[string][]int64{"rg1": {2}})
 			},
 			priority: 4,
 		},
 		{
 			name: "resolver detects session loss before the group update",
 			depart: func(s *priorityTestNodeSources, _ *nodeview.QueryNodePublisher) {
-				s.onNode(1, nil)
+				s.onNodes(&qnmanager.NodeSnapshot{Nodes: map[int64]*qnmanager.NodeInfo{2: {ServerID: 2}}})
 			},
 			priority: 20,
 		},
@@ -216,9 +216,9 @@ func TestPreparationPriorityForWorkerDeparture(t *testing.T) {
 			name: "QueryCoord detects session loss before the resolver",
 			depart: func(s *priorityTestNodeSources, p *nodeview.QueryNodePublisher) {
 				p.PublishNodeDown(1)
-				s.onGroup("rg1", []int64{2})
-				s.onNode(1, &qnmanager.NodeInfo{ServerID: 1, ServerLabels: map[string]string{sessionutil.LabelResourceGroup: "rg1"}})
-				s.onGroup("rg1", []int64{1, 2})
+				s.onGroups(map[string][]int64{"rg1": {2}})
+				s.onNodes(&qnmanager.NodeSnapshot{Nodes: map[int64]*qnmanager.NodeInfo{1: {ServerID: 1, ServerLabels: map[string]string{sessionutil.LabelResourceGroup: "rg1"}}, 2: {ServerID: 2}}})
+				s.onGroups(map[string][]int64{"rg1": {1, 2}})
 			},
 			priority: 20,
 		},
@@ -233,11 +233,11 @@ func TestPreparationPriorityForWorkerDeparture(t *testing.T) {
 			publisher, err := nodeview.NewQueryNodePublisher(t.Context(), sources, sources)
 			require.NoError(t, err)
 			t.Cleanup(publisher.Close)
-			t.Cleanup(publisher.RegisterNodeListener(cache.PublishNode))
-			sources.onGroup("rg1", []int64{1, 2})
-			sources.onNode(1, &qnmanager.NodeInfo{ServerID: 1})
+			t.Cleanup(publisher.RegisterNodeListener(cache.PublishNodeSnapshot))
+			sources.onGroups(map[string][]int64{"rg1": {1, 2}})
+			sources.onNodes(&qnmanager.NodeSnapshot{Nodes: map[int64]*qnmanager.NodeInfo{1: {ServerID: 1}}})
 			require.Equal(t, []int64{1}, newPlanningContext(cache).CandidateNodes("rg1"))
-			sources.onNode(2, &qnmanager.NodeInfo{ServerID: 2})
+			sources.onNodes(&qnmanager.NodeSnapshot{Nodes: map[int64]*qnmanager.NodeInfo{1: {ServerID: 1}, 2: {ServerID: 2}}})
 			tc.depart(sources, publisher)
 			require.Nil(t, cache.GetResourceGroup(""))
 

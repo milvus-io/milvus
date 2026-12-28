@@ -1292,11 +1292,11 @@ func TestQueryViewPublishesWorkerDownBeforeResourceGroupRemoval(t *testing.T) {
 				}}, nil)
 				require.NoError(t, rm.Recover(ctx))
 			}
-			var onNode func(int64, *qnmanager.NodeInfo)
+			var onNodes func(*qnmanager.NodeSnapshot)
 			replay := mockey.Mock((*fakeRuntimeQueryNodeClient).RegisterQueryNodeListener).To(
-				func(_ *fakeRuntimeQueryNodeClient, _ context.Context, listener func(int64, *qnmanager.NodeInfo)) (func(), error) {
-					onNode = listener
-					listener(10, &qnmanager.NodeInfo{ServerID: 10})
+				func(_ *fakeRuntimeQueryNodeClient, _ context.Context, listener func(*qnmanager.NodeSnapshot)) (func(), error) {
+					onNodes = listener
+					listener(&qnmanager.NodeSnapshot{Nodes: map[int64]*qnmanager.NodeInfo{10: {ServerID: 10}}})
 					return func() {}, nil
 				},
 			).Build()
@@ -1305,8 +1305,8 @@ func TestQueryViewPublishesWorkerDownBeforeResourceGroupRemoval(t *testing.T) {
 			require.NoError(t, err)
 			t.Cleanup(publisher.Close)
 			server.qviewsRuntime = &qviewsRuntime{nodePublisher: publisher}
-			live := make(map[int64]*api.NodeInfo)
-			t.Cleanup(publisher.RegisterNodeListener(func(id int64, info *api.NodeInfo) { live[id] = info }))
+			var live map[int64]*api.NodeInfo
+			t.Cleanup(publisher.RegisterNodeListener(func(_, curr *api.NodeSnapshot) { live = curr.Nodes }))
 			if !tc.coldStart {
 				server.handleSessionEvent(&sessionutil.SessionEvent{EventType: sessionutil.SessionAddEvent, Session: oldSession})
 			}
@@ -1314,11 +1314,8 @@ func TestQueryViewPublishesWorkerDownBeforeResourceGroupRemoval(t *testing.T) {
 			require.True(t, live[10].Alive)
 			var hadOld bool
 			observedRemoval := false
-			t.Cleanup(rm.RegisterResourceGroupListener(func(group string, nodes []int64) {
-				if group != meta.DefaultResourceGroupName {
-					return
-				}
-				containsOld := slices.Contains(nodes, int64(10))
+			t.Cleanup(rm.RegisterResourceGroupListener(func(groups map[string][]int64) {
+				containsOld := slices.Contains(groups[meta.DefaultResourceGroupName], int64(10))
 				if hadOld && !containsOld {
 					require.Nil(t, live[10])
 					observedRemoval = true
@@ -1329,11 +1326,12 @@ func TestQueryViewPublishesWorkerDownBeforeResourceGroupRemoval(t *testing.T) {
 			require.Nil(t, live[10])
 			require.Nil(t, live[20], "placement must wait for resolver discovery")
 			require.True(t, observedRemoval)
-			onNode(10, &qnmanager.NodeInfo{ServerID: 10, ServerLabels: map[string]string{sessionutil.LabelResourceGroup: meta.DefaultResourceGroupName}})
+			onNodes(&qnmanager.NodeSnapshot{Nodes: map[int64]*qnmanager.NodeInfo{10: {ServerID: 10, ServerLabels: map[string]string{sessionutil.LabelResourceGroup: meta.DefaultResourceGroupName}}}})
 			require.Nil(t, live[10], "an older resolver update must not reactivate the old node")
-			onNode(20, &qnmanager.NodeInfo{ServerID: 20})
+			onNodes(&qnmanager.NodeSnapshot{Nodes: map[int64]*qnmanager.NodeInfo{10: {ServerID: 10}, 20: {ServerID: 20}}})
+			require.Nil(t, live[10])
 			require.True(t, live[20].Alive)
-			onNode(10, nil)
+			onNodes(&qnmanager.NodeSnapshot{Nodes: map[int64]*qnmanager.NodeInfo{20: {ServerID: 20}}})
 			require.Nil(t, live[10])
 		})
 	}

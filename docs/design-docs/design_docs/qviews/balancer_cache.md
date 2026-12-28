@@ -275,8 +275,11 @@ not arbitrary asynchronous callbacks and are not promised to be lock-free.
 They do not perform I/O, execute Policy, or re-enter a source manager. Lock
 ordering is upstream → cache, with a fixed order for internal cache locks.
 Readers never hold cache locks while applying a plan or acquiring a DataViewRef.
-Affected nodes may be published individually; no cross-node atomic commit is
-required.
+Each topology transition commits all changed node facts and RG candidate
+indexes under one cache directory write lock. A reader of one RG sees the
+membership before or after a transfer. Separate reads of different RGs, nodes
+or collections can still straddle a commit. Shard target refresh and collection
+publication retain their own consistency boundaries.
 
 ### 5.2 Sources
 
@@ -285,7 +288,7 @@ required.
 | DataViewManager | Create/bootstrap, recompute publication, flush commit, logical drop, recovery footprint initialization | Collection DataView and desired shard summaries |
 | LoadConfigStore | Put/Remove in-memory commit | Desired config, replica/RG indexes |
 | ShardViewManager/Registry | Recovery, view/placement/progress changes, final removal | Shard state, actual contributions, node and shard indexes |
-| Node/RG owners | Add/remove, Stopping, labels, RG reassignment | Node topology and RG indexes |
+| Node/RG owners | Full discovery revision or committed RG membership batch, session invalidation | One immutable node topology and its RG indexes |
 | Config owner | Policy parameter changes | BalanceConfig |
 
 Use source-local publication revisions and object-instance identities for
@@ -294,20 +297,35 @@ is insufficient: recovery can initialize previously unknown RowNum without
 advancing that version. Same-source synchronous ordering is the primary
 mechanism; no distributed sequencing protocol is introduced.
 
-Membership notifications followed by full node/RG reads cannot satisfy this
-contract. Source owners must implement `QueryNodeStatePublisher` and `ResourceGroupStatePublisher`
-(or an equivalent synchronous `NodePublisher`) at their commit points;
-`nodeview.QueryNodePublisher` merges these keyed facts and replays them to cache
-subscribers.
-An asynchronous refresh after an unkeyed notification would retain a stale
-cache window. QueryNode discovery waits for its initial resolver state before
-replaying listeners; registration can fail on context cancellation or shutdown.
-The resolver publishes session availability for Balancer and ViewSync.
+Both topology sources serialize registration, one full baseline replay and
+subsequent callbacks under their respective source locks. Each callback
+receives immutable data and must avoid re-entering the publisher.
+
+- `QueryNodeStatePublisher` waits for initial resolver discovery, including an
+  empty cluster. Registration can fail on cancellation or shutdown.
+  `qnmanager.NodeSnapshot` carries the resolver revision and all sessions,
+  including address, host name, software version, Stopping and copied labels.
+  Older revisions are ignored. Equal content advances the stored revision
+  without notifying listeners. ViewSync can still use `GetAllQueryNodes`.
+- `ResourceGroupStatePublisher` publishes a complete map of RG names to
+  label-filtered node IDs. Recovery, configuration updates and transfers remove
+  old physical assignments for every changed group from the reverse index
+  before installing any replacements. Each successful in-memory batch,
+  including unassignment or group removal, publishes once. Subscribers never
+  see a partial transfer.
+- `nodeview.QueryNodePublisher` joins the latest states of these independent
+  sources. It rejects stale discovery revisions. A session label takes
+  precedence over membership, with the smallest RG name winning overlaps.
+  Its immutable `api.NodeSnapshot` starts empty at version zero, shares
+  unchanged entries and increments its local version only when effective
+  node facts change. This version is independent of resolver revisions.
+  Registration delivers `(nil, baseline)` once. Live updates deliver
+  `(prev, curr)` in order, with absence from `curr.Nodes` indicating removal.
+
 QueryCoord invalidates known Worker QN sessions in the Balancer cache before
 unassigning them on deletion, relist, or replacement at the same address.
 The invalidation lasts until resolver removal and survives intervening resolver
 updates and resource-group changes for that session.
-ResourceManager publishes membership at its committed in-memory update point.
 An alive Worker QN without a group can still serve an existing UpView and is
 absent from the placement index.
 
@@ -451,9 +469,23 @@ Key implementation packages are `internal/views/coord/balancer/cache/`,
 ## 9. Implemented component boundaries
 
 - `cache.NewFromSources` registers synchronous replay hooks with
-  LoadConfigStore, DataViewManager, ShardViewRegistry, and a NodePublisher; it
-  marks the cache ready only after all replays return. The owner stops the
-  controller before calling `Cache.Close` and closing the node publisher.
+  NodePublisher first, then LoadConfigStore, DataViewManager and
+  ShardViewRegistry. It marks the cache ready only after all replays return.
+  The owner stops the controller before calling `Cache.Close` and closing the
+  node publisher.
+- `PublishNodeSnapshot` reconciles a baseline against all existing slots.
+  Live transitions compare the union of previous and current node IDs with
+  cached facts. Topology writers acquire `nodePublishMu`, changed node slots
+  in ascending ID order, then the directory lock for the batch commit.
+  Collection writers acquire their collection slot, a node slot and then the
+  directory lock. Topology writers release all their locks before refreshing
+  targets or notifying the scheduler.
+- A changed batch emits one `TriggerScope` with sorted, distinct `DirtyNodes`
+  and all nonempty old and new RG names in sorted `DirtyResourceGroups`.
+  Unchanged batches emit nothing. Initial replay and standalone caches refresh
+  each affected resident shard once per batch before notification. With a
+  scheduler attached, the topology producer and worker handle target refresh
+  as described below.
 - DataViewManager retains one finalized native projection for its latest
   collection publication. Historical DataVersion entries do not each retain
   a second native segment tree. Recovery footprint initialization replaces
@@ -474,16 +506,19 @@ Key implementation packages are `internal/views/coord/balancer/cache/`,
 ## 10. Package boundaries
 
 - `balancer/cache`: Reader, immutable entries, publication, derived indexes,
-  contribution accounting, source registration, and cache-only tests. Construct
-  with `cache.New` or `cache.NewFromSources`.
-- `balancer/api`: shared DataView, BalanceConfig, BalanceNode, NodeInfo, and
-  TriggerScope types. This dependency-leaf package does not import the cache or
+  contribution accounting, source registration, and cache-only tests.
+  `NodeListener` feeds `PublishNodeSnapshot`. The single-node convenience
+  method `PublishNode` uses the same batch commit and notification logic.
+  Construct with `cache.New` or `cache.NewFromSources`.
+- `balancer/api`: shared DataView, BalanceConfig, BalanceNode, NodeInfo,
+  NodeSnapshot and TriggerScope types. This dependency-leaf package does not import the cache or
   the policy.
 - `balancer`: PlanningContext, scope expansion, policy/scoring, trigger queue,
   and controller/apply. It consumes `cache.Reader` through public accessors;
   cache internals do not depend on the parent package.
-- `nodeview.QueryNodePublisher` publishes through the cache/API contracts
-  without depending on the concrete balancing policy.
+- `nodeview.QueryNodePublisher` converts discovery and RG snapshots into
+  `api.NodeSnapshot` transitions without depending on the concrete policy.
+  The parent `balancer` package aliases `api.NodeSnapshot`.
 
 The parent package retains aliases for the existing public scalar types; the
 cache implementation, constructors, and read-entry types live in the subpackage.
